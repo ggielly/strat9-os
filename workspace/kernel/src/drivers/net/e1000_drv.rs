@@ -65,6 +65,11 @@ impl NetworkDevice for KernelE1000 {
 }
 
 pub fn init() {
+    if !memory::paging::is_initialized() {
+        log::warn!("E1000: paging not initialized, deferring probe");
+        return;
+    }
+
     for &dev_id in e1000::E1000_DEVICE_IDS {
         if let Some(pci_dev) = pci::find_device(pci::vendor::INTEL, dev_id) {
             log::info!("E1000: PCI {:04x}:{:04x} at {:?}", pci_dev.vendor_id, pci_dev.device_id, pci_dev.address);
