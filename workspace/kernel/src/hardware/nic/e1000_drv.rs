@@ -15,6 +15,8 @@ use net_core::{NetError, NetworkDevice};
 use nic_buffers::{DmaAllocator, DmaRegion};
 use x86_64::VirtAddr;
 
+const LEGACY_E1000_IDS: &[u16] = &[pci::intel_eth::E1000_82540EM, pci::intel_eth::E1000_82545EM];
+
 struct KernelDma;
 
 impl DmaAllocator for KernelDma {
@@ -91,11 +93,13 @@ pub fn init() {
     let mut warned_modern_intel = false;
     for pci_dev in candidates.into_iter() {
         // Accept standard Ethernet class and vendor-specific network subclass.
-        if pci_dev.subclass != pci::net_subclass::ETHERNET && pci_dev.subclass != pci::net_subclass::OTHER {
+        if pci_dev.subclass != pci::net_subclass::ETHERNET
+            && pci_dev.subclass != pci::net_subclass::OTHER
+        {
             continue;
         }
         found_intel_nic = true;
-        if !e1000::E1000_DEVICE_IDS.contains(&pci_dev.device_id) {
+        if !LEGACY_E1000_IDS.contains(&pci_dev.device_id) {
             if matches!(
                 pci_dev.device_id,
                 pci::intel_eth::I219_LM
@@ -106,7 +110,9 @@ pub fn init() {
                     | pci::intel_eth::I226_V
             ) {
                 if !warned_modern_intel {
-                    log::warn!("E1000: modern Intel NIC detected; add e1000e/igc for full laptop support");
+                    log::warn!(
+                        "E1000: modern Intel NIC detected; add e1000e/igc for full laptop support"
+                    );
                     warned_modern_intel = true;
                 }
             }
