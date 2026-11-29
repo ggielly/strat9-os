@@ -105,6 +105,8 @@ pub enum VcpuError {
     Translation(mmu::MmuError),
     /// Unreadable exit state.
     BadExit,
+    /// AMD-V backend error.
+    Svm(crate::s9vm::svm_vcpu::SvmVcpuError),
 }
 
 impl From<ControlError> for VcpuError {
@@ -264,8 +266,12 @@ pub struct SecondLevelMemory {
 }
 
 impl SecondLevelMemory {
-    /// Creates an empty translation.
+    /// Creates an empty translation in the format of the active backend:
+    /// Intel EPT, or AMD nested page tables.
     pub fn new() -> Result<Self, VcpuError> {
+        if crate::s9vm::backend() == crate::s9vm::Backend::Svm {
+            return Self::new_npt();
+        }
         let mut tables = HhdmTables::new();
         let root = SecondLevel::new(&mut tables)?;
         Ok(Self { tables, root })
@@ -314,6 +320,10 @@ impl SecondLevelMemory {
 
     /// Value of the translation pointer, ready for the control block.
     pub fn pointer(&self, caps: &HwCaps) -> u64 {
+        if self.root.format() == mmu::Format::Npt {
+            // AMD: the `nCR3` is the plain root address.
+            return self.root.root_phys();
+        }
         mmu::encode_second_level_pointer(self.root.root_phys(), 6, true, caps.ept_ad)
     }
 }

@@ -47,8 +47,9 @@
 //! Not yet done: wiring into the VM life cycle of [`super::vm`] (backend
 //! selection, device model, exit dispatch) and execution on real hardware.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+use super::caps::HwCaps;
 use super::svm_caps::{self, SvmCaps, SvmCapsError};
 use super::InitError;
 use crate::memory::frame::{FrameAllocOptions, FramePurpose, PhysFrame};
@@ -60,6 +61,8 @@ const MAX_CPUS: usize = crate::arch::x86_64::percpu::MAX_CPUS;
 static HSAVE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// Per-CPU host extra-state page (`vmsave`/`vmload` target), physical address.
 static HOST_VMCB: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// Number of CPUs on which SVM is enabled.
+static ACTIVE_CPUS: AtomicU32 = AtomicU32::new(0);
 /// CPUs on which SVM is enabled.
 static ACTIVATED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 
@@ -174,6 +177,7 @@ pub fn activate_current_cpu() -> Result<(), InitError> {
     HSAVE[cpu].store(hsave, Ordering::Release);
     HOST_VMCB[cpu].store(host_vmcb, Ordering::Release);
     ACTIVATED[cpu].store(true, Ordering::Release);
+    ACTIVE_CPUS.fetch_add(1, Ordering::AcqRel);
     log::info!(
         "[s9vm] AMD-V activated (cpu {}, hsave {:#x}, host vmcb {:#x})",
         cpu,
@@ -183,9 +187,48 @@ pub fn activate_current_cpu() -> Result<(), InitError> {
     Ok(())
 }
 
+/// Number of CPUs on which SVM is enabled.
+pub fn active_cpu_count() -> u32 {
+    ACTIVE_CPUS.load(Ordering::Acquire)
+}
+
+/// Synthetic [`HwCaps`] for an AMD CPU, or `None` when SVM is unusable.
+///
+/// The VT-x-shaped fields mean, for AMD-V: nested paging is the "EPT" (4
+/// levels, 2 MiB pages, write-back), `unrestricted_guest` is true (SVM runs
+/// real mode natively), there are no fixed CR0/CR4 bits and no `invept`
+/// (flushing is by ASID, handled in the vCPU).
+pub fn hw_caps() -> Option<HwCaps> {
+    let caps = detect();
+    caps.validate().ok()?;
+    Some(HwCaps {
+        allowed: true,
+        feature_control_locked: true,
+        ept: true,
+        ept_four_levels: true,
+        ept_2mb: true,
+        ept_wb: true,
+        unrestricted_guest: true,
+        cr0_fixed0: 0,
+        cr0_fixed1: u64::MAX,
+        cr4_fixed0: 0,
+        cr4_fixed1: u64::MAX,
+        ..HwCaps::default()
+    })
+}
+
 /// True if SVM is enabled on `cpu`.
 pub fn is_activated(cpu: usize) -> bool {
     cpu < MAX_CPUS && ACTIVATED[cpu].load(Ordering::Acquire)
+}
+
+/// Physical address of `cpu`'s host state-save area (`VM_HSAVE_PA`), if SVM is
+/// activated there. The SVM counterpart of the VT-x activation region.
+pub fn hsave_phys(cpu: usize) -> Option<u64> {
+    if !is_activated(cpu) {
+        return None;
+    }
+    Some(HSAVE[cpu].load(Ordering::Acquire))
 }
 
 /// Physical address of `cpu`'s host extra-state page (`vmsave`/`vmload`), if

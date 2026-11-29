@@ -46,6 +46,7 @@ use crate::{
     process::{kthread, scheduler::ticks, sleep_current_task_ticks, TaskId},
     s9vm::{
         apic::LocalApic,
+        backend::{HwVcpu, VcpuOps},
         caps::HwCaps,
         emulate::{interrupt_action, interrupt_deliverable, InterruptAction},
         exit::ExitClass,
@@ -57,7 +58,7 @@ use crate::{
         memmap::{contiguous_2m_aligned, perms_from_abi, plan_map, GuestMap, MapError, MAX_GPA},
         mmu::{Perms as MmuPerms, PAGE_SIZE},
         timing::{ExitLatencyHistogram, WorldTiming, EXIT_LATENCY_BUCKETS},
-        vcpu::{ExitInfo, SecondLevelMemory, Vcpu, VcpuError},
+        vcpu::{ExitInfo, SecondLevelMemory, VcpuError},
         virtio_blk::VirtioBlk,
     },
     sync::{SpinLock, WaitQueue},
@@ -574,7 +575,7 @@ pub struct VcpuSlot {
     /// ABI register block.
     pub regs: VmmRegs,
     /// Hardware context (created on the first `RUN`).
-    hardware: Option<Vcpu>,
+    hardware: Option<HwVcpu>,
     /// Guest local APIC (architectural state, MMIO page and x2APIC MSR).
     apic: LocalApic,
     /// NMI pending injection at the next `RUN`.
@@ -1549,7 +1550,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
             resumed = existing.entered();
             existing
         }
-        None => Vcpu::new(caps, pointer)?,
+        None => HwVcpu::new(caps, pointer)?,
     };
 
     // 2. Builds and validates the guest state.
