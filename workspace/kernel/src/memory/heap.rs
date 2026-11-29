@@ -520,8 +520,6 @@ unsafe impl GlobalAlloc for LockedHeap {
 
     /// Performs the dealloc operation.
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        let effective = layout.size().max(layout.align());
-
         match classify_kernel_heap_backend(layout) {
             KernelHeapBackend::Slab => {
                 // --- slab path: return block to free list ---
@@ -530,6 +528,7 @@ unsafe impl GlobalAlloc for LockedHeap {
                 let _irq_enabled = crate::arch::interrupts_enabled();
                 #[cfg(debug_assertions)]
                 if !_irq_enabled {
+                    let effective = layout.size().max(layout.align());
                     use core::sync::atomic::{AtomicUsize, Ordering};
                     static HEAP_D_COUNT: AtomicUsize = AtomicUsize::new(0);
                     let n = HEAP_D_COUNT.fetch_add(1, Ordering::Relaxed);

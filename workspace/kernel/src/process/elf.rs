@@ -1011,6 +1011,8 @@ fn apply_dynamic_relocations(
         return Err("Only DT_PLTREL=DT_RELA is supported");
     }
 
+    // Keep the validated DT_STRTAB address available for future symbol lookup.
+    let _ = strtab_addr;
     elf_trace!(
         "[elf] dynamic: symtab={:?} strtab={:?}",
         symtab_addr,
@@ -1245,12 +1247,14 @@ fn apply_dynamic_relocations(
         rela_count_hint
     );
     if let Some(rela_base) = rela_addr {
-        let _ = total_applied += apply_rela_table(rela_base, rela_size, rela_count_hint)?;
+        total_applied += apply_rela_table(rela_base, rela_size, rela_count_hint)?;
     }
     if let Some(jmprel_base) = jmprel_addr {
-        let _ = total_applied += apply_rela_table(jmprel_base, jmprel_size, None)?;
+        total_applied += apply_rela_table(jmprel_base, jmprel_size, None)?;
     }
 
+    // The relocation count is diagnostic-only, but remains meaningful in release builds.
+    let _ = total_applied;
     #[cfg(debug_assertions)]
     if total_applied > 0 {
         log::trace!(

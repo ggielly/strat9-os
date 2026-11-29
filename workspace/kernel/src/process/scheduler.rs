@@ -350,6 +350,7 @@ pub(crate) fn lockdep_release(_rank: LockRank) {}
 pub(crate) fn lockdep_acquire_try(_rank: LockRank, _cpu: Option<usize>) {}
 #[cfg(not(debug_assertions))]
 #[inline]
+#[allow(dead_code)] // Retained to mirror the debug-only lockdep assertion API.
 pub(crate) fn lockdep_assert_no_locks() {}
 #[cfg(not(debug_assertions))]
 #[inline]
