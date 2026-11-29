@@ -41,6 +41,7 @@ use crate::{
         caps::HwCaps,
         control::{field, ControlBlock, ControlError},
         exit::{ExitClass, ExitReason},
+        fpu::FpuSwitch,
         guest::GuestState,
         launch::{s9vm_enter_guest, s9vm_guest_exit, EnterFrame},
         mmu::{self, Perms, SecondLevel, TableMemory},
@@ -458,12 +459,16 @@ pub struct Vcpu {
     msr_bitmap: Option<PhysFrame>,
     /// Per-vCPU shadow of the modelled MSRs.
     msr: MsrModel,
+    /// Host/guest FPU and SIMD state switched around every entry.
+    fpu: FpuSwitch,
 }
 
 impl Vcpu {
     /// Creates the resources of a vCPU (control block and host stack).
     pub fn new(caps: &HwCaps, second_level_pointer: u64) -> Result<Self, VcpuError> {
         let revision = caps.control_block_revision;
+        // First: a failure here leaks nothing.
+        let fpu = FpuSwitch::new().map_err(|_| VcpuError::OutOfMemory)?;
         // Allocate the host stack first: a failure here must not leak the
         // control-block frame, which is owned by the vCPU from now on.
         let host_stack = HostStack::allocate()?;
@@ -501,6 +506,7 @@ impl Vcpu {
             preemption_timer: None,
             msr_bitmap: None,
             msr: MsrModel::new(),
+            fpu,
         })
     }
 
@@ -1179,9 +1185,20 @@ impl Vcpu {
                 self.control.write_u32(field::VMX_PREEMPTION_TIMER, ticks)?;
             }
         }
-        // SAFETY: caller contract; the trampoline restores the host state.
-        let failed =
-            unsafe { s9vm_enter_guest(&mut self.frame as *mut EnterFrame, self.host_stack.top()) };
+        // Neither VT-x nor the trampoline switches x87/SSE/AVX state: without
+        // this the guest would clobber the live SIMD registers of the calling
+        // task, and the host would clobber the guest's between two exits.
+        // Interrupts stay off so no context switch can run in between.
+        let failed = crate::sync::with_irqs_disabled(|_token| {
+            // SAFETY: caller contract; the trampoline restores the host state.
+            unsafe {
+                let token = self.fpu.enter();
+                let failed =
+                    s9vm_enter_guest(&mut self.frame as *mut EnterFrame, self.host_stack.top());
+                self.fpu.leave(token);
+                failed
+            }
+        });
         if failed != 0 {
             // The error code is in the block's instruction field.
             // SAFETY: block loaded.
