@@ -96,12 +96,7 @@ pub trait Theme {
     fn menubar_height(&self) -> u32;
 
     /// Paint the menu row of `frame` (`["File", "Edit", …]`).
-    fn paint_menubar<T: serenity::Target>(
-        &self,
-        t: &mut T,
-        frame: serenity::Rect,
-        labels: &[&str],
-    );
+    fn paint_menubar<T: serenity::Target>(&self, t: &mut T, frame: serenity::Rect, labels: &[&str]);
 
     /// Paint a window icon inside `rect`.
     fn paint_window_icon<T: serenity::Target>(

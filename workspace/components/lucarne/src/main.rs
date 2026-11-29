@@ -160,12 +160,40 @@ impl Stage {
 }
 
 /// Paint the whole desktop into the stage's back buffer.
-fn repaint(stage: &mut Stage, desktop: &Desktop, term: &TerminalCore, cursor_on: bool) {
+fn repaint(
+    stage: &mut Stage,
+    desktop: &Desktop,
+    term: &TerminalCore,
+    cursor_on: bool,
+    clock: Option<&str>,
+) {
     let stride = stage.back.stride as usize;
     let width = stage.back.width;
     let height = stage.back.height;
     let mut canvas = Canvas::new(stage.back.pixels_mut(), stride, width, height);
-    desktop::paint_frame(desktop, &mut canvas, term, cursor_on);
+    desktop::paint_frame(desktop, &mut canvas, term, cursor_on, clock);
+}
+
+/// Format CLOCK_REALTIME as `HH:MM` into `out`, at most once per second.
+/// Returns false when the clock cannot be read (the panel then shows none).
+fn update_clock(out: &mut [u8; 5], last: &mut i64) -> bool {
+    let mut ts = TimeSpec::zero();
+    if call::clock_gettime(0, &mut ts).is_err() {
+        return false;
+    }
+    if ts.tv_sec == *last {
+        return true;
+    }
+    *last = ts.tv_sec;
+    let day = ts.tv_sec.rem_euclid(86_400);
+    let hours = (day / 3_600) as u8;
+    let minutes = ((day % 3_600) / 60) as u8;
+    out[0] = b'0' + hours / 10;
+    out[1] = b'0' + hours % 10;
+    out[2] = b':';
+    out[3] = b'0' + minutes / 10;
+    out[4] = b'0' + minutes % 10;
+    true
 }
 
 /// Damage rect of the terminal cursor cell, in surface coordinates.
@@ -303,7 +331,17 @@ pub extern "C" fn _start() -> ! {
     let mut desktop = Desktop::new(surf_w, surf_h);
     desktop.open(WinKind::Demo("Files"), "Files");
     desktop.open(WinKind::Demo("Mail"), "Mail");
+    desktop.open(WinKind::Widgets, "Widgets");
     desktop.open(WinKind::Terminal, "Terminal");
+
+    let mut clock_buf = [b'0'; 5];
+    let mut clock_sec = i64::MIN;
+    let mut clock_ok = update_clock(&mut clock_buf, &mut clock_sec);
+    let initial_clock = if clock_ok {
+        core::str::from_utf8(&clock_buf).ok()
+    } else {
+        None
+    };
 
     // Place the full-screen surface at the origin and acknowledge the
     // configure serial it returns on the first commit.
@@ -323,7 +361,7 @@ pub extern "C" fn _start() -> ! {
         let width = buffer.width;
         let height = buffer.height;
         let mut canvas = Canvas::new(buffer.pixels_mut(), stride, width, height);
-        desktop::paint_frame(&desktop, &mut canvas, term, true);
+        desktop::paint_frame(&desktop, &mut canvas, term, true, initial_clock);
     }
 
     // First frame: full damage, acknowledging the geometry serial.
@@ -363,6 +401,14 @@ pub extern "C" fn _start() -> ! {
     let mut pending_len = 0usize;
 
     loop {
+        let prev_clock = clock_buf;
+        clock_ok = update_clock(&mut clock_buf, &mut clock_sec);
+        let clock_changed = clock_buf != prev_clock;
+        let clock = if clock_ok {
+            core::str::from_utf8(&clock_buf).ok()
+        } else {
+            None
+        };
         match client.recv(BLINK_TICK_NS) {
             Some(event) => match event {
                 Event::InputBatch { batch, .. } => {
@@ -422,7 +468,7 @@ pub extern "C" fn _start() -> ! {
                     if dmg.any {
                         let cursor_on =
                             cursor_visible && surface_focused && desktop.terminal_focused();
-                        repaint(&mut stage, &desktop, term, cursor_on);
+                        repaint(&mut stage, &desktop, term, cursor_on, clock);
                         if dmg.full {
                             stage.present(&mut client, surface, &[], true);
                         } else {
@@ -461,7 +507,15 @@ pub extern "C" fn _start() -> ! {
                 // recv timeout: repaint a pending resync, then one blink tick.
                 if stage.stale {
                     let cursor_on = cursor_visible && surface_focused && desktop.terminal_focused();
-                    repaint(&mut stage, &desktop, term, cursor_on);
+                    repaint(&mut stage, &desktop, term, cursor_on, clock);
+                    stage.present(&mut client, surface, &[], true);
+                    continue;
+                }
+                if clock_changed {
+                    // The panel clock ticked: repaint the whole frame so it
+                    // advances even when nothing else damages the desktop.
+                    let cursor_on = cursor_visible && surface_focused && desktop.terminal_focused();
+                    repaint(&mut stage, &desktop, term, cursor_on, clock);
                     stage.present(&mut client, surface, &[], true);
                     continue;
                 }
