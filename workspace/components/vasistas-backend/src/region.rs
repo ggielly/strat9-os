@@ -121,17 +121,6 @@ pub fn intersects(a: Rect, b: Rect) -> bool {
     !is_empty(intersect(a, b))
 }
 
-/// True when the two rectangles share a full edge without overlapping.
-pub(crate) fn is_adjacent(a: Rect, b: Rect) -> bool {
-    if is_empty(a) || is_empty(b) {
-        return false;
-    }
-    let same_rows = a.y == b.y && a.h == b.h;
-    let same_cols = a.x == b.x && a.w == b.w;
-    (same_rows && (right(a) == b.x as i64 || right(b) == a.x as i64))
-        || (same_cols && (bottom(a) == b.y as i64 || bottom(b) == a.y as i64))
-}
-
 /// A bounded set of disjoint rectangles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Region<const N: usize = DEFAULT_REGION_CAPACITY> {
