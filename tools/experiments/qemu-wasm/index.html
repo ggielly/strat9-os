@@ -1,0 +1,48 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>strat9 qemu-wasm test</title>
+<pre id="out" style="white-space:pre-wrap;font:12px monospace"></pre>
+<script type="module">
+import initEmscriptenModule from "./out.js";
+import "https://unpkg.com/xterm-pty/index.js";
+
+const out = document.getElementById("out");
+const log = (s) => { out.textContent += s; console.log(s); };
+
+const { master, slave } = globalThis.openpty();
+const term = {
+  write: (d) => { const s = typeof d === "string" ? d : new TextDecoder().decode(d); out.textContent += s; },
+  onData: () => ({ dispose() {} }),
+  onResize: () => ({ dispose() {} }),
+  onKey: () => ({ dispose() {} }),
+  onBinary: () => ({ dispose() {} }),
+};
+master.activate(term);
+
+const res = await Promise.all([
+  fetch("./OVMF_CODE.fd").then(r => r.arrayBuffer()),
+  fetch("./OVMF_VARS.fd").then(r => r.arrayBuffer()),
+  fetch("./demo.iso").then(r => r.arrayBuffer()),
+]);
+log(`[assets] ${res.map(b => b.byteLength).join(" / ")}\n`);
+
+const cfg = new URLSearchParams(location.search).get("cfg") || "pflash";
+const common = ["-display", "none", "-serial", "stdio", "-nic", "none", "-m", "512M", "-smp", "1", "-accel", "tcg,tb-size=400", "-cdrom", "/pack/demo.iso", "-no-reboot"];
+const cfgs = {
+  pflash: ["-M", "q35", "-drive", "if=pflash,format=raw,readonly=on,file=/pack/OVMF_CODE.fd", "-drive", "if=pflash,format=raw,file=/pack/OVMF_VARS.fd"],
+  "pflash-pc": ["-M", "pc", "-drive", "if=pflash,format=raw,readonly=on,file=/pack/OVMF_CODE.fd", "-drive", "if=pflash,format=raw,file=/pack/OVMF_VARS.fd"],
+  bios: ["-M", "q35", "-bios", "/pack/OVMF_CODE.fd"],
+};
+log(`[cfg] ${cfg}\n`);
+const Module = {
+  arguments: [...cfgs[cfg], ...common],
+  locateFile: (p) => new URL(p, import.meta.url).href,
+  mainScriptUrlOrBlob: new URL("./out.js", import.meta.url).href,
+  print: (t) => log(t + "\n"),
+  printErr: (t) => log("ERR: " + t + "\n"),
+  preRun: [(m) => { const M = m || Module; M.FS.mkdir("/pack"); M.FS.writeFile("/pack/OVMF_CODE.fd", new Uint8Array(res[0])); M.FS.writeFile("/pack/OVMF_VARS.fd", new Uint8Array(res[1])); M.FS.writeFile("/pack/demo.iso", new Uint8Array(res[2])); }],
+};
+Module.pty = slave;
+window.__status = "starting";
+try { await initEmscriptenModule(Module); window.__status = "init-done"; } catch (e) { window.__status = "error: " + e; log("INIT ERROR: " + e + "\n"); }
+</script>
