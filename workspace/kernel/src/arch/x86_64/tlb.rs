@@ -351,16 +351,22 @@ pub fn shootdown_all() {
     dispatch_op(op);
 }
 
-/// Flush all CPU caches on every CPU (`wbinvd` + IPI).
+/// Flush all CPU caches and TLB entries on every CPU (`wbinvd` + CR3 reload + IPI).
 ///
 /// Required after a PAT / memory-type change : a page's memory type lives in
 /// the page tables, but existing cache lines retain the type they were filled
 /// under.  A TLB flush alone leaves those stale lines in place, so every CPU
-/// must also invalidate its caches.  [`dispatch_op`] is a no-op until the APIC
-/// is up, which is fine during early boot when this CPU is the only one running.
+/// must also invalidate its caches.  Conversely `wbinvd` does **not** touch the
+/// TLB, so a stale translation could survive with the old memory type; a full
+/// TLB flush is therefore also required, making this a true superset of
+/// [`shootdown_all`].  [`dispatch_op`] is a no-op until the APIC is up, which is
+/// fine during early boot when this CPU is the only one running.
 pub fn shootdown_caches() {
     // Flush this CPU first, then ask the others to do the same.
+    // Write back/invalidate the caches, then reload CR3 to drop every
+    // non-global translation so none survives with the old memory type.
     unsafe { wbinvd() };
+    unsafe { flush_tlb_all() };
 
     dispatch_op(TlbOp {
         kind: TlbShootdownKind::FlushCaches,
@@ -511,8 +517,11 @@ fn drain_local_queue() -> bool {
                     unsafe { flush_tlb_all() };
                 }
                 TlbShootdownKind::FlushCaches => {
-                    // Superset of Full: invalidate caches and the TLB.
+                    // Superset of Full: invalidate the caches *and* the TLB.
+                    // `wbinvd` leaves translations intact, so a full CR3 reload
+                    // is still needed to drop entries with the old memory type.
                     unsafe { wbinvd() };
+                    unsafe { flush_tlb_all() };
                 }
             }
         }

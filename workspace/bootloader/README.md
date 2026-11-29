@@ -8,7 +8,7 @@ The bootloader follows a BOOTBOOT-inspired design with fixed virtual addresses:
 
 ```text
 Virtual Memory Layout:
-  0xFFFF_DEAD_0000_0000  → Framebuffer (DEAD)
+  0xFFFF_DEAD_0000_0000  → Framebuffer (UC, writable)
   0xFFFF_BEEF_0000_0000  → Environment string (BEEF)
   0xFFFF_FF00_0000_0000  → Higher-Half Direct Map offset (HHDM)
   0xFFFF_FFFF_8000_0000  → Kernel code/data  (KERNEL_VIRT_BASE, PML4[511])
@@ -52,15 +52,15 @@ UEFI Firmware → BOOTX64.EFI (FAT ESP)
 `wbinvd`, clears CR4 `PCIDE|PGE`, sets `OSFXSR|OSXMMEXCPT`, sets `IA32_EFER.NXE`,
 sets `rsp`, loads CR3, `wbinvd`, re-enables caching and jumps to the kernel.
 
-## Boot handoff ABI — v4 (132 bytes, `#[repr(C, packed)]`)
+## Boot handoff ABI — v5 (132 bytes, `#[repr(C, packed)]`)
 
-`STRAT9_BOOT_MAGIC = 0x5354_3942` (`"ST9B"`), `STRAT9_BOOT_ABI_VERSION = 4`.
+`STRAT9_BOOT_MAGIC = 0x5354_3942` (`"ST9B"`), `STRAT9_BOOT_ABI_VERSION = 5`.
 The size is asserted at compile time in two places in `workspace/abi/src/boot.rs`.
 
 | Offset | Field | Type | Description |
 |---|---|---|---|
 | 0 | `magic` | u32 | 0x53543942 (`"ST9B"`) |
-| 4 | `abi_version` | u32 | 4 |
+| 4 | `abi_version` | u32 | 5 |
 | 8 | `kernel_base` | u64 | Physical address of the kernel ELF |
 | 16 | `kernel_size` | u64 | Size of the kernel in bytes |
 | 24 | `acpi_rsdp_base` | u64 | **Physical** address of the RSDP |
@@ -87,17 +87,19 @@ The size is asserted at compile time in two places in `workspace/abi/src/boot.rs
 | 2 | Initial layout: included `stack_base` and `stack_size` |
 | 3 | Added the HHDM offset and the 64-entry module table |
 | **4** | **Removed `stack_base` / `stack_size`** (the stack is passed to `context_switch` in registers); **added `bss_virt_base` / `bss_virt_size`** |
+| **5** | **Added `MemoryKind::Bad` and `MemoryKind::AcpiNvs`** |
 
 ### Notes
 
 - **There is no PML4 address in `KernelArgs`.** The loader keeps `pml4_phys` for
   its own `context_switch` and prints it over serial; the kernel recovers CR3
   itself.
-- **`framebuffer_addr` is a physical address.** The virtual FB address
-  (`0xFFFF_DEAD_0000_0000`) appears only in the `fb.virt=` environment key. The
-  kernel defensively accepts either form.
+- **`framebuffer_addr` is a physical address.** The loader also maps a writable
+  UC window at `0xFFFF_DEAD_0000_0000`, advertised by the `fb.virt=` environment
+  key. The kernel defensively accepts either form.
 - The memory map is the **UEFI** map, not E820. `CONVENTIONAL` → `MemoryKind::Free`,
-  `BOOT_SERVICES_*` / `LOADER_*` → `Reclaim`, everything else → `Reserved`.
+  `BOOT_SERVICES_*` / `LOADER_*` → `Reclaim`, `UNUSABLE` → `MemoryKind::Bad`,
+  `ACPI_NON_VOLATILE` → `MemoryKind::AcpiNvs`, other reserved types → `Reserved`.
 
 ## Environment string
 
@@ -120,7 +122,7 @@ kernel.entry=0xFFFFFFFF80001234
 ```
 
 `loader.paging=wx-uc-v1` tells the kernel to call `retire_uefi_identity_code()`
-and drop the UEFI identity mapping to read-only.
+and mark the UEFI identity mapping non-executable.
 
 ## Module table
 
@@ -156,9 +158,9 @@ sectors 2048..526335 (256 MiB) of a GPT disk.
 
 ## Dependencies
 
-- `uefi` 0.39 (UEFI protocols)
-- `x86_64` 0.15 (page tables)
+- `uefi` 0.41 (UEFI protocols)
 - `strat9-abi` (shared ABI definitions)
+- `strat9-elf-core` (shared ELF64 parser)
 
 ## Legacy BIOS bootloader
 

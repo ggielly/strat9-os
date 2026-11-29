@@ -112,6 +112,12 @@ strip = false
 debug = 0
 incremental = true # Faster recompilation
 
+[profile.release.package.strat9-bootloader]
+# panic = "abort" is inherited from [profile.release]. Cargo does not allow
+# panic or lto in package profiles; use CARGO_PROFILE_RELEASE_LTO=true for LTO.
+opt-level = "s"
+strip = true
+
 [profile.dev]
 opt-level = 0      # No optimization for faster compilation
 debug = 2          # Full debug information (maximum)

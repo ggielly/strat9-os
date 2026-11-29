@@ -10,6 +10,10 @@ DONE = "[selftest] orchestrator done"
 # The current orchestrator emits exactly this success result. Other task logs
 # are not a stable machine-readable protocol and are not counted as successes.
 EXPECTED_PASSES = {"[selftest][strate] PASS"}
+# The scheduler suite aggregates every case (including the SMP online check) in
+# a single summary line. Its PASS is required so a scheduler failure cannot be
+# hidden behind the strate result.
+SCHED_SUMMARY = re.compile(r"^\[sched\]\[test\] summary pass=[1-9][0-9]* fail=0 overall=PASS$")
 
 
 def protocol_lines(text):
@@ -39,7 +43,12 @@ def verdict(text, status, controlled_stop):
         return False, "INCOMPLETE (missing, duplicate or unexpected PASS results)"
     if any(not start < lines.index(line) < done for line in passes):
         return False, "INCOMPLETE (PASS outside the orchestrator run)"
-    return True, f"PASS ({len(passes)} expected result, orchestrator complete, QEMU exit 0)"
+    summaries = [line for line in lines if line.startswith("[sched][test] summary")]
+    if len(summaries) != 1 or not SCHED_SUMMARY.match(summaries[0]):
+        return False, "INCOMPLETE (missing, duplicate or failing scheduler summary)"
+    if not start < lines.index(summaries[0]) < done:
+        return False, "INCOMPLETE (scheduler summary outside the orchestrator run)"
+    return True, f"PASS ({len(passes) + 1} expected results, orchestrator complete, QEMU exit 0)"
 
 
 if __name__ == "__main__":
