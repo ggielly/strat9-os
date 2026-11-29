@@ -7,6 +7,7 @@ cd "${ROOT_DIR}"
 IMAGE=""
 DO_BUILD=0
 WITH_IMAGE=0
+IMAGE_URL=""
 NO_UPLOAD=0
 VNC_WSS="${DEMO_VNC_WSS:-}"
 PASSWORD_REQ=0
@@ -29,7 +30,8 @@ Package the latest UEFI image into build/demo/build.json and publish the
 Options:
   --image PATH       Guest image (default: newest build/*-uefi.iso, else newest build/*-uefi.img)
   --build            Run 'cargo make iso-uefi-release' first
-  --with-image       Also upload the image for static download
+  --with-image       Also upload the image next to the page (needs free space on the vhost)
+  --image-url URL    Absolute URL to the image for the download link (e.g. a GitHub release asset)
   --no-upload        Only generate build/demo/ (no mdbook build, no rsync)
   --vnc-wss URL      Live WebSocket endpoint (also DEMO_VNC_WSS)
   --vnc-password     Mark live.password_required=true (also DEMO_VNC_PASSWORD set-ness)
@@ -71,6 +73,11 @@ while [[ $# -gt 0 ]]; do
         --with-image)
             WITH_IMAGE=1
             shift
+            ;;
+        --image-url)
+            [[ $# -ge 2 ]] || die "missing value for $1"
+            IMAGE_URL="$2"
+            shift 2
             ;;
         --no-upload)
             NO_UPLOAD=1
@@ -140,7 +147,7 @@ if [[ "${WITH_IMAGE}" -eq 1 ]]; then
 fi
 
 echo "==> Writing build/demo/build.json"
-python3 - "${ROOT_DIR}" "${IMAGE}" "${VNC_WSS}" "${PASSWORD_REQ}" "${WITH_IMAGE}" <<'PY'
+python3 - "${ROOT_DIR}" "${IMAGE}" "${VNC_WSS}" "${PASSWORD_REQ}" "${WITH_IMAGE}" "${IMAGE_URL}" <<'PY'
 import hashlib
 import json
 import os
@@ -149,7 +156,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 
-root, image_path, wss, password_req, with_image = sys.argv[1:6]
+root, image_path, wss, password_req, with_image, image_url = sys.argv[1:7]
 os.chdir(root)
 
 
@@ -208,8 +215,9 @@ data = {
         "name": image_name,
         "size": image_size,
         "sha256": image_sha,
-        # Relative to the page (demo.html), which lives one level above demo/.
-        "url": f"./demo/{image_name}" if with_image == "1" else None,
+        # Absolute URL wins; otherwise a locally uploaded copy, which is
+        # relative to the page (demo.html), one level above demo/.
+        "url": image_url or (f"./demo/{image_name}" if with_image == "1" else None),
     },
     "kernel": artifact("target/x86_64-unknown-none/release/kernel"),
     "bootloader": artifact("target/x86_64-unknown-uefi/release/strat9-bootloader.efi"),
@@ -253,8 +261,14 @@ RSYNC_SSH="ssh -p ${VHOST_SSH_PORT} -o BatchMode=yes -o ConnectTimeout=10"
 
 rsync -az -e "${RSYNC_SSH}" docs-site/book/demo.html "${VHOST_SSH_ALIAS}:${VHOST_REMOTE_PATH}/demo.html"
 # Runtime files in build/demo (OVMF vars, pids, monitor socket) are not payload.
+if [[ "${WITH_IMAGE}" -eq 1 ]]; then
+    IMAGE_EXCLUDES=()
+else
+    # Images are big; the vhost is a small tmpfs. Only ship them on demand.
+    IMAGE_EXCLUDES=(--exclude='*.iso' --exclude='*.img')
+fi
 rsync -az --delete \
-    --exclude='*.fd' --exclude='*.pid' --exclude='*.sock' \
+    --exclude='*.fd' --exclude='*.pid' --exclude='*.sock' "${IMAGE_EXCLUDES[@]}" \
     -e "${RSYNC_SSH}" \
     build/demo/ "${VHOST_SSH_ALIAS}:${VHOST_REMOTE_PATH}/demo/"
 

@@ -4,12 +4,14 @@
 
 ## Project stats
 
-- **Total commits:** `1199`
+- **Total commits:** `1201`
 - **Latest tag:** `0.1.0`
 - **Repository:** [git.strat9-os.org](https://git.strat9-os.org/strat9-os/strat9-os)
 
 ## Recent commits (auto-generated)
 
+- 2026-11-29 [`3580a686`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/3580a6865c941d413ecae4c47dcc8f785f686930) docs: publish site; fix strate-llm talc dependency blocking rustdoc
+- 2026-11-29 [`2fdc7cc7`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/2fdc7cc70f042e613cf11d465ae7b6f0f9c7b896) fix(kernel): dormant console while a display server owns the screen
 - 2026-11-29 [`2f46c16f`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/2f46c16f51ce540d6a1d8af3126eba3e16088bf2) fix(build): improve warning message format in validate_components_toml
 - 2026-11-29 [`b4d04321`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/b4d043216a6c51322ddae57ef4273b7a3df5bb17) refactor: simplify unsafe blocks in USB and xHCI drivers
 - 2026-11-29 [`6d09cd32`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/6d09cd3202679d26fb44d73a11ad6d13246bac94) feat: add live demo page with QEMU and noVNC integration
@@ -58,7 +60,5 @@
 - 2026-11-14 [`055ce604`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/055ce6045460236a61d016e0edf85d91546efd65) cargo fmt
 - 2026-11-14 [`2af22919`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/2af229197d24322973c760c9817a4fc617d56bda) Merge branch 'feat/s9vm-p0' of ssh://git.strat9-os.org:2222/strat9-os/strat9-os into feat/s9vm-p0
 - 2026-11-14 [`44659ec6`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/44659ec67150e08452132a0351e790ab873d2d3d) feat(abi): update ABI version to 0.2 and add new syscalls for command line handling and reboot functionality
-- 2026-11-14 [`69fd27e1`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/69fd27e103a2d4f2c366cfcf8ff93af97d82aa85) fix(s9vm): recognise a guest scroll when reprinting the DOS screen
-- 2026-11-14 [`db919826`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/db9198260e98f59a18c57d762c7ba1faf5e57b55) Add strat9 keymap for keyboard input handling
 
 <!-- AUTO-CHANGELOG:END -->

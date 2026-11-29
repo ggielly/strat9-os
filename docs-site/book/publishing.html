@@ -209,16 +209,17 @@ mdbook serve docs-site                                              # live-reloa
 </ul>
 <h2 id="live-demo"><a class="header" href="#live-demo">Live demo</a></h2>
 <p><code>docs-site/src/demo.md</code> is a noVNC viewer for a real QEMU guest. Its build reference (<code>build.json</code>) is generated and published independently of the rest of the site by:</p>
-<pre><code class="language-bash">./publish-demo.sh --with-image --vnc-wss wss://demo.example.org/websockify
+<pre><code class="language-bash">./publish-demo.sh --vnc-wss wss://demo.example.org/websockify \
+  --image-url https://github.com/ggielly/strat9-os/releases/download/demo-0.1.0-819-g157be1b8/strat9-os-uefi.iso
 </code></pre>
-<p>Options: <code>--image PATH</code>, <code>--build</code> (runs <code>cargo make iso-uefi-release</code> first), <code>--with-image</code> (upload the image for static download), <code>--no-upload</code> (only regenerate <code>build/demo/</code>), <code>--vnc-wss URL</code> (or <code>DEMO_VNC_WSS</code>), <code>--vnc-password</code> (or a non-empty <code>DEMO_VNC_PASSWORD</code>; sets <code>live.password_required</code>), <code>-m/--message</code>, <code>--commit</code>/<code>--push</code> (off by default).</p>
+<p>Options: <code>--image PATH</code>, <code>--build</code> (runs <code>cargo make iso-uefi-release</code> first), <code>--image-url URL</code> (absolute download URL recorded in <code>build.json</code>), <code>--with-image</code> (copy the image next to the page; only for hosts with space — the vhost is a 250 MiB tmpfs), <code>--no-upload</code> (only regenerate <code>build/demo/</code>), <code>--vnc-wss URL</code> (or <code>DEMO_VNC_WSS</code>), <code>--vnc-password</code> (or a non-empty <code>DEMO_VNC_PASSWORD</code>; sets <code>live.password_required</code>), <code>-m/--message</code>, <code>--commit</code>/<code>--push</code> (off by default).</p>
 <p>The script writes <code>build/demo/build.json</code> (git reference, image/kernel/bootloader hashes, QEMU config, live endpoint), then rsyncs only <code>docs-site/book/demo.html</code> and <code>build/demo/</code> to <code>${VHOST_REMOTE_PATH}/demo.html</code> and <code>${VHOST_REMOTE_PATH}/demo/</code>. It never touches the rest of the published site.</p>
 <p>Two server-side pieces keep the stream alive:</p>
 <ol>
 <li><code>tools/scripts/demo-vm.sh</code> runs the guest with OVMF (<code>-machine q35</code>, <code>-cpu qemu64</code>, VNC bound to <code>127.0.0.1</code>) and reports the <code>wss://</code> URL to pass as <code>--vnc-wss</code>. <code>--dry-run</code> prints the exact QEMU and websockify commands; <code>--detach</code> leaves both running (<code>build/demo/qemu.pid</code>, <code>build/demo/websockify.pid</code>).</li>
 <li>A TLS-terminating WebSocket endpoint in front of websockify — use websockify's own <code>--cert/--key</code>, or terminate TLS in nginx and proxy to <code>127.0.0.1:6080</code>. Browsers on an HTTPS page only accept <code>wss://</code>.</li>
 </ol>
-<p><code>build/demo/</code> is the single source of demo assets. <code>tools/scripts/build-docs-site.sh</code> re-injects <code>build/demo/*.json</code> and any image into <code>build/docs-site/demo/</code>, so a later <code>./publish-doc.sh</code> (which rsyncs the whole site with <code>--delete</code>) does not remove them. Run <code>./publish-demo.sh</code> again after each new image to refresh the build reference.</p>
+<p><code>build/demo/</code> is the single source of demo assets. <code>tools/scripts/build-docs-site.sh</code> re-injects <code>build/demo/*.json</code> into <code>build/docs-site/demo/</code>, so a later <code>./publish-doc.sh</code> (which rsyncs the whole site with <code>--delete</code>) does not remove them. Guest images are <strong>not</strong> served from the vhost (its <code>/var/www/ram_strat9</code> mount is a 250 MiB tmpfs): upload the ISO as a release asset (GitHub mirror or GitLab package registry) and pass its URL with <code>--image-url</code>. Run <code>./publish-demo.sh</code> again after each new image to refresh the build reference.</p>
 
                     </main>
 

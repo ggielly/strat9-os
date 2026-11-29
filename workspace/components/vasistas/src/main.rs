@@ -251,6 +251,10 @@ struct DisplayBackend {
     cursor_save: [u8; CURSOR_SAVE_BYTES],
     /// Set while `cursor_save` holds the pixels under the painted cursor.
     cursor_saved: bool,
+    /// Accepted cursor moves since boot (bounded motion logging).
+    motion_count: u32,
+    /// Composites since boot (one-shot startup logging).
+    composite_count: u32,
 }
 
 impl DisplayBackend {
@@ -264,6 +268,8 @@ impl DisplayBackend {
             cursor_drawn: false,
             cursor_save: [0; CURSOR_SAVE_BYTES],
             cursor_saved: false,
+            motion_count: 0,
+            composite_count: 0,
         }
     }
 
@@ -403,6 +409,19 @@ impl DisplayBackend {
             damage.include(rect);
         }
         self.send_damage_set(&damage);
+        let count = self.motion_count.wrapping_add(1);
+        self.motion_count = count;
+        if count <= 3 || count % 200 == 0 {
+            log(&format_args!("vasistas: motion #{} ({},{})", count, x, y));
+        }
+        if count == 1 {
+            if let Some(rect) = new {
+                log(&format_args!(
+                    "vasistas: cursor rect ({},{},{},{})",
+                    rect.x, rect.y, rect.w, rect.h
+                ));
+            }
+        }
         (x, y)
     }
 
@@ -458,6 +477,10 @@ impl DisplayBackend {
             damage.include(cursor);
         }
         self.send_damage_set(&damage);
+        log(&format_args!(
+            "vasistas: cursor at ({},{}) shape {} saved={} drawn={}",
+            self.cursor_x, self.cursor_y, self.cursor_shape, self.cursor_saved, self.cursor_drawn
+        ));
     }
 
     /// Fill one validated screen rect with [`BACKGROUND_COLOR`].
@@ -743,6 +766,14 @@ impl Backend for DisplayBackend {
             }
         }
         self.send_damage_set(&damage);
+        self.composite_count = self.composite_count.wrapping_add(1);
+        if self.composite_count == 1 {
+            log(&format_args!(
+                "vasistas: first composite rects={} cursor_was_drawn={}",
+                rects.len(),
+                cursor_was_drawn
+            ));
+        }
         Ok(())
     }
 
@@ -755,7 +786,12 @@ impl Backend for DisplayBackend {
         }
         let was_drawn = self.cursor_drawn;
         self.restore_cursor();
+        let was_shape = self.cursor_shape;
         self.cursor_shape = shape;
+        log(&format_args!(
+            "vasistas: cursor shape {} (was {}, drawn={})",
+            shape, was_shape, was_drawn
+        ));
         if !was_drawn {
             return;
         }

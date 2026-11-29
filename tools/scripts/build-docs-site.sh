@@ -203,12 +203,9 @@ touch "${SITE_DIR}/.nojekyll"
 if [[ -f "${ROOT_DIR}/build/demo/build.json" ]]; then
   mkdir -p "${SITE_DIR}/demo"
   cp "${ROOT_DIR}"/build/demo/*.json "${SITE_DIR}/demo/"
-  shopt -s nullglob
-  for image in "${ROOT_DIR}"/build/demo/*.iso "${ROOT_DIR}"/build/demo/*.img; do
-    cp "${image}" "${SITE_DIR}/demo/"
-  done
-  shopt -u nullglob
-  echo "==> Re-injected live demo assets into ${SITE_DIR}/demo/"
+  # Images are not re-injected here: the vhost is a 250 MiB tmpfs, so the
+  # guest image is linked from the build reference instead (see publish-demo.sh).
+  echo "==> Re-injected live demo build reference into ${SITE_DIR}/demo/"
 fi
 
 echo "==> Generating API index page"
