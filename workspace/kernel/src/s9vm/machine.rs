@@ -41,7 +41,8 @@ use super::{
     },
     exit::ExitClass,
     pit,
-    vcpu::{ExitInfo, Vcpu},
+    vcpu::ExitInfo,
+    backend::VcpuOps,
 };
 
 /// Length in bytes of the `CPUID` instruction (`0F A2`).
@@ -82,11 +83,11 @@ impl PhysMemory for HhdmMemory {
 }
 
 /// Guest context backed by a vCPU.
-struct VcpuGuest<'a> {
-    vcpu: &'a mut Vcpu,
+struct VcpuGuest<'a, V: VcpuOps> {
+    vcpu: &'a mut V,
 }
 
-impl GuestContext for VcpuGuest<'_> {
+impl<V: VcpuOps> GuestContext for VcpuGuest<'_, V> {
     fn gpr(&self, register: u8) -> u64 {
         self.vcpu.guest_gpr(register)
     }
@@ -316,7 +317,7 @@ impl Machine {
     ///
     /// # Safety
     /// The control block must be loaded and the guest must not be running.
-    pub unsafe fn service_devices(&mut self, vcpu: &mut Vcpu) {
+    pub unsafe fn service_devices<V: VcpuOps>(&mut self, vcpu: &mut V) {
         let Self {
             devices,
             memory,
@@ -343,9 +344,9 @@ impl Machine {
     ///
     /// The control block must be loaded and the guest must not be running:
     /// this is only called from an exit handler, before resuming.
-    pub unsafe fn handle(
+    pub unsafe fn handle<V: VcpuOps>(
         &mut self,
-        vcpu: &mut Vcpu,
+        vcpu: &mut V,
         apic: &mut LocalApic,
         exit: &ExitInfo,
     ) -> Result<bool, EmuError> {
@@ -391,7 +392,7 @@ impl Machine {
     ///
     /// Same contract as [`Machine::handle`]: the control block is loaded and
     /// the guest is not running.
-    unsafe fn replay_cpuid(&self, vcpu: &mut Vcpu) {
+    unsafe fn replay_cpuid<V: VcpuOps>(&self, vcpu: &mut V) {
         let mut guest = VcpuGuest { vcpu };
         let leaf = guest.gpr(0) as u32;
         let subleaf = guest.gpr(1) as u32;

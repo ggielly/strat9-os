@@ -48,9 +48,9 @@ use crate::{
         exit::ExitClass,
         fpu::FpuSwitch,
         guest::GuestState,
-        msr,
+        msr::{self, MsrModel},
         svm::{self, GuestGprs},
-        svm_caps::feature,
+        svm_caps::{self, feature},
         svm_state::{self, IOPM_BYTES, MSRPM_BYTES},
         svm_vmcb::{self, ctl, event_inj, exit_code, intercept3, save, tlb, NestedFault, Vmcb},
     },
@@ -223,6 +223,10 @@ pub struct SvmVcpu {
     guest_dr: [u64; 4],
     /// Flush generation of the ASID this vCPU has already honoured.
     seen_gen: u64,
+    /// Per-vCPU shadow of the modelled MSRs (see [`Self::sync_msr_state`]).
+    msr: MsrModel,
+    /// Root of the nested page table (`nCR3`).
+    ncr3: u64,
     asid: u32,
     flush_by_asid: bool,
     /// CPU of the previous entry; a change (or none) forces a TLB flush.
@@ -275,6 +279,8 @@ impl SvmVcpu {
             fpu,
             guest_dr: [0; 4],
             seen_gen: ASID_GEN[asid_slot(asid)].load(Ordering::SeqCst),
+            msr: MsrModel::new(),
+            ncr3,
             asid,
             flush_by_asid: caps.has(feature::FLUSH_BY_ASID),
             last_cpu: None,
@@ -325,7 +331,99 @@ impl SvmVcpu {
             r15: guest.r15,
         };
         self.guest = *guest;
+        // Seed the MSR shadows from the guest state supplied by policy, like
+        // the VT-x path does. The runtime `wrmsr` replay updates them and
+        // [`Self::sync_msr_state`] pushes them into the VMCB.
+        self.msr.set_efer(guest.efer);
+        self.msr.set_pat(guest.pat);
+        self.msr.set_segment_bases(guest.fs.base, guest.gs.base, 0);
+        self.msr.set_sysenter(
+            u64::from(guest.sysenter_cs),
+            guest.sysenter_esp,
+            guest.sysenter_eip,
+        );
         self.vmcb_mut().write32(ctl::CLEAN, 0);
+    }
+
+    /// Nested page table root (`nCR3`) of this vCPU.
+    pub fn nested_cr3(&self) -> u64 {
+        self.ncr3
+    }
+
+    /// True if the guest runs with paging enabled.
+    pub fn paging_enabled(&self) -> bool {
+        self.guest.cr0 & crate::s9vm::guest::CR0_PG != 0
+    }
+
+    /// Per-vCPU MSR shadow state.
+    pub fn msr_mut(&mut self) -> &mut MsrModel {
+        &mut self.msr
+    }
+
+    /// Interrupt-shadow state in the VT-x interruptibility encoding (bit 0 =
+    /// blocking by STI / MOV SS).
+    pub fn interruptibility(&self) -> u32 {
+        u32::from(self.vmcb().read64(ctl::INTERRUPT_SHADOW) & 1 != 0)
+    }
+
+    /// Pushes the MSR shadows into the VMCB.
+    ///
+    /// Must be called after a replayed `wrmsr` whose effect is `Efer`, `Pat`,
+    /// `SyscallTargets`, `SegmentBase` or `State`, before the next entry. Unlike
+    /// VT-x, the syscall targets and `KERNEL_GS_BASE` are real VMCB state here:
+    /// the guest's `syscall`/`swapgs` use them natively.
+    pub fn sync_msr_state(&mut self) {
+        let efer = self.msr.read(msr::IA32_EFER).unwrap_or(self.guest.efer);
+        let pat = self.msr.pat();
+        let (fs_base, gs_base, kernel_gs_base) = (
+            self.msr.fs_base(),
+            self.msr.gs_base(),
+            self.msr.kernel_gs_base(),
+        );
+        let (sysenter_cs, sysenter_esp, sysenter_eip) = self.msr.sysenter();
+        let targets = self.msr.syscall_targets();
+        self.guest.efer = efer;
+        self.guest.pat = pat;
+        self.guest.fs.base = fs_base;
+        self.guest.gs.base = gs_base;
+        self.guest.sysenter_cs = sysenter_cs as u32;
+        self.guest.sysenter_esp = sysenter_esp;
+        self.guest.sysenter_eip = sysenter_eip;
+        let vmcb = self.vmcb_mut();
+        vmcb.write64(save::EFER, efer | svm_caps::EFER_SVME);
+        vmcb.write64(save::G_PAT, pat);
+        vmcb.write64(save::FS + 8, fs_base);
+        vmcb.write64(save::GS + 8, gs_base);
+        vmcb.write64(save::KERNEL_GS_BASE, kernel_gs_base);
+        vmcb.write64(save::SYSENTER_CS, sysenter_cs);
+        vmcb.write64(save::SYSENTER_ESP, sysenter_esp);
+        vmcb.write64(save::SYSENTER_EIP, sysenter_eip);
+        vmcb.write64(save::STAR, targets.star);
+        vmcb.write64(save::LSTAR, targets.lstar);
+        vmcb.write64(save::CSTAR, targets.cstar);
+        vmcb.write64(save::SFMASK, targets.sfmask);
+        vmcb.write32(ctl::CLEAN, 0);
+    }
+
+    /// One-line dump of the guest state, for logs.
+    pub fn diagnostics(&self) -> alloc::string::String {
+        use alloc::format;
+        let vmcb = self.vmcb();
+        format!(
+            "exit={:#x} info1={:#x} info2={:#x} rip={:#x} rsp={:#x} rflags={:#x} \
+             cr0={:#x} cr3={:#x} cr4={:#x} efer={:#x} asid={}",
+            vmcb.exit_code(),
+            vmcb.read64(ctl::EXIT_INFO1),
+            vmcb.read64(ctl::EXIT_INFO2),
+            vmcb.read64(save::RIP),
+            vmcb.read64(save::RSP),
+            vmcb.read64(save::RFLAGS),
+            vmcb.read64(save::CR0),
+            vmcb.read64(save::CR3),
+            vmcb.read64(save::CR4),
+            vmcb.read64(save::EFER),
+            self.asid,
+        )
     }
 
     /// The guest state as of the last exit.
@@ -369,6 +467,10 @@ impl SvmVcpu {
     /// As [`Self::run`], with local interrupts disabled.
     unsafe fn run_irqs_off(&mut self) -> Result<SvmExit, SvmVcpuError> {
         let cpu = crate::arch::x86_64::percpu::current_cpu_index();
+        // The vCPU task can run on any CPU: enable SVM here on first use.
+        if !svm::is_activated(cpu) {
+            svm::activate_current_cpu().map_err(|_| SvmVcpuError::NotActivated)?;
+        }
         let host_vmcb = svm::host_vmcb_phys(cpu).ok_or(SvmVcpuError::NotActivated)?;
 
         let vmcb_pa = self.vmcb_phys();
@@ -448,6 +550,7 @@ impl SvmVcpu {
         };
         let int_info = vmcb.read32(ctl::EXIT_INT_INFO);
         let int_err = vmcb.read32(ctl::EXIT_INT_INFO_ERR);
+        let kernel_gs_base = vmcb.read64(save::KERNEL_GS_BASE);
 
         // Mirror the registers into the cached guest state.
         let mut guest = self.guest;
@@ -467,6 +570,11 @@ impl SvmVcpu {
         guest.r14 = self.regs.r14;
         guest.r15 = self.regs.r15;
         self.guest = guest;
+        // The guest changes these without an exit (`swapgs`, `wrfsbase`, paging
+        // enable setting `EFER.LMA`): mirror them so the shadows stay current.
+        self.msr.set_efer(guest.efer);
+        self.msr
+            .set_segment_bases(guest.fs.base, guest.gs.base, kernel_gs_base);
 
         // An exit that interrupted the delivery of an event (typically a
         // nested page fault) must re-deliver it on the next entry, otherwise

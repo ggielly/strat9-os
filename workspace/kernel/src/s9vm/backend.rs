@@ -1,0 +1,464 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
+//! s9vm : hardware backend abstraction (Intel VT-x or AMD-V).
+//!
+//! The world registry, the run loop and the device model of s9vm drive a vCPU
+//! through the API of [`Vcpu`] (VT-x). [`HwVcpu`] wraps either that vCPU or an
+//! [`SvmVcpu`] behind the same method names, so the callers stay written once.
+//! The `Vmx` variant forwards every call unchanged: the Intel path behaves as
+//! if the wrapper were not there.
+//!
+//! For AMD, exits are converted to the VT-x shape ([`super::svm_exit`]) and the
+//! few VT-x-only concepts are emulated or made no-ops:
+//!
+//! | VT-x concept | AMD-V counterpart |
+//! |---|---|
+//! | `load`/`clear`/`configure_host` (VMCS currency) | no-op: a VMCB is plain memory |
+//! | external-interrupt exiting | always on (`INTR` intercept) |
+//! | preemption timer | emulated from the TSC on `INTR` exits ([`SLICE_DIVISOR`]) |
+//! | interrupt-window exiting | `VINTR` intercept + virtual interrupt |
+
+use alloc::string::String;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use crate::s9vm::{
+    caps::HwCaps,
+    exit::{self, ExitReason},
+    guest::GuestState,
+    msr::MsrModel,
+    svm,
+    svm_exit,
+    svm_vcpu::{SvmVcpu, SvmVcpuError},
+    svm_vmcb::exit_code,
+    vcpu::{ExitInfo, Vcpu, VcpuError},
+    Backend,
+};
+
+/// Fraction of a second of guest time between two emulated preemption-timer
+/// exits on AMD (`1 / SLICE_DIVISOR` s). VT-x's default slice is of the same
+/// order (roughly 0.1-0.5 s).
+pub const SLICE_DIVISOR: u64 = 10;
+
+/// TSC frequency assumed when none was published (2 GHz).
+const FALLBACK_TSC_HZ: u64 = 2_000_000_000;
+
+/// The operations the device model needs from a vCPU, whatever the backend.
+pub trait VcpuOps {
+    /// Second-level translation root given to this vCPU (`EPTP` or `nCR3`).
+    fn second_level_pointer(&self) -> u64;
+    /// Guest state as of the last exit.
+    fn guest(&self) -> &GuestState;
+    /// True if the guest runs with paging enabled.
+    fn paging_enabled(&self) -> bool;
+    /// Reads a general-purpose register (x86 encoding order).
+    fn guest_gpr(&self, register: u8) -> u64;
+    /// Writes a general-purpose register.
+    ///
+    /// # Safety
+    /// The guest must not be running (exit handler).
+    unsafe fn set_guest_gpr(&mut self, register: u8, value: u64);
+    /// Sets the guest instruction pointer.
+    ///
+    /// # Safety
+    /// The guest must not be running (exit handler).
+    unsafe fn set_guest_rip(&mut self, rip: u64);
+    /// Per-vCPU MSR shadow model.
+    fn msr_mut(&mut self) -> &mut MsrModel;
+}
+
+impl VcpuOps for Vcpu {
+    fn second_level_pointer(&self) -> u64 {
+        Vcpu::second_level_pointer(self)
+    }
+    fn guest(&self) -> &GuestState {
+        Vcpu::guest(self)
+    }
+    fn paging_enabled(&self) -> bool {
+        Vcpu::paging_enabled(self)
+    }
+    fn guest_gpr(&self, register: u8) -> u64 {
+        Vcpu::guest_gpr(self, register)
+    }
+    unsafe fn set_guest_gpr(&mut self, register: u8, value: u64) {
+        // SAFETY: caller contract.
+        unsafe { Vcpu::set_guest_gpr(self, register, value) }
+    }
+    unsafe fn set_guest_rip(&mut self, rip: u64) {
+        // SAFETY: caller contract.
+        unsafe { Vcpu::set_guest_rip(self, rip) }
+    }
+    fn msr_mut(&mut self) -> &mut MsrModel {
+        Vcpu::msr_mut(self)
+    }
+}
+
+/// An AMD vCPU plus the state of its emulated preemption timer.
+pub struct SvmBackendVcpu {
+    vcpu: SvmVcpu,
+    /// TSC at the start of the current time slice (`configure`).
+    slice_start: u64,
+}
+
+/// A virtual CPU of either backend.
+pub enum HwVcpu {
+    /// Intel VT-x.
+    Vmx(Vcpu),
+    /// AMD-V.
+    Svm(SvmBackendVcpu),
+}
+
+impl From<SvmVcpuError> for VcpuError {
+    fn from(value: SvmVcpuError) -> Self {
+        match value {
+            SvmVcpuError::OutOfMemory => VcpuError::OutOfMemory,
+            SvmVcpuError::InterruptNotDeliverable => VcpuError::InterruptNotDeliverable,
+            other => VcpuError::Svm(other),
+        }
+    }
+}
+
+/// Next ASID to hand out; wraps within the CPU's range.
+static NEXT_ASID: AtomicU32 = AtomicU32::new(0);
+
+/// Allocates a guest ASID in `1..=max_guest_asid`.
+///
+/// ASIDs are recycled when the range is exhausted: two live vCPUs may then
+/// share one, which the entry path tolerates by flushing whenever the VMCB that
+/// ran last on a CPU differs.
+fn allocate_asid() -> u32 {
+    let max = svm::detect().max_guest_asid().max(1);
+    1 + NEXT_ASID.fetch_add(1, Ordering::Relaxed) % max
+}
+
+impl HwVcpu {
+    /// Creates the hardware context of a vCPU for the active backend.
+    ///
+    /// `pointer` is the value given by `WorldMemory::second_level_pointer`:
+    /// an `EPTP` on Intel, the `nCR3` on AMD.
+    pub fn new(caps: &HwCaps, pointer: u64) -> Result<Self, VcpuError> {
+        match crate::s9vm::backend() {
+            Backend::Svm => {
+                let vcpu = SvmVcpu::new(pointer, allocate_asid())?;
+                Ok(Self::Svm(SvmBackendVcpu {
+                    vcpu,
+                    slice_start: 0,
+                }))
+            }
+            _ => Ok(Self::Vmx(Vcpu::new(caps, pointer)?)),
+        }
+    }
+
+    /// True once the guest has been entered at least once.
+    pub fn entered(&self) -> bool {
+        match self {
+            Self::Vmx(v) => v.entered(),
+            Self::Svm(s) => s.vcpu.entered(),
+        }
+    }
+
+    /// Makes the hardware context current on this CPU.
+    ///
+    /// # Safety
+    /// VT-x: active on this CPU, vCPU not running.
+    pub unsafe fn load(&mut self) -> Result<(), VcpuError> {
+        match self {
+            // SAFETY: caller contract.
+            Self::Vmx(v) => unsafe { v.load() },
+            // A VMCB is plain memory: there is nothing to make current.
+            Self::Svm(_) => Ok(()),
+        }
+    }
+
+    /// Releases the hardware context (VMCS `VMCLEAR`).
+    ///
+    /// # Safety
+    /// VT-x: active on this CPU, vCPU not running.
+    pub unsafe fn clear(&mut self) -> Result<(), VcpuError> {
+        match self {
+            // SAFETY: caller contract.
+            Self::Vmx(v) => unsafe { v.clear() },
+            Self::Svm(_) => Ok(()),
+        }
+    }
+
+    /// Writes the host-state fields.
+    ///
+    /// # Safety
+    /// VT-x: the control block must be loaded.
+    pub unsafe fn configure_host(&mut self) -> Result<(), VcpuError> {
+        match self {
+            // SAFETY: caller contract.
+            Self::Vmx(v) => unsafe { v.configure_host() },
+            // `vmrun`/`vmsave` handle the host state themselves.
+            Self::Svm(_) => Ok(()),
+        }
+    }
+
+    /// Imports the architectural state the guest produced since the last RUN.
+    ///
+    /// # Safety
+    /// VT-x: the control block must be loaded and the guest inactive.
+    pub unsafe fn refresh_system_state(&mut self) -> Result<(), VcpuError> {
+        match self {
+            // SAFETY: caller contract.
+            Self::Vmx(v) => unsafe { v.refresh_system_state() },
+            // The state is mirrored out of the VMCB at every exit already.
+            Self::Svm(_) => Ok(()),
+        }
+    }
+
+    /// Writes the guest state and the execution controls.
+    ///
+    /// # Safety
+    /// VT-x: the control block must be loaded.
+    pub unsafe fn configure(&mut self, caps: &HwCaps, guest: &GuestState) -> Result<(), VcpuError> {
+        match self {
+            // SAFETY: caller contract.
+            Self::Vmx(v) => unsafe { v.configure(caps, guest) },
+            Self::Svm(s) => {
+                s.vcpu.configure(guest);
+                s.slice_start = core::arch::x86_64::_rdtsc();
+                Ok(())
+            }
+        }
+    }
+
+    /// Queues an NMI for the next entry.
+    ///
+    /// # Safety
+    /// VT-x: the control block must be loaded and the guest inactive.
+    pub unsafe fn inject_nmi(&mut self) -> Result<(), VcpuError> {
+        match self {
+            // SAFETY: caller contract.
+            Self::Vmx(v) => unsafe { v.inject_nmi() },
+            Self::Svm(s) => s.vcpu.inject_nmi().map_err(VcpuError::from),
+        }
+    }
+
+    /// Queues an external interrupt for the next entry.
+    ///
+    /// # Safety
+    /// VT-x: the control block must be loaded and the guest inactive.
+    pub unsafe fn inject_interrupt(&mut self, vector: u8) -> Result<(), VcpuError> {
+        match self {
+            // SAFETY: caller contract.
+            Self::Vmx(v) => unsafe { v.inject_interrupt(vector) },
+            Self::Svm(s) => s.vcpu.inject_interrupt(vector).map_err(VcpuError::from),
+        }
+    }
+
+    /// Arms or disarms interrupt-window exiting. Returns whether the control
+    /// is armed as requested.
+    ///
+    /// # Safety
+    /// VT-x: the control block must be loaded and the guest inactive.
+    pub unsafe fn set_interrupt_window_exiting(
+        &mut self,
+        caps: &HwCaps,
+        enabled: bool,
+    ) -> Result<bool, VcpuError> {
+        match self {
+            // SAFETY: caller contract.
+            Self::Vmx(v) => unsafe { v.set_interrupt_window_exiting(caps, enabled) },
+            Self::Svm(s) => {
+                s.vcpu.set_interrupt_window_exiting(enabled);
+                Ok(enabled)
+            }
+        }
+    }
+
+    /// Re-arms external-interrupt exiting.
+    ///
+    /// # Safety
+    /// VT-x: the control block must be loaded and the guest inactive.
+    pub unsafe fn set_external_interrupt_exiting(
+        &mut self,
+        caps: &HwCaps,
+        enabled: bool,
+    ) -> Result<bool, VcpuError> {
+        match self {
+            // SAFETY: caller contract.
+            Self::Vmx(v) => unsafe { v.set_external_interrupt_exiting(caps, enabled) },
+            // The `INTR` intercept is part of the base controls and cannot be
+            // turned off: a host IRQ must never reach the guest IDT.
+            Self::Svm(_) => Ok(true),
+        }
+    }
+
+    /// Interruptibility state (bit 0: STI / MOV-SS blocking).
+    ///
+    /// # Safety
+    /// VT-x: the control block must be loaded.
+    pub unsafe fn interruptibility(&self) -> Result<u32, VcpuError> {
+        match self {
+            // SAFETY: caller contract.
+            Self::Vmx(v) => unsafe { v.interruptibility() },
+            Self::Svm(s) => Ok(s.vcpu.interruptibility()),
+        }
+    }
+
+    /// Enters the guest and returns on the next exit, in the VT-x shape.
+    ///
+    /// # Safety
+    /// VT-x: the control block must be loaded. AMD-V: nothing beyond the
+    /// activation, which is done on demand on the current CPU.
+    pub unsafe fn run(&mut self) -> Result<ExitInfo, VcpuError> {
+        match self {
+            // SAFETY: caller contract.
+            Self::Vmx(v) => unsafe { v.run() },
+            Self::Svm(s) => {
+                // SAFETY: the VMCB, NPT and permission maps belong to this vCPU.
+                let raw = unsafe { s.vcpu.run() }?;
+                let rip = s.vcpu.guest().rip;
+                let mut translated =
+                    svm_exit::translate(raw.code, raw.info1, raw.info2, rip, raw.next_rip);
+                // VT-x bounds a guest's slice with the preemption timer; AMD-V
+                // has none. A host interrupt exit is the only point where the
+                // kernel regains control from a guest that never exits by
+                // itself, so it doubles as the slice boundary.
+                if raw.code == exit_code::INTR && slice_expired(s.slice_start) {
+                    translated.reason = ExitReason {
+                        reason: exit::PREEMPTION_TIMER,
+                        entry_failed: false,
+                    };
+                    s.slice_start = core::arch::x86_64::_rdtsc();
+                }
+                let interrupt_info = if raw.code == exit_code::NMI {
+                    exit::nmi_info()
+                } else {
+                    0
+                };
+                Ok(ExitInfo {
+                    raw_reason: translated.reason.raw(),
+                    reason: translated.reason,
+                    qualification: translated.qualification,
+                    guest_physical_address: translated.guest_physical_address,
+                    interrupt_info,
+                    vectoring_info: 0,
+                    vectoring_error: 0,
+                    instruction_length: translated.instruction_length,
+                    instruction_info: 0,
+                    entry_failed: translated.reason.entry_failed,
+                })
+            }
+        }
+    }
+
+    /// Pushes the MSR shadows into the hardware state.
+    ///
+    /// # Safety
+    /// VT-x: the control block must be loaded and the guest inactive.
+    pub unsafe fn sync_msr_state(&mut self) -> Result<(), VcpuError> {
+        match self {
+            // SAFETY: caller contract.
+            Self::Vmx(v) => unsafe { v.sync_msr_state() },
+            Self::Svm(s) => {
+                s.vcpu.sync_msr_state();
+                Ok(())
+            }
+        }
+    }
+
+    /// Dump of the hardware state, for failure logs.
+    ///
+    /// # Safety
+    /// VT-x: the control block must be loaded.
+    pub unsafe fn guest_diagnostics(&self) -> String {
+        match self {
+            // SAFETY: caller contract.
+            Self::Vmx(v) => unsafe { v.guest_diagnostics() },
+            Self::Svm(s) => s.vcpu.diagnostics(),
+        }
+    }
+
+    /// The VT-x vCPU, if that is the active backend (DOS boot and the VT-x
+    /// self-tests need VT-x specifics).
+    pub fn as_vmx(&self) -> Option<&Vcpu> {
+        match self {
+            Self::Vmx(v) => Some(v),
+            Self::Svm(_) => None,
+        }
+    }
+
+    /// Invalidates the guest TLB after a second-level mapping change.
+    pub fn flush_second_level(&mut self) {
+        if let Self::Svm(s) = self {
+            s.vcpu.request_tlb_flush();
+        }
+    }
+}
+
+/// True when the emulated slice (`1 / SLICE_DIVISOR` s of TSC) has elapsed.
+fn slice_expired(start: u64) -> bool {
+    let hz = crate::s9vm::tsc::get()
+        .map(|frequency| frequency.hz())
+        .unwrap_or(FALLBACK_TSC_HZ);
+    crate::arch::x86_64::rdtsc().wrapping_sub(start) >= hz / SLICE_DIVISOR
+}
+
+impl VcpuOps for HwVcpu {
+    fn second_level_pointer(&self) -> u64 {
+        match self {
+            Self::Vmx(v) => v.second_level_pointer(),
+            Self::Svm(s) => s.vcpu.nested_cr3(),
+        }
+    }
+    fn guest(&self) -> &GuestState {
+        match self {
+            Self::Vmx(v) => v.guest(),
+            Self::Svm(s) => s.vcpu.guest(),
+        }
+    }
+    fn paging_enabled(&self) -> bool {
+        match self {
+            Self::Vmx(v) => v.paging_enabled(),
+            Self::Svm(s) => s.vcpu.paging_enabled(),
+        }
+    }
+    fn guest_gpr(&self, register: u8) -> u64 {
+        match self {
+            Self::Vmx(v) => v.guest_gpr(register),
+            Self::Svm(s) => s.vcpu.guest_gpr(register),
+        }
+    }
+    unsafe fn set_guest_gpr(&mut self, register: u8, value: u64) {
+        match self {
+            // SAFETY: caller contract.
+            Self::Vmx(v) => unsafe { v.set_guest_gpr(register, value) },
+            Self::Svm(s) => s.vcpu.set_guest_gpr(register, value),
+        }
+    }
+    unsafe fn set_guest_rip(&mut self, rip: u64) {
+        match self {
+            // SAFETY: caller contract.
+            Self::Vmx(v) => unsafe { v.set_guest_rip(rip) },
+            Self::Svm(s) => s.vcpu.set_guest_rip(rip),
+        }
+    }
+    fn msr_mut(&mut self) -> &mut MsrModel {
+        match self {
+            Self::Vmx(v) => v.msr_mut(),
+            Self::Svm(s) => s.vcpu.msr_mut(),
+        }
+    }
+}
