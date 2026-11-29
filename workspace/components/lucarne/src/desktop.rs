@@ -1,0 +1,832 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
+//! In-process window desktop for Lucarne.
+//!
+//! The Vasistas session only owns ONE full-screen surface: the per-session
+//! pixel quota is 8 MiB and a 1600x600 XRGB buffer is already 3.84 MB, so two
+//! ping-pong buffers take 7.68 MB and a second surface does not fit. Every
+//! window is therefore a rectangle painted into the desktop surface, in
+//! z-order, instead of a compositor surface.
+//!
+//! This module owns window state (placement, z-order, focus, drag/resize,
+//! minimize/maximize) and the full-frame painter. `main.rs` stays the event
+//! loop; it feeds pointer/text input here and commits the damage returned.
+
+use alloc::vec::Vec;
+
+use lucarne_theme::{
+    cde,
+    serenity::{self, Metrics, Palette, Rect as ThemeRect, Target as ThemeTarget},
+    Cde, Serenity, Theme,
+};
+use terminal_core::TerminalCore;
+use vasistas_protocol::Rect;
+
+use crate::renderer::{self, CELL_H, CELL_W};
+
+/// Terminal grid size in cells.
+pub const COLS: usize = 80;
+pub const ROWS: usize = 25;
+
+/// Terminal content area in pixels (independent of the frame).
+pub const CONTENT_W: u32 = (COLS * CELL_W) as u32;
+pub const CONTENT_H: u32 = (ROWS * CELL_H) as u32;
+
+pub const DEFAULT_FG: u32 = 0xE2E8F0;
+pub const DEFAULT_BG: u32 = 0x12161E;
+
+/// Drop shadow / bevel margin included in a window's damage rect.
+const SHADOW: i32 = 6;
+/// Serenity taskbar height; CDE uses `cde::PANEL_H`.
+const SERENITY_TASKBAR_H: u32 = 22;
+/// Bottom-right resize grip, in pixels.
+const GRIP: i32 = 12;
+/// Minimum demo content size.
+const DEMO_MIN_W: u32 = 320;
+const DEMO_MIN_H: u32 = 200;
+/// Demo window content size when opened.
+const DEMO_OPEN_W: u32 = 360;
+const DEMO_OPEN_H: u32 = 240;
+/// Cascade step and base origin for new windows.
+const CASCADE_BASE: i32 = 48;
+const CASCADE_STEP: i32 = 24;
+
+/// Desktop look. Build-time switch: `Theme` is not object-safe (generic draw
+/// methods), so the theme is selected by this enum and dispatched with `match`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThemeKind {
+    Serenity,
+    Cde,
+}
+
+const THEME: ThemeKind = ThemeKind::Cde;
+
+/// Frame metrics of the selected theme.
+fn metrics() -> Metrics {
+    match THEME {
+        ThemeKind::Serenity => Serenity.metrics(),
+        ThemeKind::Cde => Cde.metrics(),
+    }
+}
+
+/// Height of the bottom panel/taskbar for the selected theme.
+pub fn panel_h() -> u32 {
+    match THEME {
+        ThemeKind::Serenity => SERENITY_TASKBAR_H,
+        ThemeKind::Cde => cde::PANEL_H,
+    }
+}
+
+/// Extra pixel that Serenity's `content_rect` reserves under the title bar.
+fn content_extra() -> u32 {
+    match THEME {
+        ThemeKind::Serenity => 1,
+        ThemeKind::Cde => 0,
+    }
+}
+
+/// One window, drawn in-process into the desktop surface.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WinKind {
+    Terminal,
+    Demo(&'static str),
+}
+
+/// Z-order is the `wins` order: last is top.
+pub struct Win {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub title: [u8; 32],
+    pub tlen: u8,
+    pub kind: WinKind,
+    pub minimized: bool,
+    pub maximized: bool,
+    /// Frame rect remembered across maximize.
+    restore: Option<(i32, i32, u32, u32)>,
+}
+
+impl Win {
+    fn new(x: i32, y: i32, w: u32, h: u32, kind: WinKind, title: &str) -> Self {
+        let mut win = Self {
+            x,
+            y,
+            w,
+            h,
+            title: [0; 32],
+            tlen: 0,
+            kind,
+            minimized: false,
+            maximized: false,
+            restore: None,
+        };
+        win.set_title(title);
+        win
+    }
+
+    fn set_title(&mut self, title: &str) {
+        let bytes = title.as_bytes();
+        let len = bytes.len().min(self.title.len() - 1);
+        self.title[..len].copy_from_slice(&bytes[..len]);
+        self.tlen = len as u8;
+    }
+
+    fn title_str(&self) -> &str {
+        core::str::from_utf8(&self.title[..self.tlen as usize]).unwrap_or("")
+    }
+
+    fn frame(&self) -> ThemeRect {
+        ThemeRect {
+            x: self.x,
+            y: self.y,
+            w: self.w,
+            h: self.h,
+        }
+    }
+
+    fn content(&self) -> ThemeRect {
+        match THEME {
+            ThemeKind::Serenity => serenity::content_rect(self.frame(), metrics()),
+            ThemeKind::Cde => {
+                let b = cde::BORDER;
+                ThemeRect {
+                    x: self.x + b as i32,
+                    y: self.y + b as i32 + cde::TITLE_H as i32,
+                    w: self.w.saturating_sub(2 * b),
+                    h: self.h.saturating_sub(2 * b).saturating_sub(cde::TITLE_H),
+                }
+            }
+        }
+    }
+
+    /// Frame rect grown by the drop shadow, in surface coordinates.
+    fn damage_rect(&self) -> Rect {
+        Rect {
+            x: self.x - SHADOW,
+            y: self.y - SHADOW,
+            w: self.w + 2 * SHADOW as u32,
+            h: self.h + 2 * SHADOW as u32,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DragKind {
+    Move,
+    Resize,
+}
+
+#[derive(Clone, Copy)]
+struct Drag {
+    index: usize,
+    off_x: i32,
+    off_y: i32,
+    kind: DragKind,
+}
+
+pub struct Desktop {
+    pub wins: Vec<Win>,
+    pub focus: Option<usize>,
+    drag: Option<Drag>,
+    screen_w: u32,
+    screen_h: u32,
+}
+
+/// Accumulated damage of one input batch: at most two rects, else full.
+pub struct Damage {
+    pub full: bool,
+    pub any: bool,
+    pub rects: [Rect; 2],
+    pub count: usize,
+    w: u32,
+    h: u32,
+}
+
+impl Damage {
+    pub fn new(w: u32, h: u32) -> Self {
+        Self {
+            full: false,
+            any: false,
+            rects: [Rect::default(); 2],
+            count: 0,
+            w,
+            h,
+        }
+    }
+
+    pub fn set_full(&mut self) {
+        self.full = true;
+        self.any = true;
+    }
+
+    pub fn add(&mut self, rect: Rect) {
+        if self.full {
+            return;
+        }
+        let x0 = rect.x.max(0) as i64;
+        let y0 = rect.y.max(0) as i64;
+        let x1 = (rect.x as i64 + rect.w as i64).min(self.w as i64);
+        let y1 = (rect.y as i64 + rect.h as i64).min(self.h as i64);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let r = Rect {
+            x: x0 as i32,
+            y: y0 as i32,
+            w: (x1 - x0) as u32,
+            h: (y1 - y0) as u32,
+        };
+        self.any = true;
+        if self.count == 0 {
+            self.rects[0] = r;
+            self.count = 1;
+            return;
+        }
+        for slot in 0..self.count {
+            if intersects(self.rects[slot], r) {
+                self.rects[slot] = union(self.rects[slot], r);
+                return;
+            }
+        }
+        if self.count < self.rects.len() {
+            self.rects[self.count] = r;
+            self.count += 1;
+        } else {
+            self.set_full();
+        }
+    }
+
+    pub fn merge(&mut self, other: Damage) {
+        if other.full {
+            self.set_full();
+            return;
+        }
+        if !other.any {
+            return;
+        }
+        for slot in 0..other.count {
+            self.add(other.rects[slot]);
+        }
+        self.any = true;
+    }
+}
+
+fn intersects(a: Rect, b: Rect) -> bool {
+    a.x < b.x + b.w as i32
+        && b.x < a.x + a.w as i32
+        && a.y < b.y + b.h as i32
+        && b.y < a.y + a.h as i32
+}
+
+fn union(a: Rect, b: Rect) -> Rect {
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    let right = (a.x + a.w as i32).max(b.x + b.w as i32);
+    let bottom = (a.y + a.h as i32).max(b.y + b.h as i32);
+    Rect {
+        x,
+        y,
+        w: (right - x) as u32,
+        h: (bottom - y) as u32,
+    }
+}
+
+fn point_in(rect: ThemeRect, px: i32, py: i32) -> bool {
+    px >= rect.x && py >= rect.y && px < rect.x + rect.w as i32 && py < rect.y + rect.h as i32
+}
+
+fn frame_size(content_w: u32, content_h: u32) -> (u32, u32) {
+    let m = metrics();
+    (
+        content_w + 2 * m.border,
+        content_h + 2 * m.border + m.title_h + content_extra(),
+    )
+}
+
+fn min_frame(kind: WinKind) -> (u32, u32) {
+    match kind {
+        // The grid is a single 80x25 instance shared by the terminal window;
+        // the frame may never be smaller than the grid it renders.
+        WinKind::Terminal => frame_size(CONTENT_W, CONTENT_H),
+        WinKind::Demo(_) => frame_size(DEMO_MIN_W, DEMO_MIN_H),
+    }
+}
+
+fn open_content(kind: WinKind) -> (u32, u32) {
+    match kind {
+        WinKind::Terminal => (CONTENT_W, CONTENT_H),
+        WinKind::Demo(_) => (DEMO_OPEN_W, DEMO_OPEN_H),
+    }
+}
+
+/// Map a CDE icon name onto the window it opens.
+fn kind_for_icon(name: &'static str) -> WinKind {
+    if name == "Terminal" {
+        WinKind::Terminal
+    } else {
+        WinKind::Demo(name)
+    }
+}
+
+impl Desktop {
+    pub fn new(screen_w: u32, screen_h: u32) -> Self {
+        Self {
+            wins: Vec::new(),
+            focus: None,
+            drag: None,
+            screen_w,
+            screen_h,
+        }
+    }
+
+    fn damage(&self) -> Damage {
+        Damage::new(self.screen_w, self.screen_h)
+    }
+
+    fn clamp_x(&self, x: i32, w: u32) -> i32 {
+        let max = (self.screen_w.saturating_sub(w)) as i32;
+        x.clamp(0, max.max(0))
+    }
+
+    fn clamp_y(&self, y: i32, h: u32) -> i32 {
+        let max = (self.screen_h.saturating_sub(panel_h()).saturating_sub(h)) as i32;
+        y.clamp(0, max.max(0))
+    }
+
+    /// Open a window of `kind`, or restore/raise/focus the existing one.
+    pub fn open(&mut self, kind: WinKind, title: &'static str) -> Damage {
+        if let Some(index) = self.wins.iter().position(|w| w.kind == kind) {
+            let mut dmg = self.damage();
+            if self.wins[index].minimized {
+                self.wins[index].minimized = false;
+                dmg.set_full();
+            }
+            let (raised, _) = self.focus_and_raise(index);
+            dmg.merge(raised);
+            return dmg;
+        }
+
+        let (cw, ch) = open_content(kind);
+        let (w, h) = frame_size(cw, ch);
+        let step = CASCADE_BASE + CASCADE_STEP * self.wins.len() as i32;
+        let x = self.clamp_x(step, w);
+        let y = self.clamp_y(step, h);
+        self.wins.push(Win::new(x, y, w, h, kind, title));
+        self.focus = Some(self.wins.len() - 1);
+
+        let mut dmg = self.damage();
+        dmg.set_full();
+        dmg
+    }
+
+    /// Raise `index` to the top and focus it. Returns the damage and its new
+    /// index (it may move).
+    fn focus_and_raise(&mut self, index: usize) -> (Damage, usize) {
+        let mut dmg = self.damage();
+        let is_top = index + 1 == self.wins.len();
+        if self.focus == Some(index) && is_top {
+            return (dmg, index);
+        }
+        if let Some(old) = self.focus {
+            if old != index {
+                if let Some(win) = self.wins.get(old) {
+                    if !win.minimized {
+                        dmg.add(win.damage_rect());
+                    }
+                }
+            }
+        }
+        dmg.add(self.wins[index].damage_rect());
+        let new_index = if is_top {
+            index
+        } else {
+            let win = self.wins.remove(index);
+            self.wins.push(win);
+            self.wins.len() - 1
+        };
+        self.focus = Some(new_index);
+        (dmg, new_index)
+    }
+
+    fn window_at(&self, px: i32, py: i32) -> Option<usize> {
+        self.wins
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, w)| !w.minimized && point_in(w.frame(), px, py))
+            .map(|(i, _)| i)
+    }
+
+    fn close(&mut self, index: usize, dmg: &mut Damage) {
+        if index >= self.wins.len() {
+            return;
+        }
+        let win = self.wins.remove(index);
+        dmg.add(win.damage_rect());
+        match self.focus {
+            Some(f) if f == index => self.focus = None,
+            Some(f) if f > index => self.focus = Some(f - 1),
+            _ => {}
+        }
+        self.drag = None;
+    }
+
+    fn minimize(&mut self, index: usize, dmg: &mut Damage) {
+        if let Some(win) = self.wins.get_mut(index) {
+            win.minimized = true;
+        }
+        if self.focus == Some(index) {
+            self.focus = None;
+        }
+        self.drag = None;
+        // The window vanished and whatever it covered (panel included) must
+        // be fully repainted.
+        dmg.set_full();
+    }
+
+    fn maximize(&mut self, index: usize, dmg: &mut Damage) {
+        let old = self.wins[index].damage_rect();
+        {
+            let win = &mut self.wins[index];
+            if win.maximized {
+                if let Some((x, y, w, h)) = win.restore.take() {
+                    win.x = x;
+                    win.y = y;
+                    win.w = w;
+                    win.h = h;
+                }
+                win.maximized = false;
+            } else {
+                win.restore = Some((win.x, win.y, win.w, win.h));
+                win.x = 0;
+                win.y = 0;
+                win.w = self.screen_w;
+                win.h = self.screen_h.saturating_sub(panel_h());
+                win.maximized = true;
+            }
+        }
+        let new = self.wins[index].damage_rect();
+        dmg.add(old);
+        dmg.add(new);
+    }
+
+    /// CDE system-button rect by index (0 = minimize, 1 = maximize,
+    /// 2 = close), matching `cde::draw_window`'s layout.
+    fn cde_button(&self, index: usize, which: i32) -> ThemeRect {
+        let win = &self.wins[index];
+        let (cx, cy, w, h) = cde::close_button_rect(win.x, win.y, win.w);
+        let step = (cde::SYS_BTN + cde::SYS_GAP) as i32;
+        ThemeRect {
+            x: cx - (2 - which) * step,
+            y: cy,
+            w,
+            h,
+        }
+    }
+
+    /// Handle a primary-button press at surface coordinates.
+    pub fn pointer_press(&mut self, px: i32, py: i32) -> Damage {
+        let mut dmg = self.damage();
+
+        // The panel/taskbar is above every window and never occluded.
+        let panel_y = self.screen_h.saturating_sub(panel_h()) as i32;
+        if py >= panel_y {
+            if THEME == ThemeKind::Cde {
+                if let Some(icon) = cde::front_panel_icon_at(self.screen_h, px, py) {
+                    return self.open(kind_for_icon(icon.name), icon.name);
+                }
+            }
+            return dmg;
+        }
+
+        let Some(index) = self.window_at(px, py) else {
+            if THEME == ThemeKind::Cde {
+                if let Some(icon) = cde::desktop_icon_at(px, py) {
+                    return self.open(kind_for_icon(icon.name), icon.name);
+                }
+            }
+            if let Some(old) = self.focus.take() {
+                if let Some(win) = self.wins.get(old) {
+                    dmg.add(win.damage_rect());
+                }
+            }
+            return dmg;
+        };
+
+        let (raised, index) = self.focus_and_raise(index);
+        dmg.merge(raised);
+
+        let frame = self.wins[index].frame();
+        let grip = ThemeRect {
+            x: frame.x + frame.w as i32 - GRIP,
+            y: frame.y + frame.h as i32 - GRIP,
+            w: GRIP as u32,
+            h: GRIP as u32,
+        };
+
+        match THEME {
+            ThemeKind::Serenity => {
+                let m = metrics();
+                if serenity::hit_button(frame, m, serenity::ButtonKind::Close, px, py) {
+                    self.close(index, &mut dmg);
+                } else if serenity::hit_button(frame, m, serenity::ButtonKind::Maximize, px, py) {
+                    self.maximize(index, &mut dmg);
+                } else if serenity::hit_button(frame, m, serenity::ButtonKind::Minimize, px, py) {
+                    self.minimize(index, &mut dmg);
+                } else if point_in(serenity::titlebar_rect(frame, m), px, py) {
+                    self.start_drag(index, px, py, DragKind::Move);
+                } else if point_in(grip, px, py) {
+                    self.start_drag(index, px, py, DragKind::Resize);
+                }
+            }
+            ThemeKind::Cde => {
+                if point_in(self.cde_button(index, 2), px, py) {
+                    self.close(index, &mut dmg);
+                } else if point_in(self.cde_button(index, 1), px, py) {
+                    self.maximize(index, &mut dmg);
+                } else if point_in(self.cde_button(index, 0), px, py) {
+                    self.minimize(index, &mut dmg);
+                } else if point_in(serenity::titlebar_rect(frame, metrics()), px, py)
+                    || (px >= frame.x + cde::BORDER as i32
+                        && px < frame.x + frame.w as i32 - cde::BORDER as i32
+                        && py >= frame.y + cde::BORDER as i32
+                        && py < frame.y + cde::BORDER as i32 + cde::TITLE_H as i32)
+                {
+                    self.start_drag(index, px, py, DragKind::Move);
+                } else if point_in(grip, px, py) {
+                    self.start_drag(index, px, py, DragKind::Resize);
+                }
+            }
+        }
+        dmg
+    }
+
+    fn start_drag(&mut self, index: usize, px: i32, py: i32, kind: DragKind) {
+        let win = &self.wins[index];
+        self.drag = Some(Drag {
+            index,
+            off_x: px - win.x,
+            off_y: py - win.y,
+            kind,
+        });
+    }
+
+    /// Absolute pointer motion: move or resize the active drag, if any.
+    pub fn pointer_motion(&mut self, px: i32, py: i32) -> Damage {
+        let mut dmg = self.damage();
+        let Some(drag) = self.drag else {
+            return dmg;
+        };
+        if drag.index >= self.wins.len() {
+            self.drag = None;
+            return dmg;
+        }
+        let old = self.wins[drag.index].damage_rect();
+        match drag.kind {
+            DragKind::Move => {
+                let x = self.clamp_x(px - drag.off_x, self.wins[drag.index].w);
+                let y = self.clamp_y(py - drag.off_y, self.wins[drag.index].h);
+                let win = &mut self.wins[drag.index];
+                if win.x == x && win.y == y {
+                    return dmg;
+                }
+                win.x = x;
+                win.y = y;
+            }
+            DragKind::Resize => {
+                let win = &mut self.wins[drag.index];
+                if win.maximized {
+                    return dmg;
+                }
+                let (min_w, min_h) = min_frame(win.kind);
+                let max_w = self.screen_w.saturating_sub(win.x.max(0) as u32).max(min_w);
+                let max_h = self
+                    .screen_h
+                    .saturating_sub(panel_h())
+                    .saturating_sub(win.y.max(0) as u32)
+                    .max(min_h);
+                let w = (px - win.x).clamp(min_w as i32, max_w as i32) as u32;
+                let h = (py - win.y).clamp(min_h as i32, max_h as i32) as u32;
+                if win.w == w && win.h == h {
+                    return dmg;
+                }
+                win.w = w;
+                win.h = h;
+            }
+        }
+        let new = self.wins[drag.index].damage_rect();
+        dmg.add(old);
+        dmg.add(new);
+        dmg
+    }
+
+    /// End any drag/resize on button release.
+    pub fn pointer_release(&mut self) -> Damage {
+        self.drag = None;
+        self.damage()
+    }
+
+    pub fn terminal_focused(&self) -> bool {
+        match self.focus {
+            Some(index) => self
+                .wins
+                .get(index)
+                .map_or(false, |w| w.kind == WinKind::Terminal && !w.minimized),
+            None => false,
+        }
+    }
+
+    /// Top-left of the terminal content area, when the terminal is visible.
+    pub fn terminal_origin(&self) -> Option<(u32, u32)> {
+        let win = self.wins.iter().find(|w| w.kind == WinKind::Terminal)?;
+        if win.minimized {
+            return None;
+        }
+        let content = win.content();
+        Some((content.x.max(0) as u32, content.y.max(0) as u32))
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Painting                                                                  */
+/* ------------------------------------------------------------------------- */
+
+/// Clipped XRGB8888 `Target` view over one ping-pong buffer.
+pub struct Canvas<'a> {
+    px: &'a mut [u8],
+    stride: usize,
+    w: u32,
+    h: u32,
+}
+
+impl<'a> Canvas<'a> {
+    pub fn new(px: &'a mut [u8], stride: usize, w: u32, h: u32) -> Self {
+        Self { px, stride, w, h }
+    }
+}
+
+impl ThemeTarget for Canvas<'_> {
+    fn width(&self) -> u32 {
+        self.w
+    }
+
+    fn height(&self) -> u32 {
+        self.h
+    }
+
+    fn put(&mut self, x: u32, y: u32, color: u32) {
+        if x >= self.w || y >= self.h {
+            return;
+        }
+        let offset = y as usize * self.stride + x as usize * 4;
+        if offset + 4 <= self.px.len() {
+            self.px[offset..offset + 4].copy_from_slice(&(color & 0x00FF_FFFF).to_le_bytes());
+        }
+    }
+
+    fn get(&self, x: u32, y: u32) -> Option<u32> {
+        if x >= self.w || y >= self.h {
+            return None;
+        }
+        let offset = y as usize * self.stride + x as usize * 4;
+        if offset + 4 <= self.px.len() {
+            let bytes = [
+                self.px[offset],
+                self.px[offset + 1],
+                self.px[offset + 2],
+                self.px[offset + 3],
+            ];
+            Some(u32::from_le_bytes(bytes) & 0x00FF_FFFF)
+        } else {
+            None
+        }
+    }
+}
+
+fn fill<T: ThemeTarget + ?Sized>(t: &mut T, rect: ThemeRect, color: u32) {
+    let x0 = rect.x.max(0) as u32;
+    let y0 = rect.y.max(0) as u32;
+    let x1 = (rect.x as i64 + rect.w as i64).min(t.width() as i64).max(0) as u32;
+    let y1 = (rect.y as i64 + rect.h as i64)
+        .min(t.height() as i64)
+        .max(0) as u32;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            t.put(x, y, color);
+        }
+    }
+}
+
+fn palette() -> &'static Palette {
+    match THEME {
+        ThemeKind::Serenity => Serenity.palette(),
+        ThemeKind::Cde => Cde.palette(),
+    }
+}
+
+/// Plain 22 px Serenity taskbar: button colour plus a 1 px top highlight.
+fn paint_serenity_taskbar(canvas: &mut Canvas) {
+    let height = canvas.height();
+    if height < SERENITY_TASKBAR_H {
+        return;
+    }
+    let pal = palette();
+    let y0 = height - SERENITY_TASKBAR_H;
+    let width = canvas.width();
+    for y in y0..height {
+        for x in 0..width {
+            canvas.put(x, y, pal.button);
+        }
+    }
+    for x in 0..width {
+        canvas.put(x, y0, pal.threed_highlight);
+    }
+}
+
+fn paint_window(
+    canvas: &mut Canvas,
+    win: &Win,
+    term: &TerminalCore,
+    focused: bool,
+    cursor_on: bool,
+) {
+    let frame = win.frame();
+    let title = win.title_str();
+    match THEME {
+        ThemeKind::Serenity => {
+            Serenity.paint_window_frame(canvas, frame, title, focused);
+            for (kind, rect) in serenity::button_rects(frame, metrics()) {
+                Serenity.paint_title_button(canvas, rect, kind, false, false);
+            }
+        }
+        ThemeKind::Cde => Cde.paint_window_frame(canvas, frame, title, focused),
+    }
+
+    let content = win.content();
+    if THEME == ThemeKind::Serenity {
+        let bg = match win.kind {
+            WinKind::Terminal => DEFAULT_BG,
+            WinKind::Demo(_) => Serenity.palette().base,
+        };
+        fill(canvas, content, bg);
+    }
+    if win.kind == WinKind::Terminal {
+        renderer::render_screen(
+            canvas,
+            term,
+            cursor_on && focused,
+            (content.x.max(0) as u32, content.y.max(0) as u32),
+        );
+    }
+}
+
+/// Full-frame paint: backdrop, desktop icons, windows bottom to top, panel.
+pub fn paint_frame(desktop: &Desktop, canvas: &mut Canvas, term: &TerminalCore, cursor_on: bool) {
+    let screen = ThemeRect {
+        x: 0,
+        y: 0,
+        w: canvas.width(),
+        h: canvas.height(),
+    };
+    match THEME {
+        ThemeKind::Serenity => Serenity.paint_desktop(canvas, screen),
+        ThemeKind::Cde => {
+            Cde.paint_desktop(canvas, screen);
+            cde::draw_desktop_icons(canvas);
+        }
+    }
+
+    for (index, win) in desktop.wins.iter().enumerate() {
+        if win.minimized {
+            continue;
+        }
+        let focused = desktop.focus == Some(index);
+        paint_window(canvas, win, term, focused, cursor_on);
+    }
+
+    match THEME {
+        ThemeKind::Cde => cde::draw_front_panel(canvas),
+        ThemeKind::Serenity => paint_serenity_taskbar(canvas),
+    }
+}

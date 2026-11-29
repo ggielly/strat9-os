@@ -30,13 +30,14 @@
 //!
 //! - `allocate` maps an anonymous page-aligned region, exports it with
 //!   `mem_region_export` and grants it to the client's `HELLO` pid.
-//! - `composite` repaints each dirty screen rect layer by layer, bottom
-//!   first: every intersecting row is copied from the layer's own mapping into
-//!   the private anonymous backbuffer and into the mapped framebuffer at the
-//!   same screen offset (bounded reads, checked offsets, no long-lived `&[u8]`
-//!   over the mapping), the software cursor is repaired over the framebuffer
-//!   when the rect covered it, and one `DMG2` record per rect reports the
-//!   damage for display 0.
+//! - `composite` repaints each dirty screen rect in three steps. First the
+//!   whole rect is filled with [`BACKGROUND_COLOR`], so a region no layer
+//!   covers never keeps the previous frame's pixels. Then every intersecting
+//!   row is copied from each layer's own mapping into the mapped framebuffer at
+//!   the same screen offset, bottom layer first (bounded reads, checked
+//!   offsets, no long-lived `&[u8]` over the mapping). Finally the software
+//!   cursor is repainted over the framebuffer when the rect covered it, and one
+//!   `DMG2` record per rect reports the damage for display 0.
 //!
 //! Assumptions of this slice: XRGB8888 native screen. `vasistas-core` places
 //! each session in a fixed tile of the screen (4 columns x 2 rows) and hands
@@ -125,6 +126,12 @@ const CURSOR_SAVE_BYTES: usize = (CURSOR_SIZE * CURSOR_SIZE * 4) as usize;
 /// Maximum damage rectangles coalesced into one `DMG2` message. Matches the
 /// protocol commit cap, well below the kernel's 1024-rect limit.
 const MAX_DAMAGE_RECTS: usize = MAX_RECTS;
+/// Fallback background painted under every damaged rect before the layers.
+///
+/// The compositor owns no theme: a desktop client (Lucarne) paints its own
+/// backdrop over this. This is only what a rect looks like when no layer
+/// covers it, which must not be "whatever was there last frame".
+pub(crate) const BACKGROUND_COLOR: u32 = 0x0020_2020; // XRGB8888, neutral dark grey
 /// Occlusion-region capacity per damage rect. Overflow degrades to a superset
 /// (overdraw, never a hole), so a small value is safe.
 const REGION_CAPACITY: usize = 32;
@@ -427,6 +434,42 @@ impl DisplayBackend {
         self.send_damage_set(&damage);
     }
 
+    /// Fill one validated screen rect with [`BACKGROUND_COLOR`].
+    ///
+    /// Same bounds discipline as [`Self::copy_visible`]: every row is offset
+    /// in u64 and checked against `fb_len` before any pointer arithmetic, and a
+    /// row that fails the check is skipped rather than failing the frame. The
+    /// framebuffer may not be aligned for wider stores, so each pixel is a
+    /// plain 32-bit unaligned write: the cursor save-under still has to read
+    /// the result back.
+    fn fill_screen_rect(&mut self, rect: Rect, stride: usize, fb_len: u64) {
+        let row_bytes = rect.w as u64 * 4;
+        for row in rect.y as u64..rect.y as u64 + rect.h as u64 {
+            let dest_end = row
+                .checked_mul(stride as u64)
+                .and_then(|offset| offset.checked_add(rect.x as u64 * 4))
+                .and_then(|offset| offset.checked_add(row_bytes));
+            let Some(dest_end) = dest_end else {
+                continue;
+            };
+            if dest_end > fb_len {
+                continue;
+            }
+            let dest_start = (dest_end - row_bytes) as usize;
+            for col in 0..rect.w as usize {
+                let offset = dest_start + col * 4;
+                // SAFETY: the row was bounds-checked against the mapped
+                // framebuffer (`fb_len`), and this server is single-threaded.
+                unsafe {
+                    core::ptr::write_unaligned(
+                        (self.screen.fb as *mut u8).add(offset) as *mut u32,
+                        BACKGROUND_COLOR,
+                    );
+                }
+            }
+        }
+    }
+
     /// Copy the visible pieces of one layer into the mapped framebuffer.
     ///
     /// Only one destination copy is made: the old private backbuffer is gone,
@@ -632,6 +675,7 @@ impl Backend for DisplayBackend {
             {
                 continue;
             }
+            self.fill_screen_rect(*rect, stride, fb_len);
             let screen_rect = *rect;
             damage.include(screen_rect);
             if let Some(cursor) = cursor {

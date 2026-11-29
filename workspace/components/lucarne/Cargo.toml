@@ -14,6 +14,7 @@ test = false
 
 [dependencies]
 terminal-core = { path = "../terminal-core" }
+lucarne-theme = { path = "../lucarne-theme" }
 vasistas-client = { path = "../vasistas-client" }
 # `Client::commit` takes its damage rects as `vasistas_protocol::Rect`.
 vasistas-protocol = { path = "../vasistas-protocol" }
