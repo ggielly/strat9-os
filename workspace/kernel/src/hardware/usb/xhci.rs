@@ -36,13 +36,13 @@
 use crate::{
     hardware::pci_client::{self as pci, Bar, ProbeCriteria},
     memory::{allocate_zeroed_frame, paging, phys_to_virt},
+    sync::SpinLock,
 };
 use alloc::{sync::Arc, vec::Vec};
 use core::{
     ptr::{read_volatile, write_volatile},
     sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
 };
-use spin::Mutex;
 
 const XHCI_MMIO_SIZE: usize = 0x10000;
 const XHCI_PORT_REG_BASE: usize = 0x400;
@@ -1364,7 +1364,7 @@ impl XhciController {
     }
 }
 
-static XHCI_CONTROLLERS: Mutex<Vec<Arc<Mutex<XhciController>>>> = Mutex::new(Vec::new());
+static XHCI_CONTROLLERS: SpinLock<Vec<Arc<SpinLock<XhciController>>>> = SpinLock::new(Vec::new());
 static XHCI_INITIALIZED: AtomicBool = AtomicBool::new(false);
 pub static XHCI_IRQ_LINE: AtomicU8 = AtomicU8::new(0);
 
@@ -1402,7 +1402,7 @@ pub fn init() {
                 XHCI_IRQ_LINE.store(vector, Ordering::Relaxed);
                 XHCI_CONTROLLERS
                     .lock()
-                    .push(Arc::new(Mutex::new(controller)));
+                    .push(Arc::new(SpinLock::new(controller)));
                 #[cfg(target_arch = "x86_64")]
                 crate::arch::x86_64::idt::register_xhci_irq_vector(vector);
             }
@@ -1419,7 +1419,7 @@ pub fn init() {
     );
 }
 
-pub fn get_controller(index: usize) -> Option<Arc<Mutex<XhciController>>> {
+pub fn get_controller(index: usize) -> Option<Arc<SpinLock<XhciController>>> {
     XHCI_CONTROLLERS.lock().get(index).cloned()
 }
 

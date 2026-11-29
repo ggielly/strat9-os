@@ -135,7 +135,8 @@ pub fn spurious_irq_count() -> u32 {
 ///
 /// This only supports a single NIC.  When multiple NICs are present the
 /// handler should iterate all registered devices or use per-IRQ dispatch.
-static NIC_DEVICE: spin::Mutex<Option<Arc<dyn NetworkDevice>>> = spin::Mutex::new(None);
+static NIC_DEVICE: crate::sync::SpinLock<Option<Arc<dyn NetworkDevice>>> =
+    crate::sync::SpinLock::new(None);
 
 /// Store a NIC device reference and its IRQ line for the IDT handler.
 ///
@@ -571,11 +572,11 @@ pub fn init() {
 
 // ── N2 data-plane global instance ─────────────────────────────────────────
 
+use crate::sync::SpinLock;
 use data_plane::NicDataPlane;
-use spin::Mutex;
 
 /// Global NIC data plane, lazily initialised after NIC detection.
-static NIC_DATA_PLANE: Mutex<Option<NicDataPlane>> = Mutex::new(None);
+static NIC_DATA_PLANE: SpinLock<Option<NicDataPlane>> = SpinLock::new(None);
 
 /// Initialise the data plane with one shared queue per registered device.
 fn init_data_plane() {
@@ -619,7 +620,7 @@ fn init_data_plane() {
 }
 
 /// Access the global N2 data plane (returns None if not yet initialised).
-pub fn data_plane() -> &'static Mutex<Option<NicDataPlane>> {
+pub fn data_plane() -> &'static SpinLock<Option<NicDataPlane>> {
     &NIC_DATA_PLANE
 }
 
