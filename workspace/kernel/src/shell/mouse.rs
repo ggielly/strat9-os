@@ -37,6 +37,12 @@ pub extern "C" fn mouse_task_main() -> ! {
     const MAX_COMMANDS_PER_TURN: usize = vga_input::MAX_TURN_COMMANDS;
 
     loop {
+        // Dormant while a display server owns the screen: it owns the pointer
+        // too, so do not drain the kernel mouse queue or publish vga_input.
+        if !crate::vasistas_state::kernel_fb_allowed() {
+            crate::process::sleep_current_task_ticks(1);
+            continue;
+        }
         if crate::hardware::usb::hid::is_available() {
             crate::hardware::usb::hid::poll_all();
         }

@@ -361,6 +361,16 @@ pub extern "C" fn shell_main() -> ! {
     let mut cursor_visible = false;
 
     loop {
+        // A userspace console (`console-admin` / `vasistas`) owns the screen and
+        // the `/dev/input/kbd` ring while present. Stay dormant but alive: keep
+        // the partly typed line, poll nothing, so keystrokes reach the desktop.
+        if !crate::vasistas_state::kernel_fb_allowed() {
+            // One tick is enough to notice the display server exiting without
+            // spinning: `yield_task` would re-run this loop at full speed.
+            crate::process::sleep_current_task_ticks(1);
+            continue;
+        }
+
         // Handle cursor blinking (graphics only)
         let ticks = crate::process::scheduler::ticks();
 
@@ -384,11 +394,13 @@ pub extern "C" fn shell_main() -> ! {
         }
 
         if let Some(ch) = crate::arch::keyboard::read_char() {
-            if crate::debug_cfg::E9_TRACE { unsafe {
-                core::arch::asm!("out 0xe9, al", in("al") b'R', options(nomem, nostack));
-                core::arch::asm!("out 0xe9, al", in("al") ch, options(nomem, nostack));
-                core::arch::asm!("out 0xe9, al", in("al") b'\n', options(nomem, nostack));
-            } }
+            if crate::debug_cfg::E9_TRACE {
+                unsafe {
+                    core::arch::asm!("out 0xe9, al", in("al") b'R', options(nomem, nostack));
+                    core::arch::asm!("out 0xe9, al", in("al") ch, options(nomem, nostack));
+                    core::arch::asm!("out 0xe9, al", in("al") b'\n', options(nomem, nostack));
+                }
+            }
             // Any keypress returns the view to live output.
             if crate::arch::vga::is_available() {
                 crate::arch::vga::scroll_to_live();
