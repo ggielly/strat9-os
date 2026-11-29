@@ -228,3 +228,24 @@ fn next_rip_advance() {
     assert!(vmcb.advance_rip_from_next());
     assert_eq!(vmcb.read64(save::RIP), 0x1002);
 }
+
+#[test]
+fn io_exit_decoding() {
+    use svm_vmcb::{msr_exit_is_write, IoExit};
+    // `out 0x3f8, al`: port 0x3f8, 8-bit, OUT.
+    let out = IoExit::decode((0x3F8 << 16) | (1 << 4), 0x1002).unwrap();
+    assert_eq!(
+        out,
+        IoExit { port: 0x3F8, is_in: false, string: false, rep: false, size: 1, next_rip: 0x1002 }
+    );
+    // `rep insw` on port 0x1f0: IN | STR | REP | 16-bit.
+    let ins = IoExit::decode((0x1F0 << 16) | 1 | (1 << 2) | (1 << 3) | (1 << 5), 0).unwrap();
+    assert!(ins.is_in && ins.string && ins.rep);
+    assert_eq!((ins.port, ins.size), (0x1F0, 2));
+    // `in eax, dx`: 32-bit.
+    assert_eq!(IoExit::decode((0xCF8 << 16) | 1 | (1 << 6), 0).unwrap().size, 4);
+    // No size bit: malformed.
+    assert_eq!(IoExit::decode(0x3F8 << 16, 0), None);
+    assert!(msr_exit_is_write(1));
+    assert!(!msr_exit_is_write(0));
+}

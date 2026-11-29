@@ -104,6 +104,12 @@ fn flush_serial() {
     }
 }
 
+/// True when CPUID.1:ECX[31] (hypervisor present) is set.
+#[cfg(target_arch = "x86_64")]
+fn running_under_hypervisor() -> bool {
+    core::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0
+}
+
 /// Park every other CPU with an INIT IPI (all-excluding-self shorthand) so
 /// none of them keeps running while the platform resets.
 #[cfg(target_arch = "x86_64")]
@@ -217,15 +223,25 @@ fn poweroff() -> Result<u64, SyscallError> {
         }
     }
 
-    // SAFETY: hypervisor power-off ports. Each is a no-op where absent.
+    // SAFETY: QEMU (PIIX4 / Q35 ACPI) power-off port, kept unconditional as it
+    // always was.
     unsafe {
-        outw(0x604, 0x2000); // QEMU (PIIX4 / Q35 ACPI)
-        reset_delay_us(10_000);
-        outw(0xB004, 0x2000); // older QEMU / Bochs
-        reset_delay_us(10_000);
-        outw(0x4004, 0x3400); // VirtualBox
-        reset_delay_us(10_000);
-        outb(0x501, 0); // QEMU isa-debug-exit, if enabled
+        outw(0x604, 0x2000);
+    }
+    reset_delay_us(10_000);
+
+    // The remaining ports are hypervisor conventions. On bare metal they can
+    // alias real chipset registers (0x501 sits in the usual ICH GPIO window),
+    // so they are only touched when CPUID reports a hypervisor.
+    if running_under_hypervisor() {
+        // SAFETY: hypervisor-specific ports, on a hypervisor.
+        unsafe {
+            outw(0xB004, 0x2000); // older QEMU / Bochs
+            reset_delay_us(10_000);
+            outw(0x4004, 0x3400); // VirtualBox
+            reset_delay_us(10_000);
+            outb(0x501, 0); // QEMU isa-debug-exit, if enabled
+        }
     }
     halt_forever()
 }

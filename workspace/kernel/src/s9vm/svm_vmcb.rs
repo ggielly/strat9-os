@@ -323,6 +323,53 @@ impl NestedFault {
     }
 }
 
+/// Decoded I/O intercept (`EXIT_INFO1` of an `IOIO` exit, APM vol. 2, 15.10.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IoExit {
+    /// Port number.
+    pub port: u16,
+    /// `in` (read from the port) rather than `out`.
+    pub is_in: bool,
+    /// String instruction (`ins`/`outs`).
+    pub string: bool,
+    /// `rep` prefix.
+    pub rep: bool,
+    /// Access size in bytes (1, 2 or 4).
+    pub size: u8,
+    /// RIP of the instruction that follows (`EXIT_INFO2`).
+    pub next_rip: u64,
+}
+
+impl IoExit {
+    /// Decodes `EXIT_INFO1` / `EXIT_INFO2`. Returns `None` if no size bit is
+    /// set (malformed information).
+    pub const fn decode(info1: u64, info2: u64) -> Option<Self> {
+        let size = if info1 & (1 << 4) != 0 {
+            1
+        } else if info1 & (1 << 5) != 0 {
+            2
+        } else if info1 & (1 << 6) != 0 {
+            4
+        } else {
+            return None;
+        };
+        Some(Self {
+            port: (info1 >> 16) as u16,
+            is_in: info1 & 1 != 0,
+            string: info1 & (1 << 2) != 0,
+            rep: info1 & (1 << 3) != 0,
+            size,
+            next_rip: info2,
+        })
+    }
+}
+
+/// True if an `MSR` exit is a `wrmsr` (`EXIT_INFO1` = 1) rather than `rdmsr`.
+/// The MSR index is in the guest `ecx`.
+pub const fn msr_exit_is_write(info1: u64) -> bool {
+    info1 & 1 != 0
+}
+
 /// One VMCB: 4 KiB, page-aligned, zero-initialized.
 #[repr(C, align(4096))]
 pub struct Vmcb {
