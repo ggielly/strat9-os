@@ -123,8 +123,14 @@ mod tests {
             None
         );
         // Empty input rect.
-        assert_eq!(clip_to_screen(rect(0, 0, 0, 10), 0, 0, SCREEN_W, SCREEN_H), None);
-        assert_eq!(clip_to_screen(rect(0, 0, 10, 0), 0, 0, SCREEN_W, SCREEN_H), None);
+        assert_eq!(
+            clip_to_screen(rect(0, 0, 0, 10), 0, 0, SCREEN_W, SCREEN_H),
+            None
+        );
+        assert_eq!(
+            clip_to_screen(rect(0, 0, 10, 0), 0, 0, SCREEN_W, SCREEN_H),
+            None
+        );
         // Zero-sized screen.
         assert_eq!(clip_to_screen(rect(0, 0, 10, 10), 0, 0, 0, 0), None);
     }
@@ -141,7 +147,10 @@ mod tests {
     fn extreme_coordinates_do_not_panic() {
         for (rect, origin) in [
             (rect(i32::MAX, i32::MAX, u32::MAX, u32::MAX), (0, 0)),
-            (rect(i32::MIN, i32::MIN, u32::MAX, u32::MAX), (u32::MAX, u32::MAX)),
+            (
+                rect(i32::MIN, i32::MIN, u32::MAX, u32::MAX),
+                (u32::MAX, u32::MAX),
+            ),
             (rect(0, 0, u32::MAX, u32::MAX), (u32::MAX, u32::MAX)),
             (rect(i32::MAX, 0, 1, 1), (u32::MAX, 0)),
         ] {
