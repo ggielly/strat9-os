@@ -51,11 +51,13 @@ pub fn page_allocation_size(size: u64) -> Result<u64, &'static str> {
 }
 
 /// Bounded cursor over a page allocation; obtaining a frame never writes memory.
+#[cfg(test)]
 pub struct PageFrameCursor {
     next: u64,
     end: u64,
 }
 
+#[cfg(test)]
 impl PageFrameCursor {
     pub fn new(range: PhysicalRange) -> Result<Self, &'static str> {
         if range.base == 0

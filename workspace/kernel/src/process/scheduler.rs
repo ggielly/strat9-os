@@ -227,6 +227,18 @@ impl LockdepState {
         self.depth += 1;
     }
 
+    /// Record a best-effort (`try_lock`) acquisition **without** the rank
+    /// order assertion.  The lock is genuinely held once this returns, so it
+    /// is pushed/released like any other lock.  Used only for the intentional
+    /// LOCAL → GLOBAL inversion in work stealing: the acquisition cannot
+    /// block, so the inversion cannot deadlock.
+    pub(crate) fn acquire_try(&mut self, rank: LockRank, cpu: Option<usize>, caller: usize) {
+        if self.depth < self.held.len() {
+            self.held[self.depth] = HeldLock { rank, cpu, caller };
+        }
+        self.depth += 1;
+    }
+
     /// Record a lock release.  Asserts LIFO order.
     pub(crate) fn release(&mut self, rank: LockRank) {
         if self.depth == 0 {
@@ -288,6 +300,19 @@ pub(crate) fn lockdep_acquire(rank: LockRank, cpu: Option<usize>) {
     unsafe { LOCKDEP[current_cpu_index()].acquire(rank, cpu, addr) };
 }
 
+/// Record a best-effort (`try_lock`) acquisition without the rank-order check.
+///
+/// The lock is held on return, so it must still be released with
+/// [`lockdep_release`].  Only for try-locks where blocking is impossible.
+#[cfg(debug_assertions)]
+#[inline]
+#[track_caller]
+pub(crate) fn lockdep_acquire_try(rank: LockRank, cpu: Option<usize>) {
+    let caller = core::panic::Location::caller();
+    let addr = caller as *const core::panic::Location<'static> as usize;
+    unsafe { LOCKDEP[current_cpu_index()].acquire_try(rank, cpu, addr) };
+}
+
 /// Record a lock release in the per-CPU lockdep state.
 #[cfg(debug_assertions)]
 #[inline]
@@ -316,6 +341,9 @@ pub(crate) fn lockdep_acquire(_rank: LockRank, _cpu: Option<usize>) {}
 #[cfg(not(debug_assertions))]
 #[inline]
 pub(crate) fn lockdep_release(_rank: LockRank) {}
+#[cfg(not(debug_assertions))]
+#[inline]
+pub(crate) fn lockdep_acquire_try(_rank: LockRank, _cpu: Option<usize>) {}
 #[cfg(not(debug_assertions))]
 #[inline]
 pub(crate) fn lockdep_assert_no_locks() {}

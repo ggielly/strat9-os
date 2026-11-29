@@ -26,14 +26,14 @@
 //! the shared `strat9-keymap` crate; this module only owns the global decoder
 //! instance and the layout switch.
 
-use spin::Mutex;
+use crate::sync::SpinLock;
 use strat9_keymap::Decoder;
 pub use strat9_keymap::{
     KeyBytes, Layout, KEY_DOWN, KEY_END, KEY_HOME, KEY_LEFT, KEY_RIGHT, KEY_UP,
 };
 
 /// Global decoder, shared by the PS/2 IRQ and the USB HID injection path.
-static DECODER: Mutex<Decoder> = Mutex::new(Decoder::new(Layout::Azerty));
+static DECODER: SpinLock<Decoder> = SpinLock::new(Decoder::new(Layout::Azerty));
 
 /// Set the keyboard layout to French AZERTY.
 pub fn set_french_layout() {

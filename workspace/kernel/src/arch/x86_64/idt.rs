@@ -240,10 +240,18 @@ pub struct InterruptReturnDecision {
     pub next_rsp: u64,
     pub old_fpu: *mut u8,
     pub new_fpu: *const u8,
+    /// XCR0 mask of the outgoing task. `0` is normalized to `3` in the stub,
+    /// mirroring `switch_context_xsave`.
+    pub old_xcr0: u64,
+    /// XCR0 mask of the incoming task. `0` is normalized to `3` in the stub.
+    pub new_xcr0: u64,
+    /// Non-zero when the CPU supports XSAVE: selects `xsave`/`xrstor` in the
+    /// naked switch epilogue. Zero selects the legacy `fxsave`/`fxrstor`.
+    pub use_xsave: u64,
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<InterruptReturnDecision>() == 24);
+    assert!(core::mem::size_of::<InterruptReturnDecision>() == 48);
     assert!(core::mem::align_of::<InterruptReturnDecision>() == 8);
 };
 
@@ -291,22 +299,66 @@ unsafe extern "C" fn lapic_timer_entry() -> ! {
         "push r14",
         "push r15",
         // SysV large-struct return uses an implicit out-pointer in RDI.
-        // Reserve 32 bytes to keep 16-byte alignment before `call`.
-        "sub rsp, 32",
+        // Reserve 48 bytes (InterruptReturnDecision) and keep RSP 16-byte
+        // aligned before `call`.
+        "sub rsp, 48",
         "mov rdi, rsp",
-        "lea rsi, [rsp + 32]",
+        "lea rsi, [rsp + 48]",
         "call {inner}",
         // Load returned InterruptReturnDecision fields.
-        "mov rax, [rsp + 0]",
-        "mov rdx, [rsp + 8]",
-        "mov rcx, [rsp + 16]",
-        "add rsp, 32",
+        "mov rax, [rsp + 0]",  // next_rsp
+        "mov rdx, [rsp + 8]",  // old_fpu
+        "mov rcx, [rsp + 16]", // new_fpu
+        "mov r8,  [rsp + 24]", // old_xcr0
+        "mov r9,  [rsp + 32]", // new_xcr0
+        "mov r10, [rsp + 40]", // use_xsave
+        "add rsp, 48",
         "test rax, rax",
         "jz 3f",
-        // Context switch path: save old task's FPU, switch stack, restore new task's FPU.
-        "fxsave [rdx]",
-        "mov rsp, rax",
-        "fxrstor [rcx]",
+        // Context-switch path: save the outgoing task's extended state, pivot
+        // to the incoming task's kernel stack, restore its extended state.
+        // The whole path runs with IF=0, so scratch registers stay intact.
+        "mov rdi, rdx", // old_fpu save area
+        "mov rsi, rcx", // new_fpu save area
+        "mov r11, rax", // preserve next_rsp across the FPU code
+        "test r10, r10",
+        "jz 9f", // use_xsave == 0 -> legacy fxsave/fxrstor
+        // XSAVE path: same sequence as switch_context_xsave. Normalize 0 -> 3.
+        "test r8, r8",
+        "jnz 5f",
+        "mov r8, 3",
+        "5:",
+        "test r9, r9",
+        "jnz 6f",
+        "mov r9, 3",
+        "6:",
+        "mov rbx, r8",  // normalized old_xcr0 (for the xsetbv compare)
+        "mov eax, r8d", // EDX:EAX = old_xcr0
+        "shr r8, 32",
+        "mov edx, r8d",
+        "xsave [rdi]",
+        "mov rsp, r11", // pivot to the incoming task's stack
+        "cmp r9, rbx",  // program new XCR0 only if it differs
+        "je 7f",
+        "mov ecx, 0",
+        "mov eax, r9d",
+        "mov r8, r9",
+        "shr r8, 32",
+        "mov edx, r8d",
+        "xsetbv",
+        "7:",
+        "mov eax, r9d", // EDX:EAX = new_xcr0
+        "mov r8, r9",
+        "shr r8, 32",
+        "mov edx, r8d",
+        "xrstor [rsi]",
+        "call {switch_finish}",
+        "jmp 3f",
+        "9:",
+        // FXSAVE path (XSAVE unavailable): x87/SSE only.
+        "fxsave [rdi]",
+        "mov rsp, r11",
+        "fxrstor [rsi]",
         "call {switch_finish}",
         "3:",
         // No context switch (rax == 0): skip FPU save/restore entirely.
@@ -371,14 +423,14 @@ unsafe extern "C" fn resched_ipi_entry() -> ! {
         "push r13",
         "push r14",
         "push r15",
-        "sub rsp, 32",
+        "sub rsp, 48",
         "mov rdi, rsp",
-        "lea rsi, [rsp + 32]",
+        "lea rsi, [rsp + 48]",
         "call {inner}",
         "mov rax, [rsp + 0]",
         "mov rdx, [rsp + 8]",
         "mov rcx, [rsp + 16]",
-        "add rsp, 32",
+        "add rsp, 48",
         "test rax, rax",
         "jz 3f",
         // Non-fatal diagnostic: next_rsp != 0 in reschedule IPI path.
@@ -2224,7 +2276,8 @@ extern "x86-interrupt" fn lapic_timer_handler(stack_frame: InterruptStackFrame) 
 }
 
 /// PS/2 Mouse IRQ12 handler.
-extern "x86-interrupt" fn mouse_handler(_stack_frame: InterruptStackFrame) {
+extern "x86-interrupt" fn mouse_handler(stack_frame: InterruptStackFrame) {
+    let _gs = SwapGsGuard::new((stack_frame.code_segment.0 & 3) == 3);
     // TEMP DEBUG: mouse IRQ pulse on E9.
     if crate::debug_cfg::E9_TRACE { unsafe {
         core::arch::asm!("out 0xe9, al", in("al") b'M', options(nomem, nostack));
@@ -2238,7 +2291,8 @@ extern "x86-interrupt" fn mouse_handler(_stack_frame: InterruptStackFrame) {
 }
 
 /// Performs the keyboard handler operation.
-extern "x86-interrupt" fn keyboard_handler(_stack_frame: InterruptStackFrame) {
+extern "x86-interrupt" fn keyboard_handler(stack_frame: InterruptStackFrame) {
+    let _gs = SwapGsGuard::new((stack_frame.code_segment.0 & 3) == 3);
     let raw = unsafe { super::io::inb(0x60) };
     // TEMP DEBUG: echo every scancode byte on the E9 port.
     if crate::debug_cfg::E9_TRACE { unsafe {
@@ -2271,7 +2325,8 @@ extern "x86-interrupt" fn spurious_handler(_stack_frame: InterruptStackFrame) {
 ///
 /// Reads `HBA_IS`, processes per-port completions, wakes waiting tasks, then
 /// sends EOI.  Must not call any function that may block or allocate.
-extern "x86-interrupt" fn ahci_handler(_stack_frame: InterruptStackFrame) {
+extern "x86-interrupt" fn ahci_handler(stack_frame: InterruptStackFrame) {
+    let _gs = SwapGsGuard::new((stack_frame.code_segment.0 & 3) == 3);
     // Feed IRQ timing into entropy pool.
     crate::entropy::add_entropy(3, super::rdtsc());
 
@@ -2289,7 +2344,8 @@ extern "x86-interrupt" fn ahci_handler(_stack_frame: InterruptStackFrame) {
 /// NVMe storage controller IRQ handler.
 ///
 /// Processes I/O completion queue entries and wakes waiting tasks.
-extern "x86-interrupt" fn nvme_handler(_stack_frame: InterruptStackFrame) {
+extern "x86-interrupt" fn nvme_handler(stack_frame: InterruptStackFrame) {
+    let _gs = SwapGsGuard::new((stack_frame.code_segment.0 & 3) == 3);
     crate::entropy::add_entropy(3, super::rdtsc());
 
     crate::hardware::storage::nvme::handle_interrupt();
@@ -2307,7 +2363,8 @@ extern "x86-interrupt" fn nvme_handler(_stack_frame: InterruptStackFrame) {
 ///
 /// Handles interrupts from the VirtIO block device.
 /// The IRQ line is determined at runtime from PCI config.
-extern "x86-interrupt" fn virtio_block_handler(_stack_frame: InterruptStackFrame) {
+extern "x86-interrupt" fn virtio_block_handler(stack_frame: InterruptStackFrame) {
+    let _gs = SwapGsGuard::new((stack_frame.code_segment.0 & 3) == 3);
     // Handle the VirtIO block interrupt
     crate::hardware::storage::virtio_block::handle_interrupt();
 
@@ -2325,7 +2382,8 @@ extern "x86-interrupt" fn virtio_block_handler(_stack_frame: InterruptStackFrame
 ///
 /// Handles interrupts from the xHCI host controller.
 /// Processes event ring completions for control transfers and HID reports.
-extern "x86-interrupt" fn xhci_handler(_stack_frame: InterruptStackFrame) {
+extern "x86-interrupt" fn xhci_handler(stack_frame: InterruptStackFrame) {
+    let _gs = SwapGsGuard::new((stack_frame.code_segment.0 & 3) == 3);
     crate::hardware::usb::xhci::handle_interrupt();
 
     if super::apic::is_initialized() {

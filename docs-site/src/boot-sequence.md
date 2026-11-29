@@ -73,7 +73,7 @@ Defined in `workspace/bootloader/src/page_tables.rs` and `boot_plan.rs`:
 | `KERNEL_VIRT_BASE` | `0xFFFF_FFFF_8000_0000` | Higher-half kernel |
 | `KERNEL_PHYS_BASE` | `0x10_0000` (1 MiB) | Load address, `MAX_KERNEL_IMAGE_SIZE = 1 GiB` |
 | `HHDM_OFFSET` | `0xFFFF_FF00_0000_0000` | Higher-half direct map — **not** the more common `0xFFFF_8000_0000_0000` |
-| `FRAMEBUFFER_BASE` | `0xFFFF_DEAD_0000_0000` | Framebuffer window |
+| `FRAMEBUFFER_BASE` | `0xFFFF_DEAD_0000_0000` | Framebuffer window (UC, writable) |
 | `ENVIRONMENT_BASE` | `0xFFFF_BEEF_0000_0000` | Environment string |
 | `INITIAL_ALLOCATION_LIMIT` | 8 GiB | |
 | `MAX_DIRECT_MAP` | 512 GiB | |
@@ -93,7 +93,7 @@ Rather than a kernel command line, the bootloader passes a `key=value\n` string 
 Defined in [`workspace/abi/src/boot.rs`](https://git.strat9-os.org/strat9-os/strat9-os/blob/main/workspace/abi/src/boot.rs). `#[repr(C, packed)]`, **exactly 132 bytes** (asserted at compile time in two places).
 
 - `STRAT9_BOOT_MAGIC = 0x5354_3942` (`"ST9B"`)
-- `STRAT9_BOOT_ABI_VERSION = 4`
+- `STRAT9_BOOT_ABI_VERSION = 5`
 
 ```text
 offset  field                        type
@@ -128,8 +128,8 @@ offset  field                        type
 **Points worth knowing:**
 
 - **There is no PML4 address in `KernelArgs`.** The loader keeps `pml4_phys` for its own `context_switch` and prints it over serial; the kernel recovers CR3 itself. Any documentation showing a `pml4_physical` field is wrong.
-- **The memory map is the UEFI map, not E820.** The bootloader calls `uefi::boot::memory_map()` before `exit_boot_services()` and converts it: `CONVENTIONAL` → `MemoryKind::Free`, `BOOT_SERVICES_*` / `LOADER_*` → `Reclaim`, everything else → `Reserved`. There is no INT 13h or INT 15h/E820 in the active path.
-- **`framebuffer_addr` is a physical address.** The virtual FB address (`0xFFFF_DEAD_0000_0000`) appears only in the `fb.virt=` environment key. The kernel defensively accepts either form.
+- **The memory map is the UEFI map, not E820.** The bootloader calls `uefi::boot::memory_map()` before `exit_boot_services()` and converts it: `CONVENTIONAL` → `MemoryKind::Free`, `BOOT_SERVICES_*` / `LOADER_*` → `Reclaim`, `UNUSABLE` → `MemoryKind::Bad`, `ACPI_NON_VOLATILE` → `MemoryKind::AcpiNvs`, other reserved types → `MemoryKind::Reserved`. There is no INT 13h or INT 15h/E820 in the active path.
+- **`framebuffer_addr` is a physical address.** The loader also maps a writable UC window at `0xFFFF_DEAD_0000_0000`, advertised by the `fb.virt=` environment key. The kernel defensively accepts either form.
 - `acpi_rsdp_base` is a plain `u64` physical address, not `Option<NonNull<u8>>`.
 
 ### Supporting structures

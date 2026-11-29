@@ -49,6 +49,10 @@ mod modules;
 mod page_tables;
 mod paging;
 
+// FileInfo requires 8-byte alignment; a plain [u8; N] does not promise it.
+#[repr(align(8))]
+struct InfoBuffer([u8; 512]);
+
 static COM1_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Panic handler that never touches UEFI firmware services.
@@ -157,7 +161,7 @@ fn boot_kernel() -> BootResult<()> {
         let _ = writeln!(stdout, "Strat9-OS bootloader UEFI mode, version 0.1.0.");
         let _ = writeln!(
             stdout,
-            "Copyright (C) 2024-26 Guillaume Gielly. Licenced under the AGPL version 3."
+            "Copyright (C) 2024-26 Guillaume Gielly. Licenced under the GPL version 3."
         );
     });
 
@@ -207,9 +211,9 @@ fn boot_kernel() -> BootResult<()> {
         .into_regular_file()
         .ok_or_else(|| BootError::invalid("kernel.elf is not a regular file"))?;
 
-    let mut file_info_buf = [0u8; 512];
+    let mut file_info_buf = InfoBuffer([0; 512]);
     let file_info = file
-        .get_info::<FileInfo>(&mut file_info_buf)
+        .get_info::<FileInfo>(&mut file_info_buf.0)
         .map_err(|error| BootError::firmware("kernel file information", error.status()))?;
     let file_size = file_info.file_size() as usize;
 
@@ -293,8 +297,11 @@ fn boot_kernel() -> BootResult<()> {
     let rsdp_addr = uefi::system::with_config_table(|tables| {
         tables
             .iter()
-            .find(|e| {
-                e.guid == ConfigTableEntry::ACPI2_GUID || e.guid == ConfigTableEntry::ACPI_GUID
+            .find(|e| e.guid == ConfigTableEntry::ACPI2_GUID)
+            .or_else(|| {
+                tables
+                    .iter()
+                    .find(|e| e.guid == ConfigTableEntry::ACPI_GUID)
             })
             .map(|e| e.address as u64)
             .unwrap_or(0)
@@ -921,6 +928,8 @@ fn firmware_region(entry: &MemoryDescriptor) -> Result<MemoryRegion, &'static st
         | MemoryType::BOOT_SERVICES_DATA
         | MemoryType::LOADER_CODE
         | MemoryType::LOADER_DATA => MemoryKind::Reclaim,
+        MemoryType::UNUSABLE => MemoryKind::Bad,
+        MemoryType::ACPI_NON_VOLATILE => MemoryKind::AcpiNvs,
         _ => MemoryKind::Reserved,
     };
     entry

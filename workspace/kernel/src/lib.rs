@@ -1190,6 +1190,7 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
         }
     } else {
         arch::percpu::init_boot_cpu(0);
+        arch::percpu::init_gs_base(0);
     }
     boot_milestone!("APIC + SMP ready");
     arch::speaker::beep_phase(4);
