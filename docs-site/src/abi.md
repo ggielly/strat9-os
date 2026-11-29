@@ -23,12 +23,12 @@ Nine modules, 4163 lines, plus nine integration test files under `workspace/abi/
 | Constant | Value |
 |----------|-------|
 | `ABI_VERSION_MAJOR` | `0` |
-| `ABI_VERSION_MINOR` | `1` |
-| `ABI_VERSION_PACKED` | `0x0000_0001` |
+| `ABI_VERSION_MINOR` | `5` |
+| `ABI_VERSION_PACKED` | `0x0000_0005` |
 
 `SYS_ABI_VERSION` (900) returns `(major << 16) | minor`, so the packed form is a single `u32`. Policy: major bumps for incompatible layout or numbering changes, minor for backward-compatible additions, and **no silent renumbering** of existing syscall IDs. Exported structs must be `repr(C)` with explicit size assertions.
 
-The **boot handoff ABI is versioned separately**: `STRAT9_BOOT_ABI_VERSION = 4` with magic `STRAT9_BOOT_MAGIC = 0x5354_3942` (`"ST9B"`) and a `KernelArgs` pinned at exactly 132 bytes.
+The **boot handoff ABI is versioned separately**: `STRAT9_BOOT_ABI_VERSION = 5` with magic `STRAT9_BOOT_MAGIC = 0x5354_3942` (`"ST9B"`) and a `KernelArgs` pinned at exactly 132 bytes.
 
 ## API reference
 

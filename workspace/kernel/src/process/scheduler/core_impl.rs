@@ -342,17 +342,7 @@ impl GlobalSchedState {
                 let home = task.home_cpu.load(Ordering::Relaxed);
                 let cpu_index = super::placement_cpu(last, home);
 
-                let class = {
-                    use crate::process::sched::SchedClassId;
-                    match task.sched_policy() {
-                        crate::process::sched::SchedPolicy::RealTimeRR { .. }
-                        | crate::process::sched::SchedPolicy::RealTimeFifo { .. } => {
-                            SchedClassId::RealTime
-                        }
-                        crate::process::sched::SchedPolicy::Fair(_) => SchedClassId::Fair,
-                        crate::process::sched::SchedPolicy::Idle => SchedClassId::Idle,
-                    }
-                };
+                let class = self.class_table.class_for_task(&task);
 
                 lockdep_acquire(LockRank::Local, Some(cpu_index));
                 if let Some(ref mut local_cpu) = *super::LOCAL_SCHEDULERS[cpu_index].lock() {
@@ -664,7 +654,9 @@ impl GlobalSchedState {
 // `GLOBAL_SCHED_STATE.try_lock_no_irqsave()` to update `task_cpu` after a successful
 // steal.  This is an intentional lock-order inversion (LOCAL held, then GLOBAL
 // attempted) that is safe because the try-lock never blocks : if GLOBAL_SCHED_STATE is
-// contended, we simply skip stealing.
+// contended, we simply skip stealing.  Because lockdep ranks GLOBAL above LOCAL it
+// would panic on this inversion, so this single acquisition uses
+// `lockdep_acquire_try` (records the lock, skips the rank-order assertion).
 //
 // Lock order for steal: own LOCAL held => try_lock GLOBAL => try_lock sibling
 // LOCALs.  Never blocking-wait, so no deadlock possible.
@@ -688,7 +680,7 @@ pub(super) fn steal_task_local(cpu: &mut SchedulerCpu, cpu_index: usize) -> Opti
         Some(g) => g,
         None => return None,
     };
-    lockdep_acquire(LockRank::Global, None);
+    lockdep_acquire_try(LockRank::Global, None);
     let result = steal_task_inner(&mut scheduler, cpu, cpu_index, now_tick);
     lockdep_release(LockRank::Global);
     result
@@ -913,10 +905,15 @@ pub(super) fn yield_cpu_local(cpu: &mut SchedulerCpu, cpu_index: usize) -> Optio
 
 /// Post-switch cleanup using only LOCAL state: re-enqueue the previous task
 /// and optionally extract the task-to-drop for deferred deallocation.
+///
+/// Returns `(task_to_drop, stale_requeue)`.  `stale_requeue` is a task that was
+/// staged in `task_to_requeue` but whose state changed (Dead/Blocked) while it
+/// was in flight; it must **not** be re-enqueued, and is handed back so the
+/// caller can drop its `Arc` after releasing the LOCAL lock.
 pub(super) fn drain_post_switch_local(
     cpu: &mut SchedulerCpu,
     take_drop: bool,
-) -> Option<Arc<Task>> {
+) -> (Option<Arc<Task>>, Option<Arc<Task>>) {
     // Re-publish before anything can be deallocated: the previous task may be
     // dropped below (last `Arc`), and the timer hardirq must not chase its
     // `ticks` pointer afterwards.
@@ -929,9 +926,19 @@ pub(super) fn drain_post_switch_local(
     } else {
         None
     };
+    let mut stale_requeue = None;
     if let Some(task) = cpu.task_to_requeue.take() {
-        let class = cpu.class_table.class_for_task(&task);
-        cpu.class_rqs.enqueue(class, task);
+        // Only a runnable task may go back on a run queue.  A concurrent
+        // kill/suspend can flip the state while it sits in `task_to_requeue`;
+        // re-enqueuing it would resurrect a Dead/Blocked task (double RT
+        // insertion / list corruption).
+        match task.get_state() {
+            TaskState::Ready | TaskState::Running => {
+                let class = cpu.class_table.class_for_task(&task);
+                cpu.class_rqs.enqueue(class, task);
+            }
+            _ => stale_requeue = Some(task),
+        }
     }
-    task_to_drop
+    (task_to_drop, stale_requeue)
 }
