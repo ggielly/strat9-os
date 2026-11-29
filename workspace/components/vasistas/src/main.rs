@@ -1940,8 +1940,9 @@ fn connect_event_port(body: &[u8]) -> Option<usize> {
     }
 }
 
-/// Read the screen geometry from `/dev/vasistas/info`.
-fn read_screen_info() -> Option<(u32, u32, u8, u32, u8, u8, u8)> {
+/// Read the screen geometry and presentation capabilities from
+/// `/dev/vasistas/info`.
+fn read_screen_info() -> Option<(u32, u32, u8, u32, u8, u8, u8, bool, bool)> {
     let fd = call::open("/dev/vasistas/info", 0).ok()?;
     let mut buffer = [0u8; 256];
     let count = call::read(fd, &mut buffer).ok()?;
@@ -1954,6 +1955,8 @@ fn read_screen_info() -> Option<(u32, u32, u8, u32, u8, u8, u8)> {
     let mut red_shift = 16u8;
     let mut green_shift = 8u8;
     let mut blue_shift = 0u8;
+    let mut flip_supported = false;
+    let mut dmg3_supported = false;
     for field in text.split_whitespace() {
         if let Some(value) = field.strip_prefix("width=") {
             width = value.parse().unwrap_or(width);
@@ -1969,6 +1972,10 @@ fn read_screen_info() -> Option<(u32, u32, u8, u32, u8, u8, u8)> {
             green_shift = value.parse().unwrap_or(green_shift);
         } else if let Some(value) = field.strip_prefix("blue_shift=") {
             blue_shift = value.parse().unwrap_or(blue_shift);
+        } else if let Some(value) = field.strip_prefix("flip=") {
+            flip_supported = value == "1";
+        } else if let Some(value) = field.strip_prefix("dmg3=") {
+            dmg3_supported = value == "1";
         }
     }
     if stride == 0 {
@@ -1982,6 +1989,8 @@ fn read_screen_info() -> Option<(u32, u32, u8, u32, u8, u8, u8)> {
         red_shift,
         green_shift,
         blue_shift,
+        flip_supported,
+        dmg3_supported,
     ))
 }
 
@@ -2035,8 +2044,17 @@ fn install_global_budget(server: &mut Server<DisplayBackend>) {
 
 /// Take exclusive ownership of the screen (K5) and map it `MAP_SHARED`.
 fn open_screen() -> Screen {
-    let (width, height, bpp, stride, red_shift, green_shift, blue_shift) =
-        read_screen_info().unwrap_or((800, 600, 32, 800 * 4, 16, 8, 0));
+    let (
+        width,
+        height,
+        bpp,
+        stride,
+        red_shift,
+        green_shift,
+        blue_shift,
+        flip_supported,
+        dmg3_supported,
+    ) = read_screen_info().unwrap_or((800, 600, 32, 800 * 4, 16, 8, 0, false, false));
     if bpp != 32 || (red_shift, green_shift, blue_shift) != (16, 8, 0) {
         log(&format_args!(
             "vasistas: unsupported screen bpp={} shifts={}/{}/{}",
@@ -2055,6 +2073,10 @@ fn open_screen() -> Screen {
     log(&format_args!(
         "vasistas: screen {}x{} bpp={} stride={}",
         width, height, bpp, stride
+    ));
+    log(&format_args!(
+        "vasistas: dmg2 dmg3={} flip={}",
+        dmg3_supported as u8, flip_supported as u8
     ));
 
     let display_fd = open_exclusive();
