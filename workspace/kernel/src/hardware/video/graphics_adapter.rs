@@ -527,6 +527,33 @@ impl GraphicsAdapter for SimpleDisplayAdapter {
             return;
         }
 
+        // One-shot diagnostic for a cursor-sized damage: which present path is
+        // taken (linear copy + VirtIO flush, or external backing).
+        if damage.width <= 64 && damage.height <= 64 {
+            use core::sync::atomic::{AtomicBool, Ordering};
+            static SMALL_PLANE_LOGGED: AtomicBool = AtomicBool::new(true);
+            if SMALL_PLANE_LOGGED.swap(false, Ordering::Relaxed) {
+                let gpu = crate::hardware::virtio::gpu::get_gpu();
+                let ext = gpu
+                    .as_ref()
+                    .map(|g| g.using_external_backing())
+                    .unwrap_or(false);
+                crate::serial_println!(
+                    "[plane] fb={:#x} bpp={} stride={} dmg=({},{},{},{}) src={:?} gpu={} ext={}",
+                    self.fb_virt,
+                    self.fb_bpp,
+                    self.fb_stride,
+                    damage.x,
+                    damage.y,
+                    damage.width,
+                    damage.height,
+                    super::framebuffer::Framebuffer::source(),
+                    gpu.is_some(),
+                    ext
+                );
+            }
+        }
+
         // Frame-backed surface: copy only the damaged rows, page-aware.
         screen.copy_rows_to(
             self.fb_virt as *mut u8,
