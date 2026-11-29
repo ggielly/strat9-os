@@ -73,11 +73,6 @@ const CONNECT_RETRY_MS: u64 = 50;
 /// TEXT bytes buffered across one batch's records (16 records x 16 bytes).
 const PENDING_MAX: usize = 16 * INPUT_TEXT_LEN;
 
-/// Conservative per-buffer size the surface is chosen to fit. The server
-/// enforces the real per-session quota (8 MiB) and a global budget sized
-/// from `/proc/meminfo`; staying well under both keeps `alloc_buffer`
-/// from refusing on an oversized surface.
-const MAX_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SURFACE_DIM: u32 = 4096;
 const MIN_W: u32 = 640;
 const MIN_H: u32 = 360;
@@ -224,17 +219,24 @@ pub extern "C" fn _start() -> ! {
     let out_w = output.width;
     let out_h = output.height;
 
-    let (mut surf_w, mut surf_h, scale) = choose_scale(out_w, out_h);
+    let (mut surf_w, mut surf_h) = surface_size(out_w, out_h);
     logf(format_args!(
         "[lucarne] output {}x{} stride {}\n",
         out_w,
         out_h,
         out_w * 4
     ));
-    logf(format_args!(
-        "[lucarne] surface {}x{} (scale {}/8 of output {}x{})\n",
-        surf_w, surf_h, scale, out_w, out_h
-    ));
+    if surf_w == out_w && surf_h == out_h {
+        logf(format_args!(
+            "[lucarne] surface {}x{} (full output {}x{})\n",
+            surf_w, surf_h, out_w, out_h
+        ));
+    } else {
+        logf(format_args!(
+            "[lucarne] surface {}x{} (clamped to {}x{})\n",
+            surf_w, surf_h, surf_w, surf_h
+        ));
+    }
 
     let mut surface = match create_surface(&mut client, surf_w, surf_h) {
         Some(surface) => surface,
@@ -491,27 +493,14 @@ pub extern "C" fn _start() -> ! {
     }
 }
 
-/// Pick the largest `n/8` fraction of the output that keeps the resulting
-/// buffer within [`MAX_BUFFER_BYTES`] and the dimensions within
-/// [`MIN_W`]..=[`MAX_SURFACE_DIM`] / [`MIN_H`]..=[`MAX_SURFACE_DIM`].
+/// Full output as the surface size, clamped to [`MAX_SURFACE_DIM`].
 ///
-/// Tries `n` from 8 down to 4 and returns the first `(w, h, n)` that fits;
-/// 1280x720 yields `8/8` (3,686,400 B) and 1920x1080 yields `5/8`, i.e.
-/// 1200x675 (3,240,000 B). If no step qualifies, the 1/2 step clamped to the
-/// min/max bounds is returned with `n = 4`.
-fn choose_scale(out_w: u32, out_h: u32) -> (u32, u32, u32) {
-    let mut n = 8;
-    while n >= 4 {
-        let w = ((out_w as u64 * n as u64 / 8).min(MAX_SURFACE_DIM as u64)) as u32;
-        let h = ((out_h as u64 * n as u64 / 8).min(MAX_SURFACE_DIM as u64)) as u32;
-        if w >= MIN_W && h >= MIN_H && w as u64 * h as u64 * 4 <= MAX_BUFFER_BYTES as u64 {
-            return (w, h, n);
-        }
-        n -= 1;
-    }
-    let w = (out_w / 2).clamp(MIN_W, MAX_SURFACE_DIM);
-    let h = (out_h / 2).clamp(MIN_H, MAX_SURFACE_DIM);
-    (w, h, 4)
+/// The server's per-session quota is two output frames (`stride * height * 2`,
+/// see `vasistas/src/main.rs` `main_loop`), so a full-screen surface and its
+/// ping-pong pair always fit; no local byte budget is needed. `MAX_SURFACE_DIM`
+/// is the only local clamp, for outputs larger than the protocol/backend cap.
+fn surface_size(out_w: u32, out_h: u32) -> (u32, u32) {
+    (out_w.min(MAX_SURFACE_DIM), out_h.min(MAX_SURFACE_DIM))
 }
 
 /// Allocate the two ping-pong buffers at `w`x`h` (stride `w * 4`).
