@@ -1,0 +1,712 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
+//! s9vm : AMD-V vCPU.
+//!
+//! Counterpart of [`super::vcpu::Vcpu`] for AMD CPUs. A [`SvmVcpu`] owns:
+//!
+//! * a VMCB page ([`super::svm_vmcb::Vmcb`]);
+//! * an MSR permission map and an I/O permission map, both with every bit set
+//!   so that every MSR and port access exits (selective pass-through is a
+//!   later refinement);
+//! * the guest registers the VMCB does not hold ([`GuestGprs`]);
+//! * a guest FPU/SIMD area, and a host one used to protect the host around
+//!   each entry.
+//!
+//! It is driven like the VT-x vCPU: [`SvmVcpu::new`], [`SvmVcpu::configure`],
+//! then a loop of [`SvmVcpu::run`] and exit handling. The second-level
+//! translation is an AMD NPT built with
+//! [`super::vcpu::SecondLevelMemory::new_npt`].
+//!
+//! No policy is decided here: the module does not know what a device or a
+//! virtual machine is.
+
+use alloc::vec::Vec;
+
+use crate::{
+    memory::frame::{FrameAllocOptions, FramePurpose, PhysFrame},
+    s9vm::{
+        exit::ExitClass,
+        guest::GuestState,
+        svm::{self, GuestGprs},
+        svm_caps::feature,
+        svm_state::{self, IOPM_BYTES, MSRPM_BYTES},
+        svm_vmcb::{self, ctl, event_inj, exit_code, intercept3, save, tlb, NestedFault, Vmcb},
+    },
+};
+
+/// vCPU errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SvmVcpuError {
+    /// Frame allocation failed.
+    OutOfMemory,
+    /// SVM is not active on the current CPU.
+    NotActivated,
+    /// An interrupt cannot be delivered now: `RFLAGS.IF` is clear, the guest
+    /// is in an interrupt shadow, or an event is already queued.
+    InterruptNotDeliverable,
+    /// `xsetbv` with an invalid value: the caller must inject `#GP(0)`.
+    InvalidXcr0,
+}
+
+/// Information about a guest exit, copied out of the VMCB.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SvmExit {
+    /// Raw exit code (`u64::MAX` = invalid guest state).
+    pub code: u64,
+    /// Exit information 1.
+    pub info1: u64,
+    /// Exit information 2.
+    pub info2: u64,
+    /// Next sequential RIP, `0` when the CPU does not report it.
+    pub next_rip: u64,
+    /// Decoded nested page fault, for an `NPF` exit.
+    pub fault: Option<NestedFault>,
+    /// True if `vmrun` rejected the guest state.
+    pub entry_failed: bool,
+}
+
+impl SvmExit {
+    /// Functional class, shared with the VT-x dispatcher.
+    pub fn class(&self) -> ExitClass {
+        svm_vmcb::classify(self.code)
+    }
+}
+
+/// One 64-byte unit, so a `Vec` of them is 64-byte aligned (XSAVE alignment).
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct Chunk([u8; 64]);
+
+/// A zero-initialized, 64-byte aligned XSAVE/FXSAVE area.
+///
+/// Zero is a valid initial image: a null `XSTATE_BV` means "init state", and
+/// the XSAVE header must stay zero beyond the bytes `xsave` writes. `MXCSR` is
+/// pre-set to its reset value since a zero `MXCSR` unmasks every SIMD
+/// exception.
+struct FpuArea {
+    chunks: Vec<Chunk>,
+}
+
+impl FpuArea {
+    fn new(bytes: usize) -> Result<Self, SvmVcpuError> {
+        let count = bytes.div_ceil(64);
+        let mut chunks = Vec::new();
+        chunks
+            .try_reserve_exact(count)
+            .map_err(|_| SvmVcpuError::OutOfMemory)?;
+        chunks.resize(count, Chunk([0; 64]));
+        let mut area = Self { chunks };
+        // MXCSR lives at byte 24 of both the FXSAVE and XSAVE legacy areas.
+        area.chunks[0].0[24..28].copy_from_slice(&0x1F80u32.to_le_bytes());
+        Ok(area)
+    }
+
+    fn ptr(&mut self) -> *mut u8 {
+        self.chunks.as_mut_ptr().cast()
+    }
+}
+
+/// Saves the FPU/SIMD state of the current CPU into `area`.
+///
+/// # Safety
+/// `area` must be 64-byte aligned and large enough for the current XCR0.
+unsafe fn fpu_save(area: *mut u8, xsave: bool) {
+    // SAFETY: function contract; the requested-feature mask is ANDed with XCR0
+    // by the hardware.
+    unsafe {
+        if xsave {
+            core::arch::asm!(
+                "xsave64 [{area}]",
+                area = in(reg) area,
+                in("eax") u32::MAX,
+                in("edx") u32::MAX,
+                options(nostack),
+            );
+        } else {
+            core::arch::asm!("fxsave64 [{area}]", area = in(reg) area, options(nostack));
+        }
+    }
+}
+
+/// Restores the FPU/SIMD state of the current CPU from `area`.
+///
+/// # Safety
+/// `area` must hold an image produced by [`fpu_save`] (or the pristine zero
+/// image) under the same XCR0.
+unsafe fn fpu_restore(area: *mut u8, xsave: bool) {
+    // SAFETY: function contract.
+    unsafe {
+        if xsave {
+            core::arch::asm!(
+                "xrstor64 [{area}]",
+                area = in(reg) area,
+                in("eax") u32::MAX,
+                in("edx") u32::MAX,
+                options(nostack),
+            );
+        } else {
+            core::arch::asm!("fxrstor64 [{area}]", area = in(reg) area, options(nostack));
+        }
+    }
+}
+
+/// Order-2 buddy allocation (16 KiB) for the I/O permission map.
+const IOPM_ORDER: usize = 2;
+/// Order-1 buddy allocation (8 KiB) for the MSR permission map.
+const MSRPM_ORDER: usize = 1;
+
+/// Allocates a zeroed 4 KiB frame.
+fn alloc_page() -> Result<PhysFrame, SvmVcpuError> {
+    let frame = crate::sync::with_irqs_disabled(|token| {
+        FrameAllocOptions::new()
+            .purpose(FramePurpose::KernelData)
+            .allocate(token)
+    })
+    .map_err(|_| SvmVcpuError::OutOfMemory)?;
+    let base = crate::memory::phys_to_virt(frame.start_address.as_u64()) as *mut u8;
+    // SAFETY: the frame is exclusively ours and covered by the HHDM.
+    unsafe { core::ptr::write_bytes(base, 0, 4096) };
+    Ok(frame)
+}
+
+/// Allocates a permission map of `1 << order` pages with every bit set.
+fn alloc_intercept_all_map(order: usize, bytes: usize) -> Result<PhysFrame, SvmVcpuError> {
+    let frame = crate::sync::with_irqs_disabled(|token| crate::memory::buddy::alloc(token, order))
+        .map_err(|_| SvmVcpuError::OutOfMemory)?;
+    let base = crate::memory::phys_to_virt(frame.start_address.as_u64()) as *mut u8;
+    // SAFETY: the block is exclusively ours, HHDM-mapped, and `bytes` fits in
+    // `1 << order` pages (checked by the constants below).
+    let map = unsafe { core::slice::from_raw_parts_mut(base, bytes) };
+    svm_state::fill_all_intercepted(map);
+    Ok(frame)
+}
+
+const _: () = assert!(MSRPM_BYTES <= 4096 << MSRPM_ORDER);
+const _: () = assert!(IOPM_BYTES <= 4096 << IOPM_ORDER);
+
+/// An AMD-V virtual CPU.
+pub struct SvmVcpu {
+    vmcb_frame: PhysFrame,
+    msrpm: PhysFrame,
+    iopm: PhysFrame,
+    regs: GuestGprs,
+    guest: GuestState,
+    host_fpu: FpuArea,
+    guest_fpu: FpuArea,
+    /// XCR0 the guest believes it has.
+    guest_xcr0: u64,
+    /// XCR0 bits the host supports (upper bound for the guest).
+    supported_xcr0: u64,
+    uses_xsave: bool,
+    asid: u32,
+    flush_by_asid: bool,
+    /// CPU of the previous entry; a change (or none) forces a TLB flush.
+    last_cpu: Option<usize>,
+    exit: Option<SvmExit>,
+    entered: bool,
+}
+
+impl SvmVcpu {
+    /// Creates a vCPU backed by the nested page table rooted at `ncr3`.
+    ///
+    /// `asid` identifies the guest's TLB tag: it must be non-zero (0 is the
+    /// host's), below the CPU's ASID count, and unique among the vCPUs of
+    /// *different* virtual machines that may run on the same CPU. vCPUs of one
+    /// machine share an ASID and the NPT.
+    pub fn new(ncr3: u64, asid: u32) -> Result<Self, SvmVcpuError> {
+        let caps = svm::detect();
+        debug_assert!(asid != 0 && asid < caps.asid_count.max(2));
+
+        let uses_xsave = crate::arch::x86_64::cpuid::host_uses_xsave();
+        let area_bytes = if uses_xsave {
+            crate::arch::x86_64::cpuid::host().xsave_size_max.max(576)
+        } else {
+            512
+        };
+        let supported_xcr0 = if uses_xsave {
+            crate::arch::x86_64::cpuid::host().supported_xcr0
+        } else {
+            1
+        };
+        let host_fpu = FpuArea::new(area_bytes)?;
+        let guest_fpu = FpuArea::new(area_bytes)?;
+
+        let vmcb_frame = alloc_page()?;
+        let msrpm = match alloc_intercept_all_map(MSRPM_ORDER, MSRPM_BYTES) {
+            Ok(frame) => frame,
+            Err(error) => {
+                free_page(vmcb_frame);
+                return Err(error);
+            }
+        };
+        let iopm = match alloc_intercept_all_map(IOPM_ORDER, IOPM_BYTES) {
+            Ok(frame) => frame,
+            Err(error) => {
+                free_page(vmcb_frame);
+                free_map(msrpm, MSRPM_ORDER);
+                return Err(error);
+            }
+        };
+
+        let mut vcpu = Self {
+            vmcb_frame,
+            msrpm,
+            iopm,
+            regs: GuestGprs::default(),
+            guest: GuestState::real_mode(0, 0),
+            host_fpu,
+            guest_fpu,
+            guest_xcr0: 1,
+            supported_xcr0,
+            uses_xsave,
+            asid,
+            flush_by_asid: caps.has(feature::FLUSH_BY_ASID),
+            last_cpu: None,
+            exit: None,
+            entered: false,
+        };
+        let msrpm_pa = vcpu.msrpm.start_address.as_u64();
+        let iopm_pa = vcpu.iopm.start_address.as_u64();
+        let vmcb = vcpu.vmcb_mut();
+        svm_state::configure_base_controls(vmcb, msrpm_pa, iopm_pa);
+        vmcb.enable_nested_paging(ncr3, asid);
+        Ok(vcpu)
+    }
+
+    fn vmcb_phys(&self) -> u64 {
+        self.vmcb_frame.start_address.as_u64()
+    }
+
+    fn vmcb(&self) -> &Vmcb {
+        // SAFETY: the frame is exclusively owned, 4 KiB-aligned, HHDM-mapped
+        // and zero-initialized, so it is a valid `Vmcb` for `&self`'s lifetime.
+        unsafe { &*(crate::memory::phys_to_virt(self.vmcb_phys()) as *const Vmcb) }
+    }
+
+    fn vmcb_mut(&mut self) -> &mut Vmcb {
+        // SAFETY: as above, and `&mut self` guarantees exclusive access.
+        unsafe { &mut *(crate::memory::phys_to_virt(self.vmcb_phys()) as *mut Vmcb) }
+    }
+
+    /// Loads a complete guest state: segments, control registers, `rip`, and
+    /// the general registers.
+    pub fn configure(&mut self, guest: &GuestState) {
+        svm_state::load_guest_state(self.vmcb_mut(), guest);
+        self.regs = GuestGprs {
+            rbx: guest.rbx,
+            rcx: guest.rcx,
+            rdx: guest.rdx,
+            rsi: guest.rsi,
+            rdi: guest.rdi,
+            rbp: guest.rbp,
+            r8: guest.r8,
+            r9: guest.r9,
+            r10: guest.r10,
+            r11: guest.r11,
+            r12: guest.r12,
+            r13: guest.r13,
+            r14: guest.r14,
+            r15: guest.r15,
+        };
+        self.guest = *guest;
+        self.vmcb_mut().write32(ctl::CLEAN, 0);
+    }
+
+    /// The guest state as of the last exit.
+    pub fn guest(&self) -> &GuestState {
+        &self.guest
+    }
+
+    /// True once the guest has been entered at least once.
+    pub fn entered(&self) -> bool {
+        self.entered
+    }
+
+    /// Last observed exit.
+    pub fn last_exit(&self) -> Option<SvmExit> {
+        self.exit
+    }
+
+    /// Enters the guest and returns on the next `#VMEXIT`.
+    ///
+    /// Interrupts are disabled for the whole entry, so the vCPU cannot migrate
+    /// between CPUs mid-sequence. A host interrupt that arrives during the
+    /// guest run causes an `INTR` exit and is taken once interrupts are
+    /// re-enabled when this function returns.
+    ///
+    /// # Safety
+    /// SVM must be activated on the current CPU ([`svm::activate_current_cpu`]),
+    /// and the NPT root given to [`Self::new`] must stay valid.
+    pub unsafe fn run(&mut self) -> Result<SvmExit, SvmVcpuError> {
+        crate::sync::with_irqs_disabled(|_token| {
+            // SAFETY: function contract; interrupts are off.
+            unsafe { self.run_irqs_off() }
+        })
+    }
+
+    /// # Safety
+    /// As [`Self::run`], with local interrupts disabled.
+    unsafe fn run_irqs_off(&mut self) -> Result<SvmExit, SvmVcpuError> {
+        let cpu = crate::arch::x86_64::percpu::current_cpu_index();
+        let host_vmcb = svm::host_vmcb_phys(cpu).ok_or(SvmVcpuError::NotActivated)?;
+
+        // Another CPU (or no CPU yet) may hold stale translations for this
+        // ASID: flush on migration and on the first entry.
+        let flush = if self.last_cpu == Some(cpu) {
+            tlb::DO_NOTHING
+        } else if self.flush_by_asid {
+            tlb::FLUSH_ASID
+        } else {
+            tlb::FLUSH_ALL
+        };
+        self.last_cpu = Some(cpu);
+        let vmcb_pa = self.vmcb_phys();
+        {
+            let vmcb = self.vmcb_mut();
+            vmcb.write8(ctl::TLB_CONTROL, flush);
+            // No clean-bit optimisation: the whole VMCB is reloaded.
+            vmcb.write32(ctl::CLEAN, 0);
+        }
+
+        // --- host FPU/SIMD out, guest in --------------------------------
+        let host_xcr0 = if self.uses_xsave {
+            crate::arch::x86_64::xgetbv(0)
+        } else {
+            1
+        };
+        // SAFETY: both areas are 64-byte aligned and sized for the largest
+        // XCR0; `host_xcr0`/`guest_xcr0` match the images they save/restore.
+        unsafe {
+            fpu_save(self.host_fpu.ptr(), self.uses_xsave);
+            if self.uses_xsave && self.guest_xcr0 != host_xcr0 {
+                crate::arch::x86_64::xsetbv(0, self.guest_xcr0);
+            }
+            fpu_restore(self.guest_fpu.ptr(), self.uses_xsave);
+        }
+
+        // SAFETY: SVM active (checked above), VMCB valid and intercepting
+        // `vmrun`, host page from this CPU, interrupts off (no migration).
+        unsafe { svm::vmrun(vmcb_pa, host_vmcb, &mut self.regs) };
+
+        // --- guest FPU/SIMD out, host in --------------------------------
+        // SAFETY: same invariants; the guest image is saved under the guest's
+        // XCR0, which is still in effect.
+        unsafe {
+            fpu_save(self.guest_fpu.ptr(), self.uses_xsave);
+            if self.uses_xsave && self.guest_xcr0 != host_xcr0 {
+                crate::arch::x86_64::xsetbv(0, host_xcr0);
+            }
+            fpu_restore(self.host_fpu.ptr(), self.uses_xsave);
+        }
+
+        self.entered = true;
+        Ok(self.read_exit())
+    }
+
+    fn read_exit(&mut self) -> SvmExit {
+        let vmcb = self.vmcb();
+        let code = vmcb.exit_code();
+        let exit = SvmExit {
+            code,
+            info1: vmcb.read64(ctl::EXIT_INFO1),
+            info2: vmcb.read64(ctl::EXIT_INFO2),
+            next_rip: vmcb.read64(ctl::NEXT_RIP),
+            fault: vmcb.nested_fault(),
+            entry_failed: code == exit_code::INVALID,
+        };
+        let int_info = vmcb.read32(ctl::EXIT_INT_INFO);
+        let int_err = vmcb.read32(ctl::EXIT_INT_INFO_ERR);
+
+        // Mirror the registers into the cached guest state.
+        let mut guest = self.guest;
+        svm_state::store_guest_state(vmcb, &mut guest);
+        guest.rbx = self.regs.rbx;
+        guest.rcx = self.regs.rcx;
+        guest.rdx = self.regs.rdx;
+        guest.rsi = self.regs.rsi;
+        guest.rdi = self.regs.rdi;
+        guest.rbp = self.regs.rbp;
+        guest.r8 = self.regs.r8;
+        guest.r9 = self.regs.r9;
+        guest.r10 = self.regs.r10;
+        guest.r11 = self.regs.r11;
+        guest.r12 = self.regs.r12;
+        guest.r13 = self.regs.r13;
+        guest.r14 = self.regs.r14;
+        guest.r15 = self.regs.r15;
+        self.guest = guest;
+
+        // An exit that interrupted the delivery of an event (typically a
+        // nested page fault) must re-deliver it on the next entry, otherwise
+        // the event is lost. Exceptions are handled by the exit path itself.
+        if int_info & event_inj::VALID != 0
+            && !matches!(
+                exit.class(),
+                ExitClass::ExceptionOrNmi | ExitClass::TripleFault | ExitClass::EntryFailure
+            )
+        {
+            self.vmcb_mut().inject(int_info, int_err);
+        }
+
+        // The window request is one-shot: the hardware leaves `V_IRQ` pending
+        // and the VINTR intercept armed, which would exit forever.
+        if code == exit_code::VINTR {
+            svm_state::set_interrupt_window(self.vmcb_mut(), false);
+        }
+        self.exit = Some(exit);
+        exit
+    }
+
+    /// Reads a guest general-purpose register (x86 encoding order: `0` = RAX,
+    /// `1` = RCX, `2` = RDX, `3` = RBX, `4` = RSP, `5` = RBP, `6` = RSI,
+    /// `7` = RDI, then `8..=15` = R8..R15). Out-of-range indices read `0`.
+    pub fn guest_gpr(&self, register: u8) -> u64 {
+        match register {
+            0 => self.guest.rax,
+            1 => self.regs.rcx,
+            2 => self.regs.rdx,
+            3 => self.regs.rbx,
+            4 => self.guest.rsp,
+            5 => self.regs.rbp,
+            6 => self.regs.rsi,
+            7 => self.regs.rdi,
+            8 => self.regs.r8,
+            9 => self.regs.r9,
+            10 => self.regs.r10,
+            11 => self.regs.r11,
+            12 => self.regs.r12,
+            13 => self.regs.r13,
+            14 => self.regs.r14,
+            15 => self.regs.r15,
+            _ => 0,
+        }
+    }
+
+    /// Writes a guest general-purpose register (encoding order, see
+    /// [`Self::guest_gpr`]). Out-of-range indices are ignored.
+    pub fn set_guest_gpr(&mut self, register: u8, value: u64) {
+        match register {
+            0 => {
+                self.guest.rax = value;
+                self.vmcb_mut().write64(save::RAX, value);
+            }
+            1 => {
+                self.regs.rcx = value;
+                self.guest.rcx = value;
+            }
+            2 => {
+                self.regs.rdx = value;
+                self.guest.rdx = value;
+            }
+            3 => {
+                self.regs.rbx = value;
+                self.guest.rbx = value;
+            }
+            4 => {
+                self.guest.rsp = value;
+                self.vmcb_mut().write64(save::RSP, value);
+            }
+            5 => {
+                self.regs.rbp = value;
+                self.guest.rbp = value;
+            }
+            6 => {
+                self.regs.rsi = value;
+                self.guest.rsi = value;
+            }
+            7 => {
+                self.regs.rdi = value;
+                self.guest.rdi = value;
+            }
+            8 => {
+                self.regs.r8 = value;
+                self.guest.r8 = value;
+            }
+            9 => {
+                self.regs.r9 = value;
+                self.guest.r9 = value;
+            }
+            10 => {
+                self.regs.r10 = value;
+                self.guest.r10 = value;
+            }
+            11 => {
+                self.regs.r11 = value;
+                self.guest.r11 = value;
+            }
+            12 => {
+                self.regs.r12 = value;
+                self.guest.r12 = value;
+            }
+            13 => {
+                self.regs.r13 = value;
+                self.guest.r13 = value;
+            }
+            14 => {
+                self.regs.r14 = value;
+                self.guest.r14 = value;
+            }
+            15 => {
+                self.regs.r15 = value;
+                self.guest.r15 = value;
+            }
+            _ => {}
+        }
+    }
+
+    /// Sets the guest instruction pointer.
+    pub fn set_guest_rip(&mut self, rip: u64) {
+        self.guest.rip = rip;
+        self.vmcb_mut().write64(save::RIP, rip);
+    }
+
+    /// Advances the guest `rip` past the instruction that caused an exit.
+    pub fn advance_rip(&mut self, bytes: u64) {
+        let mut rip = self.guest.rip.wrapping_add(bytes);
+        if self.guest.is_real_mode() {
+            // IP wraps within the 16-bit code segment in real mode.
+            rip &= 0xFFFF;
+        }
+        self.set_guest_rip(rip);
+    }
+
+    /// Advances `rip` using the CPU-reported `NEXT_RIP` of the last exit.
+    /// Returns `false` when the CPU did not provide it (no `NRIP_SAVE`): the
+    /// caller must then decode the instruction length itself.
+    pub fn advance_rip_from_exit(&mut self) -> bool {
+        match self.exit {
+            Some(exit) if exit.next_rip != 0 => {
+                self.set_guest_rip(exit.next_rip);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// True if an event is already queued for the next entry.
+    fn event_pending(&self) -> bool {
+        self.vmcb().read32(ctl::EVENT_INJ) & event_inj::VALID != 0
+    }
+
+    /// Queues an external interrupt for the next entry.
+    ///
+    /// Rejected when the guest cannot take it now (`IF` clear, interrupt
+    /// shadow) or when another event is already queued; the caller should then
+    /// arm [`Self::set_interrupt_window_exiting`].
+    pub fn inject_interrupt(&mut self, vector: u8) -> Result<(), SvmVcpuError> {
+        if self.guest.rflags & (1 << 9) == 0
+            || self.vmcb().read64(ctl::INTERRUPT_SHADOW) & 1 != 0
+            || self.event_pending()
+        {
+            return Err(SvmVcpuError::InterruptNotDeliverable);
+        }
+        self.vmcb_mut()
+            .inject(event_inj::encode(vector, event_inj::TYPE_INTR), 0);
+        Ok(())
+    }
+
+    /// Queues an NMI for the next entry.
+    pub fn inject_nmi(&mut self) -> Result<(), SvmVcpuError> {
+        if self.event_pending() {
+            return Err(SvmVcpuError::InterruptNotDeliverable);
+        }
+        self.vmcb_mut()
+            .inject(event_inj::encode(2, event_inj::TYPE_NMI), 0);
+        Ok(())
+    }
+
+    /// Queues a hardware exception (with or without error code).
+    pub fn inject_exception(
+        &mut self,
+        vector: u8,
+        error_code: Option<u32>,
+    ) -> Result<(), SvmVcpuError> {
+        if self.event_pending() {
+            return Err(SvmVcpuError::InterruptNotDeliverable);
+        }
+        match error_code {
+            Some(code) => self
+                .vmcb_mut()
+                .inject(event_inj::encode_with_error(vector), code),
+            None => self
+                .vmcb_mut()
+                .inject(event_inj::encode(vector, event_inj::TYPE_EXCEPTION), 0),
+        }
+        Ok(())
+    }
+
+    /// Arms or disarms the interrupt-window exit: the hardware exits (class
+    /// [`ExitClass::InterruptWindow`]) as soon as the guest can take an
+    /// interrupt. One-shot: it disarms itself when it fires.
+    pub fn set_interrupt_window_exiting(&mut self, enabled: bool) {
+        svm_state::set_interrupt_window(self.vmcb_mut(), enabled);
+    }
+
+    /// True if the interrupt-window exit is armed.
+    pub fn interrupt_window_armed(&self) -> bool {
+        self.vmcb().read32(ctl::INTERCEPT3) & intercept3::VINTR != 0
+    }
+
+    /// XCR0 as seen by the guest.
+    pub fn guest_xcr0(&self) -> u64 {
+        self.guest_xcr0
+    }
+
+    /// Emulates the guest `xsetbv` that caused the last exit, then advances
+    /// `rip` (`xsetbv` is always 3 bytes).
+    ///
+    /// Returns [`SvmVcpuError::InvalidXcr0`] without touching any state when
+    /// the instruction must fault (wrong XCR index, CPL != 0, invalid value):
+    /// the caller injects `#GP(0)`.
+    pub fn emulate_xsetbv(&mut self) -> Result<(), SvmVcpuError> {
+        let cpl = self.vmcb().read8(save::CPL);
+        let index = self.regs.rcx as u32;
+        let value = (self.regs.rdx << 32) | (self.guest.rax & 0xFFFF_FFFF);
+        if cpl != 0 || index != 0 || !svm_state::validate_xcr0(value, self.supported_xcr0) {
+            return Err(SvmVcpuError::InvalidXcr0);
+        }
+        self.guest_xcr0 = value;
+        self.advance_rip(3);
+        Ok(())
+    }
+}
+
+fn free_page(frame: PhysFrame) {
+    crate::sync::with_irqs_disabled(|token| crate::memory::free_frame(token, frame));
+}
+
+fn free_map(frame: PhysFrame, order: usize) {
+    crate::sync::with_irqs_disabled(|token| crate::memory::buddy::free(token, frame, order));
+}
+
+impl Drop for SvmVcpu {
+    fn drop(&mut self) {
+        // The VMCB is only referenced by hardware while `vmrun` executes, and
+        // `run` does not return until the exit: nothing can still cache it.
+        crate::sync::with_irqs_disabled(|token| {
+            crate::memory::free_frame(token, self.vmcb_frame);
+            crate::memory::buddy::free(token, self.msrpm, MSRPM_ORDER);
+            crate::memory::buddy::free(token, self.iopm, IOPM_ORDER);
+        });
+    }
+}
