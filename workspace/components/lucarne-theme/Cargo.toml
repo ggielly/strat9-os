@@ -1,0 +1,13 @@
+[package]
+name = "lucarne-theme"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+authors = ["Guillaume Gielly <guillaume@gielly.fr>"]
+description = "Desktop themes for the Lucarne desktop (SerenityOS Classic port; CDE to follow). They draw window frames, title bars, buttons and desktop fills into a clipped pixel target."
+
+[lib]
+name = "lucarne_theme"
+path = "src/lib.rs"
+
+[dependencies]

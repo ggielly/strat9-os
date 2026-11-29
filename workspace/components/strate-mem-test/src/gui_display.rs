@@ -23,7 +23,7 @@
 //! GUI audit, proof 3 - display ownership transfer.
 //!
 //! PRECONDITION: no userspace process holds `/dev/vasistas/0.0` writable
-//! (boot without `strate-console` / `strate-graphical` on the display, or
+//! (boot without `strate-console` / `vasistas` on the display, or
 //! stop them first). The binary checks `owner=kernel` in `/dev/vasistas/info`
 //! and reports INCONCLUSIVE otherwise.
 //!
