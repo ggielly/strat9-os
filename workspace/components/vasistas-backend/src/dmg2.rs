@@ -39,11 +39,17 @@ use vasistas_protocol::{Rect, MAX_RECTS};
 /// Fixed header size: magic, count, display id.
 pub const DMG2_HEADER: usize = 8;
 
+/// Fixed `DMG3` header size: magic, count, display id, flags, reserved.
+pub const DMG3_HEADER: usize = 12;
+
 /// Encoded size of one rectangle record.
 pub const DMG2_RECORD: usize = 8;
 
 /// Maximum number of rectangles accepted by the protocol layer.
 pub const DMG2_MAX_RECTS: usize = MAX_RECTS;
+
+/// `DMG3` flag: present the rects, then flip the scanout buffer.
+pub const DMG3_FLAG_FLIP_AFTER: u16 = 1 << 0;
 
 /// Presentation encoding failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +62,37 @@ pub enum Dmg2Error {
     ShortBuffer,
     /// Size arithmetic overflowed.
     Overflow,
+    /// A `DMG3` flags field carries bits this encoder does not know.
+    BadFlags,
+}
+
+/// Bounds-check every rectangle before any byte is written.
+fn check_rects(damage: &[Rect]) -> Result<(), Dmg2Error> {
+    if damage.len() > DMG2_MAX_RECTS {
+        return Err(Dmg2Error::TooManyRects);
+    }
+    for rect in damage {
+        if rect.x < 0 || rect.y < 0 || rect.w == 0 || rect.h == 0 {
+            return Err(Dmg2Error::OutOfBounds);
+        }
+        let end_x = rect.x as i64 + rect.w as i64;
+        let end_y = rect.y as i64 + rect.h as i64;
+        if end_x > u16::MAX as i64 || end_y > u16::MAX as i64 {
+            return Err(Dmg2Error::OutOfBounds);
+        }
+    }
+    Ok(())
+}
+
+/// Write the rectangle records at `offset`.
+fn write_rects(out: &mut [u8], offset: usize, damage: &[Rect]) {
+    for (index, rect) in damage.iter().enumerate() {
+        let off = offset + index * DMG2_RECORD;
+        out[off..off + 2].copy_from_slice(&(rect.x as u16).to_le_bytes());
+        out[off + 2..off + 4].copy_from_slice(&(rect.y as u16).to_le_bytes());
+        out[off + 4..off + 6].copy_from_slice(&(rect.w as u16).to_le_bytes());
+        out[off + 6..off + 8].copy_from_slice(&(rect.h as u16).to_le_bytes());
+    }
 }
 
 /// Encoded length of a `DMG2` message carrying `count` records.
@@ -72,19 +109,7 @@ pub fn encoded_len(count: usize) -> Option<usize> {
 /// `damage.len()`). Every rectangle is validated before the first byte is
 /// written, so an error leaves `out` untouched.
 pub fn encode(display_id: u16, damage: &[Rect], out: &mut [u8]) -> Result<usize, Dmg2Error> {
-    if damage.len() > DMG2_MAX_RECTS {
-        return Err(Dmg2Error::TooManyRects);
-    }
-    for rect in damage {
-        if rect.x < 0 || rect.y < 0 || rect.w == 0 || rect.h == 0 {
-            return Err(Dmg2Error::OutOfBounds);
-        }
-        let end_x = rect.x as i64 + rect.w as i64;
-        let end_y = rect.y as i64 + rect.h as i64;
-        if end_x > u16::MAX as i64 || end_y > u16::MAX as i64 {
-            return Err(Dmg2Error::OutOfBounds);
-        }
-    }
+    check_rects(damage)?;
 
     let len = encoded_len(damage.len()).ok_or(Dmg2Error::Overflow)?;
     if out.len() < len {
@@ -94,13 +119,42 @@ pub fn encode(display_id: u16, damage: &[Rect], out: &mut [u8]) -> Result<usize,
     out[0..4].copy_from_slice(b"DMG2");
     out[4..6].copy_from_slice(&(damage.len() as u16).to_le_bytes());
     out[6..8].copy_from_slice(&display_id.to_le_bytes());
-    for (index, rect) in damage.iter().enumerate() {
-        let off = DMG2_HEADER + index * DMG2_RECORD;
-        out[off..off + 2].copy_from_slice(&(rect.x as u16).to_le_bytes());
-        out[off + 2..off + 4].copy_from_slice(&(rect.y as u16).to_le_bytes());
-        out[off + 4..off + 6].copy_from_slice(&(rect.w as u16).to_le_bytes());
-        out[off + 6..off + 8].copy_from_slice(&(rect.h as u16).to_le_bytes());
+    write_rects(out, DMG2_HEADER, damage);
+    Ok(len)
+}
+
+/// Encoded length of a `DMG3` message carrying `count` records.
+pub fn encoded_len3(count: usize) -> Option<usize> {
+    count.checked_mul(DMG2_RECORD)?.checked_add(DMG3_HEADER)
+}
+
+/// Encode a v3 damage message:
+/// `"DMG3" | count u16 | display u16 | flags u16 | rsvd u16 | (x,y,w,h) u16 * count`.
+///
+/// Same validation as [`encode`], plus: `flags` may only carry known bits.
+/// Returns the number of bytes written; an error leaves `out` untouched.
+pub fn encode3(
+    display_id: u16,
+    damage: &[Rect],
+    flags: u16,
+    out: &mut [u8],
+) -> Result<usize, Dmg2Error> {
+    if flags & !DMG3_FLAG_FLIP_AFTER != 0 {
+        return Err(Dmg2Error::BadFlags);
     }
+    check_rects(damage)?;
+
+    let len = encoded_len3(damage.len()).ok_or(Dmg2Error::Overflow)?;
+    if out.len() < len {
+        return Err(Dmg2Error::ShortBuffer);
+    }
+
+    out[0..4].copy_from_slice(b"DMG3");
+    out[4..6].copy_from_slice(&(damage.len() as u16).to_le_bytes());
+    out[6..8].copy_from_slice(&display_id.to_le_bytes());
+    out[8..10].copy_from_slice(&flags.to_le_bytes());
+    out[10..12].copy_from_slice(&0u16.to_le_bytes());
+    write_rects(out, DMG3_HEADER, damage);
     Ok(len)
 }
 
@@ -295,5 +349,107 @@ mod tests {
             assert_eq!(u16::from_le_bytes([out[6], out[7]]), id);
             assert_eq!(u16::from_le_bytes([out[4], out[5]]), 0);
         }
+    }
+
+    #[test]
+    fn encoded_len3_checks() {
+        assert_eq!(encoded_len3(0), Some(12));
+        assert_eq!(encoded_len3(1), Some(20));
+        assert_eq!(encoded_len3(DMG2_MAX_RECTS), Some(12 + 32 * 8));
+        assert_eq!(encoded_len3(usize::MAX), None);
+    }
+
+    #[test]
+    fn golden_two_rects_v3() {
+        let mut out = [0u8; 28];
+        let n = encode3(
+            0xFFFF,
+            &[rect(1, 2, 3, 4), rect(0x100, 0x200, 0x300, 0x400)],
+            DMG3_FLAG_FLIP_AFTER,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(n, 28);
+        assert_eq!(
+            out,
+            [
+                b'D', b'M', b'G', b'3', 2, 0, 0xFF, 0xFF, // magic, count, display
+                0x01, 0x00, 0, 0, // flags = FLIP_AFTER, reserved = 0
+                1, 0, 2, 0, 3, 0, 4, 0, // rect 0
+                0x00, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04, // rect 1
+            ]
+        );
+    }
+
+    #[test]
+    fn v3_zero_flags_matches_v2_payload() {
+        let rects = [rect(10, 20, 30, 40), rect(5, 6, 7, 8)];
+        let mut v2 = [0u8; 8 + 2 * 8];
+        let mut v3 = [0u8; 12 + 2 * 8];
+        encode(7, &rects, &mut v2).unwrap();
+        encode3(7, &rects, 0, &mut v3).unwrap();
+        // Same display/count semantics and identical rect records.
+        assert_eq!(v3[4..8], v2[4..8]);
+        assert_eq!(v3[DMG3_HEADER..], v2[DMG2_HEADER..]);
+        assert_eq!(v3[8], 0);
+        assert_eq!(v3[9], 0);
+        assert_eq!(v3[10], 0);
+        assert_eq!(v3[11], 0);
+    }
+
+    #[test]
+    fn v3_short_buffer_rejected_without_partial_write() {
+        let mut out = [0x5Au8; 28];
+        let before = out;
+        assert_eq!(
+            encode3(1, &[rect(1, 1, 1, 1), rect(2, 2, 2, 2)], 0, &mut out[..27]),
+            Err(Dmg2Error::ShortBuffer)
+        );
+        assert_eq!(out, before);
+        assert_eq!(
+            encode3(1, &[], 0, &mut out[..11]),
+            Err(Dmg2Error::ShortBuffer)
+        );
+    }
+
+    #[test]
+    fn v3_unknown_flag_rejected() {
+        let mut out = [0xAAu8; 20];
+        let before = out;
+        assert_eq!(
+            encode3(
+                0,
+                &[rect(0, 0, 1, 1)],
+                DMG3_FLAG_FLIP_AFTER | 0x0002,
+                &mut out
+            ),
+            Err(Dmg2Error::BadFlags)
+        );
+        assert_eq!(out, before);
+        // The known bit alone is accepted.
+        assert_eq!(
+            encode3(0, &[rect(0, 0, 1, 1)], DMG3_FLAG_FLIP_AFTER, &mut out),
+            Ok(20)
+        );
+    }
+
+    #[test]
+    fn v3_zero_count_accepted_like_v2() {
+        // `encode` accepts count == 0; `encode3` mirrors that rule.
+        let mut out = [0u8; 12];
+        let n = encode3(0x1234, &[], 0, &mut out).unwrap();
+        assert_eq!(n, 12);
+        assert_eq!(out, [b'D', b'M', b'G', b'3', 0, 0, 0x34, 0x12, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn v3_zero_width_rejected() {
+        let mut out = [0xAAu8; 20];
+        let before = out;
+        assert_eq!(
+            encode3(0, &[rect(0, 0, 0, 1)], 0, &mut out),
+            Err(Dmg2Error::OutOfBounds)
+        );
+        assert_eq!(out, before);
     }
 }
