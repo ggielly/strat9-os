@@ -1646,6 +1646,25 @@ fn handle_input(
         INPUT_EVENT_POINTER_BUTTON => {
             let (x, y) = server.backend().cursor_pos();
             if let Some(target) = server.core().surface_at(x, y) {
+                // INVARIANT: a client always learns the press position before
+                // the press. Clients track the pointer from MOTION only, so a
+                // click after a focus change (or before any motion reached this
+                // surface) would otherwise land at a stale position (M-3).
+                if let (Ok(origin), Ok(shape)) = (
+                    server.core().surface_origin(target.0, target.1),
+                    server.core().surface(target.0, target.1),
+                ) {
+                    let (local_x, local_y) = (x.wrapping_sub(origin.0), y.wrapping_sub(origin.1));
+                    if local_x < shape.width && local_y < shape.height && local_y <= u16::MAX as u32
+                    {
+                        let mut motion = record;
+                        motion.event_type = INPUT_EVENT_POINTER_MOTION;
+                        motion.flags = INPUT_FLAG_ABSOLUTE;
+                        motion.value = local_x as i32;
+                        motion.code = local_y as u16;
+                        send_input(server, peers, target.0, target.1, motion, focus_epoch);
+                    }
+                }
                 if *focused != Some(target) {
                     if let Some(old) = *focused {
                         send_focus(server, peers, old, INPUT_EVENT_FOCUS_LOST, focus_epoch);
