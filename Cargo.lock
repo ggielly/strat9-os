@@ -13,6 +13,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
+name = "ansi-sgr"
+version = "0.1.0"
+
+[[package]]
 name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1001,6 +1005,7 @@ version = "0.1.0"
 name = "strat9-kernel"
 version = "0.1.0"
 dependencies = [
+ "ansi-sgr",
  "bitflags 2.13.2",
  "component",
  "crossbeam-queue",
