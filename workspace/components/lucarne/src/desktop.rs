@@ -119,11 +119,24 @@ fn content_extra() -> u32 {
     }
 }
 
+/// Height of the menu row under the title bar.
+fn menubar_h() -> u32 {
+    match THEME {
+        ThemeKind::Serenity => Serenity.menubar_height(),
+        ThemeKind::Cde => Cde.menubar_height(),
+    }
+}
+
+/// Menu labels drawn under the title bar.
+const MENU_LABELS: [&str; 4] = ["File", "Edit", "View", "Help"];
+
 /// One window, drawn in-process into the desktop surface.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum WinKind {
     Terminal,
     Demo(&'static str),
+    /// SerenityOS widget gallery drawn with the theme primitives.
+    Widgets,
 }
 
 /// Z-order is the `wins` order: last is top.
@@ -181,7 +194,13 @@ impl Win {
 
     fn content(&self) -> ThemeRect {
         match THEME {
-            ThemeKind::Serenity => serenity::content_rect(self.frame(), metrics()),
+            ThemeKind::Serenity => {
+                let mut c = serenity::content_rect(self.frame(), metrics());
+                // The menu row sits between the title bar and the content.
+                c.y += menubar_h() as i32;
+                c.h = c.h.saturating_sub(menubar_h());
+                c
+            }
             ThemeKind::Cde => {
                 let b = cde::BORDER;
                 ThemeRect {
@@ -334,7 +353,7 @@ fn frame_size(content_w: u32, content_h: u32) -> (u32, u32) {
     let m = metrics();
     (
         content_w + 2 * m.border,
-        content_h + 2 * m.border + m.title_h + content_extra(),
+        content_h + 2 * m.border + m.title_h + content_extra() + menubar_h(),
     )
 }
 
@@ -343,14 +362,14 @@ fn min_frame(kind: WinKind) -> (u32, u32) {
         // The grid is a single 80x25 instance shared by the terminal window;
         // the frame may never be smaller than the grid it renders.
         WinKind::Terminal => frame_size(CONTENT_W, CONTENT_H),
-        WinKind::Demo(_) => frame_size(DEMO_MIN_W, DEMO_MIN_H),
+        WinKind::Demo(_) | WinKind::Widgets => frame_size(DEMO_MIN_W, DEMO_MIN_H),
     }
 }
 
 fn open_content(kind: WinKind) -> (u32, u32) {
     match kind {
         WinKind::Terminal => (CONTENT_W, CONTENT_H),
-        WinKind::Demo(_) => (DEMO_OPEN_W, DEMO_OPEN_H),
+        WinKind::Demo(_) | WinKind::Widgets => (DEMO_OPEN_W, DEMO_OPEN_H),
     }
 }
 
@@ -813,6 +832,22 @@ fn paint_window(
             for (kind, rect) in serenity::button_rects(frame, metrics()) {
                 Serenity.paint_title_button(canvas, rect, kind, false, false);
             }
+            Serenity.paint_menubar(canvas, frame, &MENU_LABELS);
+            let m = metrics();
+            let tb = serenity::titlebar_rect(frame, m);
+            let icon_rect = ThemeRect {
+                x: frame.x + m.border as i32 + 2,
+                y: tb.y + (tb.h as i32 - 16) / 2,
+                w: 16,
+                h: 16,
+            };
+            let icon = match win.kind {
+                WinKind::Terminal => serenity::WindowIcon::Terminal,
+                WinKind::Widgets => serenity::WindowIcon::Generic,
+                WinKind::Demo(name) if name == "Files" => serenity::WindowIcon::FileManager,
+                WinKind::Demo(_) => serenity::WindowIcon::Generic,
+            };
+            Serenity.paint_window_icon(canvas, icon_rect, icon);
         }
         ThemeKind::Cde => Cde.paint_window_frame(canvas, frame, title, focused),
     }
@@ -821,7 +856,7 @@ fn paint_window(
     if THEME == ThemeKind::Serenity {
         let bg = match win.kind {
             WinKind::Terminal => DEFAULT_BG,
-            WinKind::Demo(_) => Serenity.palette().base,
+            WinKind::Demo(_) | WinKind::Widgets => Serenity.palette().base,
         };
         fill(canvas, content, bg);
     }
@@ -832,11 +867,116 @@ fn paint_window(
             cursor_on && focused,
             (content.x.max(0) as u32, content.y.max(0) as u32),
         );
+    } else if win.kind == WinKind::Widgets && THEME == ThemeKind::Serenity {
+        paint_widgets(canvas, content);
     }
 }
 
+/// SerenityOS widget gallery: every `ClassicStylePainter` primitive laid out
+/// from `content` without allocation.
+fn paint_widgets(canvas: &mut Canvas, content: ThemeRect) {
+    let pal = Serenity.palette();
+    serenity::paint_frame(canvas, content, pal, serenity::FrameStyle::SunkenBox);
+
+    let inner = ThemeRect {
+        x: content.x + 8,
+        y: content.y + 8,
+        w: content.w.saturating_sub(16),
+        h: content.h.saturating_sub(16),
+    };
+    let bw = 64u32;
+    let gap = 6i32;
+    let variants = [
+        (false, false, true, false),  // enabled
+        (false, true, true, false),   // hovered
+        (true, false, true, false),   // pressed
+        (false, false, true, true),   // focused
+        (false, false, false, false), // disabled
+    ];
+    for (i, &(pressed, hovered, enabled, focused)) in variants.iter().enumerate() {
+        let rect = ThemeRect {
+            x: inner.x + i as i32 * (bw as i32 + gap),
+            y: inner.y,
+            w: bw,
+            h: 22,
+        };
+        serenity::paint_button(canvas, rect, pal, pressed, hovered, enabled, focused);
+    }
+
+    serenity::paint_progressbar(
+        canvas,
+        ThemeRect {
+            x: inner.x,
+            y: inner.y + 34,
+            w: inner.w,
+            h: 18,
+        },
+        pal,
+        0,
+        100,
+        40,
+        Some("40%"),
+    );
+
+    let box_rect = ThemeRect {
+        x: inner.x,
+        y: inner.y + 64,
+        w: 16,
+        h: 16,
+    };
+    serenity::paint_check_box(canvas, box_rect, pal, true, true, false);
+    serenity::paint_check_box(
+        canvas,
+        ThemeRect {
+            x: inner.x + 40,
+            ..box_rect
+        },
+        pal,
+        true,
+        false,
+        false,
+    );
+
+    let radio_rect = ThemeRect {
+        x: inner.x + 120,
+        y: inner.y + 64,
+        w: 12,
+        h: 12,
+    };
+    serenity::paint_radio_button(canvas, radio_rect, pal, true, false);
+    serenity::paint_radio_button(
+        canvas,
+        ThemeRect {
+            x: inner.x + 144,
+            ..radio_rect
+        },
+        pal,
+        false,
+        false,
+    );
+
+    serenity::paint_text_field(
+        canvas,
+        ThemeRect {
+            x: inner.x,
+            y: inner.y + 96,
+            w: inner.w,
+            h: 22,
+        },
+        pal,
+        "lucarne",
+        3,
+    );
+}
+
 /// Full-frame paint: backdrop, desktop icons, windows bottom to top, panel.
-pub fn paint_frame(desktop: &Desktop, canvas: &mut Canvas, term: &TerminalCore, cursor_on: bool) {
+pub fn paint_frame(
+    desktop: &Desktop,
+    canvas: &mut Canvas,
+    term: &TerminalCore,
+    cursor_on: bool,
+    clock: Option<&str>,
+) {
     let screen = ThemeRect {
         x: 0,
         y: 0,
@@ -881,7 +1021,7 @@ pub fn paint_frame(desktop: &Desktop, canvas: &mut Canvas, term: &TerminalCore, 
     let entries = &entries[..count];
 
     match THEME {
-        ThemeKind::Serenity => Serenity.paint_panel(canvas, screen, entries),
-        ThemeKind::Cde => Cde.paint_panel(canvas, screen, entries),
+        ThemeKind::Serenity => Serenity.paint_panel(canvas, screen, entries, clock),
+        ThemeKind::Cde => Cde.paint_panel(canvas, screen, entries, clock),
     }
 }
