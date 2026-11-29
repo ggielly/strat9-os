@@ -115,6 +115,14 @@ fn panel_entry_rect(screen: ThemeRect, count: usize, index: usize) -> Option<The
     }
 }
 
+/// Height of one switcher-overlay row for the selected theme.
+fn overlay_row_height() -> u32 {
+    match THEME {
+        ThemeKind::Serenity => Serenity.overlay_row_height(),
+        ThemeKind::Cde => Cde.overlay_row_height(),
+    }
+}
+
 /// Extra pixel that Serenity's `content_rect` reserves under the title bar.
 fn content_extra() -> u32 {
     match THEME {
@@ -242,10 +250,18 @@ struct Drag {
     kind: DragKind,
 }
 
+/// Open window-switcher overlay. `selected` indexes the z-order list painted by
+/// `paint_frame` (topmost window first), not `wins`.
+#[derive(Clone, Copy)]
+struct Overlay {
+    selected: usize,
+}
+
 pub struct Desktop {
     pub wins: Vec<Win>,
     pub focus: Option<usize>,
     drag: Option<Drag>,
+    overlay: Option<Overlay>,
     screen_w: u32,
     screen_h: u32,
 }
@@ -393,6 +409,7 @@ impl Desktop {
             wins: Vec::new(),
             focus: None,
             drag: None,
+            overlay: None,
             screen_w,
             screen_h,
         }
@@ -410,6 +427,48 @@ impl Desktop {
     fn clamp_y(&self, y: i32, h: u32) -> i32 {
         let max = (self.screen_h.saturating_sub(panel_h()).saturating_sub(h)) as i32;
         y.clamp(0, max.max(0))
+    }
+
+    /// Overlay geometry: 360 px wide, one `overlay_row_height()` row per window
+    /// plus 12 px of padding, centred and clamped inside the screen.
+    fn overlay_rect(&self) -> ThemeRect {
+        let count = self.wins.len().min(8) as u32;
+        let w = 360u32.min(self.screen_w);
+        let h = (overlay_row_height() * count + 12).min(self.screen_h);
+        ThemeRect {
+            x: self.screen_w.saturating_sub(w) as i32 / 2,
+            y: self.screen_h.saturating_sub(h) as i32 / 2,
+            w,
+            h,
+        }
+    }
+
+    /// Open the switcher, selecting the focused window in z-order (topmost
+    /// first). `paint_frame` builds the title list; only the index is state.
+    fn open_overlay(&mut self) {
+        let selected = match self.focus {
+            Some(focus) => self.wins.len().saturating_sub(1).saturating_sub(focus),
+            None => 0,
+        };
+        self.overlay = Some(Overlay { selected });
+    }
+
+    /// Row index at `py` in the open overlay, if it lands on an item.
+    fn overlay_row_at(&self, rect: ThemeRect, py: i32) -> Option<usize> {
+        let rel = py - (rect.y + 6);
+        if rel < 0 {
+            return None;
+        }
+        let row = (rel / overlay_row_height() as i32) as usize;
+        if row >= self.wins.len().min(8) {
+            return None;
+        }
+        let bottom = rect.y + 6 + (row as i32 + 1) * overlay_row_height() as i32;
+        if py < bottom {
+            Some(row)
+        } else {
+            None
+        }
     }
 
     /// Open a window of `kind`, or restore/raise/focus the existing one.
@@ -547,6 +606,26 @@ impl Desktop {
     pub fn pointer_press(&mut self, px: i32, py: i32) -> Damage {
         let mut dmg = self.damage();
 
+        // The switcher overlay is above everything: a row activates its
+        // window, a click outside closes it.
+        if self.overlay.is_some() {
+            let rect = self.overlay_rect();
+            if point_in(rect, px, py) {
+                if let Some(row) = self.overlay_row_at(rect, py) {
+                    let index = self.wins.len() - 1 - row;
+                    self.overlay = None;
+                    self.wins[index].minimized = false;
+                    let (raised, _) = self.focus_and_raise(index);
+                    dmg.merge(raised);
+                    dmg.set_full();
+                }
+                return dmg;
+            }
+            self.overlay = None;
+            dmg.set_full();
+            return dmg;
+        }
+
         // The panel/taskbar is above every window and never occluded.
         let panel_y = self.screen_h.saturating_sub(panel_h()) as i32;
         if py >= panel_y {
@@ -575,6 +654,10 @@ impl Desktop {
                 if let Some(icon) = cde::front_panel_icon_at(self.screen_h, px, py) {
                     return self.open(kind_for_icon(icon.name), icon.name);
                 }
+                // CDE has no entries: the empty panel area toggles the
+                // switcher (icons above keep priority).
+                self.open_overlay();
+                dmg.set_full();
                 return dmg;
             }
 
@@ -601,6 +684,10 @@ impl Desktop {
                 }
                 return dmg;
             }
+            // Empty area of the panel (not launcher, not an entry): open the
+            // window switcher.
+            self.open_overlay();
+            dmg.set_full();
             return dmg;
         }
 
@@ -1033,5 +1120,27 @@ pub fn paint_frame(
     match THEME {
         ThemeKind::Serenity => Serenity.paint_panel(canvas, screen, entries, clock),
         ThemeKind::Cde => Cde.paint_panel(canvas, screen, entries, clock),
+    }
+
+    // The switcher is painted last, above the panel and every window. Its
+    // titles are gathered here (topmost first) because `paint_frame` already
+    // holds `&Desktop`; the state only stores the selection index.
+    if let Some(overlay) = desktop.overlay {
+        let mut titles: [&str; 8] = [""; 8];
+        let mut count = 0;
+        for win in desktop.wins.iter().rev() {
+            if count == titles.len() {
+                break;
+            }
+            titles[count] = win.title_str();
+            count += 1;
+        }
+        let rect = desktop.overlay_rect();
+        match THEME {
+            ThemeKind::Serenity => {
+                Serenity.paint_overlay(canvas, rect, &titles[..count], overlay.selected)
+            }
+            ThemeKind::Cde => Cde.paint_overlay(canvas, rect, &titles[..count], overlay.selected),
+        }
     }
 }
