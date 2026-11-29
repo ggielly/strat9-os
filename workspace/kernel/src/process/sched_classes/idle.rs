@@ -24,16 +24,21 @@
 
 use super::{CurrentRuntime, SchedClassRq};
 use crate::process::task::Task;
-use alloc::sync::Arc;
+use alloc::{collections::BTreeMap, sync::Arc};
 
 pub struct IdleClassRq {
-    idle_task: Option<Arc<Task>>,
+    /// Idle tasks keyed by `TaskId` (ascending).  A CPU can hold more than one
+    /// idle task (e.g. re-created during scheduler reinit); an `Option` would
+    /// silently drop the previous one from the accounting.
+    idle_tasks: BTreeMap<u64, Arc<Task>>,
 }
 
 impl IdleClassRq {
     /// Creates a new instance.
     pub fn new() -> Self {
-        Self { idle_task: None }
+        Self {
+            idle_tasks: BTreeMap::new(),
+        }
     }
 }
 
@@ -41,22 +46,19 @@ impl SchedClassRq for IdleClassRq {
     /// Performs the enqueue operation.
     fn enqueue(&mut self, task: Arc<Task>) {
         if let super::SchedPolicy::Idle = task.sched_policy() {
-            self.idle_task = Some(task);
+            self.idle_tasks.insert(task.id.as_u64(), task);
         }
     }
 
     /// Performs the len operation.
     fn len(&self) -> usize {
-        if self.idle_task.is_some() {
-            1
-        } else {
-            0
-        }
+        self.idle_tasks.len()
     }
 
     /// Performs the pick next operation.
+    /// Returns the lowest `TaskId` for deterministic selection.
     fn pick_next(&mut self) -> Option<Arc<Task>> {
-        self.idle_task.clone()
+        self.idle_tasks.values().next().cloned()
     }
 
     /// Updates current.
@@ -66,12 +68,6 @@ impl SchedClassRq for IdleClassRq {
 
     /// Performs the remove operation.
     fn remove(&mut self, task_id: crate::process::TaskId) -> bool {
-        if let Some(task) = &self.idle_task {
-            if task.id == task_id {
-                self.idle_task = None;
-                return true;
-            }
-        }
-        false
+        self.idle_tasks.remove(&task_id.as_u64()).is_some()
     }
 }

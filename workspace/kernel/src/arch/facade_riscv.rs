@@ -582,6 +582,9 @@ pub mod idt {
         pub next_rsp: u64,
         pub old_fpu: *mut u8,
         pub new_fpu: *const u8,
+        pub old_xcr0: u64,
+        pub new_xcr0: u64,
+        pub use_xsave: u64,
     }
 }
 

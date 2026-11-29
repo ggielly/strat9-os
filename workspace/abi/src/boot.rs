@@ -47,7 +47,7 @@
 //! # Virtual memory layout (BOOTBOOT-inspired)
 //!
 //! ```text
-//! 0xFFFF_DEAD_0000_0000  => Framebuffer window (UC, read-only after boot)
+//! 0xFFFF_DEAD_0000_0000  => Framebuffer window (UC, writable)
 //! 0xFFFF_BEEF_0000_0000  => Environment string (key=value)
 //! 0xFFFF_FF00_0000_0000  => Higher-half direct map (HHDM)
 //! 0xFFFFFFFF_8000_0000  => Kernel code/data
@@ -130,7 +130,7 @@ const MODULE_TABLE_HEADER_SIZE: usize = core::mem::offset_of!(ModuleTable, entri
 ///
 /// ## Framebuffer (8 bytes + masks)
 /// - `framebuffer_addr`: framebuffer base. The current loader passes a
-///   **physical** address and also maps a read-only window at
+///   **physical** address and also maps a writable UC window at
 ///   `0xFFFF_DEAD_0000_0000`; the kernel may use either the window or the
 ///   physical address (via HHDM/identity mapping). Values at or above
 ///   `hhdm_offset` are normalized by subtracting it, so an HHDM alias is also

@@ -35,10 +35,12 @@
 
 #![allow(dead_code)]
 
-use crate::arch::{keyboard, mouse};
+use crate::{
+    arch::{keyboard, mouse},
+    sync::SpinLock,
+};
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
-use spin::Mutex;
 
 pub const HID_BOOT_KEYBOARD: u8 = 0x01;
 pub const HID_BOOT_MOUSE: u8 = 0x02;
@@ -280,8 +282,8 @@ impl HidMouse {
     }
 }
 
-static KEYBOARDS: Mutex<Vec<Arc<Mutex<HidKeyboard>>>> = Mutex::new(Vec::new());
-static MICE: Mutex<Vec<Arc<Mutex<HidMouse>>>> = Mutex::new(Vec::new());
+static KEYBOARDS: SpinLock<Vec<Arc<SpinLock<HidKeyboard>>>> = SpinLock::new(Vec::new());
+static MICE: SpinLock<Vec<Arc<SpinLock<HidMouse>>>> = SpinLock::new(Vec::new());
 static HID_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 pub fn init() {
@@ -416,7 +418,9 @@ pub fn enumerate_device(port: usize, slot_id: u8, dev_desc: &[u8; 18]) {
                                                 ep_max_packet,
                                                 ep_interval
                                             );
-                                            KEYBOARDS.lock().push(Arc::new(Mutex::new(keyboard)));
+                                            KEYBOARDS
+                                                .lock()
+                                                .push(Arc::new(SpinLock::new(keyboard)));
                                             unsafe {
                                                 crate::e9_mark!(b'B');
                                                 crate::e9_mark!(b'!');
@@ -443,7 +447,7 @@ pub fn enumerate_device(port: usize, slot_id: u8, dev_desc: &[u8; 18]) {
                                                 ep_max_packet,
                                                 ep_interval
                                             );
-                                            MICE.lock().push(Arc::new(Mutex::new(mouse_dev)));
+                                            MICE.lock().push(Arc::new(SpinLock::new(mouse_dev)));
                                             unsafe {
                                                 crate::e9_mark!(b'M');
                                                 crate::e9_mark!(b'!');
@@ -504,11 +508,11 @@ pub unsafe fn receive_interrupt_report(slot_id: u8, ep_id: u8, buf: *const u8, l
     }
 }
 
-pub fn get_keyboard(index: usize) -> Option<Arc<Mutex<HidKeyboard>>> {
+pub fn get_keyboard(index: usize) -> Option<Arc<SpinLock<HidKeyboard>>> {
     KEYBOARDS.lock().get(index).cloned()
 }
 
-pub fn get_mouse(index: usize) -> Option<Arc<Mutex<HidMouse>>> {
+pub fn get_mouse(index: usize) -> Option<Arc<SpinLock<HidMouse>>> {
     MICE.lock().get(index).cloned()
 }
 
