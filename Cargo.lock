@@ -934,6 +934,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "spin"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0134f9043ed38b087ac4f7d4af44c79e2c9e5094421fe3164f435ce585953b10"
+dependencies = [
+ "lock_api",
+]
+
+[[package]]
 name = "spinning_top"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1142,6 +1151,15 @@ dependencies = [
  "alloc-freelist",
  "strat9-abi",
  "strat9-syscall",
+]
+
+[[package]]
+name = "strate-llm"
+version = "0.1.0"
+dependencies = [
+ "spin 0.12.3",
+ "strat9-syscall",
+ "talc",
 ]
 
 [[package]]
