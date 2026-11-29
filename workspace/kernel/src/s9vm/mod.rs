@@ -70,6 +70,7 @@ pub mod emulate;
 pub mod exit;
 pub mod exitqueue;
 pub mod fdc;
+pub mod fpu;
 pub mod firmware;
 pub mod fwcfg;
 pub mod guest;

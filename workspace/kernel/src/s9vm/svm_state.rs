@@ -310,3 +310,45 @@ pub const fn validate_xcr0(value: u64, supported: u64) -> bool {
     }
     true
 }
+
+/// First MSR of the x2APIC window (always intercepted: the APIC is emulated).
+pub const X2APIC_FIRST: u32 = 0x800;
+/// Last MSR of the x2APIC window.
+pub const X2APIC_LAST: u32 = 0x8FF;
+/// `IA32_TSC_DEADLINE`: it lives outside the x2APIC window but belongs to the
+/// emulated local APIC timer.
+pub const MSR_TSC_DEADLINE: u32 = 0x6E0;
+/// `EFER`: the VMCB copy has `SVME` forced on (see [`load_guest_state`]), so a
+/// native read would reveal it.
+pub const MSR_EFER: u32 = 0xC000_0080;
+
+/// Builds the MSR permission map of an AMD vCPU, mirroring the VT-x policy.
+///
+/// * every **write** exits, so an unmodelled `wrmsr` can never modify the host
+///   MSR file;
+/// * **reads** of architectural MSRs (`0..=0x1FFF`, `0xC000_0000..=0xC000_1FFF`)
+///   are native, except the modelled ones in `modelled`, the x2APIC window, the
+///   TSC-deadline timer and `EFER`;
+/// * the AMD-specific range `0xC001_0000..=0xC001_1FFF` (`VM_CR`, `HSAVE_PA`,
+///   `SYSCFG`, ...) is fully intercepted: it describes the host platform.
+///
+/// MSRs outside the three ranges always exit in hardware.
+pub fn build_msr_policy(map: &mut [u8], modelled: &[u32]) {
+    fill_all_intercepted(map);
+    for msr in (0..=0x1FFFu32).chain(0xC000_0000..=0xC000_1FFF) {
+        msrpm_allow(map, msr, true, false);
+    }
+    let intercept_read = |map: &mut [u8], msr: u32| {
+        if let Some((byte, bit)) = msrpm_bits(msr) {
+            map[byte] |= 1 << bit;
+        }
+    };
+    for &msr in modelled {
+        intercept_read(map, msr);
+    }
+    for msr in X2APIC_FIRST..=X2APIC_LAST {
+        intercept_read(map, msr);
+    }
+    intercept_read(map, MSR_TSC_DEADLINE);
+    intercept_read(map, MSR_EFER);
+}

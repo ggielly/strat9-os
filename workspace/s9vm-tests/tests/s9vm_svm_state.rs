@@ -251,3 +251,61 @@ fn xcr0_validation() {
     assert!(!validate_xcr0(0b1110_0011, supported), "AVX-512 requires AVX");
     assert!(!validate_xcr0(0b1_0000_0111, supported), "unsupported bit");
 }
+
+// ---------------------------------------------------------------------------
+// MSR permission policy
+// ---------------------------------------------------------------------------
+
+use svm_state::{build_msr_policy, MSR_EFER, MSR_TSC_DEADLINE};
+
+fn read_intercepted(map: &[u8], msr: u32) -> bool {
+    let (byte, bit) = msrpm_bits(msr).expect("MSR inside the map");
+    map[byte] & (1 << bit) != 0
+}
+
+fn write_intercepted(map: &[u8], msr: u32) -> bool {
+    let (byte, bit) = msrpm_bits(msr).expect("MSR inside the map");
+    map[byte] & (1 << (bit + 1)) != 0
+}
+
+#[test]
+fn msr_policy_intercepts_every_write() {
+    let mut map = vec![0u8; MSRPM_BYTES];
+    build_msr_policy(&mut map, &[0x1B]);
+    for msr in (0..=0x1FFFu32).chain(0xC000_0000..=0xC000_1FFF).chain(0xC001_0000..=0xC001_1FFF) {
+        assert!(write_intercepted(&map, msr), "wrmsr {msr:#x} must exit");
+    }
+}
+
+#[test]
+fn msr_policy_reads_are_native_except_modelled_ones() {
+    let mut map = vec![0u8; MSRPM_BYTES];
+    build_msr_policy(&mut map, &[0x1B, 0xC000_0081]);
+    assert!(!read_intercepted(&map, 0x10), "TSC read stays native");
+    assert!(!read_intercepted(&map, 0xC000_0100), "FS.base read stays native");
+    assert!(read_intercepted(&map, 0x1B), "modelled MSR");
+    assert!(read_intercepted(&map, 0xC000_0081), "modelled MSR, high range");
+    assert!(read_intercepted(&map, MSR_EFER), "EFER carries the forced SVME bit");
+    assert!(read_intercepted(&map, MSR_TSC_DEADLINE));
+    assert!(read_intercepted(&map, 0x800) && read_intercepted(&map, 0x8FF), "x2APIC window");
+    assert!(!read_intercepted(&map, 0x900), "just outside the x2APIC window");
+}
+
+#[test]
+fn msr_policy_hides_the_amd_platform_range() {
+    let mut map = vec![0u8; MSRPM_BYTES];
+    build_msr_policy(&mut map, &[]);
+    // VM_CR, VM_HSAVE_PA (a host physical address) and SVM_KEY.
+    for msr in [0xC001_0114u32, 0xC001_0117, 0xC001_0118, 0xC001_0010] {
+        assert!(read_intercepted(&map, msr), "rdmsr {msr:#x} must exit");
+    }
+}
+
+#[test]
+fn msr_policy_is_idempotent_on_a_dirty_map() {
+    let mut dirty = vec![0xA5u8; MSRPM_BYTES];
+    let mut clean = vec![0u8; MSRPM_BYTES];
+    build_msr_policy(&mut dirty, &[0x1B]);
+    build_msr_policy(&mut clean, &[0x1B]);
+    assert_eq!(dirty, clean);
+}

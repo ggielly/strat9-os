@@ -28,7 +28,8 @@
 //!
 //! Offsets come from AMD64 APM vol. 2, appendix B ("Layout of VMCB"): the
 //! control area occupies bytes `0x000..0x400`, the state-save area starts at
-//! `0x400`.
+//! `0x400`. Every offset, intercept bit and exit code was cross-checked against
+//! the Linux `arch/x86/include/asm/svm.h` and `uapi/asm/svm.h` headers.
 
 use super::exit::ExitClass;
 
