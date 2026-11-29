@@ -42,7 +42,7 @@ static CONSOLE: SpinLock<Option<Arc<ConsoleScheme>>> = SpinLock::new(None);
 /// Backends are intentionally tiny: they are the *mechanism* used before a
 /// userspace display server exists (boot, early logs, emergencies). Terminal
 /// emulation, line discipline and composition belong to the `strate-console`
-/// and `strate-graphical` strates, not here.
+/// and `vasistas` strates, not here.
 trait ConsoleBackend: Send + Sync {
     /// Short name, useful for diagnostics.
     fn name(&self) -> &'static str;
