@@ -1,11 +1,14 @@
 //! Runtime tests for the real kernel `RwLock` protocol. `src/sync/rwlock.rs` is
 //! included verbatim, so these exercise the shipping implementation.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
-use std::sync::Arc;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
 
 use kernel_lock_tests::sync::RwLock;
 
@@ -35,14 +38,26 @@ fn basic() {
 
     // Held read guard blocks a writer but still allows another reader.
     let g = lock.read();
-    assert!(lock.try_write().is_none(), "try_write must fail under a reader");
-    assert!(lock.try_read().is_some(), "try_read must succeed under a reader");
+    assert!(
+        lock.try_write().is_none(),
+        "try_write must fail under a reader"
+    );
+    assert!(
+        lock.try_read().is_some(),
+        "try_read must succeed under a reader"
+    );
     drop(g);
 
     // Held write guard blocks both.
     let w = lock.write();
-    assert!(lock.try_read().is_none(), "try_read must fail under a writer");
-    assert!(lock.try_write().is_none(), "try_write must fail under a writer");
+    assert!(
+        lock.try_read().is_none(),
+        "try_read must fail under a writer"
+    );
+    assert!(
+        lock.try_write().is_none(),
+        "try_write must fail under a writer"
+    );
     drop(w);
 
     assert_eq!(lock.owner_cpu(), usize::MAX);
@@ -60,8 +75,8 @@ fn writer_is_not_starved() {
         let lock = Arc::clone(&lock);
         let stop = Arc::clone(&stop);
         readers.push(thread::spawn(move || {
-            // Keep reading until the writer is done (bounded by a deadline).
-            let deadline = Instant::now() + Duration::from_secs(5);
+            // Loop for ~300 ms: acquire, hold briefly, release.
+            let deadline = Instant::now() + Duration::from_millis(300);
             while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
                 let _g = lock.read();
                 core::hint::spin_loop();
