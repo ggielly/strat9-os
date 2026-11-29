@@ -38,6 +38,14 @@ pub mod cde_assets;
 pub mod serenity;
 mod text;
 
+/// One window entry shown in a theme's bottom panel.
+#[derive(Clone, Copy)]
+pub struct PanelEntry<'a> {
+    pub title: &'a str,
+    pub active: bool,
+    pub minimized: bool,
+}
+
 /// A desktop theme. One implementation per look (`serenity`, `cde`).
 pub trait Theme {
     fn metrics(&self) -> serenity::Metrics;
@@ -57,6 +65,50 @@ pub trait Theme {
         kind: serenity::ButtonKind,
         pressed: bool,
         hovered: bool,
+    );
+
+    /// Height of the bottom panel this theme draws.
+    fn panel_height(&self) -> u32;
+
+    /// Launcher button rect, or `None` when the theme has no launcher.
+    fn panel_launcher_rect(&self, screen: serenity::Rect) -> Option<serenity::Rect>;
+
+    /// Rect of entry `index` among `count`, or `None` when the theme does not
+    /// list windows (CDE keeps its icon panel).
+    fn panel_entry_rect(
+        &self,
+        screen: serenity::Rect,
+        count: usize,
+        index: usize,
+    ) -> Option<serenity::Rect>;
+
+    /// Paint the whole panel: background, launcher, entries, and (Serenity)
+    /// the window titles, truncated to the entry width.
+    fn paint_panel<T: serenity::Target>(
+        &self,
+        t: &mut T,
+        screen: serenity::Rect,
+        entries: &[PanelEntry<'_>],
+        clock: Option<&str>,
+    );
+
+    /// Height of the menu row under the title bar; 0 for themes without one.
+    fn menubar_height(&self) -> u32;
+
+    /// Paint the menu row of `frame` (`["File", "Edit", …]`).
+    fn paint_menubar<T: serenity::Target>(
+        &self,
+        t: &mut T,
+        frame: serenity::Rect,
+        labels: &[&str],
+    );
+
+    /// Paint a window icon inside `rect`.
+    fn paint_window_icon<T: serenity::Target>(
+        &self,
+        t: &mut T,
+        rect: serenity::Rect,
+        icon: serenity::WindowIcon,
     );
 }
 
@@ -97,6 +149,55 @@ impl Theme for Serenity {
     ) {
         serenity::paint_title_button(t, rect, kind, pressed, hovered);
     }
+
+    fn panel_height(&self) -> u32 {
+        serenity::TASKBAR_H
+    }
+
+    fn panel_launcher_rect(&self, screen: serenity::Rect) -> Option<serenity::Rect> {
+        serenity::panel_launcher_rect(screen)
+    }
+
+    fn panel_entry_rect(
+        &self,
+        screen: serenity::Rect,
+        count: usize,
+        index: usize,
+    ) -> Option<serenity::Rect> {
+        serenity::panel_entry_rect(screen, count, index)
+    }
+
+    fn paint_panel<T: serenity::Target>(
+        &self,
+        t: &mut T,
+        screen: serenity::Rect,
+        entries: &[PanelEntry<'_>],
+        clock: Option<&str>,
+    ) {
+        serenity::paint_panel(t, screen, entries, clock);
+    }
+
+    fn menubar_height(&self) -> u32 {
+        serenity::menubar_height()
+    }
+
+    fn paint_menubar<T: serenity::Target>(
+        &self,
+        t: &mut T,
+        frame: serenity::Rect,
+        labels: &[&str],
+    ) {
+        serenity::paint_menubar(t, frame, labels, &serenity::DEFAULT_PALETTE);
+    }
+
+    fn paint_window_icon<T: serenity::Target>(
+        &self,
+        t: &mut T,
+        rect: serenity::Rect,
+        icon: serenity::WindowIcon,
+    ) {
+        serenity::paint_window_icon(t, rect, icon);
+    }
 }
 
 /// `0x00RRGGBB` palette of the CDE / Motif look.
@@ -119,6 +220,7 @@ pub const CDE_PALETTE: serenity::Palette = serenity::Palette {
     inactive_title_shadow: cde::TEXT_INACTIVE,
     inactive_title_stripes: cde::TITLE_INACTIVE,
     hover_highlight: cde::LIGHT,
+    base_text: cde::BLACK,
 };
 
 /// CDE / Motif metrics: 5 px resize border, 22 px title bar, 16 px buttons.
@@ -181,5 +283,162 @@ impl Theme for Cde {
             serenity::ButtonKind::Minimize => b'-',
         };
         cde::system_button(t, rect.x, rect.y, glyph);
+    }
+
+    fn panel_height(&self) -> u32 {
+        cde::PANEL_H
+    }
+
+    fn panel_launcher_rect(&self, _screen: serenity::Rect) -> Option<serenity::Rect> {
+        None
+    }
+
+    fn panel_entry_rect(
+        &self,
+        _screen: serenity::Rect,
+        _count: usize,
+        _index: usize,
+    ) -> Option<serenity::Rect> {
+        None
+    }
+
+    fn paint_panel<T: serenity::Target>(
+        &self,
+        t: &mut T,
+        _screen: serenity::Rect,
+        _entries: &[PanelEntry<'_>],
+        _clock: Option<&str>,
+    ) {
+        cde::draw_front_panel(t);
+    }
+
+    fn menubar_height(&self) -> u32 {
+        0
+    }
+
+    fn paint_menubar<T: serenity::Target>(
+        &self,
+        _t: &mut T,
+        _frame: serenity::Rect,
+        _labels: &[&str],
+    ) {
+    }
+
+    fn paint_window_icon<T: serenity::Target>(
+        &self,
+        _t: &mut T,
+        _rect: serenity::Rect,
+        _icon: serenity::WindowIcon,
+    ) {
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serenity::{Rect, Target};
+    use std::vec::Vec;
+
+    const SENTINEL: u32 = 0x0012_3456;
+
+    struct Buf {
+        w: u32,
+        h: u32,
+        px: Vec<u32>,
+    }
+
+    impl Buf {
+        fn new(w: u32, h: u32) -> Self {
+            Self {
+                w,
+                h,
+                px: std::vec![SENTINEL; (w * h) as usize],
+            }
+        }
+
+        fn get(&self, x: u32, y: u32) -> u32 {
+            self.px[(y * self.w + x) as usize]
+        }
+    }
+
+    impl Target for Buf {
+        fn width(&self) -> u32 {
+            self.w
+        }
+        fn height(&self) -> u32 {
+            self.h
+        }
+        fn put(&mut self, x: u32, y: u32, color: u32) {
+            if x < self.w && y < self.h {
+                self.px[(y * self.w + x) as usize] = color;
+            }
+        }
+    }
+
+    fn screen() -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            w: 1600,
+            h: 1200,
+        }
+    }
+
+    #[test]
+    fn serenity_entries_stay_inside_the_band() {
+        let s = screen();
+        let band_y = 1200 - serenity::TASKBAR_H as i32;
+        let launcher = Serenity.panel_launcher_rect(s).expect("launcher");
+        for count in 1..=5 {
+            let mut prev: Option<Rect> = None;
+            for i in 0..count {
+                let r = Serenity
+                    .panel_entry_rect(s, count, i)
+                    .expect("entry fits on 1600 px");
+                assert!(r.y >= band_y && r.y + r.h as i32 <= 1200);
+                assert!(r.x >= launcher.x + launcher.w as i32);
+                assert!(r.x + r.w as i32 <= 1600);
+                if let Some(p) = prev {
+                    assert!(r.x >= p.x + p.w as i32, "entries overlap");
+                }
+                prev = Some(r);
+            }
+        }
+    }
+
+    #[test]
+    fn serenity_paint_panel_covers_band_and_launcher_bevel() {
+        let s = screen();
+        let mut t = Buf::new(1600, 1200);
+        let entries = [PanelEntry {
+            title: "Terminal",
+            active: true,
+            minimized: false,
+        }];
+        Serenity.paint_panel(&mut t, s, &entries, None);
+
+        for y in (1200 - serenity::TASKBAR_H)..1200 {
+            for x in 0..1600 {
+                assert_ne!(t.get(x, y), SENTINEL, "({x},{y}) untouched");
+            }
+        }
+
+        let l = Serenity.panel_launcher_rect(s).expect("launcher");
+        assert_eq!(
+            t.get(l.x as u32, l.y as u32),
+            serenity::DEFAULT_PALETTE.threed_highlight
+        );
+        assert_eq!(
+            t.get((l.x + l.w as i32 - 1) as u32, (l.y + l.h as i32 - 1) as u32),
+            serenity::DEFAULT_PALETTE.threed_shadow2
+        );
+    }
+
+    #[test]
+    fn cde_panel_has_no_launcher_or_entries() {
+        let s = screen();
+        assert_eq!(Cde.panel_height(), 64);
+        assert!(Cde.panel_launcher_rect(s).is_none());
+        assert!(Cde.panel_entry_rect(s, 3, 0).is_none());
     }
 }
