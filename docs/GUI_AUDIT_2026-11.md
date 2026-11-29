@@ -1689,3 +1689,92 @@ récente ; l'écran n'est pas éteint.
 Si S2 (deux ressources + `SET_SCANOUT`) n'est pas accepté par le device sous QEMU, **arrêter** à
 S2 : documenter `m_can_set_head_buffer = false` équivalent, garder le buffer unique, et rouvrir
 P1-6 option B (buffer temp plein écran côté serveur) — sans toucher à S3..S7.
+
+## 9.42 P1-5/P1-6 clos par mesure : pas de flip sur GOP (2026-11-30)
+
+**Mesure.** Le build cible boote sur la framebuffer UEFI GOP : `FramebufferSource::Bootloader`,
+**1600×1200**, stride **6400**. Le chemin VirtIO GPU existe (`hardware/virtio/gpu.rs`) mais est
+plafonné à **1280×720** et **n'est pas celui qui scanne**. Ce n'est donc pas le modèle de §9.41 :
+il n'y a pas de `SET_SCANOUT` utilisé, pas de seconde ressource, pas de page flip possible.
+
+**Pourquoi `SET_SCANOUT` est indisponible.** Le flip VirtIO suppose au moins deux ressources
+attachées et un `SET_SCANOUT` qui bascule le scanout d'une ressource à l'autre. Sur GOP il n'y a
+qu'un framebuffer linéaire mappé (`fb_virt`) : aucun registre ne permet de changer la base
+scannée. `SET_SCANOUT`/page flip **n'existe que sur VirtIO** et ce device n'est pas en service.
+Conclusion mesurée : **aucun flip n'est réalisable dans cet environnement**, et aucun n'est
+nécessaire.
+
+**Ce qui tient déjà le rôle du repli SerenityOS.** `vasistas_scheme::get_or_create_screen`
+alloue un `HeapScreen` en **RAM** (hors scanout), dont les frames sont mappées par userspace ;
+`SimpleDisplayAdapter::update_plane` copie ensuite les seuls rectangles endommagés dans la
+surface scannée `fb_virt`. C'est exactement le chemin
+`m_can_set_head_buffer == false` de Serenity : composer hors écran, puis présenter les rects
+de damage. Il était déjà implémenté ; il n'y a rien à « flipper ».
+
+**Ajouté (fil + capacité, sans faux flip).**
+
+- `vasistas-backend::dmg2::encode3` : encodeur `DMG3`
+  `"DMG3" | count u16 | display u16 | flags u16 | rsvd u16 | (x,y,w,h) u16 * count`.
+  Même validation que `encode` (cap `MAX_RECTS`, taille de sortie, rects non vides, `w/h > 0`,
+  coordonnées tenant en `u16`), plus le rejet des bits de flags inconnus (`BadFlags`). `encode`
+  (v2) reste **octet pour octet identique**.
+- `DMG3_FLAG_FLIP_AFTER = 1 << 0` : « présenter les rects puis flipper le scanout ».
+- Noyau (`Handle::Damage`) : accepte `DMG2` **et** `DMG3`, en-tête de 12 octets pour v3, via un
+  unique parseur privé `fn damage_header(...)` **sans allocation** qui valide
+  `count <= 1024`, `buf.len() >= en-tête + count*8` et `flags & !FLIP_AFTER == 0` **avant** de
+  toucher un écran ou un adaptateur. `DMG2` garde son comportement exact.
+- `/dev/vasistas/info` expose désormais `flip=0` et `dmg3=1` ; `vasistas` les parse et journalise
+  une seule ligne au démarrage : `vasistas: dmg2 dmg3=1 flip=0`. Le serveur continue d'émettre
+  `DMG2` (le flip est dormant par conception) : la négociation de capacité est prouvée, pas la
+  bascule.
+
+**Pourquoi `FLIP_AFTER` renvoie `Unsupported`.** Le noyau répond `SyscallError::NotSupported`
+(`ENOTSUP`) **avant d'appliquer le moindre rect** (tout-ou-rien) : aucun adaptateur de ce build
+ne sait flipper, et présenter une moitié de message puis échouer laisserait un état incohérent.
+Le jour où un flip VirtIO à deux ressources existera, ce bras deviendra le vrai `set_head_buffer`
+et `flip=` passera à `1`.
+
+**Ce que devient P1-6.** Le save-under du curseur n'est **plus** dans la surface scannée : il vit
+dans le `HeapScreen` hors écran. Il ne peut donc plus y avoir de course avec le scanout (plus
+d'écriture concurrente dans le rectangle sauvegardé). Le mécanisme `save_cursor`/`restore_cursor`
+est **conservé**, borné par les invariants §9.36 (rect unique = partie visible exacte, sauvegarde
+et restauration sur ce même rect). Il n'y a ni back buffer à ajouter ni `+7,68 Mo` noyau : le
+repli GOP est déjà la composition hors écran.
+
+**Preuves (hôte, aucun run QEMU).**
+
+```text
+cargo test -p vasistas-backend                     -> 60 passed (53 avant + 7 DMG3)
+cargo check -p vasistas                            -> exit 0, 0 warning
+cargo fmt --check -p vasistas -p vasistas-backend  -> exit 0
+rustfmt --check --edition 2021 --config-path rustfmt.toml \
+    workspace/kernel/src/hardware/video/vasistas_scheme.rs -> exit 0
+cargo check -p strat9-kernel --target x86_64-unknown-none
+    -> 4 warnings (identiques à l'avant), 0 diagnostic dans vasistas_scheme.rs
+```
+
+Disposition `DMG3` de référence (test `golden_two_rects_v3`, display `0xFFFF`,
+`flags = FLIP_AFTER`, 2 rects `(1,2,3,4)` et `(0x100,0x200,0x300,0x400)`) :
+
+```text
+44 4D 47 33  'D' 'M' 'G' '3'
+02 00        count = 2
+FF FF        display = 0xFFFF
+01 00        flags = FLIP_AFTER
+00 00        reserved = 0
+01 00 02 00 03 00 04 00              rect 0 (1,2,3,4)
+00 01 00 02 00 03 00 04              rect 1 (256,512,768,1024)
+```
+
+`v3_zero_flags_matches_v2_payload` prouve que `flags = 0` reproduit exactement les records de
+`encode` (mêmes octets à partir de l'offset des rects), `v3_unknown_flag_rejected`,
+`v3_short_buffer_rejected_without_partial_write`, `v3_zero_count_accepted_like_v2` et
+`v3_zero_width_rejected` couvrent les refus. Côté noyau, le rejet `FLIP_AFTER` est testé par
+`damage_header` (`dmg3_header_parses_flags_and_offset`, `dmg3_rejects_unknown_flag_before_any_rect`)
+et par inspection : le `return Err(NotSupported)` précède `get_adapter_for_display`,
+`self.screens.read()` et toute boucle de rects, donc l'écran n'est pas muté.
+
+**Non vérifié.** Aucun boot : l'affichage réel, la ligne `vasistas: dmg2 dmg3=1 flip=0` sur le
+port série et l'absence de tearing restent à confirmer sur QEMU/GOP. Le harnais de test noyau est
+inutilisable dans l'état courant du dépôt (erreurs de compilation préexistantes hors vidéo) ;
+`damage_header` est donc couvert par les tests ci-dessus, non exécutés ici.
