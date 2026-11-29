@@ -8,6 +8,7 @@ IMAGE=""
 DO_BUILD=0
 WITH_IMAGE=0
 IMAGE_URL=""
+IMAGE_REF=""
 NO_UPLOAD=0
 VNC_WSS="${DEMO_VNC_WSS:-}"
 PASSWORD_REQ=0
@@ -32,6 +33,7 @@ Options:
   --build            Run 'cargo make iso-uefi-release' first
   --with-image       Also upload the image next to the page (needs free space on the vhost)
   --image-url URL    Absolute URL to the image for the download link (e.g. a GitHub release asset)
+  --image-ref REF    Git ref the image was built from (default: current HEAD describe)
   --no-upload        Only generate build/demo/ (no mdbook build, no rsync)
   --vnc-wss URL      Live WebSocket endpoint (also DEMO_VNC_WSS)
   --vnc-password     Mark live.password_required=true (also DEMO_VNC_PASSWORD set-ness)
@@ -77,6 +79,11 @@ while [[ $# -gt 0 ]]; do
         --image-url)
             [[ $# -ge 2 ]] || die "missing value for $1"
             IMAGE_URL="$2"
+            shift 2
+            ;;
+        --image-ref)
+            [[ $# -ge 2 ]] || die "missing value for $1"
+            IMAGE_REF="$2"
             shift 2
             ;;
         --no-upload)
@@ -147,7 +154,7 @@ if [[ "${WITH_IMAGE}" -eq 1 ]]; then
 fi
 
 echo "==> Writing build/demo/build.json"
-python3 - "${ROOT_DIR}" "${IMAGE}" "${VNC_WSS}" "${PASSWORD_REQ}" "${WITH_IMAGE}" "${IMAGE_URL}" <<'PY'
+python3 - "${ROOT_DIR}" "${IMAGE}" "${VNC_WSS}" "${PASSWORD_REQ}" "${WITH_IMAGE}" "${IMAGE_URL}" "${IMAGE_REF}" <<'PY'
 import hashlib
 import json
 import os
@@ -156,7 +163,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 
-root, image_path, wss, password_req, with_image, image_url = sys.argv[1:7]
+root, image_path, wss, password_req, with_image, image_url, image_ref = sys.argv[1:8]
 os.chdir(root)
 
 
@@ -213,6 +220,8 @@ data = {
     },
     "image": {
         "name": image_name,
+        # Ref the image itself was built from; HEAD may have moved since.
+        "build_ref": image_ref or describe,
         "size": image_size,
         "sha256": image_sha,
         # Absolute URL wins; otherwise a locally uploaded copy, which is
@@ -260,6 +269,9 @@ RSYNC_SSH="ssh -p ${VHOST_SSH_PORT} -o BatchMode=yes -o ConnectTimeout=10"
     || die "unable to join '${VHOST_SSH_ALIAS}' (port ${VHOST_SSH_PORT})"
 
 rsync -az -e "${RSYNC_SSH}" docs-site/book/demo.html "${VHOST_SSH_ALIAS}:${VHOST_REMOTE_PATH}/demo.html"
+# Page assets (js/css) come from the mdBook output; stage them next to build.json
+# so a single rsync (with --delete) publishes a coherent demo/ directory.
+cp -f docs-site/book/demo/* build/demo/
 # Runtime files in build/demo (OVMF vars, pids, monitor socket) are not payload.
 if [[ "${WITH_IMAGE}" -eq 1 ]]; then
     IMAGE_EXCLUDES=()
