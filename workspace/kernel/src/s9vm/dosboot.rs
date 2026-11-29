@@ -560,6 +560,11 @@ pub fn freedos_hello_image() -> &'static [u8] {
 /// `label` is the selftest mode name used in the diagnostics, so each caller
 /// keeps its own log prefix.
 fn require_real_mode(caps: &HwCaps, label: &str) -> Result<(), DosError> {
+    // The DOS runner drives `Vcpu` (VT-x) directly, not the backend wrapper.
+    if crate::s9vm::backend() != crate::s9vm::Backend::Vmx {
+        log::warn!("[s9vm] {}: the DOS runner needs Intel VT-x", label);
+        return Err(DosError::Unsupported);
+    }
     if !caps.can_run() {
         log::warn!("[s9vm] {}: platform cannot run (VT-x unavailable)", label);
         return Err(DosError::Unsupported);

@@ -55,6 +55,7 @@
 
 pub mod acpi;
 pub mod apic;
+pub mod backend;
 pub mod bios;
 pub mod biosrom;
 pub mod bootinfo;
@@ -97,6 +98,7 @@ pub mod selftest;
 pub mod smp;
 pub mod svm;
 pub mod svm_caps;
+pub mod svm_exit;
 pub mod svm_state;
 pub mod svm_vcpu;
 pub mod svm_vmcb;
@@ -113,7 +115,7 @@ pub mod virtio_net;
 pub mod vm;
 pub mod zeropage;
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use caps::{CapsError, HwCaps, MsrSnapshot};
 
@@ -126,6 +128,31 @@ pub const S9VM_ENABLED: bool = true;
 
 /// `CR4.VMXE` bit (hardware extension enable).
 const CR4_VMXE: u64 = 1 << 13;
+
+/// Hardware virtualization backend selected at boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    /// No usable hardware virtualization.
+    None,
+    /// Intel VT-x.
+    Vmx,
+    /// AMD-V.
+    Svm,
+}
+
+/// Selected backend (`Backend as u8`).
+static BACKEND: AtomicU8 = AtomicU8::new(Backend::None as u8);
+
+/// The hardware virtualization backend in use.
+///
+/// Fixed by [`init`]: VT-x when the CPU has it, otherwise AMD-V when usable.
+pub fn backend() -> Backend {
+    match BACKEND.load(Ordering::Acquire) {
+        x if x == Backend::Vmx as u8 => Backend::Vmx,
+        x if x == Backend::Svm as u8 => Backend::Svm,
+        _ => Backend::None,
+    }
+}
 
 /// Maximum number of tracked CPUs (aligned with `percpu::MAX_CPUS`).
 const MAX_CPUS: usize = crate::arch::x86_64::percpu::MAX_CPUS;
@@ -219,8 +246,25 @@ pub fn unavailable_reason() -> &'static str {
     }
 }
 
-/// Detects hardware capabilities. Does not modify any CPU state.
+/// Detects hardware capabilities of the active backend. Does not modify any
+/// CPU state.
+///
+/// On Intel this is the VT-x capability set. On AMD it is a synthetic set
+/// derived from the SVM capabilities, so callers (the world registry, the run
+/// loop, the shell) work unchanged: no fixed CR bits, unrestricted guest, no
+/// `invept`, no preemption timer.
 pub fn detect() -> Option<HwCaps> {
+    if let Some(caps) = detect_vmx() {
+        return Some(caps);
+    }
+    svm::hw_caps()
+}
+
+/// Detects Intel VT-x capabilities only. Does not modify any CPU state.
+///
+/// The VT-x-specific code (activation, the VT-x self-tests, the DOS boot
+/// runner) must use this one: on an AMD CPU it returns `None`.
+pub fn detect_vmx() -> Option<HwCaps> {
     let info = crate::arch::x86_64::cpuid::host();
     let cpuid_vmx = info
         .features
@@ -238,6 +282,14 @@ pub fn detect() -> Option<HwCaps> {
 /// It allocates an activation region (a 4 KiB frame) that remains reserved
 /// for the entire lifetime of the CPU.
 pub fn activate_current_cpu() -> Result<(), InitError> {
+    match backend() {
+        Backend::Svm => svm::activate_current_cpu(),
+        _ => activate_current_cpu_vmx(),
+    }
+}
+
+/// Intel VT-x activation of the current CPU (see [`activate_current_cpu`]).
+fn activate_current_cpu_vmx() -> Result<(), InitError> {
     let cpu = crate::arch::x86_64::percpu::current_cpu_index();
     if cpu >= MAX_CPUS {
         return Err(InitError::NotSupported);
@@ -246,7 +298,7 @@ pub fn activate_current_cpu() -> Result<(), InitError> {
         return Ok(());
     }
 
-    let Some(mut caps) = detect() else {
+    let Some(mut caps) = detect_vmx() else {
         return Err(InitError::NotSupported);
     };
 
@@ -264,7 +316,7 @@ pub fn activate_current_cpu() -> Result<(), InitError> {
                 | caps::FEATURE_CONTROL_ENABLE_OUTSIDE_SMX
                 | caps::FEATURE_CONTROL_LOCKED,
         );
-        let Some(updated) = detect() else {
+        let Some(updated) = detect_vmx() else {
             return Err(InitError::NotSupported);
         };
         caps = updated;
@@ -355,15 +407,15 @@ pub fn init() {
     // kernel ELF loader, so it runs on any host (the full loader phase needs
     // VT-x for the guest entry).
     selftest::maybe_run_loader_dry_from_boot_env();
-    let Some(caps) = detect() else {
+    let Some(caps) = detect_vmx() else {
         log::info!(
-            "[s9vm] VT-x absent : virtualization inactive ({})",
+            "[s9vm] VT-x absent ({}), looking for AMD-V",
             unavailable_reason()
         );
-        // No VT-x: look for AMD-V (detection and log only, no activation).
-        svm::init_probe();
+        init_svm();
         return;
     };
+    BACKEND.store(Backend::Vmx as u8, Ordering::Release);
     CAPS_VALID.store(true, Ordering::Release);
     log::info!("[s9vm] capabilities: {}", caps.summary());
     match caps.validate() {
@@ -396,6 +448,30 @@ pub fn init() {
     }
 }
 
+/// AMD-V initialization: detect, activate the boot CPU, select the backend.
+///
+/// Other CPUs are activated on demand, the first time a vCPU runs on them.
+/// Never panics: any unavailability is logged and the kernel keeps booting.
+fn init_svm() {
+    svm::init_probe();
+    let caps = svm::detect();
+    if caps.validate().is_err() {
+        return;
+    }
+    match svm::activate_current_cpu() {
+        Ok(()) => {
+            BACKEND.store(Backend::Svm as u8, Ordering::Release);
+            CAPS_VALID.store(true, Ordering::Release);
+            log::info!(
+                "[s9vm] ready on AMD-V ({} CPU activated)",
+                svm::active_cpu_count()
+            );
+            publish_tsc_frequency();
+        }
+        Err(error) => log::warn!("[s9vm] AMD-V activation failed ({:?})", error),
+    }
+}
+
 /// Publishes the host TSC frequency in the `tsc` cache, once.
 fn publish_tsc_frequency() {
     use crate::s9vm::tsc::TscFrequency;
@@ -417,7 +493,7 @@ fn publish_tsc_frequency() {
 
 /// Number of CPUs on which VT-x is active.
 pub fn active_cpu_count() -> u32 {
-    ACTIVE_CPUS.load(Ordering::Acquire)
+    ACTIVE_CPUS.load(Ordering::Acquire) + svm::active_cpu_count()
 }
 
 /// True if the capabilities were detected at boot.
@@ -427,6 +503,9 @@ pub fn detected() -> bool {
 
 /// Physical address of a CPU's activation region, if activated.
 pub fn activation_region(cpu: usize) -> Option<u64> {
+    if backend() == Backend::Svm {
+        return svm::hsave_phys(cpu);
+    }
     if cpu >= MAX_CPUS || !ACTIVATED[cpu].load(Ordering::Acquire) {
         return None;
     }

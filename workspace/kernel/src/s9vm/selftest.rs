@@ -2827,7 +2827,7 @@ fn s9vm_acpi_selftest() -> Result<(), component::ComponentInitError> {
 
 /// Body of the ACPI selftest (synchronous).
 fn run_acpi_task() {
-    let Some(caps) = crate::s9vm::detect() else {
+    let Some(caps) = crate::s9vm::detect_vmx() else {
         log::warn!("[s9vm] acpitest FAIL: platform capabilities unavailable");
         return;
     };
@@ -3687,7 +3687,7 @@ fn s9vm_smp_selftest() -> Result<(), component::ComponentInitError> {
 
 /// Body of the deferred SMP selftest task.
 fn run_smp_task() {
-    let Some(caps) = crate::s9vm::detect() else {
+    let Some(caps) = crate::s9vm::detect_vmx() else {
         log::warn!("[s9vm] smptest FAIL: platform capabilities unavailable");
         return;
     };
@@ -3736,7 +3736,7 @@ fn s9vm_guestos_selftest() -> Result<(), component::ComponentInitError> {
 
 /// Body of the guest-OS selftest (synchronous).
 fn run_guestos_task() {
-    let Some(caps) = crate::s9vm::detect() else {
+    let Some(caps) = crate::s9vm::detect_vmx() else {
         log::warn!("[s9vm] guestostest FAIL: platform capabilities unavailable");
         return;
     };

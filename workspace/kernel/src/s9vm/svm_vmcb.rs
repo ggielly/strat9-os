@@ -277,7 +277,7 @@ pub const fn classify(code: u64) -> ExitClass {
         c::INTR | c::SMI | c::INIT => ExitClass::ExternalInterrupt,
         c::NMI => ExitClass::ExceptionOrNmi,
         c::VINTR => ExitClass::InterruptWindow,
-        c::RDTSC | c::RDTSCP => ExitClass::Timestamp,
+        c::RDTSC | c::RDTSCP | c::RDPMC => ExitClass::Timestamp,
         c::CPUID => ExitClass::Cpuid,
         c::INVD | c::WBINVD => ExitClass::Cache,
         c::PAUSE => ExitClass::Pause,
