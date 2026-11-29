@@ -428,6 +428,171 @@ pub fn draw_cursor<T: Target + ?Sized>(t: &mut T, x: i32, y: i32) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Window switcher overlay
+// ---------------------------------------------------------------------------
+
+/// Height of one row of the window-switcher overlay.
+pub const OVERLAY_ROW_H: u32 = 22;
+/// Padding between the frame and the rows.
+const OVERLAY_PAD: i32 = 6;
+
+/// Fill `r`, clipped to `clip` and to the target.
+fn overlay_fill<T: Target + ?Sized>(
+    t: &mut T,
+    clip: serenity::Rect,
+    r: serenity::Rect,
+    color: u32,
+) {
+    if r.w == 0 || r.h == 0 {
+        return;
+    }
+    let x0 = (r.x as i64).max(clip.x as i64).max(0);
+    let y0 = (r.y as i64).max(clip.y as i64).max(0);
+    let x1 = (r.x as i64 + r.w as i64)
+        .min(clip.x as i64 + clip.w as i64)
+        .min(t.width() as i64);
+    let y1 = (r.y as i64 + r.h as i64)
+        .min(clip.y as i64 + clip.h as i64)
+        .min(t.height() as i64);
+    let mut y = y0;
+    while y < y1 {
+        let mut x = x0;
+        while x < x1 {
+            t.put(x as u32, y as u32, color);
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+/// 1 px CDE bevel inside `clip`.
+fn overlay_bevel<T: Target + ?Sized>(t: &mut T, clip: serenity::Rect, r: serenity::Rect, up: bool) {
+    if r.w == 0 || r.h == 0 {
+        return;
+    }
+    let (tl, br) = if up { (LIGHT, DARK) } else { (DARK, LIGHT) };
+    overlay_fill(
+        t,
+        clip,
+        serenity::Rect {
+            x: r.x,
+            y: r.y,
+            w: r.w,
+            h: 1,
+        },
+        tl,
+    );
+    overlay_fill(
+        t,
+        clip,
+        serenity::Rect {
+            x: r.x,
+            y: r.y,
+            w: 1,
+            h: r.h,
+        },
+        tl,
+    );
+    overlay_fill(
+        t,
+        clip,
+        serenity::Rect {
+            x: r.x,
+            y: r.y + r.h as i32 - 1,
+            w: r.w,
+            h: 1,
+        },
+        br,
+    );
+    overlay_fill(
+        t,
+        clip,
+        serenity::Rect {
+            x: r.x + r.w as i32 - 1,
+            y: r.y,
+            w: 1,
+            h: r.h,
+        },
+        br,
+    );
+}
+
+/// Paint the window switcher: a raised CDE bevel with one row per item.
+///
+/// The private `bevel_up`/`fill` helpers do not clip to a sub-rect, so this
+/// rebuilds the same `BASE`/`LIGHT`/`DARK` bevel from `draw_window` with
+/// [`overlay_fill`]; the look is identical and a partially off-screen rect is
+/// clipped without panicking. The selected row reuses the active title-bar
+/// colours (`TITLE_ACTIVE` fill, white text).
+pub fn paint_overlay<T: Target + ?Sized>(
+    t: &mut T,
+    rect: serenity::Rect,
+    items: &[&str],
+    selected: usize,
+) {
+    if rect.w == 0 || rect.h == 0 {
+        return;
+    }
+    overlay_fill(t, rect, rect, BASE);
+    overlay_bevel(t, rect, rect, true);
+    // 1 px inner border, like the frame body in `draw_window`.
+    overlay_bevel(
+        t,
+        rect,
+        serenity::Rect {
+            x: rect.x + 1,
+            y: rect.y + 1,
+            w: rect.w.saturating_sub(2),
+            h: rect.h.saturating_sub(2),
+        },
+        false,
+    );
+
+    let row_x = rect.x + OVERLAY_PAD;
+    let row_w = rect.w.saturating_sub(2 * OVERLAY_PAD as u32);
+    let row_h = OVERLAY_ROW_H;
+    let row_bottom = rect.y + rect.h as i32;
+    let text_limit = rect.x as i64 + rect.w as i64 - 4;
+    for (i, title) in items.iter().enumerate() {
+        let y = rect.y + OVERLAY_PAD + i as i32 * row_h as i32;
+        if y + row_h as i32 > row_bottom {
+            break;
+        }
+        let row = serenity::Rect {
+            x: row_x,
+            y,
+            w: row_w,
+            h: row_h,
+        };
+        let selected_row = i == selected;
+        let bg = if selected_row { TITLE_ACTIVE } else { BASE };
+        overlay_fill(t, rect, row, bg);
+        // 2 px left marker in the active-title colour.
+        overlay_fill(
+            t,
+            rect,
+            serenity::Rect {
+                x: row_x,
+                y,
+                w: 2,
+                h: row_h,
+            },
+            TITLE_ACTIVE,
+        );
+        let color = if selected_row { WHITE } else { BLACK };
+        text::draw_text_clipped(
+            t,
+            rect,
+            row_x + 8,
+            y + (row_h as i32 - 16) / 2,
+            title,
+            color,
+            text_limit,
+        );
+    }
+}
+
 /* ------------------------------------------------------------------------- */
 /* Tests                                                                     */
 /* ------------------------------------------------------------------------- */
