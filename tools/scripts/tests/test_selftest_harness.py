@@ -9,7 +9,9 @@ import unittest
 from test_uefi_images import FixtureTest, SCRIPTS, module
 
 VERDICT = module("selftest-log")
-GOOD = "\n".join([VERDICT.START, "[selftest][strate] PASS", VERDICT.DONE]) + "\n"
+GOOD = "\n".join([VERDICT.START, "[selftest][strate] PASS",
+                  "[sched][test] summary pass=7 fail=0 overall=PASS", VERDICT.DONE]) + "\n"
+SCHED = "[sched][test] summary pass=7 fail=0 overall=PASS\n"
 
 
 def styled(log):
@@ -46,6 +48,17 @@ class VerdictTests(unittest.TestCase):
                        "[selftest] timeout waiting 'test'", "[selftest] failed to create task"]:
             with self.subTest(marker=marker):
                 self.assertFalse(VERDICT.verdict(GOOD + marker + "\n", 0, True)[0])
+
+    def test_scheduler_summary_must_be_present_and_passing(self):
+        invalid = [GOOD.replace(SCHED, ""),
+                   GOOD.replace(SCHED, SCHED.replace("fail=0", "fail=1").replace("overall=PASS",
+                                                                                  "overall=FAIL")),
+                   GOOD.replace(SCHED, SCHED.replace("pass=7", "pass=0")),
+                   GOOD + SCHED,
+                   GOOD.replace(SCHED, "") + SCHED]
+        for log in invalid:
+            with self.subTest(log=log):
+                self.assertFalse(VERDICT.verdict(log, 0, True)[0])
 
 
 FAKE_QEMU = r'''#!/usr/bin/env bash
