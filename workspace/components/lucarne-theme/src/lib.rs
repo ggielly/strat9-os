@@ -112,6 +112,19 @@ pub trait Theme {
         rect: serenity::Rect,
         icon: serenity::WindowIcon,
     );
+
+    /// Height of one overlay row, in pixels (theme metric).
+    fn overlay_row_height(&self) -> u32;
+
+    /// Paint the switcher overlay: a framed box at `rect` listing `items`,
+    /// with `selected` highlighted. `selected >= items.len()` means none.
+    fn paint_overlay<T: serenity::Target>(
+        &self,
+        t: &mut T,
+        rect: serenity::Rect,
+        items: &[&str],
+        selected: usize,
+    );
 }
 
 /// The ported SerenityOS *Default* (Classic) theme.
@@ -214,6 +227,20 @@ impl Theme for Serenity {
         icon: serenity::WindowIcon,
     ) {
         serenity::paint_window_icon(t, rect, icon);
+    }
+
+    fn overlay_row_height(&self) -> u32 {
+        serenity::OVERLAY_ROW_H
+    }
+
+    fn paint_overlay<T: serenity::Target>(
+        &self,
+        t: &mut T,
+        rect: serenity::Rect,
+        items: &[&str],
+        selected: usize,
+    ) {
+        serenity::paint_overlay(t, rect, items, selected);
     }
 }
 
@@ -355,6 +382,20 @@ impl Theme for Cde {
         _icon: serenity::WindowIcon,
     ) {
     }
+
+    fn overlay_row_height(&self) -> u32 {
+        cde::OVERLAY_ROW_H
+    }
+
+    fn paint_overlay<T: serenity::Target>(
+        &self,
+        t: &mut T,
+        rect: serenity::Rect,
+        items: &[&str],
+        selected: usize,
+    ) {
+        cde::paint_overlay(t, rect, items, selected);
+    }
 }
 
 #[cfg(test)]
@@ -464,5 +505,106 @@ mod tests {
         assert_eq!(Cde.panel_height(), 64);
         assert!(Cde.panel_launcher_rect(s).is_none());
         assert!(Cde.panel_entry_rect(s, 3, 0).is_none());
+    }
+
+    #[test]
+    fn overlay_row_height_is_22_for_both_themes() {
+        assert_eq!(Serenity.overlay_row_height(), 22);
+        assert_eq!(Cde.overlay_row_height(), 22);
+    }
+
+    /// The overlay must cover every pixel of its rect (no stale frame behind).
+    fn assert_overlay_covers(theme: &dyn OverlayLike, rect: Rect) {
+        let mut t = Buf::new(1600, 1200);
+        theme.paint(&mut t, rect, &["Alpha", "Beta"], 0);
+        for y in rect.y as u32..(rect.y as u32 + rect.h) {
+            for x in rect.x as u32..(rect.x as u32 + rect.w) {
+                assert_ne!(t.get(x, y), SENTINEL, "({x},{y}) untouched");
+            }
+        }
+    }
+
+    /// The selected row must read a different colour from an unselected one.
+    fn assert_selected_differs(theme: &dyn OverlayLike, rect: Rect) {
+        let mut t = Buf::new(1600, 1200);
+        theme.paint(&mut t, rect, &["Alpha", "Beta"], 0);
+        let row_h = theme.row_height();
+        let sample_x = (rect.x + rect.w as i32 - 8) as u32;
+        let selected_y = (rect.y + 6 + row_h as i32 / 2) as u32;
+        let plain_y = (rect.y + 6 + row_h as i32 + row_h as i32 / 2) as u32;
+        assert_ne!(
+            t.get(sample_x, selected_y),
+            t.get(sample_x, plain_y),
+            "selected and plain rows look identical"
+        );
+    }
+
+    trait OverlayLike {
+        fn paint(&self, t: &mut Buf, rect: Rect, items: &[&str], selected: usize);
+        fn row_height(&self) -> u32;
+    }
+
+    impl OverlayLike for Serenity {
+        fn paint(&self, t: &mut Buf, rect: Rect, items: &[&str], selected: usize) {
+            Serenity.paint_overlay(t, rect, items, selected);
+        }
+        fn row_height(&self) -> u32 {
+            Serenity.overlay_row_height()
+        }
+    }
+
+    impl OverlayLike for Cde {
+        fn paint(&self, t: &mut Buf, rect: Rect, items: &[&str], selected: usize) {
+            Cde.paint_overlay(t, rect, items, selected);
+        }
+        fn row_height(&self) -> u32 {
+            Cde.overlay_row_height()
+        }
+    }
+
+    #[test]
+    fn paint_overlay_covers_whole_rect() {
+        let rect = Rect {
+            x: 100,
+            y: 100,
+            w: 360,
+            h: 56,
+        };
+        assert_overlay_covers(&Serenity, rect);
+        assert_overlay_covers(&Cde, rect);
+    }
+
+    #[test]
+    fn paint_overlay_marks_the_selected_row() {
+        let rect = Rect {
+            x: 100,
+            y: 100,
+            w: 360,
+            h: 56,
+        };
+        assert_selected_differs(&Serenity, rect);
+        assert_selected_differs(&Cde, rect);
+    }
+
+    #[test]
+    fn paint_overlay_clips_offscreen_rects() {
+        for rect in [
+            Rect {
+                x: -50,
+                y: -50,
+                w: 360,
+                h: 56,
+            },
+            Rect {
+                x: 1580,
+                y: 1180,
+                w: 360,
+                h: 56,
+            },
+        ] {
+            let mut t = Buf::new(1600, 1200);
+            Serenity.paint_overlay(&mut t, rect, &["Alpha", "Beta"], 1);
+            Cde.paint_overlay(&mut t, rect, &["Alpha", "Beta"], 1);
+        }
     }
 }

@@ -1564,6 +1564,90 @@ pub fn paint_panel<T: Target + ?Sized>(
 }
 
 /* ------------------------------------------------------------------------- */
+/* Window switcher overlay                                                   */
+/* ------------------------------------------------------------------------- */
+
+/// Height of one row of the window-switcher overlay.
+pub const OVERLAY_ROW_H: u32 = 22;
+/// Padding between the frame and the rows.
+const OVERLAY_PAD: i32 = 6;
+
+/// Paint the window-switcher overlay: a raised frame over a `window` fill, one
+/// `base` row per item, and the selected row inverted.
+///
+/// `Palette` has no dedicated `selection` entry (it predates the switcher); the
+/// closest existing highlight is `active_border1`, the focused title-bar fill,
+/// which stands out against both `window` and `base`. The 2 px left marker uses
+/// that same highlight, and the selected row is filled with it and labelled in
+/// `active_title` (white), the readable contrast on it.
+pub fn paint_overlay<T: Target + ?Sized>(t: &mut T, rect: Rect, items: &[&str], selected: usize) {
+    if rect.w == 0 || rect.h == 0 {
+        return;
+    }
+    let pal = active_palette();
+    fill_rect(t, rect, rect, pal.window);
+    paint_frame(t, rect, pal, FrameStyle::RaisedBox);
+    // 1 px inner border so the rows never touch the bevel.
+    paint_edges(
+        t,
+        shrink(rect, 1, 1),
+        pal.threed_shadow1,
+        pal.threed_shadow1,
+    );
+
+    let row_x = rect.x + OVERLAY_PAD;
+    let row_w = rect.w.saturating_sub(2 * OVERLAY_PAD as u32);
+    let row_h = OVERLAY_ROW_H;
+    let row_bottom = rect.y + rect.h as i32;
+    let text_limit = rect.x as i64 + rect.w as i64 - 4;
+    for (i, title) in items.iter().enumerate() {
+        let y = rect.y + OVERLAY_PAD + i as i32 * row_h as i32;
+        if y + row_h as i32 > row_bottom {
+            break;
+        }
+        let row = Rect {
+            x: row_x,
+            y,
+            w: row_w,
+            h: row_h,
+        };
+        let selected_row = i == selected;
+        let bg = if selected_row {
+            pal.active_border1
+        } else {
+            pal.base
+        };
+        fill_rect(t, rect, row, bg);
+        // 2 px left marker in the highlight colour.
+        fill_rect(
+            t,
+            rect,
+            Rect {
+                x: row.x,
+                y: row.y,
+                w: 2,
+                h: row.h,
+            },
+            pal.active_border1,
+        );
+        let color = if selected_row {
+            pal.active_title
+        } else {
+            pal.base_text
+        };
+        text::draw_text_clipped(
+            t,
+            rect,
+            row.x + 8,
+            y + (row_h as i32 - 16) / 2,
+            title,
+            color,
+            text_limit,
+        );
+    }
+}
+
+/* ------------------------------------------------------------------------- */
 /* Icons (16x16 black alpha masks from Base/res/icons/16x16)                 */
 /* ------------------------------------------------------------------------- */
 
