@@ -1789,8 +1789,14 @@ impl core::fmt::Write for Line {
     }
 }
 
+/// Vasistas log lines: xterm 67 #5F87AF, dark pastel blue-grey.
+const LOG_COLOR: &[u8] = b"\x1b[38;5;67m";
+const LOG_RESET: &[u8] = b"\x1b[0m";
+
 fn log_text(text: &[u8]) {
+    let _ = call::write(2, LOG_COLOR);
     let _ = call::write(2, text);
+    let _ = call::write(2, LOG_RESET);
     let _ = call::write(2, b"\n");
 }
 
@@ -1800,7 +1806,9 @@ fn log(args: &core::fmt::Arguments<'_>) {
         len: 0,
     };
     let _ = line.write_fmt(*args);
+    let _ = call::write(2, LOG_COLOR);
     let _ = call::write(2, &line.buffer[..line.len]);
+    let _ = call::write(2, LOG_RESET);
     let _ = call::write(2, b"\n");
 }
 
