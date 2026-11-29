@@ -98,6 +98,9 @@ impl Damage {
     }
 }
 
+/// One-shot proof that a small damage rect actually lands on the mapped plane.
+static FIRST_COPY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
 /// Trait for an individual display screen (offscreen buffer).
 pub trait DisplayScreen: Send + Sync {
     /// Width in pixels.
@@ -417,6 +420,36 @@ impl DisplayScreen for HeapScreen {
             // at least `dst_stride * height` bytes, and `row_bytes` fits inside
             // one clipped row starting at `dst_off`.
             self.copy_out(src_off, unsafe { dst.add(dst_off) }, row_bytes);
+        }
+
+        // One-shot proof that a *small* damage rect reached the mapped plane: a
+        // full-screen fill would always read back correctly, so only arm the
+        // probe for rects of at most 64x64 (the cursor is 16x16). After the
+        // copy, read the first four destination bytes back and print them once.
+        if d.width <= 64 && d.height <= 64 {
+            if FIRST_COPY.swap(false, core::sync::atomic::Ordering::Relaxed) {
+                let off = d.y as usize * dst_stride + d.x as usize * bpp_bytes;
+                // SAFETY: the clipped damage bounds `off` inside the destination;
+                // this is a single bounded diagnostic read, not a copy change.
+                let px = unsafe {
+                    let bytes = dst.add(off);
+                    u32::from_le_bytes([
+                        core::ptr::read_volatile(bytes),
+                        core::ptr::read_volatile(bytes.add(1)),
+                        core::ptr::read_volatile(bytes.add(2)),
+                        core::ptr::read_volatile(bytes.add(3)),
+                    ])
+                };
+                crate::serial_println!(
+                    "[dmg] dst={:#x} x={} y={} w={} h={} px={:#010x}",
+                    dst as usize,
+                    d.x,
+                    d.y,
+                    d.width,
+                    d.height,
+                    px
+                );
+            }
         }
     }
 }

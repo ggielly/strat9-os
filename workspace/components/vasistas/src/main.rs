@@ -438,6 +438,10 @@ impl DisplayBackend {
         }
         let mut message = [0u8; 8 + MAX_DAMAGE_RECTS * 8];
         if let Ok(len) = encode(0, &rects[..count], &mut message) {
+            // The mapped framebuffer may be write-combining: a 16x16 cursor
+            // write can sit in the WC buffer (a full-screen fill does not), so
+            // fence the stores before the panel copy reads them.
+            wc_fence();
             let _ = call::write(self.screen.damage_fd, &message[..len]);
         }
     }
@@ -1859,6 +1863,16 @@ fn log_text(text: &[u8]) {
     let _ = call::write(2, text);
     let _ = call::write(2, LOG_RESET);
     let _ = call::write(2, b"\n");
+}
+
+/// Fence write-combining store buffers (mirrors the kernel's `fastfb::fence`):
+/// without it a small cursor blit can stay pending when the panel copy reads.
+#[inline]
+fn wc_fence() {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!("sfence", options(nostack, preserves_flags));
+    }
 }
 
 fn log(args: &core::fmt::Arguments<'_>) {
