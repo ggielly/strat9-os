@@ -318,14 +318,36 @@ extern "C" fn scheduler_test_main() -> ! {
         if s6 { "ok" } else { "FAIL" }
     ));
 
+    // SMP is enabled when the firmware advertised more than one CPU: then every
+    // advertised AP must have reached the online mask, not merely been registered.
+    let cpus_present = crate::arch::percpu::cpu_count();
+    let cpus_online = crate::arch::percpu::online_count();
+    let s7 = cpus_present < 2 || cpus_online >= 2;
+    sched_test_log(format_args!(
+        "case=smp-online present={} online={} result={}",
+        cpus_present,
+        cpus_online,
+        if s7 { "ok" } else { "FAIL" }
+    ));
+
     log_scheduler_state("test-end");
     set_scheduler_verbose(false);
 
     sched_test_log(format_args!(
         "summary pass={} fail={} overall={}",
-        (s1 as u8) + (s2 as u8) + (s3 as u8) + (s4 as u8),
-        (!s1 as u8) + (!s2 as u8) + (!s3 as u8) + (!s4 as u8),
-        if s1 && s2 && s3 && s4 { "PASS" } else { "FAIL" }
+        (s1 as u8) + (s2 as u8) + (s3 as u8) + (s4 as u8) + (s5 as u8) + (s6 as u8) + (s7 as u8),
+        (!s1 as u8)
+            + (!s2 as u8)
+            + (!s3 as u8)
+            + (!s4 as u8)
+            + (!s5 as u8)
+            + (!s6 as u8)
+            + (!s7 as u8),
+        if s1 && s2 && s3 && s4 && s5 && s6 && s7 {
+            "PASS"
+        } else {
+            "FAIL"
+        }
     ));
     crate::process::scheduler::exit_current_task(0);
 }

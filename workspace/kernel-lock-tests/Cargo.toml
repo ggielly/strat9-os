@@ -1,0 +1,20 @@
+[package]
+name = "kernel-lock-tests"
+publish = false
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+# Host-test harness for the real kernel lock protocol. `src/sync/rwlock.rs` is
+# `#[path]`-included verbatim and compiled against fake `crate::arch` /
+# `crate::sync::guardian` stand-ins, so the runtime tests exercise the actual
+# kernel implementation without any hardware dependency.
+#
+# Kept out of the root workspace (own empty `[workspace]` table), same pattern
+# as `kernel-l2-tests`.
+
+[lib]
+doctest = false
+
+[dependencies]
+
+[workspace]

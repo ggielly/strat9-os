@@ -962,11 +962,9 @@ dependencies = [
 name = "strat9-bootloader"
 version = "0.1.0"
 dependencies = [
- "log",
  "strat9-abi",
  "strat9-elf-core",
  "uefi",
- "x86_64",
 ]
 
 [[package]]
