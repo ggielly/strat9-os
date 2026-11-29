@@ -494,6 +494,34 @@ impl Scheme for DisplayScheme {
                             if w == 0 || h == 0 {
                                 continue;
                             }
+                            // Bounded diagnostic: log the first three DMG2 sets
+                            // that carry a small rect, so a cursor-sized damage
+                            // is visible on the serial console.
+                            if w <= 64 && h <= 64 {
+                                use core::sync::atomic::{AtomicU8, Ordering};
+                                static SMALL_DMG_LOGGED: AtomicU8 = AtomicU8::new(0);
+                                let seen = SMALL_DMG_LOGGED.load(Ordering::Relaxed);
+                                if seen < 3
+                                    && SMALL_DMG_LOGGED
+                                        .compare_exchange(
+                                            seen,
+                                            seen + 1,
+                                            Ordering::Relaxed,
+                                            Ordering::Relaxed,
+                                        )
+                                        .is_ok()
+                                {
+                                    crate::serial_println!(
+                                        "[dmg2] n={} count={} first=({},{},{},{})",
+                                        seen + 1,
+                                        count,
+                                        x,
+                                        y,
+                                        w,
+                                        h
+                                    );
+                                }
+                            }
                             adapter.update_plane(
                                 local_id,
                                 &*scr,
@@ -503,6 +531,17 @@ impl Scheme for DisplayScheme {
                                     width: w,
                                     height: h,
                                 },
+                            );
+                        }
+                    } else {
+                        // One-shot: the message parsed but the display is not
+                        // resolvable, so nothing is presented at all.
+                        use core::sync::atomic::{AtomicBool, Ordering};
+                        static UNRESOLVED_LOGGED: AtomicBool = AtomicBool::new(true);
+                        if UNRESOLVED_LOGGED.swap(false, Ordering::Relaxed) {
+                            crate::serial_println!(
+                                "[dmg2] display {} unresolved (no adapter or screen)",
+                                display_id
                             );
                         }
                     }
