@@ -84,7 +84,7 @@ use strat9_syscall::{
     error::Error,
     number, syscall6,
 };
-use vasistas_backend::{encode, intersects, DamageSet, Region as OcclusionRegion};
+use vasistas_backend::{encode, DamageSet, Region as OcclusionRegion};
 use vasistas_core::{
     Backend, Layer, PeerId, RegionHandle, Server, SessionId, SurfaceId, Transport,
 };
@@ -434,6 +434,32 @@ impl DisplayBackend {
         self.send_damage_set(&damage);
     }
 
+    /// Fill the whole framebuffer with [`BACKGROUND_COLOR`], paint the cursor
+    /// and present both as one `DMG2` set.
+    ///
+    /// The kernel's `/dev/vasistas/clear` clears the kernel surface but never
+    /// updates the scanout plane, so without this the boot console pixels stay
+    /// visible outside every damaged rect. Called once before the loop, it
+    /// makes frame 0 already clean: backdrop and arrow at the screen centre.
+    fn clear_screen(&mut self) {
+        let screen = Rect {
+            x: 0,
+            y: 0,
+            w: self.screen.width,
+            h: self.screen.height,
+        };
+        let stride = self.screen.stride as usize;
+        let fb_len = (self.screen.stride as u64) * (self.screen.height as u64);
+        self.fill_screen_rect(screen, stride, fb_len);
+        self.paint_cursor_now();
+        let mut damage = DamageSet::<MAX_DAMAGE_RECTS>::empty();
+        damage.include(screen);
+        if let Some(cursor) = self.cursor_rect(self.cursor_x, self.cursor_y) {
+            damage.include(cursor);
+        }
+        self.send_damage_set(&damage);
+    }
+
     /// Fill one validated screen rect with [`BACKGROUND_COLOR`].
     ///
     /// Same bounds discipline as [`Self::copy_visible`]: every row is offset
@@ -661,7 +687,6 @@ impl Backend for DisplayBackend {
         } else {
             None
         };
-        let mut cursor_hit = false;
 
         for rect in rects {
             // Guard: the core clips every rect to the output, so anything
@@ -678,11 +703,6 @@ impl Backend for DisplayBackend {
             self.fill_screen_rect(*rect, stride, fb_len);
             let screen_rect = *rect;
             damage.include(screen_rect);
-            if let Some(cursor) = cursor {
-                if intersects(screen_rect, cursor) {
-                    cursor_hit = true;
-                }
-            }
 
             // Occlusion culling (Photon's region model): paint top-to-bottom
             // and shrink `visited` by each layer, so a covered window is not
@@ -712,14 +732,14 @@ impl Backend for DisplayBackend {
             }
         }
 
-        // Put the cursor back on top. It is only re-damaged when composition
-        // actually overwrote its pixels.
+        // Put the cursor back on top. `paint_cursor_now` writes it into the
+        // framebuffer on every composite, so its rect must always be
+        // re-presented too: today only a rect that happened to overlap the
+        // cursor was re-damaged, which let the arrow disappear between frames.
         if cursor_was_drawn {
             self.paint_cursor_now();
-            if cursor_hit {
-                if let Some(cursor) = cursor {
-                    damage.include(cursor);
-                }
+            if let Some(cursor) = cursor {
+                damage.include(cursor);
             }
         }
         self.send_damage_set(&damage);
@@ -927,6 +947,11 @@ fn main_loop(server_port: usize, display: Screen) -> ! {
     server
         .core_mut()
         .set_output_size(output_width, output_height);
+    // The kernel's `/dev/vasistas/clear` clears the kernel surface but never
+    // updates the scanout plane: without an explicit full-screen fill the boot
+    // console stays visible outside every damaged rect. Paint the whole output
+    // once, cursor included, so frame 0 is already clean.
+    server.core_mut().backend_mut().clear_screen();
     let mut iterations: u64 = 0;
     let mut focused: Option<(SessionId, SurfaceId)> = None;
     // Vasistas is the active display server: it subscribes and takes input
