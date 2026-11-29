@@ -73,6 +73,15 @@ const CONNECT_RETRY_MS: u64 = 50;
 /// TEXT bytes buffered across one batch's records (16 records x 16 bytes).
 const PENDING_MAX: usize = 16 * INPUT_TEXT_LEN;
 
+/// Conservative per-buffer size the surface is chosen to fit. The server
+/// enforces the real per-session quota (8 MiB) and a global budget sized
+/// from `/proc/meminfo`; staying well under both keeps `alloc_buffer`
+/// from refusing on an oversized surface.
+const MAX_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SURFACE_DIM: u32 = 4096;
+const MIN_W: u32 = 640;
+const MIN_H: u32 = 360;
+
 alloc_freelist::define_freelist_brk_allocator!(
     pub struct BumpAllocator;
     brk = strat9_syscall::call::brk;
@@ -185,28 +194,95 @@ pub extern "C" fn _start() -> ! {
     };
     log(b"[lucarne] connected\n");
 
+    // `connect` already waited one grace window for `OUTPUT_INFO`; poll a
+    // little longer in case the server announced late, and keep the SDK's
+    // side effects (`recv` records the output and materialises mappings).
+    let mut waiting_logged = false;
+    for _ in 0..100 {
+        if client.output().is_some() {
+            break;
+        }
+        if !waiting_logged {
+            log(b"[lucarne] waiting for output\n");
+            waiting_logged = true;
+        }
+        match client.recv(20_000_000) {
+            Some(Event::CloseRequest { .. }) => {
+                log(b"[lucarne] close requested\n");
+                client.close();
+                call::exit(0);
+            }
+            _ => {}
+        }
+    }
     let Some(output) = client.output() else {
-        fatal(b"[lucarne] no output\n");
+        fatal(b"[lucarne] no output after 2s, giving up\n");
     };
     if output.width == 0 || output.height == 0 {
         fatal(b"[lucarne] empty output\n");
     }
     let out_w = output.width;
     let out_h = output.height;
-    let stride = out_w * 4;
 
-    let surface = match create_surface(&mut client, out_w, out_h) {
+    let (mut surf_w, mut surf_h, scale) = choose_scale(out_w, out_h);
+    logf(format_args!(
+        "[lucarne] output {}x{} stride {}\n",
+        out_w,
+        out_h,
+        out_w * 4
+    ));
+    logf(format_args!(
+        "[lucarne] surface {}x{} (scale {}/8 of output {}x{})\n",
+        surf_w, surf_h, scale, out_w, out_h
+    ));
+
+    let mut surface = match create_surface(&mut client, surf_w, surf_h) {
         Some(surface) => surface,
         None => fatal(b"[lucarne] create_surface failed\n"),
     };
-    let mut front = match alloc_buffer(&mut client, surface, out_w, out_h, stride) {
-        Some(buffer) => buffer,
-        None => fatal(b"[lucarne] alloc_buffer failed\n"),
+    logf(format_args!("[lucarne] surface id {} created\n", surface));
+
+    let mut pair = alloc_pair(&mut client, surface, surf_w, surf_h);
+    if pair.is_none() {
+        logf(format_args!(
+            "[lucarne] alloc_buffer failed at {}x{}, retrying at half output\n",
+            surf_w, surf_h
+        ));
+        let half_w = (out_w / 2).clamp(MIN_W, MAX_SURFACE_DIM);
+        let half_h = (out_h / 2).clamp(MIN_H, MAX_SURFACE_DIM);
+        if half_w < surf_w && half_h < surf_h {
+            client.destroy_surface(surface);
+            surface = match create_surface(&mut client, half_w, half_h) {
+                Some(surface) => surface,
+                None => fatal(b"[lucarne] create_surface failed\n"),
+            };
+            logf(format_args!(
+                "[lucarne] surface id {} recreated at {}x{}\n",
+                surface, half_w, half_h
+            ));
+            surf_w = half_w;
+            surf_h = half_h;
+            pair = alloc_pair(&mut client, surface, surf_w, surf_h);
+        }
+    }
+    let Some((mut front, mut back)) = pair else {
+        log(b"[lucarne] no buffer at any size, giving up\n");
+        call::exit(1);
     };
-    let mut back = match alloc_buffer(&mut client, surface, out_w, out_h, stride) {
-        Some(buffer) => buffer,
-        None => fatal(b"[lucarne] second alloc_buffer failed\n"),
-    };
+    logf(format_args!(
+        "[lucarne] buffer {} {} bytes\n",
+        front.id,
+        front.stride as u64 * front.height as u64
+    ));
+    logf(format_args!(
+        "[lucarne] buffer {} {} bytes\n",
+        back.id,
+        back.stride as u64 * back.height as u64
+    ));
+    logf(format_args!(
+        "[lucarne] total pixels {} bytes (quota 8388608)\n",
+        2 * surf_w as u64 * surf_h as u64 * 4
+    ));
 
     // SAFETY: single-threaded process; `TERM` is initialised exactly once,
     // here, before `term` is used, and never aliased elsewhere.
@@ -222,7 +298,7 @@ pub extern "C" fn _start() -> ! {
         \x1b[90mType 'help' for commands.\x1b[0m\n\n";
     term.process_bytes(banner);
 
-    let mut desktop = Desktop::new(out_w, out_h);
+    let mut desktop = Desktop::new(surf_w, surf_h);
     desktop.open(WinKind::Demo("Files"), "Files");
     desktop.open(WinKind::Demo("Mail"), "Mail");
     desktop.open(WinKind::Terminal, "Terminal");
@@ -230,7 +306,7 @@ pub extern "C" fn _start() -> ! {
     // Place the full-screen surface at the origin and acknowledge the
     // configure serial it returns on the first commit.
     let mut serial = 0u64;
-    if let Some((geometry_serial, _, _, _, _)) = client.set_geometry(surface, 0, 0, out_w, out_h) {
+    if let Some((geometry_serial, _, _, _, _)) = client.set_geometry(surface, 0, 0, surf_w, surf_h) {
         serial = geometry_serial;
         log(b"[lucarne] surface placed\n");
     } else {
@@ -248,21 +324,33 @@ pub extern "C" fn _start() -> ! {
     }
 
     // First frame: full damage, acknowledging the geometry serial.
-    match client.commit(surface, front.id, &[], true, serial, 1) {
+    let mut commit_id = 1u64;
+    match client.commit(surface, front.id, &[], true, serial, commit_id) {
         Some(result) => {
             if let Some(frame) = result.frame {
                 serial = frame.serial;
             }
         }
-        None => fatal(b"[lucarne] first commit failed\n"),
+        None => {
+            log(b"[lucarne] first commit rejected\n");
+            commit_id = 2;
+            match client.commit(surface, front.id, &[], true, serial, commit_id) {
+                Some(result) => {
+                    if let Some(frame) = result.frame {
+                        serial = frame.serial;
+                    }
+                }
+                None => fatal(b"[lucarne] commit refused twice, giving up\n"),
+            }
+        }
     }
-    log(b"[lucarne] first frame presented\n");
+    log(b"[lucarne] desktop up\n");
 
     let mut stage = Stage {
         front,
         back,
         serial,
-        commit_id: 1,
+        commit_id,
         stale: false,
     };
     let mut surface_focused = true;
@@ -275,7 +363,7 @@ pub extern "C" fn _start() -> ! {
         match client.recv(BLINK_TICK_NS) {
             Some(event) => match event {
                 Event::InputBatch { batch, .. } => {
-                    let mut dmg = Damage::new(out_w, out_h);
+                    let mut dmg = Damage::new(surf_w, surf_h);
                     for record in batch.records() {
                         match record.event_type {
                             INPUT_EVENT_TEXT => {
@@ -402,6 +490,39 @@ pub extern "C" fn _start() -> ! {
     }
 }
 
+/// Pick the largest `n/8` fraction of the output that keeps the resulting
+/// buffer within [`MAX_BUFFER_BYTES`] and the dimensions within
+/// [`MIN_W`]..=[`MAX_SURFACE_DIM`] / [`MIN_H`]..=[`MAX_SURFACE_DIM`].
+///
+/// Tries `n` from 8 down to 4 and returns the first `(w, h, n)` that fits;
+/// 1280x720 yields `8/8` (3,686,400 B) and 1920x1080 yields `5/8`, i.e.
+/// 1200x675 (3,240,000 B). If no step qualifies, the 1/2 step clamped to the
+/// min/max bounds is returned with `n = 4`.
+fn choose_scale(out_w: u32, out_h: u32) -> (u32, u32, u32) {
+    let mut n = 8;
+    while n >= 4 {
+        let w = ((out_w as u64 * n as u64 / 8).min(MAX_SURFACE_DIM as u64)) as u32;
+        let h = ((out_h as u64 * n as u64 / 8).min(MAX_SURFACE_DIM as u64)) as u32;
+        if w >= MIN_W
+            && h >= MIN_H
+            && w as u64 * h as u64 * 4 <= MAX_BUFFER_BYTES as u64
+        {
+            return (w, h, n);
+        }
+        n -= 1;
+    }
+    let w = (out_w / 2).clamp(MIN_W, MAX_SURFACE_DIM);
+    let h = (out_h / 2).clamp(MIN_H, MAX_SURFACE_DIM);
+    (w, h, 4)
+}
+
+/// Allocate the two ping-pong buffers at `w`x`h` (stride `w * 4`).
+fn alloc_pair(client: &mut Client, surface: u64, w: u32, h: u32) -> Option<(Buffer, Buffer)> {
+    let front = alloc_buffer(client, surface, w, h, w * 4)?;
+    let back = alloc_buffer(client, surface, w, h, w * 4)?;
+    Some((front, back))
+}
+
 fn create_surface(client: &mut Client, width: u32, height: u32) -> Option<u64> {
     for _ in 0..100 {
         if let Some(surface) = client.create_surface(width, height, TITLE.as_bytes()) {
@@ -444,4 +565,9 @@ fn fatal(message: &[u8]) -> ! {
 
 fn log(text: &[u8]) {
     let _ = call::write(2, text);
+}
+
+fn logf(args: core::fmt::Arguments) {
+    let text = alloc::format!("{}", args);
+    log(text.as_bytes());
 }

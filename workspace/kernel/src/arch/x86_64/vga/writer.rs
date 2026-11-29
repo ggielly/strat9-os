@@ -76,6 +76,10 @@ pub struct VgaWriter {
 
     pub(crate) fg: u32,
     pub(crate) bg: u32,
+    /// Foreground override set by an ANSI SGR sequence, `None` when unset.
+    sgr_fg: Option<u32>,
+    /// Background override set by an ANSI SGR sequence, `None` when unset.
+    sgr_bg: Option<u32>,
 
     pub(crate) font: &'static [u8],
     pub(crate) font_info: FontInfo,
@@ -120,6 +124,161 @@ pub struct VgaWriter {
 }
 
 unsafe impl Send for VgaWriter {}
+
+// ANSI SGR foreground/background support ==========================================================================================================================
+//
+// Userspace loggers emit `ESC [ ... m`. The console only needs the
+// foreground/background subset to colour log lines, so the parser is kept
+// allocation-free and total: any unsupported/malformed parameter returns
+// `None` and the whole sequence is dropped, never partially applied.
+
+/// Classic 16-colour palette (VGA/xterm values): 0-7 standard, 8-15 bright.
+const SGR_PALETTE: [(u8, u8, u8); 16] = [
+    (0, 0, 0),
+    (170, 0, 0),
+    (0, 170, 0),
+    (170, 85, 0),
+    (0, 0, 170),
+    (170, 0, 170),
+    (0, 170, 170),
+    (170, 170, 170),
+    (85, 85, 85),
+    (255, 85, 85),
+    (85, 255, 85),
+    (255, 255, 85),
+    (85, 85, 255),
+    (255, 85, 255),
+    (85, 255, 255),
+    (255, 255, 255),
+];
+
+#[inline]
+fn sgr_palette(index: usize) -> RgbColor {
+    let (r, g, b) = SGR_PALETTE[index & 0x0F];
+    RgbColor::new(r, g, b)
+}
+
+/// Resolve an xterm 256-colour index (0-255) to RGB.
+fn sgr_256(index: u16) -> Option<RgbColor> {
+    if index < 16 {
+        Some(sgr_palette(index as usize))
+    } else if index < 232 {
+        const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+        let i = index - 16;
+        Some(RgbColor::new(
+            LEVELS[(i / 36) as usize],
+            LEVELS[((i % 36) / 6) as usize],
+            LEVELS[(i % 6) as usize],
+        ))
+    } else if index <= 255 {
+        let v = (8 + 10 * (index - 232)) as u8;
+        Some(RgbColor::new(v, v, v))
+    } else {
+        None
+    }
+}
+
+/// One parsed SGR parameter list.
+///
+/// Each field is `None` when the parameter list did not touch that channel,
+/// `Some(None)` when it explicitly reset it, and `Some(Some(rgb))` when it set
+/// a colour. Returning `None` means malformed/unsupported: drop the sequence.
+type SgrUpdate = (Option<Option<RgbColor>>, Option<Option<RgbColor>>);
+
+/// Parses the raw SGR parameter bytes (digits and `;`, no final byte).
+fn parse_sgr(bytes: &[u8]) -> Option<SgrUpdate> {
+    let mut nums = [0u16; 16];
+    let mut count = 0usize;
+
+    if bytes.is_empty() {
+        // `ESC [ m` is SGR 0: reset both channels.
+        return Some((Some(None), Some(None)));
+    }
+
+    let mut cur: u16 = 0;
+    let mut has_digit = false;
+    for &b in bytes {
+        match b {
+            b'0'..=b'9' => {
+                has_digit = true;
+                cur = cur.saturating_mul(10).saturating_add((b - b'0') as u16);
+            }
+            b';' => {
+                if count >= nums.len() {
+                    return None;
+                }
+                nums[count] = if has_digit { cur } else { 0 };
+                count += 1;
+                cur = 0;
+                has_digit = false;
+            }
+            _ => return None,
+        }
+    }
+    if count >= nums.len() {
+        return None;
+    }
+    nums[count] = if has_digit { cur } else { 0 };
+    count += 1;
+
+    // Bold (SGR 1) brightens the basic 30-37 foreground, as xterm does.
+    let bold = nums[..count].contains(&1);
+
+    let mut fg: Option<Option<RgbColor>> = None;
+    let mut bg: Option<Option<RgbColor>> = None;
+    let mut i = 0usize;
+    while i < count {
+        let n = nums[i];
+        match n {
+            0 => {
+                fg = Some(None);
+                bg = Some(None);
+            }
+            1 => {}
+            39 => fg = Some(None),
+            49 => bg = Some(None),
+            30..=37 => {
+                let idx = (n - 30) as usize + if bold { 8 } else { 0 };
+                fg = Some(Some(sgr_palette(idx)));
+            }
+            90..=97 => fg = Some(Some(sgr_palette((n - 90) as usize + 8))),
+            40..=47 => bg = Some(Some(sgr_palette((n - 40) as usize))),
+            100..=107 => bg = Some(Some(sgr_palette((n - 100) as usize + 8))),
+            38 | 48 => {
+                let is_fg = n == 38;
+                let mode = *nums.get(i + 1)?;
+                match mode {
+                    5 => {
+                        let color = sgr_256(*nums.get(i + 2)?)?;
+                        if is_fg {
+                            fg = Some(Some(color));
+                        } else {
+                            bg = Some(Some(color));
+                        }
+                        i += 2;
+                    }
+                    2 => {
+                        let r = (*nums.get(i + 2)?).min(255) as u8;
+                        let g = (*nums.get(i + 3)?).min(255) as u8;
+                        let b = (*nums.get(i + 4)?).min(255) as u8;
+                        let color = RgbColor::new(r, g, b);
+                        if is_fg {
+                            fg = Some(Some(color));
+                        } else {
+                            bg = Some(Some(color));
+                        }
+                        i += 4;
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+        i += 1;
+    }
+
+    Some((fg, bg))
+}
 
 /// Short helpers to access the optional canvas without repeating unwrap.
 impl VgaWriter {
@@ -307,6 +466,8 @@ impl VgaWriter {
             row: 0,
             fg: 0,
             bg: 0,
+            sgr_fg: None,
+            sgr_bg: None,
             font: &[],
             font_info: FontInfo {
                 glyph_count: 0,
@@ -512,6 +673,10 @@ impl VgaWriter {
     pub fn set_rgb_color(&mut self, fg: RgbColor, bg: RgbColor) {
         self.fg = self.pack_color(fg);
         self.bg = self.pack_color(bg);
+        // An explicit colour request supersedes any lingering SGR override so
+        // the panic path, boot progress and status line keep their own palette.
+        self.sgr_fg = None;
+        self.sgr_bg = None;
     }
 
     /// Performs the text colors operation.
@@ -2882,9 +3047,35 @@ impl VgaWriter {
                 match chars.next() {
                     // CSI: ESC [ ... final byte in @..~
                     Some('[') => {
+                        let mut params = [0u8; 16];
+                        let mut plen = 0usize;
+                        let mut valid = true;
+                        let mut final_byte = None;
                         for c in chars.by_ref() {
                             if c >= '@' && c <= '~' {
+                                final_byte = Some(c);
                                 break;
+                            }
+                            if c == ';' || c.is_ascii_digit() {
+                                if plen < params.len() {
+                                    params[plen] = c as u8;
+                                    plen += 1;
+                                } else {
+                                    valid = false;
+                                }
+                            } else {
+                                // Intermediates/private markers are not SGR.
+                                valid = false;
+                            }
+                        }
+                        if valid && final_byte == Some('m') {
+                            if let Some((fg, bg)) = parse_sgr(&params[..plen]) {
+                                if let Some(fg) = fg {
+                                    self.sgr_fg = fg.map(|c| self.pack_color(c));
+                                }
+                                if let Some(bg) = bg {
+                                    self.sgr_bg = bg.map(|c| self.pack_color(c));
+                                }
                             }
                         }
                     }
@@ -2927,8 +3118,8 @@ impl VgaWriter {
         let idx = ((self.console_row_head + self.row) % self.rows) * self.cols + self.col;
         self.console_cells[idx] = SbCell {
             ch,
-            fg: self.fg,
-            bg: self.bg,
+            fg: self.sgr_fg.unwrap_or(self.fg),
+            bg: self.sgr_bg.unwrap_or(self.bg),
         };
         self.console_dirty_cells[idx] = true;
         self.console_pending = true;

@@ -42,27 +42,31 @@ name = "vasistas"
 binary = "/initfs/vasistas"
 type = "elf"
 
-[[silos]]
-name = "vasistas-demo"
-family = "SYS"
-mode = "706"
-sid = 42
-requires = ["/srv/vasistas"]
-[[silos.strates]]
-name = "vasistas-demo"
-binary = "/initfs/vasistas-demo"
-type = "elf"
-
-[[silos]]
-name = "vasistas-demo2"
-family = "SYS"
-mode = "706"
-sid = 42
-requires = ["/srv/vasistas"]
-[[silos.strates]]
-name = "vasistas-demo2"
-binary = "/initfs/vasistas-demo"
-type = "elf"
+# Demo clients (vasistas-demo) are smoke tests, not part of the desktop: they
+# show up as two tiled rectangles over the desktop. Keep them unplugged; run
+# this block alone (without `lucarne`) when testing the client SDK.
+#
+# [[silos]]
+# name = "vasistas-demo"
+# family = "SYS"
+# mode = "706"
+# sid = 42
+# requires = ["/srv/vasistas"]
+# [[silos.strates]]
+# name = "vasistas-demo"
+# binary = "/initfs/vasistas-demo"
+# type = "elf"
+#
+# [[silos]]
+# name = "vasistas-demo2"
+# family = "SYS"
+# mode = "706"
+# sid = 42
+# requires = ["/srv/vasistas"]
+# [[silos.strates]]
+# name = "vasistas-demo2"
+# binary = "/initfs/vasistas-demo"
+# type = "elf"
 
 [[silos]]
 name = "lucarne"
