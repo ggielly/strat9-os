@@ -110,6 +110,7 @@ impl CursorManager {
     // ========================================================================
 
     /// Calculate the pixel rectangle for the text cursor at `(col, row)`.
+    #[allow(dead_code)] // Retained hardware-cursor geometry helper.
     pub fn text_cursor_rect(
         &self,
         col: usize,
@@ -123,6 +124,7 @@ impl CursorManager {
     }
 
     /// Save the pixels under the text cursor.
+    #[allow(dead_code)] // Retained hardware-cursor save helper.
     pub fn text_cursor_save_hw(
         &mut self,
         col: usize,
@@ -145,6 +147,7 @@ impl CursorManager {
 
     /// Draw the text cursor (inverted-colour block) on the hardware framebuffer.
     /// Resets `tc_dirty = false` after drawing.
+    #[allow(dead_code)] // Retained hardware-cursor draw helper.
     pub fn text_cursor_draw_hw(
         &mut self,
         col: usize,
@@ -169,6 +172,7 @@ impl CursorManager {
 
     /// Erase the text cursor by restoring the saved pixels.
     /// Sets `tc_dirty = true` so the next `present()` flushes.
+    #[allow(dead_code)] // Retained hardware-cursor erase helper.
     pub fn text_cursor_erase_hw(
         &mut self,
         col: usize,
@@ -190,6 +194,7 @@ impl CursorManager {
     }
 
     /// Draw the text cursor as a solid-colour overlay at the given position.
+    #[allow(dead_code)] // Retained hardware-cursor overlay helper.
     pub fn draw_text_cursor_overlay(
         &mut self,
         col: usize,
@@ -203,6 +208,7 @@ impl CursorManager {
     }
 
     /// Hide the text cursor.
+    #[allow(dead_code)] // Retained hardware-cursor hide helper.
     pub fn hide_text_cursor(
         &mut self,
         col: usize,

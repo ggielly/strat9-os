@@ -1,6 +1,7 @@
 # Summary
 
 - [Home](index.md)
+- [Live demo](demo.md)
 - [Architecture Overview](architecture.md)
 - [Silo System](silo.md)
 - [Memory Management](memory-model.md)

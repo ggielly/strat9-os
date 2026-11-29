@@ -80,8 +80,8 @@ macro_rules! elf_trace {
 // ---------------------------------------------------------------------------
 
 use strat9_elf_core::{
-    ElfError, Header, ProgramHeader, ET_DYN, ET_EXEC, PF_R, PF_W, PF_X, PROGRAM_HEADER_SIZE,
-    PT_DYNAMIC, PT_GNU_RELRO, PT_GNU_STACK, PT_INTERP, PT_LOAD, PT_TLS,
+    Header, ProgramHeader, ET_DYN, ET_EXEC, PF_R, PF_W, PF_X, PT_DYNAMIC, PT_GNU_RELRO,
+    PT_GNU_STACK, PT_INTERP, PT_LOAD, PT_TLS,
 };
 
 const DT_NULL: i64 = 0;
@@ -134,11 +134,13 @@ pub const USER_STACK_MAX_PAGES: usize = 2048;
 const USER_RFLAGS: u64 = 0x202;
 
 /// Get the randomized user stack base address.
+#[allow(dead_code)] // Retained KASLR stack helper.
 fn user_stack_base() -> u64 {
     crate::kaslr::stack_base()
 }
 
 /// Get the randomized user stack top address.
+#[allow(dead_code)] // Retained KASLR stack helper.
 fn user_stack_top() -> u64 {
     crate::kaslr::stack_top()
 }

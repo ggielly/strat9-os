@@ -87,6 +87,7 @@ const SCANCODE_BACKSPACE: u8 = 0x0E;
 const SCANCODE_TAB: u8 = 0x0F;
 const SCANCODE_ENTER: u8 = 0x1C;
 const SCANCODE_LEFT_SHIFT: u8 = 0x2A;
+#[allow(dead_code)] // Retained PS/2 right-shift scancode.
 const SCANCODE_RIGHT_SHIFT: u8 = 0x36;
 const SCANCODE_SPACE: u8 = 0x39;
 const SCANCODE_BREAK: u8 = 0x80;

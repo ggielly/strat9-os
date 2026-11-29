@@ -449,7 +449,7 @@ impl From<Color> for RgbColor {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct PixelFormat {
+pub struct PixelFormat {
     pub(crate) bpp: u16,
     pub(crate) red_size: u8,
     pub(crate) red_shift: u8,

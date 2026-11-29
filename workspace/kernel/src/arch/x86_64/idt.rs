@@ -183,7 +183,7 @@ struct IdtStorage {
     idt: InterruptDescriptorTable,
 }
 
-static mut IDT_STORAGEWrapper: IdtStorage = IdtStorage {
+static mut IDT_STORAGE: IdtStorage = IdtStorage {
     lock: AtomicBool::new(false),
     idt: InterruptDescriptorTable::new(),
 };
@@ -587,10 +587,10 @@ extern "C" fn resched_ipi_inner(
 
 #[inline]
 fn lock_idt_storage() {
-    // SAFETY: Only the lock field of the static mut is accessed, which is
-    // an AtomicBool : concurrent access is safe by design.
-    while unsafe { &IDT_STORAGEWrapper.lock }
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+    // SAFETY: Only the lock field of the static mut is accessed through a raw
+    // pointer. It is an AtomicBool, so concurrent access is safe by design.
+    let lock = core::ptr::addr_of_mut!(IDT_STORAGE.lock);
+    while unsafe { (*lock).compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed) }
         .is_err()
     {
         core::hint::spin_loop();
@@ -599,14 +599,16 @@ fn lock_idt_storage() {
 
 #[inline]
 fn unlock_idt_storage() {
-    // SAFETY: Only the lock field of the static mut is accessed.
-    unsafe { &IDT_STORAGEWrapper.lock }.store(false, Ordering::Release);
+    // SAFETY: Only the lock field of the static mut is accessed through a raw
+    // pointer, and the IDT storage lock is held.
+    let lock = core::ptr::addr_of_mut!(IDT_STORAGE.lock);
+    unsafe { (*lock).store(false, Ordering::Release) };
 }
 
 pub fn init() {
     lock_idt_storage();
     unsafe {
-        let idt = &raw mut IDT_STORAGEWrapper.idt;
+        let idt = &raw mut IDT_STORAGE.idt;
 
         // CPU exceptions
         crate::e9_println!("IDT BP");
@@ -693,7 +695,7 @@ pub fn init() {
 pub fn load() {
     lock_idt_storage();
     unsafe {
-        let idt = &raw const IDT_STORAGEWrapper.idt;
+        let idt = &raw const IDT_STORAGE.idt;
         (*idt).load_unsafe();
     }
     unlock_idt_storage();
@@ -703,7 +705,7 @@ pub fn load() {
 pub fn register_lapic_timer_vector(vector: u8) {
     lock_idt_storage();
     unsafe {
-        let idt = &raw mut IDT_STORAGEWrapper.idt;
+        let idt = &raw mut IDT_STORAGE.idt;
         (&mut *idt)[vector]
             .set_handler_addr(VirtAddr::from_ptr(lapic_timer_entry as *const ()))
             .set_code_selector(KERNEL_CODE_SELECTOR);
@@ -724,7 +726,7 @@ pub fn register_ahci_irq(irq: u8) {
 
     lock_idt_storage();
     unsafe {
-        let idt = &raw mut IDT_STORAGEWrapper.idt;
+        let idt = &raw mut IDT_STORAGE.idt;
         (&mut *idt)[vector]
             .set_handler_fn(ahci_handler)
             .set_code_selector(KERNEL_CODE_SELECTOR);
@@ -741,7 +743,7 @@ pub fn register_ahci_irq(irq: u8) {
 pub fn register_nvme_irq_vector(vector: u8) {
     lock_idt_storage();
     unsafe {
-        let idt = &raw mut IDT_STORAGEWrapper.idt;
+        let idt = &raw mut IDT_STORAGE.idt;
         (&mut *idt)[vector]
             .set_handler_fn(nvme_handler)
             .set_code_selector(KERNEL_CODE_SELECTOR);
@@ -762,7 +764,7 @@ pub fn register_nvme_irq(irq: u8) {
 
     lock_idt_storage();
     unsafe {
-        let idt = &raw mut IDT_STORAGEWrapper.idt;
+        let idt = &raw mut IDT_STORAGE.idt;
         (&mut *idt)[vector]
             .set_handler_fn(nvme_handler)
             .set_code_selector(KERNEL_CODE_SELECTOR);
@@ -787,7 +789,7 @@ pub fn register_virtio_block_irq(irq: u8) {
 
     lock_idt_storage();
     unsafe {
-        let idt = &raw mut IDT_STORAGEWrapper.idt;
+        let idt = &raw mut IDT_STORAGE.idt;
         (&mut *idt)[vector]
             .set_handler_fn(virtio_block_handler)
             .set_code_selector(KERNEL_CODE_SELECTOR);
@@ -804,7 +806,7 @@ pub fn register_virtio_block_irq(irq: u8) {
 pub fn register_xhci_irq_vector(vector: u8) {
     lock_idt_storage();
     unsafe {
-        let idt = &raw mut IDT_STORAGEWrapper.idt;
+        let idt = &raw mut IDT_STORAGE.idt;
         (&mut *idt)[vector]
             .set_handler_fn(xhci_handler)
             .set_code_selector(KERNEL_CODE_SELECTOR);
@@ -823,7 +825,7 @@ pub fn register_xhci_irq(irq: u8) {
 
     lock_idt_storage();
     unsafe {
-        let idt = &raw mut IDT_STORAGEWrapper.idt;
+        let idt = &raw mut IDT_STORAGE.idt;
         (&mut *idt)[vector]
             .set_handler_fn(xhci_handler)
             .set_code_selector(KERNEL_CODE_SELECTOR);
@@ -849,7 +851,7 @@ pub fn register_nic_irq(irq: u8) {
 
     lock_idt_storage();
     unsafe {
-        let idt = &raw mut IDT_STORAGEWrapper.idt;
+        let idt = &raw mut IDT_STORAGE.idt;
         (&mut *idt)[vector]
             .set_handler_fn(nic_handler)
             .set_code_selector(KERNEL_CODE_SELECTOR);
@@ -2238,6 +2240,7 @@ extern "x86-interrupt" fn legacy_timer_handler(stack_frame: InterruptStackFrame)
 }
 
 /// Local APIC timer handler (dedicated vector, e.g. 0xD2).
+#[allow(dead_code)] // Retained dedicated LAPIC timer vector handler.
 extern "x86-interrupt" fn lapic_timer_handler(stack_frame: InterruptStackFrame) {
     // Restore kernel GS if the timer fired while Ring 3 was running.
     let cs = stack_frame.code_segment.0;
@@ -2426,6 +2429,7 @@ extern "x86-interrupt" fn nic_handler(stack_frame: InterruptStackFrame) {
 ///
 /// EOI is sent ***before*** ` maybe_preempt()` so the APIC can accept further
 /// IPIs before the potentially long context-switch path runs.
+#[allow(dead_code)] // Retained reschedule IPI vector handler.
 extern "x86-interrupt" fn resched_ipi_handler(stack_frame: InterruptStackFrame) {
     // Restore kernel GS if the IPI arrived while Ring 3 was running.
     let _gs = SwapGsGuard::new((stack_frame.code_segment.0 & 3) == 3);

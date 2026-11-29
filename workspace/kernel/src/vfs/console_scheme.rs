@@ -45,6 +45,7 @@ static CONSOLE: SpinLock<Option<Arc<ConsoleScheme>>> = SpinLock::new(None);
 /// and `vasistas` strates, not here.
 trait ConsoleBackend: Send + Sync {
     /// Short name, useful for diagnostics.
+    #[allow(dead_code)] // Retained console backend diagnostic name.
     fn name(&self) -> &'static str;
 
     /// Whether this backend can currently accept output.

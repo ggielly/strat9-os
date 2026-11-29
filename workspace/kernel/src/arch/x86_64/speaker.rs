@@ -204,8 +204,8 @@ fn boot_beeps_enabled() -> bool {
 
 /// CPUID.1:ECX bit 31 ("hypervisor present"), set by KVM/QEMU/VMware/Hyper-V.
 fn running_under_hypervisor() -> bool {
-    // SAFETY: CPUID leaf 1 is available on every x86_64 CPU.
-    let ecx = unsafe { core::arch::x86_64::__cpuid(1).ecx };
+    // CPUID leaf 1 is available on every x86_64 CPU.
+    let ecx = core::arch::x86_64::__cpuid(1).ecx;
     ecx & (1 << 31) != 0
 }
 

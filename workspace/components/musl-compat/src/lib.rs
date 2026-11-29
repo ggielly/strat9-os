@@ -100,13 +100,18 @@ fn raw6(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: us
 // === Linux clone flags ================================================
 
 // Clone flag constants matching Linux <linux/sched.h> on x86_64.
+#[allow(dead_code)] // Linux ABI compatibility.
 const CLONE_VM: usize = 0x00000100; // share memory space
 const CLONE_THREAD: usize = 0x00010000; // same thread group
+#[allow(dead_code)] // Linux ABI compatibility.
 const CLONE_SIGHAND: usize = 0x00000800; // share signal handlers
+#[allow(dead_code)] // Linux ABI compatibility.
 const CLONE_SETTLS: usize = 0x00080000; // set TLS for child
 const CLONE_PARENT_SETTID: usize = 0x00100000; // write child TID to ptid
+#[allow(dead_code)] // Linux ABI compatibility.
 const CLONE_CHILD_CLEARTID: usize = 0x00200000; // clear child TID on exit
 const CLONE_CHILD_SETTID: usize = 0x02000000; // write child TID to ctid
+#[allow(dead_code)] // Linux ABI compatibility.
 const CLONE_VFORK: usize = 0x00004000; // vfork: parent blocks until child execs/exits
 
 // === Linux futex operation constants ==================================

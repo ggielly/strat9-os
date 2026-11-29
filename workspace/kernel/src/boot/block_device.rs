@@ -46,7 +46,7 @@ pub trait BlockDevice {
 /// # Safety
 ///
 /// `dtb_ptr` must point to a valid flattened device tree.
-pub unsafe fn init_block_device_from_dtb(dtb_ptr: u64) -> Option<&'static mut dyn BlockDevice> {
+pub unsafe fn init_block_device_from_dtb(_dtb_ptr: u64) -> Option<&'static mut dyn BlockDevice> {
     // TODO: Parse DTB to find virtio-blk or other block devices
     // For now, return None until Phase 4 is fully implemented
     crate::serial_println!("[block] Block device init from DTB not yet implemented");

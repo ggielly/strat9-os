@@ -1006,14 +1006,14 @@ pub fn init() -> Result<usize, &'static str> {
 fn read_apic_id_cpuid() -> u32 {
     use core::arch::x86_64::{__cpuid, __cpuid_count};
 
-    let max_leaf = unsafe { __cpuid(0) }.eax;
+    let max_leaf = __cpuid(0).eax;
     if max_leaf >= 0x1F {
         // Leaf existence was proved above; EDX is authoritative even when 0.
-        unsafe { __cpuid_count(0x1F, 0) }.edx
+        __cpuid_count(0x1F, 0).edx
     } else if max_leaf >= 0xB {
-        unsafe { __cpuid_count(0xB, 0) }.edx
+        __cpuid_count(0xB, 0).edx
     } else {
-        unsafe { __cpuid(1) }.ebx >> 24
+        __cpuid(1).ebx >> 24
     }
 }
 

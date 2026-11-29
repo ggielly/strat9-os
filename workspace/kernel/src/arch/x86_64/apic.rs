@@ -397,10 +397,8 @@ unsafe fn wait_icr_idle() -> bool {
 pub fn send_ipi_raw(target_apic_id: u32, icr_low: u32) -> bool {
     if APIC_X2_MODE.load(Ordering::Relaxed) {
         // x2APIC: single MSR write, synchronous (CPU blocks until dispatched).
-        // SAFETY: APIC is initialized when IPIs are sent.
-        unsafe {
-            super::wrmsr(0x830, ((target_apic_id as u64) << 32) | icr_low as u64);
-        }
+        // APIC is initialized when IPIs are sent.
+        super::wrmsr(0x830, ((target_apic_id as u64) << 32) | icr_low as u64);
         return true;
     }
 

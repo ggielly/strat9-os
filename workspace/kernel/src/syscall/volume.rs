@@ -51,6 +51,7 @@ impl VolumeDeviceRef {
         }
     }
 
+    #[allow(dead_code)] // Retained single-sector volume operation.
     fn read_sector(&self, sector: u64, buf: &mut [u8]) -> Result<(), SyscallError> {
         match self {
             VolumeDeviceRef::Virtio(dev) => {
@@ -62,6 +63,7 @@ impl VolumeDeviceRef {
         }
     }
 
+    #[allow(dead_code)] // Retained single-sector volume operation.
     fn write_sector(&self, sector: u64, buf: &[u8]) -> Result<(), SyscallError> {
         match self {
             VolumeDeviceRef::Virtio(dev) => {

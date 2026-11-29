@@ -23,6 +23,7 @@
 use core::arch::x86_64::*;
 
 #[inline]
+#[allow(dead_code)] // Retained SSSE3 conversion load helper.
 unsafe fn load_u32_unaligned(src: *const u8) -> i32 {
     core::ptr::read_unaligned(src as *const u32) as i32
 }
@@ -180,6 +181,7 @@ pub unsafe fn convert_bgr_to_argb_sse2(dst: *mut u32, src: *const u8, count: usi
 
 /// BGR24 => ARGB32 conversion using SSSE3 pshufb (4 pixels/iter)
 #[target_feature(enable = "ssse3")]
+#[allow(dead_code)] // Retained SSSE3 conversion path pending toolchain support.
 unsafe fn convert_bgr_to_argb_ssse3(dst: *mut u32, src: *const u8, count: usize) {
     // Shuffle mask: rearranges BGR BGR BGR BGR => B G R 0 B G R 0 B G R 0 B G R 0
     // Input bytes:  0  1  2  3  4  5  6  7  8  9 10 11 12 13 14 15

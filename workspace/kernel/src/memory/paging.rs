@@ -319,6 +319,7 @@ pub fn translate(addr: VirtAddr) -> Option<PhysAddr> {
     mapper.translate_addr(addr)
 }
 
+#[allow(dead_code)] // Retained active-page-table translation wrapper.
 fn translate_via_active_page_tables(addr: VirtAddr) -> Option<PhysAddr> {
     translate_via_active_page_tables_sized(addr).map(|(phys, _)| phys)
 }

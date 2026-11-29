@@ -694,7 +694,7 @@ fn n3_prepare_migration(
     frame.generation.fetch_add(1, Ordering::Release);
 
     // Record timestamp and owner.
-    let tsc = unsafe { crate::arch::rdtsc() };
+    let tsc = crate::arch::rdtsc();
     frame.tsc_start.store(tsc, Ordering::Release);
     if let Some(tid) = current_task_id() {
         frame.owner_tid.store(tid.as_u64(), Ordering::Release);
@@ -1057,7 +1057,7 @@ fn watchdog_unregister(frame_idx: usize) {
 /// its next `send()` attempt (CAS Ready=>Active fails if another sender
 /// claimed the frame first).
 pub fn n3_watchdog_tick() {
-    let now = unsafe { crate::arch::rdtsc() };
+    let now = crate::arch::rdtsc();
     let mut table = N3_WATCHDOG_TABLE.lock();
 
     for entry in table.iter_mut() {

@@ -126,9 +126,7 @@ pub fn init() {
         (crate::hardware::usb::hid::is_available(), b'4'),
     ] {
         let c = if avail { mark } else { mark - 1 }; // '0'..'3' when absent
-        unsafe {
-            crate::e9_mark!(c);
-        }
+        crate::e9_mark!(c);
     }
 
     let total_controllers =

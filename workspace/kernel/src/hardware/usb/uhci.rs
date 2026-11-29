@@ -32,7 +32,7 @@
 #![allow(dead_code)]
 
 use crate::{
-    arch::x86_64::io::{inw, outw},
+    arch::x86_64::io::inw,
     hardware::pci_client::{self as pci, Bar, ProbeCriteria},
     memory::{allocate_zeroed_frame, phys_to_virt},
     x86_crate_shim::instructions::port::Port,
@@ -293,12 +293,12 @@ impl UhciController {
     /// completion, then restores the original entry.
     unsafe fn ctrl_transfer(
         &self,
-        port: usize,
+        _port: usize,
         setup_data: &[u8; 8],
         data_buf: Option<&mut [u8]>,
         data_len: usize,
         device_addr: u8,
-        max_packet: u32,
+        _max_packet: u32,
         low_speed: bool,
     ) -> Result<usize, &'static str> {
         // Allocate QH
@@ -480,7 +480,7 @@ impl UhciController {
                 continue;
             }
 
-            let low_speed = unsafe { self.is_low_speed(port) };
+            let low_speed = self.is_low_speed(port);
             let max_packet: u32 = if low_speed { 8 } else { 64 };
             log::info!(
                 "[UHCI] Port {} low_speed={} max_pkt={}",

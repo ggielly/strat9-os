@@ -61,7 +61,7 @@ const ADMIN_CQE_ERROR: u16 = (0x1 << 14) | (0x1 << 10);
 /// Read the TSC (Time Stamp Counter).
 #[inline]
 fn rdtsc() -> u64 {
-    unsafe { crate::arch::rdtsc() }
+    crate::arch::rdtsc()
 }
 
 /// Return the calibrated TSC frequency in KHz, or a fallback (3 GHz).

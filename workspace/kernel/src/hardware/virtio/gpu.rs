@@ -324,6 +324,7 @@ const VIRTIO_PCI_DEV_FEAT_SEL: usize = 0x00;
 const VIRTIO_PCI_DEV_FEAT: usize = 0x04;
 const VIRTIO_PCI_DRV_FEAT_SEL: usize = 0x08;
 const VIRTIO_PCI_DRV_FEAT: usize = 0x0C;
+#[allow(dead_code)] // Retained VirtIO PCI queue-count register.
 const VIRTIO_PCI_NUM_QUEUES: usize = 0x12;
 const VIRTIO_PCI_STATUS: usize = 0x14;
 const VIRTIO_PCI_QUEUE_SEL: usize = 0x16;
@@ -1030,6 +1031,7 @@ impl VirtioDevice {
         unsafe { ((self.mmio + off) as *mut u32).write_volatile(value) }
     }
 
+    #[allow(dead_code)] // Retained VirtIO 64-bit MMIO accessor.
     fn read_u64(&self, off: usize) -> u64 {
         let lo = self.read_u32(off) as u64;
         let hi = self.read_u32(off + 4) as u64;

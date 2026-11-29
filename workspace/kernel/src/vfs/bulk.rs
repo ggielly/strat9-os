@@ -115,6 +115,7 @@ impl BulkHandle {
         self.size
     }
 
+    #[allow(dead_code)] // Retained bulk-ring address helper.
     fn ptr_at(&self, offset: usize) -> Option<*mut u8> {
         if offset >= self.size {
             return None;

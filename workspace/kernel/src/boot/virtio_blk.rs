@@ -35,6 +35,7 @@ use super::block_device::BlockDevice;
 const REG_DEVICE_FEATURES: u64 = 0x000;
 const REG_DRIVER_FEATURES: u64 = 0x008;
 const REG_QUEUE_SEL: u64 = 0x010;
+#[allow(dead_code)] // Retained legacy VirtIO queue-limit register.
 const REG_QUEUE_NUM_MAX: u64 = 0x014;
 const REG_QUEUE_NUM: u64 = 0x018;
 const REG_QUEUE_ALIGN: u64 = 0x01C;
@@ -48,6 +49,7 @@ const STATUS_ACK: u32 = 0x01;
 const STATUS_DRIVER: u32 = 0x02;
 const STATUS_FEATURES_OK: u32 = 0x08;
 const STATUS_DRIVER_OK: u32 = 0x04;
+#[allow(dead_code)] // Retained VirtIO device failure status.
 const STATUS_FAILED: u32 = 0x80;
 
 // ── VRING descriptor flags ────────────────────────────────────────────
@@ -74,7 +76,9 @@ struct BootBlockHeader {
 #[derive(PartialEq, Eq)]
 enum BootBlockStatus {
     Ok = 0,
+    #[allow(dead_code)] // Retained VirtIO block error status.
     Error = 1,
+    #[allow(dead_code)] // Retained VirtIO unsupported-request status.
     Unsupported = 2,
 }
 
@@ -121,6 +125,7 @@ struct VringUsed {
 ///   └─ Page 2: used ring         (tail, may share page 3)
 struct BootVirtqueue {
     /// Physical address of the vring base (written to QueuePFN >> 12).
+    #[allow(dead_code)] // Retained vring physical-address metadata.
     vring_phys: u64,
     /// Virtual (HHDM) address of the vring base.
     vring_virt: u64,
@@ -424,7 +429,7 @@ impl VirtioBlkDevice {
     /// # Safety
     ///
     /// `dtb_ptr` must point to a valid flattened device tree.
-    pub unsafe fn from_dtb(dtb_ptr: u64) -> Option<Self> {
+    pub unsafe fn from_dtb(_dtb_ptr: u64) -> Option<Self> {
         // TODO: Parse DTB to find virtio-blk device address
         // For now, use a hardcoded address for QEMU x86_64
         #[cfg(target_arch = "x86_64")]
@@ -447,7 +452,7 @@ impl VirtioBlkDevice {
 impl BlockDevice for VirtioBlkDevice {
     fn read_block(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), ()> {
         let queue = self.queue.as_mut().ok_or(())?;
-        let block_sz = self.block_size as usize;
+        let _block_sz = self.block_size as usize;
 
         // Allocate a bounce frame (header + data + status fit in one 4K page).
         let bounce_frame =
