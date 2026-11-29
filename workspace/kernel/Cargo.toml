@@ -61,6 +61,7 @@ fdt = "0.1"
 strat9-abi = { workspace = true }
 strat9-elf-core = { workspace = true }
 fbsurface = { workspace = true }
+ansi-sgr = { workspace = true }
 ####
 # strat9 components
 component = { path = "libs/component" }

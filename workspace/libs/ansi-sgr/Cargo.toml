@@ -1,0 +1,16 @@
+[package]
+name = "ansi-sgr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Allocation-free ANSI SGR foreground/background parser for strat9 consoles"
+
+[lib]
+name = "ansi_sgr"
+path = "src/lib.rs"
+
+[dependencies]
+
+[lints]
+workspace = true
