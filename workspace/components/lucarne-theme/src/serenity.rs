@@ -361,6 +361,175 @@ pub fn paint_desktop<T: Target>(t: &mut T, rect: Rect) {
     fill_rect(t, rect, rect, DEFAULT_PALETTE.desktop);
 }
 
+/* ------------------------------------------------------------------------- */
+/* Wallpaper                                                                  */
+/* ------------------------------------------------------------------------- */
+
+/// SerenityOS `WallpaperMode` (`WindowServer/Compositor.cpp`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum WallpaperMode {
+    /// Repeat the image from the rect's top-left, clipping the last partial tile.
+    #[default]
+    Tile,
+    /// Draw the image once, centred (cropped if larger than the rect).
+    Center,
+    /// Map the whole rect onto the image with nearest-neighbour sampling.
+    Stretch,
+    /// Uniform integer scale so both dimensions cover, then centre-crop.
+    Fill,
+}
+
+/// A decoded RGBA8888 image (top-down rows, `width*height*4` bytes).
+#[derive(Clone, Copy)]
+pub struct Image {
+    pub width: u32,
+    pub height: u32,
+    pub data: &'static [u8],
+}
+
+/// SerenityOS `Base/res/wallpapers/tile.png` (8x4, RGBA8888).
+pub const SERENITY_TILE_WALLPAPER: Image = Image {
+    width: 8,
+    height: 4,
+    data: include_bytes!("../assets/serenity/wallpaper/tile.rgba"),
+};
+
+/// Paint `image` over `rect` using `mode`, clipped to `rect` and the target.
+pub fn paint_wallpaper<T: Target + ?Sized>(
+    t: &mut T,
+    rect: Rect,
+    image: Image,
+    mode: WallpaperMode,
+) {
+    if rect.w == 0 || rect.h == 0 || image.width == 0 || image.height == 0 {
+        return;
+    }
+    // A short buffer is treated as an empty image rather than indexing past it.
+    let Some(need) = (image.width as u64)
+        .checked_mul(image.height as u64)
+        .and_then(|v| v.checked_mul(4))
+    else {
+        return;
+    };
+    if (image.data.len() as u64) < need {
+        return;
+    }
+    match mode {
+        WallpaperMode::Tile => paint_tile(t, rect, image),
+        WallpaperMode::Center => paint_center(t, rect, image),
+        WallpaperMode::Stretch => paint_stretch(t, rect, image),
+        WallpaperMode::Fill => paint_fill(t, rect, image),
+    }
+}
+
+fn image_pixel(image: Image, x: u32, y: u32) -> (u8, u8, u8, u8) {
+    let i = ((y * image.width + x) * 4) as usize;
+    (
+        image.data[i],
+        image.data[i + 1],
+        image.data[i + 2],
+        image.data[i + 3],
+    )
+}
+
+/// Source-over one image pixel after clipping to `rect` and the target.
+fn put_in_rect<T: Target + ?Sized>(t: &mut T, rect: Rect, x: i64, y: i64, p: (u8, u8, u8, u8)) {
+    if x < rect.x as i64
+        || y < rect.y as i64
+        || x >= rect.x as i64 + rect.w as i64
+        || y >= rect.y as i64 + rect.h as i64
+        || x < 0
+        || y < 0
+        || x > u32::MAX as i64
+        || y > u32::MAX as i64
+    {
+        return;
+    }
+    put_rgba(t, x as u32, y as u32, p.0, p.1, p.2, p.3);
+}
+
+fn paint_tile<T: Target + ?Sized>(t: &mut T, rect: Rect, image: Image) {
+    let mut dy = 0u32;
+    while dy < rect.h {
+        let sy = dy % image.height;
+        let mut dx = 0u32;
+        while dx < rect.w {
+            let sx = dx % image.width;
+            let p = image_pixel(image, sx, sy);
+            put_in_rect(
+                t,
+                rect,
+                rect.x as i64 + dx as i64,
+                rect.y as i64 + dy as i64,
+                p,
+            );
+            dx += 1;
+        }
+        dy += 1;
+    }
+}
+
+fn paint_center<T: Target + ?Sized>(t: &mut T, rect: Rect, image: Image) {
+    let ox = rect.x as i64 + (rect.w as i64 - image.width as i64) / 2;
+    let oy = rect.y as i64 + (rect.h as i64 - image.height as i64) / 2;
+    let mut iy = 0u32;
+    while iy < image.height {
+        let mut ix = 0u32;
+        while ix < image.width {
+            let p = image_pixel(image, ix, iy);
+            put_in_rect(t, rect, ox + ix as i64, oy + iy as i64, p);
+            ix += 1;
+        }
+        iy += 1;
+    }
+}
+
+fn paint_stretch<T: Target + ?Sized>(t: &mut T, rect: Rect, image: Image) {
+    let mut dy = 0u32;
+    while dy < rect.h {
+        // i64 before the multiply: `dst * img` stays exact for large rects.
+        let sy = (dy as i64 * image.height as i64 / rect.h as i64) as u32;
+        let sy = sy.min(image.height - 1);
+        let mut dx = 0u32;
+        while dx < rect.w {
+            let sx = (dx as i64 * image.width as i64 / rect.w as i64) as u32;
+            let sx = sx.min(image.width - 1);
+            let p = image_pixel(image, sx, sy);
+            put_in_rect(
+                t,
+                rect,
+                rect.x as i64 + dx as i64,
+                rect.y as i64 + dy as i64,
+                p,
+            );
+            dx += 1;
+        }
+        dy += 1;
+    }
+}
+
+/// Uniform integer scale covering both axes, then centre-cropped (matches
+/// SerenityOS' integer `Fill`; non-integer downscales are approximated).
+fn paint_fill<T: Target + ?Sized>(t: &mut T, rect: Rect, image: Image) {
+    let scale = (rect.w / image.width).max(rect.h / image.height).max(1);
+    let dw = image.width * scale;
+    let dh = image.height * scale;
+    let ox = rect.x as i64 + (rect.w as i64 - dw as i64) / 2;
+    let oy = rect.y as i64 + (rect.h as i64 - dh as i64) / 2;
+    let mut py = 0u32;
+    while py < dh {
+        let sy = py / scale;
+        let mut px = 0u32;
+        while px < dw {
+            let sx = px / scale;
+            let p = image_pixel(image, sx, sy);
+            put_in_rect(t, rect, ox + px as i64, oy + py as i64, p);
+            px += 1;
+        }
+        py += 1;
+    }
+}
+
 /// Full classic frame: the 4px bevel, the gradient title bar, title text
 /// (shadow + main), the button separator line and the horizontal stripes.
 pub fn paint_window_frame<T: Target>(
@@ -1745,6 +1914,131 @@ mod tests {
             for x in 0..20 {
                 assert_eq!(t.get(x, y), 0x505050);
             }
+        }
+    }
+
+    const WALL: Image = Image {
+        width: 8,
+        height: 4,
+        data: include_bytes!("../assets/serenity/wallpaper/tile.rgba"),
+    };
+
+    fn filled(w: u32, h: u32, color: u32) -> TestTarget {
+        let mut t = TestTarget::new(w, h);
+        for p in &mut t.pixels {
+            *p = color;
+        }
+        t
+    }
+
+    #[test]
+    fn wallpaper_tile_repeats_and_clips_at_seam() {
+        let mut t = TestTarget::new(32, 16);
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 32,
+            h: 16,
+        };
+        paint_wallpaper(&mut t, rect, WALL, WallpaperMode::Tile);
+        // Row 0 of the 8x4 tile: 0f 54 54 2f 2f 54 54 0f.
+        assert_eq!(t.get(0, 0), 0x000f_0f0f);
+        assert_eq!(t.get(1, 0), 0x0054_5454);
+        assert_eq!(t.get(3, 0), 0x002f_2f2f);
+        // Seam at x=8 repeats the tile's left edge.
+        assert_eq!(t.get(8, 0), t.get(0, 0));
+        // Seam at y=4 repeats row 0 (the tile is 4 rows high).
+        assert_eq!(t.get(0, 4), t.get(0, 0));
+        assert_eq!(t.get(2, 4), t.get(2, 0));
+    }
+
+    #[test]
+    fn wallpaper_center_leaves_border_untouched() {
+        let mut t = TestTarget::new(32, 16);
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 32,
+            h: 16,
+        };
+        paint_wallpaper(&mut t, rect, WALL, WallpaperMode::Center);
+        // 8x4 image centred in 32x16 -> origin (12, 6).
+        assert_eq!(t.get(0, 0), 0);
+        assert_eq!(t.get(31, 15), 0);
+        assert_eq!(t.get(11, 6), 0);
+        assert_eq!(t.get(12, 6), 0x000f_0f0f);
+        assert_eq!(t.get(19, 9), WALL_PIXEL_7_3);
+    }
+
+    const WALL_PIXEL_7_3: u32 = 0x000f_0f0f;
+
+    #[test]
+    fn wallpaper_stretch_covers_rect_and_maps_corners() {
+        let mut t = filled(16, 8, 0xdead_beef);
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 16,
+            h: 8,
+        };
+        paint_wallpaper(&mut t, rect, WALL, WallpaperMode::Stretch);
+        for y in 0..8 {
+            for x in 0..16 {
+                assert_ne!(t.get(x, y), 0xdead_beef, "({x},{y}) untouched");
+            }
+        }
+        // All four image corners are 0x0f0f0f in tile.rgba.
+        assert_eq!(t.get(0, 0), WALL_PIXEL_7_3);
+        assert_eq!(t.get(15, 0), WALL_PIXEL_7_3);
+        assert_eq!(t.get(0, 7), WALL_PIXEL_7_3);
+        assert_eq!(t.get(15, 7), WALL_PIXEL_7_3);
+    }
+
+    #[test]
+    fn wallpaper_fill_covers_wide_rect_and_centres() {
+        let mut t = filled(32, 8, 0xdead_beef);
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 32,
+            h: 8,
+        };
+        paint_wallpaper(&mut t, rect, WALL, WallpaperMode::Fill);
+        for y in 0..8 {
+            for x in 0..32 {
+                assert_ne!(t.get(x, y), 0xdead_beef, "({x},{y}) untouched");
+            }
+        }
+        // Rect centre maps to image centre (4, 2) = 0x545454.
+        assert_eq!(t.get(16, 4), 0x0054_5454);
+    }
+
+    #[test]
+    fn wallpaper_short_buffer_draws_nothing() {
+        let short = Image {
+            width: 8,
+            height: 4,
+            data: &[0u8; 16],
+        };
+        for mode in [
+            WallpaperMode::Tile,
+            WallpaperMode::Center,
+            WallpaperMode::Stretch,
+            WallpaperMode::Fill,
+        ] {
+            let mut t = filled(32, 16, 0xdead_beef);
+            paint_wallpaper(
+                &mut t,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 32,
+                    h: 16,
+                },
+                short,
+                mode,
+            );
+            assert!(t.pixels.iter().all(|&p| p == 0xdead_beef), "{mode:?}");
         }
     }
 }

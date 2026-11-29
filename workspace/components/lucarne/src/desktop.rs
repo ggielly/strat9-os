@@ -79,6 +79,10 @@ enum ThemeKind {
 
 const THEME: ThemeKind = ThemeKind::Serenity;
 
+/// Desktop wallpaper mode (SerenityOS `WallpaperMode`). Build-time switch,
+/// like `THEME`.
+const WALLPAPER_MODE: serenity::WallpaperMode = serenity::WallpaperMode::Tile;
+
 /// Frame metrics of the selected theme.
 fn metrics() -> Metrics {
     match THEME {
@@ -384,6 +388,7 @@ fn kind_for_icon(name: &'static str) -> WinKind {
 
 impl Desktop {
     pub fn new(screen_w: u32, screen_h: u32) -> Self {
+        crate::logf(format_args!("[lucarne] wallpaper tile 8x4\n"));
         Self {
             wins: Vec::new(),
             focus: None,
@@ -984,9 +989,14 @@ pub fn paint_frame(
         h: canvas.height(),
     };
     match THEME {
-        ThemeKind::Serenity => Serenity.paint_desktop(canvas, screen),
+        ThemeKind::Serenity => Serenity.paint_desktop(
+            canvas,
+            screen,
+            Some((serenity::SERENITY_TILE_WALLPAPER, WALLPAPER_MODE)),
+        ),
         ThemeKind::Cde => {
-            Cde.paint_desktop(canvas, screen);
+            // CDE ignores the wallpaper argument; its backdrop is the look.
+            Cde.paint_desktop(canvas, screen, None);
             cde::draw_desktop_icons(canvas);
         }
     }
