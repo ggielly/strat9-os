@@ -4,61 +4,61 @@
 
 ## Project stats
 
-- **Total commits:** `864`
+- **Total commits:** `1199`
 - **Latest tag:** `0.1.0`
 - **Repository:** [git.strat9-os.org](https://git.strat9-os.org/strat9-os/strat9-os)
 
 ## Recent commits (auto-generated)
 
-- 2026-11-01 [`e76cef8`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/e76cef80c23f2ed931496facbcb72480af2b7263) Fix GDT selector initialization fallback, update storage and USB component priorities, and add temporary debug flags for SMP and storage drivers
-- 2026-11-01 [`89df43a`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/89df43ac23e511a67c53214329612ad13196acb9) Add MediaTek firmware parsing and WMT command handling
-- 2026-10-31 [`b6fb38e`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/b6fb38e6c5985d9911a0be0cf865ad87c8f35cf1) Add Realtek RTL8761BU firmware handling module
-- 2026-10-31 [`a91d38c`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/a91d38c906ca4bd47b940b5fa1379feaf991a612) Hoock windows BT errors
-- 2026-10-31 [`01de2cb`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/01de2cb4937e00d5ea6d502f592ef12901cdb72f) Add Bluetooth HCI support and logging mechanism
-- 2026-10-31 [`b981984`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/b9819844f91e6d675c9c82ccccee51d0e53f33c6) docs: update published documentation
-- 2026-10-31 [`39a5290`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/39a5290eee0f125c41865eceba4e57c81935901e) Enhance TCP listener management and logging
-- 2026-10-31 [`a08f12a`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/a08f12ae3e800e623bbe208051a771a0f672e657) tools: improve GPL header script for Rust files and update website links kernel: enhance idle task handling with explicit yield to prevent deadlocks syscall: refine network receive logic to handle multiple queues effectively
-- 2026-10-31 [`f2b7eb0`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/f2b7eb032c624c5bcfe699d0729bc27d05939e72) Refactor TUI and syscall handling
-- 2026-10-31 [`e851b19`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/e851b19db6053103e9f99078d5f8ecb121896019) shell: launch ping from /initfs/ping
-- 2026-10-30 [`5383d49`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/5383d49c83be2e99553d0c449baf1a319c940ed3) kernel: enhance IDT and PAT handling, improve shell parser and output functions
-- 2026-10-30 [`84ef5e4`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/84ef5e4f0bdd85ccde024f1c7e65ca201959a38e) docs: update published documentation
-- 2026-10-30 [`627a5b7`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/627a5b757a4aa70e3c0c723d810347c3fd26e148) abi/net: allow documented unsafe ring primitives under the workspace lint
-- 2026-10-30 [`7a38863`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/7a388638e288183d877111ff31544d040a90c21d) Fix some stuff.
-- 2026-10-30 [`f41d977`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/f41d977c5d3e8374400f94435f181d6a2dc8117d) Fix build after Code-refactor integration
-- 2026-10-29 [`a7baa3a`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/a7baa3ae3ae1a615b87a26350c5d8b7985611315) Refactor silo memory management and enhance syscall functionality
-- 2026-10-29 [`97cb28a`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/97cb28adf1aa53af61b1133db3181e1d2c9f9a9c) Implement framebuffer write-combining support and FPU state preservation
-- 2026-10-29 [`dca6331`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/dca633126d1f9e8dce9e12e124f01326bbb2a732) feat(vfs): add NVMe block device support under /dev/nvme0n1
-- 2026-10-29 [`7a14f0f`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/7a14f0f16763aa5a174a01f7ff0bf2f719b5a689) feat(storage): implement flush method for block devices to ensure data durability. Users's fsync() reachs now the hardware.
-- 2026-10-28 [`7cbfc75`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/7cbfc7536bd68965d37945dd33f146be27e8b152) feat(storage): migrate AHCI, NVMe and virtio-blk DMA to device addresses
-- 2026-10-28 [`ae81774`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/ae8177432968290f32c28c6a3f8ec7b215bafa07) feat(nic): migrate DMA programming to IOMMU device addresses
-- 2026-10-28 [`62e40ef`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/62e40efb60b484b5e5bafb04f0d531a7ec68b6bc) feat(iommu): finish P1/P2 with QI, IR/MSI, IVMD, bounce buffers and strate-iommu boot wiring
-- 2026-10-28 [`8a0b5ff`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/8a0b5ff7c6c4688407524b7b7412df171c0e8169) Add -device intel-iommu inside qemu
-- 2026-10-28 [`e9e41d3`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/e9e41d3b48d1227faa8dce63a3de792b46a7c70f) fix(iommu): make the boot banner unconditional and add a shell iommu command
-- 2026-10-28 [`5ccb269`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/5ccb26910068ceb1ab43ec656ec463a7976b7c70) feat(iommu): P1 policy/robustness and P2 shadow tables, superpages and batch DMA
-- 2026-10-28 [`db8ae4d`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/db8ae4db6bd95a93910e6de14d3ecb517ee2c870) feat(iommu): P0 domain/IOVA management, DMAR parser and DMA isolation ABI
-- 2026-10-28 [`e5ddd2b`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/e5ddd2b6a9329ca7bcfc12a6275ee3611e3113f0) fix(boot): defer the NIC hotplug watchdog until the scheduler is running
-- 2026-10-28 [`764d072`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/764d072f0faaedf36f3289d85fe6ef2aaaf927b5) fix(boot): start NIC hotplug after timers and quiet periodic PCI rescans
-- 2026-10-28 [`7278974`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/7278974e7729db867d71a9872bcd35765437e086) fix(ping): restore alloc_error_handler feature gate and Layout import
-- 2026-10-28 [`a126639`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/a12663900c104051df15fb02c91600b10be26a1b) refactor: remove unused alloc_error_handler feature from ping utility
-- 2026-10-28 [`2f07be9`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/2f07be9bd8cb0f93b67600492aa446ced8311763) test(abi): align ipc_payload_wire with the real 24-byte OpenReply
-- 2026-10-28 [`861ee54`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/861ee546838667511ad42236df8b1ca8522f9069) fix: unblock kernel build after 1 KiB IPC and net queue changes
-- 2026-10-28 [`9ef21eb`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/9ef21ebf385bd205cbee8de8f713c59d181527a9) Fix compilation
-- 2026-10-28 [`ab30389`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/ab30389193742a99a4368709945d6ab63c6986bb) docs: network data plane, bulk VFS rings and hotplug notes
-- 2026-10-28 [`e109204`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/e10920414ea12581538af9c161e8ad7723327b44) net: bulk VFS rings, multi-queue RSS, PCI hotplug polling and RX checksum offload
-- 2026-10-28 [`61d03a5`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/61d03a5f11a1d65bdcaa623aa2b5af2d23f6bc33) net: reset RX refill batch counter on controller reinit
-- 2026-10-28 [`1a93b50`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/1a93b50f27336a719f9c98a775b775466460ef02) net: hotplug event capability check and mount replacement cleanup
-- 2026-10-28 [`d82d29c`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/d82d29c1627a4bf09c268fcbb094a7b24b207ce7) net: post-audit fixes for token lifetime, queue ownership and supervisor restart
-- 2026-10-28 [`9d15fed`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/9d15fed44964c5c5a441dedf59fd1f76fa79eeee) net(P2-P4): offload negotiation, hotplug, IOMMU bookkeeping, vSwitch/QoS, bulk IPC
-- 2026-10-28 [`c4d4a13`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/c4d4a13ea4d9ba4c9d2a25d6a803fe589f492c32) net(P1): zero-copy shared queue between kernel and strate-net
-- 2026-10-28 [`215eab6`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/215eab6cf813b566c5c49cf8b16cc4e6608bf662) net(P0): capability-gated syscalls, bounded IRQ, shared queue foundation
-- 2026-10-27 [`a5abadb`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/a5abadbbecf5de2eb02e0bce2cbf0e64778259d7) Merge branch 'ELF-tuning-and-fix' into HEAD
-- 2026-10-27 [`f76ffc3`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/f76ffc3f7522d26eda94447d3a0e5eb5cb3916c0) Merge branch 'feature/console-display-strates' into HEAD
-- 2026-10-27 [`af6560c`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/af6560c462050268cf1230edc5861554f5076ac7) Merge boot ABI branch and repair duplicated additions
-- 2026-10-27 [`024c393`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/024c39314d4003ae56cab1c43d66aa62ec87e631) Merge remote-tracking branch 'origin/fix/boot-abi-consistency' into integration/merge-all
-- 2026-10-27 [`e0d0c42`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/e0d0c424a0e6055e7efa0b1091c99fabdb51b8f4) Merge remote-tracking branch 'origin/fix/ramfs-hardening' into integration/merge-all
-- 2026-10-27 [`ea7c302`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/ea7c302996f627819d6e6ace15cc161b5162dad6) Merge remote-tracking branch 'origin/Fix-and-enhance-networking' into integration/merge-all
-- 2026-10-27 [`c3c177c`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/c3c177c178380821b1d56a9e6892aff37a31f466) Merge remote-tracking branch 'origin/refactor/decompose-load-elf-task-inner' into integration/merge-all
-- 2026-10-27 [`c629b18`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/c629b18a90f71b64d1ac6b36ebbbda526678b96b) Merge remote-tracking branch 'origin/fix/boot-process' into integration/merge-all
-- 2026-10-27 [`6798cfe`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/6798cfe244873d50c236702ab7836935f9afc2d9) display: add bounded snapshot capture stream
+- 2026-11-29 [`2f46c16f`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/2f46c16f51ce540d6a1d8af3126eba3e16088bf2) fix(build): improve warning message format in validate_components_toml
+- 2026-11-29 [`b4d04321`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/b4d043216a6c51322ddae57ef4273b7a3df5bb17) refactor: simplify unsafe blocks in USB and xHCI drivers
+- 2026-11-29 [`6d09cd32`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/6d09cd3202679d26fb44d73a11ad6d13246bac94) feat: add live demo page with QEMU and noVNC integration
+- 2026-11-29 [`f07d998c`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/f07d998caf001085f285e5afe36cde9bc5becefc) fix(gui): full-screen desktop, panel clear and cursor damage
+- 2026-11-29 [`b404df0f`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/b404df0ffcc8b50a229529cf432c156a7951df38) Merge branch 'feat/visistas-and-lucarne-foundations' of ssh://git.strat9-os.org:2222/strat9-os/strat9-os into feat/visistas-and-lucarne-foundations
+- 2026-11-29 [`114f403c`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/114f403cf0372923f3c2a079ae4c6cb2295193ab) Add strate-llm: Implement CPU LLM inference with llama2.c checkpoints
+- 2026-11-29 [`157be1b8`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/157be1b81cdc630c03ac8661549d6b506e003b1d) feat(logs): colour vasistas and lucarne console output
+- 2026-11-29 [`379fff13`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/379fff13c8ea9113b38b3f6462fbce401d736a5e) feat(ansi-sgr): extract ANSI SGR parsing into a reusable crate
+- 2026-11-29 [`a68ff38d`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/a68ff38dc182d5988f8f11b9c3eb100dc6d55592) Add gen_event module for fan-out/fan-in synchronization primitives
+- 2026-11-29 [`817b9291`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/817b92916cb1c41a91b37135874c454b2b529247) Refactor vasistas-demo configuration and enhance logging in client connections
+- 2026-11-29 [`8a530e23`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/8a530e2373432fd9d3836606547bfbf39c7b56f6) Refactor Lucarne Renderer and Introduce Desktop Management
+- 2026-11-29 [`121c524e`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/121c524e424da2e1745864a8ef2264f25e00107c) fix(svm): correct section handling in VM run assembly code
+- 2026-11-29 [`3342507e`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/3342507eae807526b49595409847bd87e0c9e5f4) Merge branch 'feat/visistas-and-lucarne-foundations' of ssh://git.strat9-os.org:2222/strat9-os/strat9-os into feat/visistas-and-lucarne-foundations
+- 2026-11-29 [`c5f82b4e`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/c5f82b4e5bebb099da86ffab139c9027deb37ea0) Implement AMD-V support in s9vm backend
+- 2026-11-29 [`a5f16817`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/a5f1681741f19d9431c6f33642880ee411dacfca) Add Lucarne desktop theme implementation
+- 2026-11-29 [`739cba8b`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/739cba8bb634f014d61f0de5da533ae708f3c36e) Refactor code structure for improved readability and maintainability
+- 2026-11-29 [`a8943152`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/a8943152ae618b163bc6808f3ea140e3c05e093c) feat(s9vm): FPU switching for both backends, SVM TLB shootdown, DR and MSR policy
+- 2026-11-29 [`d9f1ee8d`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/d9f1ee8d13755d229972b4f9fe40d3f54ae10275) feat(svm): enhance AMD-V support with hypervisor detection and I/O exit decoding
+- 2026-11-29 [`2959bd1c`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/2959bd1c955e22124e0d0fb7386481c58c40362b) Merge branch 'feat/visistas-and-lucarne-foundations' of ssh://git.strat9-os.org:2222/strat9-os/strat9-os into feat/visistas-and-lucarne-foundations
+- 2026-11-29 [`de5c8a22`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/de5c8a22b79701638b26cb105eca66f6b4846ddc) feat(svm): update I/O and MSR permission map allocation types; add tests for AMD nested page table and VMCB state
+- 2026-11-29 [`5543fcd6`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/5543fcd65977bb915b56b039f09635111f57ca1f) feat(svm): add svm_state and svm_vcpu modules for improved VMCB handling
+- 2026-11-29 [`3217d57c`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/3217d57c6e64ce57aab2c05c20cf68b8e3a8c36c) Add AMD-V support with SVM capabilities and VMCB layout
+- 2026-11-29 [`04aa2d6b`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/04aa2d6bd30fd6c2751dce2bc40aa3b801e1ec1f) test(sync): harden rwlock host tests (formatting, bounded reader loop)
+- 2026-11-29 [`3459426a`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/3459426a833b2c013fc386675c26292804304376) feat(sync): replace Mutex with SpinLock for improved performance in various modules
+- 2026-11-29 [`184dbe18`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/184dbe18284bd8a09ff935ae6a09aaea34990225) feat(cpuid): refactor CPU feature detection using raw_cpuid for improved accuracy and performance
+- 2026-11-29 [`a3ec0b1e`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/a3ec0b1e157c1f1440c03bda81ac49ee910d7c4f) Refactor SMP and scheduler components for improved stability and performance
+- 2026-11-20 [`a41419e3`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/a41419e35650f1755930fb1ed2f5a2b51acfc276) feat: enhance semaphore syscalls and add IPC tracing
+- 2026-11-20 [`be7b9557`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/be7b9557435820b24b81d62d081dda0f3015db5f) Implement timeout functionality for IPC channels, ports, and semaphores
+- 2026-11-20 [`6a3a5838`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/6a3a5838d79bf392ad98b735d06eab9df520b98c) feat(terminal): implement in-place initialization for TerminalCore to optimize stack usage
+- 2026-11-19 [`9e38dc1f`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/9e38dc1f0f1429f285f986f631319d22ce593b3b) Implement terminal core with ANSI support, scrollback buffer, and stress test client
+- 2026-11-18 [`3755e9b5`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/3755e9b57e7528609e08c268de88bcb5e146d5cd) Refactor CPU feature detection, improve boot beeps, and enhance namespace management
+- 2026-11-18 [`997246f3`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/997246f321dcf9add1044c3cbf55d6fd22e5e642) Add layout and memory info formatting for kernel integration
+- 2026-11-18 [`e24b0345`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/e24b03454beb54449c8213f03da7421bdcbe5234) feat(debug): Add E9 tracing for debugging and heap poisoning
+- 2026-11-17 [`637fe011`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/637fe011da690b1b7461681c88b23d5dc8aef459) refactor: rename display to vasistas across the codebase
+- 2026-11-17 [`1ee6b3e4`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/1ee6b3e4f76905e996c0b390759e9622ac279f81) Implement display scheme and framebuffer ownership management
+- 2026-11-17 [`7038a5a5`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/7038a5a5ae82703921a89e4e677b3194799f7948) feat: reorganiser les chemins de dépendance et améliorer les tests de modules
+- 2026-11-17 [`84b5e2e1`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/84b5e2e1aa702cf7fd3a8d1a1a7f591f8e1d49e7) Add framebuffer surface library with pixel operations and owned surfaces
+- 2026-11-17 [`45cd0f18`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/45cd0f187a11ecd018d072994d590c611bc4e2c6) Refactor display core and server initialization to use in-place construction
+- 2026-11-17 [`88835c97`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/88835c97d02eaeba2209faae3b4f91fae8c66d1e) Implement utimens syscall for setting file access and modification times
+- 2026-11-17 [`872da724`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/872da724d6234bc4384914c23549528876b80906) feat: add support for STAT, RENAME, LINK, and CHMOD operations in VFS
+- 2026-11-17 [`5048d970`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/5048d970f1d3f7ad8f74bf4af4a7400422137d62) feat: add PS/2 keyboard and mouse input normalization
+- 2026-11-16 [`35bf451f`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/35bf451f21a992172f96510a81b674a0391082e5) feat(gui): add GUI audit commands and integrate into shell
+- 2026-11-15 [`84e9b824`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/84e9b8245037fa3a2113aaca9988adfb4c139541) Merge remote-tracking branch 'origin/main' into feat/s9vm-p0
+- 2026-11-15 [`5f885b88`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/5f885b88b5e7daff829736249c1c7a1f171e84e8) feat(abi): update ABI version to 0.4 and add SYS_SILO_GRANT_RESET syscall for grant management
+- 2026-11-15 [`eeee011c`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/eeee011c60f5825c391e2fcfc6ff96ffb83b0c00) feat: implement SYS_SILO_GRANT syscall for per-subsystem access control
+- 2026-11-14 [`055ce604`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/055ce6045460236a61d016e0edf85d91546efd65) cargo fmt
+- 2026-11-14 [`2af22919`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/2af229197d24322973c760c9817a4fc617d56bda) Merge branch 'feat/s9vm-p0' of ssh://git.strat9-os.org:2222/strat9-os/strat9-os into feat/s9vm-p0
+- 2026-11-14 [`44659ec6`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/44659ec67150e08452132a0351e790ab873d2d3d) feat(abi): update ABI version to 0.2 and add new syscalls for command line handling and reboot functionality
+- 2026-11-14 [`69fd27e1`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/69fd27e103a2d4f2c366cfcf8ff93af97d82aa85) fix(s9vm): recognise a guest scroll when reprinting the DOS screen
+- 2026-11-14 [`db919826`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/db9198260e98f59a18c57d762c7ba1faf5e57b55) Add strat9 keymap for keyboard input handling
 
 <!-- AUTO-CHANGELOG:END -->
