@@ -41,6 +41,7 @@
 //! virtual machine is.
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{
     memory::frame::{FrameAllocOptions, FramePurpose, PhysFrame},
@@ -66,6 +67,8 @@ pub enum SvmVcpuError {
     InterruptNotDeliverable,
     /// `xsetbv` with an invalid value: the caller must inject `#GP(0)`.
     InvalidXcr0,
+    /// The ASID is 0 (reserved for the host) or beyond what the CPU supports.
+    InvalidAsid,
 }
 
 /// Information about a guest exit, copied out of the VMCB.
@@ -170,6 +173,16 @@ unsafe fn fpu_restore(area: *mut u8, xsave: bool) {
     }
 }
 
+/// Maximum number of tracked CPUs (aligned with `percpu::MAX_CPUS`).
+const MAX_CPUS: usize = crate::arch::x86_64::percpu::MAX_CPUS;
+
+/// Physical address of the VMCB each CPU entered last (0 = none).
+///
+/// A guest TLB is tagged by ASID only. Two vCPUs that share an ASID but have
+/// different guest address spaces would see each other's stale translations if
+/// they ran back to back on one CPU, so a change of VMCB on a CPU flushes.
+static LAST_VMCB: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
 /// Order-2 buddy allocation (16 KiB) for the I/O permission map.
 const IOPM_ORDER: u8 = 2;
 /// Order-1 buddy allocation (8 KiB) for the MSR permission map.
@@ -229,13 +242,16 @@ pub struct SvmVcpu {
 impl SvmVcpu {
     /// Creates a vCPU backed by the nested page table rooted at `ncr3`.
     ///
-    /// `asid` identifies the guest's TLB tag: it must be non-zero (0 is the
-    /// host's), below the CPU's ASID count, and unique among the vCPUs of
-    /// *different* virtual machines that may run on the same CPU. vCPUs of one
-    /// machine share an ASID and the NPT.
+    /// `asid` is the guest's TLB tag: non-zero (0 is the host's) and below the
+    /// CPU's ASID count, otherwise [`SvmVcpuError::InvalidAsid`]. It must be
+    /// unique among the virtual machines that may run on the same CPU. vCPUs
+    /// of one machine may share it together with the NPT: the entry path
+    /// flushes whenever a different VMCB was the last one run on the CPU.
     pub fn new(ncr3: u64, asid: u32) -> Result<Self, SvmVcpuError> {
         let caps = svm::detect();
-        debug_assert!(asid != 0 && asid < caps.asid_count.max(2));
+        if asid == 0 || asid >= caps.asid_count {
+            return Err(SvmVcpuError::InvalidAsid);
+        }
 
         let uses_xsave = crate::arch::x86_64::cpuid::host_uses_xsave();
         let area_bytes = if uses_xsave {
@@ -375,9 +391,14 @@ impl SvmVcpu {
         let cpu = crate::arch::x86_64::percpu::current_cpu_index();
         let host_vmcb = svm::host_vmcb_phys(cpu).ok_or(SvmVcpuError::NotActivated)?;
 
-        // Another CPU (or no CPU yet) may hold stale translations for this
-        // ASID: flush on migration and on the first entry.
-        let flush = if self.last_cpu == Some(cpu) {
+        // Stale translations may exist when this vCPU has not been the last
+        // one to run here: first entry, migration, or another VMCB (possibly
+        // with the same ASID) ran in between. `request_tlb_flush` clears
+        // `last_cpu` to force the same path.
+        let vmcb_pa = self.vmcb_phys();
+        let flush = if self.last_cpu == Some(cpu)
+            && LAST_VMCB[cpu].load(Ordering::Relaxed) == vmcb_pa
+        {
             tlb::DO_NOTHING
         } else if self.flush_by_asid {
             tlb::FLUSH_ASID
@@ -385,7 +406,7 @@ impl SvmVcpu {
             tlb::FLUSH_ALL
         };
         self.last_cpu = Some(cpu);
-        let vmcb_pa = self.vmcb_phys();
+        LAST_VMCB[cpu].store(vmcb_pa, Ordering::Relaxed);
         {
             let vmcb = self.vmcb_mut();
             vmcb.write8(ctl::TLB_CONTROL, flush);
@@ -429,6 +450,10 @@ impl SvmVcpu {
     }
 
     fn read_exit(&mut self) -> SvmExit {
+        // The event queued for this entry was either delivered or is reported
+        // back below through EXIT_INT_INFO: never leave it armed, or the same
+        // interrupt would be injected again on every following entry.
+        self.vmcb_mut().write32(ctl::EVENT_INJ, 0);
         let vmcb = self.vmcb();
         let code = vmcb.exit_code();
         let exit = SvmExit {
@@ -606,6 +631,15 @@ impl SvmVcpu {
             }
             _ => false,
         }
+    }
+
+    /// Forces a TLB flush of the guest ASID at the next entry on this vCPU.
+    ///
+    /// Call it after changing or removing a mapping of the NPT. Only the CPU
+    /// that runs this vCPU next is covered: a machine whose other vCPUs run on
+    /// other CPUs needs each of them to be asked too (no IPI shootdown here).
+    pub fn request_tlb_flush(&mut self) {
+        self.last_cpu = None;
     }
 
     /// True if an event is already queued for the next entry.

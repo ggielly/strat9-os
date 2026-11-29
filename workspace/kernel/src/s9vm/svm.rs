@@ -37,20 +37,21 @@
 //!
 //! # Status
 //!
-//! Foundation only: nothing here is wired into the VM life cycle yet, and
-//! [`init_probe`] only detects and logs. Activation is never done implicitly,
-//! because setting `EFER.SVME` changes CPU behavior and must be an explicit
-//! decision of the caller. Remaining work to run a guest:
+//! Hardware layer of the AMD backend. [`init_probe`] only detects and logs:
+//! activation is never done implicitly, because setting `EFER.SVME` changes CPU
+//! behavior and must be an explicit decision of the caller. The vCPU that
+//! drives [`vmrun`] (VMCB setup, FPU/XCR0 switching, injection) is
+//! [`super::svm_vcpu`], and the nested page tables are
+//! [`super::mmu::SecondLevel::new_npt`].
 //!
-//! * nested page tables (NPT use the regular x86 PTE format, with `U=1`
-//!   mandatory, unlike the EPT encoding of [`super::mmu`]);
-//! * a `Vcpu` backend building the VMCB (`configure`) and driving [`vmrun`];
-//! * host/guest FPU and XCR0 switching around [`vmrun`].
+//! Not yet done: wiring into the VM life cycle of [`super::vm`] (backend
+//! selection, device model, exit dispatch) and execution on real hardware.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::svm_caps::{self, SvmCaps, SvmCapsError};
 use super::InitError;
+use crate::memory::frame::{FrameAllocOptions, FramePurpose, PhysFrame};
 
 /// Maximum number of tracked CPUs (aligned with `percpu::MAX_CPUS`).
 const MAX_CPUS: usize = crate::arch::x86_64::percpu::MAX_CPUS;
@@ -90,8 +91,6 @@ pub fn detect() -> SvmCaps {
 ///
 /// Called by [`super::init`] when VT-x is absent.
 pub fn init_probe() {
-    // Only AMD CPUs implement SVM; skip the probe elsewhere (Hygon uses it too
-    // but reports the AMD feature bits, so the capability check covers it).
     let caps = detect();
     if !caps.supported {
         log::info!("[s9vm] AMD-V absent");
@@ -100,7 +99,7 @@ pub fn init_probe() {
     log::info!("[s9vm] capabilities: {}", caps.summary());
     match caps.validate() {
         Ok(()) => log::info!(
-            "[s9vm] AMD-V usable (not activated: no SVM backend wired to the VM layer yet)"
+            "[s9vm] AMD-V usable (not activated: call svm::activate_current_cpu() explicitly)"
         ),
         Err(SvmCapsError::DisabledByFirmware) => {
             log::info!("[s9vm] AMD-V disabled by firmware (VM_CR.SVMDIS)")
@@ -109,26 +108,30 @@ pub fn init_probe() {
     }
 }
 
-/// Allocates one zeroed 4 KiB frame and returns its physical address.
-fn alloc_zeroed_frame() -> Result<u64, InitError> {
+/// Allocates one zeroed 4 KiB frame.
+fn alloc_zeroed_frame() -> Result<PhysFrame, InitError> {
     let frame = crate::sync::with_irqs_disabled(|token| {
-        crate::memory::frame::FrameAllocOptions::new()
-            .purpose(crate::memory::frame::FramePurpose::PageTable)
+        FrameAllocOptions::new()
+            .purpose(FramePurpose::KernelData)
             .allocate(token)
     })
     .map_err(|_| InitError::OutOfMemory)?;
-    let phys = frame.start_address.as_u64();
-    let virt = crate::memory::phys_to_virt(phys) as *mut u8;
+    let virt = crate::memory::phys_to_virt(frame.start_address.as_u64()) as *mut u8;
     // SAFETY: the frame is exclusively reserved and covered by the HHDM.
     unsafe { core::ptr::write_bytes(virt, 0, 4096) };
-    Ok(phys)
+    Ok(frame)
+}
+
+fn free_frame(frame: PhysFrame) {
+    crate::sync::with_irqs_disabled(|token| crate::memory::free_frame(token, frame));
 }
 
 /// Enables SVM on the current CPU.
 ///
 /// Idempotent. Allocates two frames (host state-save area and host extra-state
-/// page) that stay reserved for the lifetime of the CPU. Local interrupts
-/// should be disabled by the caller.
+/// page) that stay reserved for the lifetime of the CPU; they are released
+/// again if the activation fails. The caller must keep local interrupts
+/// disabled so the CPU cannot change under it.
 pub fn activate_current_cpu() -> Result<(), InitError> {
     let cpu = crate::arch::x86_64::percpu::current_cpu_index();
     if cpu >= MAX_CPUS {
@@ -147,17 +150,26 @@ pub fn activate_current_cpu() -> Result<(), InitError> {
         }
     })?;
 
-    let hsave = alloc_zeroed_frame()?;
-    let host_vmcb = alloc_zeroed_frame()?;
+    let hsave_frame = alloc_zeroed_frame()?;
+    let host_vmcb_frame = match alloc_zeroed_frame() {
+        Ok(frame) => frame,
+        Err(error) => {
+            free_frame(hsave_frame);
+            return Err(error);
+        }
+    };
+    let hsave = hsave_frame.start_address.as_u64();
+    let host_vmcb = host_vmcb_frame.start_address.as_u64();
 
-    crate::arch::x86_64::wrmsr(svm_caps::MSR_VM_HSAVE_PA, hsave);
     let efer = crate::arch::x86_64::rdmsr(svm_caps::MSR_EFER);
     crate::arch::x86_64::wrmsr(svm_caps::MSR_EFER, efer | svm_caps::EFER_SVME);
-
     // Read back: the write is silently ignored when SVM is locked out.
     if crate::arch::x86_64::rdmsr(svm_caps::MSR_EFER) & svm_caps::EFER_SVME == 0 {
+        free_frame(hsave_frame);
+        free_frame(host_vmcb_frame);
         return Err(InitError::ActivationFailed);
     }
+    crate::arch::x86_64::wrmsr(svm_caps::MSR_VM_HSAVE_PA, hsave);
 
     HSAVE[cpu].store(hsave, Ordering::Release);
     HOST_VMCB[cpu].store(host_vmcb, Ordering::Release);

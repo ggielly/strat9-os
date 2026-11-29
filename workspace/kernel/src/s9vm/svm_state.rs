@@ -214,7 +214,9 @@ pub fn fill_all_intercepted(map: &mut [u8]) {
 
 /// Size of the MSR permission map.
 pub const MSRPM_BYTES: usize = 8192;
-/// Size of the I/O permission map (12 KiB plus the spill byte of port 0xFFFF).
+/// Size of the I/O permission map as allocated: the hardware reads 12 KiB plus
+/// the byte after it for a 2-byte access at port `0xFFFF`, so a whole extra
+/// page is reserved.
 pub const IOPM_BYTES: usize = 3 * 4096 + 4096;
 
 /// Position of the (read, write) bit pair of an MSR in the MSR permission map,
@@ -274,6 +276,7 @@ pub fn set_interrupt_window(vmcb: &mut Vmcb, enable: bool) {
     let mut v = vmcb.read32(ctl::V_INTR);
     let mut i3 = vmcb.read32(ctl::INTERCEPT3);
     if enable {
+        // Highest priority (0xF) so the pending dummy interrupt always wins.
         v = (v & !(0xF << v_intr::PRIO_SHIFT))
             | v_intr::IRQ
             | v_intr::IGN_TPR
