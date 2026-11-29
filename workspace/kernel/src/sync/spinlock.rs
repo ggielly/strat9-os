@@ -263,6 +263,7 @@ pub fn debug_set_trace_lock_addr(addr: usize) -> Option<usize> {
 }
 
 /// Clear a specific trace slot by index.
+#[allow(dead_code)] // Retained lock-trace maintenance helper.
 pub fn debug_clear_trace_slot(index: usize) {
     if index < DEBUG_TRACE_WATCH_SLOTS {
         DEBUG_TRACE_WATCH_ADDRS[index].store(usize::MAX, Ordering::Relaxed);

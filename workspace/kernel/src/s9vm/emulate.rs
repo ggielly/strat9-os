@@ -57,7 +57,7 @@ use super::{
     fwcfg::{self, FwCfg},
     hpet::{self, Hpet},
     ioapic::{IoApic, PIN_COUNT},
-    keyboard::{self, KeyboardController},
+    keyboard::KeyboardController,
     msr::MsrModel,
     pci::{self, PciHostBridge},
     pic::Pic,
@@ -1044,7 +1044,7 @@ fn handle_string_port(
     while remaining != 0 {
         let address = base.wrapping_add(index);
         if is_in {
-            let mut value = 0u64;
+            let value;
             if port == fwcfg::DATA_PORT {
                 if size != 1 {
                     return Ok(false);

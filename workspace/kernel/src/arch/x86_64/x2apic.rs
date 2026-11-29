@@ -69,12 +69,15 @@ const IA32_X2APIC_TIMER_DIV: u32 = 0x83E;
 const DELIVERY_FIXED: u64 = 0b000 << 8;
 const DELIVERY_INIT: u64 = 0b101 << 8;
 const DELIVERY_STARTUP: u64 = 0b110 << 8;
+#[allow(dead_code)] // Retained x2APIC SIPI delivery-mode alias.
 const DELIVERY_SIPI: u64 = 0b110 << 8; // STARTUP and SIPI share mode 110
 
 const TRIGGER_EDGE: u64 = 0 << 15;
+#[allow(dead_code)] // Retained x2APIC level-trigger mode.
 const TRIGGER_LEVEL: u64 = 1 << 15;
 
 const LEVEL_ASSERT: u64 = 1 << 14;
+#[allow(dead_code)] // Retained x2APIC deassertion level.
 const LEVEL_DEASSERT: u64 = 0 << 14;
 
 const DEST_PHYSICAL: u64 = 0 << 11;

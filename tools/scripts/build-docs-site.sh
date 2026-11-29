@@ -192,6 +192,19 @@ cp -r "${ROOT_DIR}/docs-site/book/." "${SITE_DIR}/"
 cp -r "${RUSTDOC_DIR}/." "${SITE_DIR}/api/"
 touch "${SITE_DIR}/.nojekyll"
 
+# Re-inject the live demo payload so the full-site rsync in publish-doc.sh
+# (which uses --delete) does not drop it.
+if [[ -f "${ROOT_DIR}/build/demo/build.json" ]]; then
+  mkdir -p "${SITE_DIR}/demo"
+  cp "${ROOT_DIR}"/build/demo/*.json "${SITE_DIR}/demo/"
+  shopt -s nullglob
+  for image in "${ROOT_DIR}"/build/demo/*.iso "${ROOT_DIR}"/build/demo/*.img; do
+    cp "${image}" "${SITE_DIR}/demo/"
+  done
+  shopt -u nullglob
+  echo "==> Re-injected live demo assets into ${SITE_DIR}/demo/"
+fi
+
 echo "==> Generating API index page"
 python3 - "${SITE_DIR}/api" <<'PY'
 import html

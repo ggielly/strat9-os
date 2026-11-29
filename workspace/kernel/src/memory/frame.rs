@@ -797,21 +797,19 @@ pub fn init_metadata_array(total_ram: u64, boot_alloc: &mut BootAllocator) {
     let virt = crate::memory::phys_to_virt(phys);
     crate::e9_mark!(b'w');
     // DEBUG: phys/virt of the array (LSB-first nibbles after 'P').
-    unsafe {
-        let mut shift = 0i32;
-        crate::e9_mark!(b'P');
-        while shift < 64 {
-            let nib = ((phys >> shift) & 0xF) as u8;
-            let c = if nib < 10 {
-                b'0' + nib
-            } else {
-                b'a' + nib - 10
-            };
-            crate::e9_mark!(c);
-            shift += 4;
-        }
-        crate::e9_mark!(b'\n');
+    let mut shift = 0i32;
+    crate::e9_mark!(b'P');
+    while shift < 64 {
+        let nib = ((phys >> shift) & 0xF) as u8;
+        let c = if nib < 10 {
+            b'0' + nib
+        } else {
+            b'a' + nib - 10
+        };
+        crate::e9_mark!(c);
+        shift += 4;
     }
+    crate::e9_mark!(b'\n');
     // Zero the array so every slot starts as DEFAULT vtable / empty links.
     // Chunked + E9-progress: a silent hang here (bad backing region, wrong
     // mapping) would otherwise be invisible.
@@ -828,21 +826,19 @@ pub fn init_metadata_array(total_ram: u64, boot_alloc: &mut BootAllocator) {
     }
     crate::e9_mark!(b'v');
     // DEBUG: report where the array landed (raw E9, R=addr marker).
-    unsafe {
-        let mut shift = 0i32;
-        crate::e9_mark!(b'@');
-        while shift < 64 {
-            let nib = ((virt >> shift) & 0xF) as u8;
-            let c = if nib < 10 {
-                b'0' + nib
-            } else {
-                b'a' + nib - 10
-            };
-            crate::e9_mark!(c);
-            shift += 4;
-        }
-        crate::e9_mark!(b'\n');
+    let mut shift = 0i32;
+    crate::e9_mark!(b'@');
+    while shift < 64 {
+        let nib = ((virt >> shift) & 0xF) as u8;
+        let c = if nib < 10 {
+            b'0' + nib
+        } else {
+            b'a' + nib - 10
+        };
+        crate::e9_mark!(c);
+        shift += 4;
     }
+    crate::e9_mark!(b'\n');
     METADATA_BASE_VIRT.store(virt, Ordering::Release);
     METADATA_FRAME_COUNT.store(frame_count, Ordering::Release);
     METADATA_INIT_BASE.store(virt, Ordering::Release);

@@ -77,6 +77,7 @@ unsafe fn ecam_read32(ecam_base: usize, bus: u8, device: u8, function: u8, offse
 
 /// Write a 32-bit register to an ECAM-mapped PCI config space.
 #[inline]
+#[allow(dead_code)] // Retained ECAM register accessor.
 unsafe fn ecam_write32(ecam_base: usize, bus: u8, device: u8, function: u8, offset: u16, val: u32) {
     let addr = ecam_base
         + ((bus as usize) << 20)
@@ -88,6 +89,7 @@ unsafe fn ecam_write32(ecam_base: usize, bus: u8, device: u8, function: u8, offs
 
 /// Read a single byte from ECAM config space.
 #[inline]
+#[allow(dead_code)] // Retained ECAM byte accessor.
 unsafe fn ecam_read8(ecam_base: usize, bus: u8, device: u8, function: u8, offset: u16) -> u8 {
     let dword = ecam_read32(ecam_base, bus, device, function, offset & !0x03);
     ((dword >> ((offset & 0x3) * 8)) & 0xFF) as u8
