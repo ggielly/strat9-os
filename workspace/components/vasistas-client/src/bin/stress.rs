@@ -35,8 +35,8 @@
 
 use core::panic::PanicInfo;
 
-use vasistas_client::Client;
 use strat9_syscall::{call, data::TimeSpec};
+use vasistas_client::Client;
 
 /// Cycles per run: enough churn that a per-cycle leak is visible in MiB.
 const CYCLES: u32 = 200;

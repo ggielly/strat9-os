@@ -36,12 +36,11 @@
 #![no_std]
 #![no_main]
 
-use core::fmt::Write as _;
-use core::panic::PanicInfo;
+use core::{fmt::Write as _, panic::PanicInfo};
 
+use strat9_syscall::{call, data::TimeSpec};
 use vasistas_client::{Client, Event};
 use vasistas_protocol::{INPUT_EVENT_FOCUS_GAINED, INPUT_EVENT_FOCUS_LOST};
-use strat9_syscall::{call, data::TimeSpec};
 
 const WIDTH: u32 = 320;
 const HEIGHT: u32 = 200;
@@ -178,15 +177,20 @@ pub extern "C" fn _start() -> ! {
     if let Some((configure_serial, width, height)) = client.request_resize(surface, 400, 240) {
         log_args(format_args!(
             "[vasistas-demo] configure serial={} size={}x{}\n",
-            configure_serial,
-            width,
-            height
+            configure_serial, width, height
         ));
         if let Some(mut buffer) = alloc_view(&mut client, surface, 400, 240) {
             fill_gradient(&mut buffer.buffer);
             draw_square_at(&mut buffer.buffer, 24, 24);
             commit_id += 1;
-            let _ = client.commit(surface, buffer.buffer.id, &[], true, configure_serial, commit_id);
+            let _ = client.commit(
+                surface,
+                buffer.buffer.id,
+                &[],
+                true,
+                configure_serial,
+                commit_id,
+            );
             log(b"[vasistas-demo] resized frame presented\n");
             // The resized buffer is the surface's current image: destroying it
             // first is BAD_STATE. Destroying the surface retires every buffer.
@@ -286,7 +290,12 @@ fn handle_event(
             }
             true
         }
-        Event::Configure { serial: configure_serial, width, height, .. } => {
+        Event::Configure {
+            serial: configure_serial,
+            width,
+            height,
+            ..
+        } => {
             log(b"[vasistas-demo] configure\n");
             let old_id = view.buffer.id;
             let Some(mut buffer) = client.alloc_buffer(surface, width, height, width * 4) else {
