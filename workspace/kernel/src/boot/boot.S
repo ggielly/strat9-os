@@ -16,10 +16,10 @@ boot_pml4:      .space 4096
 boot_pdpt:      .space 4096
 boot_pd:        .space 4096
 
-# Boot stack (64KB)
+# Boot stack (256 KiB)
 .align 16
 boot_stack_bottom:
-    .space 65536
+    .space 262144
 .global boot_stack_top
 boot_stack_top:
 
