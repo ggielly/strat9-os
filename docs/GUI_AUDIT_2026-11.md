@@ -1469,6 +1469,94 @@ panique pas.
 **Aucun run QEMU** : la preuve est hôte (`cargo test`), le rendu écran réel
 n'est pas vérifié ici.
 
+## 9.40 P2-11 — sélecteur de fenêtres Lucarne (2026-11-29)
+
+Statut : **implémenté, aucun run QEMU.** Le déclencheur est un clic, pas
+`Alt+Tab` : voir ci-dessous. La peinture est une primitive de thème ; l'état et
+la politique d'activation restent dans `lucarne::desktop`.
+
+### Pourquoi un clic, pas `Alt+Tab`
+
+`INPUT_EVENT_KEY` ne transporte **aucun état de modificateur** : `code` est un
+scancode PS/2, `value` l'état pressé/relâché, et `flags = 0` toujours. Un corde
+`Alt+Tab` devrait donc être reconstruite en suivant les touches Alt à la main,
+ce qui est fragile : dépend de la disposition clavier (scancode ≠ touche
+logique), de l'ordre exact des événements, et du protocole (aucun champ pour
+dire qu'Alt est tenu). Un simple clic sur le panneau fournit la même fonction
+sans rien supposer du clavier.
+
+### Modèle d'interaction
+
+- **Ouvrir** : clic primaire sur la **zone vide** du panneau (thème Serenity :
+  ni le lanceur « Terminal », ni une entrée de fenêtre ; thème CDE : ni une
+  icône du panneau avant, les icônes gardant la priorité). L'overlay s'ouvre et
+  sélectionne la fenêtre qui a le focus.
+- **Activer** : clic sur une ligne de l'overlay → `focus_and_raise` de la
+  fenêtre correspondante, `minimized` remis à `false`, overlay fermé, damage
+  plein écran.
+- **Fermer sans agir** : tout clic hors du rectangle de l'overlay ferme
+  l'overlay (damage plein écran). Un clic sur le panneau étant hors de la boîte
+  centrée, recliquer sur le panneau revient donc à un basculement.
+- Un clic dans la marge intérieure (hors ligne) laisse l'overlay ouvert.
+
+### Géométrie
+
+`overlay_rect()` : largeur `360 px` (bornée à l'écran), hauteur
+`overlay_row_height() * n + 12` avec `n = min(wins.len(), 8)`, centrée sur
+l'écran et rognée aux dimensions de l'écran. Les lignes commencent à
+`rect.y + 6`, hauteur 22 px, largeur `rect.w - 12`, texte à `x + 8`, marqueur
+gauche de 2 px.
+
+Les titres sont collectés **dans `paint_frame`** (ordre z, plus haut en
+premier, max 8) : `paint_frame` tient déjà `&Desktop` et itère `wins`, alors
+que l'état ne stocke que `Option<Overlay { selected: usize }>`, index dans
+cette liste z (pas dans `wins`).
+
+### Répartition thème / bureau
+
+- `Theme` gagne deux méthodes : `overlay_row_height()` et
+  `paint_overlay(t, rect, items, selected)` (`selected >= items.len()` = aucune
+  sélection).
+- **Serenity** (`serenity::paint_overlay`) : `paint_frame(RaisedBox)` sur un
+  fond `palette.window`, bordure intérieure 1 px (`threed_shadow1`), une ligne
+  `palette.base` par titre. La palette n'a pas de champ `selection` ; la couleur
+  la plus proche est `active_border1` (fond de barre de titre active, contrasté
+  sur `window` et `base`) : elle sert à la fois au marqueur gauche de 2 px et au
+  fond de la ligne sélectionnée, dont le texte passe en `active_title` (blanc).
+- **Cde** (`cde::paint_overlay`) : les primitives `fill`/`bevel_up` sont
+  privées et ne rognent pas à un sous-rect ; la boîte est donc reconstruite avec
+  les mêmes couleurs CDE (`BASE`/`LIGHT`/`DARK`, bevel 1 px, bordure intérieure)
+  via un `overlay_fill` rogné. La ligne sélectionnée reprend les couleurs de
+  barre de titre active (`TITLE_ACTIVE`, texte `WHITE`).
+
+### Séquence concrète (1600×1200, 2 fenêtres, thème Serenity)
+
+1. Clic sur le panneau vide → overlay `360 × 56` à `(620, 572)` : ligne 1 =
+   fenêtre du dessus (focus), `y 578..600` ; ligne 2 = fenêtre du dessous,
+   `y 600..622`.
+2. La ligne sélectionnée est remplie en `#6e2209` avec texte blanc.
+3. Clic sur la ligne 2 → cette fenêtre passe au premier plan, est déminimisée,
+   l'overlay disparaît, l'écran est repeint en entier.
+
+### Preuves
+
+```
+cargo test -p lucarne-theme          # 28 avant, 32 après (4 tests overlay)
+cargo clean -p lucarne && cargo check -p lucarne   # 0 warning
+cargo fmt --check -p lucarne -p lucarne-theme      # exit 0
+cargo check -p vasistas-client -p strate-console   # exit 0
+```
+
+Tests ajoutés (`tests`) : `overlay_row_height_is_22_for_both_themes` ;
+`paint_overlay_covers_whole_rect` (chaque pixel du rect est peint, les deux
+thèmes) ; `paint_overlay_marks_the_selected_row` (un pixel échantillonné diffère
+entre ligne sélectionnée et ligne normale) ;
+`paint_overlay_clips_offscreen_rects` (rect partiellement hors écran, aucun
+panic).
+
+**Aucun run QEMU** : les preuves sont hôtes (`cargo test`/`cargo check`) ; le
+rendu réel à l'écran n'est pas vérifié ici.
+
 
 ## 9.41 P1-5 — plan d'implémentation détaillé : double buffer et page flip (2026-11-29)
 
