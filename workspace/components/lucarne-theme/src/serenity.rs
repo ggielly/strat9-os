@@ -279,7 +279,13 @@ fn put_clipped<T: Target + ?Sized>(t: &mut T, clip: Rect, x: i64, y: i64, color:
 }
 
 /// Clamp an inclusive line span to `clip`, then to the target.
-fn clamp_span<T: Target + ?Sized>(t: &T, clip: Rect, a: i64, b: i64, is_x: bool) -> Option<(i64, i64)> {
+fn clamp_span<T: Target + ?Sized>(
+    t: &T,
+    clip: Rect,
+    a: i64,
+    b: i64,
+    is_x: bool,
+) -> Option<(i64, i64)> {
     let lo = if is_x { clip.x } else { clip.y } as i64;
     let hi = if is_x {
         clip.x as i64 + clip.w as i64
@@ -471,7 +477,8 @@ pub fn paint_window_frame<T: Target>(
         pal.button,
     );
 
-    let text_x = tb.x as i64 + 3;
+    // `titlebar_text_rect`: 3 px, then the 16 px icon and its 2 px gap.
+    let text_x = tb.x as i64 + 3 + 16 + 2;
     let title_right = text_x + title.len() as i64 * 8 - 1;
     let buttons = button_rects(frame, m);
     let leftmost_button_left = buttons[0].1.x as i64;
@@ -924,7 +931,11 @@ pub fn paint_check_box<T: Target + ?Sized>(
         t,
         rect,
         rect,
-        if enabled { palette.base } else { palette.window },
+        if enabled {
+            palette.base
+        } else {
+            palette.window
+        },
     );
     paint_frame(t, rect, palette, FrameStyle::SunkenContainer);
 
@@ -1150,10 +1161,8 @@ pub enum WindowIcon {
     Generic,
 }
 
-const TERMINAL_ICON: &[u8; 1024] =
-    include_bytes!("../assets/serenity/icons/terminal.rgba");
-const FILE_MANAGER_ICON: &[u8; 1024] =
-    include_bytes!("../assets/serenity/icons/file-manager.rgba");
+const TERMINAL_ICON: &[u8; 1024] = include_bytes!("../assets/serenity/icons/terminal.rgba");
+const FILE_MANAGER_ICON: &[u8; 1024] = include_bytes!("../assets/serenity/icons/file-manager.rgba");
 const GENERIC_ICON: &[u8; 1024] = include_bytes!("../assets/serenity/icons/window.rgba");
 
 /// Decode one of the 16x16 RGBA8888 assets, source-over, clipped to `rect`.
