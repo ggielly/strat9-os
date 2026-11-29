@@ -39,6 +39,9 @@ use input_client::{Client, Poll};
 use input_protocol::{
     INPUT_EVENT_POINTER_AXIS, INPUT_EVENT_POINTER_BUTTON, INPUT_EVENT_POINTER_MOTION,
 };
+
+mod cde;
+mod cde_assets;
 use strat9_syscall::{
     call,
     data::{TimeSpec, WaitSource, WAIT_EVENT_READABLE, WAIT_SOURCE_HANDLE},
@@ -81,17 +84,6 @@ impl Color {
     const fn new(r: u8, g: u8, b: u8) -> Self {
         Self { r, g, b }
     }
-    const BLACK: Self = Self::new(0, 0, 0);
-    const WHITE: Self = Self::new(255, 255, 255);
-    const GRAY: Self = Self::new(180, 180, 180);
-    const DARK_GRAY: Self = Self::new(80, 80, 80);
-    const LIGHT_GRAY: Self = Self::new(220, 220, 220);
-    const BLUE: Self = Self::new(50, 120, 220);
-    const DARK_BLUE: Self = Self::new(30, 60, 140);
-    const TITLE_BG: Self = Self::new(45, 50, 65);
-    const TITLE_ACTIVE: Self = Self::new(50, 100, 200);
-    const CLOSE_RED: Self = Self::new(200, 60, 60);
-    const CLOSE_HOVER: Self = Self::new(230, 80, 80);
 }
 
 // ============================================================================
@@ -183,12 +175,6 @@ impl Buffer {
     fn vline(&self, x: u32, y: u32, h: u32, c: Color) {
         self.fill(x, y, 1, h, c);
     }
-    fn outline(&self, x: u32, y: u32, w: u32, h: u32, c: Color) {
-        self.hline(x, y, w, c);
-        self.hline(x, y + h - 1, w, c);
-        self.vline(x, y, h, c);
-        self.vline(x + w - 1, y, h, c);
-    }
     fn pixel(&self, x: i32, y: i32, c: Color) {
         if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 {
             return;
@@ -203,10 +189,7 @@ impl Buffer {
 // Constants
 // ============================================================================
 
-const TITLE_BAR_H: u32 = 22;
-const BORDER_W: u32 = 2;
-const CLOSE_BTN_SIZE: u32 = 14;
-const CLOSE_BTN_PAD: u32 = 4;
+const TITLE_BAR_H: u32 = cde::TITLE_H;
 
 // ============================================================================
 // Window
@@ -261,17 +244,14 @@ impl Win {
 
     /// Is (px,py) on the close button?
     fn hit_close(&self, px: i32, py: i32) -> bool {
-        let bx = self.x + self.w as i32 - CLOSE_BTN_SIZE as i32 - CLOSE_BTN_PAD as i32;
-        let by = self.y + CLOSE_BTN_PAD as i32;
-        px >= bx && px < bx + CLOSE_BTN_SIZE as i32 && py >= by && py < by + CLOSE_BTN_SIZE as i32
+        let (bx, by, bw, bh) = cde::close_button_rect(self.x, self.y, self.w);
+        px >= bx && px < bx + bw as i32 && py >= by && py < by + bh as i32
     }
 
     /// Is (px,py) on the title bar (for dragging)?
     fn hit_titlebar(&self, px: i32, py: i32) -> bool {
-        px >= self.x
-            && px < self.x + self.w as i32
-            && py >= self.y
-            && py < self.y + TITLE_BAR_H as i32
+        let top = self.y + cde::BORDER as i32;
+        px >= self.x && px < self.x + self.w as i32 && py >= top && py < top + TITLE_BAR_H as i32
     }
 
     /// Is (px,py) on the resize grip (bottom-right corner)?
@@ -281,85 +261,18 @@ impl Win {
         px >= gx && px < self.x + self.w as i32 && py >= gy && py < self.y + self.h as i32
     }
 
-    /// Draw the window frame with decorations on the offscreen buffer.
+    /// Draw the window frame with CDE/Motif decorations.
     fn draw(&self, buf: &Buffer) {
-        let x = self.x as u32;
-        let y = self.y as u32;
-
-        // Drop shadow
-        buf.fill(x + 4, y + 4, self.w, self.h, Color::new(0, 0, 0));
-
-        // Window body
-        buf.fill(x, y, self.w, self.h, self.bg);
-
-        // Border
-        let border = if self.focused {
-            Color::BLUE
-        } else {
-            Color::DARK_GRAY
-        };
-        buf.outline(x, y, self.w, self.h, border);
-
-        // Title bar
-        let title_color = if self.focused {
-            Color::TITLE_ACTIVE
-        } else {
-            Color::TITLE_BG
-        };
-        buf.fill(x + 1, y + 1, self.w - 2, TITLE_BAR_H, title_color);
-
-        // Title text
-        let title = self.title();
-        let mut tx = x + 6;
-        for &b in title.as_bytes() {
-            if b == 0 || tx + 8 > x + self.w - CLOSE_BTN_SIZE - CLOSE_BTN_PAD * 2 {
-                break;
-            }
-            draw_glyph(buf, tx as i32, (y + 5) as i32, b, Color::WHITE);
-            tx += 8;
-        }
-
-        // Close button
-        let cbx = x + self.w - CLOSE_BTN_SIZE - CLOSE_BTN_PAD;
-        let cby = y + CLOSE_BTN_PAD;
-        buf.fill(cbx, cby, CLOSE_BTN_SIZE, CLOSE_BTN_SIZE, Color::CLOSE_RED);
-        buf.outline(
-            cbx,
-            cby,
-            CLOSE_BTN_SIZE,
-            CLOSE_BTN_SIZE,
-            Color::new(160, 40, 40),
+        cde::draw_window(
+            buf,
+            self.x,
+            self.y,
+            self.w,
+            self.h,
+            self.title(),
+            self.focused,
+            self.bg,
         );
-        for i in 2..CLOSE_BTN_SIZE - 2 {
-            buf.fill(cbx + i, cby + i, 1, 1, Color::WHITE);
-            buf.fill(cbx + CLOSE_BTN_SIZE - 1 - i, cby + i, 1, 1, Color::WHITE);
-        }
-
-        // Resize grip
-        let gx = x + self.w - 8;
-        let gy = y + self.h - 8;
-        for i in 0..4u32 {
-            buf.fill(gx + i * 2, gy + i * 2, 2, 2, border);
-        }
-    }
-}
-
-// ============================================================================
-// Desktop
-// ============================================================================
-
-const DESKTOP_BG: Color = Color::new(25, 30, 40);
-
-fn draw_desktop(buf: &Buffer, w: u32, h: u32) {
-    // Solid dark background
-    buf.fill(0, 0, w, h, DESKTOP_BG);
-
-    // Subtle grid pattern
-    for gx in (0..w).step_by(32) {
-        buf.vline(gx, 0, h, Color::new(30, 35, 48));
-    }
-    for gy in (0..h).step_by(32) {
-        buf.hline(0, gy, w, Color::new(30, 35, 48));
     }
 }
 
@@ -381,19 +294,8 @@ impl Cursor {
     }
 
     fn draw(&self, buf: &Buffer) {
-        let x = self.x;
-        let y = self.y;
-        // Arrow cursor
-        buf.fill(x as u32, y as u32, 2, 12, Color::WHITE);
-        buf.fill(x as u32, y as u32, 8, 2, Color::WHITE);
-        buf.fill(x as u32, (y + 1) as u32, 1, 1, Color::BLACK);
-        buf.fill((x + 1) as u32, (y + 2) as u32, 1, 1, Color::BLACK);
-        buf.fill((x + 2) as u32, (y + 3) as u32, 1, 1, Color::BLACK);
-        buf.fill((x + 3) as u32, (y + 4) as u32, 1, 1, Color::BLACK);
-        buf.fill((x + 1) as u32, (y + 1) as u32, 1, 1, Color::WHITE);
-        buf.fill((x + 2) as u32, (y + 2) as u32, 1, 1, Color::WHITE);
-        buf.fill((x + 3) as u32, (y + 3) as u32, 1, 1, Color::WHITE);
-        buf.fill((x + 4) as u32, (y + 4) as u32, 1, 1, Color::WHITE);
+        // Authentic X11 `left_ptr` from the AIX cursor font (glyph 68 + mask).
+        cde::draw_cursor(buf, self.x, self.y);
     }
 }
 
@@ -454,6 +356,39 @@ impl Server {
         self.wins.iter().rev().find(|w| w.hit(px, py)).map(|w| w.id)
     }
 
+    /// Move a window to the top of the z order (click-to-raise).
+    fn raise(&mut self, id: WId) {
+        if let Some(pos) = self.wins.iter().position(|w| w.id == id) {
+            if pos + 1 < self.wins.len() {
+                let win = self.wins.remove(pos);
+                self.wins.push(win);
+            }
+        }
+    }
+
+    /// Open (or focus) the demo window matching a CDE icon label.
+    fn open_app(&mut self, name: &str) {
+        if let Some(id) = self
+            .wins
+            .iter()
+            .find(|w| w.title().eq_ignore_ascii_case(name))
+            .map(|w| w.id)
+        {
+            self.focus(id);
+            self.raise(id);
+            return;
+        }
+        let step = (self.nid % 5) as i32;
+        let x = 220 + step * 24;
+        let y = 64 + step * 24;
+        let background = if name.eq_ignore_ascii_case("Terminal") {
+            cde::CLIENT_DARK
+        } else {
+            cde::CLIENT_LIGHT
+        };
+        self.create_win(x, y, 360, 220, name, background);
+    }
+
     fn mouse_move(&mut self, dx: i16, dy: i16) {
         self.cursor.x = (self.cursor.x + dx as i32).max(0).min(self.sw as i32 - 1);
         self.cursor.y = (self.cursor.y + dy as i32).max(0).min(self.sh as i32 - 1);
@@ -487,9 +422,18 @@ impl Server {
                 let px = self.cursor.x;
                 let py = self.cursor.y;
 
+                // The front panel is drawn above the windows: test it first.
+                if py >= self.sh.saturating_sub(cde::PANEL_H) as i32 {
+                    if let Some(icon) = cde::front_panel_icon_at(self.sh, px, py) {
+                        self.open_app(icon.name);
+                    }
+                    return;
+                }
+
                 // Check windows in reverse Z-order (topmost first)
                 if let Some(id) = self.win_at(px, py) {
                     self.focus(id);
+                    self.raise(id);
 
                     // Check close button
                     if let Some(win) = self.wins.iter().find(|w| w.id == id) {
@@ -508,6 +452,10 @@ impl Server {
                             return;
                         }
                     }
+                } else if let Some(icon) = cde::desktop_icon_at(px, py) {
+                    // Desktop icon: open or focus the matching demo app.
+                    self.open_app(icon.name);
+                    return;
                 }
             }
         } else {
@@ -522,17 +470,19 @@ impl Server {
     fn composite(&self) {
         let buf = &self.buf;
 
-        // Desktop background
-        draw_desktop(buf, self.sw, self.sh);
+        // AIX/CDE desktop: tiled CobbleRound backdrop + icon column.
+        cde::draw_backdrop(buf);
+        cde::draw_desktop_icons(buf);
 
-        // Draw windows (Z-order: first = bottommost)
+        // Windows, bottom-to-top (CDE frames).
         for win in &self.wins {
             if win.visible {
                 win.draw(buf);
             }
         }
 
-        // Cursor
+        // Front panel stays above windows, then the pointer.
+        cde::draw_front_panel(buf);
         self.cursor.draw(buf);
     }
 }
@@ -1012,9 +962,16 @@ pub extern "C" fn _start() -> ! {
 
     // Step 6: Create demo windows
     log("[graphical-server] step 6: creating demo windows...");
-    srv.create_win(60, 60, 350, 220, "File Manager", Color::new(240, 240, 245));
-    srv.create_win(140, 140, 300, 200, "Terminal", Color::new(20, 20, 30));
-    srv.create_win(220, 220, 320, 240, "Strat9-OS", Color::new(235, 235, 240));
+    srv.create_win(
+        220,
+        64,
+        360,
+        230,
+        "FILE MANAGER - /HOME/USER",
+        cde::CLIENT_LIGHT,
+    );
+    srv.create_win(300, 170, 320, 210, "TERMINAL", cde::CLIENT_DARK);
+    srv.create_win(390, 250, 330, 240, "STYLE MANAGER", cde::CLIENT_LIGHT);
     log(&format!(
         "[graphical-server]   {} windows created",
         srv.wins.len()

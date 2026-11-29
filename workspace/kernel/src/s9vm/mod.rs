@@ -37,6 +37,9 @@
 //! | [`control`] | field encoding, control block primitives | yes (compiles) |
 //! | [`mmu`] | second-level translation tables | yes |
 //! | [`exit`] | exit decoding and classification | yes |
+//! | [`svm_caps`] | AMD-V capability decoding | yes |
+//! | [`svm_vmcb`] | AMD VMCB layout, exit decoding | yes |
+//! | [`svm`] | AMD-V activation and `vmrun` world switch | no |
 //!
 //! # Initialization cycle
 //!
@@ -89,6 +92,9 @@ pub mod pit;
 pub mod rtc;
 pub mod selftest;
 pub mod smp;
+pub mod svm;
+pub mod svm_caps;
+pub mod svm_vmcb;
 pub mod system;
 pub mod timing;
 pub mod tsc;
@@ -349,6 +355,8 @@ pub fn init() {
             "[s9vm] VT-x absent : virtualization inactive ({})",
             unavailable_reason()
         );
+        // No VT-x: look for AMD-V (detection and log only, no activation).
+        svm::init_probe();
         return;
     };
     CAPS_VALID.store(true, Ordering::Release);

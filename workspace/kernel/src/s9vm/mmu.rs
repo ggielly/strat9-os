@@ -73,6 +73,64 @@ pub mod entry {
 /// violation regardless of the leaf permission.
 const INTERMEDIATE_PERMS: u64 = entry::READ | entry::WRITE | entry::EXECUTE;
 
+/// Encoding of the entries of a second-level translation.
+///
+/// Intel EPT and AMD nested page tables (NPT) share the 4-level walk, the
+/// present bit (bit 0), the large-page bit (bit 7) and the address field
+/// (bits 51:12); they differ in how permissions are encoded, which is all this
+/// enum captures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    /// Intel EPT: R/W/X in bits 2:0, memory type in bits 5:3.
+    Ept,
+    /// AMD NPT: regular x86 page-table entries. Every access of a guest is
+    /// treated as a user access, so `U` (bit 2) is mandatory at every level;
+    /// execute permission is the inverse of `NX` (bit 63). Read access is
+    /// implied by `P`.
+    Npt,
+}
+
+/// NPT/x86 `W` bit.
+const NPT_WRITE: u64 = 1 << 1;
+/// NPT/x86 `U` bit.
+const NPT_USER: u64 = 1 << 2;
+/// NPT/x86 `NX` bit.
+const NPT_NO_EXECUTE: u64 = 1 << 63;
+
+impl Format {
+    /// Bits of an intermediate (non-leaf) entry.
+    const fn intermediate(self) -> u64 {
+        match self {
+            Self::Ept => INTERMEDIATE_PERMS,
+            // Permissions are AND-ed across levels in NPT too: grant
+            // everything here, the leaf restricts.
+            Self::Npt => entry::PRESENT | NPT_WRITE | NPT_USER,
+        }
+    }
+
+    /// Permission and attribute bits of a leaf (without address or `LARGE_PAGE`).
+    const fn leaf(self, perms: Perms) -> Result<u64, MmuError> {
+        match self {
+            Self::Ept => Ok(perms.bits() | entry::MEMTYPE_WB),
+            Self::Npt => {
+                // A present NPT leaf is always readable: write-only or
+                // execute-only mappings cannot be expressed.
+                if !perms.read {
+                    return Err(MmuError::UnsupportedPerms);
+                }
+                let mut bits = entry::PRESENT | NPT_USER;
+                if perms.write {
+                    bits |= NPT_WRITE;
+                }
+                if !perms.execute {
+                    bits |= NPT_NO_EXECUTE;
+                }
+                Ok(bits)
+            }
+        }
+    }
+}
+
 /// Permissions requested for a mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Perms {
@@ -138,6 +196,9 @@ pub enum MmuError {
     BadMemory,
     /// The requested mapping overlaps an existing incompatible mapping.
     Conflict,
+    /// The permission combination cannot be encoded by the table format
+    /// (NPT cannot express a non-readable mapping).
+    UnsupportedPerms,
 }
 
 /// Memory provider for the tables (allocation, read, write).
@@ -160,13 +221,29 @@ pub trait TableMemory {
 #[derive(Debug)]
 pub struct SecondLevel {
     root: u64,
+    format: Format,
 }
 
 impl SecondLevel {
-    /// Creates an empty translation (a zeroed root table).
+    /// Creates an empty Intel EPT translation (a zeroed root table).
     pub fn new<M: TableMemory>(memory: &mut M) -> Result<Self, MmuError> {
+        Self::with_format(memory, Format::Ept)
+    }
+
+    /// Creates an empty AMD NPT translation (a zeroed root table).
+    pub fn new_npt<M: TableMemory>(memory: &mut M) -> Result<Self, MmuError> {
+        Self::with_format(memory, Format::Npt)
+    }
+
+    /// Creates an empty translation in the given entry format.
+    pub fn with_format<M: TableMemory>(memory: &mut M, format: Format) -> Result<Self, MmuError> {
         let root = memory.alloc_table().ok_or(MmuError::OutOfMemory)?;
-        Ok(Self { root })
+        Ok(Self { root, format })
+    }
+
+    /// Entry format of this translation.
+    pub const fn format(&self) -> Format {
+        self.format
     }
 
     /// Physical address of the root.
@@ -197,7 +274,7 @@ impl SecondLevel {
         if gpa.checked_add(len).map_or(true, |end| end > MAX_GPA) {
             return Err(MmuError::InvalidRange);
         }
-        let leaf = perms.bits() | entry::MEMTYPE_WB;
+        let leaf = self.format.leaf(perms)?;
         let pages = len / PAGE_SIZE;
         for index in 0..pages {
             let offset = index * PAGE_SIZE;
@@ -269,7 +346,7 @@ impl SecondLevel {
         if memory.read_entry(table, slot) & entry::PRESENT != 0 {
             return Err(MmuError::Conflict);
         }
-        let leaf = perms.bits() | entry::MEMTYPE_WB | entry::LARGE_PAGE;
+        let leaf = self.format.leaf(perms)? | entry::LARGE_PAGE;
         memory.write_entry(table, slot, hpa | leaf);
         Ok(())
     }
@@ -391,7 +468,7 @@ impl SecondLevel {
             pml4 & entry::ADDR_MASK
         } else {
             let table = memory.alloc_table().ok_or(MmuError::OutOfMemory)?;
-            memory.write_entry(self.root, pml4_slot, table | INTERMEDIATE_PERMS);
+            memory.write_entry(self.root, pml4_slot, table | self.format.intermediate());
             table
         };
         if shift == SHIFT_PDPT {
@@ -407,7 +484,7 @@ impl SecondLevel {
             pdpt & entry::ADDR_MASK
         } else {
             let table = memory.alloc_table().ok_or(MmuError::OutOfMemory)?;
-            memory.write_entry(pdpt_table, pdpt_slot, table | INTERMEDIATE_PERMS);
+            memory.write_entry(pdpt_table, pdpt_slot, table | self.format.intermediate());
             table
         };
         if shift == SHIFT_PD {
@@ -423,7 +500,7 @@ impl SecondLevel {
             pd & entry::ADDR_MASK
         } else {
             let table = memory.alloc_table().ok_or(MmuError::OutOfMemory)?;
-            memory.write_entry(pd_table, pd_slot, table | INTERMEDIATE_PERMS);
+            memory.write_entry(pd_table, pd_slot, table | self.format.intermediate());
             table
         };
         Ok(pt_table)

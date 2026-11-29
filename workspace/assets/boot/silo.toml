@@ -194,3 +194,20 @@ type = "elf"
 
 [policy]
 admin_allow = ["s9vm-vmm"]
+
+# --- AIX/CDE graphical-like test mode -------------------------------------------
+# `graphical-server` is staged in /initfs but not launched by default: the
+# `vasistas` stack above owns /dev/vasistas/0.0. To test the AIX/CDE demo
+# (CobbleRound backdrop, X11 left_ptr cursor, CDE desktop/front-panel icons),
+# comment out the `vasistas`, `vasistas-demo`, `vasistas-demo2` and `lucarne`
+# silos, then uncomment the block below and rebuild the image.
+#
+# [[silos]]
+# name = "graphical-demo"
+# family = "SYS"
+# mode = "706"
+# sid = 42
+# [[silos.strates]]
+# name = "graphical-server"
+# binary = "/initfs/graphical-server"
+# type = "elf"

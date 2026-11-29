@@ -270,6 +270,13 @@ impl SecondLevelMemory {
         Ok(Self { tables, root })
     }
 
+    /// Creates an empty AMD nested page table (NPT) translation.
+    pub fn new_npt() -> Result<Self, VcpuError> {
+        let mut tables = HhdmTables::new();
+        let root = SecondLevel::new_npt(&mut tables)?;
+        Ok(Self { tables, root })
+    }
+
     /// Frees all translation tables.
     pub fn destroy(mut self) {
         self.tables.free_all();
@@ -297,6 +304,11 @@ impl SecondLevelMemory {
         self.root
             .map_2m(&mut self.tables, gpa, hpa, mmu::entry::LARGE_2MB, perms)
             .map_err(VcpuError::Translation)
+    }
+
+    /// Value of `nCR3` for an AMD VMCB (the root's physical address).
+    pub fn nested_cr3(&self) -> u64 {
+        self.root.root_phys()
     }
 
     /// Value of the translation pointer, ready for the control block.
