@@ -281,7 +281,7 @@ const _: () = assert!(core::mem::size_of::<GuestGprs>() == 14 * 8);
 // [rsp+16] = GuestGprs*. GIF stays clear from `clgi` until the host state is
 // fully restored, so no interrupt can run on half-switched state.
 core::arch::global_asm!(
-    ".section .text.s9vm_svm_vmrun,\"ax\",@progbits",
+    ".pushsection .text.s9vm_svm_vmrun,\"ax\",@progbits",
     ".global s9vm_svm_vmrun",
     ".type s9vm_svm_vmrun,@function",
     "s9vm_svm_vmrun:",
@@ -349,6 +349,7 @@ core::arch::global_asm!(
     "    pop rbp",
     "    ret",
     ".size s9vm_svm_vmrun, . - s9vm_svm_vmrun",
+    ".popsection",
 );
 
 extern "C" {
