@@ -437,12 +437,50 @@ impl DisplayBackend {
             count += 1;
         }
         let mut message = [0u8; 8 + MAX_DAMAGE_RECTS * 8];
-        if let Ok(len) = encode(0, &rects[..count], &mut message) {
-            // The mapped framebuffer may be write-combining: a 16x16 cursor
-            // write can sit in the WC buffer (a full-screen fill does not), so
-            // fence the stores before the panel copy reads them.
-            wc_fence();
-            let _ = call::write(self.screen.damage_fd, &message[..len]);
+        match encode(0, &rects[..count], &mut message) {
+            Ok(len) => {
+                // The mapped framebuffer may be write-combining: a 16x16 cursor
+                // write can sit in the WC buffer (a full-screen fill does not), so
+                // fence the stores before the panel copy reads them.
+                wc_fence();
+                let written = call::write(self.screen.damage_fd, &message[..len]);
+                // One-shot proof for a cursor-sized set: the damage message must
+                // leave the server and the syscall must accept it.
+                if rects[0].w <= 64 && rects[0].h <= 64 {
+                    use core::sync::atomic::{AtomicBool, Ordering};
+                    static SMALL_SEND_LOGGED: AtomicBool = AtomicBool::new(true);
+                    if SMALL_SEND_LOGGED.swap(false, Ordering::Relaxed) {
+                        match written {
+                            Ok(n) => log(&format_args!(
+                                "vasistas: dmg small n={} first=({},{},{},{}) len={} write={}",
+                                count, rects[0].x, rects[0].y, rects[0].w, rects[0].h, len, n
+                            )),
+                            Err(error) => log(&format_args!(
+                                "vasistas: dmg small n={} first=({},{},{},{}) len={} write=ERR {}",
+                                count,
+                                rects[0].x,
+                                rects[0].y,
+                                rects[0].w,
+                                rects[0].h,
+                                len,
+                                error.name()
+                            )),
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                use core::sync::atomic::{AtomicBool, Ordering};
+                static ENCODE_FAIL_LOGGED: AtomicBool = AtomicBool::new(true);
+                if count == 0 || (rects[0].w <= 64 && rects[0].h <= 64) {
+                    if ENCODE_FAIL_LOGGED.swap(false, Ordering::Relaxed) {
+                        log(&format_args!(
+                            "vasistas: dmg encode FAILED n={} first=({},{},{},{})",
+                            count, rects[0].x, rects[0].y, rects[0].w, rects[0].h
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -1579,7 +1617,10 @@ fn handle_input(
                 let (cursor_x, cursor_y) = server.backend().cursor_pos();
                 (
                     (cursor_x as i32).saturating_add(event.value),
-                    (cursor_y as i32).saturating_add(event.code as i32),
+                    // `code` carries dy as a *signed* i16 in a u16 field:
+                    // widening it straight to i32 turns -1 into 65535 and pins
+                    // the pointer to the bottom edge.
+                    (cursor_y as i32).saturating_add(i32::from(event.code as i16)),
                 )
             };
             let (x, y) = server.backend_mut().move_cursor(x, y);
