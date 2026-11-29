@@ -562,6 +562,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "lucarne-theme"
+version = "0.1.0"
+
+[[package]]
 name = "managed"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1110,17 +1114,6 @@ dependencies = [
  "spin 0.10.1",
  "strat9-syscall",
  "strate-fs-abstraction",
-]
-
-[[package]]
-name = "strate-graphical"
-version = "0.1.0"
-dependencies = [
- "alloc-freelist",
- "fbsurface",
- "input-client",
- "input-protocol",
- "strat9-syscall",
 ]
 
 [[package]]
