@@ -260,9 +260,14 @@ pub fn host_uses_xsave() -> bool {
 /// Detect CPU features by interrogating CPUID leaves.
 fn detect() -> CpuInfo {
     let cpuid = super::cpuid;
+    let cpu = raw_cpuid::CpuId::new();
 
     crate::e9_mark!(b'D');
     //  Vendor (leaf 0): keep the raw 12-byte id, then classify.
+    //
+    //  `raw_cpuid` only exposes the vendor as a UTF-8 `&str`, which cannot
+    //  preserve arbitrary bytes for vendors it cannot name, so leaf 0 is read
+    //  directly here. Everything below decodes bits via `raw_cpuid` getters.
     let (max_leaf, ebx0, ecx0, edx0) = cpuid(0, 0);
     crate::e9_mark!(b'E');
     crate::e9_mark!(b'a');
@@ -294,119 +299,114 @@ fn detect() -> CpuInfo {
     crate::e9_mark!(b'f');
 
     let mut features = CpuFeatures::empty();
+    let mut stepping = 0u8;
+    let mut family_full = 0u16;
+    let mut model = 0u8;
 
     //  Leaf 0x01: main feature bits
     crate::e9_mark!(b'1');
-    let (eax1, _ebx1, ecx1, edx1) = if max_leaf >= 1 {
-        cpuid(1, 0)
-    } else {
-        (0, 0, 0, 0)
-    };
+    let feature_info = cpu.get_feature_info();
     crate::e9_mark!(b'2');
     crate::e9_mark!(b'd');
     crate::e9_mark!(b'f');
     crate::e9_mark!(b'e');
+    if let Some(fi) = feature_info {
+        stepping = fi.stepping_id();
+        let base_family = fi.base_family_id();
+        family_full = base_family as u16;
+        model = fi.base_model_id();
+        if base_family == 6 || base_family == 15 {
+            model |= fi.extended_model_id() << 4;
+        }
+        if base_family == 15 {
+            family_full += fi.extended_family_id() as u16;
+        }
 
-    let stepping = (eax1 & 0xF) as u8;
-    let base_family = (eax1 >> 8) & 0xF;
-    let base_model = (eax1 >> 4) & 0xF;
-    let ext_model = (eax1 >> 16) & 0xF;
-    let ext_family = (eax1 >> 20) & 0xFF;
-    let mut family_full: u16 = base_family as u16;
-    let mut model: u8 = base_model as u8;
-    if base_family == 6 || base_family == 15 {
-        model |= (ext_model << 4) as u8;
-    }
-    if base_family == 15 {
-        family_full += ext_family as u16;
-    }
-    let family = family_full;
+        if fi.has_sse3() {
+            features |= CpuFeatures::SSE3;
+        }
+        if fi.has_ssse3() {
+            features |= CpuFeatures::SSSE3;
+        }
+        if fi.has_fma() {
+            features |= CpuFeatures::FMA;
+        }
+        if fi.has_sse41() {
+            features |= CpuFeatures::SSE4_1;
+        }
+        if fi.has_sse42() {
+            features |= CpuFeatures::SSE4_2;
+        }
+        if fi.has_popcnt() {
+            features |= CpuFeatures::POPCNT;
+        }
+        if fi.has_aesni() {
+            features |= CpuFeatures::AES_NI;
+        }
+        if fi.has_xsave() {
+            features |= CpuFeatures::XSAVE;
+        }
+        if fi.has_oxsave() {
+            features |= CpuFeatures::OSXSAVE;
+        }
+        if fi.has_avx() {
+            features |= CpuFeatures::AVX;
+        }
+        if fi.has_x2apic() {
+            features |= CpuFeatures::X2APIC;
+        }
+        if fi.has_f16c() {
+            features |= CpuFeatures::F16C;
+        }
+        if fi.has_vmx() {
+            features |= CpuFeatures::VMX;
+        }
 
-    if ecx1 & (1 << 0) != 0 {
-        features |= CpuFeatures::SSE3;
-    }
-    if ecx1 & (1 << 9) != 0 {
-        features |= CpuFeatures::SSSE3;
-    }
-    if ecx1 & (1 << 12) != 0 {
-        features |= CpuFeatures::FMA;
-    }
-    if ecx1 & (1 << 19) != 0 {
-        features |= CpuFeatures::SSE4_1;
-    }
-    if ecx1 & (1 << 20) != 0 {
-        features |= CpuFeatures::SSE4_2;
-    }
-    if ecx1 & (1 << 23) != 0 {
-        features |= CpuFeatures::POPCNT;
-    }
-    if ecx1 & (1 << 25) != 0 {
-        features |= CpuFeatures::AES_NI;
-    }
-    if ecx1 & (1 << 26) != 0 {
-        features |= CpuFeatures::XSAVE;
-    }
-    if ecx1 & (1 << 27) != 0 {
-        features |= CpuFeatures::OSXSAVE;
-    }
-    if ecx1 & (1 << 28) != 0 {
-        features |= CpuFeatures::AVX;
-    }
-    if ecx1 & (1 << 21) != 0 {
-        features |= CpuFeatures::X2APIC;
-    }
-    if ecx1 & (1 << 29) != 0 {
-        features |= CpuFeatures::F16C;
-    }
-    if ecx1 & (1 << 5) != 0 {
-        features |= CpuFeatures::VMX;
-    }
-
-    if edx1 & (1 << 0) != 0 {
-        features |= CpuFeatures::FPU;
-    }
-    if edx1 & (1 << 4) != 0 {
-        features |= CpuFeatures::TSC;
-    }
-    if edx1 & (1 << 9) != 0 {
-        features |= CpuFeatures::APIC;
-    }
-    if edx1 & (1 << 24) != 0 {
-        features |= CpuFeatures::FXSR;
-    }
-    if edx1 & (1 << 25) != 0 {
-        features |= CpuFeatures::SSE;
-    }
-    if edx1 & (1 << 26) != 0 {
-        features |= CpuFeatures::SSE2;
+        if fi.has_fpu() {
+            features |= CpuFeatures::FPU;
+        }
+        if fi.has_tsc() {
+            features |= CpuFeatures::TSC;
+        }
+        if fi.has_apic() {
+            features |= CpuFeatures::APIC;
+        }
+        if fi.has_fxsave_fxstor() {
+            features |= CpuFeatures::FXSR;
+        }
+        if fi.has_sse() {
+            features |= CpuFeatures::SSE;
+        }
+        if fi.has_sse2() {
+            features |= CpuFeatures::SSE2;
+        }
     }
 
     //  Leaf 0x07: extended features
     crate::e9_mark!(b'3');
-    if max_leaf >= 7 {
-        let (_eax7, ebx7, _ecx7, _edx7) = cpuid(7, 0);
+    if let Some(ef) = cpu.get_extended_feature_info() {
         crate::e9_mark!(b'5');
-        if ebx7 & (1 << 5) != 0 {
+        if ef.has_avx2() {
             features |= CpuFeatures::AVX2;
         }
-        if ebx7 & (1 << 16) != 0 {
+        if ef.has_avx512f() {
             features |= CpuFeatures::AVX512F;
         }
-        if ebx7 & (1 << 29) != 0 {
+        if ef.has_sha() {
             features |= CpuFeatures::SHA;
         }
-        if ebx7 & (1 << 30) != 0 {
+        if ef.has_avx512bw() {
             features |= CpuFeatures::AVX512BW;
         }
-        if ebx7 & (1 << 31) != 0 {
+        if ef.has_avx512vl() {
             features |= CpuFeatures::AVX512VL;
         }
         // SMEP (EBX bit 7): Supervisor Mode Execution Prevention
-        if ebx7 & (1 << 7) != 0 {
+        if ef.has_smep() {
             features |= CpuFeatures::SMEP;
         }
         // SMAP (EBX bit 20): Supervisor Mode Access Prevention
-        if ebx7 & (1 << 20) != 0 {
+        if ef.has_smap() {
             features |= CpuFeatures::SMAP;
         }
     }
@@ -430,12 +430,16 @@ fn detect() -> CpuInfo {
     crate::e9_mark!(b'h');
     if xsave_check && leaf0d_check {
         crate::e9_mark!(b'H');
-        let (eax_d, ebx_d, ecx_d, edx_d) = cpuid(0x0D, 0);
+        // `raw_cpuid` exposes only the EAX half of the XCR0 bitmap, so the
+        // 64-bit EDX:EAX value is read raw to keep `supported_xcr0` intact.
+        // The area sizes come from the getter.
+        let (eax_d, _ebx_d, _ecx_d, edx_d) = cpuid(0x0D, 0);
         crate::e9_mark!(b'I');
-        let raw = ((edx_d as u64) << 32) | eax_d as u64;
-        supported_xcr0 = raw;
-        xsave_size_current = ebx_d as usize;
-        xsave_size_max = ecx_d as usize;
+        supported_xcr0 = ((edx_d as u64) << 32) | eax_d as u64;
+        if let Some(es) = cpu.get_extended_state_info() {
+            xsave_size_current = es.xsave_area_size_enabled_features() as usize;
+            xsave_size_max = es.xsave_area_size_supported_features() as usize;
+        }
     } else {
         crate::e9_mark!(b'H');
     }
@@ -444,21 +448,20 @@ fn detect() -> CpuInfo {
     crate::e9_mark!(b'J');
     let (max_ext, _, _, _) = cpuid(0x8000_0000, 0);
     crate::e9_mark!(b'K');
-    if max_ext >= 0x8000_0001 {
-        let (_eax_e, _ebx_e, ecx_e, edx_e) = cpuid(0x8000_0001, 0);
-        if edx_e & (1 << 20) != 0 {
+    if let Some(ext) = cpu.get_extended_processor_and_feature_identifiers() {
+        if ext.has_execute_disable() {
             features |= CpuFeatures::NX;
         }
-        if edx_e & (1 << 26) != 0 {
+        if ext.has_1gib_pages() {
             features |= CpuFeatures::PAGES_1G;
         }
-        if edx_e & (1 << 27) != 0 {
+        if ext.has_rdtscp() {
             features |= CpuFeatures::RDTSCP;
         }
-        if edx_e & (1 << 29) != 0 {
+        if ext.has_64bit_mode() {
             features |= CpuFeatures::LONG_MODE;
         }
-        if ecx_e & (1 << 2) != 0 {
+        if ext.has_svm() {
             features |= CpuFeatures::SVM;
         }
     }
@@ -505,7 +508,7 @@ fn detect() -> CpuInfo {
         supported_xcr0,
         xsave_size_current,
         xsave_size_max,
-        family,
+        family: family_full,
         model,
         stepping,
         model_name,
@@ -593,24 +596,26 @@ fn xsave_size_for_info(info: &CpuInfo, xcr0: u64) -> usize {
         // Fast path: requesting all components : use the ECX upper-bound.
         return info.xsave_size_max.max(576);
     }
-    let mut size = 576usize; // legacy area (512) + xsave header (64)
-    for comp in 2..64 {
-        if xcr0 & (1u64 << comp) == 0 {
-            continue;
-        }
-        let (eax, ebx, ecx, _edx) = super::cpuid(0x0D, comp);
-        // ECX bit 0: component managed via XCR0 (0) or IA32_XSS (1).
-        // Skip supervisor states : not saved by a user-space XCR0 mask.
-        if ecx & 1 != 0 {
-            continue;
-        }
-        let comp_size = eax as usize;
-        let comp_offset = ebx as usize;
-        if comp_size != 0 {
-            size = size.max(comp_offset.saturating_add(comp_size));
+    xsave_area_size(xcr0, info.xsave_size_max)
+}
+
+/// Walk CPUID leaf 0x0D for the components in `xcr0` (skipping supervisor
+/// states managed via IA32_XSS) and return the save-area size, clamped to
+/// `max_bytes` and floored at 576 (legacy area + XSAVE header).
+fn xsave_area_size(xcr0: u64, max_bytes: usize) -> usize {
+    let mut size = 576usize;
+    if let Some(es) = raw_cpuid::CpuId::new().get_extended_state_info() {
+        for st in es.iter() {
+            if xcr0 & (1u64 << st.subleaf) == 0 || !st.is_in_xcr0() {
+                continue;
+            }
+            let comp_size = st.size() as usize;
+            if comp_size != 0 {
+                size = size.max((st.offset() as usize).saturating_add(comp_size));
+            }
         }
     }
-    size.min(info.xsave_size_max).max(576)
+    size.min(max_bytes).max(576)
 }
 
 /// Compute the XSAVE area size needed for a given XCR0 mask.
@@ -625,31 +630,12 @@ pub fn xsave_size_for_xcr0(xcr0: u64) -> usize {
     }
 
     // Enumerate each enabled XCR0 component via CPUID leaf 0xD sub-leaves.
-    // Sub-leaf n returns offset (EBX) and size (EAX) for component n.
     // The total save area is max(offset + size) across all enabled components.
     // NOTE: this walks CPUID per component : do not call from context-switch
     // or task-creation hot paths; precompute profiles instead.
     // The ceiling is xsave_size_max (CPUID.0D.0:ECX), valid for any mask;
     // EBX would only be valid for the XCR0 currently programmed.
-    let mut size = 576usize; // legacy area (512) + xsave header (64)
-    for comp in 2..64 {
-        if xcr0 & (1u64 << comp) == 0 {
-            continue;
-        }
-        let (eax, ebx, ecx, _edx) = super::cpuid(0x0D, comp);
-        // ECX bit 0: component managed via XCR0 (0) or IA32_XSS (1).
-        // Skip supervisor states : they are not saved by XSAVE/XRSTOR
-        // with a user-space XCR0 mask.
-        if ecx & 1 != 0 {
-            continue;
-        }
-        let comp_size = eax as usize;
-        let comp_offset = ebx as usize;
-        if comp_size != 0 {
-            size = size.max(comp_offset.saturating_add(comp_size));
-        }
-    }
-    size.min(h.xsave_size_max).max(576)
+    xsave_area_size(xcr0, h.xsave_size_max)
 }
 
 /// Return the host's default XCR0 mask from the lock-free cache, falling back
@@ -663,39 +649,22 @@ pub fn host_default_xcr0_fast() -> u64 {
     host_default_xcr0()
 }
 
-/// Return the host's default XCR0 mask (all supported features).
-/// Safe to call before `init()` : returns `XCR0_X87 | XCR0_SSE` if not yet initialized.
-///
-/// Try to read the TSC frequency from CPUID leaf 0x15 (Time Stamp Counter and
-/// Core Crystal Clock Information).  Returns kHz, or None if not available.
+/// Read the TSC frequency from CPUID leaf 0x15 (Time Stamp Counter and Core
+/// Crystal Clock Information). Returns kHz, or `None` if the leaf is absent or
+/// the core-crystal ratio is not enumerated.
 ///
 /// This is the preferred method on Intel/AMD CPUs that support invariant TSC.
 /// Linux uses this as its primary TSC calibration source.
 pub fn tsc_frequency_khz() -> Option<u64> {
-    let max_leaf = super::cpuid(0, 0).0;
-    if max_leaf < 0x15 {
-        //  TSC frequency from CPUID leaf 0x15
-        return None;
-    }
-    let (eax, ebx, ecx, _edx) = super::cpuid(0x15, 0);
-    let core_crystal_hz = ecx as u64;
-
-    // If the core crystal clock is known, compute TSC frequency.
-    if core_crystal_hz != 0 {
-        let denom = eax as u64;
-        let num = ebx as u64;
-        if denom != 0 {
-            // TSC freq = core_crystal_hz * num / denom / 1_000
-            // Use checked arithmetic to avoid silent overflow.
-            return core_crystal_hz
-                .checked_mul(num)?
-                .checked_div(denom)?
-                .checked_div(1_000);
-        }
-    }
-    None
+    // `tsc_frequency()` is in Hz; the public API reports kHz.
+    raw_cpuid::CpuId::new()
+        .get_tsc_info()?
+        .tsc_frequency()?
+        .checked_div(1_000)
 }
 
+/// Return the host's default XCR0 mask (all supported features).
+/// Safe to call before `init()` : returns `XCR0_X87 | XCR0_SSE` if not yet initialized.
 pub fn host_default_xcr0() -> u64 {
     if INITIALIZED.load(Ordering::Acquire) {
         HOST_CPU
