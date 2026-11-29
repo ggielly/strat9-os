@@ -866,11 +866,11 @@ fn core_code(error: CoreError) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::vec::Vec;
     use vasistas_protocol::{
         Rect, CURSOR_SHAPE_POINTER, FEATURES_KNOWN, FLAG_FULL_DAMAGE, WINDOW_ACTION_MAXIMIZE,
         WINDOW_ACTION_RAISE,
     };
-    use std::vec::Vec;
 
     use crate::backend::{Layer, RegionHandle};
 
@@ -1191,7 +1191,9 @@ mod tests {
                 stride: 64 * 4,
             },
         );
-        server.handle(peer, &message, &mut transport).expect("alloc");
+        server
+            .handle(peer, &message, &mut transport)
+            .expect("alloc");
         let reply = transport.messages.pop().expect("error reply");
         assert_eq!(error_code_of(&reply), ERROR_QUOTA);
         assert_eq!(server.core().stats().used_bytes, buffer_bytes as usize);
