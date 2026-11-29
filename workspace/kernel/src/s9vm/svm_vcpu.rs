@@ -171,9 +171,9 @@ unsafe fn fpu_restore(area: *mut u8, xsave: bool) {
 }
 
 /// Order-2 buddy allocation (16 KiB) for the I/O permission map.
-const IOPM_ORDER: usize = 2;
+const IOPM_ORDER: u8 = 2;
 /// Order-1 buddy allocation (8 KiB) for the MSR permission map.
-const MSRPM_ORDER: usize = 1;
+const MSRPM_ORDER: u8 = 1;
 
 /// Allocates a zeroed 4 KiB frame.
 fn alloc_page() -> Result<PhysFrame, SvmVcpuError> {
@@ -190,7 +190,7 @@ fn alloc_page() -> Result<PhysFrame, SvmVcpuError> {
 }
 
 /// Allocates a permission map of `1 << order` pages with every bit set.
-fn alloc_intercept_all_map(order: usize, bytes: usize) -> Result<PhysFrame, SvmVcpuError> {
+fn alloc_intercept_all_map(order: u8, bytes: usize) -> Result<PhysFrame, SvmVcpuError> {
     let frame = crate::sync::with_irqs_disabled(|token| crate::memory::buddy::alloc(token, order))
         .map_err(|_| SvmVcpuError::OutOfMemory)?;
     let base = crate::memory::phys_to_virt(frame.start_address.as_u64()) as *mut u8;
@@ -335,6 +335,11 @@ impl SvmVcpu {
     /// The guest state as of the last exit.
     pub fn guest(&self) -> &GuestState {
         &self.guest
+    }
+
+    /// ASID of this vCPU.
+    pub fn asid(&self) -> u32 {
+        self.asid
     }
 
     /// True once the guest has been entered at least once.
@@ -695,7 +700,7 @@ fn free_page(frame: PhysFrame) {
     crate::sync::with_irqs_disabled(|token| crate::memory::free_frame(token, frame));
 }
 
-fn free_map(frame: PhysFrame, order: usize) {
+fn free_map(frame: PhysFrame, order: u8) {
     crate::sync::with_irqs_disabled(|token| crate::memory::buddy::free(token, frame, order));
 }
 
