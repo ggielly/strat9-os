@@ -158,6 +158,8 @@ const fn next_generation(generation: u32) -> u32 {
 
 /// True when `rect` is non-empty and lies inside a `width x height` surface.
 fn rect_in_bounds(rect: &Rect, width: u32, height: u32) -> bool {
+    // CHECKED: origin/extent promoted to i64 before the sum; negatives are
+    // rejected by `rect.x >= 0` / `rect.y >= 0`.
     rect.x >= 0
         && rect.y >= 0
         && rect.w > 0
@@ -190,6 +192,8 @@ fn surface_rect(surface: &Surface) -> Rect {
 
 /// Intersection of `rect` with the `width x height` output, `None` if empty.
 fn clip_rect(rect: &Rect, width: u32, height: u32) -> Option<Rect> {
+    // CHECKED: every sum is i64 (an i32 origin plus a u32 extent cannot
+    // overflow i64), then clamped to the u32 output before the casts.
     let x0 = rect.x.max(0) as i64;
     let y0 = rect.y.max(0) as i64;
     let x1 = (rect.x as i64)
@@ -310,7 +314,12 @@ impl<B: Backend> DisplayCore<B> {
             output_height: TILE_ROWS * TILE_HEIGHT,
             zlist: [(SessionId::from_raw(0), SurfaceId::from_raw(0)); MAX_Z],
             zlen: 0,
-            screen_dirty: [Rect { x: 0, y: 0, w: 0, h: 0 }; MAX_SCREEN_DIRTY],
+            screen_dirty: [Rect {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+            }; MAX_SCREEN_DIRTY],
             screen_dirty_len: 0,
         }
     }
@@ -372,10 +381,11 @@ impl<B: Backend> DisplayCore<B> {
             ptr::addr_of_mut!((*this).pixel_quota).write(PIXEL_QUOTA_BYTES);
             ptr::addr_of_mut!((*this).output_width).write(TILE_COLUMNS * TILE_WIDTH);
             ptr::addr_of_mut!((*this).output_height).write(TILE_ROWS * TILE_HEIGHT);
-            let zlist =
-                ptr::addr_of_mut!((*this).zlist).cast::<(SessionId, SurfaceId)>();
+            let zlist = ptr::addr_of_mut!((*this).zlist).cast::<(SessionId, SurfaceId)>();
             for index in 0..MAX_Z {
-                zlist.add(index).write((SessionId::from_raw(0), SurfaceId::from_raw(0)));
+                zlist
+                    .add(index)
+                    .write((SessionId::from_raw(0), SurfaceId::from_raw(0)));
             }
             ptr::addr_of_mut!((*this).zlen).write(0);
             let screen_dirty = ptr::addr_of_mut!((*this).screen_dirty).cast::<Rect>();
@@ -441,8 +451,8 @@ impl<B: Backend> DisplayCore<B> {
         }
         // Capture every surface before the session is dropped: each leaves
         // the z order and the visible ones repaint the area they covered.
-        let mut removed = [(SurfaceId::from_raw(0), false, Rect::default());
-            MAX_SURFACES_PER_SESSION];
+        let mut removed =
+            [(SurfaceId::from_raw(0), false, Rect::default()); MAX_SURFACES_PER_SESSION];
         let mut removed_len = 0usize;
         for surface in session.surfaces.iter().flatten() {
             removed[removed_len] = (surface.id, surface.hidden, surface_rect(surface));
@@ -551,6 +561,7 @@ impl<B: Backend> DisplayCore<B> {
                 freed += buffer.as_ref().map_or(0, |buffer| buffer.bytes);
             }
         }
+        // CHECKED: refund uses `checked_sub`; a wrapped total rejects.
         let new_used = session
             .used_bytes
             .checked_sub(freed)
@@ -597,6 +608,8 @@ impl<B: Backend> DisplayCore<B> {
         let index = self.session_slot(session_id)?;
         let session = self.sessions[index].as_mut().ok_or(CoreError::NoSession)?;
         let slot = surface_index(session, surface_id)?;
+        // CHECKED: `check_dimensions` bounds both extents; the serial uses
+        // `checked_add` and rejects overflow with BadState.
         check_dimensions(width, height)?;
         check_format(format)?;
         let surface = session.surfaces[slot]
@@ -645,7 +658,16 @@ impl<B: Backend> DisplayCore<B> {
         let index = self.session_slot(session_id)?;
         let session = self.sessions[index].as_mut().ok_or(CoreError::NoSession)?;
         let slot = surface_index(session, surface_id)?;
+        // CHECKED: extents are bounded by `check_dimensions`; the client
+        // origin is combined with the extent in i64 before any cast. A rect
+        // whose half-open end leaves the i32 range is rejected rather than
+        // clamped, so a huge origin can never silently place the surface.
         check_dimensions(width, height)?;
+        if (x as i64) + (width as i64) > i32::MAX as i64
+            || (y as i64) + (height as i64) > i32::MAX as i64
+        {
+            return Err(CoreError::BadDimensions);
+        }
         check_format(format)?;
         let x_max = (self.output_width - 1).min(i32::MAX as u32) as i32;
         let y_max = (self.output_height - 1).min(i32::MAX as u32) as i32;
@@ -770,6 +792,8 @@ impl<B: Backend> DisplayCore<B> {
     /// A full queue collapses to the single whole-output rect, which covers
     /// everything previously queued.
     fn push_screen_dirty(&mut self, rect: Rect) {
+        // CHECKED: `clip_rect` promotes to i64 and clamps to the u32 output;
+        // the full-rect fallback uses the same validated output dimensions.
         let Some(clipped) = clip_rect(&rect, self.output_width, self.output_height) else {
             return;
         };
@@ -855,11 +879,14 @@ impl<B: Backend> DisplayCore<B> {
         }; MAX_Z];
         let mut count = 0usize;
         for &(session_id, surface_id) in self.zlist[..self.zlen].iter().rev() {
-            let Some(session) = self.sessions.iter().flatten().find(|s| s.id == session_id)
-            else {
+            let Some(session) = self.sessions.iter().flatten().find(|s| s.id == session_id) else {
                 continue;
             };
-            let Some(surface) = session.surfaces.iter().flatten().find(|s| s.id == surface_id)
+            let Some(surface) = session
+                .surfaces
+                .iter()
+                .flatten()
+                .find(|s| s.id == surface_id)
             else {
                 continue;
             };
@@ -931,6 +958,8 @@ impl<B: Backend> DisplayCore<B> {
         if stride < minimum_stride || stride % 4 != 0 {
             return Err(CoreError::BadStride);
         }
+        // CHECKED: wire stride/height are u32; the product is computed in u64,
+        // then converted with `usize::try_from` so a 32-bit host cannot wrap.
         let bytes = (stride as u64)
             .checked_mul(height as u64)
             .and_then(|bytes| usize::try_from(bytes).ok())
@@ -944,6 +973,8 @@ impl<B: Backend> DisplayCore<B> {
         if per_surface >= crate::MAX_BUFFERS_PER_SURFACE {
             return Err(CoreError::Limit);
         }
+        // CHECKED: quota additions are `checked_add`; an overflow rejects the
+        // buffer instead of saturating into a silently accepted geometry.
         let used = session
             .used_bytes
             .checked_add(bytes)
@@ -951,7 +982,9 @@ impl<B: Backend> DisplayCore<B> {
         if used > pixel_quota {
             return Err(CoreError::Quota);
         }
-        if global_budget != 0 && total_used.saturating_add(bytes) > global_budget {
+        if global_budget != 0
+            && total_used.checked_add(bytes).ok_or(CoreError::Quota)? > global_budget
+        {
             return Err(CoreError::Quota);
         }
         let slot = session
@@ -1010,6 +1043,7 @@ impl<B: Backend> DisplayCore<B> {
         }
         let buffer = session.buffers[slot].as_ref().ok_or(CoreError::NoBuffer)?;
         let (bytes, region) = (buffer.bytes, buffer.region);
+        // CHECKED: refund uses `checked_sub`; a wrapped total rejects.
         let new_used = session
             .used_bytes
             .checked_sub(bytes)
@@ -1052,6 +1086,7 @@ impl<B: Backend> DisplayCore<B> {
             }
             (buffer.bytes, buffer.region)
         };
+        // CHECKED: refund uses `checked_sub`; a wrapped total rejects.
         let new_used = session
             .used_bytes
             .checked_sub(bytes)
@@ -1127,6 +1162,9 @@ impl<B: Backend> DisplayCore<B> {
             {
                 return Err(CoreError::BadFlags);
             }
+            // CHECKED: `check_extent` sums origin+extent in i64 (rejecting
+            // i32-range overflow) and `rect_in_bounds` compares in i64; the
+            // count is bounded before any slice is formed.
             for rect in commit.rects() {
                 rect.check_extent().map_err(|_| CoreError::BadDimensions)?;
                 if !rect_in_bounds(rect, surface.width, surface.height) {
@@ -1270,7 +1308,10 @@ impl<B: Backend> DisplayCore<B> {
                     rect_count += 1;
                 }
             }
-            Damage::Rects { count, rects: stored } => {
+            Damage::Rects {
+                count,
+                rects: stored,
+            } => {
                 for rect in &stored[..count as usize] {
                     if !rect_in_bounds(rect, width, height) {
                         return Err(CoreError::BadDimensions);
@@ -1283,8 +1324,7 @@ impl<B: Backend> DisplayCore<B> {
                         w: rect.w,
                         h: rect.h,
                     };
-                    if let Some(clipped) =
-                        clip_rect(&screen, self.output_width, self.output_height)
+                    if let Some(clipped) = clip_rect(&screen, self.output_width, self.output_height)
                     {
                         rects[rect_count] = clipped;
                         rect_count += 1;
@@ -1460,12 +1500,17 @@ impl<B: Backend> DisplayCore<B> {
     /// the point wins, with or without a current image. Destroyed surfaces
     /// never stay in the z order, so they cannot be picked.
     pub fn surface_at(&self, x: u32, y: u32) -> Option<(SessionId, SurfaceId)> {
+        // CHECKED: each subtraction runs only after `x >= surface.x` /
+        // `y >= surface.y`, so it cannot underflow; no sum is formed.
         for &(session_id, surface_id) in self.zlist[..self.zlen].iter() {
-            let Some(session) = self.sessions.iter().flatten().find(|s| s.id == session_id)
-            else {
+            let Some(session) = self.sessions.iter().flatten().find(|s| s.id == session_id) else {
                 continue;
             };
-            let Some(surface) = session.surfaces.iter().flatten().find(|s| s.id == surface_id)
+            let Some(surface) = session
+                .surfaces
+                .iter()
+                .flatten()
+                .find(|s| s.id == surface_id)
             else {
                 continue;
             };
@@ -3003,23 +3048,14 @@ mod tests {
                     let ly = layer.y as i64;
                     let x0 = (rect.x as i64).max(lx);
                     let y0 = (rect.y as i64).max(ly);
-                    let x1 = ((rect.x as i64) + rect.w as i64)
-                        .min(lx + self.region_w as i64);
-                    let y1 = ((rect.y as i64) + rect.h as i64)
-                        .min(ly + self.region_h as i64);
-                    if x0 < 0
-                        || y0 < 0
-                        || x1 <= x0
-                        || y1 <= y0
-                        || x1 > W as i64
-                        || y1 > H as i64
-                    {
+                    let x1 = ((rect.x as i64) + rect.w as i64).min(lx + self.region_w as i64);
+                    let y1 = ((rect.y as i64) + rect.h as i64).min(ly + self.region_h as i64);
+                    if x0 < 0 || y0 < 0 || x1 <= x0 || y1 <= y0 || x1 > W as i64 || y1 > H as i64 {
                         continue;
                     }
                     for y in y0..y1 {
                         for x in x0..x1 {
-                            let src_index =
-                                ((y - ly) * self.region_w as i64 + (x - lx)) as usize;
+                            let src_index = ((y - ly) * self.region_w as i64 + (x - lx)) as usize;
                             let dst_index = (y * W as i64 + x) as usize;
                             self.front[dst_index] = self.src[src_index];
                         }
@@ -3268,7 +3304,10 @@ mod tests {
             }
         );
         let record = core.surface(session, surface).unwrap();
-        assert_eq!((record.x, record.y, record.width, record.height), (0, 599, 16, 16));
+        assert_eq!(
+            (record.x, record.y, record.width, record.height),
+            (0, 599, 16, 16)
+        );
         assert_eq!(record.configure_serial, 1);
         assert!(record.full_damage_next);
 
@@ -3362,12 +3401,24 @@ mod tests {
             Ok(None)
         );
         assert!(core.surface(session, surface).unwrap().hidden);
-        assert_eq!(core.surface_at(1, 1), None, "hidden surfaces are not picked");
+        assert_eq!(
+            core.surface_at(1, 1),
+            None,
+            "hidden surfaces are not picked"
+        );
         let (_, len) = core.layers_bottom_to_top();
         assert_eq!(len, 0, "hidden surfaces are not composited");
         let (rects, count) = core.take_screen_dirty();
         assert_eq!(count, 1, "the covered area repaints");
-        assert_eq!(rects[0], Rect { x: 0, y: 0, w: W, h: H });
+        assert_eq!(
+            rects[0],
+            Rect {
+                x: 0,
+                y: 0,
+                w: W,
+                h: H
+            }
+        );
 
         assert_eq!(
             core.window_action(session, surface, WINDOW_ACTION_RESTORE),
@@ -3400,13 +3451,32 @@ mod tests {
             }
         );
         let record = core.surface(session, surface).unwrap();
-        assert_eq!((record.x, record.y, record.width, record.height), (0, 0, 640, 480));
+        assert_eq!(
+            (record.x, record.y, record.width, record.height),
+            (0, 0, 640, 480)
+        );
         assert_eq!(record.configure_serial, 1);
         // The covered and the revealed rects are queued, in that order.
         let (rects, count) = core.take_screen_dirty();
         assert_eq!(count, 2);
-        assert_eq!(rects[0], Rect { x: 0, y: 0, w: W, h: H });
-        assert_eq!(rects[1], Rect { x: 0, y: 0, w: 640, h: 480 });
+        assert_eq!(
+            rects[0],
+            Rect {
+                x: 0,
+                y: 0,
+                w: W,
+                h: H
+            }
+        );
+        assert_eq!(
+            rects[1],
+            Rect {
+                x: 0,
+                y: 0,
+                w: 640,
+                h: 480
+            }
+        );
     }
 
     #[test]
@@ -3450,7 +3520,11 @@ mod tests {
         let (layers, len) = core.layers_bottom_to_top();
         assert_eq!(len, 2, "only surfaces with a current image composite");
         // The z order is c, b, a top first: the reversed walk yields a, c.
-        assert_eq!(layers[0].region.raw(), 0, "bottom layer is the first created");
+        assert_eq!(
+            layers[0].region.raw(),
+            0,
+            "bottom layer is the first created"
+        );
         assert_eq!(layers[1].region.raw(), 1, "top layer is the last created");
         assert_eq!((layers[0].x, layers[0].y), (0, 0));
 
@@ -3473,15 +3547,39 @@ mod tests {
             .unwrap();
         let (rects, count) = core.take_screen_dirty();
         assert_eq!(count, 2);
-        assert_eq!(rects[0], Rect { x: 0, y: 0, w: W, h: H });
-        assert_eq!(rects[1], Rect { x: 40, y: 20, w: W, h: H });
+        assert_eq!(
+            rects[0],
+            Rect {
+                x: 0,
+                y: 0,
+                w: W,
+                h: H
+            }
+        );
+        assert_eq!(
+            rects[1],
+            Rect {
+                x: 40,
+                y: 20,
+                w: W,
+                h: H
+            }
+        );
         assert_eq!(core.take_screen_dirty().1, 0, "take drains");
 
         // Destroying a visible surface queues its covered rect once.
         core.destroy_surface(session, surface).unwrap();
         let (rects, count) = core.take_screen_dirty();
         assert_eq!(count, 1);
-        assert_eq!(rects[0], Rect { x: 40, y: 20, w: W, h: H });
+        assert_eq!(
+            rects[0],
+            Rect {
+                x: 40,
+                y: 20,
+                w: W,
+                h: H
+            }
+        );
 
         // An overfull queue collapses to the whole output.
         let surface = add_surface(&mut core, session);
@@ -3499,6 +3597,92 @@ mod tests {
                 w: TILE_COLUMNS * TILE_WIDTH,
                 h: TILE_ROWS * TILE_HEIGHT,
             }
+        );
+    }
+
+    #[test]
+    fn hostile_damage_rects_are_rejected_without_panicking() {
+        let (mut core, session) = new_core();
+        let surface = add_surface(&mut core, session);
+        let first = add_buffer(&mut core, session, surface);
+        core.commit(session, surface, &commit_body(first, 0, 1))
+            .unwrap();
+        core.frame_done(session, surface, first, 1).unwrap();
+        let second = add_buffer(&mut core, session, surface);
+
+        let hostile = [
+            // Negative origin: rejected by `rect_in_bounds` before any sum.
+            Rect {
+                x: i32::MIN,
+                y: 0,
+                w: 1,
+                h: 1,
+            },
+            // Extent wraps the i32 range: `check_extent` rejects it.
+            Rect {
+                x: 0,
+                y: 0,
+                w: u32::MAX,
+                h: 1,
+            },
+            // `y + h` leaves the i32 range: `check_extent` rejects it.
+            Rect {
+                x: 0,
+                y: i32::MAX,
+                w: 1,
+                h: u32::MAX,
+            },
+        ];
+        for rect in hostile {
+            let mut commit = commit_body(second, 0, 2);
+            commit.rect_count = 1;
+            commit.rects[0] = rect;
+            assert_rejected_unchanged(
+                &mut core,
+                session,
+                surface,
+                &commit,
+                CoreError::BadDimensions,
+            );
+        }
+
+        // A huge origin with a maximum-width surface is rejected, not clamped
+        // into a bogus placement.
+        assert_eq!(
+            core.set_geometry(
+                session,
+                surface,
+                i32::MAX,
+                0,
+                MAX_SURFACE_DIM,
+                MAX_SURFACE_DIM,
+                FORMAT_XRGB8888
+            ),
+            Err(CoreError::BadDimensions)
+        );
+    }
+
+    #[test]
+    fn quota_accounting_rejects_overflow_instead_of_saturating() {
+        let (mut core, session) = new_core();
+        let surface = add_surface(&mut core, session);
+        let index = core.session_slot(session).unwrap();
+
+        // `used_bytes + len` at half of `usize` exceeds the quota: reject.
+        core.sessions[index].as_mut().unwrap().used_bytes = usize::MAX / 2;
+        core.set_pixel_quota(usize::MAX / 2);
+        assert_eq!(
+            core.allocate_buffer(session, surface, W, H, FORMAT_XRGB8888, STRIDE),
+            Err(CoreError::Quota)
+        );
+
+        // A near-maximum charge makes the addition itself overflow: still a
+        // rejection, never a panic and never a saturated acceptance.
+        core.sessions[index].as_mut().unwrap().used_bytes = usize::MAX - 1;
+        core.set_pixel_quota(usize::MAX);
+        assert_eq!(
+            core.allocate_buffer(session, surface, W, H, FORMAT_XRGB8888, STRIDE),
+            Err(CoreError::Quota)
         );
     }
 }
