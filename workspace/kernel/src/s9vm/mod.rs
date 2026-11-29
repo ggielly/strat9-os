@@ -39,7 +39,9 @@
 //! | [`exit`] | exit decoding and classification | yes |
 //! | [`svm_caps`] | AMD-V capability decoding | yes |
 //! | [`svm_vmcb`] | AMD VMCB layout, exit decoding | yes |
+//! | [`svm_state`] | `GuestState` <-> VMCB translation, permission maps | yes |
 //! | [`svm`] | AMD-V activation and `vmrun` world switch | no |
+//! | [`svm_vcpu`] | AMD-V vCPU (VMCB, FPU switch, injection) | no |
 //!
 //! # Initialization cycle
 //!
@@ -94,6 +96,8 @@ pub mod selftest;
 pub mod smp;
 pub mod svm;
 pub mod svm_caps;
+pub mod svm_state;
+pub mod svm_vcpu;
 pub mod svm_vmcb;
 pub mod system;
 pub mod timing;
