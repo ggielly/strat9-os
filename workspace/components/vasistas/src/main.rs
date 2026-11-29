@@ -1177,6 +1177,10 @@ fn main_loop(server_port: usize, display: Screen) -> ! {
     server.core_mut().backend_mut().clear_screen();
     let mut iterations: u64 = 0;
     let mut focused: Option<(SessionId, SurfaceId)> = None;
+    // P1-7: implicit server-side pointer capture: the surface that took the
+    // primary press keeps receiving motion and the release until the button
+    // comes back up. No protocol change, no client cooperation.
+    let mut capture: Option<(SessionId, SurfaceId)> = None;
     // Vasistas is the active display server: it subscribes and takes input
     // focus as soon as it is bound. console-admin is the rescue path when
     // Vasistas is absent, so a missing input service is not fatal here.
@@ -1262,6 +1266,8 @@ fn main_loop(server_port: usize, display: Screen) -> ! {
                         let peer_session = server.session_of(peer);
                         let _ = server.disconnect(peer);
                         forget_focus(&mut focused, peer_session);
+                        // The capture, if any, died with that peer's surfaces.
+                        forget_focus(&mut capture, peer_session);
                         if let Some((_, mut transport)) = peers[index].take() {
                             transport.close();
                         }
@@ -1297,7 +1303,7 @@ fn main_loop(server_port: usize, display: Screen) -> ! {
                     transport.fault();
                     if transport.end_turn() {
                         log_text(b"vasistas: peer fault limit, disconnecting");
-                        drop_peer(server, peers, &mut focused, index, false);
+                        drop_peer(server, peers, &mut focused, &mut capture, index, false);
                     }
                 }
                 continue;
@@ -1355,11 +1361,11 @@ fn main_loop(server_port: usize, display: Screen) -> ! {
             let peer_session = server.session_of(peer);
             if over_budget {
                 log_text(b"vasistas: peer fault limit, disconnecting");
-                drop_peer(server, peers, &mut focused, slot, false);
+                drop_peer(server, peers, &mut focused, &mut capture, slot, false);
                 continue;
             }
             if dead || peer_session.is_none() {
-                drop_peer(server, peers, &mut focused, slot, dead);
+                drop_peer(server, peers, &mut focused, &mut capture, slot, dead);
             }
             // A first accepted commit takes input focus while nobody holds it.
             if focused.is_none() && opcode == Opcode::COMMIT.value() {
@@ -1394,7 +1400,7 @@ fn main_loop(server_port: usize, display: Screen) -> ! {
             if !transport.dead {
                 continue;
             }
-            drop_peer(server, peers, &mut focused, index, true);
+            drop_peer(server, peers, &mut focused, &mut capture, index, true);
         }
 
         // Geometry changes (move/minimize/restore/maximize/raise/lower) mark
@@ -1426,6 +1432,19 @@ fn main_loop(server_port: usize, display: Screen) -> ! {
             }
         }
 
+        // P1-7: an implicit capture dies with its surface. MINIMIZE hides it
+        // and DESTROY frees it; re-validating once per turn means a release
+        // that can never arrive cannot pin motion to a dead target. This also
+        // covers a surface destroyed by a peer message handled above.
+        if let Some((session, surface)) = capture {
+            if !matches!(
+                server.core().surface(session, surface),
+                Ok(record) if !record.hidden && !record.destroyed
+            ) {
+                capture = None;
+            }
+        }
+
         // The client mapping dies with its process; freed once per iteration
         // (including after a dead-peer disconnect, which retires regions) so
         // an idle server never keeps them alive.
@@ -1454,6 +1473,9 @@ fn main_loop(server_port: usize, display: Screen) -> ! {
                             vasistas_protocol::INPUT_RESET_SERVICE_CHANGED,
                         );
                         focused = None;
+                        // The input port is gone: no release can ever arrive,
+                        // so an active capture must not outlive it.
+                        capture = None;
                         input_failed = true;
                         break;
                     }
@@ -1480,6 +1502,7 @@ fn main_loop(server_port: usize, display: Screen) -> ! {
                                 server,
                                 peers,
                                 &mut focused,
+                                &mut capture,
                                 focus_epoch,
                                 &record.event,
                                 record.text,
@@ -1573,7 +1596,10 @@ fn frame_object(payload: &[u8]) -> u64 {
     u64::from_le_bytes(bytes)
 }
 
-/// Drop `focused` when it names `session` (its peer went away).
+/// Drop `slot` when it names `session` (its peer went away).
+///
+/// Used for both `focused` and the P1-7 `capture`: same `(session, surface)`
+/// shape, same invalidation rule.
 fn forget_focus(focused: &mut Option<(SessionId, SurfaceId)>, session: Option<SessionId>) {
     if let (Some((focus, _)), Some(session)) = (*focused, session) {
         if focus == session {
@@ -1590,6 +1616,7 @@ fn drop_peer(
     server: &mut Server<DisplayBackend>,
     peers: &mut [Option<(PeerId, PeerTransport)>; MAX_PEERS],
     focused: &mut Option<(SessionId, SurfaceId)>,
+    capture: &mut Option<(SessionId, SurfaceId)>,
     index: usize,
     dead: bool,
 ) {
@@ -1601,6 +1628,9 @@ fn drop_peer(
         let _ = server.disconnect(peer);
     }
     forget_focus(focused, peer_session);
+    // P1-7: a capture naming a surface of this session is stale; dropping it
+    // here keeps the next motion from being routed to a vanished peer.
+    forget_focus(capture, peer_session);
     let stats = server.core().stats();
     log(&format_args!(
         "vasistas: drop peer dead={} session={} sessions={} surfaces={} buffers={} used_bytes={}",
@@ -1760,6 +1790,7 @@ fn handle_input(
     server: &mut Server<DisplayBackend>,
     peers: &mut [Option<(PeerId, PeerTransport)>; MAX_PEERS],
     focused: &mut Option<(SessionId, SurfaceId)>,
+    capture: &mut Option<(SessionId, SurfaceId)>,
     focus_epoch: u32,
     event: &NormalizedEvent,
     text: [u8; input_protocol::INPUT_TEXT_LEN],
@@ -1790,6 +1821,36 @@ fn handle_input(
                 )
             };
             let (x, y) = server.backend_mut().move_cursor(x, y);
+            // P1-7 implicit capture: while a primary button is held, motion
+            // keeps flowing to the surface that took the press even once the
+            // pointer has left it. Coordinates are surface-local and saturate
+            // at the surface edge (a drag cannot report past the boundary).
+            if let Some((session, surface)) = *capture {
+                let live = matches!(
+                    server.core().surface(session, surface),
+                    Ok(record) if !record.hidden && !record.destroyed
+                );
+                if live {
+                    if let (Ok(origin), Ok(shape)) = (
+                        server.core().surface_origin(session, surface),
+                        server.core().surface(session, surface),
+                    ) {
+                        let local_x = (i64::from(x) - i64::from(origin.0))
+                            .clamp(0, i64::from(shape.width.saturating_sub(1)));
+                        let local_y = (i64::from(y) - i64::from(origin.1))
+                            .clamp(0, i64::from(shape.height.saturating_sub(1)));
+                        let mut record = record;
+                        record.flags = INPUT_FLAG_ABSOLUTE;
+                        record.value = local_x as i32;
+                        record.code = local_y as u16;
+                        send_input(server, peers, session, surface, record, focus_epoch);
+                    }
+                    return;
+                }
+                // Stale target (destroyed, hidden or its peer gone): drop the
+                // capture and fall back to ordinary picking below.
+                *capture = None;
+            }
             let Some((session, surface)) = server.core().surface_at(x, y) else {
                 return;
             };
@@ -1811,6 +1872,16 @@ fn handle_input(
         }
         INPUT_EVENT_POINTER_BUTTON => {
             let (x, y) = server.backend().cursor_pos();
+            let primary = event.code == 0;
+            // A primary release always ends the implicit capture, and it goes
+            // to the surface that took the press: forwarding it to whatever is
+            // under the pointer would hand a half-drag to another client.
+            if primary && event.value == 0 {
+                if let Some(captured) = capture.take() {
+                    send_input(server, peers, captured.0, captured.1, record, focus_epoch);
+                    return;
+                }
+            }
             if let Some(target) = server.core().surface_at(x, y) {
                 // INVARIANT: a client always learns the press position before
                 // the press. Clients track the pointer from MOTION only, so a
@@ -1839,6 +1910,11 @@ fn handle_input(
                     *focused = Some(target);
                 }
                 send_input(server, peers, target.0, target.1, record, focus_epoch);
+                // P1-7: the surface that accepted a primary press grabs the
+                // pointer until the matching release.
+                if primary && event.value != 0 {
+                    *capture = Some(target);
+                }
             }
         }
         INPUT_EVENT_KEY | INPUT_EVENT_TEXT => {
