@@ -50,7 +50,14 @@ pub struct PanelEntry<'a> {
 pub trait Theme {
     fn metrics(&self) -> serenity::Metrics;
     fn palette(&self) -> &'static serenity::Palette;
-    fn paint_desktop<T: serenity::Target>(&self, t: &mut T, rect: serenity::Rect);
+    /// Paint the backdrop. `wallpaper` is an optional image and its mode;
+    /// themes that treat the backdrop as part of their identity ignore it.
+    fn paint_desktop<T: serenity::Target>(
+        &self,
+        t: &mut T,
+        rect: serenity::Rect,
+        wallpaper: Option<(serenity::Image, serenity::WallpaperMode)>,
+    );
     fn paint_window_frame<T: serenity::Target>(
         &self,
         t: &mut T,
@@ -120,8 +127,23 @@ impl Theme for Serenity {
         &serenity::DEFAULT_PALETTE
     }
 
-    fn paint_desktop<T: serenity::Target>(&self, t: &mut T, rect: serenity::Rect) {
-        serenity::paint_desktop(t, rect);
+    fn paint_desktop<T: serenity::Target>(
+        &self,
+        t: &mut T,
+        rect: serenity::Rect,
+        wallpaper: Option<(serenity::Image, serenity::WallpaperMode)>,
+    ) {
+        match wallpaper {
+            Some((image, mode)) => {
+                // Clear first: Center/Stretch/Fill do not necessarily cover the
+                // whole rect, and an uncovered pixel must show the desktop
+                // colour, never the previous frame (SerenityOS paints the
+                // wallpaper over a cleared screen).
+                serenity::paint_desktop(t, rect);
+                serenity::paint_wallpaper(t, rect, image, mode);
+            }
+            None => serenity::paint_desktop(t, rect),
+        }
     }
 
     fn paint_window_frame<T: serenity::Target>(
@@ -238,7 +260,14 @@ impl Theme for Cde {
         &CDE_PALETTE
     }
 
-    fn paint_desktop<T: serenity::Target>(&self, t: &mut T, _rect: serenity::Rect) {
+    fn paint_desktop<T: serenity::Target>(
+        &self,
+        t: &mut T,
+        _rect: serenity::Rect,
+        _wallpaper: Option<(serenity::Image, serenity::WallpaperMode)>,
+    ) {
+        // The CDE CobbleRound backdrop is part of the CDE look, not a user
+        // wallpaper, so the parameter is deliberately ignored.
         // The CDE backdrop is tiled over the whole target, not just `rect`.
         cde::draw_backdrop(t);
     }
