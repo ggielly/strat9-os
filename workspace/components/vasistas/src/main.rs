@@ -126,7 +126,8 @@ const FAULT_WINDOW_LIMIT: u32 = 4;
 const FAULT_WINDOW_NS: u64 = 1_000_000_000;
 /// Largest complete wire message, equal to `IpcMessage::PAYLOAD_CAPACITY`.
 const MAX_MESSAGE: usize = 1008;
-/// Software cursor side, in pixels (hotspot at the top-left corner).
+/// Software cursor side, in pixels. The click point of each shape is given by
+/// [`CURSOR_HOTSPOTS`], not by the table's top-left corner.
 const CURSOR_SIZE: u32 = 16;
 /// One 16x16 XRGB8888 save-under buffer (the only copy kept to restore the
 /// pixels hidden by the software cursor).
@@ -153,9 +154,18 @@ const RESCUE_RESERVE_BYTES: u64 = 32 * 1024 * 1024;
 /// Smallest pixel budget offered to the core (A.6).
 const MIN_GLOBAL_BUDGET_BYTES: u64 = 8 * 1024 * 1024;
 
+/// Click point of each [`CURSOR_SHAPES`] entry, in the shape's pixel grid.
+///
+/// Like SerenityOS `CursorParams`, the logical pointer position is the hotspot
+/// and the painted shape is offset by it. 0: AIX `left_ptr` tip at table
+/// `(1, 1)` (the glyph has a one-pixel margin); 1: text caret bar at column 7,
+/// first drawn row 1; 2: hand fingertip at row 0/1, column 6.
+const CURSOR_HOTSPOTS: [(i32, i32); 3] = [(1, 1), (7, 1), (6, 0)];
+
 /// Software cursor, one byte per pixel: `0` transparent, `1` black border,
-/// `2` white fill. Drawn at the pointer hotspot `(0, 0)`. One 16x16 table per
-/// A.3.1 shape: 0 default arrow, 1 text caret, 2 pointer hand.
+/// `2` white fill. One 16x16 table per A.3.1 shape: 0 default arrow, 1 text
+/// caret, 2 pointer hand. The click point of each table is in
+/// [`CURSOR_HOTSPOTS`].
 const CURSOR_SHAPES: [[[u8; 16]; 16]; 3] = [
     // 0: AIX X11 `left_ptr` (cursor font glyph 68 + mask 69): black core,
     // white outline. The glyph has a one-pixel margin, so the tip is at (1,1).
@@ -292,8 +302,32 @@ impl DisplayBackend {
         (self.cursor_x, self.cursor_y)
     }
 
-    /// Visible part of a 16x16 cursor at `(x, y)`, clipped to the screen.
-    fn cursor_rect(&self, x: u32, y: u32) -> Option<Rect> {
+    /// Top-left corner at which the current shape is painted, derived from the
+    /// logical pointer position by subtracting the shape hotspot.
+    ///
+    /// The subtraction happens in `i32` so a hotspot can push the shape past
+    /// the top/left edge without underflow; the result is then clamped to the
+    /// screen and only then cast to `u32`.
+    fn cursor_origin(&self) -> (u32, u32) {
+        let (hotspot_x, hotspot_y) = CURSOR_HOTSPOTS[self.cursor_shape.min(2) as usize];
+        let x = self.cursor_x as i32 - hotspot_x;
+        let y = self.cursor_y as i32 - hotspot_y;
+        let x = x.max(0) as u32;
+        let y = y.max(0) as u32;
+        (
+            x.min(self.screen.width.saturating_sub(1)),
+            y.min(self.screen.height.saturating_sub(1)),
+        )
+    }
+
+    /// Visible part of the cursor shape, clipped to the screen.
+    ///
+    /// Invariant (a): the returned rect is exactly the visible part of the
+    /// shape, i.e. the intersection of `[origin, origin + 16)` with the screen.
+    /// Every caller (save-under, paint, `DMG2`) uses this one rect, so the
+    /// pixels written, the pixels saved and the pixels reported coincide.
+    fn cursor_rect(&self) -> Option<Rect> {
+        let (x, y) = self.cursor_origin();
         if x >= self.screen.width || y >= self.screen.height {
             return None;
         }
@@ -309,6 +343,9 @@ impl DisplayBackend {
 
     /// Save the framebuffer pixels under `rect` (the cursor rectangle) so the
     /// cursor can be erased later without keeping a full-screen backbuffer.
+    ///
+    /// Invariant (b): `rect` is exactly [`Self::cursor_rect`], the visible part
+    /// of the shape, so every painted pixel is saved and no stray pixel is.
     fn save_cursor(&mut self, rect: Rect) {
         let stride = self.screen.stride as usize;
         let row_bytes = rect.w as usize * 4;
@@ -329,13 +366,15 @@ impl DisplayBackend {
 
     /// Restore the pixels hidden by the painted cursor, if any.
     ///
+    /// Invariant (c): restores exactly [`Self::cursor_rect`] and only when the
+    /// save-under is valid (`cursor_saved`), mirroring [`Self::save_cursor`].
     /// Leaves the framebuffer cursor-free and the cursor marked as not drawn.
     fn restore_cursor(&mut self) {
         if !self.cursor_saved {
             self.cursor_drawn = false;
             return;
         }
-        if let Some(rect) = self.cursor_rect(self.cursor_x, self.cursor_y) {
+        if let Some(rect) = self.cursor_rect() {
             let stride = self.screen.stride as usize;
             let row_bytes = rect.w as usize * 4;
             let mut offset = 0usize;
@@ -356,8 +395,14 @@ impl DisplayBackend {
     }
 
     /// Paint the selected cursor shape over the framebuffer, clipped to `rect`.
-    fn paint_cursor(&mut self, x: u32, y: u32, rect: Rect) {
+    ///
+    /// Invariant (d): writes only [`Self::cursor_rect`]; the origin comes from
+    /// [`Self::cursor_origin`] and the loops are bounded by that same rect, so
+    /// no pixel outside the saved area is touched.
+    fn paint_cursor(&mut self, rect: Rect) {
+        debug_assert_eq!(self.cursor_rect(), Some(rect));
         let stride = self.screen.stride as usize;
+        let (x, y) = self.cursor_origin();
         let shape = &CURSOR_SHAPES[self.cursor_shape.min(2) as usize];
         for row in rect.y..(rect.y as u32 + rect.h) as i32 {
             let shape = &shape[(row as u32 - y) as usize];
@@ -381,11 +426,11 @@ impl DisplayBackend {
 
     /// Save-under then draw the cursor at its current position.
     fn paint_cursor_now(&mut self) {
-        let Some(rect) = self.cursor_rect(self.cursor_x, self.cursor_y) else {
+        let Some(rect) = self.cursor_rect() else {
             return;
         };
         self.save_cursor(rect);
-        self.paint_cursor(self.cursor_x, self.cursor_y, rect);
+        self.paint_cursor(rect);
         self.cursor_drawn = true;
     }
 
@@ -400,14 +445,14 @@ impl DisplayBackend {
             return (x, y);
         }
         let old = if self.cursor_drawn {
-            self.cursor_rect(self.cursor_x, self.cursor_y)
+            self.cursor_rect()
         } else {
             None
         };
         self.restore_cursor();
         self.cursor_x = x;
         self.cursor_y = y;
-        let new = self.cursor_rect(x, y);
+        let new = self.cursor_rect();
         self.paint_cursor_now();
         let mut damage = DamageSet::<MAX_DAMAGE_RECTS>::empty();
         if let Some(rect) = old {
@@ -523,7 +568,7 @@ impl DisplayBackend {
         self.paint_cursor_now();
         let mut damage = DamageSet::<MAX_DAMAGE_RECTS>::empty();
         damage.include(screen);
-        if let Some(cursor) = self.cursor_rect(self.cursor_x, self.cursor_y) {
+        if let Some(cursor) = self.cursor_rect() {
             damage.include(cursor);
         }
         self.send_damage_set(&damage);
@@ -756,7 +801,7 @@ impl Backend for DisplayBackend {
 
         let mut damage = DamageSet::<MAX_DAMAGE_RECTS>::empty();
         let cursor = if cursor_was_drawn {
-            self.cursor_rect(self.cursor_x, self.cursor_y)
+            self.cursor_rect()
         } else {
             None
         };
@@ -835,6 +880,9 @@ impl Backend for DisplayBackend {
             return;
         }
         let was_drawn = self.cursor_drawn;
+        // Hotspots differ per shape, so restoring the old shape and painting
+        // the new one can touch two different rects; damage both.
+        let old = if was_drawn { self.cursor_rect() } else { None };
         self.restore_cursor();
         let was_shape = self.cursor_shape;
         self.cursor_shape = shape;
@@ -845,11 +893,19 @@ impl Backend for DisplayBackend {
         if !was_drawn {
             return;
         }
-        let Some(rect) = self.cursor_rect(self.cursor_x, self.cursor_y) else {
+        let Some(rect) = self.cursor_rect() else {
             return;
         };
         self.paint_cursor_now();
-        self.send_damage(&[rect]);
+        let mut rects = [Rect::default(); 2];
+        let mut count = 0;
+        if let Some(old) = old {
+            rects[count] = old;
+            count += 1;
+        }
+        rects[count] = rect;
+        count += 1;
+        self.send_damage(&rects[..count]);
     }
 }
 
