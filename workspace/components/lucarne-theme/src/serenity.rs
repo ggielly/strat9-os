@@ -37,7 +37,7 @@
 //! Everything clips to both the target bounds and the drawn rect, uses only
 //! `core`, and never allocates or panics on degenerate rects.
 
-use crate::text;
+use crate::{text, PanelEntry};
 
 /// A rectangle, matching SerenityOS' integer `IntRect` (right/bottom are
 /// inclusive).
@@ -124,6 +124,9 @@ pub struct Palette {
     pub inactive_title_shadow: u32,
     pub inactive_title_stripes: u32,
     pub hover_highlight: u32,
+    /// Default text colour drawn on `base` surfaces (`BaseText` in
+    /// `Default.ini`).
+    pub base_text: u32,
 }
 
 pub const DEFAULT_PALETTE: Palette = Palette {
@@ -145,6 +148,7 @@ pub const DEFAULT_PALETTE: Palette = Palette {
     inactive_title_shadow: 0x4c4c4c,
     inactive_title_stripes: 0x808080,
     hover_highlight: 0xe3dfdb,
+    base_text: 0x000000,
 };
 
 pub fn active_palette() -> &'static Palette {
@@ -257,7 +261,7 @@ fn clamp_u32(v: i64) -> u32 {
 /* Clipping primitives                                                       */
 /* ------------------------------------------------------------------------- */
 
-fn put_clipped<T: Target>(t: &mut T, clip: Rect, x: i64, y: i64, color: u32) {
+fn put_clipped<T: Target + ?Sized>(t: &mut T, clip: Rect, x: i64, y: i64, color: u32) {
     if x < 0 || y < 0 || x > u32::MAX as i64 || y > u32::MAX as i64 {
         return;
     }
@@ -275,7 +279,7 @@ fn put_clipped<T: Target>(t: &mut T, clip: Rect, x: i64, y: i64, color: u32) {
 }
 
 /// Clamp an inclusive line span to `clip`, then to the target.
-fn clamp_span<T: Target>(t: &T, clip: Rect, a: i64, b: i64, is_x: bool) -> Option<(i64, i64)> {
+fn clamp_span<T: Target + ?Sized>(t: &T, clip: Rect, a: i64, b: i64, is_x: bool) -> Option<(i64, i64)> {
     let lo = if is_x { clip.x } else { clip.y } as i64;
     let hi = if is_x {
         clip.x as i64 + clip.w as i64
@@ -292,7 +296,7 @@ fn clamp_span<T: Target>(t: &T, clip: Rect, a: i64, b: i64, is_x: bool) -> Optio
     }
 }
 
-fn fill_rect<T: Target>(t: &mut T, clip: Rect, r: Rect, color: u32) {
+fn fill_rect<T: Target + ?Sized>(t: &mut T, clip: Rect, r: Rect, color: u32) {
     if r.w == 0 || r.h == 0 {
         return;
     }
@@ -315,7 +319,7 @@ fn fill_rect<T: Target>(t: &mut T, clip: Rect, r: Rect, color: u32) {
     }
 }
 
-fn hline<T: Target>(t: &mut T, clip: Rect, x0: i64, x1: i64, y: i64, color: u32) {
+fn hline<T: Target + ?Sized>(t: &mut T, clip: Rect, x0: i64, x1: i64, y: i64, color: u32) {
     if let Some((x0, x1)) = clamp_span(t, clip, x0, x1, true) {
         let mut x = x0;
         while x <= x1 {
@@ -325,7 +329,7 @@ fn hline<T: Target>(t: &mut T, clip: Rect, x0: i64, x1: i64, y: i64, color: u32)
     }
 }
 
-fn vline<T: Target>(t: &mut T, clip: Rect, x: i64, y0: i64, y1: i64, color: u32) {
+fn vline<T: Target + ?Sized>(t: &mut T, clip: Rect, x: i64, y0: i64, y1: i64, color: u32) {
     if let Some((y0, y1)) = clamp_span(t, clip, y0, y1, false) {
         let mut y = y0;
         while y <= y1 {
@@ -490,7 +494,12 @@ pub fn paint_window_frame<T: Target>(
     }
 }
 
-fn fill_rect_with_horizontal_gradient<T: Target>(t: &mut T, r: Rect, start: u32, end: u32) {
+fn fill_rect_with_horizontal_gradient<T: Target + ?Sized>(
+    t: &mut T,
+    r: Rect,
+    start: u32,
+    end: u32,
+) {
     if r.w == 0 || r.h == 0 {
         return;
     }
@@ -630,7 +639,7 @@ pub fn paint_title_button<T: Target>(
 }
 
 /// Minimal 1px bevel for ordinary widgets (`paint_frame`, RaisedBox/SunkenBox).
-pub fn paint_bevel<T: Target>(t: &mut T, rect: Rect, raised: bool) {
+pub fn paint_bevel<T: Target + ?Sized>(t: &mut T, rect: Rect, raised: bool) {
     if rect.w == 0 || rect.h == 0 {
         return;
     }
@@ -648,6 +657,732 @@ pub fn paint_bevel<T: Target>(t: &mut T, rect: Rect, raised: bool) {
     vline(t, rect, x0, y0 + 1, y1, top_left);
     hline(t, rect, x0, x1, y1, bottom_right);
     vline(t, rect, x1, y0, y1 - 1, bottom_right);
+}
+
+/* ------------------------------------------------------------------------- */
+/* ClassicStylePainter widgets                                               */
+/* ------------------------------------------------------------------------- */
+
+/// `Gfx::FrameStyle` subset used by `paint_frame` (no `NoFrame`/`Window`: the
+/// window chrome has its own painter).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FrameStyle {
+    RaisedBox,
+    SunkenBox,
+    RaisedContainer,
+    SunkenContainer,
+    RaisedPanel,
+    SunkenPanel,
+    Plain,
+}
+
+/// Draw the four bevel edges the way `ClassicStylePainter::paint_frame` does:
+/// top and bottom end one pixel short, the right edge sits at `x + w - 1`.
+fn paint_edges<T: Target + ?Sized>(t: &mut T, r: Rect, top_left: u32, bottom_right: u32) {
+    if r.w < 2 || r.h < 2 {
+        return;
+    }
+    let x0 = r.x as i64;
+    let y0 = r.y as i64;
+    let x1 = rect_right(r);
+    let y1 = rect_bottom(r);
+    hline(t, r, x0, x1 - 1, y0, top_left);
+    hline(t, r, x0, x1 - 1, y1 - 1, bottom_right);
+    vline(t, r, x0, y0 + 1, y1 - 2, top_left);
+    vline(t, r, x1 - 1, y0, y1 - 2, bottom_right);
+}
+
+/// `ClassicStylePainter::paint_frame`.
+pub fn paint_frame<T: Target + ?Sized>(
+    t: &mut T,
+    rect: Rect,
+    palette: &Palette,
+    style: FrameStyle,
+) {
+    if rect.w < 2 || rect.h < 2 {
+        return;
+    }
+    let light = palette.threed_highlight;
+    let mut dark = palette.threed_shadow1;
+    if style == FrameStyle::RaisedContainer {
+        dark = palette.threed_shadow2;
+    }
+    let (top_left, bottom_right) = match style {
+        FrameStyle::RaisedBox | FrameStyle::RaisedContainer | FrameStyle::RaisedPanel => {
+            (light, dark)
+        }
+        FrameStyle::SunkenBox | FrameStyle::SunkenContainer | FrameStyle::SunkenPanel => {
+            (dark, light)
+        }
+        FrameStyle::Plain => (dark, dark),
+    };
+    paint_edges(t, rect, top_left, bottom_right);
+
+    if style == FrameStyle::RaisedContainer || style == FrameStyle::SunkenContainer {
+        let (inner_tl, inner_br) = if style == FrameStyle::RaisedContainer {
+            (palette.button, palette.threed_shadow1)
+        } else {
+            (palette.threed_shadow2, palette.button)
+        };
+        paint_edges(t, shrink(rect, 2, 2), inner_tl, inner_br);
+    }
+
+    if style == FrameStyle::RaisedBox || style == FrameStyle::SunkenBox {
+        paint_edges(t, shrink(rect, 2, 2), bottom_right, top_left);
+    }
+}
+
+fn shrink(r: Rect, dx: u32, dy: u32) -> Rect {
+    Rect {
+        x: clamp_i32(r.x as i64 + dx as i64),
+        y: clamp_i32(r.y as i64 + dy as i64),
+        w: r.w.saturating_sub(2 * dx),
+        h: r.h.saturating_sub(2 * dy),
+    }
+}
+
+/// `ClassicStylePainter::paint_button` for the `Normal` style
+/// (`paint_button_new`). `checked` has no caller here, so the pressed branch
+/// doubles for it.
+pub fn paint_button<T: Target + ?Sized>(
+    t: &mut T,
+    a_rect: Rect,
+    palette: &Palette,
+    pressed: bool,
+    hovered: bool,
+    enabled: bool,
+    focused: bool,
+) {
+    if a_rect.w < 2 || a_rect.h < 2 {
+        return;
+    }
+    let button_color = if hovered && enabled {
+        palette.hover_highlight
+    } else {
+        palette.button
+    };
+
+    // Focused/default: 1 px shadow outline around the whole button, then the
+    // bevel is drawn two pixels in.
+    let rect = if focused {
+        let x0 = a_rect.x as i64;
+        let y0 = a_rect.y as i64;
+        let x1 = rect_right(a_rect);
+        let y1 = rect_bottom(a_rect);
+        hline(t, a_rect, x0, x1, y0, palette.threed_shadow2);
+        hline(t, a_rect, x0, x1, y1, palette.threed_shadow2);
+        vline(t, a_rect, x0, y0, y1, palette.threed_shadow2);
+        vline(t, a_rect, x1, y0, y1, palette.threed_shadow2);
+        shrink(a_rect, 2, 2)
+    } else {
+        a_rect
+    };
+    if rect.w < 2 || rect.h < 2 {
+        return;
+    }
+    let x0 = rect.x as i64;
+    let y0 = rect.y as i64;
+    let x1 = rect_right(rect);
+    let y1 = rect_bottom(rect);
+
+    if pressed {
+        fill_rect(
+            t,
+            rect,
+            Rect {
+                x: clamp_i32(x0 + 1),
+                y: clamp_i32(y0 + 1),
+                w: rect.w - 2,
+                h: rect.h - 2,
+            },
+            button_color,
+        );
+
+        // Top shadow.
+        hline(t, rect, x0, x1 - 1, y0, palette.threed_shadow2);
+        vline(t, rect, x0, y0, y1 - 1, palette.threed_shadow2);
+        // Sunken shadow.
+        hline(t, rect, x0 + 1, x1 - 2, y0 + 1, palette.threed_shadow1);
+        vline(t, rect, x0 + 1, y0 + 2, y1 - 2, palette.threed_shadow1);
+        // Outer highlight.
+        hline(t, rect, x0, x1, y1, palette.threed_highlight);
+        vline(t, rect, x1, y0, y1 - 1, palette.threed_highlight);
+        // Inner highlight.
+        hline(t, rect, x0 + 1, x1 - 1, y1 - 1, palette.button);
+        vline(t, rect, x1 - 1, y0 + 1, y1 - 2, palette.button);
+    } else {
+        fill_rect(t, rect, rect, button_color);
+
+        // Top highlight.
+        hline(t, rect, x0, x1 - 1, y0, palette.threed_highlight);
+        vline(t, rect, x0, y0, y1 - 1, palette.threed_highlight);
+        // Outer shadow.
+        hline(t, rect, x0, x1, y1, palette.threed_shadow2);
+        vline(t, rect, x1, y0, y1 - 1, palette.threed_shadow2);
+        // Inner shadow.
+        hline(t, rect, x0 + 1, x1 - 1, y1 - 1, palette.threed_shadow1);
+        vline(t, rect, x1 - 1, y0 + 1, y1 - 2, palette.threed_shadow1);
+    }
+}
+
+fn inverted(c: u32) -> u32 {
+    !c & 0x00ff_ffff
+}
+
+/// `ClassicStylePainter::paint_progressbar`, horizontal only.
+pub fn paint_progressbar<T: Target + ?Sized>(
+    t: &mut T,
+    rect: Rect,
+    palette: &Palette,
+    min: i32,
+    max: i32,
+    value: i32,
+    text: Option<&str>,
+) {
+    if rect.w == 0 || rect.h == 0 {
+        return;
+    }
+    fill_rect_with_horizontal_gradient(t, rect, palette.active_border1, palette.active_border2);
+
+    let text_w = text.map_or(0, |s| s.len()) as i64 * 8;
+    let text_x = rect.x as i64 + (rect.w as i64 - text_w) / 2;
+
+    // Shadow at +1/+1, foreground at the origin, both clipped to the gradient.
+    if let Some(text) = text {
+        text::draw_text_clipped(
+            t,
+            rect,
+            (text_x + 1) as i32,
+            rect.y + 1,
+            text,
+            palette.base_text,
+            i64::MAX,
+        );
+        text::draw_text_clipped(
+            t,
+            rect,
+            text_x as i32,
+            rect.y,
+            text,
+            inverted(palette.base_text),
+            i64::MAX,
+        );
+    }
+
+    let range = max as i64 - min as i64;
+    let progress = if range <= 0 {
+        0
+    } else {
+        (value as i64 - min as i64).clamp(0, range)
+    };
+    let filled = if range <= 0 {
+        0
+    } else {
+        (progress * rect.w as i64 / range).clamp(0, rect.w as i64)
+    };
+    let hole = Rect {
+        x: clamp_i32(rect.x as i64 + filled),
+        y: rect.y,
+        w: (rect.w as i64 - filled).max(0) as u32,
+        h: rect.h,
+    };
+    if hole.w == 0 {
+        return;
+    }
+    fill_rect(t, hole, hole, palette.base);
+    if let Some(text) = text {
+        text::draw_text_clipped(
+            t,
+            hole,
+            text_x as i32,
+            rect.y,
+            text,
+            palette.base_text,
+            i64::MAX,
+        );
+    }
+}
+
+// `s_checked_bitmap` of `ClassicStylePainter` (9x9).
+const CHECK: [u16; 9] = [
+    0x000, 0x002, 0x006, 0x00e, 0x0dc, 0x0f8, 0x0e0, 0x020, 0x000,
+];
+
+/// `ClassicStylePainter::paint_check_box`.
+pub fn paint_check_box<T: Target + ?Sized>(
+    t: &mut T,
+    rect: Rect,
+    palette: &Palette,
+    enabled: bool,
+    checked: bool,
+    pressed: bool,
+) {
+    if rect.w == 0 || rect.h == 0 {
+        return;
+    }
+    fill_rect(
+        t,
+        rect,
+        rect,
+        if enabled { palette.base } else { palette.window },
+    );
+    paint_frame(t, rect, palette, FrameStyle::SunkenContainer);
+
+    if pressed {
+        let inner = shrink(rect, 4, 4);
+        if inner.w >= 2 && inner.h >= 2 {
+            let x0 = inner.x as i64;
+            let y0 = inner.y as i64;
+            let x1 = rect_right(inner);
+            let y1 = rect_bottom(inner);
+            hline(t, inner, x0, x1, y0, 0x00808080);
+            hline(t, inner, x0, x1, y1, 0x00808080);
+            vline(t, inner, x0, y0, y1, 0x00808080);
+            vline(t, inner, x1, y0, y1, 0x00808080);
+        }
+    }
+
+    if checked {
+        let ox = rect.x as i64 + (rect.w as i64 - 9) / 2;
+        let oy = rect.y as i64 + (rect.h as i64 - 9) / 2;
+        let color = if enabled {
+            palette.base_text
+        } else {
+            palette.threed_shadow1
+        };
+        for (row, bits) in CHECK.iter().enumerate() {
+            for col in 0..9i64 {
+                if *bits & (1u16 << (8 - col)) != 0 {
+                    put_clipped(t, rect, ox + col, oy + row as i64, color);
+                }
+            }
+        }
+    }
+}
+
+/// Pixel arcs of `ClassicStylePainter::paint_radio_button`.
+const OUTER_TOP_LEFT: [(i64, i64); 16] = [
+    (1, 9),
+    (1, 8),
+    (0, 7),
+    (0, 6),
+    (0, 5),
+    (0, 4),
+    (1, 3),
+    (1, 2),
+    (2, 1),
+    (3, 1),
+    (4, 0),
+    (5, 0),
+    (6, 0),
+    (7, 0),
+    (8, 1),
+    (9, 1),
+];
+const OUTER_BOTTOM_RIGHT: [(i64, i64); 16] = [
+    (10, 2),
+    (10, 3),
+    (11, 4),
+    (11, 5),
+    (11, 6),
+    (11, 7),
+    (10, 8),
+    (10, 9),
+    (9, 10),
+    (8, 10),
+    (7, 11),
+    (6, 11),
+    (5, 11),
+    (4, 11),
+    (3, 10),
+    (2, 10),
+];
+const INNER_TOP_LEFT: [(i64, i64); 17] = [
+    (2, 8),
+    (1, 7),
+    (1, 6),
+    (1, 5),
+    (1, 4),
+    (2, 3),
+    (2, 2),
+    (3, 2),
+    (3, 2),
+    (3, 2),
+    (3, 2),
+    (4, 1),
+    (5, 1),
+    (6, 1),
+    (7, 1),
+    (8, 2),
+    (9, 2),
+];
+const INNER_BOTTOM_RIGHT: [(i64, i64); 14] = [
+    (9, 3),
+    (10, 4),
+    (10, 5),
+    (10, 6),
+    (10, 7),
+    (9, 8),
+    (9, 9),
+    (8, 9),
+    (7, 10),
+    (6, 10),
+    (5, 10),
+    (4, 10),
+    (3, 9),
+    (2, 9),
+];
+const PRESSED_CIRCLE: [(i64, i64); 20] = [
+    (3, 3),
+    (4, 2),
+    (5, 2),
+    (6, 2),
+    (7, 2),
+    (8, 3),
+    (9, 4),
+    (9, 5),
+    (9, 6),
+    (9, 7),
+    (8, 8),
+    (7, 9),
+    (6, 9),
+    (5, 9),
+    (4, 9),
+    (3, 8),
+    (2, 7),
+    (2, 6),
+    (2, 5),
+    (2, 4),
+];
+const CHECKED_CIRCLE: [(i64, i64); 12] = [
+    (5, 4),
+    (6, 4),
+    (4, 5),
+    (5, 5),
+    (6, 5),
+    (7, 5),
+    (4, 6),
+    (5, 6),
+    (6, 6),
+    (7, 6),
+    (5, 7),
+    (6, 7),
+];
+
+/// `ClassicStylePainter::paint_radio_button` (fixed 12x12).
+pub fn paint_radio_button<T: Target + ?Sized>(
+    t: &mut T,
+    a_rect: Rect,
+    palette: &Palette,
+    checked: bool,
+    pressed: bool,
+) {
+    let rect = Rect {
+        x: a_rect.x,
+        y: a_rect.y,
+        w: 12,
+        h: 12,
+    };
+    let x0 = rect.x as i64;
+    let y0 = rect.y as i64;
+    if x0 < 0 || y0 < 0 {
+        return;
+    }
+    fill_rect(t, rect, shrink(rect, 4, 4), palette.base);
+    let set = |t: &mut T, points: &[(i64, i64)], color: u32| {
+        for (dx, dy) in points {
+            put_clipped(t, rect, x0 + dx, y0 + dy, color);
+        }
+    };
+    set(t, &OUTER_TOP_LEFT, palette.threed_shadow1);
+    set(t, &OUTER_BOTTOM_RIGHT, palette.threed_highlight);
+    set(t, &INNER_TOP_LEFT, palette.threed_shadow2);
+    set(t, &INNER_BOTTOM_RIGHT, palette.button);
+    if pressed {
+        set(t, &PRESSED_CIRCLE, palette.threed_shadow1);
+    }
+    if checked {
+        set(t, &CHECKED_CIRCLE, palette.base_text);
+    }
+}
+
+/// A sunken text entry: `Base` fill, `SunkenBox` frame, 8x16 text and a 1 px
+/// caret at the cursor glyph.
+pub fn paint_text_field<T: Target + ?Sized>(
+    t: &mut T,
+    rect: Rect,
+    palette: &Palette,
+    text: &str,
+    cursor: usize,
+) {
+    if rect.w == 0 || rect.h == 0 {
+        return;
+    }
+    fill_rect(t, rect, rect, palette.base);
+    paint_frame(t, rect, palette, FrameStyle::SunkenBox);
+    let tx = rect.x as i64 + 2;
+    let ty = rect.y + ((rect.h as i64 - 16) / 2) as i32;
+    text::draw_text_clipped(
+        t,
+        rect,
+        tx as i32,
+        ty,
+        text,
+        palette.base_text,
+        rect.x as i64 + rect.w as i64,
+    );
+    let caret_x = tx + cursor as i64 * 8;
+    vline(
+        t,
+        rect,
+        caret_x,
+        rect.y as i64 + 2,
+        rect_bottom(rect) - 2,
+        palette.base_text,
+    );
+}
+
+/// Title-bar / window icon.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WindowIcon {
+    Terminal,
+    FileManager,
+    Generic,
+}
+
+const TERMINAL_ICON: &[u8; 1024] =
+    include_bytes!("../assets/serenity/icons/terminal.rgba");
+const FILE_MANAGER_ICON: &[u8; 1024] =
+    include_bytes!("../assets/serenity/icons/file-manager.rgba");
+const GENERIC_ICON: &[u8; 1024] = include_bytes!("../assets/serenity/icons/window.rgba");
+
+/// Decode one of the 16x16 RGBA8888 assets, source-over, clipped to `rect`.
+pub fn paint_window_icon<T: Target + ?Sized>(t: &mut T, rect: Rect, icon: WindowIcon) {
+    let data = match icon {
+        WindowIcon::Terminal => TERMINAL_ICON,
+        WindowIcon::FileManager => FILE_MANAGER_ICON,
+        WindowIcon::Generic => GENERIC_ICON,
+    };
+    for y in 0..16i64 {
+        for x in 0..16i64 {
+            let i = ((y * 16 + x) * 4) as usize;
+            let px = rect.x as i64 + x;
+            let py = rect.y as i64 + y;
+            if px < 0 || py < 0 || px >= u32::MAX as i64 || py >= u32::MAX as i64 {
+                continue;
+            }
+            put_rgba(
+                t,
+                px as u32,
+                py as u32,
+                data[i],
+                data[i + 1],
+                data[i + 2],
+                data[i + 3],
+            );
+        }
+    }
+}
+
+/// Height of the menu row under the title bar (`max(20, 16 + 6)`).
+pub fn menubar_height() -> u32 {
+    22
+}
+
+/// Paint the menu row of `frame`: button-coloured strip, labels left-aligned
+/// with 16 px padding. Labels are decorative for now.
+pub fn paint_menubar<T: Target + ?Sized>(
+    t: &mut T,
+    frame: Rect,
+    labels: &[&str],
+    palette: &Palette,
+) {
+    let m = DEFAULT_METRICS;
+    let b = m.border as i64;
+    let rect = Rect {
+        x: clamp_i32(frame.x as i64 + b),
+        y: clamp_i32(frame.y as i64 + b + m.title_h as i64 + 1),
+        w: frame.w.saturating_sub(2 * m.border),
+        h: menubar_height(),
+    };
+    if rect.w == 0 || rect.h == 0 {
+        return;
+    }
+    fill_rect(t, rect, rect, palette.button);
+    let ty = rect.y + ((rect.h as i64 - 16) / 2) as i32;
+    let mut x = rect.x as i64 + 16;
+    for label in labels {
+        text::draw_text_clipped(
+            t,
+            rect,
+            x as i32,
+            ty,
+            label,
+            palette.base_text,
+            rect.x as i64 + rect.w as i64,
+        );
+        x += label.len() as i64 * 8 + 16;
+        if x >= rect.x as i64 + rect.w as i64 {
+            break;
+        }
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Bottom panel (taskbar)                                                    */
+/* ------------------------------------------------------------------------- */
+
+/// Serenity taskbar height.
+pub const TASKBAR_H: u32 = 22;
+/// Launcher button width and height, inset 2 px from the left of the band.
+const LAUNCHER_W: u32 = 68;
+const LAUNCHER_H: u32 = 18;
+const LAUNCHER_INSET: u32 = 2;
+/// Window entry geometry: 160 px max each, 2 px gap, 18 px tall.
+const ENTRY_MAX_W: u32 = 160;
+const ENTRY_MIN_W: u32 = 16;
+const ENTRY_GAP: u32 = 2;
+const ENTRY_H: u32 = 18;
+/// Right inset so the last entry never touches the screen edge.
+const ENTRY_INSET: u32 = 2;
+/// Space between the launcher and the first entry.
+const ENTRY_LEAD: u32 = 4;
+
+fn panel_band(screen: Rect) -> Option<Rect> {
+    if screen.h < TASKBAR_H || screen.w == 0 {
+        return None;
+    }
+    Some(Rect {
+        x: screen.x,
+        y: clamp_i32(screen.y as i64 + screen.h as i64 - TASKBAR_H as i64),
+        w: screen.w,
+        h: TASKBAR_H,
+    })
+}
+
+/// Launcher rect of the taskbar, inset 2 px from the band's left edge.
+pub fn panel_launcher_rect(screen: Rect) -> Option<Rect> {
+    let band = panel_band(screen)?;
+    if band.w < LAUNCHER_INSET + LAUNCHER_W + LAUNCHER_INSET {
+        return None;
+    }
+    Some(Rect {
+        x: clamp_i32(band.x as i64 + LAUNCHER_INSET as i64),
+        y: band.y + (TASKBAR_H - LAUNCHER_H) as i32 / 2,
+        w: LAUNCHER_W,
+        h: LAUNCHER_H,
+    })
+}
+
+/// Entry `index` of `count` along the taskbar. Entries that would cross the
+/// right inset return `None`, so the last one never overflows the panel.
+pub fn panel_entry_rect(screen: Rect, count: usize, index: usize) -> Option<Rect> {
+    let band = panel_band(screen)?;
+    if index >= count {
+        return None;
+    }
+    let x = band.x as i64
+        + (LAUNCHER_INSET + LAUNCHER_W + ENTRY_LEAD) as i64
+        + index as i64 * (ENTRY_MAX_W + ENTRY_GAP) as i64;
+    let right_limit = band.x as i64 + band.w as i64 - ENTRY_INSET as i64;
+    let avail = right_limit - x;
+    if avail < ENTRY_MIN_W as i64 {
+        return None;
+    }
+    Some(Rect {
+        x: clamp_i32(x),
+        y: band.y + (TASKBAR_H - ENTRY_H) as i32 / 2,
+        w: (avail as u32).min(ENTRY_MAX_W),
+        h: ENTRY_H,
+    })
+}
+
+/// Longest prefix of `s` that fits in `max` 8 px glyphs.
+fn truncate_glyphs(s: &str, max: usize) -> &str {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => &s[..i],
+        None => s,
+    }
+}
+
+/// Raised bevel using `shadow` on the bottom/right edges.
+fn paint_raised<T: Target + ?Sized>(t: &mut T, r: Rect, pal: &Palette, shadow: u32) {
+    let x0 = r.x as i64;
+    let y0 = r.y as i64;
+    let x1 = rect_right(r);
+    let y1 = rect_bottom(r);
+    fill_rect(t, r, r, pal.button);
+    hline(t, r, x0, x1 - 1, y0, pal.threed_highlight);
+    vline(t, r, x0, y0 + 1, y1 - 1, pal.threed_highlight);
+    hline(t, r, x0, x1, y1, shadow);
+    vline(t, r, x1, y0, y1 - 1, shadow);
+}
+
+/// Paint the Serenity taskbar: button-coloured band with a 1 px top
+/// highlight, the launcher button, then one bevel per window entry.
+pub fn paint_panel<T: Target + ?Sized>(
+    t: &mut T,
+    screen: Rect,
+    entries: &[PanelEntry<'_>],
+    clock: Option<&str>,
+) {
+    let Some(band) = panel_band(screen) else {
+        return;
+    };
+    let pal = active_palette();
+    fill_rect(t, band, band, pal.button);
+    hline(
+        t,
+        band,
+        band.x as i64,
+        rect_right(band),
+        band.y as i64,
+        pal.threed_highlight,
+    );
+
+    if let Some(l) = panel_launcher_rect(screen) {
+        paint_raised(t, l, pal, pal.threed_shadow2);
+        let label = "Terminal";
+        let text_w = label.len() as i64 * 8;
+        let tx = l.x as i64 + (l.w as i64 - text_w) / 2;
+        text::draw_text(t, tx as i32, l.y + 1, label, 0x000000);
+    }
+
+    for (i, entry) in entries.iter().enumerate() {
+        let Some(r) = panel_entry_rect(screen, entries.len(), i) else {
+            continue;
+        };
+        paint_bevel(t, r, !entry.active);
+        let color = if entry.active {
+            // Sunken segment: title-bar fill with white text, like the frame.
+            let inner = Rect {
+                x: r.x + 1,
+                y: r.y + 1,
+                w: r.w.saturating_sub(2),
+                h: r.h.saturating_sub(2),
+            };
+            fill_rect(t, r, inner, pal.active_border1);
+            pal.active_title
+        } else if entry.minimized {
+            pal.threed_shadow1
+        } else {
+            0x000000
+        };
+        let max = (r.w.saturating_sub(8) / 8) as usize;
+        text::draw_text(
+            t,
+            r.x + 4,
+            r.y + 1,
+            truncate_glyphs(entry.title, max),
+            color,
+        );
+    }
+
+    if let Some(clock) = clock {
+        let x = screen.x as i64 + screen.w as i64 - 8 - 5 * 8;
+        let y = band.y + ((TASKBAR_H as i64 - 16) / 2) as i32;
+        text::draw_text(t, clamp_i32(x), y, clock, pal.base_text);
+    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -844,6 +1579,145 @@ mod tests {
             assert!(!hit_button(frame, m, kind, r.x - 1, cy));
             assert!(!hit_button(frame, m, kind, cx, r.y - 1));
         }
+    }
+
+    fn count(t: &TestTarget, color: u32) -> usize {
+        t.pixels.iter().filter(|&&p| p == color).count()
+    }
+
+    #[test]
+    fn button_pressed_vs_unpressed_corner() {
+        let pal = active_palette();
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 20,
+            h: 20,
+        };
+        let mut up = TestTarget::new(20, 20);
+        paint_button(&mut up, rect, pal, false, false, true, false);
+        assert_eq!(up.get(0, 0), pal.threed_highlight);
+
+        let mut down = TestTarget::new(20, 20);
+        paint_button(&mut down, rect, pal, true, false, true, false);
+        assert_eq!(down.get(0, 0), pal.threed_shadow2);
+        assert_ne!(up.get(0, 0), down.get(0, 0));
+    }
+
+    #[test]
+    fn raised_and_sunken_box_differ_on_top_left() {
+        let pal = active_palette();
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 20,
+            h: 20,
+        };
+        let mut raised = TestTarget::new(20, 20);
+        paint_frame(&mut raised, rect, pal, FrameStyle::RaisedBox);
+        let mut sunken = TestTarget::new(20, 20);
+        paint_frame(&mut sunken, rect, pal, FrameStyle::SunkenBox);
+        assert_eq!(raised.get(0, 0), pal.threed_highlight);
+        assert_eq!(sunken.get(0, 0), pal.threed_shadow1);
+        assert_ne!(raised.get(0, 0), sunken.get(0, 0));
+    }
+
+    #[test]
+    fn progressbar_fills_left_40_percent() {
+        let pal = active_palette();
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 100,
+            h: 10,
+        };
+        let mut t = TestTarget::new(100, 10);
+        paint_progressbar(&mut t, rect, pal, 0, 100, 40, None);
+        assert_eq!(t.get(0, 0), pal.active_border1);
+        assert_eq!(t.get(90, 0), pal.base);
+    }
+
+    #[test]
+    fn checkbox_checked_adds_mark_pixels() {
+        let pal = active_palette();
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 20,
+            h: 20,
+        };
+        let mut off = TestTarget::new(20, 20);
+        paint_check_box(&mut off, rect, pal, true, false, false);
+        let mut on = TestTarget::new(20, 20);
+        paint_check_box(&mut on, rect, pal, true, true, false);
+        assert_eq!(count(&off, pal.base_text), 0);
+        assert!(count(&on, pal.base_text) > 0);
+        assert_ne!(count(&off, pal.base_text), count(&on, pal.base_text));
+    }
+
+    #[test]
+    fn radio_checked_circle_is_symmetric() {
+        let pal = active_palette();
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 12,
+            h: 12,
+        };
+        let mut t = TestTarget::new(12, 12);
+        paint_radio_button(&mut t, rect, pal, true, false);
+        for (x, y) in CHECKED_CIRCLE {
+            assert_eq!(t.get(x as u32, y as u32), pal.base_text);
+            assert_eq!(
+                t.get(11 - x as u32, 11 - y as u32),
+                pal.base_text,
+                "mirror of ({x},{y})"
+            );
+        }
+    }
+
+    #[test]
+    fn text_field_caret_is_one_pixel_column() {
+        let pal = active_palette();
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 80,
+            h: 22,
+        };
+        let mut t = TestTarget::new(80, 22);
+        paint_text_field(&mut t, rect, pal, "", 2);
+        let caret_x = 2 + 2 * 8;
+        let mut rows = 0;
+        for y in 0..22 {
+            if t.get(caret_x, y) == pal.base_text {
+                rows += 1;
+            }
+        }
+        assert_eq!(rows, 18, "2..=19");
+        for y in 0..22 {
+            assert_ne!(t.get(caret_x + 1, y), pal.base_text);
+        }
+    }
+
+    #[test]
+    fn window_icon_respects_alpha() {
+        let rect = Rect {
+            x: 4,
+            y: 4,
+            w: 16,
+            h: 16,
+        };
+        let mut t = TestTarget::new(24, 24);
+        paint_window_icon(&mut t, rect, WindowIcon::Terminal);
+        // terminal.rgba (0,0) is transparent, (0,1) is opaque #848684.
+        assert_eq!(t.get(4, 4), 0);
+        assert_eq!(t.get(4, 5), 0x0084_8684);
+    }
+
+    #[test]
+    fn menubar_height_is_22() {
+        assert_eq!(menubar_height(), 22);
     }
 
     #[test]

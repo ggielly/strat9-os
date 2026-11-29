@@ -35,9 +35,9 @@
 use alloc::vec::Vec;
 
 use lucarne_theme::{
-    cde,
-    serenity::{self, Metrics, Palette, Rect as ThemeRect, Target as ThemeTarget},
-    Cde, Serenity, Theme,
+    cde, serenity,
+    serenity::{Metrics, Rect as ThemeRect, Target as ThemeTarget},
+    Cde, PanelEntry, Serenity, Theme,
 };
 use terminal_core::TerminalCore;
 use vasistas_protocol::Rect;
@@ -57,8 +57,6 @@ pub const DEFAULT_BG: u32 = 0x12161E;
 
 /// Drop shadow / bevel margin included in a window's damage rect.
 const SHADOW: i32 = 6;
-/// Serenity taskbar height; CDE uses `cde::PANEL_H`.
-const SERENITY_TASKBAR_H: u32 = 22;
 /// Bottom-right resize grip, in pixels.
 const GRIP: i32 = 12;
 /// Minimum demo content size.
@@ -79,7 +77,7 @@ enum ThemeKind {
     Cde,
 }
 
-const THEME: ThemeKind = ThemeKind::Cde;
+const THEME: ThemeKind = ThemeKind::Serenity;
 
 /// Frame metrics of the selected theme.
 fn metrics() -> Metrics {
@@ -92,8 +90,24 @@ fn metrics() -> Metrics {
 /// Height of the bottom panel/taskbar for the selected theme.
 pub fn panel_h() -> u32 {
     match THEME {
-        ThemeKind::Serenity => SERENITY_TASKBAR_H,
-        ThemeKind::Cde => cde::PANEL_H,
+        ThemeKind::Serenity => Serenity.panel_height(),
+        ThemeKind::Cde => Cde.panel_height(),
+    }
+}
+
+/// Launcher rect of the selected theme's panel, if it has one.
+fn panel_launcher_rect(screen: ThemeRect) -> Option<ThemeRect> {
+    match THEME {
+        ThemeKind::Serenity => Serenity.panel_launcher_rect(screen),
+        ThemeKind::Cde => Cde.panel_launcher_rect(screen),
+    }
+}
+
+/// Entry rect of the selected theme's panel, if it lists windows.
+fn panel_entry_rect(screen: ThemeRect, count: usize, index: usize) -> Option<ThemeRect> {
+    match THEME {
+        ThemeKind::Serenity => Serenity.panel_entry_rect(screen, count, index),
+        ThemeKind::Cde => Cde.panel_entry_rect(screen, count, index),
     }
 }
 
@@ -512,10 +526,56 @@ impl Desktop {
         // The panel/taskbar is above every window and never occluded.
         let panel_y = self.screen_h.saturating_sub(panel_h()) as i32;
         if py >= panel_y {
+            let screen = ThemeRect {
+                x: 0,
+                y: 0,
+                w: self.screen_w,
+                h: self.screen_h,
+            };
+            let panel = Rect {
+                x: 0,
+                y: panel_y,
+                w: self.screen_w,
+                h: panel_h(),
+            };
+
+            if let Some(launcher) = panel_launcher_rect(screen) {
+                if point_in(launcher, px, py) {
+                    let mut opened = self.open(WinKind::Terminal, "Terminal");
+                    opened.add(panel);
+                    return opened;
+                }
+            }
+
             if THEME == ThemeKind::Cde {
                 if let Some(icon) = cde::front_panel_icon_at(self.screen_h, px, py) {
                     return self.open(kind_for_icon(icon.name), icon.name);
                 }
+                return dmg;
+            }
+
+            let count = self.wins.len();
+            for index in 0..count {
+                let Some(entry) = panel_entry_rect(screen, count, index) else {
+                    continue;
+                };
+                if !point_in(entry, px, py) {
+                    continue;
+                }
+                if self.wins[index].minimized {
+                    self.wins[index].minimized = false;
+                    dmg.set_full();
+                    let (raised, _) = self.focus_and_raise(index);
+                    dmg.merge(raised);
+                } else if self.focus == Some(index) {
+                    self.minimize(index, &mut dmg);
+                } else {
+                    let (raised, _) = self.focus_and_raise(index);
+                    dmg.merge(raised);
+                    // The active-entry highlight moved: repaint the panel too.
+                    dmg.add(panel);
+                }
+                return dmg;
             }
             return dmg;
         }
@@ -738,32 +798,6 @@ fn fill<T: ThemeTarget + ?Sized>(t: &mut T, rect: ThemeRect, color: u32) {
     }
 }
 
-fn palette() -> &'static Palette {
-    match THEME {
-        ThemeKind::Serenity => Serenity.palette(),
-        ThemeKind::Cde => Cde.palette(),
-    }
-}
-
-/// Plain 22 px Serenity taskbar: button colour plus a 1 px top highlight.
-fn paint_serenity_taskbar(canvas: &mut Canvas) {
-    let height = canvas.height();
-    if height < SERENITY_TASKBAR_H {
-        return;
-    }
-    let pal = palette();
-    let y0 = height - SERENITY_TASKBAR_H;
-    let width = canvas.width();
-    for y in y0..height {
-        for x in 0..width {
-            canvas.put(x, y, pal.button);
-        }
-    }
-    for x in 0..width {
-        canvas.put(x, y0, pal.threed_highlight);
-    }
-}
-
 fn paint_window(
     canvas: &mut Canvas,
     win: &Win,
@@ -825,8 +859,29 @@ pub fn paint_frame(desktop: &Desktop, canvas: &mut Canvas, term: &TerminalCore, 
         paint_window(canvas, win, term, focused, cursor_on);
     }
 
+    // The panel lists up to five windows in z-order, minimized ones included.
+    let blank = PanelEntry {
+        title: "",
+        active: false,
+        minimized: false,
+    };
+    let mut entries = [blank; 5];
+    let mut count = 0;
+    for (index, win) in desktop.wins.iter().enumerate() {
+        if count == entries.len() {
+            break;
+        }
+        entries[count] = PanelEntry {
+            title: win.title_str(),
+            active: desktop.focus == Some(index),
+            minimized: win.minimized,
+        };
+        count += 1;
+    }
+    let entries = &entries[..count];
+
     match THEME {
-        ThemeKind::Cde => cde::draw_front_panel(canvas),
-        ThemeKind::Serenity => paint_serenity_taskbar(canvas),
+        ThemeKind::Serenity => Serenity.paint_panel(canvas, screen, entries),
+        ThemeKind::Cde => Cde.paint_panel(canvas, screen, entries),
     }
 }
