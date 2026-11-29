@@ -449,7 +449,7 @@ impl<'a> IvhdDevEntryIter<'a> {
 /// Returns `(0, ...)` if the type is unknown.
 fn decode_dev_entry_type(
     raw_type: u8,
-    hdr: &RawDevEntryHdr,
+    _hdr: &RawDevEntryHdr,
     ptr: *const u8,
 ) -> (usize, bool, u8, Option<u16>) {
     match raw_type {

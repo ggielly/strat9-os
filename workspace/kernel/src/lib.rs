@@ -105,6 +105,7 @@ pub fn init_components(stage: component::InitStage) -> Result<(), component::Com
 
 use core::panic::PanicInfo;
 
+#[allow(dead_code)] // Retained bootstrap page-size constant.
 const PAGE_SIZE: u64 = 4096;
 const MAX_BOOT_MMAP_REGIONS_WORK: usize = strat9_abi::boot::MAX_BOOT_MEMORY_REGIONS;
 
@@ -133,18 +134,21 @@ const fn null_region() -> boot::entry::MemoryRegion {
 
 /// Performs the align down operation.
 #[inline]
+#[allow(dead_code)] // Retained address-alignment helper.
 const fn align_down(value: u64, align: u64) -> u64 {
     value & !(align - 1)
 }
 
 /// Performs the align up operation.
 #[inline]
+#[allow(dead_code)] // Retained address-alignment helper.
 const fn align_up(value: u64, align: u64) -> u64 {
     (value + align - 1) & !(align - 1)
 }
 
 /// Performs the virt or phys to phys operation.
 #[inline]
+#[allow(dead_code)] // Retained HHDM address conversion helper.
 const fn virt_or_phys_to_phys(addr: u64, hhdm: u64) -> u64 {
     if hhdm != 0 && addr >= hhdm {
         addr - hhdm
@@ -154,6 +158,7 @@ const fn virt_or_phys_to_phys(addr: u64, hhdm: u64) -> u64 {
 }
 
 /// Performs the reserve range in map operation.
+#[allow(dead_code)] // Retained boot memory-map reservation helper.
 fn reserve_range_in_map(
     map: &mut [boot::entry::MemoryRegion],
     len: &mut usize,
@@ -870,8 +875,10 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
             // Switch to the new stack via asm trampoline.
             // This abandons the 8 KB bootstrap stack.
             extern "C" {
+                #[allow(dead_code)] // Retained stack-switch assembly entry.
                 fn switch_stack(new_rsp: u64, entry: extern "C" fn() -> !) -> !;
             }
+            #[allow(dead_code)] // Retained stack-switch continuation entry.
             extern "C" fn stack_switch_entry() -> ! {
                 // We are now on the new 256 KB stack.
                 // The old bootstrap stack is abandoned.

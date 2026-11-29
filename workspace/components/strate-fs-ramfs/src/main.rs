@@ -743,7 +743,7 @@ impl StrateRamServer {
 /// Implements start.
 pub extern "C" fn _start() -> ! {
     unsafe {
-        ALLOCATOR.lock().init(HEAP.as_mut_ptr(), HEAP_SIZE);
+        ALLOCATOR.lock().init(core::ptr::addr_of_mut!(HEAP).cast::<u8>(), HEAP_SIZE);
     }
 
     let port = match call::ipc_create_port(0) {

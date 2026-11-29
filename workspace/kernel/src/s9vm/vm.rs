@@ -871,7 +871,7 @@ pub fn debug_dump() {
             world.vcpu_count,
             world.mapped_pages
         );
-        let mut worlds = WORLDS.lock();
+        let worlds = WORLDS.lock();
         if let Some(entry) = worlds.get(&world.id) {
             log::info!(
                 "[s9vm] debug:   irqchip pic(imr={:#x}, irr={:#x}, isr={:#x}) ioapic(id={})",
@@ -1476,7 +1476,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
     //    without holding the lock during execution.
     let (
         world_id,
-        mut hardware,
+        hardware,
         mut regs,
         pointer,
         pending_nmi,

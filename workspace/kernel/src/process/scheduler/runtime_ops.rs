@@ -787,7 +787,7 @@ pub fn maybe_preempt_from_interrupt(
                 use_xsave: crate::arch::cpuid::host_uses_xsave() as u64,
             })
         } else {
-            let mut next_rsp = next.interrupt_rsp();
+            let next_rsp = next.interrupt_rsp();
             if next.resume_kind() == crate::process::task::ResumeKind::RetFrame {
                 // TEMP: do NOT seed synthetic frames from the IRQ path yet.
                 // Resuming a synthetic frame from the raw timer stub derails the

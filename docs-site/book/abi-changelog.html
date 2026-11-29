@@ -181,12 +181,82 @@ boot when it does not match exactly.</p>
 <tr><td>4</td><td>BSS virtual range fields</td></tr>
 <tr><td>5</td><td><code>MemoryKind::Bad</code> (4) and <code>MemoryKind::AcpiNvs</code> (5); layout unchanged (132 bytes)</td></tr>
 </tbody></table>
-</div><!-- AUTO-ABI-CHANGELOG:START -->
+</div>
+<h2 id="05---scheduling-syscalls-and-ipc-timeouts"><a class="header" href="#05---scheduling-syscalls-and-ipc-timeouts">0.5 - scheduling syscalls and IPC timeouts</a></h2>
+<p>Backward-compatible additions (<code>ABI_VERSION_MINOR = 5</code>).</p>
+<ul>
+<li><strong>Added:</strong> syscalls <code>SYS_SCHED_SET(345)</code>, <code>SYS_SCHED_GET(346)</code>,
+<code>SYS_SCHED_SETAFFINITY(347)</code>, <code>SYS_SCHED_GETAFFINITY(348)</code>,
+<code>SYS_SCHED_INFO(349)</code>; <code>data::SchedInfo</code> (96 bytes) and
+<code>SCHED_INFO_FLAG_RT_DEGRADED</code>; policy constants <code>SCHED_POLICY_*</code>.</li>
+<li><strong>Added (timed variants):</strong> <code>SYS_IPC_SEND_TIMEOUT(213)</code>,
+<code>SYS_IPC_RECV_TIMEOUT(214)</code>, <code>SYS_IPC_CALL_TIMEOUT(215)</code>,
+<code>SYS_CHAN_SEND_TIMEOUT(225)</code>, <code>SYS_CHAN_RECV_TIMEOUT(226)</code>,
+<code>SYS_SEM_WAIT_TIMEOUT(235)</code>, all taking a relative <code>timeout_ns</code>
+(<code>0</code> = wait forever).</li>
+<li><strong>Added (tracing):</strong> <code>SYS_TRACE_CTL(602)</code>, <code>SYS_TRACE_READ(603)</code>,
+<code>data::TraceRecord</code> (96 bytes), <code>data::TraceStats</code> (16 bytes), and the
+<code>TRACE_CTL_*</code> / <code>TRACE_CAT_*</code> constants. Both calls require silo-admin.</li>
+<li><strong>Unchanged:</strong> <code>SYS_IPC_SEND/RECV/CALL</code>, <code>SYS_CHAN_SEND/RECV</code> and
+<code>SYS_SEM_WAIT</code> keep their existing signatures and blocking semantics.
+The timed variants were given new numbers on purpose: a pre-0.5 binary
+calling the old syscalls never has to be reinterpreted as passing a
+timeout (an unused argument register is undefined, not zero).</li>
+<li><strong>Changed (error):</strong> a <code>SYS_IPC_REPLY</code> whose reply slot was cancelled
+(timeout, dead client) now returns <code>EPIPE</code> instead of <code>EBADF</code>.</li>
+</ul>
+<h2 id="planned-abi-10--ipc-v2"><a class="header" href="#planned-abi-10--ipc-v2">Planned: ABI 1.0 : IPC v2</a></h2>
+<p>Incompatible change, hence a <strong>major</strong> bump (<code>ABI_VERSION_MAJOR = 1</code>).
+Specified in <a href="./ipc-abi-v2.html">IPC ABI v2 Specification</a>; the types and
+syscalls 270–283 are implemented but unreleased (§16 of the specification).</p>
+<ul>
+<li><strong>Added:</strong> syscalls 270–285 (endpoints, mint, call/reply, notifications,
+namespace bind/lookup, memory objects), 286–289 reserved; errno
+<code>EMSGSIZE = 90</code> and <code>ECANCELED = 125</code>; <code>MsgHeader</code>, <code>CapXfer</code>, <code>MsgBuf</code>,
+<code>MsgCall</code>, <code>RingHeader</code>; <code>AsyncOp</code> 13–17 and <code>Cancel</code> 254;
+generation-tagged handle encoding.</li>
+<li><strong>Changed:</strong> <code>SYS_HANDLE_DUPLICATE</code> takes a <code>rights</code> mask.</li>
+<li><strong>Removed:</strong> syscalls 200–208, 210–211, 220–224, 230–234, 260–264,
+105–107 and 4 (<code>SYS_HANDLE_GRANT</code>); <code>AsyncOp</code> 10–12; the fixed 1 KiB
+<code>IpcMessage</code>.</li>
+<li><strong>Transition:</strong> the kernel keeps the 0.x IPC behind an <code>ipc-v1</code> feature
+until <code>init</code> and the strates are migrated (phase 2 of the plan).</li>
+</ul>
+<!-- AUTO-ABI-CHANGELOG:START -->
 <h2 id="current-version"><a class="header" href="#current-version">Current version</a></h2>
 <ul>
 <li><code>ABI_VERSION_MAJOR = 0</code></li>
-<li><code>ABI_VERSION_MINOR = 1</code></li>
-<li>Packed: <code>0.1</code></li>
+<li><code>ABI_VERSION_MINOR = 4</code></li>
+<li>Packed: <code>0.4</code></li>
+</ul>
+<h3 id="04--2026-11-15"><a class="header" href="#04--2026-11-15">0.4 : 2026-11-15</a></h3>
+<p>Additive, wire-compatible change:</p>
+<ul>
+<li><strong>Added:</strong> <code>SYS_SILO_GRANT_RESET</code> (904) clears the grant set of a silo,
+letting a stopped (<code>Created</code>, <code>Ready</code>, <code>Stopped</code>, <code>Crashed</code>) silo replace its
+PATH/IRQ/PCI/DMA grants before restart. Admin-only; a running or paused silo
+is rejected with <code>EINVAL</code>. No existing struct layout or syscall number
+changed.</li>
+</ul>
+<h3 id="03--2026-11-15"><a class="header" href="#03--2026-11-15">0.3 : 2026-11-15</a></h3>
+<p>Additive, wire-compatible change:</p>
+<ul>
+<li><strong>Added:</strong> <code>SYS_SILO_GRANT</code> (903) applies an array of <code>SiloGrantDesc</code>
+(32 bytes, align 8) to a silo, granting per-subsystem PATH/IRQ/PCI/DMA
+access. Enforcement is deny-by-default once a silo declares a grant of a
+kind; silos with no grant of that kind keep the previous behavior.</li>
+<li><strong>Added:</strong> <code>SiloGrantDesc</code> and its <code>SILO_GRANT_*</code> / <code>SILO_GRANT_ACCESS_*</code>
+constants. No existing struct layout or syscall number changed.</li>
+</ul>
+<h3 id="02--2026-11-14"><a class="header" href="#02--2026-11-14">0.2 : 2026-11-14</a></h3>
+<p>Additive, wire-compatible change:</p>
+<ul>
+<li><strong>Added:</strong> <code>SYS_GETCMDLINE</code> (901) copies the boot command line to a user
+buffer and returns its full length; <code>SYS_REBOOT</code> (902) reboots (<code>how = 0</code>) or
+powers off (<code>how = 1</code>) the machine, requiring the silo admin capability.</li>
+<li><strong>Changed:</strong> <code>SYS_SILO_CREATE</code> now honours the existing <code>caps_ptr</code>/<code>caps_len</code>
+grant list in <code>SiloConfig</code>, matching <code>SYS_SILO_CONFIG</code>. No struct layout
+change.</li>
 </ul>
 <p>See:</p>
 <ul>

@@ -54,6 +54,7 @@ pub fn open_listener(port: u16) -> usize {
 }
 
 /// Writes all.
+#[allow(dead_code)] // Retained low-level I/O helper.
 pub fn write_all(fd: usize, data: &[u8]) -> bool {
     let mut off = 0usize;
     while off < data.len() {
@@ -71,6 +72,7 @@ pub fn write_all(fd: usize, data: &[u8]) -> bool {
 }
 
 /// Reads file buf.
+#[allow(dead_code)] // Retained bounded file-reading helper.
 pub fn read_file_buf(path: &str, buf: &mut [u8]) -> usize {
     let fd = match call::openat(0, path, flag::OpenFlags::RDONLY.bits() as usize, 0) {
         Ok(fd) => fd as usize,

@@ -68,7 +68,9 @@ pub struct AmdGpu {
     fb_pitch: u32,
     fb_width: u32,
     fb_height: u32,
+    #[allow(dead_code)] // Retained framebuffer geometry metadata.
     fb_bpp: u32,
+    #[allow(dead_code)] // Retained framebuffer size metadata.
     fb_size: usize,
     /// Contiguous physical block backing the framebuffer.
     ///

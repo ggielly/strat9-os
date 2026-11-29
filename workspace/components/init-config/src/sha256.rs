@@ -70,7 +70,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn million_a_vector() {
         // FIPS 180-4 / NIST CAVP long message: proves the hasher streams
         // several blocks instead of relying on a padded-copy shortcut.
@@ -80,6 +79,8 @@ mod tests {
             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
         );
     }
+
+    #[test]
     fn fifty_six_byte_vector() {
         let input = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
         assert_eq!(input.len(), 56);

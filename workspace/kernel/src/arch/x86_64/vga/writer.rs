@@ -56,7 +56,6 @@ pub(crate) struct ClipRect {
 }
 
 // Mouse cursor (X arrow, 12×16) ==================================================================================================================================
-use crate::framebuffer::PRESENT_MIN_TICKS;
 
 // Selection clipboard ==========================================================================================================================================================================
 const CLIPBOARD_CAP: usize = 8192;
@@ -153,6 +152,7 @@ impl VgaWriter {
 
 impl VgaWriter {
     /// Maximum capacity of the scrollback ring buffer.
+    #[allow(dead_code)] // Retained scrollback capacity helper.
     pub(crate) fn sb_capacity(&self) -> usize {
         self.sb.capacity(self.rows)
     }
@@ -161,6 +161,7 @@ impl VgaWriter {
         self.sb.row_at(logical_idx)
     }
 
+    #[allow(dead_code)] // Retained scrollback row insertion helper.
     pub(crate) fn sb_push_row(&mut self, row: Vec<SbCell>) {
         let rows = self.rows;
         self.sb.push_row(row, rows);
@@ -2556,6 +2557,7 @@ impl VgaWriter {
         self.end_viewport_render(prev_draw_to_back, prev_track_dirty);
     }
 
+    #[allow(dead_code)] // Retained viewport decoration refresh helper.
     pub(crate) fn refresh_viewport_decorations(&mut self) {
         let (prev_draw_to_back, prev_track_dirty) = self.begin_viewport_render();
         self.finalize_live_view_state();
@@ -2794,6 +2796,7 @@ impl VgaWriter {
     }
 
     /// Performs the draw glyph operation.
+    #[allow(dead_code)] // Retained cell-based glyph drawing helper.
     pub(crate) fn draw_glyph(&mut self, cx: usize, cy: usize, ch: char) {
         let glyph_index = self.glyph_index_for_char(ch);
         self.draw_glyph_index_at_pixel(
@@ -2806,6 +2809,7 @@ impl VgaWriter {
     }
 
     /// Performs the clear row operation.
+    #[allow(dead_code)] // Retained row-clearing helper.
     pub(crate) fn clear_row(&mut self, row: usize) {
         if !self.enabled {
             return;
@@ -3042,6 +3046,7 @@ impl VgaWriter {
 
     /// Keep the scrollback buffer within MAX_SCROLLBACK + rows.
     #[inline]
+    #[allow(dead_code)] // Retained scrollback trimming helper.
     pub(crate) fn sb_trim(&mut self) {
         let rows = self.rows;
         self.sb.trim(rows);

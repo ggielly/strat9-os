@@ -44,7 +44,7 @@ use crate::{
     sync::{FixedQueue, SpinLock},
 };
 use alloc::sync::Arc;
-use core::{mem, ptr, sync::atomic::Ordering};
+use core::{mem, ptr};
 use endian_num::Le;
 use net_core::{NetError, NetworkDevice};
 use spin::RwLock as SpinRwLock;

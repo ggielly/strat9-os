@@ -247,6 +247,7 @@ const RESP_ERR_OPEN: u32 = 0x10;
 const RESP_ERR_READ: u32 = 0x11;
 const RESP_ERR_MODULE: u32 = 0x12;
 const RESP_ERR_INSTANTIATE: u32 = 0x13;
+#[allow(dead_code)] // Reserved response code kept for IPC protocol completeness.
 const RESP_ERR_START: u32 = 0x14;
 const RESP_ERR_NO_INSTANCE: u32 = 0x20;
 const RESP_ERR_NO_ENTRY: u32 = 0x21;

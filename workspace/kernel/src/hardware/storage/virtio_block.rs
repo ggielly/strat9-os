@@ -237,6 +237,7 @@ pub struct VirtioBlockDevice {
     device: VirtioDevice,
     queue: SpinLock<Virtqueue>,
     capacity: u64,
+    #[allow(dead_code)] // Retained negotiated device block size.
     block_size: u32,
     /// `VIRTIO_BLK_F_FLUSH` was offered by the device and negotiated, so a
     /// `VIRTIO_BLK_T_FLUSH` request is legal and meaningful.

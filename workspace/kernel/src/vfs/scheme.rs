@@ -53,7 +53,7 @@ use strat9_abi::{
         encode_stat_request, encode_utimens, CloseRequest, CreateRequest, OpenReply, OpenRequest, ReadReply,
         ReadRequest, StatReply, WriteRequest, OPCODE_CHMOD, OPCODE_CLOSE, OPCODE_CREATE_DIR,
         OPCODE_CREATE_FILE, OPCODE_LINK, OPCODE_OPEN, OPCODE_READ, OPCODE_READDIR, OPCODE_RENAME,
-        OPCODE_STAT, OPCODE_UNLINK, OPCODE_WRITE,
+        OPCODE_UNLINK, OPCODE_WRITE,
     },
 };
 

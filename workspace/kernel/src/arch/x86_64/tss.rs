@@ -89,12 +89,10 @@ pub fn init_cpu(cpu_index: usize) {
         TSS[cpu_index].write(tss);
         TSS_INIT[cpu_index].store(true, Ordering::Release);
 
-        let ist_addr = VirtAddr::from_ptr(stack_ptr);
+        let _ist_addr = VirtAddr::from_ptr(stack_ptr);
         // Raw e9 output : format_args! + Port write hangs before IDT is loaded.
         for &b in b"TSS init OK\n" {
-            unsafe {
-                core::arch::asm!("out 0xe9, al", in("al") b, options(nomem, nostack));
-            }
+            core::arch::asm!("out 0xe9, al", in("al") b, options(nomem, nostack));
         }
     }
 }

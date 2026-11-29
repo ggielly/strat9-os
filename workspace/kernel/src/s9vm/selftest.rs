@@ -140,6 +140,7 @@ const GPA_GDT: u64 = 0x7000;
 
 // Console phase.
 /// Guest-physical address of the virtio console transport page.
+#[allow(dead_code)] // Retained console self-test MMIO constant.
 const CONSOLE_MMIO_BASE: u64 = 0xFEB0_0000;
 /// Guest pages of the console phase: tables, code, stack, queues, buffer and
 /// the second page directory that maps the MMIO window.
@@ -227,6 +228,7 @@ const CONSOLE_GUEST_CODE: &[u8] = &[
 
 // Block phase.
 /// Guest-physical address of the virtio block transport page.
+#[allow(dead_code)] // Retained block self-test MMIO constant.
 const BLK_MMIO_BASE: u64 = 0xFEB0_1000;
 /// First byte of the disk sector the guest reads back.
 const BLK_MARKER: u8 = b'D';
@@ -268,6 +270,7 @@ const BLK_GUEST_CODE: &[u8] = &[
 
 // Network phase.
 /// Guest-physical address of the virtio network transport page.
+#[allow(dead_code)] // Retained network self-test MMIO constant.
 const NET_MMIO_BASE: u64 = 0xFEB0_2000;
 /// Frame the kernel sends through the transmit queue.
 const NET_FRAME: &[u8] = b"PING";
@@ -3368,7 +3371,7 @@ fn run_smp_in_world(caps: &HwCaps, world_id: u64) -> Result<SmpReport, SelftestE
     let mut exits_per_vcpu: [u32; 2] = [0; 2];
     let mut hlt = 0u32;
     let mut total_runs = 0u32;
-    let mut concurrent = false;
+    let mut concurrent;
     let mut overlap_observed = false;
     let mut requested_together = false;
     let mut wall_cycles = 0u64;

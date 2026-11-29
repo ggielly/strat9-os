@@ -80,6 +80,7 @@ impl IrqDisabledToken {
     /// This is a `pub(crate)` escape hatch : prefer `verify()` or
     /// `with_irqs_disabled()` for all other use cases.
     #[inline]
+    #[allow(dead_code)] // Retained trusted-context token escape hatch.
     pub(crate) unsafe fn token_from_trusted_context() -> Self {
         Self::new_unchecked()
     }

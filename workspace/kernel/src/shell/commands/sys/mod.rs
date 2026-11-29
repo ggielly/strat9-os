@@ -1279,6 +1279,7 @@ pub(super) fn cmd_test_mem_region_proc_impl(_args: &[String]) -> Result<(), Shel
 }
 
 /// Ensure a boot module is visible in /initfs and return its bytes.
+#[allow(dead_code)] // Retained boot-module loading helper.
 fn initfs_or_boot_module(path: &'static str, module: Option<(u64, u64)>) -> Option<&'static [u8]> {
     if let Some(bytes) = vfs::get_initfs_file_bytes(path) {
         return Some(bytes);

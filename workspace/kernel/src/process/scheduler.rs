@@ -76,7 +76,7 @@
 
 use super::task::{Pid, Task, TaskId, TaskPriority, TaskState, Tid};
 use crate::{
-    arch::{apic, percpu, restore_flags, save_flags_and_cli, timer, timer::NS_PER_TICK},
+    arch::{apic, percpu, restore_flags, save_flags_and_cli, timer},
     sync::SpinLock,
 };
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
@@ -149,6 +149,7 @@ pub(crate) enum LockRank {
     /// LOCAL_SCHEDULERS[cpu] : rank 4.
     Local = 5,
     /// Task/Process internal : rank 5.
+    #[allow(dead_code)] // Retained task-internal lock rank.
     TaskInternal = 6,
 }
 
@@ -165,8 +166,10 @@ pub(crate) struct LockdepState {
 pub(crate) struct HeldLock {
     rank: LockRank,
     /// Optional CPU index for LOCAL locks.
+    #[allow(dead_code)] // Retained lockdep CPU metadata.
     cpu: Option<usize>,
     /// Caller return address (for diagnostics).
+    #[allow(dead_code)] // Retained lockdep caller metadata.
     caller: usize,
 }
 
@@ -279,6 +282,7 @@ impl LockdepState {
     }
 
     /// Return the current depth.
+    #[allow(dead_code)] // Retained lockdep depth accessor.
     pub(crate) fn current_depth(&self) -> usize {
         self.depth
     }
@@ -1017,7 +1021,7 @@ impl PerCpuClassRqSet {
 }
 
 /// Per-CPU scheduler state
-struct SchedulerCpu {
+pub(crate) struct SchedulerCpu {
     /// Multi-class priority queues
     class_rqs: PerCpuClassRqSet,
     /// Currently running task
