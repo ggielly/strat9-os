@@ -89,8 +89,10 @@ use vasistas_core::{
     Backend, Layer, PeerId, RegionHandle, Server, SessionId, SurfaceId, Transport,
 };
 use vasistas_protocol::{
-    Body, Header, InputBatch, InputRecord, Opcode, Rect, HEADER_LEN, INPUT_EVENT_FOCUS_GAINED,
-    INPUT_EVENT_FOCUS_LOST, INPUT_FLAG_ABSOLUTE, MAX_MESSAGE_BYTES, MAX_RECTS,
+    Body, Header, InputBatch, InputRecord, Opcode, Rect, ERROR_BAD_FLAGS, ERROR_BAD_FORMAT,
+    ERROR_BAD_LENGTH, ERROR_BAD_OBJECT, ERROR_BAD_STATE, ERROR_QUOTA, ERROR_UNSUPPORTED,
+    HEADER_LEN, INPUT_EVENT_FOCUS_GAINED, INPUT_EVENT_FOCUS_LOST, INPUT_FLAG_ABSOLUTE,
+    MAX_MESSAGE_BYTES, MAX_RECTS,
 };
 
 /// Server namespace path (A.1).
@@ -116,6 +118,12 @@ const STALL_LIMIT: u32 = 4;
 const STALL_SLEEP_NS: u64 = 1_000_000;
 /// Queued replies per peer before the newest is dropped (Jalon 5).
 const PEER_QUEUE_FRAMES: usize = 8;
+/// Protocol faults a peer may accumulate before it is disconnected (P0-1).
+const FAULT_LIMIT: u32 = 8;
+/// Protocol faults allowed inside [`FAULT_WINDOW_NS`] before disconnecting.
+const FAULT_WINDOW_LIMIT: u32 = 4;
+/// Sliding window for the burst fault limit (P0-1), in nanoseconds.
+const FAULT_WINDOW_NS: u64 = 1_000_000_000;
 /// Largest complete wire message, equal to `IpcMessage::PAYLOAD_CAPACITY`.
 const MAX_MESSAGE: usize = 1008;
 /// Software cursor side, in pixels (hotspot at the top-left corner).
@@ -845,6 +853,38 @@ impl Backend for DisplayBackend {
     }
 }
 
+/// True when a wire `ERROR` is a countable protocol fault (P0-1).
+///
+/// Decode failures, bounded-core rejections and quota/limit pressure are
+/// faults; `ERROR_NO_CREDIT` (a normal flow-control retry) and
+/// `ERROR_INTERNAL` (a server bug) are not. A single `ERROR_QUOTA` stays below
+/// the disconnect threshold, so a legitimate quota answer is harmless.
+fn is_protocol_fault(code: u32) -> bool {
+    matches!(
+        code,
+        ERROR_BAD_FLAGS
+            | ERROR_BAD_LENGTH
+            | ERROR_BAD_OBJECT
+            | ERROR_BAD_STATE
+            | ERROR_BAD_FORMAT
+            | ERROR_QUOTA
+            | ERROR_UNSUPPORTED
+    )
+}
+
+/// Monotonic clock in nanoseconds for the fault window (P0-1); 0 on failure,
+/// which only means the window never expires early.
+fn monotonic_ns() -> u64 {
+    let mut ts = TimeSpec::zero();
+    if call::clock_gettime(0, &mut ts).is_ok() {
+        (ts.tv_sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(ts.tv_nsec as u64)
+    } else {
+        0
+    }
+}
+
 /// One client's event port and its bounded reply queue.
 ///
 /// `send` never blocks: frames that do not fit go to the queue and are
@@ -861,6 +901,14 @@ struct PeerTransport {
     qhead: usize,
     /// Frames dropped since the peer connected (diagnostic only).
     dropped: u32,
+    /// True when the current message produced a countable protocol fault.
+    turn_faulted: bool,
+    /// Consecutive countable faults; reset by a clean message (P0-1).
+    faults: u32,
+    /// Countable faults inside the current [`FAULT_WINDOW_NS`] window.
+    window_faults: u32,
+    /// Monotonic timestamp (ns) at which the current fault window opened.
+    window_start_ns: u64,
 }
 
 impl PeerTransport {
@@ -872,7 +920,45 @@ impl PeerTransport {
             qlen: 0,
             qhead: 0,
             dropped: 0,
+            turn_faulted: false,
+            faults: 0,
+            window_faults: 0,
+            window_start_ns: 0,
         }
+    }
+
+    /// Start counting faults for one received message (P0-1).
+    fn begin_turn(&mut self) {
+        self.turn_faulted = false;
+    }
+
+    /// Mark the current message as a protocol fault (P0-1).
+    fn fault(&mut self) {
+        self.turn_faulted = true;
+    }
+
+    /// Close the current message and return true when the peer is over its
+    /// fault budget and must be disconnected.
+    ///
+    /// State machine: a message that produced no countable fault resets the
+    /// consecutive counter, so only a peer that keeps misbehaving builds up
+    /// faults. `window_faults` counts faults in the last second and expires
+    /// with wall time, catching a burst of four even if clean messages are
+    /// interleaved. Disconnect on 8 consecutive faults or 4 faults within
+    /// [`FAULT_WINDOW_NS`].
+    fn end_turn(&mut self) -> bool {
+        if !self.turn_faulted {
+            self.faults = 0;
+            return false;
+        }
+        let now = monotonic_ns();
+        if self.window_faults == 0 || now.saturating_sub(self.window_start_ns) >= FAULT_WINDOW_NS {
+            self.window_start_ns = now;
+            self.window_faults = 0;
+        }
+        self.window_faults = self.window_faults.saturating_add(1);
+        self.faults = self.faults.saturating_add(1);
+        self.faults >= FAULT_LIMIT || self.window_faults >= FAULT_WINDOW_LIMIT
     }
 
     fn close(&mut self) {
@@ -928,6 +1014,9 @@ impl Transport for PeerTransport {
                 if let Ok(Body::Error { code, .. }) =
                     Body::decode(header.opcode, header.object_id, body)
                 {
+                    if is_protocol_fault(code) {
+                        self.turn_faulted = true;
+                    }
                     let _ = call::write(2, b"vasistas: wire ERROR code=");
                     let mut line = Line {
                         buffer: [0; 192],
@@ -1139,12 +1228,24 @@ fn main_loop(server_port: usize, display: Screen) -> ! {
                 Err(Error::Again | Error::Interrupted) => break,
                 Err(_) => break,
             }
-            let Some((opcode, len)) = frame_shape(&msg.payload) else {
-                log_text(b"vasistas: bad frame");
-                continue;
-            };
             let peer = PeerId::new(msg.sender);
             let mut slot = peer_slot(peers, peer);
+            let Some((opcode, len)) = frame_shape(&msg.payload) else {
+                log_text(b"vasistas: bad frame");
+                // P0-1: a malformed/oversized frame from a known peer is a
+                // protocol fault; the "bad frame" log stays rate-free because
+                // the fault budget disconnects the sender after 8.
+                if let Some(index) = slot {
+                    let transport = &mut peers[index].as_mut().expect("slot known").1;
+                    transport.begin_turn();
+                    transport.fault();
+                    if transport.end_turn() {
+                        log_text(b"vasistas: peer fault limit, disconnecting");
+                        drop_peer(server, peers, &mut focused, index, false);
+                    }
+                }
+                continue;
+            };
             let mut new_peer = false;
 
             if slot.is_none() {
@@ -1172,6 +1273,9 @@ fn main_loop(server_port: usize, display: Screen) -> ! {
             }
             let slot = slot.expect("slot set above");
             let transport = &mut peers[slot].as_mut().expect("slot filled").1;
+            // P0-1: one message = one turn; `send` marks countable `ERROR`
+            // replies as faults and `end_turn` applies the disconnect budget.
+            transport.begin_turn();
             let _ = server.handle(peer, &msg.payload[..len], transport);
             // A.3.1 `OUTPUT_INFO`: the adapter knows the output geometry and
             // the peer slot was just created, so announce it exactly once per
@@ -1191,7 +1295,13 @@ fn main_loop(server_port: usize, display: Screen) -> ! {
                 );
             }
             let dead = transport.dead;
+            let over_budget = transport.end_turn();
             let peer_session = server.session_of(peer);
+            if over_budget {
+                log_text(b"vasistas: peer fault limit, disconnecting");
+                drop_peer(server, peers, &mut focused, slot, false);
+                continue;
+            }
             if dead || peer_session.is_none() {
                 drop_peer(server, peers, &mut focused, slot, dead);
             }
