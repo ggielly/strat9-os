@@ -25,12 +25,12 @@
 //! Counterpart of [`super::vcpu::Vcpu`] for AMD CPUs. A [`SvmVcpu`] owns:
 //!
 //! * a VMCB page ([`super::svm_vmcb::Vmcb`]);
-//! * an MSR permission map and an I/O permission map, both with every bit set
-//!   so that every MSR and port access exits (selective pass-through is a
-//!   later refinement);
-//! * the guest registers the VMCB does not hold ([`GuestGprs`]);
-//! * a guest FPU/SIMD area, and a host one used to protect the host around
-//!   each entry.
+//! * an MSR permission map following the VT-x policy
+//!   ([`svm_state::build_msr_policy`]) and an I/O permission map with every bit
+//!   set, so every port access exits to the device model;
+//! * the guest registers the VMCB does not hold ([`GuestGprs`]), and the guest
+//!   debug registers `DR0`-`DR3`, which `vmrun` does not switch;
+//! * a [`FpuSwitch`] protecting the host FPU/SIMD state around each entry.
 //!
 //! It is driven like the VT-x vCPU: [`SvmVcpu::new`], [`SvmVcpu::configure`],
 //! then a loop of [`SvmVcpu::run`] and exit handling. The second-level
@@ -40,14 +40,15 @@
 //! No policy is decided here: the module does not know what a device or a
 //! virtual machine is.
 
-use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::{
     memory::frame::{FrameAllocOptions, FramePurpose, PhysFrame},
     s9vm::{
         exit::ExitClass,
+        fpu::FpuSwitch,
         guest::GuestState,
+        msr,
         svm::{self, GuestGprs},
         svm_caps::feature,
         svm_state::{self, IOPM_BYTES, MSRPM_BYTES},
@@ -95,84 +96,6 @@ impl SvmExit {
     }
 }
 
-/// One 64-byte unit, so a `Vec` of them is 64-byte aligned (XSAVE alignment).
-#[repr(C, align(64))]
-#[derive(Clone, Copy)]
-struct Chunk([u8; 64]);
-
-/// A zero-initialized, 64-byte aligned XSAVE/FXSAVE area.
-///
-/// Zero is a valid initial image: a null `XSTATE_BV` means "init state", and
-/// the XSAVE header must stay zero beyond the bytes `xsave` writes. `MXCSR` is
-/// pre-set to its reset value since a zero `MXCSR` unmasks every SIMD
-/// exception.
-struct FpuArea {
-    chunks: Vec<Chunk>,
-}
-
-impl FpuArea {
-    fn new(bytes: usize) -> Result<Self, SvmVcpuError> {
-        let count = bytes.div_ceil(64);
-        let mut chunks = Vec::new();
-        chunks
-            .try_reserve_exact(count)
-            .map_err(|_| SvmVcpuError::OutOfMemory)?;
-        chunks.resize(count, Chunk([0; 64]));
-        let mut area = Self { chunks };
-        // MXCSR lives at byte 24 of both the FXSAVE and XSAVE legacy areas.
-        area.chunks[0].0[24..28].copy_from_slice(&0x1F80u32.to_le_bytes());
-        Ok(area)
-    }
-
-    fn ptr(&mut self) -> *mut u8 {
-        self.chunks.as_mut_ptr().cast()
-    }
-}
-
-/// Saves the FPU/SIMD state of the current CPU into `area`.
-///
-/// # Safety
-/// `area` must be 64-byte aligned and large enough for the current XCR0.
-unsafe fn fpu_save(area: *mut u8, xsave: bool) {
-    // SAFETY: function contract; the requested-feature mask is ANDed with XCR0
-    // by the hardware.
-    unsafe {
-        if xsave {
-            core::arch::asm!(
-                "xsave64 [{area}]",
-                area = in(reg) area,
-                in("eax") u32::MAX,
-                in("edx") u32::MAX,
-                options(nostack),
-            );
-        } else {
-            core::arch::asm!("fxsave64 [{area}]", area = in(reg) area, options(nostack));
-        }
-    }
-}
-
-/// Restores the FPU/SIMD state of the current CPU from `area`.
-///
-/// # Safety
-/// `area` must hold an image produced by [`fpu_save`] (or the pristine zero
-/// image) under the same XCR0.
-unsafe fn fpu_restore(area: *mut u8, xsave: bool) {
-    // SAFETY: function contract.
-    unsafe {
-        if xsave {
-            core::arch::asm!(
-                "xrstor64 [{area}]",
-                area = in(reg) area,
-                in("eax") u32::MAX,
-                in("edx") u32::MAX,
-                options(nostack),
-            );
-        } else {
-            core::arch::asm!("fxrstor64 [{area}]", area = in(reg) area, options(nostack));
-        }
-    }
-}
-
 /// Maximum number of tracked CPUs (aligned with `percpu::MAX_CPUS`).
 const MAX_CPUS: usize = crate::arch::x86_64::percpu::MAX_CPUS;
 
@@ -182,6 +105,64 @@ const MAX_CPUS: usize = crate::arch::x86_64::percpu::MAX_CPUS;
 /// different guest address spaces would see each other's stale translations if
 /// they ran back to back on one CPU, so a change of VMCB on a CPU flushes.
 static LAST_VMCB: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// ASID each CPU is currently running a guest with (0 = none, the host).
+static RUNNING_ASID: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+
+/// Number of flush-generation slots. ASIDs alias modulo this: aliasing only
+/// causes spurious flushes, never missed ones.
+const ASID_SLOTS: usize = 1024;
+
+/// Flush generation per ASID slot: bumped by [`SvmVcpu::request_tlb_flush`] and
+/// compared by every vCPU of that ASID at entry.
+static ASID_GEN: [AtomicU64; ASID_SLOTS] = [const { AtomicU64::new(0) }; ASID_SLOTS];
+
+fn asid_slot(asid: u32) -> usize {
+    asid as usize % ASID_SLOTS
+}
+
+/// Reads the debug registers `DR0`-`DR3`.
+fn read_dr0_3() -> [u64; 4] {
+    let (d0, d1, d2, d3): (u64, u64, u64, u64);
+    // SAFETY: reading debug registers has no side effect at CPL 0.
+    unsafe {
+        core::arch::asm!(
+            "mov {0}, dr0",
+            "mov {1}, dr1",
+            "mov {2}, dr2",
+            "mov {3}, dr3",
+            out(reg) d0,
+            out(reg) d1,
+            out(reg) d2,
+            out(reg) d3,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    [d0, d1, d2, d3]
+}
+
+/// Writes the debug registers `DR0`-`DR3`.
+///
+/// # Safety
+/// Loads breakpoint addresses: harmless while the matching `DR7` enable bits
+/// are clear, which is the case for the host (the kernel uses no hardware
+/// breakpoints) and is restored by `vmrun` for the guest.
+unsafe fn write_dr0_3(values: &[u64; 4]) {
+    // SAFETY: function contract.
+    unsafe {
+        core::arch::asm!(
+            "mov dr0, {0}",
+            "mov dr1, {1}",
+            "mov dr2, {2}",
+            "mov dr3, {3}",
+            in(reg) values[0],
+            in(reg) values[1],
+            in(reg) values[2],
+            in(reg) values[3],
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+}
 
 /// Order-2 buddy allocation (16 KiB) for the I/O permission map.
 const IOPM_ORDER: u8 = 2;
@@ -214,6 +195,19 @@ fn alloc_intercept_all_map(order: u8, bytes: usize) -> Result<PhysFrame, SvmVcpu
     Ok(frame)
 }
 
+/// Allocates the MSR permission map and fills it with the base policy.
+fn alloc_msr_map() -> Result<PhysFrame, SvmVcpuError> {
+    let frame =
+        crate::sync::with_irqs_disabled(|token| crate::memory::buddy::alloc(token, MSRPM_ORDER))
+            .map_err(|_| SvmVcpuError::OutOfMemory)?;
+    let base = crate::memory::phys_to_virt(frame.start_address.as_u64()) as *mut u8;
+    // SAFETY: the block is exclusively ours, HHDM-mapped, and `MSRPM_BYTES`
+    // fits in `1 << MSRPM_ORDER` pages (checked below).
+    let map = unsafe { core::slice::from_raw_parts_mut(base, MSRPM_BYTES) };
+    svm_state::build_msr_policy(map, msr::msr_intercept_list());
+    Ok(frame)
+}
+
 const _: () = assert!(MSRPM_BYTES <= 4096 << MSRPM_ORDER);
 const _: () = assert!(IOPM_BYTES <= 4096 << IOPM_ORDER);
 
@@ -224,13 +218,11 @@ pub struct SvmVcpu {
     iopm: PhysFrame,
     regs: GuestGprs,
     guest: GuestState,
-    host_fpu: FpuArea,
-    guest_fpu: FpuArea,
-    /// XCR0 the guest believes it has.
-    guest_xcr0: u64,
-    /// XCR0 bits the host supports (upper bound for the guest).
-    supported_xcr0: u64,
-    uses_xsave: bool,
+    fpu: FpuSwitch,
+    /// Guest `DR0`-`DR3`, switched around every entry.
+    guest_dr: [u64; 4],
+    /// Flush generation of the ASID this vCPU has already honoured.
+    seen_gen: u64,
     asid: u32,
     flush_by_asid: bool,
     /// CPU of the previous entry; a change (or none) forces a TLB flush.
@@ -253,22 +245,12 @@ impl SvmVcpu {
             return Err(SvmVcpuError::InvalidAsid);
         }
 
-        let uses_xsave = crate::arch::x86_64::cpuid::host_uses_xsave();
-        let area_bytes = if uses_xsave {
-            crate::arch::x86_64::cpuid::host().xsave_size_max.max(576)
-        } else {
-            512
-        };
-        let supported_xcr0 = if uses_xsave {
-            crate::arch::x86_64::cpuid::host().supported_xcr0
-        } else {
-            1
-        };
-        let host_fpu = FpuArea::new(area_bytes)?;
-        let guest_fpu = FpuArea::new(area_bytes)?;
+        let mut fpu = FpuSwitch::new().map_err(|_| SvmVcpuError::OutOfMemory)?;
+        // A guest starts with x87 only, like real hardware after reset.
+        let _ = fpu.set_guest_xcr0(1);
 
         let vmcb_frame = alloc_page()?;
-        let msrpm = match alloc_intercept_all_map(MSRPM_ORDER, MSRPM_BYTES) {
+        let msrpm = match alloc_msr_map() {
             Ok(frame) => frame,
             Err(error) => {
                 free_page(vmcb_frame);
@@ -290,11 +272,9 @@ impl SvmVcpu {
             iopm,
             regs: GuestGprs::default(),
             guest: GuestState::real_mode(0, 0),
-            host_fpu,
-            guest_fpu,
-            guest_xcr0: 1,
-            supported_xcr0,
-            uses_xsave,
+            fpu,
+            guest_dr: [0; 4],
+            seen_gen: ASID_GEN[asid_slot(asid)].load(Ordering::SeqCst),
             asid,
             flush_by_asid: caps.has(feature::FLUSH_BY_ASID),
             last_cpu: None,
@@ -391,20 +371,30 @@ impl SvmVcpu {
         let cpu = crate::arch::x86_64::percpu::current_cpu_index();
         let host_vmcb = svm::host_vmcb_phys(cpu).ok_or(SvmVcpuError::NotActivated)?;
 
-        // Stale translations may exist when this vCPU has not been the last
-        // one to run here: first entry, migration, or another VMCB (possibly
-        // with the same ASID) ran in between. `request_tlb_flush` clears
-        // `last_cpu` to force the same path.
         let vmcb_pa = self.vmcb_phys();
-        let flush = if self.last_cpu == Some(cpu)
-            && LAST_VMCB[cpu].load(Ordering::Relaxed) == vmcb_pa
-        {
+        let slot = asid_slot(self.asid);
+
+        // Publish "this CPU runs this ASID" *before* reading the flush
+        // generation. A concurrent `request_tlb_flush` bumps the generation
+        // *then* looks at the running CPUs: with SeqCst either it sees us and
+        // kicks us out, or we see its new generation and flush below.
+        RUNNING_ASID[cpu].store(self.asid, Ordering::SeqCst);
+        let generation = ASID_GEN[slot].load(Ordering::SeqCst);
+
+        // Stale translations may exist when a flush was requested, when this
+        // vCPU has not been the last one to run here (first entry, migration),
+        // or when another VMCB (possibly of the same ASID) ran in between.
+        let stale = generation != self.seen_gen
+            || self.last_cpu != Some(cpu)
+            || LAST_VMCB[cpu].load(Ordering::Relaxed) != vmcb_pa;
+        let flush = if !stale {
             tlb::DO_NOTHING
         } else if self.flush_by_asid {
             tlb::FLUSH_ASID
         } else {
             tlb::FLUSH_ALL
         };
+        self.seen_gen = generation;
         self.last_cpu = Some(cpu);
         LAST_VMCB[cpu].store(vmcb_pa, Ordering::Relaxed);
         {
@@ -414,36 +404,28 @@ impl SvmVcpu {
             vmcb.write32(ctl::CLEAN, 0);
         }
 
-        // --- host FPU/SIMD out, guest in --------------------------------
-        let host_xcr0 = if self.uses_xsave {
-            crate::arch::x86_64::xgetbv(0)
-        } else {
-            1
+        // --- host state out, guest state in -------------------------------
+        let host_dr = read_dr0_3();
+        // SAFETY: interrupts are off until the exit is fully processed (see
+        // `run`); the debug registers are switched with their enable bits
+        // (DR7) clear on the host side.
+        let fpu_token = unsafe {
+            write_dr0_3(&self.guest_dr);
+            self.fpu.enter()
         };
-        // SAFETY: both areas are 64-byte aligned and sized for the largest
-        // XCR0; `host_xcr0`/`guest_xcr0` match the images they save/restore.
-        unsafe {
-            fpu_save(self.host_fpu.ptr(), self.uses_xsave);
-            if self.uses_xsave && self.guest_xcr0 != host_xcr0 {
-                crate::arch::x86_64::xsetbv(0, self.guest_xcr0);
-            }
-            fpu_restore(self.guest_fpu.ptr(), self.uses_xsave);
-        }
 
         // SAFETY: SVM active (checked above), VMCB valid and intercepting
         // `vmrun`, host page from this CPU, interrupts off (no migration).
         unsafe { svm::vmrun(vmcb_pa, host_vmcb, &mut self.regs) };
 
-        // --- guest FPU/SIMD out, host in --------------------------------
-        // SAFETY: same invariants; the guest image is saved under the guest's
-        // XCR0, which is still in effect.
+        // --- guest state out, host state in -------------------------------
+        // SAFETY: same invariants; `fpu_token` comes from the matching `enter`.
         unsafe {
-            fpu_save(self.guest_fpu.ptr(), self.uses_xsave);
-            if self.uses_xsave && self.guest_xcr0 != host_xcr0 {
-                crate::arch::x86_64::xsetbv(0, host_xcr0);
-            }
-            fpu_restore(self.host_fpu.ptr(), self.uses_xsave);
+            self.fpu.leave(fpu_token);
+            self.guest_dr = read_dr0_3();
+            write_dr0_3(&host_dr);
         }
+        RUNNING_ASID[cpu].store(0, Ordering::SeqCst);
 
         self.entered = true;
         Ok(self.read_exit())
@@ -633,13 +615,23 @@ impl SvmVcpu {
         }
     }
 
-    /// Forces a TLB flush of the guest ASID at the next entry on this vCPU.
+    /// Invalidates the guest TLB translations of this vCPU's ASID on every CPU.
     ///
-    /// Call it after changing or removing a mapping of the NPT. Only the CPU
-    /// that runs this vCPU next is covered: a machine whose other vCPUs run on
-    /// other CPUs needs each of them to be asked too (no IPI shootdown here).
-    pub fn request_tlb_flush(&mut self) {
-        self.last_cpu = None;
+    /// Call it after changing or removing a mapping of the NPT. The flush
+    /// generation of the ASID is bumped, so every vCPU sharing it flushes at
+    /// its next entry; CPUs currently running a guest with this ASID are kicked
+    /// with a reschedule IPI so they exit (the host interrupt makes the guest
+    /// leave with an `INTR` exit) and re-enter through that path.
+    pub fn request_tlb_flush(&self) {
+        let current = crate::arch::x86_64::percpu::current_cpu_index();
+        ASID_GEN[asid_slot(self.asid)].fetch_add(1, Ordering::SeqCst);
+        for cpu in 0..MAX_CPUS {
+            if cpu != current && RUNNING_ASID[cpu].load(Ordering::SeqCst) == self.asid {
+                if let Some(apic_id) = crate::arch::x86_64::percpu::apic_id_by_cpu_index(cpu) {
+                    crate::arch::x86_64::apic::send_resched_ipi(apic_id);
+                }
+            }
+        }
     }
 
     /// True if an event is already queued for the next entry.
@@ -708,7 +700,7 @@ impl SvmVcpu {
 
     /// XCR0 as seen by the guest.
     pub fn guest_xcr0(&self) -> u64 {
-        self.guest_xcr0
+        self.fpu.guest_xcr0().unwrap_or(1)
     }
 
     /// Emulates the guest `xsetbv` that caused the last exit, then advances
@@ -721,10 +713,9 @@ impl SvmVcpu {
         let cpl = self.vmcb().read8(save::CPL);
         let index = self.regs.rcx as u32;
         let value = (self.regs.rdx << 32) | (self.guest.rax & 0xFFFF_FFFF);
-        if cpl != 0 || index != 0 || !svm_state::validate_xcr0(value, self.supported_xcr0) {
+        if cpl != 0 || index != 0 || !self.fpu.set_guest_xcr0(value) {
             return Err(SvmVcpuError::InvalidXcr0);
         }
-        self.guest_xcr0 = value;
         self.advance_rip(3);
         Ok(())
     }
