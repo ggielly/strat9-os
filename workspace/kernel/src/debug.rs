@@ -31,6 +31,7 @@ macro_rules! e9_mark {
         {
             if $crate::debug_cfg::E9_TRACE {
                 #[cfg(target_arch = "x86_64")]
+                #[allow(unused_unsafe)] // This macro also expands inside unsafe contexts.
                 unsafe {
                     core::arch::asm!("out 0xe9, al", in("al") $byte, options(nomem, nostack));
                 }
