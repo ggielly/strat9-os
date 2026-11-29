@@ -47,16 +47,16 @@ extern crate std;
 
 use core::slice;
 
-use vasistas_protocol::{
-    constants::FRAME_DONE_PRESENT_SUBMITTED, Body, Commit, Header, InputBatch, Opcode, Rect,
-    FEATURE_PRESENT_FEEDBACK, FLAG_FULL_DAMAGE, FORMAT_XRGB8888, HEADER_LEN, IMPORT_OK,
-    MAX_MESSAGE_BYTES, MAX_RECTS,
-};
 use strat9_syscall::{
     call,
     data::{IpcMessage, TimeSpec},
     error::Error,
     CLOCK_MONOTONIC,
+};
+use vasistas_protocol::{
+    constants::FRAME_DONE_PRESENT_SUBMITTED, Body, Commit, Header, InputBatch, Opcode, Rect,
+    FEATURE_PRESENT_FEEDBACK, FLAG_FULL_DAMAGE, FORMAT_XRGB8888, HEADER_LEN, IMPORT_OK,
+    MAX_MESSAGE_BYTES, MAX_RECTS,
 };
 
 /// Namespace prefix of the per-client display event ports.
@@ -75,6 +75,10 @@ const SEND_RETRIES: usize = 4;
 
 /// Bound on events consumed while waiting for a specific reply.
 const MATCH_TRIES: usize = 64;
+
+/// After `WELCOME`, how long `connect` keeps reading for the `OUTPUT_INFO`
+/// the server emits per successful `HELLO`, so `output()` is not a race.
+const OUTPUT_INFO_GRACE_NS: u64 = 20_000_000;
 
 /// A.6: at most this many buffers may be live per session.
 const MAX_SESSION_BUFFERS: usize = 16;
@@ -351,6 +355,9 @@ pub struct Client {
 impl Client {
     /// Connect to the display server at `server_path` and wait for `WELCOME`.
     ///
+    /// Returns after `WELCOME`, and waits at most [`OUTPUT_INFO_GRACE_NS`]
+    /// more for the output announcement (all inside the same `timeout_ns`
+    /// total); `output()` may still be `None` if the server announced none.
     /// Returns `None` on any failure or when `timeout_ns` expires; the caller
     /// is expected to retry. Every partially created port is closed first.
     pub fn connect(server_path: &[u8], timeout_ns: u64) -> Option<Self> {
@@ -430,20 +437,34 @@ impl Client {
             output: None,
         };
         let deadline = now_ns().saturating_add(timeout_ns);
+        let mut welcomed = false;
+        let mut grace_deadline = deadline;
         for _ in 0..MATCH_TRIES {
+            if welcomed && client.output.is_some() {
+                return Some(client);
+            }
             let now = now_ns();
-            if now >= deadline {
+            let until = if welcomed { grace_deadline } else { deadline };
+            if now >= until {
                 break;
             }
-            match client.recv(deadline - now) {
+            match client.recv(until - now) {
                 Some(Event::Welcome { session, .. }) => {
                     client.session = session;
-                    return Some(client);
+                    welcomed = true;
+                    // The server announces its output right after `WELCOME`;
+                    // stay a bounded while so `output()` is not a race.
+                    grace_deadline = now_ns().saturating_add(OUTPUT_INFO_GRACE_NS).min(deadline);
                 }
                 Some(Event::Error { .. }) => break,
-                Some(_) => continue,
+                Some(_) => {}
+                // A spurious early wakeup must not cut the grace window short.
+                None if welcomed && now_ns() < grace_deadline => {}
                 None => break,
             }
+        }
+        if welcomed {
+            return Some(client);
         }
         Self::debug(b"vasistas-client: WELCOME timeout");
         client.cleanup();
@@ -451,11 +472,11 @@ impl Client {
     }
 
     fn debug(text: &[u8]) {
-    let _ = call::write(2, text);
-    let _ = call::write(2, b"\n");
-}
+        let _ = call::write(2, text);
+        let _ = call::write(2, b"\n");
+    }
 
-/// Process id this client reported in `HELLO`.
+    /// Process id this client reported in `HELLO`.
     pub fn pid(&self) -> u32 {
         self.pid
     }
@@ -620,7 +641,12 @@ impl Client {
     /// Returns the `CONFIGURE` event the server emitted, whose `serial` must
     /// be acknowledged by the next commit's `ack_serial`. Buffers allocated
     /// for the old size stay valid but are rejected at commit until reallocated.
-    pub fn request_resize(&mut self, surface: u64, width: u32, height: u32) -> Option<(u64, u32, u32)> {
+    pub fn request_resize(
+        &mut self,
+        surface: u64,
+        width: u32,
+        height: u32,
+    ) -> Option<(u64, u32, u32)> {
         let Some(request) = self.request(
             Opcode::REQUEST_RESIZE,
             surface,
@@ -1002,9 +1028,7 @@ impl Client {
 
     /// Wait and return the decoded frame with its header.
     fn frame(&mut self, timeout_ns: u64) -> Option<(Header, Event)> {
-        use strat9_syscall::data::{
-            WaitSource, WAIT_EVENT_READABLE, WAIT_SOURCE_HANDLE,
-        };
+        use strat9_syscall::data::{WaitSource, WAIT_EVENT_READABLE, WAIT_SOURCE_HANDLE};
         // A port handle is always WRITABLE, so SYS_HANDLE_WAIT would return
         // immediately on an empty queue. Wait for READABLE explicitly.
         let mut source = [WaitSource {
@@ -1291,7 +1315,10 @@ fn map_event(header: &Header, body: &Body<'_>) -> Event {
             focus_epoch: batch.focus_epoch,
             batch,
         },
-        Body::InputReset { focus_epoch, reason } => Event::InputReset {
+        Body::InputReset {
+            focus_epoch,
+            reason,
+        } => Event::InputReset {
             surface: header.object_id,
             focus_epoch,
             reason,
@@ -1794,7 +1821,13 @@ mod tests {
         records[4] = record(INPUT_EVENT_FOCUS_GAINED, 0, 0, 0, [0; INPUT_TEXT_LEN]);
         records[5] = record(INPUT_EVENT_FOCUS_LOST, 0, 0, 0, [0; INPUT_TEXT_LEN]);
         for (index, slot) in records.iter_mut().enumerate().skip(6) {
-            *slot = record(INPUT_EVENT_KEY, 100 + index as u16, index as i32, 0, [0; INPUT_TEXT_LEN]);
+            *slot = record(
+                INPUT_EVENT_KEY,
+                100 + index as u16,
+                index as i32,
+                0,
+                [0; INPUT_TEXT_LEN],
+            );
         }
         let batch = batch_body(&records, 0xdead_beef);
         // 16 records still fit one datagram (8 + 16 * 48 + header).
@@ -1992,7 +2025,10 @@ mod tests {
         assert!(mappings.insert(mapping(1, 10, 0x1000, 4096)));
         assert!(mappings.insert(mapping(2, 10, 0x2000, 4096)));
 
-        assert_eq!(mappings.remove_buffer(1), Some(mapping(1, 10, 0x1000, 4096)));
+        assert_eq!(
+            mappings.remove_buffer(1),
+            Some(mapping(1, 10, 0x1000, 4096))
+        );
         assert_eq!(mappings.remove_buffer(1), None);
         assert_eq!(mappings.remove_buffer(2).map(|m| m.buffer), Some(2));
 
@@ -2010,7 +2046,10 @@ mod tests {
 
         let mut taken = Vec::new();
         mappings.take_surface(10, |m| taken.push(m));
-        assert_eq!(taken, [mapping(1, 10, 0x1000, 4096), mapping(2, 10, 0x2000, 4096)]);
+        assert_eq!(
+            taken,
+            [mapping(1, 10, 0x1000, 4096), mapping(2, 10, 0x2000, 4096)]
+        );
         assert_eq!(mappings.remove_buffer(1), None);
         assert_eq!(mappings.remove_buffer(3).map(|m| m.buffer), Some(3));
 
