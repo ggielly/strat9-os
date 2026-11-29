@@ -589,7 +589,7 @@ extern "C" fn resched_ipi_inner(
 fn lock_idt_storage() {
     // SAFETY: Only the lock field of the static mut is accessed through a raw
     // pointer. It is an AtomicBool, so concurrent access is safe by design.
-    let lock = core::ptr::addr_of_mut!(IDT_STORAGE.lock);
+    let lock = unsafe { core::ptr::addr_of_mut!(IDT_STORAGE.lock) };
     while unsafe { (*lock).compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed) }
         .is_err()
     {
@@ -601,7 +601,7 @@ fn lock_idt_storage() {
 fn unlock_idt_storage() {
     // SAFETY: Only the lock field of the static mut is accessed through a raw
     // pointer, and the IDT storage lock is held.
-    let lock = core::ptr::addr_of_mut!(IDT_STORAGE.lock);
+    let lock = unsafe { core::ptr::addr_of_mut!(IDT_STORAGE.lock) };
     unsafe { (*lock).store(false, Ordering::Release) };
 }
 

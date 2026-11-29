@@ -569,8 +569,7 @@ impl Vcpu {
         let natural = |f: u32| unsafe { self.control.read_natural(f).unwrap_or(u64::MAX) };
         let u16_field = |f: u32| unsafe { self.control.read_u16(f).unwrap_or(u16::MAX) };
         let u32_field = |f: u32| unsafe { self.control.read_u32(f).unwrap_or(u32::MAX) };
-        unsafe {
-            format!(
+        format!(
                 "guest cr0={:#x} cr3={:#x} cr4={:#x} efer={:#x} pat={:#x} rsp={:#x} rip={:#x} \
                  rflags={:#x} dr7={:#x} act={:#x} intr={:#x} \
                  sel(cs={:#x} ss={:#x} ds={:#x} es={:#x} fs={:#x} gs={:#x} ldtr={:#x} tr={:#x}) \
@@ -636,7 +635,6 @@ impl Vcpu {
                 u32_field(field::EXIT_CONTROLS),
                 u32_field(field::ENTRY_CONTROLS),
             )
-        }
     }
     /// Schedules an NMI injection at the next entry into the guest.
     ///
@@ -804,12 +802,12 @@ impl Vcpu {
 
         // Selectors actually loaded in the CPU.
         let mut tr: u16 = 0;
-        let mut cs: u16 = 0;
-        let mut ss: u16 = 0;
-        let mut ds: u16 = 0;
-        let mut es: u16 = 0;
-        let mut fs: u16 = 0;
-        let mut gs: u16 = 0;
+        let cs: u16;
+        let ss: u16;
+        let ds: u16;
+        let es: u16;
+        let fs: u16;
+        let gs: u16;
         unsafe {
             core::arch::asm!("str ax", out("ax") tr, options(nomem, nostack));
             core::arch::asm!("mov ax, cs", out("ax") cs, options(nomem, nostack));
@@ -819,13 +817,14 @@ impl Vcpu {
             core::arch::asm!("mov ax, fs", out("ax") fs, options(nomem, nostack));
             core::arch::asm!("mov ax, gs", out("ax") gs, options(nomem, nostack));
         }
+        // Preserve the selector reads while diagnostics currently report VMCS values.
+        let _ = (cs, ss, ds, es, fs, gs);
         let (gdtr_base, gdtr_limit) = read_gdtr();
         let (idtr_base, idtr_limit) = read_idtr();
-        let efer = unsafe { crate::arch::x86_64::rdmsr(0xC000_0080) };
-        let pat = unsafe { crate::arch::x86_64::rdmsr(0x277) };
+        let efer = crate::arch::x86_64::rdmsr(0xC000_0080);
+        let pat = crate::arch::x86_64::rdmsr(0x277);
         let host_sysenter_cs = u32_field(field::HOST_SYSENTER_CS);
-        unsafe {
-            format!(
+        format!(
                 "host cr0={:#x} cr3={:#x} cr4={:#x} efer={:#x} pat={:#x} rsp={:#x} rip={:#x} \
                  sel(cs={:#x} ss={:#x} ds={:#x} es={:#x} fs={:#x} gs={:#x} tr={:#x}) \
                  trbase={:#x} gdtr={:#x} idtr={:#x} fsb={:#x} gsb={:#x} \
@@ -866,7 +865,6 @@ impl Vcpu {
                 idtr_base,
                 idtr_limit
             )
-        }
     }
     /// Writes the guest state and the execution controls.
     ///

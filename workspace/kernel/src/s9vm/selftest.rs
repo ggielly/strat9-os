@@ -3371,7 +3371,7 @@ fn run_smp_in_world(caps: &HwCaps, world_id: u64) -> Result<SmpReport, SelftestE
     let mut exits_per_vcpu: [u32; 2] = [0; 2];
     let mut hlt = 0u32;
     let mut total_runs = 0u32;
-    let mut concurrent;
+    let concurrent;
     let mut overlap_observed = false;
     let mut requested_together = false;
     let mut wall_cycles = 0u64;
