@@ -212,6 +212,7 @@ dependencies = [
     "strate-bus-release",
     "strate-iommu-release",
     "strate-wasm-release",
+    "strate-llm-release",
     "strate-webrtc-release",
     "dhcp-client-release",
     "ping-release",
@@ -274,6 +275,7 @@ dependencies = [
     "strate-bus-release",
     "strate-iommu-release",
     "strate-wasm-release",
+    "strate-llm-release",
     "strate-webrtc-release",
     "dhcp-client-release",
     "ping-release",
@@ -309,6 +311,7 @@ dependencies = [
     "strate-bus-release",
     "strate-iommu-release",
     "strate-wasm-release",
+    "strate-llm-release",
     "strate-webrtc-release",
     "dhcp-client-release",
     "ping-release",
@@ -707,6 +710,7 @@ dependencies = [
     "strate-bus-release",
     "strate-iommu-release",
     "strate-wasm-release",
+    "strate-llm-release",
     "strate-webrtc-release",
     "dhcp-client-release",
     "ping-release",
@@ -741,6 +745,7 @@ dependencies = [
     "strate-bus-release",
     "strate-iommu-release",
     "strate-wasm-release",
+    "strate-llm-release",
     "strate-webrtc-release",
     "dhcp-client-release",
     "ping-release",
@@ -1035,6 +1040,21 @@ args = [
 [tasks.strate-wasm-release]
 description = "Build wasm runtime silo (release)"
 cwd = "workspace/components/strate-wasm"
+command = "cargo"
+args = [
+    "build",
+    "--target",
+    "x86_64-unknown-none",
+    "--release",
+    "-Z",
+    "build-std=core,alloc",
+    "-Z",
+    "build-std-features=compiler-builtins-mem",
+]
+
+[tasks.strate-llm-release]
+description = "Build LLM inference strate (release)"
+cwd = "workspace/components/strate-llm"
 command = "cargo"
 args = [
     "build",

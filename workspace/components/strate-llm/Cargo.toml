@@ -1,0 +1,14 @@
+[package]
+name = "strate-llm"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+authors = ["Guillaume Gielly <guillaume@gielly.fr>"]
+
+[dependencies]
+talc = { version = "5.1.1", default-features = false, features = ["allocator"] }
+strat9-syscall = { path = "../syscall", features = ["userspace"] }
+spin = "0.12.3"
+
+[features]
+default = []

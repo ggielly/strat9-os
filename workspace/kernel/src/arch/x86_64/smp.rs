@@ -81,6 +81,9 @@ static AP_REACHED_RUST: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// online bit after this becomes `true` revokes it and halts instead of joining
 /// the scheduler too late (after `init_scheduler` has already run on the BSP).
 static BOOT_WINDOW_CLOSED: AtomicBool = AtomicBool::new(false);
+/// Set by the BSP once the trampoline page lost its execute permission. APs
+/// wait for it before flushing their own (stale, executable) translation.
+static TRAMPOLINE_RETIRED: AtomicBool = AtomicBool::new(false);
 
 // ---------------------------------------------------------------------------
 // Trampoline: 16-bit => 32-bit => 64-bit mode switch.
@@ -630,8 +633,43 @@ fn rendezvous_barrier() {
     while SYNC_BARRIER.load(Ordering::Acquire) < expected {
         core::hint::spin_loop();
     }
-    // BSP may have revoked the trampoline before publishing BARRIER_TARGET.
-    // Each AP drops its formerly executable translation before normal work.
+}
+
+/// BSP side of the rendezvous, bounded to `ms` milliseconds.
+///
+/// An AP counted online can still vanish before the barrier (e.g. it reached
+/// Rust just after its ACK timeout and was then hit by the INIT assert). An
+/// unbounded wait would hang the whole boot on that one CPU.
+fn rendezvous_barrier_bsp(ms: u64) {
+    let expected = BARRIER_TARGET.load(Ordering::Acquire);
+    SYNC_BARRIER.fetch_add(1, Ordering::AcqRel);
+    let start = crate::arch::x86_64::rdtsc();
+    let budget = tsc_ticks_for_ms(ms);
+    let mut spins: u64 = 0;
+    while SYNC_BARRIER.load(Ordering::Acquire) < expected {
+        if budget != 0 {
+            if crate::arch::x86_64::rdtsc().wrapping_sub(start) >= budget {
+                break;
+            }
+        } else if spins >= 200_000_000 {
+            break;
+        } else {
+            spins += 1;
+        }
+        core::hint::spin_loop();
+    }
+    let arrived = SYNC_BARRIER.load(Ordering::Acquire);
+    if arrived < expected {
+        log::warn!(
+            "SMP: rendezvous timeout ({}/{} CPUs arrived), continuing",
+            arrived,
+            expected
+        );
+    }
+}
+
+/// Drop this CPU's cached translation of the trampoline page.
+fn flush_trampoline_tlb() {
     unsafe {
         core::arch::asm!(
             "invlpg [{}]", in(reg) TRAMPOLINE_PHYS_ADDR,
@@ -663,6 +701,7 @@ pub fn init() -> Result<usize, &'static str> {
     SYNC_BARRIER.store(0, Ordering::Release);
     BARRIER_TARGET.store(0, Ordering::Release);
     BOOT_WINDOW_CLOSED.store(false, Ordering::SeqCst);
+    TRAMPOLINE_RETIRED.store(false, Ordering::SeqCst);
 
     let madt_info = madt::parse_madt().ok_or("MADT not available")?;
     let bsp_apic_id = apic::lapic_id();
@@ -862,6 +901,8 @@ pub fn init() -> Result<usize, &'static str> {
             // cannot join later on a stale/shared stack.
             AP_STACK_TOPS[*apic_id as usize].store(0, Ordering::Release);
             send_ipi(*apic_id, 0xC500);
+            // Do not burn the full 2 s online wait for a CPU we just reset.
+            expected = expected.saturating_sub(1);
         } else {
             crate::serial_println!("[smp] init: AP {} ACKed (rust reached)", apic_id);
         }
@@ -935,7 +976,7 @@ pub fn init() -> Result<usize, &'static str> {
     // bound for the barrier: an AP that lost the boot-window race still
     // arrives here before halting, so the target is always met.
     BARRIER_TARGET.store(online, Ordering::Release);
-    rendezvous_barrier();
+    rendezvous_barrier_bsp(1000);
 
     // Retire the trampoline unconditionally once every AP has left it. A
     // legacy boot path can provide a huge identity leaf; never revoke
@@ -944,6 +985,11 @@ pub fn init() -> Result<usize, &'static str> {
     {
         log::warn!("SMP: cannot retire trampoline execution: {}", error);
     }
+    // The BSP's own flush is done by set_trampoline_execution; APs flush
+    // theirs once they see this flag (the old invlpg in the barrier ran
+    // *before* the revocation and so flushed nothing useful).
+    flush_trampoline_tlb();
+    TRAMPOLINE_RETIRED.store(true, Ordering::Release);
 
     // Every AP has now completed its publication/revocation decision, so this
     // snapshot is final and cannot disagree with the scheduler's online view.
@@ -1082,6 +1128,11 @@ pub extern "C" fn smp_main() -> ! {
         halt_forever();
     }
 
+    while !TRAMPOLINE_RETIRED.load(Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+    flush_trampoline_tlb();
+
     crate::serial_println!("[trace][ap] cpu_index={} entering scheduler", cpu_index);
 
     // Wait until BSP has finished scheduler initialization.
@@ -1097,8 +1148,11 @@ pub extern "C" fn smp_main() -> ! {
 }
 
 /// Return the number of online CPUs.
+///
+/// `BOOTED_CORES` also counts APs that arrived after the boot window and then
+/// halted, so it over-reports; the online mask is authoritative.
 pub fn cpu_count() -> usize {
-    BOOTED_CORES.load(Ordering::Acquire)
+    percpu::online_count().max(1)
 }
 
 /// Allow APs to start their local timer and enter the scheduler.

@@ -33,6 +33,7 @@ members = [
     "workspace/components/strate-net",
     "workspace/components/strate-bus",
     "workspace/components/strate-wasm",
+    "workspace/components/strate-llm",
     "workspace/components/strate-webrtc",
     "workspace/components/strate-fs-ramfs",
     "workspace/components/init-config",
