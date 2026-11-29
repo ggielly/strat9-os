@@ -108,5 +108,9 @@ early_idt:
 .section .bss.stack, "aw", @nobits
 .balign 16
 boot_stack_bottom:
-    .skip 65536
+    # Must match the 256 KiB stack the deferred Phase 7 switch would provide.
+    # With only 64 KiB the deep component/kthread and hardware init chains
+    # overflowed below boot_stack_bottom into .data, zeroing live statics such
+    # as VMALLOC and producing "page already mapped" vmalloc failures.
+    .skip 262144
 boot_stack_top:

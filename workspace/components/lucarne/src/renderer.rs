@@ -20,15 +20,18 @@
  * Copyright (C) 2023-26 Guillaume Gielly
  */
 
-//! Cell-grid renderer into a Vasistas SHM pixel buffer.
+//! Cell-grid renderer.
 //!
 //! Same glyph model as strate-console's renderer (8x16 cells, FONT_8X16,
-//! MSB-left bit order, inverse-video cursor), but the target is a
-//! client-owned XRGB8888 buffer instead of `/dev/vasistas`: one u32 per
-//! pixel, little-endian, at `(col * CELL_W, row * CELL_H)`.
+//! MSB-left bit order, inverse-video cursor), but it draws through the theme's
+//! clipped [`Target`] (the desktop canvas), so a grid can be inset anywhere in
+//! the desktop surface without spilling outside its window.
+//!
+//! `origin` is the top-left of the content area inside the window frame, so
+//! every drawn pixel is in surface coordinates.
 
+use lucarne_theme::serenity::Target;
 use terminal_core::{font_data::FONT_8X16, Cell, TerminalCore};
-use vasistas_client::Buffer;
 
 /// Glyph cell size in pixels.
 pub const CELL_W: usize = 8;
@@ -36,51 +39,65 @@ pub const CELL_H: usize = 16;
 /// Glyphs in the shared font (ASCII 0x20..=0x7E).
 const GLYPHS: u32 = 95;
 
-/// Paint the whole visible grid into `buffer`.
-pub fn render_screen(buffer: &mut Buffer, term: &TerminalCore, cursor_visible: bool) {
-    let stride = buffer.stride as usize;
-    let pixels = buffer.pixels_mut();
+/// Paint the whole visible grid into `t` at `origin` (surface pixels).
+pub fn render_screen<T: Target + ?Sized>(
+    t: &mut T,
+    term: &TerminalCore,
+    cursor_visible: bool,
+    origin: (u32, u32),
+) {
     for row in 0..term.rows {
         for col in 0..term.cols {
             let cell = term.screen[row][col];
             let cursor = cursor_visible && row == term.cursor_row && col == term.cursor_col;
-            draw_cell(pixels, stride, row, col, cell, cursor);
+            draw_cell(t, origin, row, col, cell, cursor);
         }
     }
 }
 
 /// Paint one cell: the blink tick's cursor-cell repaint.
-pub fn render_cell(
-    buffer: &mut Buffer,
+pub fn render_cell<T: Target + ?Sized>(
+    t: &mut T,
     term: &TerminalCore,
     row: usize,
     col: usize,
     cursor_visible: bool,
+    origin: (u32, u32),
 ) {
-    let stride = buffer.stride as usize;
-    let pixels = buffer.pixels_mut();
-    draw_cell(pixels, stride, row, col, term.screen[row][col], cursor_visible);
+    draw_cell(t, origin, row, col, term.screen[row][col], cursor_visible);
 }
 
 /// Draw one 8x16 cell; the cursor cell is inverse video, mirroring
 /// strate-console's cursor treatment.
-fn draw_cell(
-    pixels: &mut [u8],
-    stride: usize,
+fn draw_cell<T: Target + ?Sized>(
+    t: &mut T,
+    origin: (u32, u32),
     row: usize,
     col: usize,
     cell: Cell,
     cursor: bool,
 ) {
-    let (fg, bg) = if cursor { (cell.bg, cell.fg) } else { (cell.fg, cell.bg) };
+    let (fg, bg) = if cursor {
+        (cell.bg, cell.fg)
+    } else {
+        (cell.fg, cell.bg)
+    };
     let bits = glyph_bits(cell.ch);
-    let base = row * CELL_H * stride + col * CELL_W * 4;
+    let base_x = origin.0 as i64 + (col * CELL_W) as i64;
+    let base_y = origin.1 as i64 + (row * CELL_H) as i64;
     for gy in 0..CELL_H {
         let row_bits = bits[gy];
         for gx in 0..CELL_W {
-            let color = if (row_bits >> (7 - gx)) & 1 != 0 { fg } else { bg };
-            let offset = base + gy * stride + gx * 4;
-            pixels[offset..offset + 4].copy_from_slice(&color.to_le_bytes());
+            let color = if (row_bits >> (7 - gx)) & 1 != 0 {
+                fg
+            } else {
+                bg
+            };
+            let x = base_x + gx as i64;
+            let y = base_y + gy as i64;
+            if x >= 0 && y >= 0 {
+                t.put(x as u32, y as u32, color);
+            }
         }
     }
 }

@@ -847,7 +847,7 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
     crate::e9_mark!(b'F');
 
     // =============================================
-    // Stack switch: migrate off the 8 KB bootstrap stack
+    // Stack switch: migrate off the static bootstrap stack
     // =============================================
     // Inspired by Unikraft: allocate a proper kernel stack from the buddy
     // allocator and switch to it. The bootstrap stack is abandoned after
