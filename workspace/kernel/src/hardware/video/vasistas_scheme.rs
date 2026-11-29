@@ -63,6 +63,49 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_HANDLES: usize = 64;
 
+/// Maximum rectangles a single damage message may carry.
+const DMG_MAX_RECTS: usize = 1024;
+
+/// `DMG3` flag: present the rects, then flip the scanout buffer.
+const DMG3_FLAG_FLIP_AFTER: u16 = 1 << 0;
+
+/// Parse and validate a damage header (`DMG2` or `DMG3`).
+///
+/// Returns `(count, display_id, flags, rect_offset)`; `flags` is `0` for
+/// `DMG2`. Allocation-free, shared by both wire versions. The rectangle
+/// records follow at `rect_offset` and are not validated here.
+fn damage_header(buf: &[u8]) -> Result<(u16, u16, u16, usize), SyscallError> {
+    const DMG2_HEADER: usize = 8;
+    const DMG3_HEADER: usize = 12;
+    if buf.starts_with(b"DMG2") {
+        if buf.len() < DMG2_HEADER {
+            return Err(SyscallError::InvalidArgument);
+        }
+        let count = u16::from_le_bytes([buf[4], buf[5]]);
+        let display_id = u16::from_le_bytes([buf[6], buf[7]]);
+        if count as usize > DMG_MAX_RECTS || buf.len() < DMG2_HEADER + count as usize * 8 {
+            return Err(SyscallError::InvalidArgument);
+        }
+        Ok((count, display_id, 0, DMG2_HEADER))
+    } else if buf.starts_with(b"DMG3") {
+        if buf.len() < DMG3_HEADER {
+            return Err(SyscallError::InvalidArgument);
+        }
+        let count = u16::from_le_bytes([buf[4], buf[5]]);
+        let display_id = u16::from_le_bytes([buf[6], buf[7]]);
+        let flags = u16::from_le_bytes([buf[8], buf[9]]);
+        if flags & !DMG3_FLAG_FLIP_AFTER != 0
+            || count as usize > DMG_MAX_RECTS
+            || buf.len() < DMG3_HEADER + count as usize * 8
+        {
+            return Err(SyscallError::InvalidArgument);
+        }
+        Ok((count, display_id, flags, DMG3_HEADER))
+    } else {
+        Err(SyscallError::InvalidArgument)
+    }
+}
+
 /// SIMD pixel-ingest ops for the Screen write path (RGB888 wire format ->
 /// screen format). Detected once on first use; falls back to scalar
 /// implementations when no SIMD extension is available.
@@ -309,6 +352,11 @@ impl Scheme for DisplayScheme {
                         info.format.blue_shift,
                     ));
                 }
+                // Capability negotiation. `flip=0`: no adapter in this build
+                // can flip the scanout (GOP single buffer); set to 1 only when
+                // a VirtIO two-resource flip exists. `dmg3=1`: the damage
+                // parser accepts DMG3 headers.
+                s.push_str("flip=0\ndmg3=1\n");
                 let b = s.as_bytes();
                 let start = offset as usize;
                 if start >= b.len() {
@@ -474,19 +522,27 @@ impl Scheme for DisplayScheme {
                 }
                 // Binary protocol (preferred):
                 //   "DMG2" | count u16le | display u16le | (x,y,w,h) u16le * count
+                //   "DMG3" | count u16le | display u16le | flags u16le | rsvd u16le
+                //          | (x,y,w,h) u16le * count
                 // One syscall can present several disjoint rectangles.
-                if buf.len() >= 8 && buf.starts_with(b"DMG2") {
-                    let count = u16::from_le_bytes([buf[4], buf[5]]) as usize;
-                    let display_id = u16::from_le_bytes([buf[6], buf[7]]) as u32;
-                    if count > 1024 || buf.len() < 8 + count.saturating_mul(8) {
-                        return Err(SyscallError::InvalidArgument);
+                if buf.len() >= 8 && (buf.starts_with(b"DMG2") || buf.starts_with(b"DMG3")) {
+                    // Validate the header before touching any screen or adapter.
+                    let (count, display_id, flags, rect_offset) = damage_header(buf)?;
+                    // `FLIP_AFTER`: present the rects, then flip the scanout.
+                    // This build runs on the UEFI GOP framebuffer (single
+                    // buffer); `SET_SCANOUT`/page flip only exists on VirtIO
+                    // GPU and is not in use, so no adapter can flip. Reject
+                    // all-or-nothing so no rect is half-presented.
+                    if flags & DMG3_FLAG_FLIP_AFTER != 0 {
+                        return Err(SyscallError::NotSupported);
                     }
+                    let display_id = display_id as u32;
                     let adapter = get_adapter_for_display(display_id as usize);
                     let screen = self.screens.read().get(&display_id).cloned();
                     if let (Some((adapter, local_id)), Some(screen)) = (adapter, screen) {
                         let scr = screen.read();
-                        for i in 0..count {
-                            let off = 8 + i * 8;
+                        for i in 0..count as usize {
+                            let off = rect_offset + i * 8;
                             let x = u16::from_le_bytes([buf[off], buf[off + 1]]) as u32;
                             let y = u16::from_le_bytes([buf[off + 2], buf[off + 3]]) as u32;
                             let w = u16::from_le_bytes([buf[off + 4], buf[off + 5]]) as u32;
@@ -824,3 +880,68 @@ pub fn register_vasistas_scheme() -> Result<(), SyscallError> {
 }
 
 use super::graphics_adapter;
+
+#[cfg(test)]
+mod tests {
+    use super::damage_header;
+    use crate::syscall::error::SyscallError;
+
+    fn v3(flags: u16, count: u16, rects: usize) -> alloc::vec::Vec<u8> {
+        let mut buf = alloc::vec![0u8; 12 + rects * 8];
+        buf[0..4].copy_from_slice(b"DMG3");
+        buf[4..6].copy_from_slice(&count.to_le_bytes());
+        buf[6..8].copy_from_slice(&7u16.to_le_bytes());
+        buf[8..10].copy_from_slice(&flags.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn dmg2_header_parses_as_before() {
+        let mut buf = alloc::vec![0u8; 8];
+        buf[0..4].copy_from_slice(b"DMG2");
+        buf[4..6].copy_from_slice(&1u16.to_le_bytes());
+        buf[6..8].copy_from_slice(&3u16.to_le_bytes());
+        assert_eq!(damage_header(&buf), Ok((1, 3, 0, 8)));
+    }
+
+    #[test]
+    fn dmg3_header_parses_flags_and_offset() {
+        assert_eq!(damage_header(&v3(0, 1, 1)), Ok((1, 7, 0, 12)));
+        assert_eq!(damage_header(&v3(1, 2, 2)), Ok((2, 7, 1, 12)));
+    }
+
+    #[test]
+    fn dmg3_rejects_unknown_flag_before_any_rect() {
+        assert_eq!(
+            damage_header(&v3(0x0002, 1, 1)),
+            Err(SyscallError::InvalidArgument)
+        );
+    }
+
+    #[test]
+    fn dmg3_rejects_short_and_overfull_buffers() {
+        // Header declares two rects but only one record is present.
+        assert_eq!(
+            damage_header(&v3(0, 2, 1)),
+            Err(SyscallError::InvalidArgument)
+        );
+        // Truncated header.
+        assert_eq!(
+            damage_header(&v3(0, 1, 1)[..11]),
+            Err(SyscallError::InvalidArgument)
+        );
+        // Count cap.
+        assert_eq!(
+            damage_header(&v3(0, 1025, 1025)),
+            Err(SyscallError::InvalidArgument)
+        );
+    }
+
+    #[test]
+    fn unknown_magic_rejected() {
+        assert_eq!(
+            damage_header(b"DMG1____"),
+            Err(SyscallError::InvalidArgument)
+        );
+    }
+}
