@@ -147,6 +147,12 @@ pub extern "C" fn console_task_main() -> ! {
     let mut input_state = crate::shell::vga_input::InputState::new();
     let mut last_tick = u64::MAX;
     loop {
+        // A display server owns the framebuffer: render nothing (no clear, no
+        // panel, no cursor) until kernel_fb_allowed() returns, then resume.
+        if !crate::vasistas_state::kernel_fb_allowed() {
+            crate::process::sleep_current_task_ticks(1);
+            continue;
+        }
         let tick = crate::process::scheduler::ticks();
         if tick != last_tick {
             last_tick = tick;
