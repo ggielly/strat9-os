@@ -82,7 +82,8 @@ function renderBuild(data) {
     const table = document.createElement("table");
     const body = document.createElement("tbody");
     body.append(
-        row("Git describe", describe),
+        row("Image build", data.image?.build_ref || git.describe || "\u2014"),
+        row("Published from", describe),
         row("Branch", git.branch || "\u2014"),
         row("Commit", commit),
         row("Commit date", git.commit_date || "\u2014"),
