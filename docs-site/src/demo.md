@@ -21,7 +21,7 @@ Nothing is simulated and no screenshot is replayed.
 
 | Piece | Role |
 |---|---|
-| `strat9-demo-broker` | per-session QEMU + websockify, tokenised WebSocket path, TTL reaper, 8 slots |
+| `strat9-demo-broker` | pre-warmed QEMU pool, native VNC-over-WebSocket, tokenised path, TTL reaper, 4 slots |
 | nginx (demo host) | session API, WebSocket proxy, per-IP quotas (`limit_req`/`limit_conn`) |
 | nginx (edge) | TLS termination for `demo.strat9-os.org`, HTTP/1.1 |
 | page | `demo/index.html`, noVNC client from the vendored `noVNC` sources |
@@ -31,7 +31,8 @@ The image is deployed on the demo host; the page only knows the build reference
 
 ## Limits
 
-- 8 concurrent sessions (128 MiB of guest RAM each); beyond that the API answers 503.
+- 4 concurrent sessions (256 MiB each); 2 guests are pre-booted so a session starts on an already-running desktop;
+  when the pool is empty the request queues for up to 20 s before answering 503.
 - Session creation is rate-limited per client address.
 - The guest runs with one vCPU: this build does not boot with two (it stalls after the ring-3
   validation step).

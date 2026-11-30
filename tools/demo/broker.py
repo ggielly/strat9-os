@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Per-session QEMU broker for the Strat9 OS browser demo.
 
-Creates one disposable guest per visitor, exposes the VNC framebuffer through a
-tokenised WebSocket path, and reaps sessions when they expire or go idle.
+Each visitor gets a private, disposable guest. Guests are kept in a small
+pre-warmed pool so a new session is handed over already booted; QEMU serves
+VNC over WebSocket natively (no websockify), and this process only validates
+the session token before splicing bytes.
 
 Ports (all loopback):
   8090  HTTP API   POST /session, DELETE /session/<id>, GET /health
-  8091  WS proxy   /ws/<slot>-<token>  ->  127.0.0.1:7000+slot (websockify)
-
-The WS proxy validates the token before splicing bytes, so a visitor cannot
-attach to somebody else's slot by guessing the path.
+  8091  WS proxy   /websockify/<slot>-<token> -> 127.0.0.1:7000+slot (QEMU)
+  5900+slot         VNC TCP (internal, not exposed)
+  7000+slot         VNC over WebSocket (QEMU `-vnc ...,websocket=`)
 """
 
 from __future__ import annotations
@@ -25,28 +26,40 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-MAX_SESSIONS = int(os.environ.get("DEMO_MAX_SESSIONS", "8"))
-GUEST_MEM = os.environ.get("DEMO_GUEST_MEM", "128M")
+MAX_SESSIONS = int(os.environ.get("DEMO_MAX_SESSIONS", "4"))
+POOL_SIZE = int(os.environ.get("DEMO_POOL_SIZE", "2"))
+POOL_MAX_AGE = int(os.environ.get("DEMO_POOL_MAX_AGE", "600"))
+QUEUE_WAIT = float(os.environ.get("DEMO_QUEUE_WAIT", "20"))
+GUEST_MEM = os.environ.get("DEMO_GUEST_MEM", "256M")
+TTL = int(os.environ.get("DEMO_SESSION_TTL", "600"))
+IDLE_GRACE = int(os.environ.get("DEMO_IDLE_GRACE", "30"))
+# A guest is only handed out once it had time to finish booting.
+WARM_DELAY = float(os.environ.get("DEMO_WARM_DELAY", "75"))
+# An assigned session that never opens its WebSocket is a slot leak.
+CONNECT_GRACE = float(os.environ.get("DEMO_CONNECT_GRACE", "30"))
 VNC_BASE = 5900
 WS_BASE = 7000
-TTL = int(os.environ.get("DEMO_SESSION_TTL", "600"))
 IMAGE = os.environ.get("DEMO_IMAGE", "/var/lib/strat9-demo/strat9-os-uefi.img")
 OVMF_CODE = os.environ.get("DEMO_OVMF_CODE", "/usr/share/OVMF/OVMF_CODE_4M.fd")
 OVMF_VARS = os.environ.get("DEMO_OVMF_VARS", "/usr/share/OVMF/OVMF_VARS_4M.fd")
-RUN_DIR = os.environ.get("DEMO_RUN_DIR", "/run/strat9-demo")
+RUN_DIR = os.environ.get("DEMO_RUN_DIR", "/var/lib/strat9-demo/run")
 ORIGIN = os.environ.get("DEMO_ORIGIN", "https://api.strat9-os.org")
 
 _lock = threading.Lock()
+_cond = threading.Condition(_lock)
 _sessions: dict[str, dict] = {}
+_ready: deque[str] = deque()
+_slots = threading.BoundedSemaphore(MAX_SESSIONS)
 
 
 def _log(msg: str) -> None:
     print(f"[broker] {msg}", flush=True)
 
 
-def _wait_port(port: int, timeout: float = 20.0) -> bool:
+def _wait_port(port: int, timeout: float = 25.0) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
         with socket.socket() as sock:
@@ -75,45 +88,43 @@ def _kill(proc: subprocess.Popen) -> None:
             pass
 
 
-def _destroy(session_id: str) -> None:
-    with _lock:
+def _destroy(session_id: str, release: bool = True) -> None:
+    with _cond:
         sess = _sessions.pop(session_id, None)
+        try:
+            _ready.remove(session_id)
+        except ValueError:
+            pass
+        _cond.notify_all()
     if not sess:
         return
     for proc in sess["procs"]:
         _kill(proc)
     shutil.rmtree(sess["dir"], ignore_errors=True)
-    _log(f"session {session_id} destroyed (slot {sess['slot']})")
+    if release:
+        try:
+            _slots.release()
+        except ValueError:
+            pass
+    _log(f"session {session_id} destroyed (slot {sess['slot']}, assigned={sess['assigned']})")
 
 
-def _janitor() -> None:
-    while True:
-        time.sleep(15)
-        now = time.time()
-        for sid, sess in list(_sessions.items()):
-            if now - sess["last_seen"] > TTL:
-                _destroy(sid)
-            elif sess.get("ws_closed_at") and now - sess["ws_closed_at"] > 30:
-                # The viewer went away: free the slot quickly instead of
-                # waiting for the full TTL.
-                _destroy(sid)
+def _spawn(assigned: bool) -> str | None:
+    """Create one guest. Returns its id once its WebSocket port accepts."""
+    sid = secrets.token_hex(8)
+    token = secrets.token_hex(16)
+    workdir = os.path.join(RUN_DIR, sid)
+    os.makedirs(workdir, mode=0o700, exist_ok=True)
+    vars_file = os.path.join(workdir, "OVMF_VARS.fd")
+    shutil.copyfile(OVMF_VARS, vars_file)
+    os.chmod(vars_file, 0o600)
 
-
-def create_session() -> dict:
-    with _lock:
+    with _cond:
         if len(_sessions) >= MAX_SESSIONS:
+            shutil.rmtree(workdir, ignore_errors=True)
             raise RuntimeError("capacity")
         slot = next(i for i in range(MAX_SESSIONS) if not _slot_in_use(i))
-        sid = secrets.token_hex(8)
-        token = secrets.token_hex(16)
-        workdir = os.path.join(RUN_DIR, sid)
-        os.makedirs(workdir, mode=0o700, exist_ok=True)
-        vars_file = os.path.join(workdir, "OVMF_VARS.fd")
-        shutil.copyfile(OVMF_VARS, vars_file)
-        os.chmod(vars_file, 0o600)
-
-        vnc_port = VNC_BASE + slot
-        ws_port = WS_BASE + slot
+        vnc_port, ws_port = VNC_BASE + slot, WS_BASE + slot
         qemu = [
             "qemu-system-x86_64",
             "-machine", "q35",
@@ -122,60 +133,130 @@ def create_session() -> dict:
             "-m", GUEST_MEM,
             "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF_CODE}",
             "-drive", f"if=pflash,format=raw,file={vars_file}",
-            "-drive", f"file={IMAGE},format=raw",
+            "-drive", f"file={IMAGE},format=raw,cache=unsafe",
             "-snapshot",
             "-device", "VGA",
-            "-vnc", f"127.0.0.1:{slot}",
+            "-vnc", f"127.0.0.1:{slot},websocket={ws_port}",
             "-display", "none",
             "-no-reboot",
-            "-serial", f"file:{workdir}/serial.log",
+            "-serial", "null",
         ]
         if os.access("/dev/kvm", os.R_OK):
             qemu.append("-enable-kvm")
-        env = dict(os.environ, TMPDIR=workdir)
-        procs = [
-            subprocess.Popen(
-                qemu,
-                cwd=workdir,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-        ]
-        procs.append(
-            subprocess.Popen(
-                ["websockify", f"127.0.0.1:{ws_port}", f"127.0.0.1:{vnc_port}"],
-                cwd=workdir,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
+        env = dict(os.environ, TMPDIR=RUN_DIR)
+        proc = subprocess.Popen(
+            qemu,
+            cwd=workdir,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
         )
         sess = {
             "slot": slot,
             "token": token,
             "ws_port": ws_port,
-            "procs": procs,
+            "procs": [proc],
             "dir": workdir,
             "created": time.time(),
             "last_seen": time.time(),
             "ws_closed_at": None,
+            "assigned": assigned,
+            "warm_at": time.time() + WARM_DELAY,
+            "ws_opened": False,
         }
         _sessions[sid] = sess
+        _cond.notify_all()
 
-    if not _wait_port(sess["ws_port"]):
+    if not _wait_port(ws_port):
         _destroy(sid)
-        raise RuntimeError("timeout")
+        _log(f"session {sid} failed to open ws port {ws_port}")
+        return None
 
-    _log(f"session {sid} ready on slot {slot}")
+    with _cond:
+        sess = _sessions.get(sid)
+        if sess is None:
+            return None
+        sess["last_seen"] = time.time()
+        if not assigned:
+            _ready.append(sid)
+    _log(f"session {sid} ready on slot {slot} (assigned={assigned})")
+    return sid
+
+
+def _prewarm() -> None:
+    """Keep POOL_SIZE unassigned guests booted and ready."""
+    while True:
+        time.sleep(2)
+        with _cond:
+            need = POOL_SIZE - len(_ready)
+        if need <= 0:
+            continue
+        if not _slots.acquire(blocking=False):
+            continue
+        try:
+            _spawn(assigned=False)
+        except Exception as exc:  # noqa: BLE001 - keep the pool alive
+            _slots.release()
+            _log(f"prewarm failed: {exc}")
+
+
+def _janitor() -> None:
+    while True:
+        time.sleep(10)
+        now = time.time()
+        for sid, sess in list(_sessions.items()):
+            if sess["assigned"]:
+                if not sess["ws_opened"] and now - sess["created"] > CONNECT_GRACE:
+                    _destroy(sid)
+                elif now - sess["last_seen"] > TTL:
+                    _destroy(sid)
+                elif sess.get("ws_closed_at") and now - sess["ws_closed_at"] > IDLE_GRACE:
+                    _destroy(sid)
+            elif now - sess["created"] > POOL_MAX_AGE:
+                # Do not hand out a guest that has been idling for too long.
+                with _cond:
+                    if sid in _ready:
+                        _ready.remove(sid)
+                _destroy(sid)
+
+
+def _assign() -> dict:
+    now = time.time()
+    with _cond:
+        for sid in list(_ready):
+            sess = _sessions.get(sid)
+            if sess is None:
+                _ready.remove(sid)
+                continue
+            if now < sess["warm_at"]:
+                continue  # still booting; do not hand it out yet
+            _ready.remove(sid)
+            sess["assigned"] = True
+            sess["last_seen"] = now
+            _cond.notify_all()
+            return _info(sid, sess)
+    # Pool empty: take a slot (waiting behind the queue), then boot one.
+    if not _slots.acquire(timeout=QUEUE_WAIT):
+        raise RuntimeError("capacity")
+    try:
+        sid = _spawn(assigned=True)
+    except Exception:
+        _slots.release()
+        raise
+    if sid is None:
+        raise RuntimeError("timeout")
+    with _cond:
+        return _info(sid, _sessions[sid])
+
+
+def _info(sid: str, sess: dict) -> dict:
     return {
         "id": sid,
-        "ws": f"/websockify/{slot}-{token}",
+        "ws": f"/websockify/{sess['slot']}-{sess['token']}",
         "ttl": TTL,
-        "slot": slot,
+        "slot": sess["slot"],
     }
 
 
@@ -187,6 +268,7 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def _cors(self) -> None:
         self.send_header("Access-Control-Allow-Origin", ORIGIN)
+        self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "POST, DELETE, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.send_header("Access-Control-Max-Age", "600")
@@ -209,8 +291,11 @@ class ApiHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 - stdlib hook
         if self.path == "/health":
             with _lock:
-                active = len(_sessions)
-            self._json(200, {"active": active, "max": MAX_SESSIONS, "ttl": TTL})
+                active = sum(1 for s in _sessions.values() if s["assigned"])
+                ready = len(_ready)
+                total = len(_sessions)
+            self._json(200, {"active": active, "ready": ready, "total": total,
+                             "max": MAX_SESSIONS, "ttl": TTL})
             return
         self._json(404, {"error": "not found"})
 
@@ -219,9 +304,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._json(404, {"error": "not found"})
             return
         try:
-            self._json(200, create_session())
+            self._json(200, _assign())
         except RuntimeError as exc:
-            self._json(503 if str(exc) == "capacity" else 500, {"error": str(exc)})
+            self._json(503, {"error": str(exc)})
 
     def do_DELETE(self) -> None:  # noqa: N802 - stdlib hook
         sid = self.path.rsplit("/", 1)[-1]
@@ -261,8 +346,7 @@ async def _handle_ws(reader: asyncio.StreamReader, writer: asyncio.StreamWriter)
     request_line = head.split(b"\r\n", 1)[0].decode(errors="replace")
     parts = request_line.split(" ")
     path = parts[1] if len(parts) > 1 else ""
-    # The edge proxy only forwards WebSocket upgrades under /websockify/, so
-    # both spellings are accepted; /ws/ stays available for direct testing.
+
     for prefix in ("/websockify/", "/ws/"):
         if path.startswith(prefix):
             path = "/" + path[len(prefix):]
@@ -282,34 +366,37 @@ async def _handle_ws(reader: asyncio.StreamReader, writer: asyncio.StreamWriter)
         writer.close()
         return
 
-    with _lock:
+    with _cond:
         match = next(
             (s for s in _sessions.values() if s["slot"] == slot and s["token"] == token),
             None,
         )
         if match:
             match["last_seen"] = time.time()
+            match["ws_closed_at"] = None
+            match["ws_opened"] = True
     if not match:
         writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
         await writer.drain()
         writer.close()
         return
 
-    # Rewrite the path for websockify (it serves at "/").
-    rewritten = head.replace(path.encode(), b"/", 1)
+    # QEMU serves the WebSocket itself and only answers on "/", so the request
+    # line is rewritten while every other header is forwarded untouched.
     try:
         up_reader, up_writer = await asyncio.open_connection("127.0.0.1", match["ws_port"])
     except OSError:
         writer.close()
         return
-    with _lock:
-        if match:
-            match["ws_closed_at"] = None
-            match["last_seen"] = time.time()
-    up_writer.write(rewritten)
+    lines = head.split(b"\r\n")
+    req = lines[0].split(b" ")
+    if len(req) >= 3:
+        req[1] = b"/"
+        lines[0] = b" ".join(req)
+    up_writer.write(b"\r\n".join(lines))
     await up_writer.drain()
     await asyncio.gather(_pipe(reader, up_writer), _pipe(up_reader, writer))
-    with _lock:
+    with _cond:
         if match:
             match["ws_closed_at"] = time.time()
 
@@ -327,9 +414,10 @@ def main() -> int:
             print(f"missing {name}: {path}", file=sys.stderr)
             return 1
     threading.Thread(target=_janitor, daemon=True).start()
+    threading.Thread(target=_prewarm, daemon=True).start()
     threading.Thread(target=lambda: asyncio.run(main_ws()), daemon=True).start()
     api = ThreadingHTTPServer(("127.0.0.1", 8090), ApiHandler)
-    _log(f"api on 127.0.0.1:8090, ws proxy on 127.0.0.1:8091, max {MAX_SESSIONS} sessions")
+    _log(f"api 127.0.0.1:8090, ws 127.0.0.1:8091, max {MAX_SESSIONS}, pool {POOL_SIZE}")
     try:
         api.serve_forever()
     except KeyboardInterrupt:
