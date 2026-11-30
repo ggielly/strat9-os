@@ -52,9 +52,21 @@ ombre hôte dédiée.
 
 ### Mode maximal explicite
 
-`cargo make test-max` agrège `ci-tests` et `kernel-test-max`, sans dupliquer les
-listes de tests. `kernel-test-max` compile `strat9-kernel` pour
-`${KERNEL_TARGET}` avec la feature `max-tests` :
+`cargo make test-max` compile plusieurs centaines de tests exhaustifs via
+`ci-tests`, puis ajoute `kernel-test-max`, sans dupliquer les listes de tests.
+Ces suites couvrent :
+
+- SMP : `s9vm` et registre `percpu` réel ;
+- bootloader : memory map, plan de boot, tables de pages, ELF, noms de modules,
+  CPU, PAT et GOP ;
+- allocateur buddy ;
+- `init-config` ;
+- framebuffer : `fbsurface` et primitives kernel scalaires/SSE2/GPU ;
+- trace ring ;
+- outillage flamegraph, avec fixtures synthétiques.
+
+`kernel-test-max` compile `strat9-kernel` pour `${KERNEL_TARGET}` avec la
+feature `max-tests` :
 
 ```text
 selftest
@@ -122,6 +134,28 @@ puis lance le harnais). Il n'existe pas de tâche `ci-qemu-tests`.
 | `tools/scripts/selftest-log.py` | Analyse du log série et verdict |
 | `tools/scripts/create-uefi-image.sh` / `create-iso-uefi.sh` | Construction de l'image et de l'ISO |
 
+### Profiling / flamegraph
+
+Dans le shell kernel, activer le suivi mémoire puis vider 512 événements ;
+rediriger la sortie série de la VM vers `trace.log` :
+
+```sh
+trace mem on
+trace mem dump 512
+```
+
+Générer ensuite le format folded et le SVG :
+
+```sh
+python3 -B tools/scripts/trace_flamegraph.py folded --input trace.log --symbols kernel.syms --output trace.folded
+tools/scripts/profile-flamegraph.sh trace.log kernel.elf build/trace-flamegraph.svg
+```
+
+`kernel.syms` peut être créé avec `nm -n kernel.elf > kernel.syms`; le wrapper
+le crée aussi temporairement lorsque `kernel.elf` est fourni. Cette flamegraph
+d'événements/traces agrège des échantillons `kind`/RIP : ce n'est pas un
+échantillonneur de piles matérielles.
+
 ---
 
 ## 2. Matrice module → couches
@@ -185,10 +219,10 @@ test  →  test-qemu  →  build  →  release
 Le job bloquant `test-host` installe les cibles `x86_64-unknown-linux-gnu` et
 `x86_64-unknown-none`, puis exécute `cargo make test-max`. Cet agrégat reprend
 `ci-tests` (`test-host`, `test-host-alloc`, `test-kernel-l2`, `test-s9vm`,
-`test-uefi-tools`) et ajoute `kernel-test-max`. La compilation kernel maximale
-fait donc partie du gate ; `kernel-test` avec seulement `selftest` reste une
-commande dédiée. `test-kernel-l2` et `test-s9vm` utilisent aussi
-`--all-targets --all-features`.
+`test-bootloader`, `test-uefi-tools`) et ajoute `kernel-test-max`. La compilation
+kernel maximale fait donc partie du gate ; `kernel-test` avec seulement
+`selftest` reste une commande dédiée. `test-kernel-l2`, `test-s9vm` et
+`test-bootloader` utilisent aussi `--all-targets --all-features`.
 
 Limite restante : le harness `no_std` direct est indisponible (`E0463`, cf.
 section L1), car la cible ne fournit pas le crate `test` ; aucune tâche
