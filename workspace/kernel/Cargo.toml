@@ -33,6 +33,16 @@ mmu_aspace_guard = []
 # detection). Costs a full-block verify + memset per slab operation.
 heap-poison = ["strat9-slab-core/poison"]
 
+# Explicit maximal validation mode; production defaults stay unchanged.
+max-tests = [
+    "selftest",
+    "iommu-activate",
+    "elf_loader_assert_remote_active",
+    "ifunc_resolver_vma_check",
+    "mmu_aspace_guard",
+    "heap-poison",
+]
+
 [dependencies]
 lru = { version = "0.12", default-features = false, features = ["hashbrown"] }
 crossbeam-queue = { version = "0.3.12", default-features = false, features = [

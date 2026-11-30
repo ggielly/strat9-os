@@ -48,9 +48,30 @@ pub mod reply {
     /// No-op host stand-in: no pending waiters to cancel.
     pub fn cancel_replies_waiting_on(_owner: TaskId) {}
 
+    /// Timed blocking reply waits cannot run on the host single thread.
+    pub fn wait_for_reply_timeout(
+        _task_id: TaskId,
+        _port_owner: TaskId,
+        _timeout_ns: u64,
+    ) -> Option<crate::ipc::message::IpcMessage> {
+        panic!("ipc::reply::wait_for_reply_timeout called on host : blocking unsupported");
+    }
+
     /// No-op host stand-in: nobody is waiting for replies.
-    pub fn deliver_reply(_sender: TaskId, _msg: crate::ipc::message::IpcMessage) -> bool {
+    pub fn deliver_reply(
+        _responder: TaskId,
+        _sender: TaskId,
+        _msg: crate::ipc::message::IpcMessage,
+    ) -> bool {
         false
+    }
+}
+
+/// IPC ABI v2 endpoint surface needed by the namespace mirror.
+pub mod v2 {
+    pub mod endpoint {
+        #[derive(Debug)]
+        pub struct Endpoint;
     }
 }
 
