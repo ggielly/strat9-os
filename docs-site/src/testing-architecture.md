@@ -187,17 +187,12 @@ Le job bloquant `test-host` installe les cibles `x86_64-unknown-linux-gnu` et
 `ci-tests` (`test-host`, `test-host-alloc`, `test-kernel-l2`, `test-s9vm`,
 `test-uefi-tools`) et ajoute `kernel-test-max`. La compilation kernel maximale
 fait donc partie du gate ; `kernel-test` avec seulement `selftest` reste une
-commande dédiée. `test-s9vm` utilise aussi `--all-targets --all-features`.
+commande dédiée. `test-kernel-l2` et `test-s9vm` utilisent aussi
+`--all-targets --all-features`.
 
-Limites constatées sur l'état actuel du dépôt :
-
-- `test-kernel-l2` compile de nouveau, mais reste bloqué par la fixture
-  `boot_toml::tests::test_escape_sequences` (`workspace/kernel/src/boot/toml.rs:275`),
-  qui encode deux antislashs au runtime alors que le test attend une nouvelle
-  ligne. La correction de cette fixture est hors du scope accordé ; les options
-  `--all-targets --all-features` ne sont donc pas encore activées.
-- Le harness `no_std` direct reste indisponible (`E0463`, cf. section L1) ; aucune
-  tâche `kernel-check-tests-max` cassée n'est ajoutée.
+Limite restante : le harness `no_std` direct est indisponible (`E0463`, cf.
+section L1), car la cible ne fournit pas le crate `test` ; aucune tâche
+`kernel-check-tests-max` cassée n'est ajoutée.
 
 **Point à surveiller.** Le stage `build` construit encore la release via
 `cargo make uboot-image-release`, c'est-à-dire par le chemin U-Boot marqué
