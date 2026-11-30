@@ -1778,3 +1778,114 @@ et par inspection : le `return Err(NotSupported)` précède `get_adapter_for_dis
 port série et l'absence de tearing restent à confirmer sur QEMU/GOP. Le harnais de test noyau est
 inutilisable dans l'état courant du dépôt (erreurs de compilation préexistantes hors vidéo) ;
 `damage_header` est donc couvert par les tests ci-dessus, non exécutés ici.
+
+## 9.43 Thème Win95 et bureaux virtuels (2026-11-30)
+
+**Statut.** Livré. Le thème `Win95` devient le thème de production par défaut de Lucarne
+(`const THEME = ThemeKind::Win95`), coexistant avec `Serenity` et `Cde` sans régression : leurs
+modules, leur rendu et leurs tests sont inchangés.
+
+### Palette (0x00RRGGBB exacts)
+
+| token | valeur |
+| --- | --- |
+| fond de bureau | `0x008080` (damier 2px `0x008080` / `0x007878`) |
+| face (fenêtre / bouton) | `0xC0C0C0` |
+| clair (highlight) | `0xFFFFFF` |
+| ombre | `0x808080` |
+| ombre noire | `0x000000` |
+| dégradé de titre actif | `0x000080` → `0x1084D0` |
+| dégradé de titre inactif | `0x808080` → `0xB5B5B5` |
+| texte de titre | `0xFFFFFF` |
+| texte de fenêtre | `0x000000` |
+| sélection | fond `0x000080`, texte `0xFFFFFF` |
+| champ | `0xFFFFFF` |
+| info-bulle | `0xFFFFE1` |
+| désactivé | `0x808080` |
+
+### Métriques
+
+| token | valeur |
+| --- | --- |
+| bordure de cadre | 3px |
+| barre de titre | 18px |
+| boutons de titre | 16×14 à droite (minimiser, maximiser, fermer) |
+| barre de menu | 20px |
+| barre des tâches | 28px |
+| bouton Démarrer | 54×22, logo 16×16 |
+| zone horloge | ~64px à droite |
+| bureaux virtuels | 4 boutons 22×18 |
+
+### Décisions
+
+**Biseau asymétrique.** `paint_bevel(raised)` = haut/gauche `0xFFFFFF`, bas/droite `0x808080`
+(1px) plus un pixel noir externe bas/droite ; `sunken` = miroir (noir externe haut/gauche,
+`0x808080` un pixel en dedans, `0xFFFFFF` bas/droite). Le cadre de fenêtre est un **double
+biseau** de 3px (noir externe + biseau raised + biseau sunken), sans arrondi, sans ombre floue,
+sans transparence.
+
+**Touches CDE (≤10 %).** Boutons de bureaux virtuels dans la barre des tâches, cadre 3px, titre
+en **CAPITALES**, séparateurs verticaux entre les zones de la barre.
+
+**Barre des tâches.** Démarrer (ouvre le terminal, `panel_launcher_rect` → `start_rect`),
+4 boutons de bureaux (`desktop_button_rect`, enfoncés si actifs), une entrée par fenêtre
+(`panel_entry_rect`, enfoncée si active, titre tronqué), horloge HH:MM à droite, séparateurs.
+`lucarne` repeint les 4 boutons après `paint_panel` avec `win95::paint_desktops(active)` pour
+refléter le bureau réellement actif.
+
+**Bureaux virtuels.** `Desktop` porte `workspaces: [Workspace; 4]` (chaque `Workspace` = `Vec<Win>`)
+et `active_workspace` ; `switch_workspace(i)` masque les fenêtres des autres bureaux (elles
+restent dans leur liste), annule le glisser et l'overlay, et focalise la fenêtre du haut du
+bureau choisi. Le modèle **pur** sans allocation `win95::switch_workspace(active, &[u8; N])`
+(visible `[bool; N]`) est celui qui est testé. `open(kind)` retrouve la fenêtre sur n'importe
+quel bureau et bascule dessus.
+
+**Widgets.** Portage des primitives `serenity` en style Win95 (`paint_button` 3 états,
+`paint_frame` raised/sunken, `paint_progressbar` segmentée, `paint_check_box`, `paint_radio_button`,
+`paint_text_field` avec caret, plus `paint_scrollbar` verticale et `paint_tooltip`).
+
+**Assets.** Icônes 16×16 et 32×32 RGBA8888 et damier 4×4 dessinés pour ce dépôt par
+`tools/gen_win95_assets.py` (aucune ressource Microsoft embarquée) ; curseurs (flèche, ibeam,
+sablier, main) en tables Rust `[[u8;16];16]` dans `win95_assets.rs`. Provenance : `assets/win95/README.md`.
+
+### Hypothèses assumées (écarts documentés)
+
+- Police **8×16** partagée : n'imite pas MS Sans Serif (rappel §9.25).
+- Aucune animation (pas de fondu, pas de clignotement thémé).
+- Texte de titre **blanc dans les deux états** (seule valeur « title text 0xFFFFFF » donnée par la
+  spec, appliquée aussi au titre inactif sur dégradé gris).
+- 3 boutons de titre seulement (le trait `Theme` n'expose que `Close`/`Maximize`/`Minimize`) ;
+  « restore » est le basculement de Maximize, non un 4e bouton.
+
+### Preuves (hôte, aucun run QEMU)
+
+```text
+cargo test -p lucarne-theme
+→ 43 passed, 0 failed (32 avant + 11 nouveaux : palette/métriques exacts,
+  biseaux raised/sunken 4 côtés + noir externe, dégradé de titre actif/inactif,
+  3 états de boutons + glyphes non vides, barre des tâches complète,
+  switch_workspace pur, progressbar segmentée, case à cocher, molette, overlay)
+cargo clean -p lucarne && cargo check -p lucarne          → exit 0, 0 warning
+cargo check -p vasistas -p vasistas-client -p strate-console → exit 0, 0 warning
+git status --porcelain                                    → 2 modifiés + 4 ajouts (voir ci-dessous)
+```
+
+### Fichiers créés / modifiés
+
+- **Créés** : `tools/gen_win95_assets.py`, `workspace/components/lucarne-theme/src/win95.rs`,
+  `workspace/components/lucarne-theme/src/win95_assets.rs`,
+  `workspace/components/lucarne-theme/assets/win95/` (14 icônes `.rgba` + damier + `README.md`).
+- **Modifiés** : `workspace/components/lucarne-theme/src/lib.rs` (`pub mod win95`,
+  `pub mod win95_assets`, `struct Win95`, `impl Theme`), `workspace/components/lucarne/src/desktop.rs`
+  (`ThemeKind::Win95`, `THEME`, bureaux virtuels, hit-tests Démarrer/bureaux, masquage par bureau),
+  `docs/GUI_AUDIT_2026-11.md` (cette section). `main.rs` non modifié (horloge déjà en HH:MM).
+
+**ÉCART — `cargo fmt --check -p lucarne -p lucarne-theme`.** Sur ce poste Windows,
+`core.autocrlf=true` (config globale `C:/Program Files/Git/etc/gitconfig`) matérialise les fichiers
+en CRLF alors que `rustfmt.toml` impose `newline_style = "Unix"` (LF). Six fichiers **préexistants**
+(`main.rs`, `renderer.rs`, `cde.rs`, `cde_assets.rs`, `serenity.rs`, `text.rs`) sont donc signalés
+« Incorrect newline style » ; l'index git les stocke déjà en LF, le défaut est un artefact de poste
+antérieur à ce travail. Les convertir en LF les marquerait « modifiés » dans `git status` et
+toucherait des fichiers hors périmètre (Serenity/CDE) ; je ne l'ai pas fait. Les fichiers livrés par
+ce jalon (`win95.rs`, `win95_assets.rs`, `lib.rs`, `desktop.rs`) sont en LF et passent
+`cargo fmt --check` sans diff de contenu.
