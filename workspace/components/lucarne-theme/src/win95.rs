@@ -35,8 +35,12 @@
 //! and the shared `text` glyph table (never duplicating it).
 
 use crate::{
-    serenity::{self, ButtonKind, FrameStyle, Metrics, Palette, Rect, Target, WallpaperMode},
+    serenity::{self, ButtonKind, FrameStyle, Metrics, Palette, Rect, Target},
     text, win95_assets,
+};
+use win95_assets::{
+    FontGlyph, FONT_ASCENT, FONT_ATLAS, FONT_ATLAS_W, FONT_BOLD_ATLAS, FONT_BOLD_GLYPHS,
+    FONT_CELL_H, FONT_CELL_W, FONT_COLS, FONT_DESCENT, FONT_GLYPHS, FONT_PEN_X, FONT_PEN_Y,
 };
 
 // ---------------------------------------------------------------------------
@@ -60,6 +64,22 @@ pub const SELECTION_TEXT: u32 = 0xFFFFFF;
 pub const FIELD: u32 = 0xFFFFFF;
 pub const TOOLTIP: u32 = 0xFFFFE1;
 pub const DISABLED: u32 = 0x808080;
+
+// Rich 24-bit colours: smooth gradients and glows (Win95 identity, modern
+// depth). These are only used by the Win95 painter, never the palette.
+pub const DESKTOP_TOP: u32 = 0x008080; // classic teal, top of the backdrop
+pub const DESKTOP_BOTTOM: u32 = 0x0A2E52; // deep blue, bottom of the backdrop
+pub const BUTTON_TOP: u32 = 0xECECEC; // button face, lit from above
+pub const BUTTON_BOTTOM: u32 = 0xC0C0C0;
+pub const BUTTON_HOVER_TOP: u32 = 0xFFFFFF;
+pub const BUTTON_HOVER_BOTTOM: u32 = 0xD8E6F0;
+pub const PANEL_TOP: u32 = 0xE6E6E6; // taskbar band, lit from above
+pub const PANEL_BOTTOM: u32 = 0xB4B4B4;
+pub const MENU_HOVER_TOP: u32 = 0x1E90FF; // start-menu hover row
+pub const MENU_HOVER_BOTTOM: u32 = 0x000080;
+pub const START_BANNER_TOP: u32 = 0x1084D0; // start-menu side banner
+pub const START_BANNER_BOTTOM: u32 = 0x000080;
+pub const TITLE_SHEEN: u32 = 0x39A0E0; // subtle inner highlight under the title
 
 // ---------------------------------------------------------------------------
 // Metrics
@@ -227,6 +247,80 @@ fn vline<T: Target + ?Sized>(t: &mut T, clip: Rect, x: i64, y0: i64, y1: i64, co
     }
 }
 
+/// Source-over one pixel of `color` at `a` alpha, clipped to `clip` and the
+/// target. Reads the existing pixel back through [`Target::get`] so soft
+/// shadows, glows and anti-aliased text blend over the desktop instead of
+/// overwriting it.
+fn put_aa<T: Target + ?Sized>(t: &mut T, clip: Rect, x: i64, y: i64, r: u8, g: u8, b: u8, a: u8) {
+    if a == 0 || x < 0 || y < 0 || x > u32::MAX as i64 || y > u32::MAX as i64 {
+        return;
+    }
+    if x < clip.x as i64
+        || y < clip.y as i64
+        || x >= clip.x as i64 + clip.w as i64
+        || y >= clip.y as i64 + clip.h as i64
+    {
+        return;
+    }
+    let (x, y) = (x as u32, y as u32);
+    if x < t.width() && y < t.height() {
+        serenity::put_rgba(t, x, y, r, g, b, a);
+    }
+}
+
+fn hline_aa<T: Target + ?Sized>(t: &mut T, clip: Rect, x0: i64, x1: i64, y: i64, a: u8) {
+    if a == 0 {
+        return;
+    }
+    let lo = clip.x as i64;
+    let hi = clip.x as i64 + clip.w as i64;
+    let start = x0.max(lo).max(0);
+    let end = x1.min(hi - 1);
+    let mut x = start;
+    while x <= end {
+        put_aa(t, clip, x, y, 0, 0, 0, a);
+        x += 1;
+    }
+}
+
+fn vline_aa<T: Target + ?Sized>(t: &mut T, clip: Rect, x: i64, y0: i64, y1: i64, a: u8) {
+    if a == 0 {
+        return;
+    }
+    let lo = clip.y as i64;
+    let hi = clip.y as i64 + clip.h as i64;
+    let start = y0.max(lo).max(0);
+    let end = y1.min(hi - 1);
+    let mut y = start;
+    while y <= end {
+        put_aa(t, clip, x, y, 0, 0, 0, a);
+        y += 1;
+    }
+}
+
+/// Blend `color` at `a` alpha over `rect` (used for greyed/selected icons).
+fn tint_rect<T: Target + ?Sized>(t: &mut T, clip: Rect, rect: Rect, color: u32, a: u8) {
+    if rect.w == 0 || rect.h == 0 || a == 0 {
+        return;
+    }
+    let (r, g, b) = channels(color);
+    let Some((x0, x1)) = clamp_span(t, clip, rect.x as i64, rect_right(rect), true) else {
+        return;
+    };
+    let Some((y0, y1)) = clamp_span(t, clip, rect.y as i64, rect_bottom(rect), false) else {
+        return;
+    };
+    let mut y = y0;
+    while y <= y1 {
+        let mut x = x0;
+        while x <= x1 {
+            put_aa(t, clip, x, y, r, g, b, a);
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Bevel (the Win95 3D edge)
 // ---------------------------------------------------------------------------
@@ -262,6 +356,51 @@ pub fn paint_bevel<T: Target + ?Sized>(t: &mut T, rect: Rect, raised: bool) {
         vline(t, rect, x0 + 1, y0 + 1, y1 - 1, SHADOW);
         hline(t, rect, x0, x1, y1, LIGHT);
         vline(t, rect, x1, y0 + 1, y1, LIGHT);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drop shadow (soft, alpha-blended, approximated by stacked alpha rects)
+// ---------------------------------------------------------------------------
+
+/// Blur radius of the soft drop shadow, in px.
+pub const SHADOW_EXTENT: u32 = 6;
+/// Shadow offset (a few px down and to the right).
+pub const SHADOW_DX: i32 = 3;
+pub const SHADOW_DY: i32 = 4;
+/// Largest shadow margin around a window, for damage rects (bottom + dy).
+pub const SHADOW_MARGIN: i32 = SHADOW_EXTENT as i32 + SHADOW_DY;
+
+fn shadow_alpha(d: i64) -> u8 {
+    let extent = SHADOW_EXTENT as i64;
+    (64 * (extent - d) / extent) as u8
+}
+
+/// Soft drop shadow under `rect`: stacked 1px bands below and to the right,
+/// darkest nearest the window and fading outward. Drawn before the window so
+/// the frame overwrites the interior. Blends over the existing pixels.
+pub fn paint_drop_shadow<T: Target + ?Sized>(t: &mut T, rect: Rect, clip: Rect) {
+    if rect.w == 0 || rect.h == 0 {
+        return;
+    }
+    let extent = SHADOW_EXTENT as i64;
+    let x0 = rect.x as i64 + SHADOW_DX as i64;
+    let y0 = rect.y as i64 + SHADOW_DY as i64;
+    let right = rect_right(rect);
+    let bottom = rect_bottom(rect);
+
+    // Bottom band: stacked rows below the window, fading as `d` grows.
+    let mut d = 0i64;
+    while d < extent {
+        hline_aa(t, clip, x0, right + extent, bottom + 1 + d, shadow_alpha(d));
+        d += 1;
+    }
+    // Right band: stacked columns, overlapping the bottom band in the corner
+    // (the natural double-darkening of a corner shadow).
+    let mut d = 0i64;
+    while d < extent {
+        vline_aa(t, clip, right + 1 + d, y0, bottom + extent, shadow_alpha(d));
+        d += 1;
     }
 }
 
@@ -334,12 +473,19 @@ pub fn paint_title_button<T: Target + ?Sized>(
     rect: Rect,
     kind: ButtonKind,
     pressed: bool,
-    _hovered: bool,
+    hovered: bool,
 ) {
     if rect.w < 2 || rect.h < 2 {
         return;
     }
-    fill_rect(t, rect, rect, FACE);
+    // Face: subtle vertical gradient, brightened on hover (glow).
+    if hovered && !pressed {
+        fill_vgradient(t, rect, rect, BUTTON_HOVER_TOP, BUTTON_HOVER_BOTTOM);
+    } else if pressed {
+        fill_rect(t, rect, rect, BUTTON_BOTTOM);
+    } else {
+        fill_vgradient(t, rect, rect, BUTTON_TOP, BUTTON_BOTTOM);
+    }
     paint_bevel(t, rect, !pressed);
 
     let glyph = match kind {
@@ -363,9 +509,9 @@ pub fn paint_title_button<T: Target + ?Sized>(
 // Wallpaper
 // ---------------------------------------------------------------------------
 
-/// Two-teal 2px checker (0x008080 / 0x007878), tiled over `rect`.
+/// Vertical teal → deep-blue backdrop over `rect`, replacing the flat checker.
 pub fn paint_desktop<T: Target + ?Sized>(t: &mut T, rect: Rect) {
-    serenity::paint_wallpaper(t, rect, win95_assets::CHECKER, WallpaperMode::Tile);
+    fill_vgradient(t, rect, rect, DESKTOP_TOP, DESKTOP_BOTTOM);
 }
 
 // ---------------------------------------------------------------------------
@@ -418,10 +564,177 @@ fn fill_hgradient<T: Target + ?Sized>(t: &mut T, clip: Rect, r: Rect, start: u32
     }
 }
 
-fn longest_glyph_prefix(s: &str, max: usize) -> &str {
-    match s.char_indices().nth(max) {
-        Some((i, _)) => &s[..i],
-        None => s,
+fn fill_vgradient<T: Target + ?Sized>(t: &mut T, clip: Rect, r: Rect, top: u32, bottom: u32) {
+    if r.w == 0 || r.h == 0 {
+        return;
+    }
+    let den = r.h as i64 - 1;
+    if den <= 0 {
+        fill_rect(t, clip, r, top);
+        return;
+    }
+    let (tr, tg, tb) = channels(top);
+    let (br, bg, bb) = channels(bottom);
+    let mut y = 0i64;
+    while y <= den {
+        let color = pack(
+            lerp_channel(tr, br, y, den),
+            lerp_channel(tg, bg, y, den),
+            lerp_channel(tb, bb, y, den),
+        );
+        hline(t, clip, r.x as i64, rect_right(r), r.y as i64 + y, color);
+        y += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Anti-aliased text (DejaVu Sans, 8-bit alpha atlas, no_std)
+// ---------------------------------------------------------------------------
+
+/// The UI font line height (`ascent + descent`), for vertical centring.
+pub fn font_line_height() -> u32 {
+    FONT_ASCENT + FONT_DESCENT
+}
+
+fn font_glyph(ch: u8) -> Option<FontGlyph> {
+    if (0x20..=0x7e).contains(&ch) {
+        Some(FONT_GLYPHS[(ch - 0x20) as usize])
+    } else {
+        None
+    }
+}
+
+/// Proportional advance (px) of `ch` in the regular font; 0 outside ASCII.
+fn char_advance(ch: char) -> i64 {
+    if ch.is_ascii() {
+        font_glyph(ch as u8).map_or(0, |g| g.advance as i64)
+    } else {
+        0
+    }
+}
+
+/// Pixel width of `text` in the regular font.
+pub fn text_width(text: &str) -> u32 {
+    let mut w = 0u32;
+    for ch in text.bytes() {
+        if let Some(g) = font_glyph(ch) {
+            w += g.advance as u32;
+        }
+    }
+    w
+}
+
+/// Longest prefix of `s` whose regular-font width fits in `max_px`.
+fn longest_prefix_fit(s: &str, max_px: i64) -> &str {
+    let mut w = 0i64;
+    let mut end = 0usize;
+    for (i, ch) in s.char_indices() {
+        let cw = char_advance(ch);
+        if w + cw > max_px {
+            return &s[..end];
+        }
+        w += cw;
+        end = i + ch.len_utf8();
+    }
+    s
+}
+
+/// Blit one anti-aliased glyph at pen `(pen, y)` (y = line top). Returns the
+/// glyph advance so the caller advances the pen proportionally.
+fn draw_glyph_aa<T: Target + ?Sized>(
+    t: &mut T,
+    pen: i64,
+    y: i64,
+    ch: u8,
+    color: u32,
+    clip: Rect,
+    bold: bool,
+) -> u8 {
+    let (atlas, glyphs) = if bold {
+        (FONT_BOLD_ATLAS, &FONT_BOLD_GLYPHS)
+    } else {
+        (FONT_ATLAS, &FONT_GLYPHS)
+    };
+    let g = glyphs[(ch - 0x20) as usize];
+    if g.w == 0 || g.h == 0 {
+        return g.advance;
+    }
+    let (r, gg, b) = channels(color);
+    let idx = (ch - 0x20) as i64;
+    let col = idx % FONT_COLS as i64;
+    let row = idx / FONT_COLS as i64;
+    let cell_x0 = col * FONT_CELL_W as i64 + FONT_PEN_X as i64 + g.lsb as i64;
+    let cell_y0 = row * FONT_CELL_H as i64 + FONT_PEN_Y as i64 + g.top as i64;
+    let mut dy = 0i64;
+    while dy < g.h as i64 {
+        let mut dx = 0i64;
+        while dx < g.w as i64 {
+            let a = atlas[((cell_y0 + dy) * FONT_ATLAS_W as i64 + (cell_x0 + dx)) as usize];
+            if a != 0 {
+                put_aa(
+                    t,
+                    clip,
+                    pen + g.lsb as i64 + dx,
+                    y + g.top as i64 + dy,
+                    r,
+                    gg,
+                    b,
+                    a,
+                );
+            }
+            dx += 1;
+        }
+        dy += 1;
+    }
+    g.advance
+}
+
+/// Draw `text` with the anti-aliased proportional font at line top `(x, y)`,
+/// clipped to `clip` and the target.
+pub fn draw_text_aa<T: Target + ?Sized>(
+    t: &mut T,
+    x: i32,
+    y: i32,
+    text: &str,
+    color: u32,
+    clip: Rect,
+) {
+    let mut pen = x as i64;
+    for ch in text.bytes() {
+        if (0x20..=0x7e).contains(&ch) {
+            pen += draw_glyph_aa(t, pen, y as i64, ch, color, clip, false) as i64;
+        }
+    }
+}
+
+/// Bold variant of [`draw_text_aa`] (titles, banner).
+pub fn draw_text_aa_bold<T: Target + ?Sized>(
+    t: &mut T,
+    x: i32,
+    y: i32,
+    text: &str,
+    color: u32,
+    clip: Rect,
+) {
+    let mut pen = x as i64;
+    for ch in text.bytes() {
+        if (0x20..=0x7e).contains(&ch) {
+            pen += draw_glyph_aa(t, pen, y as i64, ch, color, clip, true) as i64;
+        }
+    }
+}
+
+/// Draw a single anti-aliased glyph.
+pub fn draw_text_aa_char<T: Target + ?Sized>(
+    t: &mut T,
+    x: i32,
+    y: i32,
+    ch: u8,
+    color: u32,
+    clip: Rect,
+) {
+    if (0x20..=0x7e).contains(&ch) {
+        draw_glyph_aa(t, x as i64, y as i64, ch, color, clip, false);
     }
 }
 
@@ -459,28 +772,31 @@ pub fn paint_window_frame<T: Target + ?Sized>(t: &mut T, frame: Rect, title: &st
         (INACTIVE_GRAD_START, INACTIVE_GRAD_END)
     };
     fill_hgradient(t, frame, tb, start, end);
+    // Subtle inner highlight along the bottom of the title bar.
+    hline(
+        t,
+        frame,
+        tb.x as i64 + 2,
+        rect_right(tb) - 2,
+        rect_bottom(tb),
+        TITLE_SHEEN,
+    );
 
-    // Title text (CDE touch: in CAPITALS), truncated to fit left of the
-    // buttons, with the 16x16 icon on the left.
+    // Title text (CDE touch: in CAPITALS), anti-aliased and bold, truncated to
+    // fit left of the buttons, with the 16x16 icon on the left.
     let text_x = tb.x as i64 + 2 + 16 + 2;
     let leftmost_button = button_rects(frame)[0].1.x as i64;
     let clip_right = leftmost_button - 3;
-    let max_glyphs = ((clip_right - text_x) / 8).max(0) as usize;
-    let prefix = longest_glyph_prefix(title, max_glyphs);
+    let avail = (clip_right - text_x).max(0);
+    // Uppercase into a stack buffer (no allocation), then truncate by width.
     let mut upper = [0u8; 64];
-    let n = prefix.len().min(upper.len());
-    for (i, b) in prefix.bytes().take(n).enumerate() {
+    let n = title.len().min(upper.len());
+    for (i, b) in title.bytes().take(n).enumerate() {
         upper[i] = b.to_ascii_uppercase();
     }
-    text::draw_text_clipped(
-        t,
-        tb,
-        text_x as i32,
-        tb.y + (TITLE_H as i32 - 16) / 2,
-        core::str::from_utf8(&upper[..n]).unwrap_or(""),
-        TITLE_TEXT,
-        clip_right,
-    );
+    let prefix = longest_prefix_fit(core::str::from_utf8(&upper[..n]).unwrap_or(""), avail);
+    let ty = tb.y + ((TITLE_H as i64 - font_line_height() as i64) / 2) as i32;
+    draw_text_aa_bold(t, text_x as i32, ty, prefix, TITLE_TEXT, tb);
 }
 
 /// Paint the menu row of `frame`: face-coloured strip, labels left-aligned.
@@ -496,19 +812,11 @@ pub fn paint_menubar<T: Target + ?Sized>(t: &mut T, frame: Rect, labels: &[&str]
         return;
     }
     fill_rect(t, rect, rect, FACE);
-    let ty = rect.y + ((rect.h as i64 - 16) / 2) as i32;
+    let ty = rect.y + ((rect.h as i64 - font_line_height() as i64) / 2) as i32;
     let mut x = rect.x as i64 + 8;
     for label in labels {
-        text::draw_text_clipped(
-            t,
-            rect,
-            x as i32,
-            ty,
-            label,
-            WINDOW_TEXT,
-            rect.x as i64 + rect.w as i64,
-        );
-        x += label.len() as i64 * 8 + 12;
+        draw_text_aa(t, x as i32, ty, label, WINDOW_TEXT, rect);
+        x += text_width(label) as i64 + 12;
         if x >= rect.x as i64 + rect.w as i64 {
             break;
         }
@@ -580,27 +888,92 @@ fn draw_rgba16<T: Target + ?Sized>(t: &mut T, x: i32, y: i32, data: &[u8; 1024])
     }
 }
 
-/// Draw the desktop icon column (Terminal, Files, Trash, Settings, Help).
-pub fn draw_desktop_icons<T: Target + ?Sized>(t: &mut T) {
-    const COL_H: i32 = 56;
-    const X: i32 = 24;
-    const Y: i32 = 24;
-    let order = [
-        WindowIcon::Terminal,
-        WindowIcon::FileManager,
-        WindowIcon::RecycleBin,
-        WindowIcon::Settings,
-        WindowIcon::Help,
-        WindowIcon::Generic,
-    ];
-    let names = ["Terminal", "Files", "Trash", "Settings", "Help", "Generic"];
-    for (i, (&icon, name)) in order.iter().zip(names.iter()).enumerate() {
-        let y = Y + i as i32 * COL_H;
-        if y + 48 >= t.height().saturating_sub(TASKBAR_H) as i32 {
+/// Desktop icon column: `(icon, label)` in top-left layout order.
+pub const DESKTOP_ICONS: [(WindowIcon, &str); 6] = [
+    (WindowIcon::Terminal, "Terminal"),
+    (WindowIcon::FileManager, "Files"),
+    (WindowIcon::RecycleBin, "Trash"),
+    (WindowIcon::Settings, "Settings"),
+    (WindowIcon::Help, "Help"),
+    (WindowIcon::Generic, "Generic"),
+];
+
+/// Desktop icon layout (pure, tested).
+pub const DESKTOP_ICON_X: i32 = 24;
+pub const DESKTOP_ICON_Y: i32 = 24;
+pub const DESKTOP_ICON_STEP: i32 = 56;
+pub const DESKTOP_ICON_W: u32 = 32;
+pub const DESKTOP_ICON_H: u32 = 32;
+
+/// Selectable rect (icon plus its right-side label) of desktop icon `index`.
+pub fn desktop_icon_rect(index: usize) -> Option<Rect> {
+    let (_, name) = *DESKTOP_ICONS.get(index)?;
+    let y = DESKTOP_ICON_Y + index as i32 * DESKTOP_ICON_STEP;
+    Some(Rect {
+        x: DESKTOP_ICON_X,
+        y,
+        w: 36 + text_width(name) + 4,
+        h: DESKTOP_ICON_H,
+    })
+}
+
+/// Index of the desktop icon under `(px, py)`, or `None`.
+pub fn desktop_icon_at(px: i32, py: i32) -> Option<usize> {
+    for i in 0..DESKTOP_ICONS.len() {
+        if let Some(r) = desktop_icon_rect(i) {
+            if contains(r, px as i64, py as i64) {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// Draw the desktop icon column; the selected icon is tinted and its label
+/// gets a selection-blue background with white text.
+pub fn draw_desktop_icons<T: Target + ?Sized>(t: &mut T, selected: Option<usize>) {
+    let full = Rect {
+        x: 0,
+        y: 0,
+        w: t.width(),
+        h: t.height(),
+    };
+    for (i, (icon, name)) in DESKTOP_ICONS.iter().enumerate() {
+        let y = DESKTOP_ICON_Y + i as i32 * DESKTOP_ICON_STEP;
+        if y + DESKTOP_ICON_H as i32 >= t.height().saturating_sub(TASKBAR_H) as i32 {
             break;
         }
-        draw_icon32(t, X, y, icon);
-        text::draw_text(t, X + 36, y + 8, name, LIGHT);
+        let is_sel = selected == Some(i);
+        draw_icon32(t, DESKTOP_ICON_X, y, *icon);
+        if is_sel {
+            tint_rect(
+                t,
+                full,
+                Rect {
+                    x: DESKTOP_ICON_X,
+                    y,
+                    w: DESKTOP_ICON_W,
+                    h: DESKTOP_ICON_H,
+                },
+                0x3080FF,
+                110,
+            );
+        }
+        let lx = DESKTOP_ICON_X + 36;
+        let ly = y + 8;
+        if is_sel {
+            let lw = text_width(name);
+            let label = Rect {
+                x: lx - 2,
+                y: ly - 1,
+                w: lw + 4,
+                h: font_line_height() + 2,
+            };
+            fill_rect(t, label, label, SELECTION);
+            draw_text_aa(t, lx, ly, name, SELECTION_TEXT, label);
+        } else {
+            draw_text_aa(t, lx, ly, name, LIGHT, full);
+        }
     }
 }
 
@@ -691,14 +1064,25 @@ pub fn paint_button<T: Target + ?Sized>(
     rect: Rect,
     palette: &Palette,
     pressed: bool,
-    _hovered: bool,
+    hovered: bool,
     enabled: bool,
     focused: bool,
 ) {
     if rect.w < 2 || rect.h < 2 {
         return;
     }
-    fill_rect(t, rect, rect, palette.button);
+    // Face: subtle vertical gradient; hover brightens it (glow).
+    if enabled {
+        if hovered && !pressed {
+            fill_vgradient(t, rect, rect, BUTTON_HOVER_TOP, BUTTON_HOVER_BOTTOM);
+        } else if pressed {
+            fill_rect(t, rect, rect, BUTTON_BOTTOM);
+        } else {
+            fill_vgradient(t, rect, rect, BUTTON_TOP, BUTTON_BOTTOM);
+        }
+    } else {
+        fill_rect(t, rect, rect, palette.button);
+    }
     if enabled {
         paint_bevel(t, rect, !pressed);
     } else {
@@ -984,6 +1368,16 @@ pub fn paint_tooltip<T: Target + ?Sized>(t: &mut T, rect: Rect, text: &str) {
     if rect.w == 0 || rect.h == 0 {
         return;
     }
+    // Soft shadow under the tooltip, clipped to the whole target (the shadow
+    // extends a few px past the tooltip's own rect).
+    let full = Rect {
+        x: 0,
+        y: 0,
+        w: t.width(),
+        h: t.height(),
+    };
+    paint_drop_shadow(t, rect, full);
+
     fill_rect(t, rect, rect, TOOLTIP);
     hline(
         t,
@@ -1017,15 +1411,8 @@ pub fn paint_tooltip<T: Target + ?Sized>(t: &mut T, rect: Rect, text: &str) {
         rect_bottom(rect),
         DARK_SHADOW,
     );
-    text::draw_text_clipped(
-        t,
-        rect,
-        rect.x + 2,
-        rect.y + ((rect.h as i64 - 16) / 2) as i32,
-        text,
-        WINDOW_TEXT,
-        rect.x as i64 + rect.w as i64,
-    );
+    let ty = rect.y + ((rect.h as i64 - font_line_height() as i64) / 2) as i32;
+    draw_text_aa(t, rect.x + 3, ty, text, WINDOW_TEXT, rect);
 }
 
 // ---------------------------------------------------------------------------
@@ -1164,8 +1551,9 @@ pub fn paint_panel<T: Target + ?Sized>(
     let Some(band) = panel_band(screen) else {
         return;
     };
-    fill_rect(t, band, band, FACE);
-    // 1px top highlight, classic taskbar edge.
+    // Taskbar: subtle vertical gradient, lit from above, plus the classic 1px
+    // top highlight.
+    fill_vgradient(t, band, band, PANEL_TOP, PANEL_BOTTOM);
     hline(
         t,
         band,
@@ -1176,20 +1564,13 @@ pub fn paint_panel<T: Target + ?Sized>(
     );
 
     if let Some(start) = start_rect(screen) {
-        fill_rect(t, start, start, FACE);
+        fill_vgradient(t, start, start, BUTTON_TOP, BUTTON_BOTTOM);
         paint_bevel(t, start, true);
         let logo_x = start.x + 3;
         let logo_y = start.y + (START_H as i32 - 16) / 2;
         draw_icon16(t, logo_x, logo_y, win95_assets::START16);
-        text::draw_text_clipped(
-            t,
-            start,
-            start.x + 3 + 16 + 2,
-            start.y + (START_H as i32 - 16) / 2,
-            "Start",
-            WINDOW_TEXT,
-            start.x as i64 + START_W as i64 - 2,
-        );
+        let ty = start.y + ((START_H as i64 - font_line_height() as i64) / 2) as i32;
+        draw_text_aa(t, start.x + 3 + 16 + 2, ty, "Start", WINDOW_TEXT, start);
     }
 
     paint_separator(
@@ -1204,23 +1585,17 @@ pub fn paint_panel<T: Target + ?Sized>(
         let Some(r) = panel_entry_rect(screen, entries.len(), i) else {
             continue;
         };
-        fill_rect(t, r, r, FACE);
+        fill_vgradient(t, r, r, BUTTON_TOP, BUTTON_BOTTOM);
         paint_bevel(t, r, !entry.active);
         let color = if entry.minimized {
             DISABLED
         } else {
             WINDOW_TEXT
         };
-        let max = (r.w.saturating_sub(8) / 8) as usize;
-        text::draw_text_clipped(
-            t,
-            r,
-            r.x + 4,
-            r.y + (r.h as i32 - 16) / 2,
-            longest_glyph_prefix(entry.title, max),
-            color,
-            r.x as i64 + r.w as i64 - 4,
-        );
+        let ty = r.y + ((r.h as i64 - font_line_height() as i64) / 2) as i32;
+        let avail = (r.w as i64 - 8).max(0);
+        let prefix = longest_prefix_fit(entry.title, avail);
+        draw_text_aa(t, r.x + 4, ty, prefix, color, r);
     }
 
     // Clock zone: separator + sunken field + right-aligned HH:MM.
@@ -1235,17 +1610,10 @@ pub fn paint_panel<T: Target + ?Sized>(
     fill_rect(t, band, zone, FACE);
     paint_bevel(t, zone, false);
     if let Some(clock) = clock {
-        let text_w = clock.len() as i64 * 8;
+        let text_w = text_width(clock) as i64;
         let x = zone.x as i64 + (zone.w as i64 - text_w) / 2;
-        text::draw_text_clipped(
-            t,
-            zone,
-            x as i32,
-            zone.y + ((zone.h as i64 - 16) / 2) as i32,
-            clock,
-            WINDOW_TEXT,
-            zone.x as i64 + zone.w as i64,
-        );
+        let ty = zone.y + ((zone.h as i64 - font_line_height() as i64) / 2) as i32;
+        draw_text_aa(t, x as i32, ty, clock, WINDOW_TEXT, zone);
     }
 }
 
@@ -1269,7 +1637,6 @@ pub fn paint_overlay<T: Target + ?Sized>(t: &mut T, rect: Rect, items: &[&str], 
     let row_x = rect.x + OVERLAY_PAD;
     let row_w = rect.w.saturating_sub(2 * OVERLAY_PAD as u32);
     let row_bottom = rect.y + rect.h as i32;
-    let text_limit = rect.x as i64 + rect.w as i64 - 4;
     for (i, title) in items.iter().enumerate() {
         let y = rect.y + OVERLAY_PAD + i as i32 * OVERLAY_ROW_H as i32;
         if y + OVERLAY_ROW_H as i32 > row_bottom {
@@ -1289,15 +1656,229 @@ pub fn paint_overlay<T: Target + ?Sized>(t: &mut T, rect: Rect, items: &[&str], 
         } else {
             WINDOW_TEXT
         };
-        text::draw_text_clipped(
-            t,
-            rect,
-            row.x + 4,
-            y + (OVERLAY_ROW_H as i32 - 16) / 2,
-            title,
-            color,
-            text_limit,
-        );
+        let ty = y + ((OVERLAY_ROW_H as i64 - font_line_height() as i64) / 2) as i32;
+        draw_text_aa(t, row.x + 4, ty, title, color, rect);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Start menu
+// ---------------------------------------------------------------------------
+
+/// One start-menu row: an item, or a separator line immediately above it.
+#[derive(Clone, Copy)]
+pub struct StartMenuEntry {
+    pub label: &'static str,
+    pub icon: WindowIcon,
+    pub enabled: bool,
+    pub separator: bool,
+}
+
+/// The fixed Win95 start menu: three live entries, three greyed (no WinKind),
+/// a separator, and a disabled "Shut Down…".
+pub const START_MENU_ENTRIES: [StartMenuEntry; 7] = [
+    StartMenuEntry {
+        label: "Terminal",
+        icon: WindowIcon::Terminal,
+        enabled: true,
+        separator: false,
+    },
+    StartMenuEntry {
+        label: "Demo",
+        icon: WindowIcon::Generic,
+        enabled: true,
+        separator: false,
+    },
+    StartMenuEntry {
+        label: "Widgets",
+        icon: WindowIcon::Generic,
+        enabled: true,
+        separator: false,
+    },
+    StartMenuEntry {
+        label: "File Manager",
+        icon: WindowIcon::FileManager,
+        enabled: false,
+        separator: false,
+    },
+    StartMenuEntry {
+        label: "Settings",
+        icon: WindowIcon::Settings,
+        enabled: false,
+        separator: false,
+    },
+    StartMenuEntry {
+        label: "Help",
+        icon: WindowIcon::Help,
+        enabled: false,
+        separator: false,
+    },
+    StartMenuEntry {
+        label: "Shut Down...",
+        icon: WindowIcon::Generic,
+        enabled: false,
+        separator: true,
+    },
+];
+
+pub const START_MENU_W: u32 = 200;
+pub const START_MENU_ITEM_H: u32 = 24;
+pub const START_MENU_SEP_H: u32 = 8;
+pub const START_MENU_BANNER_W: u32 = 24;
+pub const START_MENU_PAD: u32 = 2;
+
+fn menu_row_h(entry: &StartMenuEntry) -> u32 {
+    if entry.separator {
+        START_MENU_SEP_H
+    } else {
+        START_MENU_ITEM_H
+    }
+}
+
+/// Height of the menu for `entries`.
+pub fn start_menu_height(entries: &[StartMenuEntry]) -> u32 {
+    entries.iter().map(menu_row_h).sum::<u32>() + 2 * START_MENU_PAD
+}
+
+/// Popup rect above the taskbar, left-aligned on the Start button.
+pub fn start_menu_rect(screen: Rect, entries: &[StartMenuEntry]) -> Option<Rect> {
+    let band = panel_band(screen)?;
+    let start = start_rect(screen)?;
+    let h = start_menu_height(entries);
+    Some(Rect {
+        x: start.x,
+        y: band.y - h as i32,
+        w: START_MENU_W,
+        h,
+    })
+}
+
+/// Row rect of entry `index` (right of the banner), or `None`.
+pub fn start_menu_item_rect(menu: Rect, entries: &[StartMenuEntry], index: usize) -> Option<Rect> {
+    if index >= entries.len() {
+        return None;
+    }
+    let mut y = menu.y as i64 + START_MENU_PAD as i64;
+    for e in &entries[..index] {
+        y += menu_row_h(e) as i64;
+    }
+    let h = menu_row_h(&entries[index]);
+    Some(Rect {
+        x: menu.x + START_MENU_BANNER_W as i32,
+        y: y as i32,
+        w: menu.w.saturating_sub(START_MENU_BANNER_W),
+        h,
+    })
+}
+
+/// Index of the enabled item under `(px, py)`, or `None` (banner, separator,
+/// disabled row, or outside the menu).
+pub fn start_menu_item_at(
+    menu: Rect,
+    entries: &[StartMenuEntry],
+    px: i32,
+    py: i32,
+) -> Option<usize> {
+    for i in 0..entries.len() {
+        if entries[i].separator || !entries[i].enabled {
+            continue;
+        }
+        if let Some(r) = start_menu_item_rect(menu, entries, i) {
+            if contains(r, px as i64, py as i64) {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// Paint the start menu: face body, vertical side banner, rows, separators.
+pub fn paint_start_menu<T: Target + ?Sized>(
+    t: &mut T,
+    menu: Rect,
+    entries: &[StartMenuEntry],
+    hovered: Option<usize>,
+) {
+    if menu.w == 0 || menu.h == 0 {
+        return;
+    }
+    fill_rect(t, menu, menu, FACE);
+    paint_bevel(t, menu, true);
+    paint_start_banner(t, menu);
+
+    let mut y = menu.y as i64 + START_MENU_PAD as i64;
+    for (i, e) in entries.iter().enumerate() {
+        let h = menu_row_h(e) as i64;
+        if e.separator {
+            let sy = y + h / 2;
+            hline(t, menu, menu.x as i64 + 3, rect_right(menu) - 3, sy, SHADOW);
+            hline(
+                t,
+                menu,
+                menu.x as i64 + 3,
+                rect_right(menu) - 3,
+                sy + 1,
+                LIGHT,
+            );
+            y += h;
+            continue;
+        }
+        let row = Rect {
+            x: menu.x + START_MENU_BANNER_W as i32,
+            y: y as i32,
+            w: menu.w - START_MENU_BANNER_W,
+            h: h as u32,
+        };
+        let is_hover = hovered == Some(i) && e.enabled;
+        if is_hover {
+            fill_vgradient(t, menu, row, MENU_HOVER_TOP, MENU_HOVER_BOTTOM);
+        }
+        let icon_rect = Rect {
+            x: row.x + 4,
+            y: row.y + (row.h as i32 - 16) / 2,
+            w: 16,
+            h: 16,
+        };
+        draw_icon16(t, icon_rect.x, icon_rect.y, icon16(e.icon));
+        if !e.enabled {
+            tint_rect(t, menu, icon_rect, FACE, 150);
+        }
+        let color = if !e.enabled {
+            DISABLED
+        } else if is_hover {
+            SELECTION_TEXT
+        } else {
+            WINDOW_TEXT
+        };
+        let ty = row.y + ((row.h as i64 - font_line_height() as i64) / 2) as i32;
+        draw_text_aa(t, row.x + 4 + 16 + 4, ty, e.label, color, menu);
+        y += h;
+    }
+}
+
+/// Vertical side banner: gradient plus a stacked "Win95" label.
+fn paint_start_banner<T: Target + ?Sized>(t: &mut T, menu: Rect) {
+    let banner = Rect {
+        x: menu.x + 2,
+        y: menu.y + 2,
+        w: START_MENU_BANNER_W - 2,
+        h: menu.h.saturating_sub(4),
+    };
+    if banner.w == 0 || banner.h == 0 {
+        return;
+    }
+    fill_vgradient(t, menu, banner, START_BANNER_TOP, START_BANNER_BOTTOM);
+    let label = "Win95";
+    let step = font_line_height() as i32 + 2;
+    let mut ly = banner.y + 6;
+    for ch in label.bytes() {
+        if ly + font_line_height() as i32 > banner.y + banner.h as i32 {
+            break;
+        }
+        let cw = char_advance(ch as char) as i32;
+        let cx = banner.x + (banner.w as i32 - cw) / 2;
+        draw_text_aa_char(t, cx, ly, ch, TITLE_TEXT, banner);
+        ly += step;
     }
 }
 
@@ -1387,6 +1968,13 @@ mod tests {
         fn put(&mut self, x: u32, y: u32, color: u32) {
             if x < self.w && y < self.h {
                 self.px[(y * self.w + x) as usize] = color;
+            }
+        }
+        fn get(&self, x: u32, y: u32) -> Option<u32> {
+            if x < self.w && y < self.h {
+                Some(self.px[(y * self.w + x) as usize])
+            } else {
+                None
             }
         }
     }
@@ -1653,5 +2241,149 @@ mod tests {
             t.get(sample_x, plain_y),
             "selected and plain rows identical"
         );
+    }
+
+    #[test]
+    fn desktop_gradient_is_vertical_and_monotonic() {
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 64,
+        };
+        let mut t = Buf::new(64, 64);
+        paint_desktop(&mut t, rect);
+        assert_eq!(t.get(0, 0), DESKTOP_TOP);
+        assert_eq!(t.get(0, 63), DESKTOP_BOTTOM);
+        // The green channel decreases monotonically from top to bottom.
+        let green = |y: u32| (t.get(10, y) >> 8) & 0xff;
+        for y in 1..64 {
+            assert!(green(y) <= green(y - 1), "green channel increased at y={y}");
+        }
+    }
+
+    #[test]
+    fn shadow_darkens_outside_not_inside() {
+        let full = Rect {
+            x: 0,
+            y: 0,
+            w: 100,
+            h: 100,
+        };
+        let mut t = Buf::new(100, 100);
+        fill_rect(&mut t, full, full, FACE);
+        let bg = t.get(50, 50);
+        let rect = Rect {
+            x: 20,
+            y: 20,
+            w: 40,
+            h: 30,
+        };
+        paint_drop_shadow(&mut t, rect, full);
+        // Below-right of the window is darkened.
+        let outside = t.get(
+            (rect.x + rect.w as i32 + 2) as u32,
+            (rect.y + rect.h as i32 + 2) as u32,
+        );
+        assert!(outside < bg, "shadow did not darken outside the window");
+        // The interior is untouched.
+        assert_eq!(t.get(40, 35), bg, "shadow darkened the interior");
+        // The shadow fades outward: nearer pixels are darker.
+        let near = t.get(
+            (rect.x + rect.w as i32 + 1) as u32,
+            (rect.y + rect.h as i32 + 1) as u32,
+        );
+        let far = t.get(
+            (rect.x + rect.w as i32 + 6) as u32,
+            (rect.y + rect.h as i32 + 6) as u32,
+        );
+        assert!(near < far, "shadow should fade outward");
+    }
+
+    #[test]
+    fn font_text_width_positive_and_aa() {
+        assert_eq!(text_width(""), 0);
+        assert!(text_width("W") > 0);
+        assert!(text_width(" ") > 0, "space must have a non-zero advance");
+        assert!(text_width("WW") > text_width("W"));
+
+        // "W" in black over flat FACE: anti-aliasing must leave pixels that
+        // are neither the background nor the exact text colour.
+        let mut t = Buf::new(64, 64);
+        let full = Rect {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 64,
+        };
+        fill_rect(&mut t, full, full, FACE);
+        draw_text_aa(&mut t, 4, 4, "W", WINDOW_TEXT, full);
+        let mut partial = 0usize;
+        for y in 0..64 {
+            for x in 0..64 {
+                let p = t.get(x, y);
+                if p != FACE && p != WINDOW_TEXT {
+                    partial += 1;
+                }
+            }
+        }
+        assert!(partial > 0, "no partial-alpha pixels (no anti-aliasing)");
+    }
+
+    #[test]
+    fn start_menu_layout_and_hit_test() {
+        let screen = Rect {
+            x: 0,
+            y: 0,
+            w: 1600,
+            h: 1200,
+        };
+        let entries = START_MENU_ENTRIES;
+        let menu = start_menu_rect(screen, &entries).expect("menu");
+        let band_y = (1200 - TASKBAR_H as i32) as i32;
+        assert!(
+            menu.y + menu.h as i32 <= band_y,
+            "menu overlaps the taskbar"
+        );
+        assert!(menu.x >= 0 && menu.x + menu.w as i32 <= 1600);
+        assert_eq!(menu.h, start_menu_height(&entries));
+
+        // The first (enabled) row hits; the banner and a disabled row do not.
+        let r0 = start_menu_item_rect(menu, &entries, 0).expect("row 0");
+        assert_eq!(
+            start_menu_item_at(
+                menu,
+                &entries,
+                r0.x + r0.w as i32 / 2,
+                r0.y + r0.h as i32 / 2
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            start_menu_item_at(menu, &entries, menu.x + 2, r0.y + r0.h as i32 / 2),
+            None
+        );
+        let r3 = start_menu_item_rect(menu, &entries, 3).expect("row 3");
+        assert_eq!(
+            start_menu_item_at(menu, &entries, r3.x + 10, r3.y + r3.h as i32 / 2),
+            None
+        );
+        assert_eq!(start_menu_item_at(menu, &entries, 1500, 100), None);
+    }
+
+    #[test]
+    fn desktop_icon_hit_test_and_selection() {
+        let r0 = desktop_icon_rect(0).expect("icon 0");
+        assert_eq!(desktop_icon_at(r0.x + 10, r0.y + 10), Some(0));
+        let r1 = desktop_icon_rect(1).expect("icon 1");
+        assert_eq!(desktop_icon_at(r1.x + 10, r1.y + 10), Some(1));
+        assert_eq!(desktop_icon_at(1000, 1000), None);
+
+        // Selection paints the SELECTION background behind the selected label.
+        let mut t = Buf::new(400, 300);
+        draw_desktop_icons(&mut t, Some(0));
+        let lx = (DESKTOP_ICON_X + 36) as u32;
+        let ly = (DESKTOP_ICON_Y + 8) as u32;
+        assert_eq!(t.get(lx, ly), SELECTION);
     }
 }
