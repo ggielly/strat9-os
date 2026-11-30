@@ -147,8 +147,15 @@ Deux profils distincts coexistent :
 
 #### Échantillonneur de piles
 
-Construire avec `cargo make kernel-profile`, démarrer la VM, puis dans le shell
-kernel :
+Construire l’ISO série profilable puis la démarrer avec une fenêtre QEMU
+(clavier) et un log série fichier :
+
+```sh
+cargo make profile-iso
+cargo make run-profile-iso
+```
+
+Puis dans la fenêtre QEMU :
 
 ```sh
 profile start 10
@@ -156,6 +163,8 @@ profile stop
 profile stats
 profile dump 512
 ```
+
+La sortie shell est capturée dans `build/profile-serial.log`.
 
 L'intervalle est exprimé en ticks du timer : `profile start 10` échantillonne
 toutes les 10 interruptions, soit ~100 Hz lorsque le timer tourne à 100 Hz. Les
@@ -171,7 +180,7 @@ count`), ce qui correspond directement à l'entrée attendue par
 
 ```sh
 python3 -B tools/scripts/profile_html.py html \
-  --input profile.log --output build/profile.html \
+  --input build/profile-serial.log --output build/profile.html \
   --symbols kernel.syms --title 'Boot profile'
 ```
 
