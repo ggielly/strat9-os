@@ -21,19 +21,18 @@
  */
 
 //! Mirror of kernel/src/vfs : scheme protocol core + router.
-#[path = "../../../kernel/src/vfs/scheme.rs"]
-pub mod scheme;
-#[path = "../../../kernel/src/vfs/file.rs"]
-pub mod file;
 #[path = "../../../kernel/src/vfs/fd.rs"]
 pub mod fd;
+#[path = "../../../kernel/src/vfs/file.rs"]
+pub mod file;
 #[path = "../../../kernel/src/vfs/pipe.rs"]
 pub mod pipe;
+#[path = "../../../kernel/src/vfs/scheme.rs"]
+pub mod scheme;
 /// Shim for kernel/src/vfs/mount.rs (runtime mount table needs full VFS).
 pub mod mount {
+    use crate::{syscall::error::SyscallError, vfs::scheme::DynScheme};
     use alloc::sync::Arc;
-    use crate::syscall::error::SyscallError;
-    use crate::vfs::scheme::DynScheme;
 
     /// Host stand-in: the runtime mount table is out of scope; tests must
     /// not rely on mounts succeeding.
