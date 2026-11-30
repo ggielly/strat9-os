@@ -97,11 +97,30 @@ fn acpi_payload_starts_with_the_scan_base() {
 #[test]
 fn acpi_payload_fits_in_one_guest_page() {
     assert!(!ACPI_CODE.is_empty());
+    assert_eq!(ACPI_CODE.len(), 151);
     assert!(ACPI_CODE.len() < 4096);
+    assert_eq!(ACPI_SUCCESS_TAIL, 0x89);
+    assert_eq!(ACPI_FAIL_TAIL, 0x92);
     assert!(ACPI_SUCCESS_TAIL < ACPI_CODE.len());
     assert!(ACPI_FAIL_TAIL < ACPI_CODE.len());
     assert!(ACPI_SUCCESS_TAIL < ACPI_FAIL_TAIL);
     assert_eq!(*ACPI_CODE.last().expect("payload is not empty"), HLT);
+}
+
+#[test]
+fn acpi_payload_dereferences_xsdt_entry_pointers() {
+    assert_eq!(
+        &ACPI_CODE[0x41..0x59],
+        &[
+            0x49, 0x8B, 0x41, 0x24, // mov rax, [r9+36]
+            0x8B, 0x00, // mov eax, [rax]
+            0x3D, 0x46, 0x41, 0x43, 0x50, // cmp eax, "FACP"
+            0x75, 0x44, // jne fail
+            0x49, 0x8B, 0x41, 0x2C, // mov rax, [r9+44]
+            0x8B, 0x00, // mov eax, [rax]
+            0x3D, 0x41, 0x50, 0x49, 0x43, // cmp eax, "APIC"
+        ]
+    );
 }
 
 #[test]

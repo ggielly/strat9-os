@@ -27,7 +27,7 @@ extern crate alloc;
 #[path = "../../kernel/src/s9vm/exitqueue.rs"]
 mod exitqueue;
 
-use exitqueue::{ExitQueue, QueueError, DEFAULT_CAPACITY};
+use exitqueue::{run_request_available, take_run_result, ExitQueue, QueueError, DEFAULT_CAPACITY};
 use strat9_abi::vmm::{exit_kind, VmmExitEvent};
 
 fn event(seq: u64) -> VmmExitEvent {
@@ -111,4 +111,20 @@ fn peek_returns_the_oldest_event_without_consuming_it() {
     // A pop still returns the same event first.
     assert_eq!(queue.pop().expect("pop").value, 1);
     assert_eq!(queue.peek().expect("peek").value, 2);
+}
+
+#[test]
+fn run_result_is_single_consumer() {
+    assert!(run_request_available(false, false, false));
+    assert!(!run_request_available(false, false, true));
+    assert!(!run_request_available(true, false, false));
+    assert!(!run_request_available(false, true, false));
+
+    let mut done = true;
+    let mut result: Option<Result<(), i32>> = Some(Err(7));
+    assert_eq!(take_run_result(&mut done, &mut result), Some(Err(7)));
+    assert!(!done);
+    assert!(result.is_none());
+    assert_eq!(take_run_result(&mut done, &mut result), None);
+    assert!(!done);
 }

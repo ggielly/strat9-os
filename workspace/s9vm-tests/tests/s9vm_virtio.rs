@@ -7,9 +7,10 @@ mod virtio;
 
 use alloc::vec::Vec;
 use virtio::{
-    apply_status, status, Descriptor, DeviceFeatures, FeatureError, QueueError, QueueMemory,
-    QueueNotify, QueueState, SplitQueue, DESCRIPTOR_SIZE, DESC_F_INDIRECT, DESC_F_NEXT,
-    DESC_F_WRITE, MAX_QUEUE_SIZE, VIRTIO_F_VERSION_1, VIRTQ_AVAIL_F_NO_INTERRUPT,
+    apply_status, status, Descriptor, DeviceFeatures, FeatureError, QueueBudget, QueueError,
+    QueueMemory, QueueNotify, QueueState, SplitQueue, DESCRIPTOR_SIZE, DESC_F_INDIRECT,
+    DESC_F_NEXT, DESC_F_WRITE, MAX_HEADS_PER_NOTIFY, MAX_QUEUE_SIZE, VIRTIO_F_VERSION_1,
+    VIRTQ_AVAIL_F_NO_INTERRUPT,
 };
 
 /// Identity-mapped guest memory backed by a byte vector.
@@ -505,4 +506,72 @@ fn status_state_machine_rejects_invalid_transitions() {
     assert_eq!(ok, 0x0F);
     assert_eq!(ok & status::FAILED, 0);
     assert!(features.negotiated() != 0);
+}
+
+#[test]
+fn chain_rejects_guest_length_before_allocating_it() {
+    let mut memory = memory();
+    let queue = queue();
+    write_descriptor(
+        &mut memory,
+        0,
+        Descriptor {
+            addr: BUFFERS,
+            len: u32::MAX,
+            flags: 0,
+            next: 0,
+        },
+    );
+    assert_eq!(queue.chain(&mut memory, 0), Err(QueueError::BadChain));
+}
+
+#[test]
+fn chain_rejects_an_invalid_gpa_before_allocating_it() {
+    let mut memory = memory();
+    let queue = queue();
+    write_descriptor(
+        &mut memory,
+        0,
+        Descriptor {
+            addr: u64::MAX - 4,
+            len: 16,
+            flags: 0,
+            next: 0,
+        },
+    );
+    assert_eq!(queue.chain(&mut memory, 0), Err(QueueError::Memory));
+}
+
+#[test]
+fn chain_budget_is_shared_across_heads() {
+    let mut memory = memory();
+    let queue = queue();
+    write_descriptor(
+        &mut memory,
+        0,
+        Descriptor {
+            addr: BUFFERS,
+            len: 0,
+            flags: 0,
+            next: 0,
+        },
+    );
+    let mut budget = QueueBudget::new();
+    for _ in 0..MAX_HEADS_PER_NOTIFY {
+        assert!(queue.chain_budgeted(&mut memory, 0, &mut budget).is_ok());
+    }
+    assert_eq!(
+        queue.chain_budgeted(&mut memory, 0, &mut budget),
+        Err(QueueError::BadChain)
+    );
+}
+
+#[test]
+fn push_used_validates_the_whole_used_entry_before_writing() {
+    let mut memory = memory();
+    let mut queue = SplitQueue::new(QUEUE_SIZE, DESC_TABLE, AVAIL_RING, MEMORY_SIZE as u64 - 4)
+        .expect("aligned used address");
+    memory.write_u16(MEMORY_SIZE as u64 - 2, 0xAAAA);
+    assert_eq!(queue.push_used(&mut memory, 0, 1), Err(QueueError::Memory));
+    assert_eq!(memory.read_u16(MEMORY_SIZE as u64 - 2), Some(0xAAAA));
 }

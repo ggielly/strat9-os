@@ -260,6 +260,29 @@ impl ExitLatencyHistogram {
         self.max()
     }
 
+    /// Adds another histogram without losing samples.
+    ///
+    /// Used when independent vCPUs accumulate private timing samples and merge
+    /// them into the world aggregate at the end of a run. Every counter
+    /// saturates, matching [`Self::record`].
+    pub fn merge(&mut self, other: &Self) {
+        for (destination, source) in self.buckets.iter_mut().zip(other.buckets.iter()) {
+            *destination = destination.saturating_add(*source);
+        }
+        self.count = self.count.saturating_add(other.count);
+        self.sum = self.sum.saturating_add(other.sum);
+        if let Some(value) = other.min() {
+            if value < self.min {
+                self.min = value;
+            }
+        }
+        if let Some(value) = other.max() {
+            if value > self.max {
+                self.max = value;
+            }
+        }
+    }
+
     /// Resets the histogram to its initial (empty) state.
     pub fn reset(&mut self) {
         *self = Self::new();
@@ -355,6 +378,20 @@ impl ExitRateMeter {
     /// diagnostics and tests.
     pub fn slot_count(&self, index: usize) -> u64 {
         self.slots.get(index).copied().unwrap_or(0)
+    }
+
+    /// Adds another meter's cumulative and sliding-window state.
+    ///
+    /// Slots are combined by index. This is exact for the cumulative total and
+    /// conservative for the current window when two vCPUs advanced their
+    /// private windows independently.
+    pub fn merge(&mut self, other: &Self) {
+        self.total = self.total.saturating_add(other.total);
+        self.window = self.window.saturating_add(other.window);
+        self.peak = self.peak.max(other.peak);
+        for (destination, source) in self.slots.iter_mut().zip(other.slots.iter()) {
+            *destination = destination.saturating_add(*source);
+        }
     }
 
     /// Resets the meter to its initial (empty) state.
@@ -507,6 +544,15 @@ impl WorldTiming {
             rate.advance_window();
         }
         self.total_rate.advance_window();
+    }
+
+    /// Merges samples accumulated by another independent execution context.
+    pub fn merge(&mut self, other: &Self) {
+        for index in 0..EXIT_CLASS_COUNT {
+            self.latency[index].merge(&other.latency[index]);
+            self.rates[index].merge(&other.rates[index]);
+        }
+        self.total_rate.merge(&other.total_rate);
     }
 
     /// Resets every aggregate.

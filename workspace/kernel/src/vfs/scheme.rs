@@ -39,21 +39,22 @@ use alloc::{
     vec::Vec,
 };
 
-pub use strat9_abi::data::TimeSpec;
-pub use strat9_abi::ipc_payload::{UTIME_NOW, UTIME_OMIT};
-pub use strat9_abi::data::{
-    FileStat, DT_BLK, DT_CHR, DT_DIR, DT_FIFO, DT_LNK, DT_REG, DT_SOCK, DT_UNKNOWN,
-    IPC_FILE_FLAG_APPEND, IPC_FILE_FLAG_CHUNK_READ, IPC_FILE_FLAG_CHUNK_WRITE,
-    IPC_FILE_FLAG_DEVICE, IPC_FILE_FLAG_DIRECTORY, IPC_FILE_FLAG_PIPE,
+pub use strat9_abi::{
+    data::{
+        FileStat, TimeSpec, DT_BLK, DT_CHR, DT_DIR, DT_FIFO, DT_LNK, DT_REG, DT_SOCK, DT_UNKNOWN,
+        IPC_FILE_FLAG_APPEND, IPC_FILE_FLAG_CHUNK_READ, IPC_FILE_FLAG_CHUNK_WRITE,
+        IPC_FILE_FLAG_DEVICE, IPC_FILE_FLAG_DIRECTORY, IPC_FILE_FLAG_PIPE,
+    },
+    ipc_payload::{UTIME_NOW, UTIME_OMIT},
 };
 use strat9_abi::{
     ipc_codec::{get_u32, put_u16, put_u16_len_prefixed},
     ipc_payload::{
         encode_bulk_setup, encode_bulk_teardown, encode_fchmod, encode_path_pair,
-        encode_stat_request, encode_utimens, CloseRequest, CreateRequest, OpenReply, OpenRequest, ReadReply,
-        ReadRequest, StatReply, WriteRequest, OPCODE_CHMOD, OPCODE_CLOSE, OPCODE_CREATE_DIR,
-        OPCODE_CREATE_FILE, OPCODE_LINK, OPCODE_OPEN, OPCODE_READ, OPCODE_READDIR, OPCODE_RENAME,
-        OPCODE_UNLINK, OPCODE_WRITE,
+        encode_stat_request, encode_utimens, CloseRequest, CreateRequest, OpenReply, OpenRequest,
+        ReadReply, ReadRequest, StatReply, WriteRequest, OPCODE_CHMOD, OPCODE_CLOSE,
+        OPCODE_CREATE_DIR, OPCODE_CREATE_FILE, OPCODE_LINK, OPCODE_OPEN, OPCODE_READ,
+        OPCODE_READDIR, OPCODE_RENAME, OPCODE_UNLINK, OPCODE_WRITE,
     },
 };
 
@@ -166,7 +167,7 @@ pub trait Scheme: Send + Sync {
             return Err(SyscallError::InvalidArgument);
         }
         let user_buf = UserSliceRead::new(user_buf_vaddr, len)?;
-        let kernel_buf = user_buf.read_to_vec();
+        let kernel_buf = user_buf.read_to_vec()?;
         let n = self.write(file_id, offset, &kernel_buf)?;
         Ok(AsyncSubmitResult::Completed(n as i32))
     }
@@ -630,7 +631,11 @@ impl Scheme for IpcScheme {
                     st_gid: st.gid,
                     st_rdev: 0,
                     st_size: st.size,
-                    st_blksize: if st.blksize == 0 { 4096 } else { st.blksize as u64 },
+                    st_blksize: if st.blksize == 0 {
+                        4096
+                    } else {
+                        st.blksize as u64
+                    },
                     st_blocks: st.blocks,
                     st_atime: ts(st.atime, st.atime_nsec),
                     st_mtime: ts(st.mtime, st.mtime_nsec),
@@ -656,8 +661,8 @@ impl Scheme for IpcScheme {
 
     /// Change permission bits by path (`OPCODE_CHMOD`).
     fn chmod(&self, path: &str, mode: u32) -> Result<(), SyscallError> {
-        let msg = CreateRequest::encode(OPCODE_CHMOD, mode, path)
-            .ok_or(SyscallError::InvalidArgument)?;
+        let msg =
+            CreateRequest::encode(OPCODE_CHMOD, mode, path).ok_or(SyscallError::InvalidArgument)?;
         let reply = self.call(msg)?;
         Self::status_or_unsupported(&reply)
     }

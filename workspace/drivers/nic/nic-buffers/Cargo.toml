@@ -2,7 +2,11 @@
 name = "nic-buffers"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license = "Apache-2.0"
 authors.workspace = true
+description = "DMA buffer and region abstractions shared by Strat9 network drivers."
+repository = "https://github.com/strat9-os/strat9-os"
+homepage = "https://www.strat9-os.org"
+readme = "README.md"
 
 [dependencies]

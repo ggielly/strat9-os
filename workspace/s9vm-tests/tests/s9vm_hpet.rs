@@ -33,8 +33,8 @@ mod hpet;
 use hpet::{
     table_bytes, CapsId, Hpet, HpetEvents, BASE_GPA, CAPS_ID, COMPARATOR_BASE, COMPARATOR_STRIDE,
     CONFIG, CONFIG_ENABLE, CONFIG_LEGACY_ROUTE, COUNTER, FREQUENCY_HZ, IRQ_LINE, ISR, MMIO_SIZE,
-    PERIOD, PERIOD_FS, REVISION, TIMER_COUNT, TIMER_INT_ENABLE, TIMER_PERIODIC,
-    TIMER_64BIT_CAPABLE, TIMER_64BIT_MODE, TIMER_PERIODIC_CAPABLE, VENDOR_ID,
+    PERIOD, PERIOD_FS, REVISION, TIMER_64BIT_CAPABLE, TIMER_64BIT_MODE, TIMER_COUNT,
+    TIMER_INT_ENABLE, TIMER_PERIODIC, TIMER_PERIODIC_CAPABLE, VENDOR_ID,
 };
 
 /// Offset of the configuration register of timer `index`.
@@ -216,6 +216,7 @@ fn periodic_timer_reloads_and_fires_again() {
 fn comparator_high_and_low_halves_compose() {
     let mut hpet = Hpet::new();
     let low = timer_comparator(0);
+    hpet.write(timer_config(0), 4, u64::from(TIMER_64BIT_MODE));
     hpet.write(low, 4, 0x1122_3344);
     hpet.write(low + 4, 4, 0x5566_7788);
     assert_eq!(hpet.comparator(0), Some(0x5566_7788_1122_3344));
@@ -233,6 +234,22 @@ fn sixty_four_bit_comparator_mode_is_accepted() {
         u64::from(TIMER_INT_ENABLE | TIMER_64BIT_MODE)
     ));
     assert_ne!(hpet.timer_config(2).unwrap() & TIMER_64BIT_MODE, 0);
+}
+
+#[test]
+fn thirty_two_bit_comparator_mode_masks_high_bits_and_wraps() {
+    let mut hpet = Hpet::new();
+    hpet.write(CONFIG, 4, u64::from(CONFIG_ENABLE));
+    hpet.advance_ticks(0xFFFF_FFFE);
+    hpet.write(
+        timer_config(0),
+        4,
+        u64::from(TIMER_INT_ENABLE), // 64-bit mode remains clear
+    );
+    hpet.write(timer_comparator(0), 8, 0x1_0000_0002);
+    assert_eq!(hpet.comparator(0), Some(2));
+    assert!(hpet.advance_ticks(5).contains(0));
+    assert_eq!(hpet.isr() & 1, 1);
 }
 
 #[test]

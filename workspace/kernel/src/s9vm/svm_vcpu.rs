@@ -53,6 +53,7 @@ use crate::{
         svm_caps::{self, feature},
         svm_state::{self, IOPM_BYTES, MSRPM_BYTES},
         svm_vmcb::{self, ctl, event_inj, exit_code, intercept3, save, tlb, NestedFault, Vmcb},
+        vcpu::host_has_rdtscp,
     },
 };
 
@@ -68,6 +69,10 @@ pub enum SvmVcpuError {
     InterruptNotDeliverable,
     /// `xsetbv` with an invalid value: the caller must inject `#GP(0)`.
     InvalidXcr0,
+    /// The virtual CR8 value is outside its architectural four-bit width.
+    InvalidVirtualCr8,
+    /// No guaranteed interrupt path bounds guest execution.
+    UnboundedRun,
     /// The ASID is 0 (reserved for the host) or beyond what the CPU supports.
     InvalidAsid,
 }
@@ -219,6 +224,8 @@ pub struct SvmVcpu {
     regs: GuestGprs,
     guest: GuestState,
     fpu: FpuSwitch,
+    /// Virtual CR8 (Local APIC TPR); physical CR8 is never modified.
+    virtual_cr8: u64,
     /// Guest `DR0`-`DR3`, switched around every entry.
     guest_dr: [u64; 4],
     /// Flush generation of the ASID this vCPU has already honoured.
@@ -277,6 +284,7 @@ impl SvmVcpu {
             regs: GuestGprs::default(),
             guest: GuestState::real_mode(0, 0),
             fpu,
+            virtual_cr8: 0,
             guest_dr: [0; 4],
             seen_gen: ASID_GEN[asid_slot(asid)].load(Ordering::SeqCst),
             msr: MsrModel::new(),
@@ -336,7 +344,13 @@ impl SvmVcpu {
         // [`Self::sync_msr_state`] pushes them into the VMCB.
         self.msr.set_efer(guest.efer);
         self.msr.set_pat(guest.pat);
-        self.msr.set_segment_bases(guest.fs.base, guest.gs.base, 0);
+        let kernel_gs_base = if self.entered {
+            self.msr.kernel_gs_base()
+        } else {
+            0
+        };
+        self.msr
+            .set_segment_bases(guest.fs.base, guest.gs.base, kernel_gs_base);
         self.msr.set_sysenter(
             u64::from(guest.sysenter_cs),
             guest.sysenter_esp,
@@ -472,6 +486,15 @@ impl SvmVcpu {
             svm::activate_current_cpu().map_err(|_| SvmVcpuError::NotActivated)?;
         }
         let host_vmcb = svm::host_vmcb_phys(cpu).ok_or(SvmVcpuError::NotActivated)?;
+        {
+            let vmcb = self.vmcb();
+            if !svm_state::run_bound_satisfied(
+                vmcb.read32(ctl::INTERCEPT3),
+                vmcb.read32(ctl::V_INTR),
+            ) {
+                return Err(SvmVcpuError::UnboundedRun);
+            }
+        }
 
         let vmcb_pa = self.vmcb_phys();
         let slot = asid_slot(self.asid);
@@ -512,20 +535,32 @@ impl SvmVcpu {
         // `run`); the debug registers are switched with their enable bits
         // (DR7) clear on the host side.
         let fpu_token = unsafe {
+            let token = self.fpu.enter();
             write_dr0_3(&self.guest_dr);
-            self.fpu.enter()
+            token
         };
+
+        // SVM has no TSC_AUX MSR-switch list. Install the guest value for
+        // native RDTSCP and restore the current CPU's host value on every exit.
+        let has_tsc_aux = host_has_rdtscp();
+        let host_tsc_aux = has_tsc_aux.then(|| crate::arch::x86_64::rdmsr(msr::IA32_TSC_AUX));
+        if has_tsc_aux {
+            crate::arch::x86_64::wrmsr(msr::IA32_TSC_AUX, self.msr.tsc_aux());
+        }
 
         // SAFETY: SVM active (checked above), VMCB valid and intercepting
         // `vmrun`, host page from this CPU, interrupts off (no migration).
         unsafe { svm::vmrun(vmcb_pa, host_vmcb, &mut self.regs) };
+        if let Some(host_tsc_aux) = host_tsc_aux {
+            crate::arch::x86_64::wrmsr(msr::IA32_TSC_AUX, host_tsc_aux);
+        }
 
         // --- guest state out, host state in -------------------------------
         // SAFETY: same invariants; `fpu_token` comes from the matching `enter`.
         unsafe {
-            self.fpu.leave(fpu_token);
             self.guest_dr = read_dr0_3();
             write_dr0_3(&host_dr);
+            self.fpu.leave(fpu_token);
         }
         RUNNING_ASID[cpu].store(0, Ordering::SeqCst);
 
@@ -536,7 +571,10 @@ impl SvmVcpu {
     fn read_exit(&mut self) -> SvmExit {
         // The event queued for this entry was either delivered or is reported
         // back below through EXIT_INT_INFO: never leave it armed, or the same
-        // interrupt would be injected again on every following entry.
+        // interrupt would be injected again on every following entry. An
+        // invalid-guest-state exit did not consume it, so preserve that case.
+        let pending = self.vmcb().read32(ctl::EVENT_INJ);
+        let pending_error = self.vmcb().read32(ctl::EVENT_INJ_ERR);
         self.vmcb_mut().write32(ctl::EVENT_INJ, 0);
         let vmcb = self.vmcb();
         let code = vmcb.exit_code();
@@ -579,7 +617,9 @@ impl SvmVcpu {
         // An exit that interrupted the delivery of an event (typically a
         // nested page fault) must re-deliver it on the next entry, otherwise
         // the event is lost. Exceptions are handled by the exit path itself.
-        if int_info & event_inj::VALID != 0
+        if exit.entry_failed && pending & event_inj::VALID != 0 {
+            self.vmcb_mut().inject(pending, pending_error);
+        } else if int_info & event_inj::VALID != 0
             && !matches!(
                 exit.class(),
                 ExitClass::ExceptionOrNmi | ExitClass::TripleFault | ExitClass::EntryFailure
@@ -743,7 +783,7 @@ impl SvmVcpu {
     }
 
     /// True if an event is already queued for the next entry.
-    fn event_pending(&self) -> bool {
+    pub fn event_pending(&self) -> bool {
         self.vmcb().read32(ctl::EVENT_INJ) & event_inj::VALID != 0
     }
 
@@ -806,6 +846,20 @@ impl SvmVcpu {
         self.vmcb().read32(ctl::INTERCEPT3) & intercept3::VINTR != 0
     }
 
+    /// Virtual CR8 (Local APIC TPR).
+    pub const fn virtual_cr8(&self) -> u64 {
+        self.virtual_cr8
+    }
+
+    /// Sets virtual CR8 without touching the physical control register.
+    pub fn set_virtual_cr8(&mut self, value: u64) -> Result<(), SvmVcpuError> {
+        if value & !0xF != 0 {
+            return Err(SvmVcpuError::InvalidVirtualCr8);
+        }
+        self.virtual_cr8 = value;
+        Ok(())
+    }
+
     /// XCR0 as seen by the guest.
     pub fn guest_xcr0(&self) -> u64 {
         self.fpu.guest_xcr0().unwrap_or(1)
@@ -819,9 +873,11 @@ impl SvmVcpu {
     /// the caller injects `#GP(0)`.
     pub fn emulate_xsetbv(&mut self) -> Result<(), SvmVcpuError> {
         let cpl = self.vmcb().read8(save::CPL);
-        let index = self.regs.rcx as u32;
+        let index = self.regs.rcx;
         let value = (self.regs.rdx << 32) | (self.guest.rax & 0xFFFF_FFFF);
-        if cpl != 0 || index != 0 || !self.fpu.set_guest_xcr0(value) {
+        if !svm_state::validate_xsetbv(index, value, cpl, self.fpu.supported_xcr0())
+            || !self.fpu.set_guest_xcr0(value)
+        {
             return Err(SvmVcpuError::InvalidXcr0);
         }
         self.advance_rip(3);

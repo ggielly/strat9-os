@@ -170,6 +170,38 @@ pub struct MemoryEntry {
     pub kind: u32,
 }
 
+/// A half-open physical window that overrides the kind of every intersected
+/// memory-map piece.
+///
+/// Device MMIO and ACPI windows use this to classify only their intersection
+/// with a mapped region, instead of relabelling the whole region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryWindow {
+    /// Inclusive guest-physical start.
+    pub start: u64,
+    /// Exclusive guest-physical end.
+    pub end: u64,
+    /// [`memory_kind`] value applied inside the window.
+    pub kind: u32,
+}
+
+impl MemoryWindow {
+    /// Creates and validates a window from a base and length.
+    pub fn new(base: u64, len: u64, kind: u32) -> Result<Self, BootParamsError> {
+        if len == 0 || !memory_kind::is_valid(kind) {
+            return Err(BootParamsError::InvalidMemoryRange);
+        }
+        let end = base
+            .checked_add(len)
+            .ok_or(BootParamsError::InvalidMemoryRange)?;
+        Ok(Self {
+            start: base,
+            end,
+            kind,
+        })
+    }
+}
+
 /// One initrd/module entry.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ModuleEntry {
@@ -202,6 +234,10 @@ pub enum BootParamsError {
     BadMemoryKind,
     /// A flag bit outside [`flags::ALL`] is set.
     BadFlags,
+    /// A memory range/window is empty, malformed or overflows its end address.
+    InvalidMemoryRange,
+    /// Input memory regions or override windows overlap.
+    MemoryMapOverlap,
 }
 
 /// Guest boot parameters block.
@@ -310,6 +346,24 @@ impl BootParams {
         }
         self.memory[index] = MemoryEntry { base, len, kind };
         self.memory_count += 1;
+        Ok(())
+    }
+
+    /// Replaces the memory map with a split, coalesced map.
+    ///
+    /// `regions` must be sorted by base and non-overlapping. Each override
+    /// window changes only the intersecting pieces. The operation is atomic:
+    /// invalid input or a map that would exceed [`MAX_MEMORY_ENTRIES`] leaves
+    /// the previous map unchanged. Overflow is rejected, never truncated.
+    pub fn set_memory_map(
+        &mut self,
+        regions: impl IntoIterator<Item = MemoryEntry>,
+        overrides: &[MemoryWindow],
+    ) -> Result<(), BootParamsError> {
+        let mut memory = [MemoryEntry::default(); MAX_MEMORY_ENTRIES];
+        let count = build_memory_map(regions, overrides, &mut memory)?;
+        self.memory = memory;
+        self.memory_count = count as u8;
         Ok(())
     }
 
@@ -493,6 +547,102 @@ impl Default for BootParams {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Computes a bounded guest memory map without allocating.
+///
+/// Input regions are classified individually, then split at every MMIO/ACPI
+/// override boundary. Adjacent pieces of the same kind are coalesced. The
+/// result is written to `out[..count]`; if capacity is exceeded, the function
+/// returns [`BootParamsError::TooManyMemoryEntries`] rather than silently
+/// dropping the tail. Callers requiring atomic replacement should use
+/// [`BootParams::set_memory_map`], which builds into a temporary block first.
+pub fn build_memory_map(
+    regions: impl IntoIterator<Item = MemoryEntry>,
+    overrides: &[MemoryWindow],
+    out: &mut [MemoryEntry; MAX_MEMORY_ENTRIES],
+) -> Result<usize, BootParamsError> {
+    for (index, window) in overrides.iter().enumerate() {
+        if window.start >= window.end || !memory_kind::is_valid(window.kind) {
+            return Err(BootParamsError::InvalidMemoryRange);
+        }
+        if overrides[..index]
+            .iter()
+            .any(|other| window.start < other.end && other.start < window.end)
+        {
+            return Err(BootParamsError::MemoryMapOverlap);
+        }
+    }
+
+    let mut count = 0usize;
+    let mut previous_end = None;
+    for region in regions {
+        if region.len == 0 || !memory_kind::is_valid(region.kind) {
+            return Err(BootParamsError::InvalidMemoryRange);
+        }
+        let end = region
+            .base
+            .checked_add(region.len)
+            .ok_or(BootParamsError::InvalidMemoryRange)?;
+        if previous_end.is_some_and(|previous| region.base < previous) {
+            return Err(BootParamsError::MemoryMapOverlap);
+        }
+        previous_end = Some(end);
+
+        let mut cursor = region.base;
+        while cursor < end {
+            let mut kind = region.kind;
+            let mut next = end;
+            for window in overrides {
+                if cursor >= window.start && cursor < window.end {
+                    kind = window.kind;
+                }
+                if window.start > cursor && window.start < next {
+                    next = window.start;
+                }
+                if window.end > cursor && window.end < next {
+                    next = window.end;
+                }
+            }
+            push_memory(
+                out,
+                &mut count,
+                MemoryEntry {
+                    base: cursor,
+                    len: next - cursor,
+                    kind,
+                },
+            )?;
+            cursor = next;
+        }
+    }
+    Ok(count)
+}
+
+/// Appends one piece, merging it with the previous adjacent piece when possible.
+fn push_memory(
+    out: &mut [MemoryEntry; MAX_MEMORY_ENTRIES],
+    count: &mut usize,
+    entry: MemoryEntry,
+) -> Result<(), BootParamsError> {
+    if *count != 0 {
+        let previous = &mut out[*count - 1];
+        if previous.kind == entry.kind
+            && previous.base.checked_add(previous.len) == Some(entry.base)
+        {
+            previous.len = previous
+                .len
+                .checked_add(entry.len)
+                .ok_or(BootParamsError::InvalidMemoryRange)?;
+            return Ok(());
+        }
+    }
+    if *count >= MAX_MEMORY_ENTRIES {
+        return Err(BootParamsError::TooManyMemoryEntries);
+    }
+    out[*count] = entry;
+    *count += 1;
+    Ok(())
 }
 
 /// Writes the checksum byte so the whole block sums to zero.

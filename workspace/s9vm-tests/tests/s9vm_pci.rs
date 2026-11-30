@@ -8,10 +8,10 @@ mod pci;
 
 use alloc::vec::Vec;
 use pci::{
-    Bar, BarKind, CONFIG_ADDRESS, CONFIG_ADDRESS_ENABLE, CONFIG_DATA, Capability, ConfigAddress,
-    HOST_BRIDGE_DEVICE_ID, HOST_BRIDGE_VENDOR_ID, PciAddress, PciError, PciFunction, PciHostBridge,
-    VIRTIO_BAR_SIZE, VIRTIO_MODERN_DEVICE_ID_BASE, VIRTIO_VENDOR_ID, class_code, command,
-    common_reg, config as cfg, status, virtio_cfg_type, virtio_device_type, virtio_features,
+    class_code, command, common_reg, config as cfg, status, virtio_cfg_type, virtio_device_type,
+    virtio_features, Bar, BarKind, Capability, ConfigAddress, PciAddress, PciError, PciFunction,
+    PciHostBridge, CONFIG_ADDRESS, CONFIG_ADDRESS_ENABLE, CONFIG_DATA, HOST_BRIDGE_DEVICE_ID,
+    HOST_BRIDGE_VENDOR_ID, VIRTIO_BAR_SIZE, VIRTIO_MODERN_DEVICE_ID_BASE, VIRTIO_VENDOR_ID,
 };
 
 fn bridge() -> PciHostBridge {
@@ -654,4 +654,38 @@ fn duplicate_function_is_rejected() {
     bridge.add_function(generic_function(6, 0)).unwrap();
     let result = bridge.add_function(generic_function(6, 0));
     assert_eq!(result, Err(PciError::DuplicateFunction));
+}
+
+#[test]
+fn mmio_lanes_cannot_cross_a_register_dword() {
+    let (mut bridge, address) = virtio_bridge(virtio_device_type::CONSOLE);
+    program_bar(&mut bridge, address, 0x1_0000);
+    assert_eq!(bridge.mmio_read(0x1_0017, 2), None);
+    assert!(!bridge.mmio_write(0x1_0017, 2, 0));
+    assert_eq!(bridge.mmio_read(0x1_0014, 1), Some(0));
+}
+
+#[test]
+fn block_read_only_feature_matches_the_selected_mode() {
+    let (mut bridge, address) = virtio_bridge(virtio_device_type::BLOCK);
+    assert_ne!(
+        bridge.virtio(address).unwrap().common.device_features() & virtio_features::BLOCK_RO,
+        0
+    );
+    assert!(bridge
+        .virtio_mut(address)
+        .unwrap()
+        .set_block_read_only(false));
+    assert_eq!(
+        bridge.virtio(address).unwrap().common.device_features() & virtio_features::BLOCK_RO,
+        0
+    );
+    assert!(bridge
+        .virtio_mut(address)
+        .unwrap()
+        .set_block_read_only(true));
+    assert_ne!(
+        bridge.virtio(address).unwrap().common.device_features() & virtio_features::BLOCK_RO,
+        0
+    );
 }

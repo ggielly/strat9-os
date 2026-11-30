@@ -407,22 +407,19 @@ impl Channel {
             if period == 0 {
                 return 0;
             }
-            let mut remaining = ticks;
-            let mut fired = 0u64;
-            loop {
-                if remaining < self.count as u64 {
-                    self.count -= remaining as u32;
-                    break;
-                }
-                remaining -= self.count as u64;
-                fired += 1;
-                self.count = self.reload;
-                // Do not consume the reload tick twice when the call ends
-                // exactly on a period boundary.
-                if remaining == 0 {
-                    break;
-                }
+            let current = self.count as u64;
+            if ticks < current {
+                self.count = (current - ticks) as u32;
+                return 0;
             }
+            let after_first = ticks - current;
+            let fired = 1 + after_first / period;
+            let remainder = after_first % period;
+            self.count = if remainder == 0 {
+                self.reload
+            } else {
+                (period - remainder) as u32
+            };
             fired
         } else {
             // One-shot modes (0, 1, 4, 5): a terminal count stops the channel.

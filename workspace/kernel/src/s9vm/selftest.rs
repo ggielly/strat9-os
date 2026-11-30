@@ -1131,6 +1131,8 @@ pub fn run_interrupt(caps: &HwCaps) -> Result<InterruptReport, SelftestError> {
 
 /// Report of the console phase.
 pub struct ConsoleReport {
+    /// Host external-interrupt exits serviced through the normal STI window.
+    pub external_interrupt_exits: u32,
     pub total_exits: u32,
     pub emulated_exits: u32,
     pub io_exits: u32,
@@ -1253,6 +1255,7 @@ pub fn run_console(caps: &HwCaps) -> Result<ConsoleReport, SelftestError> {
     machine.devices_mut().console.push_input(&[CONSOLE_RX_BYTE]);
     let mut apic = LocalApic::new(0);
     let mut report = ConsoleReport {
+        external_interrupt_exits: 0,
         total_exits: 0,
         emulated_exits: 0,
         io_exits: 0,
@@ -1307,8 +1310,11 @@ pub fn run_console(caps: &HwCaps) -> Result<ConsoleReport, SelftestError> {
                 report.halt_exits += 1;
                 break;
             }
-            ExitClass::ExternalInterrupt | ExitClass::InterruptWindow => {}
-            ExitClass::PreemptionTimer => {}
+            ExitClass::ExternalInterrupt => {
+                report.external_interrupt_exits += 1;
+                crate::s9vm::vcpu::service_pending_host_interrupts();
+            }
+            ExitClass::InterruptWindow | ExitClass::PreemptionTimer => {}
             other => {
                 log::warn!(
                     "[s9vm] console test: unexpected exit class={:?} reason={:#x} \
@@ -1345,6 +1351,8 @@ pub fn run_console(caps: &HwCaps) -> Result<ConsoleReport, SelftestError> {
 
 /// Report of the block phase.
 pub struct BlockReport {
+    /// Host external-interrupt exits serviced through the normal STI window.
+    pub external_interrupt_exits: u32,
     pub total_exits: u32,
     pub emulated_exits: u32,
     pub io_exits: u32,
@@ -1472,6 +1480,7 @@ pub fn run_blk(caps: &HwCaps) -> Result<BlockReport, SelftestError> {
     let mut apic = LocalApic::new(0);
 
     let mut report = BlockReport {
+        external_interrupt_exits: 0,
         total_exits: 0,
         emulated_exits: 0,
         io_exits: 0,
@@ -1526,8 +1535,11 @@ pub fn run_blk(caps: &HwCaps) -> Result<BlockReport, SelftestError> {
                 report.halt_exits += 1;
                 break;
             }
-            ExitClass::ExternalInterrupt | ExitClass::InterruptWindow => {}
-            ExitClass::PreemptionTimer => {}
+            ExitClass::ExternalInterrupt => {
+                report.external_interrupt_exits += 1;
+                crate::s9vm::vcpu::service_pending_host_interrupts();
+            }
+            ExitClass::InterruptWindow | ExitClass::PreemptionTimer => {}
             other => {
                 log::warn!(
                     "[s9vm] block test: unexpected exit class={:?} reason={:#x} qual={:#x} \
@@ -1568,6 +1580,8 @@ pub fn run_blk(caps: &HwCaps) -> Result<BlockReport, SelftestError> {
 
 /// Report of the network phase.
 pub struct NetworkReport {
+    /// Host external-interrupt exits serviced through the normal STI window.
+    pub external_interrupt_exits: u32,
     pub total_exits: u32,
     pub emulated_exits: u32,
     pub halt_exits: u32,
@@ -1667,6 +1681,7 @@ pub fn run_net(caps: &HwCaps) -> Result<NetworkReport, SelftestError> {
     let mut machine = Machine::new();
     let mut apic = LocalApic::new(0);
     let mut report = NetworkReport {
+        external_interrupt_exits: 0,
         total_exits: 0,
         emulated_exits: 0,
         halt_exits: 0,
@@ -1719,8 +1734,11 @@ pub fn run_net(caps: &HwCaps) -> Result<NetworkReport, SelftestError> {
                 report.halt_exits += 1;
                 break;
             }
-            ExitClass::ExternalInterrupt | ExitClass::InterruptWindow => {}
-            ExitClass::PreemptionTimer => {}
+            ExitClass::ExternalInterrupt => {
+                report.external_interrupt_exits += 1;
+                crate::s9vm::vcpu::service_pending_host_interrupts();
+            }
+            ExitClass::InterruptWindow | ExitClass::PreemptionTimer => {}
             other => {
                 log::warn!(
                     "[s9vm] network test: unexpected exit class={:?} reason={:#x} qual={:#x} \
@@ -1761,6 +1779,8 @@ pub fn run_net(caps: &HwCaps) -> Result<NetworkReport, SelftestError> {
 
 /// Report of the image-loader phase.
 pub struct LoaderReport {
+    /// Host external-interrupt exits serviced through the normal STI window.
+    pub external_interrupt_exits: u32,
     pub total_exits: u32,
     pub io_exits: u32,
     pub halt_exits: u32,
@@ -1930,6 +1950,7 @@ pub fn run_loader_dry(caps: &HwCaps) -> Result<LoaderReport, SelftestError> {
 fn loader_dry_in_world(caps: &HwCaps, world_id: u64) -> Result<LoaderReport, SelftestError> {
     let loaded = prepare_loader_world(caps, world_id)?;
     Ok(LoaderReport {
+        external_interrupt_exits: 0,
         total_exits: 0,
         io_exits: 0,
         halt_exits: 0,
@@ -2033,6 +2054,7 @@ fn run_loader_in_world(caps: &HwCaps, world_id: u64) -> Result<LoaderReport, Sel
     }
 
     let mut report = LoaderReport {
+        external_interrupt_exits: 0,
         total_exits: 0,
         io_exits: 0,
         halt_exits: 0,
@@ -2069,8 +2091,11 @@ fn run_loader_in_world(caps: &HwCaps, world_id: u64) -> Result<LoaderReport, Sel
                 report.halt_exits += 1;
                 break;
             }
-            ExitClass::ExternalInterrupt | ExitClass::InterruptWindow => {}
-            ExitClass::PreemptionTimer => {}
+            ExitClass::ExternalInterrupt => {
+                report.external_interrupt_exits += 1;
+                crate::s9vm::vcpu::service_pending_host_interrupts();
+            }
+            ExitClass::InterruptWindow | ExitClass::PreemptionTimer => {}
             other => {
                 // Report enough context to tell a bad guest payload from a
                 // bad page table: how far the guest got (marker, I/O count) and
@@ -2465,6 +2490,8 @@ pub struct AcpiReport {
     pub total_exits: u32,
     pub io_exits: u32,
     pub halt_exits: u32,
+    /// Host external-interrupt exits serviced through the normal STI window.
+    pub external_interrupt_exits: u32,
     /// First byte written by the guest on the debug port (`b'A'` on success).
     pub marker: Option<u8>,
     /// Local APIC entries counted by the guest in the MADT.
@@ -2588,6 +2615,7 @@ fn run_acpi_in_world(caps: &HwCaps, world_id: u64) -> Result<AcpiReport, Selftes
         total_exits: 0,
         io_exits: 0,
         halt_exits: 0,
+        external_interrupt_exits: 0,
         marker: None,
         madt_apics: 0,
         expected_apics,
@@ -2614,9 +2642,12 @@ fn run_acpi_in_world(caps: &HwCaps, world_id: u64) -> Result<AcpiReport, Selftes
             ExitClass::IoPort => {
                 report.io_exits += 1;
                 let port = ((exit.qualification >> 16) & 0xFFFF) as u16;
-                if port == TEST_PORT && debug_len < debug_out.len() {
-                    debug_out[debug_len] = (vcpu.guest().rax & 0xFF) as u8;
-                    debug_len += 1;
+                if port == TEST_PORT {
+                    let guest = vcpu.guest();
+                    if debug_len < debug_out.len() {
+                        debug_out[debug_len] = (guest.rax & 0xFF) as u8;
+                        debug_len += 1;
+                    }
                 }
                 // SAFETY: the control block is loaded and the guest is
                 // inactive (we are in the exit handler).
@@ -2630,8 +2661,11 @@ fn run_acpi_in_world(caps: &HwCaps, world_id: u64) -> Result<AcpiReport, Selftes
                 report.halt_exits += 1;
                 break;
             }
-            ExitClass::ExternalInterrupt | ExitClass::InterruptWindow => {}
-            ExitClass::PreemptionTimer => {}
+            ExitClass::ExternalInterrupt => {
+                report.external_interrupt_exits += 1;
+                crate::s9vm::vcpu::service_pending_host_interrupts();
+            }
+            ExitClass::InterruptWindow | ExitClass::PreemptionTimer => {}
             other => {
                 log::warn!(
                     "[s9vm] acpi test: unexpected exit class={:?} reason={:#x} \
@@ -2840,11 +2874,12 @@ fn run_acpi_task() {
     );
     match run_acpi(&caps) {
         Ok(report) => log::info!(
-            "[s9vm] acpitest PASS: total={} io={} hlt={} marker={:?} rsdp={:#x} \
+            "[s9vm] acpitest PASS: total={} io={} hlt={} extirq={} marker={:?} rsdp={:#x} \
              madt_apics={} expected={}",
             report.total_exits,
             report.io_exits,
             report.halt_exits,
+            report.external_interrupt_exits,
             report.marker,
             report.rsdp,
             report.madt_apics,
@@ -2859,6 +2894,8 @@ pub struct GuestOsReport {
     pub total_exits: u32,
     pub io_exits: u32,
     pub halt_exits: u32,
+    /// Host external-interrupt exits serviced through the normal STI window.
+    pub external_interrupt_exits: u32,
     /// First byte written by the guest on the debug port (`b'O'` on success).
     pub marker: Option<u8>,
     /// Second byte: the validation count on success, the failure step otherwise.
@@ -3040,6 +3077,7 @@ fn run_guestos_in_world(caps: &HwCaps, world_id: u64) -> Result<GuestOsReport, S
         total_exits: 0,
         io_exits: 0,
         halt_exits: 0,
+        external_interrupt_exits: 0,
         marker: None,
         status: None,
         guest_cmdline_len: None,
@@ -3068,9 +3106,12 @@ fn run_guestos_in_world(caps: &HwCaps, world_id: u64) -> Result<GuestOsReport, S
             ExitClass::IoPort => {
                 report.io_exits += 1;
                 let port = ((exit.qualification >> 16) & 0xFFFF) as u16;
-                if port == TEST_PORT && debug_len < debug_out.len() {
-                    debug_out[debug_len] = (vcpu.guest().rax & 0xFF) as u8;
-                    debug_len += 1;
+                if port == TEST_PORT {
+                    let guest = vcpu.guest();
+                    if debug_len < debug_out.len() {
+                        debug_out[debug_len] = (guest.rax & 0xFF) as u8;
+                        debug_len += 1;
+                    }
                 }
                 // SAFETY: the control block is loaded and the guest is
                 // inactive (we are in the exit handler).
@@ -3084,8 +3125,11 @@ fn run_guestos_in_world(caps: &HwCaps, world_id: u64) -> Result<GuestOsReport, S
                 report.halt_exits += 1;
                 break;
             }
-            ExitClass::ExternalInterrupt | ExitClass::InterruptWindow => {}
-            ExitClass::PreemptionTimer => {}
+            ExitClass::ExternalInterrupt => {
+                report.external_interrupt_exits += 1;
+                crate::s9vm::vcpu::service_pending_host_interrupts();
+            }
+            ExitClass::InterruptWindow | ExitClass::PreemptionTimer => {}
             other => {
                 log::warn!(
                     "[s9vm] guestos test: unexpected exit class={:?} reason={:#x} \
@@ -3401,12 +3445,6 @@ fn run_smp_in_world(caps: &HwCaps, world_id: u64) -> Result<SmpReport, SelftestE
             total_runs += 1;
         }
         requested_together = requested.iter().all(|value| *value);
-        log::info!(
-            "[s9vm] smptest: round {} both RUNs queued (requested={:?}, cpus={})",
-            round,
-            requested,
-            scheduler_cpus
-        );
 
         // Collect both exits with a bounded poll; sampling the snapshots while
         // waiting is what detects (or disproves) overlap.
@@ -3749,12 +3787,13 @@ fn run_guestos_task() {
     );
     match run_guestos(&caps) {
         Ok(report) => log::info!(
-            "[s9vm] guestostest PASS: total={} io={} hlt={} marker={:?} magic=ok \
+            "[s9vm] guestostest PASS: total={} io={} hlt={} extirq={} marker={:?} magic=ok \
              mem={} cmdline={} rsdp={:#x} status={:?} modules={} guest_cmdline={:?} \
              guest_mem={:?}",
             report.total_exits,
             report.io_exits,
             report.halt_exits,
+            report.external_interrupt_exits,
             report.marker,
             report.memory_count,
             report.cmdline_len,

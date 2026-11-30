@@ -32,8 +32,16 @@ fn keyboard_controller_reports_the_idle_state() {
     // (bit 2) set, keyboard enabled (bit 4) set: a DOS init loop must not see
     // a stuck "input full" or "output full" bit.
     assert_eq!(status & 0x03, 0, "no buffer may look full: {status:#04x}");
-    assert_eq!(status & 0x04, 0x04, "system flag must be set: {status:#04x}");
-    assert_eq!(status & 0x10, 0x10, "keyboard must be enabled: {status:#04x}");
+    assert_eq!(
+        status & 0x04,
+        0x04,
+        "system flag must be set: {status:#04x}"
+    );
+    assert_eq!(
+        status & 0x10,
+        0x10,
+        "keyboard must be enabled: {status:#04x}"
+    );
 
     // No scancode is queued: the BIOS service owns the key path.
     assert_eq!(controller.read(keyboard::DATA_PORT), Some(0));
@@ -124,6 +132,21 @@ fn vga_attribute_controller_selects_index_with_bit_five() {
 }
 
 #[test]
+fn vga_dac_indices_are_independent_from_the_attribute_index() {
+    let mut model = Vga::new();
+    model.write(0x3C0, 0x20 | 0x07);
+    assert_eq!(model.attribute_index(), 7);
+    model.write(0x3C8, 0x12);
+    model.write(0x3C9, 0xFF);
+    assert_eq!(model.dac_index(), 0x13);
+    assert_eq!(model.attribute_index(), 7);
+    model.write(0x3C7, 0x20);
+    assert_eq!(model.read(0x3C9), Some(0));
+    assert_eq!(model.dac_index(), 0x21);
+    assert_eq!(model.attribute_index(), 7);
+}
+
+#[test]
 fn dma_registers_round_trip_and_ignore_the_post_port() {
     let mut model = Dma::new();
     assert!(dma::handles_port(0x04));
@@ -182,10 +205,16 @@ fn keyboard_queues_host_scancodes_and_reports_the_buffer_full() {
     assert!(controller.has_scancode());
     assert_eq!(controller.pending_scancodes(), 1);
     // Status bit 0 ("output buffer full") is what a DOS driver polls.
-    assert_eq!(controller.read(keyboard::STATUS_PORT).expect("status") & 0x01, 1);
+    assert_eq!(
+        controller.read(keyboard::STATUS_PORT).expect("status") & 0x01,
+        1
+    );
     assert_eq!(controller.read(keyboard::DATA_PORT), Some(0x1E));
     assert!(!controller.has_scancode());
-    assert_eq!(controller.read(keyboard::STATUS_PORT).expect("status") & 0x01, 0);
+    assert_eq!(
+        controller.read(keyboard::STATUS_PORT).expect("status") & 0x01,
+        0
+    );
 }
 
 #[test]
@@ -300,8 +329,8 @@ fn extended_keys_produce_prefixed_scancodes_and_a_scan_only_buffer_entry() {
     // sends them as an `0xE0` prefix plus the code, and the BIOS keyboard
     // buffer stores the scan code with a zero ASCII byte.
     let mut codes = alloc::vec::Vec::new();
-    let pair = keyboard::keystroke_for(strat9_keymap::KEY_UP, &mut codes)
-        .expect("up arrow is typeable");
+    let pair =
+        keyboard::keystroke_for(strat9_keymap::KEY_UP, &mut codes).expect("up arrow is typeable");
     assert_eq!(pair, (0x48, 0));
     assert_eq!(codes, alloc::vec![0xE0, 0x48, 0xE0, 0xC8]);
 

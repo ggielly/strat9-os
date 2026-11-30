@@ -94,7 +94,7 @@ fn read_ns_path(ptr: u64, len: u64) -> Result<String, SyscallError> {
     if len == 0 || len > NS_MAX_PATH {
         return Err(SyscallError::InvalidArgument);
     }
-    let raw = UserSliceRead::new(ptr, len)?.read_to_vec();
+    let raw = UserSliceRead::new(ptr, len)?.read_to_vec()?;
     let path = core::str::from_utf8(&raw).map_err(|_| SyscallError::InvalidArgument)?;
     if path.is_empty() || !path.starts_with('/') {
         return Err(SyscallError::InvalidArgument);
@@ -185,7 +185,7 @@ fn read_payload(buf: &MsgBuf, header: &MsgHeader) -> Result<Vec<u8>, SyscallErro
     if buf.data == 0 {
         return Err(SyscallError::InvalidArgument);
     }
-    Ok(UserSliceRead::new(buf.data, header.data_len as usize)?.read_to_vec())
+    Ok(UserSliceRead::new(buf.data, header.data_len as usize)?.read_to_vec()?)
 }
 
 fn read_caps(buf: &MsgBuf, header: &MsgHeader) -> Result<Vec<CapXfer>, SyscallError> {

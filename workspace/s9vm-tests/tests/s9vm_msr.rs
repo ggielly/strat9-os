@@ -28,10 +28,12 @@ extern crate alloc;
 mod msr;
 
 use msr::{
-    msr_intercept_list, MsrError, MsrModel, MsrWrite, SyscallTargets, EFER_LMA, EFER_LME, EFER_NXE,
-    EFER_SCE, IA32_APIC_BASE, IA32_CSTAR, IA32_EFER, IA32_FS_BASE, IA32_GS_BASE,
+    msr_intercept_list, MsrError, MsrModel, MsrSwitchEntry, MsrWrite, SyscallTargets, EFER_LMA,
+    EFER_LME, EFER_NXE, EFER_SCE, ENTRY_MSR_LOAD_OFFSET, EXIT_MSR_LOAD_OFFSET,
+    EXIT_MSR_STORE_OFFSET, IA32_APIC_BASE, IA32_CSTAR, IA32_EFER, IA32_FS_BASE, IA32_GS_BASE,
     IA32_KERNEL_GS_BASE, IA32_LSTAR, IA32_MISC_ENABLE, IA32_PAT, IA32_SFMASK, IA32_STAR,
-    IA32_SYSENTER_CS, IA32_SYSENTER_EIP, IA32_SYSENTER_ESP, IA32_TSC_AUX,
+    IA32_SYSENTER_CS, IA32_SYSENTER_EIP, IA32_SYSENTER_ESP, IA32_TSC_AUX, MSR_SWITCH_BYTES,
+    SWITCHED_MSRS, SWITCHED_MSR_COUNT,
 };
 
 const PAT_RESET: u64 = 0x0007_0406_0007_0406;
@@ -393,4 +395,62 @@ fn syscall_targets_default_is_zero() {
     assert_eq!(SyscallTargets::default().lstar, 0);
     assert_eq!(SyscallTargets::default().cstar, 0);
     assert_eq!(SyscallTargets::default().sfmask, 0);
+}
+
+#[test]
+fn vmcs_msr_switch_lists_cover_the_complete_syscall_set() {
+    assert_eq!(
+        SWITCHED_MSRS,
+        [
+            IA32_STAR,
+            IA32_LSTAR,
+            IA32_CSTAR,
+            IA32_SFMASK,
+            IA32_KERNEL_GS_BASE,
+            IA32_TSC_AUX,
+        ]
+    );
+    assert_eq!(SWITCHED_MSR_COUNT, 6);
+    assert_eq!(ENTRY_MSR_LOAD_OFFSET, 0);
+    assert_eq!(EXIT_MSR_STORE_OFFSET, 6 * 16);
+    assert_eq!(EXIT_MSR_LOAD_OFFSET, 12 * 16);
+    assert_eq!(MSR_SWITCH_BYTES, 18 * 16);
+    assert_eq!(core::mem::size_of::<MsrSwitchEntry>(), 16);
+    assert_eq!(core::mem::offset_of!(MsrSwitchEntry, value), 8);
+    let entry = MsrSwitchEntry::new(IA32_TSC_AUX, 0x1234);
+    assert_eq!(entry.msr, IA32_TSC_AUX);
+    assert_eq!(entry.reserved, 0);
+    assert_eq!(entry.value, 0x1234);
+}
+
+#[test]
+fn switched_shadow_values_round_trip_in_hardware_order() {
+    let mut model = MsrModel::new();
+    let targets = SyscallTargets {
+        star: KERNEL_STAR,
+        lstar: CANONICAL_HIGH + 0x100,
+        cstar: CANONICAL_HIGH + 0x200,
+        sfmask: 0x3F00,
+    };
+    model.write(IA32_STAR, targets.star).unwrap();
+    model.write(IA32_LSTAR, targets.lstar).unwrap();
+    model.write(IA32_CSTAR, targets.cstar).unwrap();
+    model.write(IA32_SFMASK, targets.sfmask).unwrap();
+    model
+        .write(IA32_KERNEL_GS_BASE, CANONICAL_HIGH + 0x300)
+        .unwrap();
+    model.write(IA32_TSC_AUX, 0x1234).unwrap();
+    let values = [
+        targets.star,
+        targets.lstar,
+        targets.cstar,
+        targets.sfmask,
+        CANONICAL_HIGH + 0x300,
+        0x1234,
+    ];
+    assert_eq!(model.switched_msr_values(), values);
+
+    let replacement = [1, 2, 3, 4, 5, 6];
+    model.set_switched_msrs(replacement);
+    assert_eq!(model.switched_msr_values(), replacement);
 }

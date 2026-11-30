@@ -1,0 +1,20 @@
+# Crates eligible for crates.io publication, in dependency order.
+# Format: name|relative-path
+# Topological order: none of these crates depends on another path dependency,
+# so any order is valid; grouped by kind for readability.
+strat9-abi|workspace/abi
+strat9-elf-core|workspace/elf-core
+strat9-ipc-core|workspace/ipc-core
+fbsurface|workspace/libs/fbsurface
+strat9-slab-core|workspace/libs/slab-core
+ansi-sgr|workspace/libs/ansi-sgr
+nic-buffers|workspace/drivers/nic/nic-buffers
+nic-queues|workspace/drivers/nic/nic-queues
+net-core|workspace/drivers/nic/net-core
+driver-net-proto|workspace/drivers/nic/driver-net-proto
+alloc-freelist|workspace/components/alloc-freelist
+vasistas-protocol|workspace/components/vasistas-protocol
+input-protocol|workspace/components/input-protocol
+strat9-keymap|workspace/components/keymap
+terminal-core|workspace/components/terminal-core
+init-config|workspace/components/init-config

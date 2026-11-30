@@ -187,8 +187,11 @@ pub struct IommuEntry {
 
 impl IommuEntry {
     /// End address (exclusive) of the leaf.
+    ///
+    /// Snapshot entries are validated on insertion. Saturating here also keeps
+    /// hand-built diagnostic values from wrapping or panicking.
     pub const fn end(&self) -> u64 {
-        self.gpa + self.size.bytes()
+        self.gpa.saturating_add(self.size.bytes())
     }
 }
 
@@ -247,8 +250,16 @@ struct Leaf {
 }
 
 impl Leaf {
+    fn new(hpa: u64, size: LeafSize, perms: Perms) -> Result<Self, IommuError> {
+        let len = size.bytes();
+        if hpa % len != 0 || hpa.checked_add(len).map_or(true, |end| end > MAX_HPA) {
+            return Err(IommuError::InvalidRange);
+        }
+        Ok(Self { hpa, size, perms })
+    }
+
     const fn end(&self, gpa: u64) -> u64 {
-        gpa + self.size.bytes()
+        gpa.saturating_add(self.size.bytes())
     }
 }
 
@@ -284,6 +295,9 @@ impl Domain {
 
     /// Leaf containing `gpa`, if any.
     fn find(&self, gpa: u64) -> Option<(u64, &Leaf)> {
+        if gpa >= MAX_ADDRESS {
+            return None;
+        }
         let (base, leaf) = self.leaves.range(..=gpa).next_back()?;
         if gpa < leaf.end(*base) {
             Some((*base, leaf))
@@ -421,7 +435,7 @@ impl IommuModel {
         len: u64,
         perms: Perms,
     ) -> Result<u64, IommuError> {
-        validate_range(gpa, hpa, len)?;
+        let (end, _) = validate_range(gpa, hpa, len)?;
         let pages = len / PAGE_SIZE;
         let domain_state = self
             .domains
@@ -429,23 +443,21 @@ impl IommuModel {
             .ok_or(IommuError::UnknownDomain)?;
 
         let entries = usize::try_from(pages).map_err(|_| IommuError::QuotaExceeded)?;
-        if domain_state.entries() + entries > MAX_ENTRIES_PER_DOMAIN {
+        let new_entries = domain_state
+            .entries()
+            .checked_add(entries)
+            .ok_or(IommuError::QuotaExceeded)?;
+        if new_entries > MAX_ENTRIES_PER_DOMAIN {
             return Err(IommuError::QuotaExceeded);
         }
-        let end = gpa + len;
         if domain_state.conflicts(gpa, end) {
             return Err(IommuError::Overlap);
         }
         for page in 0..pages {
             let gpa_page = gpa + page * PAGE_SIZE;
-            domain_state.leaves.insert(
-                gpa_page,
-                Leaf {
-                    hpa: hpa + page * PAGE_SIZE,
-                    size: LeafSize::Page4K,
-                    perms,
-                },
-            );
+            let hpa_page = hpa + page * PAGE_SIZE;
+            let leaf = Leaf::new(hpa_page, LeafSize::Page4K, perms)?;
+            domain_state.leaves.insert(gpa_page, leaf);
         }
         self.stats.note_mapped(pages);
         Ok(pages)
@@ -464,7 +476,7 @@ impl IommuModel {
         len: u64,
         perms: Perms,
     ) -> Result<u64, IommuError> {
-        validate_range(gpa, hpa, len)?;
+        let (end, _) = validate_range(gpa, hpa, len)?;
         if gpa % LARGE_PAGE_SIZE != 0 || hpa % LARGE_PAGE_SIZE != 0 || len % LARGE_PAGE_SIZE != 0 {
             return Err(IommuError::InvalidRange);
         }
@@ -474,23 +486,21 @@ impl IommuModel {
             .get_mut(&domain)
             .ok_or(IommuError::UnknownDomain)?;
         let entries = usize::try_from(frames).map_err(|_| IommuError::QuotaExceeded)?;
-        if domain_state.entries() + entries > MAX_ENTRIES_PER_DOMAIN {
+        let new_entries = domain_state
+            .entries()
+            .checked_add(entries)
+            .ok_or(IommuError::QuotaExceeded)?;
+        if new_entries > MAX_ENTRIES_PER_DOMAIN {
             return Err(IommuError::QuotaExceeded);
         }
-        let end = gpa + len;
         if domain_state.conflicts(gpa, end) {
             return Err(IommuError::Overlap);
         }
         for frame in 0..frames {
             let gpa_leaf = gpa + frame * LARGE_PAGE_SIZE;
-            domain_state.leaves.insert(
-                gpa_leaf,
-                Leaf {
-                    hpa: hpa + frame * LARGE_PAGE_SIZE,
-                    size: LeafSize::Page2M,
-                    perms,
-                },
-            );
+            let hpa_leaf = hpa + frame * LARGE_PAGE_SIZE;
+            let leaf = Leaf::new(hpa_leaf, LeafSize::Page2M, perms)?;
+            domain_state.leaves.insert(gpa_leaf, leaf);
         }
         let pages = len / PAGE_SIZE;
         self.stats.note_mapped(pages);
@@ -504,7 +514,7 @@ impl IommuModel {
     /// [`IommuError::NotMapped`] (use [`Self::unmap_2m`]). All-or-nothing:
     /// on error nothing is removed. Returns the number of pages unmapped.
     pub fn unmap(&mut self, domain: DomainId, gpa: u64, len: u64) -> Result<u64, IommuError> {
-        validate_range(gpa, gpa, len)?;
+        let _ = validate_range(gpa, gpa, len)?;
         let pages = len / PAGE_SIZE;
         let domain_state = self
             .domains
@@ -529,7 +539,7 @@ impl IommuModel {
     ///
     /// Alignment and all-or-nothing semantics are the same as [`Self::unmap`].
     pub fn unmap_2m(&mut self, domain: DomainId, gpa: u64, len: u64) -> Result<u64, IommuError> {
-        validate_range(gpa, gpa, len)?;
+        let _ = validate_range(gpa, gpa, len)?;
         if gpa % LARGE_PAGE_SIZE != 0 || len % LARGE_PAGE_SIZE != 0 {
             return Err(IommuError::InvalidRange);
         }
@@ -581,6 +591,25 @@ impl IommuModel {
             }
         };
         translate_in(&self.domains, domain, gpa, &mut self.stats)
+    }
+
+    /// Detailed translation through the device's bound domain.
+    ///
+    /// This is the per-device counterpart of [`Self::translate_entry`], useful
+    /// for auditing the exact leaf and permissions selected by a device.
+    pub fn translate_device_entry(
+        &mut self,
+        device: DeviceId,
+        gpa: u64,
+    ) -> Option<IommuTranslation> {
+        let domain = match self.devices.get(&device).copied() {
+            Some(domain) if self.domains.contains_key(&domain) => domain,
+            _ => {
+                self.stats.note_fault();
+                return None;
+            }
+        };
+        self.translate_entry(domain, gpa)
     }
 
     /// Detailed translation: host address, leaf size and permissions.
@@ -641,6 +670,15 @@ impl IommuModel {
         )
     }
 
+    /// Deterministic leaf snapshot for the domain bound to `device`.
+    ///
+    /// Returns `None` for an unbound device or a stale binding to a destroyed
+    /// domain. The snapshot is identical to querying that domain directly.
+    pub fn entries_for_device(&self, device: DeviceId) -> Option<Vec<IommuEntry>> {
+        let domain = self.devices.get(&device).copied()?;
+        self.entries(domain)
+    }
+
     /// Cumulative diagnostics.
     pub const fn stats(&self) -> IommuStats {
         self.stats
@@ -673,7 +711,7 @@ fn translate_in(
 }
 
 /// Validates an aligned 4 KiB-granularity range.
-fn validate_range(gpa: u64, hpa: u64, len: u64) -> Result<(), IommuError> {
+fn validate_range(gpa: u64, hpa: u64, len: u64) -> Result<(u64, u64), IommuError> {
     if len == 0 || len % PAGE_SIZE != 0 {
         return Err(IommuError::InvalidRange);
     }
@@ -685,5 +723,5 @@ fn validate_range(gpa: u64, hpa: u64, len: u64) -> Result<(), IommuError> {
     if gpa_end > MAX_ADDRESS || hpa_end > MAX_HPA {
         return Err(IommuError::InvalidRange);
     }
-    Ok(())
+    Ok((gpa_end, hpa_end))
 }

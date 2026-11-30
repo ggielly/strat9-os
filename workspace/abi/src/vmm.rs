@@ -1,31 +1,24 @@
-/*
- * This file is part of strat9-os.
- *
- * strat9-os is free software: you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation, either version 3 of the License, or
- * (at your option) any later version.
- *
- * strat9-os is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
- *
- * Website: https://www.strat9-os.org
- * Repository: https://github.com/strat9-os/strat9-os
- *
- * Copyright (C) 2023-26 Guillaume Gielly
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2023-26 Guillaume Gielly
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 //! s9vm : ABI structures of the virtualization system.
 //!
 //! All structures are `#[repr(C)]`, versioned by
-//! [`VMM_ABI_VERSION`] and fixed-size. The identifiers (`vmm_id`,
-//! `vcpu_id`) are opaque integers: never pointers, never
-//! addresses.
+//! [`VMM_ABI_VERSION`] and fixed-size. World and vCPU identifiers are diagnostic
+//! integers exposed by snapshot/event structures; they are never capability
+//! handles and are never accepted in place of a handle by `SYS_VMM_*`.
 //!
 //! Invariants:
 //! - a client checks `abi_version` before any use;
@@ -46,6 +39,11 @@
 /// Version 6 is append-only over version 5: it adds [`VmmIommuMap`] and the
 /// `SYS_VMM_MAP_IOMMU` (572) syscall that programs the per-world device
 /// translation domain. No existing structure changed.
+///
+/// Version 7 is append-only over version 6: it adds the guest boot hand-off
+/// calls `SYS_VMM_BOOT_PARAMS` (590), `SYS_VMM_LOAD_MODULE` (591),
+/// `SYS_VMM_SET_CMDLINE` (592), and `SYS_VMM_LOAD_DISK` (593). No existing
+/// structure changed.
 pub const VMM_ABI_VERSION: u32 = 7;
 
 /// Maximum number of registers exposed by [`VmmRegs`] (general-purpose registers).
@@ -68,8 +66,11 @@ pub const VMM_VCPU_LIST_MAX: usize = 32;
 
 /// Maximum number of initrd/module entries published in the boot parameters.
 pub const VMM_MAX_MODULES: usize = 4;
-/// Maximum size in bytes of one module copied by `SYS_VMM_LOAD_MODULE` (64 MiB).
-pub const VMM_MODULE_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum size in bytes of one module copied by `SYS_VMM_LOAD_MODULE` (16 MiB).
+///
+/// This matches the kernel's single `UserSlice` bound; larger transfers must be
+/// split by the caller.
+pub const VMM_MODULE_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum command-line length accepted by `SYS_VMM_SET_CMDLINE`.
 pub const VMM_CMDLINE_MAX: usize = 256;
 /// Maximum number of bytes mapped by one `SYS_VMM_MAP_IOMMU` call (1 GiB).
@@ -147,6 +148,7 @@ pub mod state {
 pub struct VmmInfo {
     pub abi_version: u32,
     pub state: u32,
+    /// Diagnostic world identifier; not a capability handle.
     pub vmm_id: u64,
     pub silo_id: u32,
     pub vcpu_count: u32,
@@ -187,6 +189,7 @@ pub struct VmmExitEvent {
     pub abi_version: u32,
     /// One of the [`exit_kind`] constants.
     pub kind: u32,
+    /// Diagnostic vCPU identifier; not a capability handle.
     pub vcpu_id: u64,
     /// Guest physical address concerned (0 if not applicable).
     pub gpa: u64,
@@ -222,6 +225,7 @@ pub struct VmmWorldEntry {
     pub abi_version: u32,
     /// One of the [`state`] constants.
     pub state: u32,
+    /// Diagnostic world identifier; not a capability handle.
     pub vmm_id: u64,
     pub silo_id: u32,
     pub vcpu_count: u32,
@@ -253,6 +257,7 @@ pub struct VmmWorldStats {
     pub abi_version: u32,
     /// 1 when the world is paused, 0 otherwise.
     pub paused: u32,
+    /// Diagnostic world identifier; not a capability handle.
     pub vmm_id: u64,
     /// `RUN` calls that reached the hardware.
     pub runs: u64,
@@ -318,8 +323,9 @@ pub mod vcpu_flags {
 ///
 /// Size: 32 bytes, alignment 8. Entries are self-describing through
 /// `abi_version`; `reserved` is zeroed by the kernel and must be ignored by
-/// callers. `vmm_id` and `vcpu_id` are the same opaque identifiers that
-/// `VmmInfo`, `VmmExitEvent` and the vCPU capability handles refer to.
+/// callers. `vmm_id` and `vcpu_id` are diagnostic identifiers also exposed by
+/// snapshots/events; they are not capability handles and cannot be passed back
+/// to `SYS_VMM_*` as handles.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VmmVcpuInfo {
@@ -471,5 +477,11 @@ mod tests {
         };
         entry.name = [0xAB; VMM_NAME_MAX];
         assert_eq!(entry.name_slice().len(), VMM_NAME_MAX);
+    }
+
+    #[test]
+    fn boot_handoff_version_and_module_bound_are_stable() {
+        assert_eq!(VMM_ABI_VERSION, 7);
+        assert_eq!(VMM_MODULE_MAX_BYTES, 16 * 1024 * 1024);
     }
 }
