@@ -2,6 +2,13 @@
 
 An experimental operating system kernel written in Rust, booting on **x86_64** through a homemade UEFI bootloader. A **riscv64** port is in progress as a stub; there is no aarch64 port. See [Boot Sequence](./boot-sequence.md) for the full chain.
 
+<div class="api-card">
+
+**Try it in the browser** — [boot the OS in a real UEFI VM](./demo/index.html)
+(one disposable guest per visitor, streamed with noVNC). [About the demo](./demo.html).
+
+</div>
+
 ---
 
 ## Quick start
