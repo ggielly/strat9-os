@@ -292,3 +292,23 @@ fn world_timing_window_and_reset() {
     assert_eq!(timing.latency(ExitClass::EptViolation).count(), 0);
     assert_eq!(timing.rate(ExitClass::PreemptionTimer).window(), 0);
 }
+
+#[test]
+fn independent_timing_samples_merge_without_loss() {
+    let mut first = WorldTiming::new();
+    first.record(ExitClass::IoPort, 100);
+    first.record(ExitClass::ExternalInterrupt, 900);
+    let mut second = WorldTiming::new();
+    second.record(ExitClass::IoPort, 300);
+    second.record(ExitClass::IoPort, 500);
+
+    first.merge(&second);
+    let io = first.latency(ExitClass::IoPort);
+    assert_eq!(io.count(), 3);
+    assert_eq!(io.sum(), 900);
+    assert_eq!(io.min(), Some(100));
+    assert_eq!(io.max(), Some(500));
+    assert_eq!(io.mean(), Some(300));
+    assert_eq!(first.total_rate().total(), 4);
+    assert_eq!(first.total_rate().window(), 4);
+}

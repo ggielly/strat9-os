@@ -169,6 +169,18 @@ impl Chip {
         }
     }
 
+    /// Highest-priority deliverable IRQ without modifying the state.
+    pub fn pending_irq(&self) -> Option<u8> {
+        self.highest_pending()
+    }
+
+    /// Withdraws a request, including a stale cascade request.
+    pub fn clear_request(&mut self, irq: u8) {
+        if irq < 8 {
+            self.irr &= !(1 << irq);
+        }
+    }
+
     /// Accepts the highest-priority pending request: moves it from IRR to ISR
     /// and returns its vector, or `None` when nothing is deliverable.
     pub fn acknowledge(&mut self) -> Option<u8> {
@@ -342,7 +354,8 @@ impl Pic {
             port::SLAVE_COMMAND => self.slave.write_command(value),
             port::SLAVE_DATA => self.slave.write_data(value),
             _ => return false,
-        }
+        };
+        self.sync_cascade();
         true
     }
 
@@ -363,9 +376,8 @@ impl Pic {
             self.master.raise(irq);
         } else if irq < 16 {
             self.slave.raise(irq - 8);
-            // The slave is wired to the master's cascade input.
-            self.master.raise(CASCADE_IRQ);
         }
+        self.sync_cascade();
     }
 
     /// Lowers an IRQ line (0..15).
@@ -374,9 +386,17 @@ impl Pic {
             self.master.lower(irq);
         } else if irq < 16 {
             self.slave.lower(irq - 8);
-            if self.slave.irr == 0 {
-                self.master.lower(CASCADE_IRQ);
-            }
+        }
+        self.sync_cascade();
+    }
+
+    /// Asserts the master's cascade input only while the slave can deliver.
+    fn sync_cascade(&mut self) {
+        if self.slave.pending_irq().is_some() {
+            self.master.raise(CASCADE_IRQ);
+        } else {
+            // Edge-triggered `lower` does not withdraw a latched request.
+            self.master.clear_request(CASCADE_IRQ);
         }
     }
 
@@ -385,12 +405,12 @@ impl Pic {
     /// This is the non-destructive form used by a runner that wants to check
     /// the guest interrupt state before taking the request out of the `IRR`.
     pub fn has_pending(&self) -> bool {
-        let master = self.master.irr & !self.master.imr;
-        if master & !(1 << CASCADE_IRQ) != 0 {
-            return true;
+        if let Some(irq) = self.master.pending_irq() {
+            return irq != CASCADE_IRQ || self.slave.pending_irq().is_some();
         }
-        let slave = self.slave.irr & !self.slave.imr;
-        slave != 0 && self.master.imr & (1 << CASCADE_IRQ) == 0
+        self.slave.pending_irq().is_some()
+            && self.master.imr & (1 << CASCADE_IRQ) == 0
+            && self.master.isr & (1 << CASCADE_IRQ) == 0
     }
 
     /// Accepts the highest-priority request across both chips.
@@ -399,23 +419,35 @@ impl Pic {
     /// slave request is reported with the slave's vector while both in-service
     /// registers are updated.
     pub fn acknowledge(&mut self) -> Option<u8> {
-        let master_ready = self.master.highest_pending();
-        let slave_ready = self.slave.highest_pending();
+        loop {
+            self.sync_cascade();
+            let master_ready = self.master.pending_irq();
+            let slave_ready = self.slave.pending_irq();
+            let higher_master = master_ready.is_some_and(|irq| irq < CASCADE_IRQ)
+                || self
+                    .master
+                    .highest_in_service()
+                    .is_some_and(|irq| irq < CASCADE_IRQ);
 
-        // Priority order across the cascade: master IR0/IR1, then the slave
-        // (through IR2), then master IR3..IR7.
-        if slave_ready.is_some() && self.master.imr & (1 << CASCADE_IRQ) == 0 {
-            let higher_master_wins = matches!(
-                master_ready,
-                Some(irq) if irq < CASCADE_IRQ
-            );
-            if !higher_master_wins {
+            // Priority order across the cascade: master IR0/IR1, then the slave
+            // (through IR2), then master IR3..IR7.
+            if slave_ready.is_some()
+                && self.master.imr & (1 << CASCADE_IRQ) == 0
+                && self.master.isr & (1 << CASCADE_IRQ) == 0
+                && !higher_master
+            {
                 let vector = self.slave.acknowledge()?;
                 self.master.acknowledge();
+                self.sync_cascade();
                 return Some(vector);
             }
+            if master_ready == Some(CASCADE_IRQ) {
+                // Never acknowledge a cascade input with no deliverable slave.
+                self.master.clear_request(CASCADE_IRQ);
+                continue;
+            }
+            return self.master.acknowledge();
         }
-        self.master.acknowledge()
     }
 
     /// Non-specific EOI: an EOI from the slave is forwarded to the master when
@@ -429,6 +461,7 @@ impl Pic {
         } else {
             self.master.eoi();
         }
+        self.sync_cascade();
     }
 }
 

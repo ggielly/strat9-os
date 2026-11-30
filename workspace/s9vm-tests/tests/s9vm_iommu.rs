@@ -33,8 +33,8 @@ mod iommu;
 mod mmu;
 
 use iommu::{
-    DeviceId, DomainId, IommuEntry, IommuError, IommuModel, LARGE_PAGE_SIZE, LeafSize, MAX_ADDRESS,
-    MAX_DOMAINS, MAX_ENTRIES_PER_DOMAIN, PAGE_SIZE,
+    DeviceId, DomainId, IommuEntry, IommuError, IommuModel, LeafSize, LARGE_PAGE_SIZE, MAX_ADDRESS,
+    MAX_DOMAINS, MAX_ENTRIES_PER_DOMAIN, MAX_HPA, PAGE_SIZE,
 };
 use mmu::Perms;
 
@@ -477,4 +477,91 @@ fn statistics_are_cumulative_and_saturating() {
     // The counters never decrease on destroy/clear.
     iommu.clear();
     assert_eq!(iommu.stats(), stats);
+}
+
+#[test]
+fn architectural_end_boundaries_are_accepted_but_crossings_are_rejected() {
+    let mut iommu = model();
+    let d = domain_of(&mut iommu);
+    let last_iova = MAX_ADDRESS - PAGE;
+    let last_hpa = MAX_HPA - PAGE;
+    assert_eq!(iommu.map(d, last_iova, last_hpa, PAGE, perms()), Ok(1));
+    assert_eq!(
+        iommu.translate_entry(d, last_iova + PAGE - 1).unwrap().hpa,
+        MAX_HPA - 1
+    );
+    assert_eq!(
+        iommu.map(d, 0, last_hpa, 2 * PAGE, perms()),
+        Err(IommuError::InvalidRange)
+    );
+    assert_eq!(
+        iommu.map(d, last_iova, 0, 2 * PAGE, perms()),
+        Err(IommuError::InvalidRange)
+    );
+    assert_eq!(iommu.translate(d, MAX_ADDRESS), None);
+    assert_eq!(iommu.mapped_entries(d), Some(1));
+
+    let other = domain_of(&mut iommu);
+    let last_large = MAX_HPA - TWO_M;
+    assert_eq!(
+        iommu.map_2m(other, MAX_ADDRESS - TWO_M, last_large, TWO_M, perms()),
+        Ok(512)
+    );
+    let entry = iommu.translate_entry(other, MAX_ADDRESS - 1).unwrap();
+    assert_eq!(entry.hpa, MAX_HPA - 1);
+    assert_eq!(entry.size, LeafSize::Page2M);
+}
+
+#[test]
+fn snapshots_only_contain_aligned_non_overflowing_leaves() {
+    let mut iommu = model();
+    let d = domain_of(&mut iommu);
+    iommu.map(d, 0x1000, 0x8000, 2 * PAGE, perms()).unwrap();
+    iommu
+        .map_2m(d, 0x20_0000, 0x40_0000, TWO_M, perms())
+        .unwrap();
+    for entry in iommu.entries(d).unwrap() {
+        assert_eq!(entry.gpa % entry.size.bytes(), 0);
+        assert_eq!(entry.hpa % entry.size.bytes(), 0);
+        assert!(entry.end() <= MAX_ADDRESS);
+        assert!(entry.hpa.checked_add(entry.size.bytes()).unwrap() <= MAX_HPA);
+    }
+
+    let diagnostic = IommuEntry {
+        gpa: u64::MAX,
+        hpa: u64::MAX,
+        size: LeafSize::Page4K,
+        perms: perms(),
+    };
+    assert_eq!(diagnostic.end(), u64::MAX);
+}
+
+#[test]
+fn per_device_translation_and_snapshot_follow_the_binding() {
+    let mut iommu = model();
+    let a = domain_of(&mut iommu);
+    let b = domain_of(&mut iommu);
+    let device = DeviceId::from_u32(0x1234);
+    iommu.map(a, 0x1000, 0x8000, PAGE, perms()).unwrap();
+    iommu
+        .map_2m(b, 0x20_0000, 0x40_0000, TWO_M, Perms::read_execute())
+        .unwrap();
+    assert_eq!(iommu.entries_for_device(device), None);
+    iommu.bind_device(a, device).unwrap();
+    assert_eq!(iommu.entries_for_device(device), iommu.entries(a));
+    let translated = iommu.translate_device_entry(device, 0x1000).unwrap();
+    assert_eq!(translated.hpa, 0x8000);
+    assert_eq!(translated.size, LeafSize::Page4K);
+
+    assert!(iommu.unbind_device(device));
+    iommu.bind_device(b, device).unwrap();
+    assert_eq!(iommu.entries_for_device(device), iommu.entries(b));
+    let translated = iommu.translate_device_entry(device, 0x20_0000).unwrap();
+    assert_eq!(translated.hpa, 0x40_0000);
+    assert_eq!(translated.size, LeafSize::Page2M);
+    assert!(!translated.perms.write);
+
+    iommu.destroy_domain(b);
+    assert_eq!(iommu.entries_for_device(device), None);
+    assert_eq!(iommu.translate_device_entry(device, 0x1000), None);
 }

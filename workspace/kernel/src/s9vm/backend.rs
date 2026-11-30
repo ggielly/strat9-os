@@ -46,8 +46,7 @@ use crate::s9vm::{
     exit::{self, ExitReason},
     guest::GuestState,
     msr::MsrModel,
-    svm,
-    svm_exit,
+    svm, svm_exit,
     svm_vcpu::{SvmVcpu, SvmVcpuError},
     svm_vmcb::exit_code,
     vcpu::{ExitInfo, Vcpu, VcpuError},
@@ -132,6 +131,9 @@ impl From<SvmVcpuError> for VcpuError {
         match value {
             SvmVcpuError::OutOfMemory => VcpuError::OutOfMemory,
             SvmVcpuError::InterruptNotDeliverable => VcpuError::InterruptNotDeliverable,
+            SvmVcpuError::InvalidXcr0 => VcpuError::InvalidXcr0,
+            SvmVcpuError::InvalidVirtualCr8 => VcpuError::InvalidVirtualCr8,
+            SvmVcpuError::UnboundedRun => VcpuError::UnboundedRun,
             other => VcpuError::Svm(other),
         }
     }
@@ -376,6 +378,73 @@ impl HwVcpu {
                 s.vcpu.sync_msr_state();
                 Ok(())
             }
+        }
+    }
+
+    /// Emulates the guest `XSETBV` that caused the last exit.
+    ///
+    /// # Safety
+    /// VT-x: the control block must be loaded and the guest inactive.
+    pub unsafe fn emulate_xsetbv(&mut self) -> Result<(), VcpuError> {
+        match self {
+            // SAFETY: caller contract.
+            Self::Vmx(v) => unsafe { v.emulate_xsetbv() },
+            Self::Svm(s) => s.vcpu.emulate_xsetbv().map_err(VcpuError::from),
+        }
+    }
+
+    /// Queues `#GP(0)` for the next entry without changing guest RIP.
+    ///
+    /// # Safety
+    /// VT-x: the control block must be loaded and the guest inactive.
+    pub unsafe fn inject_general_protection(&mut self) -> Result<(), VcpuError> {
+        match self {
+            // SAFETY: caller contract.
+            Self::Vmx(v) => unsafe { v.inject_general_protection() },
+            Self::Svm(s) => s
+                .vcpu
+                .inject_exception(13, Some(0))
+                .map_err(VcpuError::from),
+        }
+    }
+
+    /// Guest XCR0 shadow.
+    pub fn guest_xcr0(&self) -> u64 {
+        match self {
+            Self::Vmx(v) => v.guest_xcr0(),
+            Self::Svm(s) => s.vcpu.guest_xcr0(),
+        }
+    }
+
+    /// Virtual CR8 (Local APIC TPR), never the physical host CR8.
+    pub fn virtual_cr8(&self) -> u64 {
+        match self {
+            Self::Vmx(v) => v.virtual_cr8(),
+            Self::Svm(s) => s.vcpu.virtual_cr8(),
+        }
+    }
+
+    /// Sets virtual CR8 without modifying physical CR8.
+    pub fn set_virtual_cr8(&mut self, value: u64) -> Result<(), VcpuError> {
+        match self {
+            Self::Vmx(v) => v.set_virtual_cr8(value),
+            Self::Svm(s) => s.vcpu.set_virtual_cr8(value).map_err(VcpuError::from),
+        }
+    }
+
+    /// True while an event is armed for the next guest entry.
+    pub fn event_pending(&self) -> bool {
+        match self {
+            Self::Vmx(v) => v.event_pending(),
+            Self::Svm(s) => s.vcpu.event_pending(),
+        }
+    }
+
+    /// True after a fatal VMCS error; reuse and migration are forbidden.
+    pub fn is_poisoned(&self) -> bool {
+        match self {
+            Self::Vmx(v) => v.is_poisoned(),
+            Self::Svm(_) => false,
         }
     }
 

@@ -124,3 +124,24 @@ impl Default for ExitQueue {
         Self::new(DEFAULT_CAPACITY)
     }
 }
+
+/// True when a new RUN may be admitted.
+///
+/// A completed but unconsumed result owns the slot until a waiter takes it.
+pub const fn run_request_available(in_flight: bool, requested: bool, done: bool) -> bool {
+    !in_flight && !requested && !done
+}
+
+/// Takes a completed RUN result exactly once.
+///
+/// The caller holds the vCPU registry lock, so clearing `done` and taking the
+/// result are one atomic protocol step with respect to other RUN requests and
+/// waiters. A second waiter observes `done == false` instead of a fabricated
+/// `Ok(())`.
+pub fn take_run_result<T>(done: &mut bool, result: &mut Option<T>) -> Option<T> {
+    if !*done {
+        return None;
+    }
+    *done = false;
+    result.take()
+}

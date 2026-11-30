@@ -71,8 +71,8 @@ pub mod emulate;
 pub mod exit;
 pub mod exitqueue;
 pub mod fdc;
-pub mod fpu;
 pub mod firmware;
+pub mod fpu;
 pub mod fwcfg;
 pub mod guest;
 pub mod guestcode;
@@ -358,6 +358,8 @@ fn activate_current_cpu_vmx() -> Result<(), InitError> {
         unsafe {
             write_cr4(cr4);
         }
+        // VMXON did not take ownership of the region; do not leak its frame.
+        crate::sync::with_irqs_disabled(|token| crate::memory::free_frame(token, frame));
         return Err(InitError::ActivationFailed);
     }
 

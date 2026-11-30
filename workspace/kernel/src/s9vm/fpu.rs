@@ -142,7 +142,6 @@ unsafe fn restore(area: *mut u8, xsave: bool) {
 #[must_use = "pass it to FpuSwitch::leave"]
 pub struct HostFpu {
     host_xcr0: u64,
-    guest_xcr0: u64,
 }
 
 /// Host and guest FPU/SIMD state of one vCPU.
@@ -173,6 +172,16 @@ impl FpuSwitch {
             supported_xcr0,
             guest_xcr0: 0,
         })
+    }
+
+    /// Whether the host can execute the XSAVE-family instructions.
+    pub const fn uses_xsave(&self) -> bool {
+        self.uses_xsave
+    }
+
+    /// XCR0 components supported by the host.
+    pub const fn supported_xcr0(&self) -> u64 {
+        self.supported_xcr0
     }
 
     /// XCR0 as seen by the guest (`None` while it follows the host's).
@@ -232,10 +241,7 @@ impl FpuSwitch {
             }
             restore(self.guest.ptr(), self.uses_xsave);
         }
-        HostFpu {
-            host_xcr0,
-            guest_xcr0,
-        }
+        HostFpu { host_xcr0 }
     }
 
     /// Saves the guest state, then restores the host's (and its XCR0).
@@ -246,7 +252,9 @@ impl FpuSwitch {
         // SAFETY: function contract.
         unsafe {
             save(self.guest.ptr(), self.uses_xsave);
-            if self.uses_xsave && token.guest_xcr0 != token.host_xcr0 {
+            if self.uses_xsave {
+                // Restore unconditionally: the host XCR0 is execution context,
+                // not an optimization hint, and may change across migrations.
                 crate::arch::x86_64::xsetbv(0, token.host_xcr0);
             }
             restore(self.host.ptr(), self.uses_xsave);

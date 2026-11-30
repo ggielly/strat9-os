@@ -86,6 +86,11 @@ pub const STARTUP_DELAY_TICKS: u64 = MODELLED_STARTUP_DELAY_TICKS;
 pub const BSP_LAPIC_ID: u8 = 0;
 /// Maximum number of modeled vCPUs.
 pub const MAX_VCPUS: usize = 64;
+
+/// True when `id` fits the architectural 8-bit local APIC identifier.
+pub const fn valid_apic_id(id: u32) -> bool {
+    id <= u8::MAX as u32
+}
 /// Maximum number of IPI effects returned by one call.
 pub const MAX_EFFECTS: usize = MAX_VCPUS;
 /// Maximum number of delayed events returned by one `advance` call.

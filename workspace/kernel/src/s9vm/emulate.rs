@@ -132,6 +132,8 @@ pub const PIC_BASE_PORT: u16 = 0x20;
 pub const POST_PORT: u16 = 0x80;
 /// QEMU debug console port (`-debugcon`): SeaBIOS' `dprintf` output.
 pub const DEBUG_PORT: u16 = 0x402;
+/// Fixed capacity of the debug-console ring. Old bytes are overwritten.
+pub const DEBUG_CON_CAPACITY: usize = 16 * 1024;
 
 /// Interrupt vector the I/O APIC delivers for the 8254 timer line.
 pub const PIT_IRQ_VECTOR: u8 = 0x20;
@@ -139,6 +141,10 @@ pub const PIT_IRQ_VECTOR: u8 = 0x20;
 pub const UART_IRQ_VECTOR: u8 = 0x24;
 /// Interrupt vector the I/O APIC delivers for the RTC line.
 pub const RTC_IRQ_VECTOR: u8 = 0x28;
+/// Dedicated platform GSI used for HPET comparator events.
+pub const HPET_IRQ_LINE: usize = 19;
+/// Interrupt vector the I/O APIC delivers for the HPET line.
+pub const HPET_IRQ_VECTOR: u8 = 0x30;
 
 /// Global system interrupt an ISA interrupt line is wired to.
 ///
@@ -393,13 +399,41 @@ impl<'a> MemoryView<'a> {
         }
     }
 
+    /// Translates a linear address to a guest-physical address.
+    pub fn translate_gpa(&mut self, linear: u64) -> Option<u64> {
+        if self.paging {
+            walk_guest(self.memory, self.ept_root, self.cr3, linear)
+        } else {
+            Some(linear)
+        }
+    }
+
+    /// Returns true when every page of a linear byte range translates.
+    pub fn linear_range_valid(&mut self, linear: u64, len: u64) -> bool {
+        let Some(end) = linear.checked_add(len) else {
+            return false;
+        };
+        let mut address = linear;
+        loop {
+            if self.translate_gpa(address).is_none() {
+                return false;
+            }
+            if address == end {
+                return true;
+            }
+            let next = address
+                .saturating_add(PAGE_SIZE - (address & PAGE_OFFSET_MASK))
+                .min(end);
+            if next <= address {
+                return false;
+            }
+            address = next;
+        }
+    }
+
     /// Translates a linear address to a host-physical address.
     fn translate(&mut self, linear: u64) -> Option<u64> {
-        let gpa = if self.paging {
-            walk_guest(self.memory, self.ept_root, self.cr3, linear)?
-        } else {
-            linear
-        };
+        let gpa = self.translate_gpa(linear)?;
         let (hpa, _) = walk_second_level(self.memory, self.ept_root, gpa)?;
         Some(hpa)
     }
@@ -509,6 +543,31 @@ impl QueueMemory for MemoryView<'_> {
     fn write_gpa(&mut self, gpa: u64, bytes: &[u8]) -> bool {
         self.write_physical(gpa, bytes)
     }
+
+    fn gpa_range_valid(&mut self, gpa: u64, len: u64) -> bool {
+        let Some(end) = gpa.checked_add(len) else {
+            return false;
+        };
+        if len == 0 {
+            return true;
+        }
+        let mut address = gpa;
+        loop {
+            if walk_second_level(self.memory, self.ept_root, address).is_none() {
+                return false;
+            }
+            if address == end {
+                return true;
+            }
+            let next = address
+                .saturating_add(PAGE_SIZE - (address & PAGE_OFFSET_MASK))
+                .min(end);
+            if next <= address {
+                return false;
+            }
+            address = next;
+        }
+    }
 }
 
 /// PCI device slots used by the modeled virtio functions (bus 0).
@@ -546,7 +605,9 @@ pub struct Devices {
     /// QEMU `fw_cfg` selector/data pair.
     pub fw_cfg: FwCfg,
     /// SeaBIOS `dprintf` output captured from the QEMU debug port `0x402`.
-    debug_con: Vec<u8>,
+    debug_con: [u8; DEBUG_CON_CAPACITY],
+    debug_con_head: usize,
+    debug_con_len: usize,
     /// PCI host bridge: configuration mechanism #1 and the virtio functions
     /// the guest discovers through it (no MSI generation yet).
     pub pci: PciHostBridge,
@@ -601,7 +662,7 @@ impl Devices {
         Self::new_with_virtio(false)
     }
 
-    fn new_with_virtio(virtio: bool) -> Self {
+    fn new_with_virtio(_virtio: bool) -> Self {
         let mut ioapic = IoApic::new(0);
         ioapic.set_pin(CONSOLE_IRQ_LINE, CONSOLE_IRQ_VECTOR, false);
         ioapic.set_pin(BLK_IRQ_LINE, BLK_IRQ_VECTOR, false);
@@ -622,16 +683,12 @@ impl Devices {
         ioapic.set_pin_mode(uart_pin, UART_IRQ_VECTOR, false, true, false);
         let rtc_pin = isa_gsi(rtc::IRQ_LINE);
         ioapic.set_pin_mode(rtc_pin, RTC_IRQ_VECTOR, false, true, false);
-        // PCI: one host bridge and one virtio function per modeled device. The
-        // BARs start unprogrammed (the guest assigns them, as it does on real
-        // firmware), so an MMIO window only becomes visible once the guest has
-        // written the base address.
-        let mut pci = PciHostBridge::new();
-        if virtio {
-            let _ = pci.add_virtio(PCI_CONSOLE_SLOT, pci::virtio_device_type::CONSOLE);
-            let _ = pci.add_virtio(PCI_BLK_SLOT, pci::virtio_device_type::BLOCK);
-            let _ = pci.add_virtio(PCI_NET_SLOT, pci::virtio_device_type::NET);
-        }
+        ioapic.set_pin_mode(HPET_IRQ_LINE, HPET_IRQ_VECTOR, false, true, false);
+        // The standalone virtio-PCI transport model has no queue-engine
+        // binding. Do not announce those functions by default: the working
+        // devices above use the fixed virtio-MMIO transports, whose notify
+        // writes complete queues and raise interrupt lines.
+        let pci = PciHostBridge::new();
         Self {
             pic: Pic::new(),
             ioapic,
@@ -644,7 +701,9 @@ impl Devices {
             fdc: FloppyController::new(),
             system: SystemControl::new(),
             fw_cfg: FwCfg::new(),
-            debug_con: Vec::new(),
+            debug_con: [0; DEBUG_CON_CAPACITY],
+            debug_con_head: 0,
+            debug_con_len: 0,
             pci,
             hpet: Hpet::new(),
             console: VirtioConsole::new(),
@@ -668,7 +727,29 @@ impl Devices {
 
     /// Takes the bytes the firmware wrote to the QEMU debug console.
     pub fn drain_debug_con(&mut self) -> Vec<u8> {
-        core::mem::take(&mut self.debug_con)
+        let mut output = Vec::new();
+        if output.try_reserve(self.debug_con_len).is_err() {
+            return output;
+        }
+        for offset in 0..self.debug_con_len {
+            let index = (self.debug_con_head + offset) % DEBUG_CON_CAPACITY;
+            output.push(self.debug_con[index]);
+        }
+        self.debug_con_head = 0;
+        self.debug_con_len = 0;
+        output
+    }
+
+    /// Appends one debug-console byte without allocating.
+    fn push_debug_con(&mut self, byte: u8) {
+        if self.debug_con_len < DEBUG_CON_CAPACITY {
+            let index = (self.debug_con_head + self.debug_con_len) % DEBUG_CON_CAPACITY;
+            self.debug_con[index] = byte;
+            self.debug_con_len += 1;
+        } else {
+            self.debug_con[self.debug_con_head] = byte;
+            self.debug_con_head = (self.debug_con_head + 1) % DEBUG_CON_CAPACITY;
+        }
     }
 
     /// Selects legacy 8259 interrupt delivery (see the field documentation).
@@ -694,6 +775,48 @@ impl Devices {
         }
         self.legacy_irq_grace = 0;
         true
+    }
+
+    /// Re-evaluates every level-triggered device line before guest entry.
+    ///
+    /// I/O APIC destinations are evaluated against every vCPU. ISA/PIC lines
+    /// are also raised in the shared 8259 pair, and a deliverable legacy vector
+    /// is injected into `current_apic`. An invalid current index leaves the PIC
+    /// request pending for the next valid vCPU instead of panicking.
+    pub(crate) fn sync_interrupt_lines(&mut self, apics: &mut [LocalApic], current_apic: usize) {
+        let lines = [
+            (CONSOLE_IRQ_LINE, self.console.interrupt_status() != 0),
+            (BLK_IRQ_LINE, self.blk.interrupt_status() != 0),
+            (NET_IRQ_LINE, self.net.interrupt_status() != 0),
+            (HPET_IRQ_LINE, self.hpet.irq_asserted()),
+            (isa_gsi(uart::IRQ_LINE), self.uart.irq_asserted()),
+            (isa_gsi(rtc::IRQ_LINE), self.rtc.irq_asserted()),
+        ];
+        for (line, asserted) in lines {
+            if self.legacy_pic {
+                // Legacy firmware owns PIC acknowledgement and injection.
+                if let Some(irq) = gsi_isa_irq(line) {
+                    if asserted {
+                        self.pic.raise(irq);
+                    } else {
+                        self.pic.lower(irq);
+                    }
+                }
+                continue;
+            }
+            self.ioapic.route_to_apics(line, asserted, apics);
+            let Some(irq) = gsi_isa_irq(line) else {
+                continue;
+            };
+            if asserted {
+                self.pic.raise(irq);
+                if let Some(apic) = apics.get_mut(current_apic) {
+                    flush_pic(self, apic);
+                }
+            } else {
+                self.pic.lower(irq);
+            }
+        }
     }
 
     /// True if the port belongs to a device modeled here.
@@ -1041,6 +1164,33 @@ fn handle_string_port(
     };
     let mut index = if is_in { guest.gpr(7) } else { guest.gpr(6) };
 
+    // Prevalidate the complete transfer before consuming a single port byte.
+    // This makes a faulting REP INS transactional with respect to device side
+    // effects (notably the fw_cfg data cursor).
+    if remaining != 0 {
+        let width = u64::from(size);
+        let Some(total_bytes) = remaining.checked_mul(width) else {
+            return Ok(false);
+        };
+        let start = if negative {
+            let Some(back) = remaining.checked_sub(1).and_then(|n| n.checked_mul(width)) else {
+                return Ok(false);
+            };
+            let Some(start) = index.checked_sub(back) else {
+                return Ok(false);
+            };
+            start
+        } else {
+            index
+        };
+        let Some(linear) = base.checked_add(start) else {
+            return Ok(false);
+        };
+        if !view.linear_range_valid(linear, total_bytes) {
+            return Ok(false);
+        }
+    }
+
     while remaining != 0 {
         let address = base.wrapping_add(index);
         if is_in {
@@ -1372,9 +1522,7 @@ fn serve_port(
         // QEMU debug console: keep the firmware's `dprintf` output for the
         // runner diagnostics; reads return zero.
         if access.write {
-            devices
-                .debug_con
-                .push((guest.gpr(access.register) & 0xFF) as u8);
+            devices.push_debug_con((guest.gpr(access.register) & 0xFF) as u8);
         } else {
             write_register(guest, access.register, access.size, 0);
         }
@@ -1503,14 +1651,14 @@ fn handle_msr_exit(
         let Some(value) = value else {
             return Ok(false);
         };
-        // RDMSR replaces the low 32 bits of EDX and EAX only.
+        // RDMSR writes EAX and EDX; 32-bit destinations clear their upper half.
         write_register(guest, 0, 4, value & 0xFFFF_FFFF);
         write_register(guest, 2, 4, value >> 32);
     }
     if let Some(vector) = eoi_vector {
-        if let Some(reinject) = devices.ioapic.eoi(vector) {
-            apic.inject(reinject);
-        }
+        devices
+            .ioapic
+            .eoi_to_apics(vector, core::slice::from_mut(apic));
     }
     guest.set_rip(access.next_rip);
     Ok(true)
@@ -1527,7 +1675,7 @@ fn handle_mmio_exit(
     view: &mut MemoryView<'_>,
     guest: &mut dyn GuestContext,
     qualification: u64,
-    address: u64,
+    _address: u64,
 ) -> Result<bool, EmuError> {
     // Bit 3 of the qualification distinguishes an instruction fetch (1) from
     // a data access (0); only data accesses are modeled here.
@@ -1537,11 +1685,20 @@ fn handle_mmio_exit(
     let Decoded::Memory(access) = view.fetch(guest)? else {
         return Ok(false);
     };
-    let Some(page) = device_page(address) else {
-        // A PCI function BAR is not a fixed device page: resolve it through
-        // the bridge's live placement map, which only contains the BARs the
-        // guest programmed.
-        if !serve_pci_mmio(devices, guest, &access) {
+    // CMP/TEST probes need architectural flag updates. They are deliberately
+    // left to policy rather than performing a device read with wrong flags.
+    if access.register_size == 0 {
+        return Ok(false);
+    }
+    let Some(gpa) = view.translate_gpa(access.address) else {
+        return Err(EmuError::Unmapped);
+    };
+    gpa.checked_add(u64::from(access.size))
+        .ok_or(EmuError::Unmapped)?;
+    let Some(page) = device_page(gpa) else {
+        // A PCI function BAR is not a fixed device page: resolve the translated
+        // guest-physical address through the bridge's live placement map.
+        if !serve_pci_mmio(devices, guest, &access, gpa) {
             return Ok(false);
         }
         guest.set_rip(access.next_rip);
@@ -1549,7 +1706,7 @@ fn handle_mmio_exit(
     };
     // The HPET has 64-bit registers: serve it before the 32-bit merge path.
     if page == DevicePage::Hpet {
-        if !serve_hpet(devices, guest, &access) {
+        if !serve_hpet(devices, apic, guest, &access, gpa) {
             return Ok(false);
         }
         guest.set_rip(access.next_rip);
@@ -1559,7 +1716,7 @@ fn handle_mmio_exit(
     if !matches!(access.size, 1 | 2 | 4) {
         return Ok(false);
     }
-    if !serve_mmio(devices, apic, view, guest, page, &access) {
+    if !serve_mmio(devices, apic, view, guest, page, &access, gpa) {
         return Ok(false);
     }
     guest.set_rip(access.next_rip);
@@ -1570,21 +1727,33 @@ fn handle_mmio_exit(
 ///
 /// The model exposes 32- and 64-bit registers; an unaligned access or any other
 /// width is outside the subset and is reported to policy.
-fn serve_hpet(devices: &mut Devices, guest: &mut dyn GuestContext, access: &MemoryAccess) -> bool {
-    let offset = (access.address & PAGE_OFFSET_MASK) as u16;
-    if access.address % u64::from(access.size) != 0 {
+fn serve_hpet(
+    devices: &mut Devices,
+    apic: &mut LocalApic,
+    guest: &mut dyn GuestContext,
+    access: &MemoryAccess,
+    gpa: u64,
+) -> bool {
+    let offset = (gpa - hpet::BASE_GPA) as u16;
+    if gpa % u64::from(access.size) != 0 {
         return false;
     }
-    if access.write {
-        let value = guest.gpr(access.register);
+    let handled = if access.write {
+        let value = access
+            .immediate
+            .unwrap_or_else(|| guest.gpr(access.register));
         devices.hpet.write(offset, access.size, value)
     } else {
         let Some(value) = devices.hpet.read(offset, access.size) else {
             return false;
         };
-        write_register(guest, access.register, access.size, value);
+        write_extended_register(guest, access, value);
         true
+    };
+    if handled {
+        set_device_line(devices, apic, HPET_IRQ_LINE, devices.hpet.irq_asserted());
     }
+    handled
 }
 
 /// Applies one decoded memory access to a PCI function BAR.
@@ -1596,18 +1765,21 @@ fn serve_pci_mmio(
     devices: &mut Devices,
     guest: &mut dyn GuestContext,
     access: &MemoryAccess,
+    gpa: u64,
 ) -> bool {
-    if access.address % u64::from(access.size) != 0 {
+    if gpa % u64::from(access.size) != 0 {
         return false;
     }
     if access.write {
-        let value = guest.gpr(access.register) as u32;
-        devices.pci.mmio_write(access.address, access.size, value)
+        let value = access
+            .immediate
+            .unwrap_or_else(|| guest.gpr(access.register)) as u32;
+        devices.pci.mmio_write(gpa, access.size, value)
     } else {
-        let Some(value) = devices.pci.mmio_read(access.address, access.size) else {
+        let Some(value) = devices.pci.mmio_read(gpa, access.size) else {
             return false;
         };
-        write_register(guest, access.register, access.size, u64::from(value));
+        write_extended_register(guest, access, u64::from(value));
         true
     }
 }
@@ -1737,9 +1909,9 @@ pub(crate) fn set_device_line(
         }
         return;
     }
-    if let Some(vector) = devices.ioapic.set_line_level(line, asserted) {
-        apic.inject(vector);
-    }
+    devices
+        .ioapic
+        .route_to_apics(line, asserted, core::slice::from_mut(apic));
     let Some(irq) = gsi_isa_irq(line) else {
         return;
     };
@@ -1758,18 +1930,17 @@ pub(crate) fn set_device_line(
 /// must move the request from the `IRR` to the `ISR` and hand the vector to the
 /// local APIC. Only one vector is taken per call: the local APIC `IRR` is what
 /// queues the rest, and taking more would acknowledge requests the guest has
-/// not seen yet. Delivery is skipped while a request is already in service, so
-/// a level-triggered line that stays high cannot be acknowledged twice before
-/// the guest end-of-interrupt.
+/// not seen yet. The PIC's fixed-priority rules allow a higher-priority request
+/// to nest while blocking the same or a lower-priority in-service request.
 pub(crate) fn flush_pic(devices: &mut Devices, apic: &mut LocalApic) {
     if devices.legacy_pic {
         // The legacy runner owns delivery: it must see the request in the IRR
         // to inject the `0x08..=0x0F` vector itself.
         return;
     }
-    if devices.pic.master().isr() != 0 || devices.pic.slave().isr() != 0 {
-        return;
-    }
+    // The PIC performs fixed-priority arbitration against its own ISR. Do not
+    // suppress a higher-priority request merely because any request is in
+    // service.
     if let Some(vector) = devices.pic.acknowledge() {
         apic.inject(vector);
     }
@@ -1794,24 +1965,31 @@ fn serve_mmio(
     guest: &mut dyn GuestContext,
     page: DevicePage,
     access: &MemoryAccess,
+    gpa: u64,
 ) -> bool {
-    let offset = (access.address & PAGE_OFFSET_MASK) as usize;
+    let offset = (gpa & PAGE_OFFSET_MASK) as usize;
+    let end = match offset.checked_add(usize::from(access.size)) {
+        Some(end) if end <= PAGE_SIZE as usize => end,
+        _ => return false,
+    };
+    // Byte lanes may share a dword, but an access may never straddle two
+    // architectural registers.
+    if offset / 4 != (end - 1) / 4 {
+        return false;
+    }
     let shift = ((offset as u32) & 0x3) * 8;
     let mask = width_mask(u64::from(access.size));
     if access.write {
-        let value = guest.gpr(access.register);
+        let value = access
+            .immediate
+            .unwrap_or_else(|| guest.gpr(access.register));
         let word = read_mmio(devices, apic, page, offset);
         let merged = (word & !((mask as u32) << shift)) | (((value as u32) & mask as u32) << shift);
         write_mmio(devices, apic, view, page, offset, merged);
     } else {
         let word = read_mmio(devices, apic, page, offset);
         let value = (u64::from(word) >> shift) & mask;
-        // `register_size == 0` marks a read-only probe (`test`/`cmp` with a
-        // memory operand): the device read and its side effects happen, but
-        // there is no destination register to update.
-        if access.register_size != 0 {
-            write_register(guest, access.register, access.size, value);
-        }
+        write_extended_register(guest, access, value);
     }
     true
 }
@@ -1845,9 +2023,9 @@ fn write_mmio(
                 .flatten();
             apic.mmio_write(offset & 0xFFF, value);
             if let Some(vector) = eoi_vector {
-                if let Some(reinject) = devices.ioapic.eoi(vector) {
-                    apic.inject(reinject);
-                }
+                devices
+                    .ioapic
+                    .eoi_to_apics(vector, core::slice::from_mut(apic));
             }
         }
         DevicePage::IoApic => {
@@ -1855,8 +2033,10 @@ fn write_mmio(
             // A redirection entry may have been unmasked or reprogrammed while
             // its input line was already asserted.
             for pin in 0..PIN_COUNT {
-                if let Some(vector) = devices.ioapic.refresh_pin(pin) {
-                    apic.inject(vector);
+                if devices.ioapic.line_asserted(pin) {
+                    devices
+                        .ioapic
+                        .route_to_apics(pin, true, core::slice::from_mut(apic));
                 }
             }
         }
@@ -1883,12 +2063,34 @@ fn write_mmio(
     }
 }
 
-/// Writes `size` bytes of `value` into a general-purpose register, preserving
-/// the bits above the access width (as `IN` and `MOV` do).
+/// Writes `size` bytes of `value` into a general-purpose register.
+///
+/// Byte and word writes preserve the upper bits; 32-bit writes zero-extend to
+/// 64 bits, as every 32-bit x86-64 destination does.
 fn write_register(guest: &mut dyn GuestContext, register: u8, size: u8, value: u64) {
-    let mask = width_mask(u64::from(size));
-    let current = guest.gpr(register);
-    guest.set_gpr(register, (current & !mask) | (value & mask));
+    match size {
+        4 => guest.set_gpr(register, u64::from(value as u32)),
+        8 => guest.set_gpr(register, value),
+        1 | 2 => {
+            let mask = width_mask(u64::from(size));
+            let current = guest.gpr(register);
+            guest.set_gpr(register, (current & !mask) | (value & mask));
+        }
+        _ => {}
+    }
+}
+
+/// Applies MOVZX/MOVSX widening before updating the destination register.
+fn write_extended_register(guest: &mut dyn GuestContext, access: &MemoryAccess, value: u64) {
+    let value = match access.extension {
+        decode::Extension::None | decode::Extension::Zero => value,
+        decode::Extension::Sign => {
+            let bits = u32::from(access.size) * 8;
+            let shift = 64 - bits;
+            ((value << shift) as i64 >> shift) as u64
+        }
+    };
+    write_register(guest, access.register, access.register_size, value);
 }
 
 /// Mask of the low `size` bytes.

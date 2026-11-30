@@ -282,7 +282,20 @@ fn receive_keeps_frames_without_buffers_pending() {
 fn interrupt_status_is_acknowledged() {
     let mut memory = Memory::new();
     let mut device = ready_device(&mut memory);
+    write_descriptor(
+        &mut memory,
+        0,
+        Descriptor {
+            addr: BUFFERS,
+            len: 64,
+            flags: DESC_F_WRITE,
+            next: 0,
+        },
+    );
+    memory.write_u16(AVAIL + 4, 0);
+    publish(&mut memory, 1);
     device.push_frame(b"x");
+    device.write(reg::QUEUE_NOTIFY, virtio_net::QUEUE_RX, &mut memory);
     assert_ne!(device.interrupt_status(), 0);
     let value = device.interrupt_status();
     device.write(reg::INTERRUPT_ACK, value, &mut memory);
@@ -346,7 +359,25 @@ fn mac_and_link_status_features_are_negotiated() {
 
 #[test]
 fn link_status_byte_reflects_the_link_state() {
+    let mut memory = Memory::new();
     let mut device = VirtioNet::new();
+    device.write(reg::DRIVER_FEATURES_SEL, 0, &mut memory);
+    device.write(
+        reg::DRIVER_FEATURES,
+        virtio_net::feature_lo::STATUS,
+        &mut memory,
+    );
+    device.write(reg::DRIVER_FEATURES_SEL, 1, &mut memory);
+    device.write(
+        reg::DRIVER_FEATURES,
+        virtio_net::feature_hi::VERSION_1,
+        &mut memory,
+    );
+    device.write(
+        reg::STATUS,
+        status::ACKNOWLEDGE | status::DRIVER | status::FEATURES_OK,
+        &mut memory,
+    );
     assert!(device.link_up());
     assert_eq!(device.read(reg::CONFIG + 8) & 1, 1);
     device.set_link_up(false);
@@ -447,9 +478,65 @@ fn no_interrupt_flag_suppresses_the_rx_interrupt() {
     device.push_frame(b"quiet");
     device.write(reg::QUEUE_NOTIFY, virtio_net::QUEUE_RX, &mut memory);
     assert_eq!(device.frames_received(), 1);
-    assert_ne!(device.interrupt_status() & virtio_net::interrupt::CONFIG, 0);
+    assert_eq!(device.interrupt_status() & virtio_net::interrupt::CONFIG, 0);
     assert_eq!(
         device.interrupt_status() & virtio_net::interrupt::USED_RING,
         0
     );
+}
+
+#[test]
+fn oversized_rx_frame_is_dropped_without_a_config_interrupt() {
+    let mut device = VirtioNet::new();
+    let frame = alloc::vec![0u8; virtio_net::MAX_FRAME_SIZE + 1];
+    device.push_frame(&frame);
+    assert_eq!(device.pending_frames(), 0);
+    assert_eq!(device.interrupt_status(), 0);
+}
+
+#[test]
+fn transmit_rejects_a_four_gig_descriptor_without_allocating_it() {
+    let mut memory = Memory::new();
+    let mut device = ready_device(&mut memory);
+    write_descriptor(
+        &mut memory,
+        0,
+        Descriptor {
+            addr: BUFFERS,
+            len: u32::MAX,
+            flags: 0,
+            next: 0,
+        },
+    );
+    memory.write_u16(AVAIL + 4, 0);
+    publish(&mut memory, 1);
+    device.write(reg::QUEUE_NOTIFY, virtio_net::QUEUE_TX, &mut memory);
+    assert!(device.output().is_empty());
+    assert_eq!(used_count(&memory), 0);
+}
+
+#[test]
+fn receive_completion_raises_used_not_config() {
+    let mut memory = Memory::new();
+    let mut device = ready_device(&mut memory);
+    write_descriptor(
+        &mut memory,
+        0,
+        Descriptor {
+            addr: BUFFERS,
+            len: 64,
+            flags: DESC_F_WRITE,
+            next: 0,
+        },
+    );
+    memory.write_u16(AVAIL + 4, 0);
+    publish(&mut memory, 1);
+    device.push_frame(b"rx");
+    assert_eq!(device.interrupt_status(), 0);
+    device.write(reg::QUEUE_NOTIFY, virtio_net::QUEUE_RX, &mut memory);
+    assert_ne!(
+        device.interrupt_status() & virtio_net::interrupt::USED_RING,
+        0
+    );
+    assert_eq!(device.interrupt_status() & virtio_net::interrupt::CONFIG, 0);
 }

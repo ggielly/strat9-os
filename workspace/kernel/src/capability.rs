@@ -312,6 +312,37 @@ impl CapabilityTable {
         removed
     }
 
+    /// Remove every capability for one of `resources` from this table.
+    ///
+    /// The global registry and resource counters are updated, but object-side
+    /// release hooks are deliberately not run. This is used when the kernel has
+    /// already destroyed the objects (for example every vCPU of a destroyed
+    /// world) and only needs to invalidate the caller's handles.
+    pub fn remove_resources(
+        &self,
+        resource_type: ResourceType,
+        resources: &[u64],
+    ) -> Vec<Capability> {
+        let mut removed = Vec::with_capacity(resources.len());
+        {
+            let mut capabilities = self.capabilities.lock();
+            capabilities.retain(|_, capability| {
+                if capability.resource_type == resource_type
+                    && resources.contains(&(capability.resource as u64))
+                {
+                    removed.push(capability.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        for capability in &removed {
+            let _ = get_capability_manager().revoke_capability(capability.id);
+        }
+        removed
+    }
+
     /// Get an owned copy of a capability (no permission check).
     pub fn get(&self, id: CapId) -> Option<Capability> {
         self.capabilities.lock().get(&id).cloned()
@@ -483,25 +514,37 @@ impl CapabilityManager {
         }
     }
 
-    /// Register a new resource and return a capability to access it
-    pub fn create_capability(
+    /// Build a capability without publishing it or taking a resource reference.
+    ///
+    /// The caller must pass it to [`CapabilityTable::insert`] (or explicitly
+    /// register it) exactly once. This avoids the historical double
+    /// registration performed by `create_capability` followed by `insert`.
+    pub fn create_unregistered_capability(
         &self,
         resource_type: ResourceType,
         resource: usize,
         permissions: CapPermissions,
     ) -> Capability {
         let id = CapId::new();
-        let cap = Capability {
+        Capability {
             badge: id.as_u64(),
             id,
             resource_type,
             permissions,
             resource,
             dma: DmaRights::none(),
-        };
+        }
+    }
 
-        self.all_capabilities.lock().insert(cap.id, cap.clone());
-        self.increment_resource_refcount(resource_type, resource);
+    /// Register a new resource and return a capability to access it.
+    pub fn create_capability(
+        &self,
+        resource_type: ResourceType,
+        resource: usize,
+        permissions: CapPermissions,
+    ) -> Capability {
+        let cap = self.create_unregistered_capability(resource_type, resource, permissions);
+        self.register_capability(cap.clone());
         cap
     }
 
@@ -632,6 +675,36 @@ mod tests {
         };
         assert!(read.intersection(&write).is_none());
     }
+
+    #[test]
+    fn unregistered_capability_is_counted_once_after_table_insert() {
+        let manager = get_capability_manager();
+        let resource = usize::MAX;
+        let cap = manager.create_unregistered_capability(
+            ResourceType::Device,
+            resource,
+            CapPermissions {
+                read: true,
+                ..CapPermissions::none()
+            },
+        );
+        assert_eq!(
+            manager.resource_capability_count(ResourceType::Device, resource),
+            0
+        );
+
+        let table = CapabilityTable::new();
+        let id = table.insert(cap);
+        assert_eq!(
+            manager.resource_capability_count(ResourceType::Device, resource),
+            1
+        );
+        assert!(table.remove(id).is_some());
+        assert_eq!(
+            manager.resource_capability_count(ResourceType::Device, resource),
+            0
+        );
+    }
 }
 
 /// Releases a capability and cleans up the underlying resource.
@@ -639,6 +712,18 @@ pub fn release_capability(cap: &Capability, owner_task: Option<TaskId>) {
     let _ = get_capability_manager().revoke_capability(cap.id);
     let remaining_caps =
         get_capability_manager().resource_capability_count(cap.resource_type, cap.resource);
+
+    // World/vCPU teardown may wait for kernel tasks and must never run while
+    // process cleanup holds the scheduler lock. Queue the last-reference
+    // destruction for a safe VMM entry point instead.
+    if remaining_caps == 0 {
+        match cap.resource_type {
+            ResourceType::Vmm | ResourceType::Vcpu => {
+                crate::syscall::vmm::defer_resource_destroy(cap.resource_type, cap.resource as u64);
+            }
+            _ => {}
+        }
+    }
 
     let shared_resource = match cap.resource_type {
         ResourceType::SharedRing => Some(MultiHandleResource::SharedRing(ipc::RingId::from_u64(

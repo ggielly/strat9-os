@@ -322,6 +322,9 @@ s9vm_guest_exit:
     mov [rsp - 16], rdi             /* saves the guest rdi */
     mov rdi, [rsp - 8]              /* frame */
     mov [rdi + S9VM_F_RAX], rax
+    /* Guest RAX is safe; disable guest breakpoints before host code. */
+    xor eax, eax
+    mov dr7, rax
     mov [rdi + S9VM_F_RBX], rbx
     mov [rdi + S9VM_F_RCX], rcx
     mov [rdi + S9VM_F_RDX], rdx

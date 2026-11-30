@@ -1,24 +1,17 @@
-/*
- * This file is part of strat9-os.
- *
- * strat9-os is free software: you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation, either version 3 of the License, or
- * (at your option) any later version.
- *
- * strat9-os is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
- *
- * Website: https://www.strat9-os.org
- * Repository: https://github.com/strat9-os/strat9-os
- *
- * Copyright (C) 2023-26 Guillaume Gielly
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2023-26 Guillaume Gielly
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 //! Syscall number definitions for Strat9 OS.
 //!
@@ -94,11 +87,8 @@ pub const CAP_RIGHT_GRANT: u32 = 1 << 3;
 /// `SYS_HANDLE_GRANT_TO` rights mask: revoke.
 pub const CAP_RIGHT_REVOKE: u32 = 1 << 4;
 /// Every right accepted by `SYS_HANDLE_GRANT_TO`.
-pub const CAP_RIGHT_ALL: u32 = CAP_RIGHT_READ
-    | CAP_RIGHT_WRITE
-    | CAP_RIGHT_EXECUTE
-    | CAP_RIGHT_GRANT
-    | CAP_RIGHT_REVOKE;
+pub const CAP_RIGHT_ALL: u32 =
+    CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_EXECUTE | CAP_RIGHT_GRANT | CAP_RIGHT_REVOKE;
 
 /// Query information about a capability handle.
 ///
@@ -1964,15 +1954,16 @@ pub const SYS_SILO_GRANT: usize = 903;
 /// returns `-EINVAL`.
 pub const SYS_SILO_GRANT_RESET: usize = 904;
 
-// ── Block 560-569: s9vm virtualization (P0 surface) ────────────────────────
+// ── Block 560-593: s9vm virtualization ───────────────────────────────────────
 //
-// The block 537-599 is free; 520-536 is used by the IOMMU. The P0 surface is
-// deliberately small: 10 calls, with 570-579 reserved for the next steps so
-// that no renumbering is needed.
+// The surface grew append-only from the original P0 block. Numbers 570-579
+// carry vCPU/lifecycle control, 580-583 console and boot data, 584-589
+// introspection, and 590-593 the guest boot hand-off. No number is reused.
 
 /// Create a virtual world. Arguments: name pointer, name length, silo id.
-/// Returns an opaque VMM capability handle; the raw world id never leaves the
-/// kernel.
+/// Returns an opaque VMM capability handle. Snapshot structures may expose a
+/// diagnostic `vmm_id`, but that identifier is not a capability handle and is
+/// never accepted in place of one.
 pub const SYS_VMM_CREATE: usize = 560;
 
 /// Destroy a virtual world and all its vCPUs. Argument: VMM capability handle
@@ -2094,13 +2085,12 @@ pub const SYS_VMM_CONSOLE_OUTPUT: usize = 582;
 /// guest-physical page address). Returns 0.
 pub const SYS_VMM_BOOT_INFO: usize = 583;
 
-// ── Block 584-585: s9vm world enumeration and statistics ──────────────────
+// ── Block 584-593: s9vm enumeration, loading, and boot hand-off ─────────────
 //
 // Append-only extension of the s9vm surface. The numbering continues after
-// BOOT_INFO (583); 586-587 carry image loading and ACPI, 588-589 the per-vCPU
-// introspection pair, and 590-599 remain free for future calls. See
-// `strat9_abi::vmm::VmmWorldEntry`, `VmmWorldStats` and `VmmVcpuInfo` for the
-// structures.
+// BOOT_INFO (583): 584-585 enumerate/stat worlds, 586-587 load image/ACPI,
+// 588-589 introspect vCPUs, and 590-593 publish boot parameters, modules,
+// command line, and disk image.
 
 /// Enumerate worlds into a caller-provided buffer of
 /// [`strat9_abi::vmm::VmmWorldEntry`].
@@ -2132,10 +2122,12 @@ pub const SYS_VMM_STATS: usize = 585;
 /// `arg5` = pointer to a [`strat9_abi::vmm::VmmImageInfo`] filled with the
 /// relocated entry point and the loaded span.
 ///
-/// The image is parsed and fully validated before any guest page is mapped, so
-/// a malformed image leaves the world untouched. Nothing is executed: the
-/// policy sets the vCPU registers from the returned entry point and then calls
-/// `RUN`. Returns 0.
+/// The output pointer is validated before loading. Loading requires a world
+/// with no vCPUs. A malformed image is rejected before any guest page is mapped.
+/// If the engine reports an error after mapping has begun, the kernel destroys
+/// the world rather than leaving residual mappings. Nothing is executed: the
+/// policy sets the vCPU registers
+/// from the returned entry point and then calls `RUN`. Returns 0.
 pub const SYS_VMM_LOAD_IMAGE: usize = 586;
 
 /// Write the firmware description tables (ACPI) of a world into guest memory.
@@ -2181,7 +2173,7 @@ pub const SYS_VMM_VCPU_LIST: usize = 588;
 /// introspection pair `SYS_VMM_VCPU_LIST` / `SYS_VMM_VCPU_REGS`.
 pub const SYS_VMM_VCPU_REGS: usize = 589;
 
-// ── Block 590: s9vm guest boot hand-off ────────────────────────────────────
+// ── Block 590-593: s9vm guest boot hand-off ─────────────────────────────────
 
 /// Write the guest boot-parameter block (`s9vm/bootparams.rs`).
 ///
@@ -2200,12 +2192,14 @@ pub const SYS_VMM_BOOT_PARAMS: usize = 590;
 /// `arg1` = VMM capability handle (write capability required),
 /// `arg2` = guest-physical base address (4 KiB aligned),
 /// `arg3` = user pointer to the bytes,
-/// `arg4` = length in bytes (non-zero, at most 64 MiB).
+/// `arg4` = length in bytes (non-zero, at most 16 MiB).
 ///
 /// The range is mapped read/write and copied verbatim (the bytes are not
 /// parsed as ELF; use `SYS_VMM_LOAD_IMAGE` for the kernel image). At most four
-/// modules/ranges may be recorded per world. The range is published to the
-/// guest by `SYS_VMM_BOOT_PARAMS`. Returns 0.
+/// modules/ranges may be recorded per world. Loading requires a world with no
+/// vCPUs. The range is published to the guest by `SYS_VMM_BOOT_PARAMS`. If
+/// mapping/copying fails after work begins, the world is destroyed so no
+/// residual mapping survives. Returns 0.
 pub const SYS_VMM_LOAD_MODULE: usize = 591;
 
 /// Store the guest kernel command line.
@@ -2239,3 +2233,16 @@ pub const SYS_VMM_SET_CMDLINE: usize = 592;
 /// is preserved). Use the raw `/dev/vmm/<id>/disk` view to inspect or patch
 /// the image afterwards. Returns 0.
 pub const SYS_VMM_LOAD_DISK: usize = 593;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vmm_boot_handoff_numbers_are_stable() {
+        assert_eq!(SYS_VMM_BOOT_PARAMS, 590);
+        assert_eq!(SYS_VMM_LOAD_MODULE, 591);
+        assert_eq!(SYS_VMM_SET_CMDLINE, 592);
+        assert_eq!(SYS_VMM_LOAD_DISK, 593);
+    }
+}

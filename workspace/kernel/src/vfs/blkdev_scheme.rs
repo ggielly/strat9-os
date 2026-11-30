@@ -337,7 +337,7 @@ impl Scheme for BlkDevScheme {
             return Err(SyscallError::InvalidArgument);
         }
         let user_buf = UserSliceRead::new(user_buf_vaddr, len)?;
-        let kernel_buf = user_buf.read_to_vec();
+        let kernel_buf = user_buf.read_to_vec()?;
         let n = self.write(file_id, offset, &kernel_buf)?;
         Ok(AsyncSubmitResult::Completed(n as i32))
     }

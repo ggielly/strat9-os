@@ -301,7 +301,7 @@ pub fn sys_ipc_connect(path_ptr: u64, path_len: u64) -> Result<u64, SyscallError
         return Err(SyscallError::InvalidArgument);
     }
     let user = UserSliceRead::new(path_ptr, path_len as usize)?;
-    let bytes = user.read_to_vec();
+    let bytes = user.read_to_vec()?;
     let path = core::str::from_utf8(&bytes).map_err(SyscallError::from)?;
 
     silo::grant::check_current_task_path(path, false)?;
@@ -489,7 +489,7 @@ pub fn sys_ipc_bind_port(
         return Err(SyscallError::InvalidArgument);
     }
     let user = UserSliceRead::new(path_ptr, path_len as usize)?;
-    let bytes = user.read_to_vec();
+    let bytes = user.read_to_vec()?;
     let path = core::str::from_utf8(&bytes).map_err(SyscallError::from)?;
 
     silo::grant::check_current_task_path(path, true)?;
@@ -521,9 +521,8 @@ pub fn sys_ipc_bind_port(
     let mount_owner = crate::vfs::owner_of(path);
     // A live foreign owner keeps the path; the current task or a dead owner
     // may be replaced (hot restart of a crashed client).
-    let live_foreign = |o: &Option<Pid>| {
-        matches!(o, Some(o) if *o != owner && crate::process::tgid_is_alive(*o))
-    };
+    let live_foreign =
+        |o: &Option<Pid>| matches!(o, Some(o) if *o != owner && crate::process::tgid_is_alive(*o));
     let takeover = [ns_owner, mount_owner.flatten()]
         .iter()
         .flatten()
@@ -532,11 +531,7 @@ pub fn sys_ipc_bind_port(
     // paths keep the "no duplicate mount" rule so a random silo cannot
     // hijack an arbitrary service.
     let special = path == "/net" || path.starts_with("/srv/strate-");
-    if !special
-        && [ns_owner, mount_owner.flatten()]
-            .iter()
-            .any(live_foreign)
-    {
+    if !special && [ns_owner, mount_owner.flatten()].iter().any(live_foreign) {
         return Err(SyscallError::AlreadyExists);
     }
     if special || takeover {
@@ -647,7 +642,7 @@ pub fn sys_ipc_unbind_port(path_ptr: u64, path_len: u64) -> Result<u64, SyscallE
         return Err(SyscallError::InvalidArgument);
     }
     let user = UserSliceRead::new(path_ptr, path_len as usize)?;
-    let bytes = user.read_to_vec();
+    let bytes = user.read_to_vec()?;
     let path = core::str::from_utf8(&bytes).map_err(SyscallError::from)?;
 
     let admin = silo::require_silo_admin().is_ok();

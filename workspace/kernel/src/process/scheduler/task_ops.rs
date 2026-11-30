@@ -1532,19 +1532,20 @@ pub fn flush_deferred_silo_cleanups() {
         crate::vfs::unmount_owned_by(tgid);
     }
 
-    let mut guard = match PENDING_SILO_CLEANUPS.try_lock() {
-        Some(g) => g,
-        None => return, // Lock held by preempted task or other CPU, skip safely
-    };
-    if guard.is_empty() {
-        return;
+    if let Some(mut guard) = PENDING_SILO_CLEANUPS.try_lock() {
+        if !guard.is_empty() {
+            let mut drained = FixedQueue::<TaskId, PENDING_SILO_CLEANUPS_CAPACITY>::new();
+            core::mem::swap(&mut *guard, &mut drained);
+            drop(guard);
+            while let Some(task_id) = drained.pop_front() {
+                crate::silo::on_task_terminated(task_id);
+            }
+        }
     }
-    let mut drained = FixedQueue::<TaskId, PENDING_SILO_CLEANUPS_CAPACITY>::new();
-    core::mem::swap(&mut *guard, &mut drained);
-    drop(guard);
-    while let Some(task_id) = drained.pop_front() {
-        crate::silo::on_task_terminated(task_id);
-    }
+
+    // VMM destruction may sleep. The scheduler lock and both cleanup queues
+    // have been released above, so deferred world/vCPU teardown is safe here.
+    crate::syscall::vmm::drain_pending_destruction();
 }
 
 pub(crate) fn cleanup_task_resources(task: &Arc<Task>) {

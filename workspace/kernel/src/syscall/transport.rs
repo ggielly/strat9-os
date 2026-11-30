@@ -135,7 +135,7 @@ pub fn sys_transport_send(handle: u64, buf_ptr: u64, buf_len: u64) -> Result<u64
 
     let len = buf_len as usize;
     let user_buf = UserSliceRead::new(buf_ptr, len)?;
-    let data = user_buf.read_to_vec();
+    let data = user_buf.read_to_vec()?;
 
     let tid = TransportId::from_u64(cap.resource as u64);
     let endpoint = TRANSPORT_MANAGER

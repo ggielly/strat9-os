@@ -796,6 +796,14 @@ script = ['''
 bash tools/scripts/create-iso-uefi.sh
 ''']
 
+[tasks.test-s9vm-kvm]
+description = "Blocking s9vm QEMU gate: require KVM/VT-x and verify every early, deferred and userspace PASS marker"
+dependencies = ["s9vm-iso"]
+script_runner = "@shell"
+script = ['''
+bash tools/scripts/qemu-s9vm-kvm.sh --iso build/s9vm-test-uefi.iso --timeout 180
+''']
+
 [tasks.s9vm-graphical-image]
 description = "Build the s9vm UEFI image with the graphical console (console.mode=full)"
 dependencies = ["uefi-image-release"]
@@ -1537,3 +1545,21 @@ ${QEMU} \
     -no-reboot
 ''',
 ]
+
+# =============================================================================
+# Crate publication (crates.io)
+# =============================================================================
+
+[tasks.publish-check]
+description = "Dry-run packaging check for every publishable crate (no upload)"
+script_runner = "@shell"
+script = ['''
+bash scripts/publish-check.sh
+''']
+
+[tasks.publish-crates]
+description = "Publish the publishable crates to crates.io (requires CRATES_IO_CONFIRM=publish)"
+script_runner = "@shell"
+script = ['''
+bash scripts/publish-crates.sh --publish
+''']

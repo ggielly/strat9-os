@@ -958,7 +958,7 @@ fn read_user_path(path_ptr: u64, path_len: u64) -> Result<alloc::string::String,
         path_len as usize
     };
     let user = UserSliceRead::new(path_ptr, len)?;
-    let bytes = user.read_to_vec();
+    let bytes = user.read_to_vec()?;
     // Trim at first NUL byte if present.
     let trimmed = bytes.split(|&b| b == 0).next().unwrap_or(&bytes);
     if trimmed.is_empty() {
@@ -1223,9 +1223,14 @@ pub fn sys_utimensat(
         let a = UserSliceRead::new(times_ptr, sz)?
             .read_val::<scheme::TimeSpec>()
             .map_err(|_| SyscallError::Fault)?;
-        let m = UserSliceRead::new(times_ptr.checked_add(sz as u64).ok_or(SyscallError::Fault)?, sz)?
-            .read_val::<scheme::TimeSpec>()
-            .map_err(|_| SyscallError::Fault)?;
+        let m = UserSliceRead::new(
+            times_ptr
+                .checked_add(sz as u64)
+                .ok_or(SyscallError::Fault)?,
+            sz,
+        )?
+        .read_val::<scheme::TimeSpec>()
+        .map_err(|_| SyscallError::Fault)?;
         for t in [&a, &m] {
             let special = t.tv_nsec == UTIME_NOW as i64 || t.tv_nsec == UTIME_OMIT as i64;
             if !special && !(0..1_000_000_000).contains(&t.tv_nsec) {

@@ -92,6 +92,49 @@ pub const IA32_KERNEL_GS_BASE: u32 = 0xC000_0102;
 /// `TSC_AUX`.
 pub const IA32_TSC_AUX: u32 = 0xC000_0103;
 
+/// MSRs loaded into the guest and saved/restored around every VT-x entry.
+///
+/// The order is shared by the entry-load, exit-store and exit-load lists.
+pub const SWITCHED_MSRS: [u32; 6] = [
+    IA32_STAR,
+    IA32_LSTAR,
+    IA32_CSTAR,
+    IA32_SFMASK,
+    IA32_KERNEL_GS_BASE,
+    IA32_TSC_AUX,
+];
+
+/// Number of entries in each VMCS MSR-switching list.
+pub const SWITCHED_MSR_COUNT: usize = SWITCHED_MSRS.len();
+
+/// One 16-byte VMCS MSR-list entry (`MSR u32`, reserved `u32`, value `u64`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MsrSwitchEntry {
+    pub msr: u32,
+    pub reserved: u32,
+    pub value: u64,
+}
+
+impl MsrSwitchEntry {
+    pub const fn new(msr: u32, value: u64) -> Self {
+        Self {
+            msr,
+            reserved: 0,
+            value,
+        }
+    }
+}
+
+/// Byte offset of the guest entry-load list in the per-vCPU MSR area.
+pub const ENTRY_MSR_LOAD_OFFSET: usize = 0;
+/// Byte offset of the guest exit-store list.
+pub const EXIT_MSR_STORE_OFFSET: usize = SWITCHED_MSR_COUNT * 16;
+/// Byte offset of the host exit-load list.
+pub const EXIT_MSR_LOAD_OFFSET: usize = 2 * SWITCHED_MSR_COUNT * 16;
+/// Total size of the three lists.
+pub const MSR_SWITCH_BYTES: usize = 3 * SWITCHED_MSR_COUNT * 16;
+
 /// `EFER.SCE`.
 pub const EFER_SCE: u64 = 1 << 0;
 /// `EFER.LME`.
@@ -268,6 +311,30 @@ impl MsrModel {
             cstar: self.cstar,
             sfmask: self.sfmask,
         }
+    }
+
+    /// Values loaded into the guest by the VT-x MSR entry-load list.
+    pub const fn switched_msr_values(&self) -> [u64; SWITCHED_MSR_COUNT] {
+        [
+            self.star,
+            self.lstar,
+            self.cstar,
+            self.sfmask,
+            self.kernel_gs_base,
+            self.tsc_aux,
+        ]
+    }
+
+    /// Replaces the switched shadows with values saved by the processor on exit.
+    ///
+    /// These values have already passed the architectural MSR checks in hardware.
+    pub fn set_switched_msrs(&mut self, values: [u64; SWITCHED_MSR_COUNT]) {
+        self.star = values[0];
+        self.lstar = values[1];
+        self.cstar = values[2];
+        self.sfmask = values[3];
+        self.kernel_gs_base = values[4];
+        self.tsc_aux = values[5];
     }
 
     /// Current `FS_BASE` shadow.

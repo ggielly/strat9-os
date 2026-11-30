@@ -42,10 +42,10 @@ use guest::{
 use svm_caps::EFER_SVME;
 use svm_state::{
     ar_to_attrib, attrib_to_ar, configure_base_controls, load_guest_state, msrpm_allow, msrpm_bits,
-    set_interrupt_window, store_guest_state, v_intr, validate_xcr0, BASE_INTERCEPT3, DEFAULT_PAT,
-    MSRPM_BYTES,
+    run_bound_satisfied, set_interrupt_window, store_guest_state, v_intr, validate_xcr0,
+    validate_xsetbv, BASE_INTERCEPT3, DEFAULT_PAT, MSRPM_BYTES,
 };
-use svm_vmcb::{ctl, intercept3, intercept4, save, Vmcb};
+use svm_vmcb::{ctl, intercept3, intercept4, intercept_cr, save, Vmcb};
 
 #[test]
 fn access_rights_round_trip_through_attrib() {
@@ -65,7 +65,11 @@ fn long_mode_code_has_l_bit_at_the_vmcb_position() {
     // VMCS L bit is 13, VMCB L bit is 9.
     let attrib = ar_to_attrib(long_code_access_rights(0));
     assert_ne!(attrib & (1 << 9), 0);
-    assert_eq!(attrib & (1 << 10), 0, "D/B must be clear for a 64-bit code segment");
+    assert_eq!(
+        attrib & (1 << 10),
+        0,
+        "D/B must be clear for a 64-bit code segment"
+    );
     assert_eq!(attrib & 0xFF, 0x9B);
 }
 
@@ -113,9 +117,21 @@ fn load_forces_svme_and_drops_vmxe() {
     let mut g = sample_guest();
     g.cr4 |= CR4_VMXE | CR4_PAE;
     load_guest_state(&mut vmcb, &g);
-    assert_ne!(vmcb.read64(save::EFER) & EFER_SVME, 0, "vmrun requires EFER.SVME");
-    assert_eq!(vmcb.read64(save::CR4) & CR4_VMXE, 0, "CR4 bit 13 is reserved on AMD");
-    assert_ne!(vmcb.read64(save::CR4) & CR4_PAE, 0, "other CR4 bits are kept");
+    assert_ne!(
+        vmcb.read64(save::EFER) & EFER_SVME,
+        0,
+        "vmrun requires EFER.SVME"
+    );
+    assert_eq!(
+        vmcb.read64(save::CR4) & CR4_VMXE,
+        0,
+        "CR4 bit 13 is reserved on AMD"
+    );
+    assert_ne!(
+        vmcb.read64(save::CR4) & CR4_PAE,
+        0,
+        "other CR4 bits are kept"
+    );
 }
 
 #[test]
@@ -145,7 +161,10 @@ fn guest_state_round_trips_and_hides_svme() {
     load_guest_state(&mut vmcb, &g);
     let mut back = GuestState::real_mode(0, 0);
     store_guest_state(&vmcb, &mut back);
-    assert_eq!(back.efer, g.efer, "SVME must not leak into the guest-visible EFER");
+    assert_eq!(
+        back.efer, g.efer,
+        "SVME must not leak into the guest-visible EFER"
+    );
     assert_eq!(back.rip, g.rip);
     assert_eq!(back.rsp, g.rsp);
     assert_eq!(back.rax, g.rax);
@@ -154,8 +173,14 @@ fn guest_state_round_trips_and_hides_svme() {
     assert_eq!(back.cr3, g.cr3);
     assert_eq!(back.cs, g.cs);
     assert_eq!(back.ss, g.ss);
-    assert_eq!((back.gdtr_base, back.gdtr_limit), (g.gdtr_base, g.gdtr_limit));
-    assert_eq!((back.idtr_base, back.idtr_limit), (g.idtr_base, g.idtr_limit));
+    assert_eq!(
+        (back.gdtr_base, back.gdtr_limit),
+        (g.gdtr_base, g.gdtr_limit)
+    );
+    assert_eq!(
+        (back.idtr_base, back.idtr_limit),
+        (g.idtr_base, g.idtr_limit)
+    );
     assert_eq!(back.sysenter_cs, g.sysenter_cs);
     assert!(back.tr.is_unusable() && back.ldtr.is_unusable());
 }
@@ -195,6 +220,16 @@ fn base_controls_are_safe_by_default() {
     assert_eq!(vmcb.read64(ctl::IOPM_BASE_PA), 0x20_0000);
     // Without this the guest's `cli` would mask the host timer interrupt.
     assert_ne!(vmcb.read32(ctl::V_INTR) & v_intr::MASKING, 0);
+    let cr = vmcb.read32(ctl::INTERCEPT_CR);
+    assert_eq!(cr & intercept_cr::CR8_READ, intercept_cr::CR8_READ);
+    assert_eq!(cr & intercept_cr::CR8_WRITE, intercept_cr::CR8_WRITE);
+}
+
+#[test]
+fn amd_run_bound_fails_closed_without_the_intr_path() {
+    assert!(run_bound_satisfied(intercept3::INTR, v_intr::MASKING));
+    assert!(!run_bound_satisfied(0, v_intr::MASKING));
+    assert!(!run_bound_satisfied(intercept3::INTR, 0));
 }
 
 #[test]
@@ -207,8 +242,16 @@ fn interrupt_window_arms_and_disarms() {
     set_interrupt_window(&mut vmcb, false);
     assert_eq!(vmcb.read32(ctl::V_INTR) & v_intr::IRQ, 0);
     assert_eq!(vmcb.read32(ctl::INTERCEPT3) & intercept3::VINTR, 0);
-    assert_ne!(vmcb.read32(ctl::V_INTR) & v_intr::MASKING, 0, "masking survives");
-    assert_ne!(vmcb.read32(ctl::INTERCEPT3) & intercept3::INTR, 0, "other intercepts survive");
+    assert_ne!(
+        vmcb.read32(ctl::V_INTR) & v_intr::MASKING,
+        0,
+        "masking survives"
+    );
+    assert_ne!(
+        vmcb.read32(ctl::INTERCEPT3) & intercept3::INTR,
+        0,
+        "other intercepts survive"
+    );
 }
 
 #[test]
@@ -234,7 +277,11 @@ fn msrpm_allow_clears_only_the_requested_bits() {
     assert_eq!(map[byte] & (1 << bit), 0, "read allowed");
     assert_ne!(map[byte] & (1 << (bit + 1)), 0, "write still intercepted");
     assert!(!msrpm_allow(&mut map, 0x4000_0000, true, true));
-    assert_eq!(map.iter().filter(|b| **b != 0xFF).count(), 1, "only one byte touched");
+    assert_eq!(
+        map.iter().filter(|b| **b != 0xFF).count(),
+        1,
+        "only one byte touched"
+    );
 }
 
 #[test]
@@ -247,9 +294,31 @@ fn xcr0_validation() {
     assert!(!validate_xcr0(0, supported), "x87 must be set");
     assert!(!validate_xcr0(0b10, supported), "x87 must be set");
     assert!(!validate_xcr0(0b101, supported), "AVX requires SSE");
-    assert!(!validate_xcr0(0b1000_0111, supported), "AVX-512 state is all-or-nothing");
-    assert!(!validate_xcr0(0b1110_0011, supported), "AVX-512 requires AVX");
+    assert!(
+        !validate_xcr0(0b1000_0111, supported),
+        "AVX-512 state is all-or-nothing"
+    );
+    assert!(
+        !validate_xcr0(0b1110_0011, supported),
+        "AVX-512 requires AVX"
+    );
     assert!(!validate_xcr0(0b1_0000_0111, supported), "unsupported bit");
+    assert!(!validate_xcr0(u64::MAX, supported), "reserved high bits");
+    assert!(validate_xcr0(0b111, 0b111), "all supported components");
+    assert!(!validate_xcr0(0b111, 0b11), "host mask is authoritative");
+}
+
+#[test]
+fn xsetbv_operand_and_privilege_validation() {
+    let supported = 0b111;
+    assert!(validate_xsetbv(0, 0b111, 0, supported));
+    assert!(!validate_xsetbv(1, 0b111, 0, supported), "only XCR0");
+    assert!(
+        !validate_xsetbv(1 << 32, 0b111, 0, supported),
+        "upper ECX bits are not ignored"
+    );
+    assert!(!validate_xsetbv(0, 0b111, 3, supported), "CPL 0 only");
+    assert!(!validate_xsetbv(0, 0, 0, supported), "x87 must remain set");
 }
 
 // ---------------------------------------------------------------------------
@@ -272,7 +341,10 @@ fn write_intercepted(map: &[u8], msr: u32) -> bool {
 fn msr_policy_intercepts_every_write() {
     let mut map = vec![0u8; MSRPM_BYTES];
     build_msr_policy(&mut map, &[0x1B]);
-    for msr in (0..=0x1FFFu32).chain(0xC000_0000..=0xC000_1FFF).chain(0xC001_0000..=0xC001_1FFF) {
+    for msr in (0..=0x1FFFu32)
+        .chain(0xC000_0000..=0xC000_1FFF)
+        .chain(0xC001_0000..=0xC001_1FFF)
+    {
         assert!(write_intercepted(&map, msr), "wrmsr {msr:#x} must exit");
     }
 }
@@ -282,13 +354,28 @@ fn msr_policy_reads_are_native_except_modelled_ones() {
     let mut map = vec![0u8; MSRPM_BYTES];
     build_msr_policy(&mut map, &[0x1B, 0xC000_0081]);
     assert!(!read_intercepted(&map, 0x10), "TSC read stays native");
-    assert!(!read_intercepted(&map, 0xC000_0100), "FS.base read stays native");
+    assert!(
+        !read_intercepted(&map, 0xC000_0100),
+        "FS.base read stays native"
+    );
     assert!(read_intercepted(&map, 0x1B), "modelled MSR");
-    assert!(read_intercepted(&map, 0xC000_0081), "modelled MSR, high range");
-    assert!(read_intercepted(&map, MSR_EFER), "EFER carries the forced SVME bit");
+    assert!(
+        read_intercepted(&map, 0xC000_0081),
+        "modelled MSR, high range"
+    );
+    assert!(
+        read_intercepted(&map, MSR_EFER),
+        "EFER carries the forced SVME bit"
+    );
     assert!(read_intercepted(&map, MSR_TSC_DEADLINE));
-    assert!(read_intercepted(&map, 0x800) && read_intercepted(&map, 0x8FF), "x2APIC window");
-    assert!(!read_intercepted(&map, 0x900), "just outside the x2APIC window");
+    assert!(
+        read_intercepted(&map, 0x800) && read_intercepted(&map, 0x8FF),
+        "x2APIC window"
+    );
+    assert!(
+        !read_intercepted(&map, 0x900),
+        "just outside the x2APIC window"
+    );
 }
 
 #[test]

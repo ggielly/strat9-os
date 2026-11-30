@@ -574,3 +574,16 @@ fn fadt_advertises_the_rtc_century_register() {
     // FADT: CENTURY byte at offset 0x6C.
     assert_eq!(bytes[image.fadt_offset + 0x6C], 0x32);
 }
+
+#[test]
+fn layout_exposes_the_exact_checked_acpi_guest_range() {
+    let ids = [0u8];
+    let builder = AcpiBuilder::new(BASE, &ids);
+    let layout = builder.layout().unwrap();
+    assert_eq!(
+        layout.guest_range(BASE),
+        Some((BASE, BASE + layout.total_len as u64))
+    );
+    assert!(layout.total_len < acpi::MAX_IMAGE_LEN);
+    assert_eq!(layout.guest_range(u64::MAX), None);
+}

@@ -27,9 +27,11 @@
 //! from the VMCB state-save area, and builds the default controls of an AMD
 //! vCPU. Pure: no hardware access, testable on the host.
 
-use super::guest::{GuestState, Segment, AR_UNUSABLE, CR4_VMXE};
-use super::svm_caps::EFER_SVME;
-use super::svm_vmcb::{ctl, intercept3, intercept4, save, Vmcb, MANDATORY_INTERCEPT4};
+use super::{
+    guest::{GuestState, Segment, AR_UNUSABLE, CR4_VMXE},
+    svm_caps::EFER_SVME,
+    svm_vmcb::{ctl, intercept3, intercept4, intercept_cr, save, Vmcb, MANDATORY_INTERCEPT4},
+};
 
 /// `IA32_PAT` power-on value, used when the guest state carries none.
 pub const DEFAULT_PAT: u64 = 0x0007_0406_0007_0406;
@@ -115,7 +117,11 @@ pub fn load_guest_state(vmcb: &mut Vmcb, guest: &GuestState) {
     vmcb.write64(save::RAX, guest.rax);
     vmcb.write64(
         save::G_PAT,
-        if guest.pat != 0 { guest.pat } else { DEFAULT_PAT },
+        if guest.pat != 0 {
+            guest.pat
+        } else {
+            DEFAULT_PAT
+        },
     );
     vmcb.write64(save::SYSENTER_CS, u64::from(guest.sysenter_cs));
     vmcb.write64(save::SYSENTER_ESP, guest.sysenter_esp);
@@ -196,6 +202,11 @@ pub fn configure_base_controls(vmcb: &mut Vmcb, msrpm_pa: u64, iopm_pa: u64) {
     // timer interrupt and hang the CPU.
     let v_intr = vmcb.read32(ctl::V_INTR);
     vmcb.write32(ctl::V_INTR, v_intr | v_intr::MASKING);
+    let cr = vmcb.read32(ctl::INTERCEPT_CR);
+    vmcb.write32(
+        ctl::INTERCEPT_CR,
+        cr | intercept_cr::CR8_READ | intercept_cr::CR8_WRITE,
+    );
     let v3 = vmcb.read32(ctl::INTERCEPT3);
     vmcb.write32(ctl::INTERCEPT3, v3 | BASE_INTERCEPT3);
     let v4 = vmcb.read32(ctl::INTERCEPT4);
@@ -267,6 +278,14 @@ pub mod v_intr {
     pub const MASKING: u32 = 1 << 24;
 }
 
+/// True when physical interrupts have a guaranteed VM-exit path. The world
+/// switch clears GIF around `vmrun` and executes `stgi` after restoring the
+/// host, so a pending `INTR` is delivered to the host even though RUN starts
+/// with RFLAGS.IF clear.
+pub const fn run_bound_satisfied(intercept_misc: u32, v_intr_control: u32) -> bool {
+    intercept_misc & intercept3::INTR != 0 && v_intr_control & v_intr::MASKING != 0
+}
+
 /// Arms or disarms the interrupt-window exit.
 ///
 /// Armed: a dummy virtual interrupt is made pending together with the `VINTR`
@@ -309,6 +328,11 @@ pub const fn validate_xcr0(value: u64, supported: u64) -> bool {
         return false;
     }
     true
+}
+
+/// Validates the operands and privilege level of a guest `XSETBV`.
+pub const fn validate_xsetbv(index: u64, value: u64, cpl: u8, supported: u64) -> bool {
+    cpl == 0 && index == 0 && validate_xcr0(value, supported)
 }
 
 /// First MSR of the x2APIC window (always intercepted: the APIC is emulated).
