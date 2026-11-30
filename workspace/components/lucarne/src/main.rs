@@ -49,7 +49,8 @@ use strat9_syscall::{call, data::TimeSpec};
 use terminal_core::TerminalCore;
 use vasistas_client::{Buffer, Client, Event};
 use vasistas_protocol::{
-    Rect, INPUT_EVENT_POINTER_BUTTON, INPUT_EVENT_POINTER_MOTION, INPUT_FLAG_ABSOLUTE,
+    Rect, INPUT_EVENT_KEY, INPUT_EVENT_POINTER_BUTTON, INPUT_EVENT_POINTER_MOTION,
+    INPUT_FLAG_ABSOLUTE,
 };
 
 mod desktop;
@@ -441,10 +442,21 @@ pub extern "C" fn _start() -> ! {
                             INPUT_EVENT_POINTER_BUTTON => {
                                 if record.code == 0 {
                                     if record.value != 0 {
-                                        dmg.merge(desktop.pointer_press(pointer.0, pointer.1));
+                                        dmg.merge(desktop.pointer_press(
+                                            pointer.0,
+                                            pointer.1,
+                                            record.timestamp_ns,
+                                        ));
                                     } else {
                                         dmg.merge(desktop.pointer_release());
                                     }
+                                }
+                            }
+                            INPUT_EVENT_KEY => {
+                                // Escape (PS/2 set-1 scancode 0x01) closes the
+                                // start menu, if one is open.
+                                if record.code == 0x01 && record.value != 0 {
+                                    dmg.merge(desktop.close_start_menu());
                                 }
                             }
                             _ => {}

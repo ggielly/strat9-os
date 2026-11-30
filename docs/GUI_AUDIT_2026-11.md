@@ -1889,3 +1889,114 @@ antérieur à ce travail. Les convertir en LF les marquerait « modifiés » dan
 toucherait des fichiers hors périmètre (Serenity/CDE) ; je ne l'ai pas fait. Les fichiers livrés par
 ce jalon (`win95.rs`, `win95_assets.rs`, `lib.rs`, `desktop.rs`) sont en LF et passent
 `cargo fmt --check` sans diff de contenu.
+
+## 9.44 Win95 enrichi — couleurs 24 bits, ombres, police DejaVu, menu Démarrer, icônes cliquables (2026-11-30)
+
+**Statut.** Livré. Les règles « anti-GNOME / sans dégradé / sans ombre » de §9.43 sont
+explicitement relâchées : le thème garde son identité Win95 mais devient « modern-rich » en
+vraies couleurs 24 bits (16 M). Serenity et Cde restent inchangés (rendu et tests). Le crate
+`lucarne-theme` reste `no_std`, sans dépendance, sans allocation, arithmétique `i64` avant les
+casts, clipping complet, aucun panic sur rect dégénéré.
+
+### Couleurs et effets (précalcul nul, math par pixel)
+
+| effet | réalisation |
+| --- | --- |
+| fond de bureau | dégradé vertical `0x008080` (teal) → `0x0A2E52` (bleu profond), remplace le damier |
+| barre de titre | dégradé horizontal inchangé + liseré `0x39A0E0` en bas (highlight interne) |
+| barre des tâches | dégradé vertical `0xE6E6E6` → `0xB4B4B4` + liseré clair 1 px |
+| boutons (titre, widgets, Démarrer) | dégradé vertical `0xECECEC` → `0xC0C0C0`, éclairci au survol (`0xFFFFFF` → `0xD8E6F0`) |
+| ombres portées | fenêtres, menu Démarrer, info-bulles : empilement de bandes alpha 1 px (6 px de rayon, décalage 3/4 px), décroissance 64→10, **blend via `Target::get`** |
+| reflets internes | liseré de titre, dégradés de face |
+
+L'ombre est peinte **avant** le cadre (le cadre recouvre l'intérieur) ; elle est décroissante
+(testée monotone). `paint_drop_shadow` lit le pixel existant via `Target::get` et fusionne en
+source-over (`serenity::put_rgba`) — aucun écrasement.
+
+### Police open-source (DejaVu Sans, licence Bitstream Vera / DejaVu)
+
+La police 8x16 partagée est remplacée, **pour le seul thème Win95**, par **DejaVu Sans** 13 px
+(régulier + gras pour les titres), anti-aliasée, proportionnelle. `tools/gen_win95_font.py`
+(Pillow + FreeType) rastérise ASCII 32..126 en deux atlas **8-bit alpha** (régulier + gras),
+avec `advance` proportionnel, `lsb` signé, `top`, `w`, `h` et ligne de base (`ascent` 13,
+`descent` 4). Les atlas sont des `.bin` `include_bytes!` ; les métriques sont des tables `const`
+(`FONT_GLYPHS` / `FONT_BOLD_GLYPHS`) dans `win95_assets.rs`.
+
+Fichiers vendus dans `assets/win95/fonts/` : `dejavu_sans_13.bin` + `dejavu_sans_13_bold.bin`
+(37 905 B chacun), `DejaVuSans.ttf` (757 076 B, sha256
+`7da195a74c55bef988d0d48f9508bd5d849425c1770dba5d7bfc6ce9ed848954`), `DejaVuSans-Bold.ttf`
+(705 684 B, sha256 `e6476c1b80502924294eed40894c5b18e06c181444ca953e5334262df9c27724`),
+`LICENSE.txt` (texte intégral Bitstream Vera + Arev) et `README.md`. URL canonique (DejaVu 2.37) :
+`https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/dejavu-fonts-ttf-2.37.tar.bz2`.
+
+Le rendu `draw_text_aa` / `draw_text_aa_bold` / `text_width` fusionne la couverture du glyphe
+sur le pixel existant (anti-aliasing réel, pixels à alpha partiel — testé). Utilisé pour :
+titres (gras, CAPITALES conservées), barre de menu, barre des tâches (entrées + horloge + Démarrer),
+menu Démarrer, étiquettes d'icônes, overlay. `text.rs` est **inchangé** (Serenity/Cde et les
+widgets internes — progressbar, champ texte — continuent de l'utiliser).
+
+**Impact taille/mémoire.** Les deux atlas compilés dans l'image font **75 810 B** (~74 Ko) ;
+les tables de métriques ~950 B. Les `.ttf` vendus ne sont **pas** compilés (sources seulement).
+Face au quota de surface de **15,36 Mo**, l'atlas représente **~0,48 %** — négligeable.
+
+### Menu Démarrer (ne fait plus rien → vrai popup)
+
+`START_MENU_ENTRIES` (7 lignes) : Terminal, Demo, Widgets (actifs → `WinKind`) ; File Manager,
+Settings, Help (grisés : aucun `WinKind` correspondant) ; séparateur ; « Shut Down... » (grisé).
+Bandeau latéral vertical en dégradé `0x1084D0` → `0x000080` avec libellé « Win95 » empilé. Rows
+24 px, icônes 16×16, survol en dégradé `0x1E90FF` → `0x000080`, sélection/texte blanc. Helpers
+**purs testés** : `start_menu_rect`, `start_menu_item_rect`, `start_menu_item_at`, `start_menu_height`.
+
+Comportement (`desktop.rs`) : clic Démarrer → ouvre/ferme ; clic sur une entrée active → lance la
+fenêtre (`self.open`, même chemin que le Terminal) et ferme ; clic ailleurs ou re-clic Démarrer →
+ferme ; **Échap** ferme (event `INPUT_EVENT_KEY`, scancode set-1 `0x01`). Le survol est suivi
+dans `pointer_motion` et endommage le menu.
+
+### Icônes du bureau (ne sont plus cliquables → le sont)
+
+Colonne en haut à gauche, 32×32 + libellé. Clic simple → sélection (libellé sur fond `0x000080`
+texte blanc, icône teintée `0x3080FF`) ; **double clic** (seuil 500 ms sur `record.timestamp_ns`,
+`DOUBLE_CLICK_NS`) → lance la fenêtre correspondante ; clic sur le bureau vide → désélection.
+Hit-test pur testé : `desktop_icon_rect` / `desktop_icon_at`. Correspondances : Terminal→Terminal,
+Files→Demo("Files"), Trash→Demo("Trash"), Settings/Help/Generic→Demo(…).
+
+### Damage
+
+`damage_rect` est agrandi de `shadow_margin()` (Win95 : `SHADOW_MARGIN` = 6+4 = 10 px ; 6 sinon) ;
+le menu Démarrer utilise `start_menu_damage_rect` (menu + ombre). Plus de traînée au glisser.
+
+### Preuves (hôte, aucun run QEMU)
+
+```text
+cargo test -p lucarne-theme
+→ 48 passed, 0 failed (43 avant + 5 nouveaux : dégradé vertical monotone,
+  ombre hors fenêtre / intérieur intact / décroissante, text_width>0 + pixels
+  à alpha partiel (anti-aliasing), layout/hit-test du menu Démarrer,
+  hit-test + sélection des icônes du bureau)
+cargo clean -p lucarne && cargo check -p lucarne          → exit 0, 0 warning
+cargo check -p vasistas -p vasistas-client -p strate-console → exit 0, 0 warning
+git status --porcelain                                    → voir liste ci-dessous
+```
+
+### Fichiers créés / modifiés
+
+- **Créés** : `tools/gen_win95_font.py`, `assets/win95/fonts/` (2 `.bin`, 2 `.ttf`,
+  `LICENSE.txt`, `README.md`).
+- **Modifiés** : `win95_assets.rs` (atlas + tables `FontGlyph`), `win95.rs` (dégradés,
+  ombre, texte AA, menu Démarrer, icônes + sélection, tests), `desktop.rs` (état menu/icônes,
+  clics, hover, damage, ombre de fenêtre), `main.rs` (timestamp du clic + Échap),
+  `assets/win95/README.md`, `docs/GUI_AUDIT_2026-11.md` (cette section).
+
+### Écarts assumés (honnêtes)
+
+- **`cargo fmt --check`** : même artefact de poste CRLF que §9.43 sur les six fichiers
+  préexistants (`main.rs`, `renderer.rs`, `cde.rs`, `cde_assets.rs`, `serenity.rs`, `text.rs`) ;
+  non convertis (hors périmètre Serenity/CDE). Les fichiers livrés par ce jalon sont en LF.
+- **Info-bulle** : `paint_tooltip` ne reçoit que son propre rect, donc son ombre est clippée au
+  target entier (par-dessus la fenêtre qui la contient), pas à un clip serré — visuel uniquement.
+- **Entrées grisées** du menu (File Manager / Settings / Help / Shut Down…) : le clic est avalé
+  (aucune action), faute de `WinKind` correspondant.
+- **Échap** dépend du scancode set-1 `0x01` (clavier PS/2 normalisé par `strate-input`) ;
+  documenté, pas de table de keycodes abstraite dans `lucarne`.
+- Le damier d'origine est remplacé par le dégradé vertical (l'argument « wallpaper » reste
+  ignoré, comme avant).
