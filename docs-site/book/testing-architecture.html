@@ -295,13 +295,18 @@ forcés pour la cible noyau (<code>workspace/kernel/.cargo/config.toml</code>) ;
 explicites, piloté par les commandes <code>trace ...</code> (pas de piles matérielles).</li>
 </ul>
 <h4 id="Échantillonneur-de-piles"><a class="header" href="#Échantillonneur-de-piles">Échantillonneur de piles</a></h4>
-<p>Construire avec <code>cargo make kernel-profile</code>, démarrer la VM, puis dans le shell
-kernel :</p>
+<p>Construire l’ISO série profilable puis la démarrer avec une fenêtre QEMU
+(clavier) et un log série fichier :</p>
+<pre><code class="language-sh">cargo make profile-iso
+cargo make run-profile-iso
+</code></pre>
+<p>Puis dans la fenêtre QEMU :</p>
 <pre><code class="language-sh">profile start 10
 profile stop
 profile stats
 profile dump 512
 </code></pre>
+<p>La sortie shell est capturée dans <code>build/profile-serial.log</code>.</p>
 <p>L'intervalle est exprimé en ticks du timer : <code>profile start 10</code> échantillonne
 toutes les 10 interruptions, soit ~100 Hz lorsque le timer tourne à 100 Hz. Les
 prélèvements concurrents (anneaux par CPU tenus en <code>try_lock</code> en contexte
@@ -312,7 +317,7 @@ max par échantillon × 2048 échantillons × 32 anneaux).</p>
 <code>profile dump</code> émet déjà des lignes <strong>folded</strong> (<code>root;cpu=N;pid=N;tid=N;0x...;... count</code>), ce qui correspond directement à l'entrée attendue par
 <code>profile_html.py</code> ; aucun pré-traitement n'est nécessaire :</p>
 <pre><code class="language-sh">python3 -B tools/scripts/profile_html.py html \
-  --input profile.log --output build/profile.html \
+  --input build/profile-serial.log --output build/profile.html \
   --symbols kernel.syms --title 'Boot profile'
 </code></pre>
 <p>Les piles <strong>utilisateur</strong> sont volontairement réduites à la feuille (RBP non
