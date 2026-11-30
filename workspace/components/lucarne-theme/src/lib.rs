@@ -37,6 +37,8 @@ pub mod cde;
 pub mod cde_assets;
 pub mod serenity;
 mod text;
+pub mod win95;
+pub mod win95_assets;
 
 /// One window entry shown in a theme's bottom panel.
 #[derive(Clone, Copy)]
@@ -395,6 +397,121 @@ impl Theme for Cde {
         selected: usize,
     ) {
         cde::paint_overlay(t, rect, items, selected);
+    }
+}
+
+/// The `Win95` look: a sober Windows-95 desktop with a discreet CDE/Motif
+/// touch. Default production theme of Lucarne.
+#[derive(Clone, Copy, Default)]
+pub struct Win95;
+
+impl Theme for Win95 {
+    fn metrics(&self) -> serenity::Metrics {
+        win95::WIN95_METRICS
+    }
+
+    fn palette(&self) -> &'static serenity::Palette {
+        &win95::WIN95_PALETTE
+    }
+
+    fn paint_desktop<T: serenity::Target>(
+        &self,
+        t: &mut T,
+        rect: serenity::Rect,
+        _wallpaper: Option<(serenity::Image, serenity::WallpaperMode)>,
+    ) {
+        // The two-teal checker is part of the Win95 look, not a user wallpaper;
+        // the argument is deliberately ignored (like CDE's CobbleRound).
+        win95::paint_desktop(t, rect);
+    }
+
+    fn paint_window_frame<T: serenity::Target>(
+        &self,
+        t: &mut T,
+        frame: serenity::Rect,
+        title: &str,
+        active: bool,
+    ) {
+        win95::paint_window_frame(t, frame, title, active);
+    }
+
+    fn paint_title_button<T: serenity::Target>(
+        &self,
+        t: &mut T,
+        rect: serenity::Rect,
+        kind: serenity::ButtonKind,
+        pressed: bool,
+        hovered: bool,
+    ) {
+        win95::paint_title_button(t, rect, kind, pressed, hovered);
+    }
+
+    fn panel_height(&self) -> u32 {
+        win95::TASKBAR_H
+    }
+
+    fn panel_launcher_rect(&self, screen: serenity::Rect) -> Option<serenity::Rect> {
+        win95::start_rect(screen)
+    }
+
+    fn panel_entry_rect(
+        &self,
+        screen: serenity::Rect,
+        count: usize,
+        index: usize,
+    ) -> Option<serenity::Rect> {
+        win95::panel_entry_rect(screen, count, index)
+    }
+
+    fn paint_panel<T: serenity::Target>(
+        &self,
+        t: &mut T,
+        screen: serenity::Rect,
+        entries: &[PanelEntry<'_>],
+        clock: Option<&str>,
+    ) {
+        win95::paint_panel(t, screen, entries, clock);
+    }
+
+    fn menubar_height(&self) -> u32 {
+        win95::MENUBAR_H
+    }
+
+    fn paint_menubar<T: serenity::Target>(
+        &self,
+        t: &mut T,
+        frame: serenity::Rect,
+        labels: &[&str],
+    ) {
+        win95::paint_menubar(t, frame, labels);
+    }
+
+    fn paint_window_icon<T: serenity::Target>(
+        &self,
+        t: &mut T,
+        rect: serenity::Rect,
+        icon: serenity::WindowIcon,
+    ) {
+        let icon = match icon {
+            serenity::WindowIcon::Terminal => win95::WindowIcon::Terminal,
+            serenity::WindowIcon::FileManager => win95::WindowIcon::FileManager,
+            serenity::WindowIcon::Generic => win95::WindowIcon::Generic,
+        };
+        win95::paint_window_icon(t, rect, icon);
+    }
+
+    fn overlay_row_height(&self) -> u32 {
+        win95::OVERLAY_ROW_H
+    }
+
+    fn paint_overlay<T: serenity::Target>(
+        &self,
+        t: &mut T,
+        rect: serenity::Rect,
+        items: &[&str],
+        selected: usize,
+    ) {
+        win95::paint_overlay(t, rect, items, selected);
     }
 }
 

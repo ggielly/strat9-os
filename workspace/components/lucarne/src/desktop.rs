@@ -37,7 +37,7 @@ use alloc::vec::Vec;
 use lucarne_theme::{
     cde, serenity,
     serenity::{Metrics, Rect as ThemeRect, Target as ThemeTarget},
-    Cde, PanelEntry, Serenity, Theme,
+    win95, Cde, PanelEntry, Serenity, Theme, Win95,
 };
 use terminal_core::TerminalCore;
 use vasistas_protocol::Rect;
@@ -75,9 +75,13 @@ const CASCADE_STEP: i32 = 24;
 enum ThemeKind {
     Serenity,
     Cde,
+    Win95,
 }
 
-const THEME: ThemeKind = ThemeKind::Serenity;
+const THEME: ThemeKind = ThemeKind::Win95;
+
+/// Number of virtual desktops. Must equal `win95::DESKTOPS`.
+const DESKTOPS: usize = win95::DESKTOPS;
 
 /// Desktop wallpaper mode (SerenityOS `WallpaperMode`). Build-time switch,
 /// like `THEME`.
@@ -88,6 +92,7 @@ fn metrics() -> Metrics {
     match THEME {
         ThemeKind::Serenity => Serenity.metrics(),
         ThemeKind::Cde => Cde.metrics(),
+        ThemeKind::Win95 => Win95.metrics(),
     }
 }
 
@@ -96,6 +101,7 @@ pub fn panel_h() -> u32 {
     match THEME {
         ThemeKind::Serenity => Serenity.panel_height(),
         ThemeKind::Cde => Cde.panel_height(),
+        ThemeKind::Win95 => Win95.panel_height(),
     }
 }
 
@@ -104,6 +110,7 @@ fn panel_launcher_rect(screen: ThemeRect) -> Option<ThemeRect> {
     match THEME {
         ThemeKind::Serenity => Serenity.panel_launcher_rect(screen),
         ThemeKind::Cde => Cde.panel_launcher_rect(screen),
+        ThemeKind::Win95 => Win95.panel_launcher_rect(screen),
     }
 }
 
@@ -112,6 +119,7 @@ fn panel_entry_rect(screen: ThemeRect, count: usize, index: usize) -> Option<The
     match THEME {
         ThemeKind::Serenity => Serenity.panel_entry_rect(screen, count, index),
         ThemeKind::Cde => Cde.panel_entry_rect(screen, count, index),
+        ThemeKind::Win95 => Win95.panel_entry_rect(screen, count, index),
     }
 }
 
@@ -120,6 +128,7 @@ fn overlay_row_height() -> u32 {
     match THEME {
         ThemeKind::Serenity => Serenity.overlay_row_height(),
         ThemeKind::Cde => Cde.overlay_row_height(),
+        ThemeKind::Win95 => Win95.overlay_row_height(),
     }
 }
 
@@ -127,7 +136,7 @@ fn overlay_row_height() -> u32 {
 fn content_extra() -> u32 {
     match THEME {
         ThemeKind::Serenity => 1,
-        ThemeKind::Cde => 0,
+        ThemeKind::Cde | ThemeKind::Win95 => 0,
     }
 }
 
@@ -136,6 +145,7 @@ fn menubar_h() -> u32 {
     match THEME {
         ThemeKind::Serenity => Serenity.menubar_height(),
         ThemeKind::Cde => Cde.menubar_height(),
+        ThemeKind::Win95 => Win95.menubar_height(),
     }
 }
 
@@ -222,6 +232,7 @@ impl Win {
                     h: self.h.saturating_sub(2 * b).saturating_sub(cde::TITLE_H),
                 }
             }
+            ThemeKind::Win95 => win95::content_rect(self.frame()),
         }
     }
 
@@ -257,8 +268,14 @@ struct Overlay {
     selected: usize,
 }
 
+/// One virtual desktop: its own windows in z-order (last = top).
+pub struct Workspace {
+    wins: Vec<Win>,
+}
+
 pub struct Desktop {
-    pub wins: Vec<Win>,
+    workspaces: [Workspace; DESKTOPS],
+    active_workspace: usize,
     pub focus: Option<usize>,
     drag: Option<Drag>,
     overlay: Option<Overlay>,
@@ -404,9 +421,10 @@ fn kind_for_icon(name: &'static str) -> WinKind {
 
 impl Desktop {
     pub fn new(screen_w: u32, screen_h: u32) -> Self {
-        crate::logf(format_args!("[lucarne] wallpaper tile 8x4\n"));
+        crate::logf(format_args!("[lucarne] wallpaper 4x4 checker (win95)\n"));
         Self {
-            wins: Vec::new(),
+            workspaces: core::array::from_fn(|_| Workspace { wins: Vec::new() }),
+            active_workspace: 0,
             focus: None,
             drag: None,
             overlay: None,
@@ -432,7 +450,7 @@ impl Desktop {
     /// Overlay geometry: 360 px wide, one `overlay_row_height()` row per window
     /// plus 12 px of padding, centred and clamped inside the screen.
     fn overlay_rect(&self) -> ThemeRect {
-        let count = self.wins.len().min(8) as u32;
+        let count = self.workspaces[self.active_workspace].wins.len().min(8) as u32;
         let w = 360u32.min(self.screen_w);
         let h = (overlay_row_height() * count + 12).min(self.screen_h);
         ThemeRect {
@@ -446,8 +464,9 @@ impl Desktop {
     /// Open the switcher, selecting the focused window in z-order (topmost
     /// first). `paint_frame` builds the title list; only the index is state.
     fn open_overlay(&mut self) {
+        let len = self.workspaces[self.active_workspace].wins.len();
         let selected = match self.focus {
-            Some(focus) => self.wins.len().saturating_sub(1).saturating_sub(focus),
+            Some(focus) => len.saturating_sub(1).saturating_sub(focus),
             None => 0,
         };
         self.overlay = Some(Overlay { selected });
@@ -460,7 +479,7 @@ impl Desktop {
             return None;
         }
         let row = (rel / overlay_row_height() as i32) as usize;
-        if row >= self.wins.len().min(8) {
+        if row >= self.workspaces[self.active_workspace].wins.len().min(8) {
             return None;
         }
         let bottom = rect.y + 6 + (row as i32 + 1) * overlay_row_height() as i32;
@@ -471,12 +490,29 @@ impl Desktop {
         }
     }
 
-    /// Open a window of `kind`, or restore/raise/focus the existing one.
+    /// Open a window of `kind`, or restore/raise/focus the existing one (on
+    /// whichever desktop it lives, switching to it first).
     pub fn open(&mut self, kind: WinKind, title: &'static str) -> Damage {
-        if let Some(index) = self.wins.iter().position(|w| w.kind == kind) {
+        // Search the active desktop first, then the others.
+        let mut found = None;
+        for (wi, ws) in self.workspaces.iter().enumerate() {
+            if let Some(index) = ws.wins.iter().position(|w| w.kind == kind) {
+                if wi == self.active_workspace {
+                    found = Some((wi, index));
+                    break;
+                }
+                if found.is_none() {
+                    found = Some((wi, index));
+                }
+            }
+        }
+        if let Some((wi, index)) = found {
             let mut dmg = self.damage();
-            if self.wins[index].minimized {
-                self.wins[index].minimized = false;
+            if wi != self.active_workspace {
+                self.switch_workspace_inner(wi);
+            }
+            if self.workspaces[wi].wins[index].minimized {
+                self.workspaces[wi].wins[index].minimized = false;
                 dmg.set_full();
             }
             let (raised, _) = self.focus_and_raise(index);
@@ -484,50 +520,76 @@ impl Desktop {
             return dmg;
         }
 
+        let ws = self.active_workspace;
         let (cw, ch) = open_content(kind);
         let (w, h) = frame_size(cw, ch);
-        let step = CASCADE_BASE + CASCADE_STEP * self.wins.len() as i32;
+        let step = CASCADE_BASE + CASCADE_STEP * self.workspaces[ws].wins.len() as i32;
         let x = self.clamp_x(step, w);
         let y = self.clamp_y(step, h);
-        self.wins.push(Win::new(x, y, w, h, kind, title));
-        self.focus = Some(self.wins.len() - 1);
+        self.workspaces[ws]
+            .wins
+            .push(Win::new(x, y, w, h, kind, title));
+        self.focus = Some(self.workspaces[ws].wins.len() - 1);
 
         let mut dmg = self.damage();
         dmg.set_full();
         dmg
     }
 
+    /// Switch to virtual desktop `index`, hiding every other desktop's windows.
+    /// The hidden windows stay in their own workspace list; damage is full.
+    pub fn switch_workspace(&mut self, index: usize) -> Damage {
+        let mut dmg = self.damage();
+        if index >= DESKTOPS || index == self.active_workspace {
+            return dmg;
+        }
+        self.switch_workspace_inner(index);
+        dmg.set_full();
+        dmg
+    }
+
+    fn switch_workspace_inner(&mut self, index: usize) {
+        self.active_workspace = index;
+        self.drag = None;
+        self.overlay = None;
+        // Focus the top window of the newly active desktop, if any.
+        self.focus = self.workspaces[index].wins.len().checked_sub(1);
+    }
+
     /// Raise `index` to the top and focus it. Returns the damage and its new
     /// index (it may move).
     fn focus_and_raise(&mut self, index: usize) -> (Damage, usize) {
+        let ws = self.active_workspace;
         let mut dmg = self.damage();
-        let is_top = index + 1 == self.wins.len();
+        let is_top = index + 1 == self.workspaces[ws].wins.len();
         if self.focus == Some(index) && is_top {
             return (dmg, index);
         }
         if let Some(old) = self.focus {
             if old != index {
-                if let Some(win) = self.wins.get(old) {
+                if let Some(win) = self.workspaces[ws].wins.get(old) {
                     if !win.minimized {
                         dmg.add(win.damage_rect());
                     }
                 }
             }
         }
-        dmg.add(self.wins[index].damage_rect());
+        dmg.add(self.workspaces[ws].wins[index].damage_rect());
         let new_index = if is_top {
             index
         } else {
-            let win = self.wins.remove(index);
-            self.wins.push(win);
-            self.wins.len() - 1
+            let win = self.workspaces[ws].wins.remove(index);
+            self.workspaces[ws].wins.push(win);
+            self.workspaces[ws].wins.len() - 1
         };
         self.focus = Some(new_index);
         (dmg, new_index)
     }
 
     fn window_at(&self, px: i32, py: i32) -> Option<usize> {
-        self.wins
+        let ws = self.active_workspace;
+        self.workspaces[ws]
+            .wins
             .iter()
             .enumerate()
             .rev()
@@ -536,10 +598,11 @@ impl Desktop {
     }
 
     fn close(&mut self, index: usize, dmg: &mut Damage) {
-        if index >= self.wins.len() {
+        let ws = self.active_workspace;
+        if index >= self.workspaces[ws].wins.len() {
             return;
         }
-        let win = self.wins.remove(index);
+        let win = self.workspaces[ws].wins.remove(index);
         dmg.add(win.damage_rect());
         match self.focus {
             Some(f) if f == index => self.focus = None,
@@ -550,7 +613,8 @@ impl Desktop {
     }
 
     fn minimize(&mut self, index: usize, dmg: &mut Damage) {
-        if let Some(win) = self.wins.get_mut(index) {
+        let ws = self.active_workspace;
+        if let Some(win) = self.workspaces[ws].wins.get_mut(index) {
             win.minimized = true;
         }
         if self.focus == Some(index) {
@@ -563,9 +627,10 @@ impl Desktop {
     }
 
     fn maximize(&mut self, index: usize, dmg: &mut Damage) {
-        let old = self.wins[index].damage_rect();
+        let ws = self.active_workspace;
+        let old = self.workspaces[ws].wins[index].damage_rect();
         {
-            let win = &mut self.wins[index];
+            let win = &mut self.workspaces[ws].wins[index];
             if win.maximized {
                 if let Some((x, y, w, h)) = win.restore.take() {
                     win.x = x;
@@ -583,7 +648,7 @@ impl Desktop {
                 win.maximized = true;
             }
         }
-        let new = self.wins[index].damage_rect();
+        let new = self.workspaces[ws].wins[index].damage_rect();
         dmg.add(old);
         dmg.add(new);
     }
@@ -591,7 +656,8 @@ impl Desktop {
     /// CDE system-button rect by index (0 = minimize, 1 = maximize,
     /// 2 = close), matching `cde::draw_window`'s layout.
     fn cde_button(&self, index: usize, which: i32) -> ThemeRect {
-        let win = &self.wins[index];
+        let ws = self.active_workspace;
+        let win = &self.workspaces[ws].wins[index];
         let (cx, cy, w, h) = cde::close_button_rect(win.x, win.y, win.w);
         let step = (cde::SYS_BTN + cde::SYS_GAP) as i32;
         ThemeRect {
@@ -612,9 +678,10 @@ impl Desktop {
             let rect = self.overlay_rect();
             if point_in(rect, px, py) {
                 if let Some(row) = self.overlay_row_at(rect, py) {
-                    let index = self.wins.len() - 1 - row;
+                    let ws = self.active_workspace;
+                    let index = self.workspaces[ws].wins.len() - 1 - row;
                     self.overlay = None;
-                    self.wins[index].minimized = false;
+                    self.workspaces[ws].wins[index].minimized = false;
                     let (raised, _) = self.focus_and_raise(index);
                     dmg.merge(raised);
                     dmg.set_full();
@@ -650,6 +717,17 @@ impl Desktop {
                 }
             }
 
+            // Win95: the four virtual-desktop buttons switch desktops.
+            if THEME == ThemeKind::Win95 {
+                for i in 0..DESKTOPS {
+                    if let Some(button) = win95::desktop_button_rect(screen, i) {
+                        if point_in(button, px, py) {
+                            return self.switch_workspace(i);
+                        }
+                    }
+                }
+            }
+
             if THEME == ThemeKind::Cde {
                 if let Some(icon) = cde::front_panel_icon_at(self.screen_h, px, py) {
                     return self.open(kind_for_icon(icon.name), icon.name);
@@ -661,7 +739,8 @@ impl Desktop {
                 return dmg;
             }
 
-            let count = self.wins.len();
+            let ws = self.active_workspace;
+            let count = self.workspaces[ws].wins.len();
             for index in 0..count {
                 let Some(entry) = panel_entry_rect(screen, count, index) else {
                     continue;
@@ -669,8 +748,8 @@ impl Desktop {
                 if !point_in(entry, px, py) {
                     continue;
                 }
-                if self.wins[index].minimized {
-                    self.wins[index].minimized = false;
+                if self.workspaces[ws].wins[index].minimized {
+                    self.workspaces[ws].wins[index].minimized = false;
                     dmg.set_full();
                     let (raised, _) = self.focus_and_raise(index);
                     dmg.merge(raised);
@@ -698,7 +777,8 @@ impl Desktop {
                 }
             }
             if let Some(old) = self.focus.take() {
-                if let Some(win) = self.wins.get(old) {
+                let ws = self.active_workspace;
+                if let Some(win) = self.workspaces[ws].wins.get(old) {
                     dmg.add(win.damage_rect());
                 }
             }
@@ -708,7 +788,8 @@ impl Desktop {
         let (raised, index) = self.focus_and_raise(index);
         dmg.merge(raised);
 
-        let frame = self.wins[index].frame();
+        let ws = self.active_workspace;
+        let frame = self.workspaces[ws].wins[index].frame();
         let grip = ThemeRect {
             x: frame.x + frame.w as i32 - GRIP,
             y: frame.y + frame.h as i32 - GRIP,
@@ -749,12 +830,26 @@ impl Desktop {
                     self.start_drag(index, px, py, DragKind::Resize);
                 }
             }
+            ThemeKind::Win95 => {
+                if win95::hit_button(frame, serenity::ButtonKind::Close, px, py) {
+                    self.close(index, &mut dmg);
+                } else if win95::hit_button(frame, serenity::ButtonKind::Maximize, px, py) {
+                    self.maximize(index, &mut dmg);
+                } else if win95::hit_button(frame, serenity::ButtonKind::Minimize, px, py) {
+                    self.minimize(index, &mut dmg);
+                } else if point_in(win95::titlebar_rect(frame), px, py) {
+                    self.start_drag(index, px, py, DragKind::Move);
+                } else if point_in(grip, px, py) {
+                    self.start_drag(index, px, py, DragKind::Resize);
+                }
+            }
         }
         dmg
     }
 
     fn start_drag(&mut self, index: usize, px: i32, py: i32, kind: DragKind) {
-        let win = &self.wins[index];
+        let ws = self.active_workspace;
+        let win = &self.workspaces[ws].wins[index];
         self.drag = Some(Drag {
             index,
             off_x: px - win.x,
@@ -769,16 +864,17 @@ impl Desktop {
         let Some(drag) = self.drag else {
             return dmg;
         };
-        if drag.index >= self.wins.len() {
+        let ws = self.active_workspace;
+        if drag.index >= self.workspaces[ws].wins.len() {
             self.drag = None;
             return dmg;
         }
-        let old = self.wins[drag.index].damage_rect();
+        let old = self.workspaces[ws].wins[drag.index].damage_rect();
         match drag.kind {
             DragKind::Move => {
-                let x = self.clamp_x(px - drag.off_x, self.wins[drag.index].w);
-                let y = self.clamp_y(py - drag.off_y, self.wins[drag.index].h);
-                let win = &mut self.wins[drag.index];
+                let x = self.clamp_x(px - drag.off_x, self.workspaces[ws].wins[drag.index].w);
+                let y = self.clamp_y(py - drag.off_y, self.workspaces[ws].wins[drag.index].h);
+                let win = &mut self.workspaces[ws].wins[drag.index];
                 if win.x == x && win.y == y {
                     return dmg;
                 }
@@ -786,7 +882,7 @@ impl Desktop {
                 win.y = y;
             }
             DragKind::Resize => {
-                let win = &mut self.wins[drag.index];
+                let win = &mut self.workspaces[ws].wins[drag.index];
                 if win.maximized {
                     return dmg;
                 }
@@ -806,7 +902,7 @@ impl Desktop {
                 win.h = h;
             }
         }
-        let new = self.wins[drag.index].damage_rect();
+        let new = self.workspaces[ws].wins[drag.index].damage_rect();
         dmg.add(old);
         dmg.add(new);
         dmg
@@ -820,7 +916,7 @@ impl Desktop {
 
     pub fn terminal_focused(&self) -> bool {
         match self.focus {
-            Some(index) => self
+            Some(index) => self.workspaces[self.active_workspace]
                 .wins
                 .get(index)
                 .map_or(false, |w| w.kind == WinKind::Terminal && !w.minimized),
@@ -830,7 +926,10 @@ impl Desktop {
 
     /// Top-left of the terminal content area, when the terminal is visible.
     pub fn terminal_origin(&self) -> Option<(u32, u32)> {
-        let win = self.wins.iter().find(|w| w.kind == WinKind::Terminal)?;
+        let win = self.workspaces[self.active_workspace]
+            .wins
+            .iter()
+            .find(|w| w.kind == WinKind::Terminal)?;
         if win.minimized {
             return None;
         }
@@ -942,6 +1041,27 @@ fn paint_window(
             Serenity.paint_window_icon(canvas, icon_rect, icon);
         }
         ThemeKind::Cde => Cde.paint_window_frame(canvas, frame, title, focused),
+        ThemeKind::Win95 => {
+            Win95.paint_window_frame(canvas, frame, title, focused);
+            for (kind, rect) in win95::button_rects(frame) {
+                Win95.paint_title_button(canvas, rect, kind, false, false);
+            }
+            Win95.paint_menubar(canvas, frame, &MENU_LABELS);
+            let tb = win95::titlebar_rect(frame);
+            let icon_rect = ThemeRect {
+                x: frame.x + win95::BORDER as i32 + 2,
+                y: tb.y + (tb.h as i32 - 16) / 2,
+                w: 16,
+                h: 16,
+            };
+            let icon = match win.kind {
+                WinKind::Terminal => serenity::WindowIcon::Terminal,
+                WinKind::Widgets => serenity::WindowIcon::Generic,
+                WinKind::Demo(name) if name == "Files" => serenity::WindowIcon::FileManager,
+                WinKind::Demo(_) => serenity::WindowIcon::Generic,
+            };
+            Win95.paint_window_icon(canvas, icon_rect, icon);
+        }
     }
 
     let content = win.content();
@@ -949,6 +1069,12 @@ fn paint_window(
         let bg = match win.kind {
             WinKind::Terminal => DEFAULT_BG,
             WinKind::Demo(_) | WinKind::Widgets => Serenity.palette().base,
+        };
+        fill(canvas, content, bg);
+    } else if THEME == ThemeKind::Win95 {
+        let bg = match win.kind {
+            WinKind::Terminal => DEFAULT_BG,
+            WinKind::Demo(_) | WinKind::Widgets => win95::FACE,
         };
         fill(canvas, content, bg);
     }
@@ -959,8 +1085,12 @@ fn paint_window(
             cursor_on && focused,
             (content.x.max(0) as u32, content.y.max(0) as u32),
         );
-    } else if win.kind == WinKind::Widgets && THEME == ThemeKind::Serenity {
-        paint_widgets(canvas, content);
+    } else if win.kind == WinKind::Widgets {
+        match THEME {
+            ThemeKind::Serenity => paint_widgets(canvas, content),
+            ThemeKind::Win95 => paint_win95_widgets(canvas, content),
+            ThemeKind::Cde => {}
+        }
     }
 }
 
@@ -1061,6 +1191,128 @@ fn paint_widgets(canvas: &mut Canvas, content: ThemeRect) {
     );
 }
 
+/// Win95 widget gallery: every `win95` primitive laid out from `content`.
+fn paint_win95_widgets(canvas: &mut Canvas, content: ThemeRect) {
+    let pal = Win95.palette();
+    win95::paint_frame(canvas, content, pal, serenity::FrameStyle::SunkenBox);
+
+    let inner = ThemeRect {
+        x: content.x + 8,
+        y: content.y + 8,
+        w: content.w.saturating_sub(16),
+        h: content.h.saturating_sub(16),
+    };
+    let bw = 64u32;
+    let gap = 6i32;
+    let variants = [
+        (false, false, true, false),  // enabled
+        (false, true, true, false),   // hovered
+        (true, false, true, false),   // pressed
+        (false, false, true, true),   // focused
+        (false, false, false, false), // disabled
+    ];
+    for (i, &(pressed, hovered, enabled, focused)) in variants.iter().enumerate() {
+        let rect = ThemeRect {
+            x: inner.x + i as i32 * (bw as i32 + gap),
+            y: inner.y,
+            w: bw,
+            h: 22,
+        };
+        win95::paint_button(canvas, rect, pal, pressed, hovered, enabled, focused);
+    }
+
+    win95::paint_progressbar(
+        canvas,
+        ThemeRect {
+            x: inner.x,
+            y: inner.y + 34,
+            w: inner.w,
+            h: 18,
+        },
+        pal,
+        0,
+        100,
+        40,
+        Some("40%"),
+    );
+
+    let box_rect = ThemeRect {
+        x: inner.x,
+        y: inner.y + 64,
+        w: 16,
+        h: 16,
+    };
+    win95::paint_check_box(canvas, box_rect, pal, true, true, false);
+    win95::paint_check_box(
+        canvas,
+        ThemeRect {
+            x: inner.x + 40,
+            ..box_rect
+        },
+        pal,
+        true,
+        false,
+        false,
+    );
+
+    let radio_rect = ThemeRect {
+        x: inner.x + 120,
+        y: inner.y + 64,
+        w: 12,
+        h: 12,
+    };
+    win95::paint_radio_button(canvas, radio_rect, pal, true, false);
+    win95::paint_radio_button(
+        canvas,
+        ThemeRect {
+            x: inner.x + 156,
+            ..radio_rect
+        },
+        pal,
+        false,
+        false,
+    );
+
+    win95::paint_text_field(
+        canvas,
+        ThemeRect {
+            x: inner.x,
+            y: inner.y + 96,
+            w: inner.w.saturating_sub(24),
+            h: 22,
+        },
+        pal,
+        "lucarne",
+        3,
+    );
+
+    win95::paint_scrollbar(
+        canvas,
+        ThemeRect {
+            x: inner.x + inner.w as i32 - 20,
+            y: inner.y + 130,
+            w: 16,
+            h: 80,
+        },
+        pal,
+        0,
+        0,
+        100,
+        20,
+    );
+
+    win95::paint_tooltip(
+        canvas,
+        ThemeRect {
+            x: inner.x + 8,
+            y: inner.y + 140,
+            w: 96,
+            h: 20,
+        },
+        "tooltip",
+    );
+}
+
 /// Full-frame paint: backdrop, desktop icons, windows bottom to top, panel.
 pub fn paint_frame(
     desktop: &Desktop,
@@ -1086,9 +1338,19 @@ pub fn paint_frame(
             Cde.paint_desktop(canvas, screen, None);
             cde::draw_desktop_icons(canvas);
         }
+        ThemeKind::Win95 => {
+            // Win95 ignores the wallpaper argument; the two-teal checker is
+            // the look. Desktop icons are a separate pass, like CDE.
+            Win95.paint_desktop(canvas, screen, None);
+            win95::draw_desktop_icons(canvas);
+        }
     }
 
-    for (index, win) in desktop.wins.iter().enumerate() {
+    for (index, win) in desktop.workspaces[desktop.active_workspace]
+        .wins
+        .iter()
+        .enumerate()
+    {
         if win.minimized {
             continue;
         }
@@ -1096,7 +1358,8 @@ pub fn paint_frame(
         paint_window(canvas, win, term, focused, cursor_on);
     }
 
-    // The panel lists up to five windows in z-order, minimized ones included.
+    // The panel lists up to five windows of the active desktop in z-order,
+    // minimized ones included.
     let blank = PanelEntry {
         title: "",
         active: false,
@@ -1104,7 +1367,11 @@ pub fn paint_frame(
     };
     let mut entries = [blank; 5];
     let mut count = 0;
-    for (index, win) in desktop.wins.iter().enumerate() {
+    for (index, win) in desktop.workspaces[desktop.active_workspace]
+        .wins
+        .iter()
+        .enumerate()
+    {
         if count == entries.len() {
             break;
         }
@@ -1120,6 +1387,12 @@ pub fn paint_frame(
     match THEME {
         ThemeKind::Serenity => Serenity.paint_panel(canvas, screen, entries, clock),
         ThemeKind::Cde => Cde.paint_panel(canvas, screen, entries, clock),
+        ThemeKind::Win95 => {
+            Win95.paint_panel(canvas, screen, entries, clock);
+            // The theme paints desktop 0 active by default; overpaint the
+            // four buttons with the real active desktop.
+            win95::paint_desktops(canvas, screen, desktop.active_workspace);
+        }
     }
 
     // The switcher is painted last, above the panel and every window. Its
@@ -1128,7 +1401,11 @@ pub fn paint_frame(
     if let Some(overlay) = desktop.overlay {
         let mut titles: [&str; 8] = [""; 8];
         let mut count = 0;
-        for win in desktop.wins.iter().rev() {
+        for win in desktop.workspaces[desktop.active_workspace]
+            .wins
+            .iter()
+            .rev()
+        {
             if count == titles.len() {
                 break;
             }
@@ -1141,6 +1418,9 @@ pub fn paint_frame(
                 Serenity.paint_overlay(canvas, rect, &titles[..count], overlay.selected)
             }
             ThemeKind::Cde => Cde.paint_overlay(canvas, rect, &titles[..count], overlay.selected),
+            ThemeKind::Win95 => {
+                Win95.paint_overlay(canvas, rect, &titles[..count], overlay.selected)
+            }
         }
     }
 }
