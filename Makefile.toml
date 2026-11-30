@@ -93,6 +93,52 @@ cwd = "workspace/kernel"
 command = "cargo"
 args = ["build", "--target", "${KERNEL_TARGET}", "--release", "--features", "profile-sampling"]
 
+[tasks.profile-iso]
+description = "Build a serial-console ISO with the profile-sampling kernel"
+dependencies = ["uefi-image-release"]
+env = { STRAT9_IMAGE_BASENAME = "strat9-profile", STRAT9_PROFILE = "release", STRAT9_MODULE_PROFILE = "release", STRAT9_INCLUDE_TESTS = "0", STRAT9_BOOT_CONFIG = "workspace/assets/boot/profile-serial.cfg" }
+script_runner = "@shell"
+script = ['''
+cd workspace/kernel
+cargo build --release --target x86_64-unknown-none --features profile-sampling
+cd ../..
+bash tools/scripts/create-uefi-image.sh
+bash tools/scripts/create-iso-uefi.sh
+''']
+
+[tasks.run-profile-iso]
+description = "Boot the profiling ISO: type profile commands in the QEMU window; shell serial output goes to build/profile-serial.log"
+dependencies = ["profile-iso"]
+script_runner = "@shell"
+script = ['''
+qemu_accel=tcg
+qemu_cpu=qemu64
+if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+    qemu_accel=kvm
+    qemu_cpu=host,+vmx
+fi
+if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+    echo "ERROR: run-profile-iso needs a graphical session for keyboard input" >&2
+    exit 2
+fi
+[ -f build/OVMF_VARS.fd ] || cp /usr/share/OVMF/OVMF_VARS_4M.fd build/OVMF_VARS.fd
+: > build/profile-serial.log
+${QEMU} \
+    -accel "$qemu_accel" \
+    -machine q35 \
+    -cpu "$qemu_cpu" \
+    -smp 2 \
+    -m 2G \
+    -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+    -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
+    -cdrom build/strat9-profile-uefi.iso \
+    -vga std \
+    -display gtk,grab-on-hover=off,zoom-to-fit=on \
+    -serial file:build/profile-serial.log \
+    -monitor none \
+    -no-reboot
+''']
+
 [tasks.kernel-dev-opt]
 description = "Build the Strat9 kernel (dev-opt profile)"
 cwd = "workspace/kernel"
