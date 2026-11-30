@@ -36,12 +36,18 @@ pub struct CpuFramebuffer {
 
 impl GraphicsBackend for CpuFramebuffer {
     fn fill_rect(&mut self, x: u32, y: u32, w: u32, h: u32, color: u32) {
-        let end_y = core::cmp::min(y + h, self.height);
-        let end_x = core::cmp::min(x + w, self.width);
+        let Some(end_x) = x.checked_add(w) else {
+            return;
+        };
+        let Some(end_y) = y.checked_add(h) else {
+            return;
+        };
+        let end_y = core::cmp::min(end_y, self.height);
+        let end_x = core::cmp::min(end_x, self.width);
         let actual_w = end_x.saturating_sub(x);
 
         for cur_y in y..end_y {
-            let offset = (cur_y * self.stride + x) as usize;
+            let offset = (cur_y as usize) * (self.stride as usize) + (x as usize);
             unsafe {
                 (self.ops.fill)(self.buffer.add(offset), color, actual_w as usize);
             }
@@ -49,19 +55,36 @@ impl GraphicsBackend for CpuFramebuffer {
     }
 
     fn blit(&mut self, dst_x: u32, dst_y: u32, src: &[u32], src_w: u32, src_h: u32) {
-        let end_y = core::cmp::min(dst_y + src_h, self.height);
-        let end_x = core::cmp::min(dst_x + src_w, self.width);
+        let Some(end_x) = dst_x.checked_add(src_w) else {
+            return;
+        };
+        let Some(end_y) = dst_y.checked_add(src_h) else {
+            return;
+        };
+        let end_y = core::cmp::min(end_y, self.height);
+        let end_x = core::cmp::min(end_x, self.width);
         let actual_w = end_x.saturating_sub(dst_x);
         let actual_h = end_y.saturating_sub(dst_y);
+        if src_w == 0 || actual_w == 0 || actual_h == 0 {
+            return;
+        }
 
+        let row_width = src_w as usize;
         for i in 0..actual_h {
-            let src_offset = (i * src_w) as usize;
-            let dst_offset = ((dst_y + i) * self.stride + dst_x) as usize;
+            let Some(src_offset) = (i as usize).checked_mul(row_width) else {
+                return;
+            };
+            let available = src.len().saturating_sub(src_offset);
+            let copy_w = (actual_w as usize).min(available);
+            if copy_w == 0 {
+                continue;
+            }
+            let dst_offset = ((dst_y + i) as usize) * (self.stride as usize) + (dst_x as usize);
             unsafe {
                 (self.ops.blit)(
                     self.buffer.add(dst_offset),
                     src.as_ptr().add(src_offset),
-                    actual_w as usize,
+                    copy_w,
                 );
             }
         }
