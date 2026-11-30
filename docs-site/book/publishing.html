@@ -220,6 +220,21 @@ mdbook serve docs-site                                              # live-reloa
 <li>A TLS-terminating WebSocket endpoint in front of websockify — use websockify's own <code>--cert/--key</code>, or terminate TLS in nginx and proxy to <code>127.0.0.1:6080</code>. Browsers on an HTTPS page only accept <code>wss://</code>.</li>
 </ol>
 <p><code>build/demo/</code> is the single source of demo assets. <code>tools/scripts/build-docs-site.sh</code> re-injects <code>build/demo/*.json</code> into <code>build/docs-site/demo/</code>, so a later <code>./publish-doc.sh</code> (which rsyncs the whole site with <code>--delete</code>) does not remove them. Guest images are <strong>not</strong> served from the vhost (its <code>/var/www/ram_strat9</code> mount is a 250 MiB tmpfs): upload the ISO as a release asset (GitHub mirror or GitLab package registry) and pass its URL with <code>--image-url</code>. Run <code>./publish-demo.sh</code> again after each new image to refresh the build reference.</p>
+<h3 id="demo-host"><a class="header" href="#demo-host">Demo host</a></h3>
+<p>The live guest runs on <code>strat9-demo</code> (VM 104, reachable through the edge CT:
+<code>ssh strat9demo</code> uses <code>ProxyJump strat9web</code>). Update the image and restart:</p>
+<pre><code class="language-bash">gzip -1 -c build/strat9-os-uefi.img | \
+  ssh strat9demo 'gunzip -c &gt; /var/lib/strat9-demo/strat9-os-uefi.img'
+ssh strat9demo 'sudo systemctl restart strat9-demo-qemu'
+</code></pre>
+<p>Constraints learned the hard way:</p>
+<ul>
+<li>the unit runs <code>-smp 1</code>; this build hangs after the ring-3 validation with 2 vCPUs;</li>
+<li>QEMU's <code>-vnc 127.0.0.1:0</code> is the display number, not the port (5900 as expected);</li>
+<li>no VNC password: the port is loopback-only and the only public path is
+<code>wss://demo.strat9-os.org/websockify</code> behind the edge nginx (<code>http/1.1</code>);</li>
+<li>the guest runs with <code>-snapshot</code>, so every restart yields a clean system.</li>
+</ul>
 
                     </main>
 
