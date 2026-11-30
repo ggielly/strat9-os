@@ -10,7 +10,7 @@ SupplementaryGroups=kvm
 RuntimeDirectory=strat9-demo
 RuntimeDirectoryMode=0750
 Environment=DEMO_MAX_SESSIONS=8
-Environment=DEMO_GUEST_MEM=96M
+Environment=DEMO_GUEST_MEM=128M
 Environment=DEMO_SESSION_TTL=600
 Environment=DEMO_IMAGE=/var/lib/strat9-demo/strat9-os-uefi.img
 Environment=DEMO_RUN_DIR=/run/strat9-demo
