@@ -21,20 +21,20 @@
  */
 
 //! Mirror of kernel/src/ipc : pure modules only.
-#[path = "../../../kernel/src/ipc/message.rs"]
-pub mod message;
+#[path = "../../../kernel/src/ipc/channel.rs"]
+pub mod channel;
 #[path = "../../../kernel/src/ipc/lockfree_ring.rs"]
 pub mod lockfree_ring;
 #[path = "../../../kernel/src/ipc/mailbox.rs"]
 pub mod mailbox;
-#[path = "../../../kernel/src/ipc/channel.rs"]
-pub mod channel;
+#[path = "../../../kernel/src/ipc/message.rs"]
+pub mod message;
 #[path = "../../../kernel/src/ipc/n1.rs"]
 pub mod n1;
-#[path = "../../../kernel/src/ipc/semaphore.rs"]
-pub mod semaphore;
 #[path = "../../../kernel/src/ipc/port.rs"]
 pub mod port;
+#[path = "../../../kernel/src/ipc/semaphore.rs"]
+pub mod semaphore;
 
 /// Shim for kernel/src/ipc/reply.rs (pulls async_io rings : out of scope).
 pub mod reply {
@@ -200,7 +200,9 @@ impl IpcConsumer for crate::ipc::lockfree_ring::LockFreeRing {
 
 // The kernel's metadata-only IpcTransport impl for LockFreeRing lives in
 // transport.rs (not included here); reproduce it against the shim traits.
-use transport::{IpcConsumer, IpcError, IpcProducer, IpcTransport, TransportCapabilities, TransportLevel};
+use transport::{
+    IpcConsumer, IpcError, IpcProducer, IpcTransport, TransportCapabilities, TransportLevel,
+};
 
 impl IpcTransport for crate::ipc::lockfree_ring::LockFreeRing {
     fn level(&self) -> TransportLevel {

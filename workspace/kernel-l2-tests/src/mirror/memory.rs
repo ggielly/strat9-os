@@ -33,8 +33,7 @@
 /// Fixed fake HHDM offset used by all host tests (64 GiB mark).
 pub const FAKE_HHDM: u64 = 0x10_0000_0000;
 
-static HHDM_OFFSET: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(FAKE_HHDM);
+static HHDM_OFFSET: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(FAKE_HHDM);
 
 pub fn set_hhdm_offset(offset: u64) {
     HHDM_OFFSET.store(offset, core::sync::atomic::Ordering::Relaxed);
@@ -60,12 +59,12 @@ pub fn virt_to_phys(virt: u64) -> u64 {
 
 #[path = "../../../kernel/src/memory/boot_alloc.rs"]
 pub mod boot_alloc;
-#[path = "../../../kernel/src/memory/zone.rs"]
-pub mod zone;
-#[path = "../../../kernel/src/memory/frame.rs"]
-pub mod frame;
 #[path = "../../../kernel/src/memory/buddy.rs"]
 pub mod buddy;
+#[path = "../../../kernel/src/memory/frame.rs"]
+pub mod frame;
+#[path = "../../../kernel/src/memory/zone.rs"]
+pub mod zone;
 
 /// Fake paging check: on the host every HHDM page is trivially "mapped".
 pub mod paging {
@@ -148,7 +147,8 @@ impl UserSliceRead {
         if ptr == 0 {
             return Err(UserSliceError::NullPointer);
         }
-        ptr.checked_add(len as u64).ok_or(UserSliceError::Overflow)?;
+        ptr.checked_add(len as u64)
+            .ok_or(UserSliceError::Overflow)?;
         Ok(Self { ptr, len })
     }
 
@@ -216,7 +216,8 @@ impl UserSliceWrite {
         if ptr == 0 {
             return Err(UserSliceError::NullPointer);
         }
-        ptr.checked_add(len as u64).ok_or(UserSliceError::Overflow)?;
+        ptr.checked_add(len as u64)
+            .ok_or(UserSliceError::Overflow)?;
         Ok(Self { ptr, len })
     }
 
