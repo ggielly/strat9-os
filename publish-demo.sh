@@ -9,6 +9,8 @@ DO_BUILD=0
 WITH_IMAGE=0
 IMAGE_URL=""
 IMAGE_REF=""
+QEMU_SMP=1
+QEMU_MEM=2G
 NO_UPLOAD=0
 VNC_WSS="${DEMO_VNC_WSS:-}"
 PASSWORD_REQ=0
@@ -34,6 +36,8 @@ Options:
   --with-image       Also upload the image next to the page (needs free space on the vhost)
   --image-url URL    Absolute URL to the image for the download link (e.g. a GitHub release asset)
   --image-ref REF    Git ref the image was built from (default: current HEAD describe)
+  --smp N            Guest vCPUs recorded in build.json (default: 1)
+  --mem SIZE         Guest RAM recorded in build.json (default: 2G)
   --no-upload        Only generate build/demo/ (no mdbook build, no rsync)
   --vnc-wss URL      Live WebSocket endpoint (also DEMO_VNC_WSS)
   --vnc-password     Mark live.password_required=true (also DEMO_VNC_PASSWORD set-ness)
@@ -84,6 +88,16 @@ while [[ $# -gt 0 ]]; do
         --image-ref)
             [[ $# -ge 2 ]] || die "missing value for $1"
             IMAGE_REF="$2"
+            shift 2
+            ;;
+        --smp)
+            [[ $# -ge 2 ]] || die "missing value for $1"
+            QEMU_SMP="$2"
+            shift 2
+            ;;
+        --mem)
+            [[ $# -ge 2 ]] || die "missing value for $1"
+            QEMU_MEM="$2"
             shift 2
             ;;
         --no-upload)
@@ -154,7 +168,7 @@ if [[ "${WITH_IMAGE}" -eq 1 ]]; then
 fi
 
 echo "==> Writing build/demo/build.json"
-python3 - "${ROOT_DIR}" "${IMAGE}" "${VNC_WSS}" "${PASSWORD_REQ}" "${WITH_IMAGE}" "${IMAGE_URL}" "${IMAGE_REF}" <<'PY'
+python3 - "${ROOT_DIR}" "${IMAGE}" "${VNC_WSS}" "${PASSWORD_REQ}" "${WITH_IMAGE}" "${IMAGE_URL}" "${IMAGE_REF}" "${QEMU_SMP}" "${QEMU_MEM}" <<'PY'
 import hashlib
 import json
 import os
@@ -163,7 +177,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 
-root, image_path, wss, password_req, with_image, image_url, image_ref = sys.argv[1:8]
+root, image_path, wss, password_req, with_image, image_url, image_ref, qemu_smp, qemu_mem = sys.argv[1:10]
 os.chdir(root)
 
 
@@ -181,6 +195,10 @@ def digest(path):
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest(), os.path.getsize(path)
+
+
+def first_existing(*paths):
+    return next((p for p in paths if os.path.isfile(p)), paths[0])
 
 
 def artifact(path):
@@ -228,13 +246,21 @@ data = {
         # relative to the page (demo.html), one level above demo/.
         "url": image_url or (f"./demo/{image_name}" if with_image == "1" else None),
     },
-    "kernel": artifact("target/x86_64-unknown-none/release/kernel"),
-    "bootloader": artifact("target/x86_64-unknown-uefi/release/strat9-bootloader.efi"),
+    "kernel": artifact(first_existing(
+        "target/x86_64-unknown-none/release/kernel",
+        "target/x86_64-unknown-none/debug/kernel",
+        "build/strat9-os-uefi-root/boot/kernel.elf",
+    )),
+    "bootloader": artifact(first_existing(
+        "target/x86_64-unknown-uefi/release/strat9-bootloader.efi",
+        "target/x86_64-unknown-uefi/debug/strat9-bootloader.efi",
+        "build/strat9-os-uefi-root/efi/boot/BOOTX64.EFI",
+    )),
     "qemu": {
         "machine": "q35",
         "cpu": "qemu64",
-        "smp": 2,
-        "mem": "2G",
+        "smp": int(qemu_smp),
+        "mem": qemu_mem,
         "firmware": "OVMF",
     },
     "live": {

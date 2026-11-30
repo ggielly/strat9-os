@@ -1,4 +1,4 @@
-import RFB from "https://esm.sh/@novnc/novnc@1.6.0/lib/rfb.js";
+import RFB from "https://esm.sh/gh/novnc/noVNC@v1.6.0/core/rfb.js";
 
 // build.json is served next to this page: <site>/demo/build.json.
 // Any image URL in it is authored relative to the page (<site>/demo/<name>).
@@ -117,11 +117,11 @@ function applyControls() {
     fullscreenBtn.disabled = !rfb;
     cadBtn.disabled = !rfb;
 
-    if (configured) {
+    if (!configured) {
+        setStatus("no live endpoint configured.");
+    } else if (!rfb) {
         if (live.password_required) setStatus("ready \u2014 enter the password, then Connect.");
         else setStatus("ready \u2014 click Connect.");
-    } else {
-        setStatus("no live endpoint configured.");
     }
 }
 
@@ -141,13 +141,13 @@ function connect() {
     rfb.scaleViewport = true;
     rfb.resizeSession = true;
     rfb.addEventListener("connect", () => {
-        setStatus("connected.");
         applyControls();
+        setStatus("connected.");
     });
     rfb.addEventListener("disconnect", (e) => {
         rfb = null;
-        setStatus(e.detail?.clean ? "disconnected." : "disconnected unexpectedly.");
         applyControls();
+        setStatus(e.detail?.clean ? "disconnected." : "disconnected unexpectedly.");
     });
     rfb.addEventListener("securityfailure", (e) => {
         setStatus("security failure: " + (e.detail?.reason || "authentication rejected"));
@@ -159,6 +159,7 @@ function connect() {
         setStatus("password required.");
     });
     applyControls();
+    setStatus("connecting\u2026");
 }
 
 connectBtn.addEventListener("click", connect);
