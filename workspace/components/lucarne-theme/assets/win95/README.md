@@ -15,6 +15,7 @@ of the Windows 95 look, not copies of shipped artwork.
 | `icons/generic{16,32}.rgba` | RGBA8888, blank document |
 | `icons/start{16,32}.rgba` | RGBA8888, generic four-pane window logo (not the Microsoft flag) |
 | `wallpaper/checker.rgba` | RGBA8888, 4x4 tile: two-teal 2px checker (`0x008080` / `0x007878`) |
+| `fonts/` | DejaVu Sans UI font: 8-bit alpha atlases + vendored `.ttf` + `LICENSE.txt` (see `fonts/README.md`) |
 
 The 16x16 icons are the window/title-bar icons; the 32x32 icons are the desktop
 icons and are a 2x nearest-neighbour upscale of the 16x16 art. All of them are

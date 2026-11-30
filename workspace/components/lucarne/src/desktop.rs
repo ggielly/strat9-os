@@ -57,6 +57,8 @@ pub const DEFAULT_BG: u32 = 0x12161E;
 
 /// Drop shadow / bevel margin included in a window's damage rect.
 const SHADOW: i32 = 6;
+/// Double-click window for launching desktop icons, in nanoseconds (500 ms).
+const DOUBLE_CLICK_NS: u64 = 500_000_000;
 /// Bottom-right resize grip, in pixels.
 const GRIP: i32 = 12;
 /// Minimum demo content size.
@@ -102,6 +104,15 @@ pub fn panel_h() -> u32 {
         ThemeKind::Serenity => Serenity.panel_height(),
         ThemeKind::Cde => Cde.panel_height(),
         ThemeKind::Win95 => Win95.panel_height(),
+    }
+}
+
+/// Shadow extent for the active theme: Win95's soft drop shadow reaches
+/// further than the simple bevel margin, so its damage rect is larger.
+fn shadow_margin() -> i32 {
+    match THEME {
+        ThemeKind::Win95 => win95::SHADOW_MARGIN,
+        ThemeKind::Serenity | ThemeKind::Cde => SHADOW,
     }
 }
 
@@ -238,11 +249,12 @@ impl Win {
 
     /// Frame rect grown by the drop shadow, in surface coordinates.
     fn damage_rect(&self) -> Rect {
+        let s = shadow_margin();
         Rect {
-            x: self.x - SHADOW,
-            y: self.y - SHADOW,
-            w: self.w + 2 * SHADOW as u32,
-            h: self.h + 2 * SHADOW as u32,
+            x: self.x - s,
+            y: self.y - s,
+            w: self.w + 2 * s as u32,
+            h: self.h + 2 * s as u32,
         }
     }
 }
@@ -279,6 +291,12 @@ pub struct Desktop {
     pub focus: Option<usize>,
     drag: Option<Drag>,
     overlay: Option<Overlay>,
+    /// Start menu open/closed and the hovered item index.
+    start_menu: bool,
+    menu_hover: Option<usize>,
+    /// Selected desktop icon and the last click time (double-click detection).
+    selected_icon: Option<usize>,
+    last_click_ns: u64,
     screen_w: u32,
     screen_h: u32,
 }
@@ -419,6 +437,28 @@ fn kind_for_icon(name: &'static str) -> WinKind {
     }
 }
 
+/// Window launched by a start-menu item index (0..2 are the enabled entries).
+fn start_menu_kind(index: usize) -> (WinKind, &'static str) {
+    match index {
+        0 => (WinKind::Terminal, "Terminal"),
+        1 => (WinKind::Demo("Demo"), "Demo"),
+        2 => (WinKind::Widgets, "Widgets"),
+        _ => (WinKind::Demo("Demo"), "Demo"),
+    }
+}
+
+/// Window launched by a desktop icon index (matches `win95::DESKTOP_ICONS`).
+fn desktop_icon_kind(index: usize) -> (WinKind, &'static str) {
+    match index {
+        0 => (WinKind::Terminal, "Terminal"),
+        1 => (WinKind::Demo("Files"), "Files"),
+        2 => (WinKind::Demo("Trash"), "Trash"),
+        3 => (WinKind::Demo("Settings"), "Settings"),
+        4 => (WinKind::Demo("Help"), "Help"),
+        _ => (WinKind::Demo("Generic"), "Generic"),
+    }
+}
+
 impl Desktop {
     pub fn new(screen_w: u32, screen_h: u32) -> Self {
         crate::logf(format_args!("[lucarne] wallpaper 4x4 checker (win95)\n"));
@@ -428,6 +468,10 @@ impl Desktop {
             focus: None,
             drag: None,
             overlay: None,
+            start_menu: false,
+            menu_hover: None,
+            selected_icon: None,
+            last_click_ns: 0,
             screen_w,
             screen_h,
         }
@@ -435,6 +479,53 @@ impl Desktop {
 
     fn damage(&self) -> Damage {
         Damage::new(self.screen_w, self.screen_h)
+    }
+
+    /// Full-screen rect, in theme coordinates.
+    fn screen(&self) -> ThemeRect {
+        ThemeRect {
+            x: 0,
+            y: 0,
+            w: self.screen_w,
+            h: self.screen_h,
+        }
+    }
+
+    /// Damage rect of the open start menu, grown by the shadow extent.
+    fn start_menu_damage_rect(&self, menu: ThemeRect) -> Rect {
+        let s = shadow_margin();
+        Rect {
+            x: menu.x - s,
+            y: menu.y - s,
+            w: menu.w + 2 * s as u32,
+            h: menu.h + 2 * s as u32,
+        }
+    }
+
+    /// Damage rect of one desktop icon (icon + label + tint).
+    fn icon_damage_rect(&self, index: usize) -> Rect {
+        let Some(r) = win95::desktop_icon_rect(index) else {
+            return Rect::default();
+        };
+        Rect {
+            x: r.x - 2,
+            y: r.y - 2,
+            w: r.w + 4,
+            h: r.h + 4,
+        }
+    }
+
+    /// Close the start menu (Escape, or clicking outside / on Start again).
+    pub fn close_start_menu(&mut self) -> Damage {
+        let mut dmg = self.damage();
+        if self.start_menu {
+            self.start_menu = false;
+            self.menu_hover = None;
+            if let Some(menu) = win95::start_menu_rect(self.screen(), &win95::START_MENU_ENTRIES) {
+                dmg.add(self.start_menu_damage_rect(menu));
+            }
+        }
+        dmg
     }
 
     fn clamp_x(&self, x: i32, w: u32) -> i32 {
@@ -668,8 +759,9 @@ impl Desktop {
         }
     }
 
-    /// Handle a primary-button press at surface coordinates.
-    pub fn pointer_press(&mut self, px: i32, py: i32) -> Damage {
+    /// Handle a primary-button press at surface coordinates. `now_ns` is the
+    /// event timestamp, used for double-click detection on desktop icons.
+    pub fn pointer_press(&mut self, px: i32, py: i32, now_ns: u64) -> Damage {
         let mut dmg = self.damage();
 
         // The switcher overlay is above everything: a row activates its
@@ -693,6 +785,33 @@ impl Desktop {
             return dmg;
         }
 
+        // The start menu (when open) sits above the panel: a click on an
+        // enabled entry launches it, a click anywhere else closes the menu.
+        if self.start_menu {
+            let screen = self.screen();
+            if let Some(menu) = win95::start_menu_rect(screen, &win95::START_MENU_ENTRIES) {
+                if point_in(menu, px, py) {
+                    if let Some(item) =
+                        win95::start_menu_item_at(menu, &win95::START_MENU_ENTRIES, px, py)
+                    {
+                        let (kind, title) = start_menu_kind(item);
+                        self.start_menu = false;
+                        self.menu_hover = None;
+                        dmg.add(self.start_menu_damage_rect(menu));
+                        let opened = self.open(kind, title);
+                        dmg.merge(opened);
+                    }
+                    // Banner / separator / disabled row: swallow the click.
+                    return dmg;
+                }
+                // Click outside the menu closes it (and is swallowed).
+                self.start_menu = false;
+                self.menu_hover = None;
+                dmg.add(self.start_menu_damage_rect(menu));
+                return dmg;
+            }
+        }
+
         // The panel/taskbar is above every window and never occluded.
         let panel_y = self.screen_h.saturating_sub(panel_h()) as i32;
         if py >= panel_y {
@@ -711,6 +830,17 @@ impl Desktop {
 
             if let Some(launcher) = panel_launcher_rect(screen) {
                 if point_in(launcher, px, py) {
+                    if THEME == ThemeKind::Win95 {
+                        // Start button: toggle the start menu.
+                        self.start_menu = !self.start_menu;
+                        self.menu_hover = None;
+                        if let Some(menu) =
+                            win95::start_menu_rect(screen, &win95::START_MENU_ENTRIES)
+                        {
+                            dmg.add(self.start_menu_damage_rect(menu));
+                        }
+                        return dmg;
+                    }
                     let mut opened = self.open(WinKind::Terminal, "Terminal");
                     opened.add(panel);
                     return opened;
@@ -774,6 +904,30 @@ impl Desktop {
             if THEME == ThemeKind::Cde {
                 if let Some(icon) = cde::desktop_icon_at(px, py) {
                     return self.open(kind_for_icon(icon.name), icon.name);
+                }
+            }
+            // Win95: desktop icons — single click selects, double click
+            // launches, and clicking the empty desktop deselects.
+            if THEME == ThemeKind::Win95 {
+                if let Some(icon) = win95::desktop_icon_at(px, py) {
+                    let is_double = self.selected_icon == Some(icon)
+                        && now_ns.saturating_sub(self.last_click_ns) <= DOUBLE_CLICK_NS;
+                    if is_double {
+                        let (kind, title) = desktop_icon_kind(icon);
+                        self.last_click_ns = 0;
+                        return self.open(kind, title);
+                    }
+                    let old = self.selected_icon;
+                    self.selected_icon = Some(icon);
+                    self.last_click_ns = now_ns;
+                    if let Some(o) = old {
+                        dmg.add(self.icon_damage_rect(o));
+                    }
+                    dmg.add(self.icon_damage_rect(icon));
+                    return dmg;
+                }
+                if let Some(old) = self.selected_icon.take() {
+                    dmg.add(self.icon_damage_rect(old));
                 }
             }
             if let Some(old) = self.focus.take() {
@@ -858,9 +1012,24 @@ impl Desktop {
         });
     }
 
-    /// Absolute pointer motion: move or resize the active drag, if any.
+    /// Absolute pointer motion: move or resize the active drag, if any, and
+    /// update the start-menu hover highlight.
     pub fn pointer_motion(&mut self, px: i32, py: i32) -> Damage {
         let mut dmg = self.damage();
+
+        // Start-menu hover highlight.
+        if self.start_menu {
+            let screen = self.screen();
+            let new_hover = win95::start_menu_rect(screen, &win95::START_MENU_ENTRIES)
+                .and_then(|m| win95::start_menu_item_at(m, &win95::START_MENU_ENTRIES, px, py));
+            if new_hover != self.menu_hover {
+                self.menu_hover = new_hover;
+                if let Some(menu) = win95::start_menu_rect(screen, &win95::START_MENU_ENTRIES) {
+                    dmg.add(self.start_menu_damage_rect(menu));
+                }
+            }
+        }
+
         let Some(drag) = self.drag else {
             return dmg;
         };
@@ -1042,6 +1211,17 @@ fn paint_window(
         }
         ThemeKind::Cde => Cde.paint_window_frame(canvas, frame, title, focused),
         ThemeKind::Win95 => {
+            // Soft drop shadow under the window, blended over the backdrop.
+            win95::paint_drop_shadow(
+                canvas,
+                frame,
+                ThemeRect {
+                    x: 0,
+                    y: 0,
+                    w: canvas.width(),
+                    h: canvas.height(),
+                },
+            );
             Win95.paint_window_frame(canvas, frame, title, focused);
             for (kind, rect) in win95::button_rects(frame) {
                 Win95.paint_title_button(canvas, rect, kind, false, false);
@@ -1339,10 +1519,10 @@ pub fn paint_frame(
             cde::draw_desktop_icons(canvas);
         }
         ThemeKind::Win95 => {
-            // Win95 ignores the wallpaper argument; the two-teal checker is
+            // Win95 ignores the wallpaper argument; the gradient backdrop is
             // the look. Desktop icons are a separate pass, like CDE.
             Win95.paint_desktop(canvas, screen, None);
-            win95::draw_desktop_icons(canvas);
+            win95::draw_desktop_icons(canvas, desktop.selected_icon);
         }
     }
 
@@ -1392,6 +1572,15 @@ pub fn paint_frame(
             // The theme paints desktop 0 active by default; overpaint the
             // four buttons with the real active desktop.
             win95::paint_desktops(canvas, screen, desktop.active_workspace);
+        }
+    }
+
+    // Start menu popup: shadow first (so the body overwrites the interior),
+    // then the menu, above the panel and every window.
+    if desktop.start_menu {
+        if let Some(menu) = win95::start_menu_rect(screen, &win95::START_MENU_ENTRIES) {
+            win95::paint_drop_shadow(canvas, menu, screen);
+            win95::paint_start_menu(canvas, menu, &win95::START_MENU_ENTRIES, desktop.menu_hover);
         }
     }
 
