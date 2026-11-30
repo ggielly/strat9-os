@@ -86,12 +86,12 @@ test-host:
     before_script:
         - source "$HOME/.cargo/env" 2>/dev/null || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && source "$HOME/.cargo/env"
         - rustup show active-toolchain || rustup toolchain install nightly-2026-07-20 --component rust-src llvm-tools
-        - rustup target add x86_64-unknown-linux-gnu 2>/dev/null || true
+        - rustup target add x86_64-unknown-linux-gnu x86_64-unknown-none 2>/dev/null || true
         - if ! command -v cargo-make &> /dev/null && ! cargo make --version &> /dev/null; then cargo install cargo-make; fi
     script:
-        # L0/L1 anti-regression gate: ABI conformance + host-safe crates.
-        # Kernel/no_std components are covered by L3 selftests + L4 QEMU jobs.
-        - cargo make ci-tests
+        # Maximal L0/L1/L2 gate plus the no_std kernel validation build.
+        # QEMU runtime coverage remains in the separate L3/L4 jobs.
+        - cargo make test-max
 
 build-docs:
     stage: build

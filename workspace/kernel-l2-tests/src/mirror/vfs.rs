@@ -37,8 +37,53 @@ pub mod mount {
 
     /// Host stand-in: the runtime mount table is out of scope; tests must
     /// not rely on mounts succeeding.
-    pub fn mount(_path: &str, _scheme: crate::vfs::scheme::DynScheme) -> Result<(), SyscallError> {
+    pub fn mount(
+        _path: &str,
+        _scheme: crate::vfs::scheme::DynScheme,
+        _owner: Option<crate::process::Pid>,
+    ) -> Result<(), SyscallError> {
         Ok(())
+    }
+}
+
+/// Host bulk buffers preserve the VFS scheme API without page-table mappings.
+pub mod bulk {
+    use crate::sync::SpinLock;
+
+    pub const BULK_SIZE: usize = 32 * 1024;
+
+    pub struct BulkHandle {
+        buf: SpinLock<alloc::vec::Vec<u8>>,
+    }
+
+    impl BulkHandle {
+        pub fn new(_server: &crate::process::Task, size: usize) -> Result<Self, &'static str> {
+            Ok(Self {
+                buf: SpinLock::new(alloc::vec![0; size]),
+            })
+        }
+
+        pub fn server_base(&self) -> u64 {
+            self.buf.lock().as_ptr() as u64
+        }
+
+        pub fn size(&self) -> usize {
+            self.buf.lock().len()
+        }
+
+        pub fn copy_to(&self, dest: &mut [u8]) -> usize {
+            let buf = self.buf.lock();
+            let n = dest.len().min(buf.len());
+            dest[..n].copy_from_slice(&buf[..n]);
+            n
+        }
+
+        pub fn copy_from(&self, src: &[u8]) -> usize {
+            let mut buf = self.buf.lock();
+            let n = src.len().min(buf.len());
+            buf[..n].copy_from_slice(&src[..n]);
+            n
+        }
     }
 }
 

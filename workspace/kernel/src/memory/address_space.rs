@@ -202,6 +202,9 @@ pub struct AddressSpace {
     l4_table_virt: VirtAddr,
     /// Whether this is the kernel address space (never freed).
     is_kernel: bool,
+    /// CPUs that have run this address space. Sticky for diagnostic guards:
+    /// loader permission mutation is refused once another CPU has used it.
+    active_cpu_mask: AtomicU32,
     /// Tracked virtual memory regions (key = start address).
     regions: SpinLock<BTreeMap<u64, VirtualMemoryRegion>>,
     /// Tracked effective mappings (key = mapping start address).
@@ -321,6 +324,7 @@ impl AddressSpace {
             cr3_phys,
             l4_table_virt,
             is_kernel: true,
+            active_cpu_mask: AtomicU32::new(0),
             regions: SpinLock::new(BTreeMap::new()),
             effective_mappings: SpinLock::new(BTreeMap::new()),
             owner_pid: AtomicU32::new(0),
@@ -432,6 +436,7 @@ impl AddressSpace {
             cr3_phys: new_l4_phys,
             l4_table_virt: new_l4_virt,
             is_kernel: false,
+            active_cpu_mask: AtomicU32::new(0),
             regions: SpinLock::new(BTreeMap::new()),
             effective_mappings: SpinLock::new(BTreeMap::new()),
             owner_pid: AtomicU32::new(0),
@@ -2097,9 +2102,40 @@ impl AddressSpace {
         }
     }
 
+    /// Return the tracked VMA containing `addr`, if any.
+    ///
+    /// Range arithmetic is checked so malformed or overflowing VMA metadata
+    /// cannot make an address appear contained.
+    pub fn vma_containing(&self, addr: u64) -> Option<VirtualMemoryRegion> {
+        let regions = self.regions.lock();
+        regions.range(..=addr).next_back().and_then(|(_, vma)| {
+            let len = (vma.page_count as u64).checked_mul(vma.page_size.bytes())?;
+            let end = vma.start.checked_add(len)?;
+            (addr >= vma.start && addr < end).then(|| vma.clone())
+        })
+    }
+
     /// Get the physical address of this address space's PML4 table.
     pub fn cr3(&self) -> PhysAddr {
         self.cr3_phys
+    }
+
+    fn current_cpu_bit() -> Option<u32> {
+        let cpu = crate::arch::percpu::current_cpu_index();
+        (cpu < crate::arch::percpu::MAX_CPUS && cpu < u32::BITS as usize).then(|| 1u32 << cpu)
+    }
+
+    /// Diagnostic guard for loader-time permission changes.
+    ///
+    /// The mask is sticky: once this address space has run on a CPU, that bit
+    /// is never cleared. Returns true when any CPU other than the current one
+    /// has run it. An invalid current CPU index is treated conservatively.
+    pub fn is_active_on_remote_cpu(&self) -> bool {
+        let active = self.active_cpu_mask.load(Ordering::Acquire);
+        match Self::current_cpu_bit() {
+            Some(current) => active & !current != 0,
+            None => active != 0,
+        }
     }
 
     /// Switch the CPU to this address space by writing CR3.
@@ -2111,8 +2147,12 @@ impl AddressSpace {
     /// The caller must ensure this address space's page tables are valid and
     /// that the kernel half is correctly mapped.
     pub unsafe fn switch_to(&self) {
+        let cpu_bit = Self::current_cpu_bit();
         let (current_frame, _) = Cr3::read();
         if current_frame.start_address() == self.cr3_phys {
+            if let Some(bit) = cpu_bit {
+                self.active_cpu_mask.fetch_or(bit, Ordering::AcqRel);
+            }
             return; // Already active : skip to avoid TLB flush.
         }
 
@@ -2124,6 +2164,9 @@ impl AddressSpace {
             crate::e9_println!("C");
             Cr3::write(frame, Cr3Flags::empty());
             crate::e9_println!("c");
+        }
+        if let Some(bit) = cpu_bit {
+            self.active_cpu_mask.fetch_or(bit, Ordering::AcqRel);
         }
     }
 

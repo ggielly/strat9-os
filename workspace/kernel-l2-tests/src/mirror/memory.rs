@@ -162,13 +162,11 @@ impl UserSliceRead {
 
     /// SAFETY-reduced host variant: reads directly from the pointer. Tests
     /// must only create slices over live allocations.
-    pub fn read_to_vec(&self) -> Vec<u8> {
+    pub fn read_to_vec(&self) -> Result<Vec<u8>, UserSliceError> {
         if self.len == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        unsafe {
-            core::slice::from_raw_parts(self.ptr as *const u8, self.len).to_vec()
-        }
+        Ok(unsafe { core::slice::from_raw_parts(self.ptr as *const u8, self.len).to_vec() })
     }
 
     pub fn copy_to(&self, dest: &mut [u8]) -> usize {

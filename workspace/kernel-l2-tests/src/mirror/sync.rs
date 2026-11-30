@@ -27,7 +27,6 @@
 
 // Fake IRQ layer replaces kernel/src/sync/irq.rs (x86 cli/sti).
 #[path = "../fake_irq.rs"]
-#[path = "../fake_irq.rs"]
 pub mod irq;
 
 #[path = "../../../kernel/src/sync/fixed_queue.rs"]

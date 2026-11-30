@@ -539,10 +539,8 @@ fn apply_segment_permissions(
     use crate::x86_crate_shim::registers::control::Cr3;
 
     // Defensive: refuse to relax permissions via the loader path once the
-    // address space has been installed on any CPU.  The check is only
-    // meaningful on architectures with a remote-CPU tracking field on
-    // AddressSpace; if such a field is added later, gate the assertion on
-    // its presence.
+    // address space has run on another CPU. AddressSpace keeps a sticky CPU
+    // mask for this diagnostic invariant.
     #[cfg(all(debug_assertions, feature = "elf_loader_assert_remote_active"))]
     {
         if user_as.is_active_on_remote_cpu() {
@@ -776,14 +774,9 @@ fn call_ifunc_resolver(user_as: &AddressSpace, resolver_vaddr: u64) -> Result<u6
     let hhdm_ptr = crate::memory::phys_to_virt(phys.as_u64());
 
     // Runtime safety check: a resolver must live in an executable,
-    // non-writable PT_LOAD.  We re-derive the page flags from the VMA
-    // rather than walking the ELF again so this stays O(1).
-    //
-    // The check is gated on a feature flag because AddressSpace does not
-    // yet expose a public `vma_containing` API.  Until it does, the
-    // check is opt-in via the kernel feature `ifunc_resolver_vma_check`
-    // so production builds do not silently rely on an unexported
-    // helper.
+    // non-writable PT_LOAD. We query the tracked VMA rather than walking the
+    // ELF again so this stays O(1). The check remains opt-in for production
+    // builds via the kernel feature `ifunc_resolver_vma_check`.
     #[cfg(all(debug_assertions, feature = "ifunc_resolver_vma_check"))]
     {
         let page_vaddr = resolver_vaddr & !0xFFF;
