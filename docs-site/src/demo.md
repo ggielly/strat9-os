@@ -31,7 +31,7 @@ The image is deployed on the demo host; the page only knows the build reference
 
 ## Limits
 
-- 8 concurrent sessions (96 MiB of guest RAM each); beyond that the API answers 503.
+- 8 concurrent sessions (128 MiB of guest RAM each); beyond that the API answers 503.
 - Session creation is rate-limited per client address.
 - The guest runs with one vCPU: this build does not boot with two (it stalls after the ring-3
   validation step).
