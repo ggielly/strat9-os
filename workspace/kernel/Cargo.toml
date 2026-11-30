@@ -29,6 +29,10 @@ ifunc_resolver_vma_check = []
 
 mmu_aspace_guard = []
 
+# Sample the interrupted RIP/RBP chain from the LAPIC timer into per-CPU rings.
+# Runtime collection stays disabled until `profile start` is issued.
+profile-sampling = []
+
 # Slab poison + tail canary on every alloc/free (use-after-free and overflow
 # detection). Costs a full-block verify + memset per slab operation.
 heap-poison = ["strat9-slab-core/poison"]
@@ -41,6 +45,7 @@ max-tests = [
     "ifunc_resolver_vma_check",
     "mmu_aspace_guard",
     "heap-poison",
+    "profile-sampling",
 ]
 
 [dependencies]

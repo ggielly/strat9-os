@@ -87,6 +87,12 @@ cwd = "workspace/kernel"
 command = "cargo"
 args = ["build", "--release", "--target", "${KERNEL_TARGET}"]
 
+[tasks.kernel-profile]
+description = "Build the Strat9 kernel with the sampling profiler (release, frame pointers)"
+cwd = "workspace/kernel"
+command = "cargo"
+args = ["build", "--target", "${KERNEL_TARGET}", "--release", "--features", "profile-sampling"]
+
 [tasks.kernel-dev-opt]
 description = "Build the Strat9 kernel (dev-opt profile)"
 cwd = "workspace/kernel"
@@ -218,7 +224,7 @@ dependencies = [
 
 [tasks.test-max]
 description = "Maximal validation gate: compile several hundred exhaustive tests via ci-tests plus the max-feature kernel build"
-dependencies = ["ci-tests", "kernel-test-max"]
+dependencies = ["ci-tests", "kernel-test-max", "kernel-profile"]
 
 [tasks.test-uefi-tools]
 description = "UEFI geometry, packaging failures, serial harness and flamegraph tooling regressions (synthetic fixtures, no builds/QEMU)"

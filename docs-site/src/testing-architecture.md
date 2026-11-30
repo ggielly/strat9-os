@@ -136,8 +136,53 @@ puis lance le harnais). Il n'existe pas de tâche `ci-qemu-tests`.
 
 ### Profiling / flamegraph
 
-Dans le shell kernel, activer le suivi mémoire puis vider 512 événements ;
-rediriger la sortie série de la VM vers `trace.log` :
+Deux profils distincts coexistent :
+
+- **Échantillonneur de piles (timer/frame-pointer)** : le timer interrupt
+  échantillonne la pile dans un anneau par CPU. Les frame pointers sont déjà
+  forcés pour la cible noyau (`workspace/kernel/.cargo/config.toml`) ; la tâche
+  `kernel-profile` active seulement `profile-sampling`.
+- **Flamegraph d'événements/traces** : agrège des échantillons `kind`/RIP
+  explicites, piloté par les commandes `trace ...` (pas de piles matérielles).
+
+#### Échantillonneur de piles
+
+Construire avec `cargo make kernel-profile`, démarrer la VM, puis dans le shell
+kernel :
+
+```sh
+profile start 10
+profile stop
+profile stats
+profile dump 512
+```
+
+L'intervalle est exprimé en ticks du timer : `profile start 10` échantillonne
+toutes les 10 interruptions, soit ~100 Hz lorsque le timer tourne à 100 Hz. Les
+prélèvements concurrents (anneaux par CPU tenus en `try_lock` en contexte
+d'interruption) sont **abandonnés** et comptés dans `dropped` au lieu de
+bloquer. Le coût statique est d'environ **~12 Mio de BSS à 32 CPU** (16 frames
+max par échantillon × 2048 échantillons × 32 anneaux).
+
+Rediriger la sortie série de la VM vers `profile.log` pendant la capture.
+`profile dump` émet déjà des lignes **folded** (`root;cpu=N;pid=N;tid=N;0x...;...
+count`), ce qui correspond directement à l'entrée attendue par
+`profile_html.py` ; aucun pré-traitement n'est nécessaire :
+
+```sh
+python3 -B tools/scripts/profile_html.py html \
+  --input profile.log --output build/profile.html \
+  --symbols kernel.syms --title 'Boot profile'
+```
+
+Les piles **utilisateur** sont volontairement réduites à la feuille (RBP non
+suivi depuis le noyau) ; les piles **noyau** sont plafonnées à 16 frames.
+`kernel.syms` peut être créé avec `nm -n kernel.elf > kernel.syms`.
+
+#### Flamegraph d'événements/traces
+
+Activer le suivi mémoire puis vider 512 événements ; rediriger la sortie série
+de la VM vers `trace.log` :
 
 ```sh
 trace mem on
@@ -153,8 +198,8 @@ tools/scripts/profile-flamegraph.sh trace.log kernel.elf build/trace-flamegraph.
 
 `kernel.syms` peut être créé avec `nm -n kernel.elf > kernel.syms`; le wrapper
 le crée aussi temporairement lorsque `kernel.elf` est fourni. Cette flamegraph
-d'événements/traces agrège des échantillons `kind`/RIP : ce n'est pas un
-échantillonneur de piles matérielles.
+est **basée sur des événements** (samples `kind`/RIP), et non sur le timer ou
+les frame pointers comme l'échantillonneur ci-dessus.
 
 ---
 

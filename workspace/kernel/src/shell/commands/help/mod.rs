@@ -108,6 +108,7 @@ pub fn cmd_help(_args: &[String]) -> Result<(), ShellError> {
     shell_println!("");
     shell_println!("-- Scheduler --");
     shell_println!("  scheduler debug|class|metrics|dump|policy ... ");
+    shell_println!("  profile start [interval]|stop|clear|stats|dump [n]");
 
     shell_println!("");
     shell_println!("-- Graphics --");
