@@ -65,6 +65,7 @@ pub mod memory;
 pub mod namespace;
 pub mod power;
 pub mod process;
+pub mod profiling;
 pub mod rtc_math;
 pub mod shell;
 pub mod silo;

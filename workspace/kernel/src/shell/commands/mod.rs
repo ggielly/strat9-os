@@ -126,6 +126,7 @@ impl CommandRegistry {
         // Scheduler
         registry.register("scheduler", sys::cmd_scheduler);
         registry.register("trace", sys::cmd_trace);
+        registry.register("profile", sys::cmd_profile);
 
         // Graphics
         #[cfg(target_arch = "x86_64")]

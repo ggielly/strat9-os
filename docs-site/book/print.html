@@ -3799,8 +3799,42 @@ puis lance le harnais). Il n'existe pas de tâche <code>ci-qemu-tests</code>.</p
 </tbody></table>
 </div>
 <h3 id="profiling--flamegraph"><a class="header" href="#profiling--flamegraph">Profiling / flamegraph</a></h3>
-<p>Dans le shell kernel, activer le suivi mémoire puis vider 512 événements ;
-rediriger la sortie série de la VM vers <code>trace.log</code> :</p>
+<p>Deux profils distincts coexistent :</p>
+<ul>
+<li><strong>Échantillonneur de piles (timer/frame-pointer)</strong> : le timer interrupt
+échantillonne la pile dans un anneau par CPU. Les frame pointers sont déjà
+forcés pour la cible noyau (<code>workspace/kernel/.cargo/config.toml</code>) ; la tâche
+<code>kernel-profile</code> active seulement <code>profile-sampling</code>.</li>
+<li><strong>Flamegraph d'événements/traces</strong> : agrège des échantillons <code>kind</code>/RIP
+explicites, piloté par les commandes <code>trace ...</code> (pas de piles matérielles).</li>
+</ul>
+<h4 id="Échantillonneur-de-piles"><a class="header" href="#Échantillonneur-de-piles">Échantillonneur de piles</a></h4>
+<p>Construire avec <code>cargo make kernel-profile</code>, démarrer la VM, puis dans le shell
+kernel :</p>
+<pre><code class="language-sh">profile start 10
+profile stop
+profile stats
+profile dump 512
+</code></pre>
+<p>L'intervalle est exprimé en ticks du timer : <code>profile start 10</code> échantillonne
+toutes les 10 interruptions, soit ~100 Hz lorsque le timer tourne à 100 Hz. Les
+prélèvements concurrents (anneaux par CPU tenus en <code>try_lock</code> en contexte
+d'interruption) sont <strong>abandonnés</strong> et comptés dans <code>dropped</code> au lieu de
+bloquer. Le coût statique est d'environ <strong>~12 Mio de BSS à 32 CPU</strong> (16 frames
+max par échantillon × 2048 échantillons × 32 anneaux).</p>
+<p>Rediriger la sortie série de la VM vers <code>profile.log</code> pendant la capture.
+<code>profile dump</code> émet déjà des lignes <strong>folded</strong> (<code>root;cpu=N;pid=N;tid=N;0x...;... count</code>), ce qui correspond directement à l'entrée attendue par
+<code>profile_html.py</code> ; aucun pré-traitement n'est nécessaire :</p>
+<pre><code class="language-sh">python3 -B tools/scripts/profile_html.py html \
+  --input profile.log --output build/profile.html \
+  --symbols kernel.syms --title 'Boot profile'
+</code></pre>
+<p>Les piles <strong>utilisateur</strong> sont volontairement réduites à la feuille (RBP non
+suivi depuis le noyau) ; les piles <strong>noyau</strong> sont plafonnées à 16 frames.
+<code>kernel.syms</code> peut être créé avec <code>nm -n kernel.elf &gt; kernel.syms</code>.</p>
+<h4 id="flamegraph-dévénementstraces"><a class="header" href="#flamegraph-dévénementstraces">Flamegraph d'événements/traces</a></h4>
+<p>Activer le suivi mémoire puis vider 512 événements ; rediriger la sortie série
+de la VM vers <code>trace.log</code> :</p>
 <pre><code class="language-sh">trace mem on
 trace mem dump 512
 </code></pre>
@@ -3810,8 +3844,8 @@ tools/scripts/profile-flamegraph.sh trace.log kernel.elf build/trace-flamegraph.
 </code></pre>
 <p><code>kernel.syms</code> peut être créé avec <code>nm -n kernel.elf &gt; kernel.syms</code>; le wrapper
 le crée aussi temporairement lorsque <code>kernel.elf</code> est fourni. Cette flamegraph
-d'événements/traces agrège des échantillons <code>kind</code>/RIP : ce n'est pas un
-échantillonneur de piles matérielles.</p>
+est <strong>basée sur des événements</strong> (samples <code>kind</code>/RIP), et non sur le timer ou
+les frame pointers comme l'échantillonneur ci-dessus.</p>
 <hr />
 <h2 id="2-matrice-module--couches"><a class="header" href="#2-matrice-module--couches">2. Matrice module → couches</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Module</th><th>L0</th><th>L1</th><th>L2</th><th>L3</th><th>L4</th></tr></thead><tbody>
