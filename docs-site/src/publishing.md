@@ -74,3 +74,22 @@ Two server-side pieces keep the stream alive:
 2. A TLS-terminating WebSocket endpoint in front of websockify — use websockify's own `--cert/--key`, or terminate TLS in nginx and proxy to `127.0.0.1:6080`. Browsers on an HTTPS page only accept `wss://`.
 
 `build/demo/` is the single source of demo assets. `tools/scripts/build-docs-site.sh` re-injects `build/demo/*.json` into `build/docs-site/demo/`, so a later `./publish-doc.sh` (which rsyncs the whole site with `--delete`) does not remove them. Guest images are **not** served from the vhost (its `/var/www/ram_strat9` mount is a 250 MiB tmpfs): upload the ISO as a release asset (GitHub mirror or GitLab package registry) and pass its URL with `--image-url`. Run `./publish-demo.sh` again after each new image to refresh the build reference.
+
+### Demo host
+
+The live guest runs on `strat9-demo` (VM 104, reachable through the edge CT:
+`ssh strat9demo` uses `ProxyJump strat9web`). Update the image and restart:
+
+```bash
+gzip -1 -c build/strat9-os-uefi.img | \
+  ssh strat9demo 'gunzip -c > /var/lib/strat9-demo/strat9-os-uefi.img'
+ssh strat9demo 'sudo systemctl restart strat9-demo-qemu'
+```
+
+Constraints learned the hard way:
+
+- the unit runs `-smp 1`; this build hangs after the ring-3 validation with 2 vCPUs;
+- QEMU's `-vnc 127.0.0.1:0` is the display number, not the port (5900 as expected);
+- no VNC password: the port is loopback-only and the only public path is
+  `wss://demo.strat9-os.org/websockify` behind the edge nginx (`http/1.1`);
+- the guest runs with `-snapshot`, so every restart yields a clean system.
