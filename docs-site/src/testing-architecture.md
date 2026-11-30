@@ -34,8 +34,42 @@ Tout ce qui est logique pure sans dépendance matérielle :
 - math safe (`safe_math`), Unicode, parseurs TOML de boot ;
 - conversions POSIX ↔ Strat9 (musl-compat, relibc shims).
 
-Exécution : `cargo make test-host` (paquet de crates, target `x86_64-unknown-linux-gnu`)
-et `cargo make test-host-alloc` (variantes `alloc`). Les deux doivent rester **verts**.
+Exécution : `cargo make test-host` (target `x86_64-unknown-linux-gnu`, options
+`--all-targets --all-features`) et `cargo make test-host-alloc` (variantes
+`alloc`). Les deux doivent rester **verts**. `test-host` couvre :
+
+- `strat9-abi`, `strate-fs-abstraction`, `strat9-syscall`, `alloc-freelist` ;
+- `nic-queues`, `net-core`, `driver-net-proto`, `intel-ethernet` ;
+- `strat9-bus-drivers`, `strat9-elf-core`, `init-config`, `input-protocol` ;
+- `strat9-keymap`, `terminal-core`, `vasistas-protocol`, `ansi-sgr`, `fbsurface` ;
+- `strat9-ipc-core`, `input-client`, `iwlwifi-ax201`, `lucarne-theme` ;
+- `strat9-slab-core`, `vasistas-backend`, `vasistas-core`.
+
+Les binaires `no_std` qui définissent leur propre `panic` ou
+`#[alloc_error_handler]` restent exclus : le harness de test `std` entre en
+conflit avec ces lang items. Leurs modules purs doivent passer par une crate
+ombre hôte dédiée.
+
+### Mode maximal explicite
+
+`cargo make test-max` agrège `ci-tests` et `kernel-test-max`, sans dupliquer les
+listes de tests. `kernel-test-max` compile `strat9-kernel` pour
+`${KERNEL_TARGET}` avec la feature `max-tests` :
+
+```text
+selftest
+iommu-activate
+elf_loader_assert_remote_active
+ifunc_resolver_vma_check
+mmu_aspace_guard
+heap-poison
+```
+
+Cette feature est opt-in : le build de production par défaut reste inchangé.
+La commande directe suivante n'est pas une tâche CI :
+`cargo check --target x86_64-unknown-none --tests --features max-tests`.
+La cible `no_std` ne fournit pas le crate `test` requis par le harness standard
+(`E0463: can't find crate for 'test'`).
 
 ### L2 — Tests unitaires `no_std` sur hôte
 
@@ -108,9 +142,8 @@ puis lance le harnais). Il n'existe pas de tâche `ci-qemu-tests`.
 
 \* via la crate ombre L2 ou l'extraction `pure`.
 
-> `strat9-bus-drivers` a une suite de tests hôte de 37 tests répartie sur 7 fichiers,
-> mais son crate **ne figure pas** dans la liste de paquets de `test-host`. Ces tests
-> ne sont donc pas dans le gate CI actuel.
+> `strat9-bus-drivers` est désormais inclus dans `test-host` : sa suite hôte de
+> 37 tests répartie sur 7 fichiers entre dans le gate CI.
 
 ---
 
@@ -142,17 +175,29 @@ test  →  test-qemu  →  build  →  release
 
 | Stage | Jobs | Contenu |
 |-------|------|---------|
-| `test` | `test-host` | `cargo make test-host` |
+| `test` | `test-host` | `cargo make test-max` |
 | `test` | `build-docs` | Construction du site de documentation |
 | `test-qemu` | `build-selftest-iso` | `tools/ci/build-selftest-iso.sh` sur un runner taggé `[qemu, kvm, proxmox]` |
 | `test-qemu` | `qemu-proxmox` | `./tools/scripts/qemu-selftest.sh --iso … --timeout 180` — `allow_failure: true` |
 | `build` | `build-os-release` | Image de release |
 | `release` | `release-latest` | Publication |
 
-Le kernel compilé avec `--features selftest` est construit par `kernel-test`,
-qui est **volontairement exclu de `ci-tests`** tant que le pin
-`nightly-2026-07-20` n'est pas confirmé vert ; il reste couvert par le job
-`qemu-proxmox`.
+Le job bloquant `test-host` installe les cibles `x86_64-unknown-linux-gnu` et
+`x86_64-unknown-none`, puis exécute `cargo make test-max`. Cet agrégat reprend
+`ci-tests` (`test-host`, `test-host-alloc`, `test-kernel-l2`, `test-s9vm`,
+`test-uefi-tools`) et ajoute `kernel-test-max`. La compilation kernel maximale
+fait donc partie du gate ; `kernel-test` avec seulement `selftest` reste une
+commande dédiée. `test-s9vm` utilise aussi `--all-targets --all-features`.
+
+Limites constatées sur l'état actuel du dépôt :
+
+- `test-kernel-l2` compile de nouveau, mais reste bloqué par la fixture
+  `boot_toml::tests::test_escape_sequences` (`workspace/kernel/src/boot/toml.rs:275`),
+  qui encode deux antislashs au runtime alors que le test attend une nouvelle
+  ligne. La correction de cette fixture est hors du scope accordé ; les options
+  `--all-targets --all-features` ne sont donc pas encore activées.
+- Le harness `no_std` direct reste indisponible (`E0463`, cf. section L1) ; aucune
+  tâche `kernel-check-tests-max` cassée n'est ajoutée.
 
 **Point à surveiller.** Le stage `build` construit encore la release via
 `cargo make uboot-image-release`, c'est-à-dire par le chemin U-Boot marqué
@@ -169,8 +214,9 @@ utilise. Voir `docs/mr-u-boot-replacement.md`.
    la question ne se pose plus que pour les modules qui restent couplés à l'arch.
 2. **QEMU en CI** : le runner Proxmox est provisionné et `qemu-proxmox` est en
    `allow_failure`. Faut-il le rendre bloquant ?
-3. **`test-host` incomplet** : ajouter `strat9-bus-drivers` (37 tests) à la liste
-   de paquets, et décider du sort des crates sans suite hôte.
+3. **Tests des binaires `no_std` restants** : extraire leurs modules purs dans
+   des crates ombres hôte dédiées, plutôt que de compiler leurs binaires avec le
+   harness `std` et ses conflits `panic_impl`/`alloc_error_handler`.
 4. **Chemins morts** : `tools/scripts/rebuild-and-test.sh` assemble encore
    `bootloader/asm/x86_64/stage2.asm` par un chemin inexistant et cible le flux
    BIOS retiré ; `tools/scripts/test-boot.sh` démarre une image brute sans

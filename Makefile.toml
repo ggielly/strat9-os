@@ -75,6 +75,12 @@ cwd = "workspace/kernel"
 command = "cargo"
 args = ["build", "--target", "${KERNEL_TARGET}", "--features", "selftest"]
 
+[tasks.kernel-test-max]
+description = "Build the Strat9 kernel with every opt-in validation feature"
+cwd = "workspace/kernel"
+command = "cargo"
+args = ["build", "--target", "${KERNEL_TARGET}", "--features", "max-tests"]
+
 [tasks.kernel-release]
 description = "Build the Strat9 kernel (release profile)"
 cwd = "workspace/kernel"
@@ -108,12 +114,14 @@ args = ["fmt", "--all"]
 # =============================================================================
 
 [tasks.test-host]
-description = "Run all host-safe unit tests (L1): ABI, fs-abstraction, parsers"
+description = "Run all host-safe tests (L1) across every target and feature"
 command = "cargo"
 args = [
     "test",
     "--target",
     "x86_64-unknown-linux-gnu",
+    "--all-targets",
+    "--all-features",
     "-p",
     "strat9-abi",
     "-p",
@@ -130,6 +138,38 @@ args = [
     "driver-net-proto",
     "-p",
     "intel-ethernet",
+    "-p",
+    "strat9-bus-drivers",
+    "-p",
+    "strat9-elf-core",
+    "-p",
+    "init-config",
+    "-p",
+    "input-protocol",
+    "-p",
+    "strat9-keymap",
+    "-p",
+    "terminal-core",
+    "-p",
+    "vasistas-protocol",
+    "-p",
+    "ansi-sgr",
+    "-p",
+    "fbsurface",
+    "-p",
+    "strat9-ipc-core",
+    "-p",
+    "input-client",
+    "-p",
+    "iwlwifi-ax201",
+    "-p",
+    "lucarne-theme",
+    "-p",
+    "strat9-slab-core",
+    "-p",
+    "vasistas-backend",
+    "-p",
+    "vasistas-core",
 ]
 
 [tasks.test-host-alloc]
@@ -151,13 +191,13 @@ args = [
 description = "L2: real kernel pure modules (buddy, sync, IPC rings, namespace) on host"
 cwd = "workspace/kernel-l2-tests"
 command = "cargo"
-args = ["test", "--target", "x86_64-unknown-linux-gnu"]
+args = ["test", "--target", "x86_64-unknown-linux-gnu", "--all-targets", "--all-features"]
 
 [tasks.test-s9vm]
 description = "L2 s9vm: host tests for the s9vm virtualization core (caps, control block, second-level tables, exits)"
 cwd = "workspace/s9vm-tests"
 command = "cargo"
-args = ["test"]
+args = ["test", "--all-targets", "--all-features"]
 
 [tasks.ci-tests]
 description = "Full CI gate: host tests, kernel L2 mirror and UEFI tooling regressions"
@@ -168,6 +208,10 @@ dependencies = [
     "test-s9vm",
     "test-uefi-tools",
 ]
+
+[tasks.test-max]
+description = "Maximal validation gate: ci-tests plus the max-feature kernel build"
+dependencies = ["ci-tests", "kernel-test-max"]
 
 [tasks.test-uefi-tools]
 description = "UEFI geometry, packaging failures and serial harness (synthetic fixtures, no builds/QEMU)"
