@@ -297,7 +297,7 @@ RSYNC_SSH="ssh -p ${VHOST_SSH_PORT} -o BatchMode=yes -o ConnectTimeout=10"
 rsync -az -e "${RSYNC_SSH}" docs-site/book/demo.html "${VHOST_SSH_ALIAS}:${VHOST_REMOTE_PATH}/demo.html"
 # Page assets (js/css) come from the mdBook output; stage them next to build.json
 # so a single rsync (with --delete) publishes a coherent demo/ directory.
-cp -f docs-site/book/demo/* build/demo/
+cp -a docs-site/book/demo/. build/demo/
 # Runtime files in build/demo (OVMF vars, pids, monitor socket) are not payload.
 if [[ "${WITH_IMAGE}" -eq 1 ]]; then
     IMAGE_EXCLUDES=()
