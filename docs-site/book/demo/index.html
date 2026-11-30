@@ -119,7 +119,7 @@ async function startSession() {
   startBtn.disabled = true;
   stopBtn.disabled = true;
   el("placeholder").hidden = true;
-  setStatus("creating a VM…");
+  setStatus("waiting for a free slot (up to 20 s)…");
   let res;
   try {
     res = await fetch(`${API}/api/session`, { method: "POST", mode: "cors" });
@@ -143,6 +143,8 @@ async function startSession() {
   rfb = new RFB(screenEl, url);
   rfb.scaleViewport = true;
   rfb.resizeSession = true;
+  rfb.compressionLevel = 2;
+  rfb.qualityLevel = 6;
   rfb.addEventListener("connect", () => {
     setStatus("connected", "ok");
     startBtn.disabled = true;
