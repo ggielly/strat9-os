@@ -27,8 +27,8 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-MAX_SESSIONS = int(os.environ.get("DEMO_MAX_SESSIONS", "3"))
-GUEST_MEM = os.environ.get("DEMO_GUEST_MEM", "1G")
+MAX_SESSIONS = int(os.environ.get("DEMO_MAX_SESSIONS", "8"))
+GUEST_MEM = os.environ.get("DEMO_GUEST_MEM", "128M")
 VNC_BASE = 5900
 WS_BASE = 7000
 TTL = int(os.environ.get("DEMO_SESSION_TTL", "600"))

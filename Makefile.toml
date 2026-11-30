@@ -114,7 +114,7 @@ args = ["fmt", "--all"]
 # =============================================================================
 
 [tasks.test-host]
-description = "Run all host-safe tests (L1) across every target and feature"
+description = "Run all host-safe L1 tests with all features, including exhaustive init-config and fbsurface suites"
 command = "cargo"
 args = [
     "test",
@@ -188,33 +188,40 @@ args = [
 ]
 
 [tasks.test-kernel-l2]
-description = "L2: real kernel pure modules (buddy, sync, IPC rings, namespace) on host"
+description = "L2: real kernel modules on host, including exhaustive buddy, percpu-registry, framebuffer and trace-ring suites"
 cwd = "workspace/kernel-l2-tests"
 command = "cargo"
 args = ["test", "--target", "x86_64-unknown-linux-gnu", "--all-targets", "--all-features"]
 
 [tasks.test-s9vm]
-description = "L2 s9vm: host tests for the s9vm virtualization core (caps, control block, second-level tables, exits)"
+description = "L2 s9vm: exhaustive SMP host tests for the virtualization core (caps, control block, second-level tables, exits)"
 cwd = "workspace/s9vm-tests"
 command = "cargo"
 args = ["test", "--all-targets", "--all-features"]
 
+[tasks.test-bootloader]
+description = "Exhaustive bootloader host tests: memory map, plan, page tables, ELF, module names, CPU, PAT and GOP"
+cwd = "workspace/bootloader-tests"
+command = "cargo"
+args = ["test", "--all-targets", "--all-features"]
+
 [tasks.ci-tests]
-description = "Full CI gate: host tests, kernel L2 mirror and UEFI tooling regressions"
+description = "Full CI gate: exhaustive host/kernel/SMP/bootloader suites plus UEFI and flamegraph tooling regressions"
 dependencies = [
     "test-host",
     "test-host-alloc",
     "test-kernel-l2",
     "test-s9vm",
+    "test-bootloader",
     "test-uefi-tools",
 ]
 
 [tasks.test-max]
-description = "Maximal validation gate: ci-tests plus the max-feature kernel build"
+description = "Maximal validation gate: compile several hundred exhaustive tests via ci-tests plus the max-feature kernel build"
 dependencies = ["ci-tests", "kernel-test-max"]
 
 [tasks.test-uefi-tools]
-description = "UEFI geometry, packaging failures and serial harness (synthetic fixtures, no builds/QEMU)"
+description = "UEFI geometry, packaging failures, serial harness and flamegraph tooling regressions (synthetic fixtures, no builds/QEMU)"
 command = "python3"
 args = [
     "-B",
