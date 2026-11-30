@@ -1143,6 +1143,7 @@ fn map_page_in_space(
         x86_crate_shim::structures::paging::{Mapper, Page},
     };
 
+    let _user_copy_lock = crate::memory::userslice::user_copy_lock().lock();
     let page = Page::<Size4KiB>::containing_address(VirtAddr::new(target_va));
     let phys_frame = PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(frame_phys));
 
@@ -1194,6 +1195,7 @@ fn unmap_page_in_space(target_va: u64, address_space: &AddressSpace) {
         x86_crate_shim::structures::paging::{Mapper, Page},
     };
 
+    let _user_copy_lock = crate::memory::userslice::user_copy_lock().lock();
     let page = Page::<Size4KiB>::containing_address(VirtAddr::new(target_va));
     let mut mapper = unsafe { address_space.mapper() };
 

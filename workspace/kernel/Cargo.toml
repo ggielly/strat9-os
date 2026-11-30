@@ -31,7 +31,7 @@ mmu_aspace_guard = []
 
 # Slab poison + tail canary on every alloc/free (use-after-free and overflow
 # detection). Costs a full-block verify + memset per slab operation.
-heap-poison = []
+heap-poison = ["strat9-slab-core/poison"]
 
 [dependencies]
 lru = { version = "0.12", default-features = false, features = ["hashbrown"] }
@@ -62,6 +62,7 @@ strat9-abi = { workspace = true }
 strat9-elf-core = { workspace = true }
 fbsurface = { workspace = true }
 ansi-sgr = { workspace = true }
+strat9-slab-core = { workspace = true }
 ####
 # strat9 components
 component = { path = "libs/component" }

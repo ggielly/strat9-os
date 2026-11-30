@@ -661,12 +661,12 @@ pub struct BarWindow {
 impl BarWindow {
     /// End address (exclusive) of the window.
     pub const fn end(&self) -> u64 {
-        self.base + self.size
+        self.base.saturating_add(self.size)
     }
 
     /// True when `gpa` falls inside the window.
     pub const fn contains(&self, gpa: u64) -> bool {
-        gpa >= self.base && gpa < self.end()
+        gpa >= self.base && gpa - self.base < self.size
     }
 }
 
@@ -866,6 +866,20 @@ impl VirtioCommonConfig {
 
     pub const fn device_features(&self) -> u64 {
         self.device_features
+    }
+
+    /// Keeps `VIRTIO_BLK_F_RO` coherent with the block device's access mode.
+    pub fn set_block_read_only(&mut self, read_only: bool) -> bool {
+        if self.device_type != virtio_device_type::BLOCK {
+            return false;
+        }
+        if read_only {
+            self.device_features |= virtio_features::BLOCK_RO;
+        } else {
+            self.device_features &= !virtio_features::BLOCK_RO;
+            self.driver_features &= !virtio_features::BLOCK_RO;
+        }
+        true
     }
 
     pub const fn driver_features(&self) -> u64 {
@@ -1242,6 +1256,11 @@ impl VirtioPciDevice {
             isr: 0,
             notifications: Vec::with_capacity(MAX_PENDING_NOTIFICATIONS),
         })
+    }
+
+    /// Keeps the offered block read-only feature coherent with device policy.
+    pub fn set_block_read_only(&mut self, read_only: bool) -> bool {
+        self.common.set_block_read_only(read_only)
     }
 
     /// All five virtio vendor capabilities, in transport order.
@@ -1676,7 +1695,11 @@ impl PciFunction {
         if !matches!(size, 1 | 2 | 4) {
             return None;
         }
-        if !self.bar_covers(bar, offset) {
+        let end = offset.checked_add(u64::from(size))?;
+        if !self.bar_covers(bar, offset)
+            || end > self.bar(bar).map_or(0, |bar| bar.size())
+            || offset / 4 != (end - 1) / 4
+        {
             return None;
         }
         if bar != 0 {
@@ -1720,7 +1743,13 @@ impl PciFunction {
         if !matches!(size, 1 | 2 | 4) {
             return false;
         }
-        if !self.bar_covers(bar, offset) {
+        let Some(end) = offset.checked_add(u64::from(size)) else {
+            return false;
+        };
+        if !self.bar_covers(bar, offset)
+            || end > self.bar(bar).map_or(0, |bar| bar.size())
+            || offset / 4 != (end - 1) / 4
+        {
             return false;
         }
         if bar != 0 {
@@ -1915,8 +1944,12 @@ impl PciHostBridge {
         Ok(())
     }
 
-    /// Adds a virtio function at `slot` function 0 with the default INTA
-    /// interrupt line from the routing table.
+    /// Adds the standalone virtio transport model at `slot` function 0.
+    ///
+    /// This model records notifications but does not own a queue engine. The
+    /// machine therefore does not call this by default; an integrator exposing
+    /// such a function must service [`VirtioPciDevice::take_notifications`] and
+    /// publish completions itself.
     pub fn add_virtio(&mut self, slot: u8, device_type: u8) -> Result<PciAddress, PciError> {
         let address = PciAddress::bus0(slot, 0)?;
         let mut function = PciFunction::new_virtio(address, device_type)?;
@@ -2073,7 +2106,10 @@ impl PciHostBridge {
         }
         let window = *self.memory_map.find(gpa)?;
         let offset = gpa - window.base;
-        if offset + u64::from(size) > window.size {
+        let Some(end) = offset.checked_add(u64::from(size)) else {
+            return None;
+        };
+        if end > window.size {
             return None;
         }
         self.function_mut(window.address)?
@@ -2090,7 +2126,10 @@ impl PciHostBridge {
             return false;
         };
         let offset = gpa - window.base;
-        if offset + u64::from(size) > window.size {
+        let Some(end) = offset.checked_add(u64::from(size)) else {
+            return false;
+        };
+        if end > window.size {
             return false;
         }
         let Some(function) = self.function_mut(window.address) else {
@@ -2107,7 +2146,10 @@ impl PciHostBridge {
                 let Some(bar) = function.bar(index) else {
                     continue;
                 };
-                if bar.kind() == BarKind::Io || !bar.programmed() {
+                if bar.kind() == BarKind::Io
+                    || !bar.programmed()
+                    || bar.address().checked_add(bar.size()).is_none()
+                {
                     continue;
                 }
                 windows.push(BarWindow {

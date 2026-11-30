@@ -71,6 +71,8 @@ pub struct DmaChannel {
     pub mode: u8,
     /// True while the channel is masked.
     pub masked: bool,
+    /// True once the programmed transfer reached zero remaining bytes.
+    pub exhausted: bool,
 }
 
 impl DmaChannel {
@@ -79,9 +81,20 @@ impl DmaChannel {
         (self.page as u32) << 16 | self.address as u32
     }
 
-    /// Number of bytes left in the transfer (`count + 1`).
+    /// Number of bytes left in the transfer (`count + 1` while active).
+    ///
+    /// An exhausted channel reports zero instead of wrapping back to 65,536.
     pub const fn remaining(&self) -> u32 {
-        self.count as u32 + 1
+        if self.exhausted {
+            0
+        } else {
+            self.count as u32 + 1
+        }
+    }
+
+    /// True when no bytes remain in the programmed transfer.
+    pub const fn is_exhausted(&self) -> bool {
+        self.exhausted
     }
 
     /// True when the mode register selected a memory-to-device transfer.
@@ -103,6 +116,7 @@ pub struct Dma {
     mode: [u8; 8],
     masked: [bool; 8],
     channel_page: [u8; 8],
+    exhausted: [bool; 8],
 }
 
 impl Dma {
@@ -118,6 +132,7 @@ impl Dma {
             mode: [0; 8],
             masked: [true; 8],
             channel_page: [0; 8],
+            exhausted: [false; 8],
         }
     }
 
@@ -138,7 +153,7 @@ impl Dma {
         match port {
             0x00..=0x0F => {
                 self.master[usize::from(port)] = value;
-                self.write_master_register(port, value);
+                self.write_register(0, port, value);
             }
             0x81..=0x8F => {
                 self.page[usize::from(port - MASTER_PAGE_BASE)] = value;
@@ -146,7 +161,11 @@ impl Dma {
                     self.channel_page[usize::from(channel)] = value;
                 }
             }
-            0xC0..=0xDF => self.slave[usize::from(port - SLAVE_BASE)] = value,
+            0xC0..=0xDF => {
+                let offset = port - SLAVE_BASE;
+                self.slave[usize::from(offset)] = value;
+                self.write_register(1, offset, value);
+            }
             _ => {}
         }
     }
@@ -164,28 +183,38 @@ impl Dma {
             page: self.channel_page[index],
             mode: self.mode[index],
             masked: self.masked[index],
+            exhausted: self.exhausted[index],
         })
     }
 
     /// Advances a channel after `transferred` bytes moved.
     ///
-    /// The 8237 increments the address and decrements the count; the model
-    /// wraps both like the 16-bit hardware registers.
+    /// The address increments by the bytes actually accepted, never by an
+    /// over-report. The count becomes terminal at exactly zero remaining bytes;
+    /// later completions are ignored until address/count programming or a
+    /// controller clear resets the channel.
     pub fn complete(&mut self, index: usize, transferred: u32) {
         if index >= 8 {
             return;
         }
         let controller = if index < CHANNELS { 0 } else { 1 };
         let slot = index % CHANNELS;
-        let address = self.address[controller][slot];
-        self.address[controller][slot] =
-            (u32::from(address).wrapping_add(transferred) & 0xFFFF) as u16;
+        if self.exhausted[index] {
+            return;
+        }
         let count = self.count[controller][slot];
-        let remaining = u32::from(count).saturating_sub(transferred);
-        self.count[controller][slot] = if transferred > u32::from(count) {
+        let capacity = u32::from(count) + 1;
+        let moved = transferred.min(capacity);
+        if moved == 0 {
+            return;
+        }
+        let address = self.address[controller][slot];
+        self.address[controller][slot] = address.wrapping_add(moved as u16);
+        self.exhausted[index] = moved == capacity;
+        self.count[controller][slot] = if self.exhausted[index] {
             0
         } else {
-            remaining as u16
+            count - moved as u16
         };
     }
 
@@ -194,45 +223,53 @@ impl Dma {
         CHANNELS
     }
 
-    /// Applies the master register file writes that carry channel semantics.
-    fn write_master_register(&mut self, port: u16, value: u8) {
+    /// Applies the register-file writes that carry channel semantics.
+    fn write_register(&mut self, controller: usize, port: u16, value: u8) {
         match port {
             // Address (even) and count (odd) registers, two bytes each.
             0x00..=0x07 => {
-                let channel = usize::from((port - 0x00) >> 1);
+                let slot = usize::from((port - 0x00) >> 1);
+                let channel = controller * CHANNELS + slot;
                 let is_count = port & 1 != 0;
-                let high = self.flip_flop[0];
+                let high = self.flip_flop[controller];
                 let register = if is_count {
-                    &mut self.count[0][channel]
+                    &mut self.count[controller][slot]
                 } else {
-                    &mut self.address[0][channel]
+                    &mut self.address[controller][slot]
                 };
                 if high {
                     *register = (*register & 0x00FF) | (u16::from(value) << 8);
                 } else {
                     *register = (*register & 0xFF00) | u16::from(value);
                 }
-                self.flip_flop[0] = !high;
+                self.exhausted[channel] = false;
+                self.flip_flop[controller] = !high;
             }
             // Clear flip-flop.
-            0x0C => self.flip_flop[0] = false,
-            // Master clear: same as a hardware reset of the controller.
+            0x0C => self.flip_flop[controller] = false,
+            // Master clear: same as a hardware reset of this controller.
             0x0D => {
-                self.master = [0; 16];
-                self.address[0] = [0; CHANNELS];
-                self.count[0] = [0; CHANNELS];
-                self.mode[..CHANNELS].fill(0);
-                self.masked[..CHANNELS].fill(true);
-                self.flip_flop[0] = false;
+                if controller == 0 {
+                    self.master = [0; 16];
+                } else {
+                    self.slave = [0; 32];
+                }
+                let first = controller * CHANNELS;
+                self.address[controller] = [0; CHANNELS];
+                self.count[controller] = [0; CHANNELS];
+                self.mode[first..first + CHANNELS].fill(0);
+                self.masked[first..first + CHANNELS].fill(true);
+                self.exhausted[first..first + CHANNELS].fill(false);
+                self.flip_flop[controller] = false;
             }
             // Single-channel mask.
             0x0A => {
-                let channel = usize::from(value & 0x03);
+                let channel = controller * CHANNELS + usize::from(value & 0x03);
                 self.masked[channel] = value & 0x04 != 0;
             }
             // Mode register.
             0x0B => {
-                let channel = usize::from(value & 0x03);
+                let channel = controller * CHANNELS + usize::from(value & 0x03);
                 self.mode[channel] = value;
             }
             _ => {}

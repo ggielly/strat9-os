@@ -38,7 +38,7 @@ pub const VMCB_SIZE: usize = 4096;
 
 /// Control-area offsets.
 pub mod ctl {
-    /// Intercept CR reads (u16) / writes (u16).
+    /// Intercept CR reads/writes (u32).
     pub const INTERCEPT_CR: usize = 0x000;
     /// Intercept DR reads (u16) / writes (u16).
     pub const INTERCEPT_DR: usize = 0x004;
@@ -133,6 +133,12 @@ pub mod save {
     pub const SYSENTER_EIP: usize = BASE + 0x238;
     pub const CR2: usize = BASE + 0x240;
     pub const G_PAT: usize = BASE + 0x268;
+}
+
+/// CR-access intercept bits (offset `0x000`): low half reads, high half writes.
+pub mod intercept_cr {
+    pub const CR8_READ: u32 = 1 << 8;
+    pub const CR8_WRITE: u32 = 1 << (16 + 8);
 }
 
 /// Intercept vector 3 bits (offset `0x00C`).
@@ -439,7 +445,14 @@ impl Vmcb {
     /// `attrib` uses the VMCB packed format: bits 0-7 = type/S/DPL/P,
     /// bits 8-11 = AVL/L/D/B/G (the access-rights byte followed by the
     /// flags nibble of a descriptor).
-    pub fn write_segment(&mut self, offset: usize, selector: u16, attrib: u16, limit: u32, base: u64) {
+    pub fn write_segment(
+        &mut self,
+        offset: usize,
+        selector: u16,
+        attrib: u16,
+        limit: u32,
+        base: u64,
+    ) {
         self.write16(offset, selector);
         self.write16(offset + 2, attrib);
         self.write32(offset + 4, limit);

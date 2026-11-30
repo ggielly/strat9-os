@@ -553,6 +553,7 @@ fn apply_segment_permissions(
     }
 
     let pte_flags = flags.to_page_flags();
+    let _user_copy_lock = crate::memory::userslice::user_copy_lock().lock();
     // SAFETY: loader owns this AddressSpace during image construction.
     let mut mapper = unsafe { user_as.mapper() };
     for i in 0..page_count {

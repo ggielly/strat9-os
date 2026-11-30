@@ -229,3 +229,15 @@ fn read_back_command_latches_several_channels() {
     assert_eq!(pit.read(CH1), 0x80);
     assert_eq!(pit.read(CH1), 0x00);
 }
+
+#[test]
+fn huge_periodic_advance_is_constant_work_and_wraps_the_count() {
+    let mut pit = Pit::new();
+    pit.write(CMD, 0x34); // channel 0, mode 2, binary
+    write_count(&mut pit, CH0, 1);
+    assert!(pit.advance(u64::MAX));
+    assert!(pit.irq_level());
+    pit.write(CMD, 0x00);
+    assert_eq!(pit.read(CH0), 1);
+    assert_eq!(pit.read(CH0), 0);
+}

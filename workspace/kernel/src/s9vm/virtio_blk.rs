@@ -37,7 +37,8 @@
 use alloc::{vec, vec::Vec};
 
 use super::virtio::{
-    apply_status, DeviceFeatures, QueueMemory, QueueNotify, QueueState, SplitQueue,
+    apply_status, DeviceFeatures, QueueBudget, QueueMemory, QueueNotify, QueueState, SplitQueue,
+    MAX_HEADS_PER_NOTIFY,
 };
 
 // ---------------------------------------------------------------------------
@@ -205,6 +206,12 @@ impl VirtioBlk {
     /// privileged kernel toggle after the guest has been stopped.
     pub fn set_read_only(&mut self, read_only: bool) {
         self.read_only = read_only;
+        let mut offered = (u64::from(feature_hi::VERSION_1) << 32) | u64::from(feature_lo::FLUSH);
+        if read_only {
+            offered |= u64::from(feature_lo::RO);
+        }
+        self.features.set_device_offer(offered);
+        self.status &= !(status::FEATURES_OK | status::DRIVER_OK);
     }
 
     /// Number of 512-byte sectors.
@@ -219,7 +226,12 @@ impl VirtioBlk {
 
     /// Writes `data` at `sector`, zero-padding the last partial sector.
     pub fn write_sector(&mut self, sector: u64, data: &[u8]) -> bool {
-        let start = (sector as usize) * SECTOR_SIZE;
+        let Some(start) = sector.checked_mul(SECTOR_SIZE as u64) else {
+            return false;
+        };
+        let Some(start) = usize::try_from(start).ok() else {
+            return false;
+        };
         let Some(end) = start.checked_add(SECTOR_SIZE) else {
             return false;
         };
@@ -228,6 +240,7 @@ impl VirtioBlk {
         }
         let length = core::cmp::min(data.len(), SECTOR_SIZE);
         self.disk[start..start + length].copy_from_slice(&data[..length]);
+        self.disk[start + length..end].fill(0);
         true
     }
 
@@ -398,11 +411,12 @@ impl VirtioBlk {
             return 0;
         };
         let mut completed = 0u32;
-        while completed < 32 {
+        let mut budget = QueueBudget::new();
+        while completed < MAX_HEADS_PER_NOTIFY {
             let Ok(Some(head)) = queue.pop_available(memory) else {
                 break;
             };
-            let Ok(chain) = queue.chain(memory, head) else {
+            let Ok(chain) = queue.chain_budgeted(memory, head, &mut budget) else {
                 break;
             };
             let written = self.execute(memory, &chain);
@@ -431,7 +445,10 @@ impl VirtioBlk {
         }
         // Header is the first descriptor and must be device-readable.
         let header = chain[0];
-        if header.writable() || header.len < HEADER_SIZE as u32 {
+        if header.writable()
+            || header.len < HEADER_SIZE as u32
+            || !memory.gpa_range_valid(header.addr, u64::from(header.len))
+        {
             self.last_status = request_status::IO_ERROR;
             return 0;
         }
@@ -464,86 +481,122 @@ impl VirtioBlk {
             self.last_status = request_status::IO_ERROR;
             return 0;
         }
-
-        // Read-only mode: a write request is rejected without inspecting the
-        // data buffers and without touching the disk. The status byte is still
-        // published so the driver can complete the request.
+        if !matches!(request_type, request::IN | request::OUT | request::FLUSH) {
+            self.last_status = request_status::UNSUPPORTED;
+            let _ = memory.write_gpa(status_descriptor.addr, &[request_status::UNSUPPORTED]);
+            return 0;
+        }
         if self.read_only && request_type == request::OUT {
-            let _ = memory.write_gpa(status_descriptor.addr, &[request_status::IO_ERROR]);
             self.last_status = request_status::IO_ERROR;
+            let _ = memory.write_gpa(status_descriptor.addr, &[request_status::IO_ERROR]);
             return 0;
         }
 
-        // Data descriptors are the ones between the header and the status.
-        let data_end = chain.len() - 1;
-        let mut written = 0u32;
-        let mut offset = (sector as usize) * SECTOR_SIZE;
-        let mut ok = true;
-        for descriptor in &chain[1..data_end] {
-            if descriptor.len == 0 {
-                continue;
+        let data = &chain[1..chain.len() - 1];
+        let mut data_len = 0u64;
+        for descriptor in data {
+            let Some(length) = data_len.checked_add(u64::from(descriptor.len)) else {
+                self.last_status = request_status::IO_ERROR;
+                let _ = memory.write_gpa(status_descriptor.addr, &[request_status::IO_ERROR]);
+                return 0;
+            };
+            data_len = length;
+        }
+
+        let mut start = 0u64;
+        if request_type != request::FLUSH {
+            let Some(address) = sector.checked_mul(SECTOR_SIZE as u64) else {
+                self.last_status = request_status::IO_ERROR;
+                let _ = memory.write_gpa(status_descriptor.addr, &[request_status::IO_ERROR]);
+                return 0;
+            };
+            let Some(end) = address.checked_add(data_len) else {
+                self.last_status = request_status::IO_ERROR;
+                let _ = memory.write_gpa(status_descriptor.addr, &[request_status::IO_ERROR]);
+                return 0;
+            };
+            // Prevalidate the whole request. A short read is an I/O error, not
+            // a successful partial transfer.
+            if end > self.disk.len() as u64 {
+                self.last_status = request_status::IO_ERROR;
+                let _ = memory.write_gpa(status_descriptor.addr, &[request_status::IO_ERROR]);
+                return 0;
             }
-            let length = descriptor.len as usize;
-            match request_type {
-                request::IN => {
-                    if !descriptor.writable() {
-                        ok = false;
-                        break;
-                    }
-                    if offset >= self.disk.len() {
-                        // The request starts past the end of the disk.
-                        ok = false;
-                        break;
-                    }
-                    let available = self.disk.len() - offset;
-                    let count = core::cmp::min(length, available);
-                    let mut buffer = vec![0u8; count];
-                    buffer.copy_from_slice(&self.disk[offset..offset + count]);
-                    if !memory.write_gpa(descriptor.addr, &buffer) {
-                        ok = false;
-                        break;
-                    }
-                    offset += count;
-                    written += count as u32;
+            for descriptor in data {
+                if descriptor.writable() != (request_type == request::IN)
+                    || !memory.gpa_range_valid(descriptor.addr, u64::from(descriptor.len))
+                {
+                    self.last_status = request_status::IO_ERROR;
+                    let _ = memory.write_gpa(status_descriptor.addr, &[request_status::IO_ERROR]);
+                    return 0;
                 }
-                request::OUT => {
-                    let mut buffer = vec![0u8; length];
-                    if !memory.read_gpa(descriptor.addr, &mut buffer) {
+            }
+            start = address;
+        }
+
+        let Ok(mut offset) = usize::try_from(start) else {
+            self.last_status = request_status::IO_ERROR;
+            let _ = memory.write_gpa(status_descriptor.addr, &[request_status::IO_ERROR]);
+            return 0;
+        };
+        let mut written = 0u32;
+        let mut ok = true;
+        let mut buffer = [0u8; SECTOR_SIZE];
+        for descriptor in data {
+            let mut done = 0usize;
+            while done < descriptor.len as usize {
+                let count = core::cmp::min(descriptor.len as usize - done, SECTOR_SIZE);
+                let address = match descriptor.addr.checked_add(done as u64) {
+                    Some(address) => address,
+                    None => {
                         ok = false;
                         break;
                     }
-                    let available = self.disk.len().saturating_sub(offset);
-                    let count = core::cmp::min(length, available);
-                    if count != length {
+                };
+                match request_type {
+                    request::IN => {
+                        buffer[..count].copy_from_slice(&self.disk[offset..offset + count]);
+                        if !memory.write_gpa(address, &buffer[..count]) {
+                            ok = false;
+                            break;
+                        }
+                        offset += count;
+                        let Some(total) = written.checked_add(count as u32) else {
+                            ok = false;
+                            break;
+                        };
+                        written = total;
+                    }
+                    request::OUT => {
+                        if !memory.read_gpa(address, &mut buffer[..count]) {
+                            ok = false;
+                            break;
+                        }
+                        self.disk[offset..offset + count].copy_from_slice(&buffer[..count]);
+                        offset += count;
+                    }
+                    request::FLUSH => {}
+                    _ => {
                         ok = false;
                         break;
                     }
-                    self.disk[offset..offset + count].copy_from_slice(&buffer);
-                    offset += count;
                 }
-                request::FLUSH => {}
-                _ => {
-                    ok = false;
-                    break;
-                }
+                done += count;
+            }
+            if !ok {
+                break;
             }
         }
 
-        // A request that runs past the end of the disk is an I/O error.
-        if offset > self.disk.len() {
-            ok = false;
-        }
         let status_byte = if ok {
             request_status::OK
-        } else if request_type != request::IN
-            && request_type != request::OUT
-            && request_type != request::FLUSH
-        {
-            request_status::UNSUPPORTED
         } else {
             request_status::IO_ERROR
         };
-        let _ = memory.write_gpa(status_descriptor.addr, &[status_byte]);
+        if !memory.write_gpa(status_descriptor.addr, &[status_byte]) {
+            self.last_status = request_status::IO_ERROR;
+            return 0;
+        }
         self.last_status = status_byte;
         written
     }

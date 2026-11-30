@@ -61,7 +61,7 @@ pub fn sys_sigaction(signum: u64, act_ptr: u64, oact_ptr: u64) -> Result<u64, Sy
 
         if act_ptr != 0 {
             let user = UserSliceRead::new(act_ptr, mem::size_of::<SigActionRaw>())?;
-            let bytes = user.read_to_vec();
+            let bytes = user.read_to_vec()?;
             if bytes.len() != mem::size_of::<SigActionRaw>() {
                 return Err(SyscallError::InvalidArgument);
             }
@@ -140,7 +140,7 @@ pub fn sys_sigaltstack(ss_ptr: u64, old_ss_ptr: u64) -> Result<u64, SyscallError
         // If ss_ptr is not null, update the stack.
         if ss_ptr != 0 {
             let user = UserSliceRead::new(ss_ptr, 24)?;
-            let bytes = user.read_to_vec();
+            let bytes = user.read_to_vec()?;
             if bytes.len() != 24 {
                 return Err(SyscallError::InvalidArgument);
             }
@@ -443,7 +443,7 @@ pub fn sys_setitimer(
     // Set new value if provided
     if new_value_ptr != 0 {
         let user = UserSliceRead::new(new_value_ptr, mem::size_of::<ITimerVal>())?;
-        let bytes = user.read_to_vec();
+        let bytes = user.read_to_vec()?;
         if bytes.len() != mem::size_of::<ITimerVal>() {
             return Err(SyscallError::InvalidArgument);
         }
@@ -498,7 +498,7 @@ pub fn sys_rt_sigreturn(frame: &mut super::SyscallFrame) -> Result<u64, SyscallE
     let sig_frame_addr = user_rsp - 8; // RET popped the restorer, back up to frame start
 
     let user = UserSliceRead::new(sig_frame_addr, frame_size)?;
-    let bytes = user.read_to_vec();
+    let bytes = user.read_to_vec()?;
     if bytes.len() != frame_size {
         return Err(SyscallError::Fault);
     }

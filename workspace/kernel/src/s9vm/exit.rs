@@ -364,6 +364,12 @@ pub const fn default_action(class: ExitClass) -> ExitAction {
 
 /// Validity bit of the "VM-entry interruption information" field (`0x4016`).
 pub const ENTRY_INTERRUPT_VALID: u32 = 1 << 31;
+
+/// True while a VM-entry event is still armed.
+pub const fn entry_event_pending(info: u32) -> bool {
+    info & ENTRY_INTERRUPT_VALID != 0
+}
+
 /// "External interrupt" type in the entry field (bits 10:8 = 0).
 pub const ENTRY_INTERRUPT_TYPE_EXTERNAL: u32 = 0;
 /// "Deliver an error code" bit of the entry field.

@@ -49,9 +49,11 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use super::caps::HwCaps;
-use super::svm_caps::{self, SvmCaps, SvmCapsError};
-use super::InitError;
+use super::{
+    caps::HwCaps,
+    svm_caps::{self, SvmCaps, SvmCapsError},
+    InitError,
+};
 use crate::memory::frame::{FrameAllocOptions, FramePurpose, PhysFrame};
 
 /// Maximum number of tracked CPUs (aligned with `percpu::MAX_CPUS`).
@@ -320,6 +322,11 @@ core::arch::global_asm!(
     // free rdx through the stack to reach the GuestGprs pointer.
     "    push rdx",
     "    mov rdx, [rsp + 24]",
+    // Save the guest VMCB (including DR7) before clearing breakpoints for
+    // host code. Guest RAX is already in that VMCB.
+    "    vmsave rax",
+    "    xor eax, eax",
+    "    mov dr7, rax",
     "    mov [rdx + 0],   rbx",
     "    mov [rdx + 8],   rcx",
     "    mov [rdx + 24],  rsi",
@@ -335,8 +342,6 @@ core::arch::global_asm!(
     "    mov [rdx + 104], r15",
     "    pop rax",
     "    mov [rdx + 16],  rax",
-    "    mov rax, [rsp]",
-    "    vmsave rax",
     "    mov rax, [rsp + 8]",
     "    vmload rax",
     "    stgi",

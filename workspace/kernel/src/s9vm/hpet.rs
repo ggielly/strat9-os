@@ -445,12 +445,17 @@ impl Hpet {
             if timer.expired || !timer.armed {
                 continue;
             }
-            let distance = timer.comparator.wrapping_sub(previous);
-            let matched = if distance == 0 {
-                true
+            let comparison_counter = if timer.config & TIMER_64BIT_MODE != 0 {
+                previous
             } else {
-                distance <= ticks
+                u64::from(previous as u32)
             };
+            let distance = if timer.config & TIMER_64BIT_MODE != 0 {
+                timer.comparator.wrapping_sub(comparison_counter)
+            } else {
+                u64::from((timer.comparator as u32).wrapping_sub(comparison_counter as u32))
+            };
+            let matched = distance <= ticks;
             if !matched {
                 continue;
             }
@@ -469,6 +474,9 @@ impl Hpet {
                 timer.comparator = timer
                     .comparator
                     .wrapping_add(expirations.wrapping_mul(period));
+                if timer.config & TIMER_64BIT_MODE == 0 {
+                    timer.comparator &= 0xFFFF_FFFF;
+                }
             } else {
                 // One-shot: stops until the comparator is written again.
                 timer.expired = true;
@@ -522,13 +530,22 @@ impl Hpet {
     /// Applies a comparator write and re-arms the timer.
     fn write_comparator(&mut self, index: usize, comparator: u64) {
         let mut timer = self.timers[index];
-        timer.comparator = comparator;
+        timer.comparator = if timer.config & TIMER_64BIT_MODE != 0 {
+            comparator
+        } else {
+            comparator & 0xFFFF_FFFF
+        };
         timer.armed = true;
         timer.expired = false;
         if timer.config & TIMER_PERIODIC != 0 {
             // Periodic reload: the distance to the comparator at the time of
             // the write is the period added at every expiration.
-            let period = comparator.wrapping_sub(self.counter);
+            let counter = if timer.config & TIMER_64BIT_MODE != 0 {
+                self.counter
+            } else {
+                u64::from(self.counter as u32)
+            };
+            let period = timer.comparator.wrapping_sub(counter);
             timer.period = period.max(1);
         }
         self.timers[index] = timer;
@@ -540,10 +557,18 @@ impl Hpet {
         let was_periodic = timer.config & TIMER_PERIODIC != 0;
         timer.config = (timer.config & !TIMER_WRITABLE) | (value & TIMER_WRITABLE);
         let is_periodic = timer.config & TIMER_PERIODIC != 0;
+        if timer.config & TIMER_64BIT_MODE == 0 {
+            timer.comparator &= 0xFFFF_FFFF;
+        }
         if is_periodic && !was_periodic {
             // Periodic mode just enabled: derive the reload period from the
             // comparator written by the guest.
-            let period = timer.comparator.wrapping_sub(self.counter);
+            let counter = if timer.config & TIMER_64BIT_MODE != 0 {
+                self.counter
+            } else {
+                u64::from(self.counter as u32)
+            };
+            let period = timer.comparator.wrapping_sub(counter);
             timer.period = period.max(1);
             timer.expired = false;
             timer.armed = true;

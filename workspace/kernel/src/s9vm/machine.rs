@@ -35,6 +35,7 @@
 
 use super::{
     apic::LocalApic,
+    backend::VcpuOps,
     cpuid::CpuidPolicy,
     emulate::{
         self, isa_gsi, pulse_device_line, Devices, EmuError, GuestContext, MemoryView, PhysMemory,
@@ -42,7 +43,6 @@ use super::{
     exit::ExitClass,
     pit,
     vcpu::ExitInfo,
-    backend::VcpuOps,
 };
 
 /// Length in bytes of the `CPUID` instruction (`0F A2`).
@@ -281,9 +281,7 @@ impl Machine {
             }
         }
         // The high-precision event timer counts at its nominal 14.31818 MHz.
-        // Its interrupt lines are not routed yet: the counter is what a guest
-        // reads as a time source, and the timer events are recorded in the
-        // interrupt status register for a guest that polls it.
+        // Comparator events drive a dedicated, level-triggered platform GSI.
         let hpet_ticks = if tsc_hz == 0 {
             cycles
         } else {
@@ -292,6 +290,8 @@ impl Machine {
         };
         if hpet_ticks > 0 {
             let _ = self.devices.hpet.advance_ticks(hpet_ticks);
+            self.devices
+                .sync_interrupt_lines(core::slice::from_mut(apic), 0);
         }
     }
 
@@ -313,11 +313,18 @@ impl Machine {
     /// Services the device receive queues against the current guest memory.
     ///
     /// Called before a guest entry: input and frames queued by the user side
-    /// are moved into the driver's available buffers.
+    /// are moved into the driver's available buffers, then device lines are
+    /// routed through the world's I/O APIC into every APIC in `apics`.
+    /// Legacy/PIC vectors are additionally injected into `current_apic`.
     ///
     /// # Safety
     /// The control block must be loaded and the guest must not be running.
-    pub unsafe fn service_devices<V: VcpuOps>(&mut self, vcpu: &mut V) {
+    pub unsafe fn service_devices<V: VcpuOps>(
+        &mut self,
+        vcpu: &mut V,
+        apics: &mut [LocalApic],
+        current_apic: usize,
+    ) {
         let Self {
             devices,
             memory,
@@ -330,7 +337,14 @@ impl Machine {
             vcpu.paging_enabled(),
         );
         devices.console.service_rx(&mut view);
+        devices.console.service_tx(&mut view);
+        devices.blk.service_requests(&mut view);
         devices.net.service_rx(&mut view);
+        devices.net.service_tx(&mut view);
+        // RX/TX used entries and level-triggered chipset devices update every
+        // vCPU through the I/O APIC; legacy/PIC delivery also targets the
+        // currently entering vCPU.
+        devices.sync_interrupt_lines(apics, current_apic);
     }
 
     /// Tries to consume an exit by replaying the faulting instruction against

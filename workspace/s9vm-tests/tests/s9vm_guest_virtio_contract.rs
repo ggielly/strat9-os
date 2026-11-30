@@ -35,16 +35,7 @@
 
 extern crate alloc;
 
-mod kernel {
-    #[path = "../../../kernel/src/s9vm/virtio.rs"]
-    pub mod virtio;
-    #[path = "../../../kernel/src/s9vm/virtio_blk.rs"]
-    pub mod virtio_blk;
-    #[path = "../../../kernel/src/s9vm/virtio_console.rs"]
-    pub mod virtio_console;
-    #[path = "../../../kernel/src/s9vm/virtio_net.rs"]
-    pub mod virtio_net;
-}
+mod kernel;
 
 #[path = "../../guest/s9vm-guest/src/virtio.rs"]
 mod virtio;

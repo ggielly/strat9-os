@@ -2,7 +2,12 @@
 name = "alloc-freelist"
 version = "0.1.0"
 edition = "2021"
-license = "GPL-3.0-or-later"
+license = "Apache-2.0"
+authors = ["Guillaume Gielly <guillaume@gielly.fr>"]
+description = "Minimal no_std free-list allocator macro for fixed-size static heaps."
+repository = "https://github.com/strat9-os/strat9-os"
+homepage = "https://www.strat9-os.org"
+readme = "README.md"
 
 [lib]
 name = "alloc_freelist"

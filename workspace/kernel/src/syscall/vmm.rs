@@ -20,15 +20,12 @@
  * Copyright (C) 2023-26 Guillaume Gielly
  */
 
-//! s9vm : handlers for the `SYS_VMM_*` syscalls (ABI block 560–589).
+//! s9vm : handlers for the `SYS_VMM_*` syscalls (ABI block 560–593).
 //!
 //! P0 scope: management of the world registry (`CREATE`, `DESTROY`,
 //! `INFO`) and the execution surface driven by the injected exits. The
-//! appended P1 calls `LIST` (584) and `STATS` (585) expose the world registry
-//! and the cumulative engine counters without growing `VmmInfo`; `LOAD_IMAGE`
-//! (586) and `ACPI` (587) prepare a guest, and the per-vCPU introspection pair
-//! `VCPU_LIST` (588) / `VCPU_REGS` (589) publishes the vCPU snapshot and
-//! register block.
+//! appended calls enumerate worlds/vCPUs, load images/modules/disks, configure
+//! CPU/IOMMU/device state, and publish the guest boot hand-off.
 //! The calls that depend on guest execution (`MAP_MEM`, `SET_REGS`, `RUN`,
 //! `INJECT_IRQ`, `EXIT_HANDLER`, `IRQ_WAIT`) are implemented by the vCPU
 //! layer; their ABI is frozen.
@@ -52,8 +49,9 @@ use crate::{
         vm::{self, VmError},
     },
     silo,
+    sync::{FixedQueue, SpinLock},
 };
-use alloc::vec;
+use alloc::{vec, vec::Vec};
 use strat9_abi::vmm::{
     iommu_flags, state, vcpu_flags, VmmCpuidPolicy, VmmImageInfo, VmmInfo, VmmIommuMap, VmmRegs,
     VmmVcpuInfo, VmmWorldEntry, VmmWorldStats, VMM_ABI_VERSION, VMM_CMDLINE_MAX,
@@ -78,6 +76,32 @@ const RUN_TIMEOUT_NS: u64 = 10_000_000_000;
 /// The bytes are copied into a temporary kernel buffer before the loader parses
 /// them, so this bound also protects kernel memory.
 const MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Budget for each world/vCPU teardown wait. The syscall ABI has no timeout
+/// argument, so this is the single tunable policy value.
+pub const DESTROY_TIMEOUT_NS: u64 = 1_000_000_000;
+
+const _: () = assert!(VMM_MODULE_MAX_BYTES <= crate::memory::userslice::MAX_USER_SLICE_LEN);
+
+/// Serializes capability publication with world/vCPU destruction.
+///
+/// This remains a spinlock internally; acquire it with
+/// [`crate::sync::lock_mutex`] so contention sleeps. The guard intentionally
+/// remains held across bounded teardown waits. Lock order is
+/// `VMM_LIFECYCLE -> IOMMU_OP_LOCK`; never acquire in reverse.
+static VMM_LIFECYCLE: spin::Mutex<()> = spin::Mutex::new(());
+
+#[derive(Clone, Copy, Debug)]
+enum PendingDestroy {
+    World(u64),
+    Vcpu(u64),
+}
+
+// More than the maximum number of world + vCPU objects. The queue is fixed-size
+// because last-reference capability release can run under the scheduler lock.
+const PENDING_DESTROY_CAPACITY: usize = 4096;
+static PENDING_DESTROYS: SpinLock<FixedQueue<PendingDestroy, PENDING_DESTROY_CAPACITY>> =
+    SpinLock::new(FixedQueue::new());
 
 /// Maximum number of entries written by one `SYS_VMM_LIST` call.
 ///
@@ -118,7 +142,122 @@ const VCPU_OWNER: CapPermissions = CapPermissions {
 /// `CREATE` remains a silo administration operation: creating a world is
 /// not covered by an existing capability.
 fn require_control() -> Result<(), SyscallError> {
+    drain_pending_destruction();
     silo::require_silo_admin()
+}
+
+/// Queue last-reference world/vCPU teardown for a safe context.
+pub(crate) fn defer_resource_destroy(resource_type: ResourceType, resource: u64) {
+    let pending = match resource_type {
+        ResourceType::Vmm => PendingDestroy::World(resource),
+        ResourceType::Vcpu => PendingDestroy::Vcpu(resource),
+        _ => return,
+    };
+    if PENDING_DESTROYS.lock().push_back(pending).is_err() {
+        log::error!(
+            "[vmm] deferred destruction queue full; leaking {:?} {}",
+            resource_type,
+            resource
+        );
+    }
+}
+
+fn requeue_pending_destroy(pending: PendingDestroy) {
+    if PENDING_DESTROYS.lock().push_back(pending).is_err() {
+        log::error!(
+            "[vmm] deferred destruction queue full; dropping retry {:?}",
+            pending
+        );
+    }
+}
+
+/// Destroy queued objects outside scheduler/capability-table locks.
+///
+/// VMM syscall and `/dev/vmm` entry points call this before doing new work.
+/// Each entry present at the start of the call is attempted at most once;
+/// retryable failures are queued for the next hook.
+pub fn drain_pending_destruction() {
+    let pending_count = PENDING_DESTROYS.lock().len();
+    for _ in 0..pending_count {
+        let Some(pending) = PENDING_DESTROYS.lock().pop_front() else {
+            break;
+        };
+        let _lifecycle = crate::sync::lock_mutex(&VMM_LIFECYCLE);
+        let retry = match pending {
+            PendingDestroy::World(world) => match destroy_world_bounded(world) {
+                Ok(()) => None,
+                Err(error @ (SyscallError::TimedOut | SyscallError::Again))
+                    if vm::get(world).is_some() =>
+                {
+                    log::warn!(
+                        "[vmm] deferred world {} destruction retry queued: {:?}",
+                        world,
+                        error
+                    );
+                    Some(pending)
+                }
+                Err(error) => {
+                    log::warn!(
+                        "[vmm] deferred world {} destruction failed: {:?}",
+                        world,
+                        error
+                    );
+                    None
+                }
+            },
+            PendingDestroy::Vcpu(vcpu) => match destroy_vcpu_bounded(vcpu) {
+                Ok(()) => None,
+                Err(error @ (SyscallError::TimedOut | SyscallError::Again))
+                    if vm::get_vcpu_regs(vcpu).is_some() =>
+                {
+                    log::warn!(
+                        "[vmm] deferred vCPU {} destruction retry queued: {:?}",
+                        vcpu,
+                        error
+                    );
+                    Some(pending)
+                }
+                Err(error) => {
+                    log::warn!(
+                        "[vmm] deferred vCPU {} destruction failed: {:?}",
+                        vcpu,
+                        error
+                    );
+                    None
+                }
+            },
+        };
+        if let Some(pending) = retry {
+            requeue_pending_destroy(pending);
+        }
+    }
+}
+
+fn destroy_world_bounded(world: u64) -> Result<(), SyscallError> {
+    match vm::destroy_timeout(world, DESTROY_TIMEOUT_NS) {
+        Some(_) => Ok(()),
+        None if vm::get(world).is_some() => Err(SyscallError::TimedOut),
+        None => Err(SyscallError::NotFound),
+    }
+}
+
+fn destroy_vcpu_bounded(vcpu: u64) -> Result<(), SyscallError> {
+    // Success means the slot was removed; an error while it remains registered
+    // is retryable without forfeiting cleanup.
+    match vm::destroy_vcpu_timeout(vcpu, DESTROY_TIMEOUT_NS) {
+        Ok(()) => Ok(()),
+        Err(_) if vm::get_vcpu_regs(vcpu).is_some() => Err(SyscallError::Again),
+        Err(_) => Err(SyscallError::NotFound),
+    }
+}
+
+fn revoke_vcpu_handles(vcpus: &[u64]) {
+    let Some(task) = current_task_clone() else {
+        return;
+    };
+    // SAFETY: the capability table is internally synchronized.
+    let capabilities = unsafe { &*task.process.capabilities.get() };
+    let _ = capabilities.remove_resources(ResourceType::Vcpu, vcpus);
 }
 
 /// Installs a capability in the current task and returns its handle.
@@ -128,8 +267,11 @@ fn install_handle(
     permissions: CapPermissions,
 ) -> Result<u64, SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let capability =
-        get_capability_manager().create_capability(resource_type, resource as usize, permissions);
+    let capability = get_capability_manager().create_unregistered_capability(
+        resource_type,
+        resource as usize,
+        permissions,
+    );
     // SAFETY: the task's capability table is protected by the
     // `CapabilityTable` API; the pattern is identical to the other kernel
     // handle creations.
@@ -172,11 +314,13 @@ fn revoke_handle(handle: u64) {
 
 /// Resolves a world handle (`ResourceType::Vmm`).
 fn vmm_world(handle: u64, required: CapPermissions) -> Result<u64, SyscallError> {
+    drain_pending_destruction();
     resolve_handle(handle, ResourceType::Vmm, required)
 }
 
 /// Resolves a vCPU handle (`ResourceType::Vcpu`).
 fn vcpu_target(handle: u64, required: CapPermissions) -> Result<u64, SyscallError> {
+    drain_pending_destruction();
     resolve_handle(handle, ResourceType::Vcpu, required)
 }
 
@@ -197,15 +341,23 @@ fn read_struct<T: Copy>(ptr: u64) -> Result<T, SyscallError> {
     Ok(unsafe { core::ptr::read_unaligned(raw.as_ptr() as *const T) })
 }
 
-fn write_struct<T: Copy>(ptr: u64, value: &T) -> Result<(), SyscallError> {
-    if ptr == 0 {
+fn struct_bytes<T: Copy>(value: &T) -> &[u8] {
+    // SAFETY: `value` is a valid reference and `T: Copy`; all bit patterns may
+    // be inspected as bytes.
+    unsafe {
+        core::slice::from_raw_parts(value as *const T as *const u8, core::mem::size_of::<T>())
+    }
+}
+
+fn write_struct_to<T: Copy>(
+    out: &UserSliceWrite,
+    offset: usize,
+    value: &T,
+) -> Result<(), SyscallError> {
+    let copied = out.copy_from_offset(offset, struct_bytes(value));
+    if copied != core::mem::size_of::<T>() {
         return Err(SyscallError::Fault);
     }
-    let size = core::mem::size_of::<T>();
-    let slice = UserSliceWrite::new(ptr, size)?;
-    // SAFETY: read of `size` bytes from a valid reference.
-    let bytes = unsafe { core::slice::from_raw_parts(value as *const T as *const u8, size) };
-    slice.copy_from(bytes);
     Ok(())
 }
 
@@ -231,7 +383,7 @@ pub fn sys_vmm_create(name_ptr: u64, name_len: u64, silo_id: u64) -> Result<u64,
     match install_handle(ResourceType::Vmm, record.id, VMM_OWNER) {
         Ok(handle) => Ok(handle),
         Err(error) => {
-            let _ = vm::destroy(record.id);
+            let _ = destroy_world_bounded(record.id);
             Err(error)
         }
     }
@@ -239,12 +391,20 @@ pub fn sys_vmm_create(name_ptr: u64, name_len: u64, silo_id: u64) -> Result<u64,
 
 /// SYS_VMM_DESTROY (561): destroys a world.
 pub fn sys_vmm_destroy(vmm_handle: u64) -> Result<u64, SyscallError> {
+    drain_pending_destruction();
+    let _lifecycle = crate::sync::lock_mutex(&VMM_LIFECYCLE);
     let required = CapPermissions {
         revoke: true,
         ..VMM_OWNER
     };
-    let world = vmm_world(vmm_handle, required)?;
-    vm::destroy(world).ok_or(SyscallError::NotFound)?;
+    let world = resolve_handle(vmm_handle, ResourceType::Vmm, required)?;
+    let vcpus: Vec<u64> = vm::vcpu_snapshots(world)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|snapshot| snapshot.id)
+        .collect();
+    destroy_world_bounded(world)?;
+    revoke_vcpu_handles(&vcpus);
     revoke_handle(vmm_handle);
     Ok(0)
 }
@@ -252,7 +412,8 @@ pub fn sys_vmm_destroy(vmm_handle: u64) -> Result<u64, SyscallError> {
 /// SYS_VMM_MAP_MEM (562): maps guest RAM into a world.
 ///
 /// `perms`: bits 1 = read, 2 = write, 4 = execute (0 = read).
-/// `memtype`: 0 = write-back (the only type supported for now).
+/// `memtype`: must be 0 (write-back). Other EPT memory types are rejected until
+/// the engine actually programs them.
 pub fn sys_vmm_map_mem(
     vmm_id: u64,
     gpa: u64,
@@ -266,11 +427,8 @@ pub fn sys_vmm_map_mem(
     };
     let world = vmm_world(vmm_id, required)?;
     let caps = s9vm::detect().ok_or(SyscallError::NotSupported)?;
-    if perms > 0b111 || memtype > 6 {
+    if perms > 0b111 || memtype != 0 {
         return Err(SyscallError::InvalidArgument);
-    }
-    if memtype != 0 && memtype != 6 {
-        return Err(SyscallError::NotSupported);
     }
     vm::map_memory(world, &caps, gpa, len, perms as u32, memtype as u8).map_err(map_vm_error)
 }
@@ -294,26 +452,36 @@ pub fn sys_vmm_get_regs(vcpu_handle: u64, regs_ptr: u64) -> Result<u64, SyscallE
         ..CapPermissions::none()
     };
     let vcpu = vcpu_target(vcpu_handle, required)?;
+    let out = UserSliceWrite::new(regs_ptr, core::mem::size_of::<VmmRegs>())?;
     let regs = vm::get_vcpu_regs(vcpu).ok_or(SyscallError::NotFound)?;
-    write_struct(regs_ptr, &regs)?;
+    write_struct_to(&out, 0, &regs)?;
     Ok(0)
 }
 
 /// SYS_VMM_CREATE_VCPU (570): creates a logical vCPU in a world.
 pub fn sys_vmm_create_vcpu(vmm_handle: u64, apic_id: u64) -> Result<u64, SyscallError> {
+    drain_pending_destruction();
+    let _lifecycle = crate::sync::lock_mutex(&VMM_LIFECYCLE);
     let required = CapPermissions {
         write: true,
         ..CapPermissions::none()
     };
-    let world = vmm_world(vmm_handle, required)?;
-    if apic_id > u32::MAX as u64 {
+    let world = resolve_handle(vmm_handle, ResourceType::Vmm, required)?;
+    if apic_id > u8::MAX as u64 {
         return Err(SyscallError::InvalidArgument);
+    }
+    if vm::vcpu_snapshots(world)
+        .unwrap_or_default()
+        .iter()
+        .any(|snapshot| snapshot.apic_id == apic_id as u32)
+    {
+        return Err(SyscallError::AlreadyExists);
     }
     let vcpu = vm::create_vcpu(world, apic_id as u32).map_err(map_vcpu_error)?;
     match install_handle(ResourceType::Vcpu, vcpu, VCPU_OWNER) {
         Ok(handle) => Ok(handle),
         Err(error) => {
-            let _ = vm::destroy_vcpu(vcpu);
+            let _ = destroy_vcpu_bounded(vcpu);
             Err(error)
         }
     }
@@ -321,14 +489,14 @@ pub fn sys_vmm_create_vcpu(vmm_handle: u64, apic_id: u64) -> Result<u64, Syscall
 
 /// SYS_VMM_DESTROY_VCPU (571): destroys a logical vCPU.
 pub fn sys_vmm_destroy_vcpu(vcpu_handle: u64) -> Result<u64, SyscallError> {
+    drain_pending_destruction();
+    let _lifecycle = crate::sync::lock_mutex(&VMM_LIFECYCLE);
     let required = CapPermissions {
         revoke: true,
         ..VCPU_OWNER
     };
-    let vcpu = vcpu_target(vcpu_handle, required)?;
-    if !vm::destroy_vcpu(vcpu) {
-        return Err(SyscallError::NotFound);
-    }
+    let vcpu = resolve_handle(vcpu_handle, ResourceType::Vcpu, required)?;
+    destroy_vcpu_bounded(vcpu)?;
     revoke_handle(vcpu_handle);
     Ok(0)
 }
@@ -379,11 +547,15 @@ pub fn sys_vmm_exit_handler(vmm_handle: u64, event_ptr: u64) -> Result<u64, Sysc
         ..CapPermissions::none()
     };
     let world = vmm_world(vmm_handle, required)?;
+    let out = UserSliceWrite::new(
+        event_ptr,
+        core::mem::size_of::<strat9_abi::vmm::VmmExitEvent>(),
+    )?;
     let event = match vm::pop_exit(world) {
         Ok(event) => event,
         Err(()) => return Ok(0),
     };
-    write_struct(event_ptr, &event)?;
+    write_struct_to(&out, 0, &event)?;
     Ok(1)
 }
 
@@ -626,10 +798,10 @@ pub fn sys_vmm_console_output(
         return Err(SyscallError::InvalidArgument);
     }
     let mut bytes = alloc::vec![0u8; len as usize];
+    let out = UserSliceWrite::new(buf_ptr, len as usize)?;
     let count = vm::read_console_output(world, &mut bytes).map_err(|_| SyscallError::NotFound)?;
-    if count > 0 {
-        let slice = UserSliceWrite::new(buf_ptr, count)?;
-        slice.copy_from(&bytes[..count]);
+    if count > 0 && out.copy_from(&bytes[..count]) != count {
+        return Err(SyscallError::Fault);
     }
     Ok(count as u64)
 }
@@ -696,17 +868,13 @@ pub fn sys_vmm_list(vmm_handle: u64, entries_ptr: u64, capacity: u64) -> Result<
 
     let requested = core::cmp::min(capacity, MAX_LIST_ENTRIES as u64) as usize;
     let to_write = core::cmp::min(requested, total);
-    let entry_size = core::mem::size_of::<VmmWorldEntry>() as u64;
+    let entry_size = core::mem::size_of::<VmmWorldEntry>();
+    let out_len = to_write
+        .checked_mul(entry_size)
+        .ok_or(SyscallError::InvalidArgument)?;
+    let out = UserSliceWrite::new(entries_ptr, out_len)?;
 
     for (index, record) in worlds.iter().take(to_write).enumerate() {
-        // Bounded and overflow-checked: `index < MAX_LIST_ENTRIES` and
-        // `entry_size` is a small constant, but the base pointer is fully
-        // user-controlled.
-        let offset = (index as u64)
-            .checked_mul(entry_size)
-            .and_then(|delta| entries_ptr.checked_add(delta))
-            .ok_or(SyscallError::InvalidArgument)?;
-
         let mut entry = VmmWorldEntry {
             abi_version: VMM_ABI_VERSION,
             state: record.state,
@@ -719,7 +887,7 @@ pub fn sys_vmm_list(vmm_handle: u64, entries_ptr: u64, capacity: u64) -> Result<
         let length = record.name_slice().len().min(VMM_NAME_MAX);
         entry.name[..length].copy_from_slice(&record.name_slice()[..length]);
         entry.name_len = length as u32;
-        write_struct(offset, &entry)?;
+        write_struct_to(&out, index * entry_size, &entry)?;
     }
 
     Ok(total as u64)
@@ -736,6 +904,7 @@ pub fn sys_vmm_stats(vmm_handle: u64, out_ptr: u64) -> Result<u64, SyscallError>
         ..CapPermissions::none()
     };
     let world = vmm_world(vmm_handle, required)?;
+    let out_slice = UserSliceWrite::new(out_ptr, core::mem::size_of::<VmmWorldStats>())?;
     let record = vm::get(world).ok_or(SyscallError::NotFound)?;
     let stats = vm::stats(world).ok_or(SyscallError::NotFound)?;
     let exits_pending = vm::exit_count(world).ok_or(SyscallError::NotFound)?;
@@ -756,16 +925,18 @@ pub fn sys_vmm_stats(vmm_handle: u64, out_ptr: u64) -> Result<u64, SyscallError>
         timer_exits: stats.timer_exits,
         exits_pending: exits_pending as u64,
     };
-    write_struct(out_ptr, &out)?;
+    write_struct_to(&out_slice, 0, &out)?;
     Ok(0)
 }
 
 /// SYS_VMM_LOAD_IMAGE (586): loads an ELF64 guest image into a world.
 ///
-/// The image bytes are copied out of the caller address space first, so a
-/// malformed pointer is rejected before any guest page is mapped. On success
-/// the relocated entry point and the loaded span are written to `out_ptr` as a
-/// [`VmmImageInfo`]; the caller sets the vCPU registers from it.
+/// The output range is validated before loading. The image bytes are copied
+/// out of the caller address space first, so a malformed pointer is rejected
+/// before any guest page is mapped. On success the relocated entry point and
+/// loaded span are written as a [`VmmImageInfo`]. The loader is transactional:
+/// a failed load rolls back mappings installed by this call and leaves the
+/// world intact.
 pub fn sys_vmm_load_image(
     vmm_handle: u64,
     gpa: u64,
@@ -782,13 +953,16 @@ pub fn sys_vmm_load_image(
     if image_len == 0 || image_len > MAX_IMAGE_BYTES {
         return Err(SyscallError::InvalidArgument);
     }
-    if out_ptr == 0 {
-        return Err(SyscallError::Fault);
-    }
-    let slice = UserSliceRead::new(image_ptr, image_len as usize)?;
+    let out = UserSliceWrite::new(out_ptr, core::mem::size_of::<VmmImageInfo>())?;
+    // Allocate before validating/copying user memory; the pinned slice then
+    // remains stable even if another thread changes the mapping.
     let mut image = vec![0u8; image_len as usize];
+    let slice = UserSliceRead::new(image_ptr, image_len as usize)?;
     if slice.copy_to(&mut image) != image_len as usize {
         return Err(SyscallError::Fault);
+    }
+    if gpa % crate::s9vm::mmu::PAGE_SIZE != 0 {
+        return Err(SyscallError::InvalidArgument);
     }
     let loaded = vm::load_image(world, &caps, &image, gpa).map_err(map_vm_error)?;
     let info = VmmImageInfo {
@@ -799,7 +973,7 @@ pub fn sys_vmm_load_image(
         span_max: loaded.span_max,
         ..VmmImageInfo::default()
     };
-    write_struct(out_ptr, &info)?;
+    write_struct_to(&out, 0, &info)?;
     Ok(0)
 }
 
@@ -836,9 +1010,11 @@ pub fn sys_vmm_boot_params(vmm_handle: u64, gpa: u64) -> Result<u64, SyscallErro
 ///
 /// The bytes are copied out of the caller address space first (so a malformed
 /// pointer is rejected before any guest page is mapped), validated against the
-/// 64 MiB bound, then mapped read/write at the page-aligned `gpa` and copied
-/// verbatim. The world records at most four ranges; the range is published by
-/// `SYS_VMM_BOOT_PARAMS`. Returns 0.
+/// 16 MiB `UserSlice` bound, then mapped read/write at the page-aligned `gpa` and
+/// copied verbatim. The world records at most four ranges; the range is
+/// published by `SYS_VMM_BOOT_PARAMS`. The loader is transactional: a failed
+/// load rolls back any mapping installed by this call and leaves the world
+/// intact. Returns 0.
 pub fn sys_vmm_load_module(
     vmm_handle: u64,
     gpa: u64,
@@ -857,8 +1033,10 @@ pub fn sys_vmm_load_module(
     if gpa % crate::s9vm::mmu::PAGE_SIZE != 0 {
         return Err(SyscallError::InvalidArgument);
     }
-    let slice = UserSliceRead::new(module_ptr, module_len as usize)?;
+    // Allocate before validating/copying user memory; the pinned slice then
+    // remains stable even if another thread changes the mapping.
     let mut module = vec![0u8; module_len as usize];
+    let slice = UserSliceRead::new(module_ptr, module_len as usize)?;
     if slice.copy_to(&mut module) != module_len as usize {
         return Err(SyscallError::Fault);
     }
@@ -998,17 +1176,13 @@ pub fn sys_vmm_vcpu_list(
 
     let requested = core::cmp::min(capacity, MAX_VCPU_LIST_ENTRIES as u64) as usize;
     let to_write = core::cmp::min(requested, total);
-    let entry_size = core::mem::size_of::<VmmVcpuInfo>() as u64;
+    let entry_size = core::mem::size_of::<VmmVcpuInfo>();
+    let out_len = to_write
+        .checked_mul(entry_size)
+        .ok_or(SyscallError::InvalidArgument)?;
+    let out = UserSliceWrite::new(entries_ptr, out_len)?;
 
     for (index, (vmm_id, snapshot)) in snapshots.iter().take(to_write).enumerate() {
-        // Bounded and overflow-checked: `index < MAX_VCPU_LIST_ENTRIES` and
-        // `entry_size` is a small constant, but the base pointer is fully
-        // user-controlled.
-        let offset = (index as u64)
-            .checked_mul(entry_size)
-            .and_then(|delta| entries_ptr.checked_add(delta))
-            .ok_or(SyscallError::InvalidArgument)?;
-
         let mut flags = 0u32;
         if snapshot.hardware_ready {
             flags |= vcpu_flags::HARDWARE_READY;
@@ -1027,7 +1201,7 @@ pub fn sys_vmm_vcpu_list(
             apic_id: snapshot.apic_id,
             reserved: 0,
         };
-        write_struct(offset, &entry)?;
+        write_struct_to(&out, index * entry_size, &entry)?;
     }
 
     Ok(total as u64)
@@ -1059,6 +1233,7 @@ pub fn sys_vmm_info(vmm_handle: u64, out_ptr: u64) -> Result<u64, SyscallError> 
         };
         vmm_world(vmm_handle, required)?
     };
+    let out = UserSliceWrite::new(out_ptr, core::mem::size_of::<VmmInfo>())?;
     if vmm_id == 0 {
         // Global engine summary.
         info.state = if s9vm::detected() {
@@ -1089,17 +1264,19 @@ pub fn sys_vmm_info(vmm_handle: u64, out_ptr: u64) -> Result<u64, SyscallError> 
         let length = record.name_slice().len();
         info.name[..length].copy_from_slice(record.name_slice());
     }
-    write_struct(out_ptr, &info)?;
+    write_struct_to(&out, 0, &info)?;
     Ok(0)
 }
 
 /// Builds a vector of worlds for the shell command (diagnostic).
 pub fn list_worlds() -> alloc::vec::Vec<vm::WorldRecord> {
+    drain_pending_destruction();
     vm::list()
 }
 
 /// Builds a `VmmInfo` for a world (diagnostic, without user copy).
 pub fn world_info(vmm_id: u64) -> Option<VmmInfo> {
+    drain_pending_destruction();
     let record = vm::get(vmm_id)?;
     let mut info = VmmInfo {
         abi_version: strat9_abi::vmm::VMM_ABI_VERSION,
@@ -1118,11 +1295,13 @@ pub fn world_info(vmm_id: u64) -> Option<VmmInfo> {
 /// Marks a world as running (used by the selftest and the shell). Returns
 /// `false` if the world is unknown.
 pub fn mark_running(vmm_id: u64) -> bool {
+    drain_pending_destruction();
     vm::set_state(vmm_id, state::RUNNING)
 }
 
 /// Marks a world as stopped.
 pub fn mark_stopped(vmm_id: u64) -> bool {
+    drain_pending_destruction();
     vm::set_state(vmm_id, state::STOPPED)
 }
 /// Converts an ABI CPU description into the engine model.
@@ -1196,6 +1375,7 @@ fn map_vm_error(error: VmError) -> SyscallError {
         VmError::Map(MapError::NotMapped) => SyscallError::NotFound,
         VmError::OutOfMemory => SyscallError::OutOfMemory,
         VmError::Translation(_) => SyscallError::NotSupported,
+        VmError::Busy => SyscallError::Busy,
     }
 }
 fn map_vcpu_error(error: vm::VcpuRegistryError) -> SyscallError {
@@ -1204,6 +1384,9 @@ fn map_vcpu_error(error: vm::VcpuRegistryError) -> SyscallError {
         vm::VcpuRegistryError::Unknown => SyscallError::NotFound,
         vm::VcpuRegistryError::Limit => SyscallError::OutOfMemory,
         vm::VcpuRegistryError::BadAbiVersion => SyscallError::InvalidArgument,
+        vm::VcpuRegistryError::InvalidApicId | vm::VcpuRegistryError::DuplicateApicId => {
+            SyscallError::InvalidArgument
+        }
         vm::VcpuRegistryError::Thread => SyscallError::OutOfMemory,
     }
 }
@@ -1220,5 +1403,16 @@ fn map_run_error(error: vm::RunError) -> SyscallError {
         // The vCPU task did not finish within the `RUN` budget: report the
         // timeout (ETIMEDOUT) instead of retrying forever.
         vm::RunError::Timeout => SyscallError::TimedOut,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_struct_to_reports_short_copy() {
+        let out = UserSliceWrite::new(0, 0).unwrap();
+        assert_eq!(write_struct_to(&out, 0, &1u64), Err(SyscallError::Fault));
     }
 }

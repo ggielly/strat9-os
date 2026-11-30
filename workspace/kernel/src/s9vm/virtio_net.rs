@@ -33,10 +33,10 @@
 //! [`VirtioNet::push_frame`]. This keeps the model pure, testable and
 //! independent of the network stack.
 
-use alloc::{collections::VecDeque, vec, vec::Vec};
+use alloc::{collections::VecDeque, vec::Vec};
 
 use super::virtio::{
-    apply_status, DeviceFeatures, QueueMemory, QueueNotify, QueueState, SplitQueue,
+    apply_status, DeviceFeatures, QueueBudget, QueueMemory, QueueNotify, QueueState, SplitQueue,
 };
 
 // ---------------------------------------------------------------------------
@@ -129,6 +129,10 @@ pub const OUTPUT_CAPACITY: usize = 128 * 1024;
 pub const MAX_OUTPUT_FRAMES: usize = 256;
 /// Maximum number of received frames buffered for the driver.
 pub const INPUT_CAPACITY: usize = 256;
+/// Maximum size of one received frame.
+pub const MAX_FRAME_SIZE: usize = 64 * 1024;
+/// Maximum total received-frame bytes buffered for the driver.
+pub const INPUT_BYTE_CAPACITY: usize = 1024 * 1024;
 
 /// virtio network device.
 #[derive(Debug)]
@@ -144,6 +148,7 @@ pub struct VirtioNet {
     rx_queue: Option<SplitQueue>,
     tx_queue: Option<SplitQueue>,
     input: VecDeque<Vec<u8>>,
+    input_bytes: usize,
     output: Vec<u8>,
     output_frames: VecDeque<Vec<u8>>,
     frames_sent: u32,
@@ -170,6 +175,7 @@ impl VirtioNet {
             rx_queue: None,
             tx_queue: None,
             input: VecDeque::new(),
+            input_bytes: 0,
             output: Vec::new(),
             output_frames: VecDeque::new(),
             frames_sent: 0,
@@ -223,7 +229,9 @@ impl VirtioNet {
     pub fn set_link_up(&mut self, link_up: bool) {
         if self.link_up != link_up {
             self.link_up = link_up;
-            self.interrupt_status |= interrupt::CONFIG;
+            if self.link_status_negotiated() {
+                self.interrupt_status |= interrupt::CONFIG;
+            }
         }
     }
 
@@ -271,16 +279,31 @@ impl VirtioNet {
     /// The flat [`Self::drain_output`] accessor loses frame boundaries; this
     /// one is used by the network front-end, which needs packet boundaries.
     pub fn drain_frames(&mut self) -> Vec<Vec<u8>> {
-        self.output_frames.drain(..).collect()
+        let mut frames = Vec::new();
+        if frames.try_reserve(self.output_frames.len()).is_err() {
+            return frames;
+        }
+        frames.extend(self.output_frames.drain(..));
+        frames
     }
 
     /// Queues a frame for the receive path.
     pub fn push_frame(&mut self, frame: &[u8]) {
-        if self.input.len() >= INPUT_CAPACITY {
+        if frame.len() > MAX_FRAME_SIZE
+            || self.input.len() >= INPUT_CAPACITY
+            || frame.len() > INPUT_BYTE_CAPACITY.saturating_sub(self.input_bytes)
+            || self.input.try_reserve(1).is_err()
+        {
             return;
         }
-        self.input.push_back(frame.to_vec());
-        self.interrupt_status |= interrupt::CONFIG;
+        let mut owned = Vec::new();
+        if owned.try_reserve(frame.len()).is_err() {
+            return;
+        }
+        owned.extend_from_slice(frame);
+        self.input.push_back(owned);
+        self.input_bytes += frame.len();
+        // RX completion raises USED_RING when a driver buffer is serviced.
     }
 
     /// Number of frames waiting for the driver.
@@ -468,43 +491,64 @@ impl VirtioNet {
             return 0;
         };
         let mut delivered = 0u32;
+        let mut budget = QueueBudget::new();
         while !self.input.is_empty() {
             let Ok(Some(head)) = queue.pop_available(memory) else {
                 break;
             };
-            let Ok(chain) = queue.chain(memory, head) else {
+            let Ok(chain) = queue.chain_budgeted(memory, head, &mut budget) else {
                 break;
             };
-            let Some(frame) = self.input.pop_front() else {
-                break;
-            };
-            // The packet is a zeroed virtio_net_hdr followed by the frame.
-            // It is split across the writable descriptors of the chain; a
-            // buffer that does not fit is truncated (the driver observes a
-            // short used length).
-            let mut packet = vec![0u8; NET_HDR_SIZE + frame.len()];
-            packet[NET_HDR_SIZE..].copy_from_slice(&frame);
-            let mut written = 0u32;
-            let mut offset = 0usize;
+            let mut capacity = 0usize;
+            let mut valid = true;
             for descriptor in &chain {
-                if !descriptor.writable() || descriptor.len == 0 {
+                if !descriptor.writable() {
                     continue;
                 }
-                let count = core::cmp::min(descriptor.len as usize, packet.len() - offset);
-                if count == 0 {
+                if !memory.gpa_range_valid(descriptor.addr, u64::from(descriptor.len)) {
+                    valid = false;
                     break;
                 }
-                if !memory.write_gpa(descriptor.addr, &packet[offset..offset + count]) {
+                let Some(sum) = capacity.checked_add(descriptor.len as usize) else {
+                    valid = false;
                     break;
-                }
-                offset += count;
-                written += count as u32;
-                if offset == packet.len() {
-                    break;
-                }
+                };
+                capacity = sum;
             }
+            if !valid {
+                break;
+            }
+            if capacity == 0 {
+                if queue.push_used(memory, head, 0).is_err() {
+                    break;
+                }
+                if !queue.no_interrupt_requested(memory).unwrap_or(false) {
+                    self.interrupt_status |= interrupt::USED_RING;
+                }
+                continue;
+            }
+            let frame = &self.input[0];
+            let Some(packet_len) = NET_HDR_SIZE.checked_add(frame.len()) else {
+                break;
+            };
+            let header = [0u8; NET_HDR_SIZE];
+            let Some(header_written) = write_descriptors(memory, &chain, &header, 0) else {
+                break;
+            };
+            let Some(frame_written) =
+                write_descriptors(memory, &chain, frame, header_written as usize)
+            else {
+                break;
+            };
+            let written = match header_written.checked_add(frame_written) {
+                Some(value) if value as usize <= packet_len => value,
+                _ => break,
+            };
             if queue.push_used(memory, head, written).is_err() {
                 break;
+            }
+            if let Some(frame) = self.input.pop_front() {
+                self.input_bytes = self.input_bytes.saturating_sub(frame.len());
             }
             self.frames_received = self.frames_received.wrapping_add(1);
             if !queue.no_interrupt_requested(memory).unwrap_or(false) {
@@ -528,39 +572,82 @@ impl VirtioNet {
             return 0;
         };
         let mut total = 0usize;
+        let mut budget = QueueBudget::new();
         while total < BUDGET && self.output.len() < OUTPUT_CAPACITY {
             let Ok(Some(head)) = queue.pop_available(memory) else {
                 break;
             };
-            let Ok(chain) = queue.chain(memory, head) else {
+            let Ok(chain) = queue.chain_budgeted(memory, head, &mut budget) else {
                 break;
             };
-            let mut packet = Vec::new();
-            let mut written = 0u32;
+            let mut length = 0usize;
+            let mut valid = true;
             for descriptor in &chain {
-                if descriptor.writable() || descriptor.len == 0 {
-                    continue;
-                }
-                let mut buffer = vec![0u8; descriptor.len as usize];
-                if !memory.read_gpa(descriptor.addr, &mut buffer) {
+                if descriptor.writable()
+                    || !memory.gpa_range_valid(descriptor.addr, u64::from(descriptor.len))
+                {
+                    valid = false;
                     break;
                 }
-                packet.extend_from_slice(&buffer);
-                written += descriptor.len;
+                let Some(sum) = length.checked_add(descriptor.len as usize) else {
+                    valid = false;
+                    break;
+                };
+                length = sum;
             }
-            if packet.len() > NET_HDR_SIZE {
-                let payload = &packet[NET_HDR_SIZE..];
-                let count = core::cmp::min(payload.len(), OUTPUT_CAPACITY - self.output.len());
-                self.output.extend_from_slice(&payload[..count]);
+            if !valid || length < NET_HDR_SIZE {
+                break;
+            }
+            let payload_len = length - NET_HDR_SIZE;
+            if payload_len > BUDGET - total
+                || payload_len > OUTPUT_CAPACITY - self.output.len()
+                || self.output.try_reserve(payload_len).is_err()
+                || (payload_len != 0 && self.output_frames.try_reserve(1).is_err())
+            {
+                break;
+            }
+            let mut header = [0u8; NET_HDR_SIZE];
+            if read_descriptors(memory, &chain, &mut header, 0) != Some(NET_HDR_SIZE as u32) {
+                break;
+            }
+            let mut frame = Vec::new();
+            if frame.try_reserve(payload_len).is_err() {
+                break;
+            }
+            frame.resize(payload_len, 0);
+            let mut copied = 0usize;
+            let mut skip = NET_HDR_SIZE;
+            for descriptor in &chain {
+                if copied == payload_len {
+                    break;
+                }
+                let skipped = core::cmp::min(skip, descriptor.len as usize);
+                skip -= skipped;
+                let count = core::cmp::min(descriptor.len as usize - skipped, payload_len - copied);
+                let Some(address) = descriptor.addr.checked_add(skipped as u64) else {
+                    valid = false;
+                    break;
+                };
+                if !memory.read_gpa(address, &mut frame[copied..copied + count]) {
+                    valid = false;
+                    break;
+                }
+                copied += count;
+            }
+            if !valid
+                || copied != payload_len
+                || queue.push_used(memory, head, length as u32).is_err()
+            {
+                break;
+            }
+            if payload_len != 0 {
+                self.output.extend_from_slice(&frame);
                 if self.output_frames.len() >= MAX_OUTPUT_FRAMES {
                     self.output_frames.pop_front();
                 }
-                self.output_frames.push_back(payload[..count].to_vec());
-                total += count;
+                self.output_frames.push_back(frame);
+                total += payload_len;
                 self.frames_sent = self.frames_sent.wrapping_add(1);
-            }
-            if queue.push_used(memory, head, written).is_err() {
-                break;
             }
             if !queue.no_interrupt_requested(memory).unwrap_or(false) {
                 self.interrupt_status |= interrupt::USED_RING;
@@ -569,6 +656,63 @@ impl VirtioNet {
         self.tx_queue = Some(queue);
         total
     }
+}
+
+/// Copies bytes into writable descriptors starting at chain byte `offset`.
+fn write_descriptors<M: QueueMemory + ?Sized>(
+    memory: &mut M,
+    chain: &[super::virtio::Descriptor],
+    bytes: &[u8],
+    offset: usize,
+) -> Option<u32> {
+    let mut skip = offset;
+    let mut copied = 0usize;
+    let mut written = 0u32;
+    for descriptor in chain {
+        if copied == bytes.len() {
+            break;
+        }
+        if !descriptor.writable() {
+            continue;
+        }
+        let skipped = core::cmp::min(skip, descriptor.len as usize);
+        skip -= skipped;
+        let count = core::cmp::min(descriptor.len as usize - skipped, bytes.len() - copied);
+        let address = descriptor.addr.checked_add(skipped as u64)?;
+        if !memory.write_gpa(address, &bytes[copied..copied + count]) {
+            return None;
+        }
+        copied += count;
+        written = written.checked_add(count as u32)?;
+    }
+    (copied == bytes.len()).then_some(written)
+}
+
+/// Reads bytes from readable descriptors starting at chain byte `offset`.
+fn read_descriptors<M: QueueMemory + ?Sized>(
+    memory: &mut M,
+    chain: &[super::virtio::Descriptor],
+    out: &mut [u8],
+    offset: usize,
+) -> Option<u32> {
+    let mut skip = offset;
+    let mut copied = 0usize;
+    let mut read = 0u32;
+    for descriptor in chain {
+        if copied == out.len() {
+            break;
+        }
+        let skipped = core::cmp::min(skip, descriptor.len as usize);
+        skip -= skipped;
+        let count = core::cmp::min(descriptor.len as usize - skipped, out.len() - copied);
+        let address = descriptor.addr.checked_add(skipped as u64)?;
+        if !memory.read_gpa(address, &mut out[copied..copied + count]) {
+            return None;
+        }
+        copied += count;
+        read = read.checked_add(count as u32)?;
+    }
+    (copied == out.len()).then_some(read)
 }
 
 impl Default for VirtioNet {

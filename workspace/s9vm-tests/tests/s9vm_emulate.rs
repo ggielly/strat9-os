@@ -12,6 +12,8 @@ mod acpi;
 mod apic;
 #[path = "../../kernel/src/s9vm/bios.rs"]
 mod bios;
+#[path = "../../kernel/src/s9vm/bootparams.rs"]
+mod bootparams;
 #[path = "../../kernel/src/s9vm/decode.rs"]
 mod decode;
 #[path = "../../kernel/src/s9vm/dma.rs"]
@@ -38,10 +40,10 @@ mod pci;
 mod pic;
 #[path = "../../kernel/src/s9vm/pit.rs"]
 mod pit;
-#[path = "../../kernel/src/rtc_math.rs"]
-mod rtc_math;
 #[path = "../../kernel/src/s9vm/rtc.rs"]
 mod rtc;
+#[path = "../../kernel/src/rtc_math.rs"]
+mod rtc_math;
 #[path = "../../kernel/src/s9vm/system.rs"]
 mod system;
 #[path = "../../kernel/src/s9vm/uart.rs"]
@@ -73,6 +75,7 @@ const GUEST_PML4: u64 = 0x4000;
 const GUEST_PDPT: u64 = 0x5000;
 const GUEST_PD: u64 = 0x6000;
 const GUEST_PT: u64 = 0x7000;
+const GUEST_PD_HIGH: u64 = 0x2_0000;
 const CODE_PAGE: u64 = 0x8000;
 const DATA_PAGE: u64 = 0x9000;
 const MEMORY_SIZE: usize = 0x20_0000;
@@ -119,6 +122,21 @@ impl PhysMemory for TestMemory {
 
     fn write_bytes(&mut self, phys: u64, bytes: &[u8]) -> bool {
         let start = phys as usize;
+        let Some(slice) = self.bytes.get_mut(start..start + bytes.len()) else {
+            return false;
+        };
+        slice.copy_from_slice(bytes);
+        true
+    }
+}
+
+impl virtio::QueueMemory for TestMemory {
+    fn read_gpa(&mut self, gpa: u64, out: &mut [u8]) -> bool {
+        self.read_bytes(gpa, out)
+    }
+
+    fn write_gpa(&mut self, gpa: u64, bytes: &[u8]) -> bool {
+        let start = gpa as usize;
         let Some(slice) = self.bytes.get_mut(start..start + bytes.len()) else {
             return false;
         };
@@ -188,6 +206,14 @@ fn machine() -> TestMemory {
     memory.write_u64(GUEST_PD, GUEST_PT | 0x3);
     for page in 0..16u64 {
         memory.write_u64(GUEST_PT + page * 8, page * 0x1000 | 0x3);
+    }
+    // Identity-map the high MMIO region so replay can translate linear device
+    // addresses to their GPA before consulting the device/BAR maps. These
+    // addresses are below 2^39, so they use PML4[0] and PDPT[3].
+    memory.write_u64(GUEST_PDPT + 3 * 8, GUEST_PD_HIGH | 0x3);
+    for index in 0..512u64 {
+        let gpa = 0xC000_0000 + (index << 21);
+        memory.write_u64(GUEST_PD_HIGH + index * 8, gpa | 0x83);
     }
     memory
 }
@@ -330,8 +356,7 @@ fn repeated_insb_reads_the_fw_cfg_signature_into_guest_memory() {
     let mut devices = Devices::new();
     devices.fw_cfg.select(fwcfg::SIGNATURE);
     // size-1 = 0, direction IN = bit 3, string = bit 4, repeated = bit 5.
-    let qualification =
-        (u64::from(fwcfg::DATA_PORT) << 16) | 0x08 | 0x10 | 0x20;
+    let qualification = (u64::from(fwcfg::DATA_PORT) << 16) | 0x08 | 0x10 | 0x20;
     let mut view = view(&mut memory, &guest);
     let handled = handle_exit_with_length(
         &mut devices,
@@ -508,8 +533,8 @@ fn apic_page_read_does_not_clobber_unrelated_registers() {
     )
     .expect("emulated");
     assert!(handled);
-    // A 32-bit read only replaces ECX: the upper half of RCX is preserved.
-    assert_eq!(guest.regs[1], 0xDEAD_BEEF_0000_0010);
+    // A 32-bit destination is zero-extended into RCX.
+    assert_eq!(guest.regs[1], 0x0000_0010);
 }
 
 #[test]
@@ -648,9 +673,9 @@ fn rdmsr_reads_the_x2apic_tpr_into_edx_eax() {
     )
     .expect("emulated");
     assert!(handled);
-    // Only EAX and EDX are replaced; the upper halves are preserved.
-    assert_eq!(guest.regs[0], 0xFFFF_FFFF_0000_0050);
-    assert_eq!(guest.regs[2], 0xFFFF_FFFF_0000_0000);
+    // EAX and EDX are 32-bit destinations, so their upper halves are cleared.
+    assert_eq!(guest.regs[0], 0x0000_0050);
+    assert_eq!(guest.regs[2], 0x0000_0000);
     assert_eq!(guest.rip, rip + 2);
 }
 
@@ -1689,7 +1714,6 @@ fn uart_interrupt_line_is_level_triggered_on_the_ioapic() {
     );
 }
 
-
 // ---------------------------------------------------------------------------
 // Legacy interrupt delivery through the 8259 pair (PIC mode).
 // ---------------------------------------------------------------------------
@@ -1780,7 +1804,11 @@ fn a_masked_8259_line_is_latched_and_delivered_on_unmask() {
     mask_ioapic_pins(&mut devices);
     devices.pic.write(pic::port::MASTER_DATA, 0xFF); // mask everything
     emulate::pulse_device_line(&mut devices, &mut apic, emulate::isa_gsi(pit::IRQ_LINE));
-    assert_eq!(apic.pending_vector(), None, "a masked line must not deliver");
+    assert_eq!(
+        apic.pending_vector(),
+        None,
+        "a masked line must not deliver"
+    );
     assert_eq!(devices.pic.master().isr(), 0x00);
     // Unmasking through the port path makes the pending request deliverable.
     assert!(replay_port(
@@ -1859,9 +1887,8 @@ fn replay_port_sized(
     is_in: bool,
     size: u8,
 ) -> bool {
-    let qualification = (u64::from(port) << 16)
-        | if is_in { 0x8 } else { 0 }
-        | u64::from(size.saturating_sub(1));
+    let qualification =
+        (u64::from(port) << 16) | if is_in { 0x8 } else { 0 } | u64::from(size.saturating_sub(1));
     let mut view = view(memory, guest);
     handle_exit(
         devices,
@@ -1938,10 +1965,22 @@ fn pci_host_bridge_answers_its_identity() {
     let mut devices = Devices::new();
     let mut apic = apic::LocalApic::new(0);
     // Enable, bus 0, device 0, function 0, register 0.
-    pci_write_cam(&mut memory, &mut guest, &mut devices, &mut apic, 0x8000_0000);
+    pci_write_cam(
+        &mut memory,
+        &mut guest,
+        &mut devices,
+        &mut apic,
+        0x8000_0000,
+    );
     let identity = pci_read_data(&mut memory, &mut guest, &mut devices, &mut apic);
     assert_eq!(identity & 0xFFFF, pci::HOST_BRIDGE_VENDOR_ID as u32);
     assert_eq!(identity >> 16, pci::HOST_BRIDGE_DEVICE_ID as u32);
+}
+
+#[test]
+fn pci_does_not_advertise_unbound_virtio_functions_by_default() {
+    let devices = Devices::new();
+    assert_eq!(devices.pci.enumerate().len(), 1, "host bridge only");
 }
 
 #[test]
@@ -1956,6 +1995,9 @@ fn pci_virtio_functions_are_visible_on_bus_zero() {
         (emulate::PCI_BLK_SLOT, pci::virtio_device_type::BLOCK),
         (emulate::PCI_NET_SLOT, pci::virtio_device_type::NET),
     ] {
+        // Explicit opt-in for the standalone transport model. The machine does
+        // not announce it by default because it has no queue-engine binding.
+        devices.pci.add_virtio(slot, device_type).unwrap();
         let cam = 0x8000_0000u32 | (u32::from(slot) << 11);
         pci_write_cam(&mut memory, &mut guest, &mut devices, &mut apic, cam);
         let identity = pci_read_data(&mut memory, &mut guest, &mut devices, &mut apic);
@@ -1994,6 +2036,10 @@ fn pci_virtio_bar_can_be_sized_and_placed_by_the_guest() {
     let mut guest = TestGuest::new(rip);
     let mut devices = Devices::new();
     let mut apic = apic::LocalApic::new(0);
+    devices
+        .pci
+        .add_virtio(emulate::PCI_CONSOLE_SLOT, pci::virtio_device_type::CONSOLE)
+        .unwrap();
     // Console function BAR0 (offset 0x10).
     let cam = 0x8000_0000u32 | (u32::from(emulate::PCI_CONSOLE_SLOT) << 11) | 0x10;
     pci_write_cam(&mut memory, &mut guest, &mut devices, &mut apic, cam);
@@ -2032,10 +2078,7 @@ fn the_hpet_page_is_a_modeled_device_page() {
         emulate::device_page(hpet::BASE_GPA + hpet::MMIO_SIZE as u64 - 4),
         Some(emulate::DevicePage::Hpet)
     );
-    assert_eq!(
-        emulate::device_page(hpet::BASE_GPA + 0x1000),
-        None
-    );
+    assert_eq!(emulate::device_page(hpet::BASE_GPA + 0x1000), None);
 }
 
 #[test]
@@ -2239,23 +2282,24 @@ fn dos_keyboard_chain_delivers_a_typed_key_through_the_bda_ring() {
     {
         let mut view = view(&mut memory, &guest);
         let qualification = (u64::from(0x60u16) << 16) | 0x08;
-        assert!(
-            handle_exit_with_length(
-                &mut devices,
-                &mut apic::LocalApic::new(0),
-                &mut view,
-                &mut guest,
-                ExitClass::IoPort,
-                qualification,
-                0,
-                2,
-            )
-            .expect("replayed")
-        );
+        assert!(handle_exit_with_length(
+            &mut devices,
+            &mut apic::LocalApic::new(0),
+            &mut view,
+            &mut guest,
+            ExitClass::IoPort,
+            qualification,
+            0,
+            2,
+        )
+        .expect("replayed"));
     }
     assert_eq!(guest.regs[0] & 0xFF, u64::from(make));
     assert_eq!(guest.rip, 0x1002);
-    assert!(!devices.keyboard.has_scancode(), "the port read consumed it");
+    assert!(
+        !devices.keyboard.has_scancode(),
+        "the port read consumed it"
+    );
 
     // DOS `INT 9`: store scan/ASCII at the tail entry and advance the tail.
     use bios::BiosMemory as _;
@@ -2296,4 +2340,263 @@ fn dos_keyboard_chain_delivers_a_typed_key_through_the_bda_ring() {
     assert_eq!(registers.ax, 0);
     let scratch = memory.memory.slice(u64::from(bios::SCRATCH_GPA), 1)[0];
     assert_eq!(scratch & bios::SCRATCH_ZF, bios::SCRATCH_ZF);
+}
+
+#[test]
+fn mmio_translates_linear_address_before_device_resolution() {
+    let mut memory = machine();
+    // Linear 0x1_0000 is deliberately mapped to the APIC GPA.
+    memory.write_u64(GUEST_PT + 16 * 8, emulate::APIC_BASE | 0x3);
+    let rip = load_code(&mut memory, &[0x89, 0x08]); // mov [rax], ecx
+    let mut guest = TestGuest::new(rip);
+    guest.regs[0] = 0x1_0080;
+    guest.regs[1] = 0x30;
+    let mut devices = Devices::new();
+    let mut apic = apic::LocalApic::new(0);
+    let mut view = view(&mut memory, &guest);
+    assert!(handle_exit(
+        &mut devices,
+        &mut apic,
+        &mut view,
+        &mut guest,
+        ExitClass::EptViolation,
+        0b010,
+        emulate::APIC_BASE + apic::reg::TPR as u64,
+    )
+    .expect("translated MMIO"));
+    assert_eq!(apic.tpr(), 0x30);
+}
+
+#[test]
+fn mmio_rejects_an_access_crossing_register_boundaries() {
+    let mut memory = machine();
+    let rip = load_code(&mut memory, &[0x89, 0x08]);
+    let mut guest = TestGuest::new(rip);
+    guest.regs[0] = CONSOLE_BASE + 0x4F;
+    guest.regs[1] = 1;
+    let mut devices = Devices::new();
+    let mut apic = apic::LocalApic::new(0);
+    let mut view = view(&mut memory, &guest);
+    assert!(!handle_exit(
+        &mut devices,
+        &mut apic,
+        &mut view,
+        &mut guest,
+        ExitClass::EptViolation,
+        0b010,
+        CONSOLE_BASE + 0x4F,
+    )
+    .expect("register crossing rejected"));
+    assert_eq!(guest.rip, rip);
+    assert_eq!(devices.console.read(virtio_console::reg::QUEUE_SEL), 0);
+}
+
+#[test]
+fn mmio_immediate_write_does_not_use_the_source_register() {
+    let mut memory = machine();
+    // mov dword [rax], 1
+    let rip = load_code(&mut memory, &[0xC7, 0x00, 1, 0, 0, 0]);
+    let mut guest = TestGuest::new(rip);
+    guest.regs[0] = CONSOLE_BASE + u64::from(virtio_console::reg::QUEUE_SEL);
+    guest.regs[1] = 0xFFFF_FFFF;
+    let address = guest.regs[0];
+    let mut devices = Devices::new();
+    let mut apic = apic::LocalApic::new(0);
+    let mut view = view(&mut memory, &guest);
+    assert!(handle_exit(
+        &mut devices,
+        &mut apic,
+        &mut view,
+        &mut guest,
+        ExitClass::EptViolation,
+        0b010,
+        address,
+    )
+    .expect("immediate MMIO write"));
+    assert_eq!(devices.console.read(virtio_console::reg::QUEUE_SEL), 1);
+}
+
+#[test]
+fn mmio_movsx_sign_extends_before_a_64_bit_register_write() {
+    let mut memory = machine();
+    // movsx rcx, byte [rax]
+    let rip = load_code(&mut memory, &[0x48, 0x0F, 0xBE, 0x08]);
+    let mut guest = TestGuest::new(rip);
+    guest.regs[0] = APIC_TPR;
+    let mut devices = Devices::new();
+    let mut apic = apic::LocalApic::new(0);
+    apic.mmio_write(apic::reg::TPR, 0xFF80);
+    let mut view = view(&mut memory, &guest);
+    assert!(handle_exit(
+        &mut devices,
+        &mut apic,
+        &mut view,
+        &mut guest,
+        ExitClass::EptViolation,
+        0b001,
+        APIC_TPR,
+    )
+    .expect("MOVSX replay"));
+    assert_eq!(guest.regs[1], 0xFFFF_FFFF_FFFF_FF80);
+}
+
+#[test]
+fn mmio_cmp_probe_is_rejected_without_side_effects() {
+    let mut memory = machine();
+    // cmp [rax], ecx
+    let rip = load_code(&mut memory, &[0x39, 0x08]);
+    let mut guest = TestGuest::new(rip);
+    guest.regs[0] = CONSOLE_BASE + u64::from(virtio_console::reg::QUEUE_SEL);
+    let address = guest.regs[0];
+    let mut devices = Devices::new();
+    let mut apic = apic::LocalApic::new(0);
+    let mut view = view(&mut memory, &guest);
+    assert!(!handle_exit(
+        &mut devices,
+        &mut apic,
+        &mut view,
+        &mut guest,
+        ExitClass::EptViolation,
+        0b001,
+        address,
+    )
+    .expect("CMP probe rejected"));
+    assert_eq!(guest.rip, rip);
+}
+
+#[test]
+fn rep_insb_prevalidation_does_not_consume_fw_cfg_bytes() {
+    let mut memory = machine();
+    let rip = load_code(&mut memory, &[0xF3, 0x6C]);
+    let mut guest = TestGuest::new(rip);
+    guest.regs[7] = 0xFFFF; // crosses from the last mapped page into 0x1_0000
+    guest.regs[1] = 4;
+    let mut devices = Devices::new();
+    devices.fw_cfg.select(fwcfg::SIGNATURE);
+    let qualification = (u64::from(fwcfg::DATA_PORT) << 16) | 0x08 | 0x10 | 0x20;
+    let mut view = view(&mut memory, &guest);
+    assert!(!handle_exit_with_length(
+        &mut devices,
+        &mut apic::LocalApic::new(0),
+        &mut view,
+        &mut guest,
+        ExitClass::IoPort,
+        qualification,
+        0,
+        2,
+    )
+    .expect("prevalidation failure"));
+    assert_eq!(guest.rip, rip);
+    assert_eq!(guest.regs[1], 4);
+
+    // A retry at a mapped destination still starts at the signature's first
+    // byte, proving the failed transfer consumed no device data.
+    guest.regs[7] = DATA_PAGE;
+    assert!(handle_exit_with_length(
+        &mut devices,
+        &mut apic::LocalApic::new(0),
+        &mut view,
+        &mut guest,
+        ExitClass::IoPort,
+        qualification,
+        0,
+        2,
+    )
+    .expect("retry"));
+    assert_eq!(&memory.slice(DATA_PAGE, 4), b"QEMU");
+}
+
+#[test]
+fn debug_console_ring_is_bounded_and_drains_without_allocation_failure() {
+    let mut memory = machine();
+    let rip = load_code(&mut memory, &[0xEE]); // out dx, al
+    let mut guest = TestGuest::new(rip);
+    guest.regs[2] = u64::from(emulate::DEBUG_PORT);
+    let mut devices = Devices::new();
+    let mut apic = apic::LocalApic::new(0);
+    let mut view = view(&mut memory, &guest);
+    let qualification = u64::from(emulate::DEBUG_PORT) << 16;
+    for byte in 0..(emulate::DEBUG_CON_CAPACITY as u32 + 3) {
+        guest.rip = rip;
+        guest.regs[0] = u64::from(byte);
+        assert!(handle_exit_with_length(
+            &mut devices,
+            &mut apic,
+            &mut view,
+            &mut guest,
+            ExitClass::IoPort,
+            qualification,
+            0,
+            1,
+        )
+        .expect("debug byte"));
+    }
+    let drained = devices.drain_debug_con();
+    assert_eq!(drained.len(), emulate::DEBUG_CON_CAPACITY);
+    assert_eq!(drained[0], 3);
+    assert_eq!(
+        drained[drained.len() - 1] as u32,
+        (emulate::DEBUG_CON_CAPACITY as u32 + 2) & 0xFF
+    );
+    assert!(devices.drain_debug_con().is_empty());
+}
+
+#[test]
+fn hpet_comparator_event_is_routed_before_guest_entry() {
+    let mut devices = Devices::new();
+    let mut apics = [apic::LocalApic::new(0)];
+    devices
+        .hpet
+        .write(hpet::CONFIG, 4, u64::from(hpet::CONFIG_ENABLE));
+    devices
+        .hpet
+        .write(hpet::COMPARATOR_BASE, 4, u64::from(hpet::TIMER_INT_ENABLE));
+    devices.hpet.write(hpet::COMPARATOR_BASE + 8, 8, 10);
+    assert!(devices.hpet.advance_ticks(10).contains(0));
+    devices.sync_interrupt_lines(&mut apics, 0);
+    assert_eq!(apics[0].pending_vector(), Some(emulate::HPET_IRQ_VECTOR));
+}
+
+#[test]
+fn sync_routes_a_used_entry_to_every_matching_vcpu() {
+    let mut memory = machine();
+    let mut guest = TestGuest::new(CODE_PAGE);
+    let mut devices = Devices::new();
+    let mut seed_apic = apic::LocalApic::new(0);
+    console_send(&mut memory, &mut devices, &mut seed_apic, &mut guest);
+    // Logical destination mask 0b11, vector 0x41, level-triggered.
+    let pin = CONSOLE_IRQ_LINE as u32;
+    devices
+        .ioapic
+        .mmio_write(ioapic::REG_SELECT, ioapic::REDIRECTION_BASE + pin * 2);
+    devices
+        .ioapic
+        .mmio_write(ioapic::REG_WINDOW, (1 << 11) | (1 << 15) | 0x41);
+    devices
+        .ioapic
+        .mmio_write(ioapic::REG_SELECT, ioapic::REDIRECTION_BASE + pin * 2 + 1);
+    devices.ioapic.mmio_write(ioapic::REG_WINDOW, 0b11 << 24);
+
+    let mut apics = [apic::LocalApic::new(0), apic::LocalApic::new(1)];
+    apics[0].mmio_write(apic::reg::LDR, 1 << 24);
+    apics[1].mmio_write(apic::reg::LDR, 2 << 24);
+    devices.sync_interrupt_lines(&mut apics, 0);
+    assert_eq!(apics[0].pending_vector(), Some(0x41));
+    assert_eq!(apics[1].pending_vector(), Some(0x41));
+}
+
+#[test]
+fn sync_injects_pic_legacy_vector_into_the_current_vcpu() {
+    let mut devices = Devices::new();
+    init_legacy_pic(&mut devices);
+    let mut apics = [apic::LocalApic::new(0), apic::LocalApic::new(1)];
+    devices.uart.write(1, 1); // enable receive-data interrupt
+    devices.uart.push_input(b"x");
+
+    // The I/O APIC's physical destination 0 receives the APIC-mode vector,
+    // while the shared PIC injects its legacy vector into current vCPU 1.
+    devices.sync_interrupt_lines(&mut apics, 1);
+    assert_eq!(apics[0].pending_vector(), Some(emulate::UART_IRQ_VECTOR));
+    assert_eq!(apics[1].pending_vector(), Some(emulate::UART_IRQ_VECTOR));
+    assert_eq!(devices.pic.master().isr(), 1 << uart::IRQ_LINE);
 }

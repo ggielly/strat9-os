@@ -550,3 +550,18 @@ fn advance_tsc_keeps_tsc_deadline_in_tsc_units() {
     assert!(!apic.timer_armed());
     assert_eq!(apic.pending_vector(), Some(0x75));
 }
+
+#[test]
+fn tsc_deadline_survives_counter_wrap() {
+    let mut apic = LocalApic::new(0);
+    apic.mmio_write(reg::LVT_TIMER, (2 << apic::LVT_MODE_SHIFT) | 0x76);
+    apic.set_tsc(u64::MAX - 4);
+    apic.set_tsc_deadline(u64::MAX);
+    apic.advance(3);
+    assert!(apic.timer_armed());
+    assert!(!apic.has_pending());
+    apic.advance(2);
+    assert_eq!(apic.tsc(), 0);
+    assert!(!apic.timer_armed());
+    assert_eq!(apic.pending_vector(), Some(0x76));
+}

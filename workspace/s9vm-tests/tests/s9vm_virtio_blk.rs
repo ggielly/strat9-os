@@ -8,10 +8,10 @@ mod virtio;
 mod virtio_blk;
 
 use alloc::vec::Vec;
-use virtio::{DESC_F_WRITE, DESCRIPTOR_SIZE, Descriptor, QueueMemory, VIRTQ_AVAIL_F_NO_INTERRUPT};
+use virtio::{Descriptor, QueueMemory, DESCRIPTOR_SIZE, DESC_F_WRITE, VIRTQ_AVAIL_F_NO_INTERRUPT};
 use virtio_blk::{
-    DEVICE_ID, MAGIC, QUEUE_NUM_MAX, SECTOR_SIZE, VERSION, VirtioBlk, reg, request, request_status,
-    status,
+    reg, request, request_status, status, VirtioBlk, DEVICE_ID, MAGIC, QUEUE_NUM_MAX, SECTOR_SIZE,
+    VERSION,
 };
 
 struct Memory {
@@ -528,4 +528,78 @@ fn device_reset_keeps_the_backing_store() {
     device.write(reg::QUEUE_NOTIFY, 0, &mut memory);
     assert_eq!(memory.slice(DATA, 8), b"S9VMDISK");
     assert_eq!(memory.slice(STATUS_BYTE, 1)[0], request_status::OK);
+}
+
+#[test]
+fn short_read_is_an_io_error_without_partial_data() {
+    let mut memory = Memory::new();
+    let mut device = ready_device(&mut memory);
+    memory.write_bytes(DATA, &[0xAA; 16]);
+    build_request(&mut memory, request::IN, 15, (2 * SECTOR_SIZE) as u32, true);
+    device.write(reg::QUEUE_NOTIFY, 0, &mut memory);
+    assert_eq!(memory.slice(STATUS_BYTE, 1)[0], request_status::IO_ERROR);
+    assert!(memory.slice(DATA, 16).iter().all(|&byte| byte == 0xAA));
+    assert_eq!(used_entry(&memory, 0).1, 0);
+}
+
+#[test]
+fn sector_arithmetic_and_oversized_descriptors_are_checked() {
+    let mut memory = Memory::new();
+    let mut device = ready_device(&mut memory);
+    assert!(!device.write_sector(u64::MAX, b"x"));
+    write_descriptor(
+        &mut memory,
+        0,
+        Descriptor {
+            addr: HEADER,
+            len: 16,
+            flags: virtio::DESC_F_NEXT,
+            next: 1,
+        },
+    );
+    write_descriptor(
+        &mut memory,
+        1,
+        Descriptor {
+            addr: DATA,
+            len: u32::MAX,
+            flags: virtio::DESC_F_NEXT | DESC_F_WRITE,
+            next: 2,
+        },
+    );
+    write_descriptor(
+        &mut memory,
+        2,
+        Descriptor {
+            addr: STATUS_BYTE,
+            len: 1,
+            flags: DESC_F_WRITE,
+            next: 0,
+        },
+    );
+    memory.write_u16(AVAIL + 4, 0);
+    publish(&mut memory, 1);
+    device.write(reg::QUEUE_NOTIFY, 0, &mut memory);
+    assert_eq!(used_count(&memory), 0);
+}
+
+#[test]
+fn toggling_block_read_only_updates_the_offered_feature() {
+    let mut memory = Memory::new();
+    let mut device = VirtioBlk::new_read_only(1024);
+    assert_ne!(
+        device.read(reg::DEVICE_FEATURES) & virtio_blk::feature_lo::RO,
+        0
+    );
+    device.set_read_only(false);
+    assert_eq!(
+        device.read(reg::DEVICE_FEATURES) & virtio_blk::feature_lo::RO,
+        0
+    );
+    device.set_read_only(true);
+    assert_ne!(
+        device.read(reg::DEVICE_FEATURES) & virtio_blk::feature_lo::RO,
+        0
+    );
+    let _ = &mut memory;
 }

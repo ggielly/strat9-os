@@ -211,7 +211,7 @@ pub fn sys_volume_write(
     // a single multi-sector write. This eliminates the per-sector
     // UserSliceRead + driver alloc/free overhead.
     let user = UserSliceRead::new(buf_ptr, nbytes)?;
-    let kbuf = user.read_to_vec();
+    let kbuf = user.read_to_vec()?;
     if kbuf.len() != nbytes {
         return Err(SyscallError::InvalidArgument);
     }

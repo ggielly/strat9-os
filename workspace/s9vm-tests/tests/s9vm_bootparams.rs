@@ -26,10 +26,10 @@
 mod bootparams;
 
 use bootparams::{
-    BootParams, BootParamsError, CMDLINE_MAX, CMDLINE_OFFSET, MAX_MEMORY_ENTRIES,
-    MAX_MODULE_ENTRIES, MEMORY_ENTRY_SIZE, MEMORY_OFFSET, MODULE_ENTRY_SIZE, MODULE_OFFSET,
-    OFF_CHECKSUM, OFF_CMDLINE_LEN, OFF_FLAGS, OFF_MAGIC, OFF_MEMORY_COUNT, OFF_MODULE_COUNT,
-    OFF_RSDP_GPA, OFF_SIZE, OFF_VERSION, SIZE, flags, memory_kind,
+    build_memory_map, flags, memory_kind, BootParams, BootParamsError, MemoryEntry, MemoryWindow,
+    CMDLINE_MAX, CMDLINE_OFFSET, MAX_MEMORY_ENTRIES, MAX_MODULE_ENTRIES, MEMORY_ENTRY_SIZE,
+    MEMORY_OFFSET, MODULE_ENTRY_SIZE, MODULE_OFFSET, OFF_CHECKSUM, OFF_CMDLINE_LEN, OFF_FLAGS,
+    OFF_MAGIC, OFF_MEMORY_COUNT, OFF_MODULE_COUNT, OFF_RSDP_GPA, OFF_SIZE, OFF_VERSION, SIZE,
 };
 
 /// Encodes a block into an exact-size buffer.
@@ -145,11 +145,9 @@ fn encode_sets_header_and_checksum() {
         &bytes[CMDLINE_OFFSET..CMDLINE_OFFSET + 13],
         b"console=ttyS0".as_slice()
     );
-    assert!(
-        bytes[CMDLINE_OFFSET + 13..CMDLINE_OFFSET + CMDLINE_MAX]
-            .iter()
-            .all(|byte| *byte == 0)
-    );
+    assert!(bytes[CMDLINE_OFFSET + 13..CMDLINE_OFFSET + CMDLINE_MAX]
+        .iter()
+        .all(|byte| *byte == 0));
     // The 8 bytes after the command-line field are reserved zero.
     assert!(bytes[SIZE - 8..].iter().all(|byte| *byte == 0));
 }
@@ -288,11 +286,9 @@ fn cmdline_replacement_clears_padding() {
     assert_eq!(params.cmdline(), b"quiet");
     let bytes = encode(&params);
     assert_eq!(u32_at(&bytes, OFF_CMDLINE_LEN), 5);
-    assert!(
-        bytes[CMDLINE_OFFSET + 5..CMDLINE_OFFSET + CMDLINE_MAX]
-            .iter()
-            .all(|byte| *byte == 0)
-    );
+    assert!(bytes[CMDLINE_OFFSET + 5..CMDLINE_OFFSET + CMDLINE_MAX]
+        .iter()
+        .all(|byte| *byte == 0));
 }
 
 #[test]
@@ -496,4 +492,143 @@ fn adversarial_bytes_never_panic() {
             let _ = BootParams::decode(&bytes[..length]);
         }
     }
+}
+
+fn memory(base: u64, len: u64, kind: u32) -> MemoryEntry {
+    MemoryEntry { base, len, kind }
+}
+
+#[test]
+fn memory_map_splits_only_the_mmio_and_acpi_intersections() {
+    let regions = [memory(0, 0x2_0000, memory_kind::USABLE)];
+    let overrides = [
+        MemoryWindow::new(0x1_0000, 0x1000, memory_kind::MMIO).unwrap(),
+        MemoryWindow::new(0x1_8000, 0x1000, memory_kind::ACPI_RECLAIMABLE).unwrap(),
+    ];
+    let mut out = [MemoryEntry::default(); MAX_MEMORY_ENTRIES];
+    let count = build_memory_map(regions.iter().copied(), &overrides, &mut out).unwrap();
+    assert_eq!(
+        &out[..count],
+        &[
+            memory(0, 0x1_0000, memory_kind::USABLE),
+            memory(0x1_0000, 0x1000, memory_kind::MMIO),
+            memory(0x1_1000, 0x7000, memory_kind::USABLE),
+            memory(0x1_8000, 0x1000, memory_kind::ACPI_RECLAIMABLE),
+            memory(0x1_9000, 0x7000, memory_kind::USABLE),
+        ]
+    );
+
+    let mut params = BootParams::new();
+    params.set_memory_map(regions, &overrides).unwrap();
+    assert_eq!(params.memory(), &out[..count]);
+    assert_eq!(BootParams::decode(&encode(&params)).unwrap(), params);
+}
+
+#[test]
+fn memory_map_preserves_non_default_regions_and_coalesces_neighbours() {
+    let regions = [
+        memory(0x1000, 0x1000, memory_kind::MMIO),
+        memory(0x2000, 0x1000, memory_kind::MMIO),
+        memory(0x3000, 0x1000, memory_kind::USABLE),
+    ];
+    let overrides = [MemoryWindow::new(0x2800, 0x1000, memory_kind::MMIO).unwrap()];
+    let mut out = [MemoryEntry::default(); MAX_MEMORY_ENTRIES];
+    let count = build_memory_map(regions, &overrides, &mut out).unwrap();
+    assert_eq!(
+        &out[..count],
+        &[
+            memory(0x1000, 0x2800, memory_kind::MMIO),
+            memory(0x3800, 0x800, memory_kind::USABLE),
+        ]
+    );
+}
+
+#[test]
+fn memory_map_refuses_capacity_overflow_instead_of_truncating() {
+    let regions: Vec<MemoryEntry> = (0..=MAX_MEMORY_ENTRIES)
+        .map(|index| {
+            memory(
+                index as u64 * 2 * PAGE_SIZE_4K,
+                PAGE_SIZE_4K,
+                memory_kind::USABLE,
+            )
+        })
+        .collect();
+    let mut out = [MemoryEntry::default(); MAX_MEMORY_ENTRIES];
+    assert_eq!(
+        build_memory_map(regions.iter().copied(), &[], &mut out),
+        Err(BootParamsError::TooManyMemoryEntries)
+    );
+
+    let mut params = BootParams::new();
+    params
+        .add_memory(0x4000, 0x1000, memory_kind::RESERVED)
+        .unwrap();
+    let before = params;
+    assert_eq!(
+        params.set_memory_map(regions, &[]),
+        Err(BootParamsError::TooManyMemoryEntries)
+    );
+    assert_eq!(params, before, "failed replacement must be atomic");
+}
+
+const PAGE_SIZE_4K: u64 = 4096;
+
+#[test]
+fn memory_map_rejects_invalid_or_overlapping_input() {
+    assert_eq!(
+        MemoryWindow::new(1, u64::MAX, memory_kind::MMIO).unwrap_err(),
+        BootParamsError::InvalidMemoryRange
+    );
+    assert_eq!(
+        MemoryWindow::new(0, 0, memory_kind::MMIO).unwrap_err(),
+        BootParamsError::InvalidMemoryRange
+    );
+    assert_eq!(
+        MemoryWindow::new(0, PAGE_SIZE_4K, 0).unwrap_err(),
+        BootParamsError::InvalidMemoryRange
+    );
+
+    let mut out = [MemoryEntry::default(); MAX_MEMORY_ENTRIES];
+    let malformed = [MemoryWindow {
+        start: 0x2000,
+        end: 0x1000,
+        kind: memory_kind::MMIO,
+    }];
+    assert_eq!(
+        build_memory_map(
+            [memory(0, 0x1000, memory_kind::USABLE)],
+            &malformed,
+            &mut out
+        ),
+        Err(BootParamsError::InvalidMemoryRange)
+    );
+
+    let overlapping_windows = [
+        MemoryWindow::new(0x800, 0x1000, memory_kind::MMIO).unwrap(),
+        MemoryWindow::new(0x1000, 0x1000, memory_kind::ACPI_RECLAIMABLE).unwrap(),
+    ];
+    assert_eq!(
+        build_memory_map(
+            [memory(0, 0x2000, memory_kind::USABLE)],
+            &overlapping_windows,
+            &mut out,
+        ),
+        Err(BootParamsError::MemoryMapOverlap)
+    );
+    assert_eq!(
+        build_memory_map(
+            [
+                memory(0, 0x2000, memory_kind::USABLE),
+                memory(0x1000, 0x1000, memory_kind::USABLE),
+            ],
+            &[],
+            &mut out,
+        ),
+        Err(BootParamsError::MemoryMapOverlap)
+    );
+    assert_eq!(
+        build_memory_map([memory(1, u64::MAX, memory_kind::USABLE)], &[], &mut out,),
+        Err(BootParamsError::InvalidMemoryRange)
+    );
 }

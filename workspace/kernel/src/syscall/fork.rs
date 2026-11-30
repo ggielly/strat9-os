@@ -428,6 +428,9 @@ pub fn handle_cow_fault(virt_addr: u64, address_space: &AddressSpace) -> Result<
         x86_crate_shim::structures::paging::{Mapper, Page, Translate},
     };
 
+    // Keep the complete COW resolution stable against user copies and PTE mutations.
+    let _user_copy_lock = crate::memory::userslice::user_copy_lock().lock();
+
     let mapping = address_space
         .effective_mapping_containing(virt_addr)
         .ok_or("Page not mapped")?;
@@ -486,7 +489,7 @@ pub fn handle_cow_fault(virt_addr: u64, address_space: &AddressSpace) -> Result<
             VmaPageSize::Small => new_flags,
             VmaPageSize::Huge => new_flags | PageTableFlags::HUGE_PAGE,
         };
-        let _ = address_space.update_effective_mapping_flags(page_start, tracked_flags);
+        let _ = address_space.update_effective_mapping_flags_unlocked(page_start, tracked_flags);
         // Only the current CPU can hold this CR3 in the current design.
         local_invlpg(virt_addr);
         return Ok(());
@@ -601,7 +604,7 @@ pub fn handle_cow_fault(virt_addr: u64, address_space: &AddressSpace) -> Result<
     crate::memory::cow::handle_init_ref(new_handle);
 
     if address_space
-        .register_effective_mapping(EffectiveMapping {
+        .register_effective_mapping_unlocked(EffectiveMapping {
             start: page_start,
             cap_id: mapping.cap_id,
             handle: new_handle,

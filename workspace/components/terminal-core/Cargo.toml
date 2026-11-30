@@ -2,9 +2,12 @@
 name = "terminal-core"
 version = "0.1.0"
 edition = "2021"
-license = "GPL-3.0-or-later"
+license = "Apache-2.0"
 authors = ["Guillaume Gielly <guillaume@gielly.fr>"]
 description = "Host-testable terminal engine for strat9-os consoles: text grid, cursor, line editing, scrollback, ANSI dispatch over vte, and the shared 8x16 bitmap font."
+repository = "https://github.com/strat9-os/strat9-os"
+homepage = "https://www.strat9-os.org"
+readme = "README.md"
 
 [lib]
 name = "terminal_core"

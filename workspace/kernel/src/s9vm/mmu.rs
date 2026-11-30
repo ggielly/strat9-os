@@ -43,6 +43,8 @@ pub const SHIFT_PD: u32 = 21;
 pub const SHIFT_PT: u32 = 12;
 /// Maximum guest physical address width covered (48 bits).
 pub const MAX_GPA: u64 = 1 << 48;
+/// Maximum host physical address width encodable by EPT/NPT (52 bits).
+pub const MAX_HPA: u64 = 1 << 52;
 
 /// Bits and masks of second-level table entries.
 pub mod entry {
@@ -109,14 +111,17 @@ impl Format {
     }
 
     /// Permission and attribute bits of a leaf (without address or `LARGE_PAGE`).
-    const fn leaf(self, perms: Perms) -> Result<u64, MmuError> {
+    fn leaf(self, perms: Perms, memtype: EptMemType) -> Result<u64, MmuError> {
         match self {
-            Self::Ept => Ok(perms.bits() | entry::MEMTYPE_WB),
+            Self::Ept => Ok(perms.bits() | memtype.bits()),
             Self::Npt => {
                 // A present NPT leaf is always readable: write-only or
                 // execute-only mappings cannot be expressed.
                 if !perms.read {
                     return Err(MmuError::UnsupportedPerms);
+                }
+                if memtype != EptMemType::WriteBack {
+                    return Err(MmuError::UnsupportedMemType);
                 }
                 let mut bits = entry::PRESENT | NPT_USER;
                 if perms.write {
@@ -127,6 +132,39 @@ impl Format {
                 }
                 Ok(bits)
             }
+        }
+    }
+}
+
+/// Architecturally defined EPT memory types accepted by this pure model.
+///
+/// The field is private and there is no raw-value constructor: callers cannot
+/// encode reserved EPT memory types. NPT has no equivalent leaf field, so the
+/// explicit-memory-type mapping APIs reject every value except
+/// [`Self::WriteBack`] when the translation format is NPT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EptMemType {
+    /// Uncacheable (EPT value 0).
+    Uncached,
+    /// Write combining (EPT value 1).
+    WriteCombining,
+    /// Write through (EPT value 2).
+    WriteThrough,
+    /// Write protected (EPT value 3).
+    WriteProtected,
+    /// Write back (EPT value 6), the default for ordinary RAM.
+    WriteBack,
+}
+
+impl EptMemType {
+    /// Raw EPT bits 5:3.
+    pub const fn bits(self) -> u64 {
+        match self {
+            Self::Uncached => 0,
+            Self::WriteCombining => 1 << 3,
+            Self::WriteThrough => 2 << 3,
+            Self::WriteProtected => 3 << 3,
+            Self::WriteBack => entry::MEMTYPE_WB,
         }
     }
 }
@@ -199,6 +237,9 @@ pub enum MmuError {
     /// The permission combination cannot be encoded by the table format
     /// (NPT cannot express a non-readable mapping).
     UnsupportedPerms,
+    /// The requested EPT memory type cannot be represented by this format
+    /// (NPT has no leaf memory-type field).
+    UnsupportedMemType,
 }
 
 /// Memory provider for the tables (allocation, read, write).
@@ -268,13 +309,24 @@ impl SecondLevel {
         len: u64,
         perms: Perms,
     ) -> Result<(), MmuError> {
-        if len == 0 || gpa % PAGE_SIZE != 0 || hpa % PAGE_SIZE != 0 || len % PAGE_SIZE != 0 {
-            return Err(MmuError::InvalidRange);
-        }
-        if gpa.checked_add(len).map_or(true, |end| end > MAX_GPA) {
-            return Err(MmuError::InvalidRange);
-        }
-        let leaf = self.format.leaf(perms)?;
+        self.map_4k_with_memtype(memory, gpa, hpa, len, perms, EptMemType::WriteBack)
+    }
+
+    /// Maps a range in 4 KiB pages with an explicit EPT leaf memory type.
+    ///
+    /// Both complete address ranges are validated before any table allocation
+    /// or write. The existing [`Self::map_4k`] API always uses write-back.
+    pub fn map_4k_with_memtype<M: TableMemory>(
+        &self,
+        memory: &mut M,
+        gpa: u64,
+        hpa: u64,
+        len: u64,
+        perms: Perms,
+        memtype: EptMemType,
+    ) -> Result<(), MmuError> {
+        validate_range(gpa, hpa, len, PAGE_SIZE)?;
+        let leaf = self.format.leaf(perms, memtype)?;
         let pages = len / PAGE_SIZE;
         for index in 0..pages {
             let offset = index * PAGE_SIZE;
@@ -300,16 +352,29 @@ impl SecondLevel {
         len: u64,
         perms: Perms,
     ) -> Result<(), MmuError> {
+        self.map_2m_with_memtype(memory, gpa, hpa, len, perms, EptMemType::WriteBack)
+    }
+
+    /// Maps a range in 2 MiB pages with an explicit EPT leaf memory type.
+    pub fn map_2m_with_memtype<M: TableMemory>(
+        &self,
+        memory: &mut M,
+        gpa: u64,
+        hpa: u64,
+        len: u64,
+        perms: Perms,
+        memtype: EptMemType,
+    ) -> Result<(), MmuError> {
         let align = entry::LARGE_2MB;
         if len == 0 || gpa % align != 0 || hpa % align != 0 || len % align != 0 {
             return Err(MmuError::Misaligned);
         }
-        if gpa.checked_add(len).map_or(true, |end| end > MAX_GPA) {
-            return Err(MmuError::InvalidRange);
-        }
+        validate_range(gpa, hpa, len, PAGE_SIZE)?;
+        // Reject unsupported formats/types before allocating any sub-table.
+        self.format.leaf(perms, memtype)?;
         let mut offset = 0u64;
         while offset < len {
-            self.map_2m_leaf(memory, gpa + offset, hpa + offset, perms)?;
+            self.map_2m_leaf_with_memtype(memory, gpa + offset, hpa + offset, perms, memtype)?;
             offset += align;
         }
         Ok(())
@@ -334,19 +399,29 @@ impl SecondLevel {
         hpa: u64,
         perms: Perms,
     ) -> Result<(), MmuError> {
+        self.map_2m_leaf_with_memtype(memory, gpa, hpa, perms, EptMemType::WriteBack)
+    }
+
+    /// Installs one 2 MiB leaf with an explicit EPT leaf memory type.
+    pub fn map_2m_leaf_with_memtype<M: TableMemory>(
+        &self,
+        memory: &mut M,
+        gpa: u64,
+        hpa: u64,
+        perms: Perms,
+        memtype: EptMemType,
+    ) -> Result<(), MmuError> {
         let align = entry::LARGE_2MB;
         if gpa % align != 0 || hpa % align != 0 {
             return Err(MmuError::Misaligned);
         }
-        if gpa.checked_add(align).map_or(true, |end| end > MAX_GPA) {
-            return Err(MmuError::InvalidRange);
-        }
+        validate_range(gpa, hpa, align, PAGE_SIZE)?;
+        let leaf = self.format.leaf(perms, memtype)? | entry::LARGE_PAGE;
         let table = self.ensure_table(memory, gpa, SHIFT_PD)?;
         let slot = index_of(gpa, SHIFT_PD);
         if memory.read_entry(table, slot) & entry::PRESENT != 0 {
             return Err(MmuError::Conflict);
         }
-        let leaf = self.format.leaf(perms)? | entry::LARGE_PAGE;
         memory.write_entry(table, slot, hpa | leaf);
         Ok(())
     }
@@ -505,6 +580,21 @@ impl SecondLevel {
         };
         Ok(pt_table)
     }
+}
+
+/// Validates both complete physical ranges before a mapping can allocate or
+/// write page tables. End addresses are exclusive, so ending exactly at an
+/// architectural limit is valid.
+fn validate_range(gpa: u64, hpa: u64, len: u64, align: u64) -> Result<(), MmuError> {
+    if len == 0 || gpa % align != 0 || hpa % align != 0 || len % align != 0 {
+        return Err(MmuError::InvalidRange);
+    }
+    let gpa_end = gpa.checked_add(len).ok_or(MmuError::InvalidRange)?;
+    let hpa_end = hpa.checked_add(len).ok_or(MmuError::InvalidRange)?;
+    if gpa_end > MAX_GPA || hpa_end > MAX_HPA {
+        return Err(MmuError::InvalidRange);
+    }
+    Ok(())
 }
 
 /// Index of an address in the table of level `shift`.

@@ -26,7 +26,8 @@
 mod control;
 
 use control::{
-    field, make_eptp, region_size_from_basic, revision_from_basic, FieldWidth,
+    field, make_eptp, region_size_from_basic, revision_from_basic, ControlBlock, ControlError,
+    FieldWidth, RunPolicy,
 };
 
 #[test]
@@ -100,8 +101,6 @@ fn eptp_masks_low_address_bits() {
 
 #[test]
 fn decodes_64bit_tss_descriptor_base() {
-    use control::ControlBlock;
-
     // Synthetic 64-bit TSS descriptor (16 bytes) whose base is
     // split as required by long mode: base[15:0] bytes 2-3,
     // base[23:16] byte 4, base[31:24] byte 7, base[63:32] bytes 8-11.
@@ -116,8 +115,7 @@ fn decodes_64bit_tss_descriptor_base() {
         | (((base >> 0) & 0xFFFF) << 16)
         | (((base >> 16) & 0xFF) << 32)
         | ((access as u64) << 40)
-        | (((base >> 24) & 0xFF) << 56)
-        ;
+        | (((base >> 24) & 0xFF) << 56);
     // Byte 6 (limit 19:16 + flags) inserted between access and high base.
     let low = low | ((flags as u64) << 48);
     let upper = (base >> 32) as u32;
@@ -132,8 +130,6 @@ fn decodes_64bit_tss_descriptor_base() {
 
 #[test]
 fn tss_base_decoder_handles_low_addresses() {
-    use control::ControlBlock;
-
     let base: u64 = 0x0000_0000_0040_0000;
     let low = 0x67u64 | ((base & 0xFFFF) << 16) | (((base >> 16) & 0xFF) << 32);
     let upper = (base >> 32) as u32;
@@ -152,4 +148,38 @@ fn control_masks_and_shadows_use_stable_encodings() {
     assert_eq!(field::EXIT_MSR_STORE_COUNT, 0x400E);
     assert_eq!(field::EXIT_MSR_LOAD_COUNT, 0x4010);
     assert_eq!(field::ENTRY_MSR_LOAD_COUNT, 0x4014);
+    assert_eq!(field::ENTRY_MSR_LOAD_ADDRESS, 0x200A);
+    assert_eq!(field::EXIT_MSR_STORE_ADDRESS, 0x2006);
+    assert_eq!(field::EXIT_MSR_LOAD_ADDRESS, 0x2008);
+}
+
+#[test]
+fn run_policy_requires_a_real_hardware_bound() {
+    let policy = RunPolicy::default();
+    assert_eq!(
+        policy.validate(0, None),
+        Err(ControlError::UnboundedRun),
+        "an unbounded guest must fail closed"
+    );
+    assert_eq!(
+        policy.validate(1 << 6, Some(0)),
+        Err(ControlError::UnboundedRun),
+        "a zero timer value does not bound RUN"
+    );
+    assert_eq!(policy.validate(1 << 0, None), Ok(()));
+    assert_eq!(policy.validate(1 << 6, Some(1)), Ok(()));
+    assert_eq!(policy.validate((1 << 0) | (1 << 6), Some(1)), Ok(()));
+}
+
+#[test]
+fn poisoned_control_block_cannot_be_reused_or_migrated() {
+    // SAFETY: no instruction is executed: every operation rejects the block
+    // before touching hardware because it is poisoned and not loaded.
+    let mut block = unsafe { ControlBlock::new(0x1000, 1) };
+    assert!(!block.is_poisoned());
+    block.poison();
+    assert!(block.is_poisoned());
+    assert_eq!(unsafe { block.load() }, Err(ControlError::Poisoned));
+    assert_eq!(unsafe { block.clear() }, Err(ControlError::Poisoned));
+    assert_eq!(unsafe { block.current_phys() }, Err(ControlError::Poisoned));
 }
