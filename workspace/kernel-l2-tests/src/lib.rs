@@ -52,6 +52,22 @@ pub use sync::irq::{with_irqs_disabled, IrqDisabledToken};
 /// Fake arch layer: only the per-CPU preemption hooks the sync primitives
 /// touch; on the host there is a single test thread.
 pub mod arch {
+    pub use x86_64::{restore_flags, save_flags_and_cli};
+
+    /// No TLB shootdown mailbox exists on the host.
+    pub fn service_pending_tlb_local() {}
+
+    pub mod timer {
+        pub const NS_PER_TICK: u64 = 1_000_000;
+    }
+
+    pub mod xshim {
+        pub use x86_64::{
+            structures::paging::{PageTableFlags, PhysFrame, Size2MiB, Size4KiB},
+            PhysAddr, VirtAddr,
+        };
+    }
+
     pub mod x86_64 {
         /// Fake RFLAGS save/restore: single thread, nothing to mask.
         pub fn save_flags_and_cli() -> u64 {
@@ -85,10 +101,15 @@ pub mod arch {
             }
         }
     }
+
+    pub mod percpu {
+        pub use super::x86_64::percpu::*;
+    }
 }
 
 /// Fake process layer: single fake task; blocking is a test failure.
 pub mod process {
+    use alloc::sync::Arc;
     use core::{
         fmt,
         sync::atomic::{AtomicU64, Ordering},
@@ -97,6 +118,9 @@ pub mod process {
     /// Mirror of kernel TaskId (u64 newtype).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct TaskId(pub u64);
+
+    /// Mirror of kernel `Pid` (also used as thread-group id).
+    pub type Pid = u32;
 
     impl TaskId {
         pub fn new() -> Self {
@@ -119,9 +143,32 @@ pub mod process {
 
     static CURRENT: AtomicU64 = AtomicU64::new(1);
 
+    /// Minimal task surface used by timed wait queues.
+    pub struct Task {
+        pub wake_deadline_ns: AtomicU64,
+    }
+
+    impl Task {
+        pub fn new() -> Self {
+            Self {
+                wake_deadline_ns: AtomicU64::new(0),
+            }
+        }
+    }
+
     /// Fake current task: always TaskId(1).
     pub fn current_task_id() -> Option<TaskId> {
         Some(TaskId(CURRENT.load(Ordering::Relaxed)))
+    }
+
+    /// Timed waits cannot block on the host; expired-deadline paths need no task.
+    pub fn current_task_clone() -> Option<Arc<Task>> {
+        None
+    }
+
+    /// No real task registry exists in the host harness.
+    pub fn get_task_by_id(_id: TaskId) -> Option<Arc<Task>> {
+        None
     }
 
     /// Stand-in panic: kernel code must never reach this in host tests.
@@ -133,12 +180,37 @@ pub mod process {
     pub fn wake_task(_id: TaskId) -> bool {
         false
     }
+
+    pub fn wake_task_here(id: TaskId) -> bool {
+        wake_task(id)
+    }
+
+    pub mod scheduler {
+        pub fn ticks() -> u64 {
+            0
+        }
+    }
+
+    pub mod signal {
+        pub fn has_pending_signals() -> bool {
+            false
+        }
+    }
 }
 
 /// Fake silo layer: boot-time debug registration is off on the host.
 pub mod silo {
     pub fn debug_boot_reg_active() -> bool {
         false
+    }
+}
+
+/// Host debug switches used by verbatim kernel modules.
+pub mod debug_cfg {
+    pub const E9_TRACE_LOCKS: bool = false;
+
+    pub const fn is_quiet() -> bool {
+        true
     }
 }
 
@@ -199,6 +271,19 @@ macro_rules! serial_print {
 #[macro_export]
 macro_rules! serial_force_println {
     ($($arg:tt)*) => { eprintln!($($arg)*) };
+}
+
+// Debug-port output is unavailable from host userspace.
+#[macro_export]
+macro_rules! e9_mark {
+    ($mark:expr) => {{
+        let _ = $mark;
+    }};
+}
+
+#[macro_export]
+macro_rules! e9_println {
+    ($($arg:tt)*) => {};
 }
 
 // Real kernel sync primitives, included verbatim into a mirror module tree

@@ -400,7 +400,7 @@
 <div class="table-wrapper"><table><thead><tr><th>#</th><th>Syscall</th><th>Kernel args</th><th>Return</th><th>Status</th><th>Description</th></tr></thead><tbody>
 <tr><td>250</td><td><code>SYS_ASYNC_SETUP</code></td><td><code>entries: u64, flags: u64</code></td><td>ring id</td><td>OK</td><td>Create a submission/completion ring with <code>entries</code> slots</td></tr>
 <tr><td>251</td><td><code>SYS_ASYNC_ENTER</code></td><td><code>ring_id, to_submit, min_complete, flags</code></td><td>completed count</td><td>OK</td><td>Submit entries and block until <code>min_complete</code> completions</td></tr>
-<tr><td>252</td><td><code>SYS_ASYNC_CANCEL</code></td><td><code>ring_id, user_data, flags</code></td><td>:</td><td><strong>Stub</strong></td><td>Always returns <code>ENOSYS</code></td></tr>
+<tr><td>252</td><td><code>SYS_ASYNC_CANCEL</code></td><td><code>ring_id, user_data, flags</code></td><td><code>0</code></td><td>OK</td><td>Cancel the parked operation whose <code>user_data</code> matches; its CQE reports <code>-ECANCELED</code>. Returns <code>ENOENT</code> when no parked operation matches</td></tr>
 <tr><td>253</td><td><code>SYS_ASYNC_MAP</code></td><td><code>ring_id: u64, out_ptr: u64</code></td><td><code>0</code></td><td>OK</td><td>Map the ring into userspace and write its layout to <code>out_ptr</code></td></tr>
 <tr><td>254</td><td><code>SYS_ASYNC_DESTROY</code></td><td><code>ring_id: u64, flags: u64</code></td><td><code>0</code></td><td>OK</td><td>Destroy the ring</td></tr>
 </tbody></table>
@@ -618,13 +618,18 @@
 <tr><td>810</td><td><code>SYS_SILO_UNVEIL</code></td><td><code>path_ptr, path_len, rights_bits</code></td><td><code>0</code></td><td>OK</td><td>Reveal a path. Rights are an <code>UnveilRights</code> <strong>bitmask</strong>, not a <code>"rwx"</code> string</td></tr>
 <tr><td>811</td><td><code>SYS_SILO_ENTER_SANDBOX</code></td><td>:</td><td><code>0</code></td><td>OK</td><td>Enter sandbox mode (irreversible)</td></tr>
 <tr><td>812</td><td><code>SYS_SILO_RENAME</code></td><td><code>handle: u64, label_ptr, label_len</code></td><td><code>0</code></td><td>OK</td><td>Rename a silo</td></tr>
+<tr><td>814</td><td><code>SYS_SILO_DESTROY</code></td><td><code>handle: u64</code></td><td>silo id</td><td>OK</td><td>Destroy a quiescent silo and free its module. Requires the silo admin capability</td></tr>
 </tbody></table>
 </div>
 <p><code>SYS_SILO_UNVEIL</code> limits: path ≤ 1024 bytes, at most 128 unveil rules (<code>ENOBUFS</code> beyond that). Re-unveiling an existing path only ever <strong>narrows</strong> the rights.</p>
 <hr />
 <h2 id="abi-version"><a class="header" href="#abi-version">ABI version</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>#</th><th>Syscall</th><th>Kernel args</th><th>Return</th><th>Status</th><th>Description</th></tr></thead><tbody>
-<tr><td>900</td><td><code>SYS_ABI_VERSION</code></td><td>:</td><td><code>(major &lt;&lt; 16) | minor</code></td><td>OK</td><td>Returns <code>0x0000_0001</code> for the current <code>0.1</code> ABI</td></tr>
+<tr><td>900</td><td><code>SYS_ABI_VERSION</code></td><td>:</td><td><code>(major &lt;&lt; 16) | minor</code></td><td>OK</td><td>Returns <code>0x0000_0004</code> for the current <code>0.4</code> ABI</td></tr>
+<tr><td>901</td><td><code>SYS_GETCMDLINE</code></td><td><code>buf_ptr: u64, buf_len: u64</code></td><td>full cmdline length</td><td>OK</td><td>Copies <code>min(len, buf_len)</code> boot command-line bytes; not NUL-terminated</td></tr>
+<tr><td>902</td><td><code>SYS_REBOOT</code></td><td><code>how: u64</code></td><td>:</td><td>OK</td><td><code>0</code> = reboot, <code>1</code> = power off; requires the silo admin capability</td></tr>
+<tr><td>903</td><td><code>SYS_SILO_GRANT</code></td><td><code>silo_handle: u64, desc_ptr: u64, count: u64</code></td><td><code>0</code></td><td>OK</td><td>Applies 1–32 <code>SiloGrantDesc { kind, access, id, len, _reserved }</code> (32 bytes) granting PATH/IRQ/PCI/DMA access; requires the silo admin capability</td></tr>
+<tr><td>904</td><td><code>SYS_SILO_GRANT_RESET</code></td><td><code>silo_handle: u64</code></td><td><code>0</code></td><td>OK</td><td>Clears all grants of an editable silo so it can replace them; admin-only. <code>EINVAL</code> while <code>Running</code>/<code>Paused</code></td></tr>
 </tbody></table>
 </div>
 <hr />
@@ -711,7 +716,7 @@
 <ul>
 <li><strong><code>SYS_POLL</code> / <code>SYS_PPOLL</code></strong> — <code>timeout</code> is ignored in both; the dispatcher maps <code>SYS_PPOLL</code> onto <code>sys_poll(fds_ptr, nfds, 0)</code>, discarding the timespec and the signal mask.</li>
 <li><strong><code>SYS_IOCTL</code> (443)</strong> — a stub that always returns <code>ENOTTY</code>. No TTY or driver-specific ioctl exists.</li>
-<li><strong><code>SYS_ASYNC_CANCEL</code> (252)</strong> — always returns <code>ENOSYS</code>.</li>
+<li><strong><code>SYS_ASYNC_CANCEL</code> (252)</strong> — cancels a parked operation by <code>user_data</code> and returns <code>0</code>; a committed call is abandoned like a signal on the sync path, and a late reply releases its capabilities instead of leaking. Returns <code>ENOENT</code> when no parked operation matches. Only IPC v2 parked operations (opcodes 13–17) are cancellable; other async backends are not.</li>
 <li><strong><code>SYS_NULL</code> (0)</strong> — returns the magic value <code>0x57A79</code>, not <code>0</code>.</li>
 <li><strong><code>SYS_PROC_EXECVE</code> (315)</strong> — refuses (<code>ENOTSUP</code>) when the calling process has more than one thread.</li>
 <li><strong><code>SYS_PROC_WAITPID</code> (310)</strong> — accepts only <code>WNOHANG</code>; <code>WUNTRACED</code> / <code>WCONTINUED</code> give <code>EINVAL</code>.</li>

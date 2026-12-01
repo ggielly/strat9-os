@@ -67,6 +67,10 @@ pub struct Vga {
     sequencer_index: u8,
     graphics_index: u8,
     crtc_index: u8,
+    /// DAC read and write indices are independent of the attribute controller.
+    dac_read_index: u8,
+    dac_write_index: u8,
+    dac_read_active: bool,
     /// Alternates on every status read: `false` = display enabled, `true` =
     /// vertical retrace.
     status_flip: bool,
@@ -84,6 +88,9 @@ impl Vga {
             sequencer_index: 0,
             graphics_index: 0,
             crtc_index: 0,
+            dac_read_index: 0,
+            dac_write_index: 0,
+            dac_read_active: false,
             status_flip: false,
         }
     }
@@ -114,12 +121,17 @@ impl Vga {
             // Graphics controller.
             0x3CE => self.graphics_index,
             0x3CF => self.graphics[(self.graphics_index as usize) % GRAPHICS_REGS],
-            // DAC palette: mask register and read-index latch.
+            // DAC palette: mask register and independent read/write indices.
             0x3C6 => 0xFF,
-            0x3C7 | 0x3C8 => self.attribute_index,
+            0x3C7 | 0x3C8 => self.dac_index(),
             0x3C9 => {
-                self.attribute_index = self.attribute_index.wrapping_add(1);
-                0
+                if self.dac_read_active {
+                    self.dac_read_index = self.dac_read_index.wrapping_add(1);
+                    0
+                } else {
+                    self.dac_write_index = self.dac_write_index.wrapping_add(1);
+                    0
+                }
             }
             // Other registers in the two VGA windows read as zero.
             p if (MONO_BASE..=0x3BF).contains(&p) || (COLOUR_BASE..=COLOUR_END).contains(&p) => 0,
@@ -153,9 +165,22 @@ impl Vga {
             // Graphics controller.
             0x3CE => self.graphics_index = value,
             0x3CF => self.graphics[(self.graphics_index as usize) % GRAPHICS_REGS] = value,
-            // Palette write path: accept the bytes, track the index.
-            0x3C8 => self.attribute_index = value,
-            0x3C9 => self.attribute_index = self.attribute_index.wrapping_add(1),
+            // Palette paths use their own indices, never the attribute index.
+            0x3C7 => {
+                self.dac_read_index = value;
+                self.dac_read_active = true;
+            }
+            0x3C8 => {
+                self.dac_write_index = value;
+                self.dac_read_active = false;
+            }
+            0x3C9 => {
+                if self.dac_read_active {
+                    self.dac_read_index = self.dac_read_index.wrapping_add(1);
+                } else {
+                    self.dac_write_index = self.dac_write_index.wrapping_add(1);
+                }
+            }
             _ => {}
         }
     }
@@ -168,6 +193,15 @@ impl Vga {
     /// Current attribute index (diagnostics).
     pub const fn attribute_index(&self) -> u8 {
         self.attribute_index
+    }
+
+    /// Current DAC index (diagnostics).
+    pub const fn dac_index(&self) -> u8 {
+        if self.dac_read_active {
+            self.dac_read_index
+        } else {
+            self.dac_write_index
+        }
     }
 }
 

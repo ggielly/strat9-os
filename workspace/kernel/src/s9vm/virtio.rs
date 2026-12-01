@@ -44,6 +44,7 @@
 //! top of these primitives.
 
 use alloc::vec::Vec;
+use core::sync::atomic::{fence, Ordering};
 
 /// Size of one descriptor in the table.
 pub const DESCRIPTOR_SIZE: u64 = 16;
@@ -55,6 +56,61 @@ pub const DESC_F_WRITE: u16 = 2;
 pub const DESC_F_INDIRECT: u16 = 4;
 /// Highest queue size accepted by the legacy interface.
 pub const MAX_QUEUE_SIZE: u16 = 32768;
+/// Maximum descriptors materialized for one guest chain.
+pub const MAX_CHAIN_DESCRIPTORS: usize = 256;
+/// Maximum guest-buffer bytes accepted for one chain.
+pub const MAX_CHAIN_BYTES: u64 = 1024 * 1024;
+/// Maximum chain heads consumed by one queue notification.
+pub const MAX_HEADS_PER_NOTIFY: u32 = 64;
+
+/// Per-notification work budget shared by every chain of a queue service.
+#[derive(Debug, Clone, Copy)]
+pub struct QueueBudget {
+    heads: u32,
+    descriptors: usize,
+    bytes: u64,
+}
+
+impl QueueBudget {
+    /// Starts a fresh bounded notification budget.
+    pub const fn new() -> Self {
+        Self {
+            heads: 0,
+            descriptors: 0,
+            bytes: 0,
+        }
+    }
+
+    fn take_head(&mut self) -> Result<(), QueueError> {
+        if self.heads >= MAX_HEADS_PER_NOTIFY {
+            return Err(QueueError::BadChain);
+        }
+        self.heads += 1;
+        Ok(())
+    }
+
+    fn take_descriptors(&mut self, count: usize) -> Result<(), QueueError> {
+        if count > MAX_CHAIN_DESCRIPTORS.saturating_sub(self.descriptors) {
+            return Err(QueueError::BadChain);
+        }
+        self.descriptors += count;
+        Ok(())
+    }
+
+    fn take_bytes(&mut self, count: u64) -> Result<(), QueueError> {
+        if count > MAX_CHAIN_BYTES.saturating_sub(self.bytes) {
+            return Err(QueueError::BadChain);
+        }
+        self.bytes += count;
+        Ok(())
+    }
+}
+
+impl Default for QueueBudget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Available-ring flag: the driver does not want used-ring interrupts.
 pub const VIRTQ_AVAIL_F_NO_INTERRUPT: u16 = 1;
@@ -126,6 +182,12 @@ impl DeviceFeatures {
     /// Features offered by the device.
     pub const fn device(&self) -> u64 {
         self.device
+    }
+
+    /// Replaces the offered feature set and invalidates negotiation.
+    pub fn set_device_offer(&mut self, device: u64) {
+        self.device = device;
+        self.negotiated = 0;
     }
 
     /// Features requested by the driver (raw mask).
@@ -248,6 +310,22 @@ pub trait QueueMemory {
     /// Copies `bytes` to the guest-physical address `gpa`.
     fn write_gpa(&mut self, gpa: u64, bytes: &[u8]) -> bool;
 
+    /// Validates a guest-physical byte range without allocating.
+    ///
+    /// The default probes the two endpoints, which is sufficient for dense
+    /// test memories. Sparse/nested translations override this with a page
+    /// walk so every page in the range is checked.
+    fn gpa_range_valid(&mut self, gpa: u64, len: u64) -> bool {
+        let Some(end) = gpa.checked_add(len) else {
+            return false;
+        };
+        if len == 0 {
+            return true;
+        }
+        let mut probe = [0u8; 1];
+        self.read_gpa(gpa, &mut probe) && (len == 1 || self.read_gpa(end - 1, &mut probe))
+    }
+
     /// Reads a little-endian 16-bit value.
     fn read_u16(&mut self, gpa: u64) -> Option<u16> {
         let mut bytes = [0u8; 2];
@@ -356,6 +434,13 @@ impl SplitQueue {
         if desc % DESCRIPTOR_SIZE != 0 || avail % 2 != 0 || used % 4 != 0 {
             return Err(QueueError::BadAddress);
         }
+        let count = u64::from(size);
+        if desc.checked_add(count * DESCRIPTOR_SIZE).is_none()
+            || avail.checked_add(4 + count * 2).is_none()
+            || used.checked_add(4 + count * 8).is_none()
+        {
+            return Err(QueueError::BadAddress);
+        }
         Ok(Self {
             size,
             desc,
@@ -376,7 +461,7 @@ impl SplitQueue {
         if index >= self.size {
             return None;
         }
-        Some(self.desc + u64::from(index) * DESCRIPTOR_SIZE)
+        self.desc.checked_add(u64::from(index) * DESCRIPTOR_SIZE)
     }
 
     /// Reads one descriptor.
@@ -402,14 +487,20 @@ impl SplitQueue {
         &mut self,
         memory: &mut M,
     ) -> Result<Option<u16>, QueueError> {
-        let produced = memory.read_u16(self.avail + 2).ok_or(QueueError::Memory)?;
+        let produced = memory
+            .read_u16(self.avail.checked_add(2).ok_or(QueueError::BadAddress)?)
+            .ok_or(QueueError::Memory)?;
+        // The driver publishes the ring entry before advancing its index.
+        fence(Ordering::Acquire);
         if produced == self.last_avail {
             return Ok(None);
         }
         let slot = u64::from(self.last_avail % self.size);
-        let head = memory
-            .read_u16(self.avail + 4 + slot * 2)
-            .ok_or(QueueError::Memory)?;
+        let ring_entry = self
+            .avail
+            .checked_add(4 + slot * 2)
+            .ok_or(QueueError::BadAddress)?;
+        let head = memory.read_u16(ring_entry).ok_or(QueueError::Memory)?;
         if head >= self.size {
             return Err(QueueError::BadDescriptor);
         }
@@ -417,7 +508,7 @@ impl SplitQueue {
         Ok(Some(head))
     }
 
-    /// Walks the chain starting at `head`.
+    /// Walks the chain starting at `head` with a fresh per-chain budget.
     ///
     /// One level of indirect descriptors is supported: their table is expanded
     /// in place and the outer `NEXT` flag then continues the chain.
@@ -426,6 +517,17 @@ impl SplitQueue {
         memory: &mut M,
         head: u16,
     ) -> Result<Vec<Descriptor>, QueueError> {
+        self.chain_budgeted(memory, head, &mut QueueBudget::new())
+    }
+
+    /// Walks one chain while charging a queue-wide notification budget.
+    pub fn chain_budgeted<M: QueueMemory + ?Sized>(
+        self,
+        memory: &mut M,
+        head: u16,
+        budget: &mut QueueBudget,
+    ) -> Result<Vec<Descriptor>, QueueError> {
+        budget.take_head()?;
         let mut chain = Vec::new();
         let mut index = head;
         let mut hops = 0u32;
@@ -441,9 +543,9 @@ impl SplitQueue {
             }
             let descriptor = self.read_descriptor(memory, index)?;
             if descriptor.indirect() {
-                self.expand_indirect(memory, descriptor, &mut chain)?;
+                self.expand_indirect(memory, descriptor, &mut chain, budget)?;
             } else {
-                chain.push(descriptor);
+                Self::push_descriptor(memory, descriptor, &mut chain, budget)?;
             }
             if !descriptor.has_next() {
                 return Ok(chain);
@@ -452,19 +554,41 @@ impl SplitQueue {
         }
     }
 
+    /// Validates and appends one descriptor without trusting its length.
+    fn push_descriptor<M: QueueMemory + ?Sized>(
+        memory: &mut M,
+        descriptor: Descriptor,
+        chain: &mut Vec<Descriptor>,
+        budget: &mut QueueBudget,
+    ) -> Result<(), QueueError> {
+        budget.take_descriptors(1)?;
+        budget.take_bytes(u64::from(descriptor.len))?;
+        if !memory.gpa_range_valid(descriptor.addr, u64::from(descriptor.len)) {
+            return Err(QueueError::Memory);
+        }
+        chain.try_reserve(1).map_err(|_| QueueError::Memory)?;
+        chain.push(descriptor);
+        Ok(())
+    }
+
     /// Expands an indirect descriptor table into `chain`.
     fn expand_indirect<M: QueueMemory + ?Sized>(
         self,
         memory: &mut M,
         indirect: Descriptor,
         chain: &mut Vec<Descriptor>,
+        budget: &mut QueueBudget,
     ) -> Result<(), QueueError> {
         if indirect.len == 0 || indirect.len % DESCRIPTOR_SIZE as u32 != 0 {
             return Err(QueueError::BadChain);
         }
         let count = indirect.len / DESCRIPTOR_SIZE as u32;
-        if count > u32::from(self.size) {
+        if count > u32::from(self.size) || count as usize > MAX_CHAIN_DESCRIPTORS {
             return Err(QueueError::BadChain);
+        }
+        // Validate the complete table before reading or allocating from it.
+        if !memory.gpa_range_valid(indirect.addr, u64::from(indirect.len)) {
+            return Err(QueueError::Memory);
         }
         let mut index = 0u32;
         let mut hops = 0u32;
@@ -476,7 +600,10 @@ impl SplitQueue {
             if hops > count {
                 return Err(QueueError::BadChain);
             }
-            let gpa = indirect.addr + u64::from(index) * DESCRIPTOR_SIZE;
+            let gpa = indirect
+                .addr
+                .checked_add(u64::from(index) * DESCRIPTOR_SIZE)
+                .ok_or(QueueError::BadChain)?;
             let mut bytes = [0u8; 16];
             if !memory.read_gpa(gpa, &mut bytes) {
                 return Err(QueueError::Memory);
@@ -485,7 +612,7 @@ impl SplitQueue {
             if descriptor.indirect() {
                 return Err(QueueError::BadChain);
             }
-            chain.push(descriptor);
+            Self::push_descriptor(memory, descriptor, chain, budget)?;
             if !descriptor.has_next() {
                 return Ok(());
             }
@@ -507,15 +634,24 @@ impl SplitQueue {
             return Err(QueueError::BadDescriptor);
         }
         let slot = u64::from(self.last_used % self.size);
-        let entry = self.used + 4 + slot * 8;
-        if !memory.write_u32(entry, u32::from(head)) {
+        let entry = self
+            .used
+            .checked_add(4 + slot * 8)
+            .ok_or(QueueError::BadAddress)?;
+        let index_address = self.used.checked_add(2).ok_or(QueueError::BadAddress)?;
+        if !memory.gpa_range_valid(entry, 8) || !memory.gpa_range_valid(index_address, 2) {
             return Err(QueueError::Memory);
         }
-        if !memory.write_u32(entry + 4, written) {
+        let mut entry_bytes = [0u8; 8];
+        entry_bytes[..4].copy_from_slice(&u32::from(head).to_le_bytes());
+        entry_bytes[4..].copy_from_slice(&written.to_le_bytes());
+        if !memory.write_gpa(entry, &entry_bytes) {
             return Err(QueueError::Memory);
         }
+        // Publish the used index only after the complete entry is visible.
+        fence(Ordering::Release);
         let next = self.last_used.wrapping_add(1);
-        if !memory.write_u16(self.used + 2, next) {
+        if !memory.write_u16(index_address, next) {
             return Err(QueueError::Memory);
         }
         self.last_used = next;
@@ -564,13 +700,7 @@ impl QueueState {
 
     /// Validates size and table alignments without requiring `ready`.
     pub fn validate(&self) -> Result<(), QueueError> {
-        if self.num == 0 || self.num > MAX_QUEUE_SIZE || !self.num.is_power_of_two() {
-            return Err(QueueError::BadSize);
-        }
-        if self.desc % DESCRIPTOR_SIZE != 0 || self.avail % 2 != 0 || self.used % 4 != 0 {
-            return Err(QueueError::BadAddress);
-        }
-        Ok(())
+        SplitQueue::new(self.num, self.desc, self.avail, self.used).map(|_| ())
     }
 
     /// Builds the [`SplitQueue`] view once the driver marked the queue ready.

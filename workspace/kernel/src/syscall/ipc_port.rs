@@ -34,7 +34,7 @@ use crate::{
         reply,
     },
     memory::{UserSliceRead, UserSliceWrite},
-    process::current_task_clone,
+    process::{current_task_clone, Pid},
     silo,
 };
 
@@ -66,8 +66,14 @@ pub fn sys_ipc_create_port(_flags: u64) -> Result<u64, SyscallError> {
     Ok(cap_id.as_u64())
 }
 
-/// SYS_IPC_SEND: send one IPC message to a port.
-pub fn sys_ipc_send(port_handle: u64, msg_ptr: u64) -> Result<u64, SyscallError> {
+/// Resolve a send-capable port handle and build the message to deliver.
+///
+/// Shared by `SYS_IPC_SEND` and `SYS_IPC_TRY_SEND` so both apply the identical
+/// capability checks and badge injection.
+fn prepare_send(
+    port_handle: u64,
+    msg_ptr: u64,
+) -> Result<(alloc::sync::Arc<port::Port>, IpcMessage), SyscallError> {
     silo::enforce_cap_for_current_task(port_handle)?;
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     let caps = unsafe { &*task.process.capabilities.get() };
@@ -94,19 +100,78 @@ pub fn sys_ipc_send(port_handle: u64, msg_ptr: u64) -> Result<u64, SyscallError>
     // P1 fix: inject capability badge instead of raw task ID.
     msg.sender = cap.badge;
 
+    let port_id = PortId::from_u64(cap.resource as u64);
+    let port_obj = port::get_port(port_id).ok_or(SyscallError::BadHandle)?;
+    Ok((port_obj, msg))
+}
+
+/// SYS_IPC_SEND: send one IPC message to a port.
+pub fn sys_ipc_send(port_handle: u64, msg_ptr: u64) -> Result<u64, SyscallError> {
+    sys_ipc_send_timeout(port_handle, msg_ptr, 0)
+}
+
+/// SYS_IPC_SEND_TIMEOUT: send with a bounded wait for queue space.
+///
+/// `timeout_ns == 0` waits forever; otherwise the send fails with
+/// `ETIMEDOUT` if the port's queue stays full past the deadline.
+pub fn sys_ipc_send_timeout(
+    port_handle: u64,
+    msg_ptr: u64,
+    timeout_ns: u64,
+) -> Result<u64, SyscallError> {
+    let (port_obj, msg) = prepare_send(port_handle, msg_ptr)?;
+
     // `msg.flags` is user protocol data only. It is deliberately not used to
     // carry a security label: the field otherwise acquires three incompatible
     // meanings (user flags, capability handle, label), which caused ordinary
     // sends to be interpreted as capability transfers on receive.
+    let deadline = crate::sync::deadline_after_ns(timeout_ns);
+    if crate::trace::enabled(crate::trace::category::IPC_SEND) {
+        if let Some(task) = current_task_clone() {
+            crate::trace::record(
+                crate::trace::category::IPC_SEND,
+                crate::trace::TraceKind::IpcSend,
+                0,
+                crate::trace::TraceTaskCtx::from_task(task.as_ref()),
+                0,
+                port_obj.id.as_u64(),
+                task.id.as_u64(),
+                timeout_ns,
+            );
+        }
+    }
+    port_obj
+        .send_deadline(msg, deadline)
+        .map_err(SyscallError::from)?;
+    Ok(0)
+}
 
-    let port_id = PortId::from_u64(cap.resource as u64);
-    let port_obj = port::get_port(port_id).ok_or(SyscallError::BadHandle)?;
-    port_obj.send(msg).map_err(SyscallError::from)?;
+/// SYS_IPC_TRY_SEND: send one IPC message to a port without blocking.
+///
+/// Returns `EAGAIN` (`SyscallError::Again`) when the port queue is full; the
+/// 16-slot capacity is unchanged.
+pub fn sys_ipc_try_send(port_handle: u64, msg_ptr: u64) -> Result<u64, SyscallError> {
+    let (port_obj, msg) = prepare_send(port_handle, msg_ptr)?;
+    // `From<IpcError>` maps `WouldBlock` to `SyscallError::Again`.
+    port_obj.try_send(msg).map_err(SyscallError::from)?;
     Ok(0)
 }
 
 /// SYS_IPC_RECV: block until a message is received from a port.
 pub fn sys_ipc_recv(port_handle: u64, msg_ptr: u64) -> Result<u64, SyscallError> {
+    sys_ipc_recv_timeout(port_handle, msg_ptr, 0)
+}
+
+/// SYS_IPC_RECV_TIMEOUT: receive with a bounded wait.
+///
+/// `timeout_ns == 0` waits forever; otherwise returns `ETIMEDOUT` once the
+/// deadline passes. A timeout is reported separately from a destroyed port
+/// (`EPIPE`), so a server can distinguish "no request yet" from "server gone".
+pub fn sys_ipc_recv_timeout(
+    port_handle: u64,
+    msg_ptr: u64,
+    timeout_ns: u64,
+) -> Result<u64, SyscallError> {
     silo::enforce_cap_for_current_task(port_handle)?;
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     let caps = unsafe { &*task.process.capabilities.get() };
@@ -130,7 +195,21 @@ pub fn sys_ipc_recv(port_handle: u64, msg_ptr: u64) -> Result<u64, SyscallError>
 
     let port_id = PortId::from_u64(cap.resource as u64);
     let port_obj = port::get_port(port_id).ok_or(SyscallError::BadHandle)?;
-    let mut msg = port_obj.recv().map_err(SyscallError::from)?;
+    if crate::trace::enabled(crate::trace::category::IPC_RECV) {
+        crate::trace::record(
+            crate::trace::category::IPC_RECV,
+            crate::trace::TraceKind::IpcRecv,
+            0,
+            crate::trace::TraceTaskCtx::from_task(task.as_ref()),
+            0,
+            port_id.as_u64(),
+            task.id.as_u64(),
+            timeout_ns,
+        );
+    }
+    let mut msg = port_obj
+        .recv_deadline(crate::sync::deadline_after_ns(timeout_ns))
+        .map_err(SyscallError::from)?;
 
     // Handle transfer (optional): msg.flags contains a handle in the sender table.
     if msg.flags != 0 {
@@ -222,7 +301,7 @@ pub fn sys_ipc_connect(path_ptr: u64, path_len: u64) -> Result<u64, SyscallError
         return Err(SyscallError::InvalidArgument);
     }
     let user = UserSliceRead::new(path_ptr, path_len as usize)?;
-    let bytes = user.read_to_vec();
+    let bytes = user.read_to_vec()?;
     let path = core::str::from_utf8(&bytes).map_err(SyscallError::from)?;
 
     silo::grant::check_current_task_path(path, false)?;
@@ -250,6 +329,31 @@ pub fn sys_ipc_connect(path_ptr: u64, path_len: u64) -> Result<u64, SyscallError
 
 /// SYS_IPC_CALL: synchronous RPC : send + block until reply arrives.
 pub fn sys_ipc_call(port_handle: u64, msg_ptr: u64) -> Result<u64, SyscallError> {
+    ipc_call_impl(port_handle, msg_ptr, None)
+}
+
+/// SYS_IPC_CALL_TIMEOUT: synchronous RPC with one end-to-end deadline.
+///
+/// The same deadline bounds the blocking send and the wait for the reply.
+/// On timeout the reply slot is closed (a late server reply then fails with
+/// `EPIPE`) and `ETIMEDOUT` is returned.
+pub fn sys_ipc_call_timeout(
+    port_handle: u64,
+    msg_ptr: u64,
+    timeout_ns: u64,
+) -> Result<u64, SyscallError> {
+    ipc_call_impl(
+        port_handle,
+        msg_ptr,
+        crate::sync::deadline_after_ns(timeout_ns),
+    )
+}
+
+fn ipc_call_impl(
+    port_handle: u64,
+    msg_ptr: u64,
+    deadline: Option<u64>,
+) -> Result<u64, SyscallError> {
     silo::enforce_cap_for_current_task(port_handle)?;
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     let caps = unsafe { &*task.process.capabilities.get() };
@@ -296,9 +400,26 @@ pub fn sys_ipc_call(port_handle: u64, msg_ptr: u64) -> Result<u64, SyscallError>
     let port_id = PortId::from_u64(cap.resource as u64);
     let port_obj = port::get_port(port_id).ok_or(SyscallError::BadHandle)?;
     let port_owner = port_obj.owner;
-    port_obj.send(msg).map_err(SyscallError::from)?;
+    if crate::trace::enabled(crate::trace::category::IPC_CALL) {
+        crate::trace::record(
+            crate::trace::category::IPC_CALL,
+            crate::trace::TraceKind::IpcCall,
+            0,
+            crate::trace::TraceTaskCtx::from_task(task.as_ref()),
+            0,
+            port_id.as_u64(),
+            task.id.as_u64(),
+            port_owner.as_u64(),
+        );
+    }
+    port_obj
+        .send_deadline(msg, deadline)
+        .map_err(SyscallError::from)?;
 
-    let reply_msg = reply::wait_for_reply(task.id, port_owner);
+    let reply_msg = match reply::wait_for_reply_until(task.id, port_owner, deadline) {
+        Some(msg) => msg,
+        None => return Err(SyscallError::TimedOut),
+    };
     let mut out_buf = [0u8; MSG_SIZE];
     crate::ipc::message::ipc_message_to_raw(&reply_msg, &mut out_buf);
     reply_user.copy_from(&out_buf);
@@ -324,7 +445,7 @@ pub fn sys_ipc_reply(msg_ptr: u64) -> Result<u64, SyscallError> {
     // Check that the responder is actually the server the caller is waiting on.
     match reply::check_authorization(responder.id, target) {
         Ok(()) => {}
-        Err(reply::DeliverError::NoPendingCall) => return Err(SyscallError::BadHandle),
+        Err(reply::DeliverError::NoPendingCall) => return Err(SyscallError::Pipe),
         Err(reply::DeliverError::NotResponder) => return Err(SyscallError::PermissionDenied),
     }
 
@@ -346,7 +467,7 @@ pub fn sys_ipc_reply(msg_ptr: u64) -> Result<u64, SyscallError> {
     }
 
     reply::deliver_reply(responder.id, target, msg).map_err(|e| match e {
-        reply::DeliverError::NoPendingCall => SyscallError::BadHandle,
+        reply::DeliverError::NoPendingCall => SyscallError::Pipe,
         reply::DeliverError::NotResponder => SyscallError::PermissionDenied,
     })?;
     Ok(0)
@@ -368,7 +489,7 @@ pub fn sys_ipc_bind_port(
         return Err(SyscallError::InvalidArgument);
     }
     let user = UserSliceRead::new(path_ptr, path_len as usize)?;
-    let bytes = user.read_to_vec();
+    let bytes = user.read_to_vec()?;
     let path = core::str::from_utf8(&bytes).map_err(SyscallError::from)?;
 
     silo::grant::check_current_task_path(path, true)?;
@@ -394,16 +515,32 @@ pub fn sys_ipc_bind_port(
     let scheme = alloc::sync::Arc::new(crate::vfs::IpcScheme::new(PortId::from_u64(
         cap.resource as u64,
     )));
+    // Binder identity: the tgid that owns this binding.
+    let owner = task.tgid;
+    let ns_owner = crate::namespace::owner_of(path);
+    let mount_owner = crate::vfs::owner_of(path);
+    // A live foreign owner keeps the path; the current task or a dead owner
+    // may be replaced (hot restart of a crashed client).
+    let live_foreign =
+        |o: &Option<Pid>| matches!(o, Some(o) if *o != owner && crate::process::tgid_is_alive(*o));
+    let takeover = [ns_owner, mount_owner.flatten()]
+        .iter()
+        .flatten()
+        .any(|o| *o == owner || !crate::process::tgid_is_alive(*o));
     // Hot-restart: a strate may take over its own namespace entry.  Other
     // paths keep the "no duplicate mount" rule so a random silo cannot
     // hijack an arbitrary service.
-    if path == "/net" || path.starts_with("/srv/strate-") {
-        crate::vfs::mount_replace(path, scheme)?;
+    let special = path == "/net" || path.starts_with("/srv/strate-");
+    if !special && [ns_owner, mount_owner.flatten()].iter().any(live_foreign) {
+        return Err(SyscallError::AlreadyExists);
+    }
+    if special || takeover {
+        crate::vfs::mount_replace(path, scheme, Some(owner))?;
         let _ = crate::namespace::unbind(path);
     } else {
-        crate::vfs::mount(path, scheme)?;
+        crate::vfs::mount(path, scheme, Some(owner))?;
     }
-    let _ = crate::namespace::bind(path, cap.resource as u64);
+    crate::namespace::bind(path, cap.resource as u64, owner)?;
     let _ = silo::set_current_silo_label_from_path(path);
 
     // Bootstrap convenience: if a privileged userspace server binds root `/`
@@ -492,8 +629,11 @@ pub fn sys_ipc_bind_port(
 }
 
 /// SYS_IPC_UNBIND_PORT: remove a namespace binding.
+///
+/// Allowed for the binder (same task tgid) or a silo admin; a live foreign
+/// owner is refused. Absent paths are a no-op so an at-exit cleanup or a
+/// retrying client stays idempotent.
 pub fn sys_ipc_unbind_port(path_ptr: u64, path_len: u64) -> Result<u64, SyscallError> {
-    silo::require_silo_admin()?;
     if path_ptr == 0 || path_len == 0 {
         return Err(SyscallError::Fault);
     }
@@ -502,9 +642,29 @@ pub fn sys_ipc_unbind_port(path_ptr: u64, path_len: u64) -> Result<u64, SyscallE
         return Err(SyscallError::InvalidArgument);
     }
     let user = UserSliceRead::new(path_ptr, path_len as usize)?;
-    let bytes = user.read_to_vec();
+    let bytes = user.read_to_vec()?;
     let path = core::str::from_utf8(&bytes).map_err(SyscallError::from)?;
+
+    let admin = silo::require_silo_admin().is_ok();
+    let caller = current_task_clone().map(|task| task.tgid);
+    let ns_owner = crate::namespace::owner_of(path);
+    let mount_owner = crate::vfs::owner_of(path);
+    if ns_owner.is_none() && mount_owner.is_none() {
+        return Ok(0);
+    }
+    let recorded = ns_owner.or(mount_owner.flatten());
+    let permitted = admin
+        || match (recorded, caller) {
+            (Some(owner), Some(caller)) if owner == caller => true,
+            // Reclaim a binding whose owner died (crashed server/client).
+            (Some(owner), _) => !crate::process::tgid_is_alive(owner),
+            // Kernel/untracked mount: admin only.
+            (None, _) => false,
+        };
+    if !permitted {
+        return Err(SyscallError::PermissionDenied);
+    }
     let _ = crate::namespace::unbind(path);
-    crate::vfs::unmount(path)?;
+    let _ = crate::vfs::unmount(path);
     Ok(0)
 }

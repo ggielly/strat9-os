@@ -1,0 +1,33 @@
+<!doctype html><meta charset="utf-8"><pre id="out"></pre>
+<script type="module">
+import init from "./out.js";
+import "https://unpkg.com/xterm-pty/index.js";
+const out = document.getElementById("out");
+const log = (s) => { out.textContent += s; console.log(s); };
+const { master, slave } = globalThis.openpty();
+let send = null;
+master.activate({
+  write: (d) => { out.textContent += typeof d === "string" ? d : new TextDecoder().decode(d); },
+  onData: (cb) => { send = cb; return { dispose() {} }; },
+  onResize: () => ({ dispose() {} }), onKey: () => ({ dispose() {} }), onBinary: () => ({ dispose() {} }),
+});
+const code = new Uint8Array(await (await fetch("./OVMF_CODE.fd")).arrayBuffer());
+const vars = new Uint8Array(await (await fetch("./OVMF_VARS.fd")).arrayBuffer());
+const iso = new Uint8Array(await (await fetch("./demo.iso")).arrayBuffer());
+const Module = {
+  arguments: ["-display","none","-monitor","stdio","-serial","none","-M","q35","-m","512M","-nic","none",
+    "-drive","if=pflash,format=raw,readonly=on,file=/pack/OVMF_CODE.fd",
+    "-drive","if=pflash,format=raw,file=/pack/OVMF_VARS.fd",
+    "-cdrom","/pack/demo.iso"],
+  locateFile: (p) => new URL(p, import.meta.url).href,
+  mainScriptUrlOrBlob: new URL("./out.js", import.meta.url).href,
+  print: (t) => log(t + "\n"), printErr: (t) => log("ERR: " + t + "\n"),
+  preRun: [(m) => { const M = m || Module; M.FS.mkdir("/pack"); M.FS.writeFile("/pack/OVMF_CODE.fd", code); M.FS.writeFile("/pack/OVMF_VARS.fd", vars); M.FS.writeFile("/pack/demo.iso", iso); }],
+};
+Module.pty = slave;
+setTimeout(() => { log("\n>>> sending info status\n"); send && send("info status\n"); }, 8000);
+setTimeout(() => { send && send("info qtree\n"); }, 11000);
+setTimeout(() => { send && send("info registers\n"); }, 14000);
+setTimeout(() => { send && send("quit\n"); }, 20000);
+await init(Module);
+</script>

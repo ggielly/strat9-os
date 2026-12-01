@@ -39,17 +39,22 @@ use alloc::{
     vec::Vec,
 };
 
-pub use strat9_abi::data::{
-    FileStat, DT_BLK, DT_CHR, DT_DIR, DT_FIFO, DT_LNK, DT_REG, DT_SOCK, DT_UNKNOWN,
-    IPC_FILE_FLAG_APPEND, IPC_FILE_FLAG_CHUNK_READ, IPC_FILE_FLAG_CHUNK_WRITE,
-    IPC_FILE_FLAG_DEVICE, IPC_FILE_FLAG_DIRECTORY, IPC_FILE_FLAG_PIPE,
+pub use strat9_abi::{
+    data::{
+        FileStat, TimeSpec, DT_BLK, DT_CHR, DT_DIR, DT_FIFO, DT_LNK, DT_REG, DT_SOCK, DT_UNKNOWN,
+        IPC_FILE_FLAG_APPEND, IPC_FILE_FLAG_CHUNK_READ, IPC_FILE_FLAG_CHUNK_WRITE,
+        IPC_FILE_FLAG_DEVICE, IPC_FILE_FLAG_DIRECTORY, IPC_FILE_FLAG_PIPE,
+    },
+    ipc_payload::{UTIME_NOW, UTIME_OMIT},
 };
 use strat9_abi::{
     ipc_codec::{get_u32, put_u16, put_u16_len_prefixed},
     ipc_payload::{
-        encode_bulk_setup, encode_bulk_teardown, CloseRequest, CreateRequest, OpenReply,
-        OpenRequest, ReadReply, ReadRequest, WriteRequest, OPCODE_CLOSE, OPCODE_CREATE_DIR,
-        OPCODE_CREATE_FILE, OPCODE_OPEN, OPCODE_READ, OPCODE_READDIR, OPCODE_UNLINK, OPCODE_WRITE,
+        encode_bulk_setup, encode_bulk_teardown, encode_fchmod, encode_path_pair,
+        encode_stat_request, encode_utimens, CloseRequest, CreateRequest, OpenReply, OpenRequest,
+        ReadReply, ReadRequest, StatReply, WriteRequest, OPCODE_CHMOD, OPCODE_CLOSE,
+        OPCODE_CREATE_DIR, OPCODE_CREATE_FILE, OPCODE_LINK, OPCODE_OPEN, OPCODE_READ,
+        OPCODE_READDIR, OPCODE_RENAME, OPCODE_UNLINK, OPCODE_WRITE,
     },
 };
 
@@ -162,7 +167,7 @@ pub trait Scheme: Send + Sync {
             return Err(SyscallError::InvalidArgument);
         }
         let user_buf = UserSliceRead::new(user_buf_vaddr, len)?;
-        let kernel_buf = user_buf.read_to_vec();
+        let kernel_buf = user_buf.read_to_vec()?;
         let n = self.write(file_id, offset, &kernel_buf)?;
         Ok(AsyncSubmitResult::Completed(n as i32))
     }
@@ -220,6 +225,18 @@ pub trait Scheme: Send + Sync {
         Err(SyscallError::NotImplemented)
     }
 
+    /// Get metadata by path without opening the file.
+    ///
+    /// Schemes with open side effects (an exclusive device claim, for
+    /// example) override this; the default preserves the historic
+    /// open/stat/close sequence.
+    fn stat_by_path(&self, path: &str) -> Result<FileStat, SyscallError> {
+        let open_result = self.open(path, OpenFlags::READ)?;
+        let result = self.stat(open_result.file_id);
+        let _ = self.close(open_result.file_id);
+        result
+    }
+
     /// Read directory entries from an open directory handle.
     fn readdir(&self, file_id: u64) -> Result<Vec<DirEntry>, SyscallError> {
         let _ = file_id;
@@ -235,6 +252,16 @@ pub trait Scheme: Send + Sync {
     /// Change permission bits on a path.
     fn chmod(&self, path: &str, mode: u32) -> Result<(), SyscallError> {
         let _ = (path, mode);
+        Err(SyscallError::NotImplemented)
+    }
+
+    /// Set the access and modification times of a path.
+    ///
+    /// Each entry's `tv_nsec` may be [`UTIME_NOW`] ("current time") or
+    /// [`UTIME_OMIT`] ("leave unchanged"). The change time is always set to
+    /// the current time by the filesystem.
+    fn utimens(&self, path: &str, atime: TimeSpec, mtime: TimeSpec) -> Result<(), SyscallError> {
+        let _ = (path, atime, mtime);
         Err(SyscallError::NotImplemented)
     }
 
@@ -261,6 +288,14 @@ pub trait Scheme: Send + Sync {
         let _ = path;
         Err(SyscallError::NotImplemented)
     }
+
+    /// Report readiness for one open file.
+    ///
+    /// `events` is a `WAIT_EVENT_*` mask; the returned mask uses the same bits
+    /// and only sets those that are both requested and currently satisfied.
+    fn poll(&self, _file_id: u64, _events: u32) -> Result<u64, SyscallError> {
+        Err(SyscallError::NotImplemented)
+    }
 }
 
 /// Type-erased Scheme reference.
@@ -283,11 +318,13 @@ pub const DEV_NETFS: u64 = 8;
 pub const DEV_CHAR_FS: u64 = 9;
 pub const DEV_INPUT: u64 = 10;
 pub const DEV_THREADFS: u64 = 11;
+/// Base `st_dev` for userspace (IPC) schemes: `DEV_IPC_BASE + port id`.
+pub const DEV_IPC_BASE: u64 = 0x100;
 
 /// Finalize pseudo-filesystem stats with a stable device identity and
 /// synthetic timestamps.
 pub fn finalize_pseudo_stat(mut st: FileStat, st_dev: u64, st_rdev: u64) -> FileStat {
-    let now = strat9_abi::data::TimeSpec::from_nanos(crate::syscall::time::current_time_ns());
+    let now = strat9_abi::data::TimeSpec::from_nanos(crate::syscall::time::realtime_ns());
     st.st_dev = st_dev;
     st.st_rdev = st_rdev;
     st.st_atime = now;
@@ -304,6 +341,8 @@ pub fn finalize_pseudo_stat(mut st: FileStat, st_dev: u64, st_rdev: u64) -> File
 pub struct IpcScheme {
     port_id: PortId,
     open_file_flags: SpinLock<BTreeMap<u64, FileFlags>>,
+    /// Size reported by the server at open time (`None` = unknown/streaming).
+    open_file_sizes: SpinLock<BTreeMap<u64, Option<u64>>>,
     /// Per-fid bulk rings mapped into the scheme server.
     bulk: SpinLock<BTreeMap<u64, Arc<BulkHandle>>>,
 }
@@ -314,6 +353,7 @@ impl IpcScheme {
         IpcScheme {
             port_id,
             open_file_flags: SpinLock::new(BTreeMap::new()),
+            open_file_sizes: SpinLock::new(BTreeMap::new()),
             bulk: SpinLock::new(BTreeMap::new()),
         }
     }
@@ -398,12 +438,41 @@ impl IpcScheme {
     }
 }
 
+/// Upper bound for non-streaming scheme IPC (open, close, readdir, ...).
+const META_CALL_TIMEOUT_NS: u64 = 15_000_000_000;
+
+/// Upper bound for data transfers (`read`/`write`). Much longer than the
+/// metadata bound because a server may legitimately take a while (slow disk,
+/// large chunked transfer), but a wedged server must not freeze its clients
+/// forever either.
+const IO_CALL_TIMEOUT_NS: u64 = 120_000_000_000;
+
 impl IpcScheme {
     /// Perform a synchronous IPC call: send `msg` to the server port and block
     /// the current task until the server calls `ipc_reply`.  This mirrors
     /// `sys_ipc_call` exactly so that `sys_ipc_reply` can correctly route the
     /// reply back to us via `reply::deliver_reply`.
-    fn call(&self, mut msg: IpcMessage) -> Result<IpcMessage, SyscallError> {
+    ///
+    /// Bounded by [`META_CALL_TIMEOUT_NS`]: open/close/readdir/create/... are
+    /// never supposed to block, so a server that is dead, wedged or never
+    /// recv's (e.g. it panicked after binding its mount) yields `ETIMEDOUT`
+    /// instead of freezing the caller forever. Data transfers (`read`/`write`)
+    /// use [`Self::call_blocking`], which has a longer bound.
+    fn call(&self, msg: IpcMessage) -> Result<IpcMessage, SyscallError> {
+        self.call_inner(msg, Some(META_CALL_TIMEOUT_NS))
+    }
+
+    /// Same as [`Self::call`] with the longer data-transfer bound
+    /// ([`IO_CALL_TIMEOUT_NS`]).
+    fn call_blocking(&self, msg: IpcMessage) -> Result<IpcMessage, SyscallError> {
+        self.call_inner(msg, Some(IO_CALL_TIMEOUT_NS))
+    }
+
+    fn call_inner(
+        &self,
+        mut msg: IpcMessage,
+        timeout_ns: Option<u64>,
+    ) -> Result<IpcMessage, SyscallError> {
         let task_id = crate::process::current_task_id().ok_or(SyscallError::PermissionDenied)?;
 
         // Stamp our task-id so the server knows where to deliver the reply.
@@ -416,7 +485,19 @@ impl IpcScheme {
         // a potentially long sleep.
         drop(port);
 
-        Ok(crate::ipc::reply::wait_for_reply(task_id, port_owner))
+        match timeout_ns {
+            None => Ok(crate::ipc::reply::wait_for_reply(task_id, port_owner)),
+            Some(ns) => crate::ipc::reply::wait_for_reply_timeout(task_id, port_owner, ns)
+                .ok_or_else(|| {
+                    log::warn!(
+                        "vfs: IPC scheme call to port {} (owner {:?}) timed out after {} ms",
+                        self.port_id,
+                        port_owner,
+                        ns / 1_000_000
+                    );
+                    SyscallError::TimedOut
+                }),
+        }
     }
 
     /// Allocate a bulk ring, map it into the server, and announce it.
@@ -434,6 +515,61 @@ impl IpcScheme {
 
     fn bulk_for(&self, file_id: u64) -> Option<Arc<BulkHandle>> {
         self.bulk.lock().get(&file_id).cloned()
+    }
+
+    /// Status of a reply to an optional operation: a server that does not
+    /// know the opcode (legacy `EINVAL` for unknown opcodes, or `ENOSYS`)
+    /// maps to `NotImplemented` so callers can fall back (e.g. `mv` across
+    /// mounts becomes copy + unlink).
+    fn status_or_unsupported(reply: &IpcMessage) -> Result<(), SyscallError> {
+        match Self::parse_status(reply) {
+            Err(SyscallError::InvalidArgument) => Err(SyscallError::NotImplemented),
+            other => other,
+        }
+    }
+
+    /// Shared body of RENAME / LINK.
+    fn path_pair_op(&self, opcode: u32, a: &str, b: &str) -> Result<(), SyscallError> {
+        let msg = encode_path_pair(opcode, a, b).ok_or(SyscallError::InvalidArgument)?;
+        let reply = self.call(msg)?;
+        Self::status_or_unsupported(&reply)
+    }
+
+    /// Metadata derived from the open-time reply (directory flag + size),
+    /// used when the server has no `OPCODE_STAT`.
+    fn synthesized_stat(&self, file_id: u64) -> Result<FileStat, SyscallError> {
+        let flags = self
+            .open_file_flags
+            .lock()
+            .get(&file_id)
+            .copied()
+            .ok_or(SyscallError::BadHandle)?;
+        let size = self
+            .open_file_sizes
+            .lock()
+            .get(&file_id)
+            .copied()
+            .flatten()
+            .unwrap_or(0);
+        let is_dir = flags.contains(FileFlags::DIRECTORY);
+        let (mode, nlink, size) = if is_dir {
+            (0o040755, 2, 0)
+        } else {
+            (0o100644, 1, size)
+        };
+        Ok(finalize_pseudo_stat(
+            FileStat {
+                st_ino: file_id,
+                st_mode: mode,
+                st_nlink: nlink,
+                st_size: size,
+                st_blksize: 4096,
+                st_blocks: (size + 511) / 512,
+                ..FileStat::zeroed()
+            },
+            DEV_IPC_BASE + self.port_id.as_u64(),
+            0,
+        ))
     }
 }
 
@@ -453,6 +589,9 @@ impl Scheme for IpcScheme {
         let file_flags = reply.file_flags;
         let flags = FileFlags::from_bits_truncate(file_flags);
         self.remember_open_flags(file_id, flags);
+        self.open_file_sizes
+            .lock()
+            .insert(file_id, if size == u64::MAX { None } else { Some(size) });
 
         // Stream handles get a bulk ring: one RPC can then move up to 32 KiB.
         if flags.contains(FileFlags::CHUNK_READ) && flags.contains(FileFlags::CHUNK_WRITE) {
@@ -468,13 +607,91 @@ impl Scheme for IpcScheme {
         })
     }
 
+    /// Metadata for an open handle.
+    ///
+    /// Asks the server (`OPCODE_STAT`). Servers that predate the opcode
+    /// answer `EINVAL`/`ENOSYS`; for those the metadata is synthesized from
+    /// what the server reported at open time (directory flag and size), with
+    /// neutral permissions.
+    fn stat(&self, file_id: u64) -> Result<FileStat, SyscallError> {
+        let reply = self.call(encode_stat_request(file_id))?;
+        match Self::parse_status(&reply) {
+            Ok(()) => {
+                let st = StatReply::parse(&reply.payload).ok_or(SyscallError::IoError)?;
+                let ts = |s: i64, ns: u32| strat9_abi::data::TimeSpec {
+                    tv_sec: s,
+                    tv_nsec: ns as i64,
+                };
+                Ok(FileStat {
+                    st_dev: DEV_IPC_BASE + self.port_id.as_u64(),
+                    st_ino: st.ino,
+                    st_mode: st.mode,
+                    st_nlink: st.nlink,
+                    st_uid: st.uid,
+                    st_gid: st.gid,
+                    st_rdev: 0,
+                    st_size: st.size,
+                    st_blksize: if st.blksize == 0 {
+                        4096
+                    } else {
+                        st.blksize as u64
+                    },
+                    st_blocks: st.blocks,
+                    st_atime: ts(st.atime, st.atime_nsec),
+                    st_mtime: ts(st.mtime, st.mtime_nsec),
+                    st_ctime: ts(st.ctime, st.ctime_nsec),
+                })
+            }
+            Err(SyscallError::InvalidArgument) | Err(SyscallError::NotImplemented) => {
+                self.synthesized_stat(file_id)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Rename/move an entry within this scheme (`OPCODE_RENAME`).
+    fn rename(&self, old_path: &str, new_path: &str) -> Result<(), SyscallError> {
+        self.path_pair_op(OPCODE_RENAME, old_path, new_path)
+    }
+
+    /// Create a hard link (`OPCODE_LINK`).
+    fn link(&self, old_path: &str, new_path: &str) -> Result<(), SyscallError> {
+        self.path_pair_op(OPCODE_LINK, old_path, new_path)
+    }
+
+    /// Change permission bits by path (`OPCODE_CHMOD`).
+    fn chmod(&self, path: &str, mode: u32) -> Result<(), SyscallError> {
+        let msg =
+            CreateRequest::encode(OPCODE_CHMOD, mode, path).ok_or(SyscallError::InvalidArgument)?;
+        let reply = self.call(msg)?;
+        Self::status_or_unsupported(&reply)
+    }
+
+    /// Set timestamps by path (`OPCODE_UTIMENS`).
+    fn utimens(&self, path: &str, atime: TimeSpec, mtime: TimeSpec) -> Result<(), SyscallError> {
+        let msg = encode_utimens(
+            path,
+            (atime.tv_sec, atime.tv_nsec as u32),
+            (mtime.tv_sec, mtime.tv_nsec as u32),
+        )
+        .ok_or(SyscallError::InvalidArgument)?;
+        let reply = self.call(msg)?;
+        Self::status_or_unsupported(&reply)
+    }
+
+    /// Change permission bits by handle (`OPCODE_FCHMOD`).
+    fn fchmod(&self, file_id: u64, mode: u32) -> Result<(), SyscallError> {
+        let reply = self.call(encode_fchmod(file_id, mode))?;
+        Self::status_or_unsupported(&reply)
+    }
+
     /// Performs the read operation.
     fn read(&self, file_id: u64, offset: u64, buf: &mut [u8]) -> Result<usize, SyscallError> {
         if buf.len() > IpcMessage::READ_INLINE_CAPACITY {
             if let Some(bulk) = self.bulk_for(file_id) {
                 let count = core::cmp::min(buf.len(), bulk.size()) as u32;
                 let msg = Self::build_read_msg(file_id, offset, count);
-                let reply = self.call(msg)?;
+                let reply = self.call_blocking(msg)?;
                 Self::parse_status(&reply)?;
                 let n = get_u32(&reply.payload, 4).ok_or(SyscallError::IoError)? as usize;
                 let n = core::cmp::min(n, count as usize);
@@ -498,7 +715,7 @@ impl Scheme for IpcScheme {
         while total < buf.len() {
             let request_len = core::cmp::min(buf.len() - total, chunk_size);
             let msg = Self::build_read_msg(file_id, current_offset, request_len as u32);
-            let reply = self.call(msg)?;
+            let reply = self.call_blocking(msg)?;
 
             Self::parse_status(&reply)?;
 
@@ -534,7 +751,7 @@ impl Scheme for IpcScheme {
                 // Inline data is empty; the length tells the server to read
                 // the payload from the bulk ring.
                 put_u16(&mut msg.payload, 16, n as u16);
-                let reply = self.call(msg)?;
+                let reply = self.call_blocking(msg)?;
                 Self::parse_status(&reply)?;
                 let written = get_u32(&reply.payload, 4).ok_or(SyscallError::IoError)? as usize;
                 return Ok(core::cmp::min(written, n));
@@ -560,7 +777,7 @@ impl Scheme for IpcScheme {
             let request_len = core::cmp::min(buf.len() - total, chunk_size);
             let (msg, packed) =
                 Self::build_write_msg(file_id, current_offset, &buf[total..total + request_len])?;
-            let reply = self.call(msg)?;
+            let reply = self.call_blocking(msg)?;
 
             Self::parse_status(&reply)?;
 
@@ -591,6 +808,7 @@ impl Scheme for IpcScheme {
         let reply = self.call(msg)?;
         Self::parse_status(&reply)?;
         self.take_open_flags(file_id);
+        self.open_file_sizes.lock().remove(&file_id);
         Ok(())
     }
 

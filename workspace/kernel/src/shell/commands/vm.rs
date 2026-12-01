@@ -47,11 +47,7 @@ use crate::{
     shell_println,
     vfs::{self, OpenFlags},
 };
-use alloc::{
-    format,
-    string::{String, ToString},
-    vec::Vec,
-};
+use alloc::{format, string::String, vec::Vec};
 
 /// Mount point of the engine's diagnostic/control scheme.
 const VMM_ROOT: &str = "/dev/vmm";

@@ -120,11 +120,13 @@ impl PhysBlock<BuddyReserved> {
 
 impl PhysBlock<Exclusive> {
     /// Marks the block as mapped while remaining exclusive.
+    #[allow(dead_code)] // Retained physical-block ownership transition.
     pub(crate) fn into_mapped(self) -> PhysBlock<MappedExclusive> {
         PhysBlock::from_handle(self.handle)
     }
 
     /// Releases the block to the buddy-facing state.
+    #[allow(dead_code)] // Retained physical-block release transition.
     pub(crate) fn into_released(self) -> PhysBlock<Released> {
         PhysBlock::from_handle(self.handle)
     }
@@ -132,11 +134,13 @@ impl PhysBlock<Exclusive> {
 
 impl PhysBlock<MappedExclusive> {
     /// Transitions a mapped exclusive block into a shared mapped block.
+    #[allow(dead_code)] // Retained physical-block sharing transition.
     pub(crate) fn into_shared(self) -> PhysBlock<MappedShared> {
         PhysBlock::from_handle(self.handle)
     }
 
     /// Transitions a mapped exclusive block back to an unmapped exclusive block.
+    #[allow(dead_code)] // Retained physical-block unmapping transition.
     pub(crate) fn into_unmapped(self) -> PhysBlock<Exclusive> {
         PhysBlock::from_handle(self.handle)
     }
@@ -144,11 +148,13 @@ impl PhysBlock<MappedExclusive> {
 
 impl PhysBlock<MappedShared> {
     /// Transitions a shared mapped block back to a mapped exclusive block.
+    #[allow(dead_code)] // Retained physical-block exclusivity transition.
     pub(crate) fn into_exclusive_mapped(self) -> PhysBlock<MappedExclusive> {
         PhysBlock::from_handle(self.handle)
     }
 
     /// Rebuilds the shared typed handle after an ownership-layer check.
+    #[allow(dead_code)] // Retained shared-block ownership check helper.
     pub(crate) fn still_shared(self) -> PhysBlock<MappedShared> {
         self
     }

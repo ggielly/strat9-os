@@ -91,7 +91,9 @@ macro_rules! shell_print {
             $crate::shell::output::capture_write_bytes(__tmp.as_bytes());
         } else if !$crate::debug_cfg::is_quiet() {
             $crate::serial_print!($($arg)*);
-            if $crate::arch::vga::is_available() {
+            // Serial stays unconditional (rescue path); the framebuffer write is
+            // skipped while a display server owns the screen.
+            if $crate::arch::vga::is_available() && $crate::vasistas_state::kernel_fb_allowed() {
                 use core::fmt::Write;
                 let _ = write!($crate::arch::vga::VGA_WRITER.lock(), $($arg)*);
             }
@@ -111,7 +113,8 @@ macro_rules! shell_println {
             $crate::shell::output::capture_write_bytes(__tmp.as_bytes());
         } else if !$crate::debug_cfg::is_quiet() {
             $crate::serial_println!($($arg)*);
-            if $crate::arch::vga::is_available() {
+            // Same gate as shell_print!: no framebuffer write while owned.
+            if $crate::arch::vga::is_available() && $crate::vasistas_state::kernel_fb_allowed() {
                 use core::fmt::Write;
                 let _ = writeln!($crate::arch::vga::VGA_WRITER.lock(), $($arg)*);
                 $crate::arch::vga::flush_display();
@@ -122,7 +125,8 @@ macro_rules! shell_println {
 
 /// Clear the VGA screen.
 pub fn clear_screen() {
-    if crate::arch::vga::is_available() {
+    // Never wipe the framebuffer under a display server: it owns the pixels.
+    if crate::arch::vga::is_available() && crate::vasistas_state::kernel_fb_allowed() {
         crate::arch::vga::VGA_WRITER.lock().clear();
     }
 }

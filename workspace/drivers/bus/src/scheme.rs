@@ -47,8 +47,9 @@ use strat9_syscall::{
     call,
     data::{
         DT_DIR, DT_REG, IPC_FILE_FLAG_DIRECTORY, IpcMessage, OPCODE_CLOSE, OPCODE_OPEN,
-        OPCODE_READ, OPCODE_READDIR, OPCODE_WRITE, OpenRequest, PCI_MATCH_DEVICE_ID,
-        PCI_MATCH_VENDOR_ID, PciAddress, PciDeviceInfo, PciProbeCriteria,
+        OPCODE_READ, OPCODE_READDIR, OPCODE_STAT, OPCODE_WRITE, OpenRequest, PCI_MATCH_DEVICE_ID,
+        PCI_MATCH_VENDOR_ID, PciAddress, PciDeviceInfo, PciProbeCriteria, StatReply,
+        parse_stat_request,
     },
     error::{EBADF, EINVAL, EIO, ENOENT, ENOMEM, ENOSYS, ENOTDIR},
 };
@@ -131,8 +132,27 @@ impl Clone for HandleKind {
     }
 }
 
+/// `(seconds, nanoseconds)` of `CLOCK_REALTIME`; `(0, 0)` when the clock is
+/// unavailable (e.g. host-side tests).
+type Stamp = (i64, u32);
+
+fn clock_now() -> Stamp {
+    let mut ts = strat9_syscall::data::TimeSpec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    match call::clock_gettime(0, &mut ts) {
+        Ok(_) => (ts.tv_sec, ts.tv_nsec.clamp(0, 999_999_999) as u32),
+        Err(_) => (0, 0),
+    }
+}
+
 struct OpenHandle {
     kind: HandleKind,
+    /// When the handle was opened (reported as the change time).
+    opened_at: Stamp,
+    /// Last read / readdir on this handle (reported as the access time).
+    last_access: core::cell::Cell<Stamp>,
     /// PID/TID of the process that opened this handle.
     ///
     /// All subsequent operations on the handle must come from the same
@@ -148,6 +168,8 @@ pub struct BusSchemeServer {
     drivers: Vec<(String, Box<dyn BusDriver>)>,
     port_handle: u64,
     handles: BTreeMap<u64, OpenHandle>,
+    /// When the server started: the change time of the (static) tree.
+    started_at: Stamp,
     next_id: u64,
     pci_cache: Vec<PciDeviceInfo>,
     /// Rendered `pci/find/<vid>/<did>` results, keyed by (vendor, device).
@@ -177,6 +199,7 @@ impl BusSchemeServer {
             drivers,
             port_handle,
             handles: BTreeMap::new(),
+            started_at: clock_now(),
             next_id: 1,
             pci_cache: Vec::new(),
             find_cache: BTreeMap::new(),
@@ -409,13 +432,15 @@ impl BusSchemeServer {
             return Self::err_reply(sender, ENOENT);
         };
 
-        self.handles.insert(
-            file_id,
+        self.handles.insert(file_id, {
+            let now = clock_now();
             OpenHandle {
                 kind,
+                opened_at: now,
+                last_access: core::cell::Cell::new(now),
                 owner: sender,
-            },
-        );
+            }
+        });
 
         let mut reply = Self::ok_reply(sender);
         reply.payload[4..12].copy_from_slice(&file_id.to_le_bytes());
@@ -440,6 +465,9 @@ impl BusSchemeServer {
         let Some(kind) = handle_kind else {
             return Self::err_reply(sender, EBADF);
         };
+        if let Some(h) = self.handles.get(&file_id) {
+            h.last_access.set(clock_now());
+        }
 
         let content = self.generate_read_content(&kind, offset as usize);
         // Use the full remaining payload capacity (240 - 8 header bytes),
@@ -750,6 +778,7 @@ impl BusSchemeServer {
             Some(h) if h.owner == sender => h,
             _ => return Self::err_reply(sender, EBADF),
         };
+        handle.last_access.set(clock_now());
 
         let entries: Vec<(u64, u8, String)> = match &handle.kind {
             HandleKind::Root => {
@@ -843,6 +872,64 @@ impl BusSchemeServer {
         reply
     }
 
+    // === Stat ================================================================
+
+    /// `OPCODE_STAT`: metadata for an open handle.
+    ///
+    /// Directory-ness mirrors `handle_open`/`handle_readdir`; everything under
+    /// `/bus` is read-only except the driver control files.
+    fn handle_stat(&self, sender: u64, payload: &[u8]) -> IpcMessage {
+        let Some(file_id) = parse_stat_request(payload) else {
+            return Self::err_reply(sender, EINVAL);
+        };
+        let handle = match self.handles.get(&file_id) {
+            Some(h) if h.owner == sender => h,
+            _ => return Self::err_reply(sender, EBADF),
+        };
+        let (is_dir, writable) = match &handle.kind {
+            HandleKind::Root => (true, false),
+            HandleKind::Pci(p) => (
+                p == PCI_PREFIX || p == "pci/find" || p == "pci/cfg",
+                p == "pci/rescan",
+            ),
+            HandleKind::Driver { sub_path, .. } => (
+                sub_path.is_empty() || sub_path == DRV_FIREWALL_DIR,
+                sub_path == DRV_SUSPEND || sub_path == DRV_RESUME,
+            ),
+        };
+        let mode = match (is_dir, writable) {
+            (true, _) => 0o040555u32,
+            (false, true) => 0o100644,
+            (false, false) => 0o100444,
+        };
+        // Directories only change when drivers are (un)registered, i.e. at
+        // server start; files are rendered live on every read.
+        let now = clock_now();
+        let mtime = if is_dir { self.started_at } else { now };
+        let atime = handle.last_access.get();
+        let ctime = self.started_at.min(handle.opened_at);
+        let mut reply = Self::ok_reply(sender);
+        StatReply {
+            status: 0,
+            mode,
+            nlink: if is_dir { 2 } else { 1 },
+            uid: 0,
+            gid: 0,
+            blksize: 4096,
+            ino: file_id,
+            size: 0,
+            blocks: 0,
+            atime: atime.0,
+            mtime: mtime.0,
+            ctime: ctime.0,
+            atime_nsec: atime.1,
+            mtime_nsec: mtime.1,
+            ctime_nsec: ctime.1,
+        }
+        .encode_into(&mut reply.payload);
+        reply
+    }
+
     // === Serve ================================================================
 
     /// Dispatches one request and returns the reply message.
@@ -859,6 +946,7 @@ impl BusSchemeServer {
             OPCODE_WRITE => self.handle_write(sender, &payload_buf),
             OPCODE_CLOSE => self.handle_close(sender, &payload_buf),
             OPCODE_READDIR => self.handle_readdir(sender, &payload_buf),
+            OPCODE_STAT => self.handle_stat(sender, &payload_buf),
             _ => Self::err_reply(sender, ENOSYS),
         }
     }

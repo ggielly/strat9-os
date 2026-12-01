@@ -23,6 +23,7 @@
 // Synchronization primitives module
 
 mod fixed_queue;
+mod gen_event;
 pub mod guardian;
 mod irq;
 pub mod preempt;
@@ -31,6 +32,7 @@ mod spinlock;
 pub mod waitqueue;
 
 pub use fixed_queue::FixedQueue;
+pub use gen_event::{CompletionTable, GenEvent};
 pub use guardian::{Guardian, IrqDisabled, PreemptDisabled};
 pub use irq::{with_irqs_disabled, IrqDisabledToken};
 pub use preempt::PreemptGuard;
@@ -39,4 +41,19 @@ pub use spinlock::{
     debug_clear_watch_lock_addr, debug_set_trace_buddy_addr, debug_set_trace_lock_addr,
     debug_set_trace_slab_addr, debug_set_watch_lock_addr, SpinLock, SpinLockGuard,
 };
-pub use waitqueue::{scheduler_clock_ns, WaitCondition, WaitQueue};
+pub use waitqueue::{deadline_after_ns, scheduler_clock_ns, WaitCondition, WaitQueue};
+
+/// Acquires a process-context `spin::Mutex` without spinning while contended.
+///
+/// Never call this with IRQs or preemption disabled. Callers must document and
+/// respect lock ordering when another lock is held; no reverse-order path may
+/// exist. An uncontended early-boot acquisition remains safe because `try_lock`
+/// succeeds without entering the scheduler.
+pub fn lock_mutex<T: ?Sized>(mutex: &spin::Mutex<T>) -> spin::MutexGuard<'_, T> {
+    loop {
+        if let Some(guard) = mutex.try_lock() {
+            return guard;
+        }
+        crate::process::sleep_current_task_ticks(1);
+    }
+}

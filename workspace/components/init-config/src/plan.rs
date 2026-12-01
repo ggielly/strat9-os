@@ -1,24 +1,17 @@
-/*
- * This file is part of strat9-os.
- *
- * strat9-os is free software: you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation, either version 3 of the License, or
- * (at your option) any later version.
- *
- * strat9-os is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
- *
- * Website: https://www.strat9-os.org
- * Repository: https://github.com/strat9-os/strat9-os
- *
- * Copyright (C) 2023-26 Guillaume Gielly
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2023-26 Guillaume Gielly
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 //! Turns parsed silos into an ordered, kernel-ready [`BootPlan`].
 //!
@@ -173,19 +166,21 @@ pub fn build_plan_with_reserved(
     }
     // SIDs handed out during this boot, explicit or automatic.
     let mut used_sids: Vec<u32> = Vec::new();
-    let mut next_system_sid = SID_SYSTEM_FIRST;
-    let mut next_user_sid = SID_USER_FIRST;
+    // Widened cursors represent one past the range end, including one past
+    // u32::MAX, without overflowing.
+    let mut next_system_sid = u64::from(SID_SYSTEM_FIRST);
+    let mut next_user_sid = u64::from(SID_USER_FIRST);
     // Reserved SIDs are live; skip them and advance each cursor past any
     // reserved value inside its range.
     for &sid in reserved {
         if !used_sids.contains(&sid) {
             used_sids.push(sid);
         }
-        if sid >= next_system_sid && sid < SID_USER_FIRST {
-            next_system_sid = sid + 1;
+        if sid >= SID_SYSTEM_FIRST && sid < SID_USER_FIRST {
+            next_system_sid = next_system_sid.max(u64::from(sid) + 1);
         }
-        if sid >= next_user_sid {
-            next_user_sid = sid + 1;
+        if sid >= SID_USER_FIRST {
+            next_user_sid = next_user_sid.max(u64::from(sid) + 1);
         }
     }
     let mut planned: Vec<PlannedSilo> = Vec::new();
@@ -208,16 +203,28 @@ pub fn build_plan_with_reserved(
                 *sid
             }
             Sid::Auto => {
-                let next = if valid.system_range {
-                    &mut next_system_sid
+                let (next, end, range) = if valid.system_range {
+                    (&mut next_system_sid, u64::from(SID_USER_FIRST), "system")
                 } else {
-                    &mut next_user_sid
+                    (&mut next_user_sid, u64::from(u32::MAX) + 1, "user")
                 };
-                let mut sid = *next;
-                while used_sids.contains(&sid) || fixed_sids.contains(&sid) {
-                    sid += 1;
+                while *next < end
+                    && (used_sids.contains(&(*next as u32)) || fixed_sids.contains(&(*next as u32)))
+                {
+                    *next += 1;
                 }
-                *next = sid + 1;
+                if *next >= end {
+                    diagnostics.push(Diagnostic::new(
+                        def.line,
+                        format!(
+                            "CONFIG ERROR: {range} sid range exhausted, silo {} skipped\n",
+                            def.name
+                        ),
+                    ));
+                    continue;
+                }
+                let sid = *next as u32;
+                *next += 1;
                 used_sids.push(sid);
                 sid
             }
@@ -601,7 +608,7 @@ fn cycle_groups(
 /// A wasm app names a runtime strate in `target_strate`; the service label is
 /// that runtime's own `target_strate`. If the runtime is not seen earlier in
 /// the list, the app's raw target is used, and an empty label falls back to
-/// `"default"` — matching the historic execution loop.
+/// `"default"` : matching the historic execution loop.
 fn plan_strates(
     strates: &[crate::model::StrateDef],
     restart: RestartPolicy,

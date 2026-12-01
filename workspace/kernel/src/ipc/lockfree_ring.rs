@@ -81,6 +81,7 @@ unsafe impl Sync for LockFreeRing {}
 
 impl LockFreeRing {
     /// Default slot count.
+    #[allow(dead_code)] // Retained default ring capacity.
     const DEFAULT_CAPACITY: u32 = 256;
 
     /// Create a new ring with `slot_count` slots for messages up to

@@ -351,7 +351,7 @@ pub fn finish_switch() {
         &super::perf_counters::CTX_SWITCH_COUNT,
     );
     let cpu_index = current_cpu_index();
-    let mut task_to_drop = None;
+    let mut task_to_drop: (Option<Arc<Task>>, Option<Arc<Task>>) = (None, None);
     {
         // Lock order: LOCAL only (rank 4).
         let mut spins = 0usize;
@@ -370,7 +370,8 @@ pub fn finish_switch() {
             if let Some(ref task) = cpu.current_task {
                 unsafe { task.process.address_space_arc().switch_to() };
             }
-            task_to_drop = super::core_impl::drain_post_switch_local(cpu, true);
+            let (drop_task, stale_requeue) = super::core_impl::drain_post_switch_local(cpu, true);
+            task_to_drop = (drop_task, stale_requeue);
         }
     }
 
@@ -432,13 +433,16 @@ pub fn finish_interrupt_switch() {
     // Use LOCAL lock : no spinning on GLOBAL_SCHED_STATE. The LOCAL lock for this CPU
     // is released quickly by maybe_preempt_from_interrupt before we get here.
     const MAX_IFS_SPINS: usize = 50_000_000;
-    let mut task_to_drop = None;
+    let mut task_to_drop: (Option<Arc<Task>>, Option<Arc<Task>>) = (None, None);
     let mut spins = 0usize;
     loop {
         if let Some(mut guard) = LOCAL_SCHEDULERS[cpu_index].try_lock_no_irqsave() {
             if let Some(ref mut cpu) = *guard {
-                // REQUEUE OLD TASK FIRST (while current AS is still active/stable)
-                task_to_drop = super::core_impl::drain_post_switch_local(cpu, false);
+                // REQUEUE OLD TASK FIRST (while current AS is still active/stable).
+                // `take_drop: true` so the dead task's `Arc` (and its kernel
+                // stack) is not retained forever; it is dropped after the LOCAL
+                // guard is released, below.
+                task_to_drop = super::core_impl::drain_post_switch_local(cpu, true);
 
                 // NOW SWITCH TO NEW ADDRESS SPACE
                 if let Some(ref task) = cpu.current_task {
@@ -488,7 +492,9 @@ pub fn finish_interrupt_switch() {
     // per-task accounting that were deferred from the hardirq handler.
     super::deferred_work::process_deferred_work();
 
-    let _ = task_to_drop;
+    // No scheduler lock held here: safe to drop the old task's `Arc` (its
+    // kernel stack is freed by `KernelStack::drop`).
+    drop(task_to_drop);
 }
 
 /// Yield the current task to allow other tasks to run (cooperative).
@@ -771,13 +777,17 @@ pub fn maybe_preempt_from_interrupt(
             _task_to_drop = cpu.task_to_drop.take();
             // No context switch: return current task's FPU area for save/restore.
             let current_fpu = current.fpu_state.get() as *mut u8;
+            let cur_xcr0 = current.xcr0_mask.load(Ordering::Relaxed);
             Some(crate::arch::idt::InterruptReturnDecision {
                 next_rsp: 0,
                 old_fpu: current_fpu,
                 new_fpu: current_fpu,
+                old_xcr0: cur_xcr0,
+                new_xcr0: cur_xcr0,
+                use_xsave: crate::arch::cpuid::host_uses_xsave() as u64,
             })
         } else {
-            let mut next_rsp = next.interrupt_rsp();
+            let next_rsp = next.interrupt_rsp();
             if next.resume_kind() == crate::process::task::ResumeKind::RetFrame {
                 // TEMP: do NOT seed synthetic frames from the IRQ path yet.
                 // Resuming a synthetic frame from the raw timer stub derails the
@@ -803,11 +813,15 @@ pub fn maybe_preempt_from_interrupt(
                 let class = cpu.class_table.class_for_task(&next);
                 cpu.class_rqs.enqueue(class, next);
                 let current_fpu = current.fpu_state.get() as *mut u8;
+                let cur_xcr0 = current.xcr0_mask.load(Ordering::Relaxed);
                 lockdep_release(LockRank::Local);
                 return Some(crate::arch::idt::InterruptReturnDecision {
                     next_rsp: 0,
                     old_fpu: current_fpu,
                     new_fpu: current_fpu,
+                    old_xcr0: cur_xcr0,
+                    new_xcr0: cur_xcr0,
+                    use_xsave: crate::arch::cpuid::host_uses_xsave() as u64,
                 });
             }
             let fits = next_rsp != 0 && interrupt_frame_fits(&next, next_rsp);
@@ -871,11 +885,15 @@ pub fn maybe_preempt_from_interrupt(
                 }
                 // Abort switch: return current task's FPU area for save/restore.
                 let current_fpu = current.fpu_state.get() as *mut u8;
+                let cur_xcr0 = current.xcr0_mask.load(Ordering::Relaxed);
                 lockdep_release(LockRank::Local);
                 return Some(crate::arch::idt::InterruptReturnDecision {
                     next_rsp: 0,
                     old_fpu: current_fpu,
                     new_fpu: current_fpu,
+                    old_xcr0: cur_xcr0,
+                    new_xcr0: cur_xcr0,
+                    use_xsave: crate::arch::cpuid::host_uses_xsave() as u64,
                 });
             } else {
                 next.set_resume_kind(crate::process::task::ResumeKind::IretFrame);
@@ -893,11 +911,16 @@ pub fn maybe_preempt_from_interrupt(
 
                 let old_fpu = current.fpu_state.get() as *mut u8;
                 let new_fpu = next.fpu_state.get() as *const u8;
+                let old_xcr0 = current.xcr0_mask.load(Ordering::Relaxed);
+                let new_xcr0 = next.xcr0_mask.load(Ordering::Relaxed);
 
                 Some(crate::arch::idt::InterruptReturnDecision {
                     next_rsp,
                     old_fpu,
                     new_fpu,
+                    old_xcr0,
+                    new_xcr0,
+                    use_xsave: crate::arch::cpuid::host_uses_xsave() as u64,
                 })
             }
         }
@@ -1020,6 +1043,10 @@ pub fn log_state(label: &str) {
             steal[0].as_str(),
             steal[1].as_str()
         );
+        // Read the blocked registry once for the whole report: acquiring it
+        // inside the LOCAL loop would invert the lock order (LOCAL rank 5 →
+        // BLOCKED rank 4).
+        let blocked_len = super::BLOCKED_TASKS.lock().len();
         for cpu_id in 0..crate::arch::percpu::MAX_CPUS {
             if !super::cpu_is_online(cpu_id) {
                 continue;
@@ -1032,7 +1059,6 @@ pub fn log_state(label: &str) {
                     .as_ref()
                     .map(|t| t.id.as_u64())
                     .unwrap_or(u64::MAX);
-                let blocked_len = super::BLOCKED_TASKS.lock().len();
                 log::info!(
                     "[sched][state] label={} cpu={} current={} rq_rt={} rq_fair={} rq_idle={} blocked={} need_resched={}",
                     label,

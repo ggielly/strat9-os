@@ -46,7 +46,7 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 use heapless::Vec as HVec;
 
 // ============================================================================
@@ -207,7 +207,7 @@ pub fn sys_silo_unveil(
         return Err(SyscallError::InvalidArgument);
     }
     let user = UserSliceRead::new(path_ptr, len)?;
-    let raw = user.read_to_vec();
+    let raw = user.read_to_vec()?;
     let path = core::str::from_utf8(&raw).map_err(|_| SyscallError::InvalidArgument)?;
     if path.is_empty() || !path.starts_with('/') || path.as_bytes().iter().any(|b| *b == 0) {
         return Err(SyscallError::InvalidArgument);
@@ -295,7 +295,7 @@ pub fn sys_silo_rename(handle: u64, label_ptr: u64, label_len: u64) -> Result<u6
         return Err(SyscallError::InvalidArgument);
     }
     let user_slice = UserSliceRead::new(label_ptr, len)?;
-    let raw = user_slice.read_to_vec();
+    let raw = user_slice.read_to_vec()?;
     let label = core::str::from_utf8(&raw).map_err(|_| SyscallError::InvalidArgument)?;
     if !is_valid_label(label) {
         return Err(SyscallError::InvalidArgument);
@@ -1199,7 +1199,7 @@ fn read_caps_list(ptr: u64, len: u64) -> Result<Vec<u64>, SyscallError> {
     }
     let byte_len = len as usize * core::mem::size_of::<u64>();
     let user = UserSliceRead::new(ptr, byte_len)?;
-    let bytes = user.read_to_vec();
+    let bytes = user.read_to_vec()?;
     let mut out = Vec::with_capacity(len as usize);
     for chunk in bytes.chunks_exact(8) {
         let mut arr = [0u8; 8];
@@ -1429,6 +1429,22 @@ pub fn require_silo_admin() -> Result<(), SyscallError> {
         Ok(())
     } else {
         Err(SyscallError::PermissionDenied)
+    }
+}
+
+/// Return the CPU affinity partition configured for the silo owning `task`,
+/// or `0` when the task is not in a silo or the silo has no restriction.
+///
+/// Used by `SYS_SCHED_SETAFFINITY` to prevent a task from widening its
+/// affinity beyond the silo's partition.
+pub fn allowed_cpu_affinity_for_task(task: crate::process::TaskId) -> u64 {
+    let mgr = SILO_MANAGER.lock();
+    let Some(silo_id) = mgr.silo_for_task(task) else {
+        return 0;
+    };
+    match mgr.get(silo_id) {
+        Ok(silo) => silo.config.cpu_affinity_mask,
+        Err(_) => 0,
     }
 }
 
@@ -2239,7 +2255,7 @@ pub fn sys_module_load(fd_or_ptr: u64, len: u64) -> Result<u64, SyscallError> {
         if len <= 4096 {
             let user = UserSliceRead::new(fd_or_ptr, len)?;
             if matches!(user.read_u8(0), Ok(b'/')) {
-                let path_buf = user.read_to_vec();
+                let path_buf = user.read_to_vec()?;
                 let path =
                     core::str::from_utf8(&path_buf).map_err(|_| SyscallError::InvalidArgument)?;
                 let data = crate::vfs::get_initfs_file_bytes(path).ok_or_else(|| {
@@ -2263,7 +2279,7 @@ pub fn sys_module_load(fd_or_ptr: u64, len: u64) -> Result<u64, SyscallError> {
         }
 
         let user = UserSliceRead::new(fd_or_ptr, len)?;
-        let data = user.read_to_vec();
+        let data = user.read_to_vec()?;
         if data.len() >= 4 {
             log::debug!(
                 "module_load: len={} magic={:02x}{:02x}{:02x}{:02x}",
@@ -2594,7 +2610,7 @@ pub fn sys_silo_grant(silo_handle: u64, desc_ptr: u64, count: u64) -> Result<u64
         .checked_mul(DESC_SIZE)
         .ok_or(SyscallError::InvalidArgument)?;
     let user = UserSliceRead::new(desc_ptr, byte_len)?;
-    let bytes = user.read_to_vec();
+    let bytes = user.read_to_vec()?;
 
     let mut entries = Vec::with_capacity(count as usize);
     for chunk in bytes.chunks_exact(DESC_SIZE) {
@@ -2607,7 +2623,7 @@ pub fn sys_silo_grant(silo_handle: u64, desc_ptr: u64, count: u64) -> Result<u64
                 return Err(SyscallError::InvalidArgument);
             }
             let path_user = UserSliceRead::new(desc.id, desc.len as usize)?;
-            Some(path_user.read_to_vec())
+            Some(path_user.read_to_vec()?)
         } else {
             None
         };
@@ -2988,7 +3004,7 @@ pub fn sys_silo_start_named(
     if name_len > 64 {
         return Err(SyscallError::InvalidArgument);
     }
-    let bytes = UserSliceRead::new(name_ptr, name_len as usize)?.read_to_vec();
+    let bytes = UserSliceRead::new(name_ptr, name_len as usize)?.read_to_vec()?;
     let name = core::str::from_utf8(&bytes).map_err(|_| SyscallError::InvalidArgument)?;
     if !is_valid_label(name) {
         return Err(SyscallError::InvalidArgument);

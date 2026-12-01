@@ -604,6 +604,48 @@ pub mod call {
         unsafe { syscall0(number::SYS_PROC_YIELD) }
     }
 
+    /// Change the calling task's scheduling policy and priority.
+    ///
+    /// `policy` is one of `number::SCHED_POLICY_{FAIR,RR,FIFO,IDLE}`.
+    /// `priority` is a Nice value (-20..=19) for Fair, an RT priority
+    /// (0..=99) for RR/FIFO, and ignored for Idle. Becoming real-time
+    /// requires silo-admin capability.
+    pub fn sched_set(policy: u32, priority: i32) -> error::Result<usize> {
+        unsafe {
+            syscall2(
+                number::SYS_SCHED_SET,
+                policy as usize,
+                priority as u32 as usize,
+            )
+        }
+    }
+
+    /// Read the calling task's policy/priority as
+    /// `policy | (priority_byte << 32)`. Fair priority is Nice + 20.
+    pub fn sched_get() -> error::Result<usize> {
+        unsafe { syscall0(number::SYS_SCHED_GET) }
+    }
+
+    /// Set the calling task's soft CPU affinity mask (`0` = all CPUs).
+    pub fn sched_setaffinity(mask: u64) -> error::Result<usize> {
+        unsafe { syscall1(number::SYS_SCHED_SETAFFINITY, mask as usize) }
+    }
+
+    /// Read the calling task's soft CPU affinity mask.
+    pub fn sched_getaffinity() -> error::Result<usize> {
+        unsafe { syscall0(number::SYS_SCHED_GETAFFINITY) }
+    }
+
+    /// Fill `info` with scheduling statistics for the calling task.
+    pub fn sched_info(info: &mut data::SchedInfo) -> error::Result<usize> {
+        unsafe {
+            syscall1(
+                number::SYS_SCHED_INFO,
+                info as *mut data::SchedInfo as usize,
+            )
+        }
+    }
+
     /// Fork the current process.
     ///
     /// Returns child PID in parent, and 0 in child.
@@ -804,9 +846,42 @@ pub mod call {
         unsafe { syscall2(number::SYS_HANDLE_WAIT, handle, timeout_ns) }
     }
 
+    /// Wait for readiness on handles and fds at once (`SYS_HANDLE_WAIT_MANY`).
+    ///
+    /// Returns the index of the first ready entry (its `revents` is written
+    /// back), or `Err(Error::TimedOut)` when `timeout_ns` expires.
+    pub fn handle_wait_many(
+        sources: &mut [data::WaitSource],
+        timeout_ns: u64,
+    ) -> error::Result<usize> {
+        unsafe {
+            syscall3(
+                number::SYS_HANDLE_WAIT_MANY,
+                sources.as_mut_ptr() as usize,
+                sources.len(),
+                timeout_ns as usize,
+            )
+        }
+    }
+
     /// Grant a capability handle to another process.
     pub fn handle_grant(handle: usize, target_pid: usize) -> error::Result<usize> {
         unsafe { syscall2(number::SYS_HANDLE_GRANT, handle, target_pid) }
+    }
+
+    /// Grant a capability to the owner of `endpoint`, narrowed to `rights`.
+    ///
+    /// The target is the kernel-resolved owner of the IPC port, so no PID is
+    /// trusted and a reused PID cannot receive the handle.
+    pub fn handle_grant_to(handle: usize, endpoint: usize, rights: u32) -> error::Result<usize> {
+        unsafe {
+            syscall3(
+                number::SYS_HANDLE_GRANT_TO,
+                handle,
+                endpoint,
+                rights as usize,
+            )
+        }
     }
 
     /// Revoke a capability handle.
@@ -917,6 +992,36 @@ pub mod call {
         }
     }
 
+    /// Send a message through an IPC port, giving up after `timeout_ns`
+    /// (`0` = wait forever). Returns `Error::TimedOut` on expiry.
+    pub fn ipc_send_timeout(
+        port_handle: usize,
+        msg: &data::IpcMessage,
+        timeout_ns: usize,
+    ) -> error::Result<usize> {
+        unsafe {
+            syscall3(
+                number::SYS_IPC_SEND_TIMEOUT,
+                port_handle,
+                msg as *const data::IpcMessage as usize,
+                timeout_ns,
+            )
+        }
+    }
+
+    /// Send a message through an IPC port without blocking.
+    ///
+    /// Returns `Err(Error::Again)` if the port queue is full.
+    pub fn ipc_try_send(port_handle: usize, msg: &data::IpcMessage) -> error::Result<usize> {
+        unsafe {
+            syscall2(
+                number::SYS_IPC_TRY_SEND,
+                port_handle,
+                msg as *const data::IpcMessage as usize,
+            )
+        }
+    }
+
     /// Receive a message from an IPC port (blocking).
     pub fn ipc_recv(port_handle: usize, msg: &mut data::IpcMessage) -> error::Result<usize> {
         unsafe {
@@ -924,6 +1029,24 @@ pub mod call {
                 number::SYS_IPC_RECV,
                 port_handle,
                 msg as *mut data::IpcMessage as usize,
+            )
+        }
+    }
+
+    /// Receive a message from an IPC port, giving up after `timeout_ns`
+    /// (`0` = wait forever). Returns `Error::TimedOut` on expiry, and
+    /// `Error::Pipe` if the port's owner is gone.
+    pub fn ipc_recv_timeout(
+        port_handle: usize,
+        msg: &mut data::IpcMessage,
+        timeout_ns: usize,
+    ) -> error::Result<usize> {
+        unsafe {
+            syscall3(
+                number::SYS_IPC_RECV_TIMEOUT,
+                port_handle,
+                msg as *mut data::IpcMessage as usize,
+                timeout_ns,
             )
         }
     }
@@ -957,6 +1080,25 @@ pub mod call {
                 number::SYS_IPC_CALL,
                 port_handle,
                 msg as *mut data::IpcMessage as usize,
+            )
+        }
+    }
+
+    /// Send a message and wait at most `timeout_ns` for the reply
+    /// (`0` = wait forever). The deadline covers both the blocking send and
+    /// the reply wait. On timeout the reply slot is closed and a late server
+    /// reply fails with `Error::Pipe`.
+    pub fn ipc_call_timeout(
+        port_handle: usize,
+        msg: &mut data::IpcMessage,
+        timeout_ns: usize,
+    ) -> error::Result<usize> {
+        unsafe {
+            syscall3(
+                number::SYS_IPC_CALL_TIMEOUT,
+                port_handle,
+                msg as *mut data::IpcMessage as usize,
+                timeout_ns,
             )
         }
     }
@@ -1033,6 +1175,23 @@ pub mod call {
         }
     }
 
+    /// Send a message into a channel, giving up after `timeout_ns`
+    /// (`0` = wait forever).
+    pub fn chan_send_timeout(
+        chan_handle: usize,
+        msg: &data::IpcMessage,
+        timeout_ns: usize,
+    ) -> error::Result<usize> {
+        unsafe {
+            syscall3(
+                number::SYS_CHAN_SEND_TIMEOUT,
+                chan_handle,
+                msg as *const data::IpcMessage as usize,
+                timeout_ns,
+            )
+        }
+    }
+
     /// Receive a message from a channel (blocking if empty).
     pub fn chan_recv(chan_handle: usize, msg: &mut data::IpcMessage) -> error::Result<usize> {
         unsafe {
@@ -1040,6 +1199,23 @@ pub mod call {
                 number::SYS_CHAN_RECV,
                 chan_handle,
                 msg as *mut data::IpcMessage as usize,
+            )
+        }
+    }
+
+    /// Receive a message from a channel, giving up after `timeout_ns`
+    /// (`0` = wait forever).
+    pub fn chan_recv_timeout(
+        chan_handle: usize,
+        msg: &mut data::IpcMessage,
+        timeout_ns: usize,
+    ) -> error::Result<usize> {
+        unsafe {
+            syscall3(
+                number::SYS_CHAN_RECV_TIMEOUT,
+                chan_handle,
+                msg as *mut data::IpcMessage as usize,
+                timeout_ns,
             )
         }
     }
@@ -1060,6 +1236,35 @@ pub mod call {
     /// Close and destroy a channel.
     pub fn chan_close(chan_handle: usize) -> error::Result<usize> {
         unsafe { syscall1(number::SYS_CHAN_CLOSE, chan_handle) }
+    }
+
+    // ===========================================================================
+    // IPC : Semaphores (block 230-235)
+    // ===========================================================================
+
+    /// Create a counting semaphore with `initial` tokens.
+    pub fn sem_create(initial: usize) -> error::Result<usize> {
+        unsafe { syscall1(number::SYS_SEM_CREATE, initial) }
+    }
+
+    /// Wait (decrement) a semaphore, blocking while it is zero.
+    pub fn sem_wait(handle: usize) -> error::Result<usize> {
+        unsafe { syscall1(number::SYS_SEM_WAIT, handle) }
+    }
+
+    /// Wait on a semaphore with a timeout in nanoseconds (`0` = forever).
+    pub fn sem_wait_timeout(handle: usize, timeout_ns: usize) -> error::Result<usize> {
+        unsafe { syscall2(number::SYS_SEM_WAIT_TIMEOUT, handle, timeout_ns) }
+    }
+
+    /// Post (increment) a semaphore.
+    pub fn sem_post(handle: usize) -> error::Result<usize> {
+        unsafe { syscall1(number::SYS_SEM_POST, handle) }
+    }
+
+    /// Close a semaphore handle.
+    pub fn sem_close(handle: usize) -> error::Result<usize> {
+        unsafe { syscall1(number::SYS_SEM_CLOSE, handle) }
     }
 
     /// Enumerate PCI devices matching `criteria`.
@@ -1405,6 +1610,64 @@ pub mod call {
                 buf.as_ptr() as usize,
                 buf.len(),
                 flags as usize,
+            )
+        }
+    }
+
+    // ========================================================================
+    // Kernel tracing (block 602-603)
+    // ========================================================================
+
+    /// Configure the kernel trace mask. Requires silo-admin capability.
+    ///
+    /// Returns the previous mask.
+    pub fn trace_set_mask(mask: u64) -> error::Result<usize> {
+        unsafe {
+            syscall2(
+                number::SYS_TRACE_CTL,
+                number::TRACE_CTL_SET_MASK as usize,
+                mask as usize,
+            )
+        }
+    }
+
+    /// Read the current kernel trace mask (silo-admin only).
+    pub fn trace_get_mask() -> error::Result<usize> {
+        unsafe {
+            syscall2(
+                number::SYS_TRACE_CTL,
+                number::TRACE_CTL_GET_MASK as usize,
+                0,
+            )
+        }
+    }
+
+    /// Clear all kernel trace rings (silo-admin only).
+    pub fn trace_clear() -> error::Result<usize> {
+        unsafe { syscall2(number::SYS_TRACE_CTL, number::TRACE_CTL_CLEAR as usize, 0) }
+    }
+
+    /// Read global trace statistics (silo-admin only).
+    pub fn trace_stats(out: &mut data::TraceStats) -> error::Result<usize> {
+        unsafe {
+            syscall2(
+                number::SYS_TRACE_CTL,
+                number::TRACE_CTL_STATS as usize,
+                out as *mut data::TraceStats as usize,
+            )
+        }
+    }
+
+    /// Copy trace records into `out` (silo-admin only).
+    ///
+    /// Returns the number of records written.
+    pub fn trace_read(out: &mut [data::TraceRecord]) -> error::Result<usize> {
+        unsafe {
+            syscall3(
+                number::SYS_TRACE_READ,
+                out.as_mut_ptr() as usize,
+                out.len(),
+                0,
             )
         }
     }

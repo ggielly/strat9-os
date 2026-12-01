@@ -337,7 +337,7 @@ impl Scheme for BlkDevScheme {
             return Err(SyscallError::InvalidArgument);
         }
         let user_buf = UserSliceRead::new(user_buf_vaddr, len)?;
-        let kernel_buf = user_buf.read_to_vec();
+        let kernel_buf = user_buf.read_to_vec()?;
         let n = self.write(file_id, offset, &kernel_buf)?;
         Ok(AsyncSubmitResult::Completed(n as i32))
     }
@@ -573,7 +573,8 @@ impl Scheme for BlkDevScheme {
 /// so `/dev/nvme0n1` reuses the exact same byte-offset/partial-sector helpers
 /// as AHCI and virtio-blk instead of duplicating a second I/O path.
 struct NvmeBlockDevice {
-    controller: alloc::sync::Arc<spin::Mutex<crate::hardware::storage::nvme::NvmeController>>,
+    controller:
+        alloc::sync::Arc<crate::sync::SpinLock<crate::hardware::storage::nvme::NvmeController>>,
     nsid: u32,
     /// Size in 512-byte sectors, independent of the namespace LBA size.
     sectors: u64,

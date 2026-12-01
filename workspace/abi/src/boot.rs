@@ -1,24 +1,17 @@
-/*
- * This file is part of strat9-os.
- *
- * strat9-os is free software: you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation, either version 3 of the License, or
- * (at your option) any later version.
- *
- * strat9-os is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
- *
- * Website: https://www.strat9-os.org
- * Repository: https://github.com/strat9-os/strat9-os
- *
- * Copyright (C) 2023-26 Guillaume Gielly
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2023-26 Guillaume Gielly
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 //! Bootloader-to-kernel handoff ABI (v5).
 //!
@@ -47,7 +40,7 @@
 //! # Virtual memory layout (BOOTBOOT-inspired)
 //!
 //! ```text
-//! 0xFFFF_DEAD_0000_0000  => Framebuffer window (UC, read-only after boot)
+//! 0xFFFF_DEAD_0000_0000  => Framebuffer window (UC, writable)
 //! 0xFFFF_BEEF_0000_0000  => Environment string (key=value)
 //! 0xFFFF_FF00_0000_0000  => Higher-half direct map (HHDM)
 //! 0xFFFFFFFF_8000_0000  => Kernel code/data
@@ -130,7 +123,7 @@ const MODULE_TABLE_HEADER_SIZE: usize = core::mem::offset_of!(ModuleTable, entri
 ///
 /// ## Framebuffer (8 bytes + masks)
 /// - `framebuffer_addr`: framebuffer base. The current loader passes a
-///   **physical** address and also maps a read-only window at
+///   **physical** address and also maps a writable UC window at
 ///   `0xFFFF_DEAD_0000_0000`; the kernel may use either the window or the
 ///   physical address (via HHDM/identity mapping). Values at or above
 ///   `hhdm_offset` are normalized by subtracting it, so an HHDM alias is also

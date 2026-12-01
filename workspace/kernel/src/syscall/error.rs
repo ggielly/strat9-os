@@ -57,6 +57,8 @@ pub enum SyscallError {
     AccessDenied = -13,
     #[error("Bad address")]
     Fault = -14,
+    #[error("Device or resource busy")]
+    Busy = -16,
     #[error("File exists")]
     AlreadyExists = -17,
     #[error("Invalid argument")]
@@ -129,6 +131,7 @@ impl SyscallError {
             SyscallError::OutOfMemory => "ENOMEM",
             SyscallError::AccessDenied => "EACCES",
             SyscallError::Fault => "EFAULT",
+            SyscallError::Busy => "EBUSY",
             SyscallError::AlreadyExists => "EEXIST",
             SyscallError::InvalidArgument => "EINVAL",
             SyscallError::NotADirectory => "ENOTDIR",
@@ -213,6 +216,7 @@ impl From<crate::ipc::port::IpcError> for SyscallError {
             IpcError::NotOwner => SyscallError::PermissionDenied,
             IpcError::PortDestroyed => SyscallError::Pipe,
             IpcError::WouldBlock => SyscallError::Again,
+            IpcError::TimedOut => SyscallError::TimedOut,
             IpcError::Interrupted => SyscallError::Interrupted,
         }
     }
@@ -239,6 +243,7 @@ impl From<crate::ipc::channel::ChannelError> for SyscallError {
         use crate::ipc::channel::ChannelError;
         match err {
             ChannelError::WouldBlock => SyscallError::Again,
+            ChannelError::TimedOut => SyscallError::TimedOut,
             ChannelError::Disconnected => SyscallError::Pipe,
             ChannelError::Interrupted => SyscallError::Interrupted,
         }

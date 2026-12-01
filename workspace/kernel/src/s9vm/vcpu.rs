@@ -39,12 +39,16 @@ use crate::{
     memory::frame::{FrameAllocOptions, FramePurpose, PhysFrame},
     s9vm::{
         caps::HwCaps,
-        control::{field, ControlBlock, ControlError},
+        control::{field, ControlBlock, ControlError, RunPolicy},
         exit::{ExitClass, ExitReason},
+        fpu::FpuSwitch,
         guest::GuestState,
         launch::{s9vm_enter_guest, s9vm_guest_exit, EnterFrame},
         mmu::{self, Perms, SecondLevel, TableMemory},
-        msr::{self, MsrModel},
+        msr::{
+            self, MsrModel, MsrSwitchEntry, ENTRY_MSR_LOAD_OFFSET, EXIT_MSR_LOAD_OFFSET,
+            EXIT_MSR_STORE_OFFSET, SWITCHED_MSRS, SWITCHED_MSR_COUNT,
+        },
     },
 };
 
@@ -78,6 +82,14 @@ pub mod bits {
     pub const PIN_PREEMPTION_TIMER: u32 = 1 << 6;
     /// Pin control: exit on external interrupt.
     pub const PIN_EXTERNAL_INTERRUPT_EXITING: u32 = 1 << 0;
+    /// Pin control: exit on NMI.
+    pub const PIN_NMI_EXITING: u32 = 1 << 3;
+    /// Primary control: exit on `MOV` to CR8.
+    pub const PRIMARY_CR8_LOAD_EXITING: u32 = 1 << 19;
+    /// Primary control: exit on `MOV` from CR8.
+    pub const PRIMARY_CR8_STORE_EXITING: u32 = 1 << 20;
+    /// Secondary control: allow `RDTSCP`/`RDPID` in VMX non-root operation.
+    pub const SECONDARY_ENABLE_RDTSCP: u32 = 1 << 3;
     /// Secondary control: use the MSR bitmaps (intercept `rdmsr`/`wrmsr`).
     pub const SECONDARY_USE_MSR_BITMAPS: u32 = 1 << 28;
     /// Primary control: exit when the guest opens an interrupt window.
@@ -104,11 +116,24 @@ pub enum VcpuError {
     Translation(mmu::MmuError),
     /// Unreadable exit state.
     BadExit,
+    /// AMD-V backend error.
+    Svm(crate::s9vm::svm_vcpu::SvmVcpuError),
+    /// The guest executed an invalid `XSETBV`.
+    InvalidXcr0,
+    /// The virtual CR8 value is outside its architectural four-bit width.
+    InvalidVirtualCr8,
+    /// A required VMX execution control is unavailable.
+    MissingRequiredControl(&'static str),
+    /// RUN has no hardware path that bounds guest execution.
+    UnboundedRun,
 }
 
 impl From<ControlError> for VcpuError {
     fn from(value: ControlError) -> Self {
-        Self::Control(value)
+        match value {
+            ControlError::UnboundedRun => Self::UnboundedRun,
+            other => Self::Control(other),
+        }
     }
 }
 
@@ -263,10 +288,21 @@ pub struct SecondLevelMemory {
 }
 
 impl SecondLevelMemory {
-    /// Creates an empty translation.
+    /// Creates an empty translation in the format of the active backend:
+    /// Intel EPT, or AMD nested page tables.
     pub fn new() -> Result<Self, VcpuError> {
+        if crate::s9vm::backend() == crate::s9vm::Backend::Svm {
+            return Self::new_npt();
+        }
         let mut tables = HhdmTables::new();
         let root = SecondLevel::new(&mut tables)?;
+        Ok(Self { tables, root })
+    }
+
+    /// Creates an empty AMD nested page table (NPT) translation.
+    pub fn new_npt() -> Result<Self, VcpuError> {
+        let mut tables = HhdmTables::new();
+        let root = SecondLevel::new_npt(&mut tables)?;
         Ok(Self { tables, root })
     }
 
@@ -299,8 +335,17 @@ impl SecondLevelMemory {
             .map_err(VcpuError::Translation)
     }
 
+    /// Value of `nCR3` for an AMD VMCB (the root's physical address).
+    pub fn nested_cr3(&self) -> u64 {
+        self.root.root_phys()
+    }
+
     /// Value of the translation pointer, ready for the control block.
     pub fn pointer(&self, caps: &HwCaps) -> u64 {
+        if self.root.format() == mmu::Format::Npt {
+            // AMD: the `nCR3` is the plain root address.
+            return self.root.root_phys();
+        }
         mmu::encode_second_level_pointer(self.root.root_phys(), 6, true, caps.ept_ad)
     }
 }
@@ -407,6 +452,13 @@ fn alloc_msr_bitmap() -> Option<PhysFrame> {
 /// cannot run unbounded. The policy layer will tune it per world.
 pub const DEFAULT_PREEMPTION_TIMER_TICKS: u32 = 0x00FF_FFFF;
 
+/// Debug-register state switched around every guest entry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DebugState {
+    pub dr: [u64; 8],
+    pub cr2: u64,
+}
+
 /// Primary processor-based controls of a vCPU.
 ///
 /// `PROC_ACTIVATE_SECONDARY` is **not** optional: without it EPT is disabled
@@ -416,7 +468,9 @@ pub const DEFAULT_PREEMPTION_TIMER_TICKS: u32 = 0x00FF_FFFF;
 fn primary_controls(caps: &HwCaps, window_exiting: bool) -> u32 {
     let mut primary = crate::s9vm::caps::control_bits::PROC_ACTIVATE_SECONDARY
         | bits::PRIMARY_HLT_EXITING
-        | bits::PRIMARY_UNCONDITIONAL_IO_EXITING;
+        | bits::PRIMARY_UNCONDITIONAL_IO_EXITING
+        | bits::PRIMARY_CR8_LOAD_EXITING
+        | bits::PRIMARY_CR8_STORE_EXITING;
     if window_exiting {
         primary |= bits::PRIMARY_INTERRUPT_WINDOW_EXITING;
     }
@@ -444,14 +498,30 @@ pub struct Vcpu {
     /// MSR bitmap intercepting the modelled MSRs, the x2APIC window and all
     /// unmodelled writes, when supported.
     msr_bitmap: Option<PhysFrame>,
+    /// Three 16-byte-aligned MSR lists used by every entry and exit.
+    msr_switch: PhysFrame,
     /// Per-vCPU shadow of the modelled MSRs.
     msr: MsrModel,
+    /// Host/guest FPU and SIMD state switched around every entry.
+    fpu: FpuSwitch,
+    /// Guest debug registers and CR2, saved/restored around every entry.
+    debug: DebugState,
+    /// Virtual CR8 (Local APIC TPR); never written to the physical CR8.
+    virtual_cr8: u64,
+    /// Cached VM-entry interruption-information field.
+    entry_interrupt_info: u32,
+    entry_exception_error: u32,
+    run_policy: RunPolicy,
 }
+
+const _: () = assert!(msr::MSR_SWITCH_BYTES <= 4096);
 
 impl Vcpu {
     /// Creates the resources of a vCPU (control block and host stack).
     pub fn new(caps: &HwCaps, second_level_pointer: u64) -> Result<Self, VcpuError> {
         let revision = caps.control_block_revision;
+        // First: a failure here leaks nothing.
+        let fpu = FpuSwitch::new().map_err(|_| VcpuError::OutOfMemory)?;
         // Allocate the host stack first: a failure here must not leak the
         // control-block frame, which is owned by the vCPU from now on.
         let host_stack = HostStack::allocate()?;
@@ -476,6 +546,20 @@ impl Vcpu {
         unsafe {
             control.prepare_region(crate::memory::phys_to_virt(phys) as *mut u8);
         }
+        let msr_switch = match crate::sync::with_irqs_disabled(|token| {
+            FrameAllocOptions::new()
+                .purpose(FramePurpose::KernelData)
+                .allocate(token)
+        }) {
+            Ok(frame) => frame,
+            Err(_) => {
+                crate::sync::with_irqs_disabled(|token| {
+                    crate::memory::free_frame(token, frame);
+                    crate::memory::buddy::free(token, host_stack.frame, 2);
+                });
+                return Err(VcpuError::OutOfMemory);
+            }
+        };
         Ok(Self {
             control,
             control_frame: frame,
@@ -488,7 +572,14 @@ impl Vcpu {
             exit: None,
             preemption_timer: None,
             msr_bitmap: None,
+            msr_switch,
             msr: MsrModel::new(),
+            fpu,
+            debug: DebugState::default(),
+            virtual_cr8: 0,
+            entry_interrupt_info: 0,
+            entry_exception_error: 0,
+            run_policy: RunPolicy::default(),
         })
     }
 
@@ -520,6 +611,16 @@ impl Vcpu {
         self.host_stack.phys()
     }
 
+    /// True after a VMCS failure; this vCPU must not be reused or migrated.
+    pub fn is_poisoned(&self) -> bool {
+        self.control.is_poisoned()
+    }
+
+    /// Effective RUN bounding policy.
+    pub const fn run_policy(&self) -> RunPolicy {
+        self.run_policy
+    }
+
     /// Loads the control block on the current CPU.
     ///
     /// # Safety
@@ -541,9 +642,8 @@ impl Vcpu {
         let natural = |f: u32| unsafe { self.control.read_natural(f).unwrap_or(u64::MAX) };
         let u16_field = |f: u32| unsafe { self.control.read_u16(f).unwrap_or(u16::MAX) };
         let u32_field = |f: u32| unsafe { self.control.read_u32(f).unwrap_or(u32::MAX) };
-        unsafe {
-            format!(
-                "guest cr0={:#x} cr3={:#x} cr4={:#x} efer={:#x} pat={:#x} rsp={:#x} rip={:#x} \
+        format!(
+            "guest cr0={:#x} cr3={:#x} cr4={:#x} efer={:#x} pat={:#x} rsp={:#x} rip={:#x} \
                  rflags={:#x} dr7={:#x} act={:#x} intr={:#x} \
                  sel(cs={:#x} ss={:#x} ds={:#x} es={:#x} fs={:#x} gs={:#x} ldtr={:#x} tr={:#x}) \
                  ar(cs={:#x} ss={:#x} ds={:#x} es={:#x} fs={:#x} gs={:#x} ldtr={:#x} tr={:#x}) \
@@ -552,73 +652,76 @@ impl Vcpu {
                  exit(reason={:#x} qual={:#x} gpa={:#x} instrerr={:#x} len={:#x} info={:#x}) \
                  sysenter(cs={:#x} esp={:#x} eip={:#x}) \
                  ctl(pin={:#x} primary={:#x} secondary={:#x} exit={:#x} entry={:#x})",
-                natural(field::GUEST_CR0),
-                natural(field::GUEST_CR3),
-                natural(field::GUEST_CR4),
-                natural(field::GUEST_EFER),
-                natural(field::GUEST_PAT),
-                natural(field::GUEST_RSP),
-                natural(field::GUEST_RIP),
-                natural(field::GUEST_RFLAGS),
-                natural(field::GUEST_DR7),
-                u32_field(field::GUEST_ACTIVITY_STATE),
-                u32_field(field::GUEST_INTERRUPTIBILITY_INFO),
-                u16_field(field::GUEST_CS_SELECTOR),
-                u16_field(field::GUEST_SS_SELECTOR),
-                u16_field(field::GUEST_DS_SELECTOR),
-                u16_field(field::GUEST_ES_SELECTOR),
-                u16_field(field::GUEST_FS_SELECTOR),
-                u16_field(field::GUEST_GS_SELECTOR),
-                u16_field(field::GUEST_LDTR_SELECTOR),
-                u16_field(field::GUEST_TR_SELECTOR),
-                u32_field(field::GUEST_CS_ACCESS_RIGHTS),
-                u32_field(field::GUEST_SS_ACCESS_RIGHTS),
-                u32_field(field::GUEST_DS_ACCESS_RIGHTS),
-                u32_field(field::GUEST_ES_ACCESS_RIGHTS),
-                u32_field(field::GUEST_FS_ACCESS_RIGHTS),
-                u32_field(field::GUEST_GS_ACCESS_RIGHTS),
-                u32_field(field::GUEST_LDTR_ACCESS_RIGHTS),
-                u32_field(field::GUEST_TR_ACCESS_RIGHTS),
-                u32_field(field::GUEST_CS_LIMIT),
-                u32_field(field::GUEST_SS_LIMIT),
-                u32_field(field::GUEST_DS_LIMIT),
-                u32_field(field::GUEST_ES_LIMIT),
-                u32_field(field::GUEST_FS_LIMIT),
-                u32_field(field::GUEST_GS_LIMIT),
-                u32_field(field::GUEST_LDTR_LIMIT),
-                u32_field(field::GUEST_TR_LIMIT),
-                natural(field::GUEST_GDTR_BASE),
-                u32_field(field::GUEST_GDTR_LIMIT),
-                natural(field::GUEST_IDTR_BASE),
-                u32_field(field::GUEST_IDTR_LIMIT),
-                natural(field::GUEST_VMCS_LINK_POINTER),
-                natural(field::GUEST_DEBUGCTL),
-                u32_field(field::EXIT_REASON),
-                natural(field::EXIT_QUALIFICATION),
-                natural(field::GUEST_PHYSICAL_ADDRESS),
-                u32_field(field::INSTRUCTION_ERROR),
-                u32_field(field::EXIT_INSTRUCTION_LENGTH),
-                u32_field(field::EXIT_INSTRUCTION_INFO),
-                u32_field(field::GUEST_SYSENTER_CS),
-                natural(field::GUEST_SYSENTER_ESP),
-                natural(field::GUEST_SYSENTER_EIP),
-                u32_field(field::PIN_BASED_CONTROLS),
-                u32_field(field::PRIMARY_PROC_BASED_CONTROLS),
-                u32_field(field::SECONDARY_PROC_BASED_CONTROLS),
-                u32_field(field::EXIT_CONTROLS),
-                u32_field(field::ENTRY_CONTROLS),
-            )
-        }
+            natural(field::GUEST_CR0),
+            natural(field::GUEST_CR3),
+            natural(field::GUEST_CR4),
+            natural(field::GUEST_EFER),
+            natural(field::GUEST_PAT),
+            natural(field::GUEST_RSP),
+            natural(field::GUEST_RIP),
+            natural(field::GUEST_RFLAGS),
+            natural(field::GUEST_DR7),
+            u32_field(field::GUEST_ACTIVITY_STATE),
+            u32_field(field::GUEST_INTERRUPTIBILITY_INFO),
+            u16_field(field::GUEST_CS_SELECTOR),
+            u16_field(field::GUEST_SS_SELECTOR),
+            u16_field(field::GUEST_DS_SELECTOR),
+            u16_field(field::GUEST_ES_SELECTOR),
+            u16_field(field::GUEST_FS_SELECTOR),
+            u16_field(field::GUEST_GS_SELECTOR),
+            u16_field(field::GUEST_LDTR_SELECTOR),
+            u16_field(field::GUEST_TR_SELECTOR),
+            u32_field(field::GUEST_CS_ACCESS_RIGHTS),
+            u32_field(field::GUEST_SS_ACCESS_RIGHTS),
+            u32_field(field::GUEST_DS_ACCESS_RIGHTS),
+            u32_field(field::GUEST_ES_ACCESS_RIGHTS),
+            u32_field(field::GUEST_FS_ACCESS_RIGHTS),
+            u32_field(field::GUEST_GS_ACCESS_RIGHTS),
+            u32_field(field::GUEST_LDTR_ACCESS_RIGHTS),
+            u32_field(field::GUEST_TR_ACCESS_RIGHTS),
+            u32_field(field::GUEST_CS_LIMIT),
+            u32_field(field::GUEST_SS_LIMIT),
+            u32_field(field::GUEST_DS_LIMIT),
+            u32_field(field::GUEST_ES_LIMIT),
+            u32_field(field::GUEST_FS_LIMIT),
+            u32_field(field::GUEST_GS_LIMIT),
+            u32_field(field::GUEST_LDTR_LIMIT),
+            u32_field(field::GUEST_TR_LIMIT),
+            natural(field::GUEST_GDTR_BASE),
+            u32_field(field::GUEST_GDTR_LIMIT),
+            natural(field::GUEST_IDTR_BASE),
+            u32_field(field::GUEST_IDTR_LIMIT),
+            natural(field::GUEST_VMCS_LINK_POINTER),
+            natural(field::GUEST_DEBUGCTL),
+            u32_field(field::EXIT_REASON),
+            natural(field::EXIT_QUALIFICATION),
+            natural(field::GUEST_PHYSICAL_ADDRESS),
+            u32_field(field::INSTRUCTION_ERROR),
+            u32_field(field::EXIT_INSTRUCTION_LENGTH),
+            u32_field(field::EXIT_INSTRUCTION_INFO),
+            u32_field(field::GUEST_SYSENTER_CS),
+            natural(field::GUEST_SYSENTER_ESP),
+            natural(field::GUEST_SYSENTER_EIP),
+            u32_field(field::PIN_BASED_CONTROLS),
+            u32_field(field::PRIMARY_PROC_BASED_CONTROLS),
+            u32_field(field::SECONDARY_PROC_BASED_CONTROLS),
+            u32_field(field::EXIT_CONTROLS),
+            u32_field(field::ENTRY_CONTROLS),
+        )
     }
     /// Schedules an NMI injection at the next entry into the guest.
     ///
     /// # Safety
     /// The control block must be loaded and the guest inactive.
-    pub unsafe fn inject_nmi(&self) -> Result<(), VcpuError> {
+    pub unsafe fn inject_nmi(&mut self) -> Result<(), VcpuError> {
+        self.ensure_event_slot()?;
+        let info = crate::s9vm::exit::nmi_info();
+        // SAFETY: caller guarantees the block is loaded.
         unsafe {
-            self.control
-                .write_u32(field::ENTRY_INTERRUPT_INFO, crate::s9vm::exit::nmi_info())?;
+            self.control.write_u32(field::ENTRY_INTERRUPT_INFO, info)?;
         }
+        self.entry_interrupt_info = info;
+        self.entry_exception_error = 0;
         Ok(())
     }
 
@@ -627,7 +730,8 @@ impl Vcpu {
     ///
     /// # Safety
     /// The control block must be loaded and the guest inactive.
-    pub unsafe fn inject_interrupt(&self, vector: u8) -> Result<(), VcpuError> {
+    pub unsafe fn inject_interrupt(&mut self, vector: u8) -> Result<(), VcpuError> {
+        self.ensure_event_slot()?;
         // Reject an injection the processor would drop: the guest must have
         // interrupts enabled and must not be inside an interrupt shadow.
         if self.guest.rflags & (1 << 9) == 0 {
@@ -638,11 +742,55 @@ impl Vcpu {
         if state & 0b11 != 0 {
             return Err(VcpuError::InterruptNotDeliverable);
         }
+        let info = crate::s9vm::exit::external_interrupt_info(vector);
+        // SAFETY: caller guarantees the block is loaded.
         unsafe {
-            self.control.write_u32(
-                field::ENTRY_INTERRUPT_INFO,
-                crate::s9vm::exit::external_interrupt_info(vector),
-            )?;
+            self.control.write_u32(field::ENTRY_INTERRUPT_INFO, info)?;
+        }
+        self.entry_interrupt_info = info;
+        self.entry_exception_error = 0;
+        Ok(())
+    }
+
+    /// Queues `#GP(0)` for the next VM entry without changing guest RIP.
+    ///
+    /// The faulting instruction length is taken from the last exit so VT-x can
+    /// construct the exception frame correctly.
+    ///
+    /// # Safety
+    /// The control block must be loaded and the guest inactive.
+    pub unsafe fn inject_general_protection(&mut self) -> Result<(), VcpuError> {
+        self.ensure_event_slot()?;
+        let info = crate::s9vm::exit::ENTRY_INTERRUPT_VALID
+            | crate::s9vm::exit::ENTRY_INTERRUPT_DELIVER_ERROR
+            | (3 << 8) // hardware exception
+            | 13; // #GP
+        let instruction_length = self.exit.map(|exit| exit.instruction_length).unwrap_or(0);
+        // SAFETY: caller guarantees the block is loaded.
+        unsafe {
+            self.control.write_u32(field::ENTRY_INTERRUPT_INFO, info)?;
+            self.control
+                .write_u32(field::ENTRY_EXCEPTION_ERROR_CODE, 0)?;
+            self.control
+                .write_u32(field::ENTRY_INSTRUCTION_LENGTH, instruction_length)?;
+        }
+        self.entry_interrupt_info = info;
+        self.entry_exception_error = 0;
+        Ok(())
+    }
+
+    /// Refuses to overwrite an event that is still valid in the VMCS.
+    fn ensure_event_slot(&mut self) -> Result<(), VcpuError> {
+        // SAFETY: every caller holds the VMCS current on this CPU.
+        let active = unsafe { self.control.read_u32(field::ENTRY_INTERRUPT_INFO)? };
+        if crate::s9vm::exit::entry_event_pending(active) {
+            self.entry_interrupt_info = active;
+            self.entry_exception_error =
+                unsafe { self.control.read_u32(field::ENTRY_EXCEPTION_ERROR_CODE)? };
+            return Err(VcpuError::InterruptNotDeliverable);
+        }
+        if self.event_pending() {
+            return Err(VcpuError::InterruptNotDeliverable);
         }
         Ok(())
     }
@@ -670,6 +818,9 @@ impl Vcpu {
     /// # Safety
     /// No guest must be active on this vCPU.
     pub unsafe fn clear(&mut self) -> Result<(), VcpuError> {
+        if self.control.is_poisoned() {
+            return Err(VcpuError::Control(ControlError::Poisoned));
+        }
         // A block that was never loaded (or already cleared) has no VMCS state
         // in the processor. Executing VMCLEAR then would fault on a host where
         // VT-x is not even enabled (a dry run opens a vCPU without entering
@@ -688,7 +839,7 @@ impl Vcpu {
     ///
     /// # Safety
     /// The control block must be loaded.
-    pub unsafe fn configure_host(&self) -> Result<(), VcpuError> {
+    pub unsafe fn configure_host(&mut self) -> Result<(), VcpuError> {
         let cr0 = read_cr0();
         let cr3 = read_cr3();
         let cr4 = read_cr4();
@@ -776,12 +927,12 @@ impl Vcpu {
 
         // Selectors actually loaded in the CPU.
         let mut tr: u16 = 0;
-        let mut cs: u16 = 0;
-        let mut ss: u16 = 0;
-        let mut ds: u16 = 0;
-        let mut es: u16 = 0;
-        let mut fs: u16 = 0;
-        let mut gs: u16 = 0;
+        let cs: u16;
+        let ss: u16;
+        let ds: u16;
+        let es: u16;
+        let fs: u16;
+        let gs: u16;
         unsafe {
             core::arch::asm!("str ax", out("ax") tr, options(nomem, nostack));
             core::arch::asm!("mov ax, cs", out("ax") cs, options(nomem, nostack));
@@ -791,60 +942,64 @@ impl Vcpu {
             core::arch::asm!("mov ax, fs", out("ax") fs, options(nomem, nostack));
             core::arch::asm!("mov ax, gs", out("ax") gs, options(nomem, nostack));
         }
+        // Preserve the selector reads while diagnostics currently report VMCS values.
+        let _ = (cs, ss, ds, es, fs, gs);
         let (gdtr_base, gdtr_limit) = read_gdtr();
         let (idtr_base, idtr_limit) = read_idtr();
-        let efer = unsafe { crate::arch::x86_64::rdmsr(0xC000_0080) };
-        let pat = unsafe { crate::arch::x86_64::rdmsr(0x277) };
+        let efer = crate::arch::x86_64::rdmsr(0xC000_0080);
+        let pat = crate::arch::x86_64::rdmsr(0x277);
         let host_sysenter_cs = u32_field(field::HOST_SYSENTER_CS);
-        unsafe {
-            format!(
-                "host cr0={:#x} cr3={:#x} cr4={:#x} efer={:#x} pat={:#x} rsp={:#x} rip={:#x} \
+        format!(
+            "host cr0={:#x} cr3={:#x} cr4={:#x} efer={:#x} pat={:#x} rsp={:#x} rip={:#x} \
                  sel(cs={:#x} ss={:#x} ds={:#x} es={:#x} fs={:#x} gs={:#x} tr={:#x}) \
                  trbase={:#x} gdtr={:#x} idtr={:#x} fsb={:#x} gsb={:#x} \
                  sysenter(cs={:#x} esp={:#x} eip={:#x}) exitctl={:#x} entryctl={:#x} \
                  cpu(cr0={:#x} cr4={:#x} efer={:#x} pat={:#x} tr={:#x} \
                  gdtr={:#x}/lim={:#x} idtr={:#x}/lim={:#x})",
-                natural(field::HOST_CR0),
-                natural(field::HOST_CR3),
-                natural(field::HOST_CR4),
-                natural(field::HOST_EFER),
-                natural(field::HOST_PAT),
-                natural(field::HOST_RSP),
-                natural(field::HOST_RIP),
-                u16_field(field::HOST_CS_SELECTOR),
-                u16_field(field::HOST_SS_SELECTOR),
-                u16_field(field::HOST_DS_SELECTOR),
-                u16_field(field::HOST_ES_SELECTOR),
-                u16_field(field::HOST_FS_SELECTOR),
-                u16_field(field::HOST_GS_SELECTOR),
-                u16_field(field::HOST_TR_SELECTOR),
-                natural(field::HOST_TR_BASE),
-                natural(field::HOST_GDTR_BASE),
-                natural(field::HOST_IDTR_BASE),
-                natural(field::HOST_FS_BASE),
-                natural(field::HOST_GS_BASE),
-                host_sysenter_cs,
-                natural(field::HOST_SYSENTER_ESP),
-                natural(field::HOST_SYSENTER_EIP),
-                u32_field(field::EXIT_CONTROLS),
-                u32_field(field::ENTRY_CONTROLS),
-                read_cr0(),
-                read_cr4(),
-                efer,
-                pat,
-                tr,
-                gdtr_base,
-                gdtr_limit,
-                idtr_base,
-                idtr_limit
-            )
-        }
+            natural(field::HOST_CR0),
+            natural(field::HOST_CR3),
+            natural(field::HOST_CR4),
+            natural(field::HOST_EFER),
+            natural(field::HOST_PAT),
+            natural(field::HOST_RSP),
+            natural(field::HOST_RIP),
+            u16_field(field::HOST_CS_SELECTOR),
+            u16_field(field::HOST_SS_SELECTOR),
+            u16_field(field::HOST_DS_SELECTOR),
+            u16_field(field::HOST_ES_SELECTOR),
+            u16_field(field::HOST_FS_SELECTOR),
+            u16_field(field::HOST_GS_SELECTOR),
+            u16_field(field::HOST_TR_SELECTOR),
+            natural(field::HOST_TR_BASE),
+            natural(field::HOST_GDTR_BASE),
+            natural(field::HOST_IDTR_BASE),
+            natural(field::HOST_FS_BASE),
+            natural(field::HOST_GS_BASE),
+            host_sysenter_cs,
+            natural(field::HOST_SYSENTER_ESP),
+            natural(field::HOST_SYSENTER_EIP),
+            u32_field(field::EXIT_CONTROLS),
+            u32_field(field::ENTRY_CONTROLS),
+            read_cr0(),
+            read_cr4(),
+            efer,
+            pat,
+            tr,
+            gdtr_base,
+            gdtr_limit,
+            idtr_base,
+            idtr_limit
+        )
     }
     /// Writes the guest state and the execution controls.
     ///
     /// # Safety
     /// The control block must be loaded.
     pub unsafe fn configure(&mut self, caps: &HwCaps, guest: &GuestState) -> Result<(), VcpuError> {
+        if !self.event_pending() {
+            self.entry_interrupt_info = 0;
+            self.entry_exception_error = 0;
+        }
         // Architectural pre-entry checks. The hardware rejects an invalid
         // guest state with an opaque "VM entry with invalid guest state" and
         // does not name the field, so check the same invariants first and
@@ -869,12 +1024,21 @@ impl Vcpu {
             return Err(VcpuError::InvalidGuestState(error));
         }
         self.guest = *guest;
+        if !self.entered {
+            self.debug.dr[7] = guest.dr7;
+        }
         // Seed the MSR shadows from the guest state supplied by policy. The
         // runtime WRMSR path updates the shadows; the synchronous state/control
         // block refresh is driven by [`Self::sync_msr_state`].
         self.msr.set_efer(guest.efer);
         self.msr.set_pat(guest.pat);
-        self.msr.set_segment_bases(guest.fs.base, guest.gs.base, 0);
+        let kernel_gs_base = if self.entered {
+            self.msr.kernel_gs_base()
+        } else {
+            0
+        };
+        self.msr
+            .set_segment_bases(guest.fs.base, guest.gs.base, kernel_gs_base);
         self.msr.set_sysenter(
             u64::from(guest.sysenter_cs),
             guest.sysenter_esp,
@@ -899,7 +1063,7 @@ impl Vcpu {
                 .secondary_proc_allowed
                 .supports(bits::SECONDARY_USE_MSR_BITMAPS)
         {
-            self.msr_bitmap = alloc_msr_bitmap();
+            self.msr_bitmap = Some(alloc_msr_bitmap().ok_or(VcpuError::OutOfMemory)?);
         }
         // SAFETY: block loaded; widths match the fields.
         unsafe {
@@ -929,10 +1093,6 @@ impl Vcpu {
             self.control.write_u32(field::CR4_GUEST_HOST_MASK, 0)?;
             self.control.write_u32(field::CR0_READ_SHADOW, 0)?;
             self.control.write_u32(field::CR4_READ_SHADOW, 0)?;
-            // No MSR switching on entry/exit.
-            self.control.write_u32(field::EXIT_MSR_STORE_COUNT, 0)?;
-            self.control.write_u32(field::EXIT_MSR_LOAD_COUNT, 0)?;
-            self.control.write_u32(field::ENTRY_MSR_LOAD_COUNT, 0)?;
             self.control.write_u32(field::TPR_THRESHOLD, 0)?;
             // PLE_GAP/PLE_WINDOW only exist when the PAUSE-loop-exiting
             // capability is available. Writing them unconditionally makes
@@ -950,10 +1110,14 @@ impl Vcpu {
             self.control.write_u64(field::IO_BITMAP_B, 0)?;
             self.control
                 .write_u64(field::EPT_POINTER, self.second_level_pointer)?;
-            self.control.write_u32(field::ENTRY_INTERRUPT_INFO, 0)?;
             self.control
-                .write_u32(field::ENTRY_EXCEPTION_ERROR_CODE, 0)?;
+                .write_u32(field::ENTRY_INTERRUPT_INFO, self.entry_interrupt_info)?;
+            self.control.write_u32(
+                field::ENTRY_EXCEPTION_ERROR_CODE,
+                self.entry_exception_error,
+            )?;
             self.control.write_u32(field::ENTRY_INSTRUCTION_LENGTH, 0)?;
+            self.program_msr_switch()?;
         }
         Ok(())
     }
@@ -994,7 +1158,8 @@ impl Vcpu {
             self.control.write_natural(field::GUEST_RIP, guest.rip)?;
             self.control
                 .write_natural(field::GUEST_RFLAGS, guest.rflags)?;
-            self.control.write_natural(field::GUEST_DR7, guest.dr7)?;
+            self.control
+                .write_natural(field::GUEST_DR7, self.debug.dr[7])?;
             // Auxiliary 64-bit guest fields that are loaded by VM entry on
             // most processors (PAT is written above). The hypervisor this
             // kernel may run under rebuilds the effective control block and
@@ -1119,17 +1284,34 @@ impl Vcpu {
     }
 
     unsafe fn write_controls(&self, caps: &HwCaps) -> Result<(), VcpuError> {
-        let mut pin = bits::PIN_EXTERNAL_INTERRUPT_EXITING;
+        let mut pin = bits::PIN_EXTERNAL_INTERRUPT_EXITING | bits::PIN_NMI_EXITING;
         if self.preemption_timer.is_some() {
             pin |= bits::PIN_PREEMPTION_TIMER;
         }
         let pin = caps.pin_allowed.apply(pin);
+        if pin & bits::PIN_NMI_EXITING == 0 {
+            return Err(VcpuError::MissingRequiredControl("NMI exiting"));
+        }
         let primary = primary_controls(caps, false);
-        let mut secondary = bits::SECONDARY_ENABLE_EPT | bits::SECONDARY_UNRESTRICTED_GUEST;
+        let cr8_controls = bits::PRIMARY_CR8_LOAD_EXITING | bits::PRIMARY_CR8_STORE_EXITING;
+        if primary & cr8_controls != cr8_controls {
+            return Err(VcpuError::MissingRequiredControl("CR8 load/store exiting"));
+        }
+        let mut secondary = bits::SECONDARY_ENABLE_EPT
+            | bits::SECONDARY_UNRESTRICTED_GUEST
+            | bits::SECONDARY_ENABLE_RDTSCP;
         if self.msr_bitmap.is_some() {
             secondary |= bits::SECONDARY_USE_MSR_BITMAPS;
         }
         let secondary = caps.secondary_proc_allowed.apply(secondary);
+        if secondary & bits::SECONDARY_ENABLE_RDTSCP == 0 {
+            return Err(VcpuError::MissingRequiredControl("RDTSCP"));
+        }
+        // CPUID and XSETBV are unconditional VT-x exits (Intel SDM Vol. 3C,
+        // 28.1.2); Table 27-6 defines no primary control bits for either one.
+        // XSETBV is executable only with guest CR4.OSXSAVE.
+        // MOV-DR exiting is deliberately not enabled: run() switches DR0-DR7
+        // and CR2 in software, including on CPUs without that control.
         let exit = caps.exit_allowed.apply(
             bits::EXIT_HOST_ADDR_SPACE_SIZE
                 | bits::EXIT_LOAD_IA32_EFER
@@ -1152,6 +1334,119 @@ impl Vcpu {
         Ok(())
     }
 
+    /// Programs all three MSR lists, capturing host values on this CPU for
+    /// every entry so migration cannot restore another CPU's MSR state.
+    unsafe fn program_msr_switch(&self) -> Result<[u64; SWITCHED_MSR_COUNT], VcpuError> {
+        if !host_has_rdtscp() {
+            return Err(VcpuError::MissingRequiredControl("RDTSCP"));
+        }
+        let guest = self.msr.switched_msr_values();
+        let host = [
+            crate::arch::x86_64::rdmsr(SWITCHED_MSRS[0]),
+            crate::arch::x86_64::rdmsr(SWITCHED_MSRS[1]),
+            crate::arch::x86_64::rdmsr(SWITCHED_MSRS[2]),
+            crate::arch::x86_64::rdmsr(SWITCHED_MSRS[3]),
+            crate::arch::x86_64::rdmsr(SWITCHED_MSRS[4]),
+            crate::arch::x86_64::rdmsr(SWITCHED_MSRS[5]),
+        ];
+        // SAFETY: the frame is exclusively owned, HHDM-mapped and large enough;
+        // every list offset is 16-byte aligned.
+        unsafe {
+            self.write_msr_list(ENTRY_MSR_LOAD_OFFSET, &guest);
+            self.write_msr_list(EXIT_MSR_STORE_OFFSET, &guest);
+            self.write_msr_list(EXIT_MSR_LOAD_OFFSET, &host);
+            let base = self.msr_switch.start_address.as_u64();
+            self.control.write_u64(
+                field::ENTRY_MSR_LOAD_ADDRESS,
+                base + ENTRY_MSR_LOAD_OFFSET as u64,
+            )?;
+            self.control.write_u64(
+                field::EXIT_MSR_STORE_ADDRESS,
+                base + EXIT_MSR_STORE_OFFSET as u64,
+            )?;
+            self.control.write_u64(
+                field::EXIT_MSR_LOAD_ADDRESS,
+                base + EXIT_MSR_LOAD_OFFSET as u64,
+            )?;
+            self.control
+                .write_u32(field::ENTRY_MSR_LOAD_COUNT, SWITCHED_MSR_COUNT as u32)?;
+            self.control
+                .write_u32(field::EXIT_MSR_STORE_COUNT, SWITCHED_MSR_COUNT as u32)?;
+            self.control
+                .write_u32(field::EXIT_MSR_LOAD_COUNT, SWITCHED_MSR_COUNT as u32)?;
+        }
+        Ok(host)
+    }
+
+    unsafe fn write_msr_list(&self, offset: usize, values: &[u64; SWITCHED_MSR_COUNT]) {
+        let base = crate::memory::phys_to_virt(self.msr_switch.start_address.as_u64())
+            as *mut MsrSwitchEntry;
+        for (index, value) in values.iter().copied().enumerate() {
+            // SAFETY: caller guarantees the private frame and bounded offset.
+            unsafe {
+                core::ptr::write_volatile(
+                    base.add(offset / 16 + index),
+                    MsrSwitchEntry::new(SWITCHED_MSRS[index], value),
+                );
+            }
+        }
+    }
+
+    unsafe fn read_msr_list(&self, offset: usize) -> [u64; SWITCHED_MSR_COUNT] {
+        let base = crate::memory::phys_to_virt(self.msr_switch.start_address.as_u64())
+            as *const MsrSwitchEntry;
+        let mut values = [0; SWITCHED_MSR_COUNT];
+        for (index, value) in values.iter_mut().enumerate() {
+            // SAFETY: caller guarantees the private frame and bounded offset.
+            let entry = unsafe { core::ptr::read_volatile(base.add(offset / 16 + index)) };
+            *value = entry.value;
+        }
+        values
+    }
+
+    /// True when VM-entry interruption information still has VALID set.
+    pub fn event_pending(&self) -> bool {
+        crate::s9vm::exit::entry_event_pending(self.entry_interrupt_info)
+    }
+
+    /// Virtual CR8 (the Local APIC TPR view).
+    pub const fn virtual_cr8(&self) -> u64 {
+        self.virtual_cr8
+    }
+
+    /// Sets virtual CR8 without touching the physical control register.
+    pub fn set_virtual_cr8(&mut self, value: u64) -> Result<(), VcpuError> {
+        if value & !0xF != 0 {
+            return Err(VcpuError::InvalidVirtualCr8);
+        }
+        self.virtual_cr8 = value;
+        Ok(())
+    }
+
+    /// Guest XCR0 shadow.
+    pub fn guest_xcr0(&self) -> u64 {
+        self.fpu.guest_xcr0().unwrap_or(1)
+    }
+
+    /// Emulates the guest `XSETBV` that caused an exit and advances RIP.
+    ///
+    /// # Safety
+    /// The VMCS must be current on this CPU and the guest must be inactive.
+    pub unsafe fn emulate_xsetbv(&mut self) -> Result<(), VcpuError> {
+        // SAFETY: caller contract; reading the selector also checks VMCS health.
+        let selector = unsafe { self.control.read_u16(field::GUEST_CS_SELECTOR)? };
+        let index = self.guest.rcx;
+        let value = (self.guest.rdx << 32) | (self.guest.rax & 0xFFFF_FFFF);
+        let cpl = (selector & 3) as u8;
+        if !crate::s9vm::svm_state::validate_xsetbv(index, value, cpl, self.fpu.supported_xcr0())
+            || !self.fpu.set_guest_xcr0(value)
+        {
+            return Err(VcpuError::InvalidXcr0);
+        }
+        // SAFETY: caller contract; the VMCS is current.
+        unsafe { self.advance_rip(3) }
+    }
+
     /// Launches or resumes the guest. Blocks until the next exit.
     ///
     /// # Safety
@@ -1159,6 +1454,15 @@ impl Vcpu {
     /// - local interrupts must be disabled;
     /// - `configure_host` and `configure` must have been called.
     pub unsafe fn run(&mut self) -> Result<ExitInfo, VcpuError> {
+        if self.is_poisoned() {
+            return Err(VcpuError::Control(ControlError::Poisoned));
+        }
+        // SAFETY: caller contract; the VMCS is current. Host MSRs are captured
+        // again for every entry, not cached across a vCPU migration.
+        let host_msrs = unsafe { self.program_msr_switch()? };
+        // SAFETY: caller contract; the VMCS is current.
+        let pin = unsafe { self.control.read_u32(field::PIN_BASED_CONTROLS)? };
+        self.run_policy.validate(pin, self.preemption_timer)?;
         self.frame.launched = u64::from(self.launched);
         if let Some(ticks) = self.preemption_timer {
             // Re-armed on every entry: each guest time slice is bounded,
@@ -1167,9 +1471,41 @@ impl Vcpu {
                 self.control.write_u32(field::VMX_PREEMPTION_TIMER, ticks)?;
             }
         }
-        // SAFETY: caller contract; the trampoline restores the host state.
-        let failed =
-            unsafe { s9vm_enter_guest(&mut self.frame as *mut EnterFrame, self.host_stack.top()) };
+        // Neither VT-x nor the trampoline switches x87/SSE/AVX state: without
+        // this the guest would clobber the live SIMD registers of the calling
+        // task, and the host would clobber the guest's between two exits.
+        // VT-x switches DR7 only; DR0-DR6 and CR2 remain host-visible. Switch
+        // the complete debug state in software and restore the host even when
+        // entry fails. Interrupts stay off so no context switch can run here.
+        let guest_debug = self.debug;
+        // SAFETY: CPL 0; reads have no side effect.
+        let host_debug = unsafe { read_debug_state() };
+        let (failed, observed) = crate::sync::with_irqs_disabled(|_token| {
+            // SAFETY: caller contract; the trampoline restores the host state.
+            unsafe {
+                let token = self.fpu.enter();
+                write_debug_state(&guest_debug);
+                let failed =
+                    s9vm_enter_guest(&mut self.frame as *mut EnterFrame, self.host_stack.top());
+                let observed = read_debug_state();
+                write_debug_state(&host_debug);
+                self.fpu.leave(token);
+                (failed, observed)
+            }
+        });
+        // A failed entry can occur after a partial MSR-list load, and an exit
+        // MSR-load failure can skip the hardware restore. Reapply the captured
+        // host values unconditionally; this is a no-op after a normal exit.
+        for (index, msr) in SWITCHED_MSRS.iter().copied().enumerate() {
+            crate::arch::x86_64::wrmsr(msr, host_msrs[index]);
+        }
+        if failed == 0 {
+            // The exit trampoline cleared physical DR7 before running host
+            // code; the processor saved the guest value in the VMCS.
+            let guest_dr7 = unsafe { self.control.read_natural(field::GUEST_DR7)? };
+            self.debug = observed;
+            self.debug.dr[7] = guest_dr7;
+        }
         if failed != 0 {
             // The error code is in the block's instruction field.
             // SAFETY: block loaded.
@@ -1187,27 +1523,13 @@ impl Vcpu {
         // Retrieves the post-exit guest state kept in the block.
         // SAFETY: block loaded.
         unsafe {
-            if let Ok(rip) = self.control.read_natural(field::GUEST_RIP) {
-                self.guest.rip = rip;
-            }
-            if let Ok(rsp) = self.control.read_natural(field::GUEST_RSP) {
-                self.guest.rsp = rsp;
-            }
-            if let Ok(rflags) = self.control.read_natural(field::GUEST_RFLAGS) {
-                self.guest.rflags = rflags;
-            }
-            if let Ok(cr0) = self.control.read_natural(field::GUEST_CR0) {
-                self.guest.cr0 = cr0;
-            }
-            if let Ok(cr3) = self.control.read_natural(field::GUEST_CR3) {
-                self.guest.cr3 = cr3;
-            }
-            if let Ok(cr4) = self.control.read_natural(field::GUEST_CR4) {
-                self.guest.cr4 = cr4;
-            }
-            if let Ok(efer) = self.control.read_u64(field::GUEST_EFER) {
-                self.guest.efer = efer;
-            }
+            self.guest.rip = self.control.read_natural(field::GUEST_RIP)?;
+            self.guest.rsp = self.control.read_natural(field::GUEST_RSP)?;
+            self.guest.rflags = self.control.read_natural(field::GUEST_RFLAGS)?;
+            self.guest.cr0 = self.control.read_natural(field::GUEST_CR0)?;
+            self.guest.cr3 = self.control.read_natural(field::GUEST_CR3)?;
+            self.guest.cr4 = self.control.read_natural(field::GUEST_CR4)?;
+            self.guest.efer = self.control.read_u64(field::GUEST_EFER)?;
             // Recompute the IA-32e entry control from the actual guest state:
             // a guest that enabled long mode itself must be entered in 64-bit
             // mode even if it was configured without it.
@@ -1224,8 +1546,8 @@ impl Vcpu {
         Ok(exit)
     }
 
-    unsafe fn read_exit(&self) -> Result<ExitInfo, VcpuError> {
-        // SAFETY: block loaded; 32-bit fields.
+    unsafe fn read_exit(&mut self) -> Result<ExitInfo, VcpuError> {
+        // SAFETY: block loaded; widths match the fields.
         unsafe {
             let raw_reason = self.control.read_u32(field::EXIT_REASON)?;
             let reason = ExitReason::decode(raw_reason);
@@ -1234,29 +1556,21 @@ impl Vcpu {
                 reason,
                 ..ExitInfo::default()
             };
-            info.qualification = self
-                .control
-                .read_u64(field::EXIT_QUALIFICATION)
-                .unwrap_or(0);
-            info.guest_physical_address = self
-                .control
-                .read_u64(field::GUEST_PHYSICAL_ADDRESS)
-                .unwrap_or(0);
+            info.qualification = self.control.read_u64(field::EXIT_QUALIFICATION)?;
+            info.guest_physical_address = self.control.read_u64(field::GUEST_PHYSICAL_ADDRESS)?;
             info.interrupt_info = self.control.read_u32(field::EXIT_INTERRUPT_INFO)?;
             info.vectoring_info = self.control.read_u32(field::IDT_VECTORING_INFO)?;
-            info.vectoring_error = self
-                .control
-                .read_u32(field::IDT_VECTORING_ERROR_CODE)
-                .unwrap_or(0);
-            info.instruction_length = self
-                .control
-                .read_u32(field::EXIT_INSTRUCTION_LENGTH)
-                .unwrap_or(0);
-            info.instruction_info = self
-                .control
-                .read_u32(field::EXIT_INSTRUCTION_INFO)
-                .unwrap_or(0);
+            info.vectoring_error = self.control.read_u32(field::IDT_VECTORING_ERROR_CODE)?;
+            info.instruction_length = self.control.read_u32(field::EXIT_INSTRUCTION_LENGTH)?;
+            info.instruction_info = self.control.read_u32(field::EXIT_INSTRUCTION_INFO)?;
             info.entry_failed = reason.entry_failed;
+
+            self.entry_interrupt_info = self.control.read_u32(field::ENTRY_INTERRUPT_INFO)?;
+            self.entry_exception_error =
+                self.control.read_u32(field::ENTRY_EXCEPTION_ERROR_CODE)?;
+            let switched = self.read_msr_list(EXIT_MSR_STORE_OFFSET);
+            self.msr.set_switched_msrs(switched);
+
             // Re-inject an event that was interrupted (e.g. by an EPT
             // violation) and not consumed by the exit itself. Exceptions and
             // triple/entry failures are handled by the exit path.
@@ -1270,6 +1584,8 @@ impl Vcpu {
                     .write_u32(field::ENTRY_INTERRUPT_INFO, info.vectoring_info)?;
                 self.control
                     .write_u32(field::ENTRY_EXCEPTION_ERROR_CODE, info.vectoring_error)?;
+                self.entry_interrupt_info = info.vectoring_info;
+                self.entry_exception_error = info.vectoring_error;
             }
             Ok(info)
         }
@@ -1474,7 +1790,8 @@ impl Vcpu {
     ///
     /// Must be called after a replayed `WRMSR` whose effect is
     /// [`crate::s9vm::msr::MsrWrite::Efer`], `Pat`, `SegmentBase` or `State`,
-    /// before the next guest entry.
+    /// before the next guest entry. `SyscallTargets`, `KERNEL_GS_BASE` and
+    /// `TSC_AUX` are consumed by [`Self::program_msr_switch`] on that entry.
     ///
     /// # Safety
     /// The control block must be loaded on the current CPU and the guest must
@@ -1722,6 +2039,7 @@ impl Drop for Vcpu {
                 if let Some(frame) = self.msr_bitmap.take() {
                     crate::memory::free_frame(token, frame);
                 }
+                crate::memory::free_frame(token, self.msr_switch);
             });
         }
     }
@@ -1811,8 +2129,76 @@ fn shadow_gpr(guest: &mut GuestState, register: u8) -> Option<&mut u64> {
 }
 
 // ---------------------------------------------------------------------------
-// CPU access (read-only) used to build the host state.
+// CPU access used to build host state and switch debug registers.
 // ---------------------------------------------------------------------------
+
+/// True when the current CPU implements RDTSCP and IA32_TSC_AUX.
+pub(crate) fn host_has_rdtscp() -> bool {
+    let max = core::arch::x86_64::__cpuid(0x8000_0000).eax;
+    max >= 0x8000_0001 && core::arch::x86_64::__cpuid(0x8000_0001).edx & (1 << 27) != 0
+}
+
+/// Reads DR0-DR3, DR6-DR7 and CR2 from the current CPU.
+///
+/// # Safety
+/// CPL 0; the caller owns the current execution context.
+unsafe fn read_debug_state() -> DebugState {
+    // DR4/DR5 are reserved unless CR4.DE is set; never access them.
+    let (d0, d1, d2, d3, d6, d7): (u64, u64, u64, u64, u64, u64);
+    let cr2: u64;
+    // SAFETY: debug-register reads have no side effect at CPL 0.
+    unsafe {
+        core::arch::asm!(
+            "mov {0}, dr0",
+            "mov {1}, dr1",
+            "mov {2}, dr2",
+            "mov {3}, dr3",
+            "mov {4}, dr6",
+            "mov {5}, dr7",
+            "mov {6}, cr2",
+            out(reg) d0,
+            out(reg) d1,
+            out(reg) d2,
+            out(reg) d3,
+            out(reg) d6,
+            out(reg) d7,
+            out(reg) cr2,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    DebugState {
+        dr: [d0, d1, d2, d3, 0, 0, d6, d7],
+        cr2,
+    }
+}
+
+/// Loads DR0-DR3, DR6-DR7 and CR2 on the current CPU.
+///
+/// # Safety
+/// CPL 0; the caller restores the previous host state before interrupts run.
+unsafe fn write_debug_state(state: &DebugState) {
+    // SAFETY: function contract. DR7 is written last so addresses become live
+    // only after the complete guest state is installed.
+    unsafe {
+        core::arch::asm!(
+            "mov dr0, {0}",
+            "mov dr1, {1}",
+            "mov dr2, {2}",
+            "mov dr3, {3}",
+            "mov dr6, {4}",
+            "mov cr2, {6}",
+            "mov dr7, {5}",
+            in(reg) state.dr[0],
+            in(reg) state.dr[1],
+            in(reg) state.dr[2],
+            in(reg) state.dr[3],
+            in(reg) state.dr[6],
+            in(reg) state.dr[7],
+            in(reg) state.cr2,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+}
 
 fn read_cr0() -> u64 {
     let value: u64;

@@ -180,12 +180,12 @@
 <h2 id="versioning"><a class="header" href="#versioning">Versioning</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Constant</th><th>Value</th></tr></thead><tbody>
 <tr><td><code>ABI_VERSION_MAJOR</code></td><td><code>0</code></td></tr>
-<tr><td><code>ABI_VERSION_MINOR</code></td><td><code>1</code></td></tr>
-<tr><td><code>ABI_VERSION_PACKED</code></td><td><code>0x0000_0001</code></td></tr>
+<tr><td><code>ABI_VERSION_MINOR</code></td><td><code>5</code></td></tr>
+<tr><td><code>ABI_VERSION_PACKED</code></td><td><code>0x0000_0005</code></td></tr>
 </tbody></table>
 </div>
 <p><code>SYS_ABI_VERSION</code> (900) returns <code>(major &lt;&lt; 16) | minor</code>, so the packed form is a single <code>u32</code>. Policy: major bumps for incompatible layout or numbering changes, minor for backward-compatible additions, and <strong>no silent renumbering</strong> of existing syscall IDs. Exported structs must be <code>repr(C)</code> with explicit size assertions.</p>
-<p>The <strong>boot handoff ABI is versioned separately</strong>: <code>STRAT9_BOOT_ABI_VERSION = 4</code> with magic <code>STRAT9_BOOT_MAGIC = 0x5354_3942</code> (<code>"ST9B"</code>) and a <code>KernelArgs</code> pinned at exactly 132 bytes.</p>
+<p>The <strong>boot handoff ABI is versioned separately</strong>: <code>STRAT9_BOOT_ABI_VERSION = 5</code> with magic <code>STRAT9_BOOT_MAGIC = 0x5354_3942</code> (<code>"ST9B"</code>) and a <code>KernelArgs</code> pinned at exactly 132 bytes.</p>
 <h2 id="api-reference"><a class="header" href="#api-reference">API reference</a></h2>
 <ul>
 <li><a href="./api/strat9_abi/syscall/index.html">strat9_abi::syscall</a></li>

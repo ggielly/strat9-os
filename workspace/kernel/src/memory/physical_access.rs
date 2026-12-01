@@ -22,7 +22,8 @@
 
 //! Architecture aware access to physical RAM.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+#[cfg(target_arch = "riscv64")]
+use core::sync::atomic::AtomicU64;
 
 use crate::arch::xshim::PhysAddr;
 

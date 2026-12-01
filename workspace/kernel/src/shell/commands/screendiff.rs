@@ -26,7 +26,7 @@
 //! line-by-line comparison is wrong as soon as the guest scrolls: the DOS
 //! prompt sits on the last row, so pressing Enter scrolls the whole screen up
 //! by one line, every line index shifts and the diff would report the entire
-//! screen as changed — the console then reprints everything and appears to
+//! screen as changed : the console then reprints everything and appears to
 //! scroll backwards.
 //!
 //! This module recognises the scroll first: if the new screen is the previous

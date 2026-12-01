@@ -51,6 +51,7 @@ impl VolumeDeviceRef {
         }
     }
 
+    #[allow(dead_code)] // Retained single-sector volume operation.
     fn read_sector(&self, sector: u64, buf: &mut [u8]) -> Result<(), SyscallError> {
         match self {
             VolumeDeviceRef::Virtio(dev) => {
@@ -62,6 +63,7 @@ impl VolumeDeviceRef {
         }
     }
 
+    #[allow(dead_code)] // Retained single-sector volume operation.
     fn write_sector(&self, sector: u64, buf: &[u8]) -> Result<(), SyscallError> {
         match self {
             VolumeDeviceRef::Virtio(dev) => {
@@ -209,7 +211,7 @@ pub fn sys_volume_write(
     // a single multi-sector write. This eliminates the per-sector
     // UserSliceRead + driver alloc/free overhead.
     let user = UserSliceRead::new(buf_ptr, nbytes)?;
-    let kbuf = user.read_to_vec();
+    let kbuf = user.read_to_vec()?;
     if kbuf.len() != nbytes {
         return Err(SyscallError::InvalidArgument);
     }

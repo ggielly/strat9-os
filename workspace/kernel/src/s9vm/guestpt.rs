@@ -72,8 +72,16 @@ pub const SHIFT_PT: u32 = 12;
 pub const LARGE_2MB: u64 = 2 * 1024 * 1024;
 /// Size of a 1 GiB page.
 pub const LARGE_1GB: u64 = 1024 * 1024 * 1024;
-/// Highest guest-linear address representable with 4-level paging.
-pub const MAX_LINEAR: u64 = 1 << 48;
+/// Exclusive end of the lower canonical half supported by this identity-map
+/// builder. Upper-half canonical addresses are outside this loader's identity
+/// mapping policy.
+pub const MAX_LINEAR: u64 = 1 << 47;
+
+/// True when `address` is canonical in 48-bit, four-level paging mode.
+pub const fn is_canonical(address: u64) -> bool {
+    let upper = address >> 47;
+    upper == 0 || upper == 0x1_FFFF
+}
 /// Physical address mask of a table entry (bits 51:12).
 pub const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 
@@ -172,7 +180,8 @@ impl IdentityRange {
 pub enum PtError {
     /// The table provider ran out of frames.
     OutOfMemory,
-    /// A range is empty, unaligned or beyond the 4-level linear space.
+    /// A range is empty, unaligned, non-canonical or outside the supported
+    /// lower canonical half.
     InvalidRange,
     /// The range crosses a 2 MiB or 1 GiB boundary where a large page was
     /// requested.
@@ -251,6 +260,9 @@ impl GuestPageTables {
     /// Returns the guest-physical address and the permission bits of the leaf
     /// that maps it. A walk stops at the first non-present entry.
     pub fn translate<M: TableMemory>(&self, memory: &M, address: u64) -> Option<(u64, u64)> {
+        if !is_canonical(address) || address >= MAX_LINEAR {
+            return None;
+        }
         let pml4 = memory.read_entry(self.root, index_of(address, SHIFT_PML4));
         if pml4 & entry::PRESENT == 0 {
             return None;
@@ -390,17 +402,19 @@ fn ensure_table<M: TableMemory>(
     Ok(table)
 }
 
-/// Validates one range before any allocation.
-fn validate_range(range: &IdentityRange) -> Result<(), PtError> {
+/// Validates one identity range before any allocation.
+///
+/// The builder supports the lower canonical half only. In particular, an
+/// address in the non-canonical hole is rejected even if its page-table index
+/// bits happen to alias a valid lower address.
+pub fn validate_range(range: &IdentityRange) -> Result<(), PtError> {
     if range.len == 0 || range.start % PAGE_SIZE != 0 || range.len % PAGE_SIZE != 0 {
         return Err(PtError::InvalidRange);
     }
-    if range.start >= MAX_LINEAR
-        || range
-            .start
-            .checked_add(range.len)
-            .map_or(true, |end| end > MAX_LINEAR)
-    {
+    let Some(end) = range.start.checked_add(range.len) else {
+        return Err(PtError::InvalidRange);
+    };
+    if !is_canonical(range.start) || !is_canonical(end - 1) || end > MAX_LINEAR {
         return Err(PtError::InvalidRange);
     }
     Ok(())

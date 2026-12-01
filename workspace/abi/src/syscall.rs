@@ -1,24 +1,17 @@
-/*
- * This file is part of strat9-os.
- *
- * strat9-os is free software: you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation, either version 3 of the License, or
- * (at your option) any later version.
- *
- * strat9-os is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
- *
- * Website: https://www.strat9-os.org
- * Repository: https://github.com/strat9-os/strat9-os
- *
- * Copyright (C) 2023-26 Guillaume Gielly
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2023-26 Guillaume Gielly
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 //! Syscall number definitions for Strat9 OS.
 //!
@@ -71,6 +64,32 @@ pub const SYS_HANDLE_GRANT: usize = 4;
 /// if no other references exist.
 pub const SYS_HANDLE_REVOKE: usize = 5;
 
+/// Grant a handle through an IPC endpoint instead of a PID.
+///
+/// - `handle`: capability to grant (must carry the `grant` right)
+/// - `endpoint`: IPC port capability whose owner receives the handle
+/// - `rights`: `CAP_RIGHT_*` mask; the granted handle never gets more rights
+///   than the source handle. Unknown bits are rejected.
+///
+/// The target is the owner of the port, never a caller-supplied PID, so the
+/// grant cannot be redirected to an unrelated or reused process. Returns the
+/// new handle id as seen by the receiver.
+pub const SYS_HANDLE_GRANT_TO: usize = 212;
+
+/// `SYS_HANDLE_GRANT_TO` rights mask: read.
+pub const CAP_RIGHT_READ: u32 = 1 << 0;
+/// `SYS_HANDLE_GRANT_TO` rights mask: write.
+pub const CAP_RIGHT_WRITE: u32 = 1 << 1;
+/// `SYS_HANDLE_GRANT_TO` rights mask: execute.
+pub const CAP_RIGHT_EXECUTE: u32 = 1 << 2;
+/// `SYS_HANDLE_GRANT_TO` rights mask: re-grant.
+pub const CAP_RIGHT_GRANT: u32 = 1 << 3;
+/// `SYS_HANDLE_GRANT_TO` rights mask: revoke.
+pub const CAP_RIGHT_REVOKE: u32 = 1 << 4;
+/// Every right accepted by `SYS_HANDLE_GRANT_TO`.
+pub const CAP_RIGHT_ALL: u32 =
+    CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_EXECUTE | CAP_RIGHT_GRANT | CAP_RIGHT_REVOKE;
+
 /// Query information about a capability handle.
 ///
 /// - `handle`: capability to query
@@ -78,6 +97,17 @@ pub const SYS_HANDLE_REVOKE: usize = 5;
 ///
 /// Returns `0` on success, `-EBADF` if the handle is invalid.
 pub const SYS_HANDLE_INFO: usize = 6;
+
+/// Wait for readiness on many handles / file descriptors at once.
+///
+/// - `list_ptr`: pointer to an array of `WaitSource` structs
+/// - `count`: number of entries (1..=64)
+/// - `timeout_ns`: maximum wait time in nanoseconds (0 = non-blocking probe,
+///   `u64::MAX` = infinite)
+///
+/// Returns the index of the first ready entry (its `revents` field is
+/// written back), or `-ETIMEDOUT` when the timeout expires.
+pub const SYS_HANDLE_WAIT_MANY: usize = 7;
 
 // ── Block 100-199: Memory Management ────────────────────────────────────────
 
@@ -191,7 +221,6 @@ pub const SYS_IPC_CREATE_PORT: usize = 200;
 ///
 /// - `port_handle`: capability handle of the target port
 /// - `msg_ptr`: pointer to the message data
-/// - `msg_len`: length of the message in bytes
 ///
 /// Blocks if the port's message queue is full.
 pub const SYS_IPC_SEND: usize = 201;
@@ -200,19 +229,17 @@ pub const SYS_IPC_SEND: usize = 201;
 ///
 /// - `port_handle`: capability handle of the port
 /// - `buf_ptr`: buffer to receive the message
-/// - `buf_len`: size of the buffer
 ///
-/// Blocks until a message is available. Returns the number of bytes received.
+/// Blocks until a message is available. Returns 0 on success.
 pub const SYS_IPC_RECV: usize = 202;
 
 /// Synchronous RPC: send a message and wait for a reply.
 ///
 /// - `port_handle`: capability handle of the target port
 /// - `msg_ptr`: pointer to the request message
-/// - `msg_len`: length of the request
 ///
-/// Blocks until the server replies. Returns the number of bytes in the reply.
-/// Equivalent to `SYS_IPC_SEND` + `SYS_IPC_RECV` with automatic reply routing.
+/// Blocks until the server replies. Equivalent to `SYS_IPC_SEND` +
+/// `SYS_IPC_RECV` with automatic reply routing.
 pub const SYS_IPC_CALL: usize = 203;
 
 /// Reply to the current IPC call.
@@ -254,6 +281,15 @@ pub const SYS_IPC_TRY_RECV: usize = 207;
 /// Returns a new handle to the connected port, or `-ENOENT` if not found.
 pub const SYS_IPC_CONNECT: usize = 208;
 
+/// Non-blocking send to an IPC port.
+///
+/// - `port_handle`: capability handle of the target port
+/// - `msg_ptr`: pointer to the message data
+///
+/// Returns `0` if the message was queued. Never blocks: returns `-EAGAIN` when
+/// the port's message queue (16 slots) is full.
+pub const SYS_IPC_TRY_SEND: usize = 209;
+
 /// Create a shared ring buffer for zero-copy IPC.
 ///
 /// - `size_log2`: log2 of the ring size in bytes (e.g., 12 = 4096 bytes)
@@ -269,6 +305,27 @@ pub const SYS_IPC_RING_CREATE: usize = 210;
 ///
 /// Returns the mapped virtual address.
 pub const SYS_IPC_RING_MAP: usize = 211;
+
+/// Send a message with a bounded wait for queue space.
+///
+/// Same as [`SYS_IPC_SEND`] plus a `timeout_ns` argument. `0` waits forever.
+/// Returns `-ETIMEDOUT` if the port's queue stays full past the deadline.
+/// Kept as a separate number so pre-0.5 binaries that call `SYS_IPC_SEND`
+/// with only two arguments cannot be misread as passing a timeout.
+pub const SYS_IPC_SEND_TIMEOUT: usize = 213;
+
+/// Receive a message with a bounded wait.
+///
+/// Same as [`SYS_IPC_RECV`] plus `timeout_ns` (`0` = forever). Returns
+/// `-ETIMEDOUT` on expiry, distinct from `-EPIPE` (dead port).
+pub const SYS_IPC_RECV_TIMEOUT: usize = 214;
+
+/// Synchronous RPC with a single end-to-end deadline.
+///
+/// Same as [`SYS_IPC_CALL`] plus `timeout_ns` (`0` = forever), which covers
+/// both the blocking send and the wait for the reply. On expiry the reply
+/// slot is closed and a late `SYS_IPC_REPLY` fails with `-EPIPE`.
+pub const SYS_IPC_CALL_TIMEOUT: usize = 215;
 
 // ── Block 220-224: Typed Channels (MPMC) ───────────────────────────────────
 
@@ -312,6 +369,16 @@ pub const SYS_CHAN_TRY_RECV: usize = 223;
 /// pending senders/receivers receive `EPIPE`.
 pub const SYS_CHAN_CLOSE: usize = 224;
 
+/// Send into a typed channel with a bounded wait for space.
+///
+/// Same as [`SYS_CHAN_SEND`] plus `timeout_ns` (`0` = forever).
+pub const SYS_CHAN_SEND_TIMEOUT: usize = 225;
+
+/// Receive from a typed channel with a bounded wait.
+///
+/// Same as [`SYS_CHAN_RECV`] plus `timeout_ns` (`0` = forever).
+pub const SYS_CHAN_RECV_TIMEOUT: usize = 226;
+
 // ── Block 230-234: Semaphores ───────────────────────────────────────────────
 
 /// Create a POSIX counting semaphore.
@@ -337,6 +404,12 @@ pub const SYS_SEM_TRYWAIT: usize = 232;
 ///
 /// - `handle`: semaphore handle
 pub const SYS_SEM_POST: usize = 233;
+
+/// Wait on a semaphore with a bounded wait.
+///
+/// Same as [`SYS_SEM_WAIT`] plus `timeout_ns` (`0` = forever). Returns
+/// `-ETIMEDOUT` if the count is still zero at expiry.
+pub const SYS_SEM_WAIT_TIMEOUT: usize = 235;
 
 /// Close a semaphore handle.
 ///
@@ -840,6 +913,66 @@ pub const SYS_THREAD_EXIT: usize = 343;
 ///
 /// Returns `0` on success.
 pub const SYS_UNAME: usize = 344;
+
+// ── Block 345-349: Scheduling ──────────────────────────────────────────────
+//
+// Exposes the per-task scheduling policy that the kernel already applies
+// internally (`SchedPolicy`: Fair/Nice, RealTime RR/FIFO, Idle). Policy
+// values are integers rather than a single opaque enum so that the ranges
+// (Nice -20..=19, RT 0..=99) remain visible to userspace.
+
+/// Fair scheduling policy (CFS-like); `priority` is a Nice value.
+pub const SCHED_POLICY_FAIR: u32 = 0;
+/// Real-time round-robin; `priority` is an RT priority in `0..=99`.
+pub const SCHED_POLICY_RR: u32 = 1;
+/// Real-time FIFO; `priority` is an RT priority in `0..=99`.
+pub const SCHED_POLICY_FIFO: u32 = 2;
+/// Idle-only policy; `priority` is ignored.
+pub const SCHED_POLICY_IDLE: u32 = 3;
+
+/// Change the scheduling policy/priority of the calling task.
+///
+/// - `policy`: one of `SCHED_POLICY_{FAIR,RR,FIFO,IDLE}`
+/// - `priority`: Nice value (`-20..=19`) for `FAIR`, RT priority (`0..=99`)
+///   for `RR`/`FIFO`, ignored for `IDLE`. Passed as a signed 32-bit value
+///   in the low half of the argument.
+///
+/// Returns `0` on success. Raises the calling task's eligibility
+/// immediately: it is requeued in the class matching the new policy.
+/// Elevating to a real-time policy requires silo-admin capability; lowering
+/// to `FAIR`/`IDLE` is always allowed.
+pub const SYS_SCHED_SET: usize = 345;
+
+/// Read the scheduling policy/priority of the calling task.
+///
+/// Returns a packed value: low 32 bits = policy (`SCHED_POLICY_*`), bits
+/// 32-39 = priority. For `FAIR` the priority is Nice offset by 20
+/// (`0` = -20, `20` = 0, `39` = 19); for `RR`/`FIFO` it is the RT priority
+/// (`0..=99`); `IDLE` reports 0. The sign is never encoded in bit 63.
+pub const SYS_SCHED_GET: usize = 346;
+
+/// Set the soft CPU affinity mask of the calling task.
+///
+/// - `mask`: bit N set = CPU N allowed. `0` removes the restriction.
+///
+/// Bits at or above the platform CPU count are rejected with `-EINVAL`.
+/// Returns `0` on success.
+pub const SYS_SCHED_SETAFFINITY: usize = 347;
+
+/// Get the soft CPU affinity mask of the calling task.
+///
+/// Returns the mask (`0` means "no restriction"). The value is exactly what
+/// was passed to `SYS_SCHED_SETAFFINITY`.
+pub const SYS_SCHED_GETAFFINITY: usize = 348;
+
+/// Read scheduling statistics for the calling task.
+///
+/// - `out_ptr`: pointer to a [`crate::data::SchedInfo`] structure.
+///
+/// Returns `0` on success, `-EFAULT` if `out_ptr` is not writable.
+/// The structure exposes the fields used to diagnose priority inversion and
+/// real-time budget overruns without kernel instrumentation.
+pub const SYS_SCHED_INFO: usize = 349;
 
 /// Architecture-specific process control.
 ///
@@ -1464,6 +1597,18 @@ pub const SYS_READLINKAT: usize = 467;
 /// that `SYS_ACCESS` can have when paths are resolved relative to CWD.
 pub const SYS_FACCESSAT: usize = 468;
 
+/// Set file access/modification timestamps by path (`utimensat`-like).
+///
+/// - `path_ptr`: pointer to the file path
+/// - `path_len`: length of the path
+/// - `times_ptr`: pointer to `[TimeSpec; 2]` (`atime`, `mtime`), or `0` to set
+///   both to the current time. A `tv_nsec` of `UTIME_NOW` / `UTIME_OMIT`
+///   (see `ipc_payload`) selects "now" / "leave unchanged" for that entry.
+/// - `flags`: currently unused, pass 0
+///
+/// The change time (`ctime`) is always set to the current time.
+pub const SYS_UTIMENSAT: usize = 469;
+
 // ── Block 500-599: Time / Alarms ────────────────────────────────────────────
 
 /// Get the current time of a clock.
@@ -1512,6 +1657,78 @@ pub const SYS_DEBUG_LOG: usize = 600;
 ///
 /// Returns the number of bytes written. Uses RDRAND/RDSEED when available.
 pub const SYS_GETRANDOM: usize = 601;
+
+// ── Block 602-609: kernel tracing ──────────────────────────────────────────
+//
+// The kernel already records per-CPU events for memory management. These
+// syscalls expose the IPC/scheduling/IRQ/syscall categories to an
+// administrative tracing daemon. All calls require silo-admin capability:
+// trace records contain kernel RIPs, task ids and wake deadlines.
+
+/// Configure or query the kernel trace subsystem.
+///
+/// - `cmd`: `TRACE_CTL_*`
+/// - `arg`: command-specific (mask, or pointer to [`crate::data::TraceStats`])
+///
+/// Returns the previous mask for `SET_MASK`, the current mask for `GET_MASK`,
+/// and `0` otherwise.
+pub const SYS_TRACE_CTL: usize = 602;
+
+/// Copy trace events to userspace.
+///
+/// - `out_ptr`: pointer to an array of [`crate::data::TraceRecord`]
+/// - `max_records`: capacity of the array (clamped by the kernel)
+/// - `flags`: reserved, must be 0
+///
+/// Returns the number of records written. Events are ordered by global
+/// sequence number; the oldest per-CPU events may have been overwritten by
+/// the ring buffer.
+pub const SYS_TRACE_READ: usize = 603;
+
+/// `SYS_TRACE_CTL` command: set the trace mask to `arg`, return the old mask.
+pub const TRACE_CTL_SET_MASK: u32 = 0;
+/// `SYS_TRACE_CTL` command: read the current trace mask.
+pub const TRACE_CTL_GET_MASK: u32 = 1;
+/// `SYS_TRACE_CTL` command: clear all per-CPU trace rings.
+pub const TRACE_CTL_CLEAR: u32 = 2;
+/// `SYS_TRACE_CTL` command: write [`crate::data::TraceStats`] to `arg`.
+pub const TRACE_CTL_STATS: u32 = 3;
+
+/// Trace category: IPC send.
+pub const TRACE_CAT_IPC_SEND: u64 = 1 << 8;
+/// Trace category: IPC receive.
+pub const TRACE_CAT_IPC_RECV: u64 = 1 << 9;
+/// Trace category: synchronous IPC call.
+pub const TRACE_CAT_IPC_CALL: u64 = 1 << 10;
+/// Trace category: IPC reply.
+pub const TRACE_CAT_IPC_REPLY: u64 = 1 << 11;
+/// Trace category: any IPC event.
+pub const TRACE_CAT_IPC_ALL: u64 =
+    TRACE_CAT_IPC_SEND | TRACE_CAT_IPC_RECV | TRACE_CAT_IPC_CALL | TRACE_CAT_IPC_REPLY;
+
+/// Trace category: a task blocks.
+pub const TRACE_CAT_SCHED_BLOCK: u64 = 1 << 16;
+/// Trace category: a task is woken.
+pub const TRACE_CAT_SCHED_WAKE: u64 = 1 << 17;
+/// Trace category: a context switch.
+pub const TRACE_CAT_SCHED_SWITCH: u64 = 1 << 18;
+/// Trace category: any scheduling event.
+pub const TRACE_CAT_SCHED_ALL: u64 =
+    TRACE_CAT_SCHED_BLOCK | TRACE_CAT_SCHED_WAKE | TRACE_CAT_SCHED_SWITCH;
+
+/// Trace category: syscall entry (payload: syscall number).
+pub const TRACE_CAT_SYSCALL_ENTER: u64 = 1 << 24;
+/// Trace category: syscall exit (payload: raw return value).
+pub const TRACE_CAT_SYSCALL_EXIT: u64 = 1 << 25;
+/// Trace category: any syscall event.
+pub const TRACE_CAT_SYSCALL_ALL: u64 = TRACE_CAT_SYSCALL_ENTER | TRACE_CAT_SYSCALL_EXIT;
+
+/// Trace category: interrupt entry.
+pub const TRACE_CAT_IRQ_ENTER: u64 = 1 << 32;
+/// Trace category: interrupt exit.
+pub const TRACE_CAT_IRQ_EXIT: u64 = 1 << 33;
+/// Trace category: any IRQ event.
+pub const TRACE_CAT_IRQ_ALL: u64 = TRACE_CAT_IRQ_ENTER | TRACE_CAT_IRQ_EXIT;
 
 /// Set the robust futex list head for the current thread.
 ///
@@ -1737,15 +1954,16 @@ pub const SYS_SILO_GRANT: usize = 903;
 /// returns `-EINVAL`.
 pub const SYS_SILO_GRANT_RESET: usize = 904;
 
-// ── Block 560-569: s9vm virtualization (P0 surface) ────────────────────────
+// ── Block 560-593: s9vm virtualization ───────────────────────────────────────
 //
-// The block 537-599 is free; 520-536 is used by the IOMMU. The P0 surface is
-// deliberately small: 10 calls, with 570-579 reserved for the next steps so
-// that no renumbering is needed.
+// The surface grew append-only from the original P0 block. Numbers 570-579
+// carry vCPU/lifecycle control, 580-583 console and boot data, 584-589
+// introspection, and 590-593 the guest boot hand-off. No number is reused.
 
 /// Create a virtual world. Arguments: name pointer, name length, silo id.
-/// Returns an opaque VMM capability handle; the raw world id never leaves the
-/// kernel.
+/// Returns an opaque VMM capability handle. Snapshot structures may expose a
+/// diagnostic `vmm_id`, but that identifier is not a capability handle and is
+/// never accepted in place of one.
 pub const SYS_VMM_CREATE: usize = 560;
 
 /// Destroy a virtual world and all its vCPUs. Argument: VMM capability handle
@@ -1867,13 +2085,12 @@ pub const SYS_VMM_CONSOLE_OUTPUT: usize = 582;
 /// guest-physical page address). Returns 0.
 pub const SYS_VMM_BOOT_INFO: usize = 583;
 
-// ── Block 584-585: s9vm world enumeration and statistics ──────────────────
+// ── Block 584-593: s9vm enumeration, loading, and boot hand-off ─────────────
 //
 // Append-only extension of the s9vm surface. The numbering continues after
-// BOOT_INFO (583); 586-587 carry image loading and ACPI, 588-589 the per-vCPU
-// introspection pair, and 590-599 remain free for future calls. See
-// `strat9_abi::vmm::VmmWorldEntry`, `VmmWorldStats` and `VmmVcpuInfo` for the
-// structures.
+// BOOT_INFO (583): 584-585 enumerate/stat worlds, 586-587 load image/ACPI,
+// 588-589 introspect vCPUs, and 590-593 publish boot parameters, modules,
+// command line, and disk image.
 
 /// Enumerate worlds into a caller-provided buffer of
 /// [`strat9_abi::vmm::VmmWorldEntry`].
@@ -1905,10 +2122,12 @@ pub const SYS_VMM_STATS: usize = 585;
 /// `arg5` = pointer to a [`strat9_abi::vmm::VmmImageInfo`] filled with the
 /// relocated entry point and the loaded span.
 ///
-/// The image is parsed and fully validated before any guest page is mapped, so
-/// a malformed image leaves the world untouched. Nothing is executed: the
-/// policy sets the vCPU registers from the returned entry point and then calls
-/// `RUN`. Returns 0.
+/// The output pointer is validated before loading. Loading requires a world
+/// with no vCPUs. A malformed image is rejected before any guest page is mapped.
+/// If the engine reports an error after mapping has begun, the kernel destroys
+/// the world rather than leaving residual mappings. Nothing is executed: the
+/// policy sets the vCPU registers
+/// from the returned entry point and then calls `RUN`. Returns 0.
 pub const SYS_VMM_LOAD_IMAGE: usize = 586;
 
 /// Write the firmware description tables (ACPI) of a world into guest memory.
@@ -1954,7 +2173,7 @@ pub const SYS_VMM_VCPU_LIST: usize = 588;
 /// introspection pair `SYS_VMM_VCPU_LIST` / `SYS_VMM_VCPU_REGS`.
 pub const SYS_VMM_VCPU_REGS: usize = 589;
 
-// ── Block 590: s9vm guest boot hand-off ────────────────────────────────────
+// ── Block 590-593: s9vm guest boot hand-off ─────────────────────────────────
 
 /// Write the guest boot-parameter block (`s9vm/bootparams.rs`).
 ///
@@ -1973,12 +2192,14 @@ pub const SYS_VMM_BOOT_PARAMS: usize = 590;
 /// `arg1` = VMM capability handle (write capability required),
 /// `arg2` = guest-physical base address (4 KiB aligned),
 /// `arg3` = user pointer to the bytes,
-/// `arg4` = length in bytes (non-zero, at most 64 MiB).
+/// `arg4` = length in bytes (non-zero, at most 16 MiB).
 ///
 /// The range is mapped read/write and copied verbatim (the bytes are not
 /// parsed as ELF; use `SYS_VMM_LOAD_IMAGE` for the kernel image). At most four
-/// modules/ranges may be recorded per world. The range is published to the
-/// guest by `SYS_VMM_BOOT_PARAMS`. Returns 0.
+/// modules/ranges may be recorded per world. Loading requires a world with no
+/// vCPUs. The range is published to the guest by `SYS_VMM_BOOT_PARAMS`. If
+/// mapping/copying fails after work begins, the world is destroyed so no
+/// residual mapping survives. Returns 0.
 pub const SYS_VMM_LOAD_MODULE: usize = 591;
 
 /// Store the guest kernel command line.
@@ -2012,3 +2233,16 @@ pub const SYS_VMM_SET_CMDLINE: usize = 592;
 /// is preserved). Use the raw `/dev/vmm/<id>/disk` view to inspect or patch
 /// the image afterwards. Returns 0.
 pub const SYS_VMM_LOAD_DISK: usize = 593;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vmm_boot_handoff_numbers_are_stable() {
+        assert_eq!(SYS_VMM_BOOT_PARAMS, 590);
+        assert_eq!(SYS_VMM_LOAD_MODULE, 591);
+        assert_eq!(SYS_VMM_SET_CMDLINE, 592);
+        assert_eq!(SYS_VMM_LOAD_DISK, 593);
+    }
+}

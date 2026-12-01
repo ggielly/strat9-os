@@ -290,7 +290,7 @@ impl Tables<'_> {
         let entry = self.words[table + slot];
         if entry == 0 {
             let child = self.allocate()?;
-            self.words[table + slot] = self.base + child as u64 * 8 | PRESENT | WRITABLE;
+            self.words[table + slot] = (self.base + child as u64 * 8) | PRESENT | WRITABLE;
             Ok(child)
         } else if entry & HUGE != 0 {
             Err("page-table collision with huge leaf")

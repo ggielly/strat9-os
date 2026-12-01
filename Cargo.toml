@@ -12,7 +12,9 @@ members = [
     "workspace/elf-core",
     "workspace/ipc-core",
     "workspace/kernel",
-    "workspace/kernel/libs/fbsurface",
+    "workspace/libs/ansi-sgr",
+    "workspace/libs/fbsurface",
+    "workspace/libs/slab-core",
     "workspace/bootloader",
     "workspace/drivers/bus",
     "workspace/drivers/nic/net-core",
@@ -33,6 +35,7 @@ members = [
     "workspace/components/strate-net",
     "workspace/components/strate-bus",
     "workspace/components/strate-wasm",
+    "workspace/components/strate-llm",
     "workspace/components/strate-webrtc",
     "workspace/components/strate-fs-ramfs",
     "workspace/components/init-config",
@@ -40,7 +43,6 @@ members = [
     "workspace/components/strate-console-admin",
     "workspace/components/keymap",
     "workspace/components/strate-input",
-    "workspace/components/strate-graphical",
     "workspace/components/netutils/dhcp-client",
     "workspace/components/netutils/ping",
     "workspace/components/netutils/telnetd",
@@ -49,10 +51,20 @@ members = [
     "workspace/components/strate-web-admin",
     "workspace/components/musl-compat",
     "workspace/components/strate-console",
+    "workspace/components/terminal-core",
+    "workspace/components/lucarne",
     "workspace/components/s9vm-console",
     "workspace/components/s9vm-vmm",
     "workspace/components/strate-iommu",
     "workspace/components/bt/strate-bt",
+    "workspace/components/vasistas-protocol",
+    "workspace/components/input-protocol",
+    "workspace/components/input-client",
+    "workspace/components/vasistas-core",
+    "workspace/components/lucarne-theme",
+    "workspace/components/vasistas-backend",
+    "workspace/components/vasistas-client",
+    "workspace/components/vasistas",
 ]
 exclude = [
     "workspace/components/strate-fs-xfs", # Missing fs-abstraction dependency : TODO
@@ -63,12 +75,15 @@ resolver = "2"
 [workspace.dependencies]
 strat9-abi = { path = "workspace/abi" }
 strat9-elf-core = { path = "workspace/elf-core" }
-fbsurface = { path = "workspace/kernel/libs/fbsurface" }
+fbsurface = { path = "workspace/libs/fbsurface" }
+ansi-sgr = { path = "workspace/libs/ansi-sgr" }
+strat9-slab-core = { path = "workspace/libs/slab-core" }
 spin = "0.10.0"
 bitflags = "2.11.1"
 log = "0.4"
 zerocopy = { version = "0.8.40", features = ["derive"] }
 endian-num = { version = "0.2", default-features = false }
+vasistas-protocol = { path = "workspace/components/vasistas-protocol" }
 
 [workspace.lints.rust]
 dangling_pointers_from_temporaries = "deny"
@@ -101,6 +116,12 @@ panic = "abort" # No unwinding in kernel
 strip = false
 debug = 0
 incremental = true # Faster recompilation
+
+[profile.release.package.strat9-bootloader]
+# panic = "abort" is inherited from [profile.release]. Cargo does not allow
+# panic or lto in package profiles; use CARGO_PROFILE_RELEASE_LTO=true for LTO.
+opt-level = "s"
+strip = true
 
 [profile.dev]
 opt-level = 0      # No optimization for faster compilation

@@ -29,6 +29,7 @@ use super::{
 };
 use crate::framebuffer::{CanvasBuffer, DirtyRectSet, MAX_DIRTY_RECTS};
 use alloc::vec::Vec;
+use ansi_sgr::SgrState;
 use core::{
     fmt,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -55,7 +56,6 @@ pub(crate) struct ClipRect {
 }
 
 // Mouse cursor (X arrow, 12×16) ==================================================================================================================================
-use crate::framebuffer::PRESENT_MIN_TICKS;
 
 // Selection clipboard ==========================================================================================================================================================================
 const CLIPBOARD_CAP: usize = 8192;
@@ -76,6 +76,12 @@ pub struct VgaWriter {
 
     pub(crate) fg: u32,
     pub(crate) bg: u32,
+    /// Foreground override set by an ANSI SGR sequence, `None` when unset.
+    sgr_fg: Option<u32>,
+    /// Background override set by an ANSI SGR sequence, `None` when unset.
+    sgr_bg: Option<u32>,
+    /// Resolved SGR state behind the packed overrides above.
+    sgr: SgrState,
 
     pub(crate) font: &'static [u8],
     pub(crate) font_info: FontInfo,
@@ -121,6 +127,12 @@ pub struct VgaWriter {
 
 unsafe impl Send for VgaWriter {}
 
+// ANSI SGR foreground/background support ==========================================================================================================================
+//
+// Userspace loggers emit `ESC [ ... m`. The colour subset is parsed by the
+// shared `ansi_sgr` crate; this writer only keeps the resolved overrides
+// packed for the framebuffer format.
+
 /// Short helpers to access the optional canvas without repeating unwrap.
 impl VgaWriter {
     #[inline]
@@ -140,6 +152,7 @@ impl VgaWriter {
 
 impl VgaWriter {
     /// Maximum capacity of the scrollback ring buffer.
+    #[allow(dead_code)] // Retained scrollback capacity helper.
     pub(crate) fn sb_capacity(&self) -> usize {
         self.sb.capacity(self.rows)
     }
@@ -148,6 +161,7 @@ impl VgaWriter {
         self.sb.row_at(logical_idx)
     }
 
+    #[allow(dead_code)] // Retained scrollback row insertion helper.
     pub(crate) fn sb_push_row(&mut self, row: Vec<SbCell>) {
         let rows = self.rows;
         self.sb.push_row(row, rows);
@@ -307,6 +321,9 @@ impl VgaWriter {
             row: 0,
             fg: 0,
             bg: 0,
+            sgr_fg: None,
+            sgr_bg: None,
+            sgr: SgrState::new(),
             font: &[],
             font_info: FontInfo {
                 glyph_count: 0,
@@ -512,6 +529,11 @@ impl VgaWriter {
     pub fn set_rgb_color(&mut self, fg: RgbColor, bg: RgbColor) {
         self.fg = self.pack_color(fg);
         self.bg = self.pack_color(bg);
+        // An explicit colour request supersedes any lingering SGR override so
+        // the panic path, boot progress and status line keep their own palette.
+        self.sgr.reset();
+        self.sgr_fg = None;
+        self.sgr_bg = None;
     }
 
     /// Performs the text colors operation.
@@ -2535,6 +2557,7 @@ impl VgaWriter {
         self.end_viewport_render(prev_draw_to_back, prev_track_dirty);
     }
 
+    #[allow(dead_code)] // Retained viewport decoration refresh helper.
     pub(crate) fn refresh_viewport_decorations(&mut self) {
         let (prev_draw_to_back, prev_track_dirty) = self.begin_viewport_render();
         self.finalize_live_view_state();
@@ -2773,6 +2796,7 @@ impl VgaWriter {
     }
 
     /// Performs the draw glyph operation.
+    #[allow(dead_code)] // Retained cell-based glyph drawing helper.
     pub(crate) fn draw_glyph(&mut self, cx: usize, cy: usize, ch: char) {
         let glyph_index = self.glyph_index_for_char(ch);
         self.draw_glyph_index_at_pixel(
@@ -2785,6 +2809,7 @@ impl VgaWriter {
     }
 
     /// Performs the clear row operation.
+    #[allow(dead_code)] // Retained row-clearing helper.
     pub(crate) fn clear_row(&mut self, row: usize) {
         if !self.enabled {
             return;
@@ -2882,9 +2907,34 @@ impl VgaWriter {
                 match chars.next() {
                     // CSI: ESC [ ... final byte in @..~
                     Some('[') => {
+                        let mut params = [0u8; 16];
+                        let mut plen = 0usize;
+                        let mut valid = true;
+                        let mut final_byte = None;
                         for c in chars.by_ref() {
                             if c >= '@' && c <= '~' {
+                                final_byte = Some(c);
                                 break;
+                            }
+                            if c == ';' || c.is_ascii_digit() {
+                                if plen < params.len() {
+                                    params[plen] = c as u8;
+                                    plen += 1;
+                                } else {
+                                    valid = false;
+                                }
+                            } else {
+                                // Intermediates/private markers are not SGR.
+                                valid = false;
+                            }
+                        }
+                        if valid && final_byte == Some('m') {
+                            if self.sgr.apply(&params[..plen]) {
+                                let (fg, bg) = (self.sgr.fg(), self.sgr.bg());
+                                self.sgr_fg =
+                                    fg.map(|c| self.pack_color(RgbColor::new(c.r, c.g, c.b)));
+                                self.sgr_bg =
+                                    bg.map(|c| self.pack_color(RgbColor::new(c.r, c.g, c.b)));
                             }
                         }
                     }
@@ -2927,8 +2977,8 @@ impl VgaWriter {
         let idx = ((self.console_row_head + self.row) % self.rows) * self.cols + self.col;
         self.console_cells[idx] = SbCell {
             ch,
-            fg: self.fg,
-            bg: self.bg,
+            fg: self.sgr_fg.unwrap_or(self.fg),
+            bg: self.sgr_bg.unwrap_or(self.bg),
         };
         self.console_dirty_cells[idx] = true;
         self.console_pending = true;
@@ -2996,6 +3046,7 @@ impl VgaWriter {
 
     /// Keep the scrollback buffer within MAX_SCROLLBACK + rows.
     #[inline]
+    #[allow(dead_code)] // Retained scrollback trimming helper.
     pub(crate) fn sb_trim(&mut self) {
         let rows = self.rows;
         self.sb.trim(rows);

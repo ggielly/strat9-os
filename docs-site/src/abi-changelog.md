@@ -22,6 +22,30 @@ boot when it does not match exactly.
 | 4 | BSS virtual range fields |
 | 5 | `MemoryKind::Bad` (4) and `MemoryKind::AcpiNvs` (5); layout unchanged (132 bytes) |
 
+## 0.5 - scheduling syscalls and IPC timeouts
+
+Backward-compatible additions (`ABI_VERSION_MINOR = 5`).
+
+- **Added:** syscalls `SYS_SCHED_SET(345)`, `SYS_SCHED_GET(346)`,
+  `SYS_SCHED_SETAFFINITY(347)`, `SYS_SCHED_GETAFFINITY(348)`,
+  `SYS_SCHED_INFO(349)`; `data::SchedInfo` (96 bytes) and
+  `SCHED_INFO_FLAG_RT_DEGRADED`; policy constants `SCHED_POLICY_*`.
+- **Added (timed variants):** `SYS_IPC_SEND_TIMEOUT(213)`,
+  `SYS_IPC_RECV_TIMEOUT(214)`, `SYS_IPC_CALL_TIMEOUT(215)`,
+  `SYS_CHAN_SEND_TIMEOUT(225)`, `SYS_CHAN_RECV_TIMEOUT(226)`,
+  `SYS_SEM_WAIT_TIMEOUT(235)`, all taking a relative `timeout_ns`
+  (`0` = wait forever).
+- **Added (tracing):** `SYS_TRACE_CTL(602)`, `SYS_TRACE_READ(603)`,
+  `data::TraceRecord` (96 bytes), `data::TraceStats` (16 bytes), and the
+  `TRACE_CTL_*` / `TRACE_CAT_*` constants. Both calls require silo-admin.
+- **Unchanged:** `SYS_IPC_SEND/RECV/CALL`, `SYS_CHAN_SEND/RECV` and
+  `SYS_SEM_WAIT` keep their existing signatures and blocking semantics.
+  The timed variants were given new numbers on purpose: a pre-0.5 binary
+  calling the old syscalls never has to be reinterpreted as passing a
+  timeout (an unused argument register is undefined, not zero).
+- **Changed (error):** a `SYS_IPC_REPLY` whose reply slot was cancelled
+  (timeout, dead client) now returns `EPIPE` instead of `EBADF`.
+
 ## Planned: ABI 1.0 : IPC v2
 
 Incompatible change, hence a **major** bump (`ABI_VERSION_MAJOR = 1`).
@@ -45,40 +69,8 @@ syscalls 270–283 are implemented but unreleased (§16 of the specification).
 ## Current version
 
 - `ABI_VERSION_MAJOR = 0`
-- `ABI_VERSION_MINOR = 4`
-- Packed: `0.4`
-
-### 0.4 : 2026-11-15
-
-Additive, wire-compatible change:
-
-- **Added:** `SYS_SILO_GRANT_RESET` (904) clears the grant set of a silo,
-  letting a stopped (`Created`, `Ready`, `Stopped`, `Crashed`) silo replace its
-  PATH/IRQ/PCI/DMA grants before restart. Admin-only; a running or paused silo
-  is rejected with `EINVAL`. No existing struct layout or syscall number
-  changed.
-
-### 0.3 : 2026-11-15
-
-Additive, wire-compatible change:
-
-- **Added:** `SYS_SILO_GRANT` (903) applies an array of `SiloGrantDesc`
-  (32 bytes, align 8) to a silo, granting per-subsystem PATH/IRQ/PCI/DMA
-  access. Enforcement is deny-by-default once a silo declares a grant of a
-  kind; silos with no grant of that kind keep the previous behavior.
-- **Added:** `SiloGrantDesc` and its `SILO_GRANT_*` / `SILO_GRANT_ACCESS_*`
-  constants. No existing struct layout or syscall number changed.
-
-### 0.2 : 2026-11-14
-
-Additive, wire-compatible change:
-
-- **Added:** `SYS_GETCMDLINE` (901) copies the boot command line to a user
-  buffer and returns its full length; `SYS_REBOOT` (902) reboots (`how = 0`) or
-  powers off (`how = 1`) the machine, requiring the silo admin capability.
-- **Changed:** `SYS_SILO_CREATE` now honours the existing `caps_ptr`/`caps_len`
-  grant list in `SiloConfig`, matching `SYS_SILO_CONFIG`. No struct layout
-  change.
+- `ABI_VERSION_MINOR = 5`
+- Packed: `0.5`
 
 See:
 
@@ -88,36 +80,36 @@ See:
 
 ## Recent ABI updates (auto-generated)
 
-- 2026-10-31 [`a08f12a`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/a08f12ae3e800e623bbe208051a771a0f672e657) tools: improve GPL header script for Rust files and update website links kernel: enhance idle task handling with explicit yield to prevent deadlocks syscall: refine network receive logic to handle multiple queues effectively
-- 2026-10-31 [`f2b7eb0`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/f2b7eb032c624c5bcfe699d0729bc27d05939e72) Refactor TUI and syscall handling
-- 2026-10-30 [`627a5b7`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/627a5b757a4aa70e3c0c723d810347c3fd26e148) abi/net: allow documented unsafe ring primitives under the workspace lint
-- 2026-10-30 [`f41d977`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/f41d977c5d3e8374400f94435f181d6a2dc8117d) Fix build after Code-refactor integration
-- 2026-10-29 [`a7baa3a`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/a7baa3ae3ae1a615b87a26350c5d8b7985611315) Refactor silo memory management and enhance syscall functionality
-- 2026-10-29 [`97cb28a`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/97cb28adf1aa53af61b1133db3181e1d2c9f9a9c) Implement framebuffer write-combining support and FPU state preservation
-- 2026-10-28 [`62e40ef`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/62e40efb60b484b5e5bafb04f0d531a7ec68b6bc) feat(iommu): finish P1/P2 with QI, IR/MSI, IVMD, bounce buffers and strate-iommu boot wiring
-- 2026-10-28 [`5ccb269`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/5ccb26910068ceb1ab43ec656ec463a7976b7c70) feat(iommu): P1 policy/robustness and P2 shadow tables, superpages and batch DMA
-- 2026-10-28 [`db8ae4d`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/db8ae4db6bd95a93910e6de14d3ecb517ee2c870) feat(iommu): P0 domain/IOVA management, DMAR parser and DMA isolation ABI
-- 2026-10-28 [`2f07be9`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/2f07be9bd8cb0f93b67600492aa446ced8311763) test(abi): align ipc_payload_wire with the real 24-byte OpenReply
-- 2026-10-28 [`861ee54`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/861ee546838667511ad42236df8b1ca8522f9069) fix: unblock kernel build after 1 KiB IPC and net queue changes
-- 2026-10-28 [`9ef21eb`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/9ef21ebf385bd205cbee8de8f713c59d181527a9) Fix compilation
-- 2026-10-28 [`e109204`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/e10920414ea12581538af9c161e8ad7723327b44) net: bulk VFS rings, multi-queue RSS, PCI hotplug polling and RX checksum offload
-- 2026-10-28 [`9d15fed`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/9d15fed44964c5c5a441dedf59fd1f76fa79eeee) net(P2-P4): offload negotiation, hotplug, IOMMU bookkeeping, vSwitch/QoS, bulk IPC
-- 2026-10-28 [`c4d4a13`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/c4d4a13ea4d9ba4c9d2a25d6a803fe589f492c32) net(P1): zero-copy shared queue between kernel and strate-net
-- 2026-10-28 [`215eab6`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/215eab6cf813b566c5c49cf8b16cc4e6608bf662) net(P0): capability-gated syscalls, bounded IRQ, shared queue foundation
-- 2026-10-27 [`f76ffc3`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/f76ffc3f7522d26eda94447d3a0e5eb5cb3916c0) Merge branch 'feature/console-display-strates' into HEAD
-- 2026-10-27 [`af6560c`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/af6560c462050268cf1230edc5861554f5076ac7) Merge boot ABI branch and repair duplicated additions
-- 2026-10-27 [`024c393`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/024c39314d4003ae56cab1c43d66aa62ec87e631) Merge remote-tracking branch 'origin/fix/boot-abi-consistency' into integration/merge-all
-- 2026-10-27 [`ea7c302`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/ea7c302996f627819d6e6ace15cc161b5162dad6) Merge remote-tracking branch 'origin/Fix-and-enhance-networking' into integration/merge-all
-- 2026-10-27 [`c1a9fa4`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/c1a9fa442f2f35052c7f145941592a6ede95a7b3) console: MAP_SHARED frame-backed display surface
-- 2026-10-27 [`94ff288`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/94ff2886a51123efdac4bad659c333445b9ec76f) test(abi): repair stale scheme payload wire tests and a lint regression
-- 2026-10-27 [`b071184`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/b071184d8fd93a828f2209a7f6395f31151a8e61) fix(dependencies): clean up unused packages and update features in Cargo.toml
-- 2026-10-27 [`8c18cdb`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/8c18cdbebd023f2c4b7711572dca0030335a557c) fix(abi): bump boot handoff ABI to v5 and document it
-- 2026-09-27 [`f64aff3`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/f64aff3c6072bbb7c6f7ef7e698dadab837df431) Implement console rendering and mouse input handling tasks
-- 2026-09-26 [`f7818ad`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/f7818ad4c8936d2fefdc4cf1cce19932ffc0119d) Merge canonical GitLab main with RISC-V integration
-- 2026-09-26 [`4e45f2d`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/4e45f2d1c3ae872d0631c8342baf2e00312059cd) Fix merge integration for RISC-V backend
-- 2026-09-26 [`bb2df28`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/bb2df28041b624236e15c6fce6bebe9ed12c991d) Merge branch feat/hal-arch-facade into main
-- 2026-09-25 [`18818c4`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/18818c4da69438eac459a92551130a21d9c3da2a) chore(riscv): gate remaining x86-only helpers
-- 2026-09-25 [`fedacdf`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/fedacdf07474f45d9d6b948c4eb0e9d03c73773e) chore(riscv): scope architecture-specific imports
+- 2026-11-29 [`6d09cd32`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/6d09cd3202679d26fb44d73a11ad6d13246bac94) feat: add live demo page with QEMU and noVNC integration
+- 2026-11-29 [`a3ec0b1e`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/a3ec0b1e157c1f1440c03bda81ac49ee910d7c4f) Refactor SMP and scheduler components for improved stability and performance
+- 2026-11-20 [`a41419e3`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/a41419e35650f1755930fb1ed2f5a2b51acfc276) feat: enhance semaphore syscalls and add IPC tracing
+- 2026-11-20 [`be7b9557`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/be7b9557435820b24b81d62d081dda0f3015db5f) Implement timeout functionality for IPC channels, ports, and semaphores
+- 2026-11-19 [`9e38dc1f`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/9e38dc1f0f1429f285f986f631319d22ce593b3b) Implement terminal core with ANSI support, scrollback buffer, and stress test client
+- 2026-11-18 [`3755e9b5`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/3755e9b57e7528609e08c268de88bcb5e146d5cd) Refactor CPU feature detection, improve boot beeps, and enhance namespace management
+- 2026-11-17 [`637fe011`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/637fe011da690b1b7461681c88b23d5dc8aef459) refactor: rename display to vasistas across the codebase
+- 2026-11-17 [`88835c97`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/88835c97d02eaeba2209faae3b4f91fae8c66d1e) Implement utimens syscall for setting file access and modification times
+- 2026-11-17 [`872da724`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/872da724d6234bc4384914c23549528876b80906) feat: add support for STAT, RENAME, LINK, and CHMOD operations in VFS
+- 2026-11-17 [`5048d970`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/5048d970f1d3f7ad8f74bf4af4a7400422137d62) feat: add PS/2 keyboard and mouse input normalization
+- 2026-11-15 [`5f885b88`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/5f885b88b5e7daff829736249c1c7a1f171e84e8) feat(abi): update ABI version to 0.4 and add SYS_SILO_GRANT_RESET syscall for grant management
+- 2026-11-15 [`eeee011c`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/eeee011c60f5825c391e2fcfc6ff96ffb83b0c00) feat: implement SYS_SILO_GRANT syscall for per-subsystem access control
+- 2026-11-14 [`44659ec6`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/44659ec67150e08452132a0351e790ab873d2d3d) feat(abi): update ABI version to 0.2 and add new syscalls for command line handling and reboot functionality
+- 2026-11-14 [`85ead648`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/85ead648468b2d4a5e529e79d85246e2f86503cc) Enhance CPU management and signal handling
+- 2026-11-14 [`027db2d6`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/027db2d6f758ac89e861029508f34a1361acba7d) feat(kernel): improve boot timestamp recalibration and streamline memory management
+- 2026-11-14 [`a646825b`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/a646825b400197a7fc992d94afc7cfb6fdc472c0) feat(async): implement SYS_ASYNC_CANCEL for cancelling parked operations and update related error handling
+- 2026-11-14 [`dc39621c`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/dc39621c30447cae985c9066b6d7a9787f265d44) Implement IPC v2 enhancements: add memory object management, async operations, and quota handling
+- 2026-11-14 [`07a23283`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/07a232835865553d4b418d5689bd4b31675f04cd) Implement IPC v2 enhancements and self-tests
+- 2026-11-14 [`1399332b`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/1399332b703a2c5488bfa7751c5eb6e698d8edc7) Implement IPC ABI v2: Core functionality, notifications, namespace management, and syscalls
+- 2026-11-14 [`3f49a10e`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/3f49a10edb2d0c9ec36a43d9352adfb050651c82) Refactor capability table access to use shared references
+- 2026-11-13 [`7f7f298f`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/7f7f298f4f81c5a9ff3e0354df4a1cdcbe22ce8c) cargo fmt
+- 2026-11-13 [`3d4facd9`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/3d4facd92dadd522c187c43c9c3f5c65107227dc) Implement silo destruction functionality
+- 2026-11-11 [`c802e7f0`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/c802e7f0ac75a4e7e4cd4d95b5807933909b0e5f) feat(s9vm): mirror world IOMMU mappings into the host VT-d backend
+- 2026-11-11 [`89bd0707`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/89bd0707468317006f2bc01913bd1d85395d02e4) Refactor SMP and TLB handling, improve signal delivery and framebuffer operations
+- 2026-11-10 [`a197e518`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/a197e518b387083655f67a3286446b3ab26ec660) feat(s9vm): report I/O data and instruction length on policy exits (ABI v7)
+- 2026-11-10 [`4abc19ca`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/4abc19ca4e18abf401979521148b2dcfa36b82c4) feat(s9vm): SYS_VMM_LOAD_DISK provisions a world disk image
+- 2026-11-10 [`e0f60835`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/e0f60835676c506a5088e5a51840f7c289c587c7) feat(s9vm): wire SYS_VMM_MAP_IOMMU to the per-world IOMMU domain
+- 2026-11-10 [`646843d3`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/646843d3393dc14d04862fb3403c521e81a06a85) fix(syscall): align ENOTSUP with the Linux errno table
+- 2026-11-10 [`18b475c1`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/18b475c14efd204008acec9e91714369bb0eb4e6) feat(s9vm): guest modules and command line, bounded vCPU task diagnostics, APIC timer scaling
+- 2026-11-10 [`7b42e92b`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/7b42e92b2c9bd7f18fae410183a99be0d71a6544) feat(components): expose the full s9vm syscall range to userspace
 
 <!-- AUTO-ABI-CHANGELOG:END -->
 

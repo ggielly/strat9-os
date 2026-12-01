@@ -54,3 +54,42 @@ mdbook serve docs-site                                              # live-reloa
 - Because the changelog blocks are regenerated from `git log`, running the script produces a diff even when no source changed. That is expected.
 - Rustdoc is built per package, so a crate that fails to document is simply missing from the `api/` tree. The `abi-matrix.md` and `index.md` pages link to `api/<crate_with_underscores>/index.html`; a link to a crate that failed to build will show up in the link check.
 - `workspace/components/strate-fs-xfs` is excluded from the Cargo workspace and therefore has no API page.
+
+## Live demo
+
+`docs-site/src/demo.md` is a noVNC viewer for a real QEMU guest. Its build reference (`build.json`) is generated and published independently of the rest of the site by:
+
+```bash
+./publish-demo.sh --vnc-wss wss://demo.example.org/websockify \
+  --image-url https://github.com/ggielly/strat9-os/releases/download/demo-0.1.0-819-g157be1b8/strat9-os-uefi.iso
+```
+
+Options: `--image PATH`, `--build` (runs `cargo make iso-uefi-release` first), `--image-url URL` (absolute download URL recorded in `build.json`), `--with-image` (copy the image next to the page; only for hosts with space — the vhost is a 250 MiB tmpfs), `--no-upload` (only regenerate `build/demo/`), `--vnc-wss URL` (or `DEMO_VNC_WSS`), `--vnc-password` (or a non-empty `DEMO_VNC_PASSWORD`; sets `live.password_required`), `-m/--message`, `--commit`/`--push` (off by default).
+
+The script writes `build/demo/build.json` (git reference, image/kernel/bootloader hashes, QEMU config, live endpoint), then rsyncs only `docs-site/book/demo.html` and `build/demo/` to `${VHOST_REMOTE_PATH}/demo.html` and `${VHOST_REMOTE_PATH}/demo/`. It never touches the rest of the published site.
+
+Two server-side pieces keep the stream alive:
+
+1. `tools/scripts/demo-vm.sh` runs the guest with OVMF (`-machine q35`, `-cpu qemu64`, VNC bound to `127.0.0.1`) and reports the `wss://` URL to pass as `--vnc-wss`. `--dry-run` prints the exact QEMU and websockify commands; `--detach` leaves both running (`build/demo/qemu.pid`, `build/demo/websockify.pid`).
+2. A TLS-terminating WebSocket endpoint in front of websockify — use websockify's own `--cert/--key`, or terminate TLS in nginx and proxy to `127.0.0.1:6080`. Browsers on an HTTPS page only accept `wss://`.
+
+`build/demo/` is the single source of demo assets. `tools/scripts/build-docs-site.sh` re-injects `build/demo/*.json` into `build/docs-site/demo/`, so a later `./publish-doc.sh` (which rsyncs the whole site with `--delete`) does not remove them. Guest images are **not** served from the vhost (its `/var/www/ram_strat9` mount is a 250 MiB tmpfs): upload the ISO as a release asset (GitHub mirror or GitLab package registry) and pass its URL with `--image-url`. Run `./publish-demo.sh` again after each new image to refresh the build reference.
+
+### Demo host
+
+The live guest runs on `strat9-demo` (VM 104, reachable through the edge CT:
+`ssh strat9demo` uses `ProxyJump strat9web`). Update the image and restart:
+
+```bash
+gzip -1 -c build/strat9-os-uefi.img | \
+  ssh strat9demo 'gunzip -c > /var/lib/strat9-demo/strat9-os-uefi.img'
+ssh strat9demo 'sudo systemctl restart strat9-demo-qemu'
+```
+
+Constraints learned the hard way:
+
+- the unit runs `-smp 1`; this build hangs after the ring-3 validation with 2 vCPUs;
+- QEMU's `-vnc 127.0.0.1:0` is the display number, not the port (5900 as expected);
+- no VNC password: the port is loopback-only and the only public path is
+  `wss://demo.strat9-os.org/websockify` behind the edge nginx (`http/1.1`);
+- the guest runs with `-snapshot`, so every restart yields a clean system.

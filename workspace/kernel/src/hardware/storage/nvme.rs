@@ -36,14 +36,13 @@ use crate::{
     arch::boot_timestamp,
     hardware::pci_client::{self as pci, Bar, ProbeCriteria},
     memory::{allocate_zeroed_frame, paging, phys_to_virt},
-    sync::waitqueue::WaitQueue,
+    sync::{waitqueue::WaitQueue, SpinLock},
 };
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec::Vec};
 use core::{
     ptr,
     sync::atomic::{AtomicBool, AtomicU8, Ordering},
 };
-use spin::Mutex;
 
 const NVME_PAGE_SIZE: usize = 4096;
 const IO_QUEUE_SIZE: usize = 64;
@@ -62,7 +61,7 @@ const ADMIN_CQE_ERROR: u16 = (0x1 << 14) | (0x1 << 10);
 /// Read the TSC (Time Stamp Counter).
 #[inline]
 fn rdtsc() -> u64 {
-    unsafe { crate::arch::rdtsc() }
+    crate::arch::rdtsc()
 }
 
 /// Return the calibrated TSC frequency in KHz, or a fallback (3 GHz).
@@ -440,8 +439,8 @@ pub struct NvmeCompletionResult {
 
 pub struct NvmeController {
     registers: usize,
-    admin_queue: Mutex<QueuePair>,
-    io_queue: Mutex<IoQueuePair>,
+    admin_queue: SpinLock<QueuePair>,
+    io_queue: SpinLock<IoQueuePair>,
     namespaces: Vec<NvmeNamespace>,
     pub name: String,
     irq_line: u8,
@@ -486,8 +485,8 @@ impl NvmeController {
 
         let mut controller = Self {
             registers,
-            admin_queue: Mutex::new(admin_queue),
-            io_queue: Mutex::new(io_queue),
+            admin_queue: SpinLock::new(admin_queue),
+            io_queue: SpinLock::new(io_queue),
             namespaces: Vec::new(),
             name,
             irq_line: 0,
@@ -1419,7 +1418,7 @@ impl QueuePair {
     }
 }
 
-static NVME_CONTROLLERS: Mutex<Vec<Arc<Mutex<NvmeController>>>> = Mutex::new(Vec::new());
+static NVME_CONTROLLERS: SpinLock<Vec<Arc<SpinLock<NvmeController>>>> = SpinLock::new(Vec::new());
 static NVME_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 pub static NVME_IRQ_LINE: AtomicU8 = AtomicU8::new(0);
@@ -1490,7 +1489,7 @@ pub fn init() {
                 );
                 NVME_CONTROLLERS
                     .lock()
-                    .push(Arc::new(Mutex::new(controller)));
+                    .push(Arc::new(SpinLock::new(controller)));
                 #[cfg(target_arch = "x86_64")]
                 crate::arch::x86_64::idt::register_nvme_irq_vector(vector);
             }
@@ -1507,7 +1506,7 @@ pub fn init() {
     );
 }
 
-pub fn get_first_controller() -> Option<Arc<Mutex<NvmeController>>> {
+pub fn get_first_controller() -> Option<Arc<SpinLock<NvmeController>>> {
     NVME_CONTROLLERS.lock().first().cloned()
 }
 

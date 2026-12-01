@@ -1,24 +1,17 @@
-/*
- * This file is part of strat9-os.
- *
- * strat9-os is free software: you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation, either version 3 of the License, or
- * (at your option) any later version.
- *
- * strat9-os is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
- *
- * Website: https://www.strat9-os.org
- * Repository: https://github.com/strat9-os/strat9-os
- *
- * Copyright (C) 2023-26 Guillaume Gielly
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2023-26 Guillaume Gielly
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 //! Typed `repr(C)` payload structs for fixed-size IPC messages.
 //!
@@ -105,6 +98,34 @@ pub const OPCODE_UNLINK: u32 = 0x07;
 pub const OPCODE_BULK_SETUP: u32 = 0x09;
 /// Wire `msg_type` for a bulk-ring teardown request.
 pub const OPCODE_BULK_TEARDOWN: u32 = 0x0A;
+/// Wire `msg_type` for a stat request (`ino @ 0..8`; reply: [`StatReply`]).
+pub const OPCODE_STAT: u32 = 0x0B;
+/// Wire `msg_type` for a rename request ([`encode_path_pair`] framing).
+pub const OPCODE_RENAME: u32 = 0x0C;
+/// Wire `msg_type` for a change-mode-by-path request ([`CreateRequest`] framing).
+pub const OPCODE_CHMOD: u32 = 0x0D;
+/// Wire `msg_type` for a hard-link request ([`encode_path_pair`] framing,
+/// `old` = existing path, `new` = new link path).
+pub const OPCODE_LINK: u32 = 0x0E;
+/// Wire `msg_type` for a change-mode-by-handle request (`ino @ 0..8`,
+/// `mode @ 8..12`). Note `0x10` is taken by the bootstrap handshake.
+pub const OPCODE_FCHMOD: u32 = 0x11;
+
+/// Wire `msg_type` for a set-timestamps-by-path request ([`encode_utimens`]).
+pub const OPCODE_UTIMENS: u32 = 0x12;
+
+/// `tv_nsec` value meaning "set this timestamp to the current time"
+/// (POSIX `UTIME_NOW`).
+pub const UTIME_NOW: u32 = (1 << 30) - 1;
+/// `tv_nsec` value meaning "leave this timestamp unchanged"
+/// (POSIX `UTIME_OMIT`).
+pub const UTIME_OMIT: u32 = (1 << 30) - 2;
+
+/// Status a server returns for an opcode it does not implement.
+///
+/// The kernel maps this (and legacy `EINVAL` for stat) to "not supported" so
+/// it can fall back (synthesized stat, copy+unlink for `mv`, ...).
+pub const STATUS_ENOSYS: u32 = 38;
 
 /// Encode a bulk-ring setup request.
 ///
@@ -630,3 +651,219 @@ pub struct TcpConnectReply {
 }
 assert_payload_size!(TcpConnectReply);
 static_assertions::assert_eq_size!(TcpConnectReply, [u8; 16]);
+
+// ===========================================================================
+// STAT / RENAME / LINK / CHMOD payloads
+// ===========================================================================
+
+/// Stat request: `ino @ 0..8`.
+pub fn encode_stat_request(ino: u64) -> IpcMessage {
+    let mut msg = IpcMessage::new(OPCODE_STAT);
+    msg.payload[0..8].copy_from_slice(&ino.to_le_bytes());
+    msg
+}
+
+/// Stat reply (what a scheme server returns for [`OPCODE_STAT`]).
+///
+/// Wire layout (72 bytes, little endian):
+/// `status @ 0..4`, `mode @ 4..8`, `nlink @ 8..12`, `uid @ 12..16`,
+/// `gid @ 16..20`, `blksize @ 20..24`, `ino @ 24..32`, `size @ 32..40`,
+/// `blocks @ 40..48`, `atime @ 48..56`, `mtime @ 56..64`, `ctime @ 64..72`
+/// (times are signed seconds since the Unix epoch), then the optional
+/// sub-second parts `atime_nsec @ 72..76`, `mtime_nsec @ 76..80`,
+/// `ctime_nsec @ 80..84`. A server that stops at 72 bytes (or leaves the
+/// tail zeroed) simply has whole-second precision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StatReply {
+    /// Status code: 0 = success.
+    pub status: u32,
+    /// File type + permission bits (`S_IFMT | 0o7777`).
+    pub mode: u32,
+    /// Hard link count.
+    pub nlink: u32,
+    /// Owner user id.
+    pub uid: u32,
+    /// Owner group id.
+    pub gid: u32,
+    /// Preferred I/O block size.
+    pub blksize: u32,
+    /// Inode number.
+    pub ino: u64,
+    /// Size in bytes.
+    pub size: u64,
+    /// Allocated 512-byte blocks.
+    pub blocks: u64,
+    /// Last access time (seconds).
+    pub atime: i64,
+    /// Last modification time (seconds).
+    pub mtime: i64,
+    /// Last status change time (seconds).
+    pub ctime: i64,
+    /// Nanosecond part of `atime` (0..1_000_000_000).
+    pub atime_nsec: u32,
+    /// Nanosecond part of `mtime`.
+    pub mtime_nsec: u32,
+    /// Nanosecond part of `ctime`.
+    pub ctime_nsec: u32,
+}
+
+impl StatReply {
+    /// Minimum size of an encoded reply in bytes (whole-second times).
+    pub const WIRE_SIZE: usize = 72;
+    /// Size including the sub-second tail.
+    pub const WIRE_SIZE_NSEC: usize = 84;
+
+    /// Parse a STAT reply payload. Returns `None` if truncated.
+    pub fn parse(p: &[u8]) -> Option<Self> {
+        if p.len() < Self::WIRE_SIZE {
+            return None;
+        }
+        let u32_at = |o: usize| u32::from_le_bytes([p[o], p[o + 1], p[o + 2], p[o + 3]]);
+        let u64_at = |o: usize| {
+            u64::from_le_bytes([
+                p[o],
+                p[o + 1],
+                p[o + 2],
+                p[o + 3],
+                p[o + 4],
+                p[o + 5],
+                p[o + 6],
+                p[o + 7],
+            ])
+        };
+        Some(Self {
+            status: u32_at(0),
+            mode: u32_at(4),
+            nlink: u32_at(8),
+            uid: u32_at(12),
+            gid: u32_at(16),
+            blksize: u32_at(20),
+            ino: u64_at(24),
+            size: u64_at(32),
+            blocks: u64_at(40),
+            atime: u64_at(48) as i64,
+            mtime: u64_at(56) as i64,
+            ctime: u64_at(64) as i64,
+            // Optional tail: absent => whole-second precision. Clamp so a
+            // buggy server cannot produce an out-of-range TimeSpec.
+            atime_nsec: if p.len() >= Self::WIRE_SIZE_NSEC {
+                u32_at(72).min(999_999_999)
+            } else {
+                0
+            },
+            mtime_nsec: if p.len() >= Self::WIRE_SIZE_NSEC {
+                u32_at(76).min(999_999_999)
+            } else {
+                0
+            },
+            ctime_nsec: if p.len() >= Self::WIRE_SIZE_NSEC {
+                u32_at(80).min(999_999_999)
+            } else {
+                0
+            },
+        })
+    }
+
+    /// Encode this reply into `payload[0..84]` (payload must be >= 84 bytes).
+    pub fn encode_into(&self, p: &mut [u8]) {
+        p[0..4].copy_from_slice(&self.status.to_le_bytes());
+        p[4..8].copy_from_slice(&self.mode.to_le_bytes());
+        p[8..12].copy_from_slice(&self.nlink.to_le_bytes());
+        p[12..16].copy_from_slice(&self.uid.to_le_bytes());
+        p[16..20].copy_from_slice(&self.gid.to_le_bytes());
+        p[20..24].copy_from_slice(&self.blksize.to_le_bytes());
+        p[24..32].copy_from_slice(&self.ino.to_le_bytes());
+        p[32..40].copy_from_slice(&self.size.to_le_bytes());
+        p[40..48].copy_from_slice(&self.blocks.to_le_bytes());
+        p[48..56].copy_from_slice(&self.atime.to_le_bytes());
+        p[56..64].copy_from_slice(&self.mtime.to_le_bytes());
+        p[64..72].copy_from_slice(&self.ctime.to_le_bytes());
+        p[72..76].copy_from_slice(&self.atime_nsec.to_le_bytes());
+        p[76..80].copy_from_slice(&self.mtime_nsec.to_le_bytes());
+        p[80..84].copy_from_slice(&self.ctime_nsec.to_le_bytes());
+    }
+}
+
+/// Parse the handle of a STAT request.
+pub fn parse_stat_request(payload: &[u8]) -> Option<u64> {
+    Some(u64::from_le_bytes(payload.get(0..8)?.try_into().ok()?))
+}
+
+/// Encode a two-path request (RENAME / LINK) into a fresh [`IpcMessage`].
+///
+/// Wire layout: `a_len @ 0..2`, `b_len @ 2..4`, `a @ 4..`, `b @ 4+a_len..`.
+/// Returns `None` if both paths do not fit the inline capacity.
+pub fn encode_path_pair(msg_type: u32, a: &str, b: &str) -> Option<IpcMessage> {
+    if 4 + a.len() + b.len() > IpcMessage::PAYLOAD_CAPACITY {
+        return None;
+    }
+    let mut msg = IpcMessage::new(msg_type);
+    msg.payload[0..2].copy_from_slice(&(a.len() as u16).to_le_bytes());
+    msg.payload[2..4].copy_from_slice(&(b.len() as u16).to_le_bytes());
+    msg.payload[4..4 + a.len()].copy_from_slice(a.as_bytes());
+    msg.payload[4 + a.len()..4 + a.len() + b.len()].copy_from_slice(b.as_bytes());
+    Some(msg)
+}
+
+/// Parse a two-path request: `(a, b)`.
+pub fn parse_path_pair(payload: &[u8]) -> Option<(&str, &str)> {
+    if payload.len() < 4 {
+        return None;
+    }
+    let a_len = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+    let b_len = u16::from_le_bytes([payload[2], payload[3]]) as usize;
+    let a = crate::ipc_codec::get_str(payload, 4, a_len)?;
+    let b = crate::ipc_codec::get_str(payload, 4 + a_len, b_len)?;
+    Some((a, b))
+}
+
+/// Encode a change-mode-by-handle request.
+pub fn encode_fchmod(ino: u64, mode: u32) -> IpcMessage {
+    let mut msg = IpcMessage::new(OPCODE_FCHMOD);
+    msg.payload[0..8].copy_from_slice(&ino.to_le_bytes());
+    msg.payload[8..12].copy_from_slice(&mode.to_le_bytes());
+    msg
+}
+
+/// Parse a change-mode-by-handle request: `(ino, mode)`.
+pub fn parse_fchmod(payload: &[u8]) -> Option<(u64, u32)> {
+    let ino = u64::from_le_bytes(payload.get(0..8)?.try_into().ok()?);
+    let mode = u32::from_le_bytes(payload.get(8..12)?.try_into().ok()?);
+    Some((ino, mode))
+}
+
+/// A `(seconds, nanoseconds)` timestamp; `nanoseconds` may be
+/// [`UTIME_NOW`] or [`UTIME_OMIT`] in a [`OPCODE_UTIMENS`] request.
+pub type WireTime = (i64, u32);
+
+/// Encode a set-timestamps request.
+///
+/// Wire layout: `atime_sec @ 0..8`, `atime_nsec @ 8..12`, `mtime_nsec @ 12..16`,
+/// `mtime_sec @ 16..24`, `path_len @ 24..26`, `path @ 26..`.
+pub fn encode_utimens(path: &str, atime: WireTime, mtime: WireTime) -> Option<IpcMessage> {
+    if 26 + path.len() > IpcMessage::PAYLOAD_CAPACITY {
+        return None;
+    }
+    let mut msg = IpcMessage::new(OPCODE_UTIMENS);
+    msg.payload[0..8].copy_from_slice(&atime.0.to_le_bytes());
+    msg.payload[8..12].copy_from_slice(&atime.1.to_le_bytes());
+    msg.payload[12..16].copy_from_slice(&mtime.1.to_le_bytes());
+    msg.payload[16..24].copy_from_slice(&mtime.0.to_le_bytes());
+    msg.payload[24..26].copy_from_slice(&(path.len() as u16).to_le_bytes());
+    msg.payload[26..26 + path.len()].copy_from_slice(path.as_bytes());
+    Some(msg)
+}
+
+/// Parse a set-timestamps request: `(path, atime, mtime)`.
+pub fn parse_utimens(p: &[u8]) -> Option<(&str, WireTime, WireTime)> {
+    if p.len() < 26 {
+        return None;
+    }
+    let a_sec = i64::from_le_bytes(p[0..8].try_into().ok()?);
+    let a_nsec = u32::from_le_bytes(p[8..12].try_into().ok()?);
+    let m_nsec = u32::from_le_bytes(p[12..16].try_into().ok()?);
+    let m_sec = i64::from_le_bytes(p[16..24].try_into().ok()?);
+    let len = u16::from_le_bytes(p[24..26].try_into().ok()?) as usize;
+    let path = crate::ipc_codec::get_str(p, 26, len)?;
+    Some((path, (a_sec, a_nsec), (m_sec, m_nsec)))
+}

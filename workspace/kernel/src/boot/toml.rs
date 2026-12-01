@@ -272,7 +272,7 @@ name = \"a#b\"  # hash inside string stays
         let toml = b"
 [s]
 path = \"C:\\\\boot\\\\kernel\"
-msg = \"line\\\\nnext\"
+msg = \"line\\nnext\"
 plain = \"no\\\\escapes\"
 ";
         let config = parse_toml(toml).unwrap();

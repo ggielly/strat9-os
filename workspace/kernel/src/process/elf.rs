@@ -80,8 +80,8 @@ macro_rules! elf_trace {
 // ---------------------------------------------------------------------------
 
 use strat9_elf_core::{
-    ElfError, Header, ProgramHeader, ET_DYN, ET_EXEC, PF_R, PF_W, PF_X, PROGRAM_HEADER_SIZE,
-    PT_DYNAMIC, PT_GNU_RELRO, PT_GNU_STACK, PT_INTERP, PT_LOAD, PT_TLS,
+    Header, ProgramHeader, ET_DYN, ET_EXEC, PF_R, PF_W, PF_X, PT_DYNAMIC, PT_GNU_RELRO,
+    PT_GNU_STACK, PT_INTERP, PT_LOAD, PT_TLS,
 };
 
 const DT_NULL: i64 = 0;
@@ -134,11 +134,13 @@ pub const USER_STACK_MAX_PAGES: usize = 2048;
 const USER_RFLAGS: u64 = 0x202;
 
 /// Get the randomized user stack base address.
+#[allow(dead_code)] // Retained KASLR stack helper.
 fn user_stack_base() -> u64 {
     crate::kaslr::stack_base()
 }
 
 /// Get the randomized user stack top address.
+#[allow(dead_code)] // Retained KASLR stack helper.
 fn user_stack_top() -> u64 {
     crate::kaslr::stack_top()
 }
@@ -537,10 +539,8 @@ fn apply_segment_permissions(
     use crate::x86_crate_shim::registers::control::Cr3;
 
     // Defensive: refuse to relax permissions via the loader path once the
-    // address space has been installed on any CPU.  The check is only
-    // meaningful on architectures with a remote-CPU tracking field on
-    // AddressSpace; if such a field is added later, gate the assertion on
-    // its presence.
+    // address space has run on another CPU. AddressSpace keeps a sticky CPU
+    // mask for this diagnostic invariant.
     #[cfg(all(debug_assertions, feature = "elf_loader_assert_remote_active"))]
     {
         if user_as.is_active_on_remote_cpu() {
@@ -551,6 +551,7 @@ fn apply_segment_permissions(
     }
 
     let pte_flags = flags.to_page_flags();
+    let _user_copy_lock = crate::memory::userslice::user_copy_lock().lock();
     // SAFETY: loader owns this AddressSpace during image construction.
     let mut mapper = unsafe { user_as.mapper() };
     for i in 0..page_count {
@@ -605,6 +606,7 @@ fn read_user_mapped_bytes(
     let mut copied = 0usize;
     let mut cached_page_vaddr: u64 = u64::MAX;
     let mut cached_hhdm: usize = 0;
+    let mut cached_paddr: u64 = 0;
     // SMAP: temporarily disable supervisor-mode access prevention while
     // reading from user-space pages through the HHDM.
     crate::arch::stac();
@@ -622,14 +624,23 @@ fn read_user_mapped_bytes(
                 crate::arch::clac();
                 return Err("Translated physical address is null");
             }
-            let hhdm_ptr = crate::memory::phys_to_virt(paddr) as *const u8;
+            // `translate()` returns the full physical address, page offset
+            // included: keep only the page base here, `page_off` is added
+            // again below for the exact byte.
+            let hhdm_ptr = crate::memory::phys_to_virt(paddr & !0xFFF) as *const u8;
             if hhdm_ptr.is_null() {
                 crate::arch::clac();
                 return Err("HHDM-mapped source is null");
             }
             cached_page_vaddr = page_vaddr;
+            cached_paddr = paddr;
             cached_hhdm = hhdm_ptr as usize;
         }
+        assert_eq!(
+            cached_hhdm as u64 + page_off as u64,
+            crate::memory::phys_to_virt(cached_paddr),
+            "user-mapped read must target the translated byte"
+        );
 
         let src = cached_hhdm as *const u8;
         // SAFETY: src points to mapped physical memory via HHDM.
@@ -666,6 +677,7 @@ fn write_user_mapped_bytes(
     let mut written = 0usize;
     let mut cached_page_vaddr: u64 = u64::MAX;
     let mut cached_hhdm: usize = 0;
+    let mut cached_paddr: u64 = 0;
     // SMAP: temporarily disable supervisor-mode access prevention while
     // writing to user-space pages through the HHDM.
     crate::arch::stac();
@@ -683,14 +695,23 @@ fn write_user_mapped_bytes(
                 crate::arch::clac();
                 return Err("Translated physical address is null");
             }
-            let hhdm_ptr = crate::memory::phys_to_virt(paddr) as *mut u8;
+            // `translate()` returns the full physical address, page offset
+            // included: keep only the page base here, `page_off` is added
+            // again below for the exact byte.
+            let hhdm_ptr = crate::memory::phys_to_virt(paddr & !0xFFF) as *mut u8;
             if hhdm_ptr.is_null() {
                 crate::arch::clac();
                 return Err("HHDM-mapped destination is null");
             }
             cached_page_vaddr = page_vaddr;
+            cached_paddr = paddr;
             cached_hhdm = hhdm_ptr as usize;
         }
+        assert_eq!(
+            cached_hhdm as u64 + page_off as u64,
+            crate::memory::phys_to_virt(cached_paddr),
+            "user-mapped write must target the translated byte"
+        );
 
         let dst = cached_hhdm as *mut u8;
         // SAFETY: destination points to mapped user frame through HHDM.
@@ -753,14 +774,9 @@ fn call_ifunc_resolver(user_as: &AddressSpace, resolver_vaddr: u64) -> Result<u6
     let hhdm_ptr = crate::memory::phys_to_virt(phys.as_u64());
 
     // Runtime safety check: a resolver must live in an executable,
-    // non-writable PT_LOAD.  We re-derive the page flags from the VMA
-    // rather than walking the ELF again so this stays O(1).
-    //
-    // The check is gated on a feature flag because AddressSpace does not
-    // yet expose a public `vma_containing` API.  Until it does, the
-    // check is opt-in via the kernel feature `ifunc_resolver_vma_check`
-    // so production builds do not silently rely on an unexported
-    // helper.
+    // non-writable PT_LOAD. We query the tracked VMA rather than walking the
+    // ELF again so this stays O(1). The check remains opt-in for production
+    // builds via the kernel feature `ifunc_resolver_vma_check`.
     #[cfg(all(debug_assertions, feature = "ifunc_resolver_vma_check"))]
     {
         let page_vaddr = resolver_vaddr & !0xFFF;
@@ -989,6 +1005,8 @@ fn apply_dynamic_relocations(
         return Err("Only DT_PLTREL=DT_RELA is supported");
     }
 
+    // Keep the validated DT_STRTAB address available for future symbol lookup.
+    let _ = strtab_addr;
     elf_trace!(
         "[elf] dynamic: symtab={:?} strtab={:?}",
         symtab_addr,
@@ -1223,12 +1241,14 @@ fn apply_dynamic_relocations(
         rela_count_hint
     );
     if let Some(rela_base) = rela_addr {
-        let _ = total_applied += apply_rela_table(rela_base, rela_size, rela_count_hint)?;
+        total_applied += apply_rela_table(rela_base, rela_size, rela_count_hint)?;
     }
     if let Some(jmprel_base) = jmprel_addr {
-        let _ = total_applied += apply_rela_table(jmprel_base, jmprel_size, None)?;
+        total_applied += apply_rela_table(jmprel_base, jmprel_size, None)?;
     }
 
+    // The relocation count is diagnostic-only, but remains meaningful in release builds.
+    let _ = total_applied;
     #[cfg(debug_assertions)]
     if total_applied > 0 {
         log::trace!(
@@ -2227,13 +2247,16 @@ fn build_ring3_task(params: Ring3TaskParams<'_>) -> Result<Arc<Task>, &'static s
         itimers: super::timer::ITimers::new(),
         wake_pending: core::sync::atomic::AtomicBool::new(false),
         wake_deadline_ns: core::sync::atomic::AtomicU64::new(0),
+        created_ns: crate::sync::scheduler_clock_ns(),
+        blocked_ns_total: core::sync::atomic::AtomicU64::new(0),
+        block_started_ns: core::sync::atomic::AtomicU64::new(0),
         trampoline_entry: core::sync::atomic::AtomicU64::new(runtime_entry),
         trampoline_stack_top: core::sync::atomic::AtomicU64::new(boot_sp),
         trampoline_arg0: core::sync::atomic::AtomicU64::new(0),
         ticks: core::sync::atomic::AtomicU64::new(0),
-        sched_policy: crate::process::task::SyncUnsafeCell::new(Task::default_sched_policy(
-            TaskPriority::Normal,
-        )),
+        sched_policy: core::sync::atomic::AtomicU32::new(
+            Task::default_sched_policy(TaskPriority::Normal).to_raw(),
+        ),
         home_cpu: core::sync::atomic::AtomicUsize::new(usize::MAX),
         last_cpu: core::sync::atomic::AtomicUsize::new(usize::MAX),
         affinity_mask: core::sync::atomic::AtomicU64::new(0),
@@ -2250,6 +2273,7 @@ fn build_ring3_task(params: Ring3TaskParams<'_>) -> Result<Arc<Task>, &'static s
         rt_budget_remaining: core::sync::atomic::AtomicU64::new(0),
         rt_budget_period_start: core::sync::atomic::AtomicU64::new(0),
         rt_degraded: core::sync::atomic::AtomicBool::new(false),
+        rt_overruns: core::sync::atomic::AtomicU64::new(0),
         fair_wait_ticks: core::sync::atomic::AtomicU64::new(0),
     });
 

@@ -36,13 +36,13 @@
 use crate::{
     hardware::pci_client::{self as pci, Bar, ProbeCriteria},
     memory::{allocate_zeroed_frame, paging, phys_to_virt},
+    sync::SpinLock,
 };
 use alloc::{sync::Arc, vec::Vec};
 use core::{
     ptr::{read_volatile, write_volatile},
     sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
 };
-use spin::Mutex;
 
 const XHCI_MMIO_SIZE: usize = 0x10000;
 const XHCI_PORT_REG_BASE: usize = 0x400;
@@ -337,35 +337,31 @@ impl XhciController {
             Some(Bar::Memory64 { addr, .. }) => addr,
             Some(Bar::Memory32 { addr, .. }) => addr as u64,
             _ => {
-                unsafe {
-                    // 'z' + 'B' = BAR invalid
-                    crate::e9_mark!(b'z');
-                    crate::e9_mark!(b'B');
-                    crate::e9_mark!(b'\n');
-                }
+                // 'z' + 'B' = BAR invalid
+                crate::e9_mark!(b'z');
+                crate::e9_mark!(b'B');
+                crate::e9_mark!(b'\n');
                 return Err("Invalid BAR");
             }
         };
-        unsafe {
-            crate::e9_mark!(b'z');
-            crate::e9_mark!(b'b');
-            let hex = b"0123456789abcdef";
-            let a = bar;
-            for sh in [28usize, 24, 20, 16, 12, 8, 4, 0] {
-                let nib = hex[((a >> sh) & 0xF) as usize];
-                crate::e9_mark!(nib);
-            }
-            // Dump the PCI location + raw BAR0 value: bdf raw
-            let bdf = pci_dev.address;
-            crate::e9_mark!(b'@');
-            let raw = pci_dev.read_bar_raw(0).unwrap_or(0xFFFF_FFFF);
-            for sh in [28usize, 24, 20, 16, 12, 8, 4, 0] {
-                let nib = hex[((raw >> sh) & 0xF) as usize];
-                crate::e9_mark!(nib);
-            }
-            let _ = bdf;
-            crate::e9_mark!(b'\n');
+        crate::e9_mark!(b'z');
+        crate::e9_mark!(b'b');
+        let hex = b"0123456789abcdef";
+        let a = bar;
+        for sh in [28usize, 24, 20, 16, 12, 8, 4, 0] {
+            let nib = hex[((a >> sh) & 0xF) as usize];
+            crate::e9_mark!(nib);
         }
+        // Dump the PCI location + raw BAR0 value: bdf raw
+        let bdf = pci_dev.address;
+        crate::e9_mark!(b'@');
+        let raw = pci_dev.read_bar_raw(0).unwrap_or(0xFFFF_FFFF);
+        for sh in [28usize, 24, 20, 16, 12, 8, 4, 0] {
+            let nib = hex[((raw >> sh) & 0xF) as usize];
+            crate::e9_mark!(nib);
+        }
+        let _ = bdf;
+        crate::e9_mark!(b'\n');
         paging::ensure_identity_map_range(bar, XHCI_MMIO_SIZE as u64);
         if !paging::is_hhdm_range_mapped_now(bar, XHCI_MMIO_SIZE as u64) {
             // BAR above RAM / mapping failed: do not touch the MMIO window,
@@ -850,12 +846,10 @@ impl XhciController {
             let event = self.wait_for_event()?;
             let completion = (event.d2 >> 24) & 0xFF;
             if completion != 1 {
-                unsafe {
-                    crate::e9_mark!(b'z');
-                    crate::e9_mark!(b'3');
-                    crate::e9_mark!((b'0' + (completion & 0xF) as u8));
-                    crate::e9_mark!(b'\n');
-                }
+                crate::e9_mark!(b'z');
+                crate::e9_mark!(b'3');
+                crate::e9_mark!(b'0' + (completion & 0xF) as u8);
+                crate::e9_mark!(b'\n');
                 log::warn!(
                     "[xHCI] Address Device failed: slot={} completion={}",
                     slot_id,
@@ -931,12 +925,10 @@ impl XhciController {
     }
 
     fn enumerate_all_ports(&mut self) {
-        unsafe {
-            crate::e9_mark!(b'x');
-            crate::e9_mark!(b"0123456789abcdef"[((self.max_ports >> 4) & 0xF) as usize]);
-            crate::e9_mark!(b"0123456789abcdef"[(self.max_ports & 0xF) as usize]);
-            crate::e9_mark!(b'\n');
-        }
+        crate::e9_mark!(b'x');
+        crate::e9_mark!(b"0123456789abcdef"[((self.max_ports >> 4) & 0xF) as usize]);
+        crate::e9_mark!(b"0123456789abcdef"[(self.max_ports & 0xF) as usize]);
+        crate::e9_mark!(b'\n');
         let mut usb_address: u8 = 1;
 
         for port in 0..self.max_ports {
@@ -945,16 +937,14 @@ impl XhciController {
             if !connected {
                 continue;
             }
-            unsafe {
-                crate::e9_mark!(b'e');
-                crate::e9_mark!((b'0' + port as u8));
-                let psc = portsc;
-                for sh in [28usize, 24, 20, 16, 12, 8, 4, 0] {
-                    let nib = b"0123456789abcdef"[((psc >> sh) & 0xF) as usize];
-                    crate::e9_mark!(nib);
-                }
-                crate::e9_mark!(b'\n');
+            crate::e9_mark!(b'e');
+            crate::e9_mark!(b'0' + port as u8);
+            let psc = portsc;
+            for sh in [28usize, 24, 20, 16, 12, 8, 4, 0] {
+                let nib = b"0123456789abcdef"[((psc >> sh) & 0xF) as usize];
+                crate::e9_mark!(nib);
             }
+            crate::e9_mark!(b'\n');
 
             // NOTE: log::info! (formatted) hung the enumeration path in some
             // builds (known format_args vtable issue) : keep it OUT of the
@@ -974,48 +964,38 @@ impl XhciController {
                 log::warn!("[xHCI] Port {} reset failed", port);
                 continue;
             }
-            unsafe {
-                crate::e9_mark!(b'z');
-                crate::e9_mark!(b'R');
-                crate::e9_mark!(b'\n');
-            }
-            unsafe {
-                crate::e9_mark!(b'R');
-            }
+            crate::e9_mark!(b'z');
+            crate::e9_mark!(b'R');
+            crate::e9_mark!(b'\n');
+            crate::e9_mark!(b'R');
 
             let speed = unsafe { ((self.read_portsc(port) >> PORTSC_SPEED_SHIFT) & 0xF) as u8 };
             log::info!("[xHCI] Port {} speed={}", port, speed);
 
             match self.enable_slot() {
                 Ok(slot_id) => {
-                    unsafe {
-                        crate::e9_mark!(b'S');
-                    }
+                    crate::e9_mark!(b'S');
                     if self.set_address(slot_id, usb_address).is_err() {
                         log::warn!("[xHCI] Port {} address failed", port);
                         continue;
                     }
                     usb_address += 1;
-                    unsafe {
-                        crate::e9_mark!(b'A');
-                    }
+                    crate::e9_mark!(b'A');
 
                     let mut dev_desc = [0u8; 18];
                     if self.get_device_descriptor(slot_id, &mut dev_desc).is_ok() {
                         // TEMP DEBUG: dump the 18-byte descriptor as hex + a leading 'G'.
-                        unsafe {
-                            crate::e9_mark!(b'G');
-                            let mut k = 0;
-                            while k < 18 {
-                                let b = dev_desc[k];
-                                let hi = b"0123456789abcdef"[(b >> 4) as usize];
-                                let lo = b"0123456789abcdef"[(b & 0xF) as usize];
-                                crate::e9_mark!(hi);
-                                crate::e9_mark!(lo);
-                                k += 1;
-                            }
-                            crate::e9_mark!(b'\n');
+                        crate::e9_mark!(b'G');
+                        let mut k = 0;
+                        while k < 18 {
+                            let b = dev_desc[k];
+                            let hi = b"0123456789abcdef"[(b >> 4) as usize];
+                            let lo = b"0123456789abcdef"[(b & 0xF) as usize];
+                            crate::e9_mark!(hi);
+                            crate::e9_mark!(lo);
+                            k += 1;
                         }
+                        crate::e9_mark!(b'\n');
                         let vid = u16::from_le_bytes([dev_desc[2], dev_desc[3]]);
                         let pid = u16::from_le_bytes([dev_desc[4], dev_desc[5]]);
                         let dev_class = dev_desc[4];
@@ -1208,16 +1188,12 @@ impl XhciController {
         data_buf: Option<&mut [u8]>,
         data_len: usize,
     ) -> Result<usize, &'static str> {
-        unsafe {
-            // TEMP DEBUG: distinct marker (was 'V', collided with boot_alloc).
-            crate::e9_mark!(b'U');
-        }
+        // TEMP DEBUG: distinct marker (was 'V', collided with boot_alloc).
+        crate::e9_mark!(b'U');
         let idx = slot_id as usize;
         if idx >= self.device_slots.len() || self.device_slots[idx].is_none() {
-            unsafe {
-                crate::e9_mark!(b'1');
-                crate::e9_mark!(b'\n');
-            }
+            crate::e9_mark!(b'1');
+            crate::e9_mark!(b'\n');
             return Err("Invalid slot for control transfer");
         }
 
@@ -1225,10 +1201,8 @@ impl XhciController {
         let tr_ring = dev.ep_transfer_rings[1];
         let tr_phys = dev.ep_transfer_ring_phys[1];
         if tr_ring.is_null() {
-            unsafe {
-                crate::e9_mark!(b'2');
-                crate::e9_mark!(b'\n');
-            }
+            crate::e9_mark!(b'2');
+            crate::e9_mark!(b'\n');
             return Err("No transfer ring for EP0");
         }
 
@@ -1298,9 +1272,7 @@ impl XhciController {
 
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         self.ring_doorbell(slot_id, 1);
-        unsafe {
-            crate::e9_mark!(b'C');
-        }
+        crate::e9_mark!(b'C');
 
         let mut transferred = 0;
         let mut seen_status = false;
@@ -1308,11 +1280,9 @@ impl XhciController {
             let event = match self.wait_for_event() {
                 Ok(e) => e,
                 Err(e) => {
-                    unsafe {
-                        crate::e9_mark!(b'X');
-                        crate::e9_mark!(e.as_bytes()[0]);
-                        crate::e9_mark!(b'\n');
-                    }
+                    crate::e9_mark!(b'X');
+                    crate::e9_mark!(e.as_bytes()[0]);
+                    crate::e9_mark!(b'\n');
                     return Err(e);
                 }
             };
@@ -1328,11 +1298,9 @@ impl XhciController {
             let completion = (event.d2 >> 24) & 0xFF;
 
             if completion != 1 {
-                unsafe {
-                    crate::e9_mark!(b'E');
-                    crate::e9_mark!((b'0' + (completion & 0xF) as u8));
-                    crate::e9_mark!(b'\n');
-                }
+                crate::e9_mark!(b'E');
+                crate::e9_mark!(b'0' + (completion & 0xF) as u8);
+                crate::e9_mark!(b'\n');
                 log::warn!(
                     "[xHCI] ctrl_transfer event error: type={} completion={}",
                     trb_type,
@@ -1364,7 +1332,7 @@ impl XhciController {
     }
 }
 
-static XHCI_CONTROLLERS: Mutex<Vec<Arc<Mutex<XhciController>>>> = Mutex::new(Vec::new());
+static XHCI_CONTROLLERS: SpinLock<Vec<Arc<SpinLock<XhciController>>>> = SpinLock::new(Vec::new());
 static XHCI_INITIALIZED: AtomicBool = AtomicBool::new(false);
 pub static XHCI_IRQ_LINE: AtomicU8 = AtomicU8::new(0);
 
@@ -1402,7 +1370,7 @@ pub fn init() {
                 XHCI_IRQ_LINE.store(vector, Ordering::Relaxed);
                 XHCI_CONTROLLERS
                     .lock()
-                    .push(Arc::new(Mutex::new(controller)));
+                    .push(Arc::new(SpinLock::new(controller)));
                 #[cfg(target_arch = "x86_64")]
                 crate::arch::x86_64::idt::register_xhci_irq_vector(vector);
             }
@@ -1419,7 +1387,7 @@ pub fn init() {
     );
 }
 
-pub fn get_controller(index: usize) -> Option<Arc<Mutex<XhciController>>> {
+pub fn get_controller(index: usize) -> Option<Arc<SpinLock<XhciController>>> {
     XHCI_CONTROLLERS.lock().get(index).cloned()
 }
 
@@ -1433,9 +1401,7 @@ pub fn is_available() -> bool {
 }
 
 pub fn handle_interrupt() {
-    unsafe {
-        crate::e9_mark!(b'i');
-    }
+    crate::e9_mark!(b'i');
     if let Some(controller_arc) = get_controller(0) {
         let mut controller = controller_arc.lock();
         unsafe {
@@ -1490,9 +1456,9 @@ pub fn handle_interrupt() {
                                                     // SAFETY: buf/actual_len describe the
                                                     // transfer buffer filled by the ring and
                                                     // stay valid for the duration of the call.
-                                                    let data = unsafe {
-                                                        core::slice::from_raw_parts(buf, actual_len)
-                                                    };
+                                                    let data = core::slice::from_raw_parts(
+                                                        buf, actual_len,
+                                                    );
                                                     crate::hardware::usb::btusb::on_transfer(
                                                         slot_id, ep_id, data,
                                                     );
@@ -1500,11 +1466,9 @@ pub fn handle_interrupt() {
                                             } else {
                                                 // SAFETY: buf/actual_len describe the
                                                 // transfer buffer filled by the ring.
-                                                unsafe {
-                                                    crate::hardware::usb::hid::receive_interrupt_report(
-                                                        slot_id, ep_id, buf, actual_len,
-                                                    );
-                                                }
+                                                crate::hardware::usb::hid::receive_interrupt_report(
+                                                    slot_id, ep_id, buf, actual_len,
+                                                );
                                             }
                                         }
 
@@ -1576,12 +1540,10 @@ pub fn handle_interrupt() {
                             let buf = dev.ep_buf[ep];
                             // SAFETY: `buf` is the endpoint buffer allocated by
                             // `alloc_interrupt_buffer` and is BULK_OUT_MAX long.
-                            match unsafe {
-                                crate::hardware::usb::btusb::fill_bulk_out(
-                                    buf,
-                                    crate::hardware::usb::btusb::BULK_OUT_MAX,
-                                )
-                            } {
+                            match crate::hardware::usb::btusb::fill_bulk_out(
+                                buf,
+                                crate::hardware::usb::btusb::BULK_OUT_MAX,
+                            ) {
                                 Some(len) => dev.ep_buf_len[ep] = len,
                                 None => continue,
                             }

@@ -23,6 +23,8 @@
 //! entry's polarity has been applied); the polarity bit is decoded and exposed
 //! for diagnostics and for callers that model the electrical line themselves.
 
+use super::apic::LocalApic;
+
 /// MMIO offset of the indirect register selector.
 pub const REG_SELECT: usize = 0x00;
 /// MMIO offset of the indirect register window.
@@ -215,6 +217,31 @@ impl IoApic {
         }
     }
 
+    /// Routes one pin to all matching local APICs.
+    ///
+    /// Redirection destination mode selects an 8-bit physical APIC id or a
+    /// flat logical mask. Returns the number of APICs that accepted the
+    /// interrupt. A level-triggered message with no matching destination keeps
+    /// its input level asserted and remains retryable through
+    /// [`Self::refresh_pin`] or the next [`Self::route_to_apics`] call.
+    pub fn route_to_apics(&mut self, pin: usize, asserted: bool, apics: &mut [LocalApic]) -> usize {
+        let Some(vector) = self.set_line_level(pin, asserted) else {
+            return 0;
+        };
+        let entry = self.redirection[pin];
+        let mut delivered = 0usize;
+        for apic in apics {
+            if apic.matches_destination(entry.logical_destination(), entry.destination()) {
+                apic.inject(vector);
+                delivered += 1;
+            }
+        }
+        if delivered == 0 && entry.level_triggered() {
+            self.remote_irr[pin] = false;
+        }
+        delivered
+    }
+
     /// Handles an EOI for `vector`.
     ///
     /// Clears the remote IRR of every level-triggered pin delivering that
@@ -235,6 +262,38 @@ impl IoApic {
             }
         }
         reinject
+    }
+
+    /// Completes an EOI and routes any level-triggered reinjection to all
+    /// matching local APICs.
+    pub fn eoi_to_apics(&mut self, vector: u8, apics: &mut [LocalApic]) -> usize {
+        if self.eoi(vector).is_none() {
+            return 0;
+        }
+        let mut delivered = 0usize;
+        for pin in 0..PIN_COUNT {
+            let entry = self.redirection[pin];
+            if entry.vector() != vector
+                || !entry.level_triggered()
+                || !self.line_level[pin]
+                || entry.masked()
+                || entry.delivery_mode() != 0
+            {
+                continue;
+            }
+            let mut pin_delivered = 0usize;
+            for apic in &mut *apics {
+                if apic.matches_destination(entry.logical_destination(), entry.destination()) {
+                    apic.inject(vector);
+                    pin_delivered += 1;
+                }
+            }
+            if pin_delivered == 0 {
+                self.remote_irr[pin] = false;
+            }
+            delivered += pin_delivered;
+        }
+        delivered
     }
 
     /// Re-evaluates one pin after its redirection entry changed.
@@ -310,6 +369,9 @@ impl IoApic {
                     raw = (raw & 0x0000_0000_FFFF_FFFF) | (u64::from(value) << 32);
                 }
                 self.redirection[pin] = RedirectionEntry { raw };
+                // A new redirection entry starts a new delivery cycle; an old
+                // remote-IRR must not suppress the reconfigured vector.
+                self.remote_irr[pin] = false;
             }
             _ => {
                 // Version and arbitration registers are read-only.

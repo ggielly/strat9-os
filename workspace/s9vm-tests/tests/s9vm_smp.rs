@@ -29,9 +29,9 @@
 mod smp;
 
 use smp::{
-    sipi_vector_address, sipi_vector_valid, us_to_ticks, DeliveryMode, DestinationMode, Icr,
-    IpiKind, LogicalMode, Shorthand, SmpController, SmpError, SmpEventKind, TriggerMode, VCpuState,
-    BSP_LAPIC_ID, DEFAULT_TSC_HZ, INIT_DEASSERT_DELAY_US, MAX_VCPUS,
+    sipi_vector_address, sipi_vector_valid, us_to_ticks, valid_apic_id, DeliveryMode,
+    DestinationMode, Icr, IpiKind, LogicalMode, Shorthand, SmpController, SmpError, SmpEventKind,
+    TriggerMode, VCpuState, BSP_LAPIC_ID, DEFAULT_TSC_HZ, INIT_DEASSERT_DELAY_US, MAX_VCPUS,
     MODELLED_INIT_DEASSERT_DELAY_US, MODELLED_SIPI_MAX_RETRIES, MODELLED_SIPI_RETRY_DELAY_US,
     SIPI_MAX_ADDRESS, SIPI_MAX_RETRIES, SIPI_RETRY_DELAY_US, SIPI_VECTOR_STEP, STARTUP_DELAY_TICKS,
 };
@@ -218,6 +218,14 @@ fn with_lapic_ids_marks_aps_offline() {
     assert_eq!(controller.count_in_state(VCpuState::Offline), 3);
     assert!(controller.validate_against_madt(4));
     assert!(!controller.validate_against_madt(3));
+}
+
+#[test]
+fn apic_ids_are_limited_to_eight_bits() {
+    assert!(valid_apic_id(0));
+    assert!(valid_apic_id(255));
+    assert!(!valid_apic_id(256));
+    assert!(!valid_apic_id(u32::MAX));
 }
 
 #[test]

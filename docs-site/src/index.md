@@ -2,6 +2,13 @@
 
 An experimental operating system kernel written in Rust, booting on **x86_64** through a homemade UEFI bootloader. A **riscv64** port is in progress as a stub; there is no aarch64 port. See [Boot Sequence](./boot-sequence.md) for the full chain.
 
+<div class="api-card">
+
+**Try it in the browser** — [boot the OS in a real UEFI VM](./demo/index.html)
+(one disposable guest per visitor, streamed with noVNC). [About the demo](./demo.html).
+
+</div>
+
 ---
 
 ## Quick start
@@ -134,7 +141,6 @@ Network stack, silo network service, and tools. `strate-net-silo` is the *binary
 | **strate-console** | Console rendering and display driver | [docs](./api/strate_console/index.html) · [source](https://git.strat9-os.org/strat9-os/strat9-os/tree/main/workspace/components/strate-console) |
 | **strate-console-admin** | Interactive console shell with silo management (binary `console-admin`) | [docs](./api/strate_console_admin/index.html) · [source](https://git.strat9-os.org/strat9-os/strat9-os/tree/main/workspace/components/strate-console-admin) |
 | **strate-input** | Keyboard and mouse input tasks | [docs](./api/strate_input/index.html) · [source](https://git.strat9-os.org/strat9-os/strat9-os/tree/main/workspace/components/strate-input) |
-| **strate-graphical** | Graphical/compositor silo | [docs](./api/strate_graphical/index.html) · [source](https://git.strat9-os.org/strat9-os/strat9-os/tree/main/workspace/components/strate-graphical) |
 
 ### System Services
 

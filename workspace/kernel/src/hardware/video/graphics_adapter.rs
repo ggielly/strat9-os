@@ -30,7 +30,7 @@
 //! ```text
 //! ┌─────────────────────────────────────────────────┐
 //! │                GraphicsScheme                   │
-//! │  /dev/display/0.0  /dev/display/0.1  ...        │
+//! │  /dev/vasistas/0.0  /dev/vasistas/0.1  ...        │
 //! ├─────────────────────────────────────────────────┤
 //! │              GraphicsAdapter impl               │
 //! │  display_count() => N displays                   │
@@ -97,6 +97,9 @@ impl Damage {
         }
     }
 }
+
+/// One-shot proof that a small damage rect actually lands on the mapped plane.
+static FIRST_COPY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
 /// Trait for an individual display screen (offscreen buffer).
 pub trait DisplayScreen: Send + Sync {
@@ -418,6 +421,36 @@ impl DisplayScreen for HeapScreen {
             // one clipped row starting at `dst_off`.
             self.copy_out(src_off, unsafe { dst.add(dst_off) }, row_bytes);
         }
+
+        // One-shot proof that a *small* damage rect reached the mapped plane: a
+        // full-screen fill would always read back correctly, so only arm the
+        // probe for rects of at most 64x64 (the cursor is 16x16). After the
+        // copy, read the first four destination bytes back and print them once.
+        if d.width <= 64 && d.height <= 64 {
+            if FIRST_COPY.swap(false, core::sync::atomic::Ordering::Relaxed) {
+                let off = d.y as usize * dst_stride + d.x as usize * bpp_bytes;
+                // SAFETY: the clipped damage bounds `off` inside the destination;
+                // this is a single bounded diagnostic read, not a copy change.
+                let px = unsafe {
+                    let bytes = dst.add(off);
+                    u32::from_le_bytes([
+                        core::ptr::read_volatile(bytes),
+                        core::ptr::read_volatile(bytes.add(1)),
+                        core::ptr::read_volatile(bytes.add(2)),
+                        core::ptr::read_volatile(bytes.add(3)),
+                    ])
+                };
+                crate::serial_println!(
+                    "[dmg] dst={:#x} x={} y={} w={} h={} px={:#010x}",
+                    dst as usize,
+                    d.x,
+                    d.y,
+                    d.width,
+                    d.height,
+                    px
+                );
+            }
+        }
     }
 }
 
@@ -492,6 +525,33 @@ impl GraphicsAdapter for SimpleDisplayAdapter {
         let bpp_bytes = self.fb_bpp as usize / 8;
         if bpp_bytes != 3 && bpp_bytes != 4 {
             return;
+        }
+
+        // One-shot diagnostic for a cursor-sized damage: which present path is
+        // taken (linear copy + VirtIO flush, or external backing).
+        if damage.width <= 64 && damage.height <= 64 {
+            use core::sync::atomic::{AtomicBool, Ordering};
+            static SMALL_PLANE_LOGGED: AtomicBool = AtomicBool::new(true);
+            if SMALL_PLANE_LOGGED.swap(false, Ordering::Relaxed) {
+                let gpu = crate::hardware::virtio::gpu::get_gpu();
+                let ext = gpu
+                    .as_ref()
+                    .map(|g| g.using_external_backing())
+                    .unwrap_or(false);
+                crate::serial_println!(
+                    "[plane] fb={:#x} bpp={} stride={} dmg=({},{},{},{}) src={:?} gpu={} ext={}",
+                    self.fb_virt,
+                    self.fb_bpp,
+                    self.fb_stride,
+                    damage.x,
+                    damage.y,
+                    damage.width,
+                    damage.height,
+                    super::framebuffer::Framebuffer::source(),
+                    gpu.is_some(),
+                    ext
+                );
+            }
         }
 
         // Frame-backed surface: copy only the damaged rows, page-aware.

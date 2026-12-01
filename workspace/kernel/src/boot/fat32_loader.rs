@@ -40,11 +40,15 @@ const SECTOR_SIZE: usize = 512;
 const FAT32_EOC: u32 = 0x0FFF_FFF8;
 const DIR_ENTRY_SIZE: usize = 32;
 
+#[allow(dead_code)] // Retained FAT32 file-attribute bit.
 const ATTR_READ_ONLY: u8 = 0x01;
+#[allow(dead_code)] // Retained FAT32 hidden-attribute bit.
 const ATTR_HIDDEN: u8 = 0x02;
+#[allow(dead_code)] // Retained FAT32 system-attribute bit.
 const ATTR_SYSTEM: u8 = 0x04;
 const ATTR_VOLUME_ID: u8 = 0x08;
 const ATTR_DIRECTORY: u8 = 0x10;
+#[allow(dead_code)] // Retained FAT32 archive-attribute bit.
 const ATTR_ARCHIVE: u8 = 0x20;
 const ATTR_LFN: u8 = 0x0F;
 
@@ -66,6 +70,7 @@ struct Bpb {
     num_fats: u8,
     sectors_per_fat_32: u32,
     root_cluster: u32,
+    #[allow(dead_code)] // Retained FAT32 total-sector metadata.
     total_sectors_32: u32,
 }
 
@@ -120,6 +125,7 @@ impl Bpb {
         })
     }
 
+    #[allow(dead_code)] // Retained FAT32 cluster-size helper.
     fn bytes_per_cluster(&self) -> u32 {
         self.bytes_per_sector as u32 * self.sectors_per_cluster as u32
     }
@@ -147,6 +153,7 @@ impl Bpb {
     }
 
     /// Maximum valid cluster id for this volume.
+    #[allow(dead_code)] // Retained FAT32 cluster-bound helper.
     fn max_cluster(&self) -> u32 {
         let data_sectors = self
             .total_sectors_32
@@ -325,6 +332,7 @@ fn make_sfn(name: &str) -> [u8; 11] {
 // ---------------------------------------------------------------------------
 
 /// Iterates over clusters in a chain, with cycle detection.
+#[allow(dead_code)] // Retained cycle-safe FAT32 cluster iterator.
 struct ClusterChainIter<'a, B: BlockDevice> {
     fs: &'a mut FatFs<'a, B>,
     next_cluster: Option<u32>,
@@ -332,6 +340,7 @@ struct ClusterChainIter<'a, B: BlockDevice> {
 }
 
 impl<'a, B: BlockDevice> ClusterChainIter<'a, B> {
+    #[allow(dead_code)] // Retained FAT32 cluster iterator constructor.
     fn new(fs: &'a mut FatFs<'a, B>, start_cluster: u32) -> Self {
         Self {
             fs,

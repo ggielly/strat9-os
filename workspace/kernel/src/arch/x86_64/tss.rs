@@ -89,12 +89,10 @@ pub fn init_cpu(cpu_index: usize) {
         TSS[cpu_index].write(tss);
         TSS_INIT[cpu_index].store(true, Ordering::Release);
 
-        let ist_addr = VirtAddr::from_ptr(stack_ptr);
+        let _ist_addr = VirtAddr::from_ptr(stack_ptr);
         // Raw e9 output : format_args! + Port write hangs before IDT is loaded.
         for &b in b"TSS init OK\n" {
-            unsafe {
-                core::arch::asm!("out 0xe9, al", in("al") b, options(nomem, nostack));
-            }
+            core::arch::asm!("out 0xe9, al", in("al") b, options(nomem, nostack));
         }
     }
 }
@@ -211,13 +209,15 @@ pub fn set_kernel_stack_for(cpu_index: usize, stack_top: VirtAddr) {
         let tss = &raw mut *TSS[cpu_index].as_mut_ptr();
         let old_stack_top = (*tss).privilege_stack_table[0];
         (*tss).privilege_stack_table[0] = stack_top;
-        crate::e9_println!(
-            "[tss-set] cpu={} old={:#x} new={:#x} caller={}:{}",
-            cpu_index,
-            old_stack_top.as_u64(),
-            stack_top.as_u64(),
-            caller.file(),
-            caller.line()
-        );
+        if crate::debug_cfg::E9_TRACE_TSS {
+            crate::e9_println!(
+                "[tss-set] cpu={} old={:#x} new={:#x} caller={}:{}",
+                cpu_index,
+                old_stack_top.as_u64(),
+                stack_top.as_u64(),
+                caller.file(),
+                caller.line()
+            );
+        }
     }
 }

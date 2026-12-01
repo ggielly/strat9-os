@@ -44,6 +44,8 @@ use page_tables::{
 
 const NX: u64 = 1 << 63;
 const UC: u64 = 0x18;
+const HUGE: u64 = 0x80;
+const HUGE_PAGE: u64 = 2 * 1024 * 1024;
 const ADDRESS: u64 = 0x000F_FFFF_FFFF_F000;
 const ARENA: u64 = 0x2000_0000;
 const EMPTY: PhysicalRange = PhysicalRange { base: 0, size: 0 };
@@ -264,10 +266,10 @@ fn ram_and_mmio_are_nx_with_consistent_cache_selectors() {
         }
     }
     // Adjacent WB RAM keeps its original policy; no entire 2 MiB region is retyped.
-    assert_eq!(
-        walk(&words, HHDM_OFFSET + fb.base - PAGE_SIZE).unwrap().1,
-        3 | NX
-    );
+    let (_, adjacent_flags, adjacent_size) =
+        walk(&words, HHDM_OFFSET + fb.base - PAGE_SIZE).unwrap();
+    assert_eq!(adjacent_flags & !HUGE, 3 | NX);
+    assert_eq!(adjacent_size, HUGE_PAGE);
 }
 
 #[test]

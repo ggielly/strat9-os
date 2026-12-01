@@ -560,6 +560,11 @@ pub fn freedos_hello_image() -> &'static [u8] {
 /// `label` is the selftest mode name used in the diagnostics, so each caller
 /// keeps its own log prefix.
 fn require_real_mode(caps: &HwCaps, label: &str) -> Result<(), DosError> {
+    // The DOS runner drives `Vcpu` (VT-x) directly, not the backend wrapper.
+    if crate::s9vm::backend() != crate::s9vm::Backend::Vmx {
+        log::warn!("[s9vm] {}: the DOS runner needs Intel VT-x", label);
+        return Err(DosError::Unsupported);
+    }
     if !caps.can_run() {
         log::warn!("[s9vm] {}: platform cannot run (VT-x unavailable)", label);
         return Err(DosError::Unsupported);
@@ -1670,7 +1675,7 @@ fn read_bios_call_registers(vcpu: &Vcpu, memory: &mut WorldMemory) -> bios::Bios
     let mut registers = read_bios_registers(vcpu.guest());
     let guest = vcpu.guest();
     let stack = guest.ss.base.wrapping_add(u64::from(guest.rsp as u16)) as u32;
-    let mut read_word = |memory: &mut WorldMemory, offset: u32| -> Option<u16> {
+    let read_word = |memory: &mut WorldMemory, offset: u32| -> Option<u16> {
         let lo = bios::BiosMemory::read_u8(memory, stack.wrapping_add(offset))?;
         let hi = bios::BiosMemory::read_u8(memory, stack.wrapping_add(offset + 1))?;
         Some(u16::from_le_bytes([lo, hi]))
@@ -1693,7 +1698,7 @@ fn read_bios_call_registers(vcpu: &Vcpu, memory: &mut WorldMemory) -> bios::Bios
 fn read_interrupt_frame(vcpu: &Vcpu, memory: &mut WorldMemory) -> Option<(u16, u16, u16)> {
     let guest = vcpu.guest();
     let stack = guest.ss.base.wrapping_add(u64::from(guest.rsp as u16)) as u32;
-    let mut read_word = |memory: &mut WorldMemory, offset: u32| -> Option<u16> {
+    let read_word = |memory: &mut WorldMemory, offset: u32| -> Option<u16> {
         let lo = bios::BiosMemory::read_u8(memory, stack.wrapping_add(offset))?;
         let hi = bios::BiosMemory::read_u8(memory, stack.wrapping_add(offset + 1))?;
         Some(u16::from_le_bytes([lo, hi]))
@@ -2076,7 +2081,7 @@ pub fn dos_machine_state() -> Result<DosMachineState, DosError> {
     let marker_seen = session.marker_seen;
     // The device model lives in the registry between slices, so it has to be
     // taken out to be observed and then handed straight back.
-    let mut machine = vm::take_machine(world_id).ok_or(DosError::VmFail(7))?;
+    let machine = vm::take_machine(world_id).ok_or(DosError::VmFail(7))?;
     let mut memory = WorldMemory::new(world_id);
     let guest_owns_int9 = guest_owns_vector(&mut memory, 0x09);
     let guest_owns_int16 = guest_owns_vector(&mut memory, 0x16);
@@ -2977,7 +2982,7 @@ fn run_freedos_in_world(
                     &mut bios_state,
                     &mut report,
                 ) {
-                    Ok(injected) => entry_injected = injected,
+                    Ok(_injected) => {}
                     Err(error) => {
                         outcome = Err(error);
                         break;
