@@ -23,7 +23,7 @@
 use alloc::{string::String, sync::Arc};
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{vasistas_state, sync::SpinLock, syscall::error::SyscallError};
+use crate::{sync::SpinLock, syscall::error::SyscallError, vasistas_state};
 
 use super::{
     fd::FileDescriptorTable,

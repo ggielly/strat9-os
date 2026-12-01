@@ -432,18 +432,15 @@ impl BusSchemeServer {
             return Self::err_reply(sender, ENOENT);
         };
 
-        self.handles.insert(
-            file_id,
-            {
-                let now = clock_now();
-                OpenHandle {
-                    kind,
-                    opened_at: now,
-                    last_access: core::cell::Cell::new(now),
-                    owner: sender,
-                }
-            },
-        );
+        self.handles.insert(file_id, {
+            let now = clock_now();
+            OpenHandle {
+                kind,
+                opened_at: now,
+                last_access: core::cell::Cell::new(now),
+                owner: sender,
+            }
+        });
 
         let mut reply = Self::ok_reply(sender);
         reply.payload[4..12].copy_from_slice(&file_id.to_le_bytes());

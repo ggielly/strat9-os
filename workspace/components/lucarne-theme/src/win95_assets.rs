@@ -24,8 +24,8 @@
 //!
 //! Icons are raw RGBA8888 rows (`include_bytes!`, no PNG decoder), drawn for
 //! this repository by `tools/gen_win95_assets.py` (see
-//! `assets/win95/README.md`). The pointer cursors are Rust tables — one byte
-//! per pixel, `0` transparent, `1` black core, `2` white outline — drawn by the
+//! `assets/win95/README.md`). The pointer cursors are Rust tables : one byte
+//! per pixel, `0` transparent, `1` black core, `2` white outline : drawn by the
 //! same hand. Nothing here comes from a Microsoft resource.
 
 use crate::serenity::Image;

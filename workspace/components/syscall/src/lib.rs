@@ -638,7 +638,12 @@ pub mod call {
 
     /// Fill `info` with scheduling statistics for the calling task.
     pub fn sched_info(info: &mut data::SchedInfo) -> error::Result<usize> {
-        unsafe { syscall1(number::SYS_SCHED_INFO, info as *mut data::SchedInfo as usize) }
+        unsafe {
+            syscall1(
+                number::SYS_SCHED_INFO,
+                info as *mut data::SchedInfo as usize,
+            )
+        }
     }
 
     /// Fork the current process.
@@ -868,11 +873,7 @@ pub mod call {
     ///
     /// The target is the kernel-resolved owner of the IPC port, so no PID is
     /// trusted and a reused PID cannot receive the handle.
-    pub fn handle_grant_to(
-        handle: usize,
-        endpoint: usize,
-        rights: u32,
-    ) -> error::Result<usize> {
+    pub fn handle_grant_to(handle: usize, endpoint: usize, rights: u32) -> error::Result<usize> {
         unsafe {
             syscall3(
                 number::SYS_HANDLE_GRANT_TO,
@@ -1632,7 +1633,13 @@ pub mod call {
 
     /// Read the current kernel trace mask (silo-admin only).
     pub fn trace_get_mask() -> error::Result<usize> {
-        unsafe { syscall2(number::SYS_TRACE_CTL, number::TRACE_CTL_GET_MASK as usize, 0) }
+        unsafe {
+            syscall2(
+                number::SYS_TRACE_CTL,
+                number::TRACE_CTL_GET_MASK as usize,
+                0,
+            )
+        }
     }
 
     /// Clear all kernel trace rings (silo-admin only).

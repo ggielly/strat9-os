@@ -520,10 +520,8 @@ impl Task {
 
     /// Mark the start of a blocked interval (no-op if already marked).
     pub fn begin_block(&self) {
-        self.block_started_ns.store(
-            crate::sync::scheduler_clock_ns(),
-            Ordering::Relaxed,
-        );
+        self.block_started_ns
+            .store(crate::sync::scheduler_clock_ns(), Ordering::Relaxed);
     }
 
     /// Fold the current blocked interval into `blocked_ns_total`.

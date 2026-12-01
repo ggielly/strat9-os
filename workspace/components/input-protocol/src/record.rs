@@ -19,9 +19,7 @@
 //! bytes `[..value]` must be valid UTF-8 and the rest must be zero. Every
 //! other event type must leave the whole text area zero.
 
-use crate::constants::*;
-use crate::error::InputError;
-use crate::event::NormalizedEvent;
+use crate::{constants::*, error::InputError, event::NormalizedEvent};
 
 /// One normalized input record.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]

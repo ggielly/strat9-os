@@ -385,11 +385,7 @@ pub fn enumerate_device(port: usize, slot_id: u8, dev_desc: &[u8; 18]) {
                                     let alloc_res = controller
                                         .alloc_interrupt_buffer(slot_id, ep_num, buf_size);
                                     crate::e9_mark!(b'K');
-                                    crate::e9_mark!(if alloc_res.is_ok() {
-                                        b'a'
-                                    } else {
-                                        b'A'
-                                    });
+                                    crate::e9_mark!(if alloc_res.is_ok() { b'a' } else { b'A' });
                                     crate::e9_mark!(b'\n');
                                     if let Ok((_buf_virt, _buf_phys)) = alloc_res {
                                         if b_interface_protocol == 1 {

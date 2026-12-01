@@ -22,14 +22,6 @@
 
 //! AIX 7.3 / CDE look for the graphical demo.
 //!
-//! Everything here comes from the reverse of the AIX windowing stack:
-//!
-//! - colours, frame metrics and system buttons: `dtwm` / Motif 1.2
-//!   (`AIX-DTWM-REVERSE.md`, `aix-cde-assets/theme/cde-classic.json`) ;
-//! - desktop icons and front-panel icons: `X11.Dt` (`aix-cde-assets/icons`) ;
-//! - backdrop: CDE `CobbleRound` (`aix-cde-assets/backdrops`) ;
-//! - pointer: the X11 `cursor` font shipped by AIX (`left_ptr` glyph 68 and
-//!   its mask 69), pre-decoded by `tools/gen_cde_assets.py`.
 //!
 //! CDE has no compositor: its windows are real X windows with Motif bevels.
 //! This module reproduces that rendering (`shadowThickness: 1`, resize border

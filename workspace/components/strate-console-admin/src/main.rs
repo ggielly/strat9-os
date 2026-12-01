@@ -28,9 +28,9 @@ use core::{
     panic::PanicInfo,
     sync::atomic::{AtomicU32, Ordering},
 };
-use strat9_syscall::{call, data::TimeSpec, number};
 use input_client::{Client, Poll};
 use input_protocol::{INPUT_EVENT_TEXT, INPUT_TEXT_LEN};
+use strat9_syscall::{call, data::TimeSpec, number};
 
 // ---------------------------------------------------------------------------
 // I/O helpers

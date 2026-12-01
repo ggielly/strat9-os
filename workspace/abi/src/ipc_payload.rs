@@ -746,9 +746,21 @@ impl StatReply {
             ctime: u64_at(64) as i64,
             // Optional tail: absent => whole-second precision. Clamp so a
             // buggy server cannot produce an out-of-range TimeSpec.
-            atime_nsec: if p.len() >= Self::WIRE_SIZE_NSEC { u32_at(72).min(999_999_999) } else { 0 },
-            mtime_nsec: if p.len() >= Self::WIRE_SIZE_NSEC { u32_at(76).min(999_999_999) } else { 0 },
-            ctime_nsec: if p.len() >= Self::WIRE_SIZE_NSEC { u32_at(80).min(999_999_999) } else { 0 },
+            atime_nsec: if p.len() >= Self::WIRE_SIZE_NSEC {
+                u32_at(72).min(999_999_999)
+            } else {
+                0
+            },
+            mtime_nsec: if p.len() >= Self::WIRE_SIZE_NSEC {
+                u32_at(76).min(999_999_999)
+            } else {
+                0
+            },
+            ctime_nsec: if p.len() >= Self::WIRE_SIZE_NSEC {
+                u32_at(80).min(999_999_999)
+            } else {
+                0
+            },
         })
     }
 

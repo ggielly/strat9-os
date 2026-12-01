@@ -1075,13 +1075,18 @@ mod tests {
     fn set_times_applies_values_and_bumps_ctime() {
         let (fs, ino) = timed_fs();
         let s0 = fs.stat(ino).unwrap();
-        fs.set_times(ino, Some(VfsTimestamp::new(5, 0)), Some(VfsTimestamp::new(7, 0)))
-            .unwrap();
+        fs.set_times(
+            ino,
+            Some(VfsTimestamp::new(5, 0)),
+            Some(VfsTimestamp::new(7, 0)),
+        )
+        .unwrap();
         let s1 = fs.stat(ino).unwrap();
         assert_eq!((s1.atime.secs, s1.mtime.secs), (5, 7));
         assert!(s1.ctime.secs > s0.ctime.secs);
         // `None` keeps the current value.
-        fs.set_times(ino, None, Some(VfsTimestamp::new(9, 0))).unwrap();
+        fs.set_times(ino, None, Some(VfsTimestamp::new(9, 0)))
+            .unwrap();
         let s2 = fs.stat(ino).unwrap();
         assert_eq!((s2.atime.secs, s2.mtime.secs), (5, 9));
     }
@@ -1094,15 +1099,23 @@ mod tests {
         let f = fs.create_file(root, "f", 0o644).unwrap().ino;
         let (r0, d0) = (fs.stat(root).unwrap(), fs.stat(d).unwrap());
         let f0 = fs.stat(f).unwrap();
-        fs.rename(root, "f", d, "g", RenameFlags::default()).unwrap();
-        let (r1, d1, f1) = (fs.stat(root).unwrap(), fs.stat(d).unwrap(), fs.stat(f).unwrap());
+        fs.rename(root, "f", d, "g", RenameFlags::default())
+            .unwrap();
+        let (r1, d1, f1) = (
+            fs.stat(root).unwrap(),
+            fs.stat(d).unwrap(),
+            fs.stat(f).unwrap(),
+        );
         assert!(r1.mtime.secs > r0.mtime.secs, "old parent");
         assert!(d1.mtime.secs > d0.mtime.secs, "new parent");
         assert!(f1.ctime.secs > f0.ctime.secs, "moved inode ctime");
         assert_eq!(f1.mtime, f0.mtime, "rename keeps the file mtime");
 
         fs.unlink(d, "g", f).unwrap();
-        assert!(fs.stat(d).unwrap().mtime.secs > d1.mtime.secs, "unlink dirties parent");
+        assert!(
+            fs.stat(d).unwrap().mtime.secs > d1.mtime.secs,
+            "unlink dirties parent"
+        );
     }
 
     #[test]

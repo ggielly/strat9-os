@@ -88,7 +88,13 @@ unsafe fn matvec_part(arg: usize, i: usize, n: usize) {
         let j = &*(arg as *const MatJob);
         let (start, end) = pool::split(j.d, i, n);
         if start < end {
-            kernels::matvec(j.out.add(start), j.w.add(start * j.n), j.x, j.n, end - start);
+            kernels::matvec(
+                j.out.add(start),
+                j.w.add(start * j.n),
+                j.x,
+                j.n,
+                end - start,
+            );
         }
     }
 }
@@ -160,7 +166,11 @@ impl Transformer {
         } else {
             take(c.vocab_size * c.dim)
         };
-        let end = if shared { p } else { wcls + c.vocab_size * c.dim };
+        let end = if shared {
+            p
+        } else {
+            wcls + c.vocab_size * c.dim
+        };
         if end > data.len() {
             return Err("checkpoint truncated");
         }
@@ -228,8 +238,20 @@ impl Transformer {
             let wk = self.w(self.off.wk + l * dim * kv_dim);
             let wv = self.w(self.off.wv + l * dim * kv_dim);
             matmul(&mut self.q, wq, &self.xb, dim, dim);
-            matmul(&mut self.key_cache[cache_at..cache_at + kv_dim], wk, &self.xb, dim, kv_dim);
-            matmul(&mut self.value_cache[cache_at..cache_at + kv_dim], wv, &self.xb, dim, kv_dim);
+            matmul(
+                &mut self.key_cache[cache_at..cache_at + kv_dim],
+                wk,
+                &self.xb,
+                dim,
+                kv_dim,
+            );
+            matmul(
+                &mut self.value_cache[cache_at..cache_at + kv_dim],
+                wv,
+                &self.xb,
+                dim,
+                kv_dim,
+            );
 
             // RoPE on q and k.
             let mut i = 0;

@@ -53,13 +53,13 @@ use input_protocol::{
     INPUT_EVENT_FOCUS_GAINED, INPUT_EVENT_FOCUS_LOST, INPUT_TEXT_LEN, MAX_FOCUS_PATH,
     MAX_SUBSCRIBE_PATH, RESET_REASON_RESYNC, SUBSCRIBE_FIXED_LEN,
 };
-use strate_input::{mouse_packet, EventBuffer, KbdNormalizer};
 use strat9_syscall::{
     call,
     data::{IpcMessage, TimeSpec},
     error::Error,
     flag,
 };
+use strate_input::{mouse_packet, EventBuffer, KbdNormalizer};
 
 /// Subscription table size.
 const MAX_SUBSCRIBERS: usize = 8;
@@ -359,12 +359,7 @@ fn handle_focus(
 }
 
 /// Send a one-record focus batch.
-fn send_focus(
-    port: usize,
-    focus_epoch: u32,
-    event_type: u16,
-    seq: &mut u64,
-) -> Result<(), Error> {
+fn send_focus(port: usize, focus_epoch: u32, event_type: u16, seq: &mut u64) -> Result<(), Error> {
     *seq += 1;
     let mut batch = InputBatch::default();
     batch.count = 1;

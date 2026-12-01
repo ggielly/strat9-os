@@ -82,8 +82,7 @@ const OPEN_DIRECTORY: u32 = 1 << 5;
 use strat9_syscall::data::{
     parse_fchmod, parse_path_pair, parse_stat_request, parse_utimens, CreateRequest, IpcMessage,
     StatReply, IPC_FILE_FLAG_CHUNK_READ, IPC_FILE_FLAG_CHUNK_WRITE, IPC_FILE_FLAG_DIRECTORY,
-    OPCODE_CHMOD, OPCODE_FCHMOD, OPCODE_RENAME, OPCODE_STAT, OPCODE_UTIMENS, UTIME_NOW,
-    UTIME_OMIT,
+    OPCODE_CHMOD, OPCODE_FCHMOD, OPCODE_RENAME, OPCODE_STAT, OPCODE_UTIMENS, UTIME_NOW, UTIME_OMIT,
 };
 
 /// Wall-clock source (`CLOCK_REALTIME`) for inode timestamps.
@@ -743,7 +742,9 @@ impl StrateRamServer {
 /// Implements start.
 pub extern "C" fn _start() -> ! {
     unsafe {
-        ALLOCATOR.lock().init(core::ptr::addr_of_mut!(HEAP).cast::<u8>(), HEAP_SIZE);
+        ALLOCATOR
+            .lock()
+            .init(core::ptr::addr_of_mut!(HEAP).cast::<u8>(), HEAP_SIZE);
     }
 
     let port = match call::ipc_create_port(0) {

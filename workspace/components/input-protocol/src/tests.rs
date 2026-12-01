@@ -16,8 +16,7 @@
 //! Host tests for the normalized input protocol.
 
 use crate::*;
-use std::vec;
-use std::vec::Vec;
+use std::{vec, vec::Vec};
 
 fn event(event_type: u16, code: u16, value: i32, flags: u32) -> NormalizedEvent {
     NormalizedEvent {
@@ -197,7 +196,9 @@ fn event_exact_length_and_truncation() {
     let short = [0u8; NORMALIZED_EVENT_LEN - 1];
     let mut out = short;
     assert_eq!(
-        event(INPUT_EVENT_KEY, 1, 1, 0).encode(&mut out).unwrap_err(),
+        event(INPUT_EVENT_KEY, 1, 1, 0)
+            .encode(&mut out)
+            .unwrap_err(),
         InputError::Truncated
     );
 }
@@ -284,7 +285,10 @@ fn subscribe_roundtrip_and_exact_length() {
         );
 
         let mut out = vec![0u8; bytes.len() - 1];
-        assert_eq!(subscribe.encode(&mut out).unwrap_err(), InputError::Truncated);
+        assert_eq!(
+            subscribe.encode(&mut out).unwrap_err(),
+            InputError::Truncated
+        );
     }
 }
 
@@ -354,7 +358,10 @@ fn text_valid_utf8_lengths() {
 fn text_invalid_utf8_rejected() {
     let record = text_record(&[0xff]);
     assert_eq!(record.check().unwrap_err(), InputError::NotUtf8);
-    assert_eq!(record_bytes_result(&record).unwrap_err(), InputError::NotUtf8);
+    assert_eq!(
+        record_bytes_result(&record).unwrap_err(),
+        InputError::NotUtf8
+    );
 
     // Same through the decoder.
     let mut bytes = record_bytes(&text_record(b"a"));
@@ -381,7 +388,10 @@ fn text_bad_lengths_rejected() {
         let mut record = text_record(b"x");
         record.event.value = value;
         assert_eq!(record.check().unwrap_err(), InputError::BadValue);
-        assert_eq!(record_bytes_result(&record).unwrap_err(), InputError::BadValue);
+        assert_eq!(
+            record_bytes_result(&record).unwrap_err(),
+            InputError::BadValue
+        );
     }
 }
 
@@ -404,7 +414,10 @@ fn non_text_text_area_rejected() {
     let mut record = key_record(3);
     record.text[0] = 1;
     assert_eq!(record.check().unwrap_err(), InputError::BadValue);
-    assert_eq!(record_bytes_result(&record).unwrap_err(), InputError::BadValue);
+    assert_eq!(
+        record_bytes_result(&record).unwrap_err(),
+        InputError::BadValue
+    );
 
     let mut bytes = record_bytes(&key_record(3));
     bytes[NORMALIZED_EVENT_LEN] = 1;
@@ -471,10 +484,7 @@ fn batch_rejects_too_many_and_bad_reserved() {
 
     let mut body = vec![0u8; INPUT_BATCH_FIXED_LEN];
     body[2] = 1;
-    assert_eq!(
-        InputBatch::decode(&body).unwrap_err(),
-        InputError::BadValue
-    );
+    assert_eq!(InputBatch::decode(&body).unwrap_err(), InputError::BadValue);
 }
 
 #[test]
@@ -483,14 +493,20 @@ fn subscribe_bad_path_rejected() {
         focus_epoch: 0,
         path: &[],
     };
-    assert_eq!(empty.encode(&mut [0u8; 8]).unwrap_err(), InputError::BadValue);
+    assert_eq!(
+        empty.encode(&mut [0u8; 8]).unwrap_err(),
+        InputError::BadValue
+    );
 
     let too_long = Subscribe {
         focus_epoch: 0,
         path: &[0u8; MAX_SUBSCRIBE_PATH + 1],
     };
     let mut out = [0u8; SUBSCRIBE_FIXED_LEN + MAX_SUBSCRIBE_PATH + 1];
-    assert_eq!(too_long.encode(&mut out).unwrap_err(), InputError::PathTooLong);
+    assert_eq!(
+        too_long.encode(&mut out).unwrap_err(),
+        InputError::PathTooLong
+    );
 
     // Decoder: path_len 0 and 65, with no bytes after the header.
     let mut header = [0u8; SUBSCRIBE_FIXED_LEN];
@@ -534,10 +550,7 @@ fn invalid_ack_and_reset_values_rejected() {
         );
         let mut bytes = [0u8; RESET_LEN];
         bytes[4..8].copy_from_slice(&reason.to_le_bytes());
-        assert_eq!(
-            Reset::decode(&bytes).unwrap_err(),
-            InputError::BadValue
-        );
+        assert_eq!(Reset::decode(&bytes).unwrap_err(), InputError::BadValue);
     }
 }
 
@@ -580,14 +593,20 @@ fn focus_bad_path_rejected() {
         focus_epoch: 0,
         path: &[],
     };
-    assert_eq!(empty.encode(&mut [0u8; 8]).unwrap_err(), InputError::BadValue);
+    assert_eq!(
+        empty.encode(&mut [0u8; 8]).unwrap_err(),
+        InputError::BadValue
+    );
 
     let too_long = Focus {
         focus_epoch: 0,
         path: &[0u8; MAX_FOCUS_PATH + 1],
     };
     let mut out = [0u8; FOCUS_FIXED_LEN + MAX_FOCUS_PATH + 1];
-    assert_eq!(too_long.encode(&mut out).unwrap_err(), InputError::PathTooLong);
+    assert_eq!(
+        too_long.encode(&mut out).unwrap_err(),
+        InputError::PathTooLong
+    );
 
     // Decoder: path_len 0 and 65, with no bytes after the header.
     let mut header = [0u8; FOCUS_FIXED_LEN];

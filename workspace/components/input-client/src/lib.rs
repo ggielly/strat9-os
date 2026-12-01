@@ -41,15 +41,10 @@
 extern crate std;
 
 use input_protocol::{
-    Focus, InputBatch, Reset, Subscribe, INPUT_BATCH_FIXED_LEN, INPUTD_MSG_BATCH,
-    INPUTD_MSG_FOCUS, INPUTD_MSG_RESET, INPUT_RECORD_LEN, MAX_INPUT_RECORDS,
-    MAX_SUBSCRIBE_PATH, RESET_LEN,
+    Focus, InputBatch, Reset, Subscribe, INPUTD_MSG_BATCH, INPUTD_MSG_FOCUS, INPUTD_MSG_RESET,
+    INPUT_BATCH_FIXED_LEN, INPUT_RECORD_LEN, MAX_INPUT_RECORDS, MAX_SUBSCRIBE_PATH, RESET_LEN,
 };
-use strat9_syscall::{
-    call,
-    data::IpcMessage,
-    error::Error,
-};
+use strat9_syscall::{call, data::IpcMessage, error::Error};
 
 /// Namespace prefix of the per-client subscription ports.
 pub const CLIENT_PATH_PREFIX: &[u8] = b"/srv/input/c/";
@@ -262,9 +257,7 @@ impl Client {
 
     /// Wait up to `timeout_ns` for a message, then decode it.
     pub fn wait(&mut self, timeout_ns: u64) -> Poll {
-        use strat9_syscall::data::{
-            WaitSource, WAIT_EVENT_READABLE, WAIT_SOURCE_HANDLE,
-        };
+        use strat9_syscall::data::{WaitSource, WAIT_EVENT_READABLE, WAIT_SOURCE_HANDLE};
         let mut source = [WaitSource {
             kind: WAIT_SOURCE_HANDLE,
             events: WAIT_EVENT_READABLE,
@@ -399,7 +392,10 @@ mod tests {
             Decoded::Ignore
         );
         assert_eq!(decode(0xDEAD_BEEF, &[0u8; 4]), Decoded::Ignore);
-        assert_eq!(decode(INPUTD_MSG_SUBSCRIBE as u32, &[0u8; 4]), Decoded::Ignore);
+        assert_eq!(
+            decode(INPUTD_MSG_SUBSCRIBE as u32, &[0u8; 4]),
+            Decoded::Ignore
+        );
     }
 
     #[test]
@@ -422,7 +418,10 @@ mod tests {
             Decoded::Malformed
         );
         // Byte-for-byte truncated reset.
-        assert_eq!(decode(INPUTD_MSG_RESET as u32, &[0u8; 7]), Decoded::Malformed);
+        assert_eq!(
+            decode(INPUTD_MSG_RESET as u32, &[0u8; 7]),
+            Decoded::Malformed
+        );
         // Invalid reset reason.
         let mut body = [0u8; RESET_LEN];
         body[4] = 0xFF;

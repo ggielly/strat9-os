@@ -2,8 +2,8 @@
 """Rasterize the open-source UI font for the lucarne-theme `Win95` theme.
 
 The `Win95` theme ships a proportional, anti-aliased UI font (DejaVu Sans,
-Bitstream Vera / DejaVu license) as two 8-bit alpha atlases — regular and bold
-— covering printable ASCII 32..126. This script is the only thing that needs
+Bitstream Vera / DejaVu license) as two 8-bit alpha atlases : regular and bold
+: covering printable ASCII 32..126. This script is the only thing that needs
 Pillow + FreeType; the theme crate itself stays `no_std`, dependency-free and
 allocation-free (`include_bytes!` only).
 

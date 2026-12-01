@@ -43,10 +43,12 @@
 //! specification defines their bits; `GEOMETRY.flags` (v1 extension) keeps
 //! the same rule. This is flagged, not invented.
 
-use crate::commit::Commit;
-use crate::constants::*;
-use crate::error::DecodeError;
-use crate::opcode::{Opcode, FEATURES_KNOWN};
+use crate::{
+    commit::Commit,
+    constants::*,
+    error::DecodeError,
+    opcode::{Opcode, FEATURES_KNOWN},
+};
 
 /// One 48-byte `INPUT_BATCH` record.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -72,11 +74,14 @@ impl core::fmt::Debug for InputRecord {
             .field("code", &self.code)
             .field("value", &self.value)
             .field("flags", &self.flags)
-            .field("text_len", &if self.event_type == INPUT_EVENT_TEXT {
-                self.value.max(0) as u32
-            } else {
-                0
-            })
+            .field(
+                "text_len",
+                &if self.event_type == INPUT_EVENT_TEXT {
+                    self.value.max(0) as u32
+                } else {
+                    0
+                },
+            )
             .finish()
     }
 }
@@ -313,7 +318,14 @@ pub enum Body<'a> {
 impl core::fmt::Debug for Body<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Body::Hello { major, minor, features, pid, name, path } => f
+            Body::Hello {
+                major,
+                minor,
+                features,
+                pid,
+                name,
+                path,
+            } => f
                 .debug_struct("Hello")
                 .field("major", major)
                 .field("minor", minor)
@@ -324,7 +336,13 @@ impl core::fmt::Debug for Body<'_> {
                 .finish(),
             Body::Ping { cookie } => f.debug_struct("Ping").field("cookie", cookie).finish(),
             Body::Goodbye => f.write_str("Goodbye"),
-            Body::CreateSurface { width, height, format, flags, title } => f
+            Body::CreateSurface {
+                width,
+                height,
+                format,
+                flags,
+                title,
+            } => f
                 .debug_struct("CreateSurface")
                 .field("width", width)
                 .field("height", height)
@@ -355,7 +373,13 @@ impl core::fmt::Debug for Body<'_> {
                 .field("height", height)
                 .field("format", format)
                 .finish(),
-            Body::SetGeometry { x, y, width, height, format } => f
+            Body::SetGeometry {
+                x,
+                y,
+                width,
+                height,
+                format,
+            } => f
                 .debug_struct("SetGeometry")
                 .field("x", x)
                 .field("y", y)
@@ -363,7 +387,13 @@ impl core::fmt::Debug for Body<'_> {
                 .field("height", height)
                 .field("format", format)
                 .finish(),
-            Body::AllocBuffer { width, height, format, flags, stride } => f
+            Body::AllocBuffer {
+                width,
+                height,
+                format,
+                flags,
+                stride,
+            } => f
                 .debug_struct("AllocBuffer")
                 .field("width", width)
                 .field("height", height)
@@ -376,7 +406,14 @@ impl core::fmt::Debug for Body<'_> {
                 .field("status", status)
                 .finish(),
             Body::DestroyBuffer => f.write_str("DestroyBuffer"),
-            Body::WriteTile { x, y, w, h, stride, pixels } => f
+            Body::WriteTile {
+                x,
+                y,
+                w,
+                h,
+                stride,
+                pixels,
+            } => f
                 .debug_struct("WriteTile")
                 .field("x", x)
                 .field("y", y)
@@ -387,7 +424,17 @@ impl core::fmt::Debug for Body<'_> {
                 .finish(),
             Body::Commit(commit) => f.debug_tuple("Commit").field(commit).finish(),
             Body::UnmapSurface => f.write_str("UnmapSurface"),
-            Body::Welcome { major, minor, features, max_message_bytes, max_surfaces, max_buffers_per_surface, max_buffers_per_session, pixel_quota_bytes, session } => f
+            Body::Welcome {
+                major,
+                minor,
+                features,
+                max_message_bytes,
+                max_surfaces,
+                max_buffers_per_surface,
+                max_buffers_per_session,
+                pixel_quota_bytes,
+                session,
+            } => f
                 .debug_struct("Welcome")
                 .field("major", major)
                 .field("minor", minor)
@@ -406,13 +453,23 @@ impl core::fmt::Debug for Body<'_> {
                 .field("detail_len", &detail.len())
                 .finish(),
             Body::Ack { status } => f.debug_struct("Ack").field("status", status).finish(),
-            Body::SurfaceCreated { width, height, format } => f
+            Body::SurfaceCreated {
+                width,
+                height,
+                format,
+            } => f
                 .debug_struct("SurfaceCreated")
                 .field("width", width)
                 .field("height", height)
                 .field("format", format)
                 .finish(),
-            Body::Configure { serial, width, height, format, flags } => f
+            Body::Configure {
+                serial,
+                width,
+                height,
+                format,
+                flags,
+            } => f
                 .debug_struct("Configure")
                 .field("serial", serial)
                 .field("width", width)
@@ -425,7 +482,15 @@ impl core::fmt::Debug for Body<'_> {
                 .debug_struct("CloseRequest")
                 .field("reason", reason)
                 .finish(),
-            Body::Geometry { serial, x, y, width, height, format, flags } => f
+            Body::Geometry {
+                serial,
+                x,
+                y,
+                width,
+                height,
+                format,
+                flags,
+            } => f
                 .debug_struct("Geometry")
                 .field("serial", serial)
                 .field("x", x)
@@ -435,7 +500,15 @@ impl core::fmt::Debug for Body<'_> {
                 .field("format", format)
                 .field("flags", flags)
                 .finish(),
-            Body::BufferCreated { surface, width, height, format, stride, region_len, region_handle } => f
+            Body::BufferCreated {
+                surface,
+                width,
+                height,
+                format,
+                stride,
+                region_len,
+                region_handle,
+            } => f
                 .debug_struct("BufferCreated")
                 .field("surface", surface)
                 .field("width", width)
@@ -451,7 +524,12 @@ impl core::fmt::Debug for Body<'_> {
                 .field("serial", serial)
                 .finish(),
             Body::BufferDestroyed => f.write_str("BufferDestroyed"),
-            Body::FrameDone { buffer, commit_id, serial, flags } => f
+            Body::FrameDone {
+                buffer,
+                commit_id,
+                serial,
+                flags,
+            } => f
                 .debug_struct("FrameDone")
                 .field("buffer", buffer)
                 .field("commit_id", commit_id)
@@ -459,12 +537,21 @@ impl core::fmt::Debug for Body<'_> {
                 .field("flags", flags)
                 .finish(),
             Body::InputBatch(batch) => f.debug_tuple("InputBatch").field(batch).finish(),
-            Body::InputReset { focus_epoch, reason } => f
+            Body::InputReset {
+                focus_epoch,
+                reason,
+            } => f
                 .debug_struct("InputReset")
                 .field("focus_epoch", focus_epoch)
                 .field("reason", reason)
                 .finish(),
-            Body::OutputInfo { width, height, stride, format, scale } => f
+            Body::OutputInfo {
+                width,
+                height,
+                stride,
+                format,
+                scale,
+            } => f
                 .debug_struct("OutputInfo")
                 .field("width", width)
                 .field("height", height)
@@ -611,7 +698,9 @@ impl<'a> Body<'a> {
             }
             Opcode::PING => {
                 exact(body, 8)?;
-                Ok(Body::Ping { cookie: rd64(body, 0) })
+                Ok(Body::Ping {
+                    cookie: rd64(body, 0),
+                })
             }
             Opcode::GOODBYE => {
                 exact(body, 0)?;
@@ -624,7 +713,8 @@ impl<'a> Body<'a> {
                 check_flags(flags, 0)?;
                 let width = rd32(body, 0);
                 let height = rd32(body, 4);
-                if !(1..=MAX_SURFACE_DIM).contains(&width) || !(1..=MAX_SURFACE_DIM).contains(&height)
+                if !(1..=MAX_SURFACE_DIM).contains(&width)
+                    || !(1..=MAX_SURFACE_DIM).contains(&height)
                 {
                     return Err(DecodeError::BadValue);
                 }
@@ -677,7 +767,8 @@ impl<'a> Body<'a> {
                 check_reserved32(body, 12)?;
                 let width = rd32(body, 0);
                 let height = rd32(body, 4);
-                if !(1..=MAX_SURFACE_DIM).contains(&width) || !(1..=MAX_SURFACE_DIM).contains(&height)
+                if !(1..=MAX_SURFACE_DIM).contains(&width)
+                    || !(1..=MAX_SURFACE_DIM).contains(&height)
                 {
                     return Err(DecodeError::BadValue);
                 }
@@ -696,7 +787,8 @@ impl<'a> Body<'a> {
                 check_reserved32(body, 20)?;
                 let width = rd32(body, 8);
                 let height = rd32(body, 12);
-                if !(1..=MAX_SURFACE_DIM).contains(&width) || !(1..=MAX_SURFACE_DIM).contains(&height)
+                if !(1..=MAX_SURFACE_DIM).contains(&width)
+                    || !(1..=MAX_SURFACE_DIM).contains(&height)
                 {
                     return Err(DecodeError::BadValue);
                 }
@@ -815,7 +907,9 @@ impl<'a> Body<'a> {
             }
             Opcode::PONG => {
                 exact(body, 8)?;
-                Ok(Body::Pong { cookie: rd64(body, 0) })
+                Ok(Body::Pong {
+                    cookie: rd64(body, 0),
+                })
             }
             Opcode::ERROR => {
                 need(body, 12)?;
@@ -831,7 +925,9 @@ impl<'a> Body<'a> {
             Opcode::ACK => {
                 exact(body, 8)?;
                 check_reserved32(body, 4)?;
-                Ok(Body::Ack { status: rd32(body, 0) })
+                Ok(Body::Ack {
+                    status: rd32(body, 0),
+                })
             }
             Opcode::SURFACE_CREATED => {
                 require_object(object_id)?;
@@ -1453,8 +1549,7 @@ fn string_len(fixed: usize, len: usize, max: usize) -> Result<usize, DecodeError
 mod tests {
     use super::*;
     use crate::commit::{FLAG_FULL_DAMAGE, MAX_RECTS};
-    use std::vec;
-    use std::vec::Vec;
+    use std::{vec, vec::Vec};
 
     const ALL_OPCODES: [Opcode; 33] = [
         Opcode::HELLO,
@@ -1587,7 +1682,13 @@ mod tests {
     fn batch(count: usize) -> Body<'static> {
         let mut records = [InputRecord::default(); MAX_INPUT_RECORDS];
         if count > 0 {
-            records[0] = record(INPUT_EVENT_POINTER_MOTION, 5, -7, INPUT_FLAG_ABSOLUTE, [0; 16]);
+            records[0] = record(
+                INPUT_EVENT_POINTER_MOTION,
+                5,
+                -7,
+                INPUT_FLAG_ABSOLUTE,
+                [0; 16],
+            );
         }
         if count > 1 {
             let mut text = [0u8; 16];
@@ -1644,9 +1745,7 @@ mod tests {
                 path,
             },
             Body::Ping { cookie: 0 },
-            Body::Ping {
-                cookie: u64::MAX,
-            },
+            Body::Ping { cookie: u64::MAX },
             Body::Goodbye,
             Body::CreateSurface {
                 width: 1,
@@ -1753,7 +1852,10 @@ mod tests {
             Body::Pong {
                 cookie: 0xDEAD_BEEF,
             },
-            Body::Error { code: 1, detail: &[] },
+            Body::Error {
+                code: 1,
+                detail: &[],
+            },
             Body::Error {
                 code: ERROR_INTERNAL,
                 detail,
@@ -2324,12 +2426,18 @@ mod tests {
         let mut out = [0u8; 64];
         let len = body.encode(&mut out).unwrap();
         assert_eq!(len, 16 + 5 + 6);
-        assert_eq!(Body::decode(Opcode::HELLO.value(), 0, &out[..len]), Ok(body));
+        assert_eq!(
+            Body::decode(Opcode::HELLO.value(), 0, &out[..len]),
+            Ok(body)
+        );
 
         // Empty name and path are allowed: exactly 16 bytes.
         let empty = hello(&[], 0);
         assert_eq!(empty.encode(&mut out), Ok(16));
-        assert_eq!(Body::decode(Opcode::HELLO.value(), 0, &out[..16]), Ok(empty));
+        assert_eq!(
+            Body::decode(Opcode::HELLO.value(), 0, &out[..16]),
+            Ok(empty)
+        );
 
         // Declared lengths must sum to the body length exactly.
         let mut one_byte_short = [0u8; 16 + 5 + 6 - 1];
@@ -2509,7 +2617,10 @@ mod tests {
         let beyond_body = Body::RequestWindowAction {
             action: WINDOW_ACTION_LOWER + 1,
         };
-        assert_eq!(beyond_body.encode(&mut [0u8; 8]), Err(DecodeError::BadValue));
+        assert_eq!(
+            beyond_body.encode(&mut [0u8; 8]),
+            Err(DecodeError::BadValue)
+        );
     }
 
     #[test]

@@ -124,11 +124,19 @@ fn run() -> Result<(), &'static str> {
     let avx2 = kernels::init();
     log(&format!(
         "[strate-llm] kernels: {}\n",
-        if avx2 { "AVX2+FMA (asm)" } else { "scalar (no AVX2/FMA or OS state disabled)" }
+        if avx2 {
+            "AVX2+FMA (asm)"
+        } else {
+            "scalar (no AVX2/FMA or OS state disabled)"
+        }
     ));
 
     let (words, bytes) = read_file::<f32>(MODEL_PATH)?;
-    log(&format!("[strate-llm] model {} ({} MiB)\n", MODEL_PATH, bytes >> 20));
+    log(&format!(
+        "[strate-llm] model {} ({} MiB)\n",
+        MODEL_PATH,
+        bytes >> 20
+    ));
     let mut tf = model::Transformer::from_words(words)?;
     let c = tf.config;
     log(&format!("[strate-llm] {:?}\n", c));

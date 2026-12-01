@@ -397,7 +397,12 @@ fn a7_try_send(ctx: &mut Ctx) {
         drained == PORT_QUEUE && empty,
         "",
     );
-    check(ctx, "A7 try_send succeeds once the queue is drained", accepted, "");
+    check(
+        ctx,
+        "A7 try_send succeeds once the queue is drained",
+        accepted,
+        "",
+    );
 }
 
 fn a8_input_exclusive(ctx: &mut Ctx) {
@@ -451,11 +456,7 @@ fn a8_input_exclusive(ctx: &mut Ctx) {
 
 fn a9_grant_to_endpoint(ctx: &mut Ctx) {
     section(ctx, "A9: SYS_HANDLE_GRANT_TO (grant via endpoint)");
-    use strat9_syscall::{
-        data::HandleInfo,
-        number,
-        syscall6,
-    };
+    use strat9_syscall::{data::HandleInfo, number, syscall6};
 
     const PROT_READ: usize = 1;
     const PROT_WRITE: usize = 2;

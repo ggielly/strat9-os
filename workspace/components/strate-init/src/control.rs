@@ -31,16 +31,16 @@
 //! text (truncated to the 1008-byte payload).
 //!
 //! Commands:
-//! * `list` — one `name pid state restarts` line per supervised strate.
-//! * `status <name>` — the `list` line plus `last=<exit kind>`.
-//! * `start <name>` / `stop <name>` / `restart <name>` — mutate one child.
-//! * `reload` — re-read `/initfs/silo.toml`, rebuild the plan and apply the
+//! * `list` : one `name pid state restarts` line per supervised strate.
+//! * `status <name>` : the `list` line plus `last=<exit kind>`.
+//! * `start <name>` / `stop <name>` / `restart <name>` : mutate one child.
+//! * `reload` : re-read `/initfs/silo.toml`, rebuild the plan and apply the
 //!   add/remove diff. A running silo whose plan changed is reconfigured in
 //!   place: it is stopped, the new config and grant set are applied to the
 //!   same silo handle, then its strates are restarted. Zero-downtime is not
 //!   possible without task migration, so the silo is briefly down.
-//! * `shutdown` — stop every child in reverse plan order, then power off.
-//! * `reboot` — stop every child in reverse plan order, then reset.
+//! * `shutdown` : stop every child in reverse plan order, then power off.
+//! * `reboot` : stop every child in reverse plan order, then reset.
 //!
 //! # Authorization (approximation)
 //!

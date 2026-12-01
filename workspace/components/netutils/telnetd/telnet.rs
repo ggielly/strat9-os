@@ -116,9 +116,15 @@ fn color_from_term(name: &str) -> ColorMode {
     if n.contains("dumb") || n == "unknown" || n.contains("vt52") || n.contains("network") {
         return ColorMode::None;
     }
-    if n.contains("256") || n.contains("truecolor") || n.contains("direct") || n.contains("kitty")
-        || n.contains("alacritty") || n.contains("wezterm") || n.contains("foot")
-        || n.contains("tmux") || n.contains("screen-256")
+    if n.contains("256")
+        || n.contains("truecolor")
+        || n.contains("direct")
+        || n.contains("kitty")
+        || n.contains("alacritty")
+        || n.contains("wezterm")
+        || n.contains("foot")
+        || n.contains("tmux")
+        || n.contains("screen-256")
     {
         return ColorMode::Xterm256;
     }
@@ -190,7 +196,9 @@ impl Session {
         out.style(Style::Reset);
         out.text("Type ");
         out.styled(Style::Ok, "help");
-        out.text(" for commands. Tab completes, \u{2191}/\u{2193} browse history, Ctrl-C cancels.\n\n");
+        out.text(
+            " for commands. Tab completes, \u{2191}/\u{2193} browse history, Ctrl-C cancels.\n\n",
+        );
         self.draw_prompt(out);
         out.flush();
     }
@@ -511,9 +519,13 @@ impl Session {
     }
 
     fn csi_key(&mut self, out: &mut Out, fin: u8) {
-        let param = self.csi.iter().take_while(|c| c.is_ascii_digit()).fold(0u32, |a, &c| {
-            a.saturating_mul(10).saturating_add((c - b'0') as u32)
-        });
+        let param = self
+            .csi
+            .iter()
+            .take_while(|c| c.is_ascii_digit())
+            .fold(0u32, |a, &c| {
+                a.saturating_mul(10).saturating_add((c - b'0') as u32)
+            });
         match fin {
             b'A' => {
                 if self.history.is_empty() || self.hist_idx == 0 {

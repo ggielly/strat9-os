@@ -309,9 +309,7 @@ fn build_user_thread_task(
         trampoline_stack_top: core::sync::atomic::AtomicU64::new(0),
         trampoline_arg0: core::sync::atomic::AtomicU64::new(0),
         ticks: core::sync::atomic::AtomicU64::new(0),
-        sched_policy: core::sync::atomic::AtomicU32::new(
-            parent.sched_policy().to_raw(),
-        ),
+        sched_policy: core::sync::atomic::AtomicU32::new(parent.sched_policy().to_raw()),
         home_cpu: core::sync::atomic::AtomicUsize::new(usize::MAX),
         last_cpu: core::sync::atomic::AtomicUsize::new(usize::MAX),
         affinity_mask: core::sync::atomic::AtomicU64::new(

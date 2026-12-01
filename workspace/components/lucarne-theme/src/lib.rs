@@ -24,7 +24,7 @@
 //!
 //! A theme is **desktop policy**: Lucarne and its applications select one and
 //! paint their own chrome with it. `vasistas` and `vasistas-backend` never link
-//! this crate — the compositor/backend remains a bounded shared-pixel and DMG2
+//! this crate : the compositor/backend remains a bounded shared-pixel and DMG2
 //! encoder (§2.1 of `docs/GUI_AUDIT_2026-11.md`). The crate is dependency-free,
 //! `no_std` and allocation-free: a theme draws into any clipped pixel target.
 
@@ -276,7 +276,7 @@ pub const CDE_METRICS: serenity::Metrics = serenity::Metrics {
     button: cde::SYS_BTN,
 };
 
-/// The CDE / Motif look (ported from the AIX X11.Dt reverse).
+/// The CDE / Motif look (ported from the AIX X11.Dt).
 #[derive(Clone, Copy, Default)]
 pub struct Cde;
 
