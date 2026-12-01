@@ -236,12 +236,7 @@ impl Default for KbdNormalizer {
 /// Emits `POINTER_MOTION` (`value` = dx, `code` = dy), one `POINTER_BUTTON`
 /// per changed bit among `0..=2`, and `POINTER_AXIS` (code 0) when the wheel
 /// moved.
-pub fn mouse_packet(
-    packet: &[u8; 7],
-    prev_buttons: &mut u8,
-    seq: &mut u64,
-    out: &mut EventSink,
-) {
+pub fn mouse_packet(packet: &[u8; 7], prev_buttons: &mut u8, seq: &mut u64, out: &mut EventSink) {
     let dx = i16::from_le_bytes([packet[0], packet[1]]);
     let dy = i16::from_le_bytes([packet[2], packet[3]]);
     let buttons = packet[5];

@@ -215,14 +215,23 @@ pub fn utimens(path: &str, times: Option<[TimeSpec; 2]>) -> Res<()> {
     // SAFETY: `path` and (when present) `times` outlive the call; the kernel
     // validates both user pointers.
     unsafe {
-        strat9_syscall::syscall4(number::SYS_UTIMENSAT, path.as_ptr() as usize, path.len(), ptr, 0)
+        strat9_syscall::syscall4(
+            number::SYS_UTIMENSAT,
+            path.as_ptr() as usize,
+            path.len(),
+            ptr,
+            0,
+        )
     }
     .map(|_| ())
 }
 
 /// Wall-clock time (`CLOCK_REALTIME`).
 pub fn now() -> TimeSpec {
-    let mut ts = TimeSpec { tv_sec: 0, tv_nsec: 0 };
+    let mut ts = TimeSpec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
     let _ = call::clock_gettime(0, &mut ts);
     ts
 }
@@ -333,7 +342,14 @@ pub fn format_time(secs: i64) -> String {
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let (y, m, d) = civil_from_days(days);
-    alloc::format!("{:04}-{:02}-{:02} {:02}:{:02}", y, m, d, rem / 3600, (rem % 3600) / 60)
+    alloc::format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        y,
+        m,
+        d,
+        rem / 3600,
+        (rem % 3600) / 60
+    )
 }
 
 /// `YYYY-MM-DD HH:MM:SS.nnnnnnnnn` (UTC) for a timestamp.

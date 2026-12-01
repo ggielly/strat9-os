@@ -29,9 +29,9 @@
 //! - `/dev/vasistas/` VFS scheme (display.vesa)
 //! - Graphics adapter trait for multi-display support
 
-pub mod vasistas_scheme;
 pub mod framebuffer;
 pub mod graphics_adapter;
+pub mod vasistas_scheme;
 
 pub use framebuffer::{Framebuffer, FramebufferInfo, FramebufferSource, RgbColor};
 pub use graphics_adapter::{

@@ -24,9 +24,7 @@
 //!
 //! The body length is exactly `8 + 48 * count`, with `count <= 16`.
 
-use crate::constants::*;
-use crate::error::InputError;
-use crate::record::InputRecord;
+use crate::{constants::*, error::InputError, record::InputRecord};
 
 /// A decoded input batch. Fixed capacity: no allocation.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]

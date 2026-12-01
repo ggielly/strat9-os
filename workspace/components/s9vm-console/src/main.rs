@@ -99,9 +99,9 @@ use core::{
     fmt::{self, Write as _},
     panic::PanicInfo,
 };
-use strat9_syscall::{call, data::TimeSpec, error::Error, flag};
 use input_client::{Client, Poll};
 use input_protocol::{INPUT_EVENT_TEXT, INPUT_TEXT_LEN};
+use strat9_syscall::{call, data::TimeSpec, error::Error, flag};
 
 /// Snapshot of the engine state (kernel-generated text).
 const PATH_INFO: &str = "/dev/vmm/info";
@@ -622,10 +622,7 @@ fn run() -> usize {
                             if byte == KEY_CONTROL_PULSE || byte == KEY_CONTROL_PULSE_CTRL {
                                 control_pulse(world_id);
                             } else if byte == KEY_DETACH {
-                                let _ = writeln!(
-                                    output,
-                                    "[s9vm-console] Ctrl-D; detaching"
-                                );
+                                let _ = writeln!(output, "[s9vm-console] Ctrl-D; detaching");
                                 return EXIT_OK;
                             } else if forwarded_len < INPUT_TEXT_LEN {
                                 forwarded[forwarded_len] = byte;

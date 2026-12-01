@@ -18,8 +18,7 @@
 //! `INPUTD_MSG_BATCH` carries exactly [`crate::InputBatch::encode`] bytes;
 //! this module owns the request/ack/reset/focus payloads around it.
 
-use crate::constants::*;
-use crate::error::InputError;
+use crate::{constants::*, error::InputError};
 
 /// `Subscribe` payload.
 ///

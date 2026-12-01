@@ -1456,8 +1456,9 @@ pub fn handle_interrupt() {
                                                     // SAFETY: buf/actual_len describe the
                                                     // transfer buffer filled by the ring and
                                                     // stay valid for the duration of the call.
-                                                    let data =
-                                                        core::slice::from_raw_parts(buf, actual_len);
+                                                    let data = core::slice::from_raw_parts(
+                                                        buf, actual_len,
+                                                    );
                                                     crate::hardware::usb::btusb::on_transfer(
                                                         slot_id, ep_id, data,
                                                     );

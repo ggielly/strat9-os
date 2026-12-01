@@ -100,7 +100,12 @@ fn wait_for_network() {
 fn open_listener() -> usize {
     let mut retries = 0u32;
     loop {
-        match call::openat(0, TELNET_PORT_PATH, flag::OpenFlags::RDWR.bits() as usize, 0) {
+        match call::openat(
+            0,
+            TELNET_PORT_PATH,
+            flag::OpenFlags::RDWR.bits() as usize,
+            0,
+        ) {
             Ok(fd) => {
                 log("[telnetd] listening on :23\n");
                 return fd;

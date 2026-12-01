@@ -43,7 +43,12 @@ struct Cmd {
 }
 
 const fn cmd(name: &'static str, usage: &'static str, help: &'static str, run: CmdFn) -> Cmd {
-    Cmd { name, usage, help, run }
+    Cmd {
+        name,
+        usage,
+        help,
+        run,
+    }
 }
 
 /// Command table (also drives `help` and Tab completion).
@@ -51,36 +56,91 @@ static COMMANDS: &[Cmd] = &[
     cmd("help", "[cmd]", "show this help", cmd_help),
     cmd("pwd", "", "print working directory", cmd_pwd),
     cmd("cd", "[dir]", "change directory", cmd_cd),
-    cmd("ls", "[-l] [-a] [-1] [path...]", "list directory contents", cmd_ls),
+    cmd(
+        "ls",
+        "[-l] [-a] [-1] [path...]",
+        "list directory contents",
+        cmd_ls,
+    ),
     cmd("cat", "<file...>", "print files", cmd_cat),
     cmd("head", "[-n N] <file>", "first lines of a file", cmd_head),
     cmd("tail", "[-n N] <file>", "last lines of a file", cmd_tail),
     cmd("wc", "<file...>", "count lines, words and bytes", cmd_wc),
-    cmd("grep", "[-i] [-n] [-v] <pat> <file...>", "search for text", cmd_grep),
-    cmd("hexdump", "<file> [offset] [len]", "hex + ASCII dump", cmd_hexdump),
+    cmd(
+        "grep",
+        "[-i] [-n] [-v] <pat> <file...>",
+        "search for text",
+        cmd_grep,
+    ),
+    cmd(
+        "hexdump",
+        "<file> [offset] [len]",
+        "hex + ASCII dump",
+        cmd_hexdump,
+    ),
     cmd("stat", "<path...>", "file metadata", cmd_stat),
     cmd("tree", "[-a] [-L depth] [path]", "directory tree", cmd_tree),
     cmd("mkdir", "[-p] <dir...>", "create directories", cmd_mkdir),
-    cmd("touch", "[-t unix-secs] <file...>", "create files / update their timestamps", cmd_touch),
+    cmd(
+        "touch",
+        "[-t unix-secs] <file...>",
+        "create files / update their timestamps",
+        cmd_touch,
+    ),
     cmd("date", "", "current UTC date and time", cmd_date),
-    cmd("rm", "[-r] [-f] <path...>", "remove files / directories", cmd_rm),
+    cmd(
+        "rm",
+        "[-r] [-f] <path...>",
+        "remove files / directories",
+        cmd_rm,
+    ),
     cmd("rmdir", "<dir...>", "remove empty directories", cmd_rmdir),
     cmd("mv", "<src> <dst>", "move / rename", cmd_mv),
     cmd("cp", "[-r] <src> <dst>", "copy files / directories", cmd_cp),
-    cmd("chmod", "<octal-mode> <path...>", "change permission bits", cmd_chmod),
+    cmd(
+        "chmod",
+        "<octal-mode> <path...>",
+        "change permission bits",
+        cmd_chmod,
+    ),
     cmd("ln", "<existing> <link>", "create a hard link", cmd_ln),
-    cmd("write", "<file> <text...>", "overwrite a file with text", cmd_write),
-    cmd("append", "<file> <text...>", "append text to a file", cmd_append),
-    cmd("echo", "[-n] [text...]", "print text (supports > and >>)", cmd_echo),
+    cmd(
+        "write",
+        "<file> <text...>",
+        "overwrite a file with text",
+        cmd_write,
+    ),
+    cmd(
+        "append",
+        "<file> <text...>",
+        "append text to a file",
+        cmd_append,
+    ),
+    cmd(
+        "echo",
+        "[-n] [text...]",
+        "print text (supports > and >>)",
+        cmd_echo,
+    ),
     cmd("df", "", "mount points and their status", cmd_df),
     cmd("mount", "", "list mount points", cmd_df),
     cmd("ip", "", "show IPv4 address", cmd_ip),
     cmd("net", "", "show network configuration", cmd_net),
     cmd("history", "", "command history", cmd_history),
     cmd("term", "", "terminal information", cmd_term),
-    cmd("color", "[auto|16|256|off]", "choose the color mode", cmd_color),
+    cmd(
+        "color",
+        "[auto|16|256|off]",
+        "choose the color mode",
+        cmd_color,
+    ),
     cmd("clear", "", "clear the screen", cmd_clear),
-    cmd("exit", "", "close the session (also: quit, logout)", cmd_noop),
+    cmd(
+        "exit",
+        "",
+        "close the session (also: quit, logout)",
+        cmd_noop,
+    ),
 ];
 
 fn cmd_noop(_: &mut Session, _: &mut Out, _: &[String]) {}
@@ -195,7 +255,10 @@ pub fn run_line(sess: &mut Session, out: &mut Out, line: &str) -> bool {
             Tok::Redir { append } => match it.next() {
                 Some(Tok::Word(p)) => redirect = Some((p, append)),
                 _ => {
-                    out.error("shell", format_args!("syntax error: missing file after '>'"));
+                    out.error(
+                        "shell",
+                        format_args!("syntax error: missing file after '>'"),
+                    );
                     return true;
                 }
             },
@@ -217,7 +280,11 @@ pub fn run_line(sess: &mut Session, out: &mut Out, line: &str) -> bool {
     let mut redirect_fd = None;
     if let Some((path, append)) = redirect {
         let abs = sys::resolve(&sess.cwd, &path);
-        let mode = if append { OpenFlags::APPEND } else { OpenFlags::TRUNCATE };
+        let mode = if append {
+            OpenFlags::APPEND
+        } else {
+            OpenFlags::TRUNCATE
+        };
         match sys::open(&abs, OpenFlags::WRITE | OpenFlags::CREATE | mode) {
             Ok(fd) => {
                 out.set_redirect(Some(fd));
@@ -254,7 +321,11 @@ pub struct Cand {
 
 /// Returns `(token_start, candidates)` for the text before the cursor.
 pub fn complete(cwd: &str, line: &[u8]) -> (usize, Vec<Cand>) {
-    let start = line.iter().rposition(|&b| b == b' ').map(|i| i + 1).unwrap_or(0);
+    let start = line
+        .iter()
+        .rposition(|&b| b == b' ')
+        .map(|i| i + 1)
+        .unwrap_or(0);
     let Ok(token) = core::str::from_utf8(&line[start..]) else {
         return (start, Vec::new());
     };
@@ -305,7 +376,11 @@ pub fn complete(cwd: &str, line: &[u8]) -> (usize, Vec<Cand>) {
             if is_dir {
                 label.push('/');
             }
-            cands.push(Cand { name: full, label, is_dir });
+            cands.push(Cand {
+                name: full,
+                label,
+                is_dir,
+            });
         }
     }
     (start, cands)
@@ -474,7 +549,11 @@ fn cmd_ls(sess: &mut Session, out: &mut Out, args: &[String]) {
     let all = flags.contains('a');
     let single = flags.contains('1') || out.redirected();
     let width = sess.term.cols as usize;
-    let targets: Vec<&str> = if ops.is_empty() { alloc::vec!["."] } else { ops };
+    let targets: Vec<&str> = if ops.is_empty() {
+        alloc::vec!["."]
+    } else {
+        ops
+    };
     let multi = targets.len() > 1;
 
     for (n, t) in targets.iter().enumerate() {
@@ -679,7 +758,11 @@ fn cmd_wc(sess: &mut Session, out: &mut Out, args: &[String]) {
         }
     }
     if args.len() > 1 {
-        let _ = write!(out, "{:>8} {:>8} {:>8} total\n", totals.0, totals.1, totals.2);
+        let _ = write!(
+            out,
+            "{:>8} {:>8} {:>8} total\n",
+            totals.0, totals.1, totals.2
+        );
     }
 }
 
@@ -691,7 +774,11 @@ fn cmd_grep(sess: &mut Session, out: &mut Out, args: &[String]) {
     let icase = flags.contains('i');
     let numbers = flags.contains('n');
     let invert = flags.contains('v');
-    let pattern = if icase { ops[0].to_ascii_lowercase() } else { String::from(ops[0]) };
+    let pattern = if icase {
+        ops[0].to_ascii_lowercase()
+    } else {
+        String::from(ops[0])
+    };
     let files = &ops[1..];
     let multi = files.len() > 1;
 
@@ -709,7 +796,11 @@ fn cmd_grep(sess: &mut Session, out: &mut Out, args: &[String]) {
             if out.stop() {
                 return;
             }
-            let hay = if icase { line.to_ascii_lowercase() } else { String::from(line) };
+            let hay = if icase {
+                line.to_ascii_lowercase()
+            } else {
+                String::from(line)
+            };
             let found = hay.contains(pattern.as_str());
             if found == invert {
                 continue;
@@ -746,7 +837,11 @@ fn cmd_hexdump(sess: &mut Session, out: &mut Out, args: &[String]) {
         return usage(out, "hexdump");
     };
     let offset: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-    let len: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(256).min(64 * 1024);
+    let len: usize = args
+        .get(2)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(256)
+        .min(64 * 1024);
     let path = sys::resolve(&sess.cwd, file);
     let data = match sys::read_file(&path, offset.saturating_add(len)) {
         Ok(d) => d,
@@ -774,7 +869,11 @@ fn cmd_hexdump(sess: &mut Session, out: &mut Out, args: &[String]) {
         out.style(Style::Ok);
         out.text(" |");
         for &b in chunk {
-            let c = if (0x20..0x7f).contains(&b) { b as char } else { '.' };
+            let c = if (0x20..0x7f).contains(&b) {
+                b as char
+            } else {
+                '.'
+            };
             let _ = out.write_char(c);
         }
         out.text("|");
@@ -804,17 +903,36 @@ fn cmd_stat(sess: &mut Session, out: &mut Out, args: &[String]) {
                 let rows: [(&str, String); 10] = [
                     ("File", path.clone()),
                     ("Type", String::from(kind)),
-                    ("Size", alloc::format!("{} bytes ({} blocks)", st.st_size, st.st_blocks)),
+                    (
+                        "Size",
+                        alloc::format!("{} bytes ({} blocks)", st.st_size, st.st_blocks),
+                    ),
                     (
                         "Mode",
-                        alloc::format!("{:04o} ({})", st.st_mode & 0o7777, sys::format_mode(st.st_mode)),
+                        alloc::format!(
+                            "{:04o} ({})",
+                            st.st_mode & 0o7777,
+                            sys::format_mode(st.st_mode)
+                        ),
                     ),
                     ("Links", alloc::format!("{}", st.st_nlink)),
                     ("Inode", alloc::format!("{}", st.st_ino)),
-                    ("Owner", alloc::format!("uid={} gid={}", st.st_uid, st.st_gid)),
-                    ("Access", sys::format_time_full(st.st_atime.tv_sec, st.st_atime.tv_nsec)),
-                    ("Modify", sys::format_time_full(st.st_mtime.tv_sec, st.st_mtime.tv_nsec)),
-                    ("Change", sys::format_time_full(st.st_ctime.tv_sec, st.st_ctime.tv_nsec)),
+                    (
+                        "Owner",
+                        alloc::format!("uid={} gid={}", st.st_uid, st.st_gid),
+                    ),
+                    (
+                        "Access",
+                        sys::format_time_full(st.st_atime.tv_sec, st.st_atime.tv_nsec),
+                    ),
+                    (
+                        "Modify",
+                        sys::format_time_full(st.st_mtime.tv_sec, st.st_mtime.tv_nsec),
+                    ),
+                    (
+                        "Change",
+                        sys::format_time_full(st.st_ctime.tv_sec, st.st_ctime.tv_nsec),
+                    ),
                 ];
                 for (k, v) in rows {
                     out.styled(Style::Head, &alloc::format!("  {:<7}", k));
@@ -964,7 +1082,10 @@ fn cmd_touch(sess: &mut Session, out: &mut Out, args: &[String]) {
         return usage(out, "touch");
     }
     let times = explicit.map(|s| {
-        let t = strat9_syscall::data::TimeSpec { tv_sec: s, tv_nsec: 0 };
+        let t = strat9_syscall::data::TimeSpec {
+            tv_sec: s,
+            tv_nsec: 0,
+        };
         [t, t]
     });
     for a in files {
@@ -1054,7 +1175,10 @@ fn cmd_rmdir(sess: &mut Session, out: &mut Out, args: &[String]) {
 /// Stream-copy one file.
 fn copy_file(out: &mut Out, src: &str, dst: &str) -> Result<(), Error> {
     let sfd = sys::open(src, OpenFlags::READ)?;
-    let dfd = match sys::open(dst, OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE) {
+    let dfd = match sys::open(
+        dst,
+        OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE,
+    ) {
         Ok(fd) => fd,
         Err(e) => {
             let _ = call::close(sfd);
@@ -1189,7 +1313,11 @@ fn write_text(sess: &Session, out: &mut Out, cmd: &str, args: &[String], append:
     }
     let path = sys::resolve(&sess.cwd, &args[0]);
     let text = args[1..].join(" ");
-    let mode = if append { OpenFlags::APPEND } else { OpenFlags::TRUNCATE };
+    let mode = if append {
+        OpenFlags::APPEND
+    } else {
+        OpenFlags::TRUNCATE
+    };
     match sys::open(&path, OpenFlags::WRITE | OpenFlags::CREATE | mode) {
         Ok(fd) => {
             if sys::write_all(fd, text.as_bytes()) {
@@ -1232,7 +1360,10 @@ fn cmd_df(_: &mut Session, out: &mut Out, _: &[String]) {
         Ok(e) => e,
         Err(e) => return path_err(out, "df", "/", e),
     };
-    out.styled(Style::Head, &alloc::format!("{:<20} {}\n", "Mount", "Status"));
+    out.styled(
+        Style::Head,
+        &alloc::format!("{:<20} {}\n", "Mount", "Status"),
+    );
     for e in &entries {
         let path = sys::join("/", &e.name);
         out.style(Style::Dir);
@@ -1289,7 +1420,11 @@ fn cmd_history(sess: &mut Session, out: &mut Out, _: &[String]) {
 }
 
 fn cmd_term(sess: &mut Session, out: &mut Out, _: &[String]) {
-    let name = if sess.term.name.is_empty() { "(not reported)" } else { sess.term.name.as_str() };
+    let name = if sess.term.name.is_empty() {
+        "(not reported)"
+    } else {
+        sess.term.name.as_str()
+    };
     let mode = match out.color {
         ColorMode::None => "off",
         ColorMode::Ansi => "16 colors",

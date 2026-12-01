@@ -33,8 +33,8 @@
 
 use alloc::vec::Vec;
 
-use terminal_core::Cell;
 use strat9_syscall::{call, number, syscall6};
+use terminal_core::Cell;
 
 const GLYPH_W: usize = 8;
 const GLYPH_H: usize = 16;

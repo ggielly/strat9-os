@@ -25,8 +25,7 @@
 //! | 24     | `value`        | i32  |
 //! | 28     | `flags`        | u32  |
 
-use crate::constants::*;
-use crate::error::InputError;
+use crate::{constants::*, error::InputError};
 
 /// One normalized input event.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]

@@ -33,8 +33,10 @@
 //! instructions) and 28-7 (EPT violations), the ones the replay code
 //! ([`super::emulate`]) decodes.
 
-use super::exit::{self, ExitReason};
-use super::svm_vmcb::{exit_code, IoExit, NestedFault};
+use super::{
+    exit::{self, ExitReason},
+    svm_vmcb::{exit_code, IoExit, NestedFault},
+};
 
 /// Reason number reported for a `#VMEXIT` code, in the VT-x numbering.
 ///
@@ -122,13 +124,13 @@ pub const fn npf_qualification(fault: &NestedFault) -> u64 {
 /// qualify; `0` means "unknown, the caller must decode".
 pub const fn fixed_instruction_length(code: u64) -> u32 {
     match code {
-        exit_code::CPUID => 2,  // 0F A2
-        exit_code::MSR => 2,    // 0F 30 / 0F 32
-        exit_code::HLT => 1,    // F4
-        exit_code::RDTSC => 2,  // 0F 31
-        exit_code::RDTSCP => 3, // 0F 01 F9
+        exit_code::CPUID => 2,   // 0F A2
+        exit_code::MSR => 2,     // 0F 30 / 0F 32
+        exit_code::HLT => 1,     // F4
+        exit_code::RDTSC => 2,   // 0F 31
+        exit_code::RDTSCP => 3,  // 0F 01 F9
         exit_code::VMMCALL => 3, // 0F 01 D9
-        exit_code::XSETBV => 3, // 0F 01 D1
+        exit_code::XSETBV => 3,  // 0F 01 D1
         exit_code::WBINVD | exit_code::INVD => 2,
         exit_code::PAUSE => 2, // F3 90
         _ => 0,
