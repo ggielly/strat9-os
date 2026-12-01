@@ -906,7 +906,7 @@ impl Desktop {
                     return self.open(kind_for_icon(icon.name), icon.name);
                 }
             }
-            // Win95: desktop icons — single click selects, double click
+            // Win95: desktop icons : single click selects, double click
             // launches, and clicking the empty desktop deselects.
             if THEME == ThemeKind::Win95 {
                 if let Some(icon) = win95::desktop_icon_at(px, py) {

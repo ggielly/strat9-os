@@ -925,7 +925,11 @@ impl NetworkStrate {
             count += 1;
             next += 1;
         }
-        let next_cursor = if next >= NET_ROOT_ENTRIES.len() { u16::MAX } else { next as u16 };
+        let next_cursor = if next >= NET_ROOT_ENTRIES.len() {
+            u16::MAX
+        } else {
+            next as u16
+        };
         reply.payload[0..4].copy_from_slice(&0u32.to_le_bytes());
         reply.payload[4..6].copy_from_slice(&next_cursor.to_le_bytes());
         reply.payload[6] = count;

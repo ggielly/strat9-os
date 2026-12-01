@@ -283,9 +283,9 @@ fn parse_size(s: &str) -> Option<u64> {
 
 /// Boot profile selected by the target machine.
 ///
-/// * `Full` — everything the configuration declares.
-/// * `Minimal` — keeps the system families `SYS`, `DRV`, `FS` and `NET`.
-/// * `Rescue` — keeps `SYS` plus the silos named in the admin allowlist.
+/// * `Full` : everything the configuration declares.
+/// * `Minimal` : keeps the system families `SYS`, `DRV`, `FS` and `NET`.
+/// * `Rescue` : keeps `SYS` plus the silos named in the admin allowlist.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Profile {
     #[default]

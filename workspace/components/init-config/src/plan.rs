@@ -608,7 +608,7 @@ fn cycle_groups(
 /// A wasm app names a runtime strate in `target_strate`; the service label is
 /// that runtime's own `target_strate`. If the runtime is not seen earlier in
 /// the list, the app's raw target is used, and an empty label falls back to
-/// `"default"` — matching the historic execution loop.
+/// `"default"` : matching the historic execution loop.
 fn plan_strates(
     strates: &[crate::model::StrateDef],
     restart: RestartPolicy,

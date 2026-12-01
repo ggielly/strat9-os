@@ -1,7 +1,7 @@
 //! `OPCODE_STAT` on the `/bus` scheme: handles report the same
 //! directory/file nature that `OPCODE_OPEN` advertised, with sane modes.
 
-use strat9_bus_drivers::{scheme::BusSchemeServer, simple_pm_bus::SimplePmBus, BusDriver};
+use strat9_bus_drivers::{BusDriver, scheme::BusSchemeServer, simple_pm_bus::SimplePmBus};
 use strat9_syscall::data::StatReply;
 
 const OPCODE_STAT: u32 = 0x0B;
@@ -41,7 +41,13 @@ fn stat_matches_open_directory_flag() {
     drivers.push(("simple-pm-bus".into(), Box::new(d)));
     let mut server = BusSchemeServer::new(drivers, 0);
 
-    for path in ["", "pci", "simple-pm-bus", "simple-pm-bus/status", "pci/count"] {
+    for path in [
+        "",
+        "pci",
+        "simple-pm-bus",
+        "simple-pm-bus/status",
+        "pci/count",
+    ] {
         let (id, flags) = open(&mut server, 1, path);
         let st = stat(&mut server, 1, id).unwrap_or_else(|e| panic!("stat {path}: {e}"));
         let is_dir = flags & IPC_FILE_FLAG_DIRECTORY != 0;
@@ -59,7 +65,10 @@ fn stat_matches_open_directory_flag() {
 fn stat_rejects_foreign_and_unknown_handles() {
     let mut server = BusSchemeServer::new(Vec::new(), 0);
     let (id, _) = open(&mut server, 1, "");
-    assert!(stat(&mut server, 2, id).is_err(), "other sender must not stat");
+    assert!(
+        stat(&mut server, 2, id).is_err(),
+        "other sender must not stat"
+    );
     assert!(stat(&mut server, 1, 0xdead).is_err());
 }
 

@@ -1275,7 +1275,7 @@ fn serve_port(
 ) -> bool {
     // Classify the port once. `handle_port_exit` and `handle_string_port`
     // already called `Devices::handles_port`, so probing every device model
-    // again here re-derived the same answer on every legacy exit — the table is
+    // again here re-derived the same answer on every legacy exit : the table is
     // now the only source of that decision.
     let kind = match port_kind(access.port) {
         Some(kind) => kind,

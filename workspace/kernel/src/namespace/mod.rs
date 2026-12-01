@@ -26,11 +26,7 @@
 
 pub mod v2;
 
-use crate::{
-    process::Pid,
-    sync::SpinLock,
-    syscall::error::SyscallError,
-};
+use crate::{process::Pid, sync::SpinLock, syscall::error::SyscallError};
 use alloc::{
     collections::BTreeMap,
     string::{String, ToString},
@@ -67,7 +63,8 @@ pub fn bind(path: &str, port_id: u64, owner: Pid) -> Result<(), SyscallError> {
         return Err(SyscallError::InvalidArgument);
     }
     let mut ns = NAMESPACE.lock();
-    ns.bindings.insert(path.to_string(), Binding { port_id, owner });
+    ns.bindings
+        .insert(path.to_string(), Binding { port_id, owner });
     Ok(())
 }
 

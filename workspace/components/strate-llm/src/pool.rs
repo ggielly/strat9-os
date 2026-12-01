@@ -84,13 +84,25 @@ static POOL: Pool = Pool {
 
 fn futex_wait(word: &AtomicU32, seen: u32) {
     unsafe {
-        let _ = call::futex(word.as_ptr() as *mut i32, FUTEX_WAIT, seen as i32, 0, core::ptr::null_mut());
+        let _ = call::futex(
+            word.as_ptr() as *mut i32,
+            FUTEX_WAIT,
+            seen as i32,
+            0,
+            core::ptr::null_mut(),
+        );
     }
 }
 
 fn futex_wake(word: &AtomicU32, count: i32) {
     unsafe {
-        let _ = call::futex(word.as_ptr() as *mut i32, FUTEX_WAKE, count, 0, core::ptr::null_mut());
+        let _ = call::futex(
+            word.as_ptr() as *mut i32,
+            FUTEX_WAKE,
+            count,
+            0,
+            core::ptr::null_mut(),
+        );
     }
 }
 
@@ -100,12 +112,14 @@ fn spin(mut ready: impl FnMut() -> bool) -> bool {
     for _ in 0..budget {
         if ready() {
             let c = POOL.ceiling.load(Ordering::Relaxed);
-            POOL.budget.store((budget + budget / 4 + 1).min(c), Ordering::Relaxed);
+            POOL.budget
+                .store((budget + budget / 4 + 1).min(c), Ordering::Relaxed);
             return true;
         }
         core::hint::spin_loop();
     }
-    POOL.budget.store((budget / 2).max(SPIN_MIN), Ordering::Relaxed);
+    POOL.budget
+        .store((budget / 2).max(SPIN_MIN), Ordering::Relaxed);
     ready()
 }
 
@@ -153,7 +167,11 @@ extern "C" fn worker_entry(index: usize) -> ! {
 /// Start `threads - 1` workers (the caller is worker 0). Returns the count.
 pub fn init(threads: usize) -> usize {
     let threads = threads.clamp(1, MAX_THREADS);
-    let ceiling = if hypervisor_present() { SPIN_VIRT } else { SPIN_MAX };
+    let ceiling = if hypervisor_present() {
+        SPIN_VIRT
+    } else {
+        SPIN_MAX
+    };
     POOL.ceiling.store(ceiling, Ordering::Relaxed);
     POOL.budget.store(ceiling, Ordering::Relaxed);
     let mut started = 1;
@@ -187,7 +205,11 @@ pub unsafe fn run(func: JobFn, arg: usize) {
     }
     POOL.job_func.store(func as usize, Ordering::Release);
     POOL.job_arg.store(arg, Ordering::Release);
-    let g = POOL.generation.0.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    let g = POOL
+        .generation
+        .0
+        .fetch_add(1, Ordering::SeqCst)
+        .wrapping_add(1);
     if POOL.sleepers.0.load(Ordering::SeqCst) != 0 {
         futex_wake(&POOL.generation.0, i32::MAX);
     }
