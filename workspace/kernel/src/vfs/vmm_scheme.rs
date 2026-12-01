@@ -48,7 +48,7 @@
 //!   <id>/control       write-only text command file (`pause`, `resume`)
 //! ```
 //!
-//! # Control semantics (capability-free by design)
+//! # Control semantics (capability-gated)
 //!
 //! `<id>/control` is a **write-only** device file that accepts exactly two
 //! text commands, with trailing ASCII whitespace ignored:
@@ -62,12 +62,11 @@
 //! opened yields [`SyscallError::NotFound`]; `read` is refused with
 //! [`SyscallError::PermissionDenied`].
 //!
-//! This file is deliberately **capability-free**: it is only reachable through
-//! the kernel-provided `/dev/vmm` mirror, and it can neither create, configure
-//! nor destroy a world. The `SYS_VMM_*` syscalls remain authoritative for
-//! lifecycle operations, so a future command added here must similarly stay
-//! within a diagnostic/pause-resume/run-request scope and must never bypass the
-//! syscall capability checks.
+//! Opening and using a world file requires the caller's live
+//! `ResourceType::Vmm` capability for that world. Reads require `read`,
+//! writes require `write`, and `<id>/control` requires `write`; the scheme
+//! root's `/control` requires silo administration. Paths and `unveil` rules
+//! are never treated as authorization.
 //!
 //! `/control` (the scheme root's write-only file) is the management front-end
 //! entry point: `start <id>` resumes the world and posts one `RUN` on every
@@ -95,12 +94,13 @@
 //! front-end can retry later.
 //!
 //! `<id>/disk` is a **raw, byte-addressed view of the world's block device**.
-//! Reads and writes use the file's current offset (advanced per call); a read
-//! stops at the end of the disk and returns 0, and a write is short when the
-//! disk ends. This is a debug/import/export path, not a coherency protocol:
-//! host I/O is not synchronized with the guest's own virtio requests. Pause
-//! the world (`SYS_VMM_PAUSE`) before reading or writing the disk image if the
-//! guest can touch its block device concurrently.
+//! Normal reads and writes use the `OpenFile` offset (advanced by the VFS);
+//! `pread`/`pwrite` use their explicit offset and do not change it. The scheme
+//! keeps no second cursor. A read stops at the end of the disk and returns 0,
+//! and a write is short when the disk ends. This is a debug/import/export path,
+//! not a coherency protocol: host I/O is not synchronized with the guest's own
+//! virtio requests. Pause the world (`SYS_VMM_PAUSE`) before reading or writing
+//! the disk image if the guest can touch its block device concurrently.
 //!
 //! # Exit queue ownership
 //!
@@ -121,9 +121,12 @@ use core::{
 use strat9_abi::vmm::exit_kind;
 
 use crate::{
+    capability::{CapPermissions, ResourceType},
+    process::current_task_clone,
     s9vm::{self, vm},
+    silo,
     sync::SpinLock,
-    syscall::error::SyscallError,
+    syscall::{error::SyscallError, vmm},
 };
 
 use super::{
@@ -153,7 +156,7 @@ enum Kind {
     Text(String),
     /// Live console of one world (read drains, write queues input).
     Console { world_id: u64 },
-    /// Raw block device of one world, addressed by byte offset in `cursor`.
+    /// Raw block device of one world, addressed by the VFS-provided offset.
     Disk { world_id: u64 },
     /// Write-only text command file of one world (`pause` / `resume`).
     Control { world_id: u64 },
@@ -161,7 +164,40 @@ enum Kind {
 
 struct VmmFile {
     kind: Kind,
-    cursor: u64,
+    /// World selected by the path, if any. Kept separately because `Kind::Text`
+    /// also represents world-specific diagnostic snapshots.
+    world_id: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+enum FileAccess {
+    Read,
+    Write,
+}
+
+const VMM_READ: CapPermissions = CapPermissions {
+    read: true,
+    ..CapPermissions::none()
+};
+
+const VMM_WRITE: CapPermissions = CapPermissions {
+    write: true,
+    ..CapPermissions::none()
+};
+
+fn require_world_capability(world_id: u64, required: CapPermissions) -> Result<(), SyscallError> {
+    let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    // SAFETY: the capability table is internally synchronized.
+    let capabilities = unsafe { &*task.process.capabilities.get() };
+    if capabilities.has_resource_with_permissions(ResourceType::Vmm, world_id as usize, required) {
+        Ok(())
+    } else {
+        Err(SyscallError::PermissionDenied)
+    }
+}
+
+fn require_vmm_admin() -> Result<(), SyscallError> {
+    silo::require_silo_admin()
 }
 
 /// Instance of the `/dev/vmm` scheme.
@@ -175,6 +211,97 @@ impl VmmScheme {
         Self {
             files: SpinLock::new(BTreeMap::new()),
         }
+    }
+
+    fn world_id_for_path(path: &str) -> Option<u64> {
+        match path {
+            "" | "info" | "worlds" | "control" => None,
+            _ => path.split('/').next()?.parse::<u64>().ok(),
+        }
+    }
+
+    fn authorize_path(path: &str, flags: OpenFlags) -> Result<(), SyscallError> {
+        if path.is_empty() || path == "info" || path == "worlds" {
+            require_vmm_admin()?;
+            if flags.contains(OpenFlags::WRITE) {
+                return Err(SyscallError::PermissionDenied);
+            }
+            return Ok(());
+        }
+        if path == "control" {
+            require_vmm_admin()?;
+            if flags.contains(OpenFlags::READ) {
+                return Err(SyscallError::PermissionDenied);
+            }
+            return Ok(());
+        }
+
+        let world_id = Self::world_id_for_path(path).ok_or(SyscallError::NotFound)?;
+        if let Some((_, leaf)) = path.split_once('/') {
+            match leaf {
+                "console" | "disk" => {
+                    let mut required = CapPermissions::none();
+                    if flags.contains(OpenFlags::READ) {
+                        required.read = true;
+                    }
+                    if flags.contains(OpenFlags::WRITE)
+                        || flags.contains(OpenFlags::CREATE)
+                        || flags.contains(OpenFlags::APPEND)
+                    {
+                        required.write = true;
+                    }
+                    if required.is_none() {
+                        required.read = true;
+                    }
+                    require_world_capability(world_id, required)
+                }
+                "control" => {
+                    if flags.contains(OpenFlags::READ) {
+                        return Err(SyscallError::PermissionDenied);
+                    }
+                    require_world_capability(world_id, VMM_WRITE)
+                }
+                "info" | "stats" | "timing" | "exits" | "vcpus" => {
+                    if flags.contains(OpenFlags::WRITE) {
+                        return Err(SyscallError::PermissionDenied);
+                    }
+                    require_world_capability(world_id, VMM_READ)
+                }
+                _ => Err(SyscallError::NotFound),
+            }
+        } else {
+            if flags.contains(OpenFlags::WRITE) {
+                return Err(SyscallError::PermissionDenied);
+            }
+            require_world_capability(world_id, VMM_READ)
+        }
+    }
+
+    fn authorize_file(file: &VmmFile, access: FileAccess) -> Result<(), SyscallError> {
+        let required = match (&file.kind, access) {
+            (Kind::Root | Kind::RootControl, _) => return require_vmm_admin(),
+            (
+                Kind::WorldDir(_) | Kind::Text(_) | Kind::Console { .. } | Kind::Disk { .. },
+                FileAccess::Read,
+            ) => {
+                return match file.world_id {
+                    Some(id) => require_world_capability(id, VMM_READ),
+                    None => require_vmm_admin(),
+                };
+            }
+            (Kind::WorldDir(_) | Kind::Text(_), FileAccess::Write) => {
+                return match file.world_id {
+                    Some(id) => require_world_capability(id, VMM_READ),
+                    None => require_vmm_admin(),
+                };
+            }
+            (
+                Kind::Console { .. } | Kind::Disk { .. } | Kind::Control { .. },
+                FileAccess::Write,
+            ) => VMM_WRITE,
+            (Kind::Control { .. }, FileAccess::Read) => VMM_WRITE,
+        };
+        require_world_capability(file.world_id.ok_or(SyscallError::BadHandle)?, required)
     }
 
     fn engine_text() -> String {
@@ -486,15 +613,16 @@ impl VmmScheme {
                 .ok_or(SyscallError::InvalidArgument)?;
             let sector = absolute / 512;
             let in_sector = (absolute % 512) as usize;
-            let copied = vm::read_disk(world_id, sector, &mut scratch[in_sector..])
+            let copied = vm::read_disk(world_id, sector, &mut scratch)
                 .map_err(|()| SyscallError::NotFound)?;
-            if copied == 0 {
+            let available = copied.saturating_sub(in_sector);
+            if available == 0 {
                 break; // end of disk
             }
-            let take = core::cmp::min(copied, buf.len() - done);
+            let take = core::cmp::min(available, buf.len() - done);
             buf[done..done + take].copy_from_slice(&scratch[in_sector..in_sector + take]);
             done += take;
-            if take < copied {
+            if take < available {
                 break; // caller buffer full
             }
         }
@@ -779,9 +907,12 @@ fn serve_text(text: &[u8], cursor: u64, buf: &mut [u8]) -> usize {
 }
 
 impl Scheme for VmmScheme {
-    fn open(&self, path: &str, _flags: OpenFlags) -> Result<OpenResult, SyscallError> {
+    fn open(&self, path: &str, flags: OpenFlags) -> Result<OpenResult, SyscallError> {
+        vmm::drain_pending_destruction();
         let path = path.trim_start_matches('/');
-        let (kind, flags) = if path.is_empty() || path == "/" {
+        let world_id = Self::world_id_for_path(path);
+        Self::authorize_path(path, flags)?;
+        let (kind, file_flags) = if path.is_empty() || path == "/" {
             (Kind::Root, FileFlags::DIRECTORY)
         } else {
             Self::kind_for_path(path)?
@@ -789,20 +920,22 @@ impl Scheme for VmmScheme {
         let file_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         self.files
             .lock()
-            .insert(file_id, VmmFile { kind, cursor: 0 });
+            .insert(file_id, VmmFile { kind, world_id });
         Ok(OpenResult {
             file_id,
             size: None,
-            flags,
+            flags: file_flags,
         })
     }
 
-    fn read(&self, file_id: u64, _offset: u64, buf: &mut [u8]) -> Result<usize, SyscallError> {
+    fn read(&self, file_id: u64, offset: u64, buf: &mut [u8]) -> Result<usize, SyscallError> {
+        vmm::drain_pending_destruction();
+        let mut files = self.files.lock();
+        let entry = files.get_mut(&file_id).ok_or(SyscallError::BadHandle)?;
+        Self::authorize_file(entry, FileAccess::Read)?;
         if buf.is_empty() {
             return Ok(0);
         }
-        let mut files = self.files.lock();
-        let entry = files.get_mut(&file_id).ok_or(SyscallError::BadHandle)?;
         match &mut entry.kind {
             Kind::Root => Err(SyscallError::IsADirectory),
             Kind::WorldDir(id) => {
@@ -813,8 +946,7 @@ impl Scheme for VmmScheme {
                 Err(SyscallError::IsADirectory)
             }
             Kind::Text(text) => {
-                let n = serve_text(text.as_bytes(), entry.cursor, buf);
-                entry.cursor += n as u64;
+                let n = serve_text(text.as_bytes(), offset, buf);
                 Ok(n)
             }
             Kind::Console { world_id } => {
@@ -826,9 +958,7 @@ impl Scheme for VmmScheme {
             }
             Kind::Disk { world_id } => {
                 let world_id = *world_id;
-                let n = Self::disk_read_at(world_id, entry.cursor, buf)?;
-                entry.cursor += n as u64;
-                Ok(n)
+                Self::disk_read_at(world_id, offset, buf)
             }
             // `<id>/control` is write-only: no read path exists.
             Kind::Control { .. } => Err(SyscallError::PermissionDenied),
@@ -837,9 +967,11 @@ impl Scheme for VmmScheme {
         }
     }
 
-    fn write(&self, file_id: u64, _offset: u64, buf: &[u8]) -> Result<usize, SyscallError> {
+    fn write(&self, file_id: u64, offset: u64, buf: &[u8]) -> Result<usize, SyscallError> {
+        vmm::drain_pending_destruction();
         let mut files = self.files.lock();
         let entry = files.get_mut(&file_id).ok_or(SyscallError::BadHandle)?;
+        Self::authorize_file(entry, FileAccess::Write)?;
         match &mut entry.kind {
             Kind::Console { world_id } => {
                 let world_id = *world_id;
@@ -859,9 +991,7 @@ impl Scheme for VmmScheme {
                 // Raw byte-addressed write; a short count means the end of the
                 // disk was reached. Guest I/O is not synchronized: pause the
                 // world first when coherency matters.
-                let n = Self::disk_write_at(world_id, entry.cursor, buf)?;
-                entry.cursor += n as u64;
-                Ok(n)
+                Self::disk_write_at(world_id, offset, buf)
             }
             Kind::Control { world_id } => {
                 let world_id = *world_id;
@@ -906,8 +1036,10 @@ impl Scheme for VmmScheme {
     }
 
     fn stat(&self, file_id: u64) -> Result<FileStat, SyscallError> {
+        vmm::drain_pending_destruction();
         let files = self.files.lock();
         let entry = files.get(&file_id).ok_or(SyscallError::BadHandle)?;
+        Self::authorize_file(entry, FileAccess::Read)?;
         let st = match &entry.kind {
             Kind::Root | Kind::WorldDir(_) => FileStat {
                 st_ino: file_id,
@@ -964,8 +1096,10 @@ impl Scheme for VmmScheme {
     }
 
     fn readdir(&self, file_id: u64) -> Result<alloc::vec::Vec<DirEntry>, SyscallError> {
+        vmm::drain_pending_destruction();
         let files = self.files.lock();
         let entry = files.get(&file_id).ok_or(SyscallError::BadHandle)?;
+        Self::authorize_file(entry, FileAccess::Read)?;
         Self::dir_entries(&entry.kind)
     }
 }

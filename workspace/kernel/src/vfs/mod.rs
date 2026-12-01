@@ -55,6 +55,7 @@ pub mod file;
 pub mod input_scheme;
 pub mod ipcfs;
 pub mod log_scheme;
+pub mod meminfo;
 pub mod mount;
 pub use bulk::BulkHandle;
 pub mod pipe;
@@ -74,7 +75,10 @@ use core::fmt::Write;
 pub use blkdev_scheme::BlkDevScheme;
 pub use fd::{FileDescriptorTable, STDERR, STDIN, STDOUT};
 pub use file::OpenFile;
-pub use mount::{list_mounts, mount, mount_count, mount_replace, resolve, unmount, Namespace};
+pub use mount::{
+    list_mounts, mount, mount_count, mount_replace, owner_of, resolve, unmount, unmount_owned_by,
+    Namespace,
+};
 pub use pipe::PipeScheme;
 pub use procfs::ProcScheme;
 pub use ramfs_scheme::RamfsScheme;
@@ -426,13 +430,10 @@ pub fn fstat(fd: u32) -> Result<FileStat, SyscallError> {
     file.stat()
 }
 
-/// stat by path (opens, stats, closes).
+/// stat by path (scheme-specific; the default opens, stats and closes).
 pub fn stat_path(path: &str) -> Result<FileStat, SyscallError> {
     let (scheme, relative_path) = mount::resolve(path)?;
-    let open_result = scheme.open(&relative_path, OpenFlags::READ)?;
-    let result = scheme.stat(open_result.file_id);
-    let _ = scheme.close(open_result.file_id);
-    result
+    scheme.stat_by_path(&relative_path)
 }
 
 /// Read directory entries from an open directory fd.
@@ -957,7 +958,7 @@ fn read_user_path(path_ptr: u64, path_len: u64) -> Result<alloc::string::String,
         path_len as usize
     };
     let user = UserSliceRead::new(path_ptr, len)?;
-    let bytes = user.read_to_vec();
+    let bytes = user.read_to_vec()?;
     // Trim at first NUL byte if present.
     let trimmed = bytes.split(|&b| b == 0).next().unwrap_or(&bytes);
     if trimmed.is_empty() {
@@ -1186,6 +1187,62 @@ pub fn sys_chmod(path_ptr: u64, path_len: u64, mode: u64) -> Result<u64, Syscall
     Ok(0)
 }
 
+/// Set access/modification times of a path. See [`Scheme::utimens`].
+pub fn utimens(
+    path: &str,
+    atime: scheme::TimeSpec,
+    mtime: scheme::TimeSpec,
+) -> Result<(), SyscallError> {
+    let (scheme, relative_path) = mount::resolve(path)?;
+    scheme.utimens(&relative_path, atime, mtime)
+}
+
+/// SYS_UTIMENSAT (469): Set file access and modification times by path.
+///
+/// `times_ptr` points to `[TimeSpec; 2]` (atime, mtime); `0` means "both now".
+pub fn sys_utimensat(
+    path_ptr: u64,
+    path_len: u64,
+    times_ptr: u64,
+    flags: u64,
+) -> Result<u64, SyscallError> {
+    use scheme::{UTIME_NOW, UTIME_OMIT};
+    if flags != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let abs = resolve_for_syscall(path_ptr, path_len, false, true, false)?;
+
+    let now = |ns: u32| scheme::TimeSpec {
+        tv_sec: 0,
+        tv_nsec: ns as i64,
+    };
+    let (atime, mtime) = if times_ptr == 0 {
+        (now(UTIME_NOW), now(UTIME_NOW))
+    } else {
+        let sz = core::mem::size_of::<scheme::TimeSpec>();
+        let a = UserSliceRead::new(times_ptr, sz)?
+            .read_val::<scheme::TimeSpec>()
+            .map_err(|_| SyscallError::Fault)?;
+        let m = UserSliceRead::new(
+            times_ptr
+                .checked_add(sz as u64)
+                .ok_or(SyscallError::Fault)?,
+            sz,
+        )?
+        .read_val::<scheme::TimeSpec>()
+        .map_err(|_| SyscallError::Fault)?;
+        for t in [&a, &m] {
+            let special = t.tv_nsec == UTIME_NOW as i64 || t.tv_nsec == UTIME_OMIT as i64;
+            if !special && !(0..1_000_000_000).contains(&t.tv_nsec) {
+                return Err(SyscallError::InvalidArgument);
+            }
+        }
+        (a, m)
+    };
+    utimens(&abs, atime, mtime)?;
+    Ok(0)
+}
+
 /// SYS_TRUNCATE (454): Truncate file to given length.
 pub fn sys_truncate(path_ptr: u64, path_len: u64, length: u64) -> Result<u64, SyscallError> {
     let abs = resolve_for_syscall(path_ptr, path_len, false, true, false)?;
@@ -1340,7 +1397,7 @@ pub fn init() {
     // Must be mounted before any other scheme so that longest-prefix resolution
     // falls back to "/" for paths not covered by a more specific mount point.
     let rootfs = alloc::sync::Arc::new(RamfsScheme::new());
-    if let Err(e) = mount::mount("/", rootfs.clone()) {
+    if let Err(e) = mount::mount("/", rootfs.clone(), None) {
         log::error!("[VFS] Failed to mount /: {:?}", e);
     } else {
         // Populate the standard POSIX directory skeleton.
@@ -1466,7 +1523,7 @@ pub fn init() {
     let kernel_scheme = Arc::new(kernel_scheme);
 
     // Mount /sys
-    if let Err(e) = mount::mount("/sys", kernel_scheme.clone()) {
+    if let Err(e) = mount::mount("/sys", kernel_scheme.clone(), None) {
         log::error!("[VFS] Failed to mount /sys: {:?}", e);
     } else {
         log::info!("[VFS] Mounted /sys (kernel scheme)");
@@ -1480,7 +1537,7 @@ pub fn init() {
         log::info!("[VFS] Registered proc scheme");
     }
 
-    if let Err(e) = mount::mount("/proc", proc_scheme) {
+    if let Err(e) = mount::mount("/proc", proc_scheme, None) {
         log::error!("[VFS] Failed to mount /proc: {:?}", e);
     } else {
         log::info!("[VFS] Mounted /proc (procfs)");
@@ -1488,14 +1545,14 @@ pub fn init() {
 
     // Mount /thread : Plan 9 style thread control files (ThreadsScheme)
     let threads = Arc::new(threads_scheme::ThreadsScheme::new());
-    if let Err(e) = mount::mount("/thread", threads) {
+    if let Err(e) = mount::mount("/thread", threads, None) {
         log::error!("[VFS] Failed to mount /thread: {:?}", e);
     } else {
         log::info!("[VFS] Mounted /thread (threads scheme)");
     }
 
     let ipc_scheme = Arc::new(ipcfs::IpcControlScheme::new());
-    if let Err(e) = mount::mount("/ipc", ipc_scheme) {
+    if let Err(e) = mount::mount("/ipc", ipc_scheme, None) {
         log::error!("[VFS] Failed to mount /ipc: {:?}", e);
     } else {
         log::info!("[VFS] Mounted /ipc (kernel ipc control scheme)");
@@ -1505,31 +1562,31 @@ pub fn init() {
     // The scheme is registered regardless of whether a disk is present:
     // device files appear dynamically when the hardware is available.
     let dev_scheme = Arc::new(BlkDevScheme::new());
-    if let Err(e) = mount::mount("/dev", dev_scheme) {
+    if let Err(e) = mount::mount("/dev", dev_scheme, None) {
         log::error!("[VFS] Failed to mount /dev: {:?}", e);
     } else {
         log::info!("[VFS] Mounted /dev (block-device scheme)");
     }
 
-    // Display scheme (/dev/display) : registered by the framebuffer init, but
+    // Display scheme (/dev/vasistas) : registered by the framebuffer init, but
     // mount it here as a safety net (ordering between FB and VFS init is not
     // guaranteed, and a duplicate mount is harmless).
     //
     // Two outcomes are expected and silent:
     //   - AlreadyExists : framebuffer init already mounted it;
-    //   - BadHandle     : the "display" scheme is not registered yet, which is
+    //   - BadHandle     : the "vasistas" scheme is not registered yet, which is
     //                     the normal case here : framebuffer init runs later and
     //                     performs the authoritative register + mount.
     // Anything else is a real failure worth a warning.
-    match mount_scheme("display", "/dev/display") {
-        Ok(()) => log::info!("[VFS] Mounted /dev/display (display scheme)"),
+    match mount_scheme("vasistas", "/dev/vasistas") {
+        Ok(()) => log::info!("[VFS] Mounted /dev/vasistas (vasistas scheme)"),
         Err(SyscallError::AlreadyExists) | Err(SyscallError::BadHandle) => {}
-        Err(e) => log::warn!("[VFS] /dev/display not mounted: {:?}", e),
+        Err(e) => log::warn!("[VFS] /dev/vasistas not mounted: {:?}", e),
     }
 
     // Console scheme (/dev/console) : backs stdin/stdout/stderr for ELF processes
     let console = console_scheme::init_console_scheme();
-    if let Err(e) = mount::mount("/dev/console", console) {
+    if let Err(e) = mount::mount("/dev/console", console, None) {
         log::error!("[VFS] Failed to mount /dev/console: {:?}", e);
     } else {
         log::info!("[VFS] Mounted /dev/console (serial + keyboard)");
@@ -1541,7 +1598,7 @@ pub fn init() {
 
     // Input scheme (/dev/input) : raw keyboard and mouse events for userspace Input Server
     let input_scheme = Arc::new(input_scheme::InputScheme::new());
-    if let Err(e) = mount::mount("/dev/input", input_scheme) {
+    if let Err(e) = mount::mount("/dev/input", input_scheme, None) {
         log::error!("[VFS] Failed to mount /dev/input: {:?}", e);
     } else {
         log::info!("[VFS] Mounted /dev/input (raw keyboard + mouse events)");

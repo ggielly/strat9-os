@@ -22,31 +22,28 @@
 
 //! Userspace pointer validation for Strat9-OS.
 //!
-//! The `UserSlice` pattern (inspired by RedoxOS `usercopy.rs`) ensures the
-//! kernel never dereferences a raw userspace pointer without first checking:
-//!
-//! 1. **Range**: The entire region lies in the user half (< `USER_SPACE_END`)
-//! 2. **Overflow**: `base + len` doesn't wrap around
-//! 3. **Mapping**: Every page in the region is present in the *active* page
-//!    tables with the requested permissions (read or write)
-//!
-//! After validation, `UserSlice` provides safe copy operations that transfer
-//! data between userspace and kernel buffers.
-//!
-//! # Example
-//!
-//! ```ignore
-//! // In a syscall handler:
-//! let user_buf = UserSliceRead::new(buf_ptr, buf_len)?;
-//! let mut kernel_buf = [0u8; 256];
-//! let n = user_buf.copy_to(&mut kernel_buf)?;
-//! ```
+//! A `UserSlice` stores a user virtual range. Construction and every access
+//! validate the active page tables while holding [`USER_COPY_LOCK`]. Address-
+//! space mapping mutations take the same lock, so the validated translation
+//! cannot change before the direct copy finishes.
 
 use crate::{
     arch::xshim::{PageTableFlags, Translate, VirtAddr},
+    sync::SpinLock,
     syscall::error::SyscallError,
 };
 use alloc::vec::Vec;
+
+/// Serializes user-memory validation/copies with address-space mapping mutations.
+///
+/// Process-context only: never acquire this lock from an interrupt or softirq.
+/// It is not reentrant; address-space `*_unlocked` helpers require it to be held.
+pub(crate) static USER_COPY_LOCK: SpinLock<()> = SpinLock::new(());
+
+/// Returns the lock shared by user copies and address-space mapping mutations.
+pub(crate) fn user_copy_lock() -> &'static SpinLock<()> {
+    &USER_COPY_LOCK
+}
 
 // ===========================================================================
 // UserPod : marker trait for types safe to read/write via UserSlice
@@ -55,14 +52,14 @@ use alloc::vec::Vec;
 /// Marker trait for types whose every bit pattern is valid (POD / plain old data).
 ///
 /// This is an **unsafe** trait: implementors must guarantee that every possible
-/// bit pattern of the type is a valid value.  This prevents reading into bools,
+/// bit pattern of the type is a valid value. This prevents reading into bools,
 /// enums with invalid discriminants, references, pointers, or other non-POD types.
 ///
 /// # Implementors
 ///
 /// Only implement this for types where *all* bit patterns are valid:
 /// primitive integer types, `#[repr(C)]` structs of `UserPod` fields, etc.
-/// Never implement for `bool`, `char`, enums, references, or pointers.
+/// Never implement this for `bool`, `char`, enums, references, or pointers.
 pub unsafe trait UserPod: Copy + 'static {}
 
 unsafe impl UserPod for u8 {}
@@ -76,21 +73,13 @@ unsafe impl UserPod for i64 {}
 unsafe impl UserPod for usize {}
 unsafe impl UserPod for isize {}
 
-// ===========================================================================
+// ============================================================================
 // UserAccessGuard : RAII guard for SMAP/AC stac/clac
-// ===========================================================================
+// ============================================================================
 
 /// RAII guard that disables Supervisor Mode Access Prevention (SMAP) on
-/// creation and re-enables it on drop.  Ensures AC is restored on all
+/// creation and re-enables it on drop. Ensures AC is restored on all
 /// code paths including panics and early returns.
-///
-/// # Usage
-///
-/// ```ignore
-/// let _guard = UserAccessGuard::new();
-/// // ... access user memory safely ...
-/// // AC is re-enabled when _guard is dropped.
-/// ```
 pub struct UserAccessGuard {
     _private: (),
 }
@@ -115,26 +104,19 @@ impl Drop for UserAccessGuard {
 impl !Send for UserAccessGuard {}
 impl !Sync for UserAccessGuard {}
 
-/// End of user-accessible virtual address space.
+/// Exclusive upper bound of the user virtual range.
 ///
-/// On x86_64 with 4-level paging, canonical user addresses are
-/// `0x0000_0000_0000_0000 ..= 0x0000_7FFF_FFFF_FFFF`.
-/// Anything at or above this boundary is kernel space.
-/// Upper bound (exclusive semantics at use sites) of the user virtual range.
-///
-/// Strat9 userspace is statically linked in the higher-half window
-/// (0xFFFFFFFF80000000, same convention as the kernel image). Each process
-/// gets a PRIVATE copy of the PML4[511] PDP with the kernel-image slot
-/// removed (see address_space::new_user), so user mappings can span the full
-/// canonical range; kernel isolation comes from U/S page bits and the private
-/// window, not from an address split.
+/// Strat9 userspace is statically linked in the higher-half window. Each
+/// process gets a private PML4[511] PDP with the kernel-image slot removed, so
+/// user mappings can span the full canonical range; isolation comes from U/S
+/// page bits and the private window, not from an address split.
 pub const USER_SPACE_END: u64 = 0xFFFF_FFFF_FFFF_FFFF;
 
-/// Maximum length allowed for a single UserSlice (16 MiB).
+/// Maximum length allowed for a single `UserSlice` (16 MiB).
 ///
-/// Prevents a malicious userspace from causing the kernel to walk
-/// millions of page table entries or allocate huge kernel buffers.
-const MAX_USER_SLICE_LEN: usize = 16 * 1024 * 1024;
+/// Prevents a malicious userspace from causing the kernel to walk millions of
+/// page-table entries or allocate huge kernel buffers.
+pub const MAX_USER_SLICE_LEN: usize = 16 * 1024 * 1024;
 
 /// Errors that can occur when constructing or using a `UserSlice`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,48 +161,52 @@ enum Access {
     Write,
 }
 
-/// Validate that a user memory region `[base, base+len)` is:
-/// - entirely within the user address space
-/// - mapped with the required permissions in the active page tables
-///
-/// Returns `Ok(())` on success, or a `UserSliceError` describing the problem.
-fn validate_user_region(base: u64, len: usize, access: Access) -> Result<(), UserSliceError> {
-    if len == 0 {
-        return Ok(());
-    }
-
-    if base == 0 {
-        return Err(UserSliceError::NullPointer);
-    }
-
-    if len > MAX_USER_SLICE_LEN {
-        return Err(UserSliceError::TooLong);
-    }
-
-    let end = base
-        .checked_add(len as u64)
-        .ok_or(UserSliceError::Overflow)?;
-
-    if base >= USER_SPACE_END || end > USER_SPACE_END {
-        return Err(UserSliceError::KernelAddress);
-    }
-
-    // Walk every page in the region and check the page tables.
-    let required_flags = match access {
+fn required_flags(access: Access) -> PageTableFlags {
+    match access {
         Access::Read => PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE,
         Access::Write => {
             PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::WRITABLE
         }
-    };
-
-    check_pages_mapped(base, len, required_flags)
+    }
 }
 
-/// Walk the active page tables to verify that every 4 KiB page covering
-/// `[base, base+len)` is mapped with at least `required_flags`.
-fn check_pages_mapped(
+/// Validate the range before any page-table walk or allocation.
+fn validate_user_range(base: u64, len: usize) -> Result<u64, UserSliceError> {
+    if len == 0 {
+        return Ok(base);
+    }
+    if base == 0 {
+        return Err(UserSliceError::NullPointer);
+    }
+    if len > MAX_USER_SLICE_LEN {
+        return Err(UserSliceError::TooLong);
+    }
+    let end = base
+        .checked_add(len as u64)
+        .ok_or(UserSliceError::Overflow)?;
+    if base >= USER_SPACE_END || end > USER_SPACE_END {
+        return Err(UserSliceError::KernelAddress);
+    }
+    Ok(end)
+}
+
+/// Validate a range while [`USER_COPY_LOCK`] is held.
+fn validate_user_region_locked(
     base: u64,
     len: usize,
+    access: Access,
+) -> Result<(), UserSliceError> {
+    let end = validate_user_range(base, len)?;
+    if len == 0 {
+        return Ok(());
+    }
+    check_pages_mapped(base, end, required_flags(access))
+}
+
+/// Walk the active page tables without allocating.
+fn check_pages_mapped(
+    base: u64,
+    end: u64,
     required_flags: PageTableFlags,
 ) -> Result<(), UserSliceError> {
     use crate::x86_crate_shim::{
@@ -229,74 +215,88 @@ fn check_pages_mapped(
     };
 
     let hhdm = crate::memory::hhdm_offset();
-    let phys_offset = VirtAddr::new(hhdm);
+    let l4_phys = Cr3::read().0.start_address().as_u64();
+    let l4_virt = VirtAddr::new(l4_phys.checked_add(hhdm).ok_or(UserSliceError::Overflow)?);
+    // SAFETY: the HHDM maps the active page-table frame. The caller holds the
+    // lock shared by every in-scope page-table mutation.
+    let mapper = unsafe {
+        OffsetPageTable::new(&mut *l4_virt.as_mut_ptr::<PageTable>(), VirtAddr::new(hhdm))
+    };
 
-    // Read the active CR3 to get the current process's page table.
-    let (l4_frame, _) = Cr3::read();
-    let l4_phys = l4_frame.start_address().as_u64();
-    let l4_virt = VirtAddr::new(l4_phys + hhdm);
-
-    // SAFETY: The HHDM mapping is always valid for physical RAM.
-    // We only read the page tables; no mutation.
-    let mapper =
-        unsafe { OffsetPageTable::new(&mut *l4_virt.as_mut_ptr::<PageTable>(), phys_offset) };
-
-    let page_size: u64 = 4096;
-    let start_page = base & !0xFFF; // Round down to page boundary
-    let end_addr = base + len as u64;
-
-    let mut addr = start_page;
-    while addr < end_addr {
-        let vaddr = VirtAddr::new(addr);
-
-        // Use the x86_64 crate's full translate to get the mapped frame + flags.
+    let first_page = base & !0xFFF;
+    let last_page = (end - 1) & !0xFFF;
+    let mut page = first_page;
+    loop {
         use crate::arch::xshim::TranslateResult;
         #[cfg(target_arch = "riscv64")]
         let translated = mapper
-            .translate(vaddr)
+            .translate(VirtAddr::new(page))
             .unwrap_or(TranslateResult::NotMapped);
         #[cfg(target_arch = "x86_64")]
-        let translated = mapper.translate(vaddr);
+        let translated = mapper.translate(VirtAddr::new(page));
+
         match translated {
             TranslateResult::Mapped { flags, .. } => {
-                // Check that the mapping has all required flags
                 if !flags.contains(required_flags) {
-                    log::trace!(
-                        "UserSlice: page {:#x} missing flags: have {:?}, need {:?}",
-                        addr,
-                        flags,
-                        required_flags
-                    );
                     return Err(UserSliceError::PermissionDenied);
                 }
             }
             TranslateResult::NotMapped | TranslateResult::InvalidFrameAddress(_) => {
-                log::trace!("UserSlice: page {:#x} not mapped", addr);
                 return Err(UserSliceError::NotMapped);
             }
         }
 
-        addr += page_size;
+        if page == last_page {
+            break;
+        }
+        page += 4096;
+    }
+    Ok(())
+}
+
+fn copy_to_user(ptr: u64, len: usize, dest: &mut [u8]) -> usize {
+    let _lock = user_copy_lock().lock();
+    let count = core::cmp::min(len, dest.len());
+    if validate_user_region_locked(ptr, count, Access::Read).is_err() || count == 0 {
+        return 0;
     }
 
-    Ok(())
+    let _guard = UserAccessGuard::new();
+    // SAFETY: the active mapping is stable under USER_COPY_LOCK, and the
+    // destination is a valid kernel slice disjoint from the user range.
+    unsafe {
+        core::ptr::copy_nonoverlapping(ptr as *const u8, dest.as_mut_ptr(), count);
+    }
+    count
+}
+
+fn copy_from_user(ptr: u64, len: usize, offset: usize, src: &[u8]) -> usize {
+    let _lock = user_copy_lock().lock();
+    if offset >= len || src.is_empty() {
+        return 0;
+    }
+    let count = core::cmp::min(src.len(), len - offset);
+    let Some(dst) = ptr.checked_add(offset as u64) else {
+        return 0;
+    };
+    if validate_user_region_locked(dst, count, Access::Write).is_err() {
+        return 0;
+    }
+
+    let _guard = UserAccessGuard::new();
+    // SAFETY: the destination mapping is stable under USER_COPY_LOCK, and the
+    // source is a valid kernel slice disjoint from the user range.
+    unsafe {
+        core::ptr::copy_nonoverlapping(src.as_ptr(), dst as *mut u8, count);
+    }
+    count
 }
 
 // ============================================================================
 // UserSliceRead : validated read-only access to user memory
 // ============================================================================
 
-/// A validated read-only reference to a user-space memory region.
-///
-/// Construction validates that `[ptr, ptr+len)` is mapped and readable
-/// by the current process. After construction, the kernel can safely
-/// read from this region.
-///
-/// **Note**: The mapping could theoretically be changed by another thread
-/// between validation and use. On our single-core kernel this can't happen
-/// because we don't preempt during a syscall handler (interrupts are
-/// re-enabled but the scheduler won't remove our mappings). For SMP this
-/// would need additional protection (e.g. pinning pages).
+/// A user-space range revalidated under [`USER_COPY_LOCK`] before each read.
 pub struct UserSliceRead {
     ptr: u64,
     len: usize,
@@ -304,14 +304,10 @@ pub struct UserSliceRead {
 
 impl UserSliceRead {
     /// Create a new validated read-only user slice.
-    ///
-    /// Fails if:
-    /// - `ptr` is null
-    /// - `ptr + len` overflows or crosses into kernel space
-    /// - Any page in the range is not mapped or not user-accessible
     pub fn new(ptr: u64, len: usize) -> Result<Self, UserSliceError> {
-        validate_user_region(ptr, len, Access::Read)?;
-        Ok(UserSliceRead { ptr, len })
+        let _lock = user_copy_lock().lock();
+        validate_user_region_locked(ptr, len, Access::Read)?;
+        Ok(Self { ptr, len })
     }
 
     /// The length of the validated region in bytes.
@@ -324,78 +320,79 @@ impl UserSliceRead {
         self.len == 0
     }
 
-    /// Copy validated user data into a kernel-owned `Vec<u8>`.
+    /// Copy user data into a kernel-owned `Vec<u8>`.
     ///
-    /// Returns a vector containing a copy of the user memory.
-    pub fn read_to_vec(&self) -> Vec<u8> {
+    /// Allocation happens before [`USER_COPY_LOCK`] is acquired. Returns an
+    /// error if revalidation fails or the copy is incomplete.
+    pub fn read_to_vec(&self) -> Result<Vec<u8>, UserSliceError> {
         if self.len == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-
         let mut buf = alloc::vec![0u8; self.len];
-        let _guard = UserAccessGuard::new();
-        // SAFETY: We validated that [ptr, ptr+len) is mapped and user-readable.
-        // UserAccessGuard ensures SMAP is disabled for the duration.
-        unsafe {
-            core::ptr::copy_nonoverlapping(self.ptr as *const u8, buf.as_mut_ptr(), self.len);
+        if self.copy_to(&mut buf) != self.len {
+            return Err(UserSliceError::NotMapped);
         }
-        buf
+        Ok(buf)
     }
 
-    /// Copy validated user data into a kernel buffer.
+    /// Copy user data into a kernel buffer.
     ///
     /// Copies `min(self.len, dest.len())` bytes and returns how many were copied.
     pub fn copy_to(&self, dest: &mut [u8]) -> usize {
-        let n = core::cmp::min(self.len, dest.len());
-        if n == 0 {
-            return 0;
-        }
-
-        let _guard = UserAccessGuard::new();
-        // SAFETY: We validated that [ptr, ptr+n) is mapped and user-readable.
-        // n <= self.len, so we stay within the validated region.
-        unsafe {
-            core::ptr::copy_nonoverlapping(self.ptr as *const u8, dest.as_mut_ptr(), n);
-        }
-        n
+        copy_to_user(self.ptr, self.len, dest)
     }
 
     /// Read a single byte from the user slice at the given offset.
     pub fn read_u8(&self, offset: usize) -> Result<u8, UserSliceError> {
+        let _lock = user_copy_lock().lock();
         if offset >= self.len {
             return Err(UserSliceError::InvalidSize);
         }
+        let ptr = self
+            .ptr
+            .checked_add(offset as u64)
+            .ok_or(UserSliceError::Overflow)?;
+        validate_user_region_locked(ptr, 1, Access::Read)?;
+
         let _guard = UserAccessGuard::new();
-        // SAFETY: We validated that [ptr, ptr+len) is mapped and user-readable.
-        let val = unsafe { core::ptr::read_unaligned((self.ptr + offset as u64) as *const u8) };
-        Ok(val)
+        // SAFETY: the byte's mapping is stable under USER_COPY_LOCK.
+        Ok(unsafe { core::ptr::read_unaligned(ptr as *const u8) })
     }
 
     /// Read a u64 from the user slice at the given offset.
     pub fn read_u64(&self, offset: usize) -> Result<u64, UserSliceError> {
-        if offset + 8 > self.len {
+        let _lock = user_copy_lock().lock();
+        if offset.checked_add(8).is_none_or(|end| end > self.len) {
             return Err(UserSliceError::InvalidSize);
         }
+        let ptr = self
+            .ptr
+            .checked_add(offset as u64)
+            .ok_or(UserSliceError::Overflow)?;
+        validate_user_region_locked(ptr, 8, Access::Read)?;
+
         let _guard = UserAccessGuard::new();
-        // SAFETY: We validated that [ptr, ptr+len) is mapped and user-readable.
-        let val = unsafe { core::ptr::read_unaligned((self.ptr + offset as u64) as *const u64) };
-        Ok(val)
+        // SAFETY: the eight-byte mapping is stable under USER_COPY_LOCK.
+        Ok(unsafe { core::ptr::read_unaligned(ptr as *const u64) })
     }
 
-    /// Read a value of type T from the user slice.
-    ///
-    /// T must implement `UserPod` (sealed trait for types where every bit
-    /// pattern is valid). This prevents reading into bools, enums with
-    /// invalid discriminants, references, or other non-POD types.
+    /// Read a value of type T from the start of the user slice.
     pub fn read_val<T: UserPod>(&self) -> Result<T, UserSliceError> {
-        if self.len < core::mem::size_of::<T>() {
+        let _lock = user_copy_lock().lock();
+        let size = core::mem::size_of::<T>();
+        if size > self.len {
             return Err(UserSliceError::InvalidSize);
         }
+        validate_user_region_locked(self.ptr, size, Access::Read)?;
+        if size == 0 {
+            // SAFETY: a zero-sized value needs no bytes from user memory.
+            return Ok(unsafe { core::mem::MaybeUninit::<T>::uninit().assume_init() });
+        }
+
         let _guard = UserAccessGuard::new();
-        // SAFETY: We validated that [ptr, ptr+len) is mapped and user-readable.
-        // T: UserPod guarantees all bit patterns are valid.
-        let val = unsafe { core::ptr::read_unaligned(self.ptr as *const T) };
-        Ok(val)
+        // SAFETY: T: UserPod guarantees all bit patterns are valid, and the
+        // mapping is stable under USER_COPY_LOCK for the whole value.
+        Ok(unsafe { core::ptr::read_unaligned(self.ptr as *const T) })
     }
 
     /// Get the raw pointer (for logging/debugging only).
@@ -408,10 +405,7 @@ impl UserSliceRead {
 // UserSliceWrite : validated write access to user memory
 // ============================================================================
 
-/// A validated writable reference to a user-space memory region.
-///
-/// Construction validates that `[ptr, ptr+len)` is mapped, user-accessible,
-/// and writable. After construction, the kernel can safely write to this region.
+/// A user-space range revalidated under [`USER_COPY_LOCK`] before each write.
 pub struct UserSliceWrite {
     ptr: u64,
     len: usize,
@@ -419,14 +413,10 @@ pub struct UserSliceWrite {
 
 impl UserSliceWrite {
     /// Create a new validated writable user slice.
-    ///
-    /// Fails if:
-    /// - `ptr` is null
-    /// - `ptr + len` overflows or crosses into kernel space
-    /// - Any page in the range is not mapped, not user-accessible, or not writable
     pub fn new(ptr: u64, len: usize) -> Result<Self, UserSliceError> {
-        validate_user_region(ptr, len, Access::Write)?;
-        Ok(UserSliceWrite { ptr, len })
+        let _lock = user_copy_lock().lock();
+        validate_user_region_locked(ptr, len, Access::Write)?;
+        Ok(Self { ptr, len })
     }
 
     /// The length of the validated region in bytes.
@@ -439,32 +429,28 @@ impl UserSliceWrite {
         self.len == 0
     }
 
-    /// Copy kernel data into validated user memory.
+    /// Copy kernel data into user memory.
     ///
     /// Copies `min(src.len(), self.len)` bytes and returns how many were copied.
     pub fn copy_from(&self, src: &[u8]) -> usize {
-        let n = core::cmp::min(src.len(), self.len);
-        if n == 0 {
-            return 0;
-        }
-
-        let _guard = UserAccessGuard::new();
-        // SAFETY: We validated that [ptr, ptr+n) is mapped and user-writable.
-        // n <= self.len, so we stay within the validated region.
-        unsafe {
-            core::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr as *mut u8, n);
-        }
-        n
+        self.copy_from_offset(0, src)
     }
 
-    /// Zero-fill the validated user memory region.
+    /// Copy kernel data at a byte offset in the user region.
+    pub fn copy_from_offset(&self, offset: usize, src: &[u8]) -> usize {
+        copy_from_user(self.ptr, self.len, offset, src)
+    }
+
+    /// Zero-fill the user memory region.
     pub fn zero(&self) {
-        if self.len == 0 {
+        let _lock = user_copy_lock().lock();
+        if validate_user_region_locked(self.ptr, self.len, Access::Write).is_err() || self.len == 0
+        {
             return;
         }
 
         let _guard = UserAccessGuard::new();
-        // SAFETY: We validated that [ptr, ptr+len) is mapped and user-writable.
+        // SAFETY: the whole mapping is stable under USER_COPY_LOCK.
         unsafe {
             core::ptr::write_bytes(self.ptr as *mut u8, 0, self.len);
         }
@@ -480,10 +466,7 @@ impl UserSliceWrite {
 // UserSliceReadWrite : validated read+write access to user memory
 // ============================================================================
 
-/// A validated read-write reference to a user-space memory region.
-///
-/// Construction validates that `[ptr, ptr+len)` is mapped, user-accessible,
-/// and writable (writable implies readable on x86_64).
+/// A user-space range revalidated under [`USER_COPY_LOCK`] before each access.
 pub struct UserSliceReadWrite {
     ptr: u64,
     len: usize,
@@ -492,8 +475,9 @@ pub struct UserSliceReadWrite {
 impl UserSliceReadWrite {
     /// Create a new validated read-write user slice.
     pub fn new(ptr: u64, len: usize) -> Result<Self, UserSliceError> {
-        validate_user_region(ptr, len, Access::Write)?;
-        Ok(UserSliceReadWrite { ptr, len })
+        let _lock = user_copy_lock().lock();
+        validate_user_region_locked(ptr, len, Access::Write)?;
+        Ok(Self { ptr, len })
     }
 
     /// The length of the validated region in bytes.
@@ -506,45 +490,31 @@ impl UserSliceReadWrite {
         self.len == 0
     }
 
-    /// Copy validated user data into a kernel buffer.
+    /// Copy user data into a kernel buffer.
     pub fn copy_to(&self, dest: &mut [u8]) -> usize {
-        let n = core::cmp::min(self.len, dest.len());
-        if n == 0 {
-            return 0;
-        }
-        let _guard = UserAccessGuard::new();
-        // SAFETY: Validated as writable (which implies readable on x86_64).
-        unsafe {
-            core::ptr::copy_nonoverlapping(self.ptr as *const u8, dest.as_mut_ptr(), n);
-        }
-        n
+        copy_to_user(self.ptr, self.len, dest)
     }
 
-    /// Copy kernel data into validated user memory.
+    /// Copy kernel data into user memory.
     pub fn copy_from(&self, src: &[u8]) -> usize {
-        let n = core::cmp::min(src.len(), self.len);
-        if n == 0 {
-            return 0;
-        }
-        let _guard = UserAccessGuard::new();
-        // SAFETY: Validated as writable.
-        unsafe {
-            core::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr as *mut u8, n);
-        }
-        n
+        copy_from_user(self.ptr, self.len, 0, src)
     }
 
-    /// Write a value of type T to the user slice.
-    ///
-    /// T must implement `UserPod` (sealed trait for types where every bit
-    /// pattern is valid). This prevents writing non-POD types to user memory.
+    /// Write a value of type T to the start of the user slice.
     pub fn write_val<T: UserPod>(&self, val: &T) -> Result<(), UserSliceError> {
-        if self.len < core::mem::size_of::<T>() {
+        let _lock = user_copy_lock().lock();
+        let size = core::mem::size_of::<T>();
+        if size > self.len {
             return Err(UserSliceError::InvalidSize);
         }
+        validate_user_region_locked(self.ptr, size, Access::Write)?;
+        if size == 0 {
+            return Ok(());
+        }
+
         let _guard = UserAccessGuard::new();
-        // SAFETY: We validated that [ptr, ptr+len) is mapped and user-writable.
-        // T: UserPod guarantees all bit patterns are valid.
+        // SAFETY: T: UserPod permits copying all of its bytes, and the mapping
+        // is stable under USER_COPY_LOCK for the whole value.
         unsafe {
             core::ptr::write_unaligned(self.ptr as *mut T, *val);
         }
@@ -554,5 +524,45 @@ impl UserSliceReadWrite {
     /// Get the raw pointer (for logging/debugging only).
     pub fn as_ptr(&self) -> u64 {
         self.ptr
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_to_vec_zero_length_is_empty() -> Result<(), UserSliceError> {
+        let slice = UserSliceRead { ptr: 0, len: 0 };
+        let bytes = slice.read_to_vec()?;
+        assert!(bytes.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn read_to_vec_reports_failed_revalidation() {
+        let slice = UserSliceRead { ptr: 0, len: 1 };
+        assert_eq!(slice.read_to_vec(), Err(UserSliceError::NotMapped));
+    }
+
+    #[test]
+    fn range_validation_rejects_overflow_and_oversized_regions() {
+        assert_eq!(validate_user_range(0, 0), Ok(0));
+        assert_eq!(
+            validate_user_range(u64::MAX, 2),
+            Err(UserSliceError::Overflow)
+        );
+        assert_eq!(
+            validate_user_range(0x1000, MAX_USER_SLICE_LEN + 1),
+            Err(UserSliceError::TooLong)
+        );
+        assert_eq!(
+            validate_user_range(USER_SPACE_END - 1, 1),
+            Ok(USER_SPACE_END)
+        );
+        assert_eq!(
+            validate_user_range(USER_SPACE_END, 1),
+            Err(UserSliceError::KernelAddress)
+        );
     }
 }

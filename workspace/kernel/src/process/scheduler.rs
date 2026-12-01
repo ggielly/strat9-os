@@ -76,7 +76,7 @@
 
 use super::task::{Pid, Task, TaskId, TaskPriority, TaskState, Tid};
 use crate::{
-    arch::{apic, percpu, restore_flags, save_flags_and_cli, timer, timer::NS_PER_TICK},
+    arch::{apic, percpu, restore_flags, save_flags_and_cli, timer},
     sync::SpinLock,
 };
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
@@ -149,6 +149,7 @@ pub(crate) enum LockRank {
     /// LOCAL_SCHEDULERS[cpu] : rank 4.
     Local = 5,
     /// Task/Process internal : rank 5.
+    #[allow(dead_code)] // Retained task-internal lock rank.
     TaskInternal = 6,
 }
 
@@ -165,8 +166,10 @@ pub(crate) struct LockdepState {
 pub(crate) struct HeldLock {
     rank: LockRank,
     /// Optional CPU index for LOCAL locks.
+    #[allow(dead_code)] // Retained lockdep CPU metadata.
     cpu: Option<usize>,
     /// Caller return address (for diagnostics).
+    #[allow(dead_code)] // Retained lockdep caller metadata.
     caller: usize,
 }
 
@@ -227,6 +230,18 @@ impl LockdepState {
         self.depth += 1;
     }
 
+    /// Record a best-effort (`try_lock`) acquisition **without** the rank
+    /// order assertion.  The lock is genuinely held once this returns, so it
+    /// is pushed/released like any other lock.  Used only for the intentional
+    /// LOCAL → GLOBAL inversion in work stealing: the acquisition cannot
+    /// block, so the inversion cannot deadlock.
+    pub(crate) fn acquire_try(&mut self, rank: LockRank, cpu: Option<usize>, caller: usize) {
+        if self.depth < self.held.len() {
+            self.held[self.depth] = HeldLock { rank, cpu, caller };
+        }
+        self.depth += 1;
+    }
+
     /// Record a lock release.  Asserts LIFO order.
     pub(crate) fn release(&mut self, rank: LockRank) {
         if self.depth == 0 {
@@ -267,6 +282,7 @@ impl LockdepState {
     }
 
     /// Return the current depth.
+    #[allow(dead_code)] // Retained lockdep depth accessor.
     pub(crate) fn current_depth(&self) -> usize {
         self.depth
     }
@@ -286,6 +302,19 @@ pub(crate) fn lockdep_acquire(rank: LockRank, cpu: Option<usize>) {
     let caller = core::panic::Location::caller();
     let addr = caller as *const core::panic::Location<'static> as usize;
     unsafe { LOCKDEP[current_cpu_index()].acquire(rank, cpu, addr) };
+}
+
+/// Record a best-effort (`try_lock`) acquisition without the rank-order check.
+///
+/// The lock is held on return, so it must still be released with
+/// [`lockdep_release`].  Only for try-locks where blocking is impossible.
+#[cfg(debug_assertions)]
+#[inline]
+#[track_caller]
+pub(crate) fn lockdep_acquire_try(rank: LockRank, cpu: Option<usize>) {
+    let caller = core::panic::Location::caller();
+    let addr = caller as *const core::panic::Location<'static> as usize;
+    unsafe { LOCKDEP[current_cpu_index()].acquire_try(rank, cpu, addr) };
 }
 
 /// Record a lock release in the per-CPU lockdep state.
@@ -318,6 +347,10 @@ pub(crate) fn lockdep_acquire(_rank: LockRank, _cpu: Option<usize>) {}
 pub(crate) fn lockdep_release(_rank: LockRank) {}
 #[cfg(not(debug_assertions))]
 #[inline]
+pub(crate) fn lockdep_acquire_try(_rank: LockRank, _cpu: Option<usize>) {}
+#[cfg(not(debug_assertions))]
+#[inline]
+#[allow(dead_code)] // Retained to mirror the debug-only lockdep assertion API.
 pub(crate) fn lockdep_assert_no_locks() {}
 #[cfg(not(debug_assertions))]
 #[inline]
@@ -390,6 +423,19 @@ pub(crate) fn publish_current_task(
     CPU_CLASS[cpu_index].store(value, Ordering::Relaxed);
     let ticks = core::ptr::addr_of!(task.ticks) as usize;
     CPU_CURRENT_TICKS[cpu_index].store(ticks, Ordering::Release);
+
+    if crate::trace::enabled(crate::trace::category::SCHED_SWITCH) {
+        crate::trace::record(
+            crate::trace::category::SCHED_SWITCH,
+            crate::trace::TraceKind::SchedSwitch,
+            value as u64,
+            crate::trace::TraceTaskCtx::from_task(task),
+            0,
+            0,
+            cpu_index as u64,
+            task.id.as_u64(),
+        );
+    }
 }
 static CPU_SWITCH_COUNT: [AtomicU64; crate::arch::percpu::MAX_CPUS] =
     [const { AtomicU64::new(0) }; crate::arch::percpu::MAX_CPUS];
@@ -976,7 +1022,7 @@ impl PerCpuClassRqSet {
 }
 
 /// Per-CPU scheduler state
-struct SchedulerCpu {
+pub(crate) struct SchedulerCpu {
     /// Multi-class priority queues
     class_rqs: PerCpuClassRqSet,
     /// Currently running task

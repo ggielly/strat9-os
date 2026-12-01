@@ -60,9 +60,79 @@ fn halt_forever() -> ! {
     }
 }
 
+/// Bounded busy-wait of roughly `us` microseconds.
+///
+/// Uses the TSC when calibrated, otherwise a conservative `pause` loop. It can
+/// never hang, unlike a PIT poll with no timeout: the reboot path must not
+/// depend on any device that may be wedged.
+#[cfg(target_arch = "x86_64")]
+fn reset_delay_us(us: u64) {
+    use crate::arch::x86_64::{boot_timestamp::tsc_khz, rdtsc};
+
+    let khz = tsc_khz();
+    if khz == 0 {
+        for _ in 0..us.saturating_mul(256) {
+            core::hint::spin_loop();
+        }
+        return;
+    }
+    let start = rdtsc();
+    let budget = khz.saturating_mul(us) / 1000;
+    // Hard iteration cap in case the TSC is not monotonic on this platform.
+    for _ in 0..20_000_000u32 {
+        if rdtsc().wrapping_sub(start) >= budget {
+            return;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// Drain the COM1 transmitter (LSR.TEMT) so the last log lines are not lost.
+#[cfg(target_arch = "x86_64")]
+fn flush_serial() {
+    use crate::arch::x86_64::io::inb;
+    const COM1_LSR: u16 = 0x3FD;
+    const LSR_TEMT: u8 = 1 << 6;
+    for _ in 0..100_000 {
+        // SAFETY: COM1 line status register is a read-only status port.
+        let lsr = unsafe { inb(COM1_LSR) };
+        // 0xFF means no UART is decoded at this address; nothing to drain.
+        if lsr == 0xFF || lsr & LSR_TEMT != 0 {
+            return;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// True when CPUID.1:ECX[31] (hypervisor present) is set.
+#[cfg(target_arch = "x86_64")]
+fn running_under_hypervisor() -> bool {
+    core::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0
+}
+
+/// Park every other CPU with an INIT IPI (all-excluding-self shorthand) so
+/// none of them keeps running while the platform resets.
+#[cfg(target_arch = "x86_64")]
+fn park_other_cpus() {
+    use crate::arch::x86_64::apic;
+
+    if !apic::is_initialized() {
+        return;
+    }
+    // Fixed destination field is ignored with a shorthand; delivery = INIT,
+    // level assert, shorthand = all excluding self.
+    apic::send_ipi_raw(0, 0x000C_4500);
+}
+
 #[cfg(target_arch = "x86_64")]
 fn reboot() -> Result<u64, SyscallError> {
-    use crate::arch::x86_64::io::{io_wait, outb};
+    use crate::arch::x86_64::io::{inb, outb};
+
+    // SAFETY: from here on the machine is being reset; no interrupt handler
+    // may run and race with the sequence.
+    unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
+    park_other_cpus();
+    flush_serial();
 
     if let Some(fadt) = crate::acpi::get_fadt() {
         // Packed struct: copy fields out before taking any reference.
@@ -74,23 +144,68 @@ fn reboot() -> Result<u64, SyscallError> {
             unsafe {
                 outb(reset_reg.phys_addr as u16, reset_value);
             }
-            halt_forever();
+            // If the platform ignores it, fall through to the legacy paths
+            // instead of hanging forever.
+            reset_delay_us(50_000);
         }
     }
 
-    // SAFETY: legacy x86 reset control port, then keyboard controller pulse.
+    // SAFETY: legacy reset control port (0xCF9): SYS_RST, then hard reset
+    // (SYS_RST | RST_CPU), then full reset, each given time to take effect.
     unsafe {
         outb(0xCF9, 0x02);
-        io_wait();
+        reset_delay_us(20);
         outb(0xCF9, 0x06);
-        outb(0x64, 0xFE);
+        reset_delay_us(50_000);
+        outb(0xCF9, 0x0E);
+        reset_delay_us(50_000);
+    }
+
+    // 8042 pulse, only if a controller answers and accepts commands. Writing
+    // to a full input buffer can stall the CPU, so give up if IBF never clears.
+    // SAFETY: standard PS/2 controller status/command port.
+    unsafe {
+        const PS2_CMD: u16 = 0x64;
+        const IBF: u8 = 1 << 1;
+        if inb(PS2_CMD) != 0xFF {
+            let mut ready = false;
+            for _ in 0..100_000 {
+                if inb(PS2_CMD) & IBF == 0 {
+                    ready = true;
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            if ready {
+                outb(PS2_CMD, 0xFE);
+                reset_delay_us(50_000);
+            }
+        }
+    }
+
+    // Last resort: triple fault. An empty IDT makes the breakpoint fault,
+    // then the double fault, then the CPU shuts down and the chipset resets.
+    // SAFETY: intentionally unrecoverable; we are past every other option.
+    unsafe {
+        let null_idt: [u8; 10] = [0; 10];
+        core::arch::asm!(
+            "lidt [{0}]",
+            "int3",
+            in(reg) null_idt.as_ptr(),
+            options(nostack),
+        );
     }
     halt_forever()
 }
 
 #[cfg(target_arch = "x86_64")]
 fn poweroff() -> Result<u64, SyscallError> {
-    use crate::arch::x86_64::io::{io_wait, outw};
+    use crate::arch::x86_64::io::{io_wait, outb, outw};
+
+    // SAFETY: from here on the machine is being powered off.
+    unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
+    park_other_cpus();
+    flush_serial();
 
     if let Some(fadt) = crate::acpi::get_fadt() {
         let pm1a = fadt.pm1a_control_block;
@@ -104,12 +219,29 @@ fn poweroff() -> Result<u64, SyscallError> {
                     outw(pm1b as u16, SLP_TYP_S5 | SLP_EN);
                 }
             }
+            reset_delay_us(50_000);
         }
     }
 
-    // SAFETY: QEMU/Bochs ACPI shutdown port fallback.
+    // SAFETY: QEMU (PIIX4 / Q35 ACPI) power-off port, kept unconditional as it
+    // always was.
     unsafe {
         outw(0x604, 0x2000);
+    }
+    reset_delay_us(10_000);
+
+    // The remaining ports are hypervisor conventions. On bare metal they can
+    // alias real chipset registers (0x501 sits in the usual ICH GPIO window),
+    // so they are only touched when CPUID reports a hypervisor.
+    if running_under_hypervisor() {
+        // SAFETY: hypervisor-specific ports, on a hypervisor.
+        unsafe {
+            outw(0xB004, 0x2000); // older QEMU / Bochs
+            reset_delay_us(10_000);
+            outw(0x4004, 0x3400); // VirtualBox
+            reset_delay_us(10_000);
+            outb(0x501, 0); // QEMU isa-debug-exit, if enabled
+        }
     }
     halt_forever()
 }

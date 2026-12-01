@@ -33,6 +33,66 @@
 //! recorded and reported to the runner, which turns it into a clean guest
 //! abort instead of restarting the world underneath the firmware.
 
+use alloc::vec::Vec;
+
+use super::bootparams::{memory_kind, BootParamsError, MemoryWindow};
+
+/// Decoded CR8 operand of a VMX control-register access exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cr8Access {
+    /// `mov cr8, reg`: bits 11:8 select the source GPR.
+    Write { register: u8 },
+    /// `mov reg, cr8`: bits 11:8 select the destination GPR.
+    Read { register: u8 },
+}
+
+/// Decodes a control-register exit qualification when it targets CR8.
+///
+/// Bits 3:0 identify the control register (`8` is CR8), bit 4 is the access
+/// direction (0 = write to CR, 1 = read from CR), and bits 11:8 select the GPR.
+pub const fn decode_cr8_access(qualification: u64) -> Option<Cr8Access> {
+    if qualification & 0xF != 8 {
+        return None;
+    }
+    let register = ((qualification >> 8) & 0xF) as u8;
+    if qualification & (1 << 4) != 0 {
+        Some(Cr8Access::Read { register })
+    } else {
+        Some(Cr8Access::Write { register })
+    }
+}
+
+/// Classifies a mapped region before device/ACPI windows are applied.
+pub const fn boot_region_kind(memtype: u8) -> u32 {
+    if memtype == 0 {
+        memory_kind::USABLE
+    } else {
+        memory_kind::MMIO
+    }
+}
+
+/// Builds the non-overlapping override windows used by the boot memory map.
+///
+/// `device_windows` contains `(base, len)` pairs. The ACPI range is the exact
+/// encoded image range, not the builder's maximum reservation.
+pub fn boot_override_windows(
+    device_windows: &[(u64, u64)],
+    acpi_range: Option<(u64, u64)>,
+) -> Result<Vec<MemoryWindow>, BootParamsError> {
+    let mut windows = Vec::with_capacity(device_windows.len() + usize::from(acpi_range.is_some()));
+    for &(base, len) in device_windows {
+        windows.push(MemoryWindow::new(base, len, memory_kind::MMIO)?);
+    }
+    if let Some((base, end)) = acpi_range {
+        let len = end
+            .checked_sub(base)
+            .filter(|len| *len != 0)
+            .ok_or(BootParamsError::InvalidMemoryRange)?;
+        windows.push(MemoryWindow::new(base, len, memory_kind::ACPI_RECLAIMABLE)?);
+    }
+    Ok(windows)
+}
+
 /// System control port A (A20 gate and fast reset).
 pub const PORT_A: u16 = 0x92;
 /// PCI reset control register.

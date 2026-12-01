@@ -27,7 +27,7 @@
 #[path = "../../kernel/src/s9vm/image.rs"]
 mod image;
 
-use image::{Image, ImageError, ImageKind, MAX_SEGMENTS, PAGE_SIZE, Segment};
+use image::{validate_entry, Image, ImageError, ImageKind, Segment, MAX_SEGMENTS, PAGE_SIZE};
 
 const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
@@ -207,7 +207,7 @@ fn keeps_multiple_segments_ordered_and_spans_whole_image() {
     let bytes = build(
         ET_EXEC,
         EM_X86_64,
-        0x2000,
+        0x1000,
         &[
             seg(0, 0x1000, 0x1000, 0x1000, RX),
             seg(1, 0x3000, 0x2000, 0x100, RW),
@@ -502,7 +502,7 @@ fn rejects_too_many_segments() {
 }
 
 #[test]
-fn reports_entry_outside_segments() {
+fn rejects_entry_outside_segments_or_in_non_executable_segments() {
     // Entry point below the only loadable segment.
     let bytes = build(
         ET_EXEC,
@@ -510,9 +510,10 @@ fn reports_entry_outside_segments() {
         0x9000,
         &[seg(0, 0x1000, 0x100, 0x100, RX)],
     );
-    let parsed = Image::parse(&bytes).expect("valid image");
-    assert!(!parsed.entry_is_mapped());
-    assert!(!parsed.entry_is_executable());
+    assert_eq!(
+        Image::parse(&bytes).unwrap_err(),
+        ImageError::EntryNotMapped
+    );
 
     // Entry inside a mapped but non-executable segment.
     let bytes = build(
@@ -521,15 +522,35 @@ fn reports_entry_outside_segments() {
         0x1000,
         &[seg(0, 0x1000, 0x100, 0x100, RW)],
     );
-    let parsed = Image::parse(&bytes).expect("valid image");
-    assert!(parsed.entry_is_mapped());
-    assert!(!parsed.entry_is_executable());
+    assert_eq!(
+        Image::parse(&bytes).unwrap_err(),
+        ImageError::EntryNotExecutable
+    );
+
+    // The pure policy is also available to synthetic load plans.
+    let text = segment(0x1000, 0x100, 0x100, 0x1000, RX);
+    let data = segment(0x2000, 0x100, 0x100, 0x2000, RW);
+    let segments = [text, data];
+    assert_eq!(
+        validate_entry(0x9000, &segments),
+        Err(ImageError::EntryNotMapped)
+    );
+    assert_eq!(
+        validate_entry(0x2000, &segments),
+        Err(ImageError::EntryNotExecutable)
+    );
+    assert_eq!(
+        validate_entry(text.end_vaddr(), &segments),
+        Err(ImageError::EntryNotMapped)
+    );
+    assert_eq!(validate_entry(0x10F0, &segments), Ok(()));
 
     // Entry executable.
     let reference = simple();
     let parsed = Image::parse(&reference).expect("valid image");
     assert!(parsed.entry_is_mapped());
     assert!(parsed.entry_is_executable());
+    assert_eq!(parsed.validate_entry(), Ok(()));
 }
 
 #[test]
@@ -541,7 +562,7 @@ fn computes_page_range_of_unaligned_segment() {
         memsz: 0x1100,
         filesz: 0x100,
         offset: 0x1100,
-        flags: RW,
+        flags: RX,
     };
     let bytes = build(ET_EXEC, EM_X86_64, 0x2100, &[spec]);
     let parsed = Image::parse(&bytes).expect("valid image");

@@ -122,6 +122,10 @@ pub enum ImageError {
     ImageTooLarge,
     /// The loaded footprint is larger than [`MAX_LOAD_BYTES`].
     LoadTooLarge,
+    /// The entry point is outside every `PT_LOAD` segment.
+    EntryNotMapped,
+    /// The entry point is inside a `PT_LOAD` segment without `PF_X`.
+    EntryNotExecutable,
 }
 
 /// One loadable segment of a guest image.
@@ -233,7 +237,7 @@ pub struct Image<'a> {
 }
 
 impl<'a> Image<'a> {
-    /// Parses and validates a guest image.
+    /// Parses and validates a guest image, including its executable entry point.
     ///
     /// Never panics: every malformed input yields an [`ImageError`].
     pub fn parse(bytes: &'a [u8]) -> Result<Self, ImageError> {
@@ -310,6 +314,7 @@ impl<'a> Image<'a> {
         if span_len > MAX_LOAD_BYTES {
             return Err(ImageError::LoadTooLarge);
         }
+        validate_entry(entry, &segments[..count])?;
         Ok(Self {
             bytes,
             kind,
@@ -407,12 +412,37 @@ impl<'a> Image<'a> {
 
     /// True if the entry point lies inside an executable segment.
     pub fn entry_is_executable(&self) -> bool {
-        self.segments().iter().any(|segment| {
-            segment.is_executable()
-                && self.entry >= segment.vaddr
-                && self.entry < segment.end_vaddr()
-        })
+        self.validate_entry().is_ok()
     }
+
+    /// Validates that the entry point is inside an executable `PT_LOAD` segment.
+    ///
+    /// [`Self::parse`] applies this policy before returning an image, so the
+    /// kernel's `load_image` rejects an invalid entry before mapping anything.
+    pub fn validate_entry(&self) -> Result<(), ImageError> {
+        validate_entry(self.entry, self.segments())
+    }
+}
+
+/// Pure entry-point policy for a parsed or synthetic segment list.
+///
+/// The end address is exclusive: an entry exactly at `vaddr + memsz` is not in
+/// the segment. Only `PT_LOAD` segments may be passed by callers.
+pub fn validate_entry(entry: u64, segments: &[Segment]) -> Result<(), ImageError> {
+    for segment in segments {
+        let end = segment
+            .vaddr
+            .checked_add(segment.memsz)
+            .ok_or(ImageError::SegmentOverflow)?;
+        if entry >= segment.vaddr && entry < end {
+            return if segment.is_executable() {
+                Ok(())
+            } else {
+                Err(ImageError::EntryNotExecutable)
+            };
+        }
+    }
+    Err(ImageError::EntryNotMapped)
 }
 
 /// Maps a shared-parser error onto the guest image error space.

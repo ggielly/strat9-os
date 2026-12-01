@@ -54,7 +54,7 @@ pub fn cmd_s9vm(args: &[String]) -> Result<(), ShellError> {
 /// shell instead of the serial log.
 fn cmd_phase(name: Option<&str>) -> Result<(), ShellError> {
     use crate::s9vm::selftest;
-    let Some(caps) = crate::s9vm::detect() else {
+    let Some(caps) = crate::s9vm::detect_vmx() else {
         shell_println!("s9vm: hardware virtualization unavailable");
         return Ok(());
     };
@@ -246,6 +246,7 @@ fn cmd_capabilities() -> Result<(), ShellError> {
         shell_println!("s9vm: VT-x unavailable on this CPU");
         return Ok(());
     };
+    shell_println!("s9vm backend: {:?}", crate::s9vm::backend());
     shell_println!("s9vm capabilities: {}", caps.summary());
     shell_println!("can run (ept+4 levels): {}", caps.can_run());
     Ok(())
@@ -273,7 +274,7 @@ fn cmd_list() -> Result<(), ShellError> {
 }
 
 fn cmd_selftest() -> Result<(), ShellError> {
-    let Some(caps) = crate::s9vm::detect() else {
+    let Some(caps) = crate::s9vm::detect_vmx() else {
         shell_println!("s9vm: VT-x unavailable, selftest skipped");
         return Ok(());
     };

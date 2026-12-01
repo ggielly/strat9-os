@@ -1,0 +1,30 @@
+[Unit]
+Description=Strat9 OS demo session broker (one disposable QEMU guest per visitor)
+After=network.target
+
+[Service]
+Type=simple
+User=strat9demo
+Group=kvm
+SupplementaryGroups=kvm
+Environment=DEMO_MAX_SESSIONS=4
+Environment=DEMO_POOL_SIZE=2
+Environment=DEMO_GUEST_MEM=256M
+Environment=DEMO_QUEUE_WAIT=20
+Environment=DEMO_CONNECT_GRACE=30
+Environment=DEMO_SESSION_TTL=600
+Environment=DEMO_IMAGE=/var/lib/strat9-demo/strat9-os-uefi.img
+Environment=DEMO_RUN_DIR=/var/lib/strat9-demo/run
+ExecStart=/usr/bin/python3 /usr/local/lib/strat9-demo/broker.py
+Restart=always
+RestartSec=2
+KillMode=control-group
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/strat9-demo/run
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

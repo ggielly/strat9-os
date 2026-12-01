@@ -1,5 +1,7 @@
 //! L2: guest 8259A PIC and I/O APIC models (real kernel modules, not executed).
 
+#[path = "../../kernel/src/s9vm/apic.rs"]
+mod apic;
 #[path = "../../kernel/src/s9vm/ioapic.rs"]
 mod ioapic;
 #[path = "../../kernel/src/s9vm/pic.rs"]
@@ -281,4 +283,66 @@ fn ioapic_adversarial_level_values_do_not_panic() {
     }
     ioapic.set_pin_mode(0, 0xFF, false, true, true);
     assert_eq!(ioapic.set_line_level(0, true), Some(0xFF));
+}
+
+#[test]
+fn pic_cascade_is_not_asserted_for_a_masked_slave() {
+    let mut pic = init_pic();
+    pic.write(port::SLAVE_DATA, 0xFF);
+    pic.raise(9);
+    assert_eq!(pic.master().irr() & (1 << CASCADE_IRQ), 0);
+    assert_eq!(pic.acknowledge(), None);
+    assert_eq!(pic.master().isr() & (1 << CASCADE_IRQ), 0);
+}
+
+#[test]
+fn pic_acknowledges_a_higher_priority_while_another_irq_is_in_service() {
+    let mut pic = init_pic();
+    pic.raise(3);
+    assert_eq!(pic.acknowledge(), Some(0x0B));
+    pic.raise(1);
+    assert_eq!(pic.acknowledge(), Some(0x09));
+    assert_eq!(pic.master().isr(), (1 << 3) | (1 << 1));
+}
+
+#[test]
+fn ioapic_routes_physical_destination_to_one_vcpu() {
+    let mut ioapic = IoApic::new(0);
+    write_entry(&mut ioapic, 0, 0x60, 2 << 24);
+    let mut apics = [
+        apic::LocalApic::new(0),
+        apic::LocalApic::new(1),
+        apic::LocalApic::new(2),
+    ];
+    assert_eq!(ioapic.route_to_apics(0, true, &mut apics), 1);
+    assert_eq!(apics[0].pending_vector(), None);
+    assert_eq!(apics[1].pending_vector(), None);
+    assert_eq!(apics[2].pending_vector(), Some(0x60));
+}
+
+#[test]
+fn ioapic_routes_logical_destination_mask_to_matching_vcpus() {
+    let mut ioapic = IoApic::new(0);
+    write_entry(&mut ioapic, 1, (1 << 11) | 0x61, 2 << 24);
+    let mut apics = [apic::LocalApic::new(0), apic::LocalApic::new(1)];
+    apics[0].mmio_write(apic::reg::LDR, 1 << 24);
+    apics[1].mmio_write(apic::reg::LDR, 2 << 24);
+    assert_eq!(ioapic.route_to_apics(1, true, &mut apics), 1);
+    assert_eq!(apics[0].pending_vector(), None);
+    assert_eq!(apics[1].pending_vector(), Some(0x61));
+}
+
+#[test]
+fn ioapic_eoi_reinjection_uses_the_logical_destination() {
+    let mut ioapic = IoApic::new(0);
+    write_entry(&mut ioapic, 2, (1 << 11) | (1 << 15) | 0x62, 2 << 24);
+    let mut apics = [apic::LocalApic::new(0), apic::LocalApic::new(1)];
+    apics[0].mmio_write(apic::reg::LDR, 1 << 24);
+    apics[1].mmio_write(apic::reg::LDR, 2 << 24);
+    assert_eq!(ioapic.route_to_apics(2, true, &mut apics), 1);
+    apics[1].service();
+    apics[1].eoi();
+    assert_eq!(ioapic.eoi_to_apics(0x62, &mut apics), 1);
+    assert_eq!(apics[0].pending_vector(), None);
+    assert_eq!(apics[1].pending_vector(), Some(0x62));
 }

@@ -26,9 +26,10 @@
 mod exit;
 
 use exit::{
-    default_action, external_interrupt_info, reason_name, ExitAction, ExitClass, ExitReason, VectorEvent, CPUID,
-    EPT_MISCONFIGURATION, EPT_VIOLATION, EXCEPTION_OR_NMI, EXTERNAL_INTERRUPT, HLT, IO_INSTRUCTION,
-    PAUSE, PREEMPTION_TIMER, TRIPLE_FAULT,
+    default_action, entry_event_pending, external_interrupt_info, reason_name, ExitAction,
+    ExitClass, ExitReason, VectorEvent, CPUID, EPT_MISCONFIGURATION, EPT_VIOLATION,
+    EXCEPTION_OR_NMI, EXTERNAL_INTERRUPT, HLT, IO_INSTRUCTION, PAUSE, PREEMPTION_TIMER,
+    TRIPLE_FAULT,
 };
 
 #[test]
@@ -86,10 +87,7 @@ fn default_routing_is_conservative() {
     assert_eq!(default_action(ExitClass::IoPort), ExitAction::Forward);
     assert_eq!(default_action(ExitClass::Msr), ExitAction::Forward);
     assert_eq!(default_action(ExitClass::Cpuid), ExitAction::Forward);
-    assert_eq!(
-        default_action(ExitClass::EptViolation),
-        ExitAction::Forward
-    );
+    assert_eq!(default_action(ExitClass::EptViolation), ExitAction::Forward);
     // Fatal.
     assert_eq!(default_action(ExitClass::TripleFault), ExitAction::Stop);
     assert_eq!(default_action(ExitClass::EntryFailure), ExitAction::Stop);
@@ -130,5 +128,8 @@ fn encodes_external_interrupt_injection_field() {
     assert_eq!(info & 0xFF, 0x40);
     assert_eq!(external_interrupt_info(0), 1 << 31);
     assert_eq!(external_interrupt_info(0xFF) & 0xFF, 0xFF);
+    assert!(entry_event_pending(external_interrupt_info(0x40)));
+    assert!(entry_event_pending(1 << 31));
+    assert!(!entry_event_pending(0));
+    assert!(!entry_event_pending(0x40));
 }
-

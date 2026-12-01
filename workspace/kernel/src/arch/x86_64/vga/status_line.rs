@@ -389,7 +389,7 @@ fn try_status_line_snapshot() -> Option<(
 
 /// Performs the maybe refresh system status line operation.
 pub fn maybe_refresh_system_status_line(theme: UiTheme) {
-    if !is_available() || super::is_lite() || !crate::display_state::kernel_fb_allowed() {
+    if !is_available() || super::is_lite() || !crate::vasistas_state::kernel_fb_allowed() {
         return;
     }
 
@@ -476,7 +476,7 @@ fn format_size_stack(bytes: usize) -> StackStr<16> {
 /// Performs the status line task main operation.
 pub extern "C" fn status_line_task_main() -> ! {
     let mut last_tick = 0u64;
-    let mut diag_counter = 0u64;
+    let mut last_beat_tick = 0u64;
     loop {
         let tick = crate::process::scheduler::ticks();
         // In quiet mode, skip all rendering and heartbeat output.
@@ -488,14 +488,17 @@ pub extern "C" fn status_line_task_main() -> ! {
             }
             maybe_refresh_system_status_line(UiTheme::OCEAN_STATUS);
         }
-        diag_counter += 1;
-        if !crate::debug_cfg::is_quiet() && diag_counter % 5000 == 0 {
+        // Heartbeat at most once per 3000 ticks (~30 s at 100 Hz). The old
+        // `diag_counter % 5000` fired every few milliseconds and flooded the
+        // serial line for no new evidence.
+        if !crate::debug_cfg::is_quiet() && tick.saturating_sub(last_beat_tick) >= 3000 {
+            last_beat_tick = tick;
             crate::serial_println!(
                 "[status-line] heartbeat tick={} vga={}",
                 tick,
                 is_available()
             );
         }
-        crate::process::yield_task();
+        crate::process::sleep_current_task_ticks(1);
     }
 }

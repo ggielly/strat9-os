@@ -244,6 +244,56 @@
 <p><strong>CPU and I/O quotas:</strong> Nonzero <code>cpu_shares</code>, CPU time quotas/periods and I/O bandwidth limits are currently rejected with <code>NotSupported</code>; they are not silently accepted. CPU affinity remains supported.</p>
 <p><strong>Stopping:</strong> Stop requests send <code>SIGTERM</code> to user tasks; kill requests force termination. A silo stays <code>Stopping</code>, with its task associations intact, until scheduler cleanup completes. A task that ignores or blocks <code>SIGTERM</code> requires a kill request. Kernel tasks are forcibly terminated because they do not run user signal handlers.</p>
 <hr />
+<h2 id="grants-sys_silo_grant"><a class="header" href="#grants-sys_silo_grant">Grants (<code>SYS_SILO_GRANT</code>)</a></h2>
+<p><code>SYS_SILO_GRANT(handle, desc_ptr, count)</code> applies 1–32 <code>SiloGrantDesc</code>
+(32 bytes each) to an editable silo (<code>Created</code>, <code>Ready</code>, <code>Stopped</code>,
+<code>Crashed</code>). Descriptor kinds:</p>
+<div class="table-wrapper"><table><thead><tr><th>Kind</th><th><code>id</code></th><th><code>len</code></th><th>Meaning</th></tr></thead><tbody>
+<tr><td><code>PATH</code> (1)</td><td>user pointer to UTF-8 path</td><td>byte length ≤ 1024</td><td>Path subtree access; <code>access &amp; 1</code> allows writes</td></tr>
+<tr><td><code>IRQ</code> (2)</td><td>interrupt line</td><td>0</td><td>Interrupt access</td></tr>
+<tr><td><code>PCI</code> (3)</td><td><code>(bus &lt;&lt; 16) | (device &lt;&lt; 8) | function</code></td><td>—</td><td>Exact PCI function access</td></tr>
+<tr><td><code>DMA</code> (4)</td><td>byte budget</td><td>0</td><td>DMA byte budget (summed)</td></tr>
+</tbody></table>
+</div>
+<p>Enforcement is <strong>deny-by-default per kind</strong>: a silo with no PATH grant can
+connect to any namespace path; once a PATH grant exists, only the exact path
+or its subtree is allowed, and binding/writing needs a writable grant.
+<code>SYS_PCI_ENUM</code> filters to PCI-granted functions; <code>SYS_PCI_CFG_READ/WRITE</code>
+enforce exact addresses; DMA quotas become <code>min(config, sum(grants))</code>.
+Admin tasks and tasks outside a silo are unrestricted.</p>
+<p><strong>Family ceiling:</strong> IRQ/PCI/DMA grants are accepted only for <code>SYS</code> and <code>DRV</code>
+silos. PATH write grants require a family whose registry ceiling includes
+<code>BIND</code> (<code>SYS</code>, <code>DRV</code>, <code>FS</code>, <code>NET</code>); <code>WASM</code> and <code>USR</code> may only receive
+read-only PATH grants. Violations return <code>PermissionDenied</code>.</p>
+<p>Grants are additive: <code>SYS_SILO_GRANT</code> cannot remove an existing entry. To
+replace a silo's grant set, stop it and call
+<code>SYS_SILO_GRANT_RESET(handle)</code>, which empties every grant; reapply the new
+set with <code>SYS_SILO_GRANT</code> before restarting. This is the path used by live
+<code>reload</code> reconfiguration. Reset is admin-only and accepted only in editable
+states (<code>Created</code>, <code>Ready</code>, <code>Stopped</code>, <code>Crashed</code>); a <code>Running</code> or <code>Paused</code> silo
+returns <code>EINVAL</code>.</p>
+<hr />
+<h2 id="live-reload"><a class="header" href="#live-reload">Live reload</a></h2>
+<p><code>/srv/init reload</code> re-reads the boot configuration and reconciles the running
+set. A silo whose validated plan changed is reconfigured <strong>in place</strong> on its
+existing handle and SID; it is never recreated:</p>
+<ol>
+<li>Stop the silo's strates (<code>SYS_SILO_STOP</code>, then <code>SYS_SILO_KILL</code> after the
+grace window), reverse plan order, and unload their modules.</li>
+<li>Apply the new <code>SiloConfig</code> with <code>SYS_SILO_CONFIG</code> and replace the grant set
+by calling <code>SYS_SILO_GRANT_RESET</code> followed by <code>SYS_SILO_GRANT</code>.</li>
+<li>Restart the declared strates on the same silo handle.</li>
+</ol>
+<p>A silo is "changed" when any plan field other than its SID differs from the
+last applied plan; its SID is always forced to the live value, so a silo is
+never re-keyed by a reload. A plan entry with no strates is treated as a
+removal. Removal stops the silo, unloads its modules and destroys it;
+reconfiguration failure leaves the silo stopped and is reported as <code>failed</code>
+rather than silently keeping the old configuration.</p>
+<p>Zero-downtime is <strong>not</strong> provided: without task migration the silo is briefly
+down between stop and restart, and running connections are re-established by
+the restarted strates.</p>
+<hr />
 <h2 id="octal-mode-pledgeunveil"><a class="header" href="#octal-mode-pledgeunveil">Octal mode (pledge/unveil)</a></h2>
 <p>Access control uses an <code>OctalMode</code> with three permission groups, encoded as a 12-bit octal value:</p>
 <div class="table-wrapper"><table><thead><tr><th>Bits</th><th>Group</th><th>Permissions</th></tr></thead><tbody>

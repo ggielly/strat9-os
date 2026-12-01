@@ -1,0 +1,44 @@
+<!doctype html><meta charset="utf-8"><pre id="out"></pre>
+<script type="module">
+import init from "./out.js";
+import "https://unpkg.com/xterm-pty/index.js";
+const out = document.getElementById("out");
+const log = (s) => { out.textContent += s; };
+const { master, slave } = globalThis.openpty();
+master.activate({ write: (d) => { out.textContent += typeof d === "string" ? d : new TextDecoder().decode(d); },
+  onData: () => ({ dispose() {} }), onResize: () => ({ dispose() {} }), onKey: () => ({ dispose() {} }), onBinary: () => ({ dispose() {} }) });
+const cfg = new URLSearchParams(location.search).get("cfg") || "pflash";
+const roms = ["bios-256k.bin","efi-virtio.rom","kvmvapic.bin","linuxboot_dma.bin","vgabios-stdvga.bin"];
+const files = {};
+for (const r of [...roms.map(r=>"rom/"+r), "OVMF_CODE.fd", "OVMF_VARS.fd", "demo.iso", "vmlinuz", "initramfs"]) files[r] = new Uint8Array(await (await fetch("./"+r)).arrayBuffer());
+log(`[cfg=${cfg}] loaded ${Object.keys(files).length} files\n`);
+const base = ["-display","none","-serial","stdio","-m","512M","-smp","1","-accel","tcg,tb-size=400","-nic","none"];
+const pf = (u) => ["-drive",`if=pflash,format=raw,readonly=on${u?",unit=0":""},file=/pack/OVMF_CODE.fd`,
+                  "-drive",`if=pflash,format=raw${u?",unit=1":""},file=/pack/OVMF_VARS.fd`];
+const args = {
+  linux: ["-nographic","-M","pc","-m","512M","-smp","1","-accel","tcg,tb-size=400","-L","/pack-rom/","-nic","none",
+          "-kernel","/pack/vmlinuz","-initrd","/pack/initramfs","-append","console=ttyS0 earlyprintk=serial"],
+  pflash_l: ["-M","q35","-L","/pack-rom/",...pf(false),"-cdrom","/pack/demo.iso","-no-reboot",...base],
+  pflash_u: ["-M","q35",...pf(true),"-cdrom","/pack/demo.iso","-no-reboot",...base],
+  seabios: ["-nographic","-M","pc","-m","128M","-L","/pack-rom/","-nic","none"],
+}[cfg];
+const Module = {
+  arguments: args,
+  locateFile: (p) => new URL(p, import.meta.url).href,
+  mainScriptUrlOrBlob: new URL("./out.js", import.meta.url).href,
+  print: (t) => log(t + "\n"), printErr: (t) => log("ERR: " + t + "\n"),
+  preRun: [(m) => { const M = m || Module; M.FS.mkdir("/pack"); M.FS.mkdir("/pack-rom");
+    for (const [r, b] of Object.entries(files)) M.FS.writeFile(r.startsWith("rom/") ? "/pack-rom/" + r.slice(4) : "/pack/" + r, b); }],
+};
+Module.pty = slave;
+const inst = await init(Module);
+try {
+  const pty = Module["pty"];
+  const oldPoll = Module["TTY"].stream_ops.poll;
+  Module["TTY"].stream_ops.poll = function (stream, timeout) {
+    if (!pty.readable) return (pty.readable ? 1 : 0) | (pty.writable ? 4 : 0);
+    return oldPoll.call(stream, timeout);
+  };
+  log("\n[poll patched]\n");
+} catch (e) { log("\n[poll patch failed: " + e + "]\n"); }
+</script>

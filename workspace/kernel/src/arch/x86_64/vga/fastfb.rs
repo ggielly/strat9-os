@@ -36,6 +36,7 @@
 
 /// Bytes per pixel for a supported GOP format (24 or 32).
 #[inline]
+#[allow(dead_code)] // Retained GOP format helper.
 pub const fn bytes_per_pixel(bpp: u16) -> usize {
     (bpp / 8) as usize
 }

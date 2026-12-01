@@ -115,7 +115,7 @@ def main():
 
         # Derive task name: strip "strate-" if present, then re-add it
         if dir_name.startswith("strate-"):
-            task_base = dir_name  # e.g. strate-init, strate-graphical
+            task_base = dir_name  # e.g. strate-init, strate-input
         else:
             task_base = f"strate-{dir_name}"  # e.g. strate-dhcp-client
 

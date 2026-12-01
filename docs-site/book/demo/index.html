@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Strat9 OS — live demo</title>
+<link rel="icon" href="../favicon.png">
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.5 system-ui, sans-serif; background: #16181d; color: #e6e9ef; }
+  header { display: flex; flex-wrap: wrap; gap: .75rem 1rem; align-items: center;
+           padding: .75rem 1rem; background: #1d2027; border-bottom: 1px solid #2c313b; }
+  h1 { font-size: 1rem; margin: 0; font-weight: 600; letter-spacing: .02em; }
+  h1 a { color: #9ecbff; text-decoration: none; }
+  .spacer { flex: 1; }
+  button { font: inherit; padding: .4rem .8rem; border-radius: 6px; border: 1px solid #3a4150;
+           background: #262b34; color: #e6e9ef; cursor: pointer; }
+  button:hover:not(:disabled) { background: #303745; }
+  button:disabled { opacity: .45; cursor: default; }
+  button.primary { background: #2b5cff; border-color: #2b5cff; }
+  button.primary:hover:not(:disabled) { background: #4a73ff; }
+  .meta { color: #9aa4b2; font-size: .82rem; }
+  .chip { font-family: ui-monospace, monospace; background: #11141a; border: 1px solid #2c313b;
+          border-radius: 5px; padding: .1rem .4rem; }
+  #status[data-state="error"] { color: #ff9b9b; }
+  #status[data-state="ok"] { color: #8be28b; }
+  main { display: flex; flex-direction: column; height: calc(100vh - 58px); }
+  #note { padding: .5rem 1rem; color: #9aa4b2; font-size: .82rem; border-bottom: 1px solid #232832; }
+  #screen { flex: 1; min-height: 0; background: #000; display: flex; align-items: center;
+            justify-content: center; overflow: hidden; }
+  #screen canvas { max-width: 100%; max-height: 100%; }
+  #placeholder { position: absolute; text-align: center; color: #77808f; padding: 1rem; }
+  #screen:not(:empty) + #placeholder { display: none; }
+  footer { padding: .35rem 1rem; color: #77808f; font-size: .78rem; border-top: 1px solid #232832; }
+  a { color: #9ecbff; }
+</style>
+</head>
+<body>
+<header>
+  <h1><a href="../index.html">Strat9 OS</a> — live demo</h1>
+  <span class="spacer"></span>
+  <span class="meta" id="build">build …</span>
+  <button id="start" class="primary" type="button">Start a session</button>
+  <button id="stop" type="button" disabled>End session</button>
+  <button id="full" type="button" disabled>Fullscreen</button>
+  <span class="meta" id="status" data-state="idle">idle</span>
+</header>
+<main>
+  <div id="note">
+    Each visitor gets a private, disposable QEMU guest (OVMF/UEFI). Nothing persists: the disk is
+    read-only with a throwaway overlay, and the session is destroyed after 10 minutes or on
+    disconnect. <span id="capacity"></span>
+  </div>
+  <div id="screen"></div>
+  <div id="placeholder">Click “Start a session” to boot Strat9 OS in your browser.</div>
+  <footer>
+    <span id="ttl"></span>
+    <span class="spacer"></span>
+    <a href="../demo.html">About this demo</a> · <a href="https://git.strat9-os.org/strat9-os/strat9-os">source</a>
+  </footer>
+</main>
+<script type="module">
+import RFB from "./vendor/novnc/core/rfb.js";
+
+const API = "https://demo.strat9-os.org";
+const el = (id) => document.getElementById(id);
+const screenEl = el("screen");
+const startBtn = el("start");
+const stopBtn = el("stop");
+const fullBtn = el("full");
+const statusEl = el("status");
+const ttlEl = el("ttl");
+const capEl = el("capacity");
+
+let rfb = null;
+let session = null;
+let deadline = 0;
+let ticker = null;
+
+function setStatus(text, state = "idle") {
+  statusEl.textContent = text;
+  statusEl.dataset.state = state;
+}
+
+function stopTicker() {
+  if (ticker) clearInterval(ticker);
+  ticker = null;
+  ttlEl.textContent = "";
+}
+
+function startTicker(ttl) {
+  deadline = Date.now() + ttl * 1000;
+  stopTicker();
+  ticker = setInterval(() => {
+    const left = Math.max(0, Math.round((deadline - Date.now()) / 1000));
+    ttlEl.textContent = `session expires in ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
+    if (left === 0) endSession("session expired");
+  }, 1000);
+}
+
+async function endSession(reason) {
+  stopTicker();
+  if (rfb) { try { rfb.disconnect(); } catch {} rfb = null; }
+  if (session) {
+    const id = session.id;
+    session = null;
+    fetch(`${API}/api/session/${id}`, { method: "DELETE", mode: "cors" }).catch(() => {});
+  }
+  screenEl.replaceChildren();
+  el("placeholder").hidden = false;
+  startBtn.disabled = false;
+  stopBtn.disabled = true;
+  fullBtn.disabled = true;
+  if (reason) setStatus(reason, reason === "connected" ? "ok" : "idle");
+}
+
+async function startSession() {
+  startBtn.disabled = true;
+  stopBtn.disabled = true;
+  el("placeholder").hidden = true;
+  setStatus("waiting for a free slot (up to 20 s)…");
+  let res;
+  try {
+    res = await fetch(`${API}/api/session`, { method: "POST", mode: "cors" });
+  } catch (err) {
+    setStatus("cannot reach the demo host", "error");
+    startBtn.disabled = false;
+    return;
+  }
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    setStatus(body.error === "capacity" ? "all sessions are busy — retry shortly" : `error ${res.status}`, "error");
+    startBtn.disabled = false;
+    el("placeholder").hidden = false;
+    return;
+  }
+  session = await res.json();
+  startTicker(session.ttl);
+
+  const url = `wss://demo.strat9-os.org${session.ws}`;
+  setStatus("connecting…");
+  rfb = new RFB(screenEl, url);
+  rfb.scaleViewport = true;
+  rfb.resizeSession = true;
+  rfb.compressionLevel = 2;
+  rfb.qualityLevel = 6;
+  rfb.addEventListener("connect", () => {
+    setStatus("connected", "ok");
+    startBtn.disabled = true;
+    stopBtn.disabled = false;
+    fullBtn.disabled = false;
+  });
+  rfb.addEventListener("disconnect", (e) => {
+    const clean = e.detail && e.detail.clean;
+    endSession(clean ? "session ended" : "guest disconnected unexpectedly");
+  });
+  screenEl.addEventListener("click", () => rfb && rfb.focus && rfb.focus(), { once: true });
+}
+
+startBtn.addEventListener("click", startSession);
+stopBtn.addEventListener("click", () => endSession("session ended"));
+fullBtn.addEventListener("click", () => {
+  (screenEl.requestFullscreen ? screenEl.requestFullscreen() : Promise.reject(new Error("unsupported")))
+    .catch(() => {});
+});
+
+fetch("./build.json", { cache: "no-store" })
+  .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+  .then((data) => {
+    const ref = (data.image && data.image.build_ref) || (data.git && data.git.describe) || "unknown";
+    const img = data.image || {};
+    el("build").innerHTML = `image <span class="chip">${ref}</span>`;
+    if (img.name) el("build").title = `${img.name} — sha256 ${img.sha256}`;
+  })
+  .catch(() => { el("build").textContent = "build reference unavailable"; });
+
+fetch(`${API}/api/health`, { mode: "cors" })
+  .then((r) => (r.ok ? r.json() : Promise.reject()))
+  .then((h) => { capEl.textContent = `${h.max - h.active}/${h.max} slots free.`; })
+  .catch(() => {});
+</script>
+</body>
+</html>

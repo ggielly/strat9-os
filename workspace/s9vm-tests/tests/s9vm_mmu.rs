@@ -37,7 +37,8 @@ use memmap::{
     LARGE_PAGE_SIZE,
 };
 use mmu::{
-    encode_second_level_pointer, entry, MmuError, Perms, SecondLevel, TableMemory, PAGE_SIZE,
+    encode_second_level_pointer, entry, EptMemType, MmuError, Perms, SecondLevel, TableMemory,
+    MAX_HPA, PAGE_SIZE,
 };
 
 /// Host-memory table provider: each table is an array of
@@ -754,4 +755,114 @@ fn unaligned_range_has_no_large_segments() {
     assert!(plan.iter().all(|segment| !segment.is_large()));
     assert_eq!(plan[0].len, LARGE_PAGE_SIZE - PAGE_SIZE);
     assert_eq!(plan[1].len, PAGE_SIZE);
+}
+
+#[test]
+fn rejects_hpa_overflow_before_allocating_or_writing() {
+    let mut memory = HostTables::new();
+    let table = SecondLevel::new(&mut memory).expect("root");
+    let perms = Perms::read_write();
+    let cases = [
+        (0, MAX_HPA, PAGE_SIZE),
+        (0, MAX_HPA - PAGE_SIZE, 2 * PAGE_SIZE),
+        (0, u64::MAX & !(PAGE_SIZE - 1), PAGE_SIZE),
+    ];
+    for (gpa, hpa, len) in cases {
+        assert_eq!(
+            table.map_4k(&mut memory, gpa, hpa, len, perms),
+            Err(MmuError::InvalidRange),
+            "hpa={hpa:#x} len={len:#x}"
+        );
+    }
+    assert_eq!(
+        table.map_2m(&mut memory, 0, MAX_HPA, entry::LARGE_2MB, perms),
+        Err(MmuError::InvalidRange)
+    );
+    assert_eq!(
+        table.map_2m(
+            &mut memory,
+            0,
+            MAX_HPA - entry::LARGE_2MB,
+            2 * entry::LARGE_2MB,
+            perms,
+        ),
+        Err(MmuError::InvalidRange)
+    );
+    assert_eq!(
+        table.map_2m_leaf(&mut memory, 0, MAX_HPA, perms),
+        Err(MmuError::InvalidRange)
+    );
+    // Only the root existed: invalid ranges never reached table allocation.
+    assert_eq!(memory.allocations, 1);
+    assert_eq!(memory.tables.len(), 1);
+}
+
+#[test]
+fn accepts_ranges_ending_exactly_at_the_architectural_hpa_limit() {
+    let mut memory = HostTables::new();
+    let table = SecondLevel::new(&mut memory).expect("root");
+    let hpa = MAX_HPA - PAGE_SIZE;
+    table
+        .map_4k(&mut memory, 0, hpa, PAGE_SIZE, Perms::read_write())
+        .expect("last 4 KiB HPA");
+    assert_eq!(table.translate(&memory, 0), Some(hpa));
+    assert_eq!(table.translate(&memory, PAGE_SIZE - 1), Some(MAX_HPA - 1));
+
+    let hpa = MAX_HPA - entry::LARGE_2MB;
+    table
+        .map_2m_leaf(&mut memory, entry::LARGE_2MB, hpa, Perms::read_write())
+        .expect("last 2 MiB HPA");
+    assert_eq!(table.translate(&memory, entry::LARGE_2MB), Some(hpa));
+    assert_eq!(
+        table.translate(&memory, 2 * entry::LARGE_2MB - 1),
+        Some(MAX_HPA - 1)
+    );
+}
+
+#[test]
+fn explicit_ept_memtype_is_encoded_without_raw_values() {
+    let mut memory = HostTables::new();
+    let table = SecondLevel::new(&mut memory).expect("root");
+    table
+        .map_4k_with_memtype(
+            &mut memory,
+            0,
+            0x1000,
+            PAGE_SIZE,
+            Perms::read_write(),
+            EptMemType::WriteCombining,
+        )
+        .expect("WC map");
+    let leaf = find_leaf(&memory, table.root_phys(), 0);
+    assert_eq!(leaf & (0x7 << 3), EptMemType::WriteCombining.bits());
+
+    table
+        .map_2m_leaf_with_memtype(
+            &mut memory,
+            entry::LARGE_2MB,
+            2 * entry::LARGE_2MB,
+            Perms::read_write(),
+            EptMemType::Uncached,
+        )
+        .expect("UC large map");
+    let leaf = find_pd_entry(&memory, table.root_phys(), entry::LARGE_2MB);
+    assert_eq!(leaf & (0x7 << 3), 0);
+}
+
+#[test]
+fn npt_rejects_non_default_memtype_before_allocation() {
+    let mut memory = HostTables::new();
+    let table = SecondLevel::new_npt(&mut memory).expect("root");
+    assert_eq!(
+        table.map_4k_with_memtype(
+            &mut memory,
+            0,
+            0x1000,
+            PAGE_SIZE,
+            Perms::read_write(),
+            EptMemType::WriteThrough,
+        ),
+        Err(MmuError::UnsupportedMemType)
+    );
+    assert_eq!(memory.allocations, 1);
 }

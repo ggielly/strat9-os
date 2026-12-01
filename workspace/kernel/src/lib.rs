@@ -50,7 +50,7 @@ pub mod components;
 pub mod crypto;
 pub mod debug;
 pub mod debug_cfg;
-pub mod display_state;
+pub mod vasistas_state;
 
 pub mod async_io;
 pub mod dma;
@@ -65,6 +65,7 @@ pub mod memory;
 pub mod namespace;
 pub mod power;
 pub mod process;
+pub mod profiling;
 pub mod rtc_math;
 pub mod shell;
 pub mod silo;
@@ -105,6 +106,7 @@ pub fn init_components(stage: component::InitStage) -> Result<(), component::Com
 
 use core::panic::PanicInfo;
 
+#[allow(dead_code)] // Retained bootstrap page-size constant.
 const PAGE_SIZE: u64 = 4096;
 const MAX_BOOT_MMAP_REGIONS_WORK: usize = strat9_abi::boot::MAX_BOOT_MEMORY_REGIONS;
 
@@ -133,18 +135,21 @@ const fn null_region() -> boot::entry::MemoryRegion {
 
 /// Performs the align down operation.
 #[inline]
+#[allow(dead_code)] // Retained address-alignment helper.
 const fn align_down(value: u64, align: u64) -> u64 {
     value & !(align - 1)
 }
 
 /// Performs the align up operation.
 #[inline]
+#[allow(dead_code)] // Retained address-alignment helper.
 const fn align_up(value: u64, align: u64) -> u64 {
     (value + align - 1) & !(align - 1)
 }
 
 /// Performs the virt or phys to phys operation.
 #[inline]
+#[allow(dead_code)] // Retained HHDM address conversion helper.
 const fn virt_or_phys_to_phys(addr: u64, hhdm: u64) -> u64 {
     if hhdm != 0 && addr >= hhdm {
         addr - hhdm
@@ -154,6 +159,7 @@ const fn virt_or_phys_to_phys(addr: u64, hhdm: u64) -> u64 {
 }
 
 /// Performs the reserve range in map operation.
+#[allow(dead_code)] // Retained boot memory-map reservation helper.
 fn reserve_range_in_map(
     map: &mut [boot::entry::MemoryRegion],
     len: &mut usize,
@@ -847,7 +853,7 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
     crate::e9_mark!(b'F');
 
     // =============================================
-    // Stack switch: migrate off the 8 KB bootstrap stack
+    // Stack switch: migrate off the static bootstrap stack
     // =============================================
     // Inspired by Unikraft: allocate a proper kernel stack from the buddy
     // allocator and switch to it. The bootstrap stack is abandoned after
@@ -870,8 +876,10 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
             // Switch to the new stack via asm trampoline.
             // This abandons the 8 KB bootstrap stack.
             extern "C" {
+                #[allow(dead_code)] // Retained stack-switch assembly entry.
                 fn switch_stack(new_rsp: u64, entry: extern "C" fn() -> !) -> !;
             }
+            #[allow(dead_code)] // Retained stack-switch continuation entry.
             extern "C" fn stack_switch_entry() -> ! {
                 // We are now on the new 256 KB stack.
                 // The old bootstrap stack is abandoned.
@@ -910,10 +918,6 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
     // before VGA init so quiet_mode can suppress early debug output).
     boot::config::apply_kernel_config();
 
-    // Initialize the vmalloc arena (VM-backed large heap allocations)
-    memory::vmalloc::init();
-    serial_println!("[init] Vmalloc arena ready.");
-
     debug_assert!(
         !arch::interrupts_enabled(),
         "interrupts must be disabled after buddy allocator init"
@@ -945,6 +949,12 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
     // Map all RAM into HHDM to ensure buddy/heap allocations are accessible.
     // VMware bootloader HHDM may be sparse, causing PF on new heap pages.
     memory::paging::map_all_ram(&mmap_work[..mmap_work_len]);
+
+    // Initialize the vmalloc arena (VM-backed large heap allocations).
+    // Must run after `paging::init`: the bootstrap mapping uses
+    // `map_page_kernel`, which refuses to run while paging is uninitialised.
+    memory::vmalloc::init();
+    serial_println!("[init] Vmalloc arena ready.");
 
     // Console rendering mode: `console.mode=full|lite|serial` from the boot
     // environment (see `/boot/strat9.cfg`). Selected before any framebuffer
@@ -1188,6 +1198,7 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
         }
     } else {
         arch::percpu::init_boot_cpu(0);
+        arch::percpu::init_gs_base(0);
     }
     boot_milestone!("APIC + SMP ready");
     arch::speaker::beep_phase(4);

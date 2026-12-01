@@ -17,23 +17,8 @@ path = "src/main.rs"
 # QEMU. This crate installs its own firmware-free panic handler and uses only
 # the 0x3F8/0xE9 ports, which are valid at any boot stage.
 uefi = { version = "0.41", features = ["alloc", "global_allocator"] }
-x86_64 = "0.15"
-log = "0.4"
 
 # Re-use the ABI definitions from the kernel
 strat9-abi = { workspace = true }
 # Shared ELF64 parser (same implementation as the kernel loaders)
 strat9-elf-core = { workspace = true }
-
-[features]
-default = []
-serial_debug = []
-
-[profile.dev]
-panic = "abort"
-
-[profile.release]
-panic = "abort"
-lto = true
-opt-level = "s"
-strip = true

@@ -29,10 +29,10 @@ use crate::{
         pci_client::{self as pci, Bar, ProbeCriteria},
     },
     memory::{allocate_zeroed_frame, phys_to_virt},
+    sync::SpinLock,
 };
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
-use spin::Mutex;
 
 use crate::hardware::nic::NetError;
 
@@ -55,7 +55,7 @@ fn log2(x: u8) -> u8 {
 }
 
 pub struct PcnetDevice {
-    ports: Mutex<Ports>,
+    ports: SpinLock<Ports>,
     rx_buffers: [*mut u8; RX_BUFFERS_COUNT],
     rx_phys: [u64; RX_BUFFERS_COUNT],
     tx_buffers: [*mut u8; TX_BUFFERS_COUNT],
@@ -228,7 +228,7 @@ impl PcnetDevice {
         }
 
         let mut device = Self {
-            ports: Mutex::new(ports),
+            ports: SpinLock::new(ports),
             rx_buffers,
             rx_phys,
             tx_buffers,
@@ -497,7 +497,7 @@ impl NetworkDevice for PcnetDevice {
     }
 }
 
-static PCNET_DEVICES: Mutex<Vec<Arc<PcnetDevice>>> = Mutex::new(Vec::new());
+static PCNET_DEVICES: SpinLock<Vec<Arc<PcnetDevice>>> = SpinLock::new(Vec::new());
 
 /// Performs the init operation.
 pub fn init() {

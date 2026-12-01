@@ -32,13 +32,13 @@
 //!
 //! The queue therefore stores whole keys, not bytes: the cursor is one key
 //! index shared by both views. That matters because the two consumers are never
-//! both fed — the runner types into the 8042 only once the guest owns `INT 9`,
+//! both fed : the runner types into the 8042 only once the guest owns `INT 9`,
 //! and into the buffer before that. Advancing only one view used to leave a
 //! phantom remainder in the other (a hardware run reported "4 keys not typed"
 //! for keys that had all reached the 8042) and would have re-typed the same keys
 //! after a restart.
 //!
-//! The module is pure — it only touches the keyboard and BIOS models — which is
+//! The module is pure : it only touches the keyboard and BIOS models : which is
 //! what lets the host tests drive it without VT-x.
 
 use alloc::vec::Vec;

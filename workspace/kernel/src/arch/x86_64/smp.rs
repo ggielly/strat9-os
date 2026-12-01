@@ -81,6 +81,9 @@ static AP_REACHED_RUST: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// online bit after this becomes `true` revokes it and halts instead of joining
 /// the scheduler too late (after `init_scheduler` has already run on the BSP).
 static BOOT_WINDOW_CLOSED: AtomicBool = AtomicBool::new(false);
+/// Set by the BSP once the trampoline page lost its execute permission. APs
+/// wait for it before flushing their own (stale, executable) translation.
+static TRAMPOLINE_RETIRED: AtomicBool = AtomicBool::new(false);
 
 // ---------------------------------------------------------------------------
 // Trampoline: 16-bit => 32-bit => 64-bit mode switch.
@@ -124,6 +127,8 @@ global_asm!(
 .set SMP_VAR_ADDR, 0x8000 + (smp_trampoline_end - smp_trampoline)
 .set SMP_PM_ADDR, 0x8000 + (smp_trampoline_32 - smp_trampoline)
 .set SMP_LONG_ADDR, 0x8000 + (smp_trampoline_64 - smp_trampoline)
+# Must match MAX_APIC_IDS in Rust: the stub refuses IDs outside the table.
+.set SMP_MAX_APIC_IDS, 4096
 
 # The GDT/GDTR/real-mode prologue use hard-coded physical offsets (0x8010,
 # 0x8030, 0x8040) because they are reached before any relocation logic
@@ -297,19 +302,19 @@ smp_trampoline_64:
     jae .Lapic_leaf_0b
     jmp .Lapic_leaf_1
 .Lapic_leaf_1f:
+    # Reached only after `cmp eax, 0x1f` proved leaf 0x1F exists: EDX is the
+    # authoritative x2APIC ID (0 is a legal ID, e.g. the BSP), so do not
+    # treat it as "leaf unavailable".
     mov eax, 0x1f
     xor ecx, ecx
-    cpuid                           # EDX = x2APIC ID
-    test edx, edx
-    jnz .Lapic_have_id
-    jmp .Lapic_leaf_1
+    cpuid
+    jmp .Lapic_have_id
 .Lapic_leaf_0b:
+    # Same for leaf 0xB: existence was verified above.
     mov eax, 0x0b
     xor ecx, ecx
-    cpuid                           # EDX = x2APIC ID
-    test edx, edx
-    jnz .Lapic_have_id
-    jmp .Lapic_leaf_1
+    cpuid
+    jmp .Lapic_have_id
 .Lapic_leaf_1:
     mov eax, 1
     xor ecx, ecx
@@ -319,7 +324,11 @@ smp_trampoline_64:
 .Lapic_have_id:
     mov rbx, r8                     # restore RBX
     mov ecx, edx                    # ECX = APIC ID
-    and ecx, 0xfff                  # mask to table index range
+    # Reject IDs the per-AP stack table cannot address instead of masking
+    # them into another AP's slot. Such an AP gets no stack/registration on
+    # the BSP side either, so halting is the correct outcome.
+    cmp ecx, SMP_MAX_APIC_IDS
+    jae 8f
     mov rsp, [SMP_VAR_ADDR + 16]    # table base (virtual address)
     mov rsp, [rsp + rcx*8]          # AP_STACK_TOPS[apic_id]
     test rsp, rsp
@@ -511,17 +520,17 @@ fn copy_trampoline(cr3_phys: u64, stack_top_virt: u64) -> Result<(), &'static st
 /// In x2APIC mode, the ICR MSR write is synchronous : the CPU blocks until
 /// the IPI is dispatched, so there is nothing to wait for.  In xAPIC mode,
 /// we poll the delivery-pending bit (ICR_LOW bit 12) until it clears.
-fn wait_delivery() {
+fn wait_delivery() -> bool {
     // x2APIC: MSR write is synchronous, no pending bit to poll.
     if apic::is_x2apic_enabled() {
-        return;
+        return true;
     }
 
     const DELIVERY_PENDING: u32 = 1 << 12;
     for i in 0..1_000_000 {
         let val = unsafe { apic::read_reg(apic::REG_ICR_LOW) };
         if val & DELIVERY_PENDING == 0 {
-            return;
+            return true;
         }
         if i > 0 && i % 200_000 == 0 {
             crate::serial_println!(
@@ -535,12 +544,12 @@ fn wait_delivery() {
     let final_val = unsafe { apic::read_reg(apic::REG_ICR_LOW) };
     crate::serial_println!("[smp] wait_delivery: TIMEOUT, final icr={:#x}", final_val,);
     log::warn!("SMP: IPI delivery timeout");
+    false
 }
 
-/// Send an IPI and wait for delivery.
-fn send_ipi(apic_id: u32, value: u32) {
-    apic::send_ipi_raw(apic_id, value);
-    wait_delivery();
+/// Send an IPI and wait for delivery. Returns `false` if it was not accepted.
+fn send_ipi(apic_id: u32, value: u32) -> bool {
+    apic::send_ipi_raw(apic_id, value) && wait_delivery()
 }
 
 /// Send INIT + SIPI×2 to an AP per Intel SDM Volume 3, Section 10.6.7.1.
@@ -559,30 +568,43 @@ fn send_ipi(apic_id: u32, value: u32) {
 ///   INIT:  delivery=INIT(101), level=1(assert), trigger=1(level)
 ///   Deassert: delivery=INIT(101), level=0(de-assert), trigger=1(level)
 ///   SIPI:  delivery=STARTUP(110), level=1, vector=0x8
-fn send_init_sipi(apic_id: u32) {
+fn send_init_sipi(apic_id: u32) -> bool {
     crate::serial_println!("[smp] send_init_sipi: apic_id={}", apic_id);
 
     // Step 1: INIT level-assert
     crate::serial_println!("[smp]   INIT assert -> {}", apic_id);
-    send_ipi(apic_id, 0xC500);
+    if !send_ipi(apic_id, 0xC500) {
+        log::warn!("SMP: INIT assert rejected for APIC id {}", apic_id);
+        return false;
+    }
     udelay(10_000);
 
     // Step 2: INIT level-de-assert
     crate::serial_println!("[smp]   INIT de-assert -> {}", apic_id);
-    send_ipi(apic_id, 0x8500);
+    if !send_ipi(apic_id, 0x8500) {
+        log::warn!("SMP: INIT de-assert rejected for APIC id {}", apic_id);
+        return false;
+    }
     udelay(200);
 
     // Step 3: SIPI #1
     crate::serial_println!("[smp]   SIPI (1/2) -> {} (vector=0x8)", apic_id);
-    send_ipi(apic_id, 0x0608);
+    if !send_ipi(apic_id, 0x0608) {
+        log::warn!("SMP: SIPI #1 rejected for APIC id {}", apic_id);
+        return false;
+    }
     udelay(200);
 
     // Step 4: SIPI #2  (SDM recommends two SIPIs)
     crate::serial_println!("[smp]   SIPI (2/2) -> {} (vector=0x8)", apic_id);
-    send_ipi(apic_id, 0x0608);
+    if !send_ipi(apic_id, 0x0608) {
+        log::warn!("SMP: SIPI #2 rejected for APIC id {}", apic_id);
+        return false;
+    }
     udelay(200);
 
     crate::serial_println!("[smp]   INIT+SIPI complete for {}", apic_id);
+    true
 }
 
 /// Broadcast a halt command to all other CPUs.
@@ -595,7 +617,10 @@ pub fn broadcast_panic_halt() {
     // NMI delivery mode (0b100 << 8), all-excluding-self shorthand (0b11 << 18).
     // Level bit = 0 (reserved for NMI mode per Intel SDM Vol. 3A Table 10-1).
     let icr_low = (0b11 << 18) | (0b100 << 8);
-    apic::send_ipi_raw(0, icr_low);
+    if !apic::send_ipi_raw(0, icr_low) {
+        log::warn!("SMP: panic-halt NMI rejected (ICR busy)");
+        return;
+    }
     // xAPIC: poll the delivery-pending bit so the NMI is actually dispatched.
     // x2APIC: the MSR write is synchronous and wait_delivery() is a no-op.
     wait_delivery();
@@ -608,8 +633,43 @@ fn rendezvous_barrier() {
     while SYNC_BARRIER.load(Ordering::Acquire) < expected {
         core::hint::spin_loop();
     }
-    // BSP may have revoked the trampoline before publishing BARRIER_TARGET.
-    // Each AP drops its formerly executable translation before normal work.
+}
+
+/// BSP side of the rendezvous, bounded to `ms` milliseconds.
+///
+/// An AP counted online can still vanish before the barrier (e.g. it reached
+/// Rust just after its ACK timeout and was then hit by the INIT assert). An
+/// unbounded wait would hang the whole boot on that one CPU.
+fn rendezvous_barrier_bsp(ms: u64) {
+    let expected = BARRIER_TARGET.load(Ordering::Acquire);
+    SYNC_BARRIER.fetch_add(1, Ordering::AcqRel);
+    let start = crate::arch::x86_64::rdtsc();
+    let budget = tsc_ticks_for_ms(ms);
+    let mut spins: u64 = 0;
+    while SYNC_BARRIER.load(Ordering::Acquire) < expected {
+        if budget != 0 {
+            if crate::arch::x86_64::rdtsc().wrapping_sub(start) >= budget {
+                break;
+            }
+        } else if spins >= 200_000_000 {
+            break;
+        } else {
+            spins += 1;
+        }
+        core::hint::spin_loop();
+    }
+    let arrived = SYNC_BARRIER.load(Ordering::Acquire);
+    if arrived < expected {
+        log::warn!(
+            "SMP: rendezvous timeout ({}/{} CPUs arrived), continuing",
+            arrived,
+            expected
+        );
+    }
+}
+
+/// Drop this CPU's cached translation of the trampoline page.
+fn flush_trampoline_tlb() {
     unsafe {
         core::arch::asm!(
             "invlpg [{}]", in(reg) TRAMPOLINE_PHYS_ADDR,
@@ -641,6 +701,7 @@ pub fn init() -> Result<usize, &'static str> {
     SYNC_BARRIER.store(0, Ordering::Release);
     BARRIER_TARGET.store(0, Ordering::Release);
     BOOT_WINDOW_CLOSED.store(false, Ordering::SeqCst);
+    TRAMPOLINE_RETIRED.store(false, Ordering::SeqCst);
 
     let madt_info = madt::parse_madt().ok_or("MADT not available")?;
     let bsp_apic_id = apic::lapic_id();
@@ -800,7 +861,14 @@ pub fn init() -> Result<usize, &'static str> {
     for apic_id in &targets {
         AP_REACHED_RUST.store(usize::MAX, Ordering::Release);
 
-        send_init_sipi(*apic_id);
+        if !send_init_sipi(*apic_id) {
+            crate::serial_println!("[smp] init: INIT+SIPI rejected for AP {}", apic_id);
+            // No delivery: revoke the slot so a stray reset cannot reuse it,
+            // and stop counting this AP as expected online.
+            AP_STACK_TOPS[*apic_id as usize].store(0, Ordering::Release);
+            expected = expected.saturating_sub(1);
+            continue;
+        }
 
         // Wait for this AP to reach Rust (100 ms TSC deadline).
         let start = crate::arch::x86_64::rdtsc();
@@ -833,6 +901,8 @@ pub fn init() -> Result<usize, &'static str> {
             // cannot join later on a stale/shared stack.
             AP_STACK_TOPS[*apic_id as usize].store(0, Ordering::Release);
             send_ipi(*apic_id, 0xC500);
+            // Do not burn the full 2 s online wait for a CPU we just reset.
+            expected = expected.saturating_sub(1);
         } else {
             crate::serial_println!("[smp] init: AP {} ACKed (rust reached)", apic_id);
         }
@@ -906,7 +976,7 @@ pub fn init() -> Result<usize, &'static str> {
     // bound for the barrier: an AP that lost the boot-window race still
     // arrives here before halting, so the target is always met.
     BARRIER_TARGET.store(online, Ordering::Release);
-    rendezvous_barrier();
+    rendezvous_barrier_bsp(1000);
 
     // Retire the trampoline unconditionally once every AP has left it. A
     // legacy boot path can provide a huge identity leaf; never revoke
@@ -915,6 +985,11 @@ pub fn init() -> Result<usize, &'static str> {
     {
         log::warn!("SMP: cannot retire trampoline execution: {}", error);
     }
+    // The BSP's own flush is done by set_trampoline_execution; APs flush
+    // theirs once they see this flag (the old invlpg in the barrier ran
+    // *before* the revocation and so flushed nothing useful).
+    flush_trampoline_tlb();
+    TRAMPOLINE_RETIRED.store(true, Ordering::Release);
 
     // Every AP has now completed its publication/revocation decision, so this
     // snapshot is final and cannot disagree with the scheduler's online view.
@@ -931,19 +1006,15 @@ pub fn init() -> Result<usize, &'static str> {
 fn read_apic_id_cpuid() -> u32 {
     use core::arch::x86_64::{__cpuid, __cpuid_count};
 
-    let max_leaf = unsafe { __cpuid(0) }.eax;
+    let max_leaf = __cpuid(0).eax;
     if max_leaf >= 0x1F {
-        let id = unsafe { __cpuid_count(0x1F, 0) }.edx;
-        if id != 0 {
-            return id;
-        }
+        // Leaf existence was proved above; EDX is authoritative even when 0.
+        __cpuid_count(0x1F, 0).edx
     } else if max_leaf >= 0xB {
-        let id = unsafe { __cpuid_count(0xB, 0) }.edx;
-        if id != 0 {
-            return id;
-        }
+        __cpuid_count(0xB, 0).edx
+    } else {
+        __cpuid(1).ebx >> 24
     }
-    unsafe { __cpuid(1) }.ebx >> 24
 }
 
 /// First Rust function executed on APs after the trampoline.
@@ -1057,6 +1128,11 @@ pub extern "C" fn smp_main() -> ! {
         halt_forever();
     }
 
+    while !TRAMPOLINE_RETIRED.load(Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+    flush_trampoline_tlb();
+
     crate::serial_println!("[trace][ap] cpu_index={} entering scheduler", cpu_index);
 
     // Wait until BSP has finished scheduler initialization.
@@ -1072,8 +1148,11 @@ pub extern "C" fn smp_main() -> ! {
 }
 
 /// Return the number of online CPUs.
+///
+/// `BOOTED_CORES` also counts APs that arrived after the boot window and then
+/// halted, so it over-reports; the online mask is authoritative.
 pub fn cpu_count() -> usize {
-    BOOTED_CORES.load(Ordering::Acquire)
+    percpu::online_count().max(1)
 }
 
 /// Allow APs to start their local timer and enter the scheduler.

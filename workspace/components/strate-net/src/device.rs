@@ -92,6 +92,7 @@ impl NetDevice {
         }
     }
 
+    #[allow(dead_code)] // Retained device accessor.
     pub(crate) fn mac(&self) -> [u8; 6] {
         match self {
             NetDevice::Shared(device) => device.mac,
@@ -156,6 +157,7 @@ pub(crate) struct SharedQueue {
 pub(crate) struct SharedNetDevice {
     dev_handle: u64,
     queues: alloc::vec::Vec<SharedQueue>,
+    #[allow(dead_code)] // Retained shared-device metadata.
     mac: [u8; 6],
     features: u64,
     rr_rx: usize,

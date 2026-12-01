@@ -1,0 +1,19 @@
+[package]
+name = "fbsurface"
+version.workspace = true
+edition.workspace = true
+license = "Apache-2.0"
+authors.workspace = true
+description = "Contiguous framebuffer surfaces for strat9: geometry, pixel formats and monomorphised fill/blit/blend"
+repository = "https://github.com/strat9-os/strat9-os"
+homepage = "https://www.strat9-os.org"
+readme = "README.md"
+
+[lib]
+name = "fbsurface"
+path = "src/lib.rs"
+
+[dependencies]
+
+[lints]
+workspace = true

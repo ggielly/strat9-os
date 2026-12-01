@@ -268,6 +268,41 @@ pub enum ControlError {
     BadRegion,
     /// The CPU is not in VT-x root mode (enabling absent).
     NotEnabled,
+    /// A previous VMCS operation failed; the block must not be reused.
+    Poisoned,
+    /// Neither a preemption timer nor external-interrupt exiting bounds RUN.
+    UnboundedRun,
+}
+
+/// Required policy for every hardware guest entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RunPolicy {
+    /// A guest must not be able to monopolize a CPU: require a VMX preemption
+    /// timer or external-interrupt exiting.
+    #[default]
+    PreemptionOrExternalInterrupt,
+}
+
+impl RunPolicy {
+    /// Validates the effective pin controls and armed timer for one entry.
+    pub const fn validate(
+        self,
+        pin_controls: u32,
+        preemption_ticks: Option<u32>,
+    ) -> Result<(), ControlError> {
+        const EXTERNAL_INTERRUPT_EXITING: u32 = 1 << 0;
+        const ACTIVATE_PREEMPTION_TIMER: u32 = 1 << 6;
+        let timer_armed = match preemption_ticks {
+            Some(ticks) => ticks != 0,
+            None => false,
+        };
+        let timer_bounds_run = timer_armed && (pin_controls & ACTIVATE_PREEMPTION_TIMER != 0);
+        if timer_bounds_run || pin_controls & EXTERNAL_INTERRUPT_EXITING != 0 {
+            Ok(())
+        } else {
+            Err(ControlError::UnboundedRun)
+        }
+    }
 }
 
 /// Scope of a control block: a physical region aligned on 4 KiB.
@@ -279,6 +314,8 @@ pub struct ControlBlock {
     revision: u32,
     /// Loaded on the current CPU (via `vmptrld`).
     loaded: bool,
+    /// Set after any VMCS instruction failure; never cleared.
+    poisoned: AtomicBool,
 }
 
 impl ControlBlock {
@@ -293,6 +330,7 @@ impl ControlBlock {
             phys,
             revision,
             loaded: false,
+            poisoned: AtomicBool::new(false),
         }
     }
 
@@ -309,6 +347,27 @@ impl ControlBlock {
     /// True if the block is loaded on the current CPU.
     pub const fn is_loaded(&self) -> bool {
         self.loaded
+    }
+
+    /// True after a VMCS instruction failure. A poisoned block is never reused
+    /// or migrated, even if a later `VMCLEAR` could unload it.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::Acquire)
+    }
+
+    /// Permanently rejects further operations on this block.
+    pub fn poison(&self) {
+        self.poisoned.store(true, Ordering::Release);
+    }
+
+    fn check_loaded(&self) -> Result<(), ControlError> {
+        if self.is_poisoned() {
+            Err(ControlError::Poisoned)
+        } else if !self.loaded {
+            Err(ControlError::NotLoaded)
+        } else {
+            Ok(())
+        }
     }
 
     /// Initializes the first 4 bytes of the region with the revision
@@ -350,25 +409,27 @@ impl ControlBlock {
         base_low | (base_mid << 16) | (base_high << 24) | (base_upper << 32)
     }
 
-    /// Loads the control block on the current CPU (`vmptrld`).
-    ///
-    /// # Safety
-    /// - the CPU must be in VT-x root mode (prior enabling);
-    /// - `self.phys` must be an initialized region, exclusively
-    ///   reserved;
-    /// - the block must not be loaded on another CPU.
     /// Reads the VM-instruction error field (`0x4400`).
     ///
     /// It is only updated by failed VMX instructions; a successful instruction
-    /// leaves it unchanged. Returns 0 when the field cannot be read.
+    /// leaves it unchanged. Returns `u32::MAX` when the field cannot be read.
     ///
     /// # Safety
     /// The control block must be loaded on the current CPU.
     pub unsafe fn instruction_error(&self) -> u32 {
-        unsafe { self.read_u32(field::INSTRUCTION_ERROR).unwrap_or(0) }
+        unsafe { self.read_u32(field::INSTRUCTION_ERROR).unwrap_or(u32::MAX) }
     }
 
+    /// Loads the control block on the current CPU (`vmptrld`).
+    ///
+    /// # Safety
+    /// - the CPU must be in VT-x root mode (prior enabling);
+    /// - `self.phys` must be an initialized region, exclusively reserved;
+    /// - the block must not be loaded on another CPU.
     pub unsafe fn load(&mut self) -> Result<(), ControlError> {
+        if self.is_poisoned() {
+            return Err(ControlError::Poisoned);
+        }
         let phys = self.phys;
         let fail: u8;
         // SAFETY: the memory operand is a 4 KiB aligned physical address
@@ -383,6 +444,7 @@ impl ControlBlock {
             );
         }
         if fail != 0 {
+            self.poison();
             return Err(ControlError::Failed);
         }
         self.loaded = true;
@@ -395,6 +457,12 @@ impl ControlBlock {
     /// The block must be the one loaded on the current CPU, or not be
     /// loaded at all; the caller guarantees that no guest is active.
     pub unsafe fn clear(&mut self) -> Result<(), ControlError> {
+        if self.is_poisoned() {
+            return Err(ControlError::Poisoned);
+        }
+        if !self.loaded {
+            return Ok(());
+        }
         let phys = self.phys;
         let fail: u8;
         // SAFETY: same contract as `load`.
@@ -408,6 +476,7 @@ impl ControlBlock {
             );
         }
         if fail != 0 {
+            self.poison();
             return Err(ControlError::Failed);
         }
         self.loaded = false;
@@ -419,6 +488,9 @@ impl ControlBlock {
     /// # Safety
     /// The CPU must be in VT-x root mode.
     pub unsafe fn current_phys(&self) -> Result<u64, ControlError> {
+        if self.is_poisoned() {
+            return Err(ControlError::Poisoned);
+        }
         let mut phys: u64 = 0;
         let fail: u8;
         // SAFETY: `vmptrst` writes 8 bytes into `phys`, a local variable.
@@ -432,6 +504,7 @@ impl ControlBlock {
             );
         }
         if fail != 0 {
+            self.poison();
             return Err(ControlError::Failed);
         }
         Ok(phys)
@@ -514,9 +587,7 @@ impl ControlBlock {
     }
 
     unsafe fn read_raw(&self, field: u32) -> Result<u64, ControlError> {
-        if !self.loaded {
-            return Err(ControlError::NotLoaded);
-        }
+        self.check_loaded()?;
         let value: u64;
         let fail: u8;
         // SAFETY: the block is loaded (checked) and `field` comes from the caller.
@@ -531,15 +602,14 @@ impl ControlBlock {
             );
         }
         if fail != 0 {
+            self.poison();
             return Err(ControlError::Failed);
         }
         Ok(value)
     }
 
     unsafe fn write_raw(&self, field: u32, value: u64) -> Result<(), ControlError> {
-        if !self.loaded {
-            return Err(ControlError::NotLoaded);
-        }
+        self.check_loaded()?;
         let fail: u8;
         // SAFETY: the block is loaded (checked).
         unsafe {
@@ -553,11 +623,12 @@ impl ControlBlock {
             );
         }
         if fail != 0 {
+            self.poison();
             return Err(ControlError::Failed);
         }
         if WRITE_TRACE.load(Ordering::Relaxed) {
             // SAFETY: the block is loaded (checked above).
-            let error = unsafe { self.read_u32(field::INSTRUCTION_ERROR) }.unwrap_or(0);
+            let error = unsafe { self.read_u32(field::INSTRUCTION_ERROR)? };
             if error != 0 {
                 let _ = TRACE_FIELD.compare_exchange(
                     u32::MAX,

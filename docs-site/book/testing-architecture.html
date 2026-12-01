@@ -195,8 +195,49 @@ et doit être un commit explicite + bump de <code>ABI_VERSION_MINOR</code>.</li>
 <li>math safe (<code>safe_math</code>), Unicode, parseurs TOML de boot ;</li>
 <li>conversions POSIX ↔ Strat9 (musl-compat, relibc shims).</li>
 </ul>
-<p>Exécution : <code>cargo make test-host</code> (paquet de crates, target <code>x86_64-unknown-linux-gnu</code>)
-et <code>cargo make test-host-alloc</code> (variantes <code>alloc</code>). Les deux doivent rester <strong>verts</strong>.</p>
+<p>Exécution : <code>cargo make test-host</code> (target <code>x86_64-unknown-linux-gnu</code>, options
+<code>--all-targets --all-features</code>) et <code>cargo make test-host-alloc</code> (variantes
+<code>alloc</code>). Les deux doivent rester <strong>verts</strong>. <code>test-host</code> couvre :</p>
+<ul>
+<li><code>strat9-abi</code>, <code>strate-fs-abstraction</code>, <code>strat9-syscall</code>, <code>alloc-freelist</code> ;</li>
+<li><code>nic-queues</code>, <code>net-core</code>, <code>driver-net-proto</code>, <code>intel-ethernet</code> ;</li>
+<li><code>strat9-bus-drivers</code>, <code>strat9-elf-core</code>, <code>init-config</code>, <code>input-protocol</code> ;</li>
+<li><code>strat9-keymap</code>, <code>terminal-core</code>, <code>vasistas-protocol</code>, <code>ansi-sgr</code>, <code>fbsurface</code> ;</li>
+<li><code>strat9-ipc-core</code>, <code>input-client</code>, <code>iwlwifi-ax201</code>, <code>lucarne-theme</code> ;</li>
+<li><code>strat9-slab-core</code>, <code>vasistas-backend</code>, <code>vasistas-core</code>.</li>
+</ul>
+<p>Les binaires <code>no_std</code> qui définissent leur propre <code>panic</code> ou
+<code>#[alloc_error_handler]</code> restent exclus : le harness de test <code>std</code> entre en
+conflit avec ces lang items. Leurs modules purs doivent passer par une crate
+ombre hôte dédiée.</p>
+<h3 id="mode-maximal-explicite"><a class="header" href="#mode-maximal-explicite">Mode maximal explicite</a></h3>
+<p><code>cargo make test-max</code> compile plusieurs centaines de tests exhaustifs via
+<code>ci-tests</code>, puis ajoute <code>kernel-test-max</code>, sans dupliquer les listes de tests.
+Ces suites couvrent :</p>
+<ul>
+<li>SMP : <code>s9vm</code> et registre <code>percpu</code> réel ;</li>
+<li>bootloader : memory map, plan de boot, tables de pages, ELF, noms de modules,
+CPU, PAT et GOP ;</li>
+<li>allocateur buddy ;</li>
+<li><code>init-config</code> ;</li>
+<li>framebuffer : <code>fbsurface</code> et primitives kernel scalaires/SSE2/GPU ;</li>
+<li>trace ring ;</li>
+<li>outillage flamegraph, avec fixtures synthétiques.</li>
+</ul>
+<p><code>kernel-test-max</code> compile <code>strat9-kernel</code> pour <code>${KERNEL_TARGET}</code> avec la
+feature <code>max-tests</code> :</p>
+<pre><code class="language-text">selftest
+iommu-activate
+elf_loader_assert_remote_active
+ifunc_resolver_vma_check
+mmu_aspace_guard
+heap-poison
+</code></pre>
+<p>Cette feature est opt-in : le build de production par défaut reste inchangé.
+La commande directe suivante n'est pas une tâche CI :
+<code>cargo check --target x86_64-unknown-none --tests --features max-tests</code>.
+La cible <code>no_std</code> ne fournit pas le crate <code>test</code> requis par le harness standard
+(<code>E0463: can't find crate for 'test'</code>).</p>
 <h3 id="l2--tests-unitaires-no_std-sur-hôte"><a class="header" href="#l2--tests-unitaires-no_std-sur-hôte">L2 — Tests unitaires <code>no_std</code> sur hôte</a></h3>
 <p>Pour la logique kernel testable sans matériel (allocateurs, anneaux IPC,
 tables de capabilities, routage de schemes). Pattern retenu : la crate ombre
@@ -243,6 +284,59 @@ puis lance le harnais). Il n'existe pas de tâche <code>ci-qemu-tests</code>.</p
 <tr><td><code>tools/scripts/create-uefi-image.sh</code> / <code>create-iso-uefi.sh</code></td><td>Construction de l'image et de l'ISO</td></tr>
 </tbody></table>
 </div>
+<h3 id="profiling--flamegraph"><a class="header" href="#profiling--flamegraph">Profiling / flamegraph</a></h3>
+<p>Deux profils distincts coexistent :</p>
+<ul>
+<li><strong>Échantillonneur de piles (timer/frame-pointer)</strong> : le timer interrupt
+échantillonne la pile dans un anneau par CPU. Les frame pointers sont déjà
+forcés pour la cible noyau (<code>workspace/kernel/.cargo/config.toml</code>) ; la tâche
+<code>kernel-profile</code> active seulement <code>profile-sampling</code>.</li>
+<li><strong>Flamegraph d'événements/traces</strong> : agrège des échantillons <code>kind</code>/RIP
+explicites, piloté par les commandes <code>trace ...</code> (pas de piles matérielles).</li>
+</ul>
+<h4 id="Échantillonneur-de-piles"><a class="header" href="#Échantillonneur-de-piles">Échantillonneur de piles</a></h4>
+<p>Construire l’ISO série profilable puis la démarrer avec une fenêtre QEMU
+(clavier) et un log série fichier :</p>
+<pre><code class="language-sh">cargo make profile-iso
+cargo make run-profile-iso
+</code></pre>
+<p>Puis dans la fenêtre QEMU :</p>
+<pre><code class="language-sh">profile start 10
+profile stop
+profile stats
+profile dump 512
+</code></pre>
+<p>La sortie shell est capturée dans <code>build/profile-serial.log</code>.</p>
+<p>L'intervalle est exprimé en ticks du timer : <code>profile start 10</code> échantillonne
+toutes les 10 interruptions, soit ~100 Hz lorsque le timer tourne à 100 Hz. Les
+prélèvements concurrents (anneaux par CPU tenus en <code>try_lock</code> en contexte
+d'interruption) sont <strong>abandonnés</strong> et comptés dans <code>dropped</code> au lieu de
+bloquer. Le coût statique est d'environ <strong>~12 Mio de BSS à 32 CPU</strong> (16 frames
+max par échantillon × 2048 échantillons × 32 anneaux).</p>
+<p>Rediriger la sortie série de la VM vers <code>profile.log</code> pendant la capture.
+<code>profile dump</code> émet déjà des lignes <strong>folded</strong> (<code>root;cpu=N;pid=N;tid=N;0x...;... count</code>), ce qui correspond directement à l'entrée attendue par
+<code>profile_html.py</code> ; aucun pré-traitement n'est nécessaire :</p>
+<pre><code class="language-sh">python3 -B tools/scripts/profile_html.py html \
+  --input build/profile-serial.log --output build/profile.html \
+  --symbols kernel.syms --title 'Boot profile'
+</code></pre>
+<p>Les piles <strong>utilisateur</strong> sont volontairement réduites à la feuille (RBP non
+suivi depuis le noyau) ; les piles <strong>noyau</strong> sont plafonnées à 16 frames.
+<code>kernel.syms</code> peut être créé avec <code>nm -n kernel.elf &gt; kernel.syms</code>.</p>
+<h4 id="flamegraph-dévénementstraces"><a class="header" href="#flamegraph-dévénementstraces">Flamegraph d'événements/traces</a></h4>
+<p>Activer le suivi mémoire puis vider 512 événements ; rediriger la sortie série
+de la VM vers <code>trace.log</code> :</p>
+<pre><code class="language-sh">trace mem on
+trace mem dump 512
+</code></pre>
+<p>Générer ensuite le format folded et le SVG :</p>
+<pre><code class="language-sh">python3 -B tools/scripts/trace_flamegraph.py folded --input trace.log --symbols kernel.syms --output trace.folded
+tools/scripts/profile-flamegraph.sh trace.log kernel.elf build/trace-flamegraph.svg
+</code></pre>
+<p><code>kernel.syms</code> peut être créé avec <code>nm -n kernel.elf &gt; kernel.syms</code>; le wrapper
+le crée aussi temporairement lorsque <code>kernel.elf</code> est fourni. Cette flamegraph
+est <strong>basée sur des événements</strong> (samples <code>kind</code>/RIP), et non sur le timer ou
+les frame pointers comme l'échantillonneur ci-dessus.</p>
 <hr />
 <h2 id="2-matrice-module--couches"><a class="header" href="#2-matrice-module--couches">2. Matrice module → couches</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Module</th><th>L0</th><th>L1</th><th>L2</th><th>L3</th><th>L4</th></tr></thead><tbody>
@@ -261,9 +355,8 @@ puis lance le harnais). Il n'existe pas de tâche <code>ci-qemu-tests</code>.</p
 </div>
 <p>* via la crate ombre L2 ou l'extraction <code>pure</code>.</p>
 <blockquote>
-<p><code>strat9-bus-drivers</code> a une suite de tests hôte de 37 tests répartie sur 7 fichiers,
-mais son crate <strong>ne figure pas</strong> dans la liste de paquets de <code>test-host</code>. Ces tests
-ne sont donc pas dans le gate CI actuel.</p>
+<p><code>strat9-bus-drivers</code> est désormais inclus dans <code>test-host</code> : sa suite hôte de
+37 tests répartie sur 7 fichiers entre dans le gate CI.</p>
 </blockquote>
 <hr />
 <h2 id="3-conventions"><a class="header" href="#3-conventions">3. Conventions</a></h2>
@@ -289,7 +382,7 @@ corruption/troncature (octets aléatoires déterministes, pas de RNG non seedé)
 n'existait pas.</p>
 </blockquote>
 <div class="table-wrapper"><table><thead><tr><th>Stage</th><th>Jobs</th><th>Contenu</th></tr></thead><tbody>
-<tr><td><code>test</code></td><td><code>test-host</code></td><td><code>cargo make test-host</code></td></tr>
+<tr><td><code>test</code></td><td><code>test-host</code></td><td><code>cargo make test-max</code></td></tr>
 <tr><td><code>test</code></td><td><code>build-docs</code></td><td>Construction du site de documentation</td></tr>
 <tr><td><code>test-qemu</code></td><td><code>build-selftest-iso</code></td><td><code>tools/ci/build-selftest-iso.sh</code> sur un runner taggé <code>[qemu, kvm, proxmox]</code></td></tr>
 <tr><td><code>test-qemu</code></td><td><code>qemu-proxmox</code></td><td><code>./tools/scripts/qemu-selftest.sh --iso … --timeout 180</code> — <code>allow_failure: true</code></td></tr>
@@ -297,10 +390,16 @@ n'existait pas.</p>
 <tr><td><code>release</code></td><td><code>release-latest</code></td><td>Publication</td></tr>
 </tbody></table>
 </div>
-<p>Le kernel compilé avec <code>--features selftest</code> est construit par <code>kernel-test</code>,
-qui est <strong>volontairement exclu de <code>ci-tests</code></strong> tant que le pin
-<code>nightly-2026-07-20</code> n'est pas confirmé vert ; il reste couvert par le job
-<code>qemu-proxmox</code>.</p>
+<p>Le job bloquant <code>test-host</code> installe les cibles <code>x86_64-unknown-linux-gnu</code> et
+<code>x86_64-unknown-none</code>, puis exécute <code>cargo make test-max</code>. Cet agrégat reprend
+<code>ci-tests</code> (<code>test-host</code>, <code>test-host-alloc</code>, <code>test-kernel-l2</code>, <code>test-s9vm</code>,
+<code>test-bootloader</code>, <code>test-uefi-tools</code>) et ajoute <code>kernel-test-max</code>. La compilation
+kernel maximale fait donc partie du gate ; <code>kernel-test</code> avec seulement
+<code>selftest</code> reste une commande dédiée. <code>test-kernel-l2</code>, <code>test-s9vm</code> et
+<code>test-bootloader</code> utilisent aussi <code>--all-targets --all-features</code>.</p>
+<p>Limite restante : le harness <code>no_std</code> direct est indisponible (<code>E0463</code>, cf.
+section L1), car la cible ne fournit pas le crate <code>test</code> ; aucune tâche
+<code>kernel-check-tests-max</code> cassée n'est ajoutée.</p>
 <p><strong>Point à surveiller.</strong> Le stage <code>build</code> construit encore la release via
 <code>cargo make uboot-image-release</code>, c'est-à-dire par le chemin U-Boot marqué
 <code>[LEGACY]</code>, et non par le chemin UEFI (<code>uefi-image-release</code>) que la CI QEMU
@@ -314,8 +413,9 @@ exécution plus lente) ? La crate ombre a résolu le problème sans refactor ;
 la question ne se pose plus que pour les modules qui restent couplés à l'arch.</li>
 <li><strong>QEMU en CI</strong> : le runner Proxmox est provisionné et <code>qemu-proxmox</code> est en
 <code>allow_failure</code>. Faut-il le rendre bloquant ?</li>
-<li><strong><code>test-host</code> incomplet</strong> : ajouter <code>strat9-bus-drivers</code> (37 tests) à la liste
-de paquets, et décider du sort des crates sans suite hôte.</li>
+<li><strong>Tests des binaires <code>no_std</code> restants</strong> : extraire leurs modules purs dans
+des crates ombres hôte dédiées, plutôt que de compiler leurs binaires avec le
+harness <code>std</code> et ses conflits <code>panic_impl</code>/<code>alloc_error_handler</code>.</li>
 <li><strong>Chemins morts</strong> : <code>tools/scripts/rebuild-and-test.sh</code> assemble encore
 <code>bootloader/asm/x86_64/stage2.asm</code> par un chemin inexistant et cible le flux
 BIOS retiré ; <code>tools/scripts/test-boot.sh</code> démarre une image brute sans

@@ -28,14 +28,15 @@
 
 extern crate alloc;
 
-#[path = "../../kernel/src/s9vm/mmu.rs"]
-mod mmu;
 #[path = "../../kernel/src/s9vm/guestpt.rs"]
 mod guestpt;
+#[path = "../../kernel/src/s9vm/mmu.rs"]
+mod mmu;
 
 use guestpt::{
-    entry, index_of, phys_of, GuestPageTables, IdentityRange, PtError, PtPerms, ENTRY_COUNT,
-    LARGE_1GB, LARGE_2MB, MAX_LINEAR, SHIFT_PD, SHIFT_PDPT, SHIFT_PML4, SHIFT_PT,
+    entry, index_of, is_canonical, phys_of, validate_range, GuestPageTables, IdentityRange,
+    PtError, PtPerms, ENTRY_COUNT, LARGE_1GB, LARGE_2MB, MAX_LINEAR, SHIFT_PD, SHIFT_PDPT,
+    SHIFT_PML4, SHIFT_PT,
 };
 use mmu::{TableMemory, PAGE_SIZE};
 
@@ -119,7 +120,7 @@ fn constants_are_the_four_level_architecture() {
     assert_eq!(SHIFT_PT, 12);
     assert_eq!(LARGE_2MB, 2 * 1024 * 1024);
     assert_eq!(LARGE_1GB, 1024 * 1024 * 1024);
-    assert_eq!(MAX_LINEAR, 1 << 48);
+    assert_eq!(MAX_LINEAR, 1 << 47);
     assert_eq!(PAGE_SIZE, 4096);
     assert_eq!(entry::PRESENT, 1);
     assert_eq!(entry::WRITABLE, 2);
@@ -384,10 +385,7 @@ fn a_two_megabyte_range_reuses_one_page_directory() {
     let tables = GuestPageTables::build(&mut memory, &[rwx(0x40_0000, 8 * LARGE_2MB)]).unwrap();
     // One PML4, one PDPT and one PD cover the whole span.
     assert_eq!(tables.table_count(), 3);
-    let pd_frame = phys_of(memory.read_entry(
-        phys_of(memory.read_entry(tables.root_phys(), 0)),
-        0,
-    ));
+    let pd_frame = phys_of(memory.read_entry(phys_of(memory.read_entry(tables.root_phys(), 0)), 0));
     let mut present = 0;
     for slot in 0..ENTRY_COUNT {
         if memory.read_entry(pd_frame, slot) & entry::PRESENT != 0 {
@@ -403,4 +401,45 @@ fn empty_range_list_builds_an_empty_root() {
     let tables = GuestPageTables::build(&mut memory, &[]).unwrap();
     assert_eq!(tables.table_count(), 1);
     assert!(tables.translate(&memory, 0).is_none());
+}
+
+#[test]
+fn canonicality_helper_accepts_both_halves_and_rejects_the_hole() {
+    assert!(is_canonical(0));
+    assert!(is_canonical(MAX_LINEAR - 1));
+    assert!(is_canonical(0xFFFF_8000_0000_0000));
+    assert!(is_canonical(u64::MAX));
+    assert!(!is_canonical(MAX_LINEAR));
+    assert!(!is_canonical(0xFFFF_7FFF_FFFF_FFFF));
+}
+
+#[test]
+fn build_and_public_validator_reject_noncanonical_ranges_before_allocation() {
+    let mut memory = TestMemory::new();
+    for start in [MAX_LINEAR, 0xFFFF_7FFF_FFFF_F000] {
+        let range = rwx(start, PAGE_SIZE);
+        assert_eq!(validate_range(&range), Err(PtError::InvalidRange));
+        assert_eq!(
+            GuestPageTables::build(&mut memory, &[range]).unwrap_err(),
+            PtError::InvalidRange
+        );
+    }
+    assert_eq!(memory.allocated, 0);
+
+    // Upper canonical addresses are canonical, but outside this identity-map
+    // builder's documented lower-half policy.
+    assert_eq!(
+        validate_range(&rwx(0xFFFF_8000_0000_0000, PAGE_SIZE)),
+        Err(PtError::InvalidRange)
+    );
+}
+
+#[test]
+fn translate_rejects_noncanonical_aliases_of_mapped_low_addresses() {
+    let mut memory = TestMemory::new();
+    let tables = GuestPageTables::build(&mut memory, &[rwx(0, PAGE_SIZE)]).unwrap();
+    let (_, leaf) = tables.translate(&memory, 0).unwrap();
+    assert_eq!(tables.translate(&memory, 0), Some((0, leaf)));
+    assert!(tables.translate(&memory, MAX_LINEAR).is_none());
+    assert!(tables.translate(&memory, 0xFFFF_7FFF_FFFF_FFFF).is_none());
 }

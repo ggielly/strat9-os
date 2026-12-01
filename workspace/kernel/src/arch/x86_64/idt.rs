@@ -183,7 +183,7 @@ struct IdtStorage {
     idt: InterruptDescriptorTable,
 }
 
-static mut IDT_STORAGEWrapper: IdtStorage = IdtStorage {
+static mut IDT_STORAGE: IdtStorage = IdtStorage {
     lock: AtomicBool::new(false),
     idt: InterruptDescriptorTable::new(),
 };
@@ -240,10 +240,18 @@ pub struct InterruptReturnDecision {
     pub next_rsp: u64,
     pub old_fpu: *mut u8,
     pub new_fpu: *const u8,
+    /// XCR0 mask of the outgoing task. `0` is normalized to `3` in the stub,
+    /// mirroring `switch_context_xsave`.
+    pub old_xcr0: u64,
+    /// XCR0 mask of the incoming task. `0` is normalized to `3` in the stub.
+    pub new_xcr0: u64,
+    /// Non-zero when the CPU supports XSAVE: selects `xsave`/`xrstor` in the
+    /// naked switch epilogue. Zero selects the legacy `fxsave`/`fxrstor`.
+    pub use_xsave: u64,
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<InterruptReturnDecision>() == 24);
+    assert!(core::mem::size_of::<InterruptReturnDecision>() == 48);
     assert!(core::mem::align_of::<InterruptReturnDecision>() == 8);
 };
 
@@ -291,22 +299,66 @@ unsafe extern "C" fn lapic_timer_entry() -> ! {
         "push r14",
         "push r15",
         // SysV large-struct return uses an implicit out-pointer in RDI.
-        // Reserve 32 bytes to keep 16-byte alignment before `call`.
-        "sub rsp, 32",
+        // Reserve 48 bytes (InterruptReturnDecision) and keep RSP 16-byte
+        // aligned before `call`.
+        "sub rsp, 48",
         "mov rdi, rsp",
-        "lea rsi, [rsp + 32]",
+        "lea rsi, [rsp + 48]",
         "call {inner}",
         // Load returned InterruptReturnDecision fields.
-        "mov rax, [rsp + 0]",
-        "mov rdx, [rsp + 8]",
-        "mov rcx, [rsp + 16]",
-        "add rsp, 32",
+        "mov rax, [rsp + 0]",  // next_rsp
+        "mov rdx, [rsp + 8]",  // old_fpu
+        "mov rcx, [rsp + 16]", // new_fpu
+        "mov r8,  [rsp + 24]", // old_xcr0
+        "mov r9,  [rsp + 32]", // new_xcr0
+        "mov r10, [rsp + 40]", // use_xsave
+        "add rsp, 48",
         "test rax, rax",
         "jz 3f",
-        // Context switch path: save old task's FPU, switch stack, restore new task's FPU.
-        "fxsave [rdx]",
-        "mov rsp, rax",
-        "fxrstor [rcx]",
+        // Context-switch path: save the outgoing task's extended state, pivot
+        // to the incoming task's kernel stack, restore its extended state.
+        // The whole path runs with IF=0, so scratch registers stay intact.
+        "mov rdi, rdx", // old_fpu save area
+        "mov rsi, rcx", // new_fpu save area
+        "mov r11, rax", // preserve next_rsp across the FPU code
+        "test r10, r10",
+        "jz 9f", // use_xsave == 0 -> legacy fxsave/fxrstor
+        // XSAVE path: same sequence as switch_context_xsave. Normalize 0 -> 3.
+        "test r8, r8",
+        "jnz 5f",
+        "mov r8, 3",
+        "5:",
+        "test r9, r9",
+        "jnz 6f",
+        "mov r9, 3",
+        "6:",
+        "mov rbx, r8",  // normalized old_xcr0 (for the xsetbv compare)
+        "mov eax, r8d", // EDX:EAX = old_xcr0
+        "shr r8, 32",
+        "mov edx, r8d",
+        "xsave [rdi]",
+        "mov rsp, r11", // pivot to the incoming task's stack
+        "cmp r9, rbx",  // program new XCR0 only if it differs
+        "je 7f",
+        "mov ecx, 0",
+        "mov eax, r9d",
+        "mov r8, r9",
+        "shr r8, 32",
+        "mov edx, r8d",
+        "xsetbv",
+        "7:",
+        "mov eax, r9d", // EDX:EAX = new_xcr0
+        "mov r8, r9",
+        "shr r8, 32",
+        "mov edx, r8d",
+        "xrstor [rsi]",
+        "call {switch_finish}",
+        "jmp 3f",
+        "9:",
+        // FXSAVE path (XSAVE unavailable): x87/SSE only.
+        "fxsave [rdi]",
+        "mov rsp, r11",
+        "fxrstor [rsi]",
         "call {switch_finish}",
         "3:",
         // No context switch (rax == 0): skip FPU save/restore entirely.
@@ -371,14 +423,14 @@ unsafe extern "C" fn resched_ipi_entry() -> ! {
         "push r13",
         "push r14",
         "push r15",
-        "sub rsp, 32",
+        "sub rsp, 48",
         "mov rdi, rsp",
-        "lea rsi, [rsp + 32]",
+        "lea rsi, [rsp + 48]",
         "call {inner}",
         "mov rax, [rsp + 0]",
         "mov rdx, [rsp + 8]",
         "mov rcx, [rsp + 16]",
-        "add rsp, 32",
+        "add rsp, 48",
         "test rax, rax",
         "jz 3f",
         // Non-fatal diagnostic: next_rsp != 0 in reschedule IPI path.
@@ -420,8 +472,12 @@ extern "C" fn lapic_timer_inner(
     let ticks = crate::process::scheduler::ticks();
     // Heartbeat: single byte only. e9_println!/format_args in IRQ can cause issues.
     let from_ring3 = (frame.iret_cs & 3) == 3;
+    #[cfg(feature = "profile-sampling")]
+    crate::profiling::record_from_interrupt(frame);
     if from_ring3 && (ticks < 5 || ticks % 100 == 0) {
-        unsafe { core::arch::asm!("mov al, 0x48; out 0xe9, al", out("al") _) } // 'H'
+        if crate::debug_cfg::E9_TRACE {
+            unsafe { core::arch::asm!("mov al, 0x48; out 0xe9, al", out("al") _) }
+        } // 'H'
     }
     crate::process::scheduler::timer_tick();
     crate::arch::x86_64::speaker::speaker_tick();
@@ -458,23 +514,25 @@ extern "C" fn lapic_timer_inner(
         {
             if decision.next_rsp != 0 {
                 // TEMP DEBUG: dump the resume iret frame (rip/rsp) before switching.
-                unsafe {
-                    let base = decision.next_rsp;
-                    let iret_rip = *(base as *const u64).add(15); // after 15 GPRs
-                    let iret_rsp = *(base as *const u64).add(18); // rip,cs,rflags,rsp
-                    let hex = b"0123456789abcdef";
-                    core::arch::asm!("out 0xe9, al", in("al") b'@', options(nomem, nostack));
-                    core::arch::asm!("out 0xe9, al", in("al") b'R', options(nomem, nostack));
-                    for sh in [28usize, 24, 20, 16, 12, 8, 4, 0] {
-                        let nib = hex[((iret_rip >> sh) & 0xF) as usize];
-                        core::arch::asm!("out 0xe9, al", in("al") nib, options(nomem, nostack));
+                if crate::debug_cfg::E9_TRACE {
+                    unsafe {
+                        let base = decision.next_rsp;
+                        let iret_rip = *(base as *const u64).add(15); // after 15 GPRs
+                        let iret_rsp = *(base as *const u64).add(18); // rip,cs,rflags,rsp
+                        let hex = b"0123456789abcdef";
+                        core::arch::asm!("out 0xe9, al", in("al") b'@', options(nomem, nostack));
+                        core::arch::asm!("out 0xe9, al", in("al") b'R', options(nomem, nostack));
+                        for sh in [28usize, 24, 20, 16, 12, 8, 4, 0] {
+                            let nib = hex[((iret_rip >> sh) & 0xF) as usize];
+                            core::arch::asm!("out 0xe9, al", in("al") nib, options(nomem, nostack));
+                        }
+                        core::arch::asm!("out 0xe9, al", in("al") b'/', options(nomem, nostack));
+                        for sh in [28usize, 24, 20, 16, 12, 8, 4, 0] {
+                            let nib = hex[((iret_rsp >> sh) & 0xF) as usize];
+                            core::arch::asm!("out 0xe9, al", in("al") nib, options(nomem, nostack));
+                        }
+                        core::arch::asm!("out 0xe9, al", in("al") b'\n', options(nomem, nostack));
                     }
-                    core::arch::asm!("out 0xe9, al", in("al") b'/', options(nomem, nostack));
-                    for sh in [28usize, 24, 20, 16, 12, 8, 4, 0] {
-                        let nib = hex[((iret_rsp >> sh) & 0xF) as usize];
-                        core::arch::asm!("out 0xe9, al", in("al") nib, options(nomem, nostack));
-                    }
-                    core::arch::asm!("out 0xe9, al", in("al") b'\n', options(nomem, nostack));
                 }
                 return decision;
             }
@@ -535,10 +593,10 @@ extern "C" fn resched_ipi_inner(
 
 #[inline]
 fn lock_idt_storage() {
-    // SAFETY: Only the lock field of the static mut is accessed, which is
-    // an AtomicBool : concurrent access is safe by design.
-    while unsafe { &IDT_STORAGEWrapper.lock }
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+    // SAFETY: Only the lock field of the static mut is accessed through a raw
+    // pointer. It is an AtomicBool, so concurrent access is safe by design.
+    let lock = unsafe { core::ptr::addr_of_mut!(IDT_STORAGE.lock) };
+    while unsafe { (*lock).compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed) }
         .is_err()
     {
         core::hint::spin_loop();
@@ -547,14 +605,16 @@ fn lock_idt_storage() {
 
 #[inline]
 fn unlock_idt_storage() {
-    // SAFETY: Only the lock field of the static mut is accessed.
-    unsafe { &IDT_STORAGEWrapper.lock }.store(false, Ordering::Release);
+    // SAFETY: Only the lock field of the static mut is accessed through a raw
+    // pointer, and the IDT storage lock is held.
+    let lock = unsafe { core::ptr::addr_of_mut!(IDT_STORAGE.lock) };
+    unsafe { (*lock).store(false, Ordering::Release) };
 }
 
 pub fn init() {
     lock_idt_storage();
     unsafe {
-        let idt = &raw mut IDT_STORAGEWrapper.idt;
+        let idt = &raw mut IDT_STORAGE.idt;
 
         // CPU exceptions
         crate::e9_println!("IDT BP");
@@ -641,7 +701,7 @@ pub fn init() {
 pub fn load() {
     lock_idt_storage();
     unsafe {
-        let idt = &raw const IDT_STORAGEWrapper.idt;
+        let idt = &raw const IDT_STORAGE.idt;
         (*idt).load_unsafe();
     }
     unlock_idt_storage();
@@ -651,7 +711,7 @@ pub fn load() {
 pub fn register_lapic_timer_vector(vector: u8) {
     lock_idt_storage();
     unsafe {
-        let idt = &raw mut IDT_STORAGEWrapper.idt;
+        let idt = &raw mut IDT_STORAGE.idt;
         (&mut *idt)[vector]
             .set_handler_addr(VirtAddr::from_ptr(lapic_timer_entry as *const ()))
             .set_code_selector(KERNEL_CODE_SELECTOR);
@@ -672,7 +732,7 @@ pub fn register_ahci_irq(irq: u8) {
 
     lock_idt_storage();
     unsafe {
-        let idt = &raw mut IDT_STORAGEWrapper.idt;
+        let idt = &raw mut IDT_STORAGE.idt;
         (&mut *idt)[vector]
             .set_handler_fn(ahci_handler)
             .set_code_selector(KERNEL_CODE_SELECTOR);
@@ -689,7 +749,7 @@ pub fn register_ahci_irq(irq: u8) {
 pub fn register_nvme_irq_vector(vector: u8) {
     lock_idt_storage();
     unsafe {
-        let idt = &raw mut IDT_STORAGEWrapper.idt;
+        let idt = &raw mut IDT_STORAGE.idt;
         (&mut *idt)[vector]
             .set_handler_fn(nvme_handler)
             .set_code_selector(KERNEL_CODE_SELECTOR);
@@ -710,7 +770,7 @@ pub fn register_nvme_irq(irq: u8) {
 
     lock_idt_storage();
     unsafe {
-        let idt = &raw mut IDT_STORAGEWrapper.idt;
+        let idt = &raw mut IDT_STORAGE.idt;
         (&mut *idt)[vector]
             .set_handler_fn(nvme_handler)
             .set_code_selector(KERNEL_CODE_SELECTOR);
@@ -735,7 +795,7 @@ pub fn register_virtio_block_irq(irq: u8) {
 
     lock_idt_storage();
     unsafe {
-        let idt = &raw mut IDT_STORAGEWrapper.idt;
+        let idt = &raw mut IDT_STORAGE.idt;
         (&mut *idt)[vector]
             .set_handler_fn(virtio_block_handler)
             .set_code_selector(KERNEL_CODE_SELECTOR);
@@ -752,7 +812,7 @@ pub fn register_virtio_block_irq(irq: u8) {
 pub fn register_xhci_irq_vector(vector: u8) {
     lock_idt_storage();
     unsafe {
-        let idt = &raw mut IDT_STORAGEWrapper.idt;
+        let idt = &raw mut IDT_STORAGE.idt;
         (&mut *idt)[vector]
             .set_handler_fn(xhci_handler)
             .set_code_selector(KERNEL_CODE_SELECTOR);
@@ -771,7 +831,7 @@ pub fn register_xhci_irq(irq: u8) {
 
     lock_idt_storage();
     unsafe {
-        let idt = &raw mut IDT_STORAGEWrapper.idt;
+        let idt = &raw mut IDT_STORAGE.idt;
         (&mut *idt)[vector]
             .set_handler_fn(xhci_handler)
             .set_code_selector(KERNEL_CODE_SELECTOR);
@@ -797,7 +857,7 @@ pub fn register_nic_irq(irq: u8) {
 
     lock_idt_storage();
     unsafe {
-        let idt = &raw mut IDT_STORAGEWrapper.idt;
+        let idt = &raw mut IDT_STORAGE.idt;
         (&mut *idt)[vector]
             .set_handler_fn(nic_handler)
             .set_code_selector(KERNEL_CODE_SELECTOR);
@@ -2150,9 +2210,10 @@ extern "x86-interrupt" fn legacy_timer_handler(stack_frame: InterruptStackFrame)
     // NOTE: serial_force_println! (formatted format_args!) can hang this IRQ
     // handler (known vtable issue) : a hung timer handler kills all
     // preemption. The tick counter itself is the trace: E9 raw pulses only.
-    let ticks = crate::process::scheduler::ticks();
-    unsafe {
-        core::arch::asm!("out 0xe9, al", in("al") b't', options(nomem, nostack));
+    if crate::debug_cfg::E9_TRACE {
+        unsafe {
+            core::arch::asm!("out 0xe9, al", in("al") b't', options(nomem, nostack));
+        }
     }
 
     // Increment tick counter
@@ -2187,17 +2248,19 @@ extern "x86-interrupt" fn legacy_timer_handler(stack_frame: InterruptStackFrame)
 }
 
 /// Local APIC timer handler (dedicated vector, e.g. 0xD2).
+#[allow(dead_code)] // Retained dedicated LAPIC timer vector handler.
 extern "x86-interrupt" fn lapic_timer_handler(stack_frame: InterruptStackFrame) {
     // Restore kernel GS if the timer fired while Ring 3 was running.
     let cs = stack_frame.code_segment.0;
     let _gs = SwapGsGuard::new((cs & 3) == 3);
     let cpu = crate::arch::x86_64::percpu::current_cpu_index();
-    let ticks = crate::process::scheduler::ticks();
     // Trace first 10 ticks per CPU unconditionally to confirm timer fires
     // after Ring-3 entry, then one-per-100 heartbeat to avoid flooding.
-    unsafe {
-        // Raw pulse only : formatted prints hang the IRQ handler.
-        core::arch::asm!("out 0xe9, al", in("al") b'T', options(nomem, nostack));
+    if crate::debug_cfg::E9_TRACE {
+        unsafe {
+            // Raw pulse only : formatted prints hang the IRQ handler.
+            core::arch::asm!("out 0xe9, al", in("al") b'T', options(nomem, nostack));
+        }
     }
 
     // serial_force_println holds FORCE_LOCK (IRQ-disabled spinlock) while writing
@@ -2205,7 +2268,9 @@ extern "x86-interrupt" fn lapic_timer_handler(stack_frame: InterruptStackFrame) 
     // ~5 ms of IRQs-off time : long enough to miss ticks and corrupt scheduling.
     // Keep serial output out of the hot IRQ path; use e9 port (µs-range) instead.
     crate::process::scheduler::timer_tick();
-    unsafe { core::arch::asm!("mov al, '1'; out 0xe9, al", out("al") _) };
+    if crate::debug_cfg::E9_TRACE {
+        unsafe { core::arch::asm!("mov al, '1'; out 0xe9, al", out("al") _) }
+    };
     super::apic::eoi();
     // IMPORTANT:
     // Do not run `maybe_preempt()` directly from a Ring-3-origin timer IRQ.
@@ -2226,11 +2291,14 @@ extern "x86-interrupt" fn lapic_timer_handler(stack_frame: InterruptStackFrame) 
 }
 
 /// PS/2 Mouse IRQ12 handler.
-extern "x86-interrupt" fn mouse_handler(_stack_frame: InterruptStackFrame) {
+extern "x86-interrupt" fn mouse_handler(stack_frame: InterruptStackFrame) {
+    let _gs = SwapGsGuard::new((stack_frame.code_segment.0 & 3) == 3);
     // TEMP DEBUG: mouse IRQ pulse on E9.
-    unsafe {
-        core::arch::asm!("out 0xe9, al", in("al") b'M', options(nomem, nostack));
-        core::arch::asm!("out 0xe9, al", in("al") b'\n', options(nomem, nostack));
+    if crate::debug_cfg::E9_TRACE {
+        unsafe {
+            core::arch::asm!("out 0xe9, al", in("al") b'M', options(nomem, nostack));
+            core::arch::asm!("out 0xe9, al", in("al") b'\n', options(nomem, nostack));
+        }
     }
     crate::arch::x86_64::mouse::handle_irq();
     // PS/2 mouse IRQ12 is intentionally kept on the remapped legacy PIC path.
@@ -2240,13 +2308,16 @@ extern "x86-interrupt" fn mouse_handler(_stack_frame: InterruptStackFrame) {
 }
 
 /// Performs the keyboard handler operation.
-extern "x86-interrupt" fn keyboard_handler(_stack_frame: InterruptStackFrame) {
+extern "x86-interrupt" fn keyboard_handler(stack_frame: InterruptStackFrame) {
+    let _gs = SwapGsGuard::new((stack_frame.code_segment.0 & 3) == 3);
     let raw = unsafe { super::io::inb(0x60) };
     // TEMP DEBUG: echo every scancode byte on the E9 port.
-    unsafe {
-        core::arch::asm!("out 0xe9, al", in("al") b'K', options(nomem, nostack));
-        core::arch::asm!("out 0xe9, al", in("al") raw, options(nomem, nostack));
-        core::arch::asm!("out 0xe9, al", in("al") b'\n', options(nomem, nostack));
+    if crate::debug_cfg::E9_TRACE {
+        unsafe {
+            core::arch::asm!("out 0xe9, al", in("al") b'K', options(nomem, nostack));
+            core::arch::asm!("out 0xe9, al", in("al") raw, options(nomem, nostack));
+            core::arch::asm!("out 0xe9, al", in("al") b'\n', options(nomem, nostack));
+        }
     }
 
     // Feed scancode + TSC low bits into the entropy pool.
@@ -2273,7 +2344,8 @@ extern "x86-interrupt" fn spurious_handler(_stack_frame: InterruptStackFrame) {
 ///
 /// Reads `HBA_IS`, processes per-port completions, wakes waiting tasks, then
 /// sends EOI.  Must not call any function that may block or allocate.
-extern "x86-interrupt" fn ahci_handler(_stack_frame: InterruptStackFrame) {
+extern "x86-interrupt" fn ahci_handler(stack_frame: InterruptStackFrame) {
+    let _gs = SwapGsGuard::new((stack_frame.code_segment.0 & 3) == 3);
     // Feed IRQ timing into entropy pool.
     crate::entropy::add_entropy(3, super::rdtsc());
 
@@ -2291,7 +2363,8 @@ extern "x86-interrupt" fn ahci_handler(_stack_frame: InterruptStackFrame) {
 /// NVMe storage controller IRQ handler.
 ///
 /// Processes I/O completion queue entries and wakes waiting tasks.
-extern "x86-interrupt" fn nvme_handler(_stack_frame: InterruptStackFrame) {
+extern "x86-interrupt" fn nvme_handler(stack_frame: InterruptStackFrame) {
+    let _gs = SwapGsGuard::new((stack_frame.code_segment.0 & 3) == 3);
     crate::entropy::add_entropy(3, super::rdtsc());
 
     crate::hardware::storage::nvme::handle_interrupt();
@@ -2309,7 +2382,8 @@ extern "x86-interrupt" fn nvme_handler(_stack_frame: InterruptStackFrame) {
 ///
 /// Handles interrupts from the VirtIO block device.
 /// The IRQ line is determined at runtime from PCI config.
-extern "x86-interrupt" fn virtio_block_handler(_stack_frame: InterruptStackFrame) {
+extern "x86-interrupt" fn virtio_block_handler(stack_frame: InterruptStackFrame) {
+    let _gs = SwapGsGuard::new((stack_frame.code_segment.0 & 3) == 3);
     // Handle the VirtIO block interrupt
     crate::hardware::storage::virtio_block::handle_interrupt();
 
@@ -2327,7 +2401,8 @@ extern "x86-interrupt" fn virtio_block_handler(_stack_frame: InterruptStackFrame
 ///
 /// Handles interrupts from the xHCI host controller.
 /// Processes event ring completions for control transfers and HID reports.
-extern "x86-interrupt" fn xhci_handler(_stack_frame: InterruptStackFrame) {
+extern "x86-interrupt" fn xhci_handler(stack_frame: InterruptStackFrame) {
+    let _gs = SwapGsGuard::new((stack_frame.code_segment.0 & 3) == 3);
     crate::hardware::usb::xhci::handle_interrupt();
 
     if super::apic::is_initialized() {
@@ -2370,6 +2445,7 @@ extern "x86-interrupt" fn nic_handler(stack_frame: InterruptStackFrame) {
 ///
 /// EOI is sent ***before*** ` maybe_preempt()` so the APIC can accept further
 /// IPIs before the potentially long context-switch path runs.
+#[allow(dead_code)] // Retained reschedule IPI vector handler.
 extern "x86-interrupt" fn resched_ipi_handler(stack_frame: InterruptStackFrame) {
     // Restore kernel GS if the IPI arrived while Ring 3 was running.
     let _gs = SwapGsGuard::new((stack_frame.code_segment.0 & 3) == 3);

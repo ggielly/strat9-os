@@ -62,8 +62,9 @@
 //! Conversion formula: `bus_ticks = tsc_cycles * bus_hz / tsc_hz`, computed
 //! with a remainder carried across calls so that a slow bus clock does not
 //! lose ticks; the count-based timer then divides `bus_ticks` by the
-//! architectural divide value. Arithmetic saturates, and a zero `tsc_hz` or a
-//! zero bus frequency disables the count conversion instead of dividing by
+//! architectural divide value. Conversion arithmetic saturates, the model TSC
+//! wraps modulo 2^64, and a zero `tsc_hz` or a zero bus frequency disables the
+//! count conversion instead of dividing by
 //! zero.
 //!
 //! The real APIC bus clock is not discoverable from the model, so the guest
@@ -84,7 +85,7 @@
 //!
 //! A masked LVT entry keeps counting (and keeps reloading in periodic mode)
 //! but does not raise a vector. Writing an initial count of zero disables the
-//! timer. All arithmetic saturates; the divide configuration is decoded with
+//! timer. Conversion arithmetic saturates and TSC wraps; the divide configuration is decoded with
 //! the architectural encoding and never divides by zero.
 
 /// Size of the local APIC MMIO page.
@@ -206,6 +207,10 @@ pub struct LocalApic {
     tpr: u8,
     /// Spurious register (SVR).
     svr: u32,
+    /// Logical destination register (xAPIC logical id in bits 31:24).
+    ldr: u32,
+    /// Destination format register (flat logical mode in this model).
+    dfr: u32,
     /// Error status register.
     esr: u32,
     /// In-Service registers (8 x 32 bits = 256 vectors).
@@ -245,6 +250,8 @@ impl LocalApic {
             id: (apic_id & 0xFF) << 24,
             tpr: 0,
             svr: SVR_DEFAULT,
+            ldr: (apic_id & 0xFF) << 24 | 0x0001_0000,
+            dfr: 0xFFFF_FFFF,
             esr: 0,
             isr: [0; 8],
             irr: [0; 8],
@@ -267,6 +274,20 @@ impl LocalApic {
     /// APIC identifier (8-bit value, not shifted).
     pub const fn apic_id(&self) -> u32 {
         self.id >> 24
+    }
+
+    /// xAPIC logical identifier (bits 31:24 of LDR).
+    pub const fn logical_id(&self) -> u8 {
+        (self.ldr >> 24) as u8
+    }
+
+    /// True for a physical APIC id or a flat logical destination mask.
+    pub const fn matches_destination(&self, logical: bool, destination: u8) -> bool {
+        if logical {
+            self.logical_id() & destination != 0
+        } else {
+            self.apic_id() as u8 == destination
+        }
     }
 
     /// Current task priority.
@@ -400,6 +421,11 @@ impl LocalApic {
         self.initial_count
     }
 
+    /// Current wrapping model TSC.
+    pub const fn tsc(&self) -> u64 {
+        self.tsc
+    }
+
     /// Absolute TSC-deadline value last written to `IA32_TSC_DEADLINE`.
     pub const fn tsc_deadline(&self) -> u64 {
         self.tsc_deadline
@@ -471,8 +497,9 @@ impl LocalApic {
     /// frequency must use [`Self::advance_tsc`], which performs the
     /// conversion.
     pub fn advance(&mut self, cycles: u64) {
-        self.tsc = self.tsc.saturating_add(cycles);
-        if self.tsc_deadline_armed && self.tsc >= self.tsc_deadline {
+        let previous = self.tsc;
+        self.tsc = self.tsc.wrapping_add(cycles);
+        if self.tsc_deadline_armed && (self.tsc >= self.tsc_deadline || self.tsc < previous) {
             self.expire_tsc_deadline();
         }
         if !self.timer_armed {
@@ -514,10 +541,11 @@ impl LocalApic {
     /// A zero `tsc_hz` or a zero bus frequency disables the count conversion
     /// (the model TSC still advances and deadlines are still detected), so a
     /// caller without a detected frequency degrades gracefully instead of
-    /// dividing by zero. Arithmetic saturates.
+    /// dividing by zero. Conversion arithmetic saturates; the model TSC wraps.
     pub fn advance_tsc(&mut self, cycles: u64, tsc_hz: u64) {
-        self.tsc = self.tsc.saturating_add(cycles);
-        if self.tsc_deadline_armed && self.tsc >= self.tsc_deadline {
+        let previous = self.tsc;
+        self.tsc = self.tsc.wrapping_add(cycles);
+        if self.tsc_deadline_armed && (self.tsc >= self.tsc_deadline || self.tsc < previous) {
             self.expire_tsc_deadline();
         }
         if !self.timer_armed {
@@ -641,6 +669,8 @@ impl LocalApic {
             reg::VERSION => VERSION_VALUE,
             reg::TPR => u32::from(self.tpr),
             reg::PPR => u32::from(self.ppr()),
+            reg::LDR => self.ldr,
+            reg::DFR => self.dfr,
             reg::SVR => self.svr,
             reg::ESR => self.esr,
             reg::ICR_LOW => self.icr_low,
@@ -663,6 +693,8 @@ impl LocalApic {
         match offset {
             reg::TPR => self.tpr = (value & 0xFF) as u8,
             reg::EOI => self.eoi(),
+            reg::LDR => self.ldr = value & 0xFF00_0000,
+            reg::DFR => self.dfr = value,
             reg::SVR => self.svr = value & 0x0000_01FF,
             reg::ESR => self.esr = value,
             reg::ICR_LOW => self.write_icr_low(value),
@@ -714,8 +746,8 @@ impl LocalApic {
             x2apic::TPR => u64::from(self.tpr),
             x2apic::PPR => u64::from(self.ppr()),
             x2apic::EOI => 0,
-            x2apic::LDR => (u64::from(self.apic_id()) << 24) | 0x01_0000,
-            x2apic::DFR => 0x0000_00FF,
+            x2apic::LDR => u64::from(self.ldr),
+            x2apic::DFR => u64::from(self.dfr),
             x2apic::SVR => u64::from(self.svr),
             x2apic::ESR => u64::from(self.esr),
             x2apic::ICR => ((self.icr_high as u64) << 32) | u64::from(self.icr_low),
@@ -733,6 +765,8 @@ impl LocalApic {
         match msr {
             x2apic::TPR => self.tpr = (value & 0xFF) as u8,
             x2apic::EOI => self.eoi(),
+            x2apic::LDR => self.ldr = value as u32 & 0xFF00_0000,
+            x2apic::DFR => self.dfr = value as u32,
             x2apic::SVR => self.svr = (value as u32) & 0x0000_01FF,
             x2apic::ESR => self.esr = value as u32,
             x2apic::ICR => {

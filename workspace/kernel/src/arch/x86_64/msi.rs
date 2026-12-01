@@ -47,7 +47,7 @@ static NEXT_MSI_VECTOR: core::sync::atomic::AtomicU8 =
 /// Reserve the next free MSI/MSI-X vector.
 fn alloc_msi_vector() -> u8 {
     NEXT_MSI_VECTOR
-        .fetch_update(
+        .try_update(
             core::sync::atomic::Ordering::Relaxed,
             core::sync::atomic::Ordering::Relaxed,
             |v| {

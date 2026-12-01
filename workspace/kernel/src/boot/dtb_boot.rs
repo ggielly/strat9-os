@@ -41,8 +41,6 @@
 //!       => switch_stack(new_stack, continue_init)
 //! ```
 
-use crate::boot::fdt;
-
 /// Very early serial output using raw COM1 port I/O.
 /// Safe to call before any kernel subsystem is initialized.
 #[inline(always)]

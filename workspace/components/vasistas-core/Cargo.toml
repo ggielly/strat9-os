@@ -1,0 +1,14 @@
+[package]
+name = "vasistas-core"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+authors = ["Guillaume Gielly <guillaume@gielly.fr>"]
+description = "Vasistas server metadata state machine (sessions, surfaces, buffers, commit credit, quota) for the strat9-os Vasistas display protocol v1 (Annexe A.4/A.6 of docs/GUI_AUDIT_2026-11.md)."
+
+[lib]
+name = "vasistas_core"
+path = "src/lib.rs"
+
+[dependencies]
+vasistas-protocol = { path = "../vasistas-protocol" }

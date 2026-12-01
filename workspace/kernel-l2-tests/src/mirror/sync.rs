@@ -27,7 +27,6 @@
 
 // Fake IRQ layer replaces kernel/src/sync/irq.rs (x86 cli/sti).
 #[path = "../fake_irq.rs"]
-#[path = "../fake_irq.rs"]
 pub mod irq;
 
 #[path = "../../../kernel/src/sync/fixed_queue.rs"]
@@ -43,12 +42,10 @@ pub mod waitqueue;
 
 pub use fixed_queue::FixedQueue;
 pub use guardian::{Guardian, IrqDisabled, PreemptDisabled};
-pub use irq::{with_irqs_disabled, IrqDisabledToken};
-pub use irq::irq_probe_token;
+pub use irq::{irq_probe_token, with_irqs_disabled, IrqDisabledToken};
 pub use preempt::PreemptGuard;
-pub use waitqueue::{WaitCondition, WaitQueue};
 pub use spinlock::{
     debug_clear_watch_lock_addr, debug_set_trace_buddy_addr, debug_set_trace_lock_addr,
-    debug_set_trace_slab_addr, debug_set_watch_lock_addr,
+    debug_set_trace_slab_addr, debug_set_watch_lock_addr, SpinLock, SpinLockGuard,
 };
-pub use spinlock::{SpinLock, SpinLockGuard};
+pub use waitqueue::{WaitCondition, WaitQueue};

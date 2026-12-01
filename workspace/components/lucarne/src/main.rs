@@ -1,0 +1,632 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
+//! Lucarne: a full-screen CDE-style desktop on a single Vasistas surface.
+//!
+//! The per-session pixel quota is 8 MiB; a 1600x600 XRGB surface is 3.84 MB,
+//! so two ping-pong buffers take 7.68 MB and a second surface would not fit.
+//! Windows are therefore painted in-process into the desktop surface
+//! (`desktop.rs`), not as compositor surfaces. This file is the event loop:
+//! it decodes Vasistas input, mutates the desktop, repaints the released
+//! buffer, and commits it with tight damage.
+//!
+//! Terminal text still lives in a single `TerminalCore` grid owned by the
+//! terminal window. Blink damage is one translated cell rect; structural
+//! changes commit the union of the old and new window rects (or a full frame
+//! when the panel/backdrop must change).
+
+#![no_std]
+#![no_main]
+#![feature(alloc_error_handler)]
+
+extern crate alloc;
+
+use core::{alloc::Layout, cell::UnsafeCell, mem::MaybeUninit, panic::PanicInfo};
+
+use input_protocol::{
+    INPUT_EVENT_FOCUS_GAINED, INPUT_EVENT_FOCUS_LOST, INPUT_EVENT_TEXT, INPUT_TEXT_LEN,
+};
+use strat9_syscall::{call, data::TimeSpec};
+use terminal_core::TerminalCore;
+use vasistas_client::{Buffer, Client, Event};
+use vasistas_protocol::{
+    Rect, INPUT_EVENT_KEY, INPUT_EVENT_POINTER_BUTTON, INPUT_EVENT_POINTER_MOTION,
+    INPUT_FLAG_ABSOLUTE,
+};
+
+mod desktop;
+mod renderer;
+
+use desktop::{Canvas, Damage, Desktop, WinKind, COLS, DEFAULT_BG, DEFAULT_FG, ROWS};
+use renderer::{CELL_H, CELL_W};
+
+/// Surface title, used as the window-manager title of the full-screen surface.
+const TITLE: &str = "lucarne desktop";
+
+/// One full blink period (cursor on + off) spans two recv timeouts.
+const CURSOR_BLINK_MS: u64 = 500;
+/// recv wait per loop iteration: half a blink period.
+const BLINK_TICK_NS: u64 = CURSOR_BLINK_MS / 2 * 1_000_000;
+/// Connect timeout per attempt.
+const CONNECT_TIMEOUT_NS: u64 = 100_000_000;
+/// Delay between connect attempts.
+const CONNECT_RETRY_MS: u64 = 50;
+
+/// TEXT bytes buffered across one batch's records (16 records x 16 bytes).
+const PENDING_MAX: usize = 16 * INPUT_TEXT_LEN;
+
+const MAX_SURFACE_DIM: u32 = 4096;
+const MIN_W: u32 = 640;
+const MIN_H: u32 = 360;
+
+alloc_freelist::define_freelist_brk_allocator!(
+    pub struct BumpAllocator;
+    brk = strat9_syscall::call::brk;
+    heap_max = 16 * 1024 * 1024;
+);
+
+#[global_allocator]
+static GLOBAL_ALLOCATOR: BumpAllocator = BumpAllocator;
+
+#[alloc_error_handler]
+fn alloc_error(_layout: Layout) -> ! {
+    let _ = call::debug_log(b"[lucarne] OOM\n");
+    loop {
+        let _ = call::sched_yield();
+    }
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo) -> ! {
+    call::handle_panic("lucarne", info);
+}
+
+/// `TerminalCore` embeds the visible grid and a 1000-line scrollback ring
+/// (~3.3 MiB). The kernel user stack is 64 KiB, so it must live in `.bss`:
+/// a stack local makes `_start`'s prologue probe megabytes below the stack
+/// and fault before the first pixel is drawn.
+struct StaticCell<T>(UnsafeCell<T>);
+
+// SAFETY: `lucarne` is single-threaded; this cell is only touched by `_start`.
+unsafe impl<T> Sync for StaticCell<T> {}
+
+impl<T> StaticCell<T> {
+    const fn new(value: T) -> Self {
+        Self(UnsafeCell::new(value))
+    }
+
+    fn as_ptr(&self) -> *mut T {
+        self.0.get()
+    }
+}
+
+static TERM: StaticCell<MaybeUninit<TerminalCore>> = StaticCell::new(MaybeUninit::uninit());
+
+/// The two ping-pong buffers plus the commit bookkeeping the server tracks.
+struct Stage {
+    /// Buffer currently committed (the server's image).
+    front: Buffer,
+    /// Draw target: the buffer the server released.
+    back: Buffer,
+    /// Last known serial, acknowledged by every commit.
+    serial: u64,
+    /// Monotonic commit id.
+    commit_id: u64,
+    /// True once a commit failed: the presented image may lag the desktop.
+    stale: bool,
+}
+
+impl Stage {
+    /// Commit `back` (`full` damage or `damage` rects), then swap when the
+    /// server releases the old image. Returns false on rejection.
+    fn present(&mut self, client: &mut Client, surface: u64, damage: &[Rect], full: bool) -> bool {
+        self.commit_id += 1;
+        let buffer = self.back.id;
+        match client.commit(surface, buffer, damage, full, self.serial, self.commit_id) {
+            Some(result) => {
+                if let Some(frame) = result.frame {
+                    self.serial = frame.serial;
+                }
+                if result.released.is_some() {
+                    core::mem::swap(&mut self.front, &mut self.back);
+                }
+                self.stale = false;
+                true
+            }
+            None => {
+                self.stale = true;
+                false
+            }
+        }
+    }
+}
+
+/// Paint the whole desktop into the stage's back buffer.
+fn repaint(
+    stage: &mut Stage,
+    desktop: &Desktop,
+    term: &TerminalCore,
+    cursor_on: bool,
+    clock: Option<&str>,
+) {
+    let stride = stage.back.stride as usize;
+    let width = stage.back.width;
+    let height = stage.back.height;
+    let mut canvas = Canvas::new(stage.back.pixels_mut(), stride, width, height);
+    desktop::paint_frame(desktop, &mut canvas, term, cursor_on, clock);
+}
+
+/// Format CLOCK_REALTIME as `HH:MM` into `out`, at most once per second.
+/// Returns false when the clock cannot be read (the panel then shows none).
+fn update_clock(out: &mut [u8; 5], last: &mut i64) -> bool {
+    let mut ts = TimeSpec::zero();
+    if call::clock_gettime(0, &mut ts).is_err() {
+        return false;
+    }
+    if ts.tv_sec == *last {
+        return true;
+    }
+    *last = ts.tv_sec;
+    let day = ts.tv_sec.rem_euclid(86_400);
+    let hours = (day / 3_600) as u8;
+    let minutes = ((day % 3_600) / 60) as u8;
+    out[0] = b'0' + hours / 10;
+    out[1] = b'0' + hours % 10;
+    out[2] = b':';
+    out[3] = b'0' + minutes / 10;
+    out[4] = b'0' + minutes % 10;
+    true
+}
+
+/// Damage rect of the terminal cursor cell, in surface coordinates.
+fn cursor_rect(term: &TerminalCore, origin: (u32, u32)) -> Rect {
+    Rect {
+        x: (origin.0 as usize + term.cursor_col * CELL_W) as i32,
+        y: (origin.1 as usize + term.cursor_row * CELL_H) as i32,
+        w: CELL_W as u32,
+        h: CELL_H as u32,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn _start() -> ! {
+    log(b"[lucarne] waiting for /srv/vasistas\n");
+    let mut client = loop {
+        match Client::connect(b"/srv/vasistas", CONNECT_TIMEOUT_NS) {
+            Some(client) => break client,
+            None => sleep_ms(CONNECT_RETRY_MS),
+        }
+    };
+    log(b"[lucarne] connected\n");
+
+    // `connect` already waited one grace window for `OUTPUT_INFO`; poll a
+    // little longer in case the server announced late, and keep the SDK's
+    // side effects (`recv` records the output and materialises mappings).
+    let mut waiting_logged = false;
+    for _ in 0..100 {
+        if client.output().is_some() {
+            break;
+        }
+        if !waiting_logged {
+            log(b"[lucarne] waiting for output\n");
+            waiting_logged = true;
+        }
+        match client.recv(20_000_000) {
+            Some(Event::CloseRequest { .. }) => {
+                log(b"[lucarne] close requested\n");
+                client.close();
+                call::exit(0);
+            }
+            _ => {}
+        }
+    }
+    let Some(output) = client.output() else {
+        fatal(b"[lucarne] no output after 2s, giving up\n");
+    };
+    if output.width == 0 || output.height == 0 {
+        fatal(b"[lucarne] empty output\n");
+    }
+    let out_w = output.width;
+    let out_h = output.height;
+
+    let (mut surf_w, mut surf_h) = surface_size(out_w, out_h);
+    logf(format_args!(
+        "[lucarne] output {}x{} stride {}\n",
+        out_w,
+        out_h,
+        out_w * 4
+    ));
+    if surf_w == out_w && surf_h == out_h {
+        logf(format_args!(
+            "[lucarne] surface {}x{} (full output {}x{})\n",
+            surf_w, surf_h, out_w, out_h
+        ));
+    } else {
+        logf(format_args!(
+            "[lucarne] surface {}x{} (clamped to {}x{})\n",
+            surf_w, surf_h, surf_w, surf_h
+        ));
+    }
+
+    let mut surface = match create_surface(&mut client, surf_w, surf_h) {
+        Some(surface) => surface,
+        None => fatal(b"[lucarne] create_surface failed\n"),
+    };
+    logf(format_args!("[lucarne] surface id {} created\n", surface));
+
+    let mut pair = alloc_pair(&mut client, surface, surf_w, surf_h);
+    if pair.is_none() {
+        logf(format_args!(
+            "[lucarne] alloc_buffer failed at {}x{}, retrying at half output\n",
+            surf_w, surf_h
+        ));
+        let half_w = (out_w / 2).clamp(MIN_W, MAX_SURFACE_DIM);
+        let half_h = (out_h / 2).clamp(MIN_H, MAX_SURFACE_DIM);
+        if half_w < surf_w && half_h < surf_h {
+            client.destroy_surface(surface);
+            surface = match create_surface(&mut client, half_w, half_h) {
+                Some(surface) => surface,
+                None => fatal(b"[lucarne] create_surface failed\n"),
+            };
+            logf(format_args!(
+                "[lucarne] surface id {} recreated at {}x{}\n",
+                surface, half_w, half_h
+            ));
+            surf_w = half_w;
+            surf_h = half_h;
+            pair = alloc_pair(&mut client, surface, surf_w, surf_h);
+        }
+    }
+    let Some((mut front, mut back)) = pair else {
+        log(b"[lucarne] no buffer at any size, giving up\n");
+        call::exit(1);
+    };
+    logf(format_args!(
+        "[lucarne] buffer {} {} bytes\n",
+        front.id,
+        front.stride as u64 * front.height as u64
+    ));
+    logf(format_args!(
+        "[lucarne] buffer {} {} bytes\n",
+        back.id,
+        back.stride as u64 * back.height as u64
+    ));
+    logf(format_args!(
+        "[lucarne] total pixels {} bytes (quota 8388608)\n",
+        2 * surf_w as u64 * surf_h as u64 * 4
+    ));
+
+    // SAFETY: single-threaded process; `TERM` is initialised exactly once,
+    // here, before `term` is used, and never aliased elsewhere.
+    let term: &mut TerminalCore = unsafe {
+        let slot = TERM.as_ptr() as *mut TerminalCore;
+        TerminalCore::init_in_place(slot, COLS, ROWS, DEFAULT_FG, DEFAULT_BG);
+        &mut *slot
+    };
+    let banner = b"\n\
+        \x1b[1;36m========================================\x1b[0m\n\
+        \x1b[1;36m  lucarne desktop\x1b[0m\n\
+        \x1b[1;36m========================================\x1b[0m\n\
+        \x1b[90mType 'help' for commands.\x1b[0m\n\n";
+    term.process_bytes(banner);
+
+    let mut desktop = Desktop::new(surf_w, surf_h);
+    desktop.open(WinKind::Demo("Files"), "Files");
+    desktop.open(WinKind::Demo("Mail"), "Mail");
+    desktop.open(WinKind::Widgets, "Widgets");
+    desktop.open(WinKind::Terminal, "Terminal");
+
+    let mut clock_buf = [b'0'; 5];
+    let mut clock_sec = i64::MIN;
+    let mut clock_ok = update_clock(&mut clock_buf, &mut clock_sec);
+    let initial_clock = if clock_ok {
+        core::str::from_utf8(&clock_buf).ok()
+    } else {
+        None
+    };
+
+    // Place the full-screen surface at the origin and acknowledge the
+    // configure serial it returns on the first commit.
+    let mut serial = 0u64;
+    if let Some((geometry_serial, _, _, _, _)) = client.set_geometry(surface, 0, 0, surf_w, surf_h)
+    {
+        serial = geometry_serial;
+        log(b"[lucarne] surface placed\n");
+    } else {
+        log(b"[lucarne] set_geometry failed\n");
+    }
+
+    // Paint both ping-pong buffers so a later partial (blink) commit never
+    // copies an unpainted slot.
+    for buffer in [&mut front, &mut back] {
+        let stride = buffer.stride as usize;
+        let width = buffer.width;
+        let height = buffer.height;
+        let mut canvas = Canvas::new(buffer.pixels_mut(), stride, width, height);
+        desktop::paint_frame(&desktop, &mut canvas, term, true, initial_clock);
+    }
+
+    // First frame: full damage, acknowledging the geometry serial.
+    let mut commit_id = 1u64;
+    match client.commit(surface, front.id, &[], true, serial, commit_id) {
+        Some(result) => {
+            if let Some(frame) = result.frame {
+                serial = frame.serial;
+            }
+        }
+        None => {
+            log(b"[lucarne] first commit rejected\n");
+            commit_id = 2;
+            match client.commit(surface, front.id, &[], true, serial, commit_id) {
+                Some(result) => {
+                    if let Some(frame) = result.frame {
+                        serial = frame.serial;
+                    }
+                }
+                None => fatal(b"[lucarne] commit refused twice, giving up\n"),
+            }
+        }
+    }
+    log(b"[lucarne] desktop up\n");
+
+    let mut stage = Stage {
+        front,
+        back,
+        serial,
+        commit_id,
+        stale: false,
+    };
+    let mut surface_focused = true;
+    let mut cursor_visible = true;
+    let mut pointer = (0i32, 0i32);
+    let mut pending = [0u8; PENDING_MAX];
+    let mut pending_len = 0usize;
+
+    loop {
+        let prev_clock = clock_buf;
+        clock_ok = update_clock(&mut clock_buf, &mut clock_sec);
+        let clock_changed = clock_buf != prev_clock;
+        let clock = if clock_ok {
+            core::str::from_utf8(&clock_buf).ok()
+        } else {
+            None
+        };
+        match client.recv(BLINK_TICK_NS) {
+            Some(event) => match event {
+                Event::InputBatch { batch, .. } => {
+                    let mut dmg = Damage::new(surf_w, surf_h);
+                    for record in batch.records() {
+                        match record.event_type {
+                            INPUT_EVENT_TEXT => {
+                                let len = (record.value.max(0) as usize).min(INPUT_TEXT_LEN);
+                                for &byte in &record.text[..len] {
+                                    if pending_len < PENDING_MAX {
+                                        pending[pending_len] = byte;
+                                        pending_len += 1;
+                                    }
+                                }
+                            }
+                            INPUT_EVENT_FOCUS_GAINED | INPUT_EVENT_FOCUS_LOST => {
+                                surface_focused = record.event_type == INPUT_EVENT_FOCUS_GAINED;
+                                if desktop.terminal_focused() {
+                                    if let Some(origin) = desktop.terminal_origin() {
+                                        dmg.add(cursor_rect(term, origin));
+                                    }
+                                }
+                            }
+                            INPUT_EVENT_POINTER_MOTION => {
+                                if record.flags & INPUT_FLAG_ABSOLUTE != 0 {
+                                    pointer = (record.value, record.code as i32);
+                                    dmg.merge(desktop.pointer_motion(pointer.0, pointer.1));
+                                }
+                            }
+                            INPUT_EVENT_POINTER_BUTTON => {
+                                if record.code == 0 {
+                                    if record.value != 0 {
+                                        dmg.merge(desktop.pointer_press(
+                                            pointer.0,
+                                            pointer.1,
+                                            record.timestamp_ns,
+                                        ));
+                                    } else {
+                                        dmg.merge(desktop.pointer_release());
+                                    }
+                                }
+                            }
+                            INPUT_EVENT_KEY => {
+                                // Escape (PS/2 set-1 scancode 0x01) closes the
+                                // start menu, if one is open.
+                                if record.code == 0x01 && record.value != 0 {
+                                    dmg.merge(desktop.close_start_menu());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    if pending_len > 0 {
+                        if desktop.terminal_focused() {
+                            let dirty = term.process_bytes(&pending[..pending_len]);
+                            if dirty {
+                                // Typing may scroll or erase anywhere in the
+                                // grid and `process_bytes` reports no per-cell
+                                // diff, so commit the whole surface: the
+                                // back buffer already holds a complete image.
+                                dmg.set_full();
+                            }
+                        }
+                        pending_len = 0;
+                    }
+
+                    if dmg.any {
+                        let cursor_on =
+                            cursor_visible && surface_focused && desktop.terminal_focused();
+                        repaint(&mut stage, &desktop, term, cursor_on, clock);
+                        if dmg.full {
+                            stage.present(&mut client, surface, &[], true);
+                        } else {
+                            stage.present(&mut client, surface, &dmg.rects[..dmg.count], false);
+                        }
+                    }
+                }
+                Event::Configure {
+                    serial: configure_serial,
+                    ..
+                } => {
+                    // The surface is the whole output: a configure is not a
+                    // resize request, but its serial still has to be acked.
+                    log(b"[lucarne] configure acknowledged\n");
+                    stage.serial = configure_serial;
+                    stage.stale = true;
+                }
+                Event::Geometry {
+                    serial: geometry_serial,
+                    ..
+                } => {
+                    stage.serial = geometry_serial;
+                    stage.stale = true;
+                }
+                Event::CloseRequest { .. } => {
+                    log(b"[lucarne] close requested\n");
+                    client.close();
+                    call::exit(0);
+                }
+                Event::Error { .. } => {
+                    log(b"[lucarne] server error event\n");
+                }
+                _ => {}
+            },
+            None => {
+                // recv timeout: repaint a pending resync, then one blink tick.
+                if stage.stale {
+                    let cursor_on = cursor_visible && surface_focused && desktop.terminal_focused();
+                    repaint(&mut stage, &desktop, term, cursor_on, clock);
+                    stage.present(&mut client, surface, &[], true);
+                    continue;
+                }
+                if clock_changed {
+                    // The panel clock ticked: repaint the whole frame so it
+                    // advances even when nothing else damages the desktop.
+                    let cursor_on = cursor_visible && surface_focused && desktop.terminal_focused();
+                    repaint(&mut stage, &desktop, term, cursor_on, clock);
+                    stage.present(&mut client, surface, &[], true);
+                    continue;
+                }
+                if !(surface_focused && desktop.terminal_focused()) {
+                    continue;
+                }
+                let Some(origin) = desktop.terminal_origin() else {
+                    continue;
+                };
+                cursor_visible = !cursor_visible;
+                {
+                    let stride = stage.back.stride as usize;
+                    let width = stage.back.width;
+                    let height = stage.back.height;
+                    let mut canvas = Canvas::new(stage.back.pixels_mut(), stride, width, height);
+                    renderer::render_cell(
+                        &mut canvas,
+                        term,
+                        term.cursor_row,
+                        term.cursor_col,
+                        cursor_visible,
+                        origin,
+                    );
+                }
+                let damage = [cursor_rect(term, origin)];
+                stage.present(&mut client, surface, &damage, false);
+            }
+        }
+    }
+}
+
+/// Full output as the surface size, clamped to [`MAX_SURFACE_DIM`].
+///
+/// The server's per-session quota is two output frames (`stride * height * 2`,
+/// see `vasistas/src/main.rs` `main_loop`), so a full-screen surface and its
+/// ping-pong pair always fit; no local byte budget is needed. `MAX_SURFACE_DIM`
+/// is the only local clamp, for outputs larger than the protocol/backend cap.
+fn surface_size(out_w: u32, out_h: u32) -> (u32, u32) {
+    (out_w.min(MAX_SURFACE_DIM), out_h.min(MAX_SURFACE_DIM))
+}
+
+/// Allocate the two ping-pong buffers at `w`x`h` (stride `w * 4`).
+fn alloc_pair(client: &mut Client, surface: u64, w: u32, h: u32) -> Option<(Buffer, Buffer)> {
+    let front = alloc_buffer(client, surface, w, h, w * 4)?;
+    let back = alloc_buffer(client, surface, w, h, w * 4)?;
+    Some((front, back))
+}
+
+fn create_surface(client: &mut Client, width: u32, height: u32) -> Option<u64> {
+    for _ in 0..100 {
+        if let Some(surface) = client.create_surface(width, height, TITLE.as_bytes()) {
+            return Some(surface);
+        }
+        sleep_ms(10);
+    }
+    None
+}
+
+fn alloc_buffer(
+    client: &mut Client,
+    surface: u64,
+    width: u32,
+    height: u32,
+    stride: u32,
+) -> Option<Buffer> {
+    for _ in 0..100 {
+        if let Some(buffer) = client.alloc_buffer(surface, width, height, stride) {
+            return Some(buffer);
+        }
+        sleep_ms(10);
+    }
+    None
+}
+
+fn sleep_ms(ms: u64) {
+    let req = TimeSpec {
+        tv_sec: (ms / 1000) as i64,
+        tv_nsec: ((ms % 1000) * 1_000_000) as i64,
+    };
+    let mut rem = TimeSpec::zero();
+    let _ = call::nanosleep(&req, &mut rem);
+}
+
+fn fatal(message: &[u8]) -> ! {
+    log(message);
+    call::exit(1)
+}
+
+/// Lucarne log lines: xterm 108 #87AF87, dark pastel green-grey.
+const LOG_COLOR: &[u8] = b"\x1b[38;5;108m";
+const LOG_RESET: &[u8] = b"\x1b[0m";
+
+fn log(text: &[u8]) {
+    let _ = call::write(2, LOG_COLOR);
+    let _ = call::write(2, text);
+    let _ = call::write(2, LOG_RESET);
+}
+
+fn logf(args: core::fmt::Arguments) {
+    let text = alloc::format!("{}", args);
+    log(text.as_bytes());
+}

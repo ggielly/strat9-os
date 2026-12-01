@@ -326,6 +326,20 @@ pub struct AcpiImage {
     pub dsdt_offset: usize,
 }
 
+impl AcpiLayout {
+    /// Exact half-open guest-physical range occupied by this layout.
+    ///
+    /// Unlike reserving [`MAX_IMAGE_LEN`], this lets the boot-parameter memory
+    /// map mark only the encoded ACPI image as reclaimable. `None` means the
+    /// base plus image length overflows.
+    pub const fn guest_range(&self, base_gpa: u64) -> Option<(u64, u64)> {
+        match base_gpa.checked_add(self.total_len as u64) {
+            Some(end) => Some((base_gpa, end)),
+            None => None,
+        }
+    }
+}
+
 impl AcpiImage {
     /// Builds the image descriptor from a computed layout.
     const fn from_layout(layout: AcpiLayout) -> Self {

@@ -192,7 +192,23 @@ pub(super) fn check_wake_deadlines(current_time_ns: u64) {
 
         for id in to_wake.iter().copied().take(count) {
             if let Some(blocked_task) = blocked.remove(&id) {
-                blocked_task.wake_deadline_ns.store(0, Ordering::Relaxed);
+                blocked_task.end_block();
+                if crate::trace::enabled(crate::trace::category::SCHED_WAKE) {
+                    crate::trace::record(
+                        crate::trace::category::SCHED_WAKE,
+                        crate::trace::TraceKind::SchedWake,
+                        0,
+                        crate::trace::TraceTaskCtx::from_task(blocked_task.as_ref()),
+                        0,
+                        0,
+                        blocked_task.id.as_u64(),
+                        0,
+                    );
+                }
+                // Keep the deadline so a contended re-insert below still wakes
+                // on a later tick; clearing it here would strand a deadline-only
+                // sleeper (e.g. nanosleep, which has no wait queue) forever.
+                let deadline = blocked_task.wake_deadline_ns.swap(0, Ordering::Relaxed);
                 blocked_task.set_state(TaskState::Ready);
 
                 // --- CPU placement: prefer last_cpu, then home_cpu ---
@@ -201,17 +217,6 @@ pub(super) fn check_wake_deadlines(current_time_ns: u64) {
                 // IRQ context: non-blocking placement that never selects an
                 // offline/sparse slot.
                 let cpu = super::placement_cpu_try(last, home);
-                let class = {
-                    use crate::process::sched::SchedClassId;
-                    match blocked_task.sched_policy() {
-                        crate::process::sched::SchedPolicy::RealTimeRR { .. }
-                        | crate::process::sched::SchedPolicy::RealTimeFifo { .. } => {
-                            SchedClassId::RealTime
-                        }
-                        crate::process::sched::SchedPolicy::Fair(_) => SchedClassId::Fair,
-                        crate::process::sched::SchedPolicy::Idle => SchedClassId::Idle,
-                    }
-                };
                 // Use try_lock to avoid blocking in IRQ context. If the target
                 // CPU's LOCAL lock is contended, re-insert the task into
                 // BLOCKED_TASKS so it will be retried on the next tick.
@@ -219,6 +224,7 @@ pub(super) fn check_wake_deadlines(current_time_ns: u64) {
                     Some(mut guard) => {
                         lockdep_acquire(LockRank::Local, Some(cpu));
                         if let Some(ref mut local_cpu) = *guard {
+                            let class = local_cpu.class_table.class_for_task(&blocked_task);
                             local_cpu.class_rqs.enqueue(class, blocked_task);
                             local_cpu.need_resched = true;
                             if cpu != my_cpu && cpu_is_valid(cpu) {
@@ -237,7 +243,11 @@ pub(super) fn check_wake_deadlines(current_time_ns: u64) {
                     None => {
                         // LOCAL lock contended : re-insert into BLOCKED_TASKS
                         // so the next tick retries this wake.
+                        blocked_task
+                            .wake_deadline_ns
+                            .store(deadline, Ordering::Relaxed);
                         blocked_task.set_state(TaskState::Blocked);
+                        blocked_task.begin_block();
                         blocked.insert(id, blocked_task);
                     }
                 }

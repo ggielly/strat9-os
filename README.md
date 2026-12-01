@@ -156,6 +156,8 @@ cargo make uefi-image         # Create bootable image
 cargo make run-uefi           # Run with OVMF
 ```
 
+The UEFI bootloader uses `uefi` 0.41 and targets `x86_64-unknown-uefi`.
+
 
 ## Hardware support
 
@@ -174,7 +176,7 @@ See [HARDWARE.md](HARDWARE.md) for a complete list of supported drivers, tested 
 - `workspace/components/` : userspace components
 - `workspace/drivers/` : bus drivers (`strat9-bus-drivers`) and NIC crates (`e1000`, `intel-ethernet`, `nic-queues`, `nic-buffers`, `net-core`, `driver-net-proto`)
 - `workspace/bootloader/` : UEFI bootloader (primary) + a **legacy** NASM BIOS bootloader at `workspace/bootloader/asm/x86_64/`, which is not built by any active task and is described as broken in its own Makefile
-- `workspace/abi/` : shared ABI definitions (`KernelArgs` boot ABI **v4**, 132 bytes, magic `ST9B`)
+- `workspace/abi/` : shared ABI definitions (`KernelArgs` boot ABI **v5**, `STRAT9_BOOT_ABI_VERSION = 5`, 132 bytes, magic `ST9B`)
 - `workspace/kernel-l2-tests/` : host-side test harness that compiles real kernel modules verbatim
 - `docs-site/` : the published documentation site (mdBook) sources
 - `docs/` : design documents

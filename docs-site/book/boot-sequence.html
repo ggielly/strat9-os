@@ -224,7 +224,7 @@
 <tr><td><code>KERNEL_VIRT_BASE</code></td><td><code>0xFFFF_FFFF_8000_0000</code></td><td>Higher-half kernel</td></tr>
 <tr><td><code>KERNEL_PHYS_BASE</code></td><td><code>0x10_0000</code> (1 MiB)</td><td>Load address, <code>MAX_KERNEL_IMAGE_SIZE = 1 GiB</code></td></tr>
 <tr><td><code>HHDM_OFFSET</code></td><td><code>0xFFFF_FF00_0000_0000</code></td><td>Higher-half direct map — <strong>not</strong> the more common <code>0xFFFF_8000_0000_0000</code></td></tr>
-<tr><td><code>FRAMEBUFFER_BASE</code></td><td><code>0xFFFF_DEAD_0000_0000</code></td><td>Framebuffer window</td></tr>
+<tr><td><code>FRAMEBUFFER_BASE</code></td><td><code>0xFFFF_DEAD_0000_0000</code></td><td>Framebuffer window (UC, writable)</td></tr>
 <tr><td><code>ENVIRONMENT_BASE</code></td><td><code>0xFFFF_BEEF_0000_0000</code></td><td>Environment string</td></tr>
 <tr><td><code>INITIAL_ALLOCATION_LIMIT</code></td><td>8 GiB</td><td></td></tr>
 <tr><td><code>MAX_DIRECT_MAP</code></td><td>512 GiB</td><td></td></tr>
@@ -239,7 +239,7 @@
 <p>Defined in <a href="https://git.strat9-os.org/strat9-os/strat9-os/blob/main/workspace/abi/src/boot.rs"><code>workspace/abi/src/boot.rs</code></a>. <code>#[repr(C, packed)]</code>, <strong>exactly 132 bytes</strong> (asserted at compile time in two places).</p>
 <ul>
 <li><code>STRAT9_BOOT_MAGIC = 0x5354_3942</code> (<code>"ST9B"</code>)</li>
-<li><code>STRAT9_BOOT_ABI_VERSION = 4</code></li>
+<li><code>STRAT9_BOOT_ABI_VERSION = 5</code></li>
 </ul>
 <pre><code class="language-text">offset  field                        type
 ------  --------------------------  ----
@@ -272,8 +272,8 @@
 <p><strong>Points worth knowing:</strong></p>
 <ul>
 <li><strong>There is no PML4 address in <code>KernelArgs</code>.</strong> The loader keeps <code>pml4_phys</code> for its own <code>context_switch</code> and prints it over serial; the kernel recovers CR3 itself. Any documentation showing a <code>pml4_physical</code> field is wrong.</li>
-<li><strong>The memory map is the UEFI map, not E820.</strong> The bootloader calls <code>uefi::boot::memory_map()</code> before <code>exit_boot_services()</code> and converts it: <code>CONVENTIONAL</code> → <code>MemoryKind::Free</code>, <code>BOOT_SERVICES_*</code> / <code>LOADER_*</code> → <code>Reclaim</code>, everything else → <code>Reserved</code>. There is no INT 13h or INT 15h/E820 in the active path.</li>
-<li><strong><code>framebuffer_addr</code> is a physical address.</strong> The virtual FB address (<code>0xFFFF_DEAD_0000_0000</code>) appears only in the <code>fb.virt=</code> environment key. The kernel defensively accepts either form.</li>
+<li><strong>The memory map is the UEFI map, not E820.</strong> The bootloader calls <code>uefi::boot::memory_map()</code> before <code>exit_boot_services()</code> and converts it: <code>CONVENTIONAL</code> → <code>MemoryKind::Free</code>, <code>BOOT_SERVICES_*</code> / <code>LOADER_*</code> → <code>Reclaim</code>, <code>UNUSABLE</code> → <code>MemoryKind::Bad</code>, <code>ACPI_NON_VOLATILE</code> → <code>MemoryKind::AcpiNvs</code>, other reserved types → <code>MemoryKind::Reserved</code>. There is no INT 13h or INT 15h/E820 in the active path.</li>
+<li><strong><code>framebuffer_addr</code> is a physical address.</strong> The loader also maps a writable UC window at <code>0xFFFF_DEAD_0000_0000</code>, advertised by the <code>fb.virt=</code> environment key. The kernel defensively accepts either form.</li>
 <li><code>acpi_rsdp_base</code> is a plain <code>u64</code> physical address, not <code>Option&lt;NonNull&lt;u8&gt;&gt;</code>.</li>
 </ul>
 <h3 id="supporting-structures"><a class="header" href="#supporting-structures">Supporting structures</a></h3>

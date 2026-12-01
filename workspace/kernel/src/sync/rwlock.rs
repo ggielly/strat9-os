@@ -30,25 +30,43 @@
 //! # Protocol
 //!
 //! ```text
-//! writer  : AtomicBool   -> true while a writer holds the lock
-//! readers : AtomicUsize  -> number of active readers
+//! writer         : AtomicBool   -> true while a writer holds the lock
+//! writer_pending : AtomicBool   -> true while a writer is waiting to acquire
+//! readers        : AtomicUsize  -> number of active readers
 //! ```
 //!
-//! A reader waits for `writer == false`, then `fetch_add(1, Acquire)` on
-//! `readers`, then re-checks `writer`. If a writer slipped in between, the
-//! reader backs out (`fetch_sub(1, Release)`) and retries; otherwise it holds
-//! a shared guard.
-//!
-//! A writer CASes `writer` from false to true, then waits until `readers == 0`
-//! before handing out the exclusive guard. On release it clears `owner_cpu`
+//! A writer first raises `writer_pending` (Release) so that new readers back
+//! off, then waits until `readers == 0`, then CASes `writer` from false to true
+//! (re-draining readers if one slipped in during the handshake). Once it owns
+//! the write guard it clears `writer_pending`. On release it clears `owner_cpu`
 //! and stores `writer = false` with `Release`.
+//!
+//! A reader waits while `writer` is set, or while `writer_pending` is set and
+//! it has spins left in its `WRITER_PENDING_READ_SPINS` budget. It then
+//! `fetch_add(1, Acquire)` on `readers` and re-checks `writer`; if a writer won
+//! in between, the reader backs out (`fetch_sub(1, Release)`) and retries;
+//! otherwise it holds a shared guard. Once the budget is spent only `writer`
+//! blocks a reader, never `writer_pending` alone, so a reader that already
+//! holds a read guard can always re-enter `read()` and make the pending writer
+//! progress instead of self-deadlocking.
 //!
 //! # Fairness
 //!
-//! There is no fairness machinery: a steady stream of readers can starve a
-//! pending writer. This matches the existing spin-style primitives (no queue,
-//! no ticket) and keeps the implementation dependency-free. `try_*` variants
-//! never block and never leak the guardian state.
+//! Writers take strict preference: as soon as a writer is waiting it sets
+//! `writer_pending`, and readers refuse to start (and back out of an in-flight
+//! acquisition) while that flag or `writer` is set. To avoid the reentrant-read
+//! deadlock, the preference is *bounded*: a reader spins for at most
+//! `WRITER_PENDING_READ_SPINS` iterations on `writer_pending`, after which it is
+//! allowed through as long as no writer actually holds the lock (the `writer`
+//! re-check still guarantees mutual exclusion). This admits an already-holding
+//! reader that re-enters `read()` without deadlocking. The trade-off is that a
+//! pathological stream of budget-exhausted reentrant readers can delay a pending
+//! writer; normal (non-reentrant) readers keep waiting on `writer_pending` until
+//! their budget is spent. There is still no queue or ticket machinery, so
+//! ordering between multiple writers is not FIFO; this keeps the implementation
+//! dependency-free. `try_*` variants never block and never leak the guardian
+//! state; `try_write` does not raise `writer_pending` (it does not wait),
+//! preserving non-blocking semantics.
 
 use super::{
     guardian::{Guardian, GuardianState, IrqDisabled},
@@ -64,6 +82,11 @@ use core::{
 
 // =========================== RwLock ==========================================
 
+/// Number of `writer_pending` observations a reader tolerates before it stops
+/// yielding to a waiting writer. Bounds the writer preference so a reader that
+/// already holds a read guard can re-enter `read()` without deadlocking.
+const WRITER_PENDING_READ_SPINS: usize = 1 << 10;
+
 /// A reader/writer lock parameterised by a [`Guardian`].
 ///
 /// The default guardian is [`IrqDisabled`], matching
@@ -72,6 +95,8 @@ use core::{
 pub struct RwLock<T: ?Sized, G: Guardian = IrqDisabled> {
     /// True while a writer holds the lock.
     writer: AtomicBool,
+    /// True while a writer is waiting to acquire (writer preference).
+    writer_pending: AtomicBool,
     /// Number of active readers.
     readers: AtomicUsize,
     /// CPU index of the current writer (`usize::MAX` when unlocked).
@@ -97,6 +122,7 @@ impl<T, G: Guardian> RwLock<T, G> {
     pub const fn new(data: T) -> Self {
         RwLock {
             writer: AtomicBool::new(false),
+            writer_pending: AtomicBool::new(false),
             readers: AtomicUsize::new(0),
             owner_cpu: AtomicUsize::new(usize::MAX),
             _guardian: PhantomData,
@@ -110,17 +136,27 @@ impl<T: ?Sized, G: Guardian> RwLock<T, G> {
     ///
     /// The guardian's `enter()` hook runs **before** the spin loop so the CPU
     /// is already in the protected mode while waiting.
+    ///
+    /// A pending writer is honoured only for a bounded number of spins so that
+    /// a reader which already holds a read guard can re-enter `read()` and let
+    /// the writer make progress instead of deadlocking.
     pub fn read(&self) -> RwLockReadGuard<'_, T, G> {
         let state = G::enter();
+        let mut spins = 0usize;
         loop {
-            while self.writer.load(Ordering::Acquire) {
+            while self.writer.load(Ordering::Acquire)
+                || (self.writer_pending.load(Ordering::Acquire)
+                    && spins < WRITER_PENDING_READ_SPINS)
+            {
+                spins = spins.saturating_add(1);
                 core::hint::spin_loop();
             }
-            self.readers.fetch_add(1, Ordering::Acquire);
-            // Re-check: a writer may have won the race between our wait and
-            // the increment. Back out and retry so we never observe the data
-            // concurrently with a writer.
-            if !self.writer.load(Ordering::Acquire) {
+            self.readers.fetch_add(1, Ordering::SeqCst);
+            // Only the writer flag is decisive here: once the pending budget is
+            // spent we must be able to join an existing reader set, otherwise a
+            // reentrant reader would wait forever on a writer that is itself
+            // waiting for that reader.
+            if !self.writer.load(Ordering::SeqCst) {
                 break;
             }
             self.readers.fetch_sub(1, Ordering::Release);
@@ -136,12 +172,12 @@ impl<T: ?Sized, G: Guardian> RwLock<T, G> {
     /// Returns `None` (and releases the guardian) if a writer holds the lock.
     pub fn try_read(&self) -> Option<RwLockReadGuard<'_, T, G>> {
         let state = G::enter();
-        if self.writer.load(Ordering::Acquire) {
+        if self.writer.load(Ordering::Acquire) || self.writer_pending.load(Ordering::Acquire) {
             G::exit(state);
             return None;
         }
         self.readers.fetch_add(1, Ordering::Acquire);
-        if self.writer.load(Ordering::Acquire) {
+        if self.writer.load(Ordering::Acquire) || self.writer_pending.load(Ordering::Acquire) {
             self.readers.fetch_sub(1, Ordering::Release);
             G::exit(state);
             return None;
@@ -156,16 +192,34 @@ impl<T: ?Sized, G: Guardian> RwLock<T, G> {
     /// remains.
     pub fn write(&self) -> RwLockWriteGuard<'_, T, G> {
         let state = G::enter();
-        while self
-            .writer
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
+        // Announce the pending writer so new readers back off (bounded by their
+        // `WRITER_PENDING_READ_SPINS` budget). Must be set before draining so a
+        // reader cannot keep slipping in unnoticed.
+        self.writer_pending.store(true, Ordering::Release);
+        loop {
+            // Drain readers *before* claiming `writer`: the `writer` flag must
+            // never be set while a reader still holds a guard, otherwise a
+            // reader re-entering `read()` on the same lock would wait on a
+            // writer that is itself waiting for it to leave (self-deadlock).
+            while self.readers.load(Ordering::SeqCst) != 0 {
+                core::hint::spin_loop();
+            }
+            if self
+                .writer
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+                .is_ok()
+            {
+                // A reader may have incremented between the drain and the CAS;
+                // if so, give the flag back and drain again.
+                if self.readers.load(Ordering::SeqCst) == 0 {
+                    break;
+                }
+                self.writer.store(false, Ordering::Release);
+            }
             core::hint::spin_loop();
         }
-        while self.readers.load(Ordering::Acquire) != 0 {
-            core::hint::spin_loop();
-        }
+        // We now own the write guard; stop advertising the pending state.
+        self.writer_pending.store(false, Ordering::Release);
         let this_cpu = crate::arch::percpu::current_cpu_index();
         self.owner_cpu.store(this_cpu, Ordering::Relaxed);
         RwLockWriteGuard {
@@ -203,6 +257,22 @@ impl<T: ?Sized, G: Guardian> RwLock<T, G> {
     /// Returns the writer CPU index (`usize::MAX` if unlocked).
     pub fn owner_cpu(&self) -> usize {
         self.owner_cpu.load(Ordering::Relaxed)
+    }
+
+    /// Returns `true` if a writer is currently waiting to acquire the lock.
+    ///
+    /// Racy: the value can change immediately after it is read. Intended for
+    /// diagnostics and tests only, never for control flow.
+    pub fn is_write_pending(&self) -> bool {
+        self.writer_pending.load(Ordering::Relaxed)
+    }
+
+    /// Returns the number of active readers.
+    ///
+    /// Racy: the value can change immediately after it is read. Intended for
+    /// diagnostics and tests only, never for control flow.
+    pub fn reader_count(&self) -> usize {
+        self.readers.load(Ordering::Relaxed)
     }
 
     /// Returns a mutable reference to the underlying data.
@@ -300,6 +370,10 @@ impl<'a, T: ?Sized, G: Guardian> DerefMut for RwLockWriteGuard<'a, T, G> {
 impl<'a, T: ?Sized, G: Guardian> Drop for RwLockWriteGuard<'a, T, G> {
     fn drop(&mut self) {
         self.lock.owner_cpu.store(usize::MAX, Ordering::Relaxed);
+        // Defensively clear `writer_pending` alongside the writer flag: a
+        // write guard is only handed out with the pending flag already clear,
+        // but this keeps the invariant robust against future retry paths.
+        self.lock.writer_pending.store(false, Ordering::Release);
         self.lock.writer.store(false, Ordering::Release);
         // SAFETY: `state` is initialised exactly once and never dropped
         // elsewhere (ManuallyDrop suppresses the automatic drop).

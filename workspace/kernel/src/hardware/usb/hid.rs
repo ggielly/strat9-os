@@ -35,10 +35,12 @@
 
 #![allow(dead_code)]
 
-use crate::arch::{keyboard, mouse};
+use crate::{
+    arch::{keyboard, mouse},
+    sync::SpinLock,
+};
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
-use spin::Mutex;
 
 pub const HID_BOOT_KEYBOARD: u8 = 0x01;
 pub const HID_BOOT_MOUSE: u8 = 0x02;
@@ -280,8 +282,8 @@ impl HidMouse {
     }
 }
 
-static KEYBOARDS: Mutex<Vec<Arc<Mutex<HidKeyboard>>>> = Mutex::new(Vec::new());
-static MICE: Mutex<Vec<Arc<Mutex<HidMouse>>>> = Mutex::new(Vec::new());
+static KEYBOARDS: SpinLock<Vec<Arc<SpinLock<HidKeyboard>>>> = SpinLock::new(Vec::new());
+static MICE: SpinLock<Vec<Arc<SpinLock<HidMouse>>>> = SpinLock::new(Vec::new());
 static HID_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 pub fn init() {
@@ -296,12 +298,10 @@ pub fn init() {
 
 pub fn enumerate_device(port: usize, slot_id: u8, dev_desc: &[u8; 18]) {
     let dev_class = dev_desc[4];
-    unsafe {
-        crate::e9_mark!(b'h');
-        crate::e9_mark!(dev_class);
-        crate::e9_mark!(dev_desc[6]);
-        crate::e9_mark!(b'\n');
-    }
+    crate::e9_mark!(b'h');
+    crate::e9_mark!(dev_class);
+    crate::e9_mark!(dev_desc[6]);
+    crate::e9_mark!(b'\n');
 
     if dev_class == 0x03 {
         let protocol = dev_desc[6];
@@ -362,12 +362,10 @@ pub fn enumerate_device(port: usize, slot_id: u8, dev_desc: &[u8; 18]) {
                                 if (ep_addr & 0x80) != 0 {
                                     let ep_num = ep_addr & 0x0F;
                                     let ep_type = 7;
-                                    unsafe {
-                                        crate::e9_mark!(b'K');
-                                        crate::e9_mark!(b'b');
-                                        crate::e9_mark!(b'0' + b_interface_protocol);
-                                        crate::e9_mark!(b'\n');
-                                    }
+                                    crate::e9_mark!(b'K');
+                                    crate::e9_mark!(b'b');
+                                    crate::e9_mark!(b'0' + b_interface_protocol);
+                                    crate::e9_mark!(b'\n');
 
                                     let setup_ok = controller
                                         .setup_endpoint(
@@ -379,24 +377,16 @@ pub fn enumerate_device(port: usize, slot_id: u8, dev_desc: &[u8; 18]) {
                                             0,
                                         )
                                         .is_ok();
-                                    unsafe {
-                                        crate::e9_mark!(b'K');
-                                        crate::e9_mark!(if setup_ok { b's' } else { b'S' });
-                                        crate::e9_mark!(b'\n');
-                                    }
+                                    crate::e9_mark!(b'K');
+                                    crate::e9_mark!(if setup_ok { b's' } else { b'S' });
+                                    crate::e9_mark!(b'\n');
 
                                     let buf_size = ep_max_packet as usize;
                                     let alloc_res = controller
                                         .alloc_interrupt_buffer(slot_id, ep_num, buf_size);
-                                    unsafe {
-                                        crate::e9_mark!(b'K');
-                                        crate::e9_mark!(if alloc_res.is_ok() {
-                                            b'a'
-                                        } else {
-                                            b'A'
-                                        });
-                                        crate::e9_mark!(b'\n');
-                                    }
+                                    crate::e9_mark!(b'K');
+                                    crate::e9_mark!(if alloc_res.is_ok() { b'a' } else { b'A' });
+                                    crate::e9_mark!(b'\n');
                                     if let Ok((_buf_virt, _buf_phys)) = alloc_res {
                                         if b_interface_protocol == 1 {
                                             let mut keyboard = HidKeyboard::new(
@@ -416,11 +406,11 @@ pub fn enumerate_device(port: usize, slot_id: u8, dev_desc: &[u8; 18]) {
                                                 ep_max_packet,
                                                 ep_interval
                                             );
-                                            KEYBOARDS.lock().push(Arc::new(Mutex::new(keyboard)));
-                                            unsafe {
-                                                crate::e9_mark!(b'B');
-                                                crate::e9_mark!(b'!');
-                                            }
+                                            KEYBOARDS
+                                                .lock()
+                                                .push(Arc::new(SpinLock::new(keyboard)));
+                                            crate::e9_mark!(b'B');
+                                            crate::e9_mark!(b'!');
 
                                             controller
                                                 .submit_interrupt_transfer(slot_id, ep_num)
@@ -443,11 +433,9 @@ pub fn enumerate_device(port: usize, slot_id: u8, dev_desc: &[u8; 18]) {
                                                 ep_max_packet,
                                                 ep_interval
                                             );
-                                            MICE.lock().push(Arc::new(Mutex::new(mouse_dev)));
-                                            unsafe {
-                                                crate::e9_mark!(b'M');
-                                                crate::e9_mark!(b'!');
-                                            }
+                                            MICE.lock().push(Arc::new(SpinLock::new(mouse_dev)));
+                                            crate::e9_mark!(b'M');
+                                            crate::e9_mark!(b'!');
 
                                             controller
                                                 .submit_interrupt_transfer(slot_id, ep_num)
@@ -504,11 +492,11 @@ pub unsafe fn receive_interrupt_report(slot_id: u8, ep_id: u8, buf: *const u8, l
     }
 }
 
-pub fn get_keyboard(index: usize) -> Option<Arc<Mutex<HidKeyboard>>> {
+pub fn get_keyboard(index: usize) -> Option<Arc<SpinLock<HidKeyboard>>> {
     KEYBOARDS.lock().get(index).cloned()
 }
 
-pub fn get_mouse(index: usize) -> Option<Arc<Mutex<HidMouse>>> {
+pub fn get_mouse(index: usize) -> Option<Arc<SpinLock<HidMouse>>> {
     MICE.lock().get(index).cloned()
 }
 

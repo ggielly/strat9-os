@@ -38,4 +38,8 @@ pub mod time {
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0)
     }
+
+    pub fn realtime_ns() -> u64 {
+        current_time_ns()
+    }
 }

@@ -36,39 +36,19 @@
 // Those helpers can hit a CPU-local cache (no global buddy lock) or fall back
 // to the global buddy lock as needed.
 
-use crate::{arch::xshim::PhysAddr, memory, sync::SpinLock};
+use crate::{
+    arch::xshim::PhysAddr,
+    memory,
+    sync::{IrqDisabledToken, SpinLock},
+};
 use core::{
     alloc::{GlobalAlloc, Layout},
     ptr,
-    sync::atomic::{AtomicUsize, Ordering as AtomicOrdering},
 };
 
-// ---------------------------------------------------------------------------
-// Slab size classes
-// ---------------------------------------------------------------------------
-
-/// Slab block sizes chosen to bound internal fragmentation to ~25% worst-case
-/// (average ~12%) instead of 50% with pure power-of-two classes.
-///
-/// The progression follows a roughly 1.25× step above 64 bytes.  Below 64
-/// bytes the absolute waste of a 2× jump is small enough (max 32 bytes) to
-/// keep power-of-two boundaries, avoiding an explosion of size classes.
-///
-/// | Class range | Step      | Max waste |
-/// |-------------|-----------|-----------|
-/// | 8 to  64 B  | x2 / 1,5× | ≤ 32 B    |
-/// |64 to 256 B  | ~1.25×    | ≤ 64 B    |
-/// |256 to 2048 B| 1.25×     | ≤ 512 B   |
-
-const SLAB_SIZES: [usize; 26] = [
-    8, 16, 24, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640, 768, 896,
-    1024, 1280, 1536, 1792, 2048,
-];
-const NUM_SLABS: usize = SLAB_SIZES.len();
-/// Allocations with effective size above this threshold bypass the slab.
-/// Maximum payload size that can be served from the slab allocator.
-/// Must account for REDZONE_TAIL: the actual slab class must be >= payload + redzone.
-const MAX_SLAB_SIZE: usize = SLAB_SIZES[NUM_SLABS - 1] - REDZONE_TAIL;
+use strat9_slab_core::{
+    CanaryOverflow, Diagnostics, PageSource, SlabAllocator, UseAfterFree, MAX_SLAB_SIZE,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum KernelHeapBackend {
@@ -117,363 +97,93 @@ pub(crate) fn classify_kernel_heap_backend(layout: Layout) -> KernelHeapBackend 
 }
 
 // =============================================================================
-// CRITICAL: slab corruption detection
+// Slab allocator adapter
 //
-// Set HEAP_POISON_ENABLED to true during debugging of heap-corruption crashes.
-// When enabled:
-//   - Every block carved by refill() is filled with POISON_BYTE in bytes [8..N-4]
-//     and stamped with SLAB_CANARY in the last 4 bytes.
-//   - dealloc_block() restores the canary and re-poisons before linking.
-//     The live allocation's canary is checked before either operation.
-//   - alloc_block() verifies poison and canary before handing the block out;
-//     a mismatch is logged immediately via serial_println! (non-allocating).
-//
-// This detects:
-//   - Use-after-free: a write to a freed slab block overwrites poison bytes.
-//   - Buffer overflow: a write past the end overwrites the canary or the next
-//     block's free-list pointer.
-//
-// Cost: one memset + canary write per alloc/dealloc for slab classes.
+// Build with `--features heap-poison` to enable the crate's poison/canary
+// corruption detection (off by default). The crate reports findings through
+// `KernelHeapDiag`, which reproduces the historic serial diagnostics.
 // =============================================================================
-const HEAP_POISON_ENABLED: bool = true;
-/// Byte pattern written to the body of freed slab blocks.
-const POISON_BYTE: u8 = 0xDE;
-/// Canary word placed at the last 4 bytes of each slab block.
-const SLAB_CANARY: u32 = 0xDEAD_BEEF;
-/// Bytes reserved at the end of every slab block for the canary + padding.
-/// The user-visible allocation size is `slab_size - REDZONE_TAIL`, ensuring
-/// writes to the full user area cannot overwrite the canary.
-const REDZONE_TAIL: usize = 8;
 
-// ---------------------------------------------------------------------------
-// Slab page header : embedded at byte 0 of every buddy page used by a class.
-// Blocks start at offset SLAB_HEADER_SIZE within the page.
-// ---------------------------------------------------------------------------
+struct KernelPageSource;
 
-/// Header at the base of each 4 KiB page dedicated to a slab class.
-///
-/// Page layout:
-/// ```text
-/// [0 .. SLAB_HEADER_SIZE)   SlabPageHeader  (24 bytes)
-/// [SLAB_HEADER_SIZE .. 4096) slab blocks, each SLAB_SIZES[ci] bytes
-/// ```
-///
-/// A page lives in `partial_pages[ci]` while `0 < free_count < total_blocks`.
-/// It is removed when all blocks are allocated (`free_count == 0`), and is
-/// reclaimed to the buddy allocator when it becomes fully empty again
-/// (`free_count == total_blocks`).
-#[repr(C)]
-struct SlabPageHeader {
-    /// Next page in the partial list for this class (null = end of list).
-    next_partial: *mut SlabPageHeader,
-    /// Head of the intra-page free-block chain (null = page is full).
-    free_head: *mut u8,
-    /// Free blocks currently in this page.
-    free_count: u32,
-    /// Total blocks this page can hold (constant per class after refill).
-    total_blocks: u32,
-}
+unsafe impl PageSource for KernelPageSource {
+    type Ctx = IrqDisabledToken;
 
-// SAFETY: only accessed under SLAB_ALLOC spinlock.
-unsafe impl Send for SlabPageHeader {}
-unsafe impl Sync for SlabPageHeader {}
-
-/// Byte offset at which slab blocks begin within each slab page.
-const SLAB_HEADER_SIZE: usize = core::mem::size_of::<SlabPageHeader>();
-
-// Compile-time invariants.
-const _: () = assert!(
-    SLAB_HEADER_SIZE == 24,
-    "SlabPageHeader size changed : update docs"
-);
-const _: () = assert!(
-    (4096 - SLAB_HEADER_SIZE) / SLAB_SIZES[NUM_SLABS - 1] >= 1,
-    "SlabPageHeader too large: largest slab class gets 0 blocks per page"
-);
-
-// ---------------------------------------------------------------------------
-// SlabState
-// ---------------------------------------------------------------------------
-
-/// Per-size-class partial-page lists.
-///
-/// `partial_pages[ci]` is the head of a singly-linked list of `SlabPageHeader`
-/// nodes for class `ci`.  A page enters the list on `refill` and on the first
-/// `dealloc` after going full.  It leaves the list when all its blocks are
-/// allocated (it silently becomes "full") or when it becomes completely empty
-/// (it is then returned to the buddy allocator).
-struct SlabState {
-    partial_pages: [*mut SlabPageHeader; NUM_SLABS],
-}
-
-// SAFETY: protected exclusively through `SLAB_ALLOC: SpinLock<SlabState>`.
-unsafe impl Send for SlabState {}
-unsafe impl Sync for SlabState {}
-
-impl SlabState {
-    const fn new() -> Self {
-        SlabState {
-            partial_pages: [ptr::null_mut(); NUM_SLABS],
-        }
+    unsafe fn alloc_page(&self, token: &IrqDisabledToken) -> Option<ptr::NonNull<u8>> {
+        let frame = memory::allocate_frame(token).ok()?;
+        let virt = super::phys_to_virt(frame.start_address.as_u64()) as *mut u8;
+        ptr::NonNull::new(virt)
     }
 
-    /// Return the slab class index for `layout`.
-    ///
-    /// The chosen class must be large enough for the payload and guarantee the
-    /// requested alignment for every block carved from that class.
-    #[inline]
-    fn class_index_for_layout(layout: Layout) -> usize {
-        for (i, &s) in SLAB_SIZES.iter().enumerate() {
-            // P0 fix: require REDZONE_TAIL bytes beyond the user payload so the
-            // canary (at offset s-4) is always outside the user's writable area.
-            if layout.size() + REDZONE_TAIL <= s && layout.align() <= slab_class_alignment(i) {
-                return i;
-            }
-        }
-        unreachable!("class_index_for_layout called for unsupported slab layout")
-    }
-
-    /// Allocate one buddy page, write a `SlabPageHeader` at its base, carve
-    /// the remaining space into blocks, and prepend the page to `partial_pages[ci]`.
-    // SAFETY: caller holds the slab lock with IRQs disabled; the page came
-    // from the buddy allocator and is HHDM-mapped for a full 4 KiB.
-    unsafe fn refill(&mut self, ci: usize, token: &crate::sync::IrqDisabledToken) {
-        debug_assert!(
-            !crate::arch::interrupts_enabled(),
-            "refill: IRQs must be disabled (IrqDisabledToken contract)"
-        );
-        let slab_size = SLAB_SIZES[ci];
-        let slab_align = slab_class_alignment(ci);
-        let blocks_offset = (SLAB_HEADER_SIZE + slab_align - 1) & !(slab_align - 1);
-        let num_blocks = (4096 - blocks_offset) / slab_size;
-        debug_assert!(
-            num_blocks >= 1,
-            "refill: slab_size {} yields 0 blocks",
-            slab_size
-        );
-
-        let frame = match memory::allocate_frame(token) {
-            Ok(f) => f,
-            Err(_) => return, // OOM : alloc_block will see null partial and return null
+    unsafe fn free_page(&self, page: ptr::NonNull<u8>, token: &IrqDisabledToken) {
+        let phys = super::virt_to_phys(page.as_ptr() as u64);
+        let frame = memory::frame::PhysFrame {
+            start_address: PhysAddr::new(phys),
         };
-        SLAB_PAGES_ALLOCATED.fetch_add(1, AtomicOrdering::Relaxed);
-
-        let page_virt = super::phys_to_virt(frame.start_address.as_u64()) as *mut u8;
-
-        // Initialise page header at byte 0.
-        let header = page_virt as *mut SlabPageHeader;
-        (*header).next_partial = ptr::null_mut();
-        (*header).free_head = ptr::null_mut();
-        (*header).free_count = 0;
-        (*header).total_blocks = num_blocks as u32;
-
-        // Carve blocks starting at an alignment-respecting offset, highest index first so
-        // the lowest-address block ends up at the head (cosmetic only).
-        let blocks_start = page_virt.add(blocks_offset);
-        for i in (0..num_blocks).rev() {
-            let block = blocks_start.add(i * slab_size);
-            debug_assert_eq!(
-                (block as usize) & (slab_align - 1),
-                0,
-                "slab block alignment invariant broken for class {}",
-                slab_size
-            );
-            *(block as *mut *mut u8) = (*header).free_head;
-            if HEAP_POISON_ENABLED {
-                let end = slab_size.saturating_sub(4);
-                for off in 8..end {
-                    *block.add(off) = POISON_BYTE;
-                }
-                if slab_size >= 12 {
-                    let cp = block.add(slab_size - 4) as *mut u32;
-                    *cp = SLAB_CANARY;
-                }
-            }
-            (*header).free_head = block;
-            (*header).free_count += 1;
-        }
-
-        // Prepend to partial list.
-        (*header).next_partial = self.partial_pages[ci];
-        self.partial_pages[ci] = header;
+        memory::free_frame(token, frame);
     }
+}
 
-    /// Pop one block from the first partial page for class `ci`.
-    /// Calls `refill` when the partial list is empty.  Returns null on OOM.
-    // SAFETY: caller holds the slab lock; headers and free lists are only
-    // mutated under it.
-    unsafe fn alloc_block(&mut self, ci: usize, token: &crate::sync::IrqDisabledToken) -> *mut u8 {
-        if self.partial_pages[ci].is_null() {
-            self.refill(ci, token);
-        }
-        let header = self.partial_pages[ci];
-        if header.is_null() {
-            return ptr::null_mut();
-        }
+struct KernelHeapDiag;
 
-        let block = (*header).free_head;
-        debug_assert!(
-            !block.is_null(),
-            "alloc_block: partial page has null free_head"
+impl Diagnostics for KernelHeapDiag {
+    fn use_after_free(&self, ev: UseAfterFree) {
+        let slab_size = ev.slab_size;
+        let block = ev.block;
+        let off = ev.offset;
+        let [b0, b1, b2, b3] = ev.bytes;
+        let task = crate::process::current_task_clone();
+        let task_name = task.as_ref().map(|t| t.name.as_str()).unwrap_or("<none>");
+        crate::serial_println!(
+            "\x1b[1;31m[HEAP] USE-AFTER-FREE: slab[{}] block={:#x} off={} bytes=[{:02x} {:02x} {:02x} {:02x}] task={}\x1b[0m",
+            slab_size,
+            block as u64,
+            off,
+            b0,
+            b1,
+            b2,
+            b3,
+            task_name
         );
-
-        (*header).free_head = *(block as *const *mut u8);
-        (*header).free_count -= 1;
-
-        // Remove page from partial list when it is now full (free_count == 0).
-        if (*header).free_count == 0 {
-            self.partial_pages[ci] = (*header).next_partial;
-            (*header).next_partial = ptr::null_mut();
-        }
-
-        if HEAP_POISON_ENABLED {
-            let slab_size = SLAB_SIZES[ci];
-            let end = slab_size.saturating_sub(4);
-            let mut bad_off: Option<usize> = None;
-            for off in 8..end {
-                if *block.add(off) != POISON_BYTE {
-                    bad_off = Some(off);
+        // Best-effort frame-pointer walk of the allocating stack.
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut rbp: u64;
+            unsafe {
+                core::arch::asm!("mov {}, rbp", out(reg) rbp, options(nomem, nostack, preserves_flags));
+            }
+            for depth in 0..8 {
+                if rbp == 0 {
                     break;
                 }
-            }
-            if let Some(off) = bad_off {
-                let b0 = *block.add(off);
-                let b1 = if off + 1 < slab_size {
-                    *block.add(off + 1)
-                } else {
-                    0
-                };
-                let b2 = if off + 2 < slab_size {
-                    *block.add(off + 2)
-                } else {
-                    0
-                };
-                let b3 = if off + 3 < slab_size {
-                    *block.add(off + 3)
-                } else {
-                    0
-                };
-                crate::serial_println!(
-                    "\x1b[1;31m[HEAP] USE-AFTER-FREE: slab[{}] block={:#x} off={} bytes=[{:02x} {:02x} {:02x} {:02x}]\x1b[0m",
-                    slab_size,
-                    block as u64,
-                    off,
-                    b0,
-                    b1,
-                    b2,
-                    b3
-                );
-            }
-            if slab_size >= 12 {
-                let canary = *(block.add(slab_size - 4) as *const u32);
-                if canary != SLAB_CANARY {
-                    crate::serial_println!(
-                        "\x1b[1;31m[HEAP] CANARY OVERFLOW: slab[{}] block={:#x} expected={:#x} got={:#x}\x1b[0m",
-                        slab_size,
-                        block as u64,
-                        SLAB_CANARY,
-                        canary
-                    );
+                let ret = unsafe { core::ptr::read_volatile((rbp + 8) as *const u64) };
+                let next = unsafe { core::ptr::read_volatile(rbp as *const u64) };
+                crate::serial_println!("[HEAP] UAF-BT[{}] ret={:#x}", depth, ret);
+                if next <= rbp {
+                    break;
                 }
+                rbp = next;
             }
-        }
-
-        block
-    }
-
-    /// Return `ptr` to its slab page and reclaim the page to the buddy
-    /// allocator if it becomes fully empty.
-    // SAFETY: caller holds the slab lock; `ptr` came from this allocator and
-    // its page header is intact.
-    unsafe fn dealloc_block(
-        &mut self,
-        ptr: *mut u8,
-        ci: usize,
-        token: &crate::sync::IrqDisabledToken,
-    ) {
-        let slab_size = SLAB_SIZES[ci];
-
-        if HEAP_POISON_ENABLED {
-            if slab_size >= 12 {
-                let cp = ptr.add(slab_size - 4) as *mut u32;
-                assert_eq!(
-                    *cp, SLAB_CANARY,
-                    "slab buffer overflow: class={} block={:p}",
-                    slab_size, ptr,
-                );
-                *cp = SLAB_CANARY;
-            }
-            let end = slab_size.saturating_sub(4);
-            for off in 8..end {
-                *ptr.add(off) = POISON_BYTE;
-            }
-        }
-
-        // Locate the page header: round ptr down to 4 KiB boundary.
-        let page_base = (ptr as usize) & !0xFFF;
-        let header = page_base as *mut SlabPageHeader;
-
-        let was_full = (*header).free_count == 0;
-
-        // Push block onto the page's intra-page free list.
-        *(ptr as *mut *mut u8) = (*header).free_head;
-        (*header).free_head = ptr;
-        (*header).free_count += 1;
-
-        if was_full {
-            // Page went full -> partial: re-insert at list head.
-            (*header).next_partial = self.partial_pages[ci];
-            self.partial_pages[ci] = header;
-        }
-
-        // Reclaim fully-empty pages to the buddy allocator.
-        if (*header).free_count == (*header).total_blocks {
-            self.remove_from_partial(header, ci);
-            let phys = super::virt_to_phys(page_base as u64);
-            // Zero the header before freeing to catch accidental reuse.
-            core::ptr::write_bytes(header as *mut u8, 0, SLAB_HEADER_SIZE);
-            let frame = memory::frame::PhysFrame {
-                start_address: PhysAddr::new(phys),
-            };
-            memory::free_frame(token, frame);
-            SLAB_PAGES_RECLAIMED.fetch_add(1, AtomicOrdering::Relaxed);
         }
     }
 
-    /// Unlink `page` from `partial_pages[ci]`.  O(n) in partial-list length.
-    // SAFETY: caller holds the slab lock; `page` is a valid SlabPageHeader
-    // linked in this class's partial list.
-    unsafe fn remove_from_partial(&mut self, page: *mut SlabPageHeader, ci: usize) {
-        if self.partial_pages[ci] == page {
-            self.partial_pages[ci] = (*page).next_partial;
-            (*page).next_partial = ptr::null_mut();
-            return;
-        }
-        let mut cur = self.partial_pages[ci];
-        while !cur.is_null() {
-            let next = (*cur).next_partial;
-            if next == page {
-                (*cur).next_partial = (*page).next_partial;
-                (*page).next_partial = ptr::null_mut();
-                return;
-            }
-            cur = next;
-        }
-        debug_assert!(
-            false,
-            "remove_from_partial: page {:p} not found in class {} list",
-            page, ci
+    fn canary_overflow(&self, ev: CanaryOverflow) {
+        crate::serial_println!(
+            "\x1b[1;31m[HEAP] CANARY OVERFLOW: slab[{}] block={:#x} expected={:#x} got={:#x}\x1b[0m",
+            ev.slab_size,
+            ev.block as u64,
+            ev.expected,
+            ev.got
         );
     }
 }
 
-static SLAB_ALLOC: SpinLock<SlabState> = SpinLock::new(SlabState::new());
-static LAST_HEAP_FAILURE: SpinLock<Option<KernelHeapFailureSnapshot>> = SpinLock::new(None);
+type KernelSlab = SlabAllocator<KernelPageSource, KernelHeapDiag>;
 
-/// Total buddy pages ever handed to the slab allocator.
-static SLAB_PAGES_ALLOCATED: AtomicUsize = AtomicUsize::new(0);
-/// Total buddy pages ever returned from the slab allocator (fully-empty reclaim).
-static SLAB_PAGES_RECLAIMED: AtomicUsize = AtomicUsize::new(0);
+static SLAB_ALLOC: SpinLock<KernelSlab> =
+    SpinLock::new(SlabAllocator::new(KernelPageSource, KernelHeapDiag));
+
+static LAST_HEAP_FAILURE: SpinLock<Option<KernelHeapFailureSnapshot>> = SpinLock::new(None);
 
 /// Returns the slab lock address for deadlock tracing.
 pub fn debug_slab_lock_addr() -> usize {
@@ -499,16 +209,16 @@ unsafe impl GlobalAlloc for LockedHeap {
 
     /// Performs the dealloc operation.
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        let effective = layout.size().max(layout.align());
-
         match classify_kernel_heap_backend(layout) {
             KernelHeapBackend::Slab => {
                 // --- slab path: return block to free list ---
-                let ci = SlabState::class_index_for_layout(layout);
+                let ci = KernelSlab::class_index_for_layout(layout)
+                    .expect("slab dealloc for unservable layout");
                 let _cpu = crate::arch::percpu::current_cpu_index();
                 let _irq_enabled = crate::arch::interrupts_enabled();
                 #[cfg(debug_assertions)]
                 if !_irq_enabled {
+                    let effective = layout.size().max(layout.align());
                     use core::sync::atomic::{AtomicUsize, Ordering};
                     static HEAP_D_COUNT: AtomicUsize = AtomicUsize::new(0);
                     let n = HEAP_D_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -543,7 +253,9 @@ unsafe impl GlobalAlloc for LockedHeap {
                     }
                 }
                 let mut slab = SLAB_ALLOC.lock();
-                slab.with_mut_and_token(|s, token| s.dealloc_block(ptr, ci, token));
+                slab.with_mut_and_token(|s, token| unsafe {
+                    s.dealloc(ptr::NonNull::new_unchecked(ptr), layout, token)
+                });
             }
             KernelHeapBackend::Vmalloc => {
                 // vmalloc path: free via the vmalloc arena
@@ -601,24 +313,23 @@ pub fn last_heap_failure_snapshot() -> Option<KernelHeapFailureSnapshot> {
 }
 
 pub fn slab_diag_snapshot() -> SlabDiagSnapshot {
-    let allocated = SLAB_PAGES_ALLOCATED.load(AtomicOrdering::Relaxed);
-    let reclaimed = SLAB_PAGES_RECLAIMED.load(AtomicOrdering::Relaxed);
+    let stats = SLAB_ALLOC.lock().stats();
     SlabDiagSnapshot {
-        pages_allocated: allocated,
-        pages_reclaimed: reclaimed,
-        pages_live: allocated.saturating_sub(reclaimed),
+        pages_allocated: stats.pages_allocated,
+        pages_reclaimed: stats.pages_reclaimed,
+        pages_live: stats.pages_live,
     }
 }
 
 /// Number of slab size classes.
-pub const SLAB_NUM_CLASSES: usize = NUM_SLABS;
+pub const SLAB_NUM_CLASSES: usize = KernelSlab::sizes().len();
 
 /// Block size in bytes for slab class `ci`.
 ///
 /// Panics in debug if `ci >= SLAB_NUM_CLASSES`.
 #[inline]
 pub fn slab_class_size(ci: usize) -> usize {
-    SLAB_SIZES[ci]
+    KernelSlab::class_size(ci)
 }
 
 /// Guaranteed alignment in bytes for slab class `ci`.
@@ -626,17 +337,15 @@ pub fn slab_class_size(ci: usize) -> usize {
 /// This is the largest power-of-two divisor of the class size.
 #[inline]
 pub fn slab_class_alignment(ci: usize) -> usize {
-    1usize << SLAB_SIZES[ci].trailing_zeros()
+    KernelSlab::class_alignment(ci)
 }
 
 /// Number of blocks that fit in one buddy page for slab class `ci`.
 ///
-/// Accounts for the `SlabPageHeader` at the base of each page.
+/// Accounts for the page header at the base of each page.
 #[inline]
 pub fn slab_blocks_per_page(ci: usize) -> usize {
-    let align = slab_class_alignment(ci);
-    let blocks_offset = (SLAB_HEADER_SIZE + align - 1) & !(align - 1);
-    (4096 - blocks_offset) / SLAB_SIZES[ci]
+    KernelSlab::blocks_per_page(ci)
 }
 
 /// Returns whether the slab page at `page_base` is currently present in the
@@ -645,19 +354,8 @@ pub fn slab_blocks_per_page(ci: usize) -> usize {
 /// Returns `None` if the slab allocator lock is contended. Intended for
 /// shell/debug validation, not for allocator hot paths.
 pub fn slab_page_in_partial_list(ci: usize, page_base: u64) -> Option<bool> {
-    let mut guard = SLAB_ALLOC.try_lock()?;
-    // SAFETY: we hold the slab lock; walking the partial list through raw
-    // pointers is safe because the list is only mutated under that lock.
-    Some(guard.with_mut_and_token(|s, _| unsafe {
-        let mut cur = s.partial_pages[ci];
-        while !cur.is_null() {
-            if cur as u64 == page_base {
-                return true;
-            }
-            cur = (*cur).next_partial;
-        }
-        false
-    }))
+    let guard = SLAB_ALLOC.try_lock()?;
+    guard.page_in_partial_list(ci, page_base as usize)
 }
 
 /// Fallible heap entry point with explicit backend-aware errors.
@@ -703,7 +401,8 @@ pub unsafe fn try_alloc_kernel_heap(layout: Layout) -> Result<*mut u8, KernelHea
     let result = match classify_kernel_heap_backend(layout) {
         KernelHeapBackend::Slab => {
             // --- slab path ---
-            let ci = SlabState::class_index_for_layout(layout);
+            let ci = KernelSlab::class_index_for_layout(layout)
+                .expect("slab alloc for unservable layout");
             // Race/corruption diagnostic: log alloc when IRQs disabled (rate-limited).
             let _cpu = crate::arch::percpu::current_cpu_index();
             let _irq_enabled = crate::arch::interrupts_enabled();
@@ -726,7 +425,7 @@ pub unsafe fn try_alloc_kernel_heap(layout: Layout) -> Result<*mut u8, KernelHea
                 crate::serial_println!(
                     "[trace][heap] alloc slab ci={} slab_size={} lock={:#x}",
                     ci,
-                    SLAB_SIZES[ci],
+                    KernelSlab::class_size(ci),
                     &SLAB_ALLOC as *const _ as usize
                 );
             }
@@ -734,19 +433,21 @@ pub unsafe fn try_alloc_kernel_heap(layout: Layout) -> Result<*mut u8, KernelHea
             if boot_reg {
                 crate::serial_println!("[trace][heap] alloc slab lock acquired");
             }
-            let ptr = slab.with_mut_and_token(|s, token| s.alloc_block(ci, token));
-            if ptr.is_null() {
-                return Err(record_heap_failure(
-                    layout,
-                    effective,
-                    KernelHeapBackend::Slab,
-                    KernelHeapAllocError::SlabRefillFailed {
+            let ptr = slab.with_mut_and_token(|s, token| unsafe { s.alloc(layout, token) });
+            match ptr {
+                Some(p) => p.as_ptr(),
+                None => {
+                    return Err(record_heap_failure(
+                        layout,
                         effective,
-                        class_size: SLAB_SIZES[ci],
-                    },
-                ));
+                        KernelHeapBackend::Slab,
+                        KernelHeapAllocError::SlabRefillFailed {
+                            effective,
+                            class_size: KernelSlab::class_size(ci),
+                        },
+                    ));
+                }
             }
-            ptr
         }
         KernelHeapBackend::Vmalloc => {
             // --- vmalloc path (large allocation) ---
@@ -1117,38 +818,27 @@ pub fn dump_diagnostics() {
 
     // Slab stats
     {
-        let alloc = SLAB_PAGES_ALLOCATED.load(AtomicOrdering::Relaxed);
-        let reclaim = SLAB_PAGES_RECLAIMED.load(AtomicOrdering::Relaxed);
+        let stats = SLAB_ALLOC.lock().stats();
         crate::serial_println!(
             "[heap][diag] slab: pages_allocated={} pages_reclaimed={} pages_live={}",
-            alloc,
-            reclaim,
-            alloc.saturating_sub(reclaim)
+            stats.pages_allocated,
+            stats.pages_reclaimed,
+            stats.pages_live
         );
     }
-    if let Some(mut guard) = SLAB_ALLOC.try_lock() {
-        // SAFETY: we hold the slab lock; raw pointer traversal is safe.
-        guard.with_mut_and_token(|s, _| unsafe {
-            for ci in 0..NUM_SLABS {
-                let mut head = s.partial_pages[ci];
-                if head.is_null() {
-                    continue;
-                }
-                let mut page_count = 0usize;
-                let mut free_blocks = 0u32;
-                while !head.is_null() {
-                    page_count += 1;
-                    free_blocks = free_blocks.saturating_add((*head).free_count);
-                    head = (*head).next_partial;
-                }
-                crate::serial_println!(
-                    "[heap][diag] slab[{}]: partial_pages={} free_blocks={}",
-                    SLAB_SIZES[ci],
-                    page_count,
-                    free_blocks
-                );
+    if let Some(guard) = SLAB_ALLOC.try_lock() {
+        for ci in 0..SLAB_NUM_CLASSES {
+            let (page_count, free_blocks) = guard.partial_stats(ci);
+            if page_count == 0 {
+                continue;
             }
-        });
+            crate::serial_println!(
+                "[heap][diag] slab[{}]: partial_pages={} free_blocks={}",
+                KernelSlab::class_size(ci),
+                page_count,
+                free_blocks
+            );
+        }
     } else {
         crate::serial_println!("[heap][diag] slab: locked (retry later)");
     }

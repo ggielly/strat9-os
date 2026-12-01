@@ -35,3 +35,7 @@ GEMINI.md
 AGENTS.md
 # CocoIndex Code (ccc)
 /.cocoindex_code/
+
+# Python bytecode
+__pycache__/
+*.pyc

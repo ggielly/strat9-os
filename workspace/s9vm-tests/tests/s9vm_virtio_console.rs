@@ -253,6 +253,14 @@ fn receive_delivers_input_to_writable_buffers() {
     assert_eq!(memory.read_bytes(BUFFERS, 5), b"typed");
     assert_eq!(used_entry(&memory, 0), (0, 5));
     assert_eq!(device.pending_input(), 0);
+    assert_ne!(
+        device.interrupt_status() & virtio_console::interrupt::USED_RING,
+        0
+    );
+    assert_eq!(
+        device.interrupt_status() & virtio_console::interrupt::CONFIG,
+        0
+    );
 }
 
 #[test]
@@ -312,20 +320,35 @@ fn config_space_reports_the_console_size() {
 fn interrupt_status_is_acknowledged() {
     let mut memory = Memory::new();
     let mut device = ready_device(&mut memory);
-    device.push_input(b"x");
-    assert_ne!(
-        device.interrupt_status() & virtio_console::interrupt::CONFIG,
-        0
-    );
-    device.write(
-        reg::INTERRUPT_ACK,
-        virtio_console::interrupt::CONFIG,
+    write_descriptor(
         &mut memory,
+        0,
+        Descriptor {
+            addr: BUFFERS,
+            len: 8,
+            flags: DESC_F_WRITE,
+            next: 0,
+        },
+    );
+    memory.write_u16(AVAIL + 4, 0);
+    publish(&mut memory, 1);
+    device.push_input(b"x");
+    assert_eq!(device.interrupt_status(), 0);
+    device.write(reg::QUEUE_NOTIFY, virtio_console::QUEUE_RX, &mut memory);
+    assert_ne!(
+        device.interrupt_status() & virtio_console::interrupt::USED_RING,
+        0
     );
     assert_eq!(
         device.interrupt_status() & virtio_console::interrupt::CONFIG,
         0
     );
+    device.write(
+        reg::INTERRUPT_ACK,
+        virtio_console::interrupt::USED_RING,
+        &mut memory,
+    );
+    assert_eq!(device.interrupt_status(), 0);
 }
 
 #[test]
@@ -467,4 +490,26 @@ fn no_interrupt_flag_suppresses_the_used_interrupt() {
         device.interrupt_status() & virtio_console::interrupt::USED_RING,
         0
     );
+}
+
+#[test]
+fn transmit_rejects_an_oversized_descriptor_without_allocating_it() {
+    let mut memory = Memory::new();
+    let mut device = ready_device(&mut memory);
+    write_descriptor(
+        &mut memory,
+        0,
+        Descriptor {
+            addr: BUFFERS,
+            len: u32::MAX,
+            flags: 0,
+            next: 0,
+        },
+    );
+    memory.write_u16(AVAIL + 4, 0);
+    publish(&mut memory, 1);
+    device.write(reg::QUEUE_NOTIFY, virtio_console::QUEUE_TX, &mut memory);
+    assert!(device.output().is_empty());
+    assert_eq!(used_entry(&memory, 0), (0, 0));
+    assert_eq!(memory.read_u16(USED + 2), Some(0));
 }

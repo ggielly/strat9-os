@@ -1,24 +1,17 @@
-/*
- * This file is part of strat9-os.
- *
- * strat9-os is free software: you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation, either version 3 of the License, or
- * (at your option) any later version.
- *
- * strat9-os is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
- *
- * Website: https://www.strat9-os.org
- * Repository: https://github.com/strat9-os/strat9-os
- *
- * Copyright (C) 2023-26 Guillaume Gielly
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2023-26 Guillaume Gielly
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 //! L0 : ABI stability conformance tests (anti-regression golden values).
 //!
@@ -31,9 +24,9 @@
 
 use strat9_abi::{
     data::{
-        FileStat, IpcMessage, SiloGrantDesc, Stat, TimeSpec, IPC_MESSAGE_ALIGN, IPC_MESSAGE_SIZE,
-        IPC_PAYLOAD_CAPACITY, SILO_GRANT_ACCESS_WRITE, SILO_GRANT_DMA, SILO_GRANT_IRQ,
-        SILO_GRANT_PATH, SILO_GRANT_PCI,
+        FileStat, IpcMessage, SchedInfo, SiloGrantDesc, Stat, TimeSpec, TraceRecord, TraceStats,
+        WaitSource, IPC_MESSAGE_ALIGN, IPC_MESSAGE_SIZE, IPC_PAYLOAD_CAPACITY,
+        SILO_GRANT_ACCESS_WRITE, SILO_GRANT_DMA, SILO_GRANT_IRQ, SILO_GRANT_PATH, SILO_GRANT_PCI,
     },
     errno,
     ipc::IPC_HANDSHAKE_MAGIC,
@@ -56,6 +49,7 @@ const GOLDEN_SYSCALLS: &[(&str, usize)] = &[
     ("SYS_HANDLE_GRANT", SYS_HANDLE_GRANT),
     ("SYS_HANDLE_REVOKE", SYS_HANDLE_REVOKE),
     ("SYS_HANDLE_INFO", SYS_HANDLE_INFO),
+    ("SYS_HANDLE_WAIT_MANY", SYS_HANDLE_WAIT_MANY),
     ("SYS_MMAP", SYS_MMAP),
     ("SYS_MUNMAP", SYS_MUNMAP),
     ("SYS_BRK", SYS_BRK),
@@ -75,17 +69,24 @@ const GOLDEN_SYSCALLS: &[(&str, usize)] = &[
     ("SYS_IPC_UNBIND_PORT", SYS_IPC_UNBIND_PORT),
     ("SYS_IPC_TRY_RECV", SYS_IPC_TRY_RECV),
     ("SYS_IPC_CONNECT", SYS_IPC_CONNECT),
+    ("SYS_IPC_TRY_SEND", SYS_IPC_TRY_SEND),
     ("SYS_IPC_RING_CREATE", SYS_IPC_RING_CREATE),
     ("SYS_IPC_RING_MAP", SYS_IPC_RING_MAP),
+    ("SYS_IPC_SEND_TIMEOUT", SYS_IPC_SEND_TIMEOUT),
+    ("SYS_IPC_RECV_TIMEOUT", SYS_IPC_RECV_TIMEOUT),
+    ("SYS_IPC_CALL_TIMEOUT", SYS_IPC_CALL_TIMEOUT),
     ("SYS_CHAN_CREATE", SYS_CHAN_CREATE),
     ("SYS_CHAN_SEND", SYS_CHAN_SEND),
     ("SYS_CHAN_RECV", SYS_CHAN_RECV),
     ("SYS_CHAN_TRY_RECV", SYS_CHAN_TRY_RECV),
     ("SYS_CHAN_CLOSE", SYS_CHAN_CLOSE),
+    ("SYS_CHAN_SEND_TIMEOUT", SYS_CHAN_SEND_TIMEOUT),
+    ("SYS_CHAN_RECV_TIMEOUT", SYS_CHAN_RECV_TIMEOUT),
     ("SYS_SEM_CREATE", SYS_SEM_CREATE),
     ("SYS_SEM_WAIT", SYS_SEM_WAIT),
     ("SYS_SEM_TRYWAIT", SYS_SEM_TRYWAIT),
     ("SYS_SEM_POST", SYS_SEM_POST),
+    ("SYS_SEM_WAIT_TIMEOUT", SYS_SEM_WAIT_TIMEOUT),
     ("SYS_SEM_CLOSE", SYS_SEM_CLOSE),
     ("SYS_PCI_ENUM", SYS_PCI_ENUM),
     ("SYS_PCI_CFG_READ", SYS_PCI_CFG_READ),
@@ -144,6 +145,11 @@ const GOLDEN_SYSCALLS: &[(&str, usize)] = &[
     ("SYS_THREAD_JOIN", SYS_THREAD_JOIN),
     ("SYS_THREAD_EXIT", SYS_THREAD_EXIT),
     ("SYS_UNAME", SYS_UNAME),
+    ("SYS_SCHED_SET", SYS_SCHED_SET),
+    ("SYS_SCHED_GET", SYS_SCHED_GET),
+    ("SYS_SCHED_SETAFFINITY", SYS_SCHED_SETAFFINITY),
+    ("SYS_SCHED_GETAFFINITY", SYS_SCHED_GETAFFINITY),
+    ("SYS_SCHED_INFO", SYS_SCHED_INFO),
     ("SYS_ARCH_PRCTL", SYS_ARCH_PRCTL),
     ("SYS_TGKILL", SYS_TGKILL),
     ("SYS_RT_SIGRETURN", SYS_RT_SIGRETURN),
@@ -195,11 +201,14 @@ const GOLDEN_SYSCALLS: &[(&str, usize)] = &[
     ("SYS_MKDIRAT", SYS_MKDIRAT),
     ("SYS_READLINKAT", SYS_READLINKAT),
     ("SYS_FACCESSAT", SYS_FACCESSAT),
+    ("SYS_UTIMENSAT", SYS_UTIMENSAT),
     ("SYS_CLOCK_GETTIME", SYS_CLOCK_GETTIME),
     ("SYS_NANOSLEEP", SYS_NANOSLEEP),
     ("SYS_CLOCK_NANOSLEEP", SYS_CLOCK_NANOSLEEP),
     ("SYS_DEBUG_LOG", SYS_DEBUG_LOG),
     ("SYS_GETRANDOM", SYS_GETRANDOM),
+    ("SYS_TRACE_CTL", SYS_TRACE_CTL),
+    ("SYS_TRACE_READ", SYS_TRACE_READ),
     ("SYS_SET_ROBUST_LIST", SYS_SET_ROBUST_LIST),
     ("SYS_GET_ROBUST_LIST", SYS_GET_ROBUST_LIST),
     ("SYS_MODULE_LOAD", SYS_MODULE_LOAD),
@@ -315,7 +324,7 @@ fn syscall_table_is_exhaustive() {
     // table, this count check fails and forces a conscious review.
     assert_eq!(
         GOLDEN_SYSCALLS.len(),
-        210,
+        226,
         "golden table out of sync: add new SYS_* consts AND their pinned values"
     );
 }
@@ -338,6 +347,7 @@ fn syscall_range_groups_are_respected() {
         SYS_HANDLE_GRANT,
         SYS_HANDLE_REVOKE,
         SYS_HANDLE_INFO,
+        SYS_HANDLE_WAIT_MANY,
     ] {
         assert!(in_range(n, 0, 99), "handle syscall {} out of 0..99", n);
     }
@@ -390,9 +400,36 @@ fn struct_sizes_are_pinned() {
 
     assert_eq!(size_of::<TimeSpec>(), 16);
 
+    // WaitSource: kind(4)+events(4)+id(8)+revents(8), no padding.
+    assert_eq!(size_of::<WaitSource>(), 24);
+
     // Legacy stat kept for compat: 120 bytes per doc comment.
     assert_eq!(size_of::<Stat>(), 120);
     assert_eq!(size_of::<InlineBlobHeader>(), 4);
+}
+
+#[test]
+fn sched_info_layout_is_pinned() {
+    assert_eq!(size_of::<SchedInfo>(), 96);
+    assert_eq!(align_of::<SchedInfo>(), 8);
+    assert_eq!(core::mem::offset_of!(SchedInfo, policy), 0);
+    assert_eq!(core::mem::offset_of!(SchedInfo, priority), 8);
+    assert_eq!(core::mem::offset_of!(SchedInfo, affinity_mask), 16);
+    assert_eq!(core::mem::offset_of!(SchedInfo, wake_deadline_ns), 72);
+    assert_eq!(core::mem::offset_of!(SchedInfo, blocked_time_ns), 80);
+    assert_eq!(core::mem::offset_of!(SchedInfo, ready_time_ns), 88);
+}
+
+#[test]
+fn trace_record_layout_is_pinned() {
+    assert_eq!(size_of::<TraceRecord>(), 96);
+    assert_eq!(align_of::<TraceRecord>(), 8);
+    assert_eq!(core::mem::offset_of!(TraceRecord, seq), 0);
+    assert_eq!(core::mem::offset_of!(TraceRecord, cpu), 16);
+    assert_eq!(core::mem::offset_of!(TraceRecord, category), 24);
+    assert_eq!(core::mem::offset_of!(TraceRecord, rip), 64);
+    assert_eq!(core::mem::offset_of!(TraceRecord, arg1), 88);
+    assert_eq!(size_of::<TraceStats>(), 16);
 }
 
 #[test]
@@ -451,6 +488,7 @@ fn errno_values_are_unique() {
         errno::ENOMEM,
         errno::EACCES,
         errno::EFAULT,
+        errno::EBUSY,
         errno::EEXIST,
         errno::ENOTDIR,
         errno::EISDIR,
@@ -474,5 +512,5 @@ fn errno_values_are_unique() {
     for &e in ERRNOS {
         assert!(set.insert(e), "duplicated errno value {}", e);
     }
-    assert_eq!(set.len(), 31);
+    assert_eq!(set.len(), 32);
 }

@@ -35,8 +35,8 @@ use super::{
     n3::{MigrationState, N3Transport},
 };
 use crate::{process, silo::SiloId, sync::SpinLock};
-use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use alloc::{collections::BTreeMap, sync::Arc};
+use core::sync::atomic::{AtomicU64, Ordering};
 // ---------------------------------------------------------------------------
 // Transport level enumeration
 // ---------------------------------------------------------------------------

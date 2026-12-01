@@ -299,11 +299,14 @@ fn build_child_task(
         itimers: crate::process::timer::ITimers::new(),
         wake_pending: AtomicBool::new(false),
         wake_deadline_ns: AtomicU64::new(0),
+        created_ns: crate::sync::scheduler_clock_ns(),
+        blocked_ns_total: AtomicU64::new(0),
+        block_started_ns: AtomicU64::new(0),
         trampoline_entry: AtomicU64::new(0),
         trampoline_stack_top: AtomicU64::new(0),
         trampoline_arg0: AtomicU64::new(0),
         ticks: AtomicU64::new(0),
-        sched_policy: SyncUnsafeCell::new(parent.sched_policy()),
+        sched_policy: AtomicU32::new(parent.sched_policy().to_raw()),
         home_cpu: AtomicUsize::new(usize::MAX),
         last_cpu: AtomicUsize::new(usize::MAX),
         affinity_mask: AtomicU64::new(parent.affinity_mask.load(Ordering::Relaxed)),
@@ -341,6 +344,7 @@ fn build_child_task(
                 .rt_degraded
                 .load(core::sync::atomic::Ordering::Relaxed),
         ),
+        rt_overruns: AtomicU64::new(0),
         fair_wait_ticks: AtomicU64::new(0),
     });
 
@@ -424,6 +428,9 @@ pub fn handle_cow_fault(virt_addr: u64, address_space: &AddressSpace) -> Result<
         x86_crate_shim::structures::paging::{Mapper, Page, Translate},
     };
 
+    // Keep the complete COW resolution stable against user copies and PTE mutations.
+    let _user_copy_lock = crate::memory::userslice::user_copy_lock().lock();
+
     let mapping = address_space
         .effective_mapping_containing(virt_addr)
         .ok_or("Page not mapped")?;
@@ -482,7 +489,7 @@ pub fn handle_cow_fault(virt_addr: u64, address_space: &AddressSpace) -> Result<
             VmaPageSize::Small => new_flags,
             VmaPageSize::Huge => new_flags | PageTableFlags::HUGE_PAGE,
         };
-        let _ = address_space.update_effective_mapping_flags(page_start, tracked_flags);
+        let _ = address_space.update_effective_mapping_flags_unlocked(page_start, tracked_flags);
         // Only the current CPU can hold this CR3 in the current design.
         local_invlpg(virt_addr);
         return Ok(());
@@ -597,7 +604,7 @@ pub fn handle_cow_fault(virt_addr: u64, address_space: &AddressSpace) -> Result<
     crate::memory::cow::handle_init_ref(new_handle);
 
     if address_space
-        .register_effective_mapping(EffectiveMapping {
+        .register_effective_mapping_unlocked(EffectiveMapping {
             start: page_start,
             cap_id: mapping.cap_id,
             handle: new_handle,

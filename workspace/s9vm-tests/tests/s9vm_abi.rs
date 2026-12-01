@@ -421,7 +421,7 @@ fn guest_boot_handoff_syscall_numbers_are_stable() {
 #[test]
 fn guest_module_and_cmdline_limits_are_coherent() {
     assert_eq!(abi::VMM_MAX_MODULES, 4);
-    assert_eq!(abi::VMM_MODULE_MAX_BYTES, 64 * 1024 * 1024);
+    assert_eq!(abi::VMM_MODULE_MAX_BYTES, 16 * 1024 * 1024);
     assert_eq!(abi::VMM_CMDLINE_MAX, 256);
     // The boot-parameter block has room for exactly these limits.
     assert_eq!(abi::VMM_MAX_MODULES, 4);

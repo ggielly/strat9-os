@@ -163,6 +163,14 @@
                 <div id="content" class="content">
                     <main>
                         <h1 id="ipc-mechanisms"><a class="header" href="#ipc-mechanisms">IPC Mechanisms</a></h1>
+<blockquote>
+<p><strong>Superseded by design.</strong> This page describes the IPC code as it exists
+today (ABI 0.x). Its replacement — endpoints, single-use reply handles,
+notifications, memory objects and a scheduler-level N3 fast path — is
+specified in <a href="./ipc-abi-v2.html">IPC ABI v2 Specification</a> (draft, not yet
+implemented). Section 15 of that page lists the defects of the mechanisms
+below that motivate the change.</p>
+</blockquote>
 <p>Strat9 OS provides a <strong>3-level hybrid IPC transport model</strong>. A central <code>TransportManager</code> picks a transport per silo pair from a static tier matrix, overridable by a caller-supplied minimum level.</p>
 <blockquote>
 <p><strong>Naming.</strong> The code does not use <code>N1</code>/<code>N2</code>/<code>N3</code> as identifiers — those labels appear in module names and comments only. The real enum is <code>TransportLevel { TypeSafe = 1, LockFree = 2, Mmu = 3 }</code> (<code>kernel/src/ipc/transport.rs:23-32</code>). This page keeps the N1/N2/N3 labels for continuity with the design docs, but every claim below is checked against the implementation.</p>

@@ -37,7 +37,7 @@
 use alloc::{collections::VecDeque, vec::Vec};
 
 use super::virtio::{
-    apply_status, DeviceFeatures, QueueMemory, QueueNotify, QueueState, SplitQueue,
+    apply_status, DeviceFeatures, QueueBudget, QueueMemory, QueueNotify, QueueState, SplitQueue,
 };
 
 // ---------------------------------------------------------------------------
@@ -226,12 +226,13 @@ impl VirtioConsole {
     /// Queues input bytes for the receive queue.
     pub fn push_input(&mut self, bytes: &[u8]) {
         for byte in bytes {
-            if self.input.len() >= INPUT_CAPACITY {
+            if self.input.len() >= INPUT_CAPACITY || self.input.try_reserve(1).is_err() {
                 break;
             }
             self.input.push_back(*byte);
         }
-        self.interrupt_status |= interrupt::CONFIG;
+        // Input arrival is not a configuration change. USED_RING is raised
+        // only after a receive buffer is actually completed.
     }
 
     /// Number of input bytes waiting for the driver.
@@ -412,40 +413,74 @@ impl VirtioConsole {
             return 0;
         };
         let mut total = 0usize;
+        let mut budget = QueueBudget::new();
         while !self.input.is_empty() && total < BUDGET {
             let Ok(Some(head)) = queue.pop_available(memory) else {
                 break;
             };
-            let Ok(chain) = queue.chain(memory, head) else {
+            let Ok(chain) = queue.chain_budgeted(memory, head, &mut budget) else {
                 break;
             };
-            let mut written = 0u32;
+            let mut capacity = 0usize;
+            let mut valid = true;
             for descriptor in &chain {
-                if !descriptor.writable() || descriptor.len == 0 || self.input.is_empty() {
+                if !descriptor.writable() {
                     continue;
                 }
-                let capacity = descriptor.len as usize;
-                let count = core::cmp::min(capacity, self.input.len());
-                let mut buffer = Vec::with_capacity(count);
-                for _ in 0..count {
-                    match self.input.pop_front() {
-                        Some(byte) => buffer.push(byte),
-                        None => break,
-                    }
-                }
-                if !memory.write_gpa(descriptor.addr, &buffer) {
-                    // The buffer is not accessible: put the bytes back.
-                    for byte in buffer.into_iter().rev() {
-                        self.input.push_front(byte);
-                    }
+                if !memory.gpa_range_valid(descriptor.addr, u64::from(descriptor.len)) {
+                    valid = false;
                     break;
                 }
-                written += count as u32;
-                total += count;
+                let Some(sum) = capacity.checked_add(descriptor.len as usize) else {
+                    valid = false;
+                    break;
+                };
+                capacity = sum;
             }
-            if queue.push_used(memory, head, written).is_err() {
+            if !valid {
                 break;
             }
+            if capacity == 0 {
+                if queue.push_used(memory, head, 0).is_err() {
+                    break;
+                }
+                if !queue.no_interrupt_requested(memory).unwrap_or(false) {
+                    self.interrupt_status |= interrupt::USED_RING;
+                }
+                continue;
+            }
+            let count = core::cmp::min(capacity, self.input.len()).min(BUDGET - total);
+            let mut buffer = Vec::new();
+            if buffer.try_reserve(count).is_err() {
+                break;
+            }
+            buffer.extend(self.input.iter().take(count).copied());
+            let mut written = 0u32;
+            let mut copied = 0usize;
+            for descriptor in &chain {
+                if copied == count {
+                    break;
+                }
+                if !descriptor.writable() {
+                    continue;
+                }
+                let chunk = core::cmp::min(descriptor.len as usize, count - copied);
+                if !memory.write_gpa(descriptor.addr, &buffer[copied..copied + chunk]) {
+                    valid = false;
+                    break;
+                }
+                copied += chunk;
+                let Some(value) = written.checked_add(chunk as u32) else {
+                    valid = false;
+                    break;
+                };
+                written = value;
+            }
+            if !valid || copied != count || queue.push_used(memory, head, written).is_err() {
+                break;
+            }
+            self.input.drain(..count);
+            total += count;
             if !queue.no_interrupt_requested(memory).unwrap_or(false) {
                 self.interrupt_status |= interrupt::USED_RING;
             }
@@ -465,34 +500,58 @@ impl VirtioConsole {
             return 0;
         };
         let mut total = 0usize;
+        let mut budget = QueueBudget::new();
         while total < BUDGET && self.output.len() < OUTPUT_CAPACITY {
             let Ok(Some(head)) = queue.pop_available(memory) else {
                 break;
             };
-            let Ok(chain) = queue.chain(memory, head) else {
+            let Ok(chain) = queue.chain_budgeted(memory, head, &mut budget) else {
                 break;
             };
-            let mut written = 0u32;
+            let mut length = 0usize;
+            let mut valid = true;
             for descriptor in &chain {
-                if descriptor.writable() || descriptor.len == 0 {
-                    continue;
-                }
-                let capacity = descriptor.len as usize;
-                let count = core::cmp::min(capacity, BUDGET - total);
-                let mut buffer = alloc::vec![0u8; count];
-                if !memory.read_gpa(descriptor.addr, &mut buffer) {
+                if descriptor.writable()
+                    || !memory.gpa_range_valid(descriptor.addr, u64::from(descriptor.len))
+                {
+                    valid = false;
                     break;
                 }
-                self.output.extend_from_slice(&buffer);
-                written += count as u32;
-                total += count;
-                if self.output.len() >= OUTPUT_CAPACITY {
+                let Some(sum) = length.checked_add(descriptor.len as usize) else {
+                    valid = false;
                     break;
-                }
+                };
+                length = sum;
             }
-            if queue.push_used(memory, head, written).is_err() {
+            if !valid
+                || length > BUDGET - total
+                || length > OUTPUT_CAPACITY - self.output.len()
+                || self.output.try_reserve(length).is_err()
+            {
                 break;
             }
+            let mut buffer = Vec::new();
+            if buffer.try_reserve(length).is_err() {
+                break;
+            }
+            buffer.resize(length, 0);
+            let mut copied = 0usize;
+            for descriptor in &chain {
+                if copied == length {
+                    break;
+                }
+                let count = core::cmp::min(descriptor.len as usize, length - copied);
+                if !memory.read_gpa(descriptor.addr, &mut buffer[copied..copied + count]) {
+                    valid = false;
+                    break;
+                }
+                copied += count;
+            }
+            if !valid || copied != length || queue.push_used(memory, head, length as u32).is_err() {
+                break;
+            }
+            self.output.extend_from_slice(&buffer);
+            total += length;
             if !queue.no_interrupt_requested(memory).unwrap_or(false) {
                 self.interrupt_status |= interrupt::USED_RING;
             }

@@ -29,10 +29,10 @@ use crate::{
         pci_client::{self as pci, Bar, ProbeCriteria},
     },
     memory::{allocate_zeroed_frame, phys_to_virt},
+    sync::SpinLock,
 };
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
-use spin::Mutex;
 
 use crate::hardware::nic::NetError;
 
@@ -137,7 +137,7 @@ impl Ports {
 }
 
 pub struct Rtl8139Device {
-    ports: Mutex<Ports>,
+    ports: SpinLock<Ports>,
     rx_buffer: *mut u8,
     rx_phys: u64,
     rx_offset: AtomicUsize,
@@ -178,7 +178,7 @@ impl Rtl8139Device {
         }
 
         let mut device = Self {
-            ports: Mutex::new(ports),
+            ports: SpinLock::new(ports),
             rx_buffer,
             rx_phys,
             rx_offset: AtomicUsize::new(0),
@@ -344,7 +344,7 @@ impl NetworkDevice for Rtl8139Device {
     }
 }
 
-static RTL8139_DEVICES: Mutex<Vec<Arc<Rtl8139Device>>> = Mutex::new(Vec::new());
+static RTL8139_DEVICES: SpinLock<Vec<Arc<Rtl8139Device>>> = SpinLock::new(Vec::new());
 
 /// Performs the init operation.
 pub fn init() {

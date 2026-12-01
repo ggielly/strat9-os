@@ -86,6 +86,11 @@ pub const STARTUP_DELAY_TICKS: u64 = MODELLED_STARTUP_DELAY_TICKS;
 pub const BSP_LAPIC_ID: u8 = 0;
 /// Maximum number of modeled vCPUs.
 pub const MAX_VCPUS: usize = 64;
+
+/// True when `id` fits the architectural 8-bit local APIC identifier.
+pub const fn valid_apic_id(id: u32) -> bool {
+    id <= u8::MAX as u32
+}
 /// Maximum number of IPI effects returned by one call.
 pub const MAX_EFFECTS: usize = MAX_VCPUS;
 /// Maximum number of delayed events returned by one `advance` call.
@@ -501,10 +506,10 @@ struct VCpu {
     lapic_id: u8,
     /// Bring-up state.
     state: VCpuState,
-    /// TSC value of the pending INIT de-assert (0 when none).
-    deassert_due: u64,
-    /// TSC value of the pending startup completion (0 when none).
-    startup_due: u64,
+    /// TSC value of the pending INIT de-assert, or `None` when none.
+    deassert_due: Option<u64>,
+    /// TSC value of the pending startup completion, or `None` when none.
+    startup_due: Option<u64>,
     /// TSC value of the pending STARTUP retry check (0 when none).
     retry_due: u64,
     /// Vector of the last accepted STARTUP IPI.
@@ -519,8 +524,8 @@ impl VCpu {
         Self {
             lapic_id: 0,
             state: VCpuState::Offline,
-            deassert_due: 0,
-            startup_due: 0,
+            deassert_due: None,
+            startup_due: None,
             retry_due: 0,
             sipi_vector: 0,
             attempts: 0,
@@ -530,8 +535,8 @@ impl VCpu {
     /// Resets the transient scheduling state on INIT.
     fn arm_init(&mut self, deassert_at: u64) {
         self.state = VCpuState::WaitForSipi;
-        self.deassert_due = deassert_at;
-        self.startup_due = 0;
+        self.deassert_due = Some(deassert_at);
+        self.startup_due = None;
         self.retry_due = 0;
         self.sipi_vector = 0;
         self.attempts = 0;
@@ -541,7 +546,7 @@ impl VCpu {
     fn arm_startup(&mut self, vector: u8, startup_at: u64, retry_at: u64) {
         self.state = VCpuState::Starting;
         self.sipi_vector = vector;
-        self.startup_due = startup_at;
+        self.startup_due = Some(startup_at);
         self.retry_due = retry_at;
         self.attempts = 0;
     }
@@ -826,25 +831,25 @@ impl SmpController {
         for index in 0..self.count {
             let vcpu = &mut self.vcpus[index];
 
-            if vcpu.deassert_due != 0 && now >= vcpu.deassert_due {
+            if let Some(due) = vcpu.deassert_due.filter(|due| now >= *due) {
                 events.push(SmpEvent {
                     target: vcpu.lapic_id,
                     kind: SmpEventKind::InitDeassert,
-                    at: vcpu.deassert_due,
+                    at: due,
                 });
-                vcpu.deassert_due = 0;
+                vcpu.deassert_due = None;
             }
 
-            if vcpu.startup_due != 0 && now >= vcpu.startup_due {
+            if let Some(due) = vcpu.startup_due.filter(|due| now >= *due) {
                 if vcpu.state == VCpuState::Starting {
                     vcpu.state = VCpuState::Running;
                     events.push(SmpEvent {
                         target: vcpu.lapic_id,
                         kind: SmpEventKind::StartupComplete,
-                        at: vcpu.startup_due,
+                        at: due,
                     });
                 }
-                vcpu.startup_due = 0;
+                vcpu.startup_due = None;
                 vcpu.retry_due = 0;
             }
 
@@ -874,7 +879,7 @@ impl SmpController {
                         });
                         vcpu.state = VCpuState::Offline;
                         vcpu.retry_due = 0;
-                        vcpu.startup_due = 0;
+                        vcpu.startup_due = None;
                     }
                 } else {
                     // The startup completed (or the state changed): the
