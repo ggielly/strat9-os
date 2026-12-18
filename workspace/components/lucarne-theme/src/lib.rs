@@ -41,7 +41,7 @@ pub mod win95;
 pub mod win95_assets;
 
 /// One window entry shown in a theme's bottom panel.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct PanelEntry<'a> {
     pub title: &'a str,
     pub active: bool,
@@ -420,8 +420,9 @@ impl Theme for Win95 {
         rect: serenity::Rect,
         _wallpaper: Option<(serenity::Image, serenity::WallpaperMode)>,
     ) {
-        // The two-teal checker is part of the Win95 look, not a user wallpaper;
-        // the argument is deliberately ignored (like CDE's CobbleRound).
+        // The gradient backdrop is part of the Win95 look, not a user
+        // wallpaper; the argument is deliberately ignored (like CDE's
+        // CobbleRound).
         win95::paint_desktop(t, rect);
     }
 

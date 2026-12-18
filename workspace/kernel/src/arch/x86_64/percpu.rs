@@ -30,6 +30,11 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 /// Maximum number of CPUs supported for now.
 pub const MAX_CPUS: usize = 32;
 
+// Several per-CPU bitmasks (online mask, affinity masks, TLB target sets) are
+// `u64` and shifted by CPU index: exceeding 64 CPUs would silently corrupt
+// them (shift overflow) instead of failing loudly.
+const _: () = assert!(MAX_CPUS <= 64);
+
 /// Offsets used by the SYSCALL entry (must match `PerCpuArch` layout).
 /// Note: cpu_index is at offset 0 (8 bytes).
 pub const USER_RSP_OFFSET: usize = 8;
@@ -74,7 +79,7 @@ const _: () = assert!(core::mem::offset_of!(PerCpuArch, kernel_rsp) == KERNEL_RS
 const _: () = assert!(core::mem::offset_of!(PerCpuArch, preempt_count) == PREEMPT_COUNT_OFFSET);
 
 /// Per-CPU state.
-#[repr(C)]
+#[repr(C, align(64))]
 pub struct PerCpu {
     pub arch: PerCpuArch,
     present: AtomicBool,
@@ -384,9 +389,10 @@ pub fn preempt_enable() {
     }
     if prev == 0 {
         // Mismatched preempt_enable : undo the wrap (u32::MAX -> 0) and log.
+        // Locked like the xadd above so a timer IRQ cannot interleave with it.
         unsafe {
             core::arch::asm!(
-                "inc dword ptr gs:[{off}]",
+                "lock inc dword ptr gs:[{off}]",
                 off = const PREEMPT_COUNT_OFFSET,
                 options(nostack),
             );
@@ -417,11 +423,11 @@ pub fn preempt_enable() {
 /// (preempt_count == 0).
 #[inline]
 pub fn is_preemptible() -> bool {
-    let idx = current_cpu_index();
-    if PERCPU[idx].arch.cpu_index.load(Ordering::Relaxed) as usize != idx {
-        return true; // Early boot: no scheduler active, preemption is allowed.
-    }
-    PERCPU[idx].arch.preempt_count.load(Ordering::Relaxed) == 0
+    PERCPU[current_cpu_index()]
+        .arch
+        .preempt_count
+        .load(Ordering::Relaxed)
+        == 0
 }
 
 /// Get the APIC ID for a given CPU index, or `None` if not present.
@@ -467,7 +473,11 @@ pub fn current_cpu_index() -> usize {
                 idx = out(reg) idx,
                 options(nostack, preserves_flags, readonly),
             );
-            return (idx as usize).min(MAX_CPUS - 1);
+            let idx = idx as usize;
+            // A bogus GS value must never steer a per-CPU access: report it in
+            // debug builds and fall back to the boot CPU slot in release.
+            debug_assert!(idx < MAX_CPUS, "GS cpu_index {} out of range", idx);
+            return if idx < MAX_CPUS { idx } else { 0 };
         }
 
         // Slow path: early boot : GS not yet set on any CPU.
@@ -494,7 +504,13 @@ pub fn current_cpu_index() -> usize {
             idx = out(reg) idx,
             options(nostack, preserves_flags, readonly),
         );
-        (idx as usize).min(MAX_CPUS - 1)
+        let idx = idx as usize;
+        debug_assert!(idx < MAX_CPUS, "GS cpu_index {} out of range", idx);
+        if idx < MAX_CPUS {
+            idx
+        } else {
+            0
+        }
     }
 }
 

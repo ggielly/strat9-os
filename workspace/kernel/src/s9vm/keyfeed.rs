@@ -172,6 +172,12 @@ impl KeyboardFeed {
     pub fn fill_bios(&mut self, bios: &mut bios::BiosState, limit: usize) -> usize {
         let mut sent = 0;
         while sent < limit && self.next < self.keys.len() {
+            // The firmware keyboard ring is bounded and silently drops keys
+            // when it is full: stop instead of consuming a key the guest would
+            // never see (the 8042 path checks capacity the same way).
+            if bios.keyboard.len() >= bios::KEY_BUFFER_CAPACITY {
+                break;
+            }
             let key = self.keys[self.next];
             bios.push_scan_key(key.scan, key.ascii);
             self.next += 1;

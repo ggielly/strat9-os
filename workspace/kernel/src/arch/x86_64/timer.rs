@@ -29,6 +29,22 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use x86_64::instructions::port::Port;
 
+/// Monotonic nanosecond clock shared by all CPUs.
+///
+/// Uses the TSC when the CPU advertises an invariant TSC; otherwise falls back
+/// to the BSP tick counter (coarse, and only as good as the BSP's timer).
+/// Scheduling decisions, wake deadlines and syscall timeouts must use this
+/// clock rather than the per-BSP `TICK_COUNT`.
+#[inline]
+pub fn monotonic_ns() -> u64 {
+    if super::boot_timestamp::tsc_is_invariant() {
+        super::boot_timestamp::elapsed_ns()
+    } else {
+        crate::process::scheduler::ticks()
+            .saturating_mul(NS_PER_TICK)
+    }
+}
+
 /// Kernel timer frequency in Hz.
 ///
 /// All tick-to-time conversions must use this constant.

@@ -24,6 +24,18 @@
 
 #![allow(dead_code)]
 
+extern crate alloc;
+
+// `bzimage` now shares the fixed boot addresses with `zeropage`/`linuxboot`,
+// and `linuxboot` pulls the page-table modules it builds on.
+#[path = "../../kernel/src/s9vm/mmu.rs"]
+mod mmu;
+#[path = "../../kernel/src/s9vm/guestpt.rs"]
+mod guestpt;
+#[path = "../../kernel/src/s9vm/zeropage.rs"]
+mod zeropage;
+#[path = "../../kernel/src/s9vm/linuxboot.rs"]
+mod linuxboot;
 #[path = "../../kernel/src/s9vm/bzimage.rs"]
 mod bzimage;
 
@@ -490,6 +502,30 @@ fn plan_rejects_unaligned_load_address() {
     assert_eq!(
         image.load_plan(0x0010_1000).unwrap_err(),
         BzError::BadAlignment
+    );
+}
+
+#[test]
+fn plan_rejects_kernel_copy_over_the_setup_block() {
+    // code32_start == the setup base is legal for the header but the kernel
+    // copy would land on the setup/zero page.
+    let bytes = image_with(|spec| spec.code32_start = SETUP_GPA as u32);
+    let image = parse(&bytes).expect("valid image");
+    assert_eq!(
+        image.load_plan(SETUP_GPA).unwrap_err(),
+        BzError::OverlappingRegions
+    );
+}
+
+#[test]
+fn plan_rejects_setup_block_over_the_command_line() {
+    // 200 setup sectors put the setup end past CMDLINE_GPA (0x2_0000).
+    let bytes = image_with(|spec| spec.setup_sects = 200);
+    let image = parse(&bytes).expect("valid image");
+    assert!(image.setup_bytes() + SETUP_GPA > CMDLINE_GPA);
+    assert_eq!(
+        image.default_load_plan().unwrap_err(),
+        BzError::OverlappingRegions
     );
 }
 

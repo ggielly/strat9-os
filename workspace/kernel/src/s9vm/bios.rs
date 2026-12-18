@@ -112,10 +112,11 @@
 //! - `INT 11h` returns `AX=0x0021`. In that word bit 0 announces the floppy
 //!   drive and bits 7:6 are `00b`, **not** `01b`: the two fields would make
 //!   `0x0061`, so the authoritative literal `0x0021` is used.
-//! - `INT 13h AH=08` returns `DL=2` for drive `00h` and `DL=3` for drive
-//!   `80h`. Only those two drive numbers are accepted (a stricter reading of
-//!   the classic "below `0x80` means floppy" shorthand); anything else fails
-//!   with status `0Ch`.
+//! - `INT 13h AH=08` returns `DL=1` for both drive `00h` and drive `80h`:
+//!   the model exposes one drive per class (a larger count makes DOS probe
+//!   absent drives `0x81`, `0x82`, ...). Only those two drive numbers are
+//!   accepted (a stricter reading of the classic "below `0x80` means floppy"
+//!   shorthand); anything else fails with status `0Ch`.
 //! - Text services write the default attribute `07h` where the caller does not
 //!   supply one (`AH=0Eh`, scrolling blank lines use `BH`).
 //! - Guest buffer writes are attempted byte by byte through [`BiosMemory`].

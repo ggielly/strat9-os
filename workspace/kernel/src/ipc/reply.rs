@@ -131,6 +131,41 @@ pub fn wait_for_reply_until(
     wait_for_reply_deadline(task_id, waiting_on, deadline_ns)
 }
 
+/// Registers the reply slot of a synchronous call **before** the request is
+/// sent.
+///
+/// A server may receive and answer the request immediately after the send, on
+/// another CPU. Without a slot already in place the reply is rejected with
+/// [`DeliverError::NoPendingCall`] and the caller then blocks forever (or
+/// until its deadline). Returns [`DeliverError::NoPendingCall`] when the task
+/// already owns a slot.
+pub fn register_sync_call(task_id: TaskId, waiting_on: TaskId) -> Result<(), DeliverError> {
+    let mut registry = REPLIES.lock();
+    if registry.slots.contains_key(&task_id) {
+        return Err(DeliverError::NoPendingCall);
+    }
+    registry.slots.insert(
+        task_id,
+        ReplySlot {
+            target: ReplyTarget::Sync {
+                msg: None,
+                waitq: Arc::new(WaitQueue::new()),
+            },
+            waiting_on: Some(waiting_on),
+        },
+    );
+    Ok(())
+}
+
+/// Removes the slot registered for a call that could not be sent.
+///
+/// Safe to call unconditionally between a successful registration and a
+/// failed send: no message was delivered, so no reply can have arrived, and no
+/// other thread of the task can own a slot meanwhile.
+pub fn cancel_reply(task_id: TaskId) {
+    let _ = REPLIES.lock().slots.remove(&task_id);
+}
+
 fn wait_for_reply_deadline(
     task_id: TaskId,
     waiting_on: TaskId,
@@ -145,14 +180,15 @@ fn wait_for_reply_deadline(
             },
             waiting_on: Some(waiting_on),
         });
-        slot.waiting_on = Some(waiting_on); // Should never happen : a task cannot be both sync-waiting
-                                            // and have an async ring pending on the same slot.
-        match &slot.target {
-            ReplyTarget::Sync { waitq, .. } => waitq.clone(),
-            ReplyTarget::AsyncRing { .. } => {
-                return Some(epipe_reply());
-            }
-        }
+        let waitq = match &slot.target {
+            ReplyTarget::Sync { waitq, .. } => Arc::clone(waitq),
+            // An async-ring call owns this slot (`register_ring_call`): a
+            // synchronous wait must neither overwrite its `waiting_on` nor
+            // remove it below.
+            ReplyTarget::AsyncRing { .. } => return Some(epipe_reply()),
+        };
+        slot.waiting_on = Some(waiting_on);
+        waitq
     };
 
     let msg = waitq.wait_until_deadline(deadline_ns, || {
@@ -171,7 +207,17 @@ fn wait_for_reply_deadline(
     });
 
     let mut registry = REPLIES.lock();
-    registry.slots.remove(&task_id);
+    // Only the synchronous slot created for this wait may be removed: an
+    // async-ring call registered in the meantime owns its slot.
+    if matches!(
+        registry.slots.get(&task_id),
+        Some(ReplySlot {
+            target: ReplyTarget::Sync { .. },
+            ..
+        })
+    ) {
+        registry.slots.remove(&task_id);
+    }
     msg
 }
 
@@ -188,8 +234,13 @@ pub fn register_ring_call(
     ring_id: u64,
     user_data: u64,
     reply_buf: u64,
-) {
+) -> Result<(), DeliverError> {
     let mut registry = REPLIES.lock();
+    if registry.slots.contains_key(&caller) {
+        // Never replace a slot: a pending synchronous call would lose its
+        // reply, and two ring calls would leave one of them never completed.
+        return Err(DeliverError::NoPendingCall);
+    }
     registry.slots.insert(
         caller,
         ReplySlot {
@@ -201,6 +252,7 @@ pub fn register_ring_call(
             waiting_on: Some(waiting_on),
         },
     );
+    Ok(())
 }
 
 pub fn cancel_replies_waiting_on(dead_task: TaskId) {
@@ -236,6 +288,25 @@ pub fn cancel_replies_waiting_on(dead_task: TaskId) {
             } => {
                 push_completion_for_ring_by_id(ring_id, user_data, -32, 0);
             }
+        }
+    }
+}
+
+/// Removes the reply slot owned by a task that is exiting.
+///
+/// A slot is keyed by the waiting task. Task identifiers are never reused, so
+/// a slot left behind by a dead waiter would leak forever, and a stale entry
+/// could later be matched by a forged reply carrying that identifier.
+pub fn cancel_replies_of(dead_task: TaskId) {
+    let slot = REPLIES.lock().slots.remove(&dead_task);
+    if let Some(slot) = slot {
+        match slot.target {
+            ReplyTarget::Sync { waitq, .. } => {
+                waitq.wake_all();
+            }
+            ReplyTarget::AsyncRing {
+                ring_id, user_data, ..
+            } => push_completion_for_ring_by_id(ring_id, user_data, -32, 0),
         }
     }
 }
@@ -301,6 +372,11 @@ pub fn deliver_reply(
             msg: slot_msg,
             waitq,
         } => {
+            // A second reply from the same server must not overwrite the
+            // first one (and its waiter would not be woken twice).
+            if slot_msg.is_some() {
+                return Err(DeliverError::NoPendingCall);
+            }
             slot_msg.replace(msg);
             let wq = waitq.clone();
             drop(registry);

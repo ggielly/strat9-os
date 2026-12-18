@@ -495,7 +495,9 @@ impl Hpet {
         }
         let period = PERIOD_FS as u128;
         let total = self.frac_fs as u128 + femtoseconds as u128;
-        let ticks = (total / period) as u64;
+        // Saturate: the rest of the timer model documents saturation, and a
+        // silent `as u64` truncation would wrap a very long interval.
+        let ticks = u64::try_from(total / period).unwrap_or(u64::MAX);
         self.frac_fs = (total % period) as u64;
         self.advance_ticks(ticks)
     }

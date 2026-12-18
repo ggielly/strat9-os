@@ -97,8 +97,12 @@ fn prepare_send(
     user.copy_to(&mut buf);
     let mut msg = crate::ipc::message::ipc_message_from_raw(&buf);
 
-    // P1 fix: inject capability badge instead of raw task ID.
-    msg.sender = cap.badge;
+    // The sender identity is the TaskId, not the capability badge: the reply
+    // routing (`SYS_IPC_REPLY`) and the capability transfer on receive both
+    // resolve `msg.sender` as a TaskId, and a badge is not an identity
+    // (values can collide between tasks and a delegated capability can carry
+    // a custom badge).
+    msg.sender = task.id.as_u64();
 
     let port_id = PortId::from_u64(cap.resource as u64);
     let port_obj = port::get_port(port_id).ok_or(SyscallError::BadHandle)?;
@@ -219,6 +223,12 @@ pub fn sys_ipc_recv_timeout(
         let dup = sender_caps
             .duplicate(CapId::from_raw(msg.flags as u64))
             .ok_or(SyscallError::PermissionDenied)?;
+        // Only a capability the sender is allowed to hand over may cross the
+        // boundary: `flags` is otherwise ordinary user data, so without this
+        // check a sender could move any of its handles by accident.
+        if !dup.permissions.grant {
+            return Err(SyscallError::PermissionDenied);
+        }
 
         let receiver = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
         let receiver_caps = unsafe { &*receiver.process.capabilities.get() };
@@ -275,6 +285,12 @@ pub fn sys_ipc_try_recv(port_handle: u64, msg_ptr: u64) -> Result<u64, SyscallEr
         let dup = sender_caps
             .duplicate(CapId::from_raw(msg.flags as u64))
             .ok_or(SyscallError::PermissionDenied)?;
+        // Only a capability the sender is allowed to hand over may cross the
+        // boundary: `flags` is otherwise ordinary user data, so without this
+        // check a sender could move any of its handles by accident.
+        if !dup.permissions.grant {
+            return Err(SyscallError::PermissionDenied);
+        }
 
         let receiver = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
         let receiver_caps = unsafe { &*receiver.process.capabilities.get() };
@@ -380,7 +396,9 @@ fn ipc_call_impl(
     let mut buf = [0u8; MSG_SIZE];
     user.copy_to(&mut buf);
     let mut msg = crate::ipc::message::ipc_message_from_raw(&buf);
-    msg.sender = cap.badge;
+    // See `prepare_send`: the sender identity used by the reply path is the
+    // TaskId.
+    msg.sender = task.id.as_u64();
     if msg.flags != 0 {
         let transfer_required = CapPermissions {
             read: false,
@@ -412,9 +430,14 @@ fn ipc_call_impl(
             port_owner.as_u64(),
         );
     }
-    port_obj
-        .send_deadline(msg, deadline)
-        .map_err(SyscallError::from)?;
+    // Register the reply slot *before* the request can be observed by the
+    // server: a server that answers immediately (another CPU) must find a
+    // slot, otherwise its reply is rejected and the caller blocks forever.
+    reply::register_sync_call(task.id, port_owner).map_err(|_| SyscallError::Busy)?;
+    if let Err(error) = port_obj.send_deadline(msg, deadline) {
+        reply::cancel_reply(task.id);
+        return Err(SyscallError::from(error));
+    }
 
     let reply_msg = match reply::wait_for_reply_until(task.id, port_owner, deadline) {
         Some(msg) => msg,
@@ -456,6 +479,12 @@ pub fn sys_ipc_reply(msg_ptr: u64) -> Result<u64, SyscallError> {
         let dup = sender_caps
             .duplicate(CapId::from_raw(msg.flags as u64))
             .ok_or(SyscallError::PermissionDenied)?;
+        // Only a capability the sender is allowed to hand over may cross the
+        // boundary: `flags` is otherwise ordinary user data, so without this
+        // check a sender could move any of its handles by accident.
+        if !dup.permissions.grant {
+            return Err(SyscallError::PermissionDenied);
+        }
 
         let receiver = crate::process::get_task_by_id(target).ok_or(SyscallError::BadHandle)?;
         let receiver_caps = unsafe { &*receiver.process.capabilities.get() };

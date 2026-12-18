@@ -94,10 +94,14 @@ impl log::Log for SerialLogger {
             }
             impl Write for LineWriter<'_> {
                 fn write_str(&mut self, s: &str) -> core::fmt::Result {
-                    let bytes = s.as_bytes();
                     let remaining = self.buf.len().saturating_sub(*self.pos);
-                    let n = bytes.len().min(remaining);
-                    self.buf[*self.pos..*self.pos + n].copy_from_slice(&bytes[..n]);
+                    // Never split a UTF-8 character: the frame would then be
+                    // rejected as invalid and the whole line dropped.
+                    let mut n = s.len().min(remaining);
+                    while n > 0 && !s.is_char_boundary(n) {
+                        n -= 1;
+                    }
+                    self.buf[*self.pos..*self.pos + n].copy_from_slice(&s.as_bytes()[..n]);
                     *self.pos += n;
                     Ok(())
                 }

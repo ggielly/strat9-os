@@ -823,8 +823,13 @@ impl SmpController {
 
     /// Returns the due delayed operations and updates the vCPU states.
     ///
-    /// Processes, per vCPU: INIT de-assert, startup completion, then STARTUP
-    /// retry/failure. `now` is the current TSC value.
+    /// Processes, per vCPU: INIT de-assert, STARTUP retry/failure, then startup
+    /// completion. The retry is evaluated first, but only while the startup
+    /// fetch delay has not elapsed: when both are due in the same call the vCPU
+    /// did start, and a retry would be spurious. A caller that wants the retry
+    /// policy to be observable must therefore configure a fetch delay longer
+    /// than the retry delay ([`Self::set_startup_delay_ticks`]). `now` is the
+    /// current TSC value.
     pub fn advance(&mut self, now: u64) -> Events {
         let mut events = Events::new();
         let retry_delay = self.ticks_for_us(SIPI_RETRY_DELAY_US);
@@ -840,20 +845,8 @@ impl SmpController {
                 vcpu.deassert_due = None;
             }
 
-            if let Some(due) = vcpu.startup_due.filter(|due| now >= *due) {
-                if vcpu.state == VCpuState::Starting {
-                    vcpu.state = VCpuState::Running;
-                    events.push(SmpEvent {
-                        target: vcpu.lapic_id,
-                        kind: SmpEventKind::StartupComplete,
-                        at: due,
-                    });
-                }
-                vcpu.startup_due = None;
-                vcpu.retry_due = 0;
-            }
-
-            if vcpu.retry_due != 0 && now >= vcpu.retry_due {
+            let startup_pending = vcpu.startup_due.map_or(true, |due| now < due);
+            if startup_pending && vcpu.retry_due != 0 && now >= vcpu.retry_due {
                 if vcpu.state == VCpuState::Starting {
                     if vcpu.attempts < SIPI_MAX_RETRIES {
                         vcpu.attempts = vcpu.attempts.saturating_add(1);
@@ -886,6 +879,19 @@ impl SmpController {
                     // retry check is no longer relevant.
                     vcpu.retry_due = 0;
                 }
+            }
+
+            if let Some(due) = vcpu.startup_due.filter(|due| now >= *due) {
+                if vcpu.state == VCpuState::Starting {
+                    vcpu.state = VCpuState::Running;
+                    events.push(SmpEvent {
+                        target: vcpu.lapic_id,
+                        kind: SmpEventKind::StartupComplete,
+                        at: due,
+                    });
+                }
+                vcpu.startup_due = None;
+                vcpu.retry_due = 0;
             }
         }
         events

@@ -779,7 +779,13 @@ fn send_resched_ipi_to_cpu(cpu_index: usize) {
                         target_apic
                     );
                 }
-                apic::send_resched_ipi(target_apic);
+                // If the LAPIC refused the command (ICR still busy in xAPIC
+                // mode), drop the pending flag: keeping it set would suppress
+                // every later reschedule IPI to this CPU until the target's
+                // next maybe_preempt clears it.
+                if !apic::send_resched_ipi(target_apic) {
+                    RESCHED_IPI_PENDING[cpu_index].store(false, Ordering::Release);
+                }
             }
         }
     }

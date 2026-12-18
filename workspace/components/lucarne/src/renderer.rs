@@ -85,8 +85,8 @@ fn draw_cell<T: Target + ?Sized>(
     let bits = glyph_bits(cell.ch);
     let base_x = origin.0 as i64 + (col * CELL_W) as i64;
     let base_y = origin.1 as i64 + (row * CELL_H) as i64;
-    for gy in 0..CELL_H {
-        let row_bits = bits[gy];
+    for (gy, row_bits) in bits.iter().enumerate() {
+        let row_bits = *row_bits;
         for gx in 0..CELL_W {
             let color = if (row_bits >> (7 - gx)) & 1 != 0 {
                 fg

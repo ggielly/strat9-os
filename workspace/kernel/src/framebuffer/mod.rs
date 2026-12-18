@@ -453,10 +453,6 @@ impl CanvasBuffer {
 
     /// Fill a rectangle with a packed colour.
     pub fn fill_rect(&mut self, x: usize, y: usize, w: usize, h: usize, color: u32) {
-        // SSE2 pixel paths clobber XMM registers. The guard preserves the
-        // interrupted/caller FPU state; AVX (YMM) must not be used until the
-        // save path switches to XSAVE.
-        let _fpu = FpuGuard::save();
         if w == 0 || h == 0 {
             return;
         }
@@ -481,6 +477,10 @@ impl CanvasBuffer {
         }
 
         if self.bpp == 32 {
+            // SSE2 fill clobbers XMM registers. The guard preserves the
+            // interrupted/caller FPU state; AVX (YMM) must not be used until
+            // the save path switches to XSAVE. Only the SIMD path needs it.
+            let _fpu = FpuGuard::save();
             // Streaming stores are only beneficial (and only safe) on
             // write-combining framebuffer memory.
             let fill = if self.wc {
@@ -530,10 +530,6 @@ impl CanvasBuffer {
         w: usize,
         h: usize,
     ) -> Option<(usize, usize)> {
-        // SSE2 pixel paths clobber XMM registers. The guard preserves the
-        // interrupted/caller FPU state; AVX (YMM) must not be used until the
-        // save path switches to XSAVE.
-        let _fpu = FpuGuard::save();
         if w == 0 || h == 0 {
             return None;
         }
@@ -571,6 +567,8 @@ impl CanvasBuffer {
 
         match self.bpp {
             32 => {
+                // SSE2 blit clobbers XMM registers; guard only this path.
+                let _fpu = FpuGuard::save();
                 // `blit`/`blit_nt` consume `*const u32`; a byte slice handed
                 // by the caller may not be 4-byte aligned. Fall back to
                 // unaligned per-pixel reads in that case.
@@ -656,10 +654,6 @@ impl CanvasBuffer {
     /// Uses SIMD-accelerated `ops.blit` when the back-buffer's row stride
     /// matches the frame-buffer's stride, falling back to row-by-row copies.
     pub fn present(&mut self) {
-        // SSE2 pixel paths clobber XMM registers. The guard preserves the
-        // interrupted/caller FPU state; AVX (YMM) must not be used until the
-        // save path switches to XSAVE.
-        let _fpu = FpuGuard::save();
         let Some(buf) = self.back_buffer.as_ref() else {
             return;
         };
@@ -696,6 +690,12 @@ impl CanvasBuffer {
         }
 
         let stride_pixels_u32 = pitch / 4; // stride in u32 units
+        let _fpu = if self.bpp == 32 {
+            // SSE2 blits clobber XMM registers.
+            Some(FpuGuard::save())
+        } else {
+            None
+        };
         for i in 0..region_count {
             let (rx, ry, rw, rh) = regions[i];
             if rw == 0 || rh == 0 {

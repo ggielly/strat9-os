@@ -115,6 +115,10 @@ pub fn load_guest_state(vmcb: &mut Vmcb, guest: &GuestState) {
     vmcb.write64(save::RIP, guest.rip);
     vmcb.write64(save::RSP, guest.rsp);
     vmcb.write64(save::RAX, guest.rax);
+    // `0` is the model's "no PAT configured" sentinel (a real-mode guest
+    // carries no PAT): use the architectural reset value. Any other value,
+    // including a deliberate all-uncacheable `0`, would be indistinguishable
+    // from it, which is why the reset value is the documented default.
     vmcb.write64(
         save::G_PAT,
         if guest.pat != 0 {

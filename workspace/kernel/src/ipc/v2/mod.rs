@@ -32,7 +32,7 @@ pub mod notif;
 pub mod quota;
 pub mod selftest;
 
-pub use handle::{Entry, HandleTable, ObjRef, MAX_HANDLES};
+pub use handle::{Entry, HandleTable, ObjRef, Reservation, MAX_HANDLES};
 
 use crate::{
     process::{process::Process, TaskId},

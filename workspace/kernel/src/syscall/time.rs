@@ -46,10 +46,12 @@ const TIMER_ABSTIME: i32 = 1;
 
 /// Get current monotonic time in nanoseconds since boot.
 ///
-/// Uses the scheduler tick counter (100Hz = 10ms per tick).
+/// Uses the scheduler's system-wide monotonic clock (invariant TSC on
+/// x86_64), shared by every CPU and consistent with the deadlines used by
+/// `nanosleep`, `clock_nanosleep` and the IPC timeouts.
 #[inline]
 pub fn current_time_ns() -> u64 {
-    crate::process::scheduler::ticks() * 10_000_000 // 10ms = 10,000,000 ns
+    crate::process::scheduler::now_ns()
 }
 
 // ============================================================================

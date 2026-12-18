@@ -397,8 +397,21 @@ unsafe fn wait_icr_idle() -> bool {
 pub fn send_ipi_raw(target_apic_id: u32, icr_low: u32) -> bool {
     if APIC_X2_MODE.load(Ordering::Relaxed) {
         // x2APIC: single MSR write, synchronous (CPU blocks until dispatched).
-        // APIC is initialized when IPIs are sent.
+        // Clear the ESR first, then check it afterwards: unlike xAPIC there is
+        // no delivery-pending bit to poll, so the ESR is the only way to learn
+        // that the LAPIC refused the command (accept error, invalid ID, ...).
+        const X2APIC_ESR: u32 = 0x828;
+        super::wrmsr(X2APIC_ESR, 0);
         super::wrmsr(0x830, ((target_apic_id as u64) << 32) | icr_low as u64);
+        let esr = super::rdmsr(X2APIC_ESR) as u32;
+        if esr != 0 {
+            log::warn!(
+                "LAPIC: x2APIC send to APIC ID {} failed (ESR={:#x})",
+                target_apic_id,
+                esr
+            );
+            return false;
+        }
         return true;
     }
 

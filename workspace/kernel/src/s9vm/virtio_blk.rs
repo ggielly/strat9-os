@@ -416,8 +416,15 @@ impl VirtioBlk {
             let Ok(Some(head)) = queue.pop_available(memory) else {
                 break;
             };
-            let Ok(chain) = queue.chain_budgeted(memory, head, &mut budget) else {
-                break;
+            let chain = match queue.chain_budgeted(memory, head, &mut budget) {
+                Ok(chain) => chain,
+                Err(_) => {
+                    // The head left the available ring when it was popped: it
+                    // must come back through the used ring, even malformed,
+                    // or the driver waits for a completion that never comes.
+                    let _ = queue.push_used(memory, head, 0);
+                    break;
+                }
             };
             let written = self.execute(memory, &chain);
             if queue.push_used(memory, head, written).is_err() {

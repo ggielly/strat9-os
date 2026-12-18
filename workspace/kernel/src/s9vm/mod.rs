@@ -179,6 +179,9 @@ pub enum InitError {
     OutOfMemory,
     /// The activation instruction failed.
     ActivationFailed,
+    /// The processor requires a control-block region larger than the one
+    /// 4 KiB page this kernel reserves.
+    ControlBlockTooLarge,
 }
 
 impl From<CapsError> for InitError {
@@ -326,6 +329,11 @@ fn activate_current_cpu_vmx() -> Result<(), InitError> {
     }
 
     caps.validate()?;
+    // The activation region is a single 4 KiB frame: a processor requiring a
+    // larger control-block region cannot be activated here.
+    if usize::from(caps.control_block_size) > 4096 {
+        return Err(InitError::ControlBlockTooLarge);
+    }
 
     // Activation region: a zeroed, 4 KiB-aligned frame.
     let frame = crate::sync::with_irqs_disabled(|token| {
@@ -417,16 +425,20 @@ pub fn init() {
         init_svm();
         return;
     };
-    BACKEND.store(Backend::Vmx as u8, Ordering::Release);
-    CAPS_VALID.store(true, Ordering::Release);
     log::info!("[s9vm] capabilities: {}", caps.summary());
     match caps.validate() {
-        Ok(()) => {}
+        // Without `invept` the EPT translations could never be invalidated
+        // after a guest-memory change: a stale entry could outlive the frame
+        // it points to. Prefer another backend over that risk.
+        Ok(()) if caps.invept => {}
+        Ok(()) => {
+            log::warn!("[s9vm] VT-x without INVEPT; looking for AMD-V");
+            init_svm();
+            return;
+        }
         Err(error) => {
-            log::warn!(
-                "[s9vm] platform unusable ({:?}) : virtualization inactive",
-                error
-            );
+            log::warn!("[s9vm] VT-x unusable ({:?}); looking for AMD-V", error);
+            init_svm();
             return;
         }
     }
@@ -434,6 +446,8 @@ pub fn init() {
     // `bootstrap` stage, after the frame allocator.
     match activate_current_cpu() {
         Ok(()) => {
+            BACKEND.store(Backend::Vmx as u8, Ordering::Release);
+            CAPS_VALID.store(true, Ordering::Release);
             log::info!(
                 "[s9vm] ready ({} CPU activated)",
                 ACTIVE_CPUS.load(Ordering::Acquire)
@@ -446,7 +460,10 @@ pub fn init() {
             publish_tsc_frequency();
             selftest::maybe_run_from_boot_env(&caps);
         }
-        Err(error) => log::warn!("[s9vm] activation failed ({:?})", error),
+        Err(error) => {
+            log::warn!("[s9vm] VT-x activation failed ({:?}); trying AMD-V", error);
+            init_svm();
+        }
     }
 }
 

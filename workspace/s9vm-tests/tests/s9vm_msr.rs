@@ -86,9 +86,16 @@ fn efer_round_trip_and_lma_read_only() {
 fn seeded_efer_preserves_lma() {
     let mut model = model_with_efer(EFER_SCE | EFER_LME | EFER_LMA, PAT_RESET);
     assert_eq!(model.read(IA32_EFER), Ok(EFER_SCE | EFER_LME | EFER_LMA));
-    // A guest write cannot clear the processor-owned LMA bit.
-    assert_eq!(model.write(IA32_EFER, 0), Ok(MsrWrite::Efer));
-    assert_eq!(model.read(IA32_EFER), Ok(EFER_LMA));
+    // A guest write cannot change the processor-owned LMA bit.
+    assert_eq!(model.write(IA32_EFER, EFER_LME), Ok(MsrWrite::Efer));
+    assert_eq!(model.read(IA32_EFER), Ok(EFER_LME | EFER_LMA));
+    // Clearing LME while LMA is set is an architectural #GP and leaves the
+    // shadow untouched.
+    assert_eq!(
+        model.write(IA32_EFER, 0),
+        Err(MsrError::GeneralProtection)
+    );
+    assert_eq!(model.read(IA32_EFER), Ok(EFER_LME | EFER_LMA));
 }
 
 #[test]

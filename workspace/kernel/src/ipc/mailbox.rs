@@ -69,7 +69,12 @@ static TAG_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 /// Encode a wrapped tag into the upper bits of a pointer value.
 fn tag_ptr(ptr: usize) -> usize {
-    let tag = TAG_COUNTER.fetch_add(1, Ordering::Relaxed) & 0xFFFF;
+    // Only the bits above the address space are available for the tag: mask
+    // the counter so the shift never truncates it silently (16 bits on
+    // x86-64, 8 on riscv64 Sv48).
+    let tag_bits = usize::BITS as usize - TAG_SHIFT;
+    let tag_mask = (1usize << tag_bits) - 1;
+    let tag = TAG_COUNTER.fetch_add(1, Ordering::Relaxed) & tag_mask;
     (ptr & PTR_MASK) | (tag << TAG_SHIFT)
 }
 
@@ -87,6 +92,8 @@ fn untag_ptr(tagged: usize) -> *mut MailboxMessage {
 pub enum MailboxError {
     /// Allocation of a new message node failed.
     AllocFailed,
+    /// The message is larger than one mailbox slot (256 bytes).
+    MessageTooLarge,
 }
 
 // ---------------------------------------------------------------------------
@@ -131,10 +138,11 @@ struct NodePool {
     head: AtomicU64,
 }
 
-/// Mask for the pointer portion of a tagged pool pointer.
-const POOL_PTR_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+/// Mask for the pointer portion of a tagged pool pointer: the same
+/// architecture split as the mailbox head tag.
+const POOL_PTR_MASK: u64 = PTR_MASK as u64;
 /// Shift for the generation counter in a tagged pool pointer.
-const POOL_GEN_SHIFT: u64 = 48;
+const POOL_GEN_SHIFT: u64 = TAG_SHIFT as u64;
 
 impl NodePool {
     const fn new() -> Self {
@@ -238,11 +246,16 @@ impl IntrusiveMailbox {
     /// allocation only if the pool is empty.  In IRQ context the pool
     /// should never be empty if `FREELIST_CAPACITY` is large enough.
     pub fn push(&self, msg: &[u8]) -> Result<(), MailboxError> {
+        if msg.len() > 256 {
+            // Never truncate silently: the consumer would receive a corrupt
+            // message.
+            return Err(MailboxError::MessageTooLarge);
+        }
         // Try pool first (IRQ-safe, no heap alloc).
         let node_ptr = if let Some(ptr) = self.pool.try_pop_raw() {
             // Write the message payload into the recycled node.
             let node = unsafe { &mut *ptr };
-            let len = msg.len().min(256);
+            let len = msg.len();
             node.data = IpcMessage::new(0);
             node.data.payload[..len].copy_from_slice(&msg[..len]);
             ptr as usize
@@ -309,7 +322,10 @@ impl IntrusiveMailbox {
 impl MailboxMessage {
     /// Allocate a new `MailboxMessage` from a byte slice.
     fn try_from_slice(data: &[u8]) -> Option<MailboxMessage> {
-        let len = data.len().min(256);
+        if data.len() > 256 {
+            return None;
+        }
+        let len = data.len();
         let mut msg = MailboxMessage {
             next: AtomicUsize::new(0),
             data: IpcMessage::new(0),

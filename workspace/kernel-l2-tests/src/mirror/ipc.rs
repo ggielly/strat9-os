@@ -48,6 +48,24 @@ pub mod reply {
     /// No-op host stand-in: no pending waiters to cancel.
     pub fn cancel_replies_waiting_on(_owner: TaskId) {}
 
+    /// No-op host stand-in: no reply slots owned by a dying task.
+    pub fn cancel_replies_of(_owner: TaskId) {}
+
+    /// Mirror of the kernel's reply authorization error.
+    #[derive(Debug)]
+    pub enum DeliverError {
+        NoPendingCall,
+        NotResponder,
+    }
+
+    /// Host stand-in: there is no reply registry, registration always works.
+    pub fn register_sync_call(_task_id: TaskId, _waiting_on: TaskId) -> Result<(), DeliverError> {
+        Ok(())
+    }
+
+    /// Host stand-in: nothing to cancel.
+    pub fn cancel_reply(_task_id: TaskId) {}
+
     /// Timed blocking reply waits cannot run on the host single thread.
     pub fn wait_for_reply_timeout(
         _task_id: TaskId,

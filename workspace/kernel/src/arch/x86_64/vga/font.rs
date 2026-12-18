@@ -147,9 +147,9 @@ pub(crate) fn parse_psf2_unicode_map(font: &[u8], info: &FontInfo) -> Vec<(u32, 
                 continue;
             }
             if let Some((cp, adv)) = decode_utf8_at(font, i) {
-                if !map.iter().any(|(u, _)| *u == cp) {
-                    map.push((cp, glyph));
-                }
+                // Collect everything, then sort+dedup below: the previous
+                // linear duplicate check made this O(n^2).
+                map.push((cp, glyph));
                 i += adv;
             } else {
                 i += 1;
@@ -157,5 +157,8 @@ pub(crate) fn parse_psf2_unicode_map(font: &[u8], info: &FontInfo) -> Vec<(u32, 
         }
     }
 
+    // Stable sort keeps the first glyph declared for a duplicated codepoint.
+    map.sort_by_key(|(cp, _)| *cp);
+    map.dedup_by_key(|(cp, _)| *cp);
     map
 }

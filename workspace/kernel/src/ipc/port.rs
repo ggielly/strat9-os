@@ -183,6 +183,9 @@ impl Port {
     /// Returns `Ok(())` if the message was queued,
     /// or `Err(WouldBlock)` if the queue is full.
     pub fn try_send(&self, msg: IpcMessage) -> Result<(), IpcError> {
+        if self.destroyed.load(Ordering::Acquire) {
+            return Err(IpcError::PortDestroyed);
+        }
         match self.queue.push(msg) {
             Ok(()) => {
                 self.recv_waitq.wake_one();
@@ -296,7 +299,10 @@ pub fn destroy_port(id: PortId, caller: TaskId) -> Result<(), IpcError> {
 /// recv'd a message but died before calling reply(), the caller task
 /// remains stuck. Servers should handle their own graceful shutdown.
 pub fn cleanup_ports_for_task(owner: TaskId) {
+    // Two directions: calls whose server is dying (wake the callers with an
+    // error) and calls made *by* the dying task (remove their slots).
     super::reply::cancel_replies_waiting_on(owner);
+    super::reply::cancel_replies_of(owner);
 
     let owned: alloc::vec::Vec<Arc<Port>> = {
         let mut registry = PORTS.lock();

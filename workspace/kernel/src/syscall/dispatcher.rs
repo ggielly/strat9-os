@@ -874,9 +874,9 @@ fn sys_handle_wait_many(list_ptr: u64, count: u64, timeout_ns: u64) -> Result<u6
                 },
                 WAIT_SOURCE_FD => {
                     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-                    let fd_table = unsafe { &*task.process.fd_table.get() };
                     let fd = u32::try_from(source.id).map_err(|_| SyscallError::InvalidArgument)?;
-                    match fd_table.get(fd).and_then(|file| file.poll(source.events)) {
+                    let file = task.process.fd_table.lock().get(fd);
+                    match file.and_then(|file| file.poll(source.events)) {
                         Ok(events) => events,
                         Err(SyscallError::BadHandle | SyscallError::Pipe)
                             if source.events & WAIT_EVENT_HANGUP != 0 =>

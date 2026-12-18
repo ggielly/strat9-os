@@ -251,7 +251,7 @@ fn vline<T: Target + ?Sized>(t: &mut T, clip: Rect, x: i64, y0: i64, y1: i64, co
 /// target. Reads the existing pixel back through [`Target::get`] so soft
 /// shadows, glows and anti-aliased text blend over the desktop instead of
 /// overwriting it.
-fn put_aa<T: Target + ?Sized>(t: &mut T, clip: Rect, x: i64, y: i64, r: u8, g: u8, b: u8, a: u8) {
+fn put_aa<T: Target + ?Sized>(t: &mut T, clip: Rect, x: i64, y: i64, color: u32, a: u8) {
     if a == 0 || x < 0 || y < 0 || x > u32::MAX as i64 || y > u32::MAX as i64 {
         return;
     }
@@ -264,6 +264,7 @@ fn put_aa<T: Target + ?Sized>(t: &mut T, clip: Rect, x: i64, y: i64, r: u8, g: u
     }
     let (x, y) = (x as u32, y as u32);
     if x < t.width() && y < t.height() {
+        let (r, g, b) = channels(color);
         serenity::put_rgba(t, x, y, r, g, b, a);
     }
 }
@@ -278,7 +279,7 @@ fn hline_aa<T: Target + ?Sized>(t: &mut T, clip: Rect, x0: i64, x1: i64, y: i64,
     let end = x1.min(hi - 1);
     let mut x = start;
     while x <= end {
-        put_aa(t, clip, x, y, 0, 0, 0, a);
+        put_aa(t, clip, x, y, DARK_SHADOW, a);
         x += 1;
     }
 }
@@ -293,7 +294,7 @@ fn vline_aa<T: Target + ?Sized>(t: &mut T, clip: Rect, x: i64, y0: i64, y1: i64,
     let end = y1.min(hi - 1);
     let mut y = start;
     while y <= end {
-        put_aa(t, clip, x, y, 0, 0, 0, a);
+        put_aa(t, clip, x, y, DARK_SHADOW, a);
         y += 1;
     }
 }
@@ -303,7 +304,6 @@ fn tint_rect<T: Target + ?Sized>(t: &mut T, clip: Rect, rect: Rect, color: u32, 
     if rect.w == 0 || rect.h == 0 || a == 0 {
         return;
     }
-    let (r, g, b) = channels(color);
     let Some((x0, x1)) = clamp_span(t, clip, rect.x as i64, rect_right(rect), true) else {
         return;
     };
@@ -314,7 +314,7 @@ fn tint_rect<T: Target + ?Sized>(t: &mut T, clip: Rect, rect: Rect, color: u32, 
     while y <= y1 {
         let mut x = x0;
         while x <= x1 {
-            put_aa(t, clip, x, y, r, g, b, a);
+            put_aa(t, clip, x, y, color, a);
             x += 1;
         }
         y += 1;
@@ -615,21 +615,44 @@ fn char_advance(ch: char) -> i64 {
 
 /// Pixel width of `text` in the regular font.
 pub fn text_width(text: &str) -> u32 {
+    text_width_impl(text, false)
+}
+
+/// Pixel width of `text` in the bold font (titles).
+pub fn text_width_bold(text: &str) -> u32 {
+    text_width_impl(text, true)
+}
+
+fn text_width_impl(text: &str, bold: bool) -> u32 {
     let mut w = 0u32;
     for ch in text.bytes() {
-        if let Some(g) = font_glyph(ch) {
-            w += g.advance as u32;
+        let table = if bold {
+            &FONT_BOLD_GLYPHS
+        } else {
+            &FONT_GLYPHS
+        };
+        if (0x20..=0x7e).contains(&ch) {
+            w = w.saturating_add(table[(ch - 0x20) as usize].advance as u32);
         }
     }
     w
 }
 
-/// Longest prefix of `s` whose regular-font width fits in `max_px`.
-fn longest_prefix_fit(s: &str, max_px: i64) -> &str {
+/// Longest prefix of `s` whose width in the chosen font fits in `max_px`.
+fn longest_prefix_fit(s: &str, max_px: i64, bold: bool) -> &str {
+    let table = if bold {
+        &FONT_BOLD_GLYPHS
+    } else {
+        &FONT_GLYPHS
+    };
     let mut w = 0i64;
     let mut end = 0usize;
     for (i, ch) in s.char_indices() {
-        let cw = char_advance(ch);
+        let cw = if (0x20..=0x7e).contains(&(ch as u32)) {
+            table[(ch as u8 - 0x20) as usize].advance as i64
+        } else {
+            0
+        };
         if w + cw > max_px {
             return &s[..end];
         }
@@ -659,7 +682,6 @@ fn draw_glyph_aa<T: Target + ?Sized>(
     if g.w == 0 || g.h == 0 {
         return g.advance;
     }
-    let (r, gg, b) = channels(color);
     let idx = (ch - 0x20) as i64;
     let col = idx % FONT_COLS as i64;
     let row = idx / FONT_COLS as i64;
@@ -669,16 +691,15 @@ fn draw_glyph_aa<T: Target + ?Sized>(
     while dy < g.h as i64 {
         let mut dx = 0i64;
         while dx < g.w as i64 {
-            let a = atlas[((cell_y0 + dy) * FONT_ATLAS_W as i64 + (cell_x0 + dx)) as usize];
+            let idx = (cell_y0 + dy) * FONT_ATLAS_W as i64 + (cell_x0 + dx);
+            let a = atlas.get(idx as usize).copied().unwrap_or(0);
             if a != 0 {
                 put_aa(
                     t,
                     clip,
                     pen + g.lsb as i64 + dx,
                     y + g.top as i64 + dy,
-                    r,
-                    gg,
-                    b,
+                    color,
                     a,
                 );
             }
@@ -789,12 +810,17 @@ pub fn paint_window_frame<T: Target + ?Sized>(t: &mut T, frame: Rect, title: &st
     let clip_right = leftmost_button - 3;
     let avail = (clip_right - text_x).max(0);
     // Uppercase into a stack buffer (no allocation), then truncate by width.
+    // The cut is pulled back to a char boundary so a long title never
+    // disappears through an invalid UTF-8 slice.
     let mut upper = [0u8; 64];
-    let n = title.len().min(upper.len());
+    let mut n = title.len().min(upper.len());
+    while n > 0 && !title.is_char_boundary(n) {
+        n -= 1;
+    }
     for (i, b) in title.bytes().take(n).enumerate() {
         upper[i] = b.to_ascii_uppercase();
     }
-    let prefix = longest_prefix_fit(core::str::from_utf8(&upper[..n]).unwrap_or(""), avail);
+    let prefix = longest_prefix_fit(core::str::from_utf8(&upper[..n]).unwrap_or(""), avail, true);
     let ty = tb.y + ((TITLE_H as i64 - font_line_height() as i64) / 2) as i32;
     draw_text_aa_bold(t, text_x as i32, ty, prefix, TITLE_TEXT, tb);
 }
@@ -917,9 +943,23 @@ pub fn desktop_icon_rect(index: usize) -> Option<Rect> {
     })
 }
 
-/// Index of the desktop icon under `(px, py)`, or `None`.
-pub fn desktop_icon_at(px: i32, py: i32) -> Option<usize> {
+/// Whether desktop icon `index` fits above the taskbar on a `screen_h`-tall
+/// surface. Shared by the painter and the hit-test so an invisible icon is
+/// never clickable.
+pub fn desktop_icon_visible(index: usize, screen_h: u32) -> bool {
+    if index >= DESKTOP_ICONS.len() {
+        return false;
+    }
+    let y = DESKTOP_ICON_Y + index as i32 * DESKTOP_ICON_STEP;
+    y + (DESKTOP_ICON_H as i32) < screen_h.saturating_sub(TASKBAR_H) as i32
+}
+
+/// Index of the visible desktop icon under `(px, py)`, or `None`.
+pub fn desktop_icon_at(px: i32, py: i32, screen_h: u32) -> Option<usize> {
     for i in 0..DESKTOP_ICONS.len() {
+        if !desktop_icon_visible(i, screen_h) {
+            continue;
+        }
         if let Some(r) = desktop_icon_rect(i) {
             if contains(r, px as i64, py as i64) {
                 return Some(i);
@@ -939,10 +979,10 @@ pub fn draw_desktop_icons<T: Target + ?Sized>(t: &mut T, selected: Option<usize>
         h: t.height(),
     };
     for (i, (icon, name)) in DESKTOP_ICONS.iter().enumerate() {
-        let y = DESKTOP_ICON_Y + i as i32 * DESKTOP_ICON_STEP;
-        if y + DESKTOP_ICON_H as i32 >= t.height().saturating_sub(TASKBAR_H) as i32 {
+        if !desktop_icon_visible(i, t.height()) {
             break;
         }
+        let y = DESKTOP_ICON_Y + i as i32 * DESKTOP_ICON_STEP;
         let is_sel = selected == Some(i);
         draw_icon32(t, DESKTOP_ICON_X, y, *icon);
         if is_sel {
@@ -1524,19 +1564,17 @@ fn paint_separator<T: Target + ?Sized>(t: &mut T, band: Rect, x: i64) {
 
 /// Paint the 4 virtual-desktop buttons (active one sunken).
 pub fn paint_desktops<T: Target + ?Sized>(t: &mut T, screen: Rect, active: usize) {
+    const DIGITS: [&str; DESKTOPS] = ["1", "2", "3", "4"];
     for index in 0..DESKTOPS {
         let Some(r) = desktop_button_rect(screen, index) else {
             continue;
         };
         fill_rect(t, r, r, FACE);
         paint_bevel(t, r, index != active);
-        text::draw_glyph(
-            t,
-            r.x + (r.w as i32 - 8) / 2,
-            r.y + (r.h as i32 - 16) / 2 + 1,
-            b'1' + index as u8,
-            WINDOW_TEXT,
-        );
+        let label = DIGITS.get(index).copied().unwrap_or("1");
+        let cw = text_width(label) as i32;
+        let ty = r.y + ((r.h as i64 - font_line_height() as i64) / 2) as i32;
+        draw_text_aa(t, r.x + (r.w as i32 - cw) / 2, ty, label, WINDOW_TEXT, r);
     }
 }
 
@@ -1594,7 +1632,7 @@ pub fn paint_panel<T: Target + ?Sized>(
         };
         let ty = r.y + ((r.h as i64 - font_line_height() as i64) / 2) as i32;
         let avail = (r.w as i64 - 8).max(0);
-        let prefix = longest_prefix_fit(entry.title, avail);
+        let prefix = longest_prefix_fit(entry.title, avail, false);
         draw_text_aa(t, r.x + 4, ty, prefix, color, r);
     }
 
@@ -1735,9 +1773,11 @@ fn menu_row_h(entry: &StartMenuEntry) -> u32 {
     }
 }
 
-/// Height of the menu for `entries`.
+/// Height of the menu for `entries` (saturating: never overflows).
 pub fn start_menu_height(entries: &[StartMenuEntry]) -> u32 {
-    entries.iter().map(menu_row_h).sum::<u32>() + 2 * START_MENU_PAD
+    entries.iter().fold(2 * START_MENU_PAD, |acc, e| {
+        acc.saturating_add(menu_row_h(e))
+    })
 }
 
 /// Popup rect above the taskbar, left-aligned on the Start button.
@@ -1747,7 +1787,7 @@ pub fn start_menu_rect(screen: Rect, entries: &[StartMenuEntry]) -> Option<Rect>
     let h = start_menu_height(entries);
     Some(Rect {
         x: start.x,
-        y: band.y - h as i32,
+        y: clamp_i32(band.y as i64 - h as i64),
         w: START_MENU_W,
         h,
     })
@@ -1764,8 +1804,8 @@ pub fn start_menu_item_rect(menu: Rect, entries: &[StartMenuEntry], index: usize
     }
     let h = menu_row_h(&entries[index]);
     Some(Rect {
-        x: menu.x + START_MENU_BANNER_W as i32,
-        y: y as i32,
+        x: clamp_i32(menu.x as i64 + START_MENU_BANNER_W as i64),
+        y: clamp_i32(y),
         w: menu.w.saturating_sub(START_MENU_BANNER_W),
         h,
     })
@@ -1793,22 +1833,30 @@ pub fn start_menu_item_at(
 }
 
 /// Paint the start menu: face body, vertical side banner, rows, separators.
+///
+/// Clips every row to `menu` (rows that do not fit are dropped) and assumes
+/// nothing about `entries` matching `menu`'s height, so a degenerate rect or
+/// an over-long slice is safe.
 pub fn paint_start_menu<T: Target + ?Sized>(
     t: &mut T,
     menu: Rect,
     entries: &[StartMenuEntry],
     hovered: Option<usize>,
 ) {
-    if menu.w == 0 || menu.h == 0 {
+    if menu.w <= START_MENU_BANNER_W || menu.h == 0 {
         return;
     }
     fill_rect(t, menu, menu, FACE);
     paint_bevel(t, menu, true);
     paint_start_banner(t, menu);
 
+    let menu_bottom = menu.y as i64 + menu.h as i64;
     let mut y = menu.y as i64 + START_MENU_PAD as i64;
     for (i, e) in entries.iter().enumerate() {
         let h = menu_row_h(e) as i64;
+        if y + h > menu_bottom {
+            break;
+        }
         if e.separator {
             let sy = y + h / 2;
             hline(t, menu, menu.x as i64 + 3, rect_right(menu) - 3, sy, SHADOW);
@@ -1824,9 +1872,9 @@ pub fn paint_start_menu<T: Target + ?Sized>(
             continue;
         }
         let row = Rect {
-            x: menu.x + START_MENU_BANNER_W as i32,
+            x: clamp_i32(menu.x as i64 + START_MENU_BANNER_W as i64),
             y: y as i32,
-            w: menu.w - START_MENU_BANNER_W,
+            w: menu.w.saturating_sub(START_MENU_BANNER_W),
             h: h as u32,
         };
         let is_hover = hovered == Some(i) && e.enabled;
@@ -1859,8 +1907,8 @@ pub fn paint_start_menu<T: Target + ?Sized>(
 /// Vertical side banner: gradient plus a stacked "Win95" label.
 fn paint_start_banner<T: Target + ?Sized>(t: &mut T, menu: Rect) {
     let banner = Rect {
-        x: menu.x + 2,
-        y: menu.y + 2,
+        x: clamp_i32(menu.x as i64 + 2),
+        y: clamp_i32(menu.y as i64 + 2),
         w: START_MENU_BANNER_W - 2,
         h: menu.h.saturating_sub(4),
     };
@@ -1870,15 +1918,16 @@ fn paint_start_banner<T: Target + ?Sized>(t: &mut T, menu: Rect) {
     fill_vgradient(t, menu, banner, START_BANNER_TOP, START_BANNER_BOTTOM);
     let label = "Win95";
     let step = font_line_height() as i32 + 2;
-    let mut ly = banner.y + 6;
+    let mut ly = banner.y as i64 + 6;
+    let banner_bottom = banner.y as i64 + banner.h as i64;
     for ch in label.bytes() {
-        if ly + font_line_height() as i32 > banner.y + banner.h as i32 {
+        if ly + font_line_height() as i64 > banner_bottom {
             break;
         }
         let cw = char_advance(ch as char) as i32;
         let cx = banner.x + (banner.w as i32 - cw) / 2;
-        draw_text_aa_char(t, cx, ly, ch, TITLE_TEXT, banner);
-        ly += step;
+        draw_text_aa_char(t, cx, ly as i32, ch, TITLE_TEXT, banner);
+        ly += step as i64;
     }
 }
 
@@ -2373,11 +2422,18 @@ mod tests {
 
     #[test]
     fn desktop_icon_hit_test_and_selection() {
+        let screen_h = 1200;
         let r0 = desktop_icon_rect(0).expect("icon 0");
-        assert_eq!(desktop_icon_at(r0.x + 10, r0.y + 10), Some(0));
+        assert_eq!(desktop_icon_at(r0.x + 10, r0.y + 10, screen_h), Some(0));
         let r1 = desktop_icon_rect(1).expect("icon 1");
-        assert_eq!(desktop_icon_at(r1.x + 10, r1.y + 10), Some(1));
-        assert_eq!(desktop_icon_at(1000, 1000), None);
+        assert_eq!(desktop_icon_at(r1.x + 10, r1.y + 10, screen_h), Some(1));
+        assert_eq!(desktop_icon_at(1000, 1000, screen_h), None);
+
+        // On a short screen an icon the painter skips is not clickable either:
+        // 120 px tall still contains the point, but not the whole icon row.
+        let short = 120;
+        assert!(!desktop_icon_visible(1, short));
+        assert_eq!(desktop_icon_at(r1.x + 10, r1.y + 10, short), None);
 
         // Selection paints the SELECTION background behind the selected label.
         let mut t = Buf::new(400, 300);

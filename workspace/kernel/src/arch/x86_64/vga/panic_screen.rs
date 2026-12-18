@@ -661,39 +661,32 @@ pub fn panic_draw_direct(lines: &[&str]) {
     // Fill the entire framebuffer with background colour (16/24/32 bpp safe).
     unsafe {
         let bytes_per_pixel = ((fmt >> 32) as u16 / 8) as usize;
-        if bytes_per_pixel == 4 {
-            let fill = bg_bg;
-            for row in 0..h {
-                for col in 0..w {
-                    core::ptr::write_volatile(
-                        fb.add(row * pitch + col * bytes_per_pixel) as *mut u32,
-                        fill,
-                    );
+        match bytes_per_pixel {
+            // 24/32bpp: wide sequential stores per row instead of one
+            // volatile store per pixel (a 1080p clear is 2M stores otherwise).
+            3 | 4 => {
+                for row in 0..h {
+                    super::fastfb::fill_pixels(fb.add(row * pitch), bytes_per_pixel, bg_bg, w);
                 }
             }
-        } else if bytes_per_pixel == 3 {
-            let fill = bg_bg;
-            for row in 0..h {
-                for col in 0..w {
-                    let offset = row * pitch + col * bytes_per_pixel;
-                    core::ptr::write_volatile(fb.add(offset) as *mut u8, fill as u8);
-                    core::ptr::write_volatile(fb.add(offset + 1) as *mut u8, (fill >> 8) as u8);
-                    core::ptr::write_volatile(fb.add(offset + 2) as *mut u8, (fill >> 16) as u8);
+            2 => {
+                // 16bpp (e.g. RGB565) : pack fill as 16-bit value
+                let r = ((bg_bg >> 16) & 0xFF) as u16;
+                let g = ((bg_bg >> 8) & 0xFF) as u16;
+                let b = (bg_bg & 0xFF) as u16;
+                let fill16 = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
+                for row in 0..h {
+                    for col in 0..w {
+                        let offset = row * pitch + col * bytes_per_pixel;
+                        core::ptr::write_volatile(fb.add(offset) as *mut u8, fill16 as u8);
+                        core::ptr::write_volatile(
+                            fb.add(offset + 1) as *mut u8,
+                            (fill16 >> 8) as u8,
+                        );
+                    }
                 }
             }
-        } else if bytes_per_pixel == 2 {
-            // 16bpp (e.g. RGB565) : pack fill as 16-bit value
-            let r = ((bg_bg >> 16) & 0xFF) as u16;
-            let g = ((bg_bg >> 8) & 0xFF) as u16;
-            let b = (bg_bg & 0xFF) as u16;
-            let fill16 = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
-            for row in 0..h {
-                for col in 0..w {
-                    let offset = row * pitch + col * bytes_per_pixel;
-                    core::ptr::write_volatile(fb.add(offset) as *mut u8, fill16 as u8);
-                    core::ptr::write_volatile(fb.add(offset + 1) as *mut u8, (fill16 >> 8) as u8);
-                }
-            }
+            _ => {}
         }
     }
 
@@ -704,6 +697,10 @@ pub fn panic_draw_direct(lines: &[&str]) {
 
     for (i, &line) in lines.iter().enumerate().take(PANIC_SCREEN_MAX_LINES) {
         let y = margin_y + i * line_h;
+        // A 40-line panic screen is 648px tall: never write past the panel.
+        if y + 16 > h {
+            break;
+        }
         let fg = if i == 0 {
             fg_title
         } else if line.starts_with("!!") || line.starts_with("PANIC") {

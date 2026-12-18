@@ -23,7 +23,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use super::{CurrentRuntime, SchedClassRq};
-use crate::{arch::timer::TIMER_HZ, process::task::Task};
+use crate::{
+    arch::timer::{NS_PER_TICK, TIMER_HZ},
+    process::task::Task,
+};
 use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 use intrusive_collections::{intrusive_adapter, LinkedList, LinkedListLink};
@@ -178,7 +181,7 @@ impl SchedClassRq for RealTimeClassRq {
         };
 
         // If the task was degraded and its period has expired, reset budget.
-        let now = crate::process::scheduler::ticks();
+        let now = crate::process::scheduler::now_ns() / NS_PER_TICK;
         if task.rt_degraded.load(Ordering::Relaxed) {
             let period_start = task.rt_budget_period_start.load(Ordering::Relaxed);
             if now.saturating_sub(period_start) >= RT_BUDGET_PERIOD_TICKS {
@@ -202,7 +205,7 @@ impl SchedClassRq for RealTimeClassRq {
             return None;
         }
 
-        let now = crate::process::scheduler::ticks();
+        let now = crate::process::scheduler::now_ns() / NS_PER_TICK;
 
         // Scan from highest to lowest priority, skipping degraded tasks.
         let mut scan_bitmap = self.bitmap;
@@ -238,9 +241,11 @@ impl SchedClassRq for RealTimeClassRq {
             return true;
         }
 
-        // Consume budget.
+        // Consume budget. The budget is expressed in ticks (also exposed to
+        // userspace by SYS_SCHED_INFO); round a partial tick up so a task is
+        // never credited less runtime than it actually consumed.
         let remaining = task.rt_budget_remaining.load(Ordering::Relaxed);
-        let consumed = rt.delta_ticks.min(remaining);
+        let consumed = rt.delta_ns.div_ceil(NS_PER_TICK).min(remaining);
         let new_remaining = remaining.saturating_sub(consumed);
         task.rt_budget_remaining
             .store(new_remaining, Ordering::Relaxed);
@@ -259,7 +264,7 @@ impl SchedClassRq for RealTimeClassRq {
         match task.sched_policy() {
             super::SchedPolicy::RealTimeRR { .. } => {
                 // Round Robin: preempt after RT_RR_QUANTUM_TICKS.
-                rt.period_delta_ticks >= RT_RR_QUANTUM_TICKS
+                rt.period_delta_ns >= RT_RR_QUANTUM_TICKS.saturating_mul(NS_PER_TICK)
             }
             super::SchedPolicy::RealTimeFifo { .. } => {
                 // FIFO: run until blocked, yielded, or budget exhausted.

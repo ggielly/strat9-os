@@ -106,6 +106,8 @@ pub const SETUP_HEADER_OFFSET: usize = 0x1F1;
 pub const HEADER_END: usize = 0x260 + 4;
 /// Real-mode sector size.
 pub const SECTOR_SIZE: usize = 512;
+/// Granularity of the guest mapping layer (4 KiB).
+pub const PAGE_SIZE: u64 = 4096;
 /// Architectural default when `setup_sects` is zero.
 pub const DEFAULT_SETUP_SECTORS: u8 = 4;
 /// Expected `boot_flag` value.
@@ -157,13 +159,22 @@ pub const XLF_EFI_HANDOVER: u16 = 0b0011_1110;
 pub const SUBARCH_PC: u32 = 0;
 
 /// Guest-physical address where the setup part is loaded (loader convention).
-pub const SETUP_GPA: u64 = 0x0001_0000;
+///
+/// The setup block begins with the `boot_params` zero page, exactly as the
+/// boot protocol lays it out, so this is [`BOOT_PARAMS_GPA`] and matches the
+/// address used by [`super::linuxboot`].
+pub const SETUP_GPA: u64 = super::zeropage::BOOT_PARAMS_GPA;
 /// Guest-physical address of the `boot_params` zero page (loader convention).
-pub const BOOT_PARAMS_GPA: u64 = 0x0000_7000;
+///
+/// Shared with [`super::zeropage`] and [`super::linuxboot`]: one address for
+/// the whole engine instead of one per module.
+pub const BOOT_PARAMS_GPA: u64 = super::zeropage::BOOT_PARAMS_GPA;
 /// Size of the `boot_params` zero page.
 pub const BOOT_PARAMS_SIZE: u64 = 4096;
 /// Guest-physical address of the command-line buffer (loader convention).
-pub const CMDLINE_GPA: u64 = 0x0002_0000;
+///
+/// Shared with [`super::linuxboot`].
+pub const CMDLINE_GPA: u64 = super::linuxboot::CMDLINE_GPA;
 
 /// Reasons why a boot-protocol image is rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,6 +221,9 @@ pub enum BzError {
     Above4GNotSupported,
     /// An address or length computation overflowed 64 bits.
     AddressOverflow,
+    /// The setup part, the boot-parameter page, the command line or the
+    /// kernel copy would overlap in guest physical memory.
+    OverlappingRegions,
     /// A `setup_data` node header could not be read through the supplied
     /// reader (unmapped or out of bounds).
     SetupDataOutOfBounds,
@@ -635,6 +649,14 @@ impl<'a> BzImage<'a> {
         if load_address < self.code32_start {
             return Err(BzError::BadLoadAddress);
         }
+        // The mapping layer is 4 KiB granular: an unaligned address can be
+        // planned but never mapped, so reject it here instead of returning a
+        // plan the loader cannot install. `code32_start` itself may be
+        // unaligned, which is why this check is separate from the kernel
+        // alignment one above.
+        if load_address % PAGE_SIZE != 0 {
+            return Err(BzError::BadAlignment);
+        }
         let preference = if self.pref_address != 0 {
             self.pref_address
         } else {
@@ -663,6 +685,34 @@ impl<'a> BzImage<'a> {
         let highest_used = kernel_end.max(runtime_end);
         if highest_used > FOUR_GIB && !self.can_load_above_4g() {
             return Err(BzError::Above4GNotSupported);
+        }
+        // The fixed boot objects and the kernel copy must not overwrite each
+        // other. The setup block starts with the boot-parameter page (that
+        // overlap is the protocol), so only the setup end, the command line
+        // and the kernel span are checked against each other; a long setup
+        // part must stop before the command line.
+        let setup_end = SETUP_GPA
+            .checked_add(self.kernel_offset)
+            .ok_or(BzError::AddressOverflow)?;
+        let boot_params_end = BOOT_PARAMS_GPA
+            .checked_add(BOOT_PARAMS_SIZE)
+            .ok_or(BzError::AddressOverflow)?;
+        let cmdline_end = CMDLINE_GPA
+            .checked_add(u64::from(self.cmdline_size))
+            .ok_or(BzError::AddressOverflow)?;
+        let kernel_span_start = load_address.min(runtime_start);
+        let kernel_span_end = kernel_end.max(runtime_end);
+        if setup_end > CMDLINE_GPA
+            || ranges_overlap(kernel_span_start, kernel_span_end, SETUP_GPA, setup_end)
+            || ranges_overlap(
+                kernel_span_start,
+                kernel_span_end,
+                BOOT_PARAMS_GPA,
+                boot_params_end,
+            )
+            || ranges_overlap(kernel_span_start, kernel_span_end, CMDLINE_GPA, cmdline_end)
+        {
+            return Err(BzError::OverlappingRegions);
         }
         let entry_gpa = load_address
             .checked_add(ENTRY_OFFSET_64)
@@ -835,6 +885,12 @@ const fn align_up(value: u64, alignment: u64) -> Option<u64> {
         Some(sum) => Some(sum & !mask),
         None => None,
     }
+}
+
+/// True when the half-open ranges `[a_start, a_end)` and `[b_start, b_end)`
+/// share at least one byte.
+const fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    a_start < b_end && b_start < a_end
 }
 
 /// Reads a little-endian `u8` at `offset`.

@@ -55,12 +55,59 @@ pub(crate) struct ClipRect {
     h: usize,
 }
 
+/// Persistent ANSI parser state.
+///
+/// `write_bytes` is called once per formatting fragment, so an escape
+/// sequence can be split across calls (`vga_print!("\x1b[{}m", 31)` feeds
+/// `"\x1b["`, `"31"`, `"m"`). The state must therefore live in the writer,
+/// not in a local of `write_bytes`.
+#[derive(Clone, Copy)]
+enum AnsiState {
+    /// Plain text.
+    Ground,
+    /// Saw `ESC`.
+    Esc,
+    /// Inside `ESC [ ...`.
+    Csi {
+        params: [u8; 16],
+        len: usize,
+        valid: bool,
+    },
+    /// Inside `ESC ] ...` (OSC), terminated by BEL or `ESC \`.
+    Osc,
+    /// Saw `ESC` inside OSC.
+    OscEsc,
+}
+
 // Mouse cursor (X arrow, 12×16) ==================================================================================================================================
 
 // Selection clipboard ==========================================================================================================================================================================
 const CLIPBOARD_CAP: usize = 8192;
 static CLIPBOARD: spin::Mutex<([u8; CLIPBOARD_CAP], usize)> =
     spin::Mutex::new(([0u8; CLIPBOARD_CAP], 0));
+
+/// Store the selection text in the single kernel clipboard.
+///
+/// `try_lock` semantics: a contended clipboard drops the copy instead of
+/// stalling the console. Truncation can cut a UTF-8 character at the cap.
+pub(crate) fn clipboard_store(bytes: &[u8]) {
+    let Some(mut clip) = CLIPBOARD.try_lock() else {
+        return;
+    };
+    let n = bytes.len().min(CLIPBOARD_CAP);
+    clip.0[..n].copy_from_slice(&bytes[..n]);
+    clip.1 = n;
+}
+
+/// Copy the clipboard into `buf`, returning the number of bytes written.
+pub(crate) fn clipboard_load(buf: &mut [u8]) -> usize {
+    let Some(clip) = CLIPBOARD.try_lock() else {
+        return 0;
+    };
+    let n = clip.1.min(buf.len());
+    buf[..n].copy_from_slice(&clip.0[..n]);
+    n
+}
 
 pub struct VgaWriter {
     pub(crate) enabled: bool,
@@ -82,6 +129,8 @@ pub struct VgaWriter {
     sgr_bg: Option<u32>,
     /// Resolved SGR state behind the packed overrides above.
     sgr: SgrState,
+    /// Persistent ANSI parser state across `write_bytes` fragments.
+    ansi: AnsiState,
 
     pub(crate) font: &'static [u8],
     pub(crate) font_info: FontInfo,
@@ -186,9 +235,15 @@ impl VgaWriter {
             let glyph_ptr = font[start..end].as_ptr();
             for gy in 0..info.glyph_h {
                 for gx in 0..info.glyph_w {
-                    let byte = unsafe { *glyph_ptr.add(gy * row_bytes + gx / 8) };
-                    let mask = 0x80u8 >> (gx % 8);
-                    cache.push(if (byte & mask) != 0 { 1 } else { 0 });
+                    let byte_idx = gy * row_bytes + gx / 8;
+                    // `bytes_per_glyph` comes from the font header and may be
+                    // smaller than the declared geometry: never read past the
+                    // glyph (or, for the last one, past the font buffer).
+                    let bit = byte_idx < info.bytes_per_glyph && {
+                        let byte = unsafe { *glyph_ptr.add(byte_idx) };
+                        (byte & (0x80u8 >> (gx % 8))) != 0
+                    };
+                    cache.push(if bit { 1 } else { 0 });
                 }
             }
         }
@@ -208,17 +263,22 @@ impl VgaWriter {
         self.glyph_mask_cache.get(start..end)
     }
 
+    /// Glyph for a codepoint, binary-searching the sorted unicode map.
+    #[inline]
+    fn unicode_glyph(&self, cp: u32) -> Option<usize> {
+        self.unicode_map
+            .binary_search_by_key(&cp, |(u, _)| *u)
+            .ok()
+            .map(|i| self.unicode_map[i].1)
+    }
+
     /// Existing glyph for `ch`, without the '?' fallback of
     /// [`Self::glyph_index_for_char`].
     fn lookup_glyph(&self, ch: char) -> Option<usize> {
         if ch.is_ascii() && (ch as usize) < self.font_info.glyph_count {
             return Some(ch as usize);
         }
-        let cp = ch as u32;
-        self.unicode_map
-            .iter()
-            .find(|(u, _)| *u == cp)
-            .map(|(_, glyph)| *glyph)
+        self.unicode_glyph(ch as u32)
     }
 
     /// Append a glyph made of the full block's pixels, restricted by `cover`.
@@ -259,6 +319,8 @@ impl VgaWriter {
         self.glyph_mask_cache.extend_from_slice(&mask);
         self.font_info.glyph_count += 1;
         self.unicode_map.push((cp, index));
+        // Keep the map sorted for the binary-search lookups.
+        self.unicode_map.sort_unstable_by_key(|(u, _)| *u);
     }
 
     /// Fill in the block-element range (U+2580..=U+2593) the loaded font lacks.
@@ -324,6 +386,7 @@ impl VgaWriter {
             sgr_fg: None,
             sgr_bg: None,
             sgr: SgrState::new(),
+            ansi: AnsiState::Ground,
             font: &[],
             font_info: FontInfo {
                 glyph_count: 0,
@@ -375,6 +438,9 @@ impl VgaWriter {
         let Some(font_info) = parse_psf(FONT_PSF) else {
             return false;
         };
+        if font_info.glyph_w == 0 || font_info.glyph_h == 0 {
+            return false;
+        }
         let status_bar_height = font_info.glyph_h;
         let hud_height = super::boot_progress::band_height(fb_height, font_info.glyph_h);
         let text_height = fb_height.saturating_sub(status_bar_height + hud_height);
@@ -496,28 +562,26 @@ impl VgaWriter {
 
     /// Performs the unpack color operation.
     pub(crate) fn unpack_color(&self, value: u32) -> RgbColor {
-        /// Performs the unscale operation.
-        fn unscale(v: u32, bits: u8) -> u8 {
-            if bits == 0 {
+        /// Extract one channel, tolerating malformed firmware mask sizes.
+        fn channel(value: u32, shift: u8, bits: u8) -> u8 {
+            if bits == 0 || shift >= 32 {
                 return 0;
             }
-            let max = (1u32 << bits) - 1;
-            ((v * 255) / max) as u8
+            let mask = if bits >= 32 {
+                u32::MAX
+            } else {
+                (1u32 << bits) - 1
+            };
+            let raw = (value >> shift) & mask;
+            let max = mask as u64;
+            ((raw as u64 * 255) / max) as u8
         }
 
-        let r = unscale(
-            (value >> self.fmt.red_shift) & ((1u32 << self.fmt.red_size) - 1),
-            self.fmt.red_size,
-        );
-        let g = unscale(
-            (value >> self.fmt.green_shift) & ((1u32 << self.fmt.green_size) - 1),
-            self.fmt.green_size,
-        );
-        let b = unscale(
-            (value >> self.fmt.blue_shift) & ((1u32 << self.fmt.blue_size) - 1),
-            self.fmt.blue_size,
-        );
-        RgbColor::new(r, g, b)
+        RgbColor::new(
+            channel(value, self.fmt.red_shift, self.fmt.red_size),
+            channel(value, self.fmt.green_shift, self.fmt.green_size),
+            channel(value, self.fmt.blue_shift, self.fmt.blue_size),
+        )
     }
 
     /// Sets color.
@@ -1026,50 +1090,23 @@ impl VgaWriter {
                 }
                 self.hw_fence();
             } else {
-                // 24bpp: convert row-by-row to packed bytes, then bulk-copy.
-                // Stack buffer avoids heap allocation; falls back to heap
-                // for resolutions wider than 4K (3840 px).
-                let row_bytes = region.w * 3;
-                const MAX_STACK_ROW: usize = 3840 * 3;
-                if row_bytes <= MAX_STACK_ROW {
-                    let mut row_buf = [0u8; MAX_STACK_ROW];
-                    for y in region.y..(region.y + region.h) {
-                        let src_row = y * fb_width + region.x;
-                        for x in 0..region.w {
-                            let packed = unsafe { *buf_ptr.add(src_row + x) };
-                            let off = x * 3;
-                            row_buf[off] = packed as u8;
-                            row_buf[off + 1] = (packed >> 8) as u8;
-                            row_buf[off + 2] = (packed >> 16) as u8;
-                        }
-                        let dst_off = y * pitch + region.x * 3;
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(
-                                row_buf.as_ptr(),
-                                fb_addr.add(dst_off),
-                                row_bytes,
-                            );
-                        }
-                    }
-                } else {
-                    let mut row_buf = alloc::vec![0u8; row_bytes];
-                    for y in region.y..(region.y + region.h) {
-                        let src_row = y * fb_width + region.x;
-                        for x in 0..region.w {
-                            let packed = unsafe { *buf_ptr.add(src_row + x) };
-                            let off = x * 3;
-                            row_buf[off] = packed as u8;
-                            row_buf[off + 1] = (packed >> 8) as u8;
-                            row_buf[off + 2] = (packed >> 16) as u8;
-                        }
-                        let dst_off = y * pitch + region.x * 3;
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(
-                                row_buf.as_ptr(),
-                                fb_addr.add(dst_off),
-                                row_bytes,
-                            );
-                        }
+                // 24bpp: widen the back-buffer pixels straight into the
+                // framebuffer row. Sequential stores keep the write-combining
+                // buffers fed and avoid the intermediate row copy (which
+                // lowered to `rep movsb`).
+                for y in region.y..(region.y + region.h) {
+                    let src_row = y * fb_width + region.x;
+                    // SAFETY: `src_row..src_row+region.w` is inside the back
+                    // buffer; the destination span is inside the mapped row.
+                    let colors =
+                        unsafe { core::slice::from_raw_parts(buf_ptr.add(src_row), region.w) };
+                    let dst_off = y * pitch + region.x * 3;
+                    unsafe {
+                        crate::arch::x86_64::vga::fastfb::store_row(
+                            fb_addr.add(dst_off),
+                            3,
+                            colors,
+                        );
                     }
                 }
             }
@@ -1360,10 +1397,9 @@ impl VgaWriter {
         self.text_cursor_save_hw();
         self.text_cursor_draw_hw();
         self.cursor.tc_visible = true;
-        // Present immediately so the cursor is always visible after this call.
-        // Using present() instead of present_if_due() avoids the race where
-        // vgabuf_flush_to_framebuffer presents between draw and next blink.
-        self.present();
+        // Publish through the normal cadence gate: a full present per
+        // keystroke bypasses the frame budget for no visible benefit.
+        self.request_present();
     }
 
     /// Performs the hide text cursor operation on the writer.
@@ -1507,12 +1543,11 @@ impl VgaWriter {
             if row < end_row {
                 bytes.push(b'\n');
             }
+            if bytes.len() >= CLIPBOARD_CAP {
+                break;
+            }
         }
-        if let Some(mut clip) = CLIPBOARD.try_lock() {
-            let n = bytes.len().min(CLIPBOARD_CAP);
-            clip.0[..n].copy_from_slice(&bytes[..n]);
-            clip.1 = n;
-        }
+        clipboard_store(&bytes);
     }
 
     /// Performs the clear selection operation.
@@ -1558,14 +1593,16 @@ impl VgaWriter {
                 // SAFETY: row `y` of the mapped framebuffer is `fw` pixels wide.
                 self.hw_fill_row(unsafe { base.add(y * pitch) }, packed, fw);
             }
-            self.hw_fence();
-        } else {
+        } else if self.fmt.bpp == 24 {
+            let canvas = self.can();
+            let pitch = canvas.pitch;
+            let base = canvas.addr;
             for y in 0..fh {
-                for x in 0..fw {
-                    self.write_hw_pixel_packed(x, y, packed);
-                }
+                // SAFETY: row `y` of the mapped framebuffer is `fw` pixels wide.
+                unsafe { super::fastfb::fill_pixels(base.add(y * pitch), 3, packed, fw) };
             }
         }
+        self.hw_fence();
         self.col = 0;
         self.row = 0;
         self.repaint_hud();
@@ -1678,9 +1715,10 @@ impl VgaWriter {
         self.mark_dirty_rect(x, y, 1, 1);
     }
 
-    /// Performs the draw pixel alpha operation.
-    pub fn draw_pixel_alpha(&mut self, x: usize, y: usize, color: RgbColor, alpha: u8) {
-        self.render_pending_console();
+    /// Blend one pixel in place, without touching the dirty set.
+    ///
+    /// Callers that draw many pixels mark their bounding box once.
+    fn blend_pixel(&mut self, x: usize, y: usize, color: RgbColor, alpha: u8) {
         if !self.enabled
             || alpha == 0
             || x >= self.can().width
@@ -1691,7 +1729,6 @@ impl VgaWriter {
         }
         if alpha == 255 {
             self.put_pixel_raw(x, y, self.pack_color(color));
-            self.mark_dirty_rect(x, y, 1, 1);
             return;
         }
         let dst = self.unpack_color(self.read_pixel_packed(x, y));
@@ -1703,6 +1740,12 @@ impl VgaWriter {
             ((color.b as u16 * a + dst.b as u16 * inv + 127) / 255) as u8,
         );
         self.put_pixel_raw(x, y, self.pack_color(blended));
+    }
+
+    /// Performs the draw pixel alpha operation.
+    pub fn draw_pixel_alpha(&mut self, x: usize, y: usize, color: RgbColor, alpha: u8) {
+        self.render_pending_console();
+        self.blend_pixel(x, y, color, alpha);
         self.mark_dirty_rect(x, y, 1, 1);
     }
 
@@ -1830,13 +1873,17 @@ impl VgaWriter {
             self.fill_rect(x, y, width, height, color);
             return;
         }
-        let x_end = core::cmp::min(x.saturating_add(width), self.can().width);
-        let y_end = core::cmp::min(y.saturating_add(height), self.can().height);
-        for py in y..y_end {
-            for px in x..x_end {
-                self.draw_pixel_alpha(px, py, color, alpha);
+        let Some((sx, sy, sw, sh)) = self.clipped_rect(x, y, width, height) else {
+            return;
+        };
+        // Blend without the per-pixel dirty merge, then mark the whole
+        // rectangle once.
+        for py in sy..sy + sh {
+            for px in sx..sx + sw {
+                self.blend_pixel(px, py, color, alpha);
             }
         }
+        self.mark_dirty_rect(sx, sy, sw, sh);
     }
 
     /// Performs the blit rgb operation.
@@ -1863,16 +1910,22 @@ impl VgaWriter {
 
         let fmt = self.fmt;
         if self.draw_to_back_buffer() {
+            let Some((sx, sy, sw, sh)) = self.clipped_rect(dst_x, dst_y, src_width, src_height)
+            else {
+                return true;
+            };
+            let src_x0 = sx - dst_x;
+            let src_y0 = sy - dst_y;
             let fb_width = self.can().width;
             let wrote = self
                 .canm()
                 .back_buffer
                 .as_mut()
                 .map(|buf| {
-                    for row in 0..copy_h {
-                        let src_row = row * src_width;
-                        let dst_row = (dst_y + row) * fb_width + dst_x;
-                        for col in 0..copy_w {
+                    for row in 0..sh {
+                        let src_row = (src_y0 + row) * src_width + src_x0;
+                        let dst_row = (sy + row) * fb_width + sx;
+                        for col in 0..sw {
                             buf[dst_row + col] = fmt.pack_rgb(
                                 pixels[src_row + col].r,
                                 pixels[src_row + col].g,
@@ -1883,7 +1936,7 @@ impl VgaWriter {
                 })
                 .is_some();
             if wrote {
-                self.mark_dirty_rect(dst_x, dst_y, copy_w, copy_h);
+                self.mark_dirty_rect(sx, sy, sw, sh);
                 return true;
             }
         }
@@ -1940,16 +1993,22 @@ impl VgaWriter {
 
         let fmt = self.fmt;
         if self.draw_to_back_buffer() {
+            let Some((sx, sy, sw, sh)) = self.clipped_rect(dst_x, dst_y, src_width, src_height)
+            else {
+                return true;
+            };
+            let src_x0 = sx - dst_x;
+            let src_y0 = sy - dst_y;
             let fb_width = self.can().width;
             let wrote = self
                 .canm()
                 .back_buffer
                 .as_mut()
                 .map(|buf| {
-                    for row in 0..copy_h {
-                        let src_base = row * src_width * 3;
-                        let dst_row = (dst_y + row) * fb_width + dst_x;
-                        for col in 0..copy_w {
+                    for row in 0..sh {
+                        let src_base = (src_y0 + row) * src_width * 3 + src_x0 * 3;
+                        let dst_row = (sy + row) * fb_width + sx;
+                        for col in 0..sw {
                             let i = src_base + col * 3;
                             buf[dst_row + col] = fmt.pack_rgb(bytes[i], bytes[i + 1], bytes[i + 2]);
                         }
@@ -1957,7 +2016,7 @@ impl VgaWriter {
                 })
                 .is_some();
             if wrote {
-                self.mark_dirty_rect(dst_x, dst_y, copy_w, copy_h);
+                self.mark_dirty_rect(sx, sy, sw, sh);
                 return true;
             }
         }
@@ -2035,11 +2094,8 @@ impl VgaWriter {
                 let a = ((sa as u16 * global_alpha as u16 + 127) / 255) as u8;
                 let dx = sx + col;
                 let dy = sy + row;
-                if a == 255 {
-                    self.put_pixel_raw(dx, dy, self.pack_color(RgbColor::new(r, g, b)));
-                } else if a != 0 {
-                    self.draw_pixel_alpha(dx, dy, RgbColor::new(r, g, b), a);
-                }
+                // One dirty-rect merge for the whole sprite, below.
+                self.blend_pixel(dx, dy, RgbColor::new(r, g, b), a);
             }
         }
         self.mark_dirty_rect(sx, sy, sw, sh);
@@ -2103,8 +2159,7 @@ impl VgaWriter {
         if ch.is_ascii() && (ch as usize) < self.font_info.glyph_count {
             return true;
         }
-        let cp = ch as u32;
-        self.unicode_map.iter().any(|(u, _)| *u == cp)
+        self.unicode_glyph(ch as u32).is_some()
     }
 
     /// Performs the glyph index for char operation.
@@ -2116,11 +2171,11 @@ impl VgaWriter {
             }
         }
         let cp = ch as u32;
-        if let Some((_, glyph)) = self.unicode_map.iter().find(|(u, _)| *u == cp) {
-            return *glyph;
+        if let Some(glyph) = self.unicode_glyph(cp) {
+            return glyph;
         }
-        if let Some((_, glyph)) = self.unicode_map.iter().find(|(u, _)| *u == ('?' as u32)) {
-            return *glyph;
+        if let Some(glyph) = self.unicode_glyph('?' as u32) {
+            return glyph;
         }
         if ('?' as usize) < self.font_info.glyph_count {
             return '?' as usize;
@@ -2149,7 +2204,14 @@ impl VgaWriter {
         };
         let mask_ptr = mask.as_ptr();
 
+        let clip_x_end = self.clip.x.saturating_add(self.clip.w);
+        let clip_y_end = self.clip.y.saturating_add(self.clip.h);
+        let fully_in_clip = pixel_x >= self.clip.x
+            && pixel_y >= self.clip.y
+            && pixel_x.saturating_add(gw) <= clip_x_end
+            && pixel_y.saturating_add(gh) <= clip_y_end;
         if self.draw_to_back_buffer()
+            && fully_in_clip
             && pixel_x + gw <= self.can().width
             && pixel_y + gh <= self.can().height
         {
@@ -2187,7 +2249,8 @@ impl VgaWriter {
             let base = self.can().addr;
             let clip_x2 = self.clip.x.saturating_add(self.clip.w).min(fw);
             let clip_y2 = self.clip.y.saturating_add(self.clip.h).min(fh);
-            let full_x = gw <= MAX_GLYPH_W
+            let full_x = !self.draw_to_back_buffer()
+                && gw <= MAX_GLYPH_W
                 && stride_ok
                 && pixel_x >= self.clip.x
                 && pixel_x.saturating_add(gw) <= clip_x2;
@@ -2250,7 +2313,13 @@ impl VgaWriter {
         height: usize,
         bg: u32,
     ) {
+        let clip_x_end = self.clip.x.saturating_add(self.clip.w);
+        let clip_y_end = self.clip.y.saturating_add(self.clip.h);
         if self.draw_to_back_buffer()
+            && pixel_x >= self.clip.x
+            && pixel_y >= self.clip.y
+            && pixel_x.saturating_add(width) <= clip_x_end
+            && pixel_y.saturating_add(height) <= clip_y_end
             && pixel_x + width <= self.can().width
             && pixel_y + height <= self.can().height
         {
@@ -2308,7 +2377,9 @@ impl VgaWriter {
         } else {
             0
         };
-        self.col = last_len.min(self.cols);
+        // Keep the live column addressable: `col == cols` would make the
+        // next character overflow into a new row.
+        self.col = last_len.min(self.cols.saturating_sub(1));
     }
 
     pub(crate) fn selection_colors_for_cell(
@@ -2474,36 +2545,51 @@ impl VgaWriter {
     }
 
     pub(crate) fn ensure_back_buffer_for_viewport(&mut self) {
-        let canvas = self.can();
-        if canvas.back_buffer.is_none() {
-            let total = canvas.width.saturating_mul(canvas.height);
-            if total > 0 {
-                let mut buf = alloc::vec![0u32; total];
-                // Sync back buffer from hardware so content written directly
-                // (e.g. status bar during boot) survives present().
-                if self.enabled && !canvas.addr.is_null() {
-                    if self.fmt.bpp == 32 {
-                        unsafe {
-                            for y in 0..canvas.height {
-                                core::ptr::copy_nonoverlapping(
-                                    canvas.addr.add(y * canvas.pitch),
-                                    buf.as_mut_ptr().add(y * canvas.width) as *mut u8,
-                                    canvas.width * 4,
-                                );
-                            }
-                        }
-                    } else {
-                        for y in 0..canvas.height {
-                            for x in 0..canvas.width {
-                                buf[y * canvas.width + x] = self.read_hw_pixel_packed(x, y);
-                            }
-                        }
-                    }
+        if self.can().back_buffer.is_some() {
+            return;
+        }
+        let total = self.can().width.saturating_mul(self.can().height);
+        if total == 0 {
+            return;
+        }
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(total).is_err() {
+            // Out of memory: keep drawing directly to the framebuffer instead
+            // of aborting while holding the console lock.
+            return;
+        }
+        let (fw, fh, pitch, addr) = {
+            let canvas = self.can();
+            (canvas.width, canvas.height, canvas.pitch, canvas.addr)
+        };
+        // Sync back buffer from hardware so content written directly
+        // (e.g. status bar during boot) survives present().
+        if !self.enabled || addr.is_null() {
+            buf.resize(total, 0);
+        } else if self.lite_mode() {
+            // Lite mode owns the screen and has just cleared it, so there is
+            // nothing worth preserving. Reading every pixel back from the
+            // (possibly uncached) framebuffer costs a full panel round-trip.
+            buf.resize(total, self.bg);
+        } else if self.fmt.bpp == 32 {
+            buf.resize(total, 0);
+            unsafe {
+                for y in 0..fh {
+                    core::ptr::copy_nonoverlapping(
+                        addr.add(y * pitch),
+                        buf.as_mut_ptr().add(y * fw) as *mut u8,
+                        fw * 4,
+                    );
                 }
-                let _ = canvas;
-                self.canm().back_buffer = Some(buf);
+            }
+        } else {
+            for y in 0..fh {
+                for x in 0..fw {
+                    buf.push(self.read_hw_pixel_packed(x, y));
+                }
             }
         }
+        self.canm().back_buffer = Some(buf);
     }
 
     pub(crate) fn begin_viewport_render(&mut self) -> (bool, bool) {
@@ -2687,17 +2773,38 @@ impl VgaWriter {
         let gw = self.font_info.glyph_w;
         let gh = self.font_info.glyph_h;
         let max_cols = max_width.map(|w| core::cmp::max(1, w / gw));
-        let lines = self.layout_text_lines(text, wrap, max_cols);
 
+        // Same wrapping rules as `layout_text_lines`, counted in place: no
+        // per-line allocation just to measure.
+        let wrap_cols = max_cols.filter(|&c| c > 0);
+        let mut line_count = 0usize;
         let mut max_line_cols = 0usize;
-        for line in &lines {
-            max_line_cols = core::cmp::max(max_line_cols, line.len());
+        let mut current = 0usize;
+        for ch in text.chars() {
+            if ch == '\n' {
+                line_count += 1;
+                max_line_cols = max_line_cols.max(current);
+                current = 0;
+                continue;
+            }
+            if wrap {
+                if let Some(cols) = wrap_cols {
+                    if current >= cols {
+                        line_count += 1;
+                        max_line_cols = max_line_cols.max(current);
+                        current = 0;
+                    }
+                }
+            }
+            current += 1;
         }
+        line_count += 1;
+        max_line_cols = max_line_cols.max(current);
 
         TextMetrics {
             width: max_line_cols * gw,
-            height: lines.len() * gh,
-            lines: lines.len(),
+            height: line_count * gh,
+            lines: line_count,
         }
     }
 
@@ -2898,67 +3005,86 @@ impl VgaWriter {
     /// Writes bytes (render only : does NOT present or draw scrollbar).
     /// Call `flush_display()` after a batch of writes to present.
     pub(crate) fn write_bytes(&mut self, s: &str) {
+        // Enter the viewport render path for the duration of the write. The
+        // canvas flags are intentionally left set afterwards: console output
+        // keeps the back-buffer pipeline active for later frames.
         self.begin_viewport_render();
         // Decode UTF-8 properly; swallow ANSI control sequences instead of
-        // rendering their bytes as glyphs.
-        let mut chars = s.chars();
-        while let Some(ch) = chars.next() {
-            if ch == '\u{1b}' {
-                match chars.next() {
-                    // CSI: ESC [ ... final byte in @..~
-                    Some('[') => {
-                        let mut params = [0u8; 16];
-                        let mut plen = 0usize;
-                        let mut valid = true;
-                        let mut final_byte = None;
-                        for c in chars.by_ref() {
-                            if c >= '@' && c <= '~' {
-                                final_byte = Some(c);
-                                break;
-                            }
-                            if c == ';' || c.is_ascii_digit() {
-                                if plen < params.len() {
-                                    params[plen] = c as u8;
-                                    plen += 1;
-                                } else {
-                                    valid = false;
-                                }
-                            } else {
-                                // Intermediates/private markers are not SGR.
-                                valid = false;
-                            }
-                        }
-                        if valid && final_byte == Some('m') {
-                            if self.sgr.apply(&params[..plen]) {
-                                let (fg, bg) = (self.sgr.fg(), self.sgr.bg());
-                                self.sgr_fg =
-                                    fg.map(|c| self.pack_color(RgbColor::new(c.r, c.g, c.b)));
-                                self.sgr_bg =
-                                    bg.map(|c| self.pack_color(RgbColor::new(c.r, c.g, c.b)));
-                            }
-                        }
-                    }
-                    // OSC: ESC ] ... BEL or ESC \
-                    Some(']') => {
-                        while let Some(c) = chars.next() {
-                            if c == '\u{7}' {
-                                break;
-                            }
-                            if c == '\u{1b}' {
-                                let _ = chars.next();
-                                break;
-                            }
-                        }
-                    }
-                    // Two-byte escape or lone ESC: drop both.
-                    Some(_) | None => {}
-                }
-                continue;
-            }
-            self.write_char(ch);
+        // rendering their bytes as glyphs. The parser state lives in the
+        // writer so a sequence split across fragments still works.
+        for ch in s.chars() {
+            self.feed_char(ch);
         }
         if self.draw_to_back_buffer() && (self.console_pending || self.can().dirty.len != 0) {
             self.canm().present_pending = true;
+        }
+    }
+
+    /// Feed one character through the persistent ANSI state machine.
+    fn feed_char(&mut self, ch: char) {
+        match self.ansi {
+            AnsiState::Ground => {
+                if ch == '\u{1b}' {
+                    self.ansi = AnsiState::Esc;
+                } else {
+                    self.write_char(ch);
+                }
+            }
+            AnsiState::Esc => {
+                self.ansi = match ch {
+                    // CSI: ESC [ ... final byte in @..~
+                    '[' => AnsiState::Csi {
+                        params: [0u8; 16],
+                        len: 0,
+                        valid: true,
+                    },
+                    // OSC: ESC ] ... BEL or ESC \
+                    ']' => AnsiState::Osc,
+                    // Two-byte escape or lone ESC: drop both.
+                    _ => AnsiState::Ground,
+                };
+            }
+            AnsiState::Csi {
+                mut params,
+                mut len,
+                mut valid,
+            } => {
+                if ('@'..='~').contains(&ch) {
+                    if valid && ch == 'm' && self.sgr.apply(&params[..len]) {
+                        let (fg, bg) = (self.sgr.fg(), self.sgr.bg());
+                        self.sgr_fg = fg.map(|c| self.pack_color(RgbColor::new(c.r, c.g, c.b)));
+                        self.sgr_bg = bg.map(|c| self.pack_color(RgbColor::new(c.r, c.g, c.b)));
+                    }
+                    self.ansi = AnsiState::Ground;
+                } else {
+                    if ch == ';' || ch.is_ascii_digit() {
+                        if len < params.len() {
+                            params[len] = ch as u8;
+                            len += 1;
+                        } else {
+                            valid = false;
+                        }
+                    } else {
+                        // Intermediates/private markers are not SGR.
+                        valid = false;
+                    }
+                    self.ansi = AnsiState::Csi { params, len, valid };
+                }
+            }
+            AnsiState::Osc => {
+                self.ansi = match ch {
+                    '\u{7}' => AnsiState::Ground,
+                    '\u{1b}' => AnsiState::OscEsc,
+                    _ => AnsiState::Osc,
+                };
+            }
+            AnsiState::OscEsc => {
+                self.ansi = match ch {
+                    '\\' => AnsiState::Ground,
+                    '\u{1b}' => AnsiState::OscEsc,
+                    _ => AnsiState::Osc,
+                };
+            }
         }
     }
 
@@ -2992,6 +3118,19 @@ impl VgaWriter {
         }
         // Clear first: drawing primitives below may call this ordering barrier.
         self.console_pending = false;
+        // Console text is not a widget: a clip rect set by a UI panel must not
+        // swallow the pending log lines.
+        let saved_clip = self.clip;
+        let (full_w, full_h) = {
+            let canvas = self.can();
+            (canvas.width, canvas.height)
+        };
+        self.clip = ClipRect {
+            x: 0,
+            y: 0,
+            w: full_w,
+            h: full_h,
+        };
         let text_visible = self.cursor.tc_visible;
         if text_visible {
             self.text_cursor_erase_hw();
@@ -3024,9 +3163,13 @@ impl VgaWriter {
         }
         // Compose overlays into the completed frame, before present copies it.
         if text_visible {
+            // The cursor must follow the text written since the last frame.
+            self.cursor.tc_col = self.col.min(self.cols.saturating_sub(1));
+            self.cursor.tc_row = self.row.min(self.rows.saturating_sub(1));
             self.text_cursor_save_hw();
             self.text_cursor_draw_hw();
         }
+        self.clip = saved_clip;
     }
 
     // =============================================================
@@ -3038,8 +3181,10 @@ impl VgaWriter {
     /// Mirror a typed character into the scrollback buffer.
     pub(crate) fn sb_mirror_char(&mut self, c: char) {
         let cols = self.cols;
-        let fg = self.fg;
-        let bg = self.bg;
+        // Mirror the colours actually shown on screen: ANSI overrides win
+        // over the base palette, as they do in `queue_console_glyph`.
+        let fg = self.sgr_fg.unwrap_or(self.fg);
+        let bg = self.sgr_bg.unwrap_or(self.bg);
         let rows = self.rows;
         self.sb.mirror_char(c, cols, fg, bg, rows);
     }

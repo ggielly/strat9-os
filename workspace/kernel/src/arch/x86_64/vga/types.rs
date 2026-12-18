@@ -283,7 +283,7 @@ pub struct TerminalWidget {
     pub bg: RgbColor,
     pub border: RgbColor,
     pub max_lines: usize,
-    lines: Vec<TerminalLine>,
+    lines: alloc::collections::VecDeque<TerminalLine>,
 }
 
 impl TerminalWidget {
@@ -296,7 +296,7 @@ impl TerminalWidget {
             bg: RgbColor::new(0x0F, 0x14, 0x1B),
             border: RgbColor::new(0x3D, 0x52, 0x66),
             max_lines: core::cmp::max(1, max_lines),
-            lines: Vec::new(),
+            lines: alloc::collections::VecDeque::new(),
         }
     }
 
@@ -314,9 +314,9 @@ impl TerminalWidget {
     /// Performs the push colored line operation.
     fn push_colored_line(&mut self, text: &str, fg: RgbColor) {
         if self.lines.len() >= self.max_lines {
-            self.lines.remove(0);
+            self.lines.pop_front();
         }
-        self.lines.push(TerminalLine {
+        self.lines.push_back(TerminalLine {
             text: String::from(text),
             fg,
         });
@@ -461,19 +461,25 @@ pub struct PixelFormat {
 
 impl PixelFormat {
     pub(crate) fn pack_rgb(&self, r: u8, g: u8, b: u8) -> u32 {
-        fn scale(v: u8, bits: u8) -> u32 {
-            if bits == 0 {
-                0
-            } else if bits >= 8 {
-                (v as u32) << (bits - 8)
+        /// Scale 8-bit to `bits` and place at `shift`.
+        ///
+        /// Firmware-supplied mask sizes are clamped: a shift of 32 or more is
+        /// undefined and would panic on a debug kernel.
+        fn channel(v: u8, bits: u8, shift: u8) -> u32 {
+            if bits == 0 || shift >= 32 {
+                return 0;
+            }
+            let scaled = if bits >= 8 {
+                (v as u32) << (bits - 8).min(31)
             } else {
                 (v as u32) >> (8 - bits)
-            }
+            };
+            scaled << shift
         }
 
-        (scale(r, self.red_size) << self.red_shift)
-            | (scale(g, self.green_size) << self.green_shift)
-            | (scale(b, self.blue_size) << self.blue_shift)
+        channel(r, self.red_size, self.red_shift)
+            | channel(g, self.green_size, self.green_shift)
+            | channel(b, self.blue_size, self.blue_shift)
     }
 }
 

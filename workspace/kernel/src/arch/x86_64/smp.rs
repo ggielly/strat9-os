@@ -59,6 +59,11 @@ pub const TRAMPOLINE_PHYS_ADDR: u64 = 0x8000;
 /// entries (32 KiB .bss); IDs above this are simply skipped.
 const MAX_APIC_IDS: usize = 4096;
 
+// Must match `.set SMP_MAX_APIC_IDS, 4096` in the trampoline below: the stub
+// refuses APIC IDs outside the table, so a drift here would silently stop
+// booting some APs (or index past the table from asm).
+const _: () = assert!(MAX_APIC_IDS == 4096);
+
 /// Per-APIC-ID kernel stack top, read by the 64-bit trampoline stub.
 ///
 /// Each AP indexes this table with its own APIC ID, so a late AP can never
@@ -702,6 +707,8 @@ pub fn init() -> Result<usize, &'static str> {
     BARRIER_TARGET.store(0, Ordering::Release);
     BOOT_WINDOW_CLOSED.store(false, Ordering::SeqCst);
     TRAMPOLINE_RETIRED.store(false, Ordering::SeqCst);
+    // APs must not enter the scheduler before the BSP has initialized it.
+    AP_SCHED_GATE_OPEN.store(false, Ordering::Release);
 
     let madt_info = madt::parse_madt().ok_or("MADT not available")?;
     let bsp_apic_id = apic::lapic_id();
@@ -747,7 +754,6 @@ pub fn init() -> Result<usize, &'static str> {
     }
     crate::serial_println!("[smp] init: max APIC id seen = {}", max_apic_id);
 
-    let mut stack_tops = [0u64; MAX_APIC_IDS];
     let cr3_phys = crate::memory::paging::kernel_l4_phys().as_u64();
     let mut targets: Vec<u32> = Vec::new();
     let mut expected: usize = 1;
@@ -805,7 +811,6 @@ pub fn init() -> Result<usize, &'static str> {
         // Zero only the usable range; the guard page is already unmapped.
         unsafe { core::ptr::write_bytes(stack_base as *mut u8, 0, stack_size) };
 
-        stack_tops[apic_id as usize] = stack_top;
         // Publish this AP's stack into the per-APIC table read by the 64-bit
         // stub, so a late AP can never observe another AP's stack.
         AP_STACK_TOPS[apic_id as usize].store(stack_top, Ordering::Release);
@@ -839,8 +844,7 @@ pub fn init() -> Result<usize, &'static str> {
     // The legacy +8 slot is kept for the first target only (diagnostic/back-compat).
     let first_stack_top = targets
         .first()
-        .and_then(|id| stack_tops.get(*id as usize))
-        .copied()
+        .map(|id| AP_STACK_TOPS[*id as usize].load(Ordering::Acquire))
         .unwrap_or(0);
     copy_trampoline(cr3_phys, first_stack_top)?;
     crate::serial_println!(
@@ -1024,13 +1028,10 @@ fn read_apic_id_cpuid() -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn smp_main() -> ! {
     // Read APIC ID first : needed to find our per-CPU state.
-    // Diagnostics use the raw E9 port path (no UART lock, no reprogramming).
-    let apic_id: u32;
-    {
-        crate::serial_force_println!("[smp][ap] entered smp_main");
-        apic_id = read_apic_id_cpuid();
-        crate::serial_force_println!("[smp][ap] cpuid apic_id={}", apic_id);
-    }
+    // No GS-relative access is allowed until `init_gs_base` below: the AP's
+    // IA32_GS_BASE is not ours yet, while `current_cpu_index()` takes its
+    // `gs:[0]` fast path as soon as the BSP has initialized its own GS.
+    let apic_id = read_apic_id_cpuid();
 
     // Signal BSP that this AP has reached Rust and consumed its stack.
     // Must happen immediately : before any per-CPU init that might fail.
@@ -1059,6 +1060,13 @@ pub extern "C" fn smp_main() -> ! {
     // ring-0 → ring-3 transition.
 
     crate::arch::x86_64::percpu::init_gs_base(cpu_index);
+
+    // Safe from here: GS-relative per-CPU accesses resolve to this CPU.
+    crate::serial_force_println!(
+        "[smp][ap] entered smp_main apic_id={} cpu_index={}",
+        apic_id,
+        cpu_index
+    );
 
     crate::arch::x86_64::tss::init_cpu(cpu_index);
     crate::arch::x86_64::gdt::init_cpu(cpu_index);

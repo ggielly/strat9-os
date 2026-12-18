@@ -289,6 +289,15 @@ pub trait Scheme: Send + Sync {
         Err(SyscallError::NotImplemented)
     }
 
+    /// Apply changed open flags (fcntl `F_SETFL`) to an open handle.
+    ///
+    /// Schemes that interpret `O_NONBLOCK`/`O_APPEND` per handle (pipes, for
+    /// example) override this; the default is a no-op because most schemes
+    /// read the flags from the `OpenFile` they were handed.
+    fn set_flags(&self, _file_id: u64, _flags: OpenFlags) -> Result<(), SyscallError> {
+        Ok(())
+    }
+
     /// Report readiness for one open file.
     ///
     /// `events` is a `WAIT_EVENT_*` mask; the returned mask uses the same bits
@@ -480,7 +489,15 @@ impl IpcScheme {
 
         let port = crate::ipc::port::get_port(self.port_id).ok_or(SyscallError::BadHandle)?;
         let port_owner = port.owner;
-        port.send(msg).map_err(|_| SyscallError::BadHandle)?;
+        // Register the reply slot *before* the send: a server that answers
+        // immediately would otherwise find no slot and the reply would be
+        // rejected (see `reply::register_sync_call`).
+        crate::ipc::reply::register_sync_call(task_id, port_owner)
+            .map_err(|_| SyscallError::Busy)?;
+        if port.send(msg).is_err() {
+            crate::ipc::reply::cancel_reply(task_id);
+            return Err(SyscallError::BadHandle);
+        }
         // Drop the Arc before blocking so we don't hold the port alive across
         // a potentially long sleep.
         drop(port);
@@ -804,12 +821,16 @@ impl Scheme for IpcScheme {
             // removed by `BulkHandle::drop`.
             let _ = self.call(encode_bulk_teardown(file_id));
         }
-        let msg = Self::build_close_msg(file_id);
-        let reply = self.call(msg)?;
-        Self::parse_status(&reply)?;
+        let result = (|| {
+            let msg = Self::build_close_msg(file_id);
+            let reply = self.call(msg)?;
+            Self::parse_status(&reply)
+        })();
+        // Always release the bookkeeping, even if the server is gone or the
+        // close timed out: otherwise the maps grow without bound.
         self.take_open_flags(file_id);
         self.open_file_sizes.lock().remove(&file_id);
-        Ok(())
+        result
     }
 
     /// Creates file.
@@ -845,8 +866,16 @@ impl Scheme for IpcScheme {
         const MAX_READDIR_ENTRIES: usize = 8192;
         let mut cursor: u16 = 0;
         let mut entries = Vec::new();
+        let mut rounds = 0usize;
 
         loop {
+            rounds += 1;
+            if rounds > 1024 {
+                // A buggy or hostile server could otherwise keep the cursor
+                // protocol alive for up to 64K round trips (each with a 15 s
+                // timeout).
+                return Err(SyscallError::IoError);
+            }
             let msg = Self::build_readdir_msg(file_id, cursor);
             let reply = self.call(msg)?;
             Self::parse_status(&reply)?;
@@ -956,8 +985,9 @@ impl IpcScheme {
 pub struct KernelScheme {
     /// Files indexed by path => (id, base, len).
     files: SpinLock<BTreeMap<String, (u64, *const u8, usize)>>,
-    /// Reverse lookup: file_id => path name.
-    by_id: SpinLock<BTreeMap<u64, String>>,
+    /// Reverse lookup: file_id => (base, len). Avoids a second lock and a
+    /// String clone on every read.
+    by_id: SpinLock<BTreeMap<u64, (*const u8, usize)>>,
 }
 
 // SAFETY: KernelScheme only stores kernel-static pointers that are valid
@@ -981,14 +1011,13 @@ impl KernelScheme {
         self.files
             .lock()
             .insert(String::from(path), (id, base, len));
-        self.by_id.lock().insert(id, String::from(path));
+        self.by_id.lock().insert(id, (base, len));
     }
 
     /// Returns (id, base, len) for a given file_id.
     fn get_by_id(&self, file_id: u64) -> Option<(u64, *const u8, usize)> {
-        let name = self.by_id.lock().get(&file_id)?.clone();
-        let entry = self.files.lock().get(&name).cloned()?;
-        Some(entry)
+        let (base, len) = self.by_id.lock().get(&file_id).copied()?;
+        Some((file_id, base, len))
     }
 
     /// Returns the bytes of a registered static kernel file.

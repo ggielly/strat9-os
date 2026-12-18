@@ -33,6 +33,12 @@ pub struct Canvas {
     bg: RgbColor,
 }
 
+// `Canvas` is a convenience facade: every method acquires the global
+// `VGA_WRITER` lock for the duration of one primitive. It must therefore not
+// be used from inside a `with_writer` closure (that would self-deadlock on the
+// same `spin::Mutex`); code already holding the writer should call the
+// `VgaWriter` methods directly.
+
 impl Default for Canvas {
     /// Builds a default instance.
     fn default() -> Self {

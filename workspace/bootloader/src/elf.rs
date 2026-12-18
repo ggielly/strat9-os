@@ -182,10 +182,16 @@ impl Elf64Info {
         self.phys_end - self.phys_base
     }
 
-    /// Exact zero-fill tail of the final PT_LOAD (the linker emits a separate BSS).
+    /// The exact zero-fill tail of the final PT_LOAD (the linker emits a separate BSS).
     /// All earlier zero-fill tails are still cleared independently by load_into.
     pub fn bss_range(&self) -> (u64, u64) {
-        let last = &self.segments[self.segment_count - 1];
+        let Some(last) = self
+            .segment_count
+            .checked_sub(1)
+            .and_then(|index| self.segments.get(index))
+        else {
+            return (0, 0);
+        };
         if last.mem_size == last.file_size {
             (0, 0)
         } else {

@@ -54,7 +54,7 @@
 //!   into one observed event, but the next event keeps the exact rate.
 //! - **update-ended**: one event at every second boundary of the host clock.
 //! - **alarm**: the alarm bytes (`0x01` seconds, `0x03` minutes, `0x05` hours,
-//!   and `0x31` day of month in this model) are compared with the guest-visible
+//!   and `0x33` day of month in this model) are compared with the guest-visible
 //!   time at the new second boundary. A byte in `0xC0..=0xFF` means **don't
 //!   care**, as on the chip: the top two bits at `11` are never produced by BCD
 //!   or 12-hour encoding, so the convention is unambiguous. The chip itself has
@@ -91,8 +91,8 @@
 //! | `0x0B` | status B | writable; enables, formats and SET |
 //! | `0x0C` | status C | event flags + computed `IRQF`; reading clears |
 //! | `0x0D` | status D | reads `0x80` (valid RAM and time) |
-//! | `0x0E..=0x7F` | CMOS RAM | writable, default `0` (except `0x31`, `0x32`) |
-//! | `0x31` | day-of-month alarm (model extension) | writable RAM, compared (don't-care bytes) |
+//! | `0x0E..=0x7F` | CMOS RAM | writable, default `0` (except `0x32`, `0x33`) |
+//! | `0x33` | day-of-month alarm (model extension) | writable RAM, compared once programmed (don't-care bytes) |
 //! | `0x32` | century | computed |
 //!
 //! # Invariants
@@ -167,7 +167,12 @@ pub const REG_STATUS_D: u8 = 0x0D;
 /// minutes and hours only). The model needs one to honour the guest-requested
 /// alarm, so it uses a spare CMOS RAM byte, next to the century register, with
 /// the same "don't care" convention as the standard alarm bytes.
-pub const REG_DAY_ALARM: u8 = 0x31;
+///
+/// The byte must not alias any firmware field: `0x31` is the extended-memory
+/// high byte written by the firmware setup (`firmware::CMOS_EXTMEM_HIGH`), so
+/// the day alarm lives at `0x33` instead. Its reset value is `0xFF` (don't
+/// care) and it is only compared once the guest has programmed it.
+pub const REG_DAY_ALARM: u8 = 0x33;
 /// Century register.
 pub const REG_CENTURY: u8 = 0x32;
 
@@ -289,6 +294,9 @@ pub struct CmosRtc {
     sub_second_remainder: u64,
     /// Phase of the periodic interrupt, in reference-clock ticks.
     periodic_accumulator: u64,
+    /// The guest wrote [`REG_DAY_ALARM`]: the day field takes part in the
+    /// alarm comparison from then on.
+    day_alarm_programmed: bool,
     /// CMOS RAM bytes; the computed registers are only mirrors of the clock.
     ram: [u8; REGISTER_COUNT],
 }
@@ -296,6 +304,11 @@ pub struct CmosRtc {
 impl CmosRtc {
     /// Creates a clock at the UNIX epoch, BCD, 24-hour, with a valid calendar.
     pub fn new() -> Self {
+        let mut ram = [0; REGISTER_COUNT];
+        // The day-of-month alarm is a model extension: start it as
+        // "don't care" so a guest that only programs seconds/minutes/hours
+        // (as on the real chip) sees its alarm fire.
+        ram[usize::from(REG_DAY_ALARM)] = ALARM_DONT_CARE_MASK | 0x3F;
         Self {
             index: 0,
             nmi_disabled: false,
@@ -306,7 +319,8 @@ impl CmosRtc {
             status_c: 0,
             sub_second_remainder: 0,
             periodic_accumulator: 0,
-            ram: [0; REGISTER_COUNT],
+            day_alarm_programmed: false,
+            ram,
         }
     }
 
@@ -546,7 +560,15 @@ impl CmosRtc {
             }
             REG_STATUS_B => self.write_status_b(value),
             REG_STATUS_C | REG_STATUS_D => {}
-            _ => self.ram[usize::from(self.index)] = value,
+            _ => {
+                if self.index == REG_DAY_ALARM {
+                    // The day field is a model extension the guest does not
+                    // know about: only compare it once it was actually
+                    // written.
+                    self.day_alarm_programmed = true;
+                }
+                self.ram[usize::from(self.index)] = value;
+            }
         }
     }
 
@@ -555,14 +577,17 @@ impl CmosRtc {
     ///
     /// Firmware configuration (floppy drive types at `0x10`, extended-memory
     /// size at `0x30`/`0x31`) is planted this way before the guest starts; the
-    /// guest may overwrite it through the normal ports afterwards.
+    /// guest may overwrite it through the normal ports afterwards. Like the
+    /// index port, only the low seven bits select a register.
     pub fn set_ram(&mut self, register: u8, value: u8) {
-        self.ram[usize::from(register)] = value;
+        self.ram[usize::from(register & !NMI_PORT_MASK)] = value;
     }
 
     /// Reads a CMOS RAM byte directly.
+    ///
+    /// Like [`Self::set_ram`], only the low seven bits of `register` are used.
     pub fn ram(&self, register: u8) -> u8 {
-        self.ram[usize::from(register)]
+        self.ram[usize::from(register & !NMI_PORT_MASK)]
     }
 
     /// Raises interrupt flags in status register C.
@@ -664,10 +689,11 @@ impl CmosRtc {
 
     /// True when the guest-visible time matches the programmed alarm.
     ///
-    /// Seconds, minutes, hours and the model's day-of-month byte are compared;
-    /// a byte in `0xC0..=0xFF` is a wildcard. The comparison uses the current
-    /// display encoding, so a guest must program the alarm bytes in the same
-    /// BCD/binary and 12/24-hour mode as the time registers.
+    /// Seconds, minutes and hours are compared, plus the model's day-of-month
+    /// byte once the guest programmed it; a byte in `0xC0..=0xFF` is a
+    /// wildcard. The comparison uses the current display encoding, so a guest
+    /// must program the alarm bytes in the same BCD/binary and 12/24-hour mode
+    /// as the time registers.
     fn alarm_matches(&self) -> bool {
         let clock = self.clock();
         let seconds = clock % 60;
@@ -683,7 +709,8 @@ impl CmosRtc {
         ) && alarm_byte_matches(
             self.ram[usize::from(REG_HOURS_ALARM)],
             self.encode_hours_value(hours),
-        ) && alarm_byte_matches(self.ram[usize::from(REG_DAY_ALARM)], self.encode(day))
+        ) && (!self.day_alarm_programmed
+            || alarm_byte_matches(self.ram[usize::from(REG_DAY_ALARM)], self.encode(day)))
     }
 }
 

@@ -84,7 +84,10 @@ pub fn exit_current_task(exit_code: i32) -> ! {
         if crate::process::get_task_ids_in_tgid(task.tgid).len() <= 1 {
             // SAFETY: last thread of the process; no other thread can
             // concurrently access the shared descriptor table.
-            unsafe { (&mut *task.process.fd_table.get()).close_all() };
+            {
+                let detached = task.process.fd_table.lock().take_all();
+                drop(detached);
+            };
 
             // -- IPC ports served by this process --
             // Tear them down now, not when the parent finally reaps the
@@ -1581,7 +1584,10 @@ pub(crate) fn cleanup_task_resources(task: &Arc<Task>) {
     }
 
     unsafe {
-        (&mut *task.process.fd_table.get()).close_all();
+        {
+            let detached = task.process.fd_table.lock().take_all();
+            drop(detached);
+        }
         let capabilities = (&*task.process.capabilities.get()).take_all();
         for capability in &capabilities {
             crate::capability::release_capability(capability, Some(task.id));

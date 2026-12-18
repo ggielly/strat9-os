@@ -356,26 +356,26 @@ impl SchedPolicyKind {
 }
 
 pub struct CurrentRuntime {
-    pub start_ticks: u64,
-    pub delta_ticks: u64,
-    pub period_delta_ticks: u64,
+    pub start_ns: u64,
+    pub delta_ns: u64,
+    pub period_delta_ns: u64,
 }
 
 impl CurrentRuntime {
     /// Creates a new instance.
     pub fn new() -> Self {
         Self {
-            start_ticks: crate::process::scheduler::ticks(),
-            delta_ticks: 0,
-            period_delta_ticks: 0,
+            start_ns: crate::process::scheduler::now_ns(),
+            delta_ns: 0,
+            period_delta_ns: 0,
         }
     }
 
     /// Performs the update operation.
     pub fn update(&mut self) {
-        let now = crate::process::scheduler::ticks();
-        self.delta_ticks = now.saturating_sub(core::mem::replace(&mut self.start_ticks, now));
-        self.period_delta_ticks += self.delta_ticks;
+        let now = crate::process::scheduler::now_ns();
+        self.delta_ns = now.saturating_sub(core::mem::replace(&mut self.start_ns, now));
+        self.period_delta_ns += self.delta_ns;
     }
 }
 

@@ -122,8 +122,20 @@ impl Notification {
     }
 
     /// Install the endpoint Arc on the notification side.
-    pub fn bind_arc(&self, ep: Arc<Endpoint>) {
-        *self.bound.lock() = Some(ep);
+    ///
+    /// A notification fans out to a single endpoint. Rebinding it to another
+    /// endpoint would silently steal the binding from the first one, so that
+    /// is refused with `EBUSY`; binding the same endpoint again is a no-op.
+    pub fn bind_endpoint(&self, ep: Arc<Endpoint>) -> Result<(), SyscallError> {
+        let mut bound = self.bound.lock();
+        if let Some(existing) = bound.as_ref() {
+            if existing.id() != ep.id() {
+                return Err(SyscallError::Busy);
+            }
+            return Ok(());
+        }
+        *bound = Some(ep);
+        Ok(())
     }
 
     /// Clear the binding if it still points at `endpoint_id`.

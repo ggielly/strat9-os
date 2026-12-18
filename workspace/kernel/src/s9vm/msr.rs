@@ -152,8 +152,14 @@ const PAT_RESET: u64 = 0x0007_0406_0007_0406;
 const PAT_TYPE_VALID: [bool; 8] = [true, true, false, false, true, true, true, true];
 /// Reset value of `IA32_APIC_BASE`: base `0xFEE0_0000`, BSP and enable bits.
 const APIC_BASE_RESET: u64 = 0x0000_0000_FEE0_0900;
-/// `IA32_APIC_BASE` bits a guest may write (base and enable/BSP/x2APIC).
-const APIC_BASE_WRITABLE: u64 = 0x000F_FFFF_FFFF_FF00;
+/// `IA32_APIC_BASE` bit 8: bootstrap-processor flag (read-only).
+const APIC_BASE_BSP: u64 = 1 << 8;
+/// `IA32_APIC_BASE` bits a guest may write: the 40-bit base (51:12), the
+/// enable bit (11) and the x2APIC bit (10). Bit 9 is reserved and bit 8 is
+/// the read-only BSP flag.
+const APIC_BASE_WRITABLE: u64 = 0x000F_FFFF_FFFF_FC00;
+/// Bits 7:3 of every `IA32_PAT` byte are reserved and must be zero.
+const PAT_RESERVED: u64 = 0x0808_0808_0808_0808;
 
 /// MSRs that are modelled and intercepted on reads and writes.
 const INTERCEPT_LIST: &[u32] = &[
@@ -408,12 +414,26 @@ impl MsrModel {
     ///
     /// `EFER.LMA` is read-only: a value that tries to change it is accepted
     /// with the current LMA preserved, because the architecture defines LMA
-    /// as processor-owned. Reserved EFER bits are rejected with
+    /// as processor-owned. Clearing `EFER.LME` while `LMA` is set is rejected
+    /// with [`MsrError::GeneralProtection`]: the architecture raises `#GP`
+    /// for that write, and accepting it would leave the vCPU in an impossible
+    /// state (`LME = 0`, `LMA = 1`) that the caller would load into the
+    /// hardware control block.
+    ///
+    /// The model does not see `CR0`, so the other half of the rule (setting
+    /// `LME` while paging is disabled) cannot be checked here: the caller must
+    /// validate it against `CR0.PG` before accepting the write.
+    ///
+    /// Every other modelled constraint is rejected with
     /// [`MsrError::GeneralProtection`].
     pub fn write(&mut self, msr: u32, value: u64) -> Result<MsrWrite, MsrError> {
         match msr {
             IA32_EFER => {
                 if value & !(EFER_WRITABLE | EFER_LMA) != 0 {
+                    return Err(MsrError::GeneralProtection);
+                }
+                // LME cannot be cleared while long mode is active.
+                if self.efer & EFER_LMA != 0 && value & EFER_LME == 0 {
                     return Err(MsrError::GeneralProtection);
                 }
                 self.efer = (value & EFER_WRITABLE) | (self.efer & EFER_LMA);
@@ -497,6 +517,9 @@ impl MsrModel {
                 Ok(MsrWrite::State)
             }
             IA32_SYSENTER_ESP => {
+                if !is_canonical(value) {
+                    return Err(MsrError::GeneralProtection);
+                }
                 self.sysenter_esp = value;
                 Ok(MsrWrite::State)
             }
@@ -508,10 +531,14 @@ impl MsrModel {
                 Ok(MsrWrite::State)
             }
             IA32_APIC_BASE => {
-                if value & !APIC_BASE_WRITABLE != 0 {
+                // Bit 8 (BSP) is read-only: a write to it is ignored rather
+                // than faulted, so it is excluded from the reserved check and
+                // preserved from the current value below.
+                if value & !(APIC_BASE_WRITABLE | APIC_BASE_BSP) != 0 {
                     return Err(MsrError::GeneralProtection);
                 }
-                self.apic_base = value & APIC_BASE_WRITABLE;
+                self.apic_base =
+                    (value & APIC_BASE_WRITABLE) | (self.apic_base & APIC_BASE_BSP);
                 Ok(MsrWrite::State)
             }
             _ => Err(MsrError::Unsupported),
@@ -532,7 +559,13 @@ pub const fn is_canonical(value: u64) -> bool {
 }
 
 /// True if every PAT memory-type field is an architectural valid type.
+///
+/// Bits 7:3 of each byte are reserved: `WRMSR` to `IA32_PAT` raises `#GP`
+/// when any of them is set, so they are rejected here too.
 fn valid_pat(value: u64) -> bool {
+    if value & PAT_RESERVED != 0 {
+        return false;
+    }
     for index in 0..8 {
         let memory_type = ((value >> (index * 8)) & 0x7) as usize;
         if !PAT_TYPE_VALID[memory_type] {

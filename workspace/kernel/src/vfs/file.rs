@@ -25,8 +25,9 @@
 //! Represents an open file with its associated scheme and current offset.
 
 use super::scheme::{DirEntry, DynScheme, FileFlags, FileStat, OpenFlags};
-use crate::{sync::SpinLock, syscall::error::SyscallError};
+use crate::syscall::error::SyscallError;
 use alloc::{string::String, vec::Vec};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 /// An open file handle.
 pub struct OpenFile {
@@ -37,9 +38,14 @@ pub struct OpenFile {
     /// Original path (for debugging).
     path: String,
     /// Current read/write offset.
-    offset: SpinLock<u64>,
-    /// Flags from open().
-    open_flags: OpenFlags,
+    ///
+    /// Atomic rather than spin-locked: `read`/`write` may block for a long
+    /// time inside the scheme (IPC call, pipe wait), and holding a spinlock
+    /// across a blocking call would freeze every other thread sharing this
+    /// file description.
+    offset: AtomicU64,
+    /// Flags from open() (mutable through fcntl F_SETFL).
+    open_flags: core::sync::atomic::AtomicU32,
     /// File properties.
     file_flags: FileFlags,
     /// Cached file size (if known).
@@ -60,52 +66,65 @@ impl OpenFile {
             scheme,
             file_id,
             path,
-            offset: SpinLock::new(0),
-            open_flags,
+            offset: AtomicU64::new(0),
+            open_flags: core::sync::atomic::AtomicU32::new(open_flags.bits()),
             file_flags,
             size,
         }
     }
 
+    /// Current open flags.
+    fn current_open_flags(&self) -> OpenFlags {
+        OpenFlags::from_bits_truncate(self.open_flags.load(Ordering::Relaxed))
+    }
+
+    /// Replace the open flags in place (fcntl F_SETFL).
+    ///
+    /// Only the flags a caller may change at runtime are accepted; the rest
+    /// (access mode, CREAT, ...) are immutable after open.
+    pub fn set_open_flags(&self, flags: OpenFlags) {
+        const CHANGEABLE: OpenFlags = OpenFlags::APPEND.union(OpenFlags::NONBLOCK);
+        let old = self.current_open_flags();
+        let merged = (old & !CHANGEABLE) | (flags & CHANGEABLE);
+        self.open_flags.store(merged.bits(), Ordering::Relaxed);
+    }
+
     /// Read from the file at current offset, advancing the offset.
     pub fn read(&self, buf: &mut [u8]) -> Result<usize, SyscallError> {
-        if !self.open_flags.contains(OpenFlags::READ) {
+        if !self.current_open_flags().contains(OpenFlags::READ) {
             return Err(SyscallError::PermissionDenied);
         }
 
-        let mut offset = self.offset.lock();
-        let bytes_read = self.scheme.read(self.file_id, *offset, buf)?;
-        *offset += bytes_read as u64;
+        let offset = self.offset.load(Ordering::Relaxed);
+        let bytes_read = self.scheme.read(self.file_id, offset, buf)?;
+        self.offset.fetch_add(bytes_read as u64, Ordering::Relaxed);
         Ok(bytes_read)
     }
 
     /// Write to the file at current offset, advancing the offset.
     pub fn write(&self, buf: &[u8]) -> Result<usize, SyscallError> {
-        if !self.open_flags.contains(OpenFlags::WRITE) {
+        let flags = self.current_open_flags();
+        if !flags.contains(OpenFlags::WRITE) {
             return Err(SyscallError::PermissionDenied);
         }
 
-        let mut offset = self.offset.lock();
-        if self.open_flags.contains(OpenFlags::APPEND) {
-            // Atomically seek to end under the offset lock.
-            // Use cached size first; fall back to scheme.size() only if unknown.
-            if let Some(sz) = self.size {
-                *offset = sz;
-            } else if let Ok(sz) = self.scheme.size(self.file_id) {
-                *offset = sz;
+        if flags.contains(OpenFlags::APPEND) {
+            // Ask the scheme for the *current* size every time: a cached size
+            // is stale after the first append and would overwrite data.
+            if let Ok(sz) = self.scheme.size(self.file_id) {
+                self.offset.store(sz, Ordering::Relaxed);
             }
-            // If size is unknown and scheme.size() fails, write at current offset
-            // (best-effort append for schemes that don't track size).
         }
 
-        let bytes_written = self.scheme.write(self.file_id, *offset, buf)?;
-        *offset += bytes_written as u64;
+        let offset = self.offset.load(Ordering::Relaxed);
+        let bytes_written = self.scheme.write(self.file_id, offset, buf)?;
+        self.offset.fetch_add(bytes_written as u64, Ordering::Relaxed);
         Ok(bytes_written)
     }
 
     /// Read at a specific offset without changing current offset (pread).
     pub fn pread(&self, offset: u64, buf: &mut [u8]) -> Result<usize, SyscallError> {
-        if !self.open_flags.contains(OpenFlags::READ) {
+        if !self.current_open_flags().contains(OpenFlags::READ) {
             return Err(SyscallError::PermissionDenied);
         }
         self.scheme.read(self.file_id, offset, buf)
@@ -113,7 +132,7 @@ impl OpenFile {
 
     /// Write at a specific offset without changing current offset (pwrite).
     pub fn pwrite(&self, offset: u64, buf: &[u8]) -> Result<usize, SyscallError> {
-        if !self.open_flags.contains(OpenFlags::WRITE) {
+        if !self.current_open_flags().contains(OpenFlags::WRITE) {
             return Err(SyscallError::PermissionDenied);
         }
         self.scheme.write(self.file_id, offset, buf)
@@ -121,17 +140,16 @@ impl OpenFile {
 
     /// Seek to a new offset (absolute).
     pub fn seek(&self, new_offset: u64) -> Result<u64, SyscallError> {
-        let mut offset = self.offset.lock();
-        *offset = new_offset;
-        Ok(*offset)
+        self.offset.store(new_offset, Ordering::Relaxed);
+        Ok(new_offset)
     }
 
     /// POSIX lseek: whence=0 SET, 1 CUR, 2 END.
     pub fn lseek(&self, off: i64, whence: u32) -> Result<u64, SyscallError> {
-        let mut cur = self.offset.lock();
+        let cur = self.offset.load(Ordering::Relaxed);
         let new_pos: i64 = match whence {
             0 => off,
-            1 => (*cur as i64)
+            1 => (cur as i64)
                 .checked_add(off)
                 .ok_or(SyscallError::InvalidArgument)?,
             2 => {
@@ -143,13 +161,13 @@ impl OpenFile {
         if new_pos < 0 {
             return Err(SyscallError::InvalidArgument);
         }
-        *cur = new_pos as u64;
-        Ok(*cur)
+        self.offset.store(new_pos as u64, Ordering::Relaxed);
+        Ok(new_pos as u64)
     }
 
     /// Get current offset.
     pub fn tell(&self) -> u64 {
-        *self.offset.lock()
+        self.offset.load(Ordering::Relaxed)
     }
 
     /// Get file size.
@@ -184,7 +202,7 @@ impl OpenFile {
 
     /// Get open flags.
     pub fn open_flags(&self) -> OpenFlags {
-        self.open_flags
+        self.current_open_flags()
     }
 
     /// Get path (for debugging).

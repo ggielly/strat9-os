@@ -23,6 +23,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use super::{CurrentRuntime, SchedClassRq};
+use crate::arch::timer::NS_PER_TICK;
 use crate::process::task::Task;
 use alloc::{collections::BTreeMap, sync::Arc};
 use core::sync::atomic::Ordering;
@@ -239,7 +240,7 @@ impl SchedClassRq for FairClassRq {
             let delta_vruntime = if weight == 0 {
                 0
             } else {
-                rt.delta_ticks * WEIGHT_0 / weight
+                rt.delta_ns * WEIGHT_0 / weight
             };
             let vruntime = task.vruntime() + delta_vruntime;
             task.set_vruntime(vruntime);
@@ -256,8 +257,11 @@ impl SchedClassRq for FairClassRq {
                 return false;
             }
 
-            rt.period_delta_ticks > self.time_slice(weight)
-                || vruntime > self.min_vruntime + self.vtime_slice()
+            rt.period_delta_ns > self.time_slice(weight).saturating_mul(NS_PER_TICK)
+                || vruntime
+                    > self
+                        .min_vruntime
+                        .saturating_add(self.vtime_slice().saturating_mul(NS_PER_TICK))
         } else {
             false
         }

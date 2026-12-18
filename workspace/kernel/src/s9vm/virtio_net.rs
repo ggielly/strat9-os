@@ -496,8 +496,15 @@ impl VirtioNet {
             let Ok(Some(head)) = queue.pop_available(memory) else {
                 break;
             };
-            let Ok(chain) = queue.chain_budgeted(memory, head, &mut budget) else {
-                break;
+            let chain = match queue.chain_budgeted(memory, head, &mut budget) {
+                Ok(chain) => chain,
+                Err(_) => {
+                    // The head left the available ring when it was popped: it
+                    // must come back through the used ring, even malformed,
+                    // or the driver waits for a completion that never comes.
+                    let _ = queue.push_used(memory, head, 0);
+                    break;
+                }
             };
             let mut capacity = 0usize;
             let mut valid = true;
@@ -516,6 +523,7 @@ impl VirtioNet {
                 capacity = sum;
             }
             if !valid {
+                let _ = queue.push_used(memory, head, 0);
                 break;
             }
             if capacity == 0 {
@@ -529,20 +537,26 @@ impl VirtioNet {
             }
             let frame = &self.input[0];
             let Some(packet_len) = NET_HDR_SIZE.checked_add(frame.len()) else {
+                let _ = queue.push_used(memory, head, 0);
                 break;
             };
             let header = [0u8; NET_HDR_SIZE];
             let Some(header_written) = write_descriptors(memory, &chain, &header, 0) else {
+                let _ = queue.push_used(memory, head, 0);
                 break;
             };
             let Some(frame_written) =
                 write_descriptors(memory, &chain, frame, header_written as usize)
             else {
+                let _ = queue.push_used(memory, head, header_written);
                 break;
             };
             let written = match header_written.checked_add(frame_written) {
                 Some(value) if value as usize <= packet_len => value,
-                _ => break,
+                _ => {
+                    let _ = queue.push_used(memory, head, header_written);
+                    break;
+                }
             };
             if queue.push_used(memory, head, written).is_err() {
                 break;
@@ -577,8 +591,12 @@ impl VirtioNet {
             let Ok(Some(head)) = queue.pop_available(memory) else {
                 break;
             };
-            let Ok(chain) = queue.chain_budgeted(memory, head, &mut budget) else {
-                break;
+            let chain = match queue.chain_budgeted(memory, head, &mut budget) {
+                Ok(chain) => chain,
+                Err(_) => {
+                    let _ = queue.push_used(memory, head, 0);
+                    break;
+                }
             };
             let mut length = 0usize;
             let mut valid = true;
@@ -596,6 +614,7 @@ impl VirtioNet {
                 length = sum;
             }
             if !valid || length < NET_HDR_SIZE {
+                let _ = queue.push_used(memory, head, 0);
                 break;
             }
             let payload_len = length - NET_HDR_SIZE;
@@ -604,14 +623,17 @@ impl VirtioNet {
                 || self.output.try_reserve(payload_len).is_err()
                 || (payload_len != 0 && self.output_frames.try_reserve(1).is_err())
             {
+                let _ = queue.push_used(memory, head, 0);
                 break;
             }
             let mut header = [0u8; NET_HDR_SIZE];
             if read_descriptors(memory, &chain, &mut header, 0) != Some(NET_HDR_SIZE as u32) {
+                let _ = queue.push_used(memory, head, 0);
                 break;
             }
             let mut frame = Vec::new();
             if frame.try_reserve(payload_len).is_err() {
+                let _ = queue.push_used(memory, head, 0);
                 break;
             }
             frame.resize(payload_len, 0);
@@ -634,10 +656,11 @@ impl VirtioNet {
                 }
                 copied += count;
             }
-            if !valid
-                || copied != payload_len
-                || queue.push_used(memory, head, length as u32).is_err()
-            {
+            if !valid || copied != payload_len {
+                let _ = queue.push_used(memory, head, 0);
+                break;
+            }
+            if queue.push_used(memory, head, length as u32).is_err() {
                 break;
             }
             if payload_len != 0 {

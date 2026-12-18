@@ -108,8 +108,7 @@ fn dispatch_one(
 
             // Resolve fd => (scheme, file_id)  (VFS pattern)
             let task = crate::process::current_task_clone().ok_or(EIO)?;
-            let fd_table = unsafe { &*task.process.fd_table.get() };
-            let file = fd_table.get(fd).map_err(|_| EBADF)?;
+            let file = task.process.fd_table.lock().get(fd).map_err(|_| EBADF)?;
             let file_id = file.file_id();
             let scheme_ref: &dyn crate::vfs::scheme::Scheme = &**file.scheme();
 
@@ -130,8 +129,7 @@ fn dispatch_one(
             let len = sqe.len as usize;
 
             let task = crate::process::current_task_clone().ok_or(EIO)?;
-            let fd_table = unsafe { &*task.process.fd_table.get() };
-            let file = fd_table.get(fd).map_err(|_| EBADF)?;
+            let file = task.process.fd_table.lock().get(fd).map_err(|_| EBADF)?;
             let file_id = file.file_id();
             let scheme_ref: &dyn crate::vfs::scheme::Scheme = &**file.scheme();
 
@@ -217,15 +215,25 @@ fn dispatch_one(
             let task = crate::process::current_task_clone().ok_or(EIO)?;
             msg.sender = task.id.as_u64();
 
-            port.try_send(msg).map_err(|_| ENOMSG)?;
-
-            crate::ipc::reply::register_ring_call(
+            // Register the reply slot before sending: a fast server reply
+            // must find it, otherwise the call is never completed.
+            if crate::ipc::reply::register_ring_call(
                 task.id,
                 port.owner,
                 ring_id,
                 sqe.user_data,
                 sqe.addr,
-            );
+            )
+            .is_err()
+            {
+                push_completion_for_ring(ring, sqe.user_data, ENOMSG, 0);
+                return Ok(DispatchOutcome::CompletedInline);
+            }
+            if port.try_send(msg).is_err() {
+                crate::ipc::reply::cancel_reply(task.id);
+                push_completion_for_ring(ring, sqe.user_data, ENOMSG, 0);
+                return Ok(DispatchOutcome::CompletedInline);
+            }
 
             Ok(DispatchOutcome::InFlight)
         }

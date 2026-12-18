@@ -112,10 +112,20 @@ fn rollback_ring_frames(frames: Vec<PhysFrame>, owner_cap_ids: &[CapId], registe
         }
     }
 
+    // Owner caps allocated for frames that were never registered would leak
+    // otherwise.  Releasing an unknown cap is a no-op error, which we ignore.
+    for owner_cap_id in owner_cap_ids.iter().copied().skip(registered) {
+        let _ = revoke_mapping_cap_id(owner_cap_id);
+    }
+
     for frame in frames.into_iter().skip(registered) {
         crate::sync::with_irqs_disabled(|token| crate::memory::free_frame(token, frame));
     }
 }
+
+/// Upper bound on a shared ring allocation.  Prevents a caller-supplied size
+/// from driving `Vec::with_capacity` into capacity-overflow panic or OOM.
+const MAX_RING_SIZE: usize = 64 * 1024 * 1024;
 
 static NEXT_RING_ID: AtomicU64 = AtomicU64::new(1);
 static RINGS: SpinLock<Option<BTreeMap<RingId, Arc<SharedRing>>>> = SpinLock::new(None);
@@ -144,7 +154,7 @@ pub fn create_ring(size: usize) -> Result<RingId, RingError> {
 /// The frames stay alive while the returned object (its owner references)
 /// or any mapping (its own per-mapping references) exists.
 pub fn allocate_ring(size: usize) -> Result<SharedRing, RingError> {
-    if size == 0 {
+    if size == 0 || size > MAX_RING_SIZE {
         return Err(RingError::InvalidSize);
     }
     let page_count = (size.saturating_add(4095)) / 4096;
@@ -177,7 +187,9 @@ pub fn allocate_ring(size: usize) -> Result<SharedRing, RingError> {
     let owner_cap_ids = (0..page_count)
         .map(|_| allocate_mapping_cap_id())
         .collect::<Vec<_>>();
-    let mapping_cap_ids = (0..page_count).map(|_| allocate_mapping_cap_id()).collect();
+    let mapping_cap_ids: Vec<CapId> = (0..page_count)
+        .map(|_| allocate_mapping_cap_id())
+        .collect();
 
     let mut registered = 0usize;
     for (frame, owner_cap_id) in frames.iter().zip(owner_cap_ids.iter().copied()) {
@@ -195,6 +207,11 @@ pub fn allocate_ring(size: usize) -> Result<SharedRing, RingError> {
                     error
                 );
                 rollback_ring_frames(frames, &owner_cap_ids, registered);
+                // The mapping identities were allocated but never handed to a
+                // mapping: release them too.
+                for cap_id in &mapping_cap_ids {
+                    let _ = revoke_mapping_cap_id(*cap_id);
+                }
                 return Err(RingError::Alloc);
             }
         }

@@ -195,6 +195,10 @@ pub fn get_semaphore(id: SemId) -> Option<Arc<PosixSemaphore>> {
 }
 
 /// Destroys semaphore.
+///
+/// This is a force-destroy: it does not check for other capability holders
+/// and every waiter is woken with [`SemaphoreError::Destroyed`]. Only call it
+/// once the last reference is gone (see `release_capability`).
 pub fn destroy_semaphore(id: SemId) -> Result<(), SemaphoreError> {
     let sem = {
         let mut reg = SEMAPHORES.lock();
