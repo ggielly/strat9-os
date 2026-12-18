@@ -112,7 +112,11 @@ pub fn validate_pat(pat: u64) -> Result<(), &'static str> {
 pub fn rdtsc() -> u64 {
     let low: u32;
     let high: u32;
-    unsafe { core::arch::asm!("rdtsc", out("eax") low, out("edx") high, options(nomem, nostack)) };
+    // LFENCE serialises the read: without it, out-of-order execution lets the
+    // TSC snapshot drift across the measured region and skews the timings.
+    unsafe {
+        core::arch::asm!("lfence", "rdtsc", out("eax") low, out("edx") high, options(nostack))
+    };
     ((high as u64) << 32) | low as u64
 }
 

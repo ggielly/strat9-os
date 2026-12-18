@@ -42,7 +42,7 @@
 //! ```text
 //! 0xFFFF_DEAD_0000_0000  => Framebuffer window (UC, writable)
 //! 0xFFFF_BEEF_0000_0000  => Environment string (key=value)
-//! 0xFFFF_FF00_0000_0000  => Higher-half direct map (HHDM)
+//! 0xFFFF_FA00_0000_0000  => Higher-half direct map (HHDM, 11 PML4 slots)
 //! 0xFFFFFFFF_8000_0000  => Kernel code/data
 //! 0x0000_0000_0000_0000  => Identity map (first 4GB)
 //! ```

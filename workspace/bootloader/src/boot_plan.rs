@@ -25,8 +25,18 @@ use crate::memory_map::PhysicalRange;
 
 pub const GIB: u64 = 1 << 30;
 pub const INITIAL_ALLOCATION_LIMIT: u64 = 8 * GIB;
-// One PML4 slot for the HHDM, with a separate low identity slot.
-pub const MAX_DIRECT_MAP: u64 = 512 * GIB;
+
+/// First PML4 slot reserved for the HHDM.
+///
+/// The kernel image owns PML4[511]; the HHDM grows upward from slot 500 into
+/// slots 500..=510 (11 slots, 5.5 TiB). Other kernel mappings live below
+/// slot 500 (vmalloc at 384, environment at 381, framebuffer at 445), so they
+/// never collide with the direct map.
+pub const HHDM_PML4_START: u64 = 500;
+/// Number of PML4 slots available to the HHDM before the kernel image slot.
+pub const HHDM_SLOTS: u64 = 511 - HHDM_PML4_START;
+/// One PML4 slot spans 512 GiB.
+pub const MAX_DIRECT_MAP: u64 = HHDM_SLOTS * 512 * GIB;
 
 #[derive(Clone, Copy, Debug)]
 pub struct DirectMapPlan {

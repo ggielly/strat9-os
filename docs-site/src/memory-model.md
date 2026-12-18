@@ -260,7 +260,7 @@ Four-level x86_64 paging: PML4 → PDPT → PD → PT. There is no LA57/5-level 
 |--------|----------|-----------|
 | User space | low half | `0..256` |
 | Kernel image | `0xFFFF_FFFF_8000_0000` | `511` |
-| HHDM | `0xFFFF_FF00_0000_0000` | `510` |
+| HHDM | `0xFFFF_FA00_0000_0000` | `500..=510` |
 | vmalloc arena | `0xffff_c000_0000_0000` | `384` |
 | Framebuffer window | `0xFFFF_DEAD_0000_0000` | kernel half |
 | Environment block | `0xFFFF_BEEF_0000_0000` | kernel half |
@@ -275,7 +275,7 @@ Four-level x86_64 paging: PML4 → PDPT → PD → PT. There is no LA57/5-level 
 
 ### HHDM
 
-`static HHDM_OFFSET: AtomicU64` with `set_hhdm_offset`, `hhdm_offset`, `phys_to_virt` and `virt_to_phys`. The value is **`0xFFFF_FF00_0000_0000`**, not the more common `0xFFFF_8000_0000_0000`. The bootloader maps 8 GiB initially with a 512 GiB ceiling; the kernel extends the map lazily itself via `paging::map_all_ram`, using write-back for RAM and uncacheable + write-through + no-execute for MMIO.
+`static HHDM_OFFSET: AtomicU64` with `set_hhdm_offset`, `hhdm_offset`, `phys_to_virt` and `virt_to_phys`. The value is **`0xFFFF_FA00_0000_0000`** (PML4[500]), not the more common `0xFFFF_8000_0000_0000`. The bootloader maps 8 GiB initially with a 5.5 TiB ceiling (11 PML4 slots below the kernel slot); the kernel extends the map lazily itself via `paging::map_all_ram`, using write-back for RAM and uncacheable + write-through + no-execute for MMIO.
 
 `retire_uefi_identity_code()` drops the UEFI identity mapping to read-only when `loader.paging=wx-uc-v1`, and `set_trampoline_execution` controls execute permission on the AP trampoline page at physical `0x8000`.
 

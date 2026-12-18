@@ -541,7 +541,8 @@ fn direct_map_include_exact_boundary() {
 
 #[test]
 fn direct_map_include_at_maximum_window() {
-    let mut plan = DirectMapPlan::new(1024 * GIB, range(0x1000, PAGE_SIZE)).unwrap();
+    // The CPU must be able to address the whole HHDM window.
+    let mut plan = DirectMapPlan::new(8 * 1024 * GIB, range(0x1000, PAGE_SIZE)).unwrap();
     plan.include(range(MAX_DIRECT_MAP - PAGE_SIZE, PAGE_SIZE))
         .unwrap();
     assert_eq!(plan.end(), MAX_DIRECT_MAP);
@@ -558,7 +559,7 @@ fn direct_map_include_above_cpu_limit() {
 
 #[test]
 fn direct_map_include_above_maximum_window() {
-    let mut plan = DirectMapPlan::new(1024 * GIB, range(0x1000, PAGE_SIZE)).unwrap();
+    let mut plan = DirectMapPlan::new(8 * 1024 * GIB, range(0x1000, PAGE_SIZE)).unwrap();
     assert!(plan.include(range(MAX_DIRECT_MAP, 1)).is_err());
 }
 
@@ -736,6 +737,7 @@ impl PlanFixture {
             write_back: &self.write_back,
             framebuffer: self.framebuffer,
             environment: self.environment,
+            guards: &[],
         }
     }
 }
@@ -1118,6 +1120,34 @@ fn mapping_table_pages_propagate_validation_error() {
     let mut fixture = PlanFixture::new();
     fixture.kernel.segment_count = 0;
     assert!(fixture.plan().table_pages().is_err());
+}
+
+#[test]
+fn guard_page_is_split_out_of_both_aliases() {
+    let mut fixture = PlanFixture::new();
+    // Extend WB so the guard chunk is plain cached RAM, not an MMIO gap that
+    // would already force a 4 KiB split.
+    fixture.write_back[0] = range(0x10_0000, 0x30_0000);
+    let plain_pages = fixture.plan().table_pages().unwrap();
+    let guard = range(0x22_0000, PAGE_SIZE);
+    let guards = [guard];
+    let plan = MappingPlan {
+        guards: &guards,
+        ..fixture.plan()
+    };
+    // One extra PT per alias (identity + HHDM) for the 2 MiB chunk holding
+    // the guard, which would otherwise be mapped with a huge page.
+    let pages = plan.table_pages().unwrap();
+    assert_eq!(pages, plain_pages + 2);
+
+    let mut words = vec![0u64; (pages * PAGE_SIZE / 8) as usize];
+    let base = 0x18_0000;
+    assert_eq!(build_page_tables(&mut words, base, &plan), Ok(base));
+
+    // An arena placed inside a guard page would become unreachable through
+    // the HHDM after the switch: it must be rejected.
+    let mut words = vec![0u64; (pages * PAGE_SIZE / 8 + 512) as usize];
+    assert!(build_page_tables(&mut words, guard.base, &plan).is_err());
 }
 
 #[test]
