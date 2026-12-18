@@ -135,8 +135,7 @@ fn map_shared_file(
 
     let task = current_task_clone().ok_or(SyscallError::Fault)?;
     let open_file = {
-        let fd_table = unsafe { &*task.process.fd_table.get() };
-        fd_table.get(fd_raw as u32)?
+        task.process.fd_table.lock().get(fd_raw as u32)?
     };
     let mapping = open_file
         .scheme()
@@ -285,8 +284,7 @@ pub fn sys_mmap(
 
         let task = current_task_clone().ok_or(SyscallError::Fault)?;
         let open_file = {
-            let fd_table = unsafe { &*task.process.fd_table.get() };
-            fd_table.get(fd)?
+            task.process.fd_table.lock().get(fd)?
         };
         let addr_space = task.process.address_space_arc();
 

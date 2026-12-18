@@ -708,7 +708,7 @@ fn sector_read<D: BlockDevice>(dev: &D, offset: u64, buf: &mut [u8]) -> Result<u
         return Ok(0); // EOF
     }
 
-    let end = (offset + total as u64).min(disk_size);
+    let end = offset.saturating_add(total as u64).min(disk_size);
     let mut buf_pos: usize = 0;
     let mut byte_off: u64 = offset;
 
@@ -756,7 +756,7 @@ fn sector_write<D: BlockDevice>(dev: &D, offset: u64, data: &[u8]) -> Result<usi
     if offset >= disk_size {
         return Err(BlockError::InvalidSector);
     }
-    let end = (offset + total as u64).min(disk_size);
+    let end = offset.saturating_add(total as u64).min(disk_size);
 
     let mut data_pos: usize = 0;
     let mut byte_off: u64 = offset;

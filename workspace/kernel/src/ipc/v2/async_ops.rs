@@ -200,7 +200,9 @@ pub fn submit(
             // `MsgCall { req, resp }`: req at `addr`, resp right after it.
             op.kind = Kind::CallSubmit {
                 req: addr,
-                resp: addr + size_of::<MsgBuf>() as u64,
+                resp: addr
+                    .checked_add(size_of::<MsgBuf>() as u64)
+                    .ok_or_else(|| errno(SyscallError::InvalidArgument))?,
             };
             attempt(process, &mut op)
         }
@@ -213,7 +215,11 @@ pub fn submit(
             Ok(Submitted::Completed)
         }
         Attempt::Pending => {
-            PARKED.lock().push(op);
+            // The count is updated under the same lock as the push, so a
+            // concurrent notify/poll can never miss this operation once it is
+            // visible in the list.
+            let mut parked = PARKED.lock();
+            parked.push(op);
             PARKED_COUNT.fetch_add(1, Ordering::AcqRel);
             Ok(Submitted::InFlight)
         }
@@ -223,18 +229,20 @@ pub fn submit(
 /// Retry the parked operations of `ring_id`. Must run in the ring owner's
 /// context (called from `SYS_ASYNC_ENTER`). Returns how many completed.
 pub fn poll(process: &Process, ring_id: u64) -> u32 {
-    if PARKED_COUNT.load(Ordering::Acquire) == 0 {
-        return 0;
-    }
-    // Take this ring's operations out; attempts run with no lock held.
+    // Take this ring's operations out; attempts run with no lock held. The
+    // emptiness check and the counter update happen under the lock so they
+    // cannot race with `submit`.
     let mine: Vec<Parked> = {
         let mut parked = PARKED.lock();
+        if parked.is_empty() {
+            return 0;
+        }
         let (mine, rest): (Vec<Parked>, Vec<Parked>) =
             parked.drain(..).partition(|op| op.ring_id == ring_id);
         *parked = rest;
+        PARKED_COUNT.fetch_sub(mine.len(), Ordering::AcqRel);
         mine
     };
-    PARKED_COUNT.fetch_sub(mine.len(), Ordering::AcqRel);
 
     let mut completed = 0;
     let mut still = Vec::new();
@@ -248,8 +256,10 @@ pub fn poll(process: &Process, ring_id: u64) -> u32 {
         }
     }
     if !still.is_empty() {
-        PARKED_COUNT.fetch_add(still.len(), Ordering::AcqRel);
-        PARKED.lock().extend(still);
+        let mut parked = PARKED.lock();
+        let count = still.len();
+        parked.extend(still);
+        PARKED_COUNT.fetch_add(count, Ordering::AcqRel);
     }
     completed
 }
@@ -258,11 +268,11 @@ pub fn poll(process: &Process, ring_id: u64) -> u32 {
 ///
 /// Called after the event, outside IPC locks. Cheap when nothing is parked.
 pub fn notify_event() {
-    if PARKED_COUNT.load(Ordering::Acquire) == 0 {
-        return;
-    }
     let mut rings: Vec<u64> = Vec::new();
     {
+        // No lock-free emptiness hint: `submit` may have parked an operation
+        // between a hint read and the lock, and a missed kick would leave it
+        // waiting for an unrelated event.
         let parked = PARKED.lock();
         for op in parked.iter() {
             if !rings.contains(&op.ring_id) {
@@ -294,11 +304,14 @@ pub fn cancel(ring_id: u64, target: u64) -> Result<(), SyscallError> {
             .iter()
             .position(|op| op.ring_id == ring_id && op.user_data == target)
         {
-            Some(index) => parked.remove(index),
+            Some(index) => {
+                let op = parked.remove(index);
+                PARKED_COUNT.fetch_sub(1, Ordering::AcqRel);
+                op
+            }
             None => return Err(SyscallError::NotFound),
         }
     };
-    PARKED_COUNT.fetch_sub(1, Ordering::AcqRel);
     // No lock held across `abandon_call` or the completion push.
     if let Kind::Call { slot, .. } = op.kind {
         endpoint::abandon_call(&slot);
@@ -315,9 +328,9 @@ pub fn drop_ring(ring_id: u64) {
         let (dropped, rest): (Vec<Parked>, Vec<Parked>) =
             parked.drain(..).partition(|op| op.ring_id == ring_id);
         *parked = rest;
+        PARKED_COUNT.fetch_sub(dropped.len(), Ordering::AcqRel);
         dropped
     };
-    PARKED_COUNT.fetch_sub(dropped.len(), Ordering::AcqRel);
     for op in dropped {
         if let Kind::Call { slot, .. } = op.kind {
             endpoint::abandon_call(&slot);

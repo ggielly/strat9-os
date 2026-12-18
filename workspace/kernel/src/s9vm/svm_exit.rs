@@ -107,16 +107,42 @@ pub const fn io_qualification(io: &IoExit) -> u64 {
     q | ((io.port as u64) << 16)
 }
 
-/// VT-x EPT-violation exit qualification (SDM table 28-7), access bits only:
-/// bit 0 data read, bit 1 data write, bit 2 instruction fetch.
+/// VT-x EPT-violation exit qualification (SDM table 28-7), access bits and
+/// the "guest page-table walk" flag: bit 0 data read, bit 1 data write, bit 2
+/// instruction fetch, bit 8 the access was made by a guest page-table walk.
 pub const fn npf_qualification(fault: &NestedFault) -> u64 {
-    if fault.fetch {
+    let mut qualification = if fault.fetch {
         1 << 2
     } else if fault.write {
         1 << 1
     } else {
         1
+    };
+    if fault.during_guest_walk {
+        qualification |= 1 << 8;
     }
+    qualification
+}
+
+/// True when the VMCB NEXT_RIP field is architecturally defined for this exit
+/// code (APM vol. 2, "EXITINFO2"). IOIO always reports it in EXITINFO2 and is
+/// handled separately.
+pub const fn next_rip_valid(code: u64) -> bool {
+    matches!(
+        code,
+        exit_code::MSR
+            | exit_code::CPUID
+            | exit_code::HLT
+            | exit_code::PAUSE
+            | exit_code::RDTSC
+            | exit_code::RDTSCP
+            | exit_code::XSETBV
+            | exit_code::VMMCALL
+            | exit_code::INVD
+            | exit_code::WBINVD
+            | exit_code::INVLPG
+            | exit_code::INVLPGA
+    )
 }
 
 /// Default length of the intercepted instruction when the CPU did not report
@@ -174,8 +200,17 @@ pub fn translate(code: u64, info1: u64, info2: u64, rip: u64, next_rip: u64) -> 
             out.guest_physical_address = fault.gpa;
         }
         _ => {
-            out.instruction_length = if next_rip != 0 {
-                next_rip.wrapping_sub(rip) as u32
+            // NEXT_RIP is only architecturally defined for some intercepts;
+            // on the others it may hold a stale value from a previous exit.
+            // With NRIP_SAVE the CPU also writes it for the intercepts where
+            // it is meaningful, so accept it only there and only when it
+            // describes a plausible instruction length.
+            let candidate = next_rip.wrapping_sub(rip);
+            out.instruction_length = if next_rip_valid(code)
+                && next_rip > rip
+                && candidate <= 15
+            {
+                candidate as u32
             } else {
                 fixed_instruction_length(code)
             };

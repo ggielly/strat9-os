@@ -1857,9 +1857,16 @@ fn write_world_u64(
     offset: usize,
     value: u64,
 ) -> Result<(), SelftestError> {
+    let end = offset.checked_add(8);
+    if offset % 8 != 0
+        || end.map_or(true, |end| end > crate::s9vm::mmu::PAGE_SIZE as usize)
+    {
+        return Err(SelftestError::BadExit("write crosses a page boundary"));
+    }
     let page = world_page(world_id, gpa)?;
     // SAFETY: the page belongs to a world reserved for this test, is mapped by
-    // the HHDM, and the callers keep `offset + 8` inside the 4 KiB page.
+    // the HHDM, and the bounds check above keeps the aligned `offset + 8`
+    // inside the 4 KiB page.
     unsafe {
         core::ptr::write_volatile(page.add(offset) as *mut u64, value);
     }

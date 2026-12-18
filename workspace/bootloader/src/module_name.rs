@@ -59,8 +59,14 @@ impl ModuleFileName {
         &self.path[..PREFIX.len() + self.len + 1]
     }
 
+    /// The ABI name is normalized to lowercase ASCII: FAT is case-insensitive
+    /// and the kernel matches module names exactly (e.g. `init`).
     pub fn abi_name(&self) -> [u8; 64] {
-        self.name
+        let mut name = self.name;
+        for byte in name.iter_mut() {
+            *byte = byte.to_ascii_lowercase();
+        }
+        name
     }
 
     pub fn as_str(&self) -> &str {

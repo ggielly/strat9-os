@@ -467,7 +467,7 @@ fn apic_page_write_is_emulated() {
     guest.regs[1] = 0x30;
     let mut devices = Devices::new();
     let mut apic = apic::LocalApic::new(0);
-    // Data access, write: bit 1 set, bit 3 (instruction fetch) clear.
+    // Data access, write: bit 1 set, bit 2 (instruction access) clear.
     let mut view = view(&mut memory, &guest);
     let handled = handle_exit(
         &mut devices,
@@ -590,7 +590,9 @@ fn instruction_fetch_violation_is_left_to_policy() {
         &mut view,
         &mut guest,
         ExitClass::EptViolation,
-        0b1000,
+        // Instruction access (SDM table 28-7: bit 2 = instruction, bit 3 =
+        // "readable" protection).
+        0b100,
         APIC_TPR,
     )
     .expect("no error");

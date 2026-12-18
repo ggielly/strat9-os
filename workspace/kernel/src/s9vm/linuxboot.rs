@@ -196,7 +196,10 @@ pub enum LayoutError {
 /// not overlap, the identity mapping covers them, the kernel window fits in
 /// guest memory); on failure it returns a typed [`LayoutError`].
 pub fn plan(request: &LayoutRequest) -> Result<BootLayout, LayoutError> {
-    if request.ram_bytes < HIGH_LOAD_BASE + request.init_size {
+    let lowest_window = HIGH_LOAD_BASE
+        .checked_add(request.init_size)
+        .ok_or(LayoutError::Overflow)?;
+    if request.ram_bytes < lowest_window {
         return Err(LayoutError::RamTooSmall);
     }
     let align = if request.kernel_alignment == 0 {
@@ -225,15 +228,9 @@ pub fn plan(request: &LayoutRequest) -> Result<BootLayout, LayoutError> {
         return Err(LayoutError::RamTooSmall);
     }
 
-    // The page tables live in low memory and must not reach the boot stack.
-    let page_table_pages = page_table_budget(kernel_end.max(LOW_IDENTITY_END)).max(16);
-    let page_tables_end = PAGE_TABLES_GPA + page_table_pages * 0x1000;
-    if page_tables_end > STACK_GUARD_END {
-        return Err(LayoutError::Overlap);
-    }
-
-    let (initrd_gpa, initrd_end) = if request.initrd_bytes == 0 {
-        (0, 0)
+    // Place the ramdisk above the kernel window when one is requested.
+    let (initrd_gpa, initrd_end, initrd_map_len) = if request.initrd_bytes == 0 {
+        (0, 0, 0)
     } else {
         let start = align_up(kernel_end, INITRD_ALIGN)?;
         let end = start
@@ -242,16 +239,48 @@ pub fn plan(request: &LayoutRequest) -> Result<BootLayout, LayoutError> {
         if end > ram_top || end > MAX_GPA {
             return Err(LayoutError::RamdiskTooBig);
         }
-        (start, end)
+        // The identity mapping is page granular: map the whole pages that
+        // hold the ramdisk, and refuse a tail page that would leave RAM.
+        let map_end = align_up(end, 0x1000)?;
+        if map_end > ram_top || map_end > MAX_GPA {
+            return Err(LayoutError::RamdiskTooBig);
+        }
+        (start, end, map_end - start)
     };
 
+    // The page tables live in low memory and must not reach the boot stack.
+    // The identity mapping covers the ramdisk too, so the reservation is
+    // sized from the highest address it maps.
+    let mapped_top = kernel_end
+        .max(initrd_gpa.saturating_add(initrd_map_len))
+        .max(LOW_IDENTITY_END);
+    let page_table_pages = page_table_budget(mapped_top).max(16);
+    let page_tables_end = PAGE_TABLES_GPA
+        .checked_add(
+            page_table_pages
+                .checked_mul(0x1000)
+                .ok_or(LayoutError::Overflow)?,
+        )
+        .ok_or(LayoutError::Overflow)?;
+    if page_tables_end > STACK_GUARD_END {
+        return Err(LayoutError::Overlap);
+    }
+
     // The identity mapping handed to the kernel: the low range that holds the
-    // boot objects, and the kernel window the protocol requires.
+    // boot objects, the kernel window the protocol requires and, when one is
+    // loaded, the ramdisk the kernel is told about.
     let kernel_window = align_up(request.init_size, 0x1000)?;
-    let identity = alloc::vec![
+    let mut identity = alloc::vec![
         IdentityRange::new(0, LOW_IDENTITY_END, PtPerms::KERNEL_RWX),
         IdentityRange::new(kernel_base, kernel_window, PtPerms::KERNEL_RWX),
     ];
+    if initrd_map_len != 0 {
+        identity.push(IdentityRange::new(
+            initrd_gpa,
+            initrd_map_len,
+            PtPerms::KERNEL_RW,
+        ));
+    }
 
     let layout = BootLayout {
         kernel_base,
@@ -272,6 +301,7 @@ pub fn plan(request: &LayoutRequest) -> Result<BootLayout, LayoutError> {
     debug_assert!(layout.covers(BOOT_GDT_GPA, 0x1000));
     debug_assert!(layout.covers(CMDLINE_GPA, request.cmdline_len));
     debug_assert!(layout.covers(PAGE_TABLES_GPA, page_table_pages * 0x1000));
+    debug_assert!(layout.covers(initrd_gpa, request.initrd_bytes));
     Ok(layout)
 }
 
@@ -285,6 +315,7 @@ fn kernel_base(request: &LayoutRequest, align: u64, ram_top: u64) -> Result<u64,
     if !request.relocatable {
         // The image runs at its preferred address, unconditionally.
         if preferred < HIGH_LOAD_BASE
+            || preferred % 0x1000 != 0
             || preferred
                 .checked_add(request.init_size)
                 .map_or(true, |end| end > ram_top)

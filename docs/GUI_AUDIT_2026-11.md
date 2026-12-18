@@ -2000,3 +2000,74 @@ git status --porcelain                                    → voir liste ci-dess
   documenté, pas de table de keycodes abstraite dans `lucarne`.
 - Le damier d'origine est remplacé par le dégradé vertical (l'argument « wallpaper » reste
   ignoré, comme avant).
+
+## 9.45 Revue profonde du gestionnaire de fenêtres et corrections (2026-12-18)
+
+**Statut.** Livré. Revue Rust de `lucarne/src/desktop.rs` (+ intégration `main.rs` et hit-tests
+`win95.rs`), puis correction de l'ensemble des constats.
+
+### Bugs corrigés (must/should)
+
+- **`open()` changeant de bureau sans damage plein écran** : le nouveau bureau n'était pas
+  recommité (voire aucun commit si la fenêtre était déjà au sommet). `dmg.set_full()` est
+  maintenant posé après `switch_workspace_inner`.
+- **Panneau jamais endommagé quand son contenu change** : `close()` (entrée supprimée, suivantes
+  décalées), raise/focus par clic, `open()` retrouvant une fenêtre, clic sur le bureau vide. Le
+  damage du panneau est centralisé dans `focus_and_raise`, `close` et les branches de clic.
+- **`paint_start_menu`** : plus de soustraction non saturée (`menu.w <= START_MENU_BANNER_W`
+  retourne tôt), rows bornées au bas du menu, casts en i64 avant i32, `start_menu_height`
+  saturant, `start_menu_rect`/`item_rect` en i64.
+- **Troncature UTF-8 des titres** : `Win.title` devient `&'static str` (plus de buffer 32 octets
+  ni de découpe au milieu d'un codepoint) ; le buffer majuscule du titre recule sur une frontière
+  de caractère.
+- **Icônes du bureau** : `desktop_icon_visible(index, screen_h)` partagé par le dessin et le
+  hit-test : une icône non dessinée n'est plus cliquable sur un écran court.
+- **`Damage::merge`** ne force plus `any = true` quand aucun rect n'a été retenu (plus de commit à
+  damage vide).
+- **Débordement i32** dans `intersects`/`union`/`point_in` : tout est calculé en i64 puis clampé.
+- **Blink du curseur par-dessus les popups** : `Desktop::popup_open()` (menu Démarrer ou overlay)
+  supprime le repaint partiel qui écrasait leurs pixels.
+- **Bornes d'index** : `maximize`, `focus_and_raise`, `start_drag`, `cde_button` et l'accès au
+  cadre dans `pointer_press` utilisent des gardes/`get` au lieu de l'indexation directe.
+- **Clic sur une icône du bureau** : défocalise la fenêtre (comme le clic sur le bureau vide) et
+  endommage le panneau.
+- **Mouvement relatif** : `main.rs` accumule `(value, code as i16)` quand `INPUT_FLAG_ABSOLUTE`
+  est absent (Vasistas envoie toujours de l'absolu aujourd'hui, mais plus de pointeur figé).
+- **Atlas de police** : lecture via `atlas.get(idx).copied().unwrap_or(0)`.
+- **Troncature du titre gras** : `text_width_bold` + `longest_prefix_fit(..., bold)`.
+- **Chiffres des bureaux virtuels** : dessinés avec la police anti-aliasée.
+- **Galerie de widgets Win95** : largeur des cinq boutons calculée pour tenir dans le contenu.
+
+### Qualité / structure
+
+- `Damage`, `union`, `intersects` et `point_in` extraits dans le crate lib `lucarne_core`
+  (`src/lib.rs`, `src/geom.rs`) : `cargo test -p lucarne` teste enfin cette logique sur l'hôte
+  (6 tests : clipping, fusion, repli full, merge vide, débordement, point_in).
+- Mappings icône/menu unifiés autour de `kind_for(name)` ; champs de `Win`/`Desktop::focus`
+  privatisés ; `Debug` ajouté (`Win`, `WinKind`, `PanelEntry`, `Damage`) ; log « gradient
+  backdrop » et commentaires du damier mis à jour ; branche menu Démarrer extraite en
+  `press_start_menu`.
+- `rustfmt.toml` : édition alignée sur `Cargo.toml` (2021).
+
+### Preuves
+
+```text
+cargo test -p lucarne-theme  → 48 passed, 0 failed
+cargo test -p lucarne        → 6 passed, 0 failed (lucarne_core)
+cargo check -p lucarne      → exit 0, 0 warning
+cargo check -p vasistas -p vasistas-client -p strate-console → exit 0, 0 warning
+cargo clippy -p lucarne -p lucarne-theme → aucune alerte dans lucarne/lucarne-theme
+cargo fmt --check -p lucarne -p lucarne-theme → seule reste l'artefact CRLF des 4 fichiers
+  préexistants non touchés (cde.rs, cde_assets.rs, serenity.rs, text.rs)
+```
+
+### Écarts restants (assumés)
+
+- **Navigation clavier du menu Démarrer** non implémentée (seul Échap est traité) : pas de table
+  de keycodes abstraite dans `lucarne`, les flèches exigeraient de décoder les codes `KEY` étendus.
+- **Repaint complet par événement** conservé : le damage ne restreint que le commit ; un cache
+  par fenêtre serait une optimisation architecturale, hors de cette revue.
+- **Clic hors menu Démarrer avalé** : comportement volontaire (capture de menu façon Windows 95),
+  documenté sur `pointer_press`.
+- L'artefact CRLF des fichiers non touchés demeure (conversion non faite : `git status` les
+  marquerait modifiés).

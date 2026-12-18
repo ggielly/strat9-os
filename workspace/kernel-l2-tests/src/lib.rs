@@ -189,6 +189,13 @@ pub mod process {
         pub fn ticks() -> u64 {
             0
         }
+
+        /// Monotonic clock used by the scheduler and wait queues. The host
+        /// harness has no timer, so time is frozen (same value the previous
+        /// `ticks() * NS_PER_TICK` formula produced).
+        pub fn now_ns() -> u64 {
+            0
+        }
     }
 
     pub mod signal {
@@ -330,3 +337,22 @@ pub mod boot {
 /// Real kernel memory core (boot_alloc, zone, frame, buddy) with faked HHDM.
 #[path = "mirror/memory.rs"]
 pub mod memory;
+
+// ===========================================================================
+// Framebuffer console : pure helpers mirrored verbatim
+// ===========================================================================
+
+/// PSF font parsing (no hardware dependency).
+#[path = "../../kernel/src/arch/x86_64/vga/font.rs"]
+pub mod vga_font;
+
+/// Wide-store helpers for the linear framebuffer (pure pointer arithmetic).
+#[path = "../../kernel/src/arch/x86_64/vga/fastfb.rs"]
+pub mod vga_fastfb;
+
+/// Scrollback ring buffer (cells + ring head, no framebuffer).
+#[path = "../../kernel/src/arch/x86_64/vga/scrollback.rs"]
+pub mod vga_scrollback;
+
+#[cfg(test)]
+mod vga_console_tests;

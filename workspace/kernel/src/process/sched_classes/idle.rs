@@ -58,7 +58,10 @@ impl SchedClassRq for IdleClassRq {
     /// Performs the pick next operation.
     /// Returns the lowest `TaskId` for deterministic selection.
     fn pick_next(&mut self) -> Option<Arc<Task>> {
-        self.idle_tasks.values().next().cloned()
+        // Remove the entry: a task returned by pick_next is owned by the
+        // caller (`current_task`) until it is re-enqueued. Leaving it here
+        // would break the "exactly one container owns a task" invariant.
+        self.idle_tasks.pop_first().map(|(_, task)| task)
     }
 
     /// Updates current.

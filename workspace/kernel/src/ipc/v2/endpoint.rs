@@ -444,18 +444,30 @@ impl Endpoint {
     }
 
     /// Bind a notification to this endpoint.
+    ///
+    /// Fails with `EBUSY` when `notif` is already bound to another endpoint:
+    /// silently replacing that binding would make the first endpoint stop
+    /// receiving signals without ever being told.
     pub fn bind_notif(self: &Arc<Self>, notif: Arc<Notification>) -> Result<(), SyscallError> {
-        let old = {
-            let mut state = self.state.lock();
-            if !state.alive {
-                return Err(SyscallError::Pipe);
-            }
-            state.bound_notif.replace(notif.clone())
-        };
-        if let Some(old) = old {
-            old.unbind_if(self.id);
+        let mut state = self.state.lock();
+        if !state.alive {
+            return Err(SyscallError::Pipe);
         }
-        notif.bind_arc(self.clone());
+        // Publish the notification-side binding before the endpoint side: a
+        // signal racing with this call must already find this endpoint
+        // through the notification, or its bits would only land in the
+        // notification word and never in `pending_bits`.
+        notif.bind_endpoint(self.clone())?;
+        let notif_id = notif.id();
+        let old = state.bound_notif.replace(notif);
+        drop(state);
+        if let Some(old) = old {
+            // Re-binding the same notification must not clear the binding we
+            // just published.
+            if old.id() != notif_id {
+                old.unbind_if(self.id);
+            }
+        }
         Ok(())
     }
 }
@@ -563,7 +575,21 @@ pub fn retain_cap(cap: &OwnedCap) {
 }
 
 /// Drop one reference held by a capability owned by the kernel.
+///
+/// Also used when a capability record is destroyed: a Reply target that never
+/// reaches a handle cancels its call, exactly like dropping the handle would.
 pub fn release_cap(cap: &OwnedCap) {
+    if let ObjRef::Reply(slot) = &cap.obj {
+        cancel_call(slot);
+        return;
+    }
+    release_transfer_ref(cap);
+}
+
+/// Release only the `EP_RECV` reference retained for a capability transfer
+/// that is being rolled back. The source handle still owns the object, so a
+/// Reply carried by the failed transfer must NOT be cancelled.
+pub fn release_transfer_ref(cap: &OwnedCap) {
     if cap.rights & EP_RECV == 0 {
         return;
     }
@@ -583,7 +609,9 @@ pub fn release_cap(cap: &OwnedCap) {
     }
 }
 
-/// Release every capability in a payload/queue record.
+/// Release every capability in a payload/queue record that is being
+/// destroyed. A Reply target cancels its call; an endpoint releases its
+/// `EP_RECV` reference.
 pub fn release_caps(caps: Vec<OwnedCap>) {
     for cap in caps {
         release_cap(&cap);

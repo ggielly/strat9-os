@@ -84,6 +84,18 @@ pub fn ticks() -> u64 {
     TICKS.load(Ordering::Acquire)
 }
 
+/// Monotonic nanosecond clock shared by all harts.
+///
+/// The RISC-V `time` CSR is a platform-wide counter, so unlike a per-hart tick
+/// counter it can be compared across CPUs.
+pub fn monotonic_ns() -> u64 {
+    let frequency = FREQUENCY.load(Ordering::Acquire);
+    if frequency == 0 {
+        return ticks().saturating_mul(NS_PER_TICK);
+    }
+    (super::rdtsc() as u128 * 1_000_000_000u128 / frequency as u128) as u64
+}
+
 pub fn is_apic_timer_active() -> bool {
     false
 }

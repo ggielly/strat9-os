@@ -78,7 +78,7 @@ use crate::{
     process::{block_current_task, current_task_id, wake_task, TaskId},
     sync::SpinLock,
 };
-use alloc::vec::Vec;
+use alloc::collections::VecDeque;
 
 /// Monotonic time on the clock `check_wake_deadlines` compares against.
 ///
@@ -86,7 +86,7 @@ use alloc::vec::Vec;
 /// this clock, otherwise the timer wake and the expiry check disagree.
 #[inline]
 pub fn scheduler_clock_ns() -> u64 {
-    crate::process::scheduler::ticks().saturating_mul(crate::arch::timer::NS_PER_TICK)
+    crate::process::scheduler::now_ns()
 }
 
 /// Convert a relative timeout (nanoseconds) to an absolute deadline on the
@@ -112,14 +112,16 @@ pub fn deadline_after_ns(timeout_ns: u64) -> Option<u64> {
 /// See the [module documentation](self) for usage notes and the lost-wakeup
 /// guarantee.
 pub struct WaitQueue {
-    waiters: SpinLock<Vec<TaskId>>,
+    /// FIFO of waiters. `VecDeque` so the wake path (`pop_front`) is O(1);
+    /// cancellation/self-removal is the only O(n) operation left.
+    waiters: SpinLock<VecDeque<TaskId>>,
 }
 
 impl WaitQueue {
     /// Create a new empty wait queue.
     pub const fn new() -> Self {
         WaitQueue {
-            waiters: SpinLock::new(Vec::new()),
+            waiters: SpinLock::new(VecDeque::new()),
         }
     }
 
@@ -142,7 +144,7 @@ impl WaitQueue {
         {
             let mut waiters = self.waiters.lock();
             if !waiters.contains(&id) {
-                waiters.push(id);
+                waiters.push_back(id);
             }
         }
 
@@ -184,7 +186,7 @@ impl WaitQueue {
     /// Like [`wait_until`](Self::wait_until), but gives up at `deadline_ns`.
     ///
     /// `deadline_ns` is absolute, on the scheduler clock
-    /// (`ticks() * NS_PER_TICK`, the clock `check_wake_deadlines` compares
+    /// (`now_ns()`, the clock `check_wake_deadlines` compares
     /// against). `None` waits forever.
     ///
     /// Returns `Some(value)` as soon as `condition()` yields a value, or
@@ -241,7 +243,7 @@ impl WaitQueue {
                 // the lock is still held, preventing a wakeup from being missed.
                 // Dedupe to survive spurious wakeups.
                 if !waiters.contains(&id) {
-                    waiters.push(id);
+                    waiters.push_back(id);
                 }
             } // waiters lock released here
 
@@ -278,10 +280,10 @@ impl WaitQueue {
         loop {
             let id = {
                 let mut waiters = self.waiters.lock();
-                if waiters.is_empty() {
-                    return false;
+                match waiters.pop_front() {
+                    Some(id) => id,
+                    None => return false,
                 }
-                waiters.remove(0)
             };
             if crate::process::wake_task_here(id) {
                 return true;
@@ -299,10 +301,10 @@ impl WaitQueue {
         loop {
             let id = {
                 let mut waiters = self.waiters.lock();
-                if waiters.is_empty() {
-                    return false;
+                match waiters.pop_front() {
+                    Some(id) => id,
+                    None => return false,
                 }
-                waiters.remove(0)
             };
 
             if wake_task(id) {
@@ -320,10 +322,10 @@ impl WaitQueue {
         loop {
             let id = {
                 let mut waiters = self.waiters.lock();
-                if waiters.is_empty() {
-                    break;
+                match waiters.pop_front() {
+                    Some(id) => id,
+                    None => break,
                 }
-                waiters.remove(0)
             };
 
             if wake_task(id) {

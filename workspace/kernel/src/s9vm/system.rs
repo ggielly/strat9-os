@@ -74,7 +74,10 @@ pub const fn boot_region_kind(memtype: u8) -> u32 {
 /// Builds the non-overlapping override windows used by the boot memory map.
 ///
 /// `device_windows` contains `(base, len)` pairs. The ACPI range is the exact
-/// encoded image range, not the builder's maximum reservation.
+/// encoded image range, not the builder's maximum reservation. Any overlap
+/// between two windows is rejected with
+/// [`BootParamsError::InvalidMemoryRange`]: the memory-map builder assumes
+/// disjoint overrides.
 pub fn boot_override_windows(
     device_windows: &[(u64, u64)],
     acpi_range: Option<(u64, u64)>,
@@ -89,6 +92,14 @@ pub fn boot_override_windows(
             .filter(|len| *len != 0)
             .ok_or(BootParamsError::InvalidMemoryRange)?;
         windows.push(MemoryWindow::new(base, len, memory_kind::ACPI_RECLAIMABLE)?);
+    }
+    for (index, window) in windows.iter().enumerate() {
+        if windows[..index]
+            .iter()
+            .any(|other| window.start < other.end && other.start < window.end)
+        {
+            return Err(BootParamsError::InvalidMemoryRange);
+        }
     }
     Ok(windows)
 }

@@ -418,8 +418,15 @@ impl VirtioConsole {
             let Ok(Some(head)) = queue.pop_available(memory) else {
                 break;
             };
-            let Ok(chain) = queue.chain_budgeted(memory, head, &mut budget) else {
-                break;
+            let chain = match queue.chain_budgeted(memory, head, &mut budget) {
+                Ok(chain) => chain,
+                Err(_) => {
+                    // The head left the available ring when it was popped: it
+                    // must come back through the used ring, even malformed,
+                    // or the driver waits for a completion that never comes.
+                    let _ = queue.push_used(memory, head, 0);
+                    break;
+                }
             };
             let mut capacity = 0usize;
             let mut valid = true;
@@ -438,6 +445,7 @@ impl VirtioConsole {
                 capacity = sum;
             }
             if !valid {
+                let _ = queue.push_used(memory, head, 0);
                 break;
             }
             if capacity == 0 {
@@ -452,6 +460,7 @@ impl VirtioConsole {
             let count = core::cmp::min(capacity, self.input.len()).min(BUDGET - total);
             let mut buffer = Vec::new();
             if buffer.try_reserve(count).is_err() {
+                let _ = queue.push_used(memory, head, 0);
                 break;
             }
             buffer.extend(self.input.iter().take(count).copied());
@@ -476,7 +485,13 @@ impl VirtioConsole {
                 };
                 written = value;
             }
-            if !valid || copied != count || queue.push_used(memory, head, written).is_err() {
+            if !valid || copied != count {
+                // Report the bytes that did land so the descriptor returns to
+                // the driver instead of being lost between the two rings.
+                let _ = queue.push_used(memory, head, written);
+                break;
+            }
+            if queue.push_used(memory, head, written).is_err() {
                 break;
             }
             self.input.drain(..count);
@@ -505,8 +520,12 @@ impl VirtioConsole {
             let Ok(Some(head)) = queue.pop_available(memory) else {
                 break;
             };
-            let Ok(chain) = queue.chain_budgeted(memory, head, &mut budget) else {
-                break;
+            let chain = match queue.chain_budgeted(memory, head, &mut budget) {
+                Ok(chain) => chain,
+                Err(_) => {
+                    let _ = queue.push_used(memory, head, 0);
+                    break;
+                }
             };
             let mut length = 0usize;
             let mut valid = true;
@@ -528,10 +547,14 @@ impl VirtioConsole {
                 || length > OUTPUT_CAPACITY - self.output.len()
                 || self.output.try_reserve(length).is_err()
             {
+                // The head was already popped: return it through the used
+                // ring instead of losing it.
+                let _ = queue.push_used(memory, head, 0);
                 break;
             }
             let mut buffer = Vec::new();
             if buffer.try_reserve(length).is_err() {
+                let _ = queue.push_used(memory, head, 0);
                 break;
             }
             buffer.resize(length, 0);
@@ -547,7 +570,11 @@ impl VirtioConsole {
                 }
                 copied += count;
             }
-            if !valid || copied != length || queue.push_used(memory, head, length as u32).is_err() {
+            if !valid || copied != length {
+                let _ = queue.push_used(memory, head, 0);
+                break;
+            }
+            if queue.push_used(memory, head, length as u32).is_err() {
                 break;
             }
             self.output.extend_from_slice(&buffer);

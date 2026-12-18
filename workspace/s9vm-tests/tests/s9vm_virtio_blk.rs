@@ -580,7 +580,11 @@ fn sector_arithmetic_and_oversized_descriptors_are_checked() {
     memory.write_u16(AVAIL + 4, 0);
     publish(&mut memory, 1);
     device.write(reg::QUEUE_NOTIFY, 0, &mut memory);
-    assert_eq!(used_count(&memory), 0);
+    // The oversized descriptor is rejected, but the head was already popped
+    // from the available ring: it must come back through the used ring with
+    // zero bytes written instead of being lost (a lost head hangs the driver).
+    assert_eq!(used_count(&memory), 1);
+    assert_eq!(used_entry(&memory, 0), (0, 0));
 }
 
 #[test]

@@ -22,6 +22,12 @@
 
 //! x2APIC (Extended xAPIC) driver
 //!
+//! **Legacy/standalone driver.** The kernel's live LAPIC path is
+//! [`super::apic`], which performs its own x2APIC MSR accesses; nothing in the
+//! tree instantiates [`X2Apic`]. Do not add a second source of truth here: the
+//! two implementations already drift (e.g. this one sets the reserved Level
+//! bit for Fixed delivery). Kept for reference and possible future split-out.
+//!
 //! Provides MSR-based access to x2APIC registers instead of MMIO.
 //! x2APIC extends the APIC ID to 32 bits and uses MSRs for all register access.
 //!

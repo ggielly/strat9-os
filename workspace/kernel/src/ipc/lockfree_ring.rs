@@ -90,7 +90,11 @@ impl LockFreeRing {
         if slot_count == 0 || slot_size == 0 {
             return Err(RingError::InvalidParameters);
         }
-        let cap = slot_count.next_power_of_two() as usize;
+        // Reject capacities whose next power of two overflows u32 instead of
+        // panicking (debug) or wrapping to 0 (release).
+        let cap = slot_count
+            .checked_next_power_of_two()
+            .ok_or(RingError::InvalidParameters)? as usize;
         let queue = ArrayQueue::new(cap);
 
         // Allocate a minimal set of physical frames for IPC ring compat.
@@ -115,7 +119,8 @@ impl LockFreeRing {
     /// The maximum message size in bytes.
     #[inline]
     pub fn slot_size(&self) -> u32 {
-        self.slot_limit as u32
+        // Saturate instead of silently truncating on 64-bit hosts.
+        self.slot_limit.min(u32::MAX as usize) as u32
     }
 
     /// Physical addresses of the backing frames (for IPC ring compat).
@@ -142,6 +147,10 @@ impl LockFreeRing {
     pub fn read(&self, buf: &mut [u8]) -> Result<usize, RingError> {
         let msg = self.queue.pop().ok_or(RingError::Empty)?;
         if msg.len() > buf.len() {
+            // Do not lose the message: return it to the queue.  If a producer
+            // refilled the slot meanwhile the push hands the message back and
+            // it is unavoidably dropped.
+            let _ = self.queue.push(msg);
             return Err(RingError::BufferTooSmall);
         }
         buf[..msg.len()].copy_from_slice(&msg);
@@ -176,6 +185,8 @@ impl LockFreeRing {
         match self.queue.pop() {
             Some(msg) => {
                 if msg.len() > buf.len() {
+                    // Same as read(): never consume a message we cannot copy.
+                    let _ = self.queue.push(msg);
                     return Err(RingError::BufferTooSmall);
                 }
                 buf[..msg.len()].copy_from_slice(&msg);
@@ -259,12 +270,10 @@ impl IpcNotification for LockFreeRing {
             }
             core::hint::spin_loop();
         }
-        loop {
-            if self.has_data() {
-                return Ok(());
-            }
-            crate::process::block_current_task();
-        }
+        // No wakeup source is wired for this transport: notify_consumer_raw()
+        // is a no-op, so blocking here could sleep forever (lost wakeup).
+        // Fail instead of hanging the task.
+        Err(IpcError::WouldBlock)
     }
 }
 

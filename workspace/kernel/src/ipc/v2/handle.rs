@@ -76,19 +76,42 @@ struct Slot {
     entry: Option<Entry>,
 }
 
+/// Units promised by one [`HandleTable::reserve`] call.
+///
+/// Ownership matters: only [`HandleTable::insert_reserved`] with this token
+/// may spend the promised capacity, so an unrelated insert on another thread
+/// cannot invalidate an in-progress receive.
+#[derive(Debug)]
+#[must_use = "an unused reservation must be returned with release_reservation"]
+pub struct Reservation {
+    remaining: usize,
+}
+
+impl Reservation {
+    /// Units of capacity still promised.
+    pub fn remaining(&self) -> usize {
+        self.remaining
+    }
+}
+
 /// The process handle table.
 ///
 /// Index 0 is permanently reserved and never handed out: this makes handle
 /// value `0` (structure `(index=0, gen=0)/2`) impossible without needing a
 /// non-zero starting generation. A new slot starts at generation 1 and every
 /// reuse increments the generation before the entry becomes visible.
+///
+/// The generation is 32 bits because that is all the userspace-visible handle
+/// layout carries (`strat9_abi::ipc_v2::Handle`: bits 55:24). Widening it
+/// would change the ABI, so a slot that reaches `u32::MAX` is retired instead
+/// of being reused with a wrapped generation.
 pub struct HandleTable {
     slots: Vec<Slot>,
     free: Vec<u32>,
     len: usize,
     /// Slots promised to an in-progress receive (§4.5 step 3). Counted against
-    /// [`HandleTable::free_slots`] but not yet occupied; [`HandleTable::insert`]
-    /// consumes one unit per successful insert.
+    /// [`HandleTable::free_slots`] but not yet occupied; the owning
+    /// [`Reservation`] is the only thing that can spend them.
     reserved: usize,
 }
 
@@ -130,41 +153,86 @@ impl HandleTable {
     /// Reserve `n` slots for an in-progress receive (§4.5 step 3).
     ///
     /// Invariant: after a successful `reserve(n)` the next `n` successful
-    /// [`HandleTable::insert`] calls cannot fail for capacity reasons; each one
-    /// consumes one reserved unit. The caller must release any unused units
-    /// with [`HandleTable::release_reservation`].
-    pub fn reserve(&mut self, n: usize) -> Result<(), crate::syscall::error::SyscallError> {
+    /// [`HandleTable::insert_reserved`] calls on the returned token cannot
+    /// fail for capacity reasons; each one consumes one unit of the token.
+    /// Unlike a bare counter, the token cannot be spent by an unrelated
+    /// insert running on another thread of the same process. The caller must
+    /// release any unused units with [`HandleTable::release_reservation`].
+    pub fn reserve(
+        &mut self,
+        n: usize,
+    ) -> Result<Reservation, crate::syscall::error::SyscallError> {
         if n > self.free_slots() {
             return Err(crate::syscall::error::SyscallError::NoSpace);
         }
         self.reserved += n;
+        Ok(Reservation { remaining: n })
+    }
+
+    /// Grow an existing reservation by `n` slots (used when the head of the
+    /// endpoint queue needs more handles than initially reserved).
+    pub fn extend_reservation(
+        &mut self,
+        reservation: &mut Reservation,
+        n: usize,
+    ) -> Result<(), crate::syscall::error::SyscallError> {
+        if n > self.free_slots() {
+            return Err(crate::syscall::error::SyscallError::NoSpace);
+        }
+        self.reserved += n;
+        reservation.remaining += n;
         Ok(())
     }
 
-    /// Return `n` unused reserved slots (saturating).
-    pub fn release_reservation(&mut self, n: usize) {
-        self.reserved = self.reserved.saturating_sub(n);
+    /// Return the unused units of `reservation` (saturating).
+    pub fn release_reservation(&mut self, reservation: &mut Reservation) {
+        self.reserved = self.reserved.saturating_sub(reservation.remaining);
+        reservation.remaining = 0;
     }
 
     /// Insert an entry, reusing a free slot if possible.
     ///
-    /// Returns `None` when the table already holds [`MAX_HANDLES`] entries and
-    /// no reservation covers this insert. A successful insert consumes one
-    /// unit of an outstanding reservation, guaranteeing it cannot fail.
+    /// Returns `None` when the table has no capacity left. Slots promised to
+    /// an outstanding [`HandleTable::reserve`] are not available here: only
+    /// the matching [`HandleTable::insert_reserved`] may consume them.
     pub fn insert(&mut self, rights: u32, obj: ObjRef, badge: u64) -> Option<Handle> {
-        if self.reserved > 0 {
-            self.reserved -= 1;
-        } else if self.len >= MAX_HANDLES {
+        if self.free_slots() == 0 {
             return None;
         }
+        Some(self.insert_slot(rights, obj, badge))
+    }
+
+    /// Insert an entry paying with one unit of `reservation`.
+    ///
+    /// Returns `None` only when the token is already spent (a caller bug);
+    /// with units left the insert cannot fail for capacity reasons.
+    pub fn insert_reserved(
+        &mut self,
+        reservation: &mut Reservation,
+        rights: u32,
+        obj: ObjRef,
+        badge: u64,
+    ) -> Option<Handle> {
+        if reservation.remaining == 0 {
+            return None;
+        }
+        reservation.remaining -= 1;
+        // The table counter may already have been reset by `remove_all` while
+        // a token was still alive (process exit): saturate, never wrap.
+        self.reserved = self.reserved.saturating_sub(1);
+        Some(self.insert_slot(rights, obj, badge))
+    }
+
+    fn insert_slot(&mut self, rights: u32, obj: ObjRef, badge: u64) -> Handle {
         let entry = Entry { rights, obj, badge };
         if let Some(index) = self.free.pop() {
             let slot = &mut self.slots[index as usize];
-            // A reused slot must never resolve the previous generation.
+            // A reused slot must never resolve the previous generation. Slots
+            // at `u32::MAX` are retired by `remove_raw`, so this never wraps.
             slot.gen = slot.gen.wrapping_add(1).max(1);
             slot.entry = Some(entry);
             self.len += 1;
-            Some(Handle::new(index, slot.gen))
+            Handle::new(index, slot.gen)
         } else {
             let index = self.slots.len() as u32;
             self.slots.push(Slot {
@@ -172,7 +240,7 @@ impl HandleTable {
                 entry: Some(entry),
             });
             self.len += 1;
-            Some(Handle::new(index, 1))
+            Handle::new(index, 1)
         }
     }
 
@@ -206,7 +274,13 @@ impl HandleTable {
         let entry = self.validate(h)?;
         let slot = &mut self.slots[h.index() as usize];
         slot.entry = None;
-        self.free.push(h.index());
+        // `Handle` carries only 32 generation bits (ABI layout), so a slot
+        // whose generation cannot be bumped without wrapping is retired: a
+        // stale handle from the previous cycle must never resolve a future
+        // object. One slot is lost per 2^32 reuses, never a capability.
+        if slot.gen != u32::MAX {
+            self.free.push(h.index());
+        }
         self.len -= 1;
         Ok(entry)
     }

@@ -1197,10 +1197,14 @@ fn handle_string_port(
             let value;
             if port == fwcfg::DATA_PORT {
                 if size != 1 {
+                    restore_string_state(guest, is_in, index, remaining, repeated);
                     return Ok(false);
                 }
                 value = u64::from(devices.fw_cfg.read_byte());
             } else {
+                // `INS` writes the port data to `ES:DI`, not to the
+                // accumulator: save it around the device access.
+                let previous = guest.gpr(0);
                 let access = PortAccess {
                     port,
                     size,
@@ -1209,19 +1213,34 @@ fn handle_string_port(
                     next_rip: guest.rip(),
                 };
                 if !serve_port(devices, apic, view, guest, &access) {
+                    restore_string_state(guest, is_in, index, remaining, repeated);
                     return Ok(false);
                 }
                 value = guest.gpr(0);
+                guest.set_gpr(0, previous);
             }
             let bytes = value.to_le_bytes();
             if !view.write(address, &bytes[..usize::from(size)]) {
+                // The port byte was already consumed: count this element as
+                // transferred so that a retry does not read it twice.
+                restore_string_state(
+                    guest,
+                    is_in,
+                    (index as i64).wrapping_add(step) as u64,
+                    remaining - 1,
+                    repeated,
+                );
                 return Ok(false);
             }
         } else {
             let mut bytes = [0u8; 8];
             if !view.read(address, &mut bytes[..usize::from(size)]) {
+                restore_string_state(guest, is_in, index, remaining, repeated);
                 return Ok(false);
             }
+            // `OUTS` does not modify the accumulator: the memory value is
+            // installed only for the duration of the device access and the
+            // previous accumulator is restored afterwards.
             let previous = guest.gpr(0);
             let mask: u64 = match size {
                 1 => 0xFF,
@@ -1237,7 +1256,10 @@ fn handle_string_port(
                 register: 0,
                 next_rip: guest.rip(),
             };
-            if !serve_port(devices, apic, view, guest, &access) {
+            let served = serve_port(devices, apic, view, guest, &access);
+            guest.set_gpr(0, previous);
+            if !served {
+                restore_string_state(guest, is_in, index, remaining, repeated);
                 return Ok(false);
             }
         }
@@ -1259,6 +1281,27 @@ fn handle_string_port(
     };
     guest.set_rip(guest.rip().wrapping_add(u64::from(length)));
     Ok(true)
+}
+
+/// Leaves a partially replayed `INS`/`OUTS` in the architectural state of an
+/// interrupted `REP`: the index and the remaining count describe exactly what
+/// has not been transferred yet, so a retry continues instead of duplicating
+/// the port side effects already produced.
+fn restore_string_state(
+    guest: &mut dyn GuestContext,
+    is_in: bool,
+    index: u64,
+    remaining: u64,
+    repeated: bool,
+) {
+    if is_in {
+        guest.set_gpr(7, index);
+    } else {
+        guest.set_gpr(6, index);
+    }
+    if repeated {
+        guest.set_gpr(1, remaining);
+    }
 }
 
 /// Applies one decoded port access to the device model.
@@ -1677,9 +1720,10 @@ fn handle_mmio_exit(
     qualification: u64,
     _address: u64,
 ) -> Result<bool, EmuError> {
-    // Bit 3 of the qualification distinguishes an instruction fetch (1) from
-    // a data access (0); only data accesses are modeled here.
-    if (qualification >> 3) & 0x1 != 0 {
+    // Bit 2 of the qualification is the instruction access (SDM table 28-7:
+    // bit 0 read, bit 1 write, bit 2 instruction; bit 3 is the "readable"
+    // protection bit, not a fetch indicator). Only data accesses are modeled.
+    if (qualification >> 2) & 0x1 != 0 {
         return Ok(false);
     }
     let Decoded::Memory(access) = view.fetch(guest)? else {

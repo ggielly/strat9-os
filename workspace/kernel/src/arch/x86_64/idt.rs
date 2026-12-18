@@ -639,7 +639,8 @@ pub fn init() {
         (*idt)
             .non_maskable_interrupt
             .set_handler_fn(non_maskable_interrupt_handler)
-            .set_code_selector(KERNEL_CODE_SELECTOR);
+            .set_code_selector(KERNEL_CODE_SELECTOR)
+            .set_stack_index(tss::NMI_IST_INDEX);
         (*idt)
             .invalid_opcode
             .set_handler_fn(invalid_opcode_handler)
@@ -2434,23 +2435,6 @@ extern "x86-interrupt" fn nic_handler(stack_frame: InterruptStackFrame) {
         let irq = crate::hardware::nic::NIC_IRQ_LINE.load(core::sync::atomic::Ordering::Relaxed);
         pic::end_of_interrupt(irq);
     }
-}
-
-/// Cross-CPU reschedule IPI handler (vector 0xF0).
-///
-/// Sent by another CPU (via `apic::send_resched_ipi`) to request that this
-/// CPU preempts its current task immediately rather than waiting for the next
-/// timer tick. This is used when a task running on this CPU is killed or
-/// suspended by a different CPU.
-///
-/// EOI is sent ***before*** ` maybe_preempt()` so the APIC can accept further
-/// IPIs before the potentially long context-switch path runs.
-#[allow(dead_code)] // Retained reschedule IPI vector handler.
-extern "x86-interrupt" fn resched_ipi_handler(stack_frame: InterruptStackFrame) {
-    // Restore kernel GS if the IPI arrived while Ring 3 was running.
-    let _gs = SwapGsGuard::new((stack_frame.code_segment.0 & 3) == 3);
-    super::apic::eoi();
-    crate::process::scheduler::maybe_preempt();
 }
 
 /// Cross-CPU TLB shootdown IPI handler (vector 0xF0).

@@ -104,11 +104,16 @@ impl<const N: usize> StackStr<N> {
 
 impl<const N: usize> core::fmt::Write for StackStr<N> {
     /// Writes str.
+    ///
+    /// Truncates at `N` bytes, backing off to a UTF-8 character boundary so
+    /// [`Self::as_str`] never produces an invalid `str` (that would be UB).
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        let bytes = s.as_bytes();
         let avail = N - self.len;
-        let n = bytes.len().min(avail);
-        self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+        let mut n = s.len().min(avail);
+        while n > 0 && !s.is_char_boundary(n) {
+            n -= 1;
+        }
+        self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
         self.len += n;
         Ok(())
     }

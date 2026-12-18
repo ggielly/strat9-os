@@ -46,6 +46,20 @@ pub enum FpuError {
 /// `XCR0.SSE`.
 const XCR0_SSE: u64 = 1 << 1;
 
+/// XCR0 components whose `XSETBV` rules [`validate_xcr0`] fully models:
+/// x87, SSE, AVX and the AVX-512 components.
+///
+/// Newer component families (PKRU, AMX, APX, ...) have dependency rules the
+/// validator does not encode, and [`FpuSwitch::enter`] executes the real
+/// `XSETBV` in kernel mode: a value the hardware rejects would fault the
+/// kernel. They stay disabled until the validator (and the state switching)
+/// covers them.
+const VALIDATED_XCR0: u64 = 0xFF;
+
+/// Reset value of the x87 control word: every exception masked, 64-bit
+/// precision.
+const X87_CONTROL_RESET: u16 = 0x037F;
+
 /// One 64-byte unit, so a `Vec` of them is 64-byte aligned (XSAVE alignment).
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
@@ -54,9 +68,9 @@ struct Chunk([u8; 64]);
 /// A zero-initialized, 64-byte aligned XSAVE/FXSAVE area.
 ///
 /// Zero is a valid initial image: a null `XSTATE_BV` means "init state", and
-/// the XSAVE header must stay zero beyond the bytes `xsave` writes. `MXCSR` is
-/// pre-set to its reset value since a zero `MXCSR` unmasks every SIMD
-/// exception.
+/// the XSAVE header must stay zero beyond the bytes `xsave` writes. The x87
+/// control word and `MXCSR` are pre-set to their reset values since zeros
+/// would unmask every x87 and SIMD exception.
 struct FpuArea {
     chunks: Vec<Chunk>,
 }
@@ -70,6 +84,11 @@ impl FpuArea {
             .map_err(|_| FpuError::OutOfMemory)?;
         chunks.resize(count, Chunk([0; 64]));
         let mut area = Self { chunks };
+        // The legacy area is restored as-is by `fxrstor64`, so the x87 control
+        // word and MXCSR must both carry their reset values: a zero control
+        // word would unmask every x87 exception, and a zero MXCSR every SIMD
+        // exception. (XRSTOR also honours these bytes when XSTATE_BV is clear.)
+        area.chunks[0].0[0..2].copy_from_slice(&X87_CONTROL_RESET.to_le_bytes());
         // MXCSR lives at byte 24 of both the FXSAVE and XSAVE legacy areas.
         area.chunks[0].0[24..28].copy_from_slice(&0x1F80u32.to_le_bytes());
         Ok(area)
@@ -191,8 +210,12 @@ impl FpuSwitch {
 
     /// Sets the guest XCR0 after an `xsetbv`. Returns `false`, changing
     /// nothing, when the value is architecturally invalid or unsupported.
+    ///
+    /// Only the components `validate_xcr0` fully models are accepted (see
+    /// `VALIDATED_XCR0`): the value is later programmed with a real `XSETBV`
+    /// in kernel context, where a hardware rejection would be a kernel fault.
     pub fn set_guest_xcr0(&mut self, value: u64) -> bool {
-        if !validate_xcr0(value, self.supported_xcr0) {
+        if !validate_xcr0(value, self.supported_xcr0 & VALIDATED_XCR0) {
             return false;
         }
         self.guest_xcr0 = value;
@@ -236,6 +259,11 @@ impl FpuSwitch {
         // XCR0 it was produced with.
         unsafe {
             save(self.host.ptr(), self.uses_xsave);
+            // `guest_xcr0` only contains components accepted by
+            // `set_guest_xcr0`, that is the ones `validate_xcr0` fully
+            // models. The `xsetbv` is still not fault-contained: extending
+            // the guest mask to a new component family requires extending
+            // the validator first.
             if self.uses_xsave && guest_xcr0 != host_xcr0 {
                 crate::arch::x86_64::xsetbv(0, guest_xcr0);
             }

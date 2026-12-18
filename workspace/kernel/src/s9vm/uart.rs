@@ -46,6 +46,13 @@ pub const PORT_COUNT: u16 = 8;
 pub const IRQ_LINE: u8 = 4;
 /// Receive FIFO capacity (bytes pushed by the kernel but not yet read).
 pub const INPUT_CAPACITY: usize = 16;
+/// Transmit buffer capacity (bytes written by the guest but not yet drained).
+///
+/// The host drains the buffer after every replayed exit, so this only bounds
+/// one exit (a `rep outsb` can move up to a million bytes): further bytes are
+/// dropped, exactly like a transmitter FIFO that overruns while the host does
+/// not read it.
+pub const OUTPUT_CAPACITY: usize = 64 * 1024;
 
 /// Register offsets, relative to [`BASE_PORT`].
 ///
@@ -304,7 +311,7 @@ impl Uart {
                     self.thre_pending = true;
                     if self.mcr & mcr::LOOPBACK != 0 {
                         self.push_loopback(value);
-                    } else {
+                    } else if self.output.len() < OUTPUT_CAPACITY {
                         self.output.push(value);
                     }
                 }

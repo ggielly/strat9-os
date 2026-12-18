@@ -43,13 +43,13 @@ pub fn sleep_current_task_ticks(ticks: u64) {
         return;
     };
 
-    let deadline = super::ticks()
-        .saturating_add(ticks)
-        .saturating_mul(crate::arch::timer::NS_PER_TICK);
+    let deadline = super::now_ns().saturating_add(
+        ticks.saturating_mul(crate::arch::timer::NS_PER_TICK),
+    );
     task.wake_deadline_ns
         .store(deadline, core::sync::atomic::Ordering::Relaxed);
 
-    while super::ticks().saturating_mul(crate::arch::timer::NS_PER_TICK) < deadline {
+    while super::now_ns() < deadline {
         block_current_task();
     }
     task.wake_deadline_ns
@@ -354,12 +354,28 @@ pub fn finish_switch() {
     let mut task_to_drop: (Option<Arc<Task>>, Option<Arc<Task>>) = (None, None);
     {
         // Lock order: LOCAL only (rank 4).
+        // The LOCAL lock is expected to be free here: it was released before
+        // the context switch and this CPU has IRQs disabled. A bounded wait
+        // turns a stuck/corrupted lock into a diagnosable panic instead of a
+        // silent hang (mirrors finish_interrupt_switch).
+        const MAX_FS_SPINS: usize = 50_000_000;
         let mut spins = 0usize;
         let mut guard = loop {
             if let Some(g) = LOCAL_SCHEDULERS[cpu_index].try_lock_no_irqsave() {
                 break g;
             }
             spins = spins.saturating_add(1);
+            if spins >= MAX_FS_SPINS {
+                crate::e9_println!(
+                    "[BUG] finish_switch: LOCAL lock not released after {} spins, cpu={}",
+                    spins,
+                    cpu_index
+                );
+                panic!(
+                    "finish_switch: LOCAL lock stuck after {} spins on cpu {}",
+                    spins, cpu_index
+                );
+            }
             if spins % 1_000_000 == 0 {
                 #[cfg(target_arch = "x86_64")]
                 crate::e9_mark!(b'W');
@@ -685,7 +701,7 @@ pub fn maybe_preempt() {
                 "cpu={} preempt request task={} rt_delta={}",
                 cpu_index,
                 current.id.as_u64(),
-                cpu.current_runtime.period_delta_ticks
+                cpu.current_runtime.period_delta_ns
             ));
         }
         cpu.need_resched = false;

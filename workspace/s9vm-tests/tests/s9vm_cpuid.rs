@@ -365,9 +365,12 @@ fn feature_helpers_set_and_clear_bits() {
     assert_ne!(policy.leaf(1, 0)[3] & leaf1_edx::SSE2, 0);
 
     // Out-of-range bit numbers wrap instead of panicking.
-    policy.set_feature(Feature::Leaf1Ecx(255));
-    assert!(policy.has_feature(Feature::Leaf1Ecx(31)));
-    policy.clear_feature(Feature::Leaf1Ecx(255));
+    policy.set_feature(Feature::Leaf1Ecx(254));
+    assert!(policy.has_feature(Feature::Leaf1Ecx(30)));
+    policy.clear_feature(Feature::Leaf1Ecx(254));
+    assert!(!policy.has_feature(Feature::Leaf1Ecx(30)));
+    // The hypervisor-present bit (31) is forbidden and never set.
+    policy.set_feature(Feature::Leaf1Ecx(31));
     assert!(!policy.has_feature(Feature::Leaf1Ecx(31)));
 }
 

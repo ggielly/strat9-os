@@ -512,7 +512,10 @@ fn transmit_rejects_a_four_gig_descriptor_without_allocating_it() {
     publish(&mut memory, 1);
     device.write(reg::QUEUE_NOTIFY, virtio_net::QUEUE_TX, &mut memory);
     assert!(device.output().is_empty());
-    assert_eq!(used_count(&memory), 0);
+    // The head was popped before the four-gigabyte descriptor was rejected:
+    // it must come back through the used ring with zero bytes written instead
+    // of being lost (a lost head hangs the driver).
+    assert_eq!(used_count(&memory), 1);
 }
 
 #[test]

@@ -183,7 +183,14 @@ impl GuestMap {
     /// Removes the range starting exactly at `gpa`.
     pub fn remove(&mut self, gpa: u64) -> Option<Region> {
         let region = self.regions.remove(&gpa)?;
-        self.pages = self.pages.saturating_sub(region.len / PAGE_SIZE);
+        let pages = region.len / PAGE_SIZE;
+        debug_assert!(
+            self.pages >= pages,
+            "guest map page accounting underflow: {} < {}",
+            self.pages,
+            pages
+        );
+        self.pages = self.pages.saturating_sub(pages);
         Some(region)
     }
 

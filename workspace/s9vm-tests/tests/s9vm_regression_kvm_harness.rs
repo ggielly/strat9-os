@@ -9,6 +9,11 @@ const GITLAB_CI: &str = include_str!("../../../.gitlab-ci.yml");
 const GUEST_CONTRACT: &str = include_str!("s9vm_guest_virtio_contract.rs");
 const KERNEL_MODULE: &str = include_str!("kernel/mod.rs");
 
+/// Normalises CRLF checkouts (Windows) to LF before the `\n`-anchored checks.
+fn lf(source: &str) -> String {
+    source.replace("\r\n", "\n")
+}
+
 fn toml_task<'a>(source: &'a str, name: &str) -> &'a str {
     let header = format!("[tasks.{name}]\n");
     let rest = source.split_once(&header).expect("task missing").1;
@@ -24,8 +29,9 @@ fn ci_job<'a>(source: &'a str, name: &str) -> &'a str {
 
 #[test]
 fn guest_contract_uses_a_file_backed_kernel_module() {
-    assert!(GUEST_CONTRACT.contains("\nmod kernel;\n"));
-    assert!(!GUEST_CONTRACT.contains("mod kernel {"));
+    let contract = lf(GUEST_CONTRACT);
+    assert!(contract.contains("\nmod kernel;\n"));
+    assert!(!contract.contains("mod kernel {"));
     for module in ["virtio", "virtio_blk", "virtio_console", "virtio_net"] {
         assert!(KERNEL_MODULE.contains(&format!(
             "#[path = \"../../../kernel/src/s9vm/{module}.rs\"]"
@@ -73,14 +79,16 @@ fn kvm_gate_requires_every_selftest_pass_marker() {
 
 #[test]
 fn make_task_builds_the_iso_before_the_kvm_gate() {
-    let task = toml_task(MAKEFILE, "test-s9vm-kvm");
+    let makefile = lf(MAKEFILE);
+    let task = toml_task(&makefile, "test-s9vm-kvm");
     assert!(task.contains("dependencies = [\"s9vm-iso\"]"));
     assert!(task.contains("qemu-s9vm-kvm.sh --iso build/s9vm-test-uefi.iso"));
 }
 
 #[test]
 fn ci_kvm_job_is_blocking_nested_and_keeps_logs() {
-    let job = ci_job(GITLAB_CI, "s9vm-kvm");
+    let ci = lf(GITLAB_CI);
+    let job = ci_job(&ci, "s9vm-kvm");
     assert!(job.contains("stage: test-qemu"));
     assert!(job.contains("tags: [qemu, kvm, nested-vt-x]"));
     assert!(job.contains("allow_failure: false"));

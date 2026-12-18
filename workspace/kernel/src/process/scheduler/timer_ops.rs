@@ -275,6 +275,17 @@ pub fn ticks() -> u64 {
     TICK_COUNT.load(Ordering::Relaxed)
 }
 
+/// Monotonic nanosecond clock shared by every CPU.
+///
+/// This is the clock for scheduling decisions, wake deadlines and userspace
+/// timeouts. Unlike [`ticks`] (advanced only by the BSP), it is derived from a
+/// system-wide counter (invariant TSC on x86_64, the `time` CSR on RISC-V), so
+/// a stalled or busy BSP cannot freeze time for the other CPUs.
+#[inline]
+pub fn now_ns() -> u64 {
+    crate::arch::timer::monotonic_ns()
+}
+
 /// Get a list of all tasks in the system (for timer checking).
 /// Returns None if scheduler is not initialized or currently locked.
 pub fn get_all_tasks() -> Option<alloc::vec::Vec<Arc<Task>>> {

@@ -32,7 +32,7 @@ use crate::{
             self, CallSlot, CallState, Endpoint, InFlight, OwnedCap, PopOutcome, RecvItem,
             ReplyPayload,
         },
-        handle::{Entry, HandleTable, ObjRef},
+        handle::{Entry, HandleTable, ObjRef, Reservation},
         memobj::MemObject,
         notif::Notification,
         quota::{self, charge_message},
@@ -293,14 +293,17 @@ fn write_caps(ptr: u64, caps: &[(Handle, u32, u32)]) -> Result<(), SyscallError>
 }
 
 /// Install message capabilities into the receiver table. The message already
-/// owns a reference to every object, so `insert` must not add another one.
+/// owns a reference to every object, so `insert_reserved` must not add
+/// another one.
 ///
-/// The caller must have reserved `caps.len()` table slots: each successful
-/// insert consumes one reserved unit. On the (unreachable) capacity failure
-/// the remaining reservation and capabilities are released.
+/// The caller owns a reservation covering `caps.len()` slots: each
+/// successful insert consumes one unit of it. On the (unreachable) capacity
+/// failure the remaining capabilities are released; the caller releases the
+/// token.
 fn install_caps(
     process: &Process,
     caps: Vec<OwnedCap>,
+    reservation: &mut Reservation,
 ) -> Result<Vec<(Handle, u32, u32)>, SyscallError> {
     let total = caps.len();
     // §8: without `RegistryMode::PROXY`, a silo cannot hold a foreign
@@ -315,12 +318,11 @@ fn install_caps(
             _ => cap.rights,
         };
         let obj_type = cap.obj.obj_type();
-        match table.insert(rights, cap.obj.clone(), cap.badge) {
+        match table.insert_reserved(reservation, rights, cap.obj.clone(), cap.badge) {
             Some(handle) => installed.push((handle, rights, obj_type)),
             None => {
-                // Drop the unspent reservation (this cap + the rest) and every
-                // capability that was not installed; the message is dropped.
-                table.release_reservation(total - installed.len());
+                // Every capability that was not installed is released; the
+                // message is dropped. The token is left to the caller.
                 drop(table);
                 endpoint::release_cap(&cap);
                 endpoint::release_caps(iter.collect());
@@ -341,7 +343,10 @@ fn retain_built(built: &[BuiltCap]) {
 
 fn release_built(built: &[BuiltCap]) {
     for b in built {
-        endpoint::release_cap(&b.cap);
+        // The source handle still owns the object when a transfer is rolled
+        // back, so only the retained `EP_RECV` reference is dropped here: a
+        // Reply must not be cancelled behind the handle that keeps it.
+        endpoint::release_transfer_ref(&b.cap);
     }
 }
 
@@ -353,7 +358,17 @@ fn commit_moves(process: &Process, built: &[BuiltCap]) {
     let mut table = process.ipc_v2.lock();
     for b in built {
         if b.mode == XFER_MOVE {
-            let _ = table.remove(b.source);
+            match &b.cap.obj {
+                // A moved Reply handle changes owner: the message record (or
+                // the handle it is installed as) now owns the call, so the
+                // source must disappear without cancelling it.
+                ObjRef::Reply(_) => {
+                    let _ = table.remove_raw(b.source);
+                }
+                _ => {
+                    let _ = table.remove(b.source);
+                }
+            }
         }
     }
 }
@@ -632,19 +647,32 @@ pub(crate) fn call_finish(
     let payload = slot.reply.lock().take().ok_or(SyscallError::Pipe)?;
     // Reserve the reply capability slots before installing (§4.5 step 3).
     let reserved = payload.caps.len();
-    if let Err(error) = process.ipc_v2.lock().reserve(reserved) {
-        endpoint::release_caps(payload.caps);
-        return Err(error);
-    }
+    let reserved_token = process.ipc_v2.lock().reserve(reserved);
+    let mut reservation = match reserved_token {
+        Ok(reservation) => reservation,
+        Err(error) => {
+            endpoint::release_caps(payload.caps);
+            return Err(error);
+        }
+    };
     if payload.data.len() > resp.data_cap as usize || payload.caps.len() > resp.caps_cap as usize {
         let mut err_header = payload.header;
         err_header.ncaps = payload.caps.len() as u16;
         let _ = write_header(resp.hdr, &err_header);
-        process.ipc_v2.lock().release_reservation(reserved);
+        process.ipc_v2.lock().release_reservation(&mut reservation);
         endpoint::release_caps(payload.caps);
         return Err(SyscallError::MessageSize);
     }
-    let installed = install_caps(process, payload.caps)?;
+    let installed = match install_caps(process, payload.caps, &mut reservation) {
+        Ok(installed) => installed,
+        Err(error) => {
+            process.ipc_v2.lock().release_reservation(&mut reservation);
+            return Err(error);
+        }
+    };
+    // Every reserved unit is consumed by the installed handles; releasing is
+    // a no-op kept for the invariant "a token never leaks".
+    process.ipc_v2.lock().release_reservation(&mut reservation);
     let mut out_header = payload.header;
     out_header.kind = MSG_KIND_REPLY;
     out_header.ncaps = installed.len() as u16;
@@ -687,7 +715,7 @@ pub fn sys_ep_recv(
     let mut needed = ep
         .peek_plan()
         .map_or(0, |p| p.ncaps as usize + usize::from(p.has_call));
-    process.ipc_v2.lock().reserve(needed)?;
+    let mut reservation = process.ipc_v2.lock().reserve(needed)?;
     let item = loop {
         match ep.pop(
             buf.data_cap,
@@ -701,14 +729,17 @@ pub fn sys_ep_recv(
                 // `more > needed` by construction. Grow the reservation; if the
                 // table cannot hold it, the message stays queued (`ENOSPC`).
                 let mut table = process.ipc_v2.lock();
-                if let Err(error) = table.reserve(more - needed) {
-                    table.release_reservation(needed);
+                if let Err(error) = table.extend_reservation(&mut reservation, more - needed) {
+                    table.release_reservation(&mut reservation);
                     return Err(error);
                 }
                 needed = more;
             }
             Err(SyscallError::MessageSize) => {
-                process.ipc_v2.lock().release_reservation(needed);
+                process
+                    .ipc_v2
+                    .lock()
+                    .release_reservation(&mut reservation);
                 if let Some((data_len, ncaps)) = ep.head_requirements() {
                     let mut required = MsgHeader::default();
                     required.data_len = data_len;
@@ -718,7 +749,10 @@ pub fn sys_ep_recv(
                 return Err(SyscallError::MessageSize);
             }
             Err(error) => {
-                process.ipc_v2.lock().release_reservation(needed);
+                process
+                    .ipc_v2
+                    .lock()
+                    .release_reservation(&mut reservation);
                 return Err(error);
             }
         }
@@ -736,22 +770,23 @@ pub fn sys_ep_recv(
 
     // From here the message is dequeued; the reservation makes the installs
     // below unable to fail for capacity. This keeps delivery all-or-nothing.
-    let caps_len = caps.len();
-    let installed = match install_caps(process, caps) {
+    let installed = match install_caps(process, caps, &mut reservation) {
         Ok(installed) => installed,
         Err(error) => {
-            // `install_caps` released its own share; drop the Reply slot.
+            // `install_caps` released the capabilities it did not install;
+            // drop the rest of the token (e.g. the Reply slot).
             process
                 .ipc_v2
                 .lock()
-                .release_reservation(needed.saturating_sub(caps_len));
+                .release_reservation(&mut reservation);
             return Err(error);
         }
     };
 
     let reply_raw = if let Some(slot) = call {
         let generation = slot.gen.load(core::sync::atomic::Ordering::Acquire);
-        let handle = process.ipc_v2.lock().insert(
+        let handle = process.ipc_v2.lock().insert_reserved(
+            &mut reservation,
             RIGHT_TRANSFER,
             ObjRef::Reply(slot.clone()),
             generation as u64,
@@ -759,11 +794,11 @@ pub fn sys_ep_recv(
         match handle {
             Some(handle) => handle.raw(),
             None => {
-                // Unreachable after `reserve`; do not leak the reservation.
+                // Unreachable with an owned reservation; do not leak it.
                 process
                     .ipc_v2
                     .lock()
-                    .release_reservation(needed.saturating_sub(installed.len()));
+                    .release_reservation(&mut reservation);
                 return Err(SyscallError::NoSpace);
             }
         }
@@ -772,11 +807,10 @@ pub fn sys_ep_recv(
     };
     // Release any reservation the delivery did not consume (e.g. a call
     // cancelled between peek and pop no longer carries a Reply handle).
-    let consumed = installed.len() + usize::from(reply_raw != 0);
     process
         .ipc_v2
         .lock()
-        .release_reservation(needed.saturating_sub(consumed));
+        .release_reservation(&mut reservation);
 
     header.kind = if header.kind == 0 {
         MSG_KIND_SEND

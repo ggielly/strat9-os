@@ -230,13 +230,10 @@ pub extern "C" fn _start() -> ! {
             log(b"[lucarne] waiting for output\n");
             waiting_logged = true;
         }
-        match client.recv(20_000_000) {
-            Some(Event::CloseRequest { .. }) => {
-                log(b"[lucarne] close requested\n");
-                client.close();
-                call::exit(0);
-            }
-            _ => {}
+        if let Some(Event::CloseRequest { .. }) = client.recv(20_000_000) {
+            log(b"[lucarne] close requested\n");
+            client.close();
+            call::exit(0);
         }
     }
     let Some(output) = client.output() else {
@@ -436,8 +433,14 @@ pub extern "C" fn _start() -> ! {
                             INPUT_EVENT_POINTER_MOTION => {
                                 if record.flags & INPUT_FLAG_ABSOLUTE != 0 {
                                     pointer = (record.value, record.code as i32);
-                                    dmg.merge(desktop.pointer_motion(pointer.0, pointer.1));
+                                } else {
+                                    // Relative motion: `code` is a signed dy in
+                                    // a u16 field, so widen through i16.
+                                    pointer.0 = pointer.0.saturating_add(record.value);
+                                    pointer.1 =
+                                        pointer.1.saturating_add(i32::from(record.code as i16));
                                 }
+                                dmg.merge(desktop.pointer_motion(pointer.0, pointer.1));
                             }
                             INPUT_EVENT_POINTER_BUTTON => {
                                 if record.code == 0 {
@@ -452,12 +455,10 @@ pub extern "C" fn _start() -> ! {
                                     }
                                 }
                             }
-                            INPUT_EVENT_KEY => {
+                            INPUT_EVENT_KEY if record.code == 0x01 && record.value != 0 => {
                                 // Escape (PS/2 set-1 scancode 0x01) closes the
                                 // start menu, if one is open.
-                                if record.code == 0x01 && record.value != 0 {
-                                    dmg.merge(desktop.close_start_menu());
-                                }
+                                dmg.merge(desktop.close_start_menu());
                             }
                             _ => {}
                         }
@@ -531,7 +532,7 @@ pub extern "C" fn _start() -> ! {
                     stage.present(&mut client, surface, &[], true);
                     continue;
                 }
-                if !(surface_focused && desktop.terminal_focused()) {
+                if desktop.popup_open() || !(surface_focused && desktop.terminal_focused()) {
                     continue;
                 }
                 let Some(origin) = desktop.terminal_origin() else {

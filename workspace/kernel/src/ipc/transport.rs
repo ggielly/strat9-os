@@ -239,8 +239,9 @@ impl IpcTransport for LockFreeRing {
 
     fn capabilities(&self) -> TransportCapabilities {
         TransportCapabilities {
-            max_message_size: 2048,
-            blocking: true,
+            // Report the real slot limit instead of a hard-coded value.
+            max_message_size: self.slot_size() as usize,
+            blocking: false,
             // P1 fix: messages live in ArrayQueue<Box<[u8]>> (kernel heap),
             // not in shared-memory frames.  Advertise honestly.
             zero_copy: false,
@@ -441,7 +442,8 @@ impl TransportEndpoint {
             Self::LockFree(r) => r.has_data(),
             Self::Mmu(n) => {
                 let frame = n.frame();
-                frame.msg_len > 0 && frame.generation.load(Ordering::Acquire) > 0
+                frame.msg_len.load(Ordering::Acquire) > 0
+                    && frame.generation.load(Ordering::Acquire) > 0
             }
         }
     }
@@ -511,7 +513,9 @@ impl TransportManager {
         {
             let mut cache = self.cache.lock();
             if let Some(cached) = cache.get(pair) {
-                if cached.level as u8 >= config.min_level as u8 {
+                if cached.level as u8 >= config.min_level as u8
+                    && Self::level_allowed(cached.level, config.min_level)
+                {
                     return Ok(cached.clone());
                 }
             }
@@ -521,22 +525,44 @@ impl TransportManager {
         {
             let overrides = self.policy_overrides.lock();
             if let Some(entry) = overrides.get(&pair) {
-                return self.create(pair, entry.level, entry.ring_capacity);
+                return self.create(
+                    pair,
+                    Self::select_level(entry.level, config.min_level),
+                    entry.ring_capacity,
+                );
             }
         }
 
         // 3. Static matrix
         let entry = &self.decision_matrix[src.tier as usize][dst.tier as usize];
-        let level = if entry.level < config.min_level {
-            config.min_level
-        } else {
-            entry.level
-        };
+        let level = Self::select_level(entry.level, config.min_level);
         self.create(
             pair,
             level,
             config.ring_capacity.unwrap_or(entry.ring_capacity),
         )
+    }
+
+    /// Never silently upgrade a caller to the MMU (N3) level.  N3's
+    /// context-switch path is not safe to expose, so it is only selected when
+    /// the caller explicitly asks for it as its minimum level.
+    fn level_allowed(level: TransportLevel, min_level: TransportLevel) -> bool {
+        level != TransportLevel::Mmu || min_level == TransportLevel::Mmu
+    }
+
+    /// Apply the policy level, honouring `min_level`, but downgrade MMU to
+    /// LockFree unless MMU was explicitly requested.
+    fn select_level(policy: TransportLevel, min_level: TransportLevel) -> TransportLevel {
+        let level = if policy < min_level {
+            min_level
+        } else {
+            policy
+        };
+        if level == TransportLevel::Mmu && min_level < TransportLevel::Mmu {
+            TransportLevel::LockFree
+        } else {
+            level
+        }
     }
 
     /// Create a transport at the given level.
@@ -566,6 +592,11 @@ impl TransportManager {
                 )
             }
             TransportLevel::Mmu => {
+                // Fail closed: the N3 migration mechanism is disabled until
+                // its context switch is proven correct on hardware.
+                if !super::n3::N3_MIGRATION_ENABLED {
+                    return Err(IpcError::TransportFailed);
+                }
                 // N3 MMU thread migration.
                 //
                 // Creates a unidirectional N3Transport: sender = current task,
@@ -674,15 +705,23 @@ impl TransportCache {
     }
 
     fn put(&mut self, key: (u32, u32), value: TransportCreateResult) {
+        // Replace an existing entry for the same pair instead of creating a
+        // duplicate, so invalidation cannot leave a stale twin behind.
+        if let Some(entry) = self.entries.iter_mut().find(|(k, _)| *k == key) {
+            entry.1 = Some(value);
+            return;
+        }
         let idx = self.next;
         self.entries[idx] = (key, Some(value));
         self.next = (self.next + 1) % CACHE_SIZE;
     }
 
-    /// Invalidate any cached entry for the given key.
+    /// Invalidate every cached entry for the given key.
     fn invalidate(&mut self, key: (u32, u32)) {
-        if let Some(entry) = self.entries.iter_mut().find(|(k, _)| *k == key) {
-            entry.1 = None;
+        for entry in self.entries.iter_mut() {
+            if entry.0 == key {
+                entry.1 = None;
+            }
         }
     }
 }

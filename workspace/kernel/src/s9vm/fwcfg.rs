@@ -136,8 +136,18 @@ impl FwCfg {
     }
 
     /// Adds a named file and returns the selector assigned to it.
+    ///
+    /// Returns `0` (the signature selector, which is never assigned to a
+    /// file) and adds nothing when the 16-bit selector space is exhausted:
+    /// the arithmetic is checked instead of wrapping and creating a
+    /// duplicate selector.
     pub fn add_file(&mut self, name: &str, data: &[u8]) -> u16 {
-        let select = FIRST_FILE_SELECT + self.files.len() as u16;
+        let Some(index) = u16::try_from(self.files.len()).ok() else {
+            return 0;
+        };
+        let Some(select) = FIRST_FILE_SELECT.checked_add(index) else {
+            return 0;
+        };
         self.files.push(FwCfgFile {
             name: name.as_bytes().to_vec(),
             select,

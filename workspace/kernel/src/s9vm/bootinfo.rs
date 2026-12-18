@@ -180,29 +180,31 @@ impl BootInfo {
     }
 
     /// Encodes the page into `out`.
+    ///
+    /// The counts are clamped to their slot arrays: [`BootInfo::add_memory`]
+    /// and [`BootInfo::add_device`] already keep them in range, and the fields
+    /// are public, so a hand-built value must not make encoding panic.
     pub fn encode(&self, out: &mut [u8; SIZE]) {
+        debug_assert!(usize::from(self.memory_count) <= MAX_MEMORY_ENTRIES);
+        debug_assert!(usize::from(self.device_count) <= MAX_DEVICE_ENTRIES);
+        let memory_count = usize::from(self.memory_count).min(MAX_MEMORY_ENTRIES);
+        let device_count = usize::from(self.device_count).min(MAX_DEVICE_ENTRIES);
         out.fill(0);
         put_u64(out, 0x000, MAGIC);
         put_u32(out, 0x008, VERSION);
         put_u32(out, 0x00C, SIZE as u32);
         put_u32(out, 0x010, self.flags);
-        put_u32(out, 0x014, u32::from(self.memory_count));
-        put_u32(out, 0x018, u32::from(self.device_count));
+        put_u32(out, 0x014, memory_count as u32);
+        put_u32(out, 0x018, device_count as u32);
         let memory_base = 0x020;
-        for (index, entry) in self.memory[..usize::from(self.memory_count)]
-            .iter()
-            .enumerate()
-        {
+        for (index, entry) in self.memory[..memory_count].iter().enumerate() {
             let offset = memory_base + index * 24;
             put_u64(out, offset, entry.base);
             put_u64(out, offset + 8, entry.len);
             put_u32(out, offset + 16, entry.kind);
         }
         let device_base = memory_base + MAX_MEMORY_ENTRIES * 24;
-        for (index, entry) in self.devices[..usize::from(self.device_count)]
-            .iter()
-            .enumerate()
-        {
+        for (index, entry) in self.devices[..device_count].iter().enumerate() {
             let offset = device_base + index * 24;
             put_u32(out, offset, entry.kind);
             put_u32(out, offset + 4, entry.irq_line);

@@ -12,6 +12,10 @@ path = "src/main.rs"
 # Freestanding no_std/no_main image: it cannot link the host test harness.
 test = false
 
+[lib]
+name = "lucarne_core"
+path = "src/lib.rs"
+
 [dependencies]
 terminal-core = { path = "../terminal-core" }
 lucarne-theme = { path = "../lucarne-theme" }

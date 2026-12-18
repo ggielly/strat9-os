@@ -277,7 +277,9 @@ pub fn local_range(start: VirtAddr, end: VirtAddr) {
         return;
     }
 
-    let page_count = (end.as_u64() - start.as_u64()) / 4096;
+    // Round up: `end` is exclusive and may fall in the middle of a page, and
+    // every page touched by [start, end) must be invalidated.
+    let page_count = (end.as_u64() - start.as_u64()).div_ceil(4096);
     if page_count > TLB_RANGE_THRESHOLD_PAGES as u64 {
         unsafe { flush_tlb_all() };
         return;
@@ -316,7 +318,8 @@ pub fn shootdown_range(start: VirtAddr, end: VirtAddr) {
         return;
     }
 
-    let page_count = (end.as_u64() - start.as_u64()) / 4096;
+    // Round up: see `local_range` (end is exclusive and may be unaligned).
+    let page_count = (end.as_u64() - start.as_u64()).div_ceil(4096);
     if page_count > TLB_RANGE_THRESHOLD_PAGES as u64 {
         shootdown_all();
         return;
@@ -500,7 +503,8 @@ fn drain_local_queue() -> bool {
                     // the sender already guarantees this, but a stale or malformed
                     // op must not spend thousands of invlpg cycles on the receiver.
                     if end > start {
-                        let page_count = (end - start) / 4096;
+                        // Round up: `end` is exclusive and may be unaligned.
+                        let page_count = (end - start).div_ceil(4096);
                         if page_count > TLB_RANGE_THRESHOLD_PAGES as u64 {
                             unsafe { flush_tlb_all() };
                         } else {
@@ -542,6 +546,10 @@ unsafe fn invlpg(vaddr: VirtAddr) {
 }
 
 /// Flush all TLB entries by reloading CR3 (local CPU only).
+///
+/// Correct only while the kernel uses neither PCID (`Cr3Flags`) nor global
+/// pages: a CR3 reload leaves global entries and other PCIDs' entries in the
+/// TLB. If either is ever introduced, this must become a PCID-aware flush.
 #[inline]
 unsafe fn flush_tlb_all() {
     use x86_64::registers::control::Cr3;
@@ -613,8 +621,11 @@ fn wait_for_acks(targets: &[(u32, usize, u64)]) {
     const WARN_MS: u64 = 250;
     // Hard bound: a target that never acks is a lost CPU or a kernel bug.
     // Continuing would silently leave stale TLB entries, so panic with the
-    // diagnostic instead of hanging forever.
-    const HANG_MS: u64 = 1_000;
+    // diagnostic instead of hanging forever. The budget is deliberately
+    // generous: under TCG or a heavily loaded host, a target running a long
+    // IRQ-off section can legitimately take seconds to reach an interruptible
+    // point, and a false positive panics the whole system.
+    const HANG_MS: u64 = 5_000;
     // Spin counts used when the TSC frequency is not yet known.
     const FALLBACK_RESEND_SPINS: u64 = 2_000_000;
     const FALLBACK_WARN_SPINS: u64 = 200_000_000;

@@ -61,6 +61,23 @@ use core::{
 
 static DEBUG_WATCH_LOCK_ADDR: AtomicUsize = AtomicUsize::new(usize::MAX);
 
+/// Cache-line padded wrapper.
+///
+/// Keeps the contended lock word on its own cache line so that spin-waiters
+/// polling it do not keep invalidating the line holding the guarded data
+/// (and vice versa), which otherwise turns every acquisition into a
+/// cross-CPU cache-line ping-pong.
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+impl<T> core::ops::Deref for CachePadded<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 // =========================== SpinLock ========================================
 
 /// A spinlock parameterised by a [`Guardian`].
@@ -70,8 +87,9 @@ static DEBUG_WATCH_LOCK_ADDR: AtomicUsize = AtomicUsize::new(usize::MAX);
 ///
 /// Supports `T: ?Sized` for `SpinLock<dyn Trait>` and other DST types.
 /// The `data` field is last so that the struct can hold dynamically sized types.
+#[repr(C)]
 pub struct SpinLock<T: ?Sized, G: Guardian = IrqDisabled> {
-    locked: AtomicBool,
+    locked: CachePadded<AtomicBool>,
     /// CPU index of the current lock holder (`usize::MAX` when unlocked).
     /// Used for deadlock diagnostics only.
     owner_cpu: AtomicUsize,
@@ -91,7 +109,7 @@ impl<T, G: Guardian> SpinLock<T, G> {
     /// `T` must be `Sized` here because we construct a new value.
     pub const fn new(data: T) -> Self {
         SpinLock {
-            locked: AtomicBool::new(false),
+            locked: CachePadded(AtomicBool::new(false)),
             owner_cpu: AtomicUsize::new(usize::MAX),
             _guardian: PhantomData,
             data: UnsafeCell::new(data),
@@ -130,7 +148,11 @@ impl<T: ?Sized, G: Guardian> SpinLock<T, G> {
             // A CPU spinning here with IRQs disabled cannot run its TLB
             // shootdown IPI handler; service the local mailbox so an initiator
             // waiting on us does not time out (see tlb::service_pending_local).
-            crate::arch::service_pending_tlb_local();
+            // Sampled: the mailbox check costs two atomic loads and the lock
+            // is usually released within a few hundred spins.
+            if spins & 63 == 0 {
+                crate::arch::service_pending_tlb_local();
+            }
             core::hint::spin_loop();
         }
         self.owner_cpu.store(this_cpu, Ordering::Relaxed);

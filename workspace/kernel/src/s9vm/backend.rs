@@ -38,8 +38,10 @@
 //! | preemption timer | emulated from the TSC on `INTR` exits ([`SLICE_DIVISOR`]) |
 //! | interrupt-window exiting | `VINTR` intercept + virtual interrupt |
 
-use alloc::string::String;
+use alloc::{collections::BTreeSet, string::String};
 use core::sync::atomic::{AtomicU32, Ordering};
+
+use crate::sync::SpinLock;
 
 use crate::s9vm::{
     caps::HwCaps,
@@ -142,14 +144,36 @@ impl From<SvmVcpuError> for VcpuError {
 /// Next ASID to hand out; wraps within the CPU's range.
 static NEXT_ASID: AtomicU32 = AtomicU32::new(0);
 
-/// Allocates a guest ASID in `1..=max_guest_asid`.
+/// ASIDs currently owned by a live vCPU (`1..=max_guest_asid`).
 ///
-/// ASIDs are recycled when the range is exhausted: two live vCPUs may then
-/// share one, which the entry path tolerates by flushing whenever the VMCB that
-/// ran last on a CPU differs.
+/// Handing the same ASID to two live vCPUs is what TLB tagging cannot
+/// tolerate: two address spaces would share translations, including across
+/// SMT siblings that share a TLB. The set is only touched at vCPU creation and
+/// destruction.
+static ASIDS_IN_USE: SpinLock<Option<BTreeSet<u32>>> = SpinLock::new(None);
+
+/// Allocates a guest ASID in `1..=max_guest_asid`, unique among live vCPUs
+/// while the ASID space allows it.
 fn allocate_asid() -> u32 {
     let max = svm::detect().max_guest_asid().max(1);
+    let mut guard = ASIDS_IN_USE.lock();
+    let used = guard.get_or_insert_with(BTreeSet::new);
+    for _ in 0..max {
+        let candidate = 1 + NEXT_ASID.fetch_add(1, Ordering::Relaxed) % max;
+        if used.insert(candidate) {
+            return candidate;
+        }
+    }
+    // Every ASID is in use (a very small ASID space): share one. The entry
+    // path still flushes whenever the VMCB that ran last on a CPU changes.
     1 + NEXT_ASID.fetch_add(1, Ordering::Relaxed) % max
+}
+
+/// Releases the ASID of a destroyed vCPU.
+pub fn release_asid(asid: u32) {
+    if let Some(used) = ASIDS_IN_USE.lock().as_mut() {
+        used.remove(&asid);
+    }
 }
 
 impl HwVcpu {
@@ -160,11 +184,16 @@ impl HwVcpu {
     pub fn new(caps: &HwCaps, pointer: u64) -> Result<Self, VcpuError> {
         match crate::s9vm::backend() {
             Backend::Svm => {
-                let vcpu = SvmVcpu::new(pointer, allocate_asid())?;
-                Ok(Self::Svm(SvmBackendVcpu {
-                    vcpu,
-                    slice_start: 0,
-                }))
+                let asid = allocate_asid();
+                let vcpu = match SvmVcpu::new(pointer, asid) {
+                    Ok(vcpu) => vcpu,
+                    Err(error) => {
+                        // The ASID was reserved for a vCPU that never existed.
+                        release_asid(asid);
+                        return Err(error.into());
+                    }
+                };
+                Ok(Self::Svm(SvmBackendVcpu { vcpu, slice_start: 0 }))
             }
             _ => Ok(Self::Vmx(Vcpu::new(caps, pointer)?)),
         }

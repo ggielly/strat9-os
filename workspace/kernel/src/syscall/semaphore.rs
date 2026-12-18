@@ -157,13 +157,13 @@ pub fn sys_sem_close(handle: u64) -> Result<u64, SyscallError> {
     if cap.resource_type != ResourceType::Semaphore {
         return Err(SyscallError::BadHandle);
     }
-    let sem_id = SemId::from_u64(cap.resource as u64);
-
     let cap = caps
         .remove(CapId::from_raw(handle))
         .ok_or(SyscallError::BadHandle)?;
 
+    // Last-reference destruction (including the semaphore registry entry) is
+    // performed by release_capability: destroying here would kill a semaphore
+    // that other processes still hold capabilities to.
     crate::capability::release_capability(&cap, Some(task.id));
-    let _ = semaphore::destroy_semaphore(sem_id);
     Ok(0)
 }

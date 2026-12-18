@@ -312,10 +312,13 @@ pub trait QueueMemory {
 
     /// Validates a guest-physical byte range without allocating.
     ///
-    /// The default probes the two endpoints, which is sufficient for dense
-    /// test memories. Sparse/nested translations override this with a page
-    /// walk so every page in the range is checked.
+    /// The default walks the range one page at a time and probes the first
+    /// byte of each page through [`Self::read_gpa`], so a memory that rejects
+    /// unmapped bytes validates the whole range instead of only its two
+    /// endpoints. Implementations with a cheaper translation query (a page
+    /// walk over their own tables) override it.
     fn gpa_range_valid(&mut self, gpa: u64, len: u64) -> bool {
+        const PAGE_SIZE: u64 = 4096;
         let Some(end) = gpa.checked_add(len) else {
             return false;
         };
@@ -323,7 +326,22 @@ pub trait QueueMemory {
             return true;
         }
         let mut probe = [0u8; 1];
-        self.read_gpa(gpa, &mut probe) && (len == 1 || self.read_gpa(end - 1, &mut probe))
+        let mut address = gpa;
+        loop {
+            if !self.read_gpa(address, &mut probe) {
+                return false;
+            }
+            if address == end {
+                return true;
+            }
+            let next = address
+                .saturating_add(PAGE_SIZE - (address % PAGE_SIZE))
+                .min(end);
+            if next <= address {
+                return false;
+            }
+            address = next;
+        }
     }
 
     /// Reads a little-endian 16-bit value.

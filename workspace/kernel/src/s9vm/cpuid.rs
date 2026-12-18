@@ -200,6 +200,9 @@ pub mod leaf1_ecx {
     /// VMX (nested virtualization). **Never advertised**: s9vm does not
     /// virtualize VMX itself.
     pub const VMX: u32 = 1 << 5;
+    /// Hypervisor present. **Never advertised**: s9vm provides no hypervisor
+    /// CPUID interface, so the `0x4000_0000` range reads as zero.
+    pub const HYPERVISOR_PRESENT: u32 = 1 << 31;
 }
 
 /// Bits of `CPUID.1:EDX` defined by this model.
@@ -258,7 +261,7 @@ pub mod extended1_edx {
 }
 
 /// Bits that this model can never advertise in `CPUID.1:ECX`.
-pub const LEAF1_ECX_FORBIDDEN: u32 = leaf1_ecx::VMX;
+pub const LEAF1_ECX_FORBIDDEN: u32 = leaf1_ecx::VMX | leaf1_ecx::HYPERVISOR_PRESENT;
 
 /// Bits that this model can never advertise in `CPUID.0x8000_0001:ECX`.
 pub const EXTENDED1_ECX_FORBIDDEN: u32 = extended1_ecx::SVM;
@@ -670,7 +673,8 @@ impl CpuidPolicy {
     fn topology_leaf(&self, subleaf: u32) -> [u32; 4] {
         match subleaf {
             // SMT level: `threads` logical processors sharing this core.
-            0 => [0, self.threads.max(1), 1 << 8, 0],
+            // `EBX[15:0]` is the count; the upper bits are reserved.
+            0 => [0, self.threads.max(1) & 0xFFFF, 1 << 8, 0],
             // Core level: `cores * threads` logical processors in the package.
             1 => [1, self.logical_processors(), 2 << 8, 0],
             // Invalid level type terminates the enumeration.

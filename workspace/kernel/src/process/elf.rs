@@ -2299,10 +2299,10 @@ fn build_ring3_task(params: Ring3TaskParams<'_>) -> Result<Arc<Task>, &'static s
     }
 
     // Setup stdin/stdout/stderr (fd 0/1/2) pointing to /dev/console
-    // SAFETY: task is not yet scheduled, exclusive access to fd_table
+    // The task is not yet scheduled, but the table is still locked because
+    // it is shared by the thread group.
     {
-        let fd_table = unsafe { &mut *task.process.fd_table.get() };
-        crate::vfs::console_scheme::setup_stdio(fd_table);
+        crate::vfs::console_scheme::setup_stdio(&mut task.process.fd_table.lock());
     }
 
     if let Some(h) = bootstrap_handle {

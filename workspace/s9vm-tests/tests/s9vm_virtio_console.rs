@@ -510,6 +510,9 @@ fn transmit_rejects_an_oversized_descriptor_without_allocating_it() {
     publish(&mut memory, 1);
     device.write(reg::QUEUE_NOTIFY, virtio_console::QUEUE_TX, &mut memory);
     assert!(device.output().is_empty());
+    // The head was popped before the oversized descriptor was rejected: it
+    // must come back through the used ring with zero bytes written instead of
+    // being lost (a lost head hangs the driver).
     assert_eq!(used_entry(&memory, 0), (0, 0));
-    assert_eq!(memory.read_u16(USED + 2), Some(0));
+    assert_eq!(memory.read_u16(USED + 2), Some(1));
 }

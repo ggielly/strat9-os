@@ -32,7 +32,7 @@ use std::sync::Arc;
 use kernel_l2_tests::{
     sync::SpinLock,
     syscall::error::SyscallError as SyscallErrorAlias,
-    vfs::pipe::{Pipe, PipeScheme},
+    vfs::pipe::{Pipe, PipeScheme, PIPE_BUF_SIZE},
 };
 
 // ===========================================================================
@@ -81,31 +81,30 @@ fn pipe_empty_write_is_noop() {
 }
 
 // ===========================================================================
-// Ring wraparound: PIPE_BUF_SIZE = 4096
+// Ring wraparound at capacity
 // ===========================================================================
 
 #[test]
-fn pipe_ring_positions_wrap_modulo_4096() {
+fn pipe_ring_positions_wrap_modulo_capacity() {
     let p = Pipe::new();
-    const PIPE_BUF_SIZE: usize = 4096;
+    let chunk = vec![0xA7u8; 1024];
 
     // Fill completely, drain completely : twice : to force both positions
     // through the modulo boundary.
-    let chunk = vec![0xA7u8; 1024];
-    for _ in 0..4 {
-        assert_eq!(p.write(&chunk, true), Ok(1024));
+    for _ in 0..(PIPE_BUF_SIZE / chunk.len()) {
+        assert_eq!(p.write(&chunk, true), Ok(chunk.len()));
     }
     assert!(matches!(p.write(b"x", true), Err(SyscallErrorAlias::Again)));
 
-    let mut buf = vec![0u8; 4096];
-    assert_eq!(p.read(&mut buf, true), Ok(4096));
+    let mut buf = vec![0u8; PIPE_BUF_SIZE];
+    assert_eq!(p.read(&mut buf, true), Ok(PIPE_BUF_SIZE));
     assert!(buf.iter().all(|&b| b == 0xA7));
 
-    for _ in 0..4 {
-        assert_eq!(p.write(&chunk, true), Ok(1024));
+    for _ in 0..(PIPE_BUF_SIZE / chunk.len()) {
+        assert_eq!(p.write(&chunk, true), Ok(chunk.len()));
     }
-    let mut buf2 = vec![0u8; 4096];
-    assert_eq!(p.read(&mut buf2, true), Ok(4096));
+    let mut buf2 = vec![0u8; PIPE_BUF_SIZE];
+    assert_eq!(p.read(&mut buf2, true), Ok(PIPE_BUF_SIZE));
     assert!(buf2.iter().all(|&b| b == 0xA7), "wraparound corrupted data");
 }
 

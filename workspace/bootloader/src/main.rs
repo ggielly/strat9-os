@@ -226,13 +226,19 @@ fn boot_kernel() -> BootResult<()> {
     buf.try_reserve_exact(file_size)
         .map_err(|_| BootError::out_of_resources("kernel file buffer"))?;
     buf.resize(file_size, 0u8);
-    let read = file
-        .read(&mut buf)
-        .map_err(|error| BootError::firmware("read kernel.elf", error.status()))?;
-    if read != file_size {
-        return Err(BootError::invalid(
-            "kernel.elf ended before its advertised size",
-        ));
+    let mut offset = 0usize;
+    while offset < file_size {
+        // UEFI allows short reads: keep reading until the advertised size is
+        // covered instead of treating a partial read as a truncated file.
+        let read = file
+            .read(&mut buf[offset..])
+            .map_err(|error| BootError::firmware("read kernel.elf", error.status()))?;
+        if read == 0 {
+            return Err(BootError::invalid(
+                "kernel.elf ended before its advertised size",
+            ));
+        }
+        offset += read.min(file_size - offset);
     }
     drop(file);
 
@@ -328,7 +334,20 @@ fn boot_kernel() -> BootResult<()> {
             if let Some(mut cfg_file) = handle.into_regular_file() {
                 let mut cfg_buf = [0u8; MAX_BOOT_CONFIG];
                 match cfg_file.read(&mut cfg_buf) {
-                    Ok(n) => boot_cfg.extend_from_slice(&cfg_buf[..n]),
+                    Ok(n) => {
+                        // This is the only boot-path allocation not protected
+                        // against OOM: skip the config rather than panic.
+                        if boot_cfg.try_reserve(n).is_ok() {
+                            boot_cfg.extend_from_slice(&cfg_buf[..n]);
+                        } else {
+                            uefi::system::with_stdout(|stdout| {
+                                let _ = writeln!(
+                                    stdout,
+                                    "[boot] strat9.cfg skipped: out of memory"
+                                );
+                            });
+                        }
+                    }
                     Err(error) => uefi::system::with_stdout(|stdout| {
                         let _ =
                             writeln!(stdout, "[boot] strat9.cfg read failed: {}", error.status());
@@ -369,6 +388,23 @@ fn boot_kernel() -> BootResult<()> {
                 Err(_) => continue,
             };
             if line.is_empty() || line.starts_with('#') || !line.contains('=') {
+                continue;
+            }
+            // Reject control bytes (including NUL, which would make the kernel
+            // stop parsing the environment early while env_len still counts
+            // the rest) and keys that belong to the loader's own contract.
+            if line.bytes().any(|b| b.is_ascii_control()) {
+                continue;
+            }
+            let key = line.split('=').next().unwrap_or("").trim();
+            if reserved_loader_key(key) {
+                uefi::system::with_stdout(|stdout| {
+                    let _ = writeln!(
+                        stdout,
+                        "[boot] strat9.cfg: ignoring loader-owned key '{}'",
+                        key
+                    );
+                });
                 continue;
             }
             env_write(&mut env_buf, &mut env_len, line);
@@ -898,6 +934,18 @@ fn convert_memory_map(
         return Err("empty firmware memory map");
     }
     Ok(builder.len())
+}
+
+/// Keys whose value is part of the loader/kernel contract and must not be
+/// overridable from `strat9.cfg` on the ESP.
+///
+/// The kernel's `env_get` returns the first match, and user configuration is
+/// written before loader defaults, so without this filter a config line such
+/// as `loader.paging=x` would disable `retire_uefi_identity_code()`.
+fn reserved_loader_key(key: &str) -> bool {
+    ["loader.", "fb.", "acpi.", "kernel."]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
 }
 
 fn needs_direct_mapping(ty: MemoryType) -> bool {

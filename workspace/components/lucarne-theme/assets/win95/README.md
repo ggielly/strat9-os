@@ -14,7 +14,7 @@ of the Windows 95 look, not copies of shipped artwork.
 | `icons/help{16,32}.rgba` | RGBA8888, yellow circle with a `?` |
 | `icons/generic{16,32}.rgba` | RGBA8888, blank document |
 | `icons/start{16,32}.rgba` | RGBA8888, generic four-pane window logo (not the Microsoft flag) |
-| `wallpaper/checker.rgba` | RGBA8888, 4x4 tile: two-teal 2px checker (`0x008080` / `0x007878`) |
+| `wallpaper/checker.rgba` | RGBA8888, 4x4 tile: two-teal 2px checker (`0x008080` / `0x007878`) — legacy, the desktop is now a gradient |
 | `fonts/` | DejaVu Sans UI font: 8-bit alpha atlases + vendored `.ttf` + `LICENSE.txt` (see `fonts/README.md`) |
 
 The 16x16 icons are the window/title-bar icons; the 32x32 icons are the desktop

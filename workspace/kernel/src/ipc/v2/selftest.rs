@@ -36,7 +36,8 @@
 //!    `abandon_call` reclaims a reply that raced with cancellation, and a
 //!    reply to a cancelled call fails with `EPIPE`;
 //! 6. silo IPC quotas: limits enforced and released on drop;
-//! 7. MemObject allocation and size rounding.
+//! 7. MemObject allocation and size rounding;
+//! 8. a notification cannot be rebound to another endpoint.
 //!
 //! Each check prints `[ipc-v2] ok|FAIL <name>`; the task exits with the
 //! number of failures as its exit code.
@@ -348,6 +349,26 @@ fn test_memobj() {
     }
 }
 
+/// 8. A notification fans out to a single endpoint.
+fn test_notif_binding() {
+    let Some(ep) = new_endpoint(1) else { return };
+    let Some(other) = new_endpoint(1) else {
+        ep.close();
+        return;
+    };
+    let notif = Notification::create();
+    check(
+        ep.bind_notif(notif.clone()).is_ok(),
+        "bind notification to endpoint",
+    );
+    check(
+        matches!(other.bind_notif(notif.clone()), Err(SyscallError::Busy)),
+        "rebinding a bound notification is refused",
+    );
+    ep.close();
+    other.close();
+}
+
 extern "C" fn ipc_v2_main() -> ! {
     crate::serial_println!("[ipc-v2] start");
     FAILURES.store(0, Ordering::Relaxed);
@@ -359,6 +380,7 @@ extern "C" fn ipc_v2_main() -> ! {
     test_call_states();
     test_quotas();
     test_memobj();
+    test_notif_binding();
 
     let failures = FAILURES.load(Ordering::Relaxed);
     if failures == 0 {

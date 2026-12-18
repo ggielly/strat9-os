@@ -30,7 +30,7 @@ use super::{
     status_line::draw_boot_status_line,
     types::*,
     writer::{
-        VgaWriter, DOUBLE_BUFFER_MODE, PRESENTED_FRAMES, VGA_PRESENT_PIXEL_COUNT,
+        clipboard_load, VgaWriter, DOUBLE_BUFFER_MODE, PRESENTED_FRAMES, VGA_PRESENT_PIXEL_COUNT,
         VGA_PRESENT_REGION_COUNT,
     },
 };
@@ -46,8 +46,6 @@ pub(crate) static FPS_LAST_FRAME_COUNT: AtomicU64 = AtomicU64::new(0);
 static FPS_ESTIMATE: AtomicU64 = AtomicU64::new(0);
 const FPS_REFRESH_PERIOD_TICKS: u64 = 100; // 100Hz timer => 1s
 pub(crate) static UI_SCALE: AtomicU8 = AtomicU8::new(1);
-const CLIPBOARD_CAP: usize = 8192;
-static CLIPBOARD: Mutex<([u8; CLIPBOARD_CAP], usize)> = Mutex::new(([0u8; CLIPBOARD_CAP], 0));
 
 pub static VGA_WRITER: Mutex<VgaWriter> = Mutex::new(VgaWriter::new());
 
@@ -100,6 +98,12 @@ pub fn is_available() -> bool {
 /// Performs the with writer operation.
 ///
 /// Cursor management is deferred to `present()` to avoid +/-1280 pixel ops per call.
+///
+/// # Deadlock
+///
+/// The closure runs while the global writer lock is held: it must not call
+/// any other VGA API (`width()`, `height()`, `Canvas`, `UiDockLayout::from_screen`
+/// ...), which would try to re-lock the same `spin::Mutex` and spin forever.
 pub fn with_writer<R>(f: impl FnOnce(&mut VgaWriter) -> R) -> Option<R> {
     if !is_available() || !crate::vasistas_state::kernel_fb_allowed() {
         return None;
@@ -1079,11 +1083,5 @@ pub fn clear_selection() {
 
 /// Returns clipboard text.
 pub fn get_clipboard_text(buf: &mut [u8]) -> usize {
-    if let Some(clip) = CLIPBOARD.try_lock() {
-        let n = clip.1.min(buf.len());
-        buf[..n].copy_from_slice(&clip.0[..n]);
-        n
-    } else {
-        0
-    }
+    clipboard_load(buf)
 }

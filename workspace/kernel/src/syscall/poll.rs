@@ -60,7 +60,6 @@ pub fn sys_poll(fds_ptr: u64, nfds: u64, _timeout_ms: u64) -> Result<u64, Syscal
     let byte_len = n * POLLFD_SIZE;
 
     let task = current_task_clone().ok_or(SyscallError::Fault)?;
-    let fd_table = unsafe { &*task.process.fd_table.get() };
 
     let reader = UserSliceRead::new(fds_ptr, byte_len)?;
     let mut buf = alloc::vec![0u8; byte_len];
@@ -72,7 +71,7 @@ pub fn sys_poll(fds_ptr: u64, nfds: u64, _timeout_ms: u64) -> Result<u64, Syscal
         let revents = if fd < 0 {
             0i16
         } else {
-            match fd_table.get(fd as u32) {
+            match task.process.fd_table.lock().get(fd as u32) {
                 Ok(_) => {
                     let mut r = 0i16;
                     if events & POLLIN != 0 {

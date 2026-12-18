@@ -132,10 +132,9 @@ fn vgabuf_flush_all_direct() {
     for i in 0..count {
         lines[i] = core::str::from_utf8(owned[i].as_bytes()).unwrap_or("<non-utf8>");
     }
-    let mut lines = [""; MAX_LINES];
-    for i in 0..count {
-        lines[i] = core::str::from_utf8(owned[i].as_bytes()).unwrap_or("<non-utf8>");
-    }
+    // The regular console is locked: draw through the lock-free panic path so
+    // the drained lines are not silently lost.
+    crate::arch::x86_64::vga::panic_draw_direct(&lines[..count]);
 }
 
 /// One render opportunity per timer tick, independent of commands/status I/O.

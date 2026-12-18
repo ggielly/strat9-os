@@ -346,7 +346,10 @@ impl SecondLevelMemory {
             // AMD: the `nCR3` is the plain root address.
             return self.root.root_phys();
         }
-        mmu::encode_second_level_pointer(self.root.root_phys(), 6, true, caps.ept_ad)
+        // The EPTP memory type must be supported for EPT walks: write-back
+        // when the processor advertises it, uncacheable otherwise.
+        let memory_type = if caps.ept_wb { 6 } else { 0 };
+        mmu::encode_second_level_pointer(self.root.root_phys(), memory_type, true, caps.ept_ad)
     }
 }
 
@@ -519,6 +522,12 @@ const _: () = assert!(msr::MSR_SWITCH_BYTES <= 4096);
 impl Vcpu {
     /// Creates the resources of a vCPU (control block and host stack).
     pub fn new(caps: &HwCaps, second_level_pointer: u64) -> Result<Self, VcpuError> {
+        // The control block lives in one 4 KiB frame and `prepare_region`
+        // zeroes exactly one page: a processor that requires a larger VMCS
+        // region would make the hardware write past the frame.
+        if usize::from(caps.control_block_size) > 4096 {
+            return Err(VcpuError::MissingRequiredControl("VMCS region size"));
+        }
         let revision = caps.control_block_revision;
         // First: a failure here leaks nothing.
         let fpu = FpuSwitch::new().map_err(|_| VcpuError::OutOfMemory)?;
@@ -1055,14 +1064,17 @@ impl Vcpu {
             None
         };
         // The MSR bitmap is created once, on the first configuration: it
-        // intercepts the x2APIC MSRs so the kernel can model them. When the
-        // processor does not allow SECONDARY_USE_MSR_BITMAPS, no bitmap is
-        // allocated and every RDMSR/WRMSR exits to the kernel natively.
-        if self.msr_bitmap.is_none()
-            && caps
-                .secondary_proc_allowed
-                .supports(bits::SECONDARY_USE_MSR_BITMAPS)
+        // intercepts the modelled MSRs, the x2APIC window and every
+        // unmodelled WRMSR. Without SECONDARY_USE_MSR_BITMAPS the processor
+        // does not intercept MSR accesses at all, so a guest WRMSR would
+        // modify the host MSR file: refuse to run rather than fail open.
+        if !caps
+            .secondary_proc_allowed
+            .supports(bits::SECONDARY_USE_MSR_BITMAPS)
         {
+            return Err(VcpuError::MissingRequiredControl("MSR bitmaps"));
+        }
+        if self.msr_bitmap.is_none() {
             self.msr_bitmap = Some(alloc_msr_bitmap().ok_or(VcpuError::OutOfMemory)?);
         }
         // SAFETY: block loaded; widths match the fields.
@@ -1293,6 +1305,14 @@ impl Vcpu {
             return Err(VcpuError::MissingRequiredControl("NMI exiting"));
         }
         let primary = primary_controls(caps, false);
+        // Without unconditional I/O exiting (and without I/O bitmaps, which
+        // this vCPU does not install) the guest IN/OUT instructions execute
+        // natively against the real hardware ports.
+        if primary & bits::PRIMARY_UNCONDITIONAL_IO_EXITING == 0 {
+            return Err(VcpuError::MissingRequiredControl(
+                "unconditional I/O exiting",
+            ));
+        }
         let cr8_controls = bits::PRIMARY_CR8_LOAD_EXITING | bits::PRIMARY_CR8_STORE_EXITING;
         if primary & cr8_controls != cr8_controls {
             return Err(VcpuError::MissingRequiredControl("CR8 load/store exiting"));
@@ -1902,12 +1922,11 @@ impl Vcpu {
     /// The engine runs the guest with host interrupts disabled, so an
     /// interrupt that arrives while the guest executes cannot be delivered to
     /// the host interrupt handler. With external-interrupt exiting enabled,
-    /// that pending interrupt makes *every* VM entry exit immediately, which
-    /// livelocks the RUN until the exit storm bound trips. The execution loop
-    /// clears the control after a burst so the guest can make progress; the
-    /// pending interrupt is serviced when the vCPU task returns to the
-    /// scheduler. The preemption-timer bit of the same control word is
-    /// preserved.
+    /// that pending interrupt makes *every* VM entry exit immediately. The
+    /// execution loop services the pending host interrupt in a short
+    /// `sti; nop; cli` window before re-entering (see
+    /// [`service_pending_host_interrupts`]), so the guest makes progress; the
+    /// preemption-timer bit of the same control word is preserved.
     ///
     /// # Safety
     /// The control block must be loaded and the guest must not be active.

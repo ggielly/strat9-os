@@ -40,8 +40,12 @@ pub struct Process {
     pub address_space: SyncUnsafeCell<Arc<AddressSpace>>,
     /// Serializes replacement and cloning of the process address space Arc.
     pub address_space_lock: SpinLock<()>,
-    /// File descriptor table for this process
-    pub fd_table: SyncUnsafeCell<FileDescriptorTable>,
+    /// File descriptor table for this process.
+    ///
+    /// Locked: threads of one process share it, and everything (open, close,
+    /// dup, fcntl) runs concurrently on several CPUs. Never hold the guard
+    /// across scheme I/O or across the `Drop` of an `OpenFile`.
+    pub fd_table: SpinLock<FileDescriptorTable>,
     /// Capabilities granted to this process
     pub capabilities: SyncUnsafeCell<CapabilityTable>,
 
@@ -56,7 +60,7 @@ pub struct Process {
     /// Current working directory path (POSIX, inherited by children).
     /// Used as a cache for `getcwd()` and as the fallback for `AT_FDCWD`
     /// resolution. The authoritative CWD root is `cwd_fd`.
-    pub cwd: SyncUnsafeCell<String>,
+    pub cwd: SpinLock<String>,
     /// File descriptor pointing to the current working directory.
     /// Used by `*at()` syscalls as the resolution root.
     /// `usize::MAX` means "not yet set : fall back to root `/`".
@@ -79,12 +83,12 @@ impl Process {
             pid,
             address_space: SyncUnsafeCell::new(address_space),
             address_space_lock: SpinLock::new(()),
-            fd_table: SyncUnsafeCell::new(FileDescriptorTable::new()),
+            fd_table: SpinLock::new(FileDescriptorTable::new()),
             capabilities: SyncUnsafeCell::new(CapabilityTable::new()),
             signal_actions: SyncUnsafeCell::new([SigActionData::default(); 64]),
             brk: AtomicU64::new(0),
             mmap_hint: AtomicU64::new(crate::kaslr::mmap_base()),
-            cwd: SyncUnsafeCell::new(String::from("/")),
+            cwd: SpinLock::new(String::from("/")),
             cwd_fd: AtomicU64::new(u64::MAX),
             umask: AtomicU32::new(0o022),
             ipc_quota: IpcQuota::new(),

@@ -2919,8 +2919,10 @@ fn start_silo_by_id(silo_id: u32, instance_name: Option<&str>) -> Result<u64, Sy
     // instead of EBADF (which can cause busy-loops) or blocking on the
     // keyboard (which would steal input from the foreground shell).
     let bg_stdin = crate::vfs::create_background_stdin();
-    let fd_table = unsafe { &mut *task.process.fd_table.get() };
-    fd_table.insert_at(crate::vfs::STDIN, bg_stdin);
+    task.process
+        .fd_table
+        .lock()
+        .insert_at(crate::vfs::STDIN, bg_stdin);
 
     let mut mgr = SILO_MANAGER.lock();
     {

@@ -250,10 +250,8 @@ pub fn sys_execve(
     // Now that ELF is valid and loaded, perform cleanup before switching address space.
 
     // 1. Close all file descriptors with CLOEXEC flag
-    unsafe {
-        let fd_table = &mut *current.process.fd_table.get();
-        fd_table.close_cloexec();
-    }
+    let detached = current.process.fd_table.lock().close_cloexec();
+    drop(detached);
 
     // 2. Reset all signal handlers to SIG_DFL
     current.reset_signals();

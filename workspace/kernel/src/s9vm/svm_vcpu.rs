@@ -169,6 +169,27 @@ unsafe fn write_dr0_3(values: &[u64; 4]) {
     }
 }
 
+/// Reads the debug-status register `DR6`.
+fn read_dr6() -> u64 {
+    let value: u64;
+    // SAFETY: reading a debug register has no side effect at CPL 0.
+    unsafe {
+        core::arch::asm!("mov {}, dr6", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+/// Writes the debug-status register `DR6`.
+///
+/// # Safety
+/// CPL 0. The value is the host's own `DR6`, saved before `vmrun`.
+unsafe fn write_dr6(value: u64) {
+    // SAFETY: function contract.
+    unsafe {
+        core::arch::asm!("mov dr6, {}", in(reg) value, options(nomem, nostack, preserves_flags));
+    }
+}
+
 /// Order-2 buddy allocation (16 KiB) for the I/O permission map.
 const IOPM_ORDER: u8 = 2;
 /// Order-1 buddy allocation (8 KiB) for the MSR permission map.
@@ -550,7 +571,12 @@ impl SvmVcpu {
 
         // SAFETY: SVM active (checked above), VMCB valid and intercepting
         // `vmrun`, host page from this CPU, interrupts off (no migration).
+        // `vmrun` loads the guest DR6 from the VMCB; the host value is not
+        // part of the HSAVE area, so it is saved and restored here.
+        let host_dr6 = read_dr6();
         unsafe { svm::vmrun(vmcb_pa, host_vmcb, &mut self.regs) };
+        // SAFETY: restoring the host value read just above.
+        unsafe { write_dr6(host_dr6) };
         if let Some(host_tsc_aux) = host_tsc_aux {
             crate::arch::x86_64::wrmsr(msr::IA32_TSC_AUX, host_tsc_aux);
         }
@@ -897,6 +923,7 @@ impl Drop for SvmVcpu {
     fn drop(&mut self) {
         // The VMCB is only referenced by hardware while `vmrun` executes, and
         // `run` does not return until the exit: nothing can still cache it.
+        crate::s9vm::backend::release_asid(self.asid);
         crate::sync::with_irqs_disabled(|token| {
             crate::memory::free_frame(token, self.vmcb_frame);
             crate::memory::buddy::free(token, self.msrpm, MSRPM_ORDER);

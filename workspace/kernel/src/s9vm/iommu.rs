@@ -195,6 +195,31 @@ impl IommuEntry {
     }
 }
 
+/// Access a device performs through a translation.
+///
+/// The model stores device-visible permissions per leaf ([`Perms`]); a
+/// translation that honours them needs to know which access is requested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// The device reads memory.
+    Read,
+    /// The device writes memory.
+    Write,
+    /// The device fetches an instruction.
+    Execute,
+}
+
+impl Access {
+    /// True when `perms` allows this access.
+    const fn allowed_by(self, perms: Perms) -> bool {
+        match self {
+            Self::Read => perms.read,
+            Self::Write => perms.write,
+            Self::Execute => perms.execute,
+        }
+    }
+}
+
 /// Result of a successful translation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IommuTranslation {
@@ -573,8 +598,25 @@ impl IommuModel {
     /// Returns `None` when the address is not mapped in that domain. A device
     /// bound to another domain can never observe this mapping: the domain is
     /// an explicit parameter and no fallback exists.
+    ///
+    /// Permissions are **not** checked: a read-only leaf still translates.
+    /// This is intended for diagnostics; a caller that acts on the result of
+    /// a device access must use [`Self::translate_access`] instead.
     pub fn translate(&mut self, domain: DomainId, gpa: u64) -> Option<u64> {
-        translate_in(&self.domains, domain, gpa, &mut self.stats)
+        translate_in(&self.domains, domain, gpa, None, &mut self.stats)
+    }
+
+    /// Translates one device-visible address for one device access.
+    ///
+    /// Returns `None` when the address is not mapped or when the resolving
+    /// leaf does not allow `access`; both are counted as a fault.
+    pub fn translate_access(
+        &mut self,
+        domain: DomainId,
+        gpa: u64,
+        access: Access,
+    ) -> Option<u64> {
+        translate_in(&self.domains, domain, gpa, Some(access), &mut self.stats)
     }
 
     /// Translates one device-visible address through the context table.
@@ -582,6 +624,9 @@ impl IommuModel {
     /// The device must be bound to a live domain and the address mapped in
     /// it. An unbound device, a destroyed domain or an unmapped address all
     /// return `None` (counted as a fault).
+    ///
+    /// Like [`Self::translate`], permissions are not checked; use
+    /// [`Self::translate_device_access`] for a permission-checked variant.
     pub fn translate_device(&mut self, device: DeviceId, gpa: u64) -> Option<u64> {
         let domain = match self.devices.get(&device).copied() {
             Some(domain) if self.domains.contains_key(&domain) => domain,
@@ -590,7 +635,28 @@ impl IommuModel {
                 return None;
             }
         };
-        translate_in(&self.domains, domain, gpa, &mut self.stats)
+        translate_in(&self.domains, domain, gpa, None, &mut self.stats)
+    }
+
+    /// Permission-checked counterpart of [`Self::translate_device`].
+    ///
+    /// Returns `None` (counted as a fault) when the device is unbound, its
+    /// domain is gone, the address is unmapped, or the leaf does not allow
+    /// `access`.
+    pub fn translate_device_access(
+        &mut self,
+        device: DeviceId,
+        gpa: u64,
+        access: Access,
+    ) -> Option<u64> {
+        let domain = match self.devices.get(&device).copied() {
+            Some(domain) if self.domains.contains_key(&domain) => domain,
+            _ => {
+                self.stats.note_fault();
+                return None;
+            }
+        };
+        translate_in(&self.domains, domain, gpa, Some(access), &mut self.stats)
     }
 
     /// Detailed translation through the device's bound domain.
@@ -689,6 +755,7 @@ fn translate_in(
     domains: &BTreeMap<DomainId, Domain>,
     domain: DomainId,
     gpa: u64,
+    access: Option<Access>,
     stats: &mut IommuStats,
 ) -> Option<u64> {
     let state = match domains.get(&domain) {
@@ -699,11 +766,11 @@ fn translate_in(
         }
     };
     match state.find(gpa) {
-        Some((base, leaf)) => {
+        Some((base, leaf)) if access.map_or(true, |access| access.allowed_by(leaf.perms)) => {
             stats.note_translation();
             Some(leaf.hpa + (gpa - base))
         }
-        None => {
+        _ => {
             stats.note_fault();
             None
         }

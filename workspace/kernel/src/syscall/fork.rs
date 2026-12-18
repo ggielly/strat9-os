@@ -197,7 +197,7 @@ fn build_child_task(
     let context = CpuContext::new(fork_child_start as *const () as u64, &kernel_stack);
 
     let parent_caps = unsafe { (&*parent.process.capabilities.get()).clone() };
-    let parent_fd = unsafe { (&*parent.process.fd_table.get()).clone_for_fork() };
+    let parent_fd = parent.process.fd_table.lock().clone_for_fork();
     let parent_blocked = parent.blocked_signals.clone();
     let parent_actions: [SigActionData; 64] = unsafe { *parent.process.signal_actions.get() };
     let parent_sigstack: Option<SigStack> = unsafe { *parent.signal_stack.get() };
@@ -254,7 +254,7 @@ fn build_child_task(
             pid,
             address_space: crate::process::task::SyncUnsafeCell::new(child_as),
             address_space_lock: crate::sync::SpinLock::new(()),
-            fd_table: crate::process::task::SyncUnsafeCell::new(parent_fd),
+            fd_table: crate::sync::SpinLock::new(parent_fd),
             capabilities: crate::process::task::SyncUnsafeCell::new(parent_caps),
             signal_actions: crate::process::task::SyncUnsafeCell::new(parent_actions),
             brk: core::sync::atomic::AtomicU64::new(
@@ -269,9 +269,7 @@ fn build_child_task(
                     .mmap_hint
                     .load(core::sync::atomic::Ordering::Relaxed),
             ),
-            cwd: crate::process::task::SyncUnsafeCell::new(
-                unsafe { &*parent.process.cwd.get() }.clone(),
-            ),
+            cwd: crate::sync::SpinLock::new(parent.process.cwd.lock().clone()),
             // POSIX: cwd_fd IS inherited (capability to the CWD directory).
             cwd_fd: core::sync::atomic::AtomicU64::new(
                 parent

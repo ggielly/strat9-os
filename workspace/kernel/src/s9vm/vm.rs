@@ -341,7 +341,7 @@ impl WorldMemory {
     /// unchanged: a 2 MiB leaf still counts as 512 pages.
     pub fn map(
         &mut self,
-        _caps: &HwCaps,
+        caps: &HwCaps,
         gpa: u64,
         len: u64,
         perms_bits: u32,
@@ -385,7 +385,7 @@ impl WorldMemory {
                     .map(|frame| frame.start_address.as_u64())
                     .collect();
                 let base = hp_as.iter().copied().min().unwrap_or(0);
-                if contiguous_2m_aligned(base, &hp_as) {
+                if caps.ept_2mb && contiguous_2m_aligned(base, &hp_as) {
                     match self.second_level.root.map_2m_leaf_with_memtype(
                         &mut self.second_level.tables,
                         segment.gpa,
@@ -1164,6 +1164,16 @@ fn with_world_memory<R>(
                 world.memory = Some(memory);
                 if success {
                     world.memory_generation = world.memory_generation.saturating_add(1);
+                    // The mappings of the world changed: every vCPU of the
+                    // world must drop its cached translations before its next
+                    // entry. On AMD-V this bumps the flush generation of the
+                    // ASID (the TLB is tagged by ASID); Intel vCPUs also
+                    // invalidate their EPT context at every RUN.
+                    for slot in world.vcpus.iter_mut() {
+                        if let Some(hardware) = slot.hardware.as_mut() {
+                            hardware.flush_second_level();
+                        }
+                    }
                 }
                 success
             }
@@ -1332,7 +1342,11 @@ pub fn load_image(
 
 fn rollback_load_mappings(memory: &mut WorldMemory, mapped: &[(u64, u64)]) {
     for &(gpa, _) in mapped.iter().rev() {
-        let _ = memory.unmap_mapping(gpa);
+        if !memory.unmap_mapping(gpa) {
+            // The reservation stays counted against the world quota: do not
+            // pretend the rollback succeeded.
+            log::warn!("[s9vm] load rollback: mapping at {:#x} not removed", gpa);
+        }
     }
 }
 
@@ -1701,7 +1715,7 @@ fn event_from_exit(exit: &ExitInfo, vcpu_id: u64, guest_rax: u64) -> VmmExitEven
             event.flags = u32::from(direction_in);
             if !direction_in {
                 let width = u64::from(event.size.min(8));
-                let mask = if width == 8 {
+                let mask = if width >= 8 {
                     u64::MAX
                 } else {
                     (1u64 << (width * 8)) - 1
@@ -1891,6 +1905,10 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
         }
     }
 
+    // Event handed to policy once the vCPU registry state is committed (see
+    // the end of this function): publishing it before the commit would let a
+    // policy thread act on registers the run is about to overwrite.
+    let mut policy_event: Option<VmmExitEvent> = None;
     if result.is_ok() {
         prepare_run_devices(&runtime, &apics, current_apic, &mut hardware);
         // SAFETY: the control block is loaded and the guest is inactive.
@@ -2233,15 +2251,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
                         );
                     }
                     let event = event_from_exit(&exit, vcpu_id, hardware.guest().rax);
-                    if let Err(error) = runtime_guard.exits.push(event) {
-                        log::warn!(
-                            "[s9vm] vcpu {}: exit queue full ({:?}); event kind={}",
-                            vcpu_id,
-                            error,
-                            event.kind
-                        );
-                        result = Err(RunError::Busy);
-                    }
+                    policy_event = Some(event);
                     break;
                 }
                 Err(error) => {
@@ -2287,6 +2297,20 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
         runtime_guard.stats.add(&stats);
         runtime_guard.timing.merge(&timing);
         runtime_guard.handler_timing.merge(&handler_timing);
+    }
+    // Registers and hardware are now back in the registry: the exit event can
+    // be published without racing the run's own state commit.
+    drop(registry);
+    if let Some(event) = policy_event {
+        if let Err(error) = runtime.lock().exits.push(event) {
+            log::warn!(
+                "[s9vm] vcpu {}: exit queue full ({:?}); event kind={}",
+                vcpu_id,
+                error,
+                event.kind
+            );
+            result = Err(RunError::Busy);
+        }
     }
     result
 }
@@ -4032,22 +4056,36 @@ fn destroy_vcpu_inner(vcpu_id: u64, deadline: Option<u64>) -> Result<(), VcpuReg
 fn vcpu_task_main(world_id: u64, vcpu_id: u64) {
     let _ = world_id;
     'run: loop {
-        loop {
-            {
+        // Sleeps until a RUN request (or a shutdown) is posted. The wake-up is
+        // sent by `request_run*`/`destroy*` through `run_wait`, so an idle
+        // vCPU does not burn a core. The condition is re-evaluated under the
+        // registry lock, which closes the wake-up/check race.
+        let shutdown = {
+            let run_wait = {
                 let mut worlds = WORLDS.lock();
                 let Some((world, index)) = locate_slot(&mut worlds, vcpu_id) else {
                     return;
                 };
+                Arc::clone(&world.vcpus[index].run_wait)
+            };
+            run_wait.wait_until(|| {
+                let mut worlds = WORLDS.lock();
+                let Some((world, index)) = locate_slot(&mut worlds, vcpu_id) else {
+                    return Some(true);
+                };
                 let slot = &mut world.vcpus[index];
                 if slot.shutdown {
-                    break 'run;
-                }
-                if slot.run_requested {
+                    Some(true)
+                } else if slot.run_requested {
                     slot.run_requested = false;
-                    break;
+                    Some(false)
+                } else {
+                    None
                 }
-            }
-            crate::process::kthread::yield_now();
+            })
+        };
+        if shutdown {
+            break 'run;
         }
 
         {
@@ -4473,6 +4511,9 @@ fn vcpu_world_mut(worlds: &mut WorldMap, vcpu_id: u64) -> Option<&mut World> {
 }
 
 /// Writes a vCPU's register block.
+///
+/// Refused while a `RUN` is queued or in flight: the vCPU task would overwrite
+/// the block with the hardware state when it finishes.
 pub fn set_vcpu_regs(
     vcpu_id: u64,
     regs: &strat9_abi::vmm::VmmRegs,
@@ -4487,6 +4528,9 @@ pub fn set_vcpu_regs(
         .iter_mut()
         .find(|slot| slot.id == vcpu_id)
         .ok_or(VcpuRegistryError::Unknown)?;
+    if slot.run_in_flight || slot.run_requested {
+        return Err(VcpuRegistryError::Thread);
+    }
     slot.regs = *regs;
     Ok(())
 }

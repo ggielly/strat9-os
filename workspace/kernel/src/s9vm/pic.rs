@@ -11,9 +11,10 @@
 //! follow interrupt delivery.
 //!
 //! The model is intentionally simple but faithful for a single-CPU guest:
-//! fixed priority (IR0 highest), full ICW1-ICW4 initialisation, OCW1 (mask),
-//! OCW2 (EOI, specific EOI and rotate-in-auto-EOI commands are accepted),
-//! OCW3 (read IRR/ISR, poll mode), and the master/slave cascade on IR2.
+//! fixed priority (IR0 highest), ICW1-ICW4 initialisation (including automatic
+//! EOI), OCW1 (mask), OCW2 (EOI and specific EOI; rotation is accepted but
+//! does not change the fixed priority), OCW3 (read IRR/ISR, poll mode), and
+//! the master/slave cascade on IR2.
 
 /// Port offsets for the two chips.
 pub mod port {
@@ -47,6 +48,9 @@ pub struct Chip {
     level_triggered: bool,
     /// ICW4 was requested (ICW1 bit 0).
     needs_icw4: bool,
+    /// Automatic EOI mode (ICW4 bit 1): the in-service bit is cleared by the
+    /// acknowledge cycle, so the guest does not send an EOI.
+    auto_eoi: bool,
     /// Initialisation step: 0 = ready for ICW1, 1 = expect ICW2, 2 = expect
     /// ICW3, 3 = expect ICW4.
     init_step: u8,
@@ -71,6 +75,7 @@ impl Chip {
             single: false,
             level_triggered: false,
             needs_icw4: false,
+            auto_eoi: false,
             init_step: 0,
             ocw3_selected: false,
             read_isr: false,
@@ -92,6 +97,7 @@ impl Chip {
             single: false,
             level_triggered: false,
             needs_icw4: false,
+            auto_eoi: false,
             init_step: 0,
             ocw3_selected: false,
             read_isr: false,
@@ -183,10 +189,16 @@ impl Chip {
 
     /// Accepts the highest-priority pending request: moves it from IRR to ISR
     /// and returns its vector, or `None` when nothing is deliverable.
+    ///
+    /// In automatic-EOI mode (ICW4 bit 1) the request is not left in service:
+    /// the chip clears it during the acknowledge cycle, exactly like the real
+    /// 8259A.
     pub fn acknowledge(&mut self) -> Option<u8> {
         let irq = self.highest_pending()?;
         self.irr &= !(1 << irq);
-        self.isr |= 1 << irq;
+        if !self.auto_eoi {
+            self.isr |= 1 << irq;
+        }
         Some(self.vector_base.wrapping_add(irq))
     }
 
@@ -247,10 +259,18 @@ impl Chip {
             return;
         }
         if value & 0x18 == 0 {
-            // OCW2: EOI commands (bits 7:5 = R, SL, EOI).
-            match (value >> 5) & 0x7 {
-                0b011 => self.eoi_specific(value & 0x07),
-                _ => self.eoi(),
+            // OCW2: bits 7:5 are R, SL, EOI. Only EOI (bit 5) ends an
+            // interrupt; the rotate/set-priority encodings with EOI clear
+            // (`0x00`, `0x02`, `0x04`, `0x06`, `0x80`, `0x82`, `0x84`, `0x86`)
+            // must not touch the in-service register. With SL set the L2:0
+            // field names the IRQ, otherwise the highest-priority one is
+            // meant. Rotation is not modelled: priority stays fixed.
+            if value & 0x20 != 0 {
+                if value & 0x40 != 0 {
+                    self.eoi_specific(value & 0x07);
+                } else {
+                    self.eoi();
+                }
             }
         }
     }
@@ -267,7 +287,11 @@ impl Chip {
                 self.init_step = if self.needs_icw4 { 3 } else { 0 };
             }
             3 => {
-                // ICW4: 8086 mode expected; other bits not modelled.
+                // ICW4: 8086 mode is expected. Automatic EOI (bit 1) is
+                // modelled; the special fully nested mode (bit 4) and the
+                // buffered modes are not: the chip keeps its fixed-priority
+                // behaviour.
+                self.auto_eoi = value & 0x02 != 0;
                 self.init_step = 0;
             }
             _ => {
@@ -450,10 +474,23 @@ impl Pic {
         }
     }
 
-    /// Non-specific EOI: an EOI from the slave is forwarded to the master when
-    /// the slave has no more requests in service.
+    /// Non-specific EOI for the interrupt currently being returned from.
+    ///
+    /// An EOI must clear the in-service bit of the interrupt that is ending.
+    /// Without an explicit vector, the model uses the 8259A priority order:
+    /// the slave is only serviced through the master's cascade input (IR2), so
+    /// a slave request is the one to clear when the master has no IR0/IR1 in
+    /// service; otherwise the master's highest-priority in-service request is
+    /// cleared.
+    ///
+    /// Taking "the slave has something in service" as the only criterion (the
+    /// previous behaviour) cleared a slave bit when the guest was in fact
+    /// returning from a nested master IRQ0/IR1, which left the master bit set
+    /// (blocking every lower line) and let the still-running slave handler be
+    /// re-entered. When the last slave request leaves service the EOI is
+    /// forwarded to the master's cascade bit.
     pub fn eoi(&mut self) {
-        if self.slave.isr != 0 {
+        if self.slave.isr != 0 && self.master.isr & 0x03 == 0 {
             self.slave.eoi();
             if self.slave.isr == 0 {
                 self.master.eoi_specific(CASCADE_IRQ);

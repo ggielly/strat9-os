@@ -913,12 +913,21 @@ impl VirtioCommonConfig {
     }
 
     /// Acknowledges the device (driver writes a non-zero status).
+    ///
+    /// A driver that sets `DRIVER_OK` without having accepted the feature set
+    /// first leaves the device in the `FAILED` state, as the specification
+    /// requires; the MMIO transports apply the same rule through
+    /// `apply_status`.
     pub fn set_device_status(&mut self, value: u8) {
         if value == 0 {
             self.reset_driver_state();
-        } else {
-            self.device_status = value;
+            return;
         }
+        if value & virtio_status::DRIVER_OK != 0 && value & virtio_status::FEATURES_OK == 0 {
+            self.device_status = virtio_status::FAILED | (value & !virtio_status::DRIVER_OK);
+            return;
+        }
+        self.device_status = value;
     }
 
     /// Full reset of the driver-visible state (status=0 semantics).
@@ -2021,13 +2030,19 @@ impl PciHostBridge {
 
     /// Direct configuration write (address form, bypassing the CAM latch).
     pub fn config_write(&mut self, address: PciAddress, offset: u16, size: u8, value: u32) -> bool {
+        // Only a BAR dword moves a window: rebuilding the placement table
+        // after every other register write (a `rep outsd` can issue a million
+        // of them in one exit) is pure guest-triggerable work.
+        let bar_write = size == 4 && offset >= config::BAR0 && offset < config::BAR0 + 24;
         let Some(function) = self.function_mut(address) else {
             return false;
         };
         if function.write_config(offset, size, value).is_err() {
             return false;
         }
-        self.refresh_memory_map();
+        if bar_write {
+            self.refresh_memory_map();
+        }
         true
     }
 

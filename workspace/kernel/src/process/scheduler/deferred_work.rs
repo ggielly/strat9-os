@@ -37,7 +37,6 @@
 //! - `finish_switch()` : after cooperative context switch completes
 //! - `finish_interrupt_switch()` : after interrupt-driven switch completes
 //! - `idle_task_main()` : idle loop before HLT
-//! - `maybe_preempt()` : at preemption entry (for work raised during IRQ)
 //!
 //! # What stays in hardirq
 //!
@@ -209,9 +208,10 @@ pub fn process_deferred_work() -> bool {
     // Prevent re-entrance (e.g., if a work item triggers a reschedule
     // that re-enters this path).
     if work_cpu.processing.swap(true, Ordering::AcqRel) {
-        // Re-raise the items we couldn't process.
+        // Re-raise the items we could not process. Do NOT clear `processing`:
+        // it belongs to the invocation that is still running (clearing it
+        // here would let a third call process concurrently on this CPU).
         work_cpu.pending.fetch_or(pending, Ordering::Release);
-        work_cpu.processing.store(false, Ordering::Release);
         return false;
     }
 
@@ -221,14 +221,12 @@ pub fn process_deferred_work() -> bool {
     // These acquire scheduler locks internally via try_lock, so they
     // are safe to call from most kernel contexts.
     if pending & DeferredWork::IntervalTimers as u32 != 0 {
-        let tick = super::ticks();
-        let current_time_ns = tick * crate::arch::timer::NS_PER_TICK;
+        let current_time_ns = super::now_ns();
         crate::process::timer::tick_all_timers(current_time_ns);
     }
 
     if pending & DeferredWork::WakeDeadlines as u32 != 0 {
-        let tick = super::ticks();
-        let current_time_ns = tick * crate::arch::timer::NS_PER_TICK;
+        let current_time_ns = super::now_ns();
         super::timer_ops::check_wake_deadlines(current_time_ns);
     }
 

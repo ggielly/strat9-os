@@ -488,6 +488,14 @@ impl GuestState {
         self.sysenter_cs = source.sysenter_cs;
         self.sysenter_esp = source.sysenter_esp;
         self.sysenter_eip = source.sysenter_eip;
+        // Interrupt shadow and activity state are architectural state the ABI
+        // register block cannot express: dropping them across a RUN would let
+        // an interrupt be injected inside an STI / MOV-SS window (the
+        // processor suppresses the injection but the vector was already taken
+        // from the APIC) or reactivate a halted vCPU.
+        self.interruptibility = source.interruptibility;
+        self.activity_state = source.activity_state;
+        self.pending_debug_exceptions = source.pending_debug_exceptions;
     }
 
     /// Builds a guest state from an ABI register block.

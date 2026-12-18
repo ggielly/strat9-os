@@ -164,7 +164,7 @@ fn menubar_h() -> u32 {
 const MENU_LABELS: [&str; 4] = ["File", "Edit", "View", "Help"];
 
 /// One window, drawn in-process into the desktop surface.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WinKind {
     Terminal,
     Demo(&'static str),
@@ -173,47 +173,38 @@ pub enum WinKind {
 }
 
 /// Z-order is the `wins` order: last is top.
-pub struct Win {
-    pub x: i32,
-    pub y: i32,
-    pub w: u32,
-    pub h: u32,
-    pub title: [u8; 32],
-    pub tlen: u8,
-    pub kind: WinKind,
-    pub minimized: bool,
-    pub maximized: bool,
+#[derive(Clone, Copy, Debug)]
+struct Win {
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    /// Owned by the window; all titles are literals, so no buffer to truncate.
+    title: &'static str,
+    kind: WinKind,
+    minimized: bool,
+    maximized: bool,
     /// Frame rect remembered across maximize.
     restore: Option<(i32, i32, u32, u32)>,
 }
 
 impl Win {
-    fn new(x: i32, y: i32, w: u32, h: u32, kind: WinKind, title: &str) -> Self {
-        let mut win = Self {
+    fn new(x: i32, y: i32, w: u32, h: u32, kind: WinKind, title: &'static str) -> Self {
+        Self {
             x,
             y,
             w,
             h,
-            title: [0; 32],
-            tlen: 0,
+            title,
             kind,
             minimized: false,
             maximized: false,
             restore: None,
-        };
-        win.set_title(title);
-        win
+        }
     }
 
-    fn set_title(&mut self, title: &str) {
-        let bytes = title.as_bytes();
-        let len = bytes.len().min(self.title.len() - 1);
-        self.title[..len].copy_from_slice(&bytes[..len]);
-        self.tlen = len as u8;
-    }
-
-    fn title_str(&self) -> &str {
-        core::str::from_utf8(&self.title[..self.tlen as usize]).unwrap_or("")
+    fn title_str(&self) -> &'static str {
+        self.title
     }
 
     fn frame(&self) -> ThemeRect {
@@ -288,7 +279,7 @@ pub struct Workspace {
 pub struct Desktop {
     workspaces: [Workspace; DESKTOPS],
     active_workspace: usize,
-    pub focus: Option<usize>,
+    focus: Option<usize>,
     drag: Option<Drag>,
     overlay: Option<Overlay>,
     /// Start menu open/closed and the hovered item index.
@@ -301,108 +292,7 @@ pub struct Desktop {
     screen_h: u32,
 }
 
-/// Accumulated damage of one input batch: at most two rects, else full.
-pub struct Damage {
-    pub full: bool,
-    pub any: bool,
-    pub rects: [Rect; 2],
-    pub count: usize,
-    w: u32,
-    h: u32,
-}
-
-impl Damage {
-    pub fn new(w: u32, h: u32) -> Self {
-        Self {
-            full: false,
-            any: false,
-            rects: [Rect::default(); 2],
-            count: 0,
-            w,
-            h,
-        }
-    }
-
-    pub fn set_full(&mut self) {
-        self.full = true;
-        self.any = true;
-    }
-
-    pub fn add(&mut self, rect: Rect) {
-        if self.full {
-            return;
-        }
-        let x0 = rect.x.max(0) as i64;
-        let y0 = rect.y.max(0) as i64;
-        let x1 = (rect.x as i64 + rect.w as i64).min(self.w as i64);
-        let y1 = (rect.y as i64 + rect.h as i64).min(self.h as i64);
-        if x1 <= x0 || y1 <= y0 {
-            return;
-        }
-        let r = Rect {
-            x: x0 as i32,
-            y: y0 as i32,
-            w: (x1 - x0) as u32,
-            h: (y1 - y0) as u32,
-        };
-        self.any = true;
-        if self.count == 0 {
-            self.rects[0] = r;
-            self.count = 1;
-            return;
-        }
-        for slot in 0..self.count {
-            if intersects(self.rects[slot], r) {
-                self.rects[slot] = union(self.rects[slot], r);
-                return;
-            }
-        }
-        if self.count < self.rects.len() {
-            self.rects[self.count] = r;
-            self.count += 1;
-        } else {
-            self.set_full();
-        }
-    }
-
-    pub fn merge(&mut self, other: Damage) {
-        if other.full {
-            self.set_full();
-            return;
-        }
-        if !other.any {
-            return;
-        }
-        for slot in 0..other.count {
-            self.add(other.rects[slot]);
-        }
-        self.any = true;
-    }
-}
-
-fn intersects(a: Rect, b: Rect) -> bool {
-    a.x < b.x + b.w as i32
-        && b.x < a.x + a.w as i32
-        && a.y < b.y + b.h as i32
-        && b.y < a.y + a.h as i32
-}
-
-fn union(a: Rect, b: Rect) -> Rect {
-    let x = a.x.min(b.x);
-    let y = a.y.min(b.y);
-    let right = (a.x + a.w as i32).max(b.x + b.w as i32);
-    let bottom = (a.y + a.h as i32).max(b.y + b.h as i32);
-    Rect {
-        x,
-        y,
-        w: (right - x) as u32,
-        h: (bottom - y) as u32,
-    }
-}
-
-fn point_in(rect: ThemeRect, px: i32, py: i32) -> bool {
-    px >= rect.x && py >= rect.y && px < rect.x + rect.w as i32 && py < rect.y + rect.h as i32
-}
+pub use lucarne_core::geom::{point_in, Damage};
 
 fn frame_size(content_w: u32, content_h: u32) -> (u32, u32) {
     let m = metrics();
@@ -437,31 +327,37 @@ fn kind_for_icon(name: &'static str) -> WinKind {
     }
 }
 
-/// Window launched by a start-menu item index (0..2 are the enabled entries).
-fn start_menu_kind(index: usize) -> (WinKind, &'static str) {
-    match index {
-        0 => (WinKind::Terminal, "Terminal"),
-        1 => (WinKind::Demo("Demo"), "Demo"),
-        2 => (WinKind::Widgets, "Widgets"),
-        _ => (WinKind::Demo("Demo"), "Demo"),
+/// Window launched by a named entry: `Widgets` is its own gallery, `Terminal`
+/// the terminal, anything else a demo window titled the same.
+fn kind_for(name: &'static str) -> WinKind {
+    match name {
+        "Widgets" => WinKind::Widgets,
+        "Terminal" => WinKind::Terminal,
+        other => WinKind::Demo(other),
     }
 }
 
-/// Window launched by a desktop icon index (matches `win95::DESKTOP_ICONS`).
-fn desktop_icon_kind(index: usize) -> (WinKind, &'static str) {
-    match index {
-        0 => (WinKind::Terminal, "Terminal"),
-        1 => (WinKind::Demo("Files"), "Files"),
-        2 => (WinKind::Demo("Trash"), "Trash"),
-        3 => (WinKind::Demo("Settings"), "Settings"),
-        4 => (WinKind::Demo("Help"), "Help"),
-        _ => (WinKind::Demo("Generic"), "Generic"),
-    }
+/// Start-menu entry names, in `win95::START_MENU_ENTRIES` order (the first
+/// three are the enabled ones).
+const START_MENU_NAMES: [&str; 3] = ["Terminal", "Demo", "Widgets"];
+/// Desktop icon names, in `win95::DESKTOP_ICONS` order.
+const DESKTOP_ICON_NAMES: [&str; 6] = ["Terminal", "Files", "Trash", "Settings", "Help", "Generic"];
+
+/// Window launched by start-menu item `index`, or `None`.
+fn start_menu_kind(index: usize) -> Option<(WinKind, &'static str)> {
+    let name = *START_MENU_NAMES.get(index)?;
+    Some((kind_for(name), name))
+}
+
+/// Window launched by desktop icon `index`, or `None`.
+fn desktop_icon_kind(index: usize) -> Option<(WinKind, &'static str)> {
+    let name = *DESKTOP_ICON_NAMES.get(index)?;
+    Some((kind_for(name), name))
 }
 
 impl Desktop {
     pub fn new(screen_w: u32, screen_h: u32) -> Self {
-        crate::logf(format_args!("[lucarne] wallpaper 4x4 checker (win95)\n"));
+        crate::logf(format_args!("[lucarne] gradient backdrop (win95)\n"));
         Self {
             workspaces: core::array::from_fn(|_| Workspace { wins: Vec::new() }),
             active_workspace: 0,
@@ -491,6 +387,16 @@ impl Desktop {
         }
     }
 
+    /// Bottom panel/taskbar rect, in surface coordinates.
+    fn panel_rect(&self) -> Rect {
+        Rect {
+            x: 0,
+            y: self.screen_h.saturating_sub(panel_h()) as i32,
+            w: self.screen_w,
+            h: panel_h(),
+        }
+    }
+
     /// Damage rect of the open start menu, grown by the shadow extent.
     fn start_menu_damage_rect(&self, menu: ThemeRect) -> Rect {
         let s = shadow_margin();
@@ -513,6 +419,12 @@ impl Desktop {
             w: r.w + 4,
             h: r.h + 4,
         }
+    }
+
+    /// True when a popup (start menu or switcher overlay) is open. Partial
+    /// repaints (the cursor blink) must be suppressed while it is.
+    pub fn popup_open(&self) -> bool {
+        self.start_menu || self.overlay.is_some()
     }
 
     /// Close the start menu (Escape, or clicking outside / on Start again).
@@ -601,6 +513,8 @@ impl Desktop {
             let mut dmg = self.damage();
             if wi != self.active_workspace {
                 self.switch_workspace_inner(wi);
+                // The whole desktop changed: every pixel must be recommitted.
+                dmg.set_full();
             }
             if self.workspaces[wi].wins[index].minimized {
                 self.workspaces[wi].wins[index].minimized = false;
@@ -643,6 +557,8 @@ impl Desktop {
         self.active_workspace = index;
         self.drag = None;
         self.overlay = None;
+        self.start_menu = false;
+        self.menu_hover = None;
         // Focus the top window of the newly active desktop, if any.
         self.focus = self.workspaces[index].wins.len().checked_sub(1);
     }
@@ -652,10 +568,15 @@ impl Desktop {
     fn focus_and_raise(&mut self, index: usize) -> (Damage, usize) {
         let ws = self.active_workspace;
         let mut dmg = self.damage();
+        if index >= self.workspaces[ws].wins.len() {
+            return (dmg, index);
+        }
         let is_top = index + 1 == self.workspaces[ws].wins.len();
         if self.focus == Some(index) && is_top {
             return (dmg, index);
         }
+        // The focus moved: the taskbar's active-entry highlight changes too.
+        dmg.add(self.panel_rect());
         if let Some(old) = self.focus {
             if old != index {
                 if let Some(win) = self.workspaces[ws].wins.get(old) {
@@ -695,6 +616,8 @@ impl Desktop {
         }
         let win = self.workspaces[ws].wins.remove(index);
         dmg.add(win.damage_rect());
+        // The taskbar entry disappears and the following entries shift left.
+        dmg.add(self.panel_rect());
         match self.focus {
             Some(f) if f == index => self.focus = None,
             Some(f) if f > index => self.focus = Some(f - 1),
@@ -719,6 +642,9 @@ impl Desktop {
 
     fn maximize(&mut self, index: usize, dmg: &mut Damage) {
         let ws = self.active_workspace;
+        if index >= self.workspaces[ws].wins.len() {
+            return;
+        }
         let old = self.workspaces[ws].wins[index].damage_rect();
         {
             let win = &mut self.workspaces[ws].wins[index];
@@ -748,7 +674,14 @@ impl Desktop {
     /// 2 = close), matching `cde::draw_window`'s layout.
     fn cde_button(&self, index: usize, which: i32) -> ThemeRect {
         let ws = self.active_workspace;
-        let win = &self.workspaces[ws].wins[index];
+        let Some(win) = self.workspaces[ws].wins.get(index) else {
+            return ThemeRect {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+            };
+        };
         let (cx, cy, w, h) = cde::close_button_rect(win.x, win.y, win.w);
         let step = (cde::SYS_BTN + cde::SYS_GAP) as i32;
         ThemeRect {
@@ -761,6 +694,10 @@ impl Desktop {
 
     /// Handle a primary-button press at surface coordinates. `now_ns` is the
     /// event timestamp, used for double-click detection on desktop icons.
+    ///
+    /// Like Windows 95's menu capture, a click outside an open start menu
+    /// only closes it: the click is consumed and not passed to what was under
+    /// it.
     pub fn pointer_press(&mut self, px: i32, py: i32, now_ns: u64) -> Damage {
         let mut dmg = self.damage();
 
@@ -787,29 +724,8 @@ impl Desktop {
 
         // The start menu (when open) sits above the panel: a click on an
         // enabled entry launches it, a click anywhere else closes the menu.
-        if self.start_menu {
-            let screen = self.screen();
-            if let Some(menu) = win95::start_menu_rect(screen, &win95::START_MENU_ENTRIES) {
-                if point_in(menu, px, py) {
-                    if let Some(item) =
-                        win95::start_menu_item_at(menu, &win95::START_MENU_ENTRIES, px, py)
-                    {
-                        let (kind, title) = start_menu_kind(item);
-                        self.start_menu = false;
-                        self.menu_hover = None;
-                        dmg.add(self.start_menu_damage_rect(menu));
-                        let opened = self.open(kind, title);
-                        dmg.merge(opened);
-                    }
-                    // Banner / separator / disabled row: swallow the click.
-                    return dmg;
-                }
-                // Click outside the menu closes it (and is swallowed).
-                self.start_menu = false;
-                self.menu_hover = None;
-                dmg.add(self.start_menu_damage_rect(menu));
-                return dmg;
-            }
+        if self.press_start_menu(px, py, &mut dmg) {
+            return dmg;
         }
 
         // The panel/taskbar is above every window and never occluded.
@@ -906,16 +822,24 @@ impl Desktop {
                     return self.open(kind_for_icon(icon.name), icon.name);
                 }
             }
-            // Win95: desktop icons : single click selects, double click
+            // Win95: desktop icons: single click selects, double click
             // launches, and clicking the empty desktop deselects.
             if THEME == ThemeKind::Win95 {
-                if let Some(icon) = win95::desktop_icon_at(px, py) {
+                if let Some(icon) = win95::desktop_icon_at(px, py, self.screen_h) {
                     let is_double = self.selected_icon == Some(icon)
                         && now_ns.saturating_sub(self.last_click_ns) <= DOUBLE_CLICK_NS;
                     if is_double {
-                        let (kind, title) = desktop_icon_kind(icon);
                         self.last_click_ns = 0;
-                        return self.open(kind, title);
+                        if let Some((kind, title)) = desktop_icon_kind(icon) {
+                            return self.open(kind, title);
+                        }
+                    }
+                    // Selecting an icon takes the keyboard away from the window.
+                    if let Some(old) = self.focus.take() {
+                        if let Some(win) = self.workspaces[self.active_workspace].wins.get(old) {
+                            dmg.add(win.damage_rect());
+                        }
+                        dmg.add(self.panel_rect());
                     }
                     let old = self.selected_icon;
                     self.selected_icon = Some(icon);
@@ -935,6 +859,8 @@ impl Desktop {
                 if let Some(win) = self.workspaces[ws].wins.get(old) {
                     dmg.add(win.damage_rect());
                 }
+                // The taskbar's active-entry highlight is cleared too.
+                dmg.add(self.panel_rect());
             }
             return dmg;
         };
@@ -943,7 +869,10 @@ impl Desktop {
         dmg.merge(raised);
 
         let ws = self.active_workspace;
-        let frame = self.workspaces[ws].wins[index].frame();
+        let Some(win) = self.workspaces[ws].wins.get(index) else {
+            return dmg;
+        };
+        let frame = win.frame();
         let grip = ThemeRect {
             x: frame.x + frame.w as i32 - GRIP,
             y: frame.y + frame.h as i32 - GRIP,
@@ -1001,13 +930,48 @@ impl Desktop {
         dmg
     }
 
+    /// Handle a click while the start menu is open. Returns `true` when the
+    /// click was consumed by the menu (launch, close, or a click on a
+    /// separator/disabled row).
+    fn press_start_menu(&mut self, px: i32, py: i32, dmg: &mut Damage) -> bool {
+        if !self.start_menu {
+            return false;
+        }
+        let screen = self.screen();
+        let Some(menu) = win95::start_menu_rect(screen, &win95::START_MENU_ENTRIES) else {
+            return false;
+        };
+        if point_in(menu, px, py) {
+            if let Some(item) = win95::start_menu_item_at(menu, &win95::START_MENU_ENTRIES, px, py)
+            {
+                if let Some((kind, title)) = start_menu_kind(item) {
+                    self.start_menu = false;
+                    self.menu_hover = None;
+                    dmg.add(self.start_menu_damage_rect(menu));
+                    let opened = self.open(kind, title);
+                    dmg.merge(opened);
+                }
+            }
+            // Banner / separator / disabled row: swallow the click.
+            return true;
+        }
+        // Click outside the menu closes it (and is swallowed).
+        self.start_menu = false;
+        self.menu_hover = None;
+        dmg.add(self.start_menu_damage_rect(menu));
+        true
+    }
+
     fn start_drag(&mut self, index: usize, px: i32, py: i32, kind: DragKind) {
         let ws = self.active_workspace;
-        let win = &self.workspaces[ws].wins[index];
+        let Some(win) = self.workspaces[ws].wins.get(index) else {
+            return;
+        };
+        let (off_x, off_y) = (px - win.x, py - win.y);
         self.drag = Some(Drag {
             index,
-            off_x: px - win.x,
-            off_y: py - win.y,
+            off_x,
+            off_y,
             kind,
         });
     }
@@ -1088,7 +1052,7 @@ impl Desktop {
             Some(index) => self.workspaces[self.active_workspace]
                 .wins
                 .get(index)
-                .map_or(false, |w| w.kind == WinKind::Terminal && !w.minimized),
+                .is_some_and(|w| w.kind == WinKind::Terminal && !w.minimized),
             None => false,
         }
     }
@@ -1204,7 +1168,7 @@ fn paint_window(
             let icon = match win.kind {
                 WinKind::Terminal => serenity::WindowIcon::Terminal,
                 WinKind::Widgets => serenity::WindowIcon::Generic,
-                WinKind::Demo(name) if name == "Files" => serenity::WindowIcon::FileManager,
+                WinKind::Demo("Files") => serenity::WindowIcon::FileManager,
                 WinKind::Demo(_) => serenity::WindowIcon::Generic,
             };
             Serenity.paint_window_icon(canvas, icon_rect, icon);
@@ -1237,7 +1201,7 @@ fn paint_window(
             let icon = match win.kind {
                 WinKind::Terminal => serenity::WindowIcon::Terminal,
                 WinKind::Widgets => serenity::WindowIcon::Generic,
-                WinKind::Demo(name) if name == "Files" => serenity::WindowIcon::FileManager,
+                WinKind::Demo("Files") => serenity::WindowIcon::FileManager,
                 WinKind::Demo(_) => serenity::WindowIcon::Generic,
             };
             Win95.paint_window_icon(canvas, icon_rect, icon);
@@ -1382,8 +1346,9 @@ fn paint_win95_widgets(canvas: &mut Canvas, content: ThemeRect) {
         w: content.w.saturating_sub(16),
         h: content.h.saturating_sub(16),
     };
-    let bw = 64u32;
+    // Five buttons must fit inside `inner` even at the minimum window width.
     let gap = 6i32;
+    let bw = ((inner.w as i32 - 4 * gap) / 5).clamp(16, 64) as u32;
     let variants = [
         (false, false, true, false),  // enabled
         (false, true, true, false),   // hovered

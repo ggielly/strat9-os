@@ -67,8 +67,14 @@ impl LogQueue {
             return;
         }
         let mut line = Line::EMPTY;
-        line.len = bytes.len().min(LINE_LEN - 1);
-        line.bytes[..line.len].copy_from_slice(&bytes[..line.len]);
+        let mut len = bytes.len().min(LINE_LEN - 1);
+        // Never split a UTF-8 sequence: a continuation byte at the cut point
+        // means the character started earlier.
+        while len > 0 && len < bytes.len() && (bytes[len] & 0xC0) == 0x80 {
+            len -= 1;
+        }
+        line.len = len;
+        line.bytes[..len].copy_from_slice(&bytes[..len]);
         if self.queue.enqueue(line).is_ok() {
             self.written.fetch_add(1, Ordering::Relaxed);
         } else {
