@@ -10,16 +10,16 @@ The bootloader follows a BOOTBOOT-inspired design with fixed virtual addresses:
 Virtual Memory Layout:
   0xFFFF_DEAD_0000_0000  → Framebuffer (UC, writable)
   0xFFFF_BEEF_0000_0000  → Environment string (BEEF)
-  0xFFFF_FF00_0000_0000  → Higher-Half Direct Map offset (HHDM)
+  0xFFFF_FA00_0000_0000  → Higher-Half Direct Map offset (HHDM, PML4[500..=510])
   0xFFFF_FFFF_8000_0000  → Kernel code/data  (KERNEL_VIRT_BASE, PML4[511])
   0x0000_0000_0000_0000  → Identity map
 ```
 
-Direct-map window: `INITIAL_ALLOCATION_LIMIT = 8 GiB`, `MAX_DIRECT_MAP = 512 GiB`
-(`boot_plan.rs`). The kernel extends the HHDM itself as RAM is discovered, so the
-8 GiB figure is only what the loader maps eagerly.
+Direct-map window: `INITIAL_ALLOCATION_LIMIT = 8 GiB`, `MAX_DIRECT_MAP = 5.5 TiB`
+(11 PML4 slots, `boot_plan.rs`). The kernel extends the HHDM itself as RAM is
+discovered, so the 8 GiB figure is only what the loader maps eagerly.
 
-> Note the HHDM is at `0xFFFF_FF00_0000_0000` (PML4[510]), **not** the more
+> Note the HHDM is at `0xFFFF_FA00_0000_0000` (PML4[500]), **not** the more
 > common `0xFFFF_8000_0000_0000`.
 
 ## Boot flow (UEFI)

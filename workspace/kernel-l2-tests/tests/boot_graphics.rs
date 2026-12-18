@@ -105,6 +105,7 @@ fn plan(image: &Elf64Info) -> MappingPlan<'_> {
         write_back: &WB,
         framebuffer: EMPTY,
         environment: EMPTY,
+        guards: &[],
     }
 }
 

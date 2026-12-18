@@ -296,6 +296,8 @@ fn boot_kernel() -> BootResult<()> {
     let fb_width = framebuffer.width;
     let fb_height = framebuffer.height;
     let fb_stride = framebuffer.stride;
+    // GOP `Rgb`/`Bgr` are 32-bit 8:8:8:8 pixels: one byte per channel. The
+    // `Bitmask` format (arbitrary widths/shifts) is rejected in gop_geometry.
     let fb_bpp = if fb_phys == 0 { 0 } else { 32 };
     let fb_mask_size = if fb_phys == 0 { 0 } else { 8 };
 
@@ -478,8 +480,14 @@ fn boot_kernel() -> BootResult<()> {
 
     // Allocate every object that must survive the firmware before leaving UEFI.
     let stack_size: u64 = 64 * 1024;
-    let stack = boot_memory.allocate(stack_size, "kernel transition stack")?;
-    let stack_base = stack.base;
+    // One extra page below the usable stack: left unmapped in the new page
+    // tables as an overflow guard (the kernel entry stub runs on this stack).
+    let stack = boot_memory.allocate(stack_size + PAGE_SIZE, "kernel transition stack")?;
+    let stack_guard = PhysicalRange {
+        base: stack.base,
+        size: PAGE_SIZE,
+    };
+    let stack_base = stack.base + PAGE_SIZE;
     let module_table_size = modules::module_table_size();
     let module_table = boot_memory.allocate(module_table_size, "module table pages")?;
     let module_table_base = module_table.base;
@@ -565,6 +573,7 @@ fn boot_kernel() -> BootResult<()> {
         write_back: &write_back,
         framebuffer: framebuffer_aperture,
         environment,
+        guards: core::slice::from_ref(&stack_guard),
     };
     let table_pages = mapping_plan.table_pages().map_err(BootError::invalid)?;
     let table_area = boot_memory.allocate(table_pages * PAGE_SIZE, "page-table arena")?;

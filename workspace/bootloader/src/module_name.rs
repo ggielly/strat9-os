@@ -59,12 +59,21 @@ impl ModuleFileName {
         &self.path[..PREFIX.len() + self.len + 1]
     }
 
-    /// The ABI name is normalized to lowercase ASCII: FAT is case-insensitive
-    /// and the kernel matches module names exactly (e.g. `init`).
+    /// True when this is the required init executable, in any FAT case.
+    pub fn is_init(&self) -> bool {
+        let name = self.as_str();
+        name.eq_ignore_ascii_case("init") || name.eq_ignore_ascii_case("strate-init")
+    }
+
+    /// ABI name. Init candidates are canonicalised to lowercase because the
+    /// kernel looks them up exactly as `init` / `strate-init`; other module
+    /// names keep the case the firmware reported.
     pub fn abi_name(&self) -> [u8; 64] {
         let mut name = self.name;
-        for byte in name.iter_mut() {
-            *byte = byte.to_ascii_lowercase();
+        if self.is_init() {
+            for byte in name.iter_mut() {
+                *byte = byte.to_ascii_lowercase();
+            }
         }
         name
     }

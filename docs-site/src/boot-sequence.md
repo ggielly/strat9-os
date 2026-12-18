@@ -72,11 +72,11 @@ Defined in `workspace/bootloader/src/page_tables.rs` and `boot_plan.rs`:
 |--------|-------|---------|
 | `KERNEL_VIRT_BASE` | `0xFFFF_FFFF_8000_0000` | Higher-half kernel |
 | `KERNEL_PHYS_BASE` | `0x10_0000` (1 MiB) | Load address, `MAX_KERNEL_IMAGE_SIZE = 1 GiB` |
-| `HHDM_OFFSET` | `0xFFFF_FF00_0000_0000` | Higher-half direct map — **not** the more common `0xFFFF_8000_0000_0000` |
+| `HHDM_OFFSET` | `0xFFFF_FA00_0000_0000` | Higher-half direct map (PML4[500..=510]) — **not** the more common `0xFFFF_8000_0000_0000` |
 | `FRAMEBUFFER_BASE` | `0xFFFF_DEAD_0000_0000` | Framebuffer window (UC, writable) |
 | `ENVIRONMENT_BASE` | `0xFFFF_BEEF_0000_0000` | Environment string |
 | `INITIAL_ALLOCATION_LIMIT` | 8 GiB | |
-| `MAX_DIRECT_MAP` | 512 GiB | |
+| `MAX_DIRECT_MAP` | 5.5 TiB | |
 
 Paging is 4-level; PML4 slot 0 is the identity map and slot 1 is the HHDM.
 

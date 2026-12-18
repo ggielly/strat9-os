@@ -168,10 +168,7 @@ pub fn load_modules(
     }
     dir.close();
     names.sort_unstable_by(|left, right| left.as_str().cmp(right.as_str()));
-    if !names
-        .iter()
-        .any(|name| matches!(name.as_str(), "init" | "strate-init"))
-    {
+    if !names.iter().any(|name| name.is_init()) {
         return Err(module_error(
             directory_path,
             BootError::invalid("required init or strate-init module is missing"),
@@ -217,7 +214,7 @@ pub fn load_modules(
         }
         let file_size = usize::try_from(size)
             .map_err(|_| module_error(path, BootError::invalid("module size overflow")))?;
-        if size == 0 && matches!(filename.as_str(), "init" | "strate-init") {
+        if size == 0 && filename.is_init() {
             return Err(module_error(
                 path,
                 BootError::invalid("init executable is empty"),
