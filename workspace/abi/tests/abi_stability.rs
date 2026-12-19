@@ -312,7 +312,7 @@ fn struct_sizes_are_pinned() {
 #[test]
 fn file_stat_layout_is_pinned() {
     // FileStat is the canonical stat structure crossing the kernel boundary;
-    // its size must stay stable or musl/relibc shims break.
+    // its size must stay stable or musl shims break.
     // Layout: dev(8)+ino(8)+mode(4)+nlink(4)+uid(4)+gid(4)+rdev(8)+size(8)
     //         +blksize(8)+blocks(8) = 64, + 3×TimeSpec(16) = 112.
     assert_eq!(size_of::<FileStat>(), 112);

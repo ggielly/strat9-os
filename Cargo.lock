@@ -1015,6 +1015,7 @@ dependencies = [
 name = "strate-console-admin"
 version = "0.1.0"
 dependencies = [
+ "strat9-abi",
  "strat9-syscall",
 ]
 

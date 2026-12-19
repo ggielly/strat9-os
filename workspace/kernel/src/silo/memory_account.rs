@@ -44,6 +44,23 @@ mod tests {
     }
 }
 
+impl core::fmt::Debug for SiloMemoryAccount {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // Best-effort: never block a debug print on a contended quota lock.
+        match self.budget.try_lock() {
+            Some(budget) => f
+                .debug_struct("SiloMemoryAccount")
+                .field("used", &budget.used)
+                .field("max", &budget.max)
+                .finish(),
+            None => f
+                .debug_struct("SiloMemoryAccount")
+                .field("used", &"<locked>")
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
 struct MemoryBudget {
     used: u64,
     max: u64,
@@ -71,6 +88,13 @@ impl SiloMemoryAccount {
 
     pub(crate) fn release(&self, bytes: u64) {
         let mut budget = self.budget.lock();
+        if budget.used < bytes {
+            log::warn!(
+                "[silo] memory account underflow: used={} released={}",
+                budget.used,
+                bytes
+            );
+        }
         budget.used = budget.used.saturating_sub(bytes);
     }
 

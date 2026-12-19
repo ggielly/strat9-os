@@ -12,7 +12,7 @@ use crate::{
         status,
     },
     memory,
-    sync::SpinLock,
+    sync::{BlockingMutex, SpinLock},
 };
 use alloc::{boxed::Box, vec::Vec};
 use core::{mem, ptr, sync::atomic::Ordering};
@@ -223,6 +223,11 @@ pub struct VirtioBlockDevice {
     queue: SpinLock<Virtqueue>,
     capacity: u64,
     block_size: u32,
+    /// Serialises whole requests : the bounce buffer, the metadata frame and
+    /// the completion flags are single-instance, so concurrent I/O would
+    /// corrupt each other's data.  A blocking mutex (not a spinlock) is used
+    /// because the owner sleeps while waiting for its completion IRQ.
+    io_lock: BlockingMutex,
     /// Pre-allocated DMA resources : no per-I/O alloc/free for common requests.
     bounce_pool: BouncePool,
     meta_pool: MetaPool,
@@ -346,6 +351,7 @@ impl VirtioBlockDevice {
             queue: SpinLock::new(queue),
             capacity,
             block_size: blk_size,
+            io_lock: BlockingMutex::new(),
             bounce_pool,
             meta_pool,
         })
@@ -406,6 +412,12 @@ impl VirtioBlockDevice {
         sector: u64,
         mut data_buf: Option<(&mut [u8], bool)>, // (buffer, is_write)
     ) -> Result<(), BlockError> {
+        // One request at a time : bounce buffer, metadata frame and the
+        // completion flags are shared by all callers.  The guard is held
+        // across the completion wait, which is safe because the waiter
+        // sleeps (BlockingMutex) instead of spinning.
+        let _io_guard = self.io_lock.lock();
+
         // ── Metadata (pre-allocated, reused : no per-I/O alloc) ──────────
         let meta_phys = self.meta_pool.phys();
         let meta_virt = self.meta_pool.virt();
@@ -451,6 +463,12 @@ impl VirtioBlockDevice {
         buffers.push((meta_phys + status_off, 1, true));
 
         // ── Submit ────────────────────────────────────────────────────────
+        // Clear the completion flags *before* ringing the doorbell: an IRQ
+        // arriving between submission and the wait would otherwise have its
+        // completion overwritten (lost wakeup => hang).
+        VIRTIO_BLK_DONE.store(false, Ordering::Release);
+        VIRTIO_BLK_ERROR.store(false, Ordering::Release);
+
         let mut queue = self.queue.lock();
         let token = match queue.add_buffer(&buffers) {
             Ok(t) => t,
@@ -471,8 +489,6 @@ impl VirtioBlockDevice {
 
         if has_data && crate::process::current_task_id().is_some() {
             // Task context: IRQ-driven via WaitQueue (avoids busy-polling).
-            VIRTIO_BLK_DONE.store(false, Ordering::Release);
-            VIRTIO_BLK_ERROR.store(false, Ordering::Release);
             VIRTIO_BLK_WQ.wait_until(|| {
                 if VIRTIO_BLK_DONE.load(Ordering::Acquire) {
                     VIRTIO_BLK_DONE.store(false, Ordering::Release);
@@ -554,7 +570,10 @@ impl BlockDevice for VirtioBlockDevice {
         if buf.len() < SECTOR_SIZE {
             return Err(BlockError::BufferTooSmall);
         }
-        self.do_request(RequestType::In, sector, Some((buf, false)))
+        // Transfer exactly one sector : the descriptor length is derived from
+        // the slice length, so passing the whole buffer would make the device
+        // read/write past the checked range.
+        self.do_request(RequestType::In, sector, Some((&mut buf[..SECTOR_SIZE], false)))
     }
 
     /// Writes sector.
@@ -568,8 +587,9 @@ impl BlockDevice for VirtioBlockDevice {
         // Use the writable alias path: do_request copies the data into the DMA
         // bounce buffer before issuing the command, so the const-to-mut cast is safe
         // (the buffer is never written from the CPU side during a write request).
-        let buf_mut = buf.as_ptr() as *mut u8;
-        let buf_slice = unsafe { core::slice::from_raw_parts_mut(buf_mut, buf.len()) };
+        let exact = &buf[..SECTOR_SIZE];
+        let buf_mut = exact.as_ptr() as *mut u8;
+        let buf_slice = unsafe { core::slice::from_raw_parts_mut(buf_mut, SECTOR_SIZE) };
         self.do_request(RequestType::Out, sector, Some((buf_slice, true)))
     }
 
@@ -586,7 +606,7 @@ impl BlockDevice for VirtioBlockDevice {
         if buf.len() < nbytes {
             return Err(BlockError::BufferTooSmall);
         }
-        self.do_request(RequestType::In, sector, Some((buf, false)))
+        self.do_request(RequestType::In, sector, Some((&mut buf[..nbytes], false)))
     }
 
     /// Write multiple sectors in a single I/O.
@@ -598,8 +618,9 @@ impl BlockDevice for VirtioBlockDevice {
         if buf.len() < nbytes {
             return Err(BlockError::BufferTooSmall);
         }
-        let buf_mut = buf.as_ptr() as *mut u8;
-        let buf_slice = unsafe { core::slice::from_raw_parts_mut(buf_mut, buf.len()) };
+        let exact = &buf[..nbytes];
+        let buf_mut = exact.as_ptr() as *mut u8;
+        let buf_slice = unsafe { core::slice::from_raw_parts_mut(buf_mut, nbytes) };
         self.do_request(RequestType::Out, sector, Some((buf_slice, true)))
     }
 

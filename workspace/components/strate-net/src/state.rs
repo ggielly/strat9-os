@@ -6,21 +6,45 @@ use smoltcp::{
     time::Instant,
     wire::{EthernetAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv6Address},
 };
-use strate_net::IpcMessage;
+use strate_net::syscalls::{clock_gettime_ns, getrandom};
 
-use crate::{
-    device::Strat9NetDevice,
-    ip::{link_local_from_mac, IpConfig, Ipv6Config},
-    ipc::reply_read,
-};
+use crate::{device::Strat9NetDevice, ip::{link_local_from_mac, IpConfig, Ipv6Config}};
 
 pub(crate) const PING_TIMEOUT_NS: u64 = 5_000_000_000;
+/// Entries listed at the root of `/net` (shared by read and readdir).
+pub(crate) const ROOT_ENTRIES: &[&str] = &[
+    "ip",
+    "address",
+    "prefix",
+    "netmask",
+    "broadcast",
+    "gateway",
+    "route",
+    "routes",
+    "dns",
+    "dhcp",
+    "resolve",
+    "ping",
+    "tcp",
+    "udp",
+    "ip6",
+    "ip6/address",
+    "ip6/gateway",
+];
+/// Bound on queued ping replies; oldest are dropped first.
+pub(crate) const MAX_PING_REPLIES: usize = 128;
+/// How long a closed TCP socket may linger before being aborted.
+pub(crate) const LINGER_TIMEOUT_NS: u64 = 60_000_000_000;
 
 pub(crate) struct PendingPing {
     pub(crate) seq: u16,
     pub(crate) token: u64,
     pub(crate) send_ts_ns: u64,
     pub(crate) is_v6: bool,
+    /// Handle that requested the ping: replies are delivered only to it.
+    pub(crate) file_id: u64,
+    /// Address that was pinged: replies from any other source are ignored.
+    pub(crate) target: IpAddress,
 }
 
 #[derive(Clone, Copy)]
@@ -54,7 +78,6 @@ pub(crate) struct UdpConnState {
 pub(crate) struct OpenedFile {
     pub(crate) path: String,
     pub(crate) cached_content: Option<alloc::vec::Vec<u8>>,
-    pub(crate) read_spill: Option<alloc::vec::Vec<u8>>,
 }
 
 impl OpenedFile {
@@ -62,7 +85,6 @@ impl OpenedFile {
         Self {
             path: String::from(path),
             cached_content: None,
-            read_spill: None,
         }
     }
 }
@@ -88,19 +110,31 @@ pub(crate) struct NetworkStrate {
     pub(crate) tcp_connections: BTreeMap<u64, TcpConnState>,
     pub(crate) udp_bound: BTreeMap<u64, UdpBoundState>,
     pub(crate) udp_connections: BTreeMap<u64, UdpConnState>,
-    pub(crate) lingering_sockets: alloc::vec::Vec<SocketHandle>,
+    /// Closed TCP sockets still flushing their FIN, with the close timestamp.
+    pub(crate) lingering_sockets: alloc::vec::Vec<(SocketHandle, u64)>,
     pub(crate) next_fid: u64,
     pub(crate) ping_ident: u16,
     pub(crate) next_ping_token: u64,
     pub(crate) pending_pings: alloc::vec::Vec<PendingPing>,
-    pub(crate) ping_replies: alloc::vec::Vec<(u16, u64)>,
+    /// (sequence, rtt in µs, owning file id)
+    pub(crate) ping_replies: alloc::vec::Vec<(u16, u64, u64)>,
     pub(crate) dhcp_enabled: bool,
 }
 
 impl NetworkStrate {
     pub(crate) fn new(mac: [u8; 6]) -> Self {
         let mut device = Strat9NetDevice;
-        let config = Config::new(EthernetAddress(mac).into());
+        let mut config = Config::new(EthernetAddress(mac).into());
+        // smoltcp derives TCP ISNs, DNS transaction ids/source ports, DHCP
+        // xids and IPv4 ids from this seed. The default is 0: fully
+        // predictable, which makes off-path spoofing trivial.
+        config.random_seed = random_u64(
+            clock_gettime_ns().unwrap_or(0)
+                ^ u64::from_le_bytes([mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], 0x9e, 0x37]),
+        );
+        config.slaac = true;
+        let ping_ident = (config.random_seed >> 32) as u16;
+        let next_ping_token = config.random_seed | 1;
         let mut interface = Interface::new(config, &mut device, Instant::from_micros(0));
         let mut sockets = SocketSet::new(alloc::vec![]);
 
@@ -147,8 +181,8 @@ impl NetworkStrate {
             udp_connections: BTreeMap::new(),
             lingering_sockets: alloc::vec::Vec::new(),
             next_fid: 1,
-            ping_ident: 0x9001,
-            next_ping_token: 1,
+            ping_ident,
+            next_ping_token,
             pending_pings: alloc::vec::Vec::new(),
             ping_replies: alloc::vec::Vec::new(),
             dhcp_enabled: true,
@@ -175,38 +209,27 @@ impl NetworkStrate {
         self.refresh_dns_servers();
     }
 
-    pub(crate) fn drain_spilled_read(
-        &mut self,
-        sender: u64,
-        file_id: u64,
-        requested: usize,
-    ) -> Option<IpcMessage> {
-        let max_inline = requested.min(IpcMessage::READ_INLINE_CAPACITY);
-        let mut spill = self.open_handles.get_mut(&file_id)?.read_spill.take()?;
-        if spill.len() > max_inline {
-            let rest = spill.split_off(max_inline);
-            if let Some(handle) = self.open_handles.get_mut(&file_id) {
-                handle.read_spill = Some(rest);
-            }
-        }
-        Some(reply_read(sender, &spill))
+    /// True when a TCP socket already owns `port` locally.
+    pub(crate) fn tcp_local_port_in_use(&self, port: u16) -> bool {
+        self.tcp_listeners.values().any(|state| state.port == port)
+            || self
+                .tcp_connections
+                .values()
+                .any(|state| state.local_port == port)
     }
 
-    pub(crate) fn reply_read_spilling(
-        &mut self,
-        sender: u64,
-        file_id: u64,
-        requested: usize,
-        mut data: alloc::vec::Vec<u8>,
-    ) -> IpcMessage {
-        let max_inline = requested.min(IpcMessage::READ_INLINE_CAPACITY);
-        if data.len() > max_inline {
-            let rest = data.split_off(max_inline);
-            if let Some(handle) = self.open_handles.get_mut(&file_id) {
-                handle.read_spill = Some(rest);
+    /// Allocate an ephemeral TCP local port that is not already in use.
+    pub(crate) fn alloc_tcp_ephemeral_port(&self) -> Option<u16> {
+        const BASE: u16 = 49_152;
+        const COUNT: usize = 16_384;
+        let start = (self.next_fid as usize) % COUNT;
+        for step in 0..COUNT {
+            let port = BASE + ((start + step) % COUNT) as u16;
+            if !self.tcp_local_port_in_use(port) {
+                return Some(port);
             }
         }
-        reply_read(sender, &data)
+        None
     }
 
     pub(crate) fn reset_dhcp_socket(&mut self) {
@@ -224,9 +247,10 @@ impl NetworkStrate {
     }
 
     pub(crate) fn alloc_ping_token(&mut self) -> u64 {
-        let token = self.next_ping_token;
+        // Sequential tokens let an off-path attacker forge echo replies.
+        let fallback = self.next_ping_token;
         self.next_ping_token = self.next_ping_token.wrapping_add(1);
-        token
+        random_u64(fallback)
     }
 
     pub(crate) fn udp_port_in_use(&self, port: u16) -> bool {
@@ -315,5 +339,14 @@ impl NetworkStrate {
     /// Drop the ownership record of a closed fid.
     pub(crate) fn forget_handle(&mut self, fid: u64) {
         self.handle_owners.remove(&fid);
+    }
+}
+
+/// Kernel entropy as a `u64`, with an explicit deterministic fallback.
+fn random_u64(fallback: u64) -> u64 {
+    let mut bytes = [0u8; 8];
+    match getrandom(&mut bytes) {
+        Ok(8) => u64::from_le_bytes(bytes),
+        _ => fallback,
     }
 }

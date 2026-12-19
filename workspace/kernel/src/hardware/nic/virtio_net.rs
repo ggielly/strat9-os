@@ -17,7 +17,7 @@ use crate::{
         },
     },
     memory::{self, PhysFrame},
-    sync::{FixedQueue, SpinLock},
+    sync::SpinLock,
 };
 use alloc::sync::Arc;
 use core::{mem, ptr, sync::atomic::Ordering};
@@ -83,8 +83,12 @@ pub struct VirtioNetDevice {
     rx_queue: SpinLock<Virtqueue>,
     tx_queue: SpinLock<Virtqueue>,
     mac_address: [u8; 6],
-    pub rx_frames: SpinLock<FixedQueue<(PhysFrame, u8), RX_FRAME_TRACK_CAPACITY>>,
-    tx_frames: SpinLock<FixedQueue<(PhysFrame, u8), TX_FRAME_TRACK_CAPACITY>>,
+    /// RX frames indexed by descriptor head token : the used ring is not
+    /// guaranteed to complete in submission order, so a FIFO would free the
+    /// wrong buffer.
+    pub rx_frames: SpinLock<[Option<(PhysFrame, u8)>; RX_FRAME_TRACK_CAPACITY]>,
+    /// TX frames indexed by descriptor head token (same reason).
+    tx_frames: SpinLock<[Option<(PhysFrame, u8)>; TX_FRAME_TRACK_CAPACITY]>,
 }
 
 // Send and Sync are safe because we use SpinLocks
@@ -176,8 +180,8 @@ impl VirtioNetDevice {
             rx_queue: SpinLock::new(rx_queue),
             tx_queue: SpinLock::new(tx_queue),
             mac_address,
-            rx_frames: SpinLock::new(FixedQueue::new()),
-            tx_frames: SpinLock::new(FixedQueue::new()),
+            rx_frames: SpinLock::new([None; RX_FRAME_TRACK_CAPACITY]),
+            tx_frames: SpinLock::new([None; TX_FRAME_TRACK_CAPACITY]),
         };
 
         // Fill RX queue with buffers
@@ -192,7 +196,7 @@ impl VirtioNetDevice {
         let mut rx_frames = self.rx_frames.lock();
 
         // We want to keep some buffers in the RX queue
-        let current_filled = rx_frames.len();
+        let current_filled = rx_frames.iter().filter(|s| s.is_some()).count();
         let target_filled = 64;
         let mut added = 0usize;
 
@@ -223,13 +227,17 @@ impl VirtioNetDevice {
 
             // Add buffer to RX queue (device Writable)
             match rx_queue.add_buffer(&[(buf_addr, buf_size as u32, true)]) {
-                Ok(_) => {
-                    if rx_frames.push_back((buf_frame, buf_order)).is_err() {
+                Ok(token) => {
+                    let slot = &mut rx_frames[token as usize % RX_FRAME_TRACK_CAPACITY];
+                    if slot.is_some() {
+                        // Descriptor recycled while still tracked : do not
+                        // leak the new buffer on top of the old one.
                         crate::sync::with_irqs_disabled(|token| {
                             memory::free_phys_contiguous(token, buf_frame, buf_order);
                         });
                         break;
                     }
+                    *slot = Some((buf_frame, buf_order));
                     added += 1;
                 }
                 Err(_) => {
@@ -247,7 +255,7 @@ impl VirtioNetDevice {
             self.device.notify_queue(0);
         }
 
-        if rx_frames.is_empty() && current_filled == 0 && added == 0 {
+        if rx_frames.iter().all(|s| s.is_none()) && current_filled == 0 && added == 0 {
             return Err("Failed to allocate RX buffers");
         }
 
@@ -285,24 +293,24 @@ impl NetworkDevice for VirtioNetDevice {
         let (frame, order) = self
             .rx_frames
             .lock()
-            .pop_front()
+            .get_mut(token as usize % RX_FRAME_TRACK_CAPACITY)
+            .and_then(|slot| slot.take())
             .ok_or(NetError::NotReady)?;
 
         let buf_addr = frame.start_address.as_u64();
         let virt_addr = crate::memory::phys_to_virt(buf_addr);
 
-        let header_ptr = virt_addr as *const VirtioNetHeader;
+        let flags = unsafe { *(virt_addr as *const u8) };
         let data_ptr = (virt_addr + hdr_size as u64) as *const u8;
-
-        let header = unsafe { ptr::read(header_ptr) };
-        let packet_len = (len as usize).saturating_sub(hdr_size);
+        // The device controls `len` : never trust it beyond the RX buffer.
+        let packet_len = (len as usize).saturating_sub(hdr_size).min(net::MTU);
 
         log::trace!(
             "[vtnet] rx: token={} len={} pkt={} flags={}",
             token,
             len,
             packet_len,
-            header.flags,
+            flags,
         );
 
         if buf.len() < packet_len {
@@ -354,25 +362,30 @@ impl NetworkDevice for VirtioNetDevice {
         let buf_addr = buf_frame.start_address.as_u64();
         let virt_addr = crate::memory::phys_to_virt(buf_addr);
 
-        let header_ptr = virt_addr as *mut VirtioNetHeader;
-        let data_ptr = (virt_addr + NET_HDR_SIZE.load(Ordering::Relaxed) as u64) as *mut u8;
+        let hdr_size = NET_HDR_SIZE.load(Ordering::Relaxed);
+        let data_ptr = (virt_addr + hdr_size as u64) as *mut u8;
 
         // Write header
         unsafe {
-            ptr::write(header_ptr, VirtioNetHeader::default());
+            // Zero exactly the negotiated header size (10 or 12 bytes):
+            // writing the full 12-byte struct would overlap the payload when
+            // the legacy 10-byte header is in use.
+            ptr::write_bytes(virt_addr as *mut u8, 0, hdr_size);
             ptr::copy_nonoverlapping(buf.as_ptr(), data_ptr, buf.len());
         }
 
         // Submit to TX queue
         let mut tx_queue = self.tx_queue.lock();
 
-        // Reclaim completed TX buffers before submitting.
-        // The used ring is FIFO so draining here frees exactly the frames
-        // that were pushed earlier in the same order.
-        while let Some((_token, _len)) = tx_queue.get_used() {
-            if let Some((_frame, order)) = self.tx_frames.lock().pop_front() {
+        // Reclaim completed TX buffers before submitting.  Frames are
+        // tracked per descriptor token : the used ring may complete out of
+        // submission order.
+        while let Some((token, _len)) = tx_queue.get_used() {
+            let mut frames = self.tx_frames.lock();
+            if let Some((frame, order)) = frames[token as usize % TX_FRAME_TRACK_CAPACITY].take() {
+                drop(frames);
                 crate::sync::with_irqs_disabled(|token| {
-                    memory::free_phys_contiguous(token, _frame, order);
+                    memory::free_phys_contiguous(token, frame, order);
                 });
             }
         }
@@ -387,14 +400,17 @@ impl NetworkDevice for VirtioNetDevice {
                 NetError::TxQueueFull
             })?;
 
-        if let Err(_) = self.tx_frames.lock().push_back((buf_frame, buf_order)) {
-            // Tracking queue full : free the frame we just submitted
-            // (the descriptor is already in the available ring but the
-            // device hasn't seen it yet; get_used will reclaim it later
-            // and we won't be able to free it.  This is a safety net.)
-            crate::sync::with_irqs_disabled(|token| {
-                memory::free_phys_contiguous(token, buf_frame, buf_order);
-            });
+        {
+            let mut frames = self.tx_frames.lock();
+            let slot = &mut frames[head as usize % TX_FRAME_TRACK_CAPACITY];
+            if slot.is_some() {
+                // A previous buffer is still tracked for this descriptor :
+                // it cannot be freed safely (the device may still touch it),
+                // so leak the new one rather than creating a use-after-free.
+                log::error!("[vtnet] tx frame slot {} already tracked", head);
+            } else {
+                *slot = Some((buf_frame, buf_order));
+            }
         }
 
         log::trace!("[vtnet] tx: submit {} bytes @ {:#x}", buf_size, buf_addr);

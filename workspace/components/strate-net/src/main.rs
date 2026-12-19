@@ -16,7 +16,7 @@ mod vfs;
 
 use core::{alloc::Layout, panic::PanicInfo};
 use smoltcp::{iface::PollResult, socket::tcp, time::Instant};
-use state::NetworkStrate;
+use state::{NetworkStrate, LINGER_TIMEOUT_NS};
 use strate_net::{syscalls::*, IpcMessage, OPCODE_CLOSE, OPCODE_OPEN, OPCODE_READ, OPCODE_WRITE};
 
 alloc_freelist::define_freelist_brk_allocator!(
@@ -117,9 +117,16 @@ impl NetworkStrate {
 
             self.process_icmp();
 
-            self.lingering_sockets.retain(|&handle| {
-                let socket = self.sockets.get::<tcp::Socket>(handle);
-                if socket.state() == tcp::State::Closed {
+            let now_ns = clock_gettime_ns().unwrap_or(0);
+            self.lingering_sockets.retain(|&(handle, closed_ns)| {
+                let state = self.sockets.get::<tcp::Socket>(handle).state();
+                let expired = now_ns.saturating_sub(closed_ns) > LINGER_TIMEOUT_NS;
+                if state == tcp::State::Closed || expired {
+                    if state != tcp::State::Closed {
+                        // The peer never completed the close handshake:
+                        // abort instead of leaking the socket forever.
+                        self.sockets.get_mut::<tcp::Socket>(handle).abort();
+                    }
                     self.sockets.remove(handle);
                     false
                 } else {
@@ -142,6 +149,7 @@ impl NetworkStrate {
                     OPCODE_READ => self.handle_read(&msg),
                     OPCODE_WRITE => self.handle_write(&msg),
                     OPCODE_CLOSE => self.handle_close(&msg),
+                    strat9_abi::ipc_payload::OPCODE_READDIR => self.handle_readdir(&msg),
                     _ => IpcMessage::error_reply(msg.sender, -22),
                 };
                 let _ = call::ipc_reply(&reply);
@@ -228,6 +236,16 @@ pub extern "C" fn _start() -> ! {
 
     log("[strate-net] Bound to /net\n");
 
+    // Register with the NIC subsystem before touching the NIC: the raw
+    // network syscalls are gated on this registration, and only the owner
+    // of the /net port may perform it.
+    if net_register().is_ok() {
+        log("[strate-net] Registered with NIC IRQ dispatch\n");
+    } else {
+        log("[strate-net] NIC registration failed\n");
+        exit(3);
+    }
+
     let mac = match wait_for_kernel_mac(2048) {
         Some(mac) => {
             log("[strate-net] MAC acquired from kernel\n");
@@ -238,13 +256,6 @@ pub extern "C" fn _start() -> ! {
             [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]
         }
     };
-
-    // Register with the NIC subsystem so the IRQ handler can wake us.
-    if net_register().is_ok() {
-        log("[strate-net] Registered with NIC IRQ dispatch\n");
-    } else {
-        log("[strate-net] NIC registration failed (will poll)\n");
-    }
 
     let mut strate = NetworkStrate::new(mac);
     strate.serve(port);

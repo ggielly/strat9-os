@@ -5,6 +5,7 @@ pub use crate::arch::pci::{
 use crate::{
     vfs::{self, OpenFlags},
 };
+use crate::sync::SpinLock;
 #[cfg(target_arch = "x86_64")]
 use crate::arch::pci as arch_pci;
 use alloc::{format, string::String, vec::Vec};
@@ -374,11 +375,17 @@ impl PciDevice {
         }
         let mut ptr = self.read_config_u8(config::CAPABILITIES_PTR);
         ptr &= 0xFC; // bits 0-1 are reserved
-        while ptr != 0 {
+        // Bound the walk: a malformed or hostile device can point the list
+        // into a cycle (or outside config space), which would hang the boot
+        // forever.  The standard capability area is 256 bytes, and each
+        // header is at least 2 bytes, so 48 hops is a safe upper bound.
+        let mut hops = 0u8;
+        while ptr != 0 && hops < 48 {
             if self.read_config_u8(ptr) == id {
                 return Some(ptr);
             }
             ptr = self.read_config_u8(ptr + 1) & 0xFC;
+            hops += 1;
         }
         None
     }
@@ -461,10 +468,23 @@ impl PciDevice {
     }
 }
 
+/// Cached device list obtained from the `/bus` service.
+///
+/// Every probe re-read and re-parsed `/bus/pci/inventory` (one IPC open +
+/// reads per call), which is expensive during driver init.  Only results
+/// from the bus service are cached : the early-boot arch fallback must stay
+/// uncached so devices discovered later are still seen.
+static PCI_DEVICE_CACHE: SpinLock<Option<Vec<PciDevice>>> = SpinLock::new(None);
+
 /// Performs the all devices operation.
 pub fn all_devices() -> Vec<PciDevice> {
+    if let Some(cached) = PCI_DEVICE_CACHE.lock().as_ref() {
+        return cached.clone();
+    }
+
     let from_bus = all_devices_from_bus_service();
     if !from_bus.is_empty() {
+        *PCI_DEVICE_CACHE.lock() = Some(from_bus.clone());
         return from_bus;
     }
 
@@ -557,6 +577,7 @@ pub fn probe_first(criteria: ProbeCriteria) -> Option<PciDevice> {
 
 /// Performs the invalidate cache operation.
 pub fn invalidate_cache() {
+    *PCI_DEVICE_CACHE.lock() = None;
     let _ = open_write("/bus/pci/rescan", &[1, 0, 0, 0]);
     #[cfg(target_arch = "x86_64")]
     arch_pci::invalidate_cache();

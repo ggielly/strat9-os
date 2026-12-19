@@ -181,18 +181,39 @@ static RTC_DRIVER: Mutex<Option<RtcDriver>> = Mutex::new(None);
 static RTC_INITIALIZED: AtomicBool = AtomicBool::new(false);
 static RTC_LAST_TICK: AtomicU64 = AtomicU64::new(0);
 
+/// Serialises CMOS address/data pairs across CPUs and IRQ contexts.
+/// A `SpinLock` (IRQs masked while held) is required because the RTC IRQ
+/// handler also reads CMOS registers.
+static CMOS_LOCK: crate::sync::SpinLock<()> = crate::sync::SpinLock::new(());
+
+/// Select a CMOS register while preserving the current NMI-enable bit.
+///
+/// The high bit of the address port controls NMI: writing `reg | 0x80` (the
+/// previous behaviour) disabled NMI permanently as a side effect.
+///
+/// # Safety
+/// Caller must hold `CMOS_LOCK`.
+unsafe fn cmos_select(reg: u8) {
+    unsafe {
+        let nmi = inb(CMOS_ADDR_PORT) & 0x80;
+        outb(CMOS_ADDR_PORT, (reg & 0x7F) | nmi);
+    }
+}
+
 /// Read CMOS register
 fn cmos_read(reg: u8) -> u8 {
+    let _guard = CMOS_LOCK.lock();
     unsafe {
-        outb(CMOS_ADDR_PORT, reg | 0x80); // NMI disable
+        cmos_select(reg);
         inb(CMOS_DATA_PORT)
     }
 }
 
 /// Write CMOS register
 fn cmos_write(reg: u8, value: u8) {
+    let _guard = CMOS_LOCK.lock();
     unsafe {
-        outb(CMOS_ADDR_PORT, reg | 0x80); // NMI disable
+        cmos_select(reg);
         outb(CMOS_DATA_PORT, value);
     }
 }

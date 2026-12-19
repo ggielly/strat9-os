@@ -69,7 +69,7 @@ fn write_all(fd: usize, data: &[u8]) -> bool {
 
 /// Reads text file.
 fn read_text_file(path: &str, out: &mut [u8]) -> usize {
-    let fd = match call::openat(0, path, 0x0, 0) {
+    let fd = match call::openat(0, path, 0x1, 0) {
         Ok(fd) => fd,
         Err(_) => return 0,
     };
@@ -82,7 +82,9 @@ fn read_text_file(path: &str, out: &mut [u8]) -> usize {
 fn open_listener() -> usize {
     let mut retries = 0u32;
     loop {
-        match call::openat(0, "/net/tcp/listen/23", 0x2, 0) {
+        // O_RDWR: the listener fd also carries the accepted connection,
+        // which is read from and written to.
+        match call::openat(0, "/net/tcp/listen/23", 0x3, 0) {
             Ok(fd) => return fd,
             Err(_) => {
                 retries += 1;

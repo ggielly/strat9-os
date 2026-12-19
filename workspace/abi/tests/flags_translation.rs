@@ -1,7 +1,7 @@
 //! L1 : POSIX ↔ Strat9 flags translation, exhaustively.
 //!
 //! `posix_oflags_to_strat9` is the single entry point used by musl-compat
-//! and relibc to convert `O_*` flags. A regression here silently breaks
+//! to convert `O_*` flags. A regression here silently breaks
 //! every file open performed by POSIX binaries.
 
 use strat9_abi::flag::{posix_oflags_to_strat9, CallFlags, MapFlags, OpenFlags, UnlinkFlags};

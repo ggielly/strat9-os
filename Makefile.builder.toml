@@ -98,10 +98,7 @@ libmusl="lib/libc.a"
 if [ -f "$libmusl" ]; then
     # Copy to target directory so that other builds can find it easily
     mkdir -p ../../target/${STRAT9_TARGET}/release/
-    cp "$libmusl" ../../target/${STRAT9_TARGET}/release/librelibc.a # keep name to avoid changing all linkers
-    cp "$libmusl" ../../target/${STRAT9_TARGET}/release/libc.a 
-    # TODO : need to change names in all applications
-    # TODO : to remove the relibc naming
+    cp "$libmusl" ../../target/${STRAT9_TARGET}/release/libc.a
     
     size=$(stat -c%s "$libmusl" 2>/dev/null || stat -f%z "$libmusl")
     size_kb=$((size / 1024))

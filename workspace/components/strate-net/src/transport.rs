@@ -140,9 +140,6 @@ impl NetworkStrate {
         if requested == 0 {
             return reply_read(sender, &[]);
         }
-        if let Some(reply) = self.drain_spilled_read(sender, file_id, requested) {
-            return reply;
-        }
         let socket_handle = match self.udp_bound.get(&file_id) {
             Some(state) => state.socket,
             None => return IpcMessage::error_reply(sender, -9),
@@ -150,12 +147,15 @@ impl NetworkStrate {
 
         let (peer, out) = {
             let socket = self.sockets.get_mut::<udp::Socket>(socket_handle);
-            let Ok((data, meta)) = socket.recv() else {
+            // Peek first so the header is built from the real datagram length
+            // before the datagram is consumed.
+            let Ok((data, meta)) = socket.peek() else {
                 return IpcMessage::error_reply(sender, -11);
             };
 
+            let endpoint = meta.endpoint;
             let mut out = alloc::vec![0u8; 19 + data.len()];
-            match meta.endpoint.addr {
+            match endpoint.addr {
                 IpAddress::Ipv4(src_ip) => {
                     out[0] = 4;
                     out[1..5].copy_from_slice(&src_ip.octets());
@@ -165,16 +165,20 @@ impl NetworkStrate {
                     out[1..17].copy_from_slice(&src_ip.octets());
                 }
             }
-            out[17..19].copy_from_slice(&meta.endpoint.port.to_be_bytes());
+            out[17..19].copy_from_slice(&endpoint.port.to_be_bytes());
             out[19..].copy_from_slice(data);
-            (meta.endpoint, out)
+            let _ = socket.recv();
+            (endpoint, out)
         };
 
         if let Some(state) = self.udp_bound.get_mut(&file_id) {
             state.last_peer = Some(peer);
         }
 
-        self.reply_read_spilling(sender, file_id, requested, out)
+        // One datagram per read. Splitting it across replies would deliver a
+        // headerless continuation as if it were a new datagram, so truncate.
+        let n = requested.min(out.len());
+        reply_read(sender, &out[..n])
     }
 
     pub(crate) fn handle_udp_bound_write(
@@ -206,34 +210,37 @@ impl NetworkStrate {
     pub(crate) fn handle_udp_conn_read(
         &mut self,
         sender: u64,
-        file_id: u64,
+        _file_id: u64,
         conn: UdpConnState,
         requested: usize,
     ) -> IpcMessage {
         if requested == 0 {
             return reply_read(sender, &[]);
         }
-        if let Some(reply) = self.drain_spilled_read(sender, file_id, requested) {
-            return reply;
-        }
 
         let packet = {
             let socket = self.sockets.get_mut::<udp::Socket>(conn.socket);
             let mut packet = None;
-            while socket.can_recv() {
-                let Ok((data, meta)) = socket.recv() else {
+            loop {
+                let Ok((data, meta)) = socket.peek() else {
                     break;
                 };
-                if meta.endpoint.addr == conn.remote.addr && meta.endpoint.port == conn.remote.port
-                {
-                    packet = Some(data.to_vec());
+                let endpoint = meta.endpoint;
+                let matches =
+                    endpoint.addr == conn.remote.addr && endpoint.port == conn.remote.port;
+                // Own the payload before consuming the datagram.
+                let payload = if matches { Some(data.to_vec()) } else { None };
+                let _ = socket.recv();
+                if matches {
+                    packet = payload;
                     break;
                 }
             }
             packet
         };
         if let Some(packet) = packet {
-            return self.reply_read_spilling(sender, file_id, requested, packet);
+            let n = requested.min(packet.len());
+            return reply_read(sender, &packet[..n]);
         }
         IpcMessage::error_reply(sender, -11)
     }

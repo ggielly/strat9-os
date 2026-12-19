@@ -5,6 +5,8 @@ use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
 
+use crate::sync::BlockingMutex;
+
 use super::virtio_block::{BlockDevice, BlockError, SECTOR_SIZE};
 
 const ATA_PRIMARY_IO: u16 = 0x1F0;
@@ -33,6 +35,13 @@ const ATA_CMD_IDENTIFY: u8 = 0xEC;
 const ATA_DEVICE_MASTER: u8 = 0xA0;
 const ATA_DEVICE_SLAVE: u8 = 0xB0;
 const ATA_DEVICE_LBA: u8 = 0x40;
+
+/// Serialises register sequences per ATA channel : master and slave share
+/// the same I/O ports, so two concurrent PIO transfers would interleave.
+static ATA_CHANNEL_LOCK: [BlockingMutex; 2] = {
+    const INIT: BlockingMutex = BlockingMutex::new();
+    [INIT; 2]
+};
 
 #[derive(Clone, Copy)]
 pub struct AtaChannel {
@@ -144,7 +153,11 @@ impl AtaChannel {
 
         let serial = Self::decode_identify_string(&buffer, 10, 20);
         let model = Self::decode_identify_string(&buffer, 27, 54);
-        let capacity = (buffer[60] as u64) | ((buffer[61] as u64) << 16);
+        // The I/O path only programs a 28-bit LBA : never advertise more
+        // sectors than that, or writes past 128 GiB would wrap and corrupt
+        // the start of the disk.
+        const MAX_LBA28_SECTORS: u64 = 0x0FFF_FFFF;
+        let capacity = ((buffer[60] as u64) | ((buffer[61] as u64) << 16)).min(MAX_LBA28_SECTORS);
 
         Some(AtaDriveInfo {
             model,
@@ -178,6 +191,7 @@ impl AtaChannel {
         if buffer.len() < SECTOR_SIZE {
             return Err("Buffer too small");
         }
+        let _guard = ATA_CHANNEL_LOCK[(self.bus as usize) & 1].lock();
 
         self.wait_ready()?;
         self.select_device(device, lba);
@@ -190,10 +204,13 @@ impl AtaChannel {
         self.write8(ATA_REG_COMMAND, 0x24);
         self.wait_drq()?;
 
-        let buf_ptr = buffer.as_mut_ptr() as *mut u16;
+        let buf_ptr = buffer.as_mut_ptr();
         for i in 0..256 {
+            let word = self.read16();
             unsafe {
-                core::ptr::write_volatile(buf_ptr.add(i), self.read16());
+                // write_unaligned : the caller's byte buffer has no u16
+                // alignment guarantee.
+                core::ptr::write_unaligned(buf_ptr.add(i * 2) as *mut u16, word);
             }
         }
 
@@ -206,6 +223,7 @@ impl AtaChannel {
         if buffer.len() < SECTOR_SIZE {
             return Err("Buffer too small");
         }
+        let _guard = ATA_CHANNEL_LOCK[(self.bus as usize) & 1].lock();
 
         self.wait_ready()?;
         self.select_device(device, lba);
@@ -218,10 +236,13 @@ impl AtaChannel {
         self.write8(ATA_REG_COMMAND, 0x34);
         self.wait_drq()?;
 
-        let buf_ptr = buffer.as_ptr() as *const u16;
+        let buf_ptr = buffer.as_ptr();
         for i in 0..256 {
             unsafe {
-                self.write16(core::ptr::read_volatile(buf_ptr.add(i)));
+                // read_unaligned : the caller's byte buffer has no u16
+                // alignment guarantee.
+                let word = core::ptr::read_unaligned(buf_ptr.add(i * 2) as *const u16);
+                self.write16(word);
             }
         }
 
@@ -278,6 +299,9 @@ impl AtaDrive {
 impl BlockDevice for AtaDrive {
     /// Reads sector.
     fn read_sector(&self, sector: u64, buf: &mut [u8]) -> Result<(), BlockError> {
+        if sector >= self.info.capacity {
+            return Err(BlockError::InvalidSector);
+        }
         self.channel
             .read_sector_pio(self.device, sector, buf)
             .map_err(|_| BlockError::IoError)
@@ -285,6 +309,9 @@ impl BlockDevice for AtaDrive {
 
     /// Writes sector.
     fn write_sector(&self, sector: u64, buf: &[u8]) -> Result<(), BlockError> {
+        if sector >= self.info.capacity {
+            return Err(BlockError::InvalidSector);
+        }
         self.channel
             .write_sector_pio(self.device, sector, buf)
             .map_err(|_| BlockError::IoError)

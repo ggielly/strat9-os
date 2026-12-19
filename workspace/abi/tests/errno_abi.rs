@@ -28,7 +28,7 @@ fn from_syscall_result(r: usize) -> Option<usize> {
 #[test]
 fn errno_values_match_linux() {
     // Strat9 deliberately reuses Linux x86_64 errno numbering so that
-    // musl/relibc shims can map 1:1. Pin the critical values.
+    // musl shims can map 1:1. Pin the critical values.
     assert_eq!(errno::EPERM, 1);
     assert_eq!(errno::ENOENT, 2);
     assert_eq!(errno::ESRCH, 3);

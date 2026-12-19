@@ -27,7 +27,7 @@ use crate::{
     hardware::pci_client::{self as pci, ProbeCriteria},
     memory,
     memory::{phys_to_virt, UserSliceRead, UserSliceWrite},
-    sync::{SpinLock, WaitQueue},
+    sync::{BlockingMutex, SpinLock, WaitQueue},
 };
 use alloc::{boxed::Box, vec::Vec};
 use core::{
@@ -256,6 +256,26 @@ static PORT_ASYNC_ACTIVE: [AtomicBool; 32] = {
     [INIT; 32]
 };
 
+/// Per-port I/O serialisation.
+///
+/// The HBA command slot 0 (command header + command table + PRDT) is a
+/// single shared resource: two concurrent submissions (two tasks, or a task
+/// and the async path) overwrite each other's command, which can corrupt an
+/// unrelated process's data.  A *blocking* mutex is used because the owner
+/// sleeps waiting for its completion IRQ : a spinlock waiter on the same CPU
+/// would prevent the owner from ever running again.
+static PORT_IO_LOCK: [BlockingMutex; 32] = {
+    const INIT: BlockingMutex = BlockingMutex::new();
+    [INIT; 32]
+};
+
+/// True when the async path owns `PORT_IO_LOCK[n]` and the IRQ handler must
+/// release it on completion (a guard cannot be stored across contexts).
+static PORT_ASYNC_LOCK_OWNED: [AtomicBool; 32] = {
+    const INIT: AtomicBool = AtomicBool::new(false);
+    [INIT; 32]
+};
+
 struct PendingAsyncReadCompletion {
     ring_id: u64,
     user_data: u64,
@@ -371,6 +391,10 @@ fn submit_cmd(
     write: bool,
     ata_cmd: u8,
 ) -> Result<(), AhciError> {
+    // Serialise the whole request : command slot 0, its command table and the
+    // per-port completion flags are single-instance.
+    let _port_guard = PORT_IO_LOCK[port.port_num as usize].lock();
+
     let nbytes = (count as usize) * SECTOR_SIZE;
     if buf.len() < nbytes {
         return Err(AhciError::BufferTooSmall);
@@ -650,6 +674,13 @@ pub(crate) fn submit_async_storage_op(
     if count == 0 {
         return Err(AhciError::BufferTooSmall);
     }
+    // The whole transfer must fit on the device, not just its first sector.
+    if lba
+        .checked_add(count as u64)
+        .map_or(true, |end| end > port.sector_count)
+    {
+        return Err(AhciError::InvalidSector);
+    }
     let nbytes = (count as usize) * SECTOR_SIZE;
 
     if write {
@@ -661,6 +692,16 @@ pub(crate) fn submit_async_storage_op(
     let dma_buf = DmaBuffer::alloc(nbytes).map_err(|_| AhciError::Alloc)?;
 
     let idx = port.port_num as usize;
+
+    // Take the port lock for the whole async operation : it is released by the
+    // IRQ handler once the command completes.  If the port is busy, report it
+    // so the caller can queue or retry instead of corrupting the in-flight
+    // command.
+    if !PORT_IO_LOCK[idx].try_acquire() {
+        return Err(AhciError::Busy);
+    }
+    PORT_ASYNC_LOCK_OWNED[idx].store(true, Ordering::Release);
+
     let ata_cmd = if write {
         ATA_WRITE_DMA_EXT
     } else {
@@ -686,6 +727,10 @@ pub(crate) fn submit_async_storage_op(
             PORT_ASYNC_LEN[idx].store(0, Ordering::Release);
             PORT_ASYNC_IS_WRITE[idx].store(false, Ordering::Release);
             PORT_ASYNC_DMA_PTR[idx].store(0, Ordering::Release);
+            // The command never reached the device : release the port lock.
+            if PORT_ASYNC_LOCK_OWNED[idx].swap(false, Ordering::AcqRel) {
+                PORT_IO_LOCK[idx].release();
+            }
             Err(e)
         }
     }
@@ -707,7 +752,7 @@ pub(crate) fn flush_deferred_async_read_completions(ring_id: u64) -> u32 {
         return discard_deferred_async_read_completions(ring_id);
     }
 
-    let pending = {
+    let pending = crate::sync::with_irqs_disabled(|_| {
         let mut guard = PENDING_ASYNC_READ_COMPLETIONS.lock();
         // Extract only entries for this ring_id; leave others in place
         // (avoids the allocate + deallocate overhead of take + put-back).
@@ -723,7 +768,7 @@ pub(crate) fn flush_deferred_async_read_completions(ring_id: u64) -> u32 {
             }
         }
         pending
-    };
+    });
 
     let mut flushed = 0;
 
@@ -792,10 +837,12 @@ pub(crate) fn flush_deferred_async_read_completions(ring_id: u64) -> u32 {
 }
 
 pub(crate) fn discard_deferred_async_read_completions(ring_id: u64) -> u32 {
-    let mut guard = PENDING_ASYNC_READ_COMPLETIONS.lock();
-    let before = guard.len();
-    guard.retain(|completion| completion.ring_id != ring_id);
-    (before - guard.len()) as u32
+    crate::sync::with_irqs_disabled(|_| {
+        let mut guard = PENDING_ASYNC_READ_COMPLETIONS.lock();
+        let before = guard.len();
+        guard.retain(|completion| completion.ring_id != ring_id);
+        (before - guard.len()) as u32
+    })
 }
 
 // ========== IRQ handler ==============================
@@ -905,6 +952,12 @@ pub fn handle_interrupt() {
                         ring.wq.wake_all();
                     }
                 }
+            }
+
+            // The async submission owned the port lock; completion (success or
+            // error) hands it back to the next waiter.
+            if PORT_ASYNC_LOCK_OWNED[idx].swap(false, Ordering::AcqRel) {
+                PORT_IO_LOCK[idx].release();
             }
         } else {
             PORT_WQ[idx].wake_one();
@@ -1125,7 +1178,6 @@ mod tests {
         let controller = AhciController {
             abar_virt: 0,
             ports: vec![fake_port(2), fake_port(5), fake_port(7)],
-            dma_pool: None,
         };
 
         assert_eq!(controller.port_by_num(5).map(|port| port.port_num), Some(5));

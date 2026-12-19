@@ -45,6 +45,18 @@ use crate::{
     vexpress_config::VexpressConfig,
 };
 
+/// Platform MMIO base for a driver, when known.
+///
+/// The bus crate has no DeviceTree / ACPI parser yet, so no hardware base is
+/// known at this point.  Drivers that require one are skipped (see
+/// `try_init`) instead of being initialised at address 0, which used to panic
+/// inside `MmioRegion` and kill the whole `/bus` server at boot.
+///
+/// When a DT/ACPI source is added, return the matching `reg` base here.
+fn platform_base_for(_name: &str) -> Option<usize> {
+    None
+}
+
 /// Try to probe and init a driver; log and return `(name, driver)` on success.
 fn try_init<D: BusDriver + 'static>(
     name: &str,
@@ -55,7 +67,22 @@ fn try_init<D: BusDriver + 'static>(
         let _ = call::debug_log(msg.as_bytes());
         return None;
     }
-    match driver.init(0) {
+    let base = if driver.needs_platform_base() {
+        match platform_base_for(name) {
+            Some(base) => base,
+            None => {
+                let msg = alloc::format!(
+                    "[bus] {}: skipped (no platform MMIO base known)\n",
+                    name
+                );
+                let _ = call::debug_log(msg.as_bytes());
+                return None;
+            }
+        }
+    } else {
+        0
+    };
+    match driver.init(base) {
         Ok(()) => {
             let msg = alloc::format!("[bus] {}: init OK\n", name);
             let _ = call::debug_log(msg.as_bytes());

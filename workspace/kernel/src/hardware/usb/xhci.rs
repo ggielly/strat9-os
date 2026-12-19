@@ -970,7 +970,7 @@ impl XhciController {
                         let vid = u16::from_le_bytes([dev_desc[2], dev_desc[3]]);
                         let pid = u16::from_le_bytes([dev_desc[4], dev_desc[5]]);
                         let dev_class = dev_desc[4];
-                        let max_packet0 = u16::from_le_bytes([dev_desc[7], dev_desc[8]]);
+                        let max_packet0 = dev_desc[7] as u16;
                         log::info!(
                             "[xHCI] Device: VID={:04x} PID={:04x} class={:02x} max_pkt0={}",
                             vid,
@@ -1007,7 +1007,10 @@ impl XhciController {
                             }
                         }
 
-                        crate::hardware::usb::hid::enumerate_device(port, slot_id, &dev_desc);
+                        // The controller is not registered yet at this point
+                        // (init runs inside `new()`): defer HID setup until
+                        // `hid::init()`, after the controller is published.
+                        crate::hardware::usb::hid::queue_device(port, slot_id, &dev_desc);
                     } else {
                         log::warn!("[xHCI] Port {} get device descriptor failed", port);
                     }
@@ -1381,7 +1384,12 @@ pub fn handle_interrupt() {
         crate::e9_mark!(b'i');
     }
     if let Some(controller_arc) = get_controller(0) {
-        let mut controller = controller_arc.lock();
+        // Never block in IRQ context : a control transfer may hold the
+        // controller lock while polling the event ring.  If it does, it
+        // will consume these events itself.
+        let Some(mut controller) = controller_arc.try_lock() else {
+            return;
+        };
         unsafe {
             let ir = &mut (*controller.rt_regs).ir[0];
             if (ir.iman & 1) != 0 {

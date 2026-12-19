@@ -217,7 +217,7 @@ pub fn parse(line: &str) -> Option<Command> {
     if pipeline.stages.len() != 1 { return None; }
     let stage = pipeline.stages.into_iter().next()?;
     if stage.stdin_redirect.is_some() || stage.stdout_redirect.is_some() { return None; }
-    Some(stage.command.resolve(String::from))
+    Some(stage.command.resolve(|text: &str| String::from(text)))
 }
 
 #[cfg(test)]

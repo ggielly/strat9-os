@@ -241,9 +241,11 @@ fn ram_and_mmio_are_nx_with_consistent_cache_selectors() {
             assert_eq!(walk(&words, virtual_addr).unwrap().1, 3 | NX | UC);
         }
     }
-    // Adjacent WB RAM keeps its original policy; no entire 2 MiB region is retyped.
+    // Adjacent WB RAM keeps its original policy; no entire 2 MiB region is
+    // retyped. The neighbour may be covered by a 2 MiB leaf, whose HUGE bit
+    // is an encoding marker, not a memory policy: compare policy bits only.
     assert_eq!(
-        walk(&words, HHDM_OFFSET + fb.base - PAGE_SIZE).unwrap().1,
+        walk(&words, HHDM_OFFSET + fb.base - PAGE_SIZE).unwrap().1 & (3 | NX | UC),
         3 | NX
     );
 }

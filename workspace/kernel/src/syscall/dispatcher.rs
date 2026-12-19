@@ -47,6 +47,31 @@ static SYSCALL_TRACE_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::
 /// # Safety
 /// Called from naked assembly. `frame` must be a valid pointer to a
 /// `SyscallFrame` on the current kernel stack.
+/// Whether a syscall number belongs to the silo/module management API.
+fn is_silo_syscall(nr: usize) -> bool {
+    matches!(
+        nr,
+        SYS_SILO_CREATE
+            | SYS_SILO_CONFIG
+            | SYS_SILO_ATTACH_MODULE
+            | SYS_SILO_START
+            | SYS_SILO_START_NAMED
+            | SYS_SILO_STOP
+            | SYS_SILO_KILL
+            | SYS_SILO_EVENT_NEXT
+            | SYS_SILO_SUSPEND
+            | SYS_SILO_RESUME
+            | SYS_SILO_PLEDGE
+            | SYS_SILO_UNVEIL
+            | SYS_SILO_ENTER_SANDBOX
+            | SYS_SILO_RENAME
+            | SYS_MODULE_LOAD
+            | SYS_MODULE_UNLOAD
+            | SYS_MODULE_GET_SYMBOL
+            | SYS_MODULE_QUERY
+    )
+}
+
 #[no_mangle]
 pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
     let syscall_num = frame.rax as usize;
@@ -326,6 +351,23 @@ pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
         }
     };
     //=============================================================================================================================
+
+    // Security audit: record silo/module syscall attempts with their outcome.
+    // Kept here, outside every handler and spinlock, so logging can allocate
+    // and take the audit lock safely.
+    if is_silo_syscall(syscall_num) {
+        crate::audit::log(
+            crate::audit::AuditCategory::Syscall,
+            0,
+            0,
+            alloc::format!(
+                "silo syscall {} arg1={:#x} -> {:?}",
+                syscall_num,
+                arg1,
+                result
+            ),
+        );
+    }
 
     match result {
         Ok(val) => {

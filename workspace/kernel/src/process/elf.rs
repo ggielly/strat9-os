@@ -22,7 +22,7 @@
 //!     with "No virtual range for ET_DYN image".
 //!
 //! Security:
-//!   - User stack has a guard page (user_stack_base() - 4096) that is intentionally
+//!   - User stack has a guard page (stack_base() - 4096) that is intentionally
 //!     left unmapped.  Stack underflows hit it and page-fault.
 //!
 use crate::{
@@ -33,7 +33,7 @@ use alloc::{sync::Arc, vec::Vec};
 
 use crate::{
     capability::Capability,
-    memory::address_space::{AddressSpace, VmaFlags, VmaPageSize, VmaType},
+    memory::address_space::{AddressSpace, VmaBacking, VmaFlags, VmaPageSize, VmaType},
     process::{
         task::{CpuContext, KernelStack, ResumeKind, SyncUnsafeCell, Task},
         TaskId, TaskPriority, TaskState,
@@ -98,6 +98,17 @@ const R_X86_64_IRELATIVE: u32 = 37;
 /// rejects non-canonical addresses.
 pub const USER_ADDR_MAX: u64 = crate::memory::userslice::USER_SPACE_END;
 
+/// True if `addr` is a canonical x86_64 virtual address.
+///
+/// `USER_ADDR_MAX` spans the whole 64-bit range (user components live in the
+/// higher half here), so it cannot reject non-canonical addresses by itself.
+/// A canonical address has bits 63:47 all equal to bit 47.
+#[inline]
+fn is_canonical(addr: u64) -> bool {
+    let hi = addr >> 47;
+    hi == 0 || hi == 0x1_FFFF
+}
+
 /// Number of 4 KiB pages for the user stack (16 pages = 64 KiB).
 ///
 /// This is the *default*: the loader accepts a per-process stack size via
@@ -121,11 +132,6 @@ fn user_stack_base() -> u64 {
 /// Get the randomized user stack top address.
 fn user_stack_top() -> u64 {
     crate::kaslr::stack_top()
-}
-
-/// Get the guard page address below the user stack.
-fn user_stack_guard() -> u64 {
-    crate::kaslr::stack_guard()
 }
 
 /// Get the randomized PIE base address for ELF loading.
@@ -244,7 +250,7 @@ fn parse_header(data: &[u8]) -> Result<Elf64Header, &'static str> {
     let e_entry = hdr.entry_point();
     // Entry point must be canonical user space (for ET_DYN this is relative and
     // validated again after relocation). ET_EXEC with e_entry=0 is handled later.
-    if e_entry >= USER_ADDR_MAX {
+    if e_entry >= USER_ADDR_MAX || !is_canonical(e_entry) {
         return Err("Entry point outside user address range");
     }
 
@@ -433,6 +439,10 @@ fn read_elf_from_vfs(path: &str) -> Result<Vec<u8>, &'static str> {
         let _ = crate::vfs::close(fd);
         return Err("PT_INTERP file is not an ELF");
     }
+    if out.try_reserve(n).is_err() {
+        let _ = crate::vfs::close(fd);
+        return Err("PT_INTERP out of memory");
+    }
     out.extend_from_slice(&buf[..n]);
 
     // Continue reading the rest of the file.
@@ -448,6 +458,10 @@ fn read_elf_from_vfs(path: &str) -> Result<Vec<u8>, &'static str> {
         if out.len().saturating_add(n) > MAX_ELF_SIZE {
             let _ = crate::vfs::close(fd);
             return Err("PT_INTERP file too large");
+        }
+        if out.try_reserve(n).is_err() {
+            let _ = crate::vfs::close(fd);
+            return Err("PT_INTERP out of memory");
         }
         out.extend_from_slice(&buf[..n]);
     }
@@ -486,6 +500,14 @@ fn compute_load_bounds(phdrs: &[Elf64Phdr]) -> Result<(u64, u64), &'static str> 
         }
         saw_load = true;
 
+        // W^X: a writable+executable segment is never legitimate in a
+        // userspace image: it would let the loaded binary rewrite its own
+        // code at runtime. The bootloader already rejects this for the
+        // kernel image; enforce the same invariant for user ELFs.
+        if (phdr.p_flags & PF_W) != 0 && (phdr.p_flags & PF_X) != 0 {
+            return Err("PT_LOAD segment is both writable and executable");
+        }
+
         if phdr.p_memsz < phdr.p_filesz {
             return Err("PT_LOAD memsz < filesz");
         }
@@ -502,9 +524,17 @@ fn compute_load_bounds(phdrs: &[Elf64Phdr]) -> Result<(u64, u64), &'static str> 
         if seg_end > USER_ADDR_MAX {
             return Err("PT_LOAD exceeds user address space");
         }
+        // The CPU cannot access non-canonical addresses, and they would
+        // alias arbitrary PML4 slots in the VMA bookkeeping.
+        if !is_canonical(phdr.p_vaddr) || !is_canonical(seg_end - 1) {
+            return Err("PT_LOAD segment is not in canonical address space");
+        }
 
         let seg_start_page = phdr.p_vaddr & !0xFFF;
-        let seg_end_page = (seg_end + 0xFFF) & !0xFFF;
+        let seg_end_page = seg_end
+            .checked_add(0xFFF)
+            .ok_or("PT_LOAD end page overflow")?
+            & !0xFFF;
 
         // Strictly non-decreasing p_vaddr: reject disorder that would defeat
         // the linear PT_LOAD scan performed by the loader and the dynamic
@@ -548,7 +578,14 @@ fn compute_load_bias_and_entry(
         // image (address space full), fail the load loudly instead of
         // silently colliding with existing mappings (issue #68).
         let load_base = user_as
-            .find_free_vma_range(pie_base(), n_pages, VmaPageSize::Small)
+            // Per-image ASLR: the boot-time PIE offset is constant, so add a
+            // fresh 2 MiB-aligned jitter for this process (same idea as the
+            // per-process stack jitter, issue #62).
+            .find_free_vma_range(
+                crate::kaslr::pie_base_with_jitter(crate::kaslr::draw_pie_jitter()),
+                n_pages,
+                VmaPageSize::Small,
+            )
             .ok_or("No virtual range for ET_DYN image")?;
         load_base
             .checked_sub(min_vaddr)
@@ -558,7 +595,7 @@ fn compute_load_bias_and_entry(
     let relocated_end = max_vaddr
         .checked_add(load_bias)
         .ok_or("Relocated PT_LOAD range overflow")?;
-    if relocated_end > USER_ADDR_MAX {
+    if relocated_end > USER_ADDR_MAX || !is_canonical(relocated_end - 1) {
         return Err("Relocated PT_LOAD range exceeds user space");
     }
 
@@ -571,7 +608,7 @@ fn compute_load_bias_and_entry(
     let relocated_entry = entry_raw
         .checked_add(load_bias)
         .ok_or("Relocated entry overflow")?;
-    if relocated_entry == 0 || relocated_entry >= USER_ADDR_MAX {
+    if relocated_entry == 0 || relocated_entry >= USER_ADDR_MAX || !is_canonical(relocated_entry) {
         return Err("Relocated entry outside user space");
     }
 
@@ -626,6 +663,11 @@ fn apply_segment_permissions(
         let vaddr = page_start
             .checked_add((i as u64) * 4096)
             .ok_or("Permission update address overflow")?;
+        // Lazily mapped pages have no PTE yet: only the VMA flags
+        // matter, and handle_fault uses them when the page is faulted in.
+        if user_as.translate(VirtAddr::new(vaddr)).is_none() {
+            continue;
+        }
         let page = Page::<Size4KiB>::from_start_address(VirtAddr::new(vaddr))
             .map_err(|_| "Invalid page while updating segment flags")?;
         // SAFETY: the page is already mapped by map_region for this segment.
@@ -651,6 +693,69 @@ fn apply_segment_permissions(
         );
     }
 
+    // Keep the tracked VMA metadata in sync with the PTEs: the demand
+    // paging path re-maps pages using `vma.flags`, so a PTE-only change
+    // would be silently reverted if a RELRO page ever faulted back in.
+    user_as.set_vma_flags(page_start, (page_count as u64) * 4096, flags)?;
+
+    Ok(())
+}
+
+/// Marks the PT_GNU_RELRO range read-only after relocations.
+///
+/// Shared by [`load_elf_task_inner`] and [`load_elf_image`] so both loaders
+/// stay in sync. All arithmetic is checked: `p_vaddr`/`p_memsz` come from
+/// the file, and a wrapping add could otherwise turn RELRO into an
+/// arbitrary page-protection request. The range must also lie inside the
+/// loaded image.
+fn apply_relro(
+    user_as: &AddressSpace,
+    phdrs: &[Elf64Phdr],
+    load_bias: u64,
+) -> Result<(), &'static str> {
+    let Some(relro) = phdrs.iter().find(|ph| ph.p_type == PT_GNU_RELRO) else {
+        return Ok(());
+    };
+    if relro.p_memsz == 0 {
+        return Ok(());
+    }
+    let start = relro
+        .p_vaddr
+        .checked_add(load_bias)
+        .ok_or("PT_GNU_RELRO address overflow")?;
+    let end = start
+        .checked_add(relro.p_memsz)
+        .ok_or("PT_GNU_RELRO range overflow")?;
+    let (min_vaddr, max_vaddr) = compute_load_bounds(phdrs)?;
+    let image_start = min_vaddr
+        .checked_add(load_bias)
+        .ok_or("PT_GNU_RELRO image overflow")?;
+    let image_end = max_vaddr
+        .checked_add(load_bias)
+        .ok_or("PT_GNU_RELRO image overflow")?;
+    if start < image_start || end > image_end {
+        return Err("PT_GNU_RELRO outside the loaded image");
+    }
+    // A partial trailing page may contain writable data outside RELRO:
+    // protect only through the last complete page, never round up.
+    let relro_start = start & !0xFFF;
+    let relro_end = end & !0xFFF;
+    if relro_end <= relro_start {
+        return Ok(());
+    }
+    let ro_flags = VmaFlags {
+        readable: true,
+        writable: false,
+        executable: false,
+        user_accessible: true,
+    };
+    let relro_pages = ((relro_end - relro_start) / 4096) as usize;
+    apply_segment_permissions(user_as, relro_start, relro_pages, ro_flags)?;
+    log::debug!(
+        "[elf] PT_GNU_RELRO: {:#x}..{:#x} made read-only",
+        relro_start,
+        relro_end
+    );
     Ok(())
 }
 
@@ -661,6 +766,21 @@ fn apply_segment_permissions(
 /// optimisation already applied to [`load_segment`] and dramatically
 /// speeds up binaries with thousands of RELA / RELR relocations.
 fn read_user_mapped_bytes(
+    user_as: &AddressSpace,
+    vaddr: u64,
+    out: &mut [u8],
+) -> Result<(), &'static str> {
+    // SMAP: AC is a CPU-wide RFLAGS bit. There is no unwinding in the
+    // kernel, so the stac/clac pair must bracket *every* exit path,
+    // including the error paths. A leaked AC would silently disable SMAP
+    // for the rest of kernel execution on this CPU.
+    crate::arch::stac();
+    let result = read_user_mapped_bytes_inner(user_as, vaddr, out);
+    crate::arch::clac();
+    result
+}
+
+fn read_user_mapped_bytes_inner(
     user_as: &AddressSpace,
     mut vaddr: u64,
     out: &mut [u8],
@@ -674,26 +794,29 @@ fn read_user_mapped_bytes(
     let mut copied = 0usize;
     let mut cached_page_vaddr: u64 = u64::MAX;
     let mut cached_hhdm: usize = 0;
-    // SMAP: temporarily disable supervisor-mode access prevention while
-    // reading from user-space pages through the HHDM.
-    crate::arch::stac();
     while copied < out.len() {
         let page_vaddr = vaddr & !0xFFF;
         let page_off = (vaddr & 0xFFF) as usize;
         let chunk = core::cmp::min(out.len() - copied, 4096 - page_off);
 
         if page_vaddr != cached_page_vaddr {
-            let phys = user_as
-                .translate(VirtAddr::new(vaddr))
-                .ok_or("Failed to translate mapped user bytes")?;
+            let phys = match user_as.translate(VirtAddr::new(vaddr)) {
+                Some(phys) => phys,
+                None => {
+                    // Lazily mapped page: fault it in from its VMA backing
+                    // (file image or zero-fill) and retry once.
+                    user_as.handle_fault(vaddr)?;
+                    user_as
+                        .translate(VirtAddr::new(vaddr))
+                        .ok_or("Failed to translate mapped user bytes")?
+                }
+            };
             let paddr = phys.as_u64();
             if paddr == 0 {
-                crate::arch::clac();
                 return Err("Translated physical address is null");
             }
             let hhdm_ptr = crate::memory::phys_to_virt(paddr) as *const u8;
             if hhdm_ptr.is_null() {
-                crate::arch::clac();
                 return Err("HHDM-mapped source is null");
             }
             cached_page_vaddr = page_vaddr;
@@ -712,7 +835,6 @@ fn read_user_mapped_bytes(
             .checked_add(chunk as u64)
             .ok_or("Virtual address overflow while reading mapped bytes")?;
     }
-    crate::arch::clac();
     Ok(())
 }
 
@@ -722,6 +844,18 @@ fn read_user_mapped_bytes(
 /// thousands of RELA / RELR writes that touch the same page into a single
 /// page-table walk.
 fn write_user_mapped_bytes(
+    user_as: &AddressSpace,
+    vaddr: u64,
+    src: &[u8],
+) -> Result<(), &'static str> {
+    // SMAP: see read_user_mapped_bytes. AC must never leak on error.
+    crate::arch::stac();
+    let result = write_user_mapped_bytes_inner(user_as, vaddr, src);
+    crate::arch::clac();
+    result
+}
+
+fn write_user_mapped_bytes_inner(
     user_as: &AddressSpace,
     mut vaddr: u64,
     src: &[u8],
@@ -735,26 +869,28 @@ fn write_user_mapped_bytes(
     let mut written = 0usize;
     let mut cached_page_vaddr: u64 = u64::MAX;
     let mut cached_hhdm: usize = 0;
-    // SMAP: temporarily disable supervisor-mode access prevention while
-    // writing to user-space pages through the HHDM.
-    crate::arch::stac();
     while written < src.len() {
         let page_vaddr = vaddr & !0xFFF;
         let page_off = (vaddr & 0xFFF) as usize;
         let chunk = core::cmp::min(src.len() - written, 4096 - page_off);
 
         if page_vaddr != cached_page_vaddr {
-            let phys = user_as
-                .translate(VirtAddr::new(vaddr))
-                .ok_or("Failed to translate relocation target")?;
+            let phys = match user_as.translate(VirtAddr::new(vaddr)) {
+                Some(phys) => phys,
+                None => {
+                    // Lazily mapped page: fault it in and retry once.
+                    user_as.handle_fault(vaddr)?;
+                    user_as
+                        .translate(VirtAddr::new(vaddr))
+                        .ok_or("Failed to translate relocation target")?
+                }
+            };
             let paddr = phys.as_u64();
             if paddr == 0 {
-                crate::arch::clac();
                 return Err("Translated physical address is null");
             }
             let hhdm_ptr = crate::memory::phys_to_virt(paddr) as *mut u8;
             if hhdm_ptr.is_null() {
-                crate::arch::clac();
                 return Err("HHDM-mapped destination is null");
             }
             cached_page_vaddr = page_vaddr;
@@ -773,7 +909,6 @@ fn write_user_mapped_bytes(
             .checked_add(chunk as u64)
             .ok_or("Virtual address overflow while writing mapped bytes")?;
     }
-    crate::arch::clac();
     Ok(())
 }
 
@@ -810,15 +945,23 @@ fn write_user_u64(user_as: &AddressSpace, vaddr: u64, value: u64) -> Result<(), 
 ///
 /// Future hardening:
 ///   - compile the resolver under a sandbox (no `syscall`, no `iret`);
-///   - require an opt-in build flag (`features = "ifunc_resolver"`) so the
-///     unsafe code path is *absent* by default in production kernels.
+///   - run the resolver in Ring 3 in the target address space; the Ring-0
+///     path is gated behind `unsafe_ifunc_ring0` and absent by default.
+#[cfg(feature = "unsafe_ifunc_ring0")]
 fn call_ifunc_resolver(user_as: &AddressSpace, resolver_vaddr: u64) -> Result<u64, &'static str> {
     if resolver_vaddr >= USER_ADDR_MAX {
         return Err("IFUNC resolver address outside user space");
     }
-    let phys = user_as
-        .translate(VirtAddr::new(resolver_vaddr))
-        .ok_or("IFUNC resolver page not mapped")?;
+    let phys = match user_as.translate(VirtAddr::new(resolver_vaddr)) {
+        Some(phys) => phys,
+        None => {
+            // Lazily mapped page: fault it in and retry once.
+            user_as.handle_fault(resolver_vaddr)?;
+            user_as
+                .translate(VirtAddr::new(resolver_vaddr))
+                .ok_or("IFUNC resolver page not mapped")?
+        }
+    };
     let hhdm_ptr = crate::memory::phys_to_virt(phys.as_u64());
 
     // Runtime safety check: a resolver must live in an executable,
@@ -963,7 +1106,12 @@ fn apply_dynamic_relocations(
     let dyn_file_size = dynamic_ph.p_filesz as usize;
     let dyn_count = dyn_file_size / core::mem::size_of::<Elf64Dyn>();
     // Read the entire .dynamic section at once to avoid O(n) page-table walks.
-    let mut dyn_buf = alloc::vec![0u8; dyn_file_size];
+    // Fallible allocation: a corrupt p_filesz must not abort the kernel.
+    let mut dyn_buf = alloc::vec::Vec::new();
+    dyn_buf
+        .try_reserve_exact(dyn_file_size)
+        .map_err(|_| "ELF: out of memory for .dynamic")?;
+    dyn_buf.resize(dyn_file_size, 0u8);
     read_user_mapped_bytes(user_as, dyn_addr, &mut dyn_buf)?;
     let dyn_slice: &[Elf64Dyn] =
         unsafe { core::slice::from_raw_parts(dyn_buf.as_ptr() as *const Elf64Dyn, dyn_count) };
@@ -1102,16 +1250,25 @@ fn apply_dynamic_relocations(
 
     // Variant II TLS: tp = tls_base + aligned_memsz.  We need the aligned
     // memsz for TPOFF64/DTPOFF64 calculations.
-    let tls_aligned_memsz: i128 = phdrs
-        .iter()
-        .find(|ph| ph.p_type == PT_TLS)
-        .map(|tls| {
-            let memsz = tls.p_memsz;
-            let align = tls.p_align.max(1);
-            let aligned = (memsz + align - 1) & !(align - 1);
-            aligned as i128
-        })
-        .unwrap_or(0);
+    let tls_aligned_memsz: i128 = if let Some(tls) = phdrs.iter().find(|ph| ph.p_type == PT_TLS) {
+        // p_align is untrusted file data: bound it before rounding.
+        let align = tls
+            .p_align
+            .max(1)
+            .checked_next_power_of_two()
+            .ok_or("PT_TLS alignment overflow")?;
+        if align > 4096 {
+            return Err("PT_TLS alignment too large");
+        }
+        let aligned = tls
+            .p_memsz
+            .checked_add(align - 1)
+            .ok_or("PT_TLS size overflow")?
+            & !(align - 1);
+        aligned as i128
+    } else {
+        0
+    };
 
     let apply_rela_table = |table_base: u64,
                             table_size: usize,
@@ -1131,124 +1288,157 @@ fn apply_dynamic_relocations(
             }
         }
         let mut applied = 0usize;
-        for i in 0..count {
-            let rela_addr_i = table_base
+        // Read RELA entries in batches: one page-table walk per batch
+        // instead of one per entry (relocation processing is dominated by
+        // translate() calls on large static-PIE images).
+        const RELA_BATCH: usize = 32;
+        let mut raw_batch = [0u8; RELA_BATCH * core::mem::size_of::<Elf64Rela>()];
+        let mut i = 0usize;
+        while i < count {
+            let batch = core::cmp::min(RELA_BATCH, count - i);
+            let batch_addr = table_base
                 .checked_add((i * rela_ent) as u64)
                 .ok_or("Rela table overflow")?;
-            let mut raw = [0u8; core::mem::size_of::<Elf64Rela>()];
-            read_user_mapped_bytes(user_as, rela_addr_i, &mut raw)?;
-            // SAFETY: raw has exact size of Elf64Rela.
-            let rela = unsafe { core::ptr::read_unaligned(raw.as_ptr() as *const Elf64Rela) };
+            let batch_bytes = batch * rela_ent;
+            read_user_mapped_bytes(user_as, batch_addr, &mut raw_batch[..batch_bytes])?;
+            for j in 0..batch {
+                let i = i + j;
+                // SAFETY: the batch holds `batch` entries of rela_ent bytes
+                // each and rela_ent == size_of::<Elf64Rela>() was checked.
+                let rela = unsafe {
+                    core::ptr::read_unaligned(
+                        raw_batch.as_ptr().add(j * rela_ent) as *const Elf64Rela
+                    )
+                };
 
-            let r_type = (rela.r_info & 0xffff_ffff) as u32;
-            let r_sym = (rela.r_info >> 32) as u32;
-            let target = rela
-                .r_offset
-                .checked_add(load_bias)
-                .ok_or("Relocation target overflow")?;
-            if target >= USER_ADDR_MAX {
-                return Err("Relocation target outside user space");
-            }
+                let r_type = (rela.r_info & 0xffff_ffff) as u32;
+                let r_sym = (rela.r_info >> 32) as u32;
+                let target = rela
+                    .r_offset
+                    .checked_add(load_bias)
+                    .ok_or("Relocation target overflow")?;
+                if target >= USER_ADDR_MAX {
+                    return Err("Relocation target outside user space");
+                }
 
-            let value = match r_type {
-                R_X86_64_RELATIVE => {
-                    if r_sym != 0 {
-                        return Err("R_X86_64_RELATIVE with non-zero symbol");
+                let value = match r_type {
+                    R_X86_64_RELATIVE => {
+                        if r_sym != 0 {
+                            return Err("R_X86_64_RELATIVE with non-zero symbol");
+                        }
+                        (load_bias as i128)
+                            .checked_add(rela.r_addend as i128)
+                            .ok_or("Relocation value overflow")?
                     }
-                    (load_bias as i128)
-                        .checked_add(rela.r_addend as i128)
-                        .ok_or("Relocation value overflow")?
-                }
-                R_X86_64_GLOB_DAT | R_X86_64_JUMP_SLOT | R_X86_64_64 => {
-                    let sym_val = resolve_sym(r_sym, true, true)? as i128;
-                    sym_val
-                        .checked_add(rela.r_addend as i128)
-                        .ok_or("Relocation value overflow")?
-                }
-                R_X86_64_COPY => {
-                    let sym_val = resolve_sym(r_sym, true, true)?;
-                    if sym_val == 0 {
+                    R_X86_64_GLOB_DAT | R_X86_64_JUMP_SLOT | R_X86_64_64 => {
+                        let sym_val = resolve_sym(r_sym, true, true)? as i128;
+                        sym_val
+                            .checked_add(rela.r_addend as i128)
+                            .ok_or("Relocation value overflow")?
+                    }
+                    R_X86_64_COPY => {
+                        let sym_val = resolve_sym(r_sym, true, true)?;
+                        if sym_val == 0 {
+                            continue;
+                        }
+                        let sym_sz = resolve_size(r_sym)?;
+                        if sym_sz == 0 {
+                            log::warn!(
+                                "[elf] R_X86_64_COPY with zero st_size for symbol {}",
+                                r_sym
+                            );
+                        }
+                        if sym_sz > 0 && sym_val < USER_ADDR_MAX {
+                            let mut tmp = [0u8; 256];
+                            let mut off = 0u64;
+                            while off < sym_sz {
+                                let chunk = core::cmp::min(256, (sym_sz - off) as usize);
+                                let src = sym_val.checked_add(off).ok_or("COPY source overflow")?;
+                                let dst = target.checked_add(off).ok_or("COPY target overflow")?;
+                                read_user_mapped_bytes(user_as, src, &mut tmp[..chunk])?;
+                                write_user_mapped_bytes(user_as, dst, &tmp[..chunk])?;
+                                off += chunk as u64;
+                            }
+                        }
+                        applied += 1;
                         continue;
                     }
-                    let sym_sz = resolve_size(r_sym)?;
-                    if sym_sz == 0 {
-                        log::warn!("[elf] R_X86_64_COPY with zero st_size for symbol {}", r_sym);
+                    R_X86_64_TPOFF64 => {
+                        let sym_val = if r_sym != 0 {
+                            resolve_sym(r_sym, false, false)? as i128
+                        } else {
+                            0i128
+                        };
+                        // Variant II: tp = tls_base + aligned_memsz, so offset from tp is
+                        // (sym.st_value - aligned_memsz + r_addend).  Use i128 to avoid
+                        // underflow when sym_val < aligned_memsz.
+                        sym_val
+                            .checked_sub(tls_aligned_memsz)
+                            .and_then(|v| v.checked_add(rela.r_addend as i128))
+                            .ok_or("TPOFF64 value overflow")?
                     }
-                    if sym_sz > 0 && sym_val < USER_ADDR_MAX {
-                        let mut tmp = [0u8; 256];
-                        let mut off = 0u64;
-                        while off < sym_sz {
-                            let chunk = core::cmp::min(256, (sym_sz - off) as usize);
-                            let src = sym_val.checked_add(off).ok_or("COPY source overflow")?;
-                            let dst = target.checked_add(off).ok_or("COPY target overflow")?;
-                            read_user_mapped_bytes(user_as, src, &mut tmp[..chunk])?;
-                            write_user_mapped_bytes(user_as, dst, &tmp[..chunk])?;
-                            off += chunk as u64;
+                    R_X86_64_DTPMOD64 => {
+                        // For single-binary loading (no dynamic linker), the module ID is always 1.
+                        1i128
+                    }
+                    R_X86_64_DTPOFF64 => {
+                        // DTV-relative offset: same as TPOFF64 for single-binary loading.
+                        let sym_val = if r_sym != 0 {
+                            resolve_sym(r_sym, false, false)? as i128
+                        } else {
+                            0i128
+                        };
+                        sym_val
+                            .checked_sub(tls_aligned_memsz)
+                            .and_then(|v| v.checked_add(rela.r_addend as i128))
+                            .ok_or("DTPOFF64 value overflow")?
+                    }
+                    R_X86_64_IRELATIVE => {
+                        // IRELATIVE: the target is a resolver function that must be
+                        // *called* to obtain the final value.
+                        //
+                        // SECURITY: calling it from the kernel runs arbitrary
+                        // user-controlled code in Ring 0. That path is only
+                        // compiled behind the explicit `unsafe_ifunc_ring0`
+                        // feature (trusted binaries); by default the load fails
+                        // cleanly.
+                        #[cfg(feature = "unsafe_ifunc_ring0")]
+                        {
+                            // All RELATIVE relocations for this binary have
+                            // already been applied, so the resolver's own
+                            // addresses are correct.
+                            let resolver_vaddr = (load_bias as i128)
+                                .checked_add(rela.r_addend as i128)
+                                .ok_or("IRELATIVE resolver address overflow")?;
+                            if resolver_vaddr < 0 || resolver_vaddr as u64 >= USER_ADDR_MAX {
+                                return Err("IRELATIVE resolver outside user space");
+                            }
+                            let resolved = call_ifunc_resolver(user_as, resolver_vaddr as u64)?;
+                            resolved as i128
+                        }
+                        #[cfg(not(feature = "unsafe_ifunc_ring0"))]
+                        {
+                            return Err(
+                                "R_X86_64_IRELATIVE unsupported (resolver would run in Ring 0)",
+                            );
                         }
                     }
-                    applied += 1;
-                    continue;
-                }
-                R_X86_64_TPOFF64 => {
-                    let sym_val = if r_sym != 0 {
-                        resolve_sym(r_sym, false, false)? as i128
-                    } else {
-                        0i128
-                    };
-                    // Variant II: tp = tls_base + aligned_memsz, so offset from tp is
-                    // (sym.st_value - aligned_memsz + r_addend).  Use i128 to avoid
-                    // underflow when sym_val < aligned_memsz.
-                    sym_val
-                        .checked_sub(tls_aligned_memsz)
-                        .and_then(|v| v.checked_add(rela.r_addend as i128))
-                        .ok_or("TPOFF64 value overflow")?
-                }
-                R_X86_64_DTPMOD64 => {
-                    // For single-binary loading (no dynamic linker), the module ID is always 1.
-                    1i128
-                }
-                R_X86_64_DTPOFF64 => {
-                    // DTV-relative offset: same as TPOFF64 for single-binary loading.
-                    let sym_val = if r_sym != 0 {
-                        resolve_sym(r_sym, false, false)? as i128
-                    } else {
-                        0i128
-                    };
-                    sym_val
-                        .checked_sub(tls_aligned_memsz)
-                        .and_then(|v| v.checked_add(rela.r_addend as i128))
-                        .ok_or("DTPOFF64 value overflow")?
-                }
-                R_X86_64_IRELATIVE => {
-                    // IRELATIVE: the target is a resolver function that must be
-                    // *called* to obtain the final value.  All RELATIVE
-                    // relocations for this binary have already been applied, so
-                    // the resolver's own addresses are correct.
-                    let resolver_vaddr = (load_bias as i128)
-                        .checked_add(rela.r_addend as i128)
-                        .ok_or("IRELATIVE resolver address overflow")?;
-                    if resolver_vaddr < 0 || resolver_vaddr as u64 >= USER_ADDR_MAX {
-                        return Err("IRELATIVE resolver outside user space");
+                    _ => {
+                        log::warn!("[elf] Unsupported relocation type {}", r_type);
+                        continue;
                     }
-                    let resolved = call_ifunc_resolver(user_as, resolver_vaddr as u64)?;
-                    resolved as i128
+                };
+                if value < 0 || value > u64::MAX as i128 {
+                    return Err("Relocation value out of range");
                 }
-                _ => {
-                    log::warn!("[elf] Unsupported relocation type {}", r_type);
-                    continue;
-                }
-            };
-            if value < 0 || value > u64::MAX as i128 {
-                return Err("Relocation value out of range");
-            }
-            let val_u64 = value as u64;
-            #[cfg(debug_assertions)]
-            if applied < 5 {
-                let r_addend_copy = rela.r_addend;
-                let mut before = [0u8; 8];
-                let _ = read_user_mapped_bytes(user_as, target, &mut before);
-                let before_val = u64::from_le_bytes(before);
-                log::trace!(
+                let val_u64 = value as u64;
+                #[cfg(debug_assertions)]
+                if applied < 5 {
+                    let r_addend_copy = rela.r_addend;
+                    let mut before = [0u8; 8];
+                    let _ = read_user_mapped_bytes(user_as, target, &mut before);
+                    let before_val = u64::from_le_bytes(before);
+                    log::trace!(
                     "[reloc] [{i}] r_type={} target={:#x} r_addend={:#x} value={:#x} before={:#x}",
                     r_type,
                     target,
@@ -1256,28 +1446,30 @@ fn apply_dynamic_relocations(
                     val_u64,
                     before_val
                 );
-            }
-            write_user_mapped_bytes(user_as, target, &val_u64.to_le_bytes())?;
-            #[cfg(debug_assertions)]
-            if applied < 5 {
-                let mut after = [0u8; 8];
-                let _ = read_user_mapped_bytes(user_as, target, &mut after);
-                let after_val = u64::from_le_bytes(after);
-                log::trace!(
-                    "[reloc] [{i}] after_write={:#x} (expected={:#x})",
-                    after_val,
-                    val_u64
-                );
-            }
-            #[cfg(debug_assertions)]
-            if val_u64 >= 0xffff_8000_0000_0000 {
-                let r_addend_copy = rela.r_addend;
-                log::trace!(
+                }
+                write_user_mapped_bytes(user_as, target, &val_u64.to_le_bytes())?;
+                #[cfg(debug_assertions)]
+                if applied < 5 {
+                    let mut after = [0u8; 8];
+                    let _ = read_user_mapped_bytes(user_as, target, &mut after);
+                    let after_val = u64::from_le_bytes(after);
+                    log::trace!(
+                        "[reloc] [{i}] after_write={:#x} (expected={:#x})",
+                        after_val,
+                        val_u64
+                    );
+                }
+                #[cfg(debug_assertions)]
+                if val_u64 >= 0xffff_8000_0000_0000 {
+                    let r_addend_copy = rela.r_addend;
+                    log::trace!(
                     "[reloc-KERNEL-ADDR] [{i}] r_type={} target={:#x} r_addend={:#x} val={:#x} bias={:#x}",
                     r_type, target, r_addend_copy, val_u64, load_bias
                 );
+                }
+                applied += 1;
             }
-            applied += 1;
+            i += batch;
         }
         Ok(applied)
     };
@@ -1328,14 +1520,15 @@ fn elf_flags_to_vma(p_flags: u32) -> VmaFlags {
 
 /// Load a single PT_LOAD segment into the given address space.
 ///
-/// Allocates physical frames, maps them with appropriate permissions, and
-/// copies file data into the mapping. BSS (memsz > filesz) is already
-/// zero-filled because `map_region` zeroes newly allocated frames.
+/// Reserves the segment page range as a file-backed VMA: frames are
+/// allocated and filled on demand from `image` (zero-filled past the
+/// segment file bytes, which covers BSS). No page is touched at load time
+/// unless a relocation or the stack setup needs it.
 fn load_segment(
     user_as: &AddressSpace,
-    elf_data: &[u8],
     phdr: &Elf64Phdr,
     load_bias: u64,
+    image: &Arc<[u8]>,
 ) -> Result<(), &'static str> {
     let vaddr = phdr
         .p_vaddr
@@ -1360,85 +1553,55 @@ fn load_segment(
     let file_end = (offset as usize)
         .checked_add(filesz as usize)
         .ok_or("PT_LOAD offset+filesz overflows")?;
-    if file_end > elf_data.len() {
+    if file_end > image.len() {
         return Err("PT_LOAD file data extends past ELF");
     }
 
     // Calculate page-aligned mapping
     let page_start = vaddr & !0xFFF;
-    let page_end = (end + 0xFFF) & !0xFFF;
+    let page_end = end.checked_add(0xFFF).ok_or("PT_LOAD end page overflow")? & !0xFFF;
     let page_count = ((page_end - page_start) / 4096) as usize;
 
-    // Map writable during copy, then restore final ELF flags.
-    let actual_flags = elf_flags_to_vma(phdr.p_flags);
-    let load_flags = VmaFlags {
-        readable: true,
-        writable: true, // Need write access to copy data in
-        executable: actual_flags.executable,
-        user_accessible: true,
-    };
+    // ELF guarantees p_vaddr % PAGE == p_offset % PAGE (checked by
+    // compute_load_bounds), so the file offset of the first mapped page is
+    // p_offset minus the in-page offset of p_vaddr.
+    let head = vaddr - page_start;
+    let file_offset = offset
+        .checked_sub(head)
+        .ok_or("PT_LOAD file offset underflow")?;
+    // Meaningful bytes from the VMA start: the in-page prefix plus the
+    // segment file data. Everything after is BSS / zero-fill.
+    let valid_len = head
+        .checked_add(filesz)
+        .ok_or("PT_LOAD backing length overflow")?;
 
+    let actual_flags = elf_flags_to_vma(phdr.p_flags);
     let vma_type = if actual_flags.executable {
         VmaType::Code
     } else {
         VmaType::Anonymous
     };
     log::debug!(
-        "[elf] map PT_LOAD: start={:#x} pages={} filesz={:#x}",
+        "[elf] reserve PT_LOAD: start={:#x} pages={} filesz={:#x}",
         page_start,
         page_count,
         filesz
     );
-    user_as.map_region(
+    user_as.reserve_file_region(
         page_start,
         page_count,
-        load_flags,
+        actual_flags,
         vma_type,
         VmaPageSize::Small,
+        VmaBacking {
+            data: Arc::clone(image),
+            file_offset,
+            valid_len,
+        },
     )?;
 
-    // Copy file data into the mapped pages.
-    // Batch-translate all pages at once to avoid page-table walks per-chunk.
-    if filesz > 0 {
-        let src = &elf_data[offset as usize..file_end];
-        let mut copied = 0usize;
-
-        // Collect physical addresses for all pages in the range.
-        let n_vaddrs = ((page_end - page_start) / 4096) as usize;
-        let mut phys_pages = alloc::vec::Vec::with_capacity(n_vaddrs);
-        for i in 0..n_vaddrs {
-            let vaddr = page_start + (i as u64) * 4096;
-            let phys = user_as
-                .translate(VirtAddr::new(vaddr))
-                .ok_or("Failed to translate user page after mapping")?;
-            phys_pages.push(phys);
-        }
-
-        while copied < src.len() {
-            let dst_vaddr = vaddr + copied as u64;
-            let page_idx = ((dst_vaddr - page_start) / 4096) as usize;
-            let page_offset = (dst_vaddr & 0xFFF) as usize;
-            let chunk = core::cmp::min(src.len() - copied, 4096 - page_offset);
-
-            let phys = phys_pages[page_idx];
-            let hhdm_ptr = crate::memory::phys_to_virt(phys.as_u64()) as *mut u8;
-            // SAFETY: hhdm_ptr points to a freshly mapped, zeroed frame via HHDM.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    src.as_ptr().add(copied),
-                    hhdm_ptr.add(page_offset),
-                    chunk,
-                );
-            }
-            copied += chunk;
-        }
-    }
-
-    // Tighten PTE permissions after copy.
-    apply_segment_permissions(user_as, page_start, page_count, actual_flags)?;
-
     log::debug!(
-        "  PT_LOAD: {:#x}..{:#x} ({} pages, file {:#x}+{:#x}, flags {:?})",
+        "  PT_LOAD: {:#x}..{:#x} ({} pages, file {:#x}+{:#x}, flags {:?}) lazy",
         page_start,
         page_end,
         page_count,
@@ -1531,6 +1694,11 @@ extern "C" fn elf_ring3_trampoline() -> ! {
     unsafe {
         let as_ref = task.process.address_space_arc();
         as_ref.switch_to();
+        // Demand-paged PT_LOAD segments stay absent until first touch:
+        // fault in the entry and stack pages now, while errors are still
+        // reportable, instead of relying on a Ring-3 #PF.
+        let _ = as_ref.handle_fault(user_rip);
+        let _ = as_ref.handle_fault(user_rsp.wrapping_sub(8));
     }
     elf_trace!(
         "[trace][elf] ring3_trampoline switch_to done tid={}",
@@ -1984,6 +2152,7 @@ fn load_elf_task_inner(
         elf_data.len()
     );
     log::info!("[elf] Loading ELF '{}'...", name);
+    let elf_arc: Arc<[u8]> = Arc::from(elf_data);
 
     // Step 1: Parse and validate ELF header
     log::trace!("[trace][elf] load_elf_task parse_header begin");
@@ -2041,7 +2210,7 @@ fn load_elf_task_inner(
     let mut load_count = 0u32;
     for phdr in phdrs.iter() {
         if phdr.p_type == PT_LOAD && phdr.p_memsz != 0 {
-            load_segment(&user_as, elf_data, phdr, load_bias)?;
+            load_segment(&user_as, phdr, load_bias, &elf_arc)?;
             load_count += 1;
         }
     }
@@ -2050,29 +2219,7 @@ fn load_elf_task_inner(
     }
 
     // PT_GNU_RELRO: mark the RELRO range read-only after relocations.
-    if let Some(relro) = phdrs.iter().find(|ph| ph.p_type == PT_GNU_RELRO) {
-        if relro.p_memsz > 0 {
-            let relro_start = relro.p_vaddr.wrapping_add(load_bias) & !0xFFF;
-            // A partial trailing page may contain writable data outside RELRO.
-            // Protect only through the last complete page, never round up.
-            let relro_end = (relro.p_vaddr.wrapping_add(load_bias) + relro.p_memsz) & !0xFFF;
-            if relro_end > relro_start && relro_end <= USER_ADDR_MAX {
-                let ro_flags = VmaFlags {
-                    readable: true,
-                    writable: false,
-                    executable: false,
-                    user_accessible: true,
-                };
-                let relro_pages = ((relro_end - relro_start) / 4096) as usize;
-                apply_segment_permissions(&user_as, relro_start, relro_pages, ro_flags)?;
-                log::debug!(
-                    "[elf] PT_GNU_RELRO: {:#x}..{:#x} made read-only",
-                    relro_start,
-                    relro_end
-                );
-            }
-        }
-    }
+    apply_relro(&user_as, &phdrs, load_bias)?;
 
     log::trace!(
         "[trace][elf] load_elf_task segments_done count={} has_interp={}",
@@ -2095,13 +2242,15 @@ fn load_elf_task_inner(
             compute_load_bias_and_entry(&user_as, &interp_header, &interp_phdrs)?;
         let (interp_min_vaddr, _) = compute_load_bounds(&interp_phdrs)?;
         let mut interp_load_count = 0u32;
+        let interp_arc: Arc<[u8]> = Arc::from(interp_data);
         for phdr in interp_phdrs.iter() {
             if phdr.p_type == PT_LOAD && phdr.p_memsz != 0 {
-                load_segment(&user_as, &interp_data, phdr, interp_bias)?;
+                load_segment(&user_as, phdr, interp_bias, &interp_arc)?;
                 interp_load_count += 1;
             }
         }
-        apply_dynamic_relocations(&user_as, &interp_phdrs, interp_header.e_type, interp_bias)?;
+        // The interpreter self-relocates (ld.so contract): do NOT apply its
+        // RELA/RELR tables here, they are not idempotent (RELR adds the bias).
         runtime_entry = interp_entry;
         interp_base = Some(interp_min_vaddr.saturating_add(interp_bias));
         log::info!(
@@ -2117,10 +2266,22 @@ fn load_elf_task_inner(
     if let Some(tls) = phdrs.iter().find(|p| p.p_type == PT_TLS) {
         let tls_memsz = tls.p_memsz;
         let tls_filesz = tls.p_filesz;
-        let tls_align = core::cmp::max(tls.p_align, 8).next_power_of_two();
-        let aligned_memsz = (tls_memsz + tls_align - 1) & !(tls_align - 1);
-        let total_size = aligned_memsz + 8;
-        let n_tls_pages = ((total_size + 4095) / 4096) as usize;
+        // p_align/p_memsz come from the file: never let them overflow
+        // (checked arithmetic, no panicking next_power_of_two).
+        let tls_align = core::cmp::max(tls.p_align, 8)
+            .checked_next_power_of_two()
+            .ok_or("PT_TLS alignment overflow")?;
+        if tls_align > 4096 {
+            return Err("PT_TLS alignment too large");
+        }
+        let aligned_memsz = tls_memsz
+            .checked_add(tls_align - 1)
+            .ok_or("PT_TLS size overflow")?
+            & !(tls_align - 1);
+        let total_size = aligned_memsz
+            .checked_add(8)
+            .ok_or("PT_TLS total size overflow")?;
+        let n_tls_pages = total_size.div_ceil(4096) as usize;
         let tls_flags = VmaFlags {
             readable: true,
             writable: true,
@@ -2160,6 +2321,24 @@ fn load_elf_task_inner(
     // underflow faults instead of silently corrupting neighbours.
     let stack_base = crate::kaslr::stack_base_with_jitter(crate::kaslr::draw_stack_jitter());
     let stack_top = crate::kaslr::stack_top_for(stack_base, stack_pages);
+    // Reserve the guard page below the stack: leaving it merely unmapped
+    // lets a later mmap/brk reuse it. A reserved VMA with VmaType::Kernel is
+    // never demand-paged, so a stack underflow still faults.
+    let guard_page = stack_base
+        .checked_sub(4096)
+        .ok_or("User stack guard address underflow")?;
+    user_as.reserve_region(
+        guard_page,
+        1,
+        VmaFlags {
+            readable: false,
+            writable: false,
+            executable: false,
+            user_accessible: false,
+        },
+        VmaType::Kernel,
+        VmaPageSize::Small,
+    )?;
     // PT_GNU_STACK with PF_X means the stack should be executable (legacy ABI).
     // Without PT_GNU_STACK or without PF_X, the stack is NX (modern default).
     //
@@ -2201,7 +2380,7 @@ fn load_elf_task_inner(
         stack_base,
         stack_top,
         stack_pages,
-        user_stack_guard(),
+        guard_page,
     );
 
     // Stack canary (issue #63): a random per-process value occupies the
@@ -2419,6 +2598,7 @@ pub fn load_elf_image(
     elf_data: &[u8],
     user_as: &AddressSpace,
 ) -> Result<LoadedElfInfo, &'static str> {
+    let elf_arc: Arc<[u8]> = Arc::from(elf_data);
     let header = match parse_header(elf_data) {
         Ok(h) => h,
         Err(e) => {
@@ -2433,7 +2613,7 @@ pub fn load_elf_image(
 
     for phdr in phdrs.iter() {
         if phdr.p_type == PT_LOAD && phdr.p_memsz != 0 {
-            load_segment(user_as, elf_data, phdr, load_bias)?;
+            load_segment(user_as, phdr, load_bias, &elf_arc)?;
         }
     }
     if interp_path.is_none() {
@@ -2441,35 +2621,20 @@ pub fn load_elf_image(
     }
 
     // PT_GNU_RELRO: mark the RELRO range read-only after relocations.
-    if let Some(relro) = phdrs.iter().find(|ph| ph.p_type == PT_GNU_RELRO) {
-        if relro.p_memsz > 0 {
-            let relro_start = relro.p_vaddr.wrapping_add(load_bias) & !0xFFF;
-            // A partial trailing page may contain writable data outside RELRO.
-            // Protect only through the last complete page, never round up.
-            let relro_end = (relro.p_vaddr.wrapping_add(load_bias) + relro.p_memsz) & !0xFFF;
-            if relro_end > relro_start && relro_end <= USER_ADDR_MAX {
-                let ro_flags = VmaFlags {
-                    readable: true,
-                    writable: false,
-                    executable: false,
-                    user_accessible: true,
-                };
-                let relro_pages = ((relro_end - relro_start) / 4096) as usize;
-                apply_segment_permissions(user_as, relro_start, relro_pages, ro_flags)?;
-                log::debug!(
-                    "[elf] PT_GNU_RELRO: {:#x}..{:#x} made read-only",
-                    relro_start,
-                    relro_end
-                );
-            }
-        }
-    }
+    apply_relro(user_as, &phdrs, load_bias)?;
 
     let (tls_vaddr, tls_filesz, tls_memsz, tls_align) =
         if let Some(tls) = phdrs.iter().find(|ph| ph.p_type == PT_TLS) {
-            let align = core::cmp::max(tls.p_align, 1).next_power_of_two();
+            let align = core::cmp::max(tls.p_align, 1)
+                .checked_next_power_of_two()
+                .ok_or("PT_TLS alignment overflow")?;
+            if align > 4096 {
+                return Err("PT_TLS alignment too large");
+            }
             (
-                tls.p_vaddr.saturating_add(load_bias),
+                tls.p_vaddr
+                    .checked_add(load_bias)
+                    .ok_or("PT_TLS address overflow")?,
                 tls.p_filesz,
                 tls.p_memsz,
                 align,
@@ -2491,12 +2656,14 @@ pub fn load_elf_image(
         let (interp_bias, interp_entry) =
             compute_load_bias_and_entry(user_as, &interp_header, &interp_phdrs)?;
         let (interp_min_vaddr, _) = compute_load_bounds(&interp_phdrs)?;
+        let interp_arc: Arc<[u8]> = Arc::from(interp_data);
         for phdr in interp_phdrs.iter() {
             if phdr.p_type == PT_LOAD && phdr.p_memsz != 0 {
-                load_segment(user_as, &interp_data, phdr, interp_bias)?;
+                load_segment(user_as, phdr, interp_bias, &interp_arc)?;
             }
         }
-        apply_dynamic_relocations(user_as, &interp_phdrs, interp_header.e_type, interp_bias)?;
+        // The interpreter self-relocates (ld.so contract): do NOT apply its
+        // RELA/RELR tables here, they are not idempotent (RELR adds the bias).
         runtime_entry = interp_entry;
         interp_base = Some(interp_min_vaddr.saturating_add(interp_bias));
     }
@@ -2556,4 +2723,197 @@ pub fn write_user_u64_pub(
     value: u64,
 ) -> Result<(), &'static str> {
     write_user_u64(user_as, vaddr, value)
+}
+// ---------------------------------------------------------------------------
+// Loader selftests (pure, synchronous: no task needed)
+// ---------------------------------------------------------------------------
+
+/// Exercise the ELF parsing / validation helpers with hostile and valid
+/// inputs. Called synchronously from the selftest orchestrator.
+#[cfg(feature = "selftest")]
+pub fn run_loader_selftests() -> Result<(), &'static str> {
+    macro_rules! check {
+        ($cond:expr, $msg:literal) => {
+            if !$cond {
+                return Err($msg);
+            }
+        };
+    }
+
+    // -- canonical address check (exact at the 47-bit boundary) -------------
+    check!(is_canonical(0), "0 is canonical");
+    check!(is_canonical(0x0000_7FFF_FFFF_FFFF), "low canonical max");
+    check!(
+        !is_canonical(0x0000_8000_0000_0000),
+        "low non-canonical hole"
+    );
+    check!(is_canonical(0xFFFF_8000_0000_0000), "high canonical min");
+    check!(is_canonical(0xFFFF_FFFF_FFFF_FFFF), "high canonical max");
+    check!(
+        !is_canonical(0x7FFF_FFFF_FFFF_FFFF),
+        "high non-canonical hole"
+    );
+
+    // -- program header validation -----------------------------------------
+    let phdr =
+        |p_type: u32, p_flags: u32, p_offset: u64, p_vaddr: u64, p_filesz: u64, p_memsz: u64| {
+            Elf64Phdr {
+                p_type,
+                p_flags,
+                p_offset,
+                p_vaddr,
+                p_paddr: p_vaddr,
+                p_filesz,
+                p_memsz,
+                p_align: 0x1000,
+            }
+        };
+
+    // Two well-formed segments.
+    let good = [
+        phdr(PT_LOAD, PF_R | PF_X, 0x1000, 0x40_0000, 0x100, 0x200),
+        phdr(PT_LOAD, PF_R | PF_W, 0x2000, 0x41_0000, 0x100, 0x4000),
+    ];
+    check!(
+        compute_load_bounds(&good) == Ok((0x40_0000, 0x414000)),
+        "valid segments bounds"
+    );
+
+    // W^X is rejected.
+    check!(
+        compute_load_bounds(&[phdr(PT_LOAD, PF_R | PF_W | PF_X, 0, 0x40_0000, 0x10, 0x10)])
+            .is_err(),
+        "W+X must be rejected"
+    );
+
+    // Out of order / overlapping after page alignment.
+    check!(
+        compute_load_bounds(&[
+            phdr(PT_LOAD, PF_R, 0x1000, 0x41_0000, 0x10, 0x10),
+            phdr(PT_LOAD, PF_R, 0x2000, 0x40_0000, 0x10, 0x10),
+        ])
+        .is_err(),
+        "out of order must be rejected"
+    );
+    check!(
+        compute_load_bounds(&[
+            phdr(PT_LOAD, PF_R, 0, 0x40_0000, 0x10, 0x2000),
+            phdr(PT_LOAD, PF_R, 0x2000, 0x401000, 0x10, 0x10),
+        ])
+        .is_err(),
+        "page overlap must be rejected"
+    );
+
+    // memsz < filesz, vaddr/offset misalignment, no PT_LOAD.
+    check!(
+        compute_load_bounds(&[phdr(PT_LOAD, PF_R, 0, 0x40_0000, 0x100, 0x10)]).is_err(),
+        "memsz < filesz must be rejected"
+    );
+    check!(
+        compute_load_bounds(&[phdr(PT_LOAD, PF_R, 0x1, 0x40_0000, 0x10, 0x10)]).is_err(),
+        "vaddr/offset page mismatch must be rejected"
+    );
+    check!(
+        compute_load_bounds(&[phdr(PT_DYNAMIC, 0, 0, 0, 0, 0)]).is_err(),
+        "image without PT_LOAD must be rejected"
+    );
+
+    // -- ELF header validation ----------------------------------------------
+    let mut elf = build_test_elf();
+    check!(
+        parse_header(&elf).map(|h| (h.e_type, h.e_entry, h.e_phnum)) == Ok((ET_EXEC, 0x40_0000, 1)),
+        "valid test ELF fields"
+    );
+
+    elf[0] = 0;
+    check!(parse_header(&elf).is_err(), "bad magic must be rejected");
+
+    let mut elf = build_test_elf();
+    elf[18] = 0xB7; // e_machine = EM_AARCH64
+    elf[19] = 0x00;
+    check!(
+        parse_header(&elf).is_err(),
+        "foreign machine must be rejected"
+    );
+
+    let mut elf = build_test_elf();
+    elf[16] = 1; // ET_REL
+    check!(parse_header(&elf).is_err(), "ET_REL must be rejected");
+
+    let mut elf = build_test_elf();
+    elf[54] = 32; // e_phentsize
+    check!(
+        parse_header(&elf).is_err(),
+        "bad phentsize must be rejected"
+    );
+
+    let mut elf = build_test_elf();
+    elf[56] = 0xFF; // e_phnum beyond the file
+    check!(
+        parse_header(&elf).is_err(),
+        "phdr past EOF must be rejected"
+    );
+
+    let mut elf = build_test_elf();
+    // e_entry = 0x0000_8000_0000_0000: non-canonical.
+    elf[24..32].copy_from_slice(&0x0000_8000_0000_0000u64.to_le_bytes());
+    check!(
+        parse_header(&elf).is_err(),
+        "non-canonical entry must be rejected"
+    );
+
+    // -- VMA file backing ---------------------------------------------------
+    let backing = VmaBacking {
+        data: Arc::from(&[1u8, 2, 3, 4][..]),
+        file_offset: 1,
+        valid_len: 2,
+    };
+    check!(
+        backing.bytes_at(0, 16) == Some(&[2u8, 3][..]),
+        "backing clamps to valid_len"
+    );
+    check!(
+        backing.bytes_at(2, 16).is_none(),
+        "backing past valid_len is BSS"
+    );
+    let shifted = backing.offset_by(1).ok_or("backing offset")?;
+    check!(
+        shifted.file_offset == 2,
+        "backing offset shifts file_offset"
+    );
+    check!(shifted.valid_len == 1, "backing offset shrinks valid_len");
+    check!(
+        shifted.bytes_at(0, 16) == Some(&[3u8][..]),
+        "shifted backing data"
+    );
+
+    Ok(())
+}
+
+/// Minimal valid ELF64 image: one PT_LOAD, x86_64, ET_EXEC at 0x400000.
+#[cfg(feature = "selftest")]
+fn build_test_elf() -> Vec<u8> {
+    let mut elf = alloc::vec![0u8; 0x1100];
+    elf[0..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 2; // ELFCLASS64
+    elf[5] = 1; // little endian
+    elf[6] = 1; // EV_CURRENT
+    elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+    elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    elf[24..32].copy_from_slice(&0x40_0000u64.to_le_bytes()); // e_entry
+    elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+    elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+    let ph = 64;
+    elf[ph..ph + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+    elf[ph + 4..ph + 8].copy_from_slice(&(PF_R | PF_X).to_le_bytes());
+    elf[ph + 8..ph + 16].copy_from_slice(&0x1000u64.to_le_bytes()); // p_offset
+    elf[ph + 16..ph + 24].copy_from_slice(&0x40_1000u64.to_le_bytes()); // p_vaddr
+    elf[ph + 24..ph + 32].copy_from_slice(&0x40_1000u64.to_le_bytes()); // p_paddr
+    elf[ph + 32..ph + 40].copy_from_slice(&0x100u64.to_le_bytes()); // p_filesz
+    elf[ph + 40..ph + 48].copy_from_slice(&0x200u64.to_le_bytes()); // p_memsz
+    elf[ph + 48..ph + 56].copy_from_slice(&0x1000u64.to_le_bytes()); // p_align
+    elf
 }

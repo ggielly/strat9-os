@@ -175,6 +175,16 @@ impl Framebuffer {
         if addr == 0 || width == 0 || height == 0 {
             return Err("Invalid framebuffer parameters");
         }
+        // Reject geometries where a row would not fit in the declared stride
+        // (or an unsupported pixel depth): drawing code assumes
+        // stride >= width * bytes_per_pixel and silently writes past the
+        // last row otherwise.
+        let bytes_pp = (format.bits_per_pixel / 8) as u32;
+        if !matches!(format.bits_per_pixel, 24 | 32)
+            || stride < width.saturating_mul(bytes_pp)
+        {
+            return Err("Invalid framebuffer stride/format");
+        }
 
         let base_virt = addr as usize;
 
@@ -361,8 +371,7 @@ impl Framebuffer {
             bits_per_pixel: 32,
         };
 
-        let hhdm = crate::memory::hhdm_offset();
-        let base_virt = (phys as u64 + hhdm) as usize;
+        let base_virt = crate::memory::phys_to_virt(phys) as usize;
 
         let info = FramebufferInfo {
             base: phys as u64,
@@ -400,6 +409,7 @@ impl Framebuffer {
             zero_copy_backing: false,
         });
         publish_info(info);
+        FRAMEBUFFER_INITIALIZED.store(true, Ordering::SeqCst);
 
         log::info!(
             "[FB] AMDGPU framebuffer: {}x{} @ {}bpp, {} bytes",
