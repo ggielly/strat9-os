@@ -80,9 +80,9 @@ fn resolve_volume_device(
 ) -> Result<VolumeDeviceRef, SyscallError> {
     crate::silo::enforce_cap_for_current_task(handle)?;
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let caps = unsafe { &*task.process.capabilities.get() };
-    let cap = caps
-        .get_with_permissions(CapId::from_raw(handle), required)
+    let cap = task
+        .process
+        .capability_with_permissions(CapId::from_raw(handle), required)
         .ok_or(SyscallError::PermissionDenied)?;
     if cap.resource_type != ResourceType::Volume {
         return Err(SyscallError::BadHandle);

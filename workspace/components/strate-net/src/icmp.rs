@@ -2,22 +2,23 @@ use smoltcp::{
     socket::icmp,
     wire::{IpAddress, Ipv4Address, Ipv6Address},
 };
-use strate_net::syscalls::clock_gettime_ns;
 
-use strate_net::syscalls::call;
+use strate_net::{bounded::push_bounded, syscalls::call};
 
 use crate::{
     ip::{icmp_checksum, icmpv6_checksum},
-    state::{NetworkStrate, PendingPing, MAX_PING_REPLIES, PING_TIMEOUT_NS},
+    state::{
+        NetworkStrate, PendingPing, MAX_PENDING_PINGS, MAX_PING_REPLIES, PING_TIMEOUT_NS,
+    },
 };
 
 impl NetworkStrate {
-    pub(crate) fn process_icmp(&mut self) {
-        let now_ns = clock_gettime_ns().unwrap_or(0);
-
+    pub(crate) fn process_icmp(&mut self, now_ns: u64) {
         // Expire timed-out pending pings.
+        let before = self.pending_pings.len();
         self.pending_pings
             .retain(|ping| now_ns.saturating_sub(ping.send_ts_ns) < PING_TIMEOUT_NS);
+        self.counters.ping_timeouts += (before - self.pending_pings.len()) as u64;
 
         // One packet at a time: copy it out to release the socket borrow
         // before calling handlers that need &mut self. Full-size copies keep
@@ -41,8 +42,8 @@ impl NetworkStrate {
             match data[0] {
                 8 => self.handle_echo_request_v4(&data, addr),
                 128 => self.handle_echo_request_v6(&data, addr),
-                0 => self.handle_echo_reply_v4(&data, addr),
-                129 => self.handle_echo_reply_v6(&data, addr),
+                0 => self.handle_echo_reply_v4(&data, addr, now_ns),
+                129 => self.handle_echo_reply_v6(&data, addr, now_ns),
                 _ => {}
             }
         }
@@ -50,10 +51,18 @@ impl NetworkStrate {
 
     /// Queue a ping reply for the handle that owns it, bounded in memory.
     fn push_ping_reply(&mut self, seq: u16, rtt_us: u64, file_id: u64) {
-        if self.ping_replies.len() >= MAX_PING_REPLIES {
-            self.ping_replies.remove(0);
-        }
-        self.ping_replies.push((seq, rtt_us, file_id));
+        push_bounded(
+            &mut self.ping_replies,
+            (seq, rtt_us, file_id),
+            MAX_PING_REPLIES,
+        );
+    }
+
+    /// Queue an outstanding ping, bounded: a client can send pings faster
+    /// than the network answers and each entry lives for PING_TIMEOUT_NS.
+    fn push_pending_ping(&mut self, ping: PendingPing) {
+        push_bounded(&mut self.pending_pings, ping, MAX_PENDING_PINGS);
+        self.counters.pings_sent += 1;
     }
 
     fn handle_echo_request_v4(&mut self, data: &[u8], addr: IpAddress) {
@@ -78,11 +87,6 @@ impl NetworkStrate {
         buf[1] = 0;
         let checksum = icmp_checksum(buf);
         buf[2..4].copy_from_slice(&checksum.to_be_bytes());
-
-        let _ = call::debug_log(b"[ping] echo reply v4 sent to ");
-        let octets = src.octets();
-        let _ = call::debug_log(&[octets[0], b'.', octets[1], b'.', octets[2], b'.', octets[3]]);
-        let _ = call::debug_log(b"\n");
     }
 
     fn handle_echo_request_v6(&mut self, data: &[u8], addr: IpAddress) {
@@ -111,11 +115,9 @@ impl NetworkStrate {
 
         let checksum = icmpv6_checksum(&reply_src.octets(), &src.octets(), buf);
         buf[2..4].copy_from_slice(&checksum.to_be_bytes());
-
-        let _ = call::debug_log(b"[ping] echo reply v6 sent\n");
     }
 
-    fn handle_echo_reply_v4(&mut self, data: &[u8], addr: IpAddress) {
+    fn handle_echo_reply_v4(&mut self, data: &[u8], addr: IpAddress, now_ns: u64) {
         if data.len() < 16 {
             return;
         }
@@ -130,13 +132,12 @@ impl NetworkStrate {
             .position(|p| p.token == token && !p.is_v6 && p.target == addr)
         {
             let pending = self.pending_pings.remove(idx);
-            let now_ns = clock_gettime_ns().unwrap_or(0);
             let rtt_us = now_ns.saturating_sub(pending.send_ts_ns) / 1000;
             self.push_ping_reply(pending.seq, rtt_us, pending.file_id);
         }
     }
 
-    fn handle_echo_reply_v6(&mut self, data: &[u8], addr: IpAddress) {
+    fn handle_echo_reply_v6(&mut self, data: &[u8], addr: IpAddress, now_ns: u64) {
         if data.len() < 16 {
             return;
         }
@@ -151,7 +152,6 @@ impl NetworkStrate {
             .position(|p| p.token == token && p.is_v6 && p.target == addr)
         {
             let pending = self.pending_pings.remove(idx);
-            let now_ns = clock_gettime_ns().unwrap_or(0);
             let rtt_us = now_ns.saturating_sub(pending.send_ts_ns) / 1000;
             self.push_ping_reply(pending.seq, rtt_us, pending.file_id);
         }
@@ -221,13 +221,7 @@ impl NetworkStrate {
         let checksum = icmp_checksum(buf);
         buf[2..4].copy_from_slice(&checksum.to_be_bytes());
 
-        let _ = call::debug_log(b"[ping] sent seq=");
-        let _ = call::debug_log(&[(seq >> 8) as u8, seq as u8]);
-        let _ = call::debug_log(b" token=");
-        let _ = call::debug_log(&token.to_le_bytes());
-        let _ = call::debug_log(b"\n");
-
-        self.pending_pings.push(PendingPing {
+        self.push_pending_ping(PendingPing {
             seq,
             token,
             send_ts_ns: 0, // stamped by main loop before interface.poll()
@@ -274,16 +268,10 @@ impl NetworkStrate {
             *byte = 0xAA;
         }
 
-        let _ = call::debug_log(b"[ping] sent v6 seq=");
-        let _ = call::debug_log(&[(seq >> 8) as u8, seq as u8]);
-        let _ = call::debug_log(b" token=");
-        let _ = call::debug_log(&token.to_le_bytes());
-        let _ = call::debug_log(b"\n");
-
         let checksum = icmpv6_checksum(&src.octets(), &target.octets(), buf);
         buf[2..4].copy_from_slice(&checksum.to_be_bytes());
 
-        self.pending_pings.push(PendingPing {
+        self.push_pending_ping(PendingPing {
             seq,
             token,
             send_ts_ns: 0, // stamped by main loop before interface.poll()

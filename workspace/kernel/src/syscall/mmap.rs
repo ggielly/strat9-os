@@ -547,7 +547,7 @@ pub fn sys_mem_region_export(addr: u64) -> Result<u64, SyscallError> {
         resource: resource_id as usize,
         badge: handle_cap.as_u64(),
     };
-    let cap_id = unsafe { (&mut *task.process.capabilities.get()).insert(cap) };
+    let cap_id = task.process.capabilities.lock().insert(cap);
     Ok(cap_id.as_u64())
 }
 
@@ -559,9 +559,9 @@ pub fn sys_mem_region_map(handle: u64, addr_hint: u64, out_ptr: u64) -> Result<u
     }
 
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let caps = unsafe { &*task.process.capabilities.get() };
-    let cap = caps
-        .get(crate::capability::CapId::from_raw(handle))
+    let cap = task
+        .process
+        .capability(crate::capability::CapId::from_raw(handle))
         .ok_or(SyscallError::BadHandle)?;
     if cap.resource_type != crate::capability::ResourceType::MemoryRegion {
         return Err(SyscallError::BadHandle);
@@ -604,9 +604,9 @@ pub fn sys_mem_region_info(handle: u64, out_ptr: u64) -> Result<u64, SyscallErro
     }
 
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let caps = unsafe { &*task.process.capabilities.get() };
-    let cap = caps
-        .get(crate::capability::CapId::from_raw(handle))
+    let cap = task
+        .process
+        .capability(crate::capability::CapId::from_raw(handle))
         .ok_or(SyscallError::BadHandle)?;
     if cap.resource_type != crate::capability::ResourceType::MemoryRegion {
         return Err(SyscallError::BadHandle);

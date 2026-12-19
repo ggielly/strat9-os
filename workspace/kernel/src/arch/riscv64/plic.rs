@@ -1,69 +1,269 @@
-use core::sync::atomic::{AtomicU64, Ordering};
+//! Platform-Level Interrupt Controller (PLIC) support for QEMU `virt`.
+//!
+//! QEMU `virt` instantiates a standard RISC-V PLIC (spec 1.0.0) whose
+//! register blocks are, relative to the PLIC base found in the DTB:
+//!
+//! | Offset   | Block                                    |
+//! |----------|------------------------------------------|
+//! | 0x000000 | priority: one 32-bit word per source     |
+//! | 0x001000 | pending bits (read-only)                 |
+//! | 0x002000 | enable bits, 0x80 bytes per context      |
+//! | 0x200000 | context blocks, 0x1000 bytes per context |
+//!
+//! Each context block has a threshold word at +0 and a claim/complete
+//! word at +4. A source is delivered to a context when its priority is
+//! non-zero, strictly greater than the context threshold, and greater
+//! than the priority of any other pending source for that context.
+//!
+//! # Context mapping
+//!
+//! QEMU `virt` creates two PLIC contexts per hart: the M-mode context
+//! first, then the S-mode context, i.e. `2 * hart_id` and
+//! `2 * hart_id + 1`. Strat9-OS runs in S-mode under OpenSBI, so the
+//! S-mode context `2 * hart_id + 1` is the one that must be programmed.
+//! This matches how the `riscv,plic0` device-tree binding numbers
+//! `interrupts-extended` entries.
+//!
+//! # Dispatch
+//!
+//! `handle_interrupt` (called from the trap handler on scause 9) claims
+//! every pending source, invokes the handler registered for it, then
+//! completes it. Registering a handler before enabling the source in the
+//! PLIC guarantees no interrupt is dispatched to an unregistered slot.
 
-const PLIC_PRIORITY_BASE: u64 = 0x0010_0000;
-const PLIC_ENABLE_BASE: u64 = 0x0c00_0000;
-const PLIC_CLAIM_BASE: u64 = 0x0c20_0000;
+use core::{
+    arch::asm,
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+};
+
+/// Priority register for source `irq` (one 32-bit word per source).
+const PLIC_PRIORITY_OFFSET: u64 = 0x0000_0000;
+/// Enable bits: 32 sources per word, 0x80 bytes per context.
+const PLIC_ENABLE_OFFSET: u64 = 0x0000_2000;
+const PLIC_ENABLE_CONTEXT_STRIDE: u64 = 0x80;
+/// Per-context block: threshold at +0, claim/complete at +4.
+const PLIC_CONTEXT_OFFSET: u64 = 0x0020_0000;
 const PLIC_CONTEXT_STRIDE: u64 = 0x1000;
+const PLIC_CONTEXT_THRESHOLD: u64 = 0x0;
+const PLIC_CONTEXT_CLAIM: u64 = 0x4;
+
+/// QEMU `virt` exposes two contexts per hart: M-mode then S-mode.
+const PLIC_CONTEXTS_PER_HART: u32 = 2;
+/// Index of the S-mode context inside a hart's context pair.
+const PLIC_SMODE_CONTEXT: u32 = 1;
+
+/// Maximum number of interrupt sources addressable by the PLIC.
+pub const PLIC_MAX_SOURCES: u32 = 1024;
+/// Upper bound on sources serviced in a single dispatch pass, so a
+/// misbehaving device cannot monopolize the trap handler.
+const MAX_CLAIMS_PER_PASS: usize = 32;
+
+/// S-mode external interrupt enable bit in `sie`.
 const SIE_SEIE: usize = 1 << 9;
+
+/// PLIC interrupt handler: receives the source number and the context
+/// value supplied at registration time (for drivers, usually the MMIO
+/// base address of the device).
+pub type IrqHandler = fn(u32, usize);
 
 static BASE: AtomicU64 = AtomicU64::new(0);
 static CONTEXT: AtomicU64 = AtomicU64::new(u64::MAX);
+static HANDLERS: [AtomicUsize; PLIC_MAX_SOURCES as usize] =
+    [const { AtomicUsize::new(0) }; PLIC_MAX_SOURCES as usize];
+static HANDLER_CONTEXTS: [AtomicUsize; PLIC_MAX_SOURCES as usize] =
+    [const { AtomicUsize::new(0) }; PLIC_MAX_SOURCES as usize];
+static DISPATCHED: AtomicU64 = AtomicU64::new(0);
 
+/// S-mode PLIC context for a hart: QEMU `virt` numbers contexts
+/// M-mode first, then S-mode (`2 * hart + 1`).
+pub fn s_mode_context(hart_id: usize) -> u32 {
+    hart_id as u32 * PLIC_CONTEXTS_PER_HART + PLIC_SMODE_CONTEXT
+}
+
+/// Initialize the PLIC for the S-mode context of `hart_id`.
 pub fn init(base: u64, hart_id: usize) -> Result<(), &'static str> {
+    init_context(base, s_mode_context(hart_id))
+}
+
+/// Initialize the PLIC for an explicit context number.
+///
+/// The context threshold is reset to 0 so every enabled source with a
+/// non-zero priority can be delivered, and S-mode external interrupts
+/// are unmasked in `sie`.
+pub fn init_context(base: u64, context: u32) -> Result<(), &'static str> {
     if base == 0 {
         return Err("PLIC base is null");
     }
     BASE.store(base, Ordering::Release);
-    CONTEXT.store(hart_id as u64 + 1, Ordering::Release);
+    CONTEXT.store(context as u64, Ordering::Release);
+    set_threshold(0);
     unsafe {
-        core::arch::asm!("csrs sie, {0}", in(reg) SIE_SEIE, options(nostack));
+        asm!("csrs sie, {0}", in(reg) SIE_SEIE, options(nostack));
     }
     Ok(())
 }
 
+/// Context currently programmed, if any.
+pub fn context() -> Option<u32> {
+    let context = CONTEXT.load(Ordering::Acquire);
+    (context != u64::MAX).then_some(context as u32)
+}
+
+/// Set the priority threshold for the current context. Sources with a
+/// priority lower than or equal to it are masked.
+pub fn set_threshold(threshold: u32) {
+    if let (Some(base), Some(context)) = (base(), context()) {
+        write32(
+            base,
+            PLIC_CONTEXT_OFFSET + context as u64 * PLIC_CONTEXT_STRIDE + PLIC_CONTEXT_THRESHOLD,
+            threshold,
+        );
+    }
+}
+
+/// Enable an interrupt source with the given priority (must be non-zero).
+pub fn enable(irq: u32, priority: u32) -> Result<(), &'static str> {
+    let base = base().ok_or("PLIC not initialized")?;
+    let context = context().ok_or("PLIC context not initialized")?;
+    if irq == 0 || irq >= PLIC_MAX_SOURCES {
+        return Err("PLIC source out of range");
+    }
+    if priority == 0 {
+        return Err("PLIC priority must be non-zero to enable a source");
+    }
+    write32(base, PLIC_PRIORITY_OFFSET + irq as u64 * 4, priority);
+    let enable_word =
+        PLIC_ENABLE_OFFSET + context as u64 * PLIC_ENABLE_CONTEXT_STRIDE + (irq / 32) as u64 * 4;
+    let value = read32(base, enable_word);
+    write32(base, enable_word, value | (1 << (irq % 32)));
+    Ok(())
+}
+
+/// Backwards-compatible alias for [`enable`]; errors are ignored.
 pub fn enable_source(irq: u32, priority: u32) {
-    let Some(base) = base() else {
+    let _ = enable(irq, priority);
+}
+
+/// Disable an interrupt source.
+pub fn disable(irq: u32) {
+    let (Some(base), Some(context)) = (base(), context()) else {
         return;
     };
-    let priority_address = base + PLIC_PRIORITY_BASE + irq as u64 * 4;
-    unsafe {
-        core::ptr::write_volatile(priority_address as *mut u32, priority);
+    if irq == 0 || irq >= PLIC_MAX_SOURCES {
+        return;
     }
-    let enable_address =
-        base + PLIC_ENABLE_BASE + CONTEXT.load(Ordering::Acquire) * PLIC_CONTEXT_STRIDE;
-    let value = unsafe { core::ptr::read_volatile(enable_address as *const u32) };
-    unsafe {
-        core::ptr::write_volatile(enable_address as *mut u32, value | (1u32 << (irq % 32)));
-    }
+    let enable_word =
+        PLIC_ENABLE_OFFSET + context as u64 * PLIC_ENABLE_CONTEXT_STRIDE + (irq / 32) as u64 * 4;
+    let value = read32(base, enable_word);
+    write32(base, enable_word, value & !(1 << (irq % 32)));
 }
 
-pub fn handle_interrupt() {
-    for _ in 0..16 {
-        let Some(irq) = claim() else {
-            return;
-        };
-        complete(irq);
+/// Register the handler invoked for `irq`.
+///
+/// `context` is passed back to the handler untouched (drivers use it to
+/// carry their MMIO base address). The handler must be registered
+/// before the source is enabled in the PLIC.
+pub fn register_handler(irq: u32, handler: IrqHandler, context: usize) -> Result<(), &'static str> {
+    if irq == 0 || irq >= PLIC_MAX_SOURCES {
+        return Err("PLIC source out of range");
     }
+    HANDLERS[irq as usize]
+        .compare_exchange(0, handler as usize, Ordering::AcqRel, Ordering::Acquire)
+        .map_err(|_| "PLIC handler already registered")?;
+    // The source must not be enabled yet, so no dispatcher can observe
+    // the handler before its context is published.
+    HANDLER_CONTEXTS[irq as usize].store(context, Ordering::Release);
+    Ok(())
 }
 
-fn claim() -> Option<u32> {
+/// Remove the handler registered for `irq`, if any.
+pub fn unregister_handler(irq: u32) {
+    if irq == 0 || irq >= PLIC_MAX_SOURCES {
+        return;
+    }
+    // The handler pointer is cleared first; a dispatcher that already
+    // loaded it keeps using the (stale but valid) context rather than
+    // observing a torn pair.
+    HANDLERS[irq as usize].store(0, Ordering::Release);
+}
+
+/// Claim the highest-priority pending source for the current context.
+pub fn claim() -> Option<u32> {
     let base = base()?;
-    let address = base + PLIC_CLAIM_BASE + CONTEXT.load(Ordering::Acquire) * PLIC_CONTEXT_STRIDE;
-    let irq = unsafe { core::ptr::read_volatile(address as *const u32) };
+    let context = context()?;
+    let address =
+        base + PLIC_CONTEXT_OFFSET + context as u64 * PLIC_CONTEXT_STRIDE + PLIC_CONTEXT_CLAIM;
+    let irq = read32_addr(address);
     (irq != 0).then_some(irq)
 }
 
-fn complete(irq: u32) {
-    let Some(base) = base() else {
+/// Signal end of interrupt processing for `irq`.
+pub fn complete(irq: u32) {
+    let (Some(base), Some(context)) = (base(), context()) else {
         return;
     };
-    let address = base + PLIC_CLAIM_BASE + CONTEXT.load(Ordering::Acquire) * PLIC_CONTEXT_STRIDE;
-    unsafe {
-        core::ptr::write_volatile(address as *mut u32, irq);
+    let address =
+        base + PLIC_CONTEXT_OFFSET + context as u64 * PLIC_CONTEXT_STRIDE + PLIC_CONTEXT_CLAIM;
+    write32_addr(address, irq);
+}
+
+/// Service all currently pending sources; returns the number serviced.
+pub fn handle_pending() -> usize {
+    let mut serviced = 0usize;
+    for _ in 0..MAX_CLAIMS_PER_PASS {
+        let Some(irq) = claim() else {
+            break;
+        };
+        dispatch(irq);
+        complete(irq);
+        serviced += 1;
     }
+    serviced
+}
+
+/// Trap-handler entry point (scause 9): service pending sources.
+pub fn handle_interrupt() {
+    let _ = handle_pending();
+}
+
+/// Number of interrupts dispatched to registered handlers so far.
+pub fn dispatched_count() -> u64 {
+    DISPATCHED.load(Ordering::Relaxed)
+}
+
+fn dispatch(irq: u32) {
+    if irq >= PLIC_MAX_SOURCES {
+        return;
+    }
+    let handler = HANDLERS[irq as usize].load(Ordering::Acquire);
+    if handler == 0 {
+        return;
+    }
+    let context = HANDLER_CONTEXTS[irq as usize].load(Ordering::Acquire);
+    // SAFETY: the slot is only ever filled by `register_handler` with
+    // `handler as usize` for an `IrqHandler`, and cleared before reuse.
+    let handler: IrqHandler = unsafe { core::mem::transmute(handler) };
+    handler(irq, context);
+    DISPATCHED.fetch_add(1, Ordering::Relaxed);
 }
 
 fn base() -> Option<u64> {
     let value = BASE.load(Ordering::Acquire);
     (value != 0).then_some(value)
+}
+
+fn read32(base: u64, offset: u64) -> u32 {
+    read32_addr(base + offset)
+}
+
+fn write32(base: u64, offset: u64, value: u32) {
+    write32_addr(base + offset, value);
+}
+
+fn read32_addr(address: u64) -> u32 {
+    unsafe { core::ptr::read_volatile(address as *const u32) }
+}
+
+fn write32_addr(address: u64, value: u32) {
+    unsafe { core::ptr::write_volatile(address as *mut u32, value) }
 }

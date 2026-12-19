@@ -13,6 +13,7 @@ pub mod abi_layout_test;
 #[cfg(feature = "selftest")]
 pub mod demand_paging_test;
 pub mod elf;
+mod elf_parse;
 #[cfg(feature = "selftest")]
 pub mod errno_test;
 #[cfg(feature = "selftest")]

@@ -1533,6 +1533,58 @@ fn initialize_memory_allocator(
             virtio_device_count, virtio_transport_count, virtio_ready
         ));
 
+        // Probe the first block device: report its capacity only, no
+        // filesystem is mounted here.
+        match virtio_transports[..virtio_transport_count]
+            .iter()
+            .find(|info| info.device_id == super::virtio_blk::VIRTIO_BLK_DEVICE_ID)
+        {
+            Some(info) => match super::virtio_blk::VirtioBlk::new(info) {
+                Ok(block) => super::serial::_print(format_args!(
+                    "[strat9] virtio-blk ready: {} sectors ({} MiB)\r\n",
+                    block.capacity_sectors(),
+                    block.capacity_sectors() / 2048
+                )),
+                Err(error) => super::serial::_print(format_args!(
+                    "[strat9] virtio-blk unavailable: {}\r\n",
+                    error
+                )),
+            },
+            None => super::serial::_print(format_args!(
+                "[strat9] virtio-blk: no block device\r\n"
+            )),
+        }
+
+        // Entropy probe: read 8 bytes from virtio-rng when present.
+        match virtio_transports[..virtio_transport_count]
+            .iter()
+            .find(|info| info.device_id == super::virtio_rng::VIRTIO_RNG_DEVICE_ID)
+        {
+            Some(info) => match super::virtio_rng::VirtioRng::new(info) {
+                Ok(mut rng) => {
+                    let mut bytes = [0u8; 8];
+                    match rng.fill_bytes(&mut bytes) {
+                        // Display the 8 bytes in memory order.
+                        Ok(()) => super::serial::_print(format_args!(
+                            "[strat9] virtio-rng: {:016x}\r\n",
+                            u64::from_be_bytes(bytes)
+                        )),
+                        Err(error) => super::serial::_print(format_args!(
+                            "[strat9] virtio-rng read failed: {}\r\n",
+                            error
+                        )),
+                    }
+                }
+                Err(error) => super::serial::_print(format_args!(
+                    "[strat9] virtio-rng unavailable: {}\r\n",
+                    error
+                )),
+            },
+            None => super::serial::_print(format_args!(
+                "[strat9] virtio-rng: no entropy device\r\n"
+            )),
+        }
+
         match info.timebase_frequency() {
             Some(frequency) => {
                 match super::timer::init(frequency, info.has_isa_extension("sstc")) {
@@ -1549,6 +1601,30 @@ fn initialize_memory_allocator(
             None => super::serial::_print(format_args!(
                 "[strat9] SBI timer unavailable: DTB timebase-frequency missing\r\n"
             )),
+        }
+        // Wall clock: only touch the RTC when its MMIO window was mapped
+        // from the DTB platform regions (never fault on a board without it).
+        let rtc_mapped = platform_regions[..platform_count].iter().any(|region| {
+            let end = region.base.saturating_add(region.size);
+            super::rtc::GOLDFISH_RTC_BASE >= region.base
+                && super::rtc::GOLDFISH_RTC_BASE < end
+        });
+        if rtc_mapped && super::rtc::init(super::rtc::GOLDFISH_RTC_BASE).is_ok() {
+            match super::rtc::read_datetime() {
+                Some(datetime) => super::serial::_print(format_args!(
+                    "[strat9] rtc: {:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:09}Z\r\n",
+                    datetime.year,
+                    datetime.month,
+                    datetime.day,
+                    datetime.hour,
+                    datetime.minute,
+                    datetime.second,
+                    datetime.nanosecond
+                )),
+                None => super::serial::_print(format_args!("[strat9] rtc: unavailable\r\n")),
+            }
+        } else {
+            super::serial::_print(format_args!("[strat9] rtc: unavailable\r\n"));
         }
         scheduler_smoke_init();
     }
@@ -1585,6 +1661,13 @@ fn park() -> ! {
 pub unsafe extern "C" fn riscv_boot_entry(hart_id: usize, dtb: *const u8) -> ! {
     if hart_id != 0 {
         park();
+    }
+
+    // Enable the FPU in S-mode: sstatus.FS = Dirty. OpenSBI leaves it Off,
+    // so any floating-point instruction (FP context switch, userspace with
+    // the lp64d ABI) would raise an illegal-instruction trap otherwise.
+    unsafe {
+        core::arch::asm!("csrs sstatus, {0}", in(reg) 3usize << 13, options(nostack));
     }
 
     super::percpu::init_boot_cpu(hart_id as u32);

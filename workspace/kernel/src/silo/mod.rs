@@ -1266,8 +1266,6 @@ fn resolve_export_offset(module: &ModuleImage, ordinal: u64) -> Result<u64, Sysc
 /// Performs the require silo admin operation.
 pub fn require_silo_admin() -> Result<(), SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    // SAFETY: Current task owns its capability table during syscall execution.
-    let caps = unsafe { &*task.process.capabilities.get() };
     let required = CapPermissions {
         read: false,
         write: false,
@@ -1276,7 +1274,12 @@ pub fn require_silo_admin() -> Result<(), SyscallError> {
         revoke: false,
     };
 
-    if caps.has_resource_with_permissions(ResourceType::Silo, SILO_ADMIN_RESOURCE, required) {
+    if task
+        .process
+        .capabilities
+        .lock()
+        .has_resource_with_permissions(ResourceType::Silo, SILO_ADMIN_RESOURCE, required)
+    {
         Ok(())
     } else {
         Err(SyscallError::PermissionDenied)
@@ -1286,9 +1289,11 @@ pub fn require_silo_admin() -> Result<(), SyscallError> {
 /// Performs the resolve silo handle operation.
 fn resolve_silo_handle(handle: u64, required: CapPermissions) -> Result<u32, SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let caps = unsafe { &*task.process.capabilities.get() };
     let cap_id = CapId::from_raw(handle);
-    let cap = caps.get(cap_id).ok_or(SyscallError::BadHandle)?;
+    let cap = task
+        .process
+        .capability(cap_id)
+        .ok_or(SyscallError::BadHandle)?;
 
     // Ensure this is a Silo capability and permissions are sufficient.
     if cap.resource_type != ResourceType::Silo {
@@ -1953,9 +1958,11 @@ pub fn debug_boot_reg_active() -> bool {
 /// Performs the resolve module handle operation.
 fn resolve_module_handle(handle: u64, required: CapPermissions) -> Result<u64, SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let caps = unsafe { &*task.process.capabilities.get() };
     let cap_id = CapId::from_raw(handle);
-    let cap = caps.get(cap_id).ok_or(SyscallError::BadHandle)?;
+    let cap = task
+        .process
+        .capability(cap_id)
+        .ok_or(SyscallError::BadHandle)?;
 
     if cap.resource_type != ResourceType::Module {
         return Err(SyscallError::BadHandle);
@@ -1986,8 +1993,7 @@ pub fn create_silo_admin_capability() -> Capability {
 
 pub fn grant_silo_admin_to_task(task: &alloc::sync::Arc<Task>) -> CapId {
     let cap = create_silo_admin_capability();
-    // SAFETY: Bootstrapping. Caller must ensure exclusive access.
-    unsafe { (&mut *task.process.capabilities.get()).insert(cap) }
+    task.process.capabilities.lock().insert(cap)
 }
 
 // ============================================================================
@@ -2028,7 +2034,7 @@ pub fn sys_module_load(fd_or_ptr: u64, len: u64) -> Result<u64, SyscallError> {
                 );
 
                 let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-                let cap_id = unsafe { (&mut *task.process.capabilities.get()).insert(cap) };
+                let cap_id = task.process.capabilities.lock().insert(cap);
                 return Ok(cap_id.as_u64());
             }
         }
@@ -2061,7 +2067,7 @@ pub fn sys_module_load(fd_or_ptr: u64, len: u64) -> Result<u64, SyscallError> {
         );
 
         let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-        let cap_id = unsafe { (&mut *task.process.capabilities.get()).insert(cap) };
+        let cap_id = task.process.capabilities.lock().insert(cap);
 
         return Ok(cap_id.as_u64());
     }
@@ -2075,7 +2081,6 @@ pub fn sys_module_load(fd_or_ptr: u64, len: u64) -> Result<u64, SyscallError> {
     // - msg_type = IPC_STREAM_DATA, flags = payload length (0..48)
     // - msg_type = IPC_STREAM_EOF (or DATA with flags=0) ends the stream
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let caps = unsafe { &*task.process.capabilities.get() };
     let required = CapPermissions {
         read: true,
         write: false,
@@ -2083,8 +2088,9 @@ pub fn sys_module_load(fd_or_ptr: u64, len: u64) -> Result<u64, SyscallError> {
         grant: false,
         revoke: false,
     };
-    let cap = caps
-        .get_with_permissions(CapId::from_raw(fd_or_ptr), required)
+    let cap = task
+        .process
+        .capability_with_permissions(CapId::from_raw(fd_or_ptr), required)
         .ok_or(SyscallError::PermissionDenied)?;
     let data = match cap.resource_type {
         ResourceType::File => {
@@ -2114,7 +2120,7 @@ pub fn sys_module_load(fd_or_ptr: u64, len: u64) -> Result<u64, SyscallError> {
         CapPermissions::all(),
     );
 
-    let cap_id = unsafe { (&mut *task.process.capabilities.get()).insert(cap) };
+    let cap_id = task.process.capabilities.lock().insert(cap);
 
     Ok(cap_id.as_u64())
 }
@@ -2236,7 +2242,7 @@ pub fn sys_silo_create(config_ptr: u64) -> Result<u64, SyscallError> {
     );
 
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let cap_id = unsafe { (&mut *task.process.capabilities.get()).insert(cap) };
+    let cap_id = task.process.capabilities.lock().insert(cap);
 
     Ok(cap_id.as_u64())
 }
@@ -2253,11 +2259,11 @@ pub fn sys_silo_config(handle: u64, res_ptr: u64) -> Result<u64, SyscallError> {
     if config.caps_len > 0 {
         let caps_list = read_caps_list(config.caps_ptr, config.caps_len)?;
         let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-        let caps = unsafe { &*task.process.capabilities.get() };
 
         for cap_handle in caps_list {
-            let cap = caps
-                .get(CapId::from_raw(cap_handle))
+            let cap = task
+                .process
+                .capability(CapId::from_raw(cap_handle))
                 .ok_or(SyscallError::BadHandle)?;
             if !cap.permissions.grant {
                 return Err(SyscallError::PermissionDenied);
@@ -2430,7 +2436,6 @@ fn start_silo_by_id(silo_id: u32, instance_name: Option<&str>) -> Result<u64, Sy
                 return Err(SyscallError::PermissionDenied);
             }
         };
-        let caps = unsafe { &mut *task.process.capabilities.get() };
         let mut out = Vec::with_capacity(granted_caps.len());
         for handle in granted_caps {
             // Enforce: caller must currently hold the capability.
@@ -2438,7 +2443,11 @@ fn start_silo_by_id(silo_id: u32, instance_name: Option<&str>) -> Result<u64, Sy
                 rollback_loading(previous_state);
                 return Err(SyscallError::PermissionDenied);
             }
-            let Some(dup) = caps.duplicate(CapId::from_raw(handle)) else {
+            let dup = {
+                let mut caps = task.process.capabilities.lock();
+                caps.duplicate(CapId::from_raw(handle))
+            };
+            let Some(dup) = dup else {
                 rollback_loading(previous_state);
                 return Err(SyscallError::PermissionDenied);
             };
@@ -2778,8 +2787,11 @@ pub fn sys_silo_kill(handle: u64) -> Result<u64, SyscallError> {
 
 /// Performs the silo has capability operation.
 fn silo_has_capability(task: &Task, cap_id: u64) -> bool {
-    let caps = unsafe { &*task.process.capabilities.get() };
-    caps.get(CapId::from_raw(cap_id)).is_some()
+    task.process
+        .capabilities
+        .lock()
+        .get(CapId::from_raw(cap_id))
+        .is_some()
 }
 
 /// Returns whether delegated resource.
@@ -2801,7 +2813,6 @@ fn is_delegated_resource(rt: ResourceType) -> bool {
 
 /// Returns whether admin task.
 fn is_admin_task(task: &Task) -> bool {
-    let caps = unsafe { &*task.process.capabilities.get() };
     let required = CapPermissions {
         read: false,
         write: false,
@@ -2809,7 +2820,10 @@ fn is_admin_task(task: &Task) -> bool {
         grant: true,
         revoke: false,
     };
-    caps.has_resource_with_permissions(ResourceType::Silo, SILO_ADMIN_RESOURCE, required)
+    task.process
+        .capabilities
+        .lock()
+        .has_resource_with_permissions(ResourceType::Silo, SILO_ADMIN_RESOURCE, required)
 }
 
 /// Maps elf start error.
@@ -2907,9 +2921,9 @@ pub fn enforce_cap_for_current_task(handle: u64) -> Result<(), SyscallError> {
         return Ok(());
     }
 
-    let caps = unsafe { &*task.process.capabilities.get() };
-    let cap = caps
-        .get(CapId::from_raw(handle))
+    let cap = task
+        .process
+        .capability(CapId::from_raw(handle))
         .ok_or(SyscallError::BadHandle)?;
 
     if !is_delegated_resource(cap.resource_type) {
@@ -2972,7 +2986,6 @@ pub fn enforce_console_access() -> Result<(), SyscallError> {
         }
     }
     drop(mgr);
-    let caps = unsafe { &*task.process.capabilities.get() };
     let required = CapPermissions {
         read: false,
         write: true,
@@ -2980,7 +2993,12 @@ pub fn enforce_console_access() -> Result<(), SyscallError> {
         grant: false,
         revoke: false,
     };
-    if caps.has_resource_type_with_permissions(ResourceType::Console, required) {
+    if task
+        .process
+        .capabilities
+        .lock()
+        .has_resource_type_with_permissions(ResourceType::Console, required)
+    {
         Ok(())
     } else {
         Err(SyscallError::PermissionDenied)

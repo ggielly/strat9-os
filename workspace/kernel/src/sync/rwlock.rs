@@ -18,6 +18,7 @@
 //! park, so a continuous stream of readers can never starve a waiting writer.
 //!
 //! The trade-off is the mirror image: back-to-back writers can delay new
+//! readers, and competing writers can lose the post-release race to fresh
 //! readers. A phase-fair lock (two counters, a phase value and a reader
 //! in/out count) would bound both sides, but needs several atomics and a more
 //! intricate fast path. Silo-manager traffic is dominated by short reader
@@ -112,10 +113,11 @@ impl<T: ?Sized, G: Guardian> RwLock<T, G> {
             if state & WRITER_BIT != 0 {
                 return false;
             }
-            debug_assert!(
-                state & READER_MASK != READER_MASK,
-                "RwLock reader count overflow"
-            );
+            // Reader count lives in the bits below WRITER_BIT. Refuse to
+            // carry into the writer bit even in release builds.
+            if state & READER_MASK == READER_MASK {
+                return false;
+            }
             match self.state.compare_exchange_weak(
                 state,
                 state + 1,

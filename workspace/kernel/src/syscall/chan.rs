@@ -39,7 +39,6 @@ pub fn sys_chan_create(capacity: u64) -> Result<u64, SyscallError> {
         id => id,
     };
 
-    let caps = unsafe { &mut *task.process.capabilities.get() };
     let cap_id = crate::capability::CapId::new();
     let chan_cap = crate::capability::Capability {
         id: cap_id,
@@ -57,7 +56,7 @@ pub fn sys_chan_create(capacity: u64) -> Result<u64, SyscallError> {
         // a custom badge so the receiver can distinguish individual clients.
         badge: cap_id.as_u64(),
     };
-    let handle = caps.insert(chan_cap);
+    let handle = task.process.capabilities.lock().insert(chan_cap);
 
     log::debug!(
         "syscall: CHAN_CREATE(cap={}) => chan={} handle={}",
@@ -88,9 +87,9 @@ pub fn sys_chan_send(handle: u64, msg_ptr: u64) -> Result<u64, SyscallError> {
     }
 
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let caps = unsafe { &*task.process.capabilities.get() };
-    let cap = caps
-        .get(CapId::from_raw(handle))
+    let cap = task
+        .process
+        .capability(CapId::from_raw(handle))
         .ok_or(SyscallError::BadHandle)?;
     if cap.resource_type != ResourceType::Channel || !cap.permissions.write {
         return Err(SyscallError::PermissionDenied);
@@ -114,9 +113,9 @@ pub fn sys_chan_recv(handle: u64, msg_ptr: u64) -> Result<u64, SyscallError> {
     crate::silo::enforce_cap_for_current_task(handle)?;
 
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let caps = unsafe { &*task.process.capabilities.get() };
-    let cap = caps
-        .get(CapId::from_raw(handle))
+    let cap = task
+        .process
+        .capability(CapId::from_raw(handle))
         .ok_or(SyscallError::BadHandle)?;
     if cap.resource_type != ResourceType::Channel || !cap.permissions.read {
         return Err(SyscallError::PermissionDenied);
@@ -150,9 +149,9 @@ pub fn sys_chan_try_recv(handle: u64, msg_ptr: u64) -> Result<u64, SyscallError>
     crate::silo::enforce_cap_for_current_task(handle)?;
 
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let caps = unsafe { &*task.process.capabilities.get() };
-    let cap = caps
-        .get(CapId::from_raw(handle))
+    let cap = task
+        .process
+        .capability(CapId::from_raw(handle))
         .ok_or(SyscallError::BadHandle)?;
     if cap.resource_type != ResourceType::Channel || !cap.permissions.read {
         return Err(SyscallError::PermissionDenied);
@@ -182,25 +181,27 @@ pub fn sys_chan_close(handle: u64) -> Result<u64, SyscallError> {
     crate::silo::enforce_cap_for_current_task(handle)?;
 
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let caps = unsafe { &mut *task.process.capabilities.get() };
-    let cap = caps
-        .get(CapId::from_raw(handle))
-        .ok_or(SyscallError::BadHandle)?;
-    if cap.resource_type != ResourceType::Channel {
-        return Err(SyscallError::BadHandle);
-    }
-    let chan_id = ChanId::from_u64(cap.resource as u64);
-    let has_revoke = cap.permissions.revoke;
+    let (cap, chan_id, has_revoke) = {
+        let mut caps = task.process.capabilities.lock();
+        let cap_ref = caps
+            .get(CapId::from_raw(handle))
+            .ok_or(SyscallError::BadHandle)?;
+        if cap_ref.resource_type != ResourceType::Channel {
+            return Err(SyscallError::BadHandle);
+        }
+        let chan_id = ChanId::from_u64(cap_ref.resource as u64);
+        let has_revoke = cap_ref.permissions.revoke;
+        let cap = caps
+            .remove(CapId::from_raw(handle))
+            .ok_or(SyscallError::BadHandle)?;
+        (cap, chan_id, has_revoke)
+    };
+    debug_assert_eq!(cap.resource_type, ResourceType::Channel);
 
     // Look up the channel to get its capacity for quota release.
     let capacity = channel::get_channel(chan_id)
         .map(|c| c.capacity())
         .unwrap_or(0);
-
-    let cap = caps
-        .remove(CapId::from_raw(handle))
-        .ok_or(SyscallError::BadHandle)?;
-    debug_assert_eq!(cap.resource_type, ResourceType::Channel);
 
     // Release per-process IPC quota for this handle.
     task.process.ipc_quota.release(capacity);

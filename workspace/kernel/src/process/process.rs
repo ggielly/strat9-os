@@ -1,5 +1,5 @@
 use crate::{
-    capability::CapabilityTable,
+    capability::{CapId, CapPermissions, Capability, CapabilityTable},
     ipc::quota::IpcQuota,
     memory::AddressSpace,
     process::{signal::SigActionData, task::SyncUnsafeCell},
@@ -20,8 +20,28 @@ pub struct Process {
     pub address_space_lock: SpinLock<()>,
     /// File descriptor table for this process
     pub fd_table: SyncUnsafeCell<FileDescriptorTable>,
-    /// Capabilities granted to this process
-    pub capabilities: SyncUnsafeCell<CapabilityTable>,
+    /// Capabilities granted to this process.
+    ///
+    /// # Locking model
+    ///
+    /// The table is protected by this per-process spinlock: threads of the
+    /// same process may run syscalls concurrently on several CPUs, so every
+    /// access must go through this lock or the owned-copy helpers
+    /// [`Process::capability`] / [`Process::capability_with_permissions`].
+    ///
+    /// Rules:
+    /// - Never hold the guard across a blocking operation (IPC send/recv,
+    ///   waitqueues) or across a call that takes another lock: clone the
+    ///   [`Capability`] out first and drop the guard.
+    /// - Never hold two processes' capability locks at once. Transfer paths
+    ///   duplicate in the source table, drop the guard, then insert in the
+    ///   destination table.
+    /// - When the guard is held, the only locks that may be taken beneath it
+    ///   are the leaf locks reached by `CapabilityTable` itself
+    ///   (`CAPABILITY_MANAGER` and the memory-region registry on insert).
+    ///   `SILO_MANAGER`, the scheduler and the fd table must be acquired
+    ///   before this lock, never after.
+    pub capabilities: SpinLock<CapabilityTable>,
 
     /// Signal actions (handlers) for this process
     pub signal_actions: SyncUnsafeCell<[SigActionData; 64]>,
@@ -55,7 +75,7 @@ impl Process {
             address_space: SyncUnsafeCell::new(address_space),
             address_space_lock: SpinLock::new(()),
             fd_table: SyncUnsafeCell::new(FileDescriptorTable::new()),
-            capabilities: SyncUnsafeCell::new(CapabilityTable::new()),
+            capabilities: SpinLock::new(CapabilityTable::new()),
             signal_actions: SyncUnsafeCell::new([SigActionData::default(); 64]),
             brk: AtomicU64::new(0),
             mmap_hint: AtomicU64::new(crate::kaslr::mmap_base()),
@@ -64,6 +84,27 @@ impl Process {
             umask: AtomicU32::new(0o022),
             ipc_quota: IpcQuota::new(),
         }
+    }
+
+    /// Look up a capability by handle and return an owned copy.
+    ///
+    /// The per-process capability lock is released before returning, so the
+    /// caller may safely perform blocking or lock-taking work with the result.
+    pub fn capability(&self, id: CapId) -> Option<Capability> {
+        self.capabilities.lock().get(id).cloned()
+    }
+
+    /// Look up a capability by handle with a permission check, returning an
+    /// owned copy (the lock is released before returning).
+    pub fn capability_with_permissions(
+        &self,
+        id: CapId,
+        required: CapPermissions,
+    ) -> Option<Capability> {
+        self.capabilities
+            .lock()
+            .get_with_permissions(id, required)
+            .cloned()
     }
 
     /// Clone the current address-space Arc under the process slot lock.

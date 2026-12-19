@@ -418,8 +418,12 @@ fn sys_null() -> Result<u64, SyscallError> {
 fn sys_handle_close(_handle: u64) -> Result<u64, SyscallError> {
     crate::silo::enforce_cap_for_current_task(_handle)?;
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let caps = unsafe { &mut *task.process.capabilities.get() };
-    if let Some(cap) = caps.remove(CapId::from_raw(_handle)) {
+    let cap = task
+        .process
+        .capabilities
+        .lock()
+        .remove(CapId::from_raw(_handle));
+    if let Some(cap) = cap {
         release_capability(&cap, Some(task.id));
         log::trace!("syscall: HANDLE_CLOSE({})", _handle);
         Ok(0)
@@ -429,9 +433,10 @@ fn sys_handle_close(_handle: u64) -> Result<u64, SyscallError> {
 }
 
 pub(crate) fn insert_capability_with_retention(
-    caps: &mut crate::capability::CapabilityTable,
+    process: &crate::process::process::Process,
     cap: crate::capability::Capability,
 ) -> Result<CapId, SyscallError> {
+    let mut caps = process.capabilities.lock();
     let id = caps.insert(cap);
     if let Some(inserted) = caps.get(id) {
         if inserted.resource_type == ResourceType::MemoryRegion {
@@ -462,11 +467,13 @@ pub(crate) fn insert_capability_with_retention(
 fn sys_handle_duplicate(handle: u64) -> Result<u64, SyscallError> {
     crate::silo::enforce_cap_for_current_task(handle)?;
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let caps = unsafe { &mut *task.process.capabilities.get() };
-    let dup = caps
+    let dup = task
+        .process
+        .capabilities
+        .lock()
         .duplicate(CapId::from_raw(handle))
         .ok_or(SyscallError::PermissionDenied)?;
-    let id = insert_capability_with_retention(caps, dup)?;
+    let id = insert_capability_with_retention(&task.process, dup)?;
     Ok(id.as_u64())
 }
 
@@ -476,9 +483,9 @@ const HANDLE_EVENT_WRITABLE: u64 = 1 << 1;
 /// Performs the poll handle events operation.
 fn poll_handle_events(handle: u64) -> Result<u64, SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let caps = unsafe { &*task.process.capabilities.get() };
-    let cap = caps
-        .get(CapId::from_raw(handle))
+    let cap = task
+        .process
+        .capability(CapId::from_raw(handle))
         .ok_or(SyscallError::BadHandle)?;
 
     match cap.resource_type {
@@ -629,7 +636,7 @@ fn sys_handle_grant(handle: u64, target_pid: u64) -> Result<u64, SyscallError> {
 
     let source = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     let granted = {
-        let source_caps = unsafe { &*source.process.capabilities.get() };
+        let source_caps = source.process.capabilities.lock();
         let cap = source_caps
             .get(CapId::from_raw(handle))
             .ok_or(SyscallError::BadHandle)?;
@@ -642,8 +649,7 @@ fn sys_handle_grant(handle: u64, target_pid: u64) -> Result<u64, SyscallError> {
     };
 
     let target = crate::process::get_task_by_pid(pid).ok_or(SyscallError::NotFound)?;
-    let target_caps = unsafe { &mut *target.process.capabilities.get() };
-    let new_id = insert_capability_with_retention(target_caps, granted)?;
+    let new_id = insert_capability_with_retention(&target.process, granted)?;
     Ok(new_id.as_u64())
 }
 
@@ -651,20 +657,17 @@ fn sys_handle_grant(handle: u64, target_pid: u64) -> Result<u64, SyscallError> {
 fn sys_handle_revoke(handle: u64) -> Result<u64, SyscallError> {
     crate::silo::enforce_cap_for_current_task(handle)?;
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let caps = unsafe { &mut *task.process.capabilities.get() };
-
-    {
+    let cap = {
+        let mut caps = task.process.capabilities.lock();
         let cap = caps
             .get(CapId::from_raw(handle))
             .ok_or(SyscallError::BadHandle)?;
         if !cap.permissions.revoke {
             return Err(SyscallError::PermissionDenied);
         }
-    }
-
-    let cap = caps
-        .remove(CapId::from_raw(handle))
-        .ok_or(SyscallError::BadHandle)?;
+        caps.remove(CapId::from_raw(handle))
+            .ok_or(SyscallError::BadHandle)?
+    };
     release_capability(&cap, Some(task.id));
     Ok(0)
 }
@@ -712,9 +715,9 @@ fn sys_handle_info(handle: u64, out_ptr: u64) -> Result<u64, SyscallError> {
         return Err(SyscallError::Fault);
     }
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let caps = unsafe { &*task.process.capabilities.get() };
-    let cap = caps
-        .get(CapId::from_raw(handle))
+    let cap = task
+        .process
+        .capability(CapId::from_raw(handle))
         .ok_or(SyscallError::BadHandle)?;
 
     let info = HandleInfoAbi {

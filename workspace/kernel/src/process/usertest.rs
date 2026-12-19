@@ -219,6 +219,7 @@ static mut USER_TASK_AS: Option<Arc<AddressSpace>> = None;
 /// 1. Switches CR3 to the user address space
 /// 2. Pushes an IRET frame (SS, RSP, RFLAGS, CS, RIP)
 /// 3. Executes IRETQ to jump to Ring 3 code
+#[cfg(target_arch = "x86_64")]
 extern "C" fn ring3_trampoline() -> ! {
     use crate::arch::gdt;
 
@@ -294,6 +295,16 @@ extern "C" fn ring3_trampoline() -> ! {
             options(noreturn),
         );
     }
+}
+
+/// RISC-V variant of the ring-3 demo trampoline.
+///
+/// The test payload written by this module is x86 machine code and the
+/// port has no user-mode support yet, so there is nothing meaningful to
+/// execute here.
+#[cfg(target_arch = "riscv64")]
+extern "C" fn ring3_trampoline() -> ! {
+    panic!("RISC-V user-mode test trampoline is not implemented")
 }
 
 /// Write the user-mode test program into the code page.

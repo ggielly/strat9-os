@@ -84,6 +84,7 @@ fn panic_hook_dump_context(_info: &PanicInfo) {
 // Register / stack helpers
 // -----------------------------------------------------------------------
 
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn read_rbp() -> u64 {
     let rbp: u64;
@@ -93,6 +94,7 @@ fn read_rbp() -> u64 {
     rbp
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn read_rsp() -> u64 {
     let rsp: u64;
@@ -102,11 +104,13 @@ fn read_rsp() -> u64 {
     rsp
 }
 
+#[cfg(target_arch = "x86_64")]
 fn addr_readable(addr: u64) -> bool {
     crate::memory::paging::translate(VirtAddr::new(addr)).is_some()
 }
 
 /// Read CR0, CR2, CR3, CR4 into the provided mutable references.
+#[cfg(target_arch = "x86_64")]
 fn read_cr_regs() -> (u64, u64, u64, u64) {
     let cr0: u64;
     let cr2: u64;
@@ -122,6 +126,7 @@ fn read_cr_regs() -> (u64, u64, u64, u64) {
 }
 
 /// Dump backtrace via frame-pointer unwinding, printing directly to serial.
+#[cfg(target_arch = "x86_64")]
 fn dump_backtrace() {
     crate::serial_println!("RSP=0x{:016X} RBP=0x{:016X}", read_rsp(), read_rbp());
     crate::serial_println!("Backtrace (frame-pointer):");
@@ -153,6 +158,74 @@ fn dump_backtrace() {
             break;
         }
         rbp = prev;
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+fn read_rbp() -> u64 {
+    let fp: u64;
+    unsafe {
+        core::arch::asm!("mv {}, s0", out(reg) fp, options(nomem, nostack));
+    }
+    fp
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+fn read_rsp() -> u64 {
+    let sp: u64;
+    unsafe {
+        core::arch::asm!("mv {}, sp", out(reg) sp, options(nomem, nostack));
+    }
+    sp
+}
+
+#[cfg(target_arch = "riscv64")]
+fn addr_readable(addr: u64) -> bool {
+    crate::memory::paging::translate(VirtAddr::new(addr)).is_some()
+}
+
+/// RISC-V has no CR0/CR2/CR4; report satp in the CR3 slot and zero the rest.
+#[cfg(target_arch = "riscv64")]
+fn read_cr_regs() -> (u64, u64, u64, u64) {
+    let satp: u64;
+    unsafe {
+        core::arch::asm!("csrr {}, satp", out(reg) satp, options(nomem, nostack));
+    }
+    (0, 0, satp, 0)
+}
+
+/// Dump backtrace by walking the RISC-V frame-pointer chain.
+///
+/// With `-C force-frame-pointers=yes` the prologue keeps `s0` pointing at
+/// the caller's frame top: `[s0 - 8]` holds the return address and
+/// `[s0 - 16]` the previous `s0`.
+#[cfg(target_arch = "riscv64")]
+fn dump_backtrace() {
+    crate::serial_println!("RSP=0x{:016X} RBP=0x{:016X}", read_rsp(), read_rbp());
+    crate::serial_println!("Backtrace (frame-pointer):");
+    let mut fp = read_rbp();
+    for i in 0..16 {
+        if fp == 0 || (fp & 0x7) != 0 || !addr_readable(fp.saturating_sub(8)) {
+            crate::serial_println!("  #{:02}: stop (invalid fp)", i);
+            break;
+        }
+        let ret = unsafe { *((fp - 8) as *const u64) };
+        let prev = unsafe { *((fp - 16) as *const u64) };
+        if let Some((name, offset)) = super::symbols::lookup(ret) {
+            if offset == 0 {
+                crate::serial_println!("  #{:02}: RIP=0x{:016X}  {}", i, ret, name);
+            } else {
+                crate::serial_println!("  #{:02}: RIP=0x{:016X}  {}+0x{:x}", i, ret, name, offset);
+            }
+        } else {
+            crate::serial_println!("  #{:02}: RIP=0x{:016X}", i, ret);
+        }
+        if prev <= fp || prev.saturating_sub(fp) > 1024 * 1024 {
+            break;
+        }
+        fp = prev;
     }
 }
 

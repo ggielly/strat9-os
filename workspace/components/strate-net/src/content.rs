@@ -2,9 +2,9 @@ use alloc::{string::String, vec, vec::Vec};
 use core::fmt::Write;
 
 use smoltcp::socket::tcp;
-use strate_net::syscalls::call;
+use strate_net::paths::ROOT_ENTRIES;
 
-use crate::state::{NetworkStrate, ROOT_ENTRIES};
+use crate::state::NetworkStrate;
 
 impl NetworkStrate {
     pub(crate) fn generate_content(
@@ -123,10 +123,11 @@ impl NetworkStrate {
                 Ok(content)
             }
             "resolve" => Ok(b"use /net/resolve/<hostname>\n".to_vec()),
-            "tcp" => Ok(b"use /net/tcp/listen/<port>, /net/tcp/listen-once/<port>, /net/tcp/connect/<ip>/<port>[/<local_port>], /net/tcp/listeners, /net/tcp/connections, /net/tcp/stats\n".to_vec()),
+            "ping" => Ok(b"use /net/ping/<ipv4> or /net/ping6/<ipv6>\n".to_vec()),
+            "tcp" => Ok(b"use /net/tcp/listen/<port>, /net/tcp/listen-once/<port>, /net/tcp/accept/<port>, /net/tcp/adopt/<fid>, /net/tcp/connect/<ip>/<port>[/<local_port>], /net/tcp/listeners, /net/tcp/connections, /net/tcp/stats\n".to_vec()),
             "tcp/listeners" => {
                 let mut content = Vec::new();
-                if self.tcp_listeners.is_empty() {
+                if self.tcp_listeners.is_empty() && self.tcp_acceptors.is_empty() {
                     content.extend_from_slice(b"none\n");
                 } else {
                     for (fid, listener) in self.tcp_listeners.iter() {
@@ -138,6 +139,25 @@ impl NetworkStrate {
                             listener.port,
                             Self::tcp_state_name(socket.state()),
                             mode
+                        );
+                        content.extend_from_slice(line.as_bytes());
+                    }
+                    for (fid, acceptor) in self.tcp_acceptors.iter() {
+                        let states: Vec<&str> = acceptor
+                            .sockets
+                            .iter()
+                            .map(|&handle| {
+                                Self::tcp_state_name(
+                                    self.sockets.get::<tcp::Socket>(handle).state(),
+                                )
+                            })
+                            .collect();
+                        let line = alloc::format!(
+                            "fid={} port={} mode=accept backlog={} states={}\n",
+                            fid,
+                            acceptor.port,
+                            acceptor.sockets.len(),
+                            states.join(",")
                         );
                         content.extend_from_slice(line.as_bytes());
                     }
@@ -199,11 +219,87 @@ impl NetworkStrate {
                 )
                 .into_bytes())
             }
+            "stats" => {
+                let dev = crate::device::device_stats();
+                let mut established = 0usize;
+                let mut connecting = 0usize;
+                let mut closing = 0usize;
+                for conn in self.tcp_connections.values() {
+                    let socket = self.sockets.get::<tcp::Socket>(conn.socket);
+                    match socket.state() {
+                        tcp::State::Established => established += 1,
+                        tcp::State::SynSent | tcp::State::SynReceived => connecting += 1,
+                        tcp::State::Closed => {}
+                        _ => closing += 1,
+                    }
+                }
+                let cached_bytes: usize = self
+                    .open_handles
+                    .values()
+                    .filter_map(|handle| handle.cached_content.as_ref())
+                    .map(|content| content.len())
+                    .sum();
+                let mut out = String::new();
+                let _ = writeln!(out, "rx_frames={}", dev.rx_frames);
+                let _ = writeln!(out, "rx_errors={}", dev.rx_errors);
+                let _ = writeln!(out, "tx_frames={}", dev.tx_frames);
+                let _ = writeln!(out, "tx_drops={}", dev.tx_drops);
+                let _ = writeln!(out, "tcp_listeners={}", self.tcp_listeners.len());
+                let _ = writeln!(out, "tcp_acceptors={}", self.tcp_acceptors.len());
+                let _ = writeln!(out, "tcp_connections={}", self.tcp_connections.len());
+                let _ = writeln!(
+                    out,
+                    "tcp_unadopted={}",
+                    self.tcp_connections
+                        .values()
+                        .filter(|conn| conn.origin.is_some())
+                        .count()
+                );
+                let _ = writeln!(out, "tcp_established={}", established);
+                let _ = writeln!(out, "tcp_connecting={}", connecting);
+                let _ = writeln!(out, "tcp_closing={}", closing);
+                let _ = writeln!(out, "udp_bound={}", self.udp_bound.len());
+                let _ = writeln!(out, "udp_connections={}", self.udp_connections.len());
+                let _ = writeln!(out, "open_handles={}", self.open_handles.len());
+                let _ = writeln!(out, "owned_handles={}", self.handle_owners.len());
+                let _ = writeln!(out, "next_fid={}", self.next_fid);
+                let _ = writeln!(out, "linger_sockets={}", self.lingering_sockets.len());
+                let _ = writeln!(out, "sockets={}", self.sockets.iter().count());
+                let tcp_sockets = self.tcp_listeners.len()
+                    + self.tcp_connections.len()
+                    + self
+                        .tcp_acceptors
+                        .values()
+                        .map(|acceptor| acceptor.sockets.len())
+                        .sum::<usize>();
+                let _ = writeln!(out, "tcp_sockets={}", tcp_sockets);
+                let _ = writeln!(
+                    out,
+                    "tcp_buffer_bytes~={}",
+                    tcp_sockets * 2 * crate::state::TCP_BUFFER_SIZE
+                );
+                let _ = writeln!(out, "cached_content_bytes={}", cached_bytes);
+                let _ = writeln!(out, "pending_pings={}", self.pending_pings.len());
+                let _ = writeln!(out, "ping_replies={}", self.ping_replies.len());
+                let _ = writeln!(out, "dns_pending={}", self.dns_pending.len());
+                let _ = writeln!(out, "dns_cache_entries={}", self.dns_cache.len());
+                let _ = writeln!(out, "dns_cache_hits={}", self.dns_cache.hits());
+                let _ = writeln!(out, "dns_cache_misses={}", self.dns_cache.misses());
+                let _ = writeln!(out, "dns_queries={}", self.counters.dns_queries);
+                let _ = writeln!(out, "dns_timeouts={}", self.counters.dns_timeouts);
+                let _ = writeln!(out, "dns_failures={}", self.counters.dns_failures);
+                let _ = writeln!(out, "pings_sent={}", self.counters.pings_sent);
+                let _ = writeln!(out, "ping_timeouts={}", self.counters.ping_timeouts);
+                let _ = writeln!(out, "tcp_accepted={}", self.counters.tcp_accepted);
+                let _ = writeln!(out, "tcp_rejected={}", self.counters.tcp_rejected);
+                let _ = writeln!(out, "accept_recycled={}", self.counters.accept_recycled);
+                let _ = writeln!(out, "ipc_requests={}", self.counters.ipc_requests);
+                Ok(out.into_bytes())
+            }
             "udp" => Ok(b"use /net/udp/bind/<port>, /net/udp/connect/<ip>/<port> or /net/udp/send/<ip>/<port>\n".to_vec()),
             path if path.starts_with("resolve/") => {
                 let name = &path[8..];
-                self.resolve_hostname_blocking(name)
-                    .map(|addr| alloc::format!("{}\n", addr).into_bytes())
+                self.resolve_name(file_id, name)
             }
             path if path.starts_with("ping/") || path.starts_with("ping6/") => {
                 // Replies are global in the ICMP socket: hand each one only
@@ -214,17 +310,11 @@ impl NetworkStrate {
                     .position(|&(_, _, fid)| fid == file_id)
                 {
                     let (seq, rtt_us, _) = self.ping_replies.remove(pos);
-                    let _ = call::debug_log(b"[ping] read returning seq=");
-                    let _ = call::debug_log(&[(seq >> 8) as u8, seq as u8]);
-                    let _ = call::debug_log(b" rtt=");
-                    let _ = call::debug_log(&[(rtt_us / 1000) as u8]);
-                    let _ = call::debug_log(b"ms\n");
                     let mut buf = vec![0u8; 10];
                     buf[0..2].copy_from_slice(&seq.to_le_bytes());
                     buf[2..10].copy_from_slice(&rtt_us.to_le_bytes());
                     Ok(buf)
                 } else {
-                    let _ = call::debug_log(b"[ping] read: no replies waiting\n");
                     Ok(Vec::new())
                 }
             }

@@ -12,11 +12,14 @@ pub mod paging;
 pub mod pci;
 pub mod percpu;
 pub mod plic;
+pub mod rtc;
 pub mod sbi;
 pub mod serial;
 pub mod timer;
 pub mod trap;
+pub mod virtio_blk;
 pub mod virtio_mmio;
+pub mod virtio_rng;
 
 // ---------------------------------------------------------------------------
 // Transitional stubs (x86-only subsystems). Each is scheduled to become a

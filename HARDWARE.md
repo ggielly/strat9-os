@@ -1,6 +1,6 @@
 # Hardware Support
 
-> Last updated: 2026-07-20
+> Last updated: 2026-12-19
 
 ## Tested platforms
 
@@ -11,6 +11,12 @@ Strat9-OS boots and runs successfully on:
 | **QEMU** | Emulator | UEFI (OVMF) | Primary dev target, all features validated |
 | **VMware Workstation** | Hypervisor | UEFI | Production-like virtualisation |
 | **Lenovo ThinkPad X13** | Laptop (x86_64) | UEFI | Real hardware validation |
+
+## Experimental platforms
+
+| Platform | Type | Boot | Status |
+|---|---|---|---|
+| **RISC-V (QEMU virt)** | Emulator | OpenSBI → S-mode | 🟡 Experimental: kernel boots until timer/cooperative task; userspace not yet |
 
 ---
 
@@ -170,7 +176,6 @@ These are platforms and devices we plan to support:
 | Target | Type | Notes |
 |---|---|---|
 | **ARM64 (QEMU virt)** | Architecture | Port kernel to aarch64 |
-| **RISC-V (QEMU virt)** | Architecture | Port kernel to riscv64 |
 | **ACPI PCI hotplug** | Bus | Physical PCIe hot-add/remove |
 | **Intel IGD / GOP** | Display | Intel integrated graphics |
 | **NVMe IO queues** | Storage | Multiple queues for throughput |

@@ -24,6 +24,7 @@ struct UserLaunchCtx {
 }
 
 /// Performs the ring3 test trampoline operation.
+#[cfg(target_arch = "x86_64")]
 extern "C" fn ring3_test_trampoline(ctx_ptr: u64) -> ! {
     use crate::arch::gdt;
 
@@ -51,6 +52,15 @@ extern "C" fn ring3_test_trampoline(ctx_ptr: u64) -> ! {
             options(noreturn),
         );
     }
+}
+
+/// RISC-V variant of the ring-3 test trampoline.
+///
+/// The fork tests launch x86 machine code and the port has no user-mode
+/// support yet.
+#[cfg(target_arch = "riscv64")]
+extern "C" fn ring3_test_trampoline(_ctx_ptr: u64) -> ! {
+    panic!("RISC-V user-mode test trampoline is not implemented")
 }
 
 /// Performs the spawn user program task operation.

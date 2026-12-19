@@ -36,3 +36,20 @@ rustflags = [
     "-C",
     "force-frame-pointers=yes",
 ]
+
+# Custom target used by Makefile.riscv (--target ../../targets/riscv64-strat9.json).
+# Cargo names a JSON target after its file stem, so the table above does not
+# match: duplicate the RISC-V flags here.
+[target.riscv64-strat9]
+rustflags = [
+    "-C",
+    "target-feature=+f,+d",
+    "-C",
+    "link-arg=-Tworkspace/kernel/linker-riscv.ld",
+    "-C",
+    "relocation-model=static",
+    "-C",
+    "code-model=medium",
+    "-C",
+    "force-frame-pointers=yes",
+]
