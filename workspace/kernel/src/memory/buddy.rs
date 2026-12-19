@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 // Buddy allocator implementation
 //
 // Refcount sentinel invariant (OSTD-style, fully enforced):
@@ -252,7 +274,7 @@ impl BuddyAllocator {
 
             let bytes = segment_count.saturating_mul(mem::size_of::<ZoneSegment>());
             let storage_phys =
-                boot_alloc::alloc_bytes_accessible(bytes, mem::align_of::<ZoneSegment>())
+                boot_alloc::alloc_bytes_accessible_topdown(bytes, mem::align_of::<ZoneSegment>())
                     .unwrap_or_else(|| {
                         panic!(
                             "Buddy allocator: unable to reserve {} bytes for {:?} segment table",
@@ -260,6 +282,8 @@ impl BuddyAllocator {
                         )
                     })
                     .as_u64();
+            // SAFETY: `storage_phys` was just allocated for exactly `bytes`,
+            // HHDM-mapped, and zeroing `bytes` bytes stays within it.
             unsafe {
                 ptr::write_bytes(phys_to_virt(storage_phys) as *mut u8, 0, bytes);
             }
@@ -293,14 +317,15 @@ impl BuddyAllocator {
             }
             crate::e9_mark!(b'A');
 
-            let pool_start = boot_alloc::alloc_bytes_accessible(needed_bytes, PAGE_SIZE as usize)
-                .unwrap_or_else(|| {
-                    panic!(
-                        "Buddy allocator: unable to reserve {} bytes for zone {:?} bitmaps",
-                        needed_bytes, self.zones[zi].zone_type
-                    )
-                })
-                .as_u64();
+            let pool_start =
+                boot_alloc::alloc_bytes_accessible_topdown(needed_bytes, PAGE_SIZE as usize)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "Buddy allocator: unable to reserve {} bytes for zone {:?} bitmaps",
+                            needed_bytes, self.zones[zi].zone_type
+                        )
+                    })
+                    .as_u64();
             crate::e9_mark!(b'B');
             let pool_end = pool_start.saturating_add(reserved_bytes);
             self.bitmap_pool[zi] = (pool_start, pool_end);
@@ -311,6 +336,8 @@ impl BuddyAllocator {
             let count = (pool_end - pool_start) as usize;
             crate::e9_mark!(b'C');
             for i in 0..count {
+                // SAFETY: `i < count`, and `dst` addresses the `count`-byte
+                // bitmap pool just reserved and HHDM-mapped.
                 unsafe {
                     core::ptr::write_volatile(dst.add(i), 0);
                 }
@@ -495,6 +522,8 @@ impl BuddyAllocator {
                         zone.zone_type, num_bytes, pool_end.saturating_sub(cursor),
                     );
                     segment.pageblock_tags = phys_to_virt(cursor) as *mut u8;
+                    // SAFETY: `pageblock_tags` points into the bitmap pool with
+                    // `pageblock_count` bytes reserved (asserted above).
                     unsafe {
                         ptr::write_bytes(
                             segment.pageblock_tags,
@@ -1281,6 +1310,8 @@ impl BuddyAllocator {
         }
         let idx = Self::pageblock_index(segment, phys);
         debug_assert!(idx < segment.pageblock_count);
+        // SAFETY: `pageblock_tags` is non-null with `pageblock_count > 0` and
+        // `idx < pageblock_count` (debug-asserted).
         unsafe { Self::decode_pageblock_tag(*segment.pageblock_tags.add(idx)) }
     }
 
@@ -1311,6 +1342,8 @@ impl BuddyAllocator {
         );
 
         for idx in start_idx..=end_idx {
+            // SAFETY: `idx` stays within `pageblock_count` (asserted above),
+            // so this writes reserved pageblock tag storage.
             unsafe {
                 *segment.pageblock_tags.add(idx) = migratetype as u8;
             }
@@ -1325,6 +1358,8 @@ impl BuddyAllocator {
                 continue;
             }
             for idx in 0..segment.pageblock_count {
+                // SAFETY: `idx < pageblock_count` and the tags pointer is
+                // non-null (checked above).
                 let migratetype =
                     unsafe { Self::decode_pageblock_tag(*segment.pageblock_tags.add(idx)) };
                 counts[migratetype.index()] = counts[migratetype.index()].saturating_add(1);
@@ -1567,6 +1602,39 @@ impl BuddyAllocator {
 
         let cpu_idx = crate::arch::percpu::current_cpu_index();
         if ALLOC_IN_PROGRESS[cpu_idx].swap(true, core::sync::atomic::Ordering::Acquire) {
+            // No allocation here: print through the synchronous paths first so
+            // the real-hardware screen shows the culprit even if the panic
+            // dump itself cannot allocate.
+            crate::serial_force_println!("****************************************");
+            crate::serial_force_println!(
+                "*** BUDDY RECURSION cpu={} order={} mt={:?} ***",
+                cpu_idx,
+                order,
+                migratetype
+            );
+            crate::serial_force_println!("****************************************");
+            // Non-allocating frame-pointer walk: identifies the caller even
+            // when the panic dump cannot allocate.
+            let mut rbp: u64;
+            unsafe {
+                core::arch::asm!(
+                    "mov {}, rbp",
+                    out(reg) rbp,
+                    options(nomem, nostack, preserves_flags)
+                );
+            }
+            for depth in 0..6 {
+                if rbp == 0 {
+                    break;
+                }
+                let ret = unsafe { core::ptr::read_volatile((rbp + 8) as *const u64) };
+                let next = unsafe { core::ptr::read_volatile(rbp as *const u64) };
+                crate::serial_force_println!("*** BT[{}] ret={:#x} ***", depth, ret);
+                if next <= rbp {
+                    break;
+                }
+                rbp = next;
+            }
             panic!("Recursive allocation detected on CPU {}!", cpu_idx);
         }
 
@@ -1600,6 +1668,39 @@ impl BuddyAllocator {
 
         let cpu_idx = crate::arch::percpu::current_cpu_index();
         if ALLOC_IN_PROGRESS[cpu_idx].swap(true, core::sync::atomic::Ordering::Acquire) {
+            // No allocation here: print through the synchronous paths first so
+            // the real-hardware screen shows the culprit even if the panic
+            // dump itself cannot allocate.
+            crate::serial_force_println!("****************************************");
+            crate::serial_force_println!(
+                "*** BUDDY RECURSION cpu={} order={} mt={:?} ***",
+                cpu_idx,
+                order,
+                migratetype
+            );
+            crate::serial_force_println!("****************************************");
+            // Non-allocating frame-pointer walk: identifies the caller even
+            // when the panic dump cannot allocate.
+            let mut rbp: u64;
+            unsafe {
+                core::arch::asm!(
+                    "mov {}, rbp",
+                    out(reg) rbp,
+                    options(nomem, nostack, preserves_flags)
+                );
+            }
+            for depth in 0..6 {
+                if rbp == 0 {
+                    break;
+                }
+                let ret = unsafe { core::ptr::read_volatile((rbp + 8) as *const u64) };
+                let next = unsafe { core::ptr::read_volatile(rbp as *const u64) };
+                crate::serial_force_println!("*** BT[{}] ret={:#x} ***", depth, ret);
+                if next <= rbp {
+                    break;
+                }
+                rbp = next;
+            }
             panic!("Recursive allocation detected on CPU {}!", cpu_idx);
         }
 
@@ -1801,6 +1902,17 @@ pub fn debug_buddy_lock_addr() -> usize {
 static ALLOC_IN_PROGRESS: [core::sync::atomic::AtomicBool; crate::arch::percpu::MAX_CPUS] =
     [const { core::sync::atomic::AtomicBool::new(false) }; crate::arch::percpu::MAX_CPUS];
 
+/// True when this CPU is currently inside the buddy allocator (alloc or free).
+///
+/// The panic handler uses this to avoid running the full, allocating panic
+/// dump when it would re-enter the allocator and turn the original panic into
+/// a misleading "Recursive allocation detected" double panic.
+pub(crate) fn allocator_busy_on_this_cpu() -> bool {
+    let cpu_idx = crate::arch::percpu::current_cpu_index();
+    cpu_idx < ALLOC_IN_PROGRESS.len()
+        && ALLOC_IN_PROGRESS[cpu_idx].load(core::sync::atomic::Ordering::Acquire)
+}
+
 struct LocalFrameCache {
     len: usize,
     frames: [u64; LOCAL_CACHE_CAPACITY],
@@ -1988,17 +2100,58 @@ fn local_cached_inc_phys(phys: u64, migratetype: Migratetype) {
         .fetch_add(1, AtomicOrdering::Relaxed);
 }
 
+/// Decrement a cached-frame counter without ever wrapping below zero.
+///
+/// These counters are *heuristics*: they feed `zone_effective_free_pages()`
+/// and the compaction scoring, never the free lists themselves.  Under memory
+/// pressure they can briefly drift (a drained remote cache, a frame freed on a
+/// different CPU), and a plain `fetch_sub` would wrap to `usize::MAX` and make
+/// the allocator believe there are billions of cached pages.  Saturating at 0
+/// keeps the heuristic conservative and, more importantly, keeps a stale
+/// count from turning into an allocator panic/underflow.
+#[inline]
+fn cached_counter_dec(counter: &core::sync::atomic::AtomicUsize) -> usize {
+    let mut current = counter.load(AtomicOrdering::Relaxed);
+    loop {
+        if current == 0 {
+            return 0;
+        }
+        match counter.compare_exchange_weak(
+            current,
+            current - 1,
+            AtomicOrdering::Relaxed,
+            AtomicOrdering::Relaxed,
+        ) {
+            Ok(_) => return current,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 #[inline]
 fn local_cached_dec_phys(phys: u64, migratetype: Migratetype) {
-    let prev_total = LOCAL_CACHED_FRAMES.fetch_sub(1, AtomicOrdering::Relaxed);
-    debug_assert!(prev_total > 0);
+    let prev_total = cached_counter_dec(&LOCAL_CACHED_FRAMES);
     let zone = zone_index_for_phys(phys);
-    let prev_zone = LOCAL_CACHED_ZONE_FRAMES[zone].fetch_sub(1, AtomicOrdering::Relaxed);
-    debug_assert!(prev_zone > 0);
-    let prev_zone_type = LOCAL_CACHED_ZONE_MIGRATETYPE_FRAMES
-        [local_cached_zone_migratetype_slot(zone, migratetype)]
-    .fetch_sub(1, AtomicOrdering::Relaxed);
-    debug_assert!(prev_zone_type > 0);
+    let prev_zone = cached_counter_dec(&LOCAL_CACHED_ZONE_FRAMES[zone]);
+    if prev_zone == 0 {
+        // Keep a bounded diagnostic: this is a heuristic drift, not a fatal
+        // error anymore.  Printing from the allocator must stay rate-limited
+        // and allocation-free.
+        static WARNED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+        if WARNED.fetch_add(1, AtomicOrdering::Relaxed) < 8 {
+            crate::serial_force_println!(
+                "[buddy] cached-zone drift: phys={:#x} zone={} total={} mt={:?}",
+                phys,
+                zone,
+                prev_total,
+                migratetype
+            );
+        }
+    }
+    let _prev_zone_type = cached_counter_dec(
+        &LOCAL_CACHED_ZONE_MIGRATETYPE_FRAMES
+            [local_cached_zone_migratetype_slot(zone, migratetype)],
+    );
 }
 
 fn drain_local_caches_to_global(max_pages: usize, global: &mut OnDemandGlobalLock) -> usize {
@@ -2120,6 +2273,26 @@ pub fn get_allocator() -> &'static SpinLock<Option<BuddyAllocator>> {
     &BUDDY_ALLOCATOR
 }
 
+/// Snapshot of managed physical memory in bytes, for `/proc/meminfo`.
+///
+/// Returns `(total_bytes, free_bytes)`, or `(0, 0)` when the allocator is not
+/// initialised yet (early boot). Takes the global allocator lock only to read
+/// accounting counters and performs no allocation, so it is safe from the
+/// procfs read path (IRQ state is handled by the lock's default `IrqDisabled`
+/// guardian).
+pub fn meminfo_bytes() -> (u64, u64) {
+    let guard = get_allocator().lock();
+    let Some(alloc) = guard.as_ref() else {
+        return (0, 0);
+    };
+    let (total_pages, allocated_pages) = alloc.page_totals();
+    let free_pages = total_pages.saturating_sub(allocated_pages);
+    (
+        (total_pages as u64).saturating_mul(PAGE_SIZE),
+        (free_pages as u64).saturating_mul(PAGE_SIZE),
+    )
+}
+
 fn refill_local_cache(
     cpu_idx: usize,
     global: &mut OnDemandGlobalLock,
@@ -2131,6 +2304,27 @@ fn refill_local_cache(
         Err(AllocError::OutOfMemory) => (global.alloc_with_migratetype(0, migratetype)?, 0),
         Err(e) => return Err(e),
     };
+
+    // When a full refill block is not entirely cacheable for this migratetype,
+    // splitting it into 16 order-0 pages individually would push the
+    // non-cacheable remainder through `free_phys_batch` one page at a time
+    // (and can overflow the overflow array). Return the whole block as a
+    // single order-0 allocation instead. Partial-span is treated
+    // conservatively: test both the first and last page.
+    if order == LOCAL_CACHE_REFILL_ORDER {
+        let base_phys = base.start_address.as_u64();
+        let refill_frames = 1usize << order;
+        let last_phys = base_phys + ((refill_frames - 1) as u64) * PAGE_SIZE;
+        let fully_cacheable = is_cacheable_phys_for(base_phys, migratetype)
+            && is_cacheable_phys_for(last_phys, migratetype);
+        if !fully_cacheable {
+            global.free(base, order);
+            let f0 = global.alloc_with_migratetype(0, migratetype)?;
+            global.unlock();
+            return Ok(f0);
+        }
+    }
+
     global.unlock();
 
     let frame_count = 1usize << order;
@@ -2218,6 +2412,18 @@ fn alloc_order0_cached(migratetype: Migratetype) -> Result<PhysFrame, AllocError
         return Ok(frame);
     }
 
+    // Avoid a premature OOM when the caller's migratetype caches are empty but
+    // the other class still holds idle frames. Never hold the global lock while
+    // probing local caches, so this stays after the `global.unlock()` above.
+    for other in crate::memory::zone::Migratetype::ALL {
+        if other == migratetype {
+            continue;
+        }
+        if let Some(frame) = steal_from_other_caches(cpu_idx, other) {
+            return Ok(frame);
+        }
+    }
+
     global.alloc_with_migratetype(0, migratetype)
 }
 
@@ -2245,7 +2451,7 @@ fn free_order0_cached(frame: PhysFrame, migratetype: Migratetype) {
     }
 
     let cpu_idx = crate::arch::percpu::current_cpu_index();
-    let mut spill = [0u64; LOCAL_CACHE_FLUSH_BATCH];
+    let mut spill = [0u64; LOCAL_CACHE_FLUSH_BATCH + 1];
 
     let spill_len = {
         let mut cache = LOCAL_FRAME_CACHES[local_cache_slot(cpu_idx, migratetype)].lock();
@@ -2258,7 +2464,7 @@ fn free_order0_cached(frame: PhysFrame, migratetype: Migratetype) {
         }
 
         // Cache full: pop existing frames to spill to buddy, then retry the push.
-        let mut spill_len = cache.pop_many(&mut spill);
+        let mut spill_len = cache.pop_many(&mut spill[..LOCAL_CACHE_FLUSH_BATCH]);
         for phys in spill.iter().take(spill_len).copied() {
             local_cached_dec_phys(phys, migratetype);
         }
@@ -2353,6 +2559,29 @@ pub fn alloc_migratetype(
 /// `_token` is a compile-time proof that interrupts are disabled on the calling CPU.
 pub fn free(_token: &IrqDisabledToken, frame: PhysFrame, order: u8) {
     let migratetype = BuddyAllocator::block_migratetype(frame.start_address.as_u64());
+
+    // Public free-entry guard only: internal drain/spill paths
+    // (`free_phys_batch`, `drain_local_caches_*`) legitimately re-free frames
+    // already flagged FREE, so the check is NOT added to the trait impl or
+    // `free_order0_cached`. Do not check refcount: `mark_block_allocated`
+    // leaves REFCOUNT_UNUSED on live buddy blocks.
+    let meta = get_meta(frame.start_address);
+    if meta.get_flags() & crate::memory::frame::frame_flags::FREE != 0 {
+        panic!(
+            "buddy: double free of frame {:#x} order {}",
+            frame.start_address.as_u64(),
+            order
+        );
+    }
+    if meta.get_order() != order {
+        panic!(
+            "buddy: free order mismatch frame {:#x}: meta={} arg={}",
+            frame.start_address.as_u64(),
+            meta.get_order(),
+            order
+        );
+    }
+
     if order == 0 {
         free_order0_cached(frame, migratetype);
     } else {

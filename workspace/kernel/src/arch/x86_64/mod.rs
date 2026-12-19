@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! x86_64 architecture-specific code
 //!
 //! Inspired by MaestroOS `arch/x86/mod.rs`
@@ -9,11 +31,12 @@ pub mod gdt;
 pub mod idt;
 pub mod io;
 pub mod ioapic;
+pub mod iommu;
 pub mod keyboard;
 pub mod keyboard_layout;
-pub mod keyboard_us;
 pub mod mouse;
 pub mod msi;
+pub mod pat;
 pub mod pci;
 pub mod percpu;
 pub mod pic;
@@ -92,6 +115,10 @@ pub fn init_cpu_extensions() {
             xsetbv(0, xcr0 & supported);
         }
     }
+
+    // Program IA32_PAT so the framebuffer can select write-combining through
+    // the PAT bit. Idempotent: APs reach this function too.
+    pat::init();
 }
 
 /// Whether CR4.OSXSAVE is currently enabled on this CPU.

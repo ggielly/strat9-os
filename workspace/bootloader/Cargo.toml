@@ -11,22 +11,14 @@ name = "strat9-bootloader"
 path = "src/main.rs"
 
 [dependencies]
-uefi = { version = "0.39", features = ["alloc", "global_allocator", "logger", "panic_handler"] }
-x86_64 = "0.15"
-log = "0.4"
+# `panic_handler` and `logger` are deliberately NOT enabled: both route output
+# through firmware protocols that dereference gBS. After ExitBootServices
+# EDK2 has set gBS = NULL, so a panic on the handoff path faults and kills
+# QEMU. This crate installs its own firmware-free panic handler and uses only
+# the 0x3F8/0xE9 ports, which are valid at any boot stage.
+uefi = { version = "0.41", features = ["alloc", "global_allocator"] }
 
 # Re-use the ABI definitions from the kernel
 strat9-abi = { workspace = true }
-
-[features]
-default = []
-serial_debug = []
-
-[profile.dev]
-panic = "abort"
-
-[profile.release]
-panic = "abort"
-lto = true
-opt-level = "s"
-strip = true
+# Shared ELF64 parser (same implementation as the kernel loaders)
+strat9-elf-core = { workspace = true }

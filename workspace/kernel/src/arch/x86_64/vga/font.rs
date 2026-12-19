@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! PSF (PC Screen Font) font parsing.
 //!
 //! Supports PSF1 and PSF2 font formats including unicode map decoding.
@@ -125,9 +147,9 @@ pub(crate) fn parse_psf2_unicode_map(font: &[u8], info: &FontInfo) -> Vec<(u32, 
                 continue;
             }
             if let Some((cp, adv)) = decode_utf8_at(font, i) {
-                if !map.iter().any(|(u, _)| *u == cp) {
-                    map.push((cp, glyph));
-                }
+                // Collect everything, then sort+dedup below: the previous
+                // linear duplicate check made this O(n^2).
+                map.push((cp, glyph));
                 i += adv;
             } else {
                 i += 1;
@@ -135,5 +157,8 @@ pub(crate) fn parse_psf2_unicode_map(font: &[u8], info: &FontInfo) -> Vec<(u32, 
         }
     }
 
+    // Stable sort keeps the first glyph declared for a duplicated codepoint.
+    map.sort_by_key(|(cp, _)| *cp);
+    map.dedup_by_key(|(cp, _)| *cp);
     map
 }

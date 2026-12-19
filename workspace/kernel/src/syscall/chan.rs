@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Typed MPMC sync-channel syscall handlers.
 //!
 //! Provides bounded multi-producer, multi-consumer channels for
@@ -16,10 +38,11 @@ use crate::{
 
 const MSG_SIZE: usize = core::mem::size_of::<IpcMessage>();
 
-// ABI contract: userspace hardcodes MSG_SIZE = 256.  If IpcMessage's size
-// changes, this assertion forces a deliberate review of the userspace ABI.
+// ABI contract: userspace uses `strat9_abi::data::IPC_MESSAGE_SIZE`.
+// If IpcMessage's size changes, this assertion forces a deliberate review of
+// the userspace ABI in lock-step with the ABI constant.
 const _: () = assert!(
-    MSG_SIZE == 256,
+    MSG_SIZE == strat9_abi::data::IPC_MESSAGE_SIZE,
     "IpcMessage size changed : update userspace ABI"
 );
 
@@ -39,6 +62,7 @@ pub fn sys_chan_create(capacity: u64) -> Result<u64, SyscallError> {
         id => id,
     };
 
+    let caps = unsafe { &*task.process.capabilities.get() };
     let cap_id = crate::capability::CapId::new();
     let chan_cap = crate::capability::Capability {
         id: cap_id,
@@ -55,8 +79,9 @@ pub fn sys_chan_create(capacity: u64) -> Result<u64, SyscallError> {
         // When this capability is granted/delegated, the granter can supply
         // a custom badge so the receiver can distinguish individual clients.
         badge: cap_id.as_u64(),
+        dma: crate::capability::DmaRights::none(),
     };
-    let handle = task.process.capabilities.lock().insert(chan_cap);
+    let handle = caps.insert(chan_cap);
 
     log::debug!(
         "syscall: CHAN_CREATE(cap={}) => chan={} handle={}",
@@ -75,6 +100,15 @@ pub fn sys_chan_create(capacity: u64) -> Result<u64, SyscallError> {
 /// sender's global identity.  A sender cannot forge the badge because the
 /// kernel overwrites `msg.sender` after reading the message from user-space.
 pub fn sys_chan_send(handle: u64, msg_ptr: u64) -> Result<u64, SyscallError> {
+    sys_chan_send_timeout(handle, msg_ptr, 0)
+}
+
+/// SYS_CHAN_SEND_TIMEOUT (225): send with a bounded wait for space.
+pub fn sys_chan_send_timeout(
+    handle: u64,
+    msg_ptr: u64,
+    timeout_ns: u64,
+) -> Result<u64, SyscallError> {
     crate::silo::enforce_cap_for_current_task(handle)?;
 
     let user_slice = UserSliceRead::new(msg_ptr, MSG_SIZE).map_err(SyscallError::from)?;
@@ -87,9 +121,9 @@ pub fn sys_chan_send(handle: u64, msg_ptr: u64) -> Result<u64, SyscallError> {
     }
 
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let cap = task
-        .process
-        .capability(CapId::from_raw(handle))
+    let caps = unsafe { &*task.process.capabilities.get() };
+    let cap = caps
+        .get(CapId::from_raw(handle))
         .ok_or(SyscallError::BadHandle)?;
     if cap.resource_type != ResourceType::Channel || !cap.permissions.write {
         return Err(SyscallError::PermissionDenied);
@@ -102,7 +136,8 @@ pub fn sys_chan_send(handle: u64, msg_ptr: u64) -> Result<u64, SyscallError> {
     msg.sender = cap.badge;
 
     let chan = channel::get_channel(chan_id).ok_or(SyscallError::BadHandle)?;
-    chan.send(msg).map_err(SyscallError::from)?;
+    chan.send_deadline(msg, crate::sync::deadline_after_ns(timeout_ns))
+        .map_err(SyscallError::from)?;
 
     Ok(0)
 }
@@ -110,12 +145,21 @@ pub fn sys_chan_send(handle: u64, msg_ptr: u64) -> Result<u64, SyscallError> {
 /// SYS_CHAN_RECV (222): receive one `IpcMessage`, blocking if empty.
 
 pub fn sys_chan_recv(handle: u64, msg_ptr: u64) -> Result<u64, SyscallError> {
+    sys_chan_recv_timeout(handle, msg_ptr, 0)
+}
+
+/// SYS_CHAN_RECV_TIMEOUT (226): receive with a bounded wait.
+pub fn sys_chan_recv_timeout(
+    handle: u64,
+    msg_ptr: u64,
+    timeout_ns: u64,
+) -> Result<u64, SyscallError> {
     crate::silo::enforce_cap_for_current_task(handle)?;
 
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let cap = task
-        .process
-        .capability(CapId::from_raw(handle))
+    let caps = unsafe { &*task.process.capabilities.get() };
+    let cap = caps
+        .get(CapId::from_raw(handle))
         .ok_or(SyscallError::BadHandle)?;
     if cap.resource_type != ResourceType::Channel || !cap.permissions.read {
         return Err(SyscallError::PermissionDenied);
@@ -127,7 +171,9 @@ pub fn sys_chan_recv(handle: u64, msg_ptr: u64) -> Result<u64, SyscallError> {
     let user_slice = UserSliceWrite::new(msg_ptr, MSG_SIZE).map_err(SyscallError::from)?;
 
     let chan = channel::get_channel(chan_id).ok_or(SyscallError::BadHandle)?;
-    let msg = chan.recv().map_err(SyscallError::from)?;
+    let msg = chan
+        .recv_deadline(crate::sync::deadline_after_ns(timeout_ns))
+        .map_err(SyscallError::from)?;
 
     let n = user_slice.copy_from(unsafe {
         core::slice::from_raw_parts(&msg as *const IpcMessage as *const u8, MSG_SIZE)
@@ -149,9 +195,9 @@ pub fn sys_chan_try_recv(handle: u64, msg_ptr: u64) -> Result<u64, SyscallError>
     crate::silo::enforce_cap_for_current_task(handle)?;
 
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let cap = task
-        .process
-        .capability(CapId::from_raw(handle))
+    let caps = unsafe { &*task.process.capabilities.get() };
+    let cap = caps
+        .get(CapId::from_raw(handle))
         .ok_or(SyscallError::BadHandle)?;
     if cap.resource_type != ResourceType::Channel || !cap.permissions.read {
         return Err(SyscallError::PermissionDenied);
@@ -181,27 +227,25 @@ pub fn sys_chan_close(handle: u64) -> Result<u64, SyscallError> {
     crate::silo::enforce_cap_for_current_task(handle)?;
 
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let (cap, chan_id, has_revoke) = {
-        let mut caps = task.process.capabilities.lock();
-        let cap_ref = caps
-            .get(CapId::from_raw(handle))
-            .ok_or(SyscallError::BadHandle)?;
-        if cap_ref.resource_type != ResourceType::Channel {
-            return Err(SyscallError::BadHandle);
-        }
-        let chan_id = ChanId::from_u64(cap_ref.resource as u64);
-        let has_revoke = cap_ref.permissions.revoke;
-        let cap = caps
-            .remove(CapId::from_raw(handle))
-            .ok_or(SyscallError::BadHandle)?;
-        (cap, chan_id, has_revoke)
-    };
-    debug_assert_eq!(cap.resource_type, ResourceType::Channel);
+    let caps = unsafe { &*task.process.capabilities.get() };
+    let cap = caps
+        .get(CapId::from_raw(handle))
+        .ok_or(SyscallError::BadHandle)?;
+    if cap.resource_type != ResourceType::Channel {
+        return Err(SyscallError::BadHandle);
+    }
+    let chan_id = ChanId::from_u64(cap.resource as u64);
+    let has_revoke = cap.permissions.revoke;
 
     // Look up the channel to get its capacity for quota release.
     let capacity = channel::get_channel(chan_id)
         .map(|c| c.capacity())
         .unwrap_or(0);
+
+    let cap = caps
+        .remove(CapId::from_raw(handle))
+        .ok_or(SyscallError::BadHandle)?;
+    debug_assert_eq!(cap.resource_type, ResourceType::Channel);
 
     // Release per-process IPC quota for this handle.
     task.process.ipc_quota.release(capacity);

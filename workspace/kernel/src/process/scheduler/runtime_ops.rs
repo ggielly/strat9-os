@@ -1,24 +1,84 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 use super::*;
 
 static FINISH_INTERRUPT_TRACE_BUDGET: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(32);
 
+/// Put the current task to sleep until at least `ticks` scheduler ticks pass.
+/// Unlike `yield_task`, this removes the task from the runnable queue while it
+/// waits, so periodic kernel workers do not keep a CPU busy when idle.
+pub fn sleep_current_task_ticks(ticks: u64) {
+    if ticks == 0 {
+        yield_task();
+        return;
+    }
+
+    let Some(task_id) = current_task_id() else {
+        yield_task();
+        return;
+    };
+    let Some(task) = get_task_by_id(task_id) else {
+        yield_task();
+        return;
+    };
+
+    let deadline = super::now_ns().saturating_add(
+        ticks.saturating_mul(crate::arch::timer::NS_PER_TICK),
+    );
+    task.wake_deadline_ns
+        .store(deadline, core::sync::atomic::Ordering::Relaxed);
+
+    while super::now_ns() < deadline {
+        block_current_task();
+    }
+    task.wake_deadline_ns
+        .store(0, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// Initialize the scheduler
 pub fn init_scheduler() {
-    // Build scheduler state only for CPUs that are actually online. Using the
-    // registered per-CPU count here can strand runnable tasks on AP slots that
-    // never reached the scheduler gate.
-    let cpu_count = crate::arch::smp::cpu_count().max(1);
+    // Build scheduler state only for CPUs that are actually online. Indexing
+    // `0..cpu_count` is wrong: CPU indices are sparse, so that range can
+    // include offline slots and omit live ones.
+    let mut online = [0usize; crate::arch::percpu::MAX_CPUS];
+    let mut cpu_count = crate::arch::percpu::online_cpu_indices(&mut online);
+    if cpu_count == 0 {
+        // The BSP (0) is always online; keep the scheduler usable if the mask
+        // is not published yet.
+        online[0] = 0;
+        cpu_count = 1;
+    }
     crate::serial_println!(
-        "[trace][sched] init_scheduler enter cpu_count={}",
+        "[trace][sched] init_scheduler enter online_cpus={}",
         cpu_count
     );
     // Build the scheduler outside the global scheduler lock to avoid
     // lock-order inversions (`GLOBAL_SCHED_STATE -> allocator`) during task/stack
     // allocation in `GlobalSchedState::new`.
     let new_sched = GlobalSchedState::new();
-    // Initialize per-CPU scheduler state for each active CPU.
-    for i in 0..cpu_count {
+    // Initialize per-CPU scheduler state for each online CPU.
+    for &i in &online[..cpu_count] {
         let cpu_sched = super::core_impl::create_cpu_scheduler(i);
         *LOCAL_SCHEDULERS[i].lock() = Some(cpu_sched);
     }
@@ -44,17 +104,22 @@ pub fn init_scheduler() {
 /// Add a task to the scheduler
 pub fn add_task(task: Arc<Task>) {
     let tid = task.id;
-    crate::serial_force_println!(
-        "[trace][sched] add_task enter tid={} name={}",
-        tid.as_u64(),
-        task.name
-    );
-    crate::serial_force_println!(
-        "[trace][sched] lock addrs sched={:#x} slab={:#x} buddy={:#x}",
-        crate::process::scheduler::debug_scheduler_lock_addr(),
-        crate::memory::heap::debug_slab_lock_addr(),
-        crate::memory::buddy::debug_buddy_lock_addr()
-    );
+    // Task creation can be frequent (watchdog respawns, exec). Keep the
+    // diagnostics but only emit them when scheduler tracing is requested.
+    let verbose = crate::process::scheduler_verbose_enabled();
+    if verbose {
+        crate::serial_force_println!(
+            "[trace][sched] add_task enter tid={} name={}",
+            tid.as_u64(),
+            task.name
+        );
+        crate::serial_force_println!(
+            "[trace][sched] lock addrs sched={:#x} slab={:#x} buddy={:#x}",
+            crate::process::scheduler::debug_scheduler_lock_addr(),
+            crate::memory::heap::debug_slab_lock_addr(),
+            crate::memory::buddy::debug_buddy_lock_addr()
+        );
+    }
     let mut spins = 0usize;
     let mut scheduler = loop {
         if let Some(guard) = GLOBAL_SCHED_STATE.try_lock() {
@@ -71,20 +136,29 @@ pub fn add_task(task: Arc<Task>) {
         }
         core::hint::spin_loop();
     };
-    crate::serial_force_println!("[trace][sched] add_task lock acquired tid={}", tid.as_u64());
     let ipi_to_cpu = if let Some(ref mut sched) = *scheduler {
-        crate::serial_force_println!(
-            "[trace][sched] add_task scheduler present tid={}",
-            tid.as_u64()
-        );
+        if verbose {
+            crate::serial_force_println!(
+                "[trace][sched] add_task lock acquired tid={}",
+                tid.as_u64()
+            );
+            crate::serial_force_println!(
+                "[trace][sched] add_task scheduler present tid={}",
+                tid.as_u64()
+            );
+        }
         let ipi = sched.add_task(task);
-        crate::serial_force_println!("[trace][sched] add_task done tid={}", tid.as_u64());
+        if verbose {
+            crate::serial_force_println!("[trace][sched] add_task done tid={}", tid.as_u64());
+        }
         ipi
     } else {
-        crate::serial_force_println!(
-            "[trace][sched] add_task scheduler missing tid={}",
-            tid.as_u64()
-        );
+        if verbose {
+            crate::serial_force_println!(
+                "[trace][sched] add_task scheduler missing tid={}",
+                tid.as_u64()
+            );
+        }
         None
     };
     drop(scheduler);
@@ -120,10 +194,10 @@ pub fn schedule() -> ! {
 pub fn schedule_on_cpu(cpu_index: usize) -> ! {
     crate::e9_println!("BD-ENTER cpu={}", cpu_index);
     // TEMP DEBUG raw pulse: BD-ENTER via raw marks too (formatted E9 may be silent).
-    unsafe {
-        crate::e9_mark!(b'B');
-        crate::e9_mark!(b'D');
-    }
+
+    crate::e9_mark!(b'B');
+    crate::e9_mark!(b'D');
+
     // Disable interrupts for the entire critical section.
     //
     // On the BSP, IF may be 1 (interrupts were enabled in Phase 9).
@@ -150,27 +224,45 @@ pub fn schedule_on_cpu(cpu_index: usize) -> ! {
                 crate::e9_println!("BD first_task cpu={} waited={}", cpu_index, wait_iters);
             }
             drop(scheduler);
-            // Pick first task via LOCAL per-CPU state.
-            let idx = if cpu_index < active_cpu_count() {
+            // Pick first task via LOCAL per-CPU state. CPU indices are sparse:
+            // never assume `cpu_index` is backed by a scheduler slot.
+            let idx = if super::cpu_has_scheduler(cpu_index) {
                 cpu_index
-            } else {
+            } else if super::cpu_has_scheduler(0) {
+                log::error!(
+                    "[sched] schedule_on_cpu: cpu {} is offline or uninitialized; falling back to cpu 0",
+                    cpu_index
+                );
                 0
+            } else {
+                // No usable scheduler anywhere: halt this CPU instead of
+                // spinning forever on a dead slot.
+                log::error!(
+                    "[sched] schedule_on_cpu: no online CPU has a scheduler (cpu={})",
+                    cpu_index
+                );
+                loop {
+                    crate::arch::hlt();
+                }
             };
-            unsafe {
-                crate::e9_mark!(b'M');
-            }
+
+            crate::e9_mark!(b'M');
+
             let mut local = LOCAL_SCHEDULERS[idx].lock();
-            unsafe {
-                crate::e9_mark!(b'N');
-            }
+
+            crate::e9_mark!(b'N');
+
             if let Some(ref mut cpu) = *local {
                 break super::core_impl::pick_next_task_local(cpu, idx);
             }
-            // LOCAL not ready yet : drop and spin.
+            // LOCAL not ready yet : drop and spin, but never silently.
             drop(local);
             wait_iters = wait_iters.saturating_add(1);
             if wait_iters == 1 || (wait_iters % 1_000_000 == 0 && wait_iters > 0) {
-                crate::e9_println!("BD-WAIT-LOCAL cpu={} iters={}", cpu_index, wait_iters);
+                log::error!(
+                    "[sched] schedule_on_cpu: cpu {} scheduler slot empty; retrying",
+                    idx
+                );
             }
             core::hint::spin_loop();
             continue;
@@ -183,13 +275,12 @@ pub fn schedule_on_cpu(cpu_index: usize) -> ! {
         }
         core::hint::spin_loop();
     }; // Lock is released here before jumping to first task
-    unsafe {
-        crate::e9_mark!(b'R');
-    }
+
+    crate::e9_mark!(b'R');
+
     super::task_ops::flush_deferred_silo_cleanups();
-    unsafe {
-        crate::e9_mark!(b'r');
-    }
+
+    crate::e9_mark!(b'r');
 
     // NOTE: serial_force_println! (formatted format_args!) hangs in this kernel build
     // (known vtable issue). Raw E9 marks only in the scheduler hot path.
@@ -200,9 +291,9 @@ pub fn schedule_on_cpu(cpu_index: usize) -> ! {
             first_task.kernel_stack.virt_base.as_u64() + first_task.kernel_stack.size as u64;
         crate::arch::tss::set_kernel_stack(crate::arch::xshim::VirtAddr::new(stack_top));
         crate::arch::syscall::set_kernel_rsp(stack_top);
-        unsafe {
-            crate::e9_mark!(b'S');
-        }
+
+        crate::e9_mark!(b'S');
+
         crate::serial_force_println!(
             "[trace][sched] schedule_on_cpu stacks set cpu={} rsp0={:#x}",
             cpu_index,
@@ -212,9 +303,9 @@ pub fn schedule_on_cpu(cpu_index: usize) -> ! {
 
     // Switch to the first task's address space (no-op for kernel tasks)
     // SAFETY: The first task's address space is valid (kernel AS at boot).
-    unsafe {
-        crate::e9_mark!(b'U');
-    }
+
+    crate::e9_mark!(b'U');
+
     if let Err(e) = validate_task_context(&first_task) {
         panic!(
             "scheduler: invalid first task '{}' (id={:?}): {}",
@@ -229,9 +320,8 @@ pub fn schedule_on_cpu(cpu_index: usize) -> ! {
     unsafe {
         first_task.process.address_space_arc().switch_to();
     }
-    unsafe {
-        crate::e9_mark!(b'K');
-    }
+
+    crate::e9_mark!(b'K');
 
     // Jump to the first task (never returns)
     // SAFETY: The context was set up by CpuContext::new with a valid stack frame.
@@ -261,15 +351,31 @@ pub fn finish_switch() {
         &super::perf_counters::CTX_SWITCH_COUNT,
     );
     let cpu_index = current_cpu_index();
-    let mut task_to_drop = None;
+    let mut task_to_drop: (Option<Arc<Task>>, Option<Arc<Task>>) = (None, None);
     {
         // Lock order: LOCAL only (rank 4).
+        // The LOCAL lock is expected to be free here: it was released before
+        // the context switch and this CPU has IRQs disabled. A bounded wait
+        // turns a stuck/corrupted lock into a diagnosable panic instead of a
+        // silent hang (mirrors finish_interrupt_switch).
+        const MAX_FS_SPINS: usize = 50_000_000;
         let mut spins = 0usize;
         let mut guard = loop {
             if let Some(g) = LOCAL_SCHEDULERS[cpu_index].try_lock_no_irqsave() {
                 break g;
             }
             spins = spins.saturating_add(1);
+            if spins >= MAX_FS_SPINS {
+                crate::e9_println!(
+                    "[BUG] finish_switch: LOCAL lock not released after {} spins, cpu={}",
+                    spins,
+                    cpu_index
+                );
+                panic!(
+                    "finish_switch: LOCAL lock stuck after {} spins on cpu {}",
+                    spins, cpu_index
+                );
+            }
             if spins % 1_000_000 == 0 {
                 #[cfg(target_arch = "x86_64")]
                 crate::e9_mark!(b'W');
@@ -280,7 +386,8 @@ pub fn finish_switch() {
             if let Some(ref task) = cpu.current_task {
                 unsafe { task.process.address_space_arc().switch_to() };
             }
-            task_to_drop = super::core_impl::drain_post_switch_local(cpu, true);
+            let (drop_task, stale_requeue) = super::core_impl::drain_post_switch_local(cpu, true);
+            task_to_drop = (drop_task, stale_requeue);
         }
     }
 
@@ -342,13 +449,16 @@ pub fn finish_interrupt_switch() {
     // Use LOCAL lock : no spinning on GLOBAL_SCHED_STATE. The LOCAL lock for this CPU
     // is released quickly by maybe_preempt_from_interrupt before we get here.
     const MAX_IFS_SPINS: usize = 50_000_000;
-    let mut task_to_drop = None;
+    let mut task_to_drop: (Option<Arc<Task>>, Option<Arc<Task>>) = (None, None);
     let mut spins = 0usize;
     loop {
         if let Some(mut guard) = LOCAL_SCHEDULERS[cpu_index].try_lock_no_irqsave() {
             if let Some(ref mut cpu) = *guard {
-                // REQUEUE OLD TASK FIRST (while current AS is still active/stable)
-                task_to_drop = super::core_impl::drain_post_switch_local(cpu, false);
+                // REQUEUE OLD TASK FIRST (while current AS is still active/stable).
+                // `take_drop: true` so the dead task's `Arc` (and its kernel
+                // stack) is not retained forever; it is dropped after the LOCAL
+                // guard is released, below.
+                task_to_drop = super::core_impl::drain_post_switch_local(cpu, true);
 
                 // NOW SWITCH TO NEW ADDRESS SPACE
                 if let Some(ref task) = cpu.current_task {
@@ -398,7 +508,9 @@ pub fn finish_interrupt_switch() {
     // per-task accounting that were deferred from the hardirq handler.
     super::deferred_work::process_deferred_work();
 
-    let _ = task_to_drop;
+    // No scheduler lock held here: safe to drop the old task's `Arc` (its
+    // kernel stack is freed by `KernelStack::drop`).
+    drop(task_to_drop);
 }
 
 /// Yield the current task to allow other tasks to run (cooperative).
@@ -487,7 +599,52 @@ fn interrupt_frame_fits(task: &Arc<Task>, rsp: u64) -> bool {
     let stack_base = task.kernel_stack.virt_base.as_u64();
     let stack_top = stack_base + task.kernel_stack.size as u64;
     let frame_size = core::mem::size_of::<crate::syscall::SyscallFrame>() as u64;
-    rsp >= stack_base && rsp.saturating_add(frame_size) <= stack_top
+    rsp & 7 == 0 && rsp >= stack_base && rsp.saturating_add(frame_size) <= stack_top
+}
+
+#[derive(Clone, Copy)]
+struct IretFrameInfo {
+    rip: u64,
+    cs: u64,
+    rflags: u64,
+    rsp: u64,
+    ss: u64,
+}
+
+/// Read the hardware return portion of a saved SyscallFrame. The caller must
+/// first prove that the complete frame lies inside the task's kernel stack.
+#[inline]
+fn read_iret_frame(rsp: u64) -> IretFrameInfo {
+    let word = |index: usize| unsafe { core::ptr::read_unaligned((rsp as *const u64).add(index)) };
+    IretFrameInfo {
+        rip: word(15),
+        cs: word(16),
+        rflags: word(17),
+        rsp: word(18),
+        ss: word(19),
+    }
+}
+
+/// Validate an interrupt frame saved by the Ring-3 LAPIC timer path before
+/// the naked trampoline pivots stacks and executes IRETQ.
+fn validate_iret_frame(frame: IretFrameInfo) -> Result<(), &'static str> {
+    let user_top = 0x0000_8000_0000_0000u64;
+    if frame.rip == 0 || frame.rip >= user_top {
+        return Err("iret RIP is not a nonzero user-canonical address");
+    }
+    if frame.rsp == 0 || frame.rsp >= user_top {
+        return Err("iret RSP is not a nonzero user-canonical address");
+    }
+    if frame.cs != crate::arch::gdt::user_code_selector().0 as u64 {
+        return Err("iret CS is not the current CPU's user code selector");
+    }
+    if frame.ss != crate::arch::gdt::user_data_selector().0 as u64 {
+        return Err("iret SS is not the current CPU's user data selector");
+    }
+    if frame.rflags & 0x2 == 0 {
+        return Err("iret RFLAGS reserved bit 1 is clear");
+    }
+    Ok(())
 }
 
 /// Called from the timer interrupt handler (or a resched IPI) to potentially
@@ -544,7 +701,7 @@ pub fn maybe_preempt() {
                 "cpu={} preempt request task={} rt_delta={}",
                 cpu_index,
                 current.id.as_u64(),
-                cpu.current_runtime.period_delta_ticks
+                cpu.current_runtime.period_delta_ns
             ));
         }
         cpu.need_resched = false;
@@ -613,6 +770,7 @@ pub fn maybe_preempt_from_interrupt(
             cpu.need_resched = true;
         }
         if cpu.current_task.is_none() || !cpu.need_resched {
+            lockdep_release(LockRank::Local);
             return None;
         }
 
@@ -621,6 +779,7 @@ pub fn maybe_preempt_from_interrupt(
             None => {
                 #[cfg(target_arch = "x86_64")]
                 crate::e9_mark!(b'X');
+                lockdep_release(LockRank::Local);
                 return None;
             }
         };
@@ -634,13 +793,17 @@ pub fn maybe_preempt_from_interrupt(
             _task_to_drop = cpu.task_to_drop.take();
             // No context switch: return current task's FPU area for save/restore.
             let current_fpu = current.fpu_state.get() as *mut u8;
+            let cur_xcr0 = current.xcr0_mask.load(Ordering::Relaxed);
             Some(crate::arch::idt::InterruptReturnDecision {
                 next_rsp: 0,
                 old_fpu: current_fpu,
                 new_fpu: current_fpu,
+                old_xcr0: cur_xcr0,
+                new_xcr0: cur_xcr0,
+                use_xsave: crate::arch::cpuid::host_uses_xsave() as u64,
             })
         } else {
-            let mut next_rsp = next.interrupt_rsp();
+            let next_rsp = next.interrupt_rsp();
             if next.resume_kind() == crate::process::task::ResumeKind::RetFrame {
                 // TEMP: do NOT seed synthetic frames from the IRQ path yet.
                 // Resuming a synthetic frame from the raw timer stub derails the
@@ -653,34 +816,82 @@ pub fn maybe_preempt_from_interrupt(
                 _task_to_drop = cpu.task_to_drop.take();
                 if let Some(prev) = cpu.task_to_requeue.take() {
                     prev.set_state(TaskState::Running);
-                    cpu.current_task = Some(prev);
+                    let class = cpu.class_table.class_for_task(&prev);
+                    cpu.current_task = Some(prev.clone());
+                    super::publish_current_task(cpu_index, &prev, class);
                 } else {
                     current.set_state(TaskState::Running);
+                    let class = cpu.class_table.class_for_task(&current);
                     cpu.current_task = Some(current.clone());
+                    super::publish_current_task(cpu_index, &current, class);
                 }
                 next.set_state(TaskState::Ready);
                 let class = cpu.class_table.class_for_task(&next);
                 cpu.class_rqs.enqueue(class, next);
                 let current_fpu = current.fpu_state.get() as *mut u8;
+                let cur_xcr0 = current.xcr0_mask.load(Ordering::Relaxed);
+                lockdep_release(LockRank::Local);
                 return Some(crate::arch::idt::InterruptReturnDecision {
                     next_rsp: 0,
                     old_fpu: current_fpu,
                     new_fpu: current_fpu,
+                    old_xcr0: cur_xcr0,
+                    new_xcr0: cur_xcr0,
+                    use_xsave: crate::arch::cpuid::host_uses_xsave() as u64,
                 });
             }
-            let fits = interrupt_frame_fits(&next, next_rsp);
-            if next_rsp == 0 || !fits {
-                #[cfg(target_arch = "x86_64")]
-                crate::e9_mark!(b'A');
+            let fits = next_rsp != 0 && interrupt_frame_fits(&next, next_rsp);
+            let iret_frame = if fits {
+                Some(read_iret_frame(next_rsp))
+            } else {
+                None
+            };
+            let invalid_reason = if next_rsp == 0 {
+                Some("missing saved interrupt frame")
+            } else if !fits {
+                Some("saved interrupt frame is outside or misaligned in kernel stack")
+            } else {
+                iret_frame.and_then(|frame| validate_iret_frame(frame).err())
+            };
+            if let Some(reason) = invalid_reason {
+                unsafe { core::arch::asm!("mov al, 'A'; out 0xe9, al", out("al") _) };
+                if let Some(frame) = iret_frame {
+                    crate::serial_force_println!(
+                        "[sched-iret] reject task='{}' id={} cpu={} frame={:#018x} reason={} rip={:#018x} cs={:#06x} rflags={:#018x} rsp={:#018x} ss={:#06x}",
+                        next.name,
+                        next.id.as_u64(),
+                        cpu_index,
+                        next_rsp,
+                        reason,
+                        frame.rip,
+                        frame.cs,
+                        frame.rflags,
+                        frame.rsp,
+                        frame.ss,
+                    );
+                } else {
+                    crate::serial_force_println!(
+                        "[sched-iret] reject task='{}' id={} cpu={} frame={:#018x} reason={} (frame fields unreadable)",
+                        next.name,
+                        next.id.as_u64(),
+                        cpu_index,
+                        next_rsp,
+                        reason,
+                    );
+                }
                 let is_idle_fallback = Arc::ptr_eq(&next, &cpu.idle_task);
                 _task_to_drop = cpu.task_to_drop.take();
 
                 if let Some(prev) = cpu.task_to_requeue.take() {
                     prev.set_state(TaskState::Running);
-                    cpu.current_task = Some(prev);
+                    let class = cpu.class_table.class_for_task(&prev);
+                    cpu.current_task = Some(prev.clone());
+                    super::publish_current_task(cpu_index, &prev, class);
                 } else {
                     current.set_state(TaskState::Running);
+                    let class = cpu.class_table.class_for_task(&current);
                     cpu.current_task = Some(current.clone());
+                    super::publish_current_task(cpu_index, &current, class);
                 }
 
                 if !is_idle_fallback {
@@ -690,10 +901,15 @@ pub fn maybe_preempt_from_interrupt(
                 }
                 // Abort switch: return current task's FPU area for save/restore.
                 let current_fpu = current.fpu_state.get() as *mut u8;
+                let cur_xcr0 = current.xcr0_mask.load(Ordering::Relaxed);
+                lockdep_release(LockRank::Local);
                 return Some(crate::arch::idt::InterruptReturnDecision {
                     next_rsp: 0,
                     old_fpu: current_fpu,
                     new_fpu: current_fpu,
+                    old_xcr0: cur_xcr0,
+                    new_xcr0: cur_xcr0,
+                    use_xsave: crate::arch::cpuid::host_uses_xsave() as u64,
                 });
             } else {
                 next.set_resume_kind(crate::process::task::ResumeKind::IretFrame);
@@ -711,22 +927,16 @@ pub fn maybe_preempt_from_interrupt(
 
                 let old_fpu = current.fpu_state.get() as *mut u8;
                 let new_fpu = next.fpu_state.get() as *const u8;
+                let old_xcr0 = current.xcr0_mask.load(Ordering::Relaxed);
+                let new_xcr0 = next.xcr0_mask.load(Ordering::Relaxed);
 
-                // TEMP DEBUG: pulse the picked task id + stack top.
-                unsafe {
-                    let hex = b"0123456789abcdef";
-                    crate::e9_mark!(b'@');
-                    let tid = next.id.as_u64();
-                    for sh in [28usize, 24, 20, 16, 12, 8, 4, 0] {
-                        let nib = hex[((tid >> sh) & 0xF) as usize];
-                        crate::e9_mark!(nib);
-                    }
-                    crate::e9_mark!(b'\n');
-                }
                 Some(crate::arch::idt::InterruptReturnDecision {
                     next_rsp,
                     old_fpu,
                     new_fpu,
+                    old_xcr0,
+                    new_xcr0,
+                    use_xsave: crate::arch::cpuid::host_uses_xsave() as u64,
                 })
             }
         }
@@ -800,8 +1010,10 @@ pub fn configure_class_table(table: crate::process::sched::SchedClassTable) -> b
         if let Some(ref mut sched) = *scheduler {
             let prev = sched.class_table;
             sched.class_table = table;
-            let n = active_cpu_count();
-            for cpu_idx in 0..n {
+            for cpu_idx in 0..crate::arch::percpu::MAX_CPUS {
+                if !super::cpu_is_online(cpu_idx) {
+                    continue;
+                }
                 lockdep_acquire(LockRank::Local, Some(cpu_idx));
                 if let Some(ref mut local_cpu) = *LOCAL_SCHEDULERS[cpu_idx].lock() {
                     local_cpu.class_table = table;
@@ -822,7 +1034,7 @@ pub fn configure_class_table(table: crate::process::sched::SchedClassTable) -> b
     }; // GLOBAL released here
     lockdep_release(LockRank::Global);
     restore_flags(saved_flags);
-    // IPIs sent after all locks released — never under a scheduler lock.
+    // IPIs sent after all locks released : never under a scheduler lock.
     for (cpu, send) in ipi_targets.iter().copied().enumerate() {
         if send {
             send_resched_ipi_to_cpu(cpu);
@@ -847,8 +1059,14 @@ pub fn log_state(label: &str) {
             steal[0].as_str(),
             steal[1].as_str()
         );
-        let n = active_cpu_count();
-        for cpu_id in 0..n {
+        // Read the blocked registry once for the whole report: acquiring it
+        // inside the LOCAL loop would invert the lock order (LOCAL rank 5 →
+        // BLOCKED rank 4).
+        let blocked_len = super::BLOCKED_TASKS.lock().len();
+        for cpu_id in 0..crate::arch::percpu::MAX_CPUS {
+            if !super::cpu_is_online(cpu_id) {
+                continue;
+            }
             use crate::process::sched::SchedClassRq;
             let local_guard = LOCAL_SCHEDULERS[cpu_id].lock();
             if let Some(ref cpu) = *local_guard {
@@ -857,7 +1075,6 @@ pub fn log_state(label: &str) {
                     .as_ref()
                     .map(|t| t.id.as_u64())
                     .unwrap_or(u64::MAX);
-                let blocked_len = super::BLOCKED_TASKS.lock().len();
                 log::info!(
                     "[sched][state] label={} cpu={} current={} rq_rt={} rq_fair={} rq_idle={} blocked={} need_resched={}",
                     label,
@@ -876,8 +1093,10 @@ pub fn log_state(label: &str) {
 
     // Deferred work metrics (lock-free, read after GLOBAL_SCHED_STATE is released).
     let dw = super::deferred_work::metrics_snapshot();
-    let n = active_cpu_count();
-    for cpu_id in 0..n {
+    for cpu_id in 0..crate::arch::percpu::MAX_CPUS {
+        if !super::cpu_is_online(cpu_id) {
+            continue;
+        }
         log::info!(
             "[sched][state] label={} cpu={} dwork_raised={} dwork_processed={}",
             label,
@@ -928,7 +1147,10 @@ pub fn state_snapshot() -> SchedulerStateSnapshot {
             out.pick_order = *sched.class_table.pick_order();
             out.steal_order = *sched.class_table.steal_order();
             out.blocked_tasks = super::BLOCKED_TASKS.lock().len();
-            for i in 0..cpu_count {
+            for i in 0..crate::arch::percpu::MAX_CPUS {
+                if !super::cpu_is_online(i) {
+                    continue;
+                }
                 let local_guard = LOCAL_SCHEDULERS[i].lock();
                 if let Some(ref cpu) = *local_guard {
                     out.current_task[i] = cpu
@@ -952,11 +1174,33 @@ pub fn state_snapshot() -> SchedulerStateSnapshot {
 pub(super) extern "C" fn idle_task_main() -> ! {
     let cpu = crate::arch::percpu::current_cpu_index();
     crate::serial_force_println!("[trace][sched] idle_task_main start cpu={}", cpu);
+
+    // The NIC hotplug watchdog must not become one of the first fair tasks:
+    // it is a periodic kernel thread and the scheduler bootstrap expects the
+    // first BSP task to be the init task (or idle). Start it lazily once the
+    // scheduler is actually running, from CPU0's idle context.
+    static HOTPLUG_STARTED: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+    if cpu == 0 && !HOTPLUG_STARTED.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        if let Err(e) = crate::hardware::nic::hotplug::start_watchdog() {
+            crate::serial_force_println!("[sched] failed to start NIC hotplug watchdog: {}", e);
+        }
+    }
+
     loop {
         // Process any deferred work before halting. This ensures that
         // timer ticks raised during interrupt context get processed even
         // when the CPU has no other runnable tasks.
         super::deferred_work::process_deferred_work();
+
+        // Interrupt-driven preemption cannot start a task that has never run:
+        // it has no iret frame yet, and the IRQ path deliberately refuses to
+        // fabricate one. On a CPU whose only context is idle, nothing else
+        // would ever pick such a task, so boot-time silos queued on this CPU
+        // would stay Ready forever (observed: APs with fair tasks queued,
+        // sw=0/pre=0 in `scheduler metrics`). Yield explicitly before halting
+        // so the ret-based path can launch them.
+        yield_task();
 
         // Be explicit on SMP: never rely on inherited IF state.
         // If IF=0, HLT can deadlock that CPU forever.

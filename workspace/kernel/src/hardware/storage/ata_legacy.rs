@@ -1,11 +1,31 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 // Legacy ATA/IDE Driver (PIOS and DMA)
 // Reference: ATA/ATAPI-7 Specification
 
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
-
-use crate::sync::BlockingMutex;
 
 use super::virtio_block::{BlockDevice, BlockError, SECTOR_SIZE};
 
@@ -31,17 +51,17 @@ const ATA_SR_DRQ: u8 = 0x08;
 const ATA_SR_ERR: u8 = 0x01;
 
 const ATA_CMD_IDENTIFY: u8 = 0xEC;
+const ATA_CMD_FLUSH_CACHE: u8 = 0xE7;
 
 const ATA_DEVICE_MASTER: u8 = 0xA0;
 const ATA_DEVICE_SLAVE: u8 = 0xB0;
 const ATA_DEVICE_LBA: u8 = 0x40;
 
-/// Serialises register sequences per ATA channel : master and slave share
-/// the same I/O ports, so two concurrent PIO transfers would interleave.
-static ATA_CHANNEL_LOCK: [BlockingMutex; 2] = {
-    const INIT: BlockingMutex = BlockingMutex::new();
-    [INIT; 2]
-};
+/// Budget for one status poll, in TSC ticks (~1 ms at 1 GHz).
+///
+/// Probing an empty channel reads 0xFF forever, so this bounds the wasted
+/// wall-clock time rather than the iteration count.
+const POLL_TIMEOUT_TSC: u64 = 2_000_000;
 
 #[derive(Clone, Copy)]
 pub struct AtaChannel {
@@ -89,19 +109,23 @@ impl AtaChannel {
 
     /// Performs the wait ready operation.
     fn wait_ready(&self) -> Result<(), &'static str> {
-        for _ in 0..100000 {
+        let deadline = self.poll_deadline();
+        loop {
             let status = self.read8(ATA_REG_STATUS);
             if (status & ATA_SR_BSY) == 0 {
                 return Ok(());
             }
+            if crate::arch::rdtsc() >= deadline {
+                return Err("ATA timeout");
+            }
             core::hint::spin_loop();
         }
-        Err("ATA timeout")
     }
 
     /// Performs the wait drq operation.
     fn wait_drq(&self) -> Result<(), &'static str> {
-        for _ in 0..100000 {
+        let deadline = self.poll_deadline();
+        loop {
             let status = self.read8(ATA_REG_STATUS);
             if (status & ATA_SR_DRQ) != 0 {
                 return Ok(());
@@ -109,9 +133,20 @@ impl AtaChannel {
             if (status & ATA_SR_ERR) != 0 {
                 return Err("ATA error");
             }
+            if crate::arch::rdtsc() >= deadline {
+                return Err("ATA timeout");
+            }
             core::hint::spin_loop();
         }
-        Err("ATA timeout")
+    }
+
+    /// Deadline for one status poll, in TSC ticks.
+    ///
+    /// A fixed iteration count cannot work here: the probe runs on ports with
+    /// no device behind them, so every wait burns its whole budget. A cycle
+    /// budget keeps the wall-clock cost constant across CPU speeds.
+    fn poll_deadline(&self) -> u64 {
+        crate::arch::rdtsc().wrapping_add(POLL_TIMEOUT_TSC)
     }
 
     /// Performs the select device operation.
@@ -153,11 +188,7 @@ impl AtaChannel {
 
         let serial = Self::decode_identify_string(&buffer, 10, 20);
         let model = Self::decode_identify_string(&buffer, 27, 54);
-        // The I/O path only programs a 28-bit LBA : never advertise more
-        // sectors than that, or writes past 128 GiB would wrap and corrupt
-        // the start of the disk.
-        const MAX_LBA28_SECTORS: u64 = 0x0FFF_FFFF;
-        let capacity = ((buffer[60] as u64) | ((buffer[61] as u64) << 16)).min(MAX_LBA28_SECTORS);
+        let capacity = (buffer[60] as u64) | ((buffer[61] as u64) << 16);
 
         Some(AtaDriveInfo {
             model,
@@ -191,7 +222,6 @@ impl AtaChannel {
         if buffer.len() < SECTOR_SIZE {
             return Err("Buffer too small");
         }
-        let _guard = ATA_CHANNEL_LOCK[(self.bus as usize) & 1].lock();
 
         self.wait_ready()?;
         self.select_device(device, lba);
@@ -204,13 +234,10 @@ impl AtaChannel {
         self.write8(ATA_REG_COMMAND, 0x24);
         self.wait_drq()?;
 
-        let buf_ptr = buffer.as_mut_ptr();
+        let buf_ptr = buffer.as_mut_ptr() as *mut u16;
         for i in 0..256 {
-            let word = self.read16();
             unsafe {
-                // write_unaligned : the caller's byte buffer has no u16
-                // alignment guarantee.
-                core::ptr::write_unaligned(buf_ptr.add(i * 2) as *mut u16, word);
+                core::ptr::write_volatile(buf_ptr.add(i), self.read16());
             }
         }
 
@@ -223,7 +250,6 @@ impl AtaChannel {
         if buffer.len() < SECTOR_SIZE {
             return Err("Buffer too small");
         }
-        let _guard = ATA_CHANNEL_LOCK[(self.bus as usize) & 1].lock();
 
         self.wait_ready()?;
         self.select_device(device, lba);
@@ -236,17 +262,29 @@ impl AtaChannel {
         self.write8(ATA_REG_COMMAND, 0x34);
         self.wait_drq()?;
 
-        let buf_ptr = buffer.as_ptr();
+        let buf_ptr = buffer.as_ptr() as *const u16;
         for i in 0..256 {
             unsafe {
-                // read_unaligned : the caller's byte buffer has no u16
-                // alignment guarantee.
-                let word = core::ptr::read_unaligned(buf_ptr.add(i * 2) as *const u16);
-                self.write16(word);
+                self.write16(core::ptr::read_volatile(buf_ptr.add(i)));
             }
         }
 
         self.wait_ready()?;
+        Ok(())
+    }
+
+    /// Flushes the drive's volatile write cache (`FLUSH CACHE`, 0xE7).
+    ///
+    /// Commands are only accepted when the drive is not busy, and completion
+    /// is not reported until the status register clears BSY without ERR.
+    fn flush_cache(&self, device: u8) -> Result<(), &'static str> {
+        self.wait_ready()?;
+        self.select_device(device, 0);
+        self.write8(ATA_REG_COMMAND, ATA_CMD_FLUSH_CACHE);
+        self.wait_ready()?;
+        if (self.read8(ATA_REG_STATUS) & ATA_SR_ERR) != 0 {
+            return Err("ATA flush error");
+        }
         Ok(())
     }
 }
@@ -299,9 +337,6 @@ impl AtaDrive {
 impl BlockDevice for AtaDrive {
     /// Reads sector.
     fn read_sector(&self, sector: u64, buf: &mut [u8]) -> Result<(), BlockError> {
-        if sector >= self.info.capacity {
-            return Err(BlockError::InvalidSector);
-        }
         self.channel
             .read_sector_pio(self.device, sector, buf)
             .map_err(|_| BlockError::IoError)
@@ -309,9 +344,6 @@ impl BlockDevice for AtaDrive {
 
     /// Writes sector.
     fn write_sector(&self, sector: u64, buf: &[u8]) -> Result<(), BlockError> {
-        if sector >= self.info.capacity {
-            return Err(BlockError::InvalidSector);
-        }
         self.channel
             .write_sector_pio(self.device, sector, buf)
             .map_err(|_| BlockError::IoError)
@@ -321,13 +353,26 @@ impl BlockDevice for AtaDrive {
     fn sector_count(&self) -> u64 {
         self.info.capacity
     }
+
+    /// Flushes the drive's volatile write cache (`FLUSH CACHE`, 0xE7).
+    fn flush(&self) -> Result<(), BlockError> {
+        self.channel
+            .flush_cache(self.device)
+            .map_err(|_| BlockError::IoError)
+    }
 }
 
 static ATA_DRIVES: Mutex<Vec<Arc<AtaDrive>>> = Mutex::new(Vec::new());
 static ATA_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 /// Performs the init operation.
+///
+/// Idempotent: `hardware::init()` and the component graph both call this, and
+/// a second probe would re-pay the full timeout cost on empty channels.
 pub fn init() {
+    if ATA_INITIALIZED.load(Ordering::Relaxed) {
+        return;
+    }
     log::info!("[ATA] Scanning for legacy ATA/IDE devices...");
 
     let channels = [

@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! RISC-V (riscv64) backend for Strat9-OS
 //!
 //! Minimal bring-up backend targeting QEMU `virt` (riscv64), booted by
@@ -145,7 +167,9 @@ pub mod vga {
     pub fn screen_size() -> (usize, usize) {
         (0, 0)
     }
-    pub fn begin_frame() -> bool { false }
+    pub fn begin_frame() -> bool {
+        false
+    }
     pub fn end_frame() {}
     pub fn fill_rect(_x: i32, _y: i32, _w: i32, _h: i32, _color: u32) {}
     pub fn text_rows() -> usize {
@@ -336,14 +360,32 @@ pub mod cpuid {
         pub xcr0_mask: u64,
         pub area_size: usize,
     }
-    pub trait FeatureMask { fn mask(&self) -> u64; }
-    impl FeatureMask for CpuFeature { fn mask(&self) -> u64 { self.0 as u64 } }
-    impl FeatureMask for CpuFeatures { fn mask(&self) -> u64 { self.bits } }
+    pub trait FeatureMask {
+        fn mask(&self) -> u64;
+    }
+    impl FeatureMask for CpuFeature {
+        fn mask(&self) -> u64 {
+            self.0 as u64
+        }
+    }
+    impl FeatureMask for CpuFeatures {
+        fn mask(&self) -> u64 {
+            self.bits
+        }
+    }
     impl CpuFeatures {
-        pub const SMEP: Self = Self { bits: CpuFeature::SMEP.0 as u64 };
-        pub const SMAP: Self = Self { bits: CpuFeature::SMAP.0 as u64 };
-        pub const fn from_bits_truncate(bits: u64) -> Self { Self { bits } }
-        pub const fn bits(self) -> u64 { self.bits }
+        pub const SMEP: Self = Self {
+            bits: CpuFeature::SMEP.0 as u64,
+        };
+        pub const SMAP: Self = Self {
+            bits: CpuFeature::SMAP.0 as u64,
+        };
+        pub const fn from_bits_truncate(bits: u64) -> Self {
+            Self { bits }
+        }
+        pub const fn bits(self) -> u64 {
+            self.bits
+        }
         pub fn contains<T: FeatureMask>(self, other: T) -> bool {
             self.bits & other.mask() == other.mask()
         }
@@ -352,7 +394,9 @@ pub mod cpuid {
     pub fn init() {}
 
     pub fn host() -> IsaFeatures {
-        IsaFeatures { features: CpuFeatures::default() }
+        IsaFeatures {
+            features: CpuFeatures::default(),
+        }
     }
     pub fn host_uses_xsave() -> bool {
         false
@@ -370,7 +414,10 @@ pub mod cpuid {
         0
     }
     pub fn boot_xsave_profile() -> XsaveProfile {
-        XsaveProfile { xcr0_mask: 0, area_size: 512 }
+        XsaveProfile {
+            xcr0_mask: 0,
+            area_size: 512,
+        }
     }
     pub fn features_to_flags_string(_f: &IsaFeatures) -> alloc::string::String {
         alloc::string::String::new()

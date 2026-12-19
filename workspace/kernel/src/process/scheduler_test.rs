@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! runtime self-tests for scheduler classes and tracing hooks.
 //!
 //! runs only in test iso (`feature = "selftest"`).
@@ -156,6 +178,47 @@ fn test_dynamic_policy_switch() -> bool {
     done && SWITCH_WORKER_HITS.load(Ordering::Relaxed) > 0
 }
 
+/// Verify the packed policy encoding round-trips every class/range endpoint.
+fn test_policy_encoding_roundtrip() -> bool {
+    use crate::process::sched::{nice::Nice, real_time::RealTimePriority, SchedPolicy};
+
+    let cases = [
+        SchedPolicy::Fair(Nice::new(-20)),
+        SchedPolicy::Fair(Nice::new(-1)),
+        SchedPolicy::Fair(Nice::new(0)),
+        SchedPolicy::Fair(Nice::new(19)),
+        SchedPolicy::RealTimeRR {
+            prio: RealTimePriority::new(0),
+        },
+        SchedPolicy::RealTimeRR {
+            prio: RealTimePriority::new(99),
+        },
+        SchedPolicy::RealTimeFifo {
+            prio: RealTimePriority::new(50),
+        },
+        SchedPolicy::Idle,
+    ];
+
+    let policies_ok = cases
+        .iter()
+        .all(|policy| SchedPolicy::from_raw(policy.to_raw()) == *policy);
+    let deadline_ok =
+        crate::sync::deadline_after_ns(0).is_none() && crate::sync::deadline_after_ns(1).is_some();
+    policies_ok && deadline_ok
+}
+
+/// Verify the trace mask is readable, writable and restore-safe.
+fn test_trace_mask_roundtrip() -> bool {
+    let saved = crate::trace::mask();
+    let test = crate::trace::category::SCHED_ALL | crate::trace::category::IPC_CALL;
+    crate::trace::set_mask(test);
+    let ok = crate::trace::mask() == test
+        && crate::trace::enabled(crate::trace::category::SCHED_BLOCK)
+        && !crate::trace::enabled(crate::trace::category::MEM_PF);
+    crate::trace::set_mask(saved);
+    ok
+}
+
 /// Performs the test config validation reject operation.
 fn test_config_validation_reject() -> bool {
     let mut t1 = scheduler_class_table();
@@ -213,15 +276,6 @@ fn test_ready_task_migration_on_policy_map_update() -> bool {
     changed && applied && finished && MIGRATION_READY_HITS.load(Ordering::Relaxed) > 0
 }
 
-/// Performs the test silo cpu controls operation.
-///
-/// Deterministic check of the silo shares/quota arithmetic used by the
-/// scheduler (`silo_cpu`): weight scaling, quota throttling and period
-/// replenishment.  Uses a private SID, no real task needed.
-fn test_silo_cpu_controls() -> bool {
-    crate::process::scheduler::silo_cpu::selftest()
-}
-
 /// Performs the scheduler test main operation.
 extern "C" fn scheduler_test_main() -> ! {
     sched_test_log(format_args!("event=start"));
@@ -252,10 +306,28 @@ extern "C" fn scheduler_test_main() -> ! {
         if s4 { "ok" } else { "FAIL" }
     ));
 
-    let s5 = test_silo_cpu_controls();
+    let s5 = test_policy_encoding_roundtrip();
     sched_test_log(format_args!(
-        "case=silo-cpu-controls result={}",
+        "case=policy-encoding-roundtrip result={}",
         if s5 { "ok" } else { "FAIL" }
+    ));
+
+    let s6 = test_trace_mask_roundtrip();
+    sched_test_log(format_args!(
+        "case=trace-mask-roundtrip result={}",
+        if s6 { "ok" } else { "FAIL" }
+    ));
+
+    // SMP is enabled when the firmware advertised more than one CPU: then every
+    // advertised AP must have reached the online mask, not merely been registered.
+    let cpus_present = crate::arch::percpu::cpu_count();
+    let cpus_online = crate::arch::percpu::online_count();
+    let s7 = cpus_present < 2 || cpus_online >= 2;
+    sched_test_log(format_args!(
+        "case=smp-online present={} online={} result={}",
+        cpus_present,
+        cpus_online,
+        if s7 { "ok" } else { "FAIL" }
     ));
 
     log_scheduler_state("test-end");
@@ -263,9 +335,15 @@ extern "C" fn scheduler_test_main() -> ! {
 
     sched_test_log(format_args!(
         "summary pass={} fail={} overall={}",
-        (s1 as u8) + (s2 as u8) + (s3 as u8) + (s4 as u8) + (s5 as u8),
-        (!s1 as u8) + (!s2 as u8) + (!s3 as u8) + (!s4 as u8) + (!s5 as u8),
-        if s1 && s2 && s3 && s4 && s5 {
+        (s1 as u8) + (s2 as u8) + (s3 as u8) + (s4 as u8) + (s5 as u8) + (s6 as u8) + (s7 as u8),
+        (!s1 as u8)
+            + (!s2 as u8)
+            + (!s3 as u8)
+            + (!s4 as u8)
+            + (!s5 as u8)
+            + (!s6 as u8)
+            + (!s7 as u8),
+        if s1 && s2 && s3 && s4 && s5 && s6 && s7 {
             "PASS"
         } else {
             "FAIL"

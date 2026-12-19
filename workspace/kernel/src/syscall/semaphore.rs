@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Semaphore syscall handlers.
 //!
 //! Provides capability-enforced semaphore operations: create, wait, try_wait,
@@ -13,6 +35,7 @@ use crate::{
 fn resolve_sem(handle: u64, require_write: bool) -> Result<SemId, SyscallError> {
     crate::silo::enforce_cap_for_current_task(handle)?;
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    let caps = unsafe { &*task.process.capabilities.get() };
     let required = if require_write {
         CapPermissions {
             read: false,
@@ -30,9 +53,8 @@ fn resolve_sem(handle: u64, require_write: bool) -> Result<SemId, SyscallError> 
             revoke: false,
         }
     };
-    let cap = task
-        .process
-        .capability_with_permissions(CapId::from_raw(handle), required)
+    let cap = caps
+        .get_with_permissions(CapId::from_raw(handle), required)
         .ok_or(SyscallError::PermissionDenied)?;
     if cap.resource_type != ResourceType::Semaphore {
         return Err(SyscallError::BadHandle);
@@ -50,6 +72,7 @@ pub fn sys_sem_create(initial: u64) -> Result<u64, SyscallError> {
     let sem_id = semaphore::create_semaphore(initial).map_err(|e| match e {
         semaphore::SemaphoreError::InvalidValue => SyscallError::InvalidArgument,
         semaphore::SemaphoreError::WouldBlock => SyscallError::Again,
+        semaphore::SemaphoreError::TimedOut => SyscallError::TimedOut,
         semaphore::SemaphoreError::Destroyed => SyscallError::Pipe,
         semaphore::SemaphoreError::NotFound => SyscallError::NotFound,
         semaphore::SemaphoreError::Interrupted => SyscallError::Interrupted,
@@ -67,18 +90,27 @@ pub fn sys_sem_create(initial: u64) -> Result<u64, SyscallError> {
             revoke: true,
         },
     );
-    let cap_id = task.process.capabilities.lock().insert(cap);
+    let cap_id = unsafe { (&*task.process.capabilities.get()).insert(cap) };
     Ok(cap_id.as_u64())
 }
 
 /// SYS_SEM_WAIT: decrement the semaphore (blocking if zero).
 pub fn sys_sem_wait(handle: u64) -> Result<u64, SyscallError> {
+    sys_sem_wait_timeout(handle, 0)
+}
+
+/// SYS_SEM_WAIT_TIMEOUT (235): wait with a bounded deadline.
+///
+/// `timeout_ns == 0` waits forever; otherwise returns `ETIMEDOUT` if the
+/// semaphore is still unavailable when the deadline passes.
+pub fn sys_sem_wait_timeout(handle: u64, timeout_ns: u64) -> Result<u64, SyscallError> {
     let sem_id = resolve_sem(handle, true)?;
     semaphore::get_semaphore(sem_id)
         .ok_or(SyscallError::BadHandle)?
-        .wait()
+        .wait_deadline(crate::sync::deadline_after_ns(timeout_ns))
         .map_err(|e| match e {
             semaphore::SemaphoreError::WouldBlock => SyscallError::Again,
+            semaphore::SemaphoreError::TimedOut => SyscallError::TimedOut,
             semaphore::SemaphoreError::Destroyed => SyscallError::Pipe,
             semaphore::SemaphoreError::Interrupted => SyscallError::Interrupted,
             _ => SyscallError::IoError,
@@ -107,6 +139,7 @@ pub fn sys_sem_post(handle: u64) -> Result<u64, SyscallError> {
         .post()
         .map_err(|e| match e {
             semaphore::SemaphoreError::WouldBlock => SyscallError::Again,
+            semaphore::SemaphoreError::TimedOut => SyscallError::TimedOut,
             semaphore::SemaphoreError::Destroyed => SyscallError::Pipe,
             _ => SyscallError::IoError,
         })?;
@@ -117,22 +150,20 @@ pub fn sys_sem_post(handle: u64) -> Result<u64, SyscallError> {
 pub fn sys_sem_close(handle: u64) -> Result<u64, SyscallError> {
     crate::silo::enforce_cap_for_current_task(handle)?;
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let (cap, sem_id) = {
-        let mut caps = task.process.capabilities.lock();
-        let cap_ref = caps
-            .get(CapId::from_raw(handle))
-            .ok_or(SyscallError::BadHandle)?;
-        if cap_ref.resource_type != ResourceType::Semaphore {
-            return Err(SyscallError::BadHandle);
-        }
-        let sem_id = SemId::from_u64(cap_ref.resource as u64);
-        let cap = caps
-            .remove(CapId::from_raw(handle))
-            .ok_or(SyscallError::BadHandle)?;
-        (cap, sem_id)
-    };
+    let caps = unsafe { &*task.process.capabilities.get() };
+    let cap = caps
+        .get(CapId::from_raw(handle))
+        .ok_or(SyscallError::BadHandle)?;
+    if cap.resource_type != ResourceType::Semaphore {
+        return Err(SyscallError::BadHandle);
+    }
+    let cap = caps
+        .remove(CapId::from_raw(handle))
+        .ok_or(SyscallError::BadHandle)?;
 
+    // Last-reference destruction (including the semaphore registry entry) is
+    // performed by release_capability: destroying here would kill a semaphore
+    // that other processes still hold capabilities to.
     crate::capability::release_capability(&cap, Some(task.id));
-    let _ = semaphore::destroy_semaphore(sem_id);
     Ok(0)
 }

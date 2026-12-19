@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 // PCnet-PCI II Ethernet Controller Driver (AMD AM79C970/AM79C972)
 // Reference: AMD PCnet-PCI II Data Sheet
 
@@ -6,11 +28,11 @@ use crate::{
         nic::NetworkDevice,
         pci_client::{self as pci, Bar, ProbeCriteria},
     },
-    memory::{allocate_zeroed_frame, frame::PhysFrame, phys_to_virt},
+    memory::{allocate_zeroed_frame, phys_to_virt},
+    sync::SpinLock,
 };
 use alloc::{format, string::String, sync::Arc, vec::Vec};
-use core::sync::atomic::{fence, Ordering};
-use spin::Mutex;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::hardware::nic::NetError;
 
@@ -18,26 +40,10 @@ const MTU: usize = 1536;
 const RX_BUFFERS_COUNT: usize = 32;
 const TX_BUFFERS_COUNT: usize = 8;
 const DESC_LEN: usize = 16;
-const INIT_BLOCK_LEN: usize = 28;
-const FRAME_SIZE: usize = 4096;
-
-/// The controller programs 32-bit physical addresses into its descriptor,
-/// init-block and CSR1/CSR2 registers: nothing above 4 GiB is reachable.
-const DMA_ADDR_LIMIT: u64 = u32::MAX as u64;
-
-/// Bounded number of frames to try when looking for 32-bit addressable DMA
-/// memory.
-const DMA_ALLOC_RETRIES: usize = 8;
-
-/// Bounded spin budgets for hardware handshakes.
-const INIT_MAX_POLLS: u32 = 100_000;
-const TX_OWN_MAX_POLLS: u32 = 100_000;
 
 const CSR0_INIT: u32 = 0;
 const CSR0_STRT: u32 = 1;
 const CSR0_TDMD: u32 = 3;
-const CSR0_IDON: u32 = 8;
-const CSR0_ERR: u32 = 31;
 
 const DE_ENP: usize = 0;
 const DE_STP: usize = 1;
@@ -48,47 +54,8 @@ fn log2(x: u8) -> u8 {
     8 - 1 - x.leading_zeros() as u8
 }
 
-/// Returns whether a DMA region starting at `phys` and spanning `size` bytes
-/// can be represented in the controller's 32-bit address registers.
-fn dma_addr_fits(phys: u64, size: usize) -> bool {
-    match phys.checked_add(size as u64) {
-        Some(end) => end <= DMA_ADDR_LIMIT,
-        None => false,
-    }
-}
-
-/// Truncates an already validated DMA address to the controller's 32-bit
-/// register width.
-fn dma_u32(phys: u64) -> u32 {
-    debug_assert!(dma_addr_fits(phys, 1));
-    phys as u32
-}
-
-/// Allocates one zeroed 4 KiB frame whose physical address is reachable by
-/// the controller, retrying a bounded number of times on unusable frames.
-fn allocate_dma_frame() -> Option<PhysFrame> {
-    for _ in 0..DMA_ALLOC_RETRIES {
-        let frame = allocate_zeroed_frame()?;
-        if dma_addr_fits(frame.start_address.as_u64(), FRAME_SIZE) {
-            return Some(frame);
-        }
-        // The controller cannot address this frame: give it back and retry
-        // instead of programming a truncated address.
-        log::warn!(
-            "PCnet: discarding DMA frame at {:#x} (above 32-bit limit)",
-            frame.start_address.as_u64()
-        );
-        crate::sync::with_irqs_disabled(|token| crate::memory::free_frame(token, frame));
-    }
-    log::error!(
-        "PCnet: no 32-bit addressable DMA frame after {} attempts",
-        DMA_ALLOC_RETRIES
-    );
-    None
-}
-
 pub struct PcnetDevice {
-    ports: Mutex<Ports>,
+    ports: SpinLock<Ports>,
     rx_buffers: [*mut u8; RX_BUFFERS_COUNT],
     rx_phys: [u64; RX_BUFFERS_COUNT],
     tx_buffers: [*mut u8; TX_BUFFERS_COUNT],
@@ -97,22 +64,13 @@ pub struct PcnetDevice {
     rx_des_phys: u64,
     tx_des: *mut u8,
     tx_des_phys: u64,
-    /// Serialises RX descriptor processing so two receivers cannot claim the
-    /// same descriptor.
-    rx_id: Mutex<usize>,
-    /// Serialises TX descriptor processing so two senders cannot reuse the
-    /// same descriptor.
-    tx_id: Mutex<usize>,
+    rx_id: AtomicUsize,
+    tx_id: AtomicUsize,
     mac: [u8; 6],
     name: String,
 }
 
-// SAFETY: all mutable hardware state is either behind `ports`/`rx_id`/`tx_id`
-// locks or inside DMA memory that is only touched while holding them.
 unsafe impl Send for PcnetDevice {}
-// SAFETY: the DMA descriptor rings and buffer arrays are protected by the
-// `rx_id`/`tx_id` mutexes, register access by `ports`; `mac`/`name` are
-// immutable after construction.
 unsafe impl Sync for PcnetDevice {}
 
 struct Ports {
@@ -242,7 +200,7 @@ impl PcnetDevice {
         let mut rx_buffers = [core::ptr::null_mut(); RX_BUFFERS_COUNT];
         let mut rx_phys = [0u64; RX_BUFFERS_COUNT];
         for i in 0..RX_BUFFERS_COUNT {
-            let frame = allocate_dma_frame().ok_or("Failed to allocate RX buffer")?;
+            let frame = allocate_zeroed_frame().ok_or("Failed to allocate RX buffer")?;
             rx_phys[i] = frame.start_address.as_u64();
             rx_buffers[i] = phys_to_virt(rx_phys[i]) as *mut u8;
         }
@@ -250,19 +208,19 @@ impl PcnetDevice {
         let mut tx_buffers = [core::ptr::null_mut(); TX_BUFFERS_COUNT];
         let mut tx_phys = [0u64; TX_BUFFERS_COUNT];
         for i in 0..TX_BUFFERS_COUNT {
-            let frame = allocate_dma_frame().ok_or("Failed to allocate TX buffer")?;
+            let frame = allocate_zeroed_frame().ok_or("Failed to allocate TX buffer")?;
             tx_phys[i] = frame.start_address.as_u64();
             tx_buffers[i] = phys_to_virt(tx_phys[i]) as *mut u8;
         }
 
-        let rx_des_frame = allocate_dma_frame().ok_or("Failed to allocate RX descriptors")?;
+        let rx_des_frame = allocate_zeroed_frame().ok_or("Failed to allocate RX descriptors")?;
         let rx_des_phys = rx_des_frame.start_address.as_u64();
         let rx_des = phys_to_virt(rx_des_phys) as *mut u8;
         unsafe {
             core::ptr::write_bytes(rx_des, 0, RX_BUFFERS_COUNT * DESC_LEN);
         }
 
-        let tx_des_frame = allocate_dma_frame().ok_or("Failed to allocate TX descriptors")?;
+        let tx_des_frame = allocate_zeroed_frame().ok_or("Failed to allocate TX descriptors")?;
         let tx_des_phys = tx_des_frame.start_address.as_u64();
         let tx_des = phys_to_virt(tx_des_phys) as *mut u8;
         unsafe {
@@ -270,7 +228,7 @@ impl PcnetDevice {
         }
 
         let mut device = Self {
-            ports: Mutex::new(ports),
+            ports: SpinLock::new(ports),
             rx_buffers,
             rx_phys,
             tx_buffers,
@@ -279,84 +237,18 @@ impl PcnetDevice {
             rx_des_phys,
             tx_des,
             tx_des_phys,
-            rx_id: Mutex::new(0),
-            tx_id: Mutex::new(0),
+            rx_id: AtomicUsize::new(0),
+            tx_id: AtomicUsize::new(0),
             mac,
             name,
         };
 
-        if let Err(e) = device.init() {
-            log::error!("PCnet: initialization failed: {}", e);
-            return Err(e);
-        }
+        device.init();
         Ok(device)
     }
 
-    /// Verifies that every address handed to the controller fits its 32-bit
-    /// DMA registers.
-    fn validate_dma_layout(&self) -> Result<(), &'static str> {
-        for (i, phys) in self.rx_phys.iter().enumerate() {
-            if !dma_addr_fits(*phys, FRAME_SIZE) {
-                log::error!(
-                    "PCnet: RX buffer {} at {:#x} is not 32-bit DMA addressable",
-                    i,
-                    phys
-                );
-                return Err("RX buffer above 32-bit DMA limit");
-            }
-        }
-        for (i, phys) in self.tx_phys.iter().enumerate() {
-            if !dma_addr_fits(*phys, FRAME_SIZE) {
-                log::error!(
-                    "PCnet: TX buffer {} at {:#x} is not 32-bit DMA addressable",
-                    i,
-                    phys
-                );
-                return Err("TX buffer above 32-bit DMA limit");
-            }
-        }
-        if !dma_addr_fits(self.rx_des_phys, RX_BUFFERS_COUNT * DESC_LEN) {
-            log::error!(
-                "PCnet: RX descriptor ring at {:#x} is not 32-bit DMA addressable",
-                self.rx_des_phys
-            );
-            return Err("RX descriptor ring above 32-bit DMA limit");
-        }
-        if !dma_addr_fits(self.tx_des_phys, TX_BUFFERS_COUNT * DESC_LEN) {
-            log::error!(
-                "PCnet: TX descriptor ring at {:#x} is not 32-bit DMA addressable",
-                self.tx_des_phys
-            );
-            return Err("TX descriptor ring above 32-bit DMA limit");
-        }
-        Ok(())
-    }
-
     /// Performs the init operation.
-    fn init(&mut self) -> Result<(), &'static str> {
-        self.validate_dma_layout()?;
-
-        let init_struct_frame = allocate_dma_frame().ok_or("Failed to allocate init block")?;
-        let init_phys = init_struct_frame.start_address.as_u64();
-        if !dma_addr_fits(init_phys, INIT_BLOCK_LEN) {
-            log::error!(
-                "PCnet: init block at {:#x} is not 32-bit DMA addressable",
-                init_phys
-            );
-            return Err("Init block above 32-bit DMA limit");
-        }
-        let init_virt = phys_to_virt(init_phys) as *mut u8;
-
-        let mut init_block = [0u8; INIT_BLOCK_LEN];
-        init_block[2] = log2(RX_BUFFERS_COUNT as u8) << 4;
-        init_block[3] = log2(TX_BUFFERS_COUNT as u8) << 4;
-        init_block[4..10].copy_from_slice(&self.mac);
-        init_block[20..24].copy_from_slice(&dma_u32(self.rx_des_phys).to_le_bytes());
-        init_block[24..28].copy_from_slice(&dma_u32(self.tx_des_phys).to_le_bytes());
-        unsafe {
-            core::ptr::copy_nonoverlapping(init_block.as_ptr(), init_virt, INIT_BLOCK_LEN);
-        }
-
+    fn init(&mut self) {
         let mut ports = self.ports.lock();
 
         ports.read8(0x18);
@@ -378,36 +270,61 @@ impl PcnetDevice {
             self.init_tx_descriptor(i);
         }
 
-        // Make the init block and descriptors visible before the chip is
-        // told to fetch them.
-        fence(Ordering::Release);
+        let init_struct_frame = allocate_zeroed_frame().unwrap();
+        let init_phys = init_struct_frame.start_address.as_u64();
+        let init_virt = phys_to_virt(init_phys) as *mut u8;
+        unsafe {
+            core::ptr::write_bytes(init_virt, 0, 28);
+        }
 
-        let init_addr = dma_u32(init_phys);
-        ports.write_csr(1, init_addr & 0xFFFF);
-        ports.write_csr(2, init_addr >> 16);
+        unsafe {
+            init_virt.write(0);
+            init_virt.add(1).write(0);
+            init_virt
+                .add(2)
+                .write((log2(RX_BUFFERS_COUNT as u8) as u8) << 4);
+            init_virt
+                .add(3)
+                .write((log2(TX_BUFFERS_COUNT as u8) as u8) << 4);
+
+            init_virt.add(4).write(self.mac[0]);
+            init_virt.add(5).write(self.mac[1]);
+            init_virt.add(6).write(self.mac[2]);
+            init_virt.add(7).write(self.mac[3]);
+            init_virt.add(8).write(self.mac[4]);
+            init_virt.add(9).write(self.mac[5]);
+
+            init_virt.add(20).write((self.rx_des_phys & 0xFF) as u8);
+            init_virt
+                .add(21)
+                .write(((self.rx_des_phys >> 8) & 0xFF) as u8);
+            init_virt
+                .add(22)
+                .write(((self.rx_des_phys >> 16) & 0xFF) as u8);
+            init_virt
+                .add(23)
+                .write(((self.rx_des_phys >> 24) & 0xFF) as u8);
+
+            init_virt.add(24).write((self.tx_des_phys & 0xFFFF) as u8);
+            init_virt
+                .add(25)
+                .write(((self.tx_des_phys >> 8) & 0xFF) as u8);
+            init_virt
+                .add(26)
+                .write(((self.tx_des_phys >> 16) & 0xFF) as u8);
+            init_virt
+                .add(27)
+                .write(((self.tx_des_phys >> 24) & 0xFF) as u8);
+        }
+
+        ports.write_csr(1, (init_phys & 0xFFFF) as u32);
+        ports.write_csr(2, ((init_phys >> 16) & 0xFFFF) as u32);
 
         let mut csr_0 = ports.read_csr(0);
         csr_0 |= 1 << CSR0_INIT;
         ports.write_csr(0, csr_0);
 
-        // Wait (bounded) for the controller to finish reading the init block.
-        let mut init_done = false;
-        for _ in 0..INIT_MAX_POLLS {
-            let csr_0 = ports.read_csr(0);
-            if (csr_0 & (1 << CSR0_ERR)) != 0 {
-                log::error!("PCnet: controller reported an init error (CSR0={:#x})", csr_0);
-                return Err("PCnet init error");
-            }
-            if (csr_0 & (1 << CSR0_IDON)) != 0 {
-                init_done = true;
-                break;
-            }
-            core::hint::spin_loop();
-        }
-        if !init_done {
-            log::error!("PCnet: init timeout waiting for IDON");
-            return Err("PCnet init timeout");
-        }
+        core::hint::spin_loop();
 
         let mut csr_0 = ports.read_csr(0);
         csr_0 |= 1 << CSR0_STRT;
@@ -422,7 +339,6 @@ impl PcnetDevice {
             self.mac[4],
             self.mac[5]
         );
-        Ok(())
     }
 
     /// Initializes rx descriptor.
@@ -431,16 +347,15 @@ impl PcnetDevice {
             let desc = self.rx_des.add(i * DESC_LEN);
             desc.write_bytes(0, DESC_LEN);
 
-            let buf_addr = dma_u32(self.rx_phys[i]);
-            desc.add(0).write_volatile((buf_addr & 0xFF) as u8);
-            desc.add(1).write_volatile(((buf_addr >> 8) & 0xFF) as u8);
-            desc.add(2).write_volatile(((buf_addr >> 16) & 0xFF) as u8);
-            desc.add(3).write_volatile(((buf_addr >> 24) & 0xFF) as u8);
+            let buf_addr = self.rx_phys[i];
+            desc.add(0).write((buf_addr & 0xFF) as u8);
+            desc.add(1).write(((buf_addr >> 8) & 0xFF) as u8);
+            desc.add(2).write(((buf_addr >> 16) & 0xFF) as u8);
+            desc.add(3).write(((buf_addr >> 24) & 0xFF) as u8);
             let bcnt = (!(MTU as u16)).wrapping_add(1) & 0x0FFF;
-            desc.add(4).write_volatile((bcnt & 0xFF) as u8);
-            desc.add(5).write_volatile(((bcnt >> 8) as u8) | 0xF0);
-            // Owned by the controller.
-            desc.add(7).write_volatile(0x80);
+            desc.add(4).write((bcnt & 0xFF) as u8);
+            desc.add(5).write(((bcnt >> 8) as u8) | 0xF0);
+            desc.add(7).write(0x80);
         }
     }
 
@@ -450,61 +365,53 @@ impl PcnetDevice {
             let desc = self.tx_des.add(i * DESC_LEN);
             desc.write_bytes(0, DESC_LEN);
 
-            let buf_addr = dma_u32(self.tx_phys[i]);
-            desc.add(0).write_volatile((buf_addr & 0xFF) as u8);
-            desc.add(1).write_volatile(((buf_addr >> 8) & 0xFF) as u8);
-            desc.add(2).write_volatile(((buf_addr >> 16) & 0xFF) as u8);
-            desc.add(3).write_volatile(((buf_addr >> 24) & 0xFF) as u8);
+            let buf_addr = self.tx_phys[i];
+            desc.add(0).write((buf_addr & 0xFF) as u8);
+            desc.add(1).write(((buf_addr >> 8) & 0xFF) as u8);
+            desc.add(2).write(((buf_addr >> 16) & 0xFF) as u8);
+            desc.add(3).write(((buf_addr >> 24) & 0xFF) as u8);
         }
     }
 
     /// Performs the receive inner operation.
     fn receive_inner(&self) -> Option<Vec<u8>> {
-        let mut rx_id = self.rx_id.lock();
-        let id = *rx_id;
+        let rx_id = self.rx_id.load(Ordering::Relaxed);
 
         unsafe {
-            let status_ptr = self.rx_des.add(id * DESC_LEN + 7);
-            let status = status_ptr.read_volatile();
+            let desc = self.rx_des.add(rx_id * DESC_LEN + 7);
+            let status = desc.read_volatile();
 
             if (status & (1 << DE_OWN)) != 0 {
                 return None;
             }
-            // The controller cleared OWN after writing the length and the
-            // payload: order those reads after observing it.
-            fence(Ordering::Acquire);
 
             let stp = (status & (1 << DE_STP)) != 0;
             let enp = (status & (1 << DE_ENP)) != 0;
 
             if stp && enp {
-                let len_offset = id * DESC_LEN + 8;
-                let len_lo = self.rx_des.add(len_offset).read_volatile() as usize;
-                let len_hi =
-                    self.rx_des.add(len_offset + 1).read_volatile() as usize & 0xF;
+                let len_offset = rx_id * DESC_LEN + 8;
+                let len_lo = self.rx_des.add(len_offset).read() as usize;
+                let len_hi = self.rx_des.add(len_offset + 1).read() as usize & 0xF;
                 let len = ((len_hi << 8) | len_lo) & 0xFFF;
 
                 if len <= MTU {
                     let mut buf = Vec::with_capacity(len);
-                    core::ptr::copy_nonoverlapping(self.rx_buffers[id], buf.as_mut_ptr(), len);
+                    core::ptr::copy_nonoverlapping(self.rx_buffers[rx_id], buf.as_mut_ptr(), len);
                     buf.set_len(len);
 
-                    // Hand the descriptor back to the controller only after
-                    // the payload has been copied out.
-                    fence(Ordering::Release);
-                    status_ptr.write_volatile(0x80);
+                    let desc = self.rx_des.add(rx_id * DESC_LEN + 7);
+                    desc.write_volatile(0x80);
 
-                    *rx_id = (id + 1) % RX_BUFFERS_COUNT;
+                    self.rx_id
+                        .store((rx_id + 1) % RX_BUFFERS_COUNT, Ordering::Relaxed);
                     return Some(buf);
                 }
-                log::warn!("PCnet: dropping oversized RX frame ({} bytes)", len);
             }
 
-            // Incomplete or oversized frame: drop it and give the
-            // descriptor back to the controller.
-            fence(Ordering::Release);
-            status_ptr.write_volatile(0x80);
-            *rx_id = (id + 1) % RX_BUFFERS_COUNT;
+            let desc = self.rx_des.add(rx_id * DESC_LEN + 7);
+            desc.write_volatile(0x80);
+            self.rx_id
+                .store((rx_id + 1) % RX_BUFFERS_COUNT, Ordering::Relaxed);
         }
 
         None
@@ -516,47 +423,40 @@ impl PcnetDevice {
             return Err(NetError::BufferTooSmall);
         }
 
-        let mut tx_id = self.tx_id.lock();
-        let id = *tx_id;
+        let tx_id = self.tx_id.load(Ordering::Relaxed);
 
         unsafe {
-            let status_ptr = self.tx_des.add(id * DESC_LEN + 7);
-            if (status_ptr.read_volatile() & (1 << DE_OWN)) != 0 {
-                let mut ready = false;
-                for _ in 0..TX_OWN_MAX_POLLS {
-                    if (status_ptr.read_volatile() & (1 << DE_OWN)) == 0 {
-                        ready = true;
-                        break;
-                    }
+            let desc = self.tx_des.add(tx_id * DESC_LEN + 7);
+            let status = desc.read_volatile();
+
+            if (status & (1 << DE_OWN)) != 0 {
+                let mut timeout = 10000;
+                while (self.tx_des.add(tx_id * DESC_LEN + 7).read_volatile() & (1 << DE_OWN)) != 0 {
                     core::hint::spin_loop();
-                }
-                if !ready {
-                    log::warn!("PCnet: TX descriptor {} still owned by device", id);
-                    return Err(NetError::NotReady);
+                    timeout -= 1;
+                    if timeout == 0 {
+                        return Err(NetError::NotReady);
+                    }
                 }
             }
-            // Observe the descriptor contents written by the controller.
-            fence(Ordering::Acquire);
 
-            core::ptr::copy_nonoverlapping(data.as_ptr(), self.tx_buffers[id], data.len());
+            core::ptr::copy_nonoverlapping(data.as_ptr(), self.tx_buffers[tx_id], data.len());
 
-            let desc = self.tx_des.add(id * DESC_LEN);
+            let desc = self.tx_des.add(tx_id * DESC_LEN);
             let bcnt = (!(data.len() as u16)).wrapping_add(1) & 0x0FFF;
-            desc.add(4).write_volatile((bcnt & 0xFF) as u8);
-            desc.add(5).write_volatile(((bcnt >> 8) as u8) | 0xF0);
-            desc.add(6).write_volatile(0);
-            // Publish the buffer and length before handing ownership over.
-            fence(Ordering::Release);
-            desc.add(7).write_volatile(0x83);
+            desc.add(4).write((bcnt & 0xFF) as u8);
+            desc.add(5).write(((bcnt >> 8) as u8) | 0xF0);
+            desc.add(6).write(0);
+            desc.add(7).write(0x83);
 
-            *tx_id = (id + 1) % TX_BUFFERS_COUNT;
+            self.tx_id
+                .store((tx_id + 1) % TX_BUFFERS_COUNT, Ordering::Relaxed);
+
+            let mut ports = self.ports.lock();
+            let mut csr_0 = ports.read_csr(0);
+            csr_0 |= 1 << CSR0_TDMD;
+            ports.write_csr(0, csr_0);
         }
-        drop(tx_id);
-
-        let mut ports = self.ports.lock();
-        let mut csr_0 = ports.read_csr(0);
-        csr_0 |= 1 << CSR0_TDMD;
-        ports.write_csr(0, csr_0);
 
         Ok(())
     }
@@ -597,7 +497,7 @@ impl NetworkDevice for PcnetDevice {
     }
 }
 
-static PCNET_DEVICES: Mutex<Vec<Arc<PcnetDevice>>> = Mutex::new(Vec::new());
+static PCNET_DEVICES: SpinLock<Vec<Arc<PcnetDevice>>> = SpinLock::new(Vec::new());
 
 /// Performs the init operation.
 pub fn init() {
@@ -638,20 +538,4 @@ pub fn init() {
     }
 
     log::info!("[PCnet] Found {} device(s)", PCNET_DEVICES.lock().len());
-}
-
-#[cfg(test)]
-mod tests {
-    use super::dma_addr_fits;
-
-    #[test]
-    fn dma_address_must_fit_32_bits() {
-        assert!(dma_addr_fits(0x1000, 4096));
-        assert!(dma_addr_fits(0xFFFF_E000, 4096));
-        assert!(dma_addr_fits(0xFFFF_FFFE, 1));
-        assert!(!dma_addr_fits(0xFFFF_F000, 4096));
-        assert!(!dma_addr_fits(0xFFFF_FFFF, 1));
-        assert!(!dma_addr_fits(0x1_0000_0000, 16));
-        assert!(!dma_addr_fits(u64::MAX, 1));
-    }
 }

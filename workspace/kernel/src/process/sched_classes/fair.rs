@@ -1,6 +1,29 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 // SPDX-License-Identifier: MPL-2.0
 
 use super::{CurrentRuntime, SchedClassRq};
+use crate::arch::timer::NS_PER_TICK;
 use crate::process::task::Task;
 use alloc::{collections::BTreeMap, sync::Arc};
 use core::sync::atomic::Ordering;
@@ -16,10 +39,12 @@ const BASE_SLICE_TICKS: u64 = 1;
 /// Fair starvation threshold in ticks.
 ///
 /// A Fair task that has waited this many ticks without being selected is
-/// boosted to the front of its vruntime position.  At TIMER_HZ=100:
-/// 100 ticks = 1 second.  This prevents indefinite starvation when RT
-/// tasks consume most of the CPU.
-const FAIR_STARVATION_THRESHOLD_TICKS: u64 = 100;
+/// boosted ahead of the vruntime order.  At TIMER_HZ=100 this bounds wakeup
+/// latency: with the old value of 100, a task woken by a 10 ms timer only ran
+/// after ~1 second, which made every telnetd read/write round-trip take a
+/// second.  2 ticks (20 ms) keeps the scheduler responsive while still
+/// preferring the vruntime order whenever it is usable.
+const FAIR_STARVATION_THRESHOLD_TICKS: u64 = 2;
 
 /// Performs the nice to weight operation.
 pub const fn nice_to_weight(nice: super::nice::Nice) -> u64 {
@@ -234,7 +259,7 @@ impl SchedClassRq for FairClassRq {
             let delta_vruntime = if weight == 0 {
                 0
             } else {
-                rt.delta_ticks * WEIGHT_0 / weight
+                rt.delta_ns * WEIGHT_0 / weight
             };
             let vruntime = task.vruntime() + delta_vruntime;
             task.set_vruntime(vruntime);
@@ -256,8 +281,11 @@ impl SchedClassRq for FairClassRq {
                 return false;
             }
 
-            rt.period_delta_ticks > self.time_slice(weight)
-                || vruntime > self.min_vruntime + self.vtime_slice()
+            rt.period_delta_ns > self.time_slice(weight).saturating_mul(NS_PER_TICK)
+                || vruntime
+                    > self
+                        .min_vruntime
+                        .saturating_add(self.vtime_slice().saturating_mul(NS_PER_TICK))
         } else {
             false
         }

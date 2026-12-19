@@ -1,0 +1,24 @@
+[package]
+name = "strat9-slab-core"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Guillaume Gielly <guillaume@gielly.fr>"]
+description = "Slab sub-allocator with size classes, page reclaim and poison/canary corruption detection for no_std kernels"
+repository = "https://github.com/strat9-os/strat9-os"
+homepage = "https://www.strat9-os.org"
+readme = "README.md"
+
+[lib]
+name = "strat9_slab_core"
+path = "src/lib.rs"
+
+[features]
+default = []
+# Poison freed blocks with 0xDE and stamp a tail canary; verify both on reuse.
+poison = []
+
+[dependencies]
+
+[lints]
+workspace = true

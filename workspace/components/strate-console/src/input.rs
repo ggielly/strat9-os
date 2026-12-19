@@ -1,175 +1,105 @@
-//! Keyboard input handler for the console.
-//! Reads from /dev/input/kbd, handles line editing in canonical mode.
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
 
-use strat9_syscall::call;
+//! Keyboard input handler for the console.
+//!
+//! Subscribes to `inputd` through `input-client` and consumes only
+//! `INPUT_EVENT_TEXT` records: `inputd` already decoded scancodes into UTF-8,
+//! so the console no longer touches `/dev/input/*` or the shared keymap.
+//! `KEY` and pointer records are ignored.
+
+use input_client::{Client, Poll};
+use input_protocol::{INPUT_EVENT_TEXT, INPUT_TEXT_LEN};
+
+/// Maximum number of text bytes one batch can carry (`MAX_INPUT_RECORDS *
+/// INPUT_TEXT_LEN`). Buffered here so a burst larger than the caller's buffer
+/// is never dropped.
+const PENDING_MAX: usize = 16 * INPUT_TEXT_LEN;
 
 pub struct InputHandler {
-    kbd_fd: usize,
-    shift: bool,
-    ctrl: bool,
-    alt: bool,
-    caps_lock: bool,
+    client: Client,
+    pending: [u8; PENDING_MAX],
+    pending_len: usize,
+    pending_pos: usize,
 }
 
 impl InputHandler {
     pub fn open() -> Option<Self> {
-        let kbd_fd = call::openat(0, "/dev/input/kbd", 0x1, 0).ok()?;
+        let client = Client::open(1)?;
+        // This component is the on-screen console: take input focus once so it
+        // receives keystrokes instead of the rescue console.
+        let _ = client.request_focus();
         Some(InputHandler {
-            kbd_fd,
-            shift: false,
-            ctrl: false,
-            alt: false,
-            caps_lock: false,
+            client,
+            pending: [0u8; PENDING_MAX],
+            pending_len: 0,
+            pending_pos: 0,
         })
     }
 
-    pub fn read_byte(&mut self) -> Option<u8> {
-        let mut buf = [0u8; 1];
-        match call::read(self.kbd_fd, &mut buf) {
-            Ok(1) => {
-                let scancode = buf[0];
-                self.process_scancode(scancode)
-            }
-            _ => None,
+    /// Copy pending UTF-8 text bytes into `out`, polling new batches while
+    /// room remains.
+    ///
+    /// Non-blocking: returns 0 when nothing is pending. Bytes that do not fit
+    /// in `out` are kept for the next call.
+    pub fn read_text(&mut self, out: &mut [u8]) -> usize {
+        let mut n = 0usize;
+
+        // Drain bytes buffered by a previous, too-small call first.
+        while n < out.len() && self.pending_pos < self.pending_len {
+            out[n] = self.pending[self.pending_pos];
+            n += 1;
+            self.pending_pos += 1;
         }
-    }
-
-    fn process_scancode(&mut self, scancode: u8) -> Option<u8> {
-        let pressed = (scancode & 0x80) == 0;
-        let code = scancode & 0x7F;
-
-        // 0xE0 prefix marks an extended scancode. The next byte carries
-        // the actual code. Extended scancodes (e.g. right Ctrl = 0xE0 0x1D)
-        // are handled by treating 0xE0 as a prefix that we skip : the real
-        // code follows on the next read.
-        if scancode == 0xE0 {
-            return None; // Prefix byte, next call has the real code.
+        if n == out.len() {
+            return n;
         }
+        self.pending_len = 0;
+        self.pending_pos = 0;
 
-        match code {
-            0x2A | 0x36 => {
-                self.shift = pressed;
-                None
-            }
-            0x1D => {
-                self.ctrl = pressed;
-                None
-            }
-            0x38 => {
-                self.alt = pressed;
-                None
-            }
-            0x3A => {
-                if pressed {
-                    self.caps_lock = !self.caps_lock
-                };
-                None
-            }
-            _ => {
-                if pressed {
-                    Some(self.translate_key(code))
-                } else {
-                    None
+        loop {
+            match self.client.poll() {
+                Poll::Batch(batch) => {
+                    for record in batch.records() {
+                        if record.event.event_type != INPUT_EVENT_TEXT {
+                            continue;
+                        }
+                        let len = (record.event.value.max(0) as usize).min(INPUT_TEXT_LEN);
+                        for &byte in &record.text[..len] {
+                            if n < out.len() {
+                                out[n] = byte;
+                                n += 1;
+                            } else if self.pending_len < PENDING_MAX {
+                                self.pending[self.pending_len] = byte;
+                                self.pending_len += 1;
+                            }
+                        }
+                    }
                 }
+                // A Reset only tells us to resynchronise; keep draining.
+                Poll::Reset { .. } => continue,
+                Poll::Empty | Poll::Error => break,
             }
         }
-    }
-
-    fn translate_key(&self, scancode: u8) -> u8 {
-        let base = match scancode {
-            0x02 => b'1',
-            0x03 => b'2',
-            0x04 => b'3',
-            0x05 => b'4',
-            0x06 => b'5',
-            0x07 => b'6',
-            0x08 => b'7',
-            0x09 => b'8',
-            0x0A => b'9',
-            0x0B => b'0',
-            0x0C => b'-',
-            0x0D => b'=',
-            0x1A => b'[',
-            0x1B => b']',
-            0x27 => b';',
-            0x28 => b'\'',
-            0x29 => b'`',
-            0x2B => b'\\',
-            0x33 => b',',
-            0x34 => b'.',
-            0x35 => b'/',
-            0x10 => b'q',
-            0x11 => b'w',
-            0x12 => b'e',
-            0x13 => b'r',
-            0x14 => b't',
-            0x15 => b'y',
-            0x16 => b'u',
-            0x17 => b'i',
-            0x18 => b'o',
-            0x19 => b'p',
-            0x1E => b'a',
-            0x1F => b's',
-            0x20 => b'd',
-            0x21 => b'f',
-            0x22 => b'g',
-            0x23 => b'h',
-            0x24 => b'j',
-            0x25 => b'k',
-            0x26 => b'l',
-            0x2C => b'z',
-            0x2D => b'x',
-            0x2E => b'c',
-            0x2F => b'v',
-            0x30 => b'b',
-            0x31 => b'n',
-            0x32 => b'm',
-            0x39 => b' ',
-            0x0E => 0x08,
-            0x1C => b'\n',
-            0x0F => b'\t',
-            0x01 => 0x1B,
-            _ => 0,
-        };
-
-        if self.ctrl && base >= b'a' && base <= b'z' {
-            return base - b'a' + 1;
-        }
-
-        if base >= b'a' && base <= b'z' {
-            let shifted = base - b'a' + b'A';
-            if self.shift ^ self.caps_lock {
-                shifted
-            } else {
-                base
-            }
-        } else if self.shift {
-            match base {
-                b'1' => b'!',
-                b'2' => b'@',
-                b'3' => b'#',
-                b'4' => b'$',
-                b'5' => b'%',
-                b'6' => b'^',
-                b'7' => b'&',
-                b'8' => b'*',
-                b'9' => b'(',
-                b'0' => b')',
-                b'-' => b'_',
-                b'=' => b'+',
-                b'[' => b'{',
-                b']' => b'}',
-                b';' => b':',
-                b'\'' => b'"',
-                b'`' => b'~',
-                b'\\' => b'|',
-                b',' => b'<',
-                b'.' => b'>',
-                b'/' => b'?',
-                _ => base,
-            }
-        } else {
-            base
-        }
+        n
     }
 }

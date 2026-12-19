@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 #![no_std]
 #![no_main]
 #![feature(alloc_error_handler)]
@@ -5,19 +27,29 @@
 extern crate alloc;
 
 //
-// TODO : split this file into multiple modules like the TOML parser, the silo launcher, the wasm runner, etc.
-//
-// TODO : the deafult main silo.toml file is loaded here. We need to have a fixed silo config inside the filesystem
+// The boot configuration parser, policy validation and SID allocation live in
+// the host-testable `init-config` crate. This file only maps the resulting
+// `BootPlan` onto the kernel ABI at the execution boundary. Launching lives in
+// `launcher.rs` and child supervision in `supervisor.rs`.
 //
 
 use alloc::{string::String, vec::Vec};
 use core::{alloc::Layout, panic::PanicInfo};
+use init_config::{
+    BootPlan, Diagnostic, PlannedKind, PlannedSilo, Policy, Selection, SiloDef,
+    build_plan_with_policy, build_plan_with_reserved, merge_overlay, parse_config,
+};
 use strat9_syscall::{
     call,
-    data::{IpcMessage, SiloConfig, SiloMode},
-    number,
+    data::{
+        SILO_GRANT_ACCESS_WRITE, SILO_GRANT_DMA, SILO_GRANT_IRQ, SILO_GRANT_PATH, SILO_GRANT_PCI,
+        SiloConfig, SiloGrantDesc,
+    },
 };
+mod control;
 pub mod fmt;
+mod launcher;
+mod supervisor;
 use fmt::log_u32;
 
 const EAGAIN: usize = 11;
@@ -44,64 +76,44 @@ fn alloc_error(_layout: Layout) -> ! {
     call::exit(12);
 }
 
-// compile‑time perfect‑hash map (phf)
-
-use phf::phf_map;
-
-static FAMILY_PROFILES: phf::Map<&'static str, SiloMode> = phf_map! {
-    "SYS"  => SiloMode(0o777), // SYS family has no restrictions
-    "DRV"  => SiloMode(0o076), // DRV can do anything except SYS operations
-    "FS"   => SiloMode(0o076), // FS can do anything except SYS operations
-    "NET"  => SiloMode(0o076), // NET can do anything except SYS operations
-    "WASM" => SiloMode(0o006), // WASM can only do NET and FS operations
-};
-
-/// Returns the maximum `SiloMode` ceiling for a given family name.
-/// Unknown families get the least-privileged default (`USR` / 0o004).
-fn get_family_profile(name: &str) -> SiloMode {
-    FAMILY_PROFILES
-        .get(name)
-        .copied()
-        .unwrap_or(SiloMode(0o004))
-}
-
 // ---------------------------------------------------------------------------
 // Utils
 // ---------------------------------------------------------------------------
 
-/// Formatting helpers (no heap allocation).
-
-/// Implements log.
+/// Writes `msg` to the kernel debug log.
 fn log(msg: &str) {
     let _ = call::debug_log(msg.as_bytes());
 }
 
-/// Log a static prefix followed by a name/suffix without heap allocation.
+/// Writes a configuration diagnostic, reproducing the historic log line.
+fn log_diagnostic(diagnostic: &Diagnostic) {
+    log("[init] ");
+    log(&diagnostic.message);
+}
 
 /// Reads file.
+///
+/// Returns an error when the file is larger than [`MAX_READ_BYTES`] instead of
+/// silently truncating it: a truncated ELF blob must never reach
+/// `SYS_MODULE_LOAD`.
 fn read_file(path: &str) -> Result<Vec<u8>, &'static str> {
     let fd = call::openat(0, path, 0x1, 0).map_err(|_| "open failed")?;
     let mut out = Vec::new();
 
-    let mut chunk = [0u8; 8192]; //8k temp buffer, to avoid large stack usage
-                                 // 64k bug here
+    let mut chunk = [0u8; 8192]; // 8 KiB scratch buffer, keeps the stack small
 
     let mut eagain = 0usize;
     loop {
-        if out.len() >= MAX_READ_BYTES {
-            break;
-        }
         match call::read(fd as usize, &mut chunk) {
             Ok(0) => break,
             Ok(n) => {
-                let remain = MAX_READ_BYTES.saturating_sub(out.len());
-                let take = core::cmp::min(n, remain);
-                out.extend_from_slice(&chunk[..take]);
-                eagain = 0;
-                if take < n {
-                    log("[init] read_file: truncated at MAX_READ_BYTES\n");
-                    break;
+                if out.len() + n > MAX_READ_BYTES {
+                    let _ = call::close(fd as usize);
+                    log("[init] read_file: file exceeds MAX_READ_BYTES\n");
+                    return Err("file too large");
                 }
+                out.extend_from_slice(&chunk[..n]);
+                eagain = 0;
             }
             Err(e) if e.to_errno() == EAGAIN => {
                 eagain += 1;
@@ -122,787 +134,561 @@ fn read_file(path: &str) -> Result<Vec<u8>, &'static str> {
 }
 
 // ---------------------------------------------------------------------------
-// HIERARCHICAL PARSER
+// CONFIGURATION LOADING
 // ---------------------------------------------------------------------------
 
-#[derive(Clone)]
-struct StrateDef {
-    name: String,
-    binary: String,
-    stype: String,
-    target: String,
+// Keep the fallback identical to the configuration shipped in the UEFI image.
+const DEFAULT_SILO_TOML: &str = include_str!("../../../assets/boot/silo.toml");
+
+/// Parses the embedded default silo config.
+fn default_silos() -> init_config::ParsedConfig {
+    parse_config(DEFAULT_SILO_TOML)
 }
 
-// silo definition as parsed from config, before validation and transformation into SiloConfig
-// This is the structure for the TOML config.
-#[derive(Clone)]
-struct SiloDef {
-    name: String,
-    label: Option<String>,
-    sid: u32,
-    family: String,
-    mode: String,
-    graphics_enabled: bool,
-    graphics_mode: String,
-    graphics_read_only: bool,
-    graphics_max_sessions: u16,
-    graphics_session_ttl_sec: u32,
-    graphics_turn_policy: String,
-    strates: Vec<StrateDef>,
-}
-
-/// Parses config.
-fn parse_config(data: &str) -> Vec<SiloDef> {
-    #[derive(Clone, Copy)]
-    enum Section {
-        Silo,
-        Strate,
-    }
-
-    /// Implements push default strate.
-    fn push_default_strate(silo: &mut SiloDef) {
-        silo.strates.push(StrateDef {
-            name: String::new(),
-            binary: String::new(),
-            stype: String::from("elf"),
-            target: String::from("default"),
-        });
-    }
-
-    let mut silos = Vec::new();
-    let mut current_silo: Option<SiloDef> = None;
-    let mut section = Section::Silo;
-
-    for raw_line in data.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-
-        if line == "[[silos]]" {
-            if let Some(s) = current_silo.take() {
-                silos.push(s);
-            }
-            current_silo = Some(SiloDef {
-                name: String::new(),
-                label: None,
-                sid: 42,
-                family: String::from("USR"),
-                mode: String::from("000"),
-                graphics_enabled: false,
-                graphics_mode: String::new(),
-                graphics_read_only: false,
-                graphics_max_sessions: 0,
-                graphics_session_ttl_sec: 0,
-                graphics_turn_policy: String::from("auto"),
-                strates: Vec::new(),
-            });
-            section = Section::Silo;
-            continue;
-        }
-
-        if line == "[[silos.strates]]" {
-            section = Section::Strate;
-            continue;
-        }
-
-        if let Some(idx) = line.find('=') {
-            let key = line[..idx].trim();
-            let val = line[idx + 1..].trim().trim_matches('"');
-
-            if let Some(ref mut s) = current_silo {
-                match section {
-                    Section::Silo => match key {
-                        "name" => s.name = String::from(val),
-                        "label" => s.label = Some(String::from(val)),
-                        "sid" => s.sid = val.parse().unwrap_or(42),
-                        "family" => s.family = String::from(val),
-                        "mode" => s.mode = String::from(val),
-                        "graphics_enabled" => s.graphics_enabled = parse_toml_bool(val),
-                        "graphics_mode" => s.graphics_mode = String::from(val),
-                        "graphics_read_only" => s.graphics_read_only = parse_toml_bool(val),
-                        "graphics_max_sessions" => {
-                            s.graphics_max_sessions = val.parse().unwrap_or(0)
-                        }
-                        "graphics_session_ttl_sec" => {
-                            s.graphics_session_ttl_sec = val.parse().unwrap_or(0)
-                        }
-                        "graphics_turn_policy" => s.graphics_turn_policy = String::from(val),
-                        _ => {}
-                    },
-                    Section::Strate => {
-                        if s.strates.is_empty() {
-                            push_default_strate(s);
-                        }
-                        if let Some(strate) = s.strates.last_mut() {
-                            match key {
-                                "name" => strate.name = String::from(val),
-                                "binary" => strate.binary = String::from(val),
-                                "type" => strate.stype = String::from(val),
-                                "target_strate" => strate.target = String::from(val),
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if let Some(s) = current_silo {
-        silos.push(s);
-    }
-    silos
-}
-
-/// Implements ensure required silos.
-fn ensure_required_silos(mut silos: Vec<SiloDef>) -> Vec<SiloDef> {
-    // Scan once to detect mandatory silos.
-    let mut has_bus = false;
-    let mut has_network = false;
-    let mut has_dhcp = false;
-    for s in &silos {
-        match s.name.as_str() {
-            "bus" => has_bus = true,
-            "network" => has_network = true,
-            "dhcp-client" => has_dhcp = true,
-            _ => {}
-        }
-    }
-
-    if !has_bus {
-        log("[init] Missing mandatory silo 'bus' in config, adding fallback\n");
-        silos.push(SiloDef {
-            name: String::from("bus"),
-            label: None,
-            sid: 42,
-            family: String::from("DRV"),
-            mode: String::from("076"),
-            graphics_enabled: false,
-            graphics_mode: String::new(),
-            graphics_read_only: false,
-            graphics_max_sessions: 0,
-            graphics_session_ttl_sec: 0,
-            graphics_turn_policy: String::from("auto"),
-            strates: alloc::vec![StrateDef {
-                name: String::from("strate-bus"),
-                binary: String::from("/initfs/strate-bus"),
-                stype: String::from("elf"),
-                target: String::from("default"),
-            }],
-        });
-    }
-
-    if !has_network {
-        log("[init] Missing mandatory silo 'network' in config, adding fallback\n");
-        silos.push(SiloDef {
-            name: String::from("network"),
-            label: None,
-            sid: 42,
-            family: String::from("NET"),
-            mode: String::from("076"),
-            graphics_enabled: false,
-            graphics_mode: String::new(),
-            graphics_read_only: false,
-            graphics_max_sessions: 0,
-            graphics_session_ttl_sec: 0,
-            graphics_turn_policy: String::from("auto"),
-            strates: alloc::vec![StrateDef {
-                name: String::from("strate-net"),
-                binary: String::from("/initfs/strate-net-silo"),
-                stype: String::from("elf"),
-                target: String::from("default"),
-            }],
-        });
-    }
-
-    if !has_dhcp {
-        log("[init] Missing mandatory silo 'dhcp-client' in config, adding fallback\n");
-        silos.push(SiloDef {
-            name: String::from("dhcp-client"),
-            label: None,
-            sid: 42,
-            family: String::from("NET"),
-            mode: String::from("076"),
-            graphics_enabled: false,
-            graphics_mode: String::new(),
-            graphics_read_only: false,
-            graphics_max_sessions: 0,
-            graphics_session_ttl_sec: 0,
-            graphics_turn_policy: String::from("auto"),
-            strates: alloc::vec![StrateDef {
-                name: String::from("dhcp-client"),
-                binary: String::from("/initfs/dhcp-client"),
-                stype: String::from("elf"),
-                target: String::from("default"),
-            }],
-        });
-    }
-
-    silos
-}
-
-/// Returns the parsed default silo config, parsed once and cached
-fn get_default_silos() -> &'static Vec<SiloDef> {
-    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    static ONCE: AtomicBool = AtomicBool::new(false);
-    static PTR: AtomicUsize = AtomicUsize::new(0);
-
-    // SAFETY: single-threaded at boot; ONCE gates exactly one initialization
-    unsafe {
-        if !ONCE.load(Ordering::Acquire) {
-            let b = alloc::boxed::Box::new(parse_config(DEFAULT_SILO_TOML));
-            let leaked: &'static Vec<SiloDef> = alloc::boxed::Box::leak(b);
-            let ptr = leaked as *const Vec<SiloDef> as usize;
-            PTR.store(ptr, Ordering::Release);
-            ONCE.store(true, Ordering::Release);
-            leaked
-        } else {
-            let ptr = PTR.load(Ordering::Relaxed) as *const Vec<SiloDef>;
-            &*ptr
-        }
-    }
-}
-
-/// Implements load primary silos.
-fn load_primary_silos() -> Vec<SiloDef> {
+/// Loads the primary silo config, falling back to the embedded defaults.
+///
+/// The parsed `[policy]` section is returned with the silos so the same
+/// admin allowlist and target/profile selection drive the plan and later
+/// `reload` calls.
+fn load_primary_silos() -> (Vec<SiloDef>, Vec<Diagnostic>, Policy) {
     log("[init] load_primary_silos: begin\n");
-    match read_file("/initfs/silo.toml") {
+    let parsed = match read_file("/initfs/silo.toml") {
         Ok(data_vec) => match core::str::from_utf8(&data_vec) {
             Ok(data_str) => {
                 log("[init] load_primary_silos: parse /initfs/silo.toml\n");
-                let parsed = parse_config(data_str);
-                if parsed.is_empty() {
-                    log("[init] Empty /initfs/silo.toml, using embedded defaults\n");
-                    let defaults = get_default_silos().clone();
-                    log("[init] load_primary_silos: parsed embedded defaults count=");
-                    log_u32(defaults.len() as u32);
-                    log("\n");
-                    defaults
-                } else {
-                    log("[init] load_primary_silos: parsed file count=");
-                    log_u32(parsed.len() as u32);
-                    log("\n");
-                    parsed
-                }
+                Some(parse_config(data_str))
             }
             Err(_) => {
                 log("[init] Invalid UTF-8 in /initfs/silo.toml, using embedded defaults\n");
-                let defaults = get_default_silos().clone();
-                log("[init] load_primary_silos: parsed embedded defaults count=");
-                log_u32(defaults.len() as u32);
-                log("\n");
-                defaults
+                None
             }
         },
         Err(_) => {
             log("[init] Missing /initfs/silo.toml, using embedded defaults\n");
-            let defaults = get_default_silos().clone();
-            log("[init] load_primary_silos: parsed embedded defaults count=");
-            log_u32(defaults.len() as u32);
+            None
+        }
+    };
+
+    match parsed {
+        Some(parsed) if !parsed.silos.is_empty() => {
+            log("[init] load_primary_silos: parsed file count=");
+            log_u32(parsed.silos.len() as u32);
             log("\n");
-            defaults
+            (parsed.silos, parsed.diagnostics, parsed.policy)
+        }
+        _ => {
+            log("[init] Empty or unusable /initfs/silo.toml, using embedded defaults\n");
+            let parsed = default_silos();
+            log("[init] load_primary_silos: parsed embedded defaults count=");
+            log_u32(parsed.silos.len() as u32);
+            log("\n");
+            (parsed.silos, parsed.diagnostics, parsed.policy)
         }
     }
 }
 
-/// Implements merge wasm test overlay.
-fn merge_wasm_test_overlay(silos: &mut Vec<SiloDef>) {
-    let data = match read_file("/initfs/wasm-test.toml") {
-        Ok(d) => d,
+/// Applies `/initfs/init.target` over the configured selection.
+///
+/// The file's first non-empty line is a `Selection` spec; on any error the
+/// configured policy is kept unchanged.
+fn apply_init_target(policy: &mut Policy) {
+    let data = match read_file("/initfs/init.target") {
+        Ok(data) => data,
         Err(_) => return,
     };
     let text = match core::str::from_utf8(&data) {
-        Ok(t) => t,
+        Ok(text) => text,
         Err(_) => {
-            log("[init] Invalid UTF-8 in /initfs/wasm-test.toml, skipping overlay\n");
+            log("[init] CONFIG ERROR: init.target: invalid UTF-8\n");
             return;
         }
     };
-    let overlay = parse_config(text);
-    if overlay.is_empty() {
+    let spec = text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+    match Selection::from_spec(spec) {
+        Ok(selection) => {
+            policy.selection.profile = selection.profile;
+            for name in selection.disabled {
+                if !policy.selection.is_disabled(&name) {
+                    policy.selection.disabled.push(name);
+                }
+            }
+            log("[init] target=");
+            log(policy.selection.profile.as_str());
+            log(" disable=");
+            log_u32(policy.selection.disabled.len() as u32);
+            log("\n");
+        }
+        Err(e) => {
+            log("[init] CONFIG ERROR: init.target: ");
+            log(&e);
+            log("\n");
+        }
+    }
+}
+
+/// True when the kernel command line explicitly selects a boot profile.
+fn cmdline_sets_target(cmdline: &str) -> bool {
+    cmdline
+        .split(|c: char| c == '\0' || c.is_whitespace())
+        .any(|token| token.starts_with("init.target="))
+}
+
+/// Applies `init.target=` / `init.disable=` from the kernel command line.
+///
+/// Runs after `/initfs/init.target` so precedence is kernel cmdline >
+/// `/initfs/init.target` > `[policy] target`. A kernel `target` overrides only
+/// when explicitly present; `disable` lists are always unioned. Unrelated
+/// kernel keys are ignored.
+fn apply_kernel_cmdline(policy: &mut Policy) {
+    let mut buf = [0u8; 2048];
+    let n = match call::getcmdline(&mut buf) {
+        Ok(n) => n,
+        Err(e) => {
+            log("[init] cmdline: read failed: ");
+            log(e.name());
+            log("\n");
+            return;
+        }
+    };
+    let len = n.min(buf.len());
+    let cmdline = match core::str::from_utf8(&buf[..len]) {
+        Ok(text) => text,
+        Err(_) => {
+            log("[init] cmdline: invalid UTF-8, ignored\n");
+            return;
+        }
+    };
+
+    let selection = Selection::from_kernel_cmdline(cmdline);
+    if !cmdline_sets_target(cmdline) && selection.disabled.is_empty() {
         return;
     }
-
-    let mut added = 0u32;
-    for o in overlay {
-        let exists = silos.iter().any(|s| s.name == o.name);
-        if exists {
-            continue;
-        }
-        silos.push(o);
-        added += 1;
+    if cmdline_sets_target(cmdline) {
+        policy.selection.profile = selection.profile;
     }
+    for name in selection.disabled {
+        if !policy.selection.is_disabled(&name) {
+            policy.selection.disabled.push(name);
+        }
+    }
+    log("[init] cmdline target=");
+    log(policy.selection.profile.as_str());
+    log(" disable=");
+    log_u32(policy.selection.disabled.len() as u32);
+    log("\n");
+}
+
+///
+/// `reserved` holds the SIDs of live children so a reload cannot hand one of
+/// them to a newly added silo. Shared by `_start` and the `/srv/init` `reload`
+/// command so both apply the same parse, overlay merge and policy rules.
+pub(crate) fn rebuild_plan(reserved: &[u32]) -> BootPlan {
+    let (mut silos, mut diagnostics, policy) = load_primary_silos();
+    diagnostics.extend(merge_wasm_test_overlay(&mut silos));
+    build_plan_with_reserved(silos, diagnostics, policy, reserved)
+}
+
+/// Merges `/initfs/wasm-test.toml` silos that are not already declared.
+fn merge_wasm_test_overlay(silos: &mut Vec<SiloDef>) -> Vec<Diagnostic> {
+    let data = match read_file("/initfs/wasm-test.toml") {
+        Ok(data) => data,
+        Err(_) => return Vec::new(),
+    };
+    let text = match core::str::from_utf8(&data) {
+        Ok(text) => text,
+        Err(_) => {
+            log("[init] Invalid UTF-8 in /initfs/wasm-test.toml, skipping overlay\n");
+            return Vec::new();
+        }
+    };
+    let parsed = parse_config(text);
+    if parsed.silos.is_empty() {
+        return parsed.diagnostics;
+    }
+
+    let added = merge_overlay(silos, parsed.silos);
     if added > 0 {
         log("[init] Applied wasm-test overlay silos: ");
-        log_u32(added);
+        log_u32(added as u32);
         log("\n");
     }
+    parsed.diagnostics
 }
 
 // ---------------------------------------------------------------------------
 // EXECUTION LOGIC
 // ---------------------------------------------------------------------------
 
+const SILO_FLAG_ADMIN: u64 = 1 << 0;
 const SILO_FLAG_GRAPHICS: u64 = 1 << 1;
 const SILO_FLAG_WEBRTC_NATIVE: u64 = 1 << 2;
 const SILO_FLAG_GRAPHICS_READ_ONLY: u64 = 1 << 3;
 const SILO_FLAG_WEBRTC_TURN_FORCE: u64 = 1 << 4;
 
-/// Implements family to id.
-fn family_to_id(name: &str) -> Option<u8> {
-    match name {
-        "SYS" => Some(0),
-        "DRV" => Some(1),
-        "FS" => Some(2),
-        "NET" => Some(3),
-        "WASM" => Some(4),
-        "USR" => Some(5),
-        _ => None,
+/// Builds the kernel [`SiloConfig`] for one planned silo.
+fn build_silo_config(silo: &init_config::PlannedSilo) -> SiloConfig {
+    let mut flags = 0u64;
+    // The admin policy was already validated: only SYS may request it.
+    if silo.admin {
+        flags |= SILO_FLAG_ADMIN;
     }
-}
+    if silo.graphics.enabled {
+        flags |= SILO_FLAG_GRAPHICS;
+        if silo.graphics.mode == "webrtc-native" {
+            flags |= SILO_FLAG_WEBRTC_NATIVE;
+        }
+        if silo.graphics.read_only {
+            flags |= SILO_FLAG_GRAPHICS_READ_ONLY;
+        }
+        if silo.graphics.turn_policy == "force" {
+            flags |= SILO_FLAG_WEBRTC_TURN_FORCE;
+        }
+    }
 
-/// Parses mode octal.
-fn parse_mode_octal(s: &str) -> Option<u16> {
-    let trimmed = if let Some(rest) = s.strip_prefix("0o") {
-        rest
+    let mut config = SiloConfig::zero();
+    config.sid = silo.sid;
+    config.mode = silo.mode.0;
+    config.family = silo.family_id;
+    config.flags = flags;
+    config.graphics_max_sessions = if silo.graphics.enabled {
+        if silo.graphics.max_sessions == 0 {
+            1
+        } else {
+            silo.graphics.max_sessions
+        }
     } else {
-        s
+        0
     };
-    u16::from_str_radix(trimmed, 8).ok()
-}
-
-fn parse_toml_bool(s: &str) -> bool {
-    matches!(s, "true" | "True" | "TRUE" | "1" | "yes" | "on")
-}
-
-/// Implements ipc call status.
-fn ipc_call_status(port: usize, msg: &mut IpcMessage) -> Result<u32, &'static str> {
-    call::ipc_call(port, msg).map_err(|_| "ipc_call failed")?;
-    Ok(u32::from_le_bytes([
-        msg.payload[0],
-        msg.payload[1],
-        msg.payload[2],
-        msg.payload[3],
-    ]))
-}
-
-/// Implements connect wasm service with exponential backoff.
-fn connect_wasm_service(path: &str) -> Result<usize, &'static str> {
-    let mut delay = 1;
-    for _ in 0..12 {
-        if let Ok(h) = call::ipc_connect(path.as_bytes()) {
-            return Ok(h);
+    config.graphics_session_ttl_sec = if silo.graphics.enabled {
+        if silo.graphics.session_ttl_sec == 0 {
+            1800
+        } else {
+            silo.graphics.session_ttl_sec
         }
-        for _ in 0..delay {
-            let _ = call::sched_yield();
-        }
-        delay = core::cmp::min(delay * 2, 256);
-    }
-    Err("ipc_connect timeout")
+    } else {
+        0
+    };
+    config.dma_max_domains = silo.dma.max_domains;
+    config.dma_max_bytes = silo.dma.max_bytes;
+    config.dma_iova_base = silo.dma.iova_base;
+    config.dma_iova_limit = silo.dma.iova_limit;
+    config.dma_fault_policy = silo.dma.fault_policy.to_u8();
+    config
 }
 
-/// Implements run wasm app.
-fn run_wasm_app(service_path: &str, wasm_path: &str) -> Result<(), u32> {
-    let port = connect_wasm_service(service_path).map_err(|_| 0xffff0000u32)?;
-
-    let mut load = IpcMessage::new(0x100);
-    let bytes = wasm_path.as_bytes();
-    let n = core::cmp::min(bytes.len(), load.payload.len().saturating_sub(1));
-    load.payload[0] = n as u8;
-    if n > 0 {
-        load.payload[1..1 + n].copy_from_slice(&bytes[..n]);
+/// Waits until `path` resolves through `ipc_connect`, with bounded backoff.
+///
+/// Probes with a closed handle immediately: connecting is the readiness signal,
+/// not a handle we intend to keep. Backoff doubles from 10 ms to 250 ms and the
+/// total wait is capped at ~10 s.
+fn wait_for_service(path: &str) -> bool {
+    let mut delay = 10u32;
+    let mut waited = 0u32;
+    loop {
+        if let Ok(handle) = call::ipc_connect(path.as_bytes()) {
+            let _ = call::handle_close(handle);
+            return true;
+        }
+        if waited >= 10_000 {
+            return false;
+        }
+        supervisor::sleep_ms(delay);
+        waited += delay;
+        delay = (delay * 2).min(250);
     }
-    let load_status = ipc_call_status(port, &mut load).map_err(|_| 0xffff0001u32)?;
-    if load_status != 0 {
-        let _ = call::handle_close(port);
-        return Err(load_status);
-    }
+}
 
-    let mut run = IpcMessage::new(0x102);
-    let run_status = ipc_call_status(port, &mut run).map_err(|_| 0xffff0002u32)?;
-    let _ = call::handle_close(port);
-    if run_status != 0 {
-        return Err(run_status);
+/// Runtime binding of one planned silo, preserved after boot.
+pub(crate) struct SiloRuntime {
+    pub name: String,
+    pub sid: u32,
+    pub handle: usize,
+    pub desired: PlannedSilo,
+}
+
+/// Implements boot silos.
+fn boot_silos(
+    plan: BootPlan,
+    supervised: &mut Vec<supervisor::SupervisedChild>,
+    runtimes: &mut Vec<SiloRuntime>,
+) {
+    for s_def in plan.silos {
+        boot_silo(s_def, supervised, runtimes);
+    }
+}
+
+/// Converts declared grants into wire descriptors.
+///
+/// Path grants need their bytes to stay alive until the syscall returns, so the
+/// caller keeps the returned buffer vector in scope.
+fn grant_descriptors(grants: &[init_config::Grant]) -> (Vec<SiloGrantDesc>, Vec<Vec<u8>>) {
+    let mut descs = Vec::with_capacity(grants.len());
+    let mut buffers: Vec<Vec<u8>> = Vec::new();
+    for grant in grants {
+        let desc = match &grant.kind {
+            init_config::GrantKind::Path { service, write } => {
+                let bytes = service.as_str().as_bytes().to_vec();
+                let desc = SiloGrantDesc {
+                    kind: SILO_GRANT_PATH,
+                    access: if *write { SILO_GRANT_ACCESS_WRITE } else { 0 },
+                    id: bytes.as_ptr() as u64,
+                    len: bytes.len() as u64,
+                    _reserved: 0,
+                };
+                buffers.push(bytes);
+                desc
+            }
+            init_config::GrantKind::Irq(line) => SiloGrantDesc {
+                kind: SILO_GRANT_IRQ,
+                access: 0,
+                id: *line as u64,
+                len: 0,
+                _reserved: 0,
+            },
+            init_config::GrantKind::Pci(addr) => SiloGrantDesc {
+                kind: SILO_GRANT_PCI,
+                access: 0,
+                id: ((addr.bus as u64) << 16)
+                    | ((addr.device as u64) << 8)
+                    | (addr.function as u64),
+                len: 0,
+                _reserved: 0,
+            },
+            init_config::GrantKind::Dma(bytes) => SiloGrantDesc {
+                kind: SILO_GRANT_DMA,
+                access: 0,
+                id: *bytes,
+                len: 0,
+                _reserved: 0,
+            },
+        };
+        descs.push(desc);
+    }
+    (descs, buffers)
+}
+
+/// Applies `grants` to an editable silo.
+///
+/// The path buffers stay alive until `silo_grant` returns. Returns the kernel
+/// error name on failure so the caller can decide whether to keep the silo.
+fn apply_grants(silo_handle: usize, grants: &[init_config::Grant]) -> Result<(), &'static str> {
+    if grants.is_empty() {
+        return Ok(());
+    }
+    let (descs, _buffers) = grant_descriptors(grants);
+    // The syscall returns 0 on success; report the descriptor count.
+    call::silo_grant(silo_handle, &descs).map_err(|e| e.name())?;
+    log("[init] GRANTS: applied ");
+    log_u32(descs.len() as u32);
+    log("\n");
+    if grants
+        .iter()
+        .any(|g| matches!(g.kind, init_config::GrantKind::Irq(_)))
+    {
+        log(
+            "[init] NOTE: irq grants are stored by the kernel but no subsystem consumes them yet\n",
+        );
     }
     Ok(())
 }
 
-/// Implements boot silos.
-fn boot_silos(mut silos: Vec<SiloDef>) {
-    let mut next_sys_sid = 100u32;
-    let mut next_usr_sid = 1000u32;
+/// Starts every strate of `s_def` inside `silo_handle`.
+///
+/// Returns the number of strates that became active and registers each
+/// launched module with the supervisor. Shared by boot and in-place reload.
+fn start_strates(
+    silo_handle: usize,
+    s_def: &PlannedSilo,
+    supervised: &mut Vec<supervisor::SupervisedChild>,
+) -> u32 {
+    let mut active_strates = 0u32;
 
-    // Move "bus" to front (must launch first for PCI discovery),
-    // preserving relative order of all other silos.
-    if let Some(bus_pos) = silos.iter().position(|s| s.name == "bus") {
-        if bus_pos != 0 {
-            let bus_def = silos.remove(bus_pos);
-            silos.insert(0, bus_def);
-        }
-    }
-
-    for s_def in silos {
-        let requested_mode = parse_mode_octal(&s_def.mode).unwrap_or(0);
-        let max_mode = get_family_profile(&s_def.family);
-
-        // Policy Validation
-        if !SiloMode(requested_mode).is_subset_of(&max_mode) {
-            log("[init] SECURITY VIOLATION: silo ");
-            log(&s_def.name);
-            log(" exceeds family ceiling\n");
-            continue;
-        }
-        let family_id = match family_to_id(&s_def.family) {
-            Some(id) => id,
-            None => {
-                log("[init] Invalid family for silo ");
-                log(&s_def.name);
-                log("\n");
-                continue;
-            }
-        };
-
-        let final_sid = if s_def.sid == 42 {
-            match family_id {
-                0 | 1 | 2 | 3 => {
-                    let id = next_sys_sid;
-                    next_sys_sid += 1;
-                    id
-                }
-                _ => {
-                    let id = next_usr_sid;
-                    next_usr_sid += 1;
-                    id
-                }
-            }
-        } else {
-            s_def.sid
-        };
-
-        log("[init] Creating Silo: ");
+    if s_def.strates.is_empty() {
+        log("[init] No strates declared for silo ");
         log(&s_def.name);
-        log(" (SID=");
-        log_u32(final_sid);
-        log(")\n");
+        log("\n");
+    }
 
-        let mut flags = 0u64;
-        let graphics_mode = s_def.graphics_mode.as_str();
-        if s_def.graphics_enabled {
-            flags |= SILO_FLAG_GRAPHICS;
-            if graphics_mode == "webrtc-native" {
-                flags |= SILO_FLAG_WEBRTC_NATIVE;
+    for str_def in &s_def.strates {
+        match &str_def.kind {
+            PlannedKind::Elf | PlannedKind::WasmRuntime => {
+                log("[init]   -> Strate: ");
+                log(&str_def.name);
+                log("\n");
+                if let Some(launched) = launcher::launch_module(
+                    silo_handle,
+                    &str_def.name,
+                    &str_def.binary,
+                    str_def.sha256,
+                ) {
+                    supervisor::register(
+                        supervised,
+                        &str_def.name,
+                        launched.pid,
+                        silo_handle,
+                        launched.module_handle,
+                        &s_def.name,
+                        s_def.admin,
+                        str_def.restart,
+                        str_def.critical,
+                        str_def.max_restarts,
+                    );
+                    active_strates += 1;
+                }
             }
-            if s_def.graphics_read_only {
-                flags |= SILO_FLAG_GRAPHICS_READ_ONLY;
-            }
-            if s_def.graphics_turn_policy == "force" {
-                flags |= SILO_FLAG_WEBRTC_TURN_FORCE;
+            PlannedKind::WasmApp { service_label } => {
+                log("[init]   -> Wasm-App: ");
+                log(&str_def.name);
+                log("\n");
+                // `init-config` already resolved the runtime service label.
+                let service_path = alloc::format!("/srv/strate-wasm/{}", service_label);
+                match launcher::run_wasm_app(&service_path, &str_def.binary) {
+                    Ok(()) => {
+                        log("[init]     wasm app started: ");
+                        log(&str_def.binary);
+                        log("\n");
+                        active_strates += 1;
+                    }
+                    Err(code) => {
+                        log("[init]     wasm app failed: status=0x");
+                        log_u32(code);
+                        log(" (service=");
+                        log(&service_path);
+                        log(", path=");
+                        log(&str_def.binary);
+                        log(")\n");
+                    }
+                }
             }
         }
-        let mut config = SiloConfig::zero();
-        config.sid = final_sid;
-        config.mode = requested_mode;
-        config.family = family_id;
-        config.flags = flags;
-        config.graphics_max_sessions = if s_def.graphics_enabled {
-            if s_def.graphics_max_sessions == 0 {
-                1
-            } else {
-                s_def.graphics_max_sessions
-            }
-        } else {
-            0
-        };
-        config.graphics_session_ttl_sec = if s_def.graphics_enabled {
-            if s_def.graphics_session_ttl_sec == 0 {
-                1800
-            } else {
-                s_def.graphics_session_ttl_sec
-            }
-        } else {
-            0
-        };
+    }
 
-        let silo_handle = match call::silo_create((&config as *const SiloConfig) as usize) {
-            Ok(h) => h,
-            Err(e) => {
-                log("[init] silo_create failed: ");
-                log(e.name());
-                log("\n");
-                continue;
-            }
-        };
+    active_strates
+}
 
-        if let Some(ref lbl) = s_def.label {
-            if let Err(e) = call::silo_rename(silo_handle, lbl.as_ptr() as usize, lbl.len()) {
-                log("[init] silo_rename failed: ");
-                log(e.name());
-                log("\n");
-            }
-        }
-
-        if s_def.strates.is_empty() {
-            log("[init] No strates declared for silo ");
+/// Creates and starts every strate of one planned silo.
+///
+/// A silo whose `requires` service is not reachable within the readiness budget
+/// is skipped: `init-config` already dropped its dependents from the plan.
+/// Returns the silo handle when at least one strate became active, and records
+/// the binding in `runtimes` so a later `reload` can reconfigure it in place.
+pub(crate) fn boot_silo(
+    s_def: PlannedSilo,
+    supervised: &mut Vec<supervisor::SupervisedChild>,
+    runtimes: &mut Vec<SiloRuntime>,
+) -> Option<usize> {
+    for path in &s_def.requires {
+        if !wait_for_service(path.as_str()) {
+            log("[init] DEGRADED: silo ");
             log(&s_def.name);
+            log(" missing required service ");
+            log(path.as_str());
+            log(", skipping\n");
+            return None;
+        }
+    }
+
+    log("[init] Creating Silo: ");
+    log(&s_def.name);
+    log(" (SID=");
+    log_u32(s_def.sid);
+    log(")\n");
+
+    let config = build_silo_config(&s_def);
+
+    let silo_handle = match call::silo_create((&config as *const SiloConfig) as usize) {
+        Ok(h) => h,
+        Err(e) => {
+            log("[init] silo_create failed: ");
+            log(e.name());
             log("\n");
-            continue;
+            return None;
         }
+    };
 
-        let mut runtime_targets: Vec<(String, String)> = Vec::new();
-
-        for str_def in s_def.strates {
-            match str_def.stype.as_str() {
-                "elf" | "wasm-runtime" => {
-                    log("[init]   -> Strate: ");
-                    log(&str_def.name);
-                    log("\n");
-                    if str_def.binary.starts_with("/initfs/") {
-                        log("[init]     module path ");
-                        log(&str_def.binary);
-                        log("\n");
-                        let mod_h = match unsafe {
-                            strat9_syscall::syscall2(
-                                number::SYS_MODULE_LOAD,
-                                str_def.binary.as_ptr() as usize,
-                                str_def.binary.len(),
-                            )
-                        } {
-                            Ok(h) => h,
-                            Err(_) => {
-                                log("[init] module_load failed for ");
-                                log(&str_def.binary);
-                                log("\n");
-                                continue;
-                            }
-                        };
-                        if let Err(e) = call::silo_attach_module(silo_handle, mod_h) {
-                            log("[init] silo_attach_module failed: ");
-                            log(e.name());
-                            log("\n");
-                            continue;
-                        }
-                        match call::silo_start_named(silo_handle, &str_def.name) {
-                            Err(e) => {
-                                log("[init] silo_start failed: ");
-                                log(e.name());
-                                log("\n");
-                            }
-                            Ok(pid) => {
-                                register_supervised(&str_def.name, pid as u64);
-                                if str_def.stype == "wasm-runtime" {
-                                    runtime_targets
-                                        .push((str_def.name.clone(), str_def.target.clone()));
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    if let Ok(data) = read_file(&str_def.binary) {
-                        if data.len() >= 4 {
-                            log("[init]     module magic ");
-                            log_u32(data[0] as u32);
-                            log_u32(data[1] as u32);
-                            log_u32(data[2] as u32);
-                            log_u32(data[3] as u32);
-                            log(" size=");
-                            log_u32(data.len() as u32);
-                            log("\n");
-                        } else {
-                            log("[init]     module too small size=");
-                            log_u32(data.len() as u32);
-                            log("\n");
-                        }
-                        let mod_h = match unsafe {
-                            strat9_syscall::syscall2(
-                                number::SYS_MODULE_LOAD,
-                                data.as_ptr() as usize,
-                                data.len(),
-                            )
-                        } {
-                            Ok(h) => h,
-                            Err(_) => {
-                                log("[init] module_load failed for ");
-                                log(&str_def.binary);
-                                log("\n");
-                                continue;
-                            }
-                        };
-                        if let Err(e) = call::silo_attach_module(silo_handle, mod_h) {
-                            log("[init] silo_attach_module failed: ");
-                            log(e.name());
-                            log("\n");
-                            continue;
-                        }
-                        match call::silo_start_named(silo_handle, &str_def.name) {
-                            Err(e) => {
-                                log("[init] silo_start failed: ");
-                                log(e.name());
-                                log("\n");
-                            }
-                            Ok(pid) => {
-                                register_supervised(&str_def.name, pid as u64);
-                                if str_def.stype == "wasm-runtime" {
-                                    runtime_targets
-                                        .push((str_def.name.clone(), str_def.target.clone()));
-                                }
-                            }
-                        }
-                    } else {
-                        log("[init] failed to read binary ");
-                        log(&str_def.binary);
-                        log("\n");
-                    }
-                }
-                "wasm-app" => {
-                    log("[init]   -> Wasm-App: ");
-                    log(&str_def.name);
-                    log("\n");
-                    let mut target_label = String::new();
-                    if !str_def.target.is_empty() {
-                        let mut found = false;
-                        for (runtime_name, runtime_label) in runtime_targets.iter() {
-                            if runtime_name == &str_def.target {
-                                target_label = runtime_label.clone();
-                                found = true;
-                                break;
-                            }
-                        }
-                        if !found {
-                            target_label = str_def.target.clone();
-                        }
-                    }
-                    if target_label.is_empty() {
-                        target_label = String::from("default");
-                    }
-
-                    let service_path = alloc::format!("/srv/strate-wasm/{}", target_label);
-                    match run_wasm_app(&service_path, &str_def.binary) {
-                        Ok(()) => {
-                            log("[init]     wasm app started: ");
-                            log(&str_def.binary);
-                            log("\n");
-                        }
-                        Err(code) => {
-                            log("[init]     wasm app failed: status=0x");
-                            log_u32(code);
-                            log(" (service=");
-                            log(&service_path);
-                            log(", path=");
-                            log(&str_def.binary);
-                            log(")\n");
-                        }
-                    }
-                }
-                _ => {}
-            }
+    // Apply declared grants before any strate is attached or started. With the
+    // kernel's deny-by-default-when-declared rule, a silo whose grants failed to
+    // apply must not run: it would silently run unrestricted.
+    if let Err(e) = apply_grants(silo_handle, &s_def.grants) {
+        log("[init] silo_grant failed: ");
+        log(&s_def.name);
+        log(" ");
+        log(e);
+        log("\n");
+        if let Err(e) = call::silo_destroy(silo_handle) {
+            log("[init] silo_destroy failed: ");
+            log(e.name());
+            log(", stopping it instead\n");
+            let _ = call::silo_stop(silo_handle);
         }
+        let _ = call::handle_close(silo_handle);
+        return None;
     }
-}
 
-// Keep the fallback identical to the configuration shipped in the UEFI image.
-const DEFAULT_SILO_TOML: &str = include_str!("../../../assets/boot/silo.toml");
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StrateHealth {
-    Ready,
-    Failed,
-}
-
-struct SupervisedChild {
-    name: [u8; 32],
-    name_len: u8,
-    pid: u64,
-    health: StrateHealth,
-    restart_count: u16,
-}
-
-impl SupervisedChild {
-    fn from_name(name: &str, pid: u64) -> Self {
-        let mut buf = [0u8; 32];
-        let n = core::cmp::min(name.len(), 32);
-        buf[..n].copy_from_slice(&name.as_bytes()[..n]);
-        Self {
-            name: buf,
-            name_len: n as u8,
-            pid,
-            health: StrateHealth::Ready,
-            restart_count: 0,
+    if let Some(ref lbl) = s_def.label {
+        if let Err(e) = call::silo_rename(silo_handle, lbl.as_ptr() as usize, lbl.len()) {
+            log("[init] silo_rename failed: ");
+            log(e.name());
+            log("\n");
         }
     }
 
-    fn name_str(&self) -> &str {
-        unsafe { core::str::from_utf8_unchecked(&self.name[..self.name_len as usize]) }
+    let active_strates = start_strates(silo_handle, &s_def, supervised);
+
+    // A silo whose strates all failed must not stay open: a task-less
+    // `Ready` silo (and the module it still references) would be kept for
+    // the rest of the boot. Destroy it, then release our handle.
+    if active_strates == 0 {
+        log("[init] No active strate in silo ");
+        log(&s_def.name);
+        log(", destroying it\n");
+        if let Err(e) = call::silo_destroy(silo_handle) {
+            log("[init] silo_destroy failed: ");
+            log(e.name());
+            log(", stopping it instead\n");
+            let _ = call::silo_stop(silo_handle);
+        }
+        let _ = call::handle_close(silo_handle);
+        return None;
     }
+
+    runtimes.push(SiloRuntime {
+        name: s_def.name.clone(),
+        sid: s_def.sid,
+        handle: silo_handle,
+        desired: s_def,
+    });
+    Some(silo_handle)
 }
 
-static mut SUPERVISED: [Option<SupervisedChild>; 16] = [
-    None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-];
-static mut SUPERVISED_COUNT: usize = 0;
-const SUPERVISED_CAPACITY: usize = 16;
+/// Reconfigures an existing (stopped) silo in place and restarts its strates.
+///
+/// `s_def` must carry the live SID (the reload path forces it). Config and the
+/// grant set are replaced on the same handle; no silo is created or destroyed.
+/// Returns the number of strates that became active.
+pub(crate) fn reconfigure_silo(
+    handle: usize,
+    s_def: &PlannedSilo,
+    supervised: &mut Vec<supervisor::SupervisedChild>,
+) -> Result<u32, &'static str> {
+    let config = build_silo_config(s_def);
+    call::silo_config(handle, (&config as *const SiloConfig) as usize).map_err(|e| e.name())?;
+    call::silo_grant_reset(handle).map_err(|e| e.name())?;
+    apply_grants(handle, &s_def.grants)?;
 
-fn register_supervised(name: &str, pid: u64) {
-    unsafe {
-        if SUPERVISED_COUNT < SUPERVISED_CAPACITY {
-            let sup = &mut *core::ptr::addr_of_mut!(SUPERVISED);
-            sup[SUPERVISED_COUNT] = Some(SupervisedChild::from_name(name, pid));
-            SUPERVISED_COUNT += 1;
-        } else {
-            log("[init] WARN: SUPERVISED_CAPACITY exhausted, strate '");
-            log(name);
-            log("' pid=");
-            #[allow(unused_unsafe)]
-            log_u32(pid as u32);
-            log(" not supervised\n");
+    if let Some(ref lbl) = s_def.label {
+        if let Err(e) = call::silo_rename(handle, lbl.as_ptr() as usize, lbl.len()) {
+            log("[init] silo_rename failed: ");
+            log(e.name());
+            log("\n");
         }
     }
-}
 
-fn supervisor_loop() -> ! {
-    log("[init] Supervisor: entering watch loop\n");
-    loop {
-        let mut wstatus: i32 = 0;
-        // Optimal blocking waitpid (0 instead of WNOHANG) : blocks without CPU-spinning or sched_yield.
-        match call::waitpid(-1, Some(&mut wstatus), 0) {
-            Ok(pid) if pid > 0 => {
-                let status = wstatus;
-                let mut found = false;
-                unsafe {
-                    let base =
-                        core::ptr::addr_of_mut!(SUPERVISED).cast::<Option<SupervisedChild>>();
-                    let count = SUPERVISED_COUNT;
-                    for idx in 0..count {
-                        let slot = base.add(idx);
-                        if let Some(child) = (*slot).as_mut() {
-                            if child.pid == pid as u64 {
-                                child.health = StrateHealth::Failed;
-                                found = true;
-                                log("[init] Supervisor: strate '");
-                                log(child.name_str());
-                                log("' exited (status=");
-                                log_u32(status as u32);
-                                log(", restarts=");
-                                log_u32(child.restart_count as u32);
-                                log(")\n");
-                                break;
-                            }
-                        }
-                    }
-                }
-                if !found {
-                    log("[init] Supervisor: unknown child pid=");
-                    log_u32(pid as u32);
-                    log(" exited status=");
-                    log_u32(status as u32);
-                    log("\n");
-                }
-            }
-            _ => {
-                // If waitpid fails or is interrupted, yield briefly to avoid hard lockups but sleep is the default.
-                let _ = call::sched_yield();
-            }
-        }
-    }
+    Ok(start_strates(handle, s_def, supervised))
 }
 
 #[unsafe(no_mangle)]
@@ -910,15 +696,38 @@ fn supervisor_loop() -> ! {
 pub unsafe extern "C" fn _start() -> ! {
     log("[init] Strat9 hierarchical boot starting\n");
     log("[init] Stage: load primary silos\n");
-    let mut silos = load_primary_silos();
+    let (mut silos, mut diagnostics, mut policy) = load_primary_silos();
+    log("[init] Stage: apply init.target\n");
+    apply_init_target(&mut policy);
+    log("[init] Stage: apply kernel cmdline\n");
+    apply_kernel_cmdline(&mut policy);
     log("[init] Stage: merge wasm overlay\n");
-    merge_wasm_test_overlay(&mut silos);
+    diagnostics.extend(merge_wasm_test_overlay(&mut silos));
     log("[init] Stage: ensure required silos\n");
-    let silos = ensure_required_silos(silos);
+    let plan = build_plan_with_policy(silos, diagnostics, policy);
+    for diagnostic in &plan.diagnostics {
+        log_diagnostic(diagnostic);
+    }
+    for silo in &plan.silos {
+        if !silo.grants.is_empty() {
+            log("[init] GRANTS: ");
+            log(&silo.name);
+            log(" declares ");
+            log_u32(silo.grants.len() as u32);
+            log(" grant(s)\n");
+        }
+    }
     log("[init] Stage: boot silos\n");
-    boot_silos(silos);
+    let mut supervised = Vec::with_capacity(supervisor::CAPACITY);
+    // The plan is already in dependency order: the supervisor reuses it to stop
+    // children in reverse order on shutdown.
+    let plan_order: Vec<alloc::string::String> =
+        plan.silos.iter().map(|s| s.name.clone()).collect();
+    let mut runtimes = Vec::new();
+    boot_silos(plan, &mut supervised, &mut runtimes);
     log("[init] Boot complete.\n");
-    supervisor_loop();
+    let control_port = control::init_port();
+    supervisor::run(supervised, control_port, plan_order, runtimes);
 }
 
 #[panic_handler]

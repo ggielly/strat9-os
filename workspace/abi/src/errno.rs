@@ -1,3 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2023-26 Guillaume Gielly
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! Strat9 OS error codes (errno values).
 //!
 //! ABI convention: syscalls return `usize` in RAX.
@@ -48,6 +63,9 @@ pub const EACCES: usize = 13;
 /// Bad address (invalid pointer in syscall argument).
 pub const EFAULT: usize = 14;
 
+/// Device or resource busy (e.g. `/dev/input` already has an exclusive reader).
+pub const EBUSY: usize = 16;
+
 /// File exists (O_CREAT | O_EXCL on existing file).
 pub const EEXIST: usize = 17;
 
@@ -84,6 +102,11 @@ pub const ENOTEMPTY: usize = 39;
 /// Too many levels of symbolic links (symlink loop detected).
 pub const ELOOP: usize = 40;
 
+/// Message too long (IPC v2: receive buffers too small; required sizes are
+/// written back). Matches Linux x86_64 `EMSGSIZE == 90`, like `ENOTSUP`.
+/// See `docs-site/src/ipc-abi-v2.md` §13.1.
+pub const EMSGSIZE: usize = 90;
+
 /// Not supported (operation not supported by this filesystem/device).
 ///
 /// Aligned with Linux x86_64 where `ENOTSUP == EOPNOTSUPP == 95`, so that
@@ -102,6 +125,11 @@ pub const ENOBUFS: usize = 105;
 
 /// Connection timed out (network or device timeout).
 pub const ETIMEDOUT: usize = 110;
+
+/// Operation canceled (async operation cancelled by `SYS_ASYNC_CANCEL`).
+///
+/// Matches Linux x86_64 `ECANCELED == 125`.
+pub const ECANCELED: usize = 125;
 
 /// Connection refused (no listener on target port).
 pub const ECONNREFUSED: usize = 111;

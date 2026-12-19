@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 use alloc::{string::String, vec::Vec};
 use strat9_syscall::{
     call,
@@ -32,6 +54,7 @@ pub fn open_listener(port: u16) -> usize {
 }
 
 /// Writes all.
+#[allow(dead_code)] // Retained low-level I/O helper.
 pub fn write_all(fd: usize, data: &[u8]) -> bool {
     let mut off = 0usize;
     while off < data.len() {
@@ -49,6 +72,7 @@ pub fn write_all(fd: usize, data: &[u8]) -> bool {
 }
 
 /// Reads file buf.
+#[allow(dead_code)] // Retained bounded file-reading helper.
 pub fn read_file_buf(path: &str, buf: &mut [u8]) -> usize {
     let fd = match call::openat(0, path, flag::OpenFlags::RDONLY.bits() as usize, 0) {
         Ok(fd) => fd as usize,

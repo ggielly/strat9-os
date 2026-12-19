@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 // USB UHCI (Universal Host Controller Interface) Driver
 // Reference: UHCI spec (USB 1.1)
 //
@@ -10,7 +32,7 @@
 #![allow(dead_code)]
 
 use crate::{
-    arch::x86_64::io::{inw, outw},
+    arch::x86_64::io::inw,
     hardware::pci_client::{self as pci, Bar, ProbeCriteria},
     memory::{allocate_zeroed_frame, phys_to_virt},
     x86_crate_shim::instructions::port::Port,
@@ -271,12 +293,12 @@ impl UhciController {
     /// completion, then restores the original entry.
     unsafe fn ctrl_transfer(
         &self,
-        port: usize,
+        _port: usize,
         setup_data: &[u8; 8],
         data_buf: Option<&mut [u8]>,
         data_len: usize,
         device_addr: u8,
-        max_packet: u32,
+        _max_packet: u32,
         low_speed: bool,
     ) -> Result<usize, &'static str> {
         // Allocate QH
@@ -456,7 +478,7 @@ impl UhciController {
                 continue;
             }
 
-            let low_speed = unsafe { self.is_low_speed(port) };
+            let low_speed = self.is_low_speed(port);
             let max_packet: u32 = if low_speed { 8 } else { 64 };
             log::info!(
                 "[UHCI] Port {} low_speed={} max_pkt={}",
@@ -530,6 +552,7 @@ impl UhciController {
                 self.ctrl_transfer(port, &set_config, None, 0, addr, max_pkt0 as u32, low_speed)
             };
 
+            // EHCI/UHCI have no bulk endpoint plumbing yet: HID only.
             crate::hardware::usb::hid::enumerate_device(port, addr as u8, &dev_desc);
 
             usb_address += 1;

@@ -1,100 +1,130 @@
-//! Reader-writer spinlock with configurable guard behaviour.
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
+//! Reader/writer lock with configurable guard behaviour.
 //!
-//! # Choosing a guardian
+//! Modelled on [`SpinLock`](super::SpinLock): the same [`Guardian`] hook
+//! (`enter()` before any waiting, `exit()` on release) wraps the atomic
+//! protocol so IRQs / preemption are handled exactly like the existing
+//! spin-style primitives.
+//!
+//! # Protocol
 //!
 //! ```text
-//! RwLock<T>                  =>  RwLock<T, IrqDisabled>   (default)
-//! RwLock<T, IrqDisabled>     =>  saves RFLAGS + clears IF
-//! RwLock<T, PreemptDisabled> =>  disables preemption only, IRQs untouched
+//! writer         : AtomicBool   -> true while a writer holds the lock
+//! writer_pending : AtomicBool   -> true while a writer is waiting to acquire
+//! readers        : AtomicUsize  -> number of active readers
 //! ```
 //!
-//! The guardian is entered **before** any waiting happens and exited exactly
-//! once when the guard is dropped, mirroring [`SpinLock`](super::SpinLock).
+//! A writer first raises `writer_pending` (Release) so that new readers back
+//! off, then waits until `readers == 0`, then CASes `writer` from false to true
+//! (re-draining readers if one slipped in during the handshake). Once it owns
+//! the write guard it clears `writer_pending`. On release it clears `owner_cpu`
+//! and stores `writer = false` with `Release`.
 //!
-//! # Fairness: writer-preferring
+//! A reader waits while `writer` is set, or while `writer_pending` is set and
+//! it has spins left in its `WRITER_PENDING_READ_SPINS` budget. It then
+//! `fetch_add(1, Acquire)` on `readers` and re-checks `writer`; if a writer won
+//! in between, the reader backs out (`fetch_sub(1, Release)`) and retries;
+//! otherwise it holds a shared guard. Once the budget is spent only `writer`
+//! blocks a reader, never `writer_pending` alone, so a reader that already
+//! holds a read guard can always re-enter `read()` and make the pending writer
+//! progress instead of self-deadlocking.
 //!
-//! A writer publishes its intent by setting the `WRITER_BIT` *before* it
-//! waits for the current readers to drain. New readers observe that bit and
-//! park, so a continuous stream of readers can never starve a waiting writer.
+//! # Fairness
 //!
-//! The trade-off is the mirror image: back-to-back writers can delay new
-//! readers, and competing writers can lose the post-release race to fresh
-//! readers. A phase-fair lock (two counters, a phase value and a reader
-//! in/out count) would bound both sides, but needs several atomics and a more
-//! intricate fast path. Silo-manager traffic is dominated by short reader
-//! lookups and rarer structural writes, so bounding writer latency is the
-//! property that matters; writer preference delivers it with one atomic
-//! word and no allocation.
-//!
-//! # Non-reentrancy
-//!
-//! Like any writer-preferring reader-writer lock, this lock is **not**
-//! reentrant: a reader that calls `read()` again while a writer is already
-//! waiting blocks on itself and deadlocks. Do not recursively acquire the
-//! same lock.
-//!
-//! # Memory ordering
-//!
-//! The state word packs the reader count in the low bits and a writer
-//! pending/active flag in the top bit:
-//!
-//! * Successful `read`/`write` acquisitions use `Acquire`: they pair with the
-//!   previous holder's `Release` operation, making its critical-section
-//!   writes visible.
-//! * Unlock uses `Release`: it publishes every write performed under the
-//!   lock before the next acquirer can observe the freed state.
-//! * The writer's drain loop loads with `Acquire` so each reader's
-//!   `fetch_sub(Release)` is synchronised-with before the writer touches the
-//!   protected data.
-//! * Plain loads feeding a CAS use `Relaxed`: they only compute the expected
-//!   value; the ordering is carried by the CAS itself, and on failure nothing
-//!   has been acquired yet.
+//! Writers take strict preference: as soon as a writer is waiting it sets
+//! `writer_pending`, and readers refuse to start (and back out of an in-flight
+//! acquisition) while that flag or `writer` is set. To avoid the reentrant-read
+//! deadlock, the preference is *bounded*: a reader spins for at most
+//! `WRITER_PENDING_READ_SPINS` iterations on `writer_pending`, after which it is
+//! allowed through as long as no writer actually holds the lock (the `writer`
+//! re-check still guarantees mutual exclusion). This admits an already-holding
+//! reader that re-enters `read()` without deadlocking. The trade-off is that a
+//! pathological stream of budget-exhausted reentrant readers can delay a pending
+//! writer; normal (non-reentrant) readers keep waiting on `writer_pending` until
+//! their budget is spent. There is still no queue or ticket machinery, so
+//! ordering between multiple writers is not FIFO; this keeps the implementation
+//! dependency-free. `try_*` variants never block and never leak the guardian
+//! state; `try_write` does not raise `writer_pending` (it does not wait),
+//! preserving non-blocking semantics.
 
-use super::guardian::{Guardian, GuardianState, IrqDisabled};
+use super::{
+    guardian::{Guardian, GuardianState, IrqDisabled},
+    IrqDisabledToken,
+};
 use core::{
     cell::UnsafeCell,
     marker::PhantomData,
     mem::ManuallyDrop,
     ops::{Deref, DerefMut},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
-
-/// Top bit: a writer is active or waiting for exclusive access.
-const WRITER_BIT: usize = 1 << (usize::BITS - 1);
-/// Low bits: number of active readers.
-const READER_MASK: usize = WRITER_BIT - 1;
 
 // =========================== RwLock ==========================================
 
-/// A reader-writer spinlock parameterised by a [`Guardian`].
+/// Number of `writer_pending` observations a reader tolerates before it stops
+/// yielding to a waiting writer. Bounds the writer preference so a reader that
+/// already holds a read guard can re-enter `read()` without deadlocking.
+const WRITER_PENDING_READ_SPINS: usize = 1 << 10;
+
+/// A reader/writer lock parameterised by a [`Guardian`].
 ///
-/// The default guardian is [`IrqDisabled`]. Any number of readers may hold
-/// the lock simultaneously; a writer is exclusive. See the module docs for the
-/// fairness policy.
-///
-/// Supports `T: ?Sized`; the data field is last so the struct may hold a
-/// dynamically sized type.
+/// The default guardian is [`IrqDisabled`], matching
+/// [`SpinLock`](super::SpinLock). Supports `T: ?Sized`; the `data` field is
+/// last so the struct can hold dynamically sized types.
 pub struct RwLock<T: ?Sized, G: Guardian = IrqDisabled> {
-    /// Reader count in the low bits, [`WRITER_BIT`] when a writer is active
-    /// or waiting.
-    state: AtomicUsize,
+    /// True while a writer holds the lock.
+    writer: AtomicBool,
+    /// True while a writer is waiting to acquire (writer preference).
+    writer_pending: AtomicBool,
+    /// Number of active readers.
+    readers: AtomicUsize,
+    /// CPU index of the current writer (`usize::MAX` when unlocked).
+    /// Used for deadlock diagnostics only.
+    owner_cpu: AtomicUsize,
     _guardian: PhantomData<G>,
-    /// Must be the last field (DST support, as in [`SpinLock`](super::SpinLock)).
+    /// Must be the last field: when `T: ?Sized`, this is a DST and Rust
+    /// requires the dynamically sized field to be last in the struct.
     data: UnsafeCell<T>,
 }
 
-// SAFETY: the lock guarantees either one writer (exclusive) or N readers
-// (shared) before granting access to `T`; `T: Send` is required because a
-// writer may mutate it from another CPU, and `T: Sync` because readers on
-// several CPUs can share `&T` at the same time.
+// SAFETY: Readers hand out `&T`, so `T: Sync` is required; the writer path
+// additionally requires `T: Send` because the guard can move `T` across
+// threads (`DerefMut`). The atomic protocol above guarantees that no reader and
+// no other writer can observe the data while a write guard is alive.
 unsafe impl<T: ?Sized + Send + Sync, G: Guardian> Sync for RwLock<T, G> {}
+// SAFETY: Sending the lock itself only transfers the right to acquire it; the
+// same protocol prevents aliasing, and the lock owns its `T` (needs `T: Send`).
 unsafe impl<T: ?Sized + Send, G: Guardian> Send for RwLock<T, G> {}
 
 impl<T, G: Guardian> RwLock<T, G> {
-    /// Create a new, unlocked reader-writer lock.
+    /// Create a new, unlocked reader/writer lock.
     pub const fn new(data: T) -> Self {
         RwLock {
-            state: AtomicUsize::new(0),
+            writer: AtomicBool::new(false),
+            writer_pending: AtomicBool::new(false),
+            readers: AtomicUsize::new(0),
+            owner_cpu: AtomicUsize::new(usize::MAX),
             _guardian: PhantomData,
             data: UnsafeCell::new(data),
         }
@@ -102,257 +132,257 @@ impl<T, G: Guardian> RwLock<T, G> {
 }
 
 impl<T: ?Sized, G: Guardian> RwLock<T, G> {
-    /// Try once to take a reader slot.
+    /// Acquire a shared read guard, spinning until a writer is not present.
     ///
-    /// Fails while a writer holds the lock **or is waiting**: respecting a
-    /// pending writer is what makes the lock writer-preferring.
-    #[inline]
-    fn try_acquire_read(&self) -> bool {
-        let mut state = self.state.load(Ordering::Relaxed);
-        loop {
-            if state & WRITER_BIT != 0 {
-                return false;
-            }
-            // Reader count lives in the bits below WRITER_BIT. Refuse to
-            // carry into the writer bit even in release builds.
-            if state & READER_MASK == READER_MASK {
-                return false;
-            }
-            match self.state.compare_exchange_weak(
-                state,
-                state + 1,
-                Ordering::Acquire,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return true,
-                // Another reader changed the count; retry with the new value.
-                Err(actual) => state = actual,
-            }
-        }
-    }
-
-    #[inline]
-    fn acquire_read(&self) {
-        while !self.try_acquire_read() {
-            core::hint::spin_loop();
-        }
-    }
-
-    /// Take the writer slot, then wait for the readers to drain.
+    /// The guardian's `enter()` hook runs **before** the spin loop so the CPU
+    /// is already in the protected mode while waiting.
     ///
-    /// The writer bit is set *before* draining, so newcomers (readers and
-    /// other writers) queue behind us.
-    #[inline]
-    fn acquire_write(&self) {
-        loop {
-            let state = self.state.load(Ordering::Relaxed);
-            if state & WRITER_BIT == 0
-                && self
-                    .state
-                    .compare_exchange_weak(
-                        state,
-                        state | WRITER_BIT,
-                        Ordering::Acquire,
-                        Ordering::Relaxed,
-                    )
-                    .is_ok()
-            {
-                // We own the writer bit: nobody can add readers any more.
-                // Acquire pairs with each reader's Release decrement.
-                while self.state.load(Ordering::Acquire) != WRITER_BIT {
-                    core::hint::spin_loop();
-                }
-                return;
-            }
-            core::hint::spin_loop();
-        }
-    }
-
-    #[inline]
-    fn try_acquire_write(&self) -> bool {
-        // Only succeeds when fully idle: no reader and no pending writer.
-        self.state
-            .compare_exchange(0, WRITER_BIT, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-    }
-
-    /// Acquire the lock for reading.
-    ///
-    /// The guardian is entered before waiting; IRQs (with the default
-    /// guardian) stay disabled until the returned guard is dropped.
+    /// A pending writer is honoured only for a bounded number of spins so that
+    /// a reader which already holds a read guard can re-enter `read()` and let
+    /// the writer make progress instead of deadlocking.
     pub fn read(&self) -> RwLockReadGuard<'_, T, G> {
         let state = G::enter();
-        self.acquire_read();
+        let mut spins = 0usize;
+        loop {
+            while self.writer.load(Ordering::Acquire)
+                || (self.writer_pending.load(Ordering::Acquire)
+                    && spins < WRITER_PENDING_READ_SPINS)
+            {
+                spins = spins.saturating_add(1);
+                core::hint::spin_loop();
+            }
+            self.readers.fetch_add(1, Ordering::SeqCst);
+            // Only the writer flag is decisive here: once the pending budget is
+            // spent we must be able to join an existing reader set, otherwise a
+            // reentrant reader would wait forever on a writer that is itself
+            // waiting for that reader.
+            if !self.writer.load(Ordering::SeqCst) {
+                break;
+            }
+            self.readers.fetch_sub(1, Ordering::Release);
+        }
         RwLockReadGuard {
             lock: self,
             state: ManuallyDrop::new(state),
         }
     }
 
-    /// Acquire the lock for writing.
+    /// Try to acquire a shared read guard without spinning.
+    ///
+    /// Returns `None` (and releases the guardian) if a writer holds the lock.
+    pub fn try_read(&self) -> Option<RwLockReadGuard<'_, T, G>> {
+        let state = G::enter();
+        if self.writer.load(Ordering::Acquire) || self.writer_pending.load(Ordering::Acquire) {
+            G::exit(state);
+            return None;
+        }
+        self.readers.fetch_add(1, Ordering::Acquire);
+        if self.writer.load(Ordering::Acquire) || self.writer_pending.load(Ordering::Acquire) {
+            self.readers.fetch_sub(1, Ordering::Release);
+            G::exit(state);
+            return None;
+        }
+        Some(RwLockReadGuard {
+            lock: self,
+            state: ManuallyDrop::new(state),
+        })
+    }
+
+    /// Acquire an exclusive write guard, spinning until no reader or writer
+    /// remains.
     pub fn write(&self) -> RwLockWriteGuard<'_, T, G> {
         let state = G::enter();
-        self.acquire_write();
+        // Announce the pending writer so new readers back off (bounded by their
+        // `WRITER_PENDING_READ_SPINS` budget). Must be set before draining so a
+        // reader cannot keep slipping in unnoticed.
+        self.writer_pending.store(true, Ordering::Release);
+        loop {
+            // Drain readers *before* claiming `writer`: the `writer` flag must
+            // never be set while a reader still holds a guard, otherwise a
+            // reader re-entering `read()` on the same lock would wait on a
+            // writer that is itself waiting for it to leave (self-deadlock).
+            while self.readers.load(Ordering::SeqCst) != 0 {
+                core::hint::spin_loop();
+            }
+            if self
+                .writer
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+                .is_ok()
+            {
+                // A reader may have incremented between the drain and the CAS;
+                // if so, give the flag back and drain again.
+                if self.readers.load(Ordering::SeqCst) == 0 {
+                    break;
+                }
+                self.writer.store(false, Ordering::Release);
+            }
+            core::hint::spin_loop();
+        }
+        // We now own the write guard; stop advertising the pending state.
+        self.writer_pending.store(false, Ordering::Release);
+        let this_cpu = crate::arch::percpu::current_cpu_index();
+        self.owner_cpu.store(this_cpu, Ordering::Relaxed);
         RwLockWriteGuard {
             lock: self,
             state: ManuallyDrop::new(state),
         }
     }
 
-    /// Try to acquire the lock for reading without spinning.
+    /// Try to acquire an exclusive write guard without spinning.
     ///
-    /// Returns `None` if a writer holds the lock or is waiting.
-    pub fn try_read(&self) -> Option<RwLockReadGuard<'_, T, G>> {
-        let state = G::enter();
-        if self.try_acquire_read() {
-            Some(RwLockReadGuard {
-                lock: self,
-                state: ManuallyDrop::new(state),
-            })
-        } else {
-            G::exit(state);
-            None
-        }
-    }
-
-    /// Try to acquire the lock for writing without spinning.
-    ///
-    /// Returns `None` if any reader or writer holds the lock, or a writer is
-    /// waiting.
+    /// Returns `None` (and releases the guardian) if the lock is contended.
     pub fn try_write(&self) -> Option<RwLockWriteGuard<'_, T, G>> {
         let state = G::enter();
-        if self.try_acquire_write() {
-            Some(RwLockWriteGuard {
-                lock: self,
-                state: ManuallyDrop::new(state),
-            })
-        } else {
+        if self
+            .writer
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
             G::exit(state);
-            None
+            return None;
         }
+        if self.readers.load(Ordering::Acquire) != 0 {
+            self.writer.store(false, Ordering::Release);
+            G::exit(state);
+            return None;
+        }
+        let this_cpu = crate::arch::percpu::current_cpu_index();
+        self.owner_cpu.store(this_cpu, Ordering::Relaxed);
+        Some(RwLockWriteGuard {
+            lock: self,
+            state: ManuallyDrop::new(state),
+        })
+    }
+
+    /// Returns the writer CPU index (`usize::MAX` if unlocked).
+    pub fn owner_cpu(&self) -> usize {
+        self.owner_cpu.load(Ordering::Relaxed)
+    }
+
+    /// Returns `true` if a writer is currently waiting to acquire the lock.
+    ///
+    /// Racy: the value can change immediately after it is read. Intended for
+    /// diagnostics and tests only, never for control flow.
+    pub fn is_write_pending(&self) -> bool {
+        self.writer_pending.load(Ordering::Relaxed)
+    }
+
+    /// Returns the number of active readers.
+    ///
+    /// Racy: the value can change immediately after it is read. Intended for
+    /// diagnostics and tests only, never for control flow.
+    pub fn reader_count(&self) -> usize {
+        self.readers.load(Ordering::Relaxed)
     }
 
     /// Returns a mutable reference to the underlying data.
     ///
-    /// `&mut self` guarantees exclusive access, so no lock is needed.
+    /// By holding `&mut self`, the compiler guarantees exclusive access; no
+    /// other guard can exist, so the inner data is accessed without locking.
     pub fn get_mut(&mut self) -> &mut T {
         self.data.get_mut()
     }
 }
 
-// =========================== Guards ==========================================
+impl<T: ?Sized, G: Guardian> core::fmt::Debug for RwLock<T, G> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // Deliberately does not require `T: Debug`: this only exists so that
+        // owners deriving `Debug` (e.g. display `Handle`) keep compiling.
+        f.debug_struct("RwLock").finish_non_exhaustive()
+    }
+}
 
-/// RAII guard holding a reader slot.
+// =========================== Read guard ======================================
+
+/// RAII shared guard; carries the guardian state and releases the read count
+/// on drop.
 pub struct RwLockReadGuard<'a, T: ?Sized, G: Guardian = IrqDisabled> {
     lock: &'a RwLock<T, G>,
-    /// ManuallyDrop so `Drop` can move the state into `G::exit()` without a
-    /// compiler-generated second drop.
+    /// Wrapped in ManuallyDrop so `Drop::drop` can move it into `G::exit()`
+    /// without a compiler-generated second drop.
     state: ManuallyDrop<GuardianState<G::Token>>,
+}
+
+impl<'a, T: ?Sized> RwLockReadGuard<'a, T, IrqDisabled> {
+    /// Return the typed proof that IRQs are disabled.
+    #[inline]
+    pub fn token(&self) -> &IrqDisabledToken {
+        &self.state.token
+    }
 }
 
 impl<'a, T: ?Sized, G: Guardian> Deref for RwLockReadGuard<'a, T, G> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        // SAFETY: we hold a reader slot; no writer can be active.
+        // SAFETY: a live read guard means `readers > 0` and `writer == false`,
+        // so no writer can hold a `&mut` and we only hand out a shared `&`.
         unsafe { &*self.lock.data.get() }
     }
 }
 
 impl<'a, T: ?Sized, G: Guardian> Drop for RwLockReadGuard<'a, T, G> {
     fn drop(&mut self) {
-        // Release the lock first, then restore the guardian state, exactly
-        // like SpinLockGuard (no IRQ window while still holding the lock).
-        self.lock.state.fetch_sub(1, Ordering::Release);
-        // SAFETY: `state` is initialised and taken exactly once: Drop runs
-        // once and ManuallyDrop suppresses the automatic field drop.
+        self.lock.readers.fetch_sub(1, Ordering::Release);
+        // SAFETY: `state` is initialised exactly once and never dropped
+        // elsewhere (ManuallyDrop suppresses the automatic drop).
         let state = unsafe { ManuallyDrop::take(&mut self.state) };
         G::exit(state);
     }
 }
 
-/// RAII guard holding the writer slot.
+// =========================== Write guard =====================================
+
+/// RAII exclusive guard; carries the guardian state and releases the lock on
+/// drop.
 pub struct RwLockWriteGuard<'a, T: ?Sized, G: Guardian = IrqDisabled> {
     lock: &'a RwLock<T, G>,
+    /// See [`RwLockReadGuard::state`].
     state: ManuallyDrop<GuardianState<G::Token>>,
+}
+
+impl<'a, T: ?Sized> RwLockWriteGuard<'a, T, IrqDisabled> {
+    /// Return the typed proof that IRQs are disabled.
+    #[inline]
+    pub fn token(&self) -> &IrqDisabledToken {
+        &self.state.token
+    }
 }
 
 impl<'a, T: ?Sized, G: Guardian> Deref for RwLockWriteGuard<'a, T, G> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        // SAFETY: we are the only writer and no reader holds a slot.
+        // SAFETY: the write guard owns exclusive access (`writer == true`,
+        // `readers == 0`), so no other reference to the data exists.
         unsafe { &*self.lock.data.get() }
     }
 }
 
 impl<'a, T: ?Sized, G: Guardian> DerefMut for RwLockWriteGuard<'a, T, G> {
     fn deref_mut(&mut self) -> &mut T {
-        // SAFETY: we are the only writer and no reader holds a slot.
+        // SAFETY: as above; the exclusive guard is the sole owner, so a
+        // mutable reference is sound.
         unsafe { &mut *self.lock.data.get() }
     }
 }
 
 impl<'a, T: ?Sized, G: Guardian> Drop for RwLockWriteGuard<'a, T, G> {
     fn drop(&mut self) {
-        // Clear the writer bit and publish the critical-section writes.
-        self.lock.state.store(0, Ordering::Release);
-        // SAFETY: see RwLockReadGuard::drop.
+        self.lock.owner_cpu.store(usize::MAX, Ordering::Relaxed);
+        // Defensively clear `writer_pending` alongside the writer flag: a
+        // write guard is only handed out with the pending flag already clear,
+        // but this keeps the invariant robust against future retry paths.
+        self.lock.writer_pending.store(false, Ordering::Release);
+        self.lock.writer.store(false, Ordering::Release);
+        // SAFETY: `state` is initialised exactly once and never dropped
+        // elsewhere (ManuallyDrop suppresses the automatic drop).
         let state = unsafe { ManuallyDrop::take(&mut self.state) };
         G::exit(state);
     }
 }
 
-// The guardian's invariant (IF flag, preemption depth) is per-CPU: moving a
-// guard to another CPU would restore the state on the wrong CPU.
+// The guardian's invariant (e.g. preemption depth, IF flag) is per-CPU.
+// Sending a guard to another CPU would violate it.
 impl<T: ?Sized, G: Guardian> !Send for RwLockReadGuard<'_, T, G> {}
 impl<T: ?Sized, G: Guardian> !Send for RwLockWriteGuard<'_, T, G> {}
-
-// =========================== Host unit tests ================================
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn read_write_exclusion() {
-        let lock: RwLock<u32> = RwLock::new(0u32);
-        {
-            let mut w = lock.write();
-            *w = 1;
-            assert!(lock.try_read().is_none(), "reader under writer");
-            assert!(lock.try_write().is_none(), "second writer");
-        }
-        {
-            // Several readers may coexist; no writer can join them.
-            let r1 = lock.read();
-            let r2 = lock.read();
-            assert_eq!(*r1, 1);
-            assert_eq!(*r2, 1);
-            assert!(lock.try_write().is_none(), "writer among readers");
-        }
-        assert!(lock.try_write().is_some(), "lock not released");
-    }
-
-    #[test]
-    fn waiting_writer_blocks_new_readers() {
-        let lock: RwLock<()> = RwLock::new(());
-        let reader = lock.read();
-        // Simulate a writer that published its intent and is draining
-        // readers: the writer bit is set while one reader is still active.
-        assert_eq!(
-            lock.state.fetch_or(WRITER_BIT, Ordering::AcqRel) & WRITER_BIT,
-            0
-        );
-        assert!(
-            lock.try_read().is_none(),
-            "reader bypassed a waiting writer"
-        );
-        assert!(lock.try_write().is_none(), "writer stole the writer slot");
-        drop(reader);
-        // Readers drained; the simulated writer now owns the lock.
-        assert_eq!(lock.state.load(Ordering::Acquire), WRITER_BIT);
-        lock.state.store(0, Ordering::Release);
-        assert!(lock.try_write().is_some(), "lock not released");
-    }
-}

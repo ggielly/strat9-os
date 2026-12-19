@@ -1,0 +1,17 @@
+[package]
+name = "bootloader-tests"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+# Standalone host harness: compile the bootloader's pure modules verbatim without
+# pulling in the UEFI binary or changing the repository workspace.
+[workspace]
+
+[lib]
+doctest = false
+
+[dependencies]
+strat9-abi = { path = "../abi" }
+strat9-elf-core = { path = "../elf-core" }

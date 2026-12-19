@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Central ownership tracking for physical blocks.
 
 use alloc::collections::BTreeMap;
@@ -36,6 +58,10 @@ pub struct OwnerEntry {
     pub caps: SmallVec<[CapId; 4]>,
     /// Temporary non-capability pins held while publishing or revoking a mapping.
     pub transient_refs: u32,
+    /// Live exports covering the block; while nonzero the block must not be
+    /// COW-cloned. A counter, not a flag: two exports of the same block
+    /// (or two pages of one block) each add and remove one reference.
+    pub shared_refs: u32,
 }
 
 /// Errors returned by the ownership layer.
@@ -129,6 +155,7 @@ impl OwnershipTable {
                 refcount: 1,
                 caps: smallvec![cap_id],
                 transient_refs: 0,
+                shared_refs: 0,
             },
         );
         Self::sync_meta(handle, 1);
@@ -155,6 +182,7 @@ impl OwnershipTable {
                     refcount: 1,
                     caps: smallvec![cap_id],
                     transient_refs: 0,
+                    shared_refs: 0,
                 },
             );
             Self::sync_meta(handle, 1);
@@ -287,6 +315,34 @@ impl OwnershipTable {
     /// Returns a snapshot of the ownership entry for the given block.
     pub fn get(&self, handle: BlockHandle) -> Option<OwnerEntry> {
         self.entries.lock().get(&handle).cloned()
+    }
+
+    /// Marks a block as covered by one live export so COW cloning keeps it
+    /// writable and shared. Each call must be paired with one
+    /// [`OwnershipTable::clear_shared`].
+    pub fn mark_shared(&self, handle: BlockHandle) -> Result<(), OwnerError> {
+        let mut entries = self.entries.lock();
+        let entry = entries.get_mut(&handle).ok_or(OwnerError::NotFound)?;
+        entry.shared_refs = entry.shared_refs.saturating_add(1);
+        Ok(())
+    }
+
+    /// Drops one live export mark. Saturating: a mark lost to an earlier
+    /// block free (entry removed) is a no-op, so a stale clear can never
+    /// underflow into re-enabling sharing for a foreign block.
+    pub fn clear_shared(&self, handle: BlockHandle) {
+        let mut entries = self.entries.lock();
+        if let Some(entry) = entries.get_mut(&handle) {
+            entry.shared_refs = entry.shared_refs.saturating_sub(1);
+        }
+    }
+
+    /// Returns whether the block is covered by a live export.
+    pub fn is_shared(&self, handle: BlockHandle) -> bool {
+        self.entries
+            .lock()
+            .get(&handle)
+            .is_some_and(|entry| entry.shared_refs > 0)
     }
 
     /// Returns the live handle whose base physical address matches `base`, if any.

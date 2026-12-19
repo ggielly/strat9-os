@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Thread lifecycle operations shared by the syscall layer and `/thread` VFS scheme.
 //!
 //! Extracted from `syscall/process.rs` so that both `SYS_THREAD_CREATE/JOIN/EXIT`
@@ -146,16 +168,11 @@ extern "C" fn thread_child_start(ctx_ptr: u64) -> ! {
     // and passed as immutable bootstrap data for this task only.
     let boxed = unsafe { Box::from_raw(ctx_ptr as *mut ThreadUserContext) };
     let ctx = *boxed;
-    // On RISC-V the trap vector must point at the U-mode entry before the
-    // first `sret` to userspace (stvec is otherwise still the S-mode entry).
-    #[cfg(target_arch = "riscv64")]
-    crate::arch::riscv64::trap::prepare_user_entry();
     // SAFETY: Assembly routine performs an iretq into userspace with validated context.
     unsafe { thread_iret_from_ctx(&ctx as *const ThreadUserContext) }
 }
 
 /// Performs the thread iret from ctx operation.
-#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 unsafe extern "C" fn thread_iret_from_ctx(_ctx: *const ThreadUserContext) -> ! {
     core::arch::naked_asm!(
@@ -185,44 +202,6 @@ unsafe extern "C" fn thread_iret_from_ctx(_ctx: *const ThreadUserContext) -> ! {
         off_user_cs = const THREAD_OFF_USER_CS,
         off_user_rflags = const THREAD_OFF_USER_RFLAGS,
         off_user_ss = const THREAD_OFF_USER_SS,
-    );
-}
-
-/// RISC-V variant: enter U-mode with `sret`.
-///
-/// `user_cs` / `user_ss` are x86 segment selectors with no RISC-V
-/// equivalent and are ignored; the x86 RFLAGS IF bit is mapped onto
-/// `sstatus.SPIE`.
-#[cfg(target_arch = "riscv64")]
-#[unsafe(naked)]
-unsafe extern "C" fn thread_iret_from_ctx(_ctx: *const ThreadUserContext) -> ! {
-    core::arch::naked_asm!(
-        // a0 = ctx. Map RFLAGS.IF (bit 9) onto sstatus.SPIE (bit 5).
-        "ld t0, {off_user_rflags}(a0)",
-        "srli t0, t0, 9",
-        "andi t0, t0, 1",
-        "slli t0, t0, 5",
-        // sstatus: SPP = 0 (return to U-mode), SPIE = previous IF.
-        "csrr t1, sstatus",
-        "li t2, -257", // ~(1 << 8)
-        "and t1, t1, t2",
-        "li t2, -33", // ~(1 << 5)
-        "and t1, t1, t2",
-        "or t1, t1, t0",
-        "csrw sstatus, t1",
-        // No interrupt window between here and sret: SIE is cleared and
-        // sret itself restores it from SPIE in U-mode.
-        "csrci sstatus, 0x2",
-        "ld t1, {off_entry}(a0)",
-        "csrw sepc, t1",
-        "ld t1, {off_arg0}(a0)",
-        "ld sp, {off_stack_top}(a0)",
-        "mv a0, t1",
-        "sret",
-        off_entry = const THREAD_OFF_ENTRY,
-        off_stack_top = const THREAD_OFF_STACK_TOP,
-        off_arg0 = const THREAD_OFF_ARG0,
-        off_user_rflags = const THREAD_OFF_USER_RFLAGS,
     );
 }
 
@@ -303,6 +282,7 @@ fn build_user_thread_task(
         euid: core::sync::atomic::AtomicU32::new(parent.euid.load(Ordering::Relaxed)),
         gid: core::sync::atomic::AtomicU32::new(parent.gid.load(Ordering::Relaxed)),
         egid: core::sync::atomic::AtomicU32::new(parent.egid.load(Ordering::Relaxed)),
+        silo_id: core::sync::atomic::AtomicU32::new(0),
         state: core::sync::atomic::AtomicU8::new(crate::process::TaskState::Ready as u8),
         priority: parent.priority,
         context: SyncUnsafeCell::new(context),
@@ -322,17 +302,19 @@ fn build_user_thread_task(
         itimers: crate::process::timer::ITimers::new(),
         wake_pending: core::sync::atomic::AtomicBool::new(false),
         wake_deadline_ns: core::sync::atomic::AtomicU64::new(0),
+        created_ns: crate::sync::scheduler_clock_ns(),
+        blocked_ns_total: core::sync::atomic::AtomicU64::new(0),
+        block_started_ns: core::sync::atomic::AtomicU64::new(0),
         trampoline_entry: core::sync::atomic::AtomicU64::new(0),
         trampoline_stack_top: core::sync::atomic::AtomicU64::new(0),
         trampoline_arg0: core::sync::atomic::AtomicU64::new(0),
         ticks: core::sync::atomic::AtomicU64::new(0),
-        sched_policy: SyncUnsafeCell::new(parent.sched_policy()),
+        sched_policy: core::sync::atomic::AtomicU32::new(parent.sched_policy().to_raw()),
         home_cpu: core::sync::atomic::AtomicUsize::new(usize::MAX),
         last_cpu: core::sync::atomic::AtomicUsize::new(usize::MAX),
         affinity_mask: core::sync::atomic::AtomicU64::new(
             parent.affinity_mask.load(Ordering::Relaxed),
         ),
-        silo_id: core::sync::atomic::AtomicU32::new(parent.silo_id.load(Ordering::Relaxed)),
         vruntime: core::sync::atomic::AtomicU64::new(parent.vruntime()),
         fair_rq_generation: core::sync::atomic::AtomicU64::new(0),
         fair_on_rq: core::sync::atomic::AtomicBool::new(false),
@@ -352,6 +334,7 @@ fn build_user_thread_task(
         rt_degraded: core::sync::atomic::AtomicBool::new(
             parent.rt_degraded.load(Ordering::Relaxed),
         ),
+        rt_overruns: core::sync::atomic::AtomicU64::new(0),
         fair_wait_ticks: core::sync::atomic::AtomicU64::new(0),
     });
 

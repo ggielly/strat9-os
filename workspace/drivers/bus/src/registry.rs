@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Bus driver registry : discovers and instantiates all known bus drivers.
 //!
 //! Each driver implements the `BusDriver` trait and declares one or more
@@ -62,6 +84,15 @@ fn try_init<D: BusDriver + 'static>(
     name: &str,
     mut driver: D,
 ) -> Option<(String, Box<dyn BusDriver>)> {
+    // Every driver except the software-only generic bus is a SoC/devicetree
+    // bus that needs a platform-provided MMIO base, but `init_all()` has none
+    // (it always passes 0). On x86_64 there is no such hardware: initialising
+    // them touches MMIO at base 0, trips the `MmioRegion` assertion and kills
+    // the whole strate, taking `/bus`, `/srv/strate-bus/default` and every
+    // silo that requires them (e.g. the network stack) down with it.
+    if cfg!(target_arch = "x86_64") && name != "simple-pm-bus" {
+        return None;
+    }
     if !driver.probe() {
         let msg = alloc::format!("[bus] {}: probe failed (no hardware detected)\n", name);
         let _ = call::debug_log(msg.as_bytes());

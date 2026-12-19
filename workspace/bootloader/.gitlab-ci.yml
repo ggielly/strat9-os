@@ -9,8 +9,7 @@ cache:
     - target/
 
 before_script:
-  - apt-get update -yq
-  - apt-get install -yq nasm make
+  - rustup target add x86_64-unknown-uefi
 
 stages:
   - build
@@ -19,5 +18,11 @@ stages:
 compilation:
   stage: build
   script:
-    - cargo build --verbose
-    - cd asm && make
+    - cargo build -p strat9-bootloader --target x86_64-unknown-uefi
+    - CARGO_PROFILE_RELEASE_LTO=true cargo build -p strat9-bootloader --target x86_64-unknown-uefi --release
+
+abi-elf-tests:
+  stage: test
+  script:
+    - cargo test -p strat9-abi --test boot_abi
+    - cargo test -p strat9-elf-core

@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Syscall error codes for Strat9-OS.
 //!
 //! Errors are returned as negative values in RAX, matching Linux errno conventions.
@@ -60,13 +82,18 @@ pub enum SyscallError {
     #[error("Directory not empty")]
     NotEmpty = -39,
     #[error("Not supported")]
-    NotSupported = -52,
+    /// Linux `ENOTSUP`/`EOPNOTSUPP` is 95; the userspace ABI table uses the
+    /// Linux value, so the kernel error must carry the same number (it used to
+    /// be -52, which reached userspace as an unknown errno).
+    NotSupported = -95,
     #[error("Message too long")]
     MessageSize = -90,
     #[error("No buffer space available")]
     QueueFull = -105,
     #[error("Connection timed out")]
     TimedOut = -110,
+    #[error("Operation canceled")]
+    Canceled = -125,
 }
 
 impl SyscallError {
@@ -120,6 +147,7 @@ impl SyscallError {
             SyscallError::MessageSize => "EMSGSIZE",
             SyscallError::QueueFull => "ENOBUFS",
             SyscallError::TimedOut => "ETIMEDOUT",
+            SyscallError::Canceled => "ECANCELED",
         }
     }
 }
@@ -188,6 +216,7 @@ impl From<crate::ipc::port::IpcError> for SyscallError {
             IpcError::NotOwner => SyscallError::PermissionDenied,
             IpcError::PortDestroyed => SyscallError::Pipe,
             IpcError::WouldBlock => SyscallError::Again,
+            IpcError::TimedOut => SyscallError::TimedOut,
             IpcError::Interrupted => SyscallError::Interrupted,
         }
     }
@@ -214,6 +243,7 @@ impl From<crate::ipc::channel::ChannelError> for SyscallError {
         use crate::ipc::channel::ChannelError;
         match err {
             ChannelError::WouldBlock => SyscallError::Again,
+            ChannelError::TimedOut => SyscallError::TimedOut,
             ChannelError::Disconnected => SyscallError::Pipe,
             ChannelError::Interrupted => SyscallError::Interrupted,
         }

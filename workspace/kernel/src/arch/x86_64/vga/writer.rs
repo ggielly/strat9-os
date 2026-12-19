@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 use super::{
     api::current_ui_scale,
     cursor::{CursorManager, CURSOR_H, CURSOR_PIXELS, CURSOR_W, TEXT_CURSOR_MAX_DIM},
@@ -7,6 +29,7 @@ use super::{
 };
 use crate::framebuffer::{CanvasBuffer, DirtyRectSet, MAX_DIRTY_RECTS};
 use alloc::vec::Vec;
+use ansi_sgr::SgrState;
 use core::{
     fmt,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -32,13 +55,59 @@ pub(crate) struct ClipRect {
     h: usize,
 }
 
+/// Persistent ANSI parser state.
+///
+/// `write_bytes` is called once per formatting fragment, so an escape
+/// sequence can be split across calls (`vga_print!("\x1b[{}m", 31)` feeds
+/// `"\x1b["`, `"31"`, `"m"`). The state must therefore live in the writer,
+/// not in a local of `write_bytes`.
+#[derive(Clone, Copy)]
+enum AnsiState {
+    /// Plain text.
+    Ground,
+    /// Saw `ESC`.
+    Esc,
+    /// Inside `ESC [ ...`.
+    Csi {
+        params: [u8; 16],
+        len: usize,
+        valid: bool,
+    },
+    /// Inside `ESC ] ...` (OSC), terminated by BEL or `ESC \`.
+    Osc,
+    /// Saw `ESC` inside OSC.
+    OscEsc,
+}
+
 // Mouse cursor (X arrow, 12×16) ==================================================================================================================================
-use crate::framebuffer::PRESENT_MIN_TICKS;
 
 // Selection clipboard ==========================================================================================================================================================================
 const CLIPBOARD_CAP: usize = 8192;
 static CLIPBOARD: spin::Mutex<([u8; CLIPBOARD_CAP], usize)> =
     spin::Mutex::new(([0u8; CLIPBOARD_CAP], 0));
+
+/// Store the selection text in the single kernel clipboard.
+///
+/// `try_lock` semantics: a contended clipboard drops the copy instead of
+/// stalling the console. Truncation can cut a UTF-8 character at the cap.
+pub(crate) fn clipboard_store(bytes: &[u8]) {
+    let Some(mut clip) = CLIPBOARD.try_lock() else {
+        return;
+    };
+    let n = bytes.len().min(CLIPBOARD_CAP);
+    clip.0[..n].copy_from_slice(&bytes[..n]);
+    clip.1 = n;
+}
+
+/// Copy the clipboard into `buf`, returning the number of bytes written.
+pub(crate) fn clipboard_load(buf: &mut [u8]) -> usize {
+    let Some(clip) = CLIPBOARD.try_lock() else {
+        return 0;
+    };
+    let n = clip.1.min(buf.len());
+    buf[..n].copy_from_slice(&clip.0[..n]);
+    n
+}
 
 pub struct VgaWriter {
     pub(crate) enabled: bool,
@@ -54,17 +123,40 @@ pub struct VgaWriter {
 
     pub(crate) fg: u32,
     pub(crate) bg: u32,
+    /// Foreground override set by an ANSI SGR sequence, `None` when unset.
+    sgr_fg: Option<u32>,
+    /// Background override set by an ANSI SGR sequence, `None` when unset.
+    sgr_bg: Option<u32>,
+    /// Resolved SGR state behind the packed overrides above.
+    sgr: SgrState,
+    /// Persistent ANSI parser state across `write_bytes` fragments.
+    ansi: AnsiState,
 
     pub(crate) font: &'static [u8],
     pub(crate) font_info: FontInfo,
     pub(crate) glyph_mask_cache: Vec<u8>,
     pub(crate) unicode_map: Vec<(u32, usize)>,
     pub(crate) status_bar_height: usize,
+    /// Reserved boot HUD band height (progress label + bar). Zero once boot ends.
+    pub(crate) hud_height: usize,
     pub(crate) clip: ClipRect,
 
     /// Scrollback ring-buffer.
     pub(crate) sb: ScrollbackBuffer,
     pub(crate) scroll_offset: usize,
+    /// Absolute line target for the eased wheel scroll (`None` when idle).
+    pub(crate) scroll_anim_target: Option<usize>,
+    /// Last scrollbar geometry `(total, scroll_offset, view_rows)`.
+    /// `usize::MAX` forces the next draw to repaint the whole strip.
+    sb_cache: (usize, usize, usize),
+
+    // Live text damage is stored as cells, not repeatedly rasterized pixels.
+    // Rows form a ring: scrolling only rotates the head and clears one row.
+    console_cells: Vec<SbCell>,
+    console_dirty_cells: Vec<bool>,
+    console_row_head: usize,
+    console_pending_scroll: usize,
+    console_pending: bool,
 
     /// Mouse + text cursor manager.
     pub(crate) cursor: CursorManager,
@@ -83,6 +175,12 @@ pub struct VgaWriter {
 }
 
 unsafe impl Send for VgaWriter {}
+
+// ANSI SGR foreground/background support ==========================================================================================================================
+//
+// Userspace loggers emit `ESC [ ... m`. The colour subset is parsed by the
+// shared `ansi_sgr` crate; this writer only keeps the resolved overrides
+// packed for the framebuffer format.
 
 /// Short helpers to access the optional canvas without repeating unwrap.
 impl VgaWriter {
@@ -103,6 +201,7 @@ impl VgaWriter {
 
 impl VgaWriter {
     /// Maximum capacity of the scrollback ring buffer.
+    #[allow(dead_code)] // Retained scrollback capacity helper.
     pub(crate) fn sb_capacity(&self) -> usize {
         self.sb.capacity(self.rows)
     }
@@ -111,6 +210,7 @@ impl VgaWriter {
         self.sb.row_at(logical_idx)
     }
 
+    #[allow(dead_code)] // Retained scrollback row insertion helper.
     pub(crate) fn sb_push_row(&mut self, row: Vec<SbCell>) {
         let rows = self.rows;
         self.sb.push_row(row, rows);
@@ -135,9 +235,15 @@ impl VgaWriter {
             let glyph_ptr = font[start..end].as_ptr();
             for gy in 0..info.glyph_h {
                 for gx in 0..info.glyph_w {
-                    let byte = unsafe { *glyph_ptr.add(gy * row_bytes + gx / 8) };
-                    let mask = 0x80u8 >> (gx % 8);
-                    cache.push(if (byte & mask) != 0 { 1 } else { 0 });
+                    let byte_idx = gy * row_bytes + gx / 8;
+                    // `bytes_per_glyph` comes from the font header and may be
+                    // smaller than the declared geometry: never read past the
+                    // glyph (or, for the last one, past the font buffer).
+                    let bit = byte_idx < info.bytes_per_glyph && {
+                        let byte = unsafe { *glyph_ptr.add(byte_idx) };
+                        (byte & (0x80u8 >> (gx % 8))) != 0
+                    };
+                    cache.push(if bit { 1 } else { 0 });
                 }
             }
         }
@@ -155,6 +261,106 @@ impl VgaWriter {
         let start = glyph_index.checked_mul(glyph_pixels)?;
         let end = start.checked_add(glyph_pixels)?;
         self.glyph_mask_cache.get(start..end)
+    }
+
+    /// Glyph for a codepoint, binary-searching the sorted unicode map.
+    #[inline]
+    fn unicode_glyph(&self, cp: u32) -> Option<usize> {
+        self.unicode_map
+            .binary_search_by_key(&cp, |(u, _)| *u)
+            .ok()
+            .map(|i| self.unicode_map[i].1)
+    }
+
+    /// Existing glyph for `ch`, without the '?' fallback of
+    /// [`Self::glyph_index_for_char`].
+    fn lookup_glyph(&self, ch: char) -> Option<usize> {
+        if ch.is_ascii() && (ch as usize) < self.font_info.glyph_count {
+            return Some(ch as usize);
+        }
+        self.unicode_glyph(ch as u32)
+    }
+
+    /// Append a glyph made of the full block's pixels, restricted by `cover`.
+    fn push_derived_block_glyph(&mut self, cp: u32, cover: impl Fn(usize, usize) -> bool) {
+        if self
+            .lookup_glyph(char::from_u32(cp).unwrap_or(' '))
+            .is_some()
+        {
+            return; // font already has it: never overwrite a real design
+        }
+        let Some(full) = self.lookup_glyph('█') else {
+            return;
+        };
+        let gw = self.font_info.glyph_w;
+        let gh = self.font_info.glyph_h;
+        if gw == 0 || gh == 0 {
+            return;
+        }
+        let glyph_pixels = gw * gh;
+        let start = full * glyph_pixels;
+        let Some(src) = self
+            .glyph_mask_cache
+            .get(start..start + glyph_pixels)
+            .map(<[u8]>::to_vec)
+        else {
+            return;
+        };
+
+        let mut mask = alloc::vec![0u8; glyph_pixels];
+        for y in 0..gh {
+            for x in 0..gw {
+                if cover(x, y) {
+                    mask[y * gw + x] = src[y * gw + x];
+                }
+            }
+        }
+        let index = self.font_info.glyph_count;
+        self.glyph_mask_cache.extend_from_slice(&mask);
+        self.font_info.glyph_count += 1;
+        self.unicode_map.push((cp, index));
+        // Keep the map sorted for the binary-search lookups.
+        self.unicode_map.sort_unstable_by_key(|(u, _)| *u);
+    }
+
+    /// Fill in the block-element range (U+2580..=U+2593) the loaded font lacks.
+    ///
+    /// Sparklines and gauges need the eighth-height blocks (▁▂▃▄▅▆▇) to draw a
+    /// smooth gradient; most bitmap console fonts only ship ▀▄█▌. GNU Unifont
+    /// has the full set, but its 16x16 cell would drop this console from
+    /// 160x36 to 80x45, so the missing glyphs are *derived from the font's own
+    /// full block* instead: identical metrics, identical style, no extra asset.
+    pub(crate) fn synthesize_block_glyphs(&mut self) {
+        let w = self.font_info.glyph_w;
+        let h = self.font_info.glyph_h;
+        if w == 0 || h == 0 {
+            return;
+        }
+        // `n` eighths of a cell, rounded up so 1/8 of a 20px cell is 3px.
+        let v_from = |n: usize| -> usize { h - (h * n).div_ceil(8) };
+        let h_from = |n: usize| -> usize { (w * n).div_ceil(8) };
+
+        // Lower blocks: U+2581 (1/8) .. U+2587 (7/8).
+        for n in 1..=7usize {
+            let top = v_from(n);
+            self.push_derived_block_glyph(0x2580 + n as u32, |_, y| y >= top);
+        }
+        // U+2580 upper half, U+2584 lower half.
+        self.push_derived_block_glyph(0x2580, |_, y| y < h.div_ceil(2));
+        self.push_derived_block_glyph(0x2584, |_, y| y >= v_from(4));
+
+        // Left blocks: U+2589 (7/8) .. U+258F (1/8), plus halves.
+        for n in 1..=7usize {
+            let right = h_from(n);
+            self.push_derived_block_glyph(0x2590 - n as u32, |x, _| x < right);
+        }
+        self.push_derived_block_glyph(0x258C, |x, _| x < h_from(4));
+        self.push_derived_block_glyph(0x2590, |x, _| x >= w.div_ceil(2));
+
+        // Shades: 25 %, 50 %, 75 % dithering.
+        self.push_derived_block_glyph(0x2591, |x, y| (x + y) % 4 == 0);
+        self.push_derived_block_glyph(0x2592, |x, y| (x + y) % 2 == 0);
+        self.push_derived_block_glyph(0x2593, |x, y| (x + y) % 4 != 0);
     }
 
     /// Creates a new instance.
@@ -177,6 +383,10 @@ impl VgaWriter {
             row: 0,
             fg: 0,
             bg: 0,
+            sgr_fg: None,
+            sgr_bg: None,
+            sgr: SgrState::new(),
+            ansi: AnsiState::Ground,
             font: &[],
             font_info: FontInfo {
                 glyph_count: 0,
@@ -189,6 +399,7 @@ impl VgaWriter {
             glyph_mask_cache: Vec::new(),
             unicode_map: Vec::new(),
             status_bar_height: 0,
+            hud_height: 0,
             clip: ClipRect {
                 x: 0,
                 y: 0,
@@ -197,6 +408,13 @@ impl VgaWriter {
             },
             sb: ScrollbackBuffer::new(),
             scroll_offset: 0,
+            scroll_anim_target: None,
+            sb_cache: (usize::MAX, 0, 0),
+            console_cells: Vec::new(),
+            console_dirty_cells: Vec::new(),
+            console_row_head: 0,
+            console_pending_scroll: 0,
+            console_pending: false,
             cursor: CursorManager::new(),
             sel_active: false,
             sel_start_row: 0,
@@ -220,8 +438,12 @@ impl VgaWriter {
         let Some(font_info) = parse_psf(FONT_PSF) else {
             return false;
         };
+        if font_info.glyph_w == 0 || font_info.glyph_h == 0 {
+            return false;
+        }
         let status_bar_height = font_info.glyph_h;
-        let text_height = fb_height.saturating_sub(status_bar_height);
+        let hud_height = super::boot_progress::band_height(fb_height, font_info.glyph_h);
+        let text_height = fb_height.saturating_sub(status_bar_height + hud_height);
         let cols = fb_width / font_info.glyph_w;
         let rows = text_height / font_info.glyph_h;
         if cols == 0 || rows == 0 {
@@ -244,6 +466,7 @@ impl VgaWriter {
             present_pending: false,
             last_present_tick: 0,
             ops: crate::framebuffer::FramebufferOps::detect(),
+            wc: crate::memory::paging::framebuffer_wc_supported(),
             present_row_buf: None,
         });
         self.fmt = fmt;
@@ -257,7 +480,11 @@ impl VgaWriter {
         self.font_info = font_info;
         self.glyph_mask_cache = Self::build_glyph_mask_cache(FONT_PSF, &self.font_info);
         self.unicode_map = parse_psf2_unicode_map(FONT_PSF, &self.font_info);
+        // The stock font ships █ but not ▁..▇; sparklines/gauges need the
+        // gradient, so derive the missing blocks from █ at native metrics.
+        self.synthesize_block_glyphs();
         self.status_bar_height = status_bar_height;
+        self.hud_height = hud_height;
         self.clip = ClipRect {
             x: 0,
             y: 0,
@@ -266,6 +493,13 @@ impl VgaWriter {
         };
         self.sb = ScrollbackBuffer::new();
         self.scroll_offset = 0;
+        self.scroll_anim_target = None;
+        self.sb_cache = (usize::MAX, 0, 0);
+        self.console_cells = alloc::vec![SbCell { ch: ' ', fg: self.fg, bg: self.bg }; cols * rows];
+        self.console_dirty_cells = alloc::vec![false; cols * rows];
+        self.console_row_head = 0;
+        self.console_pending_scroll = 0;
+        self.console_pending = false;
         self.cursor = CursorManager::new();
         self.cursor.tc_visible = false;
         self.cursor.tc_col = 0;
@@ -278,6 +512,48 @@ impl VgaWriter {
         true
     }
 
+    /// True when the lightweight text console is selected.
+    #[inline]
+    pub(crate) fn lite_mode(&self) -> bool {
+        super::is_lite()
+    }
+
+    /// Whether the framebuffer mapping is write-combining.
+    pub fn canvas_wc(&self) -> bool {
+        self.canvas.as_ref().map(|c| c.wc).unwrap_or(false)
+    }
+
+    /// Bulk-fill `count` pixels with `packed`, via the SIMD framebuffer ops.
+    ///
+    /// The direct-to-hardware paths used to issue one `write_volatile` per
+    /// pixel. On a 1080p panel a clear is 2 million stores, and on uncached
+    /// MMIO each one is a separate bus transaction: that is the "screen
+    /// repaints from top to bottom" boot delay. The SSE2 fill writes 16 bytes
+    /// per store and keeps the stores sequential, which is what write-combining
+    /// memory needs to merge them into full cache lines.
+    #[inline]
+    fn hw_fill_row(&self, dst: *mut u8, packed: u32, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let ops = self.can().ops;
+        // SAFETY: `dst` addresses `count` consecutive 32bpp pixels inside the
+        // mapped framebuffer row selected by the caller.
+        unsafe { (ops.fill)(dst as *mut u32, packed, count) };
+    }
+
+    /// Fence pending write-combining stores so they become visible.
+    #[inline]
+    fn hw_fence(&self) {
+        if !self.canvas_wc() {
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            core::arch::asm!("sfence", options(nostack, preserves_flags));
+        }
+    }
+
     /// Performs the pack color operation.
     #[inline]
     pub(crate) fn pack_color(&self, color: RgbColor) -> u32 {
@@ -286,28 +562,26 @@ impl VgaWriter {
 
     /// Performs the unpack color operation.
     pub(crate) fn unpack_color(&self, value: u32) -> RgbColor {
-        /// Performs the unscale operation.
-        fn unscale(v: u32, bits: u8) -> u8 {
-            if bits == 0 {
+        /// Extract one channel, tolerating malformed firmware mask sizes.
+        fn channel(value: u32, shift: u8, bits: u8) -> u8 {
+            if bits == 0 || shift >= 32 {
                 return 0;
             }
-            let max = (1u32 << bits) - 1;
-            ((v * 255) / max) as u8
+            let mask = if bits >= 32 {
+                u32::MAX
+            } else {
+                (1u32 << bits) - 1
+            };
+            let raw = (value >> shift) & mask;
+            let max = mask as u64;
+            ((raw as u64 * 255) / max) as u8
         }
 
-        let r = unscale(
-            (value >> self.fmt.red_shift) & ((1u32 << self.fmt.red_size) - 1),
-            self.fmt.red_size,
-        );
-        let g = unscale(
-            (value >> self.fmt.green_shift) & ((1u32 << self.fmt.green_size) - 1),
-            self.fmt.green_size,
-        );
-        let b = unscale(
-            (value >> self.fmt.blue_shift) & ((1u32 << self.fmt.blue_size) - 1),
-            self.fmt.blue_size,
-        );
-        RgbColor::new(r, g, b)
+        RgbColor::new(
+            channel(value, self.fmt.red_shift, self.fmt.red_size),
+            channel(value, self.fmt.green_shift, self.fmt.green_size),
+            channel(value, self.fmt.blue_shift, self.fmt.blue_size),
+        )
     }
 
     /// Sets color.
@@ -319,6 +593,11 @@ impl VgaWriter {
     pub fn set_rgb_color(&mut self, fg: RgbColor, bg: RgbColor) {
         self.fg = self.pack_color(fg);
         self.bg = self.pack_color(bg);
+        // An explicit colour request supersedes any lingering SGR override so
+        // the panic path, boot progress and status line keep their own palette.
+        self.sgr.reset();
+        self.sgr_fg = None;
+        self.sgr_bg = None;
     }
 
     /// Performs the text colors operation.
@@ -367,7 +646,155 @@ impl VgaWriter {
 
     /// Performs the text area height operation.
     pub(crate) fn text_area_height(&self) -> usize {
-        self.can().height.saturating_sub(self.status_bar_height)
+        self.rows * self.font_info.glyph_h
+    }
+
+    /// Reserves (or releases, with `h == 0`) the boot HUD band and rebuilds
+    /// the text grid to fill the remaining space.
+    ///
+    /// Called once after the final boot bar to hand the whole screen back to
+    /// the text console. Must run outside IRQ context: it reallocates.
+    pub(crate) fn set_hud_height(&mut self, h: usize) {
+        if !self.enabled || self.hud_height == h {
+            return;
+        }
+        let gh = self.font_info.glyph_h;
+        let cols = self.cols;
+        if gh == 0 || cols == 0 {
+            return;
+        }
+        let text_height = self.can().height.saturating_sub(self.status_bar_height + h);
+        let rows = text_height / gh;
+        if rows == 0 {
+            return;
+        }
+        self.hud_height = h;
+        self.rows = rows;
+        self.console_cells = alloc::vec![SbCell { ch: ' ', fg: self.fg, bg: self.bg }; cols * rows];
+        self.console_dirty_cells = alloc::vec![false; cols * rows];
+        self.sb_cache = (usize::MAX, 0, 0);
+        self.console_row_head = 0;
+        self.console_pending_scroll = 0;
+        self.console_pending = false;
+        if self.row >= rows {
+            self.row = rows - 1;
+        }
+        if self.col >= cols {
+            self.col = cols - 1;
+        }
+        // Clear the released band (between the new text bottom and the status bar).
+        let text_bottom = rows * gh;
+        let clear_bottom = self.can().height.saturating_sub(self.status_bar_height);
+        if clear_bottom > text_bottom {
+            let w = self.can().width;
+            let color = self.unpack_color(self.bg);
+            self.fill_rect(0, text_bottom, w, clear_bottom - text_bottom, color);
+        }
+        self.render_viewport_full();
+    }
+
+    /// Repaint the reserved HUD band after a full-screen clear erased it.
+    fn repaint_hud(&mut self) {
+        let mut buf = [0u8; 96];
+        if let Some((step, label)) = super::boot_progress::last_render(&mut buf) {
+            self.draw_boot_progress(step, label);
+        }
+    }
+
+    /// Draw the reserved boot HUD band (label strip + progress bar) in one
+    /// pass under the writer lock, then present it immediately.
+    pub(crate) fn draw_boot_progress(&mut self, step: usize, label: &str) {
+        if !self.enabled || self.hud_height == 0 {
+            return;
+        }
+        let total = super::boot_progress::TOTAL;
+        let step = step.min(total);
+        super::boot_progress::remember(step, label);
+
+        let saved_clip = self.clip;
+        self.reset_clip_rect();
+        let (prev_draw_to_back, prev_track_dirty) = self.begin_viewport_render();
+
+        let w = self.width();
+        let h = self.height();
+        let gh = self.font_info.glyph_h;
+        let l = super::boot_progress::layout(w, h, gh, self.status_bar_height);
+
+        // Clear the whole band first: no residual bar fragments after a redraw.
+        let bg = self.unpack_color(self.bg);
+        self.fill_rect(0, l.band_y, w, l.band_h, bg);
+        self.fill_rect(
+            l.bar_x,
+            l.label_y,
+            l.bar_w,
+            gh,
+            super::boot_progress::LABEL_BG,
+        );
+
+        let mut buf = [0u8; 96];
+        let mut len = super::boot_progress::fmt_prefix(&mut buf, step, total);
+        let bytes = label.as_bytes();
+        let mut n = bytes.len().min(buf.len().saturating_sub(len));
+        while n > 0 && !label.is_char_boundary(n) {
+            n -= 1;
+        }
+        buf[len..len + n].copy_from_slice(&bytes[..n]);
+        len += n;
+
+        let text = core::str::from_utf8(&buf[..len]).unwrap_or("");
+        // Clip the label at a character boundary: `draw_text_at` only clips at
+        // the screen edge, so an over-long label would spill past the bar.
+        let char_cap = (l.bar_w / self.font_info.glyph_w.max(1)).max(1);
+        let mut end = text.len();
+        for (count, (idx, _)) in text.char_indices().enumerate() {
+            if count == char_cap {
+                end = idx;
+                break;
+            }
+        }
+        let text = &text[..end];
+        self.draw_text_at(
+            l.bar_x,
+            l.label_y,
+            text,
+            super::boot_progress::LABEL_FG,
+            super::boot_progress::LABEL_BG,
+        );
+
+        self.fill_rect(
+            l.bar_x,
+            l.bar_y,
+            l.bar_w,
+            l.bar_h,
+            super::boot_progress::TRACK,
+        );
+        let fill_w = l.bar_w.saturating_mul(step) / total.max(1);
+        if fill_w > 0 {
+            self.fill_rect(
+                l.bar_x,
+                l.bar_y,
+                fill_w,
+                l.bar_h,
+                super::boot_progress::FILL,
+            );
+        }
+        self.draw_rect(
+            l.bar_x,
+            l.bar_y,
+            l.bar_w,
+            l.bar_h,
+            super::boot_progress::BORDER,
+        );
+
+        // The bar is the boot-time freeze witness: never throttle it.
+        self.present_inner(true);
+
+        {
+            let canvas = self.canm();
+            canvas.draw_to_back = prev_draw_to_back;
+            canvas.track_dirty = prev_track_dirty;
+        }
+        self.clip = saved_clip;
     }
 
     /// Performs the enabled operation.
@@ -466,6 +893,7 @@ impl VgaWriter {
 
     /// Sets clip rect.
     pub fn set_clip_rect(&mut self, x: usize, y: usize, width: usize, height: usize) {
+        self.render_pending_console();
         let x_end = core::cmp::min(x.saturating_add(width), self.can().width);
         let y_end = core::cmp::min(y.saturating_add(height), self.can().height);
         self.clip = ClipRect {
@@ -478,6 +906,7 @@ impl VgaWriter {
 
     /// Performs the reset clip rect operation.
     pub fn reset_clip_rect(&mut self) {
+        self.render_pending_console();
         self.clip = ClipRect {
             x: 0,
             y: 0,
@@ -493,28 +922,57 @@ impl VgaWriter {
 
     /// Enables double buffer.
     pub fn enable_double_buffer(&mut self) -> bool {
+        self.render_pending_console();
         if !self.enabled {
             return false;
         }
         if self.can().back_buffer.is_none() {
-            let mut buf = Vec::with_capacity(self.can().width.saturating_mul(self.can().height));
-            for y in 0..self.can().height {
-                for x in 0..self.can().width {
-                    buf.push(self.read_hw_pixel_packed(x, y));
+            let (fw, fh) = (self.can().width, self.can().height);
+            let mut buf = Vec::new();
+            if let Err(_) = buf.try_reserve_exact(fw.saturating_mul(fh)) {
+                return false;
+            }
+            if self.lite_mode() {
+                // Lite mode owns the whole screen and has just cleared it, so
+                // there is nothing worth preserving. Reading every pixel back
+                // from the (possibly uncached) framebuffer costs a full panel
+                // round-trip on real hardware; fill instead.
+                buf.resize(fw.saturating_mul(fh), self.bg);
+            } else if self.fmt.bpp == 32 {
+                // Wide hardware path: one bulk copy per row.
+                buf.resize(fw.saturating_mul(fh), 0);
+                let src = self.can().addr;
+                let pitch = self.can().pitch;
+                for y in 0..fh {
+                    // SAFETY: row `y` is `fw` 32bpp pixels wide.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            src.add(y * pitch),
+                            buf.as_mut_ptr().add(y * fw) as *mut u8,
+                            fw * 4,
+                        );
+                    }
+                }
+            } else {
+                for y in 0..fh {
+                    for x in 0..fw {
+                        buf.push(self.read_hw_pixel_packed(x, y));
+                    }
                 }
             }
             self.canm().back_buffer = Some(buf);
         }
         self.canm().draw_to_back = true;
         self.canm().track_dirty = true;
-        self.clear_dirty();
+        // Preserve text damage already materialized before the graphics frame.
         true
     }
 
     /// Disables double buffer.
     pub fn disable_double_buffer(&mut self, present: bool) {
+        self.render_pending_console();
         if present {
-            self.present();
+            self.present_inner(true);
         }
         self.canm().draw_to_back = false;
         self.canm().track_dirty = false;
@@ -526,27 +984,27 @@ impl VgaWriter {
         self.present_inner(false);
     }
 
-    fn present_inner(&mut self, force: bool) {
+    pub(crate) fn present_inner(&mut self, force: bool) {
         if !self.enabled {
             return;
         }
 
-        if self.can().track_dirty && self.can().dirty.len == 0 {
+        if !self.console_pending && self.can().track_dirty && self.can().dirty.len == 0 {
             self.canm().present_pending = false;
             return;
         }
 
-        // Rate-limit: skip if not enough time since last present.
-        // Debug output calls present() very frequently; the human eye
-        // cannot see >60 FPS, and each present() copies the full dirty region.
+        // Gate both rasterization and presentation, not just framebuffer copies.
         let now = crate::process::scheduler::ticks();
-        if !force
-            && now != 0
-            && now.saturating_sub(self.can().last_present_tick) < PRESENT_MIN_TICKS
-        {
+        let min_ticks = core::cmp::max(super::present_min_ticks(), 1);
+        if !force && now != 0 && now.saturating_sub(self.can().last_present_tick) < min_ticks {
             self.canm().present_pending = true;
             return;
         }
+
+        // Rasterize only the final visible cells for this frame. Intermediate
+        // scroll positions and overwritten characters never reach the framebuffer.
+        self.render_pending_console();
 
         // Extract all info through can() first to avoid borrow conflicts
         let bpp = self.fmt.bpp;
@@ -557,6 +1015,7 @@ impl VgaWriter {
 
         // Early return: nothing dirty to present
         if track_dirty && self.can().dirty.len == 0 {
+            self.canm().present_pending = false;
             return;
         }
 
@@ -608,69 +1067,46 @@ impl VgaWriter {
 
             if bpp == 32 {
                 let row_bytes = region.w * 4;
+                let ops = self.can().ops;
                 if region.x == 0 && region.w == fb_width && pitch == row_bytes {
                     // Full-width scroll damage is contiguous in both buffers.
                     unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            buf_ptr.add(region.y * fb_width) as *const u8,
-                            fb_addr.add(region.y * pitch),
-                            row_bytes * region.h,
+                        (ops.blit)(
+                            fb_addr.add(region.y * pitch) as *mut u32,
+                            buf_ptr.add(region.y * fb_width),
+                            region.w * region.h,
                         );
                     }
                 } else {
                     for y in region.y..(region.y + region.h) {
-                        let src = unsafe { buf_ptr.add(y * fb_width + region.x) as *const u8 };
+                        let src = unsafe { buf_ptr.add(y * fb_width + region.x) };
                         let dst_off = y * pitch + region.x * 4;
+                        // SAFETY: `src` is `region.w` u32 inside the back buffer;
+                        // `dst_off..dst_off+row_bytes` is inside the mapped row.
                         unsafe {
-                            core::ptr::copy_nonoverlapping(src, fb_addr.add(dst_off), row_bytes);
+                            (ops.blit)(fb_addr.add(dst_off) as *mut u32, src, region.w);
                         }
                     }
                 }
+                self.hw_fence();
             } else {
-                // 24bpp: convert row-by-row to packed bytes, then bulk-copy.
-                // Stack buffer avoids heap allocation; falls back to heap
-                // for resolutions wider than 4K (3840 px).
-                let row_bytes = region.w * 3;
-                const MAX_STACK_ROW: usize = 3840 * 3;
-                if row_bytes <= MAX_STACK_ROW {
-                    let mut row_buf = [0u8; MAX_STACK_ROW];
-                    for y in region.y..(region.y + region.h) {
-                        let src_row = y * fb_width + region.x;
-                        for x in 0..region.w {
-                            let packed = unsafe { *buf_ptr.add(src_row + x) };
-                            let off = x * 3;
-                            row_buf[off] = packed as u8;
-                            row_buf[off + 1] = (packed >> 8) as u8;
-                            row_buf[off + 2] = (packed >> 16) as u8;
-                        }
-                        let dst_off = y * pitch + region.x * 3;
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(
-                                row_buf.as_ptr(),
-                                fb_addr.add(dst_off),
-                                row_bytes,
-                            );
-                        }
-                    }
-                } else {
-                    let mut row_buf = alloc::vec![0u8; row_bytes];
-                    for y in region.y..(region.y + region.h) {
-                        let src_row = y * fb_width + region.x;
-                        for x in 0..region.w {
-                            let packed = unsafe { *buf_ptr.add(src_row + x) };
-                            let off = x * 3;
-                            row_buf[off] = packed as u8;
-                            row_buf[off + 1] = (packed >> 8) as u8;
-                            row_buf[off + 2] = (packed >> 16) as u8;
-                        }
-                        let dst_off = y * pitch + region.x * 3;
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(
-                                row_buf.as_ptr(),
-                                fb_addr.add(dst_off),
-                                row_bytes,
-                            );
-                        }
+                // 24bpp: widen the back-buffer pixels straight into the
+                // framebuffer row. Sequential stores keep the write-combining
+                // buffers fed and avoid the intermediate row copy (which
+                // lowered to `rep movsb`).
+                for y in region.y..(region.y + region.h) {
+                    let src_row = y * fb_width + region.x;
+                    // SAFETY: `src_row..src_row+region.w` is inside the back
+                    // buffer; the destination span is inside the mapped row.
+                    let colors =
+                        unsafe { core::slice::from_raw_parts(buf_ptr.add(src_row), region.w) };
+                    let dst_off = y * pitch + region.x * 3;
+                    unsafe {
+                        crate::arch::x86_64::vga::fastfb::store_row(
+                            fb_addr.add(dst_off),
+                            3,
+                            colors,
+                        );
                     }
                 }
             }
@@ -679,6 +1115,10 @@ impl VgaWriter {
             VGA_PRESENT_PIXEL_COUNT
                 .fetch_add(region.w.saturating_mul(region.h) as u64, Ordering::Relaxed);
         }
+
+        // The mouse sprite is an overlay: draw it after the blit so the dirty
+        // rects above only carry clean back-buffer pixels.
+        self.overlay_mouse_cursor(&regions[..region_count]);
 
         PRESENTED_FRAMES.fetch_add(1, Ordering::Relaxed);
         self.clear_dirty();
@@ -690,23 +1130,29 @@ impl VgaWriter {
                 gpu.flush_now();
             }
         }
-
-        if self.cursor.mc_visible && self.cursor.mc_dirty {
-            self.mc_save_hw();
-            self.mc_draw_hw();
-        }
-        if self.cursor.tc_visible && self.cursor.tc_dirty {
-            self.text_cursor_save_hw();
-            self.text_cursor_draw_hw();
-        }
     }
 
     pub(crate) fn request_present(&mut self) {
         if !self.draw_to_back_buffer() {
+            // Direct mode (no back buffer, e.g. a driver that scans out the
+            // same surface): rasterize pending cells, there is nothing to copy.
+            self.render_pending_console();
             return;
         }
         self.canm().present_pending = true;
-        self.present_if_due(false);
+        // Early boot has no ticking renderer yet; retain synchronous visibility.
+        self.present_if_due(crate::process::scheduler::ticks() == 0);
+    }
+
+    /// Present immediately: used by input-driven updates (mouse, wheel, drag,
+    /// selection) whose damaged area is small. Never throttled.
+    pub(crate) fn request_present_input(&mut self) {
+        if !self.draw_to_back_buffer() {
+            self.render_pending_console();
+            return;
+        }
+        self.canm().present_pending = true;
+        self.present_inner(true);
     }
 
     pub(crate) fn present_if_due(&mut self, force: bool) {
@@ -714,37 +1160,23 @@ impl VgaWriter {
             return;
         }
         let now = crate::process::scheduler::ticks();
-        if force || now.saturating_sub(self.canm().last_present_tick) >= PRESENT_MIN_TICKS {
+        let min_ticks = core::cmp::max(super::present_min_ticks(), 1);
+        if force || now.saturating_sub(self.canm().last_present_tick) >= min_ticks {
             self.present_inner(force);
         }
     }
 
     // Mouse cursor ====================
 
-    /// Performs the mc save hw operation.
-    /// Uses read_pixel_packed (back-buffer aware) instead of read_hw_pixel_packed.
-    pub(crate) fn mc_save_hw(&mut self) {
-        let x = self.cursor.mc_x;
-        let y = self.cursor.mc_y;
-        let fw = self.can().width;
-        let fh = self.can().height;
-        for cy in 0..CURSOR_H {
-            for cx in 0..CURSOR_W {
-                let px = x + cx as i32;
-                let py = y + cy as i32;
-                if px < 0 || py < 0 || px as usize >= fw || py as usize >= fh {
-                    self.cursor.mc_save[cy * CURSOR_W + cx] = 0;
-                    continue;
-                }
-                self.cursor.mc_save[cy * CURSOR_W + cx] =
-                    self.read_pixel_packed(px as usize, py as usize);
-            }
-        }
+    /// Mark the sprite's framebuffer rect for repaint from the back buffer.
+    fn mark_cursor_rect(&mut self, x: i32, y: i32) {
+        let x = x.max(0) as usize;
+        let y = y.max(0) as usize;
+        self.mark_dirty_rect(x, y, CURSOR_W, CURSOR_H);
     }
 
-    /// Performs the mc draw hw operation.
-    /// Uses put_pixel_raw (back-buffer aware) instead of write_hw_pixel_packed.
-    pub(crate) fn mc_draw_hw(&mut self) {
+    /// Draw the sprite straight to the panel (early-boot direct mode only).
+    fn draw_mouse_cursor_direct(&mut self) {
         let x = self.cursor.mc_x;
         let y = self.cursor.mc_y;
         let black = self.pack_color(RgbColor::BLACK);
@@ -768,34 +1200,71 @@ impl VgaWriter {
                 self.put_pixel_raw(px as usize, py as usize, color);
             }
         }
+        self.hw_fence();
     }
 
-    /// Performs the mc erase hw operation.
-    /// Uses put_pixel_raw (back-buffer aware) instead of write_hw_pixel_packed.
-    pub(crate) fn mc_erase_hw(&mut self) {
+    /// Overlay the mouse sprite on the framebuffer regions just presented.
+    ///
+    /// The sprite is never part of the back buffer, so a move only damages the
+    /// old and new rects; after the blit copies the clean pixels, the sprite is
+    /// merged row-by-row with the back buffer and written with wide stores.
+    /// `shortcut: direct (no-back-buffer) mode cannot erase the old sprite;`
+    /// `revisit if the mouse is ever enabled before double buffering.`
+    fn overlay_mouse_cursor(&mut self, regions: &[ClipRect]) {
+        if !self.cursor.mc_visible || !self.draw_to_back_buffer() {
+            return;
+        }
+        let fw = self.can().width;
+        let fh = self.can().height;
         let x = self.cursor.mc_x;
         let y = self.cursor.mc_y;
-        for cy in 0..CURSOR_H {
-            for cx in 0..CURSOR_W {
-                if CURSOR_PIXELS[cy * CURSOR_W + cx] == 0 {
-                    continue;
-                }
-                let px = x + cx as i32;
-                let py = y + cy as i32;
-                if px < 0
-                    || py < 0
-                    || px as usize >= self.can().width
-                    || py as usize >= self.can().height
-                {
-                    continue;
-                }
-                self.put_pixel_raw(
-                    px as usize,
-                    py as usize,
-                    self.cursor.mc_save[cy * CURSOR_W + cx],
+        let x0 = x.max(0) as usize;
+        let y0 = y.max(0) as usize;
+        let x1 = (x as i64 + CURSOR_W as i64).clamp(0, fw as i64) as usize;
+        let y1 = (y as i64 + CURSOR_H as i64).clamp(0, fh as i64) as usize;
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        // Only paint when the cursor rect intersects a region we just copied.
+        if !regions
+            .iter()
+            .any(|r| x0 < r.x + r.w && x1 > r.x && y0 < r.y + r.h && y1 > r.y)
+        {
+            return;
+        }
+        let Some(buf) = self.can().back_buffer.as_ref() else {
+            return;
+        };
+        let fb_addr = self.can().addr;
+        let pitch = self.can().pitch;
+        let bpp_bytes = (self.fmt.bpp as usize) / 8;
+        let black = self.pack_color(RgbColor::BLACK);
+        let white = self.pack_color(RgbColor::WHITE);
+        let n = x1 - x0;
+        for py in y0..y1 {
+            let sy = (py as i32 - y) as usize;
+            let mut row = [0u32; CURSOR_W];
+            for (i, px) in (x0..x1).enumerate() {
+                let sx = (px as i32 - x) as usize;
+                let p = CURSOR_PIXELS[sy * CURSOR_W + sx];
+                row[i] = if p == 0 {
+                    buf[py * fw + px]
+                } else if p == 1 {
+                    black
+                } else {
+                    white
+                };
+            }
+            // SAFETY: row `py`, columns `x0..x1` are inside the mapped row.
+            unsafe {
+                crate::arch::x86_64::vga::fastfb::store_row(
+                    fb_addr.add(py * pitch + x0 * bpp_bytes),
+                    bpp_bytes,
+                    &row[..n],
                 );
             }
         }
+        self.hw_fence();
     }
 
     /// Updates mouse cursor.
@@ -804,27 +1273,38 @@ impl VgaWriter {
             return;
         }
         if self.cursor.mc_visible && self.cursor.mc_x == x && self.cursor.mc_y == y {
-            self.present_if_due(false);
             return;
         }
-        if self.cursor.mc_visible {
-            self.mc_erase_hw();
+        if self.draw_to_back_buffer() {
+            if self.cursor.mc_visible {
+                self.mark_cursor_rect(self.cursor.mc_x, self.cursor.mc_y);
+            }
+            self.cursor.mc_x = x;
+            self.cursor.mc_y = y;
+            self.cursor.mc_visible = true;
+            self.mark_cursor_rect(x, y);
+            self.request_present_input();
+            return;
         }
+        // Direct mode: no back buffer to repaint the old rect from.
         self.cursor.mc_x = x;
         self.cursor.mc_y = y;
-        self.mc_save_hw();
-        self.mc_draw_hw();
         self.cursor.mc_visible = true;
-        self.present_if_due(false);
+        self.draw_mouse_cursor_direct();
     }
 
     /// Performs the hide mouse cursor operation.
     pub fn hide_mouse_cursor(&mut self) {
-        if self.cursor.mc_visible {
-            self.mc_erase_hw();
+        if !self.cursor.mc_visible {
+            return;
+        }
+        if self.draw_to_back_buffer() {
+            self.mark_cursor_rect(self.cursor.mc_x, self.cursor.mc_y);
+            self.cursor.mc_visible = false;
+            self.request_present_input();
+        } else {
             self.cursor.mc_visible = false;
         }
-        self.present_if_due(false);
     }
 
     pub(crate) fn text_cursor_rect(&self) -> Option<(usize, usize, usize, usize)> {
@@ -875,6 +1355,7 @@ impl VgaWriter {
                 self.put_pixel_raw(x + cx, y + cy, self.cursor.tc_color);
             }
         }
+        self.mark_dirty_rect(x, y, w, h);
     }
 
     /// Erase text cursor (restore saved pixels). Uses put_pixel_raw (back-buffer aware).
@@ -893,6 +1374,7 @@ impl VgaWriter {
                 );
             }
         }
+        self.mark_dirty_rect(x, y, restore_w, restore_h);
     }
 
     pub(crate) fn draw_text_cursor_overlay(&mut self, color: RgbColor) {
@@ -915,10 +1397,9 @@ impl VgaWriter {
         self.text_cursor_save_hw();
         self.text_cursor_draw_hw();
         self.cursor.tc_visible = true;
-        // Present immediately so the cursor is always visible after this call.
-        // Using present() instead of present_if_due() avoids the race where
-        // vgabuf_flush_to_framebuffer presents between draw and next blink.
-        self.present();
+        // Publish through the normal cadence gate: a full present per
+        // keystroke bypasses the frame budget for no visible benefit.
+        self.request_present();
     }
 
     /// Performs the hide text cursor operation on the writer.
@@ -1003,9 +1484,22 @@ impl VgaWriter {
             if row == self.sel_end_row && col == self.sel_end_col {
                 return;
             }
+            let old_end = self.sel_end_row;
             self.sel_end_row = row;
             self.sel_end_col = col;
-            self.render_viewport_full();
+            // Only the arm between the old and new selection ends changes;
+            // repaint just those visible rows instead of the whole viewport.
+            let (_, _, view_start, view_end, _) = self.visible_virtual_bounds();
+            if view_end > view_start {
+                let lo = old_end.min(row).max(view_start);
+                let hi = old_end.max(row).min(view_end - 1);
+                if lo <= hi {
+                    let (prev_draw, prev_track) = self.begin_viewport_render();
+                    self.redraw_visible_rows(lo - view_start, hi - lo + 1);
+                    self.end_viewport_render(prev_draw, prev_track);
+                }
+            }
+            self.request_present_input();
         }
     }
 
@@ -1049,12 +1543,11 @@ impl VgaWriter {
             if row < end_row {
                 bytes.push(b'\n');
             }
+            if bytes.len() >= CLIPBOARD_CAP {
+                break;
+            }
         }
-        if let Some(mut clip) = CLIPBOARD.try_lock() {
-            let n = bytes.len().min(CLIPBOARD_CAP);
-            clip.0[..n].copy_from_slice(&bytes[..n]);
-            clip.1 = n;
-        }
+        clipboard_store(&bytes);
     }
 
     /// Performs the clear selection operation.
@@ -1070,6 +1563,10 @@ impl VgaWriter {
         if !self.enabled {
             return;
         }
+        self.console_pending = false;
+        self.console_pending_scroll = 0;
+        self.console_dirty_cells.fill(false);
+        self.sb_cache = (usize::MAX, 0, 0);
         let packed = self.pack_color(color);
         let canvas = self.can();
         let (fw, fh) = (canvas.width, canvas.height);
@@ -1082,32 +1579,33 @@ impl VgaWriter {
             self.mark_dirty_rect(0, 0, fw, fh);
             self.col = 0;
             self.row = 0;
+            self.repaint_hud();
             return;
         }
 
         let _ = canvas;
-        // Direct HW path: bulk fill per row.
+        // Direct HW path: one bulk store sequence per row.
         if self.fmt.bpp == 32 {
             let canvas = self.can();
-            let _row_bytes = fw * 4;
+            let pitch = canvas.pitch;
+            let base = canvas.addr;
             for y in 0..fh {
-                let off = y * canvas.pitch;
-                unsafe {
-                    let ptr = canvas.addr.add(off) as *mut u32;
-                    for x in 0..fw {
-                        core::ptr::write_volatile(ptr.add(x), packed);
-                    }
-                }
+                // SAFETY: row `y` of the mapped framebuffer is `fw` pixels wide.
+                self.hw_fill_row(unsafe { base.add(y * pitch) }, packed, fw);
             }
-        } else {
+        } else if self.fmt.bpp == 24 {
+            let canvas = self.can();
+            let pitch = canvas.pitch;
+            let base = canvas.addr;
             for y in 0..fh {
-                for x in 0..fw {
-                    self.write_hw_pixel_packed(x, y, packed);
-                }
+                // SAFETY: row `y` of the mapped framebuffer is `fw` pixels wide.
+                unsafe { super::fastfb::fill_pixels(base.add(y * pitch), 3, packed, fw) };
             }
         }
+        self.hw_fence();
         self.col = 0;
         self.row = 0;
+        self.repaint_hud();
     }
 
     /// Performs the clear operation.
@@ -1186,6 +1684,9 @@ impl VgaWriter {
     }
 
     /// Performs the put pixel raw operation.
+    ///
+    /// Does not mark damage: bulk callers (`draw_line`, `draw_rect`, sprite
+    /// blits, glyphs, `fill_rect`) mark their bounding box once.
     pub(crate) fn put_pixel_raw(&mut self, x: usize, y: usize, color: u32) {
         if !self.enabled {
             return;
@@ -1201,7 +1702,6 @@ impl VgaWriter {
             if let Some(buf) = self.canm().back_buffer.as_mut() {
                 buf[y * fw + x] = color;
             }
-            self.mark_dirty_rect(x, y, 1, 1);
             return;
         }
         let _ = canvas;
@@ -1210,11 +1710,15 @@ impl VgaWriter {
 
     /// Performs the draw pixel operation.
     pub fn draw_pixel(&mut self, x: usize, y: usize, color: RgbColor) {
+        self.render_pending_console();
         self.put_pixel_raw(x, y, self.pack_color(color));
+        self.mark_dirty_rect(x, y, 1, 1);
     }
 
-    /// Performs the draw pixel alpha operation.
-    pub fn draw_pixel_alpha(&mut self, x: usize, y: usize, color: RgbColor, alpha: u8) {
+    /// Blend one pixel in place, without touching the dirty set.
+    ///
+    /// Callers that draw many pixels mark their bounding box once.
+    fn blend_pixel(&mut self, x: usize, y: usize, color: RgbColor, alpha: u8) {
         if !self.enabled
             || alpha == 0
             || x >= self.can().width
@@ -1238,8 +1742,16 @@ impl VgaWriter {
         self.put_pixel_raw(x, y, self.pack_color(blended));
     }
 
+    /// Performs the draw pixel alpha operation.
+    pub fn draw_pixel_alpha(&mut self, x: usize, y: usize, color: RgbColor, alpha: u8) {
+        self.render_pending_console();
+        self.blend_pixel(x, y, color, alpha);
+        self.mark_dirty_rect(x, y, 1, 1);
+    }
+
     /// Performs the draw line operation.
     pub fn draw_line(&mut self, x0: isize, y0: isize, x1: isize, y1: isize, color: RgbColor) {
+        self.render_pending_console();
         let mut x = x0;
         let mut y = y0;
         let dx = (x1 - x0).abs();
@@ -1266,10 +1778,16 @@ impl VgaWriter {
                 y += sy;
             }
         }
+        let bx0 = x0.min(x1).max(0) as usize;
+        let by0 = y0.min(y1).max(0) as usize;
+        let bx1 = x0.max(x1).max(0) as usize;
+        let by1 = y0.max(y1).max(0) as usize;
+        self.mark_dirty_rect(bx0, by0, bx1 - bx0 + 1, by1 - by0 + 1);
     }
 
     /// Performs the draw rect operation.
     pub fn draw_rect(&mut self, x: usize, y: usize, width: usize, height: usize, color: RgbColor) {
+        self.render_pending_console();
         if width == 0 || height == 0 {
             return;
         }
@@ -1283,6 +1801,7 @@ impl VgaWriter {
 
     /// Performs the fill rect operation.
     pub fn fill_rect(&mut self, x: usize, y: usize, width: usize, height: usize, color: RgbColor) {
+        self.render_pending_console();
         let Some((sx, sy, sw, sh)) = self.clipped_rect(x, y, width, height) else {
             return;
         };
@@ -1315,21 +1834,17 @@ impl VgaWriter {
         }
 
         if self.fmt.bpp == 32 {
+            let pitch = self.can().pitch;
+            let base = self.can().addr;
             for py in sy..(sy + sh) {
-                let Some(row_off) = py
-                    .checked_mul(self.can().pitch)
-                    .and_then(|v| v.checked_add(sx * 4))
+                let Some(row_off) = py.checked_mul(pitch).and_then(|v| v.checked_add(sx * 4))
                 else {
                     continue;
                 };
-                let count = sw;
-                unsafe {
-                    let ptr = self.can().addr.add(row_off) as *mut u32;
-                    for i in 0..count {
-                        core::ptr::write_volatile(ptr.add(i), packed);
-                    }
-                }
+                // SAFETY: `row_off` + sw*4 stays inside the row clip computed above.
+                self.hw_fill_row(unsafe { base.add(row_off) }, packed, sw);
             }
+            self.hw_fence();
             return;
         }
 
@@ -1350,6 +1865,7 @@ impl VgaWriter {
         color: RgbColor,
         alpha: u8,
     ) {
+        self.render_pending_console();
         if !self.enabled || width == 0 || height == 0 || alpha == 0 {
             return;
         }
@@ -1357,13 +1873,17 @@ impl VgaWriter {
             self.fill_rect(x, y, width, height, color);
             return;
         }
-        let x_end = core::cmp::min(x.saturating_add(width), self.can().width);
-        let y_end = core::cmp::min(y.saturating_add(height), self.can().height);
-        for py in y..y_end {
-            for px in x..x_end {
-                self.draw_pixel_alpha(px, py, color, alpha);
+        let Some((sx, sy, sw, sh)) = self.clipped_rect(x, y, width, height) else {
+            return;
+        };
+        // Blend without the per-pixel dirty merge, then mark the whole
+        // rectangle once.
+        for py in sy..sy + sh {
+            for px in sx..sx + sw {
+                self.blend_pixel(px, py, color, alpha);
             }
         }
+        self.mark_dirty_rect(sx, sy, sw, sh);
     }
 
     /// Performs the blit rgb operation.
@@ -1375,6 +1895,7 @@ impl VgaWriter {
         src_height: usize,
         pixels: &[RgbColor],
     ) -> bool {
+        self.render_pending_console();
         let len = src_width.saturating_mul(src_height);
         if !self.enabled || src_width == 0 || src_height == 0 || pixels.len() < len {
             return false;
@@ -1389,16 +1910,22 @@ impl VgaWriter {
 
         let fmt = self.fmt;
         if self.draw_to_back_buffer() {
+            let Some((sx, sy, sw, sh)) = self.clipped_rect(dst_x, dst_y, src_width, src_height)
+            else {
+                return true;
+            };
+            let src_x0 = sx - dst_x;
+            let src_y0 = sy - dst_y;
             let fb_width = self.can().width;
             let wrote = self
                 .canm()
                 .back_buffer
                 .as_mut()
                 .map(|buf| {
-                    for row in 0..copy_h {
-                        let src_row = row * src_width;
-                        let dst_row = (dst_y + row) * fb_width + dst_x;
-                        for col in 0..copy_w {
+                    for row in 0..sh {
+                        let src_row = (src_y0 + row) * src_width + src_x0;
+                        let dst_row = (sy + row) * fb_width + sx;
+                        for col in 0..sw {
                             buf[dst_row + col] = fmt.pack_rgb(
                                 pixels[src_row + col].r,
                                 pixels[src_row + col].g,
@@ -1409,7 +1936,7 @@ impl VgaWriter {
                 })
                 .is_some();
             if wrote {
-                self.mark_dirty_rect(dst_x, dst_y, copy_w, copy_h);
+                self.mark_dirty_rect(sx, sy, sw, sh);
                 return true;
             }
         }
@@ -1451,6 +1978,7 @@ impl VgaWriter {
         src_height: usize,
         bytes: &[u8],
     ) -> bool {
+        self.render_pending_console();
         let needed = src_width.saturating_mul(src_height).saturating_mul(3);
         if !self.enabled || src_width == 0 || src_height == 0 || bytes.len() < needed {
             return false;
@@ -1465,16 +1993,22 @@ impl VgaWriter {
 
         let fmt = self.fmt;
         if self.draw_to_back_buffer() {
+            let Some((sx, sy, sw, sh)) = self.clipped_rect(dst_x, dst_y, src_width, src_height)
+            else {
+                return true;
+            };
+            let src_x0 = sx - dst_x;
+            let src_y0 = sy - dst_y;
             let fb_width = self.can().width;
             let wrote = self
                 .canm()
                 .back_buffer
                 .as_mut()
                 .map(|buf| {
-                    for row in 0..copy_h {
-                        let src_base = row * src_width * 3;
-                        let dst_row = (dst_y + row) * fb_width + dst_x;
-                        for col in 0..copy_w {
+                    for row in 0..sh {
+                        let src_base = (src_y0 + row) * src_width * 3 + src_x0 * 3;
+                        let dst_row = (sy + row) * fb_width + sx;
+                        for col in 0..sw {
                             let i = src_base + col * 3;
                             buf[dst_row + col] = fmt.pack_rgb(bytes[i], bytes[i + 1], bytes[i + 2]);
                         }
@@ -1482,7 +2016,7 @@ impl VgaWriter {
                 })
                 .is_some();
             if wrote {
-                self.mark_dirty_rect(dst_x, dst_y, copy_w, copy_h);
+                self.mark_dirty_rect(sx, sy, sw, sh);
                 return true;
             }
         }
@@ -1528,6 +2062,7 @@ impl VgaWriter {
         bytes: &[u8],
         global_alpha: u8,
     ) -> bool {
+        self.render_pending_console();
         let needed = src_width.saturating_mul(src_height).saturating_mul(4);
         if !self.enabled
             || src_width == 0
@@ -1559,13 +2094,11 @@ impl VgaWriter {
                 let a = ((sa as u16 * global_alpha as u16 + 127) / 255) as u8;
                 let dx = sx + col;
                 let dy = sy + row;
-                if a == 255 {
-                    self.put_pixel_raw(dx, dy, self.pack_color(RgbColor::new(r, g, b)));
-                } else if a != 0 {
-                    self.draw_pixel_alpha(dx, dy, RgbColor::new(r, g, b), a);
-                }
+                // One dirty-rect merge for the whole sprite, below.
+                self.blend_pixel(dx, dy, RgbColor::new(r, g, b), a);
             }
         }
+        self.mark_dirty_rect(sx, sy, sw, sh);
         true
     }
 
@@ -1577,6 +2110,7 @@ impl VgaWriter {
         sprite: SpriteRgba<'_>,
         global_alpha: u8,
     ) -> bool {
+        self.render_pending_console();
         self.blit_rgba(
             dst_x,
             dst_y,
@@ -1596,6 +2130,7 @@ impl VgaWriter {
         fg: RgbColor,
         bg: RgbColor,
     ) {
+        self.render_pending_console();
         if !self.enabled {
             return;
         }
@@ -1617,6 +2152,16 @@ impl VgaWriter {
         }
     }
 
+    /// Whether the loaded PSF font has a real glyph for `ch` (as opposed to
+    /// falling back to `?`). Used by the `top` backend to keep box drawing /
+    /// block elements when the font covers them.
+    pub(crate) fn supports_char(&self, ch: char) -> bool {
+        if ch.is_ascii() && (ch as usize) < self.font_info.glyph_count {
+            return true;
+        }
+        self.unicode_glyph(ch as u32).is_some()
+    }
+
     /// Performs the glyph index for char operation.
     pub(crate) fn glyph_index_for_char(&self, ch: char) -> usize {
         if ch.is_ascii() {
@@ -1626,11 +2171,11 @@ impl VgaWriter {
             }
         }
         let cp = ch as u32;
-        if let Some((_, glyph)) = self.unicode_map.iter().find(|(u, _)| *u == cp) {
-            return *glyph;
+        if let Some(glyph) = self.unicode_glyph(cp) {
+            return glyph;
         }
-        if let Some((_, glyph)) = self.unicode_map.iter().find(|(u, _)| *u == ('?' as u32)) {
-            return *glyph;
+        if let Some(glyph) = self.unicode_glyph('?' as u32) {
+            return glyph;
         }
         if ('?' as usize) < self.font_info.glyph_count {
             return '?' as usize;
@@ -1659,7 +2204,14 @@ impl VgaWriter {
         };
         let mask_ptr = mask.as_ptr();
 
+        let clip_x_end = self.clip.x.saturating_add(self.clip.w);
+        let clip_y_end = self.clip.y.saturating_add(self.clip.h);
+        let fully_in_clip = pixel_x >= self.clip.x
+            && pixel_y >= self.clip.y
+            && pixel_x.saturating_add(gw) <= clip_x_end
+            && pixel_y.saturating_add(gh) <= clip_y_end;
         if self.draw_to_back_buffer()
+            && fully_in_clip
             && pixel_x + gw <= self.can().width
             && pixel_y + gh <= self.can().height
         {
@@ -1682,40 +2234,61 @@ impl VgaWriter {
             }
             self.mark_dirty_rect(pixel_x, pixel_y, gw, gh);
         } else {
-            if self.fmt.bpp == 32 {
-                for gy in 0..gh {
-                    if let Some(off) = self.pixel_offset(pixel_x, pixel_y + gy) {
-                        let row_ptr = unsafe { self.can().addr.add(off) } as *mut u32;
-                        for gx in 0..gw {
-                            let idx = gy * gw + gx;
-                            let color = if idx < glyph_pixels && unsafe { *mask_ptr.add(idx) } != 0
-                            {
-                                fg
-                            } else {
-                                bg
-                            };
-                            unsafe {
-                                core::ptr::write_volatile(row_ptr.add(gx), color);
-                            }
-                        }
-                    }
-                }
-            } else {
-                for gy in 0..gh {
+            // Direct (no back buffer): stage each glyph row in a small stack
+            // buffer and emit one sequential wide store (8-byte writes via
+            // `fastfb::store_row`) when the whole row lands inside the clip
+            // and the framebuffer. Partially clipped rows keep the per-pixel
+            // path so clipping stays exact; a glyph is 8..16 px wide, so this
+            // turns a whole cell into a handful of contiguous stores.
+            const MAX_GLYPH_W: usize = 32;
+            let bpp_bytes = self.fmt.bpp as usize / 8;
+            let stride_ok = bpp_bytes == 3 || bpp_bytes == 4;
+            let pitch = self.can().pitch;
+            let fw = self.can().width;
+            let fh = self.can().height;
+            let base = self.can().addr;
+            let clip_x2 = self.clip.x.saturating_add(self.clip.w).min(fw);
+            let clip_y2 = self.clip.y.saturating_add(self.clip.h).min(fh);
+            let full_x = !self.draw_to_back_buffer()
+                && gw <= MAX_GLYPH_W
+                && stride_ok
+                && pixel_x >= self.clip.x
+                && pixel_x.saturating_add(gw) <= clip_x2;
+            let mut row = [0u32; MAX_GLYPH_W];
+            for gy in 0..gh {
+                let y = pixel_y + gy;
+                if full_x && y >= self.clip.y && y < clip_y2 {
                     for gx in 0..gw {
                         let idx = gy * gw + gx;
-                        if idx >= glyph_pixels {
-                            continue;
-                        }
-                        let color = if unsafe { *mask_ptr.add(idx) } != 0 {
+                        row[gx] = if idx < glyph_pixels && unsafe { *mask_ptr.add(idx) } != 0 {
                             fg
                         } else {
                             bg
                         };
-                        self.put_pixel_raw(pixel_x + gx, pixel_y + gy, color);
+                    }
+                    let off = y * pitch + pixel_x * bpp_bytes;
+                    // SAFETY: the row and span were checked to lie inside the
+                    // clip and the mapped framebuffer above.
+                    unsafe {
+                        crate::arch::x86_64::vga::fastfb::store_row(
+                            base.add(off),
+                            bpp_bytes,
+                            &row[..gw],
+                        );
+                    }
+                } else {
+                    for gx in 0..gw {
+                        let idx = gy * gw + gx;
+                        let color = if idx < glyph_pixels && unsafe { *mask_ptr.add(idx) } != 0 {
+                            fg
+                        } else {
+                            bg
+                        };
+                        self.put_pixel_raw(pixel_x + gx, y, color);
                     }
                 }
             }
+            self.hw_fence();
         }
     }
 
@@ -1740,7 +2313,13 @@ impl VgaWriter {
         height: usize,
         bg: u32,
     ) {
+        let clip_x_end = self.clip.x.saturating_add(self.clip.w);
+        let clip_y_end = self.clip.y.saturating_add(self.clip.h);
         if self.draw_to_back_buffer()
+            && pixel_x >= self.clip.x
+            && pixel_y >= self.clip.y
+            && pixel_x.saturating_add(width) <= clip_x_end
+            && pixel_y.saturating_add(height) <= clip_y_end
             && pixel_x + width <= self.can().width
             && pixel_y + height <= self.can().height
         {
@@ -1798,7 +2377,9 @@ impl VgaWriter {
         } else {
             0
         };
-        self.col = last_len.min(self.cols);
+        // Keep the live column addressable: `col == cols` would make the
+        // next character overflow into a new row.
+        self.col = last_len.min(self.cols.saturating_sub(1));
     }
 
     pub(crate) fn selection_colors_for_cell(
@@ -1914,12 +2495,36 @@ impl VgaWriter {
             return;
         }
 
-        for col in 0..cell_count {
-            let px = col.saturating_mul(glyph_w);
-            let cell = unsafe { &*row_ptr.add(col) };
+        // Direct (no back buffer): rasterize cells one by one, but emit runs of
+        // blank cells as a single background row-fill instead of a glyph each.
+        let mut col = 0usize;
+        while col < cell_count {
+            let cell = unsafe { *row_ptr.add(col) };
             let (draw_fg, draw_bg) =
                 self.selection_colors_for_cell(virt_row, col, cell.fg, cell.bg);
-            self.draw_glyph_at_pixel(px, py, cell.ch, draw_fg, draw_bg);
+            if cell.ch == ' ' {
+                let start = col;
+                col += 1;
+                while col < cell_count {
+                    let next = unsafe { *row_ptr.add(col) };
+                    let (_, next_bg) =
+                        self.selection_colors_for_cell(virt_row, col, next.fg, next.bg);
+                    if next.ch != ' ' || next_bg != draw_bg {
+                        break;
+                    }
+                    col += 1;
+                }
+                self.fill_text_span_bg(
+                    start * glyph_w,
+                    py,
+                    (col - start) * glyph_w,
+                    glyph_h,
+                    draw_bg,
+                );
+                continue;
+            }
+            self.draw_glyph_at_pixel(col * glyph_w, py, cell.ch, draw_fg, draw_bg);
+            col += 1;
         }
         if text_w > used_width {
             self.fill_text_span_bg(used_width, py, text_w - used_width, glyph_h, self.bg);
@@ -1940,36 +2545,51 @@ impl VgaWriter {
     }
 
     pub(crate) fn ensure_back_buffer_for_viewport(&mut self) {
-        let canvas = self.can();
-        if canvas.back_buffer.is_none() {
-            let total = canvas.width.saturating_mul(canvas.height);
-            if total > 0 {
-                let mut buf = alloc::vec![0u32; total];
-                // Sync back buffer from hardware so content written directly
-                // (e.g. status bar during boot) survives present().
-                if self.enabled && !canvas.addr.is_null() {
-                    if self.fmt.bpp == 32 {
-                        unsafe {
-                            for y in 0..canvas.height {
-                                core::ptr::copy_nonoverlapping(
-                                    canvas.addr.add(y * canvas.pitch),
-                                    buf.as_mut_ptr().add(y * canvas.width) as *mut u8,
-                                    canvas.width * 4,
-                                );
-                            }
-                        }
-                    } else {
-                        for y in 0..canvas.height {
-                            for x in 0..canvas.width {
-                                buf[y * canvas.width + x] = self.read_hw_pixel_packed(x, y);
-                            }
-                        }
-                    }
+        if self.can().back_buffer.is_some() {
+            return;
+        }
+        let total = self.can().width.saturating_mul(self.can().height);
+        if total == 0 {
+            return;
+        }
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(total).is_err() {
+            // Out of memory: keep drawing directly to the framebuffer instead
+            // of aborting while holding the console lock.
+            return;
+        }
+        let (fw, fh, pitch, addr) = {
+            let canvas = self.can();
+            (canvas.width, canvas.height, canvas.pitch, canvas.addr)
+        };
+        // Sync back buffer from hardware so content written directly
+        // (e.g. status bar during boot) survives present().
+        if !self.enabled || addr.is_null() {
+            buf.resize(total, 0);
+        } else if self.lite_mode() {
+            // Lite mode owns the screen and has just cleared it, so there is
+            // nothing worth preserving. Reading every pixel back from the
+            // (possibly uncached) framebuffer costs a full panel round-trip.
+            buf.resize(total, self.bg);
+        } else if self.fmt.bpp == 32 {
+            buf.resize(total, 0);
+            unsafe {
+                for y in 0..fh {
+                    core::ptr::copy_nonoverlapping(
+                        addr.add(y * pitch),
+                        buf.as_mut_ptr().add(y * fw) as *mut u8,
+                        fw * 4,
+                    );
                 }
-                let _ = canvas;
-                self.canm().back_buffer = Some(buf);
+            }
+        } else {
+            for y in 0..fh {
+                for x in 0..fw {
+                    buf.push(self.read_hw_pixel_packed(x, y));
+                }
             }
         }
+        self.canm().back_buffer = Some(buf);
     }
 
     pub(crate) fn begin_viewport_render(&mut self) -> (bool, bool) {
@@ -2012,6 +2632,7 @@ impl VgaWriter {
     }
 
     pub(crate) fn render_viewport_full(&mut self) {
+        self.render_pending_console();
         let (prev_draw_to_back, prev_track_dirty) = self.begin_viewport_render();
         let text_h = self.text_area_height();
         let text_w = self.can().width.saturating_sub(SCROLLBAR_W);
@@ -2022,6 +2643,7 @@ impl VgaWriter {
         self.end_viewport_render(prev_draw_to_back, prev_track_dirty);
     }
 
+    #[allow(dead_code)] // Retained viewport decoration refresh helper.
     pub(crate) fn refresh_viewport_decorations(&mut self) {
         let (prev_draw_to_back, prev_track_dirty) = self.begin_viewport_render();
         self.finalize_live_view_state();
@@ -2030,6 +2652,7 @@ impl VgaWriter {
     }
 
     pub(crate) fn set_scroll_offset_and_render(&mut self, new_offset: usize) {
+        self.render_pending_console();
         let old_offset = self.scroll_offset;
         self.scroll_offset = new_offset;
         if !self.redraw_from_scrollback_incremental(old_offset) {
@@ -2055,13 +2678,19 @@ impl VgaWriter {
             }
             self.mark_dirty_rect(0, 0, row_width, text_h);
         } else {
+            // Direct mode: move the panel bytes themselves. `ptr::copy`
+            // lowers to `rep movsb`, which degrades badly on uncached MMIO;
+            // 8-byte stores keep the write-combining buffers fed.
             unsafe {
-                core::ptr::copy(
-                    self.can().addr.add(pixels * self.can().pitch),
-                    self.can().addr,
+                let src = self.can().addr.add(pixels * self.can().pitch);
+                let dst = self.can().addr;
+                crate::arch::x86_64::vga::fastfb::copy_forward(
+                    dst,
+                    src,
                     move_rows * self.can().pitch,
                 );
             }
+            self.hw_fence();
         }
         self.fill_rect(0, move_rows, text_w, pixels, self.unpack_color(self.bg));
     }
@@ -2085,12 +2714,15 @@ impl VgaWriter {
             self.mark_dirty_rect(0, 0, row_width, text_h);
         } else {
             unsafe {
-                core::ptr::copy(
-                    self.can().addr,
-                    self.can().addr.add(pixels * self.can().pitch),
+                let src = self.can().addr;
+                let dst = self.can().addr.add(pixels * self.can().pitch);
+                crate::arch::x86_64::vga::fastfb::copy_backward(
+                    dst,
+                    src,
                     move_rows * self.can().pitch,
                 );
             }
+            self.hw_fence();
         }
         self.fill_rect(0, 0, text_w, pixels, self.unpack_color(self.bg));
     }
@@ -2141,17 +2773,38 @@ impl VgaWriter {
         let gw = self.font_info.glyph_w;
         let gh = self.font_info.glyph_h;
         let max_cols = max_width.map(|w| core::cmp::max(1, w / gw));
-        let lines = self.layout_text_lines(text, wrap, max_cols);
 
+        // Same wrapping rules as `layout_text_lines`, counted in place: no
+        // per-line allocation just to measure.
+        let wrap_cols = max_cols.filter(|&c| c > 0);
+        let mut line_count = 0usize;
         let mut max_line_cols = 0usize;
-        for line in &lines {
-            max_line_cols = core::cmp::max(max_line_cols, line.len());
+        let mut current = 0usize;
+        for ch in text.chars() {
+            if ch == '\n' {
+                line_count += 1;
+                max_line_cols = max_line_cols.max(current);
+                current = 0;
+                continue;
+            }
+            if wrap {
+                if let Some(cols) = wrap_cols {
+                    if current >= cols {
+                        line_count += 1;
+                        max_line_cols = max_line_cols.max(current);
+                        current = 0;
+                    }
+                }
+            }
+            current += 1;
         }
+        line_count += 1;
+        max_line_cols = max_line_cols.max(current);
 
         TextMetrics {
             width: max_line_cols * gw,
-            height: lines.len() * gh,
-            lines: lines.len(),
+            height: line_count * gh,
+            lines: line_count,
         }
     }
 
@@ -2163,6 +2816,7 @@ impl VgaWriter {
         text: &str,
         opts: TextOptions,
     ) -> TextMetrics {
+        self.render_pending_console();
         if !self.enabled {
             return TextMetrics {
                 width: 0,
@@ -2217,6 +2871,7 @@ impl VgaWriter {
         layer_w: usize,
         layer_h: usize,
     ) {
+        self.render_pending_console();
         if !self.enabled || layer_w == 0 || layer_h == 0 {
             return;
         }
@@ -2248,6 +2903,7 @@ impl VgaWriter {
     }
 
     /// Performs the draw glyph operation.
+    #[allow(dead_code)] // Retained cell-based glyph drawing helper.
     pub(crate) fn draw_glyph(&mut self, cx: usize, cy: usize, ch: char) {
         let glyph_index = self.glyph_index_for_char(ch);
         self.draw_glyph_index_at_pixel(
@@ -2260,6 +2916,7 @@ impl VgaWriter {
     }
 
     /// Performs the clear row operation.
+    #[allow(dead_code)] // Retained row-clearing helper.
     pub(crate) fn clear_row(&mut self, row: usize) {
         if !self.enabled {
             return;
@@ -2272,13 +2929,16 @@ impl VgaWriter {
         if !self.enabled {
             return;
         }
-        let dy = self.font_info.glyph_h;
-        let text_h = self.text_area_height();
-        if dy >= text_h {
-            self.clear();
-            return;
-        }
-        self.move_text_view_pixels_up(dy);
+        self.console_row_head = (self.console_row_head + 1) % self.rows;
+        self.console_pending_scroll = (self.console_pending_scroll + 1).min(self.rows);
+        let bottom = ((self.console_row_head + self.rows - 1) % self.rows) * self.cols;
+        self.console_cells[bottom..bottom + self.cols].fill(SbCell {
+            ch: ' ',
+            fg: self.fg,
+            bg: self.bg,
+        });
+        self.console_dirty_cells[bottom..bottom + self.cols].fill(true);
+        self.console_pending = true;
         self.row = self.rows - 1;
     }
 
@@ -2288,6 +2948,8 @@ impl VgaWriter {
             return;
         }
         let c = normalize_console_char(c);
+
+        self.console_pending = true;
 
         // Mirror into scrollback (always, even when scrolled back) ========================================
         self.sb_mirror_char(c);
@@ -2302,17 +2964,30 @@ impl VgaWriter {
                 self.col = 0;
                 self.row += 1;
             }
-            '\r' => self.col = 0,
-            '\t' => self.col = (self.col + 4) & !3,
+            '\r' => {
+                // Blank the rest of the line before returning the carriage.
+                while self.col < self.cols {
+                    self.queue_console_glyph(' ');
+                    self.col += 1;
+                }
+                self.col = 0;
+            }
+            '\t' => {
+                let stop = ((self.col + 4) & !3).min(self.cols);
+                while self.col < stop {
+                    self.queue_console_glyph(' ');
+                    self.col += 1;
+                }
+            }
             '\u{8}' => {
                 if self.col > 0 {
                     self.col -= 1;
-                    self.draw_glyph(self.col, self.row, ' ');
+                    self.queue_console_glyph(' ');
                 }
             }
             '\0' => {}
             ch => {
-                self.draw_glyph(self.col, self.row, ch);
+                self.queue_console_glyph(ch);
                 self.col += 1;
             }
         }
@@ -2330,50 +3005,171 @@ impl VgaWriter {
     /// Writes bytes (render only : does NOT present or draw scrollbar).
     /// Call `flush_display()` after a batch of writes to present.
     pub(crate) fn write_bytes(&mut self, s: &str) {
+        // Enter the viewport render path for the duration of the write. The
+        // canvas flags are intentionally left set afterwards: console output
+        // keeps the back-buffer pipeline active for later frames.
         self.begin_viewport_render();
-        // Skip basic ANSI escape sequences to avoid rendering control garbage.
-        let bytes = s.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if b == 0x1B {
-                // ESC : skip CSI sequences: ESC [ ... final_byte
-                if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
-                    i += 2;
-                    while i < bytes.len() {
-                        let c = bytes[i];
-                        i += 1;
-                        if c >= b'@' && c <= b'~' {
-                            break;
-                        }
-                    }
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            // Safe: ASCII bytes 0x20..=0x7E are valid single-char UTF-8.
-            let ch = b as char;
-            self.write_char(ch);
-            i += 1;
+        // Decode UTF-8 properly; swallow ANSI control sequences instead of
+        // rendering their bytes as glyphs. The parser state lives in the
+        // writer so a sequence split across fragments still works.
+        for ch in s.chars() {
+            self.feed_char(ch);
         }
-        if self.draw_to_back_buffer() && self.can().dirty.len != 0 {
+        if self.draw_to_back_buffer() && (self.console_pending || self.can().dirty.len != 0) {
             self.canm().present_pending = true;
         }
     }
 
-    /// Flush: draw scrollbar + present to screen.
-    /// Call after a batch of `write_bytes()` calls to display everything at once.
-    /// NOTE: write_bytes() already called begin_viewport_render(), so we must NOT
-    /// call it again here : that would clear the dirty rects before present().
+    /// Feed one character through the persistent ANSI state machine.
+    fn feed_char(&mut self, ch: char) {
+        match self.ansi {
+            AnsiState::Ground => {
+                if ch == '\u{1b}' {
+                    self.ansi = AnsiState::Esc;
+                } else {
+                    self.write_char(ch);
+                }
+            }
+            AnsiState::Esc => {
+                self.ansi = match ch {
+                    // CSI: ESC [ ... final byte in @..~
+                    '[' => AnsiState::Csi {
+                        params: [0u8; 16],
+                        len: 0,
+                        valid: true,
+                    },
+                    // OSC: ESC ] ... BEL or ESC \
+                    ']' => AnsiState::Osc,
+                    // Two-byte escape or lone ESC: drop both.
+                    _ => AnsiState::Ground,
+                };
+            }
+            AnsiState::Csi {
+                mut params,
+                mut len,
+                mut valid,
+            } => {
+                if ('@'..='~').contains(&ch) {
+                    if valid && ch == 'm' && self.sgr.apply(&params[..len]) {
+                        let (fg, bg) = (self.sgr.fg(), self.sgr.bg());
+                        self.sgr_fg = fg.map(|c| self.pack_color(RgbColor::new(c.r, c.g, c.b)));
+                        self.sgr_bg = bg.map(|c| self.pack_color(RgbColor::new(c.r, c.g, c.b)));
+                    }
+                    self.ansi = AnsiState::Ground;
+                } else {
+                    if ch == ';' || ch.is_ascii_digit() {
+                        if len < params.len() {
+                            params[len] = ch as u8;
+                            len += 1;
+                        } else {
+                            valid = false;
+                        }
+                    } else {
+                        // Intermediates/private markers are not SGR.
+                        valid = false;
+                    }
+                    self.ansi = AnsiState::Csi { params, len, valid };
+                }
+            }
+            AnsiState::Osc => {
+                self.ansi = match ch {
+                    '\u{7}' => AnsiState::Ground,
+                    '\u{1b}' => AnsiState::OscEsc,
+                    _ => AnsiState::Osc,
+                };
+            }
+            AnsiState::OscEsc => {
+                self.ansi = match ch {
+                    '\\' => AnsiState::Ground,
+                    '\u{1b}' => AnsiState::OscEsc,
+                    _ => AnsiState::Osc,
+                };
+            }
+        }
+    }
+
+    /// Publish a pending frame; the cadence gate precedes all rasterization.
     pub(crate) fn flush_display(&mut self) {
-        self.draw_scrollbar_inner();
-        // Force back-buffer mode and dirty tracking for the present cycle.
-        // We do NOT restore prev_draw/prev_track because the caller
-        // (write_bytes) expects dirty rects to survive into the next write.
-        self.canm().draw_to_back = true;
-        self.canm().track_dirty = true;
-        self.end_viewport_render(true, true);
+        if !self.enabled {
+            return;
+        }
+        self.request_present();
+    }
+
+    fn queue_console_glyph(&mut self, ch: char) {
+        if self.row >= self.rows || self.col >= self.cols {
+            return;
+        }
+        let idx = ((self.console_row_head + self.row) % self.rows) * self.cols + self.col;
+        self.console_cells[idx] = SbCell {
+            ch,
+            fg: self.sgr_fg.unwrap_or(self.fg),
+            bg: self.sgr_bg.unwrap_or(self.bg),
+        };
+        self.console_dirty_cells[idx] = true;
+        self.console_pending = true;
+    }
+
+    /// Materialize pending text before a present or an explicit graphics draw.
+    /// No allocations, and at most one pixel scroll regardless of output volume.
+    pub(crate) fn render_pending_console(&mut self) {
+        if !self.enabled || !self.console_pending {
+            return;
+        }
+        // Clear first: drawing primitives below may call this ordering barrier.
+        self.console_pending = false;
+        // Console text is not a widget: a clip rect set by a UI panel must not
+        // swallow the pending log lines.
+        let saved_clip = self.clip;
+        let (full_w, full_h) = {
+            let canvas = self.can();
+            (canvas.width, canvas.height)
+        };
+        self.clip = ClipRect {
+            x: 0,
+            y: 0,
+            w: full_w,
+            h: full_h,
+        };
+        let text_visible = self.cursor.tc_visible;
+        if text_visible {
+            self.text_cursor_erase_hw();
+        }
+        let scroll = core::mem::take(&mut self.console_pending_scroll);
+        if scroll != 0 {
+            self.move_text_view_pixels_up(scroll * self.font_info.glyph_h);
+        }
+        for row in 0..self.rows {
+            let start = ((self.console_row_head + row) % self.rows) * self.cols;
+            for col in 0..self.cols {
+                let idx = start + col;
+                if !core::mem::replace(&mut self.console_dirty_cells[idx], false) {
+                    continue;
+                }
+                let cell = self.console_cells[idx];
+                self.draw_glyph_at_pixel(
+                    col * self.font_info.glyph_w,
+                    row * self.font_info.glyph_h,
+                    cell.ch,
+                    cell.fg,
+                    cell.bg,
+                );
+            }
+        }
+        if !self.lite_mode() {
+            // The scrollbar strip repaints the full right edge on every frame;
+            // lite mode is a plain log console with no scrollback UI.
+            self.draw_scrollbar_inner();
+        }
+        // Compose overlays into the completed frame, before present copies it.
+        if text_visible {
+            // The cursor must follow the text written since the last frame.
+            self.cursor.tc_col = self.col.min(self.cols.saturating_sub(1));
+            self.cursor.tc_row = self.row.min(self.rows.saturating_sub(1));
+            self.text_cursor_save_hw();
+            self.text_cursor_draw_hw();
+        }
+        self.clip = saved_clip;
     }
 
     // =============================================================
@@ -2385,20 +3181,26 @@ impl VgaWriter {
     /// Mirror a typed character into the scrollback buffer.
     pub(crate) fn sb_mirror_char(&mut self, c: char) {
         let cols = self.cols;
-        let fg = self.fg;
-        let bg = self.bg;
+        // Mirror the colours actually shown on screen: ANSI overrides win
+        // over the base palette, as they do in `queue_console_glyph`.
+        let fg = self.sgr_fg.unwrap_or(self.fg);
+        let bg = self.sgr_bg.unwrap_or(self.bg);
         let rows = self.rows;
         self.sb.mirror_char(c, cols, fg, bg, rows);
     }
 
     /// Keep the scrollback buffer within MAX_SCROLLBACK + rows.
     #[inline]
+    #[allow(dead_code)] // Retained scrollback trimming helper.
     pub(crate) fn sb_trim(&mut self) {
         let rows = self.rows;
         self.sb.trim(rows);
     }
 
     /// Draw (or refresh) the scrollbar strip on the right edge of the text area.
+    ///
+    /// Only the union of the old and new thumb boxes is repainted, and nothing
+    /// is touched at all while `(total, offset, rows)` is unchanged.
     pub(crate) fn draw_scrollbar_inner(&mut self) {
         if !self.enabled || self.can().width == 0 {
             return;
@@ -2407,37 +3209,63 @@ impl VgaWriter {
         if text_h == 0 {
             return;
         }
+
+        fn geometry(
+            total: usize,
+            offset: usize,
+            view_rows: usize,
+            text_h: usize,
+        ) -> (usize, usize, bool) {
+            if total <= view_rows {
+                // Not enough content to scroll: full-height thumb with border.
+                return (0, text_h, true);
+            }
+            let max_offset = total - view_rows;
+            let thumb_h = ((text_h * view_rows) / total).max(6).min(text_h);
+            let avail = text_h.saturating_sub(thumb_h);
+            // offset 0 = thumb at bottom; max_offset = thumb at top
+            let thumb_y = if offset == 0 || avail == 0 {
+                avail
+            } else {
+                avail - (avail * offset / max_offset)
+            };
+            (thumb_y, thumb_h, false)
+        }
+
+        let total = self.sb.rows.len() + 1; // +1 accounts for current partial row
+        let key = (total, self.scroll_offset, self.rows);
+        if key == self.sb_cache {
+            return;
+        }
+        let old_key = core::mem::replace(&mut self.sb_cache, key);
+
         let sb_x = self.can().width.saturating_sub(SCROLLBAR_W);
         let sb_w = SCROLLBAR_W;
-        let total = self.sb.rows.len() + 1; // +1 accounts for current partial row
         let track_color = self.unpack_color(self.fmt.pack_rgb(0x22, 0x28, 0x38));
         let thumb_color = self.unpack_color(self.fmt.pack_rgb(0x58, 0x72, 0xA0));
         let thumb_hi_color = self.unpack_color(self.fmt.pack_rgb(0x80, 0xA0, 0xC8));
 
-        if total <= self.rows {
-            // Not enough content to scroll: full-height thumb with border.
-            self.fill_rect(sb_x, 0, sb_w, text_h, track_color);
+        // Sentinel (never drawn) or same geometry class: cover the whole strip.
+        let (old_y, old_h) = if old_key.0 == usize::MAX {
+            (0, text_h)
+        } else {
+            let (y, h, _) = geometry(old_key.0, old_key.1, old_key.2, text_h);
+            (y, h)
+        };
+        let (new_y, new_h, new_full) = geometry(total, self.scroll_offset, self.rows, text_h);
+
+        let top = old_y.min(new_y);
+        let bottom = (old_y + old_h).max(new_y + new_h).min(text_h);
+        if bottom > top {
+            // Erase the union of old/new thumb boxes back to the track.
+            self.fill_rect(sb_x, top, sb_w, bottom - top, track_color);
+        }
+        if new_full {
             if sb_w > 2 && text_h > 2 {
                 self.fill_rect(sb_x + 1, 1, sb_w - 2, text_h - 2, thumb_hi_color);
             }
-            return;
-        }
-
-        let max_offset = total.saturating_sub(self.rows);
-        let thumb_h = ((text_h * self.rows) / total).max(6);
-        let avail = text_h.saturating_sub(thumb_h);
-        // offset 0 = thumb at bottom; max_offset = thumb at top
-        let thumb_y = if self.scroll_offset == 0 || avail == 0 {
-            avail // = text_h - thumb_h (bottom)
-        } else {
-            avail - (avail * self.scroll_offset / max_offset)
-        };
-
-        // Draw track background
-        self.fill_rect(sb_x, 0, sb_w, text_h, track_color);
-        // Draw thumb
-        if thumb_h > 0 && thumb_h < text_h {
-            self.fill_rect(sb_x, thumb_y, sb_w, thumb_h, thumb_color);
+        } else if new_h > 0 && new_h < text_h {
+            self.fill_rect(sb_x, new_y, sb_w, new_h, thumb_color);
         }
     }
 
@@ -2484,9 +3312,15 @@ impl VgaWriter {
         if !self.enabled {
             return;
         }
+        self.scroll_anim_target = None;
         let total = self.sb.rows.len() + 1;
         let max_off = total.saturating_sub(self.rows);
-        self.set_scroll_offset_and_render((self.scroll_offset + lines).min(max_off));
+        let new = (self.scroll_offset + lines).min(max_off);
+        if new == self.scroll_offset {
+            return;
+        }
+        self.set_scroll_offset_and_render(new);
+        self.request_present_input();
     }
 
     /// Scroll the view down (forward, toward live) by `lines` lines.
@@ -2494,11 +3328,64 @@ impl VgaWriter {
         if !self.enabled {
             return;
         }
-        self.set_scroll_offset_and_render(self.scroll_offset.saturating_sub(lines));
+        self.scroll_anim_target = None;
+        let new = self.scroll_offset.saturating_sub(lines);
+        if new == self.scroll_offset {
+            return;
+        }
+        self.set_scroll_offset_and_render(new);
+        self.request_present_input();
+    }
+
+    /// Request an eased scroll of `lines` (positive = history back, offset grows).
+    ///
+    /// Only stores the absolute target; [`Self::tick_scroll_anim`] applies it
+    /// one line per tick so the mouse wheel glides instead of jumping. Used by
+    /// the wheel only: keyboard, scrollbar and shell scrolling stay instant.
+    pub(crate) fn request_scroll_delta(&mut self, lines: isize) {
+        if !self.enabled || lines == 0 {
+            return;
+        }
+        let total = self.sb.rows.len() + 1;
+        let max_off = total.saturating_sub(self.rows);
+        let current = self.scroll_anim_target.unwrap_or(self.scroll_offset);
+        let target = (current as isize)
+            .saturating_add(lines)
+            .clamp(0, max_off as isize) as usize;
+        self.scroll_anim_target = if target == self.scroll_offset {
+            None
+        } else {
+            Some(target)
+        };
+    }
+
+    /// Advance the eased wheel scroll by one line.
+    ///
+    /// Returns `true` when the view moved, so the frame presenter can publish
+    /// it. A wheel notch of `LINES_PER_NOTCH` lines settles in that many ticks.
+    pub(crate) fn tick_scroll_anim(&mut self) -> bool {
+        let Some(target) = self.scroll_anim_target else {
+            return false;
+        };
+        if target == self.scroll_offset {
+            self.scroll_anim_target = None;
+            return false;
+        }
+        let next = if target > self.scroll_offset {
+            self.scroll_offset + 1
+        } else {
+            self.scroll_offset - 1
+        };
+        if next == target {
+            self.scroll_anim_target = None;
+        }
+        self.set_scroll_offset_and_render(next);
+        true
     }
 
     /// Immediately return to the live (bottom) view.
     pub fn scroll_to_live(&mut self) {
+        self.scroll_anim_target = None;
         if self.scroll_offset == 0 {
             return;
         }
@@ -2511,6 +3398,7 @@ impl VgaWriter {
         if !self.enabled {
             return;
         }
+        self.scroll_anim_target = None;
         let sb_x = self.can().width.saturating_sub(SCROLLBAR_W);
         if px_x < sb_x {
             return;
@@ -2527,7 +3415,12 @@ impl VgaWriter {
         // py = 0 => top = oldest = max_offset; py = text_h - 1 => bottom = 0
         let py = px_y.min(text_h - 1);
         let offset = max_off * (text_h - 1 - py) / (text_h - 1);
-        self.set_scroll_offset_and_render(offset.min(max_off));
+        let offset = offset.min(max_off);
+        if offset == self.scroll_offset {
+            return;
+        }
+        self.set_scroll_offset_and_render(offset);
+        self.request_present_input();
     }
 
     /// Drag the scrollbar thumb to vertical pixel `px_y`.
@@ -2539,6 +3432,7 @@ impl VgaWriter {
         if !self.enabled {
             return;
         }
+        self.scroll_anim_target = None;
         let text_h = self.text_area_height();
         if text_h <= 1 {
             return;
@@ -2551,7 +3445,12 @@ impl VgaWriter {
         // py = 0 -> top = oldest = max_offset; py = text_h - 1 -> bottom = 0
         let py = px_y.min(text_h - 1);
         let offset = max_off * (text_h - 1 - py) / (text_h - 1);
-        self.set_scroll_offset_and_render(offset.min(max_off));
+        let offset = offset.min(max_off);
+        if offset == self.scroll_offset {
+            return;
+        }
+        self.set_scroll_offset_and_render(offset);
+        self.request_present_input();
     }
 
     /// Returns `true` if the pixel coordinates fall within the scrollbar strip.

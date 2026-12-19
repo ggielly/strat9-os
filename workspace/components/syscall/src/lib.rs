@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 #![no_std]
 
 // Architecture-specific definitions
@@ -438,6 +460,48 @@ pub mod call {
         unsafe { syscall0(number::SYS_PROC_YIELD) }
     }
 
+    /// Change the calling task's scheduling policy and priority.
+    ///
+    /// `policy` is one of `number::SCHED_POLICY_{FAIR,RR,FIFO,IDLE}`.
+    /// `priority` is a Nice value (-20..=19) for Fair, an RT priority
+    /// (0..=99) for RR/FIFO, and ignored for Idle. Becoming real-time
+    /// requires silo-admin capability.
+    pub fn sched_set(policy: u32, priority: i32) -> error::Result<usize> {
+        unsafe {
+            syscall2(
+                number::SYS_SCHED_SET,
+                policy as usize,
+                priority as u32 as usize,
+            )
+        }
+    }
+
+    /// Read the calling task's policy/priority as
+    /// `policy | (priority_byte << 32)`. Fair priority is Nice + 20.
+    pub fn sched_get() -> error::Result<usize> {
+        unsafe { syscall0(number::SYS_SCHED_GET) }
+    }
+
+    /// Set the calling task's soft CPU affinity mask (`0` = all CPUs).
+    pub fn sched_setaffinity(mask: u64) -> error::Result<usize> {
+        unsafe { syscall1(number::SYS_SCHED_SETAFFINITY, mask as usize) }
+    }
+
+    /// Read the calling task's soft CPU affinity mask.
+    pub fn sched_getaffinity() -> error::Result<usize> {
+        unsafe { syscall0(number::SYS_SCHED_GETAFFINITY) }
+    }
+
+    /// Fill `info` with scheduling statistics for the calling task.
+    pub fn sched_info(info: &mut data::SchedInfo) -> error::Result<usize> {
+        unsafe {
+            syscall1(
+                number::SYS_SCHED_INFO,
+                info as *mut data::SchedInfo as usize,
+            )
+        }
+    }
+
     /// Fork the current process.
     ///
     /// Returns child PID in parent, and 0 in child.
@@ -638,9 +702,42 @@ pub mod call {
         unsafe { syscall2(number::SYS_HANDLE_WAIT, handle, timeout_ns) }
     }
 
+    /// Wait for readiness on handles and fds at once (`SYS_HANDLE_WAIT_MANY`).
+    ///
+    /// Returns the index of the first ready entry (its `revents` is written
+    /// back), or `Err(Error::TimedOut)` when `timeout_ns` expires.
+    pub fn handle_wait_many(
+        sources: &mut [data::WaitSource],
+        timeout_ns: u64,
+    ) -> error::Result<usize> {
+        unsafe {
+            syscall3(
+                number::SYS_HANDLE_WAIT_MANY,
+                sources.as_mut_ptr() as usize,
+                sources.len(),
+                timeout_ns as usize,
+            )
+        }
+    }
+
     /// Grant a capability handle to another process.
     pub fn handle_grant(handle: usize, target_pid: usize) -> error::Result<usize> {
         unsafe { syscall2(number::SYS_HANDLE_GRANT, handle, target_pid) }
+    }
+
+    /// Grant a capability to the owner of `endpoint`, narrowed to `rights`.
+    ///
+    /// The target is the kernel-resolved owner of the IPC port, so no PID is
+    /// trusted and a reused PID cannot receive the handle.
+    pub fn handle_grant_to(handle: usize, endpoint: usize, rights: u32) -> error::Result<usize> {
+        unsafe {
+            syscall3(
+                number::SYS_HANDLE_GRANT_TO,
+                handle,
+                endpoint,
+                rights as usize,
+            )
+        }
     }
 
     /// Revoke a capability handle.
@@ -716,6 +813,19 @@ pub mod call {
         }
     }
 
+    /// Pin a mapped range in memory (`mlock`).
+    ///
+    /// Keeps the backing blocks alive until [`munlock`], `munmap`, or process
+    /// teardown. Fails if the range is not fully mapped.
+    pub fn mlock(addr: usize, len: usize) -> error::Result<usize> {
+        unsafe { syscall2(number::SYS_MLOCK, addr, len) }
+    }
+
+    /// Release pins installed by [`mlock`].
+    pub fn munlock(addr: usize, len: usize) -> error::Result<usize> {
+        unsafe { syscall2(number::SYS_MUNLOCK, addr, len) }
+    }
+
     // ===========================================================================
     // IPC : Ports (block 200-211)
     // ===========================================================================
@@ -738,6 +848,36 @@ pub mod call {
         }
     }
 
+    /// Send a message through an IPC port, giving up after `timeout_ns`
+    /// (`0` = wait forever). Returns `Error::TimedOut` on expiry.
+    pub fn ipc_send_timeout(
+        port_handle: usize,
+        msg: &data::IpcMessage,
+        timeout_ns: usize,
+    ) -> error::Result<usize> {
+        unsafe {
+            syscall3(
+                number::SYS_IPC_SEND_TIMEOUT,
+                port_handle,
+                msg as *const data::IpcMessage as usize,
+                timeout_ns,
+            )
+        }
+    }
+
+    /// Send a message through an IPC port without blocking.
+    ///
+    /// Returns `Err(Error::Again)` if the port queue is full.
+    pub fn ipc_try_send(port_handle: usize, msg: &data::IpcMessage) -> error::Result<usize> {
+        unsafe {
+            syscall2(
+                number::SYS_IPC_TRY_SEND,
+                port_handle,
+                msg as *const data::IpcMessage as usize,
+            )
+        }
+    }
+
     /// Receive a message from an IPC port (blocking).
     pub fn ipc_recv(port_handle: usize, msg: &mut data::IpcMessage) -> error::Result<usize> {
         unsafe {
@@ -745,6 +885,24 @@ pub mod call {
                 number::SYS_IPC_RECV,
                 port_handle,
                 msg as *mut data::IpcMessage as usize,
+            )
+        }
+    }
+
+    /// Receive a message from an IPC port, giving up after `timeout_ns`
+    /// (`0` = wait forever). Returns `Error::TimedOut` on expiry, and
+    /// `Error::Pipe` if the port's owner is gone.
+    pub fn ipc_recv_timeout(
+        port_handle: usize,
+        msg: &mut data::IpcMessage,
+        timeout_ns: usize,
+    ) -> error::Result<usize> {
+        unsafe {
+            syscall3(
+                number::SYS_IPC_RECV_TIMEOUT,
+                port_handle,
+                msg as *mut data::IpcMessage as usize,
+                timeout_ns,
             )
         }
     }
@@ -778,6 +936,25 @@ pub mod call {
                 number::SYS_IPC_CALL,
                 port_handle,
                 msg as *mut data::IpcMessage as usize,
+            )
+        }
+    }
+
+    /// Send a message and wait at most `timeout_ns` for the reply
+    /// (`0` = wait forever). The deadline covers both the blocking send and
+    /// the reply wait. On timeout the reply slot is closed and a late server
+    /// reply fails with `Error::Pipe`.
+    pub fn ipc_call_timeout(
+        port_handle: usize,
+        msg: &mut data::IpcMessage,
+        timeout_ns: usize,
+    ) -> error::Result<usize> {
+        unsafe {
+            syscall3(
+                number::SYS_IPC_CALL_TIMEOUT,
+                port_handle,
+                msg as *mut data::IpcMessage as usize,
+                timeout_ns,
             )
         }
     }
@@ -854,6 +1031,23 @@ pub mod call {
         }
     }
 
+    /// Send a message into a channel, giving up after `timeout_ns`
+    /// (`0` = wait forever).
+    pub fn chan_send_timeout(
+        chan_handle: usize,
+        msg: &data::IpcMessage,
+        timeout_ns: usize,
+    ) -> error::Result<usize> {
+        unsafe {
+            syscall3(
+                number::SYS_CHAN_SEND_TIMEOUT,
+                chan_handle,
+                msg as *const data::IpcMessage as usize,
+                timeout_ns,
+            )
+        }
+    }
+
     /// Receive a message from a channel (blocking if empty).
     pub fn chan_recv(chan_handle: usize, msg: &mut data::IpcMessage) -> error::Result<usize> {
         unsafe {
@@ -861,6 +1055,23 @@ pub mod call {
                 number::SYS_CHAN_RECV,
                 chan_handle,
                 msg as *mut data::IpcMessage as usize,
+            )
+        }
+    }
+
+    /// Receive a message from a channel, giving up after `timeout_ns`
+    /// (`0` = wait forever).
+    pub fn chan_recv_timeout(
+        chan_handle: usize,
+        msg: &mut data::IpcMessage,
+        timeout_ns: usize,
+    ) -> error::Result<usize> {
+        unsafe {
+            syscall3(
+                number::SYS_CHAN_RECV_TIMEOUT,
+                chan_handle,
+                msg as *mut data::IpcMessage as usize,
+                timeout_ns,
             )
         }
     }
@@ -881,6 +1092,35 @@ pub mod call {
     /// Close and destroy a channel.
     pub fn chan_close(chan_handle: usize) -> error::Result<usize> {
         unsafe { syscall1(number::SYS_CHAN_CLOSE, chan_handle) }
+    }
+
+    // ===========================================================================
+    // IPC : Semaphores (block 230-235)
+    // ===========================================================================
+
+    /// Create a counting semaphore with `initial` tokens.
+    pub fn sem_create(initial: usize) -> error::Result<usize> {
+        unsafe { syscall1(number::SYS_SEM_CREATE, initial) }
+    }
+
+    /// Wait (decrement) a semaphore, blocking while it is zero.
+    pub fn sem_wait(handle: usize) -> error::Result<usize> {
+        unsafe { syscall1(number::SYS_SEM_WAIT, handle) }
+    }
+
+    /// Wait on a semaphore with a timeout in nanoseconds (`0` = forever).
+    pub fn sem_wait_timeout(handle: usize, timeout_ns: usize) -> error::Result<usize> {
+        unsafe { syscall2(number::SYS_SEM_WAIT_TIMEOUT, handle, timeout_ns) }
+    }
+
+    /// Post (increment) a semaphore.
+    pub fn sem_post(handle: usize) -> error::Result<usize> {
+        unsafe { syscall1(number::SYS_SEM_POST, handle) }
+    }
+
+    /// Close a semaphore handle.
+    pub fn sem_close(handle: usize) -> error::Result<usize> {
+        unsafe { syscall1(number::SYS_SEM_CLOSE, handle) }
     }
 
     /// Enumerate PCI devices matching `criteria`.
@@ -1038,6 +1278,131 @@ pub mod call {
         unsafe { syscall2(number::SYS_NET_INFO, info_type, buf_ptr) }
     }
 
+    /// Open the default NIC and install a `Nic` capability.
+    pub fn net_open() -> error::Result<usize> {
+        unsafe { syscall1(number::SYS_NET_OPEN, 0) }
+    }
+
+    /// Map the shared queue region of `dev`.
+    pub fn net_queue_map(
+        dev: usize,
+        qid: usize,
+        out: &mut strat9_abi::net::NetQueueMap,
+    ) -> error::Result<usize> {
+        unsafe {
+            syscall3(
+                number::SYS_NET_QUEUE_MAP,
+                dev,
+                qid,
+                out as *mut strat9_abi::net::NetQueueMap as usize,
+            )
+        }
+    }
+
+    /// Ring the TX doorbell of `qid`.
+    pub fn net_kick(dev: usize, qid: usize) -> error::Result<usize> {
+        unsafe { syscall2(number::SYS_NET_KICK, dev, qid) }
+    }
+
+    /// Bind a queue IRQ to an IPC port.
+    pub fn net_irq_bind(dev: usize, qid: usize, port: usize) -> error::Result<usize> {
+        unsafe { syscall3(number::SYS_NET_IRQ_BIND, dev, qid, port) }
+    }
+
+    /// Query link state.
+    pub fn net_link(dev: usize, out: &mut strat9_abi::net::NetLinkInfo) -> error::Result<usize> {
+        unsafe {
+            syscall2(
+                number::SYS_NET_LINK,
+                dev,
+                out as *mut strat9_abi::net::NetLinkInfo as usize,
+            )
+        }
+    }
+
+    /// Receive a batch of frames.
+    pub fn net_rx_batch(
+        dev: usize,
+        frames: &mut [strat9_abi::net::NetFrame],
+    ) -> error::Result<usize> {
+        unsafe {
+            syscall3(
+                number::SYS_NET_RX_BATCH,
+                dev,
+                frames.as_mut_ptr() as usize,
+                frames.len(),
+            )
+        }
+    }
+
+    /// Transmit a batch of frames.
+    pub fn net_tx_batch(dev: usize, frames: &[strat9_abi::net::NetFrame]) -> error::Result<usize> {
+        unsafe {
+            syscall3(
+                number::SYS_NET_TX_BATCH,
+                dev,
+                frames.as_ptr() as usize,
+                frames.len(),
+            )
+        }
+    }
+
+    /// Query queue features and statistics.
+    pub fn net_queue_info(
+        dev: usize,
+        qid: usize,
+        out: &mut strat9_abi::net::NetQueueInfo,
+    ) -> error::Result<usize> {
+        unsafe {
+            syscall3(
+                number::SYS_NET_QUEUE_INFO,
+                dev,
+                qid,
+                out as *mut strat9_abi::net::NetQueueInfo as usize,
+            )
+        }
+    }
+
+    /// Wait for or poll a queue event.
+    pub fn net_event_wait(dev: usize, qid: usize, timeout_ns: usize) -> error::Result<usize> {
+        unsafe { syscall3(number::SYS_NET_EVENT_WAIT, dev, qid, timeout_ns) }
+    }
+
+    /// Get or set negotiated features.
+    pub fn net_features(dev: usize, mask: usize, set: usize) -> error::Result<usize> {
+        unsafe { syscall3(number::SYS_NET_FEATURES, dev, mask, set) }
+    }
+
+    /// Publish TX descriptors and kick.
+    pub fn net_tx_publish(dev: usize, qid: usize) -> error::Result<usize> {
+        unsafe { syscall2(number::SYS_NET_TX_PUBLISH, dev, qid) }
+    }
+
+    /// Drain one device hotplug/link event.
+    pub fn net_device_event(out: &mut strat9_abi::net::NetEvent) -> error::Result<usize> {
+        unsafe {
+            syscall1(
+                number::SYS_NET_DEVICE_EVENT,
+                out as *mut strat9_abi::net::NetEvent as usize,
+            )
+        }
+    }
+
+    /// Quiesce a device.
+    pub fn net_quiesce(dev: usize) -> error::Result<usize> {
+        unsafe { syscall1(number::SYS_NET_QUIESCE, dev) }
+    }
+
+    /// Resume a device.
+    pub fn net_resume(dev: usize) -> error::Result<usize> {
+        unsafe { syscall1(number::SYS_NET_RESUME, dev) }
+    }
+
+    /// Unmap a shared queue region (hot-restart cleanup).
+    pub fn net_queue_unmap(dev: usize, qid: usize) -> error::Result<usize> {
+        unsafe { syscall2(number::SYS_NET_QUEUE_UNMAP, dev, qid) }
+    }
+
     // ========================================================================
     // Volumes / block devices (block 420-422)
     // ========================================================================
@@ -1106,6 +1471,64 @@ pub mod call {
     }
 
     // ========================================================================
+    // Kernel tracing (block 602-603)
+    // ========================================================================
+
+    /// Configure the kernel trace mask. Requires silo-admin capability.
+    ///
+    /// Returns the previous mask.
+    pub fn trace_set_mask(mask: u64) -> error::Result<usize> {
+        unsafe {
+            syscall2(
+                number::SYS_TRACE_CTL,
+                number::TRACE_CTL_SET_MASK as usize,
+                mask as usize,
+            )
+        }
+    }
+
+    /// Read the current kernel trace mask (silo-admin only).
+    pub fn trace_get_mask() -> error::Result<usize> {
+        unsafe {
+            syscall2(
+                number::SYS_TRACE_CTL,
+                number::TRACE_CTL_GET_MASK as usize,
+                0,
+            )
+        }
+    }
+
+    /// Clear all kernel trace rings (silo-admin only).
+    pub fn trace_clear() -> error::Result<usize> {
+        unsafe { syscall2(number::SYS_TRACE_CTL, number::TRACE_CTL_CLEAR as usize, 0) }
+    }
+
+    /// Read global trace statistics (silo-admin only).
+    pub fn trace_stats(out: &mut data::TraceStats) -> error::Result<usize> {
+        unsafe {
+            syscall2(
+                number::SYS_TRACE_CTL,
+                number::TRACE_CTL_STATS as usize,
+                out as *mut data::TraceStats as usize,
+            )
+        }
+    }
+
+    /// Copy trace records into `out` (silo-admin only).
+    ///
+    /// Returns the number of records written.
+    pub fn trace_read(out: &mut [data::TraceRecord]) -> error::Result<usize> {
+        unsafe {
+            syscall3(
+                number::SYS_TRACE_READ,
+                out.as_mut_ptr() as usize,
+                out.len(),
+                0,
+            )
+        }
+    }
+
+    // ========================================================================
     // Module management (block 700-703)
     // ========================================================================
 
@@ -1151,6 +1574,31 @@ pub mod call {
         unsafe { syscall2(number::SYS_SILO_CONFIG, silo_id, config_ptr) }
     }
 
+    /// Grant per-subsystem access (PATH/IRQ/PCI/DMA) to a silo.
+    ///
+    /// An empty slice is a no-op and does not enter the kernel.
+    pub fn silo_grant(silo_handle: usize, grants: &[data::SiloGrantDesc]) -> error::Result<usize> {
+        if grants.is_empty() {
+            return Ok(0);
+        }
+        unsafe {
+            syscall3(
+                number::SYS_SILO_GRANT,
+                silo_handle,
+                grants.as_ptr() as usize,
+                grants.len(),
+            )
+        }
+    }
+
+    /// Clear every grant of a silo so a stopped silo can replace its set.
+    ///
+    /// Admin-only; rejected with `InvalidArgument` while the silo is running
+    /// or paused.
+    pub fn silo_grant_reset(silo_handle: usize) -> error::Result<usize> {
+        unsafe { syscall1(number::SYS_SILO_GRANT_RESET, silo_handle) }
+    }
+
     /// Attach a loaded kernel module to a silo.
     pub fn silo_attach_module(silo_id: usize, module_id: usize) -> error::Result<usize> {
         unsafe { syscall2(number::SYS_SILO_ATTACH_MODULE, silo_id, module_id) }
@@ -1181,6 +1629,16 @@ pub mod call {
     /// Force-kill a silo and all its processes.
     pub fn silo_kill(silo_id: usize) -> error::Result<usize> {
         unsafe { syscall1(number::SYS_SILO_KILL, silo_id) }
+    }
+
+    /// Destroy a silo and release the resources it owns.
+    ///
+    /// The silo must be quiescent: no running task may remain, and it must not
+    /// be in the running state. The kernel removes it from the silo table and
+    /// drops its attached module. Returns the destroyed SID. Requires the silo
+    /// admin capability.
+    pub fn silo_destroy(silo_id: usize) -> error::Result<usize> {
+        unsafe { syscall1(number::SYS_SILO_DESTROY, silo_id) }
     }
 
     /// Dequeue the next event from a silo's event queue.
@@ -1236,6 +1694,22 @@ pub mod call {
     pub fn abi_version() -> error::Result<(u16, u16)> {
         let raw = unsafe { syscall0(number::SYS_ABI_VERSION) }?;
         Ok(((raw >> 16) as u16, raw as u16))
+    }
+
+    /// Read the kernel boot command line.
+    ///
+    /// Copies up to `buf.len()` bytes into `buf` and returns the full command
+    /// line length. The bytes are not NUL-terminated; the return value lets the
+    /// caller detect truncation.
+    pub fn getcmdline(buf: &mut [u8]) -> error::Result<usize> {
+        unsafe { syscall2(number::SYS_GETCMDLINE, buf.as_mut_ptr() as usize, buf.len()) }
+    }
+
+    /// Reboot (`how == 0`) or power off (`how == 1`) the machine.
+    ///
+    /// Only returns on failure.
+    pub fn reboot(how: u32) -> error::Result<usize> {
+        unsafe { syscall1(number::SYS_REBOOT, how as usize) }
     }
 
     // ========================================================================
@@ -1360,5 +1834,155 @@ pub mod call {
 
         // --- Terminate ---
         exit(255)
+    }
+
+    // =======================================================================
+    // IOMMU control (block 440-459)
+    // =======================================================================
+
+    /// Query the platform IOMMU summary.
+    pub fn iommu_info(out: &mut ::strat9_abi::iommu::IommuInfo) -> error::Result<usize> {
+        unsafe { syscall1(number::SYS_IOMMU_INFO, out as *mut _ as usize) }
+    }
+
+    /// Create (or look up) the domain bound to `sbdf`.
+    pub fn iommu_domain_create(sbdf: u32) -> error::Result<usize> {
+        unsafe { syscall1(number::SYS_IOMMU_DOMAIN_CREATE, sbdf as usize) }
+    }
+
+    /// Destroy a domain handle.
+    pub fn iommu_domain_destroy(handle: usize) -> error::Result<usize> {
+        unsafe { syscall1(number::SYS_IOMMU_DOMAIN_DESTROY, handle) }
+    }
+
+    /// Map one range into a domain.
+    pub fn iommu_map(
+        handle: usize,
+        desc: &::strat9_abi::iommu::IommuMapDesc,
+    ) -> error::Result<usize> {
+        unsafe { syscall2(number::SYS_IOMMU_MAP, handle, desc as *const _ as usize) }
+    }
+
+    /// Remove a range from a domain.
+    pub fn iommu_unmap(handle: usize, iova: u64, len: u64) -> error::Result<usize> {
+        unsafe { syscall3(number::SYS_IOMMU_UNMAP, handle, iova as usize, len as usize) }
+    }
+
+    /// Software IOVA translation.
+    pub fn iommu_translate(handle: usize, iova: u64) -> error::Result<usize> {
+        unsafe { syscall2(number::SYS_IOMMU_TRANSLATE, handle, iova as usize) }
+    }
+
+    /// Try to enable hardware translation.
+    pub fn iommu_activate() -> error::Result<usize> {
+        unsafe { syscall0(number::SYS_IOMMU_ACTIVATE) }
+    }
+
+    /// Query one domain.
+    pub fn iommu_domain_info(
+        handle: usize,
+        out: &mut ::strat9_abi::iommu::IommuDomainInfo,
+    ) -> error::Result<usize> {
+        unsafe {
+            syscall2(
+                number::SYS_IOMMU_DOMAIN_INFO,
+                handle,
+                out as *mut _ as usize,
+            )
+        }
+    }
+
+    /// Pop one fault record.  Returns `1` when `out` was filled.
+    pub fn iommu_fault_next(out: &mut ::strat9_abi::iommu::IommuFault) -> error::Result<usize> {
+        unsafe { syscall1(number::SYS_IOMMU_FAULT_NEXT, out as *mut _ as usize) }
+    }
+
+    /// Control an existing domain.
+    pub fn iommu_domain_ctl(
+        handle: usize,
+        command: usize,
+        argument: usize,
+    ) -> error::Result<usize> {
+        unsafe { syscall3(number::SYS_IOMMU_DOMAIN_CTL, handle, command, argument) }
+    }
+
+    /// Batch map.
+    pub fn iommu_map_batch(
+        handle: usize,
+        descs: &[::strat9_abi::iommu::IommuMapDesc],
+    ) -> error::Result<usize> {
+        unsafe {
+            syscall3(
+                number::SYS_IOMMU_MAP_BATCH,
+                handle,
+                descs.as_ptr() as usize,
+                descs.len(),
+            )
+        }
+    }
+
+    /// Batch unmap.
+    pub fn iommu_unmap_batch(
+        handle: usize,
+        descs: &[::strat9_abi::iommu::IommuMapDesc],
+    ) -> error::Result<usize> {
+        unsafe {
+            syscall3(
+                number::SYS_IOMMU_UNMAP_BATCH,
+                handle,
+                descs.as_ptr() as usize,
+                descs.len(),
+            )
+        }
+    }
+
+    /// Global counters.
+    pub fn iommu_stats(out: &mut ::strat9_abi::iommu::IommuStats) -> error::Result<usize> {
+        unsafe { syscall1(number::SYS_IOMMU_STATS, out as *mut _ as usize) }
+    }
+
+    /// Coarse IOMMU groups.  Returns the number written.
+    pub fn iommu_groups(out: &mut [::strat9_abi::iommu::IommuGroupInfo]) -> error::Result<usize> {
+        unsafe {
+            syscall2(
+                number::SYS_IOMMU_GROUPS,
+                out.as_mut_ptr() as usize,
+                out.len(),
+            )
+        }
+    }
+
+    /// Firmware-reserved regions.  Returns the number written.
+    pub fn iommu_reserved(
+        out: &mut [::strat9_abi::iommu::IommuReservedRegion],
+    ) -> error::Result<usize> {
+        unsafe {
+            syscall2(
+                number::SYS_IOMMU_RESERVED,
+                out.as_mut_ptr() as usize,
+                out.len(),
+            )
+        }
+    }
+
+    /// Allocate an IRTE and return the MSI message.
+    pub fn pci_msi_alloc(
+        sbdf: u32,
+        vector: u8,
+        out: &mut ::strat9_abi::iommu::IommuMsi,
+    ) -> error::Result<usize> {
+        unsafe {
+            syscall3(
+                number::SYS_PCI_MSI_ALLOC,
+                sbdf as usize,
+                vector as usize,
+                out as *mut _ as usize,
+            )
+        }
+    }
+
+    /// Release an IRTE.
+    pub fn pci_msi_free(cookie: u32) -> error::Result<usize> {
+        unsafe { syscall1(number::SYS_PCI_MSI_FREE, cookie as usize) }
     }
 }

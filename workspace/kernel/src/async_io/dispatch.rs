@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! SQE dispatch : routes submitted SQEs to the appropriate backend.
 //!
 //! Called from `SYS_ASYNC_ENTER` when `to_submit > 0`.  Walks the
@@ -86,8 +108,7 @@ fn dispatch_one(
 
             // Resolve fd => (scheme, file_id)  (VFS pattern)
             let task = crate::process::current_task_clone().ok_or(EIO)?;
-            let fd_table = unsafe { &*task.process.fd_table.get() };
-            let file = fd_table.get(fd).map_err(|_| EBADF)?;
+            let file = task.process.fd_table.lock().get(fd).map_err(|_| EBADF)?;
             let file_id = file.file_id();
             let scheme_ref: &dyn crate::vfs::scheme::Scheme = &**file.scheme();
 
@@ -108,8 +129,7 @@ fn dispatch_one(
             let len = sqe.len as usize;
 
             let task = crate::process::current_task_clone().ok_or(EIO)?;
-            let fd_table = unsafe { &*task.process.fd_table.get() };
-            let file = fd_table.get(fd).map_err(|_| EBADF)?;
+            let file = task.process.fd_table.lock().get(fd).map_err(|_| EBADF)?;
             let file_id = file.file_id();
             let scheme_ref: &dyn crate::vfs::scheme::Scheme = &**file.scheme();
 
@@ -195,17 +215,49 @@ fn dispatch_one(
             let task = crate::process::current_task_clone().ok_or(EIO)?;
             msg.sender = task.id.as_u64();
 
-            port.try_send(msg).map_err(|_| ENOMSG)?;
-
-            crate::ipc::reply::register_ring_call(
+            // Register the reply slot before sending: a fast server reply
+            // must find it, otherwise the call is never completed.
+            if crate::ipc::reply::register_ring_call(
                 task.id,
                 port.owner,
                 ring_id,
                 sqe.user_data,
                 sqe.addr,
-            );
+            )
+            .is_err()
+            {
+                push_completion_for_ring(ring, sqe.user_data, ENOMSG, 0);
+                return Ok(DispatchOutcome::CompletedInline);
+            }
+            if port.try_send(msg).is_err() {
+                crate::ipc::reply::cancel_reply(task.id);
+                push_completion_for_ring(ring, sqe.user_data, ENOMSG, 0);
+                return Ok(DispatchOutcome::CompletedInline);
+            }
 
             Ok(DispatchOutcome::InFlight)
+        }
+
+        // IPC ABI v2 (13–17): endpoint send/call/recv/reply, notification wait.
+        //   sqe.off  = handle, sqe.addr = MsgBuf / MsgCall / *u64,
+        //   sqe.len  = descriptor size (versions it).
+        // Runs in the ring owner's context (SYS_ASYNC_ENTER is owner-only).
+        op @ 13..=17 => {
+            let task = crate::process::current_task_clone().ok_or(EIO)?;
+            match crate::ipc::v2::async_ops::submit(
+                &task.process,
+                ring_id,
+                op,
+                sqe.off,
+                sqe.addr,
+                sqe.len,
+                sqe.user_data,
+            )? {
+                crate::ipc::v2::async_ops::Submitted::Completed => {
+                    Ok(DispatchOutcome::CompletedInline)
+                }
+                crate::ipc::v2::async_ops::Submitted::InFlight => Ok(DispatchOutcome::InFlight),
+            }
         }
 
         // Storage read : submit async AHCI/NVMe read, CQE arrives via the IRQ
@@ -254,6 +306,16 @@ fn dispatch_one(
                     Ok(DispatchOutcome::CompletedInline)
                 }
             }
+        }
+
+        // Cancel a parked operation by target token (`addr`), io_uring convention.
+        op if op == AsyncOp::Cancel as u8 => {
+            let res = match crate::ipc::v2::async_ops::cancel(ring_id, sqe.addr) {
+                Ok(()) => 0,
+                Err(error) => error as i64 as i32,
+            };
+            push_completion_for_ring(ring, sqe.user_data, res, 0);
+            Ok(DispatchOutcome::CompletedInline)
         }
 
         // Unknown opcode

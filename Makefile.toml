@@ -11,7 +11,8 @@ GDB = "gdb"
 QEMU_GDB_PORT = "1234"
 STRAT9_PROFILE = "debug"
 STRAT9_TAP_IFACE = "strat9tap0"
-STRAT9_UPLINK_IFACE = "eth0"
+STRAT9_UPLINK_IFACE = "auto"
+STRAT9_NET_MODE = "auto"
 
 # =============================================================================
 # Build Tasks - Bootloader & Toolchain
@@ -73,11 +74,69 @@ cwd = "workspace/kernel"
 command = "cargo"
 args = ["build", "--target", "${KERNEL_TARGET}", "--features", "selftest"]
 
+[tasks.kernel-test-max]
+description = "Build the Strat9 kernel with every opt-in validation feature"
+cwd = "workspace/kernel"
+command = "cargo"
+args = ["build", "--target", "${KERNEL_TARGET}", "--features", "max-tests"]
+
 [tasks.kernel-release]
 description = "Build the Strat9 kernel (release profile)"
 cwd = "workspace/kernel"
 command = "cargo"
 args = ["build", "--release", "--target", "${KERNEL_TARGET}"]
+
+[tasks.kernel-profile]
+description = "Build the Strat9 kernel with the sampling profiler (release, frame pointers)"
+cwd = "workspace/kernel"
+command = "cargo"
+args = ["build", "--target", "${KERNEL_TARGET}", "--release", "--features", "profile-sampling"]
+
+[tasks.profile-iso]
+description = "Build a serial-console ISO with the profile-sampling kernel"
+dependencies = ["uefi-image-release"]
+env = { STRAT9_IMAGE_BASENAME = "strat9-profile", STRAT9_PROFILE = "release", STRAT9_MODULE_PROFILE = "release", STRAT9_INCLUDE_TESTS = "0", STRAT9_BOOT_CONFIG = "workspace/assets/boot/profile-serial.cfg" }
+script_runner = "@shell"
+script = ['''
+cd workspace/kernel
+cargo build --release --target x86_64-unknown-none --features profile-sampling
+cd ../..
+bash tools/scripts/create-uefi-image.sh
+bash tools/scripts/create-iso-uefi.sh
+''']
+
+[tasks.run-profile-iso]
+description = "Boot the profiling ISO: type profile commands in the QEMU window; shell serial output goes to build/profile-serial.log"
+dependencies = ["profile-iso"]
+script_runner = "@shell"
+script = ['''
+qemu_accel=tcg
+qemu_cpu=qemu64
+if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+    qemu_accel=kvm
+    qemu_cpu=host,+vmx
+fi
+if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+    echo "ERROR: run-profile-iso needs a graphical session for keyboard input" >&2
+    exit 2
+fi
+[ -f build/OVMF_VARS.fd ] || cp /usr/share/OVMF/OVMF_VARS_4M.fd build/OVMF_VARS.fd
+: > build/profile-serial.log
+${QEMU} \
+    -accel "$qemu_accel" \
+    -machine q35 \
+    -cpu "$qemu_cpu" \
+    -smp 2 \
+    -m 2G \
+    -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+    -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
+    -cdrom build/strat9-profile-uefi.iso \
+    -vga std \
+    -display gtk,grab-on-hover=off,zoom-to-fit=on \
+    -serial file:build/profile-serial.log \
+    -monitor none \
+    -no-reboot
+''']
 
 [tasks.kernel-dev-opt]
 description = "Build the Strat9 kernel (dev-opt profile)"
@@ -106,19 +165,62 @@ args = ["fmt", "--all"]
 # =============================================================================
 
 [tasks.test-host]
-description = "Run all host-safe unit tests (L1): ABI, fs-abstraction, parsers"
+description = "Run all host-safe L1 tests with all features, including exhaustive init-config and fbsurface suites"
 command = "cargo"
 args = [
     "test",
-    "--target", "x86_64-unknown-linux-gnu",
-    "-p", "strat9-abi",
-    "-p", "strate-fs-abstraction",
-    "-p", "strat9-syscall",
-    "-p", "alloc-freelist",
-    "-p", "nic-queues",
-    "-p", "net-core",
-    "-p", "driver-net-proto",
-    "-p", "intel-ethernet",
+    "--target",
+    "x86_64-unknown-linux-gnu",
+    "--all-targets",
+    "--all-features",
+    "-p",
+    "strat9-abi",
+    "-p",
+    "strate-fs-abstraction",
+    "-p",
+    "strat9-syscall",
+    "-p",
+    "alloc-freelist",
+    "-p",
+    "nic-queues",
+    "-p",
+    "net-core",
+    "-p",
+    "driver-net-proto",
+    "-p",
+    "intel-ethernet",
+    "-p",
+    "strat9-bus-drivers",
+    "-p",
+    "strat9-elf-core",
+    "-p",
+    "init-config",
+    "-p",
+    "input-protocol",
+    "-p",
+    "strat9-keymap",
+    "-p",
+    "terminal-core",
+    "-p",
+    "vasistas-protocol",
+    "-p",
+    "ansi-sgr",
+    "-p",
+    "fbsurface",
+    "-p",
+    "strat9-ipc-core",
+    "-p",
+    "input-client",
+    "-p",
+    "iwlwifi-ax201",
+    "-p",
+    "lucarne-theme",
+    "-p",
+    "strat9-slab-core",
+    "-p",
+    "vasistas-backend",
+    "-p",
+    "vasistas-core",
 ]
 
 [tasks.test-host-alloc]
@@ -126,25 +228,63 @@ description = "Host tests with alloc feature (WindowsString, capabilities)"
 command = "cargo"
 args = [
     "test",
-    "--target", "x86_64-unknown-linux-gnu",
-    "-p", "strat9-abi",
-    "-p", "strate-fs-abstraction", "--features", "strate-fs-abstraction/alloc",
+    "--target",
+    "x86_64-unknown-linux-gnu",
+    "-p",
+    "strat9-abi",
+    "-p",
+    "strate-fs-abstraction",
+    "--features",
+    "strate-fs-abstraction/alloc",
 ]
 
 [tasks.test-kernel-l2]
-description = "L2: real kernel pure modules (buddy, sync, IPC rings, namespace) on host"
+description = "L2: real kernel modules on host, including exhaustive buddy, percpu-registry, framebuffer and trace-ring suites"
 cwd = "workspace/kernel-l2-tests"
 command = "cargo"
-args = ["test", "--target", "x86_64-unknown-linux-gnu"]
+args = ["test", "--target", "x86_64-unknown-linux-gnu", "--all-targets", "--all-features"]
+
+[tasks.test-s9vm]
+description = "L2 s9vm: exhaustive SMP host tests for the virtualization core (caps, control block, second-level tables, exits)"
+cwd = "workspace/s9vm-tests"
+command = "cargo"
+args = ["test", "--all-targets", "--all-features"]
+
+[tasks.test-bootloader]
+description = "Exhaustive bootloader host tests: memory map, plan, page tables, ELF, module names, CPU, PAT and GOP"
+cwd = "workspace/bootloader-tests"
+command = "cargo"
+args = ["test", "--all-targets", "--all-features"]
 
 [tasks.ci-tests]
-description = "Full CI gate: host tests, kernel L2 mirror and UEFI tooling regressions"
-dependencies = ["test-host", "test-host-alloc", "test-kernel-l2", "test-uefi-tools"]
+description = "Full CI gate: exhaustive host/kernel/SMP/bootloader suites plus UEFI and flamegraph tooling regressions"
+dependencies = [
+    "test-host",
+    "test-host-alloc",
+    "test-kernel-l2",
+    "test-s9vm",
+    "test-bootloader",
+    "test-uefi-tools",
+]
+
+[tasks.test-max]
+description = "Maximal validation gate: compile several hundred exhaustive tests via ci-tests plus the max-feature kernel build"
+dependencies = ["ci-tests", "kernel-test-max", "kernel-profile"]
 
 [tasks.test-uefi-tools]
-description = "UEFI geometry, packaging failures and serial harness (synthetic fixtures, no builds/QEMU)"
+description = "UEFI geometry, packaging failures, serial harness and flamegraph tooling regressions (synthetic fixtures, no builds/QEMU)"
 command = "python3"
-args = ["-B", "-m", "unittest", "discover", "-s", "tools/scripts/tests", "-p", "test_*.py", "-v"]
+args = [
+    "-B",
+    "-m",
+    "unittest",
+    "discover",
+    "-s",
+    "tools/scripts/tests",
+    "-p",
+    "test_*.py",
+    "-v",
+]
 
 [tasks.qemu-selftest]
 description = "L3/L4: boot selftest UEFI ISO in QEMU (ephemeral), verify serial markers"
@@ -163,13 +303,22 @@ dependencies = [
     "strate-fs-ramfs-release",
     "strate-init-release",
     "strate-console-admin-release",
-    "strate-graphical-release",
+    "strate-input-release",
+    "s9vm-console-release",
+    "s9vm-vmm-release",
+    "s9vm-guest-release",
+    "vasistas-release",
+    "vasistas-client-release",
+    "lucarne-release",
     "strate-net-release",
     "strate-bus-release",
+    "strate-iommu-release",
     "strate-wasm-release",
+    "strate-llm-release",
     "strate-webrtc-release",
     "dhcp-client-release",
     "ping-release",
+    "strate-bt-release",
     "telnetd-release",
     "udp-tool-release",
     "strate-web-admin-release",
@@ -217,13 +366,22 @@ dependencies = [
     "strate-fs-ramfs-release",
     "strate-init-release",
     "strate-console-admin-release",
-    "strate-graphical-release",
+    "strate-input-release",
+    "s9vm-console-release",
+    "s9vm-vmm-release",
+    "s9vm-guest-release",
+    "vasistas-release",
+    "vasistas-client-release",
+    "lucarne-release",
     "strate-net-release",
     "strate-bus-release",
+    "strate-iommu-release",
     "strate-wasm-release",
+    "strate-llm-release",
     "strate-webrtc-release",
     "dhcp-client-release",
     "ping-release",
+    "strate-bt-release",
     "telnetd-release",
     "udp-tool-release",
     "strate-web-admin-release",
@@ -244,13 +402,22 @@ dependencies = [
     "strate-fs-ramfs-release",
     "strate-init-release",
     "strate-console-admin-release",
-    "strate-graphical-release",
+    "strate-input-release",
+    "s9vm-console-release",
+    "s9vm-vmm-release",
+    "s9vm-guest-release",
+    "vasistas-release",
+    "vasistas-client-release",
+    "lucarne-release",
     "strate-net-release",
     "strate-bus-release",
+    "strate-iommu-release",
     "strate-wasm-release",
+    "strate-llm-release",
     "strate-webrtc-release",
     "dhcp-client-release",
     "ping-release",
+    "strate-bt-release",
     "telnetd-release",
     "udp-tool-release",
     "strate-web-admin-release",
@@ -262,6 +429,39 @@ bash tools/scripts/create-uboot-image.sh
 ''']
 
 # =============================================================================
+# Networking tasks (host <-> QEMU guest IP, Linux only)
+# =============================================================================
+
+[tasks.net-setup]
+description = "Create routed TAP (DHCP/NAT) so the host can reach QEMU guests by IP"
+script_runner = "@shell"
+script = ['''
+bash tools/scripts/net-tap-routed.sh setup
+''']
+
+[tasks.net-check]
+description = "Verify routed TAP networking; optional guest IP: cargo make net-check -- <guest-ip>"
+script_runner = "@shell"
+script = ['''
+if [ -n "${CARGO_MAKE_TASK_ARGS:-}" ]; then
+    set -- $(printf '%s' "$CARGO_MAKE_TASK_ARGS" | tr ';' ' ')
+    if [ "$1" = "--" ]; then
+        shift
+    fi
+    bash tools/scripts/net-tap-routed.sh check "$@"
+else
+    bash tools/scripts/net-tap-routed.sh check
+fi
+''']
+
+[tasks.net-teardown]
+description = "Remove routed TAP, dnsmasq and iptables rules"
+script_runner = "@shell"
+script = ['''
+bash tools/scripts/net-tap-routed.sh teardown
+''']
+
+# =============================================================================
 # Run tasks
 # =============================================================================
 
@@ -269,14 +469,77 @@ bash tools/scripts/create-uboot-image.sh
 description = "Run kernel SMP release with GUI"
 dependencies = ["uefi-image-release", "iso-uefi-release"]
 script_runner = "@shell"
-script = ['''
+script = [
+    '''
+# Prefer hardware virtualization when this user can access KVM.
+# Keep an explicit software fallback for hosts without it.
+qemu_accel=tcg
+qemu_cpu=qemu64
+if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+    qemu_accel=kvm
+    # `+vmx` forces VT-x exposure even if the host CPU model omits it; QEMU
+    # refuses cleanly when the outer hypervisor does not provide nested VT-x.
+    qemu_cpu=host,+vmx
+    echo "QEMU acceleration: KVM (VT-x/EPT exposed via -cpu host,+vmx)"
+    if [ -r /sys/module/kvm_intel/parameters/nested ]; then
+        echo "KVM nested: $(cat /sys/module/kvm_intel/parameters/nested)"
+    fi
+else
+    echo "QEMU acceleration: TCG (no VT-x; hardware acceleration unavailable)"
+    if [ -e /dev/kvm ]; then
+        echo "/dev/kvm exists but is not accessible to this user."
+        echo "Fix: sudo usermod -aG kvm "$USER"   (then log out and back in)"
+        echo "Check: id -nG | tr ' ' '\n' | grep -x kvm"
+        echo "Or run through the kvm group: sg kvm -c 'cargo make run-gui-smp-release'"
+    fi
+fi
+# Networking: QEMU user-mode (SLIRP) has no host->guest IP path. When the
+# routed TAP from `cargo make net-setup` is already up with an IPv4 address,
+# attach the e1000 NIC to it; otherwise keep dual user-mode networking.
+net_mode="${STRAT9_NET_MODE:-auto}"
+tap_iface="${STRAT9_TAP_IFACE:-strat9tap0}"
+use_tap=0
+if [ "$net_mode" = "user" ]; then
+    echo "QEMU network: user-mode (forced by STRAT9_NET_MODE=user)"
+else
+    if [ "$net_mode" != "tap" ] && [ "$net_mode" != "auto" ]; then
+        echo "QEMU network: unknown STRAT9_NET_MODE='$net_mode', using auto" >&2
+    fi
+    if ip link show "$tap_iface" >/dev/null 2>&1 \
+        && ip link show "$tap_iface" | head -n 1 | grep -q '<[^>]*UP[^>]*>' \
+        && ip -4 addr show dev "$tap_iface" 2>/dev/null | grep -q 'inet '; then
+        dhcp_ok=0
+        if ss -H -lun 2>/dev/null | grep -q ':67'; then
+            dhcp_ok=1
+        fi
+        if [ "$dhcp_ok" = 1 ]; then
+            use_tap=1
+            echo "QEMU network: routed TAP '$tap_iface' (host can reach guest by IP)"
+        else
+            echo "QEMU network: routed TAP present but no DHCP server on :67; guest will not get an IP — run 'cargo make net-setup'" >&2
+        fi
+    else
+        echo "QEMU network: user-mode SLIRP; the host cannot reach the guest by IP." >&2
+        echo "QEMU network: run 'cargo make net-setup' and retry for a routed TAP." >&2
+    fi
+fi
+if [ "$use_tap" = 1 ]; then
+    net1_args="-device e1000,netdev=net1,mac=52:54:00:12:34:56 -netdev tap,id=net1,ifname=$tap_iface,script=no,downscript=no"
+else
+    net1_args="-device e1000,netdev=net1 -netdev user,id=net1,hostfwd=tcp::2323-:23"
+fi
+# OVMF writes to its NVRAM store; boot from a scratch copy so the packaged file stays pristine.
+[ -f build/OVMF_VARS.fd ] || cp /usr/share/OVMF/OVMF_VARS_4M.fd build/OVMF_VARS.fd
 ${QEMU} \
+    -accel "$qemu_accel" \
     -machine q35 \
-    -cpu qemu64 \
-    -smp 4 \
+    -cpu "$qemu_cpu" \
+    -smp 1 \
     -m 2G \
+    -debugcon file:build/qemu-debugcon.log \
+    -global isa-debugcon.iobase=0xe9 \
     -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
-    -drive if=pflash,format=raw,file=/tmp/OVMF_VARS.fd \
+    -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
     -drive file=build/strat9-os-uefi.img,format=raw \
     -drive file=qemu-stuff/disk.img,if=none,id=drv0,format=raw \
     -device virtio-blk-pci,drive=drv0 \
@@ -284,9 +547,25 @@ ${QEMU} \
     -display gtk,gl=on \
     -device virtio-net-pci,netdev=net0 \
     -netdev user,id=net0,hostfwd=tcp::2222-:22 \
+    $net1_args \
     -serial stdio \
+    -device intel-iommu \
     -no-reboot
-''']
+''',
+]
+
+# NOTE (dual NIC): net0 is virtio-net-pci (emulated vtnet0), net1 is Intel
+# E1000 (emulated em0). Both are user-mode NAT backends so DHCP works on
+# each independently. Only one can answer at a time: get_default_device()
+# returns the first registered NIC, and the probe order in nic::init() is
+# e1000e -> igc -> e1000 -> ... -> virtio, so em0 is selected.
+
+# NOTE (keyboard): -device usb-kbd/-device usb-tablet/-device usb-ehci/-device qemu-xhci were
+# REMOVED here. QEMU routes GTK input to the first attached keyboard device; with a USB keyboard
+# present, keys went to the USB HID path, which the kernel's xHCI driver does not yet drive
+# (BAR0 unassigned -> HCSPARAMS reads 0 -> no port enumeration). Without them, input goes to the
+# i8042 PS/2 controller, which the kernel handles (IRQ1 -> scancodes -> shell read_char verified
+# end-to-end). Re-add USB once hardware/usb/xhci.rs enumerates devices.
 
 # NOTE (keyboard): -device usb-kbd/-device usb-tablet/-device usb-ehci/-device qemu-xhci were
 # REMOVED here. QEMU routes GTK input to the first attached keyboard device; with a USB keyboard
@@ -299,14 +578,17 @@ ${QEMU} \
 description = "Run kernel SMP dev-opt with GUI"
 dependencies = ["uefi-image"]
 script_runner = "@shell"
-script = ['''
+script = [
+    '''
+# OVMF writes to its NVRAM store; boot from a scratch copy so the packaged file stays pristine.
+[ -f build/OVMF_VARS.fd ] || cp /usr/share/OVMF/OVMF_VARS_4M.fd build/OVMF_VARS.fd
 ${QEMU} \
     -machine q35 \
     -cpu qemu64 \
     -smp 4 \
     -m 2G \
     -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
-    -drive if=pflash,format=raw,file=/tmp/OVMF_VARS.fd \
+    -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
     -drive file=build/strat9-os-uefi.img,format=raw \
     -drive file=qemu-stuff/disk.img,if=none,id=drv0,format=raw \
     -device virtio-blk-pci,drive=drv0 \
@@ -319,81 +601,138 @@ ${QEMU} \
     -netdev user,id=net0,hostfwd=tcp::2222-:22 \
     -serial mon:stdio \
     -no-reboot
-''']
+''',
+]
 
 [tasks.run-debug]
 description = "Run kernel debug (no GUI, serial only)"
 dependencies = ["uefi-image"]
 script_runner = "@shell"
-script = ['''
+script = [
+    '''
+# OVMF writes to its NVRAM store; boot from a scratch copy so the packaged file stays pristine.
+[ -f build/OVMF_VARS.fd ] || cp /usr/share/OVMF/OVMF_VARS_4M.fd build/OVMF_VARS.fd
 ${QEMU} \
     -machine q35 \
     -cpu qemu64 \
     -smp 4 \
     -m 2G \
     -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
-    -drive if=pflash,format=raw,file=/tmp/OVMF_VARS.fd \
+    -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
     -drive file=build/strat9-os-uefi.img,format=raw \
     -nographic \
     -no-reboot
-''']
+''',
+]
 
 [tasks.run-debug-headless]
 description = "Run kernel debug headless (no display)"
 dependencies = ["uefi-image"]
 script_runner = "@shell"
-script = ['''
+script = [
+    '''
+# OVMF writes to its NVRAM store; boot from a scratch copy so the packaged file stays pristine.
+[ -f build/OVMF_VARS.fd ] || cp /usr/share/OVMF/OVMF_VARS_4M.fd build/OVMF_VARS.fd
 ${QEMU} \
     -machine q35 \
     -cpu qemu64 \
     -smp 4 \
     -m 2G \
     -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
-    -drive if=pflash,format=raw,file=/tmp/OVMF_VARS.fd \
+    -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
     -drive file=build/strat9-os-uefi.img,format=raw \
     -display none \
     -serial stdio \
     -no-reboot
-''']
+''',
+]
+
+[tasks.run-bt-debug]
+description = "Run headless with xHCI + optional USB Bluetooth passthrough (BT_USB_HOST)"
+dependencies = ["uefi-image"]
+script_runner = "@shell"
+script = [
+    '''
+# BT_USB_HOST examples (host Linux):
+#   BT_USB_HOST='usb-host,hostbus=1,hostaddr=5' cargo make run-bt-debug
+#   BT_USB_HOST='usb-host,vendorid=0x0a12,productid=0x0001' cargo make run-bt-debug
+# On the host, unbind the dongle from the Linux Bluetooth stack first
+# (e.g. `sudo modprobe -r btusb`) or use a dedicated dongle.
+# Prefer KVM when available; nested TCG is far too slow to reach USB init.
+qemu_accel=tcg
+if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+    qemu_accel=kvm
+fi
+echo "QEMU acceleration: $qemu_accel"
+[ -f build/OVMF_VARS.fd ] || cp /usr/share/OVMF/OVMF_VARS_4M.fd build/OVMF_VARS.fd
+${QEMU} \
+    -accel "$qemu_accel" \
+    -machine q35 \
+    -cpu qemu64 \
+    -smp 2 \
+    -m 2G \
+    -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+    -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
+    -drive file=build/strat9-os-uefi.img,format=raw \
+    -device qemu-xhci \
+    ${BT_USB_HOST:+-device "$BT_USB_HOST"} \
+    -display none \
+    -serial file:build/serial-bt.log \
+    -debugcon file:build/qemu-debugcon-bt.log \
+    -global isa-debugcon.iobase=0xe9 \
+    -no-reboot
+echo "serial  : build/serial-bt.log"
+echo "debugcon: build/qemu-debugcon-bt.log"
+echo "analyse : tools/bt-dump/diagnose.sh build/serial-bt.log"
+''',
+]
 
 [tasks.run-debug-net]
 description = "Run kernel debug with networking (e1000 NAT)"
 dependencies = ["uefi-image"]
 script_runner = "@shell"
-script = ['''
+script = [
+    '''
+# OVMF writes to its NVRAM store; boot from a scratch copy so the packaged file stays pristine.
+[ -f build/OVMF_VARS.fd ] || cp /usr/share/OVMF/OVMF_VARS_4M.fd build/OVMF_VARS.fd
 ${QEMU} \
     -machine q35 \
     -cpu qemu64 \
     -smp 4 \
     -m 2G \
     -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
-    -drive if=pflash,format=raw,file=/tmp/OVMF_VARS.fd \
+    -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
     -drive file=build/strat9-os-uefi.img,format=raw \
     -device e1000,netdev=net0 \
     -netdev user,id=net0,hostfwd=tcp::2222-:22 \
     -nographic \
     -no-reboot
-''']
+''',
+]
 
 [tasks.run-debug-net-headless]
 description = "Run kernel debug with networking headless"
 dependencies = ["uefi-image"]
 script_runner = "@shell"
-script = ['''
+script = [
+    '''
+# OVMF writes to its NVRAM store; boot from a scratch copy so the packaged file stays pristine.
+[ -f build/OVMF_VARS.fd ] || cp /usr/share/OVMF/OVMF_VARS_4M.fd build/OVMF_VARS.fd
 ${QEMU} \
     -machine q35 \
     -cpu qemu64 \
     -smp 4 \
     -m 2G \
     -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
-    -drive if=pflash,format=raw,file=/tmp/OVMF_VARS.fd \
+    -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
     -drive file=build/strat9-os-uefi.img,format=raw \
     -device e1000,netdev=net0 \
     -netdev user,id=net0,hostfwd=tcp::2222-:22 \
     -display none \
     -serial stdio \
     -no-reboot
-''']
+''',
+]
 
 # =============================================================================
 # Legacy custom bootloader (NOT the active boot path - see limine-image)
@@ -418,18 +757,22 @@ bash tools/scripts/create-image.sh
 description = "Boot test: kernel + serial output verification"
 dependencies = ["uefi-image"]
 script_runner = "@shell"
-script = ['''
+script = [
+    '''
+# OVMF writes to its NVRAM store; boot from a scratch copy so the packaged file stays pristine.
+[ -f build/OVMF_VARS.fd ] || cp /usr/share/OVMF/OVMF_VARS_4M.fd build/OVMF_VARS.fd
 timeout 30 ${QEMU} \
     -machine q35 \
     -cpu qemu64 \
     -smp 1 \
     -m 1G \
     -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
-    -drive if=pflash,format=raw,file=/tmp/OVMF_VARS.fd \
+    -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
     -drive file=build/strat9-os-uefi.img,format=raw \
     -nographic \
     -no-reboot 2>&1 | head -50
-''']
+''',
+]
 
 # =============================================================================
 # UEFI Bootloader Tasks
@@ -443,7 +786,15 @@ args = ["build", "--target", "x86_64-unknown-uefi", "-p", "strat9-bootloader"]
 [tasks.bootloader-uefi-release]
 description = "Build UEFI bootloader (release)"
 command = "cargo"
-args = ["build", "--target", "x86_64-unknown-uefi", "-p", "strat9-bootloader", "--release"]
+env = { CARGO_PROFILE_RELEASE_LTO = "true" }
+args = [
+    "build",
+    "--target",
+    "x86_64-unknown-uefi",
+    "-p",
+    "strat9-bootloader",
+    "--release",
+]
 
 [tasks.uefi-image]
 description = "Create UEFI bootable image"
@@ -454,13 +805,22 @@ dependencies = [
     "strate-fs-ramfs-release",
     "strate-init-release",
     "strate-console-admin-release",
-    "strate-graphical-release",
+    "strate-input-release",
+    "s9vm-console-release",
+    "s9vm-vmm-release",
+    "s9vm-guest-release",
+    "vasistas-release",
+    "vasistas-client-release",
+    "lucarne-release",
     "strate-net-release",
     "strate-bus-release",
+    "strate-iommu-release",
     "strate-wasm-release",
+    "strate-llm-release",
     "strate-webrtc-release",
     "dhcp-client-release",
     "ping-release",
+    "strate-bt-release",
     "telnetd-release",
     "udp-tool-release",
     "strate-web-admin-release",
@@ -480,13 +840,22 @@ dependencies = [
     "strate-fs-ramfs-release",
     "strate-init-release",
     "strate-console-admin-release",
-    "strate-graphical-release",
+    "strate-input-release",
+    "s9vm-console-release",
+    "s9vm-vmm-release",
+    "s9vm-guest-release",
+    "vasistas-release",
+    "vasistas-client-release",
+    "lucarne-release",
     "strate-net-release",
     "strate-bus-release",
+    "strate-iommu-release",
     "strate-wasm-release",
+    "strate-llm-release",
     "strate-webrtc-release",
     "dhcp-client-release",
     "ping-release",
+    "strate-bt-release",
     "telnetd-release",
     "udp-tool-release",
     "strate-web-admin-release",
@@ -515,37 +884,138 @@ script = ['''
 bash tools/scripts/create-iso-uefi.sh
 ''']
 
+[tasks.s9vm-image]
+description = "Build UEFI image whose boot config enables the s9vm smoke test"
+dependencies = ["uefi-image-release"]
+env = { STRAT9_IMAGE_BASENAME = "s9vm-test", STRAT9_PROFILE = "release", STRAT9_MODULE_PROFILE = "release", STRAT9_INCLUDE_TESTS = "0", STRAT9_BOOT_CONFIG = "workspace/assets/boot/s9vm-selftest.cfg" }
+script_runner = "@shell"
+script = ['''
+bash tools/scripts/create-uefi-image.sh
+''']
+
+[tasks.s9vm-iso]
+description = "Build the s9vm validation ISO (own loader, serial console, s9vm.selftest=2)"
+dependencies = ["s9vm-image"]
+env = { STRAT9_IMAGE_BASENAME = "s9vm-test" }
+script_runner = "@shell"
+script = ['''
+bash tools/scripts/create-iso-uefi.sh
+''']
+
+[tasks.test-s9vm-kvm]
+description = "Blocking s9vm QEMU gate: require KVM/VT-x and verify every early, deferred and userspace PASS marker"
+dependencies = ["s9vm-iso"]
+script_runner = "@shell"
+script = ['''
+bash tools/scripts/qemu-s9vm-kvm.sh --iso build/s9vm-test-uefi.iso --timeout 180
+''']
+
+[tasks.s9vm-graphical-image]
+description = "Build the s9vm UEFI image with the graphical console (console.mode=full)"
+dependencies = ["uefi-image-release"]
+env = { STRAT9_IMAGE_BASENAME = "s9vm-gui", STRAT9_PROFILE = "release", STRAT9_MODULE_PROFILE = "release", STRAT9_INCLUDE_TESTS = "0", STRAT9_BOOT_CONFIG = "workspace/assets/boot/s9vm-graphical.cfg" }
+script_runner = "@shell"
+script = ['''
+bash tools/scripts/create-uefi-image.sh
+''']
+
+[tasks.s9vm-graphical-iso]
+description = "Build the s9vm graphical validation ISO (framebuffer console, s9vm.selftest=2)"
+dependencies = ["s9vm-graphical-image"]
+env = { STRAT9_IMAGE_BASENAME = "s9vm-gui" }
+script_runner = "@shell"
+script = ['''
+bash tools/scripts/create-iso-uefi.sh
+''']
+
+[tasks.run-s9vm-iso]
+description = "Boot the s9vm ISO in QEMU with its graphical console; with /dev/kvm the guest receives VT-x/EPT"
+dependencies = ["s9vm-graphical-iso"]
+script_runner = "@shell"
+script = [
+    '''
+qemu_accel=tcg
+qemu_cpu=qemu64
+if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+    qemu_accel=kvm
+    # `+vmx` forces VT-x exposure even if the host CPU model omits it; QEMU
+    # refuses cleanly when the outer hypervisor does not provide nested VT-x.
+    qemu_cpu=host,+vmx
+    echo "QEMU acceleration: KVM (VT-x/EPT exposed via -cpu host,+vmx)"
+    if [ -r /sys/module/kvm_intel/parameters/nested ]; then
+        echo "KVM nested: $(cat /sys/module/kvm_intel/parameters/nested)"
+    fi
+else
+    echo "QEMU acceleration: TCG (no VT-x: the s9vm smoke test is skipped)"
+    if [ -e /dev/kvm ]; then
+        echo "/dev/kvm exists but is not accessible to this user."
+        echo "Fix: sudo usermod -aG kvm "$USER"   (then log out and back in)"
+        echo "Check: id -nG | tr ' ' '\n' | grep -x kvm"
+    fi
+fi
+# The image boots with console.mode=full: the QEMU window shows the real
+# framebuffer console (boot art, status bar, shell, `top`/`vmtop`). The serial
+# line stays attached to the terminal as a log, it is not the console anymore.
+if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+    echo "WARNING: no DISPLAY/WAYLAND_DISPLAY: the QEMU GTK window cannot open." >&2
+    echo "         Run this from a graphical session, or use the serial tests" >&2
+    echo "         (cargo make test-s9vm / qemu-boot-test.ps1)." >&2
+fi
+[ -f build/OVMF_VARS.fd ] || cp /usr/share/OVMF/OVMF_VARS_4M.fd build/OVMF_VARS.fd
+${QEMU} \
+    -accel "$qemu_accel" \
+    -machine q35 \
+    -cpu "$qemu_cpu" \
+    -smp 2 \
+    -m 2G \
+    -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+    -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
+    -cdrom build/s9vm-gui-uefi.iso \
+    -vga std \
+    -display gtk,grab-on-hover=off,zoom-to-fit=on \
+    -serial stdio \
+    -no-reboot
+''',
+]
+
 [tasks.run-uefi]
 description = "Run with OVMF UEFI firmware"
 dependencies = ["uefi-image"]
 script_runner = "@shell"
-script = ['''
+script = [
+    '''
+# OVMF writes to its NVRAM store; boot from a scratch copy so the packaged file stays pristine.
+[ -f build/OVMF_VARS.fd ] || cp /usr/share/OVMF/OVMF_VARS_4M.fd build/OVMF_VARS.fd
 ${QEMU} \
     -machine q35 \
     -cpu qemu64 \
     -smp 4 \
     -m 2G \
     -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
-    -drive if=pflash,format=raw,file=/usr/share/OVMF/OVMF_VARS_4M.fd \
+    -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
     -drive file=build/strat9-os-uefi.img,format=raw \
     -drive file=qemu-stuff/disk.img,if=none,id=drv0,format=raw \
     -device virtio-blk-pci,drive=drv0 \
     -serial mon:stdio \
     -no-reboot
-''']
+''',
+]
 
 [tasks.run-uefi-gui]
 description = "Run UEFI with GUI (OVMF + display)"
 dependencies = ["uefi-image"]
 script_runner = "@shell"
-script = ['''
+script = [
+    '''
+# OVMF writes to its NVRAM store; boot from a scratch copy so the packaged file stays pristine.
+[ -f build/OVMF_VARS.fd ] || cp /usr/share/OVMF/OVMF_VARS_4M.fd build/OVMF_VARS.fd
 ${QEMU} \
     -machine q35 \
     -cpu qemu64 \
     -smp 4 \
     -m 2G \
     -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
-    -drive if=pflash,format=raw,file=/usr/share/OVMF/OVMF_VARS_4M.fd \
+    -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
     -drive file=build/strat9-os-uefi.img,format=raw \
     -drive file=qemu-stuff/disk.img,if=none,id=drv0,format=raw \
     -device virtio-blk-pci,drive=drv0 \
@@ -558,7 +1028,8 @@ ${QEMU} \
     -netdev user,id=net0,hostfwd=tcp::2222-:22 \
     -serial mon:stdio \
     -no-reboot
-''']
+''',
+]
 
 # =============================================================================
 # Component builds (release only)
@@ -568,102 +1039,371 @@ ${QEMU} \
 description = "Build EXT4 filesystem component (release)"
 cwd = "workspace/components/strate-fs-ext4"
 command = "cargo"
-args = ["build", "--target", "x86_64-unknown-none", "--release", "-Z", "build-std=core,alloc", "-Z", "build-std-features=compiler-builtins-mem"]
+args = [
+    "build",
+    "--target",
+    "x86_64-unknown-none",
+    "--release",
+    "-Z",
+    "build-std=core,alloc",
+    "-Z",
+    "build-std-features=compiler-builtins-mem",
+]
 
 [tasks.strate-fs-ramfs-release]
 description = "Build RAM filesystem component (release)"
 cwd = "workspace/components/strate-fs-ramfs"
 command = "cargo"
-args = ["build", "--target", "x86_64-unknown-none", "--release", "-Z", "build-std=core,alloc", "-Z", "build-std-features=compiler-builtins-mem"]
+args = [
+    "build",
+    "--target",
+    "x86_64-unknown-none",
+    "--release",
+    "-Z",
+    "build-std=core,alloc",
+    "-Z",
+    "build-std-features=compiler-builtins-mem",
+]
 
 [tasks.strate-silo-test-release]
 description = "Build init/test component (release)"
 cwd = "workspace/components/strate-silo-test"
 command = "cargo"
-args = ["build", "--target", "x86_64-unknown-none", "--release", "-Z", "build-std=core,alloc", "-Z", "build-std-features=compiler-builtins-mem"]
+args = [
+    "build",
+    "--target",
+    "x86_64-unknown-none",
+    "--release",
+    "-Z",
+    "build-std=core,alloc",
+    "-Z",
+    "build-std-features=compiler-builtins-mem",
+]
 
 [tasks.strate-mem-test-release]
 description = "Build memory stress test component (release)"
 cwd = "workspace/components/strate-mem-test"
 command = "cargo"
-args = ["build", "--target", "x86_64-unknown-none", "--release", "-Z", "build-std=core,alloc", "-Z", "build-std-features=compiler-builtins-mem"]
+args = [
+    "build",
+    "--target",
+    "x86_64-unknown-none",
+    "--release",
+    "-Z",
+    "build-std=core,alloc",
+    "-Z",
+    "build-std-features=compiler-builtins-mem",
+]
 
 [tasks.strate-init-release]
 description = "Build init process (release)"
 cwd = "workspace/components/strate-init"
 command = "cargo"
-args = ["build", "--target", "x86_64-unknown-none", "--release", "-Z", "build-std=core,alloc", "-Z", "build-std-features=compiler-builtins-mem"]
+args = [
+    "build",
+    "--target",
+    "x86_64-unknown-none",
+    "--release",
+    "-Z",
+    "build-std=core,alloc",
+    "-Z",
+    "build-std-features=compiler-builtins-mem",
+]
 
 [tasks.strate-net-release]
 description = "Build network silo (release)"
 cwd = "workspace/components/strate-net"
 command = "cargo"
-args = ["build", "--target", "x86_64-unknown-none", "--release", "-Z", "build-std=core,alloc", "-Z", "build-std-features=compiler-builtins-mem"]
+args = [
+    "build",
+    "--target",
+    "x86_64-unknown-none",
+    "--release",
+    "-Z",
+    "build-std=core,alloc",
+    "-Z",
+    "build-std-features=compiler-builtins-mem",
+]
 
 [tasks.strate-bus-release]
 description = "Build bus silo (release)"
 cwd = "workspace/components/strate-bus"
 command = "cargo"
-args = ["build", "--target", "x86_64-unknown-none", "--release", "-Z", "build-std=core,alloc", "-Z", "build-std-features=compiler-builtins-mem"]
+args = [
+    "build",
+    "--target",
+    "x86_64-unknown-none",
+    "--release",
+    "-Z",
+    "build-std=core,alloc",
+    "-Z",
+    "build-std-features=compiler-builtins-mem",
+]
+
+[tasks.strate-iommu-release]
+description = "Build IOMMU policy/diagnostic silo (release)"
+cwd = "workspace/components/strate-iommu"
+command = "cargo"
+args = [
+    "build",
+    "--target",
+    "x86_64-unknown-none",
+    "--release",
+    "-Z",
+    "build-std=core,alloc",
+    "-Z",
+    "build-std-features=compiler-builtins-mem",
+]
 
 [tasks.strate-wasm-release]
 description = "Build wasm runtime silo (release)"
 cwd = "workspace/components/strate-wasm"
 command = "cargo"
-args = ["build", "--target", "x86_64-unknown-none", "--release", "-Z", "build-std=core,alloc", "-Z", "build-std-features=compiler-builtins-mem"]
+args = [
+    "build",
+    "--target",
+    "x86_64-unknown-none",
+    "--release",
+    "-Z",
+    "build-std=core,alloc",
+    "-Z",
+    "build-std-features=compiler-builtins-mem",
+]
+
+[tasks.strate-llm-release]
+description = "Build LLM inference strate (release)"
+cwd = "workspace/components/strate-llm"
+command = "cargo"
+args = [
+    "build",
+    "--target",
+    "x86_64-unknown-none",
+    "--release",
+    "-Z",
+    "build-std=core,alloc",
+    "-Z",
+    "build-std-features=compiler-builtins-mem",
+]
 
 [tasks.strate-webrtc-release]
 description = "Build webrtc silo (release)"
 cwd = "workspace/components/strate-webrtc"
 command = "cargo"
-args = ["build", "--target", "x86_64-unknown-none", "--release", "-Z", "build-std=core,alloc", "-Z", "build-std-features=compiler-builtins-mem"]
+args = [
+    "build",
+    "--target",
+    "x86_64-unknown-none",
+    "--release",
+    "-Z",
+    "build-std=core,alloc",
+    "-Z",
+    "build-std-features=compiler-builtins-mem",
+]
 
 [tasks.strate-console-admin-release]
 description = "Build console-admin silo (release)"
 cwd = "workspace/components/strate-console-admin"
 command = "cargo"
-args = ["build", "--target", "x86_64-unknown-none", "--release", "-Z", "build-std=core,alloc", "-Z", "build-std-features=compiler-builtins-mem"]
+args = [
+    "build",
+    "--target",
+    "x86_64-unknown-none",
+    "--release",
+    "-Z",
+    "build-std=core,alloc",
+    "-Z",
+    "build-std-features=compiler-builtins-mem",
+]
 
-[tasks.strate-graphical-release]
-description = "Build graphical display server (release)"
-cwd = "workspace/components/strate-graphical"
+
+[tasks.strate-input-release]
+description = "Build the input server (release)"
+cwd = "workspace/components/strate-input"
 command = "cargo"
-args = ["build", "--target", "x86_64-unknown-none", "--release", "-Z", "build-std=core,alloc", "-Z", "build-std-features=compiler-builtins-mem"]
+args = [
+    "build",
+    "--target",
+    "x86_64-unknown-none",
+    "--release",
+    "-Z",
+    "build-std=core,alloc",
+    "-Z",
+    "build-std-features=compiler-builtins-mem",
+]
+
+[tasks.s9vm-console-release]
+description = "Build s9vm userspace console (release)"
+cwd = "workspace/components/s9vm-console"
+command = "cargo"
+args = [
+    "build",
+    "--target",
+    "x86_64-unknown-none",
+    "--release",
+    "-Z",
+    "build-std=core,alloc",
+    "-Z",
+    "build-std-features=compiler-builtins-mem",
+]
+
+[tasks.s9vm-vmm-release]
+description = "Build s9vm userspace VMM policy demo (release)"
+cwd = "workspace/components/s9vm-vmm"
+command = "cargo"
+args = [
+    "build",
+    "--target",
+    "x86_64-unknown-none",
+    "--release",
+    "-Z",
+    "build-std=core,alloc",
+    "-Z",
+    "build-std-features=compiler-builtins-mem",
+]
+
+[tasks.s9vm-guest-release]
+description = "Build the s9vm bare-metal guest kernel image (release)"
+cwd = "workspace/guest/s9vm-guest"
+command = "cargo"
+args = [
+    "build",
+    "--target",
+    "x86_64-unknown-none",
+    "--release",
+    "--target-dir",
+    "../../../target",
+]
+[tasks.vasistas-release]
+description = "Build the Vasistas display server (release)"
+cwd = "workspace/components/vasistas"
+command = "cargo"
+args = [
+    "build",
+    "--target",
+    "x86_64-unknown-none",
+    "--release",
+    "-Z",
+    "build-std=core,alloc",
+    "-Z",
+    "build-std-features=compiler-builtins-mem",
+]
+
+[tasks.vasistas-client-release]
+description = "Build the Vasistas client SDK + demo (release)"
+cwd = "workspace/components/vasistas-client"
+command = "cargo"
+args = [
+    "build",
+    "--target",
+    "x86_64-unknown-none",
+    "--release",
+    "-Z",
+    "build-std=core,alloc",
+    "-Z",
+    "build-std-features=compiler-builtins-mem",
+]
+
+[tasks.lucarne-release]
+description = "Build the Lucarne desktop terminal (release)"
+cwd = "workspace/components/lucarne"
+command = "cargo"
+args = [
+    "build",
+    "--target",
+    "x86_64-unknown-none",
+    "--release",
+    "-Z",
+    "build-std=core,alloc",
+    "-Z",
+    "build-std-features=compiler-builtins-mem",
+]
 
 [tasks.dhcp-client-release]
 description = "Build DHCP client (release)"
 cwd = "workspace/components/netutils/dhcp-client"
 command = "cargo"
-args = ["build", "--target", "x86_64-unknown-none", "--release", "-Z", "build-std=core,alloc", "-Z", "build-std-features=compiler-builtins-mem"]
+args = [
+    "build",
+    "--target",
+    "x86_64-unknown-none",
+    "--release",
+    "-Z",
+    "build-std=core,alloc",
+    "-Z",
+    "build-std-features=compiler-builtins-mem",
+]
 
 [tasks.ping-release]
 description = "Build ping utility (release)"
 cwd = "workspace/components/netutils/ping"
 command = "cargo"
-args = ["build", "--target", "x86_64-unknown-none", "--release", "-Z", "build-std=core,alloc", "-Z", "build-std-features=compiler-builtins-mem"]
+args = [
+    "build",
+    "--target",
+    "x86_64-unknown-none",
+    "--release",
+    "-Z",
+    "build-std=core,alloc",
+    "-Z",
+    "build-std-features=compiler-builtins-mem",
+]
 
 [tasks.telnetd-release]
 description = "Build telnet server (release)"
 cwd = "workspace/components/netutils/telnetd"
 command = "cargo"
-args = ["build", "--target", "x86_64-unknown-none", "--release", "-Z", "build-std=core,alloc", "-Z", "build-std-features=compiler-builtins-mem"]
+args = [
+    "build",
+    "--target",
+    "x86_64-unknown-none",
+    "--release",
+    "-Z",
+    "build-std=core,alloc",
+    "-Z",
+    "build-std-features=compiler-builtins-mem",
+]
 
 [tasks.udp-tool-release]
 description = "Build UDP utility (release)"
 cwd = "workspace/components/netutils/udp-tool"
 command = "cargo"
-args = ["build", "--target", "x86_64-unknown-none", "--release", "-Z", "build-std=core,alloc", "-Z", "build-std-features=compiler-builtins-mem"]
+args = [
+    "build",
+    "--target",
+    "x86_64-unknown-none",
+    "--release",
+    "-Z",
+    "build-std=core,alloc",
+    "-Z",
+    "build-std-features=compiler-builtins-mem",
+]
 
 [tasks.strate-web-admin-release]
 description = "Build web-admin silo (release)"
 cwd = "workspace/components/strate-web-admin"
 command = "cargo"
-args = ["build", "--target", "x86_64-unknown-none", "--release", "-Z", "build-std=core,alloc", "-Z", "build-std-features=compiler-builtins-mem"]
+args = [
+    "build",
+    "--target",
+    "x86_64-unknown-none",
+    "--release",
+    "-Z",
+    "build-std=core,alloc",
+    "-Z",
+    "build-std-features=compiler-builtins-mem",
+]
 
 [tasks.build-console]
 workspace = false
 command = "cargo"
-args = ["build", "--target", "x86_64-unknown-none", "-p", "strate-console", "--release"]
+args = [
+    "build",
+    "--target",
+    "x86_64-unknown-none",
+    "-p",
+    "strate-console",
+    "--release",
+]
 
 # =============================================================================
 # Utility tasks
@@ -734,46 +1474,202 @@ args = ["build", "--release", "--target", "x86_64-pc-windows-gnu"]
 description = "Run with Windows GUI (debug)"
 dependencies = ["uefi-image"]
 command = "cargo"
-args = ["run", "--release", "--target", "x86_64-pc-windows-gnu", "-p", "strate-gui-windows"]
+args = [
+    "run",
+    "--release",
+    "--target",
+    "x86_64-pc-windows-gnu",
+    "-p",
+    "strate-gui-windows",
+]
 
 [tasks.run-wingui-smp]
 description = "Run with Windows GUI SMP (debug)"
 dependencies = ["uefi-image"]
 command = "cargo"
-args = ["run", "--release", "--target", "x86_64-pc-windows-gnu", "-p", "strate-gui-windows", "--", "--smp"]
+args = [
+    "run",
+    "--release",
+    "--target",
+    "x86_64-pc-windows-gnu",
+    "-p",
+    "strate-gui-windows",
+    "--",
+    "--smp",
+]
 
 [tasks.run-wingui-release]
 description = "Run with Windows GUI (release)"
 dependencies = ["uefi-image-release"]
 command = "cargo"
-args = ["run", "--release", "--target", "x86_64-pc-windows-gnu", "-p", "strate-gui-windows"]
+args = [
+    "run",
+    "--release",
+    "--target",
+    "x86_64-pc-windows-gnu",
+    "-p",
+    "strate-gui-windows",
+]
 
 [tasks.run-wingui-smp-release]
 description = "Run with Windows GUI SMP (release)"
 dependencies = ["uefi-image-release"]
 command = "cargo"
-args = ["run", "--release", "--target", "x86_64-pc-windows-gnu", "-p", "strate-gui-windows", "--", "--smp"]
+args = [
+    "run",
+    "--release",
+    "--target",
+    "x86_64-pc-windows-gnu",
+    "-p",
+    "strate-gui-windows",
+    "--",
+    "--smp",
+]
 
 [tasks.run-wingui-dev-opt]
 description = "Run with Windows GUI (dev-opt)"
 dependencies = ["uefi-image"]
 command = "cargo"
-args = ["run", "--profile", "dev-opt", "--target", "x86_64-pc-windows-gnu", "-p", "strate-gui-windows"]
+args = [
+    "run",
+    "--profile",
+    "dev-opt",
+    "--target",
+    "x86_64-pc-windows-gnu",
+    "-p",
+    "strate-gui-windows",
+]
 
 [tasks.run-wingui-smp-dev-opt]
 description = "Run with Windows GUI SMP (dev-opt)"
 dependencies = ["uefi-image"]
 command = "cargo"
-args = ["run", "--profile", "dev-opt", "--target", "x86_64-pc-windows-gnu", "-p", "strate-gui-windows", "--", "--smp"]
+args = [
+    "run",
+    "--profile",
+    "dev-opt",
+    "--target",
+    "x86_64-pc-windows-gnu",
+    "-p",
+    "strate-gui-windows",
+    "--",
+    "--smp",
+]
 
 [tasks.run-wingui-test]
 description = "Run Windows GUI test"
 dependencies = ["uefi-image"]
 command = "cargo"
-args = ["run", "--target", "x86_64-pc-windows-gnu", "-p", "strate-gui-windows", "--", "--test"]
+args = [
+    "run",
+    "--target",
+    "x86_64-pc-windows-gnu",
+    "-p",
+    "strate-gui-windows",
+    "--",
+    "--test",
+]
 
 [tasks.run-wingui-test-release]
 description = "Run Windows GUI test (release)"
 dependencies = ["uefi-image-release"]
 command = "cargo"
-args = ["run", "--release", "--target", "x86_64-pc-windows-gnu", "-p", "strate-gui-windows", "--", "--test"]
+args = [
+    "run",
+    "--release",
+    "--target",
+    "x86_64-pc-windows-gnu",
+    "-p",
+    "strate-gui-windows",
+    "--",
+    "--test",
+]
+
+# =============================================================================
+# Bluetooth console dump
+# =============================================================================
+
+[tasks.strate-bt-release]
+description = "Build Bluetooth LE console dump strate (release)"
+cwd = "workspace/components/bt/strate-bt"
+command = "cargo"
+args = [
+    "build",
+    "--target",
+    "x86_64-unknown-none",
+    "--release",
+    "--features",
+    "runtime",
+    "-Z",
+    "build-std=core,alloc",
+    "-Z",
+    "build-std-features=compiler-builtins-mem",
+]
+
+[tasks.s9vm-dos-session-image]
+description = "Build the UEFI image that boots the live FreeDOS session selftest"
+dependencies = ["uefi-image-release"]
+env = { STRAT9_IMAGE_BASENAME = "s9vm-dos-session", STRAT9_PROFILE = "release", STRAT9_MODULE_PROFILE = "release", STRAT9_INCLUDE_TESTS = "0", STRAT9_BOOT_CONFIG = "workspace/assets/boot/s9vm-dos-session.cfg" }
+script_runner = "@shell"
+script = ['''
+bash tools/scripts/create-uefi-image.sh
+''']
+
+[tasks.s9vm-dos-session-iso]
+description = "Build the live FreeDOS session validation ISO (serial console, s9vm.selftest=freedos_session)"
+dependencies = ["s9vm-dos-session-image"]
+env = { STRAT9_IMAGE_BASENAME = "s9vm-dos-session" }
+script_runner = "@shell"
+script = ['''
+bash tools/scripts/create-iso-uefi.sh
+''']
+
+[tasks.run-s9vm-dos-session-iso]
+description = "Boot the live FreeDOS session ISO in QEMU (serial); with /dev/kvm the session selftest runs for real"
+dependencies = ["s9vm-dos-session-iso"]
+script_runner = "@shell"
+script = [
+    '''
+qemu_accel=tcg
+qemu_cpu=qemu64
+if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+    qemu_accel=kvm
+    qemu_cpu=host,+vmx
+    echo "QEMU acceleration: KVM (VT-x/EPT exposed via -cpu host,+vmx)"
+else
+    echo "QEMU acceleration: TCG (no VT-x: the session selftest is skipped)"
+fi
+# Serial-only image: the PASS/FAIL line of the session selftest goes to stdio.
+[ -f build/OVMF_VARS.fd ] || cp /usr/share/OVMF/OVMF_VARS_4M.fd build/OVMF_VARS.fd
+${QEMU} \
+    -accel "$qemu_accel" \
+    -machine q35 \
+    -cpu "$qemu_cpu" \
+    -smp 2 \
+    -m 2G \
+    -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+    -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
+    -cdrom build/s9vm-dos-session-uefi.iso \
+    -display none \
+    -serial stdio \
+    -no-reboot
+''',
+]
+
+# =============================================================================
+# Crate publication (crates.io)
+# =============================================================================
+
+[tasks.publish-check]
+description = "Dry-run packaging check for every publishable crate (no upload)"
+script_runner = "@shell"
+script = ['''
+bash scripts/publish-check.sh
+''']
+
+[tasks.publish-crates]
+description = "Publish the publishable crates to crates.io (requires CRATES_IO_CONFIRM=publish)"
+script_runner = "@shell"
+script = ['''
+bash scripts/publish-crates.sh --publish
+''']

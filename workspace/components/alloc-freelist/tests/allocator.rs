@@ -1,3 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2023-26 Guillaume Gielly
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! L1 : `alloc-freelist`: bump+free-list allocator behaviour.
 //!
 //! The macro generates a static `GlobalAlloc` over a fixed-size heap array,
@@ -12,6 +27,15 @@ static ALLOC: TestAlloc = TestAlloc;
 
 // The macro defines the allocator struct in the consuming crate.
 define_freelist_allocator!(pub struct TestAlloc; heap_size = 1 << 20;);
+
+// Isolated allocator for the free-list reuse assertion. The test harness and
+// sibling tests allocate through the global allocator concurrently, so using
+// `ALLOC` here would let another test consume the just-freed block.
+mod reuse {
+    use alloc_freelist::define_freelist_allocator;
+
+    define_freelist_allocator!(pub(super) struct ReuseAlloc; heap_size = 1 << 20;);
+}
 
 #[test]
 fn basic_alloc_write_read_dealloc() {
@@ -46,7 +70,7 @@ fn alignment_requests_are_honored() {
 #[test]
 fn zero_sized_and_min_block_handling() {
     unsafe {
-        // Zero-size requests still return a usable unique pointer or null —
+        // Zero-size requests still return a usable unique pointer or null :
         // but must never crash. The freelist enforces MIN_BLOCK_SIZE.
         let layout = Layout::from_size_align(0, 8).unwrap();
         let p = ALLOC.alloc(layout);
@@ -63,16 +87,16 @@ fn freed_blocks_are_reused_by_the_free_list() {
         // bump region this only works via the free list. Use a size big
         // enough to be distinctive but small vs heap.
         let layout = Layout::from_size_align(4096, 8).unwrap();
-        let a = ALLOC.alloc(layout);
+        let a = reuse::ReuseAlloc.alloc(layout);
         assert!(!a.is_null());
         *(a as *mut u64) = 0xAAAA_AAAA_AAAA_AAAA;
-        ALLOC.dealloc(a, layout);
+        reuse::ReuseAlloc.dealloc(a, layout);
 
-        let b = ALLOC.alloc(layout);
+        let b = reuse::ReuseAlloc.alloc(layout);
         assert!(!b.is_null());
         // First-fit free list should hand back the just-freed block.
         assert_eq!(b, a, "freed block not reused by first-fit search");
-        ALLOC.dealloc(b, layout);
+        reuse::ReuseAlloc.dealloc(b, layout);
     }
 }
 

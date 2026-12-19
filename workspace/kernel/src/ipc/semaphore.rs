@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 use crate::sync::{SpinLock, WaitQueue};
 use alloc::{collections::BTreeMap, sync::Arc};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -20,6 +42,8 @@ impl SemId {
 pub enum SemaphoreError {
     #[error("would block")]
     WouldBlock,
+    #[error("operation timed out")]
+    TimedOut,
     #[error("semaphore destroyed")]
     Destroyed,
     #[error("invalid initial value")]
@@ -48,7 +72,15 @@ impl PosixSemaphore {
 
     /// Performs the wait operation.
     pub fn wait(&self) -> Result<(), SemaphoreError> {
-        self.waitq.wait_until(|| {
+        self.wait_deadline(None)
+    }
+
+    /// Wait with a deadline on the scheduler clock (`None` waits forever).
+    ///
+    /// Returns [`SemaphoreError::TimedOut`] if the deadline passes while the
+    /// count is still zero.
+    pub fn wait_deadline(&self, deadline_ns: Option<u64>) -> Result<(), SemaphoreError> {
+        let result = self.waitq.wait_until_deadline(deadline_ns, || {
             // P2 fix: check for pending signals to avoid livelock.
             if crate::process::signal::has_pending_signals() {
                 return Some(Err(SemaphoreError::Interrupted));
@@ -69,7 +101,8 @@ impl PosixSemaphore {
                 Ok(_) => Some(Ok(())),
                 Err(_) => None,
             }
-        })
+        });
+        result.unwrap_or(Err(SemaphoreError::TimedOut))
     }
 
     /// Attempts to wait.
@@ -162,6 +195,10 @@ pub fn get_semaphore(id: SemId) -> Option<Arc<PosixSemaphore>> {
 }
 
 /// Destroys semaphore.
+///
+/// This is a force-destroy: it does not check for other capability holders
+/// and every waiter is woken with [`SemaphoreError::Destroyed`]. Only call it
+/// once the last reference is gone (see `release_capability`).
 pub fn destroy_semaphore(id: SemId) -> Result<(), SemaphoreError> {
     let sem = {
         let mut reg = SEMAPHORES.lock();

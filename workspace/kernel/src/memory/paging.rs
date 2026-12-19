@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Virtual Memory Management (Paging) for Strat9-OS
 //!
 //! Uses the `x86_64` crate's `OffsetPageTable` which is designed for the HHDM
@@ -59,12 +81,16 @@ pub struct BuddyFrameAllocator;
 #[cfg(target_arch = "x86_64")]
 unsafe impl X86FrameAllocator<Size4KiB> for BuddyFrameAllocator {
     fn allocate_frame(&mut self) -> Option<X86PhysFrame<Size4KiB>> {
-        // SAFETY: `BuddyFrameAllocator` is only ever called from within
-        // `OffsetPageTable` during page-table operations.  Those occur either
-        // during single-threaded early boot, or while the caller holds a lock
-        // that disables IRQs (e.g. the scheduler SpinLock, the AddressSpace
-        // lock).  IRQs are therefore guaranteed to be disabled.
-        let token = unsafe { crate::sync::IrqDisabledToken::token_from_trusted_context() };
+        // `with_irqs_disabled` produces a real `IrqDisabledToken`, saving and
+        // restoring RFLAGS, so it is correct even when the caller already holds
+        // IRQs disabled (e.g. during early boot or under a scheduler/AddressSpace
+        // lock).
+        let frame = crate::sync::with_irqs_disabled(|token| {
+            FrameAllocOptions::new()
+                .purpose(FramePurpose::PageTable)
+                .allocate(token)
+        })
+        .ok()?;
 
         // `PageTable` purpose enforces:
         //  - `zeroed = true` unconditionally (cannot be overridden by callers).
@@ -72,11 +98,6 @@ unsafe impl X86FrameAllocator<Size4KiB> for BuddyFrameAllocator {
         //  - `FrameMeta::refcount` set to 1 with `Release` ordering after
         //    zeroing, so any `Acquire` load of the refcount observes a clean
         //    frame.
-        let frame = FrameAllocOptions::new()
-            .purpose(FramePurpose::PageTable)
-            .allocate(&token)
-            .ok()?;
-
         X86PhysFrame::from_start_address(frame.start_address).ok()
     }
 }
@@ -92,11 +113,9 @@ impl crate::arch::x86_64::structures::paging::FrameAllocator<crate::arch::xshim:
 }
 
 /// Paging initialization flag.
-#[cfg(target_arch = "x86_64")]
 static mut PAGING_READY: bool = false;
 
 /// Physical address of the kernel's level-4 page table (set at init, never changes).
-#[cfg(target_arch = "x86_64")]
 static mut KERNEL_CR3: PhysAddr = PhysAddr::new_truncate(0);
 
 /// Serializes mutations of the canonical kernel page tables.
@@ -107,19 +126,8 @@ static mut KERNEL_CR3: PhysAddr = PhysAddr::new_truncate(0);
 static KERNEL_PT_LOCK: SpinLock<()> = SpinLock::new(());
 
 /// Returns whether initialized.
-///
-/// On riscv64 the Sv39 root is created during boot (before the scheduler
-/// starts) and is the single global page table; there is no separate
-/// `paging::init` step, so readiness is derived from the root itself.
 pub fn is_initialized() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        unsafe { *(&raw const PAGING_READY) }
-    }
-    #[cfg(target_arch = "riscv64")]
-    {
-        crate::arch::riscv64::paging::root_physical_address() != 0
-    }
+    unsafe { *(&raw const PAGING_READY) }
 }
 
 /// Initialize the paging subsystem.
@@ -129,19 +137,6 @@ pub fn is_initialized() -> bool {
 ///
 /// Must be called after the buddy allocator and HHDM offset are initialized.
 pub fn init(hhdm_offset: u64) {
-    #[cfg(target_arch = "riscv64")]
-    {
-        // Sv39 is set up and activated by the riscv64 boot path; keep the
-        // generic entry point harmless so shared callers do not touch CR3.
-        let _ = hhdm_offset;
-        log::info!(
-            "Paging initialized (riscv64 Sv39): root={:#x}",
-            crate::arch::riscv64::paging::root_physical_address(),
-        );
-        return;
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
     let phys_offset = VirtAddr::new(hhdm_offset);
     let (level_4_frame, _flags) = Cr3::read();
     let level_4_phys = level_4_frame.start_address().as_u64();
@@ -163,7 +158,6 @@ pub fn init(hhdm_offset: u64) {
         hhdm_offset,
         level_4_virt.as_u64(),
     );
-    }
 }
 
 /// Map all RAM regions from the memory map into the HHDM.
@@ -205,18 +199,6 @@ pub fn map_page(
     frame: X86PhysFrame<Size4KiB>,
     flags: PageTableFlags,
 ) -> Result<(), &'static str> {
-    #[cfg(target_arch = "riscv64")]
-    {
-        // Single global Sv39 root: the active table is the kernel table.
-        return crate::arch::riscv64::paging::map_4k(
-            page.start_address().as_u64(),
-            frame.start_address().as_u64(),
-            crate::arch::riscv64::paging::leaf_flags_from_shim(flags),
-        )
-        .map_err(|_| "Failed to map page");
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
     if !is_initialized() {
         return Err("Paging not initialized");
     }
@@ -235,7 +217,6 @@ pub fn map_page(
             .flush();
     }
     Ok(())
-    }
 }
 
 /// Map a page into the kernel's canonical page tables (not the active CR3).
@@ -251,21 +232,6 @@ pub fn map_page_kernel(
     frame: X86PhysFrame<Size4KiB>,
     flags: PageTableFlags,
 ) -> Result<(), &'static str> {
-    #[cfg(target_arch = "riscv64")]
-    {
-        if !is_initialized() {
-            return Err("Paging not initialized");
-        }
-        let _guard = KERNEL_PT_LOCK.lock();
-        return crate::arch::riscv64::paging::map_4k(
-            page.start_address().as_u64(),
-            frame.start_address().as_u64(),
-            crate::arch::riscv64::paging::leaf_flags_from_shim(flags),
-        )
-        .map_err(|_| "Failed to map page (kernel)");
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
     if !is_initialized() {
         return Err("Paging not initialized");
     }
@@ -280,25 +246,25 @@ pub fn map_page_kernel(
     let mut allocator = BuddyFrameAllocator;
 
     unsafe {
+        use crate::x86_crate_shim::structures::paging::mapper::MapToError;
         mapper
             .map_to(page, frame, flags, &mut allocator)
-            .map_err(|_| "Failed to map page (kernel)")?
+            .map_err(|e| match e {
+                MapToError::ParentEntryHugePage => "Failed to map page (kernel): parent huge page",
+                MapToError::PageAlreadyMapped(_) => {
+                    "Failed to map page (kernel): page already mapped"
+                }
+                MapToError::FrameAllocationFailed => {
+                    "Failed to map page (kernel): frame allocation failed"
+                }
+            })?
             .flush();
     }
     Ok(())
-    }
 }
 
 /// Unmap a page from the active CR3, returning the physical frame.
 pub fn unmap_page(page: Page<Size4KiB>) -> Result<X86PhysFrame<Size4KiB>, &'static str> {
-    #[cfg(target_arch = "riscv64")]
-    {
-        let phys = crate::arch::riscv64::paging::unmap_4k(page.start_address().as_u64())
-            .map_err(|_| "Failed to unmap page")?;
-        return Ok(X86PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(phys)));
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
     if !is_initialized() {
         return Err("Paging not initialized");
     }
@@ -311,7 +277,6 @@ pub fn unmap_page(page: Page<Size4KiB>) -> Result<X86PhysFrame<Size4KiB>, &'stat
     let (frame, flush) = mapper.unmap(page).map_err(|_| "Failed to unmap page")?;
     flush.flush();
     Ok(frame)
-    }
 }
 
 /// Unmap a page from the kernel's canonical page tables.
@@ -320,15 +285,6 @@ pub fn unmap_page(page: Page<Size4KiB>) -> Result<X86PhysFrame<Size4KiB>, &'stat
 /// the kernel's L4 table so that the page is no longer visible in any address
 /// space.
 pub fn unmap_page_kernel(page: Page<Size4KiB>) -> Result<X86PhysFrame<Size4KiB>, &'static str> {
-    #[cfg(target_arch = "riscv64")]
-    {
-        let _guard = KERNEL_PT_LOCK.lock();
-        let phys = crate::arch::riscv64::paging::unmap_4k(page.start_address().as_u64())
-            .map_err(|_| "Failed to unmap page (kernel)")?;
-        return Ok(X86PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(phys)));
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
     if !is_initialized() {
         return Err("Paging not initialized");
     }
@@ -345,19 +301,12 @@ pub fn unmap_page_kernel(page: Page<Size4KiB>) -> Result<X86PhysFrame<Size4KiB>,
         .map_err(|_| "Failed to unmap page (kernel)")?;
     flush.flush();
     Ok(frame)
-    }
 }
 
 /// Translate a virtual address to its mapped physical address.
 ///
 /// Returns `None` if the address is not mapped.
 pub fn translate(addr: VirtAddr) -> Option<PhysAddr> {
-    #[cfg(target_arch = "riscv64")]
-    {
-        return crate::arch::riscv64::paging::translate(addr.as_u64()).map(PhysAddr::new);
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
     if !is_initialized() {
         return None;
     }
@@ -368,11 +317,16 @@ pub fn translate(addr: VirtAddr) -> Option<PhysAddr> {
     let mapper = unsafe { &mut *level_4_virt.as_mut_ptr::<PageTable>() };
     let mapper = unsafe { OffsetPageTable::new(mapper, phys_offset) };
     mapper.translate_addr(addr)
-    }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[allow(dead_code)] // Retained active-page-table translation wrapper.
 fn translate_via_active_page_tables(addr: VirtAddr) -> Option<PhysAddr> {
+    translate_via_active_page_tables_sized(addr).map(|(phys, _)| phys)
+}
+
+/// Same walk as [`translate_via_active_page_tables`], also returning the size in
+/// bytes of the leaf page that maps `addr` (4 KiB, 2 MiB or 1 GiB).
+fn translate_via_active_page_tables_sized(addr: VirtAddr) -> Option<(PhysAddr, u64)> {
     let hhdm = crate::memory::hhdm_offset();
     let (level_4_frame, _) = Cr3::read();
 
@@ -389,8 +343,9 @@ fn translate_via_active_page_tables(addr: VirtAddr) -> Option<PhysAddr> {
             return None;
         }
         if l3e & 0x80 != 0 {
-            return Some(PhysAddr::new(
-                (l3e & 0x000F_FFFF_C000_0000) + (addr.as_u64() & 0x3FFF_FFFF),
+            return Some((
+                PhysAddr::new((l3e & 0x000F_FFFF_C000_0000) + (addr.as_u64() & 0x3FFF_FFFF)),
+                1 << 30,
             ));
         }
 
@@ -400,8 +355,9 @@ fn translate_via_active_page_tables(addr: VirtAddr) -> Option<PhysAddr> {
             return None;
         }
         if l2e & 0x80 != 0 {
-            return Some(PhysAddr::new(
-                (l2e & 0x000F_FFFF_FFE0_0000) + (addr.as_u64() & 0x1F_FFFF),
+            return Some((
+                PhysAddr::new((l2e & 0x000F_FFFF_FFE0_0000) + (addr.as_u64() & 0x1F_FFFF)),
+                1 << 21,
             ));
         }
 
@@ -411,8 +367,9 @@ fn translate_via_active_page_tables(addr: VirtAddr) -> Option<PhysAddr> {
             return None;
         }
 
-        Some(PhysAddr::new(
-            (l1e & 0x000F_FFFF_FFFF_F000) + (addr.as_u64() & 0xFFF),
+        Some((
+            PhysAddr::new((l1e & 0x000F_FFFF_FFFF_F000) + (addr.as_u64() & 0xFFF)),
+            4096,
         ))
     }
 }
@@ -427,49 +384,35 @@ pub fn is_hhdm_range_mapped_now(phys_base: u64, size: u64) -> bool {
         return true;
     }
 
-    // riscv64 boots in bare mode (identity mapping) and the Sv39 mapper
-    // keeps an identity mapping for every RAM/MMIO region from the DTB, so
-    // accessibility is tracked by the physical-access range rather than by
-    // walking x86 page tables.
-    #[cfg(target_arch = "riscv64")]
-    {
-        return crate::memory::physical_access::identity_range_accessible(phys_base, size);
-    }
+    let start = phys_base & !0xFFF;
+    let end = phys_base.saturating_add(size).saturating_add(0xFFF) & !0xFFF;
 
-    #[cfg(target_arch = "x86_64")]
-    {
-        let start = phys_base & !0xFFF;
-        let end = phys_base.saturating_add(size).saturating_add(0xFFF) & !0xFFF;
-
-        crate::e9_mark!(b'*');
-        let mut phys = start;
-        while phys < end {
-            let virt = VirtAddr::new(crate::memory::phys_to_virt(phys));
-            let mapped = match translate_via_active_page_tables(virt) {
-                Some(m) => m,
-                None => return false,
-            };
-            if mapped.as_u64() != phys {
-                return false;
-            }
-            phys = phys.saturating_add(4096);
+    crate::e9_mark!(b'*');
+    let mut phys = start;
+    while phys < end {
+        let virt = VirtAddr::new(crate::memory::phys_to_virt(phys));
+        let (mapped, page_size) = match translate_via_active_page_tables_sized(virt) {
+            Some(m) => m,
+            None => return false,
+        };
+        if mapped.as_u64() != phys {
+            return false;
         }
-        crate::e9_mark!(b'+');
-        true
+        // A 2 MiB / 1 GiB leaf maps the rest of its extent linearly, so every
+        // 4 KiB page up to the end of this leaf is mapped identically: skip it
+        // instead of re-walking the tables once per page (a 2 GiB region was
+        // ~500k walks, repeated by boot_alloc's binary search).
+        let remaining_in_page = page_size - (virt.as_u64() & (page_size - 1));
+        phys = phys.saturating_add(remaining_in_page);
     }
+    crate::e9_mark!(b'+');
+    true
 }
 
 /// Read the current CR3 value (physical address of the active level-4 page table).
 pub fn active_page_table() -> PhysAddr {
-    #[cfg(target_arch = "riscv64")]
-    {
-        return PhysAddr::new(crate::arch::riscv64::paging::root_physical_address());
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        let (frame, _) = Cr3::read();
-        frame.start_address()
-    }
+    let (frame, _) = Cr3::read();
+    frame.start_address()
 }
 
 /// Return the physical address of the kernel's level-4 page table.
@@ -477,15 +420,8 @@ pub fn active_page_table() -> PhysAddr {
 /// This is the CR3 value captured at init time : used by `AddressSpace::new_user()`
 /// to clone kernel mappings (PML4 entries 256..512) into new address spaces.
 pub fn kernel_l4_phys() -> PhysAddr {
-    #[cfg(target_arch = "riscv64")]
-    {
-        return PhysAddr::new(crate::arch::riscv64::paging::root_physical_address());
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        // SAFETY: Written once during single-threaded init, read-only after that.
-        unsafe { *(&raw const KERNEL_CR3) }
-    }
+    // SAFETY: Written once during single-threaded init, read-only after that.
+    unsafe { *(&raw const KERNEL_CR3) }
 }
 
 /// Ensure a physical address is identity-mapped in the HHDM region.
@@ -529,6 +465,204 @@ fn uncached_hhdm_flags() -> PageTableFlags {
     flags
 }
 
+/// Flags selecting write-combining (WC) for a 4 KiB HHDM mapping.
+///
+/// The PAT index is `(PAT << 2) | (PCD << 1) | PWT` with PAT = PTE bit 12.
+/// `arch::x86_64::pat::init()` programs slot 1 (index `0b001`) as WC, which a
+/// leaf selects with `PWT = 1`, `PCD = 0` and the PAT bit clear. Setting bit
+/// 12 instead would select slot 4, which stays Uncacheable.
+#[cfg(target_arch = "x86_64")]
+fn wc_hhdm_flags() -> PageTableFlags {
+    // PAT index for 4 KiB pages is `(PAT << 2) | (PCD << 1) | PWT`.
+    // PA1 is programmed to Write-Combining by `arch::x86_64::pat`, so a WC
+    // leaf selects it with PWT=1, PCD=0 and the PAT bit (bit 12) clear.
+    // Using bit 12 here would select PA4, which stays Uncacheable.
+    PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::NO_EXECUTE
+        | PageTableFlags::WRITE_THROUGH
+}
+
+/// Whether this CPU can map memory as write-combining through PAT.
+///
+/// Returns `false` on architectures without PAT.
+pub fn framebuffer_wc_supported() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::arch::x86_64::pat::wc_supported()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Map a physical framebuffer range into the HHDM as write-combining (WC).
+///
+/// Unlike [`ensure_identity_map_range`], this helper **updates** the cache
+/// policy of pages that are already mapped (firmware framebuffer mappings or
+/// RAM the bootloader already described): a WC framebuffer is only useful if
+/// the existing WB/UC leaf is rewritten. Pages that are not mapped at all are
+/// created with WC flags.
+///
+/// Only the requested range is touched. On CPUs whose PAT has no WC slot the
+/// call falls back to the UC identity mapping so the framebuffer remains
+/// usable (with slower MMIO writes) instead of unmapped.
+pub fn ensure_framebuffer_range_wc(phys_base: u64, size: u64) {
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (phys_base, size);
+        return;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::x86_crate_shim::structures::paging::{
+            mapper::{MappedFrame, TranslateResult},
+            PageSize, Size1GiB, Size2MiB,
+        };
+
+        if size == 0 || !is_initialized() {
+            return;
+        }
+
+        if !framebuffer_wc_supported() {
+            log::warn!(
+                "IA32_PAT has no WC slot; mapping framebuffer {:#x}..{:#x} as UC",
+                phys_base,
+                phys_base.saturating_add(size),
+            );
+            ensure_identity_map_range(phys_base, size);
+            return;
+        }
+
+        let page_size = 4096u64;
+        let start = phys_base & !(page_size - 1);
+        let end = (phys_base.saturating_add(size).saturating_add(page_size - 1)) & !(page_size - 1);
+        if start >= end {
+            return;
+        }
+
+        let _guard = KERNEL_PT_LOCK.lock();
+        let flags = wc_hhdm_flags();
+        let phys_offset = VirtAddr::new(crate::memory::hhdm_offset());
+        let (level_4_frame, _) = Cr3::read();
+        let level_4_virt = phys_offset + level_4_frame.start_address().as_u64();
+
+        // SAFETY: level_4_virt points to the active CR3 PML4 via HHDM.
+        let l4_table = unsafe { &mut *level_4_virt.as_mut_ptr::<PageTable>() };
+        let mut mapper = unsafe { OffsetPageTable::new(l4_table, phys_offset) };
+        let mut allocator = BuddyFrameAllocator;
+
+        let mut mapped_count: u64 = 0;
+        let mut updated_count: u64 = 0;
+        let mut p = start;
+        while p < end {
+            let virt = VirtAddr::new(crate::memory::phys_to_virt(p));
+            let page = Page::<Size4KiB>::containing_address(virt);
+
+            if mapper.translate_addr(virt).is_none() {
+                let frame = X86PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(p));
+                // SAFETY: frame is a valid physical page; mapper uses HHDM offset.
+                match unsafe { mapper.map_to(page, frame, flags, &mut allocator) } {
+                    Ok(flush) => {
+                        flush.flush();
+                        mapped_count += 1;
+                    }
+                    Err(_) => {
+                        log::error!("ensure_framebuffer_range_wc: failed to map {:#x}", p);
+                    }
+                }
+            } else {
+                // The bootloader often maps the HHDM with 2 MiB / 1 GiB leaves.
+                // Retype a huge leaf as a whole when it lies entirely inside
+                // the framebuffer; otherwise leave it alone (it also covers
+                // unrelated memory) and skip to its end with a single warning.
+                let huge_size = match mapper.translate(virt) {
+                    TranslateResult::Mapped {
+                        frame: MappedFrame::Size2MiB(_),
+                        ..
+                    } => Some(Size2MiB::SIZE),
+                    TranslateResult::Mapped {
+                        frame: MappedFrame::Size1GiB(_),
+                        ..
+                    } => Some(Size1GiB::SIZE),
+                    _ => None,
+                };
+
+                if let Some(huge) = huge_size {
+                    let huge_start = p & !(huge - 1);
+                    let huge_end = huge_start.saturating_add(huge);
+                    if huge_start >= start && huge_end <= end {
+                        let res = if huge == Size2MiB::SIZE {
+                            let hp = Page::<Size2MiB>::containing_address(virt);
+                            // SAFETY: the leaf exists and lies entirely inside
+                            // the framebuffer; only its cache policy changes.
+                            unsafe { mapper.update_flags(hp, flags) }.map(|f| f.flush())
+                        } else {
+                            let hp = Page::<Size1GiB>::containing_address(virt);
+                            // SAFETY: as above, for a 1 GiB leaf.
+                            unsafe { mapper.update_flags(hp, flags) }.map(|f| f.flush())
+                        };
+                        match res {
+                            Ok(()) => updated_count += huge / page_size,
+                            Err(_) => log::error!(
+                                "ensure_framebuffer_range_wc: failed to update huge page {:#x}",
+                                huge_start
+                            ),
+                        }
+                    } else {
+                        log::warn!(
+                            "ensure_framebuffer_range_wc: huge page {:#x}..{:#x} extends \
+                             outside the framebuffer; WC not applied",
+                            huge_start,
+                            huge_end
+                        );
+                    }
+                    p = huge_end;
+                    continue;
+                }
+
+                // SAFETY: the mapping exists and the flags only change cache
+                // policy; the caller is wiring a framebuffer under its lock.
+                match unsafe { mapper.update_flags(page, flags) } {
+                    Ok(flush) => {
+                        flush.flush();
+                        updated_count += 1;
+                    }
+                    Err(_) => {
+                        log::error!("ensure_framebuffer_range_wc: failed to update {:#x}", p);
+                    }
+                }
+            }
+            p = p.saturating_add(page_size);
+        }
+
+        // Other CPUs may hold stale TLB entries for the HHDM range. The IPI
+        // path is a no-op until the APIC is initialized (early boot).
+        if mapped_count + updated_count > 0 {
+            let virt_start = VirtAddr::new(crate::memory::phys_to_virt(start));
+            let virt_end = VirtAddr::new(crate::memory::phys_to_virt(end));
+            crate::arch::x86_64::tlb::shootdown_range(virt_start, virt_end);
+            log::debug!(
+                "Framebuffer WC: {} mapped, {} retyped, phys {:#x}..{:#x}",
+                mapped_count,
+                updated_count,
+                start,
+                end,
+            );
+        }
+
+        // A memory-type change needs more than a TLB flush: CPUs may still
+        // hold cache lines for the same physical memory filled under the old
+        // (WB) type. WBINVD on every CPU drops them; a TLB flush alone would
+        // leave the stale lines in place.
+        if updated_count > 0 {
+            crate::arch::x86_64::tlb::shootdown_caches();
+        }
+    }
+}
+
 // Existing mappings retain their cache policy and ELF protections. Only the
 // RAM-map caller requests WB; missing MMIO/firmware pages use UC and NX.
 fn ensure_hhdm_range(phys_base: u64, size: u64, flags: PageTableFlags) {
@@ -543,30 +677,6 @@ fn ensure_hhdm_range(phys_base: u64, size: u64, flags: PageTableFlags) {
         return;
     }
 
-    // On riscv64 the HHDM is the identity mapping maintained in the Sv39
-    // root.  Map any missing page identity-wise through the same mapper.
-    #[cfg(target_arch = "riscv64")]
-    {
-        let mut p = start;
-        while p < end {
-            if crate::arch::riscv64::paging::translate(p).is_none() {
-                if crate::arch::riscv64::paging::map_4k(
-                    p,
-                    p,
-                    crate::arch::riscv64::paging::leaf_flags_from_shim(flags),
-                )
-                .is_err()
-                {
-                    log::error!("ensure_identity_map_range: failed to map {:#x}", p);
-                }
-            }
-            p = p.saturating_add(page_size);
-        }
-        return;
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    {
     let phys_offset = VirtAddr::new(crate::memory::hhdm_offset());
     let (level_4_frame, _) = Cr3::read();
     let level_4_virt = phys_offset + level_4_frame.start_address().as_u64();
@@ -605,7 +715,6 @@ fn ensure_hhdm_range(phys_base: u64, size: u64, flags: PageTableFlags) {
             start,
             end,
         );
-    }
     }
 }
 

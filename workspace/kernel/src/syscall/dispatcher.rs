@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Strat9-OS syscall dispatcher
 //!
 //! Routes syscall numbers to handler functions and converts results to RAX values.
@@ -16,14 +38,14 @@
 use crate::ipc::{channel, port, semaphore, shared_ring, ChanId, PortId, RingId, SemId};
 
 use super::{
-    chan, debug, error::SyscallError, exec::sys_execve, fork::sys_fork, ipc_port, ipc_ring, net,
-    numbers::*, pci, process as proc_sys, semaphore as sem_handler, transport, volume,
-    SyscallFrame,
+    chan, debug, error::SyscallError, exec::sys_execve, fork::sys_fork, iommu, ipc_port, ipc_ring,
+    ipc_v2, net, numbers::*, pci, process as proc_sys, sched, semaphore as sem_handler, trace,
+    transport, vmm, volume, SyscallFrame,
 };
 use crate::{
     async_io::syscall as async_sys,
     capability::{release_capability, CapId, CapPermissions, ResourceType},
-    memory::{UserSliceRead, UserSliceWrite},
+    memory::{UserSliceRead, UserSliceReadWrite, UserSliceWrite},
     process::current_task_clone,
     silo,
 };
@@ -47,31 +69,6 @@ static SYSCALL_TRACE_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::
 /// # Safety
 /// Called from naked assembly. `frame` must be a valid pointer to a
 /// `SyscallFrame` on the current kernel stack.
-/// Whether a syscall number belongs to the silo/module management API.
-fn is_silo_syscall(nr: usize) -> bool {
-    matches!(
-        nr,
-        SYS_SILO_CREATE
-            | SYS_SILO_CONFIG
-            | SYS_SILO_ATTACH_MODULE
-            | SYS_SILO_START
-            | SYS_SILO_START_NAMED
-            | SYS_SILO_STOP
-            | SYS_SILO_KILL
-            | SYS_SILO_EVENT_NEXT
-            | SYS_SILO_SUSPEND
-            | SYS_SILO_RESUME
-            | SYS_SILO_PLEDGE
-            | SYS_SILO_UNVEIL
-            | SYS_SILO_ENTER_SANDBOX
-            | SYS_SILO_RENAME
-            | SYS_MODULE_LOAD
-            | SYS_MODULE_UNLOAD
-            | SYS_MODULE_GET_SYMBOL
-            | SYS_MODULE_QUERY
-    )
-}
-
 #[no_mangle]
 pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
     let syscall_num = frame.rax as usize;
@@ -91,6 +88,28 @@ pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
     let arg4 = frame.r10;
     let arg5 = frame.r8;
     let _arg6 = frame.r9;
+
+    // Syscall tracing. The mask is checked first so the common (disabled)
+    // path does not even take the scheduler lock to build a context.
+    let trace_ctx = if crate::trace::enabled(crate::trace::category::SYSCALL_ALL) {
+        crate::process::current_task_clone()
+            .map(|t| crate::trace::TraceTaskCtx::from_task(t.as_ref()))
+            .unwrap_or_else(crate::trace::TraceTaskCtx::empty)
+    } else {
+        crate::trace::TraceTaskCtx::empty()
+    };
+    if crate::trace::enabled(crate::trace::category::SYSCALL_ENTER) {
+        crate::trace::record(
+            crate::trace::category::SYSCALL_ENTER,
+            crate::trace::TraceKind::SyscallEnter,
+            0,
+            trace_ctx,
+            0,
+            0,
+            syscall_num as u64,
+            0,
+        );
+    }
 
     // Rate-limited trace with relaxed-count optimisation.
     //
@@ -130,12 +149,14 @@ pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
 
     let result = match syscall_num {
         SYS_NULL => sys_null(),
-        SYS_HANDLE_DUPLICATE => sys_handle_duplicate(arg1),
+        SYS_HANDLE_DUPLICATE => sys_handle_duplicate(arg1, arg2),
         SYS_HANDLE_CLOSE => sys_handle_close(arg1),
         SYS_HANDLE_WAIT => sys_handle_wait(arg1, arg2),
         SYS_HANDLE_GRANT => sys_handle_grant(arg1, arg2),
+        SYS_HANDLE_GRANT_TO => sys_handle_grant_to(arg1, arg2, arg3 as u32),
         SYS_HANDLE_REVOKE => sys_handle_revoke(arg1),
         SYS_HANDLE_INFO => sys_handle_info(arg1, arg2),
+        SYS_HANDLE_WAIT_MANY => sys_handle_wait_many(arg1, arg2, arg3),
 
         // Memory management (block 100-199)
         SYS_MMAP => super::mmap::sys_mmap(arg1, arg2, arg3 as u32, arg4 as u32, frame.r8, frame.r9),
@@ -146,6 +167,8 @@ pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_MEM_REGION_EXPORT => super::mmap::sys_mem_region_export(arg1),
         SYS_MEM_REGION_MAP => super::mmap::sys_mem_region_map(arg1, arg2, arg3),
         SYS_MEM_REGION_INFO => super::mmap::sys_mem_region_info(arg1, arg2),
+        SYS_MLOCK => super::mmap::sys_mlock(arg1, arg2),
+        SYS_MUNLOCK => super::mmap::sys_munlock(arg1, arg2),
 
         // Process management (block 300-399)
         SYS_PROC_EXIT => sys_proc_exit(arg1),
@@ -178,6 +201,12 @@ pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_THREAD_JOIN => proc_sys::sys_thread_join(arg1, arg2, arg3),
         SYS_THREAD_EXIT => proc_sys::sys_thread_exit(arg1),
         SYS_UNAME => sys_uname(arg1),
+        //  Scheduling (345-349) ================================================
+        SYS_SCHED_SET => sched::sys_sched_set(arg1, arg2),
+        SYS_SCHED_GET => sched::sys_sched_get(),
+        SYS_SCHED_SETAFFINITY => sched::sys_sched_setaffinity(arg1),
+        SYS_SCHED_GETAFFINITY => sched::sys_sched_getaffinity(),
+        SYS_SCHED_INFO => sched::sys_sched_info(arg1),
         //  Thread lifecycle (333-334) ===========================================
         SYS_SET_TID_ADDRESS => proc_sys::sys_set_tid_address(arg1),
         SYS_EXIT_GROUP => proc_sys::sys_exit_group(arg1),
@@ -216,10 +245,14 @@ pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
         // IPC port syscalls ================================================
         SYS_IPC_CREATE_PORT => ipc_port::sys_ipc_create_port(arg1),
         SYS_IPC_SEND => ipc_port::sys_ipc_send(arg1, arg2),
+        SYS_IPC_SEND_TIMEOUT => ipc_port::sys_ipc_send_timeout(arg1, arg2, arg3),
+        SYS_IPC_TRY_SEND => ipc_port::sys_ipc_try_send(arg1, arg2),
         SYS_IPC_RECV => ipc_port::sys_ipc_recv(arg1, arg2),
+        SYS_IPC_RECV_TIMEOUT => ipc_port::sys_ipc_recv_timeout(arg1, arg2, arg3),
         SYS_IPC_TRY_RECV => ipc_port::sys_ipc_try_recv(arg1, arg2),
         SYS_IPC_CONNECT => ipc_port::sys_ipc_connect(arg1, arg2),
         SYS_IPC_CALL => ipc_port::sys_ipc_call(arg1, arg2),
+        SYS_IPC_CALL_TIMEOUT => ipc_port::sys_ipc_call_timeout(arg1, arg2, arg3),
         SYS_IPC_REPLY => ipc_port::sys_ipc_reply(arg1),
         SYS_IPC_BIND_PORT => ipc_port::sys_ipc_bind_port(arg1, arg2, arg3),
         SYS_IPC_UNBIND_PORT => ipc_port::sys_ipc_unbind_port(arg1, arg2),
@@ -231,6 +264,7 @@ pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
         // Semaphore syscalls ================================================
         SYS_SEM_CREATE => sem_handler::sys_sem_create(arg1),
         SYS_SEM_WAIT => sem_handler::sys_sem_wait(arg1),
+        SYS_SEM_WAIT_TIMEOUT => sem_handler::sys_sem_wait_timeout(arg1, arg2),
         SYS_SEM_TRYWAIT => sem_handler::sys_sem_trywait(arg1),
         SYS_SEM_POST => sem_handler::sys_sem_post(arg1),
         SYS_SEM_CLOSE => sem_handler::sys_sem_close(arg1),
@@ -249,15 +283,39 @@ pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_TRANSPORT_CLOSE => transport::sys_transport_close(arg1),
         SYS_TRANSPORT_INFO => transport::sys_transport_info(arg1, arg2),
 
+        // IPC ABI v2 (270-280) ==============================================
+        SYS_EP_CREATE => with_proc(|p| ipc_v2::sys_ep_create(p, arg1, arg2)),
+        SYS_IPC_MINT => with_proc(|p| ipc_v2::sys_ipc_mint(p, arg1, arg2, arg3)),
+        SYS_EP_SEND => with_proc(|p| ipc_v2::sys_ep_send(p, arg1, arg2, arg3, arg4)),
+        SYS_EP_CALL => with_proc(|p| ipc_v2::sys_ep_call(p, arg1, arg2, arg3, arg4, arg5)),
+        SYS_EP_RECV => with_proc(|p| ipc_v2::sys_ep_recv(p, arg1, arg2, arg3, arg4)),
+        SYS_EP_REPLY => with_proc(|p| ipc_v2::sys_ep_reply(p, arg1, arg2)),
+        SYS_EP_REPLY_RECV => {
+            with_proc(|p| ipc_v2::sys_ep_reply_recv(p, arg1, arg2, arg3, arg4, arg5, frame.r9))
+        }
+        SYS_EP_BIND_NOTIF => with_proc(|p| ipc_v2::sys_ep_bind_notif(p, arg1, arg2)),
+        SYS_NOTIF_CREATE => with_proc(|p| ipc_v2::sys_notif_create(p, arg1)),
+        SYS_NOTIF_SIGNAL => with_proc(|p| ipc_v2::sys_notif_signal(p, arg1, arg2)),
+        SYS_NOTIF_WAIT => with_proc(|p| ipc_v2::sys_notif_wait(p, arg1, arg2, arg3, arg4)),
+        SYS_NS_BIND => with_proc(|p| ipc_v2::sys_ns_bind(p, arg1, arg2, arg3, arg4)),
+        SYS_NS_LOOKUP => with_proc(|p| ipc_v2::sys_ns_lookup(p, arg1, arg2, arg3)),
+        SYS_NS_UNBIND => with_proc(|p| ipc_v2::sys_ns_unbind(p, arg1, arg2)),
+        SYS_MEMOBJ_CREATE => with_proc(|p| ipc_v2::sys_memobj_create(p, arg1, arg2)),
+        SYS_MEMOBJ_MAP => with_proc(|p| ipc_v2::sys_memobj_map(p, arg1, arg2, arg3, arg4, arg5)),
+        n if SYS_IPC_V2_RESERVED.contains(&n) => Err(SyscallError::NotImplemented),
+
         // PCI syscalls ======================================================
         SYS_PCI_ENUM => pci::sys_pci_enum(arg1, arg2, arg3),
         SYS_PCI_CFG_READ => pci::sys_pci_cfg_read(arg1, arg2, arg3),
         SYS_PCI_CFG_WRITE => pci::sys_pci_cfg_write(arg1, arg2, arg3, arg4),
+        SYS_PCI_RESCAN => pci::sys_pci_rescan(),
 
         // Typed MPMC sync-channel (IPC-02) ==================================
         SYS_CHAN_CREATE => chan::sys_chan_create(arg1),
         SYS_CHAN_SEND => chan::sys_chan_send(arg1, arg2),
+        SYS_CHAN_SEND_TIMEOUT => chan::sys_chan_send_timeout(arg1, arg2, arg3),
         SYS_CHAN_RECV => chan::sys_chan_recv(arg1, arg2),
+        SYS_CHAN_RECV_TIMEOUT => chan::sys_chan_recv_timeout(arg1, arg2, arg3),
         SYS_CHAN_TRY_RECV => chan::sys_chan_try_recv(arg1, arg2),
         SYS_CHAN_CLOSE => chan::sys_chan_close(arg1),
         SYS_MODULE_LOAD => silo::sys_module_load(arg1, arg2),
@@ -303,12 +361,81 @@ pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_OPENAT => crate::vfs::sys_openat(arg1, arg2, arg3, arg4),
         SYS_FSTATAT => crate::vfs::sys_fstatat(arg1, arg2, arg3, arg5),
         SYS_FACCESSAT => crate::vfs::sys_faccessat(arg1, arg2, arg3, arg4, frame.r8),
+        SYS_UTIMENSAT => crate::vfs::sys_utimensat(arg1, arg2, arg3, arg4),
 
-        // Network syscalls (500-599) ========================================
+        // Network syscalls (470-489) ========================================
         SYS_NET_RECV => net::sys_net_recv(arg1, arg2),
         SYS_NET_SEND => net::sys_net_send(arg1, arg2),
         SYS_NET_INFO => net::sys_net_info(arg1, arg2),
+        SYS_NET_OPEN => net::sys_net_open(),
         SYS_NET_REGISTER => net::sys_net_register(),
+        SYS_NET_QUEUE_MAP => net::sys_net_queue_map(arg1, arg2, arg3),
+        SYS_NET_KICK => net::sys_net_kick(arg1, arg2),
+        SYS_NET_IRQ_BIND => net::sys_net_irq_bind(arg1, arg2, arg3),
+        SYS_NET_LINK => net::sys_net_link(arg1, arg2),
+        SYS_NET_RX_BATCH => net::sys_net_rx_batch(arg1, arg2, arg3),
+        SYS_NET_TX_BATCH => net::sys_net_tx_batch(arg1, arg2, arg3),
+        SYS_NET_QUEUE_INFO => net::sys_net_queue_info(arg1, arg2, arg3),
+        SYS_NET_EVENT_WAIT => net::sys_net_event_wait(arg1, arg2, arg3),
+        SYS_NET_FEATURES => net::sys_net_features(arg1, arg2, arg3),
+        SYS_NET_TX_PUBLISH => net::sys_net_tx_publish(arg1, arg2),
+        SYS_NET_DEVICE_EVENT => net::sys_net_device_event(arg1),
+        SYS_NET_QUIESCE => net::sys_net_quiesce(arg1),
+        SYS_NET_RESUME => net::sys_net_resume(arg1),
+        SYS_NET_QUEUE_UNMAP => net::sys_net_queue_unmap(arg1, arg2),
+
+        // IOMMU / DMA isolation (520-539) ==================================
+        SYS_IOMMU_INFO => iommu::sys_iommu_info(arg1),
+        SYS_IOMMU_DOMAIN_CREATE => iommu::sys_iommu_domain_create(arg1),
+        SYS_IOMMU_DOMAIN_DESTROY => iommu::sys_iommu_domain_destroy(arg1),
+        SYS_IOMMU_MAP => iommu::sys_iommu_map(arg1, arg2),
+        SYS_IOMMU_UNMAP => iommu::sys_iommu_unmap(arg1, arg2, arg3),
+        SYS_IOMMU_TRANSLATE => iommu::sys_iommu_translate(arg1, arg2),
+        SYS_IOMMU_ACTIVATE => iommu::sys_iommu_activate(),
+        SYS_IOMMU_DOMAIN_INFO => iommu::sys_iommu_domain_info(arg1, arg2),
+        SYS_IOMMU_FAULT_NEXT => iommu::sys_iommu_fault_next(arg1),
+        SYS_IOMMU_DOMAIN_CTL => iommu::sys_iommu_domain_ctl(arg1, arg2, arg3),
+        SYS_IOMMU_MAP_BATCH => iommu::sys_iommu_map_batch(arg1, arg2, arg3),
+        SYS_IOMMU_UNMAP_BATCH => iommu::sys_iommu_unmap_batch(arg1, arg2, arg3),
+        SYS_IOMMU_STATS => iommu::sys_iommu_stats(arg1),
+        SYS_IOMMU_GROUPS => iommu::sys_iommu_groups(arg1, arg2),
+        SYS_IOMMU_RESERVED => iommu::sys_iommu_reserved(arg1, arg2),
+        SYS_PCI_MSI_ALLOC => iommu::sys_pci_msi_alloc(arg1, arg2, arg3),
+        SYS_PCI_MSI_FREE => iommu::sys_pci_msi_free(arg1),
+
+        // Virtualization s9vm (560-579) ====================================
+        SYS_VMM_CREATE => vmm::sys_vmm_create(arg1, arg2, arg3),
+        SYS_VMM_DESTROY => vmm::sys_vmm_destroy(arg1),
+        SYS_VMM_MAP_MEM => vmm::sys_vmm_map_mem(arg1, arg2, arg3, arg4, frame.r8),
+        SYS_VMM_SET_REGS => vmm::sys_vmm_set_regs(arg1, arg2),
+        SYS_VMM_GET_REGS => vmm::sys_vmm_get_regs(arg1, arg2),
+        SYS_VMM_RUN => vmm::sys_vmm_run(arg1),
+        SYS_VMM_INJECT_IRQ => vmm::sys_vmm_inject_irq(arg1, arg2),
+        SYS_VMM_EXIT_HANDLER => vmm::sys_vmm_exit_handler(arg1, arg2),
+        SYS_VMM_IRQ_WAIT => vmm::sys_vmm_irq_wait(arg1, arg2),
+        SYS_VMM_INFO => vmm::sys_vmm_info(arg1, arg2),
+        SYS_VMM_CREATE_VCPU => vmm::sys_vmm_create_vcpu(arg1, arg2),
+        SYS_VMM_DESTROY_VCPU => vmm::sys_vmm_destroy_vcpu(arg1),
+        SYS_VMM_MAP_IOMMU => vmm::sys_vmm_map_iommu(arg1, arg2),
+        SYS_VMM_SET_CPUID_POLICY => vmm::sys_vmm_set_cpuid_policy(arg1, arg2),
+        SYS_VMM_PAUSE => vmm::sys_vmm_pause(arg1),
+        SYS_VMM_RESUME => vmm::sys_vmm_resume(arg1),
+        SYS_VMM_INJECT_NMI => vmm::sys_vmm_inject_nmi(arg1),
+        SYS_VMM_DEBUG_DUMP => vmm::sys_vmm_debug_dump(arg1),
+        SYS_VMM_EXIT_COMPLETE => vmm::sys_vmm_exit_complete(arg1, arg2, arg3),
+        SYS_VMM_CONSOLE_INPUT => vmm::sys_vmm_console_input(arg1, arg2, arg3),
+        SYS_VMM_CONSOLE_OUTPUT => vmm::sys_vmm_console_output(arg1, arg2, arg3),
+        SYS_VMM_BOOT_INFO => vmm::sys_vmm_boot_info(arg1, arg2),
+        SYS_VMM_LIST => vmm::sys_vmm_list(arg1, arg2, arg3),
+        SYS_VMM_STATS => vmm::sys_vmm_stats(arg1, arg2),
+        SYS_VMM_LOAD_IMAGE => vmm::sys_vmm_load_image(arg1, arg2, arg3, arg4, arg5),
+        SYS_VMM_ACPI => vmm::sys_vmm_acpi(arg1, arg2),
+        SYS_VMM_VCPU_LIST => vmm::sys_vmm_vcpu_list(arg1, arg2, arg3),
+        SYS_VMM_VCPU_REGS => vmm::sys_vmm_vcpu_regs(arg1, arg2),
+        SYS_VMM_BOOT_PARAMS => vmm::sys_vmm_boot_params(arg1, arg2),
+        SYS_VMM_LOAD_MODULE => vmm::sys_vmm_load_module(arg1, arg2, arg3, arg4),
+        SYS_VMM_SET_CMDLINE => vmm::sys_vmm_set_cmdline(arg1, arg2, arg3),
+        SYS_VMM_LOAD_DISK => vmm::sys_vmm_load_disk(arg1, arg2, arg3),
 
         // Storage syscalls (600-699) ========================================
         SYS_VOLUME_READ => volume::sys_volume_read(arg1, arg2, arg3, arg4),
@@ -321,6 +448,8 @@ pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
         }
         SYS_DEBUG_LOG => debug::sys_debug_log(arg1, arg2),
         SYS_GETRANDOM => super::random::sys_getrandom(arg1, arg2 as usize, arg3 as u32),
+        SYS_TRACE_CTL => trace::sys_trace_ctl(arg1, arg2),
+        SYS_TRACE_READ => trace::sys_trace_read(arg1, arg2, arg3),
         SYS_SET_ROBUST_LIST => super::robust_list::sys_set_robust_list(arg1, arg2 as usize),
         SYS_GET_ROBUST_LIST => super::robust_list::sys_get_robust_list(arg1 as i64, arg2, arg3),
 
@@ -339,12 +468,17 @@ pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_SILO_UNVEIL => silo::sys_silo_unveil(arg1, arg2, arg3),
         SYS_SILO_ENTER_SANDBOX => silo::sys_silo_enter_sandbox(),
         SYS_SILO_RENAME => silo::sys_silo_rename(arg1, arg2, arg3),
+        SYS_SILO_DESTROY => silo::sys_silo_destroy(arg1),
+        SYS_SILO_GRANT => silo::sys_silo_grant(arg1, arg2, arg3),
+        SYS_SILO_GRANT_RESET => silo::sys_silo_grant_reset(arg1),
 
         // Architecture-specific (900-999) =========================================
         SYS_ABI_VERSION => {
             Ok(((strat9_abi::ABI_VERSION_MAJOR as u64) << 16)
                 | (strat9_abi::ABI_VERSION_MINOR as u64))
         }
+        SYS_GETCMDLINE => crate::boot::cmdline::sys_getcmdline(arg1, arg2),
+        SYS_REBOOT => crate::power::sys_reboot(arg1),
         _ => {
             log::warn!("Unknown syscall: {} (0x{:x})", syscall_num, syscall_num);
             Err(SyscallError::NotImplemented)
@@ -352,20 +486,20 @@ pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
     };
     //=============================================================================================================================
 
-    // Security audit: record silo/module syscall attempts with their outcome.
-    // Kept here, outside every handler and spinlock, so logging can allocate
-    // and take the audit lock safely.
-    if is_silo_syscall(syscall_num) {
-        crate::audit::log(
-            crate::audit::AuditCategory::Syscall,
+    if crate::trace::enabled(crate::trace::category::SYSCALL_EXIT) {
+        let raw_result = match result {
+            Ok(value) => value,
+            Err(error) => error.to_raw(),
+        };
+        crate::trace::record(
+            crate::trace::category::SYSCALL_EXIT,
+            crate::trace::TraceKind::SyscallExit,
+            0,
+            trace_ctx,
             0,
             0,
-            alloc::format!(
-                "silo syscall {} arg1={:#x} -> {:?}",
-                syscall_num,
-                arg1,
-                result
-            ),
+            syscall_num as u64,
+            raw_result,
         );
     }
 
@@ -384,15 +518,26 @@ pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
         }
     }
 
-    // Fast signal-pending hint: check the per-CPU flag set by `send_signal`
-    // when a signal targets the task currently running on this CPU. This
-    // avoids the expensive scheduler lock + Arc::clone when no signal is
-    // pending (the common case : +99.99% of syscalls).
-    //
-    // Cross-CPU signals (rare) are handled on the target's next syscall, or
-    // by the explicit `has_pending_signals()` check in blocking syscalls.
-    if crate::arch::percpu::test_and_clear_signal_pending_current() {
-        crate::process::signal::deliver_pending_signal(frame);
+    // Signal delivery gate. The per-CPU `signal_pending` word is a tagged,
+    // one-shot hint: `(task_id << 1) | 1`, with 0 meaning "no hint". The
+    // common path (empty hint) performs a single atomic swap and takes NO
+    // scheduler lock. Only when a hint is present do we resolve the current
+    // task id (non-blocking try-lock) and check the authoritative pending set.
+    // A mismatch (hint for another task) is restored so that task still sees
+    // it when it runs here.
+    if let Some(hint_id) = crate::arch::percpu::take_signal_hint_current() {
+        match crate::process::current_task_id_try() {
+            Some(cur) if cur.as_u64() == hint_id => {
+                if crate::process::signal::has_pending_signals() {
+                    crate::process::signal::deliver_pending_signal(frame);
+                    // Re-arm if more signals remain: only one hint is stored.
+                    if crate::process::signal::has_pending_signals() {
+                        crate::arch::percpu::set_signal_pending_current_for_task(hint_id);
+                    }
+                }
+            }
+            _ => crate::arch::percpu::restore_signal_hint_current(hint_id),
+        }
     }
 
     frame.rax
@@ -414,18 +559,38 @@ fn sys_null() -> Result<u64, SyscallError> {
     Ok(0x57A79)
 }
 
-/// SYS_HANDLE_CLOSE (2): Close a handle. Stub : always succeeds.
-fn sys_handle_close(_handle: u64) -> Result<u64, SyscallError> {
-    crate::silo::enforce_cap_for_current_task(_handle)?;
+/// Run a v2 IPC handler with the current process.
+fn with_proc<F>(f: F) -> Result<u64, SyscallError>
+where
+    F: FnOnce(&crate::process::process::Process) -> Result<u64, SyscallError>,
+{
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let cap = task
+    f(&task.process)
+}
+
+/// SYS_HANDLE_CLOSE (2): Close a handle.
+///
+/// Applies to v2 handles (§13) as well as v1 `CapId`s. A v2 handle is a
+/// generation-tagged table entry, not a `CapId`, so the v2 table is tried
+/// before the v1 capability gate; `HandleTable::remove` already applied the
+/// object-side effects.
+fn sys_handle_close(handle: u64) -> Result<u64, SyscallError> {
+    let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    match task
         .process
-        .capabilities
+        .ipc_v2
         .lock()
-        .remove(CapId::from_raw(_handle));
-    if let Some(cap) = cap {
+        .remove(strat9_abi::ipc_v2::Handle::from_raw(handle))
+    {
+        Ok(_entry) => return Ok(0),
+        Err(SyscallError::BadHandle) => {}
+        Err(error) => return Err(error),
+    }
+    crate::silo::enforce_cap_for_current_task(handle)?;
+    let caps = unsafe { &*task.process.capabilities.get() };
+    if let Some(cap) = caps.remove(CapId::from_raw(handle)) {
         release_capability(&cap, Some(task.id));
-        log::trace!("syscall: HANDLE_CLOSE({})", _handle);
+        log::trace!("syscall: HANDLE_CLOSE({})", handle);
         Ok(0)
     } else {
         Err(SyscallError::BadHandle)
@@ -433,10 +598,9 @@ fn sys_handle_close(_handle: u64) -> Result<u64, SyscallError> {
 }
 
 pub(crate) fn insert_capability_with_retention(
-    process: &crate::process::process::Process,
+    caps: &crate::capability::CapabilityTable,
     cap: crate::capability::Capability,
 ) -> Result<CapId, SyscallError> {
-    let mut caps = process.capabilities.lock();
     let id = caps.insert(cap);
     if let Some(inserted) = caps.get(id) {
         if inserted.resource_type == ResourceType::MemoryRegion {
@@ -463,29 +627,47 @@ pub(crate) fn insert_capability_with_retention(
     Ok(id)
 }
 
-/// SYS_HANDLE_DUPLICATE (1): duplicate a handle (grant required).
-fn sys_handle_duplicate(handle: u64) -> Result<u64, SyscallError> {
-    crate::silo::enforce_cap_for_current_task(handle)?;
+/// SYS_HANDLE_DUPLICATE (1): duplicate a handle.
+///
+/// `rights` is the v2 rights mask (`RIGHTS_SAME` keeps all, otherwise
+/// `requested & source`). It also applies to v2 handles (§13); the v1 path
+/// ignores it and keeps its grant semantics.
+fn sys_handle_duplicate(handle: u64, rights: u64) -> Result<u64, SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let dup = task
-        .process
-        .capabilities
-        .lock()
+    {
+        let mut table = task.process.ipc_v2.lock();
+        match table.resolve(
+            strat9_abi::ipc_v2::Handle::from_raw(handle),
+            strat9_abi::ipc_v2::RIGHT_DUPLICATE,
+        ) {
+            Ok(_) => {
+                let dup =
+                    table.duplicate(strat9_abi::ipc_v2::Handle::from_raw(handle), rights as u32)?;
+                return Ok(dup.raw());
+            }
+            Err(SyscallError::BadHandle) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    crate::silo::enforce_cap_for_current_task(handle)?;
+    let caps = unsafe { &*task.process.capabilities.get() };
+    let dup = caps
         .duplicate(CapId::from_raw(handle))
         .ok_or(SyscallError::PermissionDenied)?;
-    let id = insert_capability_with_retention(&task.process, dup)?;
+    let id = insert_capability_with_retention(caps, dup)?;
     Ok(id.as_u64())
 }
 
 const HANDLE_EVENT_READABLE: u64 = 1 << 0;
 const HANDLE_EVENT_WRITABLE: u64 = 1 << 1;
+const HANDLE_EVENT_HANGUP: u64 = 1 << 2;
 
 /// Performs the poll handle events operation.
 fn poll_handle_events(handle: u64) -> Result<u64, SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let cap = task
-        .process
-        .capability(CapId::from_raw(handle))
+    let caps = unsafe { &*task.process.capabilities.get() };
+    let cap = caps
+        .get(CapId::from_raw(handle))
         .ok_or(SyscallError::BadHandle)?;
 
     match cap.resource_type {
@@ -576,21 +758,17 @@ fn poll_handle_events(handle: u64) -> Result<u64, SyscallError> {
     }
 }
 
-/// Performs the sys handle wait operation.
-fn sys_handle_wait(handle: u64, timeout_ns: u64) -> Result<u64, SyscallError> {
-    crate::silo::enforce_cap_for_current_task(handle)?;
-
-    let check_ready = || -> Result<u64, SyscallError> {
-        let events = poll_handle_events(handle)?;
-        if events != 0 {
-            Ok(events)
-        } else {
-            Err(SyscallError::Again)
-        }
-    };
-
+/// Polls `probe` until it returns `Ok`, re-polling every 10 ms while blocked.
+///
+/// `timeout_ns` is 0 for a single non-blocking probe, `u64::MAX` to wait
+/// forever. No lock is held across the block: `probe` re-acquires what it
+/// needs on each attempt.
+fn wait_for_ready<T>(
+    timeout_ns: u64,
+    probe: impl Fn() -> Result<T, SyscallError>,
+) -> Result<T, SyscallError> {
     if timeout_ns == 0 {
-        return check_ready();
+        return probe();
     }
 
     let deadline = if timeout_ns == u64::MAX {
@@ -600,8 +778,8 @@ fn sys_handle_wait(handle: u64, timeout_ns: u64) -> Result<u64, SyscallError> {
     };
 
     loop {
-        if let Ok(events) = check_ready() {
-            return Ok(events);
+        if let Ok(ready) = probe() {
+            return Ok(ready);
         }
 
         if crate::process::has_pending_signals() {
@@ -628,6 +806,104 @@ fn sys_handle_wait(handle: u64, timeout_ns: u64) -> Result<u64, SyscallError> {
     }
 }
 
+/// Performs the sys handle wait operation.
+fn sys_handle_wait(handle: u64, timeout_ns: u64) -> Result<u64, SyscallError> {
+    crate::silo::enforce_cap_for_current_task(handle)?;
+
+    wait_for_ready(timeout_ns, || {
+        let events = poll_handle_events(handle)?;
+        if events != 0 {
+            Ok(events)
+        } else {
+            Err(SyscallError::Again)
+        }
+    })
+}
+
+/// `size_of::<WaitSource>()`: kind(u32) + events(u32) + id(u64) + revents(u64).
+const WAIT_SOURCE_SIZE: usize = 24;
+/// Upper bound on entries accepted by one `SYS_HANDLE_WAIT_MANY` call.
+const WAIT_SOURCE_MAX: u64 = 64;
+
+/// Decodes one `WaitSource` entry from its little-endian wire form.
+fn wait_source_from_bytes(bytes: &[u8]) -> strat9_abi::data::WaitSource {
+    strat9_abi::data::WaitSource {
+        kind: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        events: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        id: u64::from_le_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]),
+        revents: 0,
+    }
+}
+
+/// SYS_HANDLE_WAIT_MANY (7): wait for readiness on handles and file
+/// descriptors at once.
+///
+/// Returns the index of the first ready entry after writing its `revents`,
+/// or `-ETIMEDOUT` when the timeout expires.
+fn sys_handle_wait_many(list_ptr: u64, count: u64, timeout_ns: u64) -> Result<u64, SyscallError> {
+    use strat9_abi::data::{WAIT_EVENT_HANGUP, WAIT_SOURCE_FD, WAIT_SOURCE_HANDLE};
+
+    if count == 0 || count > WAIT_SOURCE_MAX || list_ptr == 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let byte_len = count as usize * WAIT_SOURCE_SIZE;
+    let list = UserSliceReadWrite::new(list_ptr, byte_len)?;
+
+    let mut raw = alloc::vec![0u8; byte_len];
+    list.copy_to(&mut raw);
+    let mut sources = alloc::vec::Vec::with_capacity(count as usize);
+    for entry in raw.chunks_exact(WAIT_SOURCE_SIZE) {
+        sources.push(wait_source_from_bytes(entry));
+    }
+
+    let check_ready = || -> Result<usize, SyscallError> {
+        for (i, source) in sources.iter().enumerate() {
+            let revents = match source.kind {
+                WAIT_SOURCE_HANDLE => match poll_handle_events(source.id) {
+                    Ok(events) => events,
+                    // A port/channel whose owner died is a hangup, not a
+                    // failure of the whole wait: let the caller drop it.
+                    Err(SyscallError::BadHandle | SyscallError::Pipe)
+                        if source.events & WAIT_EVENT_HANGUP != 0 =>
+                    {
+                        HANDLE_EVENT_HANGUP
+                    }
+                    Err(error) => return Err(error),
+                },
+                WAIT_SOURCE_FD => {
+                    let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+                    let fd = u32::try_from(source.id).map_err(|_| SyscallError::InvalidArgument)?;
+                    let file = task.process.fd_table.lock().get(fd);
+                    match file.and_then(|file| file.poll(source.events)) {
+                        Ok(events) => events,
+                        Err(SyscallError::BadHandle | SyscallError::Pipe)
+                            if source.events & WAIT_EVENT_HANGUP != 0 =>
+                        {
+                            HANDLE_EVENT_HANGUP
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                _ => return Err(SyscallError::InvalidArgument),
+            } & (source.events as u64);
+            if revents != 0 {
+                // revents is the last field of the 24-byte entry.
+                let out = UserSliceWrite::new(
+                    list_ptr + (i * WAIT_SOURCE_SIZE + WAIT_SOURCE_SIZE - 8) as u64,
+                    core::mem::size_of::<u64>(),
+                )?;
+                out.copy_from(&revents.to_le_bytes());
+                return Ok(i);
+            }
+        }
+        Err(SyscallError::Again)
+    };
+
+    wait_for_ready(timeout_ns, check_ready).map(|index| index as u64)
+}
+
 /// Performs the sys handle grant operation.
 fn sys_handle_grant(handle: u64, target_pid: u64) -> Result<u64, SyscallError> {
     crate::silo::enforce_cap_for_current_task(handle)?;
@@ -636,7 +912,7 @@ fn sys_handle_grant(handle: u64, target_pid: u64) -> Result<u64, SyscallError> {
 
     let source = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     let granted = {
-        let source_caps = source.process.capabilities.lock();
+        let source_caps = unsafe { &*source.process.capabilities.get() };
         let cap = source_caps
             .get(CapId::from_raw(handle))
             .ok_or(SyscallError::BadHandle)?;
@@ -649,10 +925,57 @@ fn sys_handle_grant(handle: u64, target_pid: u64) -> Result<u64, SyscallError> {
     };
 
     let target = crate::process::get_task_by_pid(pid).ok_or(SyscallError::NotFound)?;
-    // Mode ceiling: the target silo must be allowed to hold this class of
-    // capability (Hardware/Registry digits). See silo::enforce_mode_ceiling.
-    crate::silo::enforce_cap_mode_ceiling(&source, &target, granted.resource_type)?;
-    let new_id = insert_capability_with_retention(&target.process, granted)?;
+    let target_caps = unsafe { &*target.process.capabilities.get() };
+    let new_id = insert_capability_with_retention(target_caps, granted)?;
+    Ok(new_id.as_u64())
+}
+
+/// Grant `handle` to the owner of the IPC port `endpoint`, with `rights`.
+///
+/// The target is resolved from the kernel port registry, never from a
+/// caller-supplied PID: a stale or reused PID cannot redirect the grant. The
+/// granted rights are the intersection of `rights` and the source handle's
+/// rights, so this call can only narrow a capability.
+fn sys_handle_grant_to(handle: u64, endpoint: u64, rights: u32) -> Result<u64, SyscallError> {
+    if rights == 0 || rights & !CAP_RIGHT_ALL != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    crate::silo::enforce_cap_for_current_task(handle)?;
+    crate::silo::enforce_silo_may_grant()?;
+
+    let source = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    let (granted, owner) = {
+        let caps = unsafe { &*source.process.capabilities.get() };
+        let cap = caps
+            .get(CapId::from_raw(handle))
+            .ok_or(SyscallError::BadHandle)?;
+        if !cap.permissions.grant {
+            return Err(SyscallError::PermissionDenied);
+        }
+        let endpoint_cap = caps
+            .get(CapId::from_raw(endpoint))
+            .ok_or(SyscallError::BadHandle)?;
+        if endpoint_cap.resource_type != ResourceType::IpcPort {
+            return Err(SyscallError::BadHandle);
+        }
+        let port = crate::ipc::port::get_port(PortId::from_u64(endpoint_cap.resource as u64))
+            .ok_or(SyscallError::BadHandle)?;
+        let narrowed = CapPermissions {
+            read: rights & CAP_RIGHT_READ != 0,
+            write: rights & CAP_RIGHT_WRITE != 0,
+            execute: rights & CAP_RIGHT_EXECUTE != 0,
+            grant: rights & CAP_RIGHT_GRANT != 0,
+            revoke: rights & CAP_RIGHT_REVOKE != 0,
+        };
+        let mut dup = cap.clone();
+        dup.id = CapId::new();
+        dup.permissions = dup.permissions.intersection(&narrowed);
+        (dup, port.owner)
+    };
+
+    let target = crate::process::get_task_by_id(owner).ok_or(SyscallError::NotFound)?;
+    let target_caps = unsafe { &*target.process.capabilities.get() };
+    let new_id = insert_capability_with_retention(target_caps, granted)?;
     Ok(new_id.as_u64())
 }
 
@@ -660,17 +983,20 @@ fn sys_handle_grant(handle: u64, target_pid: u64) -> Result<u64, SyscallError> {
 fn sys_handle_revoke(handle: u64) -> Result<u64, SyscallError> {
     crate::silo::enforce_cap_for_current_task(handle)?;
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let cap = {
-        let mut caps = task.process.capabilities.lock();
+    let caps = unsafe { &*task.process.capabilities.get() };
+
+    {
         let cap = caps
             .get(CapId::from_raw(handle))
             .ok_or(SyscallError::BadHandle)?;
         if !cap.permissions.revoke {
             return Err(SyscallError::PermissionDenied);
         }
-        caps.remove(CapId::from_raw(handle))
-            .ok_or(SyscallError::BadHandle)?
-    };
+    }
+
+    let cap = caps
+        .remove(CapId::from_raw(handle))
+        .ok_or(SyscallError::BadHandle)?;
     release_capability(&cap, Some(task.id));
     Ok(0)
 }
@@ -708,19 +1034,56 @@ fn resource_type_code(rt: ResourceType) -> u32 {
         ResourceType::Volume => 17,
         ResourceType::Namespace => 18,
         ResourceType::IpcTransport => 19,
+        ResourceType::IommuDomain => 20,
+        ResourceType::DmaBuffer => 21,
+        ResourceType::IrqCookie => 22,
+        ResourceType::Vmm => 23,
+        ResourceType::Vcpu => 24,
     }
 }
 
 /// Performs the sys handle info operation.
 fn sys_handle_info(handle: u64, out_ptr: u64) -> Result<u64, SyscallError> {
+    let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    // v2 handles (§13): report effective rights and object type. The object
+    // type code is offset by 100 to stay clear of the v1 `ResourceType` codes.
+    let v2_entry = {
+        let table = task.process.ipc_v2.lock();
+        table.resolve(
+            strat9_abi::ipc_v2::Handle::from_raw(handle),
+            strat9_abi::ipc_v2::RIGHT_INSPECT,
+        )
+    };
+    match v2_entry {
+        Ok(entry) => {
+            if out_ptr == 0 {
+                return Err(SyscallError::Fault);
+            }
+            let info = HandleInfoAbi {
+                resource_type: 100 + entry.obj.obj_type(),
+                permissions: entry.rights,
+                resource: 0,
+            };
+            let user = UserSliceWrite::new(out_ptr, core::mem::size_of::<HandleInfoAbi>())?;
+            let bytes = unsafe {
+                core::slice::from_raw_parts(
+                    &info as *const HandleInfoAbi as *const u8,
+                    core::mem::size_of::<HandleInfoAbi>(),
+                )
+            };
+            user.copy_from(bytes);
+            return Ok(0);
+        }
+        Err(SyscallError::BadHandle) => {}
+        Err(error) => return Err(error),
+    }
     crate::silo::enforce_cap_for_current_task(handle)?;
     if out_ptr == 0 {
         return Err(SyscallError::Fault);
     }
-    let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let cap = task
-        .process
-        .capability(CapId::from_raw(handle))
+    let caps = unsafe { &*task.process.capabilities.get() };
+    let cap = caps
+        .get(CapId::from_raw(handle))
         .ok_or(SyscallError::BadHandle)?;
 
     let info = HandleInfoAbi {

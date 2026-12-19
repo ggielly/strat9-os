@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! VFS management commands
 mod cat;
 mod cd;
@@ -419,7 +441,7 @@ pub(super) fn cmd_mount_impl(args: &[String]) -> Result<(), ShellError> {
         return Ok(());
     }
 
-    match vfs::mount(&target, scheme) {
+    match vfs::mount(&target, scheme, None) {
         Ok(()) => shell_println!("mount: {} mounted on {}", source, target),
         Err(e) => shell_println!("mount: {} -> {} failed: {:?}", source, target, e),
     }
@@ -598,7 +620,8 @@ pub(super) fn cmd_mv_impl(args: &[String]) -> Result<(), ShellError> {
             shell_println!("mv: {} -> {}", src, dst);
             return Ok(());
         }
-        Err(crate::syscall::error::SyscallError::NotSupported) => {
+        Err(crate::syscall::error::SyscallError::NotSupported)
+        | Err(crate::syscall::error::SyscallError::NotImplemented) => {
             // Cross-mount: fallback to cp + rm
         }
         Err(e) => {

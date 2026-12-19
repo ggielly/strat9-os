@@ -1,9 +1,31 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Scheduler implementation
 //!
 //! Implements a per-CPU, multi-class, SMP scheduler for Strat9-OS with support
 //! for cooperative and preemptive multitasking.
 //!
-//! ## Scheduler locking contract — mandatory total order
+//! ## Scheduler locking contract : mandatory total order
 //!
 //! ```text
 //!   GLOBAL_SCHED_STATE                        (rank 1)
@@ -54,7 +76,7 @@
 
 use super::task::{Pid, Task, TaskId, TaskPriority, TaskState, Tid};
 use crate::{
-    arch::{apic, percpu, restore_flags, save_flags_and_cli, timer, timer::NS_PER_TICK},
+    arch::{apic, percpu, restore_flags, save_flags_and_cli, timer},
     sync::SpinLock,
 };
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
@@ -116,17 +138,18 @@ impl SchedState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum LockRank {
-    /// GLOBAL_SCHED_STATE — rank 1.
+    /// GLOBAL_SCHED_STATE : rank 1.
     Global = 1,
-    /// SCHED_IDENTITY write — rank 2.
+    /// SCHED_IDENTITY write : rank 2.
     IdentityW = 2,
-    /// SCHED_IDENTITY read — rank 2R (must not chain to scheduler locks).
+    /// SCHED_IDENTITY read : rank 2R (must not chain to scheduler locks).
     IdentityR = 3,
-    /// BLOCKED_TASKS — rank 3.
+    /// BLOCKED_TASKS : rank 3.
     Blocked = 4,
-    /// LOCAL_SCHEDULERS[cpu] — rank 4.
+    /// LOCAL_SCHEDULERS[cpu] : rank 4.
     Local = 5,
-    /// Task/Process internal — rank 5.
+    /// Task/Process internal : rank 5.
+    #[allow(dead_code)] // Retained task-internal lock rank.
     TaskInternal = 6,
 }
 
@@ -143,8 +166,10 @@ pub(crate) struct LockdepState {
 pub(crate) struct HeldLock {
     rank: LockRank,
     /// Optional CPU index for LOCAL locks.
+    #[allow(dead_code)] // Retained lockdep CPU metadata.
     cpu: Option<usize>,
     /// Caller return address (for diagnostics).
+    #[allow(dead_code)] // Retained lockdep caller metadata.
     caller: usize,
 }
 
@@ -205,6 +230,18 @@ impl LockdepState {
         self.depth += 1;
     }
 
+    /// Record a best-effort (`try_lock`) acquisition **without** the rank
+    /// order assertion.  The lock is genuinely held once this returns, so it
+    /// is pushed/released like any other lock.  Used only for the intentional
+    /// LOCAL → GLOBAL inversion in work stealing: the acquisition cannot
+    /// block, so the inversion cannot deadlock.
+    pub(crate) fn acquire_try(&mut self, rank: LockRank, cpu: Option<usize>, caller: usize) {
+        if self.depth < self.held.len() {
+            self.held[self.depth] = HeldLock { rank, cpu, caller };
+        }
+        self.depth += 1;
+    }
+
     /// Record a lock release.  Asserts LIFO order.
     pub(crate) fn release(&mut self, rank: LockRank) {
         if self.depth == 0 {
@@ -245,6 +282,7 @@ impl LockdepState {
     }
 
     /// Return the current depth.
+    #[allow(dead_code)] // Retained lockdep depth accessor.
     pub(crate) fn current_depth(&self) -> usize {
         self.depth
     }
@@ -264,6 +302,19 @@ pub(crate) fn lockdep_acquire(rank: LockRank, cpu: Option<usize>) {
     let caller = core::panic::Location::caller();
     let addr = caller as *const core::panic::Location<'static> as usize;
     unsafe { LOCKDEP[current_cpu_index()].acquire(rank, cpu, addr) };
+}
+
+/// Record a best-effort (`try_lock`) acquisition without the rank-order check.
+///
+/// The lock is held on return, so it must still be released with
+/// [`lockdep_release`].  Only for try-locks where blocking is impossible.
+#[cfg(debug_assertions)]
+#[inline]
+#[track_caller]
+pub(crate) fn lockdep_acquire_try(rank: LockRank, cpu: Option<usize>) {
+    let caller = core::panic::Location::caller();
+    let addr = caller as *const core::panic::Location<'static> as usize;
+    unsafe { LOCKDEP[current_cpu_index()].acquire_try(rank, cpu, addr) };
 }
 
 /// Record a lock release in the per-CPU lockdep state.
@@ -296,6 +347,10 @@ pub(crate) fn lockdep_acquire(_rank: LockRank, _cpu: Option<usize>) {}
 pub(crate) fn lockdep_release(_rank: LockRank) {}
 #[cfg(not(debug_assertions))]
 #[inline]
+pub(crate) fn lockdep_acquire_try(_rank: LockRank, _cpu: Option<usize>) {}
+#[cfg(not(debug_assertions))]
+#[inline]
+#[allow(dead_code)] // Retained to mirror the debug-only lockdep assertion API.
 pub(crate) fn lockdep_assert_no_locks() {}
 #[cfg(not(debug_assertions))]
 #[inline]
@@ -308,6 +363,14 @@ pub(crate) fn lockdep_assert_held(_rank: LockRank) {}
 ///
 /// CPU usage over a time window:
 /// `usage = 1 - (delta_idle / delta_total)`.
+///
+/// INVARIANT: the class counters below are incremented **once per timer tick
+/// from the hardirq** (see `timer_ops::timer_tick`), never from deferred work.
+/// They used to be updated in `process_per_task_accounting()`, which runs from a
+/// coalescing bitmask: N ticks raised `PerTaskAccounting` once, so only a
+/// handful of ticks were ever attributed. `CPU_TOTAL_TICKS` kept counting all of
+/// them, `busy = total - idle` was therefore ~100% on a completely idle box,
+/// and `top`'s "CPU(avg)" was meaningless.
 static CPU_TOTAL_TICKS: [AtomicU64; crate::arch::percpu::MAX_CPUS] =
     [const { AtomicU64::new(0) }; crate::arch::percpu::MAX_CPUS];
 static CPU_IDLE_TICKS: [AtomicU64; crate::arch::percpu::MAX_CPUS] =
@@ -316,6 +379,64 @@ static CPU_RT_RUNTIME_TICKS: [AtomicU64; crate::arch::percpu::MAX_CPUS] =
     [const { AtomicU64::new(0) }; crate::arch::percpu::MAX_CPUS];
 static CPU_FAIR_RUNTIME_TICKS: [AtomicU64; crate::arch::percpu::MAX_CPUS] =
     [const { AtomicU64::new(0) }; crate::arch::percpu::MAX_CPUS];
+
+/// Scheduling class currently running on each CPU, cached lock-free.
+///
+/// The hardirq cannot take `LOCAL_SCHEDULERS` (try_lock drops the tick when the
+/// lock is held), so the class is published by the scheduler whenever it
+/// installs `current_task` and read here with a plain atomic load.
+pub(crate) const CPU_CLASS_UNKNOWN: u8 = 0;
+pub(crate) const CPU_CLASS_IDLE: u8 = 1;
+pub(crate) const CPU_CLASS_FAIR: u8 = 2;
+pub(crate) const CPU_CLASS_RT: u8 = 3;
+pub(crate) static CPU_CLASS: [core::sync::atomic::AtomicU8; crate::arch::percpu::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU8::new(CPU_CLASS_UNKNOWN) }; crate::arch::percpu::MAX_CPUS];
+
+/// Address of the current task's `ticks` counter on each CPU, cached lock-free.
+///
+/// Same rationale as [`CPU_CLASS`]: per-task CPU time must be accounted once per
+/// tick. It used to be incremented from the coalescing deferred-work bitmask, so
+/// a task that ran for 100 ticks without a context switch was credited 1 tick,
+/// which made `top`'s per-task column and its "biggest consumer" sort wrong.
+pub(crate) static CPU_CURRENT_TICKS: [core::sync::atomic::AtomicUsize;
+    crate::arch::percpu::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; crate::arch::percpu::MAX_CPUS];
+
+/// Publish the task now running on `cpu_index` (class + tick counter address).
+///
+/// Must be called every time `SchedulerCpu::current_task` changes, and again
+/// after a switch completes (before the previous task can be dropped), so the
+/// timer hardirq never dereferences a stale `Arc`.
+pub(crate) fn publish_current_task(
+    cpu_index: usize,
+    task: &crate::process::task::Task,
+    class: crate::process::sched::SchedClassId,
+) {
+    if cpu_index >= crate::arch::percpu::MAX_CPUS {
+        return;
+    }
+    let value = match class {
+        crate::process::sched::SchedClassId::Idle => CPU_CLASS_IDLE,
+        crate::process::sched::SchedClassId::Fair => CPU_CLASS_FAIR,
+        crate::process::sched::SchedClassId::RealTime => CPU_CLASS_RT,
+    };
+    CPU_CLASS[cpu_index].store(value, Ordering::Relaxed);
+    let ticks = core::ptr::addr_of!(task.ticks) as usize;
+    CPU_CURRENT_TICKS[cpu_index].store(ticks, Ordering::Release);
+
+    if crate::trace::enabled(crate::trace::category::SCHED_SWITCH) {
+        crate::trace::record(
+            crate::trace::category::SCHED_SWITCH,
+            crate::trace::TraceKind::SchedSwitch,
+            value as u64,
+            crate::trace::TraceTaskCtx::from_task(task),
+            0,
+            0,
+            cpu_index as u64,
+            task.id.as_u64(),
+        );
+    }
+}
 static CPU_SWITCH_COUNT: [AtomicU64; crate::arch::percpu::MAX_CPUS] =
     [const { AtomicU64::new(0) }; crate::arch::percpu::MAX_CPUS];
 static CPU_PREEMPT_COUNT: [AtomicU64; crate::arch::percpu::MAX_CPUS] =
@@ -344,18 +465,147 @@ pub(crate) static FIRST_PREEMPT_LOGGED: [AtomicBool; crate::arch::percpu::MAX_CP
 const STEAL_IMBALANCE_MIN: usize = 2;
 const STEAL_COOLDOWN_TICKS: u64 = 2;
 
-/// Performs the active cpu count operation.
+/// Number of CPUs that are currently online.
+///
+/// **This is a COUNT, not an index bound.** CPU indices are sparse (an AP that
+/// failed to boot may own a registered index that is not online), so callers
+/// must not iterate `0..active_cpu_count()` when touching per-CPU state. Use
+/// [`cpu_is_online`] and iterate `0..crate::arch::percpu::MAX_CPUS` instead.
 #[inline]
 pub(crate) fn active_cpu_count() -> usize {
-    crate::arch::smp::cpu_count()
-        .max(1)
-        .min(crate::arch::percpu::MAX_CPUS)
+    crate::arch::percpu::online_count().max(1)
 }
 
 /// Performs the cpu is valid operation.
 #[inline]
 fn cpu_is_valid(cpu: usize) -> bool {
     cpu < crate::arch::percpu::MAX_CPUS
+}
+
+/// True iff `cpu` is in range and currently online.
+#[inline]
+pub(crate) fn cpu_is_online(cpu: usize) -> bool {
+    cpu < crate::arch::percpu::MAX_CPUS && crate::arch::percpu::is_online(cpu)
+}
+
+/// True iff `cpu` is online and its local scheduler has been created.
+///
+/// Acquires the per-CPU scheduler lock, so this must not be called from IRQ
+/// context; use [`scheduler_ready_try`] there.
+#[inline]
+pub(crate) fn cpu_has_scheduler(cpu: usize) -> bool {
+    cpu_is_online(cpu) && LOCAL_SCHEDULERS[cpu].lock().is_some()
+}
+
+/// Non-blocking [`cpu_has_scheduler`] for IRQ context (contention == not ready).
+#[inline]
+pub(crate) fn scheduler_ready_try(cpu: usize) -> bool {
+    cpu_is_online(cpu)
+        && LOCAL_SCHEDULERS[cpu]
+            .try_lock_no_irqsave()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false)
+}
+
+/// Least-loaded online CPU that has an initialized local scheduler.
+///
+/// Returns 0 if no scheduler is visible yet (the BSP is always online and no
+/// caller may hand out a sparse dead slot); enqueue paths still tolerate
+/// `None` schedulers during earliest boot.
+pub(crate) fn least_loaded_online_cpu() -> usize {
+    let mut buf = [0usize; crate::arch::percpu::MAX_CPUS];
+    let count = crate::arch::percpu::online_cpu_indices(&mut buf);
+    let mut best = 0usize;
+    let mut best_load = usize::MAX;
+    let mut found = false;
+    for &cpu in &buf[..count] {
+        lockdep_acquire(LockRank::Local, Some(cpu));
+        let load = LOCAL_SCHEDULERS[cpu]
+            .lock()
+            .as_ref()
+            .map(|c| c.class_rqs.runnable_len());
+        lockdep_release(LockRank::Local);
+        if let Some(load) = load {
+            found = true;
+            if load < best_load {
+                best = cpu;
+                best_load = load;
+            }
+        }
+    }
+    if found {
+        best
+    } else {
+        0
+    }
+}
+
+/// Choose a CPU for a ready task.
+///
+/// Preference order matches the historical placement policy: `last` (cache
+/// warmth) when online, initialized and lightly loaded; then `home` when
+/// online and initialized; then the least-loaded online CPU. Never returns a
+/// non-online slot.
+pub(crate) fn placement_cpu(last: usize, home: usize) -> usize {
+    if cpu_is_online(last) {
+        lockdep_acquire(LockRank::Local, Some(last));
+        let light = LOCAL_SCHEDULERS[last]
+            .lock()
+            .as_ref()
+            .map(|c| c.class_rqs.runnable_len() <= 2)
+            .unwrap_or(false);
+        lockdep_release(LockRank::Local);
+        if light {
+            return last;
+        }
+    }
+    if cpu_has_scheduler(home) {
+        return home;
+    }
+    least_loaded_online_cpu()
+}
+
+/// IRQ-safe variant of [`placement_cpu`]: never blocks; contention counts as
+/// unusable and falls through to the next candidate.
+pub(crate) fn placement_cpu_try(last: usize, home: usize) -> usize {
+    if cpu_is_online(last) {
+        if let Some(guard) = LOCAL_SCHEDULERS[last].try_lock_no_irqsave() {
+            let light = guard
+                .as_ref()
+                .map(|c| c.class_rqs.runnable_len() <= 2)
+                .unwrap_or(false);
+            drop(guard);
+            if light {
+                return last;
+            }
+        }
+    }
+    if scheduler_ready_try(home) {
+        return home;
+    }
+    let mut buf = [0usize; crate::arch::percpu::MAX_CPUS];
+    let count = crate::arch::percpu::online_cpu_indices(&mut buf);
+    let mut best = 0usize;
+    let mut best_load = usize::MAX;
+    let mut found = false;
+    for &cpu in &buf[..count] {
+        if let Some(guard) = LOCAL_SCHEDULERS[cpu].try_lock_no_irqsave() {
+            let load = guard.as_ref().map(|c| c.class_rqs.runnable_len());
+            drop(guard);
+            if let Some(load) = load {
+                found = true;
+                if load < best_load {
+                    best = cpu;
+                    best_load = load;
+                }
+            }
+        }
+    }
+    if found {
+        best
+    } else {
+        0
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -402,7 +652,10 @@ pub fn cpu_usage_snapshot() -> CpuUsageSnapshot {
     let cpu_count = active_cpu_count();
     let mut total_ticks = [0u64; crate::arch::percpu::MAX_CPUS];
     let mut idle_ticks = [0u64; crate::arch::percpu::MAX_CPUS];
-    for i in 0..cpu_count {
+    for i in 0..crate::arch::percpu::MAX_CPUS {
+        if !cpu_is_online(i) {
+            continue;
+        }
         total_ticks[i] = CPU_TOTAL_TICKS[i].load(Ordering::Relaxed);
         idle_ticks[i] = CPU_IDLE_TICKS[i].load(Ordering::Relaxed);
     }
@@ -425,7 +678,10 @@ pub fn scheduler_metrics_snapshot() -> SchedulerMetricsSnapshot {
     let mut steal_in_count = [0u64; crate::arch::percpu::MAX_CPUS];
     let mut steal_out_count = [0u64; crate::arch::percpu::MAX_CPUS];
     let mut try_lock_fail_count = [0u64; crate::arch::percpu::MAX_CPUS];
-    for i in 0..cpu_count {
+    for i in 0..crate::arch::percpu::MAX_CPUS {
+        if !cpu_is_online(i) {
+            continue;
+        }
         rt_runtime_ticks[i] = CPU_RT_RUNTIME_TICKS[i].load(Ordering::Relaxed);
         fair_runtime_ticks[i] = CPU_FAIR_RUNTIME_TICKS[i].load(Ordering::Relaxed);
         idle_runtime_ticks[i] = CPU_IDLE_TICKS[i].load(Ordering::Relaxed);
@@ -452,8 +708,10 @@ pub fn scheduler_metrics_snapshot() -> SchedulerMetricsSnapshot {
 
 /// Performs the reset scheduler metrics operation.
 pub fn reset_scheduler_metrics() {
-    let cpu_count = active_cpu_count();
-    for i in 0..cpu_count {
+    for i in 0..crate::arch::percpu::MAX_CPUS {
+        if !cpu_is_online(i) {
+            continue;
+        }
         CPU_RT_RUNTIME_TICKS[i].store(0, Ordering::Relaxed);
         CPU_FAIR_RUNTIME_TICKS[i].store(0, Ordering::Relaxed);
         CPU_IDLE_TICKS[i].store(0, Ordering::Relaxed);
@@ -521,7 +779,13 @@ fn send_resched_ipi_to_cpu(cpu_index: usize) {
                         target_apic
                     );
                 }
-                apic::send_resched_ipi(target_apic);
+                // If the LAPIC refused the command (ICR still busy in xAPIC
+                // mode), drop the pending flag: keeping it set would suppress
+                // every later reschedule IPI to this CPU until the target's
+                // next maybe_preempt clears it.
+                if !apic::send_resched_ipi(target_apic) {
+                    RESCHED_IPI_PENDING[cpu_index].store(false, Ordering::Release);
+                }
             }
         }
     }
@@ -545,7 +809,7 @@ pub(crate) fn take_force_resched_hint(cpu: usize) -> bool {
     }
 }
 
-/// Global scheduler state — rank 1 (root) in the total lock order.
+/// Global scheduler state : rank 1 (root) in the total lock order.
 ///
 /// This is the root lock.  It may precede all other scheduler locks but must
 /// **never** be acquired from a path that already holds a LOCAL, BLOCKED, or
@@ -764,7 +1028,7 @@ impl PerCpuClassRqSet {
 }
 
 /// Per-CPU scheduler state
-struct SchedulerCpu {
+pub(crate) struct SchedulerCpu {
     /// Multi-class priority queues
     class_rqs: PerCpuClassRqSet,
     /// Currently running task
@@ -784,7 +1048,7 @@ struct SchedulerCpu {
     class_table: crate::process::sched::SchedClassTable,
 }
 
-/// Per-CPU local scheduler locks — rank 4 in the total lock order.
+/// Per-CPU local scheduler locks : rank 4 in the total lock order.
 ///
 /// Acquired after `GLOBAL_SCHED_STATE`, `SCHED_IDENTITY`, and `BLOCKED_TASKS`.
 /// **Never** hold two LOCAL locks simultaneously.
@@ -794,7 +1058,7 @@ struct SchedulerCpu {
 pub(crate) static LOCAL_SCHEDULERS: [SpinLock<Option<SchedulerCpu>>;
     crate::arch::percpu::MAX_CPUS] = [const { SpinLock::new(None) }; crate::arch::percpu::MAX_CPUS];
 
-/// Blocked tasks registry — rank 3 in the total lock order.
+/// Blocked tasks registry : rank 3 in the total lock order.
 ///
 /// `BLOCKED_TASKS` must be acquired **after** `GLOBAL_SCHED_STATE` and
 /// `SCHED_IDENTITY` (write), and **before** `LOCAL_SCHEDULERS[cpu]`.
@@ -804,7 +1068,7 @@ pub(crate) static LOCAL_SCHEDULERS: [SpinLock<Option<SchedulerCpu>>;
 pub(crate) static BLOCKED_TASKS: SpinLock<BTreeMap<TaskId, Arc<Task>>> =
     SpinLock::new(BTreeMap::new());
 
-/// Identity maps — rank 2 (write) / 2R (read) in the total lock order.
+/// Identity maps : rank 2 (write) / 2R (read) in the total lock order.
 ///
 /// `SCHED_IDENTITY` write is acquired after `GLOBAL_SCHED_STATE` and before
 /// `BLOCKED_TASKS` or `LOCAL_SCHEDULERS[cpu]`.
@@ -905,11 +1169,11 @@ fn validate_task_context(task: &Arc<Task>) -> Result<(), &'static str> {
         return Err("null return IP in switch frame");
     }
 
-    // Return IP must be a canonical userspace or kernel address (not in the
-    // non-canonical hole 0x0000_8000_0000_0000..0xFFFF_7FFF_FFFF_FFFF).
-    let canonical = ret_ip < 0x0000_8000_0000_0000 || ret_ip >= 0xFFFF_8000_0000_0000;
-    if !canonical {
-        return Err("non-canonical return IP");
+    // This frame is consumed by the kernel's ret-based context switch. Even
+    // though low addresses (including 0x2) are canonical x86-64 addresses,
+    // they can never be valid return targets for a saved kernel context.
+    if ret_ip < 0xFFFF_8000_0000_0000 {
+        return Err("return IP is outside the kernel address space");
     }
 
     // ExtendedState is embedded in the Arc-owned Task, not in kernel_stack.
@@ -941,7 +1205,10 @@ pub(crate) fn validate_scheduler_invariants() {
         alloc::collections::BTreeSet::new();
 
     // 1. Each CPU has at most one current_task; no task is current on two CPUs.
-    for cpu_idx in 0..n {
+    for cpu_idx in 0..crate::arch::percpu::MAX_CPUS {
+        if !cpu_is_online(cpu_idx) {
+            continue;
+        }
         let guard = match LOCAL_SCHEDULERS[cpu_idx].try_lock() {
             Some(g) => g,
             None => return, // Lock contended, skip validation.
@@ -973,8 +1240,8 @@ pub(crate) fn validate_scheduler_invariants() {
                 match state {
                     Some(TaskState::Ready) | Some(TaskState::Running) => {
                         assert!(
-                            cpu_idx < n,
-                            "scheduler invariant: task_cpu[{}] = {} but cpu_count = {}",
+                            cpu_is_online(cpu_idx),
+                            "scheduler invariant: task_cpu[{}] = {} but that CPU is not online (online_count = {})",
                             tid.as_u64(),
                             cpu_idx,
                             n

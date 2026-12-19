@@ -1,3 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2023-26 Guillaume Gielly
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! ABI data structures shared between kernel and userspace.
 //!
 //! These types define the wire format for syscalls, IPC messages, and
@@ -9,7 +24,13 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 // ── IPC Message Constants ───────────────────────────────────────────────────
 
 /// Total size of an IPC message in bytes (including header and payload).
-pub const IPC_MESSAGE_SIZE: usize = 256;
+///
+/// 1 KiB: a compromise between the original 256-byte message (which capped
+/// stream reads at 232 bytes and forced ~71 round trips for a 16 KiB read)
+/// and a 4 KiB message (which would quadruple every port queue and every
+/// on-stack message).  The payload is large enough for a full TCP segment
+/// chunk without turning the IPC layer into a bulk transport.
+pub const IPC_MESSAGE_SIZE: usize = 1024;
 
 /// Alignment requirement for IPC messages (64-byte aligned for cache line).
 pub const IPC_MESSAGE_ALIGN: usize = 64;
@@ -17,7 +38,7 @@ pub const IPC_MESSAGE_ALIGN: usize = 64;
 /// Size of the IPC message header (sender + msg_type + flags).
 pub const IPC_MESSAGE_HEADER_SIZE: usize = 16;
 
-/// Maximum payload size in an IPC message (256 - 16 = 240 bytes).
+/// Maximum payload size in an IPC message (1024 - 16 = 1008 bytes).
 pub const IPC_PAYLOAD_CAPACITY: usize = IPC_MESSAGE_SIZE - IPC_MESSAGE_HEADER_SIZE;
 
 // ── IPC File Flags ──────────────────────────────────────────────────────────
@@ -39,6 +60,41 @@ pub const IPC_FILE_FLAG_CHUNK_READ: u32 = 1 << 4;
 
 /// Directory entry flag: supports chunked writes.
 pub const IPC_FILE_FLAG_CHUNK_WRITE: u32 = 1 << 5;
+
+// ── Silo grants ─────────────────────────────────────────────────────────────
+
+/// `SiloGrantDesc.kind`: grant access to a namespace path subtree.
+pub const SILO_GRANT_PATH: u32 = 1;
+/// `SiloGrantDesc.kind`: grant access to an interrupt line.
+pub const SILO_GRANT_IRQ: u32 = 2;
+/// `SiloGrantDesc.kind`: grant access to a PCI function.
+pub const SILO_GRANT_PCI: u32 = 3;
+/// `SiloGrantDesc.kind`: grant a DMA byte budget.
+pub const SILO_GRANT_DMA: u32 = 4;
+/// `SiloGrantDesc.access`: write access is allowed (PATH only).
+pub const SILO_GRANT_ACCESS_WRITE: u32 = 1;
+
+/// One grant descriptor passed to `SYS_SILO_GRANT`.
+///
+/// - PATH: `id` = user pointer to UTF-8 path, `len` = byte length,
+///   `access & SILO_GRANT_ACCESS_WRITE` = write allowed.
+/// - IRQ: `id` = interrupt line.
+/// - PCI: `id = (bus << 16) | (device << 8) | function`.
+/// - DMA: `id` = byte budget, `len` = 0.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct SiloGrantDesc {
+    /// Grant kind (`SILO_GRANT_*`).
+    pub kind: u32,
+    /// Access flags (`SILO_GRANT_ACCESS_*`).
+    pub access: u32,
+    /// Kind-specific identifier.
+    pub id: u64,
+    /// Kind-specific length (PATH byte length).
+    pub len: u64,
+    /// Reserved, must be zero.
+    pub _reserved: u64,
+}
 
 // ── SiloMode ────────────────────────────────────────────────────────────────
 
@@ -121,6 +177,39 @@ impl TimeSpec {
             tv_nsec: (nanos % 1_000_000_000) as i64,
         }
     }
+}
+
+// ── Wait sources (SYS_HANDLE_WAIT_MANY) ─────────────────────────────────────
+
+/// `WaitSource.kind`: `id` is a capability handle.
+pub const WAIT_SOURCE_HANDLE: u32 = 0;
+/// `WaitSource.kind`: `id` is a file descriptor (ports use handles, pipes fds).
+pub const WAIT_SOURCE_FD: u32 = 1;
+
+/// `WaitSource.events` / `revents`: readable (bit 0).
+pub const WAIT_EVENT_READABLE: u32 = 1 << 0;
+/// `WaitSource.events` / `revents`: writable (bit 1).
+pub const WAIT_EVENT_WRITABLE: u32 = 1 << 1;
+/// `WaitSource.events` / `revents`: peer hung up / handle no longer resolvable
+/// (bit 2). A port whose owner died is reported as hangup instead of failing
+/// the whole wait, so a server can drop the peer without polling.
+pub const WAIT_EVENT_HANGUP: u32 = 1 << 2;
+
+/// One entry of the `SYS_HANDLE_WAIT_MANY` list.
+///
+/// `waiter` fills `kind`, `events` and `id`; the kernel writes `revents` back
+/// for the ready entry it reports. Layout: 24 bytes, no padding.
+#[derive(Debug, Clone, Copy, Default, FromBytes, IntoBytes, Immutable, KnownLayout)]
+#[repr(C)]
+pub struct WaitSource {
+    /// `WAIT_SOURCE_HANDLE` or `WAIT_SOURCE_FD`.
+    pub kind: u32,
+    /// Requested `WAIT_EVENT_*` bits.
+    pub events: u32,
+    /// Handle or file descriptor, depending on `kind`.
+    pub id: u64,
+    /// Returned `WAIT_EVENT_*` bits (written by the kernel).
+    pub revents: u64,
 }
 
 // ── Stat (legacy, kept for compat) ─────────────────────────────────────────
@@ -395,10 +484,10 @@ impl FileStat {
 
 // ── IpcMessage ─────────────────────────────────────────────────────────────
 
-/// Fixed-size IPC message (256 bytes, 64-byte aligned).
+/// Fixed-size IPC message (1 KiB, 64-byte aligned).
 ///
 /// Used by IPC ports, channels, and the transport layer.
-/// The header occupies 16 bytes; the payload is 240 bytes.
+/// The header occupies 16 bytes; the payload is 1008 bytes.
 #[derive(Clone, Copy, FromBytes, IntoBytes, Immutable)]
 #[repr(C, align(64))]
 pub struct IpcMessage {
@@ -408,7 +497,7 @@ pub struct IpcMessage {
     pub msg_type: u32,
     /// Message flags (protocol-specific).
     pub flags: u32,
-    /// Payload data (up to 240 bytes).
+    /// Payload data (up to 1008 bytes).
     pub payload: [u8; IPC_PAYLOAD_CAPACITY],
 }
 
@@ -596,6 +685,18 @@ pub struct SiloConfig {
     /// Graphics session time-to-live in seconds.
     pub graphics_session_ttl_sec: u32,
     pub graphics_reserved: u16,
+    /// Maximum number of IOMMU domains owned by this silo (0 = unlimited).
+    pub dma_max_domains: u32,
+    /// Maximum number of bytes mapped by this silo (0 = unlimited).
+    pub dma_max_bytes: u64,
+    /// Lowest IOVA the silo may use (0 = kernel default).
+    pub dma_iova_base: u64,
+    /// Highest IOVA the silo may use (0 = kernel default).
+    pub dma_iova_limit: u64,
+    /// Fault policy: 0=log, 1=notify, 2=kill owner, 3=panic.
+    pub dma_fault_policy: u8,
+    /// Reserved for ABI expansion.
+    pub dma_reserved: [u8; 7],
 }
 
 impl SiloConfig {
@@ -623,11 +724,112 @@ impl SiloConfig {
             graphics_max_sessions: 0,
             graphics_session_ttl_sec: 0,
             graphics_reserved: 0,
+            dma_max_domains: 0,
+            dma_max_bytes: 0,
+            dma_iova_base: 0,
+            dma_iova_limit: 0,
+            dma_fault_policy: 0,
+            dma_reserved: [0; 7],
         }
     }
 }
 
 // ── Static assertions ──────────────────────────────────────────────────────
+
+/// Scheduling statistics returned by `SYS_SCHED_INFO` for the calling task.
+///
+/// `policy` uses the `SCHED_POLICY_*` values from [`crate::syscall`], and
+/// `priority` is the class-specific priority (Nice for Fair, 0..=99 for RT).
+///
+/// `run_time_ns` is sampled from the scheduler tick counter, so its
+/// resolution is one tick (`1e9 / TIMER_HZ` ns).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SchedInfo {
+    /// Current policy (`SCHED_POLICY_*`).
+    pub policy: u32,
+    /// Task state (0 = ready, 1 = running, 2 = blocked, 3 = dead).
+    pub state: u32,
+    /// Class-specific priority (sign-extended i32).
+    pub priority: i32,
+    /// Status flags (`SCHED_INFO_FLAG_*`).
+    pub flags: u32,
+    /// Soft CPU affinity mask (0 = no restriction).
+    pub affinity_mask: u64,
+    /// Total time this task has been running, in nanoseconds.
+    pub run_time_ns: u64,
+    /// Total scheduler ticks charged to this task.
+    pub ticks: u64,
+    /// Fair-class virtual runtime.
+    pub vruntime: u64,
+    /// Remaining ticks in the current real-time budget period.
+    pub rt_budget_remaining: u64,
+    /// Number of times the real-time budget was exhausted.
+    pub rt_overruns: u64,
+    /// Ticks spent waiting in the Fair run queue without being picked.
+    pub fair_wait_ticks: u64,
+    /// Absolute wake deadline on the scheduler clock (0 = none armed).
+    pub wake_deadline_ns: u64,
+    /// Total time spent in the Blocked state, in nanoseconds.
+    pub blocked_time_ns: u64,
+    /// Derived time spent Ready-but-not-running, in nanoseconds.
+    ///
+    /// Computed as `now - created - run_time - blocked_time`; it includes
+    /// time spent queued in a run queue and is approximate to one tick.
+    pub ready_time_ns: u64,
+}
+
+/// `SchedInfo::flags`: the task exhausted its real-time budget and is
+/// temporarily scheduled as Fair until the period expires.
+pub const SCHED_INFO_FLAG_RT_DEGRADED: u32 = 1 << 0;
+
+/// One kernel trace event, as returned by `SYS_TRACE_READ`.
+///
+/// This is the stable ABI mirror of the kernel's internal `TraceEvent`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TraceRecord {
+    /// Monotonic global sequence number (orders events across CPUs).
+    pub seq: u64,
+    /// Scheduler ticks at the time of the event.
+    pub ticks: u64,
+    /// CPU index.
+    pub cpu: u16,
+    /// Event kind (`TraceKind` in the kernel).
+    pub kind: u16,
+    /// Reserved, zero.
+    pub reserved: u32,
+    /// Category bitmask that produced this event.
+    pub category: u64,
+    /// Event-specific flags.
+    pub flags: u64,
+    /// Kernel task id.
+    pub task_id: u64,
+    /// Process id (0 = kernel task/unknown).
+    pub pid: u32,
+    /// Thread id (0 = unknown).
+    pub tid: u32,
+    /// Address-space CR3 (0 for non-memory events).
+    pub cr3: u64,
+    /// Instruction pointer.
+    pub rip: u64,
+    /// Virtual address / primary payload.
+    pub vaddr: u64,
+    /// First generic argument.
+    pub arg0: u64,
+    /// Second generic argument.
+    pub arg1: u64,
+}
+
+/// Global trace statistics, written by `SYS_TRACE_CTL(TRACE_CTL_STATS)`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TraceStats {
+    /// Events successfully stored in per-CPU rings.
+    pub stored: u64,
+    /// Events dropped because a ring was contended.
+    pub dropped: u64,
+}
 
 macro_rules! assert_abi_struct {
     ($t:ty, $size:expr, $align:expr) => {
@@ -642,9 +844,14 @@ assert_abi_struct!(StatVfs, 88, 8);
 assert_abi_struct!(Map, 32, 8);
 assert_abi_struct!(FileStat, 112, 8);
 assert_abi_struct!(IpcMessage, IPC_MESSAGE_SIZE, IPC_MESSAGE_ALIGN);
+assert_abi_struct!(SiloConfig, 176, 8);
+assert_abi_struct!(SiloGrantDesc, 32, 8);
 assert_abi_struct!(TimeSpec, 16, 8);
 assert_abi_struct!(HandleInfo, 16, 8);
 assert_abi_struct!(MemoryRegionInfo, 24, 8);
 assert_abi_struct!(PciAddress, 4, 4);
 assert_abi_struct!(PciProbeCriteria, 12, 4);
 assert_abi_struct!(PciDeviceInfo, 16, 4);
+assert_abi_struct!(SchedInfo, 96, 8);
+assert_abi_struct!(TraceRecord, 96, 8);
+assert_abi_struct!(TraceStats, 16, 8);

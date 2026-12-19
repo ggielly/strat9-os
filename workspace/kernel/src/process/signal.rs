@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Signal handling for Strat9-OS.
 //!
 //! Provides basic signal infrastructure for POSIX compatibility.
@@ -821,13 +843,27 @@ pub fn send_signal(
     pending.add(signal);
 
     // Fast-path hint: if the signal targets the task currently running on
-    // this CPU, set the per-CPU `signal_pending` flag so the syscall
+    // this CPU, set the tagged per-CPU `signal_pending` hint so the syscall
     // dispatcher can cheaply detect it via `gs:[...]` without taking the
-    // scheduler lock. Cross-CPU signals are handled on the target's next
-    // syscall (or blocking-syscall explicit check).
-    if let Some(cur_id) = crate::process::current_task_id() {
-        if cur_id == target {
-            crate::arch::percpu::set_signal_pending_current();
+    // scheduler lock. For a task living on another (online) CPU, tag that
+    // CPU's hint and send a reschedule IPI so it is not delayed until its
+    // next syscall. A spurious IPI is harmless (the handler is idempotent);
+    // `last_cpu` may be stale, so treat any unexpected value as "no target"
+    // rather than panicking.
+    let target_id = target.as_u64();
+    if crate::process::current_task_id() == Some(target) {
+        crate::arch::percpu::set_signal_pending_current_for_task(target_id);
+    } else {
+        let last = task.last_cpu.load(core::sync::atomic::Ordering::Relaxed);
+        if last != usize::MAX && last != crate::arch::percpu::current_cpu_index() {
+            if crate::arch::percpu::is_online(last) {
+                crate::arch::percpu::set_signal_pending_for_cpu(last, target_id);
+                if crate::arch::apic::is_initialized() {
+                    if let Some(apic_id) = crate::arch::percpu::apic_id_by_cpu_index(last) {
+                        crate::arch::apic::send_resched_ipi(apic_id);
+                    }
+                }
+            }
         }
     }
 
@@ -849,16 +885,46 @@ pub fn send_signal(
     Ok(())
 }
 
-/// Check if the current task has any pending signals.
+/// Check if the current task has any pending signal that would actually be
+/// delivered.
 ///
 /// Used by blocking syscalls to determine if they should return EINTR.
+/// Signals with an ignore disposition (SIG_IGN or a default-ignore signal such
+/// as SIGCHLD) are excluded: they are consumed by the delivery path on return
+/// to userspace and must not spuriously interrupt waits.
 pub fn has_pending_signals() -> bool {
     use crate::process::current_task_clone;
 
     if let Some(task) = current_task_clone() {
-        let pending = &task.pending_signals;
-        let blocked = &task.blocked_signals;
-        pending.unblocked(blocked) != 0
+        let pending = task.pending_signals.unblocked(&task.blocked_signals);
+        if pending == 0 {
+            return false;
+        }
+        // SAFETY: signal_actions is per-process and only mutated under the
+        // process lock; reading it here mirrors the delivery path below.
+        let actions = unsafe { &*task.process.signal_actions.get() };
+        for bit in 1..64u32 {
+            if pending & (1u64 << bit) == 0 {
+                continue;
+            }
+            let Some(signal) = Signal::from_u32(bit) else {
+                continue;
+            };
+            let action = actions[bit as usize];
+            if action.is_ignore() {
+                continue;
+            }
+            if action.is_default()
+                && matches!(
+                    signal.default_action(),
+                    DefaultAction::Ign | DefaultAction::Cont
+                )
+            {
+                continue;
+            }
+            return true;
+        }
+        false
     } else {
         false
     }

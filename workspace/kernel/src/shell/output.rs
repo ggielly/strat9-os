@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Shell output formatting and capture.
 //!
 //! When capture mode is active, `shell_print!` / `shell_println!` write to an
@@ -69,7 +91,9 @@ macro_rules! shell_print {
             $crate::shell::output::capture_write_bytes(__tmp.as_bytes());
         } else if !$crate::debug_cfg::is_quiet() {
             $crate::serial_print!($($arg)*);
-            if $crate::arch::vga::is_available() {
+            // Serial stays unconditional (rescue path); the framebuffer write is
+            // skipped while a display server owns the screen.
+            if $crate::arch::vga::is_available() && $crate::vasistas_state::kernel_fb_allowed() {
                 use core::fmt::Write;
                 let _ = write!($crate::arch::vga::VGA_WRITER.lock(), $($arg)*);
             }
@@ -89,7 +113,8 @@ macro_rules! shell_println {
             $crate::shell::output::capture_write_bytes(__tmp.as_bytes());
         } else if !$crate::debug_cfg::is_quiet() {
             $crate::serial_println!($($arg)*);
-            if $crate::arch::vga::is_available() {
+            // Same gate as shell_print!: no framebuffer write while owned.
+            if $crate::arch::vga::is_available() && $crate::vasistas_state::kernel_fb_allowed() {
                 use core::fmt::Write;
                 let _ = writeln!($crate::arch::vga::VGA_WRITER.lock(), $($arg)*);
                 $crate::arch::vga::flush_display();
@@ -100,7 +125,8 @@ macro_rules! shell_println {
 
 /// Clear the VGA screen.
 pub fn clear_screen() {
-    if crate::arch::vga::is_available() {
+    // Never wipe the framebuffer under a display server: it owns the pixels.
+    if crate::arch::vga::is_available() && crate::vasistas_state::kernel_fb_allowed() {
         crate::arch::vga::VGA_WRITER.lock().clear();
     }
 }
@@ -117,11 +143,16 @@ pub fn print_prompt() {
 }
 
 /// Print raw text without per-character formatting overhead.
+///
+/// Used by the interactive line editor (echo of typed characters, cursor
+/// moves), so it must reach **both** consoles and flush: `write_bytes` only
+/// marks the frame dirty, and a terminal that never presents looks exactly
+/// like dropped keystrokes.
 pub fn print_text(text: &str) {
+    crate::serial_print!("{}", text);
     if crate::arch::vga::is_available() {
         crate::arch::vga::write_text(text);
-    } else {
-        crate::serial_print!("{}", text);
+        crate::arch::vga::flush_display();
     }
 }
 
@@ -211,13 +242,7 @@ pub fn format_epoch_time(unix_secs: u64) -> String {
         .get((dt.month as usize).saturating_sub(1))
         .copied()
         .unwrap_or("???");
-    alloc::format!(
-        "{} {:>2} {:02}:{:02}",
-        month,
-        dt.day,
-        dt.hour,
-        dt.minute
-    )
+    alloc::format!("{} {:>2} {:02}:{:02}", month, dt.day, dt.hour, dt.minute)
 }
 
 /// Formats a Unix timestamp as a full `YYYY-MM-DD HH:MM:SS UTC` stamp.

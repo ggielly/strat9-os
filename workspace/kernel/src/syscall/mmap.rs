@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Memory-management syscall handlers: mmap, munmap, brk.
 //!
 //! Implements:
@@ -87,11 +109,123 @@ fn vma_flags_to_prot(flags: VmaFlags) -> u32 {
 // sys_mmap
 // ================================================================================
 
+/// Map the frames of a scheme-backed surface into the caller (`MAP_SHARED`).
+///
+/// Used by `/dev/vasistas/<id>.<screen>`: the display scheme owns the
+/// frame-backed surface and exposes its physical pages through
+/// `Scheme::mmap_frames`. The mapping is writable by the display client, so
+/// pixels are written once, with no per-frame copy into the kernel.
+fn map_shared_file(
+    fd_raw: u64,
+    addr: u64,
+    len: u64,
+    prot: u32,
+    flags: u32,
+    offset: u64,
+) -> Result<u64, SyscallError> {
+    if len == 0 || offset != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    if prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    if flags & MAP_HUGETLB != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+
+    let task = current_task_clone().ok_or(SyscallError::Fault)?;
+    let open_file = {
+        task.process.fd_table.lock().get(fd_raw as u32)?
+    };
+    let mapping = open_file
+        .scheme()
+        .mmap_frames(open_file.file_id())
+        .ok_or(SyscallError::NotImplemented)?;
+    if mapping.frames.is_empty() || mapping.len == 0 {
+        return Err(SyscallError::NotImplemented);
+    }
+
+    let page_bytes = 4096u64;
+    let page_count = mapping.frames.len();
+    let map_len = (page_count as u64)
+        .checked_mul(page_bytes)
+        .ok_or(SyscallError::InvalidArgument)?;
+    if len > map_len {
+        return Err(SyscallError::InvalidArgument);
+    }
+
+    let addr_space = task.process.address_space_arc();
+    let target = if flags & MAP_FIXED != 0 {
+        if addr % page_bytes != 0 || addr == 0 {
+            return Err(SyscallError::InvalidArgument);
+        }
+        if addr.saturating_add(map_len) > USER_SPACE_END {
+            return Err(SyscallError::InvalidArgument);
+        }
+        if flags & MAP_FIXED_NOREPLACE != 0 {
+            if addr_space.has_mapping_in_range(addr, map_len) {
+                return Err(SyscallError::AlreadyExists);
+            }
+        } else {
+            addr_space
+                .unmap_range(addr, map_len)
+                .map_err(|_| SyscallError::InvalidArgument)?;
+        }
+        addr
+    } else {
+        let hint = if addr != 0 {
+            addr
+        } else {
+            task.process.mmap_hint.load(Ordering::Relaxed)
+        };
+        addr_space
+            .find_free_vma_range(
+                hint,
+                page_count,
+                crate::memory::address_space::VmaPageSize::Small,
+            )
+            .or_else(|| {
+                addr_space.find_free_vma_range(
+                    crate::kaslr::mmap_base(),
+                    page_count,
+                    crate::memory::address_space::VmaPageSize::Small,
+                )
+            })
+            .ok_or(SyscallError::OutOfMemory)?
+    };
+
+    addr_space
+        .map_shared_frames_with_cap_ids(
+            target,
+            &mapping.frames,
+            None,
+            prot_to_vma_flags(prot),
+            VmaType::Anonymous,
+        )
+        .map_err(|_| SyscallError::OutOfMemory)?;
+
+    if flags & MAP_FIXED == 0 {
+        let _ = task
+            .process
+            .mmap_hint
+            .fetch_max(target.saturating_add(map_len), Ordering::Relaxed);
+    }
+
+    log::trace!(
+        "sys_mmap: shared surface {:#x}..{:#x} ({} pages, fd={})",
+        target,
+        target + map_len,
+        page_count,
+        fd_raw as u32
+    );
+    Ok(target)
+}
+
 /// SYS_MMAP (100): map anonymous virtual memory.
 ///
-/// Only `MAP_ANONYMOUS` mappings are supported at this stage; file-backed mmaps
-/// return `NotImplemented`.  Both `MAP_PRIVATE` and `MAP_SHARED` are accepted
-/// for anonymous memory (they are equivalent when there is no backing file).
+/// `MAP_ANONYMOUS` maps fresh anonymous frames. File-backed `MAP_PRIVATE`
+/// copies the file into anonymous frames; file-backed `MAP_SHARED` maps the
+/// frames exposed by `Scheme::mmap_frames` (display surfaces).
 ///
 /// Returns the mapped virtual address on success, or a negative error code.
 pub fn sys_mmap(
@@ -131,9 +265,8 @@ pub fn sys_mmap(
         if is_private == is_shared {
             return Err(SyscallError::InvalidArgument);
         }
-        if !is_private {
-            log::warn!("sys_mmap: file-backed MAP_SHARED not yet supported");
-            return Err(SyscallError::NotImplemented);
+        if is_shared {
+            return map_shared_file(fd_raw, addr, len, prot, flags, offset);
         }
         if prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
             return Err(SyscallError::InvalidArgument);
@@ -151,8 +284,7 @@ pub fn sys_mmap(
 
         let task = current_task_clone().ok_or(SyscallError::Fault)?;
         let open_file = {
-            let fd_table = unsafe { &*task.process.fd_table.get() };
-            fd_table.get(fd)?
+            task.process.fd_table.lock().get(fd)?
         };
         let addr_space = task.process.address_space_arc();
 
@@ -517,10 +649,37 @@ pub fn sys_mprotect(addr: u64, len: u64, prot: u64) -> Result<u64, SyscallError>
     Ok(0)
 }
 
+/// SYS_MLOCK (108): pin the backing blocks of a mapped range.
+///
+/// The pin keeps each block alive until `SYS_MUNLOCK`, `munmap`, or process
+/// teardown. Locks are per effective mapping and are not inherited by `fork`.
+pub fn sys_mlock(addr: u64, len: u64) -> Result<u64, SyscallError> {
+    let task = current_task_clone().ok_or(SyscallError::Fault)?;
+    task.process
+        .address_space_arc()
+        .mlock_range(addr, len)
+        .map_err(|error| {
+            log::debug!("sys_mlock({:#x}, {:#x}) failed: {}", addr, len, error);
+            SyscallError::InvalidArgument
+        })?;
+    Ok(0)
+}
+
+/// SYS_MUNLOCK (109): release pins installed by `SYS_MLOCK`.
+pub fn sys_munlock(addr: u64, len: u64) -> Result<u64, SyscallError> {
+    let task = current_task_clone().ok_or(SyscallError::Fault)?;
+    task.process
+        .address_space_arc()
+        .munlock_range(addr, len)
+        .map_err(|error| {
+            log::debug!("sys_munlock({:#x}, {:#x}) failed: {}", addr, len, error);
+            SyscallError::InvalidArgument
+        })?;
+    Ok(0)
+}
+
 /// SYS_MEM_REGION_EXPORT (105): export a tracked region as a public handle.
 pub fn sys_mem_region_export(addr: u64) -> Result<u64, SyscallError> {
-    // Exporting physical frames to another silo is DMA-class access.
-    crate::silo::enforce_hardware_for_current_task(crate::silo::HardwareMode::DMA)?;
     let task = current_task_clone().ok_or(SyscallError::Fault)?;
     let address_space = task.process.address_space_arc();
     let handle_cap = crate::capability::CapId::new();
@@ -548,24 +707,23 @@ pub fn sys_mem_region_export(addr: u64) -> Result<u64, SyscallError> {
         },
         resource: resource_id as usize,
         badge: handle_cap.as_u64(),
+        dma: crate::capability::DmaRights::none(),
     };
-    let cap_id = task.process.capabilities.lock().insert(cap);
+    let cap_id = unsafe { (&*task.process.capabilities.get()).insert(cap) };
     Ok(cap_id.as_u64())
 }
 
 /// SYS_MEM_REGION_MAP (106): map an exported region into the caller.
 pub fn sys_mem_region_map(handle: u64, addr_hint: u64, out_ptr: u64) -> Result<u64, SyscallError> {
-    // Mapping another silo's physical frames is DMA-class access.
-    crate::silo::enforce_hardware_for_current_task(crate::silo::HardwareMode::DMA)?;
     crate::silo::enforce_cap_for_current_task(handle)?;
     if out_ptr == 0 {
         return Err(SyscallError::Fault);
     }
 
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let cap = task
-        .process
-        .capability(crate::capability::CapId::from_raw(handle))
+    let caps = unsafe { &*task.process.capabilities.get() };
+    let cap = caps
+        .get(crate::capability::CapId::from_raw(handle))
         .ok_or(SyscallError::BadHandle)?;
     if cap.resource_type != crate::capability::ResourceType::MemoryRegion {
         return Err(SyscallError::BadHandle);
@@ -608,9 +766,9 @@ pub fn sys_mem_region_info(handle: u64, out_ptr: u64) -> Result<u64, SyscallErro
     }
 
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let cap = task
-        .process
-        .capability(crate::capability::CapId::from_raw(handle))
+    let caps = unsafe { &*task.process.capabilities.get() };
+    let cap = caps
+        .get(crate::capability::CapId::from_raw(handle))
         .ok_or(SyscallError::BadHandle)?;
     if cap.resource_type != crate::capability::ResourceType::MemoryRegion {
         return Err(SyscallError::BadHandle);

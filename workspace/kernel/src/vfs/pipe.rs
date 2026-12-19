@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Kernel pipe implementation.
 //!
 //! A pipe is a unidirectional byte stream between two file descriptors.
@@ -10,7 +32,7 @@ use crate::{
 };
 use alloc::sync::Arc;
 
-const PIPE_BUF_SIZE: usize = 4096;
+pub const PIPE_BUF_SIZE: usize = 64 * 1024;
 
 /// Shared state for one pipe instance.
 struct PipeInner {
@@ -90,24 +112,35 @@ impl Pipe {
     pub fn read(&self, buf: &mut [u8], non_block: bool) -> Result<usize, SyscallError> {
         loop {
             // Phase 1: try to consume data without blocking.
-            {
+            let consumed = {
                 let mut inner = self.inner.lock();
                 if inner.available_read() > 0 {
                     let to_read = core::cmp::min(buf.len(), inner.available_read());
-                    for i in 0..to_read {
-                        buf[i] = inner.buf[inner.read_pos];
-                        inner.read_pos = (inner.read_pos + 1) % PIPE_BUF_SIZE;
+                    let pos = inner.read_pos;
+                    let first = core::cmp::min(to_read, PIPE_BUF_SIZE - pos);
+                    buf[..first].copy_from_slice(&inner.buf[pos..pos + first]);
+                    let rest = to_read - first;
+                    if rest > 0 {
+                        buf[first..to_read].copy_from_slice(&inner.buf[..rest]);
                     }
+                    inner.read_pos = (pos + to_read) % PIPE_BUF_SIZE;
                     inner.len -= to_read;
-                    self.writers.wake_one();
-                    return Ok(to_read);
-                }
-                if inner.write_closed {
+                    Some(to_read)
+                } else if inner.write_closed {
                     return Ok(0); // EOF
-                }
-                if non_block {
+                } else if non_block {
                     return Err(SyscallError::Again);
+                } else {
+                    None
                 }
+            };
+            // Wake writers only after releasing the data lock: doing it while
+            // holding it would invert the lock order against wait_until, whose
+            // condition runs under the waitqueue lock and takes the data lock
+            // (ABBA deadlock).
+            if let Some(to_read) = consumed {
+                self.writers.wake_one();
+                return Ok(to_read);
             }
 
             // Phase 2: wait for data or close.
@@ -138,28 +171,31 @@ impl Pipe {
 
         let mut total = 0;
         while total < buf.len() {
-            let non_block = non_block;
-            let wrote_some = self.writers.wait_until(|| {
+            let mut wrote = false;
+            let result = self.writers.wait_until(|| {
                 let mut inner = self.inner.lock();
 
                 if inner.read_closed {
                     if total > 0 {
-                        return Some(Ok(0));
+                        return Some(Ok(()));
                     }
                     return Some(Err(SyscallError::Pipe));
                 }
 
                 if inner.available_write() > 0 {
                     let to_write = core::cmp::min(buf.len() - total, inner.available_write());
-                    for i in 0..to_write {
-                        let wp = inner.write_pos;
-                        inner.buf[wp] = buf[total + i];
-                        inner.write_pos = (inner.write_pos + 1) % PIPE_BUF_SIZE;
+                    let pos = inner.write_pos;
+                    let first = core::cmp::min(to_write, PIPE_BUF_SIZE - pos);
+                    inner.buf[pos..pos + first].copy_from_slice(&buf[total..total + first]);
+                    let rest = to_write - first;
+                    if rest > 0 {
+                        inner.buf[..rest].copy_from_slice(&buf[total + first..total + to_write]);
                     }
+                    inner.write_pos = (pos + to_write) % PIPE_BUF_SIZE;
                     inner.len += to_write;
                     total += to_write;
-                    self.readers.wake_one();
-                    return Some(Ok(0));
+                    wrote = true;
+                    return Some(Ok(()));
                 }
 
                 if non_block {
@@ -169,32 +205,27 @@ impl Pipe {
                 None
             });
 
-            match wrote_some {
+            // Wake readers outside the data lock (same lock-order reason).
+            if wrote {
+                self.readers.wake_one();
+            }
+
+            match result {
                 Ok(_) => {
                     if total >= buf.len() {
                         break;
                     }
                 }
-                // Transient: buffer full in non-blocking mode : surface EAGAIN.
-                Err(SyscallError::Again) if non_block => return Err(SyscallError::Again),
-                // F13 FIX (L2 host harness, testing-findings.md): EPIPE from
-                // a closed read end was silently swallowed by the previous
-                // catch-all arm, spinning the writing task forever at 100%
-                // CPU instead of failing with EPIPE. Propagate it.
+                // Buffer full in non-blocking mode: report what was written
+                // rather than discarding a partial transfer.
+                Err(SyscallError::Again) if non_block => {
+                    return if total > 0 { Ok(total) } else { Err(SyscallError::Again) };
+                }
+                // EPIPE from a closed read end must propagate, not spin.
                 Err(e) => return Err(e),
             }
         }
         Ok(total)
-    }
-
-    /// Increment the read-end refcount (called on dup/fork).
-    pub fn dup_read(&self) {
-        self.inner.lock().read_refs += 1;
-    }
-
-    /// Increment the write-end refcount (called on dup/fork).
-    pub fn dup_write(&self) {
-        self.inner.lock().write_refs += 1;
     }
 
     /// Decrement the read-end refcount; marks the end closed only when it
@@ -272,11 +303,6 @@ impl PipeScheme {
         (base_id, pipe)
     }
 
-    /// Store open flags for a pipe fd.
-    pub fn set_flags(&self, file_id: u64, flags: OpenFlags) {
-        self.flags.lock().insert(file_id, flags);
-    }
-
     /// Returns pipe.
     fn get_pipe(&self, file_id: u64) -> Result<Arc<Pipe>, SyscallError> {
         let base = file_id & !1; // Even = base
@@ -332,6 +358,7 @@ impl Scheme for PipeScheme {
     /// Performs the close operation.
     fn close(&self, file_id: u64) -> Result<(), SyscallError> {
         let pipe = self.get_pipe(file_id)?;
+        self.flags.lock().remove(&file_id);
         if Self::is_read_end(file_id) {
             pipe.close_read();
         } else {
@@ -378,5 +405,35 @@ impl Scheme for PipeScheme {
         let pipe = self.get_pipe(file_id)?;
         let len = pipe.inner.lock().len;
         Ok(len as u64)
+    }
+
+    /// Apply fcntl F_SETFL changes (O_NONBLOCK) to this pipe end.
+    fn set_flags(&self, file_id: u64, flags: OpenFlags) -> Result<(), SyscallError> {
+        self.flags.lock().insert(file_id, flags);
+        Ok(())
+    }
+
+    /// Report readiness: the read end is readable when non-empty or the
+    /// writer is gone (EOF); the write end is writable while it has room and
+    /// the reader is still open.
+    fn poll(&self, file_id: u64, events: u32) -> Result<u64, SyscallError> {
+        use strat9_abi::data::{WAIT_EVENT_READABLE, WAIT_EVENT_WRITABLE};
+
+        let pipe = self.get_pipe(file_id)?;
+        let inner = pipe.inner.lock();
+        let mut revents = 0u64;
+        if Self::is_read_end(file_id) {
+            if events & WAIT_EVENT_READABLE != 0
+                && (inner.available_read() > 0 || inner.write_closed)
+            {
+                revents |= WAIT_EVENT_READABLE as u64;
+            }
+        } else if events & WAIT_EVENT_WRITABLE != 0
+            && inner.available_write() > 0
+            && !inner.read_closed
+        {
+            revents |= WAIT_EVENT_WRITABLE as u64;
+        }
+        Ok(revents)
     }
 }

@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Pure CPU/mapping-policy tests. No privileged instruction is executed.
 #![allow(dead_code, unused_imports)]
 #[path = "../../bootloader/src/boot_plan.rs"]
@@ -110,7 +132,8 @@ fn sparse_high_ram_is_included_before_any_kernel_allocation() {
 
 #[test]
 fn unsupported_physical_ranges_fail_before_wrapping_into_other_pml4_slots() {
-    let mut plan = DirectMapPlan::new(1 << 40, low_image()).unwrap();
+    // 40-bit physical addressing (8 TiB) covers the whole HHDM window.
+    let mut plan = DirectMapPlan::new(1 << 43, low_image()).unwrap();
     assert!(plan
         .include(PhysicalRange {
             base: MAX_DIRECT_MAP - PAGE_SIZE,
@@ -146,7 +169,8 @@ fn mapping_never_sets_physical_address_bits_the_cpu_does_not_implement() {
 
 #[test]
 fn maximum_supported_layout_has_a_bounded_page_table_budget() {
-    let mut plan = DirectMapPlan::new(1 << 40, low_image()).unwrap();
+    // 8 TiB of addressable physical memory covers the 5.5 TiB HHDM window.
+    let mut plan = DirectMapPlan::new(1 << 43, low_image()).unwrap();
     plan.include(PhysicalRange {
         base: 0,
         size: MAX_DIRECT_MAP,
@@ -188,11 +212,14 @@ fn maximum_supported_layout_has_a_bounded_page_table_budget() {
         write_back: &wb,
         framebuffer: PhysicalRange { base: 0, size: 0 },
         environment: PhysicalRange { base: 0, size: 0 },
+        guards: &[],
     };
     let pages = mapping.table_pages().unwrap();
-    // Base topology (1541), 512 kernel PTs per physical alias, low memory
-    // PT in each alias, and one additional identity PT for the EFI image.
-    assert_eq!(pages, 2568);
+    // Budget for the maximum 5.5 TiB window: one PD per GiB in each of the
+    // identity and HHDM aliases, 512 kernel PTs per alias, plus the low-memory,
+    // kernel-overlap and EFI-image splits. Pinned so an accidental layout
+    // change cannot silently blow up the boot arena.
+    assert_eq!(pages, 12808);
     let area = PhysicalRange {
         base: PAGE_SIZE,
         size: page_allocation_size(pages * PAGE_SIZE).unwrap(),

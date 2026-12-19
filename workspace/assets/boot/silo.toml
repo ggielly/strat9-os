@@ -1,22 +1,104 @@
 [[silos]]
-name = "fs-ext4"
-family = "FS"
+name = "inputd"
+family = "SYS"
+mode = "706"
+sid = 42
+provides = ["/srv/input"]
+[[silos.strates]]
+name = "inputd"
+binary = "/initfs/input-server"
+type = "elf"
+
+[[silos]]
+name = "bt"
+family = "DRV"
 mode = "076"
 sid = 42
 [[silos.strates]]
-name = "fs-ext4"
-binary = "/initfs/fs-ext4-strate"
+name = "strate-bt"
+binary = "/initfs/strate-bt"
 type = "elf"
 
 [[silos]]
 name = "console-admin"
 family = "SYS"
-mode = "700"
+mode = "706"
 sid = 42
 cpu_features = "sse2"
+requires = ["/srv/input"]
 [[silos.strates]]
 name = "console-admin"
 binary = "/initfs/console-admin"
+type = "elf"
+
+[[silos]]
+name = "vasistas"
+family = "SYS"
+mode = "706"
+sid = 42
+provides = ["/srv/vasistas"]
+[[silos.strates]]
+name = "vasistas"
+binary = "/initfs/vasistas"
+type = "elf"
+
+# Demo clients (vasistas-demo) are smoke tests, not part of the desktop: they
+# show up as two tiled rectangles over the desktop. Keep them unplugged; run
+# this block alone (without `lucarne`) when testing the client SDK.
+#
+# [[silos]]
+# name = "vasistas-demo"
+# family = "SYS"
+# mode = "706"
+# sid = 42
+# requires = ["/srv/vasistas"]
+# [[silos.strates]]
+# name = "vasistas-demo"
+# binary = "/initfs/vasistas-demo"
+# type = "elf"
+#
+# [[silos]]
+# name = "vasistas-demo2"
+# family = "SYS"
+# mode = "706"
+# sid = 42
+# requires = ["/srv/vasistas"]
+# [[silos.strates]]
+# name = "vasistas-demo2"
+# binary = "/initfs/vasistas-demo"
+# type = "elf"
+
+[[silos]]
+name = "lucarne"
+family = "SYS"
+mode = "706"
+sid = 42
+requires = ["/srv/vasistas"]
+[[silos.strates]]
+name = "lucarne"
+binary = "/initfs/lucarne"
+type = "elf"
+
+[[silos]]
+name = "s9vm-console"
+family = "SYS"
+mode = "706"
+sid = 42
+requires = ["/srv/input"]
+[[silos.strates]]
+name = "s9vm-console"
+binary = "/initfs/s9vm-console"
+type = "elf"
+
+[[silos]]
+name = "s9vm-vmm"
+family = "SYS"
+mode = "700"
+sid = 42
+admin = true
+[[silos.strates]]
+name = "s9vm-vmm"
+binary = "/initfs/s9vm-vmm"
 type = "elf"
 
 [[silos]]
@@ -24,6 +106,7 @@ name = "bus"
 family = "DRV"
 mode = "076"
 sid = 42
+provides = ["/bus", "/srv/strate-bus/default"]
 [[silos.strates]]
 name = "strate-bus"
 binary = "/initfs/strate-bus"
@@ -31,10 +114,33 @@ type = "elf"
 probe_mode = "full"
 
 [[silos]]
+name = "ramfs"
+family = "FS"
+mode = "076"
+sid = 42
+provides = ["/ram", "/srv/strate-fs-ramfs/default"]
+[[silos.strates]]
+name = "strate-fs-ramfs"
+binary = "/initfs/strate-fs-ramfs"
+type = "elf"
+
+[[silos]]
+name = "iommu"
+family = "SYS"
+mode = "716"
+sid = 42
+[[silos.strates]]
+name = "strate-iommu"
+binary = "/initfs/strate-iommu-silo"
+type = "elf"
+
+[[silos]]
 name = "network"
 family = "NET"
 mode = "076"
 sid = 42
+requires = ["/srv/strate-bus/default"]
+provides = ["/net"]
 [[silos.strates]]
 name = "strate-net"
 binary = "/initfs/strate-net-silo"
@@ -45,6 +151,7 @@ name = "dhcp-client"
 family = "NET"
 mode = "076"
 sid = 42
+requires = ["/net"]
 [[silos.strates]]
 name = "dhcp-client"
 binary = "/initfs/dhcp-client"
@@ -55,6 +162,7 @@ name = "telnet"
 family = "NET"
 mode = "076"
 sid = 42
+requires = ["/net"]
 [[silos.strates]]
 name = "telnetd"
 binary = "/initfs/telnetd"
@@ -66,6 +174,7 @@ name = "web-admin"
 family = "NET"
 mode = "076"
 sid = 42
+requires = ["/net"]
 graphics_enabled = true
 graphics_mode = "webrtc-native"
 graphics_max_sessions = 1
@@ -81,7 +190,11 @@ name = "graphics-webrtc"
 family = "NET"
 mode = "076"
 sid = 42
+requires = ["/net"]
 [[silos.strates]]
 name = "strate-webrtc"
 binary = "/initfs/strate-webrtc"
 type = "elf"
+
+[policy]
+admin_allow = ["s9vm-vmm"]

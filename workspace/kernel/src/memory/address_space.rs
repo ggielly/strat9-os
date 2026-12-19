@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Per-process address spaces for Strat9-OS.
 //!
 //! Each task owns an `AddressSpace` backed by a PML4 page table.
@@ -34,9 +56,10 @@ use spin::Once;
 use crate::{
     capability::CapId,
     memory::{
-        allocate_mapping_cap_id, mapping_index, paging::BuddyFrameAllocator, release_owned_block,
-        resolve_handle, try_register_mapping_identity, unregister_mapping_identity, BlockHandle,
-        MappingRef,
+        allocate_mapping_cap_id, mapping_index, ownership_table, paging::BuddyFrameAllocator,
+        release_owned_block, resolve_handle, try_register_mapping_identity,
+        unregister_mapping_identity, userslice::user_copy_lock, BlockHandle, MappingRef,
+        RemoveRefResult,
     },
     process::task::Pid,
     sync::SpinLock,
@@ -100,52 +123,6 @@ impl VmaPageSize {
     }
 }
 
-/// In-memory file backing for a lazily mapped VMA.
-///
-/// The ELF image is kept alive by the address space (one `Arc` clone per
-/// VMA), so pages can be faulted in from it for the whole process lifetime.
-/// `file_offset` is the offset in `data` corresponding to the VMA start;
-/// VMA splits adjust it.
-#[derive(Debug, Clone)]
-pub struct VmaBacking {
-    /// Whole file image, shared by all VMAs of the process.
-    pub data: Arc<[u8]>,
-    /// Offset in `data` matching `VirtualMemoryRegion::start`.
-    pub file_offset: u64,
-    /// Number of meaningful file bytes starting at the VMA start. Past this
-    /// point the mapping is pure zero-fill (BSS), even if `data` continues.
-    pub valid_len: u64,
-}
-
-impl VmaBacking {
-    /// Backing for a sub-range starting `delta` bytes after the current
-    /// start. `None` means the offset arithmetic overflowed (impossible for
-    /// internally consistent VMAs).
-    pub fn offset_by(&self, delta: u64) -> Option<Self> {
-        self.file_offset.checked_add(delta).map(|file_offset| Self {
-            data: self.data.clone(),
-            file_offset,
-            valid_len: self.valid_len.saturating_sub(delta),
-        })
-    }
-
-    /// File bytes for `[offset_in_vma, offset_in_vma + len)`, clamped to the
-    /// valid extent. `None` when fully past it (pure BSS page: the frame
-    /// stays zero-filled).
-    pub fn bytes_at(&self, offset_in_vma: u64, len: usize) -> Option<&[u8]> {
-        if offset_in_vma >= self.valid_len {
-            return None;
-        }
-        let start = usize::try_from(self.file_offset.checked_add(offset_in_vma)?).ok()?;
-        if start >= self.data.len() {
-            return None;
-        }
-        let wanted = (self.valid_len - offset_in_vma).min(len as u64) as usize;
-        let end = start.saturating_add(wanted).min(self.data.len());
-        Some(&self.data[start..end])
-    }
-}
-
 /// A tracked virtual memory region within an address space.
 #[derive(Debug, Clone)]
 pub struct VirtualMemoryRegion {
@@ -159,8 +136,6 @@ pub struct VirtualMemoryRegion {
     pub vma_type: VmaType,
     /// Size of each page in this region.
     pub page_size: VmaPageSize,
-    /// Optional file image backing lazily mapped pages.
-    pub backing: Option<VmaBacking>,
 }
 
 /// An effective mapping currently installed in the page tables.
@@ -176,6 +151,15 @@ pub struct EffectiveMapping {
     pub flags: PageTableFlags,
     /// Page size of the mapping.
     pub page_size: VmaPageSize,
+}
+
+/// One mapping pinned by `mlock`.
+#[derive(Clone, Copy)]
+struct LockedMapping {
+    /// Backing block kept alive by the pin.
+    handle: BlockHandle,
+    /// Mapped length in bytes (4 KiB or 2 MiB).
+    len: u64,
 }
 
 /// A per-process address space backed by a PML4 page table.
@@ -204,9 +188,13 @@ pub struct EffectiveMapping {
 ///      one task at a time operates on a given address space, so contention
 ///      is low and hold times are short.
 ///
+/// Mapping and page-table mutations also hold `USER_COPY_LOCK` outermost.
+/// Their `*_unlocked` helpers require the caller to keep that lock held.
+/// Read-only snapshots do not acquire it.
+///
 /// If an IRQ or NMI path ever needs to query these maps in the future,
-/// the `SpinLock` must be replaced with a lock-free snapshot or a `Mutex`
-/// (sleepable, IRQ-safe via `spin::Mutex`).
+/// the `SpinLock` must be replaced with a lock-free snapshot or a blocking
+/// process-context mutex acquired without disabling IRQs.
 pub struct AddressSpace {
     /// Physical address of the PML4 table (loaded into CR3).
     cr3_phys: PhysAddr,
@@ -214,6 +202,9 @@ pub struct AddressSpace {
     l4_table_virt: VirtAddr,
     /// Whether this is the kernel address space (never freed).
     is_kernel: bool,
+    /// CPUs that have run this address space. Sticky for diagnostic guards:
+    /// loader permission mutation is refused once another CPU has used it.
+    active_cpu_mask: AtomicU32,
     /// Tracked virtual memory regions (key = start address).
     regions: SpinLock<BTreeMap<u64, VirtualMemoryRegion>>,
     /// Tracked effective mappings (key = mapping start address).
@@ -222,12 +213,20 @@ pub struct AddressSpace {
     owner_pid: AtomicU32,
     /// Stable owner of VMA charges, shared by all threads of this process.
     silo_memory_account: SpinLock<Option<Arc<crate::silo::SiloMemoryAccount>>>,
+    /// Mappings pinned by `mlock`, keyed by effective-mapping start VA.
+    locked_mappings: SpinLock<BTreeMap<u64, LockedMapping>>,
 }
 
 /// Refund a VMA reservation on every error path, including frame-allocation failure.
 struct PendingSiloCharge {
     account: Option<Arc<crate::silo::SiloMemoryAccount>>,
     bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SiloCharge {
+    Charge,
+    AlreadyCharged,
 }
 
 impl PendingSiloCharge {
@@ -244,7 +243,7 @@ impl Drop for PendingSiloCharge {
     }
 }
 
-/// Remove any eagerly mapped pages if construction fails before the VMA exists.
+/// Remove eagerly mapped pages on failure while `map_region` holds `USER_COPY_LOCK`.
 struct PendingRegionMap<'a> {
     space: &'a AddressSpace,
     start: u64,
@@ -261,7 +260,8 @@ impl Drop for PendingRegionMap<'_> {
         for i in 0..self.page_count {
             let addr = self.start + i as u64 * self.page_bytes;
             if let Some(mapping) = self.space.effective_mapping_by_start(addr) {
-                self.space.teardown_effective_mapping_for_drop(mapping);
+                self.space
+                    .teardown_effective_mapping_for_drop_unlocked(mapping);
             }
         }
         if self.page_count != 0 {
@@ -305,38 +305,14 @@ fn page_table_entry_frame(entry: &KernelPageTableEntry) -> Result<X86PhysFrame<S
     entry.frame().map_err(|_| ())
 }
 
-/// Highest virtual address usable for user mappings.
-///
-/// x86_64 keeps the full shared limit (user half of the PML4).
-/// riscv64 Sv39 only has a 39-bit virtual address space: user mappings are
-/// kept in the low canonical half so they never collide with the kernel's
-/// high-half (vmalloc) mappings.
-fn user_space_end() -> u64 {
-    #[cfg(target_arch = "riscv64")]
-    {
-        1u64 << 38
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        crate::memory::userslice::USER_SPACE_END
-    }
-}
-
 impl AddressSpace {
     /// Create the kernel address space by wrapping the current (boot) CR3.
     ///
     /// # Safety
     /// Must be called exactly once, during single-threaded init, after paging is initialized.
     pub unsafe fn new_kernel() -> Self {
-        #[cfg(target_arch = "x86_64")]
-        let cr3_phys = {
-            let (level_4_frame, _flags) = Cr3::read();
-            level_4_frame.start_address()
-        };
-        #[cfg(target_arch = "riscv64")]
-        let cr3_phys = crate::arch::xshim::PhysAddr::new(
-            crate::arch::riscv64::paging::root_physical_address(),
-        );
+        let (level_4_frame, _flags) = Cr3::read();
+        let cr3_phys = level_4_frame.start_address();
         let l4_table_virt = VirtAddr::new(crate::memory::phys_to_virt(cr3_phys.as_u64()));
 
         log::info!(
@@ -348,10 +324,12 @@ impl AddressSpace {
             cr3_phys,
             l4_table_virt,
             is_kernel: true,
+            active_cpu_mask: AtomicU32::new(0),
             regions: SpinLock::new(BTreeMap::new()),
             effective_mappings: SpinLock::new(BTreeMap::new()),
             owner_pid: AtomicU32::new(0),
             silo_memory_account: SpinLock::new(None),
+            locked_mappings: SpinLock::new(BTreeMap::new()),
         }
     }
 
@@ -361,39 +339,7 @@ impl AddressSpace {
     /// from the kernel PML4. This shares the kernel's L3/L2/L1 subtrees so
     /// kernel mapping changes propagate automatically.
     pub fn new_user() -> Result<Self, &'static str> {
-        #[cfg(target_arch = "riscv64")]
-        {
-            // Sv39 per-process root: high-half kernel entries are shared,
-            // low-half kernel entries are deep-copied so user mappings can
-            // never modify the kernel's tables.
-            let new_root = crate::arch::riscv64::paging::alloc_root()
-                .map_err(|_| "Failed to allocate Sv39 root frame")?;
-            if crate::arch::riscv64::paging::clone_kernel_mappings(new_root).is_err() {
-                crate::sync::with_irqs_disabled(|token| {
-                    crate::memory::free_frame(
-                        token,
-                        crate::memory::PhysFrame {
-                            start_address: PhysAddr::new(new_root),
-                        },
-                    );
-                });
-                return Err("Failed to clone kernel mappings into Sv39 root");
-            }
-            let new_l4_virt = VirtAddr::new(crate::memory::phys_to_virt(new_root));
-            log::debug!("User address space created: Sv39 root={:#x}", new_root);
-            return Ok(AddressSpace {
-                cr3_phys: PhysAddr::new(new_root),
-                l4_table_virt: new_l4_virt,
-                is_kernel: false,
-                regions: SpinLock::new(BTreeMap::new()),
-                effective_mappings: SpinLock::new(BTreeMap::new()),
-                owner_pid: AtomicU32::new(0),
-                silo_memory_account: SpinLock::new(None),
-            });
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        {
+        let _lock = user_copy_lock().lock();
         // Allocate a frame for the new PML4 table.
         let new_l4_phys =
             crate::sync::with_irqs_disabled(|token| crate::memory::allocate_frame(token))
@@ -490,12 +436,13 @@ impl AddressSpace {
             cr3_phys: new_l4_phys,
             l4_table_virt: new_l4_virt,
             is_kernel: false,
+            active_cpu_mask: AtomicU32::new(0),
             regions: SpinLock::new(BTreeMap::new()),
             effective_mappings: SpinLock::new(BTreeMap::new()),
             owner_pid: AtomicU32::new(0),
             silo_memory_account: SpinLock::new(None),
+            locked_mappings: SpinLock::new(BTreeMap::new()),
         })
-        }
     }
 
     /// Bind before publication and charge mappings created by the ELF loader/fork.
@@ -548,6 +495,17 @@ impl AddressSpace {
 
     /// Registers an effective mapping in the address space tracking table.
     pub fn register_effective_mapping(
+        &self,
+        mapping: EffectiveMapping,
+    ) -> Result<(), &'static str> {
+        let _lock = user_copy_lock().lock();
+        self.register_effective_mapping_unlocked(mapping)
+    }
+
+    /// Registers an effective mapping without acquiring [`crate::memory::userslice::USER_COPY_LOCK`].
+    ///
+    /// The caller must hold [`crate::memory::userslice::USER_COPY_LOCK`] for the entire call.
+    pub(crate) fn register_effective_mapping_unlocked(
         &self,
         mapping: EffectiveMapping,
     ) -> Result<(), &'static str> {
@@ -614,6 +572,13 @@ impl AddressSpace {
 
     /// Removes an effective mapping from the address space tracking table.
     pub fn unregister_effective_mapping(&self, start: u64) -> Option<EffectiveMapping> {
+        let _lock = user_copy_lock().lock();
+        self.unregister_effective_mapping_unlocked(start)
+    }
+
+    /// Unregister while the caller holds [`crate::memory::userslice::USER_COPY_LOCK`].
+    fn unregister_effective_mapping_unlocked(&self, start: u64) -> Option<EffectiveMapping> {
+        self.release_mapping_lock(start);
         let mapping = self.effective_mappings.lock().remove(&start);
         if let Some(mapping) = mapping {
             if let Some(block) = unregister_mapping_identity(mapping.handle, mapping.cap_id) {
@@ -630,6 +595,18 @@ impl AddressSpace {
 
     /// Updates the hardware flags recorded for an effective mapping.
     pub fn update_effective_mapping_flags(&self, start: u64, flags: PageTableFlags) -> bool {
+        let _lock = user_copy_lock().lock();
+        self.update_effective_mapping_flags_unlocked(start, flags)
+    }
+
+    /// Updates tracking without acquiring [`crate::memory::userslice::USER_COPY_LOCK`].
+    ///
+    /// The caller must hold [`crate::memory::userslice::USER_COPY_LOCK`] for the entire call.
+    pub(crate) fn update_effective_mapping_flags_unlocked(
+        &self,
+        start: u64,
+        flags: PageTableFlags,
+    ) -> bool {
         if let Some(mapping) = self.effective_mappings.lock().get_mut(&start) {
             mapping.flags = flags;
             true
@@ -643,12 +620,115 @@ impl AddressSpace {
         self.effective_mappings.lock().get(&start).copied()
     }
 
+    /// Pins every mapped block intersecting `[start, start + len)`.
+    ///
+    /// Lock granularity is the effective mapping: a 2 MiB mapping is pinned as
+    /// one block even when only part of it is covered. Locks are not inherited
+    /// by `fork` and are released automatically by unmap/teardown.
+    pub fn mlock_range(&self, start: u64, len: u64) -> Result<usize, &'static str> {
+        let end = validate_lock_range(start, len)?;
+
+        let candidates: Vec<(u64, BlockHandle, u64)> = {
+            let mappings = self.effective_mappings.lock();
+            let from = start.saturating_sub(VmaPageSize::Huge.bytes());
+            let mut out = Vec::new();
+            for (&mstart, mapping) in mappings.range(from..end) {
+                let mlen = mapping.page_size.bytes();
+                if mstart.saturating_add(mlen) <= start {
+                    continue;
+                }
+                out.push((mstart, mapping.handle, mlen));
+            }
+            out
+        };
+        if candidates.is_empty() {
+            return Err("mlock: no mapped page in range");
+        }
+
+        let mut inserted: Vec<(u64, BlockHandle)> = Vec::new();
+        let mut failed = false;
+        {
+            let mut locked = self.locked_mappings.lock();
+            for (mstart, handle, mlen) in candidates {
+                if locked.contains_key(&mstart) {
+                    continue;
+                }
+                if ownership_table().pin(handle).is_err() {
+                    failed = true;
+                    break;
+                }
+                locked.insert(mstart, LockedMapping { handle, len: mlen });
+                inserted.push((mstart, handle));
+            }
+            if failed {
+                for (key, _) in &inserted {
+                    locked.remove(key);
+                }
+            }
+        }
+        if failed {
+            for (_, handle) in &inserted {
+                unpin_and_release(*handle);
+            }
+            return Err("mlock: pin failed");
+        }
+        Ok(inserted.len())
+    }
+
+    /// Unpins the mappings fully contained in `[start, start + len)`.
+    ///
+    /// A partially covered mapping stays pinned: the lock unit is the mapping,
+    /// so unlocking is deliberately conservative rather than leaking a pin.
+    pub fn munlock_range(&self, start: u64, len: u64) -> Result<usize, &'static str> {
+        let end = validate_lock_range(start, len)?;
+        let mut removed: Vec<BlockHandle> = Vec::new();
+        {
+            let mut locked = self.locked_mappings.lock();
+            let keys: Vec<u64> = locked
+                .range(start..end)
+                .filter_map(|(&key, mapping)| {
+                    if key.saturating_add(mapping.len) <= end {
+                        Some(key)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for key in keys {
+                if let Some(mapping) = locked.remove(&key) {
+                    removed.push(mapping.handle);
+                }
+            }
+        }
+        for handle in &removed {
+            unpin_and_release(*handle);
+        }
+        Ok(removed.len())
+    }
+
+    /// Bytes currently pinned by `mlock` in this address space.
+    pub fn locked_bytes(&self) -> u64 {
+        self.locked_mappings
+            .lock()
+            .values()
+            .fold(0u64, |sum, mapping| sum.saturating_add(mapping.len))
+    }
+
+    /// Drops the `mlock` pin associated with one effective mapping.
+    fn release_mapping_lock(&self, mapping_start: u64) {
+        let entry = self.locked_mappings.lock().remove(&mapping_start);
+        if let Some(mapping) = entry {
+            unpin_and_release(mapping.handle);
+        }
+    }
+
     /// Unmaps the effective mapping that starts at `start`.
     pub fn unmap_effective_mapping(&self, start: u64) -> Result<(), &'static str> {
+        let _lock = user_copy_lock().lock();
         let mapping = self
             .effective_mapping_by_start(start)
             .ok_or("Mapping not found")?;
-        self.unmap_range(start, mapping.page_size.bytes())
+        self.unmap_range_unlocked(start, mapping.page_size.bytes())
     }
 
     /// Returns the effective mapping covering `addr`, if any.
@@ -704,7 +784,8 @@ impl AddressSpace {
     ///
     /// # Safety
     /// The caller must ensure exclusive access to the page tables (e.g. via
-    /// the scheduler lock or single-threaded context).
+    /// the scheduler lock or single-threaded context). Mutations must also hold
+    /// [`crate::memory::userslice::USER_COPY_LOCK`] for their full duration.
     pub(crate) unsafe fn mapper(&self) -> OffsetPageTable<'_> {
         let phys_offset = VirtAddr::new(crate::memory::hhdm_offset());
         // SAFETY: l4_table_virt is the HHDM-mapped address of our PML4.
@@ -728,33 +809,7 @@ impl AddressSpace {
         vma_type: VmaType,
         page_size: VmaPageSize,
     ) -> Result<(), &'static str> {
-        self.reserve_region_backed(start, page_count, flags, vma_type, page_size, None)
-    }
-
-    /// Reserve a contiguous region of virtual pages backed by an in-memory
-    /// file image. Pages are faulted in on demand, copied from `backing`;
-    /// bytes past EOF stay zero (this is what covers BSS).
-    pub fn reserve_file_region(
-        &self,
-        start: u64,
-        page_count: usize,
-        flags: VmaFlags,
-        vma_type: VmaType,
-        page_size: VmaPageSize,
-        backing: VmaBacking,
-    ) -> Result<(), &'static str> {
-        self.reserve_region_backed(start, page_count, flags, vma_type, page_size, Some(backing))
-    }
-
-    fn reserve_region_backed(
-        &self,
-        start: u64,
-        page_count: usize,
-        flags: VmaFlags,
-        vma_type: VmaType,
-        page_size: VmaPageSize,
-        backing: Option<VmaBacking>,
-    ) -> Result<(), &'static str> {
+        let _lock = user_copy_lock().lock();
         let page_bytes = page_size.bytes();
         if page_count == 0 || start % page_bytes != 0 {
             return Err("Invalid region arguments");
@@ -763,7 +818,8 @@ impl AddressSpace {
             .checked_mul(page_bytes)
             .ok_or("Region length overflow")?;
         let end = start.checked_add(len).ok_or("Region end overflow")?;
-        if end > user_space_end() {
+        const USER_SPACE_END: u64 = crate::memory::userslice::USER_SPACE_END;
+        if end > USER_SPACE_END {
             return Err("Region out of user-space range");
         }
 
@@ -794,8 +850,6 @@ impl AddressSpace {
                 && prev_vma.flags == flags
                 && prev_vma.vma_type == vma_type
                 && prev_vma.page_size == page_size
-                && prev_vma.backing.is_none()
-                && backing.is_none()
             {
                 let new_count = prev_vma
                     .page_count
@@ -807,7 +861,6 @@ impl AddressSpace {
                     flags,
                     vma_type,
                     page_size,
-                    backing: None,
                 };
                 regions.insert(prev_start, updated_vma);
                 merged = true;
@@ -821,7 +874,6 @@ impl AddressSpace {
                 flags,
                 vma_type,
                 page_size,
-                backing,
             };
             regions.insert(start, region);
         }
@@ -842,6 +894,7 @@ impl AddressSpace {
     /// Only call this for non-present faults; existing mappings are accepted
     /// for concurrent demand faults, without changing their permissions.
     pub fn handle_fault(&self, fault_addr: u64) -> Result<(), &'static str> {
+        let _lock = user_copy_lock().lock();
         use crate::x86_crate_shim::structures::paging::mapper::MapToError;
 
         // 1. Find the VMA covering this address
@@ -906,26 +959,6 @@ impl AddressSpace {
         })
         .map_err(|_| "OOM during demand paging")?;
 
-        // File-backed VMA: fill the fresh frame from the retained image.
-        // The frame is zeroed, so a short copy (BSS tail, pages past EOF)
-        // leaves the remainder as zeros.
-        if let Some(backing) = vma.backing.as_ref() {
-            let page_offset = page_addr
-                .checked_sub(vma.start)
-                .ok_or("Demand page below VMA start")?;
-            if let Some(bytes) = backing.bytes_at(page_offset, page_bytes as usize) {
-                // SAFETY: the frame is exclusively owned and HHDM-mapped;
-                // `bytes` is a valid kernel slice.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        bytes.as_ptr(),
-                        crate::memory::phys_to_virt(frame.start_address.as_u64()) as *mut u8,
-                        bytes.len(),
-                    );
-                }
-            }
-        }
-
         let mut page_flags = vma.flags.to_page_flags();
 
         // SAFETY: We own the address space.
@@ -985,7 +1018,7 @@ impl AddressSpace {
         }
 
         if self
-            .register_effective_mapping(EffectiveMapping {
+            .register_effective_mapping_unlocked(EffectiveMapping {
                 start: page_addr,
                 cap_id: allocate_mapping_cap_id(),
                 handle: resolve_handle(frame.start_address),
@@ -1048,6 +1081,7 @@ impl AddressSpace {
         vma_type: VmaType,
         page_size: VmaPageSize,
     ) -> Result<(), &'static str> {
+        let _lock = user_copy_lock().lock();
         let page_bytes = page_size.bytes();
         if page_count == 0 || start % page_bytes != 0 {
             return Err("Invalid region arguments");
@@ -1056,7 +1090,8 @@ impl AddressSpace {
             .checked_mul(page_bytes)
             .ok_or("Region length overflow")?;
         let end = start.checked_add(len).ok_or("Region end overflow")?;
-        if end > user_space_end() {
+        const USER_SPACE_END: u64 = crate::memory::userslice::USER_SPACE_END;
+        if end > USER_SPACE_END {
             return Err("Region out of user-space range");
         }
 
@@ -1176,7 +1211,7 @@ impl AddressSpace {
                                     .map_err(|_| "Rollback: invalid 4K page address")?;
                             if let Ok((_, rb_flush)) = mapper.unmap(rb_page) {
                                 rb_flush.flush();
-                                let _ = self.unregister_effective_mapping(rb_addr);
+                                let _ = self.unregister_effective_mapping_unlocked(rb_addr);
                             }
                         }
                         VmaPageSize::Huge => {
@@ -1186,7 +1221,7 @@ impl AddressSpace {
                                     .map_err(|_| "Rollback: invalid 2M page address")?;
                             if let Ok((_, rb_flush)) = mapper.unmap(rb_page) {
                                 rb_flush.flush();
-                                let _ = self.unregister_effective_mapping(rb_addr);
+                                let _ = self.unregister_effective_mapping_unlocked(rb_addr);
                             }
                         }
                     }
@@ -1201,7 +1236,7 @@ impl AddressSpace {
                 VmaPageSize::Huge => page_flags | PageTableFlags::HUGE_PAGE,
             };
             if self
-                .register_effective_mapping(EffectiveMapping {
+                .register_effective_mapping_unlocked(EffectiveMapping {
                     start: page_addr,
                     cap_id: allocate_mapping_cap_id(),
                     handle: resolve_handle(frame.start_address),
@@ -1241,7 +1276,7 @@ impl AddressSpace {
                                     .map_err(|_| "Rollback: invalid 4K page address")?;
                             if let Ok((_, rb_flush)) = mapper.unmap(rb_page) {
                                 rb_flush.flush();
-                                let _ = self.unregister_effective_mapping(rb_addr);
+                                let _ = self.unregister_effective_mapping_unlocked(rb_addr);
                             }
                         }
                         VmaPageSize::Huge => {
@@ -1251,7 +1286,7 @@ impl AddressSpace {
                                     .map_err(|_| "Rollback: invalid 2M page address")?;
                             if let Ok((_, rb_flush)) = mapper.unmap(rb_page) {
                                 rb_flush.flush();
-                                let _ = self.unregister_effective_mapping(rb_addr);
+                                let _ = self.unregister_effective_mapping_unlocked(rb_addr);
                             }
                         }
                     }
@@ -1271,7 +1306,6 @@ impl AddressSpace {
             flags,
             vma_type,
             page_size,
-            backing: None,
         };
         regions.insert(start, region);
 
@@ -1309,6 +1343,12 @@ impl AddressSpace {
     }
 
     /// Maps shared physical blocks with optional stable mapping identities.
+    ///
+    /// Charges the target address space's silo for the mapping length. Every
+    /// VMA is refunded by `munmap`/teardown, so all production mapping paths
+    /// charge; [`Self::map_shared_handles_with_cap_ids_charged`] and
+    /// [`SiloCharge::AlreadyCharged`] exist only for callers that already
+    /// charged the same length elsewhere.
     pub fn map_shared_handles_with_cap_ids(
         &self,
         start: u64,
@@ -1318,6 +1358,31 @@ impl AddressSpace {
         vma_type: VmaType,
         page_size: VmaPageSize,
     ) -> Result<(), &'static str> {
+        self.map_shared_handles_with_cap_ids_charged(
+            start,
+            handles,
+            mapping_cap_ids,
+            flags,
+            vma_type,
+            page_size,
+            SiloCharge::Charge,
+        )
+    }
+
+    /// [`Self::map_shared_handles_with_cap_ids`] with an explicit charge policy.
+    ///
+
+    pub(crate) fn map_shared_handles_with_cap_ids_charged(
+        &self,
+        start: u64,
+        handles: &[BlockHandle],
+        mapping_cap_ids: Option<&[CapId]>,
+        flags: VmaFlags,
+        vma_type: VmaType,
+        page_size: VmaPageSize,
+        charge_policy: SiloCharge,
+    ) -> Result<(), &'static str> {
+        let _lock = user_copy_lock().lock();
         let page_count = handles.len();
         let page_bytes = page_size.bytes();
         if page_count == 0 || start % page_bytes != 0 {
@@ -1330,7 +1395,8 @@ impl AddressSpace {
             .checked_mul(page_bytes)
             .ok_or("Shared region length overflow")?;
         let end = start.checked_add(len).ok_or("Shared region end overflow")?;
-        if end > user_space_end() {
+        const USER_SPACE_END: u64 = crate::memory::userslice::USER_SPACE_END;
+        if end > USER_SPACE_END {
             return Err("Shared region out of user-space range");
         }
 
@@ -1345,9 +1411,13 @@ impl AddressSpace {
             }
         }
 
-        let charge = self
-            .reserve_silo_memory(len)
-            .map_err(|_| "Silo memory quota exceeded")?;
+        let charge = match charge_policy {
+            SiloCharge::Charge => Some(
+                self.reserve_silo_memory(len)
+                    .map_err(|_| "Silo memory quota exceeded")?,
+            ),
+            SiloCharge::AlreadyCharged => None,
+        };
         let mut page_flags = flags.to_page_flags();
         if page_size == VmaPageSize::Huge {
             page_flags |= PageTableFlags::HUGE_PAGE;
@@ -1396,7 +1466,7 @@ impl AddressSpace {
                             {
                                 if let Ok((_, rb_flush)) = mapper.unmap(rb_page) {
                                     rb_flush.flush();
-                                    let _ = self.unregister_effective_mapping(rb_addr);
+                                    let _ = self.unregister_effective_mapping_unlocked(rb_addr);
                                 }
                             }
                         }
@@ -1406,7 +1476,7 @@ impl AddressSpace {
                             {
                                 if let Ok((_, rb_flush)) = mapper.unmap(rb_page) {
                                     rb_flush.flush();
-                                    let _ = self.unregister_effective_mapping(rb_addr);
+                                    let _ = self.unregister_effective_mapping_unlocked(rb_addr);
                                 }
                             }
                         }
@@ -1416,7 +1486,7 @@ impl AddressSpace {
             }
 
             if self
-                .register_effective_mapping(EffectiveMapping {
+                .register_effective_mapping_unlocked(EffectiveMapping {
                     start: page_addr,
                     cap_id: mapping_cap_ids
                         .and_then(|cap_ids| cap_ids.get(index).copied())
@@ -1456,7 +1526,7 @@ impl AddressSpace {
                             {
                                 if let Ok((_, rb_flush)) = mapper.unmap(rb_page) {
                                     rb_flush.flush();
-                                    let _ = self.unregister_effective_mapping(rb_addr);
+                                    let _ = self.unregister_effective_mapping_unlocked(rb_addr);
                                 }
                             }
                         }
@@ -1466,7 +1536,7 @@ impl AddressSpace {
                             {
                                 if let Ok((_, rb_flush)) = mapper.unmap(rb_page) {
                                     rb_flush.flush();
-                                    let _ = self.unregister_effective_mapping(rb_addr);
+                                    let _ = self.unregister_effective_mapping_unlocked(rb_addr);
                                 }
                             }
                         }
@@ -1485,10 +1555,11 @@ impl AddressSpace {
                 flags,
                 vma_type,
                 page_size,
-                backing: None,
             },
         );
-        charge.commit();
+        if let Some(charge) = charge {
+            charge.commit();
+        }
         Ok(())
     }
 
@@ -1523,6 +1594,7 @@ impl AddressSpace {
         page_count: usize,
         page_size: VmaPageSize,
     ) -> Result<(), &'static str> {
+        let _lock = user_copy_lock().lock();
         let page_bytes = page_size.bytes();
         // SAFETY: We have logical ownership of this address space.
         let mut mapper = unsafe { self.mapper() };
@@ -1552,7 +1624,7 @@ impl AddressSpace {
             };
 
             // COW-aware refcount decrement: free only when last mapping disappears.
-            let _ = self.unregister_effective_mapping(page_addr);
+            let _ = self.unregister_effective_mapping_unlocked(page_addr);
         }
 
         // Remove from VMA tracking.
@@ -1605,7 +1677,7 @@ impl AddressSpace {
         }
         let page_bytes = page_size.bytes();
         let length = (n_pages as u64).checked_mul(page_bytes)?;
-        let upper_limit: u64 = user_space_end();
+        let upper_limit: u64 = crate::memory::userslice::USER_SPACE_END;
 
         // Round hint up to a page boundary
         let mut candidate = (hint.saturating_add(page_bytes - 1)) & !(page_bytes - 1);
@@ -1656,18 +1728,6 @@ impl AddressSpace {
         regions.get(&start).cloned()
     }
 
-    /// Return the tracked VMA containing `addr`, if any.
-    pub fn vma_containing(&self, addr: u64) -> Option<VirtualMemoryRegion> {
-        let regions = self.regions.lock();
-        let (&start, vma) = regions.range(..=addr).next_back()?;
-        let end = start + (vma.page_count as u64) * vma.page_size.bytes();
-        if addr < end {
-            Some(vma.clone())
-        } else {
-            None
-        }
-    }
-
     /// Returns true if any page in `[addr, addr + len)` is currently mapped.
     pub fn any_mapped_in_range(
         &self,
@@ -1699,6 +1759,7 @@ impl AddressSpace {
         if len == 0 {
             return Ok(());
         }
+        let _lock = user_copy_lock().lock();
         let end = addr
             .checked_add(len)
             .ok_or("protect_range: address overflow")?;
@@ -1766,7 +1827,8 @@ impl AddressSpace {
                                 .update_flags(page, new_pt_flags)
                                 .map(|f| f.ignore())
                                 .map_err(|_| "protect_range: update 4K flags failed")?;
-                            let _ = self.update_effective_mapping_flags(page_addr, new_pt_flags);
+                            let _ = self
+                                .update_effective_mapping_flags_unlocked(page_addr, new_pt_flags);
                         }
                         VmaPageSize::Huge => {
                             let mut huge_flags = new_pt_flags;
@@ -1778,7 +1840,8 @@ impl AddressSpace {
                                 .update_flags(page, huge_flags)
                                 .map(|f| f.ignore())
                                 .map_err(|_| "protect_range: update 2M flags failed")?;
-                            let _ = self.update_effective_mapping_flags(page_addr, huge_flags);
+                            let _ =
+                                self.update_effective_mapping_flags_unlocked(page_addr, huge_flags);
                         }
                     }
                 }
@@ -1799,7 +1862,6 @@ impl AddressSpace {
                             flags: vma.flags,
                             vma_type: vma.vma_type,
                             page_size: vma.page_size,
-                            backing: vma.backing.clone(),
                         },
                     );
                 }
@@ -1814,10 +1876,6 @@ impl AddressSpace {
                             flags,
                             vma_type: vma.vma_type,
                             page_size: vma.page_size,
-                            backing: vma
-                                .backing
-                                .as_ref()
-                                .and_then(|b| b.offset_by(range_start - vma_start)),
                         },
                     );
                 }
@@ -1832,10 +1890,6 @@ impl AddressSpace {
                             flags: vma.flags,
                             vma_type: vma.vma_type,
                             page_size: vma.page_size,
-                            backing: vma
-                                .backing
-                                .as_ref()
-                                .and_then(|b| b.offset_by(range_end - vma_start)),
                         },
                     );
                 }
@@ -1856,103 +1910,14 @@ impl AddressSpace {
         Ok(())
     }
 
-    /// Update the tracked VMA permissions for `[addr, addr + len)` without
-    /// touching the page tables or issuing a TLB shootdown.
-    ///
-    /// Used by the ELF loader, which owns a not-yet-running address space and
-    /// has already updated the PTEs itself (see `apply_segment_permissions`).
-    /// Splits VMAs exactly like [`protect_range`], but performs no hardware
-    /// work: the caller remains responsible for the PTEs and their TLB flush.
-    pub fn set_vma_flags(&self, addr: u64, len: u64, flags: VmaFlags) -> Result<(), &'static str> {
-        if len == 0 {
-            return Ok(());
-        }
-        let end = addr
-            .checked_add(len)
-            .ok_or("set_vma_flags: address overflow")?;
-        let mut touched = false;
-        let mut cursor = addr;
-        while cursor < end {
-            let region_info = {
-                let regions = self.regions.lock();
-                regions
-                    .iter()
-                    .find(|(&vma_start, vma)| {
-                        let vma_end = vma_start + vma.page_count as u64 * vma.page_size.bytes();
-                        vma_start < end && vma_end > cursor
-                    })
-                    .map(|(&k, v)| (k, v.clone()))
-            };
-            let Some((vma_start, vma)) = region_info else {
-                break;
-            };
-            touched = true;
-            let vma_end = vma_start + vma.page_count as u64 * vma.page_size.bytes();
-            let range_start = core::cmp::max(vma_start, cursor);
-            let range_end = core::cmp::min(vma_end, end);
-            let page_bytes = vma.page_size.bytes();
-            {
-                let mut regions = self.regions.lock();
-                regions.remove(&vma_start);
-                if range_start > vma_start {
-                    let leading_pages = ((range_start - vma_start) / page_bytes) as usize;
-                    regions.insert(
-                        vma_start,
-                        VirtualMemoryRegion {
-                            start: vma_start,
-                            page_count: leading_pages,
-                            flags: vma.flags,
-                            vma_type: vma.vma_type,
-                            page_size: vma.page_size,
-                            backing: vma.backing.clone(),
-                        },
-                    );
-                }
-                let middle_pages = ((range_end - range_start) / page_bytes) as usize;
-                if middle_pages > 0 {
-                    regions.insert(
-                        range_start,
-                        VirtualMemoryRegion {
-                            start: range_start,
-                            page_count: middle_pages,
-                            flags,
-                            vma_type: vma.vma_type,
-                            page_size: vma.page_size,
-                            backing: vma
-                                .backing
-                                .as_ref()
-                                .and_then(|b| b.offset_by(range_start - vma_start)),
-                        },
-                    );
-                }
-                if range_end < vma_end {
-                    let trailing_pages = ((vma_end - range_end) / page_bytes) as usize;
-                    regions.insert(
-                        range_end,
-                        VirtualMemoryRegion {
-                            start: range_end,
-                            page_count: trailing_pages,
-                            flags: vma.flags,
-                            vma_type: vma.vma_type,
-                            page_size: vma.page_size,
-                            backing: vma
-                                .backing
-                                .as_ref()
-                                .and_then(|b| b.offset_by(range_end - vma_start)),
-                        },
-                    );
-                }
-            }
-            cursor = range_end;
-        }
-        if !touched {
-            return Err("set_vma_flags: no mapped region in range");
-        }
-        Ok(())
-    }
-
     /// Unmaps range.
     pub fn unmap_range(&self, addr: u64, len: u64) -> Result<(), &'static str> {
+        let _lock = user_copy_lock().lock();
+        self.unmap_range_unlocked(addr, len)
+    }
+
+    /// Unmap while the caller holds [`crate::memory::userslice::USER_COPY_LOCK`].
+    fn unmap_range_unlocked(&self, addr: u64, len: u64) -> Result<(), &'static str> {
         if len == 0 {
             return Ok(());
         }
@@ -2041,7 +2006,7 @@ impl AddressSpace {
                     }
                 };
 
-                let _ = self.unregister_effective_mapping(page_addr);
+                let _ = self.unregister_effective_mapping_unlocked(page_addr);
                 page_addr += page_bytes;
             }
 
@@ -2061,7 +2026,6 @@ impl AddressSpace {
                             flags: vma.flags,
                             vma_type: vma.vma_type,
                             page_size: vma.page_size,
-                            backing: vma.backing.clone(),
                         },
                     );
                 }
@@ -2076,10 +2040,6 @@ impl AddressSpace {
                             flags: vma.flags,
                             vma_type: vma.vma_type,
                             page_size: vma.page_size,
-                            backing: vma
-                                .backing
-                                .as_ref()
-                                .and_then(|b| b.offset_by(range_end - vma_start)),
                         },
                     );
                 }
@@ -2094,8 +2054,35 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// Debug guard: a user-space walk must use the page tables currently
+    /// installed on this CPU.
+    ///
+    #[inline]
+    fn debug_assert_user_walk_uses_active_cr3(&self, vaddr: VirtAddr) {
+        #[cfg(all(feature = "mmu_aspace_guard", target_arch = "x86_64"))]
+        {
+            const USER_SPACE_END: u64 = crate::memory::userslice::USER_SPACE_END;
+            if vaddr.as_u64() < USER_SPACE_END {
+                let (active, _) = Cr3::read();
+                debug_assert_eq!(
+                    active.start_address(),
+                    self.cr3_phys,
+                    "user-space translation through a stale AddressSpace: \
+                     CR3 is {:#x}, this space expects {:#x}",
+                    active.start_address().as_u64(),
+                    self.cr3_phys.as_u64(),
+                );
+            }
+        }
+        #[cfg(not(all(feature = "mmu_aspace_guard", target_arch = "x86_64")))]
+        {
+            let _ = vaddr;
+        }
+    }
+
     /// Translate a virtual address to its mapped physical address.
     pub fn translate(&self, vaddr: VirtAddr) -> Option<PhysAddr> {
+        self.debug_assert_user_walk_uses_active_cr3(vaddr);
         // SAFETY: Read-only access to the page tables.
         let mapper = unsafe { self.mapper() };
         mapper.translate_addr(vaddr)
@@ -2103,6 +2090,7 @@ impl AddressSpace {
 
     /// Translate a virtual address to the current block handle and page-table flags.
     pub fn translate_to_handle(&self, vaddr: VirtAddr) -> Option<(BlockHandle, PageTableFlags)> {
+        self.debug_assert_user_walk_uses_active_cr3(vaddr);
         // SAFETY: Read-only access to the page tables.
         let mapper = unsafe { self.mapper() };
         let translated = translate_result(&mapper, vaddr);
@@ -2114,9 +2102,40 @@ impl AddressSpace {
         }
     }
 
+    /// Return the tracked VMA containing `addr`, if any.
+    ///
+    /// Range arithmetic is checked so malformed or overflowing VMA metadata
+    /// cannot make an address appear contained.
+    pub fn vma_containing(&self, addr: u64) -> Option<VirtualMemoryRegion> {
+        let regions = self.regions.lock();
+        regions.range(..=addr).next_back().and_then(|(_, vma)| {
+            let len = (vma.page_count as u64).checked_mul(vma.page_size.bytes())?;
+            let end = vma.start.checked_add(len)?;
+            (addr >= vma.start && addr < end).then(|| vma.clone())
+        })
+    }
+
     /// Get the physical address of this address space's PML4 table.
     pub fn cr3(&self) -> PhysAddr {
         self.cr3_phys
+    }
+
+    fn current_cpu_bit() -> Option<u32> {
+        let cpu = crate::arch::percpu::current_cpu_index();
+        (cpu < crate::arch::percpu::MAX_CPUS && cpu < u32::BITS as usize).then(|| 1u32 << cpu)
+    }
+
+    /// Diagnostic guard for loader-time permission changes.
+    ///
+    /// The mask is sticky: once this address space has run on a CPU, that bit
+    /// is never cleared. Returns true when any CPU other than the current one
+    /// has run it. An invalid current CPU index is treated conservatively.
+    pub fn is_active_on_remote_cpu(&self) -> bool {
+        let active = self.active_cpu_mask.load(Ordering::Acquire);
+        match Self::current_cpu_bit() {
+            Some(current) => active & !current != 0,
+            None => active != 0,
+        }
     }
 
     /// Switch the CPU to this address space by writing CR3.
@@ -2128,29 +2147,12 @@ impl AddressSpace {
     /// The caller must ensure this address space's page tables are valid and
     /// that the kernel half is correctly mapped.
     pub unsafe fn switch_to(&self) {
-        #[cfg(target_arch = "riscv64")]
-        {
-            // Sv39: satp = mode(8) << 60 | root PPN. Skip if already active.
-            let mut satp: u64;
-            core::arch::asm!("csrr {0}, satp", out(reg) satp, options(nostack));
-            let current_root = (satp & ((1u64 << 44) - 1)) << 12;
-            if current_root == self.cr3_phys.as_u64() {
-                return;
-            }
-            let new_satp = (8u64 << 60) | (self.cr3_phys.as_u64() >> 12);
-            core::arch::asm!(
-                "csrw satp, {0}",
-                "sfence.vma",
-                in(reg) new_satp,
-                options(nostack)
-            );
-            return;
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        {
+        let cpu_bit = Self::current_cpu_bit();
         let (current_frame, _) = Cr3::read();
         if current_frame.start_address() == self.cr3_phys {
+            if let Some(bit) = cpu_bit {
+                self.active_cpu_mask.fetch_or(bit, Ordering::AcqRel);
+            }
             return; // Already active : skip to avoid TLB flush.
         }
 
@@ -2163,6 +2165,8 @@ impl AddressSpace {
             Cr3::write(frame, Cr3Flags::empty());
             crate::e9_println!("c");
         }
+        if let Some(bit) = cpu_bit {
+            self.active_cpu_mask.fetch_or(bit, Ordering::AcqRel);
         }
     }
 
@@ -2181,7 +2185,8 @@ impl AddressSpace {
         regions.values().any(|vma| vma.vma_type != VmaType::Kernel)
     }
 
-    fn teardown_effective_mapping_for_drop(&self, mapping: EffectiveMapping) {
+    fn teardown_effective_mapping_for_drop_unlocked(&self, mapping: EffectiveMapping) {
+        self.release_mapping_lock(mapping.start);
         // SAFETY: the address space is being torn down; any remaining user mapping
         // must be detached from ownership tracking before page-table reclamation.
         unsafe {
@@ -2219,17 +2224,17 @@ impl AddressSpace {
             }
         }
 
-        let _ = self.unregister_effective_mapping(mapping.start);
+        let _ = self.unregister_effective_mapping_unlocked(mapping.start);
     }
 
-    fn teardown_region_for_drop(&self, start: u64, region: &VirtualMemoryRegion) {
+    fn teardown_region_for_drop_unlocked(&self, start: u64, region: &VirtualMemoryRegion) {
         let len = (region.page_count as u64).saturating_mul(region.page_size.bytes());
         let mut page_addr = start;
         let page_bytes = region.page_size.bytes();
 
         while page_addr < start.saturating_add(len) {
             if let Some(mapping) = self.effective_mapping_by_start(page_addr) {
-                self.teardown_effective_mapping_for_drop(mapping);
+                self.teardown_effective_mapping_for_drop_unlocked(mapping);
             }
             page_addr += page_bytes;
         }
@@ -2246,7 +2251,12 @@ impl AddressSpace {
         if self.is_kernel {
             return;
         }
+        let _lock = user_copy_lock().lock();
+        self.unmap_all_user_regions_unlocked();
+    }
 
+    /// Unmap all while the caller holds [`crate::memory::userslice::USER_COPY_LOCK`].
+    fn unmap_all_user_regions_unlocked(&self) {
         loop {
             let first = {
                 let guard = self.regions.lock();
@@ -2261,13 +2271,13 @@ impl AddressSpace {
             };
 
             let len = (region.page_count as u64).saturating_mul(region.page_size.bytes());
-            if self.unmap_range(region.start, len).is_err() {
+            if self.unmap_range_unlocked(region.start, len).is_err() {
                 log::warn!(
                     "memory: unmap_all_user_regions fallback cleanup for {:#x}..{:#x}",
                     start,
                     start.saturating_add(len)
                 );
-                self.teardown_region_for_drop(start, &region);
+                self.teardown_region_for_drop_unlocked(start, &region);
             }
         }
 
@@ -2281,7 +2291,7 @@ impl AddressSpace {
                 mapping.start,
                 mapping.cap_id.as_u64()
             );
-            self.teardown_effective_mapping_for_drop(mapping);
+            self.teardown_effective_mapping_for_drop_unlocked(mapping);
         }
     }
 
@@ -2292,6 +2302,7 @@ impl AddressSpace {
         }
 
         let child = Arc::new(AddressSpace::new_user()?);
+        let _lock = user_copy_lock().lock();
 
         let regions: Vec<VirtualMemoryRegion> = {
             let guard = self.regions.lock();
@@ -2324,8 +2335,11 @@ impl AddressSpace {
                 let mut new_flags = mapping.flags;
                 let is_writable = mapping.flags.contains(PageTableFlags::WRITABLE);
                 const COW_BIT: PageTableFlags = PageTableFlags::BIT_9;
+                let shared = crate::memory::ownership_table().is_shared(mapping.handle);
 
-                if is_writable {
+                // Exported/shared blocks stay writable and shared across fork: neither
+                // the parent nor the child gets write-protected or COW-marked.
+                if is_writable && !shared {
                     new_flags.remove(PageTableFlags::WRITABLE);
                     new_flags.insert(COW_BIT);
 
@@ -2350,7 +2364,7 @@ impl AddressSpace {
                             return Err(e);
                         }
                     }
-                    let _ = self.update_effective_mapping_flags(vaddr.as_u64(), new_flags);
+                    let _ = self.update_effective_mapping_flags_unlocked(vaddr.as_u64(), new_flags);
                     tlb_flush_needed = true;
                     processed_pages.push((vaddr.as_u64(), mapping.flags, mapping.page_size));
                 }
@@ -2442,7 +2456,7 @@ impl AddressSpace {
                 }
 
                 if child
-                    .register_effective_mapping(EffectiveMapping {
+                    .register_effective_mapping_unlocked(EffectiveMapping {
                         start: vaddr.as_u64(),
                         cap_id: allocate_mapping_cap_id(),
                         handle,
@@ -2513,7 +2527,7 @@ impl AddressSpace {
                             }
                         };
                     }
-                    let _ = self.update_effective_mapping_flags(vaddr, original_flags);
+                    let _ = self.update_effective_mapping_flags_unlocked(vaddr, original_flags);
                 }
             }
             if let Some((range_start, range_end)) = tlb_flush_range {
@@ -2528,8 +2542,8 @@ impl AddressSpace {
         Ok(child)
     }
 
-    /// Releases user page tables.
-    fn free_user_page_tables(&self) {
+    /// Releases user page tables while [`crate::memory::userslice::USER_COPY_LOCK`] is held.
+    fn free_user_page_tables_unlocked(&self) {
         if self.is_kernel {
             return;
         }
@@ -2539,12 +2553,6 @@ impl AddressSpace {
 
         for i in 0..256 {
             if !l4[i].flags().contains(PageTableFlags::PRESENT) {
-                continue;
-            }
-            // Sv39 allows a 1 GiB superpage at the root. Those are shared
-            // kernel leaves (never tables): nothing to free or recurse into.
-            #[cfg(target_arch = "riscv64")]
-            if l4[i].flags().contains(PageTableFlags::HUGE_PAGE) {
                 continue;
             }
             let l3_frame = match page_table_entry_frame(&l4[i]) {
@@ -2561,6 +2569,30 @@ impl AddressSpace {
     }
 }
 
+/// Validates an `mlock`/`munlock` range and returns its page-aligned end.
+fn validate_lock_range(start: u64, len: u64) -> Result<u64, &'static str> {
+    if len == 0 {
+        return Err("mlock: zero length");
+    }
+    if start % 4096 != 0 {
+        return Err("mlock: unaligned address");
+    }
+    let len = len.checked_add(4095).ok_or("mlock: length overflow")? & !4095u64;
+    let end = start.checked_add(len).ok_or("mlock: address overflow")?;
+    const USER_SPACE_END: u64 = crate::memory::userslice::USER_SPACE_END;
+    if end > USER_SPACE_END {
+        return Err("mlock: range outside user space");
+    }
+    Ok(end)
+}
+
+/// Releases one `mlock` pin, freeing the block when it was the last reference.
+fn unpin_and_release(handle: BlockHandle) {
+    if let Ok(RemoveRefResult::Freed(block)) = ownership_table().unpin(handle) {
+        release_owned_block(block);
+    }
+}
+
 impl Drop for AddressSpace {
     /// Performs the drop operation.
     fn drop(&mut self) {
@@ -2569,11 +2601,12 @@ impl Drop for AddressSpace {
         }
 
         log::trace!("AddressSpace::drop begin CR3={:#x}", self.cr3_phys.as_u64());
+        let _lock = user_copy_lock().lock();
 
         // Best-effort cleanup of user mappings.
-        self.unmap_all_user_regions();
+        self.unmap_all_user_regions_unlocked();
         #[cfg(not(feature = "selftest"))]
-        self.free_user_page_tables();
+        self.free_user_page_tables_unlocked();
         #[cfg(feature = "selftest")]
         {
             // Runtime selftests create/destroy many temporary address spaces and
@@ -2695,8 +2728,14 @@ pub unsafe fn init_kernel_address_space() {
 
 /// Get a reference to the kernel address space.
 ///
-/// Panics if called before `init_kernel_address_space()`.
+/// Initializes it lazily if the early singleton was lost across the kernel
+/// address-space switch (observed on the X13: the `Once` state lives in a
+/// `.bss` page that is not the one mapped after the switch).
 pub fn kernel_address_space() -> &'static Arc<AddressSpace> {
+    KERNEL_ADDRESS_SPACE.call_once(|| {
+        // SAFETY: paging is initialized; this runs before tasks are scheduled.
+        Arc::new(unsafe { AddressSpace::new_kernel() })
+    });
     KERNEL_ADDRESS_SPACE
         .get()
         .expect("Kernel address space not initialized")

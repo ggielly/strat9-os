@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 // NVMe block device driver
 // Reference: NVM Express Base Specification 2.0
 //
@@ -11,21 +33,23 @@
 #![allow(dead_code)]
 
 use crate::{
-    arch::boot_timestamp as boot_timestamp,
+    arch::boot_timestamp,
     hardware::pci_client::{self as pci, Bar, ProbeCriteria},
-    memory::{allocate_zeroed_frame, paging, phys_to_virt, PhysFrame},
-    sync::waitqueue::WaitQueue,
+    memory::{allocate_zeroed_frame, paging, phys_to_virt},
+    sync::{waitqueue::WaitQueue, SpinLock},
 };
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec::Vec};
 use core::{
     ptr,
-    sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, Ordering},
 };
-use spin::Mutex;
 
 const NVME_PAGE_SIZE: usize = 4096;
 const IO_QUEUE_SIZE: usize = 64;
 const MAX_IO_COMMANDS: usize = IO_QUEUE_SIZE;
+/// Upper bound on blocks per I/O command, bounding the contiguous DMA
+/// allocation (128 blocks = 64 KiB at 512 B, 512 KiB at 4 KiB).
+const MAX_TRANSFER_BLOCKS: usize = 128;
 const MAX_PRP_ENTRIES: usize = NVME_PAGE_SIZE / 8; // 512 entries per PRP list page
 
 const ADMIN_CQE_ERROR: u16 = (0x1 << 14) | (0x1 << 10);
@@ -37,7 +61,7 @@ const ADMIN_CQE_ERROR: u16 = (0x1 << 14) | (0x1 << 10);
 /// Read the TSC (Time Stamp Counter).
 #[inline]
 fn rdtsc() -> u64 {
-    unsafe { crate::arch::rdtsc() }
+    crate::arch::rdtsc()
 }
 
 /// Return the calibrated TSC frequency in KHz, or a fallback (3 GHz).
@@ -74,27 +98,38 @@ unsafe fn regs_read64(base: usize, offset: u64) -> u64 {
 
 /// Build PRP (Physical Region Page) list for a physically contiguous buffer.
 ///
-/// Returns (prp1, prp2):
-/// - If the buffer fits in a single page: prp1 = buf_phys, prp2 = 0
-/// - If the buffer spans multiple pages: prp1 = buf_phys, prp2 = PRP list phys addr
+/// Returns `(prp1, prp2, owned)`:
+/// - If the buffer fits in a single page: `prp1 = buf_phys, prp2 = 0`, `owned = None`
+/// - If the buffer spans multiple pages: `prp2 = PRP list phys`, and `owned`
+///   carries the PRP list frame + its device address so the caller can free
+///   and unmap it once the command has completed.
 ///
 /// The caller must ensure `buf_phys` is page-aligned and the buffer is physically
 /// contiguous for multi-page transfers.
-unsafe fn build_prp_list(buf_phys: u64, byte_count: usize) -> (u64, u64, Option<PhysFrame>) {
-    let first_page_remaining = NVME_PAGE_SIZE - (buf_phys as usize % NVME_PAGE_SIZE);
+unsafe fn build_prp_list(
+    dma: &crate::dma::DmaMapper,
+    buf_device: u64,
+    byte_count: usize,
+) -> (u64, u64, Option<(crate::memory::PhysFrame, u64)>) {
+    let first_page_remaining = NVME_PAGE_SIZE - (buf_device as usize % NVME_PAGE_SIZE);
     if byte_count <= first_page_remaining {
-        return (buf_phys, 0, None);
+        return (buf_device, 0, None);
     }
 
     // Allocate a PRP list page
     let prp_frame = allocate_zeroed_frame().expect("NVMe: failed to allocate PRP list");
     let prp_phys = prp_frame.start_address.as_u64();
+    let prp_device = dma.translate(
+        prp_phys,
+        NVME_PAGE_SIZE,
+        crate::hardware::iommu::DmaProt::READ_WRITE,
+    );
     paging::ensure_identity_map_range(prp_phys, NVME_PAGE_SIZE as u64);
     let prp_virt = phys_to_virt(prp_phys) as *mut u64;
 
-    // First page covers buf_phys..end_of_first_page
+    // First page covers buf_device..end_of_first_page
     let mut remaining = byte_count - first_page_remaining;
-    let mut next_phys = (buf_phys & !0xFFF) + NVME_PAGE_SIZE as u64;
+    let mut next_phys = (buf_device & !0xFFF) + NVME_PAGE_SIZE as u64;
     let mut idx = 0;
 
     while remaining > 0 && idx < MAX_PRP_ENTRIES {
@@ -103,13 +138,8 @@ unsafe fn build_prp_list(buf_phys: u64, byte_count: usize) -> (u64, u64, Option<
         next_phys += NVME_PAGE_SIZE as u64;
         remaining = remaining.saturating_sub(NVME_PAGE_SIZE);
     }
-    if remaining > 0 {
-        // The transfer is larger than a single PRP list can describe: fail
-        // instead of silently truncating (which would corrupt data).
-        log::error!("NVMe: transfer too large for one PRP list");
-    }
 
-    (buf_phys, prp_phys, Some(prp_frame))
+    (buf_device, prp_device, Some((prp_frame, prp_device)))
 }
 
 #[repr(transparent)]
@@ -222,11 +252,14 @@ struct Registers {
     acq_high: VolatileCell<u32>,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum NvmeError {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NvmeError {
     ControllerFatal,
     Timeout,
     InvalidNamespace,
+    /// Offset/length does not describe a whole number of namespace blocks.
+    InvalidParameter,
+    OutOfMemory,
     IoError,
 }
 
@@ -356,7 +389,13 @@ unsafe impl<T: QueueType> Send for IoQueue<T> {}
 unsafe impl<T: QueueType> Sync for IoQueue<T> {}
 
 impl<T: QueueType> IoQueue<T> {
-    fn new(registers_base: usize, size: usize, queue_id: u16, dstrd: usize) -> Self {
+    fn new(
+        registers_base: usize,
+        size: usize,
+        queue_id: u16,
+        dstrd: usize,
+        dma: &crate::dma::DmaMapper,
+    ) -> Self {
         let doorbell_offset =
             0x1000 + ((((queue_id as usize) * 2) + T::DOORBELL_OFFSET) * (4 << dstrd));
         let doorbell =
@@ -374,6 +413,12 @@ impl<T: QueueType> IoQueue<T> {
                 size * core::mem::size_of::<T::EntryType>(),
             );
         }
+
+        let phys_addr = dma.translate(
+            phys_addr,
+            NVME_PAGE_SIZE,
+            crate::hardware::iommu::DmaProt::READ_WRITE,
+        );
 
         Self {
             doorbell,
@@ -394,33 +439,36 @@ pub struct NvmeCompletionResult {
 
 pub struct NvmeController {
     registers: usize,
-    admin_queue: Mutex<QueuePair>,
-    io_queue: Mutex<IoQueuePair>,
+    admin_queue: SpinLock<QueuePair>,
+    io_queue: SpinLock<IoQueuePair>,
     namespaces: Vec<NvmeNamespace>,
     pub name: String,
     irq_line: u8,
     io_done: Box<[AtomicBool]>,
-    /// Raw completion status per command id (bit 0 = phase, bits 1..8 = SC,
-    /// bit 14 = DNR).  Stored by the IRQ handler so the waiter can tell a
-    /// successful completion from a failed one.
-    io_status: Box<[AtomicU16]>,
+    io_error: Box<[AtomicBool]>,
     io_wq: WaitQueue,
+    dma: crate::dma::DmaMapper,
 }
 
 unsafe impl Send for NvmeController {}
 unsafe impl Sync for NvmeController {}
 
 impl NvmeController {
-    unsafe fn new(registers: usize, name: String) -> Result<Self, NvmeError> {
+    unsafe fn new(
+        registers: usize,
+        name: String,
+        sbdf: crate::hardware::iommu::Sbdf,
+    ) -> Result<Self, NvmeError> {
         let regs = &*(registers as *const Registers);
         let dstrd = regs.capability.doorbell_stride() as usize;
         let max_entries = regs.capability.max_queue_entries();
         let queue_size = core::cmp::min(max_entries as usize, 1024);
 
-        let admin_queue = QueuePair::new(registers, queue_size, dstrd);
+        let dma = crate::dma::DmaMapper::for_sbdf(sbdf);
+        let admin_queue = QueuePair::new(registers, queue_size, dstrd, &dma);
 
-        let io_sub = IoQueue::new(registers, IO_QUEUE_SIZE, 1, dstrd);
-        let io_comp = IoQueue::new(registers, IO_QUEUE_SIZE, 1, dstrd);
+        let io_sub = IoQueue::new(registers, IO_QUEUE_SIZE, 1, dstrd, &dma);
+        let io_comp = IoQueue::new(registers, IO_QUEUE_SIZE, 1, dstrd, &dma);
         let io_queue = IoQueuePair {
             submission: io_sub,
             completion: io_comp,
@@ -431,20 +479,21 @@ impl NvmeController {
         let io_done: Box<[AtomicBool]> = (0..MAX_IO_COMMANDS)
             .map(|_| AtomicBool::new(false))
             .collect();
-        let io_status: Box<[AtomicU16]> = (0..MAX_IO_COMMANDS)
-            .map(|_| AtomicU16::new(0))
+        let io_error: Box<[AtomicBool]> = (0..MAX_IO_COMMANDS)
+            .map(|_| AtomicBool::new(false))
             .collect();
 
         let mut controller = Self {
             registers,
-            admin_queue: Mutex::new(admin_queue),
-            io_queue: Mutex::new(io_queue),
+            admin_queue: SpinLock::new(admin_queue),
+            io_queue: SpinLock::new(io_queue),
             namespaces: Vec::new(),
             name,
             irq_line: 0,
             io_done,
-            io_status,
+            io_error,
             io_wq: WaitQueue::new(),
+            dma,
         };
 
         controller.init_admin_queue()?;
@@ -637,8 +686,8 @@ impl NvmeController {
         // NVMe spec CDW11: bit 0=PCIE, bit 1=IEN, bits 31:16=IV
         let cq_cmd = Command {
             opcode: 0x05,
-            cdw10: (qsz << 16) | 1, // QID=1 in bits 15:0, QSIZE in bits 31:16
-            cdw11: 0x0000_0003,     // PCIE=1, IEN=1
+            cdw10: qsz << 16,   // QID=0 in bits 15:0, QSIZE in bits 31:16
+            cdw11: 0x0000_0003, // PCIE=1, IEN=1
             prp1: io_cq_phys,
             ..Default::default()
         };
@@ -692,11 +741,16 @@ impl NvmeController {
         unsafe {
             ptr::write_bytes(virt, 0, NVME_PAGE_SIZE);
         }
+        let device = self.dma.translate(
+            phys,
+            NVME_PAGE_SIZE,
+            crate::hardware::iommu::DmaProt::READ_WRITE,
+        );
 
         let cmd = Command {
             opcode: 0x06,
             nsid,
-            prp1: phys,
+            prp1: device,
             cdw10: cns as u32,
             ..Default::default()
         };
@@ -713,16 +767,14 @@ impl NvmeController {
                 data.push(ptr::read_volatile(virt.add(i)));
             }
         }
-        crate::sync::with_irqs_disabled(|token| crate::memory::free_frame(token, frame));
+        // frame dropped here => physical memory freed
         Ok(data)
     }
 
     fn identify_namespaces(&mut self) -> Result<(), NvmeError> {
         // Step 1: Identify Controller : get NN, MDTS, SQES, CQES, and info
         let ctrl_data = self.identify(0x01, 0)?;
-        let ctrl = unsafe {
-            core::ptr::read_unaligned(ctrl_data.as_ptr() as *const IdentifyControllerData)
-        };
+        let ctrl = unsafe { core::ptr::read(ctrl_data.as_ptr() as *const IdentifyControllerData) };
         let nn = ctrl.nn;
         let mdts = ctrl.mdts;
 
@@ -796,9 +848,8 @@ impl NvmeController {
         // Step 3: Identify each active namespace
         for nsid in &active_nsids {
             if let Ok(ns_data) = self.identify(0x00, *nsid) {
-                let ns = unsafe {
-                    core::ptr::read_unaligned(ns_data.as_ptr() as *const IdentifyNamespaceData)
-                };
+                let ns =
+                    unsafe { core::ptr::read(ns_data.as_ptr() as *const IdentifyNamespaceData) };
 
                 let flbas = ns.flbas as usize;
                 let lbaf_idx = flbas & 0xF;
@@ -824,144 +875,318 @@ impl NvmeController {
     }
 
     fn submit_io_command(&self, command: &mut Command) -> Result<u16, NvmeError> {
-        // The I/O queue header is also touched by the completion IRQ handler :
-        // hold its lock with IRQs masked so an interrupt on this CPU cannot
-        // deadlock on the same mutex.
-        crate::sync::with_irqs_disabled(|_| {
-            let mut io = self.io_queue.lock();
-            let cmd_id = io.command_id;
-            command.command_id = cmd_id;
-            io.command_id = io.command_id.wrapping_add(1);
+        let mut io = self.io_queue.lock();
+        let cmd_id = io.command_id;
+        command.command_id = cmd_id;
+        io.command_id = io.command_id.wrapping_add(1);
 
-            let slot = cmd_id as usize % io.size;
+        let slot = cmd_id as usize % io.size;
 
-            let idx = cmd_id as usize % MAX_IO_COMMANDS;
-            self.io_done[idx].store(false, Ordering::SeqCst);
-            self.io_status[idx].store(0, Ordering::SeqCst);
+        let idx = cmd_id as usize % MAX_IO_COMMANDS;
+        self.io_done[idx].store(false, Ordering::SeqCst);
+        self.io_error[idx].store(false, Ordering::SeqCst);
 
-            unsafe {
-                ptr::write(io.submission.entries.add(slot), *command);
-                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-                (*io.submission.doorbell).write(((slot + 1) % io.size) as u32);
-            }
+        unsafe {
+            ptr::write(io.submission.entries.add(slot), *command);
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            (*io.submission.doorbell).write(((slot + 1) % io.size) as u32);
+        }
 
-            Ok(cmd_id)
-        })
+        Ok(cmd_id)
     }
 
+    /// Reads `block_count` namespace blocks of `block_size` bytes.
+    ///
+    /// `buf_device` is the device address of a physically contiguous buffer;
+    /// use [`Self::read_bytes`] for the safe CPU-buffer wrapper.
     pub fn read_blocks(
         &self,
         nsid: u32,
         lba: u64,
         block_count: u32,
-        buf_phys: u64,
+        block_size: u32,
+        buf_device: u64,
     ) -> Result<(), NvmeError> {
-        self.io_transfer(0x02, nsid, lba, block_count, buf_phys)
+        self.submit_data_command(0x02, nsid, lba, block_count, block_size, buf_device)
     }
 
+    /// Writes `block_count` namespace blocks of `block_size` bytes.
+    ///
+    /// `buf_device` is the device address of a physically contiguous buffer;
+    /// use [`Self::write_bytes`] for the safe CPU-buffer wrapper.
     pub fn write_blocks(
         &self,
         nsid: u32,
         lba: u64,
         block_count: u32,
-        buf_phys: u64,
+        block_size: u32,
+        buf_device: u64,
     ) -> Result<(), NvmeError> {
-        self.io_transfer(0x01, nsid, lba, block_count, buf_phys)
+        self.submit_data_command(0x01, nsid, lba, block_count, block_size, buf_device)
     }
 
-    /// Submit a read/write command and wait for completion.
-    ///
-    /// Validates the namespace, the LBA range and the transfer size, waits
-    /// with a timeout (a lost interrupt must not hang the caller forever),
-    /// surfaces the completion status, and releases the PRP-list page.
-    fn io_transfer(
+    fn submit_data_command(
         &self,
         opcode: u8,
         nsid: u32,
         lba: u64,
         block_count: u32,
-        buf_phys: u64,
+        block_size: u32,
+        buf_device: u64,
     ) -> Result<(), NvmeError> {
-        if block_count == 0 || block_count > 0x1_0000 {
-            // NLB is a 16-bit 0-based field.
-            return Err(NvmeError::IoError);
+        if block_count == 0 || block_size == 0 {
+            return Err(NvmeError::InvalidParameter);
         }
-        let ns = self
-            .namespaces
-            .iter()
-            .find(|n| n.nsid == nsid)
-            .ok_or(NvmeError::InvalidNamespace)?;
-        if lba
-            .checked_add(block_count as u64)
-            .map_or(true, |end| end > ns.size)
-        {
-            return Err(NvmeError::InvalidNamespace);
+        let byte_count = (block_count as usize)
+            .checked_mul(block_size as usize)
+            .ok_or(NvmeError::InvalidParameter)?;
+        let (prp1, prp2, prp_owned) = unsafe { build_prp_list(&self.dma, buf_device, byte_count) };
+
+        let result = (|| {
+            let cmd_id = {
+                let mut cmd = Command {
+                    opcode,
+                    nsid,
+                    prp1,
+                    prp2,
+                    cdw10: (lba & 0xFFFF_FFFF) as u32,
+                    cdw11: ((lba >> 32) & 0xFFFF_FFFF) as u32,
+                    cdw12: block_count - 1,
+                    ..Default::default()
+                };
+                self.submit_io_command(&mut cmd)?
+            };
+
+            let idx = cmd_id as usize % MAX_IO_COMMANDS;
+            self.wait_io(idx)?;
+
+            if self.io_error[idx].load(Ordering::Acquire) {
+                return Err(NvmeError::IoError);
+            }
+            Ok(())
+        })();
+
+        // The PRP list is only referenced by the command descriptor, so it can
+        // be unmapped and returned to the buddy allocator once the command has
+        // completed (or failed).
+        if let Some((frame, device)) = prp_owned {
+            self.dma.release(device, NVME_PAGE_SIZE);
+            crate::sync::with_irqs_disabled(|token| {
+                crate::memory::free_frame(token, frame);
+            });
         }
-        let block_size = ns.block_size.max(512) as u64;
-        let byte_count = (block_count as u64)
-            .checked_mul(block_size)
-            .ok_or(NvmeError::IoError)? as usize;
 
-        let (prp1, prp2, prp_frame) = unsafe { build_prp_list(buf_phys, byte_count) };
+        result
+    }
 
+    /// Waits for the completion of command slot `idx`.
+    ///
+    /// In task context this blocks on the completion WaitQueue (IRQ driven);
+    /// before the scheduler exists it falls back to a bounded poll so that
+    /// probing/mount paths cannot panic on `wait_until` without a task.
+    fn wait_io(&self, idx: usize) -> Result<(), NvmeError> {
+        if crate::process::current_task_id().is_some() {
+            self.io_wq.wait_until(|| {
+                if self.io_done[idx].load(Ordering::Acquire) {
+                    Some(())
+                } else {
+                    None
+                }
+            });
+            return Ok(());
+        }
+
+        let deadline = tsc_deadline_ms(5_000);
+        while !self.io_done[idx].load(Ordering::Acquire) {
+            if tsc_expired(deadline) {
+                return Err(NvmeError::Timeout);
+            }
+            core::hint::spin_loop();
+        }
+        Ok(())
+    }
+
+    /// Flushes the namespace's volatile write cache (`NVMe Flush`, opcode 0x00).
+    ///
+    /// The command transfers no data (PRPs stay zero) and completion is only
+    /// reported once the controller posts a completion queue entry, so a
+    /// successful return means the namespace cache was actually flushed.
+    pub fn flush(&self, nsid: u32) -> Result<(), NvmeError> {
         let cmd_id = {
             let mut cmd = Command {
-                opcode,
+                opcode: 0x00,
                 nsid,
-                prp1,
-                prp2,
-                cdw10: (lba & 0xFFFF_FFFF) as u32,
-                cdw11: ((lba >> 32) & 0xFFFF_FFFF) as u32,
-                cdw12: block_count - 1,
                 ..Default::default()
             };
             self.submit_io_command(&mut cmd)?
         };
 
         let idx = cmd_id as usize % MAX_IO_COMMANDS;
+        self.wait_io(idx)?;
 
-        // Bounded wait : 5.5 s, the NVMe spec worst case for a command.
-        let deadline = tsc_deadline_ms(5500);
-        let mut timed_out = false;
-        while !self.io_done[idx].load(Ordering::Acquire) {
-            if tsc_expired(deadline) {
-                timed_out = true;
-                break;
-            }
-            crate::process::yield_task();
-        }
-
-        if timed_out {
-            // The command may still be in flight : never free its PRP list
-            // (the device could still write through it).  Leaking one page
-            // on a controller timeout is the safe choice.
-            return Err(NvmeError::Timeout);
-        }
-
-        if let Some(frame) = prp_frame {
-            crate::sync::with_irqs_disabled(|token| crate::memory::free_frame(token, frame));
-        }
-
-        // Bits 1..8 of the CQE status word hold the status code.
-        if (self.io_status[idx].load(Ordering::Acquire) >> 1) & 0xFF != 0 {
+        if self.io_error[idx].load(Ordering::Acquire) {
             return Err(NvmeError::IoError);
         }
         Ok(())
+    }
+
+    /// Reads `buf.len()` bytes at `offset` through a DMA bounce buffer.
+    ///
+    /// The namespace block size is honoured: unaligned ranges are handled with
+    /// a block-granular read, so a 512-byte sector read works on both 512-byte
+    /// and 4 KiB native namespaces.
+    pub fn read_bytes(&self, nsid: u32, offset: u64, buf: &mut [u8]) -> Result<(), NvmeError> {
+        self.transfer_bytes(nsid, offset, buf.as_mut_ptr(), buf.len(), false)
+    }
+
+    /// Writes `data` at `offset` through a DMA bounce buffer.
+    ///
+    /// Like [`Self::read_bytes`], partial namespace blocks are completed with
+    /// a read-modify-write so the surrounding bytes are preserved.
+    pub fn write_bytes(&self, nsid: u32, offset: u64, data: &[u8]) -> Result<(), NvmeError> {
+        self.transfer_bytes(nsid, offset, data.as_ptr() as *mut u8, data.len(), true)
+    }
+
+    /// Returns `(block_count, block_size)` for a namespace.
+    pub fn namespace_layout(&self, nsid: u32) -> Result<(u64, u32), NvmeError> {
+        let namespace = self
+            .namespaces
+            .iter()
+            .find(|namespace| namespace.nsid == nsid)
+            .ok_or(NvmeError::InvalidNamespace)?;
+        if namespace.block_size == 0 {
+            return Err(NvmeError::InvalidNamespace);
+        }
+        Ok((namespace.size, namespace.block_size))
+    }
+
+    /// Shared byte-range engine for [`Self::read_bytes`]/[`Self::write_bytes`].
+    ///
+    /// # Safety
+    /// `cpu` must be valid for `len` bytes of read access (and write access
+    /// when `write == false`); every modification of the buffer only happens
+    /// through this function.
+    fn transfer_bytes(
+        &self,
+        nsid: u32,
+        offset: u64,
+        cpu: *mut u8,
+        len: usize,
+        write: bool,
+    ) -> Result<(), NvmeError> {
+        if len == 0 {
+            return Ok(());
+        }
+        let (blocks, block_size) = self.namespace_layout(nsid)?;
+        let bs = block_size as usize;
+        let capacity = blocks
+            .checked_mul(block_size as u64)
+            .ok_or(NvmeError::InvalidParameter)?;
+        let end = offset
+            .checked_add(len as u64)
+            .ok_or(NvmeError::InvalidParameter)?;
+        if end > capacity {
+            return Err(NvmeError::InvalidParameter);
+        }
+
+        let mut pos = 0usize;
+        let mut scratch = Vec::new();
+        while pos < len {
+            let byte_offset = offset + pos as u64;
+            let lba = byte_offset / block_size as u64;
+            let in_block = (byte_offset % block_size as u64) as usize;
+            let remaining = len - pos;
+
+            if in_block == 0 && remaining >= bs {
+                // Full blocks: one command up to MAX_TRANSFER_BLOCKS.
+                let count = (remaining / bs).min(MAX_TRANSFER_BLOCKS as usize);
+                let bytes = count * bs;
+                self.dma_transfer(nsid, lba, count as u32, block_size, cpu, pos, bytes, write)?;
+                pos += bytes;
+            } else {
+                // Partial block on either edge: block-granular read-modify-write.
+                let n = (bs - in_block).min(remaining);
+                if scratch.len() < bs {
+                    scratch.resize(bs, 0);
+                }
+                let scratch_ptr = scratch.as_mut_ptr();
+                if write {
+                    self.dma_transfer(nsid, lba, 1, block_size, scratch_ptr, 0, bs, false)?;
+                    // SAFETY: `cpu` is readable for `len` bytes and `pos + n <= len`.
+                    unsafe {
+                        ptr::copy_nonoverlapping(cpu.add(pos), scratch_ptr.add(in_block), n);
+                    }
+                    self.dma_transfer(nsid, lba, 1, block_size, scratch_ptr, 0, bs, true)?;
+                } else {
+                    self.dma_transfer(nsid, lba, 1, block_size, scratch_ptr, 0, bs, false)?;
+                    // SAFETY: `cpu` is writable for `len` bytes and `pos + n <= len`.
+                    unsafe {
+                        ptr::copy_nonoverlapping(scratch_ptr.add(in_block), cpu.add(pos), n);
+                    }
+                }
+                pos += n;
+            }
+        }
+        Ok(())
+    }
+
+    /// Copies `len` bytes between `cpu + cpu_offset` and a DMA bounce buffer and
+    /// issues a single NVMe I/O command.
+    #[allow(clippy::too_many_arguments)]
+    fn dma_transfer(
+        &self,
+        nsid: u32,
+        lba: u64,
+        block_count: u32,
+        block_size: u32,
+        cpu: *mut u8,
+        cpu_offset: usize,
+        len: usize,
+        write: bool,
+    ) -> Result<(), NvmeError> {
+        let pages = len.div_ceil(4096);
+        let order = pages.next_power_of_two().trailing_zeros() as u8;
+        let frame = crate::sync::with_irqs_disabled(|token| {
+            crate::memory::allocate_phys_contiguous(token, order)
+        })
+        .map_err(|_| NvmeError::OutOfMemory)?;
+        let phys = frame.start_address.as_u64();
+        let virt = crate::memory::phys_to_virt(phys);
+        let device = self
+            .dma
+            .translate(phys, len, crate::hardware::iommu::DmaProt::READ_WRITE);
+
+        // SAFETY: the bounce frame was allocated with `len` bytes of capacity
+        // and `cpu + cpu_offset` is valid for `len` bytes from the caller.
+        let result = unsafe {
+            if write {
+                ptr::copy_nonoverlapping(cpu.add(cpu_offset), virt as *mut u8, len);
+                self.write_blocks(nsid, lba, block_count, block_size, device)
+            } else {
+                self.read_blocks(nsid, lba, block_count, block_size, device)
+                    .map(|()| {
+                        ptr::copy_nonoverlapping(virt as *const u8, cpu.add(cpu_offset), len);
+                    })
+            }
+        };
+
+        self.dma.release(device, len);
+        crate::sync::with_irqs_disabled(|token| {
+            crate::memory::free_phys_contiguous(token, frame, order);
+        });
+        result
     }
 
     pub fn handle_interrupt(&self) {
         let mut io = self.io_queue.lock();
 
         loop {
-            let entry_ptr = unsafe { io.completion.entries.add(io.completion.index) };
-            // The device writes these fields via DMA : volatile reads stop
-            // the compiler from hoisting them out of the loop.
-            let status = unsafe { ptr::read_volatile(core::ptr::addr_of!((*entry_ptr).status)) };
+            let entry = unsafe { &*io.completion.entries.add(io.completion.index) };
+            let status = entry.status;
             if ((status & 0x1) != 0) == io.completion.phase {
-                let cmd_id =
-                    unsafe { ptr::read_volatile(core::ptr::addr_of!((*entry_ptr).command_id)) };
-                let sc = (status >> 1) & 0xFF;
-                let dnr = (status >> 14) & 1;
+                let cmd_id = entry.command_id;
+                let sc = (entry.status >> 1) & 0xFF;
+                let dnr = (entry.status >> 14) & 1;
 
                 io.completion.index = (io.completion.index + 1) % io.completion.size;
                 if io.completion.index == 0 {
@@ -975,7 +1200,7 @@ impl NvmeController {
                 if sc != 0 && dnr == 0 {
                     log::warn!("NVMe: I/O error cmd_id={} sc={}", cmd_id, sc);
                 }
-                self.io_status[idx].store(status, Ordering::Release);
+                self.io_error[idx].store(sc != 0, Ordering::Release);
                 self.io_done[idx].store(true, Ordering::Release);
                 self.io_wq.wake_all();
             } else {
@@ -1074,7 +1299,13 @@ struct Queue<T: QueueType> {
 }
 
 impl<T: QueueType> Queue<T> {
-    fn new(registers_base: usize, size: usize, queue_id: u16, dstrd: usize) -> Self {
+    fn new(
+        registers_base: usize,
+        size: usize,
+        queue_id: u16,
+        dstrd: usize,
+        dma: &crate::dma::DmaMapper,
+    ) -> Self {
         let doorbell_offset =
             0x1000 + ((((queue_id as usize) * 2) + T::DOORBELL_OFFSET) * (4 << dstrd));
         let doorbell =
@@ -1092,6 +1323,13 @@ impl<T: QueueType> Queue<T> {
                 size * core::mem::size_of::<T::EntryType>(),
             );
         }
+
+        // Program the device-visible address (identity when IOMMU is off).
+        let phys_addr = dma.translate(
+            phys_addr,
+            NVME_PAGE_SIZE,
+            crate::hardware::iommu::DmaProt::READ_WRITE,
+        );
 
         Self {
             doorbell,
@@ -1139,15 +1377,15 @@ impl Queue<Submission> {
 }
 
 impl QueuePair {
-    fn new(registers_base: usize, size: usize, dstrd: usize) -> Self {
+    fn new(registers_base: usize, size: usize, dstrd: usize, dma: &crate::dma::DmaMapper) -> Self {
         static NEXT_ID: AtomicU8 = AtomicU8::new(0);
         let id = NEXT_ID.fetch_add(1, Ordering::SeqCst) as u16;
         Self {
             id,
             size,
             command_id: 0,
-            submission: Queue::new(registers_base, size, id, dstrd),
-            completion: Queue::new(registers_base, size, id, dstrd),
+            submission: Queue::new(registers_base, size, id, dstrd, dma),
+            completion: Queue::new(registers_base, size, id, dstrd, dma),
         }
     }
 
@@ -1180,12 +1418,15 @@ impl QueuePair {
     }
 }
 
-static NVME_CONTROLLERS: Mutex<Vec<Arc<Mutex<NvmeController>>>> = Mutex::new(Vec::new());
+static NVME_CONTROLLERS: SpinLock<Vec<Arc<SpinLock<NvmeController>>>> = SpinLock::new(Vec::new());
 static NVME_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 pub static NVME_IRQ_LINE: AtomicU8 = AtomicU8::new(0);
 
 pub fn init() {
+    if NVME_INITIALIZED.load(Ordering::Relaxed) {
+        return;
+    }
     log::info!("[NVMe] Scanning for NVMe controllers...");
 
     let candidates = pci::probe_all(ProbeCriteria {
@@ -1225,7 +1466,18 @@ pub fn init() {
         let registers = phys_to_virt(bar) as usize;
         let name = format!("nvme{}", i);
 
-        match unsafe { NvmeController::new(registers, name.clone()) } {
+        match unsafe {
+            NvmeController::new(
+                registers,
+                name.clone(),
+                crate::hardware::iommu::Sbdf::new(
+                    0,
+                    pci_dev.address.bus,
+                    pci_dev.address.device,
+                    pci_dev.address.function,
+                ),
+            )
+        } {
             Ok(mut controller) => {
                 controller.set_irq_line(irq);
                 NVME_IRQ_LINE.store(vector, Ordering::Relaxed);
@@ -1237,7 +1489,7 @@ pub fn init() {
                 );
                 NVME_CONTROLLERS
                     .lock()
-                    .push(Arc::new(Mutex::new(controller)));
+                    .push(Arc::new(SpinLock::new(controller)));
                 #[cfg(target_arch = "x86_64")]
                 crate::arch::x86_64::idt::register_nvme_irq_vector(vector);
             }
@@ -1254,7 +1506,7 @@ pub fn init() {
     );
 }
 
-pub fn get_first_controller() -> Option<Arc<Mutex<NvmeController>>> {
+pub fn get_first_controller() -> Option<Arc<SpinLock<NvmeController>>> {
     NVME_CONTROLLERS.lock().first().cloned()
 }
 
@@ -1263,16 +1515,10 @@ pub fn is_available() -> bool {
 }
 
 pub fn handle_interrupt() {
-    // IRQ context : never block on a lock a task may hold.  If a task is
-    // inside the controller (I/O submission, listing), the completion stays
-    // in the queue and the next interrupt (or the task's own poll) handles it.
-    let Some(ctrl) = NVME_CONTROLLERS.try_lock().and_then(|g| g.first().cloned()) else {
-        return;
-    };
-    let Some(controller) = ctrl.try_lock() else {
-        return;
-    };
-    controller.handle_interrupt();
+    if let Some(ctrl) = get_first_controller() {
+        let controller = ctrl.lock();
+        controller.handle_interrupt();
+    }
 }
 
 pub fn list_controllers() -> Vec<String> {

@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Kernel adapter for the `e1000` crate (e1000e / I217-I219 family).
 //!
 //! Thin shim around the shared `KernelE1000Adapter`; only the device-ID
@@ -9,7 +31,7 @@ use super::{
 };
 use crate::{
     arch::{ioapic, msi},
-    hardware::pci_client as pci,
+    hardware::{iommu::Sbdf, pci_client as pci},
 };
 use e1000::E1000Nic;
 
@@ -32,6 +54,14 @@ pub fn init() {
         probe.pci_dev.address
     );
 
+    let sbdf = Sbdf::new(
+        0,
+        probe.pci_dev.address.bus,
+        probe.pci_dev.address.device,
+        probe.pci_dev.address.function,
+    );
+    let dma = KernelDma::for_sbdf(sbdf);
+
     let mut init_ok = None;
     for attempt in 0..3 {
         log::info!(
@@ -40,7 +70,7 @@ pub fn init() {
             probe.mmio_phys,
             probe.mmio_virt
         );
-        if let Ok(nic) = E1000Nic::init(probe.mmio_virt, &KernelDma) {
+        if let Ok(nic) = E1000Nic::init(probe.mmio_virt, &dma) {
             log::info!("E1000e: core init ok on attempt {}", attempt + 1);
             init_ok = Some(nic);
             break;
@@ -67,7 +97,7 @@ pub fn init() {
                 mac[4],
                 mac[5]
             );
-            let dev = KernelE1000Adapter::new(nic, "e1000e");
+            let dev = KernelE1000Adapter::new(nic, "e1000e", sbdf);
             let iface = register_device(dev.clone());
 
             // --- Wire up NIC interrupt: MSI-X => MSI => INTx fallback ---

@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 use crate::{
     capability::CapId,
     memory::{
@@ -90,10 +112,20 @@ fn rollback_ring_frames(frames: Vec<PhysFrame>, owner_cap_ids: &[CapId], registe
         }
     }
 
+    // Owner caps allocated for frames that were never registered would leak
+    // otherwise.  Releasing an unknown cap is a no-op error, which we ignore.
+    for owner_cap_id in owner_cap_ids.iter().copied().skip(registered) {
+        let _ = revoke_mapping_cap_id(owner_cap_id);
+    }
+
     for frame in frames.into_iter().skip(registered) {
         crate::sync::with_irqs_disabled(|token| crate::memory::free_frame(token, frame));
     }
 }
+
+/// Upper bound on a shared ring allocation.  Prevents a caller-supplied size
+/// from driving `Vec::with_capacity` into capacity-overflow panic or OOM.
+const MAX_RING_SIZE: usize = 64 * 1024 * 1024;
 
 static NEXT_RING_ID: AtomicU64 = AtomicU64::new(1);
 static RINGS: SpinLock<Option<BTreeMap<RingId, Arc<SharedRing>>>> = SpinLock::new(None);
@@ -107,7 +139,22 @@ fn ensure_registry(guard: &mut Option<BTreeMap<RingId, Arc<SharedRing>>>) {
 
 /// Creates ring.
 pub fn create_ring(size: usize) -> Result<RingId, RingError> {
-    if size == 0 {
+    let ring = Arc::new(allocate_ring(size)?);
+    let id = RingId(NEXT_RING_ID.fetch_add(1, Ordering::Relaxed));
+    let mut reg = RINGS.lock();
+    ensure_registry(&mut *reg);
+    reg.as_mut().unwrap().insert(id, ring);
+    Ok(id)
+}
+
+/// Allocate zeroed, ownership-registered frames without publishing them in
+/// the global ring registry. Used by IPC v2 memory objects, whose lifetime
+/// is held by handles and mappings rather than by a global id.
+///
+/// The frames stay alive while the returned object (its owner references)
+/// or any mapping (its own per-mapping references) exists.
+pub fn allocate_ring(size: usize) -> Result<SharedRing, RingError> {
+    if size == 0 || size > MAX_RING_SIZE {
         return Err(RingError::InvalidSize);
     }
     let page_count = (size.saturating_add(4095)) / 4096;
@@ -137,11 +184,12 @@ pub fn create_ring(size: usize) -> Result<RingId, RingError> {
         return Err(RingError::Alloc);
     }
 
-    let id = RingId(NEXT_RING_ID.fetch_add(1, Ordering::Relaxed));
     let owner_cap_ids = (0..page_count)
         .map(|_| allocate_mapping_cap_id())
         .collect::<Vec<_>>();
-    let mapping_cap_ids = (0..page_count).map(|_| allocate_mapping_cap_id()).collect();
+    let mapping_cap_ids: Vec<CapId> = (0..page_count)
+        .map(|_| allocate_mapping_cap_id())
+        .collect();
 
     let mut registered = 0usize;
     for (frame, owner_cap_id) in frames.iter().zip(owner_cap_ids.iter().copied()) {
@@ -159,22 +207,22 @@ pub fn create_ring(size: usize) -> Result<RingId, RingError> {
                     error
                 );
                 rollback_ring_frames(frames, &owner_cap_ids, registered);
+                // The mapping identities were allocated but never handed to a
+                // mapping: release them too.
+                for cap_id in &mapping_cap_ids {
+                    let _ = revoke_mapping_cap_id(*cap_id);
+                }
                 return Err(RingError::Alloc);
             }
         }
     }
 
-    let ring = Arc::new(SharedRing {
+    Ok(SharedRing {
         size,
         frames,
         owner_cap_ids,
         mapping_cap_ids,
-    });
-
-    let mut reg = RINGS.lock();
-    ensure_registry(&mut *reg);
-    reg.as_mut().unwrap().insert(id, ring);
-    Ok(id)
+    })
 }
 
 /// Returns ring.

@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Wait queue and condition variable for blocking/waking tasks.
 //!
 //! ## Overview
@@ -38,13 +60,50 @@
 //! A higher-level wrapper that stores the condition closure alongside the
 //! queue, inspired by Theseus's `wait_condition` crate. Useful when the
 //! same condition is shared across multiple call sites.
+//!
+//! ## Phase 0 notes
+//!
+//! Waiters are stored in an unbounded [`Vec`] rather than a fixed-capacity
+//! queue, so a userspace-reachable waiter count can never trigger a panic.
+//! Registration (`Vec::push`) may allocate under the waiters lock, but only
+//! in task context : never in an IRQ : and `wake_one`/`wake_all` never
+//! allocate. Externally woken waiters are removed by their own `retain` on
+//! return and `wake_one` skips stale (already-unblocked) entries.
+//!
+//! Timeouts: [`WaitQueue::wait_until_deadline`] arms the task's
+//! `wake_deadline_ns` (the mechanism `nanosleep` uses); the timer tick wakes
+//! the task once the deadline passes. Resolution is one scheduler tick.
 
 use crate::{
     process::{block_current_task, current_task_id, wake_task, TaskId},
-    sync::{FixedQueue, SpinLock},
+    sync::SpinLock,
 };
+use alloc::collections::VecDeque;
 
-const WAITQUEUE_CAPACITY: usize = 256;
+/// Monotonic time on the clock `check_wake_deadlines` compares against.
+///
+/// Deadlines passed to [`WaitQueue::wait_until_deadline`] must be expressed on
+/// this clock, otherwise the timer wake and the expiry check disagree.
+#[inline]
+pub fn scheduler_clock_ns() -> u64 {
+    crate::process::scheduler::now_ns()
+}
+
+/// Convert a relative timeout (nanoseconds) to an absolute deadline on the
+/// scheduler clock.
+///
+/// `timeout_ns == 0` means "no timeout" and yields `None`; this is the
+/// convention shared by every timed blocking syscall (`SYS_IPC_*`,
+/// `SYS_CHAN_*`, `SYS_SEM_WAIT`), so callers that do not pass a timeout
+/// keep the historical wait-forever behaviour.
+#[inline]
+pub fn deadline_after_ns(timeout_ns: u64) -> Option<u64> {
+    if timeout_ns == 0 {
+        None
+    } else {
+        Some(scheduler_clock_ns().saturating_add(timeout_ns))
+    }
+}
 
 //  WaitQueue ========================================
 
@@ -53,14 +112,16 @@ const WAITQUEUE_CAPACITY: usize = 256;
 /// See the [module documentation](self) for usage notes and the lost-wakeup
 /// guarantee.
 pub struct WaitQueue {
-    waiters: SpinLock<FixedQueue<TaskId, WAITQUEUE_CAPACITY>>,
+    /// FIFO of waiters. `VecDeque` so the wake path (`pop_front`) is O(1);
+    /// cancellation/self-removal is the only O(n) operation left.
+    waiters: SpinLock<VecDeque<TaskId>>,
 }
 
 impl WaitQueue {
     /// Create a new empty wait queue.
     pub const fn new() -> Self {
         WaitQueue {
-            waiters: SpinLock::new(FixedQueue::new()),
+            waiters: SpinLock::new(VecDeque::new()),
         }
     }
 
@@ -82,14 +143,19 @@ impl WaitQueue {
         // block_current_task() has not been reached yet.
         {
             let mut waiters = self.waiters.lock();
-            waiters
-                .push_back(id)
-                .expect("WaitQueue waiter queue overflow");
+            if !waiters.contains(&id) {
+                waiters.push_back(id);
+            }
         }
 
         // Block : returns when wake_task(id) is called (or immediately if
         // wake_pending was already set by a racing wake_one()).
         block_current_task();
+
+        // Remove ourselves: we may have been woken externally (signal, direct
+        // wake_task, timeout) without having been popped by wake_one/wake_all,
+        // which would otherwise leave a stale entry.
+        self.waiters.lock().retain(|&w| w != id);
     }
 
     /// Block the calling task until `condition()` returns `Some(T)`.
@@ -106,13 +172,48 @@ impl WaitQueue {
     /// # Panics
     ///
     /// Panics if called outside of a task context (no current task).
-    pub fn wait_until<F, T>(&self, mut condition: F) -> T
+    pub fn wait_until<F, T>(&self, condition: F) -> T
+    where
+        F: FnMut() -> Option<T>,
+    {
+        match self.wait_until_deadline(None, condition) {
+            Some(value) => value,
+            // `wait_until_deadline` only returns `None` when a deadline is set.
+            None => unreachable!("wait_until_deadline(None, ..) timed out"),
+        }
+    }
+
+    /// Like [`wait_until`](Self::wait_until), but gives up at `deadline_ns`.
+    ///
+    /// `deadline_ns` is absolute, on the scheduler clock
+    /// (`now_ns()`, the clock `check_wake_deadlines` compares
+    /// against). `None` waits forever.
+    ///
+    /// Returns `Some(value)` as soon as `condition()` yields a value, or
+    /// `None` once the deadline has passed. The condition is always evaluated
+    /// one last time after the deadline, under the waiters lock, so an event
+    /// that raced with the timeout is never lost: a caller that gets `None`
+    /// knows the condition was still false at expiry.
+    ///
+    /// The timeout reuses the scheduler's `wake_deadline_ns` mechanism (the
+    /// one `nanosleep` relies on): the timer tick wakes blocked tasks whose
+    /// deadline has passed, so resolution is one scheduler tick.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside of a task context (no current task).
+    pub fn wait_until_deadline<F, T>(&self, deadline_ns: Option<u64>, mut condition: F) -> Option<T>
     where
         F: FnMut() -> Option<T>,
     {
         let id = current_task_id().expect("WaitQueue::wait_until called with no current task");
+        // Only needed to arm the deadline; looked up once.
+        let task = match deadline_ns {
+            Some(_) => crate::process::current_task_clone(),
+            None => None,
+        };
 
-        loop {
+        let outcome = loop {
             // Hold the waiters lock while evaluating the condition so that a
             // concurrent wake_one() either:
             //   (a) finds us in the waiter list and calls wake_task() : which
@@ -124,55 +225,107 @@ impl WaitQueue {
                 let mut waiters = self.waiters.lock();
 
                 if let Some(value) = condition() {
-                    return value;
+                    // Drop any registration left from a previous iteration.
+                    waiters.retain(|&w| w != id);
+                    break Some(value);
+                }
+
+                // Deadline passed and the condition is still false (checked
+                // just above, under the lock): time out.
+                if let Some(deadline) = deadline_ns {
+                    if scheduler_clock_ns() >= deadline {
+                        waiters.retain(|&w| w != id);
+                        break None;
+                    }
                 }
 
                 // Condition not yet met: register ourselves as a waiter while
                 // the lock is still held, preventing a wakeup from being missed.
-                waiters
-                    .push_back(id)
-                    .expect("WaitQueue waiter queue overflow");
+                // Dedupe to survive spurious wakeups.
+                if !waiters.contains(&id) {
+                    waiters.push_back(id);
+                }
             } // waiters lock released here
+
+            // Arm the timer wake before every sleep: any wake (wake_task,
+            // timer expiry) clears `wake_deadline_ns`. If the timer scan runs
+            // before we are in BLOCKED_TASKS it misses us, but the next tick
+            // finds the already-expired deadline and wakes us then.
+            if let (Some(deadline), Some(task)) = (deadline_ns, task.as_ref()) {
+                task.wake_deadline_ns
+                    .store(deadline, core::sync::atomic::Ordering::Relaxed);
+            }
 
             // Sleep until woken.  If wake_task() already fired (racing with
             // the lock drop above), the scheduler's wake_pending flag ensures
             // block_current_task() returns immediately.
             block_current_task();
 
-            // Woken : re-evaluate the condition at the top of the loop.
+            // Remove ourselves in case we were woken externally rather than
+            // popped by wake_one/wake_all, then re-evaluate the condition.
+            self.waiters.lock().retain(|&w| w != id);
+        };
+
+        // Never leave a stale deadline armed for an unrelated later block.
+        if let Some(task) = task.as_ref() {
+            task.wake_deadline_ns
+                .store(0, core::sync::atomic::Ordering::Relaxed);
+        }
+        outcome
+    }
+
+    /// Like [`wake_one`](Self::wake_one), but enqueue the woken task on the
+    /// calling CPU when its affinity allows (directed wakeup, IPC v2 N3).
+    pub fn wake_one_here(&self) -> bool {
+        loop {
+            let id = {
+                let mut waiters = self.waiters.lock();
+                match waiters.pop_front() {
+                    Some(id) => id,
+                    None => return false,
+                }
+            };
+            if crate::process::wake_task_here(id) {
+                return true;
+            }
         }
     }
 
     /// Wake the first waiting task (FIFO order).
     ///
     /// Returns `true` if a task was successfully woken, `false` if the queue
-    /// was empty.
+    /// was empty or contained only stale entries. Stale entries (tasks that
+    /// were already unblocked externally) are skipped rather than consuming a
+    /// wakeup.
     pub fn wake_one(&self) -> bool {
-        let id = {
-            let mut waiters = self.waiters.lock();
-            waiters.pop_front()
-        };
+        loop {
+            let id = {
+                let mut waiters = self.waiters.lock();
+                match waiters.pop_front() {
+                    Some(id) => id,
+                    None => return false,
+                }
+            };
 
-        if let Some(id) = id {
-            wake_task(id)
-        } else {
-            false
+            if wake_task(id) {
+                return true;
+            }
+            // Stale / no longer blocked: try the next entry.
         }
     }
 
     /// Wake all waiting tasks.
     ///
-    /// Returns the number of tasks that were woken.
+    /// Returns the number of tasks that were actually woken.
     pub fn wake_all(&self) -> usize {
         let mut count = 0;
         loop {
             let id = {
                 let mut waiters = self.waiters.lock();
-                waiters.pop_front()
-            };
-
-            let Some(id) = id else {
-                break;
+                match waiters.pop_front() {
+                    Some(id) => id,
+                    None => break,
+                }
             };
 
             if wake_task(id) {
@@ -180,6 +333,15 @@ impl WaitQueue {
             }
         }
         count
+    }
+
+    /// Remove `id` from the waiter list if present.
+    ///
+    /// Used for external cancellation (signal, timeout, direct wake) so a
+    /// task that never re-enters `wait`/`wait_until` does not leave a stale
+    /// entry behind.
+    pub fn remove(&self, id: TaskId) {
+        self.waiters.lock().retain(|&w| w != id);
     }
 
     /// Returns the number of tasks currently registered in this queue.

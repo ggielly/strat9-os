@@ -104,6 +104,66 @@ SiloConfig {
 
 ---
 
+## Grants (`SYS_SILO_GRANT`)
+
+`SYS_SILO_GRANT(handle, desc_ptr, count)` applies 1–32 `SiloGrantDesc`
+(32 bytes each) to an editable silo (`Created`, `Ready`, `Stopped`,
+`Crashed`). Descriptor kinds:
+
+| Kind | `id` | `len` | Meaning |
+|------|------|-------|---------|
+| `PATH` (1) | user pointer to UTF-8 path | byte length ≤ 1024 | Path subtree access; `access & 1` allows writes |
+| `IRQ` (2) | interrupt line | 0 | Interrupt access |
+| `PCI` (3) | `(bus << 16) \| (device << 8) \| function` | — | Exact PCI function access |
+| `DMA` (4) | byte budget | 0 | DMA byte budget (summed) |
+
+Enforcement is **deny-by-default per kind**: a silo with no PATH grant can
+connect to any namespace path; once a PATH grant exists, only the exact path
+or its subtree is allowed, and binding/writing needs a writable grant.
+`SYS_PCI_ENUM` filters to PCI-granted functions; `SYS_PCI_CFG_READ/WRITE`
+enforce exact addresses; DMA quotas become `min(config, sum(grants))`.
+Admin tasks and tasks outside a silo are unrestricted.
+
+**Family ceiling:** IRQ/PCI/DMA grants are accepted only for `SYS` and `DRV`
+silos. PATH write grants require a family whose registry ceiling includes
+`BIND` (`SYS`, `DRV`, `FS`, `NET`); `WASM` and `USR` may only receive
+read-only PATH grants. Violations return `PermissionDenied`.
+
+Grants are additive: `SYS_SILO_GRANT` cannot remove an existing entry. To
+replace a silo's grant set, stop it and call
+`SYS_SILO_GRANT_RESET(handle)`, which empties every grant; reapply the new
+set with `SYS_SILO_GRANT` before restarting. This is the path used by live
+`reload` reconfiguration. Reset is admin-only and accepted only in editable
+states (`Created`, `Ready`, `Stopped`, `Crashed`); a `Running` or `Paused` silo
+returns `EINVAL`.
+
+---
+
+## Live reload
+
+`/srv/init reload` re-reads the boot configuration and reconciles the running
+set. A silo whose validated plan changed is reconfigured **in place** on its
+existing handle and SID; it is never recreated:
+
+1. Stop the silo's strates (`SYS_SILO_STOP`, then `SYS_SILO_KILL` after the
+   grace window), reverse plan order, and unload their modules.
+2. Apply the new `SiloConfig` with `SYS_SILO_CONFIG` and replace the grant set
+   by calling `SYS_SILO_GRANT_RESET` followed by `SYS_SILO_GRANT`.
+3. Restart the declared strates on the same silo handle.
+
+A silo is "changed" when any plan field other than its SID differs from the
+last applied plan; its SID is always forced to the live value, so a silo is
+never re-keyed by a reload. A plan entry with no strates is treated as a
+removal. Removal stops the silo, unloads its modules and destroys it;
+reconfiguration failure leaves the silo stopped and is reported as `failed`
+rather than silently keeping the old configuration.
+
+Zero-downtime is **not** provided: without task migration the silo is briefly
+down between stop and restart, and running connections are re-established by
+the restarted strates.
+
+---
+
 ## Octal mode (pledge/unveil)
 
 Access control uses an `OctalMode` with three permission groups, encoded as a 12-bit octal value:
@@ -115,23 +175,6 @@ Access control uses an `OctalMode` with three permission groups, encoded as a 12
 | 2–4 | **Registry** | `LOOKUP` (0b100), `BIND` (0b010), `PROXY` (0b001) |
 
 Example: `0o755` = LIST+STOP+SPAWN + INTERRUPT+IO + LOOKUP+BIND
-
-### Enforcement
-
-The mode is enforced as a ceiling, not just displayed. Three helpers share one semantics:
-a task holding the Silo Admin capability bypasses every check; a task outside any silo is
-denied; a sandboxed silo is denied any non-empty class; otherwise the required bits must be
-a subset of the silo mode.
-
-| Digit | Helper | Wired at |
-| --- | --- | --- |
-| Control | `enforce_control_for_current_task` | `SYS_SILO_*` management syscalls: `SPAWN` for create/config/attach/start, `STOP` for stop/kill/suspend/resume, `LIST` for event_next/rename |
-| Hardware | `enforce_hardware_for_current_task` | PCI config access (`IO`), `SYS_NET_REGISTER` (`INTERRUPT`), volume block I/O (`IO`), memory-region export/map (`DMA`) |
-| Registry | `enforce_registry_for_current_task` | IPC namespace resolve (`LOOKUP`), port bind (`BIND`), namespace takeover (`PROXY`) |
-
-Capability grants also respect the ceiling: `SYS_HANDLE_GRANT` and `SYS_SILO_CONFIG` refuse a
-capability whose resource class needs a Hardware/Registry bit absent from the target silo's
-mode (ResourceType mapping in `doc/silo_security_model.md`).
 
 ### Pledge
 

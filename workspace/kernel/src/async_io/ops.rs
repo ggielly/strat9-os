@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Asynchronous I/O ABI types : stable across kernel versions.
 //!
 //! Defines the [`AsyncOp`] opcode enum, [`AsyncSqe`] (submission queue entry),
@@ -30,6 +52,16 @@ pub enum AsyncOp {
     IpcRecv = 11,
     /// IPC: combined send + recv (reply channel).
     IpcCall = 12,
+    /// IPC v2: send on an endpoint handle (`sqe.off`), `*MsgBuf` in `addr`.
+    EpSend = 13,
+    /// IPC v2: call; `*MsgCall` in `addr`. CQE when the reply is copied out.
+    EpCall = 14,
+    /// IPC v2: receive; CQE `res` = message kind.
+    EpRecv = 15,
+    /// IPC v2: reply on a Reply handle; never blocks.
+    EpReply = 16,
+    /// IPC v2: notification wait; bits written to `*u64` in `addr`.
+    NotifWait = 17,
 
     /// Poll: add an fd to the epoll set.
     PollAdd = 20,

@@ -1,4 +1,32 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! x2APIC (Extended xAPIC) driver
+//!
+//! **Legacy/standalone driver.** The kernel's live LAPIC path is
+//! [`super::apic`], which performs its own x2APIC MSR accesses; nothing in the
+//! tree instantiates [`X2Apic`]. Do not add a second source of truth here: the
+//! two implementations already drift (e.g. this one sets the reserved Level
+//! bit for Fixed delivery). Kept for reference and possible future split-out.
 //!
 //! Provides MSR-based access to x2APIC registers instead of MMIO.
 //! x2APIC extends the APIC ID to 32 bits and uses MSRs for all register access.
@@ -47,12 +75,15 @@ const IA32_X2APIC_TIMER_DIV: u32 = 0x83E;
 const DELIVERY_FIXED: u64 = 0b000 << 8;
 const DELIVERY_INIT: u64 = 0b101 << 8;
 const DELIVERY_STARTUP: u64 = 0b110 << 8;
+#[allow(dead_code)] // Retained x2APIC SIPI delivery-mode alias.
 const DELIVERY_SIPI: u64 = 0b110 << 8; // STARTUP and SIPI share mode 110
 
 const TRIGGER_EDGE: u64 = 0 << 15;
+#[allow(dead_code)] // Retained x2APIC level-trigger mode.
 const TRIGGER_LEVEL: u64 = 1 << 15;
 
 const LEVEL_ASSERT: u64 = 1 << 14;
+#[allow(dead_code)] // Retained x2APIC deassertion level.
 const LEVEL_DEASSERT: u64 = 0 << 14;
 
 const DEST_PHYSICAL: u64 = 0 << 11;

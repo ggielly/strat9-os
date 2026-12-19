@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! VirtIO Block Device driver
 //!
 //! Provides disk I/O via VirtIO-blk protocol for QEMU/KVM environments.
@@ -6,13 +28,17 @@
 //! Reference: VirtIO spec v1.2, Section 5.2 (Block Device)
 
 use crate::{
-    hardware::pci_client::{self as pci, PciDevice},
-    hardware::virtio::{
-        common::{VirtioDevice, Virtqueue},
-        status,
+    dma::{DmaBuffer, DmaMapper},
+    hardware::{
+        iommu::{DmaProt, Sbdf},
+        pci_client::{self as pci, PciDevice},
+        virtio::{
+            common::{VirtioDevice, Virtqueue},
+            status,
+        },
     },
     memory,
-    sync::{BlockingMutex, SpinLock},
+    sync::SpinLock,
 };
 use alloc::{boxed::Box, vec::Vec};
 use core::{mem, ptr, sync::atomic::Ordering};
@@ -127,6 +153,15 @@ pub trait BlockDevice {
 
     /// Get the total number of sectors on the device.
     fn sector_count(&self) -> u64;
+
+    /// Flush the device's volatile write cache.
+    ///
+    /// A successful return must guarantee that every write which completed
+    /// before this call is durable on the medium. Returning `Ok(())` without
+    /// a device acknowledgement makes `fsync` lie, so this method has no
+    /// default implementation: every driver must state its durability policy
+    /// explicitly. A device with no volatile cache returns `Ok(())`.
+    fn flush(&self) -> Result<(), BlockError>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -150,57 +185,45 @@ const BOUNCE_POOL_SIZE: usize = 64 * 1024;
 /// Eliminates per-I/O frame allocation/free for the common case.
 /// Large requests (> BOUNCE_POOL_SIZE) fall back to on-demand allocation.
 struct BouncePool {
-    frame: memory::PhysFrame,
-    order: u8,
+    buffer: DmaBuffer,
 }
 
 impl BouncePool {
     /// Allocate a single physically-contiguous bounce buffer.
-    unsafe fn allocate() -> Result<Self, BlockError> {
-        let pages = (BOUNCE_POOL_SIZE + 4095) / 4096;
-        let order = pages.next_power_of_two().trailing_zeros() as u8;
-        let frame =
-            crate::sync::with_irqs_disabled(|token| memory::allocate_phys_contiguous(token, order))
-                .map_err(|_| BlockError::NotReady)?;
-        Ok(Self { frame, order })
-    }
-
-    fn phys(&self) -> u64 {
-        self.frame.start_address.as_u64()
+    unsafe fn allocate(sbdf: Sbdf) -> Result<Self, BlockError> {
+        let buffer = DmaBuffer::alloc_for(sbdf, BOUNCE_POOL_SIZE, DmaProt::READ_WRITE)
+            .map_err(|_| BlockError::NotReady)?;
+        Ok(Self { buffer })
     }
 
     fn virt(&self) -> u64 {
-        crate::memory::phys_to_virt(self.phys())
+        self.buffer.virt_addr()
     }
-}
 
-impl Drop for BouncePool {
-    fn drop(&mut self) {
-        crate::sync::with_irqs_disabled(|token| {
-            memory::free_phys_contiguous(token, self.frame, self.order);
-        });
+    fn device(&self) -> u64 {
+        self.buffer.device_addr()
     }
 }
 
 /// Pre-allocated metadata frame: [Header (16 B)] + padding + [Status (1 B)].
 /// Reused for every request : never alloc/freed per I/O.
 struct MetaPool {
-    frame: memory::PhysFrame,
+    buffer: DmaBuffer,
 }
 
 impl MetaPool {
-    unsafe fn allocate() -> Result<Self, BlockError> {
-        let frame = crate::sync::with_irqs_disabled(|token| memory::allocate_frame(token))
+    unsafe fn allocate(sbdf: Sbdf) -> Result<Self, BlockError> {
+        let buffer = DmaBuffer::alloc_for(sbdf, 4096, DmaProt::READ_WRITE)
             .map_err(|_| BlockError::NotReady)?;
-        Ok(Self { frame })
-    }
-
-    fn phys(&self) -> u64 {
-        self.frame.start_address.as_u64()
+        Ok(Self { buffer })
     }
 
     fn virt(&self) -> u64 {
-        crate::memory::phys_to_virt(self.phys())
+        self.buffer.virt_addr()
+    }
+
+    fn device(&self) -> u64 {
+        self.buffer.device_addr()
     }
 
     /// Layout offset for the status byte (right after the header).
@@ -209,25 +232,18 @@ impl MetaPool {
     }
 }
 
-impl Drop for MetaPool {
-    fn drop(&mut self) {
-        crate::sync::with_irqs_disabled(|token| {
-            memory::free_frame(token, self.frame);
-        });
-    }
-}
-
 /// VirtIO Block Device driver
 pub struct VirtioBlockDevice {
     device: VirtioDevice,
     queue: SpinLock<Virtqueue>,
     capacity: u64,
+    #[allow(dead_code)] // Retained negotiated device block size.
     block_size: u32,
-    /// Serialises whole requests : the bounce buffer, the metadata frame and
-    /// the completion flags are single-instance, so concurrent I/O would
-    /// corrupt each other's data.  A blocking mutex (not a spinlock) is used
-    /// because the owner sleeps while waiting for its completion IRQ.
-    io_lock: BlockingMutex,
+    /// `VIRTIO_BLK_F_FLUSH` was offered by the device and negotiated, so a
+    /// `VIRTIO_BLK_T_FLUSH` request is legal and meaningful.
+    has_flush: bool,
+    /// Physical -> device address translator.
+    dma: DmaMapper,
     /// Pre-allocated DMA resources : no per-I/O alloc/free for common requests.
     bounce_pool: BouncePool,
     meta_pool: MetaPool,
@@ -254,10 +270,18 @@ impl VirtioBlockDevice {
     /// The PCI device must be a valid VirtIO block device
     pub unsafe fn new(pci_dev: PciDevice) -> Result<Self, &'static str> {
         log::info!("VirtIO-blk: Initializing device at {:?}", pci_dev.address);
+        let sbdf = Sbdf::new(
+            0,
+            pci_dev.address.bus,
+            pci_dev.address.device,
+            pci_dev.address.function,
+        );
+        let dma = DmaMapper::for_sbdf(sbdf);
 
         // Pre-allocate DMA resources before touching the device.
-        let bounce_pool = BouncePool::allocate().map_err(|_| "Failed to allocate bounce pool")?;
-        let meta_pool = MetaPool::allocate().map_err(|_| "Failed to allocate meta pool")?;
+        let bounce_pool =
+            BouncePool::allocate(sbdf).map_err(|_| "Failed to allocate bounce pool")?;
+        let meta_pool = MetaPool::allocate(sbdf).map_err(|_| "Failed to allocate meta pool")?;
 
         // Create VirtIO device
         let device = VirtioDevice::new(pci_dev)?;
@@ -285,7 +309,8 @@ impl VirtioBlockDevice {
         if has_blk_size {
             guest_features |= 1 << 6;
         }
-        if dev_feat & (1 << 9) != 0 {
+        let has_flush = dev_feat & (1 << 9) != 0;
+        if has_flush {
             guest_features |= 1 << 9; // VIRTIO_BLK_F_FLUSH
         }
         if dev_feat & (1 << 29) != 0 {
@@ -311,7 +336,20 @@ impl VirtioBlockDevice {
         log::info!("VirtIO-blk: queue 0 size = {}", queue_size);
 
         // Create virtqueue (queue 0 is the request queue)
-        let queue = Virtqueue::new(queue_size)?;
+        let mut queue = Virtqueue::new(queue_size)?;
+
+        // Map the contiguous vring into the device domain (identity when the
+        // IOMMU is inactive).
+        {
+            let phys = queue.ring_phys();
+            let iova = dma.translate(phys, queue.ring_size(), DmaProt::READ_WRITE);
+            let delta = iova.wrapping_sub(phys);
+            queue.set_device_addresses(
+                queue.desc_area().wrapping_add(delta),
+                queue.avail_area().wrapping_add(delta),
+                queue.used_area().wrapping_add(delta),
+            );
+        }
 
         // Setup queue with device
         device.setup_queue(0, &queue);
@@ -351,7 +389,8 @@ impl VirtioBlockDevice {
             queue: SpinLock::new(queue),
             capacity,
             block_size: blk_size,
-            io_lock: BlockingMutex::new(),
+            has_flush,
+            dma,
             bounce_pool,
             meta_pool,
         })
@@ -364,9 +403,8 @@ impl VirtioBlockDevice {
         buf_size: usize,
         is_write: bool,
         src: Option<&[u8]>,
-    ) -> Result<(u64, u64, Option<(memory::PhysFrame, u8)>), BlockError> {
+    ) -> Result<(u64, u64, Option<(memory::PhysFrame, u8, u64, usize)>), BlockError> {
         if buf_size <= BOUNCE_POOL_SIZE {
-            let phys = self.bounce_pool.phys();
             let virt = self.bounce_pool.virt();
             if is_write {
                 if let Some(s) = src {
@@ -375,7 +413,7 @@ impl VirtioBlockDevice {
                     }
                 }
             }
-            Ok((phys, virt, None))
+            Ok((self.bounce_pool.device(), virt, None))
         } else {
             // Large request: fall back to per-I/O allocation.
             let buf_pages = (buf_size + 4095) / 4096;
@@ -386,6 +424,7 @@ impl VirtioBlockDevice {
             .map_err(|_| BlockError::NotReady)?;
             let buf_phys = buf_frame.start_address.as_u64();
             let buf_virt = crate::memory::phys_to_virt(buf_phys);
+            let buf_device = self.dma.translate(buf_phys, buf_size, DmaProt::READ_WRITE);
             if is_write {
                 if let Some(s) = src {
                     unsafe {
@@ -393,12 +432,17 @@ impl VirtioBlockDevice {
                     }
                 }
             }
-            Ok((buf_phys, buf_virt, Some((buf_frame, buf_order))))
+            Ok((
+                buf_device,
+                buf_virt,
+                Some((buf_frame, buf_order, buf_device, buf_size)),
+            ))
         }
     }
 
-    fn release_dma_buffer(&self, allocated: Option<(memory::PhysFrame, u8)>) {
-        if let Some((frame, order)) = allocated {
+    fn release_dma_buffer(&self, allocated: Option<(memory::PhysFrame, u8, u64, usize)>) {
+        if let Some((frame, order, device, len)) = allocated {
+            self.dma.release(device, len);
             crate::sync::with_irqs_disabled(|token| {
                 memory::free_phys_contiguous(token, frame, order);
             });
@@ -412,14 +456,8 @@ impl VirtioBlockDevice {
         sector: u64,
         mut data_buf: Option<(&mut [u8], bool)>, // (buffer, is_write)
     ) -> Result<(), BlockError> {
-        // One request at a time : bounce buffer, metadata frame and the
-        // completion flags are shared by all callers.  The guard is held
-        // across the completion wait, which is safe because the waiter
-        // sleeps (BlockingMutex) instead of spinning.
-        let _io_guard = self.io_lock.lock();
-
         // ── Metadata (pre-allocated, reused : no per-I/O alloc) ──────────
-        let meta_phys = self.meta_pool.phys();
+        let meta_phys = self.meta_pool.device();
         let meta_virt = self.meta_pool.virt();
         let status_off = self.meta_pool.status_offset();
 
@@ -438,7 +476,7 @@ impl VirtioBlockDevice {
         }
 
         // ── Data buffer (pool => fallback alloc) ──────────────────────────
-        let mut data_alloc: Option<(memory::PhysFrame, u8)> = None;
+        let mut data_alloc: Option<(memory::PhysFrame, u8, u64, usize)> = None;
         let mut dma_buf_virt: u64 = 0;
 
         let mut buffers = Vec::with_capacity(3);
@@ -463,12 +501,6 @@ impl VirtioBlockDevice {
         buffers.push((meta_phys + status_off, 1, true));
 
         // ── Submit ────────────────────────────────────────────────────────
-        // Clear the completion flags *before* ringing the doorbell: an IRQ
-        // arriving between submission and the wait would otherwise have its
-        // completion overwritten (lost wakeup => hang).
-        VIRTIO_BLK_DONE.store(false, Ordering::Release);
-        VIRTIO_BLK_ERROR.store(false, Ordering::Release);
-
         let mut queue = self.queue.lock();
         let token = match queue.add_buffer(&buffers) {
             Ok(t) => t,
@@ -489,6 +521,8 @@ impl VirtioBlockDevice {
 
         if has_data && crate::process::current_task_id().is_some() {
             // Task context: IRQ-driven via WaitQueue (avoids busy-polling).
+            VIRTIO_BLK_DONE.store(false, Ordering::Release);
+            VIRTIO_BLK_ERROR.store(false, Ordering::Release);
             VIRTIO_BLK_WQ.wait_until(|| {
                 if VIRTIO_BLK_DONE.load(Ordering::Acquire) {
                     VIRTIO_BLK_DONE.store(false, Ordering::Release);
@@ -570,10 +604,7 @@ impl BlockDevice for VirtioBlockDevice {
         if buf.len() < SECTOR_SIZE {
             return Err(BlockError::BufferTooSmall);
         }
-        // Transfer exactly one sector : the descriptor length is derived from
-        // the slice length, so passing the whole buffer would make the device
-        // read/write past the checked range.
-        self.do_request(RequestType::In, sector, Some((&mut buf[..SECTOR_SIZE], false)))
+        self.do_request(RequestType::In, sector, Some((buf, false)))
     }
 
     /// Writes sector.
@@ -587,9 +618,8 @@ impl BlockDevice for VirtioBlockDevice {
         // Use the writable alias path: do_request copies the data into the DMA
         // bounce buffer before issuing the command, so the const-to-mut cast is safe
         // (the buffer is never written from the CPU side during a write request).
-        let exact = &buf[..SECTOR_SIZE];
-        let buf_mut = exact.as_ptr() as *mut u8;
-        let buf_slice = unsafe { core::slice::from_raw_parts_mut(buf_mut, SECTOR_SIZE) };
+        let buf_mut = buf.as_ptr() as *mut u8;
+        let buf_slice = unsafe { core::slice::from_raw_parts_mut(buf_mut, buf.len()) };
         self.do_request(RequestType::Out, sector, Some((buf_slice, true)))
     }
 
@@ -606,7 +636,7 @@ impl BlockDevice for VirtioBlockDevice {
         if buf.len() < nbytes {
             return Err(BlockError::BufferTooSmall);
         }
-        self.do_request(RequestType::In, sector, Some((&mut buf[..nbytes], false)))
+        self.do_request(RequestType::In, sector, Some((buf, false)))
     }
 
     /// Write multiple sectors in a single I/O.
@@ -618,15 +648,26 @@ impl BlockDevice for VirtioBlockDevice {
         if buf.len() < nbytes {
             return Err(BlockError::BufferTooSmall);
         }
-        let exact = &buf[..nbytes];
-        let buf_mut = exact.as_ptr() as *mut u8;
-        let buf_slice = unsafe { core::slice::from_raw_parts_mut(buf_mut, nbytes) };
+        let buf_mut = buf.as_ptr() as *mut u8;
+        let buf_slice = unsafe { core::slice::from_raw_parts_mut(buf_mut, buf.len()) };
         self.do_request(RequestType::Out, sector, Some((buf_slice, true)))
     }
 
     /// Performs the sector count operation.
     fn sector_count(&self) -> u64 {
         self.capacity
+    }
+
+    /// Issues `VIRTIO_BLK_T_FLUSH` and waits for the device status byte.
+    ///
+    /// Without `VIRTIO_BLK_F_FLUSH` the device is specified to have no
+    /// volatile write-back cache, so there is nothing to make durable and the
+    /// call succeeds without touching the device.
+    fn flush(&self) -> Result<(), BlockError> {
+        if !self.has_flush {
+            return Ok(());
+        }
+        self.do_request(RequestType::Flush, 0, None)
     }
 }
 
@@ -640,7 +681,13 @@ static VIRTIO_BLOCK_IRQ: core::sync::atomic::AtomicU8 = core::sync::atomic::Atom
 /// Initialize VirtIO block device
 ///
 /// Scans PCI bus for VirtIO block devices and initializes the first one found.
+///
+/// Idempotent: `hardware::init()` and the component `storage_init` both call
+/// this, and a second probe would reset a live device.
 pub fn init() {
+    if !VIRTIO_BLOCK_PTR.load(Ordering::Acquire).is_null() {
+        return;
+    }
     log::info!("VirtIO-blk: Scanning for devices...");
 
     // Prefer strict class-based probe (mass storage), with fallback to

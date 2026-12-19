@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Support for the MADT ACPI table,
 //! which includes interrupt and multicore info.
 //! Inspired by Theseus OS.
@@ -39,6 +61,17 @@ pub struct MadtLocalApic {
     pub processor: u8,
     pub apic_id: u8,
     pub flags: u32,
+}
+
+/// MADT Local x2APIC entry (Type 9)
+#[derive(Copy, Clone, Debug, FromBytes)]
+#[repr(C, packed)]
+pub struct MadtLocalX2Apic {
+    _header: EntryRecord,
+    _reserved: u16,
+    pub x2apic_id: u32,
+    pub flags: u32,
+    pub processor_uid: u32,
 }
 
 /// MADT I/O APIC entry (Type 1)
@@ -88,7 +121,7 @@ pub struct MadtInfo {
 #[derive(Clone, Copy, Debug)]
 pub struct LocalApicEntry {
     pub processor: u8,
-    pub apic_id: u8,
+    pub apic_id: u32,
     pub flags: u32,
 }
 
@@ -198,8 +231,33 @@ pub fn parse_madt() -> Option<MadtInfo> {
                     } else {
                         info.local_apics[info.local_apic_count] = Some(LocalApicEntry {
                             processor: entry.processor,
-                            apic_id: entry.apic_id,
+                            apic_id: entry.apic_id as u32,
                             flags: entry.flags,
+                        });
+                        info.local_apic_count += 1;
+                    }
+                }
+            }
+            9 => {
+                if info.local_apic_count < info.local_apics.len() {
+                    let entry = unsafe { &*(offset as *const MadtLocalX2Apic) };
+                    // Copy the packed fields out before use: taking a reference
+                    // to a field of a `#[repr(C, packed)]` struct is UB.
+                    let x2apic_id = entry.x2apic_id;
+                    let processor_uid = entry.processor_uid;
+                    let flags = entry.flags;
+                    // Same enable semantics as Type 0: bit 0 set = enabled.
+                    if flags & 1 == 0 {
+                        log::info!(
+                            "MADT: skipping disabled Local x2APIC id={} processor={}",
+                            x2apic_id,
+                            processor_uid,
+                        );
+                    } else {
+                        info.local_apics[info.local_apic_count] = Some(LocalApicEntry {
+                            processor: processor_uid as u8,
+                            apic_id: x2apic_id,
+                            flags,
                         });
                         info.local_apic_count += 1;
                     }

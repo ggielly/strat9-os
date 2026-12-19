@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Timer Implementation
 //!
 //! Provides timer functionality for the kernel:
@@ -6,6 +28,22 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use x86_64::instructions::port::Port;
+
+/// Monotonic nanosecond clock shared by all CPUs.
+///
+/// Uses the TSC when the CPU advertises an invariant TSC; otherwise falls back
+/// to the BSP tick counter (coarse, and only as good as the BSP's timer).
+/// Scheduling decisions, wake deadlines and syscall timeouts must use this
+/// clock rather than the per-BSP `TICK_COUNT`.
+#[inline]
+pub fn monotonic_ns() -> u64 {
+    if super::boot_timestamp::tsc_is_invariant() {
+        super::boot_timestamp::elapsed_ns()
+    } else {
+        crate::process::scheduler::ticks()
+            .saturating_mul(NS_PER_TICK)
+    }
+}
 
 /// Kernel timer frequency in Hz.
 ///

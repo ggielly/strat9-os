@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Ring buffer for async I/O submission and completion.
 //!
 //! Each ring consists of two pages mapped into the owning process's address
@@ -56,6 +78,9 @@ pub struct Ring {
     pub cq_order: u8,
     /// Wait queue for tasks blocked on this ring.
     pub wq: crate::sync::WaitQueue,
+    /// Set by IPC v2 events when this ring has parked IPC operations; makes a
+    /// blocked `SYS_ASYNC_ENTER` return to retry them (`ipc::v2::async_ops`).
+    pub ipc_kick: AtomicU32,
 }
 
 impl Ring {
@@ -131,6 +156,7 @@ impl Ring {
             sq_order,
             cq_order,
             wq: crate::sync::WaitQueue::new(),
+            ipc_kick: AtomicU32::new(0),
         });
 
         let id = ring.id;
@@ -325,6 +351,10 @@ pub fn destroy_ring(id: u64) -> Result<(), RingError> {
     let mut guard = RING_REGISTRY.lock();
     if let Some(pos) = guard.iter().position(|r| r.id == id) {
         let ring = guard.remove(pos);
+        drop(guard);
+        // Parked IPC v2 operations die with the ring (pending calls are
+        // abandoned so late replies release their capabilities).
+        crate::ipc::v2::async_ops::drop_ring(id);
         ring.destroy();
         ring.wq.wake_all();
         crate::hardware::storage::ahci::discard_deferred_async_read_completions(id);

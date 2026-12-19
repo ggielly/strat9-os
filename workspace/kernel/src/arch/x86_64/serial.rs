@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 use core::{
     fmt,
     sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
@@ -7,6 +29,117 @@ use uart_16550::SerialPort;
 
 /// Global serial port instance
 static SERIAL1: Mutex<SerialPort> = Mutex::new(unsafe { SerialPort::new(0x3F8) });
+
+// Normal runtime output is bounded and asynchronous. Boot/panic keep their
+// synchronous path; a slow or disconnected UART must not stall the console.
+const TX_CHUNK_LEN: usize = 256;
+const TX_QUEUE_LEN: usize = 256;
+#[derive(Clone, Copy)]
+struct TxChunk {
+    bytes: [u8; TX_CHUNK_LEN],
+    len: usize,
+}
+impl TxChunk {
+    const EMPTY: Self = Self {
+        bytes: [0; TX_CHUNK_LEN],
+        len: 0,
+    };
+}
+#[expect(
+    deprecated,
+    reason = "bounded diagnostics allow drops and delayed dequeue"
+)]
+static TX_QUEUE: heapless::mpmc::Queue<TxChunk, TX_QUEUE_LEN> = heapless::mpmc::Queue::new();
+static ASYNC_OUTPUT: AtomicBool = AtomicBool::new(false);
+static TX_FORMAT: Mutex<()> = Mutex::new(());
+static TX_DROPPED: AtomicUsize = AtomicUsize::new(0);
+
+struct QueuedWriter {
+    chunk: TxChunk,
+}
+impl QueuedWriter {
+    fn flush(&mut self) -> fmt::Result {
+        if self.chunk.len != 0 {
+            let chunk = core::mem::replace(&mut self.chunk, TxChunk::EMPTY);
+            if TX_QUEUE.enqueue(chunk).is_err() {
+                TX_DROPPED.fetch_add(1, Ordering::Relaxed);
+                return Err(fmt::Error);
+            }
+        }
+        Ok(())
+    }
+    fn byte(&mut self, byte: u8) -> fmt::Result {
+        self.chunk.bytes[self.chunk.len] = byte;
+        self.chunk.len += 1;
+        if self.chunk.len == TX_CHUNK_LEN {
+            self.flush()?;
+        }
+        Ok(())
+    }
+}
+impl fmt::Write for QueuedWriter {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        for byte in text.bytes() {
+            // Match uart_16550::SerialPort::send's terminal translation.
+            match byte {
+                b'\n' => {
+                    self.byte(b'\r')?;
+                    self.byte(b'\n')?;
+                }
+                8 | 127 => {
+                    self.byte(8)?;
+                    self.byte(b' ')?;
+                    self.byte(8)?;
+                }
+                byte => self.byte(byte)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Number of runtime output chunks/format attempts dropped under saturation.
+pub fn dropped_output() -> usize {
+    TX_DROPPED.load(Ordering::Relaxed)
+}
+
+/// Drain bounded bursts without waiting for the UART or yielding under its lock.
+pub extern "C" fn serial_task_main() -> ! {
+    let mut chunk = TxChunk::EMPTY;
+    let mut offset = 0;
+    ASYNC_OUTPUT.store(true, Ordering::Release);
+    loop {
+        let mut did_work = false;
+        if !PANIC_IN_PROGRESS.load(Ordering::Relaxed) {
+            if let Some(mut port) = SERIAL1.try_lock() {
+                for _ in 0..TX_CHUNK_LEN {
+                    if offset == chunk.len {
+                        match TX_QUEUE.dequeue() {
+                            Some(next) => {
+                                chunk = next;
+                                offset = 0;
+                                did_work = true;
+                            }
+                            None => break,
+                        }
+                    }
+                    if port.try_send_raw(chunk.bytes[offset]).is_err() {
+                        break;
+                    }
+                    offset += 1;
+                    did_work = true;
+                }
+            }
+        }
+        if did_work {
+            crate::process::yield_task();
+        } else {
+            // No queued bytes: sleep until the next tick instead of polling
+            // the TX queue continuously.
+            crate::process::sleep_current_task_ticks(1);
+        }
+    }
+}
 
 /// Fixed-size buffer for kernel cmdline (up to 2KB).
 /// SAFETY: Written once during early boot (single-threaded, IRQs disabled),
@@ -242,17 +375,24 @@ impl<W: fmt::Write> fmt::Write for BootPrefixWriter<'_, W> {
 
 /// Initialize the serial port
 pub fn init() {
-    unsafe {
-        core::arch::asm!("out 0xe9, al", in("al") b'x', options(nomem, nostack));
-    }
-    SERIAL1.lock();
-    unsafe {
-        core::arch::asm!("out 0xe9, al", in("al") b'y', options(nomem, nostack));
-    }
-    SERIAL1.lock().init();
-    unsafe {
-        core::arch::asm!("out 0xe9, al", in("al") b'z', options(nomem, nostack));
-    }
+    // Configure COM1 as 8N1 @ 115200 in polled mode (no FIFO, no IRQs).
+    //
+    // We avoid `uart_16550::SerialPort::init()` here: its default setup enables
+    // the FIFO and the RX interrupt (IER=1 + MCR OUT2), which on QEMU leaves
+    // `LineStsFlags::OUTPUT_EMPTY` (THRE) never asserted, so every `send`
+    // spins forever in `retry_until_ok!`. Polled 8N1 matches the bootloader's
+    // working configuration and keeps THRE polling functional.
+    const COM1: u16 = 0x3F8;
+    let outb = |port: u16, val: u8| unsafe {
+        core::arch::asm!("out dx, al", in("dx") port, in("al") val, options(nomem, nostack));
+    };
+    outb(COM1 + 1, 0x00); // IER  = 0 : disable interrupts
+    outb(COM1 + 3, 0x80); // LCR  = DLAB
+    outb(COM1 + 0, 0x01); // DLL  = 1 -> 115200 baud
+    outb(COM1 + 1, 0x00); // DLM  = 0
+    outb(COM1 + 3, 0x03); // LCR  = 8N1, DLAB=0
+    outb(COM1 + 2, 0x00); // FCR  = 0 : no FIFO
+    outb(COM1 + 4, 0x03); // MCR  = DTR+RTS (no OUT2 => no IRQ to CPU)
 }
 
 /// Parse kernel cmdline from UEFI bootloader boot arguments.
@@ -347,7 +487,10 @@ pub fn _print(args: fmt::Arguments) {
     if PANIC_IN_PROGRESS.load(Ordering::Relaxed) {
         // SAFETY: In emergency mode, we bypass the mutex to ensure output.
         let mut port = unsafe { SerialPort::new(0x3F8) };
-        let _ = port.write_fmt(args);
+        let mut tee = crate::log_ring::TeeWriter::new(&mut port);
+        let _ = tee.write_fmt(args);
+        // Panic path: never spin on the ring lock.
+        let _ = crate::log_ring::try_push(tee.captured());
         return;
     }
 
@@ -356,18 +499,42 @@ pub fn _print(args: fmt::Arguments) {
         return;
     }
 
-    // Normal mode: Use try_lock to avoid deadlock in interrupt handlers.
-    crate::e9_println!("_print enter");
-    if let Some(mut port) = SERIAL1.try_lock() {
-        crate::e9_println!("_print locked");
-        let mut prefix_writer = BootPrefixWriter::new(&mut *port);
-        let mut writer = AnsiStylingWriter::new(&mut prefix_writer);
-        let _ = writer.write_fmt(args);
-        crate::e9_println!("_print written");
-        let _ = writer.finish();
-        prefix_writer.finish();
+    if ASYNC_OUTPUT.load(Ordering::Acquire) {
+        // Nonblocking even if interrupted while another formatter is active.
+        let Some(_format_guard) = TX_FORMAT.try_lock() else {
+            TX_DROPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let mut queued = QueuedWriter {
+            chunk: TxChunk::EMPTY,
+        };
+        let mut tee = crate::log_ring::TeeWriter::new(&mut queued);
+        {
+            let mut prefix_writer = BootPrefixWriter::new(&mut tee);
+            let mut writer = AnsiStylingWriter::new(&mut prefix_writer);
+            let _ = writer.write_fmt(args);
+            let _ = writer.finish();
+            prefix_writer.finish();
+        }
+        // Best-effort: logging must never block or panic on the ring.
+        let _ = crate::log_ring::try_push(tee.captured());
+        drop(tee);
+        let _ = queued.flush();
+        return;
     }
-    crate::e9_println!("_print exit");
+
+    // Early boot: no worker exists yet. Never block acquiring the port lock.
+    if let Some(mut port) = SERIAL1.try_lock() {
+        let mut tee = crate::log_ring::TeeWriter::new(&mut *port);
+        {
+            let mut prefix_writer = BootPrefixWriter::new(&mut tee);
+            let mut writer = AnsiStylingWriter::new(&mut prefix_writer);
+            let _ = writer.write_fmt(args);
+            let _ = writer.finish();
+            prefix_writer.finish();
+        }
+        let _ = crate::log_ring::try_push(tee.captured());
+    }
 }
 
 /// Print to serial port bypassing the shared mutex.
@@ -397,9 +564,13 @@ pub fn _print_force(args: fmt::Arguments) {
     let saved_flags = force_lock_acquire();
     // SAFETY: We hold `FORCE_LOCK` with IRQs disabled, giving exclusive UART access.
     let mut port = unsafe { SerialPort::new(0x3F8) };
-    let mut prefix_writer = BootPrefixWriter::new(&mut port);
-    let _ = prefix_writer.write_fmt(args);
-    prefix_writer.finish();
+    let mut tee = crate::log_ring::TeeWriter::new(&mut port);
+    {
+        let mut prefix_writer = BootPrefixWriter::new(&mut tee);
+        let _ = prefix_writer.write_fmt(args);
+        prefix_writer.finish();
+    }
+    let _ = crate::log_ring::try_push(tee.captured());
     // Release lock and restore RFLAGS (re-enables IRQs if they were on before).
     force_lock_release(saved_flags);
 }

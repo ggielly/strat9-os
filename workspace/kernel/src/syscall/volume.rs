@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Volume / block device syscall handlers.
 //!
 //! Implements sector-level read/write and info queries for storage volumes
@@ -29,6 +51,7 @@ impl VolumeDeviceRef {
         }
     }
 
+    #[allow(dead_code)] // Retained single-sector volume operation.
     fn read_sector(&self, sector: u64, buf: &mut [u8]) -> Result<(), SyscallError> {
         match self {
             VolumeDeviceRef::Virtio(dev) => {
@@ -40,6 +63,7 @@ impl VolumeDeviceRef {
         }
     }
 
+    #[allow(dead_code)] // Retained single-sector volume operation.
     fn write_sector(&self, sector: u64, buf: &[u8]) -> Result<(), SyscallError> {
         match self {
             VolumeDeviceRef::Virtio(dev) => {
@@ -189,7 +213,7 @@ pub fn sys_volume_write(
     // a single multi-sector write. This eliminates the per-sector
     // UserSliceRead + driver alloc/free overhead.
     let user = UserSliceRead::new(buf_ptr, nbytes)?;
-    let kbuf = user.read_to_vec();
+    let kbuf = user.read_to_vec()?;
     if kbuf.len() != nbytes {
         return Err(SyscallError::InvalidArgument);
     }

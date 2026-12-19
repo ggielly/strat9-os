@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 use alloc::{format, string::String};
 use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
@@ -82,11 +104,16 @@ impl<const N: usize> StackStr<N> {
 
 impl<const N: usize> core::fmt::Write for StackStr<N> {
     /// Writes str.
+    ///
+    /// Truncates at `N` bytes, backing off to a UTF-8 character boundary so
+    /// [`Self::as_str`] never produces an invalid `str` (that would be UB).
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        let bytes = s.as_bytes();
         let avail = N - self.len;
-        let n = bytes.len().min(avail);
-        self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+        let mut n = s.len().min(avail);
+        while n > 0 && !s.is_char_boundary(n) {
+            n -= 1;
+        }
+        self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
         self.len += n;
         Ok(())
     }
@@ -269,6 +296,11 @@ pub fn set_status_ip(ip: &str) {
 
 /// Performs the draw system status line operation.
 pub fn draw_system_status_line(theme: UiTheme) {
+    // Lite mode has no status strip: it repaints a full-width row on a timer,
+    // which is exactly the periodic framebuffer traffic we are avoiding.
+    if super::is_lite() {
+        return;
+    }
     let info = status_line_info();
     let tick = crate::process::scheduler::ticks();
     let render = StatusLineRender::new(&info.hostname, &info.ip, tick);
@@ -362,7 +394,7 @@ fn try_status_line_snapshot() -> Option<(
 
 /// Performs the maybe refresh system status line operation.
 pub fn maybe_refresh_system_status_line(theme: UiTheme) {
-    if !is_available() {
+    if !is_available() || super::is_lite() || !crate::vasistas_state::kernel_fb_allowed() {
         return;
     }
 
@@ -449,23 +481,29 @@ fn format_size_stack(bytes: usize) -> StackStr<16> {
 /// Performs the status line task main operation.
 pub extern "C" fn status_line_task_main() -> ! {
     let mut last_tick = 0u64;
-    let mut diag_counter = 0u64;
+    let mut last_beat_tick = 0u64;
     loop {
         let tick = crate::process::scheduler::ticks();
         // In quiet mode, skip all rendering and heartbeat output.
         if !crate::debug_cfg::is_quiet() && tick != last_tick {
             last_tick = tick;
+            // Fallback if creation of the dedicated console task failed.
+            if !crate::arch::x86_64::vgabuf::console_task_active() {
+                crate::arch::x86_64::vgabuf::vgabuf_flush_to_framebuffer();
+            }
             maybe_refresh_system_status_line(UiTheme::OCEAN_STATUS);
-            crate::arch::x86_64::vgabuf::vgabuf_flush_to_framebuffer();
         }
-        diag_counter += 1;
-        if !crate::debug_cfg::is_quiet() && diag_counter % 5000 == 0 {
+        // Heartbeat at most once per 3000 ticks (~30 s at 100 Hz). The old
+        // `diag_counter % 5000` fired every few milliseconds and flooded the
+        // serial line for no new evidence.
+        if !crate::debug_cfg::is_quiet() && tick.saturating_sub(last_beat_tick) >= 3000 {
+            last_beat_tick = tick;
             crate::serial_println!(
                 "[status-line] heartbeat tick={} vga={}",
                 tick,
                 is_available()
             );
         }
-        crate::process::yield_task();
+        crate::process::sleep_current_task_ticks(1);
     }
 }

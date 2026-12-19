@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 use alloc::{string::String, vec, vec::Vec};
 use core::fmt::Write;
 
@@ -133,12 +155,21 @@ impl NetworkStrate {
                     for (fid, listener) in self.tcp_listeners.iter() {
                         let socket = self.sockets.get::<tcp::Socket>(listener.socket);
                         let mode = if listener.auto_relisten { "auto" } else { "once" };
+                        let session = match listener.session {
+                            Some(handle) => {
+                                let s = self.sockets.get::<tcp::Socket>(handle);
+                                Self::tcp_state_name(s.state())
+                            }
+                            None => "none",
+                        };
                         let line = alloc::format!(
-                            "fid={} port={} state={} mode={}\n",
+                            "fid={} port={} state={} mode={} session={} backlog={}\n",
                             fid,
                             listener.port,
                             Self::tcp_state_name(socket.state()),
-                            mode
+                            mode,
+                            session,
+                            listener.backlog_len()
                         );
                         content.extend_from_slice(line.as_bytes());
                     }

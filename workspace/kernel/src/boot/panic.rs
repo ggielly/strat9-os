@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 use crate::arch::xshim::VirtAddr;
 use core::{
     panic::PanicInfo,
@@ -129,8 +151,12 @@ fn read_cr_regs() -> (u64, u64, u64, u64) {
 #[cfg(target_arch = "x86_64")]
 fn dump_backtrace() {
     crate::serial_println!("RSP=0x{:016X} RBP=0x{:016X}", read_rsp(), read_rbp());
+    dump_backtrace_from(read_rbp());
+}
+
+/// Walk a frame-pointer chain starting at `rbp`.
+pub(crate) fn dump_backtrace_from(mut rbp: u64) {
     crate::serial_println!("Backtrace (frame-pointer):");
-    let mut rbp = read_rbp();
     for i in 0..16 {
         if rbp == 0 || (rbp & 0x7) != 0 {
             crate::serial_println!("  #{:02}: stop (invalid rbp)", i);
@@ -252,6 +278,12 @@ fn dump_panic_info(info: &PanicInfo) {
     crate::serial_force_println!("CPU={}  CR0={:#X}  CR2={:#X}", cpu, cr0, cr2);
     crate::serial_force_println!("CR3={:#X}  CR4={:#X}", cr3, cr4);
     crate::serial_force_println!("RSP={:#018X}  RBP={:#018X}", rsp, rbp);
+    let (symbols_loaded, symbol_count) = super::symbols::status();
+    crate::serial_force_println!(
+        "Symbols: loaded={} entries={}",
+        symbols_loaded,
+        symbol_count
+    );
     crate::serial_force_println!("");
 
     // Backtrace
@@ -311,6 +343,35 @@ pub fn panic_handler(info: &PanicInfo) -> ! {
     crate::e9_println!("[panic] at {:?}", info.location());
     // 1. Emergency serial mode : serial_println! bypasses all locks.
     crate::arch::serial::enter_emergency_mode();
+
+    // 1b. Publish the *first* panic before anything that can allocate.
+    //
+    // `dump_panic_info()`/VGA formatting may heap-allocate.  If the panic
+    // happened while the buddy allocator lock was held (e.g. an invariant
+    // inside `alloc`/`free`), that allocation re-enters the allocator, trips
+    // the `ALLOC_IN_PROGRESS` guard and raises a second "Recursive allocation
+    // detected" panic.  The double-panic path used to be the only thing
+    // printed, hiding the real cause.  Emit it now, unconditionally and
+    // allocation-free, so the original message is always on the wire.
+    crate::serial_force_println!("\n[panic] {}", info.message());
+    if let Some(loc) = info.location() {
+        crate::serial_force_println!("[panic] at {}:{}", loc.file(), loc.line());
+    }
+
+    // 1c. If the fault happened inside the buddy allocator, do NOT run the
+    // full dump: it may allocate and re-enter the allocator (the source of the
+    // confusing "Recursive allocation detected" double panic).  The original
+    // message above is what matters; stop here with a minimal report.
+    if crate::memory::buddy::allocator_busy_on_this_cpu() {
+        crate::serial_force_println!(
+            "[panic] buddy allocator is busy on this CPU; skipping allocating dump \
+             (the message above is the original panic)"
+        );
+        crate::arch::smp::broadcast_panic_halt();
+        loop {
+            crate::arch::hlt();
+        }
+    }
 
     // 2. Guard against recursive panics.
     if PANIC_IN_PROGRESS.swap(true, Ordering::SeqCst) {

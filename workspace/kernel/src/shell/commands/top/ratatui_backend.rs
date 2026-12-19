@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 use crate::arch::vga::{self, RgbColor, TextAlign, TextOptions};
 use core::fmt;
 use ratatui::{
@@ -101,19 +123,27 @@ impl Strat9RatatuiBackend {
     }
 
     /// Performs the normalize symbol operation.
+    ///
+    /// The console font covers full box drawing, `█`, `░`, `▒`, `•` and arrows,
+    /// so those are kept verbatim; only characters the font cannot render fall
+    /// back to ASCII. (This used to force ASCII unconditionally, which turned
+    /// every gauge into `#` and every border into `+|-`.)
     fn normalize_symbol(symbol: &str) -> char {
         let ch = symbol.chars().next().unwrap_or(' ');
+        if ch == ' ' || vga::supports_char(ch) {
+            return ch;
+        }
         match ch {
-            // Box drawing fallback
-            '│' | '┃' => '|',
-            '─' | '━' => '-',
-            '┌' | '┐' | '└' | '┘' | '├' | '┤' | '┬' | '┴' | '┼' => '+',
-            // Block/shade fallback (used by gauges/progress)
-            '█' | '▇' | '▆' | '▅' | '▄' | '▃' | '▂' | '▁' | '░' | '▒' | '▓' => {
-                '#'
-            }
-            // Keep printable ASCII and Latin-1 letters/numbers as-is.
-            c if c.is_ascii_graphic() || c == ' ' => c,
+            // Unicode arrows/triangles: ASCII equivalents.
+            '▲' | '↑' => '^',
+            '▼' | '↓' | '▾' => 'v',
+            '►' | '▶' | '▸' | '→' => '>',
+            '◄' | '◀' | '◂' | '←' => '<',
+            // Sparkline levels the font does not have.
+            '▁' | '▂' | '▃' => '.',
+            '▄' | '▅' => ':',
+            '▆' | '▇' => '|',
+            c if c.is_ascii_graphic() => c,
             _ => '?',
         }
     }

@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 // USB HID (Human Interface Device) Driver
 // Supports boot protocol keyboards and mice
 //
@@ -13,10 +35,12 @@
 
 #![allow(dead_code)]
 
-use crate::arch::{keyboard, mouse};
+use crate::{
+    arch::{keyboard, mouse},
+    sync::SpinLock,
+};
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
-use spin::Mutex;
 
 pub const HID_BOOT_KEYBOARD: u8 = 0x01;
 pub const HID_BOOT_MOUSE: u8 = 0x02;
@@ -26,7 +50,10 @@ const MOUSE_REPORT_SIZE: usize = 4;
 
 #[derive(Clone, Copy, Debug)]
 pub struct KeyEvent {
+    /// PS/2 set-1 make code (without the 0x80 break bit).
     pub keycode: u8,
+    /// Preceded by an 0xE0 prefix (arrows, right Ctrl/Alt, ...).
+    pub extended: bool,
     pub pressed: bool,
     pub modifiers: u8,
 }
@@ -37,25 +64,6 @@ pub struct MouseEvent {
     pub dy: i8,
     pub dz: i8,
     pub buttons: u8,
-}
-
-const USB_TO_PS2: [u8; 128] = [
-    0x00, 0x00, 0x00, 0x00, 0x1C, 0x32, 0x21, 0x23, 0x1D, 0x24, 0x2B, 0x34, 0x33, 0x43, 0x35, 0x0E,
-    0x15, 0x16, 0x17, 0x1C, 0x18, 0x19, 0x14, 0x1A, 0x1B, 0x1D, 0x1E, 0x21, 0x22, 0x23, 0x24, 0x2B,
-    0x29, 0x2F, 0x2E, 0x30, 0x20, 0x31, 0x32, 0x33, 0x2C, 0x2D, 0x11, 0x12, 0x13, 0x3F, 0x3E, 0x46,
-    0x45, 0x5D, 0x4C, 0x36, 0x4A, 0x55, 0x37, 0x4E, 0x57, 0x5E, 0x5C, 0x41, 0x52, 0x4D, 0x4B, 0x5B,
-    0x5A, 0x69, 0x6A, 0x6B, 0x6C, 0x6D, 0x6E, 0x6F, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77,
-    0x78, 0x79, 0x7A, 0x7B, 0x7C, 0x7D, 0x7E, 0x7F, 0x80, 0x81, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-];
-
-fn usb_to_ps2(keycode: u8) -> u8 {
-    if keycode < USB_TO_PS2.len() as u8 {
-        USB_TO_PS2[keycode as usize]
-    } else {
-        0x00
-    }
 }
 
 pub struct HidKeyboard {
@@ -108,16 +116,33 @@ impl HidKeyboard {
             return;
         }
         let modifiers = report[0];
+        let old_modifiers = self.last_report[0];
+
+        // Modifier bits -> set-1 keys (so Shift/Ctrl/AltGr reach the decoder).
+        for (mask, key) in strat9_keymap::hid::HID_MODIFIERS {
+            let Some((extended, keycode)) = key else {
+                continue;
+            };
+            let (was, is) = (old_modifiers & mask != 0, modifiers & mask != 0);
+            if was != is {
+                self.event_queue.push(KeyEvent {
+                    keycode,
+                    extended,
+                    pressed: is,
+                    modifiers,
+                });
+            }
+        }
 
         for i in 2..8 {
-            let keycode = report[i];
-            if keycode == 0 {
+            let usage = report[i];
+            if usage == 0 || self.last_report[2..8].contains(&usage) {
                 continue;
             }
-            let was_pressed = self.last_report[2..8].contains(&keycode);
-            if !was_pressed {
+            if let Some((extended, keycode)) = strat9_keymap::hid::usage_to_set1(usage) {
                 self.event_queue.push(KeyEvent {
-                    keycode: usb_to_ps2(keycode),
+                    keycode,
+                    extended,
                     pressed: true,
                     modifiers,
                 });
@@ -125,19 +150,21 @@ impl HidKeyboard {
         }
 
         for i in 2..8 {
-            let keycode = self.last_report[i];
-            if keycode != 0 && !report[2..8].contains(&keycode) {
+            let usage = self.last_report[i];
+            if usage == 0 || report[2..8].contains(&usage) {
+                continue;
+            }
+            if let Some((extended, keycode)) = strat9_keymap::hid::usage_to_set1(usage) {
                 self.event_queue.push(KeyEvent {
-                    keycode: usb_to_ps2(keycode),
+                    keycode,
+                    extended,
                     pressed: false,
                     modifiers,
                 });
             }
         }
 
-        for i in 0..8 {
-            self.last_report[i] = report[i];
-        }
+        self.last_report.copy_from_slice(&report[..KBD_REPORT_SIZE]);
     }
 
     pub fn is_modifier_pressed(&self, modifier: u8) -> bool {
@@ -147,7 +174,7 @@ impl HidKeyboard {
     pub fn drain_into_unified(&mut self) {
         for ev in self.event_queue.drain(..) {
             #[cfg(target_arch = "x86_64")]
-            keyboard::inject_hid_scancode(ev.keycode, ev.pressed);
+            keyboard::inject_hid_scancode(ev.keycode, ev.extended, ev.pressed);
             #[cfg(not(target_arch = "x86_64"))]
             if ev.pressed {
                 keyboard::inject_hid_scancode(ev.keycode);
@@ -255,8 +282,8 @@ impl HidMouse {
     }
 }
 
-static KEYBOARDS: Mutex<Vec<Arc<Mutex<HidKeyboard>>>> = Mutex::new(Vec::new());
-static MICE: Mutex<Vec<Arc<Mutex<HidMouse>>>> = Mutex::new(Vec::new());
+static KEYBOARDS: SpinLock<Vec<Arc<SpinLock<HidKeyboard>>>> = SpinLock::new(Vec::new());
+static MICE: SpinLock<Vec<Arc<SpinLock<HidMouse>>>> = SpinLock::new(Vec::new());
 static HID_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 /// Devices found before the host controller was registered, drained in
@@ -292,12 +319,10 @@ pub fn queue_device(port: usize, slot_id: u8, dev_desc: &[u8; 18]) {
 
 pub fn enumerate_device(port: usize, slot_id: u8, dev_desc: &[u8; 18]) {
     let dev_class = dev_desc[4];
-    unsafe {
-        crate::e9_mark!(b'h');
-        crate::e9_mark!(dev_class);
-        crate::e9_mark!(dev_desc[6]);
-        crate::e9_mark!(b'\n');
-    }
+    crate::e9_mark!(b'h');
+    crate::e9_mark!(dev_class);
+    crate::e9_mark!(dev_desc[6]);
+    crate::e9_mark!(b'\n');
 
     if dev_class == 0x03 {
         let protocol = dev_desc[6];
@@ -358,12 +383,10 @@ pub fn enumerate_device(port: usize, slot_id: u8, dev_desc: &[u8; 18]) {
                                 if (ep_addr & 0x80) != 0 {
                                     let ep_num = ep_addr & 0x0F;
                                     let ep_type = 7;
-                                    unsafe {
-                                        crate::e9_mark!(b'K');
-                                        crate::e9_mark!(b'b');
-                                        crate::e9_mark!(b'0'+b_interface_protocol);
-                                        crate::e9_mark!(b'\n');
-                                    }
+                                    crate::e9_mark!(b'K');
+                                    crate::e9_mark!(b'b');
+                                    crate::e9_mark!(b'0' + b_interface_protocol);
+                                    crate::e9_mark!(b'\n');
 
                                     let setup_ok = controller
                                         .setup_endpoint(
@@ -375,20 +398,16 @@ pub fn enumerate_device(port: usize, slot_id: u8, dev_desc: &[u8; 18]) {
                                             0,
                                         )
                                         .is_ok();
-                                    unsafe {
-                                        crate::e9_mark!(b'K');
-                                        crate::e9_mark!(if setup_ok { b's' } else { b'S' });
-                                        crate::e9_mark!(b'\n');
-                                    }
+                                    crate::e9_mark!(b'K');
+                                    crate::e9_mark!(if setup_ok { b's' } else { b'S' });
+                                    crate::e9_mark!(b'\n');
 
                                     let buf_size = ep_max_packet as usize;
                                     let alloc_res = controller
                                         .alloc_interrupt_buffer(slot_id, ep_num, buf_size);
-                                    unsafe {
-                                        crate::e9_mark!(b'K');
-                                        crate::e9_mark!(if alloc_res.is_ok() { b'a' } else { b'A' });
-                                        crate::e9_mark!(b'\n');
-                                    }
+                                    crate::e9_mark!(b'K');
+                                    crate::e9_mark!(if alloc_res.is_ok() { b'a' } else { b'A' });
+                                    crate::e9_mark!(b'\n');
                                     if let Ok((_buf_virt, _buf_phys)) = alloc_res {
                                         if b_interface_protocol == 1 {
                                             let mut keyboard = HidKeyboard::new(
@@ -408,11 +427,11 @@ pub fn enumerate_device(port: usize, slot_id: u8, dev_desc: &[u8; 18]) {
                                                 ep_max_packet,
                                                 ep_interval
                                             );
-                                            KEYBOARDS.lock().push(Arc::new(Mutex::new(keyboard)));
-                                            unsafe {
-                                                crate::e9_mark!(b'B');
-                                                crate::e9_mark!(b'!');
-                                            }
+                                            KEYBOARDS
+                                                .lock()
+                                                .push(Arc::new(SpinLock::new(keyboard)));
+                                            crate::e9_mark!(b'B');
+                                            crate::e9_mark!(b'!');
 
                                             controller
                                                 .submit_interrupt_transfer(slot_id, ep_num)
@@ -435,11 +454,9 @@ pub fn enumerate_device(port: usize, slot_id: u8, dev_desc: &[u8; 18]) {
                                                 ep_max_packet,
                                                 ep_interval
                                             );
-                                            MICE.lock().push(Arc::new(Mutex::new(mouse_dev)));
-                                            unsafe {
-                                                crate::e9_mark!(b'M');
-                                                crate::e9_mark!(b'!');
-                                            }
+                                            MICE.lock().push(Arc::new(SpinLock::new(mouse_dev)));
+                                            crate::e9_mark!(b'M');
+                                            crate::e9_mark!(b'!');
 
                                             controller
                                                 .submit_interrupt_transfer(slot_id, ep_num)
@@ -509,11 +526,11 @@ pub unsafe fn receive_interrupt_report(slot_id: u8, ep_id: u8, buf: *const u8, l
     }
 }
 
-pub fn get_keyboard(index: usize) -> Option<Arc<Mutex<HidKeyboard>>> {
+pub fn get_keyboard(index: usize) -> Option<Arc<SpinLock<HidKeyboard>>> {
     KEYBOARDS.lock().get(index).cloned()
 }
 
-pub fn get_mouse(index: usize) -> Option<Arc<Mutex<HidMouse>>> {
+pub fn get_mouse(index: usize) -> Option<Arc<SpinLock<HidMouse>>> {
     MICE.lock().get(index).cloned()
 }
 

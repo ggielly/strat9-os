@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Kernel component declarations : Strat9-OS boot orchestration.
 //!
 //! Each function annotated with `#[component::init_component]` is registered
@@ -111,6 +133,17 @@ fn drivers_init() -> Result<(), ComponentInitError> {
     Ok(())
 }
 
+/// Bare-metal virtualization s9vm: capability detection then hardware
+/// activation on the boot CPU. The `bootstrap` stage runs after the frame
+/// allocator and paging, so the activation region can be allocated. Missing
+/// VT-x is never fatal.
+#[cfg(target_arch = "x86_64")]
+#[component::init_component(bootstrap, priority = 6, depends_on = [memory_init, arch_init, sync_init])]
+fn s9vm_init() -> Result<(), ComponentInitError> {
+    crate::s9vm::init();
+    Ok(())
+}
+
 // ============================================================================
 // Kthread stage : after SMP, in kernel-thread context
 // ============================================================================
@@ -159,19 +192,28 @@ fn pci_init() -> Result<(), ComponentInitError> {
 }
 
 /// Storage drivers (VirtIO block, AHCI, NVMe).
-///
-/// Initialised once by `hardware::init()` in the `pci_init` component
-/// (same stage, priority 0).  Re-running the probes here would create a
-/// second controller/device instance for the same hardware.
-#[component::init_component(hardware, priority = 1, depends_on = pci_init)]
+#[component::init_component(hardware, priority = 2, depends_on = pci_init)]
 fn storage_init() -> Result<(), ComponentInitError> {
+    if !crate::debug_cfg::STORAGE_ENABLED {
+        log::warn!("[component] Storage init disabled (STORAGE_ENABLED=false)");
+        return Ok(());
+    }
+    crate::hardware::storage::virtio_block::init();
+    crate::hardware::storage::ahci::init();
+    crate::hardware::storage::nvme::init();
     log::info!("[component] Storage drivers initialized");
     Ok(())
 }
 
 /// Network drivers (VirtIO net, E1000).
+///
+/// Real probe already ran in `pci_init` → `hardware::init()` → `nic::init()`.
+/// This stage only confirms the registry is populated.
 #[component::init_component(hardware, priority = 1, depends_on = pci_init)]
 fn nic_init() -> Result<(), ComponentInitError> {
+    if crate::hardware::nic::list_interfaces().is_empty() {
+        crate::hardware::nic::virtio_net::init();
+    }
     log::info!("[component] Network drivers initialized");
     Ok(())
 }
@@ -179,13 +221,15 @@ fn nic_init() -> Result<(), ComponentInitError> {
 /// Timer subsystem (HPET, RTC, APIC timer start).
 #[component::init_component(hardware, priority = 2, depends_on = pci_init)]
 fn timer_init() -> Result<(), ComponentInitError> {
+    crate::hardware::timer::init();
     log::info!("[component] Timer subsystem initialized");
     Ok(())
 }
 
 /// USB controllers (xHCI, EHCI, UHCI).
-#[component::init_component(hardware, priority = 2, depends_on = pci_init)]
+#[component::init_component(hardware, priority = 0, depends_on = pci_init)]
 fn usb_init() -> Result<(), ComponentInitError> {
+    crate::hardware::usb::init();
     log::info!("[component] USB controllers initialized");
     Ok(())
 }

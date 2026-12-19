@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! PCI syscall handlers.
 //!
 //! Provides userspace PCI enumeration and configuration space access.
@@ -6,6 +28,7 @@ use super::error::SyscallError;
 use crate::{
     arch::pci,
     memory::{UserSliceRead, UserSliceWrite},
+    silo,
 };
 
 /// PCI match flags for probe criteria.
@@ -116,9 +139,20 @@ pub fn sys_pci_enum(
     };
 
     let devices = pci::probe_all(criteria);
+    let pci_filter = silo::grant::current_task_pci_filter();
     let count = core::cmp::min(devices.len(), max_entries);
     let mut out = alloc::vec::Vec::<PciDeviceInfoAbi>::with_capacity(count);
-    for dev in devices.into_iter().take(count) {
+    for dev in devices.into_iter() {
+        if let Some(ids) = &pci_filter {
+            let packed =
+                silo::grant::packed_pci(dev.address.bus, dev.address.device, dev.address.function);
+            if !ids.contains(&packed) {
+                continue;
+            }
+        }
+        if out.len() >= max_entries {
+            break;
+        }
         out.push(PciDeviceInfoAbi {
             address: PciAddressAbi {
                 bus: dev.address.bus,
@@ -149,10 +183,17 @@ pub fn sys_pci_enum(
     Ok(out.len() as u64)
 }
 
+/// SYS_PCI_RESCAN: invalidate the cached inventory and re-enumerate.
+pub fn sys_pci_rescan() -> Result<u64, SyscallError> {
+    crate::silo::require_silo_admin()?;
+    Ok(pci::rescan() as u64)
+}
+
 /// SYS_PCI_CFG_READ: read from PCI configuration space.
 pub fn sys_pci_cfg_read(addr_ptr: u64, offset: u64, width: u64) -> Result<u64, SyscallError> {
     crate::silo::enforce_hardware_for_current_task(crate::silo::HardwareMode::IO)?;
     let dev_addr = read_pci_address(addr_ptr)?;
+    silo::grant::check_current_task_pci(dev_addr.bus, dev_addr.device, dev_addr.function)?;
     let off = u8::try_from(offset).map_err(|_| SyscallError::InvalidArgument)?;
     let w = u8::try_from(width).map_err(|_| SyscallError::InvalidArgument)?;
     if !matches!(w, 1 | 2 | 4) {
@@ -185,6 +226,7 @@ pub fn sys_pci_cfg_write(
 ) -> Result<u64, SyscallError> {
     crate::silo::enforce_hardware_for_current_task(crate::silo::HardwareMode::IO)?;
     let dev_addr = read_pci_address(addr_ptr)?;
+    silo::grant::check_current_task_pci(dev_addr.bus, dev_addr.device, dev_addr.function)?;
     let off = u8::try_from(offset).map_err(|_| SyscallError::InvalidArgument)?;
     let w = u8::try_from(width).map_err(|_| SyscallError::InvalidArgument)?;
     if !matches!(w, 1 | 2 | 4) {

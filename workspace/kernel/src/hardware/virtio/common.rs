@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Common VirtIO infrastructure
 //!
 //! Provides virtqueue management and device initialization logic
@@ -77,6 +99,14 @@ pub struct Virtqueue {
 
     /// Physical address of used ring
     used_area: u64,
+    /// Total size of the contiguous vring allocation.
+    ring_size: usize,
+    /// Device-visible address of the descriptor table (IOVA when translated).
+    desc_area_dev: u64,
+    /// Device-visible address of the available ring.
+    avail_area_dev: u64,
+    /// Device-visible address of the used ring.
+    used_area_dev: u64,
 
     /// Virtual address of descriptor table
     desc_ptr: *mut VirtqDesc,
@@ -186,6 +216,10 @@ impl Virtqueue {
             desc_area: desc_phys,
             avail_area: avail_phys,
             used_area: used_phys,
+            ring_size: total_size,
+            desc_area_dev: desc_phys,
+            avail_area_dev: avail_phys,
+            used_area_dev: used_phys,
             desc_ptr,
             avail_ptr,
             avail_ring_ptr,
@@ -201,6 +235,31 @@ impl Virtqueue {
     /// Get the physical address of the descriptor table
     pub fn desc_area(&self) -> u64 {
         self.desc_area
+    }
+
+    /// Physical base of the whole contiguous vring allocation.
+    pub fn ring_phys(&self) -> u64 {
+        self.desc_area
+    }
+
+    /// Size of the contiguous vring allocation.
+    pub fn ring_size(&self) -> usize {
+        self.ring_size
+    }
+
+    /// Set the device-visible addresses after an IOMMU mapping.
+    ///
+    /// The three rings live in one contiguous allocation, so callers map the
+    /// whole allocation and pass `physical + delta` for each part.
+    pub fn set_device_addresses(&mut self, desc: u64, avail: u64, used: u64) {
+        self.desc_area_dev = desc;
+        self.avail_area_dev = avail;
+        self.used_area_dev = used;
+    }
+
+    /// Device-visible descriptor table address.
+    pub fn desc_area_dev(&self) -> u64 {
+        self.desc_area_dev
     }
 
     /// Get the physical address of the available ring
@@ -396,6 +455,12 @@ pub struct VirtioDevice {
 
     /// I/O base address (BAR0 for legacy devices)
     pub io_base: u16,
+
+    /// Offset of the device-specific configuration inside BAR0.
+    ///
+    /// Fixed at `VIRTIO_PCI_CONFIG_OFF` (0x14) by the spec, but exposed so a hypervisor
+    /// quirk can be handled without moving the common-config registers.
+    cfg_offset: u16,
 }
 
 impl VirtioDevice {
@@ -416,7 +481,26 @@ impl VirtioDevice {
         pci_dev.enable_io_space();
         pci_dev.enable_bus_master();
 
-        Ok(Self { pci_dev, io_base })
+        Ok(Self {
+            pci_dev,
+            io_base,
+            cfg_offset: 0x14, // VIRTIO_PCI_CONFIG_OFF
+        })
+    }
+
+    /// Current device-specific configuration offset inside BAR0.
+    pub fn cfg_offset(&self) -> u16 {
+        self.cfg_offset
+    }
+
+    /// Override the device-specific configuration offset.
+    pub fn set_cfg_offset(&mut self, offset: u16) {
+        self.cfg_offset = offset;
+    }
+
+    /// Read a 16-bit value from the **device-specific** configuration.
+    pub fn read_cfg_u16(&self, offset: u16) -> u16 {
+        self.read_reg_u16(self.cfg_offset + offset)
     }
 
     /// Read an 8-bit value from a device register
@@ -514,7 +598,7 @@ impl VirtioDevice {
         }
 
         // Set queue addresses (page-aligned physical addresses >> 12)
-        let desc_pfn = (queue.desc_area() >> 12) as u32;
+        let desc_pfn = (queue.desc_area_dev() >> 12) as u32;
         self.write_reg_u32(8, desc_pfn); // VIRTIO_PCI_QUEUE_PFN
 
         log::info!(

@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Actual GOP geometry and page-table construction with synthetic physical
 //! addresses. These tests do not execute firmware or privileged instructions.
 #![allow(dead_code)]
@@ -22,6 +44,8 @@ use page_tables::{
 
 const NX: u64 = 1 << 63;
 const UC: u64 = 0x18;
+const HUGE: u64 = 0x80;
+const HUGE_PAGE: u64 = 2 * 1024 * 1024;
 const ADDRESS: u64 = 0x000F_FFFF_FFFF_F000;
 const ARENA: u64 = 0x2000_0000;
 const EMPTY: PhysicalRange = PhysicalRange { base: 0, size: 0 };
@@ -81,6 +105,7 @@ fn plan(image: &Elf64Info) -> MappingPlan<'_> {
         write_back: &WB,
         framebuffer: EMPTY,
         environment: EMPTY,
+        guards: &[],
     }
 }
 
@@ -241,13 +266,11 @@ fn ram_and_mmio_are_nx_with_consistent_cache_selectors() {
             assert_eq!(walk(&words, virtual_addr).unwrap().1, 3 | NX | UC);
         }
     }
-    // Adjacent WB RAM keeps its original policy; no entire 2 MiB region is
-    // retyped. The neighbour may be covered by a 2 MiB leaf, whose HUGE bit
-    // is an encoding marker, not a memory policy: compare policy bits only.
-    assert_eq!(
-        walk(&words, HHDM_OFFSET + fb.base - PAGE_SIZE).unwrap().1 & (3 | NX | UC),
-        3 | NX
-    );
+    // Adjacent WB RAM keeps its original policy; no entire 2 MiB region is retyped.
+    let (_, adjacent_flags, adjacent_size) =
+        walk(&words, HHDM_OFFSET + fb.base - PAGE_SIZE).unwrap();
+    assert_eq!(adjacent_flags & !HUGE, 3 | NX);
+    assert_eq!(adjacent_size, HUGE_PAGE);
 }
 
 #[test]

@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Per-CPU data (x86_64)
 //!
 //! Minimal per-CPU tracking for SMP bring-up. This keeps CPU identity,
@@ -8,17 +30,27 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 /// Maximum number of CPUs supported for now.
 pub const MAX_CPUS: usize = 32;
 
+// Several per-CPU bitmasks (online mask, affinity masks, TLB target sets) are
+// `u64` and shifted by CPU index: exceeding 64 CPUs would silently corrupt
+// them (shift overflow) instead of failing loudly.
+const _: () = assert!(MAX_CPUS <= 64);
+
 /// Offsets used by the SYSCALL entry (must match `PerCpuArch` layout).
 /// Note: cpu_index is at offset 0 (8 bytes).
 pub const USER_RSP_OFFSET: usize = 8;
 pub const KERNEL_RSP_OFFSET: usize = 16;
+pub const PREEMPT_COUNT_OFFSET: usize = 24;
 
 /// Minimal per-CPU block accessed from assembly via GS base.
 ///
 /// **Layout invariant** (`#[repr(C)]`):
-/// - `cpu_index` at offset  0 (8 bytes) : read by assembly as `gs:[0]`
-/// - `user_rsp`  at offset  8 (8 bytes)
-/// - `kernel_rsp` at offset 16 (8 bytes)
+/// - `cpu_index`    at offset  0 (8 bytes) : read by assembly as `gs:[0]`
+/// - `user_rsp`     at offset  8 (8 bytes)
+/// - `kernel_rsp`   at offset 16 (8 bytes)
+/// - `preempt_count` at offset 24 (4 bytes) : touched by `inc`/`dec`/`mov`
+///   through `gs:[24]`, so a single GS-relative instruction always hits the
+///   executing CPU's own counter even if an IRQ migrates the task between two
+///   Rust statements.
 ///
 /// `AtomicU64` is `#[repr(C, align(8))]` and has the same size/alignment as
 /// `u64`, so the offsets declared in `USER_RSP_OFFSET`/`KERNEL_RSP_OFFSET` are
@@ -34,13 +66,20 @@ pub struct PerCpuArch {
     pub cpu_index: AtomicU64, // offset 0 : read by assembly: `mov rax, gs:[0]`
     pub user_rsp: AtomicU64,   // offset 8
     pub kernel_rsp: AtomicU64, // offset 16
+    /// Preemption-disable depth counter (offset 24).
+    ///
+    /// Lives in the arch block so it is reachable GS-relative: `inc`/`dec`
+    /// through `gs:[PREEMPT_COUNT_OFFSET]` are atomic with respect to task
+    /// migration (the segment base is re-read for the executing CPU).
+    pub preempt_count: AtomicU32, // offset 24
 }
 
 const _: () = assert!(core::mem::offset_of!(PerCpuArch, user_rsp) == USER_RSP_OFFSET);
 const _: () = assert!(core::mem::offset_of!(PerCpuArch, kernel_rsp) == KERNEL_RSP_OFFSET);
+const _: () = assert!(core::mem::offset_of!(PerCpuArch, preempt_count) == PREEMPT_COUNT_OFFSET);
 
 /// Per-CPU state.
-#[repr(C)]
+#[repr(C, align(64))]
 pub struct PerCpu {
     pub arch: PerCpuArch,
     present: AtomicBool,
@@ -48,19 +87,17 @@ pub struct PerCpu {
     apic_id: AtomicU32,
     kernel_stack_top: AtomicU64,
     tlb_ready: AtomicBool,
-    /// Preemption-disable depth counter.
-    /// When > 0, `maybe_preempt()` and `yield_task()` are no-ops on this CPU.
-    pub preempt_count: AtomicU32,
-    /// Fast signal-pending hint for the current CPU.
+    /// Fast signal-pending hint for the current CPU, tagged with the target
+    /// task id.
     ///
-    /// Set by `send_signal` when a signal targets the task currently running
-    /// on this CPU. Checked by the syscall dispatcher to avoid the expensive
-    /// `current_task_clone()` + scheduler lock when no signal is pending.
+    /// Encoding: `(task_id << 1) | 1`; `0` means "no hint". Tagging lets the
+    /// syscall dispatcher attribute the hint to a specific task instead of
+    /// re-checking whatever task happens to be running on this CPU.
     ///
-    /// AtomicU32 (not AtomicBool) for better cache-line performance.
-    ///
-    /// NOTE TODO : the extra bits are reserved for future fast-pending flags.
-    pub signal_pending: AtomicU32,
+    /// Set by `send_signal` when a signal targets the task last seen on this
+    /// CPU. Checked by the syscall dispatcher to avoid the expensive
+    /// `current_task_id_try()` + scheduler lock when no signal is pending.
+    pub signal_pending: AtomicU64,
 }
 
 impl PerCpu {
@@ -71,14 +108,14 @@ impl PerCpu {
                 cpu_index: AtomicU64::new(0),
                 user_rsp: AtomicU64::new(0),
                 kernel_rsp: AtomicU64::new(0),
+                preempt_count: AtomicU32::new(0),
             },
             present: AtomicBool::new(false),
             online: AtomicBool::new(false),
             apic_id: AtomicU32::new(0),
             kernel_stack_top: AtomicU64::new(0),
             tlb_ready: AtomicBool::new(false),
-            preempt_count: AtomicU32::new(0),
-            signal_pending: AtomicU32::new(0),
+            signal_pending: AtomicU64::new(0),
         }
     }
 
@@ -94,6 +131,12 @@ impl PerCpu {
 }
 
 static CPU_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Bitmask of CPU indices that are currently online (MAX_CPUS = 32 bits).
+///
+/// Indices are assigned in MADT order at registration time, *before* an AP is
+/// known to have booted, so the set of online indices can be sparse. Consumers
+/// must iterate this mask instead of assuming `0..cpu_count()` is all online.
+static ONLINE_MASK: AtomicU64 = AtomicU64::new(0);
 static PERCPU: [PerCpu; MAX_CPUS] = [const { PerCpu::new() }; MAX_CPUS];
 
 /// Set to `true` once the BSP has called `init_gs_base`.
@@ -119,6 +162,8 @@ pub fn init_boot_cpu(apic_id: u32) -> usize {
     cpu.arch.cpu_index.store(0, Ordering::Release);
     cpu.tlb_ready.store(false, Ordering::Release);
     CPU_COUNT.store(1, Ordering::Release);
+    // BSP is always online; publish via the handshake mask as well.
+    ONLINE_MASK.fetch_or(1, Ordering::SeqCst);
     0
 }
 
@@ -142,6 +187,10 @@ pub fn register_cpu(apic_id: u32) -> Option<usize> {
 }
 
 /// Mark a CPU as online by APIC ID.
+///
+/// Publication uses a `SeqCst` OR on `ONLINE_MASK` so it forms a handshake with
+/// the BSP's `SeqCst` boot-window close: the BSP either observes this CPU as
+/// online, or this CPU observes the closed window and revokes its own bit.
 pub fn mark_online_by_apic(apic_id: u32) -> Option<usize> {
     for (idx, cpu) in PERCPU.iter().enumerate() {
         if cpu.present.load(Ordering::Acquire) && cpu.apic_id.load(Ordering::Acquire) == apic_id {
@@ -149,10 +198,55 @@ pub fn mark_online_by_apic(apic_id: u32) -> Option<usize> {
             cpu.tlb_ready.store(false, Ordering::Release);
             // Re-confirm index in arch block (no-op if already set, safe to repeat).
             cpu.arch.cpu_index.store(idx as u64, Ordering::Release);
+            ONLINE_MASK.fetch_or(1u64 << idx, Ordering::SeqCst);
             return Some(idx);
         }
     }
     None
+}
+
+/// Returns `true` iff CPU `index` is present and currently published online.
+pub fn is_online(index: usize) -> bool {
+    if index >= MAX_CPUS {
+        return false;
+    }
+    if !PERCPU[index].present.load(Ordering::Acquire) {
+        return false;
+    }
+    ONLINE_MASK.load(Ordering::Acquire) & (1u64 << index) != 0
+}
+
+/// Number of currently online CPUs (popcount of the online mask).
+pub fn online_count() -> usize {
+    ONLINE_MASK.load(Ordering::Acquire).count_ones() as usize
+}
+
+/// Revoke the online bit for `index` (used by an AP that lost the boot race).
+pub fn clear_online(index: usize) {
+    if index >= MAX_CPUS {
+        return;
+    }
+    ONLINE_MASK.fetch_and(!(1u64 << index), Ordering::SeqCst);
+    PERCPU[index].online.store(false, Ordering::Release);
+}
+
+/// Fill `out` with online CPU indices in ascending order; returns the count.
+///
+/// Indices are sparse: callers must not assume the first `count` slots of
+/// `0..cpu_count()` are the online ones.
+pub fn online_cpu_indices(out: &mut [usize]) -> usize {
+    let mask = ONLINE_MASK.load(Ordering::Acquire);
+    let mut count = 0;
+    for idx in 0..MAX_CPUS {
+        if mask & (1u64 << idx) != 0 && is_online(idx) {
+            if count == out.len() {
+                break;
+            }
+            out[count] = idx;
+            count += 1;
+        }
+    }
+    count
 }
 
 /// Set the per-CPU kernel stack top for the given CPU index.
@@ -234,41 +328,93 @@ pub fn get_cpu_count() -> usize {
 /// Increment the preemption-disable depth for the current CPU.
 /// When depth > 0, the scheduler will not preempt this CPU.
 ///
-/// Safe to call from any Ring-0 context **after** `init_gs_base` has run on
-/// this CPU.  If called before GS is initialised (early boot), `current_cpu_index`
-/// returns 0, which is always the BSP slot.  On the BSP itself that is correct;
-/// on an AP before its GS base is set the call is a no-op because the AP's
-/// scheduler is not yet running : incrementing slot 0 would be wrong, so we
-/// verify the GS index matches the slot we are about to touch.
+/// The counter lives at `gs:[PREEMPT_COUNT_OFFSET]`, so the increment is a
+/// single GS-relative instruction: an IRQ arriving just before it cannot make
+/// the task migrate and bump *another* CPU's counter (the segment base is
+/// resolved for whichever task/CPU actually executes the `inc`).
+///
+/// Early boot is a no-op: before `init_gs_base` the GS base is 0, so the
+/// instruction would fault. APs call `init_gs_base` before any preempt op.
 #[inline]
 pub fn preempt_disable() {
-    let idx = current_cpu_index();
-    // SAFETY: idx is clamped to [0, MAX_CPUS-1] by current_cpu_index().
-    // Additional guard: if GS is not yet set on this CPU, cpu_index will be
-    // the BSP's slot (0).  Skip if the slot's stored cpu_index disagrees with
-    // idx : that means GS isn't set here yet.
-    if PERCPU[idx].arch.cpu_index.load(Ordering::Relaxed) as usize == idx {
-        PERCPU[idx].preempt_count.fetch_add(1, Ordering::Relaxed);
+    if !BSP_GS_INITIALIZED.load(Ordering::Acquire) {
+        return;
+    }
+    // SAFETY: GS base points at `PERCPU[current].arch` (offset 24 is the
+    // preempt_count field, guaranteed by the layout asserts above). Prereq
+    // `BSP_GS_INITIALIZED` => every CPU running kernel code has GS set.
+    // `inc` on a GS-relative u32 is atomic wrt task migration.
+    unsafe {
+        core::arch::asm!(
+            "inc dword ptr gs:[{off}]",
+            off = const PREEMPT_COUNT_OFFSET,
+            options(nostack),
+        );
     }
 }
 
 /// Decrement the preemption-disable depth for the current CPU.
 /// Must be paired with exactly one prior call to `preempt_disable`.
 ///
-/// Includes an underflow guard: if the counter is already 0 (mismatched call),
-/// the decrement is skipped and a warning is emitted rather than letting u32
-/// wrap to u32::MAX and disabling the scheduler permanently.
+/// The decrement is a single `lock xadd` on `gs:[PREEMPT_COUNT_OFFSET]`, which
+/// atomically returns the old value and subtracts one: an IRQ cannot migrate
+/// the task between the read and the write, so the counter always belongs to
+/// the CPU that actually executes the instruction.
+///
+/// Underflow guard: if the counter is already 0 (mismatched call), the
+/// decrement is skipped and a warning is emitted rather than letting u32 wrap
+/// to u32::MAX and disabling the scheduler permanently.
+///
+/// When the depth reaches 0, a reschedule that was requested while preemption
+/// was disabled is serviced immediately via `maybe_preempt()`; otherwise the
+/// request would sit pending until the next timer tick.
 #[inline]
 pub fn preempt_enable() {
-    let idx = current_cpu_index();
-    if PERCPU[idx].arch.cpu_index.load(Ordering::Relaxed) as usize == idx {
-        // Load first: prevent wrapping from 0 to u32::MAX.
-        let prev = PERCPU[idx].preempt_count.load(Ordering::Relaxed);
-        if prev > 0 {
-            PERCPU[idx].preempt_count.fetch_sub(1, Ordering::Relaxed);
-        } else {
-            // Mismatched preempt_enable : log and leave count at 0.
-            log::warn!("preempt_enable: underflow on CPU {} (mismatched call)", idx);
+    if !BSP_GS_INITIALIZED.load(Ordering::Acquire) {
+        return;
+    }
+    // Single atomic read-modify-write: `lock xadd` returns the old value in
+    // `prev` and subtracts one in the same uninterruptible operation, so an
+    // IRQ cannot migrate the task between the read and the write.
+    let mut prev: u32 = u32::MAX; // -1
+                                  // SAFETY: see `preempt_disable`; the field is a plain u32 in the arch
+                                  // block and the GS base is valid on this CPU.
+    unsafe {
+        core::arch::asm!(
+            "lock xadd dword ptr gs:[{off}], {p:e}",
+            p = inout(reg) prev,
+            off = const PREEMPT_COUNT_OFFSET,
+            options(nostack),
+        );
+    }
+    if prev == 0 {
+        // Mismatched preempt_enable : undo the wrap (u32::MAX -> 0) and log.
+        // Locked like the xadd above so a timer IRQ cannot interleave with it.
+        unsafe {
+            core::arch::asm!(
+                "lock inc dword ptr gs:[{off}]",
+                off = const PREEMPT_COUNT_OFFSET,
+                options(nostack),
+            );
+        }
+        log::warn!(
+            "preempt_enable: underflow on CPU {} (mismatched call)",
+            current_cpu_index()
+        );
+        return;
+    }
+    let next = prev - 1;
+    if next == 0 {
+        // Leaving the critical section with no nested guards left: honour any
+        // reschedule requested while preemption was disabled. Only do so when
+        // IRQs are enabled on this CPU: a `PreemptDisabled` guard can be
+        // dropped from inside an `IrqDisabled` critical section (page-fault
+        // handler, spinlock protecting shared state), and switching tasks
+        // there would leave the outgoing task holding a lock the next task
+        // may need on the same CPU (self-deadlock). The pending reschedule
+        // stays recorded and is serviced at the next safe point.
+        if crate::arch::interrupts_enabled() {
+            crate::process::scheduler::maybe_preempt();
         }
     }
 }
@@ -277,11 +423,11 @@ pub fn preempt_enable() {
 /// (preempt_count == 0).
 #[inline]
 pub fn is_preemptible() -> bool {
-    let idx = current_cpu_index();
-    if PERCPU[idx].arch.cpu_index.load(Ordering::Relaxed) as usize != idx {
-        return true; // Early boot: no scheduler active, preemption is allowed.
-    }
-    PERCPU[idx].preempt_count.load(Ordering::Relaxed) == 0
+    PERCPU[current_cpu_index()]
+        .arch
+        .preempt_count
+        .load(Ordering::Relaxed)
+        == 0
 }
 
 /// Get the APIC ID for a given CPU index, or `None` if not present.
@@ -327,7 +473,11 @@ pub fn current_cpu_index() -> usize {
                 idx = out(reg) idx,
                 options(nostack, preserves_flags, readonly),
             );
-            return (idx as usize).min(MAX_CPUS - 1);
+            let idx = idx as usize;
+            // A bogus GS value must never steer a per-CPU access: report it in
+            // debug builds and fall back to the boot CPU slot in release.
+            debug_assert!(idx < MAX_CPUS, "GS cpu_index {} out of range", idx);
+            return if idx < MAX_CPUS { idx } else { 0 };
         }
 
         // Slow path: early boot : GS not yet set on any CPU.
@@ -354,7 +504,13 @@ pub fn current_cpu_index() -> usize {
             idx = out(reg) idx,
             options(nostack, preserves_flags, readonly),
         );
-        (idx as usize).min(MAX_CPUS - 1)
+        let idx = idx as usize;
+        debug_assert!(idx < MAX_CPUS, "GS cpu_index {} out of range", idx);
+        if idx < MAX_CPUS {
+            idx
+        } else {
+            0
+        }
     }
 }
 
@@ -375,9 +531,16 @@ pub fn percpu() -> &'static [PerCpu; MAX_CPUS] {
 }
 
 /// Mark current CPU as ready to handle TLB shootdown IPIs.
+///
+/// Ordering matters: publish readiness with `Release`, then a `SeqCst` fence,
+/// then flush the local TLB. Any page-table modification made before
+/// readiness was published is guaranteed visible and flushed before the CPU
+/// can acknowledge a shootdown.
 pub fn mark_tlb_ready_current() {
     let idx = current_cpu_index();
     PERCPU[idx].tlb_ready.store(true, Ordering::Release);
+    core::sync::atomic::fence(Ordering::SeqCst);
+    crate::arch::x86_64::tlb::flush_local_all();
 }
 
 /// Returns true iff CPU `index` is online and ready for TLB shootdown.
@@ -394,23 +557,80 @@ pub fn tlb_ready(index: usize) -> bool {
 
 // ========== Fast signal-pending hint ==========
 
-/// Set the `signal_pending` flag for the current CPU.
-///
-/// Called by `send_signal` when a signal targets the task running on this CPU.
-/// The syscall dispatcher checks this flag to avoid the expensive scheduler
-/// lock when no signal is pending.
+/// Encode a task id into the tagged hint word (bit 0 set = valid hint).
 #[inline]
-pub fn set_signal_pending_current() {
-    let idx = current_cpu_index();
-    PERCPU[idx].signal_pending.store(1, Ordering::Release);
+const fn encode_signal_hint(task_id: u64) -> u64 {
+    (task_id << 1) | 1
 }
 
-/// Test and clear the `signal_pending` flag for the current CPU.
-///
-/// Returns `true` if a signal was marked pending since the last check.
-/// This is a one-shot check : the flag is cleared atomically.
+/// Decode a tagged hint word back to a task id.
 #[inline]
-pub fn test_and_clear_signal_pending_current() -> bool {
+const fn decode_signal_hint(word: u64) -> Option<u64> {
+    if word & 1 != 0 {
+        Some(word >> 1)
+    } else {
+        None
+    }
+}
+
+/// Set the tagged `signal_pending` hint for an explicit CPU.
+///
+/// Bounds-checked: a stale/invalid CPU index is silently ignored rather than
+/// panicking. Called by `send_signal` for a task whose `last_cpu` is online.
+#[inline]
+pub fn set_signal_pending_for_cpu(cpu: usize, task_id: u64) {
+    if let Some(slot) = PERCPU.get(cpu) {
+        slot.signal_pending
+            .store(encode_signal_hint(task_id), Ordering::Release);
+    }
+}
+
+/// Set the tagged `signal_pending` hint for the current CPU.
+#[inline]
+pub fn set_signal_pending_current_for_task(task_id: u64) {
     let idx = current_cpu_index();
-    PERCPU[idx].signal_pending.swap(0, Ordering::AcqRel) != 0
+    PERCPU[idx]
+        .signal_pending
+        .store(encode_signal_hint(task_id), Ordering::Release);
+}
+
+/// Take and clear the tagged hint for the current CPU.
+///
+/// Returns the task id the hint refers to, or `None` when the hint is empty.
+/// This is a one-shot check: the word is cleared atomically so it cannot be
+/// inherited by the next task scheduled on this CPU.
+#[inline]
+pub fn take_signal_hint_current() -> Option<u64> {
+    let idx = current_cpu_index();
+    decode_signal_hint(PERCPU[idx].signal_pending.swap(0, Ordering::AcqRel))
+}
+
+/// Restore a previously taken hint for the current CPU.
+///
+/// Uses a CAS that only succeeds when the slot is still empty, so a hint
+/// concurrently armed for a different task is never overwritten.
+#[inline]
+pub fn restore_signal_hint_current(task_id: u64) {
+    let idx = current_cpu_index();
+    let _ = PERCPU[idx].signal_pending.compare_exchange(
+        0,
+        encode_signal_hint(task_id),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+}
+
+/// Clear any signal hint referring to `task_id` on every CPU.
+///
+/// Called when a task dies so a stale tag cannot force the scheduler-lock
+/// fallback path on an unrelated CPU. Bounded scan (MAX_CPUS slots); the CAS
+/// only clears the slot if it still holds this task's tag, so a concurrently
+/// armed hint for another task is preserved.
+pub fn clear_signal_hint_for_task(task_id: u64) {
+    let packed = encode_signal_hint(task_id);
+    for slot in PERCPU.iter() {
+        let _ =
+            slot.signal_pending
+                .compare_exchange(packed, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
 }

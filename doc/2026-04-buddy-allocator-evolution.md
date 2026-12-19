@@ -1,5 +1,17 @@
 # Strat9-OS memory allocator evolution - April 2026
 
+> **Historical engineering log, April 2026.** Kept for design rationale. Every concrete
+> symbol it cites still exists and still matches `workspace/kernel/src/memory/`
+> (`ZoneSegment`, `ZoneType`, `Migratetype`, `PAGEBLOCK_ORDER = 9`, `fragmentation_score`,
+> `ZonePressure`, `ZoneStats`, `CompactionStats`, `COMPACTION_FRAGMENTATION_THRESHOLD = 35`,
+> `UNMOVABLE_ZONE_ORDER`, `MOVABLE_ZONE_ORDER`).
+>
+> One correction: it calls `COMPACTION_FRAGMENTATION_THRESHOLD` a `const`; it is an
+> `AtomicUsize` with a runtime setter (`set_compaction_threshold`).
+>
+> The **maintained** memory reference is
+> [`docs-site/src/memory-model.md`](../docs-site/src/memory-model.md).
+
 Technical notes for the April 2026 engineering update.
 
 ## Overview
@@ -404,13 +416,13 @@ That combination is usually what turns a hobby-style allocator into a kernel sub
 
 The design was informed by public documentation and widely accepted allocator practices, especially around zone accounting, watermark-based pressure, per-CPU fast paths, and anti-fragmentation grouping.
 
-- Linux kernel documentation, "Physical Memory"  
+- Linux kernel documentation, "Physical Memory"
   <https://docs.kernel.org/mm/physical_memory.html>
 
-- Linux kernel documentation, "Page Allocation"  
+- Linux kernel documentation, "Page Allocation"
   <https://www.kernel.org/doc/html/latest/mm/page_allocation.html>
 
-- OSDev Wiki, "Page Frame Allocation"  
+- OSDev Wiki, "Page Frame Allocation"
   <https://wiki.osdev.org/Page_Frame_Allocation>
 
 These references were used as design guidance, not as a blueprint to duplicate wholesale. The Strat9-OS allocator remains intentionally smaller and simpler than Linux, but the direction is now aligned with techniques that have proven robust in real kernels.

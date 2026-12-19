@@ -1,7 +1,34 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 use alloc::vec::Vec;
 
+pub mod fpu;
 pub mod generic;
 pub mod gpu;
+pub mod surface;
+
+pub use fpu::FpuGuard;
+pub use surface::{surface_from_fb, KernelOps, Presenter, Surface};
 
 #[cfg(test)]
 pub mod tests;
@@ -68,6 +95,25 @@ impl DirtyRect {
         self.y1.saturating_sub(self.y0)
     }
 
+    pub fn area(self) -> u64 {
+        self.width() as u64 * self.height() as u64
+    }
+
+    pub fn union(self, other: DirtyRect) -> DirtyRect {
+        if !self.is_valid() {
+            return other;
+        }
+        if !other.is_valid() {
+            return self;
+        }
+        DirtyRect {
+            x0: self.x0.min(other.x0),
+            y0: self.y0.min(other.y0),
+            x1: self.x1.max(other.x1),
+            y1: self.y1.max(other.y1),
+        }
+    }
+
     pub fn include(&mut self, x: u32, y: u32, w: u32, h: u32) {
         if w == 0 || h == 0 {
             return;
@@ -100,7 +146,7 @@ impl DirtyRect {
     }
 }
 
-pub const MAX_DIRTY_RECTS: usize = 8;
+pub const MAX_DIRTY_RECTS: usize = 16;
 
 #[derive(Clone, Copy)]
 pub struct DirtyRectSet {
@@ -149,7 +195,19 @@ impl DirtyRectSet {
             self.len += 1;
             return;
         }
-        self.rects[0].include(next.x0, next.y0, next.width(), next.height());
+        // Full: merge into the rectangle that grows the least, so one far-off
+        // rect cannot drag the whole presented area to the screen corner.
+        let mut best = 0;
+        let mut best_cost = u64::MAX;
+        for i in 0..self.len {
+            let union = self.rects[i].union(next);
+            let cost = union.area().saturating_sub(self.rects[i].area());
+            if cost < best_cost {
+                best_cost = cost;
+                best = i;
+            }
+        }
+        self.rects[best] = self.rects[best].union(next);
     }
 
     pub fn iter(&self) -> DirtyRectIter<'_> {
@@ -189,6 +247,16 @@ pub struct FramebufferOps {
     pub blit: FnBlit,
     pub blend: FnBlend,
     pub convert: FnConvert,
+    /// Non-temporal (streaming-store) variant of [`Self::fill`]. Safe to use
+    /// only when the destination is write-combining memory; there is no
+    /// ordering guarantee until the implementation issues its fence.
+    ///
+    /// On the pinned nightly this aliases the cached path: `_mm_stream_si128`
+    /// hits an LLVM `+soft-float` lowering bug on `x86_64-unknown-none`.
+    /// Write-combining memory already batches stores without `movntdq`.
+    pub fill_nt: FnFill,
+    /// Non-temporal (streaming-store) variant of [`Self::blit`].
+    pub blit_nt: FnBlit,
 }
 
 // ---------------------------------------------------------------------------
@@ -229,6 +297,8 @@ pub struct CanvasBuffer {
     pub last_present_tick: u64,
     /// SIMD-accelerated pixel ops (fill, blit, blend, convert).
     pub ops: FramebufferOps,
+    /// Target is write-combining memory; use non-temporal stores when possible.
+    pub wc: bool,
     /// Reusable row buffer for the 24bpp present path (S5): allocated once
     /// at the largest row seen instead of one Vec per region per present.
     pub present_row_buf: Option<Vec<u8>>,
@@ -237,6 +307,21 @@ pub struct CanvasBuffer {
 unsafe impl Send for CanvasBuffer {}
 
 impl CanvasBuffer {
+    /// Fence write-combining stores emitted by the non-temporal ops.
+    ///
+    /// One fence per public drawing call is enough; the individual rows do not
+    /// need to be globally visible to each other.
+    #[inline]
+    fn wc_fence(&self) {
+        if !self.wc {
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            core::arch::asm!("sfence", options(nostack, preserves_flags));
+        }
+    }
+
     /// Enable double-buffering by allocating and syncing a back-buffer.
     pub fn enable_back_buffer(&mut self) -> bool {
         if self.back_buffer.is_some() {
@@ -392,6 +477,17 @@ impl CanvasBuffer {
         }
 
         if self.bpp == 32 {
+            // SSE2 fill clobbers XMM registers. The guard preserves the
+            // interrupted/caller FPU state; AVX (YMM) must not be used until
+            // the save path switches to XSAVE. Only the SIMD path needs it.
+            let _fpu = FpuGuard::save();
+            // Streaming stores are only beneficial (and only safe) on
+            // write-combining framebuffer memory.
+            let fill = if self.wc {
+                self.ops.fill_nt
+            } else {
+                self.ops.fill
+            };
             for py in y..y_end {
                 if let Some(off) = py
                     .checked_mul(self.pitch)
@@ -399,7 +495,7 @@ impl CanvasBuffer {
                 {
                     unsafe {
                         let ptr = self.addr.add(off) as *mut u32;
-                        (self.ops.fill)(ptr, color, sw);
+                        fill(ptr, color, sw);
                     }
                 }
             }
@@ -410,9 +506,147 @@ impl CanvasBuffer {
                 }
             }
         }
+        self.wc_fence();
         if self.track_dirty {
             self.dirty.include(x as u32, y as u32, sw as u32, sh as u32);
         }
+    }
+
+    /// Copy a packed XRGB8888 rectangle from `src` into the canvas.
+    ///
+    /// `src` holds `w * h` tightly packed 32bpp pixels (stride `w * 4`). The
+    /// rectangle is clipped against the canvas bounds; the actually written
+    /// `(width, height)` is returned, or `None` when the rectangle is empty,
+    /// entirely off-screen, unsupported (`bpp` other than 24/32), or `src` is
+    /// too short.
+    ///
+    /// Non-temporal stores are used only for a write-combining (`.wc`) target
+    /// at 32bpp; every other path uses cached stores.
+    pub fn blit_rect(
+        &mut self,
+        src: &[u8],
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+    ) -> Option<(usize, usize)> {
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let x_end = core::cmp::min(x.saturating_add(w), self.width);
+        let y_end = core::cmp::min(y.saturating_add(h), self.height);
+        if x_end <= x || y_end <= y {
+            return None;
+        }
+        let cw = x_end - x;
+        let ch = y_end - y;
+        let needed = w.checked_mul(h).and_then(|n| n.checked_mul(4))?;
+        if src.len() < needed {
+            return None;
+        }
+        let src_stride = w * 4;
+
+        // Double buffering: convert the packed bytes into the u32 back-buffer.
+        if self.draw_to_back {
+            if let Some(buf) = self.back_buffer.as_mut() {
+                for row in 0..ch {
+                    let dst_start = (y + row) * self.width + x;
+                    let src_row = row * src_stride;
+                    for col in 0..cw {
+                        let o = src_row + col * 4;
+                        buf[dst_start + col] =
+                            u32::from_le_bytes([src[o], src[o + 1], src[o + 2], src[o + 3]]);
+                    }
+                }
+                if self.track_dirty {
+                    self.dirty.include(x as u32, y as u32, cw as u32, ch as u32);
+                }
+                return Some((cw, ch));
+            }
+        }
+
+        match self.bpp {
+            32 => {
+                // SSE2 blit clobbers XMM registers; guard only this path.
+                let _fpu = FpuGuard::save();
+                // `blit`/`blit_nt` consume `*const u32`; a byte slice handed
+                // by the caller may not be 4-byte aligned. Fall back to
+                // unaligned per-pixel reads in that case.
+                if (src.as_ptr() as usize) & 3 != 0 {
+                    for row in 0..ch {
+                        let dst_row = (y + row) * self.pitch + x * 4;
+                        let src_row = row * src_stride;
+                        for col in 0..cw {
+                            let o = src_row + col * 4;
+                            let px =
+                                u32::from_le_bytes([src[o], src[o + 1], src[o + 2], src[o + 3]]);
+                            unsafe {
+                                core::ptr::write_volatile(
+                                    self.addr.add(dst_row + col * 4) as *mut u32,
+                                    px,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    let use_nt = self.wc;
+                    let blit = if use_nt {
+                        self.ops.blit_nt
+                    } else {
+                        self.ops.blit
+                    };
+                    let stride_pixels = self.pitch / 4;
+                    // Fast path: a full-width, unclipped row block is contiguous in
+                    // both source and destination.
+                    if x == 0 && cw == self.width && cw == w && stride_pixels == self.width {
+                        let dst_off = y * self.pitch;
+                        unsafe {
+                            blit(
+                                self.addr.add(dst_off) as *mut u32,
+                                src.as_ptr() as *const u32,
+                                cw * ch,
+                            );
+                        }
+                    } else {
+                        for row in 0..ch {
+                            let dst_off = (y + row) * self.pitch + x * 4;
+                            let src_off = row * src_stride;
+                            unsafe {
+                                blit(
+                                    self.addr.add(dst_off) as *mut u32,
+                                    src.as_ptr().add(src_off) as *const u32,
+                                    cw,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            24 => {
+                // Packed XRGB8888 -> B,G,R bytes. NT stores do not help on a
+                // 3-byte-per-pixel layout, so stay scalar.
+                for row in 0..ch {
+                    let dst_row = (y + row) * self.pitch + x * 3;
+                    let src_row = row * src_stride;
+                    for col in 0..cw {
+                        let o = src_row + col * 4;
+                        let off = dst_row + col * 3;
+                        unsafe {
+                            core::ptr::write_volatile(self.addr.add(off), src[o]);
+                            core::ptr::write_volatile(self.addr.add(off + 1), src[o + 1]);
+                            core::ptr::write_volatile(self.addr.add(off + 2), src[o + 2]);
+                        }
+                    }
+                }
+            }
+            _ => return None,
+        }
+
+        self.wc_fence();
+        if self.track_dirty {
+            self.dirty.include(x as u32, y as u32, cw as u32, ch as u32);
+        }
+        Some((cw, ch))
     }
 
     /// Flush dirty back-buffer regions to the hardware framebuffer.
@@ -441,12 +675,27 @@ impl CanvasBuffer {
                     region_count += 1;
                 }
             }
+            // Small rect lists are cheaper only while they stay small: once the
+            // damage covers most of the panel, one contiguous copy beats many
+            // short blits (and avoids re-presenting the same pixels).
+            let fb_area = self.width as u64 * self.height as u64;
+            let dirty_area: u64 = self.dirty.iter().map(|r| r.area()).sum();
+            if fb_area != 0 && dirty_area.saturating_mul(10) > fb_area.saturating_mul(6) {
+                regions[0] = (0, 0, self.width as u32, self.height as u32);
+                region_count = 1;
+            }
         } else {
             regions[0] = (0, 0, self.width as u32, self.height as u32);
             region_count = 1;
         }
 
         let stride_pixels_u32 = pitch / 4; // stride in u32 units
+        let _fpu = if self.bpp == 32 {
+            // SSE2 blits clobber XMM registers.
+            Some(FpuGuard::save())
+        } else {
+            None
+        };
         for i in 0..region_count {
             let (rx, ry, rw, rh) = regions[i];
             if rw == 0 || rh == 0 {
@@ -456,16 +705,18 @@ impl CanvasBuffer {
 
             // Fast path: row stride matches, blit contiguous block.
             if self.bpp == 32 {
+                let use_nt = self.wc;
+                let blit = if use_nt {
+                    self.ops.blit_nt
+                } else {
+                    self.ops.blit
+                };
                 if self.width == stride_pixels_u32 && rx == 0 && rw == self.width {
                     let off = ry * self.width + rx;
                     let dst_off = ry * pitch + rx * 4;
                     unsafe {
                         let src = buf_ptr.add(off) as *const u8;
-                        (self.ops.blit)(
-                            fb_addr.add(dst_off) as *mut u32,
-                            src as *const u32,
-                            rw * rh,
-                        );
+                        blit(fb_addr.add(dst_off) as *mut u32, src as *const u32, rw * rh);
                         // (ops.blit) uses copy_nonoverlapping internally
                     }
                 } else {
@@ -474,7 +725,7 @@ impl CanvasBuffer {
                         let dst_off = (ry + row) * pitch + rx * 4;
                         unsafe {
                             let src = buf_ptr.add(src_off) as *const u32;
-                            (self.ops.blit)(fb_addr.add(dst_off) as *mut u32, src, rw);
+                            blit(fb_addr.add(dst_off) as *mut u32, src, rw);
                         }
                     }
                 }
@@ -508,6 +759,7 @@ impl CanvasBuffer {
             }
         }
 
+        self.wc_fence();
         self.dirty.clear();
         self.present_pending = false;
     }
@@ -535,10 +787,14 @@ impl CanvasBuffer {
 /// Minimum scheduler ticks between two throttled presents, shared by the
 /// VGA console writer and the video driver.
 ///
-/// `TIMER_HZ` is 100 (one tick = 10 ms): two ticks permit 50 FPS and bound
-/// throttling latency to 20 ms. Paths that pace themselves (the userspace compositor,
-/// `Framebuffer::swap_buffers`) do not go through this gate.
-pub const PRESENT_MIN_TICKS: u64 = 2;
+/// `TIMER_HZ` is 100, so 7 ticks caps the console at ~14 FPS. A present
+/// re-rasterises pending console cells and copies dirty regions, and the
+/// console-render task requests one on every tick; at one present per tick a
+/// 1600x1200 frame costs 7.3 MiB of copies 100 times a second, which starves
+/// the shell under TCG. 14 FPS is still below the point where console typing
+/// feels laggy, and callers that pace themselves (the userspace compositor,
+/// `Framebuffer::swap_buffers`) bypass this gate entirely.
+pub const PRESENT_MIN_TICKS: u64 = 7;
 
 impl FramebufferOps {
     pub fn detect() -> Self {
@@ -561,6 +817,8 @@ impl FramebufferOps {
                 blit: generic::blit_generic,
                 blend: generic::blend_generic,
                 convert: generic::convert_bgr_to_argb_generic,
+                fill_nt: generic::fill_nt_generic,
+                blit_nt: generic::blit_nt_generic,
             }
         }
     }

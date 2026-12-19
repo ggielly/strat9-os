@@ -1,5 +1,27 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 use crate::{
-    capability::{CapId, CapPermissions, Capability, CapabilityTable},
+    capability::CapabilityTable,
     ipc::quota::IpcQuota,
     memory::AddressSpace,
     process::{signal::SigActionData, task::SyncUnsafeCell},
@@ -18,30 +40,14 @@ pub struct Process {
     pub address_space: SyncUnsafeCell<Arc<AddressSpace>>,
     /// Serializes replacement and cloning of the process address space Arc.
     pub address_space_lock: SpinLock<()>,
-    /// File descriptor table for this process
-    pub fd_table: SyncUnsafeCell<FileDescriptorTable>,
-    /// Capabilities granted to this process.
+    /// File descriptor table for this process.
     ///
-    /// # Locking model
-    ///
-    /// The table is protected by this per-process spinlock: threads of the
-    /// same process may run syscalls concurrently on several CPUs, so every
-    /// access must go through this lock or the owned-copy helpers
-    /// [`Process::capability`] / [`Process::capability_with_permissions`].
-    ///
-    /// Rules:
-    /// - Never hold the guard across a blocking operation (IPC send/recv,
-    ///   waitqueues) or across a call that takes another lock: clone the
-    ///   [`Capability`] out first and drop the guard.
-    /// - Never hold two processes' capability locks at once. Transfer paths
-    ///   duplicate in the source table, drop the guard, then insert in the
-    ///   destination table.
-    /// - When the guard is held, the only locks that may be taken beneath it
-    ///   are the leaf locks reached by `CapabilityTable` itself
-    ///   (`CAPABILITY_MANAGER` and the memory-region registry on insert).
-    ///   `SILO_MANAGER`, the scheduler and the fd table must be acquired
-    ///   before this lock, never after.
-    pub capabilities: SpinLock<CapabilityTable>,
+    /// Locked: threads of one process share it, and everything (open, close,
+    /// dup, fcntl) runs concurrently on several CPUs. Never hold the guard
+    /// across scheme I/O or across the `Drop` of an `OpenFile`.
+    pub fd_table: SpinLock<FileDescriptorTable>,
+    /// Capabilities granted to this process
+    pub capabilities: SyncUnsafeCell<CapabilityTable>,
 
     /// Signal actions (handlers) for this process
     pub signal_actions: SyncUnsafeCell<[SigActionData; 64]>,
@@ -54,7 +60,7 @@ pub struct Process {
     /// Current working directory path (POSIX, inherited by children).
     /// Used as a cache for `getcwd()` and as the fallback for `AT_FDCWD`
     /// resolution. The authoritative CWD root is `cwd_fd`.
-    pub cwd: SyncUnsafeCell<String>,
+    pub cwd: SpinLock<String>,
     /// File descriptor pointing to the current working directory.
     /// Used by `*at()` syscalls as the resolution root.
     /// `usize::MAX` means "not yet set : fall back to root `/`".
@@ -64,6 +70,9 @@ pub struct Process {
 
     /// Per-process IPC resource quotas (channels, queue slots, bytes).
     pub ipc_quota: IpcQuota,
+
+    /// IPC ABI v2 generation-tagged handle table.
+    pub ipc_v2: SpinLock<crate::ipc::v2::HandleTable>,
 }
 
 impl Process {
@@ -74,37 +83,17 @@ impl Process {
             pid,
             address_space: SyncUnsafeCell::new(address_space),
             address_space_lock: SpinLock::new(()),
-            fd_table: SyncUnsafeCell::new(FileDescriptorTable::new()),
-            capabilities: SpinLock::new(CapabilityTable::new()),
+            fd_table: SpinLock::new(FileDescriptorTable::new()),
+            capabilities: SyncUnsafeCell::new(CapabilityTable::new()),
             signal_actions: SyncUnsafeCell::new([SigActionData::default(); 64]),
             brk: AtomicU64::new(0),
             mmap_hint: AtomicU64::new(crate::kaslr::mmap_base()),
-            cwd: SyncUnsafeCell::new(String::from("/")),
+            cwd: SpinLock::new(String::from("/")),
             cwd_fd: AtomicU64::new(u64::MAX),
             umask: AtomicU32::new(0o022),
             ipc_quota: IpcQuota::new(),
+            ipc_v2: SpinLock::new(crate::ipc::v2::HandleTable::new()),
         }
-    }
-
-    /// Look up a capability by handle and return an owned copy.
-    ///
-    /// The per-process capability lock is released before returning, so the
-    /// caller may safely perform blocking or lock-taking work with the result.
-    pub fn capability(&self, id: CapId) -> Option<Capability> {
-        self.capabilities.lock().get(id).cloned()
-    }
-
-    /// Look up a capability by handle with a permission check, returning an
-    /// owned copy (the lock is released before returning).
-    pub fn capability_with_permissions(
-        &self,
-        id: CapId,
-        required: CapPermissions,
-    ) -> Option<Capability> {
-        self.capabilities
-            .lock()
-            .get_with_permissions(id, required)
-            .cloned()
     }
 
     /// Clone the current address-space Arc under the process slot lock.

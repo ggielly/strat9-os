@@ -37,23 +37,11 @@
             const path_to_root = "";
             const default_light_theme = "coal";
             const default_dark_theme = "coal";
-            window.path_to_searchindex_js = "searchindex.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc.js"></script>
     </head>
     <body>
-    <div id="mdbook-help-container">
-        <div id="mdbook-help-popup">
-            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
-            <div>
-                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
-                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
-                <p>Press <kbd>?</kbd> to show this help</p>
-                <p>Press <kbd>Esc</kbd> to hide this help</p>
-            </div>
-        </div>
-    </div>
     <div id="body-container">
         <!-- Work around some values being stored in localStorage wrapped in quotes -->
         <script>
@@ -94,13 +82,10 @@
                 sidebar = sidebar || 'visible';
             } else {
                 sidebar = 'hidden';
-                sidebar_toggle.checked = false;
             }
-            if (sidebar === 'visible') {
-                sidebar_toggle.checked = true;
-            } else {
-                html.classList.remove('sidebar-visible');
-            }
+            sidebar_toggle.checked = sidebar === 'visible';
+            html.classList.remove('sidebar-visible');
+            html.classList.add("sidebar-" + sidebar);
         </script>
 
         <nav id="sidebar" class="sidebar" aria-label="Table of contents">
@@ -134,7 +119,7 @@
                             <li role="none"><button role="menuitem" class="theme" id="navy">Navy</button></li>
                             <li role="none"><button role="menuitem" class="theme" id="ayu">Ayu</button></li>
                         </ul>
-                        <button id="search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="searchbar">
+                        <button id="search-toggle" class="icon-button" type="button" title="Search. (Shortkey: s)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="S" aria-controls="searchbar">
                             <i class="fa fa-search"></i>
                         </button>
                     </div>
@@ -148,7 +133,7 @@
                         <a href="https://git.strat9-os.org/strat9-os/" title="Git repository" aria-label="Git repository">
                             <i id="git-repository-button" class="fa fa-github"></i>
                         </a>
-                        <a href="https://git.strat9-os.org/strat9-os/edit/main/docs-site/src/changelog.md" title="Suggest an edit" aria-label="Suggest an edit" rel="edit">
+                        <a href="https://git.strat9-os.org/strat9-os/edit/main/docs-site/src/changelog.md" title="Suggest an edit" aria-label="Suggest an edit">
                             <i id="git-edit-button" class="fa fa-edit"></i>
                         </a>
 
@@ -157,12 +142,7 @@
 
                 <div id="search-wrapper" class="hidden">
                     <form id="searchbar-outer" class="searchbar-outer">
-                        <div class="search-wrapper">
-                            <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
-                            <div class="spinner-wrapper">
-                                <i class="fa fa-spinner fa-spin"></i>
-                            </div>
-                        </div>
+                        <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
                     </form>
                     <div id="searchresults-outer" class="searchresults-outer hidden">
                         <div id="searchresults-header" class="searchresults-header"></div>
@@ -186,62 +166,62 @@
 <!-- AUTO-CHANGELOG:START -->
 <h2 id="project-stats"><a class="header" href="#project-stats">Project stats</a></h2>
 <ul>
-<li><strong>Total commits:</strong> <code>733</code></li>
+<li><strong>Total commits:</strong> <code>1201</code></li>
 <li><strong>Latest tag:</strong> <code>0.1.0</code></li>
 <li><strong>Repository:</strong> <a href="https://git.strat9-os.org/strat9-os/strat9-os">git.strat9-os.org</a></li>
 </ul>
 <h2 id="recent-commits-auto-generated"><a class="header" href="#recent-commits-auto-generated">Recent commits (auto-generated)</a></h2>
 <ul>
-<li>2026-10-29 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/49de6af8fb459c3dbdacd45b8476041221e82fe2"><code>49de6af</code></a> Refactor silo memory management and enhance syscall functionality</li>
-<li>2026-09-26 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/59c7d7e1eb7719bd74852a974ce3506eacc87b6f"><code>59c7d7e</code></a> Merge branch 'feat/hal-arch-facade' into 'main'</li>
-<li>2026-09-26 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/f7818ad4c8936d2fefdc4cf1cce19932ffc0119d"><code>f7818ad</code></a> Merge canonical GitLab main with RISC-V integration</li>
-<li>2026-09-26 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/4e45f2d1c3ae872d0631c8342baf2e00312059cd"><code>4e45f2d</code></a> Fix merge integration for RISC-V backend</li>
-<li>2026-09-26 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/bb2df28041b624236e15c6fce6bebe9ed12c991d"><code>bb2df28</code></a> Merge branch feat/hal-arch-facade into main</li>
-<li>2026-09-26 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/0d9b7656f72126dee08062d289ff4dc4abd6fc30"><code>0d9b765</code></a> refactor(shell): close the gaps the tool cleanup left behind</li>
-<li>2026-09-26 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/082c0672b65b46c430092127bb29a3af52955372"><code>082c067</code></a> test(shell): cover the tool commands' pure logic</li>
-<li>2026-09-26 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/6d228ce35e4337276c9f97de0572182006883836"><code>6d228ce</code></a> fix(riscv): remove unreachable panic path and timer stub</li>
-<li>2026-09-26 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/51f7be0844416938a5faa5892f8a91c2650ada71"><code>51f7be0</code></a> fix(shell): correct the tool and utility commands</li>
-<li>2026-09-26 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/4be9de931ed823879aaff765e384a115c504d5d0"><code>4be9de9</code></a> feat(riscv): initialize VirtIO MMIO transports</li>
-<li>2026-09-26 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/6b6a9efe722a01111229332c1e05078173d57d88"><code>6b6a9ef</code></a> feat(riscv): run first cooperative kernel task</li>
-<li>2026-09-26 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/2ac83479c9ab19307075080c872f0fcca885929c"><code>2ac8347</code></a> test(riscv): validate context switch and trap return</li>
-<li>2026-09-26 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/e8d2c57952721c63cab2eebc33af95a89f210618"><code>e8d2c57</code></a> fix(riscv): protect kernel memory and correct PLIC addressing</li>
-<li>2026-09-26 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/97231d53b6846607b72e517294ff9192f8b8a820"><code>97231d5</code></a> refactor(shell): add shared formatting primitives for the tool commands</li>
-<li>2026-09-26 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/d3f8fd2556c755562772dec0e577d2255e63461e"><code>d3f8fd2</code></a> feat(riscv): prepare scheduler initialization</li>
-<li>2026-09-26 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/799a8dc294a25d8a036059d3cbcc05f36c70d0a3"><code>799a8dc</code></a> refactor(shell): wire strate, vfs and ps clients to kernel APIs</li>
-<li>2026-09-26 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/9c5e992d4ab89e02ee2c3dcfdb8a88d3ab6eb16d"><code>9c5e992</code></a> feat(riscv): bridge S-timer to scheduler ticks</li>
-<li>2026-09-26 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/7382829776b1916ca05860eaed3ae20cb7e62d24"><code>7382829</code></a> test(riscv): validate context switch at boot</li>
-<li>2026-09-25 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/740657e6797adfa12eb557a02632238735562730"><code>740657e</code></a> refactor(shell): wire top and silo clients to kernel snapshot APIs</li>
-<li>2026-09-25 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/ad3679f7e669930d305003c0be3e6b79a674ed0f"><code>ad3679f</code></a> feat(riscv): add minimal context switch</li>
-<li>2026-09-25 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/d40672739e1a5aaefbca66be969d2971f5c9b53f"><code>d406727</code></a> feat(riscv): add per-hart state via sscratch</li>
-<li>2026-09-25 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/86dcc574b1c3aa7da2ca78691a354325f6061789"><code>86dcc57</code></a> feat(riscv): discover VirtIO-MMIO transports</li>
-<li>2026-09-25 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/fc51922082e13bddb7a417ecee960bcdfa6a797a"><code>fc51922</code></a> feat(riscv): add minimal PCI ECAM discovery</li>
-<li>2026-09-25 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/acf9916f5b73dbe462ee944ebe3d9cc927f131de"><code>acf9916</code></a> feat(riscv): discover and route PLIC interrupts</li>
-<li>2026-09-25 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/121e84746b2c6d87d69dc8ae50cfcd7f79063011"><code>121e847</code></a> feat(riscv): drive S-mode timer from DTB</li>
-<li>2026-09-25 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/d57cbfc094fe6244a33ab4e6ee597a8ebeb3df95"><code>d57cbfc</code></a> feat(riscv): install S-mode trap handler</li>
-<li>2026-09-25 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/73a6a50235e465b58097f8e57510db1279c262b5"><code>73a6a50</code></a> feat(riscv): activate Sv39 with DTB MMIO mappings</li>
-<li>2026-09-25 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/c4b0d17d41b575afa778bfa73110b6d18f7f3344"><code>c4b0d17</code></a> feat(riscv): add Sv39 page-table construction</li>
-<li>2026-09-25 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/8015cd5c4af9f83bb2f74415cde0a698c217b848"><code>8015cd5</code></a> feat(riscv): initialize buddy allocator from DTB</li>
-<li>2026-09-25 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/06f87ead816cabfedb2c44a84465a3397a7bfa6f"><code>06f87ea</code></a> refactor(memory): share physical access boundary</li>
-<li>2026-09-25 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/d9f050f9c132f41b2676d40d8ce1139082b28dca"><code>d9f050f</code></a> fix(riscv): parse FDT node names correctly</li>
-<li>2026-09-25 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/2a2f2a559b4feac164d277fbd49f52ba0f081896"><code>2a2f2a5</code></a> chore(riscv): remove remaining simple warnings</li>
-<li>2026-09-25 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/90e684a21f9d5d9d9f8c684f207b0f63e782abd6"><code>90e684a</code></a> chore(riscv): gate shell TUI imports</li>
-<li>2026-09-25 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/098ff229d78eccaf9be9e90f7fef4f9322097021"><code>098ff22</code></a> chore(riscv): scope architecture-specific unsafe paths</li>
-<li>2026-09-25 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/18818c4da69438eac459a92551130a21d9c3da2a"><code>18818c4</code></a> chore(riscv): gate remaining x86-only helpers</li>
-<li>2026-09-25 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/fedacdf07474f45d9d6b948c4eb0e9d03c73773e"><code>fedacdf</code></a> chore(riscv): scope architecture-specific imports</li>
-<li>2026-09-25 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/ac591e85aa9700fad2fe5db272d3229250b5f377"><code>ac591e8</code></a> fix(riscv): gate x86 assembly and align facade signatures</li>
-<li>2026-09-25 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/73d85fe242140be34f7bbe8e7e4c748266acfd82"><code>73d85fe</code></a> feat(riscv): add OpenSBI boot contract and FDT discovery</li>
-<li>2026-09-25 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/582d31cdd36cc1fc8e9536f08904b77dc9298eea"><code>582d31c</code></a> fix(riscv): align architecture facade interfaces</li>
-<li>2026-09-25 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/157c82800728743e9f99803723f0915a331ea16d"><code>157c828</code></a> feat(riscv): expand architecture facade support</li>
-<li>2026-09-23 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/e53faf1c817feabbcb42312889a1e0271ff835c2"><code>e53faf1</code></a> docs: update published documentation</li>
-<li>2026-09-23 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/dec676674d7c935126b8eea77b8bde72979727ff"><code>dec6766</code></a> Merge branch 'ELF-tuning-and-fix' into 'main'</li>
-<li>2026-09-23 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/e724272e9bb7d4ddadb3f3a5cdcdcbf3c95e582e"><code>e724272</code></a> Fix : unify logging to log::*, reject null ET_EXEC entry, warn on zero-size COPY relocs</li>
-<li>2026-09-14 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/4c008c5cc3702bc915374b90a13518fec9268a9a"><code>4c008c5</code></a> docs: update published documentation</li>
-<li>2026-09-13 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/981429b03d580bf5e7dd51a7003628f176683285"><code>981429b</code></a> Merge branch 'fix/UEFI-bootloader' into 'main'</li>
-<li>2026-09-13 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/3898c5074c07d2b5bdbd13b505a51ccfe92a0e30"><code>3898c50</code></a> feat(bootloader, kernel, abi): homemade strat9 UEFI bootloader : rewrite with scheduler and memory hardening</li>
-<li>2026-08-28 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/228eaa541a22686b510eab7224464c74012f7c29"><code>228eaa5</code></a> fix: regenerate corrupted Cargo.lock (stray merge conflict markers from rebase)</li>
-<li>2026-08-28 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/93dd0e5fbfea6eba551f12df3a03cdf86655d90a"><code>93dd0e5</code></a> kernel: integrate cpuid.rs leaf1 detection diagnostics from ramfs-hardening WIP</li>
-<li>2026-08-28 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/4eb5b3d734ec46eab7861f08485c9ce017bf5cd8"><code>4eb5b3d</code></a> Merge branch 'enhance-async-implementation' into 'main'</li>
-<li>2026-08-28 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/00d83d71214282e5fd47d942446593aad18d3739"><code>00d83d7</code></a> feat(kernel): async I/O overhaul : userspace ring mapping, deferred completions, Scheme trait redesign</li>
+<li>2026-11-29 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/3580a6865c941d413ecae4c47dcc8f785f686930"><code>3580a686</code></a> docs: publish site; fix strate-llm talc dependency blocking rustdoc</li>
+<li>2026-11-29 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/2fdc7cc70f042e613cf11d465ae7b6f0f9c7b896"><code>2fdc7cc7</code></a> fix(kernel): dormant console while a display server owns the screen</li>
+<li>2026-11-29 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/2f46c16f51ce540d6a1d8af3126eba3e16088bf2"><code>2f46c16f</code></a> fix(build): improve warning message format in validate_components_toml</li>
+<li>2026-11-29 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/b4d043216a6c51322ddae57ef4273b7a3df5bb17"><code>b4d04321</code></a> refactor: simplify unsafe blocks in USB and xHCI drivers</li>
+<li>2026-11-29 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/6d09cd3202679d26fb44d73a11ad6d13246bac94"><code>6d09cd32</code></a> feat: add live demo page with QEMU and noVNC integration</li>
+<li>2026-11-29 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/f07d998caf001085f285e5afe36cde9bc5becefc"><code>f07d998c</code></a> fix(gui): full-screen desktop, panel clear and cursor damage</li>
+<li>2026-11-29 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/b404df0ffcc8b50a229529cf432c156a7951df38"><code>b404df0f</code></a> Merge branch 'feat/visistas-and-lucarne-foundations' of ssh://git.strat9-os.org:2222/strat9-os/strat9-os into feat/visistas-and-lucarne-foundations</li>
+<li>2026-11-29 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/114f403cf0372923f3c2a079ae4c6cb2295193ab"><code>114f403c</code></a> Add strate-llm: Implement CPU LLM inference with llama2.c checkpoints</li>
+<li>2026-11-29 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/157be1b81cdc630c03ac8661549d6b506e003b1d"><code>157be1b8</code></a> feat(logs): colour vasistas and lucarne console output</li>
+<li>2026-11-29 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/379fff13c8ea9113b38b3f6462fbce401d736a5e"><code>379fff13</code></a> feat(ansi-sgr): extract ANSI SGR parsing into a reusable crate</li>
+<li>2026-11-29 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/a68ff38dc182d5988f8f11b9c3eb100dc6d55592"><code>a68ff38d</code></a> Add gen_event module for fan-out/fan-in synchronization primitives</li>
+<li>2026-11-29 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/817b92916cb1c41a91b37135874c454b2b529247"><code>817b9291</code></a> Refactor vasistas-demo configuration and enhance logging in client connections</li>
+<li>2026-11-29 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/8a530e2373432fd9d3836606547bfbf39c7b56f6"><code>8a530e23</code></a> Refactor Lucarne Renderer and Introduce Desktop Management</li>
+<li>2026-11-29 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/121c524e424da2e1745864a8ef2264f25e00107c"><code>121c524e</code></a> fix(svm): correct section handling in VM run assembly code</li>
+<li>2026-11-29 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/3342507eae807526b49595409847bd87e0c9e5f4"><code>3342507e</code></a> Merge branch 'feat/visistas-and-lucarne-foundations' of ssh://git.strat9-os.org:2222/strat9-os/strat9-os into feat/visistas-and-lucarne-foundations</li>
+<li>2026-11-29 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/c5f82b4e5bebb099da86ffab139c9027deb37ea0"><code>c5f82b4e</code></a> Implement AMD-V support in s9vm backend</li>
+<li>2026-11-29 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/a5f1681741f19d9431c6f33642880ee411dacfca"><code>a5f16817</code></a> Add Lucarne desktop theme implementation</li>
+<li>2026-11-29 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/739cba8bb634f014d61f0de5da533ae708f3c36e"><code>739cba8b</code></a> Refactor code structure for improved readability and maintainability</li>
+<li>2026-11-29 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/a8943152ae618b163bc6808f3ea140e3c05e093c"><code>a8943152</code></a> feat(s9vm): FPU switching for both backends, SVM TLB shootdown, DR and MSR policy</li>
+<li>2026-11-29 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/d9f1ee8d13755d229972b4f9fe40d3f54ae10275"><code>d9f1ee8d</code></a> feat(svm): enhance AMD-V support with hypervisor detection and I/O exit decoding</li>
+<li>2026-11-29 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/2959bd1c955e22124e0d0fb7386481c58c40362b"><code>2959bd1c</code></a> Merge branch 'feat/visistas-and-lucarne-foundations' of ssh://git.strat9-os.org:2222/strat9-os/strat9-os into feat/visistas-and-lucarne-foundations</li>
+<li>2026-11-29 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/de5c8a22b79701638b26cb105eca66f6b4846ddc"><code>de5c8a22</code></a> feat(svm): update I/O and MSR permission map allocation types; add tests for AMD nested page table and VMCB state</li>
+<li>2026-11-29 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/5543fcd65977bb915b56b039f09635111f57ca1f"><code>5543fcd6</code></a> feat(svm): add svm_state and svm_vcpu modules for improved VMCB handling</li>
+<li>2026-11-29 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/3217d57c6e64ce57aab2c05c20cf68b8e3a8c36c"><code>3217d57c</code></a> Add AMD-V support with SVM capabilities and VMCB layout</li>
+<li>2026-11-29 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/04aa2d6bd30fd6c2751dce2bc40aa3b801e1ec1f"><code>04aa2d6b</code></a> test(sync): harden rwlock host tests (formatting, bounded reader loop)</li>
+<li>2026-11-29 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/3459426a833b2c013fc386675c26292804304376"><code>3459426a</code></a> feat(sync): replace Mutex with SpinLock for improved performance in various modules</li>
+<li>2026-11-29 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/184dbe18284bd8a09ff935ae6a09aaea34990225"><code>184dbe18</code></a> feat(cpuid): refactor CPU feature detection using raw_cpuid for improved accuracy and performance</li>
+<li>2026-11-29 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/a3ec0b1e157c1f1440c03bda81ac49ee910d7c4f"><code>a3ec0b1e</code></a> Refactor SMP and scheduler components for improved stability and performance</li>
+<li>2026-11-20 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/a41419e35650f1755930fb1ed2f5a2b51acfc276"><code>a41419e3</code></a> feat: enhance semaphore syscalls and add IPC tracing</li>
+<li>2026-11-20 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/be7b9557435820b24b81d62d081dda0f3015db5f"><code>be7b9557</code></a> Implement timeout functionality for IPC channels, ports, and semaphores</li>
+<li>2026-11-20 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/6a3a5838d79bf392ad98b735d06eab9df520b98c"><code>6a3a5838</code></a> feat(terminal): implement in-place initialization for TerminalCore to optimize stack usage</li>
+<li>2026-11-19 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/9e38dc1f0f1429f285f986f631319d22ce593b3b"><code>9e38dc1f</code></a> Implement terminal core with ANSI support, scrollback buffer, and stress test client</li>
+<li>2026-11-18 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/3755e9b57e7528609e08c268de88bcb5e146d5cd"><code>3755e9b5</code></a> Refactor CPU feature detection, improve boot beeps, and enhance namespace management</li>
+<li>2026-11-18 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/997246f321dcf9add1044c3cbf55d6fd22e5e642"><code>997246f3</code></a> Add layout and memory info formatting for kernel integration</li>
+<li>2026-11-18 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/e24b03454beb54449c8213f03da7421bdcbe5234"><code>e24b0345</code></a> feat(debug): Add E9 tracing for debugging and heap poisoning</li>
+<li>2026-11-17 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/637fe011da690b1b7461681c88b23d5dc8aef459"><code>637fe011</code></a> refactor: rename display to vasistas across the codebase</li>
+<li>2026-11-17 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/1ee6b3e4f76905e996c0b390759e9622ac279f81"><code>1ee6b3e4</code></a> Implement display scheme and framebuffer ownership management</li>
+<li>2026-11-17 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/7038a5a5ae82703921a89e4e677b3194799f7948"><code>7038a5a5</code></a> feat: reorganiser les chemins de dépendance et améliorer les tests de modules</li>
+<li>2026-11-17 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/84b5e2e1aa702cf7fd3a8d1a1a7f591f8e1d49e7"><code>84b5e2e1</code></a> Add framebuffer surface library with pixel operations and owned surfaces</li>
+<li>2026-11-17 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/45cd0f187a11ecd018d072994d590c611bc4e2c6"><code>45cd0f18</code></a> Refactor display core and server initialization to use in-place construction</li>
+<li>2026-11-17 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/88835c97d02eaeba2209faae3b4f91fae8c66d1e"><code>88835c97</code></a> Implement utimens syscall for setting file access and modification times</li>
+<li>2026-11-17 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/872da724d6234bc4384914c23549528876b80906"><code>872da724</code></a> feat: add support for STAT, RENAME, LINK, and CHMOD operations in VFS</li>
+<li>2026-11-17 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/5048d970f1d3f7ad8f74bf4af4a7400422137d62"><code>5048d970</code></a> feat: add PS/2 keyboard and mouse input normalization</li>
+<li>2026-11-16 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/35bf451f21a992172f96510a81b674a0391082e5"><code>35bf451f</code></a> feat(gui): add GUI audit commands and integrate into shell</li>
+<li>2026-11-15 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/84e9b8245037fa3a2113aaca9988adfb4c139541"><code>84e9b824</code></a> Merge remote-tracking branch 'origin/main' into feat/s9vm-p0</li>
+<li>2026-11-15 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/5f885b88b5e7daff829736249c1c7a1f171e84e8"><code>5f885b88</code></a> feat(abi): update ABI version to 0.4 and add SYS_SILO_GRANT_RESET syscall for grant management</li>
+<li>2026-11-15 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/eeee011c60f5825c391e2fcfc6ff96ffb83b0c00"><code>eeee011c</code></a> feat: implement SYS_SILO_GRANT syscall for per-subsystem access control</li>
+<li>2026-11-14 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/055ce6045460236a61d016e0edf85d91546efd65"><code>055ce604</code></a> cargo fmt</li>
+<li>2026-11-14 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/2af229197d24322973c760c9817a4fc617d56bda"><code>2af22919</code></a> Merge branch 'feat/s9vm-p0' of ssh://git.strat9-os.org:2222/strat9-os/strat9-os into feat/s9vm-p0</li>
+<li>2026-11-14 <a href="https://git.strat9-os.org/strat9-os/strat9-os/-/commit/44659ec67150e08452132a0351e790ab873d2d3d"><code>44659ec6</code></a> feat(abi): update ABI version to 0.2 and add new syscalls for command line handling and reboot functionality</li>
 </ul>
 <!-- AUTO-CHANGELOG:END -->
 
@@ -292,7 +272,6 @@
 
         <!-- Custom JS scripts -->
         <script src="src/theme/mermaid-init.js"></script>
-
 
 
     </div>

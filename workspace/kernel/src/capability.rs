@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Capability-based Security System
 //!
 //! See also: [Architecture Overview](https://strat9-os.org/strat9-os-docs/architecture.html)
@@ -67,6 +89,16 @@ pub enum ResourceType {
     Namespace,
     /// IPC transport endpoint (N1/N2/N3).
     IpcTransport,
+    /// An IOMMU domain delegated to a driver (SYS_IOMMU_*).
+    IommuDomain,
+    /// A DMA buffer mapped into an IOMMU domain.
+    DmaBuffer,
+    /// A remapped interrupt cookie (MSI / MSI-X with IR).
+    IrqCookie,
+    /// A virtual world managed by s9vm (`SYS_VMM_*`).
+    Vmm,
+    /// A virtual CPU belonging to a virtual world.
+    Vcpu,
 }
 
 /// Permissions associated with a capability
@@ -114,6 +146,95 @@ impl CapPermissions {
             revoke: true,
         }
     }
+
+    /// True when every right in `self` is also present in `other`.
+    pub const fn is_subset_of(&self, other: &Self) -> bool {
+        (!self.read || other.read)
+            && (!self.write || other.write)
+            && (!self.execute || other.execute)
+            && (!self.grant || other.grant)
+            && (!self.revoke || other.revoke)
+    }
+
+    /// Rights present in both `self` and `other` (per-field AND).
+    pub const fn intersection(&self, other: &Self) -> Self {
+        CapPermissions {
+            read: self.read && other.read,
+            write: self.write && other.write,
+            execute: self.execute && other.execute,
+            grant: self.grant && other.grant,
+            revoke: self.revoke && other.revoke,
+        }
+    }
+
+    /// True when no right is enabled.
+    pub const fn is_none(&self) -> bool {
+        !self.read && !self.write && !self.execute && !self.grant && !self.revoke
+    }
+}
+
+/// DMA rights carried by an IOMMU-related capability.
+///
+/// These are deliberately separate from [`CapPermissions`]: `read`/`write` on
+/// a capability describe what the *holder* may do to the resource, while
+/// `DmaRights` describe what a *device* may do through a mapping.  Overloading
+/// the two made it too easy to grant device write access by accident.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DmaRights {
+    /// Create new mappings.
+    pub map: bool,
+    /// Remove existing mappings.
+    pub unmap: bool,
+    /// Device may read memory through the mapping.
+    pub read: bool,
+    /// Device may write memory through the mapping.
+    pub write: bool,
+    /// May attach interrupt cookies to the domain.
+    pub irq: bool,
+}
+
+impl DmaRights {
+    /// No DMA right at all.
+    pub const fn none() -> Self {
+        DmaRights {
+            map: false,
+            unmap: false,
+            read: false,
+            write: false,
+            irq: false,
+        }
+    }
+
+    /// Map/unmap, read-only device access.
+    pub const fn map_read() -> Self {
+        DmaRights {
+            map: true,
+            unmap: true,
+            read: true,
+            write: false,
+            irq: false,
+        }
+    }
+
+    /// Full DMA control, including interrupt cookies.
+    pub const fn all() -> Self {
+        DmaRights {
+            map: true,
+            unmap: true,
+            read: true,
+            write: true,
+            irq: true,
+        }
+    }
+
+    /// True when every right in `required` is present.
+    pub const fn contains(self, required: DmaRights) -> bool {
+        (!required.map || self.map)
+            && (!required.unmap || self.unmap)
+            && (!required.read || self.read)
+            && (!required.write || self.write)
+            && (!required.irq || self.irq)
+    }
 }
 
 /// A capability token that grants access to a kernel resource
@@ -138,19 +259,27 @@ pub struct Capability {
     /// receiver can distinguish individual clients without learning their
     /// global task IDs.
     pub badge: u64,
+    /// Device-side DMA rights (IOMMU capabilities only).
+    ///
+    /// Always [`DmaRights::none`] for capabilities that do not describe a DMA
+    /// domain or buffer.
+    pub dma: DmaRights,
 }
 
-/// Table of capabilities for a process
+/// Table of capabilities for a process.
+///
+/// All access goes through `&self`; the map is protected by an internal
+/// spinlock so that multi-threaded processes can share the table safely.
 pub struct CapabilityTable {
     /// Mapping from capability ID to capability
-    capabilities: BTreeMap<CapId, Capability>,
+    capabilities: SpinLock<BTreeMap<CapId, Capability>>,
 }
 
 impl Clone for CapabilityTable {
     /// Performs the clone operation.
     fn clone(&self) -> Self {
         Self {
-            capabilities: self.capabilities.clone(),
+            capabilities: SpinLock::new(self.capabilities.lock().clone()),
         }
     }
 }
@@ -159,46 +288,91 @@ impl CapabilityTable {
     /// Create a new empty capability table
     pub fn new() -> Self {
         CapabilityTable {
-            capabilities: BTreeMap::new(),
+            capabilities: SpinLock::new(BTreeMap::new()),
         }
     }
 
     /// Insert a capability into the table
-    pub fn insert(&mut self, cap: Capability) -> CapId {
+    pub fn insert(&self, cap: Capability) -> CapId {
         let id = cap.id;
+        // The global manager never calls back into a capability table, so it
+        // is safe to register before taking the table lock; the table lock is
+        // never held across a manager call.
         get_capability_manager().register_capability(cap.clone());
-        self.capabilities.insert(id, cap);
+        self.capabilities.lock().insert(id, cap);
         id
     }
 
     /// Remove a capability from the table
-    pub fn remove(&mut self, id: CapId) -> Option<Capability> {
-        let removed = self.capabilities.remove(&id);
+    pub fn remove(&self, id: CapId) -> Option<Capability> {
+        let removed = self.capabilities.lock().remove(&id);
         if removed.is_some() {
             let _ = get_capability_manager().revoke_capability(id);
         }
         removed
     }
 
-    /// Get a reference to a capability (no permission check).
-    pub fn get(&self, id: CapId) -> Option<&Capability> {
-        self.capabilities.get(&id)
+    /// Remove every capability for one of `resources` from this table.
+    ///
+    /// The global registry and resource counters are updated, but object-side
+    /// release hooks are deliberately not run. This is used when the kernel has
+    /// already destroyed the objects (for example every vCPU of a destroyed
+    /// world) and only needs to invalidate the caller's handles.
+    pub fn remove_resources(
+        &self,
+        resource_type: ResourceType,
+        resources: &[u64],
+    ) -> Vec<Capability> {
+        let mut removed = Vec::with_capacity(resources.len());
+        {
+            let mut capabilities = self.capabilities.lock();
+            capabilities.retain(|_, capability| {
+                if capability.resource_type == resource_type
+                    && resources.contains(&(capability.resource as u64))
+                {
+                    removed.push(capability.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        for capability in &removed {
+            let _ = get_capability_manager().revoke_capability(capability.id);
+        }
+        removed
+    }
+
+    /// Get an owned copy of a capability (no permission check).
+    pub fn get(&self, id: CapId) -> Option<Capability> {
+        self.capabilities.lock().get(&id).cloned()
     }
 
     /// Revoke all capabilities in this table and clear it.
     /// Does not allocate memory.
-    pub fn revoke_all(&mut self) {
+    pub fn revoke_all(&self) {
         let capabilities = self.take_all();
+        // Release after the table lock is dropped: `release_capability`
+        // takes the global manager lock and may destroy resources.
         for capability in &capabilities {
             release_capability(capability, None);
         }
     }
 
     /// Removes and returns every capability in this table.
-    pub fn take_all(&mut self) -> Vec<Capability> {
-        core::mem::take(&mut self.capabilities)
+    pub fn take_all(&self) -> Vec<Capability> {
+        core::mem::take(&mut *self.capabilities.lock())
             .into_values()
             .collect()
+    }
+
+    /// Replace the contents of this table with `other`'s.
+    ///
+    /// Used to publish a prepared table without writing the whole object
+    /// through a raw pointer.
+    pub fn replace(&self, mut other: CapabilityTable) {
+        let replacement = core::mem::take(other.capabilities.get_mut());
+        *self.capabilities.lock() = replacement;
     }
 
     /// Check whether any capability of the given resource type has required permissions.
@@ -207,7 +381,7 @@ impl CapabilityTable {
         resource_type: ResourceType,
         required: CapPermissions,
     ) -> bool {
-        self.capabilities.values().any(|cap| {
+        self.capabilities.lock().values().any(|cap| {
             cap.resource_type == resource_type
                 && (!required.read || cap.permissions.read)
                 && (!required.write || cap.permissions.write)
@@ -224,7 +398,7 @@ impl CapabilityTable {
         resource: usize,
         required: CapPermissions,
     ) -> bool {
-        self.capabilities.values().any(|cap| {
+        self.capabilities.lock().values().any(|cap| {
             cap.resource_type == resource_type
                 && cap.resource == resource
                 && (!required.read || cap.permissions.read)
@@ -235,39 +409,43 @@ impl CapabilityTable {
         })
     }
 
-    /// Get a reference to a capability if it exists and has the required permissions
-    pub fn get_with_permissions(&self, id: CapId, required: CapPermissions) -> Option<&Capability> {
-        self.capabilities.get(&id).filter(|cap| {
-            // Check if the capability has all required permissions
-            (!required.read || cap.permissions.read)
-                && (!required.write || cap.permissions.write)
-                && (!required.execute || cap.permissions.execute)
-                && (!required.grant || cap.permissions.grant)
-                && (!required.revoke || cap.permissions.revoke)
-        })
+    /// Find the first capability of `resource_type` with the required
+    /// permissions.  Used by syscalls that operate on a singleton resource
+    /// (the default NIC) without forcing userspace to carry a handle in the
+    /// legacy ABI.
+    pub fn find_by_type_with_permissions(
+        &self,
+        resource_type: ResourceType,
+        required: CapPermissions,
+    ) -> Option<Capability> {
+        self.capabilities
+            .lock()
+            .values()
+            .find(|cap| {
+                cap.resource_type == resource_type
+                    && (!required.read || cap.permissions.read)
+                    && (!required.write || cap.permissions.write)
+                    && (!required.execute || cap.permissions.execute)
+                    && (!required.grant || cap.permissions.grant)
+                    && (!required.revoke || cap.permissions.revoke)
+            })
+            .cloned()
     }
 
-    /// Get a mutable reference to a capability if it exists and has the required permissions
-    pub fn get_mut_with_permissions(
-        &mut self,
-        id: CapId,
-        required: CapPermissions,
-    ) -> Option<&mut Capability> {
-        if let Some(cap) = self.capabilities.get_mut(&id) {
-            // Check if the capability has all required permissions
-            if (!required.read || cap.permissions.read)
-                && (!required.write || cap.permissions.write)
-                && (!required.execute || cap.permissions.execute)
-                && (!required.grant || cap.permissions.grant)
-                && (!required.revoke || cap.permissions.revoke)
-            {
-                Some(cap)
-            } else {
-                None
-            }
-        } else {
-            None
-        }
+    /// Get an owned copy of a capability if it exists and has the required permissions
+    pub fn get_with_permissions(&self, id: CapId, required: CapPermissions) -> Option<Capability> {
+        self.capabilities
+            .lock()
+            .get(&id)
+            .filter(|cap| {
+                // Check if the capability has all required permissions
+                (!required.read || cap.permissions.read)
+                    && (!required.write || cap.permissions.write)
+                    && (!required.execute || cap.permissions.execute)
+                    && (!required.grant || cap.permissions.grant)
+                    && (!required.revoke || cap.permissions.revoke)
+            })
+            .cloned()
     }
 
     /// Duplicate a capability (grant permission required).
@@ -275,22 +453,20 @@ impl CapabilityTable {
     /// The new capability inherits the same badge as the original.
     /// Use [`duplicate_with_badge`] when delegating to assign a custom badge
     /// that identifies the delegation chain to the receiver.
-    pub fn duplicate(&mut self, id: CapId) -> Option<Capability> {
-        if let Some(cap) = self.capabilities.get(&id) {
-            if cap.permissions.grant {
-                Some(Capability {
-                    id: CapId::new(),
-                    resource_type: cap.resource_type,
-                    permissions: cap.permissions,
-                    resource: cap.resource,
-                    badge: cap.badge,
-                })
-            } else {
-                None
-            }
-        } else {
-            None
+    pub fn duplicate(&self, id: CapId) -> Option<Capability> {
+        let caps = self.capabilities.lock();
+        let cap = caps.get(&id)?;
+        if !cap.permissions.grant {
+            return None;
         }
+        Some(Capability {
+            id: CapId::new(),
+            resource_type: cap.resource_type,
+            permissions: cap.permissions,
+            resource: cap.resource,
+            badge: cap.badge,
+            dma: cap.dma,
+        })
     }
 
     /// Duplicate a capability with a custom badge (grant permission required).
@@ -299,22 +475,20 @@ impl CapabilityTable {
     /// the receiver a badge the receiver can use to distinguish senders.
     /// The `new_badge` value is injected by the kernel : the sender cannot
     /// override it at send time.
-    pub fn duplicate_with_badge(&mut self, id: CapId, new_badge: u64) -> Option<Capability> {
-        if let Some(cap) = self.capabilities.get(&id) {
-            if cap.permissions.grant {
-                Some(Capability {
-                    id: CapId::new(),
-                    resource_type: cap.resource_type,
-                    permissions: cap.permissions,
-                    resource: cap.resource,
-                    badge: new_badge,
-                })
-            } else {
-                None
-            }
-        } else {
-            None
+    pub fn duplicate_with_badge(&self, id: CapId, new_badge: u64) -> Option<Capability> {
+        let caps = self.capabilities.lock();
+        let cap = caps.get(&id)?;
+        if !cap.permissions.grant {
+            return None;
         }
+        Some(Capability {
+            id: CapId::new(),
+            resource_type: cap.resource_type,
+            permissions: cap.permissions,
+            resource: cap.resource,
+            badge: new_badge,
+            dma: cap.dma,
+        })
     }
 }
 
@@ -340,12 +514,49 @@ impl CapabilityManager {
         }
     }
 
-    /// Register a new resource and return a capability to access it
+    /// Build a capability without publishing it or taking a resource reference.
+    ///
+    /// The caller must pass it to [`CapabilityTable::insert`] (or explicitly
+    /// register it) exactly once. This avoids the historical double
+    /// registration performed by `create_capability` followed by `insert`.
+    pub fn create_unregistered_capability(
+        &self,
+        resource_type: ResourceType,
+        resource: usize,
+        permissions: CapPermissions,
+    ) -> Capability {
+        let id = CapId::new();
+        Capability {
+            badge: id.as_u64(),
+            id,
+            resource_type,
+            permissions,
+            resource,
+            dma: DmaRights::none(),
+        }
+    }
+
+    /// Register a new resource and return a capability to access it.
     pub fn create_capability(
         &self,
         resource_type: ResourceType,
         resource: usize,
         permissions: CapPermissions,
+    ) -> Capability {
+        let cap = self.create_unregistered_capability(resource_type, resource, permissions);
+        self.register_capability(cap.clone());
+        cap
+    }
+
+    /// Register a resource and grant explicit device-side DMA rights.
+    ///
+    /// Used by the IOMMU syscalls for `IommuDomain` / `DmaBuffer` handles.
+    pub fn create_dma_capability(
+        &self,
+        resource_type: ResourceType,
+        resource: usize,
+        permissions: CapPermissions,
+        dma: DmaRights,
     ) -> Capability {
         let id = CapId::new();
         let cap = Capability {
@@ -354,6 +565,7 @@ impl CapabilityManager {
             resource_type,
             permissions,
             resource,
+            dma,
         };
 
         self.all_capabilities.lock().insert(cap.id, cap.clone());
@@ -430,11 +642,88 @@ pub fn get_capability_manager() -> &'static CapabilityManager {
     CAPABILITY_MANAGER.call_once(CapabilityManager::new)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intersection_narrows_to_grant_ceiling() {
+        let requested = CapPermissions::read_write();
+        let granted = CapPermissions {
+            read: true,
+            write: false,
+            execute: false,
+            grant: true,
+            revoke: false,
+        };
+        let narrowed = requested.intersection(&granted);
+        assert!(narrowed.read);
+        assert!(!narrowed.write);
+        assert!(narrowed.grant);
+        assert!(narrowed.is_subset_of(&granted));
+    }
+
+    #[test]
+    fn disjoint_permissions_intersect_to_none() {
+        let read = CapPermissions {
+            read: true,
+            ..CapPermissions::none()
+        };
+        let write = CapPermissions {
+            write: true,
+            ..CapPermissions::none()
+        };
+        assert!(read.intersection(&write).is_none());
+    }
+
+    #[test]
+    fn unregistered_capability_is_counted_once_after_table_insert() {
+        let manager = get_capability_manager();
+        let resource = usize::MAX;
+        let cap = manager.create_unregistered_capability(
+            ResourceType::Device,
+            resource,
+            CapPermissions {
+                read: true,
+                ..CapPermissions::none()
+            },
+        );
+        assert_eq!(
+            manager.resource_capability_count(ResourceType::Device, resource),
+            0
+        );
+
+        let table = CapabilityTable::new();
+        let id = table.insert(cap);
+        assert_eq!(
+            manager.resource_capability_count(ResourceType::Device, resource),
+            1
+        );
+        assert!(table.remove(id).is_some());
+        assert_eq!(
+            manager.resource_capability_count(ResourceType::Device, resource),
+            0
+        );
+    }
+}
+
 /// Releases a capability and cleans up the underlying resource.
 pub fn release_capability(cap: &Capability, owner_task: Option<TaskId>) {
     let _ = get_capability_manager().revoke_capability(cap.id);
     let remaining_caps =
         get_capability_manager().resource_capability_count(cap.resource_type, cap.resource);
+
+    // World/vCPU teardown may wait for kernel tasks and must never run while
+    // process cleanup holds the scheduler lock. Queue the last-reference
+    // destruction for a safe VMM entry point instead.
+    if remaining_caps == 0 {
+        match cap.resource_type {
+            ResourceType::Vmm | ResourceType::Vcpu => {
+                crate::syscall::vmm::defer_resource_destroy(cap.resource_type, cap.resource as u64);
+            }
+            _ => {}
+        }
+    }
 
     let shared_resource = match cap.resource_type {
         ResourceType::SharedRing => Some(MultiHandleResource::SharedRing(ipc::RingId::from_u64(

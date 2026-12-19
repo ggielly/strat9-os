@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Task State Segment (TSS) for Strat9-OS
 //!
 //! The TSS is required for:
@@ -5,7 +27,6 @@
 //! - Ring 3 -> Ring 0 stack switching (privilege_stack_table[0] = rsp0)
 
 use core::{
-    mem::MaybeUninit,
     panic::Location,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -27,16 +48,67 @@ pub struct LoadedTssInfo {
 /// IST index used for the double fault handler
 pub const DOUBLE_FAULT_IST_INDEX: u16 = 0;
 
+/// IST index used for the NMI handler.
+///
+/// NMIs are not maskable and can fire at any instruction boundary, including
+/// the window where a syscall exit has already loaded the user RSP while still
+/// in Ring 0 (`pop rsp` before `sysretq`). Without a dedicated stack the NMI
+/// handler would run on that user-controlled stack, which is both a
+/// denial-of-service (SMAP fault -> double fault) and a stack-tampering risk.
+pub const NMI_IST_INDEX: u16 = 1;
+
+/// Number of IST entries provisioned per CPU.
+const IST_COUNT: usize = 2;
+
 /// IST stack size (20 KB)
 const IST_STACK_SIZE: usize = 4096 * 5;
 
-/// Static IST stacks for double fault handler (per-CPU)
-static mut IST_STACKS: [[u8; IST_STACK_SIZE]; crate::arch::x86_64::percpu::MAX_CPUS] =
-    [[0; IST_STACK_SIZE]; crate::arch::x86_64::percpu::MAX_CPUS];
+/// Static IST stacks (per-CPU, per-IST entry)
+static mut IST_STACKS: [[[u8; IST_STACK_SIZE]; IST_COUNT]; crate::arch::x86_64::percpu::MAX_CPUS] =
+    [[[0; IST_STACK_SIZE]; IST_COUNT]; crate::arch::x86_64::percpu::MAX_CPUS];
+
+/// Per-CPU TSS slot.
+///
+/// `UnsafeCell` provides the interior mutability: each CPU initializes and
+/// updates only its own slot, while other CPUs may read `rsp0` for diagnostics.
+struct TssSlot(core::cell::UnsafeCell<TaskStateSegment>);
+
+// SAFETY: the only cross-CPU accesses are:
+// - `kernel_stack_for(cpu)` / `loaded_tss_info()` reads of a single aligned u64;
+// - `set_kernel_stack_for(cpu)` writes by the owning CPU with IRQs disabled.
+// A concurrent read/write of one aligned u64 is atomic at the hardware level,
+// and the scheduler serializes switches on the owning CPU.
+unsafe impl Sync for TssSlot {}
+
+impl TssSlot {
+    const fn new() -> Self {
+        Self(core::cell::UnsafeCell::new(TaskStateSegment::new()))
+    }
+
+    /// Shared access.
+    ///
+    /// # Safety
+    /// The caller must not hold a mutable reference to this slot, and must
+    /// keep the returned reference short-lived (the owning CPU may update the
+    /// TSS at any context switch).
+    unsafe fn get(&self) -> &TaskStateSegment {
+        // SAFETY: upheld by the caller.
+        unsafe { &*self.0.get() }
+    }
+
+    /// Exclusive access for the owning CPU.
+    ///
+    /// # Safety
+    /// No other reference to this slot may be used concurrently.
+    unsafe fn get_mut(&self) -> &mut TaskStateSegment {
+        // SAFETY: upheld by the caller.
+        unsafe { &mut *self.0.get() }
+    }
+}
 
 /// Per-CPU TSS storage
-static mut TSS: [MaybeUninit<TaskStateSegment>; crate::arch::x86_64::percpu::MAX_CPUS] =
-    [const { MaybeUninit::uninit() }; crate::arch::x86_64::percpu::MAX_CPUS];
+static TSS: [TssSlot; crate::arch::x86_64::percpu::MAX_CPUS] =
+    [const { TssSlot::new() }; crate::arch::x86_64::percpu::MAX_CPUS];
 
 static TSS_INIT: [AtomicBool; crate::arch::x86_64::percpu::MAX_CPUS] =
     [const { AtomicBool::new(false) }; crate::arch::x86_64::percpu::MAX_CPUS];
@@ -59,20 +131,18 @@ pub fn init_cpu(cpu_index: usize) {
     );
     // SAFETY: Called during init (BSP) or AP bring-up before interrupts are enabled on that CPU.
     unsafe {
-        let stack_ptr = &raw const IST_STACKS[cpu_index] as *const u8;
-        let stack_end = VirtAddr::from_ptr(stack_ptr) + IST_STACK_SIZE as u64;
-        let mut tss = TaskStateSegment::new();
-        tss.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] = stack_end;
+        let tss = TSS[cpu_index].get_mut();
+        for ist_index in 0..IST_COUNT {
+            let stack_ptr = &raw const IST_STACKS[cpu_index][ist_index] as *const u8;
+            let stack_end = VirtAddr::from_ptr(stack_ptr) + IST_STACK_SIZE as u64;
+            tss.interrupt_stack_table[ist_index] = stack_end;
+        }
 
-        TSS[cpu_index].write(tss);
         TSS_INIT[cpu_index].store(true, Ordering::Release);
 
-        let ist_addr = VirtAddr::from_ptr(stack_ptr);
         // Raw e9 output : format_args! + Port write hangs before IDT is loaded.
         for &b in b"TSS init OK\n" {
-            unsafe {
-                core::arch::asm!("out 0xe9, al", in("al") b, options(nomem, nostack));
-            }
+            core::arch::asm!("out 0xe9, al", in("al") b, options(nomem, nostack));
         }
     }
 }
@@ -87,8 +157,11 @@ pub fn tss_for(cpu_index: usize) -> &'static TaskStateSegment {
     if !TSS_INIT[cpu_index].load(Ordering::Acquire) {
         panic!("TSS for CPU{} not initialized", cpu_index);
     }
-    // SAFETY: TSS was initialized in init_cpu and lives for 'static.
-    unsafe { &*TSS[cpu_index].as_ptr() }
+    // SAFETY: TSS was initialized in init_cpu and lives for 'static. The
+    // reference is only consumed immediately to build the GDT descriptor;
+    // the owning CPU's later rsp0 updates go through TssSlot::get_mut with
+    // IRQs disabled, after this reference is gone.
+    unsafe { TSS[cpu_index].get() }
 }
 
 /// Return TSS.rsp0 for a specific CPU, if its TSS is initialized.
@@ -99,11 +172,9 @@ pub fn kernel_stack_for(cpu_index: usize) -> Option<VirtAddr> {
     if !TSS_INIT[cpu_index].load(Ordering::Acquire) {
         return None;
     }
-    // SAFETY: The TSS for this CPU is initialized and lives for the whole kernel lifetime.
-    unsafe {
-        let tss = &*TSS[cpu_index].as_ptr();
-        Some(tss.privilege_stack_table[0])
-    }
+    // SAFETY: The TSS for this CPU is initialized; rsp0 is a single aligned u64.
+    let tss = unsafe { TSS[cpu_index].get() };
+    Some(tss.privilege_stack_table[0])
 }
 
 /// Read the TSS currently loaded in TR by decoding the live GDT entry.
@@ -185,17 +256,22 @@ pub fn set_kernel_stack_for(cpu_index: usize, stack_top: VirtAddr) {
         return;
     }
     let caller = Location::caller();
+    // SAFETY: only the owning CPU updates its own slot, with IRQs disabled or
+    // from the scheduler with the LOCAL lock held, so no other reference to
+    // this slot is used concurrently.
     unsafe {
-        let tss = &raw mut *TSS[cpu_index].as_mut_ptr();
-        let old_stack_top = (*tss).privilege_stack_table[0];
-        (*tss).privilege_stack_table[0] = stack_top;
-        crate::e9_println!(
-            "[tss-set] cpu={} old={:#x} new={:#x} caller={}:{}",
-            cpu_index,
-            old_stack_top.as_u64(),
-            stack_top.as_u64(),
-            caller.file(),
-            caller.line()
-        );
+        let tss = TSS[cpu_index].get_mut();
+        let old_stack_top = tss.privilege_stack_table[0];
+        tss.privilege_stack_table[0] = stack_top;
+        if crate::debug_cfg::E9_TRACE_TSS {
+            crate::e9_println!(
+                "[tss-set] cpu={} old={:#x} new={:#x} caller={}:{}",
+                cpu_index,
+                old_stack_top.as_u64(),
+                stack_top.as_u64(),
+                caller.file(),
+                caller.line()
+            );
+        }
     }
 }

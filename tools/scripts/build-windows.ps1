@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
     Build strat9-os under Windows and create bootable ISO.
@@ -35,8 +35,16 @@ function Step([string]$Name) {
     Write-Host "`n=== $Name ===" -ForegroundColor Cyan
 }
 
-function CargoBuild([string]$Cwd, [string[]]$ExtraArgs = @()) {
+function CargoBuild([string]$Cwd, [string[]]$ExtraArgs = @(), [string]$TargetDir = "", [hashtable]$Env = @{}) {
     $Args = @("build", "--target", $Target) + $CargoProfile.Split(" ") + $ExtraArgs
+    if ($TargetDir) { $Args += @("--target-dir", $TargetDir) }
+    # Optional per-component environment (e.g. RUSTFLAGS for a standalone
+    # package that does not inherit workspace/components/.cargo/config.toml).
+    $SavedEnv = @{}
+    foreach ($Key in $Env.Keys) {
+        $SavedEnv[$Key] = [Environment]::GetEnvironmentVariable($Key)
+        Set-Item -Path "Env:$Key" -Value $Env[$Key]
+    }
     Push-Location $Cwd
     try {
         & cargo $Args 2>&1 | ForEach-Object { Write-Host $_ }
@@ -44,6 +52,9 @@ function CargoBuild([string]$Cwd, [string[]]$ExtraArgs = @()) {
     }
     finally {
         Pop-Location
+        foreach ($Key in $Env.Keys) {
+            [Environment]::SetEnvironmentVariable($Key, $SavedEnv[$Key])
+        }
     }
 }
 
@@ -85,6 +96,11 @@ $Components = @(
     @{ Name = "strate-fs-ramfs"; Cwd = "workspace\components\strate-fs-ramfs" }
     @{ Name = "strate-init"; Cwd = "workspace\components\strate-init" }
     @{ Name = "strate-console-admin"; Cwd = "workspace\components\strate-console-admin" }
+    @{ Name = "s9vm-console"; Cwd = "workspace\components\s9vm-console" }
+    @{ Name = "s9vm-vmm"; Cwd = "workspace\components\s9vm-vmm" }
+    # Bare-metal guest kernel image: standalone crate, own linker script at 0x100000.
+    # Bare-metal guest kernel image: standalone crate, its .cargo/config.toml carries the linker flags.
+    @{ Name = "s9vm-guest"; Cwd = "workspace\guest\s9vm-guest"; TargetDir = (Join-Path $RootDir "target") }
     @{ Name = "strate-net"; Cwd = "workspace\components\strate-net" }
     @{ Name = "strate-bus"; Cwd = "workspace\components\strate-bus" }
     @{ Name = "strate-wasm"; Cwd = "workspace\components\strate-wasm" }
@@ -108,7 +124,10 @@ $Skipped = @()
 foreach ($Comp in $Components) {
     Write-Host "  Building $($Comp.Name)..." -NoNewline
     try {
-        CargoBuild (Join-Path $RootDir $Comp.Cwd)
+        $BuildArgs = @{ Cwd = (Join-Path $RootDir $Comp.Cwd) }
+        if ($Comp.ContainsKey("TargetDir")) { $BuildArgs.TargetDir = $Comp.TargetDir }
+        if ($Comp.ContainsKey("Env")) { $BuildArgs.Env = $Comp.Env }
+        CargoBuild @BuildArgs
         Write-Host " OK" -ForegroundColor Green
     }
     catch {
@@ -168,10 +187,15 @@ $Modules = @(
     @{ Src = "target\$Target\$ProfileDir\strate-fs-ramfs"; Dst = "initfs/strate-fs-ramfs" }
     @{ Src = "target\$Target\$ProfileDir\strate-init"; Dst = "initfs/init" }
     @{ Src = "target\$Target\$ProfileDir\console-admin"; Dst = "initfs/console-admin" }
+    @{ Src = "target\$Target\$ProfileDir\s9vm-console"; Dst = "initfs/s9vm-console" }
+    @{ Src = "target\$Target\$ProfileDir\s9vm-vmm"; Dst = "initfs/s9vm-vmm" }
+    @{ Src = "target\$Target\$ProfileDir\s9vm-guest"; Dst = "initfs/s9vm-guest" }
+    @{ Src = "target\$Target\$ProfileDir\strate-net-silo"; Dst = "initfs/strate-net-silo" }
     @{ Src = "target\$Target\$ProfileDir\strate-net-silo"; Dst = "initfs/strate-net" }
     @{ Src = "target\$Target\$ProfileDir\strate-bus"; Dst = "initfs/strate-bus" }
     @{ Src = "target\$Target\$ProfileDir\strate-wasm"; Dst = "initfs/strate-wasm" }
     @{ Src = "target\$Target\$ProfileDir\strate-webrtc"; Dst = "initfs/strate-webrtc" }
+    @{ Src = "target\$Target\$ProfileDir\dhcp-client"; Dst = "initfs/dhcp-client" }
     @{ Src = "target\$Target\$ProfileDir\dhcp-client"; Dst = "initfs/bin/dhcp-client" }
     @{ Src = "target\$Target\$ProfileDir\ping"; Dst = "initfs/bin/ping" }
     @{ Src = "target\$Target\$ProfileDir\telnetd"; Dst = "initfs/bin/telnetd" }

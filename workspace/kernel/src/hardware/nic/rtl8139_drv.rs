@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 // RTL8139 Ethernet Controller Driver
 // Reference: RTL8139/RTL8100 Series Data Sheet
 
@@ -7,10 +29,10 @@ use crate::{
         pci_client::{self as pci, Bar, ProbeCriteria},
     },
     memory::{allocate_zeroed_frame, phys_to_virt},
+    sync::SpinLock,
 };
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
-use spin::Mutex;
 
 use crate::hardware::nic::NetError;
 
@@ -115,7 +137,7 @@ impl Ports {
 }
 
 pub struct Rtl8139Device {
-    ports: Mutex<Ports>,
+    ports: SpinLock<Ports>,
     rx_buffer: *mut u8,
     rx_phys: u64,
     rx_offset: AtomicUsize,
@@ -165,7 +187,7 @@ impl Rtl8139Device {
         }
 
         let mut device = Self {
-            ports: Mutex::new(ports),
+            ports: SpinLock::new(ports),
             rx_buffer,
             rx_phys,
             rx_offset: AtomicUsize::new(0),
@@ -337,7 +359,7 @@ impl NetworkDevice for Rtl8139Device {
     }
 }
 
-static RTL8139_DEVICES: Mutex<Vec<Arc<Rtl8139Device>>> = Mutex::new(Vec::new());
+static RTL8139_DEVICES: SpinLock<Vec<Arc<Rtl8139Device>>> = SpinLock::new(Vec::new());
 
 /// Performs the init operation.
 pub fn init() {
