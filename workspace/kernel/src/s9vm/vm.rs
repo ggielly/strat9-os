@@ -1,0 +1,4613 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
+//! s9vm : registry of virtual worlds and guest memory.
+//!
+//! This layer keeps the world registry (opaque identifier, name, owning silo,
+//! state) and owns, for each world, its guest memory: pinned frames, GPA map
+//! (`GuestMap`) and second-level translation tables (`SecondLevelMemory`).
+//!
+//! Invariants:
+//! - a guest frame is **pinned** for as long as the world lives (never
+//!   swapped, never freed);
+//! - destruction order frees the translation tables first, then the guest
+//!   frames;
+//! - no frame allocation is done while holding the registry lock: memory is
+//!   taken out of the registry, manipulated, then put back in place.
+//!
+//! No policy is decided here: access checks are done by the syscall layer
+//! (capabilities).
+
+use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+
+use crate::{
+    hardware::iommu::{DmaProt, Domain as HardwareIommuDomain, FaultPolicy, MappingKind, Sbdf},
+    memory::frame::{FrameAllocOptions, FramePurpose, PhysFrame},
+    process::{kthread, scheduler::ticks, sleep_current_task_ticks, TaskId},
+    s9vm::{
+        apic::LocalApic,
+        backend::{HwVcpu, VcpuOps},
+        caps::HwCaps,
+        emulate::{interrupt_action, interrupt_deliverable, InterruptAction},
+        exit::{self, ExitClass},
+        exitqueue::{run_request_available, take_run_result, ExitQueue},
+        guest::{FixedBits, GuestState},
+        image::{Image, Segment},
+        iommu::{DeviceId, DomainId, IommuError, IommuModel},
+        machine::Machine,
+        memmap::{contiguous_2m_aligned, perms_from_abi, plan_map, GuestMap, MapError, MAX_GPA},
+        mmu::{EptMemType, Perms as MmuPerms, PAGE_SIZE},
+        system::{decode_cr8_access, Cr8Access},
+        timing::{ExitLatencyHistogram, WorldTiming, EXIT_LATENCY_BUCKETS},
+        vcpu::{ExitInfo, SecondLevelMemory, VcpuError},
+        virtio_blk::VirtioBlk,
+    },
+    sync::{SpinLock, SpinLockGuard, WaitQueue},
+};
+use strat9_abi::vmm::{
+    exit_kind, VmmExitEvent, VmmRegs, VMM_DISK_DEFAULT_BYTES, VMM_DISK_MAX_BYTES,
+    VMM_DISK_SECTOR_SIZE, VMM_IOMMU_MAX_MAP_BYTES,
+};
+
+/// Maximum number of simultaneous worlds (safety bound).
+pub const MAX_WORLDS: usize = 64;
+/// Maximum length of a name.
+pub const NAME_MAX: usize = 32;
+/// Maximum number of vCPUs per world (safety bound, before quotas).
+pub const MAX_VCPUS_PER_WORLD: usize = 32;
+/// Maximum number of guest modules/initrd ranges per world.
+pub const MAX_MODULES_PER_WORLD: usize = 4;
+/// Maximum size of one guest module copied through `SYS_VMM_LOAD_MODULE`.
+pub const MAX_MODULE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum length of the guest command line stored by `SYS_VMM_SET_CMDLINE`.
+pub const CMDLINE_MAX: usize = 256;
+/// Maximum bytes covered by one `SYS_VMM_MAP_IOMMU` request (1 GiB).
+pub const IOMMU_MAX_MAP_BYTES: u64 = VMM_IOMMU_MAX_MAP_BYTES;
+/// Granularity of one IOMMU leaf installed by `SYS_VMM_MAP_IOMMU`.
+const IOMMU_PAGE_SIZE: u64 = PAGE_SIZE;
+/// Size of a large IOMMU leaf (2 MiB) installed when `REQUIRE_2M` is set.
+const IOMMU_LARGE_PAGE_SIZE: u64 = 2 * 1024 * 1024;
+/// Default guest page quota (1 GiB).
+pub const DEFAULT_QUOTA_PAGES: u64 = 262_144;
+/// `RFLAGS.IF`: the guest is interruptible.
+const RFLAGS_IF: u64 = 1 << 9;
+/// Maximum bytes queued for the guest console at once.
+pub const MAX_CONSOLE_PENDING: usize = 64 * 1024;
+/// Maximum bytes of console output kept for the user side.
+pub const MAX_CONSOLE_OUTPUT: usize = 64 * 1024;
+/// Maximum frames queued for the guest network device.
+pub const MAX_PENDING_FRAMES: usize = 64;
+/// Maximum size of one injected network frame.
+pub const MAX_FRAME_SIZE: usize = 64 * 1024;
+/// Maximum number of guest-transmitted frames buffered for the network
+/// front-end.
+pub const MAX_NETWORK_OUTPUT_FRAMES: usize = 64;
+/// Maximum number of guest-transmitted octets buffered for the network
+/// front-end.
+pub const MAX_NETWORK_OUTPUT_BYTES: usize = 256 * 1024;
+
+/// Atomic world-control bit: stop accepting guest entries until resumed.
+const WORLD_PAUSED: u8 = 1 << 0;
+/// Atomic world-control bit: teardown has started.
+const WORLD_CLOSING: u8 = 1 << 1;
+
+/// Public record of a world.
+#[derive(Debug, Clone, Copy)]
+pub struct WorldRecord {
+    /// Opaque identifier (never 0).
+    pub id: u64,
+    /// Name (truncated UTF-8, zero-padded).
+    pub name: [u8; NAME_MAX],
+    /// Usable length of the name.
+    pub name_len: u8,
+    /// Owning silo (0 = kernel world).
+    pub silo_id: u32,
+    /// State (`strat9_abi::vmm::state` constants).
+    pub state: u32,
+    /// Number of registered vCPUs.
+    pub vcpu_count: u32,
+    /// Mapped guest pages.
+    pub mapped_pages: u64,
+}
+
+impl WorldRecord {
+    fn new(id: u64, name: &[u8], silo_id: u32) -> Self {
+        let mut stored = [0u8; NAME_MAX];
+        let length = name.len().min(NAME_MAX);
+        stored[..length].copy_from_slice(&name[..length]);
+        Self {
+            id,
+            name: stored,
+            name_len: length as u8,
+            silo_id,
+            state: strat9_abi::vmm::state::CREATED,
+            vcpu_count: 0,
+            mapped_pages: 0,
+        }
+    }
+
+    /// Name as a slice of usable bytes.
+    pub fn name_slice(&self) -> &[u8] {
+        &self.name[..self.name_len as usize]
+    }
+}
+
+/// Cumulative execution counters of a world.
+///
+/// They are diagnostics only: nothing in the engine depends on them. They are
+/// updated by the execution loop and exposed read-only through `/dev/vmm`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorldStats {
+    /// `RUN` calls that reached the hardware.
+    pub runs: u64,
+    /// Exits handed to policy through the event queue.
+    pub policy_exits: u64,
+    /// Exits replayed in the kernel by the device model.
+    pub emulated_exits: u64,
+    /// Replayed I/O instructions (PIC ports, POST port).
+    pub emulated_io: u64,
+    /// Replayed MMIO accesses (APIC and I/O APIC pages).
+    pub emulated_mmio: u64,
+    /// Replayed MSR accesses (x2APIC window).
+    pub emulated_msr: u64,
+    /// Interrupts injected into the guest.
+    pub injected_interrupts: u64,
+    /// Times interrupt-window exiting was armed.
+    pub windows_armed: u64,
+    /// Guest time slices that expired (preemption timer).
+    pub timer_exits: u64,
+}
+
+impl WorldStats {
+    /// Adds another set of counters to this one.
+    pub fn add(&mut self, other: &Self) {
+        self.runs = self.runs.saturating_add(other.runs);
+        self.policy_exits = self.policy_exits.saturating_add(other.policy_exits);
+        self.emulated_exits = self.emulated_exits.saturating_add(other.emulated_exits);
+        self.emulated_io = self.emulated_io.saturating_add(other.emulated_io);
+        self.emulated_mmio = self.emulated_mmio.saturating_add(other.emulated_mmio);
+        self.emulated_msr = self.emulated_msr.saturating_add(other.emulated_msr);
+        self.injected_interrupts = self
+            .injected_interrupts
+            .saturating_add(other.injected_interrupts);
+        self.windows_armed = self.windows_armed.saturating_add(other.windows_armed);
+        self.timer_exits = self.timer_exits.saturating_add(other.timer_exits);
+    }
+}
+
+/// Number of exit classes tracked by [`WorldTimingSnapshot`].
+pub const TIMING_CLASS_COUNT: usize = WorldTiming::class_count();
+
+/// Compact, `Copy` view of a world's cumulative timing aggregates.
+///
+/// Produced by the read-only `timing()` accessor. Latencies are expressed in
+/// time-stamp counter cycles, as measured on the CPU that ran the vCPU; no
+/// conversion to nanoseconds is done here, because the time-stamp counter
+/// frequency is a property of the host and must be supplied by the reader.
+///
+/// Semantics:
+/// - the histogram is **cumulative** for the lifetime of the world;
+/// - `window` and `peak_window` are the counts of the current and peak
+///   sliding windows of the global exit-rate meter, one slot per `run_vcpu`
+///   invocation (one time slice);
+/// - percentiles are conservative upper bounds of logarithmic buckets, never
+///   lower than the exact percentile (see the `timing` module).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorldTimingSnapshot {
+    /// Number of exits recorded since the world was created.
+    pub exits: u64,
+    /// Mean latency of every recorded exit, in cycles (0 when `exits == 0`).
+    pub mean_cycles: u64,
+    /// 95th percentile upper bound of every recorded exit, in cycles.
+    pub p95_cycles: u64,
+    /// Smallest recorded exit latency, in cycles (0 when `exits == 0`).
+    pub min_cycles: u64,
+    /// Largest recorded exit latency, in cycles (0 when `exits == 0`).
+    pub max_cycles: u64,
+    /// Number of in-kernel device-model replays measured.
+    pub handler_samples: u64,
+    /// Mean device-model replay latency, in cycles (0 when no sample).
+    pub handler_mean_cycles: u64,
+    /// 95th percentile upper bound of the device-model replay latency.
+    pub handler_p95_cycles: u64,
+    /// Cumulative number of exits per class, indexed by
+    /// [`WorldTiming::class_index`] (always `TIMING_CLASS_COUNT` entries).
+    pub per_class: [u64; TIMING_CLASS_COUNT],
+    /// Exits recorded in the current sliding window (all classes).
+    pub window: u64,
+    /// Highest sliding-window value observed (all classes).
+    pub peak_window: u64,
+}
+
+/// Guest memory layer errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VmError {
+    /// Unknown world.
+    Unknown,
+    /// Invalid reservation (alignment, overlap, quota).
+    Map(MapError),
+    /// No more frames available.
+    OutOfMemory,
+    /// Second-level translation error.
+    Translation(VcpuError),
+    /// A guest is running or another memory mutation owns the world.
+    Busy,
+}
+
+impl From<MapError> for VmError {
+    fn from(value: MapError) -> Self {
+        Self::Map(value)
+    }
+}
+
+impl From<VcpuError> for VmError {
+    fn from(value: VcpuError) -> Self {
+        Self::Translation(value)
+    }
+}
+
+/// Allocates a guest RAM frame (zeroed, non-movable, pinned).
+fn alloc_guest_frame() -> Option<PhysFrame> {
+    crate::sync::with_irqs_disabled(|token| {
+        FrameAllocOptions::new()
+            .purpose(FramePurpose::KernelData)
+            .allocate(token)
+            .ok()
+    })
+}
+
+/// Frees a list of guest frames.
+fn free_guest_frames(frames: Vec<PhysFrame>) {
+    if frames.is_empty() {
+        return;
+    }
+    crate::sync::with_irqs_disabled(|token| {
+        for frame in frames {
+            crate::memory::free_frame(token, frame);
+        }
+    });
+}
+
+/// Frames and large leaves owned by one `map` call.
+struct GuestAllocation {
+    frames: Vec<PhysFrame>,
+    large_leaves: Vec<u64>,
+}
+
+/// Guest memory of a world.
+pub struct WorldMemory {
+    second_level: SecondLevelMemory,
+    map: GuestMap,
+    allocations: BTreeMap<u64, GuestAllocation>,
+    aliases: BTreeMap<u64, u64>,
+}
+
+impl WorldMemory {
+    /// Creates empty guest memory.
+    pub fn new(quota_pages: u64) -> Result<Self, VmError> {
+        Ok(Self {
+            second_level: SecondLevelMemory::new()?,
+            map: GuestMap::new(quota_pages),
+            allocations: BTreeMap::new(),
+            aliases: BTreeMap::new(),
+        })
+    }
+
+    /// Reserved pages.
+    pub fn pages(&self) -> u64 {
+        self.map.pages()
+    }
+
+    /// Maps a GPA range into guest RAM (frames allocated and pinned).
+    ///
+    /// `memtype` must be `0` (write-back). Non-zero values are rejected until
+    /// the syscall ABI defines their encoding unambiguously.
+    ///
+    /// # Granularity
+    ///
+    /// The range is split by [`memmap::plan_map`]: a 2 MiB-aligned middle is
+    /// mapped with 2 MiB second-level leaves when the 512 newly allocated
+    /// host frames are 2 MiB aligned and physically contiguous, while a
+    /// partial head or tail stays on 4 KiB pages. A 2 MiB segment whose frames
+    /// are not contiguous (fragmented allocator) falls back to 4 KiB pages for
+    /// that segment, so correctness never depends on host contiguity.
+    ///
+    /// Large leaves reduce second-level table memory and TLB pressure; the
+    /// fallback keeps the mapping usable when the allocator cannot provide a
+    /// contiguous block.
+    ///
+    /// On failure, every mapping and every frame allocated during the call is
+    /// undone: the world's memory stays consistent. Quota accounting is
+    /// unchanged: a 2 MiB leaf still counts as 512 pages.
+    pub fn map(
+        &mut self,
+        caps: &HwCaps,
+        gpa: u64,
+        len: u64,
+        perms_bits: u32,
+        memtype: u8,
+    ) -> Result<u64, VmError> {
+        // 1. Plan the granularity, then validate and reserve the quota before
+        //    allocating anything.
+        let plan = plan_map(gpa, len)?;
+        if memtype != 0 {
+            return Err(VmError::Map(MapError::InvalidRange));
+        }
+        let memtype = EptMemType::WriteBack;
+        self.map.reserve(gpa, len, perms_bits, 0)?;
+        let decoded = perms_from_abi(perms_bits);
+        let perms = MmuPerms {
+            read: decoded.read,
+            write: decoded.write,
+            execute: decoded.execute,
+        };
+        let pages = len / PAGE_SIZE;
+        let mut allocated: Vec<PhysFrame> = Vec::with_capacity(pages as usize);
+        let mut large_leaves = Vec::new();
+        // Installed mappings, in order: (gpa, len, is_2m_leaf).
+        let mut installed: Vec<(u64, u64, bool)> = Vec::new();
+
+        for segment in &plan {
+            let frame_count = (segment.len / PAGE_SIZE) as usize;
+            let first_frame = allocated.len();
+            for _ in 0..frame_count {
+                let Some(frame) = alloc_guest_frame() else {
+                    self.rollback_mapping(&installed, allocated);
+                    self.map.remove(gpa);
+                    return Err(VmError::OutOfMemory);
+                };
+                allocated.push(frame);
+            }
+
+            if segment.is_large() {
+                let hp_as: Vec<u64> = allocated[first_frame..]
+                    .iter()
+                    .map(|frame| frame.start_address.as_u64())
+                    .collect();
+                let base = hp_as.iter().copied().min().unwrap_or(0);
+                if caps.ept_2mb && contiguous_2m_aligned(base, &hp_as) {
+                    match self.second_level.root.map_2m_leaf_with_memtype(
+                        &mut self.second_level.tables,
+                        segment.gpa,
+                        base,
+                        perms,
+                        memtype,
+                    ) {
+                        Ok(()) => {
+                            installed.push((segment.gpa, segment.len, true));
+                            large_leaves.push(segment.gpa);
+                            continue;
+                        }
+                        Err(error) => {
+                            self.rollback_mapping(&installed, allocated);
+                            self.map.remove(gpa);
+                            return Err(VmError::Translation(VcpuError::Translation(error)));
+                        }
+                    }
+                }
+                // Fragmented or unaligned host frames: fall through to 4 KiB
+                // pages for this 2 MiB segment.
+            }
+
+            for index in 0..frame_count {
+                let hpa = allocated[first_frame + index].start_address.as_u64();
+                let page_gpa = segment.gpa + index as u64 * PAGE_SIZE;
+                match self.second_level.root.map_4k_with_memtype(
+                    &mut self.second_level.tables,
+                    page_gpa,
+                    hpa,
+                    PAGE_SIZE,
+                    perms,
+                    memtype,
+                ) {
+                    Ok(()) => installed.push((page_gpa, PAGE_SIZE, false)),
+                    Err(error) => {
+                        self.rollback_mapping(&installed, allocated);
+                        self.map.remove(gpa);
+                        return Err(VmError::Translation(VcpuError::Translation(error)));
+                    }
+                }
+            }
+        }
+
+        self.allocations.insert(
+            gpa,
+            GuestAllocation {
+                frames: allocated,
+                large_leaves,
+            },
+        );
+        Ok(pages)
+    }
+
+    /// Maps a GPA range as an **alias** of already-mapped guest memory.
+    ///
+    /// The source pages are translated through the second-level tables and the
+    /// destination GPA is mapped to the same host frames; no frame is
+    /// allocated or freed. This is how the PC maps the BIOS ROM at both
+    /// `0xC0000` and the top-of-4GiB alias (`0xFFFC0000`) that the reset
+    /// vector and SeaBIOS' high code use.
+    pub fn alias(
+        &mut self,
+        gpa: u64,
+        source_gpa: u64,
+        len: u64,
+        perms_bits: u32,
+    ) -> Result<u64, VmError> {
+        if len == 0 || gpa % PAGE_SIZE != 0 || source_gpa % PAGE_SIZE != 0 || len % PAGE_SIZE != 0 {
+            return Err(VmError::Map(crate::s9vm::memmap::MapError::InvalidRange));
+        }
+        self.map.reserve(gpa, len, perms_bits, 0)?;
+        let decoded = perms_from_abi(perms_bits);
+        let perms = MmuPerms {
+            read: decoded.read,
+            write: decoded.write,
+            execute: decoded.execute,
+        };
+        let pages = len / PAGE_SIZE;
+        let mut installed: Vec<u64> = Vec::with_capacity(pages as usize);
+        for index in 0..pages {
+            let source = source_gpa + index * PAGE_SIZE;
+            let Some(hpa) = self.second_level.translate(source) else {
+                self.rollback_alias(&installed, gpa);
+                return Err(VmError::Map(crate::s9vm::memmap::MapError::InvalidRange));
+            };
+            let target = gpa + index * PAGE_SIZE;
+            if let Err(error) = self.second_level.root.map_4k_with_memtype(
+                &mut self.second_level.tables,
+                target,
+                hpa,
+                PAGE_SIZE,
+                perms,
+                EptMemType::WriteBack,
+            ) {
+                self.rollback_alias(&installed, gpa);
+                return Err(VmError::Translation(VcpuError::Translation(error)));
+            }
+            installed.push(target);
+        }
+        self.aliases.insert(gpa, len);
+        Ok(pages)
+    }
+
+    /// Undoes an alias mapping without touching the source frames.
+    fn rollback_alias(&mut self, installed: &[u64], gpa: u64) {
+        for target in installed.iter().rev() {
+            let _ = self.second_level.unmap_4k(*target);
+        }
+        self.map.remove(gpa);
+    }
+
+    /// Undoes installed mappings and frees every frame of a failed `map`.
+    ///
+    /// Mappings are torn down in reverse installation order; 2 MiB leaves use
+    /// `unmap_2m`, 4 KiB pages use `unmap_4k`. The frame list is then returned
+    /// to the allocator exactly once (it is moved in, so no double free is
+    /// possible).
+    fn rollback_mapping(&mut self, installed: &[(u64, u64, bool)], frames: Vec<PhysFrame>) {
+        for &(segment_gpa, segment_len, is_large) in installed.iter().rev() {
+            if is_large {
+                let _ = self
+                    .second_level
+                    .root
+                    .unmap_2m(&mut self.second_level.tables, segment_gpa);
+            } else {
+                let page_count = segment_len / PAGE_SIZE;
+                for index in 0..page_count {
+                    let _ = self.second_level.unmap_4k(segment_gpa + index * PAGE_SIZE);
+                }
+            }
+        }
+        free_guest_frames(frames);
+    }
+
+    /// True when every page of `[gpa, gpa + len)` is mapped.
+    pub fn range_mapped(&self, gpa: u64, len: u64) -> bool {
+        if len == 0 || gpa % PAGE_SIZE != 0 || len % PAGE_SIZE != 0 {
+            return false;
+        }
+        let Some(end) = gpa.checked_add(len) else {
+            return false;
+        };
+        (0..len)
+            .step_by(PAGE_SIZE as usize)
+            .all(|offset| self.second_level.translate(gpa + offset as u64).is_some())
+            && end <= MAX_GPA
+    }
+
+    /// Removes one mapping created by [`Self::map`] or [`Self::alias`].
+    ///
+    /// The range must start at the exact reservation base. This is used for
+    /// loader rollback; normal mappings live until world destruction.
+    pub fn unmap_mapping(&mut self, gpa: u64) -> bool {
+        if let Some(allocation) = self.allocations.remove(&gpa) {
+            for leaf in allocation.large_leaves {
+                let _ = self
+                    .second_level
+                    .root
+                    .unmap_2m(&mut self.second_level.tables, leaf);
+            }
+            let pages = allocation.frames.len() as u64;
+            for index in 0..pages {
+                let _ = self.second_level.unmap_4k(gpa + index * PAGE_SIZE);
+            }
+            self.map.remove(gpa);
+            free_guest_frames(allocation.frames);
+            return true;
+        }
+        let Some(len) = self.aliases.remove(&gpa) else {
+            return false;
+        };
+        for index in 0..len / PAGE_SIZE {
+            let _ = self.second_level.unmap_4k(gpa + index * PAGE_SIZE);
+        }
+        self.map.remove(gpa);
+        true
+    }
+
+    /// Translates a GPA (diagnostic).
+    pub fn translate(&self, gpa: u64) -> Option<u64> {
+        self.second_level.translate(gpa)
+    }
+
+    /// Reserved guest-physical ranges, in address order.
+    pub fn regions(&self) -> impl Iterator<Item = &crate::s9vm::memmap::Region> {
+        self.map.regions()
+    }
+
+    /// Value of the translation pointer (EPTP) for the control block.
+    pub fn second_level_pointer(&self, caps: &HwCaps) -> u64 {
+        self.second_level.pointer(caps)
+    }
+
+    /// Frees the translation tables, then the guest frames.
+    pub fn destroy(mut self) {
+        self.aliases.clear();
+        let allocations = core::mem::take(&mut self.allocations);
+        self.map.clear();
+        self.second_level.destroy();
+        for allocation in allocations.into_values() {
+            free_guest_frames(allocation.frames);
+        }
+    }
+}
+
+/// Mutable state shared by every vCPU of a world.
+///
+/// The lock is never held across a guest entry. It serializes device-model
+/// exit replication and publishes counters/queues without the take/put races
+/// of the former registry-owned aggregate.
+struct WorldRuntime {
+    machine: Machine,
+    machine_checked_out: bool,
+    stats: WorldStats,
+    timing: WorldTiming,
+    handler_timing: ExitLatencyHistogram,
+    exits: ExitQueue,
+    pending_console_input: Vec<u8>,
+    console_output: Vec<u8>,
+    pending_frames: Vec<Vec<u8>>,
+    network_output: Vec<Vec<u8>>,
+    network_output_bytes: usize,
+}
+
+impl WorldRuntime {
+    fn new() -> Self {
+        Self {
+            machine: Machine::new(),
+            machine_checked_out: false,
+            stats: WorldStats::default(),
+            timing: WorldTiming::default(),
+            handler_timing: ExitLatencyHistogram::default(),
+            exits: ExitQueue::default(),
+            pending_console_input: Vec::new(),
+            console_output: Vec::new(),
+            pending_frames: Vec::new(),
+            network_output: Vec::new(),
+            network_output_bytes: 0,
+        }
+    }
+}
+
+/// Per-device IOMMU domain and the exact leaves installed for that device.
+struct DeviceIommuState {
+    domain: DomainId,
+    segments: BTreeMap<u64, HostIommuSegment>,
+    generation: u64,
+}
+
+/// Registered world: public record + lazy guest memory + logical vCPUs.
+struct World {
+    record: WorldRecord,
+    memory: Option<WorldMemory>,
+    vcpus: Vec<VcpuSlot>,
+    /// Shared APIC objects, in the same order as `vcpus`.
+    apics: Arc<Vec<Arc<SpinLock<LocalApic>>>>,
+    /// Destruction in progress: any new operation is refused and the vCPU
+    /// tasks are stopped before the memory is freed.
+    closing: bool,
+    /// Paused world: `RUN`s are refused (`Paused`) until resumed.
+    paused: bool,
+    /// Lock-free pause/shutdown observation by running vCPUs.
+    control: Arc<AtomicU8>,
+    /// A memory mutation or IOMMU map currently owns `memory`.
+    memory_busy: bool,
+    /// A host IOMMU operation is in progress outside `WORLDS`.
+    iommu_busy: bool,
+    /// Number of vCPUs between RUN admission and registry put-back.
+    active_runs: usize,
+    /// Incremented after each committed guest-memory mutation.
+    memory_generation: u64,
+    runtime: Arc<SpinLock<WorldRuntime>>,
+    /// Guest modules/initrd ranges (bounded, insertion order).
+    modules: Vec<GuestModule>,
+    /// Guest command line (NUL padded; `cmdline_len` is authoritative).
+    cmdline: [u8; CMDLINE_MAX],
+    /// Number of valid bytes in `cmdline`.
+    cmdline_len: usize,
+    /// Exact ACPI image base and length published to boot parameters.
+    acpi_base: u64,
+    acpi_len: u64,
+    /// Device translation model of this world (IOMMU).
+    iommu: IommuModel,
+    /// One isolated software domain per PCI function.
+    iommu_devices: BTreeMap<u32, DeviceIommuState>,
+    iommu_generation: u64,
+}
+
+impl World {
+    fn insert_vcpu(&mut self, slot: VcpuSlot) {
+        let apic = Arc::clone(&slot.apic);
+        self.record.vcpu_count = (self.vcpus.len() + 1) as u32;
+        Arc::make_mut(&mut self.apics).push(apic);
+        self.vcpus.push(slot);
+    }
+
+    fn remove_vcpu_at(&mut self, index: usize) {
+        let slot = self.vcpus.remove(index);
+        if let Some(apic_index) = self
+            .apics
+            .iter()
+            .position(|apic| Arc::ptr_eq(apic, &slot.apic))
+        {
+            Arc::make_mut(&mut self.apics).remove(apic_index);
+        }
+        self.record.vcpu_count = self.vcpus.len() as u32;
+    }
+}
+
+/// One guest module/initrd range recorded for the boot-parameter block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuestModule {
+    /// Guest-physical base address.
+    pub base: u64,
+    /// Length in bytes.
+    pub len: u64,
+}
+
+/// Logical vCPU: opaque identifier, APIC id and ABI register block.
+///
+/// The hardware context (control block, host stack, guest state) is created at
+/// execution time, not at logical creation time: a world can be configured
+/// (memory, vCPUs, registers) before the hardware is activated.
+///
+/// ADR-4 model: each vCPU is driven by a dedicated **kernel task**
+/// ([`VcpuSlot::task`]). The task waits for a `RUN` request, runs the guest
+/// until the next policy exit, queues the event, then waits again. The kernel
+/// thus guarantees that a guest never runs on the syscall caller's stack.
+pub struct VcpuSlot {
+    /// Opaque identifier of the vCPU.
+    pub id: u64,
+    /// Guest APIC identifier.
+    pub apic_id: u32,
+    /// ABI register block.
+    pub regs: VmmRegs,
+    /// Hardware context (created on the first `RUN`).
+    hardware: Option<HwVcpu>,
+    /// Guest local APIC (architectural state, MMIO page and x2APIC MSR).
+    apic: Arc<SpinLock<LocalApic>>,
+    /// NMI pending injection at the next `RUN`.
+    pending_nmi: bool,
+    /// Lock-free per-vCPU shutdown observation by the RUN loop.
+    stop: Arc<AtomicBool>,
+    /// Kernel task driving this vCPU (created with the vCPU).
+    task: Option<TaskId>,
+    /// Task creation is in progress; destruction must wait for publication.
+    creating: bool,
+    /// A `RUN` has been requested and has not been taken into account yet.
+    run_requested: bool,
+    /// A `RUN` is in flight: a single caller at a time.
+    run_in_flight: bool,
+    /// The last requested `RUN` is finished.
+    run_done: bool,
+    /// The vCPU task is currently inside `execute_one_run` (guest mode).
+    in_guest: bool,
+    /// Number of `RUN`s executed by this vCPU task.
+    runs: u64,
+    /// Result of the last `RUN` (valid when `run_done`).
+    run_result: Option<Result<(), RunError>>,
+    /// Shutdown requested (vCPU or world destruction).
+    shutdown: bool,
+    /// The kernel task has finished and its hardware resources are unloaded.
+    exited: bool,
+    /// Wake-up of the vCPU task on a `RUN` request (or shutdown).
+    run_wait: Arc<WaitQueue>,
+    /// Wake-up of callers blocked on the end of a `RUN` or on a shutdown.
+    done_wait: Arc<WaitQueue>,
+}
+
+/// Global world registry.
+/// Registry type: worlds are **boxed** so that creating or destroying one does
+/// not move the (large) World value through the kernel stack. The early
+/// bootstrap runs on an 8 KiB stack; a stack-sized move there is a page fault.
+type WorldMap = BTreeMap<u64, Box<World>>;
+
+static WORLDS: SpinLock<WorldMap> = SpinLock::new(BTreeMap::new());
+/// Next identifier (1 = first world; 0 is reserved for the global summary).
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Creates a world. Returns `None` if the registry is full or if the name is
+/// empty.
+pub fn create(name: &[u8], silo_id: u32) -> Option<WorldRecord> {
+    if name.is_empty() || name.len() > NAME_MAX {
+        return None;
+    }
+    let mut worlds = WORLDS.lock();
+    if worlds.len() >= MAX_WORLDS {
+        return None;
+    }
+    let mut id = NEXT_ID.fetch_add(1, Ordering::AcqRel);
+    while id == 0 || worlds.contains_key(&id) {
+        id = NEXT_ID.fetch_add(1, Ordering::AcqRel);
+    }
+    let record = WorldRecord::new(id, name, silo_id);
+    worlds.insert(
+        id,
+        Box::new(World {
+            record,
+            memory: None,
+            vcpus: Vec::new(),
+            apics: Arc::new(Vec::new()),
+            closing: false,
+            paused: false,
+            control: Arc::new(AtomicU8::new(0)),
+            memory_busy: false,
+            iommu_busy: false,
+            active_runs: 0,
+            memory_generation: 0,
+            runtime: Arc::new(SpinLock::new(WorldRuntime::new())),
+            modules: Vec::new(),
+            cmdline: [0u8; CMDLINE_MAX],
+            cmdline_len: 0,
+            acpi_base: 0,
+            acpi_len: 0,
+            iommu: IommuModel::new(),
+            iommu_devices: BTreeMap::new(),
+            iommu_generation: 0,
+        }),
+    );
+    Some(record)
+}
+
+/// Destroys a world and frees its guest memory.
+///
+/// The vCPU tasks are stopped and joined **before** the memory is freed: a
+/// task still in flight could otherwise dereference the world's second-level
+/// tables. A later call may resume a close that previously timed out;
+/// concurrent teardown is serialized by `IOMMU_OP_LOCK`. Acquisition sleeps
+/// when contended, and destroy intentionally holds the guard across quiescence
+/// and vCPU-exit waits.
+///
+/// The runtime aggregate is dropped with the world after every vCPU task has
+/// exited; snapshots are copied while holding its lock.
+pub fn destroy(id: u64) -> Option<WorldRecord> {
+    destroy_inner(id, None)
+}
+
+/// Destroys a world, waiting at most `timeout_ns` for its vCPU tasks.
+///
+/// Returns `None` when the world does not exist or when a vCPU task did not
+/// finish within the budget. A later bounded call may resume a timed-out close.
+/// In the timeout case the world
+/// stays in the registry with `closing` set, so its memory is not freed while a
+/// task could still reference it; the caller should treat that as a defect and
+/// report it.
+pub fn destroy_timeout(id: u64, timeout_ns: u64) -> Option<WorldRecord> {
+    destroy_inner(id, Some(timeout_ns))
+}
+
+fn destroy_inner(id: u64, timeout_ns: Option<u64>) -> Option<WorldRecord> {
+    // Serialize teardown with IOMMU map/unmap. Contended acquisition sleeps,
+    // and the guard intentionally remains held across the waits below. The only
+    // nested lifecycle order is VMM_LIFECYCLE -> IOMMU_OP_LOCK; never reverse it.
+    // The registry lock is never held while waiting for guest tasks.
+    let _iommu_ops = crate::sync::lock_mutex(&IOMMU_OP_LOCK);
+    let deadline = timeout_ns.map(|timeout_ns| {
+        let budget_ticks = (timeout_ns / crate::arch::timer::NS_PER_TICK).max(1);
+        ticks().saturating_add(budget_ticks)
+    });
+    // 1. Marks the world closed and wakes all vCPU tasks.
+    let mut wakers: Vec<Arc<WaitQueue>> = Vec::new();
+    {
+        let mut worlds = WORLDS.lock();
+        let world = worlds.get_mut(&id)?;
+        world.closing = true;
+        world.control.fetch_or(WORLD_CLOSING, Ordering::Release);
+        for slot in world.vcpus.iter_mut() {
+            slot.shutdown = true;
+            slot.stop.store(true, Ordering::Release);
+            wakers.push(Arc::clone(&slot.run_wait));
+            wakers.push(Arc::clone(&slot.done_wait));
+        }
+    }
+    for waiter in wakers {
+        waiter.wake_all();
+    }
+
+    // 2. A memory/IOMMU operation or vCPU task creation may still be outside
+    //    the registry. It observes `closing`, rolls back/frees its private
+    //    state and clears the busy flag before teardown can continue.
+    if !wait_world_quiescent(id, deadline) {
+        return None;
+    }
+
+    // 3. Collect tasks only after creation has published them, then join with
+    //    one overall deadline rather than a fresh budget per vCPU.
+    let to_join: Vec<u64> = {
+        let worlds = WORLDS.lock();
+        let world = worlds.get(&id)?;
+        world
+            .vcpus
+            .iter()
+            .filter(|slot| slot.task.is_some())
+            .map(|slot| slot.id)
+            .collect()
+    };
+    for vcpu in to_join {
+        let exited = match deadline {
+            Some(deadline) => wait_vcpu_exited_until(vcpu, deadline),
+            None => {
+                wait_vcpu_exited(vcpu);
+                true
+            }
+        };
+        if !exited {
+            log::warn!(
+                "[s9vm] destroy: vCPU task {} did not exit before the deadline; world {} kept closing",
+                vcpu,
+                id
+            );
+            return None;
+        }
+    }
+    // 4. Removes the world and frees the guest memory.
+    let mut world = {
+        let mut worlds = WORLDS.lock();
+        worlds.remove(&id)?
+    };
+    release_host_iommu_domains(id);
+    release_iommu_reservations(id);
+    world.iommu.destroy();
+    if let Some(memory) = world.memory.take() {
+        memory.destroy();
+    }
+    Some(world.record)
+}
+
+/// Finds a world and the index of a vCPU in that world.
+fn locate_slot(worlds: &mut WorldMap, vcpu_id: u64) -> Option<(&mut World, usize)> {
+    for world in worlds.values_mut() {
+        if let Some(index) = world.vcpus.iter().position(|slot| slot.id == vcpu_id) {
+            return Some((world, index));
+        }
+    }
+    None
+}
+
+/// Waits for in-progress memory/IOMMU operations and vCPU task publication.
+fn wait_world_quiescent(world_id: u64, deadline: Option<u64>) -> bool {
+    loop {
+        {
+            let worlds = WORLDS.lock();
+            let Some(world) = worlds.get(&world_id) else {
+                return true;
+            };
+            if !world.memory_busy
+                && !world.iommu_busy
+                && !world.runtime.lock().machine_checked_out
+                && world.active_runs == 0
+                && !world.vcpus.iter().any(|slot| slot.creating)
+            {
+                return true;
+            }
+        }
+        if deadline.is_some_and(|deadline| ticks() >= deadline) {
+            return false;
+        }
+        sleep_current_task_ticks(1);
+    }
+}
+
+/// Waits for a vCPU task to exit before an absolute tick deadline.
+fn wait_vcpu_exited_until(vcpu_id: u64, deadline: u64) -> bool {
+    loop {
+        {
+            let mut worlds = WORLDS.lock();
+            let Some((world, index)) = locate_slot(&mut worlds, vcpu_id) else {
+                return true;
+            };
+            let slot = &world.vcpus[index];
+            if slot.exited || slot.task.is_none() {
+                return true;
+            }
+        }
+        if ticks() >= deadline {
+            return false;
+        }
+        sleep_current_task_ticks(1);
+    }
+}
+
+/// Waits for a vCPU's kernel task to finish (or for the vCPU to disappear from
+/// the registry).
+fn wait_vcpu_exited(vcpu_id: u64) {
+    loop {
+        let waiters = {
+            let mut worlds = WORLDS.lock();
+            let Some((world, index)) = locate_slot(&mut worlds, vcpu_id) else {
+                return;
+            };
+            let slot = &world.vcpus[index];
+            if slot.exited || slot.task.is_none() {
+                return;
+            }
+            Arc::clone(&slot.done_wait)
+        };
+        waiters.wait_until(|| {
+            let mut worlds = WORLDS.lock();
+            match locate_slot(&mut worlds, vcpu_id) {
+                Some((world, index)) if !world.vcpus[index].exited => None,
+                _ => Some(()),
+            }
+        });
+    }
+}
+
+/// Removes a vCPU from the registry without waiting for a task.
+fn remove_vcpu(vcpu_id: u64) -> bool {
+    let mut worlds = WORLDS.lock();
+    for world in worlds.values_mut() {
+        if let Some(index) = world.vcpus.iter().position(|slot| slot.id == vcpu_id) {
+            world.remove_vcpu_at(index);
+            return true;
+        }
+    }
+    false
+}
+
+/// Creates the registry entry of a vCPU.
+fn new_vcpu_slot(id: u64, apic_id: u32) -> VcpuSlot {
+    let regs = strat9_abi::vmm::VmmRegs {
+        abi_version: strat9_abi::vmm::VMM_ABI_VERSION,
+        ..Default::default()
+    };
+    VcpuSlot {
+        id,
+        apic_id,
+        regs,
+        hardware: None,
+        apic: Arc::new(SpinLock::new(LocalApic::new(apic_id))),
+        pending_nmi: false,
+        stop: Arc::new(AtomicBool::new(false)),
+        task: None,
+        creating: false,
+        run_requested: false,
+        run_in_flight: false,
+        run_done: false,
+        in_guest: false,
+        runs: 0,
+        run_result: None,
+        shutdown: false,
+        exited: false,
+        run_wait: Arc::new(WaitQueue::new()),
+        done_wait: Arc::new(WaitQueue::new()),
+    }
+}
+
+/// Returns a record.
+pub fn get(id: u64) -> Option<WorldRecord> {
+    WORLDS.lock().get(&id).map(|world| world.record)
+}
+
+/// Lists the worlds (identifier order).
+pub fn list() -> Vec<WorldRecord> {
+    WORLDS.lock().values().map(|world| world.record).collect()
+}
+
+/// Logs an engine snapshot (kernel diagnostic).
+pub fn debug_dump() {
+    let worlds = list();
+    log::info!(
+        "[s9vm] debug: {} world(s), {} active CPU(s)",
+        worlds.len(),
+        crate::s9vm::active_cpu_count()
+    );
+    for world in worlds {
+        let name = core::str::from_utf8(world.name_slice()).unwrap_or("<non-utf8>");
+        log::info!(
+            "[s9vm] debug: world {} name={} silo={} state={} vcpus={} pages={}",
+            world.id,
+            name,
+            world.silo_id,
+            world.state,
+            world.vcpu_count,
+            world.mapped_pages
+        );
+        let worlds = WORLDS.lock();
+        if let Some(entry) = worlds.get(&world.id) {
+            let runtime = entry.runtime.lock();
+            log::info!(
+                "[s9vm] debug:   irqchip pic(imr={:#x}, irr={:#x}, isr={:#x}) ioapic(id={})",
+                runtime.machine.devices().pic.master().mask(),
+                runtime.machine.devices().pic.master().irr(),
+                runtime.machine.devices().pic.master().isr(),
+                runtime.machine.devices().ioapic.apic_id()
+            );
+            for slot in &entry.vcpus {
+                let apic = slot.apic.lock();
+                log::info!(
+                    "[s9vm] debug:   vcpu {} apic={} tpr={} irr={} isr={} irq={:?} nmi={} task={:?}",
+                    slot.id,
+                    apic.apic_id(),
+                    apic.tpr(),
+                    apic.has_pending(),
+                    apic.in_service(),
+                    apic.pending_vector(),
+                    slot.pending_nmi,
+                    slot.task
+                );
+            }
+        }
+    }
+}
+
+/// Number of worlds.
+pub fn count() -> usize {
+    WORLDS.lock().len()
+}
+
+/// Updates a world's state. Returns `false` if the world is unknown.
+pub fn set_state(id: u64, state: u32) -> bool {
+    let mut worlds = WORLDS.lock();
+    match worlds.get_mut(&id) {
+        Some(world) => {
+            world.record.state = state;
+            true
+        }
+        None => false,
+    }
+}
+
+/// Updates a world's vCPU count.
+pub fn set_vcpu_count(id: u64, count: u32) -> bool {
+    let mut worlds = WORLDS.lock();
+    match worlds.get_mut(&id) {
+        Some(world) => {
+            world.record.vcpu_count = count;
+            true
+        }
+        None => false,
+    }
+}
+
+/// Runs one guest-memory mutation with exclusive ownership of `memory`.
+///
+/// Frame allocation and copying happen outside `WORLDS`. RUN admission checks
+/// `memory_busy`/`active_runs`, so a mutation can never race a guest or lose a
+/// concurrent mapper's `WorldMemory` through a take/put race.
+fn with_world_memory<R>(
+    id: u64,
+    caps: &HwCaps,
+    mutate: impl FnOnce(&mut WorldMemory) -> Result<R, VmError>,
+) -> Result<R, VmError> {
+    let existing = {
+        let mut worlds = WORLDS.lock();
+        let world = worlds.get_mut(&id).ok_or(VmError::Unknown)?;
+        if world.closing {
+            return Err(VmError::Unknown);
+        }
+        if world.memory_busy || world.active_runs != 0 {
+            return Err(VmError::Busy);
+        }
+        world.memory_busy = true;
+        world.memory.take()
+    };
+    let mut memory = match existing {
+        Some(memory) => memory,
+        None => match WorldMemory::new(DEFAULT_QUOTA_PAGES) {
+            Ok(memory) => memory,
+            Err(error) => {
+                clear_memory_busy(id);
+                return Err(error);
+            }
+        },
+    };
+    let result = mutate(&mut memory);
+    let success = result.is_ok();
+    let pages = memory.pages();
+    let invalidate = {
+        let mut worlds = WORLDS.lock();
+        match worlds.get_mut(&id) {
+            Some(world) if !world.closing => {
+                world.memory_busy = false;
+                world.record.mapped_pages = pages;
+                world.memory = Some(memory);
+                if success {
+                    world.memory_generation = world.memory_generation.saturating_add(1);
+                    // The mappings of the world changed: every vCPU of the
+                    // world must drop its cached translations before its next
+                    // entry. On AMD-V this bumps the flush generation of the
+                    // ASID (the TLB is tagged by ASID); Intel vCPUs also
+                    // invalidate their EPT context at every RUN.
+                    for slot in world.vcpus.iter_mut() {
+                        if let Some(hardware) = slot.hardware.as_mut() {
+                            hardware.flush_second_level();
+                        }
+                    }
+                }
+                success
+            }
+            Some(world) => {
+                world.memory_busy = false;
+                drop(worlds);
+                memory.destroy();
+                return Err(VmError::Unknown);
+            }
+            None => {
+                drop(worlds);
+                memory.destroy();
+                return Err(VmError::Unknown);
+            }
+        }
+    };
+    if invalidate && caps.invept && crate::s9vm::active_cpu_count() > 0 {
+        // INVEPT is local to the issuing CPU. RUN still performs its defensive
+        // invalidation because other CPUs may retain cached translations.
+        unsafe {
+            crate::s9vm::control::invalidate_second_level_all();
+        }
+    }
+    result
+}
+
+fn clear_memory_busy(id: u64) {
+    let mut worlds = WORLDS.lock();
+    if let Some(world) = worlds.get_mut(&id) {
+        world.memory_busy = false;
+    }
+}
+
+/// Maps guest memory into a world.
+pub fn map_memory(
+    id: u64,
+    caps: &HwCaps,
+    gpa: u64,
+    len: u64,
+    perms_bits: u32,
+    memtype: u8,
+) -> Result<u64, VmError> {
+    with_world_memory(id, caps, |memory| {
+        memory.map(caps, gpa, len, perms_bits, memtype)
+    })
+}
+
+/// Maps a GPA range as an alias of an existing range in a world.
+///
+/// Frames are shared with the source range: no allocation and no extra free.
+pub fn alias_memory(
+    id: u64,
+    gpa: u64,
+    source_gpa: u64,
+    len: u64,
+    perms_bits: u32,
+) -> Result<u64, VmError> {
+    let caps = crate::s9vm::detect().unwrap_or_default();
+    with_world_memory(id, &caps, |memory| {
+        memory.alias(gpa, source_gpa, len, perms_bits)
+    })
+}
+
+/// A guest image loaded into a world's guest memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoadedImage {
+    /// Guest-physical entry point, relocated to the load base.
+    pub entry: u64,
+    /// Guest-physical base address where the image was loaded.
+    pub image_base: u64,
+    /// Lowest guest-physical address covered by the image (inclusive).
+    pub span_min: u64,
+    /// Highest guest-physical address covered by the image (exclusive).
+    pub span_max: u64,
+}
+
+impl LoadedImage {
+    /// Number of guest pages in the image span, holes included.
+    pub const fn span_pages(&self) -> u64 {
+        (self.span_max - self.span_min) / PAGE_SIZE
+    }
+}
+
+/// Loads an ELF64 guest image into a world's guest memory.
+///
+/// The image is parsed and validated by [`Image::parse`]; every `PT_LOAD`
+/// segment is then mapped through [`map_memory`] with its ELF permissions and
+/// default write-back memory type. The file-backed prefix of each segment is
+/// copied page by page into the pinned frames (GPA -> HPA -> HHDM) and the
+/// remaining bytes (BSS) are zeroed. Nothing is executed: the policy layer
+/// decides the initial registers.
+///
+/// `load_base_gpa` is the guest-physical address of the image base
+/// ([`Image::base_vaddr`]) and must be 4 KiB aligned; the image virtual
+/// addresses are relocated by the same delta. Mapping and copying are one
+/// transaction: any failure unmaps and frees every segment installed by this
+/// call. A malformed image is rejected before any mapping.
+pub fn load_image(
+    world_id: u64,
+    caps: &HwCaps,
+    image_bytes: &[u8],
+    load_base_gpa: u64,
+) -> Result<LoadedImage, VmError> {
+    let image = Image::parse(image_bytes).map_err(|error| {
+        log::warn!("[s9vm] guest image rejected ({:?})", error);
+        VmError::Map(MapError::InvalidRange)
+    })?;
+    if load_base_gpa % PAGE_SIZE != 0 {
+        return Err(VmError::Map(MapError::InvalidRange));
+    }
+    let (span_min, span_max) = image
+        .load_span(load_base_gpa)
+        .filter(|(_, end)| *end <= MAX_GPA)
+        .ok_or(VmError::Map(MapError::InvalidRange))?;
+    let entry = image
+        .entry_gpa(load_base_gpa)
+        .ok_or(VmError::Map(MapError::InvalidRange))?;
+    if !image.entry_is_mapped() {
+        log::warn!(
+            "[s9vm] guest image entry {:#x} is outside every loadable segment",
+            image.entry()
+        );
+    }
+
+    // Map and populate under one exclusive memory transaction. The rollback
+    // list contains only ranges created by this call, never pre-existing RAM.
+    let loaded = with_world_memory(world_id, caps, |memory| {
+        let mut mapped: Vec<(u64, u64)> = Vec::new();
+        for segment in image.segments() {
+            let gpa = match image.segment_gpa(load_base_gpa, segment) {
+                Some(gpa) => gpa,
+                None => {
+                    rollback_load_mappings(memory, &mapped);
+                    return Err(VmError::Map(MapError::InvalidRange));
+                }
+            };
+            if let Err(error) = memory.map(caps, gpa, segment.page_len(), segment.perms_bits(), 0) {
+                rollback_load_mappings(memory, &mapped);
+                return Err(error);
+            }
+            mapped.push((gpa, segment.page_len()));
+        }
+        for segment in image.segments() {
+            if let Err(error) = copy_segment(memory, &image, segment, load_base_gpa) {
+                rollback_load_mappings(memory, &mapped);
+                return Err(error);
+            }
+        }
+        Ok(LoadedImage {
+            entry,
+            image_base: load_base_gpa,
+            span_min,
+            span_max,
+        })
+    })?;
+
+    log::info!(
+        "[s9vm] image loaded at {:#x}: {} segment(s), {} page(s), entry {:#x}",
+        load_base_gpa,
+        image.segment_count(),
+        image.total_pages(),
+        entry
+    );
+    Ok(loaded)
+}
+
+fn rollback_load_mappings(memory: &mut WorldMemory, mapped: &[(u64, u64)]) {
+    for &(gpa, _) in mapped.iter().rev() {
+        if !memory.unmap_mapping(gpa) {
+            // The reservation stays counted against the world quota: do not
+            // pretend the rollback succeeded.
+            log::warn!("[s9vm] load rollback: mapping at {:#x} not removed", gpa);
+        }
+    }
+}
+
+/// Loads a guest module/initrd blob into a world's guest memory.
+///
+/// This is the initrd/module companion of [`load_image`]: the bytes are not
+/// parsed, they are mapped read/write at `gpa` and copied verbatim. `gpa` must
+/// be 4 KiB aligned, the blob must be non-empty and at most
+/// [`MAX_MODULE_BYTES`], and at most [`MAX_MODULES_PER_WORLD`] ranges can be
+/// recorded per world. The range is recorded for [`write_boot_params`].
+///
+/// Loading is transactional: a full module table, failed mapping or failed
+/// copy removes the range installed by this call.
+pub fn load_module(world_id: u64, caps: &HwCaps, gpa: u64, bytes: &[u8]) -> Result<(), VmError> {
+    if gpa % PAGE_SIZE != 0 || bytes.is_empty() || bytes.len() > MAX_MODULE_BYTES {
+        return Err(VmError::Map(MapError::InvalidRange));
+    }
+    let len = bytes.len() as u64;
+    if gpa.checked_add(len).is_none_or(|end| end > MAX_GPA) {
+        return Err(VmError::Map(MapError::InvalidRange));
+    }
+    let existing = {
+        let mut worlds = WORLDS.lock();
+        let world = worlds.get_mut(&world_id).ok_or(VmError::Unknown)?;
+        if world.closing || world.modules.len() >= MAX_MODULES_PER_WORLD {
+            return Err(VmError::Map(MapError::InvalidRange));
+        }
+        if world.memory_busy || world.active_runs != 0 {
+            return Err(VmError::Busy);
+        }
+        world.memory_busy = true;
+        world.memory.take()
+    };
+    let mut memory = match existing {
+        Some(memory) => memory,
+        None => match WorldMemory::new(DEFAULT_QUOTA_PAGES) {
+            Ok(memory) => memory,
+            Err(error) => {
+                clear_memory_busy(world_id);
+                return Err(error);
+            }
+        },
+    };
+    let page_len = len.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+    if let Err(error) = memory.map(caps, gpa, page_len, 0b011, 0) {
+        let mut worlds = WORLDS.lock();
+        if let Some(world) = worlds.get_mut(&world_id) {
+            world.memory_busy = false;
+            if !world.closing {
+                world.memory = Some(memory);
+            } else {
+                drop(worlds);
+                memory.destroy();
+                return Err(VmError::Unknown);
+            }
+        } else {
+            drop(worlds);
+            memory.destroy();
+        }
+        return Err(error);
+    }
+    if let Err(error) = copy_module_bytes(&memory, gpa, bytes) {
+        let _ = memory.unmap_mapping(gpa);
+        let mut worlds = WORLDS.lock();
+        if let Some(world) = worlds.get_mut(&world_id) {
+            world.memory_busy = false;
+            if !world.closing {
+                world.memory = Some(memory);
+            } else {
+                drop(worlds);
+                memory.destroy();
+                return Err(VmError::Unknown);
+            }
+        } else {
+            drop(worlds);
+            memory.destroy();
+        }
+        return Err(error);
+    }
+
+    let pages = memory.pages();
+    let mut worlds = WORLDS.lock();
+    let Some(world) = worlds.get_mut(&world_id) else {
+        drop(worlds);
+        memory.destroy();
+        return Err(VmError::Unknown);
+    };
+    world.memory_busy = false;
+    if world.closing {
+        drop(worlds);
+        memory.destroy();
+        return Err(VmError::Unknown);
+    }
+    if world.modules.len() >= MAX_MODULES_PER_WORLD {
+        let _ = memory.unmap_mapping(gpa);
+        let pages = memory.pages();
+        world.memory = Some(memory);
+        world.record.mapped_pages = pages;
+        return Err(VmError::Map(MapError::InvalidRange));
+    }
+    world.memory = Some(memory);
+    world.record.mapped_pages = pages;
+    world.memory_generation = world.memory_generation.saturating_add(1);
+    world.modules.push(GuestModule { base: gpa, len });
+    let module_count = world.modules.len();
+    drop(worlds);
+    if caps.invept && crate::s9vm::active_cpu_count() > 0 {
+        unsafe {
+            crate::s9vm::control::invalidate_second_level_all();
+        }
+    }
+    log::info!(
+        "[s9vm] module loaded at {:#x}: {} byte(s), {}/{} module(s)",
+        gpa,
+        len,
+        module_count,
+        MAX_MODULES_PER_WORLD
+    );
+    Ok(())
+}
+
+fn copy_module_bytes(memory: &WorldMemory, gpa: u64, bytes: &[u8]) -> Result<(), VmError> {
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let page_offset = (offset as u64) & (PAGE_SIZE - 1);
+        let chunk = core::cmp::min(bytes.len() - offset, (PAGE_SIZE - page_offset) as usize);
+        let hpa = memory
+            .translate(gpa + offset as u64)
+            .ok_or(VmError::Map(MapError::NotMapped))?;
+        // SAFETY: `hpa` belongs to a frame reserved for this world and is
+        // mapped through the HHDM; `chunk` stays inside one page.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                bytes[offset..].as_ptr(),
+                crate::memory::phys_to_virt(hpa) as *mut u8,
+                chunk,
+            );
+        }
+        offset += chunk;
+    }
+    Ok(())
+}
+
+/// Stores the guest kernel command line for a world.
+///
+/// At most [`CMDLINE_MAX`] bytes are accepted. The buffer is NUL-padded and
+/// **not** NUL-terminated: its stored length is authoritative and is returned.
+pub fn set_cmdline(world_id: u64, bytes: &[u8]) -> Result<usize, VmError> {
+    if bytes.len() > CMDLINE_MAX {
+        return Err(VmError::Map(MapError::InvalidRange));
+    }
+    let mut worlds = WORLDS.lock();
+    let world = worlds.get_mut(&world_id).ok_or(VmError::Unknown)?;
+    if world.closing {
+        return Err(VmError::Unknown);
+    }
+    world.cmdline = [0u8; CMDLINE_MAX];
+    world.cmdline[..bytes.len()].copy_from_slice(bytes);
+    world.cmdline_len = bytes.len();
+    log::info!("[s9vm] command line stored: {} byte(s)", bytes.len());
+    Ok(bytes.len())
+}
+
+/// Modules recorded for a world, in insertion order.
+pub fn modules(world_id: u64) -> Option<Vec<GuestModule>> {
+    WORLDS
+        .lock()
+        .get(&world_id)
+        .map(|world| world.modules.clone())
+}
+
+/// Command line recorded for a world, with its authoritative length.
+pub fn cmdline(world_id: u64) -> Option<Vec<u8>> {
+    WORLDS
+        .lock()
+        .get(&world_id)
+        .map(|world| world.cmdline[..world.cmdline_len].to_vec())
+}
+
+/// Copies the file-backed bytes of one segment and zeroes its BSS.
+fn copy_segment(
+    memory: &WorldMemory,
+    image: &Image<'_>,
+    segment: &Segment,
+    load_base_gpa: u64,
+) -> Result<(), VmError> {
+    let file_bytes = image
+        .bytes_for_segment(segment)
+        .ok_or(VmError::Map(MapError::NotMapped))?;
+    let page_gpa = image
+        .segment_gpa(load_base_gpa, segment)
+        .ok_or(VmError::Map(MapError::InvalidRange))?;
+    let page_start = segment.page_start();
+    let file_end_vaddr = segment.vaddr + segment.filesz;
+    let end_vaddr = segment.end_vaddr();
+    for index in 0..segment.page_count() {
+        let page_vaddr = page_start + index * PAGE_SIZE;
+        let page_end_vaddr = page_vaddr + PAGE_SIZE;
+        let hpa = memory
+            .translate(page_gpa + index * PAGE_SIZE)
+            .ok_or(VmError::Map(MapError::NotMapped))?;
+        let page_virt = crate::memory::phys_to_virt(hpa) as *mut u8;
+        // File-backed bytes of this page.
+        let copy_start = core::cmp::max(page_vaddr, segment.vaddr);
+        let copy_end = core::cmp::min(page_end_vaddr, file_end_vaddr);
+        if copy_start < copy_end {
+            let length = (copy_end - copy_start) as usize;
+            let source_offset = (copy_start - segment.vaddr) as usize;
+            let destination_offset = (copy_start - page_vaddr) as usize;
+            // SAFETY: the page is owned by this world and mapped by the HHDM;
+            // `length` bytes stay inside one page, and `source_offset` stays
+            // inside the file-backed slice of the segment.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    file_bytes.as_ptr().add(source_offset),
+                    page_virt.add(destination_offset),
+                    length,
+                );
+            }
+        }
+        // Zero-filled tail (BSS) of this page.
+        let zero_start = core::cmp::max(page_vaddr, file_end_vaddr);
+        let zero_end = core::cmp::min(page_end_vaddr, end_vaddr);
+        if zero_start < zero_end {
+            let length = (zero_end - zero_start) as usize;
+            let destination_offset = (zero_start - page_vaddr) as usize;
+            // SAFETY: same page as above; the zeroed range stays inside it.
+            unsafe {
+                core::ptr::write_bytes(page_virt.add(destination_offset), 0, length);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// vCPU layer errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VcpuRegistryError {
+    /// Unknown world.
+    WorldUnknown,
+    /// Unknown vCPU.
+    Unknown,
+    /// vCPU limit reached for this world.
+    Limit,
+    /// APIC identifier does not fit the architectural 8-bit field.
+    InvalidApicId,
+    /// APIC identifier is already registered in this world.
+    DuplicateApicId,
+    /// Incompatible ABI version.
+    BadAbiVersion,
+    /// Task creation, publication or bounded teardown is still in progress.
+    Thread,
+}
+
+/// vCPU execution errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunError {
+    /// Unknown vCPU.
+    UnknownVcpu,
+    /// The world has no mapped guest memory.
+    NoMemory,
+    /// The supplied guest state is invalid (see `guest::GuestError`).
+    InvalidGuestState,
+    /// Hardware is not activated on this CPU.
+    HardwareNotReady,
+    /// Hardware error during execution.
+    Hardware(VcpuError),
+    /// The limit of consecutive summarized exits is reached (pathological
+    /// loop).
+    ExitStorm,
+    /// A `RUN` is already in flight for this vCPU.
+    Busy,
+    /// The world is paused.
+    Paused,
+    /// The operation did not complete within the caller's budget.
+    Timeout,
+}
+
+impl From<VcpuError> for RunError {
+    fn from(value: VcpuError) -> Self {
+        Self::Hardware(value)
+    }
+}
+
+/// Maximum number of "resumable" exits handled internally before handing
+/// control back to policy (protection against an interrupt storm).
+const MAX_RESUMED_EXITS: u32 = 64;
+
+/// True if an exit can be resumed immediately by the kernel.
+const fn is_resumable(class: ExitClass) -> bool {
+    matches!(
+        class,
+        ExitClass::ExternalInterrupt
+            | ExitClass::InterruptWindow
+            | ExitClass::Apic
+            | ExitClass::PreemptionTimer
+    )
+}
+
+fn regs_from_guest(guest: &GuestState, base: &VmmRegs) -> VmmRegs {
+    VmmRegs {
+        abi_version: strat9_abi::vmm::VMM_ABI_VERSION,
+        flags: base.flags,
+        rax: guest.rax,
+        rbx: guest.rbx,
+        rcx: guest.rcx,
+        rdx: guest.rdx,
+        rsi: guest.rsi,
+        rdi: guest.rdi,
+        rbp: guest.rbp,
+        rsp: guest.rsp,
+        r8: guest.r8,
+        r9: guest.r9,
+        r10: guest.r10,
+        r11: guest.r11,
+        r12: guest.r12,
+        r13: guest.r13,
+        r14: guest.r14,
+        r15: guest.r15,
+        rip: guest.rip,
+        rflags: guest.rflags,
+        cr0: guest.cr0,
+        cr3: guest.cr3,
+        cr4: guest.cr4,
+        efer: guest.efer,
+    }
+}
+
+/// Names the access type encoded in an EPT-violation qualification.
+///
+/// Bits 2:0 are read/write/execute; bit 8 tells whether the fault came from a
+/// guest-page-table walk (the GPA is then a page-table entry address, not the
+/// faulting linear address).
+pub(crate) fn ept_access_name(qualification: u64) -> &'static str {
+    let access = match qualification & 0x7 {
+        0b001 => "read",
+        0b010 => "write",
+        0b100 => "execute",
+        _ => "read/write",
+    };
+    if qualification & (1 << 8) != 0 {
+        "page-table walk"
+    } else {
+        access
+    }
+}
+
+fn event_from_exit(exit: &ExitInfo, vcpu_id: u64, guest_rax: u64) -> VmmExitEvent {
+    let class = exit.class();
+    let mut event = VmmExitEvent {
+        abi_version: strat9_abi::vmm::VMM_ABI_VERSION,
+        vcpu_id,
+        gpa: exit.guest_physical_address,
+        flags: 0,
+        ..VmmExitEvent::default()
+    };
+    match class {
+        ExitClass::IoPort => {
+            let qualification = exit.qualification;
+            event.kind = exit_kind::IO_PORT;
+            event.port = ((qualification >> 16) & 0xFFFF) as u32;
+            event.size = ((qualification & 0x7) + 1) as u32;
+            // Bit 3: 0 = OUT, 1 = IN. For an OUT the policy needs the data the
+            // guest wrote, otherwise every debug-port byte reads as zero.
+            let direction_in = (qualification >> 3) & 1 != 0;
+            event.flags = u32::from(direction_in);
+            if !direction_in {
+                let width = u64::from(event.size.min(8));
+                let mask = if width >= 8 {
+                    u64::MAX
+                } else {
+                    (1u64 << (width * 8)) - 1
+                };
+                event.value = guest_rax & mask;
+            }
+        }
+        ExitClass::Halt => {
+            event.kind = exit_kind::HALT;
+        }
+        ExitClass::EptViolation => {
+            event.kind = exit_kind::TRANSLATION;
+            // Bits 2:0 of the EPT qualification: read/write/execute.
+            event.flags = (exit.qualification & 0x7) as u32;
+        }
+        ExitClass::ExceptionOrNmi => {
+            event.kind = exit_kind::EXCEPTION;
+            event.flags = exit.interrupt_info;
+        }
+        ExitClass::PreemptionTimer => {
+            event.kind = exit_kind::PREEMPTION_TIMER;
+        }
+        _ => {
+            event.kind = exit_kind::OTHER;
+            event.flags = exit.raw_reason;
+        }
+    }
+    // A policy-driven I/O replay must advance the guest RIP itself: the
+    // hardware leaves GUEST_RIP at the faulting instruction for port exits.
+    event.instruction_length = exit.instruction_length;
+    event
+}
+
+/// Runs a vCPU until the next "policy" exit and queues the corresponding event
+/// in the world's queue.
+///
+/// Exits that are purely hostile to throughput (external interrupt, interrupt
+/// window, APIC, preemption timer) are resumed immediately by the kernel; all
+/// the others are reported back to policy.
+///
+/// # Timing
+///
+/// Every guest entry is bracketed by two time-stamp counter reads. The delta is
+/// recorded in the world's cumulative timing aggregates, per exit class: the
+/// decoded reason for exits that reach policy, the functional class for exits
+/// replayed by the kernel. Because the pair spans the guest entry and the exit
+/// delivery, the delta measures the entry/exit cost **on the CPU that runs the
+/// vCPU** only for single-instruction exits (I/O port, MSR access, second-level
+/// violation), where the guest time is negligible; for asynchronous exits
+/// (external interrupt, preemption timer, halt) it also contains the guest time
+/// slice that preceded the exit, and must not be read as the exit latency.
+/// Device-model replay latency is measured separately around the replay.
+///
+/// The sliding window of the rate meters is advanced once per call: one call is
+/// one time slice.
+pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
+    if crate::s9vm::active_cpu_count() == 0 {
+        return Err(RunError::HardwareNotReady);
+    }
+    let (
+        world_id,
+        pointer,
+        hardware,
+        regs,
+        pending_nmi,
+        runtime,
+        apics,
+        current_apic,
+        control,
+        stop,
+    ) = {
+        let mut worlds = WORLDS.lock();
+        let world = vcpu_world_mut(&mut worlds, vcpu_id).ok_or(RunError::UnknownVcpu)?;
+        let machine_busy = world.runtime.lock().machine_checked_out;
+        if world.memory_busy || world.iommu_busy || machine_busy {
+            return Err(RunError::Busy);
+        }
+        let memory = world.memory.as_ref().ok_or(RunError::NoMemory)?;
+        let pointer = memory.second_level_pointer(caps);
+        let current_apic = world
+            .vcpus
+            .iter()
+            .position(|slot| slot.id == vcpu_id)
+            .ok_or(RunError::UnknownVcpu)?;
+        let apics = Arc::clone(&world.apics);
+        if current_apic >= apics.len() {
+            return Err(RunError::UnknownVcpu);
+        }
+        let slot = &mut world.vcpus[current_apic];
+        world.active_runs = world.active_runs.saturating_add(1);
+        slot.in_guest = true;
+        (
+            world.record.id,
+            pointer,
+            slot.hardware.take(),
+            slot.regs,
+            core::mem::replace(&mut slot.pending_nmi, false),
+            Arc::clone(&world.runtime),
+            Arc::clone(&world.apics),
+            current_apic,
+            Arc::clone(&world.control),
+            Arc::clone(&slot.stop),
+        )
+    };
+    let mut registry = RunRegistryGuard {
+        world_id,
+        vcpu_id,
+        hardware,
+        regs,
+        pending_nmi,
+    };
+
+    let mut timing = WorldTiming::default();
+    timing.advance_window();
+    let mut stats = WorldStats::default();
+    let mut handler_timing = ExitLatencyHistogram::default();
+    let mut resumed = false;
+    let mut hardware = match registry.hardware.take() {
+        Some(existing) => {
+            resumed = existing.entered();
+            existing
+        }
+        None => match HwVcpu::new(caps, pointer) {
+            Ok(hardware) => hardware,
+            Err(error) => return Err(RunError::Hardware(error)),
+        },
+    };
+
+    let mut guest = GuestState::from_abi_regs(&regs);
+    let fixed = FixedBits::new(
+        caps.cr0_fixed0,
+        caps.cr0_fixed1,
+        caps.cr4_fixed0,
+        caps.cr4_fixed1,
+    );
+    let mut result = Ok(());
+    let mut guest_loaded = false;
+    if let Err(error) = guest.validate(&fixed, caps.unrestricted_guest) {
+        log::warn!(
+            "[s9vm] vcpu {}: invalid guest state ({:?}): cr0={:#x} cr3={:#x} cr4={:#x} \
+             efer={:#x} rip={:#x} rsp={:#x} rflags={:#x}",
+            vcpu_id,
+            error,
+            regs.cr0,
+            regs.cr3,
+            regs.cr4,
+            regs.efer,
+            regs.rip,
+            regs.rsp,
+            regs.rflags
+        );
+        result = Err(RunError::InvalidGuestState);
+    }
+
+    if result.is_ok() {
+        stats.runs += 1;
+        // SAFETY: VT-x is active on this CPU; the context belongs to this vCPU
+        // and no other task can enter it while `run_in_flight` is set.
+        unsafe {
+            if caps.invept {
+                crate::s9vm::control::invalidate_second_level(hardware.second_level_pointer());
+            }
+            if let Err(error) = hardware.clear() {
+                result = Err(RunError::Hardware(error));
+            } else {
+                if let Err(error) = hardware.load() {
+                    result = Err(RunError::Hardware(error));
+                }
+                if result.is_ok() {
+                    if let Err(error) = hardware.configure_host() {
+                        result = Err(RunError::Hardware(error));
+                    } else if resumed {
+                        match hardware.refresh_system_state() {
+                            Ok(()) => guest.import_system_state(hardware.guest()),
+                            Err(error) => result = Err(RunError::Hardware(error)),
+                        }
+                    }
+                }
+                if result.is_ok() {
+                    if let Err(error) = hardware.configure(caps, &guest) {
+                        result = Err(RunError::Hardware(error));
+                    } else {
+                        guest_loaded = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Event handed to policy once the vCPU registry state is committed (see
+    // the end of this function): publishing it before the commit would let a
+    // policy thread act on registers the run is about to overwrite.
+    let mut policy_event: Option<VmmExitEvent> = None;
+    if result.is_ok() {
+        prepare_run_devices(&runtime, &apics, current_apic, &mut hardware);
+        // SAFETY: the control block is loaded and the guest is inactive.
+        unsafe {
+            if let Err(error) = hardware.set_interrupt_window_exiting(caps, false) {
+                result = Err(RunError::Hardware(error));
+            } else if let Err(error) = hardware.set_external_interrupt_exiting(caps, true) {
+                result = Err(RunError::Hardware(error));
+            }
+        }
+
+        let mut resumed_exits = 0u32;
+        let mut window_armed = false;
+        while result.is_ok() {
+            let world_control = control.load(Ordering::Acquire);
+            if world_control & WORLD_CLOSING != 0 || stop.load(Ordering::Acquire) {
+                result = Err(RunError::UnknownVcpu);
+                break;
+            }
+            if world_control & WORLD_PAUSED != 0 {
+                result = Err(RunError::Paused);
+                break;
+            }
+
+            // The APIC lock is held only while preparing/observing an entry or
+            // processing an exit, never while the guest executes. External
+            // injections therefore cannot be overwritten by a stale copy.
+            let mut apic = apics[current_apic].lock();
+            if let Err(error) = hardware.set_virtual_cr8(u64::from(apic.tpr())) {
+                result = Err(RunError::Hardware(error));
+                break;
+            }
+            if registry.pending_nmi && !hardware.event_pending() {
+                // SAFETY: the control block is loaded and the guest inactive.
+                if let Err(error) = unsafe { hardware.inject_nmi() } {
+                    result = Err(RunError::Hardware(error));
+                    break;
+                }
+                registry.pending_nmi = false;
+            }
+
+            let pending = apic.pending_vector();
+            let mut interruptible = hardware.guest().rflags & RFLAGS_IF != 0;
+            let event_pending = hardware.event_pending();
+            if interruptible && pending.is_some() && !event_pending {
+                // SAFETY: the control block is loaded.
+                match unsafe { hardware.interruptibility() } {
+                    Ok(state) => interruptible = interrupt_deliverable(true, state),
+                    Err(error) => {
+                        result = Err(RunError::Hardware(error));
+                        break;
+                    }
+                }
+            }
+            match interrupt_action(
+                pending.is_some() && !event_pending,
+                interruptible,
+                window_armed,
+            ) {
+                InterruptAction::Inject => {
+                    if let Some(vector) = pending {
+                        // SAFETY: control block loaded, guest inactive.
+                        if let Err(error) = unsafe { hardware.inject_interrupt(vector) } {
+                            result = Err(RunError::Hardware(error));
+                            break;
+                        }
+                        let _ = apic.service();
+                        stats.injected_interrupts += 1;
+                    }
+                    if window_armed {
+                        // SAFETY: control block loaded, guest inactive.
+                        match unsafe { hardware.set_interrupt_window_exiting(caps, false) } {
+                            Ok(_) => window_armed = false,
+                            Err(error) => {
+                                result = Err(RunError::Hardware(error));
+                                break;
+                            }
+                        }
+                    }
+                }
+                InterruptAction::ArmWindow => {
+                    // SAFETY: control block loaded, guest inactive.
+                    match unsafe { hardware.set_interrupt_window_exiting(caps, true) } {
+                        Ok(armed) => {
+                            if armed {
+                                stats.windows_armed += 1;
+                            }
+                            window_armed = armed;
+                        }
+                        Err(error) => {
+                            result = Err(RunError::Hardware(error));
+                            break;
+                        }
+                    }
+                }
+                InterruptAction::DisarmWindow => {
+                    // SAFETY: control block loaded, guest inactive.
+                    match unsafe { hardware.set_interrupt_window_exiting(caps, false) } {
+                        Ok(_) => window_armed = false,
+                        Err(error) => {
+                            result = Err(RunError::Hardware(error));
+                            break;
+                        }
+                    }
+                }
+                InterruptAction::None => {}
+            }
+            drop(apic);
+
+            let entry_tsc = crate::arch::x86_64::rdtsc();
+            // SAFETY: control block loaded, host interrupts disabled by caller.
+            let run_result = unsafe { hardware.run() };
+            let exit_tsc = crate::arch::x86_64::rdtsc();
+            let exit_cycles = exit_tsc.saturating_sub(entry_tsc);
+
+            // Only exit replication is serialized. The guest ran without any
+            // world/registry/APIC lock held.
+            let mut runtime_guard = runtime.lock();
+            let mut apic = apics[current_apic].lock();
+            let tsc_hz = crate::s9vm::tsc::get()
+                .map(|frequency| frequency.hz())
+                .unwrap_or(0);
+            apic.advance_tsc(exit_cycles, tsc_hz);
+            apic.set_tsc(exit_tsc);
+            runtime_guard
+                .machine
+                .advance_time(&mut apic, exit_cycles, tsc_hz);
+
+            match run_result {
+                Ok(exit) => {
+                    let class = exit.class();
+                    if matches!(class, ExitClass::TripleFault | ExitClass::EntryFailure) {
+                        let guest = hardware.guest();
+                        log::error!(
+                            "[s9vm] vcpu {}: guest {} rip={:#x} rsp={:#x} rflags={:#x} \
+                             cr0={:#x} cr3={:#x} cr4={:#x} efer={:#x} info={:#x}",
+                            vcpu_id,
+                            if class == ExitClass::TripleFault {
+                                "triple fault"
+                            } else {
+                                "entry failure"
+                            },
+                            guest.rip,
+                            guest.rsp,
+                            guest.rflags,
+                            guest.cr0,
+                            guest.cr3,
+                            guest.cr4,
+                            guest.efer,
+                            exit.interrupt_info
+                        );
+                    }
+                    if matches!(
+                        class,
+                        ExitClass::IoPort
+                            | ExitClass::Msr
+                            | ExitClass::EptViolation
+                            | ExitClass::Cpuid
+                            | ExitClass::ExtendedState
+                            | ExitClass::ControlRegister
+                    ) {
+                        let handler_tsc = crate::arch::x86_64::rdtsc();
+                        let handled = if class == ExitClass::ControlRegister {
+                            match decode_cr8_access(exit.qualification) {
+                                Some(Cr8Access::Write { register }) => {
+                                    let value = hardware.guest_gpr(register) & 0xF;
+                                    if let Err(error) = hardware.set_virtual_cr8(value) {
+                                        result = Err(RunError::Hardware(error));
+                                        break;
+                                    }
+                                    // LocalApic has no dedicated set_tpr API in
+                                    // this tree; its MMIO TPR write is equivalent.
+                                    apic.mmio_write(crate::s9vm::apic::reg::TPR, value as u32);
+                                    let next_rip = hardware
+                                        .guest()
+                                        .rip
+                                        .wrapping_add(u64::from(exit.instruction_length));
+                                    // SAFETY: hardware current, guest inactive.
+                                    unsafe { hardware.set_guest_rip(next_rip) };
+                                    Ok(true)
+                                }
+                                Some(Cr8Access::Read { register }) => {
+                                    let value = u64::from(hardware.virtual_cr8() & 0xF);
+                                    // SAFETY: hardware current, guest inactive.
+                                    unsafe { hardware.set_guest_gpr(register, value) };
+                                    let next_rip = hardware
+                                        .guest()
+                                        .rip
+                                        .wrapping_add(u64::from(exit.instruction_length));
+                                    // SAFETY: hardware current, guest inactive.
+                                    unsafe { hardware.set_guest_rip(next_rip) };
+                                    Ok(true)
+                                }
+                                None => Ok(false),
+                            }
+                        } else if class == ExitClass::ExtendedState
+                            && exit.reason.reason == exit::XSETBV
+                        {
+                            // SAFETY: hardware current, guest inactive.
+                            match unsafe { hardware.emulate_xsetbv() } {
+                                Ok(()) => Ok(true),
+                                Err(VcpuError::InvalidXcr0) => {
+                                    // SAFETY: hardware current, guest inactive.
+                                    if let Err(error) =
+                                        unsafe { hardware.inject_general_protection() }
+                                    {
+                                        result = Err(RunError::Hardware(error));
+                                        break;
+                                    }
+                                    Ok(true)
+                                }
+                                Err(error) => {
+                                    result = Err(RunError::Hardware(error));
+                                    break;
+                                }
+                            }
+                        } else {
+                            // SAFETY: hardware current, guest inactive.
+                            unsafe {
+                                runtime_guard
+                                    .machine
+                                    .handle(&mut hardware, &mut apic, &exit)
+                            }
+                        };
+                        let handler_cycles =
+                            crate::arch::x86_64::rdtsc().saturating_sub(handler_tsc);
+                        match handled {
+                            Ok(true) => {
+                                timing.record(class, exit_cycles);
+                                handler_timing.record(handler_cycles);
+                                if class == ExitClass::Msr {
+                                    // SAFETY: hardware current, guest inactive.
+                                    if let Err(error) = unsafe { hardware.sync_msr_state() } {
+                                        result = Err(RunError::Hardware(error));
+                                        break;
+                                    }
+                                }
+                                if resumed_exits >= MAX_RESUMED_EXITS {
+                                    log::warn!(
+                                        "[s9vm] vcpu {}: exit storm after {} replayed exits \
+                                         (class {:?}, rip {:#x}, pending_irq {:?})",
+                                        vcpu_id,
+                                        resumed_exits,
+                                        class,
+                                        hardware.guest().rip,
+                                        apic.pending_vector()
+                                    );
+                                    result = Err(RunError::ExitStorm);
+                                    break;
+                                }
+                                resumed_exits += 1;
+                                stats.emulated_exits += 1;
+                                match class {
+                                    ExitClass::IoPort => stats.emulated_io += 1,
+                                    ExitClass::EptViolation => stats.emulated_mmio += 1,
+                                    ExitClass::Msr => stats.emulated_msr += 1,
+                                    _ => {}
+                                }
+                                let frames = runtime_guard.machine.drain_network_frames();
+                                for frame in frames {
+                                    if frame.len() > MAX_FRAME_SIZE {
+                                        continue;
+                                    }
+                                    if runtime_guard.network_output.len()
+                                        >= MAX_NETWORK_OUTPUT_FRAMES
+                                        || runtime_guard.network_output_bytes + frame.len()
+                                            > MAX_NETWORK_OUTPUT_BYTES
+                                    {
+                                        let dropped = runtime_guard.network_output.remove(0);
+                                        runtime_guard.network_output_bytes = runtime_guard
+                                            .network_output_bytes
+                                            .saturating_sub(dropped.len());
+                                    }
+                                    runtime_guard.network_output_bytes += frame.len();
+                                    runtime_guard.network_output.push(frame);
+                                }
+                                let output = runtime_guard.machine.drain_console();
+                                if !output.is_empty() {
+                                    log::info!(
+                                        "[s9vm] console: {}",
+                                        core::str::from_utf8(&output).unwrap_or("<binary data>")
+                                    );
+                                    push_console_output(&mut runtime_guard.console_output, &output);
+                                }
+                                let serial = runtime_guard.machine.drain_serial();
+                                if !serial.is_empty() {
+                                    log::info!(
+                                        "[s9vm] serial: {}",
+                                        core::str::from_utf8(&serial).unwrap_or("<binary data>")
+                                    );
+                                    push_console_output(&mut runtime_guard.console_output, &serial);
+                                }
+                                continue;
+                            }
+                            Ok(false) | Err(_) => {}
+                        }
+                    }
+
+                    timing.record_exit(exit.reason, exit_cycles);
+                    if is_resumable(class) {
+                        if resumed_exits >= MAX_RESUMED_EXITS {
+                            log::warn!(
+                                "[s9vm] vcpu {}: exit storm after {} resumable exits \
+                                 (class {:?}, rip {:#x}, pending_irq {:?})",
+                                vcpu_id,
+                                resumed_exits,
+                                class,
+                                hardware.guest().rip,
+                                apic.pending_vector()
+                            );
+                            result = Err(RunError::ExitStorm);
+                            break;
+                        }
+                        resumed_exits += 1;
+                        if class == ExitClass::PreemptionTimer {
+                            stats.timer_exits += 1;
+                        }
+                        if class == ExitClass::ExternalInterrupt {
+                            // Service host IRQs in the short STI window, never
+                            // through the guest IDT and never under world locks.
+                            drop(apic);
+                            drop(runtime_guard);
+                            crate::s9vm::vcpu::service_pending_host_interrupts();
+                        }
+                        continue;
+                    }
+
+                    stats.policy_exits += 1;
+                    if class == ExitClass::EptViolation {
+                        log::warn!(
+                            "[s9vm] vcpu {}: EPT violation gpa={:#x} qual={:#x} \
+                             access={} rip={:#x} cr3={:#x} rsp={:#x}",
+                            vcpu_id,
+                            exit.guest_physical_address,
+                            exit.qualification,
+                            ept_access_name(exit.qualification),
+                            hardware.guest().rip,
+                            hardware.guest().cr3,
+                            hardware.guest().rsp
+                        );
+                    }
+                    let event = event_from_exit(&exit, vcpu_id, hardware.guest().rax);
+                    policy_event = Some(event);
+                    break;
+                }
+                Err(error) => {
+                    if let VcpuError::VmFail(code) = error {
+                        log::error!(
+                            "[s9vm] vcpu {}: VM entry failed (instruction error {:#x}): {}",
+                            vcpu_id,
+                            code,
+                            // SAFETY: the control block is still current.
+                            unsafe { hardware.guest_diagnostics() }
+                        );
+                    }
+                    result = Err(RunError::Hardware(error));
+                    break;
+                }
+            }
+        }
+    }
+
+    if caps.invept {
+        unsafe {
+            crate::s9vm::control::invalidate_second_level(hardware.second_level_pointer());
+        }
+    }
+    let clear_result = unsafe { hardware.clear() };
+    if result.is_ok() {
+        if let Err(error) = clear_result {
+            result = Err(RunError::Hardware(error));
+        }
+    }
+    if hardware.is_poisoned() {
+        result = Err(RunError::Hardware(VcpuError::Control(
+            crate::s9vm::control::ControlError::Poisoned,
+        )));
+    }
+
+    if guest_loaded {
+        registry.regs = regs_from_guest(hardware.guest(), &regs);
+    }
+    registry.hardware = Some(hardware);
+    {
+        let mut runtime_guard = runtime.lock();
+        runtime_guard.stats.add(&stats);
+        runtime_guard.timing.merge(&timing);
+        runtime_guard.handler_timing.merge(&handler_timing);
+    }
+    // Registers and hardware are now back in the registry: the exit event can
+    // be published without racing the run's own state commit.
+    drop(registry);
+    if let Some(event) = policy_event {
+        if let Err(error) = runtime.lock().exits.push(event) {
+            log::warn!(
+                "[s9vm] vcpu {}: exit queue full ({:?}); event kind={}",
+                vcpu_id,
+                error,
+                event.kind
+            );
+            result = Err(RunError::Busy);
+        }
+    }
+    result
+}
+
+/// Puts hardware/register state back and releases RUN admission on every path.
+struct RunRegistryGuard {
+    world_id: u64,
+    vcpu_id: u64,
+    hardware: Option<HwVcpu>,
+    regs: VmmRegs,
+    pending_nmi: bool,
+}
+
+impl Drop for RunRegistryGuard {
+    fn drop(&mut self) {
+        let mut worlds = WORLDS.lock();
+        let Some(world) = worlds.get_mut(&self.world_id) else {
+            return;
+        };
+        world.active_runs = world.active_runs.saturating_sub(1);
+        let Some(slot) = world.vcpus.iter_mut().find(|slot| slot.id == self.vcpu_id) else {
+            return;
+        };
+        slot.in_guest = false;
+        slot.regs = self.regs;
+        slot.pending_nmi |= self.pending_nmi;
+        if let Some(hardware) = self.hardware.take() {
+            slot.hardware = Some(hardware);
+        }
+    }
+}
+
+/// Locks every APIC in stable world order for device-line replication.
+fn lock_apics(apics: &[Arc<SpinLock<LocalApic>>]) -> Vec<SpinLockGuard<'_, LocalApic>> {
+    apics.iter().map(|apic| apic.lock()).collect()
+}
+
+/// Moves queued input to the device model and routes lines to every vCPU.
+fn prepare_run_devices<V: VcpuOps>(
+    runtime: &SpinLock<WorldRuntime>,
+    apics: &[Arc<SpinLock<LocalApic>>],
+    current_apic: usize,
+    hardware: &mut V,
+) {
+    let mut runtime_guard = runtime.lock();
+    let input = core::mem::take(&mut runtime_guard.pending_console_input);
+    if !input.is_empty() {
+        runtime_guard
+            .machine
+            .devices_mut()
+            .console
+            .push_input(&input);
+    }
+    let frames = core::mem::take(&mut runtime_guard.pending_frames);
+    for frame in &frames {
+        runtime_guard.machine.push_network_frame(frame);
+    }
+
+    // `service_devices` takes a contiguous slice. Keep all APIC locks held from
+    // snapshot through write-back so an external injection cannot be lost.
+    let mut guards = lock_apics(apics);
+    let mut copies: Vec<LocalApic> = guards.iter().map(|guard| **guard).collect();
+    // SAFETY: control block loaded, guest inactive, all APICs locked.
+    unsafe {
+        runtime_guard
+            .machine
+            .service_devices(hardware, &mut copies, current_apic);
+    }
+    for (guard, copy) in guards.iter_mut().zip(copies) {
+        **guard = copy;
+    }
+}
+
+/// Appends bytes to the bounded console-output queue of a world.
+fn push_console_output(queue: &mut Vec<u8>, bytes: &[u8]) {
+    queue.extend_from_slice(bytes);
+    if queue.len() > MAX_CONSOLE_OUTPUT {
+        let excess = queue.len() - MAX_CONSOLE_OUTPUT;
+        queue.drain(..excess);
+    }
+}
+
+/// Queues console input for a world.
+///
+/// The bytes are delivered to the guest's receive queue at the next `RUN`;
+/// this is the entry point of a console scheme.
+pub fn push_console_input(world_id: u64, bytes: &[u8]) -> Result<usize, ()> {
+    let runtime = {
+        let worlds = WORLDS.lock();
+        Arc::clone(&worlds.get(&world_id).ok_or(())?.runtime)
+    };
+    let mut runtime = runtime.lock();
+    let room = MAX_CONSOLE_PENDING.saturating_sub(runtime.pending_console_input.len());
+    let count = core::cmp::min(room, bytes.len());
+    runtime
+        .pending_console_input
+        .extend_from_slice(&bytes[..count]);
+    Ok(count)
+}
+
+/// Takes the console input queued for a world.
+///
+/// A DOS world has no virtio console: its runner turns these host bytes into
+/// PS/2 scancodes and types them into the guest keyboard, so `vm send <id>`
+/// drives the DOS prompt of a live session.
+pub fn take_console_input(world_id: u64) -> Vec<u8> {
+    let runtime = {
+        let worlds = WORLDS.lock();
+        match worlds.get(&world_id) {
+            Some(world) => Arc::clone(&world.runtime),
+            None => return Vec::new(),
+        }
+    };
+    let input = core::mem::take(&mut runtime.lock().pending_console_input);
+    input
+}
+
+/// Replaces the console-output snapshot of a world.
+///
+/// A DOS world has no virtio console, so its runner publishes the current VGA
+/// text here: a following `vm console <id>` then shows the screen.
+pub fn set_console_output(world_id: u64, bytes: &[u8]) -> Result<(), ()> {
+    let runtime = {
+        let worlds = WORLDS.lock();
+        Arc::clone(&worlds.get(&world_id).ok_or(())?.runtime)
+    };
+    let mut runtime = runtime.lock();
+    runtime.console_output.clear();
+    push_console_output(&mut runtime.console_output, bytes);
+    Ok(())
+}
+
+/// Takes the device model out of a world.
+///
+/// The DOS session runner keeps it while the guest runs, so the 8259/8254/8042
+/// and the block device keep their state between two shell commands.
+pub fn take_machine(world_id: u64) -> Option<Machine> {
+    let worlds = WORLDS.lock();
+    let world = worlds.get(&world_id)?;
+    let mut runtime = world.runtime.lock();
+    if world.closing || world.active_runs != 0 || runtime.machine_checked_out {
+        return None;
+    }
+    runtime.machine_checked_out = true;
+    Some(core::mem::replace(&mut runtime.machine, Machine::new()))
+}
+
+/// Puts the device model back into its world. Returns `false` if it vanished.
+pub fn store_machine(world_id: u64, machine: Machine) -> bool {
+    let worlds = WORLDS.lock();
+    let world = match worlds.get(&world_id) {
+        Some(world) => world,
+        None => return false,
+    };
+    let mut runtime = world.runtime.lock();
+    if !runtime.machine_checked_out {
+        return false;
+    }
+    runtime.machine_checked_out = false;
+    runtime.machine = machine;
+    true
+}
+
+/// Drains console output of a world into `out`.
+///
+/// Returns the number of bytes copied (0 when nothing is pending).
+pub fn read_console_output(world_id: u64, out: &mut [u8]) -> Result<usize, ()> {
+    let runtime = {
+        let worlds = WORLDS.lock();
+        Arc::clone(&worlds.get(&world_id).ok_or(())?.runtime)
+    };
+    let mut runtime = runtime.lock();
+    let count = core::cmp::min(out.len(), runtime.console_output.len());
+    out[..count].copy_from_slice(&runtime.console_output[..count]);
+    runtime.console_output.drain(..count);
+    Ok(count)
+}
+
+/// Writes the guest boot-information page of a world at `gpa`.
+///
+/// The page describes the memory ranges reserved for the world and the virtual
+/// devices of its machine (MMIO base, I/O APIC line, device-specific value).
+/// `gpa` must be page aligned and mapped in the world.
+pub fn write_boot_info(world_id: u64, gpa: u64) -> Result<(), VmError> {
+    use crate::s9vm::{bootinfo, emulate};
+    if gpa % PAGE_SIZE != 0 {
+        return Err(VmError::Map(MapError::InvalidRange));
+    }
+    let mut worlds = WORLDS.lock();
+    let world = worlds.get_mut(&world_id).ok_or(VmError::Unknown)?;
+    if world.closing {
+        return Err(VmError::Unknown);
+    }
+    if world.memory_busy || world.active_runs != 0 {
+        return Err(VmError::Busy);
+    }
+    let memory = world
+        .memory
+        .as_ref()
+        .ok_or(VmError::Map(MapError::NotMapped))?;
+    let mut info = bootinfo::BootInfo::new();
+    for region in memory.regions() {
+        info.add_memory(region.gpa, region.len, bootinfo::memory_kind::RAM);
+    }
+    info.flags = bootinfo::flags::COMPLETE;
+    let runtime = world.runtime.lock();
+    let devices = runtime.machine.devices();
+    if info.add_device(
+        bootinfo::device_kind::CONSOLE,
+        emulate::CONSOLE_IRQ_LINE as u32,
+        emulate::CONSOLE_BASE,
+        0,
+    ) {
+        info.flags |= bootinfo::flags::HAS_CONSOLE;
+    }
+    if info.add_device(
+        bootinfo::device_kind::BLOCK,
+        emulate::BLK_IRQ_LINE as u32,
+        emulate::BLK_BASE,
+        devices.blk.sectors(),
+    ) {
+        info.flags |= bootinfo::flags::HAS_BLOCK;
+    }
+    if info.add_device(
+        bootinfo::device_kind::NETWORK,
+        emulate::NET_IRQ_LINE as u32,
+        emulate::NET_BASE,
+        0,
+    ) {
+        info.flags |= bootinfo::flags::HAS_NETWORK;
+    }
+    let mut page = [0u8; bootinfo::SIZE];
+    info.encode(&mut page);
+    let hpa = memory
+        .translate(gpa)
+        .ok_or(VmError::Map(MapError::NotMapped))?;
+    // SAFETY: `hpa` belongs to a frame reserved for this world and is mapped by
+    // the HHDM; `SIZE` bytes stay inside the page.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            page.as_ptr(),
+            crate::memory::phys_to_virt(hpa) as *mut u8,
+            bootinfo::SIZE,
+        );
+    }
+    Ok(())
+}
+
+/// Conventional guest-physical address of the firmware table image.
+///
+/// ACPI-compatible guests search for the `RSD PTR ` signature on 16-byte
+/// boundaries in the extended BIOS data area and in the
+/// `0x000E_0000..=0x000F_FFFF` window, so placing the image there makes it
+/// discoverable without extending the boot-information page.
+pub const ACPI_GPA: u64 = 0x000E_0000;
+
+/// Writes the firmware description tables of a world at `base_gpa`.
+///
+/// The image is built from the world's vCPU APIC identifiers (one MADT Local
+/// APIC entry each) and placed in guest memory. If the range is not mapped
+/// yet, it is mapped read-only; if it already belongs to guest RAM (a firmware
+/// region mapped by the loader, for instance), the tables are written into the
+/// existing pages. `base_gpa` must be 16-byte aligned and the image must stay
+/// inside the guest-physical address space.
+pub fn write_acpi(world_id: u64, caps: &HwCaps, base_gpa: u64) -> Result<(), VmError> {
+    use crate::s9vm::acpi::{AcpiBuilder, IMAGE_ALIGN, MAX_IMAGE_LEN};
+
+    if base_gpa % IMAGE_ALIGN != 0 {
+        return Err(VmError::Map(MapError::InvalidRange));
+    }
+    if base_gpa
+        .checked_add(MAX_IMAGE_LEN as u64)
+        .map_or(true, |end| end > MAX_GPA)
+    {
+        return Err(VmError::Map(MapError::InvalidRange));
+    }
+
+    // 1. APIC identifiers of the world's vCPUs (the MADT describes them).
+    let apic_ids: Vec<u8> = {
+        let worlds = WORLDS.lock();
+        let world = worlds.get(&world_id).ok_or(VmError::Unknown)?;
+        if world.vcpus.is_empty() {
+            return Err(VmError::Map(MapError::InvalidRange));
+        }
+        world.vcpus.iter().map(|slot| slot.apic_id as u8).collect()
+    };
+
+    // 2. Builds the image outside the registry lock.
+    let builder = AcpiBuilder::new(base_gpa, &apic_ids);
+    let layout = builder
+        .layout()
+        .map_err(|_| VmError::Map(MapError::InvalidRange))?;
+    let (acpi_start, acpi_end) = layout
+        .guest_range(base_gpa)
+        .ok_or(VmError::Map(MapError::InvalidRange))?;
+    let mut image = alloc::vec![0u8; layout.total_len];
+    builder
+        .encode(&mut image)
+        .map_err(|_| VmError::Map(MapError::InvalidRange))?;
+    let len = image.len();
+    let page_len = ((len as u64 + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+
+    // 3. Map (if needed) and copy in one memory transaction. A partial overlap
+    //    is rejected instead of being mistaken for an already-backed window.
+    with_world_memory(world_id, caps, |memory| {
+        let mapped_here = !memory.range_mapped(base_gpa, page_len);
+        if mapped_here {
+            if let Err(error) = memory.map(caps, base_gpa, page_len, 1, 0) {
+                return Err(error);
+            }
+        }
+        let mut copied = 0usize;
+        while copied < len {
+            let page_gpa = base_gpa + ((copied / PAGE_SIZE as usize) * PAGE_SIZE as usize) as u64;
+            let page_offset = copied % PAGE_SIZE as usize;
+            let count = core::cmp::min(PAGE_SIZE as usize - page_offset, len - copied);
+            let Some(hpa) = memory.translate(page_gpa) else {
+                if mapped_here {
+                    let _ = memory.unmap_mapping(base_gpa);
+                }
+                return Err(VmError::Map(MapError::NotMapped));
+            };
+            // SAFETY: the page belongs to this world and is mapped by the HHDM;
+            // `page_offset + count <= PAGE_SIZE`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    image[copied..].as_ptr(),
+                    (crate::memory::phys_to_virt(hpa) as *mut u8).add(page_offset),
+                    count,
+                );
+            }
+            copied += count;
+        }
+        Ok(())
+    })?;
+
+    // 4. Publish the exact encoded range only after the copy succeeded.
+    {
+        let mut worlds = WORLDS.lock();
+        let world = worlds.get_mut(&world_id).ok_or(VmError::Unknown)?;
+        if world.closing {
+            return Err(VmError::Unknown);
+        }
+        world.acpi_base = acpi_start;
+        world.acpi_len = acpi_end.saturating_sub(acpi_start);
+    }
+
+    log::info!(
+        "[s9vm] firmware tables at {:#x}: {} byte(s), {} vCPU(s)",
+        base_gpa,
+        len,
+        apic_ids.len()
+    );
+    Ok(())
+}
+
+/// Peeks at the oldest pending exit event of a world, without consuming it.
+///
+/// The exit queue is owned by the policy; this accessor only feeds diagnostics
+/// (`/dev/vmm/<id>/exits`) and never changes the queue.
+pub fn peek_exit(world_id: u64) -> Result<VmmExitEvent, ()> {
+    let runtime = {
+        let worlds = WORLDS.lock();
+        Arc::clone(&worlds.get(&world_id).ok_or(())?.runtime)
+    };
+    let exit = runtime.lock().exits.peek().map_err(|_| ());
+    exit
+}
+
+/// Pops one frame transmitted by the guest and queued for the network
+/// front-end. Returns `Ok(None)` when the queue is empty.
+pub fn read_network_frame(world_id: u64) -> Result<Option<Vec<u8>>, ()> {
+    let runtime = {
+        let worlds = WORLDS.lock();
+        Arc::clone(&worlds.get(&world_id).ok_or(())?.runtime)
+    };
+    let mut runtime = runtime.lock();
+    if runtime.network_output.is_empty() {
+        return Ok(None);
+    }
+    let frame = runtime.network_output.remove(0);
+    runtime.network_output_bytes = runtime.network_output_bytes.saturating_sub(frame.len());
+    Ok(Some(frame))
+}
+
+/// Capacity of the world's block device, in 512-byte sectors.
+pub fn disk_sectors(world_id: u64) -> Option<u64> {
+    let runtime = {
+        let worlds = WORLDS.lock();
+        Arc::clone(&worlds.get(&world_id)?.runtime)
+    };
+    let sectors = runtime.lock().machine.devices().blk.sectors();
+    Some(sectors)
+}
+
+/// Reads sectors from the world's block device into `out`.
+///
+/// Returns the number of bytes copied, clamped to the disk capacity and to the
+/// length of `out`.
+pub fn read_disk(world_id: u64, sector: u64, out: &mut [u8]) -> Result<usize, ()> {
+    let runtime = {
+        let worlds = WORLDS.lock();
+        Arc::clone(&worlds.get(&world_id).ok_or(())?.runtime)
+    };
+    let mut runtime = runtime.lock();
+    let disk = runtime.machine.devices_mut().blk.disk_mut();
+    let offset = sector
+        .checked_mul(512)
+        .and_then(|offset| usize::try_from(offset).ok())
+        .ok_or(())?;
+    if offset >= disk.len() {
+        return Ok(0);
+    }
+    let count = core::cmp::min(out.len(), disk.len() - offset);
+    out[..count].copy_from_slice(&disk[offset..offset + count]);
+    Ok(count)
+}
+
+/// Writes sectors to the world's block device from `data`.
+///
+/// Returns the number of bytes written, clamped to the disk capacity and to
+/// the length of `data`.
+pub fn write_disk(world_id: u64, sector: u64, data: &[u8]) -> Result<usize, ()> {
+    let runtime = {
+        let worlds = WORLDS.lock();
+        Arc::clone(&worlds.get(&world_id).ok_or(())?.runtime)
+    };
+    let mut runtime = runtime.lock();
+    let disk = runtime.machine.devices_mut().blk.disk_mut();
+    let offset = sector
+        .checked_mul(512)
+        .and_then(|offset| usize::try_from(offset).ok())
+        .ok_or(())?;
+    if offset >= disk.len() {
+        return Ok(0);
+    }
+    let count = core::cmp::min(data.len(), disk.len() - offset);
+    disk[offset..offset + count].copy_from_slice(&data[..count]);
+    Ok(count)
+}
+
+/// Errors of [`load_disk`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskError {
+    /// The world does not exist (or is being destroyed).
+    Unknown,
+    /// Empty or non-sector-multiple image length.
+    InvalidLength,
+    /// Image larger than [`VMM_DISK_MAX_BYTES`].
+    TooLarge,
+}
+
+/// Replaces the contents of a world's block device with a disk image.
+///
+/// `bytes` must be a non-empty multiple of [`VMM_DISK_SECTOR_SIZE`] and at
+/// most [`VMM_DISK_MAX_BYTES`]. The image is copied from sector 0, the device
+/// is **never shrunk**, and the capacity after the call is at least
+/// `max(current, VMM_DISK_DEFAULT_BYTES, image length)`. Bytes past the image
+/// are zero, so a shorter image fully replaces the previous content; when the
+/// device has to grow it is rebuilt zeroed (read-only mode preserved), which
+/// resets its virtio transport state. Meant to be called before the guest
+/// boots. Returns the resulting capacity in 512-byte sectors.
+pub fn load_disk(world_id: u64, bytes: &[u8]) -> Result<u64, DiskError> {
+    if bytes.is_empty() || bytes.len() as u64 % VMM_DISK_SECTOR_SIZE != 0 {
+        return Err(DiskError::InvalidLength);
+    }
+    if bytes.len() as u64 > VMM_DISK_MAX_BYTES {
+        return Err(DiskError::TooLarge);
+    }
+    let runtime = {
+        let worlds = WORLDS.lock();
+        let world = worlds.get(&world_id).ok_or(DiskError::Unknown)?;
+        if world.closing {
+            return Err(DiskError::Unknown);
+        }
+        Arc::clone(&world.runtime)
+    };
+    let mut runtime = runtime.lock();
+    let blk = &mut runtime.machine.devices_mut().blk;
+    let current = blk.sectors() * VMM_DISK_SECTOR_SIZE;
+    // Grow-only: never shrink, and leave at least the documented default
+    // capacity so a small image still yields a stable 256-sector device.
+    let target = current.max(VMM_DISK_DEFAULT_BYTES).max(bytes.len() as u64);
+    if target == current {
+        // In-place replacement keeps the virtio transport state.
+        let disk = blk.disk_mut();
+        disk.fill(0);
+        disk[..bytes.len()].copy_from_slice(bytes);
+    } else {
+        // Growth rebuilds the device zeroed; preserve the access mode.
+        let read_only = blk.read_only();
+        let mut fresh = if read_only {
+            VirtioBlk::new_read_only(target as usize)
+        } else {
+            VirtioBlk::new(target as usize)
+        };
+        fresh.disk_mut()[..bytes.len()].copy_from_slice(bytes);
+        *blk = fresh;
+    }
+    Ok(target / VMM_DISK_SECTOR_SIZE)
+}
+
+/// Diagnostic snapshot of one logical vCPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VcpuSnapshot {
+    /// Opaque vCPU identifier.
+    pub id: u64,
+    /// Guest APIC identifier.
+    pub apic_id: u32,
+    /// `true` when a hardware context has been created (at least one `RUN`).
+    pub hardware_ready: bool,
+    /// `true` while a `RUN` request is pending or executing.
+    pub executing: bool,
+    /// `true` while the vCPU task is inside guest execution (VM entry/exits).
+    pub in_guest: bool,
+    /// Number of `RUN`s completed by this vCPU task.
+    pub runs: u64,
+    /// `true` when an NMI is pending delivery.
+    pub pending_nmi: bool,
+}
+
+/// Diagnostic snapshot of every vCPU of a world.
+pub fn vcpu_snapshots(world_id: u64) -> Option<Vec<VcpuSnapshot>> {
+    let worlds = WORLDS.lock();
+    let world = worlds.get(&world_id)?;
+    Some(
+        world
+            .vcpus
+            .iter()
+            .map(|slot| VcpuSnapshot {
+                id: slot.id,
+                apic_id: slot.apic_id,
+                hardware_ready: slot.hardware.is_some(),
+                executing: slot.run_requested || slot.run_in_flight,
+                in_guest: slot.in_guest,
+                runs: slot.runs,
+                pending_nmi: slot.pending_nmi,
+            })
+            .collect(),
+    )
+}
+
+/// Writes the guest boot-parameter block at `gpa`.
+///
+/// The 1024-byte block (`s9vm::bootparams`) is the hand-off structure a real
+/// operating-system guest expects: a physical memory map derived from the
+/// world's mapped regions, the ACPI RSDP address, the console device and the
+/// boot flags. `gpa` must be page aligned and already mapped in the world; the
+/// block is copied through the HHDM like the boot-information page.
+///
+/// Region classification: write-back RAM that does not overlap a device window
+/// is `USABLE`; anything mapped with a non-default memory type or overlapping
+/// the console/block/network/APIC windows is `MMIO`; the firmware window
+/// (the exact range published by [`write_acpi`]) is `ACPI_RECLAIMABLE`.
+/// Adjacent ranges of the same kind are merged; capacity overflow is an error,
+/// never a silently truncated successful hand-off.
+pub fn write_boot_params(world_id: u64, gpa: u64) -> Result<(), VmError> {
+    use crate::s9vm::{bootparams, emulate};
+
+    if gpa % PAGE_SIZE != 0 {
+        return Err(VmError::Map(MapError::InvalidRange));
+    }
+    let acpi_range = {
+        let worlds = WORLDS.lock();
+        let world = worlds.get(&world_id).ok_or(VmError::Unknown)?;
+        (world.acpi_base != 0).then_some((
+            world.acpi_base,
+            world.acpi_base.saturating_add(world.acpi_len),
+        ))
+    };
+    let device_windows = [
+        (emulate::APIC_BASE, 0x1000),
+        (emulate::IOAPIC_BASE, 0x1000),
+        (emulate::CONSOLE_BASE, 0x1000),
+        (emulate::BLK_BASE, 0x1000),
+        (emulate::NET_BASE, 0x1000),
+    ];
+    let overrides = crate::s9vm::system::boot_override_windows(&device_windows, acpi_range)
+        .map_err(map_boot_params_error)?;
+
+    let mut worlds = WORLDS.lock();
+    let world = worlds.get_mut(&world_id).ok_or(VmError::Unknown)?;
+    if world.closing {
+        return Err(VmError::Unknown);
+    }
+    if world.memory_busy || world.active_runs != 0 {
+        return Err(VmError::Busy);
+    }
+    let memory = world
+        .memory
+        .as_ref()
+        .ok_or(VmError::Map(MapError::NotMapped))?;
+
+    let mut params = bootparams::BootParams::new();
+    params.set_rsdp(world.acpi_base);
+    params.set_console(emulate::CONSOLE_BASE, emulate::CONSOLE_IRQ_LINE as u32);
+    params
+        .set_flags(
+            bootparams::flags::CONSOLE_PRESENT
+                | bootparams::flags::BLOCK_PRESENT
+                | bootparams::flags::NETWORK_PRESENT,
+        )
+        .map_err(|_| VmError::Map(MapError::InvalidRange))?;
+
+    // Initrd/module ranges and the command line are authoritative in the
+    // world registry: `SYS_VMM_LOAD_MODULE` and `SYS_VMM_SET_CMDLINE` fill
+    // them before this block is written.
+    for module in &world.modules {
+        params
+            .add_module(module.base, module.len)
+            .map_err(|_| VmError::Map(MapError::InvalidRange))?;
+    }
+    params
+        .set_cmdline(&world.cmdline[..world.cmdline_len])
+        .map_err(|_| VmError::Map(MapError::InvalidRange))?;
+
+    // Split only the intersections with device/ACPI windows. The boot-parameter
+    // builder refuses overflow or capacity exhaustion; never truncate a map and
+    // report success to the guest.
+    let regions = memory.regions().map(|region| bootparams::MemoryEntry {
+        base: region.gpa,
+        len: region.len,
+        kind: crate::s9vm::system::boot_region_kind(region.memtype),
+    });
+    params
+        .set_memory_map(regions, &overrides)
+        .map_err(map_boot_params_error)?;
+
+    let mut page = [0u8; bootparams::SIZE];
+    params.encode(&mut page);
+    let hpa = memory
+        .translate(gpa)
+        .ok_or(VmError::Map(MapError::NotMapped))?;
+    // SAFETY: `hpa` belongs to a frame reserved for this world, is mapped by
+    // the HHDM, and `SIZE` bytes stay inside one 4 KiB page.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            page.as_ptr(),
+            crate::memory::phys_to_virt(hpa) as *mut u8,
+            bootparams::SIZE,
+        );
+    }
+    // Read the device flags back from guest memory: a guest that reports a
+    // device as "not advertised" can then be distinguished from a wrong
+    // boot-parameter block on the writer side.
+    let mut flags_readback = [0u8; 4];
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            (crate::memory::phys_to_virt(hpa) as *const u8).add(bootparams::OFF_FLAGS),
+            flags_readback.as_mut_ptr(),
+            flags_readback.len(),
+        );
+    }
+    let flags_readback = u32::from_le_bytes(flags_readback);
+    drop(worlds);
+    log::info!(
+        "[s9vm] boot params at {:#x}: flags {:#x} (readback {:#x}), {} memory range(s), \
+         {} module(s), cmdline {} byte(s), rsdp {:#x}",
+        gpa,
+        params.flags(),
+        flags_readback,
+        params.memory_count(),
+        params.module_count(),
+        params.cmdline_len(),
+        params.rsdp_gpa()
+    );
+    Ok(())
+}
+
+fn map_boot_params_error(error: crate::s9vm::bootparams::BootParamsError) -> VmError {
+    use crate::s9vm::bootparams::BootParamsError;
+    match error {
+        BootParamsError::TooManyMemoryEntries => VmError::Map(MapError::TooManyRegions),
+        BootParamsError::TooManyModules => VmError::Map(MapError::TooManyRegions),
+        BootParamsError::CmdlineTooLong => VmError::Map(MapError::InvalidRange),
+        BootParamsError::MemoryMapOverlap => VmError::Map(MapError::Overlap),
+        _ => VmError::Map(MapError::InvalidRange),
+    }
+}
+
+/// Queues a frame for the network device of a world.
+///
+/// The frame is handed to the guest's receive queue at the next `RUN`; this is
+/// the entry point a network scheme will use.
+pub fn push_network_frame(world_id: u64, frame: &[u8]) -> Result<(), ()> {
+    let runtime = {
+        let worlds = WORLDS.lock();
+        Arc::clone(&worlds.get(&world_id).ok_or(())?.runtime)
+    };
+    let mut runtime = runtime.lock();
+    if frame.len() > MAX_FRAME_SIZE || runtime.pending_frames.len() >= MAX_PENDING_FRAMES {
+        return Err(());
+    }
+    runtime.pending_frames.push(frame.to_vec());
+    Ok(())
+}
+
+/// Queues an event in a world's queue.
+pub fn push_exit(world_id: u64, event: VmmExitEvent) -> Result<(), ()> {
+    let runtime = {
+        let worlds = WORLDS.lock();
+        Arc::clone(&worlds.get(&world_id).ok_or(())?.runtime)
+    };
+    let result = runtime.lock().exits.push(event).map_err(|_| ());
+    result
+}
+
+/// Dequeues the next event of a world.
+pub fn pop_exit(world_id: u64) -> Result<VmmExitEvent, ()> {
+    let runtime = {
+        let worlds = WORLDS.lock();
+        Arc::clone(&worlds.get(&world_id).ok_or(())?.runtime)
+    };
+    let event = runtime.lock().exits.pop().map_err(|_| ());
+    event
+}
+
+/// Cumulative execution counters of a world.
+pub fn stats(world_id: u64) -> Option<WorldStats> {
+    let runtime = {
+        let worlds = WORLDS.lock();
+        Arc::clone(&worlds.get(&world_id)?.runtime)
+    };
+    let stats = runtime.lock().stats;
+    Some(stats)
+}
+
+/// Cumulative execution counters of every world.
+pub fn total_stats() -> WorldStats {
+    let worlds = WORLDS.lock();
+    let mut total = WorldStats::default();
+    for world in worlds.values() {
+        total.add(&world.runtime.lock().stats);
+    }
+    total
+}
+
+/// Upper bound of the bucket that contains the `p`-th sample of the union of
+/// every per-class histogram, in cycles.
+///
+/// The merged distribution is never materialised: the populations are summed
+/// bucket by bucket across the classes, which keeps the accessor allocation
+/// free. This is the same conservative semantics as
+/// `ExitLatencyHistogram::percentile`.
+fn merged_percentile(timing: &WorldTiming, p: u8, count: u64) -> u64 {
+    if count == 0 {
+        return 0;
+    }
+    let clamped = if p > 100 { 100 } else { p } as u64;
+    let scaled = clamped.saturating_mul(count);
+    let mut rank = scaled / 100;
+    if scaled % 100 != 0 || rank == 0 {
+        rank = rank.saturating_add(1);
+    }
+    let mut cumulative = 0u64;
+    for bucket in 0..EXIT_LATENCY_BUCKETS {
+        let mut population = 0u64;
+        for index in 0..TIMING_CLASS_COUNT {
+            if let Some(class) = WorldTiming::class_at(index) {
+                population = population.saturating_add(timing.latency(class).bucket_count(bucket));
+            }
+        }
+        cumulative = cumulative.saturating_add(population);
+        if cumulative >= rank {
+            return ExitLatencyHistogram::bucket_upper_bound(bucket);
+        }
+    }
+    // Defensive: the populations sum to `count`, so the loop always returns.
+    0
+}
+
+/// Builds a compact snapshot from the two per-world aggregates.
+fn timing_snapshot(timing: &WorldTiming, handler: &ExitLatencyHistogram) -> WorldTimingSnapshot {
+    let mut snapshot = WorldTimingSnapshot::default();
+    let mut sum = 0u64;
+    let mut min = u64::MAX;
+    let mut max = 0u64;
+    for index in 0..TIMING_CLASS_COUNT {
+        let Some(class) = WorldTiming::class_at(index) else {
+            continue;
+        };
+        let histogram = timing.latency(class);
+        snapshot.per_class[index] = histogram.count();
+        snapshot.exits = snapshot.exits.saturating_add(histogram.count());
+        sum = sum.saturating_add(histogram.sum());
+        if let Some(value) = histogram.min() {
+            if value < min {
+                min = value;
+            }
+        }
+        if let Some(value) = histogram.max() {
+            if value > max {
+                max = value;
+            }
+        }
+    }
+    if snapshot.exits != 0 {
+        snapshot.mean_cycles = sum / snapshot.exits;
+        snapshot.min_cycles = min;
+        snapshot.max_cycles = max;
+        snapshot.p95_cycles = merged_percentile(timing, 95, snapshot.exits);
+    }
+    snapshot.handler_samples = handler.count();
+    snapshot.handler_mean_cycles = handler.mean().unwrap_or(0);
+    snapshot.handler_p95_cycles = handler.percentile(95).unwrap_or(0);
+    snapshot.window = timing.total_rate().window();
+    snapshot.peak_window = timing.total_rate().peak_window();
+    snapshot
+}
+
+/// Read-only timing snapshot of a world.
+///
+/// Returns `None` when the world does not exist. Each vCPU accumulates samples
+/// privately and merges them under the world-runtime lock when its RUN ends, so
+/// a snapshot reports all completed slices without taking the registry lock
+/// during guest execution.
+pub fn timing(world_id: u64) -> Option<WorldTimingSnapshot> {
+    let runtime = {
+        let worlds = WORLDS.lock();
+        Arc::clone(&worlds.get(&world_id)?.runtime)
+    };
+    let runtime = runtime.lock();
+    Some(timing_snapshot(&runtime.timing, &runtime.handler_timing))
+}
+
+/// Returns the second-level translation pointer (EPTP) of a world.
+///
+/// The value is the pointer the control block uses to walk the guest physical
+/// address space; it is the world's real translation table, not a mirror. It
+/// stays valid as long as the world exists and its guest memory has not been
+/// destroyed (the tables are freed by `destroy`), so the caller must not cache
+/// it beyond the world's lifetime. The registry lock is taken briefly for the
+/// lookup and never across guest execution.
+///
+/// Returns [`VmError::Unknown`] when the world does not exist, and
+/// [`VmError::Map`] with [`MapError::NotMapped`] when the world has no guest
+/// memory yet.
+pub fn second_level_pointer(world_id: u64, caps: &HwCaps) -> Result<u64, VmError> {
+    let worlds = WORLDS.lock();
+    let world = worlds.get(&world_id).ok_or(VmError::Unknown)?;
+    let memory = world
+        .memory
+        .as_ref()
+        .ok_or(VmError::Map(MapError::NotMapped))?;
+    Ok(memory.second_level_pointer(caps))
+}
+
+/// Number of pending events for a world.
+pub fn exit_count(world_id: u64) -> Option<usize> {
+    let runtime = {
+        let worlds = WORLDS.lock();
+        Arc::clone(&worlds.get(&world_id)?.runtime)
+    };
+    let count = runtime.lock().exits.len();
+    Some(count)
+}
+
+// ============================================================================
+// Device translation (IOMMU)
+// ============================================================================
+
+/// Validates the shape of an IOMMU map/unmap request.
+fn validate_iommu_range(iova: u64, len: u64, require_2m: bool) -> Result<(), IommuError> {
+    if len == 0
+        || len > IOMMU_MAX_MAP_BYTES
+        || len % IOMMU_PAGE_SIZE != 0
+        || iova % IOMMU_PAGE_SIZE != 0
+    {
+        return Err(IommuError::InvalidRange);
+    }
+    if iova.checked_add(len).map_or(true, |end| end > MAX_GPA) {
+        return Err(IommuError::InvalidRange);
+    }
+    if require_2m && (iova % IOMMU_LARGE_PAGE_SIZE != 0 || len % IOMMU_LARGE_PAGE_SIZE != 0) {
+        return Err(IommuError::InvalidRange);
+    }
+    Ok(())
+}
+
+// ----------------------------------------------------------------------------
+// Host VT-d mirroring (fail-closed)
+// ----------------------------------------------------------------------------
+
+/// One host-side mirror segment collected while the registry lock is held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HostIommuSegment {
+    iova: u64,
+    phys: u64,
+    len: u64,
+    kind: MappingKind,
+    perms: MmuPerms,
+}
+
+impl HostIommuSegment {
+    const fn end(self) -> u64 {
+        self.iova.saturating_add(self.len)
+    }
+}
+
+struct HostIommuDomainState {
+    domain: Arc<HardwareIommuDomain>,
+    generation: u64,
+}
+
+/// Serializes process-context map/unmap/destroy and makes generation checks meaningful.
+///
+/// This remains a spinlock internally; callers must acquire it with
+/// [`crate::sync::lock_mutex`] so contention sleeps instead of starving the
+/// holder and vCPU tasks.
+static IOMMU_OP_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+/// Global BDF -> world reservation prevents two worlds owning one PCI function.
+static IOMMU_DEVICE_WORLDS: SpinLock<BTreeMap<u32, u64>> = SpinLock::new(BTreeMap::new());
+/// Host VT-d domains, one per `(world, PCI function)`.
+static IOMMU_HOST_DOMAINS: SpinLock<BTreeMap<(u64, u32), HostIommuDomainState>> =
+    SpinLock::new(BTreeMap::new());
+
+fn iommu_host_ready() -> bool {
+    crate::arch::iommu::backend().is_ready()
+}
+
+fn iommu_dma_prot(perms: MmuPerms) -> DmaProt {
+    let mut bits = 0u8;
+    if perms.read {
+        bits |= DmaProt::READ.bits();
+    }
+    if perms.write {
+        bits |= DmaProt::WRITE.bits();
+    }
+    DmaProt::from_bits(bits).unwrap_or(DmaProt::NONE)
+}
+
+fn map_host_iommu_error(error: crate::hardware::iommu::IommuError) -> IommuError {
+    use crate::hardware::iommu::IommuError as HostError;
+    match error {
+        HostError::InvalidRange => IommuError::InvalidRange,
+        HostError::Overlap | HostError::AlreadyMapped => IommuError::Overlap,
+        HostError::NotMapped => IommuError::NotMapped,
+        HostError::NoDomainSpace | HostError::Quiesced => IommuError::QuotaExceeded,
+        HostError::NotPresent | HostError::BackendNotReady => IommuError::UnknownDomain,
+        _ => IommuError::UnknownDomain,
+    }
+}
+
+/// Returns (creating it on first use) the host VT-d domain of one PCI function.
+fn host_iommu_domain(
+    world_id: u64,
+    sbdf: Sbdf,
+    generation: u64,
+) -> Result<(Arc<HardwareIommuDomain>, bool), crate::hardware::iommu::IommuError> {
+    let key = (world_id, sbdf.to_u32());
+    {
+        let mut domains = IOMMU_HOST_DOMAINS.lock();
+        if let Some(state) = domains.get_mut(&key) {
+            state.generation = generation;
+            return Ok((Arc::clone(&state.domain), false));
+        }
+    }
+    let domain = crate::hardware::iommu::domain_for_owned(sbdf, None, FaultPolicy::Log)?;
+    let mut map = IOMMU_HOST_DOMAINS.lock();
+    if let Some(existing) = map.get(&key) {
+        let existing = Arc::clone(&existing.domain);
+        drop(map);
+        let _ = crate::hardware::iommu::release_domain(&domain);
+        return Ok((existing, false));
+    }
+    map.insert(
+        key,
+        HostIommuDomainState {
+            domain: Arc::clone(&domain),
+            generation,
+        },
+    );
+    Ok((domain, true))
+}
+
+fn release_host_iommu_domain_entry(world_id: u64, device: u32, domain: &Arc<HardwareIommuDomain>) {
+    let key = (world_id, device);
+    let removed = {
+        let mut domains = IOMMU_HOST_DOMAINS.lock();
+        match domains.get(&key) {
+            Some(state) if Arc::ptr_eq(&state.domain, domain) => {
+                domains.remove(&key);
+                true
+            }
+            _ => false,
+        }
+    };
+    if removed {
+        let _ = crate::hardware::iommu::release_domain(domain);
+    }
+}
+
+/// Clears an in-flight IOMMU operation and rolls back unpublished ownership.
+struct IommuBusyGuard {
+    world_id: u64,
+    device: u32,
+    active: bool,
+    reservation_owned: bool,
+    logical_domain: Option<DomainId>,
+    host_domains: Vec<(u32, Arc<HardwareIommuDomain>)>,
+}
+
+impl IommuBusyGuard {
+    fn new(world_id: u64, device: u32) -> Self {
+        Self {
+            world_id,
+            device,
+            active: false,
+            reservation_owned: false,
+            logical_domain: None,
+            host_domains: Vec::new(),
+        }
+    }
+
+    fn arm(&mut self) {
+        self.active = true;
+    }
+
+    fn commit(&mut self) {
+        self.reservation_owned = false;
+        self.logical_domain = None;
+        self.host_domains.clear();
+    }
+}
+
+impl Drop for IommuBusyGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Some(domain) = self.logical_domain.take() {
+            let mut worlds = WORLDS.lock();
+            if let Some(world) = worlds.get_mut(&self.world_id) {
+                let _ = world.iommu.unbind_device(DeviceId(self.device));
+                let _ = world.iommu.destroy_domain(domain);
+            }
+        }
+        if self.reservation_owned {
+            release_iommu_reservation(self.world_id, self.device);
+        }
+        for (device, domain) in self.host_domains.drain(..) {
+            release_host_iommu_domain_entry(self.world_id, device, &domain);
+        }
+        let mut worlds = WORLDS.lock();
+        if let Some(world) = worlds.get_mut(&self.world_id) {
+            world.iommu_busy = false;
+            world.memory_busy = false;
+        }
+    }
+}
+
+fn rollback_host_map(domain: &HardwareIommuDomain, segments: &[HostIommuSegment]) {
+    for segment in segments.iter().rev() {
+        if mirror_host_unmap(domain, segment).is_err() {
+            let _ = crate::hardware::iommu::teardown(domain.id());
+            break;
+        }
+    }
+}
+
+fn rollback_host_unmap(
+    host_domains: &[Arc<HardwareIommuDomain>],
+    undone: &[(usize, HostIommuSegment)],
+) {
+    for &(index, segment) in undone.iter().rev() {
+        if mirror_host_remap(&host_domains[index], &segment).is_err() {
+            let _ = crate::hardware::iommu::teardown(host_domains[index].id());
+        }
+    }
+}
+
+/// Mirrors a model batch transactionally and propagates every failure.
+fn mirror_host_map(
+    domain: &HardwareIommuDomain,
+    segments: &[HostIommuSegment],
+) -> Result<(), crate::hardware::iommu::IommuError> {
+    let mut installed = 0usize;
+    for segment in segments {
+        let prot = iommu_dma_prot(segment.perms);
+        if let Err(error) =
+            domain.map_kind(segment.iova, segment.phys, segment.len, prot, segment.kind)
+        {
+            for previous in segments[..installed].iter().rev() {
+                if domain.unmap(previous.iova, previous.len).is_err() {
+                    let _ = crate::hardware::iommu::teardown(domain.id());
+                    break;
+                }
+            }
+            return Err(error);
+        }
+        installed += 1;
+    }
+    crate::arch::iommu::backend().invalidate_domain(domain.id());
+    Ok(())
+}
+
+fn mirror_host_unmap(
+    domain: &HardwareIommuDomain,
+    segment: &HostIommuSegment,
+) -> Result<(), crate::hardware::iommu::IommuError> {
+    domain.unmap(segment.iova, segment.len)?;
+    crate::arch::iommu::backend().invalidate_domain(domain.id());
+    Ok(())
+}
+
+fn mirror_host_remap(
+    domain: &HardwareIommuDomain,
+    segment: &HostIommuSegment,
+) -> Result<(), crate::hardware::iommu::IommuError> {
+    domain.map_kind(
+        segment.iova,
+        segment.phys,
+        segment.len,
+        iommu_dma_prot(segment.perms),
+        segment.kind,
+    )?;
+    crate::arch::iommu::backend().invalidate_domain(domain.id());
+    Ok(())
+}
+
+fn model_map_segment(
+    model: &mut IommuModel,
+    domain: DomainId,
+    segment: &HostIommuSegment,
+) -> Result<(), IommuError> {
+    match segment.kind {
+        MappingKind::Page2M => {
+            model.map_2m(
+                domain,
+                segment.iova,
+                segment.phys,
+                segment.len,
+                segment.perms,
+            )?;
+            Ok(())
+        }
+        MappingKind::Page4K => model
+            .map(
+                domain,
+                segment.iova,
+                segment.phys,
+                segment.len,
+                segment.perms,
+            )
+            .map(|_| ()),
+        MappingKind::Page1G => Err(IommuError::InvalidRange),
+    }
+}
+
+fn model_unmap_segment(
+    model: &mut IommuModel,
+    domain: DomainId,
+    segment: &HostIommuSegment,
+) -> Result<u64, IommuError> {
+    match segment.kind {
+        MappingKind::Page2M => model.unmap_2m(domain, segment.iova, segment.len),
+        MappingKind::Page4K => model.unmap(domain, segment.iova, segment.len),
+        MappingKind::Page1G => Err(IommuError::InvalidRange),
+    }
+}
+
+fn rollback_model_map(model: &mut IommuModel, domain: DomainId, segments: &[HostIommuSegment]) {
+    for segment in segments.iter().rev() {
+        let _ = model_unmap_segment(model, domain, segment);
+    }
+}
+
+fn reserve_iommu_device(world_id: u64, device: u32) -> Result<bool, IommuError> {
+    let mut reservations = IOMMU_DEVICE_WORLDS.lock();
+    match reservations.get(&device) {
+        Some(owner) if *owner != world_id => Err(IommuError::UnknownDomain),
+        Some(_) => Ok(false),
+        None => {
+            reservations.insert(device, world_id);
+            Ok(true)
+        }
+    }
+}
+
+fn release_iommu_reservation(world_id: u64, device: u32) {
+    let mut reservations = IOMMU_DEVICE_WORLDS.lock();
+    if reservations.get(&device) == Some(&world_id) {
+        reservations.remove(&device);
+    }
+}
+
+fn release_iommu_reservations(world_id: u64) {
+    IOMMU_DEVICE_WORLDS
+        .lock()
+        .retain(|_, owner| *owner != world_id);
+}
+
+/// Maps an IOVA range to the host frames backing this world's guest memory.
+///
+/// The software model and host mirror commit together. A missing backend, a
+/// model error, a host map error or a failed invalidation path leaves neither
+/// a new model leaf nor a new host mapping behind.
+pub fn iommu_map(
+    world_id: u64,
+    iova: u64,
+    len: u64,
+    perms: MmuPerms,
+    require_2m: bool,
+    device: u32,
+) -> Result<u64, IommuError> {
+    validate_iommu_range(iova, len, require_2m)?;
+    if !iommu_host_ready() {
+        log::warn!(
+            "[s9vm] iommu: map refused for world {}: host backend not ready",
+            world_id
+        );
+        return Err(IommuError::UnknownDomain);
+    }
+    let pages = len / IOMMU_PAGE_SIZE;
+    let _ops = crate::sync::lock_mutex(&IOMMU_OP_LOCK);
+    let mut busy = IommuBusyGuard::new(world_id, device);
+    let (segments, domain, generation, next_generation) = {
+        let mut worlds = WORLDS.lock();
+        let world = worlds.get_mut(&world_id).ok_or(IommuError::UnknownDomain)?;
+        if world.closing || world.memory_busy || world.iommu_busy || world.active_runs != 0 {
+            return Err(IommuError::NotMapped);
+        }
+        let memory = world.memory.as_ref().ok_or(IommuError::NotMapped)?;
+
+        world.iommu_busy = true;
+        world.memory_busy = true;
+        busy.arm();
+        busy.reservation_owned = reserve_iommu_device(world_id, device)?;
+
+        // Validate and collect every translation before touching the host.
+        let mirror_capacity =
+            core::cmp::min(pages, crate::s9vm::iommu::MAX_ENTRIES_PER_DOMAIN as u64) as usize;
+        let mut segments: Vec<HostIommuSegment> = Vec::with_capacity(mirror_capacity);
+        if require_2m {
+            let block_pages = IOMMU_LARGE_PAGE_SIZE / IOMMU_PAGE_SIZE;
+            for leaf in 0..len / IOMMU_LARGE_PAGE_SIZE {
+                let base = iova + leaf * IOMMU_LARGE_PAGE_SIZE;
+                let Some(hpa) = memory.translate(base) else {
+                    return Err(IommuError::NotMapped);
+                };
+                if hpa % IOMMU_LARGE_PAGE_SIZE != 0 {
+                    return Err(IommuError::InvalidRange);
+                }
+                for sub in 1..block_pages {
+                    if memory.translate(base + sub * IOMMU_PAGE_SIZE)
+                        != Some(hpa + sub * IOMMU_PAGE_SIZE)
+                    {
+                        return Err(IommuError::NotMapped);
+                    }
+                }
+                segments.push(HostIommuSegment {
+                    iova: base,
+                    phys: hpa,
+                    len: IOMMU_LARGE_PAGE_SIZE,
+                    kind: MappingKind::Page2M,
+                    perms,
+                });
+            }
+        } else {
+            for page in 0..pages {
+                let gpa = iova + page * IOMMU_PAGE_SIZE;
+                let Some(hpa) = memory.translate(gpa) else {
+                    return Err(IommuError::NotMapped);
+                };
+                segments.push(HostIommuSegment {
+                    iova: gpa,
+                    phys: hpa,
+                    len: IOMMU_PAGE_SIZE,
+                    kind: MappingKind::Page4K,
+                    perms,
+                });
+            }
+        }
+
+        let generation = world.iommu_generation;
+        let next_generation = generation.saturating_add(1);
+        let domain = match world.iommu_devices.get(&device) {
+            Some(state) => state.domain,
+            None => {
+                let domain = world.iommu.create_domain()?;
+                busy.logical_domain = Some(domain);
+                world.iommu.bind_device(domain, DeviceId(device))?;
+                domain
+            }
+        };
+        (segments, domain, generation, next_generation)
+    };
+
+    let (host_domain, host_created) =
+        host_iommu_domain(world_id, Sbdf::from_u32(device), next_generation)
+            .map_err(map_host_iommu_error)?;
+    if host_created {
+        busy.host_domains.push((device, Arc::clone(&host_domain)));
+    }
+    if let Err(error) = mirror_host_map(&host_domain, &segments) {
+        return Err(map_host_iommu_error(error));
+    }
+
+    let commit_result: Result<(), IommuError> = (|| {
+        let mut worlds = WORLDS.lock();
+        let world = worlds.get_mut(&world_id).ok_or(IommuError::UnknownDomain)?;
+        if world.closing
+            || !world.memory_busy
+            || !world.iommu_busy
+            || world.active_runs != 0
+            || world.iommu_generation != generation
+            || world.memory.is_none()
+        {
+            return Err(IommuError::NotMapped);
+        }
+
+        let mut installed = 0usize;
+        for segment in &segments {
+            if let Err(error) = model_map_segment(&mut world.iommu, domain, segment) {
+                rollback_model_map(&mut world.iommu, domain, &segments[..installed]);
+                return Err(error);
+            }
+            installed += 1;
+        }
+
+        let state = world
+            .iommu_devices
+            .entry(device)
+            .or_insert_with(|| DeviceIommuState {
+                domain,
+                segments: BTreeMap::new(),
+                generation: next_generation,
+            });
+        for segment in &segments {
+            state.segments.insert(segment.iova, *segment);
+        }
+        state.generation = next_generation;
+        world.iommu_generation = next_generation;
+        Ok(())
+    })();
+    if let Err(error) = commit_result {
+        rollback_host_map(&host_domain, &segments);
+        return Err(error);
+    }
+
+    busy.commit();
+    Ok(pages)
+}
+
+/// Removes an IOVA range and revokes every overlapping leaf in every device
+/// domain of the world. Host mappings are removed first; any failure restores
+/// the already-removed host leaves and keeps the software model unchanged.
+pub fn iommu_unmap(
+    world_id: u64,
+    iova: u64,
+    len: u64,
+    require_2m: bool,
+    device: u32,
+) -> Result<u64, IommuError> {
+    validate_iommu_range(iova, len, require_2m)?;
+    if !iommu_host_ready() {
+        return Err(IommuError::UnknownDomain);
+    }
+    let _ops = crate::sync::lock_mutex(&IOMMU_OP_LOCK);
+    let mut busy = IommuBusyGuard::new(world_id, device);
+    let (affected, generation) = {
+        let mut worlds = WORLDS.lock();
+        let world = worlds.get_mut(&world_id).ok_or(IommuError::UnknownDomain)?;
+        if world.closing || world.memory_busy || world.iommu_busy || world.active_runs != 0 {
+            return Err(IommuError::NotMapped);
+        }
+        if IOMMU_DEVICE_WORLDS.lock().get(&device) != Some(&world_id) {
+            return Err(IommuError::UnknownDomain);
+        }
+
+        world.iommu_busy = true;
+        world.memory_busy = true;
+        busy.arm();
+        let end = iova.checked_add(len).ok_or(IommuError::InvalidRange)?;
+        let mut affected: Vec<(u32, DomainId, Vec<HostIommuSegment>)> = Vec::new();
+        for (&raw_device, state) in &world.iommu_devices {
+            let segments: Vec<HostIommuSegment> = state
+                .segments
+                .values()
+                .copied()
+                .filter(|segment| segment.iova < end && iova < segment.end())
+                .collect();
+            if !segments.is_empty() {
+                affected.push((raw_device, state.domain, segments));
+            }
+        }
+        if affected.is_empty() {
+            return Err(IommuError::NotMapped);
+        }
+        (affected, world.iommu_generation)
+    };
+
+    let mut host_domains = Vec::with_capacity(affected.len());
+    for &(raw_device, _, _) in &affected {
+        let (domain, created) = host_iommu_domain(world_id, Sbdf::from_u32(raw_device), generation)
+            .map_err(map_host_iommu_error)?;
+        if created {
+            busy.host_domains.push((raw_device, Arc::clone(&domain)));
+        }
+        host_domains.push(domain);
+    }
+
+    let mut undone: Vec<(usize, HostIommuSegment)> = Vec::new();
+    for (index, (_, _, segments)) in affected.iter().enumerate() {
+        for segment in segments {
+            if let Err(error) = mirror_host_unmap(&host_domains[index], segment) {
+                rollback_host_unmap(&host_domains, &undone);
+                return Err(map_host_iommu_error(error));
+            }
+            undone.push((index, *segment));
+        }
+    }
+
+    let commit_result: Result<u64, IommuError> = (|| {
+        let mut worlds = WORLDS.lock();
+        let world = worlds.get_mut(&world_id).ok_or(IommuError::UnknownDomain)?;
+        if world.closing
+            || !world.memory_busy
+            || !world.iommu_busy
+            || world.active_runs != 0
+            || world.iommu_generation != generation
+        {
+            return Err(IommuError::NotMapped);
+        }
+
+        for (raw_device, domain, segments) in &affected {
+            let state = world
+                .iommu_devices
+                .get(raw_device)
+                .ok_or(IommuError::UnknownDomain)?;
+            if state.domain != *domain {
+                return Err(IommuError::UnknownDomain);
+            }
+            for segment in segments {
+                if state.segments.get(&segment.iova) != Some(segment) {
+                    return Err(IommuError::NotMapped);
+                }
+            }
+        }
+
+        let restore_states = |world: &mut World, removed: &[(u32, Vec<HostIommuSegment>)]| {
+            for (raw_device, segments) in removed {
+                if let Some(state) = world.iommu_devices.get_mut(raw_device) {
+                    for segment in segments {
+                        state.segments.insert(segment.iova, *segment);
+                    }
+                }
+            }
+        };
+
+        let mut removed_states: Vec<(u32, Vec<HostIommuSegment>)> =
+            Vec::with_capacity(affected.len());
+        for (raw_device, _, segments) in &affected {
+            let removed: Result<Vec<HostIommuSegment>, IommuError> = (|| {
+                let state = world
+                    .iommu_devices
+                    .get_mut(raw_device)
+                    .ok_or(IommuError::UnknownDomain)?;
+                let mut removed: Vec<HostIommuSegment> = Vec::with_capacity(segments.len());
+                for segment in segments {
+                    let Some(existing) = state.segments.remove(&segment.iova) else {
+                        for previous in removed.iter().rev() {
+                            state.segments.insert(previous.iova, *previous);
+                        }
+                        return Err(IommuError::NotMapped);
+                    };
+                    if existing != *segment {
+                        state.segments.insert(segment.iova, existing);
+                        for previous in removed.iter().rev() {
+                            state.segments.insert(previous.iova, *previous);
+                        }
+                        return Err(IommuError::NotMapped);
+                    }
+                    removed.push(existing);
+                }
+                Ok(removed)
+            })();
+            match removed {
+                Ok(removed) => removed_states.push((*raw_device, removed)),
+                Err(error) => {
+                    restore_states(world, &removed_states);
+                    return Err(error);
+                }
+            }
+        }
+
+        let mut model_removed: Vec<(DomainId, HostIommuSegment)> = Vec::new();
+        for (_, domain, segments) in &affected {
+            for segment in segments {
+                if let Err(error) = model_unmap_segment(&mut world.iommu, *domain, segment) {
+                    for (previous_domain, previous) in model_removed.iter().rev() {
+                        let _ = model_map_segment(&mut world.iommu, *previous_domain, previous);
+                    }
+                    restore_states(world, &removed_states);
+                    return Err(error);
+                }
+                model_removed.push((*domain, *segment));
+            }
+        }
+
+        let mut removed_pages = 0u64;
+        for (raw_device, removed) in &removed_states {
+            removed_pages = removed_pages.saturating_add(
+                removed
+                    .iter()
+                    .map(|segment| segment.len / IOMMU_PAGE_SIZE)
+                    .sum(),
+            );
+            if let Some(state) = world.iommu_devices.get_mut(raw_device) {
+                if state.segments.is_empty() {
+                    let _ = world.iommu.unbind_device(DeviceId(*raw_device));
+                }
+            }
+        }
+        world.iommu_generation = world.iommu_generation.saturating_add(1);
+        Ok(removed_pages)
+    })();
+    let removed_pages = match commit_result {
+        Ok(removed_pages) => removed_pages,
+        Err(error) => {
+            rollback_host_unmap(&host_domains, &undone);
+            return Err(error);
+        }
+    };
+
+    busy.commit();
+    Ok(removed_pages)
+}
+
+/// Translates one device-visible address of a world (diagnostic only).
+pub fn iommu_translate(world_id: u64, iova: u64) -> Option<u64> {
+    let mut worlds = WORLDS.lock();
+    let world = worlds.get_mut(&world_id)?;
+    if world.closing {
+        return None;
+    }
+    for &device in world.iommu_devices.keys() {
+        if let Some(translation) = world.iommu.translate_device_entry(DeviceId(device), iova) {
+            return Some(translation.hpa);
+        }
+    }
+    None
+}
+
+/// Number of leaves installed across every device domain of a world.
+pub fn iommu_mapped_entries(world_id: u64) -> Option<usize> {
+    let worlds = WORLDS.lock();
+    let world = worlds.get(&world_id)?;
+    Some(
+        world
+            .iommu_devices
+            .values()
+            .filter_map(|state| world.iommu.mapped_entries(state.domain))
+            .sum(),
+    )
+}
+
+/// Releases every host VT-d domain owned by a world.
+fn release_host_iommu_domains(world_id: u64) {
+    let domains: Vec<Arc<HardwareIommuDomain>> = {
+        let mut map = IOMMU_HOST_DOMAINS.lock();
+        let keys: Vec<(u64, u32)> = map
+            .keys()
+            .filter(|(world, _)| *world == world_id)
+            .copied()
+            .collect();
+        keys.into_iter()
+            .filter_map(|key| map.remove(&key))
+            .map(|state| state.domain)
+            .collect()
+    };
+    for domain in domains {
+        if !crate::hardware::iommu::release_domain(&domain) {
+            log::warn!(
+                "[s9vm] iommu: world {} host domain {} still referenced; forcing teardown",
+                world_id,
+                domain.id().raw()
+            );
+            let _ = crate::hardware::iommu::teardown(domain.id());
+        }
+    }
+}
+
+/// Next vCPU identifier (global, never 0).
+static NEXT_VCPU: AtomicU64 = AtomicU64::new(1);
+
+/// Creates a logical vCPU in a world and the kernel task that drives it.
+pub fn create_vcpu(world_id: u64, apic_id: u32) -> Result<u64, VcpuRegistryError> {
+    // 1. Registers the vCPU without holding the lock during task creation.
+    let id = {
+        let mut worlds = WORLDS.lock();
+        let world = worlds
+            .get_mut(&world_id)
+            .ok_or(VcpuRegistryError::WorldUnknown)?;
+        if world.closing {
+            return Err(VcpuRegistryError::WorldUnknown);
+        }
+        if !crate::s9vm::smp::valid_apic_id(apic_id) {
+            return Err(VcpuRegistryError::InvalidApicId);
+        }
+        if world.vcpus.len() >= MAX_VCPUS_PER_WORLD {
+            return Err(VcpuRegistryError::Limit);
+        }
+        if world.vcpus.iter().any(|slot| slot.apic_id == apic_id) {
+            return Err(VcpuRegistryError::DuplicateApicId);
+        }
+        let mut id = NEXT_VCPU.fetch_add(1, Ordering::AcqRel);
+        while id == 0 {
+            id = NEXT_VCPU.fetch_add(1, Ordering::AcqRel);
+        }
+        let mut slot = new_vcpu_slot(id, apic_id);
+        slot.creating = true;
+        world.insert_vcpu(slot);
+        id
+    };
+    // 2. Creates the vCPU's kernel task (ADR-4 model).
+    log::info!("[s9vm] create_vcpu {}: spawning the vCPU kernel task", id);
+    let task = match kthread::spawn("s9vm-vcpu", move || vcpu_task_main(world_id, id)) {
+        Ok(task) => task,
+        Err(_) => {
+            log::warn!("[s9vm] create_vcpu {}: kernel task spawn failed", id);
+            let _ = remove_vcpu(id);
+            return Err(VcpuRegistryError::Thread);
+        }
+    };
+    log::info!(
+        "[s9vm] create_vcpu {}: kernel task {} spawned",
+        id,
+        task.as_u64()
+    );
+    // 3. Publish the task even when teardown won the race: destroy waits for
+    //    `creating`, then joins this task instead of leaking a live kernel task.
+    let registered = {
+        let mut worlds = WORLDS.lock();
+        match locate_slot(&mut worlds, id) {
+            Some((world, index)) => {
+                let slot = &mut world.vcpus[index];
+                slot.task = Some(task);
+                slot.creating = false;
+                !world.closing
+            }
+            None => false,
+        }
+    };
+    if !registered {
+        return Err(VcpuRegistryError::WorldUnknown);
+    }
+    log::info!("[s9vm] create_vcpu {}: registered", id);
+    Ok(id)
+}
+
+/// Registers a logical vCPU **without** spawning a kernel task.
+///
+/// The slot exists in the registry (so `write_acpi` can describe it, its
+/// register block can be read and `destroy` has nothing to join), but
+/// `request_run` is refused: there is no task to wake. Callers that use it
+/// drive the vCPU with a direct `Vcpu` loop, which keeps the in-kernel
+/// selftests independent from the scheduler.
+pub fn create_vcpu_detached(world_id: u64, apic_id: u32) -> Result<u64, VcpuRegistryError> {
+    let mut worlds = WORLDS.lock();
+    let world = worlds
+        .get_mut(&world_id)
+        .ok_or(VcpuRegistryError::WorldUnknown)?;
+    if world.closing {
+        return Err(VcpuRegistryError::WorldUnknown);
+    }
+    if !crate::s9vm::smp::valid_apic_id(apic_id) {
+        return Err(VcpuRegistryError::InvalidApicId);
+    }
+    if world.vcpus.len() >= MAX_VCPUS_PER_WORLD {
+        return Err(VcpuRegistryError::Limit);
+    }
+    if world.vcpus.iter().any(|slot| slot.apic_id == apic_id) {
+        return Err(VcpuRegistryError::DuplicateApicId);
+    }
+    let mut id = NEXT_VCPU.fetch_add(1, Ordering::AcqRel);
+    while id == 0 {
+        id = NEXT_VCPU.fetch_add(1, Ordering::AcqRel);
+    }
+    world.insert_vcpu(new_vcpu_slot(id, apic_id));
+    Ok(id)
+}
+
+/// Destroys a logical vCPU. Returns `false` if it is unknown.
+///
+/// The kernel task is stopped and joined before the entry is removed: the
+/// hardware context (control block, host stack, EPT) is never freed during a
+/// guest entry.
+pub fn destroy_vcpu(vcpu_id: u64) -> bool {
+    destroy_vcpu_inner(vcpu_id, None).is_ok()
+}
+
+/// Destroys a vCPU within one overall timeout budget.
+///
+/// `Ok(())` means the slot was removed. `Thread` means creation or task exit is
+/// still in progress; the caller may retry without forfeiting cleanup.
+pub fn destroy_vcpu_timeout(vcpu_id: u64, timeout_ns: u64) -> Result<(), VcpuRegistryError> {
+    let budget_ticks = (timeout_ns / crate::arch::timer::NS_PER_TICK).max(1);
+    destroy_vcpu_inner(vcpu_id, Some(ticks().saturating_add(budget_ticks)))
+}
+
+fn destroy_vcpu_inner(vcpu_id: u64, deadline: Option<u64>) -> Result<(), VcpuRegistryError> {
+    let (run_wait, done_wait, has_task) = {
+        let mut worlds = WORLDS.lock();
+        let Some((world, index)) = locate_slot(&mut worlds, vcpu_id) else {
+            return Err(VcpuRegistryError::Unknown);
+        };
+        let slot = &mut world.vcpus[index];
+        if slot.creating {
+            return Err(VcpuRegistryError::Thread);
+        }
+        slot.shutdown = true;
+        slot.stop.store(true, Ordering::Release);
+        (
+            Arc::clone(&slot.run_wait),
+            Arc::clone(&slot.done_wait),
+            slot.task.is_some(),
+        )
+    };
+    run_wait.wake_all();
+    done_wait.wake_all();
+    if has_task {
+        let exited = match deadline {
+            Some(deadline) => wait_vcpu_exited_until(vcpu_id, deadline),
+            None => {
+                wait_vcpu_exited(vcpu_id);
+                true
+            }
+        };
+        if !exited {
+            return Err(VcpuRegistryError::Thread);
+        }
+    }
+    if remove_vcpu(vcpu_id) {
+        Ok(())
+    } else {
+        Err(VcpuRegistryError::Unknown)
+    }
+}
+
+/// Body of a vCPU's kernel task: waits for `RUN` requests, runs the guest
+/// until the next policy exit, publishes the event then waits again.
+fn vcpu_task_main(world_id: u64, vcpu_id: u64) {
+    let _ = world_id;
+    'run: loop {
+        // Sleeps until a RUN request (or a shutdown) is posted. The wake-up is
+        // sent by `request_run*`/`destroy*` through `run_wait`, so an idle
+        // vCPU does not burn a core. The condition is re-evaluated under the
+        // registry lock, which closes the wake-up/check race.
+        let shutdown = {
+            let run_wait = {
+                let mut worlds = WORLDS.lock();
+                let Some((world, index)) = locate_slot(&mut worlds, vcpu_id) else {
+                    return;
+                };
+                Arc::clone(&world.vcpus[index].run_wait)
+            };
+            run_wait.wait_until(|| {
+                let mut worlds = WORLDS.lock();
+                let Some((world, index)) = locate_slot(&mut worlds, vcpu_id) else {
+                    return Some(true);
+                };
+                let slot = &mut world.vcpus[index];
+                if slot.shutdown {
+                    Some(true)
+                } else if slot.run_requested {
+                    slot.run_requested = false;
+                    Some(false)
+                } else {
+                    None
+                }
+            })
+        };
+        if shutdown {
+            break 'run;
+        }
+
+        {
+            let mut worlds = WORLDS.lock();
+            if let Some((world, index)) = locate_slot(&mut worlds, vcpu_id) {
+                world.vcpus[index].in_guest = true;
+            }
+        }
+        let result = execute_one_run(vcpu_id);
+
+        let done_wait = {
+            let mut worlds = WORLDS.lock();
+            let Some((world, index)) = locate_slot(&mut worlds, vcpu_id) else {
+                return;
+            };
+            let slot = &mut world.vcpus[index];
+            slot.in_guest = false;
+            slot.runs = slot.runs.saturating_add(1);
+            slot.run_done = true;
+            slot.run_in_flight = false;
+            slot.run_result = Some(result);
+            Arc::clone(&slot.done_wait)
+        };
+        done_wait.wake_all();
+    }
+    cleanup_vcpu(vcpu_id);
+}
+
+/// Executes a `RUN` until one policy exit or a bounded internal-exit budget.
+fn execute_one_run(vcpu_id: u64) -> Result<(), RunError> {
+    if crate::s9vm::active_cpu_count() == 0 {
+        return Err(RunError::HardwareNotReady);
+    }
+    let caps = crate::s9vm::detect().ok_or(RunError::HardwareNotReady)?;
+    // Pin the task to this CPU for the whole RUN. The VMCS is loaded (VMPTRLD)
+    // on one CPU and cleared (VMCLEAR) at the end of the RUN on that same CPU.
+    // The STI window opened by `service_pending_host_interrupts` lets the
+    // timer interrupt run; without this guard it could preempt and migrate the
+    // task, leaving the VMCS active on the old CPU and skipping the final
+    // VMCLEAR there. The guard also makes the per-CPU activation check below
+    // race-free. Interrupts stay masked outside the STI window, so this does
+    // not lengthen the time other tasks wait on this CPU.
+    let _pin = crate::sync::preempt::PreemptGuard::new();
+    // VT-x activation is **per CPU**: the vCPU kernel task can be scheduled on
+    // a CPU that has never executed `VMXON` (activation at boot only enables
+    // the boot CPU). Running a guest there would execute VMX instructions
+    // without a VMXON root and fault the kernel, so the task activates the
+    // current CPU first (the activation is idempotent and cheap once done).
+    // `VMXON` expects interrupts disabled.
+    let activated =
+        crate::s9vm::activation_region(crate::arch::x86_64::percpu::current_cpu_index()).is_some();
+    if !activated {
+        let result = crate::sync::with_irqs_disabled(|_| crate::s9vm::activate_current_cpu());
+        if result.is_err() {
+            log::warn!(
+                "[s9vm] vcpu task: cannot activate VT-x on cpu {}",
+                crate::arch::x86_64::percpu::current_cpu_index()
+            );
+            return Err(RunError::HardwareNotReady);
+        }
+    }
+    // Host interrupts stay disabled during the guest entry: guest time is
+    // bounded by the next exit (P0). VMX preemption (timer) will come with the
+    // full preemption model.
+    crate::sync::with_irqs_disabled(|_| run_vcpu(vcpu_id, &caps))
+}
+
+/// Unloads the hardware context and signals the vCPU task's exit.
+fn cleanup_vcpu(vcpu_id: u64) {
+    let hardware = {
+        let mut worlds = WORLDS.lock();
+        match locate_slot(&mut worlds, vcpu_id) {
+            Some((world, index)) => world.vcpus[index].hardware.take(),
+            None => None,
+        }
+    };
+    if let Some(mut hardware) = hardware {
+        if crate::s9vm::active_cpu_count() > 0 {
+            // SAFETY: no guest is running on this vCPU anymore.
+            unsafe {
+                let _ = hardware.clear();
+            }
+        }
+    }
+    let done_wait = {
+        let mut worlds = WORLDS.lock();
+        match locate_slot(&mut worlds, vcpu_id) {
+            Some((world, index)) => {
+                let slot = &mut world.vcpus[index];
+                if !slot.run_done && (slot.run_requested || slot.run_in_flight) {
+                    slot.run_done = true;
+                    slot.run_in_flight = false;
+                    slot.run_requested = false;
+                    slot.run_result = Some(Err(RunError::UnknownVcpu));
+                }
+                slot.exited = true;
+                Arc::clone(&slot.done_wait)
+            }
+            None => return,
+        }
+    };
+    done_wait.wake_all();
+}
+
+/// Posts a `RUN` request without waiting for the vCPU task.
+///
+/// The request is marked in the slot, the vCPU kernel task is woken, and the
+/// call returns immediately. The caller must collect completion with
+/// [`wait_run_complete`] (or observe the exit queue). Only one `RUN` may be in
+/// flight per vCPU; a second request before completion, or before an already
+/// published result is consumed, returns [`RunError::Busy`].
+///
+/// This is the kernel-internal primitive used by the SMP selftest to queue two
+/// vCPUs back-to-back and measure real overlap; it has no ABI/syscall surface.
+pub fn request_run_async(vcpu_id: u64) -> Result<(), RunError> {
+    let run_wait = {
+        let mut worlds = WORLDS.lock();
+        let Some((world, index)) = locate_slot(&mut worlds, vcpu_id) else {
+            return Err(RunError::UnknownVcpu);
+        };
+        if world.closing {
+            return Err(RunError::UnknownVcpu);
+        }
+        if world.paused {
+            return Err(RunError::Paused);
+        }
+        let slot = &mut world.vcpus[index];
+        if slot.shutdown || slot.task.is_none() {
+            return Err(RunError::UnknownVcpu);
+        }
+        if !run_request_available(slot.run_in_flight, slot.run_requested, slot.run_done) {
+            return Err(RunError::Busy);
+        }
+        slot.run_in_flight = true;
+        slot.run_requested = true;
+        Arc::clone(&slot.run_wait)
+    };
+    run_wait.wake_all();
+    Ok(())
+}
+
+/// Waits, at most `timeout_ns`, for a previously posted `RUN` to complete.
+///
+/// Returns the result published by the vCPU task (`Ok` or a `RunError`), or
+/// [`RunError::Timeout`] when the task did not finish within the budget. The
+/// timed-out request stays in flight; the caller must not post another `RUN`
+/// until it completes. Completion is single-consumer: after one waiter takes
+/// the result, a second wait with no request in flight returns `UnknownVcpu`.
+pub fn wait_run_complete(vcpu_id: u64, timeout_ns: u64) -> Result<(), RunError> {
+    let budget_ticks = (timeout_ns / crate::arch::timer::NS_PER_TICK).max(1);
+    let deadline = ticks().saturating_add(budget_ticks);
+    loop {
+        {
+            let mut worlds = WORLDS.lock();
+            match locate_slot(&mut worlds, vcpu_id) {
+                Some((world, index)) => {
+                    let slot = &mut world.vcpus[index];
+                    if let Some(result) = take_run_result(&mut slot.run_done, &mut slot.run_result)
+                    {
+                        return result;
+                    }
+                    if !slot.run_in_flight && !slot.run_requested {
+                        return Err(RunError::UnknownVcpu);
+                    }
+                }
+                None => return Err(RunError::UnknownVcpu),
+            }
+        }
+        if ticks() >= deadline {
+            return Err(RunError::Timeout);
+        }
+        sleep_current_task_ticks(1);
+    }
+}
+
+/// Diagnostic state of the last `RUN` of a vCPU.
+///
+/// Returns `(done, in_flight, result)`. The result is `Some` as soon as the
+/// vCPU task published the outcome of the run, so a caller that observes a
+/// missing exit can distinguish "the run failed" from "the task never ran":
+/// without it the only visible symptom is a timeout.
+pub fn run_completion(vcpu_id: u64) -> Option<(bool, bool, Option<Result<(), RunError>>)> {
+    let mut worlds = WORLDS.lock();
+    let (world, index) = locate_slot(&mut worlds, vcpu_id)?;
+    let slot = &world.vcpus[index];
+    Some((slot.run_done, slot.run_in_flight, slot.run_result))
+}
+
+/// Requests execution of a vCPU and **blocks** the caller until the end of
+/// that `RUN` (at most one policy exit).
+///
+/// Only one `RUN` can be in flight per vCPU; a second concurrent call receives
+/// [`RunError::Busy`].
+pub fn request_run(vcpu_id: u64) -> Result<(), RunError> {
+    request_run_inner(vcpu_id, None)
+}
+
+/// Requests execution of a vCPU and waits at most `timeout_ns` for the end of
+/// that `RUN`.
+///
+/// Returns [`RunError::Timeout`] if the vCPU task did not complete the request
+/// within the budget. The request stays queued (`run_in_flight`), so a late
+/// completion still clears the slot; the caller must treat the timeout as a
+/// defect and must not issue another `RUN` before it completes.
+pub fn request_run_timeout(vcpu_id: u64, timeout_ns: u64) -> Result<(), RunError> {
+    request_run_async(vcpu_id)?;
+    wait_run_complete(vcpu_id, timeout_ns)
+}
+
+fn request_run_inner(vcpu_id: u64, timeout_ns: Option<u64>) -> Result<(), RunError> {
+    let (run_wait, done_wait) = {
+        let mut worlds = WORLDS.lock();
+        let Some((world, index)) = locate_slot(&mut worlds, vcpu_id) else {
+            return Err(RunError::UnknownVcpu);
+        };
+        if world.closing {
+            return Err(RunError::UnknownVcpu);
+        }
+        if world.paused {
+            return Err(RunError::Paused);
+        }
+        let slot = &mut world.vcpus[index];
+        if slot.shutdown || slot.task.is_none() {
+            return Err(RunError::UnknownVcpu);
+        }
+        if !run_request_available(slot.run_in_flight, slot.run_requested, slot.run_done) {
+            return Err(RunError::Busy);
+        }
+        slot.run_in_flight = true;
+        slot.run_requested = true;
+        (Arc::clone(&slot.run_wait), Arc::clone(&slot.done_wait))
+    };
+    run_wait.wake_one();
+
+    if let Some(timeout_ns) = timeout_ns {
+        let budget_ticks = (timeout_ns / crate::arch::timer::NS_PER_TICK).max(1);
+        let deadline = ticks().saturating_add(budget_ticks);
+        loop {
+            {
+                let mut worlds = WORLDS.lock();
+                match locate_slot(&mut worlds, vcpu_id) {
+                    Some((world, index)) => {
+                        let slot = &mut world.vcpus[index];
+                        if let Some(result) =
+                            take_run_result(&mut slot.run_done, &mut slot.run_result)
+                        {
+                            return result;
+                        }
+                        if !slot.run_in_flight && !slot.run_requested {
+                            return Err(RunError::UnknownVcpu);
+                        }
+                    }
+                    None => return Err(RunError::UnknownVcpu),
+                }
+            }
+            if ticks() >= deadline {
+                return Err(RunError::Timeout);
+            }
+            sleep_current_task_ticks(1);
+        }
+    }
+
+    done_wait.wait_until(|| {
+        let mut worlds = WORLDS.lock();
+        match locate_slot(&mut worlds, vcpu_id) {
+            Some((world, index)) => {
+                let slot = &mut world.vcpus[index];
+                if slot.run_done {
+                    Some(
+                        take_run_result(&mut slot.run_done, &mut slot.run_result)
+                            .unwrap_or(Err(RunError::UnknownVcpu)),
+                    )
+                } else if !slot.run_in_flight && !slot.run_requested {
+                    Some(Err(RunError::UnknownVcpu))
+                } else {
+                    None
+                }
+            }
+            None => Some(Err(RunError::UnknownVcpu)),
+        }
+    })
+}
+
+/// Waits until at least one exit event is available in the vCPU's world, or
+/// until the timeout expires.
+///
+/// `timeout_ns = 0` tests immediately (no wait). Returns `true` if an event is
+/// pending, `false` on timeout.
+pub fn wait_exit(vcpu_id: u64, timeout_ns: u64) -> Result<bool, VcpuRegistryError> {
+    let world_id = {
+        let mut worlds = WORLDS.lock();
+        let Some((world, index)) = locate_slot(&mut worlds, vcpu_id) else {
+            return Err(VcpuRegistryError::Unknown);
+        };
+        if world.closing || world.vcpus[index].shutdown {
+            return Err(VcpuRegistryError::Unknown);
+        }
+        world.record.id
+    };
+    if exit_count(world_id).unwrap_or(0) > 0 {
+        return Ok(true);
+    }
+    if timeout_ns == 0 {
+        return Ok(false);
+    }
+    let budget_ticks = (timeout_ns / crate::arch::timer::NS_PER_TICK).max(1);
+    let deadline = ticks().saturating_add(budget_ticks);
+    loop {
+        if exit_count(world_id).unwrap_or(0) > 0 {
+            return Ok(true);
+        }
+        if ticks() >= deadline {
+            return Ok(false);
+        }
+        sleep_current_task_ticks(1);
+    }
+}
+
+/// Completes an exit that the policy emulated: writes the result value to
+/// the guest `RAX` and adds `advance` bytes to the guest `RIP`.
+///
+/// `advance` is 0 for exits that already advanced `RIP` (I/O instructions);
+/// it is the instruction length for exits that must be retried or skipped
+/// after emulation (EPT violations, MMIO). Only the software register block is
+/// updated: the next `RUN` rebuilds the guest state from it.
+pub fn complete_exit(vcpu_id: u64, value: u64, advance: u64) -> Result<(), VcpuRegistryError> {
+    let mut worlds = WORLDS.lock();
+    let world = vcpu_world_mut(&mut worlds, vcpu_id).ok_or(VcpuRegistryError::Unknown)?;
+    let slot = world
+        .vcpus
+        .iter_mut()
+        .find(|slot| slot.id == vcpu_id)
+        .ok_or(VcpuRegistryError::Unknown)?;
+    slot.regs.rax = value;
+    slot.regs.rip = slot.regs.rip.wrapping_add(advance);
+    Ok(())
+}
+
+/// Schedules the injection of an external interrupt into a vCPU.
+///
+/// The injection is deferred: the vector is remembered and written into the
+/// "VM-entry interruption information" field at the next `run_vcpu`. Returns
+/// `Unknown` if the vCPU does not exist.
+pub fn inject_irq(vcpu_id: u64, vector: u8) -> Result<(), VcpuRegistryError> {
+    let mut worlds = WORLDS.lock();
+    let world = vcpu_world_mut(&mut worlds, vcpu_id).ok_or(VcpuRegistryError::Unknown)?;
+    let slot = world
+        .vcpus
+        .iter_mut()
+        .find(|slot| slot.id == vcpu_id)
+        .ok_or(VcpuRegistryError::Unknown)?;
+    // The local APIC is the single delivery path: the vector waits in the IRR
+    // until the guest is interruptible (the execution loop injects it and
+    // arms the interrupt window when needed).
+    slot.apic.lock().inject(vector);
+    Ok(())
+}
+
+/// Schedules the injection of an NMI into a vCPU (delivered at the next
+/// `RUN`).
+pub fn inject_nmi(vcpu_id: u64) -> Result<(), VcpuRegistryError> {
+    let mut worlds = WORLDS.lock();
+    let world = vcpu_world_mut(&mut worlds, vcpu_id).ok_or(VcpuRegistryError::Unknown)?;
+    let slot = world
+        .vcpus
+        .iter_mut()
+        .find(|slot| slot.id == vcpu_id)
+        .ok_or(VcpuRegistryError::Unknown)?;
+    slot.pending_nmi = true;
+    Ok(())
+}
+
+/// Pauses a world (`RUN` refused until resumed).
+pub fn pause(world_id: u64) -> Result<(), VmError> {
+    let mut worlds = WORLDS.lock();
+    let world = worlds.get_mut(&world_id).ok_or(VmError::Unknown)?;
+    if world.closing {
+        return Err(VmError::Unknown);
+    }
+    world.paused = true;
+    world.control.fetch_or(WORLD_PAUSED, Ordering::Release);
+    world.record.state = strat9_abi::vmm::state::PAUSED;
+    Ok(())
+}
+
+/// Resumes a paused world.
+pub fn resume(world_id: u64) -> Result<(), VmError> {
+    let mut worlds = WORLDS.lock();
+    let world = worlds.get_mut(&world_id).ok_or(VmError::Unknown)?;
+    if world.closing {
+        return Err(VmError::Unknown);
+    }
+    world.paused = false;
+    world.control.fetch_and(!WORLD_PAUSED, Ordering::Release);
+    world.record.state = strat9_abi::vmm::state::RUNNING;
+    Ok(())
+}
+
+/// True if the world is paused.
+pub fn is_paused(world_id: u64) -> bool {
+    WORLDS
+        .lock()
+        .get(&world_id)
+        .map(|world| world.paused)
+        .unwrap_or(false)
+}
+
+/// Pending deliverable interrupt vector for a vCPU, if any.
+pub fn pending_irq(vcpu_id: u64) -> Option<u8> {
+    let mut worlds = WORLDS.lock();
+    let world = vcpu_world_mut(&mut worlds, vcpu_id)?;
+    let slot = world.vcpus.iter().find(|slot| slot.id == vcpu_id)?;
+    let pending = slot.apic.lock().pending_vector();
+    pending
+}
+
+/// Finds the world owning a vCPU (excluding closing worlds).
+fn vcpu_world_mut(worlds: &mut WorldMap, vcpu_id: u64) -> Option<&mut World> {
+    worlds
+        .values_mut()
+        .find(|world| !world.closing && world.vcpus.iter().any(|slot| slot.id == vcpu_id))
+        .map(Box::as_mut)
+}
+
+/// Writes a vCPU's register block.
+///
+/// Refused while a `RUN` is queued or in flight: the vCPU task would overwrite
+/// the block with the hardware state when it finishes.
+pub fn set_vcpu_regs(
+    vcpu_id: u64,
+    regs: &strat9_abi::vmm::VmmRegs,
+) -> Result<(), VcpuRegistryError> {
+    if regs.abi_version != strat9_abi::vmm::VMM_ABI_VERSION {
+        return Err(VcpuRegistryError::BadAbiVersion);
+    }
+    let mut worlds = WORLDS.lock();
+    let world = vcpu_world_mut(&mut worlds, vcpu_id).ok_or(VcpuRegistryError::Unknown)?;
+    let slot = world
+        .vcpus
+        .iter_mut()
+        .find(|slot| slot.id == vcpu_id)
+        .ok_or(VcpuRegistryError::Unknown)?;
+    if slot.run_in_flight || slot.run_requested {
+        return Err(VcpuRegistryError::Thread);
+    }
+    slot.regs = *regs;
+    Ok(())
+}
+
+/// Reads a vCPU's register block.
+pub fn get_vcpu_regs(vcpu_id: u64) -> Option<strat9_abi::vmm::VmmRegs> {
+    let worlds = WORLDS.lock();
+    for world in worlds.values() {
+        if let Some(slot) = world.vcpus.iter().find(|slot| slot.id == vcpu_id) {
+            return Some(slot.regs);
+        }
+    }
+    None
+}
+
+/// Number of logical vCPUs of a world.
+pub fn vcpu_count(world_id: u64) -> Option<u32> {
+    WORLDS
+        .lock()
+        .get(&world_id)
+        .map(|world| world.vcpus.len() as u32)
+}
+
+/// Sets the guest CPU description (CPUID policy) of a world.
+///
+/// The policy belongs to the world, not to a vCPU: the device model and the
+/// CPUID replay live in the world's `Machine`, so every vCPU of the world
+/// observes the same CPU. Returns `false` when the world does not exist.
+pub fn set_cpuid_policy(world_id: u64, policy: crate::s9vm::cpuid::CpuidPolicy) -> bool {
+    let runtime = {
+        let worlds = WORLDS.lock();
+        match worlds.get(&world_id) {
+            Some(world) => Arc::clone(&world.runtime),
+            None => return false,
+        }
+    };
+    runtime.lock().machine.set_cpuid_policy(policy);
+    true
+}
+
+/// Current guest CPU description (CPUID policy) of a world.
+pub fn cpuid_policy(world_id: u64) -> Option<crate::s9vm::cpuid::CpuidPolicy> {
+    let runtime = {
+        let worlds = WORLDS.lock();
+        Arc::clone(&worlds.get(&world_id)?.runtime)
+    };
+    let policy = runtime.lock().machine.cpuid_policy();
+    Some(policy)
+}
+
+/// Diagnostic detail for a world: mapped pages and translation of a GPA.
+pub fn debug_translate(id: u64, gpa: u64) -> Option<u64> {
+    let memory_ref = {
+        let worlds = WORLDS.lock();
+        let world = worlds.get(&id)?;
+        // A reference cannot be handed out beyond the lock: the translation is
+        // copied before it is released.
+        world
+            .memory
+            .as_ref()
+            .and_then(|memory| memory.translate(gpa))
+    };
+    memory_ref
+}
+
+/// Frees all entries (tests and kernel shutdown).
+pub fn clear() {
+    let worlds: WorldMap = {
+        let mut guard = WORLDS.lock();
+        core::mem::take(&mut *guard)
+    };
+    for (id, mut world) in worlds {
+        release_host_iommu_domains(id);
+        release_iommu_reservations(id);
+        world.iommu.destroy();
+        if let Some(memory) = world.memory {
+            memory.destroy();
+        }
+    }
+}

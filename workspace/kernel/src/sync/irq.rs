@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 use crate::arch;
 
 /// Typed proof that IRQs are masked on the current CPU.
@@ -58,6 +80,7 @@ impl IrqDisabledToken {
     /// This is a `pub(crate)` escape hatch : prefer `verify()` or
     /// `with_irqs_disabled()` for all other use cases.
     #[inline]
+    #[allow(dead_code)] // Retained trusted-context token escape hatch.
     pub(crate) unsafe fn token_from_trusted_context() -> Self {
         Self::new_unchecked()
     }

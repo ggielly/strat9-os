@@ -1,12 +1,14 @@
 # Summary
 
 - [Home](index.md)
+- [Live demo](demo.md)
 - [Architecture Overview](architecture.md)
 - [Silo System](silo.md)
 - [Memory Management](memory-model.md)
 - [Boot Sequence](boot-sequence.md)
 - [IPC Mechanisms](ipc-mechanisms.md)
 - [IPC Transport Architecture](architecture-ipc-access-levels.md)
+- [IPC ABI v2 Specification (draft)](ipc-abi-v2.md)
 - [Driver Model](driver-model.md)
 - [ABI Overview](abi.md)
 - [ABI Changelog](abi-changelog.md)

@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Virtual File System (VFS) traits.
 //!
 //! This module defines the core traits that all filesystem implementations
@@ -331,6 +353,17 @@ pub trait VfsFileSystem: Send + Sync {
         Err(FsError::ReadOnly)
     }
 
+    /// Sets the permission bits of an inode (`mode & 0o7777`; the file-type
+    /// bits are preserved by the implementation).
+    ///
+    /// # Arguments
+    /// * `ino` - Inode to modify
+    /// * `mode` - New permission bits
+    fn set_mode(&self, ino: u64, mode: u32) -> FsResult<()> {
+        let _ = (ino, mode);
+        Err(FsError::ReadOnly)
+    }
+
     // =========================================================================
     // Cache Management
     // =========================================================================
@@ -409,7 +442,9 @@ pub trait BlockDevice: Send + Sync {
     }
 
     /// Flushes any cached writes to the device.
-    fn flush(&self) -> FsResult<()> {
-        Ok(())
-    }
+    ///
+    /// Must not return `Ok(())` unless the device acknowledged the flush (or
+    /// genuinely has no volatile cache). A default no-op here would make
+    /// `fsync` silently lie, so every implementation states its policy.
+    fn flush(&self) -> FsResult<()>;
 }

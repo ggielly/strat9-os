@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 use super::scheme::{
     finalize_pseudo_stat, DirEntry, FileFlags, FileStat, OpenFlags, OpenResult, Scheme, DEV_IPCFS,
     DT_DIR, DT_REG,
@@ -113,6 +135,7 @@ impl Scheme for IpcControlScheme {
             let id = semaphore::create_semaphore(initial).map_err(|e| match e {
                 semaphore::SemaphoreError::InvalidValue => SyscallError::InvalidArgument,
                 semaphore::SemaphoreError::WouldBlock => SyscallError::Again,
+                semaphore::SemaphoreError::TimedOut => SyscallError::TimedOut,
                 semaphore::SemaphoreError::Destroyed => SyscallError::Pipe,
                 semaphore::SemaphoreError::NotFound => SyscallError::NotFound,
                 semaphore::SemaphoreError::Interrupted => SyscallError::Interrupted,
@@ -189,6 +212,7 @@ impl Scheme for IpcControlScheme {
                     "post" => sem.post().map_err(|_| SyscallError::Pipe)?,
                     "wait" => sem.wait().map_err(|e| match e {
                         semaphore::SemaphoreError::WouldBlock => SyscallError::Again,
+                        semaphore::SemaphoreError::TimedOut => SyscallError::TimedOut,
                         semaphore::SemaphoreError::Destroyed => SyscallError::Pipe,
                         semaphore::SemaphoreError::InvalidValue => SyscallError::InvalidArgument,
                         semaphore::SemaphoreError::NotFound => SyscallError::NotFound,
@@ -196,6 +220,7 @@ impl Scheme for IpcControlScheme {
                     })?,
                     "trywait" => sem.try_wait().map_err(|e| match e {
                         semaphore::SemaphoreError::WouldBlock => SyscallError::Again,
+                        semaphore::SemaphoreError::TimedOut => SyscallError::TimedOut,
                         semaphore::SemaphoreError::Destroyed => SyscallError::Pipe,
                         semaphore::SemaphoreError::InvalidValue => SyscallError::InvalidArgument,
                         semaphore::SemaphoreError::NotFound => SyscallError::NotFound,

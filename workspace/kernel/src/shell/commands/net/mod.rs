@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Network commands (ping, ifconfig)
 mod ifconfig;
 mod netcmd;
@@ -20,22 +42,44 @@ pub use telnet::cmd_telnet;
 
 /// Read an ELF binary from a VFS path into a Vec<u8>.
 /// Shared helper used by ping and other commands that spawn userspace binaries.
+///
+/// The image installs modules at `/initfs/<name>` (see
+/// `tools/uefi-modules.manifest`), while some shell paths historically used
+/// `/initfs/bin/<name>`. Both layouts are accepted so a path change cannot
+/// make a userspace tool silently unlaunchable.
 pub(super) fn read_elf(path: &str) -> Result<alloc::vec::Vec<u8>, ShellError> {
-    let fd = vfs::open(path, OpenFlags::READ).map_err(|_| {
-        shell_println!("{}: not found", path);
-        ShellError::ExecutionFailed
-    })?;
-    let data = vfs::read_all(fd).map_err(|_| {
+    let alternate = if let Some(name) = path.strip_prefix("/initfs/bin/") {
+        Some(alloc::format!("/initfs/{}", name))
+    } else if let Some(name) = path.strip_prefix("/initfs/") {
+        Some(alloc::format!("/initfs/bin/{}", name))
+    } else {
+        None
+    };
+    let candidates = [Some(alloc::string::String::from(path)), alternate];
+
+    for candidate in candidates.iter().flatten() {
+        let Ok(fd) = vfs::open(candidate, OpenFlags::READ) else {
+            continue;
+        };
+        let data = match vfs::read_all(fd) {
+            Ok(data) => data,
+            Err(_) => {
+                let _ = vfs::close(fd);
+                shell_println!("{}: read error", candidate);
+                return Err(ShellError::ExecutionFailed);
+            }
+        };
         let _ = vfs::close(fd);
-        shell_println!("{}: read error", path);
-        ShellError::ExecutionFailed
-    })?;
-    let _ = vfs::close(fd);
-    Ok(data)
+        return Ok(data);
+    }
+
+    shell_println!("{}: not found", path);
+    Err(ShellError::ExecutionFailed)
 }
 
-/// Spawn a userspace ELF binary from `/initfs/bin/<name>` with the given
-/// shell arguments as `argv[1..]`.  Returns immediately after scheduling.
+/// Spawn a userspace ELF binary from `/initfs/<name>` (or the legacy
+/// `/initfs/bin/<name>`) with the given shell arguments as `argv[1..]`.
+/// Returns immediately after scheduling.
 pub(super) fn spawn_elf_with_args(
     bin_path: &str,
     task_name: &'static str,
@@ -55,7 +99,7 @@ pub(super) fn spawn_elf_with_args(
     }
 }
 
-/// Performs the cmd ping spawn operation (launches /initfs/bin/ping with args).
+/// Performs the cmd ping spawn operation (launches /initfs/ping with args).
 pub(super) fn cmd_ping_spawn_impl(args: &[String]) -> Result<(), ShellError> {
     // Early IPv4 validation : same behaviour as kping
     if let Some(target) = args.first() {
@@ -64,7 +108,7 @@ pub(super) fn cmd_ping_spawn_impl(args: &[String]) -> Result<(), ShellError> {
             return Ok(());
         }
     }
-    spawn_elf_with_args("/initfs/bin/ping", "ping", args)
+    spawn_elf_with_args("/initfs/ping", "ping", args)
 }
 
 /// Busy-wait for approximately `ms` milliseconds, yielding to other tasks.
@@ -223,15 +267,54 @@ pub(super) fn cmd_ifconfig_impl(args: &[String]) -> Result<(), ShellError> {
     let dns = read_file("/net/dns");
     let dhcp = read_file("/net/dhcp");
 
-    shell_println!("em0:");
-    shell_println!("  inet     {}", ip);
-    shell_println!("  inet6    {}", ip6);
-    shell_println!("  dhcp     {}", dhcp);
-    shell_println!("  gateway  {}", gw);
-    shell_println!("  gateway6 {}", gw6);
-    shell_println!("  route    {}", route);
-    shell_println!("  routes   {}", routes);
-    shell_println!("  dns      {}", dns);
+    // Link state and media come from the kernel NIC registry, not /net: the
+    // scheme is served by the strate-net silo and is absent until it binds.
+    let ifaces = crate::hardware::nic::list_interfaces();
+    if ifaces.is_empty() {
+        shell_println!("(no network interface registered)");
+    }
+
+    for name in &ifaces {
+        let (link, media, mac, driver) = match crate::hardware::nic::get_device(name) {
+            Some(dev) => {
+                let m = dev.mac_address();
+                (
+                    if dev.link_up() { "up" } else { "down" },
+                    dev.media().as_str(),
+                    alloc::format!(
+                        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                        m[0],
+                        m[1],
+                        m[2],
+                        m[3],
+                        m[4],
+                        m[5]
+                    ),
+                    String::from(dev.name()),
+                )
+            }
+            None => (
+                "unknown",
+                "other",
+                String::from("(unavailable)"),
+                String::from("unknown"),
+            ),
+        };
+
+        shell_println!("{}:", name);
+        shell_println!("  driver   {}", driver);
+        shell_println!("  media    {}", media);
+        shell_println!("  link     {}", link);
+        shell_println!("  hwaddr   {}", mac);
+        shell_println!("  inet     {}", ip);
+        shell_println!("  inet6    {}", ip6);
+        shell_println!("  dhcp     {}", dhcp);
+        shell_println!("  gateway  {}", gw);
+        shell_println!("  gateway6 {}", gw6);
+        shell_println!("  route    {}", route);
+        shell_println!("  routes   {}", routes);
+        shell_println!("  dns      {}", dns);
+    }
 
     Ok(())
 }

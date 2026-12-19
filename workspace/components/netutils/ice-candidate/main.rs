@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 #![no_std]
 #![no_main]
 #![feature(alloc_error_handler)]
@@ -6,8 +28,8 @@ extern crate alloc;
 
 use alloc::format;
 use core::{alloc::Layout, panic::PanicInfo};
-use strat9_abi::ip::{parse_ipv4_literal, parse_ipv6_literal};
-use strat9_syscall::{call, data::TimeSpec, number, CLOCK_MONOTONIC};
+use strat9_abi::ip::parse_ipv4_literal;
+use strat9_syscall::{call, data::TimeSpec, number};
 
 /// Default STUN host used when /net/stun-config is absent or unreadable.
 const DEFAULT_STUN_HOST: &str = "stun.l.google.com";
@@ -66,46 +88,6 @@ fn scheme_open(path: &str, flags: usize) -> Result<usize, ()> {
     call::openat(0, path, flags, 0).map_err(|_| ())
 }
 
-fn clock_ns() -> u64 {
-    let mut ts = TimeSpec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    if call::clock_gettime(CLOCK_MONOTONIC, &mut ts).is_ok() {
-        ts.to_nanos()
-    } else {
-        0
-    }
-}
-
-/// Returns a 64-bit value from the kernel CSPRNG, with a clock/stack-address
-/// fallback if `getrandom` is unavailable.
-fn random_u64() -> u64 {
-    let mut buf = [0u8; 8];
-    if let Ok(8) = call::getrandom(&mut buf, 0) {
-        return u64::from_le_bytes(buf);
-    }
-    let mut x = clock_ns() ^ (&buf as *const _ as u64).rotate_left(17);
-    x ^= x >> 33;
-    x = x.wrapping_mul(0xff51afd7ed558ccd);
-    x ^= x >> 33;
-    x.wrapping_mul(0xc4ceb9fe1a85ec53) ^ (x >> 29)
-}
-
-/// Fills a STUN transaction id from the kernel CSPRNG.
-fn random_txid(txid: &mut [u8; 12]) {
-    if let Ok(12) = call::getrandom(txid, 0) {
-        return;
-    }
-    let mut off = 0usize;
-    while off < txid.len() {
-        let v = random_u64().to_le_bytes();
-        let n = core::cmp::min(8, txid.len() - off);
-        txid[off..off + n].copy_from_slice(&v[..n]);
-        off += n;
-    }
-}
-
 fn resolve_target<'a>(target: &'a str, resolved_buf: &'a mut [u8; 64]) -> Option<&'a str> {
     if parse_ipv4_literal(target).is_some() {
         return Some(target);
@@ -134,14 +116,17 @@ fn parse_u16_decimal(s: &[u8]) -> Option<u16> {
     if s.is_empty() {
         return None;
     }
-    let mut v: u16 = 0;
+    let mut v: u32 = 0;
     for &b in s {
         if !b.is_ascii_digit() {
             return None;
         }
-        v = v.checked_mul(10)?.checked_add((b - b'0') as u16)?;
+        v = v * 10 + (b - b'0') as u32;
+        if v > 65535 {
+            return None;
+        }
     }
-    Some(v)
+    Some(v as u16)
 }
 
 /// Read STUN configuration from /net/stun-config.
@@ -268,45 +253,6 @@ fn parse_stun_binding(resp: &[u8], txid: &[u8; 12]) -> Option<([u8; 4], u16)> {
     None
 }
 
-/// Reads the first IPv6 address from `/net/ip6/address`.
-fn read_local_ip6<'a>(out: &'a mut [u8; 64]) -> Option<&'a str> {
-    let n = scheme_read("/net/ip6/address", out).ok()?;
-    if n == 0 {
-        return None;
-    }
-    let mut end = out[..n].iter().position(|&b| b == b'\n').unwrap_or(n);
-    if let Some(slash) = out[..end].iter().position(|&b| b == b'/') {
-        end = slash;
-    }
-    if end == 0 {
-        return None;
-    }
-    let ip = core::str::from_utf8(&out[..end]).ok()?;
-    if parse_ipv6_literal(ip).is_none() {
-        return None;
-    }
-    // A link-local address without a scope id is not a usable candidate.
-    let lower = ip.to_ascii_lowercase();
-    if lower.starts_with("fe80") || lower == "::" {
-        return None;
-    }
-    Some(ip)
-}
-
-/// Binds a UDP port used for the host candidates and holds it for the process
-/// lifetime.  The scheme API does not expose the local port of a connected UDP
-/// socket, so this real bound port is used instead of an invalid port 0.
-fn bind_host_candidate() -> Option<(usize, u16)> {
-    for _ in 0..32 {
-        let port = 49_152u16 + (random_u64() % 16_384) as u16;
-        let path = format!("/net/udp/bind/{}", port);
-        if let Ok(fd) = scheme_open(&path, O_RDWR) {
-            return Some((fd, port));
-        }
-    }
-    None
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
     let mut stun_port: u16 = DEFAULT_STUN_PORT;
@@ -323,9 +269,12 @@ pub extern "C" fn _start() -> ! {
     req[0..2].copy_from_slice(&0x0001u16.to_be_bytes());
     req[2..4].copy_from_slice(&0u16.to_be_bytes());
     req[4..8].copy_from_slice(&0x2112A442u32.to_be_bytes());
+    let now = unsafe { strat9_syscall::syscall0(number::SYS_CLOCK_GETTIME) }.unwrap_or(0) as u64;
+    let tid = now.to_be_bytes();
+    req[8..16].copy_from_slice(&tid);
+    req[16..20].copy_from_slice(&[0x53, 0x49, 0x4C, 0x4F]);
     let mut txid = [0u8; 12];
-    random_txid(&mut txid);
-    req[8..20].copy_from_slice(&txid);
+    txid.copy_from_slice(&req[8..20]);
 
     let fd = match scheme_open(&path, O_RDWR) {
         Ok(fd) => fd,
@@ -335,74 +284,50 @@ pub extern "C" fn _start() -> ! {
         }
     };
 
-    // RFC 5389 retransmission: 500 ms, then doubling, same transaction id.
-    // 548 bytes covers a full STUN response with common attributes.
-    let mut resp = [0u8; 548];
-    let mut mapped: Option<([u8; 4], u16)> = None;
-    for attempt in 0..4u32 {
-        if call::write(fd as usize, &req).is_err() {
-            log("[ice-candidate] stun send failed\n");
-            break;
-        }
-        let wait_ms = 500u64 << attempt;
-        let deadline = clock_ns().saturating_add(wait_ms * 1_000_000);
-        while clock_ns() < deadline {
-            if let Ok(n) = call::read(fd as usize, &mut resp) {
-                if n > 0 {
-                    if let Some(m) = parse_stun_binding(&resp[..n], &txid) {
-                        mapped = Some(m);
-                        break;
-                    }
-                }
-            }
-            sleep_ms(20);
-        }
-        if mapped.is_some() {
-            break;
-        }
+    if call::write(fd as usize, &req).is_err() {
+        log("[ice-candidate] stun send failed\n");
+        let _ = call::close(fd as usize);
+        call::exit(2);
     }
 
-    // Host candidates: the bound probe socket provides a real port.
-    let host_bind = bind_host_candidate();
-    if let Some((_host_fd, host_port)) = host_bind {
-        let mut local_ip_buf = [0u8; 64];
-        if let Some(local_ip) = read_local_ip(&mut local_ip_buf) {
-            let host = format!(
-                "candidate:1 1 UDP {} {} {} typ host\r\n",
-                ICE_HOST_PRIORITY, local_ip, host_port
-            );
-            log(&host);
+    let mut resp = [0u8; 128];
+    let mut mapped: Option<([u8; 4], u16)> = None;
+    let mut tries = 0usize;
+    while tries < 50 {
+        tries += 1;
+        if let Ok(n) = call::read(fd as usize, &mut resp) {
+            if n > 0 {
+                mapped = parse_stun_binding(&resp[..n], &txid);
+                if mapped.is_some() {
+                    break;
+                }
+            }
         }
-        let mut local_ip6_buf = [0u8; 64];
-        if let Some(local_ip6) = read_local_ip6(&mut local_ip6_buf) {
-            let host6 = format!(
-                "candidate:1 1 UDP {} {} {} typ host\r\n",
-                ICE_HOST_PRIORITY, local_ip6, host_port
-            );
-            log(&host6);
-        }
-    } else {
-        log("[ice-candidate] host candidate skipped: no UDP port available\n");
+        sleep_ms(20);
+    }
+
+    let mut local_ip_buf = [0u8; 64];
+    if let Some(local_ip) = read_local_ip(&mut local_ip_buf) {
+        // RFC 8445 §5.1.1: use port 0 when the actual bound port is not known.
+        let host = format!(
+            "candidate:1 1 UDP {} {} 0 typ host\r\n",
+            ICE_HOST_PRIORITY, local_ip
+        );
+        log(&host);
     }
 
     if let Some((ip, port)) = mapped {
         let srflx = format!(
-            // rport 0: the reflexive base port is not tracked.
+            // RFC 8445 §5.1.1: rport 0 when the reflexive base port is not tracked.
             "candidate:2 1 UDP {} {}.{}.{}.{} {} typ srflx raddr 0.0.0.0 rport 0\r\n",
             ICE_SRFLX_PRIORITY, ip[0], ip[1], ip[2], ip[3], port
         );
         log(&srflx);
         let _ = call::close(fd as usize);
-        if let Some((host_fd, _)) = host_bind {
-            let _ = call::close(host_fd);
-        }
         call::exit(0);
     }
 
     log("[ice-candidate] no srflx candidate\n");
     let _ = call::close(fd as usize);
-    if let Some((host_fd, _)) = host_bind {
-        let _ = call::close(host_fd);
-    }
     call::exit(3)
 }

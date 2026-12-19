@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 use alloc::{collections::BTreeMap, string::String};
 
 use smoltcp::{
@@ -6,66 +28,81 @@ use smoltcp::{
     time::Instant,
     wire::{EthernetAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv6Address},
 };
-use strate_net::{
-    dns_cache::DnsCache,
-    ports::{alloc_ephemeral_port, EPHEMERAL_COUNT},
-    syscalls::{clock_gettime_ns, getrandom},
+use strate_net::IpcMessage;
+
+use crate::{
+    device::NetDevice,
+    ip::{link_local_from_mac, IpConfig, Ipv6Config},
+    ipc::reply_read,
 };
 
-use crate::{device::Strat9NetDevice, ip::{link_local_from_mac, IpConfig, Ipv6Config}, resolve::DnsQueryState};
-
 pub(crate) const PING_TIMEOUT_NS: u64 = 5_000_000_000;
-/// Bound on queued ping replies; oldest are dropped first.
-pub(crate) const MAX_PING_REPLIES: usize = 128;
-/// Bound on in-flight pings: a client may write pings faster than the
-/// peer answers, so the queue must not grow without limit.
-pub(crate) const MAX_PENDING_PINGS: usize = 64;
-/// How long a closed TCP socket may linger before being aborted.
-pub(crate) const LINGER_TIMEOUT_NS: u64 = 60_000_000_000;
-
-/// Idle TCP timeout: aborts half-open handshakes and dead connections.
-pub(crate) const TCP_TIMEOUT: smoltcp::time::Duration = smoltcp::time::Duration::from_secs(60);
-/// Keep-alive interval: probes idle connections so `TCP_TIMEOUT` can fire.
-pub(crate) const TCP_KEEP_ALIVE: smoltcp::time::Duration =
-    smoltcp::time::Duration::from_secs(30);
-/// Hard cap on user-visible TCP connections (each one costs ~32 KiB).
-pub(crate) const MAX_TCP_CONNECTIONS: usize = 32;
-/// Listening sockets behind one `/net/tcp/accept/<port>` handle.
-pub(crate) const TCP_ACCEPT_BACKLOG: usize = 2;
-/// Bound on accept handles (backlog sockets are the expensive part).
-pub(crate) const MAX_TCP_ACCEPTORS: usize = 4;
-/// Buffer sizes for TCP sockets.
-pub(crate) const TCP_BUFFER_SIZE: usize = 16 * 1024;
-
-#[derive(Default)]
-pub(crate) struct NetCounters {
-    pub(crate) ipc_requests: u64,
-    pub(crate) dns_queries: u64,
-    pub(crate) dns_timeouts: u64,
-    pub(crate) dns_failures: u64,
-    pub(crate) pings_sent: u64,
-    pub(crate) ping_timeouts: u64,
-    pub(crate) tcp_accepted: u64,
-    pub(crate) tcp_rejected: u64,
-    pub(crate) accept_recycled: u64,
-}
 
 pub(crate) struct PendingPing {
     pub(crate) seq: u16,
     pub(crate) token: u64,
     pub(crate) send_ts_ns: u64,
     pub(crate) is_v6: bool,
-    /// Handle that requested the ping: replies are delivered only to it.
-    pub(crate) file_id: u64,
-    /// Address that was pinged: replies from any other source are ignored.
-    pub(crate) target: IpAddress,
 }
+
+/// Maximum number of accepted-but-not-yet-served connections kept per
+/// listener.  smoltcp has no accept queue, so strate-net emulates one: the
+/// listening socket is replaced as soon as the handshake starts, and the
+/// accepted socket waits here until the previous session ends.
+pub(crate) const LISTEN_BACKLOG: usize = 4;
 
 #[derive(Clone, Copy)]
 pub(crate) struct TcpListenerState {
+    /// Socket that is always kept in `LISTEN` on `port` (except for the
+    /// instant between handshake detection and replacement).
     pub(crate) socket: SocketHandle,
     pub(crate) port: u16,
     pub(crate) auto_relisten: bool,
+    /// Accepted connection currently served by this fid, if any.
+    pub(crate) session: Option<SocketHandle>,
+    /// Accepted connections waiting for `session` to finish.
+    pub(crate) backlog: [Option<SocketHandle>; LISTEN_BACKLOG],
+    /// Set when a session ended and the next read should report EOF (0 bytes).
+    pub(crate) eof: bool,
+}
+
+impl TcpListenerState {
+    pub(crate) fn new(socket: SocketHandle, port: u16, auto_relisten: bool) -> Self {
+        Self {
+            socket,
+            port,
+            auto_relisten,
+            session: None,
+            backlog: [None; LISTEN_BACKLOG],
+            eof: false,
+        }
+    }
+
+    /// Number of queued connections (diagnostics only).
+    pub(crate) fn backlog_len(&self) -> usize {
+        self.backlog.iter().filter(|slot| slot.is_some()).count()
+    }
+
+    /// Queue an accepted connection.  Returns false when the backlog is full.
+    pub(crate) fn push_backlog(&mut self, handle: SocketHandle) -> bool {
+        for slot in self.backlog.iter_mut() {
+            if slot.is_none() {
+                *slot = Some(handle);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Take the oldest queued connection.
+    pub(crate) fn pop_backlog(&mut self) -> Option<SocketHandle> {
+        for slot in self.backlog.iter_mut() {
+            if let Some(handle) = slot.take() {
+                return Some(handle);
+            }
+        }
+        None
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -73,10 +110,6 @@ pub(crate) struct TcpConnState {
     pub(crate) socket: SocketHandle,
     pub(crate) local_port: u16,
     pub(crate) remote: IpEndpoint,
-    /// Set on connections handed out by an accept handle: the acceptor fid
-    /// that owns them until they are adopted. Closing the acceptor closes
-    /// connections that were never adopted.
-    pub(crate) origin: Option<u64>,
 }
 
 #[derive(Copy, Clone)]
@@ -93,30 +126,36 @@ pub(crate) struct UdpConnState {
     pub(crate) remote: IpEndpoint,
 }
 
-/// A `/net/tcp/accept/<port>` handle: a pool of listening sockets on the
-/// same port. smoltcp dispatches a new SYN to the first socket still in
-/// `Listen`, so a pool provides a real backlog (see `transport.rs`).
-pub(crate) struct TcpAcceptorState {
-    pub(crate) port: u16,
-    pub(crate) sockets: alloc::vec::Vec<SocketHandle>,
-}
-
 pub(crate) struct OpenedFile {
     pub(crate) path: String,
     pub(crate) cached_content: Option<alloc::vec::Vec<u8>>,
+    pub(crate) read_spill: Option<alloc::vec::Vec<u8>>,
+    /// Server-side base of the optional bulk ring (0 = none).
+    pub(crate) bulk_base: u64,
+    pub(crate) bulk_len: usize,
+    /// `(sec, nsec)` when the handle was opened (reported as ctime).
+    pub(crate) opened_at: (i64, u32),
+    /// `(sec, nsec)` of the last read / readdir (reported as atime).
+    pub(crate) accessed_at: (i64, u32),
 }
 
 impl OpenedFile {
     pub(crate) fn new(path: &str) -> Self {
+        let now = strate_net::syscalls::realtime();
         Self {
+            opened_at: now,
+            accessed_at: now,
             path: String::from(path),
             cached_content: None,
+            read_spill: None,
+            bulk_base: 0,
+            bulk_len: 0,
         }
     }
 }
 
 pub(crate) struct NetworkStrate {
-    pub(crate) device: Strat9NetDevice,
+    pub(crate) device: NetDevice,
     pub(crate) interface: Interface,
     pub(crate) sockets: SocketSet<'static>,
     pub(crate) dhcp_handle: SocketHandle,
@@ -133,40 +172,21 @@ pub(crate) struct NetworkStrate {
     /// against the opener's identity.
     pub(crate) handle_owners: BTreeMap<u64, u64>,
     pub(crate) tcp_listeners: BTreeMap<u64, TcpListenerState>,
-    pub(crate) tcp_acceptors: BTreeMap<u64, TcpAcceptorState>,
     pub(crate) tcp_connections: BTreeMap<u64, TcpConnState>,
     pub(crate) udp_bound: BTreeMap<u64, UdpBoundState>,
     pub(crate) udp_connections: BTreeMap<u64, UdpConnState>,
-    /// Bounded name -> address cache with a fixed TTL.
-    pub(crate) dns_cache: DnsCache<IpAddress>,
-    /// In-flight DNS queries, keyed by the fid that started them.
-    pub(crate) dns_pending: BTreeMap<u64, DnsQueryState>,
-    /// Closed TCP sockets still flushing their FIN, with the close timestamp.
-    pub(crate) lingering_sockets: alloc::vec::Vec<(SocketHandle, u64)>,
-    pub(crate) counters: NetCounters,
+    pub(crate) lingering_sockets: alloc::vec::Vec<SocketHandle>,
     pub(crate) next_fid: u64,
     pub(crate) ping_ident: u16,
     pub(crate) next_ping_token: u64,
     pub(crate) pending_pings: alloc::vec::Vec<PendingPing>,
-    /// (sequence, rtt in µs, owning file id)
-    pub(crate) ping_replies: alloc::vec::Vec<(u16, u64, u64)>,
+    pub(crate) ping_replies: alloc::vec::Vec<(u16, u64)>,
     pub(crate) dhcp_enabled: bool,
 }
 
 impl NetworkStrate {
-    pub(crate) fn new(mac: [u8; 6]) -> Self {
-        let mut device = Strat9NetDevice;
-        let mut config = Config::new(EthernetAddress(mac).into());
-        // smoltcp derives TCP ISNs, DNS transaction ids/source ports, DHCP
-        // xids and IPv4 ids from this seed. The default is 0: fully
-        // predictable, which makes off-path spoofing trivial.
-        config.random_seed = random_u64(
-            clock_gettime_ns().unwrap_or(0)
-                ^ u64::from_le_bytes([mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], 0x9e, 0x37]),
-        );
-        config.slaac = true;
-        let ping_ident = (config.random_seed >> 32) as u16;
-        let next_ping_token = config.random_seed | 1;
+    pub(crate) fn new(mac: [u8; 6], mut device: NetDevice) -> Self {
+        let config = Config::new(EthernetAddress(mac).into());
         let mut interface = Interface::new(config, &mut device, Instant::from_micros(0));
         let mut sockets = SocketSet::new(alloc::vec![]);
 
@@ -208,17 +228,13 @@ impl NetworkStrate {
             open_handles: BTreeMap::new(),
             handle_owners: BTreeMap::new(),
             tcp_listeners: BTreeMap::new(),
-            tcp_acceptors: BTreeMap::new(),
             tcp_connections: BTreeMap::new(),
             udp_bound: BTreeMap::new(),
             udp_connections: BTreeMap::new(),
-            dns_cache: DnsCache::new(crate::resolve::DNS_CACHE_CAPACITY),
-            dns_pending: BTreeMap::new(),
             lingering_sockets: alloc::vec::Vec::new(),
-            counters: NetCounters::default(),
             next_fid: 1,
-            ping_ident,
-            next_ping_token,
+            ping_ident: 0x9001,
+            next_ping_token: 1,
             pending_pings: alloc::vec::Vec::new(),
             ping_replies: alloc::vec::Vec::new(),
             dhcp_enabled: true,
@@ -245,21 +261,38 @@ impl NetworkStrate {
         self.refresh_dns_servers();
     }
 
-    /// True when a TCP socket already owns `port` locally.
-    pub(crate) fn tcp_local_port_in_use(&self, port: u16) -> bool {
-        self.tcp_listeners.values().any(|state| state.port == port)
-            || self.tcp_acceptors.values().any(|state| state.port == port)
-            || self
-                .tcp_connections
-                .values()
-                .any(|state| state.local_port == port)
+    pub(crate) fn drain_spilled_read(
+        &mut self,
+        sender: u64,
+        file_id: u64,
+        requested: usize,
+    ) -> Option<IpcMessage> {
+        let max_inline = requested.min(IpcMessage::READ_INLINE_CAPACITY);
+        let mut spill = self.open_handles.get_mut(&file_id)?.read_spill.take()?;
+        if spill.len() > max_inline {
+            let rest = spill.split_off(max_inline);
+            if let Some(handle) = self.open_handles.get_mut(&file_id) {
+                handle.read_spill = Some(rest);
+            }
+        }
+        Some(reply_read(sender, &spill))
     }
 
-    /// Allocate an ephemeral TCP local port that is not already in use.
-    pub(crate) fn alloc_tcp_ephemeral_port(&self) -> Option<u16> {
-        alloc_ephemeral_port((self.next_fid as usize) % EPHEMERAL_COUNT, |port| {
-            self.tcp_local_port_in_use(port)
-        })
+    pub(crate) fn reply_read_spilling(
+        &mut self,
+        sender: u64,
+        file_id: u64,
+        requested: usize,
+        mut data: alloc::vec::Vec<u8>,
+    ) -> IpcMessage {
+        let max_inline = requested.min(IpcMessage::READ_INLINE_CAPACITY);
+        if data.len() > max_inline {
+            let rest = data.split_off(max_inline);
+            if let Some(handle) = self.open_handles.get_mut(&file_id) {
+                handle.read_spill = Some(rest);
+            }
+        }
+        reply_read(sender, &data)
     }
 
     pub(crate) fn reset_dhcp_socket(&mut self) {
@@ -277,10 +310,9 @@ impl NetworkStrate {
     }
 
     pub(crate) fn alloc_ping_token(&mut self) -> u64 {
-        // Sequential tokens let an off-path attacker forge echo replies.
-        let fallback = self.next_ping_token;
+        let token = self.next_ping_token;
         self.next_ping_token = self.next_ping_token.wrapping_add(1);
-        random_u64(fallback)
+        token
     }
 
     pub(crate) fn udp_port_in_use(&self, port: u16) -> bool {
@@ -294,9 +326,16 @@ impl NetworkStrate {
     }
 
     pub(crate) fn alloc_udp_ephemeral_port(&self) -> Option<u16> {
-        alloc_ephemeral_port((self.next_fid as usize) % EPHEMERAL_COUNT, |port| {
-            self.udp_port_in_use(port)
-        })
+        const BASE: u16 = 49_152;
+        const COUNT: usize = 16_384;
+        let start = (self.next_fid as usize) % COUNT;
+        for step in 0..COUNT {
+            let port = BASE + ((start + step) % COUNT) as u16;
+            if !self.udp_port_in_use(port) {
+                return Some(port);
+            }
+        }
+        None
     }
 
     pub(crate) fn create_udp_socket(
@@ -362,14 +401,5 @@ impl NetworkStrate {
     /// Drop the ownership record of a closed fid.
     pub(crate) fn forget_handle(&mut self, fid: u64) {
         self.handle_owners.remove(&fid);
-    }
-}
-
-/// Kernel entropy as a `u64`, with an explicit deterministic fallback.
-fn random_u64(fallback: u64) -> u64 {
-    let mut bytes = [0u8; 8];
-    match getrandom(&mut bytes) {
-        Ok(8) => u64::from_le_bytes(bytes),
-        _ => fallback,
     }
 }

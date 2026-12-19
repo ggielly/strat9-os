@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! `fork()` syscall implementation with copy-on-write (COW).
 //!
 //! This module implements the `fork()` syscall, which creates a new child process by cloning the
@@ -100,15 +122,10 @@ const OFF_USER_SS: usize = offset_of!(ForkUserContext, user_ss);
 extern "C" fn fork_child_start(ctx_ptr: u64) -> ! {
     let boxed = unsafe { Box::from_raw(ctx_ptr as *mut ForkUserContext) };
     let ctx = *boxed;
-    // On RISC-V the trap vector must point at the U-mode entry before the
-    // first `sret` to userspace (stvec is otherwise still the S-mode entry).
-    #[cfg(target_arch = "riscv64")]
-    crate::arch::riscv64::trap::prepare_user_entry();
     unsafe { fork_iret_from_ctx(&ctx as *const ForkUserContext) }
 }
 
 /// Performs the fork iret from ctx operation.
-#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 unsafe extern "C" fn fork_iret_from_ctx(_ctx: *const ForkUserContext) -> ! {
     core::arch::naked_asm!(
@@ -169,41 +186,6 @@ unsafe extern "C" fn fork_iret_from_ctx(_ctx: *const ForkUserContext) -> ! {
     );
 }
 
-/// RISC-V variant: enter U-mode with `sret` at the forked user context.
-///
-/// The x86 segment selectors have no RISC-V equivalent and are ignored;
-/// RFLAGS.IF is mapped onto `sstatus.SPIE`. The child returns 0 in a0.
-#[cfg(target_arch = "riscv64")]
-#[unsafe(naked)]
-unsafe extern "C" fn fork_iret_from_ctx(_ctx: *const ForkUserContext) -> ! {
-    core::arch::naked_asm!(
-        // a0 = ctx. Map RFLAGS.IF (bit 9) onto sstatus.SPIE (bit 5).
-        "ld t0, {off_user_rflags}(a0)",
-        "srli t0, t0, 9",
-        "andi t0, t0, 1",
-        "slli t0, t0, 5",
-        // sstatus: SPP = 0 (return to U-mode), SPIE = previous IF.
-        "csrr t1, sstatus",
-        "li t2, -257", // ~(1 << 8)
-        "and t1, t1, t2",
-        "li t2, -33", // ~(1 << 5)
-        "and t1, t1, t2",
-        "or t1, t1, t0",
-        "csrw sstatus, t1",
-        // No interrupt window between here and sret: SIE is cleared and
-        // sret itself restores it from SPIE in U-mode.
-        "csrci sstatus, 0x2",
-        "ld t1, {off_user_rip}(a0)",
-        "csrw sepc, t1",
-        "ld sp, {off_user_rsp}(a0)",
-        "li a0, 0", // fork() returns 0 in the child
-        "sret",
-        off_user_rip = const OFF_USER_RIP,
-        off_user_rsp = const OFF_USER_RSP,
-        off_user_rflags = const OFF_USER_RFLAGS,
-    );
-}
-
 /// Performs the build child task operation.
 fn build_child_task(
     parent: &Arc<Task>,
@@ -214,8 +196,8 @@ fn build_child_task(
         KernelStack::allocate(Task::DEFAULT_STACK_SIZE).map_err(|_| SyscallError::OutOfMemory)?;
     let context = CpuContext::new(fork_child_start as *const () as u64, &kernel_stack);
 
-    let parent_caps = parent.process.capabilities.lock().clone();
-    let parent_fd = unsafe { (&*parent.process.fd_table.get()).clone_for_fork() };
+    let parent_caps = unsafe { (&*parent.process.capabilities.get()).clone() };
+    let parent_fd = parent.process.fd_table.lock().clone_for_fork();
     let parent_blocked = parent.blocked_signals.clone();
     let parent_actions: [SigActionData; 64] = unsafe { *parent.process.signal_actions.get() };
     let parent_sigstack: Option<SigStack> = unsafe { *parent.signal_stack.get() };
@@ -255,6 +237,7 @@ fn build_child_task(
         euid: AtomicU32::new(parent.euid.load(Ordering::Relaxed)),
         gid: AtomicU32::new(parent.gid.load(Ordering::Relaxed)),
         egid: AtomicU32::new(parent.egid.load(Ordering::Relaxed)),
+        silo_id: core::sync::atomic::AtomicU32::new(0),
         state: core::sync::atomic::AtomicU8::new(TaskState::Ready as u8),
         priority: parent.priority,
         context: SyncUnsafeCell::new(context),
@@ -271,8 +254,8 @@ fn build_child_task(
             pid,
             address_space: crate::process::task::SyncUnsafeCell::new(child_as),
             address_space_lock: crate::sync::SpinLock::new(()),
-            fd_table: crate::process::task::SyncUnsafeCell::new(parent_fd),
-            capabilities: crate::sync::SpinLock::new(parent_caps),
+            fd_table: crate::sync::SpinLock::new(parent_fd),
+            capabilities: crate::process::task::SyncUnsafeCell::new(parent_caps),
             signal_actions: crate::process::task::SyncUnsafeCell::new(parent_actions),
             brk: core::sync::atomic::AtomicU64::new(
                 parent
@@ -286,9 +269,7 @@ fn build_child_task(
                     .mmap_hint
                     .load(core::sync::atomic::Ordering::Relaxed),
             ),
-            cwd: crate::process::task::SyncUnsafeCell::new(
-                unsafe { &*parent.process.cwd.get() }.clone(),
-            ),
+            cwd: crate::sync::SpinLock::new(parent.process.cwd.lock().clone()),
             // POSIX: cwd_fd IS inherited (capability to the CWD directory).
             cwd_fd: core::sync::atomic::AtomicU64::new(
                 parent
@@ -303,6 +284,9 @@ fn build_child_task(
                     .load(core::sync::atomic::Ordering::Relaxed),
             ),
             ipc_quota: crate::ipc::quota::IpcQuota::new(),
+            // IPC v2 handles are per-process: copy objects/rights/generations
+            // and take an extra reference for every inherited EP_RECV entry.
+            ipc_v2: crate::sync::SpinLock::new(parent.process.ipc_v2.lock().fork_clone()),
         }),
         // POSIX: pending signals are NOT inherited by the child.
         pending_signals: SignalSet::new(),
@@ -313,15 +297,17 @@ fn build_child_task(
         itimers: crate::process::timer::ITimers::new(),
         wake_pending: AtomicBool::new(false),
         wake_deadline_ns: AtomicU64::new(0),
+        created_ns: crate::sync::scheduler_clock_ns(),
+        blocked_ns_total: AtomicU64::new(0),
+        block_started_ns: AtomicU64::new(0),
         trampoline_entry: AtomicU64::new(0),
         trampoline_stack_top: AtomicU64::new(0),
         trampoline_arg0: AtomicU64::new(0),
         ticks: AtomicU64::new(0),
-        sched_policy: SyncUnsafeCell::new(parent.sched_policy()),
+        sched_policy: AtomicU32::new(parent.sched_policy().to_raw()),
         home_cpu: AtomicUsize::new(usize::MAX),
         last_cpu: AtomicUsize::new(usize::MAX),
         affinity_mask: AtomicU64::new(parent.affinity_mask.load(Ordering::Relaxed)),
-        silo_id: AtomicU32::new(parent.silo_id.load(Ordering::Relaxed)),
         vruntime: AtomicU64::new(parent.vruntime()),
         fair_rq_generation: AtomicU64::new(0),
         fair_on_rq: AtomicBool::new(false),
@@ -356,6 +342,7 @@ fn build_child_task(
                 .rt_degraded
                 .load(core::sync::atomic::Ordering::Relaxed),
         ),
+        rt_overruns: AtomicU64::new(0),
         fair_wait_ticks: AtomicU64::new(0),
     });
 
@@ -439,6 +426,9 @@ pub fn handle_cow_fault(virt_addr: u64, address_space: &AddressSpace) -> Result<
         x86_crate_shim::structures::paging::{Mapper, Page, Translate},
     };
 
+    // Keep the complete COW resolution stable against user copies and PTE mutations.
+    let _user_copy_lock = crate::memory::userslice::user_copy_lock().lock();
+
     let mapping = address_space
         .effective_mapping_containing(virt_addr)
         .ok_or("Page not mapped")?;
@@ -497,7 +487,7 @@ pub fn handle_cow_fault(virt_addr: u64, address_space: &AddressSpace) -> Result<
             VmaPageSize::Small => new_flags,
             VmaPageSize::Huge => new_flags | PageTableFlags::HUGE_PAGE,
         };
-        let _ = address_space.update_effective_mapping_flags(page_start, tracked_flags);
+        let _ = address_space.update_effective_mapping_flags_unlocked(page_start, tracked_flags);
         // Only the current CPU can hold this CR3 in the current design.
         local_invlpg(virt_addr);
         return Ok(());
@@ -612,7 +602,7 @@ pub fn handle_cow_fault(virt_addr: u64, address_space: &AddressSpace) -> Result<
     crate::memory::cow::handle_init_ref(new_handle);
 
     if address_space
-        .register_effective_mapping(EffectiveMapping {
+        .register_effective_mapping_unlocked(EffectiveMapping {
             start: page_start,
             cap_id: mapping.cap_id,
             handle: new_handle,

@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::sbi;
@@ -62,9 +84,16 @@ pub fn ticks() -> u64 {
     TICKS.load(Ordering::Acquire)
 }
 
-/// Timebase frequency in Hz, or 0 before [`init`].
-pub fn frequency() -> u64 {
-    FREQUENCY.load(Ordering::Acquire)
+/// Monotonic nanosecond clock shared by all harts.
+///
+/// The RISC-V `time` CSR is a platform-wide counter, so unlike a per-hart tick
+/// counter it can be compared across CPUs.
+pub fn monotonic_ns() -> u64 {
+    let frequency = FREQUENCY.load(Ordering::Acquire);
+    if frequency == 0 {
+        return ticks().saturating_mul(NS_PER_TICK);
+    }
+    (super::rdtsc() as u128 * 1_000_000_000u128 / frequency as u128) as u64
 }
 
 pub fn is_apic_timer_active() -> bool {

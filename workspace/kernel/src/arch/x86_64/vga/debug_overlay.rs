@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 /// Live debug framebuffer overlay.
 ///
 /// Writes directly to the VGA framebuffer, bypassing VGA_WRITER and all
@@ -19,15 +41,21 @@ static VGA_DEBUG_MAX_COL: core::sync::atomic::AtomicUsize = core::sync::atomic::
 /// Maximum rows available on the current framebuffer (cached).
 static VGA_DEBUG_MAX_ROW: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
+/// Serializes COL/ROW mutation so concurrent writers cannot interleave cells.
+static VGA_DEBUG_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
 /// Initialise or re-initialise the live debug writer's geometry.
 /// Called automatically from `vga::init()`.
 pub fn vga_debug_init(fb_width: usize, fb_height: usize) {
     let cols = fb_width / 8; // panic_font_8x16 glyph width
     let rows = fb_height / 16; // panic_font_8x16 glyph height
     let status_rows = 1; // reserve 1 row for status bar
+                         // Exclude the boot HUD band too: the overlay must never paint the bar.
+    let hud_px = super::boot_progress::band_height(fb_height, 16);
+    let hud_rows = hud_px.div_ceil(16);
     VGA_DEBUG_MAX_COL.store(cols, core::sync::atomic::Ordering::Relaxed);
     VGA_DEBUG_MAX_ROW.store(
-        rows.saturating_sub(status_rows),
+        rows.saturating_sub(status_rows + hud_rows),
         core::sync::atomic::Ordering::Relaxed,
     );
     VGA_DEBUG_COL.store(0, core::sync::atomic::Ordering::Relaxed);
@@ -53,47 +81,34 @@ fn vga_debug_scroll() {
     }
 
     let fb = fb_addr as *mut u8;
-    let max_col = VGA_DEBUG_MAX_COL.load(core::sync::atomic::Ordering::Relaxed);
     let line_bytes = 16 * pitch; // one text row in bytes
     let total = (max_row - 1) * line_bytes; // all rows except the first
     let bg = panic_pack_rgb(fmt, 0x12, 0x16, 0x1E);
 
     unsafe {
-        // Shift content up by one text line.
-        core::ptr::copy(fb.add(line_bytes), fb, total);
+        // Shift content up by one text line. `copy_forward` uses 8-byte
+        // stores: `core::ptr::copy` lowers to `rep movsb`, which on uncached
+        // framebuffer memory runs at a few MB/s and makes the panel repaint
+        // visibly from top to bottom.
+        super::fastfb::copy_forward(fb, fb.add(line_bytes), total);
         // Fill the newly exposed last line.
         let clear = fb.add((max_row - 1) * line_bytes);
-        vga_debug_fill_line(clear, pitch, max_col, bpp_bytes, bg);
+        let line_pixels = if bpp_bytes > 0 { pitch / bpp_bytes } else { 0 };
+        vga_debug_fill_line(clear, pitch, line_pixels, bpp_bytes, bg);
+        super::fastfb::fence();
     }
 }
 
 /// Fill a single text line (16 pixel rows) with a solid colour.
-/// `max_col` is the number of character columns (each 8px wide).
 unsafe fn vga_debug_fill_line(
     base: *mut u8,
     pitch: usize,
-    max_col: usize,
+    fill_pixels: usize,
     bpp_bytes: usize,
     color: u32,
 ) {
-    let fill_pixels = max_col * 8; // visible pixel width only
-    if bpp_bytes == 4 {
-        for row in 0..16 {
-            let r = base.add(row * pitch) as *mut u32;
-            for p in 0..fill_pixels {
-                core::ptr::write_volatile(r.add(p), color);
-            }
-        }
-    } else {
-        let fill_bytes = fill_pixels * 3;
-        for row in 0..16 {
-            let r = base.add(row * pitch);
-            for x in (0..fill_bytes).step_by(3) {
-                core::ptr::write_volatile(r.add(x), color as u8);
-                core::ptr::write_volatile(r.add(x + 1), (color >> 8) as u8);
-                core::ptr::write_volatile(r.add(x + 2), (color >> 16) as u8);
-            }
-        }
+    for row in 0..16 {
+        super::fastfb::fill_pixels(base.add(row * pitch), bpp_bytes, color, fill_pixels);
     }
 }
 
@@ -106,24 +121,8 @@ unsafe fn vga_debug_clear_cell(
     bpp_bytes: usize,
     bg: u32,
 ) {
-    if bpp_bytes == 4 {
-        let x_off = x * 4;
-        for row in 0..16 {
-            let r = fb.add((y + row) * pitch + x_off) as *mut u32;
-            for c in 0..8 {
-                core::ptr::write_volatile(r.add(c), bg);
-            }
-        }
-    } else {
-        for row in 0..16 {
-            let r = fb.add((y + row) * pitch + x * 3);
-            for c in 0..8 {
-                let p = r.add(c * 3);
-                core::ptr::write_volatile(p, bg as u8);
-                core::ptr::write_volatile(p.add(1), (bg >> 8) as u8);
-                core::ptr::write_volatile(p.add(2), (bg >> 16) as u8);
-            }
-        }
+    for row in 0..16 {
+        super::fastfb::fill_pixels(fb.add((y + row) * pitch + x * bpp_bytes), bpp_bytes, bg, 8);
     }
 }
 
@@ -151,34 +150,24 @@ unsafe fn vga_debug_draw_glyph(
     };
     let gs = idx * 16;
 
-    if bpp_bytes == 4 {
-        for row in 0..16 {
-            let mask = PANIC_FONT_8X16[gs + row];
-            if mask == 0 {
-                continue;
-            }
-            let r = fb.add((y + row) * pitch + x * 4) as *mut u32;
-            for col in 0..8 {
-                if (mask >> (7 - col)) & 1 != 0 {
-                    core::ptr::write_volatile(r.add(col), fg);
-                }
+    // The cell is already background-filled: only the set pixels of each
+    // glyph row are written, as one contiguous 8-pixel store.
+    for row in 0..16 {
+        let mask = PANIC_FONT_8X16[gs + row];
+        if mask == 0 {
+            continue;
+        }
+        let mut colors = [bg; 8];
+        for col in 0..8 {
+            if (mask >> (7 - col)) & 1 != 0 {
+                colors[col] = fg;
             }
         }
-    } else {
-        for row in 0..16 {
-            let mask = PANIC_FONT_8X16[gs + row];
-            if mask == 0 {
-                continue;
-            }
-            for col in 0..8 {
-                if (mask >> (7 - col)) & 1 != 0 {
-                    let p = fb.add((y + row) * pitch + (x + col) * 3);
-                    core::ptr::write_volatile(p, fg as u8);
-                    core::ptr::write_volatile(p.add(1), (fg >> 8) as u8);
-                    core::ptr::write_volatile(p.add(2), (fg >> 16) as u8);
-                }
-            }
-        }
+        super::fastfb::store_row(
+            fb.add((y + row) * pitch + x * bpp_bytes),
+            bpp_bytes,
+            &colors,
+        );
     }
 }
 
@@ -195,6 +184,10 @@ pub fn vga_debug_write(s: &str) {
     if fb_addr == 0 {
         return;
     }
+    // Try-lock only: this path is an early/panic fallback and must never wedge.
+    let Some(_guard) = VGA_DEBUG_LOCK.try_lock() else {
+        return;
+    };
 
     let pitch = PANIC_FB_PITCH.load(core::sync::atomic::Ordering::Relaxed) as usize;
     let max_col = VGA_DEBUG_MAX_COL.load(core::sync::atomic::Ordering::Relaxed);

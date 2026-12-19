@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Procfs - process filesystem (similar to Linux & BSD /proc)
 //!
 //! Provides information about running processes and system state.
@@ -106,12 +128,13 @@ impl ProcScheme {
     #[cfg(target_arch = "x86_64")]
     fn get_cpuinfo(&self) -> String {
         let mut output = String::new();
-        let cpu_count = crate::arch::percpu::get_cpu_count();
+        let mut indices = [0usize; crate::arch::percpu::MAX_CPUS];
+        let n = crate::arch::percpu::online_cpu_indices(&mut indices);
         let host = crate::arch::cpuid::host();
         let flags = crate::arch::cpuid::features_to_flags_string(host.features);
         let has_fpu = host.features.contains(crate::arch::cpuid::CpuFeatures::FPU);
 
-        for i in 0..cpu_count {
+        for &i in &indices[..n] {
             let _ = writeln!(output, "processor\t: {}", i);
             let _ = writeln!(output, "vendor_id\t: {}", host.vendor_string());
             let _ = writeln!(output, "cpu family\t: {}", host.family);
@@ -160,17 +183,16 @@ impl ProcScheme {
     }
 
     /// Generate /proc/meminfo content
+    ///
+    /// Values come from the buddy frame allocator. A `(0, 0)` snapshot means
+    /// the allocator is not initialised yet (early boot): fall back to the
+    /// historical 256 MiB placeholder instead of reporting a bogus 0 total.
     fn get_meminfo(&self) -> String {
-        // Simplified meminfo for now
-        let mut output = String::new();
-        let _ = writeln!(output, "MemTotal:       {:>10} kB", 262144); // 256 MB default
-        let _ = writeln!(output, "MemFree:        {:>10} kB", 131072);
-        let _ = writeln!(output, "MemUsed:        {:>10} kB", 131072);
-        let _ = writeln!(output, "Buffers:               0 kB");
-        let _ = writeln!(output, "Cached:                0 kB");
-        let _ = writeln!(output, "SwapTotal:             0 kB");
-        let _ = writeln!(output, "SwapFree:              0 kB");
-        output
+        let (total, free) = crate::memory::buddy::meminfo_bytes();
+        if total == 0 {
+            return crate::vfs::meminfo::format_meminfo(256 * 1024 * 1024, 128 * 1024 * 1024);
+        }
+        crate::vfs::meminfo::format_meminfo(total, free)
     }
 
     /// Generate /proc/version content

@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Mirror of kernel/src/memory : the allocator core, verbatim.
 //!
 //! Included modules: `boot_alloc`, `zone`, `frame`, `buddy`.
@@ -11,8 +33,7 @@
 /// Fixed fake HHDM offset used by all host tests (64 GiB mark).
 pub const FAKE_HHDM: u64 = 0x10_0000_0000;
 
-static HHDM_OFFSET: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(FAKE_HHDM);
+static HHDM_OFFSET: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(FAKE_HHDM);
 
 pub fn set_hhdm_offset(offset: u64) {
     HHDM_OFFSET.store(offset, core::sync::atomic::Ordering::Relaxed);
@@ -38,12 +59,12 @@ pub fn virt_to_phys(virt: u64) -> u64 {
 
 #[path = "../../../kernel/src/memory/boot_alloc.rs"]
 pub mod boot_alloc;
-#[path = "../../../kernel/src/memory/zone.rs"]
-pub mod zone;
-#[path = "../../../kernel/src/memory/frame.rs"]
-pub mod frame;
 #[path = "../../../kernel/src/memory/buddy.rs"]
 pub mod buddy;
+#[path = "../../../kernel/src/memory/frame.rs"]
+pub mod frame;
+#[path = "../../../kernel/src/memory/zone.rs"]
+pub mod zone;
 
 /// Fake paging check: on the host every HHDM page is trivially "mapped".
 pub mod paging {
@@ -126,7 +147,8 @@ impl UserSliceRead {
         if ptr == 0 {
             return Err(UserSliceError::NullPointer);
         }
-        ptr.checked_add(len as u64).ok_or(UserSliceError::Overflow)?;
+        ptr.checked_add(len as u64)
+            .ok_or(UserSliceError::Overflow)?;
         Ok(Self { ptr, len })
     }
 
@@ -140,13 +162,11 @@ impl UserSliceRead {
 
     /// SAFETY-reduced host variant: reads directly from the pointer. Tests
     /// must only create slices over live allocations.
-    pub fn read_to_vec(&self) -> Vec<u8> {
+    pub fn read_to_vec(&self) -> Result<Vec<u8>, UserSliceError> {
         if self.len == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        unsafe {
-            core::slice::from_raw_parts(self.ptr as *const u8, self.len).to_vec()
-        }
+        Ok(unsafe { core::slice::from_raw_parts(self.ptr as *const u8, self.len).to_vec() })
     }
 
     pub fn copy_to(&self, dest: &mut [u8]) -> usize {
@@ -196,7 +216,8 @@ impl UserSliceWrite {
         if ptr == 0 {
             return Err(UserSliceError::NullPointer);
         }
-        ptr.checked_add(len as u64).ok_or(UserSliceError::Overflow)?;
+        ptr.checked_add(len as u64)
+            .ok_or(UserSliceError::Overflow)?;
         Ok(Self { ptr, len })
     }
 

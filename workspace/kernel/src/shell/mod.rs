@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Chevron shell - Minimal interactive kernel shell
 //!
 //! Provides a simple interactive command-line interface for kernel management.
@@ -8,13 +30,20 @@
 //- plus tard seulement, gestion graphemes/combinaisons complexes.
 
 pub mod commands;
+#[cfg(target_arch = "x86_64")]
+mod mouse;
 pub mod output;
+#[cfg(target_arch = "x86_64")]
+pub use mouse::mouse_task_main;
 pub mod parser;
 pub mod scripting;
+#[cfg(target_arch = "x86_64")]
+pub mod vga_input;
 
 use commands::CommandRegistry;
 use output::{print_char, print_prompt, print_text};
-use parser::{parse_pipeline, Pipeline, Redirect};
+use parser::{Pipeline, Redirect, Word};
+use scripting::ScriptConstruct;
 
 use crate::{shell_print, shell_println, sync::FixedQueue, vfs};
 use strat9_abi::flag::OpenFlags;
@@ -35,72 +64,6 @@ use alloc::string::{String, ToString};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 const SHELL_HISTORY_CAPACITY: usize = 50;
-
-/// Persistent shell history file served by the EXT4 strate mounted at /persist.
-const SHELL_HISTORY_PATH: &str = "/persist/.chevron_history";
-
-/// True once the persistent filesystem answers directory opens.
-fn persist_ready() -> bool {
-    match vfs::open("/persist", OpenFlags::READ | OpenFlags::DIRECTORY) {
-        Ok(fd) => {
-            let _ = vfs::close(fd);
-            true
-        }
-        Err(_) => false,
-    }
-}
-
-/// Loads the persisted history, if the file exists. Returns the entry count.
-fn load_history(history: &mut FixedQueue<String, SHELL_HISTORY_CAPACITY>) -> usize {
-    let fd = match vfs::open(SHELL_HISTORY_PATH, OpenFlags::READ) {
-        Ok(fd) => fd,
-        Err(_) => return 0,
-    };
-    let data = vfs::read_all(fd).unwrap_or_default();
-    let _ = vfs::close(fd);
-    let mut loaded = 0usize;
-    for line in data.split(|byte| *byte == b'\n') {
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(text) = core::str::from_utf8(line) else {
-            continue;
-        };
-        if history.is_full() {
-            let _ = history.pop_front();
-        }
-        if history.push_back(String::from(text)).is_ok() {
-            loaded += 1;
-        }
-    }
-    loaded
-}
-
-/// One-time history restore. Returns false while /persist is not mounted.
-fn try_init_history(history: &mut FixedQueue<String, SHELL_HISTORY_CAPACITY>) -> bool {
-    if !persist_ready() {
-        return false;
-    }
-    let loaded = load_history(history);
-    if loaded > 0 {
-        shell_println!("[history] restored {} entries from /persist", loaded);
-    }
-    true
-}
-
-/// Appends one accepted line to the persistent history file.
-fn persist_history_line(line: &str) {
-    let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::APPEND;
-    let fd = match vfs::open(SHELL_HISTORY_PATH, flags) {
-        Ok(fd) => fd,
-        Err(_) => return,
-    };
-    let mut record = String::with_capacity(line.len() + 1);
-    record.push_str(line);
-    record.push('\n');
-    let _ = vfs::write(fd, record.as_bytes());
-    let _ = vfs::close(fd);
-}
 
 /// Global flag set by Ctrl+C. Long-running commands should poll this
 /// via [`is_interrupted`] and abort early when it returns `true`.
@@ -378,24 +341,11 @@ pub extern "C" fn shell_main() -> ! {
 
     // Command history
     let mut history: FixedQueue<String, SHELL_HISTORY_CAPACITY> = FixedQueue::new();
-    let mut history_loaded = try_init_history(&mut history);
     let mut history_idx: isize = -1;
     let mut current_input_saved = String::new();
     let mut utf8_pending = [0u8; 4];
     let mut utf8_pending_len = 0usize;
     let mut in_escape_seq = false;
-
-    // Mouse state
-    let mut prev_left = false;
-    let mut selecting = false;
-    let mut scrollbar_dragging = false;
-    let mut last_scrollbar_drag_tick = 0u64;
-    let mut pending_scrollbar_drag_y: Option<usize> = None;
-    let mut pending_selection_pos: Option<(usize, usize)> = None;
-    let mut pending_mouse_cursor: Option<(i32, i32)> = None;
-    let mut pending_scroll_delta: i32 = 0;
-    let mut mouse_x: i32 = 0;
-    let mut mouse_y: i32 = 0;
 
     // Display welcome message using ASCII for robust terminal rendering.
     shell_println!("");
@@ -410,13 +360,17 @@ pub extern "C" fn shell_main() -> ! {
     let mut last_blink_tick = 0;
     let mut cursor_visible = false;
 
-    // Cap per-loop mouse work to avoid starving timer ticks when dragging.
-    const MAX_MOUSE_EVENTS_PER_TURN: usize = 16;
-    const SCROLLBAR_DRAG_MIN_TICKS: u64 = 1;
-    const MOUSE_RENDER_MIN_TICKS: u64 = 1;
-    let mut last_mouse_render_tick = 0u64;
-
     loop {
+        // A userspace console (`console-admin` / `vasistas`) owns the screen and
+        // the `/dev/input/kbd` ring while present. Stay dormant but alive: keep
+        // the partly typed line, poll nothing, so keystrokes reach the desktop.
+        if !crate::vasistas_state::kernel_fb_allowed() {
+            // One tick is enough to notice the display server exiting without
+            // spinning: `yield_task` would re-run this loop at full speed.
+            crate::process::sleep_current_task_ticks(1);
+            continue;
+        }
+
         // Handle cursor blinking (graphics only)
         let ticks = crate::process::scheduler::ticks();
 
@@ -439,16 +393,13 @@ pub extern "C" fn shell_main() -> ! {
             crate::hardware::usb::hid::poll_all();
         }
 
-        // Read from keyboard buffer
-        // TEMP DEBUG: 'S' pulse each shell-loop iteration, 'R' when a char arrives.
-        unsafe {
-            crate::e9_mark!(b'S');
-        }
         if let Some(ch) = crate::arch::keyboard::read_char() {
-            unsafe {
-                crate::e9_mark!(b'R');
-                crate::e9_mark!(ch);
-                crate::e9_mark!(b'\n');
+            if crate::debug_cfg::E9_TRACE {
+                unsafe {
+                    core::arch::asm!("out 0xe9, al", in("al") b'R', options(nomem, nostack));
+                    core::arch::asm!("out 0xe9, al", in("al") ch, options(nomem, nostack));
+                    core::arch::asm!("out 0xe9, al", in("al") b'\n', options(nomem, nostack));
+                }
             }
             // Any keypress returns the view to live output.
             if crate::arch::vga::is_available() {
@@ -470,11 +421,6 @@ pub extern "C" fn shell_main() -> ! {
                         let line = core::str::from_utf8(&input_buf[..input_len]).unwrap_or("");
 
                         if !line.is_empty() {
-                            // /persist may come up after the shell: retry until
-                            // the persistent filesystem answers once.
-                            if !history_loaded {
-                                history_loaded = try_init_history(&mut history);
-                            }
                             if history.is_empty()
                                 || history.back().map(|s: &String| s.as_str()) != Some(line)
                             {
@@ -484,9 +430,6 @@ pub extern "C" fn shell_main() -> ! {
                                 history.push_back(line.to_string()).expect(
                                     "shell history push must succeed after dropping oldest entry",
                                 );
-                            }
-                            if history_loaded {
-                                persist_history_line(line);
                             }
                         }
 
@@ -679,225 +622,87 @@ pub extern "C" fn shell_main() -> ! {
             // Reset blink state on input
             last_blink_tick = ticks / 50;
             cursor_visible = true;
-        } else {
-            if crate::arch::mouse::MOUSE_READY.load(core::sync::atomic::Ordering::Relaxed) {
-                let mut scroll_delta: i32 = 0;
-                let mut left_pressed = false;
-                let mut left_released = false;
-                let mut left_held = false;
-                let mut had_events = false;
-
-                let mut mouse_events_seen = 0usize;
-                while let Some(ev) = crate::arch::mouse::read_event() {
-                    had_events = true;
-                    scroll_delta += ev.dz as i32;
-                    if ev.left && !prev_left {
-                        left_pressed = true;
-                    }
-                    if !ev.left && prev_left {
-                        left_released = true;
-                    }
-                    if ev.left && prev_left {
-                        left_held = true;
-                    }
-                    prev_left = ev.left;
-                    mouse_events_seen += 1;
-                    if mouse_events_seen >= MAX_MOUSE_EVENTS_PER_TURN {
-                        // Prevent monopolizing the CPU under heavy mouse input
-                        // (e.g. rapid drag on scrollbar). Remaining events are
-                        // processed on next loop iteration after yield_task().
-                        break;
-                    }
-                }
-
-                // Under heavy mouse input, give the scheduler a chance to run
-                // other tasks (including timer tick handlers driving UI).
-                if mouse_events_seen >= MAX_MOUSE_EVENTS_PER_TURN {
-                    crate::process::scheduler::yield_task();
-                }
-
-                let has_pending_visual = pending_scroll_delta != 0
-                    || pending_scrollbar_drag_y.is_some()
-                    || pending_selection_pos.is_some()
-                    || pending_mouse_cursor.is_some();
-
-                if had_events || left_held || has_pending_visual {
-                    let (new_mx, new_my) = crate::arch::mouse::mouse_pos();
-                    let moved = new_mx != mouse_x || new_my != mouse_y;
-                    mouse_x = new_mx;
-                    mouse_y = new_my;
-                    if had_events {
-                        pending_scroll_delta += scroll_delta;
-                    }
-
-                    if crate::arch::vga::is_available() {
-                        if left_pressed {
-                            let (mx, my) = (new_mx as usize, new_my as usize);
-                            if crate::arch::vga::scrollbar_hit_test(mx, my) {
-                                crate::arch::vga::scrollbar_click(mx, my);
-                                crate::arch::vga::clear_selection();
-                                selecting = false;
-                                scrollbar_dragging = true;
-                                pending_scrollbar_drag_y = None;
-                            } else {
-                                crate::arch::vga::start_selection(mx, my);
-                                selecting = true;
-                                scrollbar_dragging = false;
-                                pending_selection_pos = None;
-                            }
-                            last_mouse_render_tick = ticks;
-                        } else if left_held && scrollbar_dragging && moved {
-                            pending_scrollbar_drag_y = Some(new_my as usize);
-                        } else if left_held && selecting && moved {
-                            pending_selection_pos = Some((new_mx as usize, new_my as usize));
-                        } else if left_released {
-                            if selecting {
-                                crate::arch::vga::end_selection();
-                                selecting = false;
-                                pending_selection_pos = None;
-                            }
-                            if scrollbar_dragging {
-                                if let Some(py) = pending_scrollbar_drag_y.take() {
-                                    crate::arch::vga::scrollbar_drag_to(py);
-                                }
-                            }
-                            scrollbar_dragging = false;
-                            last_mouse_render_tick = ticks;
-                        }
-
-                        if moved {
-                            pending_mouse_cursor = Some((new_mx, new_my));
-                        }
-
-                        let render_due =
-                            ticks.saturating_sub(last_mouse_render_tick) >= MOUSE_RENDER_MIN_TICKS;
-                        let drag_due = ticks.saturating_sub(last_scrollbar_drag_tick)
-                            >= SCROLLBAR_DRAG_MIN_TICKS;
-                        let has_pending_visual = pending_scroll_delta != 0
-                            || pending_scrollbar_drag_y.is_some()
-                            || pending_selection_pos.is_some()
-                            || pending_mouse_cursor.is_some();
-                        if has_pending_visual && (render_due || left_pressed || left_released) {
-                            let mut rendered = false;
-
-                            // Inverted wheel: wheel up (dz>0) -> scroll down (history forward)
-                            if pending_scroll_delta > 0 {
-                                crate::arch::vga::scroll_view_down(
-                                    (pending_scroll_delta as usize) * 3,
-                                );
-                                pending_scroll_delta = 0;
-                                rendered = true;
-                            } else if pending_scroll_delta < 0 {
-                                crate::arch::vga::scroll_view_up(
-                                    ((-pending_scroll_delta) as usize) * 3,
-                                );
-                                pending_scroll_delta = 0;
-                                rendered = true;
-                            }
-
-                            if drag_due {
-                                if selecting {
-                                    if let Some((sx, sy)) = pending_selection_pos.take() {
-                                        crate::arch::vga::update_selection(sx, sy);
-                                        rendered = true;
-                                    }
-                                }
-                                if scrollbar_dragging {
-                                    if let Some(py) = pending_scrollbar_drag_y.take() {
-                                        crate::arch::vga::scrollbar_drag_to(py);
-                                        last_scrollbar_drag_tick = ticks;
-                                        rendered = true;
-                                    }
-                                }
-                            }
-
-                            if let Some((cx, cy)) = pending_mouse_cursor.take() {
-                                crate::arch::vga::update_mouse_cursor(cx, cy);
-                                rendered = true;
-                            }
-
-                            if rendered {
-                                last_mouse_render_tick = ticks;
-                            }
-                        }
-                    }
-                }
-            }
-            crate::process::yield_task();
         }
+        crate::process::yield_task();
     }
+}
+
+/// Resolve a lexer word using shell variables and environment.
+fn resolve_word(word: &Word) -> String {
+    word.resolve(scripting::resolve_var)
 }
 
 /// Execute a command line, handling scripting, pipes and redirections.
 fn execute_line(line: &str, registry: &CommandRegistry) {
-    let expanded = scripting::expand_vars(line);
-    match scripting::parse_script(&expanded) {
-        Ok(constructs) => execute_constructs(&constructs, registry),
-        Err(_) => execute_pipeline(&expanded, registry),
+    match scripting::parse_script(line) {
+        Ok(constructs) => {
+            for construct in &constructs {
+                execute_construct(construct, registry);
+            }
+        }
+        Err(error) => shell_println!("shell: parse error: {:?}", error),
     }
 }
 
-/// Executes parsed script constructs in order.
-fn execute_constructs(constructs: &[scripting::ScriptConstruct], registry: &CommandRegistry) {
-    for construct in constructs {
-        match construct {
-            scripting::ScriptConstruct::Simple(pipeline) => {
-                run_pipeline(pipeline, registry);
-            }
-            scripting::ScriptConstruct::SetVar { key, val } => {
-                let expanded_val = val.resolve(scripting::expand_vars);
-                scripting::set_var(key, &expanded_val);
-                scripting::set_last_exit(0);
-            }
-            scripting::ScriptConstruct::UnsetVar(key) => {
-                scripting::unset_var(key);
-                scripting::set_last_exit(0);
-            }
-            scripting::ScriptConstruct::ForLoop { var, items, body } => {
-                for item in items {
-                    let value = item.resolve(scripting::expand_vars);
-                    scripting::set_var(var, &value);
-                    execute_constructs(body, registry);
+fn execute_construct(construct: &ScriptConstruct, registry: &CommandRegistry) {
+    match construct {
+        ScriptConstruct::Simple(pipeline) => execute_pipeline(pipeline, registry),
+        ScriptConstruct::SetVar { key, val } => {
+            scripting::set_var(key, &resolve_word(val));
+            scripting::set_last_exit(0);
+        }
+        ScriptConstruct::UnsetVar(key) => {
+            scripting::unset_var(key);
+            scripting::set_last_exit(0);
+        }
+        ScriptConstruct::ForLoop { var, items, body } => {
+            for item in items {
+                scripting::set_var(var, &resolve_word(item));
+                for cmd in body {
+                    execute_construct(cmd, registry);
                 }
             }
-            scripting::ScriptConstruct::WhileLoop { cond, body } => {
-                let mut iters = 0u32;
-                while iters <= 10000 && !is_interrupted() {
-                    execute_constructs(cond, registry);
-                    if scripting::last_exit() != 0 {
-                        break;
-                    }
-                    execute_constructs(body, registry);
-                    iters += 1;
+        }
+        ScriptConstruct::WhileLoop { cond, body } => {
+            let mut iters = 0u32;
+            loop {
+                if iters > 10000 || is_interrupted() {
+                    break;
                 }
+                for cmd in cond {
+                    execute_construct(cmd, registry);
+                }
+                if scripting::last_exit() != 0 {
+                    break;
+                }
+                for cmd in body {
+                    execute_construct(cmd, registry);
+                }
+                iters += 1;
             }
-            scripting::ScriptConstruct::IfElse {
-                cond,
-                then_body,
-                else_body,
-            } => {
-                execute_constructs(cond, registry);
-                if scripting::last_exit() == 0 {
-                    execute_constructs(then_body, registry);
-                } else {
-                    execute_constructs(else_body, registry);
-                }
+        }
+        ScriptConstruct::IfElse {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            for cmd in cond {
+                execute_construct(cmd, registry);
+            }
+            let branch = if scripting::last_exit() == 0 {
+                then_body
+            } else {
+                else_body
+            };
+            for cmd in branch {
+                execute_construct(cmd, registry);
             }
         }
     }
 }
 
-/// Execute a single pipeline (no scripting).
-fn execute_pipeline(line: &str, registry: &CommandRegistry) {
-    let pipeline = match parse_pipeline(line) {
-        Some(p) => p,
-        None => return,
-    };
-    run_pipeline(&pipeline, registry);
-}
-
-/// Execute an already parsed pipeline.
-fn run_pipeline(pipeline: &Pipeline, registry: &CommandRegistry) {
+/// Execute a single parsed pipeline (no scripting).
+fn execute_pipeline(pipeline: &Pipeline, registry: &CommandRegistry) {
     // Ensure stale pipe input from a previous command cannot leak.
     output::clear_pipe_input();
 
@@ -907,17 +712,18 @@ fn run_pipeline(pipeline: &Pipeline, registry: &CommandRegistry) {
     for (i, stage) in pipeline.stages.iter().enumerate() {
         let is_last = i == stage_count - 1;
         let needs_capture = !is_last || stage.stdout_redirect.is_some();
+        let command = stage.command.resolve(scripting::resolve_var);
 
-        if let Some(ref stdin_word) = stage.stdin_redirect {
-            let stdin_path = stdin_word.resolve(scripting::expand_vars);
-            match vfs::open(&stdin_path, vfs::OpenFlags::READ) {
+        if let Some(ref stdin) = stage.stdin_redirect {
+            let path = stdin.resolve(scripting::resolve_var);
+            match vfs::open(&path, vfs::OpenFlags::READ) {
                 Ok(fd) => {
                     let data = vfs::read_all(fd).unwrap_or_default();
                     let _ = vfs::close(fd);
                     output::set_pipe_input(data);
                 }
                 Err(e) => {
-                    shell_println!("shell: cannot open '{}': {:?}", stdin_path, e);
+                    shell_println!("shell: cannot open '{}': {:?}", path, e);
                     return;
                 }
             }
@@ -929,7 +735,6 @@ fn run_pipeline(pipeline: &Pipeline, registry: &CommandRegistry) {
             output::start_capture();
         }
 
-        let command = stage.command.resolve(scripting::expand_vars);
         let result = registry.execute(&command);
 
         let captured = if needs_capture {
@@ -963,7 +768,11 @@ fn run_pipeline(pipeline: &Pipeline, registry: &CommandRegistry) {
         output::clear_pipe_input();
 
         if let Some(ref redirect) = stage.stdout_redirect {
-            apply_redirect(redirect, &captured);
+            let (append, path) = match redirect {
+                Redirect::Truncate(word) => (false, word.resolve(scripting::resolve_var)),
+                Redirect::Append(word) => (true, word.resolve(scripting::resolve_var)),
+            };
+            apply_redirect(append, &path, &captured);
         }
 
         if !is_last {
@@ -1145,29 +954,17 @@ fn longest_common_prefix(strings: &[&str]) -> alloc::string::String {
 }
 
 /// Write captured output to a file (truncate or append).
-fn apply_redirect(redirect: &Redirect, data: &[u8]) {
-    match redirect {
-        Redirect::Truncate(word) => {
-            let path = word.resolve(scripting::expand_vars);
-            let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE;
-            match vfs::open(&path, flags) {
-                Ok(fd) => {
-                    let _ = vfs::write(fd, data);
-                    let _ = vfs::close(fd);
-                }
-                Err(e) => shell_println!("shell: cannot write '{}': {:?}", path, e),
-            }
+fn apply_redirect(append: bool, path: &str, data: &[u8]) {
+    let flags = if append {
+        OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::APPEND
+    } else {
+        OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE
+    };
+    match vfs::open(path, flags) {
+        Ok(fd) => {
+            let _ = vfs::write(fd, data);
+            let _ = vfs::close(fd);
         }
-        Redirect::Append(word) => {
-            let path = word.resolve(scripting::expand_vars);
-            let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::APPEND;
-            match vfs::open(&path, flags) {
-                Ok(fd) => {
-                    let _ = vfs::write(fd, data);
-                    let _ = vfs::close(fd);
-                }
-                Err(e) => shell_println!("shell: cannot append '{}': {:?}", path, e),
-            }
-        }
+        Err(e) => shell_println!("shell: cannot write '{}': {:?}", path, e),
     }
 }

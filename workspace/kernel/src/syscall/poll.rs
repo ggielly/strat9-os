@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 use crate::{
     memory::{UserSliceRead, UserSliceWrite},
     process::current_task_clone,
@@ -38,7 +60,6 @@ pub fn sys_poll(fds_ptr: u64, nfds: u64, _timeout_ms: u64) -> Result<u64, Syscal
     let byte_len = n * POLLFD_SIZE;
 
     let task = current_task_clone().ok_or(SyscallError::Fault)?;
-    let fd_table = unsafe { &*task.process.fd_table.get() };
 
     let reader = UserSliceRead::new(fds_ptr, byte_len)?;
     let mut buf = alloc::vec![0u8; byte_len];
@@ -50,7 +71,7 @@ pub fn sys_poll(fds_ptr: u64, nfds: u64, _timeout_ms: u64) -> Result<u64, Syscal
         let revents = if fd < 0 {
             0i16
         } else {
-            match fd_table.get(fd as u32) {
+            match task.process.fd_table.lock().get(fd as u32) {
                 Ok(_) => {
                     let mut r = 0i16;
                     if events & POLLIN != 0 {

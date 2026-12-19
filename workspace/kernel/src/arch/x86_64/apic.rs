@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Local APIC (Advanced Programmable Interrupt Controller) driver
 //!
 //! Provides MMIO-based access to the Local APIC registers.
@@ -332,20 +354,92 @@ pub fn eoi() {
     }
 }
 
+/// ICR low bit 12: delivery status (1 = send pending, 0 = idle).
+const ICR_DELIVERY_PENDING: u32 = 1 << 12;
+/// Bounded poll budget for the ICR delivery-pending bit.
+const ICR_POLL_LIMIT: u32 = 1_000_000;
+
+/// Wait until the ICR delivery-pending bit clears.
+///
+/// Returns `false` if the bit stayed set for `ICR_POLL_LIMIT` iterations.
+///
+/// # Safety
+/// APIC must be initialized (base address valid and mapped).
+unsafe fn wait_icr_idle() -> bool {
+    for _ in 0..ICR_POLL_LIMIT {
+        // SAFETY: caller guarantees APIC is initialized.
+        if read_reg(REG_ICR_LOW) & ICR_DELIVERY_PENDING == 0 {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
 /// Send an IPI with a pre-built ICR low value to a specific APIC destination.
 ///
 /// `icr_low` must contain delivery mode/vector/flags in xAPIC layout.
-pub fn send_ipi_raw(target_apic_id: u32, icr_low: u32) {
-    unsafe {
-        if APIC_X2_MODE.load(Ordering::Relaxed) {
-            // x2APIC: single MSR write, synchronous (CPU blocks until dispatched).
-            super::wrmsr(0x830, ((target_apic_id as u64) << 32) | icr_low as u64);
-        } else {
-            // xAPIC: two-step MMIO write (destination high, then command low).
+///
+/// In xAPIC mode the whole destination+command sequence runs with IRQs
+/// disabled on the current CPU, so an IPI issued from an interrupt handler
+/// cannot interleave between the `REG_ICR_HIGH` and `REG_ICR_LOW` writes and
+/// corrupt the destination. The delivery-pending bit (ICR low bit 12) is
+/// polled before the writes (never start a send while the previous one is
+/// still pending) and after them (do not return before the send is accepted),
+/// with a bounded iteration budget. If the ICR is still pending before the
+/// send, the new command is dropped (not written over the pending one) and
+/// `false` is returned; a post-write timeout also returns `false`.
+///
+/// Returns `true` when the command was accepted by the LAPIC.
+///
+/// In x2APIC mode a single MSR write is issued, which is synchronous and
+/// already serialized by the CPU, so no polling is required.
+pub fn send_ipi_raw(target_apic_id: u32, icr_low: u32) -> bool {
+    if APIC_X2_MODE.load(Ordering::Relaxed) {
+        // x2APIC: single MSR write, synchronous (CPU blocks until dispatched).
+        // Clear the ESR first, then check it afterwards: unlike xAPIC there is
+        // no delivery-pending bit to poll, so the ESR is the only way to learn
+        // that the LAPIC refused the command (accept error, invalid ID, ...).
+        const X2APIC_ESR: u32 = 0x828;
+        super::wrmsr(X2APIC_ESR, 0);
+        super::wrmsr(0x830, ((target_apic_id as u64) << 32) | icr_low as u64);
+        let esr = super::rdmsr(X2APIC_ESR) as u32;
+        if esr != 0 {
+            log::warn!(
+                "LAPIC: x2APIC send to APIC ID {} failed (ESR={:#x})",
+                target_apic_id,
+                esr
+            );
+            return false;
+        }
+        return true;
+    }
+
+    // xAPIC: two-step MMIO write (destination high, then command low).
+    // IRQs are disabled for the whole sequence so no interrupt handler can
+    // insert a competing ICR write between the two registers.
+    crate::sync::with_irqs_disabled(|_| {
+        // SAFETY: APIC is initialized when IPIs are sent; IRQs are disabled.
+        unsafe {
+            if !wait_icr_idle() {
+                log::warn!(
+                    "LAPIC: ICR still pending, dropping send to APIC ID {}",
+                    target_apic_id
+                );
+                return false;
+            }
             write_reg(REG_ICR_HIGH, target_apic_id << 24);
             write_reg(REG_ICR_LOW, icr_low);
+            if !wait_icr_idle() {
+                log::warn!(
+                    "LAPIC: ICR did not complete for send to APIC ID {}",
+                    target_apic_id
+                );
+                return false;
+            }
+            true
         }
-    }
+    })
 }
 
 /// Send a "reschedule now" IPI to the CPU identified by `target_apic_id`.
@@ -356,10 +450,12 @@ pub fn send_ipi_raw(target_apic_id: u32, icr_low: u32) {
 ///
 /// # Safety
 /// APIC must be initialized (`APIC_INITIALIZED == true`).
-pub fn send_resched_ipi(target_apic_id: u32) {
+///
+/// Returns `true` when the LAPIC accepted the command.
+pub fn send_resched_ipi(target_apic_id: u32) -> bool {
     // Fixed delivery, edge-triggered, physical destination, no shorthand.
     // Level bit = 0 (reserved for Fixed mode per Intel SDM Vol. 3A Table 10-1).
-    send_ipi_raw(target_apic_id, IPI_RESCHED_VECTOR as u32);
+    send_ipi_raw(target_apic_id, IPI_RESCHED_VECTOR as u32)
 }
 
 /// Send the reschedule IPI to the CURRENT CPU.
@@ -368,9 +464,11 @@ pub fn send_resched_ipi(target_apic_id: u32) {
 /// `extern "x86-interrupt"` frame (Ring-3-origin timer ticks): the IPI
 /// handler owns its own full context-save frame, so the preemption is done
 /// there instead, and the timer frame simply unwinds with iretq.
-pub fn self_ipi_resched() {
+///
+/// Returns `false` if the APIC was not initialized or the send was rejected.
+pub fn self_ipi_resched() -> bool {
     if !is_initialized() {
-        return;
+        return false;
     }
-    send_resched_ipi(lapic_id());
+    send_resched_ipi(lapic_id())
 }

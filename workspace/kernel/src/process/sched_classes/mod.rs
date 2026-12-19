@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Scheduling Policies and Classes
 //!
 //! Adapted from Asterinas.
@@ -274,6 +296,36 @@ impl SchedPolicy {
             Self::Idle => SchedPolicyKind::Idle,
         }
     }
+
+    /// Pack the policy into a single `u32` so it can live in an atomic.
+    ///
+    /// Layout: bits 16-17 = kind, bits 0-7 = class-specific value (Nice as
+    /// `i8`, RT priority, or 0 for Idle). A single word makes concurrent
+    /// readers (scheduler, `SYS_SCHED_INFO`, shell) see a consistent pair
+    /// instead of a torn read of a `SyncUnsafeCell`.
+    pub const fn to_raw(self) -> u32 {
+        match self {
+            Self::Fair(nice) => ((nice.value().get() as u8) as u32) | (0 << 16),
+            Self::RealTimeRR { prio } => (prio.get() as u32) | (1 << 16),
+            Self::RealTimeFifo { prio } => (prio.get() as u32) | (2 << 16),
+            Self::Idle => 3 << 16,
+        }
+    }
+
+    /// Unpack a value produced by [`to_raw`](Self::to_raw).
+    pub fn from_raw(raw: u32) -> Self {
+        let value = raw as u8;
+        match (raw >> 16) & 0x3 {
+            0 => Self::Fair(nice::Nice::new(value as i8)),
+            1 => Self::RealTimeRR {
+                prio: real_time::RealTimePriority::new(value),
+            },
+            2 => Self::RealTimeFifo {
+                prio: real_time::RealTimePriority::new(value),
+            },
+            _ => Self::Idle,
+        }
+    }
 }
 
 impl SchedPolicyKind {
@@ -304,26 +356,26 @@ impl SchedPolicyKind {
 }
 
 pub struct CurrentRuntime {
-    pub start_ticks: u64,
-    pub delta_ticks: u64,
-    pub period_delta_ticks: u64,
+    pub start_ns: u64,
+    pub delta_ns: u64,
+    pub period_delta_ns: u64,
 }
 
 impl CurrentRuntime {
     /// Creates a new instance.
     pub fn new() -> Self {
         Self {
-            start_ticks: crate::process::scheduler::ticks(),
-            delta_ticks: 0,
-            period_delta_ticks: 0,
+            start_ns: crate::process::scheduler::now_ns(),
+            delta_ns: 0,
+            period_delta_ns: 0,
         }
     }
 
     /// Performs the update operation.
     pub fn update(&mut self) {
-        let now = crate::process::scheduler::ticks();
-        self.delta_ticks = now.saturating_sub(core::mem::replace(&mut self.start_ticks, now));
-        self.period_delta_ticks += self.delta_ticks;
+        let now = crate::process::scheduler::now_ns();
+        self.delta_ns = now.saturating_sub(core::mem::replace(&mut self.start_ns, now));
+        self.period_delta_ns += self.delta_ns;
     }
 }
 

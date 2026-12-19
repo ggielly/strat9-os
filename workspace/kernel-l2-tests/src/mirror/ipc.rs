@@ -1,18 +1,40 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Mirror of kernel/src/ipc : pure modules only.
-#[path = "../../../kernel/src/ipc/message.rs"]
-pub mod message;
+#[path = "../../../kernel/src/ipc/channel.rs"]
+pub mod channel;
 #[path = "../../../kernel/src/ipc/lockfree_ring.rs"]
 pub mod lockfree_ring;
 #[path = "../../../kernel/src/ipc/mailbox.rs"]
 pub mod mailbox;
-#[path = "../../../kernel/src/ipc/channel.rs"]
-pub mod channel;
+#[path = "../../../kernel/src/ipc/message.rs"]
+pub mod message;
 #[path = "../../../kernel/src/ipc/n1.rs"]
 pub mod n1;
-#[path = "../../../kernel/src/ipc/semaphore.rs"]
-pub mod semaphore;
 #[path = "../../../kernel/src/ipc/port.rs"]
 pub mod port;
+#[path = "../../../kernel/src/ipc/semaphore.rs"]
+pub mod semaphore;
 
 /// Shim for kernel/src/ipc/reply.rs (pulls async_io rings : out of scope).
 pub mod reply {
@@ -26,20 +48,48 @@ pub mod reply {
     /// No-op host stand-in: no pending waiters to cancel.
     pub fn cancel_replies_waiting_on(_owner: TaskId) {}
 
-    /// Mirror of kernel/src/ipc/reply.rs error type (subset).
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    /// No-op host stand-in: no reply slots owned by a dying task.
+    pub fn cancel_replies_of(_owner: TaskId) {}
+
+    /// Mirror of the kernel's reply authorization error.
+    #[derive(Debug)]
     pub enum DeliverError {
         NoPendingCall,
         NotResponder,
     }
 
-    /// Host stand-in: no reply registry, so there is never a pending call.
+    /// Host stand-in: there is no reply registry, registration always works.
+    pub fn register_sync_call(_task_id: TaskId, _waiting_on: TaskId) -> Result<(), DeliverError> {
+        Ok(())
+    }
+
+    /// Host stand-in: nothing to cancel.
+    pub fn cancel_reply(_task_id: TaskId) {}
+
+    /// Timed blocking reply waits cannot run on the host single thread.
+    pub fn wait_for_reply_timeout(
+        _task_id: TaskId,
+        _port_owner: TaskId,
+        _timeout_ns: u64,
+    ) -> Option<crate::ipc::message::IpcMessage> {
+        panic!("ipc::reply::wait_for_reply_timeout called on host : blocking unsupported");
+    }
+
+    /// No-op host stand-in: nobody is waiting for replies.
     pub fn deliver_reply(
         _responder: TaskId,
-        _target: TaskId,
+        _sender: TaskId,
         _msg: crate::ipc::message::IpcMessage,
-    ) -> Result<(), DeliverError> {
-        Err(DeliverError::NoPendingCall)
+    ) -> bool {
+        false
+    }
+}
+
+/// IPC ABI v2 endpoint surface needed by the namespace mirror.
+pub mod v2 {
+    pub mod endpoint {
+        #[derive(Debug)]
+        pub struct Endpoint;
     }
 }
 
@@ -168,7 +218,9 @@ impl IpcConsumer for crate::ipc::lockfree_ring::LockFreeRing {
 
 // The kernel's metadata-only IpcTransport impl for LockFreeRing lives in
 // transport.rs (not included here); reproduce it against the shim traits.
-use transport::{IpcConsumer, IpcError, IpcProducer, IpcTransport, TransportCapabilities, TransportLevel};
+use transport::{
+    IpcConsumer, IpcError, IpcProducer, IpcTransport, TransportCapabilities, TransportLevel,
+};
 
 impl IpcTransport for crate::ipc::lockfree_ring::LockFreeRing {
     fn level(&self) -> TransportLevel {

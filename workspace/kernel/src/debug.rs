@@ -1,4 +1,25 @@
-#[cfg(target_arch = "x86_64")]
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 use crate::x86_crate_shim::instructions::port::Port;
 use core::fmt;
 
@@ -8,12 +29,17 @@ use core::fmt;
 macro_rules! e9_mark {
     ($byte:expr) => {
         {
-            #[cfg(target_arch = "x86_64")]
-            unsafe {
-                core::arch::asm!("out 0xe9, al", in("al") $byte, options(nomem, nostack));
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            {
+            if $crate::debug_cfg::E9_TRACE {
+                #[cfg(target_arch = "x86_64")]
+                #[allow(unused_unsafe)] // This macro also expands inside unsafe contexts.
+                unsafe {
+                    core::arch::asm!("out 0xe9, al", in("al") $byte, options(nomem, nostack));
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    let _ = $byte;
+                }
+            } else {
                 let _ = $byte;
             }
         }
@@ -24,21 +50,10 @@ pub struct QemuDebug;
 
 impl fmt::Write for QemuDebug {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        // x86: QEMU debugcon port 0xE9. riscv64 has no port I/O: route the
-        // debug stream to the serial console instead.
-        #[cfg(target_arch = "x86_64")]
-        {
-            let mut port = Port::new(0xe9);
-            for &byte in s.as_bytes() {
-                unsafe {
-                    port.write(byte);
-                }
-            }
-        }
-        #[cfg(target_arch = "riscv64")]
-        {
-            for &byte in s.as_bytes() {
-                crate::arch::riscv64::serial::putc(byte);
+        let mut port = Port::new(0xe9);
+        for &byte in s.as_bytes() {
+            unsafe {
+                port.write(byte);
             }
         }
         Ok(())
@@ -49,8 +64,10 @@ impl fmt::Write for QemuDebug {
 macro_rules! e9_print {
     ($($arg:tt)*) => {
         {
-            use core::fmt::Write;
-            let _ = write!($crate::debug::QemuDebug, $($arg)*);
+            if $crate::debug_cfg::E9_TRACE {
+                use core::fmt::Write;
+                let _ = write!($crate::debug::QemuDebug, $($arg)*);
+            }
         }
     };
 }
@@ -58,12 +75,12 @@ macro_rules! e9_print {
 #[macro_export]
 macro_rules! e9_println {
     () => {
-        if !$crate::debug_cfg::is_quiet() {
+        if $crate::debug_cfg::E9_TRACE && !$crate::debug_cfg::is_quiet() {
             $crate::e9_print!("\n");
         }
     };
     ($($arg:tt)*) => {
-        if !$crate::debug_cfg::is_quiet() {
+        if $crate::debug_cfg::E9_TRACE && !$crate::debug_cfg::is_quiet() {
             $crate::e9_print!("{}\n", format_args!($($arg)*));
         }
     };

@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Minimal Ring 3 test task for Strat9-OS.
 //!
 //! Creates a user address space with a tiny machine code blob that:
@@ -132,6 +154,7 @@ pub fn create_user_test_task() {
         euid: core::sync::atomic::AtomicU32::new(0),
         gid: core::sync::atomic::AtomicU32::new(0),
         egid: core::sync::atomic::AtomicU32::new(0),
+        silo_id: core::sync::atomic::AtomicU32::new(0),
         state: core::sync::atomic::AtomicU8::new(TaskState::Ready as u8),
         priority: TaskPriority::Normal,
         context: SyncUnsafeCell::new(context),
@@ -153,13 +176,16 @@ pub fn create_user_test_task() {
         itimers: super::timer::ITimers::new(),
         wake_pending: core::sync::atomic::AtomicBool::new(false),
         wake_deadline_ns: core::sync::atomic::AtomicU64::new(0),
+        created_ns: crate::sync::scheduler_clock_ns(),
+        blocked_ns_total: core::sync::atomic::AtomicU64::new(0),
+        block_started_ns: core::sync::atomic::AtomicU64::new(0),
         trampoline_entry: core::sync::atomic::AtomicU64::new(0),
         trampoline_stack_top: core::sync::atomic::AtomicU64::new(0),
         trampoline_arg0: core::sync::atomic::AtomicU64::new(0),
         ticks: core::sync::atomic::AtomicU64::new(0),
-        sched_policy: crate::process::task::SyncUnsafeCell::new(Task::default_sched_policy(
-            TaskPriority::Normal,
-        )),
+        sched_policy: core::sync::atomic::AtomicU32::new(
+            Task::default_sched_policy(TaskPriority::Normal).to_raw(),
+        ),
         home_cpu: core::sync::atomic::AtomicUsize::new(usize::MAX),
         last_cpu: core::sync::atomic::AtomicUsize::new(usize::MAX),
         affinity_mask: core::sync::atomic::AtomicU64::new(0),
@@ -177,6 +203,7 @@ pub fn create_user_test_task() {
         rt_budget_remaining: core::sync::atomic::AtomicU64::new(0),
         rt_budget_period_start: core::sync::atomic::AtomicU64::new(0),
         rt_degraded: core::sync::atomic::AtomicBool::new(false),
+        rt_overruns: core::sync::atomic::AtomicU64::new(0),
         fair_wait_ticks: core::sync::atomic::AtomicU64::new(0),
     });
 

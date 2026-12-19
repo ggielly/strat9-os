@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Virtual File System (VFS) - Plan 9-inspired namespace.
 //!
 //! The VFS provides:
@@ -25,12 +47,17 @@
 //! ```
 
 pub mod blkdev_scheme;
+pub mod bt_scheme;
+pub mod bulk;
 pub mod console_scheme;
 pub mod fd;
 pub mod file;
 pub mod input_scheme;
 pub mod ipcfs;
+pub mod log_scheme;
+pub mod meminfo;
 pub mod mount;
+pub use bulk::BulkHandle;
 pub mod pipe;
 pub mod procfs;
 pub mod pty_scheme;
@@ -38,6 +65,8 @@ pub mod ramfs_scheme;
 pub mod scheme;
 pub mod scheme_router;
 pub mod threads_scheme;
+pub mod vmm_net_scheme;
+pub mod vmm_scheme;
 
 use crate::{process::current_task_clone, sync::SpinLock, syscall::error::SyscallError};
 use alloc::{boxed::Box, string::String, sync::Arc};
@@ -46,12 +75,15 @@ use core::fmt::Write;
 pub use blkdev_scheme::BlkDevScheme;
 pub use fd::{FileDescriptorTable, STDERR, STDIN, STDOUT};
 pub use file::OpenFile;
-pub use mount::{list_mounts, mount, mount_count, resolve, unmount, Namespace};
+pub use mount::{
+    list_mounts, mount, mount_count, mount_replace, owner_of, resolve, unmount, unmount_owned_by,
+    Namespace,
+};
 pub use pipe::PipeScheme;
 pub use procfs::ProcScheme;
 pub use ramfs_scheme::RamfsScheme;
 pub use scheme::{
-    DirEntry, DynScheme, FileFlags, FileStat, IpcScheme, KernelScheme, OpenFlags, Scheme,
+    DirEntry, DynScheme, FileFlags, FileStat, IpcScheme, KernelScheme, OpenFlags, Scheme, DT_DIR,
 };
 pub use scheme_router::{
     get_initfs_file_bytes, init_builtin_schemes, list_schemes, mount_scheme, register_initfs_file,
@@ -59,6 +91,12 @@ pub use scheme_router::{
 };
 
 use crate::memory::{UserSliceRead, UserSliceWrite};
+
+/// Largest device frame copied atomically (one `scheme.write` call).
+///
+/// Device protocols (Screen, DMG2) treat one user write as one message; the
+/// 4 KiB chunk loop below would split larger frames and corrupt their headers.
+const MAX_ATOMIC_DEVICE_WRITE: u64 = 64 * 1024 * 1024;
 
 // Re-export AT_FDCWD from the ABI so VFS callers can use it.
 pub use crate::syscall::numbers::AT_FDCWD;
@@ -87,7 +125,7 @@ pub fn open(path: &str, flags: OpenFlags) -> Result<u32, SyscallError> {
     ));
 
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let fd = unsafe { (&mut *task.process.fd_table.get()).insert(open_file) };
+    let fd = task.process.fd_table.lock().insert(open_file);
 
     Ok(fd)
 }
@@ -100,7 +138,7 @@ pub fn resolve_and_check_path_for_current_task(
     want_execute: bool,
 ) -> Result<String, SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let cwd = unsafe { (&*task.process.cwd.get()).clone() };
+    let cwd = task.process.cwd.lock().clone();
     let abs = resolve_path(path, &cwd);
     crate::silo::enforce_path_for_current_task(&abs, want_read, want_write, want_execute)?;
     Ok(abs)
@@ -112,7 +150,8 @@ pub fn resolve_and_check_path_for_current_task(
 /// in the kernel and therefore have no user buffer to write into.
 pub fn current_dir() -> Result<String, SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    Ok(unsafe { (&*task.process.cwd.get()).clone() })
+    let cwd = task.process.cwd.lock().clone();
+    Ok(cwd)
 }
 
 /// Change the current working directory of the calling task.
@@ -121,14 +160,18 @@ pub fn current_dir() -> Result<String, SyscallError> {
 /// current directory, then checked to be an existing directory.
 pub fn set_current_dir(path: &str) -> Result<(), SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let cwd = unsafe { (&*task.process.cwd.get()).clone() };
+    let cwd = task.process.cwd.lock().clone();
     let abs = resolve_path(path, &cwd);
 
     let (scheme, rel) = mount::resolve(&abs)?;
     let res = scheme.open(&rel, OpenFlags::READ | OpenFlags::DIRECTORY)?;
+    if !res.flags.contains(FileFlags::DIRECTORY) {
+        let _ = scheme.close(res.file_id);
+        return Err(SyscallError::NotADirectory);
+    }
     let _ = scheme.close(res.file_id);
 
-    unsafe { *task.process.cwd.get() = abs };
+    *task.process.cwd.lock() = abs;
     Ok(())
 }
 
@@ -143,7 +186,7 @@ pub fn set_current_dir(path: &str) -> Result<(), SyscallError> {
 /// mkdir, unlink, ...) applies its own.
 pub fn resolve_path_for_current_task(path: &str) -> Result<String, SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let cwd = unsafe { (&*task.process.cwd.get()).clone() };
+    let cwd = task.process.cwd.lock().clone();
     Ok(resolve_path(path, &cwd))
 }
 
@@ -152,14 +195,16 @@ pub fn resolve_path_for_current_task(path: &str) -> Result<String, SyscallError>
 /// - If `dir_fd == AT_FDCWD`, resolve against the process CWD (equivalent to `open()`).
 /// - Otherwise, resolve against the path of the given directory FD.
 ///
-/// This is the foundation for capability-based path resolution: the directory
-/// FD acts as the root of the namespace for this operation, naturally
-/// preventing `../` escapes beyond the FD's subtree.
+/// This follows POSIX `openat` semantics: `..` is resolved against the
+/// directory FD's path and may therefore leave its subtree. The FD is a
+/// convenience root, not a sandbox boundary; path confinement is enforced by
+/// the silo policy (`enforce_path_for_current_task`) applied after
+/// resolution.
 pub fn open_at(dir_fd: u64, path: &str, flags: OpenFlags) -> Result<u32, SyscallError> {
     if dir_fd == AT_FDCWD as u64 {
         // Fall back to process CWD : original open() behavior.
         let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-        let cwd = unsafe { (&*task.process.cwd.get()).clone() };
+        let cwd = task.process.cwd.lock().clone();
         let abs = resolve_path(path, &cwd);
         crate::silo::enforce_path_for_current_task(
             &abs,
@@ -171,8 +216,7 @@ pub fn open_at(dir_fd: u64, path: &str, flags: OpenFlags) -> Result<u32, Syscall
     } else {
         // Resolve relative to the directory FD.
         let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-        let fd_table = unsafe { &*task.process.fd_table.get() };
-        let dir_file = fd_table.get(dir_fd as u32)?;
+        let dir_file = task.process.fd_table.lock().get(dir_fd as u32)?;
         if !dir_file.flags().contains(FileFlags::DIRECTORY) {
             return Err(SyscallError::NotADirectory);
         }
@@ -194,18 +238,19 @@ pub fn open_at(dir_fd: u64, path: &str, flags: OpenFlags) -> Result<u32, Syscall
 pub fn fstat_at(dir_fd: u64, path: &str) -> Result<FileStat, SyscallError> {
     if dir_fd == AT_FDCWD as u64 {
         let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-        let cwd = unsafe { (&*task.process.cwd.get()).clone() };
+        let cwd = task.process.cwd.lock().clone();
         let abs = resolve_path(path, &cwd);
+        crate::silo::enforce_path_for_current_task(&abs, true, false, false)?;
         stat_path(&abs)
     } else {
         let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-        let fd_table = unsafe { &*task.process.fd_table.get() };
-        let dir_file = fd_table.get(dir_fd as u32)?;
+        let dir_file = task.process.fd_table.lock().get(dir_fd as u32)?;
         if !dir_file.flags().contains(FileFlags::DIRECTORY) {
             return Err(SyscallError::NotADirectory);
         }
         let dir_path = dir_file.path();
         let abs = resolve_path(path, dir_path);
+        crate::silo::enforce_path_for_current_task(&abs, true, false, false)?;
         stat_path(&abs)
     }
 }
@@ -250,8 +295,7 @@ pub fn chmod(path: &str, mode: u32) -> Result<(), SyscallError> {
 /// Change permission bits on an open fd.
 pub fn fchmod(fd: u32, mode: u32) -> Result<(), SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let fd_table = unsafe { &*task.process.fd_table.get() };
-    let file = fd_table.get(fd)?;
+    let file = task.process.fd_table.lock().get(fd)?;
     file.scheme().fchmod(file.file_id(), mode)
 }
 
@@ -282,8 +326,10 @@ pub fn truncate(path: &str, length: u64) -> Result<(), SyscallError> {
 /// Truncate an open fd.
 pub fn ftruncate(fd: u32, length: u64) -> Result<(), SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let fd_table = unsafe { &*task.process.fd_table.get() };
-    let file = fd_table.get(fd)?;
+    let file = task.process.fd_table.lock().get(fd)?;
+    if !file.open_flags().contains(OpenFlags::WRITE) {
+        return Err(SyscallError::PermissionDenied);
+    }
     file.scheme().truncate(file.file_id(), length)
 }
 
@@ -313,8 +359,7 @@ pub fn readlink(path: &str) -> Result<String, SyscallError> {
 pub fn read(fd: u32, buf: &mut [u8]) -> Result<usize, SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     // SAFETY: Syscall context
-    let fd_table = unsafe { &*task.process.fd_table.get() };
-    let file = fd_table.get(fd)?;
+    let file = task.process.fd_table.lock().get(fd)?;
     file.read(buf)
 }
 
@@ -322,8 +367,7 @@ pub fn read(fd: u32, buf: &mut [u8]) -> Result<usize, SyscallError> {
 pub fn write(fd: u32, buf: &[u8]) -> Result<usize, SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     // SAFETY: Syscall context
-    let fd_table = unsafe { &*task.process.fd_table.get() };
-    let file = fd_table.get(fd)?;
+    let file = task.process.fd_table.lock().get(fd)?;
     file.write(buf)
 }
 
@@ -334,18 +378,18 @@ pub fn write(fd: u32, buf: &[u8]) -> Result<usize, SyscallError> {
 pub fn close(fd: u32) -> Result<(), SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     // SAFETY: Syscall context
-    let fd_table = unsafe { &mut *task.process.fd_table.get() };
-    let _file = fd_table.remove(fd)?;
+    let file = task.process.fd_table.lock().remove(fd)?;
+    // Drop outside the table lock: OpenFile::drop calls scheme.close(), which
+    // may block on IPC or take a scheme lock.
+    drop(file);
     Ok(())
-    // _file (Arc<OpenFile>) is dropped here; if refcount => 0, Drop fires => scheme.close()
 }
 
 /// Seek within a file.
 pub fn seek(fd: u32, offset: u64) -> Result<u64, SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     // SAFETY: Syscall context
-    let fd_table = unsafe { &*task.process.fd_table.get() };
-    let file = fd_table.get(fd)?;
+    let file = task.process.fd_table.lock().get(fd)?;
     file.seek(offset)
 }
 
@@ -353,8 +397,7 @@ pub fn seek(fd: u32, offset: u64) -> Result<u64, SyscallError> {
 pub fn tell(fd: u32) -> Result<u64, SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     // SAFETY: Syscall context
-    let fd_table = unsafe { &*task.process.fd_table.get() };
-    let file = fd_table.get(fd)?;
+    let file = task.process.fd_table.lock().get(fd)?;
     Ok(file.tell())
 }
 
@@ -362,8 +405,7 @@ pub fn tell(fd: u32) -> Result<u64, SyscallError> {
 pub fn fsize(fd: u32) -> Result<u64, SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     // SAFETY: Syscall context
-    let fd_table = unsafe { &*task.process.fd_table.get() };
-    let file = fd_table.get(fd)?;
+    let file = task.process.fd_table.lock().get(fd)?;
     file.size()
 }
 
@@ -371,42 +413,67 @@ pub fn fsize(fd: u32) -> Result<u64, SyscallError> {
 pub fn fsync(fd: u32) -> Result<(), SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     // SAFETY: Syscall context
-    let fd_table = unsafe { &*task.process.fd_table.get() };
-    let file = fd_table.get(fd)?;
+    let file = task.process.fd_table.lock().get(fd)?;
     file.sync()
 }
 
 /// POSIX lseek on a file descriptor.
 pub fn lseek(fd: u32, offset: i64, whence: u32) -> Result<u64, SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let fd_table = unsafe { &*task.process.fd_table.get() };
-    let file = fd_table.get(fd)?;
+    let file = task.process.fd_table.lock().get(fd)?;
     file.lseek(offset, whence)
 }
 
 /// fstat on an open file descriptor.
 pub fn fstat(fd: u32) -> Result<FileStat, SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let fd_table = unsafe { &*task.process.fd_table.get() };
-    let file = fd_table.get(fd)?;
+    let file = task.process.fd_table.lock().get(fd)?;
     file.stat()
 }
 
-/// stat by path (opens, stats, closes).
+/// stat by path (scheme-specific; the default opens, stats and closes).
 pub fn stat_path(path: &str) -> Result<FileStat, SyscallError> {
     let (scheme, relative_path) = mount::resolve(path)?;
-    let open_result = scheme.open(&relative_path, OpenFlags::READ)?;
-    let result = scheme.stat(open_result.file_id);
-    let _ = scheme.close(open_result.file_id);
-    result
+    scheme.stat_by_path(&relative_path)
 }
 
 /// Read directory entries from an open directory fd.
 pub fn getdents(fd: u32) -> Result<alloc::vec::Vec<DirEntry>, SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let fd_table = unsafe { &*task.process.fd_table.get() };
-    let file = fd_table.get(fd)?;
-    file.readdir()
+    let file = task.process.fd_table.lock().get(fd)?;
+    let mut entries = file.readdir()?;
+
+    // Mounts are VFS prefixes, not entries of the underlying scheme. Merge
+    // the direct child mounts of this directory so `ls /dev` shows
+    // `console`, `display`, `input`, `pts`, ... even though the /dev scheme
+    // itself only knows null/zero/random/urandom.
+    let dir = file.path().trim_end_matches('/');
+    let dir = if dir.is_empty() { "/" } else { dir };
+    for prefix in list_mounts() {
+        let child = if dir == "/" {
+            prefix.strip_prefix('/')
+        } else {
+            prefix
+                .strip_prefix(dir)
+                .and_then(|rest| rest.strip_prefix('/'))
+        };
+        let Some(child) = child else {
+            continue;
+        };
+        if child.is_empty() || child.contains('/') {
+            continue;
+        }
+        if entries.iter().any(|entry| entry.name == child) {
+            continue;
+        }
+        entries.push(DirEntry {
+            ino: 0,
+            file_type: DT_DIR,
+            name: String::from(child),
+        });
+    }
+
+    Ok(entries)
 }
 
 /// Create a background stdin: a pipe read-end whose write end is immediately
@@ -457,9 +524,10 @@ pub fn pipe() -> Result<(u32, u32), SyscallError> {
     ));
 
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let fd_table = unsafe { &mut *task.process.fd_table.get() };
-    let read_fd = fd_table.insert(read_file);
-    let write_fd = fd_table.insert(write_file);
+    let (read_fd, write_fd) = {
+        let mut fd_table = task.process.fd_table.lock();
+        (fd_table.insert(read_file), fd_table.insert(write_file))
+    };
 
     Ok((read_fd, write_fd))
 }
@@ -467,15 +535,20 @@ pub fn pipe() -> Result<(u32, u32), SyscallError> {
 /// Duplicate a file descriptor (POSIX dup).
 pub fn dup(old_fd: u32) -> Result<u32, SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let fd_table = unsafe { &mut *task.process.fd_table.get() };
-    fd_table.duplicate(old_fd)
+    let new_fd = task.process.fd_table.lock().duplicate(old_fd)?;
+    Ok(new_fd)
 }
 
 /// Duplicate a file descriptor to a specific number (POSIX dup2).
+///
+/// The descriptor previously stored at `new_fd` (if any) is returned and
+/// dropped by the caller after the table lock is released, because its
+/// `Drop` may close a scheme handle (possibly blocking).
 pub fn dup2(old_fd: u32, new_fd: u32) -> Result<u32, SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let fd_table = unsafe { &mut *task.process.fd_table.get() };
-    fd_table.duplicate_to(old_fd, new_fd)
+    let replaced = task.process.fd_table.lock().duplicate_to(old_fd, new_fd)?;
+    drop(replaced);
+    Ok(new_fd)
 }
 
 /// Read all remaining bytes from a file descriptor.
@@ -572,12 +645,11 @@ pub fn sys_faccessat(
 
     let abs = if dir_fd == AT_FDCWD as u64 {
         let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-        let cwd = unsafe { (&*task.process.cwd.get()).clone() };
+        let cwd = task.process.cwd.lock().clone();
         resolve_path(&raw, &cwd)
     } else {
         let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-        let fd_table = unsafe { &*task.process.fd_table.get() };
-        let dir_file = fd_table.get(dir_fd as u32)?;
+        let dir_file = task.process.fd_table.lock().get(dir_fd as u32)?;
         let dir_path = dir_file.path();
         resolve_path(&raw, dir_path)
     };
@@ -701,8 +773,7 @@ pub fn sys_write(fd: u32, buf_ptr: u64, buf_len: u64) -> Result<u64, SyscallErro
     if fd == 1 || fd == 2 {
         let use_console = match current_task_clone() {
             Some(t) => {
-                let fd_table = unsafe { &*t.process.fd_table.get() };
-                !fd_table.contains(fd)
+                !t.process.fd_table.lock().contains(fd)
             }
             None => true,
         };
@@ -735,6 +806,33 @@ pub fn sys_write(fd: u32, buf_ptr: u64, buf_len: u64) -> Result<u64, SyscallErro
                 total_written += n;
             }
             return Ok(total_written as u64);
+        }
+    }
+
+    // Device frames must reach the scheme in one piece: copy the complete
+    // user buffer and issue a single write instead of the 4 KiB chunk loop.
+    if buf_len <= MAX_ATOMIC_DEVICE_WRITE {
+        if let Some(task) = current_task_clone() {
+            // SAFETY: syscall context; the fd table belongs to the current task.
+            if let Ok(file) = task.process.fd_table.lock().get(fd) {
+                let flags = file.flags();
+                if flags.contains(FileFlags::DEVICE) && flags.contains(FileFlags::CHUNK_WRITE) {
+                    let len = buf_len as usize;
+                    let user = UserSliceRead::new(buf_ptr, len)?;
+                    // Device frames can legitimately be large, but this is
+                    // still userspace-controlled: never let an unchecked
+                    // `vec![0; len]` abort the kernel on allocation failure.
+                    let mut kbuf = alloc::vec::Vec::new();
+                    kbuf.try_reserve_exact(len)
+                        .map_err(|_| SyscallError::OutOfMemory)?;
+                    kbuf.resize(len, 0);
+                    if user.copy_to(&mut kbuf) != len {
+                        return Err(SyscallError::Fault);
+                    }
+                    let n = write(fd, &kbuf)?;
+                    return Ok(n as u64);
+                }
+            }
         }
     }
 
@@ -819,7 +917,12 @@ pub fn sys_getdents(fd: u32, buf_ptr: u64, buf_len: u64) -> Result<u64, SyscallE
             break;
         }
 
-        let user = UserSliceWrite::new(buf_ptr + offset as u64, entry_size)?;
+        let user = UserSliceWrite::new(
+            buf_ptr
+                .checked_add(offset as u64)
+                .ok_or(SyscallError::Fault)?,
+            entry_size,
+        )?;
         let mut kbuf = [0u8; 268];
         kbuf[0..8].copy_from_slice(&entry.ino.to_le_bytes());
         kbuf[8] = entry.file_type;
@@ -866,20 +969,45 @@ pub fn sys_dup2(old_fd: u32, new_fd: u32) -> Result<u64, SyscallError> {
 /// If `path_len` is 0 the string is assumed to be NUL-terminated up to 4096 bytes.
 fn read_user_path(path_ptr: u64, path_len: u64) -> Result<alloc::string::String, SyscallError> {
     const MAX_PATH: usize = 4096;
-    let len = if path_len == 0 || path_len as usize > MAX_PATH {
+    let limit = if path_len == 0 {
         MAX_PATH
+    } else if path_len as usize > MAX_PATH {
+        return Err(SyscallError::InvalidArgument);
     } else {
         path_len as usize
     };
-    let user = UserSliceRead::new(path_ptr, len)?;
-    let bytes = user.read_to_vec();
-    // Trim at first NUL byte if present.
-    let trimmed = bytes.split(|&b| b == 0).next().unwrap_or(&bytes);
-    if trimmed.is_empty() {
+
+    // Copy page by page, stopping at the first NUL. Reading in page-sized
+    // chunks (rather than one 4096-byte slice) means a short NUL-terminated
+    // string at the end of a mapping no longer faults just because the bytes
+    // after the NUL are unmapped.
+    let mut bytes = alloc::vec::Vec::with_capacity(limit.min(64));
+    let mut tmp = [0u8; MAX_PATH];
+    let mut off = 0usize;
+    while off < limit {
+        let addr = path_ptr
+            .checked_add(off as u64)
+            .ok_or(SyscallError::Fault)?;
+        let page_remaining = 4096 - (addr % 4096) as usize;
+        let chunk = core::cmp::min(page_remaining, limit - off);
+        let user = UserSliceRead::new(addr, chunk)?;
+        let n = user.copy_to(&mut tmp[..chunk]);
+        if n == 0 {
+            break;
+        }
+        if let Some(pos) = tmp[..n].iter().position(|&b| b == 0) {
+            bytes.extend_from_slice(&tmp[..pos]);
+            break;
+        }
+        bytes.extend_from_slice(&tmp[..n]);
+        off += n;
+    }
+
+    if bytes.is_empty() {
         return Err(SyscallError::InvalidArgument);
     }
-    core::str::from_utf8(trimmed)
-        .map(|s| alloc::string::String::from(s))
+    core::str::from_utf8(&bytes)
+        .map(alloc::string::String::from)
         .map_err(|_| SyscallError::InvalidArgument)
 }
 
@@ -900,7 +1028,7 @@ fn resolve_for_syscall(
     }
     let raw = read_user_path(path_ptr, path_len)?;
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let cwd = unsafe { (&*task.process.cwd.get()).clone() };
+    let cwd = task.process.cwd.lock().clone();
     let abs = resolve_path(&raw, &cwd);
     crate::silo::enforce_path_for_current_task(&abs, want_read, want_write, want_execute)?;
     Ok(abs)
@@ -951,10 +1079,14 @@ pub fn sys_chdir(path_ptr: u64, path_len: u64) -> Result<u64, SyscallError> {
 
     let (scheme, rel) = mount::resolve(&abs)?;
     let res = scheme.open(&rel, OpenFlags::READ | OpenFlags::DIRECTORY)?;
+    if !res.flags.contains(FileFlags::DIRECTORY) {
+        let _ = scheme.close(res.file_id);
+        return Err(SyscallError::NotADirectory);
+    }
     let _ = scheme.close(res.file_id);
 
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    unsafe { *task.process.cwd.get() = abs };
+    *task.process.cwd.lock() = abs;
     Ok(0)
 }
 
@@ -962,11 +1094,10 @@ pub fn sys_chdir(path_ptr: u64, path_len: u64) -> Result<u64, SyscallError> {
 pub fn sys_fchdir(fd: u32) -> Result<u64, SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     let path = {
-        let fd_table = unsafe { &*task.process.fd_table.get() };
-        let file = fd_table.get(fd)?;
+        let file = task.process.fd_table.lock().get(fd)?;
         alloc::string::String::from(file.path())
     };
-    unsafe { *task.process.cwd.get() = path };
+    *task.process.cwd.lock() = path;
     Ok(0)
 }
 
@@ -976,7 +1107,7 @@ pub fn sys_getcwd(buf_ptr: u64, buf_len: u64) -> Result<u64, SyscallError> {
         return Err(SyscallError::InvalidArgument);
     }
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let cwd = unsafe { (&*task.process.cwd.get()).clone() };
+    let cwd = task.process.cwd.lock().clone();
     let bytes = cwd.as_bytes();
     let needed = bytes.len() + 1;
     if needed > buf_len as usize {
@@ -1101,6 +1232,62 @@ pub fn sys_chmod(path_ptr: u64, path_len: u64, mode: u64) -> Result<u64, Syscall
     Ok(0)
 }
 
+/// Set access/modification times of a path. See [`Scheme::utimens`].
+pub fn utimens(
+    path: &str,
+    atime: scheme::TimeSpec,
+    mtime: scheme::TimeSpec,
+) -> Result<(), SyscallError> {
+    let (scheme, relative_path) = mount::resolve(path)?;
+    scheme.utimens(&relative_path, atime, mtime)
+}
+
+/// SYS_UTIMENSAT (469): Set file access and modification times by path.
+///
+/// `times_ptr` points to `[TimeSpec; 2]` (atime, mtime); `0` means "both now".
+pub fn sys_utimensat(
+    path_ptr: u64,
+    path_len: u64,
+    times_ptr: u64,
+    flags: u64,
+) -> Result<u64, SyscallError> {
+    use scheme::{UTIME_NOW, UTIME_OMIT};
+    if flags != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let abs = resolve_for_syscall(path_ptr, path_len, false, true, false)?;
+
+    let now = |ns: u32| scheme::TimeSpec {
+        tv_sec: 0,
+        tv_nsec: ns as i64,
+    };
+    let (atime, mtime) = if times_ptr == 0 {
+        (now(UTIME_NOW), now(UTIME_NOW))
+    } else {
+        let sz = core::mem::size_of::<scheme::TimeSpec>();
+        let a = UserSliceRead::new(times_ptr, sz)?
+            .read_val::<scheme::TimeSpec>()
+            .map_err(|_| SyscallError::Fault)?;
+        let m = UserSliceRead::new(
+            times_ptr
+                .checked_add(sz as u64)
+                .ok_or(SyscallError::Fault)?,
+            sz,
+        )?
+        .read_val::<scheme::TimeSpec>()
+        .map_err(|_| SyscallError::Fault)?;
+        for t in [&a, &m] {
+            let special = t.tv_nsec == UTIME_NOW as i64 || t.tv_nsec == UTIME_OMIT as i64;
+            if !special && !(0..1_000_000_000).contains(&t.tv_nsec) {
+                return Err(SyscallError::InvalidArgument);
+            }
+        }
+        (a, m)
+    };
+    utimens(&abs, atime, mtime)?;
+    Ok(0)
+}
+
 /// SYS_TRUNCATE (454): Truncate file to given length.
 pub fn sys_truncate(path_ptr: u64, path_len: u64, length: u64) -> Result<u64, SyscallError> {
     let abs = resolve_for_syscall(path_ptr, path_len, false, true, false)?;
@@ -1126,8 +1313,7 @@ pub fn sys_pread(fd: u32, buf_ptr: u64, buf_len: u64, offset: u64) -> Result<u64
         return Ok(0);
     }
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let fd_table = unsafe { &*task.process.fd_table.get() };
-    let file = fd_table.get(fd)?;
+    let file = task.process.fd_table.lock().get(fd)?;
     let mut kbuf = [0u8; 4096];
     let mut total = 0usize;
     let mut off = offset;
@@ -1159,8 +1345,7 @@ pub fn sys_pwrite(fd: u32, buf_ptr: u64, buf_len: u64, offset: u64) -> Result<u6
         return Ok(0);
     }
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let fd_table = unsafe { &*task.process.fd_table.get() };
-    let file = fd_table.get(fd)?;
+    let file = task.process.fd_table.lock().get(fd)?;
     let mut kbuf = [0u8; 4096];
     let mut total = 0usize;
     let mut off = offset;
@@ -1255,7 +1440,7 @@ pub fn init() {
     // Must be mounted before any other scheme so that longest-prefix resolution
     // falls back to "/" for paths not covered by a more specific mount point.
     let rootfs = alloc::sync::Arc::new(RamfsScheme::new());
-    if let Err(e) = mount::mount("/", rootfs.clone()) {
+    if let Err(e) = mount::mount("/", rootfs.clone(), None) {
         log::error!("[VFS] Failed to mount /: {:?}", e);
     } else {
         // Populate the standard POSIX directory skeleton.
@@ -1310,7 +1495,7 @@ pub fn init() {
         let host = crate::arch::cpuid::host();
         // VFS initializes before SMP/percpu registration is complete.
         // Expose at least 1 CPU (BSP) instead of showing 0.
-        let cpu_count = crate::arch::percpu::get_cpu_count().max(1);
+        let cpu_count = crate::arch::percpu::online_count().max(1);
 
         let count_s = Box::leak(
             alloc::format!("{}\n", cpu_count)
@@ -1362,7 +1547,11 @@ pub fn init() {
     {
         let cpu_count = crate::arch::percpu::get_cpu_count().max(1);
         let register_cpu_value = |path: &str, value: &str| {
-            let bytes = Box::leak(alloc::format!("{}\n", value).into_bytes().into_boxed_slice());
+            let bytes = Box::leak(
+                alloc::format!("{}\n", value)
+                    .into_bytes()
+                    .into_boxed_slice(),
+            );
             kernel_scheme.register(path, bytes.as_ptr(), bytes.len());
         };
 
@@ -1377,7 +1566,7 @@ pub fn init() {
     let kernel_scheme = Arc::new(kernel_scheme);
 
     // Mount /sys
-    if let Err(e) = mount::mount("/sys", kernel_scheme.clone()) {
+    if let Err(e) = mount::mount("/sys", kernel_scheme.clone(), None) {
         log::error!("[VFS] Failed to mount /sys: {:?}", e);
     } else {
         log::info!("[VFS] Mounted /sys (kernel scheme)");
@@ -1391,7 +1580,7 @@ pub fn init() {
         log::info!("[VFS] Registered proc scheme");
     }
 
-    if let Err(e) = mount::mount("/proc", proc_scheme) {
+    if let Err(e) = mount::mount("/proc", proc_scheme, None) {
         log::error!("[VFS] Failed to mount /proc: {:?}", e);
     } else {
         log::info!("[VFS] Mounted /proc (procfs)");
@@ -1399,14 +1588,14 @@ pub fn init() {
 
     // Mount /thread : Plan 9 style thread control files (ThreadsScheme)
     let threads = Arc::new(threads_scheme::ThreadsScheme::new());
-    if let Err(e) = mount::mount("/thread", threads) {
+    if let Err(e) = mount::mount("/thread", threads, None) {
         log::error!("[VFS] Failed to mount /thread: {:?}", e);
     } else {
         log::info!("[VFS] Mounted /thread (threads scheme)");
     }
 
     let ipc_scheme = Arc::new(ipcfs::IpcControlScheme::new());
-    if let Err(e) = mount::mount("/ipc", ipc_scheme) {
+    if let Err(e) = mount::mount("/ipc", ipc_scheme, None) {
         log::error!("[VFS] Failed to mount /ipc: {:?}", e);
     } else {
         log::info!("[VFS] Mounted /ipc (kernel ipc control scheme)");
@@ -1416,15 +1605,31 @@ pub fn init() {
     // The scheme is registered regardless of whether a disk is present:
     // device files appear dynamically when the hardware is available.
     let dev_scheme = Arc::new(BlkDevScheme::new());
-    if let Err(e) = mount::mount("/dev", dev_scheme) {
+    if let Err(e) = mount::mount("/dev", dev_scheme, None) {
         log::error!("[VFS] Failed to mount /dev: {:?}", e);
     } else {
         log::info!("[VFS] Mounted /dev (block-device scheme)");
     }
 
+    // Display scheme (/dev/vasistas) : registered by the framebuffer init, but
+    // mount it here as a safety net (ordering between FB and VFS init is not
+    // guaranteed, and a duplicate mount is harmless).
+    //
+    // Two outcomes are expected and silent:
+    //   - AlreadyExists : framebuffer init already mounted it;
+    //   - BadHandle     : the "vasistas" scheme is not registered yet, which is
+    //                     the normal case here : framebuffer init runs later and
+    //                     performs the authoritative register + mount.
+    // Anything else is a real failure worth a warning.
+    match mount_scheme("vasistas", "/dev/vasistas") {
+        Ok(()) => log::info!("[VFS] Mounted /dev/vasistas (vasistas scheme)"),
+        Err(SyscallError::AlreadyExists) | Err(SyscallError::BadHandle) => {}
+        Err(e) => log::warn!("[VFS] /dev/vasistas not mounted: {:?}", e),
+    }
+
     // Console scheme (/dev/console) : backs stdin/stdout/stderr for ELF processes
     let console = console_scheme::init_console_scheme();
-    if let Err(e) = mount::mount("/dev/console", console) {
+    if let Err(e) = mount::mount("/dev/console", console, None) {
         log::error!("[VFS] Failed to mount /dev/console: {:?}", e);
     } else {
         log::info!("[VFS] Mounted /dev/console (serial + keyboard)");
@@ -1436,10 +1641,35 @@ pub fn init() {
 
     // Input scheme (/dev/input) : raw keyboard and mouse events for userspace Input Server
     let input_scheme = Arc::new(input_scheme::InputScheme::new());
-    if let Err(e) = mount::mount("/dev/input", input_scheme) {
+    if let Err(e) = mount::mount("/dev/input", input_scheme, None) {
         log::error!("[VFS] Failed to mount /dev/input: {:?}", e);
     } else {
         log::info!("[VFS] Mounted /dev/input (raw keyboard + mouse events)");
+    }
+
+    // Bluetooth HCI scheme (`/dev/bt`). The USB probe may already have
+    // registered it before `/dev` existed, so this call is idempotent and
+    // retries the mount.
+    bt_scheme::init_bt_scheme();
+
+    // Kernel boot log ring (`/dev/log`). The serial hook fills the ring from
+    // the first formatted log record, so a late daemon can replay boot output.
+    if let Err(e) = log_scheme::init_log_scheme() {
+        log::warn!("[VFS] /dev/log not mounted: {:?}", e);
+    }
+
+    // s9vm diagnostic view (`/dev/vmm`), read-only: mirrors the engine state
+    // for userland tools without exposing any control operation.
+    if let Err(e) = vmm_scheme::init_vmm_scheme() {
+        log::warn!("[VFS] /dev/vmm not mounted: {:?}", e);
+    }
+
+    // s9vm guest network relay (`/dev/vmm-net`): one directory per world with
+    // `<id>/{tx,rx,info}`; frame boundaries are preserved in both directions.
+    // `/net` is the host network namespace (userspace strate) and is left
+    // untouched.
+    if let Err(e) = vmm_net_scheme::init_vmm_net_scheme() {
+        log::warn!("[VFS] /dev/vmm-net not mounted: {:?}", e);
     }
 
     log::info!("[VFS] VFS ready");

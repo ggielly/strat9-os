@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! RISC-V facade re-exports (mirrors the x86_64 `facade` surface).
 //!
 //! Everything the neutral kernel code reaches via `crate::arch::*`.
@@ -36,45 +58,52 @@ pub mod vga {
 }
 
 // ---------------------------------------------------------------------------
-// Per-CPU data: backed by `arch/riscv64/percpu.rs` (`sscratch` holds the
-// PerCpu pointer while in S-mode).
+// Transitional per-cpu stub. Real implementation via sscratch: jalon R2.5.
 // ---------------------------------------------------------------------------
 pub mod percpu {
     pub use super::MAX_CPUS;
-    use crate::arch::riscv64::percpu as hw;
 
     pub fn current_cpu_index() -> usize {
-        hw::current_cpu_index()
+        0
     }
     pub fn current_cpu_index_fast() -> usize {
-        hw::current_cpu_index_fast()
+        0
     }
     pub fn cpu_count() -> usize {
-        hw::cpu_count()
+        1
     }
     pub fn get_cpu_count() -> usize {
-        hw::get_cpu_count()
+        1
     }
-    pub fn init_boot_cpu(hartid: u32) -> usize {
-        hw::init_boot_cpu(hartid)
+    pub fn init_boot_cpu(_hartid: u32) -> usize {
+        0
     }
-    pub fn init_gs_base(idx: usize) {
-        hw::init_gs_base(idx)
+    pub fn init_gs_base(_idx: usize) {}
+    pub fn set_kernel_rsp_current(_rsp: u64) {}
+    pub fn mark_tlb_ready_current() {}
+    pub fn tlb_ready(_index: usize) -> bool {
+        true
     }
-    pub fn set_kernel_rsp_current(rsp: u64) {
-        hw::set_kernel_rsp_current(rsp)
+    pub fn set_signal_pending_current_for_task(_task_id: u64) {}
+    pub fn set_signal_pending_for_cpu(_cpu: usize, _task_id: u64) {}
+    pub fn take_signal_hint_current() -> Option<u64> {
+        None
     }
-    pub fn mark_tlb_ready_current() {
-        hw::mark_tlb_ready_current()
+    pub fn restore_signal_hint_current(_task_id: u64) {}
+    pub fn clear_signal_hint_for_task(_task_id: u64) {}
+    pub fn is_online(index: usize) -> bool {
+        index == 0
     }
-    pub fn tlb_ready(index: usize) -> bool {
-        hw::tlb_ready(index)
+    pub fn online_count() -> usize {
+        1
     }
-    pub fn set_signal_pending_current() {
-        hw::set_signal_pending_current()
-    }
-    pub fn test_and_clear_signal_pending_current() -> bool {
-        hw::test_and_clear_signal_pending_current()
+    pub fn online_cpu_indices(out: &mut [usize]) -> usize {
+        if out.is_empty() {
+            0
+        } else {
+            out[0] = 0;
+            1
+        }
     }
     pub fn apic_id_by_cpu_index(index: usize) -> Option<u32> {
         if index == 0 {
@@ -96,7 +125,7 @@ pub mod percpu {
         true
     }
     pub fn cpu_index_from_gs() -> usize {
-        hw::current_cpu_index()
+        0
     }
 }
 
@@ -209,12 +238,11 @@ pub mod mouse_ready_marker {}
 
 pub mod keyboard {
     pub fn inject_hid_scancode(_sc: u8) {}
-    pub const KEY_LEFT: u8 = 0x82;
-    pub const KEY_RIGHT: u8 = 0x83;
-    pub const KEY_UP: u8 = 0x80;
-    pub const KEY_DOWN: u8 = 0x81;
-    pub const KEY_HOME: u8 = 0x84;
-    pub const KEY_END: u8 = 0x85;
+    pub use strat9_keymap::{KEY_DOWN, KEY_END, KEY_HOME, KEY_LEFT, KEY_RIGHT, KEY_UP};
+    pub fn read_raw() -> Option<u8> {
+        None
+    }
+    pub fn flush_raw() {}
     pub fn init() {}
     pub fn read_char() -> Option<u8> {
         crate::arch::serial::getc()
@@ -250,10 +278,7 @@ pub mod mouse {
 
 pub mod syscall {
     pub fn init() {}
-    /// Record the kernel stack top used by the U-mode trap entry.
-    pub fn set_kernel_rsp(rsp: u64) {
-        crate::arch::riscv64::percpu::set_kernel_rsp_current(rsp)
-    }
+    pub fn set_kernel_rsp(_rsp: u64) {}
 }
 
 pub mod keyboard_layout {
@@ -315,6 +340,11 @@ pub mod pci_full {
     }
     pub fn all_devices() -> alloc::vec::Vec<PciDevice> {
         alloc::vec::Vec::new()
+    }
+
+    /// RISC-V PCI hotplug is not wired yet.
+    pub fn rescan() -> usize {
+        0
     }
     pub fn invalidate_cache() {}
     pub fn probe_all(_crit: ProbeCriteria) -> alloc::vec::Vec<PciDevice> {
@@ -552,6 +582,9 @@ pub mod idt {
         pub next_rsp: u64,
         pub old_fpu: *mut u8,
         pub new_fpu: *const u8,
+        pub old_xcr0: u64,
+        pub new_xcr0: u64,
+        pub use_xsave: u64,
     }
 }
 

@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! IPC Port : a kernel-managed message queue with blocking send/recv.
 //!
 //! Each port has a bounded FIFO queue of `IpcMessage`s. Senders block if
@@ -49,6 +71,8 @@ pub enum IpcError {
     PortDestroyed,
     #[error("port queue full")]
     WouldBlock,
+    #[error("operation timed out")]
+    TimedOut,
     #[error("interrupted by signal")]
     Interrupted,
 }
@@ -88,7 +112,17 @@ impl Port {
     /// Returns `Err(IpcError::PortDestroyed)` if the port is destroyed while
     /// the sender is blocked.
     pub fn send(&self, msg: IpcMessage) -> Result<(), IpcError> {
-        let result = self.send_waitq.wait_until(|| {
+        self.send_deadline(msg, None)
+    }
+
+    /// Send a message, giving up at `deadline_ns` on the scheduler clock.
+    ///
+    /// `None` waits forever. On expiry the caller is removed from the wait
+    /// queue (the deadline mechanism wakes it, then `wait_until_deadline`
+    /// unregisters it) and [`IpcError::TimedOut`] is returned, so a missing
+    /// receiver cannot block a sender forever.
+    pub fn send_deadline(&self, msg: IpcMessage, deadline_ns: Option<u64>) -> Result<(), IpcError> {
+        let result = self.send_waitq.wait_until_deadline(deadline_ns, || {
             // P2 fix: check for pending signals to avoid livelock.
             if crate::process::signal::has_pending_signals() {
                 return Some(Err(IpcError::Interrupted));
@@ -101,6 +135,7 @@ impl Port {
                 Err(_) => None,
             }
         });
+        let result = result.unwrap_or(Err(IpcError::TimedOut));
         if result.is_ok() {
             self.recv_waitq.wake_one();
         }
@@ -113,7 +148,17 @@ impl Port {
     /// Returns `Err(IpcError::PortDestroyed)` if the port is destroyed while
     /// the receiver is blocked.
     pub fn recv(&self) -> Result<IpcMessage, IpcError> {
-        let result = self.recv_waitq.wait_until(|| {
+        self.recv_deadline(None)
+    }
+
+    /// Receive a message, giving up at `deadline_ns` on the scheduler clock.
+    ///
+    /// `None` waits forever. On expiry the caller is unregistered and
+    /// [`IpcError::TimedOut`] is returned; a message that arrived at the
+    /// same instant is still preferred (the condition is re-checked once
+    /// after the deadline).
+    pub fn recv_deadline(&self, deadline_ns: Option<u64>) -> Result<IpcMessage, IpcError> {
+        let result = self.recv_waitq.wait_until_deadline(deadline_ns, || {
             if let Some(msg) = self.queue.pop() {
                 return Some(Ok(msg));
             }
@@ -126,6 +171,7 @@ impl Port {
             }
             None
         });
+        let result = result.unwrap_or(Err(IpcError::TimedOut));
         if result.is_ok() {
             self.send_waitq.wake_one();
         }
@@ -137,6 +183,9 @@ impl Port {
     /// Returns `Ok(())` if the message was queued,
     /// or `Err(WouldBlock)` if the queue is full.
     pub fn try_send(&self, msg: IpcMessage) -> Result<(), IpcError> {
+        if self.destroyed.load(Ordering::Acquire) {
+            return Err(IpcError::PortDestroyed);
+        }
         match self.queue.push(msg) {
             Ok(()) => {
                 self.recv_waitq.wake_one();
@@ -250,7 +299,10 @@ pub fn destroy_port(id: PortId, caller: TaskId) -> Result<(), IpcError> {
 /// recv'd a message but died before calling reply(), the caller task
 /// remains stuck. Servers should handle their own graceful shutdown.
 pub fn cleanup_ports_for_task(owner: TaskId) {
+    // Two directions: calls whose server is dying (wake the callers with an
+    // error) and calls made *by* the dying task (remove their slots).
     super::reply::cancel_replies_waiting_on(owner);
+    super::reply::cancel_replies_of(owner);
 
     let owned: alloc::vec::Vec<Arc<Port>> = {
         let mut registry = PORTS.lock();

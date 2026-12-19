@@ -1,10 +1,34 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Silo manager (kernel-side, minimal mechanisms only)
 //!
 //! This module provides the core kernel structures and syscalls
 //! to create and manage silos. Policy lives in userspace (silo admin).
 
 mod memory_account;
-pub(crate) use memory_account::SiloMemoryAccount;
+pub(crate) use memory_account::{IpcResource, SiloMemoryAccount};
+pub mod grant;
+use grant::GrantEntry;
 
 use crate::{
     capability::{get_capability_manager, CapId, CapPermissions, Capability, ResourceType},
@@ -12,18 +36,17 @@ use crate::{
     ipc::port::{self, PortId},
     memory::{UserSliceRead, UserSliceWrite},
     process::{current_task_clone, task::Task, TaskId},
-    sync::{FixedQueue, RwLock, SpinLock},
+    sync::{FixedQueue, SpinLock},
     syscall::error::SyscallError,
 };
 use alloc::{
-    borrow::Cow,
     boxed::Box,
     collections::{BTreeMap, BTreeSet},
     string::{String, ToString},
     sync::Arc,
     vec::Vec,
 };
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 use heapless::Vec as HVec;
 
 // ============================================================================
@@ -122,11 +145,6 @@ impl OctalMode {
             && (self.registry.bits() & !other.registry.bits() == 0)
     }
 
-    /// Returns true when no permission bit is set.
-    pub const fn is_empty(&self) -> bool {
-        self.control.is_empty() && self.hardware.is_empty() && self.registry.is_empty()
-    }
-
     /// Performs the pledge operation.
     pub fn pledge(&mut self, new_mode: OctalMode) -> Result<(), SyscallError> {
         if !new_mode.is_subset_of(self) {
@@ -137,29 +155,32 @@ impl OctalMode {
     }
 }
 
+/// Encode a typed octal mode back into the raw ABI `u16` layout.
+const fn mode_bits(mode: &OctalMode) -> u16 {
+    ((mode.control.bits() as u16) << 6)
+        | ((mode.hardware.bits() as u16) << 3)
+        | (mode.registry.bits() as u16)
+}
+
 /// Performs the sys silo pledge operation.
 pub fn sys_silo_pledge(mode_val: u64) -> Result<u64, SyscallError> {
     let new_mode = OctalMode::from_octal(mode_val as u16);
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
 
-    let mut mgr = SILO_MANAGER.write();
+    let mut mgr = SILO_MANAGER.lock();
     if let Some(silo_id) = mgr.silo_for_task(task.id) {
         if let Ok(silo) = mgr.get_mut(silo_id) {
             silo.mode.pledge(new_mode)?;
-            // Keep the raw ABI view in sync (snapshots and sandbox checks
-            // read config.mode; kernel_pledge_silo does the same).
-            silo.config.mode = (mode_val & 0o777) as u16;
+            // Keep the raw ABI view in sync with the typed mode so out-of-range
+            // input bits are dropped (same encoding as sys_silo_enter_sandbox).
+            let derived = mode_bits(&silo.mode);
+            silo.config.mode = derived;
 
-            // Publish the event only after the registry guard is gone:
-            // SILO_MANAGER -> SILO_EVENTS is the only allowed order and the
-            // two are never held together here.
-            let seq = silo.stats.record(SiloEventKind::Updated);
-            drop(mgr);
-            push_event(SiloEvent {
+            mgr.push_event(SiloEvent {
                 silo_id: silo_id as u64,
-                seq,
                 kind: SiloEventKind::Updated,
-                data0: mode_val,
+                _pad: 0,
+                data0: derived as u64,
                 data1: 0,
                 tick: crate::process::scheduler::ticks(),
             });
@@ -186,7 +207,7 @@ pub fn sys_silo_unveil(
         return Err(SyscallError::InvalidArgument);
     }
     let user = UserSliceRead::new(path_ptr, len)?;
-    let raw = user.read_to_vec();
+    let raw = user.read_to_vec()?;
     let path = core::str::from_utf8(&raw).map_err(|_| SyscallError::InvalidArgument)?;
     if path.is_empty() || !path.starts_with('/') || path.as_bytes().iter().any(|b| *b == 0) {
         return Err(SyscallError::InvalidArgument);
@@ -194,67 +215,71 @@ pub fn sys_silo_unveil(
     let path = normalize_unveil_path(path)?;
     let rights = UnveilRights::from_bits(rights_bits)?;
 
-    // Encode rights in the event the same way `silo info` displays unveil
-    // rules: read = 4, write = 2, execute = 1.
-    let rights_enc = ((rights.read as u64) << 2) | ((rights.write as u64) << 1) | rights.execute as u64;
-
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    // Collect the event data under the registry lock, publish after release:
-    // SILO_MANAGER -> SILO_EVENTS is the only allowed order and the two are
-    // never held together.
-    let (silo_id, seq, rule_count) = {
-        let mut mgr = SILO_MANAGER.write();
-        let silo_id = mgr.silo_for_task(task.id).ok_or(SyscallError::BadHandle)?;
-        let silo = mgr.get_mut(silo_id)?;
-        // A sandbox is a one-way door: no new path grants (and no rule changes)
-        // may be accepted afterwards, even from the silo itself.
-        if silo.sandboxed {
+    let mut mgr = SILO_MANAGER.lock();
+    let silo_id = mgr.silo_for_task(task.id).ok_or(SyscallError::BadHandle)?;
+    let silo = mgr.get_mut(silo_id)?;
+
+    if silo.unveil_locked {
+        log::warn!(
+            "[silo] unveil denied: sid={} is sandboxed/pledged, path='{}'",
+            silo_id,
+            path
+        );
+        return Err(SyscallError::PermissionDenied);
+    }
+    // No widening: a new rule may only grant rights already available on this
+    // exact path via the most specific existing rule (longest-prefix match).
+    // While no rule exists the silo is "open" (unchanged initial semantics).
+    if !silo.unveil_rules.is_empty() {
+        let effective = match most_specific_unveil_rule(&silo.unveil_rules, &path) {
+            Some(rule) => rule.rights,
+            None => {
+                log::warn!(
+                    "[silo] unveil denied: sid={} path='{}' not covered by existing rules",
+                    silo_id,
+                    path
+                );
+                return Err(SyscallError::PermissionDenied);
+            }
+        };
+        if !rights.is_subset_of(&effective) {
+            log::warn!(
+                "[silo] unveil escalation denied: sid={} path='{}' requested={:?} effective={:?}",
+                silo_id,
+                path,
+                rights,
+                effective
+            );
             return Err(SyscallError::PermissionDenied);
         }
-
-        if let Some(rule) = silo
-            .unveil_rules
-            .iter_mut()
-            .find(|r| r.path.as_ref() == path.as_ref())
-        {
-            rule.rights = rule.rights.intersect(rights);
-        } else {
-            if silo.unveil_rules.len() >= MAX_UNVEIL_RULES {
-                return Err(SyscallError::QueueFull);
-            }
-            // Pre-validated: len() < MAX_UNVEIL_RULES, push cannot fail.
-            let _ = silo.unveil_rules.push(UnveilRule {
-                path: Arc::from(path.as_ref()),
-                rights,
-            });
-        }
-        let seq = silo.stats.record(SiloEventKind::Updated);
-        (silo_id, seq, silo.unveil_rules.len() as u64)
-    };
-    push_event(SiloEvent {
-        silo_id: silo_id as u64,
-        seq,
-        kind: SiloEventKind::Updated,
-        data0: rights_enc,
-        data1: rule_count,
-        tick: crate::process::scheduler::ticks(),
-    });
+    }
+    if let Some(rule) = silo.unveil_rules.iter_mut().find(|r| r.path == path) {
+        rule.rights = rule.rights.intersect(rights);
+        return Ok(0);
+    }
+    if silo.unveil_rules.len() >= MAX_UNVEIL_RULES {
+        return Err(SyscallError::QueueFull);
+    }
+    // Pre-validated: len() < MAX_UNVEIL_RULES, push cannot fail.
+    let _ = silo.unveil_rules.push(UnveilRule { path, rights });
     Ok(0)
 }
 
 /// Performs the sys silo enter sandbox operation.
 pub fn sys_silo_enter_sandbox() -> Result<u64, SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let mut mgr = SILO_MANAGER.write();
+    let mut mgr = SILO_MANAGER.lock();
     let silo_id = mgr.silo_for_task(task.id).ok_or(SyscallError::BadHandle)?;
     let silo = mgr.get_mut(silo_id)?;
     if silo.sandboxed {
         return Ok(0);
     }
     silo.sandboxed = true;
+    // OpenBSD semantics: no further unveil once sandboxed/pledged.
+    silo.unveil_locked = true;
     silo.mode.registry = RegistryMode::empty();
-    silo.config.mode =
-        ((silo.mode.control.bits() as u16) << 6) | ((silo.mode.hardware.bits() as u16) << 3);
+    silo.config.mode = mode_bits(&silo.mode);
     Ok(0)
 }
 
@@ -263,8 +288,6 @@ pub fn sys_silo_enter_sandbox() -> Result<u64, SyscallError> {
 /// Requires silo-admin capability. The label must be non-empty, at most 31
 /// bytes, and contain ONLY ASCII alphanumeric characters, `-`, `_`, or `.`.
 pub fn sys_silo_rename(handle: u64, label_ptr: u64, label_len: u64) -> Result<u64, SyscallError> {
-    // Renaming is metadata management, not spawning or stopping: LIST.
-    enforce_control_for_current_task(ControlMode::LIST)?;
     require_silo_admin()?;
     const MAX_LABEL: usize = 31;
     let len = label_len as usize;
@@ -272,13 +295,13 @@ pub fn sys_silo_rename(handle: u64, label_ptr: u64, label_len: u64) -> Result<u6
         return Err(SyscallError::InvalidArgument);
     }
     let user_slice = UserSliceRead::new(label_ptr, len)?;
-    let raw = user_slice.read_to_vec();
+    let raw = user_slice.read_to_vec()?;
     let label = core::str::from_utf8(&raw).map_err(|_| SyscallError::InvalidArgument)?;
     if !is_valid_label(label) {
         return Err(SyscallError::InvalidArgument);
     }
     let silo_id = resolve_silo_handle(handle, CapPermissions::read_write())?;
-    let mut mgr = SILO_MANAGER.write();
+    let mut mgr = SILO_MANAGER.lock();
     // Reject if another silo already owns this label.
     if mgr
         .silos
@@ -288,11 +311,6 @@ pub fn sys_silo_rename(handle: u64, label_ptr: u64, label_len: u64) -> Result<u6
         return Err(SyscallError::AlreadyExists);
     }
     let silo = mgr.get_mut(silo_id)?;
-    // Same contract as the shell rename: only quiescent silos may be renamed.
-    match silo.state {
-        SiloState::Stopped | SiloState::Created | SiloState::Ready | SiloState::Crashed => {}
-        _ => return Err(SyscallError::InvalidArgument),
-    }
     silo.strate_label = Some(Arc::from(label));
     Ok(0)
 }
@@ -303,7 +321,7 @@ pub fn enforce_silo_may_grant() -> Result<(), SyscallError> {
     if is_admin_task(&task) {
         return Ok(());
     }
-    let mgr = SILO_MANAGER.read();
+    let mgr = SILO_MANAGER.lock();
     let Some(silo_id) = mgr.silo_for_task(task.id) else {
         return Ok(());
     };
@@ -322,25 +340,10 @@ pub fn enforce_silo_may_grant() -> Result<(), SyscallError> {
 /// match an `/etc` rule while the backing filesystem resolves a different
 /// path - a policy bypass waiting for a resolver that handles dot
 /// segments.
-///
-/// Returns `Cow::Borrowed` when the path is already normal, so the common
-/// VFS case (paths are normalised before policy checks) costs no allocation.
-fn normalize_unveil_path(path: &str) -> Result<Cow<'_, str>, SyscallError> {
-    if !path.starts_with('/') || path.as_bytes().contains(&0) {
+fn normalize_unveil_path(path: &str) -> Result<String, SyscallError> {
+    if !path.starts_with('/') {
         return Err(SyscallError::InvalidArgument);
     }
-    if path == "/" {
-        return Ok(Cow::Borrowed(path));
-    }
-    if !path.ends_with('/')
-        && !path.contains("//")
-        && path
-            .split('/')
-            .all(|segment| segment != "." && segment != "..")
-    {
-        return Ok(Cow::Borrowed(path));
-    }
-
     let mut out = String::new();
     let mut prev_slash = false;
     let mut cur_segment = String::new();
@@ -372,7 +375,7 @@ fn normalize_unveil_path(path: &str) -> Result<Cow<'_, str>, SyscallError> {
     if out.is_empty() {
         out.push('/');
     }
-    Ok(Cow::Owned(out))
+    Ok(out)
 }
 
 /// Performs the path rule matches operation.
@@ -391,6 +394,14 @@ fn path_rule_matches(rule: &str, path: &str) -> bool {
     idx < bytes.len() && bytes[idx] == b'/'
 }
 
+/// Select the most specific (longest `path`) rule that matches `path`.
+fn most_specific_unveil_rule<'a>(rules: &'a [UnveilRule], path: &str) -> Option<&'a UnveilRule> {
+    rules
+        .iter()
+        .filter(|rule| path_rule_matches(&rule.path, path))
+        .max_by_key(|rule| rule.path.len())
+}
+
 /// Performs the enforce path for current task operation.
 pub fn enforce_path_for_current_task(
     path: &str,
@@ -403,7 +414,7 @@ pub fn enforce_path_for_current_task(
         return Ok(());
     }
     let path = normalize_unveil_path(path)?;
-    let mgr = SILO_MANAGER.read();
+    let mgr = SILO_MANAGER.lock();
     let Some(silo_id) = mgr.silo_for_task(task.id) else {
         return Ok(());
     };
@@ -414,18 +425,21 @@ pub fn enforce_path_for_current_task(
     if silo.unveil_rules.is_empty() {
         return Ok(());
     }
-    for rule in &silo.unveil_rules {
-        if !path_rule_matches(&rule.path, path.as_ref()) {
-            continue;
-        }
-        if (!want_read || rule.rights.read)
-            && (!want_write || rule.rights.write)
-            && (!want_execute || rule.rights.execute)
-        {
-            return Ok(());
-        }
+    // Only the most specific matching rule applies: a broad `/etc` grant must
+    // not widen a narrower `/etc/secret` denial.
+    let Some(rule) = most_specific_unveil_rule(&silo.unveil_rules, &path) else {
+        return Err(SyscallError::PermissionDenied);
+    };
+    let requested = UnveilRights {
+        read: want_read,
+        write: want_write,
+        execute: want_execute,
+    };
+    if requested.is_subset_of(&rule.rights) {
+        Ok(())
+    } else {
+        Err(SyscallError::PermissionDenied)
     }
-    Err(SyscallError::PermissionDenied)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -457,12 +471,68 @@ impl UnveilRights {
             execute: self.execute && other.execute,
         }
     }
+
+    /// True when every right in `self` is also present in `other`.
+    fn is_subset_of(&self, other: &Self) -> bool {
+        (!self.read || other.read)
+            && (!self.write || other.write)
+            && (!self.execute || other.execute)
+    }
+}
+
+#[cfg(test)]
+mod unveil_tests {
+    use super::*;
+
+    fn rights(read: bool, write: bool, execute: bool) -> UnveilRights {
+        UnveilRights {
+            read,
+            write,
+            execute,
+        }
+    }
+
+    fn rule(path: &str, r: UnveilRights) -> UnveilRule {
+        UnveilRule {
+            path: String::from(path),
+            rights: r,
+        }
+    }
+
+    #[test]
+    fn longest_prefix_rule_wins() {
+        let rules = [
+            rule("/etc", rights(true, true, false)),
+            rule("/etc/secret", rights(false, false, false)),
+            rule("/", rights(true, true, true)),
+        ];
+        let selected = most_specific_unveil_rule(&rules, "/etc/secret/key").unwrap();
+        assert_eq!(selected.path, "/etc/secret");
+        let selected = most_specific_unveil_rule(&rules, "/etc/passwd").unwrap();
+        assert_eq!(selected.path, "/etc");
+        let selected = most_specific_unveil_rule(&rules, "/var/log").unwrap();
+        assert_eq!(selected.path, "/");
+        assert!(most_specific_unveil_rule(&rules, "/nope").is_some());
+    }
+
+    #[test]
+    fn prefix_matching_respects_segment_boundary() {
+        let rules = [rule("/etc", rights(true, false, false))];
+        assert!(most_specific_unveil_rule(&rules, "/etc/passwd").is_some());
+        assert!(most_specific_unveil_rule(&rules, "/etcetera").is_none());
+    }
+
+    #[test]
+    fn subset_check_rejects_new_rights() {
+        let granted = rights(true, false, false);
+        assert!(rights(true, false, false).is_subset_of(&granted));
+        assert!(!rights(true, true, false).is_subset_of(&granted));
+    }
 }
 
 #[derive(Debug, Clone)]
 struct UnveilRule {
-    /// Shared so snapshots can copy rules without allocating under the lock.
-    path: Arc<str>,
+    path: String,
     rights: UnveilRights,
 }
 
@@ -528,6 +598,18 @@ pub struct SiloConfig {
     pub graphics_session_ttl_sec: u32,
     /// Reserved for ABI expansion.
     pub graphics_reserved: u16,
+    /// Maximum number of IOMMU domains owned by this silo (0 = unlimited).
+    pub dma_max_domains: u32,
+    /// Maximum number of bytes mapped by this silo (0 = unlimited).
+    pub dma_max_bytes: u64,
+    /// Lowest IOVA the silo may use (0 = kernel default).
+    pub dma_iova_base: u64,
+    /// Highest IOVA the silo may use (0 = kernel default).
+    pub dma_iova_limit: u64,
+    /// Fault policy: 0=log, 1=notify, 2=kill owner, 3=panic.
+    pub dma_fault_policy: u8,
+    /// Reserved for ABI expansion.
+    pub dma_reserved: [u8; 7],
 }
 
 impl Default for SiloConfig {
@@ -554,6 +636,12 @@ impl Default for SiloConfig {
             graphics_max_sessions: 0,
             graphics_session_ttl_sec: 0,
             graphics_reserved: 0,
+            dma_max_domains: 0,
+            dma_max_bytes: 0,
+            dma_iova_base: 0,
+            dma_iova_limit: 0,
+            dma_fault_policy: 0,
+            dma_reserved: [0; 7],
         }
     }
 }
@@ -561,39 +649,41 @@ impl Default for SiloConfig {
 impl SiloConfig {
     /// Performs the validate operation.
     fn validate(&self) -> Result<(), SyscallError> {
-        if self.mode & !0o777 != 0 {
-            return Err(SyscallError::InvalidArgument);
-        }
         if self.mem_min > self.mem_max && self.mem_max != 0 {
             return Err(SyscallError::InvalidArgument);
         }
-        // CPU shares: 0 = default weight, otherwise Linux's [2, 262144].
+        // `mem_min` is policy-only: it is recorded and exposed for the silo
+        // admin but not enforced by the kernel allocator.
+        if self.max_tasks > 64 {
+            // Task membership storage is a fixed 64-slot `HVec`.
+            return Err(SyscallError::InvalidArgument);
+        }
+        if self.cpu_affinity_mask != 0 {
+            // Reject bits that name CPU indices which are not online, and
+            // masks that would select no online CPU at all.
+            let mut online = [0usize; crate::arch::percpu::MAX_CPUS];
+            let n = crate::arch::percpu::online_cpu_indices(&mut online);
+            let allowed = online[..n].iter().fold(0u64, |mask, &cpu| {
+                if cpu < u64::BITS as usize {
+                    mask | (1u64 << cpu)
+                } else {
+                    mask
+                }
+            });
+            if self.cpu_affinity_mask & !allowed != 0 || self.cpu_affinity_mask & allowed == 0 {
+                return Err(SyscallError::InvalidArgument);
+            }
+        }
+        if self.cpu_quota_us > 0 && self.cpu_period_us == 0 {
+            return Err(SyscallError::InvalidArgument);
+        }
+        // Refuse quotas that have no scheduler/I/O enforcement yet.
         if self.cpu_shares != 0
-            && !(crate::process::scheduler::silo_cpu::MIN_SHARES
-                ..=crate::process::scheduler::silo_cpu::MAX_SHARES)
-                .contains(&self.cpu_shares)
+            || self.cpu_quota_us != 0
+            || self.cpu_period_us != 0
+            || self.io_bw_read != 0
+            || self.io_bw_write != 0
         {
-            return Err(SyscallError::InvalidArgument);
-        }
-        // CPU bandwidth: a quota requires a period, the period must be in
-        // the sane [1 ms, 1 s] range and the quota may not exceed it.
-        if self.cpu_period_us != 0
-            && !(crate::process::scheduler::silo_cpu::MIN_PERIOD_US
-                ..=crate::process::scheduler::silo_cpu::MAX_PERIOD_US)
-                .contains(&self.cpu_period_us)
-        {
-            return Err(SyscallError::InvalidArgument);
-        }
-        if self.cpu_quota_us != 0 {
-            if self.cpu_period_us == 0 || self.cpu_quota_us > self.cpu_period_us {
-                return Err(SyscallError::InvalidArgument);
-            }
-            if self.cpu_quota_us < crate::process::scheduler::silo_cpu::MIN_QUOTA_US {
-                return Err(SyscallError::InvalidArgument);
-            }
-        }
-        // I/O bandwidth throttling is not enforced yet.
-        if self.io_bw_read != 0 || self.io_bw_write != 0 {
             return Err(SyscallError::NotSupported);
         }
         if self.caps_len > MAX_SILO_CAPS as u64 {
@@ -603,6 +693,18 @@ impl SiloConfig {
             return Err(SyscallError::InvalidArgument);
         }
         if self.flags & SILO_FLAG_WEBRTC_NATIVE != 0 && self.flags & SILO_FLAG_GRAPHICS == 0 {
+            return Err(SyscallError::InvalidArgument);
+        }
+        // DMA quotas: both ends must be page-aligned and ordered.
+        if self.dma_iova_base != 0 || self.dma_iova_limit != 0 {
+            if self.dma_iova_base & 0xfff != 0
+                || self.dma_iova_limit & 0xfff != 0
+                || self.dma_iova_base >= self.dma_iova_limit
+            {
+                return Err(SyscallError::InvalidArgument);
+            }
+        }
+        if self.dma_fault_policy > 3 {
             return Err(SyscallError::InvalidArgument);
         }
         if self.flags & SILO_FLAG_GRAPHICS == 0 {
@@ -620,51 +722,6 @@ impl SiloConfig {
         Ok(())
     }
 }
-
-// The kernel keeps a local copy of the ABI `SiloConfig` because it needs
-// inherent helpers (`validate`, `Default`). Any layout drift between the two
-// definitions is a silent ABI corruption, so make it a compile error.
-const _: () = {
-    assert!(
-        core::mem::size_of::<SiloConfig>() == core::mem::size_of::<strat9_abi::data::SiloConfig>()
-    );
-    assert!(
-        core::mem::align_of::<SiloConfig>() == core::mem::align_of::<strat9_abi::data::SiloConfig>()
-    );
-    macro_rules! same_offset {
-        ($($field:ident),* $(,)?) => {
-            $(
-                assert!(
-                    core::mem::offset_of!(SiloConfig, $field)
-                        == core::mem::offset_of!(strat9_abi::data::SiloConfig, $field)
-                );
-            )*
-        };
-    }
-    same_offset!(
-        mem_min,
-        mem_max,
-        cpu_shares,
-        cpu_quota_us,
-        cpu_period_us,
-        cpu_affinity_mask,
-        max_tasks,
-        io_bw_read,
-        io_bw_write,
-        caps_ptr,
-        caps_len,
-        flags,
-        sid,
-        mode,
-        family,
-        cpu_features_required,
-        cpu_features_allowed,
-        xcr0_mask,
-        graphics_max_sessions,
-        graphics_session_ttl_sec,
-        graphics_reserved,
-    );
-};
 
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
@@ -719,6 +776,9 @@ pub struct ModuleInfo {
     pub version: u16,
     pub cpu_arch: u8,
     pub reserved: u8,
+    /// Explicit padding (bytes 20..24) so the struct is fully initialised;
+    /// keeps `code_size` at offset 24.
+    _pad: u32,
     pub code_size: u64,
     pub data_size: u64,
     pub bss_size: u64,
@@ -729,21 +789,13 @@ pub struct ModuleInfo {
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SiloEventKind {
-    /// A task was admitted and the silo entered Running.
     Started = 1,
-    /// The last task was reaped (or a grace-expired silo settled to Stopped).
     Stopped = 2,
-    /// Forced termination, or graceful-stop deadline expiry.
     Killed = 3,
-    /// A user fault crashed the silo (see `pack_fault`).
     Crashed = 4,
-    /// The silo was suspended.
     Paused = 5,
-    /// The silo was resumed.
     Resumed = 6,
-    /// The silo's configuration or security metadata changed (pledge,
-    /// config, unveil). This is a distinct kind so consumers never mistake
-    /// an update for a (re)start.
+    /// Configuration/mode changed (e.g. `sys_silo_pledge`).
     Updated = 7,
 }
 
@@ -759,18 +811,36 @@ pub enum SiloFaultReason {
 #[derive(Debug, Clone, Copy)]
 pub struct SiloEvent {
     pub silo_id: u64,
-    /// Per-silo sequence number, assigned under `SILO_MANAGER`.
-    ///
-    /// It starts at 1 for the first event of a silo, increments for every
-    /// event published for that silo and wraps at `u64::MAX`. A consumer
-    /// tracking the last seen value can detect lost events (a gap, e.g.
-    /// because the global ring was full) or out-of-order publication
-    /// (sequence assignment and ring insertion are not one atomic step).
-    pub seq: u64,
     pub kind: SiloEventKind,
+    /// Explicit padding (bytes 12..16) so the struct is fully initialised;
+    /// keeps `data0` at offset 16.
+    _pad: u32,
     pub data0: u64,
     pub data1: u64,
     pub tick: u64,
+}
+
+#[cfg(test)]
+mod abi_layout_tests {
+    use super::*;
+
+    #[test]
+    fn silo_event_layout_is_stable() {
+        assert_eq!(core::mem::size_of::<SiloEvent>(), 40);
+        assert_eq!(core::mem::offset_of!(SiloEvent, silo_id), 0);
+        assert_eq!(core::mem::offset_of!(SiloEvent, kind), 8);
+        assert_eq!(core::mem::offset_of!(SiloEvent, data0), 16);
+        assert_eq!(core::mem::offset_of!(SiloEvent, data1), 24);
+        assert_eq!(core::mem::offset_of!(SiloEvent, tick), 32);
+    }
+
+    #[test]
+    fn module_info_layout_is_stable() {
+        assert_eq!(core::mem::size_of::<ModuleInfo>(), 64);
+        assert_eq!(core::mem::offset_of!(ModuleInfo, code_size), 24);
+        assert_eq!(core::mem::offset_of!(ModuleInfo, data_size), 32);
+        assert_eq!(core::mem::offset_of!(ModuleInfo, total_size), 56);
+    }
 }
 
 // data0 encoding for Crashed:
@@ -778,12 +848,6 @@ pub struct SiloEvent {
 // - bits 16..31: fault subcode (arch-specific)
 // - bits 32..63: reserved
 pub const FAULT_SUBCODE_SHIFT: u64 = 16;
-
-// data0/data1 encoding for Updated:
-// - pledge (syscall/CLI): data0 = raw mode, data1 = 0
-// - config: data0 = raw mode, data1 = granted capability count
-// - unveil: data0 = rights (read = 4, write = 2, execute = 1),
-//   data1 = number of unveil rules after the change
 
 /// Performs the pack fault operation.
 pub fn pack_fault(reason: SiloFaultReason, subcode: u64) -> u64 {
@@ -793,57 +857,6 @@ pub fn pack_fault(reason: SiloFaultReason, subcode: u64) -> u64 {
 // ============================================================================
 // Internal kernel structs
 // ============================================================================
-
-/// Lightweight per-silo activity counters.
-///
-/// Every counter is updated under `SILO_MANAGER`, at the same point as the
-/// per-silo event sequence number, so a snapshot is internally consistent.
-/// The counters measure what happened to the silo even if the global event
-/// ring later drops the corresponding event; `event_seq` is the authority
-/// for detecting missing events on the consumer side.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SiloStats {
-    /// Last event sequence number published for this silo (0 = none yet).
-    /// Wraps at `u64::MAX`.
-    pub event_seq: u64,
-    /// `Started` events: a task was admitted and the silo entered Running.
-    pub starts: u64,
-    /// `Stopped` events: the last task was reaped (or a grace-expired silo
-    /// settled to Stopped).
-    pub stops: u64,
-    /// `Killed` events: forced termination or graceful-stop deadline expiry.
-    pub kills: u64,
-    /// `Crashed` events caused by a user fault (see `handle_user_fault`).
-    pub faults: u64,
-    /// `Paused` events.
-    pub pauses: u64,
-    /// `Resumed` events.
-    pub resumes: u64,
-    /// `Updated` events: pledge, config or unveil changes.
-    pub updates: u64,
-    /// Tasks admitted into the silo (start paths and child creation).
-    pub tasks_created: u64,
-    /// Tasks reaped from the silo (scheduler termination callback).
-    pub tasks_terminated: u64,
-}
-
-impl SiloStats {
-    /// Bumps the sequence and the counter matching `kind`, returning the new
-    /// sequence number. Caller must hold `SILO_MANAGER` (write).
-    fn record(&mut self, kind: SiloEventKind) -> u64 {
-        self.event_seq = self.event_seq.wrapping_add(1);
-        match kind {
-            SiloEventKind::Started => self.starts = self.starts.wrapping_add(1),
-            SiloEventKind::Stopped => self.stops = self.stops.wrapping_add(1),
-            SiloEventKind::Killed => self.kills = self.kills.wrapping_add(1),
-            SiloEventKind::Crashed => self.faults = self.faults.wrapping_add(1),
-            SiloEventKind::Paused => self.pauses = self.pauses.wrapping_add(1),
-            SiloEventKind::Resumed => self.resumes = self.resumes.wrapping_add(1),
-            SiloEventKind::Updated => self.updates = self.updates.wrapping_add(1),
-        }
-        self.event_seq
-    }
-}
 
 #[derive(Debug)]
 struct Silo {
@@ -862,19 +875,14 @@ struct Silo {
     tasks: HVec<TaskId, 64>,
     granted_caps: HVec<u64, 64>,
     granted_resources: HVec<GrantedResource, 32>,
+    grants: HVec<GrantEntry, 32>,
     unveil_rules: HVec<UnveilRule, 128>,
     sandboxed: bool,
-    /// Activity counters and last published event sequence (under
-    /// `SILO_MANAGER`).
-    stats: SiloStats,
+    /// OpenBSD `pledge`/`unveil` semantics: once set, no new rules.
+    unveil_locked: bool,
+    event_seq: u64,
     /// Ring buffer capturing debug output for `silo attach`.
     output_buf: Option<Box<SiloOutputBuf>>,
-    /// Tick at which a graceful stop (SIGTERM) escalates to a forced kill.
-    /// `None` when no graceful stop is in flight.
-    stop_deadline: Option<u64>,
-    /// Set when `stop_deadline` expired: the silo is `Crashed` until its last
-    /// task is reaped, then it settles to `Stopped`.
-    stop_timed_out: bool,
 }
 
 const SILO_OUTPUT_CAPACITY: usize = 4096;
@@ -903,21 +911,37 @@ impl SiloOutputBuf {
     }
 
     fn push(&mut self, data: &[u8]) {
-        for &b in data {
-            let tail = (self.head + self.count) % SILO_OUTPUT_CAPACITY;
-            self.buf[tail] = b;
-            if self.count < SILO_OUTPUT_CAPACITY {
-                self.count += 1;
-            } else {
-                self.head = (self.head + 1) % SILO_OUTPUT_CAPACITY;
-            }
+        const CAP: usize = SILO_OUTPUT_CAPACITY;
+        // Only the last CAP bytes can survive an oversized append.
+        let data = if data.len() > CAP {
+            &data[data.len() - CAP..]
+        } else {
+            data
+        };
+        // Make room by dropping the oldest bytes.
+        let overflow = (self.count + data.len()).saturating_sub(CAP);
+        if overflow > 0 {
+            self.head = (self.head + overflow) % CAP;
+            self.count -= overflow;
         }
+        let tail = (self.head + self.count) % CAP;
+        let first = data.len().min(CAP - tail);
+        self.buf[tail..tail + first].copy_from_slice(&data[..first]);
+        if first < data.len() {
+            self.buf[..data.len() - first].copy_from_slice(&data[first..]);
+        }
+        self.count += data.len();
     }
 
     fn drain(&mut self) -> Vec<u8> {
+        const CAP: usize = SILO_OUTPUT_CAPACITY;
+        // `silo_output_drain` allocates here while the caller holds the silo
+        // lock; capacity is reserved before the (non-allocating) copies.
         let mut out = Vec::with_capacity(self.count);
-        for i in 0..self.count {
-            out.push(self.buf[(self.head + i) % SILO_OUTPUT_CAPACITY]);
+        let first = self.count.min(CAP - self.head);
+        out.extend_from_slice(&self.buf[self.head..self.head + first]);
+        if first < self.count {
+            out.extend_from_slice(&self.buf[..self.count - first]);
         }
         self.head = 0;
         self.count = 0;
@@ -949,21 +973,7 @@ pub struct SiloDetailSnapshot {
     pub base: SiloSnapshot,
     pub family: StrateFamily,
     pub sandboxed: bool,
-    /// Per-silo activity counters (events, tasks). See [`SiloStats`].
-    pub stats: SiloStats,
     pub cpu_shares: u32,
-    /// CPU bandwidth quota in microseconds (0 = unlimited).
-    pub cpu_quota_us: u64,
-    /// CPU bandwidth period in microseconds (0 = unset).
-    pub cpu_period_us: u64,
-    /// Total CPU ticks consumed by the silo (all non-idle classes).
-    pub cpu_usage_ticks: u64,
-    /// CPU ticks consumed in the current quota period.
-    pub cpu_period_used_ticks: u64,
-    /// Whether the silo is currently throttled by its CPU quota.
-    pub cpu_throttled: bool,
-    /// Number of throttle transitions observed for the silo.
-    pub cpu_throttle_events: u64,
     pub cpu_affinity_mask: u64,
     pub max_tasks: u32,
     pub task_ids: Vec<u64>,
@@ -980,111 +990,38 @@ pub struct SiloDetailSnapshot {
 #[derive(Debug, Clone)]
 pub struct SiloEventSnapshot {
     pub silo_id: u64,
-    /// Per-silo event sequence number (see [`SiloEvent::seq`]).
-    pub seq: u64,
     pub kind: SiloEventKind,
     pub data0: u64,
     pub data1: u64,
     pub tick: u64,
 }
 
-/// Point-in-time view of the global silo event ring.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SiloEventStats {
-    /// Ring capacity, in events.
-    pub capacity: usize,
-    /// Events currently queued.
-    pub queued: usize,
-    /// Events discarded because the ring was full (the oldest event is
-    /// dropped first). Process-wide: individual dropped events cannot be
-    /// attributed to a silo without taking `SILO_MANAGER` under
-    /// `SILO_EVENTS`, which the lock order forbids. Use per-silo `seq`
-    /// gaps to locate what was lost.
-    pub dropped: u64,
-}
-
 struct SiloManager {
     silos: BTreeMap<u32, Box<Silo>>,
+    events: FixedQueue<SiloEvent, SILO_EVENTS_CAPACITY>,
     task_to_silo: BTreeMap<TaskId, u32>,
-    /// SIDs whose silo has been destroyed. They are never reused so a stale
-    /// capability (which stores only the SID) can never authorize a future
-    /// silo. Bounded by the u32 SID space.
+    /// SIDs of destroyed silos. SIDs are never reused so a stale raw-sid
+    /// capability cannot alias a future silo (capability confusion / ABA).
     retired_sids: BTreeSet<u32>,
 }
 
 const SILO_EVENTS_CAPACITY: usize = 256;
 
-// ============================================================================
-// Locking model
-// ============================================================================
-//
-// `SILO_MANAGER` protects the silo registry (the `SiloManager` value) and is
-// now a reader-writer lock: read paths (task lookups, path/capability
-// enforcement, snapshots, IPC identity, info queries) take `read()` and can
-// run concurrently; structural mutations (create/config/attach/start/stop/
-// kill/suspend/resume/rename/pledge/unveil/sandbox/limit/destroy, task
-// registration/termination) take `write()`.
-//
-// `SILO_EVENTS` protects the event ring only. Established lock order:
-//
-//     SILO_MANAGER  ->  SILO_EVENTS
-//     SILO_MANAGER  ->  scheduler
-//     SILO_MANAGER  ->  MODULE_REGISTRY
-//     VMALLOC       ->  SILO_MANAGER
-//     capabilities  ->  SILO_MANAGER is FORBIDDEN (capabilities come after)
-//
-// MODULE_REGISTRY is never held while taking SILO_MANAGER: module
-// attach/detach happens under the silo lock, and code that only needs the
-// module registry (module syscalls, pending-launch rollback after the silo
-// guard is dropped) never re-enters the silo manager.
-//
-// SILO_EVENTS must never be held while taking SILO_MANAGER. In practice the
-// two are never held together: every event push happens after the manager
-// guard is dropped (or on a path that never took it).
-//
-// `RwLock` is writer-preferring and NOT reentrant: do not call
-// `SILO_MANAGER.read()` again while a reader guard is held if a writer may be
-// waiting, and never take `write()` under a guard of either kind.
-static SILO_EVENTS: SpinLock<FixedQueue<SiloEvent, SILO_EVENTS_CAPACITY>> =
-    SpinLock::new(FixedQueue::new());
-
-/// Events discarded because [`SILO_EVENTS`] was full, since boot.
-static SILO_EVENT_DROPS: AtomicU64 = AtomicU64::new(0);
-
-/// Returns a consistent view of the global silo event ring.
-pub fn event_stats() -> SiloEventStats {
-    let events = SILO_EVENTS.lock();
-    SiloEventStats {
-        capacity: SILO_EVENTS_CAPACITY,
-        queued: events.len(),
-        dropped: SILO_EVENT_DROPS.load(Ordering::Relaxed),
+impl Silo {
+    /// Drop every grant applied to this silo.
+    fn clear_grants(&mut self) {
+        self.grants.clear();
     }
-}
 
-/// Pushes `ev` into `queue`, dropping the oldest entry when it is full.
-///
-/// Returns `true` when an entry was dropped (the caller accounts it).
-fn push_ring<T, const N: usize>(queue: &mut FixedQueue<T, N>, ev: T) -> bool {
-    let dropped = queue.is_full();
-    if dropped {
-        let _ = queue.pop_front();
-    }
-    if queue.push_back(ev).is_err() {
-        panic!("queue push must succeed after dropping oldest entry");
-    }
-    dropped
-}
-
-/// Append an event to the global silo event ring (drops the oldest when full).
-///
-/// Callers must not hold `SILO_MANAGER` (see the locking model above): collect
-/// the event data under the manager guard, drop it, then call this. A dropped
-/// event is counted in [`SILO_EVENT_DROPS`]; consumers detect their own losses
-/// through gaps in the per-silo `SiloEvent::seq` numbers.
-fn push_event(ev: SiloEvent) {
-    let mut events = SILO_EVENTS.lock();
-    if push_ring(&mut events, ev) {
-        SILO_EVENT_DROPS.fetch_add(1, Ordering::Relaxed);
+    /// Add a grant, merging write access into an existing matching entry.
+    fn add_grant(&mut self, entry: GrantEntry) -> Result<(), SyscallError> {
+        for existing in self.grants.iter_mut() {
+            if existing.same_subject(&entry) {
+                existing.merge_from(&entry);
+                return Ok(());
+            }
+        }
+        self.grants.push(entry).map_err(|_| SyscallError::NoSpace)
     }
 }
 
@@ -1093,28 +1030,28 @@ impl SiloManager {
     const fn new() -> Self {
         SiloManager {
             silos: BTreeMap::new(),
+            events: FixedQueue::new(),
             task_to_silo: BTreeMap::new(),
             retired_sids: BTreeSet::new(),
         }
     }
 
     /// Creates silo.
-    ///
-    /// `config.sid == 0` means "auto-assign" (ABI contract): the kernel picks
-    /// the lowest free User-tier SID. Explicit SIDs are accepted for boot
-    /// services but can never be reused once retired.
     fn create_silo(&mut self, config: &SiloConfig) -> Result<SiloId, SyscallError> {
-        let sid = if config.sid == 0 {
-            let mut candidate = 1000u32;
-            while self.silos.contains_key(&candidate) || self.retired_sids.contains(&candidate) {
-                candidate = candidate.checked_add(1).ok_or(SyscallError::OutOfMemory)?;
-            }
-            candidate
-        } else {
-            config.sid
-        };
-        let id = SiloId::new(sid);
-        if self.silos.contains_key(&id.sid) || self.retired_sids.contains(&id.sid) {
+        // SID 0 is reserved: `ResourceType::Silo` uses resource 0 for the
+        // singleton admin capability, so `SiloId::new(0)` must never identify
+        // a usable silo (capability confusion otherwise).
+        if config.sid == 0 {
+            return Err(SyscallError::InvalidArgument);
+        }
+        // SIDs are never reused: a destroyed silo's SID stays retired so a
+        // stale `(ResourceType::Silo, sid)` capability cannot control a newly
+        // created silo (ABA / capability confusion).
+        if self.retired_sids.contains(&config.sid) {
+            return Err(SyscallError::AlreadyExists);
+        }
+        let id = SiloId::new(config.sid);
+        if self.silos.contains_key(&id.sid) {
             return Err(SyscallError::AlreadyExists);
         }
 
@@ -1125,15 +1062,12 @@ impl SiloManager {
 
         let family = decode_family(config.family)?;
 
-        let mut stored_config = *config;
-        stored_config.sid = id.sid;
-
         let silo = Silo {
             id,
             name: Arc::from(name),
             strate_label: None,
             state: SiloState::Created,
-            config: stored_config,
+            config: *config,
             mode: OctalMode::from_octal(config.mode),
             family,
             memory_account: Arc::new(SiloMemoryAccount::new(config.mem_max)),
@@ -1142,12 +1076,12 @@ impl SiloManager {
             tasks: HVec::new(),
             granted_caps: HVec::new(),
             granted_resources: HVec::new(),
+            grants: HVec::new(),
             unveil_rules: HVec::new(),
             sandboxed: false,
-            stats: SiloStats::default(),
+            unveil_locked: false,
+            event_seq: 0,
             output_buf: None,
-            stop_deadline: None,
-            stop_timed_out: false,
         };
 
         self.silos.insert(id.sid, Box::new(silo));
@@ -1168,6 +1102,16 @@ impl SiloManager {
             .get(&id)
             .map(Box::as_ref)
             .ok_or(SyscallError::BadHandle)
+    }
+
+    /// Performs the push event operation.
+    fn push_event(&mut self, ev: SiloEvent) {
+        if self.events.is_full() {
+            let _ = self.events.pop_front();
+        }
+        self.events
+            .push_back(ev)
+            .expect("silo event queue push must succeed after dropping oldest entry");
     }
 
     /// Maps task.
@@ -1219,7 +1163,7 @@ fn decode_family(raw: u8) -> Result<StrateFamily, SyscallError> {
     }
 }
 
-static SILO_MANAGER: RwLock<SiloManager> = RwLock::new(SiloManager::new());
+static SILO_MANAGER: SpinLock<SiloManager> = SpinLock::new(SiloManager::new());
 static BOOT_REG_IN_PROGRESS: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
@@ -1230,30 +1174,6 @@ const IPC_STREAM_DATA: u32 = 0xFFFF_FFFE;
 const IPC_STREAM_EOF: u32 = 0xFFFF_FFFF;
 const MODULE_FLAG_SIGNED: u32 = 1 << 0;
 const MODULE_FLAG_KERNEL: u32 = 1 << 1;
-
-/// Grace period between a graceful stop (SIGTERM) and the forced kill of the
-/// silo tasks that are still alive. At `TIMER_HZ = 100` this is 500 ticks.
-pub const STOP_GRACE_TIMEOUT_SECS: u64 = 5;
-
-/// Deadline (in scheduler ticks) for a graceful stop started at `now`.
-fn stop_grace_deadline(now: u64) -> u64 {
-    let grace = crate::arch::timer::TIMER_HZ
-        .saturating_mul(STOP_GRACE_TIMEOUT_SECS)
-        .max(1);
-    now.saturating_add(grace)
-}
-
-/// State a silo settles to when its last task terminates.
-///
-/// A timeout-escalated silo (`Crashed` with `stop_timed_out`) settles to
-/// `Stopped`; a fault-crashed one keeps `Crashed`.
-fn settle_on_empty(state: SiloState, stop_timed_out: bool) -> Option<SiloState> {
-    match state {
-        SiloState::Running | SiloState::Paused | SiloState::Stopping => Some(SiloState::Stopped),
-        SiloState::Crashed if stop_timed_out => Some(SiloState::Stopped),
-        _ => None,
-    }
-}
 
 /// Reads user config.
 fn read_user_config(ptr: u64) -> Result<SiloConfig, SyscallError> {
@@ -1279,7 +1199,7 @@ fn read_caps_list(ptr: u64, len: u64) -> Result<Vec<u64>, SyscallError> {
     }
     let byte_len = len as usize * core::mem::size_of::<u64>();
     let user = UserSliceRead::new(ptr, byte_len)?;
-    let bytes = user.read_to_vec();
+    let bytes = user.read_to_vec()?;
     let mut out = Vec::with_capacity(len as usize);
     for chunk in bytes.chunks_exact(8) {
         let mut arr = [0u8; 8];
@@ -1345,14 +1265,6 @@ fn parse_module_header(data: &[u8]) -> Result<Option<Strat9ModuleHeader>, Syscal
         return Err(SyscallError::InvalidArgument);
     }
     if header.cpu_arch != 0 {
-        return Err(SyscallError::InvalidArgument);
-    }
-    // The signed payload starts after the header: code/data must live there
-    // too, otherwise part of an executable section is unsigned header bytes.
-    if header.code_size > 0 && header.code_offset < header_size as u64 {
-        return Err(SyscallError::InvalidArgument);
-    }
-    if header.data_size > 0 && header.data_offset < header_size as u64 {
         return Err(SyscallError::InvalidArgument);
     }
 
@@ -1464,23 +1376,21 @@ fn parse_module_header(data: &[u8]) -> Result<Option<Strat9ModuleHeader>, Syscal
 
 /// Reads u32 le.
 fn read_u32_le(data: &[u8], offset: usize) -> Result<u32, SyscallError> {
-    let end = offset.checked_add(4).ok_or(SyscallError::InvalidArgument)?;
-    if end > data.len() {
+    if offset + 4 > data.len() {
         return Err(SyscallError::InvalidArgument);
     }
     let mut buf = [0u8; 4];
-    buf.copy_from_slice(&data[offset..end]);
+    buf.copy_from_slice(&data[offset..offset + 4]);
     Ok(u32::from_le_bytes(buf))
 }
 
 /// Reads u64 le.
 fn read_u64_le(data: &[u8], offset: usize) -> Result<u64, SyscallError> {
-    let end = offset.checked_add(8).ok_or(SyscallError::InvalidArgument)?;
-    if end > data.len() {
+    if offset + 8 > data.len() {
         return Err(SyscallError::InvalidArgument);
     }
     let mut buf = [0u8; 8];
-    buf.copy_from_slice(&data[offset..end]);
+    buf.copy_from_slice(&data[offset..offset + 8]);
     Ok(u64::from_le_bytes(buf))
 }
 
@@ -1496,31 +1406,17 @@ fn resolve_export_offset(module: &ModuleImage, ordinal: u64) -> Result<u64, Sysc
         return Err(SyscallError::InvalidArgument);
     }
     // Layout: u32 count + u32 reserved, then u64 entries.
-    let entries_off = table_off
-        .checked_add(8)
-        .ok_or(SyscallError::InvalidArgument)?;
-    let ordinal_off = (ordinal as usize)
-        .checked_mul(8)
-        .ok_or(SyscallError::InvalidArgument)?;
-    let entry_off = entries_off
-        .checked_add(ordinal_off)
-        .ok_or(SyscallError::InvalidArgument)?;
+    let entries_off = table_off + 8;
+    let entry_off = entries_off + (ordinal as usize * 8);
     let rva = read_u64_le(module.data.as_slice(), entry_off)?;
-    // The exported symbol must land inside the registered image: never hand
-    // userspace an address derived from an unchecked RVA.
-    let absolute = header
-        .code_offset
-        .checked_add(rva)
-        .ok_or(SyscallError::InvalidArgument)?;
-    if absolute >= module.data.len() as u64 {
-        return Err(SyscallError::InvalidArgument);
-    }
-    Ok(absolute)
+    Ok(rva)
 }
 
 /// Performs the require silo admin operation.
 pub fn require_silo_admin() -> Result<(), SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    // SAFETY: the table is internally synchronized.
+    let caps = unsafe { &*task.process.capabilities.get() };
     let required = CapPermissions {
         read: false,
         write: false,
@@ -1529,13 +1425,48 @@ pub fn require_silo_admin() -> Result<(), SyscallError> {
         revoke: false,
     };
 
-    if task
-        .process
-        .capabilities
-        .lock()
-        .has_resource_with_permissions(ResourceType::Silo, SILO_ADMIN_RESOURCE, required)
-    {
+    if caps.has_resource_with_permissions(ResourceType::Silo, SILO_ADMIN_RESOURCE, required) {
         Ok(())
+    } else {
+        Err(SyscallError::PermissionDenied)
+    }
+}
+
+/// Return the CPU affinity partition configured for the silo owning `task`,
+/// or `0` when the task is not in a silo or the silo has no restriction.
+///
+/// Used by `SYS_SCHED_SETAFFINITY` to prevent a task from widening its
+/// affinity beyond the silo's partition.
+pub fn allowed_cpu_affinity_for_task(task: crate::process::TaskId) -> u64 {
+    let mgr = SILO_MANAGER.lock();
+    let Some(silo_id) = mgr.silo_for_task(task) else {
+        return 0;
+    };
+    match mgr.get(silo_id) {
+        Ok(silo) => silo.config.cpu_affinity_mask,
+        Err(_) => 0,
+    }
+}
+
+/// Resolve a capability handle to its resource id, checking resource type
+/// and required permissions.
+fn resolve_resource_handle(
+    handle: u64,
+    resource_type: ResourceType,
+    required: CapPermissions,
+) -> Result<usize, SyscallError> {
+    let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    let caps = unsafe { &*task.process.capabilities.get() };
+    let cap_id = CapId::from_raw(handle);
+    let cap = caps.get(cap_id).ok_or(SyscallError::BadHandle)?;
+
+    // Ensure this is a capability of the expected resource type.
+    if cap.resource_type != resource_type {
+        return Err(SyscallError::BadHandle);
+    }
+
+    if required.is_subset_of(&cap.permissions) {
+        Ok(cap.resource)
     } else {
         Err(SyscallError::PermissionDenied)
     }
@@ -1543,28 +1474,7 @@ pub fn require_silo_admin() -> Result<(), SyscallError> {
 
 /// Performs the resolve silo handle operation.
 fn resolve_silo_handle(handle: u64, required: CapPermissions) -> Result<u32, SyscallError> {
-    let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let cap_id = CapId::from_raw(handle);
-    let cap = task
-        .process
-        .capability(cap_id)
-        .ok_or(SyscallError::BadHandle)?;
-
-    // Ensure this is a Silo capability and permissions are sufficient.
-    if cap.resource_type != ResourceType::Silo {
-        return Err(SyscallError::BadHandle);
-    }
-
-    if (!required.read || cap.permissions.read)
-        && (!required.write || cap.permissions.write)
-        && (!required.execute || cap.permissions.execute)
-        && (!required.grant || cap.permissions.grant)
-        && (!required.revoke || cap.permissions.revoke)
-    {
-        Ok(cap.resource as u32)
-    } else {
-        Err(SyscallError::PermissionDenied)
-    }
+    Ok(resolve_resource_handle(handle, ResourceType::Silo, required)? as u32)
 }
 
 // ============================================================================
@@ -1590,41 +1500,11 @@ impl ModuleData {
     }
 }
 
-/// Validate and prepare a module blob *outside* any lock.
-///
-/// Parsing includes Ed25519 verification for signed CMOD images, which is far
-/// too expensive to run with `MODULE_REGISTRY` held (interrupts disabled).
-fn prepare_owned_module(
-    data: Vec<u8>,
-) -> Result<(ModuleData, Option<Strat9ModuleHeader>), SyscallError> {
-    let header = parse_module_header(&data)?;
-    Ok((
-        ModuleData::Owned(Arc::from(data.into_boxed_slice())),
-        header,
-    ))
-}
-
-/// Validate and prepare a static (initfs) module image outside any lock.
-fn prepare_static_module(
-    data: &'static [u8],
-) -> Result<(ModuleData, Option<Strat9ModuleHeader>), SyscallError> {
-    let header = parse_module_header(data)?;
-    Ok((ModuleData::Static(data), header))
-}
-
 #[derive(Debug)]
 struct ModuleImage {
     id: u64,
     data: ModuleData,
     header: Option<Strat9ModuleHeader>,
-    /// Number of silos that currently have this image attached.
-    refs: u32,
-    /// Whether the registry owns the image and drops it with the last
-    /// attachment. Kernel-spawned strates (`kernel_spawn_strate`) have no
-    /// external capability that could unload them, so they are
-    /// auto-released. Images loaded through `SYS_MODULE_LOAD` stay owned by
-    /// their capability until `SYS_MODULE_UNLOAD`.
-    auto_release: bool,
 }
 
 struct ModuleRegistry {
@@ -1649,26 +1529,30 @@ impl ModuleRegistry {
         Ok(id)
     }
 
-    /// Insert an already validated/parsed module. Only small allocations
-    /// (ID, map node) happen under the registry lock.
-    ///
-    /// `auto_release` selects the owner: the registry (kernel-spawned
-    /// strates) or the loader's capability (`SYS_MODULE_LOAD`).
-    fn insert_prepared(
-        &mut self,
-        data: ModuleData,
-        header: Option<Strat9ModuleHeader>,
-        auto_release: bool,
-    ) -> Result<u64, SyscallError> {
+    /// Performs the register operation.
+    fn register(&mut self, data: Vec<u8>) -> Result<u64, SyscallError> {
+        let header = parse_module_header(&data)?;
         let id = self.allocate_id()?;
         self.modules.insert(
             id,
             ModuleImage {
                 id,
-                data,
+                data: ModuleData::Owned(Arc::from(data.into_boxed_slice())),
                 header,
-                refs: 0,
-                auto_release,
+            },
+        );
+        Ok(id)
+    }
+
+    fn register_static(&mut self, data: &'static [u8]) -> Result<u64, SyscallError> {
+        let header = parse_module_header(data)?;
+        let id = self.allocate_id()?;
+        self.modules.insert(
+            id,
+            ModuleImage {
+                id,
+                data: ModuleData::Static(data),
+                header,
             },
         );
         Ok(id)
@@ -1683,55 +1567,9 @@ impl ModuleRegistry {
     fn remove(&mut self, id: u64) -> Option<ModuleImage> {
         self.modules.remove(&id)
     }
-
-    /// Record one silo attachment. Returns `false` when the image is gone.
-    fn attach(&mut self, id: u64) -> bool {
-        match self.modules.get_mut(&id) {
-            Some(module) => {
-                module.refs = module.refs.saturating_add(1);
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Drop one silo attachment.
-    ///
-    /// Returns the image to drop *outside* the registry lock when the last
-    /// attachment of an auto-released module is gone. Capability-owned
-    /// images stay registered with zero attachments until unloaded.
-    fn detach(&mut self, id: u64) -> Option<ModuleImage> {
-        let remove = match self.modules.get_mut(&id) {
-            Some(module) => {
-                module.refs = module.refs.saturating_sub(1);
-                module.refs == 0 && module.auto_release
-            }
-            None => return None,
-        };
-        if remove {
-            self.modules.remove(&id)
-        } else {
-            None
-        }
-    }
-
-    /// Number of silo attachments of `id` (`None` when the image is gone).
-    fn attachment_count(&self, id: u64) -> Option<u32> {
-        self.modules.get(&id).map(|module| module.refs)
-    }
 }
 
 static MODULE_REGISTRY: SpinLock<ModuleRegistry> = SpinLock::new(ModuleRegistry::new());
-
-/// Release one silo attachment of `module_id`.
-///
-/// Takes and releases `MODULE_REGISTRY` here; the (possibly removed) image
-/// is dropped after the lock, so module-data deallocation never happens
-/// under it.
-fn detach_module(module_id: u64) {
-    let removed = MODULE_REGISTRY.lock().detach(module_id);
-    drop(removed);
-}
 
 /// Performs the extract strate label operation.
 fn extract_strate_label(path: &str) -> Option<String> {
@@ -1743,7 +1581,7 @@ fn extract_strate_label(path: &str) -> Option<String> {
     if label.is_empty() || parts.next().is_some() {
         return None;
     }
-    Some(sanitize_label(label))
+    Some(String::from(label))
 }
 
 /// Performs the sanitize label operation.
@@ -1775,7 +1613,7 @@ pub fn set_current_silo_label_from_path(path: &str) -> Result<(), SyscallError> 
         return Ok(());
     };
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let mut mgr = SILO_MANAGER.write();
+    let mut mgr = SILO_MANAGER.lock();
     let Some(silo_id) = mgr.silo_for_task(task.id) else {
         return Ok(());
     };
@@ -1791,10 +1629,74 @@ pub fn set_current_silo_label_from_path(path: &str) -> Result<(), SyscallError> 
 /// Performs the current task silo label operation.
 pub fn current_task_silo_label() -> Option<String> {
     let task = current_task_clone()?;
-    let mgr = SILO_MANAGER.read();
+    let mgr = SILO_MANAGER.lock();
     let silo_id = mgr.silo_for_task(task.id)?;
     let silo = mgr.get(silo_id).ok()?;
     silo.strate_label.as_deref().map(String::from)
+}
+
+/// Whether the calling task belongs to a sandboxed silo (§8).
+///
+/// Admin tasks and tasks with no silo are not sandboxed; this mirrors the
+/// sandbox rejection paths in [`enforce_registry_bind_for_current_task`].
+pub fn current_task_sandboxed() -> bool {
+    let Some(task) = current_task_clone() else {
+        return false;
+    };
+    if is_admin_task(&task) {
+        return false;
+    }
+    let mgr = SILO_MANAGER.lock();
+    let Some(silo_id) = mgr.silo_for_task(task.id) else {
+        return false;
+    };
+    mgr.get(silo_id).map(|silo| silo.sandboxed).unwrap_or(false)
+}
+
+/// Family of the silo owning the calling task.
+///
+/// Used by resource-acquisition syscalls (network, PCI, …) to apply a
+/// least-privilege policy without hard-coding task ids.
+pub fn current_task_family() -> Option<StrateFamily> {
+    let task = current_task_clone()?;
+    let mgr = SILO_MANAGER.lock();
+    let silo_id = mgr.silo_for_task(task.id)?;
+    mgr.get(silo_id).ok().map(|silo| silo.family)
+}
+
+/// DMA quota attached to a silo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DmaQuota {
+    /// 0 = unlimited.
+    pub max_domains: u32,
+    /// 0 = unlimited.
+    pub max_bytes: u64,
+    /// 0 = backend default (`IOVA_BASE`).
+    pub iova_base: u64,
+    /// 0 = no upper bound.
+    pub iova_limit: u64,
+    pub fault_policy: crate::hardware::iommu::FaultPolicy,
+}
+
+/// SID of the silo owning the current task.
+pub fn current_task_sid() -> Option<u32> {
+    let task = current_task_clone()?;
+    SILO_MANAGER.lock().silo_for_task(task.id)
+}
+
+/// DMA quota of the current task's silo, if it belongs to one.
+pub fn current_task_dma_quota() -> Option<DmaQuota> {
+    let task = current_task_clone()?;
+    let mgr = SILO_MANAGER.lock();
+    let sid = mgr.silo_for_task(task.id)?;
+    let silo = mgr.get(sid).ok()?;
+    Some(DmaQuota {
+        max_domains: silo.config.dma_max_domains,
+        max_bytes: grant::dma_limit(silo.grants.as_slice(), silo.config.dma_max_bytes),
+        iova_base: silo.config.dma_iova_base,
+        iova_limit: silo.config.dma_iova_limit,
+        fault_policy: crate::hardware::iommu::FaultPolicy::from_raw(silo.config.dma_fault_policy),
+    })
 }
 
 /// Performs the list silos snapshot operation.
@@ -1802,9 +1704,9 @@ pub fn list_silos_snapshot() -> Vec<SiloSnapshot> {
     // Preallocate outside the registry lock. Capturing Arc references and fixed
     // task arrays cannot allocate; strings and runtime lookups happen afterwards.
     let rows = loop {
-        let capacity = SILO_MANAGER.read().silos.len();
+        let capacity = SILO_MANAGER.lock().silos.len();
         let mut rows = Vec::with_capacity(capacity);
-        let mgr = SILO_MANAGER.read();
+        let mgr = SILO_MANAGER.lock();
         if mgr.silos.len() > rows.capacity() {
             continue;
         }
@@ -1871,6 +1773,19 @@ fn runtime_strate_names(tasks: &HVec<TaskId, 64>, boot_label: Option<&str>) -> V
     names
 }
 
+/// Best-effort, non-blocking silo lookup for allocator-internal accounting.
+///
+/// Reads the task's lock-free `silo_id` cache, so it never takes
+/// `SILO_MANAGER` (callers may run with IRQs disabled or hold that lock).
+/// The `SILO_MANAGER` task map remains the authoritative membership record;
+/// `0` means the task is not in any silo.
+pub fn try_silo_id_for_task(task: &Task) -> Option<u32> {
+    match task.silo_id.load(Ordering::Relaxed) {
+        0 => None,
+        sid => Some(sid),
+    }
+}
+
 /// Return silo identity + memory accounting for a task, if the task belongs to a silo.
 ///
 /// Tuple layout:
@@ -1879,36 +1794,8 @@ fn runtime_strate_names(tasks: &HVec<TaskId, 64>, boot_label: Option<&str>) -> V
 /// - current usage bytes
 /// - configured minimum bytes
 /// - configured maximum bytes (0 = unlimited)
-/// Best-effort, non-blocking silo lookup for allocator-internal accounting.
-///
-/// Uses `try_read` so that callers running under IRQs-disabled conditions
-/// (e.g. inside vmalloc) do not deadlock when SILO_MANAGER is already held
-/// by an outer call on the same CPU.  Returns `None` if the lock is contended
-/// (including a waiting writer, by design of the writer-preferring lock)
-/// or if the task is not registered in any silo.
-pub fn try_silo_id_for_task(task_id: TaskId) -> Option<u32> {
-    SILO_MANAGER.try_read()?.silo_for_task(task_id)
-}
-
-/// Best-effort read of a silo's CPU control config:
-/// `(cpu_shares, cpu_quota_us, cpu_period_us)`.
-///
-/// Non-blocking (`try_read`) so it is safe to call from scheduler safe
-/// points (deferred tick accounting) without inverting the
-/// `SILO_MANAGER -> scheduler` lock order.  Returns `None` when the registry
-/// is contended or the silo does not exist.
-pub fn try_silo_cpu_config(silo_id: u32) -> Option<(u32, u64, u64)> {
-    let mgr = SILO_MANAGER.try_read()?;
-    let silo = mgr.get(silo_id).ok()?;
-    Some((
-        silo.config.cpu_shares,
-        silo.config.cpu_quota_us,
-        silo.config.cpu_period_us,
-    ))
-}
-
 pub fn silo_info_for_task(task_id: TaskId) -> Option<(u32, Option<String>, u64, u64, u64)> {
-    let mgr = SILO_MANAGER.read();
+    let mgr = SILO_MANAGER.lock();
     let silo_id = mgr.silo_for_task(task_id)?;
     let silo = mgr.get(silo_id).ok()?;
     Some((
@@ -1918,17 +1805,6 @@ pub fn silo_info_for_task(task_id: TaskId) -> Option<(u32, Option<String>, u64, 
         silo.config.mem_min,
         silo.config.mem_max,
     ))
-}
-
-/// Identity of the silo owning `task_id`, for IPC label stamping.
-///
-/// Cheaper than `silo_info_for_task` + `list_silos_snapshot`: one lookup,
-/// no label clone, no snapshot of every other silo.
-pub fn silo_identity_for_task(task_id: TaskId) -> Option<(u32, SiloTier, StrateFamily)> {
-    let mgr = SILO_MANAGER.read();
-    let silo_id = mgr.silo_for_task(task_id)?;
-    let silo = mgr.get(silo_id).ok()?;
-    Some((silo.id.sid, silo.id.tier, silo.family))
 }
 
 /// Performs the resolve volume resource from dev path operation.
@@ -1964,15 +1840,9 @@ impl Drop for PendingStrateLaunch {
             return;
         }
         if let Some(sid) = self.silo_id {
-            // The registry guard is a temporary of this statement: it is
-            // released before MODULE_REGISTRY is taken below (documented
-            // order: SILO_MANAGER -> MODULE_REGISTRY).
-            SILO_MANAGER.write().silos.remove(&sid);
+            SILO_MANAGER.lock().silos.remove(&sid);
         }
-        // Exactly one attachment was recorded at silo creation (or none if
-        // creation failed): release it. Auto-released images disappear
-        // with their last attachment.
-        detach_module(self.module_id);
+        MODULE_REGISTRY.lock().remove(self.module_id);
     }
 }
 
@@ -1983,12 +1853,8 @@ pub fn kernel_spawn_strate(
     dev_path: Option<&str>,
 ) -> Result<u32, SyscallError> {
     let module_id = {
-        // Parse, copy and (for signed CMOD) verify outside the registry lock.
-        let (module_data, header) = prepare_owned_module(elf_data.to_vec())?;
         let mut registry = MODULE_REGISTRY.lock();
-        // No module capability is ever issued for a kernel-spawned strate:
-        // the registry owns the image and releases it with the last silo.
-        registry.insert_prepared(module_data, header, true)?
+        registry.register(elf_data.to_vec())?
     };
 
     let mut pending = PendingStrateLaunch {
@@ -1997,7 +1863,7 @@ pub fn kernel_spawn_strate(
         committed: false,
     };
     let silo_id = {
-        let mut mgr = SILO_MANAGER.write();
+        let mut mgr = SILO_MANAGER.lock();
         // For kernel_spawn_strate (manual command), we auto-assign SID > 1000.
         // In a production system, this would follow the "42" rule from Init.
         let mut sid = 1000u32;
@@ -2040,20 +1906,14 @@ pub fn kernel_spawn_strate(
             tasks: HVec::new(),
             granted_caps: HVec::new(),
             granted_resources: HVec::new(),
+            grants: HVec::new(),
             unveil_rules: HVec::new(),
             sandboxed: false,
-            stats: SiloStats::default(),
+            unveil_locked: false,
+            event_seq: 0,
             output_buf: None,
-            stop_deadline: None,
-            stop_timed_out: false,
         };
 
-        // Record the attachment while holding SILO_MANAGER (documented
-        // order: SILO_MANAGER -> MODULE_REGISTRY). On failure the silo is
-        // not published and `pending` releases the module.
-        if !MODULE_REGISTRY.lock().attach(module_id) {
-            return Err(SyscallError::BadHandle);
-        }
         mgr.silos.insert(id.sid, Box::new(silo));
         id.sid
     };
@@ -2083,39 +1943,51 @@ pub fn kernel_spawn_strate(
         seed_caps.push(cap);
     }
 
-    let display = {
-        let mgr = SILO_MANAGER.read();
-        let silo = mgr.get(silo_id)?;
-        silo.strate_label
-            .as_deref()
-            .map(String::from)
-            .unwrap_or_else(|| alloc::format!("silo-{}", silo.id.sid))
+    let load = (|| -> Result<_, SyscallError> {
+        let display = {
+            let mgr = SILO_MANAGER.lock();
+            let silo = mgr.get(silo_id)?;
+            silo.strate_label
+                .as_deref()
+                .map(String::from)
+                .unwrap_or_else(|| alloc::format!("silo-{}", silo.id.sid))
+        };
+        let task_name = alloc::format!("silo-{}/strate-admin-{}", silo_id, display);
+        let account = {
+            let mgr = SILO_MANAGER.lock();
+            mgr.get(silo_id)?.memory_account.clone()
+        };
+        crate::process::elf::load_elf_task_in_silo(
+            module_data.as_slice(),
+            &task_name,
+            &seed_caps,
+            account,
+        )
+        .map_err(map_elf_start_error)
+    })();
+    let task = match load {
+        Ok(task) => task,
+        Err(err) => {
+            // Seed capabilities are registered globally: revoke them so a
+            // failed load does not leak silo-admin/Volume authority.
+            let manager = get_capability_manager();
+            for cap in &seed_caps {
+                manager.revoke_capability(cap.id);
+            }
+            return Err(err);
+        }
     };
-    let task_name = alloc::format!("silo-{}/strate-admin-{}", silo_id, display);
-    let account = {
-        let mgr = SILO_MANAGER.read();
-        mgr.get(silo_id)?.memory_account.clone()
-    };
-    let task = crate::process::elf::load_elf_task_in_silo(
-        module_data.as_slice(),
-        &task_name,
-        &seed_caps,
-        account,
-    )
-    .map_err(map_elf_start_error)?;
     let task_id = task.id;
 
-    let mut mgr = SILO_MANAGER.write();
-    let seq = {
+    let mut mgr = SILO_MANAGER.lock();
+    {
         let silo = mgr.get_mut(silo_id)?;
         silo.tasks
             .push(task_id)
             .map_err(|_| SyscallError::QueueFull)?;
         silo.state = SiloState::Running;
-        silo.stats.tasks_created = silo.stats.tasks_created.wrapping_add(1);
-        let seq = silo.stats.record(SiloEventKind::Started);
         let fpu_xcr0 = unsafe { (*task.fpu_state.get()).xcr0_mask };
-        let effective_xcr0 = (silo.config.xcr0_mask & fpu_xcr0).max(0x3);
+        let effective_xcr0 = (silo.config.xcr0_mask & fpu_xcr0) | 0x3;
         task.xcr0_mask
             .store(effective_xcr0, core::sync::atomic::Ordering::Relaxed);
         // Propagate silo CPU affinity to task for scheduler placement.
@@ -2124,21 +1996,19 @@ pub fn kernel_spawn_strate(
             task.affinity_mask
                 .store(affinity, core::sync::atomic::Ordering::Relaxed);
         }
-        seq
-    };
+    }
     mgr.map_task(task_id, silo_id);
-    // Never hold the silo lock across add_task (it takes the scheduler lock):
-    // finish the registry update, release, then publish.
-    drop(mgr);
-    push_event(SiloEvent {
+    task.silo_id.store(silo_id, Ordering::Relaxed);
+    mgr.push_event(SiloEvent {
         silo_id: silo_id.into(),
-        seq,
         kind: SiloEventKind::Started,
+        _pad: 0,
         data0: 0,
         data1: 0,
         tick: crate::process::scheduler::ticks(),
     });
     crate::process::add_task(task);
+    drop(mgr);
     pending.committed = true;
     Ok(silo_id)
 }
@@ -2166,7 +2036,7 @@ fn resolve_selector_to_silo_id(selector: &str, mgr: &SiloManager) -> Result<u32,
 /// Performs the kernel stop silo operation.
 pub fn kernel_stop_silo(selector: &str, force_kill: bool) -> Result<u32, SyscallError> {
     let silo_id = {
-        let mgr = SILO_MANAGER.read();
+        let mgr = SILO_MANAGER.lock();
         resolve_selector_to_silo_id(selector, &mgr)?
     };
     let tasks = stop_or_kill_silo_by_id(silo_id, force_kill, false)?;
@@ -2177,7 +2047,7 @@ pub fn kernel_stop_silo(selector: &str, force_kill: bool) -> Result<u32, Syscall
 /// Performs the kernel start silo operation.
 pub fn kernel_start_silo(selector: &str) -> Result<u32, SyscallError> {
     let silo_id = {
-        let mgr = SILO_MANAGER.read();
+        let mgr = SILO_MANAGER.lock();
         resolve_selector_to_silo_id(selector, &mgr)?
     };
     let _ = start_silo_by_id(silo_id, None)?;
@@ -2186,9 +2056,22 @@ pub fn kernel_start_silo(selector: &str) -> Result<u32, SyscallError> {
 
 /// Performs the kernel destroy silo operation.
 pub fn kernel_destroy_silo(selector: &str) -> Result<u32, SyscallError> {
-    let (silo_id, module_id) = {
-        let mut mgr = SILO_MANAGER.write();
-        let silo_id = resolve_selector_to_silo_id(selector, &mgr)?;
+    let silo_id = {
+        let mgr = SILO_MANAGER.lock();
+        resolve_selector_to_silo_id(selector, &mgr)?
+    };
+    destroy_quiescent_silo(silo_id)
+}
+
+/// Removes a quiescent silo and drops the module blob it owns.
+///
+/// Shared by the selector-based kernel path and the handle-based syscall.
+/// The silo is re-checked under the manager lock, so a concurrent state change
+/// between a selector/handle lookup and this call can only make it fail with
+/// `NotFound` or `InvalidArgument`, never destroy a running silo.
+fn destroy_quiescent_silo(silo_id: u32) -> Result<u32, SyscallError> {
+    let module_id = {
+        let mut mgr = SILO_MANAGER.lock();
         let module_id = {
             let silo = mgr.get(silo_id)?;
             if !silo.tasks.is_empty() {
@@ -2202,17 +2085,27 @@ pub fn kernel_destroy_silo(selector: &str) -> Result<u32, SyscallError> {
             silo.module_id
         };
         let _ = mgr.silos.remove(&silo_id);
-        // Never recycle a SID: stale capabilities store only the SID and
-        // would otherwise authorize a future silo with the same number.
-        let _ = mgr.retired_sids.insert(silo_id);
-        (silo_id, module_id)
+        // SIDs are never reused: retiring the SID here (under the same lock)
+        // ensures a stale raw-sid capability cannot alias a future silo.
+        mgr.retired_sids.insert(silo_id);
+        module_id
     };
-    if let Some(mid) = module_id {
-        // The silo owned one attachment. Capability-owned images stay
-        // registered; auto-released ones disappear with this last reference.
-        detach_module(mid);
+    if let Some(module_id) = module_id {
+        let mut registry = MODULE_REGISTRY.lock();
+        let _ = registry.remove(module_id);
     }
     Ok(silo_id)
+}
+
+/// Performs the sys silo destroy operation.
+///
+/// Handle-based counterpart of [`kernel_destroy_silo`]: init tears down a silo
+/// it created but could not bring up, so the kernel does not keep an empty
+/// silo (and its module blob) for the rest of the boot.
+pub fn sys_silo_destroy(handle: u64) -> Result<u64, SyscallError> {
+    require_silo_admin()?;
+    let silo_id = resolve_silo_handle(handle, CapPermissions::read_write())?;
+    Ok(u64::from(destroy_quiescent_silo(silo_id)?))
 }
 
 /// Performs the kernel rename silo label operation.
@@ -2220,7 +2113,7 @@ pub fn kernel_rename_silo_label(selector: &str, new_label: &str) -> Result<u32, 
     if !is_valid_label(new_label) {
         return Err(SyscallError::InvalidArgument);
     }
-    let mut mgr = SILO_MANAGER.write();
+    let mut mgr = SILO_MANAGER.lock();
     let silo_id = resolve_selector_to_silo_id(selector, &mgr)?;
     if mgr
         .silos
@@ -2244,7 +2137,7 @@ pub fn register_boot_strate_task(task_id: TaskId, label: &str) -> Result<u32, Sy
     BOOT_REG_IN_PROGRESS.store(true, Ordering::Relaxed);
     let result = (|| -> Result<u32, SyscallError> {
         let sanitized = sanitize_label(label);
-        let mgr = SILO_MANAGER.read();
+        let mgr = SILO_MANAGER.lock();
         let mut sid = 1u32;
         while mgr.silos.contains_key(&sid) || mgr.retired_sids.contains(&sid) {
             sid = sid.checked_add(1).ok_or(SyscallError::OutOfMemory)?;
@@ -2282,22 +2175,18 @@ pub fn register_boot_strate_task(task_id: TaskId, label: &str) -> Result<u32, Sy
             },
             granted_caps: HVec::new(),
             granted_resources: HVec::new(),
+            grants: HVec::new(),
             unveil_rules: HVec::new(),
             sandboxed: false,
-            // One task is already registered above.
-            stats: SiloStats {
-                tasks_created: 1,
-                ..SiloStats::default()
-            },
+            unveil_locked: false,
+            event_seq: 0,
             output_buf: None,
-            stop_deadline: None,
-            stop_timed_out: false,
         };
 
         let task = crate::process::get_task_by_id(task_id).ok_or(SyscallError::NotFound)?;
         let address_space = task.process.address_space_arc();
 
-        let mut mgr = SILO_MANAGER.write();
+        let mut mgr = SILO_MANAGER.lock();
         if mgr.silos.contains_key(&id.sid) {
             return Err(SyscallError::Again);
         }
@@ -2313,6 +2202,7 @@ pub fn register_boot_strate_task(task_id: TaskId, label: &str) -> Result<u32, Sy
         }
         mgr.silos.insert(id.sid, Box::new(silo));
         drop(mgr);
+        task.silo_id.store(id.sid, Ordering::Relaxed);
         Ok(id.sid)
     })();
     BOOT_REG_IN_PROGRESS.store(false, Ordering::Relaxed);
@@ -2326,27 +2216,7 @@ pub fn debug_boot_reg_active() -> bool {
 
 /// Performs the resolve module handle operation.
 fn resolve_module_handle(handle: u64, required: CapPermissions) -> Result<u64, SyscallError> {
-    let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let cap_id = CapId::from_raw(handle);
-    let cap = task
-        .process
-        .capability(cap_id)
-        .ok_or(SyscallError::BadHandle)?;
-
-    if cap.resource_type != ResourceType::Module {
-        return Err(SyscallError::BadHandle);
-    }
-
-    if (!required.read || cap.permissions.read)
-        && (!required.write || cap.permissions.write)
-        && (!required.execute || cap.permissions.execute)
-        && (!required.grant || cap.permissions.grant)
-        && (!required.revoke || cap.permissions.revoke)
-    {
-        Ok(cap.resource as u64)
-    } else {
-        Err(SyscallError::PermissionDenied)
-    }
+    Ok(resolve_resource_handle(handle, ResourceType::Module, required)? as u64)
 }
 
 /// Grant the Silo Admin capability to a task (bootstrapping).
@@ -2362,7 +2232,8 @@ pub fn create_silo_admin_capability() -> Capability {
 
 pub fn grant_silo_admin_to_task(task: &alloc::sync::Arc<Task>) -> CapId {
     let cap = create_silo_admin_capability();
-    task.process.capabilities.lock().insert(cap)
+    // SAFETY: the table is internally synchronized.
+    unsafe { (&*task.process.capabilities.get()).insert(cap) }
 }
 
 // ============================================================================
@@ -2384,16 +2255,15 @@ pub fn sys_module_load(fd_or_ptr: u64, len: u64) -> Result<u64, SyscallError> {
         if len <= 4096 {
             let user = UserSliceRead::new(fd_or_ptr, len)?;
             if matches!(user.read_u8(0), Ok(b'/')) {
-                let path_buf = user.read_to_vec();
+                let path_buf = user.read_to_vec()?;
                 let path =
                     core::str::from_utf8(&path_buf).map_err(|_| SyscallError::InvalidArgument)?;
                 let data = crate::vfs::get_initfs_file_bytes(path).ok_or_else(|| {
                     log::warn!("module_load: initfs path not found: '{}'", path);
                     SyscallError::NotFound
                 })?;
-                let (module_data, header) = prepare_static_module(data)?;
                 let mut registry = MODULE_REGISTRY.lock();
-                let id = registry.insert_prepared(module_data, header, false)?;
+                let id = registry.register_static(data)?;
                 drop(registry);
 
                 let cap = get_capability_manager().create_capability(
@@ -2403,13 +2273,13 @@ pub fn sys_module_load(fd_or_ptr: u64, len: u64) -> Result<u64, SyscallError> {
                 );
 
                 let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-                let cap_id = task.process.capabilities.lock().insert(cap);
+                let cap_id = unsafe { (&*task.process.capabilities.get()).insert(cap) };
                 return Ok(cap_id.as_u64());
             }
         }
 
         let user = UserSliceRead::new(fd_or_ptr, len)?;
-        let data = user.read_to_vec();
+        let data = user.read_to_vec()?;
         if data.len() >= 4 {
             log::debug!(
                 "module_load: len={} magic={:02x}{:02x}{:02x}{:02x}",
@@ -2423,11 +2293,9 @@ pub fn sys_module_load(fd_or_ptr: u64, len: u64) -> Result<u64, SyscallError> {
             log::debug!("module_load: len={} (too small)", data.len());
         }
 
-        let (module_data, header) = prepare_owned_module(data)?;
-        let id = {
-            let mut registry = MODULE_REGISTRY.lock();
-            registry.insert_prepared(module_data, header, false)?
-        };
+        let mut registry = MODULE_REGISTRY.lock();
+        let id = registry.register(data)?;
+        drop(registry);
 
         let cap = get_capability_manager().create_capability(
             ResourceType::Module,
@@ -2436,7 +2304,7 @@ pub fn sys_module_load(fd_or_ptr: u64, len: u64) -> Result<u64, SyscallError> {
         );
 
         let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-        let cap_id = task.process.capabilities.lock().insert(cap);
+        let cap_id = unsafe { (&*task.process.capabilities.get()).insert(cap) };
 
         return Ok(cap_id.as_u64());
     }
@@ -2450,6 +2318,7 @@ pub fn sys_module_load(fd_or_ptr: u64, len: u64) -> Result<u64, SyscallError> {
     // - msg_type = IPC_STREAM_DATA, flags = payload length (0..48)
     // - msg_type = IPC_STREAM_EOF (or DATA with flags=0) ends the stream
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    let caps = unsafe { &*task.process.capabilities.get() };
     let required = CapPermissions {
         read: true,
         write: false,
@@ -2457,9 +2326,8 @@ pub fn sys_module_load(fd_or_ptr: u64, len: u64) -> Result<u64, SyscallError> {
         grant: false,
         revoke: false,
     };
-    let cap = task
-        .process
-        .capability_with_permissions(CapId::from_raw(fd_or_ptr), required)
+    let cap = caps
+        .get_with_permissions(CapId::from_raw(fd_or_ptr), required)
         .ok_or(SyscallError::PermissionDenied)?;
     let data = match cap.resource_type {
         ResourceType::File => {
@@ -2477,11 +2345,9 @@ pub fn sys_module_load(fd_or_ptr: u64, len: u64) -> Result<u64, SyscallError> {
         return Err(SyscallError::InvalidArgument);
     }
 
-    let (module_data, header) = prepare_owned_module(data)?;
-    let id = {
-        let mut registry = MODULE_REGISTRY.lock();
-        registry.insert_prepared(module_data, header, false)?
-    };
+    let mut registry = MODULE_REGISTRY.lock();
+    let id = registry.register(data)?;
+    drop(registry);
 
     let cap = get_capability_manager().create_capability(
         ResourceType::Module,
@@ -2489,7 +2355,7 @@ pub fn sys_module_load(fd_or_ptr: u64, len: u64) -> Result<u64, SyscallError> {
         CapPermissions::all(),
     );
 
-    let cap_id = task.process.capabilities.lock().insert(cap);
+    let cap_id = unsafe { (&*task.process.capabilities.get()).insert(cap) };
 
     Ok(cap_id.as_u64())
 }
@@ -2505,17 +2371,8 @@ pub fn sys_module_unload(handle: u64) -> Result<u64, SyscallError> {
         revoke: true,
     };
     let module_id = resolve_module_handle(handle, required)?;
-    let removed = {
-        let mut registry = MODULE_REGISTRY.lock();
-        // A module still attached to a silo is in use: the silo keeps the
-        // image alive even if the capability goes away.
-        if registry.attachment_count(module_id).unwrap_or(0) != 0 {
-            return Err(SyscallError::Busy);
-        }
-        registry.remove(module_id)
-    };
-    // Drop the image (module data deallocation) outside the registry lock.
-    drop(removed);
+    let mut registry = MODULE_REGISTRY.lock();
+    registry.remove(module_id);
     Ok(0)
 }
 
@@ -2533,7 +2390,9 @@ pub fn sys_module_get_symbol(handle: u64, _ordinal: u64) -> Result<u64, SyscallE
     let module = registry.get(module_id).ok_or(SyscallError::BadHandle)?;
 
     // The export table format is a simple array of u64 RVAs indexed by ordinal.
-    resolve_export_offset(module, _ordinal)
+    let rva = resolve_export_offset(module, _ordinal)?;
+    let header = module.header.ok_or(SyscallError::InvalidArgument)?;
+    Ok(header.code_offset.saturating_add(rva))
 }
 
 /// Performs the sys module query operation.
@@ -2550,51 +2409,44 @@ pub fn sys_module_query(handle: u64, out_ptr: u64) -> Result<u64, SyscallError> 
         return Err(SyscallError::Fault);
     }
 
-    let info = {
-        // Hold the registry lock only while reading metadata: user memory
-        // must never be touched under a spinlock (a fault there would leave
-        // the lock permanently taken when the task is killed).
-        let registry = MODULE_REGISTRY.lock();
-        let module = registry.get(module_id).ok_or(SyscallError::BadHandle)?;
+    let registry = MODULE_REGISTRY.lock();
+    let module = registry.get(module_id).ok_or(SyscallError::BadHandle)?;
 
-        let (format, flags, version, cpu_arch, code_size, data_size, bss_size, entry_point) =
-            if let Some(header) = module.header {
-                (
-                    1u32,
-                    header.flags,
-                    header.version,
-                    header.cpu_arch,
-                    header.code_size,
-                    header.data_size,
-                    header.bss_size,
-                    header.entry_point,
-                )
-            } else {
-                (0u32, 0u32, 0u16, 0u8, 0u64, 0u64, 0u64, 0u64)
-            };
+    let (format, flags, version, cpu_arch, code_size, data_size, bss_size, entry_point) =
+        if let Some(header) = module.header {
+            (
+                1u32,
+                header.flags,
+                header.version,
+                header.cpu_arch,
+                header.code_size,
+                header.data_size,
+                header.bss_size,
+                header.entry_point,
+            )
+        } else {
+            (0u32, 0u32, 0u16, 0u8, 0u64, 0u64, 0u64, 0u64)
+        };
 
-        // SAFETY: ModuleInfo only contains integer fields, for which all bit
-        // patterns are valid. Zeroing first also initializes the padding so
-        // no uninitialized kernel stack bytes reach userspace.
-        let mut info: ModuleInfo = unsafe { core::mem::zeroed() };
-        info.id = module.id;
-        info.format = format;
-        info.flags = flags;
-        info.version = version;
-        info.cpu_arch = cpu_arch;
-        info.reserved = 0;
-        info.code_size = code_size;
-        info.data_size = data_size;
-        info.bss_size = bss_size;
-        info.entry_point = entry_point;
-        info.total_size = module.data.len() as u64;
-        info
+    let info = ModuleInfo {
+        id: module.id,
+        format,
+        flags,
+        version,
+        cpu_arch,
+        reserved: 0,
+        _pad: 0,
+        code_size,
+        data_size,
+        bss_size,
+        entry_point,
+        total_size: module.data.len() as u64,
     };
 
     const INFO_SIZE: usize = core::mem::size_of::<ModuleInfo>();
     let user = UserSliceWrite::new(out_ptr, INFO_SIZE)?;
-    // SAFETY: INFO_SIZE matches the struct, and its padding is initialized.
-    let src = unsafe { core::slice::from_raw_parts(&info as *const ModuleInfo as *const u8, INFO_SIZE) };
+    let src =
+        unsafe { core::slice::from_raw_parts(&info as *const ModuleInfo as *const u8, INFO_SIZE) };
     user.copy_from(src);
     Ok(0)
 }
@@ -2605,13 +2457,18 @@ pub fn sys_module_query(handle: u64, out_ptr: u64) -> Result<u64, SyscallError> 
 
 /// Performs the sys silo create operation.
 pub fn sys_silo_create(config_ptr: u64) -> Result<u64, SyscallError> {
-    enforce_control_for_current_task(ControlMode::SPAWN)?;
     require_silo_admin()?;
     let config = read_user_config(config_ptr)?;
     config.validate()?;
+    let (granted_caps, granted_resources) = collect_granted(&config)?;
 
-    let mut mgr = SILO_MANAGER.write();
+    let mut mgr = SILO_MANAGER.lock();
     let id = mgr.create_silo(&config)?;
+    {
+        let silo = mgr.get_mut(id.sid)?;
+        silo.granted_caps = granted_caps;
+        silo.granted_resources = granted_resources;
+    }
     drop(mgr);
 
     let cap = get_capability_manager().create_capability(
@@ -2621,30 +2478,26 @@ pub fn sys_silo_create(config_ptr: u64) -> Result<u64, SyscallError> {
     );
 
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let cap_id = task.process.capabilities.lock().insert(cap);
+    let cap_id = unsafe { (&*task.process.capabilities.get()).insert(cap) };
 
     Ok(cap_id.as_u64())
 }
 
-/// Performs the sys silo config operation.
-pub fn sys_silo_config(handle: u64, res_ptr: u64) -> Result<u64, SyscallError> {
-    enforce_control_for_current_task(ControlMode::SPAWN)?;
-    require_silo_admin()?;
-    let config = read_user_config(res_ptr)?;
-    config.validate()?;
-    let family = decode_family(config.family)?;
-    let requested_mode = OctalMode::from_octal(config.mode);
-
+/// Validates and collects the `caps_ptr`/`caps_len` grant list of `config`
+/// against the caller's capabilities.
+fn collect_granted(
+    config: &SiloConfig,
+) -> Result<(HVec<u64, 64>, HVec<GrantedResource, 32>), SyscallError> {
     let mut granted_caps = HVec::<u64, 64>::new();
     let mut granted_resources = HVec::<GrantedResource, 32>::new();
     if config.caps_len > 0 {
         let caps_list = read_caps_list(config.caps_ptr, config.caps_len)?;
         let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+        let caps = unsafe { &*task.process.capabilities.get() };
 
         for cap_handle in caps_list {
-            let cap = task
-                .process
-                .capability(CapId::from_raw(cap_handle))
+            let cap = caps
+                .get(CapId::from_raw(cap_handle))
                 .ok_or(SyscallError::BadHandle)?;
             if !cap.permissions.grant {
                 return Err(SyscallError::PermissionDenied);
@@ -2652,10 +2505,6 @@ pub fn sys_silo_config(handle: u64, res_ptr: u64) -> Result<u64, SyscallError> {
             if !is_delegated_resource(cap.resource_type) {
                 return Err(SyscallError::InvalidArgument);
             }
-            // Mode ceiling: the target silo's requested mode must include
-            // the digit required by this capability class (see
-            // `enforce_mode_ceiling` for the ResourceType -> bit table).
-            enforce_mode_ceiling(&requested_mode, cap.resource_type)?;
             if !granted_caps.contains(&cap_handle) {
                 if let Err(cap) = granted_caps.push(cap_handle) {
                     log::warn!(
@@ -2671,24 +2520,50 @@ pub fn sys_silo_config(handle: u64, res_ptr: u64) -> Result<u64, SyscallError> {
                     resource: cap.resource,
                     permissions: cap.permissions,
                 },
-            )?;
+            );
         }
     }
+    Ok((granted_caps, granted_resources))
+}
+
+/// Performs the sys silo config operation.
+pub fn sys_silo_config(handle: u64, res_ptr: u64) -> Result<u64, SyscallError> {
+    require_silo_admin()?;
+    let config = read_user_config(res_ptr)?;
+    config.validate()?;
+    let family = decode_family(config.family)?;
+
+    let (granted_caps, granted_resources) = collect_granted(&config)?;
 
     let sid = resolve_silo_handle(handle, CapPermissions::read_write())?;
-    let mut mgr = SILO_MANAGER.write();
+    let mut mgr = SILO_MANAGER.lock();
     let silo = mgr.get_mut(sid as u32)?;
 
+    if config.sid != 0 && config.sid != silo.id.sid {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let requested_mode = OctalMode::from_octal(config.mode);
     kernel_check_spawn_invariants(&silo.id, &requested_mode)?;
+    // Identity/mode/capability changes are only allowed while the silo has no
+    // live tasks. Memory caps have their own live path (`kernel_limit_silo`).
+    let editable = matches!(
+        silo.state,
+        SiloState::Created | SiloState::Ready | SiloState::Stopped | SiloState::Crashed
+    );
+    if !editable
+        && (config.family != silo.config.family
+            || config.flags != silo.config.flags
+            || requested_mode != silo.mode
+            || config.mem_max != silo.config.mem_max
+            || granted_caps != silo.granted_caps
+            || granted_resources != silo.granted_resources)
+    {
+        return Err(SyscallError::InvalidArgument);
+    }
     if silo.sandboxed && !requested_mode.is_subset_of(&silo.mode) {
         return Err(SyscallError::PermissionDenied);
     }
     if silo.sandboxed && !requested_mode.registry.is_empty() {
-        return Err(SyscallError::PermissionDenied);
-    }
-    // Sandbox promises no further capability grants: refuse to inject a new
-    // grant list behind the sandboxed task's back.
-    if silo.sandboxed && (!granted_caps.is_empty() || !granted_resources.is_empty()) {
         return Err(SyscallError::PermissionDenied);
     }
 
@@ -2704,18 +2579,115 @@ pub fn sys_silo_config(handle: u64, res_ptr: u64) -> Result<u64, SyscallError> {
     silo.flags = config.flags as u32;
     silo.granted_caps = granted_caps;
     silo.granted_resources = granted_resources;
-    // Publish the update after releasing the registry lock: the two locks
-    // are never held together.
-    let mode_raw = silo.config.mode as u64;
-    let caps_count = silo.granted_caps.len() as u64;
-    let seq = silo.stats.record(SiloEventKind::Updated);
-    drop(mgr);
-    push_event(SiloEvent {
+    Ok(0)
+}
+
+/// Whether a silo family may be granted hardware access (IRQ/PCI/DMA).
+fn family_allows_hardware_grants(family: StrateFamily) -> bool {
+    matches!(family, StrateFamily::SYS | StrateFamily::DRV)
+}
+
+/// Whether a silo family may be granted writable PATH access.
+///
+/// Mirrors the family mode ceiling (`Family::ceiling()` in init-config):
+/// registry `BIND` (octal `0o002`) is present for SYS/DRV/FS/NET but not for
+/// WASM/USR, whose registry ceiling is `LOOKUP` only.
+fn family_allows_path_write(family: StrateFamily) -> bool {
+    matches!(
+        family,
+        StrateFamily::SYS | StrateFamily::DRV | StrateFamily::FS | StrateFamily::NET
+    )
+}
+
+/// Performs the sys silo grant operation.
+pub fn sys_silo_grant(silo_handle: u64, desc_ptr: u64, count: u64) -> Result<u64, SyscallError> {
+    require_silo_admin()?;
+    if count == 0 || count > 32 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    const DESC_SIZE: usize = core::mem::size_of::<strat9_abi::data::SiloGrantDesc>();
+    let byte_len = (count as usize)
+        .checked_mul(DESC_SIZE)
+        .ok_or(SyscallError::InvalidArgument)?;
+    let user = UserSliceRead::new(desc_ptr, byte_len)?;
+    let bytes = user.read_to_vec()?;
+
+    let mut entries = Vec::with_capacity(count as usize);
+    for chunk in bytes.chunks_exact(DESC_SIZE) {
+        // SAFETY: chunk is exactly DESC_SIZE bytes copied from userspace.
+        let desc = unsafe {
+            core::ptr::read_unaligned(chunk.as_ptr() as *const strat9_abi::data::SiloGrantDesc)
+        };
+        let path_bytes = if desc.kind == strat9_abi::data::SILO_GRANT_PATH {
+            if desc.len == 0 || desc.len > grant::MAX_GRANT_PATH_LEN as u64 {
+                return Err(SyscallError::InvalidArgument);
+            }
+            let path_user = UserSliceRead::new(desc.id, desc.len as usize)?;
+            Some(path_user.read_to_vec()?)
+        } else {
+            None
+        };
+        entries.push(grant::parse_desc(&desc, path_bytes.as_deref())?);
+    }
+
+    let sid = resolve_silo_handle(silo_handle, CapPermissions::read_write())?;
+    let mut mgr = SILO_MANAGER.lock();
+    let silo = mgr.get_mut(sid)?;
+
+    let editable = matches!(
+        silo.state,
+        SiloState::Created | SiloState::Ready | SiloState::Stopped | SiloState::Crashed
+    );
+    if !editable {
+        return Err(SyscallError::InvalidArgument);
+    }
+
+    for entry in &entries {
+        match entry.kind() {
+            grant::GrantKind::Path => {
+                if entry.write() && !family_allows_path_write(silo.family) {
+                    return Err(SyscallError::PermissionDenied);
+                }
+            }
+            grant::GrantKind::Irq | grant::GrantKind::Pci | grant::GrantKind::Dma => {
+                if !family_allows_hardware_grants(silo.family) {
+                    return Err(SyscallError::PermissionDenied);
+                }
+            }
+        }
+    }
+
+    for entry in entries {
+        silo.add_grant(entry)?;
+    }
+    Ok(0)
+}
+
+/// Clears the grant set of a silo so it can be replaced before restart.
+///
+/// Admin-only and editable-state only: a silo with live tasks (`Running` or
+/// `Paused`) rejects the reset with `InvalidArgument`.
+pub fn sys_silo_grant_reset(silo_handle: u64) -> Result<u64, SyscallError> {
+    require_silo_admin()?;
+    let sid = resolve_silo_handle(silo_handle, CapPermissions::read_write())?;
+    let mut mgr = SILO_MANAGER.lock();
+    let silo = mgr.get_mut(sid)?;
+
+    let editable = matches!(
+        silo.state,
+        SiloState::Created | SiloState::Ready | SiloState::Stopped | SiloState::Crashed
+    );
+    if !editable {
+        return Err(SyscallError::InvalidArgument);
+    }
+
+    silo.clear_grants();
+    mgr.push_event(SiloEvent {
         silo_id: sid as u64,
-        seq,
         kind: SiloEventKind::Updated,
-        data0: mode_raw,
-        data1: caps_count,
+        _pad: 0,
+        data0: 0,
+        data1: 0,
         tick: crate::process::scheduler::ticks(),
     });
     Ok(0)
@@ -2723,7 +2695,6 @@ pub fn sys_silo_config(handle: u64, res_ptr: u64) -> Result<u64, SyscallError> {
 
 /// Performs the sys silo attach module operation.
 pub fn sys_silo_attach_module(handle: u64, module_handle: u64) -> Result<u64, SyscallError> {
-    enforce_control_for_current_task(ControlMode::SPAWN)?;
     require_silo_admin()?;
     let silo_id = resolve_silo_handle(handle, CapPermissions::read_write())?;
 
@@ -2736,36 +2707,21 @@ pub fn sys_silo_attach_module(handle: u64, module_handle: u64) -> Result<u64, Sy
     };
     let module_id = resolve_module_handle(module_handle, required)?;
 
-    let mut mgr = SILO_MANAGER.write();
-    let removed = {
-        let silo = mgr.get_mut(silo_id)?;
-        let make_ready = match silo.state {
-            SiloState::Created | SiloState::Stopped | SiloState::Ready => true,
-            SiloState::Running | SiloState::Paused => false,
-            _ => return Err(SyscallError::InvalidArgument),
-        };
-        let old_module = silo.module_id;
-        let removed = if old_module == Some(module_id) {
-            // Re-attaching the same image keeps the single attachment.
-            None
-        } else {
-            // SILO_MANAGER -> MODULE_REGISTRY is the documented order.
-            let mut registry = MODULE_REGISTRY.lock();
-            if !registry.attach(module_id) {
-                return Err(SyscallError::BadHandle);
-            }
-            old_module.and_then(|old| registry.detach(old))
-        };
-        silo.module_id = Some(module_id);
-        if make_ready {
+    let mut mgr = SILO_MANAGER.lock();
+    let silo = mgr.get_mut(silo_id)?;
+
+    match silo.state {
+        SiloState::Created | SiloState::Stopped | SiloState::Ready => {
+            silo.module_id = Some(module_id);
             silo.state = SiloState::Ready;
+            Ok(0)
         }
-        removed
-    };
-    drop(mgr);
-    // Deallocate the replaced image outside both locks.
-    drop(removed);
-    Ok(0)
+        SiloState::Running | SiloState::Paused => {
+            silo.module_id = Some(module_id);
+            Ok(0)
+        }
+        _ => Err(SyscallError::InvalidArgument),
+    }
 }
 
 /// Starts silo by id.
@@ -2781,13 +2737,10 @@ fn start_silo_by_id(silo_id: u32, instance_name: Option<&str>) -> Result<u64, Sy
         silo_name,
         silo_label,
     ) = {
-        let mut mgr = SILO_MANAGER.write();
+        let mut mgr = SILO_MANAGER.lock();
         let silo = mgr.get_mut(silo_id)?;
         let previous_state = silo.state;
-        let can_start = matches!(
-            previous_state,
-            SiloState::Ready | SiloState::Stopped | SiloState::Running
-        );
+        let can_start = matches!(previous_state, SiloState::Ready | SiloState::Stopped);
         let within_task_limit = match silo.config.max_tasks {
             0 => !silo.tasks.is_full(), // bounded by kernel membership storage
             max => !silo.tasks.is_full() && silo.tasks.len() < max as usize,
@@ -2822,7 +2775,7 @@ fn start_silo_by_id(silo_id: u32, instance_name: Option<&str>) -> Result<u64, Sy
     }
 
     let rollback_loading = |state: SiloState| {
-        let mut mgr = SILO_MANAGER.write();
+        let mut mgr = SILO_MANAGER.lock();
         if let Ok(silo) = mgr.get_mut(silo_id) {
             if matches!(silo.state, SiloState::Loading) {
                 silo.state = if state == SiloState::Running && silo.tasks.is_empty() {
@@ -2850,6 +2803,7 @@ fn start_silo_by_id(silo_id: u32, instance_name: Option<&str>) -> Result<u64, Sy
                 return Err(SyscallError::PermissionDenied);
             }
         };
+        let caps = unsafe { &*task.process.capabilities.get() };
         let mut out = Vec::with_capacity(granted_caps.len());
         for handle in granted_caps {
             // Enforce: caller must currently hold the capability.
@@ -2857,11 +2811,7 @@ fn start_silo_by_id(silo_id: u32, instance_name: Option<&str>) -> Result<u64, Sy
                 rollback_loading(previous_state);
                 return Err(SyscallError::PermissionDenied);
             }
-            let dup = {
-                let mut caps = task.process.capabilities.lock();
-                caps.duplicate(CapId::from_raw(handle))
-            };
-            let Some(dup) = dup else {
+            let Some(mut dup) = caps.duplicate(CapId::from_raw(handle)) else {
                 rollback_loading(previous_state);
                 return Err(SyscallError::PermissionDenied);
             };
@@ -2871,10 +2821,10 @@ fn start_silo_by_id(silo_id: u32, instance_name: Option<&str>) -> Result<u64, Sy
             // could hold an unrelated capability at the same slot. Verify
             // the duplicated capability actually matches a resource that
             // was explicitly granted to this silo before seeding it.
-            let authorized = granted_resources
+            let Some(grant) = granted_resources
                 .iter()
-                .any(|g| g.resource_type == dup.resource_type && g.resource == dup.resource);
-            if !authorized {
+                .find(|g| g.resource_type == dup.resource_type && g.resource == dup.resource)
+            else {
                 log::warn!(
                     "[silo] start sid={}: cap handle {} does not match any \
                      granted resource (type={:?}, resource={:#x}) - denied",
@@ -2882,6 +2832,19 @@ fn start_silo_by_id(silo_id: u32, instance_name: Option<&str>) -> Result<u64, Sy
                     handle,
                     dup.resource_type,
                     dup.resource
+                );
+                rollback_loading(previous_state);
+                return Err(SyscallError::PermissionDenied);
+            };
+            // The grant's permissions are the authority ceiling: never widen
+            // the delegated capability beyond what the silo was granted.
+            dup.permissions = dup.permissions.intersection(&grant.permissions);
+            if dup.permissions.is_none() {
+                log::warn!(
+                    "[silo] start sid={}: cap handle {} narrowed to no \
+                     permissions by granted resource - denied",
+                    silo_id,
+                    handle
                 );
                 rollback_loading(previous_state);
                 return Err(SyscallError::PermissionDenied);
@@ -2915,7 +2878,7 @@ fn start_silo_by_id(silo_id: u32, instance_name: Option<&str>) -> Result<u64, Sy
     };
 
     let account = {
-        let mgr = SILO_MANAGER.read();
+        let mgr = SILO_MANAGER.lock();
         mgr.get(silo_id)?.memory_account.clone()
     };
     let load_result = crate::process::elf::load_elf_task_in_silo(
@@ -2938,6 +2901,13 @@ fn start_silo_by_id(silo_id: u32, instance_name: Option<&str>) -> Result<u64, Sy
     let task = match load_result {
         Ok(task) => task,
         Err(e) => {
+            // Only the admin capability is globally registered here; the
+            // duplicated grants live solely in `seed_caps`. Revoke all ids
+            // (missing ones are a no-op) so a failed load leaks no authority.
+            let manager = get_capability_manager();
+            for cap in &seed_caps {
+                manager.revoke_capability(cap.id);
+            }
             rollback_loading(previous_state);
             return Err(e);
         }
@@ -2949,14 +2919,20 @@ fn start_silo_by_id(silo_id: u32, instance_name: Option<&str>) -> Result<u64, Sy
     // instead of EBADF (which can cause busy-loops) or blocking on the
     // keyboard (which would steal input from the foreground shell).
     let bg_stdin = crate::vfs::create_background_stdin();
-    let fd_table = unsafe { &mut *task.process.fd_table.get() };
-    fd_table.insert_at(crate::vfs::STDIN, bg_stdin);
+    task.process
+        .fd_table
+        .lock()
+        .insert_at(crate::vfs::STDIN, bg_stdin);
 
-    let mut mgr = SILO_MANAGER.write();
-    let seq = {
+    let mut mgr = SILO_MANAGER.lock();
+    {
         let silo = match mgr.get_mut(silo_id) {
             Ok(silo) => silo,
             Err(e) => {
+                // The silo vanished concurrently. Dropping `task` releases its
+                // `Arc<Process>`; the final `AddressSpace` drop unmaps user
+                // regions and releases the silo memory account (see
+                // `AddressSpace::Drop`). No silent leak.
                 return Err(e);
             }
         };
@@ -2968,14 +2944,17 @@ fn start_silo_by_id(silo_id: u32, instance_name: Option<&str>) -> Result<u64, Sy
             rollback_loading(previous_state);
             return Err(SyscallError::QueueFull);
         }
-        silo.tasks
-            .push(task_id)
-            .map_err(|_| SyscallError::QueueFull)?;
+        if silo.tasks.push(task_id).is_err() {
+            // Unreachable after the capacity check above; if it ever happens,
+            // dropping `task` reclaims its address space / memory account as
+            // described above.
+            drop(mgr);
+            rollback_loading(previous_state);
+            return Err(SyscallError::QueueFull);
+        }
         silo.state = SiloState::Running;
-        silo.stats.tasks_created = silo.stats.tasks_created.wrapping_add(1);
-        let seq = silo.stats.record(SiloEventKind::Started);
         let fpu_xcr0 = unsafe { (*task.fpu_state.get()).xcr0_mask };
-        let effective_xcr0 = (silo.config.xcr0_mask & fpu_xcr0).max(0x3);
+        let effective_xcr0 = (silo.config.xcr0_mask & fpu_xcr0) | 0x3;
         task.xcr0_mask
             .store(effective_xcr0, core::sync::atomic::Ordering::Relaxed);
         // Propagate silo CPU affinity to task for scheduler placement.
@@ -2984,27 +2963,24 @@ fn start_silo_by_id(silo_id: u32, instance_name: Option<&str>) -> Result<u64, Sy
             task.affinity_mask
                 .store(affinity, core::sync::atomic::Ordering::Relaxed);
         }
-        seq
-    };
+    }
     mgr.map_task(task_id, silo_id);
-    // Never hold the silo lock across add_task (it takes the scheduler lock):
-    // finish the registry update, release, then publish.
-    drop(mgr);
-    push_event(SiloEvent {
+    task.silo_id.store(silo_id, Ordering::Relaxed);
+    mgr.push_event(SiloEvent {
         silo_id: silo_id.into(),
-        seq,
         kind: SiloEventKind::Started,
+        _pad: 0,
         data0: 0,
         data1: 0,
         tick: crate::process::scheduler::ticks(),
     });
     crate::process::add_task(task);
+    drop(mgr);
     Ok(task_pid as u64)
 }
 
 /// Performs the sys silo start operation.
 pub fn sys_silo_start(handle: u64) -> Result<u64, SyscallError> {
-    enforce_control_for_current_task(ControlMode::SPAWN)?;
     require_silo_admin()?;
     let required = CapPermissions {
         read: false,
@@ -3026,12 +3002,11 @@ pub fn sys_silo_start_named(
     if name_len == 0 {
         return sys_silo_start(handle);
     }
-    enforce_control_for_current_task(ControlMode::SPAWN)?;
     require_silo_admin()?;
     if name_len > 64 {
         return Err(SyscallError::InvalidArgument);
     }
-    let bytes = UserSliceRead::new(name_ptr, name_len as usize)?.read_to_vec();
+    let bytes = UserSliceRead::new(name_ptr, name_len as usize)?.read_to_vec()?;
     let name = core::str::from_utf8(&bytes).map_err(|_| SyscallError::InvalidArgument)?;
     if !is_valid_label(name) {
         return Err(SyscallError::InvalidArgument);
@@ -3050,66 +3025,61 @@ pub fn sys_silo_start_named(
 /// Best-effort cleanup hook called by the scheduler when a task terminates.
 ///
 /// Ensures `task_to_silo` mappings are removed even for normal exits and
-/// transitions a running/paused/stopping silo to `Stopped` when its last task
-/// is gone. A silo whose graceful-stop deadline expired is `Crashed` in the
-/// meantime and settles to `Stopped` here as well.
+/// transitions a running/paused silo to `Stopped` when its last task is gone.
 pub fn on_task_terminated(task_id: TaskId) {
-    let stopped_silo = {
-        let mut mgr = SILO_MANAGER.write();
-        let silo_id = match mgr.silo_for_task(task_id) {
-            Some(id) => id,
-            None => return,
-        };
-        mgr.unmap_task(task_id);
+    let mut mgr = SILO_MANAGER.lock();
+    let silo_id = match mgr.silo_for_task(task_id) {
+        Some(id) => id,
+        None => return,
+    };
+    mgr.unmap_task(task_id);
 
-        let mut stopped_seq = None;
-        if let Ok(silo) = mgr.get_mut(silo_id) {
-            if let Some(pos) = silo.tasks.iter().position(|tid| *tid == task_id) {
-                silo.tasks.swap_remove(pos);
-                silo.stats.tasks_terminated = silo.stats.tasks_terminated.wrapping_add(1);
-            }
-            if silo.tasks.is_empty() {
-                if let Some(next) = settle_on_empty(silo.state, silo.stop_timed_out) {
-                    silo.state = next;
-                    silo.stop_deadline = None;
-                    silo.stop_timed_out = false;
-                    stopped_seq = Some(silo.stats.record(SiloEventKind::Stopped));
+    let mut emit_stopped = false;
+    if let Ok(silo) = mgr.get_mut(silo_id) {
+        if let Some(pos) = silo.tasks.iter().position(|tid| *tid == task_id) {
+            silo.tasks.swap_remove(pos);
+        }
+        if silo.tasks.is_empty() {
+            match silo.state {
+                SiloState::Running
+                | SiloState::Paused
+                | SiloState::Stopping
+                | SiloState::Crashed => {
+                    silo.state = SiloState::Stopped;
+                    silo.event_seq = silo.event_seq.wrapping_add(1);
+                    emit_stopped = true;
                 }
+                _ => {}
             }
         }
-        // The guard is released before the event push: SILO_MANAGER and
-        // SILO_EVENTS are never held together.
-        stopped_seq.map(|seq| (silo_id, seq))
-    };
+    }
 
-    if let Some((silo_id, seq)) = stopped_silo {
-        push_event(SiloEvent {
+    if emit_stopped {
+        mgr.push_event(SiloEvent {
             silo_id: silo_id.into(),
-            seq,
             kind: SiloEventKind::Stopped,
+            _pad: 0,
             data0: 0,
             data1: 0,
             tick: crate::process::scheduler::ticks(),
         });
+        drop(mgr);
+        // A dead silo must not keep DMA mappings alive.  The IOMMU layer
+        // takes its own locks, so this runs after SILO_MANAGER is released.
+        crate::hardware::iommu::revoke_owner(silo_id);
     }
 }
 
 /// Stops or kill silo by id.
-///
-/// A graceful stop (`force_kill == false`) moves the silo to `Stopping` and
-/// arms [`Silo::stop_deadline`] once; [`tick_sweep`] force-kills whatever is
-/// still alive at the deadline. A forced stop clears the deadline and kills
-/// immediately.
 fn stop_or_kill_silo_by_id(
     silo_id: u32,
     force_kill: bool,
     require_running: bool,
 ) -> Result<HVec<TaskId, 64>, SyscallError> {
-    let now = crate::process::scheduler::ticks();
-    let (tasks, kill_seq) = {
-        let mut mgr = SILO_MANAGER.write();
+    let mut mgr = SILO_MANAGER.lock();
+    let tasks = {
         let silo = mgr.get_mut(silo_id)?;
-        let tasks = match silo.state {
+        match silo.state {
             SiloState::Running | SiloState::Paused | SiloState::Stopping | SiloState::Crashed => {
                 // Membership survives until the scheduler's termination callback.
                 // It remains available to security checks and memory cleanup.
@@ -3118,40 +3088,19 @@ fn stop_or_kill_silo_by_id(
                 } else {
                     SiloState::Stopping
                 };
-                if silo.state == SiloState::Stopping {
-                    if force_kill {
-                        // Forced kills terminate immediately: no grace period.
-                        silo.stop_deadline = None;
-                    } else if silo.stop_deadline.is_none() {
-                        // Arm once: repeated SIGTERM requests do not extend
-                        // the deadline.
-                        silo.stop_deadline = Some(stop_grace_deadline(now));
-                    }
-                } else {
-                    silo.stop_deadline = None;
-                    silo.stop_timed_out = false;
-                }
                 silo.tasks.clone()
             }
             SiloState::Created | SiloState::Ready | SiloState::Stopped if !require_running => {
-                silo.stop_deadline = None;
                 HVec::new()
             }
             _ => return Err(SyscallError::InvalidArgument),
-        };
-        let kill_seq = if force_kill {
-            Some(silo.stats.record(SiloEventKind::Killed))
-        } else {
-            None
-        };
-        (tasks, kill_seq)
+        }
     };
-    // Push the event only after releasing the registry lock.
-    if let Some(seq) = kill_seq {
-        push_event(SiloEvent {
+    if force_kill {
+        mgr.push_event(SiloEvent {
             silo_id: silo_id.into(),
-            seq,
             kind: SiloEventKind::Killed,
+            _pad: 0,
             data0: 0,
             data1: 0,
             tick: crate::process::scheduler::ticks(),
@@ -3174,116 +3123,10 @@ fn request_silo_task_termination(tasks: &HVec<TaskId, 64>, force_kill: bool) {
     }
 }
 
-/// Periodic sweep enforcing graceful-stop deadlines.
-///
-/// Called once per timer tick from deferred work, next to
-/// `silo_cpu::tick_sweep`. A silo that stays `Stopping` past
-/// [`STOP_GRACE_TIMEOUT_SECS`] is escalated:
-///
-/// - its remaining tasks are force-killed (`Killed` event, `data1` carries
-///   the grace period in seconds);
-/// - it becomes `Crashed` until the termination callback reaps the last task,
-///   then settles to `Stopped` (`Stopped` event).
-///
-/// A silo whose tasks are already gone at the deadline goes straight to
-/// `Stopped`. Deadlines are cleared whenever the silo leaves `Stopping`, so
-/// stale entries are ignored defensively.
-///
-/// One silo is handled per iteration so nothing allocates while
-/// `SILO_MANAGER` is held; kills happen after the lock is released.
-pub fn tick_sweep() {
-    loop {
-        let now = crate::process::scheduler::ticks();
-        let expired = {
-            // Deferred work can run at a point where the current CPU already
-            // holds SILO_MANAGER (e.g. vmalloc from inside a silo-locked
-            // allocation): never block there, a later tick catches up.
-            let mut mgr = match SILO_MANAGER.try_write() {
-                Some(mgr) => mgr,
-                None => return,
-            };
-            let mut expired: Option<(u32, HVec<TaskId, 64>, SiloEventKind, u64)> = None;
-            for (silo_id, silo) in mgr.silos.iter_mut() {
-                let Some(deadline) = silo.stop_deadline else {
-                    continue;
-                };
-                if now < deadline {
-                    continue;
-                }
-                silo.stop_deadline = None;
-                if silo.state != SiloState::Stopping {
-                    continue;
-                }
-                if silo.tasks.is_empty() {
-                    silo.state = SiloState::Stopped;
-                    let seq = silo.stats.record(SiloEventKind::Stopped);
-                    expired = Some((*silo_id, HVec::new(), SiloEventKind::Stopped, seq));
-                } else {
-                    // Escalate: the graceful signal was not honoured in
-                    // time. `on_task_terminated` settles Crashed -> Stopped
-                    // once the last task is reaped.
-                    silo.stop_timed_out = true;
-                    silo.state = SiloState::Crashed;
-                    let seq = silo.stats.record(SiloEventKind::Killed);
-                    expired = Some((*silo_id, silo.tasks.clone(), SiloEventKind::Killed, seq));
-                }
-                break;
-            }
-            expired
-        };
-        let Some((silo_id, tasks, kind, seq)) = expired else {
-            return;
-        };
-        push_event(SiloEvent {
-            silo_id: silo_id.into(),
-            seq,
-            kind,
-            data0: 0,
-            data1: if kind == SiloEventKind::Stopped {
-                0
-            } else {
-                STOP_GRACE_TIMEOUT_SECS
-            },
-            tick: now,
-        });
-        if kind == SiloEventKind::Stopped {
-            continue;
-        }
-        // Force-kill outside SILO_MANAGER. The current task is killed last:
-        // its kill context-switches away and never returns, so everything
-        // else must be handled first. The deferred-work re-entrance guard is
-        // released around that final kill for the same reason.
-        let current = crate::process::current_task_id();
-        for tid in tasks.iter().filter(|tid| Some(**tid) != current) {
-            crate::process::kill_task(*tid);
-        }
-        if let Some(cur) = current {
-            if tasks.iter().any(|tid| *tid == cur) {
-                let guard = crate::process::scheduler::deferred_work::release_processing_guard();
-                crate::process::kill_task(cur);
-                crate::process::scheduler::deferred_work::restore_processing_guard(guard);
-            }
-        }
-    }
-}
-
 /// Admit descendants before publication, preserving silo limits and affinity.
 /// Keeping the registry lock through publication prevents stop racing admission.
-///
-/// # Why the write lock spans `add_task_with_parent`
-///
-/// This is the one deliberate exception to "never hold a silo lock across
-/// scheduler calls". Releasing the guard between the membership push and
-/// publication would let a concurrent stop observe the child in `tasks`,
-/// mark it dead, and then have `add_task_on_cpu` unconditionally reset it to
-/// `Ready` when it is published - a stopped silo would gain a runnable task.
-/// The lock order used here (`SILO_MANAGER -> scheduler`) is the documented
-/// allowed order; scheduler paths never take `SILO_MANAGER` while holding a
-/// scheduler lock (they use `try_read` after release), so this cannot
-/// deadlock. Nothing here is made worse by the RwLock conversion: it is the
-/// same critical section as before.
 pub(crate) fn add_child_task_to_silo(parent: TaskId, child: Arc<Task>) -> Result<(), SyscallError> {
-    let mut mgr = SILO_MANAGER.write();
+    let mut mgr = SILO_MANAGER.lock();
     if let Some(sid) = mgr.silo_for_task(parent) {
         let silo = mgr.get_mut(sid)?;
         if silo.state != SiloState::Running {
@@ -3306,8 +3149,8 @@ pub(crate) fn add_child_task_to_silo(parent: TaskId, child: Arc<Task>) -> Result
         silo.tasks
             .push(child.id)
             .map_err(|_| SyscallError::QueueFull)?;
-        silo.stats.tasks_created = silo.stats.tasks_created.wrapping_add(1);
         mgr.map_task(child.id, sid);
+        child.silo_id.store(sid, Ordering::Relaxed);
     }
     crate::process::scheduler::add_task_with_parent(child, parent);
     Ok(())
@@ -3315,7 +3158,6 @@ pub(crate) fn add_child_task_to_silo(parent: TaskId, child: Arc<Task>) -> Result
 
 /// Performs the sys silo stop operation.
 pub fn sys_silo_stop(handle: u64) -> Result<u64, SyscallError> {
-    enforce_control_for_current_task(ControlMode::STOP)?;
     require_silo_admin()?;
     let required = CapPermissions {
         read: false,
@@ -3333,7 +3175,6 @@ pub fn sys_silo_stop(handle: u64) -> Result<u64, SyscallError> {
 
 /// Performs the sys silo kill operation.
 pub fn sys_silo_kill(handle: u64) -> Result<u64, SyscallError> {
-    enforce_control_for_current_task(ControlMode::STOP)?;
     require_silo_admin()?;
     let required = CapPermissions {
         read: false,
@@ -3353,11 +3194,8 @@ pub fn sys_silo_kill(handle: u64) -> Result<u64, SyscallError> {
 
 /// Performs the silo has capability operation.
 fn silo_has_capability(task: &Task, cap_id: u64) -> bool {
-    task.process
-        .capabilities
-        .lock()
-        .get(CapId::from_raw(cap_id))
-        .is_some()
+    let caps = unsafe { &*task.process.capabilities.get() };
+    caps.get(CapId::from_raw(cap_id)).is_some()
 }
 
 /// Returns whether delegated resource.
@@ -3379,6 +3217,7 @@ fn is_delegated_resource(rt: ResourceType) -> bool {
 
 /// Returns whether admin task.
 fn is_admin_task(task: &Task) -> bool {
+    let caps = unsafe { &*task.process.capabilities.get() };
     let required = CapPermissions {
         read: false,
         write: false,
@@ -3386,10 +3225,7 @@ fn is_admin_task(task: &Task) -> bool {
         grant: true,
         revoke: false,
     };
-    task.process
-        .capabilities
-        .lock()
-        .has_resource_with_permissions(ResourceType::Silo, SILO_ADMIN_RESOURCE, required)
+    caps.has_resource_with_permissions(ResourceType::Silo, SILO_ADMIN_RESOURCE, required)
 }
 
 /// Maps elf start error.
@@ -3434,25 +3270,20 @@ fn merge_permissions(a: CapPermissions, b: CapPermissions) -> CapPermissions {
 
 /// Performs the permissions subset operation.
 fn permissions_subset(requested: CapPermissions, allowed: CapPermissions) -> bool {
-    (!requested.read || allowed.read)
-        && (!requested.write || allowed.write)
-        && (!requested.execute || allowed.execute)
-        && (!requested.grant || allowed.grant)
-        && (!requested.revoke || allowed.revoke)
+    requested.is_subset_of(&allowed)
 }
 
 /// Performs the add or merge granted resource operation.
-fn add_or_merge_granted_resource(
-    list: &mut HVec<GrantedResource, 32>,
-    grant: GrantedResource,
-) -> Result<(), SyscallError> {
+fn add_or_merge_granted_resource(list: &mut HVec<GrantedResource, 32>, grant: GrantedResource) {
     for existing in list.iter_mut() {
         if existing.resource_type == grant.resource_type && existing.resource == grant.resource {
             existing.permissions = merge_permissions(existing.permissions, grant.permissions);
-            return Ok(());
+            return;
         }
     }
-    list.push(grant).map_err(|_| SyscallError::QueueFull)
+    if list.push(grant).is_err() {
+        log::warn!("[silo] granted_resources full (capacity=32), resource dropped");
+    }
 }
 
 /// Performs the register current task granted resource operation.
@@ -3462,7 +3293,7 @@ pub fn register_current_task_granted_resource(
     permissions: CapPermissions,
 ) -> Result<(), SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let mut mgr = SILO_MANAGER.write();
+    let mut mgr = SILO_MANAGER.lock();
     let silo_id = mgr
         .silo_for_task(task.id)
         .ok_or(SyscallError::PermissionDenied)?;
@@ -3474,7 +3305,7 @@ pub fn register_current_task_granted_resource(
             resource,
             permissions,
         },
-    )?;
+    );
     Ok(())
 }
 
@@ -3487,16 +3318,16 @@ pub fn enforce_cap_for_current_task(handle: u64) -> Result<(), SyscallError> {
         return Ok(());
     }
 
-    let cap = task
-        .process
-        .capability(CapId::from_raw(handle))
+    let caps = unsafe { &*task.process.capabilities.get() };
+    let cap = caps
+        .get(CapId::from_raw(handle))
         .ok_or(SyscallError::BadHandle)?;
 
     if !is_delegated_resource(cap.resource_type) {
         return Ok(());
     }
 
-    let mgr = SILO_MANAGER.read();
+    let mgr = SILO_MANAGER.lock();
     if let Some(silo_id) = mgr.silo_for_task(task.id) {
         if let Ok(silo) = mgr.get(silo_id) {
             for grant in &silo.granted_resources {
@@ -3513,187 +3344,65 @@ pub fn enforce_cap_for_current_task(handle: u64) -> Result<(), SyscallError> {
     Err(SyscallError::PermissionDenied)
 }
 
-// ============================================================================
-// Octal-mode enforcement
-// ============================================================================
-//
-// The octal mode `[Control][Hardware][Registry]` is a *ceiling* on what a
-// silo may do at runtime. Three helpers expose one uniform policy:
-//
-// - A task holding the Silo Admin capability bypasses every check
-//   (`is_admin_task`). It can reconfigure any silo's mode, so the mode is not
-//   a boundary for it. This is the same bypass `enforce_path_for_current_task`
-//   already applies.
-// - A task that belongs to no silo is DENIED. It has no mode, so no
-//   privileged class is authorized; this keeps the historical behaviour of
-//   `enforce_registry_bind_for_current_task`. Kernel/boot tasks that never
-//   enter a silo are unaffected because they call the `kernel_*` helpers
-//   directly, not these syscall-side checks. (Unveil path enforcement is a
-//   separate mechanism and stays permissive for unsiloed tasks.)
-// - A sandboxed silo is denied any non-empty class: the sandbox promises
-//   "no new access", only already-held capability handles keep working.
-// - Otherwise the required bits must be a subset of the silo's current mode.
-//
-// Callers must not hold `SILO_MANAGER` (these helpers take it).
-fn enforce_mode_for_current_task(required: OctalMode) -> Result<(), SyscallError> {
+/// Performs the enforce registry bind for current task operation.
+pub fn enforce_registry_bind_for_current_task() -> Result<(), SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     if is_admin_task(&task) {
         return Ok(());
     }
-    let mgr = SILO_MANAGER.read();
+    let mgr = SILO_MANAGER.lock();
     let silo_id = mgr
         .silo_for_task(task.id)
         .ok_or(SyscallError::PermissionDenied)?;
     let silo = mgr.get(silo_id)?;
-    let mode = silo.mode;
-    let sandboxed = silo.sandboxed;
-    drop(mgr);
-    if sandboxed && !required.is_empty() {
+    if silo.sandboxed {
         return Err(SyscallError::PermissionDenied);
     }
-    if required.is_subset_of(&mode) {
+    if silo.mode.registry.contains(RegistryMode::BIND) {
         Ok(())
     } else {
         Err(SyscallError::PermissionDenied)
     }
 }
 
-/// Require Control-digit bits (silo management) for the current task.
-pub fn enforce_control_for_current_task(required: ControlMode) -> Result<(), SyscallError> {
-    enforce_mode_for_current_task(OctalMode {
-        control: required,
-        hardware: HardwareMode::empty(),
-        registry: RegistryMode::empty(),
-    })
-}
-
-/// Require Hardware-digit bits (bedrock access) for the current task.
-pub fn enforce_hardware_for_current_task(required: HardwareMode) -> Result<(), SyscallError> {
-    enforce_mode_for_current_task(OctalMode {
-        control: ControlMode::empty(),
-        hardware: required,
-        registry: RegistryMode::empty(),
-    })
-}
-
-/// Require Registry-digit bits (Plan 9 namespace / IPC) for the current task.
-pub fn enforce_registry_for_current_task(required: RegistryMode) -> Result<(), SyscallError> {
-    enforce_mode_for_current_task(OctalMode {
-        control: ControlMode::empty(),
-        hardware: HardwareMode::empty(),
-        registry: required,
-    })
-}
-
-/// Performs the enforce registry bind for current task operation.
-pub fn enforce_registry_bind_for_current_task() -> Result<(), SyscallError> {
-    enforce_registry_for_current_task(RegistryMode::BIND)
-}
-
-/// Hardware digit required to hold a capability of this resource class.
-///
-/// This is the Hardware half of the mode-ceiling table (see
-/// `enforce_mode_ceiling`); an empty result means the class is not governed
-/// by the Hardware digit.
-pub fn required_hardware_mode(rt: ResourceType) -> HardwareMode {
-    match rt {
-        // Raw port I/O.
-        ResourceType::IoPortRange => HardwareMode::IO,
-        // IRQ lines.
-        ResourceType::InterruptLine => HardwareMode::INTERRUPT,
-        // A device handle is programmed through its ports/MMIO.
-        ResourceType::Device => HardwareMode::IO,
-        // Keyboard delivery is interrupt-driven.
-        ResourceType::Keyboard => HardwareMode::INTERRUPT,
-        // A NIC owns DMA rings, MMIO/ports and its IRQ.
-        ResourceType::Nic => HardwareMode::all(),
-        // A block volume is programmed I/O plus DMA transfers.
-        ResourceType::Volume => HardwareMode::IO.union(HardwareMode::DMA),
-        // Sharing/mapping physical frames across silos is DMA-class access.
-        ResourceType::MemoryRegion | ResourceType::AddressSpace => HardwareMode::DMA,
-        _ => HardwareMode::empty(),
-    }
-}
-
-/// Registry digit required to hold a capability of this resource class.
-///
-/// This is the Registry half of the mode-ceiling table (see
-/// `enforce_mode_ceiling`); an empty result means the class is not governed
-/// by the Registry digit.
-pub fn required_registry_mode(rt: ResourceType) -> RegistryMode {
-    match rt {
-        // A namespace handle lets the holder resolve names.
-        ResourceType::Namespace => RegistryMode::LOOKUP,
-        // Ports and transports are the objects an IPC interceptor/middleware
-        // holds: the PROXY role.
-        ResourceType::IpcPort | ResourceType::IpcTransport => RegistryMode::PROXY,
-        _ => RegistryMode::empty(),
-    }
-}
-
-/// Enforce the octal-mode ceiling for one capability class.
-///
-/// Table (ResourceType -> required bit):
-///
-/// | ResourceType            | Hardware   | Registry |
-/// |-------------------------|------------|----------|
-/// | IoPortRange             | IO         | -        |
-/// | InterruptLine           | INTERRUPT  | -        |
-/// | Device                  | IO         | -        |
-/// | Keyboard                | INTERRUPT  | -        |
-/// | Nic                     | all        | -        |
-/// | Volume                  | IO \| DMA  | -        |
-/// | MemoryRegion            | DMA        | -        |
-/// | AddressSpace            | DMA        | -        |
-/// | Namespace               | -          | LOOKUP   |
-/// | IpcPort / IpcTransport  | -          | PROXY    |
-/// | everything else         | -          | -        |
-///
-/// `mode` is the mode of the silo that will hold the capability.
-pub fn enforce_mode_ceiling(mode: &OctalMode, rt: ResourceType) -> Result<(), SyscallError> {
-    let hardware = required_hardware_mode(rt);
-    if !hardware.is_empty() && !mode.hardware.contains(hardware) {
-        return Err(SyscallError::PermissionDenied);
-    }
-    let registry = required_registry_mode(rt);
-    if !registry.is_empty() && !mode.registry.contains(registry) {
-        return Err(SyscallError::PermissionDenied);
-    }
-    Ok(())
-}
-
-/// Enforce the mode ceiling when `granter` hands a capability of class `rt`
-/// to `target`.
-///
-/// Exemptions, all deliberate:
-/// - either side is an admin task (Silo Admin capability): admins can change
-///   any mode anyway, and this keeps init's grants to boot silos working;
-/// - granter and target live in the same silo: same trust domain, the mode
-///   already admitted the capability for the granter;
-/// - the target is in no silo: there is no mode to enforce (capability
-///   permissions remain the only gate).
-pub fn enforce_cap_mode_ceiling(
-    granter: &Task,
-    target: &Task,
-    rt: ResourceType,
-) -> Result<(), SyscallError> {
-    if required_hardware_mode(rt).is_empty() && required_registry_mode(rt).is_empty() {
-        return Ok(());
-    }
-    if is_admin_task(granter) || is_admin_task(target) {
-        return Ok(());
-    }
-    let mgr = SILO_MANAGER.read();
-    let Some(target_silo) = mgr.silo_for_task(target.id) else {
-        return Ok(());
+/// Performs the enforce registry lookup for current task operation.
+/// Whether the calling task may hold a foreign `EP_MINT` right (§8 of the IPC
+/// v2 spec): silo admin, a task outside any silo (kernel/boot), or a silo with
+/// `RegistryMode::PROXY` that is not sandboxed.
+pub fn current_task_may_proxy() -> bool {
+    let Some(task) = current_task_clone() else {
+        return true;
     };
-    if mgr.silo_for_task(granter.id) == Some(target_silo) {
+    if is_admin_task(&task) {
+        return true;
+    }
+    let mgr = SILO_MANAGER.lock();
+    let Some(silo_id) = mgr.silo_for_task(task.id) else {
+        return true;
+    };
+    mgr.get(silo_id)
+        .map(|silo| !silo.sandboxed && silo.mode.registry.contains(RegistryMode::PROXY))
+        .unwrap_or(false)
+}
+
+pub fn enforce_registry_lookup_for_current_task() -> Result<(), SyscallError> {
+    let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    if is_admin_task(&task) {
         return Ok(());
     }
-    let silo = mgr.get(target_silo)?;
-    let mode = silo.mode;
-    drop(mgr);
-    enforce_mode_ceiling(&mode, rt)
+    let mgr = SILO_MANAGER.lock();
+    let silo_id = mgr
+        .silo_for_task(task.id)
+        .ok_or(SyscallError::PermissionDenied)?;
+    let silo = mgr.get(silo_id)?;
+    if silo.sandboxed {
+        return Err(SyscallError::PermissionDenied);
+    }
+    if silo.mode.registry.contains(RegistryMode::LOOKUP) {
+        Ok(())
+    } else {
+        Err(SyscallError::PermissionDenied)
+    }
 }
 
 /// Enforce console access for the current task.
@@ -3705,15 +3414,19 @@ pub fn enforce_console_access() -> Result<(), SyscallError> {
     if is_admin_task(&task) {
         return Ok(());
     }
-    let mgr = SILO_MANAGER.read();
+    let mgr = SILO_MANAGER.lock();
     if let Some(silo_id) = mgr.silo_for_task(task.id) {
         if let Ok(silo) = mgr.get(silo_id) {
-            if matches!(silo.family, StrateFamily::SYS | StrateFamily::NET) {
+            if matches!(
+                silo.family,
+                StrateFamily::SYS | StrateFamily::DRV | StrateFamily::NET
+            ) {
                 return Ok(());
             }
         }
     }
     drop(mgr);
+    let caps = unsafe { &*task.process.capabilities.get() };
     let required = CapPermissions {
         read: false,
         write: true,
@@ -3721,12 +3434,7 @@ pub fn enforce_console_access() -> Result<(), SyscallError> {
         grant: false,
         revoke: false,
     };
-    if task
-        .process
-        .capabilities
-        .lock()
-        .has_resource_type_with_permissions(ResourceType::Console, required)
-    {
+    if caps.has_resource_type_with_permissions(ResourceType::Console, required) {
         Ok(())
     } else {
         Err(SyscallError::PermissionDenied)
@@ -3735,13 +3443,15 @@ pub fn enforce_console_access() -> Result<(), SyscallError> {
 
 /// Performs the sys silo event next operation.
 pub fn sys_silo_event_next(_event_ptr: u64) -> Result<u64, SyscallError> {
-    enforce_control_for_current_task(ControlMode::LIST)?;
     require_silo_admin()?;
     if _event_ptr == 0 {
         return Err(SyscallError::Fault);
     }
 
-    let event = SILO_EVENTS.lock().pop_front();
+    let event = {
+        let mut mgr = SILO_MANAGER.lock();
+        mgr.events.pop_front()
+    };
 
     let event = match event {
         Some(e) => e,
@@ -3750,43 +3460,14 @@ pub fn sys_silo_event_next(_event_ptr: u64) -> Result<u64, SyscallError> {
 
     const EVT_SIZE: usize = core::mem::size_of::<SiloEvent>();
     let user = UserSliceWrite::new(_event_ptr, EVT_SIZE)?;
-    // Serialize field by field: copying the struct wholesale would also copy
-    // the uninitialized padding between `kind` and `data0` to userspace.
-    let mut raw = [0u8; EVT_SIZE];
-    let mut put = |offset: usize, bytes: &[u8]| {
-        raw[offset..offset + bytes.len()].copy_from_slice(bytes);
-    };
-    put(
-        core::mem::offset_of!(SiloEvent, silo_id),
-        &event.silo_id.to_ne_bytes(),
-    );
-    put(
-        core::mem::offset_of!(SiloEvent, seq),
-        &event.seq.to_ne_bytes(),
-    );
-    put(
-        core::mem::offset_of!(SiloEvent, kind),
-        &(event.kind as u32).to_ne_bytes(),
-    );
-    put(
-        core::mem::offset_of!(SiloEvent, data0),
-        &event.data0.to_ne_bytes(),
-    );
-    put(
-        core::mem::offset_of!(SiloEvent, data1),
-        &event.data1.to_ne_bytes(),
-    );
-    put(
-        core::mem::offset_of!(SiloEvent, tick),
-        &event.tick.to_ne_bytes(),
-    );
-    user.copy_from(&raw);
+    let src =
+        unsafe { core::slice::from_raw_parts(&event as *const SiloEvent as *const u8, EVT_SIZE) };
+    user.copy_from(src);
     Ok(0)
 }
 
 /// Performs the sys silo suspend operation.
 pub fn sys_silo_suspend(handle: u64) -> Result<u64, SyscallError> {
-    enforce_control_for_current_task(ControlMode::STOP)?;
     require_silo_admin()?;
     let required = CapPermissions {
         read: false,
@@ -3800,15 +3481,13 @@ pub fn sys_silo_suspend(handle: u64) -> Result<u64, SyscallError> {
     // Lock is released before suspend_task (which takes the scheduler lock)
     // to avoid lock-ordering deadlock. Tasks added between the two locks
     // won't be suspended : acceptable best-effort trade-off.
-    let (tasks, seq) = {
-        let mut mgr = SILO_MANAGER.write();
+    let tasks = {
+        let mut mgr = SILO_MANAGER.lock();
         let silo = mgr.get_mut(silo_id)?;
         match silo.state {
             SiloState::Running => {
                 silo.state = SiloState::Paused;
-                let tasks = silo.tasks.clone();
-                let seq = silo.stats.record(SiloEventKind::Paused);
-                (tasks, seq)
+                silo.tasks.clone()
             }
             _ => return Err(SyscallError::InvalidArgument),
         }
@@ -3818,10 +3497,11 @@ pub fn sys_silo_suspend(handle: u64) -> Result<u64, SyscallError> {
         crate::process::suspend_task(*tid);
     }
 
-    push_event(SiloEvent {
+    let mut mgr = SILO_MANAGER.lock();
+    mgr.push_event(SiloEvent {
         silo_id: silo_id.into(),
-        seq,
         kind: SiloEventKind::Paused,
+        _pad: 0,
         data0: 0,
         data1: 0,
         tick: crate::process::scheduler::ticks(),
@@ -3832,7 +3512,6 @@ pub fn sys_silo_suspend(handle: u64) -> Result<u64, SyscallError> {
 
 /// Performs the sys silo resume operation.
 pub fn sys_silo_resume(handle: u64) -> Result<u64, SyscallError> {
-    enforce_control_for_current_task(ControlMode::STOP)?;
     require_silo_admin()?;
     let required = CapPermissions {
         read: false,
@@ -3843,15 +3522,13 @@ pub fn sys_silo_resume(handle: u64) -> Result<u64, SyscallError> {
     };
     let silo_id = resolve_silo_handle(handle, required)?;
 
-    let (tasks, seq) = {
-        let mut mgr = SILO_MANAGER.write();
+    let tasks = {
+        let mut mgr = SILO_MANAGER.lock();
         let silo = mgr.get_mut(silo_id)?;
         match silo.state {
             SiloState::Paused => {
                 silo.state = SiloState::Running;
-                let tasks = silo.tasks.clone();
-                let seq = silo.stats.record(SiloEventKind::Resumed);
-                (tasks, seq)
+                silo.tasks.clone()
             }
             _ => return Err(SyscallError::InvalidArgument),
         }
@@ -3862,10 +3539,11 @@ pub fn sys_silo_resume(handle: u64) -> Result<u64, SyscallError> {
         crate::process::resume_task(*tid);
     }
 
-    push_event(SiloEvent {
+    let mut mgr = SILO_MANAGER.lock();
+    mgr.push_event(SiloEvent {
         silo_id: silo_id.into(),
-        seq,
         kind: SiloEventKind::Resumed,
+        _pad: 0,
         data0: 0,
         data1: 0,
         tick: crate::process::scheduler::ticks(),
@@ -3879,16 +3557,15 @@ pub fn sys_silo_resume(handle: u64) -> Result<u64, SyscallError> {
 // ============================================================================
 
 pub fn kernel_suspend_silo(selector: &str) -> Result<u32, SyscallError> {
-    let (silo_id, tasks, seq) = {
-        let mut mgr = SILO_MANAGER.write();
+    let (silo_id, tasks) = {
+        let mut mgr = SILO_MANAGER.lock();
         let silo_id = resolve_selector_to_silo_id(selector, &mgr)?;
         let silo = mgr.get_mut(silo_id)?;
         match silo.state {
             SiloState::Running => {
                 silo.state = SiloState::Paused;
                 let t = silo.tasks.clone();
-                let seq = silo.stats.record(SiloEventKind::Paused);
-                (silo_id, t, seq)
+                (silo_id, t)
             }
             _ => return Err(SyscallError::InvalidArgument),
         }
@@ -3896,10 +3573,11 @@ pub fn kernel_suspend_silo(selector: &str) -> Result<u32, SyscallError> {
     for tid in &tasks {
         crate::process::suspend_task(*tid);
     }
-    push_event(SiloEvent {
+    let mut mgr = SILO_MANAGER.lock();
+    mgr.push_event(SiloEvent {
         silo_id: silo_id.into(),
-        seq,
         kind: SiloEventKind::Paused,
+        _pad: 0,
         data0: 0,
         data1: 0,
         tick: crate::process::scheduler::ticks(),
@@ -3908,16 +3586,15 @@ pub fn kernel_suspend_silo(selector: &str) -> Result<u32, SyscallError> {
 }
 
 pub fn kernel_resume_silo(selector: &str) -> Result<u32, SyscallError> {
-    let (silo_id, tasks, seq) = {
-        let mut mgr = SILO_MANAGER.write();
+    let (silo_id, tasks) = {
+        let mut mgr = SILO_MANAGER.lock();
         let silo_id = resolve_selector_to_silo_id(selector, &mgr)?;
         let silo = mgr.get_mut(silo_id)?;
         match silo.state {
             SiloState::Paused => {
                 silo.state = SiloState::Running;
                 let t = silo.tasks.clone();
-                let seq = silo.stats.record(SiloEventKind::Resumed);
-                (silo_id, t, seq)
+                (silo_id, t)
             }
             _ => return Err(SyscallError::InvalidArgument),
         }
@@ -3925,10 +3602,11 @@ pub fn kernel_resume_silo(selector: &str) -> Result<u32, SyscallError> {
     for tid in &tasks {
         crate::process::resume_task(*tid);
     }
-    push_event(SiloEvent {
+    let mut mgr = SILO_MANAGER.lock();
+    mgr.push_event(SiloEvent {
         silo_id: silo_id.into(),
-        seq,
         kind: SiloEventKind::Resumed,
+        _pad: 0,
         data0: 0,
         data1: 0,
         tick: crate::process::scheduler::ticks(),
@@ -3937,96 +3615,71 @@ pub fn kernel_resume_silo(selector: &str) -> Result<u32, SyscallError> {
 }
 
 pub fn silo_detail_snapshot(selector: &str) -> Result<SiloDetailSnapshot, SyscallError> {
-    // Collect only cheap, allocation-free copies under the registry lock.
-    // All strings and runtime lookups are built once the lock is released.
-    let (id, name, label, state, tasks, mem_used, config, family, sandboxed, stats, caps_count, unveil) = {
-        let mgr = SILO_MANAGER.read();
-        let silo_id = resolve_selector_to_silo_id(selector, &mgr)?;
-        let s = mgr.get(silo_id)?;
-        let mut unveil = HVec::<(Arc<str>, u8), 128>::new();
-        for rule in &s.unveil_rules {
-            let bits = (if rule.rights.read { 4 } else { 0 })
-                | (if rule.rights.write { 2 } else { 0 })
-                | (if rule.rights.execute { 1 } else { 0 });
-            let _ = unveil.push((rule.path.clone(), bits));
-        }
-        (
-            s.id,
-            s.name.clone(),
-            s.strate_label.clone(),
-            s.state,
-            s.tasks.clone(),
-            s.memory_account.used(),
-            s.config,
-            s.family,
-            s.sandboxed,
-            s.stats,
-            s.granted_caps.len(),
-            unveil,
-        )
-    };
-
-    let graphics_flags = config.flags
-        & (SILO_FLAG_GRAPHICS
-            | SILO_FLAG_WEBRTC_NATIVE
-            | SILO_FLAG_GRAPHICS_READ_ONLY
-            | SILO_FLAG_WEBRTC_TURN_FORCE);
-
-    let base = SiloSnapshot {
-        id: id.sid,
-        tier: id.tier,
-        name: String::from(name.as_ref()),
-        strate_label: label.as_deref().map(String::from),
-        state,
-        task_count: tasks.len(),
-        runtime_strates: runtime_strate_names(&tasks, label.as_deref()),
-        mem_usage_bytes: mem_used,
-        mem_min_bytes: config.mem_min,
-        mem_max_bytes: config.mem_max,
-        mode: config.mode,
-        graphics_flags,
-        graphics_max_sessions: config.graphics_max_sessions,
-        graphics_session_ttl_sec: config.graphics_session_ttl_sec,
-    };
-
-    let cpu_stats = crate::process::scheduler::silo_cpu::stats(id.sid).unwrap_or_default();
-
-    Ok(SiloDetailSnapshot {
-        base,
-        family,
-        sandboxed,
-        stats,
-        cpu_shares: config.cpu_shares,
-        cpu_quota_us: config.cpu_quota_us,
-        cpu_period_us: config.cpu_period_us,
-        cpu_usage_ticks: cpu_stats.usage_ticks,
-        cpu_period_used_ticks: cpu_stats.period_used_ticks,
-        cpu_throttled: cpu_stats.throttled,
-        cpu_throttle_events: cpu_stats.throttle_events,
-        cpu_affinity_mask: config.cpu_affinity_mask,
-        max_tasks: config.max_tasks,
-        task_ids: tasks.iter().map(|t| t.as_u64()).collect(),
-        unveil_rules: unveil
-            .into_iter()
-            .map(|(path, bits)| (String::from(path.as_ref()), bits))
+    let mgr = SILO_MANAGER.lock();
+    let silo_id = resolve_selector_to_silo_id(selector, &mgr)?;
+    let s = mgr.get(silo_id)?;
+    let tasks = s.tasks.clone();
+    let label = s.strate_label.clone();
+    let mut detail = SiloDetailSnapshot {
+        base: SiloSnapshot {
+            id: s.id.sid,
+            tier: s.id.tier,
+            name: String::from(s.name.as_ref()),
+            strate_label: s.strate_label.as_deref().map(String::from),
+            state: s.state,
+            task_count: s.tasks.len(),
+            runtime_strates: Vec::new(),
+            mem_usage_bytes: s.memory_account.used(),
+            mem_min_bytes: s.config.mem_min,
+            mem_max_bytes: s.config.mem_max,
+            mode: s.config.mode,
+            graphics_flags: s.config.flags
+                & (SILO_FLAG_GRAPHICS
+                    | SILO_FLAG_WEBRTC_NATIVE
+                    | SILO_FLAG_GRAPHICS_READ_ONLY
+                    | SILO_FLAG_WEBRTC_TURN_FORCE),
+            graphics_max_sessions: s.config.graphics_max_sessions,
+            graphics_session_ttl_sec: s.config.graphics_session_ttl_sec,
+        },
+        family: s.family,
+        sandboxed: s.sandboxed,
+        cpu_shares: s.config.cpu_shares,
+        cpu_affinity_mask: s.config.cpu_affinity_mask,
+        max_tasks: s.config.max_tasks,
+        task_ids: s.tasks.iter().map(|t| t.as_u64()).collect(),
+        unveil_rules: s
+            .unveil_rules
+            .iter()
+            .map(|r| {
+                let bits = (if r.rights.read { 4 } else { 0 })
+                    | (if r.rights.write { 2 } else { 0 })
+                    | (if r.rights.execute { 1 } else { 0 });
+                (r.path.clone(), bits)
+            })
             .collect(),
-        granted_caps_count: caps_count,
-        cpu_features_required: config.cpu_features_required,
-        cpu_features_allowed: config.cpu_features_allowed,
-        xcr0_mask: config.xcr0_mask,
-        graphics_flags,
-        graphics_max_sessions: config.graphics_max_sessions,
-        graphics_session_ttl_sec: config.graphics_session_ttl_sec,
-    })
+        granted_caps_count: s.granted_caps.len(),
+        cpu_features_required: s.config.cpu_features_required,
+        cpu_features_allowed: s.config.cpu_features_allowed,
+        xcr0_mask: s.config.xcr0_mask,
+        graphics_flags: s.config.flags
+            & (SILO_FLAG_GRAPHICS
+                | SILO_FLAG_WEBRTC_NATIVE
+                | SILO_FLAG_GRAPHICS_READ_ONLY
+                | SILO_FLAG_WEBRTC_TURN_FORCE),
+        graphics_max_sessions: s.config.graphics_max_sessions,
+        graphics_session_ttl_sec: s.config.graphics_session_ttl_sec,
+    };
+    drop(mgr);
+    detail.base.runtime_strates = runtime_strate_names(&tasks, label.as_deref());
+    Ok(detail)
 }
 
 pub fn list_events_snapshot() -> Vec<SiloEventSnapshot> {
-    let events = SILO_EVENTS.lock();
-    events
+    let mgr = SILO_MANAGER.lock();
+    mgr.events
         .iter()
         .map(|e| SiloEventSnapshot {
             silo_id: e.silo_id,
-            seq: e.seq,
             kind: e.kind,
             data0: e.data0,
             data1: e.data1,
@@ -4036,20 +3689,15 @@ pub fn list_events_snapshot() -> Vec<SiloEventSnapshot> {
 }
 
 pub fn list_events_for_silo(selector: &str) -> Result<Vec<SiloEventSnapshot>, SyscallError> {
-    // Resolve the selector under the registry lock, then read the event ring
-    // under its own lock: never hold both (SILO_MANAGER -> SILO_EVENTS only).
-    let silo_id = {
-        let mgr = SILO_MANAGER.read();
-        resolve_selector_to_silo_id(selector, &mgr)?
-    };
+    let mgr = SILO_MANAGER.lock();
+    let silo_id = resolve_selector_to_silo_id(selector, &mgr)?;
     let sid64 = silo_id as u64;
-    let events = SILO_EVENTS.lock();
-    Ok(events
+    Ok(mgr
+        .events
         .iter()
         .filter(|e| e.silo_id == sid64)
         .map(|e| SiloEventSnapshot {
             silo_id: e.silo_id,
-            seq: e.seq,
             kind: e.kind,
             data0: e.data0,
             data1: e.data1,
@@ -4060,25 +3708,14 @@ pub fn list_events_for_silo(selector: &str) -> Result<Vec<SiloEventSnapshot>, Sy
 
 pub fn kernel_pledge_silo(selector: &str, mode_val: u16) -> Result<(u16, u16), SyscallError> {
     let new_mode = OctalMode::from_octal(mode_val);
-    let (silo_id, old_raw, seq) = {
-        let mut mgr = SILO_MANAGER.write();
-        let silo_id = resolve_selector_to_silo_id(selector, &mgr)?;
-        let silo = mgr.get_mut(silo_id)?;
-        let old_raw = silo.config.mode;
-        silo.mode.pledge(new_mode)?;
-        silo.config.mode = mode_val;
-        let seq = silo.stats.record(SiloEventKind::Updated);
-        (silo_id, old_raw, seq)
-    };
-    push_event(SiloEvent {
-        silo_id: silo_id as u64,
-        seq,
-        kind: SiloEventKind::Updated,
-        data0: mode_val as u64,
-        data1: 0,
-        tick: crate::process::scheduler::ticks(),
-    });
-    Ok((old_raw, mode_val))
+    let mut mgr = SILO_MANAGER.lock();
+    let silo_id = resolve_selector_to_silo_id(selector, &mgr)?;
+    let silo = mgr.get_mut(silo_id)?;
+    let old_raw = mode_bits(&silo.mode);
+    silo.mode.pledge(new_mode)?;
+    let new_raw = mode_bits(&silo.mode);
+    silo.config.mode = new_raw;
+    Ok((old_raw, new_raw))
 }
 
 pub fn kernel_unveil_silo(
@@ -4091,61 +3728,44 @@ pub fn kernel_unveil_silo(
         write: rights_str.contains('w'),
         execute: rights_str.contains('x'),
     };
-    // Encode rights like `silo info` displays them: read = 4, write = 2,
-    // execute = 1.
-    let rights_enc =
-        ((rights.read as u64) << 2) | ((rights.write as u64) << 1) | rights.execute as u64;
-    let (silo_id, seq, rule_count) = {
-        let mut mgr = SILO_MANAGER.write();
-        let silo_id = resolve_selector_to_silo_id(selector, &mgr)?;
-        let silo = mgr.get_mut(silo_id)?;
-        if silo.sandboxed {
-            return Err(SyscallError::PermissionDenied);
+    // Lexical normalization only: this does not resolve symlinks, so callers
+    // must supply canonical paths (admin/shell normally do).
+    let path = normalize_unveil_path(path)?;
+    let mut mgr = SILO_MANAGER.lock();
+    let silo_id = resolve_selector_to_silo_id(selector, &mgr)?;
+    let silo = mgr.get_mut(silo_id)?;
+    if silo.unveil_locked {
+        log::warn!(
+            "[silo] unveil denied: sid={} is sandboxed/pledged, path='{}'",
+            silo_id,
+            path
+        );
+        return Err(SyscallError::PermissionDenied);
+    }
+    if let Some(rule) = silo.unveil_rules.iter_mut().find(|r| r.path == path) {
+        // Never replace: intersect so an existing exact rule cannot widen.
+        rule.rights = rights.intersect(rule.rights);
+    } else {
+        if silo
+            .unveil_rules
+            .push(UnveilRule {
+                path: String::from(path),
+                rights,
+            })
+            .is_err()
+        {
+            log::warn!("[silo] unveil_rules full (capacity=128), rule dropped");
         }
-        if let Some(rule) = silo.unveil_rules.iter_mut().find(|r| r.path.as_ref() == path) {
-            // Unveil is monotonic: a later call may only narrow rights.
-            rule.rights = rule.rights.intersect(rights);
-        } else {
-            if silo
-                .unveil_rules
-                .push(UnveilRule {
-                    path: Arc::from(path),
-                    rights,
-                })
-                .is_err()
-            {
-                log::warn!("[silo] unveil_rules full (capacity=128), rule dropped");
-            }
-        }
-        let seq = silo.stats.record(SiloEventKind::Updated);
-        (silo_id, seq, silo.unveil_rules.len() as u64)
-    };
-    push_event(SiloEvent {
-        silo_id: silo_id as u64,
-        seq,
-        kind: SiloEventKind::Updated,
-        data0: rights_enc,
-        data1: rule_count,
-        tick: crate::process::scheduler::ticks(),
-    });
+    }
     Ok(silo_id)
 }
 
 pub fn kernel_sandbox_silo(selector: &str) -> Result<u32, SyscallError> {
-    let silo_id = {
-        let mut mgr = SILO_MANAGER.write();
-        let silo_id = resolve_selector_to_silo_id(selector, &mgr)?;
-        let silo = mgr.get_mut(silo_id)?;
-        if !silo.sandboxed {
-            silo.sandboxed = true;
-            // Same irreversible reduction as SYS_SILO_ENTER_SANDBOX: drop the
-            // registry digit and keep the raw ABI view in sync.
-            silo.mode.registry = RegistryMode::empty();
-            silo.config.mode = ((silo.mode.control.bits() as u16) << 6)
-                | ((silo.mode.hardware.bits() as u16) << 3);
-        }
-        silo_id
-    };
+    let mut mgr = SILO_MANAGER.lock();
+    let silo_id = resolve_selector_to_silo_id(selector, &mgr)?;
+    let silo = mgr.get_mut(silo_id)?;
+    silo.sandboxed = true;
+    silo.unveil_locked = true;
     crate::audit::log(
         crate::audit::AuditCategory::Security,
         0,
@@ -4157,12 +3777,12 @@ pub fn kernel_sandbox_silo(selector: &str) -> Result<u32, SyscallError> {
 
 /// Get the silo ID for a given task, if any.
 pub fn task_silo_id(task_id: TaskId) -> Option<u32> {
-    SILO_MANAGER.read().silo_for_task(task_id)
+    SILO_MANAGER.lock().silo_for_task(task_id)
 }
 
 /// Append data to a silo's output ring buffer (called from `sys_debug_log`).
 pub fn silo_output_write(silo_id: u32, data: &[u8]) {
-    let mut mgr = SILO_MANAGER.write();
+    let mut mgr = SILO_MANAGER.lock();
     if let Ok(silo) = mgr.get_mut(silo_id) {
         let buf = silo
             .output_buf
@@ -4173,26 +3793,15 @@ pub fn silo_output_write(silo_id: u32, data: &[u8]) {
 
 /// Drain the output buffer for a silo, returning accumulated bytes.
 pub fn silo_output_drain(selector: &str) -> Result<Vec<u8>, SyscallError> {
-    // Take the buffer under the lock, drain (allocation + copy) outside, then
-    // put it back only if no concurrent writer already installed a fresh one.
-    let (silo_id, mut buf) = {
-        let mut mgr = SILO_MANAGER.write();
-        let silo_id = resolve_selector_to_silo_id(selector, &mgr)?;
-        let silo = mgr.get_mut(silo_id)?;
-        match silo.output_buf.take() {
-            Some(buf) => (silo_id, buf),
-            None => return Ok(Vec::new()),
-        }
+    let mut mgr = SILO_MANAGER.lock();
+    let silo_id = resolve_selector_to_silo_id(selector, &mgr)?;
+    let silo = mgr.get_mut(silo_id)?;
+    let mut buf = match silo.output_buf.take() {
+        Some(buf) => buf,
+        None => return Ok(Vec::new()),
     };
     let out = buf.drain();
-    {
-        let mut mgr = SILO_MANAGER.write();
-        if let Ok(silo) = mgr.get_mut(silo_id) {
-            if silo.output_buf.is_none() {
-                silo.output_buf = Some(buf);
-            }
-        }
-    }
+    silo.output_buf = Some(buf);
     Ok(out)
 }
 
@@ -4201,7 +3810,7 @@ pub fn silo_output_drain(selector: &str) -> Result<Vec<u8>, SyscallError> {
 /// `key` can be: `mem_max`, `mem_min`, `max_tasks`, `cpu_shares`.
 /// Values are parsed as u64 (bytes for memory, count otherwise).
 pub fn kernel_limit_silo(selector: &str, key: &str, value: u64) -> Result<u32, SyscallError> {
-    let mut mgr = SILO_MANAGER.write();
+    let mut mgr = SILO_MANAGER.lock();
     let silo_id = resolve_selector_to_silo_id(selector, &mgr)?;
     let silo = mgr.get_mut(silo_id)?;
     let mut next_mem_min = silo.config.mem_min;
@@ -4218,18 +3827,10 @@ pub fn kernel_limit_silo(selector: &str, key: &str, value: u64) -> Result<u32, S
             next_max_tasks = value as u32;
         }
         "cpu_shares" => {
-            if value > u32::MAX as u64 {
-                return Err(SyscallError::InvalidArgument);
+            if value != 0 {
+                return Err(SyscallError::NotSupported);
             }
-            let shares = value as u32;
-            if shares != 0
-                && !(crate::process::scheduler::silo_cpu::MIN_SHARES
-                    ..=crate::process::scheduler::silo_cpu::MAX_SHARES)
-                    .contains(&shares)
-            {
-                return Err(SyscallError::InvalidArgument);
-            }
-            next_cpu_shares = shares;
+            next_cpu_shares = 0;
         }
         _ => return Err(SyscallError::InvalidArgument),
     }
@@ -4354,8 +3955,8 @@ pub fn handle_user_fault(
     dump_user_fault(task_id, reason, extra, subcode, rip);
 
     // Best-effort: map task to silo, mark crashed, emit event, kill tasks.
-    let tasks = {
-        let mut mgr = SILO_MANAGER.write();
+    let (silo_id, tasks) = {
+        let mut mgr = SILO_MANAGER.lock();
         let silo_id = match mgr.silo_for_task(task_id) {
             Some(id) => id,
             None => {
@@ -4370,27 +3971,28 @@ pub fn handle_user_fault(
             }
         };
         let mut tasks = HVec::<TaskId, 64>::new();
-        let mut fault_seq = 0u64;
         {
             if let Ok(silo) = mgr.get_mut(silo_id) {
                 silo.state = SiloState::Crashed;
                 tasks = silo.tasks.clone();
-                fault_seq = silo.stats.record(SiloEventKind::Crashed);
+                silo.event_seq = silo.event_seq.wrapping_add(1);
             }
         }
-        // Release the registry lock before touching the event ring (and
-        // before the kill loop below, which re-enters task_silo_id).
-        drop(mgr);
-        push_event(SiloEvent {
+        mgr.push_event(SiloEvent {
             silo_id: silo_id.into(),
-            seq: fault_seq,
             kind: SiloEventKind::Crashed,
+            _pad: 0,
             data0: pack_fault(reason, subcode),
             data1: extra,
             tick: crate::process::scheduler::ticks(),
         });
-        tasks
+        (silo_id, tasks)
     };
+
+    // A crashed silo must not keep DMA mappings alive. The IOMMU layer takes
+    // its own locks, so revoke only after SILO_MANAGER has been released.
+    // Idempotent, so racing `on_task_terminated` may revoke twice.
+    crate::hardware::iommu::revoke_owner(silo_id);
 
     for tid in &tasks {
         crate::process::kill_task(*tid);

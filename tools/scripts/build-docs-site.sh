@@ -189,8 +189,24 @@ if [[ -d "${SITE_DIR}" ]]; then
 fi
 mkdir -p "${SITE_DIR}/api"
 cp -r "${ROOT_DIR}/docs-site/book/." "${SITE_DIR}/"
-cp -r "${RUSTDOC_DIR}/." "${SITE_DIR}/api/"
+# Every package can fail rustdoc (see FAILED_PACKAGES above); target/doc may
+# then be absent, and the site must still publish the mdBook pages.
+if [[ -d "${RUSTDOC_DIR}" ]]; then
+  cp -r "${RUSTDOC_DIR}/." "${SITE_DIR}/api/"
+else
+  echo "==> WARNING: ${RUSTDOC_DIR} missing; publishing without rustdoc pages"
+fi
 touch "${SITE_DIR}/.nojekyll"
+
+# Re-inject the live demo payload so the full-site rsync in publish-doc.sh
+# (which uses --delete) does not drop it.
+if [[ -f "${ROOT_DIR}/build/demo/build.json" ]]; then
+  mkdir -p "${SITE_DIR}/demo"
+  cp "${ROOT_DIR}"/build/demo/*.json "${SITE_DIR}/demo/"
+  # Images are not re-injected here: the vhost is a 250 MiB tmpfs, so the
+  # guest image is linked from the build reference instead (see publish-demo.sh).
+  echo "==> Re-injected live demo build reference into ${SITE_DIR}/demo/"
+fi
 
 echo "==> Generating API index page"
 python3 - "${SITE_DIR}/api" <<'PY'

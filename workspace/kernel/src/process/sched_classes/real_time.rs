@@ -1,7 +1,32 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 // SPDX-License-Identifier: MPL-2.0
 
 use super::{CurrentRuntime, SchedClassRq};
-use crate::{arch::timer::TIMER_HZ, process::task::Task};
+use crate::{
+    arch::timer::{NS_PER_TICK, TIMER_HZ},
+    process::task::Task,
+};
 use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 use intrusive_collections::{intrusive_adapter, LinkedList, LinkedListLink};
@@ -41,7 +66,7 @@ impl RealTimePriority {
     }
 
     /// Performs the get operation.
-    pub fn get(self) -> u8 {
+    pub const fn get(self) -> u8 {
         self.0
     }
 }
@@ -156,7 +181,7 @@ impl SchedClassRq for RealTimeClassRq {
         };
 
         // If the task was degraded and its period has expired, reset budget.
-        let now = crate::process::scheduler::ticks();
+        let now = crate::process::scheduler::now_ns() / NS_PER_TICK;
         if task.rt_degraded.load(Ordering::Relaxed) {
             let period_start = task.rt_budget_period_start.load(Ordering::Relaxed);
             if now.saturating_sub(period_start) >= RT_BUDGET_PERIOD_TICKS {
@@ -180,7 +205,7 @@ impl SchedClassRq for RealTimeClassRq {
             return None;
         }
 
-        let now = crate::process::scheduler::ticks();
+        let now = crate::process::scheduler::now_ns() / NS_PER_TICK;
 
         // Scan from highest to lowest priority, skipping degraded tasks.
         let mut scan_bitmap = self.bitmap;
@@ -216,7 +241,7 @@ impl SchedClassRq for RealTimeClassRq {
             return Some(task);
         }
 
-        // All RT tasks degraded — let Fair class handle scheduling.
+        // All RT tasks degraded : let Fair class handle scheduling.
         None
     }
 
@@ -225,9 +250,11 @@ impl SchedClassRq for RealTimeClassRq {
             return true;
         }
 
-        // Consume budget.
+        // Consume budget. The budget is expressed in ticks (also exposed to
+        // userspace by SYS_SCHED_INFO); round a partial tick up so a task is
+        // never credited less runtime than it actually consumed.
         let remaining = task.rt_budget_remaining.load(Ordering::Relaxed);
-        let consumed = rt.delta_ticks.min(remaining);
+        let consumed = rt.delta_ns.div_ceil(NS_PER_TICK).min(remaining);
         let new_remaining = remaining.saturating_sub(consumed);
         task.rt_budget_remaining
             .store(new_remaining, Ordering::Relaxed);
@@ -235,7 +262,11 @@ impl SchedClassRq for RealTimeClassRq {
         // If budget exhausted, mark degraded.  The task will be skipped
         // in pick_next until its period expires.
         if new_remaining == 0 && consumed > 0 {
-            task.rt_degraded.store(true, Ordering::Relaxed);
+            // Count the transition only once per budget period, not on every
+            // tick: `rt_degraded` stays set until the period is replenished.
+            if !task.rt_degraded.swap(true, Ordering::Relaxed) {
+                task.rt_overruns.fetch_add(1, Ordering::Relaxed);
+            }
             return true; // Preempt immediately.
         }
 
@@ -247,7 +278,7 @@ impl SchedClassRq for RealTimeClassRq {
         match task.sched_policy() {
             super::SchedPolicy::RealTimeRR { .. } => {
                 // Round Robin: preempt after RT_RR_QUANTUM_TICKS.
-                rt.period_delta_ticks >= RT_RR_QUANTUM_TICKS
+                rt.period_delta_ns >= RT_RR_QUANTUM_TICKS.saturating_mul(NS_PER_TICK)
             }
             super::SchedPolicy::RealTimeFifo { .. } => {
                 // FIFO: run until blocked, yielded, or budget exhausted.

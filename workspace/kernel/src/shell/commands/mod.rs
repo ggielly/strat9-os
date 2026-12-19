@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Shell command registry and entry points
 //!
 
@@ -10,11 +32,16 @@ pub mod mem;
 pub mod net;
 pub mod proc;
 pub mod ps;
+#[cfg(target_arch = "x86_64")]
+pub mod screendiff;
 pub mod sys;
 pub mod timer;
 pub mod top;
 pub mod util;
 pub mod vfs;
+pub mod vm;
+#[cfg(target_arch = "x86_64")]
+pub mod vmtop;
 
 use super::ShellError;
 use alloc::{collections::BTreeMap, string::String};
@@ -32,6 +59,7 @@ impl CommandRegistry {
         // General
         registry.register("help", help::cmd_help);
         registry.register("version", sys::cmd_version);
+        registry.register("s9vm", sys::cmd_s9vm);
         registry.register("clear", sys::cmd_clear);
         registry.register("reboot", sys::cmd_reboot);
         registry.register("shutdown", sys::cmd_shutdown);
@@ -71,6 +99,7 @@ impl CommandRegistry {
         // Hardware / IPC / Diagnostics
         registry.register("lspci", hw::cmd_lspci);
         registry.register("lsns", hw::cmd_lsns);
+        registry.register("iommu", hw::cmd_iommu);
         registry.register("cpuinfo", sys::cmd_cpuinfo);
         registry.register("dmesg", util::cmd_dmesg);
         registry.register("audit", util::cmd_audit);
@@ -97,6 +126,7 @@ impl CommandRegistry {
         // Scheduler
         registry.register("scheduler", sys::cmd_scheduler);
         registry.register("trace", sys::cmd_trace);
+        registry.register("profile", sys::cmd_profile);
 
         // Graphics
         #[cfg(target_arch = "x86_64")]
@@ -104,6 +134,10 @@ impl CommandRegistry {
         #[cfg(target_arch = "x86_64")]
         registry.register("gfx-demo", gfx::cmd_gfx_demo);
         registry.register("top", top::cmd_top);
+        #[cfg(target_arch = "x86_64")]
+        registry.register("vmtop", vmtop::cmd_vmtop);
+        #[cfg(target_arch = "x86_64")]
+        registry.register("vm", vm::cmd_vm);
         registry.register("timer", timer::cmd_timer);
 
         // Testing
@@ -114,6 +148,9 @@ impl CommandRegistry {
         registry.register("test_mem_region", sys::cmd_test_mem_region);
         registry.register("test_mem_region_proc", sys::cmd_test_mem_region_proc);
         registry.register("test_exec", sys::cmd_test_exec);
+        registry.register("test_gui_mem", sys::cmd_test_gui_mem);
+        registry.register("test_gui_authority", sys::cmd_test_gui_authority);
+        registry.register("test_gui_display", sys::cmd_test_gui_display);
         registry.register("wasm-run", sys::cmd_wasm_run);
 
         registry

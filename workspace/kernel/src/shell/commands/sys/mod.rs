@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! System management commands
 mod clear;
 mod cpuinfo;
@@ -5,7 +27,9 @@ mod crypto;
 mod frame_meta;
 mod health;
 mod heap;
+mod profile;
 mod reboot;
+mod s9vm;
 mod scheduler;
 mod shutdown;
 mod silo_attach;
@@ -15,6 +39,7 @@ mod silo_limit;
 mod silos;
 mod strate;
 mod test_exec;
+mod test_gui;
 mod test_mem;
 mod test_mem_region;
 mod test_mem_region_proc;
@@ -30,13 +55,16 @@ pub use crypto::cmd_crypto;
 pub use frame_meta::cmd_frame_meta;
 pub use health::cmd_health;
 pub use heap::cmd_heap;
+pub use profile::cmd_profile;
 pub use reboot::cmd_reboot;
+pub use s9vm::cmd_s9vm;
 pub use scheduler::cmd_scheduler;
 pub use shutdown::cmd_shutdown;
 pub use silo_cmd::cmd_silo;
 pub use silos::cmd_silos;
 pub use strate::cmd_strate;
 pub use test_exec::cmd_test_exec;
+pub use test_gui::{cmd_test_gui_authority, cmd_test_gui_display, cmd_test_gui_mem};
 pub use test_mem::cmd_test_mem;
 pub use test_mem_region::cmd_test_mem_region;
 pub use test_mem_region_proc::cmd_test_mem_region_proc;
@@ -100,7 +128,7 @@ mode = "076"
 sid = 42
 [[silos.strates]]
 name = "strate-net"
-binary = "/initfs/strate-net"
+binary = "/initfs/strate-net-silo"
 type = "elf"
 
 [[silos]]
@@ -110,7 +138,7 @@ mode = "076"
 sid = 42
 [[silos.strates]]
 name = "dhcp-client"
-binary = "/initfs/bin/dhcp-client"
+binary = "/initfs/dhcp-client"
 type = "elf"
 
 [[silos]]
@@ -1253,6 +1281,7 @@ pub(super) fn cmd_test_mem_region_proc_impl(_args: &[String]) -> Result<(), Shel
 }
 
 /// Ensure a boot module is visible in /initfs and return its bytes.
+#[allow(dead_code)] // Retained boot-module loading helper.
 fn initfs_or_boot_module(path: &'static str, module: Option<(u64, u64)>) -> Option<&'static [u8]> {
     if let Some(bytes) = vfs::get_initfs_file_bytes(path) {
         return Some(bytes);

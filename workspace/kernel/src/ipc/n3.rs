@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! N3 MMU Thread Migration : PCID-preserving (N3b) and Full Isolation (N3c).
 //!
 //! Implements the transport layer for IPC level N3
@@ -176,8 +198,9 @@ pub struct MigrationFrame {
     _pad_state: [u8; 3],
     /// Monotonically increasing migration counter.
     pub generation: AtomicU32,
-    /// Message length in bytes.
-    pub msg_len: u16,
+    /// Message length in bytes (atomic: written by the sender, read by the
+    /// receiver and the watchdog on other CPUs).
+    pub msg_len: AtomicU16,
     /// Migration flags.
     pub flags: u16,
     _pad_flags: [u8; 4],
@@ -226,13 +249,45 @@ const _: () = {
 /// Number of pre-allocated migration frames.
 const N3_FRAME_POOL_SIZE: usize = 64;
 
-/// Virtual address where the MigrationFrame is mapped in both address spaces.
+/// Master switch for the N3 migration mechanism.
+///
+/// The naked-asm context switch and its IPI restore path have not been proven
+/// correct on hardware: the IPI is armed before `src_ctx` is saved, and the
+/// IPI entry assumes an interrupt frame layout the CPU does not produce.
+/// Until that is fixed and verified, every N3 send refuses to migrate and the
+/// MMU transport level is rejected at creation.  Failing closed is the only
+/// memory-safe option without hardware.
+pub const N3_MIGRATION_ENABLED: bool = false;
+
+/// Per-transport stride in the shared region: one page for the
+/// MigrationFrame followed by one page for the message buffer.
+const N3_SHARED_VA_STRIDE: u64 = 0x2000;
+
+/// Base of the per-transport shared region (slot 0's MigrationFrame).
 /// Located in canonical upper-half, just below the HHDM boundary.
 pub const N3_SHARED_FRAME_VA: u64 = 0xFFFF_C000_0000_1000;
 
-/// Virtual address where the shared message buffer is mapped.
-/// Must be distinct from N3_SHARED_FRAME_VA to avoid page table conflicts.
-pub const N3_SHARED_MSG_BUF_VA: u64 = 0xFFFF_C000_0000_2000;
+/// Base of slot 0's message buffer (kept for ABI compatibility).
+pub const N3_SHARED_MSG_BUF_VA: u64 = N3_SHARED_FRAME_VA + 0x1000;
+
+/// MigrationFrame VA for pool slot `idx`.
+///
+/// Each transport gets its own slot-derived VAs: a single global address
+/// would make concurrent transports in one address space collide, and
+/// dropping one would unmap another's page.
+fn n3_shared_frame_va(idx: usize) -> u64 {
+    N3_SHARED_FRAME_VA + idx as u64 * N3_SHARED_VA_STRIDE
+}
+
+/// Message-buffer VA for pool slot `idx`.
+fn n3_shared_msg_va(idx: usize) -> u64 {
+    n3_shared_frame_va(idx) + 0x1000
+}
+
+/// End (exclusive) of the region reserved for the frame pool.
+fn n3_shared_region_end() -> u64 {
+    N3_SHARED_FRAME_VA + N3_FRAME_POOL_SIZE as u64 * N3_SHARED_VA_STRIDE
+}
 
 /// Return safe kernel-mode rflags for N3 context switching.
 ///
@@ -271,7 +326,7 @@ impl FramePool {
         unsafe { &mut (*self.inner.get())[idx] as *mut _ }
     }
 
-    fn phys_addr(&self, idx: usize) -> u64 {
+    fn phys_addr(&self, idx: usize) -> Option<u64> {
         // SAFETY: The FramePool is a static array allocated in the kernel's
         // BSS/data section. On x86_64 with the kernel model, statics live in
         // the direct-map region or higher half. The HHDM offset converts the
@@ -287,13 +342,12 @@ impl FramePool {
         // the pool address is above the HHDM base to catch model mismatches.
         let ptr = self.get_ptr(idx) as u64;
         let hhdm = crate::memory::hhdm_offset();
-        debug_assert!(
-            ptr >= hhdm,
-            "N3: FramePool not in HHDM region (ptr={:#x}, hhdm={:#x})",
-            ptr,
-            hhdm
-        );
-        ptr.wrapping_sub(hhdm)
+        if ptr < hhdm {
+            // Not in the direct map: subtracting would yield a bogus physical
+            // address and map an unrelated page.  Fail instead.
+            return None;
+        }
+        Some(ptr - hhdm)
     }
 }
 
@@ -330,9 +384,12 @@ impl FrameAllocator {
     fn free(&mut self, index: usize) {
         let word_idx = index / 64;
         let bit = index % 64;
-        debug_assert!(self.bitmap[word_idx] & (1 << bit) != 0, "double free");
+        if self.bitmap[word_idx] & (1 << bit) == 0 {
+            // Double free: ignore instead of wrapping `count` in release.
+            return;
+        }
         self.bitmap[word_idx] &= !(1 << bit);
-        self.count -= 1;
+        self.count = self.count.saturating_sub(1);
     }
 
     fn is_allocated(&self, index: usize) -> bool {
@@ -361,7 +418,7 @@ fn alloc_frame_slot() -> Option<(usize, *mut MigrationFrame)> {
             state: AtomicU8::new(MigrationState::Ready as u8),
             _pad_state: [0; 3],
             generation: AtomicU32::new(0),
-            msg_len: 0,
+            msg_len: AtomicU16::new(0),
             flags: 0,
             _pad_flags: [0; 4],
             tsc_start: AtomicU64::new(0),
@@ -382,7 +439,7 @@ fn free_frame_slot(idx: usize) {
 }
 
 /// Get the physical address of a frame in the static pool.
-fn frame_pool_phys_addr(idx: usize) -> u64 {
+fn frame_pool_phys_addr(idx: usize) -> Option<u64> {
     N3_FRAME_POOL.phys_addr(idx)
 }
 
@@ -400,12 +457,21 @@ const MAX_PCIDS: u16 = 4095;
 ///
 /// Returns 0 if PCID is not available (N3c fallback).
 pub fn allocate_pcid() -> u16 {
-    let pcid = PCID_COUNTER.fetch_add(1, Ordering::Relaxed);
-    if pcid >= MAX_PCIDS {
-        log::warn!("N3: PCID exhaustion : falling back to N3c (full TLB flush)");
-        return 0;
+    // Never wrap: a wrapped counter would hand out PCIDs that are still in
+    // use by live address spaces (stale TLB entries across address spaces).
+    match PCID_COUNTER.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        if current < MAX_PCIDS {
+            Some(current + 1)
+        } else {
+            None
+        }
+    }) {
+        Ok(pcid) => pcid,
+        Err(_) => {
+            log::warn!("N3: PCID exhaustion : falling back to N3c (full TLB flush)");
+            0
+        }
     }
-    pcid
 }
 
 /// Free a PCID back to the pool (called when an address space is destroyed).
@@ -428,15 +494,15 @@ pub fn free_pcid(pcid: u16) {
 pub fn pcid_available() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-    // 1. CPUID check: bit 17 of ECX after CPUID(EAX=1) indicates PCID support.
-    let (_, _, ecx, _) = crate::arch::cpuid(1, 0);
-    if ecx & (1 << 17) == 0 {
-        return false;
-    }
-    // 2. Check CR4.PCIDE (bit 17) is actually set (may be masked by hypervisor).
-    //    Intel SDM Vol.3A §4.10.4: CR4.PCIDE = 1 enables PCID in CR3.
-    let cr4 = crate::x86_crate_shim::registers::control::Cr4::read();
-    cr4.contains(crate::x86_crate_shim::registers::control::Cr4Flags::PCID)
+        // 1. CPUID check: bit 17 of ECX after CPUID(EAX=1) indicates PCID support.
+        let (_, _, ecx, _) = crate::arch::cpuid(1, 0);
+        if ecx & (1 << 17) == 0 {
+            return false;
+        }
+        // 2. Check CR4.PCIDE (bit 17) is actually set (may be masked by hypervisor).
+        //    Intel SDM Vol.3A §4.10.4: CR4.PCIDE = 1 enables PCID in CR3.
+        let cr4 = crate::x86_crate_shim::registers::control::Cr4::read();
+        cr4.contains(crate::x86_crate_shim::registers::control::Cr4Flags::PCID)
     }
     #[cfg(target_arch = "riscv64")]
     {
@@ -474,8 +540,8 @@ fn validate_rip(rip: u64, address_space: &AddressSpace) -> Result<(), IpcError> 
         return Err(IpcError::InvalidRip);
     }
 
-    // MigrationFrame shared region is not executable.
-    if (N3_SHARED_FRAME_VA..N3_SHARED_FRAME_VA + 0x1000).contains(&rip) {
+    // The whole shared frame/message region is not a valid RIP target.
+    if (N3_SHARED_FRAME_VA..n3_shared_region_end()).contains(&rip) {
         return Err(IpcError::InvalidRip);
     }
 
@@ -607,6 +673,7 @@ fn n3_prepare_migration(
     sender_rip: u64,
     handler_stack_top: u64,
     receiver_task: &Task,
+    recv_handler: u64,
     msg: &[u8],
 ) -> Result<(), IpcError> {
     // Prepare sender context (saved by ASM primitive).
@@ -617,9 +684,8 @@ fn n3_prepare_migration(
     // A zero rflags would clear IF (interrupts) and other critical bits.
     frame.src_ctx.rflags = safe_kernel_rflags();
 
-    // Prepare receiver context.
-    let recv_handler = receiver_task.trampoline_entry.load(Ordering::Acquire);
-
+    // Prepare receiver context.  `recv_handler` is the value validated by
+    // send(); reloading it here would be a TOCTOU.
     if recv_handler == 0 {
         return Err(IpcError::TransportFailed);
     }
@@ -651,7 +717,7 @@ fn n3_prepare_migration(
 
     // Copy message into the shared buffer.
     let msg_len = shared_msg_write(msg_buf, msg)?;
-    frame.msg_len = msg_len;
+    frame.msg_len.store(msg_len, Ordering::Release);
 
     // CAS Ready => Active. Must succeed before touching generation.
     if frame
@@ -672,7 +738,7 @@ fn n3_prepare_migration(
     frame.generation.fetch_add(1, Ordering::Release);
 
     // Record timestamp and owner.
-    let tsc = unsafe { crate::arch::rdtsc() };
+    let tsc = crate::arch::rdtsc();
     frame.tsc_start.store(tsc, Ordering::Release);
     if let Some(tid) = current_task_id() {
         frame.owner_tid.store(tid.as_u64(), Ordering::Release);
@@ -1017,21 +1083,26 @@ static N3_WATCHDOG_TABLE: SpinLock<[Option<WatchdogEntry>; N3_FRAME_POOL_SIZE]> 
 
 /// Register a frame with the watchdog.
 fn watchdog_register(frame_idx: usize, frame_phys: u64) {
-    let mut table = N3_WATCHDOG_TABLE.lock();
-    if let Some(entry) = table.get_mut(frame_idx) {
-        *entry = Some(WatchdogEntry {
-            frame_phys,
-            timeout: N3_WATCHDOG_TIMEOUT,
-        });
-    }
+    // IRQ-safe: the timer ISR takes the same lock.
+    with_irqs_disabled(|_token| {
+        let mut table = N3_WATCHDOG_TABLE.lock();
+        if let Some(entry) = table.get_mut(frame_idx) {
+            *entry = Some(WatchdogEntry {
+                frame_phys,
+                timeout: N3_WATCHDOG_TIMEOUT,
+            });
+        }
+    });
 }
 
 /// Unregister a frame from the watchdog.
 fn watchdog_unregister(frame_idx: usize) {
-    let mut table = N3_WATCHDOG_TABLE.lock();
-    if let Some(entry) = table.get_mut(frame_idx) {
-        *entry = None;
-    }
+    with_irqs_disabled(|_token| {
+        let mut table = N3_WATCHDOG_TABLE.lock();
+        if let Some(entry) = table.get_mut(frame_idx) {
+            *entry = None;
+        }
+    });
 }
 
 /// Called from the timer ISR to check for stalled migrations.
@@ -1047,7 +1118,13 @@ fn watchdog_unregister(frame_idx: usize) {
 /// its next `send()` attempt (CAS Ready=>Active fails if another sender
 /// claimed the frame first).
 pub fn n3_watchdog_tick() {
-    let now = unsafe { crate::arch::rdtsc() };
+    // With the migration path disabled no frame can ever be Active, and the
+    // reclaim path below (which would discard a live sender's saved context)
+    // must not run.  Also keeps this ISR off the watchdog lock and logger.
+    if !N3_MIGRATION_ENABLED {
+        return;
+    }
+    let now = crate::arch::rdtsc();
     let mut table = N3_WATCHDOG_TABLE.lock();
 
     for entry in table.iter_mut() {
@@ -1128,15 +1205,19 @@ fn map_page_in_space(
     target_va: u64,
     address_space: &AddressSpace,
 ) -> Result<(), &'static str> {
-    use crate::arch::xshim::{PageTableFlags, PhysFrame, Size4KiB};
-    use crate::arch::xshim::{PhysAddr, VirtAddr};
-    use crate::x86_crate_shim::structures::paging::{Mapper, Page};
+    use crate::{
+        arch::xshim::{PageTableFlags, PhysAddr, PhysFrame, Size4KiB, VirtAddr},
+        x86_crate_shim::structures::paging::{Mapper, Page},
+    };
 
+    let _user_copy_lock = crate::memory::userslice::user_copy_lock().lock();
     let page = Page::<Size4KiB>::containing_address(VirtAddr::new(target_va));
     let phys_frame = PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(frame_phys));
 
-    // Kernel-only, no USER_ACCESSIBLE (spec §8.4: permissions managed by kernel).
-    let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
+    // Kernel-only (no USER_ACCESSIBLE) and non-executable: the migration
+    // message buffer carries peer-controlled bytes and must never be
+    // executable (spec §8.4: permissions managed by kernel).
+    let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
 
     let mut mapper = unsafe { address_space.mapper() };
     let mut allocator = crate::memory::paging::BuddyFrameAllocator;
@@ -1156,11 +1237,30 @@ fn map_page_in_space(
 /// address spaces at `N3_SHARED_FRAME_VA`.
 fn map_frame_in_both_spaces(
     frame_phys: u64,
+    frame_va: u64,
     sender_as: &AddressSpace,
     receiver_as: &AddressSpace,
 ) -> Result<(), &'static str> {
-    map_page_in_space(frame_phys, N3_SHARED_FRAME_VA, sender_as)?;
-    map_page_in_space(frame_phys, N3_SHARED_FRAME_VA, receiver_as)?;
+    map_page_in_both_spaces(frame_phys, frame_va, sender_as, receiver_as)
+}
+
+/// Map one page into both address spaces, mapping only once when they are the
+/// same address space, and rolling back the first mapping if the second fails
+/// (otherwise the page stays mapped while the caller frees its frame).
+fn map_page_in_both_spaces(
+    page_phys: u64,
+    va: u64,
+    sender_as: &AddressSpace,
+    receiver_as: &AddressSpace,
+) -> Result<(), &'static str> {
+    map_page_in_space(page_phys, va, sender_as)?;
+    if sender_as.cr3().as_u64() == receiver_as.cr3().as_u64() {
+        return Ok(());
+    }
+    if let Err(e) = map_page_in_space(page_phys, va, receiver_as) {
+        unmap_page_in_space(va, sender_as);
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -1168,12 +1268,11 @@ fn map_frame_in_both_spaces(
 /// at `N3_SHARED_MSG_BUF_VA`.
 fn map_msg_buf_in_both_spaces(
     msg_buf_phys: u64,
+    msg_va: u64,
     sender_as: &AddressSpace,
     receiver_as: &AddressSpace,
 ) -> Result<(), &'static str> {
-    map_page_in_space(msg_buf_phys, N3_SHARED_MSG_BUF_VA, sender_as)?;
-    map_page_in_space(msg_buf_phys, N3_SHARED_MSG_BUF_VA, receiver_as)?;
-    Ok(())
+    map_page_in_both_spaces(msg_buf_phys, msg_va, sender_as, receiver_as)
 }
 
 /// Unmap a single page from an address space and shoot down TLB on all CPUs.
@@ -1183,6 +1282,7 @@ fn unmap_page_in_space(target_va: u64, address_space: &AddressSpace) {
         x86_crate_shim::structures::paging::{Mapper, Page},
     };
 
+    let _user_copy_lock = crate::memory::userslice::user_copy_lock().lock();
     let page = Page::<Size4KiB>::containing_address(VirtAddr::new(target_va));
     let mut mapper = unsafe { address_space.mapper() };
 
@@ -1194,11 +1294,22 @@ fn unmap_page_in_space(target_va: u64, address_space: &AddressSpace) {
 }
 
 /// Unmap the MigrationFrame and message buffer from both address spaces.
-fn unmap_from_both_spaces(sender_as: &AddressSpace, receiver_as: &AddressSpace) {
-    unmap_page_in_space(N3_SHARED_FRAME_VA, sender_as);
-    unmap_page_in_space(N3_SHARED_FRAME_VA, receiver_as);
-    unmap_page_in_space(N3_SHARED_MSG_BUF_VA, sender_as);
-    unmap_page_in_space(N3_SHARED_MSG_BUF_VA, receiver_as);
+fn unmap_from_both_spaces(
+    frame_va: u64,
+    msg_va: u64,
+    sender_as: Option<&AddressSpace>,
+    receiver_as: Option<&AddressSpace>,
+) {
+    // A missing address space (exited task) must not prevent unmapping the
+    // other one, and the same address space must be unmapped only once.
+    let receiver_as = match (sender_as, receiver_as) {
+        (Some(s), Some(r)) if s.cr3().as_u64() == r.cr3().as_u64() => None,
+        (_, r) => r,
+    };
+    for space in [sender_as, receiver_as].into_iter().flatten() {
+        unmap_page_in_space(frame_va, space);
+        unmap_page_in_space(msg_va, space);
+    }
 }
 
 // ============================================================================
@@ -1237,8 +1348,11 @@ pub struct N3Transport {
     watchdog_timeout_cycles: u64,
 }
 
-// SAFETY: N3Transport is Send+Sync because all mutable access is protected
-// by the MigrationFrame CAS state machine.
+// SAFETY: while N3_MIGRATION_ENABLED is false the frame is never mutated
+// concurrently (send refuses to run), msg_len is atomic, and the remaining
+// plain fields are only written by a sender that won the Ready=>Active CAS
+// before a receiver may read them.  Do not re-enable migration without
+// removing the `&mut`/`&` aliasing of the shared frame.
 unsafe impl Send for N3Transport {}
 unsafe impl Sync for N3Transport {}
 
@@ -1249,35 +1363,62 @@ impl N3Transport {
     /// in both address spaces, and registers the endpoint with the watchdog.
     pub fn new(sender_task_id: TaskId, receiver_task_id: TaskId) -> Result<Self, IpcError> {
         let (frame_idx, _frame_ptr) = alloc_frame_slot().ok_or(IpcError::TransportFailed)?;
+        let frame_va = n3_shared_frame_va(frame_idx);
+        let msg_va = n3_shared_msg_va(frame_idx);
 
-        let frame_phys = frame_pool_phys_addr(frame_idx);
+        let frame_phys = match frame_pool_phys_addr(frame_idx) {
+            Some(phys) => phys,
+            None => {
+                // The pool is not inside the direct map: deriving a physical
+                // address would map an unrelated page into both spaces.
+                free_frame_slot(frame_idx);
+                return Err(IpcError::TransportFailed);
+            }
+        };
 
-        // Allocate a shared message buffer (1 page).
-        let msg_buf_frame =
-            with_irqs_disabled(allocate_frame).map_err(|_| IpcError::TransportFailed)?;
+        // From here on every failure releases what was already taken.
+        let msg_buf_frame = match with_irqs_disabled(allocate_frame) {
+            Ok(frame) => frame,
+            Err(_) => {
+                free_frame_slot(frame_idx);
+                return Err(IpcError::TransportFailed);
+            }
+        };
         let msg_buf_phys = msg_buf_frame.start_address.as_u64();
         let msg_buf = phys_to_virt(msg_buf_phys) as *mut u8;
 
         // Map in both address spaces.
-        let sender = get_task_by_id(sender_task_id).ok_or(IpcError::Disconnected)?;
-        let receiver = get_task_by_id(receiver_task_id).ok_or(IpcError::Disconnected)?;
+        let sender = match get_task_by_id(sender_task_id) {
+            Some(task) => task,
+            None => {
+                free_frame_slot(frame_idx);
+                with_irqs_disabled(|token| free_frame(token, msg_buf_frame));
+                return Err(IpcError::Disconnected);
+            }
+        };
+        let receiver = match get_task_by_id(receiver_task_id) {
+            Some(task) => task,
+            None => {
+                free_frame_slot(frame_idx);
+                with_irqs_disabled(|token| free_frame(token, msg_buf_frame));
+                return Err(IpcError::Disconnected);
+            }
+        };
 
         let sender_as = sender.process.address_space_arc();
         let receiver_as = receiver.process.address_space_arc();
 
-        if let Err(e) = map_frame_in_both_spaces(frame_phys, &sender_as, &receiver_as) {
+        if let Err(e) = map_frame_in_both_spaces(frame_phys, frame_va, &sender_as, &receiver_as) {
             log::error!("N3: failed to map frame: {}", e);
             free_frame_slot(frame_idx);
             with_irqs_disabled(|token| free_frame(token, msg_buf_frame));
             return Err(IpcError::TransportFailed);
         }
 
-        // Map the message buffer in both address spaces at N3_SHARED_MSG_BUF_VA.
-        if map_msg_buf_in_both_spaces(msg_buf_phys, &sender_as, &receiver_as).is_err() {
+        // Map the message buffer in both address spaces.
+        if map_msg_buf_in_both_spaces(msg_buf_phys, msg_va, &sender_as, &receiver_as).is_err() {
             log::error!("N3: failed to map message buffer");
-            // P1 fix: unmap the frame that was already mapped in both spaces.
-            unmap_page_in_space(N3_SHARED_FRAME_VA, &sender_as);
-            unmap_page_in_space(N3_SHARED_FRAME_VA, &receiver_as);
+            unmap_from_both_spaces(frame_va, msg_va, Some(&sender_as), Some(&receiver_as));
             free_frame_slot(frame_idx);
             with_irqs_disabled(|token| free_frame(token, msg_buf_frame));
             return Err(IpcError::TransportFailed);
@@ -1295,19 +1436,34 @@ impl N3Transport {
         // This stack is used as the trampoline after CR3 switch: the ASM
         // primitive loads RSP from dst_ctx.rsp and `ret` pops the handler
         // address from [RSP]. Must be in the kernel upper half (shared AS).
-        let handler_stack_frame =
-            with_irqs_disabled(allocate_frame).map_err(|_| IpcError::TransportFailed)?;
+        let handler_stack_frame = match with_irqs_disabled(allocate_frame) {
+            Ok(frame) => frame,
+            Err(_) => {
+                unmap_from_both_spaces(frame_va, msg_va, Some(&sender_as), Some(&receiver_as));
+                free_frame_slot(frame_idx);
+                with_irqs_disabled(|token| free_frame(token, msg_buf_frame));
+                return Err(IpcError::TransportFailed);
+            }
+        };
         let handler_stack_phys = handler_stack_frame.start_address.as_u64();
         let handler_stack_virt = phys_to_virt(handler_stack_phys) as u64;
+        // The trampoline stack must start zeroed: it comes from the frame
+        // allocator and a returning handler would otherwise pop stale data.
+        unsafe {
+            core::ptr::write_bytes(handler_stack_virt as *mut u8, 0, N3_HANDLER_STACK_SIZE);
+        }
         let handler_stack_top = handler_stack_virt + N3_HANDLER_STACK_SIZE as u64;
 
-        // Register with watchdog.
-        watchdog_register(frame_idx, frame_phys);
+        // Register with watchdog only when the migration path is enabled:
+        // the watchdog must never reclaim a frame that is not in use.
+        if N3_MIGRATION_ENABLED {
+            watchdog_register(frame_idx, frame_phys);
+        }
 
         Ok(N3Transport {
             frame_idx,
             frame_phys,
-            frame_virt: N3_SHARED_FRAME_VA,
+            frame_virt: frame_va,
             msg_buf: MsgBuffer(msg_buf),
             msg_buf_phys,
             handler_stack_top,
@@ -1347,17 +1503,21 @@ impl Drop for N3Transport {
     fn drop(&mut self) {
         watchdog_unregister(self.frame_idx);
 
-        // P0 fix: unmap shared pages from both address spaces BEFORE freeing
-        // the physical frames. This prevents use-after-free when the frames
-        // are reallocated to another process or structure.
-        if let (Some(sender), Some(receiver)) = (
-            get_task_by_id(self.sender_task_id),
-            get_task_by_id(self.receiver_task_id),
-        ) {
-            let sender_as = sender.process.address_space_arc();
-            let receiver_as = receiver.process.address_space_arc();
-            unmap_from_both_spaces(&sender_as, &receiver_as);
-        }
+        // Unmap shared pages from every address space that still exists
+        // BEFORE freeing the physical frames.  A missing (exited) task must
+        // not skip the surviving space, or freed frames stay mapped there
+        // (use-after-free).  No migration can be in flight while
+        // N3_MIGRATION_ENABLED is false.
+        let sender = get_task_by_id(self.sender_task_id);
+        let receiver = get_task_by_id(self.receiver_task_id);
+        let sender_as = sender.as_ref().map(|t| t.process.address_space_arc());
+        let receiver_as = receiver.as_ref().map(|t| t.process.address_space_arc());
+        unmap_from_both_spaces(
+            self.frame_virt,
+            n3_shared_msg_va(self.frame_idx),
+            sender_as.as_deref(),
+            receiver_as.as_deref(),
+        );
 
         free_frame_slot(self.frame_idx);
 
@@ -1406,6 +1566,13 @@ impl IpcTransport for N3Transport {
 impl IpcProducer for N3Transport {
     #[cfg(target_arch = "x86_64")]
     fn send(&self, msg: &[u8]) -> Result<(), IpcError> {
+        // Fail closed: the migration primitive below is not provably correct
+        // (IPI armed before src_ctx is saved, broken IPI entry) and there is
+        // no hardware to verify a fix.  Refuse instead of risking memory
+        // corruption.  See N3_MIGRATION_ENABLED.
+        if !N3_MIGRATION_ENABLED {
+            return Err(IpcError::TransportFailed);
+        }
         // SAFETY: CAS state machine (Ready=>Active) provides logical exclusivity.
         // The &mut is scoped to this function; after CAS, only the ASM primitive
         // accesses the frame via raw pointers. Technically UB under Stacked Borrows,
@@ -1452,6 +1619,7 @@ impl IpcProducer for N3Transport {
             sender_rip,
             self.handler_stack_top,
             &receiver_task,
+            recv_rip,
             msg,
         )?;
 
@@ -1517,7 +1685,7 @@ impl IpcConsumer for N3Transport {
         }
 
         // Check message length.
-        let msg_len = frame.msg_len;
+        let msg_len = frame.msg_len.load(Ordering::Acquire);
         if msg_len == 0 {
             return Err(IpcError::WouldBlock);
         }
@@ -1528,13 +1696,22 @@ impl IpcConsumer for N3Transport {
         let n = match shared_msg_read(self.msg_buf.as_ptr(), msg_len, buf) {
             Ok(n) => n,
             Err(e) => {
-                // Reset state so the frame can be reused.
-                frame
-                    .state
-                    .store(MigrationState::Ready as u8, Ordering::Release);
+                // Reset state so the frame can be reused, unless the frame was
+                // reclaimed and reused meanwhile (generation changed).
+                if frame.generation.load(Ordering::Acquire) == gen {
+                    frame
+                        .state
+                        .store(MigrationState::Ready as u8, Ordering::Release);
+                }
                 return Err(e);
             }
         };
+
+        // Do not signal completion for a frame that was reclaimed (watchdog)
+        // and possibly reused while the payload was being copied.
+        if frame.generation.load(Ordering::Acquire) != gen {
+            return Err(IpcError::WouldBlock);
+        }
 
         // Signal completion: set state = Ready (spec §15 step 6).
         // This allows the sender (or next sender) to reuse the frame.

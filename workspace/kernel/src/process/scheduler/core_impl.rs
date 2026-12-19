@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 use super::{runtime_ops::idle_task_main, *};
 
 /// Create a `SchedulerCpu` for the given CPU index (creates its idle task).
@@ -76,29 +98,38 @@ impl GlobalSchedState {
         let pid = task.pid;
         let pgid = task.pgid.load(Ordering::Relaxed);
         let sid = task.sid.load(Ordering::Relaxed);
-        crate::serial_println!(
-            "[trace][sched] register_identity enter tid={} pid={} pgid={} sid={}",
-            task_id.as_u64(),
-            pid,
-            pgid,
-            sid
-        );
+        let verbose = crate::process::scheduler_verbose_enabled();
+        if verbose {
+            crate::serial_println!(
+                "[trace][sched] register_identity enter tid={} pid={} pgid={} sid={}",
+                task_id.as_u64(),
+                pid,
+                pgid,
+                sid
+            );
+        }
         identity.pid_to_pgid.insert(pid, pgid);
-        crate::serial_println!(
-            "[trace][sched] register_identity pid_to_pgid inserted pid={}",
-            pid
-        );
+        if verbose {
+            crate::serial_println!(
+                "[trace][sched] register_identity pid_to_pgid inserted pid={}",
+                pid
+            );
+        }
         identity.pid_to_sid.insert(pid, sid);
-        crate::serial_println!(
-            "[trace][sched] register_identity pid_to_sid inserted pid={}",
-            pid
-        );
+        if verbose {
+            crate::serial_println!(
+                "[trace][sched] register_identity pid_to_sid inserted pid={}",
+                pid
+            );
+        }
         Self::member_add(&mut identity.pgid_members, pgid, task_id);
         Self::member_add(&mut identity.sid_members, sid, task_id);
-        crate::serial_println!(
-            "[trace][sched] register_identity done tid={}",
-            task_id.as_u64()
-        );
+        if crate::process::scheduler_verbose_enabled() {
+            crate::serial_println!(
+                "[trace][sched] register_identity done tid={}",
+                task_id.as_u64()
+            );
+        }
     }
 
     /// Performs the unregister identity locked operation.
@@ -140,11 +171,13 @@ impl GlobalSchedState {
     /// Performs the add task on cpu operation.
     fn add_task_on_cpu(&mut self, task: Arc<Task>, cpu_index: usize) -> Option<usize> {
         let task_id = task.id;
-        crate::serial_println!(
-            "[trace][sched] add_task_on_cpu enter tid={} cpu={}",
-            task_id.as_u64(),
-            cpu_index
-        );
+        if crate::process::scheduler_verbose_enabled() {
+            crate::serial_println!(
+                "[trace][sched] add_task_on_cpu enter tid={} cpu={}",
+                task_id.as_u64(),
+                cpu_index
+            );
+        }
         task.set_state(TaskState::Ready);
 
         self.insert_all_task_locked(task_id, task.clone());
@@ -163,23 +196,57 @@ impl GlobalSchedState {
         lockdep_release(LockRank::IdentityW);
 
         // Lock order: LOCAL (rank 4). Caller holds GLOBAL (rank 1).
-        lockdep_acquire(LockRank::Local, Some(cpu_index));
-        {
-            let class = self.class_table.class_for_task(&task);
-            if let Some(ref mut local_cpu) = *LOCAL_SCHEDULERS[cpu_index].lock() {
-                local_cpu.class_rqs.enqueue(class, task);
-                local_cpu.need_resched = true;
+        //
+        // A CPU selected by the load balancer may not have a local scheduler
+        // yet (an application processor that has not been brought online, or a
+        // CPU whose scheduler is being reinitialised). Silently keeping the
+        // task in `all_tasks` without queueing it makes it **runnable but never
+        // scheduled**: a task waiting for it blocks forever. Fall back to the
+        // boot CPU, and report the situation instead of hanging.
+        let mut target_cpu = cpu_index;
+        let mut placed = false;
+        for attempt in [cpu_index, 0usize] {
+            lockdep_acquire(LockRank::Local, Some(attempt));
+            {
+                let mut guard = LOCAL_SCHEDULERS[attempt].lock();
+                if let Some(ref mut local_cpu) = *guard {
+                    let class = self.class_table.class_for_task(&task);
+                    local_cpu.class_rqs.enqueue(class, task.clone());
+                    local_cpu.need_resched = true;
+                    target_cpu = attempt;
+                    placed = true;
+                }
+            }
+            lockdep_release(LockRank::Local);
+            if placed {
+                break;
             }
         }
-        lockdep_release(LockRank::Local);
+        if !placed {
+            log::warn!(
+                "[sched] no local scheduler for task {} (preferred cpu {}): task not queued",
+                task_id.as_u64(),
+                cpu_index
+            );
+        } else if target_cpu != cpu_index {
+            self.task_cpu.insert(task_id, target_cpu);
+            task.home_cpu
+                .store(target_cpu, core::sync::atomic::Ordering::Relaxed);
+            log::warn!(
+                "[sched] preferred cpu {} has no scheduler for task {}: queued on cpu {}",
+                cpu_index,
+                task_id.as_u64(),
+                target_cpu
+            );
+        }
 
         sched_trace(format_args!(
             "enqueue task={} cpu={}",
             task_id.as_u64(),
-            cpu_index
+            target_cpu
         ));
-        if cpu_index != current_cpu_index() {
-            Some(cpu_index)
+        if target_cpu != current_cpu_index() {
+            Some(target_cpu)
         } else {
             None
         }
@@ -194,9 +261,7 @@ impl GlobalSchedState {
             task_id.as_u64()
         );
         if self.all_tasks.contains_key(&task_id) {
-            unsafe {
-                crate::arch::serial::putc(b'D');
-            }
+            crate::arch::serial::putc(b'D');
             crate::serial_force_println!(
                 "[RACE] insert_all_task_locked: duplicate tid={} all_tasks={}",
                 task_id.as_u64(),
@@ -255,49 +320,27 @@ impl GlobalSchedState {
             lockdep_acquire(LockRank::Blocked, None);
             let mut blocked = super::BLOCKED_TASKS.lock();
             if let Some(task) = blocked.remove(&id) {
+                task.end_block();
+                if crate::trace::enabled(crate::trace::category::SCHED_WAKE) {
+                    crate::trace::record(
+                        crate::trace::category::SCHED_WAKE,
+                        crate::trace::TraceKind::SchedWake,
+                        0,
+                        crate::trace::TraceTaskCtx::from_task(task.as_ref()),
+                        0,
+                        0,
+                        task.id.as_u64(),
+                        0,
+                    );
+                }
                 task.set_state(TaskState::Ready);
 
                 // --- CPU placement: prefer last_cpu (cache warmth), then home_cpu ---
                 let last = task.last_cpu.load(Ordering::Relaxed);
                 let home = task.home_cpu.load(Ordering::Relaxed);
-                let n = active_cpu_count();
+                let cpu_index = super::placement_cpu(last, home);
 
-                // Try last_cpu first: valid, online, and reasonably loaded.
-                let cpu_index = if last < n {
-                    let last_ok = {
-                        lockdep_acquire(LockRank::Local, Some(last));
-                        let ok = LOCAL_SCHEDULERS[last]
-                            .lock()
-                            .as_ref()
-                            .map(|c| c.class_rqs.runnable_len() <= 2)
-                            .unwrap_or(false);
-                        lockdep_release(LockRank::Local);
-                        ok
-                    };
-                    if last_ok {
-                        last
-                    } else if home < n {
-                        home
-                    } else {
-                        0
-                    }
-                } else if home < n {
-                    home
-                } else {
-                    0
-                };
-
-                let class = {
-                    use crate::process::sched::SchedClassId;
-                    match task.sched_policy() {
-                        crate::process::sched::SchedPolicy::RealTimeRR { .. }
-                        | crate::process::sched::SchedPolicy::RealTimeFifo { .. } => {
-                            SchedClassId::RealTime
-                        }
-                        crate::process::sched::SchedPolicy::Fair(_) => SchedClassId::Fair,
-                        crate::process::sched::SchedPolicy::Idle => SchedClassId::Idle,
-                    }
-                };
+                let class = self.class_table.class_for_task(&task);
 
                 lockdep_acquire(LockRank::Local, Some(cpu_index));
                 if let Some(ref mut local_cpu) = *super::LOCAL_SCHEDULERS[cpu_index].lock() {
@@ -425,19 +468,29 @@ impl GlobalSchedState {
     ///    has strictly lower load, fall back to unrestricted search.
     /// 3. Unrestricted: pick the globally least-loaded CPU.
     fn select_cpu_for_task(&self, task: &Task) -> usize {
-        let n = active_cpu_count();
-        let all_idle = (0..n).all(|i| {
+        // Only online CPUs participate; a sparse/dead slot must be ignored
+        // rather than counted as idle (or as busy).
+        let mut all_idle = true;
+        for i in 0..crate::arch::percpu::MAX_CPUS {
+            if !super::cpu_is_online(i) {
+                continue;
+            }
             lockdep_acquire(LockRank::Local, Some(i));
-            let result = LOCAL_SCHEDULERS[i]
+            let idle = LOCAL_SCHEDULERS[i]
                 .lock()
                 .as_ref()
                 .map(|cpu| cpu.current_task.is_none())
-                .unwrap_or(true);
+                .unwrap_or(false);
             lockdep_release(LockRank::Local);
-            result
-        });
+            if !idle {
+                all_idle = false;
+                break;
+            }
+        }
         if all_idle {
-            crate::serial_println!("[trace][sched] select_cpu_for_task early-boot best=0");
+            if crate::process::scheduler_verbose_enabled() {
+                crate::serial_println!("[trace][sched] select_cpu_for_task early-boot best=0");
+            }
             return 0;
         }
 
@@ -451,7 +504,10 @@ impl GlobalSchedState {
         let mut best_aff_last = None; // best among those matching last_cpu
         let mut best_aff_last_load = usize::MAX;
 
-        for idx in 0..n {
+        for idx in 0..crate::arch::percpu::MAX_CPUS {
+            if !super::cpu_is_online(idx) {
+                continue;
+            }
             let eligible = if has_affinity {
                 (affinity & (1u64 << idx)) != 0
             } else {
@@ -496,26 +552,33 @@ impl GlobalSchedState {
             // If last_cpu is also eligible and has equal or lower load, prefer it.
             if let Some(lc) = best_aff_last {
                 if best_aff_last_load <= best_aff_load {
-                    crate::serial_println!(
-                        "[trace][sched] select_cpu_for_task affinity+last_cpu cpu={} load={}",
-                        lc,
-                        best_aff_last_load
-                    );
+                    if crate::process::scheduler_verbose_enabled() {
+                        crate::serial_println!(
+                            "[trace][sched] select_cpu_for_task affinity+last_cpu cpu={} load={}",
+                            lc,
+                            best_aff_last_load
+                        );
+                    }
                     return lc;
                 }
             }
-            crate::serial_println!(
-                "[trace][sched] select_cpu_for_task affinity cpu={} load={}",
-                aff_cpu,
-                best_aff_load
-            );
+            if crate::process::scheduler_verbose_enabled() {
+                crate::serial_println!(
+                    "[trace][sched] select_cpu_for_task affinity cpu={} load={}",
+                    aff_cpu,
+                    best_aff_load
+                );
+            }
             return aff_cpu;
         }
 
         // Pass 2 (fallback): unrestricted least-loaded.
         let mut best = 0usize;
         let mut best_load = usize::MAX;
-        for idx in 0..n {
+        for idx in 0..crate::arch::percpu::MAX_CPUS {
+            if !super::cpu_is_online(idx) {
+                continue;
+            }
             lockdep_acquire(LockRank::Local, Some(idx));
             let load = {
                 let guard = LOCAL_SCHEDULERS[idx].lock();
@@ -539,11 +602,13 @@ impl GlobalSchedState {
                 best_load = load;
             }
         }
-        crate::serial_println!(
-            "[trace][sched] select_cpu_for_task fallback best={} load={}",
-            best,
-            best_load
-        );
+        if crate::process::scheduler_verbose_enabled() {
+            crate::serial_println!(
+                "[trace][sched] select_cpu_for_task fallback best={} load={}",
+                best,
+                best_load
+            );
+        }
         best
     }
 
@@ -587,7 +652,9 @@ impl GlobalSchedState {
 // `GLOBAL_SCHED_STATE.try_lock_no_irqsave()` to update `task_cpu` after a successful
 // steal.  This is an intentional lock-order inversion (LOCAL held, then GLOBAL
 // attempted) that is safe because the try-lock never blocks : if GLOBAL_SCHED_STATE is
-// contended, we simply skip stealing.
+// contended, we simply skip stealing.  Because lockdep ranks GLOBAL above LOCAL it
+// would panic on this inversion, so this single acquisition uses
+// `lockdep_acquire_try` (records the lock, skips the rank-order assertion).
 //
 // Lock order for steal: own LOCAL held => try_lock GLOBAL => try_lock sibling
 // LOCALs.  Never blocking-wait, so no deadlock possible.
@@ -611,7 +678,7 @@ pub(super) fn steal_task_local(cpu: &mut SchedulerCpu, cpu_index: usize) -> Opti
         Some(g) => g,
         None => return None,
     };
-    lockdep_acquire(LockRank::Global, None);
+    lockdep_acquire_try(LockRank::Global, None);
     let result = steal_task_inner(&mut scheduler, cpu, cpu_index, now_tick);
     lockdep_release(LockRank::Global);
     result
@@ -626,14 +693,13 @@ fn steal_task_inner(
 ) -> Option<Arc<Task>> {
     let sched = scheduler.as_mut()?;
 
-    let n = active_cpu_count();
     let my_load = cpu.class_rqs.runnable_len();
 
     let mut best_cpu = None;
     let mut best_load = 0usize;
 
-    for i in 0..n {
-        if i == cpu_index {
+    for i in 0..crate::arch::percpu::MAX_CPUS {
+        if i == cpu_index || !super::cpu_is_online(i) {
             continue;
         }
         // try_lock_no_irqsave: returns immediately if contended (no deadlock).
@@ -722,28 +788,15 @@ pub(super) fn pick_next_task_local(cpu: &mut SchedulerCpu, cpu_index: usize) -> 
     }
 
     // Step 2: pick from local class_rqs.
-    unsafe {
-        crate::e9_mark!(b'O');
-    }
+    // No e9 breadcrumbs here: this runs on every context switch, and a raw
+    // `out 0xe9` per branch turns a busy system into an I/O storm.
     let next = if let Some(next) = cpu.class_rqs.pick_next(&cpu.class_table) {
-        unsafe {
-            crate::e9_mark!(b'J');
-        }
         next
     } else {
-        // Step 3: local queues empty — try work-stealing before idle.
-        unsafe {
-            crate::e9_mark!(b'S');
-        }
+        // Step 3: local queues empty : try work-stealing before idle.
         if let Some(stolen) = steal_task_local(cpu, cpu_index) {
-            unsafe {
-                crate::e9_mark!(b's');
-            }
             stolen
         } else {
-            unsafe {
-                crate::e9_mark!(b'j');
-            }
             // Step 4: idle fallback.
             cpu.idle_task.clone()
         }
@@ -751,7 +804,9 @@ pub(super) fn pick_next_task_local(cpu: &mut SchedulerCpu, cpu_index: usize) -> 
 
     next.set_state(TaskState::Running);
     next.last_cpu.store(cpu_index, Ordering::Relaxed);
+    let class = cpu.class_table.class_for_task(&next);
     cpu.current_task = Some(next.clone());
+    super::publish_current_task(cpu_index, &next, class);
     cpu.current_runtime = crate::process::sched::CurrentRuntime::new();
     next
 }
@@ -795,10 +850,14 @@ pub(super) fn yield_cpu_local(cpu: &mut SchedulerCpu, cpu_index: usize) -> Optio
         drop(cpu.task_to_drop.take());
         if let Some(prev) = cpu.task_to_requeue.take() {
             prev.set_state(TaskState::Running);
-            cpu.current_task = Some(prev);
+            let class = cpu.class_table.class_for_task(&prev);
+            cpu.current_task = Some(prev.clone());
+            super::publish_current_task(cpu_index, &prev, class);
         } else {
             current.set_state(TaskState::Running);
+            let class = cpu.class_table.class_for_task(&current);
             cpu.current_task = Some(current.clone());
+            super::publish_current_task(cpu_index, &current, class);
         }
         if !is_idle {
             next.set_state(TaskState::Ready);
@@ -812,6 +871,17 @@ pub(super) fn yield_cpu_local(cpu: &mut SchedulerCpu, cpu_index: usize) -> Optio
     let stack_top = next.kernel_stack.virt_base.as_u64() + next.kernel_stack.size as u64;
     crate::arch::tss::set_kernel_stack(crate::arch::xshim::VirtAddr::new(stack_top));
     crate::arch::syscall::set_kernel_rsp(stack_top);
+
+    // The outgoing task is about to be saved by `do_switch_context`, i.e. as a
+    // ret-based switch frame in `context.saved_rsp`. Any iret frame it may have
+    // had (from an earlier Ring-3 preemption) becomes DEAD here: that area of
+    // its kernel stack will be overwritten by the blocking syscall/IRQ activity
+    // before the task runs again. Leaving `ResumeKind::IretFrame` + a stale
+    // `interrupt_rsp` lets the timer path later "resume" it by popping 15 GPRs
+    // and iretq-ing into whatever now lives there (observed: wild jump to a
+    // user stack address / small data value -> kernel instruction fetch fault).
+    current.set_resume_kind(crate::process::task::ResumeKind::RetFrame);
+    current.set_interrupt_rsp(0);
 
     // Switch CR3 if the new task has a different address space.
     // SAFETY: The new task's address space has a valid PML4 with the kernel half mapped.
@@ -833,18 +903,40 @@ pub(super) fn yield_cpu_local(cpu: &mut SchedulerCpu, cpu_index: usize) -> Optio
 
 /// Post-switch cleanup using only LOCAL state: re-enqueue the previous task
 /// and optionally extract the task-to-drop for deferred deallocation.
+///
+/// Returns `(task_to_drop, stale_requeue)`.  `stale_requeue` is a task that was
+/// staged in `task_to_requeue` but whose state changed (Dead/Blocked) while it
+/// was in flight; it must **not** be re-enqueued, and is handed back so the
+/// caller can drop its `Arc` after releasing the LOCAL lock.
 pub(super) fn drain_post_switch_local(
     cpu: &mut SchedulerCpu,
     take_drop: bool,
-) -> Option<Arc<Task>> {
+) -> (Option<Arc<Task>>, Option<Arc<Task>>) {
+    // Re-publish before anything can be deallocated: the previous task may be
+    // dropped below (last `Arc`), and the timer hardirq must not chase its
+    // `ticks` pointer afterwards.
+    if let Some(current) = cpu.current_task.as_ref() {
+        let class = cpu.class_table.class_for_task(current);
+        super::publish_current_task(crate::arch::percpu::current_cpu_index(), current, class);
+    }
     let task_to_drop = if take_drop {
         cpu.task_to_drop.take()
     } else {
         None
     };
+    let mut stale_requeue = None;
     if let Some(task) = cpu.task_to_requeue.take() {
-        let class = cpu.class_table.class_for_task(&task);
-        cpu.class_rqs.enqueue(class, task);
+        // Only a runnable task may go back on a run queue.  A concurrent
+        // kill/suspend can flip the state while it sits in `task_to_requeue`;
+        // re-enqueuing it would resurrect a Dead/Blocked task (double RT
+        // insertion / list corruption).
+        match task.get_state() {
+            TaskState::Ready | TaskState::Running => {
+                let class = cpu.class_table.class_for_task(&task);
+                cpu.class_rqs.enqueue(class, task);
+            }
+            _ => stale_requeue = Some(task),
+        }
     }
-    task_to_drop
+    (task_to_drop, stale_requeue)
 }

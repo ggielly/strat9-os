@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Shared utilities for Intel E1000-family NIC drivers.
 //!
 //! Contains the kernel DMA allocator, the common PCI probe + MMIO
@@ -6,7 +28,10 @@
 
 use crate::{
     arch::xshim::VirtAddr,
-    hardware::pci_client::{self as pci, Bar, PciDevice},
+    hardware::{
+        iommu::{self, DmaProt, Domain, Sbdf},
+        pci_client::{self as pci, Bar, PciDevice},
+    },
     memory::{self},
     sync::SpinLock,
 };
@@ -16,7 +41,43 @@ use net_core::{NetError, NetworkDevice};
 use nic_buffers::{DmaAllocator, DmaRegion};
 
 /// Kernel-side DMA allocator backed by the physical buddy allocator.
-pub struct KernelDma;
+///
+/// When IOMMU translation is active, the allocator also creates/uses the
+/// device domain and returns the IOVA in [`DmaRegion::device_addr`].  When
+/// translation is inactive it behaves exactly as before and returns the
+/// physical address.
+pub struct KernelDma {
+    domain: Option<Arc<Domain>>,
+}
+
+impl KernelDma {
+    /// Untranslated allocator (boot-time default, tests).
+    pub const fn new() -> Self {
+        Self { domain: None }
+    }
+
+    /// Allocator bound to a device; only creates a domain when translation is
+    /// actually enabled, so the boot path is unchanged.
+    pub fn for_sbdf(sbdf: Sbdf) -> Self {
+        if iommu::enabled() {
+            Self {
+                domain: iommu::find_domain(sbdf)
+                    .or_else(|| iommu::domain_for_owned(sbdf, None, iommu::FaultPolicy::Log).ok()),
+            }
+        } else {
+            Self { domain: None }
+        }
+    }
+
+    fn map(&self, phys: u64, len: usize) -> (u64, u16) {
+        if let Some(domain) = &self.domain {
+            if let Ok(iova) = domain.map_auto(phys, len as u64, DmaProt::READ_WRITE) {
+                return (iova, domain.id().raw());
+            }
+        }
+        (0, 0)
+    }
+}
 
 impl DmaAllocator for KernelDma {
     /// Allocates a physically contiguous DMA region of at least `size` bytes.
@@ -29,10 +90,14 @@ impl DmaAllocator for KernelDma {
         .map_err(|_| nic_buffers::DmaAllocError)?;
         let phys = frame.start_address.as_u64();
         let virt = memory::phys_to_virt(phys) as *mut u8;
+        let size = pages * 4096;
+        let (iova, domain_id) = self.map(phys, size);
         Ok(DmaRegion {
             phys,
+            iova,
+            domain_id,
             virt,
-            size: pages * 4096,
+            size,
         })
     }
 
@@ -43,6 +108,13 @@ impl DmaAllocator for KernelDma {
     /// The caller must ensure that `region` was previously allocated by this
     /// allocator and has not already been freed.
     unsafe fn free_dma(&self, region: DmaRegion) {
+        if region.iova != 0 {
+            // Prefer the region's own domain: the allocator handle used to
+            // free may be a different short-lived instance.
+            if let Some(domain) = iommu::get_domain(iommu::DomainId::from_raw(region.domain_id)) {
+                let _ = domain.unmap(region.iova, region.size as u64);
+            }
+        }
         let pages = (region.size + 4095) / 4096;
         let order = pages.next_power_of_two().trailing_zeros() as u8;
         let frame = crate::memory::PhysFrame::containing_address(
@@ -164,16 +236,20 @@ pub struct KernelE1000Adapter {
     inner: SpinLock<E1000Nic>,
     mac: [u8; 6],
     name: &'static str,
+    sbdf: Sbdf,
+    epoch: core::sync::atomic::AtomicU32,
 }
 
 impl KernelE1000Adapter {
     /// Wrap an initialised `E1000Nic` and produce an `Arc<dyn NetworkDevice>`.
-    pub fn new(nic: E1000Nic, driver_name: &'static str) -> Arc<Self> {
+    pub fn new(nic: E1000Nic, driver_name: &'static str, sbdf: Sbdf) -> Arc<Self> {
         let mac = nic.mac_address();
         Arc::new(Self {
             inner: SpinLock::new(nic),
             mac,
             name: driver_name,
+            sbdf,
+            epoch: core::sync::atomic::AtomicU32::new(1),
         })
     }
 }
@@ -205,6 +281,48 @@ impl NetworkDevice for KernelE1000Adapter {
 
     fn poll(&self) {
         let mut nic = self.inner.lock();
-        nic.watchdog_tick(&KernelDma);
+        nic.check_link();
+        nic.watchdog_tick(&KernelDma::for_sbdf(self.sbdf));
+    }
+
+    fn features(&self) -> u64 {
+        // RX checksum validation is done by the 8254x (SECRC + IPCS/TCP
+        // status); the driver drops frames with TCPE/IPE set.  TX checksum
+        // stays in software because the legacy descriptor path does not
+        // carry the L4 offset metadata.
+        strat9_abi::net::features::CSUM_RX
+    }
+
+    fn mtu(&self) -> usize {
+        1500
+    }
+
+    fn queue_count(&self) -> u16 {
+        // One hardware ring, two software RSS queues: the IRQ path hashes the
+        // frame and the stack polls both queues.
+        2
+    }
+
+    fn epoch(&self) -> u32 {
+        self.epoch.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    fn quiesce(&self) -> Result<(), NetError> {
+        self.inner.lock().quiesce();
+        Ok(())
+    }
+
+    fn resume(&self) -> Result<(), NetError> {
+        self.inner.lock().reset(&KernelDma::for_sbdf(self.sbdf));
+        self.epoch
+            .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        Ok(())
+    }
+
+    fn reset(&self) -> Result<(), NetError> {
+        self.inner.lock().reset(&KernelDma::for_sbdf(self.sbdf));
+        self.epoch
+            .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        Ok(())
     }
 }

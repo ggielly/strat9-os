@@ -1,4 +1,26 @@
-//! Deferred work queue — softirq-equivalent for Strat9-OS.
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
+//! Deferred work queue : softirq-equivalent for Strat9-OS.
 //!
 //! Moves heavy tick processing out of the hardirq handler into safe
 //! execution contexts (post-switch, idle loop, syscall return).
@@ -7,15 +29,14 @@
 //!
 //! Each CPU has a lock-free `AtomicU32` bitmask of pending work items.
 //! The hardirq timer handler calls `raise_deferred_work()` which sets bits
-//! atomically — no locks, no allocation, O(1) cost.
+//! atomically : no locks, no allocation, O(1) cost.
 //!
 //! Processing happens at safe points where IRQs may be re-enabled and
 //! scheduler locks can be acquired without deadlock:
 //!
-//! - `finish_switch()` — after cooperative context switch completes
-//! - `finish_interrupt_switch()` — after interrupt-driven switch completes
-//! - `idle_task_main()` — idle loop before HLT
-//! - `maybe_preempt()` — at preemption entry (for work raised during IRQ)
+//! - `finish_switch()` : after cooperative context switch completes
+//! - `finish_interrupt_switch()` : after interrupt-driven switch completes
+//! - `idle_task_main()` : idle loop before HLT
 //!
 //! # What stays in hardirq
 //!
@@ -26,8 +47,8 @@
 //!
 //! # What moves to deferred
 //!
-//! - `tick_all_timers()` — interval timer processing
-//! - `check_wake_deadlines()` — deadline-based wakeups
+//! - `tick_all_timers()` : interval timer processing
+//! - `check_wake_deadlines()` : deadline-based wakeups
 //! - Per-task Fair class accounting (runnable_len, tick_update_wait)
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -42,22 +63,20 @@ pub enum DeferredWork {
     WakeDeadlines = 1 << 1,
     /// Per-task Fair class accounting (runnable_len, tick_update_wait).
     PerTaskAccounting = 1 << 2,
-    /// Poll NICs (link watchdog, TX reclaim).  Never in hardirq : the
-    /// drivers take locks that the NIC IRQ handler also takes.
-    NicPoll = 1 << 3,
-    /// Poll the thermal/EC state.  EC transactions can spin for a long
-    /// time, so they must not run in the timer interrupt.
-    ThermalPoll = 1 << 4,
 }
 
-impl DeferredWork {
-    /// All work items combined.
-    const ALL: u32 = Self::IntervalTimers as u32
-        | Self::WakeDeadlines as u32
-        | Self::PerTaskAccounting as u32
-        | Self::NicPoll as u32
-        | Self::ThermalPoll as u32;
-}
+/// Minimum ticks between two NIC watchdog passes.
+///
+/// `process_deferred_work()` runs on every context switch and in the idle
+/// loop, so raising a work item per tick would call `poll_all()` on every CPU
+/// on every switch. `poll_all()` takes the NIC registry lock and the per-queue
+/// spinlocks (`refill_rx_queue` locks two), which on a 4-CPU box is enough
+/// lock traffic to starve the shell. The watchdog only covers a stalled
+/// device, so once per second is plenty.
+const NIC_POLL_INTERVAL_TICKS: u64 = 100;
+
+static NEXT_NIC_POLL_TICK: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(u64::MAX);
 
 /// Per-CPU deferred work state.
 struct DeferredWorkCpu {
@@ -121,36 +140,43 @@ pub fn raise_tick_deferred_work() {
     raise_deferred_work(DeferredWork::PerTaskAccounting);
 }
 
+/// Run the NIC watchdog at a fixed low rate, on one CPU only.
+///
+/// Kept out of `raise_tick_deferred_work()`: `process_deferred_work()` runs on
+/// every context switch and in every idle loop, so a per-tick item would reach
+/// `poll_all()` hundreds of times per second across all CPUs and contend on
+/// the NIC locks. BSP-only also avoids four CPUs polling the same device.
+pub fn maybe_poll_nic() {
+    if crate::arch::percpu::current_cpu_index() != 0 {
+        return;
+    }
+    let tick = super::ticks();
+    match NEXT_NIC_POLL_TICK.compare_exchange(
+        u64::MAX,
+        tick.saturating_add(NIC_POLL_INTERVAL_TICKS),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        Ok(_) => {}
+        Err(deadline) => {
+            let now = super::ticks();
+            if now < deadline {
+                return;
+            }
+            let _ = NEXT_NIC_POLL_TICK.compare_exchange(
+                deadline,
+                now.saturating_add(NIC_POLL_INTERVAL_TICKS),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+            crate::hardware::nic::poll_all();
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Process (called from safe context)
 // ---------------------------------------------------------------------------
-
-/// Release the per-CPU re-entrance guard around a call that may context-switch
-/// away without ever returning (e.g. force-killing the current task).
-///
-/// Returns the previous guard state for [`restore_processing_guard`]. When the
-/// call switches away, the guard is intentionally left released: the CPU must
-/// still be able to process deferred work for the task it switched to.
-pub(crate) fn release_processing_guard() -> bool {
-    let cpu = crate::arch::percpu::current_cpu_index();
-    if cpu >= crate::arch::percpu::MAX_CPUS {
-        return false;
-    }
-    DEFERRED_WORK[cpu].processing.swap(false, Ordering::AcqRel)
-}
-
-/// Restore the guard released by [`release_processing_guard`] when the
-/// intervening call returned normally.
-pub(crate) fn restore_processing_guard(previous: bool) {
-    if !previous {
-        return;
-    }
-    let cpu = crate::arch::percpu::current_cpu_index();
-    if cpu >= crate::arch::percpu::MAX_CPUS {
-        return;
-    }
-    DEFERRED_WORK[cpu].processing.store(true, Ordering::Release);
-}
 
 /// Process deferred work items for the current CPU.
 ///
@@ -182,9 +208,10 @@ pub fn process_deferred_work() -> bool {
     // Prevent re-entrance (e.g., if a work item triggers a reschedule
     // that re-enters this path).
     if work_cpu.processing.swap(true, Ordering::AcqRel) {
-        // Re-raise the items we couldn't process.
+        // Re-raise the items we could not process. Do NOT clear `processing`:
+        // it belongs to the invocation that is still running (clearing it
+        // here would let a third call process concurrently on this CPU).
         work_cpu.pending.fetch_or(pending, Ordering::Release);
-        work_cpu.processing.store(false, Ordering::Release);
         return false;
     }
 
@@ -194,14 +221,12 @@ pub fn process_deferred_work() -> bool {
     // These acquire scheduler locks internally via try_lock, so they
     // are safe to call from most kernel contexts.
     if pending & DeferredWork::IntervalTimers as u32 != 0 {
-        let tick = super::ticks();
-        let current_time_ns = tick * crate::arch::timer::NS_PER_TICK;
+        let current_time_ns = super::now_ns();
         crate::process::timer::tick_all_timers(current_time_ns);
     }
 
     if pending & DeferredWork::WakeDeadlines as u32 != 0 {
-        let tick = super::ticks();
-        let current_time_ns = tick * crate::arch::timer::NS_PER_TICK;
+        let current_time_ns = super::now_ns();
         super::timer_ops::check_wake_deadlines(current_time_ns);
     }
 
@@ -209,13 +234,8 @@ pub fn process_deferred_work() -> bool {
         process_per_task_accounting();
     }
 
-    if pending & DeferredWork::NicPoll as u32 != 0 {
-        crate::hardware::nic::poll_all();
-    }
-
-    if pending & DeferredWork::ThermalPoll as u32 != 0 {
-        crate::hardware::thermal::poll();
-    }
+    // Rate-limited and BSP-only: see maybe_poll_nic().
+    maybe_poll_nic();
 
     work_cpu.processing.store(false, Ordering::Release);
     true
@@ -225,51 +245,24 @@ pub fn process_deferred_work() -> bool {
 ///
 /// This is the deferred version of the per-task block that was previously
 /// inline in `timer_tick()`. Acquires LOCAL_SCHEDULERS[cpu] via try_lock.
-///
-/// Silo CPU accounting is performed **after** the LOCAL lock is released:
-/// resolving a task's silo takes `SILO_MANAGER` (via `try_lock`), and the
-/// lock order forbids acquiring it under a scheduler lock.
 fn process_per_task_accounting() {
-    use super::{CPU_FAIR_RUNTIME_TICKS, CPU_IDLE_TICKS, CPU_RT_RUNTIME_TICKS, LOCAL_SCHEDULERS};
-    use crate::process::sched::SchedClassId;
+    use super::LOCAL_SCHEDULERS;
 
     let cpu_idx = crate::arch::percpu::current_cpu_index();
     if !super::cpu_is_valid(cpu_idx) {
         return;
     }
 
-    // Replenish elapsed quota periods for every silo, even when no silo
-    // task is running on this CPU: a throttled silo may be the only
-    // runnable work and would otherwise never be unthrottled.
-    super::silo_cpu::tick_sweep();
-
-    // Enforce graceful-stop deadlines: a silo stuck in Stopping past its
-    // grace period has its remaining tasks force-killed here. The sweep
-    // takes SILO_MANAGER itself and kills outside the lock, so it is safe
-    // from this safe point.
-    crate::silo::tick_sweep();
-
-    let mut accounted: Option<(alloc::sync::Arc<crate::process::task::Task>, SchedClassId)> = None;
-
     const TICK_LOCK_RETRIES: usize = 3;
     for attempt in 0..TICK_LOCK_RETRIES {
         if let Some(mut guard) = LOCAL_SCHEDULERS[cpu_idx].try_lock_no_irqsave() {
             if let Some(ref mut cpu) = *guard {
                 let should_resched = if let Some(ref current_task) = cpu.current_task {
-                    let class = cpu.class_table.class_for_task(current_task);
-                    match class {
-                        SchedClassId::RealTime => {
-                            CPU_RT_RUNTIME_TICKS[cpu_idx].fetch_add(1, Ordering::Relaxed);
-                        }
-                        SchedClassId::Fair => {
-                            CPU_FAIR_RUNTIME_TICKS[cpu_idx].fetch_add(1, Ordering::Relaxed);
-                        }
-                        SchedClassId::Idle => {
-                            CPU_IDLE_TICKS[cpu_idx].fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    current_task.ticks.fetch_add(1, Ordering::Relaxed);
-                    accounted = Some((current_task.clone(), class));
+                    // CPU-class runtime (idle/rt/fair) and per-task tick
+                    // accounting happen in the timer hardirq, NOT here: this
+                    // path is raised through a coalescing bitmask, so it runs at
+                    // most once per batch of ticks and used to starve both the
+                    // idle counter and `task.ticks`.
                     cpu.current_runtime.update();
                     cpu.class_rqs.update_current(
                         &cpu.current_runtime,
@@ -286,17 +279,11 @@ fn process_per_task_accounting() {
                     cpu.need_resched = true;
                 }
             }
-            break;
+            return;
         }
         if attempt == TICK_LOCK_RETRIES - 1 {
             super::note_try_lock_fail_on_cpu(cpu_idx);
         }
-    }
-
-    // Charge the tick to the task's silo (shares/quota) with no scheduler
-    // lock held, so SILO_MANAGER can be taken safely.
-    if let Some((task, class)) = accounted {
-        super::silo_cpu::account_tick(&task, class);
     }
 }
 
@@ -318,7 +305,10 @@ pub fn metrics_snapshot() -> DeferredWorkMetrics {
     let mut raised = [0u32; crate::arch::percpu::MAX_CPUS];
     let mut processed = [0u32; crate::arch::percpu::MAX_CPUS];
     let mut pending = [0u32; crate::arch::percpu::MAX_CPUS];
-    for i in 0..n {
+    for i in 0..crate::arch::percpu::MAX_CPUS {
+        if !super::cpu_is_online(i) {
+            continue;
+        }
         raised[i] = DEFERRED_WORK[i].raised_count.load(Ordering::Relaxed);
         processed[i] = DEFERRED_WORK[i].processed_count.load(Ordering::Relaxed);
         pending[i] = DEFERRED_WORK[i].pending.load(Ordering::Relaxed);
@@ -333,8 +323,10 @@ pub fn metrics_snapshot() -> DeferredWorkMetrics {
 
 /// Reset deferred work metrics.
 pub fn reset_metrics() {
-    let n = super::active_cpu_count();
-    for i in 0..n {
+    for i in 0..crate::arch::percpu::MAX_CPUS {
+        if !super::cpu_is_online(i) {
+            continue;
+        }
         DEFERRED_WORK[i].raised_count.store(0, Ordering::Relaxed);
         DEFERRED_WORK[i].processed_count.store(0, Ordering::Relaxed);
     }

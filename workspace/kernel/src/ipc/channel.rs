@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Typed MPMC blocking channel for IPC between kernel tasks and silos.
 //!
 //! ## Two levels of abstraction
@@ -42,12 +64,8 @@ use alloc::{collections::BTreeMap, sync::Arc};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use crossbeam_queue::ArrayQueue;
 
-const STATUS_CONNECTED: u8 = 0;
-const STATUS_SENDER_GONE: u8 = 1;
-const STATUS_RECEIVER_GONE: u8 = 2;
-
-// P2 fix: use bitset so sender/receiver closure can happen concurrently
-// without overwriting each other's state.
+// The status word is a bitset: a sender closure and a receiver closure can
+// happen concurrently and must not overwrite each other's state.
 const SENDERS_CLOSED: u8 = 1 << 0;
 const RECEIVERS_CLOSED: u8 = 1 << 1;
 
@@ -55,6 +73,8 @@ const RECEIVERS_CLOSED: u8 = 1 << 1;
 pub enum ChannelError {
     #[error("would block")]
     WouldBlock,
+    #[error("operation timed out")]
+    TimedOut,
     #[error("channel disconnected")]
     Disconnected,
     #[error("interrupted by signal")]
@@ -88,7 +108,7 @@ impl<T: Send> ChannelInner<T> {
             buffer: ArrayQueue::new(capacity.max(1)),
             send_waitq: WaitQueue::new(),
             recv_waitq: WaitQueue::new(),
-            status: AtomicU8::new(STATUS_CONNECTED),
+            status: AtomicU8::new(0),
             sender_count: AtomicUsize::new(1),
             receiver_count: AtomicUsize::new(1),
         }
@@ -130,10 +150,10 @@ impl<T: Send> Drop for Sender<T> {
     /// Performs the drop operation.
     fn drop(&mut self) {
         if self.inner.sender_count.fetch_sub(1, Ordering::AcqRel) == 1 {
-            // Last sender gone : mark and wake blocked receivers.
-            self.inner
-                .status
-                .store(STATUS_SENDER_GONE, Ordering::Release);
+            // Last sender gone : mark and wake blocked receivers. The bitset
+            // is OR-ed, never overwritten: the receiver side may have closed
+            // concurrently.
+            self.inner.status.fetch_or(SENDERS_CLOSED, Ordering::Release);
             self.inner.recv_waitq.wake_all();
         }
     }
@@ -213,12 +233,9 @@ impl<T: Send> Sender<T> {
     /// Create a new [`Receiver`] endpoint connected to the same channel.
     pub fn receiver(&self) -> Receiver<T> {
         self.inner.receiver_count.fetch_add(1, Ordering::AcqRel);
-        let _ = self.inner.status.compare_exchange(
-            STATUS_RECEIVER_GONE,
-            STATUS_CONNECTED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        self.inner
+            .status
+            .fetch_and(!RECEIVERS_CLOSED, Ordering::AcqRel);
         Receiver {
             inner: self.inner.clone(),
         }
@@ -248,10 +265,11 @@ impl<T: Send> Drop for Receiver<T> {
     /// Performs the drop operation.
     fn drop(&mut self) {
         if self.inner.receiver_count.fetch_sub(1, Ordering::AcqRel) == 1 {
-            // Last receiver gone : mark and wake blocked senders.
+            // Last receiver gone : mark and wake blocked senders (OR-ed into
+            // the bitset, see `Sender::drop`).
             self.inner
                 .status
-                .store(STATUS_RECEIVER_GONE, Ordering::Release);
+                .fetch_or(RECEIVERS_CLOSED, Ordering::Release);
             self.inner.send_waitq.wake_all();
         }
     }
@@ -311,12 +329,7 @@ impl<T: Send> Receiver<T> {
     /// Create a new [`Sender`] endpoint connected to the same channel.
     pub fn sender(&self) -> Sender<T> {
         self.inner.sender_count.fetch_add(1, Ordering::AcqRel);
-        let _ = self.inner.status.compare_exchange(
-            STATUS_SENDER_GONE,
-            STATUS_CONNECTED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        self.inner.status.fetch_and(!SENDERS_CLOSED, Ordering::AcqRel);
         Sender {
             inner: self.inner.clone(),
         }
@@ -388,9 +401,18 @@ impl SyncChan {
     /// Returns `Err(`[`ChannelError::Disconnected`]`)` if the channel has
     /// been destroyed while the sender was blocked.
     pub fn send(&self, msg: IpcMessage) -> Result<(), ChannelError> {
+        self.send_deadline(msg, None)
+    }
+
+    /// Send with a deadline on the scheduler clock (`None` waits forever).
+    pub fn send_deadline(
+        &self,
+        msg: IpcMessage,
+        deadline_ns: Option<u64>,
+    ) -> Result<(), ChannelError> {
         let mut pending = Some(msg);
 
-        let result = self.send_waitq.wait_until(|| {
+        let result = self.send_waitq.wait_until_deadline(deadline_ns, || {
             // P2 fix: check for pending signals to avoid livelock.
             if crate::process::signal::has_pending_signals() {
                 pending.take();
@@ -412,6 +434,7 @@ impl SyncChan {
             // queue lock released here
         });
 
+        let result = result.unwrap_or(Err(ChannelError::TimedOut));
         if result.is_ok() {
             self.recv_waitq.wake_one();
         }
@@ -440,7 +463,12 @@ impl SyncChan {
     /// Returns `Err(`[`ChannelError::Disconnected`]`)` if the channel was
     /// destroyed while the receiver was blocked.
     pub fn recv(&self) -> Result<IpcMessage, ChannelError> {
-        let result = self.recv_waitq.wait_until(|| {
+        self.recv_deadline(None)
+    }
+
+    /// Receive with a deadline on the scheduler clock (`None` waits forever).
+    pub fn recv_deadline(&self, deadline_ns: Option<u64>) -> Result<IpcMessage, ChannelError> {
+        let result = self.recv_waitq.wait_until_deadline(deadline_ns, || {
             let msg_opt = self.queue.pop();
             if let Some(msg) = msg_opt {
                 return Some(Ok(msg));
@@ -455,6 +483,7 @@ impl SyncChan {
             None
         });
 
+        let result = result.unwrap_or(Err(ChannelError::TimedOut));
         if result.is_ok() {
             self.send_waitq.wake_one();
         }

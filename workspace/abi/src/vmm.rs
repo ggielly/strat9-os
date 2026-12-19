@@ -1,0 +1,487 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2023-26 Guillaume Gielly
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! s9vm : ABI structures of the virtualization system.
+//!
+//! All structures are `#[repr(C)]`, versioned by
+//! [`VMM_ABI_VERSION`] and fixed-size. World and vCPU identifiers are diagnostic
+//! integers exposed by snapshot/event structures; they are never capability
+//! handles and are never accepted in place of a handle by `SYS_VMM_*`.
+//!
+//! Invariants:
+//! - a client checks `abi_version` before any use;
+//! - the kernel refuses an unexpected size or version;
+//! - any evolution adds fields **at the end** of the structure and
+//!   increments the version.
+
+/// Version of the s9vm ABI. Increment on every structure change.
+///
+/// Version 4 is append-only over version 3: it adds [`VmmVcpuInfo`] and the
+/// per-vCPU introspection syscalls (`SYS_VMM_VCPU_LIST`, `SYS_VMM_VCPU_REGS`)
+/// without changing any existing structure.
+///
+/// Version 5 is append-only over version 4: it adds [`VmmCpuidPolicy`] and the
+/// `SYS_VMM_SET_CPUID_POLICY` (573) syscall that installs it. No existing
+/// structure changed.
+///
+/// Version 6 is append-only over version 5: it adds [`VmmIommuMap`] and the
+/// `SYS_VMM_MAP_IOMMU` (572) syscall that programs the per-world device
+/// translation domain. No existing structure changed.
+///
+/// Version 7 is append-only over version 6: it adds the guest boot hand-off
+/// calls `SYS_VMM_BOOT_PARAMS` (590), `SYS_VMM_LOAD_MODULE` (591),
+/// `SYS_VMM_SET_CMDLINE` (592), and `SYS_VMM_LOAD_DISK` (593). No existing
+/// structure changed.
+pub const VMM_ABI_VERSION: u32 = 7;
+
+/// Maximum number of registers exposed by [`VmmRegs`] (general-purpose registers).
+pub const VMM_REG_COUNT: usize = 16;
+/// Maximum length of a world name.
+pub const VMM_NAME_MAX: usize = 32;
+/// Upper bound on the number of worlds the kernel can report in one
+/// `SYS_VMM_LIST` call. A caller must size its buffer for at most this many
+/// [`VmmWorldEntry`] values; the kernel may return fewer.
+pub const VMM_LIST_MAX: usize = 64;
+/// Upper bound on the number of vCPU entries written by one
+/// `SYS_VMM_VCPU_LIST` call.
+///
+/// This mirrors the kernel bound on the number of vCPUs of a single world
+/// (32), which the kernel clamps `capacity` to. A listing scoped to one world
+/// therefore never needs more storage than this; a global listing (handle 0)
+/// may still report more vCPUs across several worlds, and the return value is
+/// the true total.
+pub const VMM_VCPU_LIST_MAX: usize = 32;
+
+/// Maximum number of initrd/module entries published in the boot parameters.
+pub const VMM_MAX_MODULES: usize = 4;
+/// Maximum size in bytes of one module copied by `SYS_VMM_LOAD_MODULE` (16 MiB).
+///
+/// This matches the kernel's single `UserSlice` bound; larger transfers must be
+/// split by the caller.
+pub const VMM_MODULE_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum command-line length accepted by `SYS_VMM_SET_CMDLINE`.
+pub const VMM_CMDLINE_MAX: usize = 256;
+/// Maximum number of bytes mapped by one `SYS_VMM_MAP_IOMMU` call (1 GiB).
+///
+/// A call is bounded so a single syscall can never walk an unbounded IOVA
+/// range under the world registry lock; larger assignments are split by the
+/// caller.
+pub const VMM_IOMMU_MAX_MAP_BYTES: u64 = 1 << 30;
+
+/// Sector size of the world block device (virtio-blk), in bytes.
+pub const VMM_DISK_SECTOR_SIZE: u64 = 512;
+/// Capacity a world block device has after `SYS_VMM_LOAD_DISK`, in bytes.
+///
+/// The block device starts smaller (64 KiB in the current engine) and a disk
+/// image grows it; the load call never shrinks it and always leaves at least
+/// this capacity, zero-filled after the image, so a guest sees a stable
+/// 128 KiB (256-sector) disk for small images.
+pub const VMM_DISK_DEFAULT_BYTES: u64 = 128 * 1024;
+/// Maximum size of one `SYS_VMM_LOAD_DISK` image (16 MiB).
+pub const VMM_DISK_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Register block shared between `SYS_VMM_SET_REGS` and `SYS_VMM_GET_REGS`.
+///
+/// Size: 184 bytes. The order follows the usual save order
+/// (`rax`, `rbx`, …); `rsp` and `rip` are included.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmmRegs {
+    pub abi_version: u32,
+    pub flags: u32,
+    pub rax: u64,
+    pub rbx: u64,
+    pub rcx: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub rbp: u64,
+    pub rsp: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    pub rip: u64,
+    pub rflags: u64,
+    pub cr0: u64,
+    pub cr3: u64,
+    pub cr4: u64,
+    pub efer: u64,
+}
+
+/// States of a world, exposed by [`VmmInfo::state`].
+pub mod state {
+    /// World created, no vCPU running.
+    pub const CREATED: u32 = 0;
+    /// World running.
+    pub const RUNNING: u32 = 1;
+    /// World paused.
+    pub const PAUSED: u32 = 2;
+    /// World stopped.
+    pub const STOPPED: u32 = 3;
+    /// World in error.
+    pub const FAILED: u32 = 4;
+}
+
+/// Snapshot of a world.
+///
+/// Size: 96 bytes. `vmm_id == 0` is reserved for the global engine summary
+/// (state, number of vCPUs, counters).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmmInfo {
+    pub abi_version: u32,
+    pub state: u32,
+    /// Diagnostic world identifier; not a capability handle.
+    pub vmm_id: u64,
+    pub silo_id: u32,
+    pub vcpu_count: u32,
+    pub exit_total: u64,
+    pub ept_violations: u64,
+    pub mmio_emulations: u64,
+    pub irq_injected: u64,
+    pub mapped_pages: u64,
+    pub name: [u8; VMM_NAME_MAX],
+}
+
+/// Nature of an event reported to the policy world.
+pub mod exit_kind {
+    /// MMIO read to emulate.
+    pub const MMIO_READ: u32 = 1;
+    /// MMIO write to emulate.
+    pub const MMIO_WRITE: u32 = 2;
+    /// Access to an I/O port.
+    pub const IO_PORT: u32 = 3;
+    /// Guest `hlt`.
+    pub const HALT: u32 = 4;
+    /// Second-level translation violation.
+    pub const TRANSLATION: u32 = 5;
+    /// Exception or NMI.
+    pub const EXCEPTION: u32 = 6;
+    /// Other exit to be handled by the policy.
+    pub const OTHER: u32 = 7;
+    /// Guest time slice expired (VMX preemption timer).
+    pub const PREEMPTION_TIMER: u32 = 8;
+}
+
+/// Exit event reported to the policy world.
+///
+/// Size: 48 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmmExitEvent {
+    pub abi_version: u32,
+    /// One of the [`exit_kind`] constants.
+    pub kind: u32,
+    /// Diagnostic vCPU identifier; not a capability handle.
+    pub vcpu_id: u64,
+    /// Guest physical address concerned (0 if not applicable).
+    pub gpa: u64,
+    /// Access width (1, 2, 4, 8) for MMIO/PIO, 0 otherwise.
+    pub size: u32,
+    pub flags: u32,
+    /// Value read or to be written for MMIO/PIO.
+    ///
+    /// For an `OUT` I/O-port exit it is the data the guest wrote (already
+    /// truncated to `size`), so the policy can consume it without reading the
+    /// vCPU registers. For an `IN` exit it is zero and the policy supplies the
+    /// value through `SYS_VMM_EXIT_COMPLETE`.
+    pub value: u64,
+    /// I/O port for [`exit_kind::IO_PORT`].
+    pub port: u32,
+    /// Length in bytes of the faulting instruction.
+    ///
+    /// A policy must advance the guest RIP by this value when completing an
+    /// I/O-port exit (the hardware leaves `GUEST_RIP` at the instruction).
+    /// Zero when not applicable.
+    pub instruction_length: u32,
+}
+
+/// One world entry returned by `SYS_VMM_LIST` (584).
+///
+/// Size: 72 bytes, alignment 8. The name is a fixed 32-byte, zero-padded
+/// buffer that is **not necessarily NUL-terminated**: `name_len` gives the
+/// usable length and is always `<= VMM_NAME_MAX`. Reserved fields must be
+/// ignored by callers and are zeroed by the kernel.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmmWorldEntry {
+    pub abi_version: u32,
+    /// One of the [`state`] constants.
+    pub state: u32,
+    /// Diagnostic world identifier; not a capability handle.
+    pub vmm_id: u64,
+    pub silo_id: u32,
+    pub vcpu_count: u32,
+    pub mapped_pages: u64,
+    pub name: [u8; VMM_NAME_MAX],
+    /// Usable bytes in `name`, clamped to [`VMM_NAME_MAX`].
+    pub name_len: u32,
+    pub reserved: u32,
+}
+
+impl VmmWorldEntry {
+    /// Returns the usable name bytes, never more than [`VMM_NAME_MAX`].
+    ///
+    /// A kernel-provided entry always satisfies `name_len <= VMM_NAME_MAX`;
+    /// clamping here keeps the accessor safe for a hostile/forged entry.
+    pub fn name_slice(&self) -> &[u8] {
+        let length = (self.name_len as usize).min(VMM_NAME_MAX);
+        &self.name[..length]
+    }
+}
+
+/// Cumulative counters of a world returned by `SYS_VMM_STATS` (585).
+///
+/// Size: 96 bytes, alignment 8. The counters are diagnostics only and are
+/// monotonic except `exits_pending`, which is a queue depth at call time.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmmWorldStats {
+    pub abi_version: u32,
+    /// 1 when the world is paused, 0 otherwise.
+    pub paused: u32,
+    /// Diagnostic world identifier; not a capability handle.
+    pub vmm_id: u64,
+    /// `RUN` calls that reached the hardware.
+    pub runs: u64,
+    /// Exits handed to the policy through the event queue.
+    pub policy_exits: u64,
+    /// Exits replayed in the kernel by the device model.
+    pub emulated_exits: u64,
+    /// Replayed I/O instructions.
+    pub emulated_io: u64,
+    /// Replayed MMIO accesses.
+    pub emulated_mmio: u64,
+    /// Replayed MSR accesses.
+    pub emulated_msr: u64,
+    /// Interrupts injected into the guest.
+    pub injected_interrupts: u64,
+    /// Times interrupt-window exiting was armed.
+    pub windows_armed: u64,
+    /// Guest time slices that expired (preemption timer).
+    pub timer_exits: u64,
+    /// Exit events queued and not yet consumed by the policy.
+    pub exits_pending: u64,
+}
+
+/// Result of `SYS_VMM_LOAD_IMAGE` (586).
+///
+/// Size: 40 bytes, alignment 8. All addresses are guest-physical. `entry` is
+/// the relocated entry point the policy must load into the vCPU `RIP`; the
+/// span is the page-aligned footprint actually reserved in the world, holes
+/// included.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmmImageInfo {
+    /// ABI version of the structure.
+    pub abi_version: u32,
+    /// Reserved, zeroed by the kernel.
+    pub reserved: u32,
+    /// Guest-physical entry point.
+    pub entry: u64,
+    /// Guest-physical base the image was loaded at.
+    pub image_base: u64,
+    /// Lowest guest-physical address covered (inclusive).
+    pub span_min: u64,
+    /// Highest guest-physical address covered (exclusive).
+    pub span_max: u64,
+}
+
+/// Kind of [`VmmVcpuInfo::flags`] bits.
+///
+/// All other bits are reserved: the kernel zeroes them and a caller must
+/// ignore them.
+pub mod vcpu_flags {
+    /// A hardware context exists for this vCPU (at least one `RUN` started).
+    pub const HARDWARE_READY: u32 = 1 << 0;
+    /// A `RUN` request is pending or a guest entry is currently executing.
+    pub const EXECUTING: u32 = 1 << 1;
+    /// An NMI is pending delivery at the next guest entry.
+    pub const PENDING_NMI: u32 = 1 << 2;
+    /// Every defined bit; reserved bits are never set.
+    pub const ALL: u32 = HARDWARE_READY | EXECUTING | PENDING_NMI;
+}
+
+/// One vCPU entry returned by `SYS_VMM_VCPU_LIST` (588).
+///
+/// Size: 32 bytes, alignment 8. Entries are self-describing through
+/// `abi_version`; `reserved` is zeroed by the kernel and must be ignored by
+/// callers. `vmm_id` and `vcpu_id` are diagnostic identifiers also exposed by
+/// snapshots/events; they are not capability handles and cannot be passed back
+/// to `SYS_VMM_*` as handles.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmmVcpuInfo {
+    /// ABI version of the structure.
+    pub abi_version: u32,
+    /// [`vcpu_flags`] bits.
+    pub flags: u32,
+    /// Opaque identifier of the owning world (never 0).
+    pub vmm_id: u64,
+    /// Opaque identifier of the vCPU (never 0).
+    pub vcpu_id: u64,
+    /// Guest APIC identifier of this vCPU.
+    pub apic_id: u32,
+    /// Reserved, zeroed by the kernel.
+    pub reserved: u32,
+}
+
+// The wire layout is part of the ABI: fail the build if it drifts.
+static_assertions::assert_eq_size!(VmmVcpuInfo, [u8; 32]);
+static_assertions::const_assert_eq!(core::mem::align_of::<VmmVcpuInfo>(), 8);
+
+/// Guest CPU description installed by `SYS_VMM_SET_CPUID_POLICY` (573).
+///
+/// Size: 56 bytes, alignment 4. This is a **compact, mask-based** form: the
+/// vendor string and the brand string are fixed by the engine (they identify
+/// s9vm and never a real vendor), so a policy only carries the parts a caller
+/// may tune : leaf ranges, version signature, topology counts and feature
+/// masks.
+///
+/// The caller must set `abi_version` to [`VMM_ABI_VERSION`]; `flags` and
+/// `reserved` are reserved and must be zero (the kernel rejects any other
+/// value). A zero numeric field or feature mask keeps the engine default, so a
+/// caller may tune only what it cares about. A leaf range must fall inside the
+/// leaves the engine implements (an out-of-range value is rejected rather than
+/// silently clamped), and a feature bit the engine refuses : nested
+/// virtualization, for instance : is silently cleared.
+///
+/// The structure is per world: every vCPU of a world observes the same CPU.
+/// Replacing a policy applies to the next guest entry.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmmCpuidPolicy {
+    /// ABI version of the structure ([`VMM_ABI_VERSION`]).
+    pub abi_version: u32,
+    /// Reserved, must be zero.
+    pub flags: u32,
+    /// Highest basic leaf, `CPUID.0:EAX` (0 = engine default).
+    pub max_basic_leaf: u32,
+    /// Highest extended leaf, `CPUID.0x8000_0000:EAX` (0 = engine default).
+    pub max_extended_leaf: u32,
+    /// Guest family (0 = engine default).
+    pub family: u32,
+    /// Guest model (0 = engine default).
+    pub model: u32,
+    /// Guest stepping (0 = engine default).
+    pub stepping: u32,
+    /// Physical cores per package (0 = engine default).
+    pub cores: u32,
+    /// Threads per core (0 = engine default).
+    pub threads: u32,
+    /// `CPUID.1:ECX` mask.
+    pub leaf1_ecx: u32,
+    /// `CPUID.1:EDX` mask.
+    pub leaf1_edx: u32,
+    /// `CPUID.0x8000_0001:ECX` mask.
+    pub extended1_ecx: u32,
+    /// `CPUID.0x8000_0001:EDX` mask.
+    pub extended1_edx: u32,
+    /// Reserved, must be zero.
+    pub reserved: u32,
+}
+
+static_assertions::assert_eq_size!(VmmCpuidPolicy, [u8; 56]);
+static_assertions::const_assert_eq!(core::mem::align_of::<VmmCpuidPolicy>(), 4);
+
+/// Operation and validation flags of [`VmmIommuMap`].
+pub mod iommu_flags {
+    /// Install the IOVA range: the domain maps every page to the host frame
+    /// backing that guest-physical address.
+    pub const MAP: u32 = 1 << 0;
+    /// Remove the IOVA range previously installed by [`MAP`].
+    pub const UNMAP: u32 = 1 << 1;
+    /// The range must be mapped with 2 MiB leaves: IOVA, length and backing
+    /// host addresses must be 2 MiB aligned/contiguous. Without this flag the
+    /// kernel installs 4 KiB leaves.
+    pub const REQUIRE_2M: u32 = 1 << 2;
+    /// Every defined bit; reserved bits are never set.
+    pub const ALL: u32 = MAP | UNMAP | REQUIRE_2M;
+}
+
+/// Request of `SYS_VMM_MAP_IOMMU` (572): program the device translation
+/// domain of a world.
+///
+/// Size: 40 bytes, alignment 8. The structure is self-describing through
+/// `abi_version`; `reserved` must be zero and is rejected otherwise.
+///
+/// The `iova` is the address the **device** uses, not the guest physical
+/// address: for a passthrough device the two are equal only when the guest
+/// does not see a virtual IOMMU. The kernel resolves each IOVA page through
+/// the world's guest memory map and installs the resulting host frame in the
+/// world's IOMMU domain; no host address is ever returned to userspace.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmmIommuMap {
+    /// ABI version of the structure ([`VMM_ABI_VERSION`]).
+    pub abi_version: u32,
+    /// [`iommu_flags`] bits; exactly one of `MAP`/`UNMAP` must be set.
+    pub flags: u32,
+    /// PCI segment/bus/device/function identifier of the assigned device.
+    pub device: u32,
+    /// Permission bits of the mapping: 1 = read, 2 = write, 4 = execute
+    /// (same encoding as the second-level entries). Must be 1..=7 for `MAP`.
+    pub perms: u32,
+    /// Device-visible base address (4 KiB aligned; 2 MiB aligned when
+    /// [`iommu_flags::REQUIRE_2M`] is set).
+    pub iova: u64,
+    /// Length in bytes, bounded by [`VMM_IOMMU_MAX_MAP_BYTES`].
+    pub length: u64,
+    /// Reserved, must be zero.
+    pub reserved: u64,
+}
+
+static_assertions::assert_eq_size!(VmmIommuMap, [u8; 40]);
+static_assertions::const_assert_eq!(core::mem::align_of::<VmmIommuMap>(), 8);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::mem::size_of;
+
+    #[test]
+    fn struct_sizes_are_stable() {
+        assert_eq!(size_of::<VmmRegs>(), 184);
+        assert_eq!(size_of::<VmmInfo>(), 96);
+        assert_eq!(size_of::<VmmExitEvent>(), 48);
+        assert_eq!(size_of::<VmmWorldEntry>(), 72);
+        assert_eq!(size_of::<VmmWorldStats>(), 96);
+        assert_eq!(size_of::<VmmImageInfo>(), 40);
+        assert_eq!(size_of::<VmmVcpuInfo>(), 32);
+        assert_eq!(size_of::<VmmCpuidPolicy>(), 56);
+        assert_eq!(size_of::<VmmIommuMap>(), 40);
+    }
+
+    #[test]
+    fn world_entry_name_is_bounded() {
+        let mut entry = VmmWorldEntry {
+            name_len: (VMM_NAME_MAX + 8) as u32,
+            ..VmmWorldEntry::default()
+        };
+        entry.name = [0xAB; VMM_NAME_MAX];
+        assert_eq!(entry.name_slice().len(), VMM_NAME_MAX);
+    }
+
+    #[test]
+    fn boot_handoff_version_and_module_bound_are_stable() {
+        assert_eq!(VMM_ABI_VERSION, 7);
+        assert_eq!(VMM_MODULE_MAX_BYTES, 16 * 1024 * 1024);
+    }
+}

@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 #![no_std]
 #![no_main]
 #![feature(alloc_error_handler)]
@@ -108,6 +130,7 @@ fn log(msg: &str) {
 }
 
 /// Implements log err.
+#[allow(dead_code)] // Retained stderr diagnostic helper.
 fn log_err(msg: &str) {
     write_fd(2, msg);
 }
@@ -723,9 +746,9 @@ pub extern "C" fn _start() -> ! {
 
     for page in 0..4usize {
         let base = page * 4096;
-        cow_multi_write(base, (0x10 + page as u8));
-        cow_multi_write(base + 17, (0x40 + page as u8));
-        cow_multi_write(base + 4095, (0x70 + page as u8));
+        cow_multi_write(base, 0x10 + page as u8);
+        cow_multi_write(base + 17, 0x40 + page as u8);
+        cow_multi_write(base + 4095, 0x70 + page as u8);
         log_cow_multi_page_snapshot("[init-test:cow4k:parent:init]", page);
     }
 
@@ -749,9 +772,9 @@ pub extern "C" fn _start() -> ! {
         log("[init-test:cow4k:child] mutating all 4 pages with child-only fingerprints\n");
         for page in 0..4usize {
             let base = page * 4096;
-            cow_multi_write(base, (0x91 + page as u8));
-            cow_multi_write(base + 17, (0xA1 + page as u8));
-            cow_multi_write(base + 4095, (0xB1 + page as u8));
+            cow_multi_write(base, 0x91 + page as u8);
+            cow_multi_write(base + 17, 0xA1 + page as u8);
+            cow_multi_write(base + 4095, 0xB1 + page as u8);
             log_cow_multi_page_snapshot("[init-test:cow4k:child:after]", page);
         }
         log("[init-test:cow4k:child] exiting code 88\n");
@@ -819,9 +842,9 @@ pub extern "C" fn _start() -> ! {
     log("[init-test:cow4k:parent] now writing parent-only fingerprints\n");
     for page in 0..4usize {
         let base = page * 4096;
-        cow_multi_write(base, (0x21 + page as u8));
-        cow_multi_write(base + 17, (0x31 + page as u8));
-        cow_multi_write(base + 4095, (0x41 + page as u8));
+        cow_multi_write(base, 0x21 + page as u8);
+        cow_multi_write(base + 17, 0x31 + page as u8);
+        cow_multi_write(base + 4095, 0x41 + page as u8);
         log_cow_multi_page_snapshot("[init-test:cow4k:parent:after]", page);
     }
     log("[init-test:cow4k] SUCCESS: 4-page CoW isolation validated\n");

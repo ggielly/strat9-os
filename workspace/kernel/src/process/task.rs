@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Task Management
 //!
 //! Defines the Task structure and related types for the Strat9-OS scheduler.
@@ -250,6 +272,12 @@ pub struct Task {
     pub gid: AtomicU32,
     /// effective group id.
     pub egid: AtomicU32,
+    /// Silo membership cache (0 = not in a silo; silo ids are 1-based).
+    ///
+    /// The SILO_MANAGER `task_to_silo` map remains the authoritative record;
+    /// this atomic is a lock-free cache for accounting and transport paths
+    /// that must not block on `SILO_MANAGER`.
+    pub silo_id: AtomicU32,
     /// Current state of the task. Stored as AtomicU8 for lock-free cross-CPU visibility.
     /// Use `get_state()` / `set_state()` for typed access.
     pub state: AtomicU8,
@@ -301,6 +329,14 @@ pub struct Task {
     /// Sleep deadline in nanoseconds (monotonic). If non-zero, the task
     /// is sleeping until this time. Checked by the scheduler to auto-wake.
     pub wake_deadline_ns: AtomicU64,
+    /// Monotonic creation timestamp (scheduler clock, nanoseconds).
+    /// Used to derive ready time for `SYS_SCHED_INFO`.
+    pub created_ns: u64,
+    /// Total time spent blocked, in nanoseconds.
+    pub blocked_ns_total: AtomicU64,
+    /// Timestamp at which the task entered the blocked state (0 = not
+    /// blocked). Cleared and folded into `blocked_ns_total` on wake.
+    pub block_started_ns: AtomicU64,
     /// Program break (end of heap), in bytes. 0 = not yet initialised.
     /// Lazily set to `BRK_BASE` on the first `sys_brk` call.
     /// mmap_hint: next candidate virtual address for anonymous mmap allocations
@@ -312,8 +348,10 @@ pub struct Task {
     pub trampoline_arg0: AtomicU64,
     /// Total CPU ticks consumed by this task
     pub ticks: AtomicU64,
-    /// Scheduling policy (Fair, RealTime, Idle)
-    pub sched_policy: SyncUnsafeCell<crate::process::sched::SchedPolicy>,
+    /// Scheduling policy (Fair, RealTime, Idle), packed as a single atomic
+    /// word (`SchedPolicy::to_raw`/`from_raw`). Atomic because the shell or
+    /// another CPU can read it while the task changes it.
+    pub sched_policy: AtomicU32,
     /// Home CPU index for this task. Set when the task is first scheduled
     /// or explicitly assigned. Used by `wake_task()` to route to the correct
     /// per-CPU runqueue without acquiring `GLOBAL_SCHED_STATE`.
@@ -372,6 +410,10 @@ pub struct Task {
     /// Whether this RT task has exhausted its budget and is temporarily
     /// degraded (treated as Fair) until the period expires.
     pub rt_degraded: AtomicBool,
+    /// Number of times this task exhausted its real-time budget (`R10`).
+    /// Exposed through `SYS_SCHED_INFO`; a growing counter means the system
+    /// is not meeting its deadline budget for this task.
+    pub rt_overruns: AtomicU64,
 
     // ── Fair starvation protection ────────────────────────────────────────
     /// Ticks this task has spent waiting in the Fair run queue without being
@@ -418,6 +460,20 @@ impl Task {
             core::ptr::read_volatile(crate::memory::phys_to_virt(phys.as_u64()) as *const u64)
         };
         if observed != canary {
+            // The slot is the topmost word of the user stack. A zero there is
+            // not evidence of a smash: the kernel itself wipes the page while
+            // building the task (observed on every task, at the same physical
+            // frame, before the process ever runs), and a genuine overflow
+            // would leave a non-zero value. Report only non-zero mismatches so
+            // the security check stays useful without crying wolf every exit.
+            if observed == 0 {
+                log::debug!(
+                    "[security] tid={} stack canary slot was zeroed (kernel-side wipe) at {:#x}",
+                    self.id.as_u64(),
+                    addr
+                );
+                return;
+            }
             log::warn!(
                 "[security] tid={} USER STACK CANARY SMASHED: expected={:#x} found={:#x} at {:#x}",
                 self.id.as_u64(),
@@ -460,13 +516,31 @@ impl Task {
 
     /// Get the current scheduling policy of the task
     pub fn sched_policy(&self) -> crate::process::sched::SchedPolicy {
-        unsafe { *self.sched_policy.get() }
+        crate::process::sched::SchedPolicy::from_raw(self.sched_policy.load(Ordering::Relaxed))
     }
 
     /// Set the scheduling policy of the task
     pub fn set_sched_policy(&self, policy: crate::process::sched::SchedPolicy) {
-        unsafe {
-            *self.sched_policy.get() = policy;
+        self.sched_policy.store(policy.to_raw(), Ordering::Relaxed);
+    }
+
+    /// Mark the start of a blocked interval (no-op if already marked).
+    pub fn begin_block(&self) {
+        self.block_started_ns
+            .store(crate::sync::scheduler_clock_ns(), Ordering::Relaxed);
+    }
+
+    /// Fold the current blocked interval into `blocked_ns_total`.
+    ///
+    /// Safe to call on a task that was not blocked: a zero start is ignored.
+    pub fn end_block(&self) {
+        let started = self.block_started_ns.swap(0, Ordering::Relaxed);
+        if started != 0 {
+            let now = crate::sync::scheduler_clock_ns();
+            let delta = now.saturating_sub(started);
+            if delta != 0 {
+                self.blocked_ns_total.fetch_add(delta, Ordering::Relaxed);
+            }
         }
     }
 
@@ -574,17 +648,17 @@ impl Task {
             }
         };
         // TEMP DEBUG: pulse the seeded frame's r12 (entry) for tracing.
-        unsafe {
-            let hex = b"0123456789abcdef";
-            crate::e9_mark!(b'@');
-            crate::e9_mark!(b'E');
-            let v = frame.r12;
-            for sh in [28usize, 24, 20, 16, 12, 8, 4, 0] {
-                let nib = hex[((v >> sh) & 0xF) as usize];
-                crate::e9_mark!(nib);
-            }
-            crate::e9_mark!(b'\n');
+
+        let hex = b"0123456789abcdef";
+        crate::e9_mark!(b'@');
+        crate::e9_mark!(b'E');
+        let v = frame.r12;
+        for sh in [28usize, 24, 20, 16, 12, 8, 4, 0] {
+            let nib = hex[((v >> sh) & 0xF) as usize];
+            crate::e9_mark!(nib);
         }
+        crate::e9_mark!(b'\n');
+
         self.seed_interrupt_frame(frame);
     }
 
@@ -886,20 +960,22 @@ fn task_post_switch_enter(entry: u64, arg0: u64) -> ! {
     // Single diagnostic print (IF may be 0 or 1 depending on RFLAGS seed; either
     // way E9 is IRQ-safe and this is the LAST trace call before entry_fn).
     if let Some(task) = crate::process::scheduler::current_task_clone_try() {
-        crate::e9_println!(
-            "[pse] cpu={} tid={} user={} entry={:#x}",
-            cpu,
-            task.id.as_u64(),
-            is_user_entry,
-            entry
-        );
-        if is_user_entry {
-            crate::serial_println!(
-                "[trace][task] post_switch_enter cpu={} tid={} entry={:#x}",
+        if crate::process::scheduler_verbose_enabled() {
+            crate::e9_println!(
+                "[pse] cpu={} tid={} user={} entry={:#x}",
                 cpu,
                 task.id.as_u64(),
+                is_user_entry,
                 entry
             );
+            if is_user_entry {
+                crate::serial_println!(
+                    "[trace][task] post_switch_enter cpu={} tid={} entry={:#x}",
+                    cpu,
+                    task.id.as_u64(),
+                    entry
+                );
+            }
         }
     }
 
@@ -1093,6 +1169,7 @@ impl Task {
             euid: AtomicU32::new(0),
             gid: AtomicU32::new(0),
             egid: AtomicU32::new(0),
+            silo_id: AtomicU32::new(0),
             state: AtomicU8::new(TaskState::Ready as u8),
             priority,
             context: SyncUnsafeCell::new(context),
@@ -1112,11 +1189,14 @@ impl Task {
             itimers: super::timer::ITimers::new(),
             wake_pending: AtomicBool::new(false),
             wake_deadline_ns: AtomicU64::new(0),
+            created_ns: crate::sync::scheduler_clock_ns(),
+            blocked_ns_total: AtomicU64::new(0),
+            block_started_ns: AtomicU64::new(0),
             trampoline_entry: AtomicU64::new(0),
             trampoline_stack_top: AtomicU64::new(0),
             trampoline_arg0: AtomicU64::new(0),
             ticks: AtomicU64::new(0),
-            sched_policy: SyncUnsafeCell::new(Self::default_sched_policy(priority)),
+            sched_policy: AtomicU32::new(Self::default_sched_policy(priority).to_raw()),
             home_cpu: AtomicUsize::new(usize::MAX),
             last_cpu: AtomicUsize::new(usize::MAX),
             affinity_mask: AtomicU64::new(0),
@@ -1134,6 +1214,7 @@ impl Task {
             rt_budget_remaining: AtomicU64::new(0),
             rt_budget_period_start: AtomicU64::new(0),
             rt_degraded: AtomicBool::new(false),
+            rt_overruns: AtomicU64::new(0),
             fair_wait_ticks: AtomicU64::new(0),
         });
         task.seed_kernel_interrupt_frame_from_context();
@@ -1176,6 +1257,7 @@ impl Task {
             euid: AtomicU32::new(0),
             gid: AtomicU32::new(0),
             egid: AtomicU32::new(0),
+            silo_id: AtomicU32::new(0),
             state: AtomicU8::new(TaskState::Ready as u8),
             priority,
             context: SyncUnsafeCell::new(context),
@@ -1195,11 +1277,14 @@ impl Task {
             itimers: super::timer::ITimers::new(),
             wake_pending: AtomicBool::new(false),
             wake_deadline_ns: AtomicU64::new(0),
+            created_ns: crate::sync::scheduler_clock_ns(),
+            blocked_ns_total: AtomicU64::new(0),
+            block_started_ns: AtomicU64::new(0),
             trampoline_entry: AtomicU64::new(0),
             trampoline_stack_top: AtomicU64::new(0),
             trampoline_arg0: AtomicU64::new(0),
             ticks: AtomicU64::new(0),
-            sched_policy: SyncUnsafeCell::new(Self::default_sched_policy(priority)),
+            sched_policy: AtomicU32::new(Self::default_sched_policy(priority).to_raw()),
             home_cpu: AtomicUsize::new(usize::MAX),
             last_cpu: AtomicUsize::new(usize::MAX),
             affinity_mask: AtomicU64::new(0),
@@ -1217,6 +1302,7 @@ impl Task {
             rt_budget_remaining: AtomicU64::new(0),
             rt_budget_period_start: AtomicU64::new(0),
             rt_degraded: AtomicBool::new(false),
+            rt_overruns: AtomicU64::new(0),
             fair_wait_ticks: AtomicU64::new(0),
         }))
     }

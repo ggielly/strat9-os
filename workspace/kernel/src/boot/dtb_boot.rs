@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Boot protocol entry point.
 //!
 //! This module handles the kernel entry from the bootloader or PVH stub.
@@ -18,8 +40,6 @@
 //!       => allocate 256 KB kernel stack
 //!       => switch_stack(new_stack, continue_init)
 //! ```
-
-use crate::boot::fdt;
 
 /// Very early serial output using raw COM1 port I/O.
 /// Safe to call before any kernel subsystem is initialized.
@@ -72,7 +92,8 @@ pub fn kernel_elf_bytes() -> Option<&'static [u8]> {
     if base == 0 || size == 0 {
         return None;
     }
-    Some(unsafe { core::slice::from_raw_parts(base as *const u8, size) })
+    let virt_base = base.checked_add(crate::memory::hhdm_offset())?;
+    Some(unsafe { core::slice::from_raw_parts(virt_base as *const u8, size) })
 }
 
 /// Enable SSE (OSFXSR, OSXMMEXCPT) and FPU (NE) in CR0/CR4.
@@ -206,6 +227,17 @@ pub unsafe extern "C" fn kmain(args_ptr: u64) -> ! {
         );
         early_print(b"\r\n");
         hlt_loop();
+    }
+
+    // Snapshot the boot command line before boot memory is reused; it is
+    // served later by `SYS_GETCMDLINE`.
+    crate::boot::cmdline::set(args.cmdline_bytes());
+
+    // KernelArgs points to the retained on-disk ELF bytes in boot memory.
+    // kernel_elf_bytes() applies the HHDM offset once it has been installed.
+    unsafe {
+        KERNEL_ELF_BASE = args.kernel_base;
+        KERNEL_ELF_SIZE = args.kernel_size;
     }
 
     let memory_map_base =

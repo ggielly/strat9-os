@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! RAM Filesystem Strate Server
 //!
 //! Receives IPC messages from the kernel VFS and executes operations
@@ -16,7 +38,7 @@ use strat9_syscall::{
     error::{EBADF, EINVAL, ENOSYS},
     *,
 };
-use strate_fs_abstraction::{FsError, VfsFileSystem, VfsFileType};
+use strate_fs_abstraction::{FsError, RenameFlags, VfsFileSystem, VfsFileType, VfsTimestamp};
 use strate_fs_ramfs::{split_path, RamFileSystem};
 
 #[global_allocator]
@@ -58,12 +80,31 @@ const OPEN_TRUNCATE: u32 = 1 << 3;
 const OPEN_DIRECTORY: u32 = 1 << 5;
 
 use strat9_syscall::data::{
-    IpcMessage, IPC_FILE_FLAG_CHUNK_READ, IPC_FILE_FLAG_CHUNK_WRITE, IPC_FILE_FLAG_DIRECTORY,
+    parse_fchmod, parse_path_pair, parse_stat_request, parse_utimens, CreateRequest, IpcMessage,
+    StatReply, IPC_FILE_FLAG_CHUNK_READ, IPC_FILE_FLAG_CHUNK_WRITE, IPC_FILE_FLAG_DIRECTORY,
+    OPCODE_CHMOD, OPCODE_FCHMOD, OPCODE_RENAME, OPCODE_STAT, OPCODE_UTIMENS, UTIME_NOW, UTIME_OMIT,
 };
+
+/// Wall-clock source (`CLOCK_REALTIME`) for inode timestamps.
+fn real_clock() -> VfsTimestamp {
+    let mut ts = strat9_syscall::data::TimeSpec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    match call::clock_gettime(0, &mut ts) {
+        Ok(_) => VfsTimestamp::new(ts.tv_sec, ts.tv_nsec.clamp(0, 999_999_999) as u32),
+        Err(_) => VfsTimestamp::new(0, 0),
+    }
+}
 
 struct StrateRamServer {
     fs: RamFileSystem,
     alias_label: Option<String>,
+    /// True once the kernel's one-time `OPCODE_BOOTSTRAP` has been honoured.
+    /// The alias binding is a bootstrapping step; accepting it from any
+    /// process at any time would let a sender squat or rebind the logical
+    /// mount point.
+    bootstrap_done: bool,
     /// Open sessions: `(sender, ino)` -> open count.
     ///
     /// The file id handed to clients is the raw inode number, which is
@@ -78,8 +119,9 @@ impl StrateRamServer {
     /// Creates a new instance.
     fn new() -> Self {
         Self {
-            fs: RamFileSystem::new(),
+            fs: RamFileSystem::with_clock(real_clock),
             alias_label: None,
+            bootstrap_done: false,
             open_sessions: BTreeMap::new(),
         }
     }
@@ -115,13 +157,18 @@ impl StrateRamServer {
     }
 
     /// Implements bind srv alias.
-    fn bind_srv_alias(&mut self, port: u64, label: &str) {
+    ///
+    /// Returns `true` if the requested label is (or already was) bound.
+    fn bind_srv_alias(&mut self, port: u64, label: &str) -> bool {
         if self.alias_label.as_deref() == Some(label) {
-            return;
+            return true;
         }
         let path = format!("/srv/strate-fs-ramfs/{}", label);
         if call::ipc_bind_port(port as usize, path.as_bytes()).is_ok() {
             self.alias_label = Some(String::from(label));
+            true
+        } else {
+            false
         }
     }
 
@@ -394,19 +441,28 @@ impl StrateRamServer {
             Err(code) => return Self::err_reply(sender, code),
         };
 
-        // Only a sender with an open session may close; drop one reference.
-        match self.open_sessions.get_mut(&(sender, ino)) {
-            Some(count) => {
-                *count -= 1;
-                if *count == 0 {
-                    self.open_sessions.remove(&(sender, ino));
-                }
-            }
-            None => return Self::err_reply(sender, EBADF as u32),
+        // Authorization: only a sender with an open session may close. The
+        // id is a guessable inode number, so without this any process could
+        // drop the internal open-count of a file it never opened.
+        if !self.open_sessions.contains_key(&(sender, ino)) {
+            return Self::err_reply(sender, EBADF as u32);
         }
 
+        // Unregister the internal refcount first; only on success do we drop
+        // the server-side session reference. This keeps `open_sessions` and
+        // RamFileSystem's internal counter from diverging: if the fs refuses
+        // the close (e.g. InodeNotFound), the session is retained so the
+        // mismatch stays observable and retryable.
         match self.fs.unregister_open(ino) {
-            Ok(()) => Self::ok_reply(sender),
+            Ok(()) => {
+                if let Some(count) = self.open_sessions.get_mut(&(sender, ino)) {
+                    *count -= 1;
+                    if *count == 0 {
+                        self.open_sessions.remove(&(sender, ino));
+                    }
+                }
+                Self::ok_reply(sender)
+            }
             Err(FsError::InodeNotFound) => Self::err_reply(sender, EBADF as u32),
             Err(err) => Self::err_reply(sender, Self::fs_status(err)),
         }
@@ -436,12 +492,144 @@ impl StrateRamServer {
         }
     }
 
+    /// `OPCODE_STAT`: metadata of an inode the sender has open.
+    fn handle_stat(&mut self, sender: u64, payload: &[u8]) -> IpcMessage {
+        let Some(ino) = parse_stat_request(payload) else {
+            return Self::err_reply(sender, EINVAL as u32);
+        };
+        if !self.open_sessions.contains_key(&(sender, ino)) {
+            return Self::err_reply(sender, EBADF as u32);
+        }
+        match self.fs.stat(ino) {
+            Ok(info) => {
+                let mut reply = Self::ok_reply(sender);
+                StatReply {
+                    status: 0,
+                    mode: info.mode,
+                    nlink: info.nlink,
+                    uid: info.uid,
+                    gid: info.gid,
+                    blksize: 4096,
+                    ino: info.ino,
+                    size: info.size,
+                    blocks: info.blocks,
+                    atime: info.atime.secs,
+                    mtime: info.mtime.secs,
+                    ctime: info.ctime.secs,
+                    atime_nsec: info.atime.nsecs,
+                    mtime_nsec: info.mtime.nsecs,
+                    ctime_nsec: info.ctime.nsecs,
+                }
+                .encode_into(&mut reply.payload);
+                reply
+            }
+            Err(err) => Self::err_reply(sender, Self::fs_status(err)),
+        }
+    }
+
+    /// `OPCODE_RENAME`: move/rename within this filesystem, replacing an
+    /// existing non-directory target like POSIX `rename(2)`.
+    fn handle_rename(&mut self, sender: u64, payload: &[u8]) -> IpcMessage {
+        let Some((old, new)) = parse_path_pair(payload) else {
+            return Self::err_reply(sender, EINVAL as u32);
+        };
+        let (old_parent, old_name) = match Self::split_nonempty_leaf(old) {
+            Ok(v) => v,
+            Err(code) => return Self::err_reply(sender, code),
+        };
+        let (new_parent, new_name) = match Self::split_nonempty_leaf(new) {
+            Ok(v) => v,
+            Err(code) => return Self::err_reply(sender, code),
+        };
+        let res = (|| {
+            let op = self.fs.resolve_path_internal(old_parent)?;
+            let np = self.fs.resolve_path_internal(new_parent)?;
+            self.fs.rename(
+                op,
+                old_name,
+                np,
+                new_name,
+                RenameFlags {
+                    replace_if_exists: true,
+                    ..RenameFlags::default()
+                },
+            )
+        })();
+        match res {
+            Ok(()) => Self::ok_reply(sender),
+            Err(err) => Self::err_reply(sender, Self::fs_status(err)),
+        }
+    }
+
+    /// `OPCODE_CHMOD`: change permission bits by path.
+    fn handle_chmod(&mut self, sender: u64, payload: &[u8]) -> IpcMessage {
+        let Some((mode, path)) = CreateRequest::parse(payload) else {
+            return Self::err_reply(sender, EINVAL as u32);
+        };
+        let res = self
+            .fs
+            .resolve_path_internal(path)
+            .and_then(|ino| self.fs.set_mode(ino, mode));
+        match res {
+            Ok(()) => Self::ok_reply(sender),
+            Err(err) => Self::err_reply(sender, Self::fs_status(err)),
+        }
+    }
+
+    /// `OPCODE_UTIMENS`: set atime/mtime by path (`UTIME_NOW` / `UTIME_OMIT`
+    /// honoured). The change time is stamped by the filesystem.
+    fn handle_utimens(&mut self, sender: u64, payload: &[u8]) -> IpcMessage {
+        let Some((path, atime, mtime)) = parse_utimens(payload) else {
+            return Self::err_reply(sender, EINVAL as u32);
+        };
+        let resolve = |(sec, nsec): (i64, u32)| -> core::result::Result<Option<VfsTimestamp>, u32> {
+            match nsec {
+                UTIME_OMIT => Ok(None),
+                UTIME_NOW => Ok(Some(real_clock())),
+                n if n < 1_000_000_000 => Ok(Some(VfsTimestamp::new(sec, n))),
+                _ => Err(EINVAL as u32),
+            }
+        };
+        let (a, m) = match (resolve(atime), resolve(mtime)) {
+            (Ok(a), Ok(m)) => (a, m),
+            (Err(code), _) | (_, Err(code)) => return Self::err_reply(sender, code),
+        };
+        let res = self
+            .fs
+            .resolve_path_internal(path)
+            .and_then(|ino| self.fs.set_times(ino, a, m));
+        match res {
+            Ok(()) => Self::ok_reply(sender),
+            Err(err) => Self::err_reply(sender, Self::fs_status(err)),
+        }
+    }
+
+    /// `OPCODE_FCHMOD`: change permission bits of an inode the sender has open.
+    fn handle_fchmod(&mut self, sender: u64, payload: &[u8]) -> IpcMessage {
+        let Some((ino, mode)) = parse_fchmod(payload) else {
+            return Self::err_reply(sender, EINVAL as u32);
+        };
+        if !self.open_sessions.contains_key(&(sender, ino)) {
+            return Self::err_reply(sender, EBADF as u32);
+        }
+        match self.fs.set_mode(ino, mode) {
+            Ok(()) => Self::ok_reply(sender),
+            Err(err) => Self::err_reply(sender, Self::fs_status(err)),
+        }
+    }
+
     /// Implements handle readdir.
     fn handle_readdir(&mut self, sender: u64, payload: &[u8]) -> IpcMessage {
         let ino = match Self::read_u64(payload, 0) {
             Ok(v) => v,
             Err(code) => return Self::err_reply(sender, code),
         };
+        // Session check: the id is a guessable inode number. Only a sender
+        // that opened the directory may list it; without this, any process
+        // could enumerate any directory by guessing an ino.
+        if !self.open_sessions.contains_key(&(sender, ino)) {
+            return Self::err_reply(sender, EBADF as u32);
+        }
         let cursor = match Self::read_u16(payload, 8) {
             Ok(v) => v as usize,
             Err(code) => return Self::err_reply(sender, code),
@@ -498,6 +686,8 @@ impl StrateRamServer {
         };
         reply.payload[4..6].copy_from_slice(&next_cursor.to_le_bytes());
         reply.payload[6] = count;
+        // Safe as u8: the entries area is capped by the payload capacity
+        // (240 bytes, IPC_PAYLOAD_CAPACITY), so write_pos - 8 <= 232 < 256.
         reply.payload[7] = (write_pos - 8) as u8;
         reply
     }
@@ -512,9 +702,19 @@ impl StrateRamServer {
             }
             let reply = match msg.msg_type {
                 OPCODE_BOOTSTRAP => {
-                    let label = Self::parse_bootstrap_label(&msg.payload);
-                    self.bind_srv_alias(port, &label);
-                    Self::ok_reply(msg.sender)
+                    // One-time bootstrap step driven by the kernel at mount
+                    // time. Refuse any later attempt to rebind the alias.
+                    if self.bootstrap_done {
+                        Self::err_reply(msg.sender, EBADF as u32)
+                    } else {
+                        let label = Self::parse_bootstrap_label(&msg.payload);
+                        if self.bind_srv_alias(port, &label) {
+                            self.bootstrap_done = true;
+                            Self::ok_reply(msg.sender)
+                        } else {
+                            Self::err_reply(msg.sender, EINVAL as u32)
+                        }
+                    }
                 }
                 OPCODE_OPEN => self.handle_open(msg.sender, &msg.payload),
                 OPCODE_READ => self.handle_read(msg.sender, &msg.payload),
@@ -524,6 +724,13 @@ impl StrateRamServer {
                 OPCODE_CREATE_FILE => self.handle_create(msg.sender, &msg.payload, false),
                 OPCODE_CREATE_DIR => self.handle_create(msg.sender, &msg.payload, true),
                 OPCODE_READDIR => self.handle_readdir(msg.sender, &msg.payload),
+                OPCODE_STAT => self.handle_stat(msg.sender, &msg.payload),
+                OPCODE_RENAME => self.handle_rename(msg.sender, &msg.payload),
+                OPCODE_CHMOD => self.handle_chmod(msg.sender, &msg.payload),
+                OPCODE_FCHMOD => self.handle_fchmod(msg.sender, &msg.payload),
+                OPCODE_UTIMENS => self.handle_utimens(msg.sender, &msg.payload),
+                // OPCODE_LINK: RamFS inodes carry no link count, so hard links
+                // are not supported (ENOSYS lets the kernel report it).
                 _ => Self::err_reply(msg.sender, ENOSYS as u32),
             };
             let _ = call::ipc_reply(&reply);
@@ -535,7 +742,9 @@ impl StrateRamServer {
 /// Implements start.
 pub extern "C" fn _start() -> ! {
     unsafe {
-        ALLOCATOR.lock().init(HEAP.as_mut_ptr(), HEAP_SIZE);
+        ALLOCATOR
+            .lock()
+            .init(core::ptr::addr_of_mut!(HEAP).cast::<u8>(), HEAP_SIZE);
     }
 
     let port = match call::ipc_create_port(0) {
@@ -545,7 +754,7 @@ pub extern "C" fn _start() -> ! {
 
     let _ = call::ipc_bind_port(port as usize, b"/ram");
     let mut server = StrateRamServer::new();
-    server.bind_srv_alias(port, "default");
+    let _ = server.bind_srv_alias(port, "default");
 
     server.serve(port)
 }

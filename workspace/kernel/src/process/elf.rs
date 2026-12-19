@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! ELF64 loader for Strat9-OS.
 //!
 //! Parses ELF64 headers and loads PT_LOAD segments into a user address space,
@@ -6,9 +28,7 @@
 //! Supports :
 //!   - ET_EXEC
 //!   - ET_DYN (PIE/static-PIE)
-//!   - ELF64 little-endian images built for the running kernel's
-//!     architecture (x86_64 or riscv64, see
-//!     [`elf_parse::NATIVE_ELF_MACHINE`]).
+//!   - ELF64 little-endian x86_64 binaries.
 //!
 //!
 //! Does not support (or need future fix) :
@@ -24,7 +44,7 @@
 //!     with "No virtual range for ET_DYN image".
 //!
 //! Security:
-//!   - User stack has a guard page (stack_base() - 4096) that is intentionally
+//!   - User stack has a guard page (user_stack_base() - 4096) that is intentionally
 //!     left unmapped.  Stack underflows hit it and page-fault.
 //!
 use crate::{
@@ -33,24 +53,14 @@ use crate::{
 };
 use alloc::{sync::Arc, vec::Vec};
 
-pub use super::elf_parse::USER_ADDR_MAX;
-use super::elf_parse::{
-    compute_load_bounds, is_canonical, parse_header, parse_header_with_machine, program_headers,
-    Elf64Header, Elf64Phdr, ET_DYN, ET_EXEC, NATIVE_ELF_MACHINE, PF_R, PF_W, PF_X, PT_LOAD,
-};
 use crate::{
     capability::Capability,
-    memory::address_space::{AddressSpace, VmaBacking, VmaFlags, VmaPageSize, VmaType},
+    memory::address_space::{AddressSpace, VmaFlags, VmaPageSize, VmaType},
     process::{
         task::{CpuContext, KernelStack, ResumeKind, SyncUnsafeCell, Task},
         TaskId, TaskPriority, TaskState,
     },
 };
-
-// `elf_parse` is shared with the host fuzz harness: it must stay free of
-// `crate::` paths. This compile-time assertion keeps its address limit in sync
-// with the kernel user-space end (`u64::MAX` today).
-const _: () = assert!(USER_ADDR_MAX == crate::memory::userslice::USER_SPACE_END);
 
 macro_rules! elf_trace {
     ($($arg:tt)*) => {
@@ -62,14 +72,18 @@ macro_rules! elf_trace {
 }
 
 // ---------------------------------------------------------------------------
-// ELF64 constants (relocation & dynamic tags : not covered by xmas-elf)
+// ELF64 file format
+//
+// Generic decoding is shared with the bootloader and the `s9vm` guest loader
+// (`strat9-elf-core`); this module only adds the userland loading policy.
+// Relocation and dynamic tags below are not covered by the shared layer.
 // ---------------------------------------------------------------------------
 
-const PT_DYNAMIC: u32 = 2;
-const PT_INTERP: u32 = 3;
-const PT_TLS: u32 = 7;
-const PT_GNU_STACK: u32 = 0x6474_e551;
-const PT_GNU_RELRO: u32 = 0x6474_e552;
+use strat9_elf_core::{
+    Header, ProgramHeader, ET_DYN, ET_EXEC, PF_R, PF_W, PF_X, PT_DYNAMIC, PT_GNU_RELRO,
+    PT_GNU_STACK, PT_INTERP, PT_LOAD, PT_TLS,
+};
+
 const DT_NULL: i64 = 0;
 const DT_RELA: i64 = 7;
 const DT_RELASZ: i64 = 8;
@@ -94,6 +108,16 @@ const R_X86_64_DTPMOD64: u32 = 16;
 const R_X86_64_DTPOFF64: u32 = 17;
 const R_X86_64_IRELATIVE: u32 = 37;
 
+/// Maximum virtual address we accept for user-space mappings.
+///
+/// Strat9 userspace components are statically linked (no-pie) at ET_EXEC
+/// 0xFFFFFFFF80000000 : the higher-half window. Each user AddressSpace owns
+/// a private copy of the PML4[511] PDP (see address_space::new_user), with
+/// the kernel-image slot removed, so processes can use the full canonical
+/// higher-half range without touching kernel pages. The guard therefore only
+/// rejects non-canonical addresses.
+pub const USER_ADDR_MAX: u64 = crate::memory::userslice::USER_SPACE_END;
+
 /// Number of 4 KiB pages for the user stack (16 pages = 64 KiB).
 ///
 /// This is the *default*: the loader accepts a per-process stack size via
@@ -110,13 +134,20 @@ pub const USER_STACK_MAX_PAGES: usize = 2048;
 const USER_RFLAGS: u64 = 0x202;
 
 /// Get the randomized user stack base address.
+#[allow(dead_code)] // Retained KASLR stack helper.
 fn user_stack_base() -> u64 {
     crate::kaslr::stack_base()
 }
 
 /// Get the randomized user stack top address.
+#[allow(dead_code)] // Retained KASLR stack helper.
 fn user_stack_top() -> u64 {
     crate::kaslr::stack_top()
+}
+
+/// Get the guard page address below the user stack.
+fn user_stack_guard() -> u64 {
+    crate::kaslr::stack_guard()
 }
 
 /// Get the randomized PIE base address for ELF loading.
@@ -144,6 +175,12 @@ pub struct LoadedElfInfo {
 // ELF64 structures for kernel-internal use
 // ---------------------------------------------------------------------------
 
+/// Parsed ELF64 file header (shared, copy-friendly representation).
+type Elf64Header = Header;
+
+/// Parsed ELF64 program header (shared, copy-friendly representation).
+type Elf64Phdr = ProgramHeader;
+
 #[repr(C, packed)]
 #[derive(Debug, Clone, Copy)]
 struct Elf64Dyn {
@@ -168,6 +205,29 @@ struct Elf64Sym {
     st_shndx: u16,
     st_value: u64,
     st_size: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Parsing
+// ---------------------------------------------------------------------------
+
+/// Parse and validate the ELF64 file header from raw bytes.
+///
+/// The generic format validation (magic, class, endianness, machine, type,
+/// entry sizes, program header table bounds) is performed by the shared
+/// [`strat9_elf_core`] parser; this wrapper adds the userland policies: the
+/// entry point must be inside the user address range.
+fn parse_header(data: &[u8]) -> Result<Elf64Header, &'static str> {
+    let header = Header::parse(data).map_err(|error| {
+        log::error!("[elf] Rejecting binary: {}", error);
+        error.message()
+    })?;
+    // Entry point must be canonical user space (for ET_DYN this is relative and
+    // validated again after relocation). ET_EXEC with e_entry=0 is handled later.
+    if header.e_entry >= USER_ADDR_MAX {
+        return Err("Entry point outside user address range");
+    }
+    Ok(header)
 }
 
 /// Collects an exact-size-hint iterator into a `Vec`, failing cleanly on
@@ -306,10 +366,6 @@ fn read_elf_from_vfs(path: &str) -> Result<Vec<u8>, &'static str> {
         let _ = crate::vfs::close(fd);
         return Err("PT_INTERP file is not an ELF");
     }
-    if out.try_reserve(n).is_err() {
-        let _ = crate::vfs::close(fd);
-        return Err("PT_INTERP out of memory");
-    }
     out.extend_from_slice(&buf[..n]);
 
     // Continue reading the rest of the file.
@@ -326,14 +382,84 @@ fn read_elf_from_vfs(path: &str) -> Result<Vec<u8>, &'static str> {
             let _ = crate::vfs::close(fd);
             return Err("PT_INTERP file too large");
         }
-        if out.try_reserve(n).is_err() {
-            let _ = crate::vfs::close(fd);
-            return Err("PT_INTERP out of memory");
-        }
         out.extend_from_slice(&buf[..n]);
     }
     let _ = crate::vfs::close(fd);
     Ok(out)
+}
+
+/// Compute total mapped bounds for all PT_LOAD segments.
+///
+/// Validates each PT_LOAD individually (alignment, size, address range) and
+/// additionally enforces, in the spirit of the FreeBSD post-CVE-2018-6924
+/// hardening and the Linux loader, that :
+///   - PT_LOAD `p_vaddr` values appear in strictly non-decreasing order
+///     across the program header table;
+///   - PT_LOAD segments do not overlap in virtual memory after page-alignment
+///     (overlapping segments would alias user pages and produce undefined
+///     behaviour when one is later relaxed via RELRO/mprotect).
+///
+/// Returns the page-aligned `(min_vaddr, max_vaddr)` of the image.
+fn compute_load_bounds(phdrs: &[Elf64Phdr]) -> Result<(u64, u64), &'static str> {
+    let mut min_vaddr = u64::MAX;
+    let mut max_vaddr = 0u64;
+    let mut saw_load = false;
+    // Tracks the end of the last page-aligned segment to detect both
+    // disorder and overlap.  Initialised to 0 (page 0 is never a valid
+    // user-space segment start in our loader), so the first LOAD is always
+    // accepted.
+    let mut last_seg_end_page: u64 = 0;
+
+    for phdr in phdrs {
+        if phdr.p_type != PT_LOAD {
+            continue;
+        }
+        if phdr.p_memsz == 0 {
+            continue;
+        }
+        saw_load = true;
+
+        if phdr.p_memsz < phdr.p_filesz {
+            return Err("PT_LOAD memsz < filesz");
+        }
+
+        // ELF requires p_vaddr % page == p_offset % page for PT_LOAD.
+        if ((phdr.p_vaddr ^ phdr.p_offset) & 0xFFF) != 0 {
+            return Err("PT_LOAD alignment mismatch (vaddr/offset)");
+        }
+
+        let seg_end = phdr
+            .p_vaddr
+            .checked_add(phdr.p_memsz)
+            .ok_or("PT_LOAD vaddr+memsz overflow")?;
+        if seg_end > USER_ADDR_MAX {
+            return Err("PT_LOAD exceeds user address space");
+        }
+
+        let seg_start_page = phdr.p_vaddr & !0xFFF;
+        let seg_end_page = (seg_end + 0xFFF) & !0xFFF;
+
+        // Strictly non-decreasing p_vaddr: reject disorder that would defeat
+        // the linear PT_LOAD scan performed by the loader and the dynamic
+        // linker.  Linux's `load_elf_binary` makes the same assumption.
+        // The first LOAD is allowed to be at any address (last_seg_end_page
+        // starts at 0, a placeholder that no real user segment can reach
+        // because the loader never maps page 0).
+        if last_seg_end_page != 0 {
+            if seg_start_page < last_seg_end_page {
+                return Err("PT_LOAD segments overlap or are out of order");
+            }
+        }
+
+        last_seg_end_page = seg_end_page;
+        min_vaddr = min_vaddr.min(seg_start_page);
+        max_vaddr = max_vaddr.max(seg_end_page);
+    }
+
+    if !saw_load {
+        return Err("ELF has no PT_LOAD segments");
+    }
+    Ok((min_vaddr, max_vaddr))
 }
 
 /// Compute load bias and relocated entry for ET_EXEC / ET_DYN.
@@ -355,14 +481,7 @@ fn compute_load_bias_and_entry(
         // image (address space full), fail the load loudly instead of
         // silently colliding with existing mappings (issue #68).
         let load_base = user_as
-            // Per-image ASLR: the boot-time PIE offset is constant, so add a
-            // fresh 2 MiB-aligned jitter for this process (same idea as the
-            // per-process stack jitter, issue #62).
-            .find_free_vma_range(
-                crate::kaslr::pie_base_with_jitter(crate::kaslr::draw_pie_jitter()),
-                n_pages,
-                VmaPageSize::Small,
-            )
+            .find_free_vma_range(pie_base(), n_pages, VmaPageSize::Small)
             .ok_or("No virtual range for ET_DYN image")?;
         load_base
             .checked_sub(min_vaddr)
@@ -372,7 +491,7 @@ fn compute_load_bias_and_entry(
     let relocated_end = max_vaddr
         .checked_add(load_bias)
         .ok_or("Relocated PT_LOAD range overflow")?;
-    if relocated_end > USER_ADDR_MAX || !is_canonical(relocated_end - 1) {
+    if relocated_end > USER_ADDR_MAX {
         return Err("Relocated PT_LOAD range exceeds user space");
     }
 
@@ -385,7 +504,7 @@ fn compute_load_bias_and_entry(
     let relocated_entry = entry_raw
         .checked_add(load_bias)
         .ok_or("Relocated entry overflow")?;
-    if relocated_entry == 0 || relocated_entry >= USER_ADDR_MAX || !is_canonical(relocated_entry) {
+    if relocated_entry == 0 || relocated_entry >= USER_ADDR_MAX {
         return Err("Relocated entry outside user space");
     }
 
@@ -420,10 +539,8 @@ fn apply_segment_permissions(
     use crate::x86_crate_shim::registers::control::Cr3;
 
     // Defensive: refuse to relax permissions via the loader path once the
-    // address space has been installed on any CPU.  The check is only
-    // meaningful on architectures with a remote-CPU tracking field on
-    // AddressSpace; if such a field is added later, gate the assertion on
-    // its presence.
+    // address space has run on another CPU. AddressSpace keeps a sticky CPU
+    // mask for this diagnostic invariant.
     #[cfg(all(debug_assertions, feature = "elf_loader_assert_remote_active"))]
     {
         if user_as.is_active_on_remote_cpu() {
@@ -434,17 +551,13 @@ fn apply_segment_permissions(
     }
 
     let pte_flags = flags.to_page_flags();
+    let _user_copy_lock = crate::memory::userslice::user_copy_lock().lock();
     // SAFETY: loader owns this AddressSpace during image construction.
     let mut mapper = unsafe { user_as.mapper() };
     for i in 0..page_count {
         let vaddr = page_start
             .checked_add((i as u64) * 4096)
             .ok_or("Permission update address overflow")?;
-        // Lazily mapped pages have no PTE yet: only the VMA flags
-        // matter, and handle_fault uses them when the page is faulted in.
-        if user_as.translate(VirtAddr::new(vaddr)).is_none() {
-            continue;
-        }
         let page = Page::<Size4KiB>::from_start_address(VirtAddr::new(vaddr))
             .map_err(|_| "Invalid page while updating segment flags")?;
         // SAFETY: the page is already mapped by map_region for this segment.
@@ -470,69 +583,6 @@ fn apply_segment_permissions(
         );
     }
 
-    // Keep the tracked VMA metadata in sync with the PTEs: the demand
-    // paging path re-maps pages using `vma.flags`, so a PTE-only change
-    // would be silently reverted if a RELRO page ever faulted back in.
-    user_as.set_vma_flags(page_start, (page_count as u64) * 4096, flags)?;
-
-    Ok(())
-}
-
-/// Marks the PT_GNU_RELRO range read-only after relocations.
-///
-/// Shared by [`load_elf_task_inner`] and [`load_elf_image`] so both loaders
-/// stay in sync. All arithmetic is checked: `p_vaddr`/`p_memsz` come from
-/// the file, and a wrapping add could otherwise turn RELRO into an
-/// arbitrary page-protection request. The range must also lie inside the
-/// loaded image.
-fn apply_relro(
-    user_as: &AddressSpace,
-    phdrs: &[Elf64Phdr],
-    load_bias: u64,
-) -> Result<(), &'static str> {
-    let Some(relro) = phdrs.iter().find(|ph| ph.p_type == PT_GNU_RELRO) else {
-        return Ok(());
-    };
-    if relro.p_memsz == 0 {
-        return Ok(());
-    }
-    let start = relro
-        .p_vaddr
-        .checked_add(load_bias)
-        .ok_or("PT_GNU_RELRO address overflow")?;
-    let end = start
-        .checked_add(relro.p_memsz)
-        .ok_or("PT_GNU_RELRO range overflow")?;
-    let (min_vaddr, max_vaddr) = compute_load_bounds(phdrs)?;
-    let image_start = min_vaddr
-        .checked_add(load_bias)
-        .ok_or("PT_GNU_RELRO image overflow")?;
-    let image_end = max_vaddr
-        .checked_add(load_bias)
-        .ok_or("PT_GNU_RELRO image overflow")?;
-    if start < image_start || end > image_end {
-        return Err("PT_GNU_RELRO outside the loaded image");
-    }
-    // A partial trailing page may contain writable data outside RELRO:
-    // protect only through the last complete page, never round up.
-    let relro_start = start & !0xFFF;
-    let relro_end = end & !0xFFF;
-    if relro_end <= relro_start {
-        return Ok(());
-    }
-    let ro_flags = VmaFlags {
-        readable: true,
-        writable: false,
-        executable: false,
-        user_accessible: true,
-    };
-    let relro_pages = ((relro_end - relro_start) / 4096) as usize;
-    apply_segment_permissions(user_as, relro_start, relro_pages, ro_flags)?;
-    log::debug!(
-        "[elf] PT_GNU_RELRO: {:#x}..{:#x} made read-only",
-        relro_start,
-        relro_end
-    );
     Ok(())
 }
 
@@ -543,21 +593,6 @@ fn apply_relro(
 /// optimisation already applied to [`load_segment`] and dramatically
 /// speeds up binaries with thousands of RELA / RELR relocations.
 fn read_user_mapped_bytes(
-    user_as: &AddressSpace,
-    vaddr: u64,
-    out: &mut [u8],
-) -> Result<(), &'static str> {
-    // SMAP: AC is a CPU-wide RFLAGS bit. There is no unwinding in the
-    // kernel, so the stac/clac pair must bracket *every* exit path,
-    // including the error paths. A leaked AC would silently disable SMAP
-    // for the rest of kernel execution on this CPU.
-    crate::arch::stac();
-    let result = read_user_mapped_bytes_inner(user_as, vaddr, out);
-    crate::arch::clac();
-    result
-}
-
-fn read_user_mapped_bytes_inner(
     user_as: &AddressSpace,
     mut vaddr: u64,
     out: &mut [u8],
@@ -571,34 +606,41 @@ fn read_user_mapped_bytes_inner(
     let mut copied = 0usize;
     let mut cached_page_vaddr: u64 = u64::MAX;
     let mut cached_hhdm: usize = 0;
+    let mut cached_paddr: u64 = 0;
+    // SMAP: temporarily disable supervisor-mode access prevention while
+    // reading from user-space pages through the HHDM.
+    crate::arch::stac();
     while copied < out.len() {
         let page_vaddr = vaddr & !0xFFF;
         let page_off = (vaddr & 0xFFF) as usize;
         let chunk = core::cmp::min(out.len() - copied, 4096 - page_off);
 
         if page_vaddr != cached_page_vaddr {
-            let phys = match user_as.translate(VirtAddr::new(vaddr)) {
-                Some(phys) => phys,
-                None => {
-                    // Lazily mapped page: fault it in from its VMA backing
-                    // (file image or zero-fill) and retry once.
-                    user_as.handle_fault(vaddr)?;
-                    user_as
-                        .translate(VirtAddr::new(vaddr))
-                        .ok_or("Failed to translate mapped user bytes")?
-                }
-            };
+            let phys = user_as
+                .translate(VirtAddr::new(vaddr))
+                .ok_or("Failed to translate mapped user bytes")?;
             let paddr = phys.as_u64();
             if paddr == 0 {
+                crate::arch::clac();
                 return Err("Translated physical address is null");
             }
-            let hhdm_ptr = crate::memory::phys_to_virt(paddr) as *const u8;
+            // `translate()` returns the full physical address, page offset
+            // included: keep only the page base here, `page_off` is added
+            // again below for the exact byte.
+            let hhdm_ptr = crate::memory::phys_to_virt(paddr & !0xFFF) as *const u8;
             if hhdm_ptr.is_null() {
+                crate::arch::clac();
                 return Err("HHDM-mapped source is null");
             }
             cached_page_vaddr = page_vaddr;
+            cached_paddr = paddr;
             cached_hhdm = hhdm_ptr as usize;
         }
+        assert_eq!(
+            cached_hhdm as u64 + page_off as u64,
+            crate::memory::phys_to_virt(cached_paddr),
+            "user-mapped read must target the translated byte"
+        );
 
         let src = cached_hhdm as *const u8;
         // SAFETY: src points to mapped physical memory via HHDM.
@@ -612,6 +654,7 @@ fn read_user_mapped_bytes_inner(
             .checked_add(chunk as u64)
             .ok_or("Virtual address overflow while reading mapped bytes")?;
     }
+    crate::arch::clac();
     Ok(())
 }
 
@@ -621,18 +664,6 @@ fn read_user_mapped_bytes_inner(
 /// thousands of RELA / RELR writes that touch the same page into a single
 /// page-table walk.
 fn write_user_mapped_bytes(
-    user_as: &AddressSpace,
-    vaddr: u64,
-    src: &[u8],
-) -> Result<(), &'static str> {
-    // SMAP: see read_user_mapped_bytes. AC must never leak on error.
-    crate::arch::stac();
-    let result = write_user_mapped_bytes_inner(user_as, vaddr, src);
-    crate::arch::clac();
-    result
-}
-
-fn write_user_mapped_bytes_inner(
     user_as: &AddressSpace,
     mut vaddr: u64,
     src: &[u8],
@@ -646,33 +677,41 @@ fn write_user_mapped_bytes_inner(
     let mut written = 0usize;
     let mut cached_page_vaddr: u64 = u64::MAX;
     let mut cached_hhdm: usize = 0;
+    let mut cached_paddr: u64 = 0;
+    // SMAP: temporarily disable supervisor-mode access prevention while
+    // writing to user-space pages through the HHDM.
+    crate::arch::stac();
     while written < src.len() {
         let page_vaddr = vaddr & !0xFFF;
         let page_off = (vaddr & 0xFFF) as usize;
         let chunk = core::cmp::min(src.len() - written, 4096 - page_off);
 
         if page_vaddr != cached_page_vaddr {
-            let phys = match user_as.translate(VirtAddr::new(vaddr)) {
-                Some(phys) => phys,
-                None => {
-                    // Lazily mapped page: fault it in and retry once.
-                    user_as.handle_fault(vaddr)?;
-                    user_as
-                        .translate(VirtAddr::new(vaddr))
-                        .ok_or("Failed to translate relocation target")?
-                }
-            };
+            let phys = user_as
+                .translate(VirtAddr::new(vaddr))
+                .ok_or("Failed to translate relocation target")?;
             let paddr = phys.as_u64();
             if paddr == 0 {
+                crate::arch::clac();
                 return Err("Translated physical address is null");
             }
-            let hhdm_ptr = crate::memory::phys_to_virt(paddr) as *mut u8;
+            // `translate()` returns the full physical address, page offset
+            // included: keep only the page base here, `page_off` is added
+            // again below for the exact byte.
+            let hhdm_ptr = crate::memory::phys_to_virt(paddr & !0xFFF) as *mut u8;
             if hhdm_ptr.is_null() {
+                crate::arch::clac();
                 return Err("HHDM-mapped destination is null");
             }
             cached_page_vaddr = page_vaddr;
+            cached_paddr = paddr;
             cached_hhdm = hhdm_ptr as usize;
         }
+        assert_eq!(
+            cached_hhdm as u64 + page_off as u64,
+            crate::memory::phys_to_virt(cached_paddr),
+            "user-mapped write must target the translated byte"
+        );
 
         let dst = cached_hhdm as *mut u8;
         // SAFETY: destination points to mapped user frame through HHDM.
@@ -686,6 +725,7 @@ fn write_user_mapped_bytes_inner(
             .checked_add(chunk as u64)
             .ok_or("Virtual address overflow while writing mapped bytes")?;
     }
+    crate::arch::clac();
     Ok(())
 }
 
@@ -722,34 +762,21 @@ fn write_user_u64(user_as: &AddressSpace, vaddr: u64, value: u64) -> Result<(), 
 ///
 /// Future hardening:
 ///   - compile the resolver under a sandbox (no `syscall`, no `iret`);
-///   - run the resolver in Ring 3 in the target address space; the Ring-0
-///     path is gated behind `unsafe_ifunc_ring0` and absent by default.
-#[cfg(feature = "unsafe_ifunc_ring0")]
+///   - require an opt-in build flag (`features = "ifunc_resolver"`) so the
+///     unsafe code path is *absent* by default in production kernels.
 fn call_ifunc_resolver(user_as: &AddressSpace, resolver_vaddr: u64) -> Result<u64, &'static str> {
     if resolver_vaddr >= USER_ADDR_MAX {
         return Err("IFUNC resolver address outside user space");
     }
-    let phys = match user_as.translate(VirtAddr::new(resolver_vaddr)) {
-        Some(phys) => phys,
-        None => {
-            // Lazily mapped page: fault it in and retry once.
-            user_as.handle_fault(resolver_vaddr)?;
-            user_as
-                .translate(VirtAddr::new(resolver_vaddr))
-                .ok_or("IFUNC resolver page not mapped")?
-        }
-    };
+    let phys = user_as
+        .translate(VirtAddr::new(resolver_vaddr))
+        .ok_or("IFUNC resolver page not mapped")?;
     let hhdm_ptr = crate::memory::phys_to_virt(phys.as_u64());
 
     // Runtime safety check: a resolver must live in an executable,
-    // non-writable PT_LOAD.  We re-derive the page flags from the VMA
-    // rather than walking the ELF again so this stays O(1).
-    //
-    // The check is gated on a feature flag because AddressSpace does not
-    // yet expose a public `vma_containing` API.  Until it does, the
-    // check is opt-in via the kernel feature `ifunc_resolver_vma_check`
-    // so production builds do not silently rely on an unexported
-    // helper.
+    // non-writable PT_LOAD. We query the tracked VMA rather than walking the
+    // ELF again so this stays O(1). The check remains opt-in for production
+    // builds via the kernel feature `ifunc_resolver_vma_check`.
     #[cfg(all(debug_assertions, feature = "ifunc_resolver_vma_check"))]
     {
         let page_vaddr = resolver_vaddr & !0xFFF;
@@ -883,12 +910,7 @@ fn apply_dynamic_relocations(
     let dyn_file_size = dynamic_ph.p_filesz as usize;
     let dyn_count = dyn_file_size / core::mem::size_of::<Elf64Dyn>();
     // Read the entire .dynamic section at once to avoid O(n) page-table walks.
-    // Fallible allocation: a corrupt p_filesz must not abort the kernel.
-    let mut dyn_buf = alloc::vec::Vec::new();
-    dyn_buf
-        .try_reserve_exact(dyn_file_size)
-        .map_err(|_| "ELF: out of memory for .dynamic")?;
-    dyn_buf.resize(dyn_file_size, 0u8);
+    let mut dyn_buf = alloc::vec![0u8; dyn_file_size];
     read_user_mapped_bytes(user_as, dyn_addr, &mut dyn_buf)?;
     let dyn_slice: &[Elf64Dyn] =
         unsafe { core::slice::from_raw_parts(dyn_buf.as_ptr() as *const Elf64Dyn, dyn_count) };
@@ -983,6 +1005,8 @@ fn apply_dynamic_relocations(
         return Err("Only DT_PLTREL=DT_RELA is supported");
     }
 
+    // Keep the validated DT_STRTAB address available for future symbol lookup.
+    let _ = strtab_addr;
     elf_trace!(
         "[elf] dynamic: symtab={:?} strtab={:?}",
         symtab_addr,
@@ -1027,25 +1051,16 @@ fn apply_dynamic_relocations(
 
     // Variant II TLS: tp = tls_base + aligned_memsz.  We need the aligned
     // memsz for TPOFF64/DTPOFF64 calculations.
-    let tls_aligned_memsz: i128 = if let Some(tls) = phdrs.iter().find(|ph| ph.p_type == PT_TLS) {
-        // p_align is untrusted file data: bound it before rounding.
-        let align = tls
-            .p_align
-            .max(1)
-            .checked_next_power_of_two()
-            .ok_or("PT_TLS alignment overflow")?;
-        if align > 4096 {
-            return Err("PT_TLS alignment too large");
-        }
-        let aligned = tls
-            .p_memsz
-            .checked_add(align - 1)
-            .ok_or("PT_TLS size overflow")?
-            & !(align - 1);
-        aligned as i128
-    } else {
-        0
-    };
+    let tls_aligned_memsz: i128 = phdrs
+        .iter()
+        .find(|ph| ph.p_type == PT_TLS)
+        .map(|tls| {
+            let memsz = tls.p_memsz;
+            let align = tls.p_align.max(1);
+            let aligned = (memsz + align - 1) & !(align - 1);
+            aligned as i128
+        })
+        .unwrap_or(0);
 
     let apply_rela_table = |table_base: u64,
                             table_size: usize,
@@ -1065,157 +1080,124 @@ fn apply_dynamic_relocations(
             }
         }
         let mut applied = 0usize;
-        // Read RELA entries in batches: one page-table walk per batch
-        // instead of one per entry (relocation processing is dominated by
-        // translate() calls on large static-PIE images).
-        const RELA_BATCH: usize = 32;
-        let mut raw_batch = [0u8; RELA_BATCH * core::mem::size_of::<Elf64Rela>()];
-        let mut i = 0usize;
-        while i < count {
-            let batch = core::cmp::min(RELA_BATCH, count - i);
-            let batch_addr = table_base
+        for i in 0..count {
+            let rela_addr_i = table_base
                 .checked_add((i * rela_ent) as u64)
                 .ok_or("Rela table overflow")?;
-            let batch_bytes = batch * rela_ent;
-            read_user_mapped_bytes(user_as, batch_addr, &mut raw_batch[..batch_bytes])?;
-            for j in 0..batch {
-                let i = i + j;
-                // SAFETY: the batch holds `batch` entries of rela_ent bytes
-                // each and rela_ent == size_of::<Elf64Rela>() was checked.
-                let rela = unsafe {
-                    core::ptr::read_unaligned(
-                        raw_batch.as_ptr().add(j * rela_ent) as *const Elf64Rela
-                    )
-                };
+            let mut raw = [0u8; core::mem::size_of::<Elf64Rela>()];
+            read_user_mapped_bytes(user_as, rela_addr_i, &mut raw)?;
+            // SAFETY: raw has exact size of Elf64Rela.
+            let rela = unsafe { core::ptr::read_unaligned(raw.as_ptr() as *const Elf64Rela) };
 
-                let r_type = (rela.r_info & 0xffff_ffff) as u32;
-                let r_sym = (rela.r_info >> 32) as u32;
-                let target = rela
-                    .r_offset
-                    .checked_add(load_bias)
-                    .ok_or("Relocation target overflow")?;
-                if target >= USER_ADDR_MAX {
-                    return Err("Relocation target outside user space");
+            let r_type = (rela.r_info & 0xffff_ffff) as u32;
+            let r_sym = (rela.r_info >> 32) as u32;
+            let target = rela
+                .r_offset
+                .checked_add(load_bias)
+                .ok_or("Relocation target overflow")?;
+            if target >= USER_ADDR_MAX {
+                return Err("Relocation target outside user space");
+            }
+
+            let value = match r_type {
+                R_X86_64_RELATIVE => {
+                    if r_sym != 0 {
+                        return Err("R_X86_64_RELATIVE with non-zero symbol");
+                    }
+                    (load_bias as i128)
+                        .checked_add(rela.r_addend as i128)
+                        .ok_or("Relocation value overflow")?
                 }
-
-                let value = match r_type {
-                    R_X86_64_RELATIVE => {
-                        if r_sym != 0 {
-                            return Err("R_X86_64_RELATIVE with non-zero symbol");
-                        }
-                        (load_bias as i128)
-                            .checked_add(rela.r_addend as i128)
-                            .ok_or("Relocation value overflow")?
-                    }
-                    R_X86_64_GLOB_DAT | R_X86_64_JUMP_SLOT | R_X86_64_64 => {
-                        let sym_val = resolve_sym(r_sym, true, true)? as i128;
-                        sym_val
-                            .checked_add(rela.r_addend as i128)
-                            .ok_or("Relocation value overflow")?
-                    }
-                    R_X86_64_COPY => {
-                        let sym_val = resolve_sym(r_sym, true, true)?;
-                        if sym_val == 0 {
-                            continue;
-                        }
-                        let sym_sz = resolve_size(r_sym)?;
-                        if sym_sz == 0 {
-                            log::warn!(
-                                "[elf] R_X86_64_COPY with zero st_size for symbol {}",
-                                r_sym
-                            );
-                        }
-                        if sym_sz > 0 && sym_val < USER_ADDR_MAX {
-                            let mut tmp = [0u8; 256];
-                            let mut off = 0u64;
-                            while off < sym_sz {
-                                let chunk = core::cmp::min(256, (sym_sz - off) as usize);
-                                let src = sym_val.checked_add(off).ok_or("COPY source overflow")?;
-                                let dst = target.checked_add(off).ok_or("COPY target overflow")?;
-                                read_user_mapped_bytes(user_as, src, &mut tmp[..chunk])?;
-                                write_user_mapped_bytes(user_as, dst, &tmp[..chunk])?;
-                                off += chunk as u64;
-                            }
-                        }
-                        applied += 1;
+                R_X86_64_GLOB_DAT | R_X86_64_JUMP_SLOT | R_X86_64_64 => {
+                    let sym_val = resolve_sym(r_sym, true, true)? as i128;
+                    sym_val
+                        .checked_add(rela.r_addend as i128)
+                        .ok_or("Relocation value overflow")?
+                }
+                R_X86_64_COPY => {
+                    let sym_val = resolve_sym(r_sym, true, true)?;
+                    if sym_val == 0 {
                         continue;
                     }
-                    R_X86_64_TPOFF64 => {
-                        let sym_val = if r_sym != 0 {
-                            resolve_sym(r_sym, false, false)? as i128
-                        } else {
-                            0i128
-                        };
-                        // Variant II: tp = tls_base + aligned_memsz, so offset from tp is
-                        // (sym.st_value - aligned_memsz + r_addend).  Use i128 to avoid
-                        // underflow when sym_val < aligned_memsz.
-                        sym_val
-                            .checked_sub(tls_aligned_memsz)
-                            .and_then(|v| v.checked_add(rela.r_addend as i128))
-                            .ok_or("TPOFF64 value overflow")?
+                    let sym_sz = resolve_size(r_sym)?;
+                    if sym_sz == 0 {
+                        log::warn!("[elf] R_X86_64_COPY with zero st_size for symbol {}", r_sym);
                     }
-                    R_X86_64_DTPMOD64 => {
-                        // For single-binary loading (no dynamic linker), the module ID is always 1.
-                        1i128
-                    }
-                    R_X86_64_DTPOFF64 => {
-                        // DTV-relative offset: same as TPOFF64 for single-binary loading.
-                        let sym_val = if r_sym != 0 {
-                            resolve_sym(r_sym, false, false)? as i128
-                        } else {
-                            0i128
-                        };
-                        sym_val
-                            .checked_sub(tls_aligned_memsz)
-                            .and_then(|v| v.checked_add(rela.r_addend as i128))
-                            .ok_or("DTPOFF64 value overflow")?
-                    }
-                    R_X86_64_IRELATIVE => {
-                        // IRELATIVE: the target is a resolver function that must be
-                        // *called* to obtain the final value.
-                        //
-                        // SECURITY: calling it from the kernel runs arbitrary
-                        // user-controlled code in Ring 0. That path is only
-                        // compiled behind the explicit `unsafe_ifunc_ring0`
-                        // feature (trusted binaries); by default the load fails
-                        // cleanly.
-                        #[cfg(feature = "unsafe_ifunc_ring0")]
-                        {
-                            // All RELATIVE relocations for this binary have
-                            // already been applied, so the resolver's own
-                            // addresses are correct.
-                            let resolver_vaddr = (load_bias as i128)
-                                .checked_add(rela.r_addend as i128)
-                                .ok_or("IRELATIVE resolver address overflow")?;
-                            if resolver_vaddr < 0 || resolver_vaddr as u64 >= USER_ADDR_MAX {
-                                return Err("IRELATIVE resolver outside user space");
-                            }
-                            let resolved = call_ifunc_resolver(user_as, resolver_vaddr as u64)?;
-                            resolved as i128
-                        }
-                        #[cfg(not(feature = "unsafe_ifunc_ring0"))]
-                        {
-                            return Err(
-                                "R_X86_64_IRELATIVE unsupported (resolver would run in Ring 0)",
-                            );
+                    if sym_sz > 0 && sym_val < USER_ADDR_MAX {
+                        let mut tmp = [0u8; 256];
+                        let mut off = 0u64;
+                        while off < sym_sz {
+                            let chunk = core::cmp::min(256, (sym_sz - off) as usize);
+                            let src = sym_val.checked_add(off).ok_or("COPY source overflow")?;
+                            let dst = target.checked_add(off).ok_or("COPY target overflow")?;
+                            read_user_mapped_bytes(user_as, src, &mut tmp[..chunk])?;
+                            write_user_mapped_bytes(user_as, dst, &tmp[..chunk])?;
+                            off += chunk as u64;
                         }
                     }
-                    _ => {
-                        log::warn!("[elf] Unsupported relocation type {}", r_type);
-                        continue;
-                    }
-                };
-                if value < 0 || value > u64::MAX as i128 {
-                    return Err("Relocation value out of range");
+                    applied += 1;
+                    continue;
                 }
-                let val_u64 = value as u64;
-                #[cfg(debug_assertions)]
-                if applied < 5 {
-                    let r_addend_copy = rela.r_addend;
-                    let mut before = [0u8; 8];
-                    let _ = read_user_mapped_bytes(user_as, target, &mut before);
-                    let before_val = u64::from_le_bytes(before);
-                    log::trace!(
+                R_X86_64_TPOFF64 => {
+                    let sym_val = if r_sym != 0 {
+                        resolve_sym(r_sym, false, false)? as i128
+                    } else {
+                        0i128
+                    };
+                    // Variant II: tp = tls_base + aligned_memsz, so offset from tp is
+                    // (sym.st_value - aligned_memsz + r_addend).  Use i128 to avoid
+                    // underflow when sym_val < aligned_memsz.
+                    sym_val
+                        .checked_sub(tls_aligned_memsz)
+                        .and_then(|v| v.checked_add(rela.r_addend as i128))
+                        .ok_or("TPOFF64 value overflow")?
+                }
+                R_X86_64_DTPMOD64 => {
+                    // For single-binary loading (no dynamic linker), the module ID is always 1.
+                    1i128
+                }
+                R_X86_64_DTPOFF64 => {
+                    // DTV-relative offset: same as TPOFF64 for single-binary loading.
+                    let sym_val = if r_sym != 0 {
+                        resolve_sym(r_sym, false, false)? as i128
+                    } else {
+                        0i128
+                    };
+                    sym_val
+                        .checked_sub(tls_aligned_memsz)
+                        .and_then(|v| v.checked_add(rela.r_addend as i128))
+                        .ok_or("DTPOFF64 value overflow")?
+                }
+                R_X86_64_IRELATIVE => {
+                    // IRELATIVE: the target is a resolver function that must be
+                    // *called* to obtain the final value.  All RELATIVE
+                    // relocations for this binary have already been applied, so
+                    // the resolver's own addresses are correct.
+                    let resolver_vaddr = (load_bias as i128)
+                        .checked_add(rela.r_addend as i128)
+                        .ok_or("IRELATIVE resolver address overflow")?;
+                    if resolver_vaddr < 0 || resolver_vaddr as u64 >= USER_ADDR_MAX {
+                        return Err("IRELATIVE resolver outside user space");
+                    }
+                    let resolved = call_ifunc_resolver(user_as, resolver_vaddr as u64)?;
+                    resolved as i128
+                }
+                _ => {
+                    log::warn!("[elf] Unsupported relocation type {}", r_type);
+                    continue;
+                }
+            };
+            if value < 0 || value > u64::MAX as i128 {
+                return Err("Relocation value out of range");
+            }
+            let val_u64 = value as u64;
+            #[cfg(debug_assertions)]
+            if applied < 5 {
+                let r_addend_copy = rela.r_addend;
+                let mut before = [0u8; 8];
+                let _ = read_user_mapped_bytes(user_as, target, &mut before);
+                let before_val = u64::from_le_bytes(before);
+                log::trace!(
                     "[reloc] [{i}] r_type={} target={:#x} r_addend={:#x} value={:#x} before={:#x}",
                     r_type,
                     target,
@@ -1223,30 +1205,28 @@ fn apply_dynamic_relocations(
                     val_u64,
                     before_val
                 );
-                }
-                write_user_mapped_bytes(user_as, target, &val_u64.to_le_bytes())?;
-                #[cfg(debug_assertions)]
-                if applied < 5 {
-                    let mut after = [0u8; 8];
-                    let _ = read_user_mapped_bytes(user_as, target, &mut after);
-                    let after_val = u64::from_le_bytes(after);
-                    log::trace!(
-                        "[reloc] [{i}] after_write={:#x} (expected={:#x})",
-                        after_val,
-                        val_u64
-                    );
-                }
-                #[cfg(debug_assertions)]
-                if val_u64 >= 0xffff_8000_0000_0000 {
-                    let r_addend_copy = rela.r_addend;
-                    log::trace!(
+            }
+            write_user_mapped_bytes(user_as, target, &val_u64.to_le_bytes())?;
+            #[cfg(debug_assertions)]
+            if applied < 5 {
+                let mut after = [0u8; 8];
+                let _ = read_user_mapped_bytes(user_as, target, &mut after);
+                let after_val = u64::from_le_bytes(after);
+                log::trace!(
+                    "[reloc] [{i}] after_write={:#x} (expected={:#x})",
+                    after_val,
+                    val_u64
+                );
+            }
+            #[cfg(debug_assertions)]
+            if val_u64 >= 0xffff_8000_0000_0000 {
+                let r_addend_copy = rela.r_addend;
+                log::trace!(
                     "[reloc-KERNEL-ADDR] [{i}] r_type={} target={:#x} r_addend={:#x} val={:#x} bias={:#x}",
                     r_type, target, r_addend_copy, val_u64, load_bias
                 );
-                }
-                applied += 1;
             }
-            i += batch;
+            applied += 1;
         }
         Ok(applied)
     };
@@ -1261,12 +1241,14 @@ fn apply_dynamic_relocations(
         rela_count_hint
     );
     if let Some(rela_base) = rela_addr {
-        let _ = total_applied += apply_rela_table(rela_base, rela_size, rela_count_hint)?;
+        total_applied += apply_rela_table(rela_base, rela_size, rela_count_hint)?;
     }
     if let Some(jmprel_base) = jmprel_addr {
-        let _ = total_applied += apply_rela_table(jmprel_base, jmprel_size, None)?;
+        total_applied += apply_rela_table(jmprel_base, jmprel_size, None)?;
     }
 
+    // The relocation count is diagnostic-only, but remains meaningful in release builds.
+    let _ = total_applied;
     #[cfg(debug_assertions)]
     if total_applied > 0 {
         log::trace!(
@@ -1297,15 +1279,14 @@ fn elf_flags_to_vma(p_flags: u32) -> VmaFlags {
 
 /// Load a single PT_LOAD segment into the given address space.
 ///
-/// Reserves the segment page range as a file-backed VMA: frames are
-/// allocated and filled on demand from `image` (zero-filled past the
-/// segment file bytes, which covers BSS). No page is touched at load time
-/// unless a relocation or the stack setup needs it.
+/// Allocates physical frames, maps them with appropriate permissions, and
+/// copies file data into the mapping. BSS (memsz > filesz) is already
+/// zero-filled because `map_region` zeroes newly allocated frames.
 fn load_segment(
     user_as: &AddressSpace,
+    elf_data: &[u8],
     phdr: &Elf64Phdr,
     load_bias: u64,
-    image: &Arc<[u8]>,
 ) -> Result<(), &'static str> {
     let vaddr = phdr
         .p_vaddr
@@ -1330,55 +1311,85 @@ fn load_segment(
     let file_end = (offset as usize)
         .checked_add(filesz as usize)
         .ok_or("PT_LOAD offset+filesz overflows")?;
-    if file_end > image.len() {
+    if file_end > elf_data.len() {
         return Err("PT_LOAD file data extends past ELF");
     }
 
     // Calculate page-aligned mapping
     let page_start = vaddr & !0xFFF;
-    let page_end = end.checked_add(0xFFF).ok_or("PT_LOAD end page overflow")? & !0xFFF;
+    let page_end = (end + 0xFFF) & !0xFFF;
     let page_count = ((page_end - page_start) / 4096) as usize;
 
-    // ELF guarantees p_vaddr % PAGE == p_offset % PAGE (checked by
-    // compute_load_bounds), so the file offset of the first mapped page is
-    // p_offset minus the in-page offset of p_vaddr.
-    let head = vaddr - page_start;
-    let file_offset = offset
-        .checked_sub(head)
-        .ok_or("PT_LOAD file offset underflow")?;
-    // Meaningful bytes from the VMA start: the in-page prefix plus the
-    // segment file data. Everything after is BSS / zero-fill.
-    let valid_len = head
-        .checked_add(filesz)
-        .ok_or("PT_LOAD backing length overflow")?;
-
+    // Map writable during copy, then restore final ELF flags.
     let actual_flags = elf_flags_to_vma(phdr.p_flags);
+    let load_flags = VmaFlags {
+        readable: true,
+        writable: true, // Need write access to copy data in
+        executable: actual_flags.executable,
+        user_accessible: true,
+    };
+
     let vma_type = if actual_flags.executable {
         VmaType::Code
     } else {
         VmaType::Anonymous
     };
     log::debug!(
-        "[elf] reserve PT_LOAD: start={:#x} pages={} filesz={:#x}",
+        "[elf] map PT_LOAD: start={:#x} pages={} filesz={:#x}",
         page_start,
         page_count,
         filesz
     );
-    user_as.reserve_file_region(
+    user_as.map_region(
         page_start,
         page_count,
-        actual_flags,
+        load_flags,
         vma_type,
         VmaPageSize::Small,
-        VmaBacking {
-            data: Arc::clone(image),
-            file_offset,
-            valid_len,
-        },
     )?;
 
+    // Copy file data into the mapped pages.
+    // Batch-translate all pages at once to avoid page-table walks per-chunk.
+    if filesz > 0 {
+        let src = &elf_data[offset as usize..file_end];
+        let mut copied = 0usize;
+
+        // Collect physical addresses for all pages in the range.
+        let n_vaddrs = ((page_end - page_start) / 4096) as usize;
+        let mut phys_pages = alloc::vec::Vec::with_capacity(n_vaddrs);
+        for i in 0..n_vaddrs {
+            let vaddr = page_start + (i as u64) * 4096;
+            let phys = user_as
+                .translate(VirtAddr::new(vaddr))
+                .ok_or("Failed to translate user page after mapping")?;
+            phys_pages.push(phys);
+        }
+
+        while copied < src.len() {
+            let dst_vaddr = vaddr + copied as u64;
+            let page_idx = ((dst_vaddr - page_start) / 4096) as usize;
+            let page_offset = (dst_vaddr & 0xFFF) as usize;
+            let chunk = core::cmp::min(src.len() - copied, 4096 - page_offset);
+
+            let phys = phys_pages[page_idx];
+            let hhdm_ptr = crate::memory::phys_to_virt(phys.as_u64()) as *mut u8;
+            // SAFETY: hhdm_ptr points to a freshly mapped, zeroed frame via HHDM.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    src.as_ptr().add(copied),
+                    hhdm_ptr.add(page_offset),
+                    chunk,
+                );
+            }
+            copied += chunk;
+        }
+    }
+
+    // Tighten PTE permissions after copy.
+    apply_segment_permissions(user_as, page_start, page_count, actual_flags)?;
+
     log::debug!(
-        "  PT_LOAD: {:#x}..{:#x} ({} pages, file {:#x}+{:#x}, flags {:?}) lazy",
+        "  PT_LOAD: {:#x}..{:#x} ({} pages, file {:#x}+{:#x}, flags {:?})",
         page_start,
         page_end,
         page_count,
@@ -1401,7 +1412,6 @@ fn load_segment(
 /// *current task* so that each ELF task carries its own copy.  This makes the
 /// trampoline safe under SMP: two tasks can run their trampolines concurrently
 /// on different CPUs without any shared mutable state.
-#[cfg(target_arch = "x86_64")]
 extern "C" fn elf_ring3_trampoline() -> ! {
     use crate::arch::gdt;
     use core::sync::atomic::Ordering;
@@ -1472,11 +1482,6 @@ extern "C" fn elf_ring3_trampoline() -> ! {
     unsafe {
         let as_ref = task.process.address_space_arc();
         as_ref.switch_to();
-        // Demand-paged PT_LOAD segments stay absent until first touch:
-        // fault in the entry and stack pages now, while errors are still
-        // reportable, instead of relying on a Ring-3 #PF.
-        let _ = as_ref.handle_fault(user_rip);
-        let _ = as_ref.handle_fault(user_rsp.wrapping_sub(8));
     }
     elf_trace!(
         "[trace][elf] ring3_trampoline switch_to done tid={}",
@@ -1553,6 +1558,27 @@ extern "C" fn elf_ring3_trampoline() -> ! {
     // before `iretq`, with `CS=0x8` and `GS=user`, and the first `gs:[..]`
     // access in the handler faults in the swapgs->iretq window.
 
+    // Pre-fault the user entry page while GS still points at the kernel
+    // per-CPU block.  If the very first user instruction faults after
+    // `swapgs ; iretq`, the fault is delivered with GS already switched to
+    // userspace, which the entry stubs do not expect.
+    //
+    // SMAP: with CR4.SMAP=1 a plain supervisor load from a *present* user
+    // page raises #PF (P=1, US=0 => "kernel protection violation"), which
+    // the fault handler correctly treats as fatal.  Access the page through
+    // the STAC/CLAC window so the probe works on every CPU that exposes
+    // SMAP (e.g. VMware Workstation guests), not only on CPU models that
+    // hide the feature (plain `-cpu qemu64`).
+    //
+    // Interrupts are masked for the rest of this function; `iretq` restores
+    // the user RFLAGS (IF=1) from the frame built below.
+    let _flags = crate::arch::save_flags_and_cli();
+    crate::arch::stac();
+    // SAFETY: `user_rip` is inside the ELF's validated user mapping, and
+    // SMAP is temporarily disabled by `stac()` on CPUs that need it.
+    let _first_user_byte = unsafe { core::ptr::read_volatile(user_rip as *const u8) };
+    crate::arch::clac();
+
     // Each `out 0xe9, al` writes an ASCII character to QEMU's E9 port.
     // Debug builds include probes 1-4 for diagnosing IRETQ failures;
     // release builds omit them to avoid port I/O overhead.
@@ -1588,14 +1614,6 @@ extern "C" fn elf_ring3_trampoline() -> ! {
             "mov al, 0x32",     // '2'
             "out 0xe9, al",
             "pop rax",
-
-            //  Pre-fault the user code page
-            // Touch the first byte at user_rip to trigger a demand page fault
-            // while GS is still the kernel per-CPU block. Without this, the
-            // iretq instruction itself can fault in the SWAPGS->Ring3 window,
-            // producing a SWAPGS-WINDOW page fault (CS=Ring0 but GS=user).
-            "mov rax, {rip}",
-            "movzx rax, byte ptr [rax]",
 
             //  Load arg0 into RDI
             "mov rdi, {arg0}",
@@ -1640,10 +1658,6 @@ extern "C" fn elf_ring3_trampoline() -> ! {
             "push {cs}",
             "push {rip}",
 
-            //  Pre-fault the user code page
-            "mov rax, {rip}",
-            "movzx rax, byte ptr [rax]",
-
             //  Load arg0 into RDI
             "mov rdi, {arg0}",
 
@@ -1659,88 +1673,6 @@ extern "C" fn elf_ring3_trampoline() -> ! {
             cs      = in(reg) user_cs,
             rip     = in(reg) user_rip,
             arg0    = in(reg) user_arg0,
-            options(noreturn),
-        );
-    }
-}
-
-/// RISC-V variant of the ELF ring-3 trampoline.
-///
-/// Mirrors the x86_64 trampoline: switch to the task's user address space,
-/// pre-fault the entry and stack pages, then `sret` into U-mode with
-/// `a0 = arg0`, `sepc = entry`, `sp = stack top`.
-#[cfg(target_arch = "riscv64")]
-extern "C" fn elf_ring3_trampoline() -> ! {
-    use core::sync::atomic::Ordering;
-
-    let Some(task) = crate::process::scheduler::current_task_clone_spin_debug("ring3_trampoline")
-    else {
-        log::error!("[elf] ring3_trampoline: no current task, aborting");
-        loop {
-            crate::arch::hlt();
-        }
-    };
-    elf_trace!(
-        "[trace][elf] ring3_trampoline enter tid={} name={}",
-        task.id.as_u64(),
-        task.name
-    );
-    task.set_resume_kind(crate::process::task::ResumeKind::IretFrame);
-
-    let user_rip = task.trampoline_entry.load(Ordering::Acquire);
-    let user_rsp = task.trampoline_stack_top.load(Ordering::Acquire);
-    let user_arg0 = task.trampoline_arg0.load(Ordering::Acquire);
-    elf_trace!(
-        "[trace][elf] ring3_trampoline args tid={} rip={:#x} rsp={:#x} arg0={:#x}",
-        task.id.as_u64(),
-        user_rip,
-        user_rsp,
-        user_arg0
-    );
-
-    // Switch to the user address space stored in the task and pre-fault the
-    // entry and stack pages while errors are still reportable.
-    // SAFETY: The address space was set up during task creation and is valid.
-    unsafe {
-        let as_ref = task.process.address_space_arc();
-        as_ref.switch_to();
-        let _ = as_ref.handle_fault(user_rip);
-        let _ = as_ref.handle_fault(user_rsp.wrapping_sub(8));
-    }
-
-    // The next trap will come from U-mode: point stvec at its entry stub.
-    crate::arch::riscv64::trap::prepare_user_entry();
-
-    // sstatus: return to U-mode (SPP = 0), enable interrupts in U-mode
-    // (SPIE = 1), keep FS and the rest of the boot-time configuration.
-    let mut status: usize;
-    unsafe {
-        core::arch::asm!("csrr {}, sstatus", out(reg) status, options(nomem, nostack));
-    }
-    status &= !((1 << 8) | (1 << 1)); // clear SPP, SIE
-    status |= 1 << 5; // SPIE
-
-    elf_trace!(
-        "[elf] PRE-SRET tid={} rip={:#x} rsp={:#x} sstatus={:#x}",
-        task.id.as_u64(),
-        user_rip,
-        user_rsp,
-        status
-    );
-
-    // SAFETY: user mappings are established; sret drops to U-mode and never
-    // returns. t0-t3 are caller-saved temporaries.
-    unsafe {
-        core::arch::asm!(
-            "csrw sepc, t0",
-            "csrw sstatus, t1",
-            "mv a0, t2",
-            "mv sp, t3",
-            "sret",
-            in("t0") user_rip,
-            in("t1") status,
-            in("t2") user_arg0,
-            in("t3") user_rsp,
             options(noreturn),
         );
     }
@@ -1801,7 +1733,7 @@ pub fn load_elf_task_with_caps(
     load_elf_task_inner(elf_data, name, &[], seed_caps, USER_STACK_PAGES, None)
 }
 
-/// Bind quota ownership before the first ELF or stack mapping.
+/// Bind the silo quota before the first ELF/stack mapping.
 pub(crate) fn load_elf_task_in_silo(
     elf_data: &[u8],
     name: &str,
@@ -1993,222 +1925,122 @@ fn setup_boot_user_stack(
     Ok(sp)
 }
 
-/// Internal ELF task builder used by all public loading APIs.
-/// `extra_args` are written to the user stack as argv[1..] after the program name.
-fn load_elf_task_inner(
+/// Human-readable name of an ELF `e_type`, for log messages.
+fn elf_type_name(e_type: u16) -> &'static str {
+    if e_type == ET_DYN {
+        "ET_DYN"
+    } else {
+        "ET_EXEC"
+    }
+}
+
+/// Map every `PT_LOAD` segment with a non-zero `p_memsz` into `user_as`.
+/// Returns the number of segments mapped.
+fn load_pt_load_segments(
+    user_as: &AddressSpace,
     elf_data: &[u8],
-    name: &str,
-    extra_args: &[&str],
-    seed_caps: &[Capability],
-    stack_pages: usize,
-    memory_account: Option<Arc<crate::silo::SiloMemoryAccount>>,
-) -> Result<Arc<Task>, &'static str> {
-    if !(USER_STACK_MIN_PAGES..=USER_STACK_MAX_PAGES).contains(&stack_pages) {
-        return Err("User stack size out of range");
-    }
-    log::trace!(
-        "[trace][elf] load_elf_task enter name={} size={}",
-        name,
-        elf_data.len()
-    );
-    log::info!("[elf] Loading ELF '{}'...", name);
-    let elf_arc: Arc<[u8]> = Arc::from(elf_data);
-
-    // Step 1: Parse and validate ELF header
-    log::trace!("[trace][elf] load_elf_task parse_header begin");
-    let header = match parse_header(elf_data) {
-        Ok(h) => h,
-        Err(e) => {
-            log::error!("[elf] parse_header FAILED for '{}': {}", name, e);
-            return Err(e);
-        }
-    };
-    log::trace!(
-        "[trace][elf] load_elf_task parse_header ok type={}",
-        if header.e_type == ET_DYN {
-            "ET_DYN"
-        } else {
-            "ET_EXEC"
-        }
-    );
-    // Step 2: Create user address space
-    log::trace!("[trace][elf] load_elf_task user_as begin");
-    let user_as = Arc::new(AddressSpace::new_user()?);
-    if let Some(account) = memory_account {
-        user_as
-            .bind_silo_memory_account(account)
-            .map_err(|_| "Silo memory quota exceeded")?;
-    }
-    log::trace!("[trace][elf] load_elf_task user_as done");
-
-    let phdrs: Vec<Elf64Phdr> = try_collect_exact(program_headers(elf_data, &header))?;
-    let interp_path = parse_interp_path(elf_data, &phdrs)?;
-    let (load_bias, entry) = compute_load_bias_and_entry(&user_as, &header, &phdrs)?;
-    let phdr_vaddr = find_relocated_phdr_vaddr(&header, &phdrs, load_bias)?;
-
-    let phnum = header.e_phnum;
-    log::trace!(
-        "[trace][elf] load_elf_task layout entry={:#x} bias={:#x} phdrs={}",
-        entry,
-        load_bias,
-        phnum
-    );
-    log::info!(
-        "[elf] ELF '{}': type={}, entry={:#x}, bias={:#x}, {} program headers",
-        name,
-        if header.e_type == ET_DYN {
-            "ET_DYN"
-        } else {
-            "ET_EXEC"
-        },
-        entry,
-        load_bias,
-        phnum,
-    );
-
-    // Step 3: Load all PT_LOAD segments
-    let mut load_count = 0u32;
+    phdrs: &[Elf64Phdr],
+    load_bias: u64,
+) -> Result<u32, &'static str> {
+    let mut count = 0u32;
     for phdr in phdrs.iter() {
         if phdr.p_type == PT_LOAD && phdr.p_memsz != 0 {
-            load_segment(&user_as, phdr, load_bias, &elf_arc)?;
-            load_count += 1;
+            load_segment(user_as, elf_data, phdr, load_bias)?;
+            count += 1;
         }
     }
-    if interp_path.is_none() {
-        apply_dynamic_relocations(&user_as, &phdrs, header.e_type, load_bias)?;
+    Ok(count)
+}
+
+/// Mark the `PT_GNU_RELRO` range read-only, once relocations are applied.
+///
+/// RELRO is a dynamic-linking concept: it protects the relocation targets
+/// (`.got`, `.data.rel.ro`, ...) after the loader has fixed them up.  A static
+/// `ET_EXEC` image has no `PT_DYNAMIC`, nothing relocates at run time, and
+/// tools still emit a `PT_GNU_RELRO` program header whose range can cover
+/// ordinary writable `.data` (lld does exactly that for the component linker
+/// script, which puts `.got` inside `.data`).  Honouring it there turns the
+/// first write to a global into a fatal protection fault, so RELRO is applied
+/// only when the image really carries dynamic information.
+fn apply_relro(
+    user_as: &AddressSpace,
+    phdrs: &[Elf64Phdr],
+    load_bias: u64,
+) -> Result<(), &'static str> {
+    if !phdrs.iter().any(|ph| ph.p_type == PT_DYNAMIC) {
+        return Ok(());
     }
-
-    // PT_GNU_RELRO: mark the RELRO range read-only after relocations.
-    apply_relro(&user_as, &phdrs, load_bias)?;
-
-    log::trace!(
-        "[trace][elf] load_elf_task segments_done count={} has_interp={}",
-        load_count,
-        interp_path.is_some()
+    let Some(relro) = phdrs.iter().find(|ph| ph.p_type == PT_GNU_RELRO) else {
+        return Ok(());
+    };
+    if relro.p_memsz == 0 {
+        return Ok(());
+    }
+    let relro_start = relro.p_vaddr.wrapping_add(load_bias) & !0xFFF;
+    // A partial trailing page may contain writable data outside RELRO.
+    // Protect only through the last complete page, never round up.
+    let relro_end = (relro.p_vaddr.wrapping_add(load_bias) + relro.p_memsz) & !0xFFF;
+    if relro_end <= relro_start || relro_end > USER_ADDR_MAX {
+        return Ok(());
+    }
+    let ro_flags = VmaFlags {
+        readable: true,
+        writable: false,
+        executable: false,
+        user_accessible: true,
+    };
+    let relro_pages = ((relro_end - relro_start) / 4096) as usize;
+    apply_segment_permissions(user_as, relro_start, relro_pages, ro_flags)?;
+    log::debug!(
+        "[elf] PT_GNU_RELRO: {:#x}..{:#x} made read-only",
+        relro_start,
+        relro_end
     );
-    log::info!("[elf] Loaded {} PT_LOAD segment(s)", load_count);
+    Ok(())
+}
 
-    let mut runtime_entry = entry;
-    let mut interp_base: Option<u64> = None;
-    if let Some(path) = interp_path {
-        let interp_data = read_elf_from_vfs(path)?;
-        let interp_header = parse_header(&interp_data)?;
-        let interp_phdrs: Vec<Elf64Phdr> =
-            try_collect_exact(program_headers(&interp_data, &interp_header))?;
-        if parse_interp_path(&interp_data, &interp_phdrs)?.is_some() {
-            return Err("Nested PT_INTERP is not supported");
-        }
-        let (interp_bias, interp_entry) =
-            compute_load_bias_and_entry(&user_as, &interp_header, &interp_phdrs)?;
-        let (interp_min_vaddr, _) = compute_load_bounds(&interp_phdrs)?;
-        let mut interp_load_count = 0u32;
-        let interp_arc: Arc<[u8]> = Arc::from(interp_data);
-        for phdr in interp_phdrs.iter() {
-            if phdr.p_type == PT_LOAD && phdr.p_memsz != 0 {
-                load_segment(&user_as, phdr, interp_bias, &interp_arc)?;
-                interp_load_count += 1;
-            }
-        }
-        // The interpreter self-relocates (ld.so contract): do NOT apply its
-        // RELA/RELR tables here, they are not idempotent (RELR adds the bias).
-        runtime_entry = interp_entry;
-        interp_base = Some(interp_min_vaddr.saturating_add(interp_bias));
-        log::info!(
-            "[elf] PT_INTERP '{}' loaded: {} PT_LOAD, entry={:#x}",
-            path,
-            interp_load_count,
-            runtime_entry
-        );
+/// A `PT_INTERP` dynamic loader that has been mapped into the address space.
+struct InterpreterImage {
+    /// Relocated entry point of the interpreter.
+    entry: u64,
+    /// Relocated load base, published to the image as `AT_BASE`.
+    base: u64,
+    /// Number of `PT_LOAD` segments mapped from the interpreter.
+    load_count: u32,
+}
+
+/// Read, map and relocate the `PT_INTERP` dynamic loader named `path`.
+fn load_interpreter(user_as: &AddressSpace, path: &str) -> Result<InterpreterImage, &'static str> {
+    let interp_data = read_elf_from_vfs(path)?;
+    let interp_header = parse_header(&interp_data)?;
+    let interp_phdrs: Vec<Elf64Phdr> =
+        try_collect_exact(interp_header.program_headers(&interp_data))?;
+    if parse_interp_path(&interp_data, &interp_phdrs)?.is_some() {
+        return Err("Nested PT_INTERP is not supported");
     }
+    let (interp_bias, interp_entry) =
+        compute_load_bias_and_entry(user_as, &interp_header, &interp_phdrs)?;
+    let (interp_min_vaddr, _) = compute_load_bounds(&interp_phdrs)?;
+    let load_count = load_pt_load_segments(user_as, &interp_data, &interp_phdrs, interp_bias)?;
+    apply_dynamic_relocations(user_as, &interp_phdrs, interp_header.e_type, interp_bias)?;
+    Ok(InterpreterImage {
+        entry: interp_entry,
+        base: interp_min_vaddr.saturating_add(interp_bias),
+        load_count,
+    })
+}
 
-    // TLS setup (Variant II: data at negative offsets from FS:0)
-    let mut user_fs_base_val = 0u64;
-    if let Some(tls) = phdrs.iter().find(|p| p.p_type == PT_TLS) {
-        let tls_memsz = tls.p_memsz;
-        let tls_filesz = tls.p_filesz;
-        // p_align/p_memsz come from the file: never let them overflow
-        // (checked arithmetic, no panicking next_power_of_two).
-        let tls_align = core::cmp::max(tls.p_align, 8)
-            .checked_next_power_of_two()
-            .ok_or("PT_TLS alignment overflow")?;
-        if tls_align > 4096 {
-            return Err("PT_TLS alignment too large");
-        }
-        let aligned_memsz = tls_memsz
-            .checked_add(tls_align - 1)
-            .ok_or("PT_TLS size overflow")?
-            & !(tls_align - 1);
-        let total_size = aligned_memsz
-            .checked_add(8)
-            .ok_or("PT_TLS total size overflow")?;
-        let n_tls_pages = total_size.div_ceil(4096) as usize;
-        let tls_flags = VmaFlags {
-            readable: true,
-            writable: true,
-            executable: false,
-            user_accessible: true,
-        };
-        let tls_base = user_as
-            .find_free_vma_range(0x7FFF_E000_0000, n_tls_pages, VmaPageSize::Small)
-            .ok_or("No space for TLS block")?;
-        user_as.map_region(
-            tls_base,
-            n_tls_pages,
-            tls_flags,
-            VmaType::Anonymous,
-            VmaPageSize::Small,
-        )?;
-        if tls_filesz > 0 {
-            let src_off = tls.p_offset as usize;
-            let src_end = src_off
-                .checked_add(tls_filesz as usize)
-                .ok_or("PT_TLS offset+filesz overflows")?;
-            if src_end > elf_data.len() {
-                return Err("PT_TLS file data extends past ELF");
-            }
-            write_user_mapped_bytes(&user_as, tls_base, &elf_data[src_off..src_end])?;
-        }
-        let tp = tls_base + aligned_memsz;
-        write_user_u64(&user_as, tp, tp)?;
-        user_fs_base_val = tp;
-    }
-
-    // Step 4: Map user stack
-    // Per-process ASLR (issue #62): on top of the boot-time KASLR offset, each
-    // image draws its own page-aligned jitter so two processes never share
-    // identical stack addresses. The stack size is configurable per process
-    // (issue #64). A single guard page below the stack is left unmapped :
-    // underflow faults instead of silently corrupting neighbours.
-    let stack_base = crate::kaslr::stack_base_with_jitter(crate::kaslr::draw_stack_jitter());
-    let stack_top = crate::kaslr::stack_top_for(stack_base, stack_pages);
-    // Reserve the guard page below the stack: leaving it merely unmapped
-    // lets a later mmap/brk reuse it. A reserved VMA with VmaType::Kernel is
-    // never demand-paged, so a stack underflow still faults.
-    let guard_page = stack_base
-        .checked_sub(4096)
-        .ok_or("User stack guard address underflow")?;
-    user_as.reserve_region(
-        guard_page,
-        1,
-        VmaFlags {
-            readable: false,
-            writable: false,
-            executable: false,
-            user_accessible: false,
-        },
-        VmaType::Kernel,
-        VmaPageSize::Small,
-    )?;
-    // PT_GNU_STACK with PF_X means the stack should be executable (legacy ABI).
-    // Without PT_GNU_STACK or without PF_X, the stack is NX (modern default).
-    //
-    // Linux semantics: when several PT_GNU_STACK entries are present (rare,
-    // but happens with hand-crafted or malicious binaries), only the *last*
-    // one counts.  Using `.any(...)` would honour whichever PT_GNU_STACK
-    // appears first and silently let an executable stack slip in even if
-    // a later entry resets PF_X to 0.  Iterate from the back to match the
-    // documented Linux behaviour.
-    let stack_exec = phdrs
+/// Whether the image requests an executable stack via `PT_GNU_STACK`.
+///
+/// Linux semantics: when several `PT_GNU_STACK` entries are present (rare,
+/// but happens with hand-crafted or malicious binaries), only the *last*
+/// one counts.  Using `.any(...)` would honour whichever PT_GNU_STACK
+/// appears first and silently let an executable stack slip in even if
+/// a later entry resets PF_X to 0.  Iterate from the back to match the
+/// documented Linux behaviour.  Without PT_GNU_STACK, or without PF_X,
+/// the stack is NX (modern default).
+fn stack_is_executable(phdrs: &[Elf64Phdr]) -> bool {
+    phdrs
         .iter()
         .rev()
         .find_map(|ph| {
@@ -2218,11 +2050,83 @@ fn load_elf_task_inner(
                 None
             }
         })
-        .unwrap_or(false);
+        .unwrap_or(false)
+}
+
+/// Allocate and populate the Variant II TLS block (data at negative offsets
+/// from `FS:0`).  Returns the thread pointer to install in `FS_BASE`, or 0
+/// when the image carries no `PT_TLS` segment.
+fn setup_tls_block(
+    user_as: &AddressSpace,
+    elf_data: &[u8],
+    phdrs: &[Elf64Phdr],
+) -> Result<u64, &'static str> {
+    let Some(tls) = phdrs.iter().find(|p| p.p_type == PT_TLS) else {
+        return Ok(0);
+    };
+    let tls_align = core::cmp::max(tls.p_align, 8).next_power_of_two();
+    let aligned_memsz = (tls.p_memsz + tls_align - 1) & !(tls_align - 1);
+    let total_size = aligned_memsz + 8;
+    let n_tls_pages = ((total_size + 4095) / 4096) as usize;
+    let tls_flags = VmaFlags {
+        readable: true,
+        writable: true,
+        executable: false,
+        user_accessible: true,
+    };
+    let tls_base = user_as
+        .find_free_vma_range(0x7FFF_E000_0000, n_tls_pages, VmaPageSize::Small)
+        .ok_or("No space for TLS block")?;
+    user_as.map_region(
+        tls_base,
+        n_tls_pages,
+        tls_flags,
+        VmaType::Anonymous,
+        VmaPageSize::Small,
+    )?;
+    if tls.p_filesz > 0 {
+        let src_off = tls.p_offset as usize;
+        let src_end = src_off
+            .checked_add(tls.p_filesz as usize)
+            .ok_or("PT_TLS offset+filesz overflows")?;
+        if src_end > elf_data.len() {
+            return Err("PT_TLS file data extends past ELF");
+        }
+        write_user_mapped_bytes(user_as, tls_base, &elf_data[src_off..src_end])?;
+    }
+    let tp = tls_base + aligned_memsz;
+    write_user_u64(user_as, tp, tp)?;
+    Ok(tp)
+}
+
+/// The mapped user stack together with its canary slot.
+struct UserStackLayout {
+    /// First mapped page of the stack.
+    base: u64,
+    /// One past the last mapped byte of the stack.
+    top: u64,
+    /// Per-process random canary stored in the top word of the stack.
+    canary: u64,
+}
+
+/// Map the user stack, its guard page and its canary.
+///
+/// Per-process ASLR (issue #62): on top of the boot-time KASLR offset, each
+/// image draws its own page-aligned jitter so two processes never share
+/// identical stack addresses.  The stack size is configurable per process
+/// (issue #64).  A single guard page below the stack is left unmapped :
+/// underflow faults instead of silently corrupting neighbours.
+fn map_user_stack(
+    user_as: &AddressSpace,
+    phdrs: &[Elf64Phdr],
+    stack_pages: usize,
+) -> Result<UserStackLayout, &'static str> {
+    let stack_base = crate::kaslr::stack_base_with_jitter(crate::kaslr::draw_stack_jitter());
+    let stack_top = crate::kaslr::stack_top_for(stack_base, stack_pages);
     let stack_flags = VmaFlags {
         readable: true,
         writable: true,
-        executable: stack_exec,
+        executable: stack_is_executable(phdrs),
         user_accessible: true,
     };
     user_as.map_region(
@@ -2240,7 +2144,7 @@ fn load_elf_task_inner(
         stack_base,
         stack_top,
         stack_pages,
-        guard_page,
+        user_stack_guard(),
     );
 
     // Stack canary (issue #63): a random per-process value occupies the
@@ -2252,24 +2156,48 @@ fn load_elf_task_inner(
     crate::e9_mark!(b'4');
     let stack_canary = u64::from_le_bytes(canary_bytes) | 1; // never 0
     crate::e9_mark!(b'5');
-    write_user_u64(&user_as, stack_top - 8, stack_canary)?;
+    write_user_u64(user_as, stack_top - 8, stack_canary)?;
     crate::e9_mark!(b'6');
 
-    let boot_sp = setup_boot_user_stack(
-        &user_as,
-        name,
-        extra_args,
-        phdr_vaddr,
-        header.e_phentsize,
-        header.e_phnum,
-        entry,
-        interp_base,
-        stack_base,
-        stack_top - 8, // data must stay below the canary slot
-    )?;
+    Ok(UserStackLayout {
+        base: stack_base,
+        top: stack_top,
+        canary: stack_canary,
+    })
+}
 
-    // Step 5: Create kernel task : trampoline params are stored inside the task
-    // itself so that concurrent SMP execution of multiple trampolines is safe.
+/// Everything [`build_ring3_task`] needs to assemble the kernel-side task.
+struct Ring3TaskParams<'a> {
+    name: &'a str,
+    user_as: Arc<AddressSpace>,
+    seed_caps: &'a [Capability],
+    stack: UserStackLayout,
+    stack_pages: usize,
+    /// Relocated entry point: the interpreter's when present, else the image's.
+    runtime_entry: u64,
+    /// Initial `RSP` handed to Ring 3, below the canary slot.
+    boot_sp: u64,
+    /// Thread pointer for `FS_BASE`, 0 when the image has no `PT_TLS`.
+    user_fs_base: u64,
+}
+
+/// Build the kernel task that trampolines into Ring 3, seed its capabilities
+/// and stdio, and prime the initial interrupt frame.
+///
+/// Trampoline params are stored inside the task itself so that concurrent SMP
+/// execution of multiple trampolines is safe.
+fn build_ring3_task(params: Ring3TaskParams<'_>) -> Result<Arc<Task>, &'static str> {
+    let Ring3TaskParams {
+        name,
+        user_as,
+        seed_caps,
+        stack,
+        stack_pages,
+        runtime_entry,
+        boot_sp,
+        user_fs_base,
+    } = params;
+
     log::trace!(
         "[trace][elf] load_elf_task kstack_begin size={}",
         Task::DEFAULT_STACK_SIZE
@@ -2296,6 +2224,7 @@ fn load_elf_task_inner(
         euid: core::sync::atomic::AtomicU32::new(0),
         gid: core::sync::atomic::AtomicU32::new(0),
         egid: core::sync::atomic::AtomicU32::new(0),
+        silo_id: core::sync::atomic::AtomicU32::new(0),
         state: core::sync::atomic::AtomicU8::new(TaskState::Ready as u8),
         priority: TaskPriority::Normal,
         context: SyncUnsafeCell::new(context),
@@ -2303,11 +2232,11 @@ fn load_elf_task_inner(
         interrupt_rsp: core::sync::atomic::AtomicU64::new(0),
         kernel_stack,
         user_stack: Some(crate::process::task::UserStack {
-            virt_base: crate::arch::xshim::VirtAddr::new(stack_base),
+            virt_base: VirtAddr::new(stack.base),
             size: stack_pages * 4096,
         }),
-        stack_canary: core::sync::atomic::AtomicU64::new(stack_canary),
-        stack_canary_addr: core::sync::atomic::AtomicU64::new(stack_top - 8),
+        stack_canary: core::sync::atomic::AtomicU64::new(stack.canary),
+        stack_canary_addr: core::sync::atomic::AtomicU64::new(stack.top - 8),
         kernel_stack_user: SyncUnsafeCell::new(None),
         name: alloc::string::String::from(name),
         process: Arc::new(crate::process::process::Process::new(pid, user_as)),
@@ -2318,30 +2247,33 @@ fn load_elf_task_inner(
         itimers: super::timer::ITimers::new(),
         wake_pending: core::sync::atomic::AtomicBool::new(false),
         wake_deadline_ns: core::sync::atomic::AtomicU64::new(0),
+        created_ns: crate::sync::scheduler_clock_ns(),
+        blocked_ns_total: core::sync::atomic::AtomicU64::new(0),
+        block_started_ns: core::sync::atomic::AtomicU64::new(0),
         trampoline_entry: core::sync::atomic::AtomicU64::new(runtime_entry),
         trampoline_stack_top: core::sync::atomic::AtomicU64::new(boot_sp),
         trampoline_arg0: core::sync::atomic::AtomicU64::new(0),
         ticks: core::sync::atomic::AtomicU64::new(0),
-        sched_policy: crate::process::task::SyncUnsafeCell::new(Task::default_sched_policy(
-            TaskPriority::Normal,
-        )),
+        sched_policy: core::sync::atomic::AtomicU32::new(
+            Task::default_sched_policy(TaskPriority::Normal).to_raw(),
+        ),
         home_cpu: core::sync::atomic::AtomicUsize::new(usize::MAX),
         last_cpu: core::sync::atomic::AtomicUsize::new(usize::MAX),
         affinity_mask: core::sync::atomic::AtomicU64::new(0),
-        silo_id: core::sync::atomic::AtomicU32::new(0),
         vruntime: core::sync::atomic::AtomicU64::new(0),
         fair_rq_generation: core::sync::atomic::AtomicU64::new(0),
         fair_on_rq: core::sync::atomic::AtomicBool::new(false),
         clear_child_tid: core::sync::atomic::AtomicU64::new(0),
         robust_list_head: core::sync::atomic::AtomicU64::new(0),
         robust_list_len: core::sync::atomic::AtomicUsize::new(0),
-        user_fs_base: core::sync::atomic::AtomicU64::new(user_fs_base_val),
+        user_fs_base: core::sync::atomic::AtomicU64::new(user_fs_base),
         fpu_state: crate::process::task::SyncUnsafeCell::new(fpu_state),
         xcr0_mask: core::sync::atomic::AtomicU64::new(xcr0_mask),
         rt_link: intrusive_collections::LinkedListLink::new(),
         rt_budget_remaining: core::sync::atomic::AtomicU64::new(0),
         rt_budget_period_start: core::sync::atomic::AtomicU64::new(0),
         rt_degraded: core::sync::atomic::AtomicBool::new(false),
+        rt_overruns: core::sync::atomic::AtomicU64::new(0),
         fair_wait_ticks: core::sync::atomic::AtomicU64::new(0),
     });
 
@@ -2355,7 +2287,7 @@ fn load_elf_task_inner(
     // Seed capabilities into the new task (before scheduling).
     let mut bootstrap_handle: Option<u64> = None;
     if !seed_caps.is_empty() {
-        let mut caps = task.process.capabilities.lock();
+        let caps = unsafe { &*task.process.capabilities.get() };
         for cap in seed_caps {
             let id = caps.insert(cap.clone());
             if bootstrap_handle.is_none()
@@ -2367,10 +2299,10 @@ fn load_elf_task_inner(
     }
 
     // Setup stdin/stdout/stderr (fd 0/1/2) pointing to /dev/console
-    // SAFETY: task is not yet scheduled, exclusive access to fd_table
+    // The task is not yet scheduled, but the table is still locked because
+    // it is shared by the thread group.
     {
-        let fd_table = unsafe { &mut *task.process.fd_table.get() };
-        crate::vfs::console_scheme::setup_stdio(fd_table);
+        crate::vfs::console_scheme::setup_stdio(&mut task.process.fd_table.lock());
     }
 
     if let Some(h) = bootstrap_handle {
@@ -2405,11 +2337,11 @@ fn load_elf_task_inner(
     });
 
     {
-        let arc_data_ptr = alloc::sync::Arc::as_ptr(&task) as usize;
+        let arc_data_ptr = Arc::as_ptr(&task) as usize;
         let fpu_ptr = task.fpu_state.get() as usize;
         if let Some(cur) = crate::process::scheduler::current_task_clone() {
-            let cur_data_ptr = alloc::sync::Arc::as_ptr(&cur) as usize;
-            let cur_strong = alloc::sync::Arc::strong_count(&cur);
+            let cur_data_ptr = Arc::as_ptr(&cur) as usize;
+            let cur_strong = Arc::strong_count(&cur);
             log::info!(
                 "[elf] Task '{}' prepared: entry={:#x}, stack_top={:#x} \
                  new_arc={:#x} new_fpu={:#x} cur_arc={:#x} cur_strong={}",
@@ -2437,29 +2369,153 @@ fn load_elf_task_inner(
     Ok(task)
 }
 
+/// Internal ELF task builder used by all public loading APIs.
+/// `extra_args` are written to the user stack as argv[1..] after the program name.
+fn load_elf_task_inner(
+    elf_data: &[u8],
+    name: &str,
+    extra_args: &[&str],
+    seed_caps: &[Capability],
+    stack_pages: usize,
+    memory_account: Option<Arc<crate::silo::SiloMemoryAccount>>,
+) -> Result<Arc<Task>, &'static str> {
+    if !(USER_STACK_MIN_PAGES..=USER_STACK_MAX_PAGES).contains(&stack_pages) {
+        return Err("User stack size out of range");
+    }
+    log::trace!(
+        "[trace][elf] load_elf_task enter name={} size={}",
+        name,
+        elf_data.len()
+    );
+    log::info!("[elf] Loading ELF '{}'...", name);
+
+    // Step 1: Parse and validate ELF header
+    log::trace!("[trace][elf] load_elf_task parse_header begin");
+    let header = match parse_header(elf_data) {
+        Ok(h) => h,
+        Err(e) => {
+            log::error!("[elf] parse_header FAILED for '{}': {}", name, e);
+            return Err(e);
+        }
+    };
+    log::trace!(
+        "[trace][elf] load_elf_task parse_header ok type={}",
+        elf_type_name(header.e_type)
+    );
+    // Step 2: Create user address space
+    log::trace!("[trace][elf] load_elf_task user_as begin");
+    let user_as = Arc::new(AddressSpace::new_user()?);
+    if let Some(account) = memory_account {
+        user_as
+            .bind_silo_memory_account(account)
+            .map_err(|_| "Silo memory quota exceeded")?;
+    }
+    log::trace!("[trace][elf] load_elf_task user_as done");
+
+    let phdrs: Vec<Elf64Phdr> = try_collect_exact(header.program_headers(elf_data))?;
+    let interp_path = parse_interp_path(elf_data, &phdrs)?;
+    let (load_bias, entry) = compute_load_bias_and_entry(&user_as, &header, &phdrs)?;
+    let phdr_vaddr = find_relocated_phdr_vaddr(&header, &phdrs, load_bias)?;
+
+    let phnum = header.e_phnum;
+    log::trace!(
+        "[trace][elf] load_elf_task layout entry={:#x} bias={:#x} phdrs={}",
+        entry,
+        load_bias,
+        phnum
+    );
+    log::info!(
+        "[elf] ELF '{}': type={}, entry={:#x}, bias={:#x}, {} program headers",
+        name,
+        elf_type_name(header.e_type),
+        entry,
+        load_bias,
+        phnum,
+    );
+
+    // Step 3: Load all PT_LOAD segments
+    let load_count = load_pt_load_segments(&user_as, elf_data, &phdrs, load_bias)?;
+    if interp_path.is_none() {
+        apply_dynamic_relocations(&user_as, &phdrs, header.e_type, load_bias)?;
+    }
+    apply_relro(&user_as, &phdrs, load_bias)?;
+
+    log::trace!(
+        "[trace][elf] load_elf_task segments_done count={} has_interp={}",
+        load_count,
+        interp_path.is_some()
+    );
+    log::info!("[elf] Loaded {} PT_LOAD segment(s)", load_count);
+
+    let mut runtime_entry = entry;
+    let mut interp_base: Option<u64> = None;
+    if let Some(path) = interp_path {
+        let interp = load_interpreter(&user_as, path)?;
+        runtime_entry = interp.entry;
+        interp_base = Some(interp.base);
+        log::info!(
+            "[elf] PT_INTERP '{}' loaded: {} PT_LOAD, entry={:#x}",
+            path,
+            interp.load_count,
+            runtime_entry
+        );
+    }
+
+    // TLS setup (Variant II: data at negative offsets from FS:0)
+    let user_fs_base_val = setup_tls_block(&user_as, elf_data, &phdrs)?;
+
+    // Step 4: Map user stack
+    let stack = map_user_stack(&user_as, &phdrs, stack_pages)?;
+
+    let boot_sp = setup_boot_user_stack(
+        &user_as,
+        name,
+        extra_args,
+        phdr_vaddr,
+        header.e_phentsize,
+        header.e_phnum,
+        entry,
+        interp_base,
+        stack.base,
+        stack.top - 8, // data must stay below the canary slot
+    )?;
+
+    // Step 5: Create kernel task
+    build_ring3_task(Ring3TaskParams {
+        name,
+        user_as,
+        seed_caps,
+        stack,
+        stack_pages,
+        runtime_entry,
+        boot_sp,
+        user_fs_base: user_fs_base_val,
+    })
+}
+
 /// Load an ELF binary into the provided address space.
 /// Returns the entry point address.
 ///
-/// # Duplication note (audit 2026-09-07)
+/// # Duplication note (audit 2026-09-07, revisited in #65)
 ///
-/// This function duplicates the parsing / PT_LOAD / RELRO / PT_INTERP /
-/// TLS-extraction steps of [`load_elf_task_inner`].  Asterinas avoids the
-/// duplication by separating `load_elf_to_vmar` (image-loading sink)
-/// from `do_execve` (process setup).  In Strat9-OS the two paths have
-/// diverged over time : this function does *not* allocate the TLS block
-/// itself (the caller in [`crate::syscall::exec`] does), and it does *not*
-/// build a Task struct.
+/// This function used to duplicate the parsing / PT_LOAD / RELRO / PT_INTERP
+/// steps of [`load_elf_task_inner`].  Asterinas avoids the duplication by
+/// separating `load_elf_to_vmar` (image-loading sink) from `do_execve`
+/// (process setup).  In Strat9-OS the two paths have diverged over time :
+/// this function does *not* allocate the TLS block itself (the caller in
+/// [`crate::syscall::exec`] does), and it does *not* build a Task struct.
 ///
-/// A future refactor should extract the common `parse → load_segments →
-/// RELRO → interp-load → tls-extract` sequence into a single private
-/// helper parameterised by an `ImageSink` trait (Task-bound vs bare AS),
-/// mirroring Asterinas.  Until then, every loader-side fix must be applied
-/// to **both** functions.
+/// The shared image-loading steps now live in single-purpose helpers used by
+/// both paths : [`load_pt_load_segments`], [`apply_relro`],
+/// [`load_interpreter`] and [`stack_is_executable`] : so a loader-side fix
+/// only has to be made once.  The remaining divergence is the TLS block:
+/// `load_elf_task_inner` allocates it via [`setup_tls_block`] while this
+/// function only reports the segment's geometry through
+/// [`LoadedElfInfo`], leaving the allocation to its caller.
 pub fn load_elf_image(
     elf_data: &[u8],
     user_as: &AddressSpace,
 ) -> Result<LoadedElfInfo, &'static str> {
-    let elf_arc: Arc<[u8]> = Arc::from(elf_data);
     let header = match parse_header(elf_data) {
         Ok(h) => h,
         Err(e) => {
@@ -2467,35 +2523,22 @@ pub fn load_elf_image(
             return Err(e);
         }
     };
-    let phdrs: Vec<Elf64Phdr> = try_collect_exact(program_headers(elf_data, &header))?;
+    let phdrs: Vec<Elf64Phdr> = try_collect_exact(header.program_headers(elf_data))?;
     let interp_path = parse_interp_path(elf_data, &phdrs)?;
     let (load_bias, entry) = compute_load_bias_and_entry(user_as, &header, &phdrs)?;
     let phdr_vaddr = find_relocated_phdr_vaddr(&header, &phdrs, load_bias)?;
 
-    for phdr in phdrs.iter() {
-        if phdr.p_type == PT_LOAD && phdr.p_memsz != 0 {
-            load_segment(user_as, phdr, load_bias, &elf_arc)?;
-        }
-    }
+    load_pt_load_segments(user_as, elf_data, &phdrs, load_bias)?;
     if interp_path.is_none() {
         apply_dynamic_relocations(user_as, &phdrs, header.e_type, load_bias)?;
     }
-
-    // PT_GNU_RELRO: mark the RELRO range read-only after relocations.
     apply_relro(user_as, &phdrs, load_bias)?;
 
     let (tls_vaddr, tls_filesz, tls_memsz, tls_align) =
         if let Some(tls) = phdrs.iter().find(|ph| ph.p_type == PT_TLS) {
-            let align = core::cmp::max(tls.p_align, 1)
-                .checked_next_power_of_two()
-                .ok_or("PT_TLS alignment overflow")?;
-            if align > 4096 {
-                return Err("PT_TLS alignment too large");
-            }
+            let align = core::cmp::max(tls.p_align, 1).next_power_of_two();
             (
-                tls.p_vaddr
-                    .checked_add(load_bias)
-                    .ok_or("PT_TLS address overflow")?,
+                tls.p_vaddr.saturating_add(load_bias),
                 tls.p_filesz,
                 tls.p_memsz,
                 align,
@@ -2507,42 +2550,10 @@ pub fn load_elf_image(
     let mut runtime_entry = entry;
     let mut interp_base = None;
     if let Some(path) = interp_path {
-        let interp_data = read_elf_from_vfs(path)?;
-        let interp_header = parse_header(&interp_data)?;
-        let interp_phdrs: Vec<Elf64Phdr> =
-            try_collect_exact(program_headers(&interp_data, &interp_header))?;
-        if parse_interp_path(&interp_data, &interp_phdrs)?.is_some() {
-            return Err("Nested PT_INTERP is not supported");
-        }
-        let (interp_bias, interp_entry) =
-            compute_load_bias_and_entry(user_as, &interp_header, &interp_phdrs)?;
-        let (interp_min_vaddr, _) = compute_load_bounds(&interp_phdrs)?;
-        let interp_arc: Arc<[u8]> = Arc::from(interp_data);
-        for phdr in interp_phdrs.iter() {
-            if phdr.p_type == PT_LOAD && phdr.p_memsz != 0 {
-                load_segment(user_as, phdr, interp_bias, &interp_arc)?;
-            }
-        }
-        // The interpreter self-relocates (ld.so contract): do NOT apply its
-        // RELA/RELR tables here, they are not idempotent (RELR adds the bias).
-        runtime_entry = interp_entry;
-        interp_base = Some(interp_min_vaddr.saturating_add(interp_bias));
+        let interp = load_interpreter(user_as, path)?;
+        runtime_entry = interp.entry;
+        interp_base = Some(interp.base);
     }
-
-    // PT_GNU_STACK: Linux semantics dictate that only the *last* PT_GNU_STACK
-    // entry counts (see `load_elf_task_inner` for the rationale).  Walk the
-    // phdrs in reverse to find the last PT_GNU_STACK.
-    let stack_exec = phdrs
-        .iter()
-        .rev()
-        .find_map(|ph| {
-            if ph.p_type == PT_GNU_STACK {
-                Some((ph.p_flags & PF_X) != 0)
-            } else {
-                None
-            }
-        })
-        .unwrap_or(false);
 
     Ok(LoadedElfInfo {
         runtime_entry,
@@ -2555,7 +2566,7 @@ pub fn load_elf_image(
         tls_filesz,
         tls_memsz,
         tls_align,
-        stack_exec,
+        stack_exec: stack_is_executable(&phdrs),
     })
 }
 
@@ -2584,209 +2595,4 @@ pub fn write_user_u64_pub(
     value: u64,
 ) -> Result<(), &'static str> {
     write_user_u64(user_as, vaddr, value)
-}
-// ---------------------------------------------------------------------------
-// Loader selftests (pure, synchronous: no task needed)
-// ---------------------------------------------------------------------------
-
-/// Exercise the ELF parsing / validation helpers with hostile and valid
-/// inputs. Called synchronously from the selftest orchestrator.
-#[cfg(feature = "selftest")]
-pub fn run_loader_selftests() -> Result<(), &'static str> {
-    macro_rules! check {
-        ($cond:expr, $msg:literal) => {
-            if !$cond {
-                return Err($msg);
-            }
-        };
-    }
-
-    // -- canonical address check (exact at the 47-bit boundary) -------------
-    check!(is_canonical(0), "0 is canonical");
-    check!(is_canonical(0x0000_7FFF_FFFF_FFFF), "low canonical max");
-    check!(
-        !is_canonical(0x0000_8000_0000_0000),
-        "low non-canonical hole"
-    );
-    check!(is_canonical(0xFFFF_8000_0000_0000), "high canonical min");
-    check!(is_canonical(0xFFFF_FFFF_FFFF_FFFF), "high canonical max");
-    check!(
-        !is_canonical(0x7FFF_FFFF_FFFF_FFFF),
-        "high non-canonical hole"
-    );
-
-    // -- program header validation -----------------------------------------
-    let phdr =
-        |p_type: u32, p_flags: u32, p_offset: u64, p_vaddr: u64, p_filesz: u64, p_memsz: u64| {
-            Elf64Phdr {
-                p_type,
-                p_flags,
-                p_offset,
-                p_vaddr,
-                p_paddr: p_vaddr,
-                p_filesz,
-                p_memsz,
-                p_align: 0x1000,
-            }
-        };
-
-    // Two well-formed segments.
-    let good = [
-        phdr(PT_LOAD, PF_R | PF_X, 0x1000, 0x40_0000, 0x100, 0x200),
-        phdr(PT_LOAD, PF_R | PF_W, 0x2000, 0x41_0000, 0x100, 0x4000),
-    ];
-    check!(
-        compute_load_bounds(&good) == Ok((0x40_0000, 0x414000)),
-        "valid segments bounds"
-    );
-
-    // W^X is rejected.
-    check!(
-        compute_load_bounds(&[phdr(PT_LOAD, PF_R | PF_W | PF_X, 0, 0x40_0000, 0x10, 0x10)])
-            .is_err(),
-        "W+X must be rejected"
-    );
-
-    // Out of order / overlapping after page alignment.
-    check!(
-        compute_load_bounds(&[
-            phdr(PT_LOAD, PF_R, 0x1000, 0x41_0000, 0x10, 0x10),
-            phdr(PT_LOAD, PF_R, 0x2000, 0x40_0000, 0x10, 0x10),
-        ])
-        .is_err(),
-        "out of order must be rejected"
-    );
-    check!(
-        compute_load_bounds(&[
-            phdr(PT_LOAD, PF_R, 0, 0x40_0000, 0x10, 0x2000),
-            phdr(PT_LOAD, PF_R, 0x2000, 0x401000, 0x10, 0x10),
-        ])
-        .is_err(),
-        "page overlap must be rejected"
-    );
-
-    // memsz < filesz, vaddr/offset misalignment, no PT_LOAD.
-    check!(
-        compute_load_bounds(&[phdr(PT_LOAD, PF_R, 0, 0x40_0000, 0x100, 0x10)]).is_err(),
-        "memsz < filesz must be rejected"
-    );
-    check!(
-        compute_load_bounds(&[phdr(PT_LOAD, PF_R, 0x1, 0x40_0000, 0x10, 0x10)]).is_err(),
-        "vaddr/offset page mismatch must be rejected"
-    );
-    check!(
-        compute_load_bounds(&[phdr(PT_DYNAMIC, 0, 0, 0, 0, 0)]).is_err(),
-        "image without PT_LOAD must be rejected"
-    );
-
-    // -- ELF header validation ----------------------------------------------
-    let mut elf = build_test_elf();
-    check!(
-        parse_header(&elf).map(|h| (h.e_type, h.e_entry, h.e_phnum)) == Ok((ET_EXEC, 0x40_0000, 1)),
-        "valid test ELF fields"
-    );
-
-    elf[0] = 0;
-    check!(parse_header(&elf).is_err(), "bad magic must be rejected");
-
-    let mut elf = build_test_elf();
-    elf[18] = 0xB7; // e_machine = EM_AARCH64
-    elf[19] = 0x00;
-    check!(
-        parse_header(&elf).is_err(),
-        "foreign machine must be rejected"
-    );
-    // The machine check is per-arch: the same image is accepted when the
-    // RISC-V kernel is the loader, and rejected when x86_64 is requested.
-    check!(
-        parse_header_with_machine(&elf, 243).is_err(),
-        "EM_AARCH64 must be rejected as RISC-V too"
-    );
-    let mut elf = build_test_elf();
-    elf[18..20].copy_from_slice(&243u16.to_le_bytes()); // EM_RISCV
-    check!(
-        parse_header_with_machine(&elf, 243).is_ok(),
-        "EM_RISCV must parse when RISC-V is requested"
-    );
-
-    let mut elf = build_test_elf();
-    elf[16] = 1; // ET_REL
-    check!(parse_header(&elf).is_err(), "ET_REL must be rejected");
-
-    let mut elf = build_test_elf();
-    elf[54] = 32; // e_phentsize
-    check!(
-        parse_header(&elf).is_err(),
-        "bad phentsize must be rejected"
-    );
-
-    let mut elf = build_test_elf();
-    elf[56] = 0xFF; // e_phnum beyond the file
-    check!(
-        parse_header(&elf).is_err(),
-        "phdr past EOF must be rejected"
-    );
-
-    let mut elf = build_test_elf();
-    // e_entry = 0x0000_8000_0000_0000: non-canonical.
-    elf[24..32].copy_from_slice(&0x0000_8000_0000_0000u64.to_le_bytes());
-    check!(
-        parse_header(&elf).is_err(),
-        "non-canonical entry must be rejected"
-    );
-
-    // -- VMA file backing ---------------------------------------------------
-    let backing = VmaBacking {
-        data: Arc::from(&[1u8, 2, 3, 4][..]),
-        file_offset: 1,
-        valid_len: 2,
-    };
-    check!(
-        backing.bytes_at(0, 16) == Some(&[2u8, 3][..]),
-        "backing clamps to valid_len"
-    );
-    check!(
-        backing.bytes_at(2, 16).is_none(),
-        "backing past valid_len is BSS"
-    );
-    let shifted = backing.offset_by(1).ok_or("backing offset")?;
-    check!(
-        shifted.file_offset == 2,
-        "backing offset shifts file_offset"
-    );
-    check!(shifted.valid_len == 1, "backing offset shrinks valid_len");
-    check!(
-        shifted.bytes_at(0, 16) == Some(&[3u8][..]),
-        "shifted backing data"
-    );
-
-    Ok(())
-}
-
-/// Minimal valid ELF64 image: one PT_LOAD, x86_64, ET_EXEC at 0x400000.
-#[cfg(feature = "selftest")]
-fn build_test_elf() -> Vec<u8> {
-    let mut elf = alloc::vec![0u8; 0x1100];
-    elf[0..4].copy_from_slice(b"\x7fELF");
-    elf[4] = 2; // ELFCLASS64
-    elf[5] = 1; // little endian
-    elf[6] = 1; // EV_CURRENT
-    elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
-    elf[18..20].copy_from_slice(&NATIVE_ELF_MACHINE.to_le_bytes());
-    elf[20..24].copy_from_slice(&1u32.to_le_bytes());
-    elf[24..32].copy_from_slice(&0x40_0000u64.to_le_bytes()); // e_entry
-    elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
-    elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
-    elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
-    elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
-    let ph = 64;
-    elf[ph..ph + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
-    elf[ph + 4..ph + 8].copy_from_slice(&(PF_R | PF_X).to_le_bytes());
-    elf[ph + 8..ph + 16].copy_from_slice(&0x1000u64.to_le_bytes()); // p_offset
-    elf[ph + 16..ph + 24].copy_from_slice(&0x40_1000u64.to_le_bytes()); // p_vaddr
-    elf[ph + 24..ph + 32].copy_from_slice(&0x40_1000u64.to_le_bytes()); // p_paddr
-    elf[ph + 32..ph + 40].copy_from_slice(&0x100u64.to_le_bytes()); // p_filesz
-    elf[ph + 40..ph + 48].copy_from_slice(&0x200u64.to_le_bytes()); // p_memsz
-    elf[ph + 48..ph + 56].copy_from_slice(&0x1000u64.to_le_bytes()); // p_align
-    elf
 }

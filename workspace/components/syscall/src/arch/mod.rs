@@ -1,19 +1,27 @@
-// Architecture-specific userspace ABI definitions and raw syscall entry.
-//
-// Each backend provides the same public surface: `PAGE_SIZE`,
-// `KERNEL_METADATA_SIZE`, the register-context types and `syscall0`..`syscall6`.
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
 
 #[cfg(target_arch = "x86_64")]
 pub mod x86_64;
 
 #[cfg(target_arch = "x86_64")]
 pub use x86_64::*;
-
-// The riscv64 backend is also compiled on the host (under `cfg(test)`) so its
-// pure layout/ABI helpers can be unit-tested; only its `ecall` wrappers are
-// gated on `target_arch = "riscv64"`.
-#[cfg(any(target_arch = "riscv64", test))]
-pub mod riscv64;
-
-#[cfg(target_arch = "riscv64")]
-pub use riscv64::*;

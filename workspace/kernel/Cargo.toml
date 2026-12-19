@@ -12,6 +12,9 @@ path = "src/main.rs"
 [features]
 default = []
 selftest = []
+# Opt-in: enable VT-d translation before device probing, with pass-through
+# context entries for drivers that still use physical DMA.
+iommu-activate = []
 
 # 2026-09-07
 # Enable the runtime safety check in `apply_segment_permissions` that
@@ -27,6 +30,27 @@ ifunc_resolver_vma_check = []
 # Ring 0. Only for trusted binaries; leave disabled in production.
 unsafe_ifunc_ring0 = []
 
+mmu_aspace_guard = []
+
+# Sample the interrupted RIP/RBP chain from the LAPIC timer into per-CPU rings.
+# Runtime collection stays disabled until `profile start` is issued.
+profile-sampling = []
+
+# Slab poison + tail canary on every alloc/free (use-after-free and overflow
+# detection). Costs a full-block verify + memset per slab operation.
+heap-poison = ["strat9-slab-core/poison"]
+
+# Explicit maximal validation mode; production defaults stay unchanged.
+max-tests = [
+    "selftest",
+    "iommu-activate",
+    "elf_loader_assert_remote_active",
+    "ifunc_resolver_vma_check",
+    "mmu_aspace_guard",
+    "heap-poison",
+    "profile-sampling",
+]
+
 [dependencies]
 lru = { version = "0.12", default-features = false, features = ["hashbrown"] }
 crossbeam-queue = { version = "0.3.12", default-features = false, features = [
@@ -34,7 +58,9 @@ crossbeam-queue = { version = "0.3.12", default-features = false, features = [
 ] }
 smallvec = { version = "1.13", default-features = false }
 
-heapless = { version = "0.9", default-features = false, features = ["mpmc_large"] }
+heapless = { version = "0.9", default-features = false, features = [
+    "mpmc_large",
+] }
 intrusive-collections = { version = "0.9", default-features = false, features = [
     "alloc",
 ] }
@@ -46,20 +72,25 @@ endian-num = { workspace = true }
 num_enum = { version = "0.7", default-features = false }
 thiserror = { version = "2", default-features = false }
 static_assertions = "1.1"
-xmas-elf = { version = "0.10", default-features = false }
 x86_64 = "0.15"
 raw-cpuid = "11.0.1"
 uart_16550 = "0.4"
 fdt = "0.1"
 strat9-abi = { workspace = true }
+strat9-elf-core = { workspace = true }
+fbsurface = { workspace = true }
+ansi-sgr = { workspace = true }
+strat9-slab-core = { workspace = true }
 ####
 # strat9 components
 component = { path = "libs/component" }
+strat9-keymap = { path = "../components/keymap" }
 net-core = { path = "../drivers/nic/net-core" }
 nic-buffers = { path = "../drivers/nic/nic-buffers" }
 nic-queues = { path = "../drivers/nic/nic-queues" }
 intel-ethernet = { path = "../drivers/nic/intel-ethernet" }
 e1000 = { path = "../drivers/nic/e1000" }
+iwlwifi-ax201 = { path = "../drivers/net/iwlwifi" }
 driver-net-proto = { path = "../drivers/nic/driver-net-proto" }
 ratatui = { version = "0.30.0", default-features = false }
 
@@ -74,5 +105,5 @@ ratatui = { version = "0.30.0", default-features = false }
 
 ###
 [build-dependencies]
-cc = "1.0"
+#cc = "1.0"
 nasm-rs = "0.3.2"

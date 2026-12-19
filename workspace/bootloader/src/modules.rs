@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 use alloc::vec::Vec;
 use core::fmt::Write;
 use uefi::{
@@ -13,6 +35,8 @@ use crate::{
 };
 pub use strat9_abi::boot::ModuleEntry as LoadedModule;
 use strat9_abi::boot::{ModuleTable, MAX_BOOT_MODULES, MODULE_TABLE_SIZE};
+
+const MODULE_READ_CHUNK_SIZE: usize = 1024 * 1024;
 
 // FileInfo requires 8-byte alignment; a Vec<u8> or [u8; N] does not promise it.
 // 4 KiB covers the FAT filename limit. Larger firmware entries fail explicitly.
@@ -144,10 +168,7 @@ pub fn load_modules(
     }
     dir.close();
     names.sort_unstable_by(|left, right| left.as_str().cmp(right.as_str()));
-    if !names
-        .iter()
-        .any(|name| matches!(name.as_str(), "init" | "strate-init"))
-    {
+    if !names.iter().any(|name| name.is_init()) {
         return Err(module_error(
             directory_path,
             BootError::invalid("required init or strate-init module is missing"),
@@ -193,7 +214,7 @@ pub fn load_modules(
         }
         let file_size = usize::try_from(size)
             .map_err(|_| module_error(path, BootError::invalid("module size overflow")))?;
-        if size == 0 && matches!(filename.as_str(), "init" | "strate-init") {
+        if size == 0 && filename.is_init() {
             return Err(module_error(
                 path,
                 BootError::invalid("init executable is empty"),
@@ -208,14 +229,27 @@ pub fn load_modules(
             // not expose page padding, and no module is published on partial data.
             let buf =
                 unsafe { core::slice::from_raw_parts_mut(allocation.base as *mut u8, file_size) };
-            let read = file.read(buf).map_err(|e| {
-                module_error(path, BootError::firmware("read module payload", e.status()))
-            })?;
-            if read != file_size {
-                return Err(module_error(
-                    path,
-                    BootError::invalid("module payload ended before its advertised size"),
-                ));
+            let mut offset = 0;
+            while offset < file_size {
+                let chunk_len = (file_size - offset).min(MODULE_READ_CHUNK_SIZE);
+                let read = file
+                    .read(&mut buf[offset..offset + chunk_len])
+                    .map_err(|e| {
+                        module_error(path, BootError::firmware("read module payload", e.status()))
+                    })?;
+                if read == 0 {
+                    return Err(module_error(
+                        path,
+                        BootError::invalid("module payload ended before its advertised size"),
+                    ));
+                }
+                if read > chunk_len {
+                    return Err(module_error(
+                        path,
+                        BootError::invalid("module read exceeded the requested chunk"),
+                    ));
+                }
+                offset += read;
             }
         }
         modules.push(LoadedModule {

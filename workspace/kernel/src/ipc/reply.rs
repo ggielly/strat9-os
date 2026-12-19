@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! IPC call/reply support : both synchronous (blocking) and async (ring-based).
 //!
 //! # Design  concept
@@ -75,6 +97,80 @@ fn epipe_reply() -> IpcMessage {
 /// calls `deliver_reply`.  Returns the reply message; returns an EPIPE error
 /// if the slot was removed while waiting (server died).
 pub fn wait_for_reply(task_id: TaskId, waiting_on: TaskId) -> IpcMessage {
+    match wait_for_reply_deadline(task_id, waiting_on, None) {
+        Some(msg) => msg,
+        // `None` only happens when a deadline was supplied.
+        None => epipe_reply(),
+    }
+}
+
+/// Like [`wait_for_reply`], but gives up after `timeout_ns`.
+///
+/// Returns `None` on timeout. The reply slot is removed first, so a late
+/// reply from the server is rejected instead of being delivered to a task
+/// that has already moved on. Used for VFS metadata calls: a scheme server
+/// that is dead, wedged or never recv's must not block its clients forever.
+pub fn wait_for_reply_timeout(
+    task_id: TaskId,
+    waiting_on: TaskId,
+    timeout_ns: u64,
+) -> Option<IpcMessage> {
+    let deadline = crate::sync::scheduler_clock_ns().saturating_add(timeout_ns);
+    wait_for_reply_deadline(task_id, waiting_on, Some(deadline))
+}
+
+/// Like [`wait_for_reply`], but gives up at an absolute scheduler deadline.
+///
+/// `None` waits forever. This is the primitive used by timed IPC calls so a
+/// single deadline can cover both the blocking send and the reply wait.
+pub fn wait_for_reply_until(
+    task_id: TaskId,
+    waiting_on: TaskId,
+    deadline_ns: Option<u64>,
+) -> Option<IpcMessage> {
+    wait_for_reply_deadline(task_id, waiting_on, deadline_ns)
+}
+
+/// Registers the reply slot of a synchronous call **before** the request is
+/// sent.
+///
+/// A server may receive and answer the request immediately after the send, on
+/// another CPU. Without a slot already in place the reply is rejected with
+/// [`DeliverError::NoPendingCall`] and the caller then blocks forever (or
+/// until its deadline). Returns [`DeliverError::NoPendingCall`] when the task
+/// already owns a slot.
+pub fn register_sync_call(task_id: TaskId, waiting_on: TaskId) -> Result<(), DeliverError> {
+    let mut registry = REPLIES.lock();
+    if registry.slots.contains_key(&task_id) {
+        return Err(DeliverError::NoPendingCall);
+    }
+    registry.slots.insert(
+        task_id,
+        ReplySlot {
+            target: ReplyTarget::Sync {
+                msg: None,
+                waitq: Arc::new(WaitQueue::new()),
+            },
+            waiting_on: Some(waiting_on),
+        },
+    );
+    Ok(())
+}
+
+/// Removes the slot registered for a call that could not be sent.
+///
+/// Safe to call unconditionally between a successful registration and a
+/// failed send: no message was delivered, so no reply can have arrived, and no
+/// other thread of the task can own a slot meanwhile.
+pub fn cancel_reply(task_id: TaskId) {
+    let _ = REPLIES.lock().slots.remove(&task_id);
+}
+
+fn wait_for_reply_deadline(
+    task_id: TaskId,
+    waiting_on: TaskId,
+    deadline_ns: Option<u64>,
+) -> Option<IpcMessage> {
     let waitq = {
         let mut registry = REPLIES.lock();
         let slot = registry.slots.entry(task_id).or_insert_with(|| ReplySlot {
@@ -84,17 +180,18 @@ pub fn wait_for_reply(task_id: TaskId, waiting_on: TaskId) -> IpcMessage {
             },
             waiting_on: Some(waiting_on),
         });
-        slot.waiting_on = Some(waiting_on); // Should never happen : a task cannot be both sync-waiting
-                                            // and have an async ring pending on the same slot.
-        match &slot.target {
-            ReplyTarget::Sync { waitq, .. } => waitq.clone(),
-            ReplyTarget::AsyncRing { .. } => {
-                return epipe_reply();
-            }
-        }
+        let waitq = match &slot.target {
+            ReplyTarget::Sync { waitq, .. } => Arc::clone(waitq),
+            // An async-ring call owns this slot (`register_ring_call`): a
+            // synchronous wait must neither overwrite its `waiting_on` nor
+            // remove it below.
+            ReplyTarget::AsyncRing { .. } => return Some(epipe_reply()),
+        };
+        slot.waiting_on = Some(waiting_on);
+        waitq
     };
 
-    let msg = waitq.wait_until(|| {
+    let msg = waitq.wait_until_deadline(deadline_ns, || {
         // P2 fix: check for pending signals to avoid livelock.
         if crate::process::signal::has_pending_signals() {
             return Some(epipe_reply());
@@ -110,7 +207,17 @@ pub fn wait_for_reply(task_id: TaskId, waiting_on: TaskId) -> IpcMessage {
     });
 
     let mut registry = REPLIES.lock();
-    registry.slots.remove(&task_id);
+    // Only the synchronous slot created for this wait may be removed: an
+    // async-ring call registered in the meantime owns its slot.
+    if matches!(
+        registry.slots.get(&task_id),
+        Some(ReplySlot {
+            target: ReplyTarget::Sync { .. },
+            ..
+        })
+    ) {
+        registry.slots.remove(&task_id);
+    }
     msg
 }
 
@@ -127,8 +234,13 @@ pub fn register_ring_call(
     ring_id: u64,
     user_data: u64,
     reply_buf: u64,
-) {
+) -> Result<(), DeliverError> {
     let mut registry = REPLIES.lock();
+    if registry.slots.contains_key(&caller) {
+        // Never replace a slot: a pending synchronous call would lose its
+        // reply, and two ring calls would leave one of them never completed.
+        return Err(DeliverError::NoPendingCall);
+    }
     registry.slots.insert(
         caller,
         ReplySlot {
@@ -140,6 +252,7 @@ pub fn register_ring_call(
             waiting_on: Some(waiting_on),
         },
     );
+    Ok(())
 }
 
 pub fn cancel_replies_waiting_on(dead_task: TaskId) {
@@ -179,6 +292,25 @@ pub fn cancel_replies_waiting_on(dead_task: TaskId) {
     }
 }
 
+/// Removes the reply slot owned by a task that is exiting.
+///
+/// A slot is keyed by the waiting task. Task identifiers are never reused, so
+/// a slot left behind by a dead waiter would leak forever, and a stale entry
+/// could later be matched by a forged reply carrying that identifier.
+pub fn cancel_replies_of(dead_task: TaskId) {
+    let slot = REPLIES.lock().slots.remove(&dead_task);
+    if let Some(slot) = slot {
+        match slot.target {
+            ReplyTarget::Sync { waitq, .. } => {
+                waitq.wake_all();
+            }
+            ReplyTarget::AsyncRing {
+                ring_id, user_data, ..
+            } => push_completion_for_ring_by_id(ring_id, user_data, -32, 0),
+        }
+    }
+}
+
 /// Error returned by [`deliver_reply`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliverError {
@@ -214,7 +346,7 @@ pub fn check_authorization(responder: TaskId, target: TaskId) -> Result<(), Deli
 ///
 /// `responder` must match the `waiting_on` server recorded when the target
 /// issued its call (`SYS_IPC_CALL` records the port owner). Replies from
-/// any other task are rejected with [`DeliverError::NotResponder`] —
+/// any other task are rejected with [`DeliverError::NotResponder`] :
 /// otherwise any process able to guess a blocked task id could inject
 /// forged responses into its RPCs.
 pub fn deliver_reply(
@@ -240,9 +372,29 @@ pub fn deliver_reply(
             msg: slot_msg,
             waitq,
         } => {
+            // A second reply from the same server must not overwrite the
+            // first one (and its waiter would not be woken twice).
+            if slot_msg.is_some() {
+                return Err(DeliverError::NoPendingCall);
+            }
             slot_msg.replace(msg);
             let wq = waitq.clone();
             drop(registry);
+            if crate::trace::enabled(crate::trace::category::IPC_REPLY) {
+                crate::trace::record(
+                    crate::trace::category::IPC_REPLY,
+                    crate::trace::TraceKind::IpcReply,
+                    0,
+                    crate::trace::TraceTaskCtx {
+                        task_id: target.as_u64(),
+                        ..crate::trace::TraceTaskCtx::empty()
+                    },
+                    0,
+                    0,
+                    target.as_u64(),
+                    responder.as_u64(),
+                );
+            }
             wq.wake_one();
             Ok(())
         }

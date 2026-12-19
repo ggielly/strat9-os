@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Lock-free bounded message queue backed by [`crossbeam_queue::ArrayQueue`].
 //!
 //! Replaces the previous manual atomic-ring implementation with a safe,
@@ -59,6 +81,7 @@ unsafe impl Sync for LockFreeRing {}
 
 impl LockFreeRing {
     /// Default slot count.
+    #[allow(dead_code)] // Retained default ring capacity.
     const DEFAULT_CAPACITY: u32 = 256;
 
     /// Create a new ring with `slot_count` slots for messages up to
@@ -67,7 +90,11 @@ impl LockFreeRing {
         if slot_count == 0 || slot_size == 0 {
             return Err(RingError::InvalidParameters);
         }
-        let cap = slot_count.next_power_of_two() as usize;
+        // Reject capacities whose next power of two overflows u32 instead of
+        // panicking (debug) or wrapping to 0 (release).
+        let cap = slot_count
+            .checked_next_power_of_two()
+            .ok_or(RingError::InvalidParameters)? as usize;
         let queue = ArrayQueue::new(cap);
 
         // Allocate a minimal set of physical frames for IPC ring compat.
@@ -92,7 +119,8 @@ impl LockFreeRing {
     /// The maximum message size in bytes.
     #[inline]
     pub fn slot_size(&self) -> u32 {
-        self.slot_limit as u32
+        // Saturate instead of silently truncating on 64-bit hosts.
+        self.slot_limit.min(u32::MAX as usize) as u32
     }
 
     /// Physical addresses of the backing frames (for IPC ring compat).
@@ -119,6 +147,10 @@ impl LockFreeRing {
     pub fn read(&self, buf: &mut [u8]) -> Result<usize, RingError> {
         let msg = self.queue.pop().ok_or(RingError::Empty)?;
         if msg.len() > buf.len() {
+            // Do not lose the message: return it to the queue.  If a producer
+            // refilled the slot meanwhile the push hands the message back and
+            // it is unavoidably dropped.
+            let _ = self.queue.push(msg);
             return Err(RingError::BufferTooSmall);
         }
         buf[..msg.len()].copy_from_slice(&msg);
@@ -158,6 +190,8 @@ impl LockFreeRing {
         match self.queue.pop() {
             Some(msg) => {
                 if msg.len() > buf.len() {
+                    // Same as read(): never consume a message we cannot copy.
+                    let _ = self.queue.push(msg);
                     return Err(RingError::BufferTooSmall);
                 }
                 buf[..msg.len()].copy_from_slice(&msg);
@@ -241,12 +275,10 @@ impl IpcNotification for LockFreeRing {
             }
             core::hint::spin_loop();
         }
-        loop {
-            if self.has_data() {
-                return Ok(());
-            }
-            crate::process::block_current_task();
-        }
+        // No wakeup source is wired for this transport: notify_consumer_raw()
+        // is a no-op, so blocking here could sleep forever (lost wakeup).
+        // Fail instead of hanging the task.
+        Err(IpcError::WouldBlock)
     }
 }
 

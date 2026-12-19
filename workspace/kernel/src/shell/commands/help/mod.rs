@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Help command implementation
 use crate::{shell::ShellError, shell_println};
 use alloc::string::String;
@@ -86,6 +108,7 @@ pub fn cmd_help(_args: &[String]) -> Result<(), ShellError> {
     shell_println!("");
     shell_println!("-- Scheduler --");
     shell_println!("  scheduler debug|class|metrics|dump|policy ... ");
+    shell_println!("  profile start [interval]|stop|clear|stats|dump [n]");
 
     shell_println!("");
     shell_println!("-- Graphics --");
@@ -95,6 +118,7 @@ pub fn cmd_help(_args: &[String]) -> Result<(), ShellError> {
     shell_println!("");
     shell_println!("-- Testing --");
     shell_println!("  test_pid | test_syscalls | test_mem | test_mem_stressed | test_mem_region | test_mem_region_proc | test_exec");
+    shell_println!("  test_gui_mem | test_gui_authority | test_gui_display - GUI audits");
     shell_println!("  wasm-run <path>   - Run a WASM application");
     shell_println!("  trace mem ...     - Memory trace control");
     shell_println!("");

@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 use super::*;
 use core::sync::atomic::{AtomicBool, AtomicU64};
 
@@ -40,6 +62,33 @@ pub fn timer_tick() {
 
     if cpu_is_valid(cpu_idx) {
         CPU_TOTAL_TICKS[cpu_idx].fetch_add(1, Ordering::Relaxed);
+        // Attribute this tick exactly once, lock-free. Must stay in lockstep
+        // with CPU_TOTAL_TICKS: these counters feed `1 - idle/total`, so any
+        // lost or double-counted tick skews `top`'s CPU usage.
+        match CPU_CLASS[cpu_idx].load(Ordering::Relaxed) {
+            CPU_CLASS_IDLE => {
+                CPU_IDLE_TICKS[cpu_idx].fetch_add(1, Ordering::Relaxed);
+            }
+            CPU_CLASS_RT => {
+                CPU_RT_RUNTIME_TICKS[cpu_idx].fetch_add(1, Ordering::Relaxed);
+            }
+            // Fair, and the brief UNKNOWN window before the first pick
+            // (booting counts as busy, which is accurate).
+            _ => {
+                CPU_FAIR_RUNTIME_TICKS[cpu_idx].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        // Per-task CPU time: one tick for the task this CPU is running.
+        // `CPU_CURRENT_TICKS` is published by the scheduler at every switch and
+        // re-published before the outgoing `Arc` can be dropped, so the pointer
+        // is valid for as long as it is reachable from this CPU.
+        let ticks_ptr = CPU_CURRENT_TICKS[cpu_idx].load(Ordering::Acquire);
+        if ticks_ptr != 0 {
+            // SAFETY: see above; the slot is only written by this CPU's
+            // scheduler, and republished on switch.
+            unsafe { (*(ticks_ptr as *const AtomicU64)).fetch_add(1, Ordering::Relaxed) };
+        }
     }
 
     // BSP wall-clock: ALWAYS advance, regardless of any lock state.
@@ -153,49 +202,31 @@ pub(super) fn check_wake_deadlines(current_time_ns: u64) {
 
         for id in to_wake.iter().copied().take(count) {
             if let Some(blocked_task) = blocked.remove(&id) {
-                blocked_task.wake_deadline_ns.store(0, Ordering::Relaxed);
+                blocked_task.end_block();
+                if crate::trace::enabled(crate::trace::category::SCHED_WAKE) {
+                    crate::trace::record(
+                        crate::trace::category::SCHED_WAKE,
+                        crate::trace::TraceKind::SchedWake,
+                        0,
+                        crate::trace::TraceTaskCtx::from_task(blocked_task.as_ref()),
+                        0,
+                        0,
+                        blocked_task.id.as_u64(),
+                        0,
+                    );
+                }
+                // Keep the deadline so a contended re-insert below still wakes
+                // on a later tick; clearing it here would strand a deadline-only
+                // sleeper (e.g. nanosleep, which has no wait queue) forever.
+                let deadline = blocked_task.wake_deadline_ns.swap(0, Ordering::Relaxed);
                 blocked_task.set_state(TaskState::Ready);
 
                 // --- CPU placement: prefer last_cpu, then home_cpu ---
                 let last = blocked_task.last_cpu.load(Ordering::Relaxed);
                 let home = blocked_task.home_cpu.load(Ordering::Relaxed);
-                let n = active_cpu_count();
-                let cpu = if last < n {
-                    // Use try_lock to avoid blocking in IRQ context.
-                    let last_ok = LOCAL_SCHEDULERS[last]
-                        .try_lock_no_irqsave()
-                        .and_then(|guard| {
-                            let ok = guard
-                                .as_ref()
-                                .map(|c| c.class_rqs.runnable_len() <= 2)
-                                .unwrap_or(false);
-                            drop(guard);
-                            Some(ok)
-                        })
-                        .unwrap_or(false);
-                    if last_ok {
-                        last
-                    } else if home < n {
-                        home
-                    } else {
-                        0
-                    }
-                } else if home < n {
-                    home
-                } else {
-                    0
-                };
-                let class = {
-                    use crate::process::sched::SchedClassId;
-                    match blocked_task.sched_policy() {
-                        crate::process::sched::SchedPolicy::RealTimeRR { .. }
-                        | crate::process::sched::SchedPolicy::RealTimeFifo { .. } => {
-                            SchedClassId::RealTime
-                        }
-                        crate::process::sched::SchedPolicy::Fair(_) => SchedClassId::Fair,
-                        crate::process::sched::SchedPolicy::Idle => SchedClassId::Idle,
-                    }
-                };
+                // IRQ context: non-blocking placement that never selects an
+                // offline/sparse slot.
+                let cpu = super::placement_cpu_try(last, home);
                 // Use try_lock to avoid blocking in IRQ context. If the target
                 // CPU's LOCAL lock is contended, re-insert the task into
                 // BLOCKED_TASKS so it will be retried on the next tick.
@@ -203,13 +234,14 @@ pub(super) fn check_wake_deadlines(current_time_ns: u64) {
                     Some(mut guard) => {
                         lockdep_acquire(LockRank::Local, Some(cpu));
                         if let Some(ref mut local_cpu) = *guard {
+                            let class = local_cpu.class_table.class_for_task(&blocked_task);
                             local_cpu.class_rqs.enqueue(class, blocked_task);
                             local_cpu.need_resched = true;
                             if cpu != my_cpu && cpu_is_valid(cpu) {
                                 ipi_targets[cpu] = true;
                             }
                         } else {
-                            // CPU slot not initialized — drop the task.
+                            // CPU slot not initialized : drop the task.
                             if drop_count < BATCH {
                                 deferred_drops[drop_count] = Some(blocked_task);
                                 drop_count += 1;
@@ -219,9 +251,13 @@ pub(super) fn check_wake_deadlines(current_time_ns: u64) {
                         drop(guard);
                     }
                     None => {
-                        // LOCAL lock contended — re-insert into BLOCKED_TASKS
+                        // LOCAL lock contended : re-insert into BLOCKED_TASKS
                         // so the next tick retries this wake.
+                        blocked_task
+                            .wake_deadline_ns
+                            .store(deadline, Ordering::Relaxed);
                         blocked_task.set_state(TaskState::Blocked);
+                        blocked_task.begin_block();
                         blocked.insert(id, blocked_task);
                     }
                 }
@@ -247,6 +283,17 @@ pub(super) fn check_wake_deadlines(current_time_ns: u64) {
 /// Get the current tick count
 pub fn ticks() -> u64 {
     TICK_COUNT.load(Ordering::Relaxed)
+}
+
+/// Monotonic nanosecond clock shared by every CPU.
+///
+/// This is the clock for scheduling decisions, wake deadlines and userspace
+/// timeouts. Unlike [`ticks`] (advanced only by the BSP), it is derived from a
+/// system-wide counter (invariant TSC on x86_64, the `time` CSR on RISC-V), so
+/// a stalled or busy BSP cannot freeze time for the other CPUs.
+#[inline]
+pub fn now_ns() -> u64 {
+    crate::arch::timer::monotonic_ns()
 }
 
 /// Get a list of all tasks in the system (for timer checking).

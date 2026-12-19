@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Exact UCS-2 paths for the subset of filenames representable by the boot ABI.
 use strat9_abi::boot::validate_module_name;
 
@@ -37,8 +59,23 @@ impl ModuleFileName {
         &self.path[..PREFIX.len() + self.len + 1]
     }
 
+    /// True when this is the required init executable, in any FAT case.
+    pub fn is_init(&self) -> bool {
+        let name = self.as_str();
+        name.eq_ignore_ascii_case("init") || name.eq_ignore_ascii_case("strate-init")
+    }
+
+    /// ABI name. Init candidates are canonicalised to lowercase because the
+    /// kernel looks them up exactly as `init` / `strate-init`; other module
+    /// names keep the case the firmware reported.
     pub fn abi_name(&self) -> [u8; 64] {
-        self.name
+        let mut name = self.name;
+        if self.is_init() {
+            for byte in name.iter_mut() {
+                *byte = byte.to_ascii_lowercase();
+            }
+        }
+        name
     }
 
     pub fn as_str(&self) -> &str {

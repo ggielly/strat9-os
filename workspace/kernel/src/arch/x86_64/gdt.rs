@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Global Descriptor Table (GDT) for Strat9-OS
 //!
 //! Sets up the GDT with kernel code/data segments, user segments for SYSRET,
@@ -24,7 +46,7 @@ use core::{
 };
 use x86_64::{
     instructions::{
-        segmentation::{Segment, CS, DS, SS},
+        segmentation::{Segment, CS, DS, ES, FS, SS},
         tables::load_tss,
     },
     structures::gdt::{Descriptor, GlobalDescriptorTable, SegmentSelector},
@@ -72,6 +94,12 @@ pub fn init_cpu(cpu_index: usize) {
         cpu_index,
         crate::arch::x86_64::percpu::MAX_CPUS,
     );
+    // Idempotent: the GDT is stored per-CPU and the TSS Busy bit is set by
+    // `load_tss`. Re-running `init_cpu` for an already-initialized index would
+    // reload a TSS descriptor that's already Busy and #GP. Bail out early.
+    if SELECTORS_INIT[cpu_index].load(Ordering::Acquire) {
+        return;
+    }
     // SAFETY: Called during init (BSP) or AP bring-up before interrupts are enabled on that CPU.
     unsafe {
         let gdt = &mut *GDT[cpu_index].as_mut_ptr();
@@ -83,15 +111,11 @@ pub fn init_cpu(cpu_index: usize) {
         let kernel_data = gdt.append(Descriptor::kernel_data_segment());
 
         // Index 3: User Code 32-bit dummy (0x18)
-        // SYSRET requires this slot to exist. We create a 32-bit code segment
-        // with DPL=3 that is never actually used for execution.
-        // Descriptor bits: Present | DPL=3 | Code segment | Readable | 32-bit
-        let user_code32_bits: u64 = (1 << 47)       // Present
-            | (3 << 45)                               // DPL = 3
-            | (1 << 44)                               // S = 1 (code/data)
-            | (1 << 43)                               // Executable
-            | (1 << 41)                               // Readable
-            | (1 << 54); // D = 1 (32-bit default)
+        // SYSRET requires this slot to exist and to be a *flat 4 GiB* 32-bit
+        // code segment (G=1, limit 0xFFFFF, Accessed=1, L=0, D=1, DPL=3).
+        // A zero-limit/non-flat entry would #GP on the first SYSRETQ or on a
+        // explicit `mov CS, 0x1B` load.
+        let user_code32_bits: u64 = 0x00CF_FA00_0000_FFFF;
         let user_code32 = gdt.append(Descriptor::UserSegment(user_code32_bits));
 
         // Index 4: User Data (0x20)
@@ -108,6 +132,15 @@ pub fn init_cpu(cpu_index: usize) {
         CS::set_reg(kernel_code);
         DS::set_reg(kernel_data);
         SS::set_reg(kernel_data);
+        // `load_unsafe` does not touch ES/FS/GS; they still reference the
+        // firmware/UEFI GDT. In long mode their bases are taken from MSRs
+        // (FS/GS) or forced to 0 (ES/DS/SS), so a stale *selector* is benign,
+        // but reload ES/FS to a known kernel data selector to avoid any
+        // descriptor-dependent access (#GP on the first ES-relative string op).
+        // GS keeps its per-CPU base (IA32_GS_BASE); only the selector is
+        // refreshed : the base is MSR-controlled and must not be clobbered.
+        ES::set_reg(kernel_data);
+        FS::set_reg(kernel_data);
 
         // Load TSS into task register
         load_tss(tss_sel);
@@ -124,9 +157,7 @@ pub fn init_cpu(cpu_index: usize) {
 
         // Raw e9 output : e9_println! with format_args hangs before IDT is loaded.
         for &b in b"GDT init OK\n" {
-            unsafe {
-                core::arch::asm!("out 0xe9, al", in("al") b, options(nomem, nostack));
-            }
+            core::arch::asm!("out 0xe9, al", in("al") b, options(nomem, nostack));
         }
     }
 }
@@ -166,8 +197,27 @@ pub fn star_msr_value() -> u64 {
 
 /// Performs the selectors for operation.
 fn selectors_for(cpu_index: usize) -> Selectors {
+    assert!(
+        cpu_index < crate::arch::x86_64::percpu::MAX_CPUS,
+        "GDT selectors_for: cpu_index {} >= MAX_CPUS {}",
+        cpu_index,
+        crate::arch::x86_64::percpu::MAX_CPUS,
+    );
     if !SELECTORS_INIT[cpu_index].load(Ordering::Acquire) {
-        panic!("GDT selectors for CPU{} not initialized", cpu_index);
+        // The early `gdt::init()` writes into the pre-paging mapping. After
+        // the kernel address space is remapped, this bookkeeping flag can be
+        // read as zero even though the GDT is loaded and working (observed on
+        // the X13 when the init ELF is built). The descriptor layout is fixed
+        // by `init_cpu`, so fall back to the known selector values instead of
+        // panicking.
+        return Selectors {
+            kernel_code: SegmentSelector(0x08),
+            kernel_data: SegmentSelector(0x10),
+            user_code32: SegmentSelector(0x18),
+            user_data: SegmentSelector(0x20),
+            user_code64: SegmentSelector(0x28),
+            tss: SegmentSelector(0x30),
+        };
     }
     // SAFETY: Initialized in init_cpu and stored for 'static lifetime.
     unsafe { *SELECTORS[cpu_index].as_ptr() }

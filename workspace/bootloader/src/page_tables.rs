@@ -1,13 +1,42 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Bounded page-table construction, also usable with ordinary host memory.
 use crate::{
-    boot_plan::{DirectMapPlan, GIB, INITIAL_ALLOCATION_LIMIT},
+    boot_plan::{DirectMapPlan, GIB, HHDM_PML4_START, INITIAL_ALLOCATION_LIMIT, MAX_DIRECT_MAP},
     elf::{Elf64Info, KERNEL_VIRT_BASE, MAX_KERNEL_IMAGE_SIZE},
     memory_map::{page_allocation_size, PhysicalRange, PAGE_SIZE},
 };
 
 pub const FRAMEBUFFER_BASE: u64 = 0xFFFF_DEAD_0000_0000;
 pub const ENVIRONMENT_BASE: u64 = 0xFFFF_BEEF_0000_0000;
-pub const HHDM_OFFSET: u64 = 0xFFFF_FF00_0000_0000;
+/// Higher-half direct map: PML4[HHDM_PML4_START].
+pub const HHDM_OFFSET: u64 = 0xFFFF_0000_0000_0000 + (HHDM_PML4_START << 39);
+
+// The direct map must end exactly at the kernel PML4 slot, and the fixed
+// framebuffer/environment windows must stay outside it.
+const _: () = assert!(HHDM_OFFSET + MAX_DIRECT_MAP == 0xFFFF_FF80_0000_0000);
+const _: () = assert!(FRAMEBUFFER_BASE < HHDM_OFFSET);
+const _: () = assert!(ENVIRONMENT_BASE < HHDM_OFFSET);
 const HUGE_PAGE: u64 = 0x20_0000;
 const PRESENT: u64 = 1;
 const WRITABLE: u64 = 1 << 1;
@@ -58,6 +87,10 @@ pub struct MappingPlan<'a> {
     /// The complete GOP aperture, not just visible pixels.
     pub framebuffer: PhysicalRange,
     pub environment: PhysicalRange,
+    /// Pages deliberately left unmapped in both the identity and HHDM windows
+    /// (e.g. the guard page below the kernel transition stack). They must be
+    /// reserved by the memory map so the kernel never expects to access them.
+    pub guards: &'a [PhysicalRange],
 }
 
 impl MappingPlan<'_> {
@@ -157,6 +190,21 @@ impl MappingPlan<'_> {
                 return Err("mapping lies outside the prepared direct map");
             }
         }
+        for guard in self.guards {
+            if guard.size == 0
+                || guard.base % PAGE_SIZE != 0
+                || guard.size % PAGE_SIZE != 0
+                || !self.direct_map.covers(*guard)
+            {
+                return Err("invalid guard page range");
+            }
+            if [kernel, loader, fb, env]
+                .into_iter()
+                .any(|range| overlaps(*guard, range))
+            {
+                return Err("guard page overlaps a required mapping");
+            }
+        }
         if loader.size == 0
             || overlaps(kernel, loader)
             || overlaps(kernel, fb)
@@ -182,6 +230,7 @@ impl MappingPlan<'_> {
         };
         // Keep low memory granular for fixed MTRRs and the later AP trampoline.
         physical == 0
+            || self.guards.iter().any(|guard| overlaps(chunk, *guard))
             || self.cache_flags(chunk).is_none()
             || overlaps(chunk, self.kernel_range().expect("validated kernel"))
             || (identity
@@ -268,7 +317,7 @@ impl Tables<'_> {
         let entry = self.words[table + slot];
         if entry == 0 {
             let child = self.allocate()?;
-            self.words[table + slot] = self.base + child as u64 * 8 | PRESENT | WRITABLE;
+            self.words[table + slot] = (self.base + child as u64 * 8) | PRESENT | WRITABLE;
             Ok(child)
         } else if entry & HUGE != 0 {
             Err("page-table collision with huge leaf")
@@ -329,6 +378,7 @@ pub fn build_page_tables(
         ]
         .into_iter()
         .any(|range| overlaps(area, range))
+        || plan.guards.iter().any(|guard| overlaps(area, *guard))
     {
         return Err("invalid page-table allocation");
     }
@@ -342,6 +392,21 @@ pub fn build_page_tables(
         for physical in (0..plan.direct_map.end()).step_by(HUGE_PAGE as usize) {
             if plan.split_direct_leaf(physical, identity) {
                 for page in (physical..physical + HUGE_PAGE).step_by(PAGE_SIZE as usize) {
+                    // Never map the null page in the identity window: a kernel
+                    // null dereference must fault instead of silently hitting
+                    // low memory. The AP trampoline only needs 0x8000.
+                    if identity && page == 0 {
+                        continue;
+                    }
+                    // Guard pages stay unmapped in both windows so an
+                    // overflow faults instead of corrupting adjacent memory.
+                    if plan
+                        .guards
+                        .iter()
+                        .any(|guard| page >= guard.base && page < guard.base.saturating_add(guard.size))
+                    {
+                        continue;
+                    }
                     tables.map(
                         offset + page,
                         page,

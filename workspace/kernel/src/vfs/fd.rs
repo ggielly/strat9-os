@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! File Descriptor Table (per-process).
 //!
 //! Each process has its own FD table mapping integers (0, 1, 2...) to open files.
@@ -135,7 +157,11 @@ impl FileDescriptorTable {
     }
 
     /// Replace the open flags on an fd (for fcntl F_SETFL).
-    /// Creates a new OpenFile with updated flags, preserving scheme/file_id/etc.
+    ///
+    /// Mutates the existing `OpenFile` in place: the offset, cached size and
+    /// the scheme-side handle must survive a flag change. Rebuilding the
+    /// `OpenFile` would drop the old one and close the underlying file while
+    /// the new descriptor still refers to the same `file_id`.
     pub fn replace_open_flags(
         &mut self,
         fd: u32,
@@ -146,16 +172,7 @@ impl FileDescriptorTable {
             return Err(SyscallError::BadHandle);
         }
         let desc = self.fds[fd_usize].as_mut().ok_or(SyscallError::BadHandle)?;
-        let old = desc.file.clone();
-        let new_file = Arc::new(OpenFile::new(
-            old.scheme().clone(),
-            old.file_id(),
-            alloc::string::String::from(old.path()),
-            new_flags,
-            old.flags(),
-            None,
-        ));
-        desc.file = new_file;
+        desc.file.set_open_flags(new_flags);
         Ok(())
     }
 
@@ -246,21 +263,30 @@ impl FileDescriptorTable {
     }
 
     /// Duplicate `old_fd` onto `new_fd` (dup2 semantics).
-    pub fn duplicate_to(&mut self, old_fd: u32, new_fd: u32) -> Result<u32, SyscallError> {
+    ///
+    /// Returns the `OpenFile` previously stored at `new_fd`, if any. The
+    /// caller must drop it *after* releasing the table lock: its `Drop` may
+    /// close a scheme handle and block.
+    pub fn duplicate_to(
+        &mut self,
+        old_fd: u32,
+        new_fd: u32,
+    ) -> Result<Option<Arc<OpenFile>>, SyscallError> {
         let file = self.get(old_fd)?;
         if old_fd == new_fd {
-            return Ok(new_fd);
+            return Ok(None);
         }
         let new_idx = new_fd as usize;
         if new_idx >= self.fds.len() {
             self.fds.resize(new_idx + 1, None);
         }
+        let replaced = self.fds[new_idx].take().map(|desc| desc.file);
         self.fds[new_idx] = Some(FileDescriptor::new(file));
         if new_idx == self.next_fd_hint {
             self.next_fd_hint = self.next_fd_hint.saturating_add(1);
             self.advance_next_fd_hint();
         }
-        Ok(new_fd)
+        Ok(replaced)
     }
 
     /// Close all file descriptors (process exit).
@@ -269,18 +295,32 @@ impl FileDescriptorTable {
         self.next_fd_hint = 0;
     }
 
+    /// Detach every descriptor and return them.
+    ///
+    /// The caller must drop the result *after* releasing the table lock:
+    /// dropping an `OpenFile` may close a scheme handle and block.
+    pub fn take_all(&mut self) -> Vec<Option<FileDescriptor>> {
+        self.next_fd_hint = 0;
+        core::mem::take(&mut self.fds)
+    }
+
     /// Close all file descriptors with CLOEXEC flag (execve cleanup).
-    pub fn close_cloexec(&mut self) {
+    ///
+    /// Returns the detached files so the caller can drop them outside the
+    /// table lock.
+    pub fn close_cloexec(&mut self) -> Vec<Arc<OpenFile>> {
+        let mut dropped = Vec::new();
         for (i, fd) in self.fds.iter_mut().enumerate() {
-            if let Some(desc) = fd {
-                if desc.cloexec {
-                    *fd = None;
-                    if i < self.next_fd_hint {
-                        self.next_fd_hint = i;
-                    }
+            if fd.as_ref().map(|d| d.cloexec).unwrap_or(false) {
+                if let Some(desc) = fd.take() {
+                    dropped.push(desc.file);
+                }
+                if i < self.next_fd_hint {
+                    self.next_fd_hint = i;
                 }
             }
         }
+        dropped
     }
 
     /// Clone this FD table (fork semantics).

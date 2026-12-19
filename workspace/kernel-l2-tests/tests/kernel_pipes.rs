@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! L2 : Kernel pipes (verbatim code): FIFO semantics, EOF, EPIPE, EAGAIN,
 //! ring wraparound, and the PipeScheme registry.
 //!
@@ -10,7 +32,7 @@ use std::sync::Arc;
 use kernel_l2_tests::{
     sync::SpinLock,
     syscall::error::SyscallError as SyscallErrorAlias,
-    vfs::pipe::{Pipe, PipeScheme},
+    vfs::pipe::{Pipe, PipeScheme, PIPE_BUF_SIZE},
 };
 
 // ===========================================================================
@@ -59,31 +81,30 @@ fn pipe_empty_write_is_noop() {
 }
 
 // ===========================================================================
-// Ring wraparound: PIPE_BUF_SIZE = 4096
+// Ring wraparound at capacity
 // ===========================================================================
 
 #[test]
-fn pipe_ring_positions_wrap_modulo_4096() {
+fn pipe_ring_positions_wrap_modulo_capacity() {
     let p = Pipe::new();
-    const PIPE_BUF_SIZE: usize = 4096;
+    let chunk = vec![0xA7u8; 1024];
 
     // Fill completely, drain completely : twice : to force both positions
     // through the modulo boundary.
-    let chunk = vec![0xA7u8; 1024];
-    for _ in 0..4 {
-        assert_eq!(p.write(&chunk, true), Ok(1024));
+    for _ in 0..(PIPE_BUF_SIZE / chunk.len()) {
+        assert_eq!(p.write(&chunk, true), Ok(chunk.len()));
     }
     assert!(matches!(p.write(b"x", true), Err(SyscallErrorAlias::Again)));
 
-    let mut buf = vec![0u8; 4096];
-    assert_eq!(p.read(&mut buf, true), Ok(4096));
+    let mut buf = vec![0u8; PIPE_BUF_SIZE];
+    assert_eq!(p.read(&mut buf, true), Ok(PIPE_BUF_SIZE));
     assert!(buf.iter().all(|&b| b == 0xA7));
 
-    for _ in 0..4 {
-        assert_eq!(p.write(&chunk, true), Ok(1024));
+    for _ in 0..(PIPE_BUF_SIZE / chunk.len()) {
+        assert_eq!(p.write(&chunk, true), Ok(chunk.len()));
     }
-    let mut buf2 = vec![0u8; 4096];
-    assert_eq!(p.read(&mut buf2, true), Ok(4096));
+    let mut buf2 = vec![0u8; PIPE_BUF_SIZE];
+    assert_eq!(p.read(&mut buf2, true), Ok(PIPE_BUF_SIZE));
     assert!(buf2.iter().all(|&b| b == 0xA7), "wraparound corrupted data");
 }
 

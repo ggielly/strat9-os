@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Framebuffer text console (UEFI bootloader framebuffer + PSF font).
 //! https://en.wikipedia.org/wiki/PC_Screen_Font
 //!
@@ -17,9 +39,12 @@
 //! - `status_line` : Status bar kthread and rendering
 
 mod api;
+pub mod boot_progress;
 mod canvas;
+mod console_mode;
 mod cursor;
 mod debug_overlay;
+pub(crate) mod fastfb;
 mod font;
 mod panic_screen;
 mod scrollback;
@@ -30,6 +55,10 @@ mod writer;
 // Re-export everything that was previously public from the old monolithic vga.rs.
 pub use api::*;
 pub use canvas::Canvas;
+pub use console_mode::{
+    current as console_mode, is_lite, is_serial, present_min_ticks, select as select_console_mode,
+    ConsoleMode,
+};
 pub use types::*;
 pub use writer::VgaWriter;
 
@@ -45,7 +74,7 @@ pub use panic_screen::{init_panic_fb_globals, panic_draw_direct};
 #[macro_export]
 macro_rules! vga_print {
     ($($arg:tt)*) => {
-        if !$crate::debug_cfg::is_quiet() {
+        if !$crate::debug_cfg::is_quiet() && $crate::vasistas_state::kernel_fb_allowed() {
             $crate::arch::x86_64::vga::_print(format_args!($($arg)*));
         }
     };
@@ -56,13 +85,13 @@ macro_rules! vga_print {
 #[macro_export]
 macro_rules! vga_println {
     () => {
-        if !$crate::debug_cfg::is_quiet() {
+        if !$crate::debug_cfg::is_quiet() && $crate::vasistas_state::kernel_fb_allowed() {
             $crate::vga_print!("\n");
             $crate::arch::x86_64::vga::flush_display();
         }
     };
     ($($arg:tt)*) => {
-        if !$crate::debug_cfg::is_quiet() {
+        if !$crate::debug_cfg::is_quiet() && $crate::vasistas_state::kernel_fb_allowed() {
             $crate::vga_print!("{}\n", format_args!($($arg)*));
             $crate::arch::x86_64::vga::flush_display();
         }

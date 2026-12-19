@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! IVRS (I/O Virtualization Reporting Structure) : AMD IOMMU ACPI table.
 //!
 //! Defines the structures and parser for the ACPI IVRS table (signature `IVRS`),
@@ -427,7 +449,7 @@ impl<'a> IvhdDevEntryIter<'a> {
 /// Returns `(0, ...)` if the type is unknown.
 fn decode_dev_entry_type(
     raw_type: u8,
-    hdr: &RawDevEntryHdr,
+    _hdr: &RawDevEntryHdr,
     ptr: *const u8,
 ) -> (usize, bool, u8, Option<u16>) {
     match raw_type {

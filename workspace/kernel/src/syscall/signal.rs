@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Signal-related syscall handlers for Strat9-OS.
 
 use super::error::SyscallError;
@@ -39,7 +61,7 @@ pub fn sys_sigaction(signum: u64, act_ptr: u64, oact_ptr: u64) -> Result<u64, Sy
 
         if act_ptr != 0 {
             let user = UserSliceRead::new(act_ptr, mem::size_of::<SigActionRaw>())?;
-            let bytes = user.read_to_vec();
+            let bytes = user.read_to_vec()?;
             if bytes.len() != mem::size_of::<SigActionRaw>() {
                 return Err(SyscallError::InvalidArgument);
             }
@@ -118,7 +140,7 @@ pub fn sys_sigaltstack(ss_ptr: u64, old_ss_ptr: u64) -> Result<u64, SyscallError
         // If ss_ptr is not null, update the stack.
         if ss_ptr != 0 {
             let user = UserSliceRead::new(ss_ptr, 24)?;
-            let bytes = user.read_to_vec();
+            let bytes = user.read_to_vec()?;
             if bytes.len() != 24 {
                 return Err(SyscallError::InvalidArgument);
             }
@@ -421,7 +443,7 @@ pub fn sys_setitimer(
     // Set new value if provided
     if new_value_ptr != 0 {
         let user = UserSliceRead::new(new_value_ptr, mem::size_of::<ITimerVal>())?;
-        let bytes = user.read_to_vec();
+        let bytes = user.read_to_vec()?;
         if bytes.len() != mem::size_of::<ITimerVal>() {
             return Err(SyscallError::InvalidArgument);
         }
@@ -482,7 +504,7 @@ pub fn sys_rt_sigreturn(frame: &mut super::SyscallFrame) -> Result<u64, SyscallE
     let sig_frame_addr = user_rsp;
 
     let user = UserSliceRead::new(sig_frame_addr, frame_size)?;
-    let bytes = user.read_to_vec();
+    let bytes = user.read_to_vec()?;
     if bytes.len() != frame_size {
         return Err(SyscallError::Fault);
     }

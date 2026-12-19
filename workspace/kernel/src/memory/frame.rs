@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Physical frame allocator abstraction.
 //!
 //! ## MetaSlot (per-frame metadata, issue #38)
@@ -702,12 +724,44 @@ pub const fn metadata_size_for(ram_size: u64) -> u64 {
 
 static METADATA_BASE_VIRT: AtomicU64 = AtomicU64::new(0);
 static METADATA_FRAME_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Total RAM the array was planned for (diagnostics; kept even when the
+/// allocation fails so a late frame-metadata panic is self-explanatory).
+static METADATA_PLAN_TOTAL_RAM: AtomicU64 = AtomicU64::new(0);
+/// Byte size the array was planned for (diagnostics).
+static METADATA_PLAN_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Copy of the base written at initialization, kept apart from
+/// [`METADATA_BASE_VIRT`] as a corruption canary: a late panic that reports a
+/// zero base while this copy is non-zero proves that the live field (or the
+/// whole `.bss` page holding it) was overwritten after boot.
+static METADATA_INIT_BASE: AtomicU64 = AtomicU64::new(0);
+
+/// Snapshot of the frame-metadata state for diagnostics.
+///
+/// Returns `(base, frame_count, init_base, planned_total_ram, planned_bytes)`.
+/// `base == 0` means the array is unavailable; `init_base != 0` with
+/// `base == 0` means the live field was clobbered after initialization.
+pub fn metadata_snapshot() -> (u64, u64, u64, u64, u64) {
+    (
+        METADATA_BASE_VIRT.load(Ordering::Acquire),
+        METADATA_FRAME_COUNT.load(Ordering::Acquire),
+        METADATA_INIT_BASE.load(Ordering::Acquire),
+        METADATA_PLAN_TOTAL_RAM.load(Ordering::Acquire),
+        METADATA_PLAN_BYTES.load(Ordering::Acquire),
+    )
+}
+
+/// Shared metadata slot for MMIO/framebuffer/PCI BAR frames, which are above
+/// RAM and have no real per-frame metadata.
+static DUMMY_META: MetaSlot = MetaSlot::new();
 
 /// Initialize the global metadata array for all physical frames.
 pub fn init_metadata_array(total_ram: u64, boot_alloc: &mut BootAllocator) {
     crate::e9_mark!(b'X');
     let frame_count = (total_ram / PAGE_SIZE) + if total_ram % PAGE_SIZE == 0 { 0 } else { 1 };
     crate::e9_mark!(b'Y');
+    let bytes = frame_count * FRAME_META_SIZE as u64;
+    METADATA_PLAN_TOTAL_RAM.store(total_ram, Ordering::Release);
+    METADATA_PLAN_BYTES.store(bytes, Ordering::Release);
     if frame_count == 0 {
         METADATA_BASE_VIRT.store(0, Ordering::Release);
         METADATA_FRAME_COUNT.store(0, Ordering::Release);
@@ -725,15 +779,16 @@ pub fn init_metadata_array(total_ram: u64, boot_alloc: &mut BootAllocator) {
     // Function-pointer vtables (non-zero bits) remain FORBIDDEN until the
     // identity-vtable issue is fixed : enforced by keeping vtable = 0 on all
     // slots (MetaSlot::new) and by reset_with_free_list_meta.
-    let bytes = frame_count * FRAME_META_SIZE as u64;
     // Metadata is written immediately, before map_all_ram can extend the HHDM.
     // Verify actual reachability even when entered through another boot path.
-    let phys = match boot_alloc.try_alloc_accessible(bytes as usize, 64) {
+    let phys = match boot_alloc.try_alloc_accessible_topdown(bytes as usize, 64) {
         Some(p) => p.as_u64(),
         None => {
             // Cannot back the metadata: keep it disabled (get_meta_slot will
             // panic with a clear message rather than corrupt memory).
-            crate::serial_force_println!("[frame] metadata alloc failed: need {} bytes", bytes);
+            log::error!(
+                "[frame] metadata alloc failed: need {bytes} bytes (total_ram={total_ram:#x})"
+            );
             METADATA_BASE_VIRT.store(0, Ordering::Release);
             METADATA_FRAME_COUNT.store(0, Ordering::Release);
             return;
@@ -742,21 +797,19 @@ pub fn init_metadata_array(total_ram: u64, boot_alloc: &mut BootAllocator) {
     let virt = crate::memory::phys_to_virt(phys);
     crate::e9_mark!(b'w');
     // DEBUG: phys/virt of the array (LSB-first nibbles after 'P').
-    unsafe {
-        let mut shift = 0i32;
-        crate::e9_mark!(b'P');
-        while shift < 64 {
-            let nib = ((phys >> shift) & 0xF) as u8;
-            let c = if nib < 10 {
-                b'0' + nib
-            } else {
-                b'a' + nib - 10
-            };
-            crate::e9_mark!(c);
-            shift += 4;
-        }
-        crate::e9_mark!(b'\n');
+    let mut shift = 0i32;
+    crate::e9_mark!(b'P');
+    while shift < 64 {
+        let nib = ((phys >> shift) & 0xF) as u8;
+        let c = if nib < 10 {
+            b'0' + nib
+        } else {
+            b'a' + nib - 10
+        };
+        crate::e9_mark!(c);
+        shift += 4;
     }
+    crate::e9_mark!(b'\n');
     // Zero the array so every slot starts as DEFAULT vtable / empty links.
     // Chunked + E9-progress: a silent hang here (bad backing region, wrong
     // mapping) would otherwise be invisible.
@@ -773,23 +826,23 @@ pub fn init_metadata_array(total_ram: u64, boot_alloc: &mut BootAllocator) {
     }
     crate::e9_mark!(b'v');
     // DEBUG: report where the array landed (raw E9, R=addr marker).
-    unsafe {
-        let mut shift = 0i32;
-        crate::e9_mark!(b'@');
-        while shift < 64 {
-            let nib = ((virt >> shift) & 0xF) as u8;
-            let c = if nib < 10 {
-                b'0' + nib
-            } else {
-                b'a' + nib - 10
-            };
-            crate::e9_mark!(c);
-            shift += 4;
-        }
-        crate::e9_mark!(b'\n');
+    let mut shift = 0i32;
+    crate::e9_mark!(b'@');
+    while shift < 64 {
+        let nib = ((virt >> shift) & 0xF) as u8;
+        let c = if nib < 10 {
+            b'0' + nib
+        } else {
+            b'a' + nib - 10
+        };
+        crate::e9_mark!(c);
+        shift += 4;
     }
+    crate::e9_mark!(b'\n');
     METADATA_BASE_VIRT.store(virt, Ordering::Release);
     METADATA_FRAME_COUNT.store(frame_count, Ordering::Release);
+    METADATA_INIT_BASE.store(virt, Ordering::Release);
+    log::info!("[frame] metadata ready: base={virt:#x} frames={frame_count} bytes={bytes}");
     crate::serial_force_println!(
         "[frame] metadata array @ {:#x} ({} frames, {} bytes)",
         virt,
@@ -861,10 +914,30 @@ pub fn invoke_vtable_on_last_ref(phys: PhysAddr) {
 pub fn get_meta_slot(phys: PhysAddr) -> &'static MetaSlot {
     let base = METADATA_BASE_VIRT.load(Ordering::Acquire);
     let frame_count = METADATA_FRAME_COUNT.load(Ordering::Acquire);
-    assert!(base != 0, "frame metadata array is not initialized");
+    if base == 0 {
+        // Self-explanatory panic: the frame metadata is required by the typed
+        // frame API (`Frame::allocate`, the buddy free lists, ...), so a zero
+        // base means the kernel cannot track frames. Report the plan recorded
+        // at boot and the corruption canary: `init_base != 0` with `base == 0`
+        // proves the live field was overwritten *after* initialization.
+        let init_base = METADATA_INIT_BASE.load(Ordering::Acquire);
+        let total_ram = METADATA_PLAN_TOTAL_RAM.load(Ordering::Acquire);
+        let bytes = METADATA_PLAN_BYTES.load(Ordering::Acquire);
+        panic!(
+            "frame metadata array is not initialized (phys={:#x}, \
+             frame_count={frame_count}, init_base={init_base:#x}, \
+             planned_total_ram={total_ram:#x}, planned_bytes={bytes})",
+            phys.as_u64()
+        );
+    }
 
     let pfn = phys.as_u64() / PAGE_SIZE;
-    assert!(pfn < frame_count, "frame metadata access out of bounds");
+    if pfn >= frame_count {
+        // MMIO / framebuffer / PCI BAR pages live above RAM and have no
+        // per-frame metadata. Return a shared dummy instead of panicking.
+        // (Real RAM pages must always be inside `frame_count`.)
+        return &DUMMY_META;
+    }
 
     let byte_offset = pfn as usize * FRAME_META_SIZE;
     // SAFETY: le tableau global couvre au moins `frame_count` entrées et reste

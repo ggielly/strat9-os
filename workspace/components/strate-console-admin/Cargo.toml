@@ -12,4 +12,5 @@ path = "src/main.rs"
 
 [dependencies]
 strat9-syscall = { path = "../syscall", features = ["userspace"] }
-strat9-abi = { path = "../../abi" }
+input-client = { path = "../input-client" }
+input-protocol = { path = "../input-protocol" }

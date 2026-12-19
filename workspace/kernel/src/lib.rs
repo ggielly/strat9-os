@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Strat9-OS Kernel (Bedrock)
 //!
 //! A minimal microkernel handling:
@@ -28,6 +50,7 @@ pub mod components;
 pub mod crypto;
 pub mod debug;
 pub mod debug_cfg;
+pub mod vasistas_state;
 
 pub mod async_io;
 pub mod dma;
@@ -37,15 +60,23 @@ pub mod hal;
 pub mod hardware;
 pub mod ipc;
 pub mod kaslr;
+pub mod log_ring;
 pub mod memory;
 pub mod namespace;
+pub mod power;
 pub mod process;
+pub mod profiling;
+pub mod rtc_math;
 pub mod shell;
 pub mod silo;
 pub mod sync;
 pub mod syscall;
 pub mod trace;
 pub mod vfs;
+
+/// Bare-metal virtualization s9vm (kernel mechanism).
+#[cfg(target_arch = "x86_64")]
+pub mod s9vm;
 
 // Re-export the kernel entry point from the boot module
 pub use boot::dtb_boot::kmain;
@@ -75,6 +106,7 @@ pub fn init_components(stage: component::InitStage) -> Result<(), component::Com
 
 use core::panic::PanicInfo;
 
+#[allow(dead_code)] // Retained bootstrap page-size constant.
 const PAGE_SIZE: u64 = 4096;
 const MAX_BOOT_MMAP_REGIONS_WORK: usize = strat9_abi::boot::MAX_BOOT_MEMORY_REGIONS;
 
@@ -103,18 +135,21 @@ const fn null_region() -> boot::entry::MemoryRegion {
 
 /// Performs the align down operation.
 #[inline]
+#[allow(dead_code)] // Retained address-alignment helper.
 const fn align_down(value: u64, align: u64) -> u64 {
     value & !(align - 1)
 }
 
 /// Performs the align up operation.
 #[inline]
+#[allow(dead_code)] // Retained address-alignment helper.
 const fn align_up(value: u64, align: u64) -> u64 {
     (value + align - 1) & !(align - 1)
 }
 
 /// Performs the virt or phys to phys operation.
 #[inline]
+#[allow(dead_code)] // Retained HHDM address conversion helper.
 const fn virt_or_phys_to_phys(addr: u64, hhdm: u64) -> u64 {
     if hhdm != 0 && addr >= hhdm {
         addr - hhdm
@@ -124,6 +159,7 @@ const fn virt_or_phys_to_phys(addr: u64, hhdm: u64) -> u64 {
 }
 
 /// Performs the reserve range in map operation.
+#[allow(dead_code)] // Retained boot memory-map reservation helper.
 fn reserve_range_in_map(
     map: &mut [boot::entry::MemoryRegion],
     len: &mut usize,
@@ -298,6 +334,20 @@ fn log_boot_module_magics(stage: &str) {
 /// Performs the log boot module magics operation.
 #[cfg(not(feature = "selftest"))]
 fn log_boot_module_magics(_stage: &str) {}
+
+/// Advances the on-screen pastel boot-progress bar at a milestone.
+///
+/// No-op before the framebuffer console is up (and on non-x86). The bar simply
+/// stops growing wherever the boot freezes, which locates the hang visually on
+/// a machine with no serial port.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn boot_bar(step: usize, label: &str) {
+    crate::arch::x86_64::vga::boot_progress::render(step, label);
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+fn boot_bar(_step: usize, _label: &str) {}
 
 /// Main kernel initialization - called by bootloader entry points
 pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
@@ -485,7 +535,6 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
     e9_mark!(b'k');
     boot::panic::install_default_panic_hooks();
     e9_mark!(b'l');
-    boot::symbols::init();
     e9_mark!(b'm');
 
     // Nice logo :D
@@ -577,6 +626,17 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
     // =============================================
     let hhdm = args.hhdm_offset;
     memory::set_hhdm_offset(hhdm);
+    // Resolve panic backtraces only after the physical-to-virtual HHDM mapping
+    // is known and the bootloader-provided ELF copy can be read safely.
+    boot::symbols::init();
+    {
+        let (loaded, count) = boot::symbols::status();
+        if loaded {
+            serial_println!("[init] kernel symbols: {} entries", count);
+        } else {
+            serial_println!("[init] kernel symbols: unavailable (stripped ELF?)");
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     if args.env_get("loader.paging") == Some("wx-uc-v1") {
         // No low EFI instruction is needed now. Revoke its executable alias
@@ -636,8 +696,53 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
             let k = (r.kind.0 as u8) + b'0';
             let base = r.base;
             let size = r.size;
+
+            crate::e9_mark!(b'R');
+            // base nibbles (low 5 bytes enough)
+            let mut shift = 0i32;
+            while shift < 40 {
+                let nib = ((base >> shift) & 0xF) as u8;
+                let c = if nib < 10 {
+                    b'0' + nib
+                } else {
+                    b'a' + nib - 10
+                };
+                crate::e9_mark!(c);
+                shift += 4;
+            }
+            crate::e9_mark!(b'/');
+            shift = 0;
+            while shift < 40 {
+                let nib = ((size >> shift) & 0xF) as u8;
+                let c = if nib < 10 {
+                    b'0' + nib
+                } else {
+                    b'a' + nib - 10
+                };
+                crate::e9_mark!(c);
+                shift += 4;
+            }
+            crate::e9_mark!(b'/');
+            crate::e9_mark!(k);
+            crate::e9_mark!(b'\n');
+
+            i += 1;
+        }
+    }
+    // DEBUG: dump regions 0..6 on the E9 port (raw, no format_args).
+    {
+        let mut i = 0usize;
+        while i < regions.len().min(16) {
+            let r = &regions[i];
+            // kind (ABI v5): 0=Null 1=Free 2=Reclaim 3=Reserved 4=Bad 5=AcpiNvs
+            let k = (r.kind.0 as u8) + b'0';
+            let base = r.base;
+            let size = r.size;
             unsafe {
-                crate::e9_mark!(b'R');
+                core::arch::asm!(
+                    "out 0xe9, al",
+                    in("al") b'R', options(nomem, nostack)
+                );
                 // base nibbles (low 5 bytes enough)
                 let mut shift = 0i32;
                 while shift < 40 {
@@ -647,10 +752,10 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
                     } else {
                         b'a' + nib - 10
                     };
-                    crate::e9_mark!(c);
+                    core::arch::asm!("out 0xe9, al", in("al") c, options(nomem, nostack));
                     shift += 4;
                 }
-                crate::e9_mark!(b'/');
+                core::arch::asm!("out 0xe9, al", in("al") b'/', options(nomem, nostack));
                 shift = 0;
                 while shift < 40 {
                     let nib = ((size >> shift) & 0xF) as u8;
@@ -659,12 +764,12 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
                     } else {
                         b'a' + nib - 10
                     };
-                    crate::e9_mark!(c);
+                    core::arch::asm!("out 0xe9, al", in("al") c, options(nomem, nostack));
                     shift += 4;
                 }
-                crate::e9_mark!(b'/');
-                crate::e9_mark!(k);
-                crate::e9_mark!(b'\n');
+                core::arch::asm!("out 0xe9, al", in("al") b'/', options(nomem, nostack));
+                core::arch::asm!("out 0xe9, al", in("al") k, options(nomem, nostack));
+                core::arch::asm!("out 0xe9, al", in("al") b'\n', options(nomem, nostack));
             }
             i += 1;
         }
@@ -748,7 +853,7 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
     crate::e9_mark!(b'F');
 
     // =============================================
-    // Stack switch: migrate off the 8 KB bootstrap stack
+    // Stack switch: migrate off the static bootstrap stack
     // =============================================
     // Inspired by Unikraft: allocate a proper kernel stack from the buddy
     // allocator and switch to it. The bootstrap stack is abandoned after
@@ -771,8 +876,10 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
             // Switch to the new stack via asm trampoline.
             // This abandons the 8 KB bootstrap stack.
             extern "C" {
+                #[allow(dead_code)] // Retained stack-switch assembly entry.
                 fn switch_stack(new_rsp: u64, entry: extern "C" fn() -> !) -> !;
             }
+            #[allow(dead_code)] // Retained stack-switch continuation entry.
             extern "C" fn stack_switch_entry() -> ! {
                 // We are now on the new 256 KB stack.
                 // The old bootstrap stack is abandoned.
@@ -811,10 +918,6 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
     // before VGA init so quiet_mode can suppress early debug output).
     boot::config::apply_kernel_config();
 
-    // Initialize the vmalloc arena (VM-backed large heap allocations)
-    memory::vmalloc::init();
-    serial_println!("[init] Vmalloc arena ready.");
-
     debug_assert!(
         !arch::interrupts_enabled(),
         "interrupts must be disabled after buddy allocator init"
@@ -822,6 +925,7 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
 
     boot_milestone!("Memory manager ready");
     arch::speaker::beep_phase(2);
+    boot_bar(1, "memory");
     log_boot_module_magics("post-buddy");
 
     // Sanity check: verify buddy allocator was initialized.
@@ -846,10 +950,31 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
     // VMware bootloader HHDM may be sparse, causing PF on new heap pages.
     memory::paging::map_all_ram(&mmap_work[..mmap_work_len]);
 
+    // Initialize the vmalloc arena (VM-backed large heap allocations).
+    // Must run after `paging::init`: the bootstrap mapping uses
+    // `map_page_kernel`, which refuses to run while paging is uninitialised.
+    memory::vmalloc::init();
+    serial_println!("[init] Vmalloc arena ready.");
+
+    // Console rendering mode: `console.mode=full|lite|serial` from the boot
+    // environment (see `/boot/strat9.cfg`). Selected before any framebuffer
+    // access so `serial` never touches the panel and `lite` skips the
+    // decorative boot art.
+    let console_mode = arch::x86_64::vga::select_console_mode(&args);
+    serial_println!(
+        "[init] Console mode: {} (console.mode={})",
+        console_mode.as_str(),
+        args.env_get("console.mode").unwrap_or("auto")
+    );
+
     // Framebuffer is often backed by MMIO memory outside RAM (e.g. around 0xFDxxxxxx),
     // or sometimes at the very end of RAM that might be missed by the bootloader's initial map.
     // Explicitly map its full range in HHDM for all later graphics access.
-    if args.framebuffer_addr != 0 && args.framebuffer_stride != 0 && args.framebuffer_height != 0 {
+    if console_mode != arch::x86_64::vga::ConsoleMode::Serial
+        && args.framebuffer_addr != 0
+        && args.framebuffer_stride != 0
+        && args.framebuffer_height != 0
+    {
         let fb_phys = if args.framebuffer_addr >= hhdm {
             args.framebuffer_addr - hhdm
         } else {
@@ -857,7 +982,11 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
         };
         let fb_size =
             (args.framebuffer_stride as u64).saturating_mul(args.framebuffer_height as u64);
-        memory::paging::ensure_identity_map_range(fb_phys, fb_size);
+        // Write-combining when PAT provides a WC slot: a firmware framebuffer
+        // is MMIO memory, and every pixel write to a UC mapping is a slow
+        // uncached store. The helper retypes an existing mapping if needed and
+        // falls back to UC when WC is unavailable.
+        memory::paging::ensure_framebuffer_range_wc(fb_phys, fb_size);
         serial_println!(
             "[init] Framebuffer mapped: phys=0x{:x} size={} bytes",
             fb_phys,
@@ -867,6 +996,7 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
     serial_println!("[init] Paging initialized.");
     boot_milestone!("Paging initialized");
     arch::speaker::beep_phase(3);
+    boot_bar(2, "paging");
 
     // =============================================
     // Phase 3: console output (VGA or serial fallback)
@@ -887,6 +1017,61 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
     );
     // Flush any log lines buffered before VGA was available.
     arch::vgabuf::vgabuf_flush_to_framebuffer();
+    // First point the framebuffer can show the bar; steps 1-2 already passed so
+    // it appears ~3/11 filled.
+    boot_bar(3, "console");
+
+    // Record the firmware framebuffer for the display subsystem. It is
+    // published later by `hardware::init()` only if no native driver
+    // (VirtIO/AMDGPU) takes over: early boot has no allocator yet, and the
+    // uncached fallback may need one to allocate a cached back-buffer.
+    if args.framebuffer_addr != 0
+        && args.framebuffer_width != 0
+        && args.framebuffer_height != 0
+        && args.framebuffer_stride != 0
+        && (args.framebuffer_bpp == 24 || args.framebuffer_bpp == 32)
+    {
+        let fb_phys = if args.framebuffer_addr >= hhdm {
+            args.framebuffer_addr - hhdm
+        } else {
+            args.framebuffer_addr
+        };
+        let fb_virt = memory::phys_to_virt(fb_phys) as usize;
+        let mask = |size: u8, shift: u8| -> u32 {
+            if size == 0 || size >= 32 {
+                0
+            } else {
+                ((1u32 << size) - 1) << shift
+            }
+        };
+        let format = crate::hardware::video::framebuffer::PixelFormat {
+            red_mask: mask(
+                args.framebuffer_red_mask_size,
+                args.framebuffer_red_mask_shift,
+            ),
+            red_shift: args.framebuffer_red_mask_shift,
+            green_mask: mask(
+                args.framebuffer_green_mask_size,
+                args.framebuffer_green_mask_shift,
+            ),
+            green_shift: args.framebuffer_green_mask_shift,
+            blue_mask: mask(
+                args.framebuffer_blue_mask_size,
+                args.framebuffer_blue_mask_shift,
+            ),
+            blue_shift: args.framebuffer_blue_mask_shift,
+            bits_per_pixel: args.framebuffer_bpp as u8,
+        };
+        if let Err(e) = crate::hardware::video::framebuffer::register_boot_framebuffer(
+            fb_virt,
+            args.framebuffer_width,
+            args.framebuffer_height,
+            args.framebuffer_stride,
+            format,
+        ) {
+            serial_println!("[init] Framebuffer source not published: {}", e);
+        }
+    }
     vga_println!("[OK] Paging initialized");
     vga_println!("[OK] Serial port initialized");
     vga_println!("[OK] Memory manager active");
@@ -993,24 +1178,31 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
         let bsp_apic_id = arch::apic::lapic_id();
         arch::percpu::init_boot_cpu(bsp_apic_id);
         arch::percpu::init_gs_base(0);
-        serial_println!("[init] SMP: booting secondary cores...");
-        vga_println!("[..] SMP: starting APs...");
+        if crate::debug_cfg::SMP_ENABLED {
+            serial_println!("[init] SMP: booting secondary cores...");
+            vga_println!("[..] SMP: starting APs...");
 
-        match arch::smp::init() {
-            Ok(count) => {
-                serial_println!("[init] SMP: {} core(s) online", count);
-                vga_println!("[OK] SMP: {} core(s) online", count);
+            match arch::smp::init() {
+                Ok(count) => {
+                    serial_println!("[init] SMP: {} core(s) online", count);
+                    vga_println!("[OK] SMP: {} core(s) online", count);
+                }
+                Err(e) => {
+                    serial_println!("[init] SMP init failed: {}", e);
+                    vga_println!("[WARN] SMP init failed: {}", e);
+                }
             }
-            Err(e) => {
-                serial_println!("[init] SMP init failed: {}", e);
-                vga_println!("[WARN] SMP init failed: {}", e);
-            }
+        } else {
+            serial_println!("[init] SMP disabled (debug_cfg::SMP_ENABLED=false), single CPU");
+            vga_println!("[..] SMP disabled, single CPU");
         }
     } else {
         arch::percpu::init_boot_cpu(0);
+        arch::percpu::init_gs_base(0);
     }
     boot_milestone!("APIC + SMP ready");
     arch::speaker::beep_phase(4);
+    boot_bar(8, "apic+smp");
 
     arch::keyboard::init();
     serial_println!("[init] PS/2 keyboard controller initialized.");
@@ -1075,6 +1267,7 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
     serial_println!("[trace][bsp] after init_scheduler");
     boot_milestone!("Scheduler + timer ready");
     arch::speaker::beep_phase(5);
+    boot_bar(9, "scheduler");
     vga_println!("[OK] Multitasking enabled");
 
     // =============================================
@@ -1105,6 +1298,7 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
     serial_println!("[init] Hardware components initialized.");
     vga_println!("[OK] Hardware components ready");
     boot_milestone!("Hardware drivers ready");
+    boot_bar(10, "drivers");
 
     #[cfg(feature = "selftest")]
     {
@@ -1210,6 +1404,18 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
         serial_println!("[init] Storage verification skipped (boot path)");
         vga_println!("[..] Storage verification skipped at boot");
 
+        // The early singleton can be lost when the kernel switches address
+        // space. Re-create it here (outside the ELF loader) so that
+        // `build_ring3_task` never allocates while the buddy allocator is
+        // already locked (that caused "Recursive allocation" panics).
+        serial_println!("****************************************");
+        serial_println!("*** ELF LOAD: kernel AS pre-init ***");
+        serial_println!("****************************************");
+        vga_println!("****************************************");
+        vga_println!("*** ELF LOAD: kernel AS pre-init ***");
+        vga_println!("****************************************");
+        memory::address_space::init_kernel_address_space();
+
         // Launch init through the VFS populated from the boot module table.
         let mut init_loaded = false;
 
@@ -1246,13 +1452,13 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
             // even when the formatted serial path is unavailable.
             for module in boot_modules {
                 let raw = module.name_str();
-                unsafe {
-                    crate::e9_mark!(b'N');
-                    for b in raw.as_bytes() {
-                        crate::e9_mark!(*b);
-                    }
-                    crate::e9_mark!(b'\n');
+
+                crate::e9_mark!(b'N');
+                for b in raw.as_bytes() {
+                    crate::e9_mark!(*b);
                 }
+                crate::e9_mark!(b'\n');
+
                 let name = raw;
                 if name == "init" || name == "strate-init" {
                     let view = boot::modules::InitfsModule::from_physical(module, hhdm)
@@ -1261,16 +1467,16 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
                         core::slice::from_raw_parts(view.virtual_base as *const u8, view.len)
                     };
                     // E9: ELF magic check before handing to the loader.
-                    unsafe {
-                        let magic_ok = elf_data.len() >= 4
-                            && elf_data[0] == 0x7F
-                            && elf_data[1] == b'E'
-                            && elf_data[2] == b'L'
-                            && elf_data[3] == b'F';
-                        crate::e9_mark!(b'!');
-                        crate::e9_mark!(if magic_ok { b'Y' } else { b'N' });
-                        crate::e9_mark!(b'\n');
-                    }
+
+                    let magic_ok = elf_data.len() >= 4
+                        && elf_data[0] == 0x7F
+                        && elf_data[1] == b'E'
+                        && elf_data[2] == b'L'
+                        && elf_data[3] == b'F';
+                    crate::e9_mark!(b'!');
+                    crate::e9_mark!(if magic_ok { b'Y' } else { b'N' });
+                    crate::e9_mark!(b'\n');
+
                     let init_caps = [crate::silo::create_silo_admin_capability()];
                     match process::elf::load_and_run_elf_with_caps(elf_data, "init", &init_caps) {
                         Ok(task_id) => {
@@ -1283,11 +1489,11 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
                         Err(e) => {
                             // E9: report failure code letter.
                             let code = e.as_bytes().first().copied().unwrap_or(b'?');
-                            unsafe {
-                                crate::e9_mark!(b'X');
-                                crate::e9_mark!(code);
-                                crate::e9_mark!(b'\n');
-                            }
+
+                            crate::e9_mark!(b'X');
+                            crate::e9_mark!(code);
+                            crate::e9_mark!(b'\n');
+
                             serial_println!("[init] Failed to load init ELF: {}", e);
                         }
                     }
@@ -1310,7 +1516,7 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
                         revoke: true,
                     },
                 );
-                task.process.capabilities.lock().insert(cap);
+                unsafe { (&*task.process.capabilities.get()).insert(cap) };
                 serial_println!("[init] Granted volume capability to init");
             }
         }
@@ -1331,19 +1537,62 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
                 serial_println!("[WARN] Failed to create shell task: {}", e);
             }
         }
-        crate::e9_mark!(b'Y');
-        if let Ok(status_task) = process::Task::new_kernel_task_with_stack(
-            arch::vga::status_line_task_main,
-            "status-line",
-            process::TaskPriority::Low,
-            64 * 1024,
-        ) {
-            process::add_task(status_task);
-            crate::e9_mark!(b'y');
-            // Switch from live VGA debug output to buffered vgabuf path.
-            // The status_line_task will flush vgabuf to the framebuffer.
-            crate::debug_cfg::set_vga_debug_live(false);
+        #[cfg(target_arch = "x86_64")]
+        {
+            // Lite mode is a text console: no pointer, no status strip, no
+            // panel chrome. Skipping these workers removes the periodic
+            // full-width repaints that make a real panel feel slow.
+            if !arch::x86_64::vga::is_lite() {
+                match process::Task::new_kernel_task_with_stack(
+                    shell::mouse_task_main,
+                    "console-mouse",
+                    process::TaskPriority::Normal,
+                    64 * 1024,
+                ) {
+                    Ok(task) => process::add_task(task),
+                    Err(err) => serial_println!("[WARN] Mouse task unavailable: {}", err),
+                }
+            }
+            match process::Task::new_kernel_task_with_stack(
+                arch::x86_64::vgabuf::console_task_main,
+                "console-render",
+                process::TaskPriority::Normal,
+                64 * 1024,
+            ) {
+                Ok(task) => process::add_task(task),
+                Err(err) => serial_println!("[WARN] Console task unavailable: {}", err),
+            }
+            match process::Task::new_kernel_task_with_stack(
+                arch::x86_64::serial::serial_task_main,
+                "serial-output",
+                process::TaskPriority::Low,
+                32 * 1024,
+            ) {
+                Ok(task) => process::add_task(task),
+                Err(err) => serial_println!("[WARN] Serial task unavailable: {}", err),
+            }
         }
+        crate::e9_mark!(b'Y');
+        let spawn_status_line = !arch::vga::is_lite();
+        if spawn_status_line {
+            if let Ok(status_task) = process::Task::new_kernel_task_with_stack(
+                arch::vga::status_line_task_main,
+                "status-line",
+                process::TaskPriority::Low,
+                64 * 1024,
+            ) {
+                process::add_task(status_task);
+                crate::e9_mark!(b'y');
+            }
+        }
+        // Switch from live VGA debug output to buffered vgabuf path.
+        // The console-render task drains vgabuf; status-line is a fallback.
+        // In lite mode there is no fallback drawer, so the buffered path must
+        // still take over (it is the only writer).
+        crate::debug_cfg::set_vga_debug_live(false);
+        // One full viewport pass reclaims any text damage left pending by the
+        // live path now that the buffered console owns the screen.
+        crate::arch::x86_64::vga::with_writer(|w| w.render_viewport_full());
     }
     #[cfg(feature = "selftest")]
     {
@@ -1364,6 +1613,10 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
     crate::e9_println!("BC pre-schedule");
     crate::e9_mark!(b'H');
     boot_milestone!("Boot complete ! Now entering in scheduler");
+    boot_bar(11, "ready");
+    // Boot finished: release the HUD band so the text console owns the screen.
+    #[cfg(target_arch = "x86_64")]
+    crate::arch::x86_64::vga::with_writer(|w| w.set_hud_height(0));
     arch::speaker::beep_startup();
     serial_println!("[init] Boot complete. Starting preemptive scheduler...");
     vga_println!("[OK] Starting multitasking (preemptive)");
@@ -1406,6 +1659,8 @@ fn init_apic_subsystem(rsdp_vaddr: u64) -> bool {
         }
     }
     serial_println!("[init]   6b. ACPI RSDP validated");
+    vga_println!("[apic] 6b ACPI RSDP validated");
+    boot_bar(4, "acpi");
 
     // Step 6c: Parse MADT
     let madt_info = match acpi::madt::parse_madt() {
@@ -1416,6 +1671,8 @@ fn init_apic_subsystem(rsdp_vaddr: u64) -> bool {
         }
     };
     serial_println!("[init]   6c. MADT parsed");
+    vga_println!("[apic] 6c MADT parsed");
+    boot_bar(5, "madt");
 
     if let Some(mcfg) = acpi::mcfg::parse_mcfg() {
         serial_println!(
@@ -1471,6 +1728,8 @@ fn init_apic_subsystem(rsdp_vaddr: u64) -> bool {
     memory::paging::ensure_identity_map(io_apic_entry.address as u64);
     ioapic::init(io_apic_entry.address, io_apic_entry.gsi_base);
     serial_println!("[init]   6e. I/O APIC initialized");
+    vga_println!("[apic] 6e I/O APIC initialized");
+    boot_bar(6, "ioapic");
 
     // Step 6f: remap PIC to 0x20+ then keep only PS/2 input IRQs enabled.
     // Must remap first to avoid stray interrupts at exception vectors (0-31).
@@ -1501,8 +1760,14 @@ fn init_apic_subsystem(rsdp_vaddr: u64) -> bool {
     serial_println!(
         "[timer] ================================ TIMER INIT ================================"
     );
+    // Visible marker: if the screen stops here, the PIT channel 2 / port 0x61
+    // bit-5 poll is the culprit (it is bounded to ~10M slow INs, so it can look
+    // frozen for ~10 s on real hardware before timing out to the PIT fallback).
+    vga_println!("[apic] 6h calibrating APIC timer (PIT ch2 poll)...");
 
     let ticks_per_10ms = timer::calibrate_apic_timer();
+    vga_println!("[apic] 6h calibration returned {}", ticks_per_10ms);
+    boot_bar(7, "apic-timer");
 
     if ticks_per_10ms == 0 {
         log::error!("APIC: timer calibration FAILED");

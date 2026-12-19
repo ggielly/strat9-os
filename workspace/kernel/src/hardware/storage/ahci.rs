@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! AHCI (Advanced Host Controller Interface) driver : AHCI spec 1.3.1
 //!
 //! PCI: class=0x01 (Mass Storage), subclass=0x06 (SATA), prog_if=0x01
@@ -32,7 +54,7 @@ use crate::{
 use alloc::{boxed::Box, vec::Vec};
 use core::{
     ptr,
-    sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
 };
 
 pub use super::virtio_block::{BlockDevice, BlockError, SECTOR_SIZE};
@@ -114,6 +136,7 @@ const FIS_LBA_MODE: u8 = 1 << 6;
 const ATA_IDENTIFY: u8 = 0xEC;
 const ATA_READ_DMA_EXT: u8 = 0x25;
 const ATA_WRITE_DMA_EXT: u8 = 0x35;
+const ATA_FLUSH_CACHE_EXT: u8 = 0xEA;
 
 const EFAULT: i32 = -14;
 
@@ -151,8 +174,13 @@ pub enum AhciError {
 struct AhciPort {
     port_num: u8,
     port_virt: u64, // virtual address of port registers
-    mem_phys: u64,  // physical base of the per-port CLB/FB/CTAB frame
+    #[allow(dead_code)]
+    mem_phys: u64, // physical base of the per-port CLB/FB/CTAB frame
     mem_virt: u64,  // HHDM virtual address of that frame
+    /// Device-visible address of `mem_phys` (IOVA when translated).
+    mem_device: u64,
+    /// PCI function owning this port.
+    sbdf: crate::hardware::iommu::Sbdf,
     sector_count: u64,
 }
 
@@ -406,7 +434,12 @@ fn submit_cmd(
         return Err(AhciError::Busy);
     }
 
-    let dma_buf = DmaBuffer::alloc(nbytes).map_err(|_| AhciError::Alloc)?;
+    let dma_buf = DmaBuffer::alloc_for(
+        port.sbdf,
+        nbytes,
+        crate::hardware::iommu::DmaProt::READ_WRITE,
+    )
+    .map_err(|_| AhciError::Alloc)?;
 
     if write {
         // SAFETY: dma_buf virtual addr is valid for nbytes; buf.len() >= nbytes
@@ -415,7 +448,7 @@ fn submit_cmd(
         }
     }
 
-    let ctab_phys = port.mem_phys + CTAB_OFF;
+    let ctab_phys = port.mem_device + CTAB_OFF;
     let cmdh_virt = port.mem_virt + CLB_OFF; // slot 0 = first 32 bytes of CLB
     let ctab_virt = port.mem_virt + CTAB_OFF;
 
@@ -456,8 +489,8 @@ fn submit_cmd(
 
         // PRDT entry 0 (16 bytes)
         let p = t.add(CTAB_PRDT);
-        // DBA: physical address of DMA buffer
-        let dma_phys = dma_buf.dma_addr().as_u64();
+        // DBA: device address of DMA buffer
+        let dma_phys = dma_buf.device_addr();
         ptr::write_unaligned(p.add(0) as *mut u32, (dma_phys & 0xFFFF_FFFF) as u32);
         ptr::write_unaligned(p.add(4) as *mut u32, (dma_phys >> 32) as u32);
         ptr::write_unaligned(p.add(8) as *mut u32, 0u32);
@@ -466,6 +499,23 @@ fn submit_cmd(
         ptr::write_unaligned(p.add(12) as *mut u32, dbc);
     }
 
+    issue_and_await_slot0(port)?;
+
+    if !write {
+        // SAFETY: dma_buf virtual addr valid, nbytes ≤ allocated
+        unsafe {
+            ptr::copy_nonoverlapping(dma_buf.virt_addr() as *const u8, buf.as_mut_ptr(), nbytes);
+        }
+    }
+    Ok(())
+}
+
+/// Issues the command already staged in slot 0 and waits for completion.
+///
+/// Shared by data commands and `FLUSH CACHE EXT` so both paths use exactly the
+/// same completion/error handling (IRQ wait in task context, bounded poll at
+/// boot).
+fn issue_and_await_slot0(port: &AhciPort) -> Result<(), AhciError> {
     let idx = port.port_num as usize;
 
     // Clear any stale completion state before issuing the command
@@ -528,13 +578,50 @@ fn submit_cmd(
         unsafe { wr32(port.port_virt, PORT_IS, 0xFFFF_FFFF) };
     }
 
-    if !write {
-        // SAFETY: dma_buf virtual addr valid, nbytes ≤ allocated
-        unsafe {
-            ptr::copy_nonoverlapping(dma_buf.virt_addr() as *const u8, buf.as_mut_ptr(), nbytes);
-        }
-    }
     Ok(())
+}
+
+/// Issues `FLUSH CACHE EXT` (0xEA) and waits for the device acknowledgement.
+///
+/// The command carries no payload, so the PRDT is empty (`PRDTL = 0`) and no
+/// DMA buffer is allocated. `fsync` must not report success before this
+/// returns, otherwise the write-back cache can still lose acknowledged writes.
+fn submit_flush(port: &AhciPort) -> Result<(), AhciError> {
+    // SAFETY: MMIO read to check device readiness
+    let tfd = unsafe { rd32(port.port_virt, PORT_TFD) };
+    if tfd & (TFD_BSY | TFD_DRQ) != 0 {
+        return Err(AhciError::Busy);
+    }
+
+    let ctab_phys = port.mem_device + CTAB_OFF;
+    let cmdh_virt = port.mem_virt + CLB_OFF; // slot 0 = first 32 bytes of CLB
+    let ctab_virt = port.mem_virt + CTAB_OFF;
+
+    // SAFETY: cmdh_virt and ctab_virt point to our allocated frame
+    unsafe {
+        let h = cmdh_virt as *mut u8;
+        ptr::write_bytes(h, 0, 32);
+
+        // CFL = 5 (H2D FIS = 20 B); W = 0: the device reads no data.
+        ptr::write_unaligned(h.add(CMDH_FLAGS) as *mut u16, 5u16.to_le());
+        ptr::write_unaligned(h.add(CMDH_PRDTL) as *mut u16, 0u16.to_le());
+        ptr::write_unaligned(
+            h.add(CMDH_CTBA) as *mut u32,
+            (ctab_phys & 0xFFFF_FFFF) as u32,
+        );
+        ptr::write_unaligned(h.add(CMDH_CTBAU) as *mut u32, (ctab_phys >> 32) as u32);
+
+        let t = ctab_virt as *mut u8;
+        ptr::write_bytes(t, 0, CTAB_PRDT + 16);
+
+        let f = t.add(CTAB_CFIS);
+        *f.add(FIS_TYPE) = FIS_TYPE_H2D;
+        *f.add(FIS_FLAGS) = FIS_C_BIT;
+        *f.add(FIS_CMD) = ATA_FLUSH_CACHE_EXT;
+        *f.add(FIS_DEVICE) = FIS_LBA_MODE;
+    }
+
+    issue_and_await_slot0(port)
 }
 
 // ========== Async command submission =======================================
@@ -584,7 +671,7 @@ fn submit_async_cmd(
         }
     }
 
-    let ctab_phys = port.mem_phys + CTAB_OFF;
+    let ctab_phys = port.mem_device + CTAB_OFF;
     let cmdh_virt = port.mem_virt + CLB_OFF;
     let ctab_virt = port.mem_virt + CTAB_OFF;
 
@@ -624,7 +711,7 @@ fn submit_async_cmd(
 
         // PRDT entry 0 (16 bytes)
         let p = t.add(CTAB_PRDT);
-        let dma_phys = dma_buf.dma_addr().as_u64();
+        let dma_phys = dma_buf.device_addr();
         ptr::write_unaligned(p.add(0) as *mut u32, (dma_phys & 0xFFFF_FFFF) as u32);
         ptr::write_unaligned(p.add(4) as *mut u32, (dma_phys >> 32) as u32);
         ptr::write_unaligned(p.add(8) as *mut u32, 0u32);
@@ -689,7 +776,12 @@ pub(crate) fn submit_async_storage_op(
         UserSliceWrite::new(user_buf_vaddr, nbytes).map_err(|_| AhciError::InvalidUserBuffer)?;
     }
 
-    let dma_buf = DmaBuffer::alloc(nbytes).map_err(|_| AhciError::Alloc)?;
+    let dma_buf = DmaBuffer::alloc_for(
+        port.sbdf,
+        nbytes,
+        crate::hardware::iommu::DmaProt::READ_WRITE,
+    )
+    .map_err(|_| AhciError::Alloc)?;
 
     let idx = port.port_num as usize;
 
@@ -1081,7 +1173,17 @@ impl AhciController {
             // SAFETY: mem_virt is valid HHDM-mapped physical memory, 4096 bytes
             ptr::write_bytes(mem_virt as *mut u8, 0, 4096);
 
-            port_rebase(pvirt, mem_phys);
+            let sbdf = crate::hardware::iommu::Sbdf::new(
+                0,
+                pci_dev.address.bus,
+                pci_dev.address.device,
+                pci_dev.address.function,
+            );
+            let mapper = crate::dma::DmaMapper::for_sbdf(sbdf);
+            let mem_device =
+                mapper.translate(mem_phys, 4096, crate::hardware::iommu::DmaProt::READ_WRITE);
+
+            port_rebase(pvirt, mem_device);
 
             // Enable per-port interrupts (DHRE + TFEE)
             port_enable_irq(pvirt);
@@ -1096,6 +1198,8 @@ impl AhciController {
                 port_virt: pvirt,
                 mem_phys,
                 mem_virt,
+                mem_device,
+                sbdf,
                 sector_count: 0,
             };
 
@@ -1169,6 +1273,8 @@ mod tests {
             port_virt: 0,
             mem_phys: 0,
             mem_virt: 0,
+            mem_device: 0,
+            sbdf: crate::hardware::iommu::Sbdf::from_pci(0, 0, 0),
             sector_count: 1024,
         }
     }
@@ -1256,6 +1362,12 @@ impl BlockDevice for AhciController {
     fn sector_count(&self) -> u64 {
         self.sector_count()
     }
+
+    /// Flushes the drive's volatile write cache (`FLUSH CACHE EXT`, 0xEA).
+    fn flush(&self) -> Result<(), BlockError> {
+        let port = self.first_port().ok_or(BlockError::NotReady)?;
+        submit_flush(port).map_err(|_| BlockError::IoError)
+    }
 }
 
 // ========== Global singleton + public API ============================================================================================================================================
@@ -1264,10 +1376,18 @@ impl BlockDevice for AhciController {
 static AHCI_PTR: core::sync::atomic::AtomicPtr<AhciController> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
+/// Set once the bus has been scanned, whether or not a controller was found.
+static AHCI_PROBED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Scan the PCI bus for an AHCI controller and initialise it.
 ///
-/// Called once during kernel boot from `hardware::init()`.
+/// Idempotent: the component `storage_init` runs after `hardware::init()`.
+/// The guard is a flag rather than a check on `AHCI_PTR` because a failed
+/// probe legitimately leaves the pointer null and must not be retried.
 pub fn init() {
+    if AHCI_PROBED.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
     log::info!("AHCI: scanning PCI bus...");
 
     match unsafe { AhciController::init() } {

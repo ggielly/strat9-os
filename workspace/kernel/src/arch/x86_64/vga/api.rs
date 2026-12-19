@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Public VGA API surface : free functions, the global `VGA_WRITER`, and the
 //! `vga_print!` / `vga_println!` macros that the rest of the kernel uses to
 //! talk to the framebuffer console.
@@ -8,7 +30,7 @@ use super::{
     status_line::draw_boot_status_line,
     types::*,
     writer::{
-        VgaWriter, DOUBLE_BUFFER_MODE, PRESENTED_FRAMES, VGA_PRESENT_PIXEL_COUNT,
+        clipboard_load, VgaWriter, DOUBLE_BUFFER_MODE, PRESENTED_FRAMES, VGA_PRESENT_PIXEL_COUNT,
         VGA_PRESENT_REGION_COUNT,
     },
 };
@@ -16,7 +38,7 @@ use core::{
     fmt,
     sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
 };
-use spin::Mutex;
+use spin::{Mutex, Once};
 
 pub(crate) static VGA_AVAILABLE: AtomicBool = AtomicBool::new(false);
 pub(crate) static FPS_LAST_TICK: AtomicU64 = AtomicU64::new(0);
@@ -24,10 +46,48 @@ pub(crate) static FPS_LAST_FRAME_COUNT: AtomicU64 = AtomicU64::new(0);
 static FPS_ESTIMATE: AtomicU64 = AtomicU64::new(0);
 const FPS_REFRESH_PERIOD_TICKS: u64 = 100; // 100Hz timer => 1s
 pub(crate) static UI_SCALE: AtomicU8 = AtomicU8::new(1);
-const CLIPBOARD_CAP: usize = 8192;
-static CLIPBOARD: Mutex<([u8; CLIPBOARD_CAP], usize)> = Mutex::new(([0u8; CLIPBOARD_CAP], 0));
 
 pub static VGA_WRITER: Mutex<VgaWriter> = Mutex::new(VgaWriter::new());
+
+/// Geometry of the framebuffer handed over by the UEFI bootloader.
+#[derive(Clone, Copy)]
+pub struct UefiFbGeometry {
+    /// HHDM-mapped virtual address of the framebuffer.
+    pub virt_addr: usize,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub fmt: PixelFormat,
+}
+
+static UEFI_FB: Once<Option<UefiFbGeometry>> = Once::new();
+
+fn publish_uefi_fb_geometry(
+    virt_addr: usize,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    fmt: PixelFormat,
+) {
+    UEFI_FB.call_once(|| {
+        Some(UefiFbGeometry {
+            virt_addr,
+            width,
+            height,
+            pitch,
+            fmt,
+        })
+    });
+}
+
+/// Framebuffer geometry published by the bootloader, if any.
+///
+/// The video driver adopts this surface when no GPU device claims the
+/// framebuffer, so `/dev/vasistas` still works on a machine where the
+/// virtio-gpu / amdgpu probe failed.
+pub fn uefi_framebuffer() -> Option<UefiFbGeometry> {
+    *UEFI_FB.call_once(|| None)
+}
 
 /// Returns whether available.
 #[inline]
@@ -38,8 +98,14 @@ pub fn is_available() -> bool {
 /// Performs the with writer operation.
 ///
 /// Cursor management is deferred to `present()` to avoid +/-1280 pixel ops per call.
+///
+/// # Deadlock
+///
+/// The closure runs while the global writer lock is held: it must not call
+/// any other VGA API (`width()`, `height()`, `Canvas`, `UiDockLayout::from_screen`
+/// ...), which would try to re-lock the same `spin::Mutex` and spin forever.
 pub fn with_writer<R>(f: impl FnOnce(&mut VgaWriter) -> R) -> Option<R> {
-    if !is_available() {
+    if !is_available() || !crate::vasistas_state::kernel_fb_allowed() {
         return None;
     }
     let mut writer = VGA_WRITER.lock();
@@ -51,7 +117,7 @@ pub fn with_writer<R>(f: impl FnOnce(&mut VgaWriter) -> R) -> Option<R> {
 ///
 /// Cursor management is deferred to `present()` to avoid ~1280 pixel ops per call.
 pub fn try_with_writer<R>(f: impl FnOnce(&mut VgaWriter) -> R) -> Option<R> {
-    if !is_available() {
+    if !is_available() || !crate::vasistas_state::kernel_fb_allowed() {
         return None;
     }
     let mut writer = VGA_WRITER.try_lock()?;
@@ -78,6 +144,20 @@ pub fn write_char(ch: char) {
     }
     let mut buf = [0u8; 4];
     write_text(ch.encode_utf8(&mut buf));
+}
+
+/// Whether the loaded PSF font can actually render `ch`.
+///
+/// The console font (zap-ext-light20) covers full box drawing, `█`, `░`, `▒`,
+/// `•` and the arrows, but has **no** sparkline levels (`▁`..`▇`) and no
+/// triangles. Widget renderers use this to keep pretty glyphs when they exist
+/// and fall back to ASCII otherwise, instead of forcing a downgrade for every
+/// character.
+pub fn supports_char(ch: char) -> bool {
+    if !is_available() {
+        return ch.is_ascii();
+    }
+    with_writer(|w| w.supports_char(ch)).unwrap_or(false)
 }
 
 /// Performs the current fps operation.
@@ -152,6 +232,16 @@ pub fn init(
     blue_size: u8,
     blue_shift: u8,
 ) {
+    // `console.mode=serial` means "never touch the framebuffer": no clear, no
+    // glyphs, no status bar, and no `/dev/vasistas` publication. Boot then runs
+    // at serial speed, which is the right trade-off when debugging a laptop
+    // over a USB-serial adapter.
+    if super::is_serial() {
+        VGA_AVAILABLE.store(false, Ordering::Relaxed);
+        log::info!("Framebuffer console disabled (console.mode=serial)");
+        return;
+    }
+
     if fb_addr == 0 || fb_width == 0 || fb_height == 0 || pitch == 0 {
         VGA_AVAILABLE.store(false, Ordering::Relaxed);
         log::info!("Framebuffer console unavailable (no framebuffer)");
@@ -187,6 +277,20 @@ pub fn init(
         fb_addr
     };
 
+    log::info!(
+        "[vga] fb {}x{} pitch={} bpp={} rgb_sizes={}/{}/{} rgb_shifts={}/{}/{}",
+        fb_width,
+        fb_height,
+        pitch,
+        bpp,
+        red_size,
+        green_size,
+        blue_size,
+        red_shift,
+        green_shift,
+        blue_shift
+    );
+
     let mut writer = VGA_WRITER.lock();
     if writer.configure(
         fb_virt as *mut u8,
@@ -196,23 +300,31 @@ pub fn init(
         fmt,
     ) {
         writer.set_color(Color::LightCyan, Color::Black);
-        writer.clear_with(RgbColor::new(0x12, 0x16, 0x1E));
-        // Decorative background mark for Strat9 identity.
-        let deco_w = (writer.width() / 3).clamp(120, 300);
-        let deco_h = (writer.height() / 4).clamp(90, 220);
-        let deco_x = writer.width().saturating_sub(deco_w + 24);
-        let deco_y = 24;
-        writer.draw_strata_stack(deco_x, deco_y, deco_w, deco_h);
-        writer.set_rgb_color(
-            RgbColor::new(0xA7, 0xD8, 0xD8),
-            RgbColor::new(0x12, 0x16, 0x1E),
-        );
+        let lite = super::is_lite();
+        // Lite mode uses a plain black background: the tinted "strata" fill
+        // is 2 million pixel stores on a 1080p panel and buys nothing when
+        // the goal is a fast, readable boot log.
+        let background = if lite {
+            RgbColor::new(0, 0, 0)
+        } else {
+            RgbColor::new(0x12, 0x16, 0x1E)
+        };
+        writer.clear_with(background);
+        if !lite {
+            // Decorative background mark for Strat9 identity.
+            let deco_w = (writer.width() / 3).clamp(120, 300);
+            let deco_h = (writer.height() / 4).clamp(90, 220);
+            let deco_x = writer.width().saturating_sub(deco_w + 24);
+            let deco_y = 24;
+            writer.draw_strata_stack(deco_x, deco_y, deco_w, deco_h);
+        }
+        writer.set_rgb_color(RgbColor::new(0xA7, 0xD8, 0xD8), background);
         writer.write_bytes("Strat9-OS v0.1.0\n");
-        writer.set_rgb_color(
-            RgbColor::new(0xE2, 0xE8, 0xF0),
-            RgbColor::new(0x12, 0x16, 0x1E),
-        );
+        writer.set_rgb_color(RgbColor::new(0xE2, 0xE8, 0xF0), background);
         VGA_AVAILABLE.store(true, Ordering::Relaxed);
+        // Publish the UEFI framebuffer geometry so the video driver can adopt
+        // this surface when no virtio-gpu/amdgpu device is available.
+        publish_uefi_fb_geometry(fb_virt as usize, fb_width, fb_height, pitch, fmt);
         // Initialise panic-screen raw framebuffer globals so the panic
         // handler can draw directly without locking VGA_WRITER.
         init_panic_fb_globals(
@@ -234,8 +346,31 @@ pub fn init(
             bpp,
             pitch
         );
+        let wc = writer.canvas_wc();
         drop(writer);
-        draw_boot_status_line(UiTheme::OCEAN_STATUS);
+        if lite {
+            // No status bar in lite mode: it repaints a full-width strip on a
+            // timer, and every repaint competes with the boot log for the
+            // (possibly uncached) framebuffer.
+            log::info!(
+                "[console] mode=lite fb={}x{}x{} pitch={} wc={}",
+                fb_width,
+                fb_height,
+                bpp,
+                pitch,
+                wc
+            );
+        } else {
+            draw_boot_status_line(UiTheme::OCEAN_STATUS);
+            log::info!(
+                "[console] mode=full fb={}x{}x{} pitch={} wc={}",
+                fb_width,
+                fb_height,
+                bpp,
+                pitch,
+                wc
+            );
+        }
     } else {
         writer.enabled = false;
         VGA_AVAILABLE.store(false, Ordering::Relaxed);
@@ -431,13 +566,14 @@ pub fn end_frame() {
         return;
     }
     let mut writer = VGA_WRITER.lock();
-    writer.present();
-    writer.disable_double_buffer(false);
+    // Finish the frame before leaving buffered mode; a throttled present must
+    // not discard its damage when double buffering is disabled.
+    writer.disable_double_buffer(true);
 }
 
 /// Performs the present operation.
 pub fn present() {
-    if !is_available() {
+    if !is_available() || !crate::vasistas_state::kernel_fb_allowed() {
         return;
     }
     VGA_WRITER.lock().present();
@@ -847,10 +983,10 @@ pub fn set_console_defer_present(defer: bool) {
     VGA_WRITER.lock().console_defer_present = defer;
 }
 
-/// Flush: draw scrollbar + present to screen.
-/// Call after a batch of writes to display everything at once.
+/// Request console rasterization and presentation at the next eligible tick.
+/// The console-render task also services the final fragment when output stops.
 pub fn flush_display() {
-    if !is_available() {
+    if !is_available() || !crate::vasistas_state::kernel_fb_allowed() {
         return;
     }
     VGA_WRITER.lock().flush_display();
@@ -947,11 +1083,5 @@ pub fn clear_selection() {
 
 /// Returns clipboard text.
 pub fn get_clipboard_text(buf: &mut [u8]) -> usize {
-    if let Some(clip) = CLIPBOARD.try_lock() {
-        let n = clip.1.min(buf.len());
-        buf[..n].copy_from_slice(&clip.0[..n]);
-        n
-    } else {
-        0
-    }
+    clipboard_load(buf)
 }

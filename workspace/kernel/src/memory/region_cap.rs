@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! Public memory-region capability registry.
 
 use alloc::{collections::BTreeMap, vec::Vec};
@@ -8,7 +30,7 @@ use smallvec::{smallvec, SmallVec};
 use crate::{capability::CapId, sync::SpinLock};
 
 use super::{
-    address_space::{AddressSpace, VmaFlags, VmaPageSize, VmaType},
+    address_space::{AddressSpace, SiloCharge, VmaFlags, VmaPageSize, VmaType},
     cow, ownership_table, release_owned_block, revoke_mapping_cap_id,
     try_register_mapping_identity, unregister_mapping_identity, BlockHandle, OwnerError,
 };
@@ -83,6 +105,10 @@ impl MemoryRegionRegistry {
 
     fn rollback_registered_handles(handles: &[BlockHandle], handle_cap: CapId) {
         for handle in handles.iter().copied() {
+            // Every handle in `handles` was successfully marked shared before
+            // the failure, so each mark is dropped here alongside the
+            // mapping identity it was publishing.
+            ownership_table().clear_shared(handle);
             if let Some(block) = unregister_mapping_identity(handle, handle_cap) {
                 release_owned_block(block);
             }
@@ -129,6 +155,21 @@ impl MemoryRegionRegistry {
                 }
             }
             handles.push(mapping.handle);
+            if let Err(error) = ownership_table().mark_shared(mapping.handle) {
+                log::warn!(
+                    "memory: failed to mark exported region start={:#x} block={:#x}/{} shared: {:?}",
+                    start,
+                    mapping.handle.base.as_u64(),
+                    mapping.handle.order,
+                    error
+                );
+                // `handles[index]` was pushed but NOT marked (the call above
+                // failed), so its mark must not be rolled back: clear the
+                // marks of the successfully marked prefix only.
+                let marked = &handles[..handles.len() - 1];
+                Self::rollback_registered_handles(marked, handle_cap);
+                return Err(RegionCapError::InconsistentState);
+            }
             mapping_cap_ids.push(mapping.cap_id);
         }
 
@@ -267,13 +308,16 @@ impl MemoryRegionRegistry {
             };
 
             address_space
-                .map_shared_handles_with_cap_ids(
+                .map_shared_handles_with_cap_ids_charged(
                     base,
                     &entry.handles,
                     Some(&entry.mapping_cap_ids),
                     effective_flags,
                     entry.vma_type,
                     entry.page_size,
+                    // The refund path always credits the VMA length, so every
+                    // mapping must be charged; matches `mmap` and MemObject.
+                    SiloCharge::Charge,
                 )
                 .map(|_| (base, entry.size))
                 .map_err(|_| RegionCapError::OutOfMemory)
@@ -315,6 +359,14 @@ impl MemoryRegionRegistry {
                 .remove(&resource_id)
                 .ok_or(RegionCapError::NotFound)?
         };
+
+        // Last capability: the export is gone, so drop its shared marks.
+        // Blocks already freed by the unregistrations above have no entry
+        // left and the clear is a no-op; blocks still owned by the exporter
+        // become COW-cloneable again, which is the pre-export behaviour.
+        for handle in &entry.handles {
+            ownership_table().clear_shared(*handle);
+        }
 
         let mut revoked_mappings = 0usize;
         for cap_id in entry.mapping_cap_ids {

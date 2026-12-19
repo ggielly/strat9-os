@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! In-kernel RAM filesystem : mounts on `/` to provide a writable root.
 //!
 //! ## Design
@@ -35,6 +57,11 @@ use crate::{
 
 const INO_ROOT: u64 = 1;
 const INO_FIRST: u64 = 2;
+
+/// Hard cap for a single RAM file. `write`/`truncate` lengths come from
+/// userspace (lseek + write), so without a cap a task could exhaust the
+/// kernel heap. 1 GiB is far above any legitimate in-memory use.
+const MAX_FILE_SIZE: u64 = 1 << 30;
 
 // ========== Inode types ==============================
 
@@ -83,7 +110,7 @@ struct RamState {
 impl RamState {
     /// Performs the now ns operation.
     fn now_ns() -> u64 {
-        crate::syscall::time::current_time_ns()
+        crate::syscall::time::realtime_ns()
     }
 
     /// Performs the current ids operation.
@@ -96,6 +123,76 @@ impl RamState {
         } else {
             (0, 0)
         }
+    }
+
+    /// Umask of the calling task (0 in kernel context).
+    fn current_umask() -> u32 {
+        current_task_clone()
+            .map(|task| task.process.umask.load(Ordering::Relaxed))
+            .unwrap_or(0)
+            & 0o777
+    }
+
+    /// Access bits (4=r, 2=w, 1=x) an open must hold for `flags`.
+    fn required_access(flags: OpenFlags) -> u32 {
+        let mut want = 0;
+        if flags.contains(OpenFlags::READ) {
+            want |= 4;
+        }
+        if flags.contains(OpenFlags::WRITE)
+            || flags.contains(OpenFlags::APPEND)
+            || flags.contains(OpenFlags::TRUNCATE)
+        {
+            want |= 2;
+        }
+        want
+    }
+
+    /// POSIX permission check: `want` is a mask of 4 (r), 2 (w), 1 (x).
+    ///
+    /// Root bypasses the check, as in Unix. This is the only place that
+    /// decides whether a task may use an inode.
+    fn check_access(inode: &RamInode, want: u32) -> bool {
+        if want == 0 {
+            return true;
+        }
+        let (uid, gid) = Self::current_ids();
+        if uid == 0 {
+            return true;
+        }
+        let shift = if uid == inode.uid {
+            6
+        } else if gid == inode.gid {
+            3
+        } else {
+            0
+        };
+        (inode.mode >> shift) & want == want
+    }
+
+    /// Ensure `want` on `ino`, or fail with EACCES/ENOENT.
+    fn require(&self, ino: u64, want: u32) -> Result<(), SyscallError> {
+        let inode = self.inodes.get(&ino).ok_or(SyscallError::NotFound)?;
+        if Self::check_access(inode, want) {
+            Ok(())
+        } else {
+            Err(SyscallError::PermissionDenied)
+        }
+    }
+
+    /// True when the caller owns `inode` (or is root).
+    fn owns(inode: &RamInode) -> bool {
+        let (uid, _) = Self::current_ids();
+        uid == 0 || uid == inode.uid
+    }
+
+    /// Sticky-bit rule for removing/renaming inside `parent`.
+    fn sticky_allows(parent: &RamInode, target: &RamInode) -> bool {
+        if parent.mode & 0o1000 == 0 {
+            return true;
+        }
+        let (uid, _) = Self::current_ids();
+        uid == 0 || uid == parent.uid || uid == target.uid
     }
 
     /// Creates a new instance.
@@ -147,15 +244,23 @@ impl RamState {
 
     /// Return `(parent_ino, final_component)` for a path.
     ///
-    /// Returns `None` if the parent directory does not exist.
-    fn lookup_parent<'a>(&self, path: &'a str) -> Option<(u64, &'a str)> {
+    /// Returns `NotFound` if the parent does not exist and `NotADirectory`
+    /// if the final parent component is not a directory.
+    fn lookup_parent<'a>(&self, path: &'a str) -> Result<(u64, &'a str), SyscallError> {
         let path = path.trim_matches('/');
         let (parent_path, name) = match path.rfind('/') {
             Some(pos) => (&path[..pos], &path[pos + 1..]),
             None => ("", path),
         };
-        let parent_ino = self.lookup(parent_path)?;
-        Some((parent_ino, name))
+        let parent_ino = self.lookup(parent_path).ok_or(SyscallError::NotFound)?;
+        let parent = self
+            .inodes
+            .get(&parent_ino)
+            .ok_or(SyscallError::NotFound)?;
+        if !parent.is_dir() {
+            return Err(SyscallError::NotADirectory);
+        }
+        Ok((parent_ino, name))
     }
 
     /// Returns whether any name ref is available.
@@ -166,6 +271,32 @@ impl RamState {
             } else {
                 false
             }
+        })
+    }
+
+    /// Build the `FileStat` of an inode (no permission check).
+    fn stat_inode(&self, ino: u64) -> Result<FileStat, SyscallError> {
+        let inode = self.inodes.get(&ino).ok_or(SyscallError::BadHandle)?;
+        let (st_mode, st_size, st_nlink) = match &inode.kind {
+            RamKind::Dir { children } => (inode.mode, 0u64, 2 + children.len() as u32),
+            RamKind::File { data } => (inode.mode, data.len() as u64, self.link_count(ino)),
+            RamKind::Symlink { target } => (inode.mode, target.len() as u64, self.link_count(ino)),
+        };
+        Ok(FileStat {
+            st_dev: DEV_RAMFS,
+            st_ino: ino,
+            st_mode,
+            st_nlink,
+            st_uid: inode.uid,
+            st_gid: inode.gid,
+            st_rdev: inode.rdev,
+            st_size,
+            st_blksize: 4096,
+            st_blocks: (st_size + 511) / 512,
+            st_atime: strat9_abi::data::TimeSpec::from_nanos(inode.atime_ns),
+            st_mtime: strat9_abi::data::TimeSpec::from_nanos(inode.mtime_ns),
+            st_ctime: strat9_abi::data::TimeSpec::from_nanos(inode.ctime_ns),
+            ..FileStat::zeroed()
         })
     }
 
@@ -291,9 +422,15 @@ impl Scheme for RamfsScheme {
 
             if let Some(ino) = st.lookup(path) {
                 // Entry already exists : succeed (POSIX O_CREAT without O_EXCL).
+                if flags.contains(OpenFlags::EXCL) {
+                    return Err(SyscallError::AlreadyExists);
+                }
+                let is_dir = st.inodes.get(&ino).map(|i| i.is_dir()).unwrap_or(false);
+                let want = RamState::required_access(flags) | if is_dir { 1 } else { 0 };
+                st.require(ino, want)?;
                 let inode = st.inodes.get_mut(&ino).ok_or(SyscallError::IoError)?;
+                // POSIX: open() never updates atime; read/readdir do.
                 if inode.is_dir() {
-                    inode.atime_ns = now;
                     return Ok(OpenResult {
                         file_id: ino,
                         size: Some(0),
@@ -307,7 +444,6 @@ impl Scheme for RamfsScheme {
                     inode.mtime_ns = now;
                     inode.ctime_ns = now;
                 }
-                inode.atime_ns = now;
                 let size = inode.byte_size();
                 return Ok(OpenResult {
                     file_id: ino,
@@ -317,10 +453,11 @@ impl Scheme for RamfsScheme {
             }
 
             // Create the new file.
-            let (parent_ino, name) = st.lookup_parent(path).ok_or(SyscallError::NotFound)?;
+            let (parent_ino, name) = st.lookup_parent(path)?;
             if name.is_empty() {
                 return Err(SyscallError::InvalidArgument);
             }
+            st.require(parent_ino, 3)?; // w+x on the parent directory
             let new_ino = self.next_ino.fetch_add(1, Ordering::Relaxed);
             let (uid, gid) = RamState::current_ids();
             st.inodes.insert(
@@ -328,7 +465,7 @@ impl Scheme for RamfsScheme {
                 RamInode {
                     ino: new_ino,
                     kind: RamKind::File { data: Vec::new() },
-                    mode: 0o100_644,
+                    mode: 0o100_644 & !RamState::current_umask(),
                     uid,
                     gid,
                     atime_ns: now,
@@ -353,10 +490,15 @@ impl Scheme for RamfsScheme {
 
         // Normal open (no O_CREAT).
         let mut st = self.state.lock();
-        let now = RamState::now_ns();
+        // No atime update here: `stat`/`ls -l` open the path too, and merely
+        // looking at a file must not change its access time.
         let ino = st.lookup(path).ok_or(SyscallError::NotFound)?;
+        let is_dir = st.inodes.get(&ino).map(|i| i.is_dir()).unwrap_or(false);
+        st.require(
+            ino,
+            RamState::required_access(flags) | if is_dir { 1 } else { 0 },
+        )?;
         let inode = st.inodes.get_mut(&ino).ok_or(SyscallError::IoError)?;
-        inode.atime_ns = now;
 
         if inode.is_dir() {
             Ok(OpenResult {
@@ -406,8 +548,15 @@ impl Scheme for RamfsScheme {
         match &mut inode.kind {
             RamKind::File { ref mut data } => {
                 let start = offset as usize;
-                let end = start + buf.len();
+                let end = start
+                    .checked_add(buf.len())
+                    .ok_or(SyscallError::InvalidArgument)?;
+                if end as u64 > MAX_FILE_SIZE {
+                    return Err(SyscallError::OutOfMemory);
+                }
                 if end > data.len() {
+                    data.try_reserve(end - data.len())
+                        .map_err(|_| SyscallError::OutOfMemory)?;
                     data.resize(end, 0);
                 }
                 data[start..end].copy_from_slice(buf);
@@ -444,7 +593,15 @@ impl Scheme for RamfsScheme {
         let inode = st.inodes.get_mut(&file_id).ok_or(SyscallError::BadHandle)?;
         match &mut inode.kind {
             RamKind::File { ref mut data } => {
-                data.resize(new_size as usize, 0);
+                if new_size > MAX_FILE_SIZE {
+                    return Err(SyscallError::OutOfMemory);
+                }
+                let new_size = new_size as usize;
+                if new_size > data.len() {
+                    data.try_reserve(new_size - data.len())
+                        .map_err(|_| SyscallError::OutOfMemory)?;
+                }
+                data.resize(new_size, 0);
                 inode.mtime_ns = now;
                 inode.ctime_ns = now;
                 Ok(())
@@ -466,10 +623,11 @@ impl Scheme for RamfsScheme {
             return Err(SyscallError::AlreadyExists);
         }
 
-        let (parent_ino, name) = st.lookup_parent(path).ok_or(SyscallError::NotFound)?;
+        let (parent_ino, name) = st.lookup_parent(path)?;
         if name.is_empty() {
             return Err(SyscallError::InvalidArgument);
         }
+        st.require(parent_ino, 3)?; // w+x on the parent directory
 
         let new_ino = self.next_ino.fetch_add(1, Ordering::Relaxed);
         // Ensure the mode has the regular-file type bits set.
@@ -525,10 +683,11 @@ impl Scheme for RamfsScheme {
             return Err(SyscallError::AlreadyExists);
         }
 
-        let (parent_ino, name) = st.lookup_parent(path).ok_or(SyscallError::NotFound)?;
+        let (parent_ino, name) = st.lookup_parent(path)?;
         if name.is_empty() {
             return Err(SyscallError::InvalidArgument);
         }
+        st.require(parent_ino, 3)?; // w+x on the parent directory
 
         let new_ino = self.next_ino.fetch_add(1, Ordering::Relaxed);
         let dir_mode = (mode & 0o7777) | 0o040_000;
@@ -585,7 +744,14 @@ impl Scheme for RamfsScheme {
             }
         }
 
-        let (parent_ino, name) = st.lookup_parent(path).ok_or(SyscallError::NotFound)?;
+        let (parent_ino, name) = st.lookup_parent(path)?;
+        {
+            let parent = st.inodes.get(&parent_ino).ok_or(SyscallError::NotFound)?;
+            let target = st.inodes.get(&ino).ok_or(SyscallError::NotFound)?;
+            if !RamState::check_access(parent, 3) || !RamState::sticky_allows(parent, target) {
+                return Err(SyscallError::PermissionDenied);
+            }
+        }
         if let Some(parent) = st.inodes.get_mut(&parent_ino) {
             if let RamKind::Dir { ref mut children } = parent.kind {
                 children.remove(name);
@@ -610,33 +776,16 @@ impl Scheme for RamfsScheme {
 
     /// Performs the stat operation.
     fn stat(&self, file_id: u64) -> Result<FileStat, SyscallError> {
+        self.state.lock().stat_inode(file_id)
+    }
+
+    /// Stat a path without requiring read permission on it (POSIX: stat
+    /// needs search permission on the parents, not read on the file).
+    fn stat_by_path(&self, path: &str) -> Result<FileStat, SyscallError> {
+        let path = path.trim_matches('/');
         let st = self.state.lock();
-        let inode = st.inodes.get(&file_id).ok_or(SyscallError::BadHandle)?;
-
-        let (st_mode, st_size, st_nlink) = match &inode.kind {
-            RamKind::Dir { children } => (inode.mode, 0u64, 2 + children.len() as u32),
-            RamKind::File { data } => (inode.mode, data.len() as u64, st.link_count(file_id)),
-            RamKind::Symlink { target } => {
-                (inode.mode, target.len() as u64, st.link_count(file_id))
-            }
-        };
-
-        Ok(FileStat {
-            st_dev: DEV_RAMFS,
-            st_ino: file_id,
-            st_mode,
-            st_nlink,
-            st_uid: inode.uid,
-            st_gid: inode.gid,
-            st_rdev: inode.rdev,
-            st_size,
-            st_blksize: 4096,
-            st_blocks: (st_size + 511) / 512,
-            st_atime: strat9_abi::data::TimeSpec::from_nanos(inode.atime_ns),
-            st_mtime: strat9_abi::data::TimeSpec::from_nanos(inode.mtime_ns),
-            st_ctime: strat9_abi::data::TimeSpec::from_nanos(inode.ctime_ns),
-            ..FileStat::zeroed()
-        })
+        let ino = st.lookup(path).ok_or(SyscallError::NotFound)?;
+        st.stat_inode(ino)
     }
 
     //  readdir ==============================
@@ -692,10 +841,10 @@ impl Scheme for RamfsScheme {
         let now = RamState::now_ns();
         let ino = st.lookup(old_path).ok_or(SyscallError::NotFound)?;
 
-        let (old_parent, old_name) = st.lookup_parent(old_path).ok_or(SyscallError::NotFound)?;
+        let (old_parent, old_name) = st.lookup_parent(old_path)?;
         let old_name = String::from(old_name);
 
-        let (new_parent, new_name) = st.lookup_parent(new_path).ok_or(SyscallError::NotFound)?;
+        let (new_parent, new_name) = st.lookup_parent(new_path)?;
         let new_name = String::from(new_name);
         if st
             .inodes
@@ -707,9 +856,39 @@ impl Scheme for RamfsScheme {
         }
         let existing = st.lookup(new_path);
 
+        {
+            let old_dir = st.inodes.get(&old_parent).ok_or(SyscallError::NotFound)?;
+            let new_dir = st.inodes.get(&new_parent).ok_or(SyscallError::NotFound)?;
+            let moved = st.inodes.get(&ino).ok_or(SyscallError::NotFound)?;
+            if !RamState::check_access(old_dir, 3)
+                || !RamState::check_access(new_dir, 3)
+                || !RamState::sticky_allows(old_dir, moved)
+            {
+                return Err(SyscallError::PermissionDenied);
+            }
+            if let Some(target) = existing.and_then(|e| st.inodes.get(&e)) {
+                if !RamState::sticky_allows(new_dir, target) {
+                    return Err(SyscallError::PermissionDenied);
+                }
+            }
+        }
+
         if let Some(existing) = existing {
             if existing == ino {
                 return Ok(());
+            }
+            let src_is_dir = st.inodes.get(&ino).map(|n| n.is_dir()).unwrap_or(false);
+            let dst_is_dir = st
+                .inodes
+                .get(&existing)
+                .map(|n| n.is_dir())
+                .unwrap_or(false);
+            if src_is_dir != dst_is_dir {
+                return Err(if dst_is_dir {
+                    SyscallError::IsADirectory
+                } else {
+                    SyscallError::NotADirectory
+                });
             }
             if let Some(inode) = st.inodes.get(&existing) {
                 if let RamKind::Dir { children } = &inode.kind {
@@ -753,9 +932,51 @@ impl Scheme for RamfsScheme {
         let mut st = self.state.lock();
         let now = RamState::now_ns();
         let ino = st.lookup(path).ok_or(SyscallError::NotFound)?;
+        {
+            let inode = st.inodes.get(&ino).ok_or(SyscallError::NotFound)?;
+            if !RamState::owns(inode) {
+                return Err(SyscallError::PermissionDenied);
+            }
+        }
         let inode = st.inodes.get_mut(&ino).ok_or(SyscallError::NotFound)?;
         let type_bits = inode.mode & 0o170_000;
         inode.mode = type_bits | (mode & 0o7777);
+        inode.ctime_ns = now;
+        Ok(())
+    }
+
+    //  utimens =============================
+
+    /// Sets atime/mtime (`UTIME_NOW` / `UTIME_OMIT` honoured); ctime = now.
+    fn utimens(
+        &self,
+        path: &str,
+        atime: strat9_abi::data::TimeSpec,
+        mtime: strat9_abi::data::TimeSpec,
+    ) -> Result<(), SyscallError> {
+        use strat9_abi::ipc_payload::{UTIME_NOW, UTIME_OMIT};
+        let path = path.trim_matches('/');
+        let mut st = self.state.lock();
+        let now = RamState::now_ns();
+        let ino = st.lookup(path).ok_or(SyscallError::NotFound)?;
+        {
+            let inode = st.inodes.get(&ino).ok_or(SyscallError::NotFound)?;
+            if !RamState::owns(inode) {
+                return Err(SyscallError::PermissionDenied);
+            }
+        }
+        let inode = st.inodes.get_mut(&ino).ok_or(SyscallError::NotFound)?;
+        let resolve = |t: strat9_abi::data::TimeSpec, current: u64| -> u64 {
+            match t.tv_nsec {
+                n if n == UTIME_NOW as i64 => now,
+                n if n == UTIME_OMIT as i64 => current,
+                n => (t.tv_sec.max(0) as u64)
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(n.max(0) as u64),
+            }
+        };
+        inode.atime_ns = resolve(atime, inode.atime_ns);
+        inode.mtime_ns = resolve(mtime, inode.mtime_ns);
         inode.ctime_ns = now;
         Ok(())
     }
@@ -767,6 +988,9 @@ impl Scheme for RamfsScheme {
         let mut st = self.state.lock();
         let now = RamState::now_ns();
         let inode = st.inodes.get_mut(&file_id).ok_or(SyscallError::BadHandle)?;
+        if !RamState::owns(inode) {
+            return Err(SyscallError::PermissionDenied);
+        }
         let type_bits = inode.mode & 0o170_000;
         inode.mode = type_bits | (mode & 0o7777);
         inode.ctime_ns = now;
@@ -791,7 +1015,8 @@ impl Scheme for RamfsScheme {
             return Err(SyscallError::AlreadyExists);
         }
 
-        let (parent_ino, name) = st.lookup_parent(new_path).ok_or(SyscallError::NotFound)?;
+        let (parent_ino, name) = st.lookup_parent(new_path)?;
+        st.require(parent_ino, 3)?;
         if let Some(parent) = st.inodes.get_mut(&parent_ino) {
             if let RamKind::Dir { ref mut children } = parent.kind {
                 children.insert(String::from(name), ino);
@@ -821,7 +1046,8 @@ impl Scheme for RamfsScheme {
             return Err(SyscallError::AlreadyExists);
         }
 
-        let (parent_ino, name) = st.lookup_parent(link_path).ok_or(SyscallError::NotFound)?;
+        let (parent_ino, name) = st.lookup_parent(link_path)?;
+        st.require(parent_ino, 3)?;
         let new_ino = self.next_ino.fetch_add(1, Ordering::Relaxed);
         st.inodes.insert(
             new_ino,

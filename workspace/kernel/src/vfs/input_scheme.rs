@@ -1,7 +1,31 @@
-//! Input scheme : exposes raw keyboard and mouse events to userspace.
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
+//! Input scheme : exposes keyboard and mouse events to userspace.
 //!
-//! Mounted at `/dev/input`. Provides two virtual files:
-//!   `/dev/input/kbd`  : raw keyboard scancodes (1 byte per event)
+//! Mounted at `/dev/input`. Provides three virtual files:
+//!   `/dev/input/kbd`   : raw PS/2 set-1 scancodes (1 byte per event, `0xE0`
+//!                        prefixes included, bit 7 = release)
+//!   `/dev/input/text`  : kernel-decoded text (UTF-8 plus `strat9_keymap::KEY_*`)
 //!   `/dev/input/mouse` : raw mouse events (7 bytes per event)
 //!
 //! The scheme reads from the kernel-internal ring buffers (keyboard.rs,
@@ -11,17 +35,31 @@
 
 use crate::syscall::error::SyscallError;
 use alloc::{string::String, vec, vec::Vec};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::scheme::{
     finalize_pseudo_stat, DirEntry, FileFlags, FileStat, OpenFlags, OpenResult, Scheme, DEV_INPUT,
 };
 
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+/// Directory file IDs start past the three device IDs so that `close` on a
+/// directory handle never maps onto a device claim (see `close` below).
+static NEXT_ID: AtomicU64 = AtomicU64::new(4);
 
 /// File IDs for the two virtual input devices.
 const KBD_FILE_ID: u64 = 1;
 const MOUSE_FILE_ID: u64 = 2;
+const TEXT_FILE_ID: u64 = 3;
+
+/// Exclusive-reader claims. `kbd` and `text` share the keyboard stream, so they
+/// share one claim; `mouse` has its own.
+static KBD_CLAIMED: AtomicBool = AtomicBool::new(false);
+static MOUSE_CLAIMED: AtomicBool = AtomicBool::new(false);
+
+fn claim(flag: &AtomicBool) -> Result<(), SyscallError> {
+    flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .map(|_| ())
+        .map_err(|_| SyscallError::Busy)
+}
 
 pub struct InputScheme;
 
@@ -36,6 +74,7 @@ impl Scheme for InputScheme {
         let file_id = match path {
             "kbd" | "keyboard" => KBD_FILE_ID,
             "mouse" => MOUSE_FILE_ID,
+            "text" => TEXT_FILE_ID,
             "" | "/" => {
                 return Ok(OpenResult {
                     file_id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
@@ -45,6 +84,15 @@ impl Scheme for InputScheme {
             }
             _ => return Err(SyscallError::NotFound),
         };
+        match file_id {
+            KBD_FILE_ID | TEXT_FILE_ID => claim(&KBD_CLAIMED)?,
+            MOUSE_FILE_ID => claim(&MOUSE_CLAIMED)?,
+            _ => {}
+        }
+        if file_id == KBD_FILE_ID {
+            // A new raw reader must not replay stale keystrokes.
+            crate::arch::keyboard::flush_raw();
+        }
 
         Ok(OpenResult {
             file_id,
@@ -53,16 +101,23 @@ impl Scheme for InputScheme {
         })
     }
 
-    /// Read raw keyboard scancodes.
+    /// Read raw keyboard scancodes (`kbd`) or decoded text (`text`).
     ///
-    /// Each byte is a PS/2 set-1 scancode. Bit 7 set = key released.
-    /// The Input Server in userspace handles layout translation.
+    /// `kbd`: each byte is a PS/2 set-1 scancode, bit 7 set = key released;
+    /// the Input Server in userspace handles layout translation.
+    /// `text`: bytes already translated by the kernel layout.
     fn read(&self, file_id: u64, _offset: u64, buf: &mut [u8]) -> Result<usize, SyscallError> {
         match file_id {
-            KBD_FILE_ID => {
+            KBD_FILE_ID | TEXT_FILE_ID => {
+                let raw = file_id == KBD_FILE_ID;
                 let mut count = 0;
                 for slot in buf.iter_mut() {
-                    match crate::arch::keyboard::read_char() {
+                    let next = if raw {
+                        crate::arch::keyboard::read_raw()
+                    } else {
+                        crate::arch::keyboard::read_char()
+                    };
+                    match next {
                         Some(ch) => {
                             *slot = ch;
                             count += 1;
@@ -102,13 +157,31 @@ impl Scheme for InputScheme {
         Err(SyscallError::PermissionDenied) // Input is read-only
     }
 
-    fn close(&self, _file_id: u64) -> Result<(), SyscallError> {
+    fn close(&self, file_id: u64) -> Result<(), SyscallError> {
+        match file_id {
+            KBD_FILE_ID | TEXT_FILE_ID => KBD_CLAIMED.store(false, Ordering::Release),
+            MOUSE_FILE_ID => MOUSE_CLAIMED.store(false, Ordering::Release),
+            _ => {}
+        }
         Ok(())
+    }
+
+    /// Metadata without claiming a reader: `stat`/`ls` must not steal or
+    /// release the exclusive claim held by the actual reader.
+    fn stat_by_path(&self, path: &str) -> Result<FileStat, SyscallError> {
+        let file_id = match path {
+            "kbd" | "keyboard" => KBD_FILE_ID,
+            "mouse" => MOUSE_FILE_ID,
+            "text" => TEXT_FILE_ID,
+            "" | "/" => 0,
+            _ => return Err(SyscallError::NotFound),
+        };
+        self.stat(file_id)
     }
 
     fn stat(&self, file_id: u64) -> Result<FileStat, SyscallError> {
         let (mode, size) = match file_id {
-            KBD_FILE_ID => (0o020000 | 0o444, 0u64), // S_IFCHR | r--r--r--
+            KBD_FILE_ID | TEXT_FILE_ID => (0o020000 | 0o444, 0u64), // S_IFCHR | r--r--r--
             MOUSE_FILE_ID => (0o020000 | 0o444, 0u64),
             _ => (0o040555, 0u64), // directory
         };
@@ -133,6 +206,11 @@ impl Scheme for InputScheme {
                 ino: KBD_FILE_ID,
                 file_type: super::scheme::DT_CHR,
                 name: String::from("kbd"),
+            },
+            DirEntry {
+                ino: TEXT_FILE_ID,
+                file_type: super::scheme::DT_CHR,
+                name: String::from("text"),
             },
             DirEntry {
                 ino: MOUSE_FILE_ID,

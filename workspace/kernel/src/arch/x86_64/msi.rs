@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! MSI / MSI-X interrupt support for PCI devices (x86_64).
 //!
 //! MSI (Message Signalled Interrupts) bypass the I/O APIC entirely:
@@ -8,6 +30,62 @@
 //! - Intel 64 and IA-32 SDM, Vol. 3A, §10.11
 
 use crate::{arch::x86_64::pci::*, hardware::pci_client::PciDevice};
+
+/// First vector handed out to MSI/MSI-X capable devices.
+///
+/// 0x30-0x3F stay reserved for the legacy PIC remap, 0xE0/0xF0/0xF1 for the
+/// kernel IPIs. Devices must not derive their vector from
+/// `interrupt_line`: several PCI functions share one INTx pin, so GPU and NIC
+/// on the same line would be programmed on the same vector and one device's
+/// interrupts would be dispatched to the other's handler.
+const MSI_VECTOR_BASE: u8 = 0x40;
+const MSI_VECTOR_END: u8 = 0xD0;
+
+static NEXT_MSI_VECTOR: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(MSI_VECTOR_BASE);
+
+/// Reserve the next free MSI/MSI-X vector.
+fn alloc_msi_vector() -> u8 {
+    NEXT_MSI_VECTOR
+        .try_update(
+            core::sync::atomic::Ordering::Relaxed,
+            core::sync::atomic::Ordering::Relaxed,
+            |v| {
+                if v + 1 >= MSI_VECTOR_END {
+                    None
+                } else {
+                    Some(v + 1)
+                }
+            },
+        )
+        .unwrap_or(MSI_VECTOR_BASE)
+}
+
+/// True when interrupt remapping is both advertised and active.
+///
+/// P0 keeps the VT-d backend inactive, so this is `false` on real hardware;
+/// the MSI path therefore refuses destination IDs that do not fit the 8-bit
+/// MSI address field instead of silently truncating them.
+fn interrupt_remapping_active() -> bool {
+    crate::arch::iommu::interrupt_remapping_active()
+}
+
+/// Build the MSI message address for `lapic_id`.
+///
+/// Without interrupt remapping the destination APIC ID is encoded in bits
+/// 19:12 of the message address, so IDs above 255 cannot be represented and
+/// must not be truncated.
+fn msi_message_address(lapic_id: u32) -> Option<u32> {
+    if lapic_id <= 0xFF {
+        Some(MSI_ADDR_BASE | (lapic_id << MSI_ADDR_DEST_SHIFT))
+    } else if interrupt_remapping_active() {
+        // With interrupt remapping the destination lives in the IRTE; the
+        // message address is the standard base.
+        Some(MSI_ADDR_BASE)
+    } else {
+        None
+    }
+}
 
 /// Try to enable MSI on `pci_dev` with `vector`.
 ///
@@ -31,7 +109,16 @@ fn enable_msi(pci_dev: &PciDevice, vector: u8) -> bool {
     let lapic_id = crate::arch::x86_64::apic::lapic_id();
 
     // Message Address = 0xFEE0_0000 | (LAPIC ID << 12)
-    let msg_addr = MSI_ADDR_BASE | (lapic_id << MSI_ADDR_DEST_SHIFT);
+    let Some(msg_addr) = msi_message_address(lapic_id) else {
+        log::warn!(
+            "MSI: {:04x}:{:04x} wants APIC id {:#x} but MSI destinations are 8-bit \
+             and interrupt remapping is unavailable; keeping INTx",
+            pci_dev.vendor_id,
+            pci_dev.device_id,
+            lapic_id
+        );
+        return false;
+    };
 
     // Message Data = vector (fixed delivery, edge-triggered)
     let msg_data = vector as u16;
@@ -142,7 +229,16 @@ fn enable_msix(pci_dev: &PciDevice, vector: u8) -> bool {
     let table_virt = crate::memory::phys_to_virt(table_phys) as *mut u32;
 
     let lapic_id = crate::arch::x86_64::apic::lapic_id();
-    let msg_addr = MSI_ADDR_BASE | (lapic_id << MSI_ADDR_DEST_SHIFT);
+    let Some(msg_addr) = msi_message_address(lapic_id) else {
+        log::warn!(
+            "MSI-X: {:04x}:{:04x} wants APIC id {:#x} but MSI destinations are 8-bit \
+             and interrupt remapping is unavailable; keeping INTx",
+            pci_dev.vendor_id,
+            pci_dev.device_id,
+            lapic_id
+        );
+        return false;
+    };
     let msg_data = vector as u32; // bits 7:0 = vector
 
     // Program the first MSI-X table entry (16 bytes per entry).
@@ -195,13 +291,9 @@ fn enable_msix(pci_dev: &PciDevice, vector: u8) -> bool {
 /// is cosmetic).
 pub fn probe_and_enable(pci_dev: &PciDevice, prefer_msix: bool) -> (u8, u8) {
     let irq_line = pci_dev.interrupt_line;
-    let vector = if irq_line < 16 && irq_line != 0 && irq_line != 0xFF {
-        0x20 + irq_line
-    } else if irq_line != 0 && irq_line != 0xFF {
-        irq_line
-    } else {
-        0x20 // fallback vector
-    };
+    // Never derive the vector from interrupt_line : INTx pins are shared, so
+    // two devices on the same line would land on one IDT entry.
+    let vector = alloc_msi_vector();
 
     // 1. Try MSI-X first (if preferred and available).
     if prefer_msix && enable_msix(pci_dev, vector) {
@@ -213,12 +305,20 @@ pub fn probe_and_enable(pci_dev: &PciDevice, prefer_msix: bool) -> (u8, u8) {
         return (irq_line, vector);
     }
 
-    // 3. Fall back to INTx : caller must route via I/O APIC.
+    // 3. Fall back to INTx : caller must route via I/O APIC. The vector was
+    // not programmed on the device, so the caller derives its own.
     log::info!(
         "MSI/MSI-X unavailable on {:04x}:{:04x}, falling back to INTx IRQ {}",
         pci_dev.vendor_id,
         pci_dev.device_id,
         irq_line,
     );
-    (irq_line, vector)
+    (
+        irq_line,
+        if irq_line < 16 {
+            0x20 + irq_line
+        } else {
+            irq_line
+        },
+    )
 }

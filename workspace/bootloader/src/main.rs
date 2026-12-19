@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 #![no_std]
 #![no_main]
 
@@ -27,6 +49,85 @@ mod modules;
 mod page_tables;
 mod paging;
 
+// FileInfo requires 8-byte alignment; a plain [u8; N] does not promise it.
+#[repr(align(8))]
+struct InfoBuffer([u8; 512]);
+
+static COM1_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Panic handler that never touches UEFI firmware services.
+///
+/// `uefi`'s built-in handler (feature `panic_handler`) prints through the
+/// Output protocol, which dereferences the Boot Services table. EDK2 sets
+/// `gBS = NULL` during `ExitBootServices`, so a panic raised on the handoff
+/// path jumps into unmapped memory and takes QEMU down with it. It also spins
+/// 300 M times before giving up, which is the "very slow" stall.
+///
+/// COM1 (0x3F8) and the QEMU debug port (0xE9) are plain I/O ports: valid
+/// before, during and after ExitBootServices.
+#[panic_handler]
+fn panic_handler(info: &core::panic::PanicInfo) -> ! {
+    unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
+
+    // The debug port needs no handshake, so it still works if the UART is
+    // wedged or was never initialised on this boot path.
+    for &b in b"[boot] PANIC: " {
+        unsafe { core::arch::asm!("out 0xe9, al", in("al") b, options(nomem, nostack)) };
+    }
+    let _ = write!(PanicPort, "{info}");
+    for &b in b"\r\n[boot] HALTED\r\n" {
+        unsafe { core::arch::asm!("out 0xe9, al", in("al") b, options(nomem, nostack)) };
+    }
+
+    // Avoid polling an uninitialized UART: the debug-port copy above is
+    // available throughout the handoff and is the authoritative panic log.
+    if COM1_READY.load(core::sync::atomic::Ordering::Acquire) {
+        unsafe { write_com1(b"[boot] PANIC: ") };
+        let mut copy = [0u8; 256];
+        let mut n = 0usize;
+        {
+            let mut sink = CharSink(&mut copy, &mut n);
+            let _ = write!(sink, "{info}");
+        }
+        let message_len = n.min(copy.len() - 2);
+        copy[message_len] = b'\r';
+        copy[message_len + 1] = b'\n';
+        unsafe { write_com1(&copy[..message_len + 2]) };
+    }
+
+    loop {
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };
+    }
+}
+
+/// `core::fmt::Write` sink that mirrors each byte to the QEMU debug port.
+struct PanicPort;
+
+impl Write for PanicPort {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        for &b in s.as_bytes() {
+            unsafe { core::arch::asm!("out 0xe9, al", in("al") b, options(nomem, nostack)) };
+        }
+        Ok(())
+    }
+}
+
+/// `core::fmt::Write` sink that copies formatted bytes into a fixed buffer.
+struct CharSink<'a>(&'a mut [u8], &'a mut usize);
+
+impl Write for CharSink<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        for &b in s.as_bytes() {
+            if *self.1 >= self.0.len() {
+                return Ok(());
+            }
+            self.0[*self.1] = b;
+            *self.1 += 1;
+        }
+        Ok(())
+    }
+}
+
 use boot_plan::DirectMapPlan;
 use memory::{BootError, BootMemory, BootResult};
 use memory_map::{MemoryMapBuilder, PhysicalRange, MAX_MEMORY_REGIONS, PAGE_SIZE};
@@ -50,19 +151,26 @@ fn efi_main() -> Status {
 }
 
 fn boot_kernel() -> BootResult<()> {
+    let mut boot_timer = BootTimer::new();
     // Own permanent allocations before opening other resources, so an error
     // return closes files and drops temporary buffers before freeing their pages.
     let mut boot_memory = BootMemory::new();
+
+    // TODO : add Vergen here
     uefi::system::with_stdout(|stdout| {
-        let _ = writeln!(stdout, "Strat9-OS bootloader. Version 0.1.0, UEFI mode.");
+        let _ = writeln!(stdout, "Strat9-OS bootloader UEFI mode, version 0.1.0.");
         let _ = writeln!(
             stdout,
-            "Copyright (C) 2026 Guillaume Gielly. All rights reserved."
+            "Copyright (C) 2024-26 Guillaume Gielly. Licenced under the GPL version 3."
         );
     });
 
+    boot_timer.announce_tsc();
+    boot_timer.mark_uefi("start");
+
     // Check the CPU and locate every byte of the EFI transition image.
     let cpu_features = cpu::detect().map_err(BootError::invalid)?;
+    boot_timer.mark_uefi("CPU features detected");
     let image_handle = uefi::boot::image_handle();
     let loader_image = {
         let image = uefi::boot::open_protocol_exclusive::<LoadedImage>(image_handle)
@@ -103,9 +211,9 @@ fn boot_kernel() -> BootResult<()> {
         .into_regular_file()
         .ok_or_else(|| BootError::invalid("kernel.elf is not a regular file"))?;
 
-    let mut file_info_buf = [0u8; 512];
+    let mut file_info_buf = InfoBuffer([0; 512]);
     let file_info = file
-        .get_info::<FileInfo>(&mut file_info_buf)
+        .get_info::<FileInfo>(&mut file_info_buf.0)
         .map_err(|error| BootError::firmware("kernel file information", error.status()))?;
     let file_size = file_info.file_size() as usize;
 
@@ -118,13 +226,19 @@ fn boot_kernel() -> BootResult<()> {
     buf.try_reserve_exact(file_size)
         .map_err(|_| BootError::out_of_resources("kernel file buffer"))?;
     buf.resize(file_size, 0u8);
-    let read = file
-        .read(&mut buf)
-        .map_err(|error| BootError::firmware("read kernel.elf", error.status()))?;
-    if read != file_size {
-        return Err(BootError::invalid(
-            "kernel.elf ended before its advertised size",
-        ));
+    let mut offset = 0usize;
+    while offset < file_size {
+        // UEFI allows short reads: keep reading until the advertised size is
+        // covered instead of treating a partial read as a truncated file.
+        let read = file
+            .read(&mut buf[offset..])
+            .map_err(|error| BootError::firmware("read kernel.elf", error.status()))?;
+        if read == 0 {
+            return Err(BootError::invalid(
+                "kernel.elf ended before its advertised size",
+            ));
+        }
+        offset += read.min(file_size - offset);
     }
     drop(file);
 
@@ -137,6 +251,7 @@ fn boot_kernel() -> BootResult<()> {
     });
 
     let mut elf_info = elf::parse_elf64(&buf).map_err(BootError::invalid)?;
+    boot_timer.mark_uefi("kernel ELF parsed");
     let kernel_allocation = boot_memory.allocate_preferred(
         elf_info.phys_base,
         elf_info.image_size(),
@@ -145,6 +260,19 @@ fn boot_kernel() -> BootResult<()> {
     // SAFETY: UEFI reserved this whole image before any segment is written.
     // The source Vec is a separate, still-live UEFI allocation.
     unsafe { elf_info.load_into(&buf, kernel_allocation) }.map_err(BootError::invalid)?;
+
+    // Keep a copy of the original ELF file for the kernel's panic symbol
+    // resolver. The loaded PT_LOAD image does not contain the ELF section
+    // table, so it cannot be used to recover .symtab/.strtab later.
+    let kernel_elf_allocation = boot_memory.allocate(file_size as u64, "kernel ELF symbols")?;
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            buf.as_ptr(),
+            kernel_elf_allocation.base as *mut u8,
+            file_size,
+        );
+    }
+    let kernel_elf_base = kernel_elf_allocation.base;
     drop(buf);
 
     uefi::system::with_stdout(|stdout| {
@@ -157,6 +285,7 @@ fn boot_kernel() -> BootResult<()> {
 
     // Load modules
     let module_list = modules::load_modules(&mut volume, &mut boot_memory)?;
+    boot_timer.mark_uefi("modules loaded");
 
     uefi::system::with_stdout(|stdout| {
         let _ = writeln!(stdout, "[boot] Modules: {}", module_list.len());
@@ -167,6 +296,8 @@ fn boot_kernel() -> BootResult<()> {
     let fb_width = framebuffer.width;
     let fb_height = framebuffer.height;
     let fb_stride = framebuffer.stride;
+    // GOP `Rgb`/`Bgr` are 32-bit 8:8:8:8 pixels: one byte per channel. The
+    // `Bitmask` format (arbitrary widths/shifts) is rejected in gop_geometry.
     let fb_bpp = if fb_phys == 0 { 0 } else { 32 };
     let fb_mask_size = if fb_phys == 0 { 0 } else { 8 };
 
@@ -174,12 +305,71 @@ fn boot_kernel() -> BootResult<()> {
     let rsdp_addr = uefi::system::with_config_table(|tables| {
         tables
             .iter()
-            .find(|e| {
-                e.guid == ConfigTableEntry::ACPI2_GUID || e.guid == ConfigTableEntry::ACPI_GUID
+            .find(|e| e.guid == ConfigTableEntry::ACPI2_GUID)
+            .or_else(|| {
+                tables
+                    .iter()
+                    .find(|e| e.guid == ConfigTableEntry::ACPI_GUID)
             })
             .map(|e| e.address as u64)
             .unwrap_or(0)
     });
+
+    // Optional boot configuration: `/boot/strat9.cfg` on the same ESP as
+    // kernel.elf. One `key=value` per line, `#` starts a comment. Because the
+    // kernel's `env_get` returns the FIRST match, these lines are written
+    // before the loader defaults and therefore override them. This is how a
+    // machine is switched to `console.mode=lite` (or `serial`) without
+    // rebuilding: edit the file on the ESP.
+    //
+    // 4 KiB: the shipped validation profiles (`s9vm-selftest.cfg`, ~2.6 KiB
+    // with its commented phase list) and `strat9.cfg` must fit without losing
+    // the active lines at the end of the file.
+    const MAX_BOOT_CONFIG: usize = 4096;
+    let mut boot_cfg = alloc::vec::Vec::new();
+    match volume.open(
+        cstr16!("\\boot\\strat9.cfg"),
+        FileMode::Read,
+        FileAttribute::empty(),
+    ) {
+        Ok(handle) => {
+            if let Some(mut cfg_file) = handle.into_regular_file() {
+                let mut cfg_buf = [0u8; MAX_BOOT_CONFIG];
+                match cfg_file.read(&mut cfg_buf) {
+                    Ok(n) => {
+                        // This is the only boot-path allocation not protected
+                        // against OOM: skip the config rather than panic.
+                        if boot_cfg.try_reserve(n).is_ok() {
+                            boot_cfg.extend_from_slice(&cfg_buf[..n]);
+                        } else {
+                            uefi::system::with_stdout(|stdout| {
+                                let _ = writeln!(
+                                    stdout,
+                                    "[boot] strat9.cfg skipped: out of memory"
+                                );
+                            });
+                        }
+                    }
+                    Err(error) => uefi::system::with_stdout(|stdout| {
+                        let _ =
+                            writeln!(stdout, "[boot] strat9.cfg read failed: {}", error.status());
+                    }),
+                }
+            }
+        }
+        Err(_) => {
+            // Absent config is the normal case, not an error.
+        }
+    }
+    if boot_cfg.len() == MAX_BOOT_CONFIG {
+        uefi::system::with_stdout(|stdout| {
+            let _ = writeln!(
+                stdout,
+                "[boot] strat9.cfg truncated at {} bytes",
+                MAX_BOOT_CONFIG
+            );
+        });
+    }
 
     // Build environment string
     let mut env_buf = [0u8; 4096];
@@ -193,6 +383,36 @@ fn boot_kernel() -> BootResult<()> {
     }
 
     {
+        // User configuration first: first match wins in the kernel parser.
+        for raw in boot_cfg.split(|b| *b == b'\n') {
+            let line = match core::str::from_utf8(raw) {
+                Ok(line) => line.trim_end_matches('\r').trim(),
+                Err(_) => continue,
+            };
+            if line.is_empty() || line.starts_with('#') || !line.contains('=') {
+                continue;
+            }
+            // Reject control bytes (including NUL, which would make the kernel
+            // stop parsing the environment early while env_len still counts
+            // the rest) and keys that belong to the loader's own contract.
+            if line.bytes().any(|b| b.is_ascii_control()) {
+                continue;
+            }
+            let key = line.split('=').next().unwrap_or("").trim();
+            if reserved_loader_key(key) {
+                uefi::system::with_stdout(|stdout| {
+                    let _ = writeln!(
+                        stdout,
+                        "[boot] strat9.cfg: ignoring loader-owned key '{}'",
+                        key
+                    );
+                });
+                continue;
+            }
+            env_write(&mut env_buf, &mut env_len, line);
+            env_write(&mut env_buf, &mut env_len, "\n");
+        }
+
         env_write(
             &mut env_buf,
             &mut env_len,
@@ -244,13 +464,30 @@ fn boot_kernel() -> BootResult<()> {
         env_write(&mut env_buf, &mut env_len, w.as_str());
     }
 
+    // env_write clamps at buf.len() - 1 (reserving the final NUL slot); reaching
+    // that bound means at least one key=value pair was silently dropped.
+    if env_len >= env_buf.len() - 1 {
+        uefi::system::with_stdout(|stdout| {
+            let _ = writeln!(
+                stdout,
+                "[boot] environment truncated at {} bytes",
+                env_buf.len() - 1
+            );
+        });
+    }
     env_buf[env_len] = 0;
     let env_total_size = env_len + 1;
 
     // Allocate every object that must survive the firmware before leaving UEFI.
     let stack_size: u64 = 64 * 1024;
-    let stack = boot_memory.allocate(stack_size, "kernel transition stack")?;
-    let stack_base = stack.base;
+    // One extra page below the usable stack: left unmapped in the new page
+    // tables as an overflow guard (the kernel entry stub runs on this stack).
+    let stack = boot_memory.allocate(stack_size + PAGE_SIZE, "kernel transition stack")?;
+    let stack_guard = PhysicalRange {
+        base: stack.base,
+        size: PAGE_SIZE,
+    };
+    let stack_base = stack.base + PAGE_SIZE;
     let module_table_size = modules::module_table_size();
     let module_table = boot_memory.allocate(module_table_size, "module table pages")?;
     let module_table_base = module_table.base;
@@ -277,6 +514,7 @@ fn boot_kernel() -> BootResult<()> {
         .map_err(BootError::invalid)?;
     let planning_map = uefi::boot::memory_map(MemoryType::LOADER_DATA)
         .map_err(|error| BootError::firmware("direct map planning", error.status()))?;
+    boot_timer.mark_uefi("planning memory map acquired");
     let mut write_back = alloc::vec::Vec::<PhysicalRange>::new();
     for entry in planning_map.entries() {
         let region = firmware_region(entry).map_err(BootError::invalid)?;
@@ -303,6 +541,7 @@ fn boot_kernel() -> BootResult<()> {
         }
     }
     drop(planning_map);
+    boot_timer.mark_uefi("planning memory map processed");
     write_back.sort_unstable_by_key(|range| range.base);
     let mut merged = 0;
     for index in 0..write_back.len() {
@@ -334,15 +573,18 @@ fn boot_kernel() -> BootResult<()> {
         write_back: &write_back,
         framebuffer: framebuffer_aperture,
         environment,
+        guards: core::slice::from_ref(&stack_guard),
     };
     let table_pages = mapping_plan.table_pages().map_err(BootError::invalid)?;
     let table_area = boot_memory.allocate(table_pages * PAGE_SIZE, "page-table arena")?;
     let pml4_phys = unsafe { paging::create_page_tables(table_area, &mapping_plan) }
         .map_err(BootError::invalid)?;
+    boot_timer.mark_uefi("page tables built");
 
     // GOP may use stolen RAM: exclude its whole aperture from the allocator,
     // without making BootMemory responsible for freeing firmware-owned pages.
     let mut reservations = alloc::vec::Vec::new();
+    boot_memory.sort_reservations();
     reservations
         .try_reserve_exact(boot_memory.reservations().len() + 1)
         .map_err(|_| BootError::out_of_resources("handoff reservations"))?;
@@ -355,8 +597,10 @@ fn boot_kernel() -> BootResult<()> {
             return Err(BootError::invalid("framebuffer overlaps boot allocations"));
         }
         reservations.push(framebuffer_aperture);
-        reservations.sort_unstable_by_key(|range| range.base);
     }
+    // MemoryMapBuilder walks reservations in ascending address order and may
+    // stop at the first range beyond the current firmware descriptor.
+    reservations.sort_unstable_by_key(|range| range.base);
 
     drop(volume);
     drop(fs);
@@ -364,9 +608,11 @@ fn boot_kernel() -> BootResult<()> {
     // its own final map; conversion is repeated below with the same bounded buffer.
     let preview = uefi::boot::memory_map(MemoryType::LOADER_DATA)
         .map_err(|error| BootError::firmware("memory map preflight", error.status()))?;
+    boot_timer.mark_uefi("preflight memory map acquired");
     convert_memory_map(&preview, &reservations, map_storage, &mapping_plan)
         .map_err(BootError::invalid)?;
     drop(preview);
+    boot_timer.mark_uefi("preflight memory map converted");
 
     uefi::system::with_stdout(|stdout| {
         let _ = writeln!(stdout, "[boot] ExitBootServices...");
@@ -374,14 +620,16 @@ fn boot_kernel() -> BootResult<()> {
 
     boot_memory.retain_for_handoff();
     let mmap_iter = unsafe { uefi::boot::exit_boot_services(Some(MemoryType::LOADER_DATA)) };
-    // No firmware calls follow: stop maskable interrupts and normalize DF before
-    // touching the execution environment. This asm is also a compiler memory barrier.
+    // Do this immediately after firmware exit, before even diagnostic I/O.
     unsafe { core::arch::asm!("cli", "cld", options(nostack)) };
+    // COM1 is not reconfigured yet; emit through QEMU's non-blocking debug port.
+    boot_timer.mark_e9("ExitBootServices returned");
 
     // No allocations, firmware calls or recoverable returns after this point.
     // Split around the exact owned pages, including every module payload.
     let region_count = convert_memory_map(&mmap_iter, &reservations, map_storage, &mapping_plan)
         .unwrap_or_else(|reason| halt_after_boot_services(reason));
+    boot_timer.mark_e9("final memory map converted");
 
     // Re-initialize serial port after ExitBootServices
     unsafe {
@@ -389,35 +637,24 @@ fn boot_kernel() -> BootResult<()> {
         let base: u16 = 0x3F8;
         core::arch::asm!("out dx, al", in("al") 0x00u8, in("dx") base + 1, options(nomem, nostack)); // Disable interrupts
         core::arch::asm!("out dx, al", in("al") 0x80u8, in("dx") base + 3, options(nomem, nostack)); // Enable DLAB
-        core::arch::asm!("out dx, al", in("al") 0x03u8, in("dx") base + 0, options(nomem, nostack)); // Set divisor lo (38400 baud)
+        core::arch::asm!("out dx, al", in("al") 0x01u8, in("dx") base + 0, options(nomem, nostack)); // Set divisor lo (115200 baud, matches console.baud)
         core::arch::asm!("out dx, al", in("al") 0x00u8, in("dx") base + 1, options(nomem, nostack)); // Set divisor hi
         core::arch::asm!("out dx, al", in("al") 0x03u8, in("dx") base + 3, options(nomem, nostack)); // 8 bits, no parity, one stop
         core::arch::asm!("out dx, al", in("al") 0xC7u8, in("dx") base + 2, options(nomem, nostack)); // Enable FIFO
         core::arch::asm!("out dx, al", in("al") 0x0Bu8, in("dx") base + 4, options(nomem, nostack)); // IRQs enabled, RTS/DSR set
 
-        // Test output
-        let msg = b"[boot] After ExitBootServices, serial OK\r\n";
-        let lsr: u16 = base + 5;
-        let thr: u16 = base;
-        for &b in msg {
-            loop {
-                let status: u8;
-                core::arch::asm!("in al, dx", out("al") status, in("dx") lsr, options(nomem, nostack));
-                if status & 0x20 != 0 {
-                    break;
-                }
-            }
-            core::arch::asm!("out dx, al", in("al") b, in("dx") thr, options(nomem, nostack));
-        }
+        write_com1(b"[boot] After ExitBootServices, serial OK\r\n");
     }
+    COM1_READY.store(true, core::sync::atomic::Ordering::Release);
+    boot_timer.mark_com1("serial initialized");
 
     // Step 11: Build KernelArgs
     let (bss_virt_base, bss_virt_size) = elf_info.bss_range();
     let args = KernelArgs {
         magic: strat9_abi::boot::STRAT9_BOOT_MAGIC,
         abi_version: strat9_abi::boot::STRAT9_BOOT_ABI_VERSION,
-        kernel_base: elf_info.phys_base,
-        kernel_size: elf_info.phys_end - elf_info.phys_base,
+        kernel_base: kernel_elf_base,
+        kernel_size: file_size as u64,
         acpi_rsdp_base: rsdp_addr,
         memory_map_base: mmap_region_base,
         memory_map_size: region_count as u64 * core::mem::size_of::<MemoryRegion>() as u64,
@@ -446,21 +683,6 @@ fn boot_kernel() -> BootResult<()> {
     unsafe { args_ptr.write(args) };
 
     unsafe {
-        let write_com1 = |s: &[u8]| {
-            let lsr: u16 = 0x3F8 + 5;
-            let thr: u16 = 0x3F8;
-            for &b in s {
-                loop {
-                    let status: u8;
-                    core::arch::asm!("in al, dx", out("al") status, in("dx") lsr, options(nomem, nostack));
-                    if status & 0x20 != 0 {
-                        break;
-                    }
-                }
-                core::arch::asm!("out dx, al", in("al") b, in("dx") thr, options(nomem, nostack));
-            }
-        };
-
         fn hex_str(val: u64, buf: &mut [u8; 18]) -> &[u8] {
             const HEX: &[u8; 16] = b"0123456789abcdef";
             let mut i = 16;
@@ -504,6 +726,7 @@ fn boot_kernel() -> BootResult<()> {
         for _ in 0..100000 {
             core::arch::asm!("pause", options(nomem, nostack));
         }
+        boot_timer.mark_com1("handoff pause complete");
 
         write_com1(b"[boot] Jumping to kernel (after pause)...\r\n");
     }
@@ -520,6 +743,134 @@ fn boot_kernel() -> BootResult<()> {
             elf_info.entry,
             args_ptr as u64,
         );
+    }
+}
+
+/// Reports elapsed wall time between boot milestones.
+///
+/// The TSC scale comes from CPUID, so the millisecond figures are comparable
+/// across machines. A CPU that reports no frequency keeps raw tick counts
+/// rather than printing a duration derived from a guessed scale.
+struct BootTimer {
+    started: u64,
+    previous: u64,
+    /// TSC frequency in kHz; 0 means unknown.
+    khz: u64,
+}
+
+impl BootTimer {
+    fn new() -> Self {
+        let now = read_tsc();
+        Self {
+            started: now,
+            previous: now,
+            khz: cpu::tsc_frequency_khz().unwrap_or(0),
+        }
+    }
+
+    /// State the TSC scale once, so the timings that follow can be trusted or
+    /// explicitly discounted.
+    fn announce_tsc(&self) {
+        uefi::system::with_stdout(|stdout| {
+            if self.khz > 0 {
+                let _ = writeln!(
+                    stdout,
+                    "[boot] TSC: {}.{:03} MHz",
+                    self.khz / 1_000,
+                    self.khz % 1_000
+                );
+            } else {
+                let _ = writeln!(
+                    stdout,
+                    "[boot] TSC: frequency unknown, timings stay in ticks"
+                );
+            }
+        });
+    }
+
+    fn mark_uefi(&mut self, stage: &str) {
+        let now = read_tsc();
+        let mut line = [0u8; 128];
+        let len = format_timing_line(
+            &mut line,
+            now - self.started,
+            now - self.previous,
+            stage,
+            self.khz,
+        );
+        uefi::system::with_stdout(|stdout| {
+            let _ =
+                stdout.write_str(core::str::from_utf8(&line[..len]).unwrap_or("[boot] timing\n"));
+        });
+        // Exclude the cost of printing this marker from the next stage.
+        self.previous = read_tsc();
+    }
+
+    fn mark_e9(&mut self, stage: &str) {
+        let now = read_tsc();
+        let mut line = [0u8; 128];
+        let len = format_timing_line(
+            &mut line,
+            now - self.started,
+            now - self.previous,
+            stage,
+            self.khz,
+        );
+        unsafe { write_e9(&line[..len]) };
+        self.previous = read_tsc();
+    }
+
+    fn mark_com1(&mut self, stage: &str) {
+        let now = read_tsc();
+        let mut line = [0u8; 128];
+        let len = format_timing_line(
+            &mut line,
+            now - self.started,
+            now - self.previous,
+            stage,
+            self.khz,
+        );
+        unsafe { write_com1(&line[..len]) };
+        // Do not charge serial output time to the next measured operation.
+        self.previous = read_tsc();
+    }
+}
+
+fn format_timing_line(
+    line: &mut [u8; 128],
+    total: u64,
+    delta: u64,
+    stage: &str,
+    khz: u64,
+) -> usize {
+    let mut writer = BufWriter { buf: line, pos: 0 };
+    if khz > 0 {
+        // A kHz scale cancels the milliseconds factor exactly: ms = ticks / kHz.
+        // Splitting first keeps the fractional part from losing precision.
+        let _ = writeln!(
+            writer,
+            "[boot +{}.{:03} ms, +{}.{:03} ms] {}\r\n",
+            total / khz,
+            (total % khz) * 1_000 / khz,
+            delta / khz,
+            (delta % khz) * 1_000 / khz,
+            stage
+        );
+    } else {
+        let _ = writeln!(writer, "[boot +{} ticks, +{}] {}\r\n", total, delta, stage);
+    }
+    let len = writer.pos;
+    drop(writer);
+    len
+}
+
+fn read_tsc() -> u64 {
+    cpu::rdtsc()
+}
+
+unsafe fn write_e9(bytes: &[u8]) {
+    for &byte in bytes {
+        core::arch::asm!("out 0xe9, al", in("al") byte, options(nomem, nostack));
     }
 }
 
@@ -594,6 +945,18 @@ fn convert_memory_map(
     Ok(builder.len())
 }
 
+/// Keys whose value is part of the loader/kernel contract and must not be
+/// overridable from `strat9.cfg` on the ESP.
+///
+/// The kernel's `env_get` returns the first match, and user configuration is
+/// written before loader defaults, so without this filter a config line such
+/// as `loader.paging=x` would disable `retire_uefi_identity_code()`.
+fn reserved_loader_key(key: &str) -> bool {
+    ["loader.", "fb.", "acpi.", "kernel."]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+}
+
 fn needs_direct_mapping(ty: MemoryType) -> bool {
     // Include firmware-owned RAM holding ACPI/configuration tables as well as
     // allocatable RAM. Mapping these ranges does not make them reclaimable.
@@ -622,6 +985,8 @@ fn firmware_region(entry: &MemoryDescriptor) -> Result<MemoryRegion, &'static st
         | MemoryType::BOOT_SERVICES_DATA
         | MemoryType::LOADER_CODE
         | MemoryType::LOADER_DATA => MemoryKind::Reclaim,
+        MemoryType::UNUSABLE => MemoryKind::Bad,
+        MemoryType::ACPI_NON_VOLATILE => MemoryKind::AcpiNvs,
         _ => MemoryKind::Reserved,
     };
     entry
@@ -709,30 +1074,75 @@ fn select_framebuffer() -> graphics::Framebuffer {
 
 /// Fatal errors after ExitBootServices must not unwind, return to UEFI, use its
 /// allocator, or wait forever for a serial port that may not exist.
+/// Write a byte to COM1, bounding the transmit-ready wait.
+///
+/// The status poll used to be an unbounded `loop`. If the emulated UART
+/// never reports THR-empty : which happens when the port has not finished
+/// being reprogrammed after `ExitBootServices`, or when QEMU tears the
+/// device down : the bootloader hangs here forever with no way to report it.
+/// Dropping the byte after a bounded wait keeps the handoff moving.
+unsafe fn write_com1_byte(byte: u8) {
+    const LSR: u16 = 0x3F8 + 5;
+    const THR: u16 = 0x3F8;
+    const TX_READY: u8 = 0x20;
+    const MAX_SPIN: usize = 50_000;
+
+    for _ in 0..MAX_SPIN {
+        let status: u8;
+        core::arch::asm!("in al, dx", out("al") status, in("dx") LSR, options(nomem, nostack));
+        if status & TX_READY != 0 {
+            core::arch::asm!("out dx, al", in("al") byte, in("dx") THR, options(nomem, nostack));
+            return;
+        }
+        core::hint::spin_loop();
+    }
+    // Best effort: emit anyway rather than lose the byte.
+    core::arch::asm!("out dx, al", in("al") byte, in("dx") THR, options(nomem, nostack));
+}
+
+/// Write a whole slice to COM1.
+unsafe fn write_com1(bytes: &[u8]) {
+    for &b in bytes {
+        write_com1_byte(b);
+    }
+}
+
 fn halt_after_boot_services(reason: &str) -> ! {
     unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
-    let parts: [&[u8]; 3] = [b"[boot] FATAL: ", reason.as_bytes(), b"\r\n"];
-    for part in parts {
-        for &byte in part {
-            unsafe {
-                core::arch::asm!("out 0xe9, al", in("al") byte, options(nomem, nostack));
-                for _ in 0..10_000 {
-                    let status: u8;
-                    core::arch::asm!(
-                        "in al, dx", in("dx") 0x3FDu16, out("al") status,
-                        options(nomem, nostack),
-                    );
-                    if status & 0x20 != 0 {
-                        core::arch::asm!(
-                            "out dx, al", in("dx") 0x3F8u16, in("al") byte,
-                            options(nomem, nostack),
-                        );
-                        break;
-                    }
-                }
-            }
+    // Debug port first: the firmware is gone but the 0xE9 hack still works
+    // under QEMU and does not depend on the UART being responsive.
+    let mut line = [0u8; 128];
+    let prefix = b"[boot] FATAL: ";
+    let mut n = 0usize;
+    while n < prefix.len() && n < line.len() {
+        line[n] = prefix[n];
+        n += 1;
+    }
+    for &b in reason.as_bytes() {
+        if n < line.len() - 2 {
+            line[n] = b;
+            n += 1;
         }
     }
+    while n < line.len() - 2 {
+        line[n] = b' ';
+        n += 1;
+    }
+    line[n] = b'\r';
+    line[n + 1] = b'\n';
+    n += 2;
+    for &b in &line[..n] {
+        unsafe { core::arch::asm!("out 0xe9, al", in("al") b, options(nomem, nostack)) };
+    }
+    // Same message on COM1, with a bounded wait so a wedged UART cannot
+    // hide the failure behind an infinite spin.
+    let mut com = [0u8; 128];
+    let mut m = 0usize;
+    while m < n {
+        com[m] = line[m];
+        m += 1;
+    }
+    unsafe { write_com1(&com[..m]) };
     loop {
         unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };
     }

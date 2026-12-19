@@ -1,3 +1,25 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
 //! L2 host-test harness for the Bedrock kernel.
 //!
 //! This crate compiles **verbatim copies** of the kernel's pure modules via
@@ -30,69 +52,28 @@ pub use sync::irq::{with_irqs_disabled, IrqDisabledToken};
 /// Fake arch layer: only the per-CPU preemption hooks the sync primitives
 /// touch; on the host there is a single test thread.
 pub mod arch {
-    // The real arch facade re-exports the backend's IRQ helpers at the
-    // `crate::arch` root; mirror that so included kernel sources resolve.
-    pub use self::x86_64::{restore_flags, save_flags_and_cli};
+    pub use x86_64::{restore_flags, save_flags_and_cli};
 
-    /// Alias matching `crate::arch::percpu` used by included sources.
-    pub mod percpu {
-        pub use super::x86_64::percpu::*;
+    /// No TLB shootdown mailbox exists on the host.
+    pub fn service_pending_tlb_local() {}
+
+    pub mod timer {
+        pub const NS_PER_TICK: u64 = 1_000_000;
     }
 
-    /// Mirror of `kernel/src/arch/xshim.rs` on the x86_64 host: the real
-    /// `x86_64` crate types, exactly like the kernel build.
     pub mod xshim {
         pub use x86_64::{
-            structures::paging::{
-                mapper::TranslateResult, PageTableFlags, PhysFrame, Size2MiB, Size4KiB,
-                Translate,
-            },
+            structures::paging::{PageTableFlags, PhysFrame, Size2MiB, Size4KiB},
             PhysAddr, VirtAddr,
         };
     }
 
     pub mod x86_64 {
-        use std::cell::Cell;
-
-        /// Fake RFLAGS returned by `save_flags_and_cli` (IF set).
-        pub const FAKE_IF_FLAGS: u64 = 0x200;
-
-        std::thread_local! {
-            static FLAGS_SAVES: Cell<u64> = const { Cell::new(0) };
-            static FLAGS_RESTORES: Cell<u64> = const { Cell::new(0) };
-            static LAST_RESTORED_FLAGS: Cell<u64> = const { Cell::new(0) };
-        }
-
-        /// Fake RFLAGS save/restore: single thread, nothing to mask, but the
-        /// calls are counted so guardian tests can assert balanced
-        /// enter/exit pairs and the exact restored value.
+        /// Fake RFLAGS save/restore: single thread, nothing to mask.
         pub fn save_flags_and_cli() -> u64 {
-            FLAGS_SAVES.with(|c| c.set(c.get() + 1));
-            FAKE_IF_FLAGS
+            0x200 // pretend IF was set
         }
-        pub fn restore_flags(flags: u64) {
-            FLAGS_RESTORES.with(|c| c.set(c.get() + 1));
-            LAST_RESTORED_FLAGS.with(|c| c.set(flags));
-        }
-
-        /// Number of flag saves on the current thread.
-        pub fn flags_save_count() -> u64 {
-            FLAGS_SAVES.with(Cell::get)
-        }
-        /// Number of flag restores on the current thread.
-        pub fn flags_restore_count() -> u64 {
-            FLAGS_RESTORES.with(Cell::get)
-        }
-        /// Flags passed to the most recent restore on the current thread.
-        pub fn last_restored_flags() -> u64 {
-            LAST_RESTORED_FLAGS.with(Cell::get)
-        }
-        /// Reset the per-thread counters (test isolation).
-        pub fn reset_flags_tracking() {
-            FLAGS_SAVES.with(|c| c.set(0));
-            FLAGS_RESTORES.with(|c| c.set(0));
-            LAST_RESTORED_FLAGS.with(|c| c.set(0));
-        }
+        pub fn restore_flags(_flags: u64) {}
 
         pub mod percpu {
             pub const MAX_CPUS: usize = 32;
@@ -120,10 +101,15 @@ pub mod arch {
             }
         }
     }
+
+    pub mod percpu {
+        pub use super::x86_64::percpu::*;
+    }
 }
 
 /// Fake process layer: single fake task; blocking is a test failure.
 pub mod process {
+    use alloc::sync::Arc;
     use core::{
         fmt,
         sync::atomic::{AtomicU64, Ordering},
@@ -132,6 +118,9 @@ pub mod process {
     /// Mirror of kernel TaskId (u64 newtype).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct TaskId(pub u64);
+
+    /// Mirror of kernel `Pid` (also used as thread-group id).
+    pub type Pid = u32;
 
     impl TaskId {
         pub fn new() -> Self {
@@ -154,9 +143,32 @@ pub mod process {
 
     static CURRENT: AtomicU64 = AtomicU64::new(1);
 
+    /// Minimal task surface used by timed wait queues.
+    pub struct Task {
+        pub wake_deadline_ns: AtomicU64,
+    }
+
+    impl Task {
+        pub fn new() -> Self {
+            Self {
+                wake_deadline_ns: AtomicU64::new(0),
+            }
+        }
+    }
+
     /// Fake current task: always TaskId(1).
     pub fn current_task_id() -> Option<TaskId> {
         Some(TaskId(CURRENT.load(Ordering::Relaxed)))
+    }
+
+    /// Timed waits cannot block on the host; expired-deadline paths need no task.
+    pub fn current_task_clone() -> Option<Arc<Task>> {
+        None
+    }
+
+    /// No real task registry exists in the host harness.
+    pub fn get_task_by_id(_id: TaskId) -> Option<Arc<Task>> {
+        None
     }
 
     /// Stand-in panic: kernel code must never reach this in host tests.
@@ -169,9 +181,24 @@ pub mod process {
         false
     }
 
-    /// Mirror of kernel/src/process/signal.rs surface used by pure modules.
+    pub fn wake_task_here(id: TaskId) -> bool {
+        wake_task(id)
+    }
+
+    pub mod scheduler {
+        pub fn ticks() -> u64 {
+            0
+        }
+
+        /// Monotonic clock used by the scheduler and wait queues. The host
+        /// harness has no timer, so time is frozen (same value the previous
+        /// `ticks() * NS_PER_TICK` formula produced).
+        pub fn now_ns() -> u64 {
+            0
+        }
+    }
+
     pub mod signal {
-        /// Host stand-in: the single fake task has no pending signals.
         pub fn has_pending_signals() -> bool {
             false
         }
@@ -182,6 +209,15 @@ pub mod process {
 pub mod silo {
     pub fn debug_boot_reg_active() -> bool {
         false
+    }
+}
+
+/// Host debug switches used by verbatim kernel modules.
+pub mod debug_cfg {
+    pub const E9_TRACE_LOCKS: bool = false;
+
+    pub const fn is_quiet() -> bool {
+        true
     }
 }
 
@@ -244,26 +280,17 @@ macro_rules! serial_force_println {
     ($($arg:tt)*) => { eprintln!($($arg)*) };
 }
 
-/// Debug configuration toggles, verbatim from the kernel (pure atomics).
-#[path = "../../kernel/src/debug_cfg.rs"]
-pub mod debug_cfg;
-
-// E9 debug-port macros: the real ones write to I/O port 0xe9, a privileged
-// operation on the host. Evaluate the arguments (so formatting/types still
-// check) and discard the output.
+// Debug-port output is unavailable from host userspace.
 #[macro_export]
 macro_rules! e9_mark {
-    ($byte:expr) => {{
-        let _ = $byte;
+    ($mark:expr) => {{
+        let _ = $mark;
     }};
 }
 
 #[macro_export]
 macro_rules! e9_println {
-    () => {};
-    ($($arg:tt)*) => {{
-        let _ = format_args!($($arg)*);
-    }};
+    ($($arg:tt)*) => {};
 }
 
 // Real kernel sync primitives, included verbatim into a mirror module tree
@@ -275,11 +302,9 @@ pub mod sync;
 #[path = "mirror/syscall.rs"]
 pub mod syscall;
 
-/// Boot-time TOML configuration parser, verbatim from the kernel (generated
-/// by `build.rs`, which only relaxes one upstream-broken inline test input).
-pub mod boot_toml {
-    include!(concat!(env!("OUT_DIR"), "/boot_toml.rs"));
-}
+/// Boot-time TOML configuration parser, verbatim from the kernel.
+#[path = "../../kernel/src/boot/toml.rs"]
+pub mod boot_toml;
 
 #[path = "mirror/ipc.rs"]
 pub mod ipc;
@@ -312,3 +337,22 @@ pub mod boot {
 /// Real kernel memory core (boot_alloc, zone, frame, buddy) with faked HHDM.
 #[path = "mirror/memory.rs"]
 pub mod memory;
+
+// ===========================================================================
+// Framebuffer console : pure helpers mirrored verbatim
+// ===========================================================================
+
+/// PSF font parsing (no hardware dependency).
+#[path = "../../kernel/src/arch/x86_64/vga/font.rs"]
+pub mod vga_font;
+
+/// Wide-store helpers for the linear framebuffer (pure pointer arithmetic).
+#[path = "../../kernel/src/arch/x86_64/vga/fastfb.rs"]
+pub mod vga_fastfb;
+
+/// Scrollback ring buffer (cells + ring head, no framebuffer).
+#[path = "../../kernel/src/arch/x86_64/vga/scrollback.rs"]
+pub mod vga_scrollback;
+
+#[cfg(test)]
+mod vga_console_tests;
