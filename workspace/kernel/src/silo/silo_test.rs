@@ -205,7 +205,7 @@ fn run_pure_suite() -> bool {
     match normalize_unveil_path("/etc/passwd") {
         Ok(p) => check(
             "unveil clean path preserved",
-            p == "/etc/passwd",
+            p.as_ref() == "/etc/passwd",
             &mut passed,
             &mut total,
         ),
@@ -365,8 +365,8 @@ fn run_lifecycle_suite() -> bool {
         }
     };
 
-    let sid = match crate::silo::kernel_spawn_strate(&ram, Some("t-silo-a"), None) {
-        Ok(id) => id,
+    match crate::silo::kernel_spawn_strate(&ram, Some("t-silo-a"), None) {
+        Ok(_) => {}
         Err(e) => {
             crate::serial_println!("[silo-test][ASSERT] FAIL spawn: {:?}", e);
             return false;

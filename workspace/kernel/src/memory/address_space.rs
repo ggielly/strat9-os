@@ -100,6 +100,52 @@ impl VmaPageSize {
     }
 }
 
+/// In-memory file backing for a lazily mapped VMA.
+///
+/// The ELF image is kept alive by the address space (one `Arc` clone per
+/// VMA), so pages can be faulted in from it for the whole process lifetime.
+/// `file_offset` is the offset in `data` corresponding to the VMA start;
+/// VMA splits adjust it.
+#[derive(Debug, Clone)]
+pub struct VmaBacking {
+    /// Whole file image, shared by all VMAs of the process.
+    pub data: Arc<[u8]>,
+    /// Offset in `data` matching `VirtualMemoryRegion::start`.
+    pub file_offset: u64,
+    /// Number of meaningful file bytes starting at the VMA start. Past this
+    /// point the mapping is pure zero-fill (BSS), even if `data` continues.
+    pub valid_len: u64,
+}
+
+impl VmaBacking {
+    /// Backing for a sub-range starting `delta` bytes after the current
+    /// start. `None` means the offset arithmetic overflowed (impossible for
+    /// internally consistent VMAs).
+    pub fn offset_by(&self, delta: u64) -> Option<Self> {
+        self.file_offset.checked_add(delta).map(|file_offset| Self {
+            data: self.data.clone(),
+            file_offset,
+            valid_len: self.valid_len.saturating_sub(delta),
+        })
+    }
+
+    /// File bytes for `[offset_in_vma, offset_in_vma + len)`, clamped to the
+    /// valid extent. `None` when fully past it (pure BSS page: the frame
+    /// stays zero-filled).
+    pub fn bytes_at(&self, offset_in_vma: u64, len: usize) -> Option<&[u8]> {
+        if offset_in_vma >= self.valid_len {
+            return None;
+        }
+        let start = usize::try_from(self.file_offset.checked_add(offset_in_vma)?).ok()?;
+        if start >= self.data.len() {
+            return None;
+        }
+        let wanted = (self.valid_len - offset_in_vma).min(len as u64) as usize;
+        let end = start.saturating_add(wanted).min(self.data.len());
+        Some(&self.data[start..end])
+    }
+}
+
 /// A tracked virtual memory region within an address space.
 #[derive(Debug, Clone)]
 pub struct VirtualMemoryRegion {
@@ -113,6 +159,8 @@ pub struct VirtualMemoryRegion {
     pub vma_type: VmaType,
     /// Size of each page in this region.
     pub page_size: VmaPageSize,
+    /// Optional file image backing lazily mapped pages.
+    pub backing: Option<VmaBacking>,
 }
 
 /// An effective mapping currently installed in the page tables.
@@ -622,6 +670,33 @@ impl AddressSpace {
         vma_type: VmaType,
         page_size: VmaPageSize,
     ) -> Result<(), &'static str> {
+        self.reserve_region_backed(start, page_count, flags, vma_type, page_size, None)
+    }
+
+    /// Reserve a contiguous region of virtual pages backed by an in-memory
+    /// file image. Pages are faulted in on demand, copied from `backing`;
+    /// bytes past EOF stay zero (this is what covers BSS).
+    pub fn reserve_file_region(
+        &self,
+        start: u64,
+        page_count: usize,
+        flags: VmaFlags,
+        vma_type: VmaType,
+        page_size: VmaPageSize,
+        backing: VmaBacking,
+    ) -> Result<(), &'static str> {
+        self.reserve_region_backed(start, page_count, flags, vma_type, page_size, Some(backing))
+    }
+
+    fn reserve_region_backed(
+        &self,
+        start: u64,
+        page_count: usize,
+        flags: VmaFlags,
+        vma_type: VmaType,
+        page_size: VmaPageSize,
+        backing: Option<VmaBacking>,
+    ) -> Result<(), &'static str> {
         let page_bytes = page_size.bytes();
         if page_count == 0 || start % page_bytes != 0 {
             return Err("Invalid region arguments");
@@ -662,6 +737,8 @@ impl AddressSpace {
                 && prev_vma.flags == flags
                 && prev_vma.vma_type == vma_type
                 && prev_vma.page_size == page_size
+                && prev_vma.backing.is_none()
+                && backing.is_none()
             {
                 let new_count = prev_vma
                     .page_count
@@ -673,6 +750,7 @@ impl AddressSpace {
                     flags,
                     vma_type,
                     page_size,
+                    backing: None,
                 };
                 regions.insert(prev_start, updated_vma);
                 merged = true;
@@ -686,6 +764,7 @@ impl AddressSpace {
                 flags,
                 vma_type,
                 page_size,
+                backing,
             };
             regions.insert(start, region);
         }
@@ -769,6 +848,26 @@ impl AddressSpace {
             }
         })
         .map_err(|_| "OOM during demand paging")?;
+
+        // File-backed VMA: fill the fresh frame from the retained image.
+        // The frame is zeroed, so a short copy (BSS tail, pages past EOF)
+        // leaves the remainder as zeros.
+        if let Some(backing) = vma.backing.as_ref() {
+            let page_offset = page_addr
+                .checked_sub(vma.start)
+                .ok_or("Demand page below VMA start")?;
+            if let Some(bytes) = backing.bytes_at(page_offset, page_bytes as usize) {
+                // SAFETY: the frame is exclusively owned and HHDM-mapped;
+                // `bytes` is a valid kernel slice.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        crate::memory::phys_to_virt(frame.start_address.as_u64()) as *mut u8,
+                        bytes.len(),
+                    );
+                }
+            }
+        }
 
         let mut page_flags = vma.flags.to_page_flags();
 
@@ -1116,6 +1215,7 @@ impl AddressSpace {
             flags,
             vma_type,
             page_size,
+            backing: None,
         };
         regions.insert(start, region);
 
@@ -1330,6 +1430,7 @@ impl AddressSpace {
                 flags,
                 vma_type,
                 page_size,
+                backing: None,
             },
         );
         charge.commit();
@@ -1500,6 +1601,18 @@ impl AddressSpace {
         regions.get(&start).cloned()
     }
 
+    /// Return the tracked VMA containing `addr`, if any.
+    pub fn vma_containing(&self, addr: u64) -> Option<VirtualMemoryRegion> {
+        let regions = self.regions.lock();
+        let (&start, vma) = regions.range(..=addr).next_back()?;
+        let end = start + (vma.page_count as u64) * vma.page_size.bytes();
+        if addr < end {
+            Some(vma.clone())
+        } else {
+            None
+        }
+    }
+
     /// Returns true if any page in `[addr, addr + len)` is currently mapped.
     pub fn any_mapped_in_range(
         &self,
@@ -1631,6 +1744,7 @@ impl AddressSpace {
                             flags: vma.flags,
                             vma_type: vma.vma_type,
                             page_size: vma.page_size,
+                            backing: vma.backing.clone(),
                         },
                     );
                 }
@@ -1645,6 +1759,10 @@ impl AddressSpace {
                             flags,
                             vma_type: vma.vma_type,
                             page_size: vma.page_size,
+                            backing: vma
+                                .backing
+                                .as_ref()
+                                .and_then(|b| b.offset_by(range_start - vma_start)),
                         },
                     );
                 }
@@ -1659,6 +1777,10 @@ impl AddressSpace {
                             flags: vma.flags,
                             vma_type: vma.vma_type,
                             page_size: vma.page_size,
+                            backing: vma
+                                .backing
+                                .as_ref()
+                                .and_then(|b| b.offset_by(range_end - vma_start)),
                         },
                     );
                 }
@@ -1675,6 +1797,101 @@ impl AddressSpace {
 
         if !touched {
             return Err("protect_range: no mapped region in range");
+        }
+        Ok(())
+    }
+
+    /// Update the tracked VMA permissions for `[addr, addr + len)` without
+    /// touching the page tables or issuing a TLB shootdown.
+    ///
+    /// Used by the ELF loader, which owns a not-yet-running address space and
+    /// has already updated the PTEs itself (see `apply_segment_permissions`).
+    /// Splits VMAs exactly like [`protect_range`], but performs no hardware
+    /// work: the caller remains responsible for the PTEs and their TLB flush.
+    pub fn set_vma_flags(&self, addr: u64, len: u64, flags: VmaFlags) -> Result<(), &'static str> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = addr
+            .checked_add(len)
+            .ok_or("set_vma_flags: address overflow")?;
+        let mut touched = false;
+        let mut cursor = addr;
+        while cursor < end {
+            let region_info = {
+                let regions = self.regions.lock();
+                regions
+                    .iter()
+                    .find(|(&vma_start, vma)| {
+                        let vma_end = vma_start + vma.page_count as u64 * vma.page_size.bytes();
+                        vma_start < end && vma_end > cursor
+                    })
+                    .map(|(&k, v)| (k, v.clone()))
+            };
+            let Some((vma_start, vma)) = region_info else {
+                break;
+            };
+            touched = true;
+            let vma_end = vma_start + vma.page_count as u64 * vma.page_size.bytes();
+            let range_start = core::cmp::max(vma_start, cursor);
+            let range_end = core::cmp::min(vma_end, end);
+            let page_bytes = vma.page_size.bytes();
+            {
+                let mut regions = self.regions.lock();
+                regions.remove(&vma_start);
+                if range_start > vma_start {
+                    let leading_pages = ((range_start - vma_start) / page_bytes) as usize;
+                    regions.insert(
+                        vma_start,
+                        VirtualMemoryRegion {
+                            start: vma_start,
+                            page_count: leading_pages,
+                            flags: vma.flags,
+                            vma_type: vma.vma_type,
+                            page_size: vma.page_size,
+                            backing: vma.backing.clone(),
+                        },
+                    );
+                }
+                let middle_pages = ((range_end - range_start) / page_bytes) as usize;
+                if middle_pages > 0 {
+                    regions.insert(
+                        range_start,
+                        VirtualMemoryRegion {
+                            start: range_start,
+                            page_count: middle_pages,
+                            flags,
+                            vma_type: vma.vma_type,
+                            page_size: vma.page_size,
+                            backing: vma
+                                .backing
+                                .as_ref()
+                                .and_then(|b| b.offset_by(range_start - vma_start)),
+                        },
+                    );
+                }
+                if range_end < vma_end {
+                    let trailing_pages = ((vma_end - range_end) / page_bytes) as usize;
+                    regions.insert(
+                        range_end,
+                        VirtualMemoryRegion {
+                            start: range_end,
+                            page_count: trailing_pages,
+                            flags: vma.flags,
+                            vma_type: vma.vma_type,
+                            page_size: vma.page_size,
+                            backing: vma
+                                .backing
+                                .as_ref()
+                                .and_then(|b| b.offset_by(range_end - vma_start)),
+                        },
+                    );
+                }
+            }
+            cursor = range_end;
+        }
+        if !touched {
+            return Err("set_vma_flags: no mapped region in range");
         }
         Ok(())
     }
@@ -1789,6 +2006,7 @@ impl AddressSpace {
                             flags: vma.flags,
                             vma_type: vma.vma_type,
                             page_size: vma.page_size,
+                            backing: vma.backing.clone(),
                         },
                     );
                 }
@@ -1803,6 +2021,10 @@ impl AddressSpace {
                             flags: vma.flags,
                             vma_type: vma.vma_type,
                             page_size: vma.page_size,
+                            backing: vma
+                                .backing
+                                .as_ref()
+                                .and_then(|b| b.offset_by(range_end - vma_start)),
                         },
                     );
                 }

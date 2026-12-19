@@ -72,20 +72,13 @@ pub fn sys_ipc_send(port_handle: u64, msg_ptr: u64) -> Result<u64, SyscallError>
     msg.sender = cap.badge;
 
     if msg.flags == 0 {
-        if let Some((sid, _label, _mem_used, _mem_min, _mem_max)) =
-            silo::silo_info_for_task(task.id)
-        {
-            if let Some(snapshot) = silo::list_silos_snapshot()
-                .into_iter()
-                .find(|s| s.id == sid)
-            {
-                let structured_label = crate::ipc::message::IpcLabel {
-                    tier: snapshot.tier as u8,
-                    family: 5,
-                    compartment: sid as u16,
-                };
-                msg.flags = unsafe { core::mem::transmute(structured_label) };
-            }
+        if let Some((sid, tier, family)) = silo::silo_identity_for_task(task.id) {
+            let structured_label = crate::ipc::message::IpcLabel::new(
+                tier as u8,
+                family as u8,
+                u16::try_from(sid).unwrap_or(u16::MAX),
+            );
+            msg.flags = structured_label.bits();
         }
     }
 
@@ -362,6 +355,9 @@ pub fn sys_ipc_bind_port(
 
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     let caps = unsafe { &*task.process.capabilities.get() };
+    // Binding a port into the namespace does not delegate the capability
+    // itself, so read+write on the port is what matters (ports created by
+    // SYS_IPC_CREATE_PORT are deliberately least-privilege: no grant).
     let cap = caps
         .get_with_permissions(
             CapId::from_raw(port_handle),
@@ -369,13 +365,19 @@ pub fn sys_ipc_bind_port(
                 read: true,
                 write: true,
                 execute: false,
-                grant: true,
+                grant: false,
                 revoke: false,
             },
         )
         .ok_or(SyscallError::PermissionDenied)?;
     if cap.resource_type != ResourceType::IpcPort {
         return Err(SyscallError::BadHandle);
+    }
+    // Only the port owner may publish it under a namespace path.
+    let owned = port::get_port(PortId::from_u64(cap.resource as u64))
+        .ok_or(SyscallError::BadHandle)?;
+    if owned.owner != task.id {
+        return Err(SyscallError::PermissionDenied);
     }
 
     crate::vfs::mount(

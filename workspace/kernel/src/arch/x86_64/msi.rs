@@ -100,15 +100,9 @@ fn enable_msix(pci_dev: &PciDevice, vector: u8) -> bool {
     };
 
     let ctrl = pci_dev.read_config_u16(cap + msix_cap::CONTROL);
-    let table_size = (ctrl & msix_ctrl::TABLE_SIZE_MASK) as usize;
-    if table_size == 0 {
-        log::warn!(
-            "MSI-X: {:04x}:{:04x} has zero-sized table",
-            pci_dev.vendor_id,
-            pci_dev.device_id
-        );
-        return false;
-    }
+    // The TABLE_SIZE field is encoded as N-1 entries: a valid 1-entry table
+    // reads as 0.  Do not reject it.
+    let table_size = ((ctrl & msix_ctrl::TABLE_SIZE_MASK) as usize) + 1;
 
     // Parse Table BAR indicator + offset.
     let table_reg = pci_dev.read_config_u32(cap + msix_cap::TABLE);
@@ -180,7 +174,7 @@ fn enable_msix(pci_dev: &PciDevice, vector: u8) -> bool {
         pci_dev.vendor_id,
         pci_dev.device_id,
         vector,
-        table_size + 1,
+        table_size,
         bar_index,
         tbl_offset,
     );

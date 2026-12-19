@@ -1,5 +1,5 @@
 use alloc::vec::Vec;
-use strate_net::syscalls::call;
+use strate_net::syscalls::{call, clock_gettime_ns};
 
 use smoltcp::{
     iface::Route,
@@ -18,6 +18,7 @@ use crate::{
     },
     state::{
         NetworkStrate, OpenedFile, TcpConnState, TcpListenerState, UdpBoundState, UdpConnState,
+        ROOT_ENTRIES,
     },
 };
 
@@ -40,6 +41,12 @@ impl NetworkStrate {
         port: u16,
         auto_relisten: bool,
     ) -> IpcMessage {
+        // smoltcp delivers a segment to the first matching socket: a second
+        // listener on the same port would be silently shadowed (or hijack
+        // the first one, depending on open order).
+        if self.tcp_local_port_in_use(port) {
+            return IpcMessage::error_reply(sender, -98);
+        }
         let rx_buf = tcp::SocketBuffer::new(alloc::vec![0u8; 16384]);
         let tx_buf = tcp::SocketBuffer::new(alloc::vec![0u8; 16384]);
         let mut socket = tcp::Socket::new(rx_buf, tx_buf);
@@ -67,6 +74,9 @@ impl NetworkStrate {
         remote_port: u16,
         local_port: u16,
     ) -> IpcMessage {
+        if self.tcp_local_port_in_use(local_port) {
+            return IpcMessage::error_reply(sender, -98);
+        }
         let rx_buf = tcp::SocketBuffer::new(alloc::vec![0u8; 16384]);
         let tx_buf = tcp::SocketBuffer::new(alloc::vec![0u8; 16384]);
         let socket = tcp::Socket::new(rx_buf, tx_buf);
@@ -179,7 +189,10 @@ impl NetworkStrate {
                     }
                     local_port
                 } else {
-                    49152 + (self.next_fid as u16 % 16384)
+                    match self.alloc_tcp_ephemeral_port() {
+                        Some(port) => port,
+                        None => return IpcMessage::error_reply(msg.sender, -28),
+                    }
                 };
                 self.open_tcp_connection_handle(
                     msg.sender,
@@ -620,6 +633,56 @@ impl NetworkStrate {
         IpcMessage::error_reply(msg.sender, -1)
     }
 
+    /// Handle a READDIR request.
+    ///
+    /// Reply layout (parsed by `workspace/kernel/src/vfs/scheme.rs`):
+    /// `[status u32][next_cursor u16][entry_count u8][used_bytes u8]`
+    /// followed by `entry_count` entries
+    /// `[ino u64][file_type u8][name_len u8][name bytes]`.
+    /// `next_cursor == u16::MAX` means end of directory.
+    pub(crate) fn handle_readdir(&mut self, msg: &IpcMessage) -> IpcMessage {
+        let file_id = u64::from_le_bytes(msg.payload[0..8].try_into().unwrap_or([0u8; 8]));
+        if !self.is_owner(file_id, msg.sender) {
+            return IpcMessage::error_reply(msg.sender, -9); // EBADF
+        }
+        let cursor = u16::from_le_bytes([msg.payload[8], msg.payload[9]]) as usize;
+        match self.open_handles.get(&file_id) {
+            Some(handle) if handle.path.is_empty() => {}
+            Some(_) => return IpcMessage::error_reply(msg.sender, -20), // ENOTDIR
+            None => return IpcMessage::error_reply(msg.sender, -9),
+        }
+
+        let mut reply = IpcMessage::new(IpcMessage::REPLY_MSG_TYPE);
+        reply.sender = msg.sender;
+        let mut used = 0usize;
+        let mut count = 0u8;
+        let mut idx = cursor;
+        while idx < ROOT_ENTRIES.len() {
+            let name = ROOT_ENTRIES[idx];
+            let need = 10 + name.len();
+            if 8 + used + need > IpcMessage::PAYLOAD_CAPACITY {
+                break;
+            }
+            let off = 8 + used;
+            reply.payload[off..off + 8].copy_from_slice(&((idx as u64) + 1).to_le_bytes());
+            reply.payload[off + 8] = 8; // DT_REG
+            reply.payload[off + 9] = name.len() as u8;
+            reply.payload[off + 10..off + 10 + name.len()].copy_from_slice(name.as_bytes());
+            used += need;
+            count += 1;
+            idx += 1;
+        }
+        let next = if idx >= ROOT_ENTRIES.len() {
+            u16::MAX
+        } else {
+            idx as u16
+        };
+        reply.payload[4..6].copy_from_slice(&next.to_le_bytes());
+        reply.payload[6] = count;
+        reply.payload[7] = used as u8;
+        reply
+    }
+
     pub(crate) fn handle_close(&mut self, msg: &IpcMessage) -> IpcMessage {
         let file_id = message_file_id(msg);
 
@@ -636,7 +699,8 @@ impl NetworkStrate {
         if let Some(conn) = self.tcp_connections.remove(&file_id) {
             let socket = self.sockets.get_mut::<tcp::Socket>(conn.socket);
             socket.close();
-            self.lingering_sockets.push(conn.socket);
+            self.lingering_sockets
+                .push((conn.socket, clock_gettime_ns().unwrap_or(0)));
         }
         if let Some(state) = self.udp_bound.remove(&file_id) {
             let socket = self.sockets.get_mut::<udp::Socket>(state.socket);

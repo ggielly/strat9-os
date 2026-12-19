@@ -6,12 +6,11 @@
 
 pub mod regs;
 
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
 
 use crate::hardware::pci_client as pci;
-use crate::memory::{allocate_zeroed_frame, PhysFrame};
+use crate::memory::PhysFrame;
 
 /// ATI/AMD display controller vendor ID.
 pub const AMD_VENDOR: u16 = 0x1002;
@@ -50,7 +49,8 @@ pub struct AmdGpu {
     fb_height: u32,
     fb_bpp: u32,
     fb_size: usize,
-    _frames: Vec<PhysFrame>,
+    _fb_frame: PhysFrame,
+    _fb_order: u8,
 }
 
 static GPU: Mutex<Option<AmdGpu>> = Mutex::new(None);
@@ -101,6 +101,9 @@ pub fn init() {
     };
 
     let hhdm = crate::memory::hhdm_offset();
+    // The BAR must be mapped before any register access : the HHDM only
+    // covers RAM, not MMIO apertures.
+    crate::memory::paging::ensure_identity_map_range(bar0, 0x8000);
     let mmio = unsafe { Mmio::new((bar0 + hhdm) as usize) };
 
     let chip_id = mmio.read32(regs::CHIP_ID);
@@ -123,21 +126,28 @@ pub fn init() {
     let pitch = w * (bpp / 8);
     let fb_size = (pitch * h) as usize;
     let fb_pages = (fb_size + 4095) / 4096;
+    let fb_order = fb_pages.next_power_of_two().trailing_zeros() as u8;
 
-    let mut frames = Vec::new();
-    for _ in 0..fb_pages {
-        match allocate_zeroed_frame() {
-            Some(f) => frames.push(f),
-            None => {
-                crate::serial_println!("[amdgpu] FB alloc failed");
-                return;
-            }
+    // The CRTC scans a *linear* framebuffer : the backing pages must be
+    // physically contiguous.  Allocating independent 4 KiB frames would
+    // display scattered memory.
+    let fb_frame = match crate::sync::with_irqs_disabled(|token| {
+        crate::memory::allocate_phys_contiguous(token, fb_order)
+    }) {
+        Ok(frame) => frame,
+        Err(_) => {
+            crate::serial_println!("[amdgpu] FB alloc failed");
+            return;
         }
-    }
+    };
 
-    let fb_phys = frames[0].start_address.as_u64();
+    let fb_phys = fb_frame.start_address.as_u64();
     let hhdm = crate::memory::hhdm_offset();
     let fb_virt = (fb_phys + hhdm) as usize;
+    // Zero the whole mapping so no stale RAM is displayed.
+    unsafe {
+        core::ptr::write_bytes(fb_virt as *mut u8, 0, fb_size);
+    }
 
     let gpu = AmdGpu {
         mmio,
@@ -148,7 +158,8 @@ pub fn init() {
         fb_height: h,
         fb_bpp: bpp,
         fb_size,
-        _frames: frames,
+        _fb_frame: fb_frame,
+        _fb_order: fb_order,
     };
 
     gpu.configure_crtc();
@@ -197,9 +208,9 @@ impl AmdGpu {
 
     pub fn present_region(&self, _x: u32, _y: u32, _w: u32, _h: u32) {}
 
-    pub fn framebuffer_info(&self) -> (u32, u32, u32, u32) {
+    pub fn framebuffer_info(&self) -> (u64, u32, u32, u32) {
         (
-            self.fb_phys as u32,
+            self.fb_phys,
             self.fb_width,
             self.fb_height,
             self.fb_pitch,

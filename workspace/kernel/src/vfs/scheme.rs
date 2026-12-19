@@ -418,7 +418,13 @@ impl Scheme for IpcScheme {
         while total < buf.len() {
             let request_len = core::cmp::min(buf.len() - total, chunk_size);
             let msg = Self::build_read_msg(file_id, current_offset, request_len as u32);
-            let reply = self.call(msg)?;
+            let reply = match self.call(msg) {
+                Ok(reply) => reply,
+                // Short read: return what was already copied. Propagating
+                // EAGAIN here would lose the bytes consumed from the stream.
+                Err(_) if total > 0 => break,
+                Err(err) => return Err(err),
+            };
 
             Self::parse_status(&reply)?;
 

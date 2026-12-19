@@ -1,7 +1,7 @@
 //! ABI-level flags for syscalls and data structures.
 //!
 //! These are Strat9 OS native flags, NOT POSIX flags.
-//! POSIX shims (relibc, musl-compat) must translate from POSIX `O_*`
+//! POSIX shims (musl, musl-compat) must translate from POSIX `O_*`
 //! to these flags using [`posix_oflags_to_strat9`].
 
 use bitflags::bitflags;
@@ -111,7 +111,7 @@ bitflags! {
 
 /// Translate POSIX `O_*` flags to Strat9 ABI `OpenFlags`.
 ///
-/// This function is used by POSIX compatibility layers (relibc, musl-compat)
+/// This function is used by POSIX compatibility layers (musl, musl-compat)
 /// to convert standard Linux/POSIX open flags to the Strat9 native format.
 ///
 /// # Example

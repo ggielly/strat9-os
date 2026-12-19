@@ -159,11 +159,12 @@ fn pci_init() -> Result<(), ComponentInitError> {
 }
 
 /// Storage drivers (VirtIO block, AHCI, NVMe).
+///
+/// Initialised once by `hardware::init()` in the `pci_init` component
+/// (same stage, priority 0).  Re-running the probes here would create a
+/// second controller/device instance for the same hardware.
 #[component::init_component(hardware, priority = 1, depends_on = pci_init)]
 fn storage_init() -> Result<(), ComponentInitError> {
-    crate::hardware::storage::virtio_block::init();
-    crate::hardware::storage::ahci::init();
-    crate::hardware::storage::nvme::init();
     log::info!("[component] Storage drivers initialized");
     Ok(())
 }
@@ -171,7 +172,6 @@ fn storage_init() -> Result<(), ComponentInitError> {
 /// Network drivers (VirtIO net, E1000).
 #[component::init_component(hardware, priority = 1, depends_on = pci_init)]
 fn nic_init() -> Result<(), ComponentInitError> {
-    crate::hardware::nic::virtio_net::init();
     log::info!("[component] Network drivers initialized");
     Ok(())
 }
@@ -179,7 +179,6 @@ fn nic_init() -> Result<(), ComponentInitError> {
 /// Timer subsystem (HPET, RTC, APIC timer start).
 #[component::init_component(hardware, priority = 2, depends_on = pci_init)]
 fn timer_init() -> Result<(), ComponentInitError> {
-    crate::hardware::timer::init();
     log::info!("[component] Timer subsystem initialized");
     Ok(())
 }
@@ -187,7 +186,6 @@ fn timer_init() -> Result<(), ComponentInitError> {
 /// USB controllers (xHCI, EHCI, UHCI).
 #[component::init_component(hardware, priority = 2, depends_on = pci_init)]
 fn usb_init() -> Result<(), ComponentInitError> {
-    crate::hardware::usb::init();
     log::info!("[component] USB controllers initialized");
     Ok(())
 }

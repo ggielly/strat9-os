@@ -45,6 +45,11 @@ pub fn nanosleep(req: &TimeSpec) -> Result<()> {
     }
 }
 
+/// Fill `buf` with kernel entropy. Returns the number of bytes written.
+pub fn getrandom(buf: &mut [u8]) -> Result<usize> {
+    call::getrandom(buf, 0)
+}
+
 /// Implements proc yield.
 pub fn proc_yield() -> Result<()> {
     call::sched_yield()?;

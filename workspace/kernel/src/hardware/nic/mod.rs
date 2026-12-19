@@ -90,7 +90,8 @@ pub static NIC_IRQ_LINE: core::sync::atomic::AtomicU8 = core::sync::atomic::Atom
 ///
 /// This only supports a single NIC.  When multiple NICs are present the
 /// handler should iterate all registered devices or use per-IRQ dispatch.
-static NIC_DEVICE: spin::Mutex<Option<Arc<dyn NetworkDevice>>> = spin::Mutex::new(None);
+static NIC_DEVICE: crate::sync::SpinLock<Option<Arc<dyn NetworkDevice>>> =
+    crate::sync::SpinLock::new(None);
 
 /// Store a NIC device reference and its IRQ line for the IDT handler.
 ///
@@ -139,7 +140,7 @@ pub fn handle_interrupt() {
     let dev = match dev {
         Some(d) => d,
         None => {
-            crate::serial_println!("[net] IRQ: no NIC device registered");
+            log::trace!("[net] IRQ: no NIC device registered");
             return;
         }
     };
@@ -154,22 +155,14 @@ pub fn handle_interrupt() {
         while let Ok(n) = dev.receive(&mut buf) {
             if n > 0 {
                 rx_count += 1;
-                if rx_count <= 3 {
-                    crate::serial_println!("[net] IRQ rx {} bytes (slot {})", n, rx_count);
-                }
             }
             if dp.push_rx(0, &buf[..n]).is_err() {
-                crate::serial_println!("[net] IRQ RX ring full, backpressure");
+                log::trace!("[net] IRQ RX ring full, backpressure");
                 backpressure = true;
                 break;
             }
         }
-        if rx_count > 3 {
-            crate::serial_println!("[net] IRQ rx total {} packets", rx_count);
-        }
-        if rx_count == 0 {
-            crate::serial_println!("[net] IRQ rx: no packets received from HW");
-        }
+        log::trace!("[net] IRQ: {} packet(s) received", rx_count);
 
         // N1 : notify scheduler if the RX ring is full (backpressure).
         if backpressure {
@@ -194,14 +187,14 @@ pub fn handle_interrupt() {
             log::trace!("[net] N1 sched=>NIC event: {:?}", event);
         }
     } else {
-        crate::serial_println!("[net] IRQ: N2 data plane not initialized");
+        log::trace!("[net] IRQ: N2 data plane not initialized");
     }
 
     let tid_u64 = STRATE_NET_TID.load(core::sync::atomic::Ordering::Relaxed);
     if tid_u64 != 0 {
         let _ = crate::process::scheduler::wake_task(crate::process::TaskId(tid_u64));
     } else {
-        crate::serial_println!("[net] IRQ: strate-net not registered (TID=0)");
+        log::trace!("[net] IRQ: strate-net not registered (TID=0)");
     }
 }
 
@@ -301,10 +294,15 @@ pub fn init() {
 // ── N2 data-plane global instance ─────────────────────────────────────────
 
 use data_plane::NicDataPlane;
-use spin::Mutex;
 
 /// Global NIC data plane, lazily initialised after NIC detection.
-static NIC_DATA_PLANE: Mutex<Option<NicDataPlane>> = Mutex::new(None);
+///
+/// IRQ-safe lock: this is taken both from the NIC interrupt handler and
+/// from the `SYS_NET_RECV`/`SYS_NET_SEND` syscalls. A plain `spin::Mutex`
+/// here can deadlock a CPU against itself when an IRQ arrives while the
+/// syscall holds the lock.
+static NIC_DATA_PLANE: crate::sync::SpinLock<Option<NicDataPlane>> =
+    crate::sync::SpinLock::new(None);
 
 /// Initialise the N2 data plane with one ring pair per registered device.
 /// Each device gets a single RX/TX pair (RSS queues extend this).
@@ -327,6 +325,11 @@ fn init_data_plane() {
 }
 
 /// Access the global N2 data plane (returns None if not yet initialised).
-pub fn data_plane() -> &'static Mutex<Option<NicDataPlane>> {
+pub fn data_plane() -> &'static crate::sync::SpinLock<Option<NicDataPlane>> {
     &NIC_DATA_PLANE
+}
+
+/// Task ID currently registered as the network silo (0 = none).
+pub fn registered_strate_net_tid() -> u64 {
+    STRATE_NET_TID.load(core::sync::atomic::Ordering::Relaxed)
 }

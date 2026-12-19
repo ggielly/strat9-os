@@ -73,13 +73,14 @@ fn clock_ns() -> u64 {
 }
 
 fn open_rw(path: &str) -> Result<usize, i32> {
-    call::openat(0, path, 0x2, 0)
+    // O_RDWR: the bound UDP endpoint is both read and written.
+    call::openat(0, path, 0x3, 0)
         .map(|fd| fd)
         .map_err(|e| e.to_errno() as i32)
 }
 
 fn read_text(path: &str, out: &mut [u8]) -> usize {
-    let Ok(fd) = call::openat(0, path, 0x0, 0) else {
+    let Ok(fd) = call::openat(0, path, 0x1, 0) else {
         return 0;
     };
     let n = call::read(fd, out).unwrap_or(0);
@@ -184,10 +185,12 @@ pub extern "C" fn _start() -> ! {
 
     loop {
         match call::read(bind_fd, &mut rx_buf) {
-            Ok(n) if n >= 6 => {
-                let src = [rx_buf[0], rx_buf[1], rx_buf[2], rx_buf[3]];
-                let src_port = u16::from_be_bytes([rx_buf[4], rx_buf[5]]);
-                let payload = &rx_buf[6..n];
+            // Datagram header from /net/udp/bind:
+            // [family u8][address 16 bytes][port u16 BE][payload...]
+            Ok(n) if n >= 19 && rx_buf[0] == 4 => {
+                let src = [rx_buf[1], rx_buf[2], rx_buf[3], rx_buf[4]];
+                let src_port = u16::from_be_bytes([rx_buf[17], rx_buf[18]]);
+                let payload = &rx_buf[19..n];
 
                 log("[udp-tool] rx from ");
                 log(format_src(&src, src_port, &mut src_txt));

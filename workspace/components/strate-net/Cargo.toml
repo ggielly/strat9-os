@@ -19,9 +19,11 @@ smoltcp = { git = "https://github.com/smoltcp-rs/smoltcp.git", default-features 
     "medium-ethernet",
     "proto-ipv4",
     "proto-ipv4-fragmentation", # reassemble/send fragmented IPv4
-    "proto-ipv6",               # IPv6 with NDP/SLAAC
+    "proto-ipv6",               # IPv6 with NDP
+    "proto-ipv6-slaac",         # address autoconfiguration from router advertisements
     "proto-ipv6-fragmentation", # IPv6 fragment reassembly
     "socket-tcp",
+    "socket-tcp-reno",          # congestion control: smoltcp has none without it
     "socket-udp",
     "socket-icmp",
     "socket-dhcpv4",

@@ -98,6 +98,14 @@ pub trait BusDriver: Send + Sync {
     fn probe(&self) -> bool {
         true
     }
+    /// Whether [`init`](Self::init) requires a real platform MMIO base.
+    ///
+    /// Defaults to `true` : initialising a hardware driver with base 0 would
+    /// fault on its first register access.  Software-defined buses that do
+    /// not touch hardware registers override this to `false`.
+    fn needs_platform_base(&self) -> bool {
+        true
+    }
     /// Performs the init operation.
     fn init(&mut self, base: usize) -> Result<(), BusError>;
     /// Performs the shutdown operation.

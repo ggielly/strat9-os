@@ -141,10 +141,19 @@ impl Rtl8139Device {
         let mac = ports.mac();
         let name = format!("rtl8139_{:02x}{:02x}{:02x}", mac[3], mac[4], mac[5]);
 
-        let rx_frame = allocate_zeroed_frame().ok_or("Failed to allocate RX buffer")?;
+        let rx_total = RX_BUFFER_SIZE + RX_BUFFER_PAD + MTU;
+        let rx_pages = (rx_total + 4095) / 4096;
+        let rx_order = rx_pages.next_power_of_two().trailing_zeros() as u8;
+        let rx_frame = crate::sync::with_irqs_disabled(|token| {
+            crate::memory::allocate_phys_contiguous(token, rx_order)
+        })
+        .map_err(|_| "Failed to allocate RX buffer")?;
         let rx_phys = rx_frame.start_address.as_u64();
         let rx_buffer = phys_to_virt(rx_phys) as *mut u8;
-        core::ptr::write_bytes(rx_buffer, 0, RX_BUFFER_SIZE + RX_BUFFER_PAD + MTU);
+        // The RTL8139 RX ring needs RX_BUFFER_SIZE + 16 (wrap padding) + MTU
+        // bytes of *physically contiguous* memory : one 4 KiB frame was a
+        // ~5.6 KiB kernel heap overflow.
+        core::ptr::write_bytes(rx_buffer, 0, rx_total);
 
         let mut tx_buffers = [core::ptr::null_mut(); TX_BUFFERS_COUNT];
         let mut tx_phys = [0u64; TX_BUFFERS_COUNT];
@@ -234,7 +243,11 @@ impl Rtl8139Device {
         }
 
         if (status & 0x0001) != 0 {
-            let length = ((status >> 16) & 0x1FFF) as usize - 4;
+            let raw_len = ((status >> 16) & 0x1FFF) as usize;
+            if raw_len < 4 {
+                return None;
+            }
+            let length = raw_len - 4;
             if length <= MTU {
                 let packet_start = unsafe { self.rx_buffer.add(rx_offset + 4) };
                 let mut buf = Vec::with_capacity(length);
@@ -246,7 +259,9 @@ impl Rtl8139Device {
                 let new_offset = ((rx_offset + length + 4 + RX_BUFFER_PAD) & !(RX_BUFFER_PAD - 1))
                     % RX_BUFFER_SIZE;
                 self.rx_offset.store(new_offset, Ordering::Relaxed);
-                ports.write16(0x38, (new_offset - RX_BUFFER_PAD) as u16);
+                // CAPR is the ring write pointer minus the 16-byte pad; it can
+                // legitimately wrap to 0, so use wrapping arithmetic.
+                ports.write16(0x38, (new_offset.wrapping_sub(RX_BUFFER_PAD)) as u16);
 
                 return Some(buf);
             }

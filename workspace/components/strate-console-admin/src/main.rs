@@ -196,47 +196,9 @@ fn parse_usize(s: &str) -> Option<usize> {
 // Commands
 // ---------------------------------------------------------------------------
 
-#[repr(C)]
-struct SiloConfig {
-    mem_min: u64,
-    mem_max: u64,
-    cpu_shares: u32,
-    cpu_quota_us: u64,
-    cpu_period_us: u64,
-    cpu_affinity_mask: u64,
-    max_tasks: u32,
-    io_bw_read: u64,
-    io_bw_write: u64,
-    caps_ptr: u64,
-    caps_len: u64,
-    flags: u64,
-    sid: u32,
-    mode: u16,
-    family: u8,
-}
-
-impl SiloConfig {
-    /// Implements user default.
-    const fn user_default(sid: u32) -> Self {
-        Self {
-            mem_min: 0,
-            mem_max: 0,
-            cpu_shares: 0,
-            cpu_quota_us: 0,
-            cpu_period_us: 0,
-            cpu_affinity_mask: 0,
-            max_tasks: 0,
-            io_bw_read: 0,
-            io_bw_write: 0,
-            caps_ptr: 0,
-            caps_len: 0,
-            flags: 0,
-            sid,
-            mode: 0o000,
-            family: 5,
-        }
-    }
-}
+// The one true ABI definition: never redeclare this struct in userspace.
+// A stale local copy makes the kernel read past the caller's object.
+use strat9_abi::data::SiloConfig;
 
 static NEXT_SID: AtomicU32 = AtomicU32::new(1000);
 
@@ -276,7 +238,10 @@ fn cmd_pid() {
 fn cmd_silo_create() {
     for _ in 0..32 {
         let sid = NEXT_SID.fetch_add(1, Ordering::Relaxed);
-        let cfg = SiloConfig::user_default(sid);
+        let mut cfg = SiloConfig::zero();
+        cfg.sid = sid;
+        cfg.mode = 0o000;
+        cfg.family = 5;
         match call::silo_create((&cfg as *const SiloConfig) as usize) {
             Ok(handle) => {
                 write_str("Silo created, handle=");
@@ -295,7 +260,23 @@ fn cmd_silo_create() {
             }
         }
     }
-    write_str("silo_create failed: no free SID range\n");
+    // Every candidate was retired (or exhausted): let the kernel auto-assign
+    // a fresh SID (sid = 0 is the ABI "auto" value).
+    let mut cfg = SiloConfig::zero();
+    cfg.mode = 0o000;
+    cfg.family = 5;
+    match call::silo_create((&cfg as *const SiloConfig) as usize) {
+        Ok(handle) => {
+            write_str("Silo created, handle=");
+            write_u64(handle as u64);
+            write_str(" sid=auto\n");
+        }
+        Err(e) => {
+            write_str("silo_create failed: ");
+            write_str(e.name());
+            write_str("\n");
+        }
+    }
 }
 
 /// Implements cmd silo start.

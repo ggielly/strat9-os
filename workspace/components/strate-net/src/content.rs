@@ -4,16 +4,22 @@ use core::fmt::Write;
 use smoltcp::socket::tcp;
 use strate_net::syscalls::call;
 
-use crate::state::NetworkStrate;
+use crate::state::{NetworkStrate, ROOT_ENTRIES};
 
 impl NetworkStrate {
     pub(crate) fn generate_content(
         &mut self,
-        _file_id: u64,
+        file_id: u64,
         path: &str,
     ) -> core::result::Result<Vec<u8>, i32> {
         match path {
-            "" => Ok(b"ip\naddress\nprefix\nnetmask\nbroadcast\ngateway\nroute\nroutes\ndns\ndhcp\nresolve\nping\ntcp\nudp\nip6\nip6/address\nip6/gateway\n".to_vec()),
+            "" => {
+                let mut out = String::new();
+                for name in ROOT_ENTRIES {
+                    let _ = writeln!(out, "{}", name);
+                }
+                Ok(out.into_bytes())
+            }
             "ip" => Ok(if let Some(ref cfg) = self.ip_config {
                 alloc::format!("{}\n", cfg.address).into_bytes()
             } else {
@@ -200,8 +206,14 @@ impl NetworkStrate {
                     .map(|addr| alloc::format!("{}\n", addr).into_bytes())
             }
             path if path.starts_with("ping/") || path.starts_with("ping6/") => {
-                if let Some((seq, rtt_us)) = self.ping_replies.first().copied() {
-                    self.ping_replies.remove(0);
+                // Replies are global in the ICMP socket: hand each one only
+                // to the handle that requested that ping.
+                if let Some(pos) = self
+                    .ping_replies
+                    .iter()
+                    .position(|&(_, _, fid)| fid == file_id)
+                {
+                    let (seq, rtt_us, _) = self.ping_replies.remove(pos);
                     let _ = call::debug_log(b"[ping] read returning seq=");
                     let _ = call::debug_log(&[(seq >> 8) as u8, seq as u8]);
                     let _ = call::debug_log(b" rtt=");

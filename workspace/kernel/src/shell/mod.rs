@@ -14,7 +14,7 @@ pub mod scripting;
 
 use commands::CommandRegistry;
 use output::{print_char, print_prompt, print_text};
-use parser::{parse_pipeline, Redirect};
+use parser::{parse_pipeline, Pipeline, Redirect};
 
 use crate::{shell_print, shell_println, sync::FixedQueue, vfs};
 use strat9_abi::flag::OpenFlags;
@@ -35,6 +35,72 @@ use alloc::string::{String, ToString};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 const SHELL_HISTORY_CAPACITY: usize = 50;
+
+/// Persistent shell history file served by the EXT4 strate mounted at /persist.
+const SHELL_HISTORY_PATH: &str = "/persist/.chevron_history";
+
+/// True once the persistent filesystem answers directory opens.
+fn persist_ready() -> bool {
+    match vfs::open("/persist", OpenFlags::READ | OpenFlags::DIRECTORY) {
+        Ok(fd) => {
+            let _ = vfs::close(fd);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Loads the persisted history, if the file exists. Returns the entry count.
+fn load_history(history: &mut FixedQueue<String, SHELL_HISTORY_CAPACITY>) -> usize {
+    let fd = match vfs::open(SHELL_HISTORY_PATH, OpenFlags::READ) {
+        Ok(fd) => fd,
+        Err(_) => return 0,
+    };
+    let data = vfs::read_all(fd).unwrap_or_default();
+    let _ = vfs::close(fd);
+    let mut loaded = 0usize;
+    for line in data.split(|byte| *byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(text) = core::str::from_utf8(line) else {
+            continue;
+        };
+        if history.is_full() {
+            let _ = history.pop_front();
+        }
+        if history.push_back(String::from(text)).is_ok() {
+            loaded += 1;
+        }
+    }
+    loaded
+}
+
+/// One-time history restore. Returns false while /persist is not mounted.
+fn try_init_history(history: &mut FixedQueue<String, SHELL_HISTORY_CAPACITY>) -> bool {
+    if !persist_ready() {
+        return false;
+    }
+    let loaded = load_history(history);
+    if loaded > 0 {
+        shell_println!("[history] restored {} entries from /persist", loaded);
+    }
+    true
+}
+
+/// Appends one accepted line to the persistent history file.
+fn persist_history_line(line: &str) {
+    let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::APPEND;
+    let fd = match vfs::open(SHELL_HISTORY_PATH, flags) {
+        Ok(fd) => fd,
+        Err(_) => return,
+    };
+    let mut record = String::with_capacity(line.len() + 1);
+    record.push_str(line);
+    record.push('\n');
+    let _ = vfs::write(fd, record.as_bytes());
+    let _ = vfs::close(fd);
+}
 
 /// Global flag set by Ctrl+C. Long-running commands should poll this
 /// via [`is_interrupted`] and abort early when it returns `true`.
@@ -312,6 +378,7 @@ pub extern "C" fn shell_main() -> ! {
 
     // Command history
     let mut history: FixedQueue<String, SHELL_HISTORY_CAPACITY> = FixedQueue::new();
+    let mut history_loaded = try_init_history(&mut history);
     let mut history_idx: isize = -1;
     let mut current_input_saved = String::new();
     let mut utf8_pending = [0u8; 4];
@@ -403,6 +470,11 @@ pub extern "C" fn shell_main() -> ! {
                         let line = core::str::from_utf8(&input_buf[..input_len]).unwrap_or("");
 
                         if !line.is_empty() {
+                            // /persist may come up after the shell: retry until
+                            // the persistent filesystem answers once.
+                            if !history_loaded {
+                                history_loaded = try_init_history(&mut history);
+                            }
                             if history.is_empty()
                                 || history.back().map(|s: &String| s.as_str()) != Some(line)
                             {
@@ -412,6 +484,9 @@ pub extern "C" fn shell_main() -> ! {
                                 history.push_back(line.to_string()).expect(
                                     "shell history push must succeed after dropping oldest entry",
                                 );
+                            }
+                            if history_loaded {
+                                persist_history_line(line);
                             }
                         }
 
@@ -756,81 +831,75 @@ pub extern "C" fn shell_main() -> ! {
 /// Execute a command line, handling scripting, pipes and redirections.
 fn execute_line(line: &str, registry: &CommandRegistry) {
     let expanded = scripting::expand_vars(line);
-
     match scripting::parse_script(&expanded) {
-        scripting::ScriptConstruct::SetVar { key, val } => {
-            let expanded_val = scripting::expand_vars(&val);
-            scripting::set_var(&key, &expanded_val);
-            scripting::set_last_exit(0);
-            return;
-        }
-        scripting::ScriptConstruct::UnsetVar(key) => {
-            scripting::unset_var(&key);
-            scripting::set_last_exit(0);
-            return;
-        }
-        scripting::ScriptConstruct::ForLoop { var, items, body } => {
-            for item in &items {
-                scripting::set_var(&var, item);
-                for cmd in &body {
-                    let exp = scripting::expand_vars(cmd);
-                    execute_pipeline(&exp, registry);
+        Ok(constructs) => execute_constructs(&constructs, registry),
+        Err(_) => execute_pipeline(&expanded, registry),
+    }
+}
+
+/// Executes parsed script constructs in order.
+fn execute_constructs(constructs: &[scripting::ScriptConstruct], registry: &CommandRegistry) {
+    for construct in constructs {
+        match construct {
+            scripting::ScriptConstruct::Simple(pipeline) => {
+                run_pipeline(pipeline, registry);
+            }
+            scripting::ScriptConstruct::SetVar { key, val } => {
+                let expanded_val = val.resolve(scripting::expand_vars);
+                scripting::set_var(key, &expanded_val);
+                scripting::set_last_exit(0);
+            }
+            scripting::ScriptConstruct::UnsetVar(key) => {
+                scripting::unset_var(key);
+                scripting::set_last_exit(0);
+            }
+            scripting::ScriptConstruct::ForLoop { var, items, body } => {
+                for item in items {
+                    let value = item.resolve(scripting::expand_vars);
+                    scripting::set_var(var, &value);
+                    execute_constructs(body, registry);
                 }
             }
-            return;
-        }
-        scripting::ScriptConstruct::WhileLoop { cond, body } => {
-            let mut iters = 0u32;
-            loop {
-                if iters > 10000 || is_interrupted() {
-                    break;
+            scripting::ScriptConstruct::WhileLoop { cond, body } => {
+                let mut iters = 0u32;
+                while iters <= 10000 && !is_interrupted() {
+                    execute_constructs(cond, registry);
+                    if scripting::last_exit() != 0 {
+                        break;
+                    }
+                    execute_constructs(body, registry);
+                    iters += 1;
                 }
-                let cond_expanded = scripting::expand_vars(&cond);
-                execute_pipeline(&cond_expanded, registry);
-                if scripting::last_exit() != 0 {
-                    break;
-                }
-                for cmd in &body {
-                    let exp = scripting::expand_vars(cmd);
-                    execute_pipeline(&exp, registry);
-                }
-                iters += 1;
             }
-            return;
-        }
-        scripting::ScriptConstruct::IfElse {
-            cond,
-            then_body,
-            else_body,
-        } => {
-            let cond_expanded = scripting::expand_vars(&cond);
-            execute_pipeline(&cond_expanded, registry);
-            let branch = if scripting::last_exit() == 0 {
-                &then_body
-            } else {
-                &else_body
-            };
-            for cmd in branch {
-                let exp = scripting::expand_vars(cmd);
-                execute_pipeline(&exp, registry);
+            scripting::ScriptConstruct::IfElse {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                execute_constructs(cond, registry);
+                if scripting::last_exit() == 0 {
+                    execute_constructs(then_body, registry);
+                } else {
+                    execute_constructs(else_body, registry);
+                }
             }
-            return;
-        }
-        scripting::ScriptConstruct::Simple(s) => {
-            execute_pipeline(&s, registry);
         }
     }
 }
 
 /// Execute a single pipeline (no scripting).
 fn execute_pipeline(line: &str, registry: &CommandRegistry) {
-    // Ensure stale pipe input from a previous command cannot leak.
-    output::clear_pipe_input();
-
     let pipeline = match parse_pipeline(line) {
         Some(p) => p,
         None => return,
     };
+    run_pipeline(&pipeline, registry);
+}
+
+/// Execute an already parsed pipeline.
+fn run_pipeline(pipeline: &Pipeline, registry: &CommandRegistry) {
+    // Ensure stale pipe input from a previous command cannot leak.
+    output::clear_pipe_input();
 
     let stage_count = pipeline.stages.len();
     let mut pipe_data: Option<alloc::vec::Vec<u8>> = None;
@@ -839,8 +908,9 @@ fn execute_pipeline(line: &str, registry: &CommandRegistry) {
         let is_last = i == stage_count - 1;
         let needs_capture = !is_last || stage.stdout_redirect.is_some();
 
-        if let Some(ref stdin_path) = stage.stdin_redirect {
-            match vfs::open(stdin_path, vfs::OpenFlags::READ) {
+        if let Some(ref stdin_word) = stage.stdin_redirect {
+            let stdin_path = stdin_word.resolve(scripting::expand_vars);
+            match vfs::open(&stdin_path, vfs::OpenFlags::READ) {
                 Ok(fd) => {
                     let data = vfs::read_all(fd).unwrap_or_default();
                     let _ = vfs::close(fd);
@@ -859,7 +929,8 @@ fn execute_pipeline(line: &str, registry: &CommandRegistry) {
             output::start_capture();
         }
 
-        let result = registry.execute(&stage.command);
+        let command = stage.command.resolve(scripting::expand_vars);
+        let result = registry.execute(&command);
 
         let captured = if needs_capture {
             output::take_capture()
@@ -873,17 +944,17 @@ fn execute_pipeline(line: &str, registry: &CommandRegistry) {
             }
             Err(ShellError::UnknownCommand) => {
                 scripting::set_last_exit(127);
-                shell_println!("Error: unknown command '{}'", stage.command.name);
+                shell_println!("Error: unknown command '{}'", command.name);
                 return;
             }
             Err(ShellError::InvalidArguments) => {
                 scripting::set_last_exit(2);
-                shell_println!("Error: invalid arguments for '{}'", stage.command.name);
+                shell_println!("Error: invalid arguments for '{}'", command.name);
                 return;
             }
             Err(ShellError::ExecutionFailed) => {
                 scripting::set_last_exit(1);
-                shell_println!("Error: '{}' execution failed", stage.command.name);
+                shell_println!("Error: '{}' execution failed", command.name);
                 return;
             }
         }
@@ -1076,9 +1147,10 @@ fn longest_common_prefix(strings: &[&str]) -> alloc::string::String {
 /// Write captured output to a file (truncate or append).
 fn apply_redirect(redirect: &Redirect, data: &[u8]) {
     match redirect {
-        Redirect::Truncate(path) => {
+        Redirect::Truncate(word) => {
+            let path = word.resolve(scripting::expand_vars);
             let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE;
-            match vfs::open(path, flags) {
+            match vfs::open(&path, flags) {
                 Ok(fd) => {
                     let _ = vfs::write(fd, data);
                     let _ = vfs::close(fd);
@@ -1086,9 +1158,10 @@ fn apply_redirect(redirect: &Redirect, data: &[u8]) {
                 Err(e) => shell_println!("shell: cannot write '{}': {:?}", path, e),
             }
         }
-        Redirect::Append(path) => {
+        Redirect::Append(word) => {
+            let path = word.resolve(scripting::expand_vars);
             let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::APPEND;
-            match vfs::open(path, flags) {
+            match vfs::open(&path, flags) {
                 Ok(fd) => {
                     let _ = vfs::write(fd, data);
                     let _ = vfs::close(fd);

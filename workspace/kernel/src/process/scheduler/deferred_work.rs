@@ -42,12 +42,21 @@ pub enum DeferredWork {
     WakeDeadlines = 1 << 1,
     /// Per-task Fair class accounting (runnable_len, tick_update_wait).
     PerTaskAccounting = 1 << 2,
+    /// Poll NICs (link watchdog, TX reclaim).  Never in hardirq : the
+    /// drivers take locks that the NIC IRQ handler also takes.
+    NicPoll = 1 << 3,
+    /// Poll the thermal/EC state.  EC transactions can spin for a long
+    /// time, so they must not run in the timer interrupt.
+    ThermalPoll = 1 << 4,
 }
 
 impl DeferredWork {
     /// All work items combined.
-    const ALL: u32 =
-        Self::IntervalTimers as u32 | Self::WakeDeadlines as u32 | Self::PerTaskAccounting as u32;
+    const ALL: u32 = Self::IntervalTimers as u32
+        | Self::WakeDeadlines as u32
+        | Self::PerTaskAccounting as u32
+        | Self::NicPoll as u32
+        | Self::ThermalPoll as u32;
 }
 
 /// Per-CPU deferred work state.
@@ -171,6 +180,14 @@ pub fn process_deferred_work() -> bool {
 
     if pending & DeferredWork::PerTaskAccounting as u32 != 0 {
         process_per_task_accounting();
+    }
+
+    if pending & DeferredWork::NicPoll as u32 != 0 {
+        crate::hardware::nic::poll_all();
+    }
+
+    if pending & DeferredWork::ThermalPoll as u32 != 0 {
+        crate::hardware::thermal::poll();
     }
 
     work_cpu.processing.store(false, Ordering::Release);

@@ -260,7 +260,9 @@
     family: u8,             // Silo family (SYS/DRV/FS/NET/WASM/USR)
 }
 </code></pre>
-<p><strong>Memory accounting:</strong> Every allocation through the kernel heap charges against the silo's <code>mem_usage_bytes</code>. When <code>mem_max</code> is exceeded, <code>charge_current_task_memory()</code> returns <code>OutOfMemory</code>. This is enforced transparently in the buddy allocator and slab paths.</p>
+<p><strong>Memory accounting:</strong> <code>mem_usage_bytes</code> counts user virtual regions, including shared mappings, ELF segments, stacks and reservations. Each address space retains its silo's account, so mapping and cleanup charge the owner rather than the calling task. The quota lock is independent of the registry; contention never skips accounting. Threads share their process's account and forked address spaces reserve their own virtual-region budget.</p>
+<p><strong>CPU and I/O quotas:</strong> Nonzero <code>cpu_shares</code>, CPU time quotas/periods and I/O bandwidth limits are currently rejected with <code>NotSupported</code>; they are not silently accepted. CPU affinity remains supported.</p>
+<p><strong>Stopping:</strong> Stop requests send <code>SIGTERM</code> to user tasks; kill requests force termination. A silo stays <code>Stopping</code>, with its task associations intact, until scheduler cleanup completes. A task that ignores or blocks <code>SIGTERM</code> requires a kill request. Kernel tasks are forcibly terminated because they do not run user signal handlers.</p>
 <hr />
 <h2 id="octal-mode-pledgeunveil"><a class="header" href="#octal-mode-pledgeunveil">Octal mode (pledge/unveil)</a></h2>
 <p>Access control uses an <code>OctalMode</code> with three permission groups, encoded as a 12-bit octal value:</p>

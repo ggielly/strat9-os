@@ -195,7 +195,7 @@ Objectif : zéro référence `arch::x86_64` hors de `arch/`.
 ### Jalon R6 — SMP + finalisation
 - sbi_hart_start, per-cpu par hart, scheduler multi-hart, TLB shootdown IPI.
 - Framebuffer : virtio-gpu + backend blit scalar puis RVV (dispatch cfg existant).
-- Musl/relibc cross riscv64 (shim ABI strat9), composants recompilés.
+- Musl cross riscv64 (shim ABI strat9), composants recompilés.
 - Docs : mise à jour HARDWARE.md (RISC-V → « supported »), docs-site/boot-sequence.md, NATIVE_SYSCALLS.md (convention a7/a0-a6).
 
 ---

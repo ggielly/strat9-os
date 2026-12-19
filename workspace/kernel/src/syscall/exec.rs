@@ -133,13 +133,32 @@ pub fn sys_execve(
     let stack_flags = VmaFlags {
         readable: true,
         writable: true,
-        executable: false,
+        executable: load_info.stack_exec,
         user_accessible: true,
     };
     // Per-process stack ASLR (issue #62): draw this image's own jitter and
     // use it consistently for both the mapping and the initial SP.
     let stack_base = crate::kaslr::stack_base_with_jitter(crate::kaslr::draw_stack_jitter());
     let stack_top = crate::kaslr::stack_top_for(stack_base, USER_STACK_PAGES);
+    // Reserve the guard page below the stack so a later mmap cannot reuse
+    // it. VmaType::Kernel is never demand-paged: an underflow still faults.
+    let guard_page = stack_base
+        .checked_sub(4096)
+        .ok_or(SyscallError::OutOfMemory)?;
+    new_as_arc
+        .reserve_region(
+            guard_page,
+            1,
+            VmaFlags {
+                readable: false,
+                writable: false,
+                executable: false,
+                user_accessible: false,
+            },
+            VmaType::Kernel,
+            VmaPageSize::Small,
+        )
+        .map_err(|_| SyscallError::OutOfMemory)?;
     new_as_arc
         .map_region(
             stack_base,
@@ -385,7 +404,9 @@ fn setup_user_stack(
 
     // auxv entries end with AT_NULL.
     let mut auxv: Vec<(u64, u64)> = Vec::with_capacity(10);
-    auxv.push((AT_PHDR, elf_info.phdr_vaddr));
+    if elf_info.phdr_vaddr != 0 {
+        auxv.push((AT_PHDR, elf_info.phdr_vaddr));
+    }
     auxv.push((AT_PHENT, elf_info.phent as u64));
     auxv.push((AT_PHNUM, elf_info.phnum as u64));
     auxv.push((AT_PAGESZ, 4096));

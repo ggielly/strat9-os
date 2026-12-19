@@ -35,7 +35,7 @@
 Tout ce qui est logique pure sans dépendance matérielle :
 - crate `strat9-abi` entière (errno, flags, parsing IP, codec IPC, payloads) ;
 - math safe (`safe_math`), unicode, parseurs TOML de boot ;
-- conversions POSIX ↔ Strat9 (musl-compat, relibc shims).
+- conversions POSIX ↔ Strat9 (musl, musl-compat).
 - Exécution : `cargo test -p <crate>` — doit rester **vert en permanence**.
 
 ### L2 — Tests unitaires `no_std` sur hôte

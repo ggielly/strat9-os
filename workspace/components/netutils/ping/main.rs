@@ -432,16 +432,11 @@ fn parse_args_from_stack(argc: usize, argv: *const *const u8) -> PingArgs {
 // Ping implementation
 // ===========================================================================
 
-/// ICMP echo request/reply payload passed through the `/net/ping/<ip>` scheme.
-///
-/// Write: seq(u16 LE) + timestamp_ns(u64 LE) + padding(40 bytes) = 50 bytes
-/// Read:  seq(u16 LE) + rtt_us(u64 LE)                           = 10 bytes
-#[repr(C)]
-struct PingRequest {
-    seq: u16,
-    timestamp_ns: u64,
-    payload: [u8; 40],
-}
+// Wire format of the `/net/ping/<ip>` scheme:
+// Write: seq(u16 LE) : strate-net timestamps the request itself.
+// Read:  seq(u16 LE) + rtt_us(u64 LE) = 10 bytes.
+// A padded `#[repr(C)]` request struct used to be sent as raw bytes, which
+// read uninitialised padding. Only the sequence number is consumed.
 
 /// Entry point: captures the initial RSP (= SysV stack pointer) and calls
 /// `start_impl`. Using a naked function guarantees that no prologue has
@@ -538,25 +533,14 @@ extern "C" fn start_impl(initial_sp: *const u64) -> ! {
     let mut total_rtt_us: u64 = 0;
 
     for seq in 0..args.count {
-        // Build the request payload
-        let ts = clock_ns();
-        let req = PingRequest {
-            seq: seq as u16,
-            timestamp_ns: ts,
-            payload: [0xAA; 40],
-        };
-        let req_bytes = unsafe {
-            core::slice::from_raw_parts(
-                &req as *const PingRequest as *const u8,
-                core::mem::size_of::<PingRequest>(),
-            )
-        };
+        // Build the request payload: only the sequence number is consumed.
+        let req_bytes = (seq as u16).to_le_bytes();
 
         let mut wrote = false;
         let write_deadline_ns = clock_ns().saturating_add(PING_TIMEOUT_MS * 1_000_000);
         while clock_ns() < write_deadline_ns {
             log("[pt] wr ");
-            if scheme_write_fd(fd, req_bytes).is_ok() {
+            if scheme_write_fd(fd, &req_bytes).is_ok() {
                 wrote = true;
                 log("ok\n");
                 break;

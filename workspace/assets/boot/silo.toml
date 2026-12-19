@@ -1,4 +1,14 @@
 [[silos]]
+name = "fs-ext4"
+family = "FS"
+mode = "076"
+sid = 42
+[[silos.strates]]
+name = "fs-ext4"
+binary = "/initfs/fs-ext4-strate"
+type = "elf"
+
+[[silos]]
 name = "console-admin"
 family = "SYS"
 mode = "700"

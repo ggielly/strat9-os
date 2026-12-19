@@ -23,6 +23,9 @@ elf_loader_assert_remote_active = []
 # Enable the IFUNC resolver VMA check (debug-only) in `call_ifunc_resolver`
 # that rejects resolvers planted in writable/non-executable pages.
 ifunc_resolver_vma_check = []
+# UNSAFE: allow R_X86_64_IRELATIVE relocations by calling the resolver in
+# Ring 0. Only for trusted binaries; leave disabled in production.
+unsafe_ifunc_ring0 = []
 
 [dependencies]
 lru = { version = "0.12", default-features = false, features = ["hashbrown"] }

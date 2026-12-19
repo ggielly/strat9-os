@@ -105,6 +105,11 @@ impl VirtioRng {
 
     /// Reads entropy.
     pub fn read_entropy(&self, buf: &mut [u8]) -> Result<usize, &'static str> {
+        // The entropy buffer is a single 4 KiB frame : a longer descriptor
+        // would make the device DMA past it into adjacent physical memory.
+        if buf.len() > 4096 {
+            return Err("Entropy request too large");
+        }
         let mut queue = self.queue.lock();
 
         if queue.free.is_empty() {
@@ -127,6 +132,7 @@ impl VirtioRng {
 
         self.device.notify_queue(0);
 
+        let mut spins = 0u32;
         loop {
             unsafe {
                 let used = &*queue.used;
@@ -149,6 +155,13 @@ impl VirtioRng {
                     queue.last_used_idx = queue.last_used_idx.wrapping_add(1);
                     return Err("Invalid entropy length");
                 }
+            }
+            spins += 1;
+            if spins >= 10_000_000 {
+                // Recycle the descriptor so a stuck device does not drain
+                // the queue permanently.
+                queue.free.push(desc_idx);
+                return Err("VirtIO RNG timeout");
             }
             core::hint::spin_loop();
         }

@@ -26,9 +26,20 @@ pub mod reply {
     /// No-op host stand-in: no pending waiters to cancel.
     pub fn cancel_replies_waiting_on(_owner: TaskId) {}
 
-    /// No-op host stand-in: nobody is waiting for replies.
-    pub fn deliver_reply(_sender: TaskId, _msg: crate::ipc::message::IpcMessage) -> bool {
-        false
+    /// Mirror of kernel/src/ipc/reply.rs error type (subset).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum DeliverError {
+        NoPendingCall,
+        NotResponder,
+    }
+
+    /// Host stand-in: no reply registry, so there is never a pending call.
+    pub fn deliver_reply(
+        _responder: TaskId,
+        _target: TaskId,
+        _msg: crate::ipc::message::IpcMessage,
+    ) -> Result<(), DeliverError> {
+        Err(DeliverError::NoPendingCall)
     }
 }
 

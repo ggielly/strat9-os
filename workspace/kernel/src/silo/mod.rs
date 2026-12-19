@@ -16,13 +16,14 @@ use crate::{
     syscall::error::SyscallError,
 };
 use alloc::{
+    borrow::Cow,
     boxed::Box,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     string::{String, ToString},
     sync::Arc,
     vec::Vec,
 };
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 use heapless::Vec as HVec;
 
 // ============================================================================
@@ -142,7 +143,7 @@ pub fn sys_silo_pledge(mode_val: u64) -> Result<u64, SyscallError> {
             silo.mode.pledge(new_mode)?;
             // Keep the raw ABI view in sync (snapshots and sandbox checks
             // read config.mode; kernel_pledge_silo does the same).
-            silo.config.mode = mode_val as u16;
+            silo.config.mode = (mode_val & 0o777) as u16;
 
             mgr.push_event(SiloEvent {
                 silo_id: silo_id as u64,
@@ -186,8 +187,13 @@ pub fn sys_silo_unveil(
     let mut mgr = SILO_MANAGER.lock();
     let silo_id = mgr.silo_for_task(task.id).ok_or(SyscallError::BadHandle)?;
     let silo = mgr.get_mut(silo_id)?;
+    // A sandbox is a one-way door: no new path grants (and no rule changes)
+    // may be accepted afterwards, even from the silo itself.
+    if silo.sandboxed {
+        return Err(SyscallError::PermissionDenied);
+    }
 
-    if let Some(rule) = silo.unveil_rules.iter_mut().find(|r| r.path == path) {
+    if let Some(rule) = silo.unveil_rules.iter_mut().find(|r| r.path.as_ref() == path.as_ref()) {
         rule.rights = rule.rights.intersect(rights);
         return Ok(0);
     }
@@ -195,7 +201,10 @@ pub fn sys_silo_unveil(
         return Err(SyscallError::QueueFull);
     }
     // Pre-validated: len() < MAX_UNVEIL_RULES, push cannot fail.
-    let _ = silo.unveil_rules.push(UnveilRule { path, rights });
+    let _ = silo.unveil_rules.push(UnveilRule {
+        path: Arc::from(path.as_ref()),
+        rights,
+    });
     Ok(0)
 }
 
@@ -243,6 +252,11 @@ pub fn sys_silo_rename(handle: u64, label_ptr: u64, label_len: u64) -> Result<u6
         return Err(SyscallError::AlreadyExists);
     }
     let silo = mgr.get_mut(silo_id)?;
+    // Same contract as the shell rename: only quiescent silos may be renamed.
+    match silo.state {
+        SiloState::Stopped | SiloState::Created | SiloState::Ready | SiloState::Crashed => {}
+        _ => return Err(SyscallError::InvalidArgument),
+    }
     silo.strate_label = Some(Arc::from(label));
     Ok(0)
 }
@@ -272,10 +286,25 @@ pub fn enforce_silo_may_grant() -> Result<(), SyscallError> {
 /// match an `/etc` rule while the backing filesystem resolves a different
 /// path - a policy bypass waiting for a resolver that handles dot
 /// segments.
-fn normalize_unveil_path(path: &str) -> Result<String, SyscallError> {
-    if !path.starts_with('/') {
+///
+/// Returns `Cow::Borrowed` when the path is already normal, so the common
+/// VFS case (paths are normalised before policy checks) costs no allocation.
+fn normalize_unveil_path(path: &str) -> Result<Cow<'_, str>, SyscallError> {
+    if !path.starts_with('/') || path.as_bytes().contains(&0) {
         return Err(SyscallError::InvalidArgument);
     }
+    if path == "/" {
+        return Ok(Cow::Borrowed(path));
+    }
+    if !path.ends_with('/')
+        && !path.contains("//")
+        && path
+            .split('/')
+            .all(|segment| segment != "." && segment != "..")
+    {
+        return Ok(Cow::Borrowed(path));
+    }
+
     let mut out = String::new();
     let mut prev_slash = false;
     let mut cur_segment = String::new();
@@ -307,7 +336,7 @@ fn normalize_unveil_path(path: &str) -> Result<String, SyscallError> {
     if out.is_empty() {
         out.push('/');
     }
-    Ok(out)
+    Ok(Cow::Owned(out))
 }
 
 /// Performs the path rule matches operation.
@@ -350,7 +379,7 @@ pub fn enforce_path_for_current_task(
         return Ok(());
     }
     for rule in &silo.unveil_rules {
-        if !path_rule_matches(&rule.path, &path) {
+        if !path_rule_matches(&rule.path, path.as_ref()) {
             continue;
         }
         if (!want_read || rule.rights.read)
@@ -396,7 +425,8 @@ impl UnveilRights {
 
 #[derive(Debug, Clone)]
 struct UnveilRule {
-    path: String,
+    /// Shared so snapshots can copy rules without allocating under the lock.
+    path: Arc<str>,
     rights: UnveilRights,
 }
 
@@ -495,6 +525,9 @@ impl Default for SiloConfig {
 impl SiloConfig {
     /// Performs the validate operation.
     fn validate(&self) -> Result<(), SyscallError> {
+        if self.mode & !0o777 != 0 {
+            return Err(SyscallError::InvalidArgument);
+        }
         if self.mem_min > self.mem_max && self.mem_max != 0 {
             return Err(SyscallError::InvalidArgument);
         }
@@ -534,6 +567,51 @@ impl SiloConfig {
         Ok(())
     }
 }
+
+// The kernel keeps a local copy of the ABI `SiloConfig` because it needs
+// inherent helpers (`validate`, `Default`). Any layout drift between the two
+// definitions is a silent ABI corruption, so make it a compile error.
+const _: () = {
+    assert!(
+        core::mem::size_of::<SiloConfig>() == core::mem::size_of::<strat9_abi::data::SiloConfig>()
+    );
+    assert!(
+        core::mem::align_of::<SiloConfig>() == core::mem::align_of::<strat9_abi::data::SiloConfig>()
+    );
+    macro_rules! same_offset {
+        ($($field:ident),* $(,)?) => {
+            $(
+                assert!(
+                    core::mem::offset_of!(SiloConfig, $field)
+                        == core::mem::offset_of!(strat9_abi::data::SiloConfig, $field)
+                );
+            )*
+        };
+    }
+    same_offset!(
+        mem_min,
+        mem_max,
+        cpu_shares,
+        cpu_quota_us,
+        cpu_period_us,
+        cpu_affinity_mask,
+        max_tasks,
+        io_bw_read,
+        io_bw_write,
+        caps_ptr,
+        caps_len,
+        flags,
+        sid,
+        mode,
+        family,
+        cpu_features_required,
+        cpu_features_allowed,
+        xcr0_mask,
+        graphics_max_sessions,
+        graphics_session_ttl_sec,
+        graphics_reserved,
+    );
+};
 
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
@@ -762,6 +840,10 @@ struct SiloManager {
     silos: BTreeMap<u32, Box<Silo>>,
     events: FixedQueue<SiloEvent, SILO_EVENTS_CAPACITY>,
     task_to_silo: BTreeMap<TaskId, u32>,
+    /// SIDs whose silo has been destroyed. They are never reused so a stale
+    /// capability (which stores only the SID) can never authorize a future
+    /// silo. Bounded by the u32 SID space.
+    retired_sids: BTreeSet<u32>,
 }
 
 const SILO_EVENTS_CAPACITY: usize = 256;
@@ -773,13 +855,27 @@ impl SiloManager {
             silos: BTreeMap::new(),
             events: FixedQueue::new(),
             task_to_silo: BTreeMap::new(),
+            retired_sids: BTreeSet::new(),
         }
     }
 
     /// Creates silo.
+    ///
+    /// `config.sid == 0` means "auto-assign" (ABI contract): the kernel picks
+    /// the lowest free User-tier SID. Explicit SIDs are accepted for boot
+    /// services but can never be reused once retired.
     fn create_silo(&mut self, config: &SiloConfig) -> Result<SiloId, SyscallError> {
-        let id = SiloId::new(config.sid);
-        if self.silos.contains_key(&id.sid) {
+        let sid = if config.sid == 0 {
+            let mut candidate = 1000u32;
+            while self.silos.contains_key(&candidate) || self.retired_sids.contains(&candidate) {
+                candidate = candidate.checked_add(1).ok_or(SyscallError::OutOfMemory)?;
+            }
+            candidate
+        } else {
+            config.sid
+        };
+        let id = SiloId::new(sid);
+        if self.silos.contains_key(&id.sid) || self.retired_sids.contains(&id.sid) {
             return Err(SyscallError::AlreadyExists);
         }
 
@@ -790,12 +886,15 @@ impl SiloManager {
 
         let family = decode_family(config.family)?;
 
+        let mut stored_config = *config;
+        stored_config.sid = id.sid;
+
         let silo = Silo {
             id,
             name: Arc::from(name),
             strate_label: None,
             state: SiloState::Created,
-            config: *config,
+            config: stored_config,
             mode: OctalMode::from_octal(config.mode),
             family,
             memory_account: Arc::new(SiloMemoryAccount::new(config.mem_max)),
@@ -993,6 +1092,14 @@ fn parse_module_header(data: &[u8]) -> Result<Option<Strat9ModuleHeader>, Syscal
     if header.cpu_arch != 0 {
         return Err(SyscallError::InvalidArgument);
     }
+    // The signed payload starts after the header: code/data must live there
+    // too, otherwise part of an executable section is unsigned header bytes.
+    if header.code_size > 0 && header.code_offset < header_size as u64 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    if header.data_size > 0 && header.data_offset < header_size as u64 {
+        return Err(SyscallError::InvalidArgument);
+    }
 
     let version = unsafe { core::ptr::addr_of!(header.version).read_unaligned() };
     let req = if version >= 2 {
@@ -1102,21 +1209,23 @@ fn parse_module_header(data: &[u8]) -> Result<Option<Strat9ModuleHeader>, Syscal
 
 /// Reads u32 le.
 fn read_u32_le(data: &[u8], offset: usize) -> Result<u32, SyscallError> {
-    if offset + 4 > data.len() {
+    let end = offset.checked_add(4).ok_or(SyscallError::InvalidArgument)?;
+    if end > data.len() {
         return Err(SyscallError::InvalidArgument);
     }
     let mut buf = [0u8; 4];
-    buf.copy_from_slice(&data[offset..offset + 4]);
+    buf.copy_from_slice(&data[offset..end]);
     Ok(u32::from_le_bytes(buf))
 }
 
 /// Reads u64 le.
 fn read_u64_le(data: &[u8], offset: usize) -> Result<u64, SyscallError> {
-    if offset + 8 > data.len() {
+    let end = offset.checked_add(8).ok_or(SyscallError::InvalidArgument)?;
+    if end > data.len() {
         return Err(SyscallError::InvalidArgument);
     }
     let mut buf = [0u8; 8];
-    buf.copy_from_slice(&data[offset..offset + 8]);
+    buf.copy_from_slice(&data[offset..end]);
     Ok(u64::from_le_bytes(buf))
 }
 
@@ -1132,10 +1241,26 @@ fn resolve_export_offset(module: &ModuleImage, ordinal: u64) -> Result<u64, Sysc
         return Err(SyscallError::InvalidArgument);
     }
     // Layout: u32 count + u32 reserved, then u64 entries.
-    let entries_off = table_off + 8;
-    let entry_off = entries_off + (ordinal as usize * 8);
+    let entries_off = table_off
+        .checked_add(8)
+        .ok_or(SyscallError::InvalidArgument)?;
+    let ordinal_off = (ordinal as usize)
+        .checked_mul(8)
+        .ok_or(SyscallError::InvalidArgument)?;
+    let entry_off = entries_off
+        .checked_add(ordinal_off)
+        .ok_or(SyscallError::InvalidArgument)?;
     let rva = read_u64_le(module.data.as_slice(), entry_off)?;
-    Ok(rva)
+    // The exported symbol must land inside the registered image: never hand
+    // userspace an address derived from an unchecked RVA.
+    let absolute = header
+        .code_offset
+        .checked_add(rva)
+        .ok_or(SyscallError::InvalidArgument)?;
+    if absolute >= module.data.len() as u64 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    Ok(absolute)
 }
 
 /// Performs the require silo admin operation.
@@ -1205,6 +1330,28 @@ impl ModuleData {
     }
 }
 
+/// Validate and prepare a module blob *outside* any lock.
+///
+/// Parsing includes Ed25519 verification for signed CMOD images, which is far
+/// too expensive to run with `MODULE_REGISTRY` held (interrupts disabled).
+fn prepare_owned_module(
+    data: Vec<u8>,
+) -> Result<(ModuleData, Option<Strat9ModuleHeader>), SyscallError> {
+    let header = parse_module_header(&data)?;
+    Ok((
+        ModuleData::Owned(Arc::from(data.into_boxed_slice())),
+        header,
+    ))
+}
+
+/// Validate and prepare a static (initfs) module image outside any lock.
+fn prepare_static_module(
+    data: &'static [u8],
+) -> Result<(ModuleData, Option<Strat9ModuleHeader>), SyscallError> {
+    let header = parse_module_header(data)?;
+    Ok((ModuleData::Static(data), header))
+}
+
 #[derive(Debug)]
 struct ModuleImage {
     id: u64,
@@ -1234,32 +1381,15 @@ impl ModuleRegistry {
         Ok(id)
     }
 
-    /// Performs the register operation.
-    fn register(&mut self, data: Vec<u8>) -> Result<u64, SyscallError> {
-        let header = parse_module_header(&data)?;
+    /// Insert an already validated/parsed module. Only small allocations
+    /// (ID, map node) happen under the registry lock.
+    fn insert_prepared(
+        &mut self,
+        data: ModuleData,
+        header: Option<Strat9ModuleHeader>,
+    ) -> Result<u64, SyscallError> {
         let id = self.allocate_id()?;
-        self.modules.insert(
-            id,
-            ModuleImage {
-                id,
-                data: ModuleData::Owned(Arc::from(data.into_boxed_slice())),
-                header,
-            },
-        );
-        Ok(id)
-    }
-
-    fn register_static(&mut self, data: &'static [u8]) -> Result<u64, SyscallError> {
-        let header = parse_module_header(data)?;
-        let id = self.allocate_id()?;
-        self.modules.insert(
-            id,
-            ModuleImage {
-                id,
-                data: ModuleData::Static(data),
-                header,
-            },
-        );
+        self.modules.insert(id, ModuleImage { id, data, header });
         Ok(id)
     }
 
@@ -1286,7 +1416,7 @@ fn extract_strate_label(path: &str) -> Option<String> {
     if label.is_empty() || parts.next().is_some() {
         return None;
     }
-    Some(Arc::from(label))
+    Some(sanitize_label(label))
 }
 
 /// Performs the sanitize label operation.
@@ -1445,6 +1575,17 @@ pub fn silo_info_for_task(task_id: TaskId) -> Option<(u32, Option<String>, u64, 
     ))
 }
 
+/// Identity of the silo owning `task_id`, for IPC label stamping.
+///
+/// Cheaper than `silo_info_for_task` + `list_silos_snapshot`: one lookup,
+/// no label clone, no snapshot of every other silo.
+pub fn silo_identity_for_task(task_id: TaskId) -> Option<(u32, SiloTier, StrateFamily)> {
+    let mgr = SILO_MANAGER.lock();
+    let silo_id = mgr.silo_for_task(task_id)?;
+    let silo = mgr.get(silo_id).ok()?;
+    Some((silo.id.sid, silo.id.tier, silo.family))
+}
+
 /// Performs the resolve volume resource from dev path operation.
 fn resolve_volume_resource_from_dev_path(dev_path: &str) -> Result<usize, SyscallError> {
     match dev_path {
@@ -1491,8 +1632,10 @@ pub fn kernel_spawn_strate(
     dev_path: Option<&str>,
 ) -> Result<u32, SyscallError> {
     let module_id = {
+        // Parse, copy and (for signed CMOD) verify outside the registry lock.
+        let (module_data, header) = prepare_owned_module(elf_data.to_vec())?;
         let mut registry = MODULE_REGISTRY.lock();
-        registry.register(elf_data.to_vec())?
+        registry.insert_prepared(module_data, header)?
     };
 
     let mut pending = PendingStrateLaunch {
@@ -1505,7 +1648,7 @@ pub fn kernel_spawn_strate(
         // For kernel_spawn_strate (manual command), we auto-assign SID > 1000.
         // In a production system, this would follow the "42" rule from Init.
         let mut sid = 1000u32;
-        while mgr.silos.contains_key(&sid) {
+        while mgr.silos.contains_key(&sid) || mgr.retired_sids.contains(&sid) {
             sid = sid.checked_add(1).ok_or(SyscallError::OutOfMemory)?;
         }
 
@@ -1692,6 +1835,9 @@ pub fn kernel_destroy_silo(selector: &str) -> Result<u32, SyscallError> {
             silo.module_id
         };
         let _ = mgr.silos.remove(&silo_id);
+        // Never recycle a SID: stale capabilities store only the SID and
+        // would otherwise authorize a future silo with the same number.
+        let _ = mgr.retired_sids.insert(silo_id);
         (silo_id, module_id)
     };
     if let Some(mid) = module_id {
@@ -1732,7 +1878,7 @@ pub fn register_boot_strate_task(task_id: TaskId, label: &str) -> Result<u32, Sy
         let sanitized = sanitize_label(label);
         let mgr = SILO_MANAGER.lock();
         let mut sid = 1u32;
-        while mgr.silos.contains_key(&sid) {
+        while mgr.silos.contains_key(&sid) || mgr.retired_sids.contains(&sid) {
             sid = sid.checked_add(1).ok_or(SyscallError::OutOfMemory)?;
         }
         if mgr
@@ -1870,8 +2016,9 @@ pub fn sys_module_load(fd_or_ptr: u64, len: u64) -> Result<u64, SyscallError> {
                     log::warn!("module_load: initfs path not found: '{}'", path);
                     SyscallError::NotFound
                 })?;
+                let (module_data, header) = prepare_static_module(data)?;
                 let mut registry = MODULE_REGISTRY.lock();
-                let id = registry.register_static(data)?;
+                let id = registry.insert_prepared(module_data, header)?;
                 drop(registry);
 
                 let cap = get_capability_manager().create_capability(
@@ -1901,9 +2048,11 @@ pub fn sys_module_load(fd_or_ptr: u64, len: u64) -> Result<u64, SyscallError> {
             log::debug!("module_load: len={} (too small)", data.len());
         }
 
-        let mut registry = MODULE_REGISTRY.lock();
-        let id = registry.register(data)?;
-        drop(registry);
+        let (module_data, header) = prepare_owned_module(data)?;
+        let id = {
+            let mut registry = MODULE_REGISTRY.lock();
+            registry.insert_prepared(module_data, header)?
+        };
 
         let cap = get_capability_manager().create_capability(
             ResourceType::Module,
@@ -1953,9 +2102,11 @@ pub fn sys_module_load(fd_or_ptr: u64, len: u64) -> Result<u64, SyscallError> {
         return Err(SyscallError::InvalidArgument);
     }
 
-    let mut registry = MODULE_REGISTRY.lock();
-    let id = registry.register(data)?;
-    drop(registry);
+    let (module_data, header) = prepare_owned_module(data)?;
+    let id = {
+        let mut registry = MODULE_REGISTRY.lock();
+        registry.insert_prepared(module_data, header)?
+    };
 
     let cap = get_capability_manager().create_capability(
         ResourceType::Module,
@@ -1998,9 +2149,7 @@ pub fn sys_module_get_symbol(handle: u64, _ordinal: u64) -> Result<u64, SyscallE
     let module = registry.get(module_id).ok_or(SyscallError::BadHandle)?;
 
     // The export table format is a simple array of u64 RVAs indexed by ordinal.
-    let rva = resolve_export_offset(module, _ordinal)?;
-    let header = module.header.ok_or(SyscallError::InvalidArgument)?;
-    Ok(header.code_offset.saturating_add(rva))
+    resolve_export_offset(module, _ordinal)
 }
 
 /// Performs the sys module query operation.
@@ -2017,43 +2166,51 @@ pub fn sys_module_query(handle: u64, out_ptr: u64) -> Result<u64, SyscallError> 
         return Err(SyscallError::Fault);
     }
 
-    let registry = MODULE_REGISTRY.lock();
-    let module = registry.get(module_id).ok_or(SyscallError::BadHandle)?;
+    let info = {
+        // Hold the registry lock only while reading metadata: user memory
+        // must never be touched under a spinlock (a fault there would leave
+        // the lock permanently taken when the task is killed).
+        let registry = MODULE_REGISTRY.lock();
+        let module = registry.get(module_id).ok_or(SyscallError::BadHandle)?;
 
-    let (format, flags, version, cpu_arch, code_size, data_size, bss_size, entry_point) =
-        if let Some(header) = module.header {
-            (
-                1u32,
-                header.flags,
-                header.version,
-                header.cpu_arch,
-                header.code_size,
-                header.data_size,
-                header.bss_size,
-                header.entry_point,
-            )
-        } else {
-            (0u32, 0u32, 0u16, 0u8, 0u64, 0u64, 0u64, 0u64)
-        };
+        let (format, flags, version, cpu_arch, code_size, data_size, bss_size, entry_point) =
+            if let Some(header) = module.header {
+                (
+                    1u32,
+                    header.flags,
+                    header.version,
+                    header.cpu_arch,
+                    header.code_size,
+                    header.data_size,
+                    header.bss_size,
+                    header.entry_point,
+                )
+            } else {
+                (0u32, 0u32, 0u16, 0u8, 0u64, 0u64, 0u64, 0u64)
+            };
 
-    let info = ModuleInfo {
-        id: module.id,
-        format,
-        flags,
-        version,
-        cpu_arch,
-        reserved: 0,
-        code_size,
-        data_size,
-        bss_size,
-        entry_point,
-        total_size: module.data.len() as u64,
+        // SAFETY: ModuleInfo only contains integer fields, for which all bit
+        // patterns are valid. Zeroing first also initializes the padding so
+        // no uninitialized kernel stack bytes reach userspace.
+        let mut info: ModuleInfo = unsafe { core::mem::zeroed() };
+        info.id = module.id;
+        info.format = format;
+        info.flags = flags;
+        info.version = version;
+        info.cpu_arch = cpu_arch;
+        info.reserved = 0;
+        info.code_size = code_size;
+        info.data_size = data_size;
+        info.bss_size = bss_size;
+        info.entry_point = entry_point;
+        info.total_size = module.data.len() as u64;
+        info
     };
 
     const INFO_SIZE: usize = core::mem::size_of::<ModuleInfo>();
     let user = UserSliceWrite::new(out_ptr, INFO_SIZE)?;
-    let src =
-        unsafe { core::slice::from_raw_parts(&info as *const ModuleInfo as *const u8, INFO_SIZE) };
+    // SAFETY: INFO_SIZE matches the struct, and its padding is initialized.
+    let src = unsafe { core::slice::from_raw_parts(&info as *const ModuleInfo as *const u8, INFO_SIZE) };
     user.copy_from(src);
     Ok(0)
 }
@@ -2123,7 +2280,7 @@ pub fn sys_silo_config(handle: u64, res_ptr: u64) -> Result<u64, SyscallError> {
                     resource: cap.resource,
                     permissions: cap.permissions,
                 },
-            );
+            )?;
         }
     }
 
@@ -2137,6 +2294,11 @@ pub fn sys_silo_config(handle: u64, res_ptr: u64) -> Result<u64, SyscallError> {
         return Err(SyscallError::PermissionDenied);
     }
     if silo.sandboxed && !requested_mode.registry.is_empty() {
+        return Err(SyscallError::PermissionDenied);
+    }
+    // Sandbox promises no further capability grants: refuse to inject a new
+    // grant list behind the sandboxed task's back.
+    if silo.sandboxed && (!granted_caps.is_empty() || !granted_resources.is_empty()) {
         return Err(SyscallError::PermissionDenied);
     }
 
@@ -2700,16 +2862,17 @@ fn permissions_subset(requested: CapPermissions, allowed: CapPermissions) -> boo
 }
 
 /// Performs the add or merge granted resource operation.
-fn add_or_merge_granted_resource(list: &mut HVec<GrantedResource, 32>, grant: GrantedResource) {
+fn add_or_merge_granted_resource(
+    list: &mut HVec<GrantedResource, 32>,
+    grant: GrantedResource,
+) -> Result<(), SyscallError> {
     for existing in list.iter_mut() {
         if existing.resource_type == grant.resource_type && existing.resource == grant.resource {
             existing.permissions = merge_permissions(existing.permissions, grant.permissions);
-            return;
+            return Ok(());
         }
     }
-    if list.push(grant).is_err() {
-        log::warn!("[silo] granted_resources full (capacity=32), resource dropped");
-    }
+    list.push(grant).map_err(|_| SyscallError::QueueFull)
 }
 
 /// Performs the register current task granted resource operation.
@@ -2731,7 +2894,7 @@ pub fn register_current_task_granted_resource(
             resource,
             permissions,
         },
-    );
+    )?;
     Ok(())
 }
 
@@ -2843,9 +3006,33 @@ pub fn sys_silo_event_next(_event_ptr: u64) -> Result<u64, SyscallError> {
 
     const EVT_SIZE: usize = core::mem::size_of::<SiloEvent>();
     let user = UserSliceWrite::new(_event_ptr, EVT_SIZE)?;
-    let src =
-        unsafe { core::slice::from_raw_parts(&event as *const SiloEvent as *const u8, EVT_SIZE) };
-    user.copy_from(src);
+    // Serialize field by field: copying the struct wholesale would also copy
+    // the uninitialized padding between `kind` and `data0` to userspace.
+    let mut raw = [0u8; EVT_SIZE];
+    let mut put = |offset: usize, bytes: &[u8]| {
+        raw[offset..offset + bytes.len()].copy_from_slice(bytes);
+    };
+    put(
+        core::mem::offset_of!(SiloEvent, silo_id),
+        &event.silo_id.to_ne_bytes(),
+    );
+    put(
+        core::mem::offset_of!(SiloEvent, kind),
+        &(event.kind as u32).to_ne_bytes(),
+    );
+    put(
+        core::mem::offset_of!(SiloEvent, data0),
+        &event.data0.to_ne_bytes(),
+    );
+    put(
+        core::mem::offset_of!(SiloEvent, data1),
+        &event.data1.to_ne_bytes(),
+    );
+    put(
+        core::mem::offset_of!(SiloEvent, tick),
+        &event.tick.to_ne_bytes(),
+    );
+    user.copy_from(&raw);
     Ok(0)
 }
 
@@ -2994,63 +3181,77 @@ pub fn kernel_resume_silo(selector: &str) -> Result<u32, SyscallError> {
 }
 
 pub fn silo_detail_snapshot(selector: &str) -> Result<SiloDetailSnapshot, SyscallError> {
-    let mgr = SILO_MANAGER.lock();
-    let silo_id = resolve_selector_to_silo_id(selector, &mgr)?;
-    let s = mgr.get(silo_id)?;
-    let tasks = s.tasks.clone();
-    let label = s.strate_label.clone();
-    let mut detail = SiloDetailSnapshot {
-        base: SiloSnapshot {
-            id: s.id.sid,
-            tier: s.id.tier,
-            name: String::from(s.name.as_ref()),
-            strate_label: s.strate_label.as_deref().map(String::from),
-            state: s.state,
-            task_count: s.tasks.len(),
-            runtime_strates: Vec::new(),
-            mem_usage_bytes: s.memory_account.used(),
-            mem_min_bytes: s.config.mem_min,
-            mem_max_bytes: s.config.mem_max,
-            mode: s.config.mode,
-            graphics_flags: s.config.flags
-                & (SILO_FLAG_GRAPHICS
-                    | SILO_FLAG_WEBRTC_NATIVE
-                    | SILO_FLAG_GRAPHICS_READ_ONLY
-                    | SILO_FLAG_WEBRTC_TURN_FORCE),
-            graphics_max_sessions: s.config.graphics_max_sessions,
-            graphics_session_ttl_sec: s.config.graphics_session_ttl_sec,
-        },
-        family: s.family,
-        sandboxed: s.sandboxed,
-        cpu_shares: s.config.cpu_shares,
-        cpu_affinity_mask: s.config.cpu_affinity_mask,
-        max_tasks: s.config.max_tasks,
-        task_ids: s.tasks.iter().map(|t| t.as_u64()).collect(),
-        unveil_rules: s
-            .unveil_rules
-            .iter()
-            .map(|r| {
-                let bits = (if r.rights.read { 4 } else { 0 })
-                    | (if r.rights.write { 2 } else { 0 })
-                    | (if r.rights.execute { 1 } else { 0 });
-                (r.path.clone(), bits)
-            })
-            .collect(),
-        granted_caps_count: s.granted_caps.len(),
-        cpu_features_required: s.config.cpu_features_required,
-        cpu_features_allowed: s.config.cpu_features_allowed,
-        xcr0_mask: s.config.xcr0_mask,
-        graphics_flags: s.config.flags
-            & (SILO_FLAG_GRAPHICS
-                | SILO_FLAG_WEBRTC_NATIVE
-                | SILO_FLAG_GRAPHICS_READ_ONLY
-                | SILO_FLAG_WEBRTC_TURN_FORCE),
-        graphics_max_sessions: s.config.graphics_max_sessions,
-        graphics_session_ttl_sec: s.config.graphics_session_ttl_sec,
+    // Collect only cheap, allocation-free copies under the registry lock.
+    // All strings and runtime lookups are built once the lock is released.
+    let (id, name, label, state, tasks, mem_used, config, family, sandboxed, caps_count, unveil) = {
+        let mgr = SILO_MANAGER.lock();
+        let silo_id = resolve_selector_to_silo_id(selector, &mgr)?;
+        let s = mgr.get(silo_id)?;
+        let mut unveil = HVec::<(Arc<str>, u8), 128>::new();
+        for rule in &s.unveil_rules {
+            let bits = (if rule.rights.read { 4 } else { 0 })
+                | (if rule.rights.write { 2 } else { 0 })
+                | (if rule.rights.execute { 1 } else { 0 });
+            let _ = unveil.push((rule.path.clone(), bits));
+        }
+        (
+            s.id,
+            s.name.clone(),
+            s.strate_label.clone(),
+            s.state,
+            s.tasks.clone(),
+            s.memory_account.used(),
+            s.config,
+            s.family,
+            s.sandboxed,
+            s.granted_caps.len(),
+            unveil,
+        )
     };
-    drop(mgr);
-    detail.base.runtime_strates = runtime_strate_names(&tasks, label.as_deref());
-    Ok(detail)
+
+    let graphics_flags = config.flags
+        & (SILO_FLAG_GRAPHICS
+            | SILO_FLAG_WEBRTC_NATIVE
+            | SILO_FLAG_GRAPHICS_READ_ONLY
+            | SILO_FLAG_WEBRTC_TURN_FORCE);
+
+    let base = SiloSnapshot {
+        id: id.sid,
+        tier: id.tier,
+        name: String::from(name.as_ref()),
+        strate_label: label.as_deref().map(String::from),
+        state,
+        task_count: tasks.len(),
+        runtime_strates: runtime_strate_names(&tasks, label.as_deref()),
+        mem_usage_bytes: mem_used,
+        mem_min_bytes: config.mem_min,
+        mem_max_bytes: config.mem_max,
+        mode: config.mode,
+        graphics_flags,
+        graphics_max_sessions: config.graphics_max_sessions,
+        graphics_session_ttl_sec: config.graphics_session_ttl_sec,
+    };
+
+    Ok(SiloDetailSnapshot {
+        base,
+        family,
+        sandboxed,
+        cpu_shares: config.cpu_shares,
+        cpu_affinity_mask: config.cpu_affinity_mask,
+        max_tasks: config.max_tasks,
+        task_ids: tasks.iter().map(|t| t.as_u64()).collect(),
+        unveil_rules: unveil
+            .into_iter()
+            .map(|(path, bits)| (String::from(path.as_ref()), bits))
+            .collect(),
+        granted_caps_count: caps_count,
+        cpu_features_required: config.cpu_features_required,
+        cpu_features_allowed: config.cpu_features_allowed,
+        xcr0_mask: config.xcr0_mask,
+        graphics_flags,
+        graphics_max_sessions: config.graphics_max_sessions,
+        graphics_session_ttl_sec: config.graphics_session_ttl_sec,
+    })
 }
 
 pub fn list_events_snapshot() -> Vec<SiloEventSnapshot> {
@@ -3109,13 +3310,17 @@ pub fn kernel_unveil_silo(
     let mut mgr = SILO_MANAGER.lock();
     let silo_id = resolve_selector_to_silo_id(selector, &mgr)?;
     let silo = mgr.get_mut(silo_id)?;
-    if let Some(rule) = silo.unveil_rules.iter_mut().find(|r| r.path == path) {
-        rule.rights = rights;
+    if silo.sandboxed {
+        return Err(SyscallError::PermissionDenied);
+    }
+    if let Some(rule) = silo.unveil_rules.iter_mut().find(|r| r.path.as_ref() == path) {
+        // Unveil is monotonic: a later call may only narrow rights.
+        rule.rights = rule.rights.intersect(rights);
     } else {
         if silo
             .unveil_rules
             .push(UnveilRule {
-                path: String::from(path),
+                path: Arc::from(path),
                 rights,
             })
             .is_err()
@@ -3127,10 +3332,20 @@ pub fn kernel_unveil_silo(
 }
 
 pub fn kernel_sandbox_silo(selector: &str) -> Result<u32, SyscallError> {
-    let mut mgr = SILO_MANAGER.lock();
-    let silo_id = resolve_selector_to_silo_id(selector, &mgr)?;
-    let silo = mgr.get_mut(silo_id)?;
-    silo.sandboxed = true;
+    let silo_id = {
+        let mut mgr = SILO_MANAGER.lock();
+        let silo_id = resolve_selector_to_silo_id(selector, &mgr)?;
+        let silo = mgr.get_mut(silo_id)?;
+        if !silo.sandboxed {
+            silo.sandboxed = true;
+            // Same irreversible reduction as SYS_SILO_ENTER_SANDBOX: drop the
+            // registry digit and keep the raw ABI view in sync.
+            silo.mode.registry = RegistryMode::empty();
+            silo.config.mode = ((silo.mode.control.bits() as u16) << 6)
+                | ((silo.mode.hardware.bits() as u16) << 3);
+        }
+        silo_id
+    };
     crate::audit::log(
         crate::audit::AuditCategory::Security,
         0,
@@ -3158,15 +3373,26 @@ pub fn silo_output_write(silo_id: u32, data: &[u8]) {
 
 /// Drain the output buffer for a silo, returning accumulated bytes.
 pub fn silo_output_drain(selector: &str) -> Result<Vec<u8>, SyscallError> {
-    let mut mgr = SILO_MANAGER.lock();
-    let silo_id = resolve_selector_to_silo_id(selector, &mgr)?;
-    let silo = mgr.get_mut(silo_id)?;
-    let mut buf = match silo.output_buf.take() {
-        Some(buf) => buf,
-        None => return Ok(Vec::new()),
+    // Take the buffer under the lock, drain (allocation + copy) outside, then
+    // put it back only if no concurrent writer already installed a fresh one.
+    let (silo_id, mut buf) = {
+        let mut mgr = SILO_MANAGER.lock();
+        let silo_id = resolve_selector_to_silo_id(selector, &mgr)?;
+        let silo = mgr.get_mut(silo_id)?;
+        match silo.output_buf.take() {
+            Some(buf) => (silo_id, buf),
+            None => return Ok(Vec::new()),
+        }
     };
     let out = buf.drain();
-    silo.output_buf = Some(buf);
+    {
+        let mut mgr = SILO_MANAGER.lock();
+        if let Ok(silo) = mgr.get_mut(silo_id) {
+            if silo.output_buf.is_none() {
+                silo.output_buf = Some(buf);
+            }
+        }
+    }
     Ok(out)
 }
 
@@ -3228,7 +3454,7 @@ fn dump_user_fault(task_id: TaskId, reason: SiloFaultReason, extra: u64, subcode
         (
             task.pid,
             task.tid,
-            task.name,
+            task.name.clone(),
             state,
             as_ref.cr3().as_u64(),
             as_ref.is_kernel(),
