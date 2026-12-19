@@ -1,5 +1,6 @@
 // riscv64 stub of the x86_64 crate surface used by not-yet-gated code.
-// Every item traps at runtime; this exists only so the riscv build can
+// The paging surface is real (Sv39, backed by arch/riscv64/paging.rs);
+// remaining items trap at runtime or are no-ops so the riscv build can
 // typecheck while call-sites are migrated (jalons R2-R5).
 
 // Compatibility paths retained by shared legacy call sites. These point to
@@ -69,9 +70,23 @@ pub mod structures {
 
         pub trait PageSize {
             const SIZE: u64;
+            /// Build the matching `PhysFrame<Self>` at `addr`.
+            fn phys_frame(addr: PhysAddr) -> PhysFrame<Self>
+            where
+                Self: Sized;
         }
-        impl PageSize for Size4KiB { const SIZE: u64 = 4096; }
-        impl PageSize for Size2MiB { const SIZE: u64 = 2 * 1024 * 1024; }
+        impl PageSize for Size4KiB {
+            const SIZE: u64 = 4096;
+            fn phys_frame(addr: PhysAddr) -> PhysFrame<Self> {
+                PhysFrame::<Size4KiB>::containing_address(addr)
+            }
+        }
+        impl PageSize for Size2MiB {
+            const SIZE: u64 = 2 * 1024 * 1024;
+            fn phys_frame(addr: PhysAddr) -> PhysFrame<Self> {
+                PhysFrame::<Size2MiB>::containing_address(addr)
+            }
+        }
 
         impl<S: PageSize> Page<S> {
             pub fn containing_address(a: VirtAddr) -> Self {
@@ -81,11 +96,14 @@ pub mod structures {
                 self.start
             }
             pub fn from_start_address(a: VirtAddr) -> Result<Self, ()> {
+                if a.as_u64() % S::SIZE != 0 {
+                    return Err(());
+                }
                 Ok(Self { start: a, _size: core::marker::PhantomData })
             }
         }
 
-        /// Raw Sv48 PTE (R2 fills in the real walk).
+        /// Raw Sv39 PTE (V R W X U G A D RSW PPN[2:0]).
         #[repr(C)]
         #[derive(Clone, Copy)]
         pub struct PageTableEntry(pub u64);
@@ -129,84 +147,62 @@ pub mod structures {
         pub trait Translate {
             fn translate(&self, _a: VirtAddr) -> Option<(PhysAddr, PageTableFlags)> { None }
         }
-        /// Sv48 page-table mapper over the active root (real impl in R2).
+        /// Sv39 page-table mapper over one Sv39 root.
         pub struct OffsetPageTable<'a> {
             l4: &'a mut PageTable,
-            phys_offset: u64,
+            _phys_offset: u64,
             _marker: core::marker::PhantomData<&'a ()>,
         }
 
         impl<'a> OffsetPageTable<'a> {
-            /// SAFETY: `l4` must point at the active Sv48 root table.
+            /// SAFETY: `l4` must point at a valid Sv39 root table.
             pub unsafe fn new(l4: &'a mut PageTable, phys_offset: crate::arch::xshim::VirtAddr) -> Self {
-                Self { l4, phys_offset: phys_offset.as_u64(), _marker: core::marker::PhantomData }
+                Self { l4, _phys_offset: phys_offset.as_u64(), _marker: core::marker::PhantomData }
             }
         }
 
         pub struct MapperFlush<S>(core::marker::PhantomData<S>);
         impl<S> MapperFlush<S> {
-            pub fn flush(self) {
-                // sfence.vma full flush placeholder; per-page flush in R2.
-            }
+            /// The Sv39 mapper already issues `sfence.vma` on every change,
+            /// so the flush token is a no-op.
+            pub fn flush(self) {}
             pub fn ignore(self) {}
         }
 
         impl<'a> OffsetPageTable<'a> {
-            /// Walk the Sv48 tables and return the physical address.
+            /// Physical address of the Sv39 root this mapper was built from.
+            ///
+            /// On riscv64 the HHDM is the identity map, but going through
+            /// `virt_to_phys` keeps this correct for any future offset.
+            fn root_phys(&self) -> u64 {
+                crate::memory::virt_to_phys(self.l4 as *const PageTable as u64)
+            }
+
+            /// Walk the Sv39 tables rooted at this mapper's root.
             pub fn translate(
                 &self,
                 vaddr: crate::arch::xshim::VirtAddr,
             ) -> Option<crate::arch::xshim::TranslateResult> {
                 let va = vaddr.as_u64();
-                let indexes = [
-                    ((va >> 39) & 0x1FF) as usize,
-                    ((va >> 30) & 0x1FF) as usize,
-                    ((va >> 21) & 0x1FF) as usize,
-                    ((va >> 12) & 0x1FF) as usize,
-                ];
-                let mut table: u64 = self.l4 as *const PageTable as u64;
-                for (level, idx) in indexes.iter().enumerate() {
-                    if table == 0 {
-                        return None;
-                    }
-                    // SAFETY: table points at a mapped page-table page (HHDM).
-                    let pt = unsafe { &*((table + self.phys_offset) as *const PageTable) };
-                    let pte = &pt[*idx];
-                    if pte.0 & 0x1 == 0 {
-                        return None;
-                    }
-                    // Leaf?
-                    if pte.0 & 0x8 != 0 || level == 3 {
-                        let ppn_base = (pte.0 >> 10) << 12;
-                        let offset_mask = match level {
-                            0 => (1 << 12) - 1,
-                            1 => (1 << 21) - 1,
-                            2 => (1 << 30) - 1,
-                            _ => (1 << 39) - 1,
-                        };
-                        let pa = (ppn_base & !offset_mask) | (va & offset_mask);
-                        return Some(crate::arch::xshim::TranslateResult::Mapped {
-                            frame: crate::arch::xshim::PhysFrame::<Size4KiB>::containing_address(
-                                crate::arch::xshim::PhysAddr::new(pa),
-                            ),
-                            offset: va & offset_mask,
-                            flags: pte.flags(),
-                        });
-                    }
-                    // Next level pointer
-                    table = ((pte.0 >> 10) << 12) & !0x3FF;
-                }
-                None
+                let (pa, pte) =
+                    crate::arch::riscv64::paging::translate_pte_in_root(self.root_phys(), va)?;
+                let frame = crate::arch::xshim::PhysFrame::<Size4KiB>::containing_address(
+                    crate::arch::xshim::PhysAddr::new(pa),
+                );
+                Some(crate::arch::xshim::TranslateResult::Mapped {
+                    frame,
+                    offset: pa - frame.start_address().as_u64(),
+                    flags: crate::arch::riscv64::paging::shim_flags_from_pte(pte),
+                })
             }
 
             pub fn translate_addr(
                 &self,
                 vaddr: crate::arch::xshim::VirtAddr,
             ) -> Option<crate::arch::xshim::PhysAddr> {
-                self.translate(vaddr).map(|r| match r {
-                    crate::arch::xshim::TranslateResult::Mapped { frame, .. } => frame.start_address(),
-                    _ => crate::arch::xshim::PhysAddr::null(),
-                })
+                let va = vaddr.as_u64();
+                crate::arch::riscv64::paging::translate_in_root(self.root_phys(), va)
+                    .map(crate::arch::xshim::PhysAddr::new)
             }
         }
         pub mod mapper {
@@ -226,25 +222,26 @@ pub mod structures {
             fn allocate_frame(&mut self) -> Option<crate::arch::xshim::PhysFrame<S>>;
         }
 
-        // ---- PageTableEntry accessors (Sv48 PTE layout) ----
+        // ---- PageTableEntry accessors (Sv39 PTE layout) ----
         impl PageTableEntry {
             pub const fn new() -> Self { PageTableEntry(0) }
             pub fn set_unused(&mut self) { self.0 = 0; }
-            pub fn set_frame(&mut self, _f: crate::arch::xshim::PhysFrame<Size4KiB>, _flags: crate::arch::xshim::PageTableFlags) {}
-            pub fn flags(&self) -> crate::arch::xshim::PageTableFlags {
-                let mut f = crate::arch::xshim::PageTableFlags::empty();
-                if self.0 & 0x1 != 0 { f |= crate::arch::xshim::PageTableFlags::PRESENT; }
-                if self.0 & 0x2 != 0 { f |= crate::arch::xshim::PageTableFlags::WRITABLE; }
-                if self.0 & 0x4 != 0 { f |= crate::arch::xshim::PageTableFlags::USER_ACCESSIBLE; }
-                if self.0 & 0x8 != 0 { f |= crate::arch::xshim::PageTableFlags::NO_EXECUTE; }
-                if self.0 & 0x80 != 0 { f |= crate::arch::xshim::PageTableFlags::HUGE_PAGE; }
-                if self.0 & 0x10 != 0 { f |= crate::arch::xshim::PageTableFlags::NO_CACHE; }
-                f
+            pub fn set_frame(&mut self, f: crate::arch::xshim::PhysFrame<Size4KiB>, flags: crate::arch::xshim::PageTableFlags) {
+                self.0 = ((f.start_address().as_u64() >> 12) << 10)
+                    | crate::arch::riscv64::paging::leaf_flags_from_shim(flags);
             }
+            /// Interpret the Sv39 PTE as architecture-neutral shim flags.
+            ///
+            /// `HUGE_PAGE` is reported for every leaf: Sv39 has no PS bit,
+            /// so a leaf is any PTE with R/W/X set. Teardown code uses it to
+            /// stop recursing (never treat a leaf's PPN as a table).
+            pub fn flags(&self) -> crate::arch::xshim::PageTableFlags {
+                crate::arch::riscv64::paging::shim_flags_from_pte(self.0)
+            }
+            /// Physical address encoded in PPN[2:0].
             pub fn frame(&self) -> crate::arch::xshim::PhysFrame<Size4KiB> {
-                let ppn = (self.0 >> 10) & 0x0000_FFFF_FFFF_FFFF;
                 crate::arch::xshim::PhysFrame::<Size4KiB>::containing_address(
-                    crate::arch::xshim::PhysAddr::new(ppn << 12),
+                    crate::arch::xshim::PhysAddr::new((self.0 >> 10) << 12),
                 )
             }
         }
@@ -252,30 +249,63 @@ pub mod structures {
             fn default() -> Self { Self::new() }
         }
 
-        /// The Mapper surface shared code expects. R2 replaces the bodies
-        /// with a genuine Sv48 walk + sfence.vma.
+        /// The Mapper surface shared code expects, backed by the Sv39 mapper in
+        /// `arch/riscv64/paging.rs` (per-root page tables).
         impl<'a> OffsetPageTable<'a> {
             pub unsafe fn map_to<S: PageSize>(
                 &mut self,
-                _page: Page<S>,
-                _frame: crate::arch::xshim::PhysFrame<S>,
-                _flags: crate::arch::xshim::PageTableFlags,
+                page: Page<S>,
+                frame: crate::arch::xshim::PhysFrame<S>,
+                flags: crate::arch::xshim::PageTableFlags,
                 _alloc: &mut dyn FrameAllocator<Size4KiB>,
             ) -> Result<MapperFlush<S>, mapper::MapToError<S>> {
-                Err(mapper::MapToError::FrameAllocationFailed)
+                use crate::arch::riscv64::paging::{map_2mib_in, map_4k_in, MapError};
+                let root = self.root_phys();
+                let virt = page.start_address().as_u64();
+                let phys = frame.start_address().as_u64();
+                let pte_flags = crate::arch::riscv64::paging::leaf_flags_from_shim(flags);
+                let result = match S::SIZE {
+                    4096 => map_4k_in(root, virt, phys, pte_flags),
+                    2_097_152 => map_2mib_in(root, virt, phys, pte_flags),
+                    _ => Err(MapError::Unaligned),
+                };
+                match result {
+                    Ok(()) => Ok(MapperFlush(core::marker::PhantomData)),
+                    Err(MapError::AlreadyMapped) => Err(mapper::MapToError::PageAlreadyMapped(
+                        crate::arch::xshim::PhysAddr::new(phys),
+                    )),
+                    Err(_) => Err(mapper::MapToError::FrameAllocationFailed),
+                }
             }
             pub unsafe fn update_flags<S: PageSize>(
                 &mut self,
-                _page: Page<S>,
-                _flags: crate::arch::xshim::PageTableFlags,
+                page: Page<S>,
+                flags: crate::arch::xshim::PageTableFlags,
             ) -> Result<MapperFlush<S>, mapper::MapToError<S>> {
-                Err(mapper::MapToError::FrameAllocationFailed)
+                let pte_flags = crate::arch::riscv64::paging::leaf_flags_from_shim(flags);
+                crate::arch::riscv64::paging::set_flags_in_root(
+                    self.root_phys(),
+                    page.start_address().as_u64(),
+                    S::SIZE,
+                    pte_flags,
+                )
+                .map(|()| MapperFlush(core::marker::PhantomData))
+                .map_err(|_| mapper::MapToError::FrameAllocationFailed)
             }
             pub fn unmap<S: PageSize>(
                 &mut self,
-                _page: Page<S>,
+                page: Page<S>,
             ) -> Result<(crate::arch::xshim::PhysFrame<S>, MapperFlush<S>), ()> {
-                panic!("riscv64 paging not yet implemented (jalon R2)")
+                let pa = crate::arch::riscv64::paging::unmap_in(
+                    self.root_phys(),
+                    page.start_address().as_u64(),
+                    S::SIZE,
+                )
+                .map_err(|_| ())?;
+                Ok((
+                    S::phys_frame(crate::arch::xshim::PhysAddr::new(pa)),
+                    MapperFlush(core::marker::PhantomData),
+                ))
             }
         }
         pub trait Translate3 {

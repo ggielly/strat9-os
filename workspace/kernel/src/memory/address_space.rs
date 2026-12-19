@@ -305,6 +305,23 @@ fn page_table_entry_frame(entry: &KernelPageTableEntry) -> Result<X86PhysFrame<S
     entry.frame().map_err(|_| ())
 }
 
+/// Highest virtual address usable for user mappings.
+///
+/// x86_64 keeps the full shared limit (user half of the PML4).
+/// riscv64 Sv39 only has a 39-bit virtual address space: user mappings are
+/// kept in the low canonical half so they never collide with the kernel's
+/// high-half (vmalloc) mappings.
+fn user_space_end() -> u64 {
+    #[cfg(target_arch = "riscv64")]
+    {
+        1u64 << 38
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::memory::userslice::USER_SPACE_END
+    }
+}
+
 impl AddressSpace {
     /// Create the kernel address space by wrapping the current (boot) CR3.
     ///
@@ -344,6 +361,39 @@ impl AddressSpace {
     /// from the kernel PML4. This shares the kernel's L3/L2/L1 subtrees so
     /// kernel mapping changes propagate automatically.
     pub fn new_user() -> Result<Self, &'static str> {
+        #[cfg(target_arch = "riscv64")]
+        {
+            // Sv39 per-process root: high-half kernel entries are shared,
+            // low-half kernel entries are deep-copied so user mappings can
+            // never modify the kernel's tables.
+            let new_root = crate::arch::riscv64::paging::alloc_root()
+                .map_err(|_| "Failed to allocate Sv39 root frame")?;
+            if crate::arch::riscv64::paging::clone_kernel_mappings(new_root).is_err() {
+                crate::sync::with_irqs_disabled(|token| {
+                    crate::memory::free_frame(
+                        token,
+                        crate::memory::PhysFrame {
+                            start_address: PhysAddr::new(new_root),
+                        },
+                    );
+                });
+                return Err("Failed to clone kernel mappings into Sv39 root");
+            }
+            let new_l4_virt = VirtAddr::new(crate::memory::phys_to_virt(new_root));
+            log::debug!("User address space created: Sv39 root={:#x}", new_root);
+            return Ok(AddressSpace {
+                cr3_phys: PhysAddr::new(new_root),
+                l4_table_virt: new_l4_virt,
+                is_kernel: false,
+                regions: SpinLock::new(BTreeMap::new()),
+                effective_mappings: SpinLock::new(BTreeMap::new()),
+                owner_pid: AtomicU32::new(0),
+                silo_memory_account: SpinLock::new(None),
+            });
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        {
         // Allocate a frame for the new PML4 table.
         let new_l4_phys =
             crate::sync::with_irqs_disabled(|token| crate::memory::allocate_frame(token))
@@ -445,6 +495,7 @@ impl AddressSpace {
             owner_pid: AtomicU32::new(0),
             silo_memory_account: SpinLock::new(None),
         })
+        }
     }
 
     /// Bind before publication and charge mappings created by the ELF loader/fork.
@@ -712,8 +763,7 @@ impl AddressSpace {
             .checked_mul(page_bytes)
             .ok_or("Region length overflow")?;
         let end = start.checked_add(len).ok_or("Region end overflow")?;
-        const USER_SPACE_END: u64 = crate::memory::userslice::USER_SPACE_END;
-        if end > USER_SPACE_END {
+        if end > user_space_end() {
             return Err("Region out of user-space range");
         }
 
@@ -1006,8 +1056,7 @@ impl AddressSpace {
             .checked_mul(page_bytes)
             .ok_or("Region length overflow")?;
         let end = start.checked_add(len).ok_or("Region end overflow")?;
-        const USER_SPACE_END: u64 = crate::memory::userslice::USER_SPACE_END;
-        if end > USER_SPACE_END {
+        if end > user_space_end() {
             return Err("Region out of user-space range");
         }
 
@@ -1281,8 +1330,7 @@ impl AddressSpace {
             .checked_mul(page_bytes)
             .ok_or("Shared region length overflow")?;
         let end = start.checked_add(len).ok_or("Shared region end overflow")?;
-        const USER_SPACE_END: u64 = crate::memory::userslice::USER_SPACE_END;
-        if end > USER_SPACE_END {
+        if end > user_space_end() {
             return Err("Shared region out of user-space range");
         }
 
@@ -1557,7 +1605,7 @@ impl AddressSpace {
         }
         let page_bytes = page_size.bytes();
         let length = (n_pages as u64).checked_mul(page_bytes)?;
-        let upper_limit: u64 = crate::memory::userslice::USER_SPACE_END;
+        let upper_limit: u64 = user_space_end();
 
         // Round hint up to a page boundary
         let mut candidate = (hint.saturating_add(page_bytes - 1)) & !(page_bytes - 1);
@@ -2491,6 +2539,12 @@ impl AddressSpace {
 
         for i in 0..256 {
             if !l4[i].flags().contains(PageTableFlags::PRESENT) {
+                continue;
+            }
+            // Sv39 allows a 1 GiB superpage at the root. Those are shared
+            // kernel leaves (never tables): nothing to free or recurse into.
+            #[cfg(target_arch = "riscv64")]
+            if l4[i].flags().contains(PageTableFlags::HUGE_PAGE) {
                 continue;
             }
             let l3_frame = match page_table_entry_frame(&l4[i]) {

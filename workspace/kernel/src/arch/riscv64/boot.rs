@@ -1668,10 +1668,170 @@ extern "C" fn riscv_task_probe() -> ! {
     park();
 }
 
+/// Boot-time smoke test for per-process Sv39 address spaces.
+///
+/// Creates two user address spaces, maps the same virtual page in both,
+/// checks per-process isolation, exercises demand paging, verifies the
+/// Sv39 U bits along the user translation path, checks that the kernel root
+/// is untouched, exercises `switch_to` (satp) and tears everything down.
+/// Never enters U-mode.
+fn riscv_address_space_smoke_test() {
+    use crate::arch::xshim::VirtAddr;
+    use crate::memory::{address_space::AddressSpace, VmaFlags, VmaPageSize, VmaType};
+
+    const USER_ADDR: u64 = 0x0040_0000;
+    const FAULT_ADDR: u64 = 0x0050_0000;
+    const PAGE: u64 = 4096;
+    const PTE_VALID: u64 = 1 << 0;
+    const PTE_USER: u64 = 1 << 4;
+    let flags = VmaFlags {
+        readable: true,
+        writable: true,
+        executable: true,
+        user_accessible: true,
+    };
+
+    /// Raw (root, level1, optional level0) PTEs for `virt` in `root`
+    /// (identity HHDM). Stops at a superpage leaf instead of treating it as
+    /// a table.
+    unsafe fn raw_path(root: u64, virt: u64) -> Option<(u64, u64, Option<u64>)> {
+        const PTE_LEAF: u64 = 0xe; // R | W | X
+        unsafe fn entry(table: u64, index: u64) -> u64 {
+            core::ptr::read_volatile((table + index * 8) as *const u64)
+        }
+        let root_entry = unsafe { entry(root, (virt >> 30) & 0x1ff) };
+        if root_entry & PTE_VALID == 0 {
+            return None;
+        }
+        if root_entry & PTE_LEAF != 0 {
+            return Some((root_entry, 0, None));
+        }
+        let level1 = (root_entry >> 10) << 12;
+        let level1_entry = unsafe { entry(level1, (virt >> 21) & 0x1ff) };
+        if level1_entry & PTE_VALID == 0 {
+            return None;
+        }
+        if level1_entry & PTE_LEAF != 0 {
+            return Some((root_entry, level1_entry, None));
+        }
+        let level0 = (level1_entry >> 10) << 12;
+        let level0_entry = unsafe { entry(level0, (virt >> 12) & 0x1ff) };
+        Some((root_entry, level1_entry, Some(level0_entry)))
+    }
+
+    let space = match AddressSpace::new_user() {
+        Ok(space) => space,
+        Err(error) => {
+            super::serial::_print(format_args!(
+                "[strat9] as-smoke: new_user failed: {}\r\n",
+                error
+            ));
+            return;
+        }
+    };
+    let root = space.cr3().as_u64();
+    let mut ok = true;
+
+    // Eager mapping + demand paging in the same address space.
+    if space
+        .map_region(USER_ADDR, 1, flags, VmaType::Anonymous, VmaPageSize::Small)
+        .is_err()
+    {
+        ok = false;
+        super::serial::_print(format_args!("[strat9] as-smoke: map_region failed\r\n"));
+    }
+    if space
+        .reserve_region(FAULT_ADDR, 1, flags, VmaType::Anonymous, VmaPageSize::Small)
+        .is_err()
+        || space.handle_fault(FAULT_ADDR).is_err()
+    {
+        ok = false;
+        super::serial::_print(format_args!(
+            "[strat9] as-smoke: demand fault failed\r\n"
+        ));
+    }
+    let eager = space.translate(VirtAddr::new(USER_ADDR)).map(|p| p.as_u64());
+    let demand = space.translate(VirtAddr::new(FAULT_ADDR)).map(|p| p.as_u64());
+
+    // Second address space: same virtual page must map a different frame.
+    let other = AddressSpace::new_user().ok();
+    let other_pa = other.as_ref().and_then(|other| {
+        other
+            .map_region(USER_ADDR, 1, flags, VmaType::Anonymous, VmaPageSize::Small)
+            .ok()?;
+        other.translate(VirtAddr::new(USER_ADDR)).map(|p| p.as_u64())
+    });
+    let isolated = match (eager, other_pa) {
+        (Some(a), Some(b)) => a != b,
+        _ => false,
+    };
+
+    // The kernel root must not see the user mapping.
+    let kernel_view = super::paging::translate(USER_ADDR);
+
+    // U bits must be set at every level of the user translation path.
+    let user_path = unsafe { raw_path(root, USER_ADDR) };
+    let u_bits = user_path.map(|(r, l1, l0)| {
+        r & PTE_USER != 0 && l1 & PTE_USER != 0 && l0.is_some_and(|l0| l0 & PTE_USER != 0)
+    });
+    // ... and the kernel identity mapping in the same root stays S-only.
+    let kernel_path = unsafe { raw_path(root, 0x8000_0000) };
+    let kernel_u_clear = kernel_path.map_or(true, |(r, l1, l0)| {
+        r & PTE_USER == 0 && l1 & PTE_USER == 0 && l0.map_or(true, |l0| l0 & PTE_USER == 0)
+    });
+
+    if eager.is_none() || demand.is_none() || !isolated || kernel_view.is_some() || u_bits != Some(true) || !kernel_u_clear {
+        ok = false;
+    }
+    super::serial::_print(format_args!(
+        "[strat9] as-smoke: root={:#x} eager={:?} demand={:?} isolated={} u_bits={:?} kernel_u_clear={} kernel_root={:?}\r\n",
+        root, eager, demand, isolated, u_bits, kernel_u_clear, kernel_view
+    ));
+
+    // Exercise the satp switch to this address space and back. The kernel
+    // stays mapped in the user root (identity leaves), so this is safe even
+    // though it runs in boot context. IRQs stay off across the window.
+    let active_root = crate::sync::with_irqs_disabled(|_token| {
+        unsafe {
+            space.switch_to();
+        }
+        let satp_active: u64;
+        unsafe {
+            core::arch::asm!("csrr {0}, satp", out(reg) satp_active, options(nostack));
+        }
+        unsafe {
+            crate::memory::kernel_address_space().switch_to();
+        }
+        (satp_active & ((1u64 << 44) - 1)) << 12
+    });
+    if active_root != root {
+        ok = false;
+        super::serial::_print(format_args!(
+            "[strat9] as-smoke: FAILED satp active_root={:#x} expected={:#x}\r\n",
+            active_root, root
+        ));
+    }
+
+    // Unmapping and teardown must free the pages and the private tables.
+    if space.unmap_range(USER_ADDR, PAGE).is_err()
+        || space.translate(VirtAddr::new(USER_ADDR)).is_some()
+    {
+        ok = false;
+    }
+    drop(space);
+    drop(other);
+    if ok {
+        super::serial::_print(format_args!("[strat9] as-smoke: OK\r\n"));
+    } else {
+        super::serial::_print(format_args!("[strat9] as-smoke: FAILED\r\n"));
+    }
+}
+
 fn scheduler_smoke_init() -> ! {
     unsafe { crate::memory::address_space::init_kernel_address_space() };
     let _ = crate::memory::kernel_address_space();
     crate::process::init_scheduler();
+    riscv_address_space_smoke_test();
     let task = crate::process::Task::new_kernel_task(
         riscv_task_probe,
         "riscv-probe",
