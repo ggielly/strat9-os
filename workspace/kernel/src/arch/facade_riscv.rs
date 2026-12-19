@@ -156,7 +156,9 @@ pub mod apic_base {
     pub fn is_initialized() -> bool {
         false
     }
-    pub fn send_resched_ipi(_target: u32) {}
+    pub fn send_resched_ipi(_target: u32) -> bool {
+        true
+    }
     pub const REG_LVT_TIMER: u32 = 0x320;
     pub const REG_TIMER_INIT: u32 = 0x380;
     pub const REG_TIMER_CURRENT: u32 = 0x390;
@@ -448,6 +450,11 @@ pub mod pci_full {
 
     pub fn find_virtio_device(_dev_id: u16) -> Option<(PciAddress, PciDevice)> {
         None
+    }
+    /// Refresh the cached PCI inventory; returns devices found (none yet:
+    /// the real ECAM driver lands in R5).
+    pub fn rescan_quiet() -> usize {
+        0
     }
     pub mod msix_cap {}
     pub mod msix_ctrl {}

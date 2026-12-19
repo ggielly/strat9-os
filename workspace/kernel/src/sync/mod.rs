@@ -22,6 +22,7 @@
 
 // Synchronization primitives module
 
+mod blocking_mutex;
 mod fixed_queue;
 mod gen_event;
 pub mod guardian;
@@ -31,6 +32,7 @@ mod rwlock;
 mod spinlock;
 pub mod waitqueue;
 
+pub use blocking_mutex::{BlockingMutex, BlockingMutexGuard};
 pub use fixed_queue::FixedQueue;
 pub use gen_event::{CompletionTable, GenEvent};
 pub use guardian::{Guardian, IrqDisabled, PreemptDisabled};

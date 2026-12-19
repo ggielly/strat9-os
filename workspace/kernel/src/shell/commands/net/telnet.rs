@@ -22,7 +22,11 @@
 
 use super::*;
 
-/// Open a TCP connection and send/receive data interactively.
+/// Idle limit before leaving an interactive telnet session (about ten
+/// minutes: one tick per 10 ms poll).  Ctrl+C always exits earlier.
+const TELNET_IDLE_LIMIT_TICKS: u32 = 60_000;
+
+/// Open a TCP connection and exchange data interactively.
 ///
 /// Usage: `telnet <ip> <port> [--http]`
 ///
@@ -36,6 +40,15 @@ pub fn cmd_telnet(args: &[String]) -> Result<(), ShellError> {
     let port = &args[1];
     let http_mode = args.get(2).map(|s| s.as_str()) == Some("--http");
 
+    if parse_ipv4_literal(ip).is_none() {
+        shell_println!("telnet: invalid IPv4 address: {}", ip);
+        return Err(ShellError::InvalidArguments);
+    }
+    if port.parse::<u16>().map_or(true, |p| p == 0) {
+        shell_println!("telnet: invalid port: {}", port);
+        return Err(ShellError::InvalidArguments);
+    }
+
     let path = alloc::format!("/net/tcp/connect/{}/{}", ip, port);
     let fd = match vfs::open(&path, OpenFlags::RDWR) {
         Ok(fd) => fd,
@@ -45,43 +58,77 @@ pub fn cmd_telnet(args: &[String]) -> Result<(), ShellError> {
         }
     };
 
-    shell_println!("Connected to {}:{}", ip, port);
-
-    for _ in 0..50 {
-        shell_sleep_ms(100);
-        if crate::shell::is_interrupted() {
-            shell_println!("^C");
-            let _ = vfs::close(fd);
-            return Ok(());
-        }
-    }
+    shell_println!("Connected to {}:{}. Ctrl+C to quit.", ip, port);
 
     if http_mode {
         let req = alloc::format!("GET / HTTP/1.0\r\nHost: {}\r\n\r\n", ip);
         let _ = vfs::write(fd, req.as_bytes());
     }
 
-    let mut buf = [0u8; 256];
+    let mut buf = [0u8; 512];
     let mut total = 0usize;
-    for _ in 0..100 {
+    let mut idle_ticks: u32 = 0;
+
+    loop {
         if crate::shell::is_interrupted() {
             shell_println!("^C");
             break;
         }
-        match vfs::read(fd, &mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if let Ok(s) = core::str::from_utf8(&buf[..n]) {
-                    crate::shell_print!("{}", s);
+
+        // Keyboard -> socket, with a little local echo so the session is
+        // usable against servers that do not echo.
+        if let Some(ch) = crate::arch::keyboard::read_char() {
+            idle_ticks = 0;
+            match ch {
+                0x03 | 0x1b => break,
+                b'\r' | b'\n' => {
+                    let _ = vfs::write(fd, b"\r\n");
+                    crate::shell_print!("\n");
                 }
-                total += n;
-            }
-            Err(_) => {
-                shell_sleep_ms(100);
+                8 | 127 => {
+                    let _ = vfs::write(fd, &[8]);
+                    crate::shell_print!("\x08 \x08");
+                }
+                c if c.is_ascii_graphic() || c == b' ' => {
+                    let _ = vfs::write(fd, &[c]);
+                    crate::shell_print!("{}", c as char);
+                }
+                c => {
+                    let _ = vfs::write(fd, &[c]);
+                }
             }
         }
+
+        // Socket -> screen. The scheme read is non-blocking: an error simply
+        // means nothing is pending yet.
+        match vfs::read(fd, &mut buf) {
+            Ok(0) => {
+                shell_println!("\nConnection closed ({} bytes received)", total);
+                break;
+            }
+            Ok(n) => {
+                idle_ticks = 0;
+                total += n;
+                if let Ok(s) = core::str::from_utf8(&buf[..n]) {
+                    crate::shell_print!("{}", s);
+                } else {
+                    for &b in &buf[..n] {
+                        crate::shell_print!("{}", b as char);
+                    }
+                }
+            }
+            Err(_) => {
+                idle_ticks += 1;
+                if idle_ticks > TELNET_IDLE_LIMIT_TICKS {
+                    shell_println!("\ntelnet: idle timeout ({} bytes received)", total);
+                    break;
+                }
+            }
+        }
+
+        shell_sleep_ms(10);
     }
-    shell_println!("\nConnection closed ({} bytes received)", total);
+
     let _ = vfs::close(fd);
     Ok(())
 }

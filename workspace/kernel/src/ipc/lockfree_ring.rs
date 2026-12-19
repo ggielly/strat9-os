@@ -165,7 +165,12 @@ impl LockFreeRing {
 
     /// Write multiple buffers in a single slot (scatter-gather).
     pub fn write_vectored(&self, bufs: &[&[u8]]) -> Result<(), RingError> {
-        let total: usize = bufs.iter().map(|b| b.len()).sum();
+        // Checked: a wrapping sum could pass the limit check and then panic
+        // while slicing the undersized buffer.
+        let total = bufs
+            .iter()
+            .try_fold(0usize, |acc, b| acc.checked_add(b.len()))
+            .ok_or(RingError::InvalidParameters)?;
         if total > self.slot_limit {
             return Err(RingError::MessageTooLarge);
         }

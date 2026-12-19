@@ -718,6 +718,7 @@ pub fn release_capability(cap: &Capability, owner_task: Option<TaskId>) {
     // destruction for a safe VMM entry point instead.
     if remaining_caps == 0 {
         match cap.resource_type {
+            #[cfg(target_arch = "x86_64")]
             ResourceType::Vmm | ResourceType::Vcpu => {
                 crate::syscall::vmm::defer_resource_destroy(cap.resource_type, cap.resource as u64);
             }

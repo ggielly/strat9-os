@@ -24,6 +24,27 @@
 #![no_main]
 #![feature(alloc_error_handler)]
 
+//! strate-webrtc : WebRTC session broker for strat9-os.
+//!
+//! IPC protocol (payloads little endian):
+//!   OPEN:  [silo_id u32][force_read_only u8]
+//!          -> reply [status u32][session_id u64][token u64][ttl_sec u32]
+//!   other session operations:
+//!          [session_id u64][token u64][operation-specific fields...]
+//!
+//! Security properties:
+//! * session ids, tokens and UDP ports come from the kernel CSPRNG
+//!   (`getrandom`), with a clock-mixing fallback;
+//! * every session operation must present the token returned by OPEN; it is
+//!   compared in constant time;
+//! * a session's UDP peer is pinned by the first datagram, which must start
+//!   with the session cookie `b"S9W1"` followed by the token as u64 LE
+//!   (12 bytes).  Later datagrams are only accepted from the pinned peer.
+//!   Full ICE/DTLS authentication is out of scope for this broker; the cookie
+//!   is the documented minimum.
+//! * `SILO_FLAG_GRAPHICS_READ_ONLY` rejects INPUT_EVENT and FRAME_PUSH;
+//! * expiring a session always closes its UDP file descriptors.
+
 extern crate alloc;
 
 use alloc::{
@@ -91,6 +112,17 @@ const MAX_SESSIONS: usize = 32;
 const MAX_SDP_BYTES: usize = 256;
 const MAX_CANDIDATES: usize = 32;
 
+/// Session operations start with `[session_id u64][token u64]`.
+const SESSION_HEADER_LEN: usize = 16;
+/// First datagram from a peer: `b"S9W1"` + token (u64 LE).
+const PEER_COOKIE_MAGIC: [u8; 4] = *b"S9W1";
+const PEER_COOKIE_LEN: usize = 12;
+/// UDP port range used for session media sockets (ephemeral/private range).
+const UDP_PORT_BASE: u16 = 49_152;
+const UDP_PORT_COUNT: u16 = 16_384;
+const UDP_PORT_TRIES: usize = 32;
+const RANDOM_TRIES: usize = 64;
+
 #[derive(Clone, Copy)]
 struct SiloGraphicsPolicy {
     flags: u64,
@@ -122,6 +154,8 @@ struct Session {
     udp_rx_fd: Option<usize>,
     udp_tx_fd: Option<usize>,
     udp_local_port: u16,
+    /// Peer endpoint pinned by the first cookie-authenticated datagram.
+    peer: Option<([u8; 4], u16)>,
 }
 
 impl Session {
@@ -152,6 +186,7 @@ impl Session {
             udp_rx_fd,
             udp_tx_fd: None,
             udp_local_port,
+            peer: None,
         }
     }
 
@@ -174,7 +209,8 @@ impl Runtime {
     }
 }
 
-static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+/// Monotonic counter used only to diversify the entropy fallback.
+static ENTROPY_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn log(msg: &str) {
     let _ = call::debug_log(msg.as_bytes());
@@ -185,17 +221,90 @@ fn now_ns() -> u64 {
     if call::clock_gettime(CLOCK_MONOTONIC, &mut ts).is_ok() {
         ts.to_nanos()
     } else {
-        NEXT_SESSION_ID.load(Ordering::Relaxed)
+        ENTROPY_COUNTER.load(Ordering::Relaxed)
     }
 }
 
-fn derive_token(session_id: u64, sid: u32, t: u64) -> u64 {
-    let mut x = session_id ^ ((sid as u64) << 32) ^ t.rotate_left(17);
+/// Returns a 64-bit value from the kernel CSPRNG, falling back to a mixed
+/// clock/counter value if `getrandom` is unavailable.
+fn entropy_u64() -> u64 {
+    let mut buf = [0u8; 8];
+    if let Ok(8) = call::getrandom(&mut buf, 0) {
+        return u64::from_le_bytes(buf);
+    }
+    let mut x = now_ns() ^ ENTROPY_COUNTER.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
     x ^= x >> 33;
     x = x.wrapping_mul(0xff51afd7ed558ccd);
     x ^= x >> 33;
-    x = x.wrapping_mul(0xc4ceb9fe1a85ec53);
-    x ^ (x >> 33)
+    x.wrapping_mul(0xc4ceb9fe1a85ec53) ^ (x >> 29)
+}
+
+/// Constant-time comparison of two tokens.
+fn ct_eq_u64(a: u64, b: u64) -> bool {
+    let x = a ^ b;
+    // Zero if and only if x == 0, without data-dependent branches.
+    (x | x.wrapping_neg()) >> 63 == 0
+}
+
+/// Removes a session and closes every file descriptor it owns.
+fn close_session(rt: &mut Runtime, id: u64) {
+    if let Some(mut s) = rt.sessions.remove(&id) {
+        if let Some(fd) = s.udp_rx_fd.take() {
+            let _ = call::close(fd);
+        }
+        if let Some(fd) = s.udp_tx_fd.take() {
+            let _ = call::close(fd);
+        }
+    }
+}
+
+/// Looks up a session from `[id][token]`, expires it on the spot and verifies
+/// the caller token. Returns the response status on failure.
+fn session_for<'a>(rt: &'a mut Runtime, payload: &[u8]) -> Result<&'a mut Session, u32> {
+    let Some(id) = parse_u64(payload, 0) else {
+        return Err(RESP_BAD_REQ);
+    };
+    let Some(token) = parse_u64(payload, 8) else {
+        return Err(RESP_BAD_REQ);
+    };
+    let expired = match rt.sessions.get(&id) {
+        None => return Err(RESP_NOT_FOUND),
+        Some(s) => s.is_expired(now_ns()),
+    };
+    if expired {
+        close_session(rt, id);
+        return Err(RESP_EXPIRED);
+    }
+    let s = rt.sessions.get_mut(&id).ok_or(RESP_NOT_FOUND)?;
+    if !ct_eq_u64(s.token, token) {
+        return Err(RESP_DENIED);
+    }
+    Ok(s)
+}
+
+/// Draws an unused random session id.
+fn random_session_id(rt: &Runtime) -> Option<u64> {
+    for _ in 0..RANDOM_TRIES {
+        let id = entropy_u64();
+        if id != 0 && !rt.sessions.contains_key(&id) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// Binds a random UDP media port. Returns (fd, port); (None, 0) on failure.
+fn bind_random_udp(rt: &Runtime) -> (Option<usize>, u16) {
+    for _ in 0..UDP_PORT_TRIES {
+        let port = UDP_PORT_BASE + (entropy_u64() % UDP_PORT_COUNT as u64) as u16;
+        if rt.sessions.values().any(|s| s.udp_local_port == port) {
+            continue;
+        }
+        if let Some(fd) = open_udp_bind(port) {
+            return (Some(fd), port);
+        }
+    }
+    (None, 0)
 }
 
 fn parse_u16(payload: &[u8], off: usize) -> Option<u16> {
@@ -408,27 +517,67 @@ pub unsafe extern "C" fn _start() -> ! {
             let Some(fd) = s.udp_rx_fd else {
                 continue;
             };
-            let mut buf = [0u8; 64];
-            if let Ok(n) = call::read(fd, &mut buf) {
-                if n >= 6 {
-                    if s.udp_tx_fd.is_none() {
-                        let src_ip = [buf[0], buf[1], buf[2], buf[3]];
-                        let src_port = u16::from_be_bytes([buf[4], buf[5]]);
-                        s.udp_tx_fd = open_udp_connect(src_ip, src_port);
-                        let mut cand = Candidate {
-                            direction: 2,
-                            data: [0u8; 38],
-                            len: 0,
-                        };
-                        let clen = encode_endpoint_candidate(src_ip, src_port, &mut cand.data);
-                        cand.len = clen as u8;
-                        if s.candidates.len() >= MAX_CANDIDATES {
-                            let _ = s.candidates.pop_front();
-                        }
-                        s.candidates.push_back(cand);
+            let mut buf = [0u8; 256];
+            let Ok(n) = call::read(fd, &mut buf) else {
+                continue;
+            };
+            // /net/udp/bind datagram:
+            // [family u8][address 16 bytes][port u16 BE][payload...]
+            // Only IPv4 peers are supported by the media path.
+            if n < 19 || buf[0] != 4 {
+                continue;
+            }
+            let src_ip = [buf[1], buf[2], buf[3], buf[4]];
+            let src_port = u16::from_be_bytes([buf[17], buf[18]]);
+            let payload = &buf[19..n];
+
+            match s.peer {
+                Some(peer) => {
+                    if peer != (src_ip, src_port) {
+                        continue;
                     }
-                    let m = core::cmp::min(n.saturating_sub(6), 24);
-                    s.last_input[..m].copy_from_slice(&buf[6..6 + m]);
+                    let m = core::cmp::min(payload.len(), 24);
+                    s.last_input[..m].copy_from_slice(&payload[..m]);
+                    s.last_input_len = m as u8;
+                    s.last_frame_seq = s.last_frame_seq.wrapping_add(1);
+                }
+                None => {
+                    // First datagram pins the peer, but only with the session
+                    // cookie: b"S9W1" + token (u64 LE).
+                    if payload.len() < PEER_COOKIE_LEN
+                        || payload[..4] != PEER_COOKIE_MAGIC
+                    {
+                        continue;
+                    }
+                    let cookie =
+                        u64::from_le_bytes(payload[4..12].try_into().unwrap_or([0u8; 8]));
+                    if !ct_eq_u64(cookie, s.token) {
+                        continue;
+                    }
+                    if let Some(old) = s.udp_tx_fd.take() {
+                        let _ = call::close(old);
+                    }
+                    let Some(tx) = open_udp_connect(src_ip, src_port) else {
+                        continue;
+                    };
+                    s.udp_tx_fd = Some(tx);
+                    s.peer = Some((src_ip, src_port));
+
+                    let mut cand = Candidate {
+                        direction: 2,
+                        data: [0u8; 38],
+                        len: 0,
+                    };
+                    let clen = encode_endpoint_candidate(src_ip, src_port, &mut cand.data);
+                    cand.len = clen as u8;
+                    if s.candidates.len() >= MAX_CANDIDATES {
+                        let _ = s.candidates.pop_front();
+                    }
+                    s.candidates.push_back(cand);
+
+                    let rest = &payload[PEER_COOKIE_LEN..];
+                    let m = core::cmp::min(rest.len(), 24);
+                    s.last_input[..m].copy_from_slice(&rest[..m]);
                     s.last_input_len = m as u8;
                     s.last_frame_seq = s.last_frame_seq.wrapping_add(1);
                 }
@@ -454,7 +603,7 @@ pub unsafe extern "C" fn _start() -> ! {
             OP_SESSION_OPEN => {
                 refresh_policies(&mut rt);
                 let sid = parse_u32(&msg.payload, 0).unwrap_or(0);
-                let force_ro = msg.payload[4] != 0;
+                let force_ro = msg.payload.get(4).copied().unwrap_or(0) != 0;
                 let Some(policy) = rt.policies.get(&sid).copied() else {
                     send_response(msg.sender, RESP_NOT_FOUND, |_| {});
                     continue;
@@ -475,15 +624,17 @@ pub unsafe extern "C" fn _start() -> ! {
                     continue;
                 }
 
-                let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+                let Some(id) = random_session_id(&rt) else {
+                    send_response(msg.sender, RESP_FULL, |_| {});
+                    continue;
+                };
                 let t = now_ns();
                 let mut flags = policy.flags;
                 if force_ro {
                     flags |= SILO_FLAG_GRAPHICS_READ_ONLY;
                 }
-                let token = derive_token(id, sid, t);
-                let local_port = 40_000u16.saturating_add((id as u16) & 0x1FFF);
-                let udp_rx_fd = open_udp_bind(local_port);
+                let token = entropy_u64();
+                let (udp_rx_fd, local_port) = bind_random_udp(&rt);
                 let mut sess = Session::new(
                     id,
                     sid,
@@ -517,182 +668,169 @@ pub unsafe extern "C" fn _start() -> ! {
                     send_response(msg.sender, RESP_BAD_REQ, |_| {});
                     continue;
                 };
-                if let Some(mut s) = rt.sessions.remove(&id) {
-                    if let Some(fd) = s.udp_rx_fd.take() {
-                        let _ = call::close(fd);
-                    }
-                    if let Some(fd) = s.udp_tx_fd.take() {
-                        let _ = call::close(fd);
-                    }
-                    send_response(msg.sender, RESP_OK, |_| {});
-                } else {
-                    send_response(msg.sender, RESP_NOT_FOUND, |_| {});
+                let status = match session_for(&mut rt, &msg.payload) {
+                    Ok(_) => RESP_OK,
+                    Err(status) => status,
+                };
+                if status == RESP_OK {
+                    close_session(&mut rt, id);
                 }
+                send_response(msg.sender, status, |_| {});
             }
             OP_SESSION_PUT_OFFER | OP_SESSION_PUT_ANSWER => {
-                let Some(id) = parse_u64(&msg.payload, 0) else {
-                    send_response(msg.sender, RESP_BAD_REQ, |_| {});
-                    continue;
-                };
-                let Some(len) = parse_u16(&msg.payload, 8) else {
+                let Some(len) = parse_u16(&msg.payload, SESSION_HEADER_LEN) else {
                     send_response(msg.sender, RESP_BAD_REQ, |_| {});
                     continue;
                 };
                 let len = core::cmp::min(len as usize, 38);
-                let Some(s) = rt.sessions.get_mut(&id) else {
-                    send_response(msg.sender, RESP_NOT_FOUND, |_| {});
-                    continue;
-                };
-                if s.is_expired(now_ns()) {
-                    let _ = rt.sessions.remove(&id);
-                    send_response(msg.sender, RESP_EXPIRED, |_| {});
-                    continue;
+                let data_off = SESSION_HEADER_LEN + 2;
+                match session_for(&mut rt, &msg.payload) {
+                    Ok(s) => {
+                        let dst_off = if msg.msg_type == OP_SESSION_PUT_OFFER {
+                            s.offer_len as usize
+                        } else {
+                            s.answer_len as usize
+                        };
+                        let n = core::cmp::min(len, MAX_SDP_BYTES.saturating_sub(dst_off));
+                        if msg.msg_type == OP_SESSION_PUT_OFFER {
+                            s.offer[dst_off..dst_off + n]
+                                .copy_from_slice(&msg.payload[data_off..data_off + n]);
+                            s.offer_len = (dst_off + n) as u16;
+                        } else {
+                            s.answer[dst_off..dst_off + n]
+                                .copy_from_slice(&msg.payload[data_off..data_off + n]);
+                            s.answer_len = (dst_off + n) as u16;
+                        }
+                        send_response(msg.sender, RESP_OK, |_| {});
+                    }
+                    Err(status) => send_response(msg.sender, status, |_| {}),
                 }
-                if msg.msg_type == OP_SESSION_PUT_OFFER {
-                    let dst_off = s.offer_len as usize;
-                    let n = core::cmp::min(len, MAX_SDP_BYTES.saturating_sub(dst_off));
-                    s.offer[dst_off..dst_off + n].copy_from_slice(&msg.payload[10..10 + n]);
-                    s.offer_len = (dst_off + n) as u16;
-                } else {
-                    let dst_off = s.answer_len as usize;
-                    let n = core::cmp::min(len, MAX_SDP_BYTES.saturating_sub(dst_off));
-                    s.answer[dst_off..dst_off + n].copy_from_slice(&msg.payload[10..10 + n]);
-                    s.answer_len = (dst_off + n) as u16;
-                }
-                send_response(msg.sender, RESP_OK, |_| {});
             }
             OP_SESSION_GET_OFFER | OP_SESSION_GET_ANSWER => {
-                let Some(id) = parse_u64(&msg.payload, 0) else {
+                let Some(offset) = parse_u16(&msg.payload, SESSION_HEADER_LEN) else {
                     send_response(msg.sender, RESP_BAD_REQ, |_| {});
                     continue;
                 };
-                let Some(offset) = parse_u16(&msg.payload, 8) else {
-                    send_response(msg.sender, RESP_BAD_REQ, |_| {});
-                    continue;
-                };
-                let Some(s) = rt.sessions.get(&id) else {
-                    send_response(msg.sender, RESP_NOT_FOUND, |_| {});
-                    continue;
-                };
-                if s.is_expired(now_ns()) {
-                    send_response(msg.sender, RESP_EXPIRED, |_| {});
-                    continue;
+                match session_for(&mut rt, &msg.payload) {
+                    Ok(s) => {
+                        let (buf, total_len) = if msg.msg_type == OP_SESSION_GET_OFFER {
+                            (&s.offer[..], s.offer_len as usize)
+                        } else {
+                            (&s.answer[..], s.answer_len as usize)
+                        };
+                        let off = core::cmp::min(offset as usize, total_len);
+                        let n = core::cmp::min(38, total_len.saturating_sub(off));
+                        send_response(msg.sender, RESP_OK, |out| {
+                            out.payload[4..6].copy_from_slice(&(total_len as u16).to_le_bytes());
+                            out.payload[6..8].copy_from_slice(&(off as u16).to_le_bytes());
+                            out.payload[8..10].copy_from_slice(&(n as u16).to_le_bytes());
+                            out.payload[10..10 + n].copy_from_slice(&buf[off..off + n]);
+                        });
+                    }
+                    Err(status) => send_response(msg.sender, status, |_| {}),
                 }
-                let (buf, total_len) = if msg.msg_type == OP_SESSION_GET_OFFER {
-                    (&s.offer[..], s.offer_len as usize)
-                } else {
-                    (&s.answer[..], s.answer_len as usize)
-                };
-                let off = core::cmp::min(offset as usize, total_len);
-                let n = core::cmp::min(38, total_len.saturating_sub(off));
-                send_response(msg.sender, RESP_OK, |out| {
-                    out.payload[4..6].copy_from_slice(&(total_len as u16).to_le_bytes());
-                    out.payload[6..8].copy_from_slice(&(off as u16).to_le_bytes());
-                    out.payload[8..10].copy_from_slice(&(n as u16).to_le_bytes());
-                    out.payload[10..10 + n].copy_from_slice(&buf[off..off + n]);
-                });
             }
             OP_SESSION_ADD_CANDIDATE => {
-                let Some(id) = parse_u64(&msg.payload, 0) else {
-                    send_response(msg.sender, RESP_BAD_REQ, |_| {});
-                    continue;
-                };
-                let dir = msg.payload[8];
-                let len = core::cmp::min(msg.payload[9] as usize, 38);
-                let Some(s) = rt.sessions.get_mut(&id) else {
-                    send_response(msg.sender, RESP_NOT_FOUND, |_| {});
-                    continue;
-                };
-                if s.candidates.len() >= MAX_CANDIDATES {
-                    let _ = s.candidates.pop_front();
-                }
-                let mut c = Candidate {
-                    direction: dir,
-                    data: [0u8; 38],
-                    len: len as u8,
-                };
-                c.data[..len].copy_from_slice(&msg.payload[10..10 + len]);
-                s.candidates.push_back(c);
-                if let Some((ip, port)) = parse_endpoint_candidate(&msg.payload[10..10 + len]) {
-                    if let Some(old) = s.udp_tx_fd.take() {
-                        let _ = call::close(old);
+                let dir = msg.payload[SESSION_HEADER_LEN];
+                let len = core::cmp::min(msg.payload[SESSION_HEADER_LEN + 1] as usize, 38);
+                let data_off = SESSION_HEADER_LEN + 2;
+                match session_for(&mut rt, &msg.payload) {
+                    Ok(s) => {
+                        if s.candidates.len() >= MAX_CANDIDATES {
+                            let _ = s.candidates.pop_front();
+                        }
+                        let mut c = Candidate {
+                            direction: dir,
+                            data: [0u8; 38],
+                            len: len as u8,
+                        };
+                        c.data[..len].copy_from_slice(&msg.payload[data_off..data_off + len]);
+                        s.candidates.push_back(c);
+                        if let Some((ip, port)) =
+                            parse_endpoint_candidate(&msg.payload[data_off..data_off + len])
+                        {
+                            // Never redirect the media path away from the
+                            // peer pinned by the cookie handshake.
+                            if s.peer.map_or(true, |peer| peer == (ip, port)) {
+                                if let Some(old) = s.udp_tx_fd.take() {
+                                    let _ = call::close(old);
+                                }
+                                s.udp_tx_fd = open_udp_connect(ip, port);
+                            }
+                        }
+                        send_response(msg.sender, RESP_OK, |_| {});
                     }
-                    s.udp_tx_fd = open_udp_connect(ip, port);
+                    Err(status) => send_response(msg.sender, status, |_| {}),
                 }
-                send_response(msg.sender, RESP_OK, |_| {});
             }
-            OP_SESSION_POP_CANDIDATE => {
-                let Some(id) = parse_u64(&msg.payload, 0) else {
-                    send_response(msg.sender, RESP_BAD_REQ, |_| {});
-                    continue;
-                };
-                let Some(s) = rt.sessions.get_mut(&id) else {
-                    send_response(msg.sender, RESP_NOT_FOUND, |_| {});
-                    continue;
-                };
-                if let Some(c) = s.candidates.pop_front() {
-                    send_response(msg.sender, RESP_OK, |out| {
-                        out.payload[4] = c.direction;
-                        out.payload[5] = c.len;
+            OP_SESSION_POP_CANDIDATE => match session_for(&mut rt, &msg.payload) {
+                Ok(s) => {
+                    if let Some(c) = s.candidates.pop_front() {
                         let n = c.len as usize;
-                        out.payload[6..6 + n].copy_from_slice(&c.data[..n]);
-                    });
-                } else {
-                    send_response(msg.sender, RESP_NOT_FOUND, |_| {});
+                        send_response(msg.sender, RESP_OK, |out| {
+                            out.payload[4] = c.direction;
+                            out.payload[5] = c.len;
+                            out.payload[6..6 + n].copy_from_slice(&c.data[..n]);
+                        });
+                    } else {
+                        send_response(msg.sender, RESP_NOT_FOUND, |_| {});
+                    }
                 }
-            }
+                Err(status) => send_response(msg.sender, status, |_| {}),
+            },
             OP_INPUT_EVENT => {
-                let Some(id) = parse_u64(&msg.payload, 0) else {
-                    send_response(msg.sender, RESP_BAD_REQ, |_| {});
-                    continue;
-                };
-                let Some(s) = rt.sessions.get_mut(&id) else {
-                    send_response(msg.sender, RESP_NOT_FOUND, |_| {});
-                    continue;
-                };
-                let n = core::cmp::min(msg.payload[8] as usize, 24);
-                s.last_input_len = n as u8;
-                s.last_input[..n].copy_from_slice(&msg.payload[9..9 + n]);
-                send_response(msg.sender, RESP_OK, |_| {});
+                let n = core::cmp::min(msg.payload[SESSION_HEADER_LEN] as usize, 24);
+                let data_off = SESSION_HEADER_LEN + 1;
+                match session_for(&mut rt, &msg.payload) {
+                    Ok(s) => {
+                        if s.flags & SILO_FLAG_GRAPHICS_READ_ONLY != 0 {
+                            send_response(msg.sender, RESP_DENIED, |_| {});
+                            continue;
+                        }
+                        s.last_input_len = n as u8;
+                        s.last_input[..n]
+                            .copy_from_slice(&msg.payload[data_off..data_off + n]);
+                        send_response(msg.sender, RESP_OK, |_| {});
+                    }
+                    Err(status) => send_response(msg.sender, status, |_| {}),
+                }
             }
             OP_FRAME_PUSH => {
-                let Some(id) = parse_u64(&msg.payload, 0) else {
-                    send_response(msg.sender, RESP_BAD_REQ, |_| {});
-                    continue;
-                };
-                let Some(s) = rt.sessions.get_mut(&id) else {
-                    send_response(msg.sender, RESP_NOT_FOUND, |_| {});
-                    continue;
-                };
-                s.last_frame_seq = s.last_frame_seq.wrapping_add(1);
-                let n = core::cmp::min(msg.payload[8] as usize, 38);
-                if let Some(fd) = s.udp_tx_fd {
-                    let _ = call::write(fd, &msg.payload[9..9 + n]);
+                let n = core::cmp::min(msg.payload[SESSION_HEADER_LEN] as usize, 38);
+                let data_off = SESSION_HEADER_LEN + 1;
+                match session_for(&mut rt, &msg.payload) {
+                    Ok(s) => {
+                        if s.flags & SILO_FLAG_GRAPHICS_READ_ONLY != 0 {
+                            send_response(msg.sender, RESP_DENIED, |_| {});
+                            continue;
+                        }
+                        s.last_frame_seq = s.last_frame_seq.wrapping_add(1);
+                        let seq = s.last_frame_seq;
+                        if let Some(fd) = s.udp_tx_fd {
+                            let _ = call::write(fd, &msg.payload[data_off..data_off + n]);
+                        }
+                        send_response(msg.sender, RESP_OK, |out| {
+                            out.payload[4..12].copy_from_slice(&seq.to_le_bytes());
+                        });
+                    }
+                    Err(status) => send_response(msg.sender, status, |_| {}),
                 }
-                send_response(msg.sender, RESP_OK, |out| {
-                    out.payload[4..12].copy_from_slice(&s.last_frame_seq.to_le_bytes());
-                });
             }
-            OP_SESSION_INFO => {
-                let Some(id) = parse_u64(&msg.payload, 0) else {
-                    send_response(msg.sender, RESP_BAD_REQ, |_| {});
-                    continue;
-                };
-                let Some(s) = rt.sessions.get(&id) else {
-                    send_response(msg.sender, RESP_NOT_FOUND, |_| {});
-                    continue;
-                };
-                send_response(msg.sender, RESP_OK, |out| {
-                    out.payload[4..12].copy_from_slice(&s.id.to_le_bytes());
-                    out.payload[12..16].copy_from_slice(&s.silo_id.to_le_bytes());
-                    out.payload[16..24].copy_from_slice(&s.token.to_le_bytes());
-                    out.payload[24..32].copy_from_slice(&s.flags.to_le_bytes());
-                    out.payload[32..40].copy_from_slice(&s.expires_at_ns.to_le_bytes());
-                    out.payload[40..42].copy_from_slice(&s.udp_local_port.to_le_bytes());
-                    out.payload[42] = if s.udp_rx_fd.is_some() { 1 } else { 0 };
-                    out.payload[43] = if s.udp_tx_fd.is_some() { 1 } else { 0 };
-                });
-            }
+            OP_SESSION_INFO => match session_for(&mut rt, &msg.payload) {
+                Ok(s) => {
+                    send_response(msg.sender, RESP_OK, |out| {
+                        out.payload[4..12].copy_from_slice(&s.id.to_le_bytes());
+                        out.payload[12..16].copy_from_slice(&s.silo_id.to_le_bytes());
+                        out.payload[16..24].copy_from_slice(&s.token.to_le_bytes());
+                        out.payload[24..32].copy_from_slice(&s.flags.to_le_bytes());
+                        out.payload[32..40].copy_from_slice(&s.expires_at_ns.to_le_bytes());
+                        out.payload[40..42].copy_from_slice(&s.udp_local_port.to_le_bytes());
+                        out.payload[42] = if s.udp_rx_fd.is_some() { 1 } else { 0 };
+                        out.payload[43] = if s.udp_tx_fd.is_some() { 1 } else { 0 };
+                    });
+                }
+                Err(status) => send_response(msg.sender, status, |_| {}),
+            },
             _ => send_response(msg.sender, RESP_BAD_REQ, |_| {}),
         }
     }

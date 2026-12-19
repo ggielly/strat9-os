@@ -29,6 +29,7 @@ mod health;
 mod heap;
 mod profile;
 mod reboot;
+#[cfg(target_arch = "x86_64")]
 mod s9vm;
 mod scheduler;
 mod shutdown;
@@ -57,6 +58,7 @@ pub use health::cmd_health;
 pub use heap::cmd_heap;
 pub use profile::cmd_profile;
 pub use reboot::cmd_reboot;
+#[cfg(target_arch = "x86_64")]
 pub use s9vm::cmd_s9vm;
 pub use scheduler::cmd_scheduler;
 pub use shutdown::cmd_shutdown;

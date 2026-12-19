@@ -311,8 +311,15 @@ impl AddressSpace {
     /// # Safety
     /// Must be called exactly once, during single-threaded init, after paging is initialized.
     pub unsafe fn new_kernel() -> Self {
-        let (level_4_frame, _flags) = Cr3::read();
-        let cr3_phys = level_4_frame.start_address();
+        #[cfg(target_arch = "x86_64")]
+        let cr3_phys = {
+            let (level_4_frame, _flags) = Cr3::read();
+            level_4_frame.start_address()
+        };
+        #[cfg(target_arch = "riscv64")]
+        let cr3_phys = crate::arch::xshim::PhysAddr::new(
+            crate::arch::riscv64::paging::root_physical_address(),
+        );
         let l4_table_virt = VirtAddr::new(crate::memory::phys_to_virt(cr3_phys.as_u64()));
 
         log::info!(
@@ -339,6 +346,38 @@ impl AddressSpace {
     /// from the kernel PML4. This shares the kernel's L3/L2/L1 subtrees so
     /// kernel mapping changes propagate automatically.
     pub fn new_user() -> Result<Self, &'static str> {
+    #[cfg(target_arch = "riscv64")]
+    {
+        // Sv39 per-process root: high-half kernel entries are shared,
+        // low-half kernel entries are deep-copied so user mappings can
+        // never modify the kernel's tables.
+        let new_root = crate::arch::riscv64::paging::alloc_root()
+            .map_err(|_| "Failed to allocate Sv39 root frame")?;
+        if crate::arch::riscv64::paging::clone_kernel_mappings(new_root).is_err() {
+            crate::sync::with_irqs_disabled(|token| {
+                crate::memory::free_frame(
+                    token,
+                    crate::memory::PhysFrame {
+                        start_address: PhysAddr::new(new_root),
+                    },
+                );
+            });
+            return Err("Failed to clone kernel mappings into Sv39 root");
+        }
+        let new_l4_virt = VirtAddr::new(crate::memory::phys_to_virt(new_root));
+        log::debug!("User address space created: Sv39 root={:#x}", new_root);
+        return Ok(AddressSpace {
+            cr3_phys: PhysAddr::new(new_root),
+            l4_table_virt: new_l4_virt,
+            is_kernel: false,
+            active_cpu_mask: AtomicU32::new(0),
+            regions: SpinLock::new(BTreeMap::new()),
+            effective_mappings: SpinLock::new(BTreeMap::new()),
+            owner_pid: AtomicU32::new(0),
+            silo_memory_account: SpinLock::new(None),
+            locked_mappings: SpinLock::new(BTreeMap::new()),
+        });
+    }
         let _lock = user_copy_lock().lock();
         // Allocate a frame for the new PML4 table.
         let new_l4_phys =
@@ -2148,6 +2187,26 @@ impl AddressSpace {
     /// that the kernel half is correctly mapped.
     pub unsafe fn switch_to(&self) {
         let cpu_bit = Self::current_cpu_bit();
+        #[cfg(target_arch = "riscv64")]
+        {
+            // Sv39: satp = mode(8) << 60 | root PPN. Skip if already active.
+            let mut satp: u64;
+            core::arch::asm!("csrr {0}, satp", out(reg) satp, options(nostack));
+            let current_root = (satp & ((1u64 << 44) - 1)) << 12;
+            if current_root != self.cr3_phys.as_u64() {
+                let new_satp = (8u64 << 60) | (self.cr3_phys.as_u64() >> 12);
+                core::arch::asm!(
+                    "csrw satp, {0}",
+                    "sfence.vma",
+                    in(reg) new_satp,
+                    options(nostack)
+                );
+            }
+            if let Some(bit) = cpu_bit {
+                self.active_cpu_mask.fetch_or(bit, Ordering::AcqRel);
+            }
+            return;
+        }
         let (current_frame, _) = Cr3::read();
         if current_frame.start_address() == self.cr3_phys {
             if let Some(bit) = cpu_bit {

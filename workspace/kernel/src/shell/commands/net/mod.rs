@@ -124,6 +124,35 @@ pub(super) fn shell_sleep_ms(ms: u64) {
     }
 }
 
+/// Validates an IPv4 literal before it is interpolated into a /net path.
+fn require_ipv4(arg: &str, what: &str) -> Result<(), ShellError> {
+    if parse_ipv4_literal(arg).is_none() {
+        shell_println!("{}: invalid IPv4 address: {}", what, arg);
+        return Err(ShellError::InvalidArguments);
+    }
+    Ok(())
+}
+
+/// Validates `a.b.c.d/prefix` before it is interpolated into a /net path.
+fn require_cidr(arg: &str, what: &str) -> Result<(), ShellError> {
+    let valid = match arg.split_once('/') {
+        Some((addr, prefix)) => {
+            parse_ipv4_literal(addr).is_some()
+                && prefix
+                    .parse::<u8>()
+                    .map(|p| p <= 32)
+                    .unwrap_or(false)
+                && !prefix.is_empty()
+        }
+        None => false,
+    };
+    if !valid {
+        shell_println!("{}: invalid IPv4 CIDR: {}", what, arg);
+        return Err(ShellError::InvalidArguments);
+    }
+    Ok(())
+}
+
 /// Performs the cmd ifconfig operation.
 pub(super) fn cmd_ifconfig_impl(args: &[String]) -> Result<(), ShellError> {
     if !args.is_empty() {
@@ -133,6 +162,7 @@ pub(super) fn cmd_ifconfig_impl(args: &[String]) -> Result<(), ShellError> {
                     shell_println!("Usage: ifconfig inet <ipv4/prefix>");
                     return Err(ShellError::InvalidArguments);
                 }
+                require_cidr(&args[1], "ifconfig inet")?;
                 let path = alloc::format!("/net/ip/set/{}", args[1]);
                 write_path(&path, b"1")?;
                 shell_println!("ifconfig: inet set to {}", args[1]);
@@ -148,6 +178,7 @@ pub(super) fn cmd_ifconfig_impl(args: &[String]) -> Result<(), ShellError> {
                     shell_println!("Usage: ifconfig gateway <ipv4|clear>");
                     return Err(ShellError::InvalidArguments);
                 }
+                require_ipv4(&args[1], "ifconfig gateway")?;
                 let path = alloc::format!("/net/route/default/set/{}", args[1]);
                 write_path(&path, b"1")?;
                 shell_println!("ifconfig: default gateway set to {}", args[1]);
@@ -165,6 +196,9 @@ pub(super) fn cmd_ifconfig_impl(args: &[String]) -> Result<(), ShellError> {
                     write_path("/net/dns/set/2/0.0.0.0", b"1")?;
                     shell_println!("ifconfig: DNS cleared");
                     return Ok(());
+                }
+                for ip in &args[1..] {
+                    require_ipv4(ip, "ifconfig dns")?;
                 }
                 write_path("/net/dns/set/0/0.0.0.0", b"1")?;
                 write_path("/net/dns/set/1/0.0.0.0", b"1")?;
@@ -213,10 +247,11 @@ pub(super) fn cmd_ifconfig_impl(args: &[String]) -> Result<(), ShellError> {
     let read_file = |path: &str| -> String {
         match vfs::open(path, OpenFlags::READ) {
             Ok(fd) => {
-                let mut buf = [0u8; 96];
-                let n = vfs::read(fd, &mut buf).unwrap_or(0);
+                // Read the whole file: a single fixed-size read truncated
+                // multi-line scheme files such as /net/routes.
+                let data = vfs::read_all(fd).unwrap_or_default();
                 let _ = vfs::close(fd);
-                let s = core::str::from_utf8(&buf[..n]).unwrap_or("").trim();
+                let s = core::str::from_utf8(&data).unwrap_or("").trim();
                 String::from(s)
             }
             Err(_) => String::from("(unavailable)"),
@@ -310,10 +345,9 @@ pub(super) fn cmd_net_impl(args: &[String]) -> Result<(), ShellError> {
                 "show" => {
                     let routes = match vfs::open("/net/routes", OpenFlags::READ) {
                         Ok(fd) => {
-                            let mut buf = [0u8; 256];
-                            let n = vfs::read(fd, &mut buf).unwrap_or(0);
+                            let data = vfs::read_all(fd).unwrap_or_default();
                             let _ = vfs::close(fd);
-                            String::from(core::str::from_utf8(&buf[..n]).unwrap_or("").trim())
+                            String::from(core::str::from_utf8(&data).unwrap_or("").trim())
                         }
                         Err(_) => String::from("(unavailable)"),
                     };
@@ -326,6 +360,8 @@ pub(super) fn cmd_net_impl(args: &[String]) -> Result<(), ShellError> {
                         shell_println!("Usage: net route add <cidr> <gateway>");
                         return Err(ShellError::InvalidArguments);
                     }
+                    require_cidr(&args[2], "net route add")?;
+                    require_ipv4(&args[3], "net route add")?;
                     let path = alloc::format!("/net/route/add/{}/{}", args[2], args[3]);
                     write_path(&path, b"1")?;
                     shell_println!("net route add: ok ({} via {})", args[2], args[3]);
@@ -336,6 +372,7 @@ pub(super) fn cmd_net_impl(args: &[String]) -> Result<(), ShellError> {
                         shell_println!("Usage: net route del <cidr>");
                         return Err(ShellError::InvalidArguments);
                     }
+                    require_cidr(&args[2], "net route del")?;
                     let path = alloc::format!("/net/route/del/{}", args[2]);
                     write_path(&path, b"1")?;
                     shell_println!("net route del: ok ({})", args[2]);
@@ -343,6 +380,7 @@ pub(super) fn cmd_net_impl(args: &[String]) -> Result<(), ShellError> {
                 }
                 "default" => {
                     if args.len() == 4 && args[2].as_str() == "set" {
+                        require_ipv4(&args[3], "net route default")?;
                         let path = alloc::format!("/net/route/default/set/{}", args[3]);
                         write_path(&path, b"1")?;
                         shell_println!("net route default: ok (via {})", args[3]);

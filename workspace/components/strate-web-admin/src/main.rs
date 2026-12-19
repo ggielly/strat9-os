@@ -25,6 +25,20 @@
 #![feature(alloc_error_handler)]
 #![recursion_limit = "512"]
 
+//! strate-web-admin : plaintext HTTP administration server (port 8080).
+//!
+//! Transport security: this server speaks plain HTTP and the tree ships no
+//! TLS stack.  The admin bearer token and every JSON response travel in
+//! clear text, so the service must only be reachable on a trusted management
+//! network, or behind a TLS-terminating proxy.  Known gap, documented rather
+//! than hidden.
+//!
+//! Authorization: read-only data endpoints are unauthenticated (they expose
+//! no secrets beyond host telemetry) and no longer emit a wildcard CORS
+//! header, so browsers on other origins cannot read them.  Mutating
+//! endpoints require the admin token, compare it in constant time and share
+//! a rate limit.
+
 extern crate alloc;
 
 mod executor;

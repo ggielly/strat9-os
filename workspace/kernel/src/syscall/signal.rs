@@ -495,7 +495,13 @@ pub fn sys_rt_sigreturn(frame: &mut super::SyscallFrame) -> Result<u64, SyscallE
     let user_rsp = frame.iret_rsp;
 
     let frame_size = core::mem::size_of::<SignalFrame>();
-    let sig_frame_addr = user_rsp - 8; // RET popped the restorer, back up to frame start
+    // x86_64: `ret` from the handler popped the restorer, so back up 8 bytes
+    // to the frame start. riscv64: the restorer is in `ra`, sp already points
+    // at the frame.
+    #[cfg(target_arch = "x86_64")]
+    let sig_frame_addr = user_rsp - 8;
+    #[cfg(target_arch = "riscv64")]
+    let sig_frame_addr = user_rsp;
 
     let user = UserSliceRead::new(sig_frame_addr, frame_size)?;
     let bytes = user.read_to_vec()?;
@@ -515,24 +521,55 @@ pub fn sys_rt_sigreturn(frame: &mut super::SyscallFrame) -> Result<u64, SyscallE
 
     task.blocked_signals.set_mask(sig_frame.saved_mask);
 
-    frame.iret_rip = sig_frame.rip;
-    frame.iret_rsp = sig_frame.rsp;
-    frame.iret_rflags = sig_frame.rflags;
-    frame.rax = sig_frame.rax;
-    frame.rcx = sig_frame.rcx;
-    frame.rdx = sig_frame.rdx;
-    frame.rbx = sig_frame.rbx;
-    frame.rbp = sig_frame.rbp;
-    frame.rsi = sig_frame.rsi;
-    frame.rdi = sig_frame.rdi;
-    frame.r8 = sig_frame.r8;
-    frame.r9 = sig_frame.r9;
-    frame.r10 = sig_frame.r10;
-    frame.r11 = sig_frame.r11;
-    frame.r12 = sig_frame.r12;
-    frame.r13 = sig_frame.r13;
-    frame.r14 = sig_frame.r14;
-    frame.r15 = sig_frame.r15;
+    #[cfg(target_arch = "x86_64")]
+    {
+        frame.iret_rip = sig_frame.rip;
+        frame.iret_rsp = sig_frame.rsp;
+        frame.iret_rflags = sig_frame.rflags;
+        frame.rax = sig_frame.rax;
+        frame.rcx = sig_frame.rcx;
+        frame.rdx = sig_frame.rdx;
+        frame.rbx = sig_frame.rbx;
+        frame.rbp = sig_frame.rbp;
+        frame.rsi = sig_frame.rsi;
+        frame.rdi = sig_frame.rdi;
+        frame.r8 = sig_frame.r8;
+        frame.r9 = sig_frame.r9;
+        frame.r10 = sig_frame.r10;
+        frame.r11 = sig_frame.r11;
+        frame.r12 = sig_frame.r12;
+        frame.r13 = sig_frame.r13;
+        frame.r14 = sig_frame.r14;
+        frame.r15 = sig_frame.r15;
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    {
+        // Restore the complete RISC-V register file into the trap frame that
+        // `sret` will resume, then resynchronise the SyscallFrame projection
+        // so the trap return path writes the same values back.
+        let restored = crate::arch::riscv64::trap::with_current_trap_frame(|tf| {
+            sig_frame.restore(tf);
+            (
+                tf.sepc, tf.sp, tf.sstatus, tf.a0, tf.a1, tf.a2, tf.a3, tf.a4, tf.a5,
+            )
+        });
+        match restored {
+            Some((sepc, sp, sstatus, a0, a1, a2, a3, a4, a5)) => {
+                frame.iret_rip = sepc as u64;
+                frame.iret_rsp = sp as u64;
+                frame.iret_rflags = (((sstatus >> 5) & 1) << 9) as u64;
+                frame.rax = a0 as u64;
+                frame.rdi = a0 as u64;
+                frame.rsi = a1 as u64;
+                frame.rdx = a2 as u64;
+                frame.r10 = a3 as u64;
+                frame.r8 = a4 as u64;
+                frame.r9 = a5 as u64;
+            }
+            None => return Err(SyscallError::Fault),
+        }
+    }
 
     Ok(frame.rax)
 }

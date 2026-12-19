@@ -356,10 +356,12 @@ impl UhciController {
         let td_status_phys = td_status_frame.start_address.as_u64();
         let td_status_virt = phys_to_virt(td_status_phys) as *mut UhciTD;
 
+        let mut data_dma_phys: u64 = 0;
         if has_data && data_len > 0 {
             // Allocate data buffer
             let data_buf_frame = allocate_zeroed_frame().ok_or("UHCI: data buf alloc failed")?;
             let data_buf_phys_addr = data_buf_frame.start_address.as_u64();
+            data_dma_phys = data_buf_phys_addr;
             let data_buf_virt_addr = phys_to_virt(data_buf_phys_addr) as *mut u8;
 
             if !dir_in {
@@ -420,11 +422,9 @@ impl UhciController {
         (*qh_virt).element_link = td_setup_phys as u32;
 
         // Compute status TD physical address for completion polling
-        let status_td_phys = if has_data && data_len > 0 {
-            td_setup_phys + 64 // setup(32) + data(32) + status(32) at +64
-        } else {
-            td_setup_phys + 32 // setup(32) + status(32) at +32
-        };
+        // The TDs live in separately allocated frames : never derive their
+        // address from td_setup_phys + offset.
+        let status_td_phys = td_status_phys;
 
         // Point current frame to QH
         let frame_idx = unsafe { inw(self.io_base + UHCI_FRNUM) } as usize % 1024;
@@ -442,9 +442,9 @@ impl UhciController {
             if token & TD_TOKEN_ACTIVE == 0 {
                 if dir_in && has_data && data_len > 0 {
                     if let Some(buf) = data_buf {
-                        // Data is in the data TD's buffer (setup + 32 bytes)
-                        let data_td_virt = phys_to_virt(td_setup_phys + 32) as *const UhciTD;
-                        let data_buf_ptr = phys_to_virt((*data_td_virt).buffer as u64) as *const u8;
+                        // Data lives in the data TD's own DMA buffer, whose
+                        // physical address was recorded at submission.
+                        let data_buf_ptr = phys_to_virt(data_dma_phys) as *const u8;
                         core::ptr::copy_nonoverlapping(data_buf_ptr, buf.as_mut_ptr(), data_len);
                         transferred = data_len;
                     }
@@ -462,9 +462,7 @@ impl UhciController {
 
     /// Enumerate connected ports and hand off HID devices.
     fn enumerate_all_ports(&self) {
-        unsafe {
-            core::arch::asm!("out 0xe9, al", in("al") b'W', options(nomem, nostack));
-        }
+        crate::e9_mark!(b'W');
         let mut usb_address: u8 = 1;
 
         for port in 0..self.max_ports {
@@ -577,11 +575,9 @@ pub fn init() {
         prog_if: Some(0x00),
     });
 
-    unsafe {
-        core::arch::asm!("out 0xe9, al", in("al") b'q', options(nomem, nostack));
-        core::arch::asm!("out 0xe9, al", in("al") (b'0' + candidates.len() as u8), options(nomem, nostack));
-        core::arch::asm!("out 0xe9, al", in("al") b'\n', options(nomem, nostack));
-    }
+    crate::e9_mark!(b'q');
+    crate::e9_mark!(b'0' + candidates.len() as u8);
+    crate::e9_mark!(b'\n');
     for pci_dev in candidates.into_iter() {
         log::info!(
             "UHCI: Found controller at {:?} (VEN:{:04x} DEV:{:04x})",
@@ -595,11 +591,9 @@ pub fn init() {
         match unsafe { UhciController::new(pci_dev) } {
             Ok(controller) => {
                 log::info!("[UHCI] Initialized with {} ports", controller.port_count());
-                unsafe {
-                    core::arch::asm!("out 0xe9, al", in("al") b'Q', options(nomem, nostack));
-                    core::arch::asm!("out 0xe9, al", in("al") (b'0' + controller.port_count() as u8), options(nomem, nostack));
-                    core::arch::asm!("out 0xe9, al", in("al") b'\n', options(nomem, nostack));
-                }
+                crate::e9_mark!(b'Q');
+                crate::e9_mark!(b'0' + controller.port_count() as u8);
+                crate::e9_mark!(b'\n');
                 controller.enumerate_all_ports();
                 UHCI_CONTROLLERS.lock().push(controller);
             }

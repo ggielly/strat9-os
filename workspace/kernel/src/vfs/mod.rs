@@ -65,7 +65,9 @@ pub mod ramfs_scheme;
 pub mod scheme;
 pub mod scheme_router;
 pub mod threads_scheme;
+#[cfg(target_arch = "x86_64")]
 pub mod vmm_net_scheme;
+#[cfg(target_arch = "x86_64")]
 pub mod vmm_scheme;
 
 use crate::{process::current_task_clone, sync::SpinLock, syscall::error::SyscallError};
@@ -1660,6 +1662,7 @@ pub fn init() {
 
     // s9vm diagnostic view (`/dev/vmm`), read-only: mirrors the engine state
     // for userland tools without exposing any control operation.
+    #[cfg(target_arch = "x86_64")]
     if let Err(e) = vmm_scheme::init_vmm_scheme() {
         log::warn!("[VFS] /dev/vmm not mounted: {:?}", e);
     }
@@ -1668,6 +1671,7 @@ pub fn init() {
     // `<id>/{tx,rx,info}`; frame boundaries are preserved in both directions.
     // `/net` is the host network namespace (userspace strate) and is left
     // untouched.
+    #[cfg(target_arch = "x86_64")]
     if let Err(e) = vmm_net_scheme::init_vmm_net_scheme() {
         log::warn!("[VFS] /dev/vmm-net not mounted: {:?}", e);
     }

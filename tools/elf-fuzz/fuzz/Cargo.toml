@@ -1,0 +1,25 @@
+[package]
+name = "elf-fuzz-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.elf-fuzz]
+path = ".."
+
+[[bin]]
+name = "elf_parse"
+path = "fuzz_targets/elf_parse.rs"
+test = false
+doc = false
+bench = false
+
+# Keep this fuzz package out of the repository workspace.
+[workspace]
+members = ["."]

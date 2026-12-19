@@ -24,6 +24,8 @@
 
 #[cfg(target_arch = "riscv64")]
 use core::sync::atomic::AtomicU64;
+#[cfg(target_arch = "riscv64")]
+use core::sync::atomic::Ordering;
 
 use crate::arch::xshim::PhysAddr;
 

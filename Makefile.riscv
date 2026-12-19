@@ -2,14 +2,30 @@
 
 CARGO ?= cargo
 QEMU ?= qemu-system-riscv64
-TARGET ?= riscv64imac-unknown-none-elf
+
+# Custom bare-metal RISC-V target. The path is relative to $(KERNEL_DIR)
+# because cargo runs from there; it cannot be declared in rust-toolchain.toml
+# (custom JSON targets are not installable targets) and is built with
+# `-Z build-std` instead.
+TARGET ?= ../../targets/riscv64-strat9.json
+# Cargo names the artifact directory after the JSON file stem, NOT the
+# `llvm-target` field (verified with `cargo check`): the output lands in
+# <target-dir>/riscv64-strat9/{debug,release}/.
+TARGET_NAME ?= riscv64-strat9
 
 KERNEL_DIR ?= workspace/kernel
 BUILD_DIR ?= build/riscv
-KERNEL_ELF ?= $(abspath target/$(TARGET)/release/kernel)
+# Pin cargo's target directory so KERNEL_ELF is predictable even when a
+# machine-level cargo config redirects `build.target-dir` (this overrides it;
+# callers can still pass their own CARGO_TARGET_DIR). `target/` is gitignored.
+CARGO_TARGET_DIR ?= $(abspath target)
+export CARGO_TARGET_DIR
+KERNEL_ELF ?= $(CARGO_TARGET_DIR)/$(TARGET_NAME)/release/kernel
 QEMU_LOG ?= $(abspath $(BUILD_DIR)/qemu.log)
 QEMU_SCRIPT ?= $(abspath tools/scripts/run-qemu-riscv.sh)
-BUILD_STD_FLAGS := -Z build-std=core,alloc,compiler_builtins -Z build-std-features=compiler-builtins-mem
+# This cargo nightly requires -Zjson-target-spec for JSON target specs.
+CARGO_UNSTABLE_FLAGS ?= -Zjson-target-spec
+BUILD_STD_FLAGS := $(CARGO_UNSTABLE_FLAGS) -Z build-std=core,alloc,compiler_builtins -Z build-std-features=compiler-builtins-mem
 QEMU_ARGS ?=
 
 all: kernel
@@ -42,4 +58,4 @@ fmt:
 	$(CARGO) fmt --all
 
 doc:
-	cd $(KERNEL_DIR) && $(CARGO) doc --target $(TARGET) --no-deps --open
+	cd $(KERNEL_DIR) && $(CARGO) doc $(CARGO_UNSTABLE_FLAGS) --target $(TARGET) --no-deps --open

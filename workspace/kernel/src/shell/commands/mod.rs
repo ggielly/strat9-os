@@ -39,6 +39,7 @@ pub mod timer;
 pub mod top;
 pub mod util;
 pub mod vfs;
+#[cfg(target_arch = "x86_64")]
 pub mod vm;
 #[cfg(target_arch = "x86_64")]
 pub mod vmtop;
@@ -59,6 +60,7 @@ impl CommandRegistry {
         // General
         registry.register("help", help::cmd_help);
         registry.register("version", sys::cmd_version);
+        #[cfg(target_arch = "x86_64")]
         registry.register("s9vm", sys::cmd_s9vm);
         registry.register("clear", sys::cmd_clear);
         registry.register("reboot", sys::cmd_reboot);

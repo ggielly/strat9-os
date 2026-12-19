@@ -1615,14 +1615,7 @@ impl BuddyAllocator {
             crate::serial_force_println!("****************************************");
             // Non-allocating frame-pointer walk: identifies the caller even
             // when the panic dump cannot allocate.
-            let mut rbp: u64;
-            unsafe {
-                core::arch::asm!(
-                    "mov {}, rbp",
-                    out(reg) rbp,
-                    options(nomem, nostack, preserves_flags)
-                );
-            }
+            let mut rbp: u64 = read_frame_pointer();
             for depth in 0..6 {
                 if rbp == 0 {
                     break;
@@ -1681,14 +1674,7 @@ impl BuddyAllocator {
             crate::serial_force_println!("****************************************");
             // Non-allocating frame-pointer walk: identifies the caller even
             // when the panic dump cannot allocate.
-            let mut rbp: u64;
-            unsafe {
-                core::arch::asm!(
-                    "mov {}, rbp",
-                    out(reg) rbp,
-                    options(nomem, nostack, preserves_flags)
-                );
-            }
+            let mut rbp: u64 = read_frame_pointer();
             for depth in 0..6 {
                 if rbp == 0 {
                     break;
@@ -3003,4 +2989,19 @@ pub fn set_compaction_threshold(threshold: usize) {
 /// Get the current compaction fragmentation threshold.
 pub fn compaction_threshold() -> usize {
     COMPACTION_FRAGMENTATION_THRESHOLD.load(AtomicOrdering::Relaxed)
+}
+
+/// Read the frame pointer on x86_64; 0 elsewhere (no frame-pointer walk).
+#[inline]
+fn read_frame_pointer() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let rbp: u64;
+        core::arch::asm!("mov {}, rbp", out(reg) rbp, options(nomem, nostack, preserves_flags));
+        rbp
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        0
+    }
 }

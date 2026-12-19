@@ -181,6 +181,11 @@ pub fn register_strate_net_tid(tid: u64) {
     log::info!("NIC: strate-net task {} registered for IRQ wakeup", tid);
 }
 
+/// Read back the registered strate-net task ID (0 = not registered).
+pub fn registered_strate_net_tid() -> u64 {
+    STRATE_NET_TID.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// FNV-1a hash over the L3/L4 bytes, used for software RSS steering.
 fn frame_hash(frame: &[u8]) -> u32 {
     let start = core::cmp::min(frame.len(), 14);

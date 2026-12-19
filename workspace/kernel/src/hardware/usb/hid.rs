@@ -35,6 +35,8 @@
 
 #![allow(dead_code)]
 
+use spin::Mutex;
+
 use crate::{
     arch::{keyboard, mouse},
     sync::SpinLock,
@@ -286,14 +288,35 @@ static KEYBOARDS: SpinLock<Vec<Arc<SpinLock<HidKeyboard>>>> = SpinLock::new(Vec:
 static MICE: SpinLock<Vec<Arc<SpinLock<HidMouse>>>> = SpinLock::new(Vec::new());
 static HID_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
+/// Devices found before the host controller was registered, drained in
+/// [`init`].
+static PENDING_DEVICES: Mutex<Vec<(usize, u8, [u8; 18])>> = Mutex::new(Vec::new());
+
 pub fn init() {
     log::info!("[USB-HID] Initializing HID drivers...");
     HID_INITIALIZED.store(true, Ordering::SeqCst);
+
+    // Devices discovered while a host controller was still initialising are
+    // deferred here : at that point the controller was not yet registered,
+    // so HID setup could not reach it (and would have locked the wrong one).
+    let pending: Vec<(usize, u8, [u8; 18])> = PENDING_DEVICES.lock().drain(..).collect();
+    for (port, slot_id, desc) in pending {
+        enumerate_device(port, slot_id, &desc);
+    }
+
     log::info!(
         "[USB-HID] Initialized: {} keyboard(s), {} mouse/mice",
         KEYBOARDS.lock().len(),
         MICE.lock().len()
     );
+}
+
+/// Defer HID enumeration until all host controllers are registered.
+///
+/// Called by the xHCI enumeration path, which runs before the controller is
+/// published in the global registry.
+pub fn queue_device(port: usize, slot_id: u8, dev_desc: &[u8; 18]) {
+    PENDING_DEVICES.lock().push((port, slot_id, *dev_desc));
 }
 
 pub fn enumerate_device(port: usize, slot_id: u8, dev_desc: &[u8; 18]) {
@@ -473,17 +496,30 @@ pub unsafe fn receive_interrupt_report(slot_id: u8, ep_id: u8, buf: *const u8, l
 
     let report = unsafe { core::slice::from_raw_parts(buf, len) };
 
-    for kbd in KEYBOARDS.lock().iter() {
-        let mut k = kbd.lock();
+    // Runs in IRQ context : never block on a lock a task could hold
+    // (poll_all takes the same locks from task context).
+    let Some(keyboards) = KEYBOARDS.try_lock() else {
+        return;
+    };
+    for kbd in keyboards.iter() {
+        let Some(mut k) = kbd.try_lock() else {
+            continue;
+        };
         if k.slot_id == slot_id && (k.endpoint & 0x0F) == ep_id {
             k.process_report(report);
             k.drain_into_unified();
             return;
         }
     }
+    drop(keyboards);
 
-    for m in MICE.lock().iter() {
-        let mut dev = m.lock();
+    let Some(mut mice) = MICE.try_lock() else {
+        return;
+    };
+    for m in mice.iter_mut() {
+        let Some(mut dev) = m.try_lock() else {
+            continue;
+        };
         if dev.slot_id == slot_id && (dev.endpoint & 0x0F) == ep_id {
             dev.process_report(report);
             dev.drain_into_unified();

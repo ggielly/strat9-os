@@ -5,6 +5,10 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 authors = ["Guillaume Gielly <guillaume@gielly.fr>"]
 
+[lib]
+name = "strate_graphical"
+path = "src/lib.rs"
+
 [[bin]]
 name = "strate-iommu-silo"
 path = "src/main.rs"

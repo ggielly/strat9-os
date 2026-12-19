@@ -40,6 +40,19 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use net_core::NetError;
 use spin::RwLock;
 
+/// Only the network silo registered through `SYS_NET_REGISTER` may use the
+/// raw NIC.  The syscall path already enforces this; the `/dev/net` scheme
+/// must enforce it too, otherwise any silo could bypass the syscall and
+/// sniff/inject frames through the VFS.
+fn require_net_silo() -> Result<(), SyscallError> {
+    let task = crate::process::current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    let registered = super::registered_strate_net_tid();
+    if registered == 0 || registered != task.id.as_u64() {
+        return Err(SyscallError::PermissionDenied);
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 enum Handle {
     Root,
@@ -78,6 +91,8 @@ impl Scheme for NetScheme {
                 flags: FileFlags::DIRECTORY,
             });
         }
+        // Opening an interface handle grants raw frame read/write.
+        require_net_silo()?;
         if !list_interfaces().iter().any(|n| n == path) {
             return Err(SyscallError::BadHandle);
         }
@@ -104,6 +119,7 @@ impl Scheme for NetScheme {
                 Ok(n)
             }
             Handle::Iface(name) => {
+                require_net_silo()?;
                 let dev = get_device(name).ok_or(SyscallError::BadHandle)?;
                 drop(h);
                 dev.receive(buf).map_err(|e| match e {
@@ -116,11 +132,13 @@ impl Scheme for NetScheme {
 
     /// Performs the write operation.
     fn write(&self, fid: u64, _off: u64, buf: &[u8]) -> Result<usize, SyscallError> {
+        require_net_silo()?;
         let h = self.handles.read();
         let handle = h.get(&fid).ok_or(SyscallError::BadHandle)?;
         match handle {
             Handle::Root => Err(SyscallError::PermissionDenied),
             Handle::Iface(name) => {
+                require_net_silo()?;
                 let dev = get_device(name).ok_or(SyscallError::BadHandle)?;
                 drop(h);
                 dev.transmit(buf).map_err(|e| match e {

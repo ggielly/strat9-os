@@ -1548,6 +1548,7 @@ pub fn flush_deferred_silo_cleanups() {
 
     // VMM destruction may sleep. The scheduler lock and both cleanup queues
     // have been released above, so deferred world/vCPU teardown is safe here.
+    #[cfg(target_arch = "x86_64")]
     crate::syscall::vmm::drain_pending_destruction();
 }
 

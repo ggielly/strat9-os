@@ -79,6 +79,21 @@ fn log_u32(val: u32) {
     log(s);
 }
 
+/// Logs a duration in microseconds as milliseconds with three decimals
+/// (no truncation of the sub-millisecond part).
+fn log_rtt_us(us: u64) {
+    log_u32((us / 1000) as u32);
+    log(".");
+    let frac = us % 1000;
+    if frac < 100 {
+        log("0");
+    }
+    if frac < 10 {
+        log("0");
+    }
+    log_u32(frac as u32);
+}
+
 /// Implements u32 to str.
 fn u32_to_str(mut val: u32, buf: &mut [u8; 12]) -> &str {
     if val == 0 {
@@ -268,9 +283,10 @@ fn resolve_target<'a>(
 }
 
 fn print_usage() {
-    log("Usage: ping [-6] [-c count] [target] [count]\n");
+    log("Usage: ping [-4|-6] [-c count] [target] [count]\n");
     log("       ping -h | --help\n");
     log("Options:\n");
+    log("  -4           Require IPv4\n");
     log("  -6           Require IPv6\n");
     log("  -c <count>   Send count requests (default: 4)\n");
     log("  -h, --help   Show this help\n");
@@ -379,6 +395,9 @@ fn parse_args_from_stack(argc: usize, argv: *const *const u8) -> PingArgs {
                 print_usage();
                 call::exit(0);
             }
+            "-4" => {
+                family = Some(AddressFamily::Ipv4);
+            }
             "-6" => {
                 family = Some(AddressFamily::Ipv6);
             }
@@ -454,16 +473,11 @@ fn parse_args_from_stack(argc: usize, argv: *const *const u8) -> PingArgs {
 // Ping implementation
 // ===========================================================================
 
-/// ICMP echo request/reply payload passed through the `/net/ping/<ip>` scheme.
-///
-/// Write: seq(u16 LE) + timestamp_ns(u64 LE) + padding(40 bytes) = 50 bytes
-/// Read:  seq(u16 LE) + rtt_us(u64 LE)                           = 10 bytes
-#[repr(C)]
-struct PingRequest {
-    seq: u16,
-    timestamp_ns: u64,
-    payload: [u8; 40],
-}
+// Wire format of the `/net/ping/<ip>` scheme:
+// Write: seq(u16 LE) : strate-net timestamps the request itself.
+// Read:  seq(u16 LE) + rtt_us(u64 LE) = 10 bytes.
+// A padded `#[repr(C)]` request struct used to be sent as raw bytes, which
+// read uninitialised padding. Only the sequence number is consumed.
 
 /// Entry point: captures the initial RSP (= SysV stack pointer) and calls
 /// `start_impl`. Using a naked function guarantees that no prologue has
@@ -560,25 +574,14 @@ extern "C" fn start_impl(initial_sp: *const u64) -> ! {
     let mut total_rtt_us: u64 = 0;
 
     for seq in 0..args.count {
-        // Build the request payload
-        let ts = clock_ns();
-        let req = PingRequest {
-            seq: seq as u16,
-            timestamp_ns: ts,
-            payload: [0xAA; 40],
-        };
-        let req_bytes = unsafe {
-            core::slice::from_raw_parts(
-                &req as *const PingRequest as *const u8,
-                core::mem::size_of::<PingRequest>(),
-            )
-        };
+        // Build the request payload: only the sequence number is consumed.
+        let req_bytes = (seq as u16).to_le_bytes();
 
         let mut wrote = false;
         let write_deadline_ns = clock_ns().saturating_add(PING_TIMEOUT_MS * 1_000_000);
         while clock_ns() < write_deadline_ns {
             log("[pt] wr ");
-            if scheme_write_fd(fd, req_bytes).is_ok() {
+            if scheme_write_fd(fd, &req_bytes).is_ok() {
                 wrote = true;
                 log("ok\n");
                 break;
@@ -590,10 +593,10 @@ extern "C" fn start_impl(initial_sp: *const u64) -> ! {
         }
 
         if !wrote {
+            // Nothing left the host: not a transmitted packet.
             log("  Request timeout (write failed): seq=");
             log_u32(seq);
             log("\n");
-            sent += 1;
             continue;
         }
         sent += 1;
@@ -605,23 +608,23 @@ extern "C" fn start_impl(initial_sp: *const u64) -> ! {
             let mut reply_buf = [0u8; 64];
             match scheme_read_fd(fd, &mut reply_buf) {
                 Ok(n) if n >= 10 => {
-                    log("rep\n");
                     // Use the RTT computed by strate-net (accurate ICMP-level timing),
                     // not a local timestamp which would include IPC overhead.
                     let reply_seq = u16::from_le_bytes([reply_buf[0], reply_buf[1]]);
                     let rtt_us =
                         u64::from_le_bytes(reply_buf[2..10].try_into().unwrap_or([0u8; 8]));
-                    let rtt_ms = rtt_us / 1000;
-                    let rtt_frac = (rtt_us % 1000) / 100;
-
+                    if reply_seq != seq as u16 {
+                        // Late reply for an earlier request: consume and drop it.
+                        log("stale ");
+                        continue;
+                    }
+                    log("rep\n");
                     log("  Reply from ");
                     log(target.addr);
                     log(": seq=");
                     log_u32(reply_seq as u32);
                     log(" time=");
-                    log_u32(rtt_ms as u32);
-                    log(".");
-                    log_u32(rtt_frac as u32);
+                    log_rtt_us(rtt_us);
                     log("ms\n");
 
                     received += 1;
@@ -675,13 +678,13 @@ extern "C" fn start_impl(initial_sp: *const u64) -> ! {
     log("\n");
 
     if received > 0 {
-        let avg = total_rtt_us / received as u64;
+        let avg = (total_rtt_us + received as u64 / 2) / received as u64;
         log("rtt min/avg/max = ");
-        log_u32((min_rtt_us / 1000) as u32);
+        log_rtt_us(min_rtt_us);
         log("/");
-        log_u32((avg / 1000) as u32);
+        log_rtt_us(avg);
         log("/");
-        log_u32((max_rtt_us / 1000) as u32);
+        log_rtt_us(max_rtt_us);
         log(" ms\n");
     }
 

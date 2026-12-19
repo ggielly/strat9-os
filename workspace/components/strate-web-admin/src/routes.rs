@@ -31,10 +31,11 @@ use picoserve::{
 
 use crate::{net, sysinfo};
 const ADMIN_TOKEN_PATH: &str = "/initfs/web-admin.token";
-const KILL_RATE_LIMIT_WINDOW_NS: u64 = 10_000_000_000;
-const KILL_RATE_LIMIT_MAX_PER_WINDOW: u32 = 8;
-static KILL_WINDOW_START_NS: AtomicU64 = AtomicU64::new(0);
-static KILL_WINDOW_COUNT: AtomicU32 = AtomicU32::new(0);
+/// Shared budget for every mutating endpoint (kill, graphics open/close).
+const MUTATION_RATE_LIMIT_WINDOW_NS: u64 = 10_000_000_000;
+const MUTATION_RATE_LIMIT_MAX_PER_WINDOW: u32 = 8;
+static MUTATION_WINDOW_START_NS: AtomicU64 = AtomicU64::new(0);
+static MUTATION_WINDOW_COUNT: AtomicU32 = AtomicU32::new(0);
 
 // ---------------------------------------------------------------------------
 // Content types for picoserve responses
@@ -73,18 +74,15 @@ impl picoserve::response::Content for JsonContent {
 }
 
 // ---------------------------------------------------------------------------
-// Helper: JSON response with CORS
+// Helper: JSON response
 // ---------------------------------------------------------------------------
 
 /// Implements json ok.
+///
+/// No `Access-Control-Allow-Origin` header is emitted: the admin API is meant
+/// to be consumed same-origin by the dashboard, so a wildcard would only let
+/// arbitrary web pages read system data from a victim's browser.
 fn json_ok(
-    body: String,
-) -> Response<impl picoserve::response::HeadersIter, impl picoserve::response::Body> {
-    Response::ok(JsonContent(body)).with_header("Access-Control-Allow-Origin", "*")
-}
-
-/// Implements json admin.
-fn json_admin(
     body: String,
 ) -> Response<impl picoserve::response::HeadersIter, impl picoserve::response::Body> {
     Response::ok(JsonContent(body))
@@ -97,16 +95,28 @@ fn admin_token() -> String {
     String::from(trimmed)
 }
 
-/// Implements allow kill now.
-fn allow_kill_now() -> bool {
-    let now = net::clock_gettime_ns();
-    let start = KILL_WINDOW_START_NS.load(Ordering::Relaxed);
-    if now.saturating_sub(start) > KILL_RATE_LIMIT_WINDOW_NS {
-        KILL_WINDOW_START_NS.store(now, Ordering::Relaxed);
-        KILL_WINDOW_COUNT.store(0, Ordering::Relaxed);
+/// Constant-time byte comparison (length is not secret).
+fn ct_eq(provided: &[u8], expected: &[u8]) -> bool {
+    if provided.len() != expected.len() {
+        return false;
     }
-    let prev = KILL_WINDOW_COUNT.fetch_add(1, Ordering::Relaxed);
-    prev < KILL_RATE_LIMIT_MAX_PER_WINDOW
+    let mut diff = 0u8;
+    for i in 0..provided.len() {
+        diff |= provided[i] ^ expected[i];
+    }
+    diff == 0
+}
+
+/// Shared rate limit for mutating endpoints.
+fn allow_mutation_now() -> bool {
+    let now = net::clock_gettime_ns();
+    let start = MUTATION_WINDOW_START_NS.load(Ordering::Relaxed);
+    if now.saturating_sub(start) > MUTATION_RATE_LIMIT_WINDOW_NS {
+        MUTATION_WINDOW_START_NS.store(now, Ordering::Relaxed);
+        MUTATION_WINDOW_COUNT.store(0, Ordering::Relaxed);
+    }
+    let prev = MUTATION_WINDOW_COUNT.fetch_add(1, Ordering::Relaxed);
+    prev < MUTATION_RATE_LIMIT_MAX_PER_WINDOW
 }
 
 struct AdminAuth;
@@ -130,11 +140,8 @@ impl<'r, State> FromRequestParts<'r, State> for AdminAuth {
             .get("authorization")
             .and_then(|v| v.as_str().ok())
             .unwrap_or("");
-        let ok = if let Some(bearer) = provided.strip_prefix("Bearer ") {
-            bearer == expected
-        } else {
-            provided == expected
-        };
+        let candidate = provided.strip_prefix("Bearer ").unwrap_or(provided);
+        let ok = ct_eq(candidate.as_bytes(), expected.as_bytes());
         if ok {
             Ok(Self)
         } else {
@@ -211,21 +218,27 @@ async fn api_graphics_open(
     sid: u32,
     _auth: AdminAuth,
 ) -> Response<impl picoserve::response::HeadersIter, impl picoserve::response::Body> {
-    json_admin(sysinfo::json_graphics_open(sid))
+    if !allow_mutation_now() {
+        return json_ok(String::from(r#"{"ok":false,"error":"rate limit"}"#));
+    }
+    json_ok(sysinfo::json_graphics_open(sid))
 }
 
 async fn api_graphics_close(
     session_id: u64,
     _auth: AdminAuth,
 ) -> Response<impl picoserve::response::HeadersIter, impl picoserve::response::Body> {
-    json_admin(sysinfo::json_graphics_close(session_id))
+    if !allow_mutation_now() {
+        return json_ok(String::from(r#"{"ok":false,"error":"rate limit"}"#));
+    }
+    json_ok(sysinfo::json_graphics_close(session_id))
 }
 
 async fn api_graphics_info(
     session_id: u64,
     _auth: AdminAuth,
 ) -> Response<impl picoserve::response::HeadersIter, impl picoserve::response::Body> {
-    json_admin(sysinfo::json_graphics_info(session_id))
+    json_ok(sysinfo::json_graphics_info(session_id))
 }
 
 /// Implements api all.
@@ -239,10 +252,10 @@ async fn api_kill(
     pid: u32,
     _auth: AdminAuth,
 ) -> Response<impl picoserve::response::HeadersIter, impl picoserve::response::Body> {
-    if !allow_kill_now() {
-        return json_admin(String::from(r#"{"killed":false,"error":"rate limit"}"#));
+    if !allow_mutation_now() {
+        return json_ok(String::from(r#"{"killed":false,"error":"rate limit"}"#));
     }
-    json_admin(sysinfo::json_kill_result(pid))
+    json_ok(sysinfo::json_kill_result(pid))
 }
 
 // ---------------------------------------------------------------------------

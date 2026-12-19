@@ -1412,6 +1412,7 @@ fn load_segment(
 /// *current task* so that each ELF task carries its own copy.  This makes the
 /// trampoline safe under SMP: two tasks can run their trampolines concurrently
 /// on different CPUs without any shared mutable state.
+#[cfg(target_arch = "x86_64")]
 extern "C" fn elf_ring3_trampoline() -> ! {
     use crate::arch::gdt;
     use core::sync::atomic::Ordering;
@@ -1673,6 +1674,88 @@ extern "C" fn elf_ring3_trampoline() -> ! {
             cs      = in(reg) user_cs,
             rip     = in(reg) user_rip,
             arg0    = in(reg) user_arg0,
+            options(noreturn),
+        );
+    }
+}
+
+/// RISC-V variant of the ELF ring-3 trampoline.
+///
+/// Mirrors the x86_64 trampoline: switch to the task's user address space,
+/// pre-fault the entry and stack pages, then `sret` into U-mode with
+/// `a0 = arg0`, `sepc = entry`, `sp = stack top`.
+#[cfg(target_arch = "riscv64")]
+extern "C" fn elf_ring3_trampoline() -> ! {
+    use core::sync::atomic::Ordering;
+
+    let Some(task) = crate::process::scheduler::current_task_clone_spin_debug("ring3_trampoline")
+    else {
+        log::error!("[elf] ring3_trampoline: no current task, aborting");
+        loop {
+            crate::arch::hlt();
+        }
+    };
+    elf_trace!(
+        "[trace][elf] ring3_trampoline enter tid={} name={}",
+        task.id.as_u64(),
+        task.name
+    );
+    task.set_resume_kind(crate::process::task::ResumeKind::IretFrame);
+
+    let user_rip = task.trampoline_entry.load(Ordering::Acquire);
+    let user_rsp = task.trampoline_stack_top.load(Ordering::Acquire);
+    let user_arg0 = task.trampoline_arg0.load(Ordering::Acquire);
+    elf_trace!(
+        "[trace][elf] ring3_trampoline args tid={} rip={:#x} rsp={:#x} arg0={:#x}",
+        task.id.as_u64(),
+        user_rip,
+        user_rsp,
+        user_arg0
+    );
+
+    // Switch to the user address space stored in the task and pre-fault the
+    // entry and stack pages while errors are still reportable.
+    // SAFETY: The address space was set up during task creation and is valid.
+    unsafe {
+        let as_ref = task.process.address_space_arc();
+        as_ref.switch_to();
+        let _ = as_ref.handle_fault(user_rip);
+        let _ = as_ref.handle_fault(user_rsp.wrapping_sub(8));
+    }
+
+    // The next trap will come from U-mode: point stvec at its entry stub.
+    crate::arch::riscv64::trap::prepare_user_entry();
+
+    // sstatus: return to U-mode (SPP = 0), enable interrupts in U-mode
+    // (SPIE = 1), keep FS and the rest of the boot-time configuration.
+    let mut status: usize;
+    unsafe {
+        core::arch::asm!("csrr {}, sstatus", out(reg) status, options(nomem, nostack));
+    }
+    status &= !((1 << 8) | (1 << 1)); // clear SPP, SIE
+    status |= 1 << 5; // SPIE
+
+    elf_trace!(
+        "[elf] PRE-SRET tid={} rip={:#x} rsp={:#x} sstatus={:#x}",
+        task.id.as_u64(),
+        user_rip,
+        user_rsp,
+        status
+    );
+
+    // SAFETY: user mappings are established; sret drops to U-mode and never
+    // returns. t0-t3 are caller-saved temporaries.
+    unsafe {
+        core::arch::asm!(
+            "csrw sepc, t0",
+            "csrw sstatus, t1",
+            "mv a0, t2",
+            "mv sp, t3",
+            "sret",
+            in("t0") user_rip,
+            in("t1") status,
+            in("t2") user_arg0,
+            in("t3") user_rsp,
             options(noreturn),
         );
     }

@@ -78,6 +78,17 @@ pub const fn nice_to_weight(nice: super::nice::Nice) -> u64 {
     NICE_TO_WEIGHT[(nice.value().get() + 20) as usize]
 }
 
+/// Effective CFS weight of a task: its nice weight scaled by the shares of
+/// the silo it belongs to (silo CPU shares).  A task whose silo is not yet
+/// resolved keeps the default shares and therefore the plain nice weight.
+fn effective_weight(task: &Task, nice: super::nice::Nice) -> u64 {
+    let base = nice_to_weight(nice);
+    crate::process::scheduler::silo_cpu::scale_weight(
+        base,
+        crate::process::scheduler::silo_cpu::share_factor(task),
+    )
+}
+
 /// Per-CPU run queue for the Completely Fair Scheduler.
 ///
 /// Uses two `BTreeMap`s for O(log n) operations without allocation on the
@@ -167,7 +178,7 @@ impl SchedClassRq for FairClassRq {
                 return;
             }
 
-            let weight = nice_to_weight(nice);
+            let weight = effective_weight(&task, nice);
             let mut vruntime = task.vruntime();
             if vruntime < self.min_vruntime {
                 vruntime = self.min_vruntime;
@@ -198,10 +209,19 @@ impl SchedClassRq for FairClassRq {
     /// by the number of Fair tasks (typically small).
     fn pick_next(&mut self) -> Option<Arc<Task>> {
         // Check for starved tasks: any task with fair_wait_ticks >= threshold
-        // is boosted ahead of normal vruntime ordering.
+        // is boosted ahead of normal vruntime ordering.  Tasks whose silo is
+        // throttled (CPU bandwidth quota exhausted) are skipped until the
+        // next period replenishes the budget.
         let mut starved_key: Option<(u64, u64)> = None;
         let mut starved_wait: u64 = 0;
+        let mut first_allowed: Option<(u64, u64)> = None;
         for (&key, (task, _)) in self.entities.iter() {
+            if crate::process::scheduler::silo_cpu::task_throttled(task) {
+                continue;
+            }
+            if first_allowed.is_none() {
+                first_allowed = Some(key);
+            }
             let wait = task.fair_wait_ticks.load(Ordering::Relaxed);
             if wait >= FAIR_STARVATION_THRESHOLD_TICKS && wait > starved_wait {
                 starved_key = Some(key);
@@ -212,9 +232,8 @@ impl SchedClassRq for FairClassRq {
         let key = if let Some(sk) = starved_key {
             sk
         } else {
-            // Normal path: pick minimum vruntime.
-            let (&k, _) = self.entities.iter().next()?;
-            k
+            // Normal path: pick minimum vruntime among allowed tasks.
+            first_allowed?
         };
 
         let (task, weight) = self.entities.remove(&key)?;
@@ -236,7 +255,7 @@ impl SchedClassRq for FairClassRq {
             return true;
         }
         if let super::SchedPolicy::Fair(nice) = task.sched_policy() {
-            let weight = nice_to_weight(nice);
+            let weight = effective_weight(task, nice);
             let delta_vruntime = if weight == 0 {
                 0
             } else {
@@ -251,6 +270,11 @@ impl SchedClassRq for FairClassRq {
                 Some(lv) => vruntime.min(lv),
                 None => vruntime,
             };
+
+            // Silo CPU bandwidth exhausted: preempt until replenished.
+            if crate::process::scheduler::silo_cpu::task_throttled(task) {
+                return true;
+            }
 
             // No other runnable task : keep running.
             if leftmost_vruntime.is_none() {
