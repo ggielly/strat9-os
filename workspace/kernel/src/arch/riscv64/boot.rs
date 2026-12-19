@@ -1384,6 +1384,12 @@ fn initialize_memory_allocator(
         unsafe { ptr::read_volatile(ptr::addr_of!(riscv_kernel_start) as *const u64) };
     let kernel_end = unsafe { ptr::read_volatile(ptr::addr_of!(riscv_kernel_end) as *const u64) };
     protected[1] = Some((kernel_start, kernel_end.saturating_sub(kernel_start)));
+    // Everything below the kernel image belongs to the firmware/bootloader
+    // (OpenSBI lives at the start of RAM and protects itself with PMP).
+    // S-mode must never hand it to the allocators.
+    if kernel_start > ram_start {
+        protected[2] = Some((ram_start, kernel_start - ram_start));
+    }
     crate::memory::boot_alloc::set_protected_ranges(&protected);
     super::serial::_print(format_args!("[strat9] initializing boot allocator\r\n"));
     crate::memory::boot_alloc::init_boot_allocator(&boot_regions[..count]);
@@ -1540,11 +1546,36 @@ fn initialize_memory_allocator(
             .find(|info| info.device_id == super::virtio_blk::VIRTIO_BLK_DEVICE_ID)
         {
             Some(info) => match super::virtio_blk::VirtioBlk::new(info) {
-                Ok(block) => super::serial::_print(format_args!(
-                    "[strat9] virtio-blk ready: {} sectors ({} MiB)\r\n",
-                    block.capacity_sectors(),
-                    block.capacity_sectors() / 2048
-                )),
+                Ok(mut block) => {
+                    super::serial::_print(format_args!(
+                        "[strat9] virtio-blk ready: {} sectors ({} MiB)\r\n",
+                        block.capacity_sectors(),
+                        block.capacity_sectors() / 2048
+                    ));
+                    if block.capacity_sectors() == 0 {
+                        super::serial::_print(format_args!(
+                            "[strat9] virtio-blk: no media, sector 0 not read\r\n"
+                        ));
+                    } else {
+                        // Proof of life: read sector 0 (non-fatal on error).
+                        let mut sector = [0u8; 512];
+                        match block.read_sectors(0, &mut sector) {
+                            Ok(()) => {
+                                let word = u32::from_le_bytes([
+                                    sector[0], sector[1], sector[2], sector[3],
+                                ]);
+                                super::serial::_print(format_args!(
+                                    "[strat9] virtio-blk sector0: first byte={:#04x} first word={:#010x}\r\n",
+                                    sector[0], word
+                                ));
+                            }
+                            Err(error) => super::serial::_print(format_args!(
+                                "[strat9] virtio-blk sector0 read failed: {}\r\n",
+                                error
+                            )),
+                        }
+                    }
+                }
                 Err(error) => super::serial::_print(format_args!(
                     "[strat9] virtio-blk unavailable: {}\r\n",
                     error

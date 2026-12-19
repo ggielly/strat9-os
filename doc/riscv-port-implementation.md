@@ -16,12 +16,27 @@
 - **R2 traps / timer / paging : fait**, avec deux écarts par rapport au plan :
   pagination **Sv39** (`satp` mode 8) au lieu de Sv48, et **PLIC minimal**
   (pas de MSI/IMSIC). Timer via SBI, TLB via `sfence.vma`.
-- **R3 ring 3 : partiel, en cours.** Context switch coopératif et tâche noyau
-  coopérative fonctionnels ; il manque l'entrée `ecall` U-mode, l'ELF
-  `EM_RISCV` (le loader n'accepte que `EM_X86_64`) et le crate userspace
-  `strat9_syscall` est encore en asm x86 (`syscall`).
-- **R4–R6 : non commencés.** virtio-MMIO seulement découvert, pas de SMP/IPI,
-  pas de framebuffer (stubs no-op).
+- **R3 ring 3 : code en place, non exercé de bout en bout.** Le kernel boote
+  désormais jusqu'à l'idle loop sur QEMU virt : scheduler initialisé, switch de
+  contexte coopératif avec sauvegarde FP (F/D), première tâche noyau et reprise
+  d'idle vérifiées. Le chemin U-mode est implémenté : entrée de trap U séparée
+  (bascule de pile via `sscratch`, frame complet), dispatch `ecall` vers
+  `syscall::dispatch`, retour `sret` (`sepc += 4`), loader ELF acceptant
+  `EM_RISCV`, ABI userspace `ecall` (a7/a0-a6) dans `components/syscall`, et
+  `SignalFrame` RISC-V. Il manque : une tâche user réelle de bout en bout
+  (l'`AddressSpace` user reste de forme x86 (clone PML4 haut), donc la moitié
+  basse Sv39 userspace n'est pas encore intégrée), et la livraison de signaux
+  sur retour d'IRQ. Une première tentative de smoke test U-mode (`sret` vers
+  une page user, `ecall(getpid)`, sortie de tâche) a révélé une récursion de
+  traps dans l'entrée U (frame sauvegardé incohérent, `sscratch`/pile noyau) :
+  elle a été retirée et devra être reprise avec l'intégration de l'espace
+  d'adressage user.
+- **R4–R6 : partiels.** Au niveau drivers, sur QEMU virt : PLIC complète
+  (priorités/enable/claim/complete par contexte S-mode), virtio-MMIO en
+  transport legacy (v1) et moderne (v2), virtio-blk (lecture/écriture de
+  secteurs), virtio-rng, RTC goldfish, PCI ECAM (découverte + config
+  read/write). Ces drivers sont sondés au boot (logs série). Restent : SMP/IPI,
+  intégration bloc au VFS, réseau virtio, framebuffer virtio-gpu.
 
 **Décisions techniques actées :**
 - **Sv39 plutôt que Sv48** : `arch/riscv64/paging.rs` utilise `satp` mode 8

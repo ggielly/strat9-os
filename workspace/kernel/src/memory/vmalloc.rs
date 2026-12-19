@@ -69,7 +69,16 @@ use core::{
 // Arena constants =====================================================
 
 /// Base virtual address of the vmalloc arena.
-/// Placed at 0xffffc000_0000_0000 : well above the HHDM direct map.
+///
+/// x86_64 (Sv48/Sv57 capable) places it at 0xffffc000_0000_0000 : well above
+/// the HHDM direct map.  riscv64 runs Sv39 (39-bit VA), whose high half starts
+/// at 0xffff_ffc0_0000_0000; the x86 base is not canonical there and would trap
+/// on access.  The riscv base is the first canonical high-half address, below
+/// the kernel's own high-half slot, and does not overlap the identity HHDM.
+#[cfg(target_arch = "riscv64")]
+pub const VMALLOC_VIRT_START: u64 = 0xffff_ffc0_0000_0000;
+/// Base virtual address of the vmalloc arena (see the riscv64 variant).
+#[cfg(not(target_arch = "riscv64"))]
 pub const VMALLOC_VIRT_START: u64 = 0xffff_c000_0000_0000;
 
 /// Total size of the vmalloc arena: 1 GiB.

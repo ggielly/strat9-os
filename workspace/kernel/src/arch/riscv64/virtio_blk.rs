@@ -63,8 +63,8 @@ pub struct VirtioBlk {
 impl VirtioBlk {
     /// Initialize queue 0 of a virtio-blk MMIO device.
     pub fn new(info: &MmioDeviceInfo) -> Result<Self, &'static str> {
-        if info.version < 2 {
-            return Err("virtio-blk: modern MMIO transport required");
+        if info.version < 1 || info.version > 2 {
+            return Err("virtio-blk: unsupported MMIO transport version");
         }
         if info.device_id != VIRTIO_BLK_DEVICE_ID {
             return Err("virtio-blk: not a block device");
@@ -74,7 +74,7 @@ impl VirtioBlk {
             return Err("virtio-blk: queue unavailable");
         }
         let queue = SplitVirtqueue::new(info.queue_num_max.min(VIRTQ_MAX_SIZE as u32) as u16)?;
-        setup_queue(info.base, QUEUE_INDEX, &queue)?;
+        setup_queue(info.base, QUEUE_INDEX, &queue, info.version)?;
         let scratch = DmaBuffer::alloc(SCRATCH_SIZE)
             .map_err(|_| "virtio-blk: request buffer allocation failed")?;
         let capacity_sectors = read_config_u32(info.base, VIRTIO_BLK_CONFIG_CAPACITY) as u64

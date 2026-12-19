@@ -311,8 +311,15 @@ impl AddressSpace {
     /// # Safety
     /// Must be called exactly once, during single-threaded init, after paging is initialized.
     pub unsafe fn new_kernel() -> Self {
-        let (level_4_frame, _flags) = Cr3::read();
-        let cr3_phys = level_4_frame.start_address();
+        #[cfg(target_arch = "x86_64")]
+        let cr3_phys = {
+            let (level_4_frame, _flags) = Cr3::read();
+            level_4_frame.start_address()
+        };
+        #[cfg(target_arch = "riscv64")]
+        let cr3_phys = crate::arch::xshim::PhysAddr::new(
+            crate::arch::riscv64::paging::root_physical_address(),
+        );
         let l4_table_virt = VirtAddr::new(crate::memory::phys_to_virt(cr3_phys.as_u64()));
 
         log::info!(
@@ -2073,6 +2080,27 @@ impl AddressSpace {
     /// The caller must ensure this address space's page tables are valid and
     /// that the kernel half is correctly mapped.
     pub unsafe fn switch_to(&self) {
+        #[cfg(target_arch = "riscv64")]
+        {
+            // Sv39: satp = mode(8) << 60 | root PPN. Skip if already active.
+            let mut satp: u64;
+            core::arch::asm!("csrr {0}, satp", out(reg) satp, options(nostack));
+            let current_root = (satp & ((1u64 << 44) - 1)) << 12;
+            if current_root == self.cr3_phys.as_u64() {
+                return;
+            }
+            let new_satp = (8u64 << 60) | (self.cr3_phys.as_u64() >> 12);
+            core::arch::asm!(
+                "csrw satp, {0}",
+                "sfence.vma",
+                in(reg) new_satp,
+                options(nostack)
+            );
+            return;
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        {
         let (current_frame, _) = Cr3::read();
         if current_frame.start_address() == self.cr3_phys {
             return; // Already active : skip to avoid TLB flush.
@@ -2086,6 +2114,7 @@ impl AddressSpace {
             crate::e9_println!("C");
             Cr3::write(frame, Cr3Flags::empty());
             crate::e9_println!("c");
+        }
         }
     }
 

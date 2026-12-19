@@ -37,8 +37,8 @@ pub struct VirtioRng {
 impl VirtioRng {
     /// Initialize queue 0 of a virtio-rng MMIO device.
     pub fn new(info: &MmioDeviceInfo) -> Result<Self, &'static str> {
-        if info.version < 2 {
-            return Err("virtio-rng: modern MMIO transport required");
+        if info.version < 1 || info.version > 2 {
+            return Err("virtio-rng: unsupported MMIO transport version");
         }
         if info.device_id != VIRTIO_RNG_DEVICE_ID {
             return Err("virtio-rng: not an entropy device");
@@ -48,7 +48,7 @@ impl VirtioRng {
             return Err("virtio-rng: queue unavailable");
         }
         let queue = SplitVirtqueue::new(info.queue_num_max.min(VIRTQ_MAX_SIZE as u32) as u16)?;
-        setup_queue(info.base, QUEUE_INDEX, &queue)?;
+        setup_queue(info.base, QUEUE_INDEX, &queue, info.version)?;
         let buffer = DmaBuffer::alloc(ENTROPY_BUFFER_SIZE)
             .map_err(|_| "virtio-rng: entropy buffer allocation failed")?;
         let max_bytes = super::virtio_mmio::read_config_u32(info.base, VIRTIO_RNG_CONFIG_MAX_BYTES);

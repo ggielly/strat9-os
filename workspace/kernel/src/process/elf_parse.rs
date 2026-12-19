@@ -16,6 +16,21 @@ pub const PF_X: u32 = 1;
 pub const PF_W: u32 = 2;
 pub const PF_R: u32 = 4;
 
+// e_machine values (ELF gABI).
+pub const EM_X86_64: u16 = 62;
+pub const EM_RISCV: u16 = 243;
+
+/// ELF machine of the running kernel build.
+///
+/// The kernel only ever executes user images built for its own
+/// architecture, so the loader accepts exactly one `e_machine`:
+/// `EM_RISCV` on riscv64, `EM_X86_64` everywhere else (x86_64 kernel and
+/// the host-side fuzz harness).
+#[cfg(target_arch = "riscv64")]
+pub const NATIVE_ELF_MACHINE: u16 = EM_RISCV;
+#[cfg(not(target_arch = "riscv64"))]
+pub const NATIVE_ELF_MACHINE: u16 = EM_X86_64;
+
 /// Maximum virtual address we accept for user-space mappings.
 ///
 /// Strat9 userspace components are statically linked (no-pie) at ET_EXEC
@@ -35,6 +50,11 @@ pub const USER_ADDR_MAX: u64 = u64::MAX;
 /// `USER_ADDR_MAX` spans the whole 64-bit range (user components live in the
 /// higher half here), so it cannot reject non-canonical addresses by itself.
 /// A canonical address has bits 63:47 all equal to bit 47.
+///
+/// NOTE: this is the x86_64 canonical rule. The riscv64 port uses Sv39 (39-bit
+/// virtual addresses); the helper stays architecture-neutral because it is
+/// shared with the host-side fuzz harness, and the Sv39 range is enforced by
+/// the riscv paging backend when the address space is built.
 #[inline]
 pub fn is_canonical(addr: u64) -> bool {
     let hi = addr >> 47;
@@ -72,8 +92,21 @@ pub struct Elf64Phdr {
 /// Parse and validate the ELF64 file header from raw bytes.
 ///
 /// Uses `xmas-elf` for magic/class/machine/version validation, then copies
-/// the fields we need into a local `Copy` struct.
+/// the fields we need into a local `Copy` struct. The accepted `e_machine`
+/// is the one of the running kernel build ([`NATIVE_ELF_MACHINE`]).
 pub fn parse_header(data: &[u8]) -> Result<Elf64Header, &'static str> {
+    parse_header_with_machine(data, NATIVE_ELF_MACHINE)
+}
+
+/// Parse and validate the ELF64 file header, requiring `expected_machine`.
+///
+/// Split from [`parse_header`] so the machine check can be exercised for
+/// every supported architecture from the host-side fuzz harness, whichever
+/// architecture the host itself is.
+pub fn parse_header_with_machine(
+    data: &[u8],
+    expected_machine: u16,
+) -> Result<Elf64Header, &'static str> {
     let elf = xmas_elf::ElfFile::new(data).map_err(|e| {
         log::error!("[elf] xmas_elf::ElfFile::new failed: {:?}", e);
         "Invalid ELF header"
@@ -81,14 +114,19 @@ pub fn parse_header(data: &[u8]) -> Result<Elf64Header, &'static str> {
 
     let hdr = elf.header.pt2;
 
-    // Reject non-x86_64 binaries early.
+    // Reject binaries built for another architecture early.
+    // Compare the raw e_machine field: it is the authority, and it keeps
+    // this check independent of the xmas-elf `Machine` enum coverage.
     let machine = hdr.machine().as_machine();
-    if machine != xmas_elf::header::Machine::X86_64 {
+    let raw_machine = u16::from_le_bytes([data[18], data[19]]);
+    if raw_machine != expected_machine {
         log::error!(
-            "[elf] Rejecting binary: machine={:?} (expected X86_64)",
-            machine
+            "[elf] Rejecting binary: machine={:?} (e_machine={}), expected e_machine={}",
+            machine,
+            raw_machine,
+            expected_machine
         );
-        return Err("Not an x86_64 ELF binary");
+        return Err("Unsupported ELF machine");
     }
 
     // Type: executable or shared object (PIE/static PIE)

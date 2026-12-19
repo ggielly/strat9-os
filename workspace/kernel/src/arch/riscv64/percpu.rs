@@ -18,6 +18,14 @@ struct PerCpu {
     signal_pending: AtomicU64,
 }
 
+/// Byte offsets used by `boot/trap64.S` to reach the per-CPU stack pointers
+/// from the `sscratch` pointer. Kept in sync with the `PerCpu` layout by the
+/// assertions below (the assembly loads with 12-bit signed offsets).
+pub const KERNEL_RSP_OFFSET: usize = core::mem::offset_of!(PerCpu, kernel_rsp);
+pub const TRAP_STACK_TOP_OFFSET: usize = core::mem::offset_of!(PerCpu, trap_stack_top);
+const _: () = assert!(KERNEL_RSP_OFFSET % 8 == 0 && KERNEL_RSP_OFFSET < 2048);
+const _: () = assert!(TRAP_STACK_TOP_OFFSET % 8 == 0 && TRAP_STACK_TOP_OFFSET < 2048);
+
 impl PerCpu {
     const fn new() -> Self {
         Self {

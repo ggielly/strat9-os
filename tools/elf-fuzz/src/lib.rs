@@ -24,8 +24,8 @@ pub fn run(data: &[u8]) {
 mod tests {
     use super::{
         elf_parse::{
-            compute_load_bounds, is_canonical, parse_header, program_headers, Elf64Phdr, ET_EXEC,
-            PF_R, PF_W, PF_X, PT_LOAD,
+            compute_load_bounds, is_canonical, parse_header, parse_header_with_machine,
+            program_headers, Elf64Phdr, ET_EXEC, NATIVE_ELF_MACHINE, PF_R, PF_W, PF_X, PT_LOAD,
         },
         run,
     };
@@ -94,6 +94,31 @@ mod tests {
         assert_eq!(compute_load_bounds(&phdrs), Ok((0x40_1000, 0x402000)));
 
         run(&elf);
+    }
+
+    #[test]
+    fn machine_check_follows_requested_arch() {
+        use super::elf_parse::{EM_RISCV, EM_X86_64};
+
+        // The harness host is x86_64: the native check expects EM_X86_64.
+        let mut elf = build_test_elf();
+        assert_eq!(NATIVE_ELF_MACHINE, EM_X86_64);
+        assert!(parse_header(&elf).is_ok());
+
+        // A RISC-V image is rejected by the native check...
+        elf[18..20].copy_from_slice(&EM_RISCV.to_le_bytes());
+        assert!(parse_header(&elf).is_err());
+
+        // ...but accepted when the riscv64 kernel is the one loading it.
+        let header =
+            parse_header_with_machine(&elf, EM_RISCV).expect("EM_RISCV must parse on riscv64");
+        assert_eq!(header.e_entry, 0x40_0000);
+        let phdrs: Vec<_> = program_headers(&elf, &header).collect();
+        assert_eq!(compute_load_bounds(&phdrs), Ok((0x40_1000, 0x402000)));
+
+        // And vice versa: an x86_64 image is not accepted as RISC-V.
+        let elf = build_test_elf();
+        assert!(parse_header_with_machine(&elf, EM_RISCV).is_err());
     }
 
     #[test]

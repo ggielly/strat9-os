@@ -6,7 +6,9 @@
 //! Supports :
 //!   - ET_EXEC
 //!   - ET_DYN (PIE/static-PIE)
-//!   - ELF64 little-endian x86_64 binaries.
+//!   - ELF64 little-endian images built for the running kernel's
+//!     architecture (x86_64 or riscv64, see
+//!     [`elf_parse::NATIVE_ELF_MACHINE`]).
 //!
 //!
 //! Does not support (or need future fix) :
@@ -33,8 +35,8 @@ use alloc::{sync::Arc, vec::Vec};
 
 pub use super::elf_parse::USER_ADDR_MAX;
 use super::elf_parse::{
-    compute_load_bounds, is_canonical, parse_header, program_headers, Elf64Header, Elf64Phdr,
-    ET_DYN, ET_EXEC, PF_R, PF_W, PF_X, PT_LOAD,
+    compute_load_bounds, is_canonical, parse_header, parse_header_with_machine, program_headers,
+    Elf64Header, Elf64Phdr, ET_DYN, ET_EXEC, NATIVE_ELF_MACHINE, PF_R, PF_W, PF_X, PT_LOAD,
 };
 use crate::{
     capability::Capability,
@@ -1664,10 +1666,84 @@ extern "C" fn elf_ring3_trampoline() -> ! {
 
 /// RISC-V variant of the ELF ring-3 trampoline.
 ///
-/// User-mode entry is not supported by the RISC-V port yet.
+/// Mirrors the x86_64 trampoline: switch to the task's user address space,
+/// pre-fault the entry and stack pages, then `sret` into U-mode with
+/// `a0 = arg0`, `sepc = entry`, `sp = stack top`.
 #[cfg(target_arch = "riscv64")]
 extern "C" fn elf_ring3_trampoline() -> ! {
-    panic!("RISC-V ELF user trampoline is not implemented")
+    use core::sync::atomic::Ordering;
+
+    let Some(task) = crate::process::scheduler::current_task_clone_spin_debug("ring3_trampoline")
+    else {
+        log::error!("[elf] ring3_trampoline: no current task, aborting");
+        loop {
+            crate::arch::hlt();
+        }
+    };
+    elf_trace!(
+        "[trace][elf] ring3_trampoline enter tid={} name={}",
+        task.id.as_u64(),
+        task.name
+    );
+    task.set_resume_kind(crate::process::task::ResumeKind::IretFrame);
+
+    let user_rip = task.trampoline_entry.load(Ordering::Acquire);
+    let user_rsp = task.trampoline_stack_top.load(Ordering::Acquire);
+    let user_arg0 = task.trampoline_arg0.load(Ordering::Acquire);
+    elf_trace!(
+        "[trace][elf] ring3_trampoline args tid={} rip={:#x} rsp={:#x} arg0={:#x}",
+        task.id.as_u64(),
+        user_rip,
+        user_rsp,
+        user_arg0
+    );
+
+    // Switch to the user address space stored in the task and pre-fault the
+    // entry and stack pages while errors are still reportable.
+    // SAFETY: The address space was set up during task creation and is valid.
+    unsafe {
+        let as_ref = task.process.address_space_arc();
+        as_ref.switch_to();
+        let _ = as_ref.handle_fault(user_rip);
+        let _ = as_ref.handle_fault(user_rsp.wrapping_sub(8));
+    }
+
+    // The next trap will come from U-mode: point stvec at its entry stub.
+    crate::arch::riscv64::trap::prepare_user_entry();
+
+    // sstatus: return to U-mode (SPP = 0), enable interrupts in U-mode
+    // (SPIE = 1), keep FS and the rest of the boot-time configuration.
+    let mut status: usize;
+    unsafe {
+        core::arch::asm!("csrr {}, sstatus", out(reg) status, options(nomem, nostack));
+    }
+    status &= !((1 << 8) | (1 << 1)); // clear SPP, SIE
+    status |= 1 << 5; // SPIE
+
+    elf_trace!(
+        "[elf] PRE-SRET tid={} rip={:#x} rsp={:#x} sstatus={:#x}",
+        task.id.as_u64(),
+        user_rip,
+        user_rsp,
+        status
+    );
+
+    // SAFETY: user mappings are established; sret drops to U-mode and never
+    // returns. t0-t3 are caller-saved temporaries.
+    unsafe {
+        core::arch::asm!(
+            "csrw sepc, t0",
+            "csrw sstatus, t1",
+            "mv a0, t2",
+            "mv sp, t3",
+            "sret",
+            in("t0") user_rip,
+            in("t1") status,
+            in("t2") user_arg0,
+            in("t3") user_rsp,
+            options(noreturn),
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2252,6 +2328,7 @@ fn load_elf_task_inner(
         home_cpu: core::sync::atomic::AtomicUsize::new(usize::MAX),
         last_cpu: core::sync::atomic::AtomicUsize::new(usize::MAX),
         affinity_mask: core::sync::atomic::AtomicU64::new(0),
+        silo_id: core::sync::atomic::AtomicU32::new(0),
         vruntime: core::sync::atomic::AtomicU64::new(0),
         fair_rq_generation: core::sync::atomic::AtomicU64::new(0),
         fair_on_rq: core::sync::atomic::AtomicBool::new(false),
@@ -2619,6 +2696,18 @@ pub fn run_loader_selftests() -> Result<(), &'static str> {
         parse_header(&elf).is_err(),
         "foreign machine must be rejected"
     );
+    // The machine check is per-arch: the same image is accepted when the
+    // RISC-V kernel is the loader, and rejected when x86_64 is requested.
+    check!(
+        parse_header_with_machine(&elf, 243).is_err(),
+        "EM_AARCH64 must be rejected as RISC-V too"
+    );
+    let mut elf = build_test_elf();
+    elf[18..20].copy_from_slice(&243u16.to_le_bytes()); // EM_RISCV
+    check!(
+        parse_header_with_machine(&elf, 243).is_ok(),
+        "EM_RISCV must parse when RISC-V is requested"
+    );
 
     let mut elf = build_test_elf();
     elf[16] = 1; // ET_REL
@@ -2683,7 +2772,7 @@ fn build_test_elf() -> Vec<u8> {
     elf[5] = 1; // little endian
     elf[6] = 1; // EV_CURRENT
     elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
-    elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    elf[18..20].copy_from_slice(&NATIVE_ELF_MACHINE.to_le_bytes());
     elf[20..24].copy_from_slice(&1u32.to_le_bytes());
     elf[24..32].copy_from_slice(&0x40_0000u64.to_le_bytes()); // e_entry
     elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
