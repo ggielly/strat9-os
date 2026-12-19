@@ -730,6 +730,7 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
         }
     }
     // DEBUG: dump regions 0..6 on the E9 port (raw, no format_args).
+    #[cfg(target_arch = "x86_64")]
     {
         let mut i = 0usize;
         while i < regions.len().min(16) {
@@ -960,7 +961,7 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
     // environment (see `/boot/strat9.cfg`). Selected before any framebuffer
     // access so `serial` never touches the panel and `lite` skips the
     // decorative boot art.
-    let console_mode = arch::x86_64::vga::select_console_mode(&args);
+    let console_mode = arch::vga::select_console_mode(&args);
     serial_println!(
         "[init] Console mode: {} (console.mode={})",
         console_mode.as_str(),
@@ -970,7 +971,7 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
     // Framebuffer is often backed by MMIO memory outside RAM (e.g. around 0xFDxxxxxx),
     // or sometimes at the very end of RAM that might be missed by the bootloader's initial map.
     // Explicitly map its full range in HHDM for all later graphics access.
-    if console_mode != arch::x86_64::vga::ConsoleMode::Serial
+    if console_mode != arch::vga::ConsoleMode::Serial
         && args.framebuffer_addr != 0
         && args.framebuffer_stride != 0
         && args.framebuffer_height != 0
@@ -1592,7 +1593,8 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
         crate::debug_cfg::set_vga_debug_live(false);
         // One full viewport pass reclaims any text damage left pending by the
         // live path now that the buffered console owns the screen.
-        crate::arch::x86_64::vga::with_writer(|w| w.render_viewport_full());
+        #[cfg(target_arch = "x86_64")]
+    crate::arch::x86_64::vga::with_writer(|w| w.render_viewport_full());
     }
     #[cfg(feature = "selftest")]
     {

@@ -122,10 +122,15 @@ const OFF_USER_SS: usize = offset_of!(ForkUserContext, user_ss);
 extern "C" fn fork_child_start(ctx_ptr: u64) -> ! {
     let boxed = unsafe { Box::from_raw(ctx_ptr as *mut ForkUserContext) };
     let ctx = *boxed;
+    // On RISC-V the trap vector must point at the U-mode entry before the
+    // first `sret` to userspace (stvec is otherwise still the S-mode entry).
+    #[cfg(target_arch = "riscv64")]
+    crate::arch::riscv64::trap::prepare_user_entry();
     unsafe { fork_iret_from_ctx(&ctx as *const ForkUserContext) }
 }
 
 /// Performs the fork iret from ctx operation.
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 unsafe extern "C" fn fork_iret_from_ctx(_ctx: *const ForkUserContext) -> ! {
     core::arch::naked_asm!(
@@ -183,6 +188,41 @@ unsafe extern "C" fn fork_iret_from_ctx(_ctx: *const ForkUserContext) -> ! {
         off_user_rflags = const OFF_USER_RFLAGS,
         off_user_rsp = const OFF_USER_RSP,
         off_user_ss = const OFF_USER_SS,
+    );
+}
+
+/// RISC-V variant: enter U-mode with `sret` at the forked user context.
+///
+/// The x86 segment selectors have no RISC-V equivalent and are ignored;
+/// RFLAGS.IF is mapped onto `sstatus.SPIE`. The child returns 0 in a0.
+#[cfg(target_arch = "riscv64")]
+#[unsafe(naked)]
+unsafe extern "C" fn fork_iret_from_ctx(_ctx: *const ForkUserContext) -> ! {
+    core::arch::naked_asm!(
+        // a0 = ctx. Map RFLAGS.IF (bit 9) onto sstatus.SPIE (bit 5).
+        "ld t0, {off_user_rflags}(a0)",
+        "srli t0, t0, 9",
+        "andi t0, t0, 1",
+        "slli t0, t0, 5",
+        // sstatus: SPP = 0 (return to U-mode), SPIE = previous IF.
+        "csrr t1, sstatus",
+        "li t2, -257", // ~(1 << 8)
+        "and t1, t1, t2",
+        "li t2, -33", // ~(1 << 5)
+        "and t1, t1, t2",
+        "or t1, t1, t0",
+        "csrw sstatus, t1",
+        // No interrupt window between here and sret: SIE is cleared and
+        // sret itself restores it from SPIE in U-mode.
+        "csrci sstatus, 0x2",
+        "ld t1, {off_user_rip}(a0)",
+        "csrw sepc, t1",
+        "ld sp, {off_user_rsp}(a0)",
+        "li a0, 0", // fork() returns 0 in the child
+        "sret",
+        off_user_rip = const OFF_USER_RIP,
+        off_user_rsp = const OFF_USER_RSP,
+        off_user_rflags = const OFF_USER_RFLAGS,
     );
 }
 

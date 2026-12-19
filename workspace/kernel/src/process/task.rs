@@ -366,11 +366,6 @@ pub struct Task {
     /// CPUs in this mask but does not hard-restrict (falls back to any
     /// CPU if no affinity-eligible CPU has capacity).
     pub affinity_mask: AtomicU64,
-    /// Silo this task belongs to (`0` = unresolved / no silo).
-    /// Filled lazily by the scheduler's silo CPU accounting from a safe point
-    /// (never while a scheduler lock is held), then read lock-free by the pick
-    /// path to apply silo CPU shares and quota throttling.
-    pub silo_id: AtomicU32,
     /// Virtual runtime for CFS
     pub vruntime: AtomicU64,
     /// Monotonic token identifying the currently valid FAIR runqueue entry.
@@ -1200,7 +1195,6 @@ impl Task {
             home_cpu: AtomicUsize::new(usize::MAX),
             last_cpu: AtomicUsize::new(usize::MAX),
             affinity_mask: AtomicU64::new(0),
-            silo_id: AtomicU32::new(0),
             vruntime: AtomicU64::new(0),
             fair_rq_generation: AtomicU64::new(0),
             fair_on_rq: AtomicBool::new(false),
@@ -1288,7 +1282,6 @@ impl Task {
             home_cpu: AtomicUsize::new(usize::MAX),
             last_cpu: AtomicUsize::new(usize::MAX),
             affinity_mask: AtomicU64::new(0),
-            silo_id: AtomicU32::new(0),
             vruntime: AtomicU64::new(0),
             fair_rq_generation: AtomicU64::new(0),
             fair_on_rq: AtomicBool::new(false),

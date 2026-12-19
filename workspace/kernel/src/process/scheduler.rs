@@ -1172,7 +1172,7 @@ fn validate_task_context(task: &Arc<Task>) -> Result<(), &'static str> {
     // This frame is consumed by the kernel's ret-based context switch. Even
     // though low addresses (including 0x2) are canonical x86-64 addresses,
     // they can never be valid return targets for a saved kernel context.
-    if ret_ip < 0xFFFF_8000_0000_0000 {
+    if !crate::profiling::is_kernel_address(ret_ip) {
         return Err("return IP is outside the kernel address space");
     }
 

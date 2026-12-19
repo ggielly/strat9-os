@@ -291,7 +291,7 @@ pub fn account_tick(task: &Task, class: SchedClassId) {
     if class == SchedClassId::Idle {
         return;
     }
-    let Some(silo_id) = crate::silo::try_silo_id_for_task(task.id) else {
+    let Some(silo_id) = crate::silo::try_silo_id_for_task(task) else {
         return;
     };
     // Cached so the pick path can resolve the silo without SILO_MANAGER.

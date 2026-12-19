@@ -56,6 +56,36 @@ pub mod vga {
     pub fn is_available() -> bool {
         false
     }
+    /// Framebuffer console rendering mode (x86-shaped surface).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum ConsoleMode {
+        Full,
+        Lite,
+        Serial,
+    }
+    impl ConsoleMode {
+        pub const fn as_str(self) -> &'static str {
+            match self {
+                ConsoleMode::Full => "full",
+                ConsoleMode::Lite => "lite",
+                ConsoleMode::Serial => "serial",
+            }
+        }
+    }
+    /// riscv64 has no framebuffer console yet: always serial-only.
+    pub fn select_console_mode(_args: &strat9_abi::boot::KernelArgs) -> ConsoleMode {
+        ConsoleMode::Serial
+    }
+    /// True when the console draws the minimal text-only surface.
+    pub fn is_lite() -> bool {
+        true
+    }
+    /// Run `f` with the VGA writer; there is no writer on a serial console.
+    pub fn try_with_writer<R>(
+        _f: impl FnOnce(&mut super::vga_shim::VgaWriterShim) -> R,
+    ) -> Option<R> {
+        None
+    }
     #[allow(non_snake_case)]
     pub struct RgbColor;
     impl RgbColor {
@@ -212,6 +242,8 @@ pub mod vga_shim {
     impl VgaWriterShim {
         pub fn clear(&mut self) {}
         pub fn set_rgb_color(&mut self, _fg: super::vga::RgbColor, _bg: super::vga::RgbColor) {}
+        pub fn write_bytes(&mut self, _s: &str) {}
+        pub fn present_if_due(&mut self, _force: bool) {}
     }
     pub static VGA_WRITER: spin::Mutex<VgaWriterShim> = spin::Mutex::new(VgaWriterShim);
 }
@@ -219,6 +251,10 @@ pub mod vga_shim {
 pub mod vgabuf {
     pub const VGABUF_LINE_LEN: usize = 256;
     pub fn vgabuf_write(_data: &[u8]) {}
+    /// No buffered console render task exists on riscv64.
+    pub fn console_task_active() -> bool {
+        false
+    }
     pub fn vgabuf_flush_to_framebuffer() {}
     pub fn vgabuf_flush_all() {}
 }

@@ -35,6 +35,8 @@
 
 #![allow(dead_code)]
 
+use spin::Mutex;
+
 use crate::{
     arch::{keyboard, mouse},
     sync::SpinLock,
