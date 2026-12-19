@@ -103,11 +103,7 @@ pub fn read_config_u32(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
     let Some(base) = base() else {
         return 0xffff_ffff;
     };
-    let address = base
-        + bus as u64 * ECAM_BUS_STRIDE
-        + device as u64 * ECAM_DEVICE_STRIDE
-        + function as u64 * 0x100
-        + (offset & 0xfc) as u64;
+    let address = config_address(base, bus, device, function, offset & 0xfc);
     unsafe { core::ptr::read_volatile(address as *const u32) }
 }
 
@@ -115,12 +111,33 @@ pub fn write_config_u32(bus: u8, device: u8, function: u8, offset: u8, value: u3
     let Some(base) = base() else {
         return;
     };
-    let address = base
-        + bus as u64 * ECAM_BUS_STRIDE
+    let address = config_address(base, bus, device, function, offset & 0xfc);
+    unsafe { core::ptr::write_volatile(address as *mut u32, value) }
+}
+
+pub fn write_config_u16(bus: u8, device: u8, function: u8, offset: u8, value: u16) {
+    let Some(base) = base() else {
+        return;
+    };
+    let address = config_address(base, bus, device, function, offset & 0xfe);
+    unsafe { core::ptr::write_volatile(address as *mut u16, value) }
+}
+
+pub fn write_config_u8(bus: u8, device: u8, function: u8, offset: u8, value: u8) {
+    let Some(base) = base() else {
+        return;
+    };
+    let address = config_address(base, bus, device, function, offset);
+    unsafe { core::ptr::write_volatile(address as *mut u8, value) }
+}
+
+/// ECAM address of a configuration space register:
+/// `base + bus * 1 MiB + device * 32 KiB + function * 4 KiB + offset`.
+fn config_address(base: u64, bus: u8, device: u8, function: u8, offset: u8) -> u64 {
+    base + bus as u64 * ECAM_BUS_STRIDE
         + device as u64 * ECAM_DEVICE_STRIDE
         + function as u64 * 0x100
-        + (offset & 0xfc) as u64;
-    unsafe { core::ptr::write_volatile(address as *mut u32, value) }
+        + offset as u64
 }
 
 fn base() -> Option<u64> {

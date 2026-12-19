@@ -104,6 +104,7 @@ extern "C" fn fork_child_start(ctx_ptr: u64) -> ! {
 }
 
 /// Performs the fork iret from ctx operation.
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 unsafe extern "C" fn fork_iret_from_ctx(_ctx: *const ForkUserContext) -> ! {
     core::arch::naked_asm!(
@@ -164,6 +165,38 @@ unsafe extern "C" fn fork_iret_from_ctx(_ctx: *const ForkUserContext) -> ! {
     );
 }
 
+/// RISC-V variant: enter U-mode with `sret` at the forked user context.
+///
+/// The x86 segment selectors have no RISC-V equivalent and are ignored;
+/// RFLAGS.IF is mapped onto `sstatus.SPIE`. The child returns 0 in a0.
+#[cfg(target_arch = "riscv64")]
+#[unsafe(naked)]
+unsafe extern "C" fn fork_iret_from_ctx(_ctx: *const ForkUserContext) -> ! {
+    core::arch::naked_asm!(
+        // a0 = ctx. Map RFLAGS.IF (bit 9) onto sstatus.SPIE (bit 5).
+        "ld t0, {off_user_rflags}(a0)",
+        "srli t0, t0, 9",
+        "andi t0, t0, 1",
+        "slli t0, t0, 5",
+        // sstatus: SPP = 0 (return to U-mode), SPIE = previous IF.
+        "csrr t1, sstatus",
+        "li t2, -257", // ~(1 << 8)
+        "and t1, t1, t2",
+        "li t2, -33", // ~(1 << 5)
+        "and t1, t1, t2",
+        "or t1, t1, t0",
+        "csrw sstatus, t1",
+        "ld t1, {off_user_rip}(a0)",
+        "csrw sepc, t1",
+        "ld sp, {off_user_rsp}(a0)",
+        "li a0, 0", // fork() returns 0 in the child
+        "sret",
+        off_user_rip = const OFF_USER_RIP,
+        off_user_rsp = const OFF_USER_RSP,
+        off_user_rflags = const OFF_USER_RFLAGS,
+    );
+}
+
 /// Performs the build child task operation.
 fn build_child_task(
     parent: &Arc<Task>,
@@ -174,7 +207,7 @@ fn build_child_task(
         KernelStack::allocate(Task::DEFAULT_STACK_SIZE).map_err(|_| SyscallError::OutOfMemory)?;
     let context = CpuContext::new(fork_child_start as *const () as u64, &kernel_stack);
 
-    let parent_caps = unsafe { (&*parent.process.capabilities.get()).clone() };
+    let parent_caps = parent.process.capabilities.lock().clone();
     let parent_fd = unsafe { (&*parent.process.fd_table.get()).clone_for_fork() };
     let parent_blocked = parent.blocked_signals.clone();
     let parent_actions: [SigActionData; 64] = unsafe { *parent.process.signal_actions.get() };
@@ -232,7 +265,7 @@ fn build_child_task(
             address_space: crate::process::task::SyncUnsafeCell::new(child_as),
             address_space_lock: crate::sync::SpinLock::new(()),
             fd_table: crate::process::task::SyncUnsafeCell::new(parent_fd),
-            capabilities: crate::process::task::SyncUnsafeCell::new(parent_caps),
+            capabilities: crate::sync::SpinLock::new(parent_caps),
             signal_actions: crate::process::task::SyncUnsafeCell::new(parent_actions),
             brk: core::sync::atomic::AtomicU64::new(
                 parent

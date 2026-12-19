@@ -1,12 +1,20 @@
-#![no_std]
+// `no_std` in production; the unit tests (path formatting, sockaddr
+// marshalling, state transitions) run on the host test harness.
+#![cfg_attr(not(test), no_std)]
 
 use strat9_abi::{flag::posix_oflags_to_strat9, syscall::*};
 use strat9_syscall::{syscall0, syscall1, syscall2, syscall3, syscall4, syscall5, syscall6};
 
+mod errno;
+mod netpath;
+mod poll;
+mod sockaddr;
+mod socket;
+
 // === raw syscall helpers (return i64 for musl C ABI) ===============================
 
 #[inline(always)]
-fn raw0(nr: usize) -> i64 {
+pub(crate) fn raw0(nr: usize) -> i64 {
     unsafe {
         match syscall0(nr) {
             Ok(v) => v as i64,
@@ -16,7 +24,7 @@ fn raw0(nr: usize) -> i64 {
 }
 
 #[inline(always)]
-fn raw1(nr: usize, a1: usize) -> i64 {
+pub(crate) fn raw1(nr: usize, a1: usize) -> i64 {
     unsafe {
         match syscall1(nr, a1) {
             Ok(v) => v as i64,
@@ -26,7 +34,7 @@ fn raw1(nr: usize, a1: usize) -> i64 {
 }
 
 #[inline(always)]
-fn raw2(nr: usize, a1: usize, a2: usize) -> i64 {
+pub(crate) fn raw2(nr: usize, a1: usize, a2: usize) -> i64 {
     unsafe {
         match syscall2(nr, a1, a2) {
             Ok(v) => v as i64,
@@ -36,7 +44,7 @@ fn raw2(nr: usize, a1: usize, a2: usize) -> i64 {
 }
 
 #[inline(always)]
-fn raw3(nr: usize, a1: usize, a2: usize, a3: usize) -> i64 {
+pub(crate) fn raw3(nr: usize, a1: usize, a2: usize, a3: usize) -> i64 {
     unsafe {
         match syscall3(nr, a1, a2, a3) {
             Ok(v) => v as i64,
@@ -46,7 +54,7 @@ fn raw3(nr: usize, a1: usize, a2: usize, a3: usize) -> i64 {
 }
 
 #[inline(always)]
-fn raw4(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> i64 {
+pub(crate) fn raw4(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> i64 {
     unsafe {
         match syscall4(nr, a1, a2, a3, a4) {
             Ok(v) => v as i64,
@@ -56,7 +64,7 @@ fn raw4(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> i64 {
 }
 
 #[inline(always)]
-fn raw5(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> i64 {
+pub(crate) fn raw5(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> i64 {
     unsafe {
         match syscall5(nr, a1, a2, a3, a4, a5) {
             Ok(v) => v as i64,
@@ -66,7 +74,15 @@ fn raw5(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> i64
 }
 
 #[inline(always)]
-fn raw6(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) -> i64 {
+pub(crate) fn raw6(
+    nr: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+) -> i64 {
     unsafe {
         match syscall6(nr, a1, a2, a3, a4, a5, a6) {
             Ok(v) => v as i64,
@@ -125,6 +141,8 @@ const LNR_rt_sigreturn: i64 = 15;
 const LNR_ioctl: i64 = 16;
 const LNR_pread64: i64 = 17;
 const LNR_pwrite64: i64 = 18;
+const LNR_readv: i64 = 19;
+const LNR_writev: i64 = 20;
 const LNR_access: i64 = 21;
 const LNR_pipe: i64 = 22;
 const LNR_sched_yield: i64 = 24;
@@ -176,9 +194,15 @@ const LNR_rt_sigtimedwait: i64 = 128;
 const LNR_rt_sigsuspend: i64 = 130;
 const LNR_sigaltstack: i64 = 131;
 const LNR_pause: i64 = 34;
+const LNR_epoll_create: i64 = 213;
+const LNR_epoll_wait: i64 = 232;
+const LNR_epoll_ctl: i64 = 233;
+const LNR_epoll_pwait: i64 = 281;
+const LNR_epoll_create1: i64 = 291;
 const LNR_socket: i64 = 41;
 const LNR_connect: i64 = 42;
 const LNR_accept: i64 = 43;
+const LNR_accept4: i64 = 288;
 const LNR_sendto: i64 = 44;
 const LNR_recvfrom: i64 = 45;
 const LNR_sendmsg: i64 = 46;
@@ -206,12 +230,14 @@ const LNR_newfstatat: i64 = 262;
 const LNR_unlinkat: i64 = 263;
 const LNR_renameat: i64 = 264;
 const LNR_readlinkat: i64 = 267;
+const LNR_pselect6: i64 = 270;
 const LNR_ppoll: i64 = 271;
 const LNR_set_robust_list: i64 = 273;
 const LNR_get_robust_list: i64 = 274;
 const LNR_arch_prctl: i64 = 158;
 const LNR_faccessat: i64 = 269;
 const LNR_getrandom: i64 = 318;
+const LNR_statx: i64 = 332;
 const LNR_faccessat2: i64 = 439;
 
 // === dispatcher ============================================================
@@ -246,32 +272,74 @@ pub unsafe extern "C" fn strat9_syscall_dispatcher(
     // blocks around the actual `syscall` instruction.  This function is
     // itself declared `unsafe` because it is called from musl C code.
     match n {
-        LNR_read => raw3(SYS_READ, a1u, a2u, a3u),
-        LNR_write => raw3(SYS_WRITE, a1u, a2u, a3u),
+        LNR_read => match socket::read(a1 as i32, a2u, a3u) {
+            Some(r) => r,
+            None => raw3(SYS_READ, a1u, a2u, a3u),
+        },
+        LNR_write => match socket::write(a1 as i32, a2u, a3u) {
+            Some(r) => r,
+            None => raw3(SYS_WRITE, a1u, a2u, a3u),
+        },
+        LNR_readv => match socket::readv(a1 as i32, a2u, a3u) {
+            Some(r) => r,
+            None => -38, // ENOSYS: no generic readv in this shim
+        },
+        LNR_writev => match socket::writev(a1 as i32, a2u, a3u) {
+            Some(r) => r,
+            None => -38, // ENOSYS: no generic writev in this shim
+        },
         LNR_open => {
             // Linux open(path, flags, mode) => Strat9 open(path, flags, mode)
             // Convert POSIX O_* flags to Strat9 OpenFlags
             let sf = posix_oflags_to_strat9(a2 as u32);
             raw3(SYS_OPEN, a1u, sf.bits() as usize, a3u)
         }
-        LNR_close => raw1(SYS_CLOSE, a1u),
+        LNR_close => match socket::close(a1 as i32) {
+            Some(r) => r,
+            None => raw1(SYS_CLOSE, a1u),
+        },
         LNR_lseek => raw3(SYS_LSEEK, a1u, a2u, a3u),
         LNR_pread64 => raw4(SYS_PREAD, a1u, a2u, a3u, a4u),
         LNR_pwrite64 => raw4(SYS_PWRITE, a1u, a2u, a3u, a4u),
-        LNR_fstat => raw2(SYS_FSTAT, a1u, a2u),
+        LNR_fstat => match socket::fstat(a1 as i32, a2u) {
+            Some(r) => r,
+            None => raw2(SYS_FSTAT, a1u, a2u),
+        },
         LNR_stat => raw2(SYS_STAT, a1u, a2u),
         LNR_lstat => raw2(SYS_STAT, a1u, a2u), // no symlinks in Strat9
         LNR_access => raw3(SYS_ACCESS, a1u, a2u, a3u),
         LNR_pipe => raw1(SYS_PIPE, a1u),
-        LNR_dup => raw1(SYS_DUP, a1u),
-        LNR_dup2 => raw2(SYS_DUP2, a1u, a2u),
-        LNR_ioctl => raw3(SYS_IOCTL, a1u, a2u, a3u),
-        LNR_fcntl => raw3(SYS_FCNTL, a1u, a2u, a3u),
+        LNR_dup => match socket::dup(a1 as i32) {
+            Some(r) => r,
+            None => raw1(SYS_DUP, a1u),
+        },
+        LNR_dup2 => match socket::dup2(a1 as i32, a2 as i32) {
+            Some(r) => r,
+            None => raw2(SYS_DUP2, a1u, a2u),
+        },
+        LNR_ioctl => match socket::ioctl(a1 as i32, a2u, a3u) {
+            Some(r) => r,
+            None => raw3(SYS_IOCTL, a1u, a2u, a3u),
+        },
+        LNR_fcntl => match socket::fcntl(a1 as i32, a2u, a3u) {
+            Some(r) => r,
+            None => raw3(SYS_FCNTL, a1u, a2u, a3u),
+        },
         LNR_truncate => raw2(SYS_TRUNCATE, a1u, a2u),
         LNR_ftruncate => raw2(SYS_FTRUNCATE, a1u, a2u),
         LNR_getdents => raw3(SYS_GETDENTS, a1u, a2u, a3u),
-        LNR_poll => raw3(SYS_POLL, a1u, a2u, a3u),
-        LNR_ppoll => raw5(SYS_PPOLL, a1u, a2u, a3u, a4u, a5u),
+        // poll/select are emulated for socket fds (the kernel's poll only
+        // validates fds and ignores the timeout).
+        LNR_poll => poll::poll(a1u, a2u, a3 as i32),
+        LNR_ppoll => poll::ppoll(a1u, a2u, a3u),
+        LNR_pselect6 => poll::pselect6(a1u, a2u, a3u, a4u, a5u, a6u),
+        // musl's fstat goes through statx on targets without a kstat path;
+        // only socket fds are handled here, everything else stays ENOSYS
+        // (the kernel has no statx).
+        LNR_statx => match socket::statx(a1 as i32, a2u, a3 as u32, a5u) {
+            Some(r) => r,
+            None => -38,
+        },
 
         // === *at() syscalls ================================================
         LNR_openat => {
@@ -337,7 +405,15 @@ pub unsafe extern "C" fn strat9_syscall_dispatcher(
         LNR_getpgrp => raw0(SYS_GETPGRP),
         LNR_setsid => raw0(SYS_SETSID),
         LNR_getsid => raw1(SYS_GETSID, a1u),
-        LNR_fork => raw0(SYS_PROC_FORK),
+        LNR_fork => {
+            let r = raw0(SYS_PROC_FORK);
+            if r == 0 {
+                // Child: only one thread exists, a lock held at fork time
+                // would never be released.
+                socket::after_fork_child();
+            }
+            r
+        }
         LNR_execve => raw3(SYS_PROC_EXECVE, a1u, a2u, a3u),
         LNR_wait4 => raw4(SYS_PROC_WAITPID, a1u, a2u, a3u, a4u),
         LNR_uname => raw1(SYS_UNAME, a1u),
@@ -363,7 +439,11 @@ pub unsafe extern "C" fn strat9_syscall_dispatcher(
                 raw5(SYS_THREAD_CREATE, a6u, child_stack, arg, 0, a4u)
             } else {
                 // Fork: clone with no CLONE_THREAD means process creation.
-                raw0(SYS_PROC_FORK)
+                let r = raw0(SYS_PROC_FORK);
+                if r == 0 {
+                    socket::after_fork_child();
+                }
+                r
             };
 
             // Post-syscall flag handling (runs in parent)
@@ -423,25 +503,35 @@ pub unsafe extern "C" fn strat9_syscall_dispatcher(
             }
         }
 
-        // === Networking (Strat9 uses Plan 9-style scheme networking) ===
+        // === Networking over the /net VFS scheme ===========================
         //
-        // When strate-net mounts a Plan 9 /net/tcp scheme, the mapping is:
-        //   LNR_socket   => open("/net/tcp/clone", O_RDWR), read "N", open("/net/tcp/N/data")
-        //   LNR_connect  => write "connect ip!port" to /net/tcp/N/ctl
-        //   LNR_bind     => write "bind ip!port" to /net/tcp/N/ctl
-        //   LNR_listen   => implicit in Plan 9 /net/tcp/N
-        //   LNR_accept   => open("/net/tcp/N/listen") or read from /net/tcp/N/data
-        //   LNR_sendto   => write to /net/tcp/N/data
-        //   LNR_recvfrom => read from /net/tcp/N/data
-        //   LNR_setsockopt / LNR_getsockopt => no-ops or ctl writes
-        //
-        // Until strate-net provides the Plan 9 scheme, return ENOSYS.
-        // The current /dev/net/ scheme provides raw packet I/O only.
-        LNR_socket | LNR_connect | LNR_accept | LNR_sendto | LNR_recvfrom | LNR_sendmsg
-        | LNR_recvmsg | LNR_shutdown | LNR_bind | LNR_listen | LNR_getsockname
-        | LNR_getpeername | LNR_socketpair | LNR_setsockopt | LNR_getsockopt => {
-            -38 // ENOSYS
-        }
+        // /net exposes files (see socket.rs for the full design): socket()
+        // returns a placeholder fd tracked by the shim, and the /net fids
+        // are opened lazily by connect/bind/listen.  read/write/close/dup/
+        // fcntl are intercepted above so the placeholder is never used for
+        // I/O on a socket.
+        LNR_socket => socket::socket(a1 as i32, a2 as i32, a3 as i32),
+        LNR_socketpair => socket::socketpair(a1 as i32, a2 as i32, a3 as i32, a4u),
+        LNR_bind => socket::bind(a1 as i32, a2u, a3 as u32),
+        LNR_connect => socket::connect(a1 as i32, a2u, a3 as u32),
+        LNR_listen => socket::listen(a1 as i32, a2 as i32),
+        LNR_accept => socket::accept(a1 as i32, a2u, a3u, 0),
+        LNR_accept4 => socket::accept(a1 as i32, a2u, a3u, a4 as u32),
+        LNR_sendto => socket::sendto(a1 as i32, a2u, a3u, a4 as u32, a5u, a6 as u32),
+        LNR_recvfrom => socket::recvfrom(a1 as i32, a2u, a3u, a4 as u32, a5u, a6u),
+        LNR_sendmsg => socket::sendmsg(a1 as i32, a2u, a3 as u32),
+        LNR_recvmsg => socket::recvmsg(a1 as i32, a2u, a3 as u32),
+        LNR_shutdown => socket::shutdown(a1 as i32, a2u),
+        LNR_getsockname => socket::getsockname(a1 as i32, a2u, a3u),
+        LNR_getpeername => socket::getpeername(a1 as i32, a2u, a3u),
+        LNR_setsockopt => socket::setsockopt(a1 as i32, a2 as i32, a3 as i32, a4u, a5 as u32),
+        LNR_getsockopt => socket::getsockopt(a1 as i32, a2 as i32, a3 as i32, a4u, a5u),
+
+        // === epoll =========================================================
+        LNR_epoll_create => socket::epoll_create(a1 as i32),
+        LNR_epoll_create1 => socket::epoll_create1(a1 as u32),
+        LNR_epoll_ctl => socket::epoll_ctl(a1 as i32, a2 as i32, a3 as i32, a4u),
+        LNR_epoll_wait | LNR_epoll_pwait => socket::epoll_pwait(a1 as i32, a2u, a3u, a4 as i32),
 
         // === Linux-specific thread init (critical for musl) ===
         LNR_set_tid_address => raw1(SYS_SET_TID_ADDRESS, a1u),

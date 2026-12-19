@@ -13,7 +13,6 @@ use crate::{
 fn resolve_sem(handle: u64, require_write: bool) -> Result<SemId, SyscallError> {
     crate::silo::enforce_cap_for_current_task(handle)?;
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let caps = unsafe { &*task.process.capabilities.get() };
     let required = if require_write {
         CapPermissions {
             read: false,
@@ -31,8 +30,9 @@ fn resolve_sem(handle: u64, require_write: bool) -> Result<SemId, SyscallError> 
             revoke: false,
         }
     };
-    let cap = caps
-        .get_with_permissions(CapId::from_raw(handle), required)
+    let cap = task
+        .process
+        .capability_with_permissions(CapId::from_raw(handle), required)
         .ok_or(SyscallError::PermissionDenied)?;
     if cap.resource_type != ResourceType::Semaphore {
         return Err(SyscallError::BadHandle);
@@ -67,7 +67,7 @@ pub fn sys_sem_create(initial: u64) -> Result<u64, SyscallError> {
             revoke: true,
         },
     );
-    let cap_id = unsafe { (&mut *task.process.capabilities.get()).insert(cap) };
+    let cap_id = task.process.capabilities.lock().insert(cap);
     Ok(cap_id.as_u64())
 }
 
@@ -117,18 +117,20 @@ pub fn sys_sem_post(handle: u64) -> Result<u64, SyscallError> {
 pub fn sys_sem_close(handle: u64) -> Result<u64, SyscallError> {
     crate::silo::enforce_cap_for_current_task(handle)?;
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let caps = unsafe { &mut *task.process.capabilities.get() };
-    let cap = caps
-        .get(CapId::from_raw(handle))
-        .ok_or(SyscallError::BadHandle)?;
-    if cap.resource_type != ResourceType::Semaphore {
-        return Err(SyscallError::BadHandle);
-    }
-    let sem_id = SemId::from_u64(cap.resource as u64);
-
-    let cap = caps
-        .remove(CapId::from_raw(handle))
-        .ok_or(SyscallError::BadHandle)?;
+    let (cap, sem_id) = {
+        let mut caps = task.process.capabilities.lock();
+        let cap_ref = caps
+            .get(CapId::from_raw(handle))
+            .ok_or(SyscallError::BadHandle)?;
+        if cap_ref.resource_type != ResourceType::Semaphore {
+            return Err(SyscallError::BadHandle);
+        }
+        let sem_id = SemId::from_u64(cap_ref.resource as u64);
+        let cap = caps
+            .remove(CapId::from_raw(handle))
+            .ok_or(SyscallError::BadHandle)?;
+        (cap, sem_id)
+    };
 
     crate::capability::release_capability(&cap, Some(task.id));
     let _ = semaphore::destroy_semaphore(sem_id);

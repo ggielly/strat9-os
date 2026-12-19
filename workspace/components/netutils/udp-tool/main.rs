@@ -123,6 +123,22 @@ fn format_src<'a>(src: &[u8; 4], port: u16, out: &'a mut [u8; 64]) -> &'a str {
     core::str::from_utf8(&out[..n]).unwrap_or("0.0.0.0:0")
 }
 
+fn format_src6<'a>(src: &[u8; 16], port: u16, out: &'a mut [u8; 96]) -> &'a str {
+    let n = {
+        let mut w = BufWriter { buf: out, pos: 0 };
+        let _ = write!(w, "[");
+        for (i, group) in src.chunks(2).enumerate() {
+            if i > 0 {
+                let _ = write!(w, ":");
+            }
+            let _ = write!(w, "{:x}", u16::from_be_bytes([group[0], group[1]]));
+        }
+        let _ = write!(w, "]:{}", port);
+        w.pos
+    };
+    core::str::from_utf8(&out[..n]).unwrap_or("[::]:0")
+}
+
 fn dump_payload_ascii<'a>(data: &[u8], out: &'a mut [u8; 96]) -> &'a str {
     let n = data.len().min(out.len());
     for (i, &b) in data.iter().take(n).enumerate() {
@@ -181,29 +197,39 @@ pub extern "C" fn _start() -> ! {
     let mut last_heartbeat = clock_ns();
     let mut rx_buf = [0u8; 512];
     let mut src_txt = [0u8; 64];
+    let mut src6_txt = [0u8; 96];
     let mut ascii = [0u8; 96];
 
     loop {
         match call::read(bind_fd, &mut rx_buf) {
             // Datagram header from /net/udp/bind:
             // [family u8][address 16 bytes][port u16 BE][payload...]
-            Ok(n) if n >= 19 && rx_buf[0] == 4 => {
-                let src = [rx_buf[1], rx_buf[2], rx_buf[3], rx_buf[4]];
+            // The header is 19 bytes for both IPv4 and IPv6.
+            Ok(n) if n >= 19 => {
                 let src_port = u16::from_be_bytes([rx_buf[17], rx_buf[18]]);
                 let payload = &rx_buf[19..n];
 
-                log("[udp-tool] rx from ");
-                log(format_src(&src, src_port, &mut src_txt));
+                match rx_buf[0] {
+                    4 => {
+                        let src = [rx_buf[1], rx_buf[2], rx_buf[3], rx_buf[4]];
+                        log("[udp-tool] rx from ");
+                        log(format_src(&src, src_port, &mut src_txt));
+                    }
+                    6 => {
+                        let mut src = [0u8; 16];
+                        src.copy_from_slice(&rx_buf[1..17]);
+                        log("[udp-tool] rx from ");
+                        log(format_src6(&src, src_port, &mut src6_txt));
+                    }
+                    _ => continue,
+                }
                 log(" | ");
                 log(dump_payload_ascii(payload, &mut ascii));
                 log("\n");
 
-                // Echo payload to sender via scheme path.
-                let reply_path = ip_to_path(&src, src_port, &mut path_buf);
-                if let Ok(fd) = open_rw(reply_path) {
-                    let _ = call::write(fd, payload);
-                    let _ = call::close(fd);
-                }
+                // Echo through the bound endpoint: strate-net remembers the
+                // peer of the last datagram, so no per-datagram connect/close.
+                let _ = call::write(bind_fd, payload);
             }
             Ok(_) => {
                 // Ignore short frame.

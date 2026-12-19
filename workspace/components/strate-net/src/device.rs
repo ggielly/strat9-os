@@ -12,10 +12,29 @@ pub(crate) const MAX_FRAME_SIZE: usize = 1514;
 
 static RX_ERR_LOG_BUDGET: AtomicUsize = AtomicUsize::new(64);
 static TX_ERR_LOG_BUDGET: AtomicUsize = AtomicUsize::new(64);
+static RX_FRAME_COUNT: AtomicUsize = AtomicUsize::new(0);
+static RX_ERR_COUNT: AtomicUsize = AtomicUsize::new(0);
 static TX_SUCCESS_COUNT: AtomicUsize = AtomicUsize::new(0);
 static TX_DROP_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 const NET_SEND_RETRY_LIMIT: usize = 8;
+
+/// Snapshot of the device-level counters, exposed through `/net/stats`.
+pub(crate) struct DeviceStats {
+    pub(crate) rx_frames: usize,
+    pub(crate) rx_errors: usize,
+    pub(crate) tx_frames: usize,
+    pub(crate) tx_drops: usize,
+}
+
+pub(crate) fn device_stats() -> DeviceStats {
+    DeviceStats {
+        rx_frames: RX_FRAME_COUNT.load(Ordering::Relaxed),
+        rx_errors: RX_ERR_COUNT.load(Ordering::Relaxed),
+        tx_frames: TX_SUCCESS_COUNT.load(Ordering::Relaxed),
+        tx_drops: TX_DROP_COUNT.load(Ordering::Relaxed),
+    }
+}
 
 pub(crate) struct Strat9NetDevice;
 
@@ -27,10 +46,12 @@ impl Device for Strat9NetDevice {
         let mut buf = [0u8; MAX_FRAME_SIZE];
         match net_recv(&mut buf) {
             Ok(n) if n > 0 => {
+                RX_FRAME_COUNT.fetch_add(1, Ordering::Relaxed);
                 let len = core::cmp::min(n, MAX_FRAME_SIZE);
                 Some((Strat9RxToken { buf, len }, Strat9TxToken))
             }
             Err(e) => {
+                RX_ERR_COUNT.fetch_add(1, Ordering::Relaxed);
                 if e.to_errno() != 11 && RX_ERR_LOG_BUDGET.load(Ordering::Relaxed) > 0 {
                     RX_ERR_LOG_BUDGET.fetch_sub(1, Ordering::Relaxed);
                     log_errno("[strate-net] net_recv errno=", e);

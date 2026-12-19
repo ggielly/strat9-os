@@ -1440,10 +1440,10 @@ pub(crate) fn cleanup_task_resources(task: &Arc<Task>) {
 
     unsafe {
         (&mut *task.process.fd_table.get()).close_all();
-        let capabilities = (&mut *task.process.capabilities.get()).take_all();
-        for capability in &capabilities {
-            crate::capability::release_capability(capability, Some(task.id));
-        }
+    }
+    let capabilities = task.process.capabilities.lock().take_all();
+    for capability in &capabilities {
+        crate::capability::release_capability(capability, Some(task.id));
     }
 
     let as_ref = task.process.address_space_arc();

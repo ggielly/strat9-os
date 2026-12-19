@@ -62,14 +62,37 @@ impl core::fmt::Write for BufWriter<'_> {
     }
 }
 
-/// Read a scheme file and return how many bytes were read into `buf`.
+/// Read a whole scheme file (short reads are retried) and return how many
+/// bytes were stored in `buf`.
 fn scheme_read(path: &str, buf: &mut [u8]) -> Result<usize, ()> {
     let fd = call::openat(-100_i64 as usize, path, 0x1, 0).map_err(|_| ())?; // O_READ
-    let n = call::read(fd as usize, buf).map_err(|_| {
-        let _ = call::close(fd as usize);
-    })?;
+    let mut total = 0usize;
+    let mut retries = 0u32;
+    loop {
+        if total >= buf.len() {
+            break;
+        }
+        match call::read(fd as usize, &mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                retries = 0;
+            }
+            Err(e) if e.to_errno() == 11 => {
+                retries += 1;
+                if retries > 50 {
+                    break;
+                }
+                let _ = call::sched_yield();
+            }
+            Err(_) => {
+                let _ = call::close(fd as usize);
+                return Err(());
+            }
+        }
+    }
     let _ = call::close(fd as usize);
-    Ok(n)
+    Ok(total)
 }
 
 /// Implements sleep ms.
@@ -86,6 +109,23 @@ fn sleep_ms(ms: u64) {
 /// Returns whether unconfigured.
 fn is_unconfigured(data: &[u8]) -> bool {
     data.starts_with(b"0.0.0.0") || data.starts_with(b"169.254.")
+}
+
+/// Returns whether an IPv6 address is usable (not unspecified, not a bare
+/// link-local address).  Plain string check: no IPv6 parser is linked here.
+fn ipv6_configured(data: &[u8]) -> bool {
+    let s = core::str::from_utf8(data).unwrap_or("").trim();
+    let addr = s.split('/').next().unwrap_or("").trim();
+    if addr.is_empty() || addr == "::" {
+        return false;
+    }
+    let b = addr.as_bytes();
+    // fe80::/10 (link-local): fe8x, fe9x, feax, febx.
+    let is_link_local = b.len() >= 3
+        && b[0].eq_ignore_ascii_case(&b'f')
+        && b[1].eq_ignore_ascii_case(&b'e')
+        && matches!(b[2].to_ascii_lowercase(), b'8' | b'9' | b'a' | b'b');
+    !is_link_local
 }
 
 /// Implements cidr to netmask.
@@ -132,53 +172,71 @@ fn cidr_to_netmask(prefix_str: &str) -> Option<[u8; 20]> {
 const BOOT_RETRIES: usize = 10;
 const POLL_INTERVAL_MS: u64 = 500;
 const BACKGROUND_POLL_INTERVAL_MS: u64 = 1000;
+/// Give up after roughly ten minutes without any configuration instead of
+/// probing forever.
+const BACKGROUND_MAX_POLLS: usize = 600;
 
 #[unsafe(no_mangle)]
 /// Implements start.
 pub extern "C" fn _start() -> ! {
     log("[dhcp-client] Waiting for DHCP configuration via /net scheme...\n");
 
-    let mut ip_buf = [0u8; 64];
-    let mut gw_buf = [0u8; 64];
-    let mut route_buf = [0u8; 64];
-    let mut dns_buf = [0u8; 96];
-    let mut retries = 0;
-    let mut background_mode = false;
+    let mut ip_buf = [0u8; 128];
+    let mut gw_buf = [0u8; 128];
+    let mut route_buf = [0u8; 128];
+    let mut dns_buf = [0u8; 192];
+    let mut ip6_buf = [0u8; 64];
+    let mut gw6_buf = [0u8; 64];
+    let mut retries = 0usize;
+    let mut background_polls = 0usize;
 
     loop {
         // Try to read the IP address from the network strate
-        let ip_n = match scheme_read("/net/ip", &mut ip_buf) {
-            Ok(n) => n,
-            Err(_) => {
-                if retries == 0 {
-                    log("[dhcp-client] /net not available yet, retrying...\n");
-                }
-                retries += 1;
-                if retries >= BOOT_RETRIES {
-                    if !background_mode {
-                        log("[dhcp-client] /net not ready yet; keeping background probe alive\n");
-                        background_mode = true;
-                    }
-                    sleep_ms(BACKGROUND_POLL_INTERVAL_MS);
-                    continue;
-                }
-                sleep_ms(POLL_INTERVAL_MS);
-                continue;
-            }
-        };
+        let ip_n = scheme_read("/net/ip", &mut ip_buf).unwrap_or(0);
 
-        if ip_n == 0 || is_unconfigured(&ip_buf[..ip_n]) {
-            retries += 1;
-            if retries >= BOOT_RETRIES {
-                if !background_mode {
-                    log("[dhcp-client] DHCP not ready during boot window; keeping background probe alive\n");
-                    background_mode = true;
-                }
-                sleep_ms(BACKGROUND_POLL_INTERVAL_MS);
-                continue;
+        if ip_n > 0 && !is_unconfigured(&ip_buf[..ip_n]) {
+            break;
+        }
+
+        // IPv6-only configuration: IPv4 can stay 0.0.0.0 while a global
+        // IPv6 address is already configured.
+        let ip6_n = scheme_read("/net/ip6/address", &mut ip6_buf).unwrap_or(0);
+        if ip6_n > 0 && ipv6_configured(&ip6_buf[..ip6_n]) {
+            let gw6_n = scheme_read("/net/ip6/gateway", &mut gw6_buf).unwrap_or(0);
+            log("\n");
+            log("============================================================\n");
+            log("  Network configuration (IPv6, no IPv4 address)\n");
+            log("------------------------------------------------------------\n");
+            log("  Address : ");
+            log(core::str::from_utf8(&ip6_buf[..ip6_n]).unwrap_or("").trim());
+            log("\n  Gateway : ");
+            if gw6_n > 0 {
+                log(core::str::from_utf8(&gw6_buf[..gw6_n]).unwrap_or("").trim());
+            } else {
+                log("(none)");
+            }
+            log("\n");
+            log("============================================================\n");
+            log("[dhcp-client] Done (IPv6-only).\n");
+            call::exit(0);
+        }
+
+        retries += 1;
+        if retries >= BOOT_RETRIES {
+            if retries == BOOT_RETRIES {
+                log("[dhcp-client] DHCP not ready during boot window; keeping background probe alive\n");
+            }
+            background_polls += 1;
+            if background_polls >= BACKGROUND_MAX_POLLS {
+                log("[dhcp-client] giving up: no IPv4/IPv6 configuration after extended wait\n");
+                call::exit(1);
+            }
+            sleep_ms(BACKGROUND_POLL_INTERVAL_MS);
+        } else {
+            if retries == 1 {
+                log("[dhcp-client] /net not available yet, retrying...\n");
             }
             sleep_ms(POLL_INTERVAL_MS);
-            continue;
         }
 
         let gw_n = scheme_read("/net/gateway", &mut gw_buf).unwrap_or(0);

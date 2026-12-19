@@ -31,6 +31,11 @@ use crate::{
 };
 use alloc::{sync::Arc, vec::Vec};
 
+pub use super::elf_parse::USER_ADDR_MAX;
+use super::elf_parse::{
+    compute_load_bounds, is_canonical, parse_header, program_headers, Elf64Header, Elf64Phdr,
+    ET_DYN, ET_EXEC, PF_R, PF_W, PF_X, PT_LOAD,
+};
 use crate::{
     capability::Capability,
     memory::address_space::{AddressSpace, VmaBacking, VmaFlags, VmaPageSize, VmaType},
@@ -39,6 +44,11 @@ use crate::{
         TaskId, TaskPriority, TaskState,
     },
 };
+
+// `elf_parse` is shared with the host fuzz harness: it must stay free of
+// `crate::` paths. This compile-time assertion keeps its address limit in sync
+// with the kernel user-space end (`u64::MAX` today).
+const _: () = assert!(USER_ADDR_MAX == crate::memory::userslice::USER_SPACE_END);
 
 macro_rules! elf_trace {
     ($($arg:tt)*) => {
@@ -53,17 +63,11 @@ macro_rules! elf_trace {
 // ELF64 constants (relocation & dynamic tags : not covered by xmas-elf)
 // ---------------------------------------------------------------------------
 
-const ET_EXEC: u16 = 2;
-const ET_DYN: u16 = 3;
-const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 const PT_INTERP: u32 = 3;
 const PT_TLS: u32 = 7;
 const PT_GNU_STACK: u32 = 0x6474_e551;
 const PT_GNU_RELRO: u32 = 0x6474_e552;
-const PF_X: u32 = 1;
-const PF_W: u32 = 2;
-const PF_R: u32 = 4;
 const DT_NULL: i64 = 0;
 const DT_RELA: i64 = 7;
 const DT_RELASZ: i64 = 8;
@@ -87,27 +91,6 @@ const R_X86_64_TPOFF64: u32 = 18;
 const R_X86_64_DTPMOD64: u32 = 16;
 const R_X86_64_DTPOFF64: u32 = 17;
 const R_X86_64_IRELATIVE: u32 = 37;
-
-/// Maximum virtual address we accept for user-space mappings.
-///
-/// Strat9 userspace components are statically linked (no-pie) at ET_EXEC
-/// 0xFFFFFFFF80000000 : the higher-half window. Each user AddressSpace owns
-/// a private copy of the PML4[511] PDP (see address_space::new_user), with
-/// the kernel-image slot removed, so processes can use the full canonical
-/// higher-half range without touching kernel pages. The guard therefore only
-/// rejects non-canonical addresses.
-pub const USER_ADDR_MAX: u64 = crate::memory::userslice::USER_SPACE_END;
-
-/// True if `addr` is a canonical x86_64 virtual address.
-///
-/// `USER_ADDR_MAX` spans the whole 64-bit range (user components live in the
-/// higher half here), so it cannot reject non-canonical addresses by itself.
-/// A canonical address has bits 63:47 all equal to bit 47.
-#[inline]
-fn is_canonical(addr: u64) -> bool {
-    let hi = addr >> 47;
-    hi == 0 || hi == 0x1_FFFF
-}
 
 /// Number of 4 KiB pages for the user stack (16 pages = 64 KiB).
 ///
@@ -159,30 +142,6 @@ pub struct LoadedElfInfo {
 // ELF64 structures for kernel-internal use
 // ---------------------------------------------------------------------------
 
-/// Parsed ELF64 file header (copy-friendly, no borrows).
-#[derive(Debug, Clone, Copy)]
-struct Elf64Header {
-    e_type: u16,
-    e_entry: u64,
-    e_phoff: u64,
-    e_phentsize: u16,
-    e_phnum: u16,
-}
-
-/// Parsed ELF64 program header (copy-friendly, packed for raw byte reading).
-#[repr(C, packed)]
-#[derive(Debug, Clone, Copy)]
-struct Elf64Phdr {
-    p_type: u32,
-    p_flags: u32,
-    p_offset: u64,
-    p_vaddr: u64,
-    p_paddr: u64,
-    p_filesz: u64,
-    p_memsz: u64,
-    p_align: u64,
-}
-
 #[repr(C, packed)]
 #[derive(Debug, Clone, Copy)]
 struct Elf64Dyn {
@@ -207,100 +166,6 @@ struct Elf64Sym {
     st_shndx: u16,
     st_value: u64,
     st_size: u64,
-}
-
-// ---------------------------------------------------------------------------
-// Parsing (uses xmas-elf for header validation)
-// ---------------------------------------------------------------------------
-
-/// Parse and validate the ELF64 file header from raw bytes.
-///
-/// Uses `xmas-elf` for magic/class/machine/version validation, then copies
-/// the fields we need into a local `Copy` struct.
-fn parse_header(data: &[u8]) -> Result<Elf64Header, &'static str> {
-    let elf = xmas_elf::ElfFile::new(data).map_err(|e| {
-        log::error!("[elf] xmas_elf::ElfFile::new failed: {:?}", e);
-        "Invalid ELF header"
-    })?;
-
-    let hdr = elf.header.pt2;
-
-    // Reject non-x86_64 binaries early.
-    let machine = hdr.machine().as_machine();
-    if machine != xmas_elf::header::Machine::X86_64 {
-        log::error!(
-            "[elf] Rejecting binary: machine={:?} (expected X86_64)",
-            machine
-        );
-        return Err("Not an x86_64 ELF binary");
-    }
-
-    // Type: executable or shared object (PIE/static PIE)
-    let e_type = hdr.type_().0;
-    if e_type != ET_EXEC && e_type != ET_DYN {
-        log::error!(
-            "[elf] Rejecting binary: e_type={} (expected ET_EXEC={} or ET_DYN={})",
-            e_type,
-            ET_EXEC,
-            ET_DYN
-        );
-        return Err("Unsupported ELF type (expected ET_EXEC or ET_DYN)");
-    }
-
-    let e_entry = hdr.entry_point();
-    // Entry point must be canonical user space (for ET_DYN this is relative and
-    // validated again after relocation). ET_EXEC with e_entry=0 is handled later.
-    if e_entry >= USER_ADDR_MAX || !is_canonical(e_entry) {
-        return Err("Entry point outside user address range");
-    }
-
-    let e_phentsize = hdr.ph_entry_size();
-    let e_phoff = hdr.ph_offset();
-    let e_phnum = hdr.ph_count();
-
-    // Sanity check program headers.
-    // Compare against our packed Elf64Phdr (56 bytes = standard ELF64), not
-    // xmas_elf::ProgramHeader which may have padding due to #[repr(C)].
-    if e_phentsize as usize != core::mem::size_of::<Elf64Phdr>() {
-        log::error!(
-            "[elf] Rejecting binary: e_phentsize={} expected={}",
-            e_phentsize,
-            core::mem::size_of::<Elf64Phdr>()
-        );
-        return Err("Unexpected phentsize");
-    }
-
-    let ph_end = (e_phoff as usize)
-        .checked_add((e_phnum as usize) * (e_phentsize as usize))
-        .ok_or("Program header table overflows")?;
-    if ph_end > data.len() {
-        return Err("Program headers extend past file");
-    }
-
-    Ok(Elf64Header {
-        e_type,
-        e_entry,
-        e_phoff,
-        e_phentsize,
-        e_phnum,
-    })
-}
-
-/// Iterate over program headers in the ELF.
-fn program_headers<'a>(
-    data: &'a [u8],
-    header: &Elf64Header,
-) -> impl Iterator<Item = Elf64Phdr> + 'a {
-    let phoff = header.e_phoff as usize;
-    let phsize = header.e_phentsize as usize;
-    let phnum = header.e_phnum as usize;
-
-    (0..phnum).map(move |i| {
-        let offset = phoff + i * phsize;
-        // SAFETY: parse_header already validated that all program headers fit
-        // within `data`, and Elf64Phdr is packed (align 1).
-        unsafe { core::ptr::read_unaligned(data.as_ptr().add(offset) as *const Elf64Phdr) }
-    })
 }
 
 /// Collects an exact-size-hint iterator into a `Vec`, failing cleanly on
@@ -467,96 +332,6 @@ fn read_elf_from_vfs(path: &str) -> Result<Vec<u8>, &'static str> {
     }
     let _ = crate::vfs::close(fd);
     Ok(out)
-}
-
-/// Compute total mapped bounds for all PT_LOAD segments.
-///
-/// Validates each PT_LOAD individually (alignment, size, address range) and
-/// additionally enforces, in the spirit of the FreeBSD post-CVE-2018-6924
-/// hardening and the Linux loader, that :
-///   - PT_LOAD `p_vaddr` values appear in strictly non-decreasing order
-///     across the program header table;
-///   - PT_LOAD segments do not overlap in virtual memory after page-alignment
-///     (overlapping segments would alias user pages and produce undefined
-///     behaviour when one is later relaxed via RELRO/mprotect).
-///
-/// Returns the page-aligned `(min_vaddr, max_vaddr)` of the image.
-fn compute_load_bounds(phdrs: &[Elf64Phdr]) -> Result<(u64, u64), &'static str> {
-    let mut min_vaddr = u64::MAX;
-    let mut max_vaddr = 0u64;
-    let mut saw_load = false;
-    // Tracks the end of the last page-aligned segment to detect both
-    // disorder and overlap.  Initialised to 0 (page 0 is never a valid
-    // user-space segment start in our loader), so the first LOAD is always
-    // accepted.
-    let mut last_seg_end_page: u64 = 0;
-
-    for phdr in phdrs {
-        if phdr.p_type != PT_LOAD {
-            continue;
-        }
-        if phdr.p_memsz == 0 {
-            continue;
-        }
-        saw_load = true;
-
-        // W^X: a writable+executable segment is never legitimate in a
-        // userspace image: it would let the loaded binary rewrite its own
-        // code at runtime. The bootloader already rejects this for the
-        // kernel image; enforce the same invariant for user ELFs.
-        if (phdr.p_flags & PF_W) != 0 && (phdr.p_flags & PF_X) != 0 {
-            return Err("PT_LOAD segment is both writable and executable");
-        }
-
-        if phdr.p_memsz < phdr.p_filesz {
-            return Err("PT_LOAD memsz < filesz");
-        }
-
-        // ELF requires p_vaddr % page == p_offset % page for PT_LOAD.
-        if ((phdr.p_vaddr ^ phdr.p_offset) & 0xFFF) != 0 {
-            return Err("PT_LOAD alignment mismatch (vaddr/offset)");
-        }
-
-        let seg_end = phdr
-            .p_vaddr
-            .checked_add(phdr.p_memsz)
-            .ok_or("PT_LOAD vaddr+memsz overflow")?;
-        if seg_end > USER_ADDR_MAX {
-            return Err("PT_LOAD exceeds user address space");
-        }
-        // The CPU cannot access non-canonical addresses, and they would
-        // alias arbitrary PML4 slots in the VMA bookkeeping.
-        if !is_canonical(phdr.p_vaddr) || !is_canonical(seg_end - 1) {
-            return Err("PT_LOAD segment is not in canonical address space");
-        }
-
-        let seg_start_page = phdr.p_vaddr & !0xFFF;
-        let seg_end_page = seg_end
-            .checked_add(0xFFF)
-            .ok_or("PT_LOAD end page overflow")?
-            & !0xFFF;
-
-        // Strictly non-decreasing p_vaddr: reject disorder that would defeat
-        // the linear PT_LOAD scan performed by the loader and the dynamic
-        // linker.  Linux's `load_elf_binary` makes the same assumption.
-        // The first LOAD is allowed to be at any address (last_seg_end_page
-        // starts at 0, a placeholder that no real user segment can reach
-        // because the loader never maps page 0).
-        if last_seg_end_page != 0 {
-            if seg_start_page < last_seg_end_page {
-                return Err("PT_LOAD segments overlap or are out of order");
-            }
-        }
-
-        last_seg_end_page = seg_end_page;
-        min_vaddr = min_vaddr.min(seg_start_page);
-        max_vaddr = max_vaddr.max(seg_end_page);
-    }
-
-    if !saw_load {
-        return Err("ELF has no PT_LOAD segments");
-    }
-    Ok((min_vaddr, max_vaddr))
 }
 
 /// Compute load bias and relocated entry for ET_EXEC / ET_DYN.
@@ -1624,6 +1399,7 @@ fn load_segment(
 /// *current task* so that each ELF task carries its own copy.  This makes the
 /// trampoline safe under SMP: two tasks can run their trampolines concurrently
 /// on different CPUs without any shared mutable state.
+#[cfg(target_arch = "x86_64")]
 extern "C" fn elf_ring3_trampoline() -> ! {
     use crate::arch::gdt;
     use core::sync::atomic::Ordering;
@@ -1884,6 +1660,14 @@ extern "C" fn elf_ring3_trampoline() -> ! {
             options(noreturn),
         );
     }
+}
+
+/// RISC-V variant of the ELF ring-3 trampoline.
+///
+/// User-mode entry is not supported by the RISC-V port yet.
+#[cfg(target_arch = "riscv64")]
+extern "C" fn elf_ring3_trampoline() -> ! {
+    panic!("RISC-V ELF user trampoline is not implemented")
 }
 
 // ---------------------------------------------------------------------------
@@ -2494,7 +2278,7 @@ fn load_elf_task_inner(
     // Seed capabilities into the new task (before scheduling).
     let mut bootstrap_handle: Option<u64> = None;
     if !seed_caps.is_empty() {
-        let caps = unsafe { &mut *task.process.capabilities.get() };
+        let mut caps = task.process.capabilities.lock();
         for cap in seed_caps {
             let id = caps.insert(cap.clone());
             if bootstrap_handle.is_none()

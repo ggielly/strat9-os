@@ -62,6 +62,11 @@ pub fn ticks() -> u64 {
     TICKS.load(Ordering::Acquire)
 }
 
+/// Timebase frequency in Hz, or 0 before [`init`].
+pub fn frequency() -> u64 {
+    FREQUENCY.load(Ordering::Acquire)
+}
+
 pub fn is_apic_timer_active() -> bool {
     false
 }

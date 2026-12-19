@@ -9,12 +9,16 @@ mod content;
 mod device;
 mod icmp;
 mod ip;
-mod ipc;
+mod resolve;
 mod state;
 mod transport;
 mod vfs;
 
-use core::{alloc::Layout, panic::PanicInfo};
+use core::{
+    alloc::Layout,
+    panic::PanicInfo,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use smoltcp::{iface::PollResult, socket::tcp, time::Instant};
 use state::{NetworkStrate, LINGER_TIMEOUT_NS};
 use strate_net::{syscalls::*, IpcMessage, OPCODE_CLOSE, OPCODE_OPEN, OPCODE_READ, OPCODE_WRITE};
@@ -77,11 +81,27 @@ fn log_errno(prefix: &str, err: strate_net::syscalls::Error) {
     }
 }
 
-fn now_instant() -> Instant {
+/// Last successfully read monotonic timestamp.
+///
+/// If the clock syscall ever fails, time must not jump back to zero:
+/// smoltcp timers would then never expire (or expire immediately) and
+/// every deadline computed from the bad value would be wrong. Holding
+/// the last known value keeps time monotonic instead.
+static LAST_NOW_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic nanoseconds, falling back to the last good value.
+pub(crate) fn monotonic_ns() -> u64 {
     match clock_gettime_ns() {
-        Ok(ns) => Instant::from_micros((ns / NANOS_PER_MICRO) as i64),
-        Err(_) => Instant::from_micros(0),
+        Ok(ns) => {
+            LAST_NOW_NS.store(ns, Ordering::Relaxed);
+            ns
+        }
+        Err(_) => LAST_NOW_NS.load(Ordering::Relaxed),
     }
+}
+
+fn now_instant_from_ns(ns: u64) -> Instant {
+    Instant::from_micros((ns / NANOS_PER_MICRO) as i64)
 }
 
 fn sleep_micros(micros: u64) {
@@ -97,43 +117,49 @@ fn sleep_micros(micros: u64) {
 }
 
 impl NetworkStrate {
+    /// Drop lingering sockets whose FIN handshake finished or stalled.
+    fn expire_lingering(&mut self, now_ns: u64) {
+        self.lingering_sockets.retain(|&(handle, closed_ns)| {
+            let state = self.sockets.get::<tcp::Socket>(handle).state();
+            let expired = now_ns.saturating_sub(closed_ns) > LINGER_TIMEOUT_NS;
+            if state == tcp::State::Closed || expired {
+                if state != tcp::State::Closed {
+                    // The peer never completed the close handshake:
+                    // abort instead of leaking the socket forever.
+                    self.sockets.get_mut::<tcp::Socket>(handle).abort();
+                }
+                self.sockets.remove(handle);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
     fn serve(&mut self, port: u64) -> ! {
         log("[strate-net] Starting DHCP...\n");
         self.enable_dhcp();
 
         loop {
-            let now = now_instant();
+            // One clock read per turn: every deadline below is derived
+            // from the same timestamp, and smoltcp gets a consistent
+            // notion of "now" for both polls.
+            let now_ns = monotonic_ns();
+            let now = now_instant_from_ns(now_ns);
+            self.poll_dns(now_ns);
             // Stamp pending pings before both polls so they are never
             // seen as "timed out" with send_ts_ns == 0.
-            let send_ns = clock_gettime_ns().unwrap_or(0);
             for ping in self.pending_pings.iter_mut() {
                 if ping.send_ts_ns == 0 {
-                    ping.send_ts_ns = send_ns;
+                    ping.send_ts_ns = now_ns;
                 }
             }
             let poll_result = self
                 .interface
                 .poll(now, &mut self.device, &mut self.sockets);
 
-            self.process_icmp();
-
-            let now_ns = clock_gettime_ns().unwrap_or(0);
-            self.lingering_sockets.retain(|&(handle, closed_ns)| {
-                let state = self.sockets.get::<tcp::Socket>(handle).state();
-                let expired = now_ns.saturating_sub(closed_ns) > LINGER_TIMEOUT_NS;
-                if state == tcp::State::Closed || expired {
-                    if state != tcp::State::Closed {
-                        // The peer never completed the close handshake:
-                        // abort instead of leaking the socket forever.
-                        self.sockets.get_mut::<tcp::Socket>(handle).abort();
-                    }
-                    self.sockets.remove(handle);
-                    false
-                } else {
-                    true
-                }
-            });
-
+            self.process_icmp(now_ns);
+            self.expire_lingering(now_ns);
             self.process_dhcp();
             self.process_ipv6_slaac();
 
@@ -144,6 +170,7 @@ impl NetworkStrate {
                     break;
                 }
                 got_ipc = true;
+                self.counters.ipc_requests += 1;
                 let reply = match msg.msg_type {
                     OPCODE_OPEN => self.handle_open(&msg),
                     OPCODE_READ => self.handle_read(&msg),
@@ -156,18 +183,18 @@ impl NetworkStrate {
             }
 
             if got_ipc {
-                let now2 = now_instant();
+                let now_ns = monotonic_ns();
+                let now = now_instant_from_ns(now_ns);
                 // Stamp pings queued during IPC before the poll that sends them.
-                let send_ns2 = clock_gettime_ns().unwrap_or(0);
                 for ping in self.pending_pings.iter_mut() {
                     if ping.send_ts_ns == 0 {
-                        ping.send_ts_ns = send_ns2;
+                        ping.send_ts_ns = now_ns;
                     }
                 }
                 let _ = self
                     .interface
-                    .poll(now2, &mut self.device, &mut self.sockets);
-                self.process_icmp();
+                    .poll(now, &mut self.device, &mut self.sockets);
+                self.process_icmp(now_ns);
                 self.process_ipv6_slaac();
             }
 

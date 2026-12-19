@@ -1,14 +1,12 @@
 use smoltcp::{
     socket::{dhcpv4, dns},
-    wire::{DnsQueryType, IpAddress, IpCidr, Ipv4Address, Ipv6Address, Ipv6Cidr},
+    wire::{IpAddress, IpCidr, Ipv4Address, Ipv6Address, Ipv6Cidr},
 };
-use strate_net::syscalls::clock_gettime_ns;
 
 use crate::{
     ip::{
-        broadcast_from_host_prefix, mask_from_prefix, parse_ipv4, parse_ipv6, IpConfig, Ipv6Config,
+        broadcast_from_host_prefix, mask_from_prefix, IpConfig, Ipv6Config,
     },
-    now_instant, sleep_micros,
     state::NetworkStrate,
 };
 
@@ -182,85 +180,6 @@ impl NetworkStrate {
         }
         self.ipv6_config = Some(Ipv6Config { address, gateway });
         self.refresh_dns_servers();
-    }
-
-    pub(crate) fn resolve_hostname_query(
-        &mut self,
-        name: &str,
-        q_type: DnsQueryType,
-    ) -> core::result::Result<IpAddress, i32> {
-        let query = {
-            let cx = self.interface.context();
-            let socket = self.sockets.get_mut::<dns::Socket>(self.dns_handle);
-            match socket.start_query(cx, name, q_type) {
-                Ok(query) => query,
-                Err(_) => return Err(-22),
-            }
-        };
-
-        let deadline_ns = clock_gettime_ns()
-            .unwrap_or(0)
-            .saturating_add(3_000_000_000);
-        loop {
-            let now = now_instant();
-            let _ = self
-                .interface
-                .poll(now, &mut self.device, &mut self.sockets);
-            self.process_dhcp();
-            self.process_ipv6_slaac();
-            self.process_icmp();
-
-            let res = self
-                .sockets
-                .get_mut::<dns::Socket>(self.dns_handle)
-                .get_query_result(query);
-            match res {
-                Ok(addrs) => {
-                    if let Some(addr) = addrs.into_iter().next() {
-                        return Ok(addr);
-                    }
-                    return Err(-2);
-                }
-                Err(dns::GetQueryResultError::Failed) => return Err(-2),
-                Err(dns::GetQueryResultError::Pending) => {
-                    if clock_gettime_ns().unwrap_or(0) >= deadline_ns {
-                        return Err(-110);
-                    }
-                    sleep_micros(10_000);
-                }
-            }
-        }
-    }
-
-    pub(crate) fn resolve_hostname_blocking(
-        &mut self,
-        name: &str,
-    ) -> core::result::Result<IpAddress, i32> {
-        if let Some(ip) = parse_ipv4(name) {
-            return Ok(IpAddress::Ipv4(ip));
-        }
-        if let Some(ip) = parse_ipv6(name) {
-            return Ok(IpAddress::Ipv6(ip));
-        }
-        if self.ip_config.is_none() && self.ipv6_config.is_none() {
-            return Err(-11);
-        }
-
-        let mut last_err = -2;
-        if self.ipv6_config.is_some() {
-            match self.resolve_hostname_query(name, DnsQueryType::Aaaa) {
-                Ok(addr) => return Ok(addr),
-                Err(-2) => {}
-                Err(err) => last_err = err,
-            }
-        }
-        if self.ip_config.is_some() {
-            match self.resolve_hostname_query(name, DnsQueryType::A) {
-                Ok(addr) => return Ok(addr),
-                Err(err) => last_err = err,
-            }
-        }
-        Err(last_err)
     }
 
     pub(crate) fn process_ipv6_slaac(&mut self) {

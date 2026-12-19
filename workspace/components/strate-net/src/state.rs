@@ -6,35 +6,49 @@ use smoltcp::{
     time::Instant,
     wire::{EthernetAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv6Address},
 };
-use strate_net::syscalls::{clock_gettime_ns, getrandom};
+use strate_net::{
+    dns_cache::DnsCache,
+    ports::{alloc_ephemeral_port, EPHEMERAL_COUNT},
+    syscalls::{clock_gettime_ns, getrandom},
+};
 
-use crate::{device::Strat9NetDevice, ip::{link_local_from_mac, IpConfig, Ipv6Config}};
+use crate::{device::Strat9NetDevice, ip::{link_local_from_mac, IpConfig, Ipv6Config}, resolve::DnsQueryState};
 
 pub(crate) const PING_TIMEOUT_NS: u64 = 5_000_000_000;
-/// Entries listed at the root of `/net` (shared by read and readdir).
-pub(crate) const ROOT_ENTRIES: &[&str] = &[
-    "ip",
-    "address",
-    "prefix",
-    "netmask",
-    "broadcast",
-    "gateway",
-    "route",
-    "routes",
-    "dns",
-    "dhcp",
-    "resolve",
-    "ping",
-    "tcp",
-    "udp",
-    "ip6",
-    "ip6/address",
-    "ip6/gateway",
-];
 /// Bound on queued ping replies; oldest are dropped first.
 pub(crate) const MAX_PING_REPLIES: usize = 128;
+/// Bound on in-flight pings: a client may write pings faster than the
+/// peer answers, so the queue must not grow without limit.
+pub(crate) const MAX_PENDING_PINGS: usize = 64;
 /// How long a closed TCP socket may linger before being aborted.
 pub(crate) const LINGER_TIMEOUT_NS: u64 = 60_000_000_000;
+
+/// Idle TCP timeout: aborts half-open handshakes and dead connections.
+pub(crate) const TCP_TIMEOUT: smoltcp::time::Duration = smoltcp::time::Duration::from_secs(60);
+/// Keep-alive interval: probes idle connections so `TCP_TIMEOUT` can fire.
+pub(crate) const TCP_KEEP_ALIVE: smoltcp::time::Duration =
+    smoltcp::time::Duration::from_secs(30);
+/// Hard cap on user-visible TCP connections (each one costs ~32 KiB).
+pub(crate) const MAX_TCP_CONNECTIONS: usize = 32;
+/// Listening sockets behind one `/net/tcp/accept/<port>` handle.
+pub(crate) const TCP_ACCEPT_BACKLOG: usize = 2;
+/// Bound on accept handles (backlog sockets are the expensive part).
+pub(crate) const MAX_TCP_ACCEPTORS: usize = 4;
+/// Buffer sizes for TCP sockets.
+pub(crate) const TCP_BUFFER_SIZE: usize = 16 * 1024;
+
+#[derive(Default)]
+pub(crate) struct NetCounters {
+    pub(crate) ipc_requests: u64,
+    pub(crate) dns_queries: u64,
+    pub(crate) dns_timeouts: u64,
+    pub(crate) dns_failures: u64,
+    pub(crate) pings_sent: u64,
+    pub(crate) ping_timeouts: u64,
+    pub(crate) tcp_accepted: u64,
+    pub(crate) tcp_rejected: u64,
+    pub(crate) accept_recycled: u64,
+}
 
 pub(crate) struct PendingPing {
     pub(crate) seq: u16,
@@ -59,6 +73,10 @@ pub(crate) struct TcpConnState {
     pub(crate) socket: SocketHandle,
     pub(crate) local_port: u16,
     pub(crate) remote: IpEndpoint,
+    /// Set on connections handed out by an accept handle: the acceptor fid
+    /// that owns them until they are adopted. Closing the acceptor closes
+    /// connections that were never adopted.
+    pub(crate) origin: Option<u64>,
 }
 
 #[derive(Copy, Clone)]
@@ -73,6 +91,14 @@ pub(crate) struct UdpConnState {
     pub(crate) socket: SocketHandle,
     pub(crate) local_port: u16,
     pub(crate) remote: IpEndpoint,
+}
+
+/// A `/net/tcp/accept/<port>` handle: a pool of listening sockets on the
+/// same port. smoltcp dispatches a new SYN to the first socket still in
+/// `Listen`, so a pool provides a real backlog (see `transport.rs`).
+pub(crate) struct TcpAcceptorState {
+    pub(crate) port: u16,
+    pub(crate) sockets: alloc::vec::Vec<SocketHandle>,
 }
 
 pub(crate) struct OpenedFile {
@@ -107,11 +133,17 @@ pub(crate) struct NetworkStrate {
     /// against the opener's identity.
     pub(crate) handle_owners: BTreeMap<u64, u64>,
     pub(crate) tcp_listeners: BTreeMap<u64, TcpListenerState>,
+    pub(crate) tcp_acceptors: BTreeMap<u64, TcpAcceptorState>,
     pub(crate) tcp_connections: BTreeMap<u64, TcpConnState>,
     pub(crate) udp_bound: BTreeMap<u64, UdpBoundState>,
     pub(crate) udp_connections: BTreeMap<u64, UdpConnState>,
+    /// Bounded name -> address cache with a fixed TTL.
+    pub(crate) dns_cache: DnsCache<IpAddress>,
+    /// In-flight DNS queries, keyed by the fid that started them.
+    pub(crate) dns_pending: BTreeMap<u64, DnsQueryState>,
     /// Closed TCP sockets still flushing their FIN, with the close timestamp.
     pub(crate) lingering_sockets: alloc::vec::Vec<(SocketHandle, u64)>,
+    pub(crate) counters: NetCounters,
     pub(crate) next_fid: u64,
     pub(crate) ping_ident: u16,
     pub(crate) next_ping_token: u64,
@@ -176,10 +208,14 @@ impl NetworkStrate {
             open_handles: BTreeMap::new(),
             handle_owners: BTreeMap::new(),
             tcp_listeners: BTreeMap::new(),
+            tcp_acceptors: BTreeMap::new(),
             tcp_connections: BTreeMap::new(),
             udp_bound: BTreeMap::new(),
             udp_connections: BTreeMap::new(),
+            dns_cache: DnsCache::new(crate::resolve::DNS_CACHE_CAPACITY),
+            dns_pending: BTreeMap::new(),
             lingering_sockets: alloc::vec::Vec::new(),
+            counters: NetCounters::default(),
             next_fid: 1,
             ping_ident,
             next_ping_token,
@@ -212,6 +248,7 @@ impl NetworkStrate {
     /// True when a TCP socket already owns `port` locally.
     pub(crate) fn tcp_local_port_in_use(&self, port: u16) -> bool {
         self.tcp_listeners.values().any(|state| state.port == port)
+            || self.tcp_acceptors.values().any(|state| state.port == port)
             || self
                 .tcp_connections
                 .values()
@@ -220,16 +257,9 @@ impl NetworkStrate {
 
     /// Allocate an ephemeral TCP local port that is not already in use.
     pub(crate) fn alloc_tcp_ephemeral_port(&self) -> Option<u16> {
-        const BASE: u16 = 49_152;
-        const COUNT: usize = 16_384;
-        let start = (self.next_fid as usize) % COUNT;
-        for step in 0..COUNT {
-            let port = BASE + ((start + step) % COUNT) as u16;
-            if !self.tcp_local_port_in_use(port) {
-                return Some(port);
-            }
-        }
-        None
+        alloc_ephemeral_port((self.next_fid as usize) % EPHEMERAL_COUNT, |port| {
+            self.tcp_local_port_in_use(port)
+        })
     }
 
     pub(crate) fn reset_dhcp_socket(&mut self) {
@@ -264,16 +294,9 @@ impl NetworkStrate {
     }
 
     pub(crate) fn alloc_udp_ephemeral_port(&self) -> Option<u16> {
-        const BASE: u16 = 49_152;
-        const COUNT: usize = 16_384;
-        let start = (self.next_fid as usize) % COUNT;
-        for step in 0..COUNT {
-            let port = BASE + ((start + step) % COUNT) as u16;
-            if !self.udp_port_in_use(port) {
-                return Some(port);
-            }
-        }
-        None
+        alloc_ephemeral_port((self.next_fid as usize) % EPHEMERAL_COUNT, |port| {
+            self.udp_port_in_use(port)
+        })
     }
 
     pub(crate) fn create_udp_socket(

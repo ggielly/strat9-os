@@ -11,6 +11,11 @@
 # To upgrade: bump this date, then run
 #   cargo +<new-date> check --workspace --targets x86_64-unknown-none
 # and confirm the kernel and all drivers build before committing.
+#
+# RISC-V: the riscv64 port builds against the custom target spec
+# targets/riscv64-strat9.json. A custom JSON target cannot be listed in
+# `targets` (only installable builtin targets can), so it is built with
+# `-Z build-std` (plus `-Zjson-target-spec`) via Makefile.riscv instead.
 channel = "nightly-2026-07-20"
 components = ["rust-src", "rustc-dev", "llvm-tools"]
 targets = ["x86_64-unknown-none"]

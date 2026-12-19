@@ -4,7 +4,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
 QEMU_BIN="${QEMU:-qemu-system-riscv64}"
-TARGET="${TARGET:-riscv64imac-unknown-none-elf}"
+# Artifact directory name: cargo uses the target JSON file stem
+# (targets/riscv64-strat9.json -> riscv64-strat9), not the llvm-target.
+TARGET="${TARGET:-riscv64-strat9}"
 KERNEL_ELF="${KERNEL_ELF:-$ROOT_DIR/target/$TARGET/release/kernel}"
 QEMU_LOG="${QEMU_LOG:-$ROOT_DIR/build/qemu-riscv.log}"
 BIOS="${BIOS:-default}"

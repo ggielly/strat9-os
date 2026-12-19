@@ -1,0 +1,9 @@
+[package]
+name = "elf-fuzz"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+log = { version = "0.4", default-features = false }
+xmas-elf = { version = "0.10", default-features = false }

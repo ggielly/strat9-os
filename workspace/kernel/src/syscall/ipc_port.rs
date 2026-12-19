@@ -39,7 +39,7 @@ pub fn sys_ipc_create_port(_flags: u64) -> Result<u64, SyscallError> {
             revoke: false,
         },
     );
-    let cap_id = unsafe { (&mut *task.process.capabilities.get()).insert(cap) };
+    let cap_id = task.process.capabilities.lock().insert(cap);
     Ok(cap_id.as_u64())
 }
 
@@ -47,7 +47,6 @@ pub fn sys_ipc_create_port(_flags: u64) -> Result<u64, SyscallError> {
 pub fn sys_ipc_send(port_handle: u64, msg_ptr: u64) -> Result<u64, SyscallError> {
     silo::enforce_cap_for_current_task(port_handle)?;
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let caps = unsafe { &*task.process.capabilities.get() };
     let required = CapPermissions {
         read: false,
         write: true,
@@ -55,8 +54,9 @@ pub fn sys_ipc_send(port_handle: u64, msg_ptr: u64) -> Result<u64, SyscallError>
         grant: false,
         revoke: false,
     };
-    let cap = caps
-        .get_with_permissions(CapId::from_raw(port_handle), required)
+    let cap = task
+        .process
+        .capability_with_permissions(CapId::from_raw(port_handle), required)
         .ok_or(SyscallError::PermissionDenied)?;
     if cap.resource_type != ResourceType::IpcPort {
         return Err(SyscallError::BadHandle);
@@ -92,7 +92,6 @@ pub fn sys_ipc_send(port_handle: u64, msg_ptr: u64) -> Result<u64, SyscallError>
 pub fn sys_ipc_recv(port_handle: u64, msg_ptr: u64) -> Result<u64, SyscallError> {
     silo::enforce_cap_for_current_task(port_handle)?;
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let caps = unsafe { &*task.process.capabilities.get() };
     let required = CapPermissions {
         read: true,
         write: false,
@@ -100,8 +99,9 @@ pub fn sys_ipc_recv(port_handle: u64, msg_ptr: u64) -> Result<u64, SyscallError>
         grant: false,
         revoke: false,
     };
-    let cap = caps
-        .get_with_permissions(CapId::from_raw(port_handle), required)
+    let cap = task
+        .process
+        .capability_with_permissions(CapId::from_raw(port_handle), required)
         .ok_or(SyscallError::PermissionDenied)?;
     if cap.resource_type != ResourceType::IpcPort {
         return Err(SyscallError::BadHandle);
@@ -119,14 +119,15 @@ pub fn sys_ipc_recv(port_handle: u64, msg_ptr: u64) -> Result<u64, SyscallError>
     if msg.flags != 0 {
         let sender_id = crate::process::TaskId::from_u64(msg.sender);
         let sender = crate::process::get_task_by_id(sender_id).ok_or(SyscallError::BadHandle)?;
-        let sender_caps = unsafe { &mut *sender.process.capabilities.get() };
-        let dup = sender_caps
+        let dup = sender
+            .process
+            .capabilities
+            .lock()
             .duplicate(CapId::from_raw(msg.flags as u64))
             .ok_or(SyscallError::PermissionDenied)?;
 
         let receiver = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-        let receiver_caps = unsafe { &mut *receiver.process.capabilities.get() };
-        let new_id = super::dispatcher::insert_capability_with_retention(receiver_caps, dup)?;
+        let new_id = super::dispatcher::insert_capability_with_retention(&receiver.process, dup)?;
         if new_id.as_u64() > u32::MAX as u64 {
             return Err(SyscallError::InvalidArgument);
         }
@@ -143,7 +144,6 @@ pub fn sys_ipc_recv(port_handle: u64, msg_ptr: u64) -> Result<u64, SyscallError>
 pub fn sys_ipc_try_recv(port_handle: u64, msg_ptr: u64) -> Result<u64, SyscallError> {
     silo::enforce_cap_for_current_task(port_handle)?;
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let caps = unsafe { &*task.process.capabilities.get() };
     let required = CapPermissions {
         read: true,
         write: false,
@@ -151,8 +151,9 @@ pub fn sys_ipc_try_recv(port_handle: u64, msg_ptr: u64) -> Result<u64, SyscallEr
         grant: false,
         revoke: false,
     };
-    let cap = caps
-        .get_with_permissions(CapId::from_raw(port_handle), required)
+    let cap = task
+        .process
+        .capability_with_permissions(CapId::from_raw(port_handle), required)
         .ok_or(SyscallError::PermissionDenied)?;
     if cap.resource_type != ResourceType::IpcPort {
         return Err(SyscallError::BadHandle);
@@ -175,14 +176,15 @@ pub fn sys_ipc_try_recv(port_handle: u64, msg_ptr: u64) -> Result<u64, SyscallEr
     if msg.flags != 0 {
         let sender_id = crate::process::TaskId::from_u64(msg.sender);
         let sender = crate::process::get_task_by_id(sender_id).ok_or(SyscallError::BadHandle)?;
-        let sender_caps = unsafe { &mut *sender.process.capabilities.get() };
-        let dup = sender_caps
+        let dup = sender
+            .process
+            .capabilities
+            .lock()
             .duplicate(CapId::from_raw(msg.flags as u64))
             .ok_or(SyscallError::PermissionDenied)?;
 
         let receiver = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-        let receiver_caps = unsafe { &mut *receiver.process.capabilities.get() };
-        let new_id = super::dispatcher::insert_capability_with_retention(receiver_caps, dup)?;
+        let new_id = super::dispatcher::insert_capability_with_retention(&receiver.process, dup)?;
         if new_id.as_u64() > u32::MAX as u64 {
             return Err(SyscallError::InvalidArgument);
         }
@@ -226,7 +228,7 @@ pub fn sys_ipc_connect(path_ptr: u64, path_len: u64) -> Result<u64, SyscallError
             revoke: false,
         },
     );
-    let cap_id = unsafe { (&mut *task.process.capabilities.get()).insert(cap) };
+    let cap_id = task.process.capabilities.lock().insert(cap);
     Ok(cap_id.as_u64())
 }
 
@@ -234,7 +236,6 @@ pub fn sys_ipc_connect(path_ptr: u64, path_len: u64) -> Result<u64, SyscallError
 pub fn sys_ipc_call(port_handle: u64, msg_ptr: u64) -> Result<u64, SyscallError> {
     silo::enforce_cap_for_current_task(port_handle)?;
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let caps = unsafe { &*task.process.capabilities.get() };
     let required = CapPermissions {
         read: false,
         write: true,
@@ -242,8 +243,9 @@ pub fn sys_ipc_call(port_handle: u64, msg_ptr: u64) -> Result<u64, SyscallError>
         grant: false,
         revoke: false,
     };
-    let cap = caps
-        .get_with_permissions(CapId::from_raw(port_handle), required)
+    let cap = task
+        .process
+        .capability_with_permissions(CapId::from_raw(port_handle), required)
         .ok_or(SyscallError::PermissionDenied)?;
     if cap.resource_type != ResourceType::IpcPort {
         return Err(SyscallError::BadHandle);
@@ -267,8 +269,9 @@ pub fn sys_ipc_call(port_handle: u64, msg_ptr: u64) -> Result<u64, SyscallError>
             grant: true,
             revoke: false,
         };
-        if caps
-            .get_with_permissions(CapId::from_raw(msg.flags as u64), transfer_required)
+        if task
+            .process
+            .capability_with_permissions(CapId::from_raw(msg.flags as u64), transfer_required)
             .is_none()
         {
             return Err(SyscallError::PermissionDenied);
@@ -313,14 +316,15 @@ pub fn sys_ipc_reply(msg_ptr: u64) -> Result<u64, SyscallError> {
     // Handle transfer (only after authorization succeeds).
     if msg.flags != 0 {
         let sender = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-        let sender_caps = unsafe { &mut *sender.process.capabilities.get() };
-        let dup = sender_caps
+        let dup = sender
+            .process
+            .capabilities
+            .lock()
             .duplicate(CapId::from_raw(msg.flags as u64))
             .ok_or(SyscallError::PermissionDenied)?;
 
         let receiver = crate::process::get_task_by_id(target).ok_or(SyscallError::BadHandle)?;
-        let receiver_caps = unsafe { &mut *receiver.process.capabilities.get() };
-        let new_id = super::dispatcher::insert_capability_with_retention(receiver_caps, dup)?;
+        let new_id = super::dispatcher::insert_capability_with_retention(&receiver.process, dup)?;
         if new_id.as_u64() > u32::MAX as u64 {
             return Err(SyscallError::InvalidArgument);
         }
@@ -354,12 +358,12 @@ pub fn sys_ipc_bind_port(
     let path = core::str::from_utf8(&bytes).map_err(SyscallError::from)?;
 
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let caps = unsafe { &*task.process.capabilities.get() };
     // Binding a port into the namespace does not delegate the capability
     // itself, so read+write on the port is what matters (ports created by
     // SYS_IPC_CREATE_PORT are deliberately least-privilege: no grant).
-    let cap = caps
-        .get_with_permissions(
+    let cap = task
+        .process
+        .capability_with_permissions(
             CapId::from_raw(port_handle),
             CapPermissions {
                 read: true,
@@ -408,8 +412,10 @@ pub fn sys_ipc_bind_port(
                 volume_resource,
                 volume_perms,
             );
-            let task_caps = unsafe { &mut *task.process.capabilities.get() };
-            let id = task_caps.insert(volume_cap);
+            let id = {
+                let mut task_caps = task.process.capabilities.lock();
+                task_caps.insert(volume_cap)
+            };
             let _ = silo::register_current_task_granted_resource(
                 ResourceType::Volume,
                 volume_resource,

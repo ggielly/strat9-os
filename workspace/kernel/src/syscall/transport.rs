@@ -67,11 +67,7 @@ pub fn sys_transport_create(dst_silo_val: u64, config_flags: u64) -> Result<u64,
         CapPermissions::read_write(),
     );
 
-    let mut caps = unsafe { (*task.process.capabilities.get()).clone() };
-    let cap_id = caps.insert(cap);
-    unsafe {
-        *task.process.capabilities.get() = caps;
-    }
+    let cap_id = task.process.capabilities.lock().insert(cap);
 
     Ok(cap_id.as_u64())
 }
@@ -79,10 +75,10 @@ pub fn sys_transport_create(dst_silo_val: u64, config_flags: u64) -> Result<u64,
 /// SYS_TRANSPORT_SEND: send a message on a transport handle.
 pub fn sys_transport_send(handle: u64, buf_ptr: u64, buf_len: u64) -> Result<u64, SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let caps = unsafe { &*task.process.capabilities.get() };
 
-    let cap = caps
-        .get_with_permissions(CapId::from_raw(handle), CapPermissions::read_write())
+    let cap = task
+        .process
+        .capability_with_permissions(CapId::from_raw(handle), CapPermissions::read_write())
         .ok_or(SyscallError::BadHandle)?;
 
     if cap.resource_type != ResourceType::IpcTransport {
@@ -112,10 +108,10 @@ pub fn sys_transport_send(handle: u64, buf_ptr: u64, buf_len: u64) -> Result<u64
 /// SYS_TRANSPORT_RECV: receive a message from a transport handle.
 pub fn sys_transport_recv(handle: u64, buf_ptr: u64, buf_len: u64) -> Result<u64, SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let caps = unsafe { &*task.process.capabilities.get() };
 
-    let cap = caps
-        .get_with_permissions(CapId::from_raw(handle), CapPermissions::read_write())
+    let cap = task
+        .process
+        .capability_with_permissions(CapId::from_raw(handle), CapPermissions::read_write())
         .ok_or(SyscallError::BadHandle)?;
 
     if cap.resource_type != ResourceType::IpcTransport {
@@ -151,8 +147,8 @@ pub fn sys_transport_close(handle: u64) -> Result<u64, SyscallError> {
 
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     let cap_id = CapId::from_raw(handle);
-    let caps = unsafe { &mut *task.process.capabilities.get() };
-    if let Some(cap) = caps.remove(cap_id) {
+    let cap = task.process.capabilities.lock().remove(cap_id);
+    if let Some(cap) = cap {
         release_capability(&cap, Some(task.id));
         log::trace!("transport_close: handle={}", handle);
         Ok(0)
@@ -164,10 +160,10 @@ pub fn sys_transport_close(handle: u64) -> Result<u64, SyscallError> {
 /// SYS_TRANSPORT_INFO: query transport level and statistics.
 pub fn sys_transport_info(handle: u64, out_ptr: u64) -> Result<u64, SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let caps = unsafe { &*task.process.capabilities.get() };
 
-    let _cap = caps
-        .get_with_permissions(CapId::from_raw(handle), CapPermissions::read_write())
+    let _cap = task
+        .process
+        .capability_with_permissions(CapId::from_raw(handle), CapPermissions::read_write())
         .ok_or(SyscallError::BadHandle)?;
 
     if out_ptr == 0 {

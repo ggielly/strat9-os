@@ -170,8 +170,16 @@ pub mod rx_status {
 pub mod rx_errors {
     pub const CE: u8 = 1 << 0;
     pub const SE: u8 = 1 << 1;
-    pub const SEQ: u8 = 1 << 3;
-    pub const CPRS: u8 = 1 << 4;
+    /// Sequence error (SDM bit 2).
+    pub const SEQ_ERR: u8 = 1 << 2;
+    /// Carrier extension error (SDM bit 3).
+    pub const CXE: u8 = 1 << 3;
+    /// RX data error (SDM bit 4).
+    pub const RXE: u8 = 1 << 4;
+    /// Legacy name for [`CXE`], kept for source compatibility.
+    pub const SEQ: u8 = CXE;
+    /// Legacy name for [`RXE`], kept for source compatibility.
+    pub const CPRS: u8 = RXE;
     pub const TCPE: u8 = 1 << 5;
     pub const IPE: u8 = 1 << 6;
 }
@@ -182,4 +190,29 @@ pub mod tx_status {
     pub const EC: u8 = 1 << 1;
     pub const LC: u8 = 1 << 2;
     pub const TU: u8 = 1 << 3;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nic_queues::{RxDescriptor, RxRing};
+
+    #[test]
+    #[allow(unused_assignments)]
+    fn rx_ring_volatile_accessors_preserve_descriptor_layout() {
+        let mut mem = [LegacyRxDesc::default(); 2];
+        let mut ring = unsafe { RxRing::new(mem.as_mut_ptr(), 2) };
+
+        ring.setup_desc(0, 0x1234_5678_9ABC_DEF0);
+        assert_eq!(mem[0].addr, 0x1234_5678_9ABC_DEF0);
+        assert_eq!(mem[0].status, 0);
+
+        // Status/length are read back from the same 16-byte wire layout the
+        // device writes.
+        mem[0].status = rx_status::DD;
+        mem[0].length = 0x200;
+        let copy = ring.load(0);
+        assert!(copy.is_done());
+        assert_eq!(copy.packet_length(), 0x200);
+    }
 }

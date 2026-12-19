@@ -1,6 +1,43 @@
 # Strat9-OS — Document d'implémentation du port RISC-V (riscv64, QEMU virt)
 
-> Statut : proposition v1 (analyse statique du code à la date du 2026-08-25).
+## État d'avancement (revue du 2026-12-19)
+
+> La proposition v1 ci-dessous date du 2026-08-25 : son analyse et ses
+> estimations restent la référence, mais ses jalons ont été partiellement
+> réalisés. État factuel à la date de revue :
+
+- **R0 HAL : fait.** La façade `arch/` est en place (`arch/mod.rs`,
+  `facade.rs`, `xshim.rs`) ; il reste ~24 occurrences `x86_64` hors de
+  `arch/` (essentiellement `lib.rs`, `process/`, et des drivers x86-only :
+  AHCI, NVMe, xHCI/UHCI, framebuffer SSE2).
+- **R1 boot / serial / FDT : fait.** Boot S-mode fourni par OpenSBI à
+  `0x80200000` (a0 = hartid, a1 = DTB), serial ns16550a MMIO, parser FDT
+  minimal, `KernelArgs` rempli depuis le DTB.
+- **R2 traps / timer / paging : fait**, avec deux écarts par rapport au plan :
+  pagination **Sv39** (`satp` mode 8) au lieu de Sv48, et **PLIC minimal**
+  (pas de MSI/IMSIC). Timer via SBI, TLB via `sfence.vma`.
+- **R3 ring 3 : partiel, en cours.** Context switch coopératif et tâche noyau
+  coopérative fonctionnels ; il manque l'entrée `ecall` U-mode, l'ELF
+  `EM_RISCV` (le loader n'accepte que `EM_X86_64`) et le crate userspace
+  `strat9_syscall` est encore en asm x86 (`syscall`).
+- **R4–R6 : non commencés.** virtio-MMIO seulement découvert, pas de SMP/IPI,
+  pas de framebuffer (stubs no-op).
+
+**Décisions techniques actées :**
+- **Sv39 plutôt que Sv48** : `arch/riscv64/paging.rs` utilise `satp` mode 8
+  (Sv39 : 3 niveaux, VA 39 bits). Cela suffit au layout kernel/HHDM actuel sur
+  QEMU virt et se valide plus simplement ; Sv48 sera réévalué si le layout
+  d'adresses userspace/silos l'exige.
+- **Cible unifiée `targets/riscv64-strat9.json`** : `Makefile.riscv` et
+  `tools/scripts/run-qemu-riscv.sh` utilisent désormais cette cible custom
+  (`llvm-target` `riscv64-unknown-strat9`, features
+  `+m,+a,+f,+d,+c,+zicsr,+zifencei`, ABI `lp64d`, `panic-strategy`: abort,
+  `max-atomic-width`: 64) au lieu de la cible builtin
+  `riscv64imac-unknown-none-elf` (sans F/D). Le répertoire d'artefacts cargo
+  est `target/riscv64-strat9/` (nom du fichier JSON, pas `llvm-target`).
+  `rust-toolchain.toml` ne peut pas déclarer une cible custom : elle se
+  construit avec `-Z build-std`.
+
 > Périmètre : portage du kernel Bedrock + Silos vers `riscv64` sur QEMU `virt`,
 > avec refactor préalable de la couche arch (`cfg(arch)` + traits communs).
 > Source des estimations : audit ligne par ligne du dépôt (2 agents d'audit + revue manuelle).
@@ -156,47 +193,54 @@ proche de 30–40 sites significatifs.
 
 ### Jalon R0 — Prérequis HAL (x86 inchangé, tout doit continuer à booter)
 Objectif : zéro référence `arch::x86_64` hors de `arch/`.
-1. Créer `kernel/src/arch/mod.rs` façade + traits (voir §2.1).
-2. Migrer les 531 call-sites vers la façade (par domaines : memory, process, ipc, shell, hardware, boot, sync, vfs).
-3. Remplacer les `out 0xE9` épars par macro `debug_putc!` routée via SerialOut.
-4. Isoler les types d'adresses : soit wrapper propre autour de PhysAddr/VirtAddr, soit adopter types maison dans `ostd/mm`.
-5. CI : `make check` sur les deux cfg futurs (x86 vert, riscv peut être feature-gated off).
+> État 2026-12-19 : **fait** (objectif quasi atteint : ~24 occurrences restantes hors `arch/`).
+1. [x] Créer `kernel/src/arch/mod.rs` façade + traits (voir §2.1).
+2. [~] Migrer les 531 call-sites vers la façade (par domaines : memory, process, ipc, shell, hardware, boot, sync, vfs) — reste ~24 occurrences `arch::x86_64` hors `arch/`, surtout drivers x86-only.
+3. [ ] Remplacer les `out 0xE9` épars par macro `debug_putc!` routée via SerialOut — ~54 sites `0xE9` restants.
+4. [x] Isoler les types d'adresses : soit wrapper propre autour de PhysAddr/VirtAddr, soit adopter types maison dans `ostd/mm`.
+5. [~] CI : `make check` sur les deux cfg futurs (x86 vert, riscv peut être feature-gated off) — `make -f Makefile.riscv check` passe (exit 0) sur `riscv64-strat9`.
 
 ### Jalon R1 — Hello world RISC-V (1 hart, serial)
-- Target JSON, toolchain, linker script, stub boot S-mode (`_start` : hartid/DTB, clear BSS, pile, sstatus.FS, saut Rust).
-- Serial ns16550a MMIO (réutiliser uart_16550 en mode MMIO).
-- Panic handler, logger, KernelArgs rempli depuis FDT minimal (mémoire + UART).
-- Livrable : prompt serial sur QEMU virt `-nographic`.
+> État 2026-12-19 : **fait**.
+- [x] Target JSON, toolchain, linker script, stub boot S-mode (`_start` : hartid/DTB, clear BSS, pile, sstatus.FS, saut Rust).
+- [x] Serial ns16550a MMIO (réutiliser uart_16550 en mode MMIO).
+- [x] Panic handler, logger, KernelArgs rempli depuis FDT minimal (mémoire + UART).
+- [x] Livrable : prompt serial sur QEMU virt `-nographic`.
 
 ### Jalon R2 — Traps + timer + paging Sv48
-- stvec + frame de trap complet + dispatch scause.
-- Timer SBI/CLINT, ticks NS_PER_TICK, interruption STIP.
-- Sv48 : map kernel, HHDM, phys_to_virt/virt_to_phys, translate, sfence.vma + TlbOps.
-- Buddy/frame allocator alimentés par la memmap FDT.
-- Livrable : kernel qui tourne avec interruptions timer, page faults dumpés proprement.
+> État 2026-12-19 : **fait**, mais avec Sv39 (satp mode 8) au lieu de Sv48, et PLIC minimal.
+- [x] stvec + frame de trap complet + dispatch scause.
+- [x] Timer SBI/CLINT, ticks NS_PER_TICK, interruption STIP.
+- [~] Sv48 : map kernel, HHDM, phys_to_virt/virt_to_phys, translate, sfence.vma + TlbOps — implémenté en **Sv39** (3 niveaux, VA 39 bits) ; Sv48 reporté si besoin.
+- [x] Buddy/frame allocator alimentés par la memmap FDT.
+- [x] Livrable : kernel qui tourne avec interruptions timer, page faults dumpés proprement.
 
 ### Jalon R3 — Syscalls + Ring 3 (1 silo)
-- ecall entry + sscratch per-cpu, retour sret.
-- Context switch (task.rs) version riscv, FP save/restore (F/D).
-- ELF loader : accepter EM_RISCV, PIE/ASLR OK.
-- Port du crate userspace `strat9_syscall` en `ecall`.
-- Livrable : strate-silo-test ou hello binaire ring-3 qui fait des syscalls.
+> État 2026-12-19 : **partiel, en cours** (switch coopératif + tâche noyau coopérative ; pas encore d'U-mode).
+- [~] ecall entry + sscratch per-cpu, retour sret — `sscratch` per-cpu en place ; entrée `ecall` U-mode manquante (seul l'`ecall` SBI existe).
+- [~] Context switch (task.rs) version riscv, FP save/restore (F/D) — switch coopératif fonctionnel ; pas de préemption timer ni de save/restore FP complet.
+- [ ] ELF loader : accepter EM_RISCV, PIE/ASLR OK — le loader n'accepte encore que `EM_X86_64`.
+- [ ] Port du crate userspace `strat9_syscall` en `ecall` — encore en asm x86 (`syscall`).
+- [ ] Livrable : strate-silo-test ou hello binaire ring-3 qui fait des syscalls.
 
 ### Jalon R4 — IPC + VFS + shell (Chevron sur série)
-- Port trampolines n3.rs, mailbox, rings.
-- VFS/schemes/procfds, ramfs, console strate.
-- Livrable : shell Chevron interactif sur UART, ls/cat/uptime fonctionnels.
+> État 2026-12-19 : **non commencé**.
+- [ ] Port trampolines n3.rs, mailbox, rings.
+- [ ] VFS/schemes/procfds, ramfs, console strate.
+- [ ] Livrable : shell Chevron interactif sur UART, ls/cat/uptime fonctionnels.
 
 ### Jalon R5 — Drivers + stockage + réseau
-- PLIC complet, PCI ECAM via FDT, transport virtio-MMIO.
-- virtio-block + ext4/ramfs sur disque, virtio-net + stack IPv4/UDP/TCP, virtio-rng (remplace rdrand pour entropy/kaslr).
-- Livrable : montage ext4, ping/telnetd depuis QEMU (user networking).
+> État 2026-12-19 : **non commencé** (virtio-MMIO seulement découvert).
+- [ ] PLIC complet, PCI ECAM via FDT, transport virtio-MMIO.
+- [ ] virtio-block + ext4/ramfs sur disque, virtio-net + stack IPv4/UDP/TCP, virtio-rng (remplace rdrand pour entropy/kaslr).
+- [ ] Livrable : montage ext4, ping/telnetd depuis QEMU (user networking).
 
 ### Jalon R6 — SMP + finalisation
-- sbi_hart_start, per-cpu par hart, scheduler multi-hart, TLB shootdown IPI.
-- Framebuffer : virtio-gpu + backend blit scalar puis RVV (dispatch cfg existant).
-- Musl cross riscv64 (shim ABI strat9), composants recompilés.
-- Docs : mise à jour HARDWARE.md (RISC-V → « supported »), docs-site/boot-sequence.md, NATIVE_SYSCALLS.md (convention a7/a0-a6).
+> État 2026-12-19 : **non commencé** (pas de SMP/IPI, pas de framebuffer).
+- [ ] sbi_hart_start, per-cpu par hart, scheduler multi-hart, TLB shootdown IPI.
+- [ ] Framebuffer : virtio-gpu + backend blit scalar puis RVV (dispatch cfg existant).
+- [ ] Musl cross riscv64 (shim ABI strat9), composants recompilés.
+- [ ] Docs : mise à jour HARDWARE.md (RISC-V → « supported »), docs-site/boot-sequence.md, NATIVE_SYSCALLS.md (convention a7/a0-a6).
 
 ---
 
@@ -259,4 +303,4 @@ Total indicatif : ~90–100 jours-homme de dev effectif, cohérent avec l'estima
 - Boot : `src/boot/{limine.rs,entry.rs,boot.S,boot64.S}`, `linker*.ld`, `targets/*.json`, `Makefile.toml`.
 - ABI : `workspace/abi/src/*`, `doc/NATIVE_SYSCALLS.md`, `docs-site/src/{abi,syscalls,boot-sequence}.md`.
 - Composants : `workspace/components/*`, `kernel/libs/component*`, `sdk/musl` (arch/riscv64 présent en amont).
-- Référence roadmap existante : `HARDWARE.md` § Future hardware targets (RISC-V QEMU virt = medium-term).
+- Référence roadmap existante : `HARDWARE.md` § Experimental platforms (RISC-V QEMU virt = experimental, 2026-12-19).

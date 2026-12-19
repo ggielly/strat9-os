@@ -1,13 +1,14 @@
 #![no_std]
 
 use core::ptr;
+use core::sync::atomic::{fence, Ordering};
 use intel_ethernet::{
     ctrl, eerd, int_bits, rctl, regs, rx_errors, rx_status, tctl, tx_status, LegacyRxDesc,
     LegacyTxDesc,
 };
 use net_core::NetError;
 use nic_buffers::{DmaAllocator, DmaRegion};
-use nic_queues::{RxDescriptor, RxRing, TxDescriptor, TxRing};
+use nic_queues::{RxDescriptor, RxRing, TxRing};
 
 pub const NUM_RX: usize = 128;
 pub const NUM_TX: usize = 128;
@@ -16,9 +17,12 @@ pub const RX_BUF_SIZE: usize = 4096;
 const RESET_MAX_POLLS: u32 = 200_000;
 const EEPROM_MAX_POLLS: u32 = 50_000;
 
-/// Watchdog timeout in successful TX completions. If no TX completes
-/// within this many transmit attempts the link is considered stalled.
-const WATCHDOG_TX_THRESHOLD: u64 = 10_000;
+/// Consecutive watchdog ticks without TDH progress while TX is pending
+/// before the controller is considered stalled.
+const WATCHDOG_STALL_TICKS: u32 = 100;
+
+/// Bounded spin budget for a blocking TX completion wait.
+const TX_COMPLETE_MAX_POLLS: u32 = 1_000_000;
 
 pub const E1000_DEVICE_IDS: &[u16] = &[0x100E, 0x100F, 0x10D3, 0x153A, 0x1539];
 pub const INTEL_VENDOR: u16 = 0x8086;
@@ -66,6 +70,8 @@ pub struct E1000Nic {
     link_up: bool,
     stats: E1000Stats,
     tx_since_last_reclaim: u64,
+    /// Consecutive watchdog ticks with no TDH progress while TX is pending.
+    tx_stall_ticks: u32,
     /// Last known TDH value for watchdog stall detection.
     last_tdh: usize,
 }
@@ -159,11 +165,15 @@ impl E1000Nic {
             wr(mmio_base, regs::RDBAH, (rx_ring_region.phys >> 32) as u32);
             wr(mmio_base, regs::RDLEN, rx_ring_region.size as u32);
             wr(mmio_base, regs::RDH, 0);
-            wr(mmio_base, regs::RDT, (NUM_RX - 1) as u32);
 
+            // Descriptors must be valid before the ring is enabled: program
+            // the tail (RDT) only once every buffer address is in place.
+            let mut rx = RxRing::new(rx_descs, NUM_RX);
             for (i, buf) in rx_bufs.iter().enumerate().take(NUM_RX) {
-                (*rx_descs.add(i)).addr = buf.phys;
+                rx.setup_desc(i, buf.phys);
             }
+            fence(Ordering::Release);
+            wr(mmio_base, regs::RDT, (NUM_RX - 1) as u32);
 
             // --- TX ring ---
             let tx_ring_region = alloc
@@ -171,6 +181,7 @@ impl E1000Nic {
                 .map_err(|_| NetError::NotReady)?;
             ptr::write_bytes(tx_ring_region.virt, 0, tx_ring_region.size);
             let tx_descs = tx_ring_region.virt as *mut LegacyTxDesc;
+            let tx = TxRing::new(tx_descs, NUM_TX);
 
             wr(mmio_base, regs::TDBAL, tx_ring_region.phys as u32);
             wr(mmio_base, regs::TDBAH, (tx_ring_region.phys >> 32) as u32);
@@ -242,16 +253,17 @@ impl E1000Nic {
 
             Ok(Self {
                 mmio: mmio_base,
-                rx: RxRing::new(rx_descs, NUM_RX),
+                rx,
                 rx_bufs,
                 rx_ring_phys: rx_ring_region.phys,
-                tx: TxRing::new(tx_descs, NUM_TX),
+                tx,
                 tx_bufs,
                 tx_ring_phys: tx_ring_region.phys,
                 mac,
                 link_up,
                 stats: E1000Stats::new(),
                 tx_since_last_reclaim: 0,
+                tx_stall_ticks: 0,
                 last_tdh: 0,
             })
         }
@@ -279,14 +291,29 @@ impl E1000Nic {
 
     /// Recycle an RX descriptor: clear status, restore buffer address, bump tail.
     fn recycle_rx_desc(&mut self, idx: usize) {
-        self.rx.desc_mut(idx).clear_status();
-        self.rx
-            .desc_mut(idx)
-            .set_buffer_addr(self.rx_bufs[idx].phys);
+        let mut desc = self.rx.load(idx);
+        desc.clear_status();
+        desc.set_buffer_addr(self.rx_bufs[idx].phys);
+        self.rx.store(idx, desc);
         let new_tail = self.rx.advance();
-        unsafe {
-            wr(self.mmio, regs::RDT, new_tail as u32);
-        }
+        self.rx_doorbell(new_tail);
+    }
+
+    /// Publish the RX tail index to the device.
+    ///
+    /// The release fence guarantees the descriptor writes are visible before
+    /// the device is told it may reuse the slot.
+    fn rx_doorbell(&self, tail: usize) {
+        fence(Ordering::Release);
+        // SAFETY: `mmio` is the mapped register window of this device.
+        unsafe { wr(self.mmio, regs::RDT, tail as u32) };
+    }
+
+    /// Publish the TX tail index to the device.
+    fn tx_doorbell(&self) {
+        fence(Ordering::Release);
+        // SAFETY: `mmio` is the mapped register window of this device.
+        unsafe { wr(self.mmio, regs::TDT, self.tx.tail() as u32) };
     }
 
     pub fn receive(&mut self, buf: &mut [u8]) -> Result<usize, NetError> {
@@ -297,8 +324,9 @@ impl E1000Nic {
         let (idx, pkt_len) = self.rx.poll().ok_or(NetError::NoPacket)?;
 
         // --- RX error checking ---
-        let err = self.rx.desc(idx).errors;
-        let st = self.rx.desc(idx).status;
+        let desc = self.rx.load(idx);
+        let err = desc.errors;
+        let st = desc.status;
 
         if (err & rx_errors::CE) != 0 {
             log::warn!("e1000: RX CRC error on descriptor {}", idx);
@@ -309,6 +337,16 @@ impl E1000Nic {
         }
         if (err & rx_errors::SE) != 0 {
             log::warn!("e1000: RX symbol error on descriptor {}", idx);
+            self.recycle_rx_desc(idx);
+            self.stats.rx_errors += 1;
+            return Err(NetError::NoPacket);
+        }
+        if (err & (rx_errors::SEQ_ERR | rx_errors::CXE | rx_errors::RXE)) != 0 {
+            log::warn!(
+                "e1000: RX sequence/carrier/data error on descriptor {} (err={:#x}) : frame dropped",
+                idx,
+                err
+            );
             self.recycle_rx_desc(idx);
             self.stats.rx_errors += 1;
             return Err(NetError::NoPacket);
@@ -358,26 +396,26 @@ impl E1000Nic {
             return Err(NetError::BufferTooSmall);
         }
 
-        let idx = self.tx.tail();
-
-        // Reclaim completed TX buffers before checking fullness.
+        // Reclaim completed TX buffers before checking fullness so a full
+        // ring can drain as soon as the device makes progress.
         self.reclaim_completed_tx_buffers();
 
-        // Check if slot is still busy after reclaim.
-        if self.tx.desc(idx).cmd != 0 && !self.tx.is_done(idx) {
+        if self.tx.is_full() {
             self.stats.tx_dropped += 1;
             return Err(NetError::TxQueueFull);
         }
+
+        let idx = self.tx.tail();
 
         // Copy into the pre-allocated TX buffer pool slot.
         unsafe {
             ptr::copy_nonoverlapping(buf.as_ptr(), self.tx_bufs[idx].virt, buf.len());
         }
 
-        let _submitted = self.tx.submit(self.tx_bufs[idx].phys, buf.len() as u16);
-        unsafe {
-            wr(self.mmio, regs::TDT, self.tx.tail() as u32);
-        }
+        self.tx
+            .submit(self.tx_bufs[idx].phys, buf.len() as u16)
+            .map_err(|_| NetError::TxQueueFull)?;
+        self.tx_doorbell();
 
         self.tx_since_last_reclaim += 1;
         self.stats.tx_ok += 1;
@@ -385,46 +423,56 @@ impl E1000Nic {
     }
 
     /// Reclaim TX descriptors that the hardware has completed (DD bit set).
-    /// No per-packet DMA free is needed because the buffer pool is
-    /// pre-allocated; we only reset the descriptor for reuse.
+    ///
+    /// Walks from the software head and stops at the first descriptor the
+    /// device has not written back, so the cost is O(1) per packet. No
+    /// per-packet DMA free is needed because the buffer pool is pre-allocated;
+    /// the ring clears each slot for reuse.
     fn reclaim_completed_tx_buffers(&mut self) {
-        // Scan all slots that might be in-flight.
-        let head = unsafe { rd(self.mmio, regs::TDH) } as usize % NUM_TX;
-        let tail = self.tx.tail();
-
-        let mut idx = head;
-        while idx != tail {
-            if self.tx.is_done(idx) {
-                let st = self.tx.desc(idx).status;
-                if (st & tx_status::LC) != 0 {
-                    log::warn!("e1000: TX late collision at descriptor {}", idx);
-                    self.stats.tx_late_collision += 1;
-                    self.stats.tx_errors += 1;
-                }
-                if (st & tx_status::TU) != 0 {
-                    log::warn!("e1000: TX underrun at descriptor {}", idx);
-                    self.stats.tx_underrun += 1;
-                    self.stats.tx_errors += 1;
-                }
-                // Reset the descriptor for reuse.
-                self.tx.desc_mut(idx).clear();
+        let mut reclaimed = 0usize;
+        while let Some((idx, desc)) = self.tx.reclaim() {
+            let st = desc.status;
+            if (st & tx_status::LC) != 0 {
+                log::warn!("e1000: TX late collision at descriptor {}", idx);
+                self.stats.tx_late_collision += 1;
+                self.stats.tx_errors += 1;
             }
-            idx = (idx + 1) % NUM_TX;
+            if (st & tx_status::TU) != 0 {
+                log::warn!("e1000: TX underrun at descriptor {}", idx);
+                self.stats.tx_underrun += 1;
+                self.stats.tx_errors += 1;
+            }
+            reclaimed += 1;
         }
-        self.tx_since_last_reclaim = 0;
+        // Only reset the watchdog counter when the device actually made
+        // progress: resetting it on every transmit made the watchdog dead
+        // code.
+        if reclaimed > 0 {
+            self.tx_since_last_reclaim = 0;
+        }
     }
 
     /// Non-blocking: check if the last submitted TX has completed.
     pub fn is_transmit_complete(&self) -> bool {
-        let idx = self.tx.tail();
-        self.tx.is_done(idx)
+        match self.tx.last_submitted() {
+            Some(idx) => self.tx.is_done(idx),
+            None => true,
+        }
     }
 
-    /// Blocking spin until the last TX completes.
-    pub fn wait_for_transmit(&self) {
-        while !self.is_transmit_complete() {
+    /// Blocking wait until the last TX completes.
+    ///
+    /// Returns `false` if the device did not complete it within the bounded
+    /// spin budget, instead of spinning forever.
+    pub fn wait_for_transmit(&self) -> bool {
+        for _ in 0..TX_COMPLETE_MAX_POLLS {
+            if self.is_transmit_complete() {
+                return true;
+            }
             core::hint::spin_loop();
         }
+        log::warn!("e1000: TX completion timeout");
+        false
     }
 
     pub fn tx_is_done(&self, idx: usize) -> bool {
@@ -470,46 +518,58 @@ impl E1000Nic {
     /// performed.
     ///
     /// Stall detection logic:
-    ///   - If `tx_since_last_reclaim` exceeds `WATCHDOG_TX_THRESHOLD` the
-    ///     software has been submitting without any reclaim happening.
-    ///   - If TDH (hardware head) == `last_tdh` => the hardware has not
-    ///     advanced => stall => reset.
-    ///   - If TDH advanced => update `last_tdh` and reset counter (progress).
-    ///   - If TDH == tail (ring empty) => normal idle => reset counter.
+    ///   - Idle ring (nothing pending) => reset counters, nothing to do.
+    ///   - TDH advanced since the last tick => hardware progress, reset the
+    ///     stall counter.
+    ///   - TDH unchanged for `WATCHDOG_STALL_TICKS` ticks while descriptors
+    ///     are pending => stall => reset.
     pub fn watchdog_tick(&mut self, alloc: &dyn DmaAllocator) -> bool {
-        if self.tx_since_last_reclaim < WATCHDOG_TX_THRESHOLD {
+        let tdh = unsafe { rd(self.mmio, regs::TDH) } as usize % NUM_TX;
+
+        if self.tx.pending() == 0 {
+            // Ring empty : normal idle.
+            self.tx_since_last_reclaim = 0;
+            self.tx_stall_ticks = 0;
+            self.last_tdh = tdh;
             return false;
         }
 
-        let tdh = unsafe { rd(self.mmio, regs::TDH) } as usize;
-        let tail = self.tx.tail();
-
-        if tdh != tail {
-            // Descriptors are in-flight : check if head has moved.
-            if tdh == self.last_tdh {
-                log::warn!(
-                    "e1000: watchdog : TX stalled (TDH={} TDT={} last_tdh={}), resetting",
-                    tdh,
-                    tail,
-                    self.last_tdh
-                );
-                self.reinit_hardware(alloc);
-                self.stats.watchdog_resets += 1;
-                return true;
-            }
-            // Head advanced: record new position, reset counter.
+        if tdh != self.last_tdh {
+            // Head advanced: record new position. The submission counter is
+            // reset by the reclaim path, not here.
             self.last_tdh = tdh;
-            self.tx_since_last_reclaim = 0;
-        } else {
-            // Ring empty : normal idle.
-            self.tx_since_last_reclaim = 0;
+            self.tx_stall_ticks = 0;
+            return false;
         }
-        false
+
+        self.tx_stall_ticks = self.tx_stall_ticks.saturating_add(1);
+        if self.tx_stall_ticks < WATCHDOG_STALL_TICKS {
+            return false;
+        }
+
+        log::warn!(
+            "e1000: watchdog : TX stalled (TDH={} TDT={} pending={} since_reclaim={}), resetting",
+            tdh,
+            self.tx.tail(),
+            self.tx.pending(),
+            self.tx_since_last_reclaim
+        );
+        let reset = self.reinit_hardware(alloc);
+        if reset {
+            self.stats.watchdog_resets += 1;
+            self.tx_stall_ticks = 0;
+        }
+        reset
     }
 
     /// Re-initialise hardware without tearing down the DMA rings.  Used by
     /// the watchdog to recover from a stuck state.
-    fn reinit_hardware(&mut self, _alloc: &dyn DmaAllocator) {
+    ///
+    /// Software ring indices are resynchronised with the controller (both
+    /// rings restart at index 0 after a reset), otherwise head/tail values
+    /// would keep pointing at descriptors the hardware no longer owns.
+    /// Returns `true` when the controller came back.
+    fn reinit_hardware(&mut self, _alloc: &dyn DmaAllocator) -> bool {
         unsafe {
             // Mask all interrupts while we re-init.
             wr(self.mmio, regs::IMC, 0xFFFF_FFFF);
@@ -518,11 +578,28 @@ impl E1000Nic {
             // Soft-reset the controller.
             let c = rd(self.mmio, regs::CTRL);
             wr(self.mmio, regs::CTRL, c | ctrl::RST);
+            let mut reset_done = false;
             for _ in 0..RESET_MAX_POLLS {
                 if rd(self.mmio, regs::CTRL) & ctrl::RST == 0 {
+                    reset_done = true;
                     break;
                 }
                 core::hint::spin_loop();
+            }
+            if !reset_done {
+                log::warn!("e1000: watchdog reset timeout (RST never cleared)");
+                return false;
+            }
+
+            // Resynchronise software rings with the reset hardware, then
+            // re-arm every RX descriptor before publishing the tail.
+            self.tx.reset();
+            self.rx.reset();
+            for i in 0..NUM_RX {
+                let mut d = self.rx.load(i);
+                d.clear_status();
+                d.set_buffer_addr(self.rx_bufs[i].phys);
+                self.rx.store(i, d);
             }
 
             // Re-point the rings using the stored physical addresses.
@@ -534,6 +611,7 @@ impl E1000Nic {
                 (NUM_RX * core::mem::size_of::<LegacyRxDesc>()) as u32,
             );
             wr(self.mmio, regs::RDH, 0);
+            fence(Ordering::Release);
             wr(self.mmio, regs::RDT, (NUM_RX - 1) as u32);
 
             wr(self.mmio, regs::TDBAL, self.tx_ring_phys as u32);
@@ -545,6 +623,13 @@ impl E1000Nic {
             );
             wr(self.mmio, regs::TDH, 0);
             wr(self.mmio, regs::TDT, 0);
+
+            // A controller reset clears the station address registers: put
+            // the MAC back so RX filtering keeps working after recovery.
+            let ral = u32::from_le_bytes([self.mac[0], self.mac[1], self.mac[2], self.mac[3]]);
+            let rah = u32::from_le_bytes([self.mac[4], self.mac[5], 0, 0]);
+            wr(self.mmio, regs::RAL0, ral);
+            wr(self.mmio, regs::RAH0, rah);
 
             // Re-enable interrupts.
             wr(
@@ -585,8 +670,10 @@ impl E1000Nic {
         }
 
         self.tx_since_last_reclaim = 0;
+        self.tx_stall_ticks = 0;
         self.last_tdh = 0;
         self.check_link();
+        true
     }
 
     unsafe fn read_mac(base: u64) -> Result<[u8; 6], NetError> {
@@ -595,7 +682,7 @@ impl E1000Nic {
         log::trace!("e1000: RAL0={:#x} RAH0={:#x}", ral, rah);
 
         if ral != 0 || rah != 0 {
-            return Ok([
+            return Self::validate_mac([
                 (ral) as u8,
                 (ral >> 8) as u8,
                 (ral >> 16) as u8,
@@ -612,7 +699,22 @@ impl E1000Nic {
             mac[(i * 2) as usize] = w as u8;
             mac[(i * 2 + 1) as usize] = (w >> 8) as u8;
         }
-        if mac == [0; 6] || mac == [0xFF; 6] {
+        Self::validate_mac(mac)
+    }
+
+    /// Rejects addresses that cannot be used as a station address: all-zero,
+    /// broadcast, or multicast (group bit set).
+    fn validate_mac(mac: [u8; 6]) -> Result<[u8; 6], NetError> {
+        if mac == [0; 6] || mac == [0xFF; 6] || (mac[0] & 0x01) != 0 {
+            log::warn!(
+                "e1000: invalid MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                mac[0],
+                mac[1],
+                mac[2],
+                mac[3],
+                mac[4],
+                mac[5]
+            );
             return Err(NetError::NotReady);
         }
         Ok(mac)
@@ -645,5 +747,23 @@ impl E1000Nic {
             EEPROM_MAX_POLLS
         );
         Err(NetError::NotReady)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::E1000Nic;
+
+    #[test]
+    fn accepts_unicast_station_address() {
+        let mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+        assert_eq!(E1000Nic::validate_mac(mac), Ok(mac));
+    }
+
+    #[test]
+    fn rejects_zero_broadcast_and_multicast() {
+        assert!(E1000Nic::validate_mac([0; 6]).is_err());
+        assert!(E1000Nic::validate_mac([0xFF; 6]).is_err());
+        assert!(E1000Nic::validate_mac([0x01, 0x00, 0x5E, 0x00, 0x00, 0x01]).is_err());
     }
 }

@@ -31,7 +31,7 @@ pub fn sys_ipc_ring_create(size: u64) -> Result<u64, SyscallError> {
             revoke: true,
         },
     );
-    let cap_id = unsafe { (&mut *task.process.capabilities.get()).insert(cap) };
+    let cap_id = task.process.capabilities.lock().insert(cap);
     Ok(cap_id.as_u64())
 }
 
@@ -43,7 +43,6 @@ pub fn sys_ipc_ring_map(ring_handle: u64, out_ptr: u64) -> Result<u64, SyscallEr
     }
 
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let caps = unsafe { &*task.process.capabilities.get() };
     let required = CapPermissions {
         read: true,
         write: true,
@@ -51,8 +50,9 @@ pub fn sys_ipc_ring_map(ring_handle: u64, out_ptr: u64) -> Result<u64, SyscallEr
         grant: false,
         revoke: false,
     };
-    let cap = caps
-        .get_with_permissions(CapId::from_raw(ring_handle), required)
+    let cap = task
+        .process
+        .capability_with_permissions(CapId::from_raw(ring_handle), required)
         .ok_or(SyscallError::PermissionDenied)?;
     if cap.resource_type != ResourceType::SharedRing {
         return Err(SyscallError::BadHandle);
