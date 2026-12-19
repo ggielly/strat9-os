@@ -396,6 +396,26 @@ The mode is the **ceiling**, capabilities are the **mechanism**:
 
 The kernel **refuses** `sys_cap_grant` if the target's mode ceiling does not include the capability type.
 
+The kernel-side table (`silo::enforce_mode_ceiling`) maps each capability
+resource class to the digit it needs:
+
+| ResourceType | Hardware | Registry |
+| :--- | :--- | :--- |
+| `IoPortRange` | `IO` | - |
+| `InterruptLine` | `INTERRUPT` | - |
+| `Device` | `IO` | - |
+| `Keyboard` | `INTERRUPT` | - |
+| `Nic` | `INTERRUPT` + `IO` + `DMA` | - |
+| `Volume` | `IO` + `DMA` | - |
+| `MemoryRegion`, `AddressSpace` | `DMA` | - |
+| `Namespace` | - | `LOOKUP` |
+| `IpcPort`, `IpcTransport` | - | `PROXY` |
+| everything else | - | - |
+
+The same check runs for the grant list of `SYS_SILO_CONFIG`, against the mode
+being configured. `SYS_HANDLE_GRANT` exempts admin tasks on either side, grants
+within one silo, and targets that belong to no silo.
+
 ---
 
 ## 6. Pledge & Unveil (OpenBSD-style)

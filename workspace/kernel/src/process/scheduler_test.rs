@@ -213,6 +213,15 @@ fn test_ready_task_migration_on_policy_map_update() -> bool {
     changed && applied && finished && MIGRATION_READY_HITS.load(Ordering::Relaxed) > 0
 }
 
+/// Performs the test silo cpu controls operation.
+///
+/// Deterministic check of the silo shares/quota arithmetic used by the
+/// scheduler (`silo_cpu`): weight scaling, quota throttling and period
+/// replenishment.  Uses a private SID, no real task needed.
+fn test_silo_cpu_controls() -> bool {
+    crate::process::scheduler::silo_cpu::selftest()
+}
+
 /// Performs the scheduler test main operation.
 extern "C" fn scheduler_test_main() -> ! {
     sched_test_log(format_args!("event=start"));
@@ -243,14 +252,24 @@ extern "C" fn scheduler_test_main() -> ! {
         if s4 { "ok" } else { "FAIL" }
     ));
 
+    let s5 = test_silo_cpu_controls();
+    sched_test_log(format_args!(
+        "case=silo-cpu-controls result={}",
+        if s5 { "ok" } else { "FAIL" }
+    ));
+
     log_scheduler_state("test-end");
     set_scheduler_verbose(false);
 
     sched_test_log(format_args!(
         "summary pass={} fail={} overall={}",
-        (s1 as u8) + (s2 as u8) + (s3 as u8) + (s4 as u8),
-        (!s1 as u8) + (!s2 as u8) + (!s3 as u8) + (!s4 as u8),
-        if s1 && s2 && s3 && s4 { "PASS" } else { "FAIL" }
+        (s1 as u8) + (s2 as u8) + (s3 as u8) + (s4 as u8) + (s5 as u8),
+        (!s1 as u8) + (!s2 as u8) + (!s3 as u8) + (!s4 as u8) + (!s5 as u8),
+        if s1 && s2 && s3 && s4 && s5 {
+            "PASS"
+        } else {
+            "FAIL"
+        }
     ));
     crate::process::scheduler::exit_current_task(0);
 }

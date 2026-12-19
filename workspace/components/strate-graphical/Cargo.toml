@@ -6,6 +6,10 @@ license = "GPL-3.0-or-later"
 authors = ["Guillaume Gielly <guillaume@gielly.fr>"]
 description = "Display server for strat9-os. Manages windows, composites to framebuffer, routes input."
 
+[lib]
+name = "strate_graphical"
+path = "src/lib.rs"
+
 [[bin]]
 name = "display-server"
 path = "src/main.rs"

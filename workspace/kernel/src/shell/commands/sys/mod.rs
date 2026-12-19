@@ -1992,6 +1992,21 @@ fn cmd_silo_info(args: &[String]) -> Result<(), ShellError> {
         mem_max
     );
     shell_println!("CPU shares: {}", detail.cpu_shares);
+    shell_println!(
+        "CPU bw:     quota={} us period={} us",
+        detail.cpu_quota_us,
+        detail.cpu_period_us
+    );
+    shell_println!(
+        "CPU usage:  {} ticks (period {})",
+        detail.cpu_usage_ticks,
+        detail.cpu_period_used_ticks
+    );
+    shell_println!(
+        "CPU throttle: {} (events {})",
+        detail.cpu_throttled,
+        detail.cpu_throttle_events
+    );
     shell_println!("CPU mask:   {:#x}", detail.cpu_affinity_mask);
     shell_println!("CPU req:    {:#x}", detail.cpu_features_required);
     shell_println!("CPU allow:  {:#x}", detail.cpu_features_allowed);
@@ -2026,6 +2041,31 @@ fn cmd_silo_info(args: &[String]) -> Result<(), ShellError> {
         }
     );
     shell_println!("Caps:       {} granted", detail.granted_caps_count);
+
+    let st = detail.stats;
+    shell_println!(
+        "Events:     seq={} started={} stopped={} killed={} faults={} paused={} resumed={} updated={}",
+        st.event_seq,
+        st.starts,
+        st.stops,
+        st.kills,
+        st.faults,
+        st.pauses,
+        st.resumes,
+        st.updates
+    );
+    shell_println!(
+        "Tasks:      created={} terminated={}",
+        st.tasks_created,
+        st.tasks_terminated
+    );
+    let ring = silo::event_stats();
+    shell_println!(
+        "Event ring: {}/{} queued, {} dropped (process-wide)",
+        ring.queued,
+        ring.capacity,
+        ring.dropped
+    );
 
     if !detail.task_ids.is_empty() {
         shell_println!("Task IDs:   {:?}", detail.task_ids);
@@ -2087,6 +2127,7 @@ fn event_kind_str(kind: silo::SiloEventKind) -> &'static str {
         silo::SiloEventKind::Crashed => "Crashed",
         silo::SiloEventKind::Paused => "Paused",
         silo::SiloEventKind::Resumed => "Resumed",
+        silo::SiloEventKind::Updated => "Updated",
     }
 }
 
@@ -2103,28 +2144,36 @@ fn cmd_silo_events(args: &[String]) -> Result<(), ShellError> {
 
     if events.is_empty() {
         shell_println!("(no events)");
-        return Ok(());
-    }
-
-    shell_println!(
-        "{:<8} {:<10} {:<12} {:<12} {}",
-        "SID",
-        "Kind",
-        "Data0",
-        "Data1",
-        "Tick"
-    );
-    shell_println!("==========");
-    for ev in &events {
+    } else {
         shell_println!(
-            "{:<8} {:<10} {:#010x}   {:#010x}   {}",
-            ev.silo_id,
-            event_kind_str(ev.kind),
-            ev.data0,
-            ev.data1,
-            ev.tick
+            "{:<8} {:<6} {:<10} {:<12} {:<12} {}",
+            "SID",
+            "Seq",
+            "Kind",
+            "Data0",
+            "Data1",
+            "Tick"
         );
+        shell_println!("==========");
+        for ev in &events {
+            shell_println!(
+                "{:<8} {:<6} {:<10} {:#010x}   {:#010x}   {}",
+                ev.silo_id,
+                ev.seq,
+                event_kind_str(ev.kind),
+                ev.data0,
+                ev.data1,
+                ev.tick
+            );
+        }
     }
+    let stats = silo::event_stats();
+    shell_println!(
+        "ring: {}/{} queued, {} dropped",
+        stats.queued,
+        stats.capacity,
+        stats.dropped
+    );
     Ok(())
 }
 
@@ -2263,10 +2312,11 @@ fn cmd_silo_logs(args: &[String]) -> Result<(), ShellError> {
         let tick_s = ev.tick / 100;
         let tick_cs = ev.tick % 100;
         shell_println!(
-            "[{:>6}.{:02}] sid={} {}",
+            "[{:>6}.{:02}] sid={} seq={} {}",
             tick_s,
             tick_cs,
             ev.silo_id,
+            ev.seq,
             event_kind_str(ev.kind)
         );
     }

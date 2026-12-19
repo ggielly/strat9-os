@@ -40,6 +40,15 @@ pub fn unbind(path: &str) -> Result<(), SyscallError> {
     Ok(())
 }
 
+/// Exact binding lookup (no prefix matching).
+///
+/// Used to detect a namespace takeover: rebinding a path that already
+/// belongs to another port intercepts that port's traffic.
+pub fn lookup(path: &str) -> Option<u64> {
+    let ns = NAMESPACE.lock();
+    ns.bindings.get(path).copied()
+}
+
 /// List all current namespace bindings (path -> port_id).
 pub fn list_all_bindings() -> alloc::vec::Vec<(String, u64)> {
     let ns = NAMESPACE.lock();

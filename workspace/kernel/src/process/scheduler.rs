@@ -1009,6 +1009,7 @@ mod core_impl;
 pub mod deferred_work;
 pub mod perf_counters;
 mod runtime_ops;
+pub mod silo_cpu;
 mod task_ops;
 mod timer_ops;
 

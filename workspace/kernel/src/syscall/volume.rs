@@ -78,6 +78,8 @@ fn resolve_volume_device(
     handle: u64,
     required: CapPermissions,
 ) -> Result<VolumeDeviceRef, SyscallError> {
+    // Block-device access is programmed I/O on real hardware.
+    crate::silo::enforce_hardware_for_current_task(crate::silo::HardwareMode::IO)?;
     crate::silo::enforce_cap_for_current_task(handle)?;
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     let cap = task
