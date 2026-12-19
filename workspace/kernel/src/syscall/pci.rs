@@ -72,6 +72,7 @@ pub fn sys_pci_enum(
     out_ptr: u64,
     max_entries: u64,
 ) -> Result<u64, SyscallError> {
+    crate::silo::enforce_hardware_for_current_task(crate::silo::HardwareMode::IO)?;
     if criteria_ptr == 0 || out_ptr == 0 {
         return Err(SyscallError::Fault);
     }
@@ -150,6 +151,7 @@ pub fn sys_pci_enum(
 
 /// SYS_PCI_CFG_READ: read from PCI configuration space.
 pub fn sys_pci_cfg_read(addr_ptr: u64, offset: u64, width: u64) -> Result<u64, SyscallError> {
+    crate::silo::enforce_hardware_for_current_task(crate::silo::HardwareMode::IO)?;
     let dev_addr = read_pci_address(addr_ptr)?;
     let off = u8::try_from(offset).map_err(|_| SyscallError::InvalidArgument)?;
     let w = u8::try_from(width).map_err(|_| SyscallError::InvalidArgument)?;
@@ -181,6 +183,7 @@ pub fn sys_pci_cfg_write(
     width: u64,
     value: u64,
 ) -> Result<u64, SyscallError> {
+    crate::silo::enforce_hardware_for_current_task(crate::silo::HardwareMode::IO)?;
     let dev_addr = read_pci_address(addr_ptr)?;
     let off = u8::try_from(offset).map_err(|_| SyscallError::InvalidArgument)?;
     let w = u8::try_from(width).map_err(|_| SyscallError::InvalidArgument)?;

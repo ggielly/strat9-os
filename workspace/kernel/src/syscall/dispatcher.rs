@@ -649,6 +649,9 @@ fn sys_handle_grant(handle: u64, target_pid: u64) -> Result<u64, SyscallError> {
     };
 
     let target = crate::process::get_task_by_pid(pid).ok_or(SyscallError::NotFound)?;
+    // Mode ceiling: the target silo must be allowed to hold this class of
+    // capability (Hardware/Registry digits). See silo::enforce_mode_ceiling.
+    crate::silo::enforce_cap_mode_ceiling(&source, &target, granted.resource_type)?;
     let new_id = insert_capability_with_retention(&target.process, granted)?;
     Ok(new_id.as_u64())
 }

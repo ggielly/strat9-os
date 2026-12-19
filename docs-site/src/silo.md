@@ -116,6 +116,23 @@ Access control uses an `OctalMode` with three permission groups, encoded as a 12
 
 Example: `0o755` = LIST+STOP+SPAWN + INTERRUPT+IO + LOOKUP+BIND
 
+### Enforcement
+
+The mode is enforced as a ceiling, not just displayed. Three helpers share one semantics:
+a task holding the Silo Admin capability bypasses every check; a task outside any silo is
+denied; a sandboxed silo is denied any non-empty class; otherwise the required bits must be
+a subset of the silo mode.
+
+| Digit | Helper | Wired at |
+| --- | --- | --- |
+| Control | `enforce_control_for_current_task` | `SYS_SILO_*` management syscalls: `SPAWN` for create/config/attach/start, `STOP` for stop/kill/suspend/resume, `LIST` for event_next/rename |
+| Hardware | `enforce_hardware_for_current_task` | PCI config access (`IO`), `SYS_NET_REGISTER` (`INTERRUPT`), volume block I/O (`IO`), memory-region export/map (`DMA`) |
+| Registry | `enforce_registry_for_current_task` | IPC namespace resolve (`LOOKUP`), port bind (`BIND`), namespace takeover (`PROXY`) |
+
+Capability grants also respect the ceiling: `SYS_HANDLE_GRANT` and `SYS_SILO_CONFIG` refuse a
+capability whose resource class needs a Hardware/Registry bit absent from the target silo's
+mode (ResourceType mapping in `doc/silo_security_model.md`).
+
 ### Pledge
 
 `SYS_SILO_PLEDGE(mode)` restricts the silo's permissions. The new mode must be a **subset** of the current mode : escalation is rejected with `PermissionDenied`.

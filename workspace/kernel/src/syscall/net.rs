@@ -208,6 +208,8 @@ pub fn sys_net_send(buf_ptr: u64, buf_len: u64) -> Result<u64, SyscallError> {
 /// Called once by strate-net during startup.  Stores the task ID for
 /// IRQ-driven wakeup in the NIC handler.
 pub fn sys_net_register() -> Result<u64, SyscallError> {
+    // Registering for IRQ-driven NIC wakeup is a Hardware INTERRUPT operation.
+    crate::silo::enforce_hardware_for_current_task(crate::silo::HardwareMode::INTERRUPT)?;
     let task = crate::process::current_task_clone().ok_or(SyscallError::PermissionDenied)?;
 
     // The caller must actually own the namespace entry it serves.

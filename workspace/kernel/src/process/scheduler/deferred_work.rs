@@ -125,6 +125,33 @@ pub fn raise_tick_deferred_work() {
 // Process (called from safe context)
 // ---------------------------------------------------------------------------
 
+/// Release the per-CPU re-entrance guard around a call that may context-switch
+/// away without ever returning (e.g. force-killing the current task).
+///
+/// Returns the previous guard state for [`restore_processing_guard`]. When the
+/// call switches away, the guard is intentionally left released: the CPU must
+/// still be able to process deferred work for the task it switched to.
+pub(crate) fn release_processing_guard() -> bool {
+    let cpu = crate::arch::percpu::current_cpu_index();
+    if cpu >= crate::arch::percpu::MAX_CPUS {
+        return false;
+    }
+    DEFERRED_WORK[cpu].processing.swap(false, Ordering::AcqRel)
+}
+
+/// Restore the guard released by [`release_processing_guard`] when the
+/// intervening call returned normally.
+pub(crate) fn restore_processing_guard(previous: bool) {
+    if !previous {
+        return;
+    }
+    let cpu = crate::arch::percpu::current_cpu_index();
+    if cpu >= crate::arch::percpu::MAX_CPUS {
+        return;
+    }
+    DEFERRED_WORK[cpu].processing.store(true, Ordering::Release);
+}
+
 /// Process deferred work items for the current CPU.
 ///
 /// Called from safe contexts: finish_switch, finish_interrupt_switch,
@@ -198,6 +225,10 @@ pub fn process_deferred_work() -> bool {
 ///
 /// This is the deferred version of the per-task block that was previously
 /// inline in `timer_tick()`. Acquires LOCAL_SCHEDULERS[cpu] via try_lock.
+///
+/// Silo CPU accounting is performed **after** the LOCAL lock is released:
+/// resolving a task's silo takes `SILO_MANAGER` (via `try_lock`), and the
+/// lock order forbids acquiring it under a scheduler lock.
 fn process_per_task_accounting() {
     use super::{CPU_FAIR_RUNTIME_TICKS, CPU_IDLE_TICKS, CPU_RT_RUNTIME_TICKS, LOCAL_SCHEDULERS};
     use crate::process::sched::SchedClassId;
@@ -206,6 +237,19 @@ fn process_per_task_accounting() {
     if !super::cpu_is_valid(cpu_idx) {
         return;
     }
+
+    // Replenish elapsed quota periods for every silo, even when no silo
+    // task is running on this CPU: a throttled silo may be the only
+    // runnable work and would otherwise never be unthrottled.
+    super::silo_cpu::tick_sweep();
+
+    // Enforce graceful-stop deadlines: a silo stuck in Stopping past its
+    // grace period has its remaining tasks force-killed here. The sweep
+    // takes SILO_MANAGER itself and kills outside the lock, so it is safe
+    // from this safe point.
+    crate::silo::tick_sweep();
+
+    let mut accounted: Option<(alloc::sync::Arc<crate::process::task::Task>, SchedClassId)> = None;
 
     const TICK_LOCK_RETRIES: usize = 3;
     for attempt in 0..TICK_LOCK_RETRIES {
@@ -225,6 +269,7 @@ fn process_per_task_accounting() {
                         }
                     }
                     current_task.ticks.fetch_add(1, Ordering::Relaxed);
+                    accounted = Some((current_task.clone(), class));
                     cpu.current_runtime.update();
                     cpu.class_rqs.update_current(
                         &cpu.current_runtime,
@@ -241,11 +286,17 @@ fn process_per_task_accounting() {
                     cpu.need_resched = true;
                 }
             }
-            return;
+            break;
         }
         if attempt == TICK_LOCK_RETRIES - 1 {
             super::note_try_lock_fail_on_cpu(cpu_idx);
         }
+    }
+
+    // Charge the tick to the task's silo (shares/quota) with no scheduler
+    // lock held, so SILO_MANAGER can be taken safely.
+    if let Some((task, class)) = accounted {
+        super::silo_cpu::account_tick(&task, class);
     }
 }
 

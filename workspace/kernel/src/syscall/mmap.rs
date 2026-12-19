@@ -519,6 +519,8 @@ pub fn sys_mprotect(addr: u64, len: u64, prot: u64) -> Result<u64, SyscallError>
 
 /// SYS_MEM_REGION_EXPORT (105): export a tracked region as a public handle.
 pub fn sys_mem_region_export(addr: u64) -> Result<u64, SyscallError> {
+    // Exporting physical frames to another silo is DMA-class access.
+    crate::silo::enforce_hardware_for_current_task(crate::silo::HardwareMode::DMA)?;
     let task = current_task_clone().ok_or(SyscallError::Fault)?;
     let address_space = task.process.address_space_arc();
     let handle_cap = crate::capability::CapId::new();
@@ -553,6 +555,8 @@ pub fn sys_mem_region_export(addr: u64) -> Result<u64, SyscallError> {
 
 /// SYS_MEM_REGION_MAP (106): map an exported region into the caller.
 pub fn sys_mem_region_map(handle: u64, addr_hint: u64, out_ptr: u64) -> Result<u64, SyscallError> {
+    // Mapping another silo's physical frames is DMA-class access.
+    crate::silo::enforce_hardware_for_current_task(crate::silo::HardwareMode::DMA)?;
     crate::silo::enforce_cap_for_current_task(handle)?;
     if out_ptr == 0 {
         return Err(SyscallError::Fault);

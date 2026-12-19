@@ -188,7 +188,16 @@ impl SchedClassRq for RealTimeClassRq {
             let prio = 127 - scan_bitmap.leading_zeros() as u8;
             let q = &mut self.queues[prio as usize];
 
-            if Self::front_is_degraded(q, now) {
+            // A task whose silo exhausted its CPU bandwidth quota is
+            // rotated like a degraded task and skipped until replenish.
+            let front_throttled = q
+                .list
+                .front()
+                .get()
+                .map(|task| crate::process::scheduler::silo_cpu::task_throttled(task))
+                .unwrap_or(false);
+
+            if Self::front_is_degraded(q, now) || front_throttled {
                 // Rotate: pop front, push back so others at same priority run.
                 if let Some(task) = q.pop_front() {
                     q.push_back(task);
@@ -228,6 +237,11 @@ impl SchedClassRq for RealTimeClassRq {
         if new_remaining == 0 && consumed > 0 {
             task.rt_degraded.store(true, Ordering::Relaxed);
             return true; // Preempt immediately.
+        }
+
+        // Silo CPU bandwidth exhausted: preempt until the period replenishes.
+        if crate::process::scheduler::silo_cpu::task_throttled(task) {
+            return true;
         }
 
         match task.sched_policy() {

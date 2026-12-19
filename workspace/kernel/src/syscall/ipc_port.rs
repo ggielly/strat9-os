@@ -199,6 +199,8 @@ pub fn sys_ipc_try_recv(port_handle: u64, msg_ptr: u64) -> Result<u64, SyscallEr
 
 /// SYS_IPC_CONNECT: open a port by namespace path, returns a capability handle.
 pub fn sys_ipc_connect(path_ptr: u64, path_len: u64) -> Result<u64, SyscallError> {
+    // Resolving a namespace path is a Registry LOOKUP operation.
+    silo::enforce_registry_for_current_task(silo::RegistryMode::LOOKUP)?;
     if path_ptr == 0 || path_len == 0 {
         return Err(SyscallError::Fault);
     }
@@ -382,6 +384,21 @@ pub fn sys_ipc_bind_port(
         .ok_or(SyscallError::BadHandle)?;
     if owned.owner != task.id {
         return Err(SyscallError::PermissionDenied);
+    }
+
+    // Interception: rebinding a path that already belongs to another live
+    // port hijacks its namespace entry. That is exactly the IPC-interceptor
+    // role PROXY authorizes; a first-time bind only needs BIND (checked
+    // above). A stale entry (port gone) or a rebind by the same task is
+    // cleanup, not interception.
+    if let Some(existing) = crate::namespace::lookup(path) {
+        if existing != cap.resource as u64 {
+            if let Some(old) = port::get_port(PortId::from_u64(existing)) {
+                if old.owner != task.id {
+                    silo::enforce_registry_for_current_task(silo::RegistryMode::PROXY)?;
+                }
+            }
+        }
     }
 
     crate::vfs::mount(
