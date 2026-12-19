@@ -275,7 +275,17 @@ pub fn folded_text(max_lines: usize) -> Vec<String> {
 /// Canonical higher-half kernel address check.
 #[inline]
 pub fn is_kernel_address(addr: u64) -> bool {
-    (addr >> 48) == 0xffff && addr >= KERNEL_ADDR_START
+    #[cfg(target_arch = "riscv64")]
+    {
+        // Sv39: kernel text and the HHDM are identity-mapped at their
+        // physical addresses; the vmalloc arena lives in the high half.
+        return crate::memory::physical_access::identity_range_accessible(addr, 1)
+            || addr >= 0xFFFF_FFC0_0000_0000;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        (addr >> 48) == 0xffff && addr >= KERNEL_ADDR_START
+    }
 }
 
 /// Pure frame-pointer unwind shared by the IRQ path and host tests.
@@ -340,7 +350,7 @@ fn read_kernel_u64(addr: u64) -> Option<u64> {
     if !is_kernel_address(addr) {
         return None;
     }
-    let phys = crate::memory::paging::translate(x86_64::VirtAddr::new(addr))?;
+    let phys = crate::memory::paging::translate(crate::arch::xshim::VirtAddr::new(addr))?;
     let virt = crate::memory::phys_to_virt(phys.as_u64());
     // SAFETY: `translate` returned a live physical mapping for `addr`; the HHDM
     // virtual alias is therefore valid for a u64 read. `read_unaligned` avoids

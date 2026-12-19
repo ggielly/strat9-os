@@ -168,11 +168,16 @@ extern "C" fn thread_child_start(ctx_ptr: u64) -> ! {
     // and passed as immutable bootstrap data for this task only.
     let boxed = unsafe { Box::from_raw(ctx_ptr as *mut ThreadUserContext) };
     let ctx = *boxed;
+    // On RISC-V the trap vector must point at the U-mode entry before the
+    // first `sret` to userspace (stvec is otherwise still the S-mode entry).
+    #[cfg(target_arch = "riscv64")]
+    crate::arch::riscv64::trap::prepare_user_entry();
     // SAFETY: Assembly routine performs an iretq into userspace with validated context.
     unsafe { thread_iret_from_ctx(&ctx as *const ThreadUserContext) }
 }
 
 /// Performs the thread iret from ctx operation.
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 unsafe extern "C" fn thread_iret_from_ctx(_ctx: *const ThreadUserContext) -> ! {
     core::arch::naked_asm!(
@@ -202,6 +207,44 @@ unsafe extern "C" fn thread_iret_from_ctx(_ctx: *const ThreadUserContext) -> ! {
         off_user_cs = const THREAD_OFF_USER_CS,
         off_user_rflags = const THREAD_OFF_USER_RFLAGS,
         off_user_ss = const THREAD_OFF_USER_SS,
+    );
+}
+
+/// RISC-V variant: enter U-mode with `sret`.
+///
+/// `user_cs` / `user_ss` are x86 segment selectors with no RISC-V
+/// equivalent and are ignored; the x86 RFLAGS IF bit is mapped onto
+/// `sstatus.SPIE`.
+#[cfg(target_arch = "riscv64")]
+#[unsafe(naked)]
+unsafe extern "C" fn thread_iret_from_ctx(_ctx: *const ThreadUserContext) -> ! {
+    core::arch::naked_asm!(
+        // a0 = ctx. Map RFLAGS.IF (bit 9) onto sstatus.SPIE (bit 5).
+        "ld t0, {off_user_rflags}(a0)",
+        "srli t0, t0, 9",
+        "andi t0, t0, 1",
+        "slli t0, t0, 5",
+        // sstatus: SPP = 0 (return to U-mode), SPIE = previous IF.
+        "csrr t1, sstatus",
+        "li t2, -257", // ~(1 << 8)
+        "and t1, t1, t2",
+        "li t2, -33", // ~(1 << 5)
+        "and t1, t1, t2",
+        "or t1, t1, t0",
+        "csrw sstatus, t1",
+        // No interrupt window between here and sret: SIE is cleared and
+        // sret itself restores it from SPIE in U-mode.
+        "csrci sstatus, 0x2",
+        "ld t1, {off_entry}(a0)",
+        "csrw sepc, t1",
+        "ld t1, {off_arg0}(a0)",
+        "ld sp, {off_stack_top}(a0)",
+        "mv a0, t1",
+        "sret",
+        off_entry = const THREAD_OFF_ENTRY,
+        off_stack_top = const THREAD_OFF_STACK_TOP,
+        off_arg0 = const THREAD_OFF_ARG0,
+        off_user_rflags = const THREAD_OFF_USER_RFLAGS,
     );
 }
 

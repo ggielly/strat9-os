@@ -40,8 +40,10 @@ use crate::ipc::{channel, port, semaphore, shared_ring, ChanId, PortId, RingId, 
 use super::{
     chan, debug, error::SyscallError, exec::sys_execve, fork::sys_fork, iommu, ipc_port, ipc_ring,
     ipc_v2, net, numbers::*, pci, process as proc_sys, sched, semaphore as sem_handler, trace,
-    transport, vmm, volume, SyscallFrame,
+    transport, volume, SyscallFrame,
 };
+#[cfg(target_arch = "x86_64")]
+use super::vmm;
 use crate::{
     async_io::syscall as async_sys,
     capability::{release_capability, CapId, CapPermissions, ResourceType},
@@ -404,37 +406,69 @@ pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_PCI_MSI_FREE => iommu::sys_pci_msi_free(arg1),
 
         // Virtualization s9vm (560-579) ====================================
+        #[cfg(target_arch = "x86_64")]
         SYS_VMM_CREATE => vmm::sys_vmm_create(arg1, arg2, arg3),
+        #[cfg(target_arch = "x86_64")]
         SYS_VMM_DESTROY => vmm::sys_vmm_destroy(arg1),
+        #[cfg(target_arch = "x86_64")]
         SYS_VMM_MAP_MEM => vmm::sys_vmm_map_mem(arg1, arg2, arg3, arg4, frame.r8),
+        #[cfg(target_arch = "x86_64")]
         SYS_VMM_SET_REGS => vmm::sys_vmm_set_regs(arg1, arg2),
+        #[cfg(target_arch = "x86_64")]
         SYS_VMM_GET_REGS => vmm::sys_vmm_get_regs(arg1, arg2),
+        #[cfg(target_arch = "x86_64")]
         SYS_VMM_RUN => vmm::sys_vmm_run(arg1),
+        #[cfg(target_arch = "x86_64")]
         SYS_VMM_INJECT_IRQ => vmm::sys_vmm_inject_irq(arg1, arg2),
+        #[cfg(target_arch = "x86_64")]
         SYS_VMM_EXIT_HANDLER => vmm::sys_vmm_exit_handler(arg1, arg2),
+        #[cfg(target_arch = "x86_64")]
         SYS_VMM_IRQ_WAIT => vmm::sys_vmm_irq_wait(arg1, arg2),
+        #[cfg(target_arch = "x86_64")]
         SYS_VMM_INFO => vmm::sys_vmm_info(arg1, arg2),
+        #[cfg(target_arch = "x86_64")]
         SYS_VMM_CREATE_VCPU => vmm::sys_vmm_create_vcpu(arg1, arg2),
+        #[cfg(target_arch = "x86_64")]
         SYS_VMM_DESTROY_VCPU => vmm::sys_vmm_destroy_vcpu(arg1),
+        #[cfg(target_arch = "x86_64")]
         SYS_VMM_MAP_IOMMU => vmm::sys_vmm_map_iommu(arg1, arg2),
+        #[cfg(target_arch = "x86_64")]
         SYS_VMM_SET_CPUID_POLICY => vmm::sys_vmm_set_cpuid_policy(arg1, arg2),
+        #[cfg(target_arch = "x86_64")]
         SYS_VMM_PAUSE => vmm::sys_vmm_pause(arg1),
+        #[cfg(target_arch = "x86_64")]
         SYS_VMM_RESUME => vmm::sys_vmm_resume(arg1),
+        #[cfg(target_arch = "x86_64")]
         SYS_VMM_INJECT_NMI => vmm::sys_vmm_inject_nmi(arg1),
+        #[cfg(target_arch = "x86_64")]
         SYS_VMM_DEBUG_DUMP => vmm::sys_vmm_debug_dump(arg1),
+        #[cfg(target_arch = "x86_64")]
         SYS_VMM_EXIT_COMPLETE => vmm::sys_vmm_exit_complete(arg1, arg2, arg3),
+        #[cfg(target_arch = "x86_64")]
         SYS_VMM_CONSOLE_INPUT => vmm::sys_vmm_console_input(arg1, arg2, arg3),
+        #[cfg(target_arch = "x86_64")]
         SYS_VMM_CONSOLE_OUTPUT => vmm::sys_vmm_console_output(arg1, arg2, arg3),
+        #[cfg(target_arch = "x86_64")]
         SYS_VMM_BOOT_INFO => vmm::sys_vmm_boot_info(arg1, arg2),
+        #[cfg(target_arch = "x86_64")]
         SYS_VMM_LIST => vmm::sys_vmm_list(arg1, arg2, arg3),
+        #[cfg(target_arch = "x86_64")]
         SYS_VMM_STATS => vmm::sys_vmm_stats(arg1, arg2),
+        #[cfg(target_arch = "x86_64")]
         SYS_VMM_LOAD_IMAGE => vmm::sys_vmm_load_image(arg1, arg2, arg3, arg4, arg5),
+        #[cfg(target_arch = "x86_64")]
         SYS_VMM_ACPI => vmm::sys_vmm_acpi(arg1, arg2),
+        #[cfg(target_arch = "x86_64")]
         SYS_VMM_VCPU_LIST => vmm::sys_vmm_vcpu_list(arg1, arg2, arg3),
+        #[cfg(target_arch = "x86_64")]
         SYS_VMM_VCPU_REGS => vmm::sys_vmm_vcpu_regs(arg1, arg2),
+        #[cfg(target_arch = "x86_64")]
         SYS_VMM_BOOT_PARAMS => vmm::sys_vmm_boot_params(arg1, arg2),
+        #[cfg(target_arch = "x86_64")]
         SYS_VMM_LOAD_MODULE => vmm::sys_vmm_load_module(arg1, arg2, arg3, arg4),
+        #[cfg(target_arch = "x86_64")]
         SYS_VMM_SET_CMDLINE => vmm::sys_vmm_set_cmdline(arg1, arg2, arg3),
+        #[cfg(target_arch = "x86_64")]
         SYS_VMM_LOAD_DISK => vmm::sys_vmm_load_disk(arg1, arg2, arg3),
 
         // Storage syscalls (600-699) ========================================

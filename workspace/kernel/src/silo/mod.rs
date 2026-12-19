@@ -138,6 +138,11 @@ impl OctalMode {
         }
     }
 
+    /// True when no digit grants anything.
+    pub const fn is_empty(&self) -> bool {
+        self.control.bits() == 0 && self.hardware.bits() == 0 && self.registry.bits() == 0
+    }
+
     /// Returns whether subset of.
     pub const fn is_subset_of(&self, other: &OctalMode) -> bool {
         (self.control.bits() & !other.control.bits() == 0)
@@ -3342,6 +3347,56 @@ pub fn enforce_cap_for_current_task(handle: u64) -> Result<(), SyscallError> {
     }
 
     Err(SyscallError::PermissionDenied)
+}
+
+/// Check the current task's silo mode against a required octal mode.
+fn enforce_mode_for_current_task(required: OctalMode) -> Result<(), SyscallError> {
+    let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    if is_admin_task(&task) {
+        return Ok(());
+    }
+    let mgr = SILO_MANAGER.lock();
+    let silo_id = mgr
+        .silo_for_task(task.id)
+        .ok_or(SyscallError::PermissionDenied)?;
+    let silo = mgr.get(silo_id)?;
+    let mode = silo.mode;
+    let sandboxed = silo.sandboxed;
+    drop(mgr);
+    if sandboxed && !required.is_empty() {
+        return Err(SyscallError::PermissionDenied);
+    }
+    if required.is_subset_of(&mode) {
+        Ok(())
+    } else {
+        Err(SyscallError::PermissionDenied)
+    }
+}
+
+/// Require Hardware-digit bits (bedrock access) for the current task.
+pub fn enforce_hardware_for_current_task(required: HardwareMode) -> Result<(), SyscallError> {
+    enforce_mode_for_current_task(OctalMode {
+        control: ControlMode::empty(),
+        hardware: required,
+        registry: RegistryMode::empty(),
+    })
+}
+
+/// Best-effort read of a silo's CPU control config:
+/// `(cpu_shares, cpu_quota_us, cpu_period_us)`.
+///
+/// Non-blocking (`try_lock`) so it is safe to call from scheduler safe
+/// points (deferred tick accounting) without inverting the
+/// `SILO_MANAGER -> scheduler` lock order. Returns `None` when the registry
+/// is contended or the silo does not exist.
+pub fn try_silo_cpu_config(silo_id: u32) -> Option<(u32, u64, u64)> {
+    let mgr = SILO_MANAGER.try_lock()?;
+    let silo = mgr.get(silo_id).ok()?;
+    Some((
+        silo.config.cpu_shares,
+        silo.config.cpu_quota_us,
+        silo.config.cpu_period_us,
+    ))
 }
 
 /// Performs the enforce registry bind for current task operation.

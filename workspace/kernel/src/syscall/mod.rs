@@ -61,6 +61,7 @@ pub mod signal;
 pub mod time;
 pub mod trace;
 pub mod transport;
+#[cfg(target_arch = "x86_64")]
 pub mod vmm;
 pub mod volume;
 pub mod wait;

@@ -854,6 +854,7 @@ pub fn maybe_preempt_from_interrupt(
                 iret_frame.and_then(|frame| validate_iret_frame(frame).err())
             };
             if let Some(reason) = invalid_reason {
+                #[cfg(target_arch = "x86_64")]
                 unsafe { core::arch::asm!("mov al, 'A'; out 0xe9, al", out("al") _) };
                 if let Some(frame) = iret_frame {
                     crate::serial_force_println!(
