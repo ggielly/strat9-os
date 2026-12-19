@@ -1,3 +1,4 @@
+use crate::error;
 use core::{
     mem,
     ops::{Deref, DerefMut},
@@ -8,8 +9,152 @@ pub const PAGE_SIZE: usize = 4096;
 /// Size of the metadata region used to transfer information from the kernel to the bootstrapper.
 pub const KERNEL_METADATA_SIZE: usize = 4 * PAGE_SIZE;
 
-// Note: syscall0..syscall6 raw invocation functions are defined in lib.rs
-// (explicit functions instead of macro for compatibility with recent Rust nightlies).
+// ===========================================================================
+// Raw syscall invocation (userspace only)
+// ===========================================================================
+// Explicit functions instead of a macro for compatibility with recent Rust
+// nightlies. The riscv64 counterpart lives in `arch/riscv64.rs` and follows
+// the RISC-V psABI (`a7` = number, `a0`-`a5` = args, `a0` = return).
+
+#[cfg(feature = "userspace")]
+/// Invoke a syscall with no argument registers.
+pub unsafe fn syscall0(mut a: usize) -> error::Result<usize> {
+    core::arch::asm!(
+        "syscall",
+        inout("rax") a,
+        out("rcx") _,
+        out("r11") _,
+        clobber_abi("C"),
+        options(nostack),
+    );
+    error::Error::demux(a)
+}
+
+#[cfg(feature = "userspace")]
+/// Invoke a syscall with one argument (`rdi`).
+pub unsafe fn syscall1(mut a: usize, b: usize) -> error::Result<usize> {
+    core::arch::asm!(
+        "syscall",
+        inout("rax") a,
+        in("rdi") b,
+        out("rcx") _,
+        out("r11") _,
+        clobber_abi("C"),
+        options(nostack),
+    );
+    error::Error::demux(a)
+}
+
+#[cfg(feature = "userspace")]
+/// Invoke a syscall with two arguments (`rdi`, `rsi`).
+pub unsafe fn syscall2(mut a: usize, b: usize, c: usize) -> error::Result<usize> {
+    core::arch::asm!(
+        "syscall",
+        inout("rax") a,
+        in("rdi") b,
+        in("rsi") c,
+        out("rcx") _,
+        out("r11") _,
+        clobber_abi("C"),
+        options(nostack),
+    );
+    error::Error::demux(a)
+}
+
+#[cfg(feature = "userspace")]
+/// Invoke a syscall with three arguments (`rdi`, `rsi`, `rdx`).
+pub unsafe fn syscall3(mut a: usize, b: usize, c: usize, d: usize) -> error::Result<usize> {
+    core::arch::asm!(
+        "syscall",
+        inout("rax") a,
+        in("rdi") b,
+        in("rsi") c,
+        in("rdx") d,
+        out("rcx") _,
+        out("r11") _,
+        clobber_abi("C"),
+        options(nostack),
+    );
+    error::Error::demux(a)
+}
+
+#[cfg(feature = "userspace")]
+/// Invoke a syscall with four arguments (`rdi`, `rsi`, `rdx`, `r10`).
+pub unsafe fn syscall4(
+    mut a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
+    e: usize,
+) -> error::Result<usize> {
+    core::arch::asm!(
+        "syscall",
+        inout("rax") a,
+        in("rdi") b,
+        in("rsi") c,
+        in("rdx") d,
+        in("r10") e,
+        out("rcx") _,
+        out("r11") _,
+        clobber_abi("C"),
+        options(nostack),
+    );
+    error::Error::demux(a)
+}
+
+#[cfg(feature = "userspace")]
+/// Invoke a syscall with five arguments (`rdi`, `rsi`, `rdx`, `r10`, `r8`).
+pub unsafe fn syscall5(
+    mut a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
+    e: usize,
+    f: usize,
+) -> error::Result<usize> {
+    core::arch::asm!(
+        "syscall",
+        inout("rax") a,
+        in("rdi") b,
+        in("rsi") c,
+        in("rdx") d,
+        in("r10") e,
+        in("r8") f,
+        out("rcx") _,
+        out("r11") _,
+        clobber_abi("C"),
+        options(nostack),
+    );
+    error::Error::demux(a)
+}
+
+#[cfg(feature = "userspace")]
+/// Invoke a syscall with six arguments (`rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`).
+pub unsafe fn syscall6(
+    mut a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
+    e: usize,
+    f: usize,
+    g: usize,
+) -> error::Result<usize> {
+    core::arch::asm!(
+        "syscall",
+        inout("rax") a,
+        in("rdi") b,
+        in("rsi") c,
+        in("rdx") d,
+        in("r10") e,
+        in("r8") f,
+        in("r9") g,
+        out("rcx") _,
+        out("r11") _,
+        clobber_abi("C"),
+        options(nostack),
+    );
+    error::Error::demux(a)
+}
 
 #[derive(Copy, Clone, Debug, Default)]
 #[repr(C)]

@@ -15,10 +15,12 @@ TARGET_NAME ?= riscv64-strat9
 
 KERNEL_DIR ?= workspace/kernel
 BUILD_DIR ?= build/riscv
-# Default cargo target dir is the workspace-root `target/`. If a global
-# cargo config redirects `build.target-dir` (e.g. a shared build cache),
-# override KERNEL_ELF on the command line.
-KERNEL_ELF ?= $(abspath target/$(TARGET_NAME)/release/kernel)
+# Pin cargo's target directory so KERNEL_ELF is predictable even when a
+# machine-level cargo config redirects `build.target-dir` (this overrides it;
+# callers can still pass their own CARGO_TARGET_DIR). `target/` is gitignored.
+CARGO_TARGET_DIR ?= $(abspath target)
+export CARGO_TARGET_DIR
+KERNEL_ELF ?= $(CARGO_TARGET_DIR)/$(TARGET_NAME)/release/kernel
 QEMU_LOG ?= $(abspath $(BUILD_DIR)/qemu.log)
 QEMU_SCRIPT ?= $(abspath tools/scripts/run-qemu-riscv.sh)
 # This cargo nightly requires -Zjson-target-spec for JSON target specs.

@@ -1,7 +1,19 @@
-//! VirtIO over MMIO transport (modern, version 2) for QEMU `virt`.
+//! VirtIO over MMIO transport for QEMU `virt`.
+//!
+//! Both transport generations are supported:
+//!
+//! - **version 1 (legacy)**: contiguous vring configured through
+//!   `QueueAlign`/`QueuePFN`, no `FEATURES_OK` state. QEMU's virtio-mmio
+//!   defaults to this generation unless `force-legacy` is disabled.
+//! - **version 2 (modern)**: separate descriptor/available/used
+//!   addresses through `QueueDesc`/`QueueDriver`/`QueueDevice`, plus
+//!   `QueueReady` and the `FEATURES_OK` handshake.
+//!
+//! The transport version is read from the `Version` register at offset
+//! 0x004 at discovery time and stored in [`MmioDeviceInfo::version`].
 //!
 //! Reference: VirtIO 1.2, section 4.2 (MMIO transport), 2.6 (split
-//! virtqueue) and 2.7 (used ring).
+//! virtqueue) and 2.7 (used ring); VirtIO 0.9.5 for the legacy layout.
 //!
 //! Register window (4 KiB per device, little endian):
 //!
@@ -18,7 +30,9 @@
 //! | 0x030  | QueueSel               |
 //! | 0x034  | QueueNumMax            |
 //! | 0x038  | QueueNum               |
-//! | 0x044  | QueueReady             |
+//! | 0x03c  | QueueAlign (legacy)    |
+//! | 0x040  | QueuePFN (legacy)      |
+//! | 0x044  | QueueReady (modern)    |
 //! | 0x050  | QueueNotify            |
 //! | 0x060  | InterruptStatus        |
 //! | 0x064  | InterruptACK           |
@@ -30,7 +44,7 @@
 //! | 0x100+ | Device-specific config |
 //!
 //! This module provides the transport and a split virtqueue backed by a
-//! single DMA page. Device drivers (virtio-blk, virtio-rng) live in
+//! DMA allocation. Device drivers (virtio-blk, virtio-rng) live in
 //! sibling modules.
 
 use core::{
@@ -55,9 +69,13 @@ const VIRTIO_MMIO_DEVICE_FEATURES: u64 = 0x010;
 const VIRTIO_MMIO_DEVICE_FEATURES_SEL: u64 = 0x014;
 const VIRTIO_MMIO_DRIVER_FEATURES: u64 = 0x020;
 const VIRTIO_MMIO_DRIVER_FEATURES_SEL: u64 = 0x024;
+/// Legacy-only: page size used to interpret `QueuePFN`.
+const VIRTIO_MMIO_GUEST_PAGE_SIZE: u64 = 0x028;
 const VIRTIO_MMIO_QUEUE_SEL: u64 = 0x030;
 const VIRTIO_MMIO_QUEUE_NUM_MAX: u64 = 0x034;
 const VIRTIO_MMIO_QUEUE_NUM: u64 = 0x038;
+const VIRTIO_MMIO_QUEUE_ALIGN: u64 = 0x03c;
+const VIRTIO_MMIO_QUEUE_PFN: u64 = 0x040;
 const VIRTIO_MMIO_QUEUE_READY: u64 = 0x044;
 const VIRTIO_MMIO_QUEUE_NOTIFY: u64 = 0x050;
 const VIRTIO_MMIO_INTERRUPT_STATUS: u64 = 0x060;
@@ -136,7 +154,9 @@ pub fn discover(devices: &[RiscvVirtioMmioDevice], out: &mut [MmioDeviceInfo]) -
         }
         // Queue 0 is the default queue; read its size for diagnostics.
         write32(device.base, VIRTIO_MMIO_QUEUE_SEL, 0);
-        write32(device.base, VIRTIO_MMIO_DEVICE_FEATURES_SEL, 0);
+        if version >= 2 {
+            write32(device.base, VIRTIO_MMIO_DEVICE_FEATURES_SEL, 0);
+        }
         out[count] = MmioDeviceInfo {
             base: device.base,
             version,
@@ -176,9 +196,13 @@ pub fn initialize(info: &MmioDeviceInfo) -> Result<(), &'static str> {
     driver_features &= device_features;
     write_driver_features(info.base, driver_features, info.version);
 
-    add_status(info.base, VIRTIO_STATUS_FEATURES_OK);
-    if read32(info.base, VIRTIO_MMIO_STATUS) & VIRTIO_STATUS_FEATURES_OK == 0 {
-        return Err("virtio features rejected");
+    if info.version >= 2 {
+        // FEATURES_OK only exists on the modern transport; legacy devices
+        // go straight from feature negotiation to queue setup.
+        add_status(info.base, VIRTIO_STATUS_FEATURES_OK);
+        if read32(info.base, VIRTIO_MMIO_STATUS) & VIRTIO_STATUS_FEATURES_OK == 0 {
+            return Err("virtio features rejected");
+        }
     }
     Ok(())
 }
@@ -205,11 +229,12 @@ fn add_status(base: u64, status: u32) {
 }
 
 fn read_device_features(base: u64, version: u32) -> u64 {
+    if version < 2 {
+        // Legacy: a single 32-bit feature word, no selector register.
+        return read32(base, VIRTIO_MMIO_DEVICE_FEATURES) as u64;
+    }
     write32(base, VIRTIO_MMIO_DEVICE_FEATURES_SEL, 0);
     let low = read32(base, VIRTIO_MMIO_DEVICE_FEATURES) as u64;
-    if version < 2 {
-        return low;
-    }
     write32(base, VIRTIO_MMIO_DEVICE_FEATURES_SEL, 1);
     let high = read32(base, VIRTIO_MMIO_DEVICE_FEATURES) as u64;
     write32(base, VIRTIO_MMIO_DEVICE_FEATURES_SEL, 0);
@@ -217,12 +242,15 @@ fn read_device_features(base: u64, version: u32) -> u64 {
 }
 
 fn write_driver_features(base: u64, features: u64, version: u32) {
+    if version < 2 {
+        // Legacy: GuestFeatures is a single 32-bit register at 0x020.
+        write32(base, VIRTIO_MMIO_DRIVER_FEATURES, features as u32);
+        return;
+    }
     write32(base, VIRTIO_MMIO_DRIVER_FEATURES_SEL, 0);
     write32(base, VIRTIO_MMIO_DRIVER_FEATURES, features as u32);
-    if version >= 2 {
-        write32(base, VIRTIO_MMIO_DRIVER_FEATURES_SEL, 1);
-        write32(base, VIRTIO_MMIO_DRIVER_FEATURES, (features >> 32) as u32);
-    }
+    write32(base, VIRTIO_MMIO_DRIVER_FEATURES_SEL, 1);
+    write32(base, VIRTIO_MMIO_DRIVER_FEATURES, (features >> 32) as u32);
 }
 
 // ---------------------------------------------------------------------------
@@ -234,6 +262,9 @@ fn write_driver_features(base: u64, features: u64, version: u32) {
 pub(crate) const VIRTQ_MAX_SIZE: u16 = 8;
 
 const VIRTQ_PAGE_SIZE: usize = 4096;
+/// Upper bound for the ring allocation: descriptors + available ring in
+/// the first page, used ring in the second.
+const VIRTQ_MAX_RING_SIZE: usize = 2 * VIRTQ_PAGE_SIZE;
 const VIRTQ_DESC_F_NEXT: u16 = 1;
 const VIRTQ_DESC_F_WRITE: u16 = 2;
 
@@ -269,15 +300,16 @@ struct VirtqUsed {
     idx: u16,
 }
 
-/// Split virtqueue backed by one DMA page holding the descriptor
-/// table, the available ring and the used ring.
+/// Split virtqueue backed by one contiguous DMA allocation holding the
+/// descriptor table, the available ring and the used ring.
 ///
-/// Layout inside the page:
+/// Layout inside the allocation:
 /// - descriptors at offset 0 (16-byte aligned),
 /// - available ring right after (2-byte aligned),
-/// - used ring right after (4-byte aligned).
+/// - used ring at the next page boundary (4-byte aligned), which is
+///   exactly where the legacy transport expects it.
 pub(crate) struct SplitVirtqueue {
-    /// Keeps the backing page alive and pinned for the device.
+    /// Keeps the backing DMA allocation alive and pinned for the device.
     _ring: DmaBuffer,
     desc: *mut VirtqDesc,
     avail_idx: *mut u16,
@@ -306,21 +338,25 @@ impl SplitVirtqueue {
         if !queue_size.is_power_of_two() || queue_size < 2 {
             return Err("virtqueue: size must be a power of two >= 2");
         }
-        let ring =
-            DmaBuffer::alloc(VIRTQ_PAGE_SIZE).map_err(|_| "virtqueue: ring allocation failed")?;
-        let virt = ring.virt_addr();
-        let phys = ring.dma_addr().as_u64();
-        // The DMA buffer is not zeroed: clear descriptors and ring indices.
-        unsafe { core::ptr::write_bytes(virt as *mut u8, 0, VIRTQ_PAGE_SIZE) };
-
         let desc_size = queue_size as usize * size_of::<VirtqDesc>();
         let avail_offset = align_up(desc_size, 2);
         let avail_size = size_of::<VirtqAvail>() + 2 * queue_size as usize;
-        let used_offset = align_up(avail_offset + avail_size, 4);
+        // The legacy transport derives the used ring position from the
+        // descriptor PFN as ALIGN(avail_end, PAGE_SIZE), so the layout must
+        // keep the used ring page-aligned for both transport versions.
+        let used_offset = align_up(avail_offset + avail_size, VIRTQ_PAGE_SIZE);
         let used_size = size_of::<VirtqUsed>() + size_of::<VirtqUsedElem>() * queue_size as usize;
-        if used_offset + used_size > VIRTQ_PAGE_SIZE {
-            return Err("virtqueue: rings do not fit in one page");
+        let total_size = used_offset + used_size;
+        if total_size > VIRTQ_MAX_RING_SIZE {
+            return Err("virtqueue: rings do not fit in the ring allocation");
         }
+        let ring_bytes = align_up(total_size, VIRTQ_PAGE_SIZE);
+
+        let ring = DmaBuffer::alloc(ring_bytes).map_err(|_| "virtqueue: ring allocation failed")?;
+        let virt = ring.virt_addr();
+        let phys = ring.dma_addr().as_u64();
+        // The DMA buffer is not zeroed: clear descriptors and ring indices.
+        unsafe { core::ptr::write_bytes(virt as *mut u8, 0, ring_bytes) };
 
         let desc = virt as *mut VirtqDesc;
         let avail = (virt + avail_offset as u64) as *mut VirtqAvail;
@@ -475,10 +511,16 @@ impl SplitVirtqueue {
 // ---------------------------------------------------------------------------
 
 /// Program queue `index` with the addresses of `queue`.
+///
+/// Modern transports receive the three ring addresses separately;
+/// legacy transports receive the page frame number of the descriptor
+/// table plus the ring alignment, from which the device derives the
+/// available and used rings (VirtIO 0.9.5, 2.4.2).
 pub(crate) fn setup_queue(
     base: u64,
     index: u16,
     queue: &SplitVirtqueue,
+    version: u32,
 ) -> Result<(), &'static str> {
     write32(base, VIRTIO_MMIO_QUEUE_SEL, index as u32);
     let max = read32(base, VIRTIO_MMIO_QUEUE_NUM_MAX);
@@ -489,15 +531,31 @@ pub(crate) fn setup_queue(
         return Err("virtio: queue too large for device");
     }
     write32(base, VIRTIO_MMIO_QUEUE_NUM, queue.size() as u32);
-    write64(base, VIRTIO_MMIO_QUEUE_DESC_LOW, queue.desc_phys());
-    write64(base, VIRTIO_MMIO_QUEUE_DRIVER_LOW, queue.avail_phys());
-    write64(base, VIRTIO_MMIO_QUEUE_DEVICE_LOW, queue.used_phys());
-    write32(base, VIRTIO_MMIO_QUEUE_READY, 1);
+    if version >= 2 {
+        write64(base, VIRTIO_MMIO_QUEUE_DESC_LOW, queue.desc_phys());
+        write64(base, VIRTIO_MMIO_QUEUE_DRIVER_LOW, queue.avail_phys());
+        write64(base, VIRTIO_MMIO_QUEUE_DEVICE_LOW, queue.used_phys());
+        write32(base, VIRTIO_MMIO_QUEUE_READY, 1);
+    } else {
+        let pfn = queue.desc_phys() >> 12;
+        if pfn > u32::MAX as u64 {
+            return Err("virtio: legacy queue address above 4 GiB");
+        }
+        // Legacy QueuePFN is a page number scaled by GuestPageSize
+        // (QEMU: value << guest_page_shift), so the page size must be
+        // programmed before the PFN or the device reads the wrong ring.
+        write32(base, VIRTIO_MMIO_GUEST_PAGE_SIZE, VIRTQ_PAGE_SIZE as u32);
+        write32(base, VIRTIO_MMIO_QUEUE_ALIGN, VIRTQ_PAGE_SIZE as u32);
+        write32(base, VIRTIO_MMIO_QUEUE_PFN, pfn as u32);
+    }
     Ok(())
 }
 
 /// Notify the device that queue `index` has new buffers.
 pub(crate) fn notify(base: u64, index: u16) {
+    // Order the doorbell after the available-ring publication: the
+    // device may read the ring as soon as it sees the notification.
+    fence(Ordering::SeqCst);
     write32(base, VIRTIO_MMIO_QUEUE_NOTIFY, index as u32);
 }
 
@@ -536,7 +594,10 @@ pub(crate) fn enable_irq(base: u64, irq: Option<u32>) -> Result<(), &'static str
 }
 
 /// Maximum number of poll iterations when no timer is available.
-const MAX_WAIT_SPINS: u64 = 50_000_000;
+const MAX_WAIT_SPINS: u64 = 5_000_000;
+/// Acknowledge the device interrupt every N spins while polling (MMIO
+/// reads are expensive, especially under emulation).
+const ACK_INTERVAL_SPINS: u64 = 256;
 
 /// Poll the used ring until the submitted chain completes.
 ///
@@ -557,7 +618,9 @@ pub(crate) fn wait_used(queue: &mut SplitVirtqueue, base: u64) -> Result<(u16, u
         }
         // Acknowledge in polling mode too: if the IRQ is not routed yet
         // this prevents a pending interrupt from storming later.
-        ack_interrupt(base);
+        if spins % ACK_INTERVAL_SPINS == 0 {
+            ack_interrupt(base);
+        }
         if let Some(deadline) = deadline {
             if super::rdtsc() >= deadline {
                 return Err("virtio: request timeout");

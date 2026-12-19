@@ -1,3 +1,4 @@
+#[cfg(target_arch = "x86_64")]
 use crate::x86_crate_shim::instructions::port::Port;
 use core::fmt;
 
@@ -23,10 +24,21 @@ pub struct QemuDebug;
 
 impl fmt::Write for QemuDebug {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        let mut port = Port::new(0xe9);
-        for &byte in s.as_bytes() {
-            unsafe {
-                port.write(byte);
+        // x86: QEMU debugcon port 0xE9. riscv64 has no port I/O: route the
+        // debug stream to the serial console instead.
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut port = Port::new(0xe9);
+            for &byte in s.as_bytes() {
+                unsafe {
+                    port.write(byte);
+                }
+            }
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            for &byte in s.as_bytes() {
+                crate::arch::riscv64::serial::putc(byte);
             }
         }
         Ok(())

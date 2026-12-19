@@ -386,6 +386,12 @@ impl Signal {
 
 pub const SIGNAL_FRAME_MAGIC: u64 = 0x5354_5239_5349_4700;
 
+/// Register context saved on the user stack when a signal handler runs.
+///
+/// The layout follows the architecture's return frame: on x86_64 the iret
+/// frame plus the general purpose registers; on riscv64 all 31 GPRs plus
+/// `sepc`/`sstatus`, restored by `SYS_RT_SIGRETURN`.
+#[cfg(target_arch = "x86_64")]
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub struct SignalFrame {
@@ -411,6 +417,91 @@ pub struct SignalFrame {
     pub r14: u64,
     pub r15: u64,
     pub magic: u64,
+}
+
+/// RISC-V register context saved on the user stack.
+///
+/// `regs[i - 1]` holds `x{i}` (x0 is hardwired zero); `sepc`/`sstatus` and
+/// the interrupted `sp` complete the resumable context.
+#[cfg(target_arch = "riscv64")]
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct SignalFrame {
+    pub restorer: u64,
+    pub signo: u64,
+    pub saved_mask: u64,
+    pub sepc: u64,
+    pub sstatus: u64,
+    pub sp: u64,
+    /// x1..x31, indexed by register number minus one.
+    pub regs: [u64; 31],
+    pub magic: u64,
+}
+
+#[cfg(target_arch = "riscv64")]
+impl SignalFrame {
+    /// Snapshot the U-mode register file of `tf`.
+    pub fn capture(tf: &crate::arch::riscv64::trap::TrapFrame) -> Self {
+        let mut regs = [0u64; 31];
+        let gprs = [
+            tf.ra, tf.sp, tf.gp, tf.tp, tf.t0, tf.t1, tf.t2, tf.s0, tf.s1, tf.a0, tf.a1, tf.a2,
+            tf.a3, tf.a4, tf.a5, tf.a6, tf.a7, tf.s2, tf.s3, tf.s4, tf.s5, tf.s6, tf.s7, tf.s8,
+            tf.s9, tf.s10, tf.s11, tf.t3, tf.t4, tf.t5, tf.t6,
+        ];
+        for (slot, value) in regs.iter_mut().zip(gprs) {
+            *slot = value as u64;
+        }
+        Self {
+            restorer: 0,
+            signo: 0,
+            saved_mask: 0,
+            sepc: tf.sepc as u64,
+            sstatus: tf.sstatus as u64,
+            sp: tf.sp as u64,
+            regs,
+            magic: SIGNAL_FRAME_MAGIC,
+        }
+    }
+
+    /// Restore the register file saved by [`SignalFrame::capture`].
+    pub fn restore(&self, tf: &mut crate::arch::riscv64::trap::TrapFrame) {
+        let r = |i: usize| self.regs[i - 1] as usize;
+        tf.ra = r(1);
+        tf.sp = r(2);
+        tf.gp = r(3);
+        tf.tp = r(4);
+        tf.t0 = r(5);
+        tf.t1 = r(6);
+        tf.t2 = r(7);
+        tf.s0 = r(8);
+        tf.s1 = r(9);
+        tf.a0 = r(10);
+        tf.a1 = r(11);
+        tf.a2 = r(12);
+        tf.a3 = r(13);
+        tf.a4 = r(14);
+        tf.a5 = r(15);
+        tf.a6 = r(16);
+        tf.a7 = r(17);
+        tf.s2 = r(18);
+        tf.s3 = r(19);
+        tf.s4 = r(20);
+        tf.s5 = r(21);
+        tf.s6 = r(22);
+        tf.s7 = r(23);
+        tf.s8 = r(24);
+        tf.s9 = r(25);
+        tf.s10 = r(26);
+        tf.s11 = r(27);
+        tf.t3 = r(28);
+        tf.t4 = r(29);
+        tf.t5 = r(30);
+        tf.t6 = r(31);
+        // `sp` in the register file is authoritative for the resumed context.
+        tf.sp = self.sp as usize;
+        tf.sepc = self.sepc as usize;
+        tf.sstatus = self.sstatus as usize;
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -546,32 +637,62 @@ fn deliver_pending_signal_inner(
     }
 
     let user_rsp = frame.iret_rsp;
-    let frame_size = core::mem::size_of::<SignalFrame>() as u64;
-    let new_rsp = ((user_rsp - frame_size) & !0xF) - 8;
 
-    let sig_frame = SignalFrame {
-        restorer,
-        signo: signal.as_u32() as u64,
-        saved_mask: task.blocked_signals.get_mask(),
-        rip: frame.iret_rip,
-        rsp: frame.iret_rsp,
-        rflags: frame.iret_rflags,
-        rax: frame.rax,
-        rcx: frame.rcx,
-        rdx: frame.rdx,
-        rbx: frame.rbx,
-        rbp: frame.rbp,
-        rsi: frame.rsi,
-        rdi: frame.rdi,
-        r8: frame.r8,
-        r9: frame.r9,
-        r10: frame.r10,
-        r11: frame.r11,
-        r12: frame.r12,
-        r13: frame.r13,
-        r14: frame.r14,
-        r15: frame.r15,
-        magic: SIGNAL_FRAME_MAGIC,
+    #[cfg(target_arch = "x86_64")]
+    let (new_rsp, sig_frame) = {
+        let frame_size = core::mem::size_of::<SignalFrame>() as u64;
+        let new_rsp = ((user_rsp - frame_size) & !0xF) - 8;
+        let sig_frame = SignalFrame {
+            restorer,
+            signo: signal.as_u32() as u64,
+            saved_mask: task.blocked_signals.get_mask(),
+            rip: frame.iret_rip,
+            rsp: frame.iret_rsp,
+            rflags: frame.iret_rflags,
+            rax: frame.rax,
+            rcx: frame.rcx,
+            rdx: frame.rdx,
+            rbx: frame.rbx,
+            rbp: frame.rbp,
+            rsi: frame.rsi,
+            rdi: frame.rdi,
+            r8: frame.r8,
+            r9: frame.r9,
+            r10: frame.r10,
+            r11: frame.r11,
+            r12: frame.r12,
+            r13: frame.r13,
+            r14: frame.r14,
+            r15: frame.r15,
+            magic: SIGNAL_FRAME_MAGIC,
+        };
+        (new_rsp, sig_frame)
+    };
+
+    #[cfg(target_arch = "riscv64")]
+    let (new_rsp, sig_frame) = {
+        let frame_size = core::mem::size_of::<SignalFrame>() as u64;
+        // The handler runs with sp pointing at the frame itself; the restorer
+        // is reached through `ra` (a `ret`), so -- unlike x86_64 -- there is
+        // no return address to skip over when recovering the frame.
+        let new_rsp = (user_rsp - frame_size) & !0xF;
+        let mut sig_frame = match crate::arch::riscv64::trap::with_current_trap_frame(|tf| {
+            SignalFrame::capture(tf)
+        }) {
+            Some(f) => f,
+            None => {
+                // No U-mode trap frame is published: cannot save the
+                // register file, so leave the signal pending.
+                task.irq_signal_delivery_blocked
+                    .store(true, Ordering::Release);
+                task.pending_signals.add(signal);
+                return false;
+            }
+        };
+        sig_frame.restorer = restorer;
+        sig_frame.signo = signal.as_u32() as u64;
+        sig_frame.saved_mask = task.blocked_signals.get_mask();
+        (new_rsp, sig_frame)
     };
 
     let bytes: &[u8] = unsafe {
@@ -618,6 +739,22 @@ fn deliver_pending_signal_inner(
     frame.rdi = signal.as_u32() as u64;
     frame.rsi = 0;
     frame.rdx = 0;
+    #[cfg(target_arch = "riscv64")]
+    {
+        // RISC-V returns from the handler through `ra`, not the stack:
+        // place the restorer there so `SYS_RT_SIGRETURN` runs after the
+        // handler's final `ret`.
+        //
+        // The handler's first argument is `a0`, which is also the syscall
+        // return register (the syscall number lives in `a7`). The return
+        // value of the interrupted syscall is discarded when a handler
+        // runs, so publish `signo` through `rax`: the trap return path
+        // copies it into `a0`.
+        frame.rax = signal.as_u32() as u64;
+        let _ = crate::arch::riscv64::trap::with_current_trap_frame(|tf| {
+            tf.ra = restorer as usize;
+        });
+    }
 
     true
 }

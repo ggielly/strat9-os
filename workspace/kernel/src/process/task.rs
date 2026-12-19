@@ -328,6 +328,11 @@ pub struct Task {
     /// CPUs in this mask but does not hard-restrict (falls back to any
     /// CPU if no affinity-eligible CPU has capacity).
     pub affinity_mask: AtomicU64,
+    /// Silo this task belongs to (`0` = unresolved / no silo).
+    /// Filled lazily by the scheduler's silo CPU accounting from a safe point
+    /// (never while a scheduler lock is held), then read lock-free by the pick
+    /// path to apply silo CPU shares and quota throttling.
+    pub silo_id: AtomicU32,
     /// Virtual runtime for CFS
     pub vruntime: AtomicU64,
     /// Monotonic token identifying the currently valid FAIR runqueue entry.
@@ -1115,6 +1120,7 @@ impl Task {
             home_cpu: AtomicUsize::new(usize::MAX),
             last_cpu: AtomicUsize::new(usize::MAX),
             affinity_mask: AtomicU64::new(0),
+            silo_id: AtomicU32::new(0),
             vruntime: AtomicU64::new(0),
             fair_rq_generation: AtomicU64::new(0),
             fair_on_rq: AtomicBool::new(false),
@@ -1197,6 +1203,7 @@ impl Task {
             home_cpu: AtomicUsize::new(usize::MAX),
             last_cpu: AtomicUsize::new(usize::MAX),
             affinity_mask: AtomicU64::new(0),
+            silo_id: AtomicU32::new(0),
             vruntime: AtomicU64::new(0),
             fair_rq_generation: AtomicU64::new(0),
             fair_on_rq: AtomicBool::new(false),
@@ -1488,11 +1495,14 @@ pub(super) unsafe fn do_restore_first_task(
         let _ = xcr0;
         // No previous task exists: the switch saves the boot context into
         // throwaway areas and restores the first task's saved frame instead.
+        // `switch_context_riscv` takes a POINTER to the new saved_rsp (it does
+        // `ld sp, 0(a1)`), so pass the address of a local holding frame_ptr.
         let mut discard_rsp: u64 = 0;
         let mut discard_fpu = [0u64; 16];
+        let mut first_rsp: u64 = frame_ptr as u64;
         switch_context_riscv(
             &mut discard_rsp,
-            frame_ptr,
+            &first_rsp,
             discard_fpu.as_mut_ptr() as *mut u8,
             fpu_ptr,
         );

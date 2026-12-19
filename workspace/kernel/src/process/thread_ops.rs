@@ -146,6 +146,10 @@ extern "C" fn thread_child_start(ctx_ptr: u64) -> ! {
     // and passed as immutable bootstrap data for this task only.
     let boxed = unsafe { Box::from_raw(ctx_ptr as *mut ThreadUserContext) };
     let ctx = *boxed;
+    // On RISC-V the trap vector must point at the U-mode entry before the
+    // first `sret` to userspace (stvec is otherwise still the S-mode entry).
+    #[cfg(target_arch = "riscv64")]
+    crate::arch::riscv64::trap::prepare_user_entry();
     // SAFETY: Assembly routine performs an iretq into userspace with validated context.
     unsafe { thread_iret_from_ctx(&ctx as *const ThreadUserContext) }
 }
@@ -206,6 +210,9 @@ unsafe extern "C" fn thread_iret_from_ctx(_ctx: *const ThreadUserContext) -> ! {
         "and t1, t1, t2",
         "or t1, t1, t0",
         "csrw sstatus, t1",
+        // No interrupt window between here and sret: SIE is cleared and
+        // sret itself restores it from SPIE in U-mode.
+        "csrci sstatus, 0x2",
         "ld t1, {off_entry}(a0)",
         "csrw sepc, t1",
         "ld t1, {off_arg0}(a0)",
@@ -325,6 +332,7 @@ fn build_user_thread_task(
         affinity_mask: core::sync::atomic::AtomicU64::new(
             parent.affinity_mask.load(Ordering::Relaxed),
         ),
+        silo_id: core::sync::atomic::AtomicU32::new(parent.silo_id.load(Ordering::Relaxed)),
         vruntime: core::sync::atomic::AtomicU64::new(parent.vruntime()),
         fair_rq_generation: core::sync::atomic::AtomicU64::new(0),
         fair_on_rq: core::sync::atomic::AtomicBool::new(false),

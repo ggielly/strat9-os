@@ -43,8 +43,6 @@ rustflags = [
 [target.riscv64-strat9]
 rustflags = [
     "-C",
-    "target-feature=+f,+d",
-    "-C",
     "link-arg=-Tworkspace/kernel/linker-riscv.ld",
     "-C",
     "relocation-model=static",
