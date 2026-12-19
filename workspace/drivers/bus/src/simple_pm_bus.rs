@@ -66,6 +66,11 @@ impl BusDriver for SimplePmBus {
         "simple-pm-bus"
     }
 
+    /// Pure software bus : no hardware registers to map.
+    fn needs_platform_base(&self) -> bool {
+        false
+    }
+
     /// Performs the compatible operation.
     fn compatible(&self) -> &[&str] {
         COMPATIBLE

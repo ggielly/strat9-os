@@ -141,6 +141,25 @@ pub fn stack_base_with_jitter(jitter: u64) -> u64 {
     stack_base().saturating_add(jitter & !0xFFF)
 }
 
+/// Draw a fresh per-image PIE jitter: a 2 MiB-aligned offset in `0..64 MiB`
+/// (5 bits of entropy on top of the boot-time base).
+///
+/// The boot-time [`PIE_BASE_OFFSET`] is constant for the whole boot, so
+/// without this every PIE process loaded in a fresh address space would get
+/// the exact same load base. Use with [`pie_base_with_jitter`].
+pub fn draw_pie_jitter() -> u64 {
+    let mut buf = [0u8; 1];
+    crate::entropy::fill_random(&mut buf);
+    ((buf[0] as u64) & 0x1F) << 21
+}
+
+/// PIE base for a specific process, adding its own jitter on top of the
+/// boot-randomized base. Use with [`draw_pie_jitter`].
+#[inline]
+pub fn pie_base_with_jitter(jitter: u64) -> u64 {
+    pie_base().saturating_add(jitter & !0x1F_FFFF)
+}
+
 /// Get the top of a stack of `pages` 4 KiB pages starting at `base`.
 #[inline]
 pub fn stack_top_for(base: u64, pages: usize) -> u64 {

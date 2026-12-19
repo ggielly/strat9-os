@@ -237,6 +237,7 @@ impl ExtendedState {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline]
 fn normalized_xcr0(xcr0: u64) -> u64 {
     if !crate::arch::cpuid::host_uses_xsave() {
@@ -599,7 +600,7 @@ impl Task {
         let saved_rsp = unsafe { (*self.context.get()).saved_rsp as *const u64 };
         let saved_rsp_val = saved_rsp as u64;
         debug_assert!(
-            saved_rsp_val >= stack_base && saved_rsp_val.saturating_add(7 * 8) <= stack_top,
+            saved_rsp_val >= stack_base && saved_rsp_val.saturating_add(CTX_FRAME_BYTES as u64) <= stack_top,
             "saved_rsp outside kernel stack while seeding interrupt frame"
         );
         let ret_target = unsafe { *saved_rsp.add(6) };
@@ -637,7 +638,7 @@ impl Task {
                 // interrupted code expects to resume. Using stack_top here
                 // instead desynchronizes the resumed task and derails it into
                 // unrelated kernel code (observed as the boot_alloc V-storm).
-                iret_rsp: saved_rsp_val + 7 * 8,
+                iret_rsp: saved_rsp_val + CTX_FRAME_BYTES as u64,
                 iret_ss: crate::arch::gdt::kernel_data_selector().0 as u64,
             }
         };
@@ -729,6 +730,15 @@ pub struct CpuContext {
     pub saved_rsp: u64,
 }
 
+/// Bytes of the saved kernel context frame at `CpuContext::saved_rsp`.
+///
+/// x86_64: r15, r14, r13, r12, rbp, rbx, return address (7 words).
+/// riscv64: s0-s5, ra, s6-s11 (13 words, see `switch_context_riscv`).
+#[cfg(target_arch = "x86_64")]
+const CTX_FRAME_BYTES: usize = 7 * 8;
+#[cfg(target_arch = "riscv64")]
+const CTX_FRAME_BYTES: usize = 13 * 8;
+
 impl CpuContext {
     /// Create a new CPU context for a task starting at the given entry point.
     ///
@@ -751,6 +761,7 @@ impl CpuContext {
     ///   0  (rbx)
     ///   <- saved_rsp points here
     /// ```
+    #[cfg(target_arch = "x86_64")]
     pub fn new(entry_point: u64, kernel_stack: &KernelStack) -> Self {
         let stack_top = kernel_stack.virt_base.as_u64() + kernel_stack.size as u64;
 
@@ -837,6 +848,51 @@ impl CpuContext {
             saved_rsp: initial_rsp,
         }
     }
+
+    /// RISC-V variant: builds the initial frame consumed by
+    /// `switch_context_riscv`.
+    ///
+    /// Frame layout (low -> high address, `saved_rsp` points at word 0):
+    /// `[s0][s1][s2][s3][s4][s5][ra][s6][s7][s8][s9][s10][s11]`.
+    /// Slots 2 and 3 keep the x86_64 r13/r12 convention: slot 2 carries the
+    /// first argument (seeded later by `kthread`/`thread_ops`) and slot 3 the
+    /// entry point read by `task_entry_trampoline`.
+    ///
+    /// Stack layout (growing downward):
+    /// ```text
+    /// [stack_top]
+    ///   0xDEADBEEFCAFEBABE        <- stack canary
+    ///   s11 ... s6               <- saved registers
+    ///   task_entry_trampoline    <- ra
+    ///   s5 s4 s3(entry) s2(arg)
+    ///   s1 s0
+    ///   <- saved_rsp points here
+    /// ```
+    #[cfg(target_arch = "riscv64")]
+    pub fn new(entry_point: u64, kernel_stack: &KernelStack) -> Self {
+        let stack_top = kernel_stack.virt_base.as_u64() + kernel_stack.size as u64;
+
+        const STACK_CANARY: u64 = 0xDEADBEEFCAFEBABE;
+        let canary_addr = stack_top - 8;
+        let initial_rsp = canary_addr - CTX_FRAME_BYTES as u64;
+
+        // SAFETY: we own the freshly allocated stack region
+        // [virt_base, virt_base + size) and the frame fits below its top.
+        unsafe {
+            let stack = initial_rsp as *mut u64;
+            for i in 0..(CTX_FRAME_BYTES / 8) {
+                *stack.add(i) = 0;
+            }
+            *stack.add(2) = 0; // s2 (arg0), seeded after creation
+            *stack.add(3) = entry_point; // s3 (entry point)
+            *stack.add(6) = task_entry_trampoline as *const () as u64; // ra
+            *(canary_addr as *mut u64) = STACK_CANARY;
+        }
+
+        CpuContext {
+            saved_rsp: initial_rsp,
+        }
+    }
 }
 
 /// Trampoline for newly created tasks.
@@ -844,6 +900,7 @@ impl CpuContext {
 /// When a new task is first scheduled, `switch_context()` pops the fake
 /// callee-saved registers and `ret`s here, then tail-jumps into the actual
 /// post-switch entry helper.
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 pub unsafe extern "C" fn task_entry_trampoline() -> ! {
     core::arch::naked_asm!(
@@ -857,6 +914,27 @@ pub unsafe extern "C" fn task_entry_trampoline() -> ! {
         "and rsp, -16",
         "sub rsp, 8",
         "jmp {post_switch_enter}",
+        finish_switch = sym crate::process::scheduler::finish_switch,
+        post_switch_enter = sym task_post_switch_enter,
+    );
+}
+
+/// RISC-V trampoline for newly created tasks.
+///
+/// The frame restored by `switch_context_riscv` carries the first argument
+/// in s2 and the entry point in s3 (see `CpuContext::new`).
+#[cfg(target_arch = "riscv64")]
+#[unsafe(naked)]
+pub unsafe extern "C" fn task_entry_trampoline() -> ! {
+    core::arch::naked_asm!(
+        // The restored sp is 8 mod 16 (frame size is 8 mod 16); align it
+        // before calling into Rust code.
+        "andi sp, sp, -16",
+        "call {finish_switch}",
+        "mv a0, s3", // entry_point
+        "mv a1, s2", // arg0
+        "la t0, {post_switch_enter}",
+        "jr t0",
         finish_switch = sym crate::process::scheduler::finish_switch,
         post_switch_enter = sym task_post_switch_enter,
     );
@@ -1383,37 +1461,53 @@ impl Task {
     }
 }
 
-/// Context switch dispatcher. Picks the xsave or fxsave path based on host
-/// capabilities, then performs the full save/swap/restore sequence.
+/// Context switch dispatcher. On x86_64 picks the xsave or fxsave path
+/// based on host capabilities; on riscv64 performs the RISC-V switch.
 ///
 /// # Safety
 /// Caller must ensure all pointers in `target` are valid and interrupts are disabled.
 pub(super) unsafe fn do_switch_context(target: &super::scheduler::SwitchTarget) {
-    // XSAVE/XRSTOR #GP on non-64B-aligned operands; FXSAVE/FXRSTOR need 16B.
-    // The naked asm below cannot check this : enforce at the call boundary.
-    debug_assert_eq!(
-        (target.old_fpu_ptr as usize) % 64,
-        0,
-        "old FPU save area misaligned (XSAVE would #GP)"
-    );
-    debug_assert_eq!(
-        (target.new_fpu_ptr as usize) % 64,
-        0,
-        "new FPU save area misaligned (XRSTOR would #GP)"
-    );
-    if crate::arch::x86_64::cpuid::host_uses_xsave() {
-        let old_xcr0 = normalized_xcr0(target.old_xcr0);
-        let new_xcr0 = normalized_xcr0(target.new_xcr0);
-        switch_context_xsave(
-            target.old_rsp_ptr,
-            target.new_rsp_ptr,
-            target.old_fpu_ptr,
-            target.new_fpu_ptr,
-            new_xcr0,
-            old_xcr0,
+    #[cfg(target_arch = "x86_64")]
+    {
+        // XSAVE/XRSTOR #GP on non-64B-aligned operands; FXSAVE/FXRSTOR need 16B.
+        // The naked asm below cannot check this : enforce at the call boundary.
+        debug_assert_eq!(
+            (target.old_fpu_ptr as usize) % 64,
+            0,
+            "old FPU save area misaligned (XSAVE would #GP)"
         );
-    } else {
-        switch_context_fxsave(
+        debug_assert_eq!(
+            (target.new_fpu_ptr as usize) % 64,
+            0,
+            "new FPU save area misaligned (XRSTOR would #GP)"
+        );
+        if crate::arch::x86_64::cpuid::host_uses_xsave() {
+            let old_xcr0 = normalized_xcr0(target.old_xcr0);
+            let new_xcr0 = normalized_xcr0(target.new_xcr0);
+            switch_context_xsave(
+                target.old_rsp_ptr,
+                target.new_rsp_ptr,
+                target.old_fpu_ptr,
+                target.new_fpu_ptr,
+                new_xcr0,
+                old_xcr0,
+            );
+        } else {
+            switch_context_fxsave(
+                target.old_rsp_ptr,
+                target.new_rsp_ptr,
+                target.old_fpu_ptr,
+                target.new_fpu_ptr,
+            );
+        }
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    {
+        // No XSAVE/XCR0 on RISC-V: the XCR0 masks are unused, and the FPU
+        // area is a plain save buffer for fs0-fs11 + fcsr when F/D exist.
+        let _ = (target.old_xcr0, target.new_xcr0);
+        switch_context_riscv(
             target.old_rsp_ptr,
             target.new_rsp_ptr,
             target.old_fpu_ptr,
@@ -1428,7 +1522,7 @@ pub(super) unsafe fn do_switch_context(target: &super::scheduler::SwitchTarget) 
 /// # Safety
 /// Caller must ensure pointers are valid and interrupts are disabled. Never returns.
 pub(super) unsafe fn do_restore_first_task(
-    frame_ptr: *const u64, // Points to the stack frame (r15, r14, r13, r12, rbp, rbx, ret)
+    frame_ptr: *const u64, // Points to the saved frame (see `CpuContext::new`)
     fpu_ptr: *const u8,
     xcr0: u64,
 ) -> ! {
@@ -1451,8 +1545,8 @@ pub(super) unsafe fn do_restore_first_task(
         *frame_ptr.add(6)
     );
 
-    // Verify canary immediately above the fake frame (frame is 7 words long).
-    let canary_addr = frame_ptr as u64 + 56;
+    // Verify canary immediately above the saved frame.
+    let canary_addr = frame_ptr as u64 + CTX_FRAME_BYTES as u64;
     let canary = *(canary_addr as *const u64);
     crate::serial_force_println!(
         "[task] do_restore_first_task canary at {:#x} = {:#x} (expected 0xdeadbeefcafebabe)",
@@ -1460,22 +1554,49 @@ pub(super) unsafe fn do_restore_first_task(
         canary
     );
 
-    if crate::arch::x86_64::cpuid::host_uses_xsave() {
-        debug_assert_eq!(
-            (fpu_ptr as usize) % 64,
-            0,
-            "first-task FPU save area misaligned (XRSTOR would #GP)"
-        );
-        restore_first_task_xsave(frame_ptr, fpu_ptr, normalized_xcr0(xcr0));
-    } else {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::arch::x86_64::cpuid::host_uses_xsave() {
+            debug_assert_eq!(
+                (fpu_ptr as usize) % 64,
+                0,
+                "first-task FPU save area misaligned (XRSTOR would #GP)"
+            );
+            restore_first_task_xsave(frame_ptr, fpu_ptr, normalized_xcr0(xcr0));
+        } else {
+            let _ = xcr0;
+            restore_first_task_fxsave(frame_ptr, fpu_ptr);
+        }
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    {
         let _ = xcr0;
-        restore_first_task_fxsave(frame_ptr, fpu_ptr);
+        // No previous task exists: the switch saves the boot context into
+        // throwaway areas and restores the first task's saved frame instead.
+        // `switch_context_riscv` takes a POINTER to the new saved_rsp (it does
+        // `ld sp, 0(a1)`), so pass the address of a local holding frame_ptr.
+        let mut discard_rsp: u64 = 0;
+        let mut discard_fpu = [0u64; 16];
+        let mut first_rsp: u64 = frame_ptr as u64;
+        switch_context_riscv(
+            &mut discard_rsp,
+            &first_rsp,
+            discard_fpu.as_mut_ptr() as *mut u8,
+            fpu_ptr,
+        );
+        core::hint::unreachable_unchecked()
     }
 }
 
-//  FXSAVE path (legacy, no XSAVE support)
+// ---------------------------------------------------------------------------
+// x86_64 context switch (FXSAVE / XSAVE)
+// ---------------------------------------------------------------------------
+
+// FXSAVE path (legacy, no XSAVE support)
 
 /// rdi=old_rsp, rsi=new_rsp, rdx=old_fpu, rcx=new_fpu
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 unsafe extern "C" fn switch_context_fxsave(
     _old_rsp_ptr: *mut u64,
@@ -1505,6 +1626,7 @@ unsafe extern "C" fn switch_context_fxsave(
 }
 
 /// rdi=frame_ptr, rsi=fpu_ptr
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 unsafe extern "C" fn restore_first_task_fxsave(_rsp_ptr: *const u64, _fpu_ptr: *const u8) -> ! {
     // Debug: output pointers before restore (will be last serial output)
@@ -1524,9 +1646,10 @@ unsafe extern "C" fn restore_first_task_fxsave(_rsp_ptr: *const u64, _fpu_ptr: *
     );
 }
 
-//  XSAVE path (with XCR0 switching per-silo)
+// XSAVE path (with XCR0 switching per-silo)
 
 /// rdi=old_rsp, rsi=new_rsp, rdx=old_fpu, rcx=new_fpu, r8=new_xcr0, r9=old_xcr0
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 unsafe extern "C" fn switch_context_xsave(
     _old_rsp_ptr: *mut u64,
@@ -1567,7 +1690,7 @@ unsafe extern "C" fn switch_context_xsave(
         "pop rbp",
         "pop rbx",
         "cmp r11, r8", // Check if new_xcr0 == old_xcr0
-        "je 20f",      // Skip xsetbv if they are equal
+        "je 20f", // Skip xsetbv if they are equal
         "push rcx",
         "mov ecx, 0",
         "mov eax, r11d",
@@ -1587,6 +1710,7 @@ unsafe extern "C" fn switch_context_xsave(
 }
 
 /// rdi=frame_ptr, rsi=fpu_ptr, rdx=xcr0
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 unsafe extern "C" fn restore_first_task_xsave(
     _rsp_ptr: *const u64,
@@ -1619,6 +1743,221 @@ unsafe extern "C" fn restore_first_task_xsave(
         "shr r9, 32",
         "mov edx, r9d",
         "xrstor [rsi]",
+        "ret",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// riscv64 context switch
+// ---------------------------------------------------------------------------
+//
+// Saved kernel frame (13 words); `saved_rsp` points at word 0:
+//   0: s0   8: s1  16: s2 (arg0)  24: s3 (entry)  32: s4  40: s5
+//  48: ra  56: s6  64: s7  72: s8  80: s9  88: s10 96: s11
+//
+// Slots 2, 3 and 6 keep the x86_64 r13/r12/ret convention relied upon by
+// `kthread`, `thread_ops`, `validate_task_context` and the trampoline.
+//
+// When the F/D extensions are present, fs0-fs11 are saved at offset 0 of
+// the task's FPU area and fcsr at offset 96.
+
+/// Integer-only switch (no F/D extension): a0=old_rsp_ptr, a1=new_rsp_ptr.
+#[cfg(all(
+    target_arch = "riscv64",
+    not(target_feature = "f"),
+    not(target_feature = "d")
+))]
+#[unsafe(naked)]
+unsafe extern "C" fn switch_context_riscv(
+    _old_rsp_ptr: *mut u64,
+    _new_rsp_ptr: *const u64,
+    _old_fpu_ptr: *mut u8,
+    _new_fpu_ptr: *const u8,
+) {
+    core::arch::naked_asm!(
+        "addi sp, sp, -104",
+        "sd s0, 0(sp)",
+        "sd s1, 8(sp)",
+        "sd s2, 16(sp)",
+        "sd s3, 24(sp)",
+        "sd s4, 32(sp)",
+        "sd s5, 40(sp)",
+        "sd ra, 48(sp)",
+        "sd s6, 56(sp)",
+        "sd s7, 64(sp)",
+        "sd s8, 72(sp)",
+        "sd s9, 80(sp)",
+        "sd s10, 88(sp)",
+        "sd s11, 96(sp)",
+        "sd sp, 0(a0)",
+        "ld sp, 0(a1)",
+        "ld s0, 0(sp)",
+        "ld s1, 8(sp)",
+        "ld s2, 16(sp)",
+        "ld s3, 24(sp)",
+        "ld s4, 32(sp)",
+        "ld s5, 40(sp)",
+        "ld s6, 56(sp)",
+        "ld s7, 64(sp)",
+        "ld s8, 72(sp)",
+        "ld s9, 80(sp)",
+        "ld s10, 88(sp)",
+        "ld s11, 96(sp)",
+        "ld ra, 48(sp)",
+        "addi sp, sp, 104",
+        "ret",
+    );
+}
+
+/// Switch with single-precision FP state (F extension, no D):
+/// a0=old_rsp_ptr, a1=new_rsp_ptr, a2=old_fpu, a3=new_fpu.
+#[cfg(all(
+    target_arch = "riscv64",
+    target_feature = "f",
+    not(target_feature = "d")
+))]
+#[unsafe(naked)]
+unsafe extern "C" fn switch_context_riscv(
+    _old_rsp_ptr: *mut u64,
+    _new_rsp_ptr: *const u64,
+    _old_fpu_ptr: *mut u8,
+    _new_fpu_ptr: *const u8,
+) {
+    core::arch::naked_asm!(
+        "addi sp, sp, -104",
+        "sd s0, 0(sp)",
+        "sd s1, 8(sp)",
+        "sd s2, 16(sp)",
+        "sd s3, 24(sp)",
+        "sd s4, 32(sp)",
+        "sd s5, 40(sp)",
+        "sd ra, 48(sp)",
+        "sd s6, 56(sp)",
+        "sd s7, 64(sp)",
+        "sd s8, 72(sp)",
+        "sd s9, 80(sp)",
+        "sd s10, 88(sp)",
+        "sd s11, 96(sp)",
+        "fsw fs0, 0(a2)",
+        "fsw fs1, 8(a2)",
+        "fsw fs2, 16(a2)",
+        "fsw fs3, 24(a2)",
+        "fsw fs4, 32(a2)",
+        "fsw fs5, 40(a2)",
+        "fsw fs6, 48(a2)",
+        "fsw fs7, 56(a2)",
+        "fsw fs8, 64(a2)",
+        "fsw fs9, 72(a2)",
+        "fsw fs10, 80(a2)",
+        "fsw fs11, 88(a2)",
+        "frcsr a4",
+        "sd a4, 96(a2)",
+        "sd sp, 0(a0)",
+        "ld sp, 0(a1)",
+        "ld s0, 0(sp)",
+        "ld s1, 8(sp)",
+        "ld s2, 16(sp)",
+        "ld s3, 24(sp)",
+        "ld s4, 32(sp)",
+        "ld s5, 40(sp)",
+        "ld s6, 56(sp)",
+        "ld s7, 64(sp)",
+        "ld s8, 72(sp)",
+        "ld s9, 80(sp)",
+        "ld s10, 88(sp)",
+        "ld s11, 96(sp)",
+        "flw fs0, 0(a3)",
+        "flw fs1, 8(a3)",
+        "flw fs2, 16(a3)",
+        "flw fs3, 24(a3)",
+        "flw fs4, 32(a3)",
+        "flw fs5, 40(a3)",
+        "flw fs6, 48(a3)",
+        "flw fs7, 56(a3)",
+        "flw fs8, 64(a3)",
+        "flw fs9, 72(a3)",
+        "flw fs10, 80(a3)",
+        "flw fs11, 88(a3)",
+        "ld a4, 96(a3)",
+        "fscsr a4",
+        "ld ra, 48(sp)",
+        "addi sp, sp, 104",
+        "ret",
+    );
+}
+
+/// Switch with double-precision FP state (D extension):
+/// a0=old_rsp_ptr, a1=new_rsp_ptr, a2=old_fpu, a3=new_fpu.
+#[cfg(all(target_arch = "riscv64", target_feature = "d"))]
+#[unsafe(naked)]
+unsafe extern "C" fn switch_context_riscv(
+    _old_rsp_ptr: *mut u64,
+    _new_rsp_ptr: *const u64,
+    _old_fpu_ptr: *mut u8,
+    _new_fpu_ptr: *const u8,
+) {
+    core::arch::naked_asm!(
+        // The integrated assembler does not always inherit the target's
+        // +d feature for inline asm; enable it locally for the FP block.
+        ".option arch, +d",
+        "addi sp, sp, -104",
+        "sd s0, 0(sp)",
+        "sd s1, 8(sp)",
+        "sd s2, 16(sp)",
+        "sd s3, 24(sp)",
+        "sd s4, 32(sp)",
+        "sd s5, 40(sp)",
+        "sd ra, 48(sp)",
+        "sd s6, 56(sp)",
+        "sd s7, 64(sp)",
+        "sd s8, 72(sp)",
+        "sd s9, 80(sp)",
+        "sd s10, 88(sp)",
+        "sd s11, 96(sp)",
+        "fsd fs0, 0(a2)",
+        "fsd fs1, 8(a2)",
+        "fsd fs2, 16(a2)",
+        "fsd fs3, 24(a2)",
+        "fsd fs4, 32(a2)",
+        "fsd fs5, 40(a2)",
+        "fsd fs6, 48(a2)",
+        "fsd fs7, 56(a2)",
+        "fsd fs8, 64(a2)",
+        "fsd fs9, 72(a2)",
+        "fsd fs10, 80(a2)",
+        "fsd fs11, 88(a2)",
+        "frcsr a4",
+        "sd a4, 96(a2)",
+        "sd sp, 0(a0)",
+        "ld sp, 0(a1)",
+        "ld s0, 0(sp)",
+        "ld s1, 8(sp)",
+        "ld s2, 16(sp)",
+        "ld s3, 24(sp)",
+        "ld s4, 32(sp)",
+        "ld s5, 40(sp)",
+        "ld s6, 56(sp)",
+        "ld s7, 64(sp)",
+        "ld s8, 72(sp)",
+        "ld s9, 80(sp)",
+        "ld s10, 88(sp)",
+        "ld s11, 96(sp)",
+        "fld fs0, 0(a3)",
+        "fld fs1, 8(a3)",
+        "fld fs2, 16(a3)",
+        "fld fs3, 24(a3)",
+        "fld fs4, 32(a3)",
+        "fld fs5, 40(a3)",
+        "fld fs6, 48(a3)",
+        "fld fs7, 56(a3)",
+        "fld fs8, 64(a3)",
+        "fld fs9, 72(a3)",
+        "fld fs10, 80(a3)",
+        "fld fs11, 88(a3)",
+        "ld a4, 96(a3)",
+        "fscsr a4",
+        "ld ra, 48(sp)",
+        "addi sp, sp, 104",
         "ret",
     );
 }

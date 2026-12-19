@@ -163,12 +163,21 @@ impl VirtioConsole {
         let port = ports.first_mut().ok_or("No console port")?;
 
         for chunk in data.chunks(VIRTIO_CONSOLE_PORT_SIZE) {
-            port.tx_queue.write(chunk)?;
+            let desc_idx = port.tx_queue.write(chunk)?;
             self.device.notify_queue(1);
 
+            let mut spins = 0u32;
             loop {
                 if port.tx_queue.poll_used() {
+                    // Recycle the descriptor : without this, the queue
+                    // shrinks by one on every write and stops after
+                    // VIRTIO_RING_SIZE chunks.
+                    port.tx_queue.release(desc_idx);
                     break;
+                }
+                spins += 1;
+                if spins >= 10_000_000 {
+                    return Err("VirtIO console write timeout");
                 }
                 core::hint::spin_loop();
             }
@@ -293,8 +302,8 @@ impl Virtqueue {
         }
     }
 
-    /// Performs the write operation.
-    fn write(&mut self, data: &[u8]) -> Result<(), &'static str> {
+    /// Performs the write operation. Returns the descriptor index used.
+    fn write(&mut self, data: &[u8]) -> Result<u16, &'static str> {
         unsafe {
             if self.free.is_empty() {
                 return Err("No free descriptors");
@@ -312,8 +321,14 @@ impl Virtqueue {
             let idx = avail.idx.to_ne() as usize % VIRTIO_RING_SIZE;
             avail.ring[idx] = Le::<u16>::from_ne(desc_idx);
             avail.idx = Le::<u16>::from_ne(avail.idx.to_ne().wrapping_add(1));
+
+            Ok(desc_idx)
         }
-        Ok(())
+    }
+
+    /// Return a completed descriptor to the free list.
+    fn release(&mut self, desc_idx: u16) {
+        self.free.push(desc_idx);
     }
 
     /// Performs the read operation.

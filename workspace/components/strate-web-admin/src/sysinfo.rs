@@ -21,7 +21,10 @@
  */
 
 use alloc::{format, string::String, vec::Vec};
-use core::fmt::Write;
+use core::{
+    fmt::Write,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use strat9_syscall::{call, flag};
 
 use crate::net;
@@ -29,6 +32,12 @@ const WEBRTC_PATH: &str = "/srv/strate-webrtc/default";
 const WEBRTC_OP_SESSION_OPEN: u32 = 0x300;
 const WEBRTC_OP_SESSION_CLOSE: u32 = 0x301;
 const WEBRTC_OP_SESSION_INFO: u32 = 0x30A;
+
+/// Most recent WebRTC session opened through this admin instance.  The
+/// broker now requires the session token on every operation, and the admin
+/// API only carries a session id, so the token from the last OPEN is cached.
+static LAST_SESSION_ID: AtomicU64 = AtomicU64::new(0);
+static LAST_SESSION_TOKEN: AtomicU64 = AtomicU64::new(0);
 
 // ---------------------------------------------------------------------------
 // Structured process info
@@ -370,14 +379,29 @@ pub fn json_graphics_open(sid: u32) -> String {
         reply.payload[22],
         reply.payload[23],
     ]);
+    LAST_SESSION_ID.store(session, Ordering::Relaxed);
+    LAST_SESSION_TOKEN.store(token, Ordering::Relaxed);
     format!(
         r#"{{"ok":true,"status":0,"session_id":{},"token":{},"ttl_sec":{}}}"#,
         session, token, ttl
     )
 }
 
+/// Builds the `[session_id][token]` header expected by the WebRTC broker.
+fn webrtc_session_header(session_id: u64) -> [u8; 16] {
+    let token = if LAST_SESSION_ID.load(Ordering::Relaxed) == session_id {
+        LAST_SESSION_TOKEN.load(Ordering::Relaxed)
+    } else {
+        0
+    };
+    let mut payload = [0u8; 16];
+    payload[0..8].copy_from_slice(&session_id.to_le_bytes());
+    payload[8..16].copy_from_slice(&token.to_le_bytes());
+    payload
+}
+
 pub fn json_graphics_close(session_id: u64) -> String {
-    let payload = session_id.to_le_bytes();
+    let payload = webrtc_session_header(session_id);
     let Some(reply) = net::ipc_call_path(WEBRTC_PATH, WEBRTC_OP_SESSION_CLOSE, &payload) else {
         return String::from(r#"{"ok":false,"error":"ipc_unreachable"}"#);
     };
@@ -387,11 +411,15 @@ pub fn json_graphics_close(session_id: u64) -> String {
         reply.payload[2],
         reply.payload[3],
     ]);
+    if status == 0 && LAST_SESSION_ID.load(Ordering::Relaxed) == session_id {
+        LAST_SESSION_ID.store(0, Ordering::Relaxed);
+        LAST_SESSION_TOKEN.store(0, Ordering::Relaxed);
+    }
     format!(r#"{{"ok":{},"status":{}}}"#, status == 0, status)
 }
 
 pub fn json_graphics_info(session_id: u64) -> String {
-    let payload = session_id.to_le_bytes();
+    let payload = webrtc_session_header(session_id);
     let Some(reply) = net::ipc_call_path(WEBRTC_PATH, WEBRTC_OP_SESSION_INFO, &payload) else {
         return String::from(r#"{"ok":false,"error":"ipc_unreachable"}"#);
     };

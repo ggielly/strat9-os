@@ -664,7 +664,7 @@ pub struct SiloConfig {
     pub io_bw_write: u64,
     /// Pointer to the initial capability list.
     pub caps_ptr: u64,
-    /// Length of the capability list in bytes.
+    /// Length of the capability list, in entries (each entry is a u64 handle).
     pub caps_len: u64,
     /// Silo behavior flags.
     pub flags: u64,

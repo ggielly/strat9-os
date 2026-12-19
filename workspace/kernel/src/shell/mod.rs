@@ -394,6 +394,7 @@ pub extern "C" fn shell_main() -> ! {
         }
 
         if let Some(ch) = crate::arch::keyboard::read_char() {
+            #[cfg(target_arch = "x86_64")]
             if crate::debug_cfg::E9_TRACE {
                 unsafe {
                     core::arch::asm!("out 0xe9, al", in("al") b'R', options(nomem, nostack));

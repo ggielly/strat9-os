@@ -780,6 +780,16 @@ impl VirtioGpu {
             }
 
             spins = spins.wrapping_add(1);
+            if spins >= 10_000_000 {
+                // Give the descriptors back before bailing out, otherwise
+                // every timeout would permanently shrink the queue.
+                ctrl_queue.push_desc(head_idx);
+                if let Some(mid) = middle_idx {
+                    ctrl_queue.push_desc(mid);
+                }
+                ctrl_queue.push_desc(resp_idx);
+                return Err("VirtIO GPU command timeout");
+            }
             if (spins & 0x3ff) == 0 {
                 crate::process::yield_task();
             } else {

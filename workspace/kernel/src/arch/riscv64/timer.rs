@@ -84,6 +84,11 @@ pub fn ticks() -> u64 {
     TICKS.load(Ordering::Acquire)
 }
 
+/// Platform timer frequency in Hz (0 before [`init`]).
+pub fn frequency() -> u64 {
+    FREQUENCY.load(Ordering::Acquire)
+}
+
 /// Monotonic nanosecond clock shared by all harts.
 ///
 /// The RISC-V `time` CSR is a platform-wide counter, so unlike a per-hart tick

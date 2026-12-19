@@ -43,21 +43,15 @@ impl Hal for X86_64Hal {
     }
 
     fn enable_interrupts() {
-        unsafe {
-            core::arch::asm!("sti");
-        }
+        crate::arch::sti();
     }
 
     fn disable_interrupts() {
-        unsafe {
-            core::arch::asm!("cli");
-        }
+        crate::arch::cli();
     }
 
     fn halt() {
-        unsafe {
-            core::arch::asm!("hlt");
-        }
+        crate::arch::hlt();
     }
 
     fn current_cpu_id() -> u32 {

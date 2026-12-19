@@ -48,7 +48,6 @@ libmusl="lib/libc.a"
 if [ -f "$libmusl" ]; then
     mkdir -p ../../target/x86_64-unknown-strat9/release/
     cp "$libmusl" ../../target/x86_64-unknown-strat9/release/libc.a
-    cp "$libmusl" ../../target/x86_64-unknown-strat9/release/librelibc.a
     size=$(stat -c%s "$libmusl" 2>/dev/null || stat -f%z "$libmusl")
     size_kb=$((size / 1024))
     echo "  libc.a: $size bytes ($size_kb KB)"
@@ -542,6 +541,8 @@ ${QEMU} \
     -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
     -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
     -drive file=build/strat9-os-uefi.img,format=raw \
+    -drive file=qemu-stuff/disk.img,if=none,id=drv0,format=raw \
+    -device virtio-blk-pci,drive=drv0 \
     -device virtio-gpu-gl,xres=1280,yres=720 \
     -display gtk,gl=on \
     -device virtio-net-pci,netdev=net0 \
@@ -589,6 +590,8 @@ ${QEMU} \
     -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
     -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
     -drive file=build/strat9-os-uefi.img,format=raw \
+    -drive file=qemu-stuff/disk.img,if=none,id=drv0,format=raw \
+    -device virtio-blk-pci,drive=drv0 \
     -device virtio-gpu-gl,xres=1280,yres=720 \
     -display gtk,gl=on \
     -device usb-ehci \
@@ -991,6 +994,8 @@ ${QEMU} \
     -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
     -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
     -drive file=build/strat9-os-uefi.img,format=raw \
+    -drive file=qemu-stuff/disk.img,if=none,id=drv0,format=raw \
+    -device virtio-blk-pci,drive=drv0 \
     -serial mon:stdio \
     -no-reboot
 ''',
@@ -1012,6 +1017,8 @@ ${QEMU} \
     -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
     -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
     -drive file=build/strat9-os-uefi.img,format=raw \
+    -drive file=qemu-stuff/disk.img,if=none,id=drv0,format=raw \
+    -device virtio-blk-pci,drive=drv0 \
     -device virtio-gpu-gl,xres=1280,yres=720 \
     -display sdl,gl=on \
     -device usb-ehci \

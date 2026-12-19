@@ -129,8 +129,18 @@ pub fn timer_tick() {
     //   - Force-resched hint every 5 ticks
     if cpu_idx == 0 {
         let tick = TICK_COUNT.load(Ordering::Relaxed);
+        // Heavy EC accesses must not run in the timer interrupt : defer
+        // them to a safe point.  The NIC watchdog also runs there so it
+        // cannot contend with the NIC IRQ handler.
         if tick % 200 == 0 {
-            crate::hardware::thermal::poll();
+            super::deferred_work::raise_deferred_work(
+                super::deferred_work::DeferredWork::ThermalPoll,
+            );
+        }
+        if tick % 100 == 0 {
+            super::deferred_work::raise_deferred_work(
+                super::deferred_work::DeferredWork::NicPoll,
+            );
         }
     }
 

@@ -1406,6 +1406,12 @@ fn initialize_memory_allocator(
         unsafe { ptr::read_volatile(ptr::addr_of!(riscv_kernel_start) as *const u64) };
     let kernel_end = unsafe { ptr::read_volatile(ptr::addr_of!(riscv_kernel_end) as *const u64) };
     protected[1] = Some((kernel_start, kernel_end.saturating_sub(kernel_start)));
+    // Everything below the kernel image belongs to the firmware/bootloader
+    // (OpenSBI lives at the start of RAM and protects itself with PMP).
+    // S-mode must never hand it to the allocators.
+    if kernel_start > ram_start {
+        protected[2] = Some((ram_start, kernel_start - ram_start));
+    }
     crate::memory::boot_alloc::set_protected_ranges(&protected);
     super::serial::_print(format_args!("[strat9] initializing boot allocator\r\n"));
     crate::memory::boot_alloc::init_boot_allocator(&boot_regions[..count]);
@@ -1555,6 +1561,83 @@ fn initialize_memory_allocator(
             virtio_device_count, virtio_transport_count, virtio_ready
         ));
 
+        // Probe the first block device: report its capacity only, no
+        // filesystem is mounted here.
+        match virtio_transports[..virtio_transport_count]
+            .iter()
+            .find(|info| info.device_id == super::virtio_blk::VIRTIO_BLK_DEVICE_ID)
+        {
+            Some(info) => match super::virtio_blk::VirtioBlk::new(info) {
+                Ok(mut block) => {
+                    super::serial::_print(format_args!(
+                        "[strat9] virtio-blk ready: {} sectors ({} MiB)\r\n",
+                        block.capacity_sectors(),
+                        block.capacity_sectors() / 2048
+                    ));
+                    if block.capacity_sectors() == 0 {
+                        super::serial::_print(format_args!(
+                            "[strat9] virtio-blk: no media, sector 0 not read\r\n"
+                        ));
+                    } else {
+                        // Proof of life: read sector 0 (non-fatal on error).
+                        let mut sector = [0u8; 512];
+                        match block.read_sectors(0, &mut sector) {
+                            Ok(()) => {
+                                let word = u32::from_le_bytes([
+                                    sector[0], sector[1], sector[2], sector[3],
+                                ]);
+                                super::serial::_print(format_args!(
+                                    "[strat9] virtio-blk sector0: first byte={:#04x} first word={:#010x}\r\n",
+                                    sector[0], word
+                                ));
+                            }
+                            Err(error) => super::serial::_print(format_args!(
+                                "[strat9] virtio-blk sector0 read failed: {}\r\n",
+                                error
+                            )),
+                        }
+                    }
+                }
+                Err(error) => super::serial::_print(format_args!(
+                    "[strat9] virtio-blk unavailable: {}\r\n",
+                    error
+                )),
+            },
+            None => super::serial::_print(format_args!(
+                "[strat9] virtio-blk: no block device\r\n"
+            )),
+        }
+
+        // Entropy probe: read 8 bytes from virtio-rng when present.
+        match virtio_transports[..virtio_transport_count]
+            .iter()
+            .find(|info| info.device_id == super::virtio_rng::VIRTIO_RNG_DEVICE_ID)
+        {
+            Some(info) => match super::virtio_rng::VirtioRng::new(info) {
+                Ok(mut rng) => {
+                    let mut bytes = [0u8; 8];
+                    match rng.fill_bytes(&mut bytes) {
+                        // Display the 8 bytes in memory order.
+                        Ok(()) => super::serial::_print(format_args!(
+                            "[strat9] virtio-rng: {:016x}\r\n",
+                            u64::from_be_bytes(bytes)
+                        )),
+                        Err(error) => super::serial::_print(format_args!(
+                            "[strat9] virtio-rng read failed: {}\r\n",
+                            error
+                        )),
+                    }
+                }
+                Err(error) => super::serial::_print(format_args!(
+                    "[strat9] virtio-rng unavailable: {}\r\n",
+                    error
+                )),
+            },
+            None => super::serial::_print(format_args!(
+                "[strat9] virtio-rng: no entropy device\r\n"
+            )),
+        }
+
         match info.timebase_frequency() {
             Some(frequency) => {
                 match super::timer::init(frequency, info.has_isa_extension("sstc")) {
@@ -1572,6 +1655,30 @@ fn initialize_memory_allocator(
                 "[strat9] SBI timer unavailable: DTB timebase-frequency missing\r\n"
             )),
         }
+        // Wall clock: only touch the RTC when its MMIO window was mapped
+        // from the DTB platform regions (never fault on a board without it).
+        let rtc_mapped = platform_regions[..platform_count].iter().any(|region| {
+            let end = region.base.saturating_add(region.size);
+            super::rtc::GOLDFISH_RTC_BASE >= region.base
+                && super::rtc::GOLDFISH_RTC_BASE < end
+        });
+        if rtc_mapped && super::rtc::init(super::rtc::GOLDFISH_RTC_BASE).is_ok() {
+            match super::rtc::read_datetime() {
+                Some(datetime) => super::serial::_print(format_args!(
+                    "[strat9] rtc: {:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:09}Z\r\n",
+                    datetime.year,
+                    datetime.month,
+                    datetime.day,
+                    datetime.hour,
+                    datetime.minute,
+                    datetime.second,
+                    datetime.nanosecond
+                )),
+                None => super::serial::_print(format_args!("[strat9] rtc: unavailable\r\n")),
+            }
+        } else {
+            super::serial::_print(format_args!("[strat9] rtc: unavailable\r\n"));
+        }
         scheduler_smoke_init();
     }
 }
@@ -1583,10 +1690,170 @@ extern "C" fn riscv_task_probe() -> ! {
     park();
 }
 
+/// Boot-time smoke test for per-process Sv39 address spaces.
+///
+/// Creates two user address spaces, maps the same virtual page in both,
+/// checks per-process isolation, exercises demand paging, verifies the
+/// Sv39 U bits along the user translation path, checks that the kernel root
+/// is untouched, exercises `switch_to` (satp) and tears everything down.
+/// Never enters U-mode.
+fn riscv_address_space_smoke_test() {
+    use crate::arch::xshim::VirtAddr;
+    use crate::memory::{address_space::AddressSpace, VmaFlags, VmaPageSize, VmaType};
+
+    const USER_ADDR: u64 = 0x0040_0000;
+    const FAULT_ADDR: u64 = 0x0050_0000;
+    const PAGE: u64 = 4096;
+    const PTE_VALID: u64 = 1 << 0;
+    const PTE_USER: u64 = 1 << 4;
+    let flags = VmaFlags {
+        readable: true,
+        writable: true,
+        executable: true,
+        user_accessible: true,
+    };
+
+    /// Raw (root, level1, optional level0) PTEs for `virt` in `root`
+    /// (identity HHDM). Stops at a superpage leaf instead of treating it as
+    /// a table.
+    unsafe fn raw_path(root: u64, virt: u64) -> Option<(u64, u64, Option<u64>)> {
+        const PTE_LEAF: u64 = 0xe; // R | W | X
+        unsafe fn entry(table: u64, index: u64) -> u64 {
+            core::ptr::read_volatile((table + index * 8) as *const u64)
+        }
+        let root_entry = unsafe { entry(root, (virt >> 30) & 0x1ff) };
+        if root_entry & PTE_VALID == 0 {
+            return None;
+        }
+        if root_entry & PTE_LEAF != 0 {
+            return Some((root_entry, 0, None));
+        }
+        let level1 = (root_entry >> 10) << 12;
+        let level1_entry = unsafe { entry(level1, (virt >> 21) & 0x1ff) };
+        if level1_entry & PTE_VALID == 0 {
+            return None;
+        }
+        if level1_entry & PTE_LEAF != 0 {
+            return Some((root_entry, level1_entry, None));
+        }
+        let level0 = (level1_entry >> 10) << 12;
+        let level0_entry = unsafe { entry(level0, (virt >> 12) & 0x1ff) };
+        Some((root_entry, level1_entry, Some(level0_entry)))
+    }
+
+    let space = match AddressSpace::new_user() {
+        Ok(space) => space,
+        Err(error) => {
+            super::serial::_print(format_args!(
+                "[strat9] as-smoke: new_user failed: {}\r\n",
+                error
+            ));
+            return;
+        }
+    };
+    let root = space.cr3().as_u64();
+    let mut ok = true;
+
+    // Eager mapping + demand paging in the same address space.
+    if space
+        .map_region(USER_ADDR, 1, flags, VmaType::Anonymous, VmaPageSize::Small)
+        .is_err()
+    {
+        ok = false;
+        super::serial::_print(format_args!("[strat9] as-smoke: map_region failed\r\n"));
+    }
+    if space
+        .reserve_region(FAULT_ADDR, 1, flags, VmaType::Anonymous, VmaPageSize::Small)
+        .is_err()
+        || space.handle_fault(FAULT_ADDR).is_err()
+    {
+        ok = false;
+        super::serial::_print(format_args!(
+            "[strat9] as-smoke: demand fault failed\r\n"
+        ));
+    }
+    let eager = space.translate(VirtAddr::new(USER_ADDR)).map(|p| p.as_u64());
+    let demand = space.translate(VirtAddr::new(FAULT_ADDR)).map(|p| p.as_u64());
+
+    // Second address space: same virtual page must map a different frame.
+    let other = AddressSpace::new_user().ok();
+    let other_pa = other.as_ref().and_then(|other| {
+        other
+            .map_region(USER_ADDR, 1, flags, VmaType::Anonymous, VmaPageSize::Small)
+            .ok()?;
+        other.translate(VirtAddr::new(USER_ADDR)).map(|p| p.as_u64())
+    });
+    let isolated = match (eager, other_pa) {
+        (Some(a), Some(b)) => a != b,
+        _ => false,
+    };
+
+    // The kernel root must not see the user mapping.
+    let kernel_view = super::paging::translate(USER_ADDR);
+
+    // U bits must be set at every level of the user translation path.
+    let user_path = unsafe { raw_path(root, USER_ADDR) };
+    let u_bits = user_path.map(|(r, l1, l0)| {
+        r & PTE_USER != 0 && l1 & PTE_USER != 0 && l0.is_some_and(|l0| l0 & PTE_USER != 0)
+    });
+    // ... and the kernel identity mapping in the same root stays S-only.
+    let kernel_path = unsafe { raw_path(root, 0x8000_0000) };
+    let kernel_u_clear = kernel_path.map_or(true, |(r, l1, l0)| {
+        r & PTE_USER == 0 && l1 & PTE_USER == 0 && l0.map_or(true, |l0| l0 & PTE_USER == 0)
+    });
+
+    if eager.is_none() || demand.is_none() || !isolated || kernel_view.is_some() || u_bits != Some(true) || !kernel_u_clear {
+        ok = false;
+    }
+    super::serial::_print(format_args!(
+        "[strat9] as-smoke: root={:#x} eager={:?} demand={:?} isolated={} u_bits={:?} kernel_u_clear={} kernel_root={:?}\r\n",
+        root, eager, demand, isolated, u_bits, kernel_u_clear, kernel_view
+    ));
+
+    // Exercise the satp switch to this address space and back. The kernel
+    // stays mapped in the user root (identity leaves), so this is safe even
+    // though it runs in boot context. IRQs stay off across the window.
+    let active_root = crate::sync::with_irqs_disabled(|_token| {
+        unsafe {
+            space.switch_to();
+        }
+        let satp_active: u64;
+        unsafe {
+            core::arch::asm!("csrr {0}, satp", out(reg) satp_active, options(nostack));
+        }
+        unsafe {
+            crate::memory::kernel_address_space().switch_to();
+        }
+        (satp_active & ((1u64 << 44) - 1)) << 12
+    });
+    if active_root != root {
+        ok = false;
+        super::serial::_print(format_args!(
+            "[strat9] as-smoke: FAILED satp active_root={:#x} expected={:#x}\r\n",
+            active_root, root
+        ));
+    }
+
+    // Unmapping and teardown must free the pages and the private tables.
+    if space.unmap_range(USER_ADDR, PAGE).is_err()
+        || space.translate(VirtAddr::new(USER_ADDR)).is_some()
+    {
+        ok = false;
+    }
+    drop(space);
+    drop(other);
+    if ok {
+        super::serial::_print(format_args!("[strat9] as-smoke: OK\r\n"));
+    } else {
+        super::serial::_print(format_args!("[strat9] as-smoke: FAILED\r\n"));
+    }
+}
+
 fn scheduler_smoke_init() -> ! {
     unsafe { crate::memory::address_space::init_kernel_address_space() };
     let _ = crate::memory::kernel_address_space();
     crate::process::init_scheduler();
+    riscv_address_space_smoke_test();
     let task = crate::process::Task::new_kernel_task(
         riscv_task_probe,
         "riscv-probe",
@@ -1607,6 +1874,13 @@ fn park() -> ! {
 pub unsafe extern "C" fn riscv_boot_entry(hart_id: usize, dtb: *const u8) -> ! {
     if hart_id != 0 {
         park();
+    }
+
+    // Enable the FPU in S-mode: sstatus.FS = Dirty. OpenSBI leaves it Off,
+    // so any floating-point instruction (FP context switch, userspace with
+    // the lp64d ABI) would raise an illegal-instruction trap otherwise.
+    unsafe {
+        core::arch::asm!("csrs sstatus, {0}", in(reg) 3usize << 13, options(nostack));
     }
 
     super::percpu::init_boot_cpu(hart_id as u32);
