@@ -128,9 +128,9 @@ pub fn dispatch(frame: &mut SyscallFrame) -> Result<u64, SyscallError> {
             let path = read_path(a1)?;
             vfs::sys_access(a1, path.len() as u64, a2)
         }
-        nr::FACCESSAT => {
+        nr::FACCESSAT | nr::FACCESSAT2 => {
             let path = read_path(a2)?;
-            vfs::sys_faccessat(a1, a2, path.len() as u64, a3, a4)
+            vfs::sys_faccessat(a1, a2, path.len() as u64, a3, 0)
         }
         nr::UTIMENSAT => {
             if a1 != AT_FDCWD as u64 {
@@ -231,6 +231,10 @@ pub fn dispatch(frame: &mut SyscallFrame) -> Result<u64, SyscallError> {
         nr::PRCTL | nr::PERSONALITY => Ok(0),
         nr::GETRLIMIT => linux_getrlimit(a1 as u32, a2),
         nr::SETRLIMIT => Ok(0),
+        nr::PRLIMIT64 => linux_prlimit64(a1, a2 as u32, a3, a4),
+        nr::TIME => linux_time(a1),
+        nr::SCHED_GETAFFINITY => linux_sched_getaffinity(a1, a2, a3),
+        nr::SCHED_SETAFFINITY => linux_sched_setaffinity(a1, a2, a3),
 
         _ => Err(SyscallError::NotImplemented),
     }
@@ -576,4 +580,62 @@ fn linux_futex(addr: u64, op: u32, val: u64, timeout_ptr: u64) -> Result<u64, Sy
         FUTEX_WAKE => super::futex::sys_futex_wake(addr, val as u32),
         _ => Err(SyscallError::NotImplemented),
     }
+}
+
+fn linux_prlimit64(
+    _pid: u64,
+    _resource: u32,
+    new_limit_ptr: u64,
+    old_limit_ptr: u64,
+) -> Result<u64, SyscallError> {
+    if new_limit_ptr != 0 {
+        // No per-process rlimit model exists yet; refuse changes explicitly
+        // instead of pretending they were applied.
+        return Err(SyscallError::PermissionDenied);
+    }
+    if old_limit_ptr != 0 {
+        let mut bytes = [0u8; 16];
+        bytes[0..8].copy_from_slice(&u64::MAX.to_ne_bytes());
+        bytes[8..16].copy_from_slice(&u64::MAX.to_ne_bytes());
+        UserSliceWrite::new(old_limit_ptr, 16)?.copy_from(&bytes);
+    }
+    Ok(0)
+}
+
+fn linux_time(tloc: u64) -> Result<u64, SyscallError> {
+    let secs = (super::time::realtime_ns() / 1_000_000_000) as i64;
+    if tloc != 0 {
+        UserSliceWrite::new(tloc, 8)?.copy_from(&secs.to_ne_bytes());
+    }
+    Ok(secs as u64)
+}
+
+fn linux_sched_getaffinity(pid: u64, cpusetsize: u64, mask_ptr: u64) -> Result<u64, SyscallError> {
+    if pid != 0 {
+        return Err(SyscallError::NotImplemented);
+    }
+    if mask_ptr == 0 || cpusetsize == 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let mask = super::sched::sys_sched_getaffinity()?;
+    let len = core::cmp::min(cpusetsize, 8) as usize;
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&mask.to_ne_bytes());
+    UserSliceWrite::new(mask_ptr, len)?.copy_from(&bytes[..len]);
+    Ok(0)
+}
+
+fn linux_sched_setaffinity(pid: u64, cpusetsize: u64, mask_ptr: u64) -> Result<u64, SyscallError> {
+    if pid != 0 {
+        return Err(SyscallError::NotImplemented);
+    }
+    if mask_ptr == 0 || cpusetsize == 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let len = core::cmp::min(cpusetsize, 8) as usize;
+    let user = UserSliceRead::new(mask_ptr, len)?;
+    let mut bytes = [0u8; 8];
+    let _ = user.copy_to(&mut bytes[..len]);
+    let mask = u64::from_ne_bytes(bytes);
+    super::sched::sys_sched_setaffinity(mask)
 }

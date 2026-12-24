@@ -171,6 +171,7 @@ pub mod nr {
     pub const PIPE2: u64 = 293;
     pub const PRLIMIT64: u64 = 302;
     pub const GETRANDOM: u64 = 318;
+    pub const FACCESSAT2: u64 = 439;
     pub const CLONE3: u64 = 435;
 }
 
