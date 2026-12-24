@@ -237,6 +237,21 @@ fn fd_replace_open_flags() {
     assert!(t.contains(fd));
 }
 
+#[test]
+fn fd_replace_open_flags_keeps_offset_and_binding() {
+    let mut t = FileDescriptorTable::new();
+    let f = open_file(OpenFlags::READ);
+    f.seek(1234).unwrap();
+    let fd = t.insert(f.clone());
+    t.replace_open_flags(fd, OpenFlags::APPEND).unwrap();
+    let got = t.get(fd).unwrap();
+    // Same open file description, same offset, access mode preserved.
+    assert!(Arc::ptr_eq(&got, &f));
+    assert_eq!(got.tell(), 1234);
+    assert!(got.open_flags().contains(OpenFlags::APPEND));
+    assert!(got.open_flags().contains(OpenFlags::READ));
+}
+
 // ===========================================================================
 // Nice values (FAIR scheduling class)
 // ===========================================================================

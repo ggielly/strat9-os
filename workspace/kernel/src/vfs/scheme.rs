@@ -142,7 +142,11 @@ pub trait Scheme: Send + Sync {
             return Err(SyscallError::InvalidArgument);
         }
         let user_buf = UserSliceWrite::new(user_buf_vaddr, len)?;
-        let mut kernel_buf = alloc::vec![0u8; len];
+        let mut kernel_buf = alloc::vec::Vec::new();
+        kernel_buf
+            .try_reserve_exact(len)
+            .map_err(|_| SyscallError::OutOfMemory)?;
+        kernel_buf.resize(len, 0);
         let n = self.read(file_id, offset, &mut kernel_buf)?;
         user_buf.copy_from(&kernel_buf[..n]);
         Ok(AsyncSubmitResult::Completed(n as i32))

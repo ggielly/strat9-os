@@ -164,3 +164,31 @@ fn pipe_scheme_creates_distinct_pipes() {
     p2.read(&mut buf, true).unwrap();
     assert_eq!(&buf, b"two");
 }
+
+#[test]
+fn pipe_nonblocking_flag_propagates_to_scheme() {
+    use kernel_l2_tests::vfs::scheme::{OpenFlags, Scheme};
+
+    let scheme = PipeScheme::new();
+    let (read_id, _pipe) = scheme.create_pipe();
+    // Without the flag the read would block on the empty pipe.
+    scheme.set_flags(read_id, OpenFlags::NONBLOCK).unwrap();
+    let mut buf = [0u8; 4];
+    assert!(matches!(
+        scheme.read(read_id, 0, &mut buf),
+        Err(SyscallErrorAlias::Again)
+    ));
+}
+
+#[test]
+fn pipe_nonblocking_partial_write_returns_count() {
+    let p = Pipe::new();
+    let fill = vec![0x11u8; PIPE_BUF_SIZE - 2];
+    assert_eq!(p.write(&fill, true), Ok(PIPE_BUF_SIZE - 2));
+    // Only two bytes fit: the non-blocking write must report them instead
+    // of discarding the partial transfer with EAGAIN.
+    assert_eq!(p.write(b"abcd", true), Ok(2));
+
+    let mut buf = vec![0u8; PIPE_BUF_SIZE];
+    assert_eq!(p.read(&mut buf, true), Ok(PIPE_BUF_SIZE));
+}

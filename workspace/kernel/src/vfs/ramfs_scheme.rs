@@ -153,10 +153,15 @@ impl RamState {
     /// Root bypasses the check, as in Unix. This is the only place that
     /// decides whether a task may use an inode.
     fn check_access(inode: &RamInode, want: u32) -> bool {
+        let (uid, gid) = Self::current_ids();
+        Self::check_access_as(inode, want, uid, gid)
+    }
+
+    /// `check_access` with explicit caller credentials.
+    fn check_access_as(inode: &RamInode, want: u32, uid: u32, gid: u32) -> bool {
         if want == 0 {
             return true;
         }
-        let (uid, gid) = Self::current_ids();
         if uid == 0 {
             return true;
         }
@@ -227,6 +232,7 @@ impl RamState {
             return Some(INO_ROOT);
         }
         let mut cur = INO_ROOT;
+        let (uid, gid) = Self::current_ids();
         for part in path.split('/') {
             if part.is_empty() {
                 continue;
@@ -234,6 +240,11 @@ impl RamState {
             let inode = self.inodes.get(&cur)?;
             match &inode.kind {
                 RamKind::Dir { children } => {
+                    // Search permission is required on every directory
+                    // component, not only on the final inode.
+                    if !Self::check_access_as(inode, 1, uid, gid) {
+                        return None;
+                    }
                     cur = *children.get(part)?;
                 }
                 _ => return None,
@@ -374,6 +385,11 @@ impl RamfsScheme {
     /// Silently succeeds if the directory already exists.
     pub fn ensure_dir(&self, path: &str) {
         let _ = self.create_directory(path.trim_matches('/'), 0o755);
+    }
+
+    /// Same as [`ensure_dir`](Self::ensure_dir) with an explicit mode.
+    pub fn ensure_dir_mode(&self, path: &str, mode: u32) {
+        let _ = self.create_directory(path.trim_matches('/'), mode);
     }
 
     /// Insert a read-only file into the root.

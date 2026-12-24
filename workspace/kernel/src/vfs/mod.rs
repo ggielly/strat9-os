@@ -1450,14 +1450,19 @@ pub fn init() {
             "bin", "sbin", "etc", "tmp", "usr", "lib", "lib64", "home", "root", "run", "var",
             "mnt", "opt", "srv", "dev", "proc", "sys",
         ] {
-            rootfs.ensure_dir(dir);
+            if *dir == "tmp" {
+                // Sticky, world-writable, as on every Unix: /tmp is shared.
+                rootfs.ensure_dir_mode(dir, 0o1777);
+            } else {
+                rootfs.ensure_dir(dir);
+            }
         }
         // Nested standard directories
         rootfs.ensure_dir("usr/bin");
         rootfs.ensure_dir("usr/sbin");
         rootfs.ensure_dir("usr/lib");
         rootfs.ensure_dir("var/log");
-        rootfs.ensure_dir("var/tmp");
+        rootfs.ensure_dir_mode("var/tmp", 0o1777);
         rootfs.ensure_dir("run/lock");
         log::info!("[VFS] Mounted / (ramfs) with standard directory tree");
     }
