@@ -64,9 +64,9 @@
 //! ## ACPI table
 //!
 //! [`table_bytes`] builds the 56-byte ACPI HPET description table (36-byte
-//! header, 12-byte address structure, HPET number, minimum tick, page
-//! protection and reserved padding) with a valid checksum. The integrator can
-//! copy it into the guest firmware tables.
+//! header, 4-byte event-timer block id, 12-byte address structure, HPET
+//! number, minimum tick and page protection) with a valid checksum. The
+//! integrator can copy it into the guest firmware tables.
 
 /// Guest physical base address of the HPET MMIO window.
 pub const BASE_GPA: u64 = 0xFED0_0000;
@@ -668,9 +668,16 @@ pub const TABLE_SIGNATURE: [u8; 4] = *b"HPET";
 pub const TABLE_REVISION: u8 = 1;
 /// Length of the emitted HPET description table, in bytes.
 ///
-/// 36-byte header + 12-byte address structure + 2-byte HPET number +
-/// 2-byte minimum tick + 1-byte page protection + 3 reserved bytes.
+/// 36-byte header + 4-byte event-timer block id + 12-byte address structure +
+/// 1-byte HPET number + 2-byte minimum tick + 1-byte page protection.
 pub const TABLE_LEN: usize = 56;
+/// Event Timer Block ID field: revision, timer count minus one, 64-bit
+/// counter, legacy-replacement capability and vendor id.
+pub const TABLE_EVENT_TIMER_BLOCK_ID: u32 = (REVISION as u32)
+    | (((TIMER_COUNT as u32) - 1) << 8)
+    | ((if COUNTER_SIZE == 64 { 1 } else { 0 }) << 13)
+    | ((if LEGACY_REPLACEMENT_CAPABLE { 1 } else { 0 }) << 15)
+    | ((VENDOR_ID as u32) << 16);
 /// OEM identifier of the emitted table.
 pub const TABLE_OEM_ID: [u8; 6] = *b"S9VM  ";
 /// OEM table identifier of the emitted table.
@@ -690,7 +697,7 @@ pub const GAS_REGISTER_BIT_OFFSET: u8 = 0;
 /// Address structure: access size 0 (undefined / any).
 pub const GAS_ACCESS_SIZE: u8 = 0;
 /// HPET number field of the table.
-pub const TABLE_HPET_NUMBER: u16 = 0;
+pub const TABLE_HPET_NUMBER: u8 = 0;
 /// Minimum tick field of the table, in 100 ns units.
 ///
 /// 0x0055 (85 x 100 ns = 8.5 us) is the architectural value PC-compatible
@@ -733,9 +740,9 @@ fn checksum(table: &[u8]) -> u8 {
 
 /// Builds the ACPI HPET description table.
 ///
-/// The returned bytes are the exact table contents: header, address
-/// structure, HPET number, minimum tick, page protection and reserved
-/// padding, with a checksum making the byte sum zero.
+/// The returned bytes are the exact table contents: header, event-timer block
+/// id, address structure, HPET number, minimum tick and page protection, with
+/// a checksum making the byte sum zero.
 pub fn table_bytes() -> [u8; TABLE_LEN] {
     let mut table = [0u8; TABLE_LEN];
 
@@ -750,18 +757,19 @@ pub fn table_bytes() -> [u8; TABLE_LEN] {
     table[28..32].copy_from_slice(&TABLE_CREATOR_ID);
     put_u32(&mut table, 32, TABLE_CREATOR_REVISION);
 
-    // Generic address structure (12 bytes) at offset 36.
-    table[36] = GAS_ADDRESS_SPACE_ID;
-    table[37] = GAS_REGISTER_BIT_WIDTH;
-    table[38] = GAS_REGISTER_BIT_OFFSET;
-    table[39] = GAS_ACCESS_SIZE;
-    put_u64(&mut table, 40, BASE_GPA);
+    // Event Timer Block ID at offset 36.
+    put_u32(&mut table, 36, TABLE_EVENT_TIMER_BLOCK_ID);
+    // Generic address structure (12 bytes) at offset 40.
+    table[40] = GAS_ADDRESS_SPACE_ID;
+    table[41] = GAS_REGISTER_BIT_WIDTH;
+    table[42] = GAS_REGISTER_BIT_OFFSET;
+    table[43] = GAS_ACCESS_SIZE;
+    put_u64(&mut table, 44, BASE_GPA);
 
-    // HPET-specific fields.
-    put_u16(&mut table, 48, TABLE_HPET_NUMBER);
-    put_u16(&mut table, 50, TABLE_MINIMUM_TICK);
-    table[52] = TABLE_PAGE_PROTECTION;
-    // Bytes 53..56 are reserved padding and already zero.
+    // HPET-specific fields at offsets 52, 53 and 55.
+    table[52] = TABLE_HPET_NUMBER;
+    put_u16(&mut table, 53, TABLE_MINIMUM_TICK);
+    table[55] = TABLE_PAGE_PROTECTION;
 
     table[9] = checksum(&table);
     table
