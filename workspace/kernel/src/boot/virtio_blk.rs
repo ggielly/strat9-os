@@ -137,6 +137,19 @@ struct BootVirtqueue {
     last_used_idx: u16,
 }
 
+const BOUNCE_FRAME_SIZE: usize = 4096;
+
+/// Byte offsets of the data and status fields inside the one-page bounce
+/// frame; status must follow the data so a device cannot overwrite payload.
+pub(crate) fn bounce_layout(data_len: usize) -> Option<(usize, usize)> {
+    let header_len = core::mem::size_of::<BootBlockHeader>();
+    let status_off = header_len.checked_add(data_len)?;
+    if status_off >= BOUNCE_FRAME_SIZE {
+        return None;
+    }
+    Some((header_len, status_off))
+}
+
 impl BootVirtqueue {
     /// Allocate and initialise a boot-time virtqueue.
     ///
@@ -220,8 +233,10 @@ impl BootVirtqueue {
         let avail_ptr = (self.vring_virt + avail_off as u64) as *mut VringAvail;
         let used_ptr = (self.vring_virt + used_off as u64) as *mut VringUsed;
 
+        let (data_off, status_off) = bounce_layout(buf.len()).ok_or(())?;
+        let data_len = u32::try_from(buf.len()).map_err(|_| ())?;
+
         // Write header into the bounce buffer (first 16 bytes).
-        let header_len = core::mem::size_of::<BootBlockHeader>();
         let header_ptr = bounce_virt as *mut BootBlockHeader;
         core::ptr::write(
             header_ptr,
@@ -233,13 +248,6 @@ impl BootVirtqueue {
         );
 
         // Status byte follows the header and data; it must not overlap either.
-        let data_len = u32::try_from(buf.len()).map_err(|_| ())?;
-        let status_off = header_len
-            .checked_add(data_len as usize)
-            .ok_or(())?;
-        if status_off >= 4096 {
-            return Err(());
-        }
         let status_ptr = (bounce_virt + status_off as u64) as *mut u8;
         core::ptr::write(status_ptr, 0xFF);
 
@@ -248,7 +256,7 @@ impl BootVirtqueue {
             desc_ptr,
             VringDesc {
                 addr: bounce_phys,
-                len: header_len as u32,
+                len: data_off as u32,
                 flags: VRING_DESC_F_NEXT,
                 next: 1,
             },
@@ -257,7 +265,7 @@ impl BootVirtqueue {
         core::ptr::write(
             desc_ptr.add(1),
             VringDesc {
-                addr: bounce_phys + header_len as u64,
+                addr: bounce_phys + data_off as u64,
                 len: data_len,
                 flags: VRING_DESC_F_NEXT | VRING_DESC_F_WRITE,
                 next: 2,
@@ -317,7 +325,7 @@ impl BootVirtqueue {
         }
 
         // Copy data from bounce buffer to final buffer.
-        let src = (bounce_virt + core::mem::size_of::<BootBlockHeader>() as u64) as *const u8;
+        let src = (bounce_virt + data_off as u64) as *const u8;
         core::ptr::copy_nonoverlapping(src, buf.as_mut_ptr(), data_len as usize);
 
         Ok(())
