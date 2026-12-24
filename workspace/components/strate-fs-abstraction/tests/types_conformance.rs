@@ -153,15 +153,18 @@ fn filetime_roundtrip_sample_values() {
 }
 
 #[test]
-#[should_panic(expected = "attempt to multiply with overflow")]
-#[cfg(debug_assertions)]
-fn filetime_overflow_finding_beyond_year_60k() {
-    // FINDING (see testing report): `VfsTimestamp::to_filetime` computes
-    // `(secs + WINDOWS_EPOCH_OFFSET) as u64 * 10_000_000` without checked
-    // arithmetic. Timestamps past ~year 60000 overflow u64 and PANIC in
-    // debug builds (wrap silently in release). On-disk/network input could
-    // trigger this via stat paths. Recommend `checked_mul` + FsError.
-    let _ = VfsTimestamp::new(i64::MAX / 2, 0).to_filetime();
+fn filetime_overflow_saturates_instead_of_panicking() {
+    // Timestamps past the u64 FILETIME range saturate rather than panicking
+    // (debug) or wrapping (release) on untrusted metadata.
+    assert_eq!(
+        VfsTimestamp::new(i64::MAX / 2, 0).to_filetime(),
+        u64::MAX
+    );
+    assert_eq!(VfsTimestamp::new(i64::MAX, 0).to_filetime(), u64::MAX);
+    let back = VfsTimestamp::from_filetime(u64::MAX);
+    assert!(back.secs > 1_800_000_000_000);
+    assert_eq!(back.nsecs, 955_161_500);
+    assert_eq!(VfsTimestamp::from_filetime(0).secs, -11_644_473_600);
 }
 
 #[test]
