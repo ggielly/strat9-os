@@ -375,6 +375,7 @@ pub fn build_page_tables(
             plan.kernel_range()?,
             page_range(plan.loader_image)?,
             page_range(plan.environment)?,
+            page_range(plan.framebuffer)?,
         ]
         .into_iter()
         .any(|range| overlaps(area, range))

@@ -99,6 +99,54 @@ fn empty_handoff_ranges_are_accepted() {
 }
 
 #[test]
+fn malformed_cmdline_extents_are_rejected_before_dereference() {
+    let mut args = args();
+    args.cmdline_ptr = u64::MAX - 7;
+    args.cmdline_len = 16;
+    assert!(args.cmdline_bytes().is_empty());
+    assert_eq!(args.cmdline_str(), "");
+    assert!(args.env_get("loader").is_none());
+
+    args.cmdline_ptr = 0x1000;
+    args.cmdline_len = isize::MAX as u64 + 1;
+    assert!(args.cmdline_bytes().is_empty());
+    assert!(args.env_get("loader").is_none());
+}
+
+#[test]
+fn malformed_memory_regions_are_rejected() {
+    #[repr(align(8))]
+    struct Storage([MemoryRegion; 1]);
+    let mut storage = Storage([MemoryRegion {
+        base: 0x1000,
+        size: 0x1000,
+        kind: MemoryKind::Free,
+    }]);
+    let mut args = args();
+    args.memory_map_base = storage.0.as_ptr() as u64;
+    args.memory_map_size = size_of::<MemoryRegion>() as u64;
+    // SAFETY: storage is aligned, initialized and live for this call.
+    assert!(unsafe { args.memory_regions() }.is_ok());
+
+    let invalid = [
+        (0x1001, 0x1000, MemoryKind::Free),
+        (0x1000, 0x1001, MemoryKind::Free),
+        (0x1000, 0, MemoryKind::Free),
+        (u64::MAX & !0xFFF, 0x1000, MemoryKind::Free),
+        (0x1000, 0x1000, MemoryKind::Null),
+        (0x1000, 0x1000, MemoryKind(6)),
+    ];
+    for (base, size, kind) in invalid {
+        storage.0[0] = MemoryRegion { base, size, kind };
+        assert!(
+            unsafe { args.memory_regions() }.is_err(),
+            "accepted invalid region base={base:#x} size={size:#x} kind={:#x}",
+            kind.0
+        );
+    }
+}
+
+#[test]
 fn oversized_memory_map_is_rejected_before_dereference() {
     let mut args = args();
     // One descriptor over capacity: the pointer is never validated, the

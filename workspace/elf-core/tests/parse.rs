@@ -393,6 +393,26 @@ fn parser_never_panics_on_truncated_or_corrupted_input() {
 }
 
 #[test]
+fn overflowing_section_offsets_are_rejected_without_panicking() {
+    let header = Header {
+        e_type: ET_EXEC,
+        e_machine: 62,
+        e_version: EV_CURRENT,
+        e_entry: 0,
+        e_phoff: 64,
+        e_shoff: u64::MAX,
+        e_flags: 0,
+        e_ehsize: ELF_HEADER_SIZE as u16,
+        e_phentsize: PROGRAM_HEADER_SIZE as u16,
+        e_phnum: 0,
+        e_shentsize: 64,
+        e_shnum: 1,
+        e_shstrndx: 1,
+    };
+    assert!(header.section_header(&[], 0).is_err());
+}
+
+#[test]
 fn constants_match_the_elf_specification() {
     assert_eq!(ELF_HEADER_SIZE, 64);
     assert_eq!(PROGRAM_HEADER_SIZE, 56);

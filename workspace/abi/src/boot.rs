@@ -91,6 +91,7 @@ pub const STRAT9_BOOT_MAGIC: u32 = 0x5354_3942; // "ST9B"
 
 /// Capacity of the fixed module table shared by the loader and kernel.
 pub const MAX_BOOT_MODULES: usize = 64;
+const BOOT_PAGE_SIZE: u64 = 4096;
 /// Maximum number of descriptors accepted by the kernel's boot-map work buffer.
 pub const MAX_BOOT_MEMORY_REGIONS: usize = 1024;
 pub const MODULE_TABLE_SIZE: usize = core::mem::size_of::<ModuleTable>();
@@ -206,12 +207,29 @@ impl KernelArgs {
             return Err("memory map exceeds kernel capacity");
         }
         let ptr = self.memory_map_base as *const MemoryRegion;
-        Ok(unsafe { core::slice::from_raw_parts(ptr, count) })
+        let regions = unsafe { core::slice::from_raw_parts(ptr, count) };
+        for region in regions {
+            if region.size == 0
+                || region.base % BOOT_PAGE_SIZE != 0
+                || region.size % BOOT_PAGE_SIZE != 0
+                || region.base.checked_add(region.size).is_none()
+                || !(MemoryKind::Free.0..=MemoryKind::AcpiNvs.0).contains(&region.kind.0)
+            {
+                return Err("invalid boot memory region");
+            }
+        }
+        Ok(regions)
     }
 
     /// Environment string as bytes (null-terminated key=value pairs).
+    ///
+    /// Numerically invalid extents (zero/overflowing address or a length that
+    /// cannot form a slice) yield an empty view instead of a dangling slice.
     pub fn cmdline_bytes(&self) -> &[u8] {
         if self.cmdline_ptr == 0 || self.cmdline_len == 0 {
+            return &[];
+        }
+        if checked_handoff_range(self.cmdline_ptr, self.cmdline_len, 1).is_err() {
             return &[];
         }
         let ptr = self.cmdline_ptr as *const u8;

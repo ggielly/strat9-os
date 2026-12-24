@@ -46,15 +46,22 @@
 #[inline(always)]
 #[cfg(target_arch = "x86_64")]
 unsafe fn early_print(s: &[u8]) {
+    const MAX_UART_POLLS: usize = 50_000;
     let thr: u16 = 0x3F8;
     let lsr: u16 = 0x3F8 + 5;
     for &b in s {
+        let mut spins = 0usize;
         loop {
             let status: u8;
             core::arch::asm!("in al, dx", out("al") status, in("dx") lsr, options(nomem, nostack, preserves_flags));
             if status & 0x20 != 0 {
                 break;
             }
+            spins += 1;
+            if spins >= MAX_UART_POLLS {
+                break;
+            }
+            core::hint::spin_loop();
         }
         core::arch::asm!("out dx, al", in("dx") thr, in("al") b, options(nomem, nostack, preserves_flags));
     }
@@ -88,11 +95,9 @@ static mut KERNEL_ELF_SIZE: u64 = 0;
 /// Get the kernel ELF bytes as a slice. Returns None if not yet initialized.
 pub fn kernel_elf_bytes() -> Option<&'static [u8]> {
     let base = unsafe { KERNEL_ELF_BASE };
-    let size = unsafe { KERNEL_ELF_SIZE } as usize;
-    if base == 0 || size == 0 {
-        return None;
-    }
-    let virt_base = base.checked_add(crate::memory::hhdm_offset())?;
+    let size = unsafe { KERNEL_ELF_SIZE };
+    let (virt_base, size) =
+        super::entry::kernel_elf_window(base, size, crate::memory::hhdm_offset())?;
     Some(unsafe { core::slice::from_raw_parts(virt_base as *const u8, size) })
 }
 
@@ -126,21 +131,7 @@ unsafe fn enable_cpu_features() {
 pub unsafe extern "C" fn kmain(args_ptr: u64) -> ! {
     // Step 1: Very early serial output - before anything else.
     // Just use raw writes without init (bootloader already set up COM1).
-    {
-        let thr: u16 = 0x3F8;
-        let s = b"[kmain] RAW entry\r\n";
-        for &b in s {
-            let mut lsr: u8;
-            core::arch::asm!("in al, dx", in("dx") 0x3F8 + 5, out("al") lsr, options(nostack, preserves_flags));
-            loop {
-                core::arch::asm!("in al, dx", in("dx") 0x3F8 + 5, out("al") lsr, options(nostack, preserves_flags));
-                if lsr & 0x20 != 0 {
-                    break;
-                }
-            }
-            core::arch::asm!("out dx, al", in("dx") thr, in("al") b, options(nostack, preserves_flags));
-        }
-    }
+    early_print(b"[kmain] RAW entry\r\n");
 
     // Step 2: Enable CPU features (SSE/OSXSAVE) : no asm magic, auditable.
     enable_cpu_features();
@@ -226,6 +217,12 @@ pub unsafe extern "C" fn kmain(args_ptr: u64) -> ! {
             unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(args.magic)) } as u64,
         );
         early_print(b"\r\n");
+        hlt_loop();
+    }
+    if super::entry::validate_abi_version(args.abi_version).is_err() {
+        // Validate the layout version before consuming any pointer field whose
+        // offset/meaning depends on it (cmdline_ptr is read next).
+        early_print(b"[kmain] ERROR: Unsupported boot ABI version\r\n");
         hlt_loop();
     }
 
