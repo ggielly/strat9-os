@@ -2747,3 +2747,48 @@ fn string_ins_prevalidation_honours_ept_write_permission() {
     // The fw_cfg cursor was not advanced by the refused transfer.
     assert_eq!(devices.fw_cfg.read_byte(), b'Q');
 }
+
+#[test]
+fn control_register_exit_replays_cr8_from_instruction_bytes() {
+    let mut memory = machine();
+    // 44 0F 22 C1 : mov cr8, rcx (REX.R selects CR8, rm=1 selects RCX).
+    let rip = load_code(&mut memory, &[0x44, 0x0F, 0x22, 0xC1]);
+    let mut guest = TestGuest::new(rip);
+    guest.regs[1] = 0x02;
+    let mut devices = Devices::new();
+    let mut apic = apic::LocalApic::new(0);
+    let mut memory_view = view(&mut memory, &guest);
+    let handled = handle_exit(
+        &mut devices,
+        &mut apic,
+        &mut memory_view,
+        &mut guest,
+        ExitClass::ControlRegister,
+        0,
+        0,
+    )
+    .expect("emulated cr8 write");
+    assert!(handled);
+    assert_eq!(apic.tpr(), 0x20);
+    assert_eq!(guest.rip, rip + 4);
+    drop(memory_view);
+
+    // 44 0F 20 C0 : mov rax, cr8.
+    let rip = load_code(&mut memory, &[0x44, 0x0F, 0x20, 0xC0]);
+    let mut guest = TestGuest::new(rip);
+    let mut memory_view = view(&mut memory, &guest);
+    apic.mmio_write(apic::reg::TPR, 0x70);
+    let handled = handle_exit(
+        &mut devices,
+        &mut apic,
+        &mut memory_view,
+        &mut guest,
+        ExitClass::ControlRegister,
+        0,
+        0,
+    )
+    .expect("emulated cr8 read");
+    assert!(handled);
+    assert_eq!(guest.regs[0], 7);
+    assert_eq!(guest.rip, rip + 4);
+}
