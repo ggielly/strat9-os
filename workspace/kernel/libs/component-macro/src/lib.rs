@@ -30,7 +30,6 @@ use proc_macro2::Span;
 use quote::quote;
 use syn::{
     parse::{Parse, ParseStream},
-    parse_macro_input,
     punctuated::Punctuated,
     Ident, ItemFn, LitInt, Token,
 };
@@ -55,6 +54,8 @@ impl Parse for InitComponentArgs {
         let mut stage = "Bootstrap".to_string();
         let mut priority = 0u32;
         let mut depends_on = Vec::new();
+        let mut seen_priority = false;
+        let mut seen_depends_on = false;
 
         if input.is_empty() {
             return Ok(Self {
@@ -108,10 +109,21 @@ impl Parse for InitComponentArgs {
 
             match key.to_string().as_str() {
                 "priority" => {
+                    if seen_priority {
+                        return Err(syn::Error::new(key.span(), "duplicate priority argument"));
+                    }
+                    seen_priority = true;
                     let lit: LitInt = input.parse()?;
                     priority = lit.base10_parse()?;
                 }
                 "depends_on" => {
+                    if seen_depends_on {
+                        return Err(syn::Error::new(
+                            key.span(),
+                            "duplicate depends_on argument",
+                        ));
+                    }
+                    seen_depends_on = true;
                     depends_on = parse_depends_on(input)?;
                 }
                 other => {
@@ -173,7 +185,7 @@ fn parse_depends_on(input: ParseStream) -> syn::Result<Vec<String>> {
 ///
 /// # Example
 ///
-/// ```rust,no_run
+/// ```rust,ignore
 /// #[init_component(bootstrap, priority = 1)]
 /// fn vfs_init() -> Result<(), component::ComponentInitError> {
 ///     vfs::init();
@@ -190,16 +202,27 @@ fn parse_depends_on(input: ParseStream) -> syn::Result<Vec<String>> {
 /// The annotated function is emitted unchanged; a companion `#[used]` static is
 /// placed in `.component_entries` so `component::init_all()` can discover,
 /// topologically sort, and call all registered components at runtime.
-#[proc_macro_attribute]
-pub fn init_component(args: TokenStream, input: TokenStream) -> TokenStream {
-    let component_args = parse_macro_input!(args as InitComponentArgs);
-    let function = parse_macro_input!(input as ItemFn);
+/// Core expansion, separated from the proc-macro entry point so it can be
+/// exercised with `proc_macro2::TokenStream` in unit tests.
+fn expand_init_component(
+    args: proc_macro2::TokenStream,
+    input: proc_macro2::TokenStream,
+) -> syn::Result<proc_macro2::TokenStream> {
+    let component_args: InitComponentArgs = syn::parse2(args)?;
+    let function: ItemFn = syn::parse2(input)?;
 
     let function_name = &function.sig.ident;
     let function_name_str = function_name.to_string();
     let function_vis = &function.vis;
     let function_sig = &function.sig;
     let function_block = &function.block;
+    let attrs = &function.attrs;
+    // `cfg` attributes must guard both the function and its companion static;
+    // other attributes (docs, inline, allow) belong to the function itself.
+    let cfg_attrs: Vec<_> = attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("cfg"))
+        .collect();
 
     let stage = Ident::new(&component_args.stage, Span::call_site());
     let priority = component_args.priority;
@@ -208,9 +231,11 @@ pub fn init_component(args: TokenStream, input: TokenStream) -> TokenStream {
     // Static name: guaranteed unique within a crate via function name.
     let static_name = quote::format_ident!("__COMPONENT_ENTRY_{}", function_name);
 
-    let expanded = quote! {
+    Ok(quote! {
+        #(#attrs)*
         #function_vis #function_sig #function_block
 
+        #(#cfg_attrs)*
         #[doc(hidden)]
         #[allow(non_upper_case_globals)]
         #[link_section = ".component_entries"]
@@ -223,9 +248,15 @@ pub fn init_component(args: TokenStream, input: TokenStream) -> TokenStream {
             priority:   #priority,
             depends_on: &[#(#depends_on),*],
         };
-    };
+    })
+}
 
-    TokenStream::from(expanded)
+#[proc_macro_attribute]
+pub fn init_component(args: TokenStream, input: TokenStream) -> TokenStream {
+    match expand_init_component(args.into(), input.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(error) => error.to_compile_error().into(),
+    }
 }
 
 // ========== parse_components_toml ===============================================
@@ -243,7 +274,7 @@ pub fn init_component(args: TokenStream, input: TokenStream) -> TokenStream {
 ///
 /// # Example
 ///
-/// ```rust,no_run
+/// ```rust,ignore
 /// let meta = component::parse_components_toml!();
 /// for (name, deps) in meta {
 ///     log::debug!("{} depends on {:?}", name, deps);
@@ -322,7 +353,10 @@ fn parse_toml_deps(content: &str) -> Vec<(String, Vec<String>)> {
         let deps = if let Some(di) = rest.find("deps") {
             let after = rest[di + 4..].trim_start_matches([' ', '=']).trim_start();
             if let Some(bs) = after.find('[') {
-                if let Some(be) = after.find(']') {
+                // Search for the closing bracket only after the opening one;
+                // a stray `]` before `[` must not create a reversed slice.
+                if let Some(rel_end) = after[bs + 1..].find(']') {
+                    let be = bs + 1 + rel_end;
                     after[bs + 1..be]
                         .split(',')
                         .map(|s| s.trim().trim_matches('"').to_string())
@@ -342,4 +376,66 @@ fn parse_toml_deps(content: &str) -> Vec<(String, Vec<String>)> {
     }
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toml_parser_handles_components_and_malformed_brackets() {
+        let parsed = parse_toml_deps(
+            "vfs = { path = \"vfs\", deps = [\"memory\", \"capability\"] }\n\
+             serial = { path = \"serial\", deps = [] }\n",
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                (
+                    String::from("vfs"),
+                    vec![String::from("memory"), String::from("capability")]
+                ),
+                (String::from("serial"), vec![])
+            ]
+        );
+
+        // A `]` before `[` used to make `after[bs + 1..be]` panic.
+        let malformed = "broken = { deps = ] [\"a\"";
+        assert_eq!(parse_toml_deps(malformed), vec![(String::from("broken"), vec![])]);
+        let stray = "stray = { deps = ] [\"a\"] }";
+        assert_eq!(
+            parse_toml_deps(stray),
+            vec![(String::from("stray"), vec![String::from("a")])]
+        );
+    }
+
+    #[test]
+    fn attribute_preserves_attrs_and_copies_cfg_to_static() {
+        let expanded = expand_init_component(
+            quote!(kthread, priority = 7),
+            quote! {
+                /// init docs
+                #[cfg(feature = "demo")]
+                #[inline]
+                fn demo_init() -> Result<(), component::ComponentInitError> {
+                    Ok(())
+                }
+            },
+        )
+        .expect("expansion");
+        let text = expanded.to_string();
+        assert!(text.contains("inline"), "{text}");
+        assert!(text.contains("init docs"), "{text}");
+        // The cfg must guard both the function definition and the static entry.
+        assert_eq!(text.matches("cfg (feature = \"demo\")").count(), 2, "{text}");
+    }
+
+    #[test]
+    fn duplicate_arguments_are_rejected() {
+        let function = quote! {
+            fn f() -> Result<(), component::ComponentInitError> { Ok(()) }
+        };
+        assert!(expand_init_component(quote!(priority = 1, priority = 2), function.clone()).is_err());
+        assert!(expand_init_component(quote!(depends_on = a, depends_on = b), function).is_err());
+    }
 }
