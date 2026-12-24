@@ -276,6 +276,12 @@ pub struct Workspace {
     wins: Vec<Win>,
 }
 
+/// Index of the topmost non-minimized window of `ws`: the focus a desktop
+/// gets when it becomes active or loses its focused window.
+fn top_visible(ws: &Workspace) -> Option<usize> {
+    ws.wins.iter().rposition(|w| !w.minimized)
+}
+
 pub struct Desktop {
     workspaces: [Workspace; DESKTOPS],
     active_workspace: usize,
@@ -292,7 +298,7 @@ pub struct Desktop {
     screen_h: u32,
 }
 
-pub use lucarne_core::geom::{point_in, Damage};
+pub use lucarne_core::geom::{panel_entry_count, point_in, Damage, PANEL_MAX_ENTRIES};
 
 fn frame_size(content_w: u32, content_h: u32) -> (u32, u32) {
     let m = metrics();
@@ -559,8 +565,9 @@ impl Desktop {
         self.overlay = None;
         self.start_menu = false;
         self.menu_hover = None;
-        // Focus the top window of the newly active desktop, if any.
-        self.focus = self.workspaces[index].wins.len().checked_sub(1);
+        // Focus the topmost visible window of the newly active desktop, if
+        // any: a minimized top window must not take the keyboard.
+        self.focus = top_visible(&self.workspaces[index]);
     }
 
     /// Raise `index` to the top and focus it. Returns the damage and its new
@@ -618,10 +625,14 @@ impl Desktop {
         dmg.add(win.damage_rect());
         // The taskbar entry disappears and the following entries shift left.
         dmg.add(self.panel_rect());
-        match self.focus {
-            Some(f) if f == index => self.focus = None,
-            Some(f) if f > index => self.focus = Some(f - 1),
-            _ => {}
+        if self.focus == Some(index) {
+            // Closing the focused window hands the focus to the topmost
+            // remaining visible window, like a real desktop manager.
+            self.focus = top_visible(&self.workspaces[ws]);
+        } else if let Some(f) = self.focus {
+            if f > index {
+                self.focus = Some(f - 1);
+            }
         }
         self.drag = None;
     }
@@ -632,7 +643,8 @@ impl Desktop {
             win.minimized = true;
         }
         if self.focus == Some(index) {
-            self.focus = None;
+            // Focus falls to the topmost window still visible, not to nothing.
+            self.focus = top_visible(&self.workspaces[ws]);
         }
         self.drag = None;
         // The window vanished and whatever it covered (panel included) must
@@ -786,7 +798,7 @@ impl Desktop {
             }
 
             let ws = self.active_workspace;
-            let count = self.workspaces[ws].wins.len();
+            let count = panel_entry_count(self.workspaces[ws].wins.len());
             for index in 0..count {
                 let Some(entry) = panel_entry_rect(screen, count, index) else {
                     continue;
@@ -1105,6 +1117,26 @@ impl ThemeTarget for Canvas<'_> {
         let offset = y as usize * self.stride + x as usize * 4;
         if offset + 4 <= self.px.len() {
             self.px[offset..offset + 4].copy_from_slice(&(color & 0x00FF_FFFF).to_le_bytes());
+        }
+    }
+
+    /// Whole-row fast path: one bounds check per span and a 4-byte pattern
+    /// fill, instead of a `put` (two bounds checks plus a LE copy) per pixel.
+    fn fill_span(&mut self, x: u32, y: u32, len: u32, color: u32) {
+        if len == 0 || y >= self.h || x >= self.w {
+            return;
+        }
+        let n = len.min(self.w - x) as usize;
+        let start = y as usize * self.stride + x as usize * 4;
+        let Some(end) = start.checked_add(n * 4) else {
+            return;
+        };
+        if end > self.px.len() {
+            return;
+        }
+        let bytes = (color & 0x00FF_FFFF).to_le_bytes();
+        for pixel in self.px[start..end].chunks_exact_mut(4) {
+            pixel.copy_from_slice(&bytes);
         }
     }
 
@@ -1510,7 +1542,7 @@ pub fn paint_frame(
         active: false,
         minimized: false,
     };
-    let mut entries = [blank; 5];
+    let mut entries = [blank; PANEL_MAX_ENTRIES];
     let mut count = 0;
     for (index, win) in desktop.workspaces[desktop.active_workspace]
         .wins
@@ -1530,13 +1562,12 @@ pub fn paint_frame(
     let entries = &entries[..count];
 
     match THEME {
-        ThemeKind::Serenity => Serenity.paint_panel(canvas, screen, entries, clock),
-        ThemeKind::Cde => Cde.paint_panel(canvas, screen, entries, clock),
+        ThemeKind::Serenity => {
+            Serenity.paint_panel(canvas, screen, entries, clock, desktop.active_workspace)
+        }
+        ThemeKind::Cde => Cde.paint_panel(canvas, screen, entries, clock, desktop.active_workspace),
         ThemeKind::Win95 => {
-            Win95.paint_panel(canvas, screen, entries, clock);
-            // The theme paints desktop 0 active by default; overpaint the
-            // four buttons with the real active desktop.
-            win95::paint_desktops(canvas, screen, desktop.active_workspace);
+            Win95.paint_panel(canvas, screen, entries, clock, desktop.active_workspace)
         }
     }
 
