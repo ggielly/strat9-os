@@ -78,6 +78,22 @@
   APIC 20, mélange d'entropie hôte par monde, pilote invité `virtio_rng::fill`
   et marqueurs `Q`/`q` dans le noyau invité. Test de contrat hôte et
   compilation noyau/invité vérifiés.
+- **APICv et posted interrupts** : module noyau pur `s9vm/apicv.rs`
+  modélisant la page APIC virtuelle de 4 Kio (`VirtualApic` : ID/VERSION/TPR/PPR/
+  SVR/LDR/DFR, IRR/ISR/TMR, livraison virtuelle `VIRR -> VISR` selon la
+  priorité PPR et interruptibilité, EOI), le descripteur d'interruption postée
+  de 64 octets (`PostedInterruptDescriptor` : PIR 256 bits, PON, SN, vecteur et
+  destination de notification, encodage/décodage), et `Apicv` combinant les
+  deux avec le bitmap EOI-exit (256 bits). `post_interrupt` positionne le bit
+  PIR, le gestionnaire de notification déplace PIR -> IRR virtuelle, et
+  `evaluate_delivery` délivre le vecteur prioritaire ; `evaluate` EOI renvoie
+  l'exit requis selon le bitmap. Chaque vCPU porte un état `Apicv`
+  (`vm.rs`), avec livraison des vecteurs vers l'APIC local ; surface
+  ABI/syscall : `SYS_VMM_POST_INTERRUPT` (596),
+  `SYS_VMM_APICV_INFO` (597), `VmmApicvInfo` et constantes de capacités.
+  Tests L2 `s9vm_apicv` : page virtuelle, priorité PPR/SVR/interruptibilité,
+  descripteur PIR/SN/encodage, notification PIR -> IRR, vecteurs en attente,
+  EOI et bitmap EOI-exit.
 - **Snapshots et migration de mondes** : module noyau pur `s9vm/snapshot.rs`
   définissant `WorldSnapshot` (nom du monde, silo, ligne de commande, vCPUs
   avec bloc de registres ABI, état d'APIC local complet et drapeaux
