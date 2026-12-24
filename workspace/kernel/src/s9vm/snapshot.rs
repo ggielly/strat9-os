@@ -43,15 +43,16 @@ use super::apicv::{
     POSTED_DESCRIPTOR_SIZE, VIRTUAL_APIC_SIZE,
 };
 use super::iommu::{
-    DeviceId, DomainId, IommuDomainSnapshot, IommuEntry, IommuModel, IommuSnapshot, LeafSize,
-    MAX_DOMAINS, MAX_DEVICES as IOMMU_MAX_DEVICES, MAX_ENTRIES_PER_DOMAIN,
+    Access, DeviceId, DomainId, FaultKind, IommuDomainSnapshot, IommuEntry, IommuFault,
+    IommuModel, IommuSnapshot, LeafSize, MsiRoute, MAX_DOMAINS, MAX_DEVICES as IOMMU_MAX_DEVICES,
+    MAX_ENTRIES_PER_DOMAIN, MAX_FAULTS, MAX_MSI_ROUTES,
 };
 use super::mmu::Perms;
 
 /// Stream magic (8 bytes).
 pub const MAGIC: [u8; 8] = *b"S9VMSNAP";
-/// Stream format version (4 adds the per-vCPU TSC offset).
-pub const VERSION: u32 = 4;
+/// Stream format version (5 adds IOMMU MSI remapping and fault queue).
+pub const VERSION: u32 = 5;
 /// Maximum vCPUs in one snapshot.
 pub const MAX_VCPUS: usize = 64;
 /// Maximum guest memory regions.
@@ -356,6 +357,35 @@ fn encode_iommu(out: &mut Vec<u8>, iommu: &IommuSnapshot) -> Result<(), Snapshot
     push_u64(out, iommu.stats.unmapped_pages);
     push_u64(out, iommu.stats.translations);
     push_u64(out, iommu.stats.faults);
+    if iommu.msi_routes.len() > MAX_MSI_ROUTES || iommu.faults.len() > MAX_FAULTS {
+        return Err(SnapshotError::LimitExceeded);
+    }
+    out.push(u8::from(iommu.interrupt_remapping));
+    push_u32(out, iommu.msi_routes.len() as u32);
+    for (device, vector, route) in &iommu.msi_routes {
+        push_u32(out, device.0);
+        out.push(*vector);
+        push_u64(out, route.address);
+        push_u32(out, route.data);
+    }
+    push_u32(out, iommu.faults.len() as u32);
+    for fault in &iommu.faults {
+        push_u32(out, fault.device.0);
+        push_u64(out, fault.iova);
+        out.push(match fault.access {
+            None => 0xFF,
+            Some(Access::Read) => 0,
+            Some(Access::Write) => 1,
+            Some(Access::Execute) => 2,
+        });
+        out.push(match fault.kind {
+            FaultKind::Translation => 0,
+            FaultKind::Permission => 1,
+            FaultKind::UnknownDevice => 2,
+            FaultKind::Interrupt => 3,
+        });
+    }
+    push_u64(out, iommu.faults_dropped);
     Ok(())
 }
 
@@ -417,12 +447,59 @@ fn decode_iommu(cursor: &mut Cursor<'_>) -> Result<IommuSnapshot, SnapshotError>
         translations: cursor.u64()?,
         faults: cursor.u64()?,
     };
+    let interrupt_remapping = cursor.u8()? != 0;
+    let msi_count = cursor.u32()? as usize;
+    if msi_count > MAX_MSI_ROUTES {
+        return Err(SnapshotError::LimitExceeded);
+    }
+    let mut msi_routes = Vec::with_capacity(msi_count);
+    for _ in 0..msi_count {
+        let device = DeviceId(cursor.u32()?);
+        let vector = cursor.u8()?;
+        let address = cursor.u64()?;
+        let data = cursor.u32()?;
+        msi_routes.push((device, vector, MsiRoute { address, data }));
+    }
+    let fault_count = cursor.u32()? as usize;
+    if fault_count > MAX_FAULTS {
+        return Err(SnapshotError::LimitExceeded);
+    }
+    let mut faults = Vec::with_capacity(fault_count);
+    for _ in 0..fault_count {
+        let device = DeviceId(cursor.u32()?);
+        let iova = cursor.u64()?;
+        let access = match cursor.u8()? {
+            0xFF => None,
+            0 => Some(Access::Read),
+            1 => Some(Access::Write),
+            2 => Some(Access::Execute),
+            _ => return Err(SnapshotError::InvalidValue),
+        };
+        let kind = match cursor.u8()? {
+            0 => FaultKind::Translation,
+            1 => FaultKind::Permission,
+            2 => FaultKind::UnknownDevice,
+            3 => FaultKind::Interrupt,
+            _ => return Err(SnapshotError::InvalidValue),
+        };
+        faults.push(IommuFault {
+            device,
+            iova,
+            access,
+            kind,
+        });
+    }
+    let faults_dropped = cursor.u64()?;
     let snapshot = IommuSnapshot {
         domains,
         devices,
         passthrough,
         next_domain_id,
         stats,
+        interrupt_remapping,
+        msi_routes,
+        faults,
+        faults_dropped,
     };
     // Validate every invariant once so a malformed stream is rejected here.
     IommuModel::from_snapshot(&snapshot).map_err(|_| SnapshotError::InvalidValue)?;

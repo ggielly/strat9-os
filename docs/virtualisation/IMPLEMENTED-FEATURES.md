@@ -78,6 +78,18 @@
   APIC 20, mélange d'entropie hôte par monde, pilote invité `virtio_rng::fill`
   et marqueurs `Q`/`q` dans le noyau invité. Test de contrat hôte et
   compilation noyau/invité vérifiés.
+- **Remappage MSI et file de fautes IOMMU** : le modèle noyau pur
+  `s9vm/iommu.rs` ajoute le remappage d'interruptions (`MsiRoute`, table
+  `(device, vecteur source) -> (adresse, donnée)` avec activation
+  `set_interrupt_remapping`, `map_msi`/`unmap_msi`, `translate_msi` borné à
+  1024 entrées) et une file de fautes bornée à 64 enregistrements
+  (`IommuFault` : device, IOVA, accès, cause `Translation`/`Permission`/
+  `UnknownDevice`/`Interrupt`, compteur `faults_dropped`, `next_fault`). Les
+  traductions par dispositif et MSI alimentent cette file ; l'état complet
+  (routes MSI, file de fautes, drapeau de remappage) est inclus dans les
+  snapshots (format v5) et validé par `from_snapshot`. Tests L2 `s9vm_iommu` :
+  routage MSI, fautes permission/traduction/interruption, dépilement, et
+  aller-retour snapshot ; `s9vm_snapshot` couvre les nouveaux champs.
 - **Passthrough IOMMU** : le modèle noyau pur `s9vm/iommu.rs` gère désormais
   des dispositifs en mode passthrough explicite (`enable_passthrough`,
   `disable_passthrough`, `is_passthrough`, `passthrough_perms`,
@@ -178,9 +190,9 @@
   virtuelle 4 Kio, descripteur posted-interrupt 64 o, bitmap EOI-exit,
   compteur de vecteurs livrés), indicateur d'activation APICv VMX et offset
   TSC par vCPU, régions mémoire invité, blobs d'état de dispositifs et état
-  IOMMU complet). Encodage canonique little-endian versionné (magic
-  `S9VMSNAP`, version 4, compteurs bornés, longueurs vérifiées, checksum
-  FNV-1a final) et
+  IOMMU complet, table de remappage MSI et file de fautes IOMMU). Encodage
+  canonique little-endian versionné (magic `S9VMSNAP`, version 5, compteurs
+  bornés, longueurs vérifiées, checksum FNV-1a final) et
   décodage validant l'intégralité du flux sans panique (erreurs typées :
   magie, version, checksum, troncature, limites, valeur invalide, octets
   résiduels). `apic.rs` expose `snapshot`/`from_snapshot` ; les dispositifs
