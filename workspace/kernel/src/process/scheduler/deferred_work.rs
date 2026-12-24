@@ -223,21 +223,27 @@ pub fn process_deferred_work() -> bool {
 
     work_cpu.processed_count.fetch_add(1, Ordering::Relaxed);
 
-    // Process each pending work item.
-    // These acquire scheduler locks internally via try_lock, so they
-    // are safe to call from most kernel contexts.
-    if pending & DeferredWork::IntervalTimers as u32 != 0 {
-        let current_time_ns = super::now_ns();
-        crate::process::timer::tick_all_timers(current_time_ns);
-    }
+    // Process scheduler work with IRQs masked: the helpers use
+    // `try_lock_no_irqsave` (which fails closed when IRQs are enabled), and
+    // callers such as the idle loop may reach here with IF=1.
+    crate::sync::with_irqs_disabled(|_| {
+        if pending & DeferredWork::IntervalTimers as u32 != 0 {
+            let current_time_ns = super::now_ns();
+            crate::process::timer::tick_all_timers(current_time_ns);
+        }
 
-    if pending & DeferredWork::WakeDeadlines as u32 != 0 {
-        let current_time_ns = super::now_ns();
-        super::timer_ops::check_wake_deadlines(current_time_ns);
-    }
+        if pending & DeferredWork::WakeDeadlines as u32 != 0 {
+            let current_time_ns = super::now_ns();
+            super::timer_ops::check_wake_deadlines(current_time_ns);
+        }
+
+        if pending & DeferredWork::PerTaskAccounting as u32 != 0 {
+            process_per_task_accounting();
+        }
+    });
 
     if pending & DeferredWork::PerTaskAccounting as u32 != 0 {
-        process_per_task_accounting();
+        super::silo_cpu::tick_sweep();
     }
 
     if pending & DeferredWork::NicPoll as u32 != 0 {
@@ -270,6 +276,7 @@ fn process_per_task_accounting() {
     const TICK_LOCK_RETRIES: usize = 3;
     for attempt in 0..TICK_LOCK_RETRIES {
         if let Some(mut guard) = LOCAL_SCHEDULERS[cpu_idx].try_lock_no_irqsave() {
+            let mut account: Option<(alloc::sync::Arc<crate::process::Task>, crate::process::sched::SchedClassId)> = None;
             if let Some(ref mut cpu) = *guard {
                 let should_resched = if let Some(ref current_task) = cpu.current_task {
                     // CPU-class runtime (idle/rt/fair) and per-task tick
@@ -278,12 +285,15 @@ fn process_per_task_accounting() {
                     // most once per batch of ticks and used to starve both the
                     // idle counter and `task.ticks`.
                     cpu.current_runtime.update();
-                    cpu.class_rqs.update_current(
+                    let class = cpu.class_table.class_for_task(current_task);
+                    let resched = cpu.class_rqs.update_current(
                         &cpu.current_runtime,
                         current_task,
                         false,
                         &cpu.class_table,
-                    )
+                    );
+                    account = Some((current_task.clone(), class));
+                    resched
                 } else {
                     false
                 };
@@ -292,6 +302,12 @@ fn process_per_task_accounting() {
                 if should_resched {
                     cpu.need_resched = true;
                 }
+            }
+            drop(guard);
+            // Charge the running task to its silo after releasing LOCAL, so
+            // the silo manager lock (try_lock) cannot invert the lock order.
+            if let Some((task, class)) = account {
+                super::silo_cpu::account_tick(&task, class);
             }
             return;
         }

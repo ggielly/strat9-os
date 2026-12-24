@@ -50,6 +50,53 @@ pub(super) fn create_cpu_scheduler(cpu_idx: usize) -> SchedulerCpu {
     }
 }
 
+/// Enqueue a ready task on `cpu`'s local run queue. Returns `false` if that
+/// CPU is offline or its scheduler slot is not initialized.
+///
+/// Caller must not already hold a LOCAL lock; BLOCKED/GLOBAL locks are allowed
+/// (BLOCKED rank 3 -> LOCAL rank 4, GLOBAL rank 1 -> LOCAL rank 4).
+pub(super) fn enqueue_ready_on_cpu(task: &Arc<Task>, cpu: usize) -> bool {
+    if !cpu_is_online(cpu) {
+        return false;
+    }
+    lockdep_acquire(LockRank::Local, Some(cpu));
+    let placed = {
+        let mut guard = LOCAL_SCHEDULERS[cpu].lock();
+        if let Some(ref mut local_cpu) = *guard {
+            let class = local_cpu.class_table.class_for_task(task);
+            local_cpu.class_rqs.enqueue(class, task.clone());
+            local_cpu.need_resched = true;
+            true
+        } else {
+            false
+        }
+    };
+    lockdep_release(LockRank::Local);
+    placed
+}
+
+/// Enqueue a ready task on `preferred` if possible, otherwise on the
+/// current CPU or any online CPU with an initialized local scheduler.
+/// Returns the CPU actually used, or `None` if no scheduler is available.
+pub(super) fn enqueue_ready_on_any_cpu(task: &Arc<Task>, preferred: usize) -> Option<usize> {
+    if enqueue_ready_on_cpu(task, preferred) {
+        return Some(preferred);
+    }
+    let current = current_cpu_index();
+    if current != preferred && enqueue_ready_on_cpu(task, current) {
+        return Some(current);
+    }
+    for cpu in 0..crate::arch::percpu::MAX_CPUS {
+        if cpu == preferred || cpu == current || !cpu_is_online(cpu) {
+            continue;
+        }
+        if enqueue_ready_on_cpu(task, cpu) {
+            return Some(cpu);
+        }
+    }
+    None
+}
+
 impl GlobalSchedState {
     /// Create a new global scheduler state (no per-CPU runqueues : those live in LOCAL_SCHEDULERS).
     pub fn new() -> Self {
@@ -311,9 +358,7 @@ impl GlobalSchedState {
     /// This method handles waking the task directly if it is already in `BLOCKED_TASKS`,
     /// or setting `wake_pending` as a fallback if the task is still transitioning to Blocked.
     pub fn wake_task_locked(&mut self, id: TaskId) -> (bool, Option<usize>) {
-        self.clear_task_wake_deadline_locked(id);
-
-        // Lock order: BLOCKED (rank 3) → LOCAL (rank 4). Caller holds GLOBAL (rank 1).
+        // Lock order: BLOCKED (rank 3) -> LOCAL (rank 4). Caller holds GLOBAL (rank 1).
         let mut woken = false;
         let mut ipi_cpu = None;
         {
@@ -340,39 +385,30 @@ impl GlobalSchedState {
                 let home = task.home_cpu.load(Ordering::Relaxed);
                 let cpu_index = super::placement_cpu(last, home);
 
-                let class = self.class_table.class_for_task(&task);
-
-                lockdep_acquire(LockRank::Local, Some(cpu_index));
-                if let Some(ref mut local_cpu) = *super::LOCAL_SCHEDULERS[cpu_index].lock() {
-                    local_cpu.class_rqs.enqueue(class, task.clone());
-                    local_cpu.need_resched = true;
-                }
-                lockdep_release(LockRank::Local);
-
-                ipi_cpu = if cpu_index != current_cpu_index() {
-                    Some(cpu_index)
+                if let Some(placed) = enqueue_ready_on_any_cpu(&task, cpu_index) {
+                    if placed != current_cpu_index() {
+                        ipi_cpu = Some(placed);
+                    }
+                    woken = true;
                 } else {
-                    None
-                };
+                    task.set_state(TaskState::Blocked);
+                    task.begin_block();
+                    blocked.insert(task.id, task);
+                }
+            }
+            // Fallback: task not yet in BLOCKED_TASKS (still transitioning to
+            // Blocked). Keep the BLOCKED lock held while setting wake_pending
+            // so a concurrent block_current_task() cannot miss it.
+            else if let Some(task) = self.all_tasks.get(&id) {
+                task.wake_pending
+                    .store(true, core::sync::atomic::Ordering::Release);
                 woken = true;
             }
             lockdep_release(LockRank::Blocked);
             drop(blocked);
         }
 
-        if woken {
-            return (true, ipi_cpu);
-        }
-
-        // Fallback: task not yet in BLOCKED_TASKS (still transitioning to
-        // Blocked). Set wake_pending so block_current_task skips blocking.
-        if let Some(task) = self.all_tasks.get(&id) {
-            task.wake_pending
-                .store(true, core::sync::atomic::Ordering::Release);
-            (true, None)
-        } else {
-            (false, None)
-        }
+        (woken, ipi_cpu)
     }
 
     /// Attempts to reap child locked.
@@ -384,16 +420,16 @@ impl GlobalSchedState {
         &mut self,
         parent: TaskId,
         target: Option<TaskId>,
-    ) -> WaitChildResult {
+    ) -> (WaitChildResult, Option<Arc<Task>>) {
         // First, check children under SCHED_IDENTITY lock.
         let target_is_child = {
             let identity = SCHED_IDENTITY.read();
             let Some(children_view) = identity.children_of.get(&parent) else {
-                return WaitChildResult::NoChildren;
+                return (WaitChildResult::NoChildren, None);
             };
 
             if children_view.is_empty() {
-                return WaitChildResult::NoChildren;
+                return (WaitChildResult::NoChildren, None);
             }
 
             let target_is_child = if let Some(target_id) = target {
@@ -405,7 +441,7 @@ impl GlobalSchedState {
         };
 
         if !target_is_child {
-            return WaitChildResult::NoChildren;
+            return (WaitChildResult::NoChildren, None);
         }
 
         // Find the zombie child : re-check children under SCHED_IDENTITY.
@@ -413,7 +449,7 @@ impl GlobalSchedState {
             let identity = SCHED_IDENTITY.read();
             let children = match identity.children_of.get(&parent) {
                 Some(c) => c.clone(),
-                None => return WaitChildResult::NoChildren,
+                None => return (WaitChildResult::NoChildren, None),
             };
             children
                 .iter()
@@ -424,11 +460,9 @@ impl GlobalSchedState {
         if let Some(child) = zombie {
             let (status, child_pid) = self.zombies.remove(&child).unwrap_or((0, 0));
             // Remove from all_tasks now so that pick_next_task (if it races with
-            // reaping) will see was_registered=false and skip cleanup_task_resources.
+            // reaping) will see was_registered=false and skip cleanup. Resource
+            // cleanup is returned to the caller to run outside the scheduler lock.
             let reaped_task = self.remove_all_task_locked(child);
-            if let Some(task) = reaped_task.as_ref() {
-                super::task_ops::cleanup_task_resources(task);
-            }
             let child_tid = reaped_task.as_ref().map(|t| t.tid);
             if child_pid != 0 {
                 if let Some(tid) = child_tid {
@@ -446,14 +480,17 @@ impl GlobalSchedState {
                 }
                 identity.parent_of.remove(&child);
             }
-            return WaitChildResult::Reaped {
-                child,
-                pid: child_pid,
-                status,
-            };
+            return (
+                WaitChildResult::Reaped {
+                    child,
+                    pid: child_pid,
+                    status,
+                },
+                reaped_task,
+            );
         }
 
-        WaitChildResult::StillRunning
+        (WaitChildResult::StillRunning, None)
     }
 
     /// Select the least-loaded CPU for a newly created task.

@@ -264,6 +264,7 @@ pub struct TeeWriter<'a, W: fmt::Write> {
     inner: &'a mut W,
     buf: [u8; TEE_CAPTURE_MAX],
     len: usize,
+    truncated: bool,
 }
 
 impl<'a, W: fmt::Write> TeeWriter<'a, W> {
@@ -273,6 +274,7 @@ impl<'a, W: fmt::Write> TeeWriter<'a, W> {
             inner,
             buf: [0u8; TEE_CAPTURE_MAX],
             len: 0,
+            truncated: false,
         }
     }
 
@@ -285,7 +287,7 @@ impl<'a, W: fmt::Write> TeeWriter<'a, W> {
     /// Whether the capture buffer overflowed and truncated the input.
     #[inline]
     pub fn truncated(&self) -> bool {
-        self.len == TEE_CAPTURE_MAX
+        self.truncated
     }
 }
 
@@ -294,6 +296,9 @@ impl<W: fmt::Write> fmt::Write for TeeWriter<'_, W> {
         let forwarded = self.inner.write_str(s);
 
         let remaining = TEE_CAPTURE_MAX.saturating_sub(self.len);
+        if s.len() > remaining {
+            self.truncated = true;
+        }
         let n = core::cmp::min(s.len(), remaining);
         if n > 0 {
             self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
@@ -431,6 +436,19 @@ mod tests {
         let r = read_at(0, &mut buf);
         assert_eq!(r.copied, payload.len());
         assert_eq!(&buf[..r.copied], &payload);
+    }
+
+    #[test]
+    fn tee_writer_exact_fit_is_not_truncated() {
+        let _guard = TEST_LOCK.lock();
+        let mut sink = String::new();
+        {
+            let mut tee = TeeWriter::new(&mut sink);
+            let text = alloc::format!("{}", "y".repeat(TEE_CAPTURE_MAX));
+            tee.write_str(&text).unwrap();
+            assert_eq!(tee.captured().len(), TEE_CAPTURE_MAX);
+            assert!(!tee.truncated());
+        }
     }
 
     #[test]

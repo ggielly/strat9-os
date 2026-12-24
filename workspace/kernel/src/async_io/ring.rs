@@ -270,18 +270,31 @@ impl Ring {
         self.cq_meta().head.load(Ordering::Acquire)
     }
 
-    /// Get a pointer to the SQE at the given index.
+    /// Kernel-owned mask for the SQE/CQE arrays (`entries - 1`).
+    ///
+    /// Never read the `mask` word from the user-writable shared page for
+    /// indexing: userspace can rewrite it to any `u32` and turn an index into
+    /// an out-of-bounds kernel access.
     #[inline]
-    pub unsafe fn sqe_at(&self, index: u32) -> *const AsyncSqe {
-        let base = (self.sq_virt + RING_META_SIZE as u64) as *const AsyncSqe;
-        base.add(index as usize)
+    pub(crate) fn mask(&self) -> u32 {
+        self.entries.wrapping_sub(1)
     }
 
-    /// Get a mutable pointer to the CQE at the given index.
+    /// Get a pointer to the SQE at the given index (masked to the ring size).
+    #[inline]
+    pub unsafe fn sqe_at(&self, index: u32) -> *const AsyncSqe {
+        let masked = index & self.mask();
+        let base = (self.sq_virt + RING_META_SIZE as u64) as *const AsyncSqe;
+        base.add(masked as usize)
+    }
+
+    /// Get a mutable pointer to the CQE at the given index (masked to the
+    /// ring size).
     #[inline]
     pub unsafe fn cqe_at(&self, index: u32) -> *mut AsyncCqe {
+        let masked = index & self.mask();
         let base = (self.cq_virt + RING_META_SIZE as u64) as *mut AsyncCqe;
-        base.add(index as usize)
+        base.add(masked as usize)
     }
 
     /// Mark the ring as destroyed (no new submissions accepted).
@@ -360,10 +373,10 @@ pub fn destroy_ring(id: u64) -> Result<(), RingError> {
         crate::hardware::storage::ahci::discard_deferred_async_read_completions(id);
         let _ = memory::revoke_mapping_cap_id(ring.sq_mapping_cap_id);
         let _ = memory::revoke_mapping_cap_id(ring.cq_mapping_cap_id);
-        crate::sync::with_irqs_disabled(|t| {
-            memory::free_phys_contiguous(t, ring.sq_frame, ring.sq_order);
-            memory::free_phys_contiguous(t, ring.cq_frame, ring.cq_order);
-        });
+        // Frames are freed exactly once by `Ring::drop` when the last Arc
+        // reference (including any in-flight syscall/IRQ that raced with
+        // removal from the registry) goes away.
+        drop(ring);
         Ok(())
     } else {
         Err(RingError::NotFound)

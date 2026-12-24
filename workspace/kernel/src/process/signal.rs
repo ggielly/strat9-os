@@ -236,11 +236,19 @@ impl SignalSet {
         Signal::from_u32(signal_num)
     }
 
+    /// Pending signals that are deliverable: not blocked, plus SIGKILL and
+    /// SIGSTOP which POSIX never allows to be blocked.
+    #[inline]
+    fn deliverable_mask(pending: u64, blocked_mask: u64) -> u64 {
+        let uncatchable = Signal::SIGKILL.bit() | Signal::SIGSTOP.bit();
+        pending & (!blocked_mask | uncatchable)
+    }
+
     /// Get signals that are in self but not in blocked.
     pub fn unblocked(&self, blocked: &SignalSet) -> u64 {
         let pending = self.mask.load(Ordering::Acquire);
         let blocked_mask = blocked.mask.load(Ordering::Acquire);
-        pending & !blocked_mask
+        Self::deliverable_mask(pending, blocked_mask)
     }
 
     /// Atomically consume one pending unblocked signal (CAS loop).
@@ -248,7 +256,7 @@ impl SignalSet {
         loop {
             let pending = self.mask.load(Ordering::Acquire);
             let blocked_mask = blocked.mask.load(Ordering::Acquire);
-            let unblocked = pending & !blocked_mask;
+            let unblocked = Self::deliverable_mask(pending, blocked_mask);
             if unblocked == 0 {
                 return None;
             }
@@ -273,7 +281,7 @@ impl SignalSet {
     pub fn peek_one_unblocked(&self, blocked: &SignalSet) -> Option<Signal> {
         let pending = self.mask.load(Ordering::Acquire);
         let blocked_mask = blocked.mask.load(Ordering::Acquire);
-        let unblocked = pending & !blocked_mask;
+        let unblocked = Self::deliverable_mask(pending, blocked_mask);
         if unblocked == 0 {
             return None;
         }
@@ -537,6 +545,30 @@ enum SignalDeliveryMode {
 /// or kill, which is not safe from timer-IRQ context.  Exposed for diagnostics.
 pub static SIGNAL_IRQ_DEFERRED_COUNT: AtomicU64 = AtomicU64::new(0);
 
+/// Handle a signal frame that cannot be placed on the user stack without
+/// unsigned underflow. In interrupt-return context, leave the signal pending
+/// and defer to the normal return path; otherwise kill the task.
+fn deliver_signal_stack_fault(
+    task: &crate::process::Task,
+    signal: Signal,
+    mode: SignalDeliveryMode,
+) -> bool {
+    if mode == SignalDeliveryMode::InterruptReturn {
+        task.irq_signal_delivery_blocked
+            .store(true, Ordering::Release);
+        task.pending_signals.add(signal);
+        false
+    } else {
+        log::warn!(
+            "[signal] cannot build signal frame for pid {} on SIG{}: killing",
+            task.pid,
+            signal.as_u32()
+        );
+        crate::process::kill_task(task.id);
+        true
+    }
+}
+
 fn deliver_pending_signal_inner(
     frame: &mut crate::syscall::SyscallFrame,
     mode: SignalDeliveryMode,
@@ -663,7 +695,12 @@ fn deliver_pending_signal_inner(
     #[cfg(target_arch = "x86_64")]
     let (new_rsp, sig_frame) = {
         let frame_size = core::mem::size_of::<SignalFrame>() as u64;
-        let new_rsp = ((user_rsp - frame_size) & !0xF) - 8;
+        let Some(aligned) = user_rsp.checked_sub(frame_size).map(|v| v & !0xF) else {
+            return deliver_signal_stack_fault(task.as_ref(), signal, mode);
+        };
+        let Some(new_rsp) = aligned.checked_sub(8) else {
+            return deliver_signal_stack_fault(task.as_ref(), signal, mode);
+        };
         let sig_frame = SignalFrame {
             restorer,
             signo: signal.as_u32() as u64,
@@ -697,7 +734,9 @@ fn deliver_pending_signal_inner(
         // The handler runs with sp pointing at the frame itself; the restorer
         // is reached through `ra` (a `ret`), so -- unlike x86_64 -- there is
         // no return address to skip over when recovering the frame.
-        let new_rsp = (user_rsp - frame_size) & !0xF;
+        let Some(new_rsp) = user_rsp.checked_sub(frame_size).map(|v| v & !0xF) else {
+            return deliver_signal_stack_fault(task.as_ref(), signal, mode);
+        };
         let mut sig_frame = match crate::arch::riscv64::trap::with_current_trap_frame(|tf| {
             SignalFrame::capture(tf)
         }) {
@@ -867,19 +906,12 @@ pub fn send_signal(
         }
     }
 
-    // If the task is blocked and the signal is not blocked, wake it.
-    // Best-effort read: state may change concurrently, but wake_task is
-    // idempotent : a spurious wake is harmless and a missed wake will be
-    // caught on the next scheduling point when pending_signals is checked.
-    {
-        let state = task.get_state();
-        if state == crate::process::TaskState::Blocked {
-            let blocked = &task.blocked_signals;
-            if !blocked.contains(signal) {
-                // Wake the task so it can handle the signal.
-                crate::process::wake_task(target);
-            }
-        }
+    // Wake the task unconditionally when the signal is deliverable. State
+    // may transition from Running to Blocked concurrently; wake_task is
+    // idempotent and sets wake_pending when the target is not in
+    // BLOCKED_TASKS yet, closing the lost-wakeup race with blocking syscalls.
+    if signal.is_uncatchable() || !task.blocked_signals.contains(signal) {
+        crate::process::wake_task(target);
     }
 
     Ok(())

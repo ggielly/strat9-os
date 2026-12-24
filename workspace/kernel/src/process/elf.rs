@@ -586,10 +586,32 @@ fn apply_segment_permissions(
     Ok(())
 }
 
+/// Upper bounds for attacker-controlled dynamic/relocation metadata.
+const MAX_DYNAMIC_SECTION_BYTES: usize = 1024 * 1024;
+const MAX_RELOC_TABLE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_COPY_RELOC_BYTES: u64 = 64 * 1024 * 1024;
+
+/// RAII guard for SMAP's AC flag: guarantees `clac` on every return path,
+/// including `?` errors while accessing user pages through the HHDM.
+struct StacGuard;
+
+impl StacGuard {
+    fn new() -> Self {
+        crate::arch::stac();
+        Self
+    }
+}
+
+impl Drop for StacGuard {
+    fn drop(&mut self) {
+        crate::arch::clac();
+    }
+}
+
 /// Reads user mapped bytes.
 ///
 /// Uses a single-slot page translation cache to avoid a page-table walk
-/// on every successive byte within the same page.  This is the same
+/// on every successive byte within the same page. This is the same
 /// optimisation already applied to [`load_segment`] and dramatically
 /// speeds up binaries with thousands of RELA / RELR relocations.
 fn read_user_mapped_bytes(
@@ -608,8 +630,9 @@ fn read_user_mapped_bytes(
     let mut cached_hhdm: usize = 0;
     let mut cached_paddr: u64 = 0;
     // SMAP: temporarily disable supervisor-mode access prevention while
-    // reading from user-space pages through the HHDM.
-    crate::arch::stac();
+    // reading from user-space pages through the HHDM. The guard restores AC
+    // on every return path (including translation errors).
+    let _stac = StacGuard::new();
     while copied < out.len() {
         let page_vaddr = vaddr & !0xFFF;
         let page_off = (vaddr & 0xFFF) as usize;
@@ -621,7 +644,6 @@ fn read_user_mapped_bytes(
                 .ok_or("Failed to translate mapped user bytes")?;
             let paddr = phys.as_u64();
             if paddr == 0 {
-                crate::arch::clac();
                 return Err("Translated physical address is null");
             }
             // `translate()` returns the full physical address, page offset
@@ -629,7 +651,6 @@ fn read_user_mapped_bytes(
             // again below for the exact byte.
             let hhdm_ptr = crate::memory::phys_to_virt(paddr & !0xFFF) as *const u8;
             if hhdm_ptr.is_null() {
-                crate::arch::clac();
                 return Err("HHDM-mapped source is null");
             }
             cached_page_vaddr = page_vaddr;
@@ -654,7 +675,6 @@ fn read_user_mapped_bytes(
             .checked_add(chunk as u64)
             .ok_or("Virtual address overflow while reading mapped bytes")?;
     }
-    crate::arch::clac();
     Ok(())
 }
 
@@ -678,9 +698,9 @@ fn write_user_mapped_bytes(
     let mut cached_page_vaddr: u64 = u64::MAX;
     let mut cached_hhdm: usize = 0;
     let mut cached_paddr: u64 = 0;
-    // SMAP: temporarily disable supervisor-mode access prevention while
-    // writing to user-space pages through the HHDM.
-    crate::arch::stac();
+    // SMAP: disable supervisor-mode access prevention while writing through
+    // the HHDM; StacGuard restores AC on every return path.
+    let _stac = StacGuard::new();
     while written < src.len() {
         let page_vaddr = vaddr & !0xFFF;
         let page_off = (vaddr & 0xFFF) as usize;
@@ -692,7 +712,6 @@ fn write_user_mapped_bytes(
                 .ok_or("Failed to translate relocation target")?;
             let paddr = phys.as_u64();
             if paddr == 0 {
-                crate::arch::clac();
                 return Err("Translated physical address is null");
             }
             // `translate()` returns the full physical address, page offset
@@ -700,7 +719,6 @@ fn write_user_mapped_bytes(
             // again below for the exact byte.
             let hhdm_ptr = crate::memory::phys_to_virt(paddr & !0xFFF) as *mut u8;
             if hhdm_ptr.is_null() {
-                crate::arch::clac();
                 return Err("HHDM-mapped destination is null");
             }
             cached_page_vaddr = page_vaddr;
@@ -725,7 +743,6 @@ fn write_user_mapped_bytes(
             .checked_add(chunk as u64)
             .ok_or("Virtual address overflow while writing mapped bytes")?;
     }
-    crate::arch::clac();
     Ok(())
 }
 
@@ -820,6 +837,9 @@ fn apply_relr_relocations(
     if relr_size % relr_ent != 0 {
         return Err("DT_RELR table size is not aligned");
     }
+    if relr_size > MAX_RELOC_TABLE_BYTES {
+        return Err("DT_RELR table too large");
+    }
 
     let count = relr_size / relr_ent;
     let mut applied = 0usize;
@@ -907,6 +927,9 @@ fn apply_dynamic_relocations(
         .p_vaddr
         .checked_add(load_bias)
         .ok_or("PT_DYNAMIC relocated address overflow")?;
+    if dynamic_ph.p_filesz > MAX_DYNAMIC_SECTION_BYTES as u64 {
+        return Err("PT_DYNAMIC section too large");
+    }
     let dyn_file_size = dynamic_ph.p_filesz as usize;
     let dyn_count = dyn_file_size / core::mem::size_of::<Elf64Dyn>();
     // Read the entire .dynamic section at once to avoid O(n) page-table walks.
@@ -1051,16 +1074,18 @@ fn apply_dynamic_relocations(
 
     // Variant II TLS: tp = tls_base + aligned_memsz.  We need the aligned
     // memsz for TPOFF64/DTPOFF64 calculations.
-    let tls_aligned_memsz: i128 = phdrs
-        .iter()
-        .find(|ph| ph.p_type == PT_TLS)
-        .map(|tls| {
-            let memsz = tls.p_memsz;
+    let tls_aligned_memsz: i128 = match phdrs.iter().find(|ph| ph.p_type == PT_TLS) {
+        Some(tls) => {
             let align = tls.p_align.max(1);
-            let aligned = (memsz + align - 1) & !(align - 1);
+            let aligned = tls
+                .p_memsz
+                .checked_add(align - 1)
+                .ok_or("PT_TLS aligned size overflow")?
+                & !(align - 1);
             aligned as i128
-        })
-        .unwrap_or(0);
+        }
+        None => 0,
+    };
 
     let apply_rela_table = |table_base: u64,
                             table_size: usize,
@@ -1068,6 +1093,12 @@ fn apply_dynamic_relocations(
      -> Result<usize, &'static str> {
         if table_size == 0 {
             return Ok(0);
+        }
+        if rela_ent == 0 || table_size % rela_ent != 0 {
+            return Err("RELA table size is not aligned");
+        }
+        if table_size > MAX_RELOC_TABLE_BYTES {
+            return Err("RELA table too large");
         }
         // Use the table size as the authoritative entry count.  DT_RELACOUNT is
         // a *hint* from the linker that may undercount; honouring it with min()
@@ -1120,6 +1151,9 @@ fn apply_dynamic_relocations(
                         continue;
                     }
                     let sym_sz = resolve_size(r_sym)?;
+                    if sym_sz > MAX_COPY_RELOC_BYTES {
+                        return Err("R_X86_64_COPY size too large");
+                    }
                     if sym_sz == 0 {
                         log::warn!("[elf] R_X86_64_COPY with zero st_size for symbol {}", r_sym);
                     }
@@ -1317,7 +1351,10 @@ fn load_segment(
 
     // Calculate page-aligned mapping
     let page_start = vaddr & !0xFFF;
-    let page_end = (end + 0xFFF) & !0xFFF;
+    let page_end = end
+        .checked_add(0xFFF)
+        .ok_or("PT_LOAD end page overflow")?
+        & !0xFFF;
     let page_count = ((page_end - page_start) / 4096) as usize;
 
     // Map writable during copy, then restore final ELF flags.
@@ -1354,8 +1391,12 @@ fn load_segment(
         let src = &elf_data[offset as usize..file_end];
         let mut copied = 0usize;
 
-        // Collect physical addresses for all pages in the range.
-        let n_vaddrs = ((page_end - page_start) / 4096) as usize;
+        // Collect physical addresses only for the pages actually covered by
+        // file data (the rest of a huge BSS may not need to be touched here).
+        let copy_bytes = ((vaddr & 0xFFF) as usize)
+            .checked_add(src.len())
+            .ok_or("PT_LOAD copy span overflow")?;
+        let n_vaddrs = copy_bytes.div_ceil(4096);
         let mut phys_pages = alloc::vec::Vec::with_capacity(n_vaddrs);
         for i in 0..n_vaddrs {
             let vaddr = page_start + (i as u64) * 4096;
@@ -1890,10 +1931,22 @@ fn generate_aux_random_seed() -> [u8; 16] {
 }
 
 /// Performs the push auxv operation.
-fn push_auxv(user_as: &AddressSpace, sp: &mut u64, tag: u64, val: u64) -> Result<(), &'static str> {
-    *sp -= 8;
+fn push_auxv(
+    user_as: &AddressSpace,
+    sp: &mut u64,
+    stack_base: u64,
+    tag: u64,
+    val: u64,
+) -> Result<(), &'static str> {
+    *sp = sp.checked_sub(8).ok_or("User stack overflow during boot stack setup")?;
+    if *sp < stack_base {
+        return Err("User stack overflow during boot stack setup");
+    }
     write_user_u64(user_as, *sp, val)?;
-    *sp -= 8;
+    *sp = sp.checked_sub(8).ok_or("User stack overflow during boot stack setup")?;
+    if *sp < stack_base {
+        return Err("User stack overflow during boot stack setup");
+    }
     write_user_u64(user_as, *sp, tag)?;
     Ok(())
 }
@@ -1925,14 +1978,23 @@ fn setup_boot_user_stack(
     let mut sp = stack_top;
 
     // Write argv[0] = program name (null-terminated)
-    let name_nul_len = (name.len() + 1) as u64;
-    sp -= name_nul_len;
+    let name_nul_len = (name.len() as u64)
+        .checked_add(1)
+        .ok_or("User stack overflow during boot stack setup")?;
+    sp = sp
+        .checked_sub(name_nul_len)
+        .ok_or("User stack overflow during boot stack setup")?;
     if sp < stack_base {
         return Err("User stack overflow during boot stack setup");
     }
     let argv0_ptr = sp;
     write_user_mapped_bytes(user_as, sp, name.as_bytes())?;
-    write_user_mapped_bytes(user_as, sp + name.len() as u64, &[0])?;
+    write_user_mapped_bytes(
+        user_as,
+        sp.checked_add(name.len() as u64)
+            .ok_or("User stack overflow during boot stack setup")?,
+        &[0],
+    )?;
 
     // Write extra arg strings and record their user-space pointers
     let mut extra_ptrs: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
@@ -1942,18 +2004,29 @@ fn setup_boot_user_stack(
         .try_reserve_exact(extra_args.len())
         .map_err(|_| "User stack overflow during boot stack setup")?;
     for &arg in extra_args.iter() {
-        let arg_nul_len = (arg.len() + 1) as u64;
-        sp -= arg_nul_len;
+        let arg_nul_len = (arg.len() as u64)
+            .checked_add(1)
+            .ok_or("User stack overflow during boot stack setup")?;
+        sp = sp
+            .checked_sub(arg_nul_len)
+            .ok_or("User stack overflow during boot stack setup")?;
         if sp < stack_base {
             return Err("User stack overflow during boot stack setup");
         }
         extra_ptrs.push(sp);
         write_user_mapped_bytes(user_as, sp, arg.as_bytes())?;
-        write_user_mapped_bytes(user_as, sp + arg.len() as u64, &[0])?;
+        write_user_mapped_bytes(
+            user_as,
+            sp.checked_add(arg.len() as u64)
+                .ok_or("User stack overflow during boot stack setup")?,
+            &[0],
+        )?;
     }
 
     sp &= !0xF;
-    sp -= 16;
+    sp = sp
+        .checked_sub(16)
+        .ok_or("User stack overflow during boot stack setup")?;
     if sp < stack_base {
         return Err("User stack overflow during boot stack setup");
     }
@@ -1962,47 +2035,58 @@ fn setup_boot_user_stack(
     write_user_mapped_bytes(user_as, sp, &random_seed)?;
     let auxv_pairs = if interp_base.is_some() { 8u64 } else { 7u64 };
     // argc(1) + argv[0..=N](1+N) + argv_NULL(1) + envp_NULL(1) + auxv(pairs*2)
-    let stack_words = 4u64 + extra_args.len() as u64 + auxv_pairs * 2;
-    let align_pad = (0u64.wrapping_sub(stack_words * 8)) & 0xF;
-    sp -= align_pad;
+    let stack_words = (extra_args.len() as u64)
+        .checked_add(4)
+        .and_then(|v| v.checked_add(auxv_pairs * 2))
+        .ok_or("User stack overflow during boot stack setup")?;
+    let stack_bytes = stack_words
+        .checked_mul(8)
+        .ok_or("User stack overflow during boot stack setup")?;
+    let align_pad = (0u64.wrapping_sub(stack_bytes)) & 0xF;
+    sp = sp
+        .checked_sub(align_pad)
+        .ok_or("User stack overflow during boot stack setup")?;
 
     // Auxv (written high-to-low since push_auxv decrements sp)
-    push_auxv(user_as, &mut sp, 0, 0)?; // AT_NULL
-    push_auxv(user_as, &mut sp, AT_RANDOM, random_ptr)?;
-    push_auxv(user_as, &mut sp, AT_ENTRY, program_entry)?;
+    push_auxv(user_as, &mut sp, stack_base, 0, 0)?; // AT_NULL
+    push_auxv(user_as, &mut sp, stack_base, AT_RANDOM, random_ptr)?;
+    push_auxv(user_as, &mut sp, stack_base, AT_ENTRY, program_entry)?;
     if let Some(base) = interp_base {
-        push_auxv(user_as, &mut sp, AT_BASE, base)?;
+        push_auxv(user_as, &mut sp, stack_base, AT_BASE, base)?;
     }
-    push_auxv(user_as, &mut sp, AT_PAGESZ, 4096)?;
-    push_auxv(user_as, &mut sp, AT_PHNUM, phnum as u64)?;
-    push_auxv(user_as, &mut sp, AT_PHENT, phent as u64)?;
+    push_auxv(user_as, &mut sp, stack_base, AT_PAGESZ, 4096)?;
+    push_auxv(user_as, &mut sp, stack_base, AT_PHNUM, phnum as u64)?;
+    push_auxv(user_as, &mut sp, stack_base, AT_PHENT, phent as u64)?;
     // AT_PHDR is optional: 0 means "not mapped" (static binaries with the
     // program header array outside any PT_LOAD).
     if phdr_vaddr != 0 {
-        push_auxv(user_as, &mut sp, AT_PHDR, phdr_vaddr)?;
+        push_auxv(user_as, &mut sp, stack_base, AT_PHDR, phdr_vaddr)?;
     }
 
+    let mut push_u64 = |sp: &mut u64, value: u64| -> Result<(), &'static str> {
+        *sp = sp.checked_sub(8).ok_or("User stack overflow during boot stack setup")?;
+        if *sp < stack_base {
+            return Err("User stack overflow during boot stack setup");
+        }
+        write_user_u64(user_as, *sp, value)
+    };
+
     // envp NULL terminator
-    sp -= 8;
-    write_user_u64(user_as, sp, 0)?;
+    push_u64(&mut sp, 0)?;
 
     // argv NULL terminator
-    sp -= 8;
-    write_user_u64(user_as, sp, 0)?;
+    push_u64(&mut sp, 0)?;
 
     // Extra argv pointers in reverse (last arg highest in stack, first arg lowest)
     for &ptr in extra_ptrs.iter().rev() {
-        sp -= 8;
-        write_user_u64(user_as, sp, ptr)?;
+        push_u64(&mut sp, ptr)?;
     }
 
     // argv[0] = program name
-    sp -= 8;
-    write_user_u64(user_as, sp, argv0_ptr)?;
+    push_u64(&mut sp, argv0_ptr)?;
 
     // argc = 1 (name) + extra_args
-    sp -= 8;
-    write_user_u64(user_as, sp, 1u64 + extra_args.len() as u64)?;
+    push_u64(&mut sp, 1u64 + extra_args.len() as u64)?;
 
     debug_assert_eq!(sp & 0xF, 0);
     Ok(sp)
@@ -2059,10 +2143,16 @@ fn apply_relro(
     if relro.p_memsz == 0 {
         return Ok(());
     }
-    let relro_start = relro.p_vaddr.wrapping_add(load_bias) & !0xFFF;
+    let Some(relro_base) = relro.p_vaddr.checked_add(load_bias) else {
+        return Err("PT_GNU_RELRO address overflow");
+    };
+    let relro_start = relro_base & !0xFFF;
     // A partial trailing page may contain writable data outside RELRO.
     // Protect only through the last complete page, never round up.
-    let relro_end = (relro.p_vaddr.wrapping_add(load_bias) + relro.p_memsz) & !0xFFF;
+    let Some(relro_raw_end) = relro_base.checked_add(relro.p_memsz) else {
+        return Err("PT_GNU_RELRO end overflow");
+    };
+    let relro_end = relro_raw_end & !0xFFF;
     if relro_end <= relro_start || relro_end > USER_ADDR_MAX {
         return Ok(());
     }
@@ -2147,10 +2237,23 @@ fn setup_tls_block(
     let Some(tls) = phdrs.iter().find(|p| p.p_type == PT_TLS) else {
         return Ok(0);
     };
-    let tls_align = core::cmp::max(tls.p_align, 8).next_power_of_two();
-    let aligned_memsz = (tls.p_memsz + tls_align - 1) & !(tls_align - 1);
-    let total_size = aligned_memsz + 8;
-    let n_tls_pages = ((total_size + 4095) / 4096) as usize;
+    if tls.p_filesz > tls.p_memsz {
+        return Err("PT_TLS filesz > memsz");
+    }
+    let tls_align = core::cmp::max(tls.p_align, 8)
+        .checked_next_power_of_two()
+        .filter(|&align| align <= 1024 * 1024)
+        .ok_or("PT_TLS alignment too large")?;
+    let aligned_memsz = tls
+        .p_memsz
+        .checked_add(tls_align - 1)
+        .map(|v| v & !(tls_align - 1))
+        .filter(|&v| v <= 16 * 1024 * 1024)
+        .ok_or("PT_TLS size too large")?;
+    let total_size = aligned_memsz
+        .checked_add(8)
+        .ok_or("PT_TLS size overflow")?;
+    let n_tls_pages = total_size.div_ceil(4096) as usize;
     let tls_flags = VmaFlags {
         readable: true,
         writable: true,
@@ -2177,7 +2280,9 @@ fn setup_tls_block(
         }
         write_user_mapped_bytes(user_as, tls_base, &elf_data[src_off..src_end])?;
     }
-    let tp = tls_base + aligned_memsz;
+    let tp = tls_base
+        .checked_add(aligned_memsz)
+        .ok_or("PT_TLS pointer overflow")?;
     write_user_u64(user_as, tp, tp)?;
     Ok(tp)
 }

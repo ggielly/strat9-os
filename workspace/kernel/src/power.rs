@@ -29,8 +29,8 @@
 
 use crate::{silo::require_silo_admin, syscall::error::SyscallError};
 
-const REBOOT_CMD_REBOOT: u32 = 0;
-const REBOOT_CMD_POWEROFF: u32 = 1;
+const REBOOT_CMD_REBOOT: u64 = 0;
+const REBOOT_CMD_POWEROFF: u64 = 1;
 
 /// ACPI FADT flag: reset register is present and valid.
 const FADT_FLAG_RESET_REG: u32 = 1 << 10;
@@ -44,7 +44,7 @@ const SLP_TYP_S5: u16 = 5 << 10;
 /// `SYS_REBOOT` handler.
 pub fn sys_reboot(how: u64) -> Result<u64, SyscallError> {
     require_silo_admin()?;
-    match how as u32 {
+    match how {
         REBOOT_CMD_REBOOT => reboot(),
         REBOOT_CMD_POWEROFF => poweroff(),
         _ => Err(SyscallError::InvalidArgument),
@@ -139,8 +139,11 @@ fn reboot() -> Result<u64, SyscallError> {
         let flags = fadt.flags;
         let reset_reg = fadt.reset_reg;
         let reset_value = fadt.reset_value;
-        if flags & FADT_FLAG_RESET_REG != 0 && reset_reg.address_space == ACPI_ADDRESS_SPACE_IO {
-            // SAFETY: the FADT declared this as a system-I/O reset register.
+        if flags & FADT_FLAG_RESET_REG != 0
+            && reset_reg.address_space == ACPI_ADDRESS_SPACE_IO
+            && reset_reg.phys_addr <= u16::MAX as u64
+        {
+            // SAFETY: the FADT declared this as a valid system-I/O reset register.
             unsafe {
                 outb(reset_reg.phys_addr as u16, reset_value);
             }
@@ -210,12 +213,12 @@ fn poweroff() -> Result<u64, SyscallError> {
     if let Some(fadt) = crate::acpi::get_fadt() {
         let pm1a = fadt.pm1a_control_block;
         let pm1b = fadt.pm1b_control_block;
-        if pm1a != 0 {
+        if pm1a != 0 && pm1a <= u16::MAX as u32 {
             // SAFETY: PM1 control blocks are fixed ACPI system-I/O registers.
             unsafe {
                 outw(pm1a as u16, SLP_TYP_S5 | SLP_EN);
                 io_wait();
-                if pm1b != 0 {
+                if pm1b != 0 && pm1b <= u16::MAX as u32 {
                     outw(pm1b as u16, SLP_TYP_S5 | SLP_EN);
                 }
             }

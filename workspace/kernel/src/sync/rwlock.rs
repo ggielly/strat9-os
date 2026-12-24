@@ -95,8 +95,8 @@ const WRITER_PENDING_READ_SPINS: usize = 1 << 10;
 pub struct RwLock<T: ?Sized, G: Guardian = IrqDisabled> {
     /// True while a writer holds the lock.
     writer: AtomicBool,
-    /// True while a writer is waiting to acquire (writer preference).
-    writer_pending: AtomicBool,
+    /// Number of writers waiting to acquire (writer preference).
+    pending_writers: AtomicUsize,
     /// Number of active readers.
     readers: AtomicUsize,
     /// CPU index of the current writer (`usize::MAX` when unlocked).
@@ -122,7 +122,7 @@ impl<T, G: Guardian> RwLock<T, G> {
     pub const fn new(data: T) -> Self {
         RwLock {
             writer: AtomicBool::new(false),
-            writer_pending: AtomicBool::new(false),
+            pending_writers: AtomicUsize::new(0),
             readers: AtomicUsize::new(0),
             owner_cpu: AtomicUsize::new(usize::MAX),
             _guardian: PhantomData,
@@ -144,8 +144,8 @@ impl<T: ?Sized, G: Guardian> RwLock<T, G> {
         let state = G::enter();
         let mut spins = 0usize;
         loop {
-            while self.writer.load(Ordering::Acquire)
-                || (self.writer_pending.load(Ordering::Acquire)
+            while self.writer.load(Ordering::SeqCst)
+                || (self.pending_writers.load(Ordering::SeqCst) != 0
                     && spins < WRITER_PENDING_READ_SPINS)
             {
                 spins = spins.saturating_add(1);
@@ -172,13 +172,13 @@ impl<T: ?Sized, G: Guardian> RwLock<T, G> {
     /// Returns `None` (and releases the guardian) if a writer holds the lock.
     pub fn try_read(&self) -> Option<RwLockReadGuard<'_, T, G>> {
         let state = G::enter();
-        if self.writer.load(Ordering::Acquire) || self.writer_pending.load(Ordering::Acquire) {
+        if self.writer.load(Ordering::SeqCst) || self.pending_writers.load(Ordering::SeqCst) != 0 {
             G::exit(state);
             return None;
         }
-        self.readers.fetch_add(1, Ordering::Acquire);
-        if self.writer.load(Ordering::Acquire) || self.writer_pending.load(Ordering::Acquire) {
-            self.readers.fetch_sub(1, Ordering::Release);
+        self.readers.fetch_add(1, Ordering::SeqCst);
+        if self.writer.load(Ordering::SeqCst) || self.pending_writers.load(Ordering::SeqCst) != 0 {
+            self.readers.fetch_sub(1, Ordering::SeqCst);
             G::exit(state);
             return None;
         }
@@ -195,7 +195,7 @@ impl<T: ?Sized, G: Guardian> RwLock<T, G> {
         // Announce the pending writer so new readers back off (bounded by their
         // `WRITER_PENDING_READ_SPINS` budget). Must be set before draining so a
         // reader cannot keep slipping in unnoticed.
-        self.writer_pending.store(true, Ordering::Release);
+        self.pending_writers.fetch_add(1, Ordering::SeqCst);
         loop {
             // Drain readers *before* claiming `writer`: the `writer` flag must
             // never be set while a reader still holds a guard, otherwise a
@@ -218,8 +218,10 @@ impl<T: ?Sized, G: Guardian> RwLock<T, G> {
             }
             core::hint::spin_loop();
         }
-        // We now own the write guard; stop advertising the pending state.
-        self.writer_pending.store(false, Ordering::Release);
+        // We now own the write guard; stop advertising our own pending state.
+        // Other waiting writers keep their count so readers cannot bypass
+        // them once this writer releases.
+        self.pending_writers.fetch_sub(1, Ordering::SeqCst);
         let this_cpu = crate::arch::percpu::current_cpu_index();
         self.owner_cpu.store(this_cpu, Ordering::Relaxed);
         RwLockWriteGuard {
@@ -235,14 +237,14 @@ impl<T: ?Sized, G: Guardian> RwLock<T, G> {
         let state = G::enter();
         if self
             .writer
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
             G::exit(state);
             return None;
         }
-        if self.readers.load(Ordering::Acquire) != 0 {
-            self.writer.store(false, Ordering::Release);
+        if self.readers.load(Ordering::SeqCst) != 0 {
+            self.writer.store(false, Ordering::SeqCst);
             G::exit(state);
             return None;
         }
@@ -264,7 +266,7 @@ impl<T: ?Sized, G: Guardian> RwLock<T, G> {
     /// Racy: the value can change immediately after it is read. Intended for
     /// diagnostics and tests only, never for control flow.
     pub fn is_write_pending(&self) -> bool {
-        self.writer_pending.load(Ordering::Relaxed)
+        self.pending_writers.load(Ordering::Relaxed) != 0
     }
 
     /// Returns the number of active readers.
@@ -370,10 +372,8 @@ impl<'a, T: ?Sized, G: Guardian> DerefMut for RwLockWriteGuard<'a, T, G> {
 impl<'a, T: ?Sized, G: Guardian> Drop for RwLockWriteGuard<'a, T, G> {
     fn drop(&mut self) {
         self.lock.owner_cpu.store(usize::MAX, Ordering::Relaxed);
-        // Defensively clear `writer_pending` alongside the writer flag: a
-        // write guard is only handed out with the pending flag already clear,
-        // but this keeps the invariant robust against future retry paths.
-        self.lock.writer_pending.store(false, Ordering::Release);
+        // Each writer decrements its own pending count when it acquires; a
+        // drop must not clear another writer's pending state.
         self.lock.writer.store(false, Ordering::Release);
         // SAFETY: `state` is initialised exactly once and never dropped
         // elsewhere (ManuallyDrop suppresses the automatic drop).
@@ -386,3 +386,36 @@ impl<'a, T: ?Sized, G: Guardian> Drop for RwLockWriteGuard<'a, T, G> {
 // Sending a guard to another CPU would violate it.
 impl<T: ?Sized, G: Guardian> !Send for RwLockReadGuard<'_, T, G> {}
 impl<T: ?Sized, G: Guardian> !Send for RwLockWriteGuard<'_, T, G> {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writer_drop_preserves_another_pending_writer() {
+        let lock: RwLock<u32> = RwLock::new(0u32);
+        let guard = lock.write();
+        assert_eq!(lock.pending_writers.load(Ordering::SeqCst), 0);
+        // A second writer advertises its intent while this guard is held.
+        lock.pending_writers.fetch_add(1, Ordering::SeqCst);
+        assert!(lock.is_write_pending());
+        assert!(lock.try_read().is_none());
+        drop(guard);
+        assert!(lock.is_write_pending());
+        assert!(lock.try_read().is_none());
+        // The other writer is still pending; only it clears its own entry.
+        lock.pending_writers.fetch_sub(1, Ordering::SeqCst);
+        assert!(!lock.is_write_pending());
+        assert!(lock.try_read().is_some());
+    }
+
+    #[test]
+    fn try_read_fails_while_writer_pending() {
+        let lock: RwLock<u32> = RwLock::new(5u32);
+        lock.pending_writers.fetch_add(1, Ordering::SeqCst);
+        assert!(lock.try_read().is_none());
+        assert!(lock.try_write().is_some(), "try_write bypasses pending writers");
+        lock.pending_writers.fetch_sub(1, Ordering::SeqCst);
+        assert!(lock.try_read().is_some());
+    }
+}

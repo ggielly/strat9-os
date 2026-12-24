@@ -74,27 +74,33 @@ impl PhysAddr {
 
     /// Aligns the address up to the given alignment
     pub const fn align_up(&self, align: u64) -> Self {
-        Self((self.0 + align - 1) & !(align - 1))
+        if align <= 1 {
+            return *self;
+        }
+        Self(self.0.saturating_add(align - 1) & !(align - 1))
     }
 
     /// Aligns the address down to the given alignment
     pub const fn align_down(&self, align: u64) -> Self {
+        if align <= 1 {
+            return *self;
+        }
         Self(self.0 & !(align - 1))
     }
 
     /// Checks if the address is aligned to the given alignment
     pub const fn is_aligned(&self, align: u64) -> bool {
-        self.0 & (align - 1) == 0
+        align <= 1 || self.0 & (align - 1) == 0
     }
 
     /// Adds an offset to the address
     pub const fn add(&self, offset: u64) -> Self {
-        Self(self.0 + offset)
+        Self(self.0.saturating_add(offset))
     }
 
     /// Subtracts an offset from the address
     pub const fn sub(&self, offset: u64) -> Self {
-        Self(self.0 - offset)
+        Self(self.0.saturating_sub(offset))
     }
 
     /// Converts to a raw mutable pointer
@@ -155,27 +161,33 @@ impl VirtAddr {
 
     /// Aligns the address up to the given alignment
     pub const fn align_up(&self, align: u64) -> Self {
-        Self((self.0 + align - 1) & !(align - 1))
+        if align <= 1 {
+            return *self;
+        }
+        Self(self.0.saturating_add(align - 1) & !(align - 1))
     }
 
     /// Aligns the address down to the given alignment
     pub const fn align_down(&self, align: u64) -> Self {
+        if align <= 1 {
+            return *self;
+        }
         Self(self.0 & !(align - 1))
     }
 
     /// Checks if the address is aligned to the given alignment
     pub const fn is_aligned(&self, align: u64) -> bool {
-        self.0 & (align - 1) == 0
+        align <= 1 || self.0 & (align - 1) == 0
     }
 
     /// Adds an offset to the address
     pub const fn add(&self, offset: u64) -> Self {
-        Self(self.0 + offset)
+        Self(self.0.saturating_add(offset))
     }
 
     /// Subtracts an offset from the address
     pub const fn sub(&self, offset: u64) -> Self {
-        Self(self.0 - offset)
+        Self(self.0.saturating_sub(offset))
     }
 
     /// Converts to a raw mutable pointer
@@ -192,34 +204,34 @@ impl VirtAddr {
 impl core::ops::Add<u64> for VirtAddr {
     type Output = VirtAddr;
     fn add(self, rhs: u64) -> VirtAddr {
-        VirtAddr(self.0 + rhs)
+        VirtAddr(self.0.saturating_add(rhs))
     }
 }
 
 impl core::ops::Sub<u64> for VirtAddr {
     type Output = VirtAddr;
     fn sub(self, rhs: u64) -> VirtAddr {
-        VirtAddr(self.0 - rhs)
+        VirtAddr(self.0.saturating_sub(rhs))
     }
 }
 
 impl core::ops::Add<u64> for PhysAddr {
     type Output = PhysAddr;
     fn add(self, rhs: u64) -> PhysAddr {
-        PhysAddr(self.0 + rhs)
+        PhysAddr(self.0.saturating_add(rhs))
     }
 }
 
 impl core::ops::AddAssign<u64> for PhysAddr {
     fn add_assign(&mut self, rhs: u64) {
-        self.0 += rhs;
+        self.0 = self.0.saturating_add(rhs);
     }
 }
 
 impl core::ops::Sub<u64> for PhysAddr {
     type Output = PhysAddr;
     fn sub(self, rhs: u64) -> PhysAddr {
-        PhysAddr(self.0 - rhs)
+        PhysAddr(self.0.saturating_sub(rhs))
     }
 }
 
@@ -301,7 +313,7 @@ impl MappedPages {
 
     /// Returns the ending virtual address (exclusive)
     pub fn end_address(&self) -> VirtAddr {
-        self.start_vaddr.add(self.size as u64)
+        VirtAddr::new(self.start_vaddr.as_u64().saturating_add(self.size as u64))
     }
 
     /// Returns the virtual address range
@@ -327,7 +339,10 @@ impl MappedPages {
     /// - The memory must be properly initialized for type T
     /// - Proper alignment must be ensured
     pub unsafe fn read<T>(&self, offset: usize) -> Result<T, MapError> {
-        if offset + core::mem::size_of::<T>() > self.size {
+        let end = offset
+            .checked_add(core::mem::size_of::<T>())
+            .ok_or(MapError::OutOfBounds)?;
+        if end > self.size {
             return Err(MapError::OutOfBounds);
         }
         let ptr = self.start_vaddr.as_usize().wrapping_add(offset) as *const T;
@@ -343,7 +358,10 @@ impl MappedPages {
     /// - The memory must be writable (not read-only)
     /// - Proper alignment must be ensured
     pub unsafe fn write<T>(&mut self, offset: usize, value: T) -> Result<(), MapError> {
-        if offset + core::mem::size_of::<T>() > self.size {
+        let end = offset
+            .checked_add(core::mem::size_of::<T>())
+            .ok_or(MapError::OutOfBounds)?;
+        if end > self.size {
             return Err(MapError::OutOfBounds);
         }
         let ptr = self.start_vaddr.as_usize().wrapping_add(offset) as *mut T;
@@ -362,6 +380,9 @@ impl MappedPages {
         if len > self.size {
             return Err(MapError::OutOfBounds);
         }
+        if len == 0 {
+            return Ok(&[]);
+        }
         Ok(core::slice::from_raw_parts(self.as_ptr(), len))
     }
 
@@ -374,6 +395,9 @@ impl MappedPages {
     pub unsafe fn as_mut_slice(&mut self, len: usize) -> Result<&mut [u8], MapError> {
         if len > self.size {
             return Err(MapError::OutOfBounds);
+        }
+        if len == 0 {
+            return Ok(&mut []);
         }
         Ok(core::slice::from_raw_parts_mut(self.as_mut_ptr(), len))
     }
@@ -399,8 +423,8 @@ impl Drop for MappedPages {
     /// Performs the drop operation.
     fn drop(&mut self) {
         if self.owned {
-            // Calculate page count
-            let page_count = (self.size + PAGE_SIZE - 1) / PAGE_SIZE;
+            // Calculate page count without overflowing on corrupt sizes.
+            let page_count = self.size.div_ceil(PAGE_SIZE);
             // We own the mapping and are responsible for unmapping
             crate::memory::address_space::kernel_address_space()
                 .unmap_region(
@@ -445,7 +469,7 @@ impl AllocatedPages {
 
     /// Returns the number of pages
     pub fn page_count(&self) -> usize {
-        (self.size + PAGE_SIZE - 1) / PAGE_SIZE
+        self.size.div_ceil(PAGE_SIZE)
     }
 }
 
@@ -592,13 +616,27 @@ impl Vmar {
 
     /// Allocates a new region within this VMAR
     pub fn alloc(&self, offset: usize, size: usize, flags: MapFlags) -> Result<VirtAddr, MapError> {
-        // TODO: implement proper allocation with conflict detection
-        let vaddr = self.base.add(offset as u64);
+        if size == 0 || offset.checked_add(size).map_or(true, |end| end > self.size) {
+            return Err(MapError::OutOfBounds);
+        }
+        let vaddr_u64 = self
+            .base
+            .as_u64()
+            .checked_add(offset as u64)
+            .ok_or(MapError::InvalidAddress)?;
+        let vaddr = VirtAddr::new(vaddr_u64);
 
         // TODO: map the region with the given flags
         let _ = flags; // Suppress unused warning
 
         let mut children = self.children.lock();
+        let end = offset + size;
+        if children
+            .iter()
+            .any(|c| offset < c.offset.saturating_add(c.size) && c.offset < end)
+        {
+            return Err(MapError::AlreadyMapped);
+        }
         children.push(VmarChild {
             offset,
             size,

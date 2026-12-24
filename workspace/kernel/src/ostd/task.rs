@@ -178,9 +178,9 @@ impl Drop for TaskRef {
 }
 
 impl Clone for TaskRef {
-    /// Performs the clone operation.
+    /// Performs the clone operation (disambiguated from the inherent method).
     fn clone(&self) -> Self {
-        self.clone()
+        TaskRef::clone(self)
     }
 }
 

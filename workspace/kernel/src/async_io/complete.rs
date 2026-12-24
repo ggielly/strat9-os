@@ -45,13 +45,9 @@ fn write_cqe_at_tail(ring: &super::ring::Ring, cqe: AsyncCqe) {
         .cq_meta()
         .tail
         .load(core::sync::atomic::Ordering::Relaxed);
-    let mask = ring
-        .cq_meta()
-        .mask
-        .load(core::sync::atomic::Ordering::Relaxed);
-    let idx = (tail & mask) as usize;
+    let idx = tail & ring.mask();
     unsafe {
-        let slot = ring.cqe_at(idx as u32);
+        let slot = ring.cqe_at(idx);
         core::ptr::write_volatile(slot, cqe);
     }
     ring.cq_advance_tail(1);
@@ -94,12 +90,12 @@ pub fn push_completion_for_ring(
     result: i32,
     flags: u32,
 ) -> bool {
+    use super::ops::MAX_IN_FLIGHT;
+
     // Reject if destroyed
     if ring.destroyed.load(core::sync::atomic::Ordering::Acquire) != 0 {
         return false;
     }
-
-    let _guard = ring.cq_lock.lock();
 
     let cqe = AsyncCqe {
         user_data,
@@ -107,34 +103,53 @@ pub fn push_completion_for_ring(
         flags,
     };
 
-    // Single acquisition of the backlog lock.
-    let mut backlog = ring.completion_backlog.lock();
+    let accepted = {
+        let _guard = ring.cq_lock.lock();
 
-    if !backlog.is_empty() {
-        // Backlog already has entries: always append to it.
-        backlog.push(cqe);
-        drop(backlog);
-        flush_backlog_locked(ring);
-    } else if cq_space_available(ring) == 0 {
-        // CQ visible to userspace is full so push to backlog.
-        backlog.push(cqe);
-        drop(backlog);
-    } else {
-        drop(backlog);
-        write_cqe_at_tail(ring, cqe);
-    }
+        // Single acquisition of the backlog lock.
+        let mut backlog = ring.completion_backlog.lock();
 
-    // Decrement the in-flight counter
+        if !backlog.is_empty() {
+            // Backlog already has entries: always append to it (bounded so a
+            // ring owner that never drains the CQ cannot exhaust kernel heap).
+            if backlog.len() >= MAX_IN_FLIGHT {
+                false
+            } else {
+                backlog.push(cqe);
+                drop(backlog);
+                flush_backlog_locked(ring);
+                true
+            }
+        } else if cq_space_available(ring) == 0 {
+            // CQ visible to userspace is full so push to backlog.
+            if backlog.len() >= MAX_IN_FLIGHT {
+                false
+            } else {
+                backlog.push(cqe);
+                true
+            }
+        } else {
+            drop(backlog);
+            write_cqe_at_tail(ring, cqe);
+            true
+        }
+    };
+
+    // Decrement the in-flight counter (even when the bounded backlog refuses
+    // the record) so the ring's outstanding accounting cannot stick.
     let _ = ring.in_flight.try_update(
         core::sync::atomic::Ordering::Relaxed,
         core::sync::atomic::Ordering::Relaxed,
         |value| value.checked_sub(1),
     );
 
-    // Wake any task waiting on this ring
-    ring.wq.wake_all();
+    // Wake outside `cq_lock`: a waiter's condition (drain_completions) takes
+    // the same lock, and wake_all takes the wait-queue lock.
+    if accepted {
+        ring.wq.wake_all();
+    }
 
-    true
+    accepted
 }
 
 /// Drain all pending completions for a ring and return them.
@@ -144,26 +159,32 @@ pub fn drain_completions(ring_id: u64, max: u32) -> u32 {
         return 0;
     };
 
-    let _guard = ring.cq_lock.lock();
+    let (available, flushed) = {
+        let _guard = ring.cq_lock.lock();
 
-    let head = ring.cq_head();
-    let tail = ring
-        .cq_meta()
-        .tail
-        .load(core::sync::atomic::Ordering::Acquire);
-    let available = tail.wrapping_sub(head).min(max);
-    if available == 0 {
-        return 0;
-    }
+        let head = ring.cq_head();
+        let tail = ring
+            .cq_meta()
+            .tail
+            .load(core::sync::atomic::Ordering::Acquire);
+        let available = tail.wrapping_sub(head).min(max).min(ring.entries);
 
-    // No need to copy CQEs : userspace reads them directly from the
-    // shared CQ page. We just advance head to acknowledge consumption.
-    ring.cq_meta().head.store(
-        head.wrapping_add(available),
-        core::sync::atomic::Ordering::Release,
-    );
+        if available > 0 {
+            // No need to copy CQEs : userspace reads them directly from the
+            // shared CQ page. We just advance head to acknowledge consumption.
+            ring.cq_meta().head.store(
+                head.wrapping_add(available),
+                core::sync::atomic::Ordering::Release,
+            );
+        }
 
-    if flush_backlog_locked(&ring) > 0 {
+        let flushed = flush_backlog_locked(&ring);
+        (available, flushed)
+    };
+
+    // wake_all takes the wait-queue lock; calling it with `cq_lock` held
+    // deadlocks against wait_until conditions that call drain_completions.
+    if flushed > 0 {
         ring.wq.wake_all();
     }
 
