@@ -197,6 +197,12 @@ pub mod leaf1_ecx {
     pub const POPCNT: u32 = 1 << 23;
     /// TSC deadline timer.
     pub const TSC_DEADLINE: u32 = 1 << 24;
+    /// XSAVE/XRSTOR instructions.
+    pub const XSAVE: u32 = 1 << 26;
+    /// OSXSAVE: the OS has enabled XSAVE in CR4.
+    pub const OSXSAVE: u32 = 1 << 27;
+    /// Advanced Vector Extensions.
+    pub const AVX: u32 = 1 << 28;
     /// VMX (nested virtualization). **Never advertised**: s9vm does not
     /// virtualize VMX itself.
     pub const VMX: u32 = 1 << 5;
@@ -235,6 +241,12 @@ pub mod leaf1_edx {
     pub const SSE: u32 = 1 << 25;
     /// SSE2.
     pub const SSE2: u32 = 1 << 26;
+}
+
+/// Bits of `CPUID.0x0000_0007:EBX` defined by this model.
+pub mod leaf7_ebx {
+    /// Advanced Vector Extensions 2.
+    pub const AVX2: u32 = 1 << 5;
 }
 
 /// Bits of `CPUID.0x8000_0001:ECX` defined by this model.
@@ -376,6 +388,11 @@ pub struct CpuidPolicy {
     pub crystal_hz: u32,
     /// `CPUID.0x16:EAX` : nominal base frequency, in megahertz.
     pub base_mhz: u32,
+    /// `CPUID.7:EBX`: structured extended features.
+    pub leaf7_ebx: u32,
+    /// Maximum XSAVE area size advertised in `CPUID.0xD` (`0` = XSAVE not
+    /// advertised).
+    pub xstate_size: u32,
 }
 
 impl CpuidPolicy {
@@ -400,6 +417,20 @@ impl CpuidPolicy {
             tsc_ratio_numerator: 0,
             crystal_hz: 0,
             base_mhz: 0,
+            leaf7_ebx: 0,
+            xstate_size: 0,
+        }
+    }
+
+    /// Enables the XSAVE/AVX guest profile when the host supports it.
+    ///
+    /// `xstate_size` is the XSAVE area required by the enabled components
+    /// (x87, SSE and AVX); `avx2` additionally advertises AVX2 in leaf 7.
+    pub fn enable_xsave_avx(&mut self, xstate_size: u32, avx2: bool) {
+        self.leaf1_ecx |= leaf1_ecx::XSAVE | leaf1_ecx::OSXSAVE | leaf1_ecx::AVX;
+        self.xstate_size = xstate_size.max(832);
+        if avx2 {
+            self.leaf7_ebx |= leaf7_ebx::AVX2;
         }
     }
 
@@ -521,9 +552,15 @@ impl CpuidPolicy {
             return match leaf {
                 LEAF_FEATURES => self.feature_leaf(),
                 LEAF_CACHE => [0; 4],
-                LEAF_STRUCTURED_FEATURES => [0; 4],
+                LEAF_STRUCTURED_FEATURES => {
+                    if subleaf == 0 {
+                        [0, self.leaf7_ebx, 0, 0]
+                    } else {
+                        [0; 4]
+                    }
+                }
                 LEAF_TOPOLOGY | LEAF_TOPOLOGY_V2 => self.topology_leaf(subleaf),
-                LEAF_XSAVE => [0; 4],
+                LEAF_XSAVE => self.xsave_leaf(subleaf),
                 LEAF_TSC_RATIO => self.tsc_ratio_leaf(),
                 LEAF_BASE_FREQUENCY => self.base_frequency_leaf(),
                 _ => [0; 4],
@@ -543,6 +580,22 @@ impl CpuidPolicy {
             LEAF_EXTENDED_FREQUENCY => self.extended_frequency_leaf(),
             LEAF_BRAND..=0x8000_0004 => self.brand_leaf(leaf),
             LEAF_EXTENDED_ADDRESS_SIZES => self.address_sizes_leaf(),
+            _ => [0; 4],
+        }
+    }
+
+    /// `CPUID.0xD`: XSAVE state geometry for the enabled profile.
+    fn xsave_leaf(&self, subleaf: u32) -> [u32; 4] {
+        if self.xstate_size == 0 {
+            return [0; 4];
+        }
+        match subleaf {
+            // Bits 0..2: x87, SSE and AVX are supported in XCR0.
+            0 => [0x7, self.xstate_size, self.xstate_size, 0],
+            // No XSAVEOPT/XSAVEC/XGETBV1/XSAVES extension advertised.
+            1 => [0; 4],
+            // AVX component: 256-byte YMM upper state at offset 576.
+            2 => [256, 576, 0, 0],
             _ => [0; 4],
         }
     }

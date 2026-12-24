@@ -57,6 +57,11 @@ use crate::{
         machine::Machine,
         memmap::{contiguous_2m_aligned, perms_from_abi, GuestMap, MapError, MAX_GPA},
         mmu::{EptMemType, Perms as MmuPerms, PAGE_SIZE},
+        smp::{SmpController, DEFAULT_TSC_HZ},
+        smp_ipi::{self, IpiAction},
+        snapshot::{
+            DeviceState, MemoryRegion, SnapshotError, VcpuSnapshot as SnapshotVcpu, WorldSnapshot,
+        },
         system::{cr8_to_tpr, decode_cr8_access, tpr_to_cr8, Cr8Access},
         timing::{ExitLatencyHistogram, WorldTiming, EXIT_LATENCY_BUCKETS},
         vcpu::{ExitInfo, SecondLevelMemory, VcpuError},
@@ -698,6 +703,8 @@ struct World {
     /// One isolated software domain per PCI function.
     iommu_devices: BTreeMap<u32, DeviceIommuState>,
     iommu_generation: u64,
+    /// Guest SMP bring-up state (LAPIC ids, INIT/SIPI sequencing).
+    smp: SmpController,
 }
 
 impl World {
@@ -706,6 +713,7 @@ impl World {
         self.record.vcpu_count = (self.vcpus.len() + 1) as u32;
         Arc::make_mut(&mut self.apics).push(apic);
         self.vcpus.push(slot);
+        self.refresh_smp();
     }
 
     fn remove_vcpu_at(&mut self, index: usize) {
@@ -718,6 +726,16 @@ impl World {
             Arc::make_mut(&mut self.apics).remove(apic_index);
         }
         self.record.vcpu_count = self.vcpus.len() as u32;
+        self.refresh_smp();
+    }
+
+    /// Rebuilds the SMP controller LAPIC-id table from the current vCPUs.
+    fn refresh_smp(&mut self) {
+        let ids: Vec<u8> = self.vcpus.iter().map(|slot| slot.apic_id as u8).collect();
+        let hz = crate::s9vm::tsc::get()
+            .map(|frequency| frequency.hz())
+            .unwrap_or(DEFAULT_TSC_HZ);
+        self.smp = SmpController::with_lapic_ids(hz, &ids);
     }
 }
 
@@ -753,6 +771,10 @@ pub struct VcpuSlot {
     apic: Arc<SpinLock<LocalApic>>,
     /// NMI pending injection at the next `RUN`.
     pending_nmi: bool,
+    /// An INIT IPI is pending for this vCPU (applied at the next safe point).
+    smp_init_pending: bool,
+    /// A STARTUP IPI vector is pending for this vCPU.
+    smp_startup_pending: Option<u8>,
     /// Lock-free per-vCPU shutdown observation by the RUN loop.
     stop: Arc<AtomicBool>,
     /// Kernel task driving this vCPU (created with the vCPU).
@@ -844,6 +866,7 @@ pub fn create(name: &[u8], silo_id: u32) -> Option<WorldRecord> {
             iommu: IommuModel::new(),
             iommu_devices: BTreeMap::new(),
             iommu_generation: 0,
+            smp: SmpController::new(DEFAULT_TSC_HZ),
         }),
     );
     Some(record)
@@ -1059,6 +1082,8 @@ fn new_vcpu_slot(id: u64, apic_id: u32) -> VcpuSlot {
         hardware: None,
         apic: Arc::new(SpinLock::new(LocalApic::new(apic_id))),
         pending_nmi: false,
+        smp_init_pending: false,
+        smp_startup_pending: None,
         stop: Arc::new(AtomicBool::new(false)),
         task: None,
         creating: false,
@@ -1920,6 +1945,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
             return Err(RunError::UnknownVcpu);
         }
         let slot = &mut world.vcpus[current_apic];
+        apply_pending_smp(slot);
         world.active_runs = world.active_runs.saturating_add(1);
         slot.in_guest = true;
         (
@@ -2351,6 +2377,17 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
                                     );
                                     push_console_output(&mut runtime_guard.console_output, &serial);
                                 }
+                                // Deliver any ICR write issued by the guest
+                                // (MMIO APIC page or x2APIC MSR) across the
+                                // world's vCPUs. Drop the current APIC and
+                                // runtime locks first: delivery locks other
+                                // APICs and the world registry.
+                                let pending_ipi = apic.take_pending_ipi();
+                                drop(apic);
+                                drop(runtime_guard);
+                                if let Some((icr_low, icr_high)) = pending_ipi {
+                                    deliver_guest_ipi(world_id, vcpu_id, icr_low, icr_high);
+                                }
                                 continue;
                             }
                             Ok(false) | Err(_) => {}
@@ -2505,6 +2542,137 @@ impl Drop for RunRegistryGuard {
 /// Locks every APIC in stable world order for device-line replication.
 fn lock_apics(apics: &[Arc<SpinLock<LocalApic>>]) -> Vec<SpinLockGuard<'_, LocalApic>> {
     apics.iter().map(|apic| apic.lock()).collect()
+}
+
+/// Builds the real-mode register block of an AP after INIT or STARTUP.
+///
+/// `rip` is the physical entry (`vector << 12` for a STARTUP IPI); the flat
+/// real-mode CS base is zero in this model. `CR0.NE` and `CR4.VMXE` satisfy
+/// the VM-entry fixed bits on unrestricted-guest CPUs.
+fn real_mode_regs(rip: u64) -> VmmRegs {
+    VmmRegs {
+        abi_version: strat9_abi::vmm::VMM_ABI_VERSION,
+        rip,
+        rsp: 0,
+        rflags: 0x2,
+        cr0: 0x20,
+        cr3: 0,
+        cr4: 0x2000,
+        efer: 0,
+        ..Default::default()
+    }
+}
+
+/// Applies any pending INIT/STARTUP to a vCPU slot before it enters a guest.
+fn apply_pending_smp(slot: &mut VcpuSlot) {
+    if slot.smp_init_pending {
+        slot.regs = real_mode_regs(0xFFFF0);
+        slot.smp_init_pending = false;
+        slot.pending_nmi = false;
+    }
+    if let Some(vector) = slot.smp_startup_pending.take() {
+        slot.regs = real_mode_regs(u64::from(vector) << 12);
+        slot.pending_nmi = false;
+    }
+}
+
+/// Delivers one ICR write issued by `source_vcpu` across the world's vCPUs.
+///
+/// Fixed/lowest-priority vectors are injected into the target local APICs;
+/// NMI, INIT and STARTUP update the target vCPU slots. An accepted STARTUP
+/// wakes the target vCPU task once so a policy or guest OS can run the AP.
+fn deliver_guest_ipi(world_id: u64, source_vcpu: u64, icr_low: u32, icr_high: u32) {
+    let now = crate::arch::x86_64::rdtsc();
+    let (actions, apics) = {
+        let mut worlds = WORLDS.lock();
+        let Some(world) = worlds.get_mut(&world_id) else {
+            return;
+        };
+        let Some(source_slot) = world.vcpus.iter().find(|slot| slot.id == source_vcpu) else {
+            return;
+        };
+        let source = source_slot.apic_id as u8;
+        let actions = smp_ipi::decode_icr(&mut world.smp, source, icr_low, icr_high, now);
+        let apics = Arc::clone(&world.apics);
+        (actions, apics)
+    };
+    if actions.is_empty() {
+        return;
+    }
+    // Local-APIC side: inject vectors and reset APICs on asserted INIT.
+    {
+        let mut guards = lock_apics(&apics);
+        let mut copies: Vec<LocalApic> = guards.iter().map(|guard| **guard).collect();
+        for action in actions.iter() {
+            smp_ipi::apply_apic_action(action, &mut copies);
+        }
+        for (guard, copy) in guards.iter_mut().zip(copies) {
+            **guard = copy;
+        }
+    }
+    let mut wakes: Vec<Arc<WaitQueue>> = Vec::new();
+    {
+        let mut worlds = WORLDS.lock();
+        let Some(world) = worlds.get_mut(&world_id) else {
+            return;
+        };
+        for action in actions.iter() {
+            match action {
+                IpiAction::Nmi { target } => {
+                    if let Some(slot) = world
+                        .vcpus
+                        .iter_mut()
+                        .find(|slot| slot.apic_id as u8 == target)
+                    {
+                        slot.pending_nmi = true;
+                    }
+                }
+                IpiAction::Init {
+                    target,
+                    level_assert: true,
+                } => {
+                    if let Some(slot) = world
+                        .vcpus
+                        .iter_mut()
+                        .find(|slot| slot.apic_id as u8 == target)
+                    {
+                        slot.smp_init_pending = true;
+                        slot.smp_startup_pending = None;
+                        if !slot.in_guest && !slot.run_in_flight {
+                            apply_pending_smp(slot);
+                        }
+                    }
+                }
+                IpiAction::Startup { target, vector } => {
+                    if let Some(slot) = world
+                        .vcpus
+                        .iter_mut()
+                        .find(|slot| slot.apic_id as u8 == target)
+                    {
+                        slot.smp_startup_pending = Some(vector);
+                        if !slot.in_guest && !slot.run_in_flight {
+                            apply_pending_smp(slot);
+                            if slot.task.is_some()
+                                && run_request_available(
+                                    slot.run_in_flight,
+                                    slot.run_requested,
+                                    slot.run_done,
+                                )
+                            {
+                                slot.run_in_flight = true;
+                                slot.run_requested = true;
+                                wakes.push(Arc::clone(&slot.run_wait));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for wake in wakes {
+        wake.wake_all();
+    }
 }
 
 /// Moves queued input to the device model and routes lines to every vCPU.
@@ -4800,6 +4968,204 @@ pub fn debug_translate(id: u64, gpa: u64) -> Option<u64> {
             .and_then(|memory| memory.translate(gpa))
     };
     memory_ref
+}
+
+/// Failure of [`restore_snapshot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotRestoreError {
+    /// The blob failed decoding/validation.
+    Decode(SnapshotError),
+    /// Unknown world identifier.
+    UnknownWorld,
+    /// vCPUs are active, memory/IOMMU busy or the world is closing.
+    NotStopped,
+    /// The target world vCPUs, memory regions or device state do not match.
+    LayoutMismatch,
+}
+
+/// Exports a complete snapshot of a stopped world.
+///
+/// The snapshot contains the world name, command line, every vCPU register
+/// block and local APIC state, every mapped guest memory region and one device
+/// state blob (block disk, RNG generator, balloon page set). Returns `None`
+/// when the world does not exist, is closing, has an active `RUN`, or memory /
+/// IOMMU work is in progress.
+pub fn export_snapshot(world_id: u64) -> Option<Vec<u8>> {
+    let worlds = WORLDS.lock();
+    let world = worlds.get(&world_id)?;
+    if world.closing
+        || world.active_runs != 0
+        || world.memory_busy
+        || world.iommu_busy
+    {
+        return None;
+    }
+    let mut snapshot = WorldSnapshot::new();
+    snapshot.name = world.record.name_slice().to_vec();
+    snapshot.silo_id = world.record.silo_id;
+    snapshot.cmdline = world.cmdline[..world.cmdline_len].to_vec();
+    for slot in &world.vcpus {
+        let apic = slot.apic.lock().snapshot();
+        snapshot.vcpus.push(SnapshotVcpu {
+            id: slot.id,
+            apic_id: slot.apic_id,
+            regs: slot.regs,
+            pending_nmi: slot.pending_nmi,
+            smp_init_pending: slot.smp_init_pending,
+            smp_startup_pending: slot.smp_startup_pending,
+            apic,
+        });
+    }
+    if let Some(memory) = world.memory.as_ref() {
+        for region in memory.map.regions() {
+            let len = usize::try_from(region.len).ok()?;
+            if len > crate::s9vm::snapshot::MAX_REGION_BYTES {
+                return None;
+            }
+            let mut data = Vec::with_capacity(len);
+            let mut offset = 0usize;
+            while offset < len {
+                let gpa = region.gpa.checked_add(offset as u64)?;
+                let hpa = memory.translate(gpa)?;
+                let count = core::cmp::min(crate::s9vm::mmu::PAGE_SIZE as usize, len - offset);
+                // SAFETY: `hpa` belongs to a guest frame of this world and is
+                // mapped through the HHDM; `count` stays inside that page.
+                let source = unsafe {
+                    core::slice::from_raw_parts(
+                        crate::memory::phys_to_virt(hpa) as *const u8,
+                        count,
+                    )
+                };
+                data.extend_from_slice(source);
+                offset += count;
+            }
+            snapshot.memory.push(MemoryRegion {
+                gpa: region.gpa,
+                data,
+            });
+        }
+    }
+    {
+        let runtime = world.runtime.lock();
+        snapshot.devices.push(DeviceState {
+            id: crate::s9vm::emulate::DEVICE_STATE_ID,
+            data: runtime.machine.devices().snapshot_state(),
+        });
+    }
+    snapshot.encode().ok()
+}
+
+/// Restores a snapshot exported by [`export_snapshot`] into a stopped world.
+///
+/// The world must already have the same vCPU layout and mapped memory ranges
+/// (migration target prepared with the same configuration); vCPU state, local
+/// APIC state, guest memory bytes, command line, name and device state are
+/// overwritten from the blob. Returns the number of restored vCPUs.
+pub fn restore_snapshot(world_id: u64, bytes: &[u8]) -> Result<u32, SnapshotRestoreError> {
+    let snapshot =
+        WorldSnapshot::decode(bytes).map_err(SnapshotRestoreError::Decode)?;
+    let mut worlds = WORLDS.lock();
+    let world = worlds
+        .get_mut(&world_id)
+        .ok_or(SnapshotRestoreError::UnknownWorld)?;
+    if world.closing
+        || world.active_runs != 0
+        || world.memory_busy
+        || world.iommu_busy
+    {
+        return Err(SnapshotRestoreError::NotStopped);
+    }
+    if world.vcpus.len() != snapshot.vcpus.len() {
+        return Err(SnapshotRestoreError::LayoutMismatch);
+    }
+    for snap_vcpu in &snapshot.vcpus {
+        if !world
+            .vcpus
+            .iter()
+            .any(|slot| slot.apic_id == snap_vcpu.apic_id)
+        {
+            return Err(SnapshotRestoreError::LayoutMismatch);
+        }
+    }
+    match world.memory.as_ref() {
+        Some(memory) => {
+            for region in &snapshot.memory {
+                if region.data.is_empty()
+                    || region.data.len() % crate::s9vm::mmu::PAGE_SIZE as usize != 0
+                    || !memory.range_mapped(region.gpa, region.data.len() as u64)
+                {
+                    return Err(SnapshotRestoreError::LayoutMismatch);
+                }
+            }
+        }
+        None => {
+            if !snapshot.memory.is_empty() {
+                return Err(SnapshotRestoreError::LayoutMismatch);
+            }
+        }
+    }
+    // Apply vCPU state.
+    for snap_vcpu in &snapshot.vcpus {
+        let Some(slot) = world
+            .vcpus
+            .iter_mut()
+            .find(|slot| slot.apic_id == snap_vcpu.apic_id)
+        else {
+            return Err(SnapshotRestoreError::LayoutMismatch);
+        };
+        slot.regs = snap_vcpu.regs;
+        slot.pending_nmi = snap_vcpu.pending_nmi;
+        slot.smp_init_pending = snap_vcpu.smp_init_pending;
+        slot.smp_startup_pending = snap_vcpu.smp_startup_pending;
+        *slot.apic.lock() = snap_vcpu.restore_apic();
+    }
+    // Apply guest memory bytes (ranges were validated above).
+    if let Some(memory) = world.memory.as_mut() {
+        for region in &snapshot.memory {
+            let mut offset = 0usize;
+            while offset < region.data.len() {
+                let gpa = region.gpa + offset as u64;
+                let Some(hpa) = memory.translate(gpa) else {
+                    return Err(SnapshotRestoreError::LayoutMismatch);
+                };
+                let count = core::cmp::min(
+                    crate::s9vm::mmu::PAGE_SIZE as usize,
+                    region.data.len() - offset,
+                );
+                // SAFETY: same invariant as in `export_snapshot`.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        region.data.as_ptr().add(offset),
+                        crate::memory::phys_to_virt(hpa) as *mut u8,
+                        count,
+                    );
+                }
+                offset += count;
+            }
+        }
+    }
+    // Apply device state blob.
+    {
+        let mut runtime = world.runtime.lock();
+        for device in &snapshot.devices {
+            if device.id == crate::s9vm::emulate::DEVICE_STATE_ID
+                && !runtime.machine.devices_mut().restore_state(&device.data)
+            {
+                return Err(SnapshotRestoreError::LayoutMismatch);
+            }
+        }
+    }
+    // Apply name and command line.
+    let name_len = snapshot.name.len().min(NAME_MAX);
+    world.record.name = [0u8; NAME_MAX];
+    world.record.name[..name_len].copy_from_slice(&snapshot.name[..name_len]);
+    world.record.name_len = name_len as u8;
+    let cmdline_len = snapshot.cmdline.len().min(CMDLINE_MAX);
+    world.cmdline = [0u8; CMDLINE_MAX];
+    world.cmdline[..cmdline_len].copy_from_slice(&snapshot.cmdline[..cmdline_len]);
+    world.cmdline_len = cmdline_len;
+    world.refresh_smp();
+    Ok(snapshot.vcpus.len() as u32)
 }
 
 /// Frees all entries (tests and kernel shutdown).

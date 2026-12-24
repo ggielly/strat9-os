@@ -38,6 +38,13 @@
 - **Affinité de vCPU** : `SYS_VMM_SET_AFFINITY` applique un masque CPU au task
   noyau qui porte le vCPU.
 
+- **XSAVE/AVX côté invité** : lorsque l'hôte expose XSAVE, OSXSAVE, AVX et
+  les composants XCR0 x87/SSE/AVX, la politique CPUID par défaut du monde
+  active `CPUID.1:ECX.{XSAVE,OSXSAVE,AVX}`, `CPUID.7:EBX.AVX2` si disponible,
+  et les feuilles `CPUID.0xD` cohérentes (XCR0=0x7, taille d'aire XSAVE,
+  composant AVX 256 o à l'offset 576). Le profil reste désactivé par défaut
+  dans les tests purs et les CPU hôtes sans AVX.
+
 ## Moteur de virtualisation — AMD-V
 
 - **VMCB clean bits** : les groupes stables (bases des cartes de permissions,
@@ -71,6 +78,62 @@
   APIC 20, mélange d'entropie hôte par monde, pilote invité `virtio_rng::fill`
   et marqueurs `Q`/`q` dans le noyau invité. Test de contrat hôte et
   compilation noyau/invité vérifiés.
+- **Snapshots et migration de mondes** : module noyau pur `s9vm/snapshot.rs`
+  définissant `WorldSnapshot` (nom du monde, silo, ligne de commande, vCPUs
+  avec bloc de registres ABI, état d'APIC local complet et drapeaux
+  SMP/NMI, régions mémoire invité, blobs d'état de dispositifs). Encodage
+  canonique little-endian versionné (magic `S9VMSNAP`, version 1, compteurs
+  bornés, longueurs vérifiées, checksum FNV-1a final) et décodage validant
+  l'intégralité du flux sans panique (erreurs typées : magie, version,
+  checksum, troncature, limites, octets résiduels). `apic.rs` expose
+  `snapshot`/`from_snapshot`; les dispositifs capturent/restaurent le disque
+  bloc, le générateur RNG et l'ensemble de pages du balloon. `vm.rs` fournit
+  `export_snapshot` (monde arrêté uniquement) et `restore_snapshot` (valide
+  vCPUs, régions mémoire et état dispositifs avant application atomique).
+  Surface ABI/syscall : `SYS_VMM_SNAPSHOT_EXPORT` (594) et
+  `SYS_VMM_SNAPSHOT_IMPORT` (595), `VmmSnapshotInfo` et constantes de format.
+  Tests L2 : `s9vm_snapshot` (aller-retour vide/complet, déterminisme,
+  corruption magie/checksum/version, troncature/octets résiduels, limites)
+  et test de round-trip de l'état des dispositifs dans `s9vm_emulate`.
+- **SMP invité réel (IPI, INIT/SIPI)** : chaque vCPU possède son APIC local,
+  les écritures ICR (xAPIC MMIO et x2APIC MSR) sont désormais queued dans
+  l'APIC émetteur (`take_pending_ipi`) puis décodées par le contrôleur SMP du
+  monde (`smp_ipi::decode_icr`). Les vecteurs fixed/lowest sont injectés dans
+  les APIC locaux cibles, NMI pose `pending_nmi` sur la vCPU cible, INIT
+  réinitialise l'APIC (en conservant son identifiant) et marque la vCPU pour
+  un état réel à `0xFFFF0`, STARTUP place la vCPU cible en mode réel à
+  `vector << 12`, met à jour l'état SMP et réveille sa tâche noyau pour
+  l'exécuter. La table SMP est tenue à jour à la création/suppression des
+  vCPUs. Tests L2 `s9vm_smp_ipi` : file ICR self/externe/x2APIC, IPI fixe
+  ciblée et diffusion, NMI, rejet d'un SIPI sans INIT, séquence INIT puis
+  STARTUP avec remise à zéro de l'APIC, INIT vers soi ignoré.
+- **MSI-X des fonctions virtio-PCI** : la table MSI-X (16 o par vecteur,
+  adresse 64 bits, donnée, bit de masquage) et le PBA sont désormais
+  adressables dans la fenêtre BAR ; le registre de contrôle de la capacité
+  autorise l'activation et le masquage global en conservant la taille de
+  table en lecture seule. Une notification de file sur un vecteur assigné
+  produit un message MSI `(adresse, donnée)` si MSI-X est actif, non masqué
+  et le vecteur non masqué, sinon positionne le bit du PBA ; le démasquage
+  libère les vecteurs en attente. `PciHostBridge::take_pending_msi` draine les
+  messages et le chemin MMIO d'émulation les injecte dans l'APIC local via
+  `deliver_msi`. Test L2 couvrant table/PBA, activation, masquage global,
+  masquage de vecteur, attente PBA et livraison des messages.
+- **Périphérique virtio-vsock** : modèle noyau pur avec files RX (0) et TX (1),
+  en-tête `virtio_vsock_hdr` de 44 octets, service d'écho intégré sur le port
+  hôte 1024 et CID invité 3 exposé en configuration (`0x100`) ; transport MMIO
+  à `0xFEB0_5000` sur la ligne I/O APIC 22 et vecteur `0x26`. Pilote invité
+  `virtio_vsock::echo`/`echo_with` (chemin TX/RX complet, validation de la
+  réponse, borne de 1024 octets de charge utile), auto-test au boot et
+  marqueurs `Y`/`y` dans le noyau invité et `s9vm-vmm`. Test de contrat hôte :
+  paquet TX traité, écho relu côté invité, compteurs et CID en configuration,
+  rejet d'une charge utile trop grande.
+- **Périphérique virtio-balloon** : modèle noyau pur avec files gonflage (0)
+  et dégonflage (1), ensemble des PFN gonflés sans doublon, configuration
+  `num_pages`, transport MMIO à `0xFEB0_4000` sur la ligne I/O APIC 21 et
+  vecteur `0x25` ; pilote invité `virtio_balloon::inflate`/`deflate` avec
+  bornage à 16 PFN par requête, auto-test de gonflage/dégonflage au boot et
+  marqueurs `U`/`u` dans le noyau invité. Test de contrat hôte : gonflage,
+  dégonflage, configuration `num_pages` et rejet d'une requête trop grande.
 - **Écriture et flush virtio-blk invités** : le pilote bloc invité partage un
   chemin de requête unique (`IN`, `OUT`, `FLUSH`), négocie
   `VIRTIO_BLK_F_FLUSH` lorsqu'il est proposé, expose `write_sector` /

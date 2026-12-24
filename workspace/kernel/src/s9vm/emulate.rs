@@ -67,10 +67,12 @@ use super::{
     uart::{self, Uart},
     vga::Vga,
     virtio::QueueMemory,
+    virtio_balloon::VirtioBalloon,
     virtio_blk::VirtioBlk,
     virtio_console::VirtioConsole,
     virtio_net::VirtioNet,
     virtio_rng::VirtioRng,
+virtio_vsock::VirtioVsock,
 };
 
 /// Page size of the second-level and guest page tables.
@@ -101,6 +103,8 @@ const EPT_READ: u64 = 1 << 0;
 /// Write permission bit of an EPT/NPT second-level entry (EPT bit 1).
 const EPT_WRITE: u64 = 1 << 1;
 
+/// Device-state blob identifier used in world snapshots.
+pub const DEVICE_STATE_ID: u32 = 1;
 /// Base of the local APIC page in the conventional guest memory map.
 pub const APIC_BASE: u64 = 0xFEE0_0000;
 /// Base of the I/O APIC page in the conventional guest memory map.
@@ -119,6 +123,14 @@ pub const NET_IRQ_VECTOR: u8 = 0x23;
 pub const RNG_BASE: u64 = 0xFEB0_3000;
 /// Interrupt vector used to signal the entropy device.
 pub const RNG_IRQ_VECTOR: u8 = 0x24;
+/// Base of the virtio balloon transport page (virtio-mmio layout).
+pub const BALLOON_BASE: u64 = 0xFEB0_4000;
+/// Interrupt vector used to signal the balloon device.
+pub const BALLOON_IRQ_VECTOR: u8 = 0x25;
+/// Base of the virtio vsock transport page (virtio-mmio layout).
+pub const VSOCK_BASE: u64 = 0xFEB0_5000;
+/// Interrupt vector used to signal the vsock device.
+pub const VSOCK_IRQ_VECTOR: u8 = 0x26;
 /// I/O APIC line wired to the console.
 pub const CONSOLE_IRQ_LINE: usize = 16;
 /// I/O APIC line wired to the block device.
@@ -127,6 +139,10 @@ pub const BLK_IRQ_LINE: usize = 17;
 pub const NET_IRQ_LINE: usize = 18;
 /// I/O APIC line wired to the entropy device.
 pub const RNG_IRQ_LINE: usize = 20;
+/// I/O APIC line wired to the balloon device.
+pub const BALLOON_IRQ_LINE: usize = 21;
+/// I/O APIC line wired to the vsock device.
+pub const VSOCK_IRQ_LINE: usize = 22;
 /// Interrupt vector used to signal the console.
 ///
 /// The virtio-mmio transport does not define its own interrupt: the platform
@@ -680,6 +696,10 @@ pub struct Devices {
     pub net: VirtioNet,
     /// Virtio entropy device (MMIO transport page).
     pub rng: VirtioRng,
+    /// Virtio balloon device (MMIO transport page).
+    pub balloon: VirtioBalloon,
+    /// Virtio vsock device (MMIO transport page).
+    pub vsock: VirtioVsock,
     /// Deliver ISA interrupt lines to the 8259 pair only.
     ///
     /// A PC firmware (SeaBIOS, a DOS ROM) installs its `INT 08h`/`INT 0Eh`
@@ -729,6 +749,8 @@ impl Devices {
         ioapic.set_pin(BLK_IRQ_LINE, BLK_IRQ_VECTOR, false);
         ioapic.set_pin(NET_IRQ_LINE, NET_IRQ_VECTOR, false);
         ioapic.set_pin(RNG_IRQ_LINE, RNG_IRQ_VECTOR, false);
+        ioapic.set_pin(BALLOON_IRQ_LINE, BALLOON_IRQ_VECTOR, false);
+        ioapic.set_pin(VSOCK_IRQ_LINE, VSOCK_IRQ_VECTOR, false);
         // Device interrupt lines are level-triggered (virtio asserts until the
         // guest acknowledges the interrupt status): model the trigger mode so
         // the remote-IRR/EOI path is exercised.
@@ -736,6 +758,8 @@ impl Devices {
         ioapic.set_pin_mode(BLK_IRQ_LINE, BLK_IRQ_VECTOR, false, true, false);
         ioapic.set_pin_mode(NET_IRQ_LINE, NET_IRQ_VECTOR, false, true, false);
         ioapic.set_pin_mode(RNG_IRQ_LINE, RNG_IRQ_VECTOR, false, true, false);
+        ioapic.set_pin_mode(BALLOON_IRQ_LINE, BALLOON_IRQ_VECTOR, false, true, false);
+        ioapic.set_pin_mode(VSOCK_IRQ_LINE, VSOCK_IRQ_VECTOR, false, true, false);
         // Legacy devices, on the global system interrupts the MADT advertises
         // (IRQ0 -> GSI2 for the 8254 cascade, IRQ4 serial, IRQ8 RTC). A guest
         // that does not reprogram the redirection table still receives them;
@@ -773,9 +797,83 @@ impl Devices {
             blk: VirtioBlk::new(64 * 1024),
             net: VirtioNet::new(),
             rng: VirtioRng::new(),
+            balloon: VirtioBalloon::new(),
+            vsock: VirtioVsock::new(),
             legacy_pic: false,
             legacy_irq_grace: 0,
         }
+    }
+
+    /// Serialises the mutable device state (block disk, RNG generator, balloon
+    /// page set) into one opaque blob for snapshot/migration.
+    pub fn snapshot_state(&self) -> Vec<u8> {
+        let disk = self.blk.disk();
+        let (rng_state, rng_completed, rng_bytes) = self.rng.snapshot_state();
+        let pfns = self.balloon.ballooned_pfns();
+        let mut out = Vec::with_capacity(24 + disk.len() + pfns.len() * 4);
+        out.extend_from_slice(b"S9DEVS1\0");
+        out.push(u8::from(self.blk.read_only()));
+        out.extend_from_slice(&(disk.len() as u32).to_le_bytes());
+        out.extend_from_slice(disk);
+        out.extend_from_slice(&rng_state.to_le_bytes());
+        out.extend_from_slice(&rng_completed.to_le_bytes());
+        out.extend_from_slice(&rng_bytes.to_le_bytes());
+        out.extend_from_slice(&(pfns.len() as u32).to_le_bytes());
+        for pfn in pfns {
+            out.extend_from_slice(&pfn.to_le_bytes());
+        }
+        out
+    }
+
+    /// Restores a blob produced by [`Self::snapshot_state`].
+    pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
+        if bytes.len() < 8 + 1 + 4 || &bytes[..8] != b"S9DEVS1\0" {
+            return false;
+        }
+        let read_only = bytes[8] != 0;
+        let disk_len = u32::from_le_bytes(bytes[9..13].try_into().unwrap_or([0; 4])) as usize;
+        let mut cursor = 13usize;
+        let Some(disk_end) = cursor.checked_add(disk_len) else {
+            return false;
+        };
+        if disk_end > bytes.len() || disk_len != self.blk.disk().len() {
+            return false;
+        }
+        let disk = &bytes[cursor..disk_end];
+        cursor = disk_end;
+        if bytes.len() < cursor + 8 + 4 + 8 + 4 {
+            return false;
+        }
+        let rng_state = u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().unwrap_or([0; 8]));
+        cursor += 8;
+        let rng_completed =
+            u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4]));
+        cursor += 4;
+        let rng_bytes = u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().unwrap_or([0; 8]));
+        cursor += 8;
+        let pfn_count = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4]))
+            as usize;
+        cursor += 4;
+        let Some(pfn_end) = cursor.checked_add(pfn_count.saturating_mul(4)) else {
+            return false;
+        };
+        if pfn_end != bytes.len()
+            || pfn_count > super::virtio_balloon::MAX_BALLOONED_PFNS
+        {
+            return false;
+        }
+        let mut pfns = Vec::with_capacity(pfn_count);
+        for index in 0..pfn_count {
+            let start = cursor + index * 4;
+            pfns.push(u32::from_le_bytes(
+                bytes[start..start + 4].try_into().unwrap_or([0; 4]),
+            ));
+        }
+        self.blk.set_read_only(read_only);
+        self.blk.restore_disk(disk);
+        self.rng.restore_state(rng_state, rng_completed, rng_bytes);
+        self.balloon.restore_ballooned(&pfns);
+        true
     }
 
     /// Loads the floppy image the controller serves.
@@ -848,12 +946,14 @@ impl Devices {
     /// is injected into `current_apic`. An invalid current index leaves the PIC
     /// request pending for the next valid vCPU instead of panicking.
     /// Level of every emulated device interrupt line.
-    fn interrupt_line_states(&self) -> [(usize, bool); 7] {
+    fn interrupt_line_states(&self) -> [(usize, bool); 9] {
         [
             (CONSOLE_IRQ_LINE, self.console.interrupt_status() != 0),
             (BLK_IRQ_LINE, self.blk.interrupt_status() != 0),
             (NET_IRQ_LINE, self.net.interrupt_status() != 0),
             (RNG_IRQ_LINE, self.rng.interrupt_status() != 0),
+            (BALLOON_IRQ_LINE, self.balloon.interrupt_status() != 0),
+            (VSOCK_IRQ_LINE, self.vsock.interrupt_status() != 0),
             (HPET_IRQ_LINE, self.hpet.irq_asserted()),
             (isa_gsi(uart::IRQ_LINE), self.uart.irq_asserted()),
             (isa_gsi(rtc::IRQ_LINE), self.rtc.irq_asserted()),
@@ -1873,7 +1973,7 @@ fn handle_mmio_exit(
     let Some(page) = device_page(gpa) else {
         // A PCI function BAR is not a fixed device page: resolve the translated
         // guest-physical address through the bridge's live placement map.
-        if !serve_pci_mmio(devices, guest, &access, gpa) {
+        if !serve_pci_mmio(devices, apic, guest, &access, gpa) {
             return Ok(false);
         }
         guest.set_rip(access.next_rip);
@@ -1938,6 +2038,7 @@ fn serve_hpet(
 /// outside the modeled subset (the exit is reported to policy).
 fn serve_pci_mmio(
     devices: &mut Devices,
+    apic: &mut LocalApic,
     guest: &mut dyn GuestContext,
     access: &MemoryAccess,
     gpa: u64,
@@ -1949,7 +2050,13 @@ fn serve_pci_mmio(
         let value = access
             .immediate
             .unwrap_or_else(|| guest.gpr(access.register)) as u32;
-        devices.pci.mmio_write(gpa, access.size, value)
+        let handled = devices.pci.mmio_write(gpa, access.size, value);
+        if handled {
+            for (address, data) in devices.pci.take_pending_msi() {
+                deliver_msi(apic, address, data);
+            }
+        }
+        handled
     } else {
         let Some(value) = devices.pci.mmio_read(gpa, access.size) else {
             return false;
@@ -1974,6 +2081,10 @@ pub enum DevicePage {
     Net,
     /// Virtio entropy transport page.
     Rng,
+    /// Virtio balloon transport page.
+    Balloon,
+    /// Virtio vsock transport page.
+    Vsock,
     /// High-precision event timer page.
     Hpet,
 }
@@ -1993,6 +2104,10 @@ pub fn device_page(address: u64) -> Option<DevicePage> {
         Some(DevicePage::Net)
     } else if page == RNG_BASE {
         Some(DevicePage::Rng)
+    } else if page == BALLOON_BASE {
+        Some(DevicePage::Balloon)
+    } else if page == VSOCK_BASE {
+        Some(DevicePage::Vsock)
     } else if page == hpet::BASE_GPA {
         Some(DevicePage::Hpet)
     } else {
@@ -2185,6 +2300,8 @@ fn read_mmio(devices: &Devices, apic: &LocalApic, page: DevicePage, offset: usiz
         DevicePage::Blk => devices.blk.read(offset as u32),
         DevicePage::Net => devices.net.read(offset as u32),
         DevicePage::Rng => devices.rng.read(offset as u32),
+        DevicePage::Balloon => devices.balloon.read(offset as u32),
+        DevicePage::Vsock => devices.vsock.read(offset as u32),
         // The HPET has 32/64-bit registers and is served before this path.
         DevicePage::Hpet => 0,
     }
@@ -2245,6 +2362,16 @@ fn write_mmio(
             devices.rng.write(offset as u32, value, view);
             let asserted = devices.rng.interrupt_status() != 0;
             set_device_line(devices, apic, RNG_IRQ_LINE, asserted);
+        }
+        DevicePage::Balloon => {
+            devices.balloon.write(offset as u32, value, view);
+            let asserted = devices.balloon.interrupt_status() != 0;
+            set_device_line(devices, apic, BALLOON_IRQ_LINE, asserted);
+        }
+        DevicePage::Vsock => {
+            devices.vsock.write(offset as u32, value, view);
+            let asserted = devices.vsock.interrupt_status() != 0;
+            set_device_line(devices, apic, VSOCK_IRQ_LINE, asserted);
         }
         // The HPET has 32/64-bit registers and is served before this path.
         DevicePage::Hpet => {}
