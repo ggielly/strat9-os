@@ -1669,6 +1669,9 @@ impl IpcProducer for N3Transport {
 
 impl IpcConsumer for N3Transport {
     fn recv(&self, buf: &mut [u8]) -> Result<usize, IpcError> {
+        if !N3_MIGRATION_ENABLED {
+            return Err(IpcError::TransportFailed);
+        }
         let frame = self.frame();
 
         // Verify the frame is in Active state.

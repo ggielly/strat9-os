@@ -32,7 +32,7 @@
 use super::message::IpcMessage;
 use crate::{
     async_io::{complete::push_completion_for_ring, ring::find_ring},
-    memory::UserSliceWrite,
+    memory::AddressSpace,
     process::TaskId,
     sync::{SpinLock, WaitQueue},
 };
@@ -408,21 +408,131 @@ pub fn deliver_reply(
             let reply_buf = *reply_buf;
 
             registry.slots.remove(&target);
-
-            let msg_size = core::mem::size_of::<IpcMessage>();
-            let mut raw = [0u8; core::mem::size_of::<IpcMessage>()];
-            crate::ipc::message::ipc_message_to_raw(&msg, &mut raw);
-            if let Ok(user) = UserSliceWrite::new(reply_buf, msg_size) {
-                let _ = user.copy_from(&raw);
-            }
-
             drop(registry);
 
-            // Push a CQE to the caller's async ring.
-            push_completion_for_ring_by_id(ring_id, user_data, 0, 0);
+            let mut raw = [0u8; core::mem::size_of::<IpcMessage>()];
+            crate::ipc::message::ipc_message_to_raw(&msg, &mut raw);
+
+            // The responder may be a different process/address space: copy
+            // into the *caller's* validated mapping, never the current one.
+            let copied = write_user_for_task(target, reply_buf, &raw);
+            let res = if copied { 0 } else { -EFAULT };
+            push_completion_for_ring_by_id(ring_id, user_data, res, 0);
             Ok(())
         }
     }
+}
+
+const EFAULT: i32 = 14;
+
+#[cfg(target_arch = "x86_64")]
+fn translate_writable_user_page(aspace: &AddressSpace, va: u64) -> Option<u64> {
+    const PRESENT: u64 = 1 << 0;
+    const WRITABLE: u64 = 1 << 1;
+    const USER: u64 = 1 << 2;
+    const HUGE: u64 = 1 << 7;
+    const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+
+    // Reject non-canonical virtual addresses: the 4-level walk below only
+    // consumes bits 12..47 and would otherwise alias a different address.
+    if ((va as i64) << 16) >> 16 != va as i64 {
+        return None;
+    }
+    let page_va = va & !0xFFF;
+    let mut table_phys = aspace.cr3().as_u64();
+    let indices = [
+        (page_va >> 39) & 0x1FF,
+        (page_va >> 30) & 0x1FF,
+        (page_va >> 21) & 0x1FF,
+        (page_va >> 12) & 0x1FF,
+    ];
+    for (level, idx) in indices.iter().enumerate() {
+        let entry_ptr =
+            crate::memory::phys_to_virt(table_phys) as *const u64;
+        let entry = unsafe { core::ptr::read_volatile(entry_ptr.add(*idx as usize)) };
+        if entry & (PRESENT | WRITABLE | USER) != (PRESENT | WRITABLE | USER) {
+            return None;
+        }
+        if level == 3 {
+            if entry & HUGE != 0 {
+                return None;
+            }
+            return Some((entry & ADDR_MASK) | (page_va & 0xFFF));
+        }
+        if level >= 1 && entry & HUGE != 0 {
+            let offset_mask = if level == 1 {
+                (1u64 << 30) - 1
+            } else {
+                (1u64 << 21) - 1
+            };
+            return Some((entry & ADDR_MASK) | (page_va & offset_mask));
+        }
+        table_phys = entry & ADDR_MASK;
+    }
+    None
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn translate_writable_user_page(aspace: &AddressSpace, va: u64) -> Option<u64> {
+    use crate::arch::xshim::{PageTableFlags, VirtAddr};
+    let required = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::WRITABLE;
+    let (_, flags) = aspace.translate_to_handle(VirtAddr::new(va))?;
+    if !flags.contains(required) {
+        return None;
+    }
+    aspace.translate(VirtAddr::new(va)).map(|p| p.as_u64())
+}
+
+/// Copy `src` into the target task's user mapping after validating every
+/// touched page is mapped present+writable+user. The caller must not hold any
+/// IPC lock; `USER_COPY_LOCK` is taken to keep the mapping stable.
+fn write_user_for_task(task_id: TaskId, ptr: u64, src: &[u8]) -> bool {
+    if ptr == 0 || src.is_empty() {
+        return false;
+    }
+    let Some(end) = ptr.checked_add(src.len() as u64) else {
+        return false;
+    };
+    if end > crate::memory::userslice::USER_SPACE_END {
+        return false;
+    }
+    let Some(task) = crate::process::get_task_by_id(task_id) else {
+        return false;
+    };
+    let aspace = task.process.address_space_arc();
+    let _lock = crate::memory::userslice::user_copy_lock().lock();
+
+    let first = ptr & !0xFFF;
+    let last = (end - 1) & !0xFFF;
+    let mut page = first;
+    loop {
+        if translate_writable_user_page(&aspace, page).is_none() {
+            return false;
+        }
+        if page == last {
+            break;
+        }
+        page += 4096;
+    }
+
+    let mut offset = 0usize;
+    while offset < src.len() {
+        let va = ptr + offset as u64;
+        let page_va = va & !0xFFF;
+        let page_off = (va & 0xFFF) as usize;
+        let chunk = (4096 - page_off).min(src.len() - offset);
+        let Some(phys) = translate_writable_user_page(&aspace, page_va) else {
+            return false;
+        };
+        let dst = crate::memory::phys_to_virt(phys + page_off as u64) as *mut u8;
+        // SAFETY: the page was validated writable/user above under
+        // USER_COPY_LOCK, and `chunk` stays inside this page.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.as_ptr().add(offset), dst, chunk);
+        }
+        offset += chunk;
+    }
+    true
 }
 
 /// Thin wrapper : resolve `ring_id` to `&Ring` and then push CQE.

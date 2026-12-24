@@ -64,7 +64,10 @@ impl MultiHandleResource {
                 shared_ring::destroy_ring(id).map_err(|_| MultiHandleDestroyError::NotFound)
             }
             Self::IpcPort { id, owner } => {
-                let owner = owner.or_else(|| port::get_port(id).map(|port| port.owner));
+                // Prefer the registry's authoritative owner: the last handle
+                // closed may be held by a different task, and destroy_port
+                // checks ownership before removing the port.
+                let owner = port::get_port(id).map(|port| port.owner).or(owner);
                 let task_id = owner.ok_or(MultiHandleDestroyError::NotFound)?;
                 port::destroy_port(id, task_id).map_err(|_| MultiHandleDestroyError::NotFound)
             }
