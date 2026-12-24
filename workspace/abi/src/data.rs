@@ -699,6 +699,12 @@ pub struct SiloConfig {
     pub dma_reserved: [u8; 7],
 }
 
+/// Silo flag: tasks started in this silo use the Linux x86_64 syscall ABI.
+///
+/// Set by the OCI/bundle runtime (`SiloConfig::flags`); the kernel sets
+/// `ProcessAbi::Linux` on the task before it starts executing.
+pub const SILO_FLAG_LINUX_ABI: u64 = 1 << 5;
+
 impl SiloConfig {
     /// Return a zero-initialized silo configuration.
     pub const fn zero() -> Self {

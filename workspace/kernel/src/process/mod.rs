@@ -90,5 +90,6 @@ pub use scheduler::{
     yield_task, CpuUsageSnapshot, SchedulerMetricsSnapshot, SchedulerStateSnapshot,
     WaitChildResult,
 };
+pub use process::ProcessAbi;
 pub use signal::{has_pending_signals, send_signal, Signal, SignalSet};
 pub use task::{Pid, Task, TaskId, TaskPriority, TaskState, Tid};

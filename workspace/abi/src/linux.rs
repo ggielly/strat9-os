@@ -1,0 +1,607 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2023-26 Guillaume Gielly
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//! Linux x86_64 ABI compatibility definitions for Strat9-OS.
+//!
+//! A Strat9 process running in the Linux personality receives the Linux
+//! x86_64 syscall numbers and the wire layouts documented here. The kernel
+//! translates them onto Strat9 primitives; userspace (OCI runtime, test
+//! fixtures) shares these definitions so the two sides cannot drift.
+//!
+//! Only definitions that are part of the Linux user/kernel contract live in
+//! this module: syscall numbers, `O_*`/`MAP_*`/`PROT_*` flags and the wire
+//! structs returned to userspace (`struct stat`, `utsname`, `dirent64`).
+//! Everything Strat9-specific remains in the sibling modules.
+
+use crate::{data::FileStat, flag::OpenFlags};
+use zerocopy::{FromBytes, Immutable, IntoBytes};
+
+// ── Syscall numbers (x86_64, asm/unistd_64.h) ────────────────────────────────
+
+/// Linux x86_64 syscall numbers.
+///
+/// Kept as a module (rather than a large enum) so the dispatcher can match
+/// them directly and unsupported calls fall through to `ENOSYS`.
+pub mod nr {
+    pub const READ: u64 = 0;
+    pub const WRITE: u64 = 1;
+    pub const OPEN: u64 = 2;
+    pub const CLOSE: u64 = 3;
+    pub const STAT: u64 = 4;
+    pub const FSTAT: u64 = 5;
+    pub const LSTAT: u64 = 6;
+    pub const POLL: u64 = 7;
+    pub const LSEEK: u64 = 8;
+    pub const MMAP: u64 = 9;
+    pub const MPROTECT: u64 = 10;
+    pub const MUNMAP: u64 = 11;
+    pub const BRK: u64 = 12;
+    pub const RT_SIGACTION: u64 = 13;
+    pub const RT_SIGPROCMASK: u64 = 14;
+    pub const RT_SIGRETURN: u64 = 15;
+    pub const IOCTL: u64 = 16;
+    pub const PREAD64: u64 = 17;
+    pub const PWRITE64: u64 = 18;
+    pub const READV: u64 = 19;
+    pub const WRITEV: u64 = 20;
+    pub const ACCESS: u64 = 21;
+    pub const PIPE: u64 = 22;
+    pub const SCHED_YIELD: u64 = 24;
+    pub const MREMAP: u64 = 25;
+    pub const MADVISE: u64 = 28;
+    pub const DUP: u64 = 32;
+    pub const DUP2: u64 = 33;
+    pub const NANOSLEEP: u64 = 35;
+    pub const GETITIMER: u64 = 36;
+    pub const SETITIMER: u64 = 38;
+    pub const GETPID: u64 = 39;
+    pub const SOCKET: u64 = 41;
+    pub const CONNECT: u64 = 42;
+    pub const ACCEPT: u64 = 43;
+    pub const SENDTO: u64 = 44;
+    pub const RECVFROM: u64 = 45;
+    pub const SENDMSG: u64 = 46;
+    pub const RECVMSG: u64 = 47;
+    pub const SHUTDOWN: u64 = 48;
+    pub const BIND: u64 = 49;
+    pub const LISTEN: u64 = 50;
+    pub const GETSOCKNAME: u64 = 51;
+    pub const GETPEERNAME: u64 = 52;
+    pub const SOCKETPAIR: u64 = 53;
+    pub const SETSOCKOPT: u64 = 54;
+    pub const GETSOCKOPT: u64 = 55;
+    pub const CLONE: u64 = 56;
+    pub const FORK: u64 = 57;
+    pub const VFORK: u64 = 58;
+    pub const EXECVE: u64 = 59;
+    pub const EXIT: u64 = 60;
+    pub const WAIT4: u64 = 61;
+    pub const KILL: u64 = 62;
+    pub const UNAME: u64 = 63;
+    pub const FCNTL: u64 = 72;
+    pub const FLOCK: u64 = 73;
+    pub const FSYNC: u64 = 74;
+    pub const FDATASYNC: u64 = 75;
+    pub const TRUNCATE: u64 = 76;
+    pub const FTRUNCATE: u64 = 77;
+    pub const GETDENTS: u64 = 78;
+    pub const GETCWD: u64 = 79;
+    pub const CHDIR: u64 = 80;
+    pub const FCHDIR: u64 = 81;
+    pub const RENAME: u64 = 82;
+    pub const MKDIR: u64 = 83;
+    pub const RMDIR: u64 = 84;
+    pub const CREAT: u64 = 85;
+    pub const LINK: u64 = 86;
+    pub const UNLINK: u64 = 87;
+    pub const SYMLINK: u64 = 88;
+    pub const READLINK: u64 = 89;
+    pub const CHMOD: u64 = 90;
+    pub const FCHMOD: u64 = 91;
+    pub const UMASK: u64 = 95;
+    pub const GETTIMEOFDAY: u64 = 96;
+    pub const GETUID: u64 = 102;
+    pub const GETGID: u64 = 104;
+    pub const SETUID: u64 = 105;
+    pub const SETGID: u64 = 106;
+    pub const GETEUID: u64 = 107;
+    pub const GETEGID: u64 = 108;
+    pub const SETPGID: u64 = 109;
+    pub const GETPPID: u64 = 110;
+    pub const GETPGRP: u64 = 111;
+    pub const SETSID: u64 = 112;
+    pub const GETPGID: u64 = 121;
+    pub const GETSID: u64 = 124;
+    pub const RT_SIGPENDING: u64 = 127;
+    pub const RT_SIGTIMEDWAIT: u64 = 128;
+    pub const RT_SIGSUSPEND: u64 = 130;
+    pub const SIGALTSTACK: u64 = 131;
+    pub const UTIME: u64 = 132;
+    pub const MKNOD: u64 = 133;
+    pub const PERSONALITY: u64 = 135;
+    pub const STATFS: u64 = 137;
+    pub const FSTATFS: u64 = 138;
+    pub const PRCTL: u64 = 157;
+    pub const ARCH_PRCTL: u64 = 158;
+    pub const GETRLIMIT: u64 = 97;
+    pub const SETRLIMIT: u64 = 160;
+    pub const GETTID: u64 = 186;
+    pub const TKILL: u64 = 200;
+    pub const TIME: u64 = 201;
+    pub const FUTEX: u64 = 202;
+    pub const SCHED_SETAFFINITY: u64 = 203;
+    pub const SCHED_GETAFFINITY: u64 = 204;
+    pub const EPOLL_CREATE: u64 = 213;
+    pub const GETDENTS64: u64 = 217;
+    pub const SET_TID_ADDRESS: u64 = 218;
+    pub const CLOCK_GETTIME: u64 = 228;
+    pub const CLOCK_GETRES: u64 = 229;
+    pub const CLOCK_NANOSLEEP: u64 = 230;
+    pub const EXIT_GROUP: u64 = 231;
+    pub const EPOLL_WAIT: u64 = 232;
+    pub const EPOLL_CTL: u64 = 233;
+    pub const TGKILL: u64 = 234;
+    pub const UTIMES: u64 = 235;
+    pub const OPENAT: u64 = 257;
+    pub const MKDIRAT: u64 = 258;
+    pub const FCHOWNAT: u64 = 260;
+    pub const NEWFSTATAT: u64 = 262;
+    pub const UNLINKAT: u64 = 263;
+    pub const RENAMEAT: u64 = 264;
+    pub const READLINKAT: u64 = 267;
+    pub const FCHMODAT: u64 = 268;
+    pub const FACCESSAT: u64 = 269;
+    pub const PPOLL: u64 = 271;
+    pub const SET_ROBUST_LIST: u64 = 273;
+    pub const GET_ROBUST_LIST: u64 = 274;
+    pub const UTIMENSAT: u64 = 280;
+    pub const ACCEPT4: u64 = 288;
+    pub const DUP3: u64 = 292;
+    pub const PIPE2: u64 = 293;
+    pub const PRLIMIT64: u64 = 302;
+    pub const GETRANDOM: u64 = 318;
+    pub const CLONE3: u64 = 435;
+}
+
+// ── Linux wire structures ────────────────────────────────────────────────────
+
+/// Length of one field in `struct utsname`.
+pub const LINUX_UTSNAME_FIELD_LEN: usize = 65;
+/// Total size of `struct utsname` on x86_64 (6 NUL-terminated 65-byte fields).
+pub const LINUX_UTSNAME_SIZE: usize = LINUX_UTSNAME_FIELD_LEN * 6;
+
+/// Linux `struct utsname` (390 bytes).
+#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, PartialEq, Eq)]
+#[repr(C)]
+pub struct LinuxUtsName {
+    pub sysname: [u8; LINUX_UTSNAME_FIELD_LEN],
+    pub nodename: [u8; LINUX_UTSNAME_FIELD_LEN],
+    pub release: [u8; LINUX_UTSNAME_FIELD_LEN],
+    pub version: [u8; LINUX_UTSNAME_FIELD_LEN],
+    pub machine: [u8; LINUX_UTSNAME_FIELD_LEN],
+    pub domainname: [u8; LINUX_UTSNAME_FIELD_LEN],
+}
+
+impl LinuxUtsName {
+    fn write_field(dst: &mut [u8; LINUX_UTSNAME_FIELD_LEN], src: &[u8]) {
+        let n = core::cmp::min(src.len(), LINUX_UTSNAME_FIELD_LEN - 1);
+        dst[..n].copy_from_slice(&src[..n]);
+        // The remaining bytes stay zero from the struct initialization.
+    }
+
+    /// Builds a Linux-compatible utsname with the given fields.
+    pub fn new(
+        sysname: &[u8],
+        nodename: &[u8],
+        release: &[u8],
+        version: &[u8],
+        machine: &[u8],
+        domainname: &[u8],
+    ) -> Self {
+        let mut uts = Self {
+            sysname: [0; LINUX_UTSNAME_FIELD_LEN],
+            nodename: [0; LINUX_UTSNAME_FIELD_LEN],
+            release: [0; LINUX_UTSNAME_FIELD_LEN],
+            version: [0; LINUX_UTSNAME_FIELD_LEN],
+            machine: [0; LINUX_UTSNAME_FIELD_LEN],
+            domainname: [0; LINUX_UTSNAME_FIELD_LEN],
+        };
+        Self::write_field(&mut uts.sysname, sysname);
+        Self::write_field(&mut uts.nodename, nodename);
+        Self::write_field(&mut uts.release, release);
+        Self::write_field(&mut uts.version, version);
+        Self::write_field(&mut uts.machine, machine);
+        Self::write_field(&mut uts.domainname, domainname);
+        uts
+    }
+
+    /// The Strat9 kernel default reported to Linux binaries.
+    pub fn strat9_default(hostname: &[u8]) -> Self {
+        Self::new(
+            b"Linux",
+            hostname,
+            b"0.1.0",
+            b"Strat9-OS",
+            b"x86_64",
+            b"localdomain",
+        )
+    }
+
+    /// Wire bytes of the structure.
+    pub fn wire_bytes(&self) -> &[u8] {
+        IntoBytes::as_bytes(self)
+    }
+}
+
+/// Linux x86_64 `struct stat` (144 bytes).
+#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, PartialEq, Eq)]
+#[repr(C)]
+pub struct LinuxStat {
+    pub st_dev: u64,
+    pub st_ino: u64,
+    pub st_nlink: u64,
+    pub st_mode: u32,
+    pub st_uid: u32,
+    pub st_gid: u32,
+    pub __pad0: u32,
+    pub st_rdev: u64,
+    pub st_size: i64,
+    pub st_blksize: i64,
+    pub st_blocks: i64,
+    pub st_atime: i64,
+    pub st_atime_nsec: i64,
+    pub st_mtime: i64,
+    pub st_mtime_nsec: i64,
+    pub st_ctime: i64,
+    pub st_ctime_nsec: i64,
+    pub __unused: [i64; 3],
+}
+
+impl LinuxStat {
+    /// Converts a Strat9 [`FileStat`] into the Linux x86_64 layout.
+    ///
+    /// Strat9 already stores Linux-style `st_mode` (S_IF* + permission bits)
+    /// and `TimeSpec` fields, so the conversion is a field-for-field copy with
+    /// the Linux field order and padding.
+    pub fn from_file_stat(st: &FileStat) -> Self {
+        Self {
+            st_dev: st.st_dev,
+            st_ino: st.st_ino,
+            st_nlink: u64::from(st.st_nlink.max(1)),
+            st_mode: st.st_mode,
+            st_uid: st.st_uid,
+            st_gid: st.st_gid,
+            __pad0: 0,
+            st_rdev: st.st_rdev,
+            st_size: st.st_size as i64,
+            st_blksize: st.st_blksize as i64,
+            st_blocks: st.st_blocks as i64,
+            st_atime: st.st_atime.tv_sec,
+            st_atime_nsec: st.st_atime.tv_nsec,
+            st_mtime: st.st_mtime.tv_sec,
+            st_mtime_nsec: st.st_mtime.tv_nsec,
+            st_ctime: st.st_ctime.tv_sec,
+            st_ctime_nsec: st.st_ctime.tv_nsec,
+            __unused: [0; 3],
+        }
+    }
+
+    /// Wire bytes of the structure.
+    pub fn wire_bytes(&self) -> &[u8] {
+        IntoBytes::as_bytes(self)
+    }
+
+    /// Size of the Linux x86_64 `struct stat`.
+    pub const SIZE: usize = core::mem::size_of::<Self>();
+}
+
+const _: () = assert!(LinuxStat::SIZE == 144);
+const _: () = assert!(LINUX_UTSNAME_SIZE == 390);
+
+/// Linux `struct timeval` (16 bytes).
+#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, PartialEq, Eq)]
+#[repr(C)]
+pub struct LinuxTimeVal {
+    pub tv_sec: i64,
+    pub tv_usec: i64,
+}
+
+/// Linux `struct linux_dirent64` fixed header length before `d_name`.
+pub const LINUX_DIRENT64_HEADER_LEN: usize = 19;
+
+/// Rounded length of a `linux_dirent64` entry carrying `name_len` bytes.
+pub fn dirent64_reclen(name_len: usize) -> usize {
+    // d_ino(8) + d_off(8) + d_reclen(2) + d_type(1) + name + NUL, 8-byte aligned.
+    (LINUX_DIRENT64_HEADER_LEN + name_len + 1 + 7) & !7
+}
+
+/// Encodes one `linux_dirent64` entry into `out` and returns its length.
+///
+/// The caller must supply a buffer of at least [`dirent64_reclen`]`(name.len())`
+/// bytes. Returns `None` when the name is empty/too long or the buffer is too
+/// small.
+pub fn write_dirent64(
+    out: &mut [u8],
+    ino: u64,
+    off: i64,
+    file_type: u8,
+    name: &[u8],
+) -> Option<usize> {
+    if name.is_empty() || name.len() > 255 {
+        return None;
+    }
+    let reclen = dirent64_reclen(name.len());
+    if out.len() < reclen {
+        return None;
+    }
+    out[..reclen].fill(0);
+    out[0..8].copy_from_slice(&ino.to_le_bytes());
+    out[8..16].copy_from_slice(&off.to_le_bytes());
+    out[16..18].copy_from_slice(&(reclen as u16).to_le_bytes());
+    out[18] = file_type;
+    out[19..19 + name.len()].copy_from_slice(name);
+    Some(reclen)
+}
+
+// ── Signal constants ─────────────────────────────────────────────────────────
+
+/// Linux signal numbers for the calls that need a raw number rather than a
+/// Strat9 `Signal` enum.
+pub mod signal {
+    pub const SIGCHLD: u64 = 17;
+    pub const SIGCONT: u64 = 18;
+    pub const SIGSTOP: u64 = 19;
+    pub const SIGTSTP: u64 = 20;
+}
+
+// ── MMAP flags ───────────────────────────────────────────────────────────────
+
+pub const MAP_SHARED: u32 = 0x01;
+pub const MAP_PRIVATE: u32 = 0x02;
+pub const MAP_FIXED: u32 = 0x10;
+pub const MAP_ANONYMOUS: u32 = 0x20;
+pub const MAP_32BIT: u32 = 0x40;
+pub const MAP_GROWSDOWN: u32 = 0x0100;
+pub const MAP_DENYWRITE: u32 = 0x0800;
+pub const MAP_LOCKED: u32 = 0x2000;
+pub const MAP_NORESERVE: u32 = 0x4000;
+pub const MAP_POPULATE: u32 = 0x8000;
+pub const MAP_NONBLOCK: u32 = 0x10000;
+pub const MAP_STACK: u32 = 0x20000;
+pub const MAP_HUGETLB: u32 = 0x40000;
+pub const MAP_FIXED_NOREPLACE: u32 = 0x100000;
+
+/// Strat9 kernel mmap flag values used by the memory syscalls.
+pub const STRAT9_MAP_HUGETLB: u32 = 1 << 11;
+
+/// Translates Linux `mmap(2)` flags into Strat9 `SYS_MMAP` flags.
+///
+/// Linux passes hints the Strat9 allocator does not model (`MAP_STACK`,
+/// `MAP_NORESERVE`, ...); they are dropped rather than rejected. The
+/// structural flags (`SHARED`/`PRIVATE`/`FIXED`/`ANONYMOUS`) keep their bit
+/// values and are forwarded. `MAP_HUGETLB` is remapped to the Strat9 bit.
+/// Unknown bits are preserved so the kernel still rejects them with `EINVAL`.
+pub fn linux_mmap_flags_to_strat9(flags: u32) -> u32 {
+    const HINTS: u32 = MAP_32BIT
+        | MAP_GROWSDOWN
+        | MAP_DENYWRITE
+        | MAP_LOCKED
+        | MAP_NORESERVE
+        | MAP_POPULATE
+        | MAP_NONBLOCK
+        | MAP_STACK;
+    let mut out = flags & !HINTS;
+    if out & MAP_HUGETLB != 0 {
+        out = (out & !MAP_HUGETLB) | STRAT9_MAP_HUGETLB;
+    }
+    out
+}
+
+// ── Open flag translation (Strat9 -> Linux) ──────────────────────────────────
+
+/// Translates Strat9 [`OpenFlags`] back into Linux `O_*` bits.
+///
+/// Used by `fcntl(F_GETFL)` so programs that inspect a descriptor see the
+/// flags they passed to `open(2)`.
+pub fn strat9_open_flags_to_linux(flags: OpenFlags) -> u32 {
+    const O_RDONLY: u32 = 0;
+    const O_WRONLY: u32 = 0o1;
+    const O_RDWR: u32 = 0o2;
+    const O_CREAT: u32 = 0o100;
+    const O_EXCL: u32 = 0o200;
+    const O_NOCTTY: u32 = 0o400;
+    const O_TRUNC: u32 = 0o1000;
+    const O_APPEND: u32 = 0o2000;
+    const O_NONBLOCK: u32 = 0o4000;
+    const O_DIRECTORY: u32 = 0o200000;
+    const O_NOFOLLOW: u32 = 0o400000;
+    const O_SYNC: u32 = 0o4010000;
+
+    let mut out = match (
+        flags.contains(OpenFlags::READ),
+        flags.contains(OpenFlags::WRITE),
+    ) {
+        (true, true) => O_RDWR,
+        (false, true) => O_WRONLY,
+        _ => O_RDONLY,
+    };
+    if flags.contains(OpenFlags::CREATE) {
+        out |= O_CREAT;
+    }
+    if flags.contains(OpenFlags::EXCL) {
+        out |= O_EXCL;
+    }
+    if flags.contains(OpenFlags::NOCTTY) {
+        out |= O_NOCTTY;
+    }
+    if flags.contains(OpenFlags::TRUNCATE) {
+        out |= O_TRUNC;
+    }
+    if flags.contains(OpenFlags::APPEND) {
+        out |= O_APPEND;
+    }
+    if flags.contains(OpenFlags::NONBLOCK) {
+        out |= O_NONBLOCK;
+    }
+    if flags.contains(OpenFlags::DIRECTORY) {
+        out |= O_DIRECTORY;
+    }
+    if flags.contains(OpenFlags::NOFOLLOW) {
+        out |= O_NOFOLLOW;
+    }
+    if flags.contains(OpenFlags::SYNC) {
+        out |= O_SYNC;
+    }
+    out
+}
+
+/// Linux `AT_*` constants used with the `*at` syscalls.
+pub mod at {
+    pub const FDCWD: i64 = -100;
+    pub const SYMLINK_NOFOLLOW: u32 = 0x100;
+    pub const REMOVEDIR: u32 = 0x200;
+    pub const EMPTY_PATH: u32 = 0x1000;
+}
+
+/// Linux `preadv2`/`RWF_*` are not modelled; no extra constants needed yet.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::TimeSpec;
+
+    #[test]
+    fn stat_layout_matches_x86_64_linux() {
+        assert_eq!(core::mem::size_of::<LinuxStat>(), 144);
+        assert_eq!(core::mem::offset_of!(LinuxStat, st_dev), 0);
+        assert_eq!(core::mem::offset_of!(LinuxStat, st_ino), 8);
+        assert_eq!(core::mem::offset_of!(LinuxStat, st_nlink), 16);
+        assert_eq!(core::mem::offset_of!(LinuxStat, st_mode), 24);
+        assert_eq!(core::mem::offset_of!(LinuxStat, st_uid), 28);
+        assert_eq!(core::mem::offset_of!(LinuxStat, st_gid), 32);
+        assert_eq!(core::mem::offset_of!(LinuxStat, st_rdev), 40);
+        assert_eq!(core::mem::offset_of!(LinuxStat, st_size), 48);
+        assert_eq!(core::mem::offset_of!(LinuxStat, st_blksize), 56);
+        assert_eq!(core::mem::offset_of!(LinuxStat, st_blocks), 64);
+        assert_eq!(core::mem::offset_of!(LinuxStat, st_atime), 72);
+        assert_eq!(core::mem::offset_of!(LinuxStat, st_atime_nsec), 80);
+        assert_eq!(core::mem::offset_of!(LinuxStat, st_mtime), 88);
+        assert_eq!(core::mem::offset_of!(LinuxStat, st_mtime_nsec), 96);
+        assert_eq!(core::mem::offset_of!(LinuxStat, st_ctime), 104);
+        assert_eq!(core::mem::offset_of!(LinuxStat, st_ctime_nsec), 112);
+    }
+
+    #[test]
+    fn file_stat_converts_to_linux_stat() {
+        let st = FileStat {
+            st_dev: 7,
+            st_ino: 42,
+            st_mode: 0o100644,
+            st_nlink: 0,
+            st_uid: 1000,
+            st_gid: 1001,
+            st_rdev: 0,
+            st_size: 4096,
+            st_blksize: 512,
+            st_blocks: 8,
+            st_atime: TimeSpec {
+                tv_sec: 1,
+                tv_nsec: 2,
+            },
+            st_mtime: TimeSpec {
+                tv_sec: 3,
+                tv_nsec: 4,
+            },
+            st_ctime: TimeSpec {
+                tv_sec: 5,
+                tv_nsec: 6,
+            },
+        };
+        let l = LinuxStat::from_file_stat(&st);
+        assert_eq!(l.st_dev, 7);
+        assert_eq!(l.st_ino, 42);
+        assert_eq!(l.st_nlink, 1);
+        assert_eq!(l.st_mode, 0o100644);
+        assert_eq!(l.st_uid, 1000);
+        assert_eq!(l.st_gid, 1001);
+        assert_eq!(l.st_size, 4096);
+        assert_eq!(l.st_blksize, 512);
+        assert_eq!(l.st_blocks, 8);
+        assert_eq!(l.st_atime, 1);
+        assert_eq!(l.st_atime_nsec, 2);
+        assert_eq!(l.st_mtime, 3);
+        assert_eq!(l.st_mtime_nsec, 4);
+        assert_eq!(l.st_ctime, 5);
+        assert_eq!(l.st_ctime_nsec, 6);
+    }
+
+    #[test]
+    fn utsname_is_390_bytes_and_nul_terminated() {
+        let uts = LinuxUtsName::strat9_default(b"host");
+        assert_eq!(uts.wire_bytes().len(), 390);
+        assert_eq!(&uts.sysname[..6], b"Linux\0");
+        assert_eq!(&uts.nodename[..5], b"host\0");
+        assert_eq!(&uts.machine[..7], b"x86_64\0");
+        assert_eq!(uts.domainname[64], 0);
+    }
+
+    #[test]
+    fn dirent64_layout_is_rounded_to_eight() {
+        assert_eq!(dirent64_reclen(1), 24);
+        assert_eq!(dirent64_reclen(7), 32);
+        assert_eq!(dirent64_reclen(8), 32);
+        let mut buf = [0xAAu8; 32];
+        let n = write_dirent64(&mut buf, 99, 123, 8, b"file").expect("encode");
+        assert_eq!(n, 24);
+        assert_eq!(u64::from_le_bytes(buf[0..8].try_into().unwrap()), 99);
+        assert_eq!(i64::from_le_bytes(buf[8..16].try_into().unwrap()), 123);
+        assert_eq!(u16::from_le_bytes(buf[16..18].try_into().unwrap()), 24);
+        assert_eq!(buf[18], 8);
+        assert_eq!(&buf[19..23], b"file");
+        assert_eq!(buf[23], 0);
+        assert_eq!(buf[24], 0xAA);
+    }
+
+    #[test]
+    fn mmap_hints_are_dropped_and_hugetlb_is_remapped() {
+        let s = linux_mmap_flags_to_strat9(MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK | MAP_NORESERVE);
+        assert_eq!(s, MAP_PRIVATE | MAP_ANONYMOUS);
+        let h = linux_mmap_flags_to_strat9(MAP_SHARED | MAP_HUGETLB);
+        assert_eq!(h, MAP_SHARED | STRAT9_MAP_HUGETLB);
+        let n = linux_mmap_flags_to_strat9(MAP_FIXED | MAP_FIXED_NOREPLACE);
+        assert_eq!(n, MAP_FIXED | MAP_FIXED_NOREPLACE);
+    }
+
+    #[test]
+    fn open_flags_roundtrip_through_linux() {
+        use crate::flag::posix_oflags_to_strat9;
+        for linux in [
+            0u32,
+            0o1,
+            0o2,
+            0o100,
+            0o200,
+            0o1000,
+            0o2000,
+            0o4000,
+            0o200000,
+            0o400000,
+            0o4010000,
+            0o2 | 0o100 | 0o1000 | 0o2000,
+        ] {
+            let strat9 = posix_oflags_to_strat9(linux);
+            let back = strat9_open_flags_to_linux(strat9);
+            assert_eq!(back, linux, "linux={:#o} back={:#o}", linux, back);
+        }
+    }
+}

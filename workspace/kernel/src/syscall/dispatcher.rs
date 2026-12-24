@@ -150,6 +150,15 @@ pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
     }
 
     let result = (|| -> Result<u64, SyscallError> {
+        // ABI selection: a process that opted into the Linux personality uses
+        // the Linux x86_64 number space from here on. Numbers overlap (0 is
+        // SYS_NULL on Strat9, read(2) on Linux), so there is no fallback.
+        let linux_abi = current_task_clone()
+            .map(|task| task.process.is_linux_abi())
+            .unwrap_or(false);
+        if linux_abi {
+            return super::linux::dispatch(frame);
+        }
         match syscall_num {
         SYS_NULL => sys_null(),
         SYS_HANDLE_DUPLICATE => sys_handle_duplicate(arg1, arg2),
@@ -193,6 +202,7 @@ pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
         }
         SYS_PROC_WAIT => super::wait::sys_wait(arg1),
         SYS_PROC_EXECVE => sys_execve(frame, arg1, arg2, arg3),
+        SYS_PROC_SET_ABI => proc_sys::sys_set_abi(arg1),
 
         // File I/O (block 400-499)
         SYS_FCNTL => super::fcntl::sys_fcntl(arg1, arg2, arg3),
@@ -1286,7 +1296,7 @@ fn sys_proc_yield() -> Result<u64, SyscallError> {
 /// SYS_SIGPROCMASK (321): Examine and change blocked signals.
 ///
 /// arg1 = how (0=BLOCK, 1=UNBLOCK, 2=SETMASK), arg2 = set_ptr (new mask), arg3 = oldset_ptr (old mask out)
-fn sys_sigprocmask(how: i32, set_ptr: u64, oldset_ptr: u64) -> Result<u64, SyscallError> {
+pub(crate) fn sys_sigprocmask(how: i32, set_ptr: u64, oldset_ptr: u64) -> Result<u64, SyscallError> {
     use crate::process::current_task_clone;
 
     const SIG_BLOCK: i32 = 0;
