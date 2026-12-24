@@ -297,8 +297,8 @@ impl Renderer {
                             // `map_surface` validated stride >= rendered width
                             // and rows*GLYPH_H <= h, so this offset stays
                             // inside the mapped `stride * h` byte range.
-                            let off = (row * GLYPH_H + gy) * s.stride
-                                + (col * GLYPH_W + gx) * bytes_pp;
+                            let off =
+                                (row * GLYPH_H + gy) * s.stride + (col * GLYPH_W + gx) * bytes_pp;
                             // SAFETY: `off` is in bounds of the writable
                             // shared mapping owned by this renderer.
                             unsafe {
@@ -841,9 +841,18 @@ mod tests {
 
     #[test]
     fn display_size_parses_ascii_and_multibyte_separator() {
-        assert_eq!(parse_display_size("width=800\nheight=600"), Some((800, 600)));
-        assert_eq!(parse_display_size("display.0=1600x1200"), Some((1600, 1200)));
-        assert_eq!(parse_display_size("display.0=1600×1200"), Some((1600, 1200)));
+        assert_eq!(
+            parse_display_size("width=800\nheight=600"),
+            Some((800, 600))
+        );
+        assert_eq!(
+            parse_display_size("display.0=1600x1200"),
+            Some((1600, 1200))
+        );
+        assert_eq!(
+            parse_display_size("display.0=1600×1200"),
+            Some((1600, 1200))
+        );
         assert_eq!(parse_display_size("display.0=0x600"), None);
         assert_eq!(parse_display_size("display.0=abc"), None);
     }

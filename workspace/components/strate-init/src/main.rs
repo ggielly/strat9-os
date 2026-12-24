@@ -850,7 +850,10 @@ mod tests {
             Grant::parse("pci:00:1f.2").unwrap(),
             Grant::parse("dma:16M").unwrap(),
         ];
-        assert!(matches!(grants[0].kind, GrantKind::Path { write: true, .. }));
+        assert!(matches!(
+            grants[0].kind,
+            GrantKind::Path { write: true, .. }
+        ));
         let (descs, buffers) = grant_descriptors(&grants);
         assert_eq!(descs.len(), 4);
         assert_eq!(buffers.len(), 1);

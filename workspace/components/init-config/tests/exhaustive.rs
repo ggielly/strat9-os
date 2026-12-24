@@ -17,11 +17,11 @@
 
 use init_config::{
     build_plan, build_plan_with_policy, build_plan_with_reserved, build_plan_with_reserved_live,
-    classify, ensure_required_silos,
-    merge_overlay, parse_config, sha256, sha256_hex, validate_silo, validate_silo_with_allowlist,
-    Backoff, BootPlan, ExitKind, Family, Grant, GrantKind, Mode, PciAddress, PlannedKind, Policy,
-    Profile, RestartBudget, RestartPolicy, Selection, ServicePath, Sha256Digest, Sid, SiloDef,
-    StrateKind, DEFAULT_ADMIN_ALLOW, SID_AUTO_SENTINEL, SID_SYSTEM_FIRST, SID_USER_FIRST,
+    classify, ensure_required_silos, merge_overlay, parse_config, sha256, sha256_hex,
+    validate_silo, validate_silo_with_allowlist, Backoff, BootPlan, ExitKind, Family, Grant,
+    GrantKind, Mode, PciAddress, PlannedKind, Policy, Profile, RestartBudget, RestartPolicy,
+    Selection, ServicePath, Sha256Digest, Sid, SiloDef, StrateKind, DEFAULT_ADMIN_ALLOW,
+    SID_AUTO_SENTINEL, SID_SYSTEM_FIRST, SID_USER_FIRST,
 };
 
 macro_rules! table_test {
@@ -2355,7 +2355,11 @@ fn mode_above_nine_bits_is_rejected() {
     let mut def = silo_def("wide", "SYS", "777");
     def.mode = Ok(Mode(0o1000));
     let err = validate_silo(&def).unwrap_err();
-    assert!(err.message.contains("exceeds family ceiling"), "{}", err.message);
+    assert!(
+        err.message.contains("exceeds family ceiling"),
+        "{}",
+        err.message
+    );
     let mut def = silo_def("wide", "USR", "000");
     def.mode = Ok(Mode(0o1777));
     assert!(validate_silo(&def).is_err());
@@ -2420,9 +2424,7 @@ fn duplicate_silo_names_drop_the_later_definition() {
 
 #[test]
 fn parser_enforces_size_and_table_bounds() {
-    use init_config::parse::{
-        MAX_CONFIG_BYTES, MAX_DIAGNOSTICS, MAX_SILOS, MAX_STRATES_PER_SILO,
-    };
+    use init_config::parse::{MAX_CONFIG_BYTES, MAX_DIAGNOSTICS, MAX_SILOS, MAX_STRATES_PER_SILO};
 
     let oversized = "a".repeat(MAX_CONFIG_BYTES + 1);
     let parsed = parse_config(&oversized);

@@ -142,8 +142,7 @@ pub extern "C" fn _start() -> ! {
         if now >= next_blink_ms && next_blink_ms != u64::MAX {
             cursor_visible = !cursor_visible;
             let steps = (now - next_blink_ms) / CURSOR_BLINK_MS + 1;
-            next_blink_ms = next_blink_ms
-                .saturating_add(steps.saturating_mul(CURSOR_BLINK_MS));
+            next_blink_ms = next_blink_ms.saturating_add(steps.saturating_mul(CURSOR_BLINK_MS));
             dirty = true;
         }
 
