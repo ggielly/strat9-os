@@ -572,6 +572,8 @@ pub const SILO_FLAG_GRAPHICS: u64 = 1 << 1;
 pub const SILO_FLAG_WEBRTC_NATIVE: u64 = 1 << 2;
 pub const SILO_FLAG_GRAPHICS_READ_ONLY: u64 = 1 << 3;
 pub const SILO_FLAG_WEBRTC_TURN_FORCE: u64 = 1 << 4;
+/// Tasks in this silo run with the Linux x86_64 syscall ABI.
+pub const SILO_FLAG_LINUX_ABI: u64 = strat9_abi::data::SILO_FLAG_LINUX_ABI;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -3002,6 +3004,9 @@ fn start_silo_by_id(silo_id: u32, instance_name: Option<&str>) -> Result<u64, Sy
             return Err(e);
         }
     };
+    if silo_flags & SILO_FLAG_LINUX_ABI != 0 {
+        task.process.set_abi(crate::process::ProcessAbi::Linux);
+    }
     let task_id = task.id;
     let task_pid = task.pid;
 

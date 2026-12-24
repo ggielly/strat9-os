@@ -1,0 +1,579 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
+//! Linux x86_64 syscall ABI personality.
+//!
+//! Processes whose [`ProcessAbi`](crate::process::ProcessAbi) is `Linux` enter
+//! the kernel through the same `SYSCALL` instruction but are routed here with
+//! the Linux x86_64 syscall numbers and wire layouts. The handlers translate
+//! each call onto the existing Strat9 primitives (VFS, memory, signals,
+//! scheduler) so silo path policy, capabilities and memory accounting keep
+//! applying unchanged.
+//!
+//! The Linux personality is opt-in (`SYS_PROC_SET_ABI` or
+//! `SILO_FLAG_LINUX_ABI`) and one-way. Calls without a Linux translation
+//! return `-ENOSYS`; nothing falls back to the native dispatcher, whose
+//! numbers overlap (`read` is 0 on Linux, `SYS_NULL` on Strat9).
+//!
+//! Covered today: file I/O and metadata, virtio/VFS paths, memory (`mmap`,
+//! `brk`, ...), process lifecycle (`fork`, `execve`, `wait4`, groups,
+//! credentials), signals, futexes, timers, TLS. Not covered: BSD sockets
+//! (the `/net` scheme and its userspace shim live in `musl-compat`), kernel
+//! threads via `clone(CLONE_VM)`, `io_uring`/`aio` and `rseq`.
+
+use super::{error::SyscallError, SyscallFrame};
+use crate::{
+    memory::{UserSliceRead, UserSliceWrite},
+    process::current_task_clone,
+    syscall::numbers::AT_FDCWD,
+    vfs::{self, OpenFlags},
+};
+use alloc::{string::String, vec::Vec};
+use strat9_abi::{
+    flag::posix_oflags_to_strat9,
+    linux::{
+        self as labi, dirent64_reclen, nr, strat9_open_flags_to_linux, write_dirent64, LinuxStat,
+        LinuxTimeVal, LinuxUtsName,
+    },
+};
+
+/// Maximum number of iovecs accepted by `readv`/`writev`.
+const MAX_IOV: usize = 1024;
+/// Linux `O_CLOEXEC` (not part of the Strat9 `OpenFlags` bitset).
+const O_CLOEXEC: u32 = 0o2000000;
+/// Linux `MAP_ANONYMOUS` (shared with Strat9 so the call can pass it through).
+const LINUX_MAP_ANONYMOUS: u32 = labi::MAP_ANONYMOUS;
+/// Linux `CLONE_VM`; set only by `clone(2)` thread creation.
+const CLONE_VM: u64 = 0x0000_0100;
+
+/// Dispatches one Linux x86_64 syscall using the register frame.
+///
+/// The caller (`__strat9_syscall_dispatch`) has already selected this path
+/// from the current process ABI. Returns the value to place in `RAX`
+/// (negative values are `-errno`).
+pub fn dispatch(frame: &mut SyscallFrame) -> Result<u64, SyscallError> {
+    let nr = frame.rax;
+    let a1 = frame.rdi;
+    let a2 = frame.rsi;
+    let a3 = frame.rdx;
+    let a4 = frame.r10;
+    let a5 = frame.r8;
+    let a6 = frame.r9;
+
+    match nr {
+        // ── File I/O ─────────────────────────────────────────────────────
+        nr::READ => vfs::sys_read(a1 as u32, a2, a3),
+        nr::WRITE => vfs::sys_write(a1 as u32, a2, a3),
+        nr::OPEN => linux_open(a1, a2),
+        nr::OPENAT => linux_openat(a1, a2, a3),
+        nr::CLOSE => vfs::sys_close(a1 as u32),
+        nr::LSEEK => vfs::sys_lseek(a1 as u32, a2 as i64, a3 as u32),
+        nr::PREAD64 => vfs::sys_pread(a1 as u32, a2, a3, a4),
+        nr::PWRITE64 => vfs::sys_pwrite(a1 as u32, a2, a3, a4),
+        nr::READV => linux_readv(a1 as u32, a2, a3),
+        nr::WRITEV => linux_writev(a1 as u32, a2, a3),
+        nr::STAT | nr::LSTAT => linux_stat_path(a1, a2),
+        nr::FSTAT => linux_fstat(a1 as u32, a2),
+        nr::NEWFSTATAT => linux_fstatat(a1, a2, a3),
+        nr::POLL | nr::PPOLL => super::poll::sys_poll(a1, a2, a3),
+        nr::FCNTL => linux_fcntl(a1, a2, a3),
+        nr::FLOCK => Ok(0),
+        nr::FSYNC => vfs::sys_fsync(a1 as u32),
+        nr::FDATASYNC => vfs::sys_fdatasync(a1 as u32),
+        nr::TRUNCATE => {
+            let path = read_path(a1)?;
+            let abs = vfs::resolve_and_check_path_for_current_task(&path, false, true, false)?;
+            vfs::truncate(&abs, a2)?;
+            Ok(0)
+        }
+        nr::FTRUNCATE => vfs::sys_ftruncate(a1 as u32, a2),
+        nr::GETDENTS64 => linux_getdents64(a1 as u32, a2, a3),
+        nr::GETDENTS => linux_getdents64(a1 as u32, a2, a3),
+        nr::GETCWD => vfs::sys_getcwd(a1, a2),
+        nr::CHDIR => {
+            let path = read_path(a1)?;
+            vfs::sys_chdir(a1, path.len() as u64)
+        }
+        nr::FCHDIR => vfs::sys_fchdir(a1 as u32),
+        nr::RENAME => linux_two_paths(a1, a2, |old_abs, new_abs| vfs::rename(old_abs, new_abs)),
+        nr::MKDIR => linux_one_path(a1, |abs| vfs::mkdir(abs, a2 as u32)),
+        nr::RMDIR => linux_one_path_w(a1, |abs| vfs::unlink(abs)),
+        nr::UNLINK => linux_one_path_w(a1, |abs| vfs::unlink(abs)),
+        nr::LINK => linux_two_paths(a1, a2, |old_abs, new_abs| vfs::link(old_abs, new_abs)),
+        nr::SYMLINK => linux_symlink(a1, a2),
+        nr::READLINK => linux_readlink(a1, a2, a3),
+        nr::CHMOD => linux_one_path(a1, |abs| vfs::chmod(abs, a2 as u32)),
+        nr::FCHMOD => vfs::sys_fchmod(a1 as u32, a2),
+        nr::UMASK => vfs::sys_umask(a1),
+        nr::ACCESS => {
+            let path = read_path(a1)?;
+            vfs::sys_access(a1, path.len() as u64, a2)
+        }
+        nr::FACCESSAT => {
+            let path = read_path(a2)?;
+            vfs::sys_faccessat(a1, a2, path.len() as u64, a3, a4)
+        }
+        nr::UTIMENSAT => {
+            if a1 != AT_FDCWD as u64 {
+                return Err(SyscallError::NotSupported);
+            }
+            let path = read_path(a2)?;
+            vfs::sys_utimensat(a2, path.len() as u64, a3, a4)
+        }
+        nr::DUP => vfs::sys_dup(a1 as u32),
+        nr::DUP2 => vfs::sys_dup2(a1 as u32, a2 as u32),
+        nr::DUP3 => {
+            if a1 == a2 {
+                return Err(SyscallError::InvalidArgument);
+            }
+            vfs::sys_dup2(a1 as u32, a2 as u32)
+        }
+        nr::PIPE | nr::PIPE2 => vfs::sys_pipe(a1),
+        nr::GETTIMEOFDAY => linux_gettimeofday(a1, a2),
+
+        // ── Memory ───────────────────────────────────────────────────────
+        nr::MMAP => {
+            let flags = labi::linux_mmap_flags_to_strat9(a4 as u32);
+            let fd_arg = if flags & LINUX_MAP_ANONYMOUS != 0 {
+                0
+            } else {
+                a5
+            };
+            super::mmap::sys_mmap(a1, a2, a3 as u32, flags, fd_arg, a6)
+        }
+        nr::MPROTECT => super::mmap::sys_mprotect(a1, a2, a3),
+        nr::MUNMAP => super::mmap::sys_munmap(a1, a2),
+        nr::BRK => super::mmap::sys_brk(a1),
+        nr::MREMAP => super::mmap::sys_mremap(a1, a2, a3, a4),
+        nr::MADVISE => Ok(0),
+
+        // ── Process and threads ─────────────────────────────────────────
+        nr::GETPID => super::process::sys_getpid(),
+        nr::GETTID => super::process::sys_gettid(),
+        nr::GETPPID => super::process::sys_getppid(),
+        nr::GETPGRP => super::process::sys_getpgrp(),
+        nr::GETPGID => super::process::sys_getpgid(a1 as i64),
+        nr::SETPGID => super::process::sys_setpgid(a1 as i64, a2 as i64),
+        nr::SETSID => super::process::sys_setsid(),
+        nr::GETSID => super::process::sys_getsid(a1 as i64),
+        nr::GETUID => super::process::sys_getuid(),
+        nr::GETEUID => super::process::sys_geteuid(),
+        nr::GETGID => super::process::sys_getgid(),
+        nr::GETEGID => super::process::sys_getegid(),
+        nr::SETUID => super::process::sys_setuid(a1),
+        nr::SETGID => super::process::sys_setgid(a1),
+        nr::UNAME => linux_uname(a1),
+        nr::ARCH_PRCTL => super::process::sys_arch_prctl(a1, a2),
+        nr::SET_TID_ADDRESS => super::process::sys_set_tid_address(a1),
+        nr::SET_ROBUST_LIST => super::robust_list::sys_set_robust_list(a1, a2 as usize),
+        nr::GET_ROBUST_LIST => super::robust_list::sys_get_robust_list(a1 as i64, a2, a3),
+        nr::FORK | nr::VFORK => {
+            super::fork::sys_fork(&*frame).map(|result| result.child_pid as u64)
+        }
+        nr::CLONE => linux_clone(frame, a1, a2, a3, a4, a5),
+        nr::CLONE3 => Err(SyscallError::NotImplemented),
+        nr::EXECVE => super::exec::sys_execve(frame, a1, a2, a3),
+        nr::EXIT | nr::EXIT_GROUP => crate::process::scheduler::exit_current_task(a1 as i32),
+        nr::WAIT4 => linux_wait4(a1 as i64, a2, a3, a4),
+        nr::KILL => super::signal::sys_kill(a1 as i64, a2 as u32),
+        nr::TKILL => super::process::sys_tgkill(a1, a1, a2),
+        nr::TGKILL => super::process::sys_tgkill(a1, a2, a3),
+
+        // ── Signals ──────────────────────────────────────────────────────
+        nr::RT_SIGACTION => {
+            if a4 != 8 {
+                return Err(SyscallError::InvalidArgument);
+            }
+            super::signal::sys_sigaction(a1, a2, a3)
+        }
+        nr::RT_SIGPROCMASK => {
+            if a4 != 8 {
+                return Err(SyscallError::InvalidArgument);
+            }
+            super::dispatcher::sys_sigprocmask(a1 as i32, a2, a3)
+        }
+        nr::RT_SIGRETURN => super::signal::sys_rt_sigreturn(frame),
+        nr::RT_SIGPENDING => super::signal::sys_sigpending(a1),
+        nr::RT_SIGSUSPEND => super::signal::sys_sigsuspend(a1),
+        nr::RT_SIGTIMEDWAIT => super::signal::sys_sigtimedwait(a1, a2, a3),
+        nr::SIGALTSTACK => super::signal::sys_sigaltstack(a1, a2),
+        nr::GETITIMER => super::signal::sys_getitimer(a1 as u32, a2),
+        nr::SETITIMER => super::signal::sys_setitimer(a1 as u32, a2, a3),
+        nr::FUTEX => linux_futex(a1, a2 as u32, a3, a4),
+        nr::SCHED_YIELD => {
+            crate::process::yield_task();
+            Ok(0)
+        }
+        nr::NANOSLEEP => super::time::sys_nanosleep(a1, a2),
+        nr::CLOCK_GETTIME => super::time::sys_clock_gettime(a1 as u32, a2),
+        nr::CLOCK_GETRES => linux_clock_getres(a1 as u32, a2),
+        nr::CLOCK_NANOSLEEP => super::time::sys_clock_nanosleep(a1 as u32, a2 as i32, a3, a4),
+        nr::GETRANDOM => super::random::sys_getrandom(a1, a2 as usize, a3 as u32),
+        nr::PRCTL | nr::PERSONALITY => Ok(0),
+        nr::GETRLIMIT => linux_getrlimit(a1 as u32, a2),
+        nr::SETRLIMIT => Ok(0),
+
+        _ => Err(SyscallError::NotImplemented),
+    }
+}
+
+// ── Paths ────────────────────────────────────────────────────────────────────
+
+/// Reads a NUL-terminated Linux path from userspace.
+fn read_path(ptr: u64) -> Result<String, SyscallError> {
+    vfs::read_user_path(ptr, 0)
+}
+
+fn set_cloexec(fd: u32) -> Result<(), SyscallError> {
+    let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    let mut table = task.process.fd_table.lock();
+    table.set_cloexec(fd, true)
+}
+
+fn linux_open(path_ptr: u64, linux_flags: u64) -> Result<u64, SyscallError> {
+    let path = read_path(path_ptr)?;
+    let flags = posix_oflags_to_strat9(linux_flags as u32);
+    let want_read = flags.contains(OpenFlags::READ) || flags.contains(OpenFlags::DIRECTORY);
+    let want_write = flags.contains(OpenFlags::WRITE)
+        || flags.contains(OpenFlags::CREATE)
+        || flags.contains(OpenFlags::TRUNCATE)
+        || flags.contains(OpenFlags::APPEND);
+    let abs = vfs::resolve_and_check_path_for_current_task(&path, want_read, want_write, false)?;
+    let fd = vfs::open(&abs, flags)?;
+    if (linux_flags as u32) & O_CLOEXEC != 0 {
+        set_cloexec(fd)?;
+    }
+    Ok(fd as u64)
+}
+
+fn linux_openat(dir_fd: u64, path_ptr: u64, linux_flags: u64) -> Result<u64, SyscallError> {
+    let path = read_path(path_ptr)?;
+    let flags = posix_oflags_to_strat9(linux_flags as u32);
+    let fd = vfs::open_at(dir_fd, &path, flags)?;
+    if (linux_flags as u32) & O_CLOEXEC != 0 {
+        set_cloexec(fd)?;
+    }
+    Ok(fd as u64)
+}
+
+fn linux_one_path(
+    ptr: u64,
+    f: impl FnOnce(&str) -> Result<(), SyscallError>,
+) -> Result<u64, SyscallError> {
+    let path = read_path(ptr)?;
+    let abs = vfs::resolve_and_check_path_for_current_task(&path, false, true, false)?;
+    f(&abs)?;
+    Ok(0)
+}
+
+fn linux_one_path_w(
+    ptr: u64,
+    f: impl FnOnce(&str) -> Result<(), SyscallError>,
+) -> Result<u64, SyscallError> {
+    linux_one_path(ptr, f)
+}
+
+fn linux_two_paths(
+    old_ptr: u64,
+    new_ptr: u64,
+    f: impl FnOnce(&str, &str) -> Result<(), SyscallError>,
+) -> Result<u64, SyscallError> {
+    let old = read_path(old_ptr)?;
+    let new = read_path(new_ptr)?;
+    let old_abs = vfs::resolve_and_check_path_for_current_task(&old, true, false, false)?;
+    let new_abs = vfs::resolve_and_check_path_for_current_task(&new, false, true, false)?;
+    f(&old_abs, &new_abs)?;
+    Ok(0)
+}
+
+fn linux_symlink(target_ptr: u64, link_ptr: u64) -> Result<u64, SyscallError> {
+    let target = read_path(target_ptr)?;
+    let link = read_path(link_ptr)?;
+    let link_abs = vfs::resolve_and_check_path_for_current_task(&link, false, true, false)?;
+    vfs::symlink(&target, &link_abs)?;
+    Ok(0)
+}
+
+fn linux_readlink(path_ptr: u64, buf_ptr: u64, buf_len: u64) -> Result<u64, SyscallError> {
+    let path = read_path(path_ptr)?;
+    let abs = vfs::resolve_and_check_path_for_current_task(&path, true, false, false)?;
+    let target = vfs::readlink(&abs)?;
+    let bytes = target.as_bytes();
+    let n = bytes.len().min(buf_len as usize);
+    if n != 0 {
+        UserSliceWrite::new(buf_ptr, n)?.copy_from(&bytes[..n]);
+    }
+    Ok(n as u64)
+}
+
+// ── Metadata ─────────────────────────────────────────────────────────────────
+
+fn write_linux_stat(ptr: u64, st: &crate::vfs::FileStat) -> Result<u64, SyscallError> {
+    let linux = LinuxStat::from_file_stat(st);
+    UserSliceWrite::new(ptr, LinuxStat::SIZE)?.copy_from(linux.wire_bytes());
+    Ok(0)
+}
+
+fn linux_stat_path(path_ptr: u64, stat_ptr: u64) -> Result<u64, SyscallError> {
+    let path = read_path(path_ptr)?;
+    let st = vfs::fstat_at(AT_FDCWD as u64, &path)?;
+    write_linux_stat(stat_ptr, &st)
+}
+
+fn linux_fstat(fd: u32, stat_ptr: u64) -> Result<u64, SyscallError> {
+    let st = vfs::fstat(fd)?;
+    write_linux_stat(stat_ptr, &st)
+}
+
+fn linux_fstatat(dir_fd: u64, path_ptr: u64, stat_ptr: u64) -> Result<u64, SyscallError> {
+    let path = read_path(path_ptr)?;
+    let st = vfs::fstat_at(dir_fd, &path)?;
+    write_linux_stat(stat_ptr, &st)
+}
+
+fn linux_getdents64(fd: u32, buf_ptr: u64, buf_len: u64) -> Result<u64, SyscallError> {
+    let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    let file = task.process.fd_table.lock().get(fd)?;
+    let entries = file.readdir()?;
+    let start = core::cmp::min(file.tell() as usize, entries.len());
+    let max = buf_len as usize;
+    let mut out: Vec<u8> = Vec::new();
+    let mut emitted = 0usize;
+    for entry in entries.iter().skip(start) {
+        let reclen = dirent64_reclen(entry.name.len());
+        if out.len() + reclen > max {
+            break;
+        }
+        let mut tmp = [0u8; 280];
+        let n = write_dirent64(
+            &mut tmp[..reclen],
+            entry.ino,
+            (start + emitted + 1) as i64,
+            entry.file_type,
+            entry.name.as_bytes(),
+        )
+        .ok_or(SyscallError::InvalidArgument)?;
+        out.extend_from_slice(&tmp[..n]);
+        emitted += 1;
+    }
+    if !out.is_empty() {
+        UserSliceWrite::new(buf_ptr, out.len())?.copy_from(&out);
+        file.seek((start + emitted) as u64)?;
+    }
+    Ok(out.len() as u64)
+}
+
+// ── Vectored I/O ─────────────────────────────────────────────────────────────
+
+fn read_iovecs(iov_ptr: u64, iovcnt: u64) -> Result<Vec<(u64, u64)>, SyscallError> {
+    if iovcnt == 0 {
+        return Ok(Vec::new());
+    }
+    if iovcnt > MAX_IOV as u64 || iov_ptr == 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let mut out = Vec::with_capacity(iovcnt as usize);
+    for i in 0..iovcnt {
+        let addr = iov_ptr.checked_add(i * 16).ok_or(SyscallError::Fault)?;
+        let user = UserSliceRead::new(addr, 16)?;
+        let mut buf = [0u8; 16];
+        let _ = user.copy_to(&mut buf);
+        let base = u64::from_ne_bytes(buf[0..8].try_into().unwrap());
+        let len = u64::from_ne_bytes(buf[8..16].try_into().unwrap());
+        out.push((base, len));
+    }
+    Ok(out)
+}
+
+fn linux_writev(fd: u32, iov_ptr: u64, iovcnt: u64) -> Result<u64, SyscallError> {
+    let mut total = 0u64;
+    for (base, len) in read_iovecs(iov_ptr, iovcnt)? {
+        if len == 0 {
+            continue;
+        }
+        let n = vfs::sys_write(fd, base, len)?;
+        total += n;
+        if n < len {
+            break;
+        }
+    }
+    Ok(total)
+}
+
+fn linux_readv(fd: u32, iov_ptr: u64, iovcnt: u64) -> Result<u64, SyscallError> {
+    let mut total = 0u64;
+    for (base, len) in read_iovecs(iov_ptr, iovcnt)? {
+        if len == 0 {
+            continue;
+        }
+        let n = vfs::sys_read(fd, base, len)?;
+        total += n;
+        if n < len {
+            break;
+        }
+    }
+    Ok(total)
+}
+
+// ── Process helpers ──────────────────────────────────────────────────────────
+
+fn linux_uname(uts_ptr: u64) -> Result<u64, SyscallError> {
+    let uts = LinuxUtsName::strat9_default(b"localhost");
+    UserSliceWrite::new(uts_ptr, strat9_abi::linux::LINUX_UTSNAME_SIZE)?
+        .copy_from(uts.wire_bytes());
+    Ok(0)
+}
+
+fn linux_clone(
+    frame: &mut SyscallFrame,
+    flags: u64,
+    _stack: u64,
+    _parent_tid: u64,
+    _child_tid: u64,
+    _tls: u64,
+) -> Result<u64, SyscallError> {
+    // A clone without CLONE_VM is a fork-like process creation. Thread
+    // creation (CLONE_VM) needs a user stack/trampoline contract the Linux
+    // personality does not implement yet: report ENOSYS so libc can fall
+    // back or fail cleanly instead of corrupting the shared address space.
+    if flags & CLONE_VM != 0 {
+        return Err(SyscallError::NotImplemented);
+    }
+    super::fork::sys_fork(&*frame).map(|result| result.child_pid as u64)
+}
+
+fn linux_wait4(
+    pid: i64,
+    status_ptr: u64,
+    options: u64,
+    rusage_ptr: u64,
+) -> Result<u64, SyscallError> {
+    let result = super::wait::sys_waitpid(pid, status_ptr, options as u32)?;
+    if rusage_ptr != 0 {
+        // Linux `struct rusage` is 144 bytes on x86_64; no fields are tracked
+        // yet, so report an empty usage record rather than failing the wait.
+        let zeros = [0u8; 144];
+        UserSliceWrite::new(rusage_ptr, zeros.len())?.copy_from(&zeros);
+    }
+    Ok(result)
+}
+
+fn linux_gettimeofday(tv_ptr: u64, tz_ptr: u64) -> Result<u64, SyscallError> {
+    let ns = super::time::realtime_ns();
+    let secs = (ns / 1_000_000_000) as i64;
+    let usecs = ((ns % 1_000_000_000) / 1_000) as i64;
+    if tv_ptr != 0 {
+        let tv = LinuxTimeVal {
+            tv_sec: secs,
+            tv_usec: usecs,
+        };
+        let mut bytes = [0u8; 16];
+        bytes[0..8].copy_from_slice(&tv.tv_sec.to_ne_bytes());
+        bytes[8..16].copy_from_slice(&tv.tv_usec.to_ne_bytes());
+        UserSliceWrite::new(tv_ptr, 16)?.copy_from(&bytes);
+    }
+    if tz_ptr != 0 {
+        let zeros = [0u8; 8];
+        UserSliceWrite::new(tz_ptr, zeros.len())?.copy_from(&zeros);
+    }
+    Ok(0)
+}
+
+fn linux_clock_getres(clock_id: u32, res_ptr: u64) -> Result<u64, SyscallError> {
+    if clock_id > 1 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    if res_ptr != 0 {
+        let mut bytes = [0u8; 16];
+        // tv_sec = 0, tv_nsec = 1 (1 ns resolution).
+        bytes[0..8].copy_from_slice(&0i64.to_ne_bytes());
+        bytes[8..16].copy_from_slice(&1i64.to_ne_bytes());
+        UserSliceWrite::new(res_ptr, 16)?.copy_from(&bytes);
+    }
+    Ok(0)
+}
+
+fn linux_getrlimit(_resource: u32, rlim_ptr: u64) -> Result<u64, SyscallError> {
+    if rlim_ptr != 0 {
+        // { rlim_cur: RLIM_INFINITY, rlim_max: RLIM_INFINITY }
+        let mut bytes = [0u8; 16];
+        bytes[0..8].copy_from_slice(&u64::MAX.to_ne_bytes());
+        bytes[8..16].copy_from_slice(&u64::MAX.to_ne_bytes());
+        UserSliceWrite::new(rlim_ptr, 16)?.copy_from(&bytes);
+    }
+    Ok(0)
+}
+
+fn linux_fcntl(fd: u64, cmd: u64, arg: u64) -> Result<u64, SyscallError> {
+    const F_GETFL: u64 = 3;
+    const F_SETFL: u64 = 4;
+    const F_DUPFD_CLOEXEC: u64 = 1030;
+    match cmd {
+        F_GETFL => {
+            let bits = super::fcntl::sys_fcntl(fd, F_GETFL, 0)?;
+            let flags = OpenFlags::from_bits_truncate(bits as u32);
+            Ok(strat9_open_flags_to_linux(flags) as u64)
+        }
+        F_SETFL => {
+            let flags = posix_oflags_to_strat9(arg as u32);
+            super::fcntl::sys_fcntl(fd, F_SETFL, flags.bits() as u64)
+        }
+        F_DUPFD_CLOEXEC => {
+            let new_fd = super::fcntl::sys_fcntl(fd, super::fcntl::F_DUPFD, arg)?;
+            set_cloexec(new_fd as u32)?;
+            Ok(new_fd)
+        }
+        _ => super::fcntl::sys_fcntl(fd, cmd, arg),
+    }
+}
+
+/// Pure futex operation decoding shared by the Linux personality.
+const FUTEX_WAIT: u32 = 0;
+const FUTEX_WAKE: u32 = 1;
+const FUTEX_PRIVATE_FLAG: u32 = 128;
+
+fn linux_futex(addr: u64, op: u32, val: u64, timeout_ptr: u64) -> Result<u64, SyscallError> {
+    let cmd = op & !FUTEX_PRIVATE_FLAG;
+    match cmd {
+        FUTEX_WAIT => {
+            let timeout_ns = if timeout_ptr != 0 {
+                // Linux passes a relative `struct timespec`.
+                let user = UserSliceRead::new(timeout_ptr, 16)?;
+                let mut buf = [0u8; 16];
+                let _ = user.copy_to(&mut buf);
+                let sec = i64::from_ne_bytes(buf[0..8].try_into().unwrap());
+                let nsec = i64::from_ne_bytes(buf[8..16].try_into().unwrap());
+                if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+                    return Err(SyscallError::InvalidArgument);
+                }
+                (sec as u64)
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(nsec as u64)
+            } else {
+                0
+            };
+            super::futex::sys_futex_wait(addr, val as u32, timeout_ns)
+        }
+        FUTEX_WAKE => super::futex::sys_futex_wake(addr, val as u32),
+        _ => Err(SyscallError::NotImplemented),
+    }
+}

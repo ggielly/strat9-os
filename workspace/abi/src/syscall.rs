@@ -692,6 +692,21 @@ pub const SYS_PROC_WAITPID: usize = 310;
 /// Get the current process ID (alias for `SYS_PROC_GETPID`).
 pub const SYS_GETPID: usize = 311;
 
+/// Select the syscall ABI personality of the calling process.
+///
+/// - `abi`: `PROC_ABI_NATIVE` (0) or `PROC_ABI_LINUX` (1).
+///
+/// Switching to `PROC_ABI_LINUX` makes every subsequent `syscall` from this
+/// process use the Linux x86_64 number space and wire formats. The switch is
+/// one-way (a Linux process cannot go back to the native ABI) and refused
+/// while the process is multithreaded. Returns `0` on success.
+pub const SYS_PROC_SET_ABI: usize = 313;
+
+/// Native Strat9 syscall ABI (`SYS_PROC_SET_ABI` argument).
+pub const PROC_ABI_NATIVE: u64 = 0;
+/// Linux x86_64 syscall ABI (`SYS_PROC_SET_ABI` argument).
+pub const PROC_ABI_LINUX: u64 = 1;
+
 /// Get the current thread ID (TID).
 ///
 /// Returns the TID of the calling thread. TIDs are unique per-thread.

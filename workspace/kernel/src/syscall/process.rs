@@ -269,6 +269,38 @@ pub fn sys_exit_group(exit_code: u64) -> Result<u64, SyscallError> {
     crate::process::scheduler::exit_current_task(exit_code as i32)
 }
 
+/// SYS_PROC_SET_ABI (313): select the syscall ABI personality of this process.
+///
+/// Only a single-threaded native process may switch to the Linux ABI. The
+/// transition is one-way: once Linux, the process cannot return to the native
+/// number space (the personality is also preserved across `execve`).
+pub fn sys_set_abi(abi: u64) -> Result<u64, SyscallError> {
+    use crate::process::ProcessAbi;
+    use strat9_abi::syscall::{PROC_ABI_LINUX, PROC_ABI_NATIVE};
+
+    let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    match abi {
+        PROC_ABI_LINUX => {
+            if task.process.abi() == ProcessAbi::Linux {
+                return Ok(0);
+            }
+            if get_task_ids_in_tgid(task.tgid).len() > 1 {
+                return Err(SyscallError::Busy);
+            }
+            task.process.set_abi(ProcessAbi::Linux);
+            Ok(0)
+        }
+        PROC_ABI_NATIVE => {
+            if task.process.abi() == ProcessAbi::Native {
+                Ok(0)
+            } else {
+                Err(SyscallError::InvalidArgument)
+            }
+        }
+        _ => Err(SyscallError::InvalidArgument),
+    }
+}
+
 // ========== Architecture-specific ==========================================================================================================================================================================
 
 /// x86_64 arch_prctl operation codes (Linux-compatible).

@@ -1005,7 +1005,7 @@ pub fn sys_dup2(old_fd: u32, new_fd: u32) -> Result<u64, SyscallError> {
 ///
 /// `path_ptr` and `path_len` come directly from syscall arguments.
 /// If `path_len` is 0 the string is assumed to be NUL-terminated up to 4096 bytes.
-fn read_user_path(path_ptr: u64, path_len: u64) -> Result<alloc::string::String, SyscallError> {
+pub(crate) fn read_user_path(path_ptr: u64, path_len: u64) -> Result<alloc::string::String, SyscallError> {
     const MAX_PATH: usize = 4096;
     let limit = if path_len == 0 {
         MAX_PATH

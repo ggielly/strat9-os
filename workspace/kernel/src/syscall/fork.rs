@@ -300,6 +300,7 @@ fn build_child_task(
         name: alloc::string::String::from("fork-child"),
         process: alloc::sync::Arc::new(crate::process::process::Process {
             pid,
+            abi: core::sync::atomic::AtomicU8::new(parent.process.abi().as_raw()),
             address_space: crate::process::task::SyncUnsafeCell::new(child_as),
             address_space_lock: crate::sync::SpinLock::new(()),
             fd_table: crate::sync::SpinLock::new(parent_fd),
