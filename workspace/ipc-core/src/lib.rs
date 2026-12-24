@@ -173,6 +173,8 @@ pub enum Error {
     Intr,
     /// EPIPE: peer endpoint closed / reply to a cancelled call.
     Pipe,
+    /// EBUSY: object already bound to another endpoint.
+    Busy,
     /// EMSGSIZE: receive buffers too small.
     MsgSize,
     /// ENOSPC: receiver handle table full.
@@ -196,6 +198,7 @@ impl Error {
             Error::TimedOut => 110,
             Error::Intr => 4,
             Error::Pipe => 32,
+            Error::Busy => 16,
             Error::MsgSize => 90,
             Error::NoSpace => 28,
             Error::NoMem => 12,
@@ -776,9 +779,17 @@ impl IpcCore {
             return Err(Error::Perm);
         }
         let mut out = Vec::with_capacity(caps.len());
+        let mut moves: Vec<u64> = Vec::with_capacity(caps.len());
         for c in caps {
             if c.mode != XFER_MOVE && c.mode != XFER_COPY {
                 return Err(Error::Inval);
+            }
+            if c.mode == XFER_MOVE {
+                // A single source handle cannot be moved twice.
+                if moves.contains(&c.handle) {
+                    return Err(Error::Inval);
+                }
+                moves.push(c.handle);
             }
             let src = self.entry(p, Handle::from_raw(c.handle))?;
             if src.rights & RIGHT_TRANSFER == 0 {
@@ -856,11 +867,18 @@ impl IpcCore {
             }
         }
         // MOVE removes the source handle *after* enqueue; the reference moves
-        // into the message, so no refcount changes.
+        // into the message. If the move attenuates away EP_RECV, the endpoint
+        // loses one receive reference immediately instead of leaking it.
         for c in &prepared.caps {
             if c.wire.mode == XFER_MOVE {
-                if let Some(proc) = self.procs.get_mut(p.0 as usize) {
-                    let _ = proc.table.remove(Handle::from_raw(c.wire.handle));
+                let removed = self
+                    .procs
+                    .get_mut(p.0 as usize)
+                    .and_then(|proc| proc.table.remove(Handle::from_raw(c.wire.handle)).ok());
+                if let Some(entry) = removed {
+                    if entry.rights & EP_RECV != 0 && c.wire.rights & EP_RECV == 0 {
+                        self.cap_ref_drop(c.obj, EP_RECV);
+                    }
                 }
             }
         }
@@ -1145,15 +1163,29 @@ impl IpcCore {
         if !self.notif(nid).ok_or(Error::BadHandle)?.alive {
             return Err(Error::BadHandle);
         }
+        if let Some(bound_ep) = self.notifications[nid as usize].bound_ep {
+            if bound_ep != ep_id {
+                let still_bound = self
+                    .endpoint(bound_ep)
+                    .is_some_and(|e| e.alive && e.bound_notif == Some(nid));
+                if still_bound {
+                    return Err(Error::Busy);
+                }
+            } else if self.endpoints[ep_id as usize].bound_notif == Some(nid) {
+                return Ok(());
+            }
+        }
         let old = self
             .endpoints
             .get_mut(ep_id as usize)
             .expect("validated endpoint")
             .bound_notif;
         if let Some(old) = old {
-            if let Some(n) = self.notifications.get_mut(old as usize) {
-                if n.bound_ep == Some(ep_id) {
-                    n.bound_ep = None;
+            if old != nid {
+                if let Some(n) = self.notifications.get_mut(old as usize) {
+                    if n.bound_ep == Some(ep_id) {
+                        n.bound_ep = None;
+                    }
                 }
             }
         }
@@ -1343,7 +1375,7 @@ impl IpcCore {
     }
 
     fn close_endpoint(&mut self, id: u64) {
-        let msgs = {
+        let (msgs, bound_notif) = {
             let ep = match self.endpoints.get_mut(id as usize) {
                 Some(e) => e,
                 None => return,
@@ -1354,7 +1386,7 @@ impl IpcCore {
             ep.alive = false;
             ep.recv_refs = 0;
             ep.pending_bits = 0;
-            ep.bound_notif = None;
+            let bound_notif = ep.bound_notif.take();
             for rec in ep.calls.iter_mut() {
                 if matches!(rec.state, CallState::Queued | CallState::Received) {
                     rec.state = CallState::Cancelled;
@@ -1362,8 +1394,15 @@ impl IpcCore {
                 }
             }
             let msgs: Vec<InFlight> = ep.queue.drain(..).collect();
-            msgs
+            (msgs, bound_notif)
         };
+        if let Some(nid) = bound_notif {
+            if let Some(n) = self.notifications.get_mut(nid as usize) {
+                if n.bound_ep == Some(id) {
+                    n.bound_ep = None;
+                }
+            }
+        }
         for m in msgs {
             self.release_caps(m.caps);
         }
