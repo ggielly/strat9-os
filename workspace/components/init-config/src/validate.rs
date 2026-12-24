@@ -68,6 +68,18 @@ pub fn validate_silo_with_allowlist(
         .ceiling()
         .expect("a family with an id always has a ceiling");
 
+    if let Some(bundle) = &def.oci_bundle {
+        if !bundle.starts_with('/') || bundle.contains("..") || bundle.bytes().any(|b| b == 0) {
+            return Err(Diagnostic::new(
+                def.line,
+                format!(
+                    "CONFIG ERROR: invalid oci_bundle path '{}' for silo {}, skipped\n",
+                    bundle, def.name
+                ),
+            ));
+        }
+    }
+
     let mode = match &def.mode {
         Ok(mode) => *mode,
         Err(raw) => {
