@@ -451,6 +451,27 @@ pub struct VmmIommuMap {
 static_assertions::assert_eq_size!(VmmIommuMap, [u8; 40]);
 static_assertions::const_assert_eq!(core::mem::align_of::<VmmIommuMap>(), 8);
 
+/// Maximum encoded snapshot size exchanged by the snapshot syscalls.
+pub const VMM_SNAPSHOT_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Snapshot format version carried in the stream header.
+pub const VMM_SNAPSHOT_FORMAT_VERSION: u32 = 1;
+
+/// Summary of a snapshot stream (introspection ABI).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmmSnapshotInfo {
+    pub abi_version: u32,
+    pub format_version: u32,
+    pub vcpu_count: u32,
+    pub flags: u32,
+    pub memory_bytes: u64,
+    pub device_bytes: u64,
+    pub total_bytes: u64,
+}
+
+static_assertions::assert_eq_size!(VmmSnapshotInfo, [u8; 40]);
+static_assertions::const_assert_eq!(core::mem::align_of::<VmmSnapshotInfo>(), 8);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,6 +488,7 @@ mod tests {
         assert_eq!(size_of::<VmmVcpuInfo>(), 32);
         assert_eq!(size_of::<VmmCpuidPolicy>(), 56);
         assert_eq!(size_of::<VmmIommuMap>(), 40);
+        assert_eq!(size_of::<VmmSnapshotInfo>(), 40);
     }
 
     #[test]
