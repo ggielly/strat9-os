@@ -1488,6 +1488,20 @@ pub fn sys_vmm_post_interrupt(vcpu_handle: u64, vector: u64) -> Result<u64, Sysc
     Ok(u64::from(delivered))
 }
 
+/// SYS_VMM_SET_APICV_HW (599): enables/disables opt-in hardware APICv.
+pub fn sys_vmm_set_apicv_hw(vcpu_handle: u64, enable: u64) -> Result<u64, SyscallError> {
+    let required = CapPermissions {
+        write: true,
+        ..CapPermissions::none()
+    };
+    let vcpu = vcpu_target(vcpu_handle, required)?;
+    match vm::set_apicv_hw(vcpu, enable != 0) {
+        Some(true) => Ok(0),
+        Some(false) => Err(SyscallError::NotSupported),
+        None => Err(SyscallError::NotFound),
+    }
+}
+
 /// SYS_VMM_APICV_INFO (597): reads the APICv diagnostics of a vCPU.
 pub fn sys_vmm_apicv_info(vcpu_handle: u64, out_ptr: u64) -> Result<u64, SyscallError> {
     let required = CapPermissions {
