@@ -1915,8 +1915,11 @@ pub const SYS_SILO_START_NAMED: usize = 813;
 /// - `launch_ptr`: pointer to a [`crate::data::SiloLaunch`] structure
 ///
 /// Applies while the silo is not running. The buffers stay owned by the
-/// caller and are copied into the kernel before the syscall returns. Returns
-/// `0` on success.
+/// caller and are copied into the kernel before the syscall returns. In
+/// addition to argv/env the structure carries `cwd`, the container `rootfs`
+/// prefix, UTS `hostname`/`domainname`, `uid`/`gid`, and an array of
+/// [`SiloMountDesc`](crate::data::SiloMountDesc) bind mounts (read-only bit
+/// 0). Returns `0` on success.
 pub const SYS_SILO_SET_LAUNCH: usize = 815;
 
 /// Destroy a silo and release everything it owns.

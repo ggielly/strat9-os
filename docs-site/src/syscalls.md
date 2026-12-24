@@ -550,7 +550,7 @@ Volumes are addressed in **512-byte sectors**, not byte offsets.
 | 811 | `SYS_SILO_ENTER_SANDBOX` | : | `0` | OK | Enter sandbox mode (irreversible) |
 | 812 | `SYS_SILO_RENAME` | `handle: u64, label_ptr, label_len` | `0` | OK | Rename a silo |
 | 814 | `SYS_SILO_DESTROY` | `handle: u64` | silo id | OK | Destroy a quiescent silo and free its module. Requires the silo admin capability |
-| 815 | `SYS_SILO_SET_LAUNCH` | `handle: u64, launch_ptr: u64` | `0` | OK | Configures `SiloLaunch { argv_ptr, argv_len, env_ptr, env_len, cwd_ptr, cwd_len }` for the next start. Editable/sandboxed checks like `SYS_SILO_CONFIG`; requires the silo admin capability |
+| 815 | `SYS_SILO_SET_LAUNCH` | `handle: u64, launch_ptr: u64` | `0` | OK | Configures `SiloLaunch` (128 bytes: argv/env buffers, `cwd`, container `rootfs`, UTS hostname/domainname, `uid`/`gid`, up to 32 `SiloMountDesc` bind mounts with read-only flag) for the next start. Editable/sandboxed checks like `SYS_SILO_CONFIG`; requires the silo admin capability |
 
 `SYS_SILO_UNVEIL` limits: path ≤ 1024 bytes, at most 128 unveil rules (`ENOBUFS` beyond that). Re-unveiling an existing path only ever **narrows** the rights.
 
