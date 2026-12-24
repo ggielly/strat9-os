@@ -33,11 +33,15 @@ pub fn cmd_nslookup(args: &[String]) -> Result<(), ShellError> {
         return Err(ShellError::InvalidArguments);
     }
     let domain = &args[0];
+    if !crate::shell::pure::valid_host_name(domain) {
+        shell_println!("nslookup: invalid domain name '{}'", domain);
+        return Err(ShellError::InvalidArguments);
+    }
 
     let dns = match vfs::open("/net/dns", OpenFlags::READ) {
         Ok(fd) => {
             let mut buf = [0u8; 128];
-            let n = vfs::read(fd, &mut buf).unwrap_or(0);
+            let n = vfs::read(fd, &mut buf).unwrap_or(0).min(buf.len());
             let _ = vfs::close(fd);
             let s = core::str::from_utf8(&buf[..n]).unwrap_or("").trim();
             String::from(s)
@@ -50,7 +54,7 @@ pub fn cmd_nslookup(args: &[String]) -> Result<(), ShellError> {
     match vfs::open(&resolve_path, OpenFlags::READ) {
         Ok(fd) => {
             let mut buf = [0u8; 256];
-            let n = vfs::read(fd, &mut buf).unwrap_or(0);
+            let n = vfs::read(fd, &mut buf).unwrap_or(0).min(buf.len());
             let _ = vfs::close(fd);
             if n > 0 {
                 let result = core::str::from_utf8(&buf[..n]).unwrap_or("(invalid)");

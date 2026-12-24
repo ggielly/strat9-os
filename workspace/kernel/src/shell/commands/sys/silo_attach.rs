@@ -51,6 +51,9 @@ pub(super) fn cmd_silo_attach(args: &[String]) -> Result<(), ShellError> {
     };
 
     loop {
+        if crate::shell::is_interrupted() {
+            break;
+        }
         if let Some(ch) = crate::arch::keyboard::read_char() {
             if ch == b'q' || ch == 0x03 || ch == 0x1B {
                 break;

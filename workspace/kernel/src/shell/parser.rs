@@ -381,11 +381,29 @@ mod tests {
         assert_eq!(cmd.args, ["a|b;>", "", "a b"]);
     }
     #[test]
+    fn assignment_keeps_utf8_values_and_first_equals() {
+        let Token::Word(word) = lex("set X='é=a b'").unwrap().pop().unwrap() else {
+            panic!("word expected");
+        };
+        let (key, value) = word.assignment().expect("assignment");
+        assert_eq!(key, "X");
+        assert_eq!(value.literal(), "é=a b");
+        let Token::Word(bad) = lex("set 1X=é").unwrap().pop().unwrap() else {
+            panic!("word expected");
+        };
+        assert!(bad.assignment().is_none());
+    }
+
+    #[test]
     fn expansion_cannot_inject_operators_and_single_quotes_are_literal() {
         let p = parse_pipeline("echo $X '$X'").unwrap();
-        let cmd = p.stages[0]
-            .command
-            .resolve(|text| text.replace("$X", "é | reboot"));
+        let cmd = p.stages[0].command.resolve(|name| {
+            if name == "X" {
+                String::from("é | reboot")
+            } else {
+                String::from(name)
+            }
+        });
         assert_eq!(p.stages.len(), 1);
         assert_eq!(cmd.args, ["é | reboot", "$X"]);
     }

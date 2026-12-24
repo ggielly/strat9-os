@@ -54,6 +54,8 @@ pub fn cmd_shutdown(_args: &[String]) -> Result<(), ShellError> {
 
     shell_println!("[shutdown] Powering off...");
     unsafe {
+        // SAFETY: ring-0 shell task; interrupts are disabled before writing the
+        // ACPI power-off ports and halting forever.
         crate::arch::cli();
         // QEMU/Bochs ACPI shutdown
         crate::arch::io::outw(0x604, 0x2000);

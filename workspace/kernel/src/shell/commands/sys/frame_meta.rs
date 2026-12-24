@@ -27,17 +27,18 @@ use alloc::string::String;
 
 /// `frame-meta <phys_hex>` : print generation, guard bits, and vtable bits for one physical frame.
 pub fn cmd_frame_meta(args: &[String]) -> Result<(), ShellError> {
-    if args.len() < 2 {
+    let Some(raw) = args.first() else {
         shell_println!("Usage: frame-meta <phys_hex>");
         return Ok(());
+    };
+    if args.len() > 1 {
+        shell_println!("Usage: frame-meta <phys_hex>");
+        return Err(ShellError::InvalidArguments);
     }
-
-    let raw = args[1].as_str();
-    let hex = raw
-        .strip_prefix("0x")
-        .or_else(|| raw.strip_prefix("0X"))
-        .unwrap_or(raw);
-    let addr = u64::from_str_radix(hex, 16).map_err(|_| ShellError::InvalidArguments)?;
+    let Some(addr) = crate::shell::pure::parse_hex_u64(raw) else {
+        shell_println!("frame-meta: invalid physical address '{}'", raw);
+        return Err(ShellError::InvalidArguments);
+    };
 
     let (gen, guard, vtab) = memory::frame_meta_debug_snapshot(PhysAddr::new(addr));
     shell_println!(

@@ -132,8 +132,9 @@ impl KernelLogBuffer {
 
     fn push(&mut self, msg: &str) {
         let tick = crate::process::scheduler::ticks();
-        let bytes = msg.as_bytes();
-        let copy_len = core::cmp::min(bytes.len(), 120);
+        let truncated = crate::shell::pure::truncate_utf8(msg, 120);
+        let bytes = truncated.as_bytes();
+        let copy_len = bytes.len();
         let idx = (self.head + self.count) % KLOG_CAPACITY;
         if self.count < KLOG_CAPACITY {
             self.count += 1;
@@ -157,27 +158,30 @@ pub fn klog_write(msg: &str) {
 }
 
 pub(super) fn cmd_dmesg_impl(args: &[String]) -> Result<(), ShellError> {
-    let limit: usize = if !args.is_empty() {
-        args[0].parse().unwrap_or(50)
-    } else {
-        50
+    if args.len() > 1 {
+        shell_println!("Usage: dmesg [count]");
+        return Err(ShellError::InvalidArguments);
+    }
+    let limit: usize = match args.first() {
+        None => 50,
+        Some(arg) => match crate::shell::pure::parse_positive_count(arg) {
+            Some(count) => count,
+            None => {
+                shell_println!("dmesg: invalid count '{}' (want a positive number)", arg);
+                return Err(ShellError::InvalidArguments);
+            }
+        },
     };
 
     let log = KLOG.lock();
-    let entries: alloc::vec::Vec<_> = log.iter().collect();
-    let start = if entries.len() > limit {
-        entries.len() - limit
-    } else {
-        0
-    };
-    let hz = crate::arch::timer::TIMER_HZ;
-
-    if entries.is_empty() {
+    if log.count == 0 {
         shell_println!("(kernel log empty)");
         return Ok(());
     }
+    let shown = limit.min(log.count);
+    let hz = crate::arch::timer::TIMER_HZ.max(1);
 
-    for entry in &entries[start..] {
+    for entry in log.iter().skip(log.count - shown) {
         let secs = entry.tick / hz;
         let cs = (entry.tick % hz) * 100 / hz;
         let text = core::str::from_utf8(&entry.data[..entry.len as usize]).unwrap_or("???");
@@ -187,15 +191,14 @@ pub(super) fn cmd_dmesg_impl(args: &[String]) -> Result<(), ShellError> {
 }
 
 pub(super) fn cmd_echo_impl(args: &[String]) -> Result<(), ShellError> {
-    let mut first = true;
-    for arg in args {
-        if !first {
-            crate::shell_print!(" ");
+    let mut out = String::new();
+    for (i, arg) in args.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
         }
-        crate::shell_print!("{}", arg);
-        first = false;
+        out.push_str(arg);
     }
-    shell_println!("");
+    shell_println!("{}", out);
     Ok(())
 }
 
@@ -234,11 +237,11 @@ pub(super) fn cmd_grep_impl(args: &[String]) -> Result<(), ShellError> {
             shell_println!("grep: cannot open '{}'", path);
             ShellError::ExecutionFailed
         })?;
-        let d = match vfs::read_all(fd) {
+        let d = match crate::shell::read_fd_limited(fd, crate::shell::MAX_SHELL_READ_BYTES) {
             Ok(d) => d,
             Err(_) => {
                 let _ = vfs::close(fd);
-                shell_println!("grep: cannot read '{}'", path);
+                shell_println!("grep: cannot read '{}' (or file too large)", path);
                 return Err(ShellError::ExecutionFailed);
             }
         };
@@ -249,13 +252,14 @@ pub(super) fn cmd_grep_impl(args: &[String]) -> Result<(), ShellError> {
         return Err(ShellError::InvalidArguments);
     };
 
-    let text = core::str::from_utf8(&data).unwrap_or("");
+    let text = String::from_utf8_lossy(&data);
     let mut found = 0u32;
     for line in text.split('\n') {
         if is_interrupted() {
             shell_println!("(grep cancelled after {} matches)", found);
             return Ok(());
         }
+        let line = line.strip_suffix('\r').unwrap_or(line);
         if line.contains(pattern) {
             shell_println!("{}", line);
             found += 1;
