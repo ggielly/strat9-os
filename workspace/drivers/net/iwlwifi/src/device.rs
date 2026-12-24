@@ -69,6 +69,9 @@ impl Default for WifiStats {
     }
 }
 
+/// Maximum decrypted frames buffered for `receive_eth()`.
+const MAX_RX_ETH_QUEUE: usize = 64;
+
 pub struct WifiDevice<B: Bus> {
     pub transport: IwlTransport<B>,
     pub cfg: WifiConfig,
@@ -197,7 +200,11 @@ impl<B: Bus> WifiDevice<B> {
         match pkt.cmd {
             cmd::CMD_REPLY_RX_MPDU => {
                 self.stats.rx_80211 += 1;
-                let Some(mpdu) = strip_rx_mpdu(&payload[..pkt.payload_len]) else {
+                let Some(payload) = payload.get(..pkt.payload_len) else {
+                    self.stats.rx_dropped += 1;
+                    return;
+                };
+                let Some(mpdu) = strip_rx_mpdu(payload) else {
                     self.stats.rx_dropped += 1;
                     return;
                 };
@@ -263,11 +270,35 @@ impl<B: Bus> WifiDevice<B> {
         if !is_data {
             return;
         }
+        if frame.len() < 24 {
+            self.stats.rx_dropped += 1;
+            return;
+        }
+
+        // Policy check: data frames must come from our BSS (FromDS/ToDS
+        // address matching) and, once keys are installed, must be CCMP
+        // protected unless they are EAPOL-Key handshake frames.
+        if let Some(bss) = self.mlme.bss {
+            let to_ds = fc & dot11::FCTL_TO_DS != 0;
+            let from_ds = fc & dot11::FCTL_FROM_DS != 0;
+            let addr_ok = if from_ds && !to_ds {
+                &frame[10..16] == &bss.bssid
+            } else if to_ds && !from_ds {
+                &frame[4..10] == &bss.bssid
+            } else {
+                false
+            };
+            if !addr_ok {
+                self.stats.rx_dropped += 1;
+                return;
+            }
+        }
 
         // Protected frames: CCMP-decrypt with the pairwise TK.
         let mut owned = frame.to_vec();
         let hdr_len = dot11::header_len(fc);
-        if fc & dot11::FCTL_PROTECTED != 0 {
+        let protected = fc & dot11::FCTL_PROTECTED != 0;
+        if protected {
             if !self.mlme.is_connected() {
                 self.stats.rx_dropped += 1;
                 return;
@@ -283,7 +314,14 @@ impl<B: Bus> WifiDevice<B> {
             }
         }
 
-        if crate::mlme::extract_eapol(&owned).is_some() {
+        let is_eapol = crate::mlme::extract_eapol(&owned).is_some();
+        if !protected && self.mlme.is_connected() && !is_eapol {
+            // Unprotected data injection after WPA2 installation.
+            self.stats.rx_dropped += 1;
+            return;
+        }
+
+        if is_eapol {
             self.stats.eapol += 1;
             let snonce = self.make_snonce();
             match self.mlme.on_mgmt(&owned, &self.cfg, &snonce) {
@@ -302,6 +340,10 @@ impl<B: Bus> WifiDevice<B> {
             return;
         }
         if let Some(eth) = dot11::data_to_ethernet(&owned) {
+            if self.rx_eth.len() >= MAX_RX_ETH_QUEUE {
+                self.stats.rx_dropped += 1;
+                return;
+            }
             self.rx_eth.push_back(eth);
         }
     }
@@ -432,18 +474,23 @@ impl<B: Bus> WifiDevice<B> {
     }
 
     /// Pop one decrypted Ethernet frame for the IP stack.
+    ///
+    /// Leaves the frame queued (returns `None`) when `out` is too small so a
+    /// caller can retry with a larger buffer without losing the packet.
     pub fn receive_eth(&mut self, out: &mut [u8]) -> Option<usize> {
-        let frame = self.rx_eth.pop_front()?;
+        let frame = self.rx_eth.front()?;
         if frame.len() > out.len() {
             return None;
         }
-        out[..frame.len()].copy_from_slice(&frame);
-        Some(frame.len())
+        out[..frame.len()].copy_from_slice(frame);
+        let len = frame.len();
+        self.rx_eth.pop_front();
+        Some(len)
     }
 
     /// Send one Ethernet II frame to the AP, adding CCMP when associated.
     pub fn transmit_eth(&mut self, frame: &[u8]) -> bool {
-        if frame.len() < 14 || !self.mlme.is_connected() {
+        if frame.len() < 14 || frame.len() > net_core::MTU || !self.mlme.is_connected() {
             return false;
         }
         let Some(bss) = self.mlme.bss else {
@@ -474,7 +521,9 @@ impl<B: Bus> WifiDevice<B> {
     pub fn next_pn(&mut self) -> [u8; 6] {
         let pn = self.tx_pn;
         let mut carry = 1u16;
-        for byte in self.tx_pn.iter_mut() {
+        // PN is transmitted big-endian in the nonce (`pn[0]` = PN5 MSB),
+        // so increment from the least significant byte `pn[5]` upward.
+        for byte in self.tx_pn.iter_mut().rev() {
             let v = *byte as u16 + carry;
             *byte = v as u8;
             carry = v >> 8;
@@ -526,5 +575,68 @@ mod tests {
             u16::from_le_bytes([mpdu[0], mpdu[1]]),
             FC_TYPE_MGMT | FC_SUBTYPE_BEACON
         );
+    }
+
+    struct DummyBus;
+    impl Bus for DummyBus {
+        fn read32(&self, _offset: u32) -> u32 {
+            0
+        }
+        fn write32(&self, _offset: u32, _value: u32) {}
+        fn alloc_dma(&self, _size: usize) -> Option<nic_buffers::DmaRegion> {
+            None
+        }
+    }
+
+    fn make_device() -> WifiDevice<DummyBus> {
+        let transport = IwlTransport::new(DummyBus);
+        WifiDevice::new(transport, WifiConfig::default(), Some([1; 6]))
+    }
+
+    #[test]
+    fn receive_eth_keeps_frame_when_buffer_too_small() {
+        let mut dev = make_device();
+        dev.rx_eth.push_back(alloc::vec![1, 2, 3, 4]);
+        let mut small = [0u8; 2];
+        assert!(dev.receive_eth(&mut small).is_none());
+        assert_eq!(dev.rx_eth.len(), 1, "packet must not be lost");
+        let mut out = [0u8; 8];
+        assert_eq!(dev.receive_eth(&mut out), Some(4));
+        assert_eq!(&out[..4], &[1, 2, 3, 4]);
+        assert!(dev.rx_eth.is_empty());
+    }
+
+    #[test]
+    fn next_pn_increments_little_endian_counter() {
+        let mut dev = make_device();
+        assert_eq!(dev.next_pn(), [0, 0, 0, 0, 0, 1]);
+        assert_eq!(dev.next_pn(), [0, 0, 0, 0, 0, 2]);
+        dev.tx_pn = [0, 0, 0, 0, 0, 0xff];
+        assert_eq!(dev.next_pn(), [0, 0, 0, 0, 0, 0xff]);
+        assert_eq!(dev.next_pn(), [0, 0, 0, 0, 1, 0]);
+    }
+
+    #[test]
+    fn unprotected_data_after_wpa2_is_dropped() {
+        let mut dev = make_device();
+        dev.mlme.bss = Some(dot11::BssInfo {
+            bssid: [2; 6],
+            ..Default::default()
+        });
+        dev.mlme.state = MlmeState::Connected;
+        dev.mlme.keys_installed = true;
+
+        let mut frame = alloc::vec::Vec::new();
+        frame.extend_from_slice(&(dot11::FC_TYPE_DATA | dot11::FCTL_FROM_DS).to_le_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(&[1; 6]); // A1 = STA
+        frame.extend_from_slice(&[2; 6]); // A2 = BSSID
+        frame.extend_from_slice(&[3; 6]); // A3 = SA
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(&dot11::LLC_SNAP);
+        frame.extend_from_slice(&[0x08, 0x00, 1, 2, 3, 4]);
+        dev.handle_mpdu(&frame);
+        assert!(dev.rx_eth.is_empty());
+        assert_eq!(dev.stats.rx_dropped, 1);
     }
 }
