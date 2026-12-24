@@ -62,9 +62,10 @@ Async I/O: `io_uring_setup` (425), `io_uring_enter` (426) and
 READ/WRITE/READV/WRITEV/FSYNC/CLOSE/POLL_ADD/SENDMSG/RECVMSG/SEND/RECV
 completions and queued TIMEOUT delivery (with `min_complete` waiting on the
 next timeout).
-Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream), `bind`, `connect`,
-`listen`, `accept`, `accept4`, `sendto`, `recvfrom`, `socketpair` (AF_UNIX
-stream, in-memory buffers), `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg`,
+Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket), `bind`,
+`connect`, `listen`, `accept`, `accept4`, `sendto`, `recvfrom`, `socketpair`
+(AF_UNIX stream/dgram/seqpacket, in-memory queues), `sendmsg`, `recvmsg`,
+`sendmmsg`, `recvmmsg`,
 `getsockname`, `getpeername`,
 `setsockopt`, `getsockopt`, `shutdown`, `epoll_create`, `epoll_create1`,
 `epoll_ctl`, `epoll_wait`, `epoll_pwait`, `epoll_pwait2`.
@@ -79,23 +80,30 @@ stream, in-memory buffers), `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg`,
   `/net/udp/connect/<ip>/<port>` and ephemeral `/net/udp/send/<ip>/<port>`
   (read on a bound UDP handle strips the 19-byte datagram header).
 - `sendmsg`/`recvmsg` coalesce/scatter iovecs, honour `msg_name`, and decode/
-  encode `SCM_RIGHTS` control data (`SOL_SOCKET`/`SCM_RIGHTS`) transferring
-  VFS open files or `AF_UNIX` sockets with `MSG_CMSG_CLOEXEC`/`MSG_CTRUNC`.
-- `AF_UNIX` `SOCK_STREAM` supports pathname and abstract (leading-NUL) addresses
-  for `bind`/`listen`/`connect`/`accept`: bindings are validated through the
-  silo unveil path policy, scoped by IPC namespace, and removed on close.
-- `socketpair(AF_UNIX, SOCK_STREAM)` uses two in-memory directional buffers
-  stored in the two slots (no VFS fds beyond the fd placeholders); both
-  endpoints support `SCM_RIGHTS`.
+  encode `SCM_RIGHTS` (`SOL_SOCKET`/`SCM_RIGHTS`, transferring VFS open files
+  or `AF_UNIX` sockets with `MSG_CMSG_CLOEXEC`/`MSG_CTRUNC`) and
+  `SCM_CREDENTIALS` (`struct ucred` pid/uid/gid) in one combined control buffer.
+- `SO_PASSCRED` (`setsockopt`/`getsockopt`) enables automatic sender credential
+  delivery; explicit `SCM_CREDENTIALS` is accepted from `sendmsg`.
+- `AF_UNIX` `SOCK_STREAM`/`SOCK_SEQPACKET` support pathname and abstract
+  (leading-NUL) addresses for `bind`/`listen`/`connect`/`accept`: bindings are
+  validated through the silo unveil path policy, scoped by IPC namespace, and
+  removed on close.
+- `AF_UNIX` `SOCK_DGRAM` supports pathname/abstract `bind`, `sendto`/`sendmsg`
+  destinations, `connect` + `write`/`send`, and `recvfrom`/`recvmsg` source
+  paths; `SOCK_SEQPACKET` preserves message boundaries across connected pairs.
+- `socketpair(AF_UNIX, ...)` supports stream, datagram and seqpacket modes over
+  in-memory directional queues stored in the two slots (no VFS fds beyond the
+  fd placeholders).
 - `/net` paths go through the silo unveil policy. `poll` and epoll report
   socket readiness optimistically; `epoll_wait` returns immediately (0 when
   nothing is ready) and ignores timeouts.
 
 ### Not covered yet
 
-- **Sockets**: `AF_UNIX` `SOCK_DGRAM`/`SOCK_SEQPACKET` and `SCM_CREDENTIALS`,
-  blocking `epoll_wait`/`recvmmsg` timeouts, and per-message `MSG_WAITFORONE`
-  semantics beyond switching subsequent iterations to nonblocking. `sendmmsg`/`recvmmsg`
+- **Sockets**: `AF_UNIX` `SOCK_RAW`/`SCM_SECURITY`, `SO_PEERCRED`, blocking
+  `epoll_wait`/`recvmmsg` timeouts, and per-message `MSG_WAITFORONE` semantics
+  beyond switching subsequent iterations to nonblocking. `sendmmsg`/`recvmmsg`
   iterate the existing `sendmsg`/`recvmsg` paths and fill `msg_len`.
   `connect` waits up to 5s for ESTABLISHED via `/net/tcp/connections` when that
   info file is available (and returns `ECONNREFUSED` on CLOSED); without it it
@@ -162,7 +170,7 @@ stream, in-memory buffers), `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg`,
 - **Known remaining gaps**: real user/cgroup/time namespace backends and
   network namespace backend (fail-closed `/net` only), full cgroup hierarchy,
   seccomp strict/trace/trap/user-notification actions, and `AF_UNIX`
-  datagram/seqpacket sockets.
+  `SOCK_RAW`/`SCM_SECURITY`/`SO_PEERCRED`.
 
 ## Container namespace (per silo)
 

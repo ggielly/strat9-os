@@ -997,6 +997,10 @@ pub const SOCKADDR_UN_MAX_LEN: usize = 110;
 pub const SOL_SOCKET_LEVEL: u32 = 1;
 /// `SCM_RIGHTS` control-message type.
 pub const SCM_RIGHTS_TYPE: u32 = 1;
+/// `SCM_CREDENTIALS` control-message type.
+pub const SCM_CREDENTIALS_TYPE: u32 = 2;
+/// `SO_PASSCRED` socket option (level `SOL_SOCKET`).
+pub const SO_PASSCRED: u64 = 16;
 /// Truncated ancillary-data flag.
 pub const MSG_CTRUNC_FLAG: u32 = 0x08;
 
@@ -1120,6 +1124,97 @@ pub fn encode_scm_rights(fds: &[i32], out: &mut [u8]) -> Option<usize> {
         let off = 16 + index * 4;
         out[off..off + 4].copy_from_slice(&fd.to_ne_bytes());
     }
+    Some(aligned)
+}
+
+/// `struct ucred` carried by `SCM_CREDENTIALS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScmCredentials {
+    pub pid: i32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+/// Parses all supported control messages (`SCM_RIGHTS` and
+/// `SCM_CREDENTIALS`) in one pass. Returns `None` for malformed buffers.
+pub fn parse_scm_control(
+    raw: &[u8],
+    fds_out: &mut [i32],
+) -> Option<(usize, Option<ScmCredentials>)> {
+    let mut count = 0usize;
+    let mut creds: Option<ScmCredentials> = None;
+    let mut offset = 0usize;
+    while offset + 16 <= raw.len() {
+        let cmsg_len = u64::from_le_bytes([
+            raw[offset],
+            raw[offset + 1],
+            raw[offset + 2],
+            raw[offset + 3],
+            raw[offset + 4],
+            raw[offset + 5],
+            raw[offset + 6],
+            raw[offset + 7],
+        ]) as usize;
+        if cmsg_len < 16 || offset.checked_add(cmsg_len)? > raw.len() {
+            return None;
+        }
+        let level = u32::from_le_bytes([
+            raw[offset + 8],
+            raw[offset + 9],
+            raw[offset + 10],
+            raw[offset + 11],
+        ]);
+        let typ = u32::from_le_bytes([
+            raw[offset + 12],
+            raw[offset + 13],
+            raw[offset + 14],
+            raw[offset + 15],
+        ]);
+        if level == SOL_SOCKET_LEVEL {
+            let data = &raw[offset + 16..offset + cmsg_len];
+            if typ == SCM_RIGHTS_TYPE {
+                if data.len() % 4 != 0 {
+                    return None;
+                }
+                for chunk in data.chunks_exact(4) {
+                    let fd = i32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    if fd < 0 || count >= fds_out.len() {
+                        return None;
+                    }
+                    fds_out[count] = fd;
+                    count += 1;
+                }
+            } else if typ == SCM_CREDENTIALS_TYPE {
+                if data.len() != 12 {
+                    return None;
+                }
+                let pid = i32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                let uid = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+                let gid = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
+                creds = Some(ScmCredentials { pid, uid, gid });
+            }
+        }
+        let aligned = (cmsg_len + 7) & !7;
+        offset = offset.checked_add(aligned)?;
+    }
+    Some((count, creds))
+}
+
+/// Encodes one `SCM_CREDENTIALS` control message into `out`, returning its
+/// aligned byte length (32).
+pub fn encode_scm_credentials(cred: &ScmCredentials, out: &mut [u8]) -> Option<usize> {
+    let cmsg_len = 16usize + 12;
+    let aligned = (cmsg_len + 7) & !7;
+    if out.len() < aligned {
+        return None;
+    }
+    out[..aligned].fill(0);
+    out[0..8].copy_from_slice(&(cmsg_len as u64).to_le_bytes());
+    out[8..12].copy_from_slice(&SOL_SOCKET_LEVEL.to_le_bytes());
+    out[12..16].copy_from_slice(&SCM_CREDENTIALS_TYPE.to_le_bytes());
+    out[16..20].copy_from_slice(&cred.pid.to_le_bytes());
+    out[20..24].copy_from_slice(&cred.uid.to_le_bytes());
+    out[24..28].copy_from_slice(&cred.gid.to_le_bytes());
     Some(aligned)
 }
 
@@ -2182,6 +2277,39 @@ mod tests {
         assert!(parse_scm_rights(&buf[..24], &mut out).is_none()); // non-multiple fd bytes
         let mut short = [0u8; 8];
         assert!(encode_scm_rights(&[1, 2], &mut short).is_none());
+    }
+
+    #[test]
+    fn scm_credentials_and_control_roundtrip() {
+        let cred = ScmCredentials {
+            pid: 1234,
+            uid: 1000,
+            gid: 1001,
+        };
+        let mut buf = [0u8; 64];
+        let len = encode_scm_credentials(&cred, &mut buf).unwrap();
+        assert_eq!(len, 32);
+        assert_eq!(SO_PASSCRED, 16);
+        let mut fds = [0i32; 4];
+        let (count, parsed) = parse_scm_control(&buf[..len], &mut fds).unwrap();
+        assert_eq!(count, 0);
+        assert_eq!(parsed, Some(cred));
+
+        let mut combined = [0u8; 64];
+        let rlen = encode_scm_rights(&[7], &mut combined).unwrap();
+        let clen = encode_scm_credentials(&cred, &mut combined[rlen..]).unwrap();
+        assert_eq!(clen, 32);
+        let (count, parsed) = parse_scm_control(&combined[..rlen + clen], &mut fds).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(fds[0], 7);
+        assert_eq!(parsed, Some(cred));
+
+        let mut malformed = [0u8; 32];
+        let len = encode_scm_credentials(&cred, &mut malformed).unwrap();
+        let (_, parsed) = parse_scm_control(&malformed[..len], &mut fds).unwrap();
+        assert_eq!(parsed, Some(cred));
+        malformed[0..8].copy_from_slice(&20u64.to_le_bytes());
+        assert!(parse_scm_control(&malformed[..24], &mut fds).is_none());
     }
 
     #[test]

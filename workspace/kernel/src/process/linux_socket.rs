@@ -33,6 +33,7 @@ use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::{sync::SpinLock, syscall::error::SyscallError, vfs::OpenFile};
+use strat9_abi::linux::ScmCredentials;
 
 /// Socket type requested by `socket(2)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +44,10 @@ pub enum SocketKind {
     Datagram,
     /// `AF_UNIX`/`SOCK_STREAM` connected pair (pipe-backed).
     UnixStream,
+    /// `AF_UNIX`/`SOCK_DGRAM` packet socket.
+    UnixDatagram,
+    /// `AF_UNIX`/`SOCK_SEQPACKET` connection-oriented packet socket.
+    UnixSeqpacket,
 }
 
 /// Lifecycle of a Linux socket slot.
@@ -63,6 +68,8 @@ pub struct UnixStreamInner {
     data: SpinLock<Vec<u8>>,
     eof: AtomicBool,
     rights: SpinLock<Vec<Vec<UnixFd>>>,
+    creds: SpinLock<Vec<ScmCredentials>>,
+    passcred: AtomicBool,
 }
 
 impl core::fmt::Debug for UnixStreamInner {
@@ -80,6 +87,8 @@ impl UnixStreamInner {
             data: SpinLock::new(Vec::new()),
             eof: AtomicBool::new(false),
             rights: SpinLock::new(Vec::new()),
+            creds: SpinLock::new(Vec::new()),
+            passcred: AtomicBool::new(false),
         })
     }
 
@@ -138,6 +147,113 @@ impl UnixStreamInner {
             Some(rights.remove(0))
         }
     }
+
+    pub fn push_creds(&self, creds: ScmCredentials) {
+        self.creds.lock().push(creds);
+    }
+
+    pub fn pop_creds(&self) -> Option<ScmCredentials> {
+        let mut creds = self.creds.lock();
+        if creds.is_empty() {
+            None
+        } else {
+            Some(creds.remove(0))
+        }
+    }
+
+    pub fn set_passcred(&self, enabled: bool) {
+        self.passcred.store(enabled, Ordering::Release);
+    }
+
+    pub fn passcred(&self) -> bool {
+        self.passcred.load(Ordering::Acquire)
+    }
+}
+
+/// Maximum queued payload bytes and message count for a packet `AF_UNIX` queue.
+pub const UNIX_PACKET_QUEUE_MAX_BYTES: usize = 1_048_576;
+pub const UNIX_PACKET_QUEUE_MAX_MSGS: usize = 256;
+
+/// One datagram/seqpacket message in an `AF_UNIX` packet queue.
+#[derive(Clone)]
+pub struct UnixPacket {
+    pub data: Vec<u8>,
+    pub rights: Vec<UnixFd>,
+    pub creds: Option<ScmCredentials>,
+    pub source: Option<String>,
+}
+
+/// One direction of a packet-mode `AF_UNIX` socket pair / connection.
+pub struct UnixPacketQueue {
+    queue: SpinLock<Vec<UnixPacket>>,
+    eof: AtomicBool,
+    passcred: AtomicBool,
+}
+
+impl core::fmt::Debug for UnixPacketQueue {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("UnixPacketQueue")
+            .field("pending", &self.has_pending())
+            .field("eof", &self.is_eof())
+            .finish()
+    }
+}
+
+impl UnixPacketQueue {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            queue: SpinLock::new(Vec::new()),
+            eof: AtomicBool::new(false),
+            passcred: AtomicBool::new(false),
+        })
+    }
+
+    pub fn push(&self, packet: UnixPacket) -> bool {
+        let mut queue = self.queue.lock();
+        if queue.len() >= UNIX_PACKET_QUEUE_MAX_MSGS {
+            return false;
+        }
+        let total = queue
+            .iter()
+            .fold(0usize, |acc, item| acc.saturating_add(item.data.len()));
+        if total.saturating_add(packet.data.len()) > UNIX_PACKET_QUEUE_MAX_BYTES {
+            return false;
+        }
+        if queue.try_reserve(1).is_err() {
+            return false;
+        }
+        queue.push(packet);
+        true
+    }
+
+    pub fn pop(&self) -> Option<UnixPacket> {
+        let mut queue = self.queue.lock();
+        if queue.is_empty() {
+            None
+        } else {
+            Some(queue.remove(0))
+        }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.queue.lock().is_empty()
+    }
+
+    pub fn close(&self) {
+        self.eof.store(true, Ordering::Release);
+    }
+
+    pub fn is_eof(&self) -> bool {
+        self.eof.load(Ordering::Acquire)
+    }
+
+    pub fn set_passcred(&self, enabled: bool) {
+        self.passcred.store(enabled, Ordering::Release);
+    }
+
+    pub fn passcred(&self) -> bool {
+        self.passcred.load(Ordering::Acquire)
+    }
 }
 
 /// File object transferred through an `AF_UNIX` SCM_RIGHTS message.
@@ -154,6 +270,7 @@ pub struct UnixListener {
     pub path: String,
     pub listening: AtomicBool,
     pub pending: SpinLock<Vec<(Arc<UnixStreamInner>, Arc<UnixStreamInner>)>>,
+    pub pending_packets: SpinLock<Vec<(Arc<UnixPacketQueue>, Arc<UnixPacketQueue>)>>,
 }
 
 impl core::fmt::Debug for UnixListener {
@@ -171,6 +288,7 @@ impl UnixListener {
             path,
             listening: AtomicBool::new(false),
             pending: SpinLock::new(Vec::new()),
+            pending_packets: SpinLock::new(Vec::new()),
         })
     }
 
@@ -198,6 +316,84 @@ impl UnixListener {
     pub fn has_pending(&self) -> bool {
         !self.pending.lock().is_empty()
     }
+
+    pub fn push_packet(&self, pair: (Arc<UnixPacketQueue>, Arc<UnixPacketQueue>)) {
+        self.pending_packets.lock().push(pair);
+    }
+
+    pub fn pop_packet(&self) -> Option<(Arc<UnixPacketQueue>, Arc<UnixPacketQueue>)> {
+        let mut pending = self.pending_packets.lock();
+        if pending.is_empty() {
+            None
+        } else {
+            Some(pending.remove(0))
+        }
+    }
+
+    pub fn has_pending_packet(&self) -> bool {
+        !self.pending_packets.lock().is_empty()
+    }
+}
+
+/// Pathname `AF_UNIX` `SOCK_DGRAM` binding.
+pub struct UnixDatagramEndpoint {
+    pub path: String,
+    pub queue: Arc<UnixPacketQueue>,
+}
+
+impl core::fmt::Debug for UnixDatagramEndpoint {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("UnixDatagramEndpoint")
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
+impl UnixDatagramEndpoint {
+    pub fn new(path: String) -> Arc<Self> {
+        Arc::new(Self {
+            path,
+            queue: UnixPacketQueue::new(),
+        })
+    }
+}
+
+/// Pathname `AF_UNIX` datagram bindings, scoped by IPC namespace key.
+static UNIX_DGRAM_PATHS: SpinLock<BTreeMap<(u32, String), Arc<UnixDatagramEndpoint>>> =
+    SpinLock::new(BTreeMap::new());
+
+pub fn unix_dgram_bind_path(
+    key: u32,
+    path: &str,
+    endpoint: Arc<UnixDatagramEndpoint>,
+) -> Result<(), SyscallError> {
+    let mut map = UNIX_DGRAM_PATHS.lock();
+    let stream_map = UNIX_PATHS.lock();
+    if map.contains_key(&(key, String::from(path)))
+        || stream_map.contains_key(&(key, String::from(path)))
+    {
+        return Err(SyscallError::AlreadyExists);
+    }
+    map.insert((key, String::from(path)), endpoint);
+    Ok(())
+}
+
+pub fn unix_dgram_lookup_path(key: u32, path: &str) -> Option<Arc<UnixDatagramEndpoint>> {
+    UNIX_DGRAM_PATHS
+        .lock()
+        .get(&(key, String::from(path)))
+        .cloned()
+}
+
+pub fn unix_dgram_unbind_path(key: u32, path: &str, endpoint: &Arc<UnixDatagramEndpoint>) {
+    let mut map = UNIX_DGRAM_PATHS.lock();
+    let remove = map
+        .get(&(key, String::from(path)))
+        .map(|current| Arc::ptr_eq(current, endpoint))
+        .unwrap_or(false);
+    if remove {
+        map.remove(&(key, String::from(path)));
+    }
 }
 
 /// Pathname `AF_UNIX` bindings, scoped by IPC namespace key.
@@ -209,8 +405,11 @@ pub fn unix_bind_path(
     path: &str,
     listener: Arc<UnixListener>,
 ) -> Result<(), SyscallError> {
+    let dgram_map = UNIX_DGRAM_PATHS.lock();
     let mut map = UNIX_PATHS.lock();
-    if map.contains_key(&(key, String::from(path))) {
+    if map.contains_key(&(key, String::from(path)))
+        || dgram_map.contains_key(&(key, String::from(path)))
+    {
         return Err(SyscallError::AlreadyExists);
     }
     map.insert((key, String::from(path)), listener);
@@ -243,6 +442,12 @@ pub struct LinuxSocket {
     pub unix_read: Option<Arc<UnixStreamInner>>,
     /// Write direction of a Unix stream pair (data read by the peer).
     pub unix_write: Option<Arc<UnixStreamInner>>,
+    /// Read direction of a Unix packet pair (data written by the peer).
+    pub unix_packet_read: Option<Arc<UnixPacketQueue>>,
+    /// Write direction of a Unix packet pair (data read by the peer).
+    pub unix_packet_write: Option<Arc<UnixPacketQueue>>,
+    /// Pathname-bound datagram endpoint state (for close cleanup).
+    pub unix_dgram: Option<Arc<UnixDatagramEndpoint>>,
     /// Listener state for a pathname-bound `AF_UNIX` socket.
     pub unix_listener: Option<Arc<UnixListener>>,
     /// Bound/connected pathname for `getsockname`/close cleanup.
@@ -259,6 +464,8 @@ pub struct LinuxSocket {
     pub nonblock: bool,
     /// `FD_CLOEXEC` requested on the socket.
     pub cloexec: bool,
+    /// `SO_PASSCRED` socket option.
+    pub passcred: bool,
 }
 
 impl LinuxSocket {
@@ -269,6 +476,9 @@ impl LinuxSocket {
             real_fd: None,
             unix_read: None,
             unix_write: None,
+            unix_packet_read: None,
+            unix_packet_write: None,
+            unix_dgram: None,
             unix_listener: None,
             unix_path: None,
             unix_peer_path: None,
@@ -277,6 +487,7 @@ impl LinuxSocket {
             peer_port: 0,
             nonblock,
             cloexec,
+            passcred: false,
         }
     }
 

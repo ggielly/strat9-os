@@ -41,7 +41,7 @@
 //! Helper buffers stay in kernel memory; the `/net` path policy is enforced
 //! with the same silo unveil rules as every other path.
 
-use alloc::{string::String, vec::Vec};
+use alloc::{string::String, sync::Arc, vec::Vec};
 
 use super::error::SyscallError;
 use crate::{
@@ -49,24 +49,30 @@ use crate::{
     process::{
         current_task_clone,
         linux_socket::{
-            unix_bind_path, unix_lookup_path, unix_unbind_path, LinuxSocket, SocketKind,
-            SocketState, UnixFd, UnixListener, UnixStreamInner,
+            unix_bind_path, unix_dgram_bind_path, unix_dgram_lookup_path, unix_dgram_unbind_path,
+            unix_lookup_path, unix_unbind_path, LinuxSocket, SocketKind, SocketState,
+            UnixDatagramEndpoint, UnixFd, UnixListener, UnixPacket, UnixPacketQueue,
+            UnixStreamInner,
         },
     },
     vfs::{self, OpenFlags},
 };
 use core::sync::atomic::{AtomicU32, Ordering};
 use strat9_abi::linux::{
-    encode_scm_rights, encode_sockaddr_un, parse_scm_rights as parse_scm_rights_control,
-    parse_sockaddr_un, parse_tcp_connection_line, LinuxNetPath, SockAddrIn, TcpConnState,
-    TcpConnectionInfo, AF_UNIX_FAMILY, MSG_CTRUNC_FLAG, SOCKADDR_UN_MAX_LEN,
+    encode_scm_credentials, encode_scm_rights, encode_sockaddr_un, parse_scm_control,
+    parse_sockaddr_un, parse_tcp_connection_line, LinuxNetPath, ScmCredentials, SockAddrIn,
+    TcpConnState, TcpConnectionInfo, AF_UNIX_FAMILY, MSG_CTRUNC_FLAG, SOCKADDR_UN_MAX_LEN,
+    SOL_SOCKET_LEVEL, SO_PASSCRED,
 };
 
 const AF_UNIX: u16 = 1;
 const AF_INET: u16 = 2;
 const SOCK_STREAM: u64 = 1;
 const SOCK_DGRAM: u64 = 2;
+const SOCK_SEQPACKET: u64 = 5;
 const SOCK_TYPE_MASK: u64 = 0xf;
+const MSG_DONTWAIT: u64 = 0x40;
+const MSG_TRUNC_FLAG: u32 = 0x20;
 const SOCK_NONBLOCK: u64 = 0x800;
 const SOCK_CLOEXEC: u64 = 0x80000;
 
@@ -213,6 +219,8 @@ pub fn sys_socket(domain: u64, kind: u64, _protocol: u64) -> Result<u64, Syscall
         (d, SOCK_STREAM) if d == u64::from(AF_INET) => SocketKind::Stream,
         (d, SOCK_DGRAM) if d == u64::from(AF_INET) => SocketKind::Datagram,
         (d, SOCK_STREAM) if d == u64::from(AF_UNIX) => SocketKind::UnixStream,
+        (d, SOCK_DGRAM) if d == u64::from(AF_UNIX) => SocketKind::UnixDatagram,
+        (d, SOCK_SEQPACKET) if d == u64::from(AF_UNIX) => SocketKind::UnixSeqpacket,
         (d, _) if d == u64::from(AF_UNIX) || d == u64::from(AF_INET) => {
             return Err(SyscallError::InvalidArgument)
         }
@@ -297,9 +305,146 @@ fn await_tcp_connect(local_port: u16, remote_addr: [u8; 4], remote_port: u16) ->
     }
 }
 
+fn current_credentials() -> ScmCredentials {
+    let Some(task) = current_task_clone() else {
+        return ScmCredentials {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+    };
+    let pid = crate::silo::local_pid_for_current_tgid().unwrap_or(task.tgid) as i32;
+    ScmCredentials {
+        pid,
+        uid: task.uid.load(Ordering::Relaxed),
+        gid: task.gid.load(Ordering::Relaxed),
+    }
+}
+
+fn unix_packet_target(
+    slot: &LinuxSocket,
+    dest_path: Option<&str>,
+) -> Result<Arc<UnixPacketQueue>, SyscallError> {
+    let key = crate::silo::current_ipc_namespace_key();
+    if let Some(path) = dest_path {
+        if slot.kind != SocketKind::UnixDatagram {
+            return Err(SyscallError::NotSupported);
+        }
+        return unix_dgram_lookup_path(key, path)
+            .map(|endpoint| endpoint.queue.clone())
+            .ok_or(SyscallError::NotFound);
+    }
+    if let Some(queue) = slot.unix_packet_write.as_ref() {
+        return Ok(queue.clone());
+    }
+    if let Some(path) = slot.unix_peer_path.as_deref() {
+        if slot.kind == SocketKind::UnixDatagram {
+            return unix_dgram_lookup_path(key, path)
+                .map(|endpoint| endpoint.queue.clone())
+                .ok_or(SyscallError::ConnectionRefused);
+        }
+    }
+    Err(SyscallError::NotConnected)
+}
+
+fn send_unix_packet_to(
+    slot: &LinuxSocket,
+    dest_path: Option<&str>,
+    data: Vec<u8>,
+    rights: Vec<UnixFd>,
+    explicit_creds: Option<ScmCredentials>,
+) -> Result<u64, SyscallError> {
+    let queue = unix_packet_target(slot, dest_path)?;
+    let creds = explicit_creds.or_else(|| {
+        if queue.passcred() {
+            Some(current_credentials())
+        } else {
+            None
+        }
+    });
+    let len = data.len() as u64;
+    let packet = UnixPacket {
+        data,
+        rights,
+        creds,
+        source: slot.unix_path.clone(),
+    };
+    if !queue.push(packet) {
+        return Err(SyscallError::Again);
+    }
+    Ok(len)
+}
+
+fn read_user_buffer(buf_ptr: u64, len: u64) -> Result<Vec<u8>, SyscallError> {
+    let cap = core::cmp::min(len as usize, MAX_SOCKET_MSG);
+    if cap == 0 {
+        return Ok(Vec::new());
+    }
+    Ok(UserSliceRead::new(buf_ptr, cap)?.read_to_vec()?)
+}
+
+fn recv_unix_packet_simple(
+    slot: &LinuxSocket,
+    buf_ptr: u64,
+    len: u64,
+) -> Result<(u64, Option<RecvSource>), SyscallError> {
+    let queue = slot
+        .unix_packet_read
+        .as_ref()
+        .ok_or(SyscallError::NotConnected)?;
+    let cap = core::cmp::min(len as usize, MAX_SOCKET_MSG);
+    loop {
+        if let Some(packet) = queue.pop() {
+            let n = core::cmp::min(packet.data.len(), cap);
+            if n != 0 {
+                UserSliceWrite::new(buf_ptr, n)?.copy_from(&packet.data[..n]);
+            }
+            let source = RecvSource {
+                addr: [0; 4],
+                port: 0,
+                unix_path: Some(packet.source.unwrap_or_default()),
+            };
+            return Ok((n as u64, Some(source)));
+        }
+        if queue.is_eof() {
+            return Ok((0, None));
+        }
+        if slot.nonblock {
+            return Err(SyscallError::Again);
+        }
+        crate::process::yield_task();
+    }
+}
+
+fn wait_unix_packet(queue: &UnixPacketQueue, nonblock: bool) -> Result<UnixPacket, SyscallError> {
+    loop {
+        if let Some(packet) = queue.pop() {
+            return Ok(packet);
+        }
+        if queue.is_eof() {
+            return Ok(UnixPacket {
+                data: Vec::new(),
+                rights: Vec::new(),
+                creds: None,
+                source: None,
+            });
+        }
+        if nonblock {
+            return Err(SyscallError::Again);
+        }
+        if crate::process::has_pending_signals() {
+            return Err(SyscallError::Interrupted);
+        }
+        crate::process::yield_task();
+    }
+}
+
 pub fn sys_bind(fd: u64, addr_ptr: u64, addrlen: u32) -> Result<u64, SyscallError> {
     let slot = snapshot(fd as u32).ok_or(SyscallError::NotASocket)?;
-    if slot.kind == SocketKind::UnixStream {
+    if matches!(
+        slot.kind,
+        SocketKind::UnixStream | SocketKind::UnixSeqpacket
+    ) {
         if slot.state != SocketState::Unbound {
             return Err(SyscallError::InvalidArgument);
         }
@@ -312,6 +457,30 @@ pub fn sys_bind(fd: u64, addr_ptr: u64, addrlen: u32) -> Result<u64, SyscallErro
         )?;
         update(fd as u32, |slot| {
             slot.unix_listener = Some(listener);
+            slot.unix_path = Some(path);
+            slot.state = SocketState::Bound;
+            Ok(())
+        })?;
+        return Ok(0);
+    }
+    if slot.kind == SocketKind::UnixDatagram {
+        if slot.state != SocketState::Unbound {
+            return Err(SyscallError::InvalidArgument);
+        }
+        let path = read_sockaddr_un(addr_ptr, addrlen)?;
+        let endpoint = UnixDatagramEndpoint::new(path.clone());
+        if slot.passcred {
+            endpoint.queue.set_passcred(true);
+        }
+        unix_dgram_bind_path(
+            crate::silo::current_ipc_namespace_key(),
+            &path,
+            endpoint.clone(),
+        )?;
+        let queue = endpoint.queue.clone();
+        update(fd as u32, |slot| {
+            slot.unix_packet_read = Some(queue);
+            slot.unix_dgram = Some(endpoint);
             slot.unix_path = Some(path);
             slot.state = SocketState::Bound;
             Ok(())
@@ -348,7 +517,9 @@ pub fn sys_bind(fd: u64, addr_ptr: u64, addrlen: u32) -> Result<u64, SyscallErro
             })?;
             Ok(0)
         }
-        SocketKind::UnixStream => unreachable!(),
+        SocketKind::UnixStream | SocketKind::UnixDatagram | SocketKind::UnixSeqpacket => {
+            unreachable!()
+        }
     }
 }
 
@@ -366,10 +537,54 @@ pub fn sys_connect(fd: u64, addr_ptr: u64, addrlen: u32) -> Result<u64, SyscallE
         }
         let client_to_server = UnixStreamInner::new();
         let server_to_client = UnixStreamInner::new();
+        if slot.passcred {
+            server_to_client.set_passcred(true);
+        }
         listener.push((client_to_server.clone(), server_to_client.clone()));
         update(fd as u32, |slot| {
             slot.unix_read = Some(server_to_client);
             slot.unix_write = Some(client_to_server);
+            slot.unix_peer_path = Some(path);
+            slot.state = SocketState::Connected;
+            Ok(())
+        })?;
+        return Ok(0);
+    }
+    if slot.kind == SocketKind::UnixSeqpacket {
+        if slot.state == SocketState::Connected {
+            return Err(SyscallError::AlreadyExists);
+        }
+        let path = read_sockaddr_un(addr_ptr, addrlen)?;
+        let listener = unix_lookup_path(crate::silo::current_ipc_namespace_key(), &path)
+            .ok_or(SyscallError::ConnectionRefused)?;
+        if !listener.is_listening() {
+            return Err(SyscallError::ConnectionRefused);
+        }
+        let client_to_server = UnixPacketQueue::new();
+        let server_to_client = UnixPacketQueue::new();
+        if slot.passcred {
+            server_to_client.set_passcred(true);
+        }
+        listener.push_packet((client_to_server.clone(), server_to_client.clone()));
+        update(fd as u32, |slot| {
+            slot.unix_packet_read = Some(server_to_client);
+            slot.unix_packet_write = Some(client_to_server);
+            slot.unix_peer_path = Some(path);
+            slot.state = SocketState::Connected;
+            Ok(())
+        })?;
+        return Ok(0);
+    }
+    if slot.kind == SocketKind::UnixDatagram {
+        if slot.state == SocketState::Connected {
+            return Err(SyscallError::AlreadyExists);
+        }
+        let path = read_sockaddr_un(addr_ptr, addrlen)?;
+        let key = crate::silo::current_ipc_namespace_key();
+        if unix_dgram_lookup_path(key, &path).is_none() {
+            return Err(SyscallError::ConnectionRefused);
+        }
+        update(fd as u32, |slot| {
             slot.unix_peer_path = Some(path);
             slot.state = SocketState::Connected;
             Ok(())
@@ -420,13 +635,18 @@ pub fn sys_connect(fd: u64, addr_ptr: u64, addrlen: u32) -> Result<u64, SyscallE
             })?;
             Ok(0)
         }
-        SocketKind::UnixStream => unreachable!(),
+        SocketKind::UnixStream | SocketKind::UnixDatagram | SocketKind::UnixSeqpacket => {
+            unreachable!()
+        }
     }
 }
 
 pub fn sys_listen(fd: u64, _backlog: u64) -> Result<u64, SyscallError> {
     let slot = snapshot(fd as u32).ok_or(SyscallError::NotASocket)?;
-    if slot.kind == SocketKind::UnixStream {
+    if matches!(
+        slot.kind,
+        SocketKind::UnixStream | SocketKind::UnixSeqpacket
+    ) {
         let listener = slot
             .unix_listener
             .clone()
@@ -440,6 +660,9 @@ pub fn sys_listen(fd: u64, _backlog: u64) -> Result<u64, SyscallError> {
             Ok(())
         })?;
         return Ok(0);
+    }
+    if slot.kind == SocketKind::UnixDatagram {
+        return Err(SyscallError::NotSupported);
     }
     if slot.kind != SocketKind::Stream || slot.state != SocketState::Bound || slot.local_port == 0 {
         return Err(SyscallError::InvalidArgument);
@@ -461,7 +684,10 @@ pub fn sys_accept(
     flags: u64,
 ) -> Result<u64, SyscallError> {
     let slot = snapshot(fd as u32).ok_or(SyscallError::NotASocket)?;
-    if slot.kind == SocketKind::UnixStream {
+    if matches!(
+        slot.kind,
+        SocketKind::UnixStream | SocketKind::UnixSeqpacket
+    ) {
         if slot.state != SocketState::Listening {
             return Err(SyscallError::InvalidArgument);
         }
@@ -471,6 +697,39 @@ pub fn sys_accept(
             .ok_or(SyscallError::InvalidArgument)?;
         let nonblock = slot.nonblock || (flags & SOCK_NONBLOCK != 0);
         let cloexec = slot.cloexec || (flags & SOCK_CLOEXEC != 0);
+        if slot.kind == SocketKind::UnixSeqpacket {
+            let pair = loop {
+                if let Some(pair) = listener.pop_packet() {
+                    break pair;
+                }
+                if nonblock {
+                    return Err(SyscallError::Again);
+                }
+                if crate::process::has_pending_signals() {
+                    return Err(SyscallError::Interrupted);
+                }
+                crate::process::yield_task();
+            };
+            let placeholder = open_placeholder()?;
+            let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+            if slot.passcred {
+                pair.0.set_passcred(true);
+            }
+            let mut new_slot = LinuxSocket::new(SocketKind::UnixSeqpacket, nonblock, cloexec);
+            new_slot.state = SocketState::Connected;
+            new_slot.passcred = slot.passcred;
+            new_slot.unix_packet_read = Some(pair.0);
+            new_slot.unix_packet_write = Some(pair.1);
+            new_slot.unix_peer_path = Some(listener.path.clone());
+            task.process
+                .linux_sockets
+                .lock()
+                .insert(placeholder, new_slot);
+            if addr_ptr != 0 {
+                write_sockaddr_un(addr_ptr, addrlen_ptr, &listener.path)?;
+            }
+            return Ok(placeholder as u64);
+        }
         let pair = loop {
             if let Some(pair) = listener.pop() {
                 break pair;
@@ -485,8 +744,12 @@ pub fn sys_accept(
         };
         let placeholder = open_placeholder()?;
         let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+        if slot.passcred {
+            pair.0.set_passcred(true);
+        }
         let mut new_slot = LinuxSocket::new(SocketKind::UnixStream, nonblock, cloexec);
         new_slot.state = SocketState::Connected;
+        new_slot.passcred = slot.passcred;
         new_slot.unix_read = Some(pair.0);
         new_slot.unix_write = Some(pair.1);
         new_slot.unix_peer_path = Some(listener.path.clone());
@@ -557,10 +820,11 @@ pub fn sys_accept(
 
 // ── Socket-aware read / write ────────────────────────────────────────────────
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Debug)]
 struct RecvSource {
     addr: [u8; 4],
     port: u16,
+    unix_path: Option<String>,
 }
 
 fn recv_unix(
@@ -597,6 +861,9 @@ fn recv_socket(fd: u32, buf_ptr: u64, len: u64) -> Result<(u64, Option<RecvSourc
     }
     match slot.kind {
         SocketKind::UnixStream => recv_unix(&slot, buf_ptr, len),
+        SocketKind::UnixDatagram | SocketKind::UnixSeqpacket => {
+            recv_unix_packet_simple(&slot, buf_ptr, len)
+        }
         SocketKind::Stream => {
             let real = slot.real_fd.ok_or(SyscallError::NotConnected)?;
             if slot.state != SocketState::Connected {
@@ -607,6 +874,7 @@ fn recv_socket(fd: u32, buf_ptr: u64, len: u64) -> Result<(u64, Option<RecvSourc
                 Some(RecvSource {
                     addr: slot.peer_addr,
                     port: slot.peer_port,
+                    unix_path: None,
                 })
             } else {
                 None
@@ -631,7 +899,14 @@ fn recv_socket(fd: u32, buf_ptr: u64, len: u64) -> Result<(u64, Option<RecvSourc
                     UserSliceWrite::new(buf_ptr, payload_len)?
                         .copy_from(&kbuf[UDP_HEADER_LEN..UDP_HEADER_LEN + payload_len]);
                 }
-                Ok((payload_len as u64, Some(RecvSource { addr, port })))
+                Ok((
+                    payload_len as u64,
+                    Some(RecvSource {
+                        addr,
+                        port,
+                        unix_path: None,
+                    }),
+                ))
             } else {
                 let mut kbuf = alloc::vec![0u8; cap];
                 let n = vfs::read(real, &mut kbuf)?;
@@ -642,6 +917,7 @@ fn recv_socket(fd: u32, buf_ptr: u64, len: u64) -> Result<(u64, Option<RecvSourc
                     Some(RecvSource {
                         addr: slot.peer_addr,
                         port: slot.peer_port,
+                        unix_path: None,
                     })
                 } else {
                     None
@@ -664,18 +940,57 @@ fn send_stream_or_connected(
     len: u64,
 ) -> Result<(u64, LinuxSocket), SyscallError> {
     let slot = snapshot(fd).ok_or(SyscallError::NotASocket)?;
-    if slot.kind == SocketKind::UnixStream {
-        let writer = slot.unix_write.as_ref().ok_or(SyscallError::NotConnected)?;
-        let cap = core::cmp::min(len as usize, MAX_SOCKET_MSG);
-        if cap == 0 {
-            return Ok((0, slot));
+    match slot.kind {
+        SocketKind::UnixStream => {
+            let writer = slot.unix_write.as_ref().ok_or(SyscallError::NotConnected)?;
+            let cap = core::cmp::min(len as usize, MAX_SOCKET_MSG);
+            if cap == 0 {
+                return Ok((0, slot));
+            }
+            let data = UserSliceRead::new(buf_ptr, cap)?.read_to_vec()?;
+            let pushed = writer.push(&data, MAX_SOCKET_MSG);
+            if pushed == 0 && !data.is_empty() {
+                return Err(SyscallError::Again);
+            }
+            if pushed != 0 && writer.passcred() {
+                writer.push_creds(current_credentials());
+            }
+            return Ok((pushed as u64, slot));
         }
-        let data = UserSliceRead::new(buf_ptr, cap)?.read_to_vec()?;
-        let pushed = writer.push(&data, MAX_SOCKET_MSG);
-        if pushed == 0 && !data.is_empty() {
-            return Err(SyscallError::Again);
+        SocketKind::UnixSeqpacket => {
+            let queue = slot
+                .unix_packet_write
+                .as_ref()
+                .ok_or(SyscallError::NotConnected)?
+                .clone();
+            let data = read_user_buffer(buf_ptr, len)?;
+            let sent = data.len() as u64;
+            let creds = if queue.passcred() {
+                Some(current_credentials())
+            } else {
+                None
+            };
+            let packet = UnixPacket {
+                data,
+                rights: Vec::new(),
+                creds,
+                source: slot.unix_path.clone(),
+            };
+            if !queue.push(packet) {
+                return Err(SyscallError::Again);
+            }
+            return Ok((sent, slot));
         }
-        return Ok((pushed as u64, slot));
+        SocketKind::UnixDatagram => {
+            if slot.unix_packet_write.is_none() && slot.unix_peer_path.is_none() {
+                return Err(SyscallError::NotConnected);
+            }
+            let data = read_user_buffer(buf_ptr, len)?;
+            let sent = data.len() as u64;
+            send_unix_packet_to(&slot, None, data, Vec::new(), None)?;
+            return Ok((sent, slot));
+        }
+        _ => {}
     }
     let real = slot.real_fd.ok_or(SyscallError::NotConnected)?;
     if slot.state != SocketState::Connected
@@ -702,37 +1017,65 @@ pub fn sys_sendto(
     addrlen: u32,
 ) -> Result<u64, SyscallError> {
     let slot = snapshot(fd as u32).ok_or(SyscallError::NotASocket)?;
-    if slot.kind == SocketKind::Datagram && dest_ptr != 0 && addrlen != 0 {
-        let (port, addr) = read_sockaddr_in(dest_ptr, addrlen)?;
-        if port == 0 || !sockaddr_matches(addr, port) {
-            return Err(SyscallError::InvalidArgument);
+    match slot.kind {
+        SocketKind::UnixDatagram => {
+            let dest = if dest_ptr != 0 && addrlen >= 2 {
+                Some(read_sockaddr_un(dest_ptr, addrlen)?)
+            } else {
+                None
+            };
+            let data = read_user_buffer(buf_ptr, len)?;
+            send_unix_packet_to(&slot, dest.as_deref(), data, Vec::new(), None)
         }
-        // Already connected to the same peer: use the existing handle so the
-        // local port stays stable.
-        if slot.state == SocketState::Connected
-            && slot.peer_port == port
-            && slot.peer_addr == addr
-            && slot.real_fd.is_some()
-        {
+        SocketKind::UnixSeqpacket => {
+            if dest_ptr != 0 && addrlen != 0 {
+                return Err(SyscallError::NotSupported);
+            }
+            let data = read_user_buffer(buf_ptr, len)?;
+            send_unix_packet_to(&slot, None, data, Vec::new(), None)
+        }
+        SocketKind::UnixStream => {
+            if dest_ptr != 0 && addrlen != 0 {
+                return Err(SyscallError::NotSupported);
+            }
             let (n, _) = send_stream_or_connected(fd as u32, buf_ptr, len)?;
-            return Ok(n);
+            Ok(n)
         }
-        // Bound sockets can only write to their last peer; for arbitrary
-        // destinations open an ephemeral `/net/udp/send` flow for this datagram.
-        let cap = core::cmp::min(len as usize, MAX_DATAGRAM);
-        let data = if cap == 0 {
-            Vec::new()
-        } else {
-            UserSliceRead::new(buf_ptr, cap)?.read_to_vec()?
-        };
-        let path = LinuxNetPath::udp_send(addr, port).ok_or(SyscallError::InvalidArgument)?;
-        let send_fd = open_net(path.as_str(), OpenFlags::READ | OpenFlags::WRITE)?;
-        let written = vfs::write(send_fd, &data);
-        let _ = vfs::close(send_fd);
-        return written.map(|n| n as u64);
+        SocketKind::Datagram => {
+            if dest_ptr != 0 && addrlen != 0 {
+                let (port, addr) = read_sockaddr_in(dest_ptr, addrlen)?;
+                if port == 0 || !sockaddr_matches(addr, port) {
+                    return Err(SyscallError::InvalidArgument);
+                }
+                if slot.state == SocketState::Connected
+                    && slot.peer_port == port
+                    && slot.peer_addr == addr
+                    && slot.real_fd.is_some()
+                {
+                    let (n, _) = send_stream_or_connected(fd as u32, buf_ptr, len)?;
+                    return Ok(n);
+                }
+                let cap = core::cmp::min(len as usize, MAX_DATAGRAM);
+                let data = if cap == 0 {
+                    Vec::new()
+                } else {
+                    UserSliceRead::new(buf_ptr, cap)?.read_to_vec()?
+                };
+                let path =
+                    LinuxNetPath::udp_send(addr, port).ok_or(SyscallError::InvalidArgument)?;
+                let send_fd = open_net(path.as_str(), OpenFlags::READ | OpenFlags::WRITE)?;
+                let written = vfs::write(send_fd, &data);
+                let _ = vfs::close(send_fd);
+                return written.map(|n| n as u64);
+            }
+            let (n, _) = send_stream_or_connected(fd as u32, buf_ptr, len)?;
+            Ok(n)
+        }
+        SocketKind::Stream => {
+            let (n, _) = send_stream_or_connected(fd as u32, buf_ptr, len)?;
+            Ok(n)
+        }
     }
-    let (n, _) = send_stream_or_connected(fd as u32, buf_ptr, len)?;
-    Ok(n)
 }
 
 pub fn sys_recvfrom(
@@ -744,13 +1087,30 @@ pub fn sys_recvfrom(
     addrlen_ptr: u64,
 ) -> Result<u64, SyscallError> {
     let (n, source) = recv_socket(fd as u32, buf_ptr, len)?;
+    let is_unix = snapshot(fd as u32)
+        .map(|slot| {
+            matches!(
+                slot.kind,
+                SocketKind::UnixStream | SocketKind::UnixDatagram | SocketKind::UnixSeqpacket
+            )
+        })
+        .unwrap_or(false);
     if src_ptr != 0 {
-        let (addr, port) = source
-            .map(|s| (s.addr, s.port))
-            .unwrap_or(([0, 0, 0, 0], 0));
-        write_sockaddr_in(src_ptr, addrlen_ptr, addr, port)?;
+        if is_unix {
+            let path = source
+                .as_ref()
+                .and_then(|s| s.unix_path.as_deref())
+                .unwrap_or("");
+            write_sockaddr_un(src_ptr, addrlen_ptr, path)?;
+        } else {
+            let (addr, port) = source
+                .as_ref()
+                .map(|s| (s.addr, s.port))
+                .unwrap_or(([0, 0, 0, 0], 0));
+            write_sockaddr_in(src_ptr, addrlen_ptr, addr, port)?;
+        }
     } else if addrlen_ptr != 0 {
-        let len = 16u32;
+        let len = if is_unix { 2u32 } else { 16u32 };
         UserSliceWrite::new(addrlen_ptr, 4)?.copy_from(&len.to_ne_bytes());
     }
     Ok(n)
@@ -762,29 +1122,39 @@ pub fn sys_recvfrom(
 /// fd is not a socket.
 pub fn close_if_socket(fd: u32) -> Option<Result<u64, SyscallError>> {
     let task = current_task_clone()?;
-    let (matched, real, unix_write, unix_listener, unix_path) = {
+    let (matched, real, unix_write, unix_packet_write, unix_listener, unix_dgram, unix_path) = {
         let mut table = task.process.linux_sockets.lock();
         if let Some(slot) = table.remove(fd) {
             (
                 true,
                 slot.real_fd,
                 slot.unix_write,
+                slot.unix_packet_write,
                 slot.unix_listener,
+                slot.unix_dgram,
                 slot.unix_path,
             )
         } else if table.epoll_remove(fd).is_some() {
-            (true, None, None, None, None)
+            (true, None, None, None, None, None, None)
         } else {
-            (false, None, None, None, None)
+            (false, None, None, None, None, None, None)
         }
     };
     if !matched {
         return None;
     }
-    if let (Some(listener), Some(path)) = (unix_listener, unix_path) {
-        unix_unbind_path(crate::silo::current_ipc_namespace_key(), &path, &listener);
+    let key = crate::silo::current_ipc_namespace_key();
+    if let (Some(listener), Some(path)) = (unix_listener, unix_path.as_deref()) {
+        unix_unbind_path(key, path, &listener);
+    }
+    if let (Some(endpoint), Some(path)) = (unix_dgram, unix_path.as_deref()) {
+        unix_dgram_unbind_path(key, path, &endpoint);
+        endpoint.queue.close();
     }
     if let Some(writer) = unix_write {
+        writer.close();
+    }
+    if let Some(writer) = unix_packet_write {
         writer.close();
     }
     if let Some(real) = real {
@@ -926,6 +1296,46 @@ pub fn poll_fd_events(fd: u32, events: i16) -> i16 {
                 }
                 r
             }
+            SocketKind::UnixDatagram => {
+                let mut r = 0i16;
+                if events & POLLIN != 0 {
+                    if let Some(queue) = slot.unix_packet_read.as_ref() {
+                        if queue.has_pending() || queue.is_eof() {
+                            r |= POLLIN;
+                        }
+                    }
+                }
+                if events & POLLOUT != 0
+                    && (slot.unix_packet_write.is_some()
+                        || slot.unix_peer_path.is_some()
+                        || slot.unix_path.is_some())
+                {
+                    r |= POLLOUT;
+                }
+                r
+            }
+            SocketKind::UnixSeqpacket => {
+                let mut r = 0i16;
+                if events & POLLIN != 0 {
+                    if slot
+                        .unix_listener
+                        .as_ref()
+                        .map(|l| l.has_pending_packet())
+                        .unwrap_or(false)
+                    {
+                        r |= POLLIN;
+                    }
+                    if let Some(queue) = slot.unix_packet_read.as_ref() {
+                        if queue.has_pending() || queue.is_eof() {
+                            r |= POLLIN;
+                        }
+                    }
+                }
+                if events & POLLOUT != 0 && slot.unix_packet_write.is_some() {
+                    r |= POLLOUT;
+                }
+                r
+            }
             SocketKind::Datagram => {
                 let mut r = 0i16;
                 if events & POLLIN != 0 {
@@ -991,7 +1401,10 @@ pub fn sys_poll(fds_ptr: u64, nfds: u64, _timeout_ms: u64) -> Result<u64, Syscal
 
 pub fn sys_getsockname(fd: u64, addr_ptr: u64, addrlen_ptr: u64) -> Result<u64, SyscallError> {
     let slot = snapshot(fd as u32).ok_or(SyscallError::NotASocket)?;
-    if slot.kind == SocketKind::UnixStream {
+    if matches!(
+        slot.kind,
+        SocketKind::UnixStream | SocketKind::UnixDatagram | SocketKind::UnixSeqpacket
+    ) {
         let path = slot.unix_path.as_deref().unwrap_or("");
         write_sockaddr_un(addr_ptr, addrlen_ptr, path)?;
         return Ok(0);
@@ -1005,7 +1418,10 @@ pub fn sys_getpeername(fd: u64, addr_ptr: u64, addrlen_ptr: u64) -> Result<u64, 
     if slot.state != SocketState::Connected {
         return Err(SyscallError::NotConnected);
     }
-    if slot.kind == SocketKind::UnixStream {
+    if matches!(
+        slot.kind,
+        SocketKind::UnixStream | SocketKind::UnixDatagram | SocketKind::UnixSeqpacket
+    ) {
         let path = slot.unix_peer_path.as_deref().unwrap_or("");
         write_sockaddr_un(addr_ptr, addrlen_ptr, path)?;
         return Ok(0);
@@ -1016,26 +1432,50 @@ pub fn sys_getpeername(fd: u64, addr_ptr: u64, addrlen_ptr: u64) -> Result<u64, 
 
 pub fn sys_setsockopt(
     fd: u64,
-    _level: u64,
-    _optname: u64,
-    _optval_ptr: u64,
-    _optlen: u32,
+    level: u64,
+    optname: u64,
+    optval_ptr: u64,
+    optlen: u32,
 ) -> Result<u64, SyscallError> {
     snapshot(fd as u32).ok_or(SyscallError::NotASocket)?;
+    if level == SOL_SOCKET_LEVEL as u64 && optname == SO_PASSCRED {
+        if optval_ptr == 0 || optlen < 4 {
+            return Err(SyscallError::InvalidArgument);
+        }
+        let raw = UserSliceRead::new(optval_ptr, 4)?.read_to_vec()?;
+        if raw.len() != 4 {
+            return Err(SyscallError::Fault);
+        }
+        let enabled = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) != 0;
+        update(fd as u32, |slot| {
+            slot.passcred = enabled;
+            if let Some(reader) = slot.unix_read.as_ref() {
+                reader.set_passcred(enabled);
+            }
+            if let Some(reader) = slot.unix_packet_read.as_ref() {
+                reader.set_passcred(enabled);
+            }
+            Ok(())
+        })?;
+    }
     Ok(0)
 }
 
 pub fn sys_getsockopt(
     fd: u64,
-    _level: u64,
-    _optname: u64,
+    level: u64,
+    optname: u64,
     optval_ptr: u64,
     optlen_ptr: u64,
 ) -> Result<u64, SyscallError> {
-    snapshot(fd as u32).ok_or(SyscallError::NotASocket)?;
+    let slot = snapshot(fd as u32).ok_or(SyscallError::NotASocket)?;
+    let value = if level == SOL_SOCKET_LEVEL as u64 && optname == SO_PASSCRED {
+        u32::from(slot.passcred)
+    } else {
+        0u32
+    };
     if optval_ptr != 0 {
-        let zero = 0u32;
-        UserSliceWrite::new(optval_ptr, 4)?.copy_from(&zero.to_ne_bytes());
+        UserSliceWrite::new(optval_ptr, 4)?.copy_from(&value.to_ne_bytes());
     }
     if optlen_ptr != 0 {
         let len = 4u32;
@@ -1072,7 +1512,11 @@ pub fn sys_socketpair(
     protocol: u64,
     sv_ptr: u64,
 ) -> Result<u64, SyscallError> {
-    if domain != u64::from(AF_UNIX) || protocol != 0 || kind & SOCK_TYPE_MASK != SOCK_STREAM {
+    let type_kind = kind & SOCK_TYPE_MASK;
+    if domain != u64::from(AF_UNIX)
+        || protocol != 0
+        || !matches!(type_kind, SOCK_STREAM | SOCK_DGRAM | SOCK_SEQPACKET)
+    {
         return Err(SyscallError::NotSupported);
     }
     let nonblock = kind & SOCK_NONBLOCK != 0;
@@ -1094,20 +1538,40 @@ pub fn sys_socketpair(
             return Err(SyscallError::PermissionDenied);
         }
     };
-    let a_to_b = UnixStreamInner::new();
-    let b_to_a = UnixStreamInner::new();
     {
         let mut table = task.process.linux_sockets.lock();
-        let mut a = LinuxSocket::new(SocketKind::UnixStream, nonblock, cloexec);
-        a.state = SocketState::Connected;
-        a.unix_write = Some(a_to_b.clone());
-        a.unix_read = Some(b_to_a.clone());
-        let mut b = LinuxSocket::new(SocketKind::UnixStream, nonblock, cloexec);
-        b.state = SocketState::Connected;
-        b.unix_write = Some(b_to_a);
-        b.unix_read = Some(a_to_b);
-        table.insert(p0, a);
-        table.insert(p1, b);
+        if type_kind == SOCK_STREAM {
+            let a_to_b = UnixStreamInner::new();
+            let b_to_a = UnixStreamInner::new();
+            let mut a = LinuxSocket::new(SocketKind::UnixStream, nonblock, cloexec);
+            a.state = SocketState::Connected;
+            a.unix_write = Some(a_to_b.clone());
+            a.unix_read = Some(b_to_a.clone());
+            let mut b = LinuxSocket::new(SocketKind::UnixStream, nonblock, cloexec);
+            b.state = SocketState::Connected;
+            b.unix_write = Some(b_to_a);
+            b.unix_read = Some(a_to_b);
+            table.insert(p0, a);
+            table.insert(p1, b);
+        } else {
+            let socket_kind = if type_kind == SOCK_DGRAM {
+                SocketKind::UnixDatagram
+            } else {
+                SocketKind::UnixSeqpacket
+            };
+            let a_to_b = UnixPacketQueue::new();
+            let b_to_a = UnixPacketQueue::new();
+            let mut a = LinuxSocket::new(socket_kind, nonblock, cloexec);
+            a.state = SocketState::Connected;
+            a.unix_packet_write = Some(a_to_b.clone());
+            a.unix_packet_read = Some(b_to_a.clone());
+            let mut b = LinuxSocket::new(socket_kind, nonblock, cloexec);
+            b.state = SocketState::Connected;
+            b.unix_packet_write = Some(b_to_a);
+            b.unix_packet_read = Some(a_to_b);
+            table.insert(p0, a);
+            table.insert(p1, b);
+        }
     }
 
     let mut raw = [0u8; 8];
@@ -1201,7 +1665,10 @@ fn capture_unix_fd(fd: u32) -> Result<UnixFd, SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     let socket = { task.process.linux_sockets.lock().get(fd).cloned() };
     if let Some(slot) = socket {
-        if slot.kind != SocketKind::UnixStream {
+        if !matches!(
+            slot.kind,
+            SocketKind::UnixStream | SocketKind::UnixDatagram | SocketKind::UnixSeqpacket
+        ) {
             return Err(SyscallError::NotSupported);
         }
         return Ok(UnixFd::Socket(slot));
@@ -1238,71 +1705,116 @@ fn install_unix_fd(obj: UnixFd, cloexec: bool) -> Result<u32, SyscallError> {
     }
 }
 
-fn parse_scm_rights(control_ptr: u64, control_len: u64) -> Result<Vec<UnixFd>, SyscallError> {
+fn parse_unix_control(
+    control_ptr: u64,
+    control_len: u64,
+) -> Result<(Vec<UnixFd>, Option<ScmCredentials>), SyscallError> {
     if control_ptr == 0 || control_len == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     if control_len > 64 * 1024 {
         return Err(SyscallError::InvalidArgument);
     }
     let bytes = UserSliceRead::new(control_ptr, control_len as usize)?.read_to_vec()?;
     let mut raw_fds = [0i32; 64];
-    let count =
-        parse_scm_rights_control(&bytes, &mut raw_fds).ok_or(SyscallError::InvalidArgument)?;
+    let (count, creds) =
+        parse_scm_control(&bytes, &mut raw_fds).ok_or(SyscallError::InvalidArgument)?;
     let mut out = Vec::new();
     out.try_reserve(count)
         .map_err(|_| SyscallError::OutOfMemory)?;
     for &raw_fd in &raw_fds[..count] {
         out.push(capture_unix_fd(raw_fd as u32)?);
     }
-    Ok(out)
+    Ok((out, creds))
 }
 
-fn write_scm_rights(
+fn write_unix_control(
     control_ptr: u64,
     control_cap: u64,
     fds: Vec<UnixFd>,
+    creds: Option<ScmCredentials>,
     cloexec: bool,
 ) -> Result<(u64, u32), SyscallError> {
-    if fds.is_empty() {
-        return Ok((0, 0));
-    }
     if fds.len() > 64 {
         drop(fds);
         return Err(SyscallError::InvalidArgument);
     }
-    let aligned = ((16 + fds.len() * 4) + 7) & !7;
-    if control_ptr == 0 || control_cap < aligned as u64 {
-        drop(fds);
-        return Ok((0, MSG_CTRUNC_FLAG));
+    let rights_len = if fds.is_empty() {
+        0
+    } else {
+        ((16 + fds.len() * 4) + 7) & !7
+    };
+    let creds_len = if creds.is_some() { 32 } else { 0 };
+    if rights_len == 0 && creds_len == 0 {
+        return Ok((0, 0));
     }
-    let mut installed = Vec::new();
-    installed
-        .try_reserve(fds.len())
-        .map_err(|_| SyscallError::OutOfMemory)?;
-    for obj in fds {
-        match install_unix_fd(obj, cloexec) {
-            Ok(fd) => installed.push(fd),
-            Err(err) => {
+    let cap = core::cmp::min(control_cap as usize, 1024 * 1024);
+    let mut out_flags = 0u32;
+    let include_rights = rights_len != 0 && control_ptr != 0 && cap >= rights_len;
+    let mut installed: Vec<u32> = Vec::new();
+    let mut buf: Vec<u8> = Vec::new();
+    let mut total_len = 0usize;
+    if include_rights {
+        installed
+            .try_reserve(fds.len())
+            .map_err(|_| SyscallError::OutOfMemory)?;
+        for obj in fds {
+            match install_unix_fd(obj, cloexec) {
+                Ok(fd) => installed.push(fd),
+                Err(err) => {
+                    for fd in installed {
+                        close_simple_fd(fd);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        let mut raw_fds = [0i32; 64];
+        for (index, fd) in installed.iter().enumerate() {
+            raw_fds[index] = *fd as i32;
+        }
+        let mut rbuf = alloc::vec![0u8; rights_len];
+        if encode_scm_rights(&raw_fds[..installed.len()], &mut rbuf).is_none() {
+            for fd in installed {
+                close_simple_fd(fd);
+            }
+            return Err(SyscallError::InvalidArgument);
+        }
+        buf = rbuf;
+        total_len = rights_len;
+    } else if rights_len != 0 {
+        drop(fds);
+        out_flags |= MSG_CTRUNC_FLAG;
+    }
+    let include_creds = creds_len != 0
+        && control_ptr != 0
+        && (rights_len == 0 || include_rights)
+        && cap >= total_len.saturating_add(creds_len);
+    if let Some(cred) = creds {
+        if include_creds {
+            let mut cbuf = [0u8; 32];
+            if encode_scm_credentials(&cred, &mut cbuf).is_none() {
                 for fd in installed {
                     close_simple_fd(fd);
                 }
-                return Err(err);
+                return Err(SyscallError::InvalidArgument);
             }
+            if buf.try_reserve(32).is_err() {
+                for fd in installed {
+                    close_simple_fd(fd);
+                }
+                return Err(SyscallError::OutOfMemory);
+            }
+            buf.extend_from_slice(&cbuf);
+            total_len += 32;
+        } else {
+            out_flags |= MSG_CTRUNC_FLAG;
         }
     }
-    let mut raw_fds = [0i32; 64];
-    for (index, fd) in installed.iter().enumerate() {
-        raw_fds[index] = *fd as i32;
+    if total_len == 0 {
+        return Ok((0, out_flags));
     }
-    let mut buf = alloc::vec![0u8; aligned];
-    if encode_scm_rights(&raw_fds[..installed.len()], &mut buf).is_none() {
-        for fd in installed {
-            close_simple_fd(fd);
-        }
-        return Err(SyscallError::InvalidArgument);
-    }
-    let user = match UserSliceWrite::new(control_ptr, aligned) {
+    let user = match UserSliceWrite::new(control_ptr, total_len) {
         Ok(user) => user,
         Err(err) => {
             for fd in installed {
@@ -1311,13 +1823,13 @@ fn write_scm_rights(
             return Err(err.into());
         }
     };
-    if user.copy_from(&buf) != aligned {
+    if user.copy_from(&buf) != total_len {
         for fd in installed {
             close_simple_fd(fd);
         }
         return Err(SyscallError::Fault);
     }
-    Ok((aligned as u64, 0))
+    Ok((total_len as u64, out_flags))
 }
 
 fn read_iovs(iov_ptr: u64, iovcnt: u64) -> Result<Vec<(u64, u64)>, SyscallError> {
@@ -1438,26 +1950,52 @@ pub fn sys_sendmsg(fd: u64, msg_ptr: u64, _flags: u64) -> Result<u64, SyscallErr
             Ok(total)
         }
         SocketKind::UnixStream => {
-            let rights = parse_scm_rights(hdr.control_ptr, hdr.control_len)?;
+            let (rights, explicit_creds) = parse_unix_control(hdr.control_ptr, hdr.control_len)?;
             let writer = slot.unix_write.clone().ok_or(SyscallError::NotConnected)?;
-            let mut total = 0u64;
-            for &(base, len) in &iovs {
-                if len == 0 {
-                    continue;
+            let data = gather_iovs(&iovs)?;
+            let sent = if data.is_empty() {
+                0
+            } else {
+                let pushed = writer.push(&data, MAX_SOCKET_MSG);
+                if pushed == 0 {
+                    return Err(SyscallError::Again);
                 }
-                let n = match write_if_socket(fd as u32, base, len) {
-                    Some(result) => result?,
-                    None => return Err(SyscallError::NotASocket),
-                };
-                total += n;
-                if n < len {
-                    break;
+                pushed as u64
+            };
+            if sent != 0 {
+                if !rights.is_empty() {
+                    writer.push_rights(rights);
+                }
+                let creds = explicit_creds.or_else(|| {
+                    if writer.passcred() {
+                        Some(current_credentials())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(creds) = creds {
+                    writer.push_creds(creds);
                 }
             }
-            if !rights.is_empty() {
-                writer.push_rights(rights);
+            Ok(sent)
+        }
+        SocketKind::UnixDatagram => {
+            let (rights, creds) = parse_unix_control(hdr.control_ptr, hdr.control_len)?;
+            let dest = if hdr.name_ptr != 0 && hdr.namelen >= 2 {
+                Some(read_sockaddr_un(hdr.name_ptr, hdr.namelen)?)
+            } else {
+                None
+            };
+            let data = gather_iovs(&iovs)?;
+            send_unix_packet_to(&slot, dest.as_deref(), data, rights, creds)
+        }
+        SocketKind::UnixSeqpacket => {
+            if hdr.name_ptr != 0 && hdr.namelen != 0 {
+                return Err(SyscallError::NotSupported);
             }
-            Ok(total)
+            let (rights, creds) = parse_unix_control(hdr.control_ptr, hdr.control_len)?;
+            let data = gather_iovs(&iovs)?;
+            send_unix_packet_to(&slot, None, data, rights, creds)
         }
     }
 }
@@ -1485,7 +2023,14 @@ fn recv_datagram(fd: u32, cap: usize) -> Result<(Vec<u8>, Option<RecvSource>), S
         data.try_reserve(payload_len)
             .map_err(|_| SyscallError::OutOfMemory)?;
         data.extend_from_slice(&kbuf[UDP_HEADER_LEN..UDP_HEADER_LEN + payload_len]);
-        Ok((data, Some(RecvSource { addr, port })))
+        Ok((
+            data,
+            Some(RecvSource {
+                addr,
+                port,
+                unix_path: None,
+            }),
+        ))
     } else {
         let mut buf = alloc::vec![0u8; cap];
         let n = vfs::read(real, &mut buf)?;
@@ -1494,6 +2039,7 @@ fn recv_datagram(fd: u32, cap: usize) -> Result<(Vec<u8>, Option<RecvSource>), S
             Some(RecvSource {
                 addr: slot.peer_addr,
                 port: slot.peer_port,
+                unix_path: None,
             })
         } else {
             None
@@ -1518,7 +2064,10 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> Result<u64, SyscallErro
             let (data, source) = recv_datagram(fd as u32, cap)?;
             let copied = scatter_iovs(&iovs, &data)?;
             if hdr.name_ptr != 0 && hdr.namelen >= 16 {
-                let (addr, port) = source.map(|s| (s.addr, s.port)).unwrap_or(([0; 4], 0));
+                let (addr, port) = source
+                    .as_ref()
+                    .map(|s| (s.addr, s.port))
+                    .unwrap_or(([0; 4], 0));
                 let raw = SockAddrIn {
                     family: AF_INET,
                     port,
@@ -1547,19 +2096,71 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> Result<u64, SyscallErro
                     break;
                 }
             }
-            let rights = if total > 0 { reader.pop_rights() } else { None };
-            let (control_len, out_flags) = if let Some(fds) = rights {
-                write_scm_rights(
-                    hdr.control_ptr,
-                    hdr.control_len,
-                    fds,
-                    flags & MSG_CMSG_CLOEXEC != 0,
-                )?
+            let rights = if total > 0 {
+                reader.pop_rights().unwrap_or_default()
             } else {
-                (0, 0)
+                Vec::new()
             };
+            let creds = if total > 0 { reader.pop_creds() } else { None };
+            let (control_len, out_flags) = write_unix_control(
+                hdr.control_ptr,
+                hdr.control_len,
+                rights,
+                creds,
+                flags & MSG_CMSG_CLOEXEC != 0,
+            )?;
             write_msg_result(msg_ptr, hdr.namelen, out_flags, control_len)?;
             Ok(total)
+        }
+        SocketKind::UnixDatagram | SocketKind::UnixSeqpacket => {
+            let queue = slot
+                .unix_packet_read
+                .clone()
+                .ok_or(SyscallError::NotConnected)?;
+            let nonblock = slot.nonblock || (flags & MSG_DONTWAIT != 0);
+            let packet = wait_unix_packet(&queue, nonblock)?;
+            let cap = iovs
+                .iter()
+                .fold(0usize, |acc, (_, len)| {
+                    acc.saturating_add((*len as usize).min(MAX_SOCKET_MSG))
+                })
+                .min(MAX_SOCKET_MSG);
+            let copied = if packet.data.len() > cap {
+                scatter_iovs(&iovs, &packet.data[..cap])?
+            } else {
+                scatter_iovs(&iovs, &packet.data)?
+            };
+            let mut out_flags = 0u32;
+            if packet.data.len() > copied {
+                out_flags |= MSG_TRUNC_FLAG;
+            }
+            if hdr.name_ptr != 0 {
+                let path = packet.source.as_deref().unwrap_or("");
+                let mut raw = [0u8; SOCKADDR_UN_MAX_LEN];
+                let total = if path.is_empty() {
+                    raw[0..2].copy_from_slice(&AF_UNIX_FAMILY.to_le_bytes());
+                    2usize
+                } else {
+                    encode_sockaddr_un(path, &mut raw).ok_or(SyscallError::InvalidArgument)?
+                };
+                let copy_len = core::cmp::min(hdr.namelen as usize, total);
+                if copy_len != 0 {
+                    UserSliceWrite::new(hdr.name_ptr, copy_len)?.copy_from(&raw[..copy_len]);
+                }
+                hdr.namelen = total as u32;
+            } else {
+                hdr.namelen = 0;
+            }
+            let (control_len, ctrl_flags) = write_unix_control(
+                hdr.control_ptr,
+                hdr.control_len,
+                packet.rights,
+                packet.creds,
+                flags & MSG_CMSG_CLOEXEC != 0,
+            )?;
+            out_flags |= ctrl_flags;
+            write_msg_result(msg_ptr, hdr.namelen, out_flags, control_len)?;
+            Ok(copied as u64)
         }
         SocketKind::Stream => {
             let real = slot.real_fd.ok_or(SyscallError::NotConnected)?;
@@ -1790,6 +2391,42 @@ fn ready_events_for_fd(task: &crate::process::Task, fd: u32, mask: u32) -> u32 {
                         }
                     }
                     if mask & EPOLLOUT != 0 && slot.unix_write.is_some() {
+                        rev |= EPOLLOUT;
+                    }
+                }
+                SocketKind::UnixDatagram => {
+                    if mask & EPOLLIN != 0 {
+                        if let Some(queue) = slot.unix_packet_read.as_ref() {
+                            if queue.has_pending() || queue.is_eof() {
+                                rev |= EPOLLIN;
+                            }
+                        }
+                    }
+                    if mask & EPOLLOUT != 0
+                        && (slot.unix_packet_write.is_some()
+                            || slot.unix_peer_path.is_some()
+                            || slot.unix_path.is_some())
+                    {
+                        rev |= EPOLLOUT;
+                    }
+                }
+                SocketKind::UnixSeqpacket => {
+                    if mask & EPOLLIN != 0 {
+                        if slot
+                            .unix_listener
+                            .as_ref()
+                            .map(|l| l.has_pending_packet())
+                            .unwrap_or(false)
+                        {
+                            rev |= EPOLLIN;
+                        }
+                        if let Some(queue) = slot.unix_packet_read.as_ref() {
+                            if queue.has_pending() || queue.is_eof() {
+                                rev |= EPOLLIN;
+                            }
+                        }
+                    }
+                    if mask & EPOLLOUT != 0 && slot.unix_packet_write.is_some() {
                         rev |= EPOLLOUT;
                     }
                 }
