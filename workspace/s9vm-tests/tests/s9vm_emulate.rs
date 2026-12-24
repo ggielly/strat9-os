@@ -58,6 +58,8 @@ mod virtio_blk;
 mod virtio_console;
 #[path = "../../kernel/src/s9vm/virtio_net.rs"]
 mod virtio_net;
+#[path = "../../kernel/src/s9vm/virtio_rng.rs"]
+mod virtio_rng;
 
 use emulate::{
     handle_exit, handle_exit_with_length, interrupt_action, interrupt_deliverable, walk_guest,
