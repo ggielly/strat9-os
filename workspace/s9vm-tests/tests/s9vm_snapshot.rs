@@ -154,6 +154,22 @@ fn sample_snapshot() -> WorldSnapshot {
                 translations: 7,
                 faults: 1,
             },
+            interrupt_remapping: true,
+            msi_routes: vec![(
+                DeviceId(0x100),
+                0x41,
+                iommu::MsiRoute {
+                    address: 0xFEE0_2000,
+                    data: 0x55,
+                },
+            )],
+            faults: vec![iommu::IommuFault {
+                device: DeviceId(0x100),
+                iova: 0x9000,
+                access: Some(iommu::Access::Write),
+                kind: iommu::FaultKind::Permission,
+            }],
+            faults_dropped: 2,
         },
     }
 }
