@@ -67,7 +67,10 @@
 //! Testable on the host (L2 tests): no allocation beyond `alloc`, no
 //! `unsafe`, no kernel service.
 
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    vec::Vec,
+};
 
 use super::mmu::Perms;
 
@@ -88,6 +91,39 @@ pub const MAX_DOMAINS: usize = 64;
 pub const MAX_ENTRIES_PER_DOMAIN: usize = 1024;
 /// Maximum number of devices in the context table.
 pub const MAX_DEVICES: usize = 128;
+/// Maximum number of interrupt-remapping entries (MSI routes).
+pub const MAX_MSI_ROUTES: usize = 1024;
+/// Maximum number of queued fault records.
+pub const MAX_FAULTS: usize = 64;
+
+/// Remapped MSI message (destination address and data).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MsiRoute {
+    pub address: u64,
+    pub data: u32,
+}
+
+/// Cause of a queued IOMMU fault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaultKind {
+    /// Address not mapped in the device domain.
+    Translation,
+    /// Leaf exists but denies the requested access.
+    Permission,
+    /// Device is not bound to a domain/passthrough.
+    UnknownDevice,
+    /// MSI vector has no valid interrupt-remapping entry.
+    Interrupt,
+}
+
+/// One fault record queued for the guest/administrator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IommuFault {
+    pub device: DeviceId,
+    pub iova: u64,
+    pub access: Option<Access>,
+    pub kind: FaultKind,
+}
 
 /// Errors of the translation model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -349,6 +385,10 @@ pub struct IommuSnapshot {
     pub passthrough: Vec<(DeviceId, Perms)>,
     pub next_domain_id: u32,
     pub stats: IommuStats,
+    pub interrupt_remapping: bool,
+    pub msi_routes: Vec<(DeviceId, u8, MsiRoute)>,
+    pub faults: Vec<IommuFault>,
+    pub faults_dropped: u64,
 }
 
 /// Software model of the device translation unit.
@@ -361,6 +401,13 @@ pub struct IommuModel {
     /// Devices in IOMMU passthrough (identity translation) mode with the
     /// device-visible permissions.
     passthrough: BTreeMap<DeviceId, Perms>,
+    /// Interrupt remapping (MSI) enabled.
+    interrupt_remapping: bool,
+    /// Remapped MSI routes keyed by `(device, source vector)`.
+    msi_routes: BTreeMap<(DeviceId, u8), MsiRoute>,
+    /// Bounded fault queue (oldest dropped when full).
+    faults: VecDeque<IommuFault>,
+    faults_dropped: u64,
     next_domain_id: u32,
     stats: IommuStats,
 }
@@ -503,8 +550,86 @@ impl IommuModel {
         self.domains.clear();
         self.devices.clear();
         self.passthrough.clear();
+        self.interrupt_remapping = false;
+        self.msi_routes.clear();
+        self.faults.clear();
+        self.faults_dropped = 0;
         self.next_domain_id = 0;
         self.stats = IommuStats::default();
+    }
+
+    /// Enables or disables interrupt remapping (MSI translation).
+    pub fn set_interrupt_remapping(&mut self, enabled: bool) {
+        self.interrupt_remapping = enabled;
+    }
+
+    /// True when interrupt remapping is enabled.
+    pub const fn interrupt_remapping_enabled(&self) -> bool {
+        self.interrupt_remapping
+    }
+
+    /// Installs/updates the MSI route of `(device, vector)`.
+    pub fn map_msi(
+        &mut self,
+        device: DeviceId,
+        vector: u8,
+        route: MsiRoute,
+    ) -> Result<(), IommuError> {
+        if vector == 0 || vector == 0xFF {
+            return Err(IommuError::InvalidRange);
+        }
+        if !self.msi_routes.contains_key(&(device, vector))
+            && self.msi_routes.len() >= MAX_MSI_ROUTES
+        {
+            return Err(IommuError::QuotaExceeded);
+        }
+        self.msi_routes.insert((device, vector), route);
+        Ok(())
+    }
+
+    /// Removes one MSI route. Returns `true` when it existed.
+    pub fn unmap_msi(&mut self, device: DeviceId, vector: u8) -> bool {
+        self.msi_routes.remove(&(device, vector)).is_some()
+    }
+
+    /// Translates a source MSI `(device, vector)` into its remapped route.
+    ///
+    /// Returns `None` and queues an [`FaultKind::Interrupt`] fault when
+    /// remapping is enabled but no route exists.
+    pub fn translate_msi(&mut self, device: DeviceId, vector: u8) -> Option<MsiRoute> {
+        if let Some(route) = self.msi_routes.get(&(device, vector)) {
+            return Some(*route);
+        }
+        self.push_fault(IommuFault {
+            device,
+            iova: u64::from(vector),
+            access: None,
+            kind: FaultKind::Interrupt,
+        });
+        None
+    }
+
+    fn push_fault(&mut self, fault: IommuFault) {
+        if self.faults.len() >= MAX_FAULTS {
+            self.faults.pop_front();
+            self.faults_dropped = self.faults_dropped.saturating_add(1);
+        }
+        self.faults.push_back(fault);
+    }
+
+    /// Pops the oldest queued fault record.
+    pub fn next_fault(&mut self) -> Option<IommuFault> {
+        self.faults.pop_front()
+    }
+
+    /// Number of queued fault records.
+    pub fn queued_faults(&self) -> usize {
+        self.faults.len()
+    }
+
+    /// Number of fault records dropped because the queue was full.
+    pub const fn faults_dropped(&self) -> u64 {
+        self.faults_dropped
     }
 
     // ------------------------------------------------------------------
@@ -704,9 +829,25 @@ impl IommuModel {
             Some(domain) if self.domains.contains_key(&domain) => domain,
             _ => {
                 self.stats.note_fault();
+                self.push_fault(IommuFault {
+                    device,
+                    iova: gpa,
+                    access: None,
+                    kind: FaultKind::UnknownDevice,
+                });
                 return None;
             }
         };
+        if self.domains.get(&domain).and_then(|state| state.find(gpa)).is_none() {
+            self.stats.note_fault();
+            self.push_fault(IommuFault {
+                device,
+                iova: gpa,
+                access: None,
+                kind: FaultKind::Translation,
+            });
+            return None;
+        }
         translate_in(&self.domains, domain, gpa, None, &mut self.stats)
     }
 
@@ -733,9 +874,35 @@ impl IommuModel {
             Some(domain) if self.domains.contains_key(&domain) => domain,
             _ => {
                 self.stats.note_fault();
+                self.push_fault(IommuFault {
+                    device,
+                    iova: gpa,
+                    access: Some(access),
+                    kind: FaultKind::UnknownDevice,
+                });
                 return None;
             }
         };
+        let Some((_, leaf)) = self.domains.get(&domain).and_then(|state| state.find(gpa)) else {
+            self.stats.note_fault();
+            self.push_fault(IommuFault {
+                device,
+                iova: gpa,
+                access: Some(access),
+                kind: FaultKind::Translation,
+            });
+            return None;
+        };
+        if !access.allowed_by(leaf.perms) {
+            self.stats.note_fault();
+            self.push_fault(IommuFault {
+                device,
+                iova: gpa,
+                access: Some(access),
+                kind: FaultKind::Permission,
+            });
+            return None;
+        }
         translate_in(&self.domains, domain, gpa, Some(access), &mut self.stats)
     }
 
@@ -879,6 +1046,14 @@ impl IommuModel {
                 .collect(),
             next_domain_id: self.next_domain_id,
             stats: self.stats,
+            interrupt_remapping: self.interrupt_remapping,
+            msi_routes: self
+                .msi_routes
+                .iter()
+                .map(|((device, vector), route)| (*device, *vector, *route))
+                .collect(),
+            faults: self.faults.iter().copied().collect(),
+            faults_dropped: self.faults_dropped,
         }
     }
 
@@ -934,10 +1109,24 @@ impl IommuModel {
             }
             passthrough.insert(device, perms);
         }
+        if snapshot.msi_routes.len() > MAX_MSI_ROUTES || snapshot.faults.len() > MAX_FAULTS {
+            return Err(IommuError::QuotaExceeded);
+        }
+        let mut msi_routes = BTreeMap::new();
+        for &(device, vector, route) in &snapshot.msi_routes {
+            if vector == 0 || vector == 0xFF {
+                return Err(IommuError::InvalidRange);
+            }
+            msi_routes.insert((device, vector), route);
+        }
         Ok(Self {
             domains,
             devices,
             passthrough,
+            interrupt_remapping: snapshot.interrupt_remapping,
+            msi_routes,
+            faults: snapshot.faults.iter().copied().collect(),
+            faults_dropped: snapshot.faults_dropped,
             next_domain_id: snapshot.next_domain_id,
             stats: snapshot.stats,
         })

@@ -33,8 +33,9 @@ mod iommu;
 mod mmu;
 
 use iommu::{
-    Access, DeviceId, DomainId, IommuEntry, IommuError, IommuModel, LeafSize, LARGE_PAGE_SIZE,
-    MAX_ADDRESS, MAX_DOMAINS, MAX_ENTRIES_PER_DOMAIN, MAX_HPA, PAGE_SIZE,
+    Access, DeviceId, DomainId, FaultKind, IommuEntry, IommuError, IommuModel, LeafSize,
+    MsiRoute, LARGE_PAGE_SIZE, MAX_ADDRESS, MAX_DOMAINS, MAX_ENTRIES_PER_DOMAIN, MAX_HPA,
+    PAGE_SIZE,
 };
 use mmu::Perms;
 
@@ -662,6 +663,55 @@ fn snapshot_roundtrips_domains_mappings_devices_and_passthrough() {
     assert_eq!(restored.translate_device(passthrough, 0x9000), Some(0x9000));
     assert_eq!(restored.passthrough_count(), 1);
     assert_eq!(restored.device_count(), 2);
+}
+
+#[test]
+fn msi_remapping_and_fault_queue_roundtrip_in_snapshot() {
+    let mut iommu = model();
+    iommu.set_interrupt_remapping(true);
+    assert!(iommu.interrupt_remapping_enabled());
+    let device = DeviceId(0x33);
+    let route = MsiRoute {
+        address: 0xFEE0_3000,
+        data: 0x44,
+    };
+    assert_eq!(iommu.map_msi(device, 0x41, route), Ok(()));
+    assert_eq!(iommu.translate_msi(device, 0x41), Some(route));
+    // Missing route queues an interrupt fault.
+    assert_eq!(iommu.translate_msi(device, 0x42), None);
+    assert_eq!(iommu.queued_faults(), 1);
+    let domain = domain_of(&mut iommu);
+    assert_eq!(iommu.bind_device(domain, device), Ok(()));
+    let read_only = Perms {
+        read: true,
+        write: false,
+        execute: false,
+    };
+    assert_eq!(iommu.map(domain, 0x1000, 0x20_0000, PAGE, read_only), Ok(1));
+    // Permission and translation faults are queued too.
+    assert_eq!(
+        iommu.translate_device_access(device, 0x1000, Access::Write),
+        None
+    );
+    assert_eq!(iommu.translate_device(device, 0x9000), None);
+    assert_eq!(iommu.queued_faults(), 3);
+    let first = iommu.next_fault().expect("interrupt fault");
+    assert_eq!(first.kind, FaultKind::Interrupt);
+    let second = iommu.next_fault().expect("permission fault");
+    assert_eq!(second.kind, FaultKind::Permission);
+    assert_eq!(second.access, Some(Access::Write));
+    let third = iommu.next_fault().expect("translation fault");
+    assert_eq!(third.kind, FaultKind::Translation);
+    // Snapshot preserves the interrupt-remapping table and queued faults.
+    assert_eq!(iommu.map_msi(device, 0x50, route), Ok(()));
+    assert_eq!(iommu.translate_msi(device, 0x42), None);
+    let snapshot = iommu.snapshot();
+    let mut restored = IommuModel::from_snapshot(&snapshot).expect("valid snapshot");
+    assert_eq!(restored.snapshot(), snapshot);
+    assert_eq!(restored.translate_msi(device, 0x41), Some(route));
+    assert_eq!(restored.next_fault().map(|f| f.kind), Some(FaultKind::Interrupt));
+    assert!(restored.unmap_msi(device, 0x50));
+    assert!(!restored.unmap_msi(device, 0x50));
 }
 
 #[test]
