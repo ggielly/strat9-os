@@ -40,6 +40,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use crate::{
     memory::frame::{FrameAllocOptions, FramePurpose, PhysFrame},
     s9vm::{
+        apicv, apicv_vmx,
         caps::HwCaps,
         control::{field, ControlBlock, ControlError, RunPolicy},
         exit::{ExitClass, ExitReason},
@@ -452,6 +453,29 @@ fn alloc_msr_bitmap() -> Option<PhysFrame> {
     Some(frame)
 }
 
+/// Allocates one zeroed 4 KiB frame for APICv state.
+fn alloc_apicv_frame() -> Option<PhysFrame> {
+    let frame = crate::sync::with_irqs_disabled(|token| {
+        FrameAllocOptions::new()
+            .purpose(FramePurpose::KernelData)
+            .allocate(token)
+            .ok()
+    })?;
+    let base = crate::memory::phys_to_virt(frame.start_address.as_u64()) as *mut u8;
+    // SAFETY: the frame is exclusively owned by this vCPU and HHDM-mapped.
+    unsafe {
+        core::ptr::write_bytes(base, 0, 4096);
+    }
+    Some(frame)
+}
+
+fn write_le32(base: *mut u8, offset: usize, value: u32) {
+    // SAFETY: caller guarantees `base + offset .. +4` is mapped writable.
+    unsafe {
+        core::ptr::write_volatile(base.add(offset).cast::<u32>(), value);
+    }
+}
+
 /// Number of preemption-timer counts per guest time slice.
 ///
 /// The count rate is encoded in `IA32_VMX_MISC` bits 4:0 (the timer counts at
@@ -520,6 +544,14 @@ pub struct Vcpu {
     /// MSR bitmap intercepting the modelled MSRs, the x2APIC window and all
     /// unmodelled writes, when supported.
     msr_bitmap: Option<PhysFrame>,
+    /// Opt-in hardware APICv activation requested through the vCPU ABI.
+    apicv_requested: bool,
+    /// Guest local APIC id programmed in the virtual-APIC page/descriptor.
+    apicv_apic_id: u8,
+    /// Virtual-APIC page frame (4 KiB aligned), allocated on first activation.
+    virtual_apic: Option<PhysFrame>,
+    /// Posted-interrupt descriptor frame (64-byte aligned at offset 0).
+    posted_descriptor: Option<PhysFrame>,
     /// Three 16-byte-aligned MSR lists used by every entry and exit.
     msr_switch: PhysFrame,
     /// Per-vCPU shadow of the modelled MSRs.
@@ -611,6 +643,10 @@ impl Vcpu {
             exit: None,
             preemption_timer: None,
             msr_bitmap: None,
+            apicv_requested: false,
+            apicv_apic_id: 0,
+            virtual_apic: None,
+            posted_descriptor: None,
             msr_switch,
             msr: MsrModel::new(),
             fpu,
@@ -1132,6 +1168,7 @@ impl Vcpu {
         if self.msr_bitmap.is_none() {
             self.msr_bitmap = Some(alloc_msr_bitmap().ok_or(VcpuError::OutOfMemory)?);
         }
+        self.prepare_apicv(caps)?;
         // SAFETY: block loaded; widths match the fields.
         unsafe {
             self.write_guest_state(guest)?;
@@ -1173,6 +1210,26 @@ impl Vcpu {
             self.control.write_u64(field::TSC_OFFSET, 0)?;
             self.control
                 .write_u64(field::MSR_BITMAP, self.msr_bitmap_phys())?;
+            if let Some(plan) = self.apicv_plan(caps) {
+                if let Some(virtual_apic) = self.virtual_apic.as_ref() {
+                    self.control.write_u64(
+                        field::VIRTUAL_APIC_ADDRESS,
+                        virtual_apic.start_address.as_u64(),
+                    )?;
+                }
+                if plan.posted_descriptor {
+                    if let Some(descriptor) = self.posted_descriptor.as_ref() {
+                        self.control.write_u64(
+                            field::POSTED_INTERRUPT_DESCRIPTOR,
+                            descriptor.start_address.as_u64(),
+                        )?;
+                    }
+                }
+                self.control.write_u64(field::EOI_EXIT_BITMAP_0, 0)?;
+                self.control.write_u64(field::EOI_EXIT_BITMAP_1, 0)?;
+                self.control.write_u64(field::EOI_EXIT_BITMAP_2, 0)?;
+                self.control.write_u64(field::EOI_EXIT_BITMAP_3, 0)?;
+            }
             self.control.write_u64(field::IO_BITMAP_A, 0)?;
             self.control.write_u64(field::IO_BITMAP_B, 0)?;
             self.control
@@ -1357,6 +1414,9 @@ impl Vcpu {
         if self.preemption_timer.is_some() {
             pin |= bits::PIN_PREEMPTION_TIMER;
         }
+        if let Some(plan) = self.apicv_plan(caps) {
+            pin |= plan.pin;
+        }
         let pin = caps.pin_allowed.apply(pin);
         if pin & bits::PIN_NMI_EXITING == 0 {
             return Err(VcpuError::MissingRequiredControl("NMI exiting"));
@@ -1385,6 +1445,9 @@ impl Vcpu {
         }
         if caps.pause_loop_exiting {
             secondary |= bits::SECONDARY_PAUSE_LOOP_EXITING;
+        }
+        if let Some(plan) = self.apicv_plan(caps) {
+            secondary |= plan.secondary;
         }
         let secondary = caps.secondary_proc_allowed.apply(secondary);
         if secondary & bits::SECONDARY_ENABLE_RDTSCP == 0 {
@@ -2056,6 +2119,80 @@ impl Vcpu {
         }
     }
 
+    /// Requests hardware APICv activation for this vCPU on the next
+    /// configuration, with the guest local APIC id `apic_id`.
+    pub fn set_apicv_hw(&mut self, enabled: bool, apic_id: u8) {
+        self.apicv_requested = enabled;
+        self.apicv_apic_id = apic_id;
+    }
+
+    /// True when hardware APICv controls are effectively planned for `caps`
+    /// and the backing pages have been allocated.
+    pub fn apicv_hw_active(&self, caps: &HwCaps) -> bool {
+        self.apicv_plan(caps).is_some()
+    }
+
+    fn apicv_plan(&self, caps: &HwCaps) -> Option<apicv_vmx::ApicvVmxPlan> {
+        if !self.apicv_requested || self.virtual_apic.is_none() {
+            return None;
+        }
+        let plan = apicv_vmx::plan(
+            caps.apic_register_virt,
+            caps.virtual_interrupt_delivery,
+            caps.posted_interrupts,
+            caps.secondary_proc_allowed.may_be_one,
+            caps.pin_allowed.may_be_one,
+        )?;
+        if plan.posted_descriptor && self.posted_descriptor.is_none() {
+            return None;
+        }
+        Some(plan)
+    }
+
+    /// Allocates and initializes the virtual-APIC page and posted-interrupt
+    /// descriptor the first time APICv is requested and supported.
+    fn prepare_apicv(&mut self, caps: &HwCaps) -> Result<(), VcpuError> {
+        if !self.apicv_requested {
+            return Ok(());
+        }
+        let Some(plan) = apicv_vmx::plan(
+            caps.apic_register_virt,
+            caps.virtual_interrupt_delivery,
+            caps.posted_interrupts,
+            caps.secondary_proc_allowed.may_be_one,
+            caps.pin_allowed.may_be_one,
+        ) else {
+            return Ok(());
+        };
+        if self.virtual_apic.is_none() {
+            let frame = alloc_apicv_frame().ok_or(VcpuError::OutOfMemory)?;
+            let base = crate::memory::phys_to_virt(frame.start_address.as_u64()) as *mut u8;
+            let id = (u32::from(self.apicv_apic_id) << 24) as u32;
+            write_le32(base, 0x20, id); // APIC ID
+            write_le32(base, 0x30, 0x0005_0014); // VERSION
+            write_le32(base, 0xD0, id | 0x0001_0000); // LDR
+            write_le32(base, 0xE0, 0xFFFF_FFFF); // DFR flat
+            write_le32(base, 0xF0, 0x0000_01FF); // SVR enabled
+            self.virtual_apic = Some(frame);
+        }
+        if plan.posted_descriptor && self.posted_descriptor.is_none() {
+            let frame = alloc_apicv_frame().ok_or(VcpuError::OutOfMemory)?;
+            let descriptor = apicv::PostedInterruptDescriptor::new(
+                plan.notification_vector,
+                self.apicv_apic_id,
+            )
+            .encode();
+            let base = crate::memory::phys_to_virt(frame.start_address.as_u64()) as *mut u8;
+            // SAFETY: the frame is exclusive and HHDM-mapped; descriptor is
+            // 64 bytes at offset 0 (4 KiB aligned).
+            unsafe {
+                core::ptr::copy_nonoverlapping(descriptor.as_ptr(), base, descriptor.len());
+            }
+            self.posted_descriptor = Some(frame);
+        }
+        Ok(())
+    }
+
     /// Physical address of the MSR bitmap (0 when not used).
     pub fn msr_bitmap_phys(&self) -> u64 {
         self.msr_bitmap
@@ -2143,6 +2280,12 @@ impl Drop for Vcpu {
                 crate::memory::free_frame(token, self.control_frame);
                 crate::memory::buddy::free(token, self.host_stack.frame, 2);
                 if let Some(frame) = self.msr_bitmap.take() {
+                    crate::memory::free_frame(token, frame);
+                }
+                if let Some(frame) = self.virtual_apic.take() {
+                    crate::memory::free_frame(token, frame);
+                }
+                if let Some(frame) = self.posted_descriptor.take() {
                     crate::memory::free_frame(token, frame);
                 }
                 crate::memory::free_frame(token, self.msr_switch);

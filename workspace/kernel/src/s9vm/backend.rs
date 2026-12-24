@@ -461,6 +461,15 @@ impl HwVcpu {
         }
     }
 
+    /// Enables or disables hardware APICv on the next VT-x configuration.
+    pub fn set_apicv_hw(&mut self, enabled: bool, apic_id: u8) {
+        match self {
+            Self::Vmx(v) => v.set_apicv_hw(enabled, apic_id),
+            // AMD-V APIC virtualization (AVIC) is not wired yet.
+            Self::Svm(_) => {}
+        }
+    }
+
     /// True while an event is armed for the next guest entry.
     pub fn event_pending(&self) -> bool {
         match self {

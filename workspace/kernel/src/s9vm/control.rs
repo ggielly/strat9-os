@@ -152,6 +152,10 @@ pub mod field {
     pub const VIRTUAL_APIC_ADDRESS: u32 = 0x2012;
     pub const APIC_ACCESS_ADDRESS: u32 = 0x2014;
     pub const POSTED_INTERRUPT_DESCRIPTOR: u32 = 0x2016;
+pub const EOI_EXIT_BITMAP_0: u32 = 0x2018;
+pub const EOI_EXIT_BITMAP_1: u32 = 0x201A;
+pub const EOI_EXIT_BITMAP_2: u32 = 0x201C;
+pub const EOI_EXIT_BITMAP_3: u32 = 0x201E;
     pub const EPT_POINTER: u32 = 0x201A;
     pub const EPT_POINTER_LIST: u32 = 0x2024;
     pub const CONTROL_READ_BITMAP: u32 = 0x2026;
