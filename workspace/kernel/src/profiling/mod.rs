@@ -321,7 +321,10 @@ pub fn build_stack(
             Some(value) => value,
             None => break,
         };
-        let ret = match read(cur_rbp + 8) {
+        let Some(ret_slot) = cur_rbp.checked_add(8) else {
+            break;
+        };
+        let ret = match read(ret_slot) {
             Some(value) => value,
             None => break,
         };
@@ -350,6 +353,9 @@ fn read_kernel_u64(addr: u64) -> Option<u64> {
     if !is_kernel_address(addr) {
         return None;
     }
+    #[cfg(target_arch = "x86_64")]
+    let phys = crate::memory::paging::translate(x86_64::VirtAddr::new(addr))?;
+    #[cfg(not(target_arch = "x86_64"))]
     let phys = crate::memory::paging::translate(crate::arch::xshim::VirtAddr::new(addr))?;
     let virt = crate::memory::phys_to_virt(phys.as_u64());
     // SAFETY: `translate` returned a live physical mapping for `addr`; the HHDM
@@ -432,4 +438,30 @@ pub fn record_from_interrupt(frame: &crate::syscall::SyscallFrame) {
         depth,
         frames,
     });
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    #[test]
+    fn unwind_rbp_near_address_limit_does_not_overflow() {
+        let rbp = u64::MAX - 7; // 8-byte aligned kernel address
+        let mut read = |addr: u64| {
+            if addr == rbp {
+                Some(0xffff_8000_0000_0000)
+            } else {
+                None
+            }
+        };
+        let (frames, depth) = build_stack(
+            0xffff_ffff_8000_1000,
+            0xffff_8000_000f_0000,
+            rbp,
+            false,
+            &mut read,
+        );
+        assert_eq!(depth, 1);
+        assert_eq!(frames[0], 0xffff_ffff_8000_1000);
+    }
 }
