@@ -138,7 +138,11 @@ impl MmioDeviceInfo {
 pub fn discover(devices: &[RiscvVirtioMmioDevice], out: &mut [MmioDeviceInfo]) -> usize {
     let mut count = 0usize;
     for device in devices {
-        if count >= out.len() || device.size < 0x100 {
+        if count >= out.len()
+            || device.size < 0x108
+            || device.base == 0
+            || device.base % 4 != 0
+        {
             continue;
         }
         if read32(device.base, VIRTIO_MMIO_MAGIC_VALUE) != VIRTIO_MMIO_MAGIC {
@@ -177,10 +181,15 @@ pub fn discover(devices: &[RiscvVirtioMmioDevice], out: &mut [MmioDeviceInfo]) -
 /// transport); every optional feature is declined so the drivers can
 /// rely on the baseline split-virtqueue behaviour.
 pub fn initialize(info: &MmioDeviceInfo) -> Result<(), &'static str> {
-    if info.base == 0 {
-        return Err("virtio: null MMIO base");
+    if info.base == 0 || info.base % 4 != 0 {
+        return Err("virtio: invalid MMIO base");
     }
-    reset_device(info.base);
+    if !(1..=2).contains(&info.version) {
+        return Err("virtio: unsupported MMIO transport version");
+    }
+    if !reset_device(info.base) {
+        return Err("virtio: reset timeout");
+    }
     add_status(info.base, VIRTIO_STATUS_ACKNOWLEDGE);
     add_status(info.base, VIRTIO_STATUS_DRIVER);
 
@@ -209,14 +218,15 @@ pub fn initialize(info: &MmioDeviceInfo) -> Result<(), &'static str> {
 
 /// Reset a device: writing 0 to Status must bring it back to the
 /// initial state (VirtIO 1.2, 4.2.3.1).
-pub(crate) fn reset_device(base: u64) {
+pub(crate) fn reset_device(base: u64) -> bool {
     write32(base, VIRTIO_MMIO_STATUS, 0);
     for _ in 0..10_000 {
         if read32(base, VIRTIO_MMIO_STATUS) == 0 {
-            return;
+            return true;
         }
         core::hint::spin_loop();
     }
+    false
 }
 
 pub(crate) fn driver_ok(base: u64) {
@@ -472,8 +482,15 @@ impl SplitVirtqueue {
                     .add((self.last_used_idx % self.size) as usize),
             )
         };
+        // The device controls `element.id`: validate it before indexing the
+        // descriptor table (a malformed ID must not corrupt host memory).
+        if element.id as usize >= self.size as usize {
+            return None;
+        }
         self.last_used_idx = self.last_used_idx.wrapping_add(1);
-        self.free_chain(element.id as u16);
+        if !self.free_chain(element.id as u16) {
+            return None;
+        }
         Some((element.id as u16, element.len))
     }
 
@@ -482,24 +499,33 @@ impl SplitVirtqueue {
             return None;
         }
         let index = self.free_head;
+        if index as usize >= self.size as usize {
+            return None;
+        }
         // SAFETY: `index` is a valid descriptor owned by this queue.
         self.free_head = unsafe { (*self.desc.add(index as usize)).next };
         self.free_count -= 1;
         Some(index)
     }
 
-    fn free_chain(&mut self, head: u16) {
-        let mut current = head;
+    fn free_chain(&mut self, head: u16) -> bool {
+        let mut current = head as usize;
+        let limit = self.size as usize;
+        let mut visited = 0usize;
         loop {
+            if current >= limit || visited >= limit {
+                return false;
+            }
             // SAFETY: chain nodes come from this queue's descriptor table.
-            let desc = unsafe { &mut *self.desc.add(current as usize) };
+            let desc = unsafe { &mut *self.desc.add(current) };
             let has_next = desc.flags & VIRTQ_DESC_F_NEXT != 0;
-            let next = desc.next;
+            let next = desc.next as usize;
             desc.next = self.free_head;
-            self.free_head = current;
-            self.free_count += 1;
+            self.free_head = current as u16;
+            self.free_count = self.free_count.saturating_add(1).min(self.size);
+            visited += 1;
             if !has_next {
-                break;
+                return true;
             }
             current = next;
         }
@@ -537,6 +563,9 @@ pub(crate) fn setup_queue(
         write64(base, VIRTIO_MMIO_QUEUE_DEVICE_LOW, queue.used_phys());
         write32(base, VIRTIO_MMIO_QUEUE_READY, 1);
     } else {
+        if queue.desc_phys() & 0xFFF != 0 {
+            return Err("virtio: legacy queue is not page aligned");
+        }
         let pfn = queue.desc_phys() >> 12;
         if pfn > u32::MAX as u64 {
             return Err("virtio: legacy queue address above 4 GiB");

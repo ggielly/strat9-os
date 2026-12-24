@@ -43,20 +43,19 @@ const LSR_THRE: u8 = 1 << 5;
 /// LSR bit: data ready (received byte available).
 const LSR_DR: u8 = 1 << 0;
 
-static mut UART0_MMIO: Option<u64> = None;
+static UART0_MMIO: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(UART0_BASE);
 
 #[inline]
 unsafe fn reg(offset: u64) -> *mut u8 {
-    let base = core::ptr::addr_of!(UART0_MMIO).read().unwrap_or(UART0_BASE);
+    let base = UART0_MMIO.load(core::sync::atomic::Ordering::Relaxed);
     (base.wrapping_add(offset << REG_SHIFT)) as *mut u8
 }
 
 /// Initialise the UART. Nothing to configure on QEMU virt (firmware leaves
 /// it in a working state), we just record the base for potential remap.
 pub fn init() {
-    unsafe {
-        core::ptr::addr_of_mut!(UART0_MMIO).write(Some(UART0_BASE));
-    }
+    UART0_MMIO.store(UART0_BASE, core::sync::atomic::Ordering::Release);
 }
 
 /// Write one byte to the serial line (blocking).
@@ -137,9 +136,6 @@ macro_rules! serial_force_println {
     () => ($crate::arch::serial::_print(format_args!("\n")));
     ($($arg:tt)*) => ($crate::arch::serial::_print(format_args!("{}\n", format_args!($($arg)*))));
 }
-
-/// Store a boot cmdline for later retrieval (set by the SBI boot path).
-static mut CMDLINE: Option<&'static str> = None;
 
 /// Parse and retain the kernel cmdline from the boot protocol.
 pub unsafe fn parse_cmdline(_ptr: u64, _len: u64) {}

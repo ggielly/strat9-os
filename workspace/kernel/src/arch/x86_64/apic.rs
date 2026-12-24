@@ -135,8 +135,16 @@ pub fn lapic_id() -> u32 {
         return raw >> 24;
     }
 
-    let (_eax, ebx, _ecx, _edx) = super::cpuid(1, 0);
-    (ebx >> 24) & 0xFF
+    // Prefer the 32-bit x2APIC ID from CPUID leaf 0x1F/0xB when available.
+    let max_leaf = super::cpuid(0, 0).0;
+    if max_leaf >= 0x1F {
+        super::cpuid(0x1F, 0).3
+    } else if max_leaf >= 0x0B {
+        super::cpuid(0x0B, 0).3
+    } else {
+        let (_eax, ebx, _ecx, _edx) = super::cpuid(1, 0);
+        (ebx >> 24) & 0xFF
+    }
 }
 
 /// Check if the Local APIC has been initialized
@@ -334,6 +342,12 @@ pub fn init_ap() {
             }
             super::wrmsr(IA32_APIC_BASE_MSR, base | APIC_BASE_ENABLE | APIC_BASE_EXTD);
         }
+    } else {
+        // Ensure the local APIC is globally enabled on this AP too.
+        let base = super::rdmsr(IA32_APIC_BASE_MSR);
+        if base & APIC_BASE_ENABLE == 0 {
+            super::wrmsr(IA32_APIC_BASE_MSR, base | APIC_BASE_ENABLE);
+        }
     }
 
     // SAFETY: APIC base is mapped via HHDM and APIC is enabled.
@@ -413,6 +427,16 @@ pub fn send_ipi_raw(target_apic_id: u32, icr_low: u32) -> bool {
             return false;
         }
         return true;
+    }
+
+    // xAPIC: destination field is only 8 bits. Reject oversized IDs instead
+    // of truncating onto an unrelated CPU.
+    if target_apic_id > 0xFF {
+        log::warn!(
+            "LAPIC: xAPIC cannot address APIC ID {} (8-bit destination)",
+            target_apic_id
+        );
+        return false;
     }
 
     // xAPIC: two-step MMIO write (destination high, then command low).

@@ -33,13 +33,14 @@ static INTERVAL: AtomicU64 = AtomicU64::new(0);
 static NEXT_DEADLINE: AtomicU64 = AtomicU64::new(0);
 static TICKS: AtomicU64 = AtomicU64::new(0);
 
-fn program_deadline(deadline: u64) {
+fn program_deadline(deadline: u64) -> Result<(), &'static str> {
     if USE_SSTC.load(Ordering::Acquire) != 0 {
         unsafe {
             core::arch::asm!("csrw stimecmp, {0}", in(reg) deadline, options(nostack));
         }
+        Ok(())
     } else {
-        let _ = sbi::set_timer(deadline);
+        sbi::set_timer(deadline).map_err(|_| "SBI set_timer failed")
     }
 }
 
@@ -54,7 +55,10 @@ pub fn init(frequency: u64, sstc: bool) -> Result<u64, &'static str> {
     let now = super::rdtsc();
     let deadline = now.saturating_add(interval);
     USE_SSTC.store(u64::from(sstc), Ordering::Release);
-    program_deadline(deadline);
+    if let Err(error) = program_deadline(deadline) {
+        USE_SSTC.store(0, Ordering::Release);
+        return Err(error);
+    }
     FREQUENCY.store(frequency, Ordering::Release);
     INTERVAL.store(interval, Ordering::Release);
     NEXT_DEADLINE.store(deadline, Ordering::Release);
@@ -71,11 +75,20 @@ pub fn handle_interrupt() {
     if interval == 0 {
         return;
     }
-    let next = NEXT_DEADLINE
+    // Advance to the next future deadline; if the hart was delayed past one
+    // or more ticks, re-arm relative to now instead of programming a past
+    // deadline that would immediately re-fire in a storm.
+    let now = super::rdtsc();
+    let scheduled = NEXT_DEADLINE
         .load(Ordering::Acquire)
         .saturating_add(interval);
+    let next = if scheduled <= now {
+        now.saturating_add(interval)
+    } else {
+        scheduled
+    };
     NEXT_DEADLINE.store(next, Ordering::Release);
-    program_deadline(next);
+    let _ = program_deadline(next);
     crate::process::scheduler::timer_tick();
     TICKS.fetch_add(1, Ordering::AcqRel);
 }

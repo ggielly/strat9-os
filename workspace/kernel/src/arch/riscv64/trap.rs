@@ -26,7 +26,7 @@ use core::{
 /// `x1..x31`, then `sstatus`, `sepc`, `scause`, `stval`, then one padding
 /// word (used by the U-mode entry to keep the `PerCpu` pointer).
 #[repr(C)]
-pub(crate) struct TrapFrame {
+pub struct TrapFrame {
     pub ra: usize,
     pub sp: usize,
     pub gp: usize,
@@ -94,12 +94,238 @@ const SCAUSE_INTERRUPT: usize = 1 << (usize::BITS - 1);
 const SCAUSE_SUPERVISOR_TIMER: usize = 5;
 const SCAUSE_SUPERVISOR_EXTERNAL: usize = 9;
 const SCAUSE_ECALL_FROM_U: usize = 8;
+const SCAUSE_ILLEGAL_INSTRUCTION: usize = 2;
+const SCAUSE_INST_PAGE_FAULT: usize = 12;
+const SCAUSE_LOAD_PAGE_FAULT: usize = 13;
+const SCAUSE_STORE_PAGE_FAULT: usize = 15;
 
-extern "C" {
-    /// S-mode trap entry (see `boot/trap64.S`).
-    fn riscv_trap_entry();
-    /// U-mode trap entry (see `boot/trap64.S`).
-    fn riscv_user_trap_entry();
+/// S-mode trap entry: traps taken while the kernel is running.
+///
+/// Pushes the complete 288-byte `TrapFrame` on the current kernel stack,
+/// calls [`riscv_trap_handler`], restores every GPR (including t3/x28, which
+/// was previously clobbered by the CSR scratch), clears SIE and returns with
+/// `sret`.
+#[unsafe(naked)]
+unsafe extern "C" fn riscv_kernel_trap_entry_naked() -> ! {
+    core::arch::naked_asm!(
+        "addi sp, sp, -288",
+        "sd x1, 0(sp)",
+        "sd sp, 8(sp)",
+        "sd x3, 16(sp)",
+        "sd x4, 24(sp)",
+        "sd x5, 32(sp)",
+        "sd x6, 40(sp)",
+        "sd x7, 48(sp)",
+        "sd x8, 56(sp)",
+        "sd x9, 64(sp)",
+        "sd x10, 72(sp)",
+        "sd x11, 80(sp)",
+        "sd x12, 88(sp)",
+        "sd x13, 96(sp)",
+        "sd x14, 104(sp)",
+        "sd x15, 112(sp)",
+        "sd x16, 120(sp)",
+        "sd x17, 128(sp)",
+        "sd x18, 136(sp)",
+        "sd x19, 144(sp)",
+        "sd x20, 152(sp)",
+        "sd x21, 160(sp)",
+        "sd x22, 168(sp)",
+        "sd x23, 176(sp)",
+        "sd x24, 184(sp)",
+        "sd x25, 192(sp)",
+        "sd x26, 200(sp)",
+        "sd x27, 208(sp)",
+        "sd x28, 216(sp)",
+        "sd x29, 224(sp)",
+        "sd x30, 232(sp)",
+        "sd x31, 240(sp)",
+        "csrr t0, sstatus",
+        "csrr t1, sepc",
+        "csrr t2, scause",
+        "csrr t3, stval",
+        "sd t0, 248(sp)",
+        "sd t1, 256(sp)",
+        "sd t2, 264(sp)",
+        "sd t3, 272(sp)",
+        "sd zero, 280(sp)",
+        "mv a0, sp",
+        "call {handler}",
+        // Restore all GPRs except x2 (restored last), x5/x6/x28 (CSR
+        // scratch; reloaded after the CSR writes below).
+        "ld x1, 0(sp)",
+        "ld x3, 16(sp)",
+        "ld x4, 24(sp)",
+        "ld x7, 48(sp)",
+        "ld x8, 56(sp)",
+        "ld x9, 64(sp)",
+        "ld x10, 72(sp)",
+        "ld x11, 80(sp)",
+        "ld x12, 88(sp)",
+        "ld x13, 96(sp)",
+        "ld x14, 104(sp)",
+        "ld x15, 112(sp)",
+        "ld x16, 120(sp)",
+        "ld x17, 128(sp)",
+        "ld x18, 136(sp)",
+        "ld x19, 144(sp)",
+        "ld x20, 152(sp)",
+        "ld x21, 160(sp)",
+        "ld x22, 168(sp)",
+        "ld x23, 176(sp)",
+        "ld x24, 184(sp)",
+        "ld x25, 192(sp)",
+        "ld x26, 200(sp)",
+        "ld x27, 208(sp)",
+        "ld x29, 224(sp)",
+        "ld x30, 232(sp)",
+        "ld x31, 240(sp)",
+        "ld t0, 248(sp)",
+        "ld t1, 256(sp)",
+        "li t3, -3",
+        "and t0, t0, t3",
+        "csrw sstatus, t0",
+        "csrw sepc, t1",
+        "ld x5, 32(sp)",
+        "ld x6, 40(sp)",
+        "ld x28, 216(sp)",
+        "ld sp, 8(sp)",
+        "addi sp, sp, 288",
+        "sret",
+        handler = sym riscv_trap_handler,
+    );
+}
+
+/// U-mode trap entry: traps taken while userspace is running.
+///
+/// `sscratch` holds this hart's `PerCpu` pointer while in S-mode and across
+/// U-mode transitions. The first instruction swaps it with the current SP so
+/// no user memory is touched before switching to the kernel stack (a user SP
+/// pointing at kernel memory must never be dereferenced). All GPRs, including
+/// t0/t1, are preserved; temporary values live in the PerCpu scratch slots
+/// only while SIE=0.
+#[unsafe(naked)]
+unsafe extern "C" fn riscv_user_trap_entry_naked() -> ! {
+    core::arch::naked_asm!(
+        "csrrw sp, sscratch, sp",       // sp = PerCpu, sscratch = user SP
+        "sd t0, {scratch0}(sp)",
+        "sd t1, {scratch1}(sp)",
+        "csrr t0, sstatus",
+        "andi t0, t0, 0x100",           // SPP == 1 -> trap came from S-mode
+        "bnez t0, .Luser_kernel_fallback",
+        // U-mode path: switch to the current task's kernel stack.
+        "ld t0, {kernel_rsp}(sp)",
+        "bnez t0, 1f",
+        "ld t0, {trap_stack_top}(sp)",
+        "1:",
+        "mv t1, sp",                    // t1 = PerCpu pointer
+        "mv sp, t0",                    // sp = kernel stack top
+        "addi sp, sp, -288",
+        "sd x1, 0(sp)",
+        "csrr t0, sscratch",            // interrupted user SP
+        "sd t0, 8(sp)",
+        "sd x3, 16(sp)",
+        "sd x4, 24(sp)",
+        "ld t0, {scratch0}(t1)",
+        "sd t0, 32(sp)",                // user t0
+        "ld t0, {scratch1}(t1)",
+        "sd t0, 40(sp)",                // user t1
+        "sd x7, 48(sp)",
+        "sd x8, 56(sp)",
+        "sd x9, 64(sp)",
+        "sd x10, 72(sp)",
+        "sd x11, 80(sp)",
+        "sd x12, 88(sp)",
+        "sd x13, 96(sp)",
+        "sd x14, 104(sp)",
+        "sd x15, 112(sp)",
+        "sd x16, 120(sp)",
+        "sd x17, 128(sp)",
+        "sd x18, 136(sp)",
+        "sd x19, 144(sp)",
+        "sd x20, 152(sp)",
+        "sd x21, 160(sp)",
+        "sd x22, 168(sp)",
+        "sd x23, 176(sp)",
+        "sd x24, 184(sp)",
+        "sd x25, 192(sp)",
+        "sd x26, 200(sp)",
+        "sd x27, 208(sp)",
+        "sd x28, 216(sp)",
+        "sd x29, 224(sp)",
+        "sd x30, 232(sp)",
+        "sd x31, 240(sp)",
+        "csrw sscratch, t1",            // restore PerCpu invariant for S-mode
+        "csrr t0, sstatus",
+        "sd t0, 248(sp)",
+        "csrr t0, sepc",
+        "sd t0, 256(sp)",
+        "csrr t0, scause",
+        "sd t0, 264(sp)",
+        "csrr t0, stval",
+        "sd t0, 272(sp)",
+        "sd t1, 280(sp)",
+        "mv a0, sp",
+        "call {handler}",
+        // Return to U-mode.
+        "la t0, {user_entry}",
+        "csrw stvec, t0",
+        "ld t0, 248(sp)",
+        "li t1, -257",
+        "and t0, t0, t1",               // SPP = 0
+        "li t1, -3",
+        "and t0, t0, t1",               // SIE = 0 until sret
+        "csrw sstatus, t0",
+        "ld t0, 256(sp)",
+        "csrw sepc, t0",
+        "ld x1, 0(sp)",
+        "ld x3, 16(sp)",
+        "ld x4, 24(sp)",
+        "ld x5, 32(sp)",
+        "ld x6, 40(sp)",
+        "ld x7, 48(sp)",
+        "ld x8, 56(sp)",
+        "ld x9, 64(sp)",
+        "ld x10, 72(sp)",
+        "ld x11, 80(sp)",
+        "ld x12, 88(sp)",
+        "ld x13, 96(sp)",
+        "ld x14, 104(sp)",
+        "ld x15, 112(sp)",
+        "ld x16, 120(sp)",
+        "ld x17, 128(sp)",
+        "ld x18, 136(sp)",
+        "ld x19, 144(sp)",
+        "ld x20, 152(sp)",
+        "ld x21, 160(sp)",
+        "ld x22, 168(sp)",
+        "ld x23, 176(sp)",
+        "ld x24, 184(sp)",
+        "ld x25, 192(sp)",
+        "ld x26, 200(sp)",
+        "ld x27, 208(sp)",
+        "ld x28, 216(sp)",
+        "ld x29, 224(sp)",
+        "ld x30, 232(sp)",
+        "ld x31, 240(sp)",
+        "ld sp, 8(sp)",                 // interrupted user SP (last)
+        "sret",
+        ".Luser_kernel_fallback:",
+        // A trap taken from S-mode while stvec still pointed at the user
+        // entry: restore switch state and hand off to the kernel entry.
+        "la t0, {kernel_entry}",
+        "csrw stvec, t0",
+        "ld t0, {scratch0}(sp)",
+        "csrrw sp, sscratch, sp",       // restore kernel SP, PerCpu in sscratch
+        "j {kernel_entry}",
+        handler = sym riscv_trap_handler,
+        kernel_entry = sym riscv_kernel_trap_entry_naked,
+        user_entry = sym riscv_user_trap_entry_naked,
+        kernel_rsp = const super::percpu::KERNEL_RSP_OFFSET,
+        trap_stack_top = const super::percpu::TRAP_STACK_TOP_OFFSET,
+        scratch0 = const super::percpu::TRAP_SCRATCH0_OFFSET,
+        scratch1 = const super::percpu::TRAP_SCRATCH1_OFFSET,
+    );
 }
 
 /// Install the S-mode trap entry. Called once during boot.
@@ -107,7 +333,7 @@ pub fn init() {
     unsafe {
         asm!(
             "csrw stvec, {0}",
-            in(reg) riscv_trap_entry as *const () as usize,
+            in(reg) riscv_kernel_trap_entry_naked as *const () as usize,
             options(nostack)
         );
     }
@@ -119,7 +345,7 @@ pub fn prepare_user_entry() {
     unsafe {
         asm!(
             "csrw stvec, {0}",
-            in(reg) riscv_user_trap_entry as *const () as usize,
+            in(reg) riscv_user_trap_entry_naked as *const () as usize,
             options(nostack)
         );
     }
@@ -130,7 +356,7 @@ pub fn prepare_kernel_entry() {
     unsafe {
         asm!(
             "csrw stvec, {0}",
-            in(reg) riscv_trap_entry as *const () as usize,
+            in(reg) riscv_kernel_trap_entry_naked as *const () as usize,
             options(nostack)
         );
     }
@@ -185,14 +411,18 @@ pub(crate) extern "C" fn riscv_trap_handler(frame: *mut TrapFrame) {
         return;
     }
 
-    if !is_interrupt && code == SCAUSE_ECALL_FROM_U && frame.from_user() {
+    let from_user = frame.from_user();
+    if !is_interrupt && code == SCAUSE_ECALL_FROM_U && from_user {
         handle_user_syscall(frame);
+        return;
+    }
+    if !is_interrupt && from_user && handle_user_exception(frame, code) {
         return;
     }
 
     super::serial::_print(format_args!(
         "[strat9] trap{} scause={:#x} sepc={:#x} stval={:#x} sstatus={:#x}\r\n",
-        if frame.from_user() { " (U-mode)" } else { "" },
+        if from_user { " (U-mode)" } else { "" },
         frame.scause,
         frame.sepc,
         frame.stval,
@@ -202,6 +432,64 @@ pub(crate) extern "C" fn riscv_trap_handler(frame: *mut TrapFrame) {
     loop {
         unsafe {
             asm!("wfi", options(nomem, nostack));
+        }
+    }
+}
+
+/// Resolve a U-mode exception. Returns true when handled (fault delivered or
+/// page resolved); false means the caller should halt with diagnostics.
+fn handle_user_exception(frame: &TrapFrame, code: usize) -> bool {
+    let rip = frame.sepc as u64;
+    let stval = frame.stval as u64;
+    let Some(tid) = crate::process::current_task_id() else {
+        return false;
+    };
+    match code {
+        SCAUSE_INST_PAGE_FAULT | SCAUSE_LOAD_PAGE_FAULT | SCAUSE_STORE_PAGE_FAULT => {
+            if let Some(task) = crate::process::current_task_clone() {
+                let space = task.process.address_space_arc();
+                let page = stval & !0xFFF;
+                let mapped = space
+                    .translate(crate::arch::xshim::VirtAddr::new(page))
+                    .is_some();
+                if mapped {
+                    if code == SCAUSE_STORE_PAGE_FAULT
+                        && crate::syscall::fork::handle_cow_fault(stval, &space).is_ok()
+                    {
+                        return true;
+                    }
+                } else if space.handle_fault(stval).is_ok() {
+                    return true;
+                }
+            }
+            crate::silo::handle_user_fault(
+                tid,
+                crate::silo::SiloFaultReason::PageFault,
+                stval,
+                code as u64,
+                rip,
+            );
+            true
+        }
+        SCAUSE_ILLEGAL_INSTRUCTION => {
+            crate::silo::handle_user_fault(
+                tid,
+                crate::silo::SiloFaultReason::InvalidOpcode,
+                rip,
+                0,
+                rip,
+            );
+            true
+        }
+        _ => {
+            crate::silo::handle_user_fault(
+                tid,
+                crate::silo::SiloFaultReason::GeneralProtection,
+                stval,
+                code as u64,
+                rip,
+            );
+            true
         }
     }
 }

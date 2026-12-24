@@ -116,11 +116,6 @@ fn pte_for(pa: u64, flags: u64) -> u64 {
     ((pa >> 12) << PTE_PPN_SHIFT) | flags
 }
 
-#[inline]
-fn root_ptr() -> *mut PageTable {
-    core::ptr::addr_of_mut!(ROOT)
-}
-
 /// Kernel virtual pointer to a page-table frame.
 ///
 /// On riscv64 the HHDM is the identity map, but going through
@@ -149,7 +144,7 @@ unsafe fn next_table(table: *mut PageTable, index: usize) -> Option<*mut PageTab
     if entry & PTE_VALID == 0 || pte_is_leaf(entry) {
         return None;
     }
-    Some(pte_pa(entry) as *mut PageTable)
+    Some(table_ptr(pte_pa(entry)))
 }
 
 /// Return the next-level table at `table[index]`, allocating and wiring a
@@ -187,7 +182,7 @@ unsafe fn ensure_table(
         core::ptr::write_bytes(virt as *mut u8, 0, PAGE_SIZE as usize);
         (*table).entries[index] = pte_for(pa, inter_flags);
     }
-    Some(pa as *mut PageTable)
+    Some(table_ptr(pa))
 }
 
 /// Convert architecture-neutral shim flags into Sv39 leaf PTE bits.
@@ -360,7 +355,6 @@ pub fn unmap_in(root: u64, virt: u64, page_size: u64) -> Result<u64, MapError> {
         }
         let phys = pte_pa(*slot);
         *slot = 0;
-        drop(slot);
         sfence_vma_page(virt);
         Ok(phys)
     }
@@ -703,6 +697,9 @@ impl Sv39Mapper {
     pub fn map_ram(&mut self, base: u64, size: u64) -> Result<usize, MapError> {
         if base % MEGAPAGE_SIZE != 0 || size % MEGAPAGE_SIZE != 0 {
             return Err(MapError::Unaligned);
+        }
+        if base.checked_add(size).is_none() {
+            return Err(MapError::SizeOverflow);
         }
         let pages = (size / MEGAPAGE_SIZE) as usize;
         for page in 0..pages {

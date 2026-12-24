@@ -441,12 +441,28 @@ impl VgaWriter {
         if font_info.glyph_w == 0 || font_info.glyph_h == 0 {
             return false;
         }
+        if fb_addr.is_null() || fb_width == 0 || fb_height == 0 {
+            return false;
+        }
+        if fmt.bpp != 24 && fmt.bpp != 32 {
+            return false;
+        }
+        let bytes_pp = (fmt.bpp as usize) / 8;
+        let Some(min_pitch) = fb_width.checked_mul(bytes_pp) else {
+            return false;
+        };
+        if pitch < min_pitch || pitch.checked_mul(fb_height).is_none() {
+            return false;
+        }
         let status_bar_height = font_info.glyph_h;
         let hud_height = super::boot_progress::band_height(fb_height, font_info.glyph_h);
         let text_height = fb_height.saturating_sub(status_bar_height + hud_height);
         let cols = fb_width / font_info.glyph_w;
         let rows = text_height / font_info.glyph_h;
-        if cols == 0 || rows == 0 {
+        if cols == 0
+            || rows == 0
+            || cols.checked_mul(rows).is_none_or(|cells| cells > 4_000_000)
+        {
             return false;
         }
         let (fr, fg, fb) = color_to_rgb(Color::LightGrey);
@@ -1962,9 +1978,11 @@ impl VgaWriter {
             for row in 0..copy_h {
                 let src_row = row * src_width;
                 for col in 0..copy_w {
-                    self.draw_pixel(dst_x + col, dst_y + row, pixels[src_row + col]);
+                    let color = self.pack_color(pixels[src_row + col]);
+                    self.put_pixel_raw(dst_x + col, dst_y + row, color);
                 }
             }
+            self.mark_dirty_rect(dst_x, dst_y, copy_w, copy_h);
         }
         true
     }
@@ -2044,10 +2062,12 @@ impl VgaWriter {
             for row in 0..copy_h {
                 for col in 0..copy_w {
                     let i = (row * src_width + col) * 3;
-                    let color = RgbColor::new(bytes[i], bytes[i + 1], bytes[i + 2]);
-                    self.draw_pixel(dst_x + col, dst_y + row, color);
+                    let color =
+                        self.pack_color(RgbColor::new(bytes[i], bytes[i + 1], bytes[i + 2]));
+                    self.put_pixel_raw(dst_x + col, dst_y + row, color);
                 }
             }
+            self.mark_dirty_rect(dst_x, dst_y, copy_w, copy_h);
         }
         true
     }

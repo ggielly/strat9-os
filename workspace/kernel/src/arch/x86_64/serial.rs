@@ -142,9 +142,13 @@ pub extern "C" fn serial_task_main() -> ! {
 }
 
 /// Fixed-size buffer for kernel cmdline (up to 2KB).
+///
 /// SAFETY: Written once during early boot (single-threaded, IRQs disabled),
-/// then read-only. Safe for concurrent reads after initialization.
-static CMDLINE_BUF: [u8; 2048] = [0; 2048];
+/// then published via `CMDLINE_READY` (Release/Acquire) and read-only.
+struct CmdlineBuf(core::cell::UnsafeCell<[u8; 2048]>);
+// SAFETY: see invariant above; only early-boot single-threaded writes occur.
+unsafe impl Sync for CmdlineBuf {}
+static CMDLINE_BUF: CmdlineBuf = CmdlineBuf(core::cell::UnsafeCell::new([0; 2048]));
 static CMDLINE_LEN: AtomicUsize = AtomicUsize::new(0);
 static CMDLINE_READY: AtomicBool = AtomicBool::new(false);
 
@@ -408,20 +412,25 @@ pub unsafe fn parse_cmdline(ptr: u64, len: u64) {
         return;
     }
 
-    // Convert C string to Rust &str and copy into static buffer.
-    let cstr = core::ffi::CStr::from_ptr(ptr as *const core::ffi::c_char);
-    let cmdline = cstr.to_str().unwrap_or("");
+    // Bound the scan by the bootloader-supplied length: do not trust the
+    // buffer to be NUL-terminated within `len` bytes.
+    let raw_len = (len as usize).min(64 * 1024);
+    let bytes = unsafe { core::slice::from_raw_parts(ptr as *const u8, raw_len) };
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(raw_len);
+    let cmdline = core::str::from_utf8(&bytes[..end]).unwrap_or("");
+    let mut copy_len = cmdline.len().min(2047);
+    while copy_len > 0 && !cmdline.is_char_boundary(copy_len) {
+        copy_len -= 1;
+    }
 
-    let copy_len = cmdline.len().min(2047);
     // SAFETY: Single-threaded early boot, IRQs disabled. No concurrent access.
-    let buf_ptr = CMDLINE_BUF.as_ptr() as *mut u8;
-    core::ptr::copy_nonoverlapping(cmdline.as_ptr(), buf_ptr, copy_len);
+    let buf_ptr = unsafe { &mut *CMDLINE_BUF.0.get() };
+    buf_ptr[..copy_len].copy_from_slice(&cmdline.as_bytes()[..copy_len]);
     CMDLINE_LEN.store(copy_len, Ordering::Release);
     CMDLINE_READY.store(true, Ordering::Release);
 
     // Parse console parameters.
-    let cmdline_str =
-        core::str::from_utf8_unchecked(core::slice::from_raw_parts(buf_ptr, copy_len));
+    let cmdline_str = &cmdline[..copy_len];
 
     let mut has_serial_console = false;
     let mut baud: Option<u32> = None;
@@ -468,9 +477,11 @@ pub fn get_cmdline() -> &'static str {
     if !CMDLINE_READY.load(Ordering::Acquire) {
         return "";
     }
-    let len = CMDLINE_LEN.load(Ordering::Acquire);
-    // SAFETY: CMDLINE_READY guarantees CMDLINE_BUF has been written.
-    unsafe { core::str::from_utf8_unchecked(&CMDLINE_BUF[..len]) }
+    let len = CMDLINE_LEN.load(Ordering::Acquire).min(2048);
+    // SAFETY: CMDLINE_READY (Release/Acquire) guarantees the prefix was
+    // written as valid UTF-8 and is immutable afterwards.
+    let buf = unsafe { &*CMDLINE_BUF.0.get() };
+    unsafe { core::str::from_utf8_unchecked(&buf[..len]) }
 }
 
 /// Print to serial port

@@ -65,13 +65,32 @@ static ECAM_REGIONS: SpinLock<Vec<EcamRegion>> = SpinLock::new(Vec::new());
 ///
 /// `ecam_base` is the MMIO base address of the ECAM region.
 /// `bus`, `device`, `function` identify the device; `offset` is the register.
+fn ecam_addr(
+    ecam_base: usize,
+    bus: u8,
+    device: u8,
+    function: u8,
+    offset: u16,
+) -> Option<usize> {
+    if device >= 32 || function >= 8 || offset > 0x1000 {
+        return None;
+    }
+    let aligned = (offset as usize) & !0x03;
+    if aligned > 0xFFC {
+        return None;
+    }
+    ecam_base
+        .checked_add((bus as usize) << 20)?
+        .checked_add((device as usize) << 15)?
+        .checked_add((function as usize) << 12)?
+        .checked_add(aligned)
+}
+
 #[inline]
 unsafe fn ecam_read32(ecam_base: usize, bus: u8, device: u8, function: u8, offset: u16) -> u32 {
-    let addr = ecam_base
-        + ((bus as usize) << 20)
-        + ((device as usize) << 15)
-        + ((function as usize) << 12)
-        + ((offset as usize) & !0x03);
+    let Some(addr) = ecam_addr(ecam_base, bus, device, function, offset) else {
+        return 0xFFFF_FFFF;
+    };
     core::ptr::read_volatile(addr as *const u32)
 }
 
@@ -79,12 +98,9 @@ unsafe fn ecam_read32(ecam_base: usize, bus: u8, device: u8, function: u8, offse
 #[inline]
 #[allow(dead_code)] // Retained ECAM register accessor.
 unsafe fn ecam_write32(ecam_base: usize, bus: u8, device: u8, function: u8, offset: u16, val: u32) {
-    let addr = ecam_base
-        + ((bus as usize) << 20)
-        + ((device as usize) << 15)
-        + ((function as usize) << 12)
-        + ((offset as usize) & !0x03);
-    core::ptr::write_volatile(addr as *mut u32, val);
+    if let Some(addr) = ecam_addr(ecam_base, bus, device, function, offset) {
+        core::ptr::write_volatile(addr as *mut u32, val);
+    }
 }
 
 /// Read a single byte from ECAM config space.
@@ -355,40 +371,45 @@ pub mod ext_cap_id {
     pub const PF_SRIOV: u16 = 0x0029;
 }
 
-/// SR-IOV capability register offsets (relative to capability base).
+/// SR-IOV extended capability register offsets (relative to capability base,
+/// including the 4-byte PCIe extended capability header).
 pub mod sriov_cap {
-    /// Capability register (16-bit)
-    pub const CAP: u8 = 0x00;
+    /// SR-IOV Capabilities register (32-bit, at +0x04 after header)
+    pub const CAP: u8 = 0x04;
     /// SR-IOV Control register (16-bit)
-    pub const CONTROL: u8 = 0x02;
+    pub const CONTROL: u8 = 0x08;
     /// SR-IOV Status register (16-bit)
-    pub const STATUS: u8 = 0x04;
-    /// SR-IOV PCIe Capability register (32-bit)
-    pub const PCIE_CAP: u8 = 0x08;
-    /// SR-IOV ARI Capability register (32-bit)
-    pub const ARI_CAP: u8 = 0x0C;
+    pub const STATUS: u8 = 0x0A;
     /// SR-IOV Initial VFs (16-bit)
-    pub const INITIAL_VF: u8 = 0x10;
+    pub const INITIAL_VF: u8 = 0x0C;
     /// SR-IOV Total VFs (16-bit)
-    pub const TOTAL_VF: u8 = 0x12;
+    pub const TOTAL_VF: u8 = 0x0E;
     /// SR-IOV Number of VFs (16-bit)
-    pub const NUM_VF: u8 = 0x14;
+    pub const NUM_VF: u8 = 0x10;
     /// SR-IOV Function Dependency Link (8-bit)
-    pub const FDL: u8 = 0x16;
+    pub const FDL: u8 = 0x12;
+    /// SR-IOV First VF Offset (16-bit)
+    pub const VF_OFFSET: u8 = 0x14;
+    /// SR-IOV VF Stride (16-bit)
+    pub const VF_STRIDE: u8 = 0x16;
+    /// SR-IOV VF Device ID (16-bit)
+    pub const VF_DEVICE_ID: u8 = 0x1A;
+    /// SR-IOV Supported Page Sizes (32-bit)
+    pub const SUPPORTED_PAGE_SIZES: u8 = 0x1C;
     /// SR-IOV System Page Size (32-bit)
-    pub const SYS_PAGE_SIZE: u8 = 0x18;
+    pub const SYS_PAGE_SIZE: u8 = 0x20;
     /// SR-IOV BAR0 offset (32-bit)
-    pub const BAR0_OFFSET: u8 = 0x1C;
+    pub const BAR0_OFFSET: u8 = 0x24;
     /// SR-IOV BAR1 offset (32-bit)
-    pub const BAR1_OFFSET: u8 = 0x20;
+    pub const BAR1_OFFSET: u8 = 0x28;
     /// SR-IOV BAR2 offset (32-bit)
-    pub const BAR2_OFFSET: u8 = 0x24;
+    pub const BAR2_OFFSET: u8 = 0x2C;
     /// SR-IOV BAR3 offset (32-bit)
-    pub const BAR3_OFFSET: u8 = 0x28;
+    pub const BAR3_OFFSET: u8 = 0x30;
     /// SR-IOV BAR4 offset (32-bit)
-    pub const BAR4_OFFSET: u8 = 0x2C;
+    pub const BAR4_OFFSET: u8 = 0x34;
     /// SR-IOV BAR5 offset (32-bit)
-    pub const BAR5_OFFSET: u8 = 0x30;
+    pub const BAR5_OFFSET: u8 = 0x38;
     /// SR-IOV VF Migration State Array Offset (32-bit)
     pub const VF_MIGRATION_STATE: u8 = 0x3C;
 }
@@ -449,8 +470,12 @@ pub mod aer_cap {
 pub fn walk_ext_capabilities(dev: &PciDevice, cap_ptr: u16) -> Vec<(u16, u16)> {
     let mut caps = Vec::new();
     let mut offset = cap_ptr;
-
-    while offset >= 0x100 && offset < 0xFFF {
+    // PCIe config space is 4 KiB; bound traversal against malicious/buggy
+    // cyclic next pointers.
+    for _ in 0..(0x1000 / 4) {
+        if offset < 0x100 || offset > 0xFFC {
+            break;
+        }
         let dword = match dev.read_config_u32_ext(offset) {
             Some(v) => v,
             None => break,
@@ -464,8 +489,8 @@ pub fn walk_ext_capabilities(dev: &PciDevice, cap_ptr: u16) -> Vec<(u16, u16)> {
 
         caps.push((cap_id, offset));
 
-        if next_ptr == 0 || next_ptr == offset {
-            break; // End of list or self-loop
+        if next_ptr == 0 || next_ptr == offset || next_ptr < 0x100 {
+            break; // End of list or invalid/self-loop pointer
         }
         offset = next_ptr;
     }
@@ -493,13 +518,31 @@ pub fn find_ext_capability(dev: &PciDevice, cap_id: u16) -> Option<u16> {
 /// Read SR-IOV capability information from a PCI device.
 ///
 /// Returns `None` if the device doesn't have SR-IOV capability.
+fn ext_read_u32(dev: &PciDevice, base: u16, offset: u8) -> Option<u32> {
+    let off = base.checked_add(offset as u16)?;
+    if off > 0xFFC {
+        return None;
+    }
+    dev.read_config_u32_ext(off)
+}
+
+fn ext_read_u16(dev: &PciDevice, base: u16, offset: u8) -> Option<u16> {
+    let off = base.checked_add(offset as u16)?;
+    let aligned = off & !0x03;
+    if aligned < 0x100 || aligned > 0xFFC {
+        return None;
+    }
+    let dword = dev.read_config_u32_ext(aligned)?;
+    Some((dword >> ((off & 0x02) * 8)) as u16)
+}
+
 pub fn read_sriov_info(dev: &PciDevice) -> Option<SriovInfo> {
     let cap_offset = find_ext_capability(dev, ext_cap_id::SRIOV)?;
-    let control = dev.read_config_u32_ext(cap_offset + sriov_cap::CONTROL as u16)? as u16;
-    let status = dev.read_config_u32_ext(cap_offset + sriov_cap::STATUS as u16)? as u16;
-    let initial_vf = dev.read_config_u32_ext(cap_offset + sriov_cap::INITIAL_VF as u16)? as u16;
-    let total_vf = dev.read_config_u32_ext(cap_offset + sriov_cap::TOTAL_VF as u16)? as u16;
-    let num_vf = dev.read_config_u32_ext(cap_offset + sriov_cap::NUM_VF as u16)? as u16;
+    let control = ext_read_u16(dev, cap_offset, sriov_cap::CONTROL)?;
+    let status = ext_read_u16(dev, cap_offset, sriov_cap::STATUS)?;
+    let initial_vf = ext_read_u16(dev, cap_offset, sriov_cap::INITIAL_VF)?;
+    let total_vf = ext_read_u16(dev, cap_offset, sriov_cap::TOTAL_VF)?;
+    let num_vf = ext_read_u16(dev, cap_offset, sriov_cap::NUM_VF)?;
 
     Some(SriovInfo {
         cap_offset,
@@ -534,11 +577,11 @@ pub struct SriovInfo {
 /// Read AER (Advanced Error Reporting) capability information.
 pub fn read_aer_info(dev: &PciDevice) -> Option<AerInfo> {
     let cap_offset = find_ext_capability(dev, ext_cap_id::AER)?;
-    let uncerr_status = dev.read_config_u32_ext(cap_offset + aer_cap::UNCERR_STATUS as u16)?;
-    let uncerr_mask = dev.read_config_u32_ext(cap_offset + aer_cap::UNCERR_MASK as u16)?;
-    let corerr_status = dev.read_config_u32_ext(cap_offset + aer_cap::CORERR_STATUS as u16)?;
-    let corerr_mask = dev.read_config_u32_ext(cap_offset + aer_cap::CORERR_MASK as u16)?;
-    let err_cap = dev.read_config_u32_ext(cap_offset + aer_cap::ERR_CAP as u16)?;
+    let uncerr_status = ext_read_u32(dev, cap_offset, aer_cap::UNCERR_STATUS)?;
+    let uncerr_mask = ext_read_u32(dev, cap_offset, aer_cap::UNCERR_MASK)?;
+    let corerr_status = ext_read_u32(dev, cap_offset, aer_cap::CORERR_STATUS)?;
+    let corerr_mask = ext_read_u32(dev, cap_offset, aer_cap::CORERR_MASK)?;
+    let err_cap = ext_read_u32(dev, cap_offset, aer_cap::ERR_CAP)?;
 
     Some(AerInfo {
         cap_offset,
@@ -758,6 +801,9 @@ impl PciDevice {
     ///
     /// Uses ECAM MMIO when available. Returns `None` if ECAM is not mapped.
     pub fn read_config_u32_ext(&self, offset: u16) -> Option<u32> {
+        if offset < 0x100 || offset > 0xFFC {
+            return None;
+        }
         let regions = ECAM_REGIONS.lock();
         let ecam = regions.iter().find_map(|r| {
             if self.address.bus >= r.start_bus && self.address.bus <= r.end_bus {
@@ -766,6 +812,13 @@ impl PciDevice {
                 None
             }
         })?;
+        ecam_addr(
+            ecam,
+            self.address.bus,
+            self.address.device,
+            self.address.function,
+            offset,
+        )?;
         Some(unsafe {
             ecam_read32(
                 ecam,
@@ -1062,7 +1115,7 @@ fn quirk_zero_irq_line(vendor_id: u16, device_id: u16, irq_line: u8) -> u8 {
     {
         return 0;
     }
-    0
+    irq_line
 }
 
 fn valid_header_type(header_type: u8) -> bool {
@@ -1244,6 +1297,9 @@ pub fn rescan() -> usize {
         let mut cache = PCI_DEVICE_CACHE.lock();
         *cache = None;
     }
+    // Each ECAM scan republishes the region map; clear the old entries so
+    // repeated hotplug rescans cannot grow the list without bound.
+    ECAM_REGIONS.lock().clear();
     all_devices().len()
 }
 
@@ -1293,9 +1349,18 @@ fn scan_ecam_devices() -> Vec<PciDevice> {
         let ecam_phys = entry.base_address;
         let start_bus = entry.start_bus;
         let end_bus = entry.end_bus;
+        if ecam_phys == 0 || ecam_phys % 4096 != 0 || end_bus < start_bus {
+            continue;
+        }
+        let bus_count = end_bus as u64 - start_bus as u64 + 1;
+        let Some(region_size) = bus_count.checked_mul(32 * 8 * 4096) else {
+            continue;
+        };
+        if ecam_phys.checked_add(region_size).is_none() {
+            continue;
+        }
 
         // Ensure the ECAM region is identity-mapped
-        let region_size = ((end_bus as usize - start_bus as usize + 1) as u64) * (32 * 8 * 4096);
         memory::paging::ensure_identity_map_range(ecam_phys, region_size);
         let ecam_virt = crate::memory::phys_to_virt(ecam_phys) as usize;
 

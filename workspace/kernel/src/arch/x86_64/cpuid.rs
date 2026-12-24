@@ -149,6 +149,9 @@ static INITIALIZED: AtomicBool = AtomicBool::new(false);
 /// it reads this flag instead. Invariant: `INITIALIZED == true` implies this
 /// flag already holds the frozen boot CPU's XSAVE capability.
 static USES_XSAVE: AtomicBool = AtomicBool::new(false);
+/// Lock-free copy of the host feature bitmap, published before INITIALIZED.
+/// Hot paths (stac/clac, CPU extension init) must not take `HOST_CPU`.
+static HOST_FEATURES: AtomicU64 = AtomicU64::new(0);
 
 /// Lock-free cache of the host's default XCR0 mask, written once during
 /// `init()`.  Used by `normalized_xcr0()` in the context-switch hot path
@@ -233,6 +236,7 @@ pub fn init() {
         info.features.contains(CpuFeatures::XSAVE),
         Ordering::Release,
     );
+    HOST_FEATURES.store(info.features.bits(), Ordering::Release);
     *HOST_CPU.lock() = Some(info);
     crate::e9_mark!(b'K');
     HOST_DEFAULT_XCR0_CACHE.store(default_xcr0, Ordering::Release);
@@ -246,6 +250,15 @@ pub fn host() -> CpuInfo {
         .lock()
         .clone()
         .expect("cpuid::init() not called yet")
+}
+
+/// Lock-free host feature bitmap (empty before `init()`).
+///
+/// Safe on hot paths that run with interrupts disabled (STAC/CLAC, AP
+/// startup) and must not acquire the global `HOST_CPU` spinlock.
+#[inline]
+pub fn features_fast() -> CpuFeatures {
+    CpuFeatures::from_bits_truncate(HOST_FEATURES.load(Ordering::Acquire))
 }
 
 /// Whether the boot CPU supports XSAVE.

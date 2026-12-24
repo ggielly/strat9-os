@@ -84,20 +84,40 @@ const GSTS_TES: u32 = 1 << 31;
 const ECAP_QI: u64 = 1 << 1;
 const ECAP_IR: u64 = 1 << 3;
 const ECAP_PT: u64 = 1 << 5;
+/// Scalable Mode Translation Support: changes QI descriptor size/layout to
+/// 256-bit entries; this driver only implements the legacy format.
+const ECAP_SMTS: u64 = 1 << 43;
 
 const CAP_CM: u64 = 1 << 7;
+const CAP_READ_DRAIN: u64 = 1 << 55;
+const CAP_WRITE_DRAIN: u64 = 1 << 54;
 
 /// Second-level page-table flags.
 const SL_PRESENT: u64 = 1 << 0;
 const SL_WRITE: u64 = 1 << 1;
 const SL_SUPERPAGE: u64 = 1 << 7;
 const SL_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
+/// 48-bit guest address width (AGAW = 0b010) used by context entries.
+const IOVA_LIMIT: u64 = 1 << 48;
+/// 52-bit physical address width represented by the second-level PTE mask.
+const PHYS_LIMIT: u64 = 1 << 52;
 
 /// QI descriptor types (ESXi `IOMMU-ANALYSE.md` §3.6).
 const QI_CONTEXT: u64 = 1;
 const QI_IOTLB: u64 = 2;
 const QI_IRTE: u64 = 4;
 const QI_WAIT: u64 = 5;
+/// Granularity field for global context/IOTLB invalidation (bits 5:4).
+const QI_GRAN_GLOBAL: u64 = 1 << 4;
+/// WAIT descriptor status-write bit (bit 5).
+const QI_WAIT_STATUS_WRITE: u64 = 1 << 5;
+/// Register-based IOTLB invalidation (CM=0 fallback).
+const DMA_TLB_IVT: u64 = 1 << 63;
+const DMA_TLB_GLOBAL_FLUSH: u64 = 1 << 60;
+const DMA_TLB_READ_DRAIN: u64 = 1 << 49;
+const DMA_TLB_WRITE_DRAIN: u64 = 1 << 48;
+const DMA_CCMD_ICC: u64 = 1 << 63;
+const DMA_CCMD_GLOBAL_INVL: u64 = 1 << 61;
 
 const QI_ENTRIES: usize = 256;
 const QI_SIZE_BYTES: usize = QI_ENTRIES * 16;
@@ -136,26 +156,27 @@ impl Qi {
         }
     }
 
-    fn wait(&self) {
+    fn wait(&self) -> bool {
         // Status word: set to ~0, ask the unit to write 0 on completion.
         // SAFETY: `status` is a 4 KiB page owned by this unit.
         unsafe {
             core::ptr::write_volatile(memory::phys_to_virt(self.status) as *mut u32, u32::MAX);
         }
         core::sync::atomic::fence(Ordering::SeqCst);
-        // WAIT descriptor: type 5, SW=1, status data 0, status address.
-        self.submit(QI_WAIT | (1 << 4), self.status);
+        // WAIT descriptor: type 5, SW=1 (bit 5), status data 0, status address.
+        self.submit(QI_WAIT | QI_WAIT_STATUS_WRITE, self.status);
         for _ in 0..20_000_000 {
             // SAFETY: as above.
             let value = unsafe {
                 core::ptr::read_volatile(memory::phys_to_virt(self.status) as *const u32)
             };
             if value == 0 {
-                return;
+                return true;
             }
             core::hint::spin_loop();
         }
         log::warn!("[IOMMU] QI WAIT timeout");
+        false
     }
 }
 
@@ -171,6 +192,10 @@ struct Unit {
 
 struct DomainShadow {
     slpt: u64,
+    /// Device this domain id was last assigned to. Domain ids are recycled by
+    /// the software layer; a new owner must never inherit the old shadow
+    /// table (contexts for the retired device still point at it).
+    owner: Sbdf,
 }
 
 struct IrTable {
@@ -189,6 +214,10 @@ impl IrTable {
             }
         }
         None
+    }
+
+    fn is_used(&self, index: usize) -> bool {
+        index < IRTE_COUNT && (self.used[index / 64] & (1u64 << (index % 64))) != 0
     }
 
     fn free(&mut self, index: usize) {
@@ -238,60 +267,15 @@ impl Backend for VtdBackend {
             return Err(IommuError::NotPresent);
         }
 
-        // Clear residual state (ESXi `VTDIommuPrecheckAndCleanup`).
-        for unit in &mut state.units {
-            mmio_write32(unit.virt, VTD_GCMD, 0);
-            if !wait_gsts_clear(unit.virt) {
-                return Err(IommuError::Hardware);
+        if let Err(err) = activate_locked(state) {
+            // Fail closed: leave no unit partially translating after an
+            // activation error.
+            for unit in &state.units {
+                mmio_write32(unit.virt, VTD_GCMD, 0);
             }
-            // Queued invalidation is mandatory when CM=1.
-            if unit.ecap & ECAP_QI != 0 {
-                qi_setup(unit)?;
-            } else if unit.cap & CAP_CM != 0 {
-                log::warn!(
-                    "[IOMMU] unit seg={} requires QI (CM=1) but ECAP.QI is absent",
-                    unit.segment
-                );
-                return Err(IommuError::Unsupported);
-            }
-        }
-
-        // Root table, then context-entry translation.
-        // Devices that are not migrated yet get a pass-through context entry
-        // so GPU/USB/virtio keep using physical DMA instead of faulting.
-        install_passthrough_contexts(state)?;
-        for unit in &mut state.units {
-            mmio_write64(unit.virt, VTD_RTADDR, state.root);
-            mmio_write32(
-                unit.virt,
-                VTD_GCMD,
-                mmio_read32(unit.virt, VTD_GCMD) | GCMD_SRTP,
-            );
-            if !wait_bits(unit.virt, VTD_GSTS, GSTS_RTPS) {
-                return Err(IommuError::Hardware);
-            }
-        }
-
-        // Optional interrupt remapping (kept off until every MSI is an IRTE).
-        if INTERRUPT_REMAPPING_ENABLED && state.units.iter().any(|unit| unit.ecap & ECAP_IR != 0) {
-            match ir_enable(state) {
-                Ok(()) => IR_ACTIVE.store(true, Ordering::Release),
-                Err(err) => log::warn!("[IOMMU] interrupt remapping unavailable: {:?}", err),
-            }
-        }
-
-        // Finally enable DMA translation.
-        for unit in &mut state.units {
-            mmio_write32(
-                unit.virt,
-                VTD_GCMD,
-                mmio_read32(unit.virt, VTD_GCMD) | GCMD_TE,
-            );
-            if !wait_bits(unit.virt, VTD_GSTS, GSTS_TES) {
-                log::error!("[IOMMU] unit seg={} refused TE", unit.segment);
-                return Err(IommuError::Hardware);
-            }
-            flush_unit(unit, true, true);
+            ACTIVE.store(false, Ordering::Release);
+            IR_ACTIVE.store(false, Ordering::Release);
+            return Err(err);
         }
 
         ACTIVE.store(true, Ordering::Release);
@@ -310,7 +294,9 @@ impl Backend for VtdBackend {
         if let Some(state) = STATE.lock().as_ref() {
             if state.domains.contains_key(&domain) {
                 for unit in &state.units {
-                    flush_unit(unit, false, true);
+                    if let Err(err) = flush_unit(unit, false, true) {
+                        log::warn!("[IOMMU] invalidate_domain flush failed: {:?}", err);
+                    }
                 }
             }
         }
@@ -326,6 +312,8 @@ impl Backend for VtdBackend {
         prot: DmaProt,
         kind: MappingKind,
     ) -> Result<(), IommuError> {
+        validate_sbdf(sbdf)?;
+        validate_mapping_range(iova, phys, len, kind)?;
         let mut guard = STATE.lock();
         let state = guard.as_mut().ok_or(IommuError::NotPresent)?;
 
@@ -338,18 +326,33 @@ impl Backend for VtdBackend {
                 context
             }
         };
-
         let slpt = match state.domains.get(&domain) {
-            Some(shadow) => shadow.slpt,
+            Some(shadow) if shadow.owner == sbdf => shadow.slpt,
+            Some(shadow) => {
+                // Domain id recycled for a different device. The retired
+                // device's context entry still points at the old shadow
+                // table: wipe it so the stale context sees no translations,
+                // then install a fresh private shadow for the new owner.
+                let old_slpt = shadow.slpt;
+                zero_table(old_slpt);
+                let slpt = alloc_zeroed_table()?;
+                state
+                    .domains
+                    .insert(domain, DomainShadow { slpt, owner: sbdf });
+                slpt
+            }
             None => {
                 let slpt = alloc_zeroed_table()?;
-                state.domains.insert(domain, DomainShadow { slpt });
+                state
+                    .domains
+                    .insert(domain, DomainShadow { slpt, owner: sbdf });
                 slpt
             }
         };
 
-        install_context_entry(context, sbdf, domain, slpt)?;
-
+        // Install the leaves first, then publish the context entry so the
+        // device can never observe a half-built table once the context
+        // cache is invalidated below.
         let mut offset = 0u64;
         while offset < len {
             if let Err(err) = install_leaf(slpt, iova + offset, phys + offset, kind, prot) {
@@ -363,9 +366,11 @@ impl Backend for VtdBackend {
             offset += kind.size();
         }
 
+        install_context_entry(context, sbdf, domain, slpt)?;
+
         if ACTIVE.load(Ordering::Acquire) {
             for unit in &state.units {
-                flush_unit(unit, true, true);
+                flush_unit(unit, true, true)?;
             }
         }
         Ok(())
@@ -379,6 +384,7 @@ impl Backend for VtdBackend {
         len: u64,
         kind: MappingKind,
     ) -> Result<(), IommuError> {
+        validate_iova_range(iova, len, kind)?;
         let guard = STATE.lock();
         let state = guard.as_ref().ok_or(IommuError::NotPresent)?;
         let shadow = state
@@ -392,12 +398,9 @@ impl Backend for VtdBackend {
             offset += kind.size();
         }
 
-        drop(guard);
         if ACTIVE.load(Ordering::Acquire) {
-            if let Some(state) = STATE.lock().as_ref() {
-                for unit in &state.units {
-                    flush_unit(unit, false, true);
-                }
+            for unit in &state.units {
+                flush_unit(unit, false, true)?;
             }
         }
         Ok(())
@@ -419,17 +422,26 @@ impl Backend for VtdBackend {
         if !IR_ACTIVE.load(Ordering::Acquire) {
             return Err(IommuError::NotReady);
         }
+        validate_sbdf(sbdf)?;
         let mut guard = STATE.lock();
         let state = guard.as_mut().ok_or(IommuError::NotPresent)?;
         let ir = state.ir.as_mut().ok_or(IommuError::NotReady)?;
         let index = ir.alloc().ok_or(IommuError::Hardware)?;
         let lapic = crate::arch::x86_64::apic::lapic_id();
         write_irte(ir, index, sbdf, vector, lapic);
-        for unit in &state.units {
-            if unit.ecap & ECAP_IR != 0 {
-                flush_unit(unit, false, false);
-                qi_flush_ir(unit);
+        let flush = (|| -> Result<(), IommuError> {
+            for unit in &state.units {
+                if unit.ecap & ECAP_IR != 0 {
+                    qi_flush_ir(unit)?;
+                }
             }
+            Ok(())
+        })();
+        if let Err(err) = flush {
+            if let Some(ir) = state.ir.as_mut() {
+                ir.free(index);
+            }
+            return Err(err);
         }
         // ESXi doorbell: 0xFEE00018 | ((index * 32) & 0xFFFE0), data = 0.
         let address = 0xFEE0_0018u64 | (((index as u64) * 32) & 0xFFFE0);
@@ -451,6 +463,14 @@ impl Backend for VtdBackend {
         if index >= IRTE_COUNT {
             return Err(IommuError::InvalidDomain);
         }
+        if !state
+            .ir
+            .as_ref()
+            .map(|ir| ir.is_used(index))
+            .unwrap_or(false)
+        {
+            return Err(IommuError::InvalidDomain);
+        }
         // Clear the IRTE first, then flush the IR caches.
         // SAFETY: the IR table is a 4 KiB page and index < IRTE_COUNT.
         unsafe {
@@ -460,7 +480,7 @@ impl Backend for VtdBackend {
         }
         for unit in &state.units {
             if unit.ecap & ECAP_IR != 0 {
-                qi_flush_ir(unit);
+                qi_flush_ir(unit)?;
             }
         }
         if let Some(ir) = state.ir.as_mut() {
@@ -468,6 +488,73 @@ impl Backend for VtdBackend {
         }
         Ok(())
     }
+}
+
+/// Activate translation on every unit; caller holds [`STATE`].
+fn activate_locked(state: &mut VtdState) -> Result<(), IommuError> {
+    // Clear residual state (ESXi `VTDIommuPrecheckAndCleanup`).
+    for unit in &mut state.units {
+        if unit.ecap & ECAP_SMTS != 0 {
+            log::warn!(
+                "[IOMMU] unit seg={} reports ECAP.SMTS: scalable-mode QI layout unsupported",
+                unit.segment
+            );
+            return Err(IommuError::Unsupported);
+        }
+        mmio_write32(unit.virt, VTD_GCMD, 0);
+        if !wait_gsts_clear(unit.virt) {
+            return Err(IommuError::Hardware);
+        }
+        // Queued invalidation is mandatory when CM=1.
+        if unit.ecap & ECAP_QI != 0 {
+            qi_setup(unit)?;
+        } else if unit.cap & CAP_CM != 0 {
+            log::warn!(
+                "[IOMMU] unit seg={} requires QI (CM=1) but ECAP.QI is absent",
+                unit.segment
+            );
+            return Err(IommuError::Unsupported);
+        }
+    }
+
+    // Root table, then context-entry translation.
+    // Devices that are not migrated yet get a pass-through context entry
+    // so GPU/USB/virtio keep using physical DMA instead of faulting.
+    install_passthrough_contexts(state)?;
+    for unit in &mut state.units {
+        mmio_write64(unit.virt, VTD_RTADDR, state.root);
+        mmio_write32(
+            unit.virt,
+            VTD_GCMD,
+            mmio_read32(unit.virt, VTD_GCMD) | GCMD_SRTP,
+        );
+        if !wait_bits(unit.virt, VTD_GSTS, GSTS_RTPS) {
+            return Err(IommuError::Hardware);
+        }
+    }
+
+    // Optional interrupt remapping (kept off until every MSI is an IRTE).
+    if INTERRUPT_REMAPPING_ENABLED && state.units.iter().any(|unit| unit.ecap & ECAP_IR != 0) {
+        match ir_enable(state) {
+            Ok(()) => IR_ACTIVE.store(true, Ordering::Release),
+            Err(err) => log::warn!("[IOMMU] interrupt remapping unavailable: {:?}", err),
+        }
+    }
+
+    // Finally enable DMA translation.
+    for unit in &mut state.units {
+        mmio_write32(
+            unit.virt,
+            VTD_GCMD,
+            mmio_read32(unit.virt, VTD_GCMD) | GCMD_TE,
+        );
+        if !wait_bits(unit.virt, VTD_GSTS, GSTS_TES) {
+            log::error!("[IOMMU] unit seg={} refused TE", unit.segment);
+            return Err(IommuError::Hardware);
+        }
+        flush_unit(unit, true, true)?;
+    }
+    Ok(())
 }
 
 // =============================================================================
@@ -596,8 +683,8 @@ fn qi_setup(unit: &mut Unit) -> Result<(), IommuError> {
         register_base: unit.virt,
         index: AtomicU16::new(0),
     };
-    mmio_write64(unit.virt, VTD_IQA, queue);
     mmio_write64(unit.virt, VTD_IQT, 0);
+    mmio_write64(unit.virt, VTD_IQA, queue);
     if mmio_read64(unit.virt, VTD_IQH) != 0 {
         return Err(IommuError::Hardware);
     }
@@ -624,34 +711,83 @@ fn wait_gsts_clear(virt: u64) -> bool {
     false
 }
 
-fn qi_flush_ir(unit: &Unit) {
+fn qi_flush_ir(unit: &Unit) -> Result<(), IommuError> {
     if let Some(qi) = &unit.qi {
+        // Type 4 (IEC): S=0 selects global interrupt-entry cache invalidation.
         qi.submit(QI_IRTE, 0);
-        qi.wait();
+        if !qi.wait() {
+            return Err(IommuError::Hardware);
+        }
     }
+    Ok(())
 }
 
-fn flush_unit(unit: &Unit, context: bool, iotlb: bool) {
+fn wait_reg_clear(virt: u64, offset: usize, mask: u64) -> bool {
+    for _ in 0..1_000_000 {
+        if mmio_read64(virt, offset) & mask == 0 {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+fn flush_unit(unit: &Unit, context: bool, iotlb: bool) -> Result<(), IommuError> {
     if let Some(qi) = &unit.qi {
         if context {
-            qi.submit(QI_CONTEXT, 0);
+            // Granularity bits 5:4 = 1 (global).
+            qi.submit(QI_CONTEXT | QI_GRAN_GLOBAL, 0);
         }
         if iotlb {
-            qi.submit(QI_IOTLB, 0);
+            // Granularity bits 5:4 = 1 (global).
+            qi.submit(QI_IOTLB | QI_GRAN_GLOBAL, 0);
         }
         if context || iotlb {
-            qi.wait();
+            if !qi.wait() {
+                return Err(IommuError::Hardware);
+            }
         }
-        return;
+        return Ok(());
     }
-    // Register-based fallback (only valid when CAP.CM=0).
+
+    // Register-based invalidation fallback (only valid when CAP.CM=0).
     if context {
-        mmio_write64(unit.virt, 0x28, (1u64 << 63) | (1u64 << 61));
+        const CCMD: usize = 0x28;
+        mmio_write64(
+            unit.virt,
+            CCMD,
+            DMA_CCMD_ICC | DMA_CCMD_GLOBAL_INVL,
+        );
+        if !wait_reg_clear(unit.virt, CCMD, DMA_CCMD_ICC) {
+            return Err(IommuError::Hardware);
+        }
     }
     if iotlb {
-        let gcmd = mmio_read64(unit.virt, VTD_GCMD);
-        mmio_write64(unit.virt, VTD_GCMD, gcmd | (1u64 << 61));
+        // ECAP.IRO (bits 17:8) gives the IOTLB register block offset in
+        // 16-byte units; the invalidate register is its second qword.
+        let iotlb_offset = (((unit.ecap >> 8) & 0x3ff) as usize) * 16;
+        if iotlb_offset == 0 {
+            return Err(IommuError::Unsupported);
+        }
+        let mut value = DMA_TLB_IVT | DMA_TLB_GLOBAL_FLUSH;
+        if unit.cap & CAP_READ_DRAIN != 0 {
+            value |= DMA_TLB_READ_DRAIN;
+        }
+        if unit.cap & CAP_WRITE_DRAIN != 0 {
+            value |= DMA_TLB_WRITE_DRAIN;
+        }
+        let reg = iotlb_offset + 8;
+        mmio_write64(unit.virt, reg, value);
+        if !wait_reg_clear(unit.virt, reg, DMA_TLB_IVT) {
+            return Err(IommuError::Hardware);
+        }
+        // Granularity echoed in bits 58:57 must be global (1) or coarser.
+        let result = mmio_read64(unit.virt, reg);
+        if (result >> 57) & 3 == 0 {
+            return Err(IommuError::Hardware);
+        }
     }
+    Ok(())
 }
 
 // =============================================================================
@@ -660,14 +796,14 @@ fn flush_unit(unit: &Unit, context: bool, iotlb: bool) {
 
 fn ir_enable(state: &mut VtdState) -> Result<(), IommuError> {
     let phys = alloc_zeroed_table()?;
-    let x2apic = crate::arch::x86_64::apic::lapic_id() > 0xff;
-    state.ir = Some(IrTable { phys, used: [0; 4] });
+    let x2apic = crate::arch::x86_64::apic::is_x2apic_enabled();
 
     for unit in &mut state.units {
         if unit.ecap & ECAP_IR == 0 {
             continue;
         }
-        // One page = 256 IRTEs, so the size field is 0.
+        // One page = 256 IRTEs, so the size field is 0. EIME (bit 11) must
+        // match the APIC mode, not the numeric width of the APIC ID.
         let irta = phys | if x2apic { 0x800 } else { 0 };
         mmio_write64(unit.virt, VTD_IRTA, irta);
         mmio_write32(
@@ -678,7 +814,7 @@ fn ir_enable(state: &mut VtdState) -> Result<(), IommuError> {
         if !wait_bits(unit.virt, VTD_GSTS, GSTS_SIRTPS) {
             return Err(IommuError::Hardware);
         }
-        qi_flush_ir(unit);
+        qi_flush_ir(unit)?;
         mmio_write32(
             unit.virt,
             VTD_GCMD,
@@ -688,6 +824,7 @@ fn ir_enable(state: &mut VtdState) -> Result<(), IommuError> {
             return Err(IommuError::Hardware);
         }
     }
+    state.ir = Some(IrTable { phys, used: [0; 4] });
     Ok(())
 }
 
@@ -727,29 +864,34 @@ fn alloc_zeroed_table() -> Result<u64, IommuError> {
 }
 
 fn map_mmio(base: u64) -> Option<u64> {
-    if base == 0 {
+    const REG_SIZE: u64 = 0x10000;
+    if base == 0 || base % 4096 != 0 || base.checked_add(REG_SIZE).is_none() {
         return None;
     }
-    memory::paging::ensure_identity_map_range(base, 0x1000);
+    memory::paging::ensure_identity_map_range(base, REG_SIZE);
     Some(memory::phys_to_virt(base))
 }
 
 fn mmio_read32(virt: u64, offset: usize) -> u32 {
-    // SAFETY: `virt` maps a full 4 KiB register page.
+    debug_assert!(offset + 4 <= 0x10000 && offset % 4 == 0);
+    // SAFETY: `virt` maps the unit register window (64 KiB).
     unsafe { core::ptr::read_volatile((virt as usize + offset) as *const u32) }
 }
 
 fn mmio_read64(virt: u64, offset: usize) -> u64 {
+    debug_assert!(offset + 8 <= 0x10000 && offset % 8 == 0);
     // SAFETY: as above.
     unsafe { core::ptr::read_volatile((virt as usize + offset) as *const u64) }
 }
 
 fn mmio_write32(virt: u64, offset: usize, value: u32) {
+    debug_assert!(offset + 4 <= 0x10000 && offset % 4 == 0);
     // SAFETY: as above.
     unsafe { core::ptr::write_volatile((virt as usize + offset) as *mut u32, value) }
 }
 
 fn mmio_write64(virt: u64, offset: usize, value: u64) {
+    debug_assert!(offset + 8 <= 0x10000 && offset % 8 == 0);
     // SAFETY: as above.
     unsafe { core::ptr::write_volatile((virt as usize + offset) as *mut u64, value) }
 }
@@ -834,20 +976,19 @@ fn install_passthrough_contexts(state: &mut VtdState) -> Result<(), IommuError> 
 
 /// Legacy context entry (ESXi `IOMMU-ANALYSE.md` §3.4).
 ///
-/// `TT = 00` selects second-level translation; AGAW is encoded in bits 6:4
-/// and repeated in the low bits of the second qword; the domain id occupies
-/// bits 23:8 of the second qword.
+/// `TT = 00` selects second-level translation; AGAW occupies the low bits of
+/// the second qword; the domain id occupies bits 23:8 of the second qword.
 fn install_context_entry(
     context: u64,
     sbdf: Sbdf,
     domain: DomainId,
     slpt: u64,
 ) -> Result<(), IommuError> {
-    // AGAW 010 = 48-bit guest address width.
+    let index = context_index(sbdf)?;
+    // AGAW 010 = 48-bit guest address width (bits 2:0 of high qword).
     const AGAW: u64 = 0b010;
-    let low = SL_PRESENT | (AGAW << 4) | (slpt & SL_ADDR_MASK);
+    let low = SL_PRESENT | (slpt & SL_ADDR_MASK);
     let high = (((domain.raw() as u64) << 8) & 0x00ff_ff00) | AGAW;
-    let index = ((sbdf.device as usize) << 3) | sbdf.function as usize;
     // SAFETY: `context` is a 4 KiB table, index < 256.
     unsafe {
         table_write(context, index * 2, low);
@@ -856,11 +997,70 @@ fn install_context_entry(
     Ok(())
 }
 
+fn validate_sbdf(sbdf: Sbdf) -> Result<(), IommuError> {
+    if sbdf.device >= 32 || sbdf.function >= 8 {
+        return Err(IommuError::InvalidDomain);
+    }
+    Ok(())
+}
+
+fn context_index(sbdf: Sbdf) -> Result<usize, IommuError> {
+    validate_sbdf(sbdf)?;
+    Ok(((sbdf.device as usize) << 3) | sbdf.function as usize)
+}
+
+fn validate_iova_range(iova: u64, len: u64, kind: MappingKind) -> Result<(), IommuError> {
+    let size = kind.size();
+    if len == 0 || len % size != 0 || iova % size != 0 {
+        return Err(IommuError::Unsupported);
+    }
+    let end = iova.checked_add(len).ok_or(IommuError::Unsupported)?;
+    if end > IOVA_LIMIT {
+        return Err(IommuError::Unsupported);
+    }
+    Ok(())
+}
+
+fn validate_mapping_range(
+    iova: u64,
+    phys: u64,
+    len: u64,
+    kind: MappingKind,
+) -> Result<(), IommuError> {
+    validate_iova_range(iova, len, kind)?;
+    let size = kind.size();
+    if phys % size != 0 {
+        return Err(IommuError::Unsupported);
+    }
+    let phys_end = phys.checked_add(len).ok_or(IommuError::Unsupported)?;
+    if phys_end > PHYS_LIMIT {
+        return Err(IommuError::Unsupported);
+    }
+    Ok(())
+}
+
+fn zero_table(phys: u64) {
+    // SAFETY: `phys` is a 4 KiB shadow table owned by the backend.
+    unsafe {
+        core::ptr::write_bytes(memory::phys_to_virt(phys) as *mut u8, 0, 4096);
+    }
+    core::sync::atomic::fence(Ordering::SeqCst);
+}
+
 fn next_table(table: u64, index: usize) -> Result<u64, IommuError> {
     // SAFETY: `table` is a 4 KiB table and `index` < 512.
     let entry = unsafe { table_read(table, index) };
     if entry & SL_PRESENT != 0 {
-        return Ok(entry & SL_ADDR_MASK);
+        // A large-page leaf is not a table: descending into it would treat
+        // a physical data address as a page table and corrupt memory.
+        if entry & SL_SUPERPAGE != 0 {
+            return Err(IommuError::Hardware);
+        }
+        let address = entry & SL_ADDR_MASK;
+        if address == 0 {
+            return Err(IommuError::Hardware);
+        }
+        return Ok(address);
     }
     let fresh = alloc_zeroed_table()?;
     // SAFETY: same as above.
@@ -889,11 +1089,16 @@ fn install_leaf(
     let pdpt_table = next_table(slpt, pml4)?;
     if kind == MappingKind::Page1G {
         // SAFETY: `pdpt_table` is a 4 KiB table.
+        let existing = unsafe { table_read(pdpt_table, pdpt) };
+        if existing & SL_PRESENT != 0 {
+            return Err(IommuError::Hardware);
+        }
+        // SAFETY: same as above.
         unsafe {
             table_write(
                 pdpt_table,
                 pdpt,
-                flags | SL_SUPERPAGE | (phys & SL_ADDR_MASK & !((1u64 << 30) - 1)),
+                flags | SL_SUPERPAGE | (phys & SL_ADDR_MASK),
             );
         }
         return Ok(());
@@ -902,11 +1107,16 @@ fn install_leaf(
     let pd_table = next_table(pdpt_table, pdpt)?;
     if kind == MappingKind::Page2M {
         // SAFETY: `pd_table` is a 4 KiB table.
+        let existing = unsafe { table_read(pd_table, pd) };
+        if existing & SL_PRESENT != 0 {
+            return Err(IommuError::Hardware);
+        }
+        // SAFETY: same as above.
         unsafe {
             table_write(
                 pd_table,
                 pd,
-                flags | SL_SUPERPAGE | (phys & SL_ADDR_MASK & !((1u64 << 21) - 1)),
+                flags | SL_SUPERPAGE | (phys & SL_ADDR_MASK),
             );
         }
         return Ok(());
@@ -914,6 +1124,10 @@ fn install_leaf(
 
     let pt_table = next_table(pd_table, pd)?;
     // SAFETY: `pt_table` is a 4 KiB table.
+    let existing = unsafe { table_read(pt_table, pt) };
+    if existing & SL_PRESENT != 0 {
+        return Err(IommuError::Hardware);
+    }
     unsafe {
         table_write(pt_table, pt, flags | (phys & SL_ADDR_MASK));
     }
@@ -928,29 +1142,68 @@ fn clear_leaf(slpt: u64, iova: u64, kind: MappingKind) -> Result<(), IommuError>
 
     // SAFETY: all tables are 4 KiB and indices are masked to 9 bits.
     unsafe {
-        let pdpt_entry = table_read(slpt, pml4);
-        if pdpt_entry & SL_PRESENT == 0 {
+        let pml4_entry = table_read(slpt, pml4);
+        if pml4_entry & SL_PRESENT == 0 {
             return Ok(());
         }
-        let pdpt_table = pdpt_entry & SL_ADDR_MASK;
+        if pml4_entry & SL_SUPERPAGE != 0 {
+            return Err(IommuError::Hardware);
+        }
+        let pdpt_table = pml4_entry & SL_ADDR_MASK;
+        if pdpt_table == 0 {
+            return Err(IommuError::Hardware);
+        }
         if kind == MappingKind::Page1G {
+            let leaf = table_read(pdpt_table, pdpt);
+            if leaf & SL_PRESENT == 0 {
+                return Ok(());
+            }
+            if leaf & SL_SUPERPAGE == 0 {
+                return Err(IommuError::Hardware);
+            }
             table_write(pdpt_table, pdpt, 0);
             return Ok(());
         }
-        let pd_entry = table_read(pdpt_table, pdpt);
-        if pd_entry & SL_PRESENT == 0 {
+        let pdpt_entry = table_read(pdpt_table, pdpt);
+        if pdpt_entry & SL_PRESENT == 0 {
             return Ok(());
         }
-        let pd_table = pd_entry & SL_ADDR_MASK;
+        if pdpt_entry & SL_SUPERPAGE != 0 {
+            return Err(IommuError::Hardware);
+        }
+        let pd_table = pdpt_entry & SL_ADDR_MASK;
+        if pd_table == 0 {
+            return Err(IommuError::Hardware);
+        }
         if kind == MappingKind::Page2M {
+            let leaf = table_read(pd_table, pd);
+            if leaf & SL_PRESENT == 0 {
+                return Ok(());
+            }
+            if leaf & SL_SUPERPAGE == 0 {
+                return Err(IommuError::Hardware);
+            }
             table_write(pd_table, pd, 0);
             return Ok(());
         }
-        let pt_entry = table_read(pd_table, pt);
-        if pt_entry & SL_PRESENT == 0 {
+        let pd_entry = table_read(pd_table, pd);
+        if pd_entry & SL_PRESENT == 0 {
             return Ok(());
         }
-        let pt_table = pt_entry & SL_ADDR_MASK;
+        if pd_entry & SL_SUPERPAGE != 0 {
+            return Err(IommuError::Hardware);
+        }
+        let pt_table = pd_entry & SL_ADDR_MASK;
+        if pt_table == 0 {
+            return Err(IommuError::Hardware);
+        }
+        let leaf = table_read(pt_table, pt);
+        if leaf & SL_PRESENT == 0 {
+            return Ok(());
+        }
+        if leaf & SL_SUPERPAGE != 0 {
+            return Err(IommuError::Hardware);
+        }
         table_write(pt_table, pt, 0);
     }
     Ok(())

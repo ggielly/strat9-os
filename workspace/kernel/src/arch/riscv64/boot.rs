@@ -253,6 +253,8 @@ impl RiscvBootInfo {
         let mut size_cells = [0u32; MAX_FDT_DEPTH];
         let mut reg_offsets = [0usize; MAX_FDT_DEPTH];
         let mut reg_lens = [0usize; MAX_FDT_DEPTH];
+        let mut reg_address_cells = [0u32; MAX_FDT_DEPTH];
+        let mut reg_size_cells = [0u32; MAX_FDT_DEPTH];
         let mut count = 0usize;
         let mut ended = false;
 
@@ -284,12 +286,14 @@ impl RiscvBootInfo {
                     memory_nodes[depth] = name == "memory" || name.starts_with("memory@");
                     reserved_nodes[depth] =
                         name == "reserved-memory" || (depth > 0 && reserved_nodes[depth - 1]);
-                    address_cells[depth] = if depth == 0 {
-                        0
-                    } else {
-                        address_cells[depth - 1]
-                    };
-                    size_cells[depth] = if depth == 0 { 0 } else { size_cells[depth - 1] };
+                    // `reg` uses the parent's #address-cells/#size-cells; the
+                    // current node's properties specify cells for its children.
+                    let parent_addr = if depth == 0 { 0 } else { address_cells[depth - 1] };
+                    let parent_size = if depth == 0 { 0 } else { size_cells[depth - 1] };
+                    address_cells[depth] = parent_addr;
+                    size_cells[depth] = parent_size;
+                    reg_address_cells[depth] = parent_addr;
+                    reg_size_cells[depth] = parent_size;
                     reg_offsets[depth] = 0;
                     reg_lens[depth] = 0;
                     depth += 1;
@@ -310,8 +314,8 @@ impl RiscvBootInfo {
                             data,
                             reg_offsets[node_index],
                             reg_offsets[node_index] + reg_lens[node_index],
-                            address_cells[node_index],
-                            size_cells[node_index],
+                            reg_address_cells[node_index],
+                            reg_size_cells[node_index],
                             if reserved_nodes[node_index] {
                                 RiscvMemoryRegionKind::Reserved
                             } else {
@@ -464,8 +468,8 @@ impl RiscvBootInfo {
                     size_cells[depth] = if depth == 0 { 0 } else { size_cells[depth - 1] };
                     reg_offsets[depth] = 0;
                     reg_lens[depth] = 0;
-                    reg_address_cells[depth] = 0;
-                    reg_size_cells[depth] = 0;
+                    reg_address_cells[depth] = address_cells[depth];
+                    reg_size_cells[depth] = size_cells[depth];
                     depth += 1;
                     cursor = align4(name_end + 1);
                 }
@@ -526,8 +530,6 @@ impl RiscvBootInfo {
                         "reg" if !skip_nodes[depth - 1] => {
                             reg_offsets[depth - 1] = value_start;
                             reg_lens[depth - 1] = value_len;
-                            reg_address_cells[depth - 1] = address_cells[depth - 1];
-                            reg_size_cells[depth - 1] = size_cells[depth - 1];
                         }
                         _ => {}
                     }
@@ -704,6 +706,9 @@ impl RiscvBootInfo {
             cursor += 4;
             match token {
                 FDT_BEGIN_NODE => {
+                    if depth >= MAX_FDT_DEPTH {
+                        return None;
+                    }
                     let name_start = cursor;
                     let name_end = data[name_start..struct_end]
                         .iter()
@@ -719,8 +724,8 @@ impl RiscvBootInfo {
                     size_cells[depth] = if depth == 0 { 0 } else { size_cells[depth - 1] };
                     reg_offsets[depth] = 0;
                     reg_lens[depth] = 0;
-                    reg_address_cells[depth] = 0;
-                    reg_size_cells[depth] = 0;
+                    reg_address_cells[depth] = address_cells[depth];
+                    reg_size_cells[depth] = size_cells[depth];
                     depth += 1;
                     cursor = align4(name_end + 1);
                 }
@@ -747,6 +752,9 @@ impl RiscvBootInfo {
                     depth -= 1;
                 }
                 FDT_PROP => {
+                    if depth == 0 {
+                        return None;
+                    }
                     let value_len = read_be_u32_slice(data, cursor, struct_end).ok()? as usize;
                     let name_offset =
                         read_be_u32_slice(data, cursor + 4, struct_end).ok()? as usize;
@@ -770,8 +778,6 @@ impl RiscvBootInfo {
                         "reg" if pci_nodes[depth - 1] => {
                             reg_offsets[depth - 1] = value_start;
                             reg_lens[depth - 1] = value_len;
-                            reg_address_cells[depth - 1] = address_cells[depth - 1];
-                            reg_size_cells[depth - 1] = size_cells[depth - 1];
                         }
                         _ => {}
                     }
@@ -838,8 +844,8 @@ impl RiscvBootInfo {
                     size_cells[depth] = if depth == 0 { 0 } else { size_cells[depth - 1] };
                     reg_offsets[depth] = 0;
                     reg_lens[depth] = 0;
-                    reg_address_cells[depth] = 0;
-                    reg_size_cells[depth] = 0;
+                    reg_address_cells[depth] = address_cells[depth];
+                    reg_size_cells[depth] = size_cells[depth];
                     interrupt_offsets[depth] = 0;
                     interrupt_lens[depth] = 0;
                     depth += 1;
@@ -924,8 +930,6 @@ impl RiscvBootInfo {
                         "reg" if device_nodes[depth - 1] => {
                             reg_offsets[depth - 1] = value_start;
                             reg_lens[depth - 1] = value_len;
-                            reg_address_cells[depth - 1] = address_cells[depth - 1];
-                            reg_size_cells[depth - 1] = size_cells[depth - 1];
                         }
                         "interrupts" if device_nodes[depth - 1] => {
                             interrupt_offsets[depth - 1] = value_start;
@@ -981,6 +985,9 @@ impl RiscvBootInfo {
             cursor += 4;
             match token {
                 FDT_BEGIN_NODE => {
+                    if depth >= MAX_FDT_DEPTH {
+                        return None;
+                    }
                     let name_start = cursor;
                     let name_end = data[name_start..struct_end]
                         .iter()
@@ -996,8 +1003,8 @@ impl RiscvBootInfo {
                     size_cells[depth] = if depth == 0 { 0 } else { size_cells[depth - 1] };
                     reg_offsets[depth] = 0;
                     reg_lens[depth] = 0;
-                    reg_address_cells[depth] = 0;
-                    reg_size_cells[depth] = 0;
+                    reg_address_cells[depth] = address_cells[depth];
+                    reg_size_cells[depth] = size_cells[depth];
                     depth += 1;
                     cursor = align4(name_end + 1);
                 }
@@ -1024,6 +1031,9 @@ impl RiscvBootInfo {
                     depth -= 1;
                 }
                 FDT_PROP => {
+                    if depth == 0 {
+                        return None;
+                    }
                     let value_len = read_be_u32_slice(data, cursor, struct_end).ok()? as usize;
                     let name_offset =
                         read_be_u32_slice(data, cursor + 4, struct_end).ok()? as usize;
@@ -1047,8 +1057,6 @@ impl RiscvBootInfo {
                         "reg" if plic_nodes[depth - 1] => {
                             reg_offsets[depth - 1] = value_start;
                             reg_lens[depth - 1] = value_len;
-                            reg_address_cells[depth - 1] = address_cells[depth - 1];
-                            reg_size_cells[depth - 1] = size_cells[depth - 1];
                         }
                         _ => {}
                     }
@@ -1183,6 +1191,11 @@ fn read_cells(
     let mut value = 0u64;
     for index in 0..cells as usize {
         let cell = read_be_u32_slice(data, offset + index * 4, limit)? as u64;
+        // Reject values wider than 64 bits instead of silently truncating
+        // or overflowing the shift.
+        if value >> 32 != 0 {
+            return Err(DtbError::MalformedProperty { offset });
+        }
         value = (value << 32) | cell;
     }
     Ok(value)

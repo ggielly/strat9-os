@@ -337,14 +337,19 @@ pub fn save_flags_and_cli() -> u64 {
 }
 
 /// Restore interrupt state from a previous [`save_flags_and_cli`].
+///
+/// Only the SIE bit is restored; writing the full saved sstatus back would
+/// clobber SPP/SPIE/FS/SUM bits changed by trap entry or FPU setup.
 #[inline]
 pub fn restore_flags(flags: u64) {
-    unsafe {
-        asm!(
-            "csrw sstatus, {0}",
-            in(reg) flags,
-            options(nomem, nostack)
-        );
+    if flags & 0x2 != 0 {
+        unsafe {
+            asm!("csrsi sstatus, 0x2", options(nomem, nostack));
+        }
+    } else {
+        unsafe {
+            asm!("csrci sstatus, 0x2", options(nomem, nostack));
+        }
     }
 }
 
