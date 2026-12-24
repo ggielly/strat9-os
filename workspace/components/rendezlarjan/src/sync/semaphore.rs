@@ -88,3 +88,18 @@ impl Semaphore {
         self.count.load(Ordering::Acquire)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semaphore_permits_and_try_wait() {
+        let sem = Semaphore::new(2);
+        assert_eq!(sem.permits(), 2);
+        assert!(sem.try_wait());
+        sem.wait();
+        assert_eq!(sem.permits(), 0);
+        assert!(!sem.try_wait());
+    }
+}

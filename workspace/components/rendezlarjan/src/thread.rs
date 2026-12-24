@@ -31,6 +31,10 @@ use strat9_syscall::{
 };
 
 const THREAD_DIR: &str = "/thread";
+/// Maximum `/thread` directory listing bytes consumed by `thread_list`.
+const MAX_THREAD_LIST_BYTES: usize = 1024 * 1024;
+/// Maximum TIDs accepted from one listing.
+const MAX_THREAD_ENTRIES: usize = 4096;
 
 /// Cached yield fd: opened once per process, shared by every thread.
 ///
@@ -123,11 +127,12 @@ pub fn thread_join(tid: u32) -> Result<i32> {
     let fd = open_thread(&name, flag::O_RDONLY)?;
     let res = loop {
         let mut code_buf = [0u8; 4];
-        break match call::read(fd, &mut code_buf) {
-            Ok(n) if n == 4 => Ok(i32::from_le_bytes(code_buf)),
-            Ok(_) => Err(Error::IoError),
-            Err(e) => Err(e),
-        };
+        match call::read(fd, &mut code_buf) {
+            Ok(n) if n == 4 => break Ok(i32::from_le_bytes(code_buf)),
+            Ok(_) => break Err(Error::IoError),
+            Err(Error::Interrupted) => continue,
+            Err(e) => break Err(e),
+        }
     };
     let _ = call::close(fd);
     res
@@ -138,9 +143,8 @@ pub fn thread_exit(code: i32) -> ! {
     if let Ok(fd) = open_thread("exit", flag::O_WRONLY) {
         let _ = call::write(fd, &code.to_le_bytes());
     }
-    #[allow(clippy::empty_loop)]
     loop {
-        core::hint::spin_loop();
+        let _ = call::sched_yield();
     }
 }
 
@@ -334,26 +338,10 @@ extern "C" fn trampoline(arg0: usize) -> ! {
     thread_exit(0)
 }
 
-/// List the threads of the current process (directory listing of `/thread`).
-pub fn thread_list() -> Result<Vec<ThreadInfo>> {
-    let fd = call::open(THREAD_DIR, flag::O_RDONLY)?;
-    let mut content = Vec::new();
-    let mut chunk = [0u8; 128];
-    loop {
-        match call::read(fd, &mut chunk) {
-            Ok(0) => break,
-            Ok(n) => content.extend_from_slice(&chunk[..n]),
-            Err(e) => {
-                let _ = call::close(fd);
-                return Err(e);
-            }
-        }
-    }
-    let _ = call::close(fd);
-
+fn parse_thread_list(content: &[u8]) -> Result<Vec<ThreadInfo>> {
     let mut out = Vec::new();
     let mut cur: Option<u32> = None;
-    for &b in &content {
+    for &b in content {
         match b {
             b'0'..=b'9' => {
                 let v = cur.unwrap_or(0);
@@ -365,6 +353,9 @@ pub fn thread_list() -> Result<Vec<ThreadInfo>> {
             }
             b'\n' | b' ' | b'\r' | b'\t' => {
                 if let Some(v) = cur.take() {
+                    if out.len() >= MAX_THREAD_ENTRIES {
+                        return Err(Error::IoError);
+                    }
                     out.push(ThreadInfo { tid: v });
                 }
             }
@@ -375,7 +366,79 @@ pub fn thread_list() -> Result<Vec<ThreadInfo>> {
         }
     }
     if let Some(v) = cur.take() {
+        if out.len() >= MAX_THREAD_ENTRIES {
+            return Err(Error::IoError);
+        }
         out.push(ThreadInfo { tid: v });
     }
     Ok(out)
+}
+
+/// List the threads of the current process (directory listing of `/thread`).
+pub fn thread_list() -> Result<Vec<ThreadInfo>> {
+    let fd = call::open(THREAD_DIR, flag::O_RDONLY)?;
+    let mut content = Vec::new();
+    let mut chunk = [0u8; 128];
+    loop {
+        match call::read(fd, &mut chunk) {
+            Ok(0) => break,
+            Ok(n) if n <= chunk.len() => {
+                if n > MAX_THREAD_LIST_BYTES - content.len() {
+                    let _ = call::close(fd);
+                    return Err(Error::IoError);
+                }
+                if content.try_reserve(n).is_err() {
+                    let _ = call::close(fd);
+                    return Err(Error::IoError);
+                }
+                content.extend_from_slice(&chunk[..n]);
+            }
+            Ok(_) => {
+                let _ = call::close(fd);
+                return Err(Error::IoError);
+            }
+            Err(e) => {
+                let _ = call::close(fd);
+                return Err(e);
+            }
+        }
+    }
+    let _ = call::close(fd);
+    parse_thread_list(&content)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utoa_formats_decimal_boundaries() {
+        let mut buf = [0u8; 10];
+        assert_eq!(utoa(0, &mut buf), b"0");
+        assert_eq!(utoa(42, &mut buf), b"42");
+        assert_eq!(utoa(u32::MAX, &mut buf), b"4294967295");
+    }
+
+    #[test]
+    fn thread_list_parser_skips_control_names_and_saturates() {
+        let parsed = parse_thread_list(b"1\ncreate\n42 7\r\n9999999999999\n").unwrap();
+        assert_eq!(
+            parsed,
+            alloc::vec![
+                ThreadInfo { tid: 1 },
+                ThreadInfo { tid: 42 },
+                ThreadInfo { tid: 7 },
+                ThreadInfo { tid: u32::MAX },
+            ]
+        );
+    }
+
+    #[test]
+    fn thread_list_parser_rejects_excessive_entries() {
+        let mut listing = alloc::string::String::new();
+        for i in 0..=MAX_THREAD_ENTRIES {
+            listing.push_str(&alloc::format!("{i}\n"));
+        }
+        assert!(parse_thread_list(listing.as_bytes()).is_err());
+    }
 }

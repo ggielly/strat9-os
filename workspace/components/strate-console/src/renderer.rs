@@ -73,10 +73,6 @@ pub struct Renderer {
     damage_len: usize,
 }
 
-// SAFETY: Renderer contains fds (usize) and plain data; only the main event
-// loop accesses it, so no cross-thread aliasing occurs.
-unsafe impl Send for Renderer {}
-
 #[derive(Clone, Copy)]
 struct GlyphTile {
     ch: u32,
@@ -131,23 +127,43 @@ impl Renderer {
             Ok(fd) => fd,
             Err(_) => {
                 let _ = call::debug_log(b"[console] FATAL: cannot open /dev/vasistas/damage\n");
+                let _ = call::close(fd);
                 return None;
             }
         };
-        let info_fd = call::openat(0, "/dev/vasistas/info", 0x1, 0).ok()?;
+        let info_fd = match call::openat(0, "/dev/vasistas/info", 0x1, 0) {
+            Ok(fd) => fd,
+            Err(_) => {
+                let _ = call::close(fd);
+                let _ = call::close(dmg_fd);
+                return None;
+            }
+        };
         let mut info_buf = [0u8; 256];
-        let _ = call::read(info_fd, &mut info_buf);
+        let info_n = call::read(info_fd, &mut info_buf)
+            .unwrap_or(0)
+            .min(info_buf.len());
         let _ = call::close(info_fd);
 
-        let info_str = core::str::from_utf8(&info_buf).unwrap_or("display.0=800x600");
-        let (w, h) = parse_display_size(info_str).unwrap_or((800, 600));
+        let info_str = core::str::from_utf8(&info_buf[..info_n])
+            .unwrap_or("display.0=800x600")
+            .trim_end_matches('\0');
+        let (w, h, geometry_known) = match parse_display_size(info_str) {
+            Some((pw, ph)) if pw >= GLYPH_W && ph >= GLYPH_H => (pw, ph, true),
+            _ => (800, 600, false),
+        };
+        let cols = (w / GLYPH_W).min(MAX_COLS);
+        let rows = (h / GLYPH_H).min(MAX_ROWS);
 
-        // Zero-copy path: map the frame-backed surface writable. On any
-        // failure, fall back to the rectangle write protocol.
-        let surface = map_surface(fd, info_str, w, h);
+        // Zero-copy path: map the frame-backed surface writable only when the
+        // display geometry was reported. On any failure, fall back to the
+        // rectangle write protocol.
+        let surface = if geometry_known {
+            map_surface(fd, info_str, w, h)
+        } else {
+            None
+        };
 
-        let cols = w / GLYPH_W;
-        let rows = h / GLYPH_H;
         let blank = Cell::blank(0xE2E8F0, 0x12161E);
 
         Some(Renderer {
@@ -155,8 +171,8 @@ impl Renderer {
             dmg_fd,
             _fb_width: w,
             _fb_height: h,
-            cols: cols.min(MAX_COLS),
-            rows: rows.max(1).min(MAX_ROWS),
+            cols,
+            rows,
             prev_cells: [[blank; MAX_COLS]; MAX_ROWS],
             prev_initialized: false,
             prev_cursor_row: usize::MAX,
@@ -278,7 +294,13 @@ impl Renderer {
                         let tile = self.glyph_tile(cell.ch, fg, bg);
                         for gx in 0..GLYPH_W {
                             let packed = s.pack(tile[gy * GLYPH_W + gx]);
-                            let off = row * s.stride + (col * GLYPH_W + gx) * bytes_pp;
+                            // `map_surface` validated stride >= rendered width
+                            // and rows*GLYPH_H <= h, so this offset stays
+                            // inside the mapped `stride * h` byte range.
+                            let off =
+                                (row * GLYPH_H + gy) * s.stride + (col * GLYPH_W + gx) * bytes_pp;
+                            // SAFETY: `off` is in bounds of the writable
+                            // shared mapping owned by this renderer.
                             unsafe {
                                 if s.bpp == 32 {
                                     core::ptr::write_unaligned(s.addr.add(off) as *mut u32, packed);
@@ -388,17 +410,19 @@ impl Renderer {
     /// `"DMG2" | count u16le | display u16le | (x,y,w,h) u16le * count`.
     fn submit_damage(&self) {
         let count = self.damage_len;
-        let mut msg = Vec::with_capacity(8 + count * 8);
-        msg.extend_from_slice(b"DMG2");
-        msg.extend_from_slice(&(count as u16).to_le_bytes());
-        msg.extend_from_slice(&0u16.to_le_bytes()); // display 0
+        let mut msg = [0u8; 8 + MAX_DAMAGE_RECTS * 8];
+        msg[0..4].copy_from_slice(b"DMG2");
+        msg[4..6].copy_from_slice(&(count as u16).to_le_bytes());
+        msg[6..8].copy_from_slice(&0u16.to_le_bytes()); // display 0
+        let mut offset = 8;
         for &(x, y, w, h) in &self.damage[..count] {
-            msg.extend_from_slice(&(x as u16).to_le_bytes());
-            msg.extend_from_slice(&(y as u16).to_le_bytes());
-            msg.extend_from_slice(&(w as u16).to_le_bytes());
-            msg.extend_from_slice(&(h as u16).to_le_bytes());
+            msg[offset..offset + 2].copy_from_slice(&(x as u16).to_le_bytes());
+            msg[offset + 2..offset + 4].copy_from_slice(&(y as u16).to_le_bytes());
+            msg[offset + 4..offset + 6].copy_from_slice(&(w as u16).to_le_bytes());
+            msg[offset + 6..offset + 8].copy_from_slice(&(h as u16).to_le_bytes());
+            offset += 8;
         }
-        let _ = call::write(self.dmg_fd, &msg);
+        let _ = call::write(self.dmg_fd, &msg[..offset]);
     }
 }
 
@@ -694,30 +718,71 @@ fn vline(glyph: &mut [u8; 16], x: usize, y0: usize, y1: usize) {
 fn parse_usize_field(info: &str, key: &str) -> Option<usize> {
     for line in info.lines() {
         if let Some(value) = line.strip_prefix(key) {
-            return value.trim().parse().ok();
+            return value
+                .trim_matches(|c: char| c.is_whitespace() || c == '\0')
+                .parse()
+                .ok();
         }
     }
     None
 }
 
-/// Map the display surface writable (`MAP_SHARED`) for zero-copy rendering.
-fn map_surface(fd: usize, info: &str, w: usize, h: usize) -> Option<SurfaceMap> {
-    let stride = parse_usize_field(info, "stride=").unwrap_or(w * 4);
-    let bpp = parse_usize_field(info, "bpp=").unwrap_or(32) as u8;
-    if bpp != 24 && bpp != 32 {
+struct SurfaceFormat {
+    stride: usize,
+    bpp: u8,
+    red_shift: u8,
+    green_shift: u8,
+    blue_shift: u8,
+}
+
+/// Validates the display info fields needed for direct pixel writes.
+fn parse_surface_format(info: &str, w: usize, h: usize) -> Option<SurfaceFormat> {
+    if w == 0 || h == 0 {
         return None;
     }
-    let red_shift = parse_usize_field(info, "red_shift=").unwrap_or(16) as u8;
-    let green_shift = parse_usize_field(info, "green_shift=").unwrap_or(8) as u8;
-    let blue_shift = parse_usize_field(info, "blue_shift=").unwrap_or(0) as u8;
+    let bpp_raw = parse_usize_field(info, "bpp=").unwrap_or(32);
+    if bpp_raw != 24 && bpp_raw != 32 {
+        return None;
+    }
+    let bpp = bpp_raw as u8;
+    let bytes_pp = bpp_raw / 8;
+    // The renderer writes pixels at x = col*8+gx, for col < w/8, and at
+    // y = row*16+gy, for row < h/16: stride must hold a full width and the
+    // mapping a full height.
+    let min_stride = w.checked_mul(bytes_pp)?;
+    let stride = parse_usize_field(info, "stride=").unwrap_or(min_stride);
+    if stride < min_stride {
+        return None;
+    }
+    let max_shift = if bpp == 32 { 24 } else { 16 };
+    let red_shift = parse_usize_field(info, "red_shift=").unwrap_or(16);
+    let green_shift = parse_usize_field(info, "green_shift=").unwrap_or(8);
+    let blue_shift = parse_usize_field(info, "blue_shift=").unwrap_or(0);
+    if red_shift > max_shift || green_shift > max_shift || blue_shift > max_shift {
+        return None;
+    }
+    stride.checked_mul(h)?;
+    Some(SurfaceFormat {
+        stride,
+        bpp,
+        red_shift: red_shift as u8,
+        green_shift: green_shift as u8,
+        blue_shift: blue_shift as u8,
+    })
+}
 
-    let len = stride.checked_mul(h)?;
+/// Map the display surface writable (`MAP_SHARED`) for zero-copy rendering.
+fn map_surface(fd: usize, info: &str, w: usize, h: usize) -> Option<SurfaceMap> {
+    let format = parse_surface_format(info, w, h)?;
+    let len = format.stride.checked_mul(h)?;
     if len == 0 {
         return None;
     }
 
     const PROT_READ_WRITE: usize = 3;
     const MAP_SHARED: usize = 1;
+    // SAFETY: anonymous address (0), validated non-zero length, shared
+    // writable mapping of the framebuffer fd; errors are returned as Err.
     let addr =
         unsafe { syscall6(number::SYS_MMAP, 0, len, PROT_READ_WRITE, MAP_SHARED, fd, 0) }.ok()?;
     if addr == 0 {
@@ -726,11 +791,11 @@ fn map_surface(fd: usize, info: &str, w: usize, h: usize) -> Option<SurfaceMap> 
 
     Some(SurfaceMap {
         addr: addr as *mut u8,
-        stride,
-        bpp,
-        red_shift,
-        green_shift,
-        blue_shift,
+        stride: format.stride,
+        bpp: format.bpp,
+        red_shift: format.red_shift,
+        green_shift: format.green_shift,
+        blue_shift: format.blue_shift,
     })
 }
 
@@ -749,9 +814,13 @@ fn parse_display_size(info: &str) -> Option<(usize, usize)> {
         // Accept both "display.0=800x600" and "display/0=800x600" formats.
         if let Some(eq_pos) = line.find('=') {
             let val = &line[eq_pos + 1..];
-            if let Some(x_pos) = val.find('x').or_else(|| val.find('×')) {
+            let separator = val
+                .find('x')
+                .map(|pos| (pos, 1usize))
+                .or_else(|| val.find('×').map(|pos| (pos, '×'.len_utf8())));
+            if let Some((x_pos, sep_len)) = separator {
                 let w: Option<usize> = val[..x_pos].trim().parse().ok();
-                let h: Option<usize> = val[x_pos + 1..].trim().parse().ok();
+                let h: Option<usize> = val[x_pos + sep_len..].trim().parse().ok();
                 if let (Some(w), Some(h)) = (w, h) {
                     if w > 0 && h > 0 {
                         return Some((w, h));
@@ -763,5 +832,52 @@ fn parse_display_size(info: &str) -> Option<(usize, usize)> {
     match (width, height) {
         (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_size_parses_ascii_and_multibyte_separator() {
+        assert_eq!(
+            parse_display_size("width=800\nheight=600"),
+            Some((800, 600))
+        );
+        assert_eq!(
+            parse_display_size("display.0=1600x1200"),
+            Some((1600, 1200))
+        );
+        assert_eq!(
+            parse_display_size("display.0=1600×1200"),
+            Some((1600, 1200))
+        );
+        assert_eq!(parse_display_size("display.0=0x600"), None);
+        assert_eq!(parse_display_size("display.0=abc"), None);
+    }
+
+    #[test]
+    fn surface_format_rejects_unsafe_geometry() {
+        assert!(parse_surface_format("bpp=32\nstride=6400\n", 1600, 1200).is_some());
+        assert!(parse_surface_format("bpp=24\nstride=4800\n", 1600, 1200).is_some());
+        // stride smaller than a full row would write past the row/mapping
+        assert!(parse_surface_format("bpp=32\nstride=100\n", 1600, 1200).is_none());
+        // bad bpp must not be truncated to an accepted value
+        assert!(parse_surface_format("bpp=288\n", 800, 600).is_none());
+        assert!(parse_surface_format("bpp=16\n", 800, 600).is_none());
+        // shift values above the pixel width would overflow/truncate
+        assert!(parse_surface_format("red_shift=32\n", 800, 600).is_none());
+        assert!(parse_surface_format("red_shift=256\n", 800, 600).is_none());
+        assert!(parse_surface_format("bpp=24\nblue_shift=24\n", 800, 600).is_none());
+        assert!(parse_surface_format("", 0, 600).is_none());
+        assert!(parse_surface_format("", 800, 0).is_none());
+        assert!(parse_surface_format("", usize::MAX, 600).is_none());
+    }
+
+    #[test]
+    fn surface_parser_trims_nul_padding() {
+        let info = "bpp=32\nstride=3200\nred_shift=16\n\0\0";
+        assert!(parse_surface_format(info, 800, 600).is_some());
     }
 }

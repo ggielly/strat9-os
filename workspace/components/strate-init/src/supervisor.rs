@@ -49,6 +49,7 @@ pub const CAPACITY: usize = 64;
 pub(crate) enum StrateHealth {
     Ready,
     Failed,
+    Stopped,
 }
 
 /// One child process under supervision.
@@ -230,8 +231,12 @@ fn handle_exit(children: &mut [SupervisedChild], pid: u64, status: i32) {
     log_u32(child.restart_count);
     log("\n");
 
+    // The task was reaped: clear the pid so a stale value cannot keep
+    // `/srv/init` authorization alive across PID reuse or block `start`.
+    child.pid = 0;
+    child.health = StrateHealth::Failed;
+
     if !child.restart.should_restart(kind) {
-        child.health = StrateHealth::Failed;
         log("[init] Supervisor: '");
         log(&child.name);
         log("' policy '");
@@ -339,7 +344,7 @@ fn stop_silo_child(child: &mut SupervisedChild) {
     // and makes the `wasm app failed`/`run` reaper ignore the pending zombie
     // instead of restarting it.
     child.pid = 0;
-    child.health = StrateHealth::Failed;
+    child.health = StrateHealth::Stopped;
 }
 
 /// Stops the child named `name`, if supervised.
@@ -378,10 +383,15 @@ pub fn run(
     log("[init] Supervisor: entering watch loop\n");
     loop {
         if control_port != 0 {
-            let mut msg = strat9_syscall::data::IpcMessage::new(0);
-            while call::ipc_try_recv(control_port, &mut msg).is_ok() {
+            // Bound the drain so a sender flooding /srv/init cannot starve
+            // waitpid/reaping of the supervised children.
+            const MAX_CONTROL_BATCH: usize = 32;
+            for _ in 0..MAX_CONTROL_BATCH {
+                let mut msg = strat9_syscall::data::IpcMessage::new(0);
+                if call::ipc_try_recv(control_port, &mut msg).is_err() {
+                    break;
+                }
                 crate::control::handle(&mut children, &mut plan_order, &mut runtimes, &msg);
-                msg = strat9_syscall::data::IpcMessage::new(0);
             }
         }
 

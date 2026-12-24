@@ -66,13 +66,24 @@ const RZ_STRESS_INCREMENTS: usize = 50;
 
 /// Read and parse `/thread/stats` -> (allocated_total, active).
 fn read_thread_stats() -> Option<(usize, usize)> {
+    const MAX_STATS_BYTES: usize = 64 * 1024;
     let fd = call::open("/thread/stats", strat9_syscall::flag::O_RDONLY).ok()?;
     let mut content = alloc::vec::Vec::new();
     let mut buf = [0u8; 128];
     loop {
         match call::read(fd, &mut buf) {
             Ok(0) => break,
-            Ok(n) => content.extend_from_slice(&buf[..n]),
+            Ok(n) if n <= buf.len() => {
+                if n > MAX_STATS_BYTES - content.len() {
+                    let _ = call::close(fd);
+                    return None;
+                }
+                content.extend_from_slice(&buf[..n]);
+            }
+            Ok(_) => {
+                let _ = call::close(fd);
+                return None;
+            }
             Err(_) => {
                 let _ = call::close(fd);
                 return None;

@@ -118,10 +118,35 @@ pub fn build_plan_with_policy(
 /// A reload passes the SIDs of live children so automatic allocation can never
 /// hand one of them to a newly added silo.
 pub fn build_plan_with_reserved(
+    silos: Vec<SiloDef>,
+    diagnostics: Vec<Diagnostic>,
+    policy: Policy,
+    reserved: &[u32],
+) -> BootPlan {
+    build_plan_inner(silos, diagnostics, policy, reserved, &[])
+}
+
+/// Builds the boot plan for a reload where `live` pairs each reserved SID
+/// with the silo that owns it.
+///
+/// A silo that keeps its fixed `sid` across a reload is allowed to keep the
+/// SID it already owns; any other collision with a live SID is rejected.
+pub fn build_plan_with_reserved_live(
+    silos: Vec<SiloDef>,
+    diagnostics: Vec<Diagnostic>,
+    policy: Policy,
+    live: &[(u32, &str)],
+) -> BootPlan {
+    let reserved: Vec<u32> = live.iter().map(|(sid, _)| *sid).collect();
+    build_plan_inner(silos, diagnostics, policy, &reserved, live)
+}
+
+fn build_plan_inner(
     mut silos: Vec<SiloDef>,
     mut diagnostics: Vec<Diagnostic>,
     policy: Policy,
     reserved: &[u32],
+    live_owned: &[(u32, &str)],
 ) -> BootPlan {
     ensure_required_silos(&mut silos, &mut diagnostics);
     let silos = apply_selection(silos, &policy);
@@ -153,6 +178,7 @@ pub fn build_plan_with_reserved(
         with_sids.push((def, checked));
     }
 
+    let with_sids = drop_duplicate_names(with_sids, &mut diagnostics);
     let with_sids = drop_duplicate_providers(with_sids, &mut diagnostics);
     let ordered = resolve_order(with_sids, &mut diagnostics);
 
@@ -190,16 +216,22 @@ pub fn build_plan_with_reserved(
             Sid::Invalid(_) => continue,
             Sid::Fixed(sid) => {
                 if used_sids.contains(sid) {
-                    diagnostics.push(Diagnostic::new(
-                        def.line,
-                        format!(
-                            "CONFIG ERROR: sid {} is already used, silo {} skipped\n",
-                            sid, def.name
-                        ),
-                    ));
-                    continue;
+                    let owned_by_self = live_owned
+                        .iter()
+                        .any(|(live_sid, live_name)| live_sid == sid && *live_name == def.name);
+                    if !owned_by_self {
+                        diagnostics.push(Diagnostic::new(
+                            def.line,
+                            format!(
+                                "CONFIG ERROR: sid {} is already used, silo {} skipped\n",
+                                sid, def.name
+                            ),
+                        ));
+                        continue;
+                    }
+                } else {
+                    used_sids.push(*sid);
                 }
-                used_sids.push(*sid);
                 *sid
             }
             Sid::Auto => {
@@ -322,6 +354,33 @@ fn effective_grants(def: &SiloDef) -> Vec<Grant> {
         out.extend(strate.grants.iter().cloned());
     }
     out
+}
+
+/// Drops the later silo when two silos share the same name.
+///
+/// Names key `/srv/init` commands, reload matching and the supervision table;
+/// keeping a duplicate would make those lookups ambiguous.
+fn drop_duplicate_names(
+    entries: Vec<(SiloDef, validate::Validated)>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<(SiloDef, validate::Validated)> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut kept = Vec::new();
+    for (def, checked) in entries {
+        if seen.iter().any(|name| name == &def.name) {
+            diagnostics.push(Diagnostic::new(
+                def.line,
+                format!(
+                    "CONFIG ERROR: duplicate silo name '{}', skipped\n",
+                    def.name
+                ),
+            ));
+            continue;
+        }
+        seen.push(def.name.clone());
+        kept.push((def, checked));
+    }
+    kept
 }
 
 /// Drops the later silo when two silos publish the same service path.

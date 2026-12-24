@@ -231,14 +231,16 @@ fn test_process_and_ids(ctx: &mut Ctx) {
     let _ = check_ok(ctx, "raw SYS_GETEUID", unsafe { syscall1(SYS_GETEUID, 0) });
     let _ = check_ok(ctx, "raw SYS_GETGID", unsafe { syscall1(SYS_GETGID, 0) });
     let _ = check_ok(ctx, "raw SYS_GETEGID", unsafe { syscall1(SYS_GETEGID, 0) });
-    let cur_uid = unsafe { syscall1(SYS_GETUID, 0) }.unwrap_or(0);
-    let cur_gid = unsafe { syscall1(SYS_GETGID, 0) }.unwrap_or(0);
-    let _ = check_ok(ctx, "raw SYS_SETUID(current uid)", unsafe {
-        syscall1(SYS_SETUID, cur_uid)
-    });
-    let _ = check_ok(ctx, "raw SYS_SETGID(current gid)", unsafe {
-        syscall1(SYS_SETGID, cur_gid)
-    });
+    if let Ok(cur_uid) = unsafe { syscall1(SYS_GETUID, 0) } {
+        let _ = check_ok(ctx, "raw SYS_SETUID(current uid)", unsafe {
+            syscall1(SYS_SETUID, cur_uid)
+        });
+    }
+    if let Ok(cur_gid) = unsafe { syscall1(SYS_GETGID, 0) } {
+        let _ = check_ok(ctx, "raw SYS_SETGID(current gid)", unsafe {
+            syscall1(SYS_SETGID, cur_gid)
+        });
+    }
 }
 
 /// Implements test memory.

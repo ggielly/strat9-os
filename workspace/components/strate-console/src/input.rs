@@ -28,12 +28,15 @@
 //! `KEY` and pointer records are ignored.
 
 use input_client::{Client, Poll};
-use input_protocol::{INPUT_EVENT_TEXT, INPUT_TEXT_LEN};
+use input_protocol::{INPUT_EVENT_TEXT, INPUT_TEXT_LEN, MAX_INPUT_RECORDS};
 
 /// Maximum number of text bytes one batch can carry (`MAX_INPUT_RECORDS *
 /// INPUT_TEXT_LEN`). Buffered here so a burst larger than the caller's buffer
 /// is never dropped.
-const PENDING_MAX: usize = 16 * INPUT_TEXT_LEN;
+const PENDING_MAX: usize = MAX_INPUT_RECORDS * INPUT_TEXT_LEN;
+/// Maximum input batches drained per call so a continuous input stream cannot
+/// starve rendering/blinking in the main loop.
+const MAX_POLL_BATCHES: usize = 32;
 
 pub struct InputHandler {
     client: Client,
@@ -76,7 +79,9 @@ impl InputHandler {
         self.pending_len = 0;
         self.pending_pos = 0;
 
-        loop {
+        let mut batches = 0usize;
+        while batches < MAX_POLL_BATCHES && self.pending_len < PENDING_MAX {
+            batches += 1;
             match self.client.poll() {
                 Poll::Batch(batch) => {
                     for record in batch.records() {

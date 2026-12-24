@@ -106,7 +106,7 @@ unsafe fn verify(base: usize) -> usize {
 
 fn anon_map() -> Option<usize> {
     // SAFETY: plain anonymous mapping, no aliasing.
-    unsafe {
+    let addr = unsafe {
         syscall6(
             number::SYS_MMAP,
             0,
@@ -117,7 +117,11 @@ fn anon_map() -> Option<usize> {
             0,
         )
     }
-    .ok()
+    .ok()?;
+    if addr == 0 || addr % PAGE_SIZE != 0 {
+        return None;
+    }
+    Some(addr)
 }
 
 fn zero_filled(base: usize) -> bool {
@@ -147,8 +151,9 @@ fn importer_a(from_parent: usize, to_parent: usize, parent_pid: usize) -> ! {
     };
     let h = h as usize;
     let mut addr = 0usize;
-    if call::mem_region_map(h, 0, &mut addr).is_err() {
-        call::exit(11);
+    match call::mem_region_map(h, 0, &mut addr) {
+        Ok(size) if size == LEN && addr != 0 && addr % PAGE_SIZE == 0 => {}
+        _ => call::exit(11),
     }
     // SAFETY: the region was just mapped RW with LEN bytes.
     if unsafe { verify(addr) } != 0 {
@@ -457,8 +462,9 @@ fn exporter_b(res_w: usize) -> ! {
                 call::exit(10)
             };
             let mut addr = 0usize;
-            if call::mem_region_map(hh as usize, 0, &mut addr).is_err() {
-                call::exit(11);
+            match call::mem_region_map(hh as usize, 0, &mut addr) {
+                Ok(size) if size == LEN && addr != 0 && addr % PAGE_SIZE == 0 => {}
+                _ => call::exit(11),
             }
             if unsafe { verify(addr) } != 0 {
                 call::exit(12);

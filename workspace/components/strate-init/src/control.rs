@@ -93,21 +93,20 @@ pub fn init_port() -> usize {
 /// Sends a text reply to the sender of the last received message.
 fn reply(text: &str) {
     let mut msg = IpcMessage::new(IpcMessage::REPLY_MSG_TYPE);
-    let bytes = text.as_bytes();
-    let n = bytes.len().min(msg.payload.len());
-    msg.payload[..n].copy_from_slice(&bytes[..n]);
+    let mut n = text.len().min(msg.payload.len());
+    while n > 0 && !text.is_char_boundary(n) {
+        n -= 1;
+    }
+    msg.payload[..n].copy_from_slice(&text.as_bytes()[..n]);
     let _ = call::ipc_reply(&msg);
 }
 
 /// Human-readable lifecycle state for `list`/`status`.
 fn state_str(child: &SupervisedChild) -> &'static str {
-    if child.pid == 0 {
-        "stopped"
-    } else {
-        match child.health {
-            StrateHealth::Ready => "running",
-            StrateHealth::Failed => "failed",
-        }
+    match child.health {
+        StrateHealth::Ready => "running",
+        StrateHealth::Failed => "failed",
+        StrateHealth::Stopped => "stopped",
     }
 }
 
@@ -121,9 +120,12 @@ fn exit_str(kind: ExitKind) -> String {
     }
 }
 
-/// True when `sender` is a supervised child from an admin silo.
+/// True when `sender` is a live supervised child from an admin silo.
 fn authorized(children: &[SupervisedChild], sender: u64) -> bool {
-    children.iter().any(|c| c.pid == sender && c.admin)
+    sender != 0
+        && children
+            .iter()
+            .any(|c| c.pid != 0 && c.pid == sender && c.admin && c.health == StrateHealth::Ready)
 }
 
 /// Unloads the module of every child owned by `silo_name`.
@@ -219,9 +221,11 @@ pub fn handle(
         },
         "reload" => {
             // Every runtime reserves its SID even when it has no live child,
-            // so a new silo cannot be allocated a SID still in use.
-            let reserved: Vec<u32> = runtimes.iter().map(|r| r.sid).collect();
-            let plan = crate::rebuild_plan(&reserved);
+            // so a new silo cannot be allocated a SID still in use. The name
+            // lets an existing fixed SID keep its own reservation.
+            let live: Vec<(u32, &str)> =
+                runtimes.iter().map(|r| (r.sid, r.name.as_str())).collect();
+            let plan = crate::rebuild_plan(&live);
 
             // Pass 1: classify each runtime as removed or changed. Removals are
             // applied immediately; changed silos are stopped in pass 2.

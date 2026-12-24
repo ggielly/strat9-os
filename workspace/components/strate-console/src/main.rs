@@ -20,12 +20,13 @@
  * Copyright (C) 2023-26 Guillaume Gielly
  */
 
-#![no_std]
-#![no_main]
-#![feature(alloc_error_handler)]
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), no_main)]
+#![cfg_attr(not(test), feature(alloc_error_handler))]
 
 extern crate alloc;
 
+#[cfg(not(test))]
 use core::{alloc::Layout, panic::PanicInfo};
 use strat9_syscall::{call, data::TimeSpec};
 
@@ -50,9 +51,11 @@ alloc_freelist::define_freelist_brk_allocator!(
     heap_max = 16 * 1024 * 1024;
 );
 
+#[cfg(not(test))]
 #[global_allocator]
 static GLOBAL_ALLOCATOR: BumpAllocator = BumpAllocator;
 
+#[cfg(not(test))]
 #[alloc_error_handler]
 fn alloc_error(_layout: Layout) -> ! {
     let _ = call::debug_log(b"[console] OOM\n");
@@ -61,11 +64,13 @@ fn alloc_error(_layout: Layout) -> ! {
     }
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     call::handle_panic("strate-console", info);
 }
 
+#[cfg(not(test))]
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let _ = call::debug_log(b"[console] strate-console starting\n");
@@ -120,7 +125,7 @@ pub extern "C" fn _start() -> ! {
     );
 
     let mut cursor_visible = true;
-    let mut next_blink_ms = now_ms() + CURSOR_BLINK_MS;
+    let mut next_blink_ms = now_ms().saturating_add(CURSOR_BLINK_MS);
     let mut input = [0u8; 64];
 
     loop {
@@ -134,11 +139,10 @@ pub extern "C" fn _start() -> ! {
 
         // Cursor blink is the only periodic redraw source.
         let now = now_ms();
-        if now >= next_blink_ms {
+        if now >= next_blink_ms && next_blink_ms != u64::MAX {
             cursor_visible = !cursor_visible;
-            while next_blink_ms <= now {
-                next_blink_ms += CURSOR_BLINK_MS;
-            }
+            let steps = (now - next_blink_ms) / CURSOR_BLINK_MS + 1;
+            next_blink_ms = next_blink_ms.saturating_add(steps.saturating_mul(CURSOR_BLINK_MS));
             dirty = true;
         }
 
@@ -174,7 +178,9 @@ fn now_ms() -> u64 {
         tv_nsec: 0,
     };
     if call::clock_gettime(strat9_syscall::CLOCK_MONOTONIC, &mut ts).is_ok() {
-        (ts.tv_sec.max(0) as u64) * 1000 + (ts.tv_nsec.max(0) as u64) / 1_000_000
+        (ts.tv_sec.max(0) as u64)
+            .saturating_mul(1000)
+            .saturating_add((ts.tv_nsec.max(0) as u64) / 1_000_000)
     } else {
         0
     }
