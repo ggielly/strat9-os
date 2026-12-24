@@ -1732,7 +1732,10 @@ mod tests {
             (MAX_SURFACE_DIM, MAX_SURFACE_DIM)
         );
         let record = core.surface(session, surface).expect("surface");
-        assert_eq!((record.width, record.height), (MAX_SURFACE_DIM, MAX_SURFACE_DIM));
+        assert_eq!(
+            (record.width, record.height),
+            (MAX_SURFACE_DIM, MAX_SURFACE_DIM)
+        );
         assert_eq!(record.format, FORMAT_XRGB8888);
     }
 

@@ -1350,8 +1350,8 @@ pub fn scrollbar_thumb_rect(track: Rect, value: i32, min: i32, max: i32, page: i
     let inner_h = track.h.saturating_sub(2 * ARROW);
     let range = (max as i64 - min as i64 - page as i64).max(1);
     let max_thumb = inner_h as i64;
-    let thumb_h = ((page as i64 * inner_h as i64) / range)
-        .clamp(max_thumb.min(8), max_thumb) as u32;
+    let thumb_h =
+        ((page as i64 * inner_h as i64) / range).clamp(max_thumb.min(8), max_thumb) as u32;
     let span = (max as i64 - min as i64 - page as i64).max(0);
     let pos = if span == 0 {
         0
