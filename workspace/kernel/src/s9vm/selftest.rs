@@ -3712,6 +3712,282 @@ fn run_smp_in_world(caps: &HwCaps, world_id: u64) -> Result<SmpReport, SelftestE
     })
 }
 
+// ---------------------------------------------------------------------------
+// Autonomous AP + hardware IPI selftest payloads
+// ---------------------------------------------------------------------------
+
+const SMP_AUTO_BSP_CODE: u64 = 0x0001_0000;
+const SMP_AUTO_BSP_STACK: u64 = 0x0001_1000;
+const SMP_AUTO_IVT_PAGE: u64 = 0x0000_0000;
+const SMP_AUTO_AP_CODE: u64 = 0x0002_0000;
+const SMP_AUTO_AP_HANDLER: u64 = 0x0002_1000;
+const SMP_AUTO_AP_STACK: u64 = 0x0002_2000;
+const SMP_AUTO_MARKER_INIT: u64 = SMP_SHARED_GPA;
+const SMP_AUTO_MARKER_WAKE: u64 = SMP_SHARED_GPA + 4;
+
+/// BSP real-mode program: INIT AP1, SIPI vector 0x20, report `out 0xE9,'1'`,
+/// then resume and send fixed IPI vector 0x42 to AP1, report `'2'`, halt.
+const SMP_AUTO_BSP_PAYLOAD: &[u8] = &[
+    0x67, 0x66, 0xC7, 0x05, 0x10, 0x03, 0x00, 0xFE, 0x00, 0x00, 0x00, 0x01,
+    0x67, 0x66, 0xC7, 0x05, 0x00, 0x03, 0x00, 0xFE, 0x00, 0x14, 0x00, 0x00,
+    0x67, 0x66, 0xC7, 0x05, 0x00, 0x03, 0x00, 0xFE, 0x20, 0x06, 0x00, 0x00,
+    0xB0, b'1', 0xE6, 0xE9, // out 0xE9, al (exit 1, length 2)
+    0x67, 0x66, 0xC7, 0x05, 0x10, 0x03, 0x00, 0xFE, 0x00, 0x00, 0x00, 0x01,
+    0x67, 0x66, 0xC7, 0x05, 0x00, 0x03, 0x00, 0xFE, 0x42, 0x00, 0x00, 0x00,
+    0xB0, b'2', 0xE6, 0xE9, // out 0xE9, al (exit 2, length 2)
+    0xF4,
+];
+
+/// AP real-mode program at vector 0x20<<12: store 'A' at the shared page,
+/// enable interrupts, then halt (autonomous HLT, absorbed by the kernel).
+const SMP_AUTO_AP_PAYLOAD: &[u8] = &[
+    0x67, 0x66, 0xC7, 0x05, 0x00, 0x40, 0x01, 0x00, 0x41, 0x00, 0x00, 0x00,
+    0xFB, // sti
+    0xF4, // hlt
+];
+
+/// Real-mode IPI handler for vector 0x42 at 0x21000: store 'W' then halt.
+const SMP_AUTO_AP_HANDLER_PAYLOAD: &[u8] = &[
+    0x67, 0x66, 0xC7, 0x05, 0x04, 0x40, 0x01, 0x00, 0x57, 0x00, 0x00, 0x00,
+    0xF4, // hlt
+];
+
+/// IVT entry for vector 0x42 pointing at `0x2000:0x1000` (linear 0x21000).
+const SMP_AUTO_IVT_ENTRY: [u8; 4] = [0x00, 0x10, 0x00, 0x20];
+
+fn smp_real_mode_regs(rip: u64, rsp: u64) -> VmmRegs {
+    VmmRegs {
+        abi_version: strat9_abi::vmm::VMM_ABI_VERSION,
+        rip,
+        rsp,
+        rflags: 0x2,
+        cr0: 0x20,
+        cr3: 0,
+        cr4: 0x2000,
+        efer: 0,
+        ..Default::default()
+    }
+}
+
+fn smp_selftest_wait_exit(
+    world_id: u64,
+    timeout_ns: u64,
+) -> Result<strat9_abi::vmm::VmmExitEvent, SelftestError> {
+    let deadline_ticks = crate::process::scheduler::ticks()
+        .saturating_add((timeout_ns / crate::arch::timer::NS_PER_TICK).max(1));
+    loop {
+        if vm::exit_count(world_id).unwrap_or(0) > 0 {
+            return vm::pop_exit(world_id)
+                .map_err(|_| SelftestError::BadExit("smp auto exit queue empty"));
+        }
+        if crate::process::scheduler::ticks() >= deadline_ticks {
+            return Err(SelftestError::BadExit("smp auto exit timeout"));
+        }
+        crate::process::sleep_current_task_ticks(1);
+    }
+}
+
+fn smp_selftest_wait_marker(
+    world_id: u64,
+    gpa: u64,
+    expected: u8,
+    timeout_ns: u64,
+) -> Result<(), SelftestError> {
+    let deadline_ticks = crate::process::scheduler::ticks()
+        .saturating_add((timeout_ns / crate::arch::timer::NS_PER_TICK).max(1));
+    loop {
+        if read_world_byte(world_id, gpa)? == expected {
+            return Ok(());
+        }
+        if crate::process::scheduler::ticks() >= deadline_ticks {
+            log::warn!(
+                "[s9vm] smpautotest FAIL: marker at {:#x} expected {:#x} got {:#x}",
+                gpa,
+                expected,
+                read_world_byte(world_id, gpa)?
+            );
+            return Err(SelftestError::BadExit("smp auto AP marker timeout"));
+        }
+        crate::process::sleep_current_task_ticks(1);
+    }
+}
+
+/// Real-VMX selftest of INIT/SIPI boot, autonomous AP, absorbed HLT and wake
+/// by a hardware IPI delivered through the guest local APIC.
+fn run_smp_autonomous(caps: &HwCaps) -> Result<(), SelftestError> {
+    if !caps.can_run() {
+        return Err(SelftestError::BadExit("platform cannot run"));
+    }
+    let record = vm::create(b"s9vm-smpauto", 0).ok_or(SelftestError::VmFail(1))?;
+    let result = run_smp_autonomous_in_world(caps, record.id);
+    let _ = vm::destroy(record.id);
+    result
+}
+
+fn run_smp_autonomous_in_world(caps: &HwCaps, world_id: u64) -> Result<(), SelftestError> {
+    let page_size = crate::s9vm::mmu::PAGE_SIZE;
+    let vcpu_bsp = vm::create_vcpu(world_id, 0).map_err(|_| SelftestError::VmFail(2))?;
+    let vcpu_ap = vm::create_vcpu(world_id, 1).map_err(|_| SelftestError::VmFail(3))?;
+    for gpa in [
+        SMP_AUTO_IVT_PAGE,
+        SMP_AUTO_BSP_CODE,
+        SMP_AUTO_BSP_STACK,
+        SMP_AUTO_AP_CODE,
+        SMP_AUTO_AP_HANDLER,
+        SMP_AUTO_AP_STACK,
+        SMP_SHARED_GPA,
+    ] {
+        vm::map_memory(world_id, caps, gpa, page_size, SMP_GUEST_PERMS, 0)
+            .map_err(|_| SelftestError::VmFail(4))?;
+    }
+    write_world_bytes(world_id, SMP_AUTO_BSP_CODE, SMP_AUTO_BSP_PAYLOAD)?;
+    write_world_bytes(world_id, SMP_AUTO_AP_CODE, SMP_AUTO_AP_PAYLOAD)?;
+    write_world_bytes(
+        world_id,
+        SMP_AUTO_AP_HANDLER,
+        SMP_AUTO_AP_HANDLER_PAYLOAD,
+    )?;
+    write_world_bytes(world_id, 0x108, &SMP_AUTO_IVT_ENTRY)?;
+    let bsp_regs = smp_real_mode_regs(SMP_AUTO_BSP_CODE, SMP_AUTO_BSP_STACK + 0x800);
+    let ap_regs = smp_real_mode_regs(0, SMP_AUTO_AP_STACK + 0x800);
+    vm::set_vcpu_regs(vcpu_bsp, &bsp_regs)
+        .map_err(|_| SelftestError::BadExit("smpauto BSP regs rejected"))?;
+    vm::set_vcpu_regs(vcpu_ap, &ap_regs)
+        .map_err(|_| SelftestError::BadExit("smpauto AP regs rejected"))?;
+
+    // Round 1: BSP sends INIT + SIPI via APIC MMIO, then exits on '1'.
+    vm::request_run_async(vcpu_bsp)
+        .map_err(|_| SelftestError::BadExit("smpauto BSP first RUN failed"))?;
+    let event = smp_selftest_wait_exit(world_id, SMP_EXIT_TIMEOUT_NS)?;
+    if event.vcpu_id != vcpu_bsp
+        || event.kind != exit_kind::IO_PORT
+        || event.port != u32::from(TEST_PORT)
+        || (event.value & 0xFF) as u8 != b'1'
+    {
+        return Err(SelftestError::BadExit("smpauto unexpected BSP first exit"));
+    }
+    vm::complete_exit(vcpu_bsp, 0, SMP_OUT_INSTRUCTION_LEN)
+        .map_err(|_| SelftestError::BadExit("smpauto complete_exit 1 failed"))?;
+    vm::wait_run_complete(vcpu_bsp, SMP_EXIT_TIMEOUT_NS)
+        .map_err(|_| SelftestError::BadExit("smpauto BSP first run not completed"))?;
+    // The AP runs autonomously after SIPI, writes 'A' and halts (no exit).
+    smp_selftest_wait_marker(world_id, SMP_AUTO_MARKER_INIT, b'A', SMP_EXIT_TIMEOUT_NS)?;
+    if vm::exit_count(world_id).unwrap_or(0) != 0 {
+        return Err(SelftestError::BadExit(
+            "smpauto AP HLT leaked a policy exit",
+        ));
+    }
+    let (runs1, halts1, wakeups1, waits1) =
+        vm::auto_sched_stats(vcpu_ap).ok_or(SelftestError::BadExit("smpauto stats missing"))?;
+    if runs1 < 1 || halts1 < 1 || wakeups1 != 0 || waits1 != 0 {
+        return Err(SelftestError::BadExit("smpauto bad AP stats after HLT"));
+    }
+
+    // Round 2: BSP sends fixed IPI vector 0x42 to AP1, then exits on '2'.
+    vm::request_run_async(vcpu_bsp)
+        .map_err(|_| SelftestError::BadExit("smpauto BSP second RUN failed"))?;
+    let event = smp_selftest_wait_exit(world_id, SMP_EXIT_TIMEOUT_NS)?;
+    if event.vcpu_id != vcpu_bsp
+        || event.kind != exit_kind::IO_PORT
+        || event.port != u32::from(TEST_PORT)
+        || (event.value & 0xFF) as u8 != b'2'
+    {
+        return Err(SelftestError::BadExit("smpauto unexpected BSP second exit"));
+    }
+    vm::complete_exit(vcpu_bsp, 0, SMP_OUT_INSTRUCTION_LEN)
+        .map_err(|_| SelftestError::BadExit("smpauto complete_exit 2 failed"))?;
+    vm::wait_run_complete(vcpu_bsp, SMP_EXIT_TIMEOUT_NS)
+        .map_err(|_| SelftestError::BadExit("smpauto BSP second run not completed"))?;
+    // The IPI wakes the halted AP; its IVT handler writes 'W' then halts.
+    smp_selftest_wait_marker(world_id, SMP_AUTO_MARKER_WAKE, b'W', SMP_EXIT_TIMEOUT_NS)?;
+    if vm::exit_count(world_id).unwrap_or(0) != 0 {
+        return Err(SelftestError::BadExit(
+            "smpauto AP wake HLT leaked a policy exit",
+        ));
+    }
+    let (runs2, halts2, wakeups2, waits2) =
+        vm::auto_sched_stats(vcpu_ap).ok_or(SelftestError::BadExit("smpauto stats missing"))?;
+    if runs2 < 2 || halts2 < 2 || wakeups2 < 1 || waits2 != 0 {
+        return Err(SelftestError::BadExit("smpauto bad AP stats after IPI"));
+    }
+    let bsp_stats = vm::auto_sched_stats(vcpu_bsp)
+        .ok_or(SelftestError::BadExit("smpauto BSP stats missing"))?;
+    if bsp_stats != (0, 0, 0, 0) {
+        return Err(SelftestError::BadExit("smpauto BSP is not autonomous"));
+    }
+    log::info!(
+        "[s9vm] smpautotest PASS: ap_auto_runs={} ap_halts={} ap_wakeups={} \
+         markers=[A,W] bsp_non_autonomous=true",
+        runs2,
+        halts2,
+        wakeups2
+    );
+    Ok(())
+}
+
+/// Report of the APICv hardware activation selftest.
+pub struct ApicvReport {
+    pub supported: bool,
+    pub enabled: bool,
+    pub marker: Option<u8>,
+}
+
+/// Validates real VMX APICv activation (secondary/pin controls, virtual-APIC
+/// page, posted descriptor) by enabling it on a vCPU and completing a guest
+/// run with the new controls programmed.
+fn run_apicv(caps: &HwCaps) -> Result<ApicvReport, SelftestError> {
+    let supported = super::apicv_vmx::plan(
+        caps.apic_register_virt,
+        caps.virtual_interrupt_delivery,
+        caps.posted_interrupts,
+        caps.secondary_proc_allowed.may_be_one,
+        caps.pin_allowed.may_be_one,
+    )
+    .is_some();
+    if !supported || !caps.can_run() {
+        return Ok(ApicvReport {
+            supported: false,
+            enabled: false,
+            marker: None,
+        });
+    }
+    let record = vm::create(b"s9vm-apicv", 0).ok_or(SelftestError::VmFail(1))?;
+    let result = run_apicv_in_world(caps, record.id);
+    let _ = vm::destroy(record.id);
+    result
+}
+
+fn run_apicv_in_world(caps: &HwCaps, world_id: u64) -> Result<ApicvReport, SelftestError> {
+    let page_size = crate::s9vm::mmu::PAGE_SIZE;
+    let vcpu = vm::create_vcpu(world_id, 0).map_err(|_| SelftestError::VmFail(2))?;
+    let code_gpa = 0x0001_0000u64;
+    vm::map_memory(world_id, caps, code_gpa, page_size, SMP_GUEST_PERMS, 0)
+        .map_err(|_| SelftestError::VmFail(3))?;
+    // mov al,'A'; out 0xE9, al; hlt.
+    write_world_bytes(world_id, code_gpa, &[0xB0, b'A', 0xE6, 0xE9, 0xF4])?;
+    let regs = smp_real_mode_regs(code_gpa, 0x0001_1800);
+    vm::set_vcpu_regs(vcpu, &regs)
+        .map_err(|_| SelftestError::BadExit("apicv regs rejected"))?;
+    if vm::set_apicv_hw(vcpu, true) != Some(true) {
+        return Err(SelftestError::BadExit("apicv enable rejected"));
+    }
+    vm::request_run_async(vcpu).map_err(|_| SelftestError::BadExit("apicv RUN failed"))?;
+    let event = smp_selftest_wait_exit(world_id, SMP_EXIT_TIMEOUT_NS)?;
+    let marker = ((event.kind == exit_kind::IO_PORT) && event.port == u32::from(TEST_PORT))
+        .then(|| (event.value & 0xFF) as u8);
+    vm::complete_exit(vcpu, 0, 2).map_err(|_| SelftestError::BadExit("apicv complete_exit"))?;
+    vm::wait_run_complete(vcpu, SMP_EXIT_TIMEOUT_NS)
+        .map_err(|_| SelftestError::BadExit("apicv run not completed"))?;
+    if marker != Some(b'A') {
+        return Err(SelftestError::BadExit("apicv guest marker missing"));
+    }
+    Ok(ApicvReport {
+        supported: true,
+        enabled: true,
+        marker,
+    })
+}
+
 /// Kthread-stage hook: runs the deferred SMP phase.
 ///
 /// Like the ACPI phase, the SMP phase needs registered vCPUs and therefore the
@@ -3764,6 +4040,19 @@ fn run_smp_task() {
             report.runs_per_vcpu
         ),
         Err(error) => log::warn!("[s9vm] smptest FAIL: {:?}", error),
+    }
+    match run_smp_autonomous(&caps) {
+        Ok(()) => {}
+        Err(error) => log::warn!("[s9vm] smpautotest FAIL: {:?}", error),
+    }
+    match run_apicv(&caps) {
+        Ok(report) if report.supported && report.enabled => log::info!(
+            "[s9vm] apicvtest PASS: enabled={} marker={:?}",
+            report.enabled,
+            report.marker
+        ),
+        Ok(_) => log::info!("[s9vm] apicvtest SKIP: host capabilities do not allow APICv"),
+        Err(error) => log::warn!("[s9vm] apicvtest FAIL: {:?}", error),
     }
 }
 
