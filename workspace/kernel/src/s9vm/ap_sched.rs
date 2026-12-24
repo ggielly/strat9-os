@@ -49,6 +49,16 @@ pub enum AutoApState {
     WaitingPolicy,
 }
 
+/// Serializable state of an [`AutoSched`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoSchedSnapshot {
+    pub state: AutoApState,
+    pub auto_runs: u32,
+    pub suppressed_halts: u32,
+    pub wakeups: u32,
+    pub policy_waits: u32,
+}
+
 /// Counters and state of the autonomous AP scheduler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AutoSched {
@@ -157,6 +167,28 @@ impl AutoSched {
     /// poisoned vCPU.
     pub fn on_error(&mut self) {
         self.state = AutoApState::Disabled;
+    }
+
+    /// Captures the full autonomous scheduling state.
+    pub const fn snapshot(&self) -> AutoSchedSnapshot {
+        AutoSchedSnapshot {
+            state: self.state,
+            auto_runs: self.auto_runs,
+            suppressed_halts: self.suppressed_halts,
+            wakeups: self.wakeups,
+            policy_waits: self.policy_waits,
+        }
+    }
+
+    /// Rebuilds the state from a snapshot.
+    pub const fn from_snapshot(snapshot: &AutoSchedSnapshot) -> Self {
+        Self {
+            state: snapshot.state,
+            auto_runs: snapshot.auto_runs,
+            suppressed_halts: snapshot.suppressed_halts,
+            wakeups: snapshot.wakeups,
+            policy_waits: snapshot.policy_waits,
+        }
     }
 
     /// Autonomous runs claimed so far.

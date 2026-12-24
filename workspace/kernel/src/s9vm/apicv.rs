@@ -114,6 +114,11 @@ impl VirtualApic {
         page
     }
 
+    /// Rebuilds a virtual-APIC page from raw 4 KiB bytes.
+    pub fn from_page(bytes: [u8; VIRTUAL_APIC_SIZE]) -> Self {
+        Self { bytes }
+    }
+
     /// Raw page bytes (to copy into the VMCS virtual-APIC page).
     pub fn page(&self) -> &[u8; VIRTUAL_APIC_SIZE] {
         &self.bytes
@@ -418,6 +423,15 @@ impl PostedInterruptDescriptor {
     }
 }
 
+/// Serializable APICv state of one vCPU.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApicvSnapshot {
+    pub virtual_apic: VirtualApic,
+    pub posted: PostedInterruptDescriptor,
+    pub eoi_exit_bitmap: [u32; EOI_EXIT_WORDS],
+    pub delivered_vectors: u32,
+}
+
 /// Combined APICv state of one vCPU.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Apicv {
@@ -557,6 +571,27 @@ impl Apicv {
     /// Current virtual TPR.
     pub fn tpr(&self) -> u8 {
         self.virtual_apic.tpr()
+    }
+
+    /// Captures the APICv state (virtual page, PIR descriptor, EOI bitmap,
+    /// delivered counter).
+    pub fn snapshot(&self) -> ApicvSnapshot {
+        ApicvSnapshot {
+            virtual_apic: self.virtual_apic.clone(),
+            posted: self.posted,
+            eoi_exit_bitmap: self.eoi_exit_bitmap,
+            delivered_vectors: self.delivered_vectors,
+        }
+    }
+
+    /// Restores an [`Apicv`] from a snapshot.
+    pub fn from_snapshot(snapshot: &ApicvSnapshot) -> Self {
+        Self {
+            virtual_apic: snapshot.virtual_apic.clone(),
+            posted: snapshot.posted,
+            eoi_exit_bitmap: snapshot.eoi_exit_bitmap,
+            delivered_vectors: snapshot.delivered_vectors,
+        }
     }
 }
 

@@ -166,9 +166,13 @@
 - **Snapshots et migration de mondes** : module noyau pur `s9vm/snapshot.rs`
   définissant `WorldSnapshot` (nom du monde, silo, ligne de commande, vCPUs
   avec bloc de registres ABI, état d'APIC local complet et drapeaux
-  SMP/NMI, régions mémoire invité, blobs d'état de dispositifs et état IOMMU
+  SMP/NMI, état complet du scheduler autonome AP (`AutoSchedSnapshot` :
+  état, compteurs), état APICv par vCPU (`ApicvSnapshot` : page APIC
+  virtuelle 4 Kio, descripteur posted-interrupt 64 o, bitmap EOI-exit,
+  compteur de vecteurs livrés) et indicateur d'activation APICv VMX,
+  régions mémoire invité, blobs d'état de dispositifs et état IOMMU
   complet). Encodage canonique little-endian versionné (magic `S9VMSNAP`,
-  version 2, compteurs bornés, longueurs vérifiées, checksum FNV-1a final) et
+  version 3, compteurs bornés, longueurs vérifiées, checksum FNV-1a final) et
   décodage validant l'intégralité du flux sans panique (erreurs typées :
   magie, version, checksum, troncature, limites, valeur invalide, octets
   résiduels). `apic.rs` expose `snapshot`/`from_snapshot` ; les dispositifs
