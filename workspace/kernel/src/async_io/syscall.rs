@@ -76,6 +76,7 @@ pub fn sys_async_map(ring_id: u64, out_ptr: u64) -> Result<u64, SyscallError> {
     let task = crate::process::current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     let ring = require_owned_ring_by_id(ring_id)?;
 
+    let out = UserSliceWrite::new(out_ptr, core::mem::size_of::<AsyncRingLayout>())?;
     let mapping = ring
         .map_into_process(&task.process.address_space_arc())
         .map_err(|_| SyscallError::OutOfMemory)?;
@@ -89,7 +90,6 @@ pub fn sys_async_map(ring_id: u64, out_ptr: u64) -> Result<u64, SyscallError> {
         _reserved: 0,
     };
 
-    let out = UserSliceWrite::new(out_ptr, core::mem::size_of::<AsyncRingLayout>())?;
     let bytes = unsafe {
         core::slice::from_raw_parts(
             &abi as *const AsyncRingLayout as *const u8,
