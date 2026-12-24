@@ -49,7 +49,7 @@ impl CapId {
     /// Generate a new unique capability ID
     pub fn new() -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        CapId(NEXT_ID.fetch_add(1, Ordering::SeqCst))
+        CapId(NEXT_ID.fetch_add(1, Ordering::Relaxed))
     }
 
     /// Convert a raw u64 into a CapId (used for syscall handles).
@@ -276,10 +276,40 @@ pub struct CapabilityTable {
 }
 
 impl Clone for CapabilityTable {
-    /// Performs the clone operation.
+    /// Clone a capability table for `fork`.
+    ///
+    /// Each copied capability gets a fresh [`CapId`] and is registered in the
+    /// global manager, so the child's copies hold their own resource
+    /// references. Sharing the parent's `CapId` would make the child's close
+    /// revoke the parent's global entry and drop multi-handle resources
+    /// (channels, semaphores, rings, ports) while the parent still uses them.
     fn clone(&self) -> Self {
+        // Do not hold the table lock across manager/registry calls: the rest
+        // of the table code keeps the same lock order.
+        let source: Vec<Capability> = self.capabilities.lock().values().cloned().collect();
+        let mut copied = BTreeMap::new();
+        let manager = get_capability_manager();
+        for capability in source {
+            let mut duplicate = capability;
+            duplicate.id = CapId::new();
+            if duplicate.resource_type == ResourceType::MemoryRegion {
+                if let Err(error) = crate::memory::memory_region_registry()
+                    .retain_handle(duplicate.resource as u64, duplicate.id)
+                {
+                    log::warn!(
+                        "[cap] fork: failed to retain memory region {:#x} for new cap {}: {:?}",
+                        duplicate.resource,
+                        duplicate.id.as_u64(),
+                        error
+                    );
+                    continue;
+                }
+            }
+            manager.register_capability(duplicate.clone());
+            copied.insert(duplicate.id, duplicate);
+        }
         Self {
-            capabilities: SpinLock::new(self.capabilities.lock().clone()),
+            capabilities: SpinLock::new(copied),
         }
     }
 }
@@ -700,6 +730,45 @@ mod tests {
             1
         );
         assert!(table.remove(id).is_some());
+        assert_eq!(
+            manager.resource_capability_count(ResourceType::Device, resource),
+            0
+        );
+    }
+
+    #[test]
+    fn cloned_table_uses_fresh_ids_and_holds_own_reference() {
+        let manager = get_capability_manager();
+        let resource = usize::MAX - 1;
+        let table = CapabilityTable::new();
+        let cap = manager.create_unregistered_capability(
+            ResourceType::Device,
+            resource,
+            CapPermissions {
+                read: true,
+                ..CapPermissions::none()
+            },
+        );
+        let parent_id = table.insert(cap);
+        let child = table.clone();
+        let child_id = child
+            .capabilities
+            .lock()
+            .keys()
+            .next()
+            .copied()
+            .expect("cloned capability");
+        assert_ne!(parent_id, child_id);
+        assert_eq!(
+            manager.resource_capability_count(ResourceType::Device, resource),
+            2
+        );
+        assert!(child.remove(child_id).is_some());
+        assert_eq!(
+            manager.resource_capability_count(ResourceType::Device, resource),
+            1
+        );
+        assert!(table.remove(parent_id).is_some());
         assert_eq!(
             manager.resource_capability_count(ResourceType::Device, resource),
             0
