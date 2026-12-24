@@ -50,6 +50,8 @@ use crate::virtio::{self, Bus, Transport, AVAIL_F_NO_INTERRUPT};
 pub const DEVICE_ID: u32 = 1;
 /// Consecutive transport pages: console, block, network (engine convention).
 pub const BASE_OFFSET_FROM_CONSOLE: u64 = 0x2000;
+/// Receive queue index.
+const QUEUE_RX: u32 = 0;
 /// Transmit queue index.
 const QUEUE_TX: u32 = 1;
 /// Queue size used by this driver (power of two, at most `QUEUE_NUM_MAX`).
@@ -109,6 +111,50 @@ static mut USED: UsedRing = UsedRing([0; 4 + 8 * QUEUE_SIZE as usize]);
 /// One packet: zeroed network header then the Ethernet frame.
 static mut PACKET: virtio::Aligned<PACKET_SIZE> = virtio::Aligned([0; PACKET_SIZE]);
 
+/// Receive-buffer size: one modern header plus a maximum Ethernet frame.
+const RX_BUFFER_SIZE: usize = NET_HEADER_SIZE + 2048;
+
+/// Receive queue descriptor table.
+static mut RX_DESCRIPTORS: DescriptorTable = DescriptorTable([0; 16 * QUEUE_SIZE as usize]);
+/// Receive queue available ring.
+static mut RX_AVAILABLE: AvailRing = AvailRing([0; 4 + 2 * QUEUE_SIZE as usize]);
+/// Receive queue used ring.
+static mut RX_USED: UsedRing = UsedRing([0; 4 + 8 * QUEUE_SIZE as usize]);
+/// Receive buffer written by the device (header followed by the frame).
+static mut RX_BUFFER: virtio::Aligned<RX_BUFFER_SIZE> =
+    virtio::Aligned([0; RX_BUFFER_SIZE]);
+
+/// Length of the Ethernet frame received by the last completed RX descriptor,
+/// if any (`None` when the device has not returned a receive buffer yet).
+pub fn received_frame_len() -> Option<usize> {
+    // SAFETY: `RX_USED` is a `.bss` object of the size read here.
+    unsafe {
+        let used = addr_of!(RX_USED).cast::<u8>();
+        if read_volatile(used.add(2).cast::<u16>()) == 0 {
+            return None;
+        }
+        let written = read_volatile(used.add(8).cast::<u32>()) as usize;
+        (written >= NET_HEADER_SIZE).then_some(
+            (written - NET_HEADER_SIZE).min(RX_BUFFER_SIZE - NET_HEADER_SIZE),
+        )
+    }
+}
+
+/// Copies the received Ethernet frame (without the virtio header) into `out`.
+///
+/// Returns the frame length, or `None` when no frame is available.
+pub fn copy_received_frame(out: &mut [u8]) -> Option<usize> {
+    let len = received_frame_len()?;
+    let copied = len.min(out.len());
+    // SAFETY: the RX buffer is a `.bss` object and `copied` is bounded by its
+    // payload area and by `out.len()`.
+    unsafe {
+        let source = addr_of!(RX_BUFFER).cast::<u8>().add(NET_HEADER_SIZE);
+        core::ptr::copy_nonoverlapping(source, out.as_mut_ptr(), copied);
+    }
+    Some(len)
+}
+
 /// Transmits one Ethernet frame through the virtio-net transmit queue.
 ///
 /// Returns `Ok(())` only when the device acknowledged the handshake, consumed
@@ -149,6 +195,61 @@ pub fn transmit_with<T: Transport>(bus: T) -> Result<(), u8> {
     if !unsafe { virtio::setup_queue(&bus, QUEUE_TX, QUEUE_SIZE, desc_gpa, avail_gpa, used_gpa) } {
         return Err(failure::QUEUE);
     }
+    // Receive queue tables (optional: a transmit-only device may not expose
+    // queue 0). One writable buffer is published before DRIVER_OK so a frame
+    // already pending on the host side is delivered during the handshake.
+    let rx_ready = {
+        // SAFETY: the RX tables and buffer are `.bss` objects of the sizes
+        // written here.
+        unsafe {
+            core::ptr::write_bytes(
+                addr_of_mut!(RX_DESCRIPTORS).cast::<u8>(),
+                0,
+                16 * QUEUE_SIZE as usize,
+            );
+            core::ptr::write_bytes(
+                addr_of_mut!(RX_AVAILABLE).cast::<u8>(),
+                0,
+                4 + 2 * QUEUE_SIZE as usize,
+            );
+            core::ptr::write_bytes(
+                addr_of_mut!(RX_USED).cast::<u8>(),
+                0,
+                4 + 8 * QUEUE_SIZE as usize,
+            );
+        }
+        let rx_desc_gpa = addr_of!(RX_DESCRIPTORS) as u64;
+        let rx_avail_gpa = addr_of!(RX_AVAILABLE) as u64;
+        let rx_used_gpa = addr_of!(RX_USED) as u64;
+        // SAFETY: same contract as the transmit queue setup.
+        if unsafe {
+            virtio::setup_queue(
+                &bus,
+                QUEUE_RX,
+                QUEUE_SIZE,
+                rx_desc_gpa,
+                rx_avail_gpa,
+                rx_used_gpa,
+            )
+        } {
+            // SAFETY: descriptor and available ring were zeroed above.
+            unsafe {
+                let desc = addr_of_mut!(RX_DESCRIPTORS).cast::<u8>();
+                virtio::write_u64(desc, 0, addr_of!(RX_BUFFER) as u64);
+                virtio::write_u32(desc, 8, RX_BUFFER_SIZE as u32);
+                // VIRTQ_DESC_F_WRITE: the device writes the receive buffer.
+                virtio::write_u16(desc, 12, 2);
+                virtio::write_u16(desc, 14, 0);
+                let avail = addr_of_mut!(RX_AVAILABLE).cast::<u8>();
+                virtio::write_u16(avail, 0, AVAIL_F_NO_INTERRUPT);
+                virtio::write_u16(avail, 2, 1);
+                virtio::write_u16(avail, 4, 0);
+            }
+            true
+        } else {
+            false
+        }
+    };
 
     // 4. Build the packet and publish it.
     // SAFETY: the tables and the packet are `.bss` objects of exactly the
@@ -206,6 +307,9 @@ pub fn transmit_with<T: Transport>(bus: T) -> Result<(), u8> {
     // 5. DRIVER_OK, notify queue 1, poll the used ring.
     if !virtio::driver_ok(&bus) {
         return Err(failure::DRIVER_OK);
+    }
+    if rx_ready {
+        virtio::notify(&bus, QUEUE_RX);
     }
     virtio::notify(&bus, QUEUE_TX);
     // SAFETY: `USED` is a `.bss` object of the size read here.
