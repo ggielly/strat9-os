@@ -40,7 +40,9 @@ struct Binding {
 }
 
 struct Namespace {
-    bindings: BTreeMap<String, Binding>,
+    /// `(ipc_namespace_key, path) -> binding`. Key 0 is the shared host
+    /// namespace; silos with `NS_FLAG_IPC` use their silo id.
+    bindings: BTreeMap<(u32, String), Binding>,
 }
 
 impl Namespace {
@@ -83,23 +85,28 @@ fn normalize_path(path: &str) -> Result<String, SyscallError> {
 /// [`unbind`] and lets [`bind`] take over a stale entry.
 pub fn bind(path: &str, port_id: u64, owner: Pid) -> Result<(), SyscallError> {
     let path = normalize_path(path)?;
+    let key = crate::silo::current_ipc_namespace_key();
     let mut ns = NAMESPACE.lock();
-    ns.bindings.insert(path, Binding { port_id, owner });
+    ns.bindings.insert((key, path), Binding { port_id, owner });
     Ok(())
 }
 
 /// Performs the unbind operation.
 pub fn unbind(path: &str) -> Result<(), SyscallError> {
     let path = normalize_path(path)?;
+    let key = crate::silo::current_ipc_namespace_key();
     let mut ns = NAMESPACE.lock();
-    ns.bindings.remove(&path).ok_or(SyscallError::BadHandle)?;
+    ns.bindings
+        .remove(&(key, path))
+        .ok_or(SyscallError::BadHandle)?;
     Ok(())
 }
 
 /// Return the recorded owner of `path`, or `None` when it is not bound.
 pub fn owner_of(path: &str) -> Option<Pid> {
     let path = normalize_path(path).ok()?;
-    NAMESPACE.lock().bindings.get(&path).map(|b| b.owner)
+    let key = crate::silo::current_ipc_namespace_key();
+    NAMESPACE.lock().bindings.get(&(key, path)).map(|b| b.owner)
 }
 
 /// Remove every binding owned by `owner` (called on last-thread exit).
@@ -115,7 +122,7 @@ pub fn list_all_bindings() -> alloc::vec::Vec<(String, u64)> {
     let ns = NAMESPACE.lock();
     ns.bindings
         .iter()
-        .map(|(k, v)| (k.clone(), v.port_id))
+        .map(|((_, path), v)| (path.clone(), v.port_id))
         .collect()
 }
 
@@ -124,10 +131,14 @@ pub fn list_all_bindings() -> alloc::vec::Vec<(String, u64)> {
 /// Returns (port_id, remaining_path).
 pub fn resolve(path: &str) -> Option<(u64, String)> {
     let path = normalize_path(path).ok()?;
+    let key = crate::silo::current_ipc_namespace_key();
     let ns = NAMESPACE.lock();
-    let mut best: Option<(&String, &Binding)> = None;
-    for (prefix, binding) in ns.bindings.iter() {
-        if path.starts_with(prefix) {
+    let mut best: Option<(&str, &Binding)> = None;
+    for ((ns_key, prefix), binding) in ns.bindings.iter() {
+        if *ns_key != key {
+            continue;
+        }
+        if path.starts_with(prefix.as_str()) {
             // Ensure prefix boundary (exact match or next char is '/')
             if path.len() == prefix.len() || path.as_bytes().get(prefix.len()) == Some(&b'/') {
                 match best {

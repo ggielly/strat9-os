@@ -43,6 +43,11 @@
 //!   - `PORT_SLOT0_DONE[n]` : set by IRQ handler when slot-0 completes
 //!   - `PORT_SLOT0_ERROR[n]`: set by IRQ handler when a task-file error fires
 //!   - `PORT_WQ[n]`         : WaitQueue; issuing task blocks here
+//!
+//! Hardware-polled completion (`submit_polled_storage_op` /
+//! `poll_polled_storage_op`) shares the slot-0 DMA/PRDT path but clears the
+//! PRDT interrupt-on-completion bit, disables the port IRQ while in flight,
+//! and is reaped only by polling PxCI/PxIS in the submitting task.
 
 use crate::{
     dma::DmaBuffer,
@@ -139,6 +144,7 @@ const ATA_WRITE_DMA_EXT: u8 = 0x35;
 const ATA_FLUSH_CACHE_EXT: u8 = 0xEA;
 
 const EFAULT: i32 = -14;
+const EIO: i32 = -5;
 
 /// Largest single ATA DMA transfer: one PRDT entry covers at most 4 MiB.
 const MAX_SECTORS_PER_CMD: usize = 8192;
@@ -171,6 +177,8 @@ pub enum AhciError {
     InvalidUserBuffer,
     #[error("no usable SATA port found")]
     NoPort,
+    #[error("no polled operation in flight")]
+    NoPolledOp,
 }
 
 // ========== Internal port handle ======================================================================
@@ -284,6 +292,15 @@ static PORT_ASYNC_DMA_PTR: [AtomicU64; 32] = {
 
 /// Whether an async operation is in-flight on this port's slot 0.
 static PORT_ASYNC_ACTIVE: [AtomicBool; 32] = {
+    const INIT: AtomicBool = AtomicBool::new(false);
+    [INIT; 32]
+};
+
+/// Whether a hardware-polled operation owns slot 0 on this port.
+///
+/// Polled operations never set `PORT_ASYNC_ACTIVE`; the IRQ handler must
+/// leave their DMA buffer, metadata and port lock to `poll_polled_storage_op`.
+static PORT_ASYNC_POLLED: [AtomicBool; 32] = {
     const INIT: AtomicBool = AtomicBool::new(false);
     [INIT; 32]
 };
@@ -659,6 +676,7 @@ fn submit_async_cmd(
     write: bool,
     ata_cmd: u8,
     dma_buf: DmaBuffer,
+    polled: bool,
 ) -> Result<(), AhciError> {
     let nbytes = (count as usize) * SECTOR_SIZE;
     let idx = port.port_num as usize;
@@ -729,16 +747,35 @@ fn submit_async_cmd(
         ptr::write_unaligned(p.add(0) as *mut u32, (dma_phys & 0xFFFF_FFFF) as u32);
         ptr::write_unaligned(p.add(4) as *mut u32, (dma_phys >> 32) as u32);
         ptr::write_unaligned(p.add(8) as *mut u32, 0u32);
-        let dbc = ((nbytes as u32).saturating_sub(1)) | (1 << 31);
+        let dbc = if polled {
+            (nbytes as u32).saturating_sub(1)
+        } else {
+            ((nbytes as u32).saturating_sub(1)) | (1 << 31)
+        };
         ptr::write_unaligned(p.add(12) as *mut u32, dbc);
     }
 
-    // Leak the DmaBuffer so it stays alive until the IRQ consumes it.
+    // Leak the DmaBuffer so it stays alive until completion consumes it.
     let dma_ptr = Box::into_raw(Box::new(dma_buf));
     PORT_ASYNC_DMA_PTR[idx].store(dma_ptr as u64, Ordering::Release);
 
     // Publish completion metadata before exposing the command to the IRQ.
-    PORT_ASYNC_ACTIVE[idx].store(true, Ordering::Release);
+    if polled {
+        // Polled operations are reaped by PxCI/PxIS polling. Disable the
+        // port IRQ for the duration so a completion interrupt cannot race
+        // with the poller; PxIE is restored when polling finishes.
+        // SAFETY: MMIO writes to port status/enable registers.
+        unsafe {
+            wr32(port.port_virt, PORT_IS, 0xFFFF_FFFF);
+            wr32(port.port_virt, PORT_SERR, 0xFFFF_FFFF);
+            wr32(port.port_virt, PORT_IE, 0);
+        }
+        PORT_ASYNC_ACTIVE[idx].store(false, Ordering::Release);
+        PORT_ASYNC_POLLED[idx].store(true, Ordering::Release);
+    } else {
+        PORT_ASYNC_POLLED[idx].store(false, Ordering::Release);
+        PORT_ASYNC_ACTIVE[idx].store(true, Ordering::Release);
+    }
     PORT_SLOT0_DONE[idx].store(false, Ordering::Release);
     PORT_SLOT0_ERROR[idx].store(false, Ordering::Release);
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
@@ -749,22 +786,19 @@ fn submit_async_cmd(
     Ok(())
 }
 
-/// Public entry point called from `async_io::dispatch`.
-///
-/// Validates the port index, looks up the AHCI device, allocates a DMA
-/// buffer, stores async metadata, and issues the command.
-///
-/// On success the caller should increment the ring's in-flight counter.
-/// On failure an error CQE is returned so dispatch can push it immediately.
-#[allow(dead_code)]
-pub(crate) fn submit_async_storage_op(
+#[derive(Clone, Copy)]
+enum StorageCompletion {
+    Irq { ring_id: u64, user_data: u64 },
+    Polled,
+}
+
+fn submit_storage_op(
     port_idx: u8,
     lba: u64,
     byte_count: u32,
     user_buf_vaddr: u64,
     write: bool,
-    ring_id: u64,
-    user_data: u64,
+    completion: StorageCompletion,
 ) -> Result<(), AhciError> {
     let controller = get_device().ok_or(AhciError::NoController)?;
     let port = controller.port_by_num(port_idx).ok_or(AhciError::NoPort)?;
@@ -809,11 +843,11 @@ pub(crate) fn submit_async_storage_op(
     .map_err(|_| AhciError::Alloc)?;
 
     let idx = port.port_num as usize;
+    let polled = matches!(completion, StorageCompletion::Polled);
 
-    // Take the port lock for the whole async operation : it is released by the
-    // IRQ handler once the command completes.  If the port is busy, report it
-    // so the caller can queue or retry instead of corrupting the in-flight
-    // command.
+    // Take the port lock for the whole operation : the IRQ handler releases
+    // it for native async completions, or the poller releases it for polled
+    // completions.  If the port is busy, report it so the caller can retry.
     if !PORT_IO_LOCK[idx].try_acquire() {
         return Err(AhciError::Busy);
     }
@@ -825,20 +859,28 @@ pub(crate) fn submit_async_storage_op(
         ATA_READ_DMA_EXT
     };
 
-    // Store async metadata while ACTIVE is still false; submit_async_cmd
-    // publishes ACTIVE only after every command structure is ready.
+    let (ring_id, user_data) = match completion {
+        StorageCompletion::Irq { ring_id, user_data } => (ring_id, user_data),
+        StorageCompletion::Polled => (0, 0),
+    };
+
+    // Store async metadata while ACTIVE/POLLED are still false;
+    // submit_async_cmd publishes the selected completion flag only after
+    // every command structure is ready.
     PORT_ASYNC_RING_ID[idx].store(ring_id, Ordering::Release);
     PORT_ASYNC_USER_DATA[idx].store(user_data, Ordering::Release);
     PORT_ASYNC_BUF_VADDR[idx].store(user_buf_vaddr, Ordering::Release);
     PORT_ASYNC_LEN[idx].store(nbytes as u32, Ordering::Release);
     PORT_ASYNC_IS_WRITE[idx].store(write, Ordering::Release);
     PORT_ASYNC_ACTIVE[idx].store(false, Ordering::Release);
+    PORT_ASYNC_POLLED[idx].store(false, Ordering::Release);
 
-    match submit_async_cmd(port, lba, count, write, ata_cmd, dma_buf) {
+    match submit_async_cmd(port, lba, count, write, ata_cmd, dma_buf, polled) {
         Ok(()) => Ok(()),
         Err(e) => {
-            // Roll back async metadata on submission failure.
+            // Roll back metadata on submission failure.
             PORT_ASYNC_ACTIVE[idx].store(false, Ordering::Release);
+            PORT_ASYNC_POLLED[idx].store(false, Ordering::Release);
             PORT_ASYNC_RING_ID[idx].store(0, Ordering::Release);
             PORT_ASYNC_USER_DATA[idx].store(0, Ordering::Release);
             PORT_ASYNC_BUF_VADDR[idx].store(0, Ordering::Release);
@@ -852,6 +894,129 @@ pub(crate) fn submit_async_storage_op(
             Err(e)
         }
     }
+}
+
+/// Public entry point called from `async_io::dispatch`.
+///
+/// Validates the port index, looks up the AHCI device, allocates a DMA
+/// buffer, stores async metadata, and issues the command.
+///
+/// On success the caller should increment the ring's in-flight counter.
+/// On failure an error CQE is returned so dispatch can push it immediately.
+#[allow(dead_code)]
+pub(crate) fn submit_async_storage_op(
+    port_idx: u8,
+    lba: u64,
+    byte_count: u32,
+    user_buf_vaddr: u64,
+    write: bool,
+    ring_id: u64,
+    user_data: u64,
+) -> Result<(), AhciError> {
+    submit_storage_op(
+        port_idx,
+        lba,
+        byte_count,
+        user_buf_vaddr,
+        write,
+        StorageCompletion::Irq { ring_id, user_data },
+    )
+}
+
+/// Submit a hardware-polled storage operation and return once the command is
+/// posted to the HBA; completion is reaped exclusively by
+/// [`poll_polled_storage_op`].
+pub(crate) fn submit_polled_storage_op(
+    port_idx: u8,
+    lba: u64,
+    byte_count: u32,
+    user_buf_vaddr: u64,
+    write: bool,
+) -> Result<(), AhciError> {
+    submit_storage_op(
+        port_idx,
+        lba,
+        byte_count,
+        user_buf_vaddr,
+        write,
+        StorageCompletion::Polled,
+    )
+}
+
+/// Poll the polled operation in flight on `port_idx`.
+///
+/// Returns `Ok(None)` while PxCI still reports slot 0 busy, or
+/// `Ok(Some(bytes))` / `Ok(Some(-errno))` after copying read data back to the
+/// user buffer, freeing the DMA buffer and releasing the port lock.
+pub(crate) fn poll_polled_storage_op(port_idx: u8) -> Result<Option<i32>, AhciError> {
+    let controller = get_device().ok_or(AhciError::NoController)?;
+    let port = controller.port_by_num(port_idx).ok_or(AhciError::NoPort)?;
+    let idx = port.port_num as usize;
+    if !PORT_ASYNC_POLLED[idx].load(Ordering::Acquire) {
+        return Err(AhciError::NoPolledOp);
+    }
+
+    // SAFETY: MMIO reads of port status and command issue register.
+    let pxis = unsafe { rd32(port.port_virt, PORT_IS) };
+    let error = pxis & PXIS_TFES != 0 || PORT_SLOT0_ERROR[idx].load(Ordering::Acquire);
+    let ci = unsafe { rd32(port.port_virt, PORT_CI) };
+    if !error && ci & 1 != 0 {
+        return Ok(None);
+    }
+
+    let buf_vaddr = PORT_ASYNC_BUF_VADDR[idx].load(Ordering::Acquire);
+    let nbytes = PORT_ASYNC_LEN[idx].load(Ordering::Acquire) as usize;
+    let is_write = PORT_ASYNC_IS_WRITE[idx].load(Ordering::Acquire);
+    let dma_ptr = PORT_ASYNC_DMA_PTR[idx].load(Ordering::Acquire);
+
+    // SAFETY: clear completion/error status and restore port interrupts.
+    unsafe {
+        wr32(port.port_virt, PORT_IS, 0xFFFF_FFFF);
+        wr32(port.port_virt, PORT_SERR, 0xFFFF_FFFF);
+    }
+    port_enable_irq(port.port_virt);
+
+    PORT_ASYNC_POLLED[idx].store(false, Ordering::Release);
+    PORT_ASYNC_ACTIVE[idx].store(false, Ordering::Release);
+    PORT_ASYNC_RING_ID[idx].store(0, Ordering::Release);
+    PORT_ASYNC_USER_DATA[idx].store(0, Ordering::Release);
+    PORT_ASYNC_BUF_VADDR[idx].store(0, Ordering::Release);
+    PORT_ASYNC_LEN[idx].store(0, Ordering::Release);
+    PORT_ASYNC_IS_WRITE[idx].store(false, Ordering::Release);
+    PORT_ASYNC_DMA_PTR[idx].store(0, Ordering::Release);
+    PORT_SLOT0_DONE[idx].store(false, Ordering::Release);
+    PORT_SLOT0_ERROR[idx].store(false, Ordering::Release);
+
+    let dma_buf = if dma_ptr != 0 {
+        // SAFETY: dma_ptr was produced by Box::into_raw in submit_async_cmd
+        // and is owned by this polled operation until now.
+        Some(unsafe { *Box::from_raw(dma_ptr as *mut DmaBuffer) })
+    } else {
+        None
+    };
+
+    let mut result = if error { EIO } else { nbytes as i32 };
+    if !error && !is_write && result > 0 {
+        let copied = match (&dma_buf, UserSliceWrite::new(buf_vaddr, nbytes)) {
+            (Some(dma), Ok(user)) => {
+                // SAFETY: dma buffer covers nbytes and stays alive during copy.
+                let src = unsafe {
+                    core::slice::from_raw_parts(dma.virt_addr() as *const u8, nbytes)
+                };
+                user.copy_from(src) == nbytes
+            }
+            _ => false,
+        };
+        if !copied {
+            result = EFAULT;
+        }
+    }
+    drop(dma_buf);
+
+    if PORT_ASYNC_LOCK_OWNED[idx].swap(false, Ordering::AcqRel) {
+        PORT_IO_LOCK[idx].release();
+    }
+    Ok(Some(result))
 }
 
 pub(crate) fn flush_deferred_async_read_completions(ring_id: u64) -> u32 {
@@ -984,17 +1149,37 @@ pub fn handle_interrupt() {
 
         // SAFETY: pvirt is the valid MMIO address for this port, set during init
         let pxis = unsafe { rd32(pvirt, PORT_IS) };
+        let idx = port_num as usize;
+
+        // Polled path owns slot 0 and its port lock: the poller reaps status
+        // and releases the lock. Never consume its DMA buffer or metadata here.
+        if PORT_ASYNC_POLLED[idx].load(Ordering::Acquire) {
+            if pxis & PXIS_TFES != 0 {
+                PORT_SLOT0_ERROR[idx].store(true, Ordering::Release);
+                // SAFETY: MMIO writes to clear error state.
+                unsafe {
+                    wr32(pvirt, PORT_IS, pxis);
+                    wr32(pvirt, PORT_SERR, 0xFFFF_FFFF);
+                }
+            } else if pxis != 0 {
+                // SAFETY: W1C : write back PxIS to clear all set bits.
+                unsafe { wr32(pvirt, PORT_IS, pxis) };
+            }
+            // SAFETY: MMIO write to HBA_IS (W1C).
+            unsafe { wr32(abar, HBA_IS, 1 << port_num) };
+            continue;
+        }
 
         // Determine outcome and record in the error flag
         if pxis & PXIS_TFES != 0 {
-            PORT_SLOT0_ERROR[port_num as usize].store(true, Ordering::Release);
+            PORT_SLOT0_ERROR[idx].store(true, Ordering::Release);
             // SAFETY: MMIO writes to clear error state
             unsafe {
                 wr32(pvirt, PORT_IS, pxis);
                 wr32(pvirt, PORT_SERR, 0xFFFF_FFFF);
             }
         } else {
-            PORT_SLOT0_ERROR[port_num as usize].store(false, Ordering::Release);
+            PORT_SLOT0_ERROR[idx].store(false, Ordering::Release);
             // SAFETY: W1C : write back PxIS to clear all set bits
             unsafe { wr32(pvirt, PORT_IS, pxis) };
         }
@@ -1004,11 +1189,10 @@ pub fn handle_interrupt() {
         unsafe { wr32(abar, HBA_IS, 1 << port_num) };
 
         // Signal command completion (always, for sync waiters)
-        PORT_SLOT0_DONE[port_num as usize].store(true, Ordering::Release);
+        PORT_SLOT0_DONE[idx].store(true, Ordering::Release);
 
         // Async path : if an async operation was in-flight on this port,
         // push a CQE into the registered ring and drop the DMA buffer.
-        let idx = port_num as usize;
         if PORT_ASYNC_ACTIVE[idx].load(Ordering::Acquire) {
             let ring_id = PORT_ASYNC_RING_ID[idx].load(Ordering::Acquire);
             let user_data = PORT_ASYNC_USER_DATA[idx].load(Ordering::Acquire);
@@ -1178,17 +1362,6 @@ impl AhciController {
                 continue;
             }
 
-            // Only handle plain SATA (signature 0x00000101)
-            let sig = rd32(pvirt, PORT_SIG);
-            if sig != SIG_SATA {
-                log::debug!(
-                    "AHCI: port {} sig={:#010x} : not plain SATA, skipping",
-                    port_num,
-                    sig
-                );
-                continue;
-            }
-
             // Allocate one 4 KB frame for CLB + FIS + CTAB
             let frame = crate::sync::with_irqs_disabled(|token| memory::allocate_frame(token))
                 .map_err(|_| AhciError::Alloc)?;
@@ -1210,7 +1383,30 @@ impl AhciController {
             let mem_device =
                 mapper.translate(mem_phys, 4096, crate::hardware::iommu::DmaProt::READ_WRITE);
 
+            // Port start/COMRESET publishes PxSIG (QEMU keeps 0xffffffff
+            // until the port is running), so read the signature after rebase.
             port_rebase(pvirt, mem_device);
+
+            // Only handle plain SATA (signature 0x00000101)
+            // SAFETY: MMIO read of PxSIG.
+            let sig = unsafe { rd32(pvirt, PORT_SIG) };
+            if sig != SIG_SATA {
+                log::debug!(
+                    "AHCI: port {} sig={:#010x} : not plain SATA, skipping",
+                    port_num,
+                    sig
+                );
+                port_stop(pvirt);
+                // SAFETY: port is stopped and the frame is not used by a live port.
+                unsafe {
+                    wr32(pvirt, PORT_CLB, 0);
+                    wr32(pvirt, PORT_CLBU, 0);
+                    wr32(pvirt, PORT_FB, 0);
+                    wr32(pvirt, PORT_FBU, 0);
+                }
+                crate::sync::with_irqs_disabled(|token| memory::free_frame(token, frame));
+                continue;
+            }
 
             // Enable per-port interrupts (DHRE + TFEE)
             port_enable_irq(pvirt);

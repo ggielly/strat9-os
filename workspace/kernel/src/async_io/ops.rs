@@ -113,10 +113,14 @@ pub struct AsyncSqe {
     pub op_flags: u32,
     /// Opaque correlation token : echoed in the CQE on completion.
     pub user_data: u64,
-    /// Personality / capability context (silo token).
+    /// Registered buffer index for fixed-buffer opcodes (Linux SQE offset 40).
+    pub buf_index: u16,
+    /// Personality / capability context (Linux SQE offset 42).
     pub personality: u16,
+    /// Splice input fd / file index (Linux SQE offset 44).
+    pub splice_fd_in: u32,
     /// Padding to 64 bytes (cache-line aligned).
-    pub _pad: [u8; 22],
+    pub _pad: [u8; 16],
 }
 
 // Compile-time size check : must be exactly 64 bytes.

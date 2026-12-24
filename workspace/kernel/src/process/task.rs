@@ -321,11 +321,22 @@ pub struct Task {
     /// File descriptor table for this task
     /// Pending signals for this task
     pub pending_signals: super::signal::SignalSet,
+    /// Per-signal siginfo payload captured by send_signal_with_info.
+    pub pending_siginfo: crate::sync::SpinLock<[Option<super::signal::SignalInfo>; 64]>,
+    /// True for kernel worker tasks that borrow another process address space/fds.
+    pub is_kthread: AtomicBool,
     /// Blocked signals mask for this task
     pub blocked_signals: super::signal::SignalSet,
     /// Suppress repeated IRQ-return delivery attempts until a normal delivery
     /// path runs again.
     pub irq_signal_delivery_blocked: AtomicBool,
+    /// Set when the task was killed while still running and its resource
+    /// teardown must run after the target CPU has switched away from it.
+    pub cleanup_on_drop: AtomicBool,
+    /// User address of the registered `struct rseq` (0 = not registered).
+    pub rseq_ptr: AtomicU64,
+    /// Last CPU index written into the registered rseq block.
+    pub rseq_cpu: AtomicU32,
     /// Signal actions (handlers) for this task
     /// Signal alternate stack for this task
     pub signal_stack: SyncUnsafeCell<Option<super::signal::SigStack>>,
@@ -610,7 +621,8 @@ impl Task {
         let saved_rsp = unsafe { (*self.context.get()).saved_rsp as *const u64 };
         let saved_rsp_val = saved_rsp as u64;
         debug_assert!(
-            saved_rsp_val >= stack_base && saved_rsp_val.saturating_add(CTX_FRAME_BYTES as u64) <= stack_top,
+            saved_rsp_val >= stack_base
+                && saved_rsp_val.saturating_add(CTX_FRAME_BYTES as u64) <= stack_top,
             "saved_rsp outside kernel stack while seeding interrupt frame"
         );
         let ret_target = unsafe { *saved_rsp.add(6) };
@@ -1191,8 +1203,13 @@ impl Task {
             name: alloc::string::String::from(name),
             process,
             pending_signals: super::signal::SignalSet::new(),
+            pending_siginfo: crate::sync::SpinLock::new([None; 64]),
+            is_kthread: core::sync::atomic::AtomicBool::new(false),
             blocked_signals: super::signal::SignalSet::new(),
             irq_signal_delivery_blocked: AtomicBool::new(false),
+            cleanup_on_drop: AtomicBool::new(false),
+            rseq_ptr: AtomicU64::new(0),
+            rseq_cpu: AtomicU32::new(u32::MAX),
             signal_stack: SyncUnsafeCell::new(None),
             itimers: super::timer::ITimers::new(),
             wake_pending: AtomicBool::new(false),
@@ -1278,8 +1295,13 @@ impl Task {
             name: alloc::string::String::from(name),
             process: Arc::new(crate::process::process::Process::new(pid, address_space)),
             pending_signals: super::signal::SignalSet::new(),
+            pending_siginfo: crate::sync::SpinLock::new([None; 64]),
+            is_kthread: core::sync::atomic::AtomicBool::new(false),
             blocked_signals: super::signal::SignalSet::new(),
             irq_signal_delivery_blocked: AtomicBool::new(false),
+            cleanup_on_drop: AtomicBool::new(false),
+            rseq_ptr: AtomicU64::new(0),
+            rseq_cpu: AtomicU32::new(u32::MAX),
             signal_stack: SyncUnsafeCell::new(None),
             itimers: super::timer::ITimers::new(),
             wake_pending: AtomicBool::new(false),
@@ -1703,7 +1725,7 @@ unsafe extern "C" fn switch_context_xsave(
         "pop rbp",
         "pop rbx",
         "cmp r11, r8", // Check if new_xcr0 == old_xcr0
-        "je 20f", // Skip xsetbv if they are equal
+        "je 20f",      // Skip xsetbv if they are equal
         "push rcx",
         "mov ecx, 0",
         "mov eax, r11d",
