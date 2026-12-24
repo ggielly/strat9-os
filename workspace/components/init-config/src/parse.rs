@@ -258,6 +258,7 @@ pub fn parse_config(data: &str) -> ParsedConfig {
                 "family" => silo.family = Family::from_name(val),
                 "mode" => silo.mode = Mode::parse_octal(val).ok_or_else(|| String::from(val)),
                 "admin" => silo.admin = parse_toml_bool(val),
+                "linux_abi" => silo.linux_abi = parse_toml_bool(val),
                 "graphics_enabled" => silo.graphics.enabled = parse_toml_bool(val),
                 "graphics_mode" => silo.graphics.mode = String::from(val),
                 "graphics_read_only" => silo.graphics.read_only = parse_toml_bool(val),

@@ -658,6 +658,8 @@ pub struct SiloDef {
     /// Parsed octal mode, or the offending raw string when malformed.
     pub mode: Result<Mode, String>,
     pub admin: bool,
+    /// Run tasks of this silo with the Linux x86_64 syscall ABI.
+    pub linux_abi: bool,
     pub graphics: Graphics,
     pub dma: Dma,
     /// Restart policy applied to every strate of this silo.
@@ -687,6 +689,7 @@ impl Default for SiloDef {
             family: Family::Usr,
             mode: Ok(Mode(0o000)),
             admin: false,
+            linux_abi: false,
             graphics: Graphics::default(),
             dma: Dma::default(),
             restart: RestartPolicy::Always,
