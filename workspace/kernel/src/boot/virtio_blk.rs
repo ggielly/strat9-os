@@ -221,6 +221,7 @@ impl BootVirtqueue {
         let used_ptr = (self.vring_virt + used_off as u64) as *mut VringUsed;
 
         // Write header into the bounce buffer (first 16 bytes).
+        let header_len = core::mem::size_of::<BootBlockHeader>();
         let header_ptr = bounce_virt as *mut BootBlockHeader;
         core::ptr::write(
             header_ptr,
@@ -231,10 +232,15 @@ impl BootVirtqueue {
             },
         );
 
-        // Status byte at the end of the bounce buffer (past the data region).
-        let data_len = buf.len() as u32;
-        let status_off = data_len as u64; // status follows data in the same frame
-        let status_ptr = (bounce_virt + status_off) as *mut u8;
+        // Status byte follows the header and data; it must not overlap either.
+        let data_len = u32::try_from(buf.len()).map_err(|_| ())?;
+        let status_off = header_len
+            .checked_add(data_len as usize)
+            .ok_or(())?;
+        if status_off >= 4096 {
+            return Err(());
+        }
+        let status_ptr = (bounce_virt + status_off as u64) as *mut u8;
         core::ptr::write(status_ptr, 0xFF);
 
         // Descriptor 0: header (device-read, 16 bytes)
@@ -242,7 +248,7 @@ impl BootVirtqueue {
             desc_ptr,
             VringDesc {
                 addr: bounce_phys,
-                len: core::mem::size_of::<BootBlockHeader>() as u32,
+                len: header_len as u32,
                 flags: VRING_DESC_F_NEXT,
                 next: 1,
             },
@@ -251,7 +257,7 @@ impl BootVirtqueue {
         core::ptr::write(
             desc_ptr.add(1),
             VringDesc {
-                addr: bounce_phys + core::mem::size_of::<BootBlockHeader>() as u64,
+                addr: bounce_phys + header_len as u64,
                 len: data_len,
                 flags: VRING_DESC_F_NEXT | VRING_DESC_F_WRITE,
                 next: 2,
@@ -261,7 +267,7 @@ impl BootVirtqueue {
         core::ptr::write(
             desc_ptr.add(2),
             VringDesc {
-                addr: bounce_phys + status_off,
+                addr: bounce_phys + status_off as u64,
                 len: 1,
                 flags: VRING_DESC_F_WRITE,
                 next: 0,
