@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 raw-cpuid = "11.6"
 heapless = { version = "0.9", default-features = false, features = ["mpmc_large"] }
+fbsurface = { path = "../../workspace/libs/fbsurface" }
 
 [[bin]]
 name = "framebuffer-perf"

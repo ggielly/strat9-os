@@ -11,3 +11,5 @@ pub mod virtio_blk;
 pub mod virtio_console;
 #[path = "../../../kernel/src/s9vm/virtio_net.rs"]
 pub mod virtio_net;
+#[path = "../../../kernel/src/s9vm/virtio_rng.rs"]
+pub mod virtio_rng;

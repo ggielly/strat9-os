@@ -2,12 +2,25 @@
 # Create bootable UEFI disk image for Strat9-OS
 # Uses OVMF firmware, loads kernel via UEFI boot
 
-set -e
+set -euo pipefail
 
 BUILD_DIR="build"
 IMAGE_BASENAME="${STRAT9_IMAGE_BASENAME:-strat9-os}"
 PROFILE="${STRAT9_PROFILE:-debug}"
+[[ "$IMAGE_BASENAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || {
+    echo "ERROR: invalid STRAT9_IMAGE_BASENAME: $IMAGE_BASENAME" >&2
+    exit 1
+}
+case "$PROFILE" in
+    debug|release|dev-opt) ;;
+    *) echo "ERROR: invalid STRAT9_PROFILE: $PROFILE" >&2; exit 1 ;;
+esac
+mkdir -p -- "$BUILD_DIR"
+WORK="$(mktemp -d "$BUILD_DIR/.uboot-image.XXXXXXXX")"
+trap 'rm -rf -- "$WORK"' EXIT
 IMAGE_FILE="$BUILD_DIR/${IMAGE_BASENAME}.img"
+FAT_IMG="$WORK/fat32.img"
+TMP_IMAGE="$WORK/disk.img"
 
 echo ""
 echo "=== Creating UEFI bootable image ==="
@@ -26,16 +39,15 @@ echo "  Kernel ELF: $(stat -c%s "$KERNEL_ELF") bytes"
 # Create disk image
 echo ""
 echo "  --- Creating GPT disk image ---"
-dd if=/dev/zero of="$IMAGE_FILE" bs=1M count=256 status=progress 2>/dev/null
+dd if=/dev/zero of="$TMP_IMAGE" bs=1M count=256 status=progress 2>/dev/null
 
 # Create GPT partition table
-parted -s "$IMAGE_FILE" mklabel gpt
-parted -s "$IMAGE_FILE" mkpart primary fat32 1MiB 64MiB
-parted -s "$IMAGE_FILE" set 1 boot on
-parted -s "$IMAGE_FILE" mkpart primary ext2 64MiB 100%
+parted -s "$TMP_IMAGE" mklabel gpt
+parted -s "$TMP_IMAGE" mkpart primary fat32 1MiB 64MiB
+parted -s "$TMP_IMAGE" set 1 boot on
+parted -s "$TMP_IMAGE" mkpart primary ext2 64MiB 100%
 
 # Create FAT32 partition image
-FAT_IMG="$BUILD_DIR/fat32.img"
 dd if=/dev/zero of="$FAT_IMG" bs=1M count=63 2>/dev/null
 mkfs.vfat -F 32 "$FAT_IMG" >/dev/null
 
@@ -69,7 +81,7 @@ fi
 #   2. Generate or load a FDT (device tree) describing memory map
 #   3. bootm loads the ELF and passes the DTB to the kernel
 #
-cat > /tmp/boot.scr << 'SCRIPT_EOF'
+cat > "$WORK/boot.scr" << 'SCRIPT_EOF'
 # Strat9-OS U-Boot boot script
 #
 # U-Boot conventions:
@@ -96,24 +108,27 @@ fdt addr ${fdt_addr_r} || fdt addr ${fdtcontroladdr}
 bootm ${kernel_addr_r} - ${fdt_addr_r}
 SCRIPT_EOF
 
-# Compile the script with mkimage (U-Boot tool)
-mkimage -C none -A x86_64 -T script -d /tmp/boot.scr /tmp/boot.scr.uimg 2>/dev/null || \
+# Compile the script with mkimage (U-Boot tool). Scratch files are private to
+# this run in $WORK, so a stale /tmp artifact can never be packaged.
+if command -v mkimage >/dev/null 2>&1; then
+    if mkimage -C none -A x86_64 -T script -d "$WORK/boot.scr" "$WORK/boot.scr.uimg" 2>/dev/null &&
+       [ -s "$WORK/boot.scr.uimg" ]; then
+        mcopy -i "$FAT_IMG" "$WORK/boot.scr.uimg" ::boot.scr.uimg
+        echo "  [OK] U-Boot boot script (boot.scr.uimg)"
+    else
+        echo "  [WARN] mkimage failed : boot script not compiled"
+    fi
+else
     echo "  [WARN] mkimage not found : boot script not compiled"
-
-if [ -f /tmp/boot.scr.uimg ]; then
-    mcopy -i "$FAT_IMG" /tmp/boot.scr.uimg ::boot.scr.uimg
-    echo "  [OK] U-Boot boot script (boot.scr.uimg)"
 fi
-rm -f /tmp/boot.scr /tmp/boot.scr.uimg
 
 # Set fallback bootcmd in U-Boot environment
 # When no boot script is found, U-Boot will use this:
-cat > /tmp/uboot-env.txt << 'ENV_EOF'
+cat > "$WORK/uboot-env.txt" << 'ENV_EOF'
 bootcmd=load virtio 0:1 ${kernel_addr_r} /boot/kernel.elf && fdt addr ${fdtcontroladdr} && bootm ${kernel_addr_r} - ${fdt_addr_r}
 bootdelay=2
 ENV_EOF
-mcopy -i "$FAT_IMG" /tmp/uboot-env.txt ::uboot-env.txt 2>/dev/null || true
-rm -f /tmp/uboot-env.txt
+mcopy -i "$FAT_IMG" "$WORK/uboot-env.txt" ::uboot-env.txt 2>/dev/null || true
 
 echo "  [OK] U-Boot boot script + environment"
 
@@ -165,7 +180,7 @@ if [ -d "$TARGET_DIR" ]; then
         esac
         # Skip if already copied
         mdir -i "$FAT_IMG" "::modules/$name" >/dev/null 2>&1 && continue
-        if file "$elf" 2>/dev/null | grep -q "ELF"; then
+        if file "$elf" 2>/dev/null | grep -E 'ELF' >/dev/null; then
             mcopy -i "$FAT_IMG" "$elf" "::modules/$name"
             echo "  [OK] Auto-copied: /modules/$name"
         fi
@@ -190,13 +205,19 @@ done
 
 echo ""
 
-# Write FAT32 to disk
+# Write FAT32 to disk, then publish the validated image atomically.
 echo "  --- Writing partition data ---"
-dd if="$FAT_IMG" of="$IMAGE_FILE" bs=512 seek=2048 conv=notrunc 2>/dev/null
+dd if="$FAT_IMG" of="$TMP_IMAGE" bs=512 seek=2048 conv=notrunc 2>/dev/null
 echo "  [OK] FAT32 boot partition written"
 
-# Cleanup
-rm -f "$FAT_IMG"
+# Cleanup scratch files; final rename is the commit point.
+if [ -d "$IMAGE_FILE" ]; then
+    echo "ERROR: image destination is a directory: $IMAGE_FILE" >&2
+    exit 1
+fi
+mv -fT -- "$TMP_IMAGE" "$IMAGE_FILE"
+trap - EXIT
+rm -rf -- "$WORK"
 
 echo ""
 echo "============================================"

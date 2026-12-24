@@ -10,6 +10,9 @@ SITE_DIR="${ROOT_DIR}/build/docs-site"
 RUSTDOC_DIR="${ROOT_DIR}/target/doc"
 ABI_LIB_RS="${ROOT_DIR}/workspace/abi/src/lib.rs"
 ABI_CHANGELOG_MD="${ROOT_DIR}/docs-site/src/abi-changelog.md"
+cd "${ROOT_DIR}"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/strat9-docs.XXXXXXXX")"
+trap 'rm -rf -- "${TMP_DIR}"' EXIT
 
 echo "==> Refreshing ABI changelog page"
 ABI_MAJOR="$(awk -F'= ' '/^pub const ABI_VERSION_MAJOR/ {gsub(/;| /, "", $2); print $2; exit}' "${ABI_LIB_RS}")"
@@ -51,8 +54,8 @@ ${ABI_COMMITS}
 EOF
 )"
 
-printf "%s" "${ABI_AUTO_BLOCK}" > /tmp/abi-auto-block.txt
-python3 - "${ABI_CHANGELOG_MD}" "/tmp/abi-auto-block.txt" <<'PY'
+printf "%s" "${ABI_AUTO_BLOCK}" > "${TMP_DIR}/abi-auto-block.txt"
+python3 - "${ABI_CHANGELOG_MD}" "${TMP_DIR}/abi-auto-block.txt" <<'PY'
 import re
 import sys
 from pathlib import Path
@@ -65,16 +68,16 @@ start = "<!-- AUTO-ABI-CHANGELOG:START -->"
 end = "<!-- AUTO-ABI-CHANGELOG:END -->"
 pattern = re.compile(re.escape(start) + r".*?" + re.escape(end), re.S)
 replacement = f"{start}\n\n{auto}\n\n{end}"
-new_text, n = pattern.subn(replacement, text, count=1)
+new_text, n = pattern.subn(lambda _match: replacement, text, count=1)
 if n != 1:
     raise SystemExit(f"Could not replace auto block in {md_path}")
 md_path.write_text(new_text, encoding="utf-8")
 PY
-rm -f /tmp/abi-auto-block.txt
+rm -f "${TMP_DIR}/abi-auto-block.txt"
 
 echo "==> Building rustdoc (workspace, resilient mode)"
-METADATA_JSON="$(mktemp)"
-METADATA_ERR="$(mktemp)"
+METADATA_JSON="$(mktemp "${TMP_DIR}/metadata.XXXXXX")"
+METADATA_ERR="$(mktemp "${TMP_DIR}/metadata-err.XXXXXX")"
 if ! cargo metadata \
     --manifest-path "${ROOT_DIR}/Cargo.toml" \
     --format-version 1 \
@@ -107,9 +110,9 @@ for pkg in "${WORKSPACE_PACKAGES[@]}"; do
     continue
   fi
   echo "   - doc ${pkg}"
-  DOC_STDOUT="$(mktemp)"
-  DOC_STDERR="$(mktemp)"
-  if ! cargo +nightly doc \
+  DOC_STDOUT="$(mktemp "${TMP_DIR}/doc-out.XXXXXX")"
+  DOC_STDERR="$(mktemp "${TMP_DIR}/doc-err.XXXXXX")"
+  if ! cargo doc \
       --manifest-path "${ROOT_DIR}/Cargo.toml" \
       -p "${pkg}" \
       --no-deps \

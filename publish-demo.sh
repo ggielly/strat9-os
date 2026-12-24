@@ -23,6 +23,26 @@ VHOST_SSH_PORT="${VHOST_SSH_PORT:-2223}"
 VHOST_REMOTE_PATH="${VHOST_REMOTE_PATH:-/var/www/ram_strat9/api.strat9-os.org/public}"
 PUBLIC_URL="${PUBLIC_URL:-https://api.strat9-os.org/demo.html}"
 
+die() {
+    echo "Error: $*" >&2
+    exit 1
+}
+
+validate_vhost_settings() {
+    [[ "${VHOST_SSH_PORT}" =~ ^[0-9]{1,5}$ ]] || die "invalid VHOST_SSH_PORT: ${VHOST_SSH_PORT}"
+    (( 10#${VHOST_SSH_PORT} >= 1 && 10#${VHOST_SSH_PORT} <= 65535 )) ||
+        die "VHOST_SSH_PORT out of range: ${VHOST_SSH_PORT}"
+    [[ "${VHOST_SSH_ALIAS}" =~ ^[A-Za-z0-9_.@:%\[\]-]+$ && "${VHOST_SSH_ALIAS}" != -* ]] ||
+        die "invalid VHOST_SSH_ALIAS: ${VHOST_SSH_ALIAS}"
+    [[ "${VHOST_REMOTE_PATH}" =~ ^/[A-Za-z0-9._/+:@-]+$ ]] ||
+        die "invalid VHOST_REMOTE_PATH (absolute path without spaces/quotes expected): ${VHOST_REMOTE_PATH}"
+    case "/${VHOST_REMOTE_PATH#/}/" in
+        */../*) die "VHOST_REMOTE_PATH must not contain '..'" ;;
+    esac
+    [[ "${QEMU_SMP}" =~ ^[1-9][0-9]{0,3}$ ]] || die "invalid --smp: ${QEMU_SMP}"
+    [[ "${QEMU_MEM}" =~ ^[1-9][0-9]*[KMGkmg]?$ ]] || die "invalid --mem: ${QEMU_MEM}"
+}
+
 usage() {
     cat <<'EOF'
 Usage: ./publish-demo.sh [options]
@@ -141,6 +161,8 @@ if [[ -n "${DEMO_VNC_PASSWORD:-}" ]]; then
     PASSWORD_REQ=1
 fi
 
+validate_vhost_settings
+
 if [[ "${DO_BUILD}" -eq 1 ]]; then
     echo "==> Building UEFI release image"
     cargo make iso-uefi-release
@@ -220,7 +242,8 @@ if image_sha is None:
 abi = None
 abi_lib = "workspace/abi/src/lib.rs"
 if os.path.isfile(abi_lib):
-    text = open(abi_lib, encoding="utf-8").read()
+    with open(abi_lib, encoding="utf-8") as handle:
+        text = handle.read()
     major = re.search(r"ABI_VERSION_MAJOR:\s*u16\s*=\s*(\d+)", text)
     minor = re.search(r"ABI_VERSION_MINOR:\s*u16\s*=\s*(\d+)", text)
     if major and minor:
@@ -291,7 +314,7 @@ mdbook build docs-site
 echo "==> Uploading demo payload to ${VHOST_SSH_ALIAS}:${VHOST_REMOTE_PATH}"
 SSH_BASE=(ssh -p "${VHOST_SSH_PORT}" -o BatchMode=yes -o ConnectTimeout=10)
 RSYNC_SSH="ssh -p ${VHOST_SSH_PORT} -o BatchMode=yes -o ConnectTimeout=10"
-"${SSH_BASE[@]}" "${VHOST_SSH_ALIAS}" "mkdir -p '${VHOST_REMOTE_PATH}/demo'" \
+"${SSH_BASE[@]}" -- "${VHOST_SSH_ALIAS}" "mkdir -p -- '${VHOST_REMOTE_PATH}/demo'" \
     || die "unable to join '${VHOST_SSH_ALIAS}' (port ${VHOST_SSH_PORT})"
 
 rsync -az -e "${RSYNC_SSH}" docs-site/book/demo.html "${VHOST_SSH_ALIAS}:${VHOST_REMOTE_PATH}/demo.html"

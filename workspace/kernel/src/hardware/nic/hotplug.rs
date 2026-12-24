@@ -162,8 +162,14 @@ pub fn start_watchdog() -> Result<(), &'static str> {
         return Ok(());
     }
     if let Err(e) = crate::process::kthread::spawn("nic-hotplug", || loop {
-        crate::hardware::timer::hpet::delay_ms(500);
+        // Block/sleep in the scheduler instead of busy-spinning on HPET:
+        // Ring-0 tasks are not preempted by the timer IRQ, so a busy delay
+        // would monopolize the boot CPU and starve the shell/selftest.
+        crate::process::sleep_current_task_ticks(
+            (crate::arch::timer::TIMER_HZ / 2) as u64,
+        );
         poll_pci();
+        crate::process::yield_task();
     }) {
         STARTED.store(false, Ordering::Release);
         return Err(e);

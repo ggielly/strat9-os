@@ -2,20 +2,16 @@
 
 # Script pour rebuild et tester strat9-os
 
-set -e
+set -euo pipefail
 
-# Kill all QEMU processes
-echo "Killing all QEMU processes..."
-pkill -f qemu 2>/dev/null || true
+# Kill only QEMU instances booting our test image (never unrelated VMs).
+echo "Killing stale QEMU instances for build/strat9-os.img..."
+pkill -f 'qemu-system-x86_64.*build/strat9-os\.img' 2>/dev/null || true
 sleep 2
 
 # Reassemble stage2
 echo "Assembling stage2..."
 nasm -f bin -Ibootloader/asm/x86_64/ -o build/stage2.bin bootloader/asm/x86_64/stage2.asm
-if [ $? -ne 0 ]; then
-    echo "NASM error!"
-    exit 1
-fi
 stage2_size=$(stat -c%s build/stage2.bin)
 echo "  stage2.bin: $stage2_size bytes"
 
@@ -26,7 +22,7 @@ rm -f "build/strat9-os.img"
 echo "Creating disk image..."
 # Assuming create-disk-image.sh exists, but since it's legacy, maybe call create-image.sh
 # The original calls create-disk-image.ps1, but we have create-image.sh
-bash tools/scripts/create-image.sh >/dev/null 2>&1
+bash tools/scripts/create-image.sh
 
 if [ ! -f "build/strat9-os.img" ]; then
     echo "Failed to create image!"

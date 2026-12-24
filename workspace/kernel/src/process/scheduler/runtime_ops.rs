@@ -248,15 +248,20 @@ pub fn schedule_on_cpu(cpu_index: usize) -> ! {
 
             crate::e9_mark!(b'M');
 
+            lockdep_acquire(LockRank::Local, Some(idx));
             let mut local = LOCAL_SCHEDULERS[idx].lock();
 
             crate::e9_mark!(b'N');
 
             if let Some(ref mut cpu) = *local {
-                break super::core_impl::pick_next_task_local(cpu, idx);
+                let task = super::core_impl::pick_next_task_local(cpu, idx);
+                drop(local);
+                lockdep_release(LockRank::Local);
+                break task;
             }
             // LOCAL not ready yet : drop and spin, but never silently.
             drop(local);
+            lockdep_release(LockRank::Local);
             wait_iters = wait_iters.saturating_add(1);
             if wait_iters == 1 || (wait_iters % 1_000_000 == 0 && wait_iters > 0) {
                 log::error!(
@@ -574,12 +579,16 @@ pub fn yield_dead_task() {
     let cpu_index = current_cpu_index();
 
     let switch_target = {
+        lockdep_acquire(LockRank::Local, Some(cpu_index));
         let mut local = LOCAL_SCHEDULERS[cpu_index].lock();
-        if let Some(ref mut cpu) = *local {
+        let target = if let Some(ref mut cpu) = *local {
             super::core_impl::yield_cpu_local(cpu, cpu_index)
         } else {
             None
-        }
+        };
+        drop(local);
+        lockdep_release(LockRank::Local);
+        target
     }; // Lock released before the context switch.
 
     if let Some(ref target) = switch_target {

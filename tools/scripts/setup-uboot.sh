@@ -3,20 +3,24 @@
 # For x86_64: builds U-Boot as EFI application (loaded by OVMF)
 # For aarch64/riscv64: builds U-Boot as firmware
 
-set -e
+set -euo pipefail
 
 BUILD_DIR="build"
 UBOOT_DIR="$BUILD_DIR/uboot"
 ARCH="${1:-x86_64}"
 
+case "$ARCH" in
+    x86_64|x86|aarch64|arm64|riscv64|riscv) ;;
+    *) echo "ERROR: Unknown architecture: $ARCH" >&2; echo "Supported: x86_64, aarch64, riscv64" >&2; exit 1 ;;
+esac
+
 echo "=== Setting up U-Boot for Strat9-OS ($ARCH) ==="
 
-# Clone U-Boot if not present
+# Clone U-Boot if not present (shallow, pinned release tag).
 if [ ! -d "$UBOOT_DIR" ]; then
     echo "Cloning U-Boot using Github..."
     mkdir -p "$BUILD_DIR"
-    git clone https://github.com/u-boot/u-boot.git "$UBOOT_DIR"
-    cd "$UBOOT_DIR" && git checkout v2026.07 && cd -
+    git clone --depth 1 --branch v2026.07 https://github.com/u-boot/u-boot.git "$UBOOT_DIR"
 fi
 
 cd "$UBOOT_DIR"

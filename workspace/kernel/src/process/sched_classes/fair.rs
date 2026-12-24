@@ -171,29 +171,34 @@ impl SchedClassRq for FairClassRq {
     /// unfair head start over tasks that have been waiting.  O(log n);
     /// allocates two BTreeMap nodes.
     fn enqueue(&mut self, task: Arc<Task>) {
-        if let super::SchedPolicy::Fair(nice) = task.sched_policy() {
-            let task_id = task.id.as_u64();
+        // The class table may deliberately route a Fair-policy task into the
+        // Fair class under a custom policy map. Fall back to nice 0 instead of
+        // silently dropping the task from the runqueue.
+        let nice = match task.sched_policy() {
+            super::SchedPolicy::Fair(nice) => nice,
+            _ => super::nice::Nice::default(),
+        };
+        let task_id = task.id.as_u64();
 
-            if self.by_id.contains_key(&task_id) {
-                return;
-            }
-
-            let weight = effective_weight(&task, nice);
-            let mut vruntime = task.vruntime();
-            if vruntime < self.min_vruntime {
-                vruntime = self.min_vruntime;
-            }
-            task.set_vruntime(vruntime);
-            task.fair_prepare_enqueue();
-            // Reset starvation counter: task just arrived, hasn't waited yet.
-            task.fair_wait_ticks.store(0, Ordering::Relaxed);
-
-            let key = (vruntime, task_id);
-            self.entities.insert(key, (task, weight));
-            self.by_id.insert(task_id, key);
-            self.total_weight += weight;
-            self.runnable_count += 1;
+        if self.by_id.contains_key(&task_id) {
+            return;
         }
+
+        let weight = effective_weight(&task, nice);
+        let mut vruntime = task.vruntime();
+        if vruntime < self.min_vruntime {
+            vruntime = self.min_vruntime;
+        }
+        task.set_vruntime(vruntime);
+        task.fair_prepare_enqueue();
+        // Reset starvation counter: task just arrived, hasn't waited yet.
+        task.fair_wait_ticks.store(0, Ordering::Relaxed);
+
+        let key = (vruntime, task_id);
+        self.entities.insert(key, (task, weight));
+        self.by_id.insert(task_id, key);
+        self.total_weight += weight;
+        self.runnable_count += 1;
     }
 
     /// Returns the number of tasks currently on the run queue.

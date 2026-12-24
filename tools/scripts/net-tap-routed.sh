@@ -27,9 +27,13 @@ UPLINK="${STRAT9_UPLINK_IFACE:-auto}"
 SUBNET="${STRAT9_TAP_SUBNET:-192.168.76.0/24}"
 HOST_IP="${STRAT9_TAP_HOST_IP:-192.168.76.1/24}"
 SUDO_BIN="${STRAT9_SUDO-sudo}"
-PID_FILE="/tmp/strat9-dnsmasq-${TAP_IFACE}.pid"
-LEASE_FILE="/tmp/strat9-dnsmasq-${TAP_IFACE}.leases"
-LOG_FILE="/tmp/strat9-dnsmasq-${TAP_IFACE}.log"
+# Root-owned runtime directory: files here cannot be replaced with symlinks
+# by unprivileged local users (unlike predictable names in /tmp).
+STATE_DIR="/run/strat9-net-tap"
+PID_FILE="$STATE_DIR/${TAP_IFACE}.pid"
+DATA_DIR="$STATE_DIR/${TAP_IFACE}.data"
+LEASE_FILE="$DATA_DIR/leases"
+LOG_FILE="$DATA_DIR/dnsmasq.log"
 
 info() { printf '[net] %s\n' "$*"; }
 warn() { printf '[net] warning: %s\n' "$*" >&2; }
@@ -37,6 +41,39 @@ err() { printf '[net] error: %s\n' "$*" >&2; }
 die() {
   err "$*"
   exit 1
+}
+
+validate_iface_name() {
+  local name="$1" label="$2"
+  [[ "$name" =~ ^[A-Za-z0-9_.-]{1,15}$ && "$name" != -* && "$name" != "." && "$name" != ".." ]] ||
+    die "invalid ${label} name: ${name}"
+}
+
+ensure_state_dir() {
+  [[ ! -L "$STATE_DIR" ]] || die "refusing symlinked state directory: $STATE_DIR"
+  install -d -m 0755 -- "$STATE_DIR" || die "cannot create state directory: $STATE_DIR"
+  [[ "$(stat -c '%u %a' -- "$STATE_DIR")" == "0 755" ]] ||
+    die "state directory must be root-owned mode 0755: $STATE_DIR"
+}
+
+dnsmasq_pid_matches() {
+  local pid="$1"
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  [[ -r "/proc/$pid/cmdline" ]] || return 1
+  local cmd
+  cmd="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
+  [[ "$cmd" == *dnsmasq* && "$cmd" == *"--interface=${TAP_IFACE}"* ]]
+}
+
+resolve_dnsmasq_user() {
+  local user
+  for user in dnsmasq nobody; do
+    if id -u "$user" >/dev/null 2>&1; then
+      printf '%s' "$user"
+      return 0
+    fi
+  done
+  return 0
 }
 
 usage() {
@@ -156,12 +193,17 @@ resolve_uplink() {
     UPLINK="$(ip route show default 2>/dev/null | awk '/default/ {print $5; exit}')"
   fi
   [[ -n "$UPLINK" ]] || die "could not detect the uplink (no default route); set STRAT9_UPLINK_IFACE=<iface>"
+  validate_iface_name "$UPLINK" "uplink interface"
   ip link show "$UPLINK" >/dev/null 2>&1 || die "uplink '$UPLINK' does not exist; set STRAT9_UPLINK_IFACE=<iface>"
 }
 
 resolve_uplink_optional() {
   if [[ -z "$UPLINK" || "$UPLINK" == auto ]]; then
     UPLINK="$(ip route show default 2>/dev/null | awk '/default/ {print $5; exit}')"
+  fi
+  if [[ -n "$UPLINK" && ( ! "$UPLINK" =~ ^[A-Za-z0-9_.-]{1,15}$ || "$UPLINK" == -* ) ]]; then
+    warn "invalid uplink interface name '${UPLINK}'; skipping iptables cleanup"
+    UPLINK=""
   fi
   if [[ -z "$UPLINK" ]] || ! ip link show "$UPLINK" >/dev/null 2>&1; then
     warn "uplink '${UPLINK:-<none>}' not found; skipping iptables cleanup"
@@ -214,10 +256,10 @@ port_53_in_use() {
 
 dhcp_listening() {
   local pid=""
-  if [[ "$EUID" -eq 0 && -f "$PID_FILE" ]]; then
+  if [[ "$EUID" -eq 0 && -f "$PID_FILE" && ! -L "$PID_FILE" ]]; then
     pid="$(cat "$PID_FILE" 2>/dev/null || true)"
   fi
-  if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+  if dnsmasq_pid_matches "$pid" && kill -0 "$pid" 2>/dev/null; then
     command -v ss >/dev/null 2>&1 || return 1
     ss -H -lunp 2>/dev/null | grep -Eq "pid=${pid}[,)]"
     return
@@ -227,25 +269,39 @@ dhcp_listening() {
 }
 
 stop_dnsmasq() {
-  if [[ -f "$PID_FILE" ]]; then
+  if [[ -f "$PID_FILE" && ! -L "$PID_FILE" ]]; then
     local pid
     pid="$(cat "$PID_FILE" 2>/dev/null || true)"
-    if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+    if dnsmasq_pid_matches "$pid" && kill -0 "$pid" 2>/dev/null; then
       kill "$pid" 2>/dev/null || true
       local i
       for i in 1 2 3 4 5 6 7 8 9 10; do
         kill -0 "$pid" 2>/dev/null || break
         sleep 0.1
       done
+      if kill -0 "$pid" 2>/dev/null; then
+        kill -KILL "$pid" 2>/dev/null || true
+      fi
     fi
-    rm -f "$PID_FILE"
+    rm -f -- "$PID_FILE"
   fi
-  pkill -f "dnsmasq.*interface=${TAP_IFACE}" 2>/dev/null || true
+  pkill -f "dnsmasq.*--interface=${TAP_IFACE}( |$)" 2>/dev/null || true
 }
 
 start_dnsmasq_once() {
   local dns_mode="$1"
+  local run_user
+  run_user="$(resolve_dnsmasq_user)"
+  ensure_state_dir
+  rm -rf -- "$DATA_DIR"
+  if [[ -n "$run_user" ]]; then
+    install -d -m 0700 -o "$run_user" -g "$(id -gn "$run_user")" -- "$DATA_DIR" ||
+      die "cannot create dnsmasq data directory: $DATA_DIR"
+  else
+    install -d -m 0700 -- "$DATA_DIR" || die "cannot create dnsmasq data directory: $DATA_DIR"
+  fi
   local -a opts=(
+    --keep-in-foreground
     --conf-file=/dev/null
     --interface="$TAP_IFACE"
     --bind-interfaces
@@ -255,22 +311,25 @@ start_dnsmasq_once() {
     --log-dhcp
     --dhcp-option=option:router,"$HOST_ADDR"
     --dhcp-leasefile="$LEASE_FILE"
-    --pid-file="$PID_FILE"
     --log-facility="$LOG_FILE"
   )
+  if [[ -n "$run_user" ]]; then
+    opts+=(--user="$run_user")
+  fi
   if [[ "$dns_mode" == port0 ]]; then
     opts+=(--port=0)
     opts+=(--dhcp-option=option:dns-server,1.1.1.1,8.8.8.8)
   else
     opts+=(--dhcp-option=option:dns-server,"$HOST_ADDR")
   fi
-  rm -f "$PID_FILE" "$LOG_FILE"
-  dnsmasq "${opts[@]}" || return 1
+  rm -f -- "$PID_FILE"
+  nohup dnsmasq "${opts[@]}" >/dev/null 2>&1 &
+  local pid=$!
   sleep 0.3
-  [[ -f "$PID_FILE" ]] || return 1
-  local pid
-  pid="$(cat "$PID_FILE" 2>/dev/null || true)"
-  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  if ! kill -0 "$pid" 2>/dev/null; then
+    return 1
+  fi
+  printf '%s\n' "$pid" > "$PID_FILE" || { kill "$pid" 2>/dev/null || true; return 1; }
   kill -0 "$pid" 2>/dev/null
 }
 
@@ -350,6 +409,10 @@ cmd_check() {
   local failures=0
   local tap_present=0
 
+  if [[ -n "$guest" ]]; then
+    ip_to_int "$guest" >/dev/null || die "invalid guest IPv4 address: $guest"
+  fi
+
   need_cmd ip
   resolve_uplink
   need_cmd iptables
@@ -418,10 +481,10 @@ cmd_check() {
   fi
 
   local dns_pid=""
-  if [[ -f "$PID_FILE" ]]; then
+  if [[ -f "$PID_FILE" && ! -L "$PID_FILE" ]]; then
     dns_pid="$(cat "$PID_FILE" 2>/dev/null || true)"
   fi
-  if [[ "$dns_pid" =~ ^[0-9]+$ ]] && kill -0 "$dns_pid" 2>/dev/null; then
+  if dnsmasq_pid_matches "$dns_pid" && kill -0 "$dns_pid" 2>/dev/null; then
     info "ok: dnsmasq running (pid ${dns_pid})"
   else
     err "FAIL: dnsmasq is not running for ${TAP_IFACE} (pidfile ${PID_FILE})"
@@ -467,7 +530,6 @@ cmd_teardown() {
   fi
 
   stop_dnsmasq
-  pkill -f "dnsmasq.*${TAP_IFACE}" 2>/dev/null || true
   info "stopped dnsmasq for ${TAP_IFACE}"
 
   if ip link show "$TAP_IFACE" >/dev/null 2>&1; then
@@ -478,8 +540,9 @@ cmd_teardown() {
     info "TAP ${TAP_IFACE} already absent"
   fi
 
-  rm -f "$PID_FILE" "$LEASE_FILE"
-  info "removed ${PID_FILE} and ${LEASE_FILE}"
+  rm -f -- "$PID_FILE"
+  rm -rf -- "$DATA_DIR"
+  info "removed runtime state in ${STATE_DIR}"
   info "note: net.ipv4.ip_forward left unchanged (other host traffic may rely on it)"
 }
 
@@ -513,10 +576,10 @@ cmd_status() {
   fi
 
   local dns_pid=""
-  if [[ -f "$PID_FILE" ]]; then
+  if [[ -f "$PID_FILE" && ! -L "$PID_FILE" ]]; then
     dns_pid="$(cat "$PID_FILE" 2>/dev/null || true)"
   fi
-  if [[ "$dns_pid" =~ ^[0-9]+$ ]] && kill -0 "$dns_pid" 2>/dev/null; then
+  if dnsmasq_pid_matches "$dns_pid" && kill -0 "$dns_pid" 2>/dev/null; then
     info "dnsmasq: running (pid ${dns_pid})"
   else
     info "dnsmasq: not running"
@@ -557,6 +620,13 @@ case "$action" in
     exit 0
     ;;
 esac
+
+# Validate names before any privilege escalation and before building paths.
+validate_iface_name "$TAP_IFACE" "TAP interface"
+if [[ -n "$UPLINK" && "$UPLINK" != auto ]]; then
+  validate_iface_name "$UPLINK" "uplink interface"
+fi
+validate_network
 
 # Re-exec under sudo when needed. STRAT9_SUDO="" skips escalation.
 if [[ "$EUID" -ne 0 ]]; then

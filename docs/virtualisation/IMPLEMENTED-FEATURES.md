@@ -1,0 +1,79 @@
+# s9vm — fonctionnalités implémentées
+
+> Journal des fonctionnalités et optimisations livrées dans le noyau
+> strat9-os et le noyau invité `s9vm-guest`. Ce document est mis à jour au
+> fur et à mesure des commits ; il ne décrit que du code présent dans l'arbre.
+
+## Moteur de virtualisation — VT-x
+
+- **VPID** : chaque vCPU reçoit un identifiant non nul unique ; le contrôle
+  secondaire `ENABLE_VPID` est activé et l'invalidation EPT est différée aux
+  changements de traduction (`vm.rs`, `vcpu.rs`, `backend.rs`).
+- **Invalidation EPT ciblée** : les changements de mapping d'un monde arment
+  un drapeau par vCPU ; `INVEPT` n'est exécuté qu'au premier passage ou après
+  un changement de mapping, plus avant/après chaque `RUN`.
+- **Pause-loop exiting (PLE)** : le contrôle secondaire est activé lorsque le
+  processeur le permet, avec `PLE_GAP`/`PLE_WINDOW` configurés.
+- **Cache d'écritures VMCS** : les champs hôte et de contrôle dont la valeur
+  est stable ne sont réécrits dans le bloc de contrôle que lorsqu'ils changent
+  (`control.rs`). Les champs d'état invité, d'injection et de sortie restent
+  toujours écrits car le processeur les met à jour.
+- **Listes MSR** : les listes de commutation ne sont réécrites que si les
+  valeurs hôte ou invitées changent ; la restauration logicielle des MSR hôte
+  n'est faite qu'en cas d'échec d'entrée ou d'échec de chargement MSR.
+- **Histogrammes d'exit optionnels** : option de démarrage `s9vm.timing=0`
+  pour désactiver la collecte des latences par exit dans le chemin d'exécution.
+- **Suivi des pages sales EPT** : sur les CPU exposant les bits A/D EPT, le
+  noyau parcourt les feuilles 4 Kio, 2 Mio et 1 Gio, fusionne les plages
+  contiguës sales et peut les remettre à zéro avec invalidation EPT ; exposé
+  par `/dev/vmm/<id>/dirty` (lecture) et la commande `clear-dirty` de
+  `/dev/vmm/<id>/control`. Les backends sans A/D (NPT) rapportent
+  `supported=false`. Tests unitaires : `workspace/s9vm-tests/tests/s9vm_mmu.rs`.
+- **Verrouillage APIC ciblé** : quand aucune ligne d'interruption de
+  périphérique n'est assertée, la boucle d'exécution ne verrouille ni ne copie
+  aucun APIC local ; le service des files de périphériques est séparé de la
+  propagation des lignes.
+- **Attente d'exit sans polling** : `SYS_VMM_IRQ_WAIT` bloque sur une
+  waitqueue réveillée à chaque événement déposé et à la destruction du monde.
+- **Affinité de vCPU** : `SYS_VMM_SET_AFFINITY` applique un masque CPU au task
+  noyau qui porte le vCPU.
+
+## Moteur de virtualisation — AMD-V
+
+- **VMCB clean bits** : les groupes stables (bases des cartes de permissions,
+  ASID) restent marqués propres entre deux entrées sur le même CPU ; les
+  autres groupes sont rechargés.
+- **Pause filter** : interception `PAUSE` avec compteur et seuil par défaut
+  lorsque le processeur annonce la capacité correspondante.
+
+## Firmware invité — ACPI
+
+- **Table HPET** : la table ACPI `HPET` est construite selon le format
+  standard (identifiant de bloc de minuterie, adresse générique 64 bits,
+  numéro, tick minimum, protection de page) et référencée par la XSDT et la
+  RSDT, en plus de la FADT, la MADT et la SPCR.
+
+## Noyau invité et pilotes
+
+- **Réception réseau virtio-net** : le pilote invité programme la file de
+  réception (file 0), publie un tampon inscriptible par le périphérique et
+  expose `received_frame_len` / `copy_received_frame` ; le modèle noyau
+  conserve les trames en attente lors d'un reset du périphérique.
+  Test de contrat hôte : `workspace/s9vm-tests/tests/s9vm_guest_virtio_contract.rs`.
+- **Réception console virtio-console** : le pilote invité programme la file de
+  réception (file 0), expose `Console::receive` et republie son tampon après
+  chaque message consommé ; l'entrée poussée avant ou après l'initialisation
+  est restituée sans boucle d'interruption.
+  Test de contrat hôte : `workspace/s9vm-tests/tests/s9vm_guest_virtio_contract.rs`.
+- **Périphérique d'entropie virtio-rng** : modèle noyau pur (file de requêtes 0,
+  remplissage des tampons inscriptibles, interrupteur de ligne, remise à zéro
+  en conservant la graine), transport MMIO à `0xFEB0_3000` sur la ligne I/O
+  APIC 20, mélange d'entropie hôte par monde, pilote invité `virtio_rng::fill`
+  et marqueurs `Q`/`q` dans le noyau invité. Test de contrat hôte et
+  compilation noyau/invité vérifiés.
+
+## Tests
+
+- Tests hôte : `cargo test --manifest-path workspace/s9vm-tests/Cargo.toml`.
+- Vérification noyau : `cargo check -p strat9-kernel --target x86_64-unknown-none`.
+- Vérification invité : `cargo check --manifest-path workspace/guest/s9vm-guest/Cargo.toml --target x86_64-unknown-none`.

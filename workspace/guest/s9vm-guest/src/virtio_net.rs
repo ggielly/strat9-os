@@ -130,10 +130,12 @@ pub fn received_frame_len() -> Option<usize> {
     // SAFETY: `RX_USED` is a `.bss` object of the size read here.
     unsafe {
         let used = addr_of!(RX_USED).cast::<u8>();
-        if read_volatile(used.add(2).cast::<u16>()) == 0 {
+        let idx = read_volatile(used.add(2).cast::<u16>());
+        if idx == 0 {
             return None;
         }
-        let written = read_volatile(used.add(8).cast::<u32>()) as usize;
+        let entry = (idx.wrapping_sub(1) as usize) % QUEUE_SIZE as usize;
+        let written = read_volatile(used.add(8 + entry * 8).cast::<u32>()) as usize;
         (written >= NET_HEADER_SIZE).then_some(
             (written - NET_HEADER_SIZE).min(RX_BUFFER_SIZE - NET_HEADER_SIZE),
         )
