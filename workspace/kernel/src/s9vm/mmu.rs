@@ -262,6 +262,27 @@ pub trait TableMemory {
     fn write_entry(&mut self, table: u64, index: usize, value: u64);
 }
 
+/// Reports one dirty leaf and optionally clears its dirty bit.
+fn record_dirty_leaf<M: TableMemory>(
+    memory: &mut M,
+    table: u64,
+    slot: usize,
+    value: u64,
+    base: u64,
+    len: u64,
+    clear: bool,
+    report: &mut dyn FnMut(u64, u64),
+) -> usize {
+    if value & entry::DIRTY == 0 {
+        return 0;
+    }
+    report(base, len);
+    if clear {
+        memory.write_entry(table, slot, value & !entry::DIRTY);
+    }
+    1
+}
+
 /// Root of a second-level translation.
 #[derive(Debug)]
 pub struct SecondLevel {
@@ -498,13 +519,16 @@ impl SecondLevel {
                 }
                 let base3 = ((i4 as u64) << SHIFT_PML4) | ((i3 as u64) << SHIFT_PDPT);
                 if pdpt & entry::LARGE_PAGE != 0 {
-                    if pdpt & entry::DIRTY != 0 {
-                        report(base3, entry::LARGE_1GB);
-                        count += 1;
-                        if clear {
-                            memory.write_entry(pdpt_table, i3, pdpt & !entry::DIRTY);
-                        }
-                    }
+                    count += record_dirty_leaf(
+                        memory,
+                        pdpt_table,
+                        i3,
+                        pdpt,
+                        base3,
+                        entry::LARGE_1GB,
+                        clear,
+                        report,
+                    );
                     continue;
                 }
                 let pd_table = pdpt & entry::ADDR_MASK;
@@ -515,25 +539,34 @@ impl SecondLevel {
                     }
                     let base2 = base3 | ((i2 as u64) << SHIFT_PD);
                     if pd & entry::LARGE_PAGE != 0 {
-                        if pd & entry::DIRTY != 0 {
-                            report(base2, entry::LARGE_2MB);
-                            count += 1;
-                            if clear {
-                                memory.write_entry(pd_table, i2, pd & !entry::DIRTY);
-                            }
-                        }
+                        count += record_dirty_leaf(
+                            memory,
+                            pd_table,
+                            i2,
+                            pd,
+                            base2,
+                            entry::LARGE_2MB,
+                            clear,
+                            report,
+                        );
                         continue;
                     }
                     let pt_table = pd & entry::ADDR_MASK;
                     for i1 in 0..ENTRY_COUNT {
                         let pt = memory.read_entry(pt_table, i1);
-                        if pt & entry::PRESENT != 0 && pt & entry::DIRTY != 0 {
-                            report(base2 | ((i1 as u64) << SHIFT_PT), PAGE_SIZE);
-                            count += 1;
-                            if clear {
-                                memory.write_entry(pt_table, i1, pt & !entry::DIRTY);
-                            }
+                        if pt & entry::PRESENT == 0 {
+                            continue;
                         }
+                        count += record_dirty_leaf(
+                            memory,
+                            pt_table,
+                            i1,
+                            pt,
+                            base2 | ((i1 as u64) << SHIFT_PT),
+                            PAGE_SIZE,
+                            clear,
+                            report,
+                        );
                     }
                 }
             }
