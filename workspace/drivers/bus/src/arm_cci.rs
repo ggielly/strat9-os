@@ -97,6 +97,7 @@ impl ArmCci {
             .as_ref()
             .ok_or(BusError::DeviceNotFound)?
             .base_offset;
+        self.regs.check_user_offset(base_offset)?;
         self.regs
             .write32(base_offset + CCI_PORT_CTRL, CCI_ENABLE_REQ);
         self.wait_for_status_clear()?;
@@ -114,6 +115,7 @@ impl ArmCci {
             .as_ref()
             .ok_or(BusError::DeviceNotFound)?
             .base_offset;
+        self.regs.check_user_offset(base_offset)?;
         self.regs.write32(base_offset + CCI_PORT_CTRL, 0);
         self.wait_for_status_clear()?;
         let port = self.ports[index].as_mut().ok_or(BusError::DeviceNotFound)?;

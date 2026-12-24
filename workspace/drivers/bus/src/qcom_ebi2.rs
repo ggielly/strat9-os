@@ -93,19 +93,22 @@ pub struct Ebi2CsConfig {
 
 impl Ebi2CsConfig {
     /// Converts this to slow reg.
+    ///
+    /// Each field is masked to its hardware width so an oversized value
+    /// cannot bleed into adjacent timing fields.
     pub fn to_slow_reg(&self) -> u32 {
-        (self.recovery_cycles << SLOW_RECOVERY_SHIFT)
-            | (self.wr_hold_cycles << SLOW_WR_HOLD_SHIFT)
-            | (self.wr_delta_cycles << SLOW_WR_DELTA_SHIFT)
-            | (self.rd_delta_cycles << SLOW_RD_DELTA_SHIFT)
-            | (self.wr_wait_cycles << SLOW_WR_WAIT_SHIFT)
-            | (self.rd_wait_cycles << SLOW_RD_WAIT_SHIFT)
+        ((self.recovery_cycles & 0xF) << SLOW_RECOVERY_SHIFT)
+            | ((self.wr_hold_cycles & 0xF) << SLOW_WR_HOLD_SHIFT)
+            | ((self.wr_delta_cycles & 0xFF) << SLOW_WR_DELTA_SHIFT)
+            | ((self.rd_delta_cycles & 0xFF) << SLOW_RD_DELTA_SHIFT)
+            | ((self.wr_wait_cycles & 0xF) << SLOW_WR_WAIT_SHIFT)
+            | (self.rd_wait_cycles & 0xF)
     }
 
     /// Converts this to fast reg.
     pub fn to_fast_reg(&self) -> u32 {
-        let mut val = (self.rd_hold_cycles << FAST_RD_HOLD_SHIFT)
-            | (self.adv_oe_recovery << FAST_ADV_OE_RECOVERY_SHIFT);
+        let mut val = ((self.rd_hold_cycles & 0xFF) << FAST_RD_HOLD_SHIFT)
+            | ((self.adv_oe_recovery & 0xFF) << FAST_ADV_OE_RECOVERY_SHIFT);
         if self.addr_hold_ena {
             val |= FAST_ADDR_HOLD_ENA;
         }
@@ -174,6 +177,9 @@ impl BusDriver for QcomEbi2 {
     /// Performs the init operation.
     fn init(&mut self, base: usize) -> Result<(), BusError> {
         self.regs.init(base, 0x100);
+        if !self.regs.is_valid() {
+            return Err(BusError::InitFailed);
+        }
         self.apply_config();
         self.power_state = PowerState::On;
         Ok(())

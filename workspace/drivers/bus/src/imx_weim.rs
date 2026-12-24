@@ -126,8 +126,11 @@ impl ImxWeim {
         self.timings[cs].is_applied = true;
     }
 
-    /// Performs the apply timings operation.
+    /// Applies timings.
     pub fn apply_timings(&self) {
+        if !self.regs.is_valid() {
+            return;
+        }
         for cs in 0..self.devtype.cs_count {
             if !self.timings[cs].is_applied {
                 continue;
@@ -141,7 +144,7 @@ impl ImxWeim {
 
     /// Sets burst clock.
     pub fn set_burst_clock(&self, enable: bool) {
-        if self.devtype.wcr_offset == 0 {
+        if self.devtype.wcr_offset == 0 || !self.regs.is_valid() {
             return;
         }
         let mut wcr = self.regs.read32(self.devtype.wcr_offset);

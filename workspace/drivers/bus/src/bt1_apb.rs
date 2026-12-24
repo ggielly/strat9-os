@@ -78,29 +78,41 @@ impl Bt1Apb {
         if self.clock_rate == 0 {
             return APB_EHB_TIMEOUT_MIN;
         }
-        let n = timeout_us * self.clock_rate / 1_000_000;
-        (n as u32).clamp(APB_EHB_TIMEOUT_MIN, APB_EHB_TIMEOUT_MAX)
+        let n = timeout_us.saturating_mul(self.clock_rate) / 1_000_000;
+        (n.min(u32::MAX as u64) as u32).clamp(APB_EHB_TIMEOUT_MIN, APB_EHB_TIMEOUT_MAX)
     }
 
     /// Returns timeout us.
     pub fn get_timeout_us(&self) -> u64 {
+        if !self.regs.is_valid() {
+            return 0;
+        }
         let n = self.regs.read32(APB_EHB_TIMEOUT);
         self.timeout_cycles_to_us(n)
     }
 
     /// Sets timeout us.
     pub fn set_timeout_us(&self, timeout_us: u64) {
+        if !self.regs.is_valid() {
+            return;
+        }
         let n = self.timeout_us_to_cycles(timeout_us);
         self.regs.write32(APB_EHB_TIMEOUT, n);
     }
 
     /// Reads fault address.
     pub fn read_fault_address(&self) -> u32 {
+        if !self.regs.is_valid() {
+            return 0;
+        }
         self.regs.read32(APB_EHB_ADDR)
     }
 
     /// Enables irq.
     pub fn enable_irq(&self) {
+        if !self.regs.is_valid() {
+            return;
+        }
         self.regs.modify32(
             APB_EHB_ISR,
             APB_EHB_ISR_PENDING | APB_EHB_ISR_MASK,
@@ -110,11 +122,17 @@ impl Bt1Apb {
 
     /// Disables irq.
     pub fn disable_irq(&self) {
+        if !self.regs.is_valid() {
+            return;
+        }
         self.regs.clear_bits32(APB_EHB_ISR, APB_EHB_ISR_MASK);
     }
 
     /// Performs the clear pending operation.
     pub fn clear_pending(&self) {
+        if !self.regs.is_valid() {
+            return;
+        }
         self.regs.clear_bits32(APB_EHB_ISR, APB_EHB_ISR_PENDING);
     }
 }
@@ -133,6 +151,9 @@ impl BusDriver for Bt1Apb {
     /// Performs the init operation.
     fn init(&mut self, base: usize) -> Result<(), BusError> {
         self.regs.init(base, 0x10);
+        if !self.regs.is_valid() {
+            return Err(BusError::InitFailed);
+        }
         self.enable_irq();
         self.power_state = PowerState::On;
         Ok(())

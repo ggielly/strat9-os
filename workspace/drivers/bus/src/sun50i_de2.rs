@@ -47,8 +47,27 @@ pub struct SramConfig {
 impl SramConfig {
     /// Applies `de2_owner` into the masked field of `current`.
     fn apply_field(current: u32, cfg: &Self) -> u32 {
+        if cfg.owner_mask == 0 {
+            return current;
+        }
         let shift = cfg.owner_mask.trailing_zeros();
         (current & !cfg.owner_mask) | ((cfg.de2_owner << shift) & cfg.owner_mask)
+    }
+
+    /// Returns the aligned control-register address, rejecting null,
+    /// overflowing, or misaligned configurations supplied by platform code.
+    fn register_addr(&self) -> Result<*mut u32, BusError> {
+        if self.ctrl_base == 0 || self.owner_mask == 0 {
+            return Err(BusError::InvalidArgument);
+        }
+        let addr = self
+            .ctrl_base
+            .checked_add(self.ctrl_offset)
+            .ok_or(BusError::InvalidAddress)?;
+        if addr % core::mem::align_of::<u32>() != 0 {
+            return Err(BusError::InvalidAddress);
+        }
+        Ok(addr as *mut u32)
     }
 }
 
@@ -90,10 +109,7 @@ impl Sun50iDe2 {
             Some(cfg) => *cfg,
             None => return Err(BusError::InitFailed),
         };
-
-        // SAFETY: platform code guarantees `ctrl_base + ctrl_offset` maps
-        // the SRAM controller control register when a config is supplied.
-        let addr = (cfg.ctrl_base + cfg.ctrl_offset) as *mut u32;
+        let addr = cfg.register_addr()?;
         let current = unsafe { core::ptr::read_volatile(addr) };
         let updated = SramConfig::apply_field(current, &cfg);
         unsafe { core::ptr::write_volatile(addr, updated) };
@@ -113,11 +129,13 @@ impl Sun50iDe2 {
     /// a later `shutdown`/`claim` cycle starts from a known state.
     pub fn release_sram(&mut self) {
         if let Some(cfg) = self.sram_config {
-            // SAFETY: same mapping as in `claim_sram`.
-            let addr = (cfg.ctrl_base + cfg.ctrl_offset) as *mut u32;
-            let current = unsafe { core::ptr::read_volatile(addr) };
-            let restored = current & !cfg.owner_mask;
-            unsafe { core::ptr::write_volatile(addr, restored) };
+            if let Ok(addr) = cfg.register_addr() {
+                // SAFETY: `register_addr` validated non-null aligned mapping
+                // supplied by platform code.
+                let current = unsafe { core::ptr::read_volatile(addr) };
+                let restored = current & !cfg.owner_mask;
+                unsafe { core::ptr::write_volatile(addr, restored) };
+            }
         }
         self.sram_claimed = false;
     }
@@ -147,6 +165,9 @@ impl BusDriver for Sun50iDe2 {
     /// Performs the init operation.
     fn init(&mut self, base: usize) -> Result<(), BusError> {
         self.regs.init(base, 0x1000);
+        if !self.regs.is_valid() {
+            return Err(BusError::InitFailed);
+        }
         self.claim_sram()?;
         self.power_state = PowerState::On;
         Ok(())
