@@ -26,21 +26,22 @@
 //! CQ ring with head/tail/mask/entries/overflow/cqes. Submissions complete
 //! inline when they can make progress; operations that would block (or carry
 //! `IOSQE_ASYNC`) are parked in a per-ring async queue and retried by
-//! `io_uring_enter`, by the post-switch deferred worker, and for
-//! `IORING_SETUP_SQPOLL` rings by the cooperative SQPOLL driver on syscall
-//! entry. `IORING_SETUP_IOPOLL` completions are held until
+//! `io_uring_enter` and by the post-switch deferred worker;
+//! `IORING_SETUP_SQPOLL` rings use a dedicated kernel polling thread with
+//! `SQ_AFF` affinity and idle/`IORING_SQ_NEED_WAKEUP` sleep-wake semantics.
+//! `IORING_SETUP_IOPOLL` completions are held until
 //! `io_uring_enter(..., IORING_ENTER_GETEVENTS, ...)`. Linked SQEs,
 //! `IORING_OP_LINK_TIMEOUT`, `IORING_OP_ASYNC_CANCEL` and advanced opcodes
 //! (`ACCEPT`, `CONNECT`, `OPENAT`, `OPENAT2`, `STATX`) are supported.
 
-use alloc::vec::Vec;
+use alloc::{sync::{Arc, Weak}, vec::Vec};
 
 use crate::{
     memory::{UserSliceRead, UserSliceWrite},
     process::{
         current_task_clone,
         linux_io_uring::{
-            LinuxIoUring, LinkTimeout, PendingOp, CQ_CQES_OFF,
+            LinuxIoUring, LinkTimeout, PendingOp, SqpollControl, CQ_CQES_OFF,
             CQ_ENTRIES_OFF, CQ_HEAD_OFF, CQ_MASK_OFF, CQ_OVERFLOW_OFF, CQ_TAIL_OFF, SQ_ARRAY_OFF,
             SQ_DROPPED_OFF, SQ_ENTRIES_OFF, SQ_FLAGS_OFF, SQ_HEAD_OFF, SQ_MASK_OFF, SQ_TAIL_OFF,
         },
@@ -157,6 +158,28 @@ pub fn sys_setup(entries: u64, params_ptr: u64) -> Result<u64, SyscallError> {
         sq_thread_cpu,
         sq_thread_idle,
     )?;
+    if let Some(control) = ring.sqpoll_control() {
+        let weak = Arc::downgrade(&ring);
+        let owner_process = task.process.clone();
+        let control_for_tid = control.clone();
+        let affinity_cpu = if sq_aff {
+            Some(sq_thread_cpu as usize)
+        } else {
+            None
+        };
+        let name = alloc::format!("io_uring-sqpoll-{}", ring.id);
+        let tid = crate::process::kthread::spawn_with_process(
+            &name,
+            owner_process,
+            crate::process::TaskPriority::Normal,
+            affinity_cpu,
+            move || sqpoll_thread_main(weak, control),
+        )
+        .map_err(|_| SyscallError::OutOfMemory)?;
+        if let Some(task) = crate::process::get_task_by_id(tid) {
+            control_for_tid.set_thread_tid(task.tid as u64);
+        }
+    }
 
     let fd = open_placeholder()?;
     task.process.linux_io_urings.lock().insert(fd, ring.clone());
@@ -1210,23 +1233,32 @@ pub fn sys_enter(
         if wake {
             write_u32_at(sq_virt, SQ_FLAGS_OFF, sq_flags & !uring::IORING_SQ_NEED_WAKEUP);
             ring.mark_sq_activity(now);
+            if let Some(control) = ring.sqpoll_control() {
+                control.kick();
+            }
+            // Pure wakeup returns immediately; completion waits let the
+            // enter path drive the ring while the kthread is paused.
+            if min_complete > 0 {
+                submitted = process_sqes(
+                    &ring,
+                    sq_virt,
+                    sqes_virt,
+                    &mut cq,
+                    now,
+                    u32::MAX,
+                    false,
+                );
+            }
+        } else if sq_flags & uring::IORING_SQ_NEED_WAKEUP == 0
+            && (to_submit > 0 || min_complete > 0)
+        {
             submitted = process_sqes(
                 &ring,
                 sq_virt,
                 sqes_virt,
                 &mut cq,
                 now,
-                u32::MAX,
-                false,
-            );
-        } else if to_submit > 0 && sq_flags & uring::IORING_SQ_NEED_WAKEUP == 0 {
-            submitted = process_sqes(
-                &ring,
-                sq_virt,
-                sqes_virt,
-                &mut cq,
-                now,
-                to_submit,
+                if to_submit == 0 { u32::MAX } else { to_submit },
                 false,
             );
         }
@@ -1285,27 +1317,40 @@ pub fn sys_enter(
 /// Called from the post-switch deferred worker and from the syscall-entry
 /// SQPOLL driver. Never yields.
 fn auto_drive_ring(ring: &LinuxIoUring, now: u64) {
-    if ring.is_enter_active() || (!ring.has_pending_ops() && !ring.is_sqpoll()) {
+    if ring.is_enter_active() || ring.is_sqpoll() || !ring.has_pending_ops() {
         return;
     }
     let mut cq = CqWriter::new(ring, false);
     retry_pending(ring, now, &mut cq);
-    if ring.is_sqpoll() {
-        let sq_virt = ring.sq_virt();
-        let sq_flags = u32_at(sq_virt, SQ_FLAGS_OFF);
-        if sq_flags & uring::IORING_SQ_NEED_WAKEUP == 0 {
-            let idle_ns = (ring.sq_thread_idle as u64)
-                .max(1)
-                .saturating_mul(1_000_000);
-            if now.saturating_sub(ring.last_sq_activity()) >= idle_ns {
-                write_u32_at(
-                    sq_virt,
-                    SQ_FLAGS_OFF,
-                    sq_flags | uring::IORING_SQ_NEED_WAKEUP,
-                );
-            } else {
+    cq.finish();
+}
+
+/// Dedicated `IORING_SETUP_SQPOLL` kernel polling thread.
+///
+/// Runs in the ring owner's borrowed process context, consumes posted SQEs
+/// and retries pending async requests. When the ring is idle for
+/// `sq_thread_idle` ms it sets `IORING_SQ_NEED_WAKEUP` and sleeps until an
+/// `IORING_ENTER_SQ_WAKEUP` kick or ring teardown.
+fn sqpoll_thread_main(weak: Weak<LinuxIoUring>, control: Arc<SqpollControl>) {
+    crate::serial_println!("[sqpoll-dbg] kthread start");
+    loop {
+        if control.should_stop() {
+            crate::serial_println!("[sqpoll-dbg] kthread stop flag");
+            break;
+        }
+        let Some(ring) = weak.upgrade() else {
+            crate::serial_println!("[sqpoll-dbg] weak gone");
+            break;
+        };
+        let mut now = crate::syscall::time::current_time_ns();
+        if !ring.is_enter_active() {
+            let mut cq = CqWriter::new(&ring, false);
+            retry_pending(&ring, now, &mut cq);
+            let sq_virt = ring.sq_virt();
+            let sq_flags = u32_at(sq_virt, SQ_FLAGS_OFF);
+            if sq_flags & uring::IORING_SQ_NEED_WAKEUP == 0 {
                 let submitted = process_sqes(
-                    ring,
+                    &ring,
                     sq_virt,
                     ring.sqes_virt(),
                     &mut cq,
@@ -1317,9 +1362,56 @@ fn auto_drive_ring(ring: &LinuxIoUring, now: u64) {
                     ring.mark_sq_activity(now);
                 }
             }
+            cq.finish();
         }
+        if ring.is_enter_active() {
+            drop(ring);
+            crate::process::yield_task();
+            continue;
+        }
+        now = crate::syscall::time::current_time_ns();
+        let sq_virt = ring.sq_virt();
+        let sq_head = u32_at(sq_virt, SQ_HEAD_OFF);
+        let sq_tail = u32_at(sq_virt, SQ_TAIL_OFF);
+        let sq_flags = u32_at(sq_virt, SQ_FLAGS_OFF);
+        let idle_ns = (ring.sq_thread_idle as u64)
+            .max(1)
+            .saturating_mul(1_000_000);
+        let no_work = sq_head == sq_tail && !ring.has_pending_ops();
+        if no_work && now.saturating_sub(ring.last_sq_activity()) >= idle_ns {
+            let seq = control.wake_seq();
+            if sq_head == u32_at(sq_virt, SQ_HEAD_OFF)
+                && sq_tail == u32_at(sq_virt, SQ_TAIL_OFF)
+                && !ring.has_pending_ops()
+                && !control.should_stop()
+            {
+                write_u32_at(
+                    sq_virt,
+                    SQ_FLAGS_OFF,
+                    sq_flags | uring::IORING_SQ_NEED_WAKEUP,
+                );
+                if control.should_stop()
+                    || control.wake_seq() != seq
+                    || u32_at(sq_virt, SQ_TAIL_OFF) != sq_head
+                {
+                    drop(ring);
+                    continue;
+                }
+                drop(ring);
+                control.wait_for_wake(seq);
+                if control.should_stop() {
+                    break;
+                }
+                if let Some(ring) = weak.upgrade() {
+                    ring.mark_sq_activity(crate::syscall::time::current_time_ns());
+                }
+                continue;
+            }
+        }
+        drop(ring);
+        crate::process::yield_task();
     }
-    cq.finish();
+    crate::serial_println!("[sqpoll-dbg] kthread exit");
 }
 
 /// Deferred-work entry point: retry async requests for all rings owned by the
@@ -1338,27 +1430,6 @@ pub fn process_current_task_rings() {
     let now = crate::syscall::time::current_time_ns();
     for ring in rings {
         auto_drive_ring(&ring, now);
-    }
-}
-
-/// Syscall-entry SQPOLL driver: gives SQPOLL rings progress without requiring
-/// `io_uring_enter`.
-pub fn drive_sqpoll_for_current_task() {
-    if !has_sqpoll_rings() {
-        return;
-    }
-    let Some(task) = current_task_clone() else {
-        return;
-    };
-    let rings = { task.process.linux_io_urings.lock().snapshot() };
-    if rings.is_empty() {
-        return;
-    }
-    let now = crate::syscall::time::current_time_ns();
-    for ring in rings {
-        if ring.is_sqpoll() {
-            auto_drive_ring(&ring, now);
-        }
     }
 }
 

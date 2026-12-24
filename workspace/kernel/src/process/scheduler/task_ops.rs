@@ -102,7 +102,9 @@ pub fn exit_current_task(exit_code: i32) -> ! {
         // The fd table is shared by the whole thread group, so only the last
         // thread may close it. Closing here (not at reap) releases pipe ends
         // so peers waiting for EOF can proceed while we are still a zombie.
-        if crate::process::get_task_ids_in_tgid(task.tgid).len() <= 1 {
+        if !task.is_kthread.load(core::sync::atomic::Ordering::Relaxed)
+        && crate::process::get_task_ids_in_tgid(task.tgid).len() <= 1
+    {
             // SAFETY: last thread of the process; no other thread can
             // concurrently access the shared descriptor table.
             {

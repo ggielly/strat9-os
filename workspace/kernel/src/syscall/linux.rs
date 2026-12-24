@@ -77,12 +77,6 @@ const LINUX_MAP_ANONYMOUS: u32 = labi::MAP_ANONYMOUS;
 /// (negative values are `-errno`).
 pub fn dispatch(frame: &mut SyscallFrame) -> Result<u64, SyscallError> {
     let nr = frame.rax;
-    if nr != nr::IO_URING_ENTER
-        && nr != nr::IO_URING_SETUP
-        && super::linux_io_uring::has_sqpoll_rings()
-    {
-        super::linux_io_uring::drive_sqpoll_for_current_task();
-    }
     if let Some(blocked) = crate::silo::enforce_seccomp_current(frame)? {
         return Ok(blocked);
     }

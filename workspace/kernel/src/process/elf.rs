@@ -2437,6 +2437,7 @@ fn build_ring3_task(params: Ring3TaskParams<'_>) -> Result<Arc<Task>, &'static s
         process: Arc::new(crate::process::process::Process::new(pid, user_as)),
         pending_signals: super::signal::SignalSet::new(),
         pending_siginfo: crate::sync::SpinLock::new([None; 64]),
+        is_kthread: core::sync::atomic::AtomicBool::new(false),
         blocked_signals: super::signal::SignalSet::new(),
         irq_signal_delivery_blocked: core::sync::atomic::AtomicBool::new(false),
         cleanup_on_drop: core::sync::atomic::AtomicBool::new(false),

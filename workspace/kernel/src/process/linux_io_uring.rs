@@ -34,7 +34,7 @@ use strat9_abi::linux::io_uring as uring;
 
 use crate::{
     memory::{self, phys_to_virt, PhysFrame},
-    sync::SpinLock,
+    sync::{SpinLock, WaitQueue},
     syscall::error::SyscallError,
 };
 
@@ -94,6 +94,67 @@ pub fn has_sqpoll_rings() -> bool {
     ACTIVE_SQPOLL_RINGS.load(Ordering::Relaxed) > 0
 }
 
+/// Wake/stop control shared between an SQPOLL ring and its dedicated kthread.
+pub struct SqpollControl {
+    stop: AtomicBool,
+    wake: WaitQueue,
+    wake_seq: AtomicU64,
+    thread_tid: AtomicU64,
+}
+
+impl SqpollControl {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            stop: AtomicBool::new(false),
+            wake: WaitQueue::new(),
+            wake_seq: AtomicU64::new(0),
+            thread_tid: AtomicU64::new(0),
+        })
+    }
+
+    pub fn should_stop(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    pub fn wake_seq(&self) -> u64 {
+        self.wake_seq.load(Ordering::Acquire)
+    }
+
+    pub fn thread_tid(&self) -> u64 {
+        self.thread_tid.load(Ordering::Relaxed)
+    }
+
+    pub fn set_thread_tid(&self, tid: u64) {
+        self.thread_tid.store(tid, Ordering::Relaxed);
+    }
+
+    /// Wake the polling thread (SQ_WAKEUP or ring teardown).
+    pub fn kick(&self) {
+        self.wake_seq.fetch_add(1, Ordering::Release);
+        let _ = self.wake.wake_all();
+    }
+
+    pub fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.kick();
+    }
+
+    /// Block until `kick()` or stop; returns immediately when the sequence
+    /// already advanced past `seen_seq`.
+    pub fn wait_for_wake(&self, seen_seq: u64) {
+        if self.should_stop() || self.wake_seq() != seen_seq {
+            return;
+        }
+        let _ = self.wake.wait_until_deadline(None, || {
+            if self.should_stop() || self.wake_seq() != seen_seq {
+                Some(())
+            } else {
+                None
+            }
+        });
+    }
+}
+
 /// A single Linux io_uring instance.
 pub struct LinuxIoUring {
     pub id: u64,
@@ -118,6 +179,8 @@ pub struct LinuxIoUring {
     pub pending_ops: SpinLock<Vec<PendingOp>>,
     /// IOPOLL completions held until `io_uring_enter(GETEVENTS)`.
     pub deferred_cqes: SpinLock<Vec<(u64, i32, u32)>>,
+    /// Dedicated SQPOLL kthread control (None for non-SQPOLL rings).
+    pub sqpoll_control: Option<Arc<SqpollControl>>,
     /// Last SQ activity timestamp for SQPOLL idle handling.
     last_sq_activity_ns: AtomicU64,
     /// Set while `io_uring_enter` is running for this ring so the deferred
@@ -222,6 +285,11 @@ impl LinuxIoUring {
             mapping_caps: SpinLock::new(Vec::new()),
             pending_ops: SpinLock::new(Vec::new()),
             deferred_cqes: SpinLock::new(Vec::new()),
+            sqpoll_control: if setup_flags & uring::IORING_SETUP_SQPOLL != 0 {
+                Some(SqpollControl::new())
+            } else {
+                None
+            },
             last_sq_activity_ns: AtomicU64::new(
                 crate::syscall::time::current_time_ns(),
             ),
@@ -287,6 +355,10 @@ impl LinuxIoUring {
         self.setup_flags & uring::IORING_SETUP_SQPOLL != 0
     }
 
+    pub fn sqpoll_control(&self) -> Option<Arc<SqpollControl>> {
+        self.sqpoll_control.clone()
+    }
+
     pub fn is_iopoll(&self) -> bool {
         self.setup_flags & uring::IORING_SETUP_IOPOLL != 0
     }
@@ -331,6 +403,10 @@ impl Drop for LinuxIoUring {
         ACTIVE_RINGS.fetch_sub(1, Ordering::Relaxed);
         if self.is_sqpoll() {
             ACTIVE_SQPOLL_RINGS.fetch_sub(1, Ordering::Relaxed);
+        }
+        if let Some(control) = &self.sqpoll_control {
+            crate::serial_println!("[sqpoll-dbg] ring {} drop", self.id);
+            control.request_stop();
         }
         let caps = core::mem::take(&mut *self.mapping_caps.lock());
         if caps.is_empty() {

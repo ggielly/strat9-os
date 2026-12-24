@@ -323,6 +323,8 @@ pub struct Task {
     pub pending_signals: super::signal::SignalSet,
     /// Per-signal siginfo payload captured by send_signal_with_info.
     pub pending_siginfo: crate::sync::SpinLock<[Option<super::signal::SignalInfo>; 64]>,
+    /// True for kernel worker tasks that borrow another process address space/fds.
+    pub is_kthread: AtomicBool,
     /// Blocked signals mask for this task
     pub blocked_signals: super::signal::SignalSet,
     /// Suppress repeated IRQ-return delivery attempts until a normal delivery
@@ -1202,6 +1204,7 @@ impl Task {
             process,
             pending_signals: super::signal::SignalSet::new(),
             pending_siginfo: crate::sync::SpinLock::new([None; 64]),
+            is_kthread: core::sync::atomic::AtomicBool::new(false),
             blocked_signals: super::signal::SignalSet::new(),
             irq_signal_delivery_blocked: AtomicBool::new(false),
             cleanup_on_drop: AtomicBool::new(false),
@@ -1293,6 +1296,7 @@ impl Task {
             process: Arc::new(crate::process::process::Process::new(pid, address_space)),
             pending_signals: super::signal::SignalSet::new(),
             pending_siginfo: crate::sync::SpinLock::new([None; 64]),
+            is_kthread: core::sync::atomic::AtomicBool::new(false),
             blocked_signals: super::signal::SignalSet::new(),
             irq_signal_delivery_blocked: AtomicBool::new(false),
             cleanup_on_drop: AtomicBool::new(false),
