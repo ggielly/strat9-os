@@ -214,6 +214,35 @@ fn guest_drivers_speak_the_engine_device_protocol() {
         Ok(()),
         "the guest block driver must complete its request against the model"
     );
+    let writer = BlockTransport {
+        device: Rc::clone(&block_device),
+    };
+    assert_eq!(
+        virtio_blk::write_sector_with(writer, 1, b"hello from the guest"),
+        Ok(()),
+        "the guest block driver must complete a write request"
+    );
+    assert_eq!(
+        &block_device.borrow_mut().disk_mut()[512..532],
+        b"hello from the guest",
+        "the written bytes must reach sector 1 of the backing disk"
+    );
+    let flusher = BlockTransport {
+        device: Rc::clone(&block_device),
+    };
+    assert_eq!(
+        virtio_blk::flush_with(flusher),
+        Ok(()),
+        "the guest block driver must complete a cache-flush request"
+    );
+    let oversized = BlockTransport {
+        device: Rc::clone(&block_device),
+    };
+    assert_eq!(
+        virtio_blk::write_sector_with(oversized, 2, &[0u8; 513]),
+        Err(virtio_blk::failure::DATA_SIZE),
+        "a write larger than one sector must be rejected before the queue"
+    );
 
     // A device that is not a block device is named by the diagnostic code.
     let console_for_block = ConsoleTransport {
