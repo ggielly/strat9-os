@@ -401,7 +401,7 @@ def main():
         image = Fat32Image(args.size_mb * 1024 * 1024)
         data = image.build(args.source)
         write_atomic(args.output, data)
-    except (OSError, ValueError, RuntimeError, MemoryError) as error:
+    except (OSError, ValueError, RuntimeError, MemoryError, RecursionError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
     print(f"image written: {args.output} ({len(data)} bytes, {image.clusters} FAT32 clusters)")

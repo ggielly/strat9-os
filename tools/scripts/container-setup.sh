@@ -22,7 +22,7 @@ fi
 # Install cargo-make
 if [ ! -f /root/.cargo/bin/cargo-make ]; then
     echo "Installing cargo-make..."
-    cargo install cargo-make --locked
+    cargo install cargo-make --version 0.37.24 --locked
 else
     echo "cargo-make already installed"
 fi

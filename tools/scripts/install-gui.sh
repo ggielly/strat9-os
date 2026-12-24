@@ -8,8 +8,12 @@ export DEBIAN_FRONTEND=noninteractive
 apt update
 apt install -y fluxbox xterm tigervnc-standalone-server dbus-x11 x11vnc xvfb
 
-# Setup VNC password (default 'strat9' if VNC_PASS not provided)
-VNC_PASS=${VNC_PASS:-strat9}
+# Setup VNC password. Never ship a hard-coded default: require VNC_PASS or
+# generate a random one and print it once for the container operator.
+if [ -z "${VNC_PASS:-}" ]; then
+    VNC_PASS="$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 8)"
+    echo "Generated VNC password: ${VNC_PASS} (set VNC_PASS to choose your own)"
+fi
 mkdir -p /root/.vnc
 printf "%s\n" "$VNC_PASS" | vncpasswd -f > /root/.vnc/passwd
 chmod 600 /root/.vnc/passwd
@@ -56,21 +60,37 @@ chmod 600 /root/.config/tigervnc/passwd
 # Create helper to start vncserver
 cat > /usr/local/bin/start-vnc.sh <<'EOF'
 #!/bin/bash
-DISPLAY_NUMBER=${1:-1}
+set -euo pipefail
+DISPLAY_NUMBER_RAW=${1:-1}
 GEOMETRY=${2:-1024x768}
 DEPTH=${3:-24}
+[[ "$DISPLAY_NUMBER_RAW" =~ ^[0-9]{1,3}$ ]] && (( 10#$DISPLAY_NUMBER_RAW >= 1 )) || {
+    echo "error: invalid display number" >&2; exit 2;
+}
+[[ "$GEOMETRY" =~ ^[0-9]{1,4}x[0-9]{1,4}$ ]] || {
+    echo "error: invalid geometry" >&2; exit 2;
+}
+[[ "$DEPTH" =~ ^(8|16|24|30|32)$ ]] || {
+    echo "error: invalid depth" >&2; exit 2;
+}
+DISPLAY_NUMBER=$((10#$DISPLAY_NUMBER_RAW))
 # Kill if running
-vncserver -kill :$DISPLAY_NUMBER >/dev/null 2>&1 || true
+vncserver -kill ":$DISPLAY_NUMBER" >/dev/null 2>&1 || true
 # Start
-vncserver :$DISPLAY_NUMBER -geometry $GEOMETRY -depth $DEPTH
+vncserver ":$DISPLAY_NUMBER" -geometry "$GEOMETRY" -depth "$DEPTH"
 EOF
 chmod +x /usr/local/bin/start-vnc.sh
 
 # Create helper to stop vncserver
 cat > /usr/local/bin/stop-vnc.sh <<'EOF'
 #!/bin/bash
-DISPLAY_NUMBER=${1:-1}
-vncserver -kill :$DISPLAY_NUMBER >/dev/null 2>&1 || true
+set -euo pipefail
+DISPLAY_NUMBER_RAW=${1:-1}
+[[ "$DISPLAY_NUMBER_RAW" =~ ^[0-9]{1,3}$ ]] && (( 10#$DISPLAY_NUMBER_RAW >= 1 )) || {
+    echo "error: invalid display number" >&2; exit 2;
+}
+DISPLAY_NUMBER=$((10#$DISPLAY_NUMBER_RAW))
+vncserver -kill ":$DISPLAY_NUMBER" >/dev/null 2>&1 || true
 EOF
 chmod +x /usr/local/bin/stop-vnc.sh
 

@@ -166,6 +166,7 @@ def _spawn(assigned: bool) -> str | None:
     token = secrets.token_hex(16)
     workdir = os.path.join(RUN_DIR, sid)
     vars_file = os.path.join(workdir, "OVMF_VARS.fd")
+    proc = None
     try:
         os.makedirs(workdir, mode=0o700, exist_ok=True)
         shutil.copyfile(OVMF_VARS, vars_file)
@@ -224,6 +225,8 @@ def _spawn(assigned: bool) -> str | None:
             _sessions[sid] = sess
             _cond.notify_all()
     except Exception:
+        if proc is not None:
+            _kill(proc)
         shutil.rmtree(workdir, ignore_errors=True)
         raise
 

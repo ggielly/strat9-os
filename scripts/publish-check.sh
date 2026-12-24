@@ -10,12 +10,23 @@ MANIFEST="${MANIFEST:-$ROOT/scripts/publish-manifest.txt}"
 
 names=()
 paths=()
+trim() {
+    local value="$1"
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    printf '%s' "$value"
+}
 while IFS='|' read -r name relpath; do
     name="${name%%#*}"
-    name="$(echo "$name" | xargs)"
-    relpath="$(echo "$relpath" | xargs)"
+    name="$(trim "$name")"
+    relpath="$(trim "$relpath")"
     [[ -z "$name" ]] && continue
     [[ -n "$relpath" ]] || { echo "malformed manifest line: $name" >&2; exit 1; }
+    [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "invalid crate name in manifest: $name" >&2; exit 1; }
+    if [[ "$relpath" == /* || "/$relpath/" == */../* ]]; then
+        echo "invalid crate path in manifest: $relpath" >&2
+        exit 1
+    fi
     names+=("$name")
     paths+=("$relpath")
 done < "$MANIFEST"

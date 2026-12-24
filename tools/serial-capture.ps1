@@ -16,11 +16,7 @@ while ($true) {
     
     try {
         $pipe = New-Object System.IO.Pipes.NamedPipeClientStream(".", $pipeName, [System.IO.Pipes.PipeDirection]::In, [System.IO.Pipes.PipeOptions]::None)
-        $pipe.Connect(3000)x-special/nautilus-clipboard
-copy
-file:///tmp/VMwareDnD/UNKRos/serial-capture.ps1
-file:///tmp/VMwareDnD/UNKRos/serial-debug.ps1
-
+        $pipe.Connect(3000)
         
         if ($pipe.IsConnected) {
             Write-Host " CONNECTED!" -ForegroundColor Green
