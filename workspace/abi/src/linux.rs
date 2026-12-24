@@ -1127,6 +1127,28 @@ pub fn encode_scm_rights(fds: &[i32], out: &mut [u8]) -> Option<usize> {
     Some(aligned)
 }
 
+/// Decodes a Linux `struct timespec` timeout (`tv_sec`, `tv_nsec`) into
+/// nanoseconds, rejecting negative or out-of-range fields.
+pub fn parse_timespec_ns(raw: &[u8]) -> Option<u64> {
+    if raw.len() != 16 {
+        return None;
+    }
+    let sec = i64::from_le_bytes([
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+    ]);
+    let nsec = i64::from_le_bytes([
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+    ]);
+    if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
+        return None;
+    }
+    Some(
+        (sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(nsec as u64),
+    )
+}
+
 /// `struct ucred` carried by `SCM_CREDENTIALS`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScmCredentials {
@@ -2310,6 +2332,23 @@ mod tests {
         assert_eq!(parsed, Some(cred));
         malformed[0..8].copy_from_slice(&20u64.to_le_bytes());
         assert!(parse_scm_control(&malformed[..24], &mut fds).is_none());
+    }
+
+    #[test]
+    fn timespec_timeout_parsing() {
+        let mut raw = [0u8; 16];
+        raw[0..8].copy_from_slice(&1i64.to_le_bytes());
+        raw[8..16].copy_from_slice(&500i64.to_le_bytes());
+        assert_eq!(parse_timespec_ns(&raw), Some(1_000_000_500));
+        let zero = [0u8; 16];
+        assert_eq!(parse_timespec_ns(&zero), Some(0));
+        let mut bad = raw;
+        bad[0..8].copy_from_slice(&(-1i64).to_le_bytes());
+        assert!(parse_timespec_ns(&bad).is_none());
+        bad[0..8].copy_from_slice(&0i64.to_le_bytes());
+        bad[8..16].copy_from_slice(&1_000_000_000i64.to_le_bytes());
+        assert!(parse_timespec_ns(&bad).is_none());
+        assert!(parse_timespec_ns(&raw[..8]).is_none());
     }
 
     #[test]

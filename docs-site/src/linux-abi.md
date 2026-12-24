@@ -66,7 +66,7 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket), `bind`
 `connect`, `listen`, `accept`, `accept4`, `sendto`, `recvfrom`, `socketpair`
 (AF_UNIX stream/dgram/seqpacket, in-memory queues), `sendmsg`, `recvmsg`,
 `sendmmsg`, `recvmmsg`,
-`getsockname`, `getpeername`,
+`getsockname`, `getpeername`, `poll`, `ppoll`,
 `setsockopt`, `getsockopt`, `shutdown`, `epoll_create`, `epoll_create1`,
 `epoll_ctl`, `epoll_wait`, `epoll_pwait`, `epoll_pwait2`.
 
@@ -95,16 +95,19 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket), `bind`
 - `socketpair(AF_UNIX, ...)` supports stream, datagram and seqpacket modes over
   in-memory directional queues stored in the two slots (no VFS fds beyond the
   fd placeholders).
-- `/net` paths go through the silo unveil policy. `poll` and epoll report
-  socket readiness optimistically; `epoll_wait` returns immediately (0 when
-  nothing is ready) and ignores timeouts.
+- `/net` paths go through the silo unveil policy. `poll`/`ppoll`,
+  `epoll_wait`/`epoll_pwait`/`epoll_pwait2` and `recvmmsg` honour signed/
+  timespec timeouts (0 immediate, negative/NULL infinite) and block on a
+  shared wait queue woken by `AF_UNIX` send/accept/close events and timer
+  deadlines; timeout returns 0 for poll/epoll and `EAGAIN` for `recvmmsg` when
+  no message arrived, while signals return `EINTR`.
 
 ### Not covered yet
 
-- **Sockets**: `AF_UNIX` `SOCK_RAW`/`SCM_SECURITY`, `SO_PEERCRED`, blocking
-  `epoll_wait`/`recvmmsg` timeouts, and per-message `MSG_WAITFORONE` semantics
-  beyond switching subsequent iterations to nonblocking. `sendmmsg`/`recvmmsg`
-  iterate the existing `sendmsg`/`recvmsg` paths and fill `msg_len`.
+- **Sockets**: `AF_UNIX` `SOCK_RAW`/`SCM_SECURITY`, `SO_PEERCRED`, and
+  per-message `MSG_WAITFORONE` semantics beyond switching subsequent iterations
+  to nonblocking. `sendmmsg`/`recvmmsg` iterate the existing
+  `sendmsg`/`recvmsg` paths and fill `msg_len`.
   `connect` waits up to 5s for ESTABLISHED via `/net/tcp/connections` when that
   info file is available (and returns `ECONNREFUSED` on CLOSED); without it it
   returns after the connect handle opens. `accept` fills the peer address from
@@ -249,8 +252,9 @@ normal `[[silos.strates]]` binary.
   `openat2` (including `RESOLVE_BENEATH`), `io_uring` setup/enter/register
   with POLL_ADD/SENDMSG/RECVMSG/TIMEOUT, `getcpu`, `waitid`, `socketpair` I/O,
   pathname `AF_UNIX` `bind`/`listen`/`connect`/`accept`, `SCM_RIGHTS` over
-  `sendmsg`/`recvmsg`, `epoll` wait,
-  `sendmmsg`/`recvmmsg`,
+  `sendmsg`/`recvmsg`, `AF_UNIX` `SOCK_DGRAM`/`SOCK_SEQPACKET` and
+  `SCM_CREDENTIALS`, blocking `poll`/`epoll_wait`/`recvmmsg` timeout expiry and
+  cross-thread wakeups, `epoll` wait, `sendmmsg`/`recvmmsg`,
   `clone(CLONE_VM|CLONE_THREAD)` and `clone3` thread creation, and
   `exit_group`. It runs in the selftest ISO after `fork-test` and logs
   `[linux-abi-test] summary: PASS`.
