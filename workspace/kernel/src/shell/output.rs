@@ -28,32 +28,53 @@
 
 use crate::sync::SpinLock;
 use alloc::{string::String, vec::Vec};
+use core::sync::atomic::{AtomicBool, Ordering};
+
+/// Upper bound on captured stdout for pipes and redirections. Prevents a
+/// noisy command from exhausting kernel heap while its output is buffered.
+pub const MAX_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
 
 // SpinLock over Option<Vec<u8>>: shell-only path, never called from IRQ context
 // or the allocator hot path.  Heap growth under this lock is acceptable.
 // Tracked as low-priority debt in ticket #49.
 static CAPTURE_BUF: SpinLock<Option<Vec<u8>>> = SpinLock::new(None);
 static PIPE_INPUT: SpinLock<Option<Vec<u8>>> = SpinLock::new(None);
+static CAPTURING: AtomicBool = AtomicBool::new(false);
+static CAPTURE_TRUNCATED: AtomicBool = AtomicBool::new(false);
 
 /// Begin capturing shell output into an internal buffer.
 pub fn start_capture() {
+    CAPTURE_TRUNCATED.store(false, Ordering::Relaxed);
     *CAPTURE_BUF.lock() = Some(Vec::new());
+    CAPTURING.store(true, Ordering::Release);
 }
 
 /// Stop capturing and return the accumulated bytes.
 pub fn take_capture() -> Vec<u8> {
+    CAPTURING.store(false, Ordering::Release);
     CAPTURE_BUF.lock().take().unwrap_or_default()
+}
+
+/// Returns `true` when capture output exceeded its memory bound.
+pub fn capture_truncated() -> bool {
+    CAPTURE_TRUNCATED.load(Ordering::Relaxed)
 }
 
 /// Returns `true` when capture mode is active.
 pub fn is_capturing() -> bool {
-    CAPTURE_BUF.lock().is_some()
+    CAPTURING.load(Ordering::Acquire)
 }
 
 /// Append raw bytes to the capture buffer (called by the macros).
 pub fn capture_write_bytes(data: &[u8]) {
     if let Some(buf) = CAPTURE_BUF.lock().as_mut() {
-        buf.extend_from_slice(data);
+        let take = crate::shell::pure::bounded_append_len(buf.len(), data.len(), MAX_CAPTURE_BYTES);
+        if take > 0 {
+            buf.extend_from_slice(&data[..take]);
+        }
+        if take < data.len() {
+            CAPTURE_TRUNCATED.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -135,7 +156,7 @@ pub fn clear_screen() {
 pub fn print_prompt() {
     shell_print!(">>> ");
     // Flush to screen so the prompt is visible immediately.
-    if crate::arch::vga::is_available() {
+    if crate::arch::vga::is_available() && crate::vasistas_state::kernel_fb_allowed() {
         crate::arch::vga::flush_display();
         let color = crate::arch::vga::RgbColor::new(0x4F, 0xB3, 0xB3);
         crate::arch::vga::draw_text_cursor(color);
@@ -150,7 +171,7 @@ pub fn print_prompt() {
 /// like dropped keystrokes.
 pub fn print_text(text: &str) {
     crate::serial_print!("{}", text);
-    if crate::arch::vga::is_available() {
+    if crate::arch::vga::is_available() && crate::vasistas_state::kernel_fb_allowed() {
         crate::arch::vga::write_text(text);
         crate::arch::vga::flush_display();
     }
@@ -158,7 +179,9 @@ pub fn print_text(text: &str) {
 
 /// Print a character (no newline).
 pub fn print_char(ch: char) {
-    crate::arch::vga::write_char(ch);
+    if crate::arch::vga::is_available() && crate::vasistas_state::kernel_fb_allowed() {
+        crate::arch::vga::write_char(ch);
+    }
 }
 
 /// Format bytes as human-readable size.

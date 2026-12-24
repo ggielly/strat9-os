@@ -36,6 +36,7 @@ pub mod output;
 #[cfg(target_arch = "x86_64")]
 pub use mouse::mouse_task_main;
 pub mod parser;
+pub(crate) mod pure;
 pub mod scripting;
 #[cfg(target_arch = "x86_64")]
 pub mod vga_input;
@@ -64,6 +65,11 @@ use alloc::string::{String, ToString};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 const SHELL_HISTORY_CAPACITY: usize = 50;
+/// Upper bound on script constructs executed per input line. Nested loops
+/// would otherwise multiply their per-loop caps into unbounded CPU time.
+const MAX_SCRIPT_STEPS: usize = 100_000;
+/// Upper bound for shell reads of files into memory (grep, stdin redirects).
+pub(crate) const MAX_SHELL_READ_BYTES: usize = 16 * 1024 * 1024;
 
 /// Global flag set by Ctrl+C. Long-running commands should poll this
 /// via [`is_interrupted`] and abort early when it returns `true`.
@@ -428,9 +434,7 @@ pub extern "C" fn shell_main() -> ! {
                                 if history.is_full() {
                                     let _ = history.pop_front();
                                 }
-                                history.push_back(line.to_string()).expect(
-                                    "shell history push must succeed after dropping oldest entry",
-                                );
+                                let _ = history.push_back(line.to_string());
                             }
                         }
 
@@ -521,16 +525,16 @@ pub extern "C" fn shell_main() -> ! {
                         clear_visible_line(&input_buf[..input_len]);
 
                         history_idx += 1;
-                        let hist_str = history
-                            .get(history.len() - 1 - history_idx as usize)
-                            .expect("shell history index must be in range");
-                        let bytes = hist_str.as_bytes();
-                        let copy_len = bytes.len().min(input_buf.len());
-                        input_buf[..copy_len].copy_from_slice(&bytes[..copy_len]);
-                        input_len = copy_len;
-                        cursor_pos = input_len;
+                        let idx = history.len() - 1 - history_idx as usize;
+                        if let Some(hist_str) = history.get(idx) {
+                            let bytes = hist_str.as_bytes();
+                            let copy_len = bytes.len().min(input_buf.len());
+                            input_buf[..copy_len].copy_from_slice(&bytes[..copy_len]);
+                            input_len = copy_len;
+                            cursor_pos = input_len;
 
-                        redraw_full_line(&input_buf[..input_len], cursor_pos);
+                            redraw_full_line(&input_buf[..input_len], cursor_pos);
+                        }
                     }
                 }
                 KEY_DOWN => {
@@ -551,13 +555,13 @@ pub extern "C" fn shell_main() -> ! {
                             input_buf[..copy_len].copy_from_slice(&bytes[..copy_len]);
                             input_len = copy_len;
                         } else {
-                            let hist_str = history
-                                .get(history.len() - 1 - history_idx as usize)
-                                .expect("shell history index must be in range");
-                            let bytes = hist_str.as_bytes();
-                            let copy_len = bytes.len().min(input_buf.len());
-                            input_buf[..copy_len].copy_from_slice(&bytes[..copy_len]);
-                            input_len = copy_len;
+                            let idx = history.len() - 1 - history_idx as usize;
+                            if let Some(hist_str) = history.get(idx) {
+                                let bytes = hist_str.as_bytes();
+                                let copy_len = bytes.len().min(input_buf.len());
+                                input_buf[..copy_len].copy_from_slice(&bytes[..copy_len]);
+                                input_len = copy_len;
+                            }
                         }
                         cursor_pos = input_len;
 
@@ -633,19 +637,73 @@ fn resolve_word(word: &Word) -> String {
     word.resolve(scripting::resolve_var)
 }
 
+/// Read a file descriptor up to `max` bytes, failing instead of exhausting heap.
+pub(crate) fn read_fd_limited(fd: u32, max: usize) -> Result<alloc::vec::Vec<u8>, ()> {
+    let mut out = alloc::vec::Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match vfs::read(fd, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let n = n.min(buf.len());
+                if out.len().saturating_add(n) > max {
+                    return Err(());
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            Err(_) => return Err(()),
+        }
+    }
+    Ok(out)
+}
+
 /// Execute a command line, handling scripting, pipes and redirections.
 fn execute_line(line: &str, registry: &CommandRegistry) {
     match scripting::parse_script(line) {
         Ok(constructs) => {
+            let mut budget = MAX_SCRIPT_STEPS;
             for construct in &constructs {
-                execute_construct(construct, registry);
+                if !execute_construct(construct, registry, &mut budget) {
+                    break;
+                }
             }
         }
-        Err(error) => shell_println!("shell: parse error: {:?}", error),
+        Err(error) => {
+            scripting::set_last_exit(2);
+            shell_println!("shell: parse error: {:?}", error);
+        }
     }
 }
 
-fn execute_construct(construct: &ScriptConstruct, registry: &CommandRegistry) {
+/// Reports a command error and sets the shell exit status.
+pub(crate) fn report_command_error(err: ShellError, command: &str) {
+    match err {
+        ShellError::UnknownCommand => {
+            scripting::set_last_exit(127);
+            shell_println!("Error: unknown command '{}'", command);
+        }
+        ShellError::InvalidArguments => {
+            scripting::set_last_exit(2);
+            shell_println!("Error: invalid arguments for '{}'", command);
+        }
+        ShellError::ExecutionFailed => {
+            scripting::set_last_exit(1);
+            shell_println!("Error: '{}' execution failed", command);
+        }
+    }
+}
+
+fn execute_construct(
+    construct: &ScriptConstruct,
+    registry: &CommandRegistry,
+    budget: &mut usize,
+) -> bool {
+    if *budget == 0 {
+        scripting::set_last_exit(1);
+        shell_println!("shell: script step limit exceeded");
+        return false;
+    }
+    *budget -= 1;
     match construct {
         ScriptConstruct::Simple(pipeline) => execute_pipeline(pipeline, registry),
         ScriptConstruct::SetVar { key, val } => {
@@ -660,7 +718,9 @@ fn execute_construct(construct: &ScriptConstruct, registry: &CommandRegistry) {
             for item in items {
                 scripting::set_var(var, &resolve_word(item));
                 for cmd in body {
-                    execute_construct(cmd, registry);
+                    if !execute_construct(cmd, registry, budget) {
+                        return false;
+                    }
                 }
             }
         }
@@ -671,13 +731,17 @@ fn execute_construct(construct: &ScriptConstruct, registry: &CommandRegistry) {
                     break;
                 }
                 for cmd in cond {
-                    execute_construct(cmd, registry);
+                    if !execute_construct(cmd, registry, budget) {
+                        return false;
+                    }
                 }
                 if scripting::last_exit() != 0 {
                     break;
                 }
                 for cmd in body {
-                    execute_construct(cmd, registry);
+                    if !execute_construct(cmd, registry, budget) {
+                        return false;
+                    }
                 }
                 iters += 1;
             }
@@ -688,7 +752,9 @@ fn execute_construct(construct: &ScriptConstruct, registry: &CommandRegistry) {
             else_body,
         } => {
             for cmd in cond {
-                execute_construct(cmd, registry);
+                if !execute_construct(cmd, registry, budget) {
+                    return false;
+                }
             }
             let branch = if scripting::last_exit() == 0 {
                 then_body
@@ -696,10 +762,13 @@ fn execute_construct(construct: &ScriptConstruct, registry: &CommandRegistry) {
                 else_body
             };
             for cmd in branch {
-                execute_construct(cmd, registry);
+                if !execute_construct(cmd, registry, budget) {
+                    return false;
+                }
             }
         }
     }
+    true
 }
 
 /// Execute a single parsed pipeline (no scripting).
@@ -719,12 +788,21 @@ fn execute_pipeline(pipeline: &Pipeline, registry: &CommandRegistry) {
             let path = stdin.resolve(scripting::resolve_var);
             match vfs::open(&path, vfs::OpenFlags::READ) {
                 Ok(fd) => {
-                    let data = vfs::read_all(fd).unwrap_or_default();
+                    let data = match read_fd_limited(fd, MAX_SHELL_READ_BYTES) {
+                        Ok(data) => data,
+                        Err(_) => {
+                            let _ = vfs::close(fd);
+                            shell_println!("shell: cannot read '{}' (or file too large)", path);
+                            scripting::set_last_exit(1);
+                            return;
+                        }
+                    };
                     let _ = vfs::close(fd);
                     output::set_pipe_input(data);
                 }
                 Err(e) => {
                     shell_println!("shell: cannot open '{}': {:?}", path, e);
+                    scripting::set_last_exit(1);
                     return;
                 }
             }
@@ -743,26 +821,20 @@ fn execute_pipeline(pipeline: &Pipeline, registry: &CommandRegistry) {
         } else {
             alloc::vec::Vec::new()
         };
+        let truncated = needs_capture && output::capture_truncated();
 
-        match result {
-            Ok(()) => {
-                scripting::set_last_exit(0);
-            }
-            Err(ShellError::UnknownCommand) => {
-                scripting::set_last_exit(127);
-                shell_println!("Error: unknown command '{}'", command.name);
-                return;
-            }
-            Err(ShellError::InvalidArguments) => {
-                scripting::set_last_exit(2);
-                shell_println!("Error: invalid arguments for '{}'", command.name);
-                return;
-            }
-            Err(ShellError::ExecutionFailed) => {
-                scripting::set_last_exit(1);
-                shell_println!("Error: '{}' execution failed", command.name);
-                return;
-            }
+        if let Err(err) = result {
+            report_command_error(err, &command.name);
+            return;
+        }
+        if truncated {
+            shell_println!(
+                "shell: command output truncated at {} bytes",
+                output::MAX_CAPTURE_BYTES
+            );
+            scripting::set_last_exit(1);
+        } else {
+            scripting::set_last_exit(0);
         }
 
         // A stage may ignore stdin pipe input; clear any leftovers before next stage.
@@ -773,7 +845,9 @@ fn execute_pipeline(pipeline: &Pipeline, registry: &CommandRegistry) {
                 Redirect::Truncate(word) => (false, word.resolve(scripting::resolve_var)),
                 Redirect::Append(word) => (true, word.resolve(scripting::resolve_var)),
             };
-            apply_redirect(append, &path, &captured);
+            if !apply_redirect(append, &path, &captured) {
+                scripting::set_last_exit(1);
+            }
         }
 
         if !is_last {
@@ -793,8 +867,8 @@ fn tab_complete(
     registry: &CommandRegistry,
 ) {
     let text = match core::str::from_utf8(&input_buf[..*input_len]) {
-        Ok(s) => s,
-        Err(_) => return,
+        Ok(s) if s.is_char_boundary(*cursor_pos) => s,
+        _ => return,
     };
 
     let before_cursor = &text[..*cursor_pos];
@@ -812,7 +886,7 @@ fn tab_complete(
         if matches.len() == 1 {
             complete_replace_word(input_buf, input_len, cursor_pos, 0, matches[0], true);
         } else if matches.len() > 1 {
-            let common = longest_common_prefix(&matches);
+            let common = pure::longest_common_prefix(&matches);
             if common.len() > prefix.len() {
                 complete_replace_word(input_buf, input_len, cursor_pos, 0, &common, false);
             } else {
@@ -830,13 +904,18 @@ fn tab_complete(
     } else {
         let last_space = before_cursor.rfind(' ').unwrap_or(0);
         let partial = &before_cursor[last_space + 1..];
-        let (dir, file_prefix) = if let Some(slash_pos) = partial.rfind('/') {
-            (&partial[..=slash_pos], &partial[slash_pos + 1..])
+        let (display_dir, open_dir, file_prefix) = if let Some(slash_pos) = partial.rfind('/') {
+            let dir = &partial[..=slash_pos];
+            (
+                dir,
+                commands::vfs::resolve_shell_path(dir),
+                &partial[slash_pos + 1..],
+            )
         } else {
-            ("/", partial)
+            ("", commands::vfs::resolve_shell_path(""), partial)
         };
 
-        if let Ok(fd) = vfs::open(dir, OpenFlags::READ | OpenFlags::DIRECTORY) {
+        if let Ok(fd) = vfs::open(&open_dir, OpenFlags::READ | OpenFlags::DIRECTORY) {
             let entries = vfs::getdents(fd).unwrap_or_default();
             let _ = vfs::close(fd);
 
@@ -844,7 +923,7 @@ fn tab_complete(
                 .iter()
                 .filter(|e| e.name != "." && e.name != ".." && e.name.starts_with(file_prefix))
                 .map(|e| {
-                    let mut s = alloc::string::String::from(dir);
+                    let mut s = alloc::string::String::from(display_dir);
                     s.push_str(&e.name);
                     if e.file_type == strat9_abi::data::DT_DIR {
                         s.push('/');
@@ -865,7 +944,7 @@ fn tab_complete(
                 );
             } else if matches.len() > 1 {
                 let refs: alloc::vec::Vec<&str> = matches.iter().map(|s| s.as_str()).collect();
-                let common = longest_common_prefix(&refs);
+                let common = pure::longest_common_prefix(&refs);
                 if common.len() > partial.len() {
                     complete_replace_word(
                         input_buf,
@@ -901,6 +980,9 @@ fn complete_replace_word(
     replacement: &str,
     add_trailing_space: bool,
 ) {
+    if *cursor > *len || *len > buf.len() || word_start > *len {
+        return;
+    }
     let mut new_line = alloc::string::String::new();
     if let Ok(prefix) = core::str::from_utf8(&buf[..word_start]) {
         new_line.push_str(prefix);
@@ -935,27 +1017,8 @@ fn complete_replace_word(
     move_cursor_left_chars(back);
 }
 
-/// Find the longest common prefix of a set of strings.
-fn longest_common_prefix(strings: &[&str]) -> alloc::string::String {
-    if strings.is_empty() {
-        return alloc::string::String::new();
-    }
-    let first = strings[0];
-    let mut end = first.len();
-    for s in &strings[1..] {
-        end = end.min(s.len());
-        for (i, (a, b)) in first.bytes().zip(s.bytes()).enumerate() {
-            if a != b {
-                end = end.min(i);
-                break;
-            }
-        }
-    }
-    alloc::string::String::from(&first[..end])
-}
-
 /// Write captured output to a file (truncate or append).
-fn apply_redirect(append: bool, path: &str, data: &[u8]) {
+fn apply_redirect(append: bool, path: &str, data: &[u8]) -> bool {
     let flags = if append {
         OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::APPEND
     } else {
@@ -963,9 +1026,28 @@ fn apply_redirect(append: bool, path: &str, data: &[u8]) {
     };
     match vfs::open(path, flags) {
         Ok(fd) => {
-            let _ = vfs::write(fd, data);
+            let mut ok = true;
+            let mut written = 0usize;
+            while written < data.len() {
+                match vfs::write(fd, &data[written..]) {
+                    Ok(0) => {
+                        ok = false;
+                        break;
+                    }
+                    Ok(n) => written += n.min(data.len() - written),
+                    Err(e) => {
+                        shell_println!("shell: cannot write '{}': {:?}", path, e);
+                        ok = false;
+                        break;
+                    }
+                }
+            }
             let _ = vfs::close(fd);
+            ok
         }
-        Err(e) => shell_println!("shell: cannot write '{}': {:?}", path, e),
+        Err(e) => {
+            shell_println!("shell: cannot write '{}': {:?}", path, e);
+            false
+        }
     }
 }
