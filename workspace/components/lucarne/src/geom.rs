@@ -141,7 +141,7 @@ pub fn point_in(rect: ThemeRect, px: i32, py: i32) -> bool {
 /// Most window entries the taskbar draws (`paint_frame` uses a fixed array of
 /// this size). Hit-testing must clamp to the same count: an entry that is not
 /// painted must never be clickable.
-pub const PANEL_MAX_ENTRIES: usize = 5;
+pub const PANEL_MAX_ENTRIES: usize = 8;
 
 /// Number of painted taskbar entries for `window_count` windows.
 pub fn panel_entry_count(window_count: usize) -> usize {
@@ -256,6 +256,8 @@ mod tests {
         assert_eq!(panel_entry_count(3), 3);
         // The taskbar paints at most PANEL_MAX_ENTRIES; anything beyond must
         // not be reachable by a click.
+        assert_eq!(PANEL_MAX_ENTRIES, 8);
+        assert_eq!(panel_entry_count(8), 8);
         assert_eq!(panel_entry_count(PANEL_MAX_ENTRIES), PANEL_MAX_ENTRIES);
         assert_eq!(panel_entry_count(9), PANEL_MAX_ENTRIES);
     }

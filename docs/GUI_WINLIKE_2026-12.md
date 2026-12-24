@@ -2,7 +2,7 @@
 
 **Date** : 2026-12-24
 **Branche / worktree** : `feat/winlike-desktop` (`/home/etc/src/strat9-os/wt-winlike`)
-**Statut** : M0 livré — inventaire et plan, aucun code source modifié.
+**Statut** : M1 livré — cadre applicatif, shell et routage d'entrée (voir §5.1).
 **Documents liés** : [`docs/GUI_AUDIT_2026-11.md`](GUI_AUDIT_2026-11.md) (§2.1 nommage, §6 Jalon 5, §7 règles, §9.24–§9.45 état Lucarne/thèmes), [`docs/reviews/gui-win95.md`](reviews/gui-win95.md).
 
 ## 0. Résumé
@@ -393,6 +393,29 @@ exit: 0 — 0 warning, 0 erreur
 - `lucarne` binaire a `test = false` dans `Cargo.toml` : les 7 tests sont ceux de `lucarne_core::geom`, les 51 ceux de `lucarne_theme` ; `desktop.rs`/`main.rs` ne sont pas couverts par cette baseline.
 - **Non exécuté** dans la baseline : aucun run QEMU/KVM, pas de `cargo fmt --check`, pas de `cargo clippy`, pas de build d'image. (Un `cargo fmt` futur doit tenir compte de l'artefact CRLF préexistant sur `main.rs`, `renderer.rs`, `cde.rs`, `cde_assets.rs`, `serenity.rs`, `text.rs`, §9.44/§9.45.)
 
+### 5.1 M1 — Shell et fondations applicatives (2026-12-24)
+
+- **Fichiers** :
+  - `workspace/components/lucarne/src/vfs.rs` : enveloppes VFS sûres et bornées (`read_dir`, `stat`, `is_dir`, `exists`, `read_file`, `write_file`, `mkdir`, `unlink`, `rmdir`, `rename`, `statvfs`) ; syscalls bruts `SYS_MKDIR`/`SYS_UNLINK`/`SYS_RMDIR`/`SYS_RENAME` vérifiés contre le dispatcher noyau et `workspace/components/netutils/telnetd/sys.rs`.
+  - `workspace/components/lucarne/src/apps/mod.rs` + 18 stubs (`files.rs`, `recycle.rs`, `notepad.rs`, `calculator.rs`, `search.rs`, `taskmgr.rs`, `settings.rs`, `imageviewer.rs`, `player.rs`, `diskmap.rs`, `shortcuts.rs`, `notifications.rs`, `devices.rs`, `events.rs`, `disks.rs`, `configedit.rs`, `maintenance.rs`, `help.rs`) : `WinKind` à 20 variantes (sans `Demo`), `AppMeta`/`meta`, `KeyEvent`, `AppEnv`, `AppAction`/`ConfigChange`, trait `App`, `ShellConfig`/`Notification`/`EventRecord`/`TrashItem`, `Placeholder`, `create()`.
+  - `workspace/components/lucarne/src/desktop.rs` : `Win` non-`Copy` avec `Option<Box<dyn App>>`, icônes/libellés/menus/sizes par app, menu Démarrer à 20 apps + 4 séparateurs, menus contextuels bureau et barre de titre, routage pointeur/clavier/texte/molette, modificateurs, Ctrl+Esc/Alt+Tab/F1, double-clic barre de titre, toasts/notifications/événements/corbeille, `show_desktop_icons`.
+  - `workspace/components/lucarne/src/main.rs` : ouverture initiale Files/Notepad/Terminal, tous boutons pointeur, axe, KEY et TEXT vers l'app focalisée, tick `CLOCK_MONOTONIC`.
+  - `workspace/components/lucarne/src/geom.rs` : `PANEL_MAX_ENTRIES` 5 → 8 et test mis à jour.
+- **Commandes / résultats** :
+  - `cargo test -p lucarne -p lucarne-theme` → exit 0 ; `lucarne_core` 40 passed, `lucarne_theme` 59 passed, 0 failed, doc-tests 0.
+  - `cargo check -p lucarne -p lucarne-theme --target x86_64-unknown-none` → exit 0, 0 warning.
+  - `cargo build -p lucarne --target x86_64-unknown-none --release` → exit 0 (`Finished release profile`).
+  - `cargo fmt --check -p lucarne -p lucarne-theme` → exit 0.
+  - `git grep -n -i -E 'winrust|win95winrust' -- workspace/components/lucarne workspace/components/lucarne-theme` → aucune correspondance.
+- **Limites honnêtes** :
+  - Aucun run QEMU/KVM ni pixels réels en M1 (à reporter en M5).
+  - `statvfs` renvoie `None` : `call::fstatvfs` est un stub `NotSupported` et aucun `SYS_FSTATVFS` n'existe dans l'ABI noyau ; aucune API inventée.
+  - Les 18 applications sont des stubs « Module ready » ; seuls Terminal et Widgets ont un rendu réel ; `open_path` par défaut répond `false`.
+  - `ToggleClock24h` met à jour la configuration et l'événement ; l'horloge du panneau reste en HH:MM 24 h en M1.
+  - Corbeille en mémoire avec mouvements physiques réels sur `/ram/.trash`, sans scan au démarrage ; `EmptyTrash` conserve et signale les éléments dont `unlink` échoue.
+  - Menu Démarrer de 516 px de haut : sur une surface de moins d'environ 576 px, le haut du menu sort de l'écran (thème non défilant) et n'est pas cliquable.
+  - Libellés ASCII uniquement (atlas Win95 actuel) ; pas de PTY/shell ; aucune nouvelle crate ni modification compositeur/noyau.
+
 ---
 
 ## 6. Journal de progression (à remplir à chaque jalon)
@@ -400,7 +423,7 @@ exit: 0 — 0 warning, 0 erreur
 | Jalon | Statut / date | Commit | Commandes exécutées (exit / compteurs) | Preuves, écarts, limites |
 | --- | --- | --- | --- | --- |
 | M0 — Inventaire et plan | | | | |
-| M1 — Shell et fondations | | | | |
+| M1 — Shell et fondations | Livré 2026-12-24 | `feat(lucarne): app framework, shell menus and input routing (M1)` | test exit 0 (40 + 59 passed, 0 failed) ; check x86_64-unknown-none exit 0 (0 warning) ; build release x86_64-unknown-none exit 0 ; fmt --check exit 0 | VFS + cadre apps + 18 stubs + shell/menus/entrée/toasts/corbeille ; limites : pas de QEMU, `statvfs` indisponible (`NotSupported`), horloge 12 h non rendue, menu Démarrer non défilant, libellés ASCII |
 | M2 — Applications de base | | | | |
 | M3 — Applications système | | | | |
 | M4 — Médias et reste | | | | |

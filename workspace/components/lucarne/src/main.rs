@@ -45,16 +45,20 @@ use core::{alloc::Layout, cell::UnsafeCell, mem::MaybeUninit, panic::PanicInfo};
 use input_protocol::{
     INPUT_EVENT_FOCUS_GAINED, INPUT_EVENT_FOCUS_LOST, INPUT_EVENT_TEXT, INPUT_TEXT_LEN,
 };
-use strat9_syscall::{call, data::TimeSpec};
+use strat9_syscall::{call, data::TimeSpec, CLOCK_MONOTONIC};
 use terminal_core::TerminalCore;
 use vasistas_client::{Buffer, Client, Event};
 use vasistas_protocol::{
-    Rect, INPUT_EVENT_KEY, INPUT_EVENT_POINTER_BUTTON, INPUT_EVENT_POINTER_MOTION,
-    INPUT_FLAG_ABSOLUTE,
+    Rect, INPUT_EVENT_KEY, INPUT_EVENT_POINTER_AXIS, INPUT_EVENT_POINTER_BUTTON,
+    INPUT_EVENT_POINTER_MOTION, INPUT_FLAG_ABSOLUTE,
 };
 
+mod apps;
 mod desktop;
 mod renderer;
+// VFS wrappers are the shared M1 API for M2+ applications.
+#[allow(dead_code)]
+mod vfs;
 
 use desktop::{Canvas, Damage, Desktop, WinKind, COLS, DEFAULT_BG, DEFAULT_FG, ROWS};
 use renderer::{CELL_H, CELL_W};
@@ -203,6 +207,20 @@ fn update_clock(out: &mut [u8; 5], last: &mut i64) -> bool {
     true
 }
 
+/// Current monotonic time in nanoseconds, or 0 when unreadable.
+fn now_monotonic_ns() -> u64 {
+    let mut ts = TimeSpec::zero();
+    if call::clock_gettime(CLOCK_MONOTONIC, &mut ts).is_err() {
+        return 0;
+    }
+    if ts.tv_sec < 0 {
+        return 0;
+    }
+    (ts.tv_sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(ts.tv_nsec.clamp(0, 999_999_999) as u64)
+}
+
 /// Damage rect of the terminal cursor cell, in surface coordinates.
 fn cursor_rect(term: &TerminalCore, origin: (u32, u32)) -> Rect {
     Rect {
@@ -334,10 +352,9 @@ pub extern "C" fn _start() -> ! {
     term.process_bytes(banner);
 
     let mut desktop = Desktop::new(surf_w, surf_h);
-    desktop.open(WinKind::Demo("Files"), "Files");
-    desktop.open(WinKind::Demo("Mail"), "Mail");
-    desktop.open(WinKind::Widgets, "Widgets");
-    desktop.open(WinKind::Terminal, "Terminal");
+    desktop.open(WinKind::Files);
+    desktop.open(WinKind::Notepad);
+    desktop.open(WinKind::Terminal);
 
     let mut clock_buf = [b'0'; 5];
     let mut clock_sec = i64::MIN;
@@ -451,23 +468,23 @@ pub extern "C" fn _start() -> ! {
                                 }
                                 dmg.merge(desktop.pointer_motion(pointer.0, pointer.1));
                             }
+                            INPUT_EVENT_POINTER_AXIS => {
+                                dmg.merge(desktop.pointer_axis(pointer.0, pointer.1, record.value));
+                            }
                             INPUT_EVENT_POINTER_BUTTON => {
-                                if record.code == 0 {
-                                    if record.value != 0 {
-                                        dmg.merge(desktop.pointer_press(
-                                            pointer.0,
-                                            pointer.1,
-                                            record.timestamp_ns,
-                                        ));
-                                    } else {
-                                        dmg.merge(desktop.pointer_release());
-                                    }
+                                if record.value != 0 {
+                                    dmg.merge(desktop.pointer_press(
+                                        pointer.0,
+                                        pointer.1,
+                                        record.code as u8,
+                                        record.timestamp_ns,
+                                    ));
+                                } else {
+                                    dmg.merge(desktop.pointer_release());
                                 }
                             }
-                            INPUT_EVENT_KEY if record.code == 0x01 && record.value != 0 => {
-                                // Escape (PS/2 set-1 scancode 0x01) closes the
-                                // start menu, if one is open.
-                                dmg.merge(desktop.close_start_menu());
+                            INPUT_EVENT_KEY => {
+                                dmg.merge(desktop.key_event(record.code, record.value != 0));
                             }
                             _ => {}
                         }
@@ -483,6 +500,8 @@ pub extern "C" fn _start() -> ! {
                                 // back buffer already holds a complete image.
                                 dmg.set_full();
                             }
+                        } else if let Ok(text) = core::str::from_utf8(&pending[..pending_len]) {
+                            dmg.merge(desktop.text_input(text));
                         }
                         pending_len = 0;
                     }
@@ -526,7 +545,9 @@ pub extern "C" fn _start() -> ! {
                 _ => {}
             },
             None => {
-                // recv timeout: repaint a pending resync, then one blink tick.
+                // recv timeout: tick the shell (toast expiry, focused-app
+                // tick), then handle resync, clock change or cursor blink.
+                let tick_damage = desktop.tick(now_monotonic_ns());
                 if stage.stale {
                     let cursor_on = cursor_visible && surface_focused && desktop.terminal_focused();
                     repaint(&mut stage, &desktop, term, cursor_on, clock);
@@ -539,6 +560,21 @@ pub extern "C" fn _start() -> ! {
                     let cursor_on = cursor_visible && surface_focused && desktop.terminal_focused();
                     repaint(&mut stage, &desktop, term, cursor_on, clock);
                     stage.present(&mut client, surface, &[], true);
+                    continue;
+                }
+                if tick_damage.any {
+                    let cursor_on = cursor_visible && surface_focused && desktop.terminal_focused();
+                    repaint(&mut stage, &desktop, term, cursor_on, clock);
+                    if tick_damage.full {
+                        stage.present(&mut client, surface, &[], true);
+                    } else {
+                        stage.present(
+                            &mut client,
+                            surface,
+                            &tick_damage.rects[..tick_damage.count],
+                            false,
+                        );
+                    }
                     continue;
                 }
                 if desktop.popup_open() || !(surface_focused && desktop.terminal_focused()) {
