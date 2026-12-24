@@ -189,6 +189,9 @@ impl Machine {
         if let Some(seconds) = host_unix_time() {
             devices.rtc.set_unix_time(seconds);
         }
+        let mut seed = [0u8; 8];
+        crate::entropy::fill_random(&mut seed);
+        devices.rng.mix_seed(u64::from_le_bytes(seed));
         Self {
             devices,
             memory: HhdmMemory,
@@ -334,6 +337,7 @@ impl Machine {
         devices.console.service_rx(&mut view);
         devices.console.service_tx(&mut view);
         devices.blk.service_requests(&mut view);
+        devices.rng.service_requests(&mut view);
         devices.net.service_rx(&mut view);
         devices.net.service_tx(&mut view);
     }

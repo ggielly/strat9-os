@@ -91,6 +91,8 @@
 //! | `b'v'` | no timer interrupt observed (non-fatal) |
 //! | `b'X'` | virtio-net transmit queue consumed the Ethernet frame |
 //! | `b'x'` | no network device, or the transmit failed (non-fatal) |
+//! | `b'Q'` | virtio-rng filled the request buffer with random bytes |
+//! | `b'q'` | no entropy device, or the request failed (non-fatal) |
 //! | `b'E'` + vector | CPU exception caught by the private IDT; then halt |
 //! | `b'F'` + code | failure; the next byte is a [`failure`] code |
 //! | `b'P'` | Rust panic (the next byte is not emitted; the guest halts) |
@@ -117,6 +119,7 @@ mod virtio;
 mod virtio_blk;
 mod virtio_console;
 mod virtio_net;
+mod virtio_rng;
 
 /// Guest-physical address the image is linked and loaded at.
 pub const LINK_ADDRESS: u64 = 0x0010_0000;
@@ -860,6 +863,19 @@ pub unsafe extern "C" fn guest_main(boot_params_gpa: u64) -> ! {
         None => debug_write(b'X'),
         Some(code) => {
             debug_write(b'x');
+            debug_write(code);
+        }
+    }
+    // 16b. Entropy device: request 32 random bytes from the virtio-rng page
+    //      (console base + three 4 KiB pages). `Q` on success, `q` + failure
+    //      code otherwise (non-fatal).
+    let rng_base = console_base + virtio_rng::BASE_OFFSET_FROM_CONSOLE;
+    let mut random = [0u8; 32];
+    let rng_error = unsafe { virtio_rng::fill(rng_base, &mut random) }.err();
+    match rng_error {
+        None => debug_write(b'Q'),
+        Some(code) => {
+            debug_write(b'q');
             debug_write(code);
         }
     }
