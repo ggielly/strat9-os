@@ -723,8 +723,16 @@ fn parse_usize_field(info: &str, key: &str) -> Option<usize> {
     None
 }
 
-/// Map the display surface writable (`MAP_SHARED`) for zero-copy rendering.
-fn map_surface(fd: usize, info: &str, w: usize, h: usize) -> Option<SurfaceMap> {
+struct SurfaceFormat {
+    stride: usize,
+    bpp: u8,
+    red_shift: u8,
+    green_shift: u8,
+    blue_shift: u8,
+}
+
+/// Validates the display info fields needed for direct pixel writes.
+fn parse_surface_format(info: &str, w: usize, h: usize) -> Option<SurfaceFormat> {
     if w == 0 || h == 0 {
         return None;
     }
@@ -749,8 +757,20 @@ fn map_surface(fd: usize, info: &str, w: usize, h: usize) -> Option<SurfaceMap> 
     if red_shift > max_shift || green_shift > max_shift || blue_shift > max_shift {
         return None;
     }
+    stride.checked_mul(h)?;
+    Some(SurfaceFormat {
+        stride,
+        bpp,
+        red_shift: red_shift as u8,
+        green_shift: green_shift as u8,
+        blue_shift: blue_shift as u8,
+    })
+}
 
-    let len = stride.checked_mul(h)?;
+/// Map the display surface writable (`MAP_SHARED`) for zero-copy rendering.
+fn map_surface(fd: usize, info: &str, w: usize, h: usize) -> Option<SurfaceMap> {
+    let format = parse_surface_format(info, w, h)?;
+    let len = format.stride.checked_mul(h)?;
     if len == 0 {
         return None;
     }
@@ -767,11 +787,11 @@ fn map_surface(fd: usize, info: &str, w: usize, h: usize) -> Option<SurfaceMap> 
 
     Some(SurfaceMap {
         addr: addr as *mut u8,
-        stride,
-        bpp,
-        red_shift: red_shift as u8,
-        green_shift: green_shift as u8,
-        blue_shift: blue_shift as u8,
+        stride: format.stride,
+        bpp: format.bpp,
+        red_shift: format.red_shift,
+        green_shift: format.green_shift,
+        blue_shift: format.blue_shift,
     })
 }
 
@@ -808,5 +828,43 @@ fn parse_display_size(info: &str) -> Option<(usize, usize)> {
     match (width, height) {
         (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_size_parses_ascii_and_multibyte_separator() {
+        assert_eq!(parse_display_size("width=800\nheight=600"), Some((800, 600)));
+        assert_eq!(parse_display_size("display.0=1600x1200"), Some((1600, 1200)));
+        assert_eq!(parse_display_size("display.0=1600×1200"), Some((1600, 1200)));
+        assert_eq!(parse_display_size("display.0=0x600"), None);
+        assert_eq!(parse_display_size("display.0=abc"), None);
+    }
+
+    #[test]
+    fn surface_format_rejects_unsafe_geometry() {
+        assert!(parse_surface_format("bpp=32\nstride=6400\n", 1600, 1200).is_some());
+        assert!(parse_surface_format("bpp=24\nstride=4800\n", 1600, 1200).is_some());
+        // stride smaller than a full row would write past the row/mapping
+        assert!(parse_surface_format("bpp=32\nstride=100\n", 1600, 1200).is_none());
+        // bad bpp must not be truncated to an accepted value
+        assert!(parse_surface_format("bpp=288\n", 800, 600).is_none());
+        assert!(parse_surface_format("bpp=16\n", 800, 600).is_none());
+        // shift values above the pixel width would overflow/truncate
+        assert!(parse_surface_format("red_shift=32\n", 800, 600).is_none());
+        assert!(parse_surface_format("red_shift=256\n", 800, 600).is_none());
+        assert!(parse_surface_format("bpp=24\nblue_shift=24\n", 800, 600).is_none());
+        assert!(parse_surface_format("", 0, 600).is_none());
+        assert!(parse_surface_format("", 800, 0).is_none());
+        assert!(parse_surface_format("", usize::MAX, 600).is_none());
+    }
+
+    #[test]
+    fn surface_parser_trims_nul_padding() {
+        let info = "bpp=32\nstride=3200\nred_shift=16\n\0\0";
+        assert!(parse_surface_format(info, 800, 600).is_some());
     }
 }

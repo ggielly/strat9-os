@@ -20,12 +20,13 @@
  * Copyright (C) 2023-26 Guillaume Gielly
  */
 
-#![no_std]
-#![no_main]
-#![feature(alloc_error_handler)]
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), no_main)]
+#![cfg_attr(not(test), feature(alloc_error_handler))]
 
 extern crate alloc;
 
+#[cfg(not(test))]
 use core::{alloc::Layout, panic::PanicInfo};
 use strat9_syscall::{call, data::TimeSpec};
 
@@ -50,9 +51,11 @@ alloc_freelist::define_freelist_brk_allocator!(
     heap_max = 16 * 1024 * 1024;
 );
 
+#[cfg(not(test))]
 #[global_allocator]
 static GLOBAL_ALLOCATOR: BumpAllocator = BumpAllocator;
 
+#[cfg(not(test))]
 #[alloc_error_handler]
 fn alloc_error(_layout: Layout) -> ! {
     let _ = call::debug_log(b"[console] OOM\n");
@@ -61,11 +64,13 @@ fn alloc_error(_layout: Layout) -> ! {
     }
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     call::handle_panic("strate-console", info);
 }
 
+#[cfg(not(test))]
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let _ = call::debug_log(b"[console] strate-console starting\n");
