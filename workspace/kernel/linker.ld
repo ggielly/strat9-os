@@ -24,7 +24,7 @@ SECTIONS
     .rodata : ALIGN(4K) { *(.rodata .rodata.*) } :rodata
 
     /* Initialized data */
-    .data : ALIGN(4K) { *(.data .data.*) __start_component_entries = .; KEEP(*(.component_entries)) __stop_component_entries = .; } :data
+    .data : ALIGN(4K) { *(.data .data.*) . = ALIGN(8); __start_component_entries = .; KEEP(*(.component_entries)) __stop_component_entries = .; } :data
 
     /* Global Offset Table: the compiler emits `call *sym@GOTPCREL(%rip)` for
      * some indirect calls (format_args/panic machinery). If .got is discarded
