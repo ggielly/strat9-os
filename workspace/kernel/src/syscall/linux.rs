@@ -378,6 +378,9 @@ fn install_seccomp_filter(prog_ptr: u64, flags: u64) -> Result<Option<u32>, Sysc
     } else {
         None
     };
+    // Linux clone(CLONE_THREAD) tasks share the parent's `Process` (address
+    // space, fd table and seccomp filter stack), so `TSYNC` propagation to
+    // every thread in the group is immediate when the shared filter is pushed.
     let mut filters = task.process.seccomp_filters.lock();
     if filters.len() >= 32 {
         if let Some(fd) = listener_fd {
