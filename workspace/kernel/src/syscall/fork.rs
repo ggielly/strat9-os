@@ -340,6 +340,15 @@ fn build_child_task(
             linux_io_urings: crate::sync::SpinLock::new(
                 parent.process.linux_io_urings.lock().clone(),
             ),
+            no_new_privs: core::sync::atomic::AtomicBool::new(
+                parent
+                    .process
+                    .no_new_privs
+                    .load(core::sync::atomic::Ordering::Relaxed),
+            ),
+            seccomp_filters: crate::sync::SpinLock::new(
+                parent.process.seccomp_filters.lock().clone(),
+            ),
         }),
         // POSIX: pending signals are NOT inherited by the child.
         pending_signals: SignalSet::new(),

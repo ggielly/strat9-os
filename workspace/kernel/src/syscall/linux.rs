@@ -38,8 +38,9 @@
 //! `brk`, ...), process lifecycle (`fork`, `clone`/`clone3` threads, `execve`,
 //! `wait4`, groups, credentials), signals, futexes, timers, TLS, `rseq`, and
 //! BSD sockets over `/net` with `sendmsg`/`recvmsg`/`sendmmsg`/`recvmmsg` and
-//! epoll. Not covered: `io_uring`/`aio`, SCM_RIGHTS and full `AF_UNIX` path
-//! binding.
+//! epoll, `io_uring`, `SCM_RIGHTS`, `AF_UNIX` pathname binding and classic BPF
+//! seccomp filters (`prctl`/`seccomp`). Not covered: async `io_uring` workers
+//! and advanced sockets (`AF_UNIX` datagram/seqpacket).
 
 use super::{error::SyscallError, SyscallFrame};
 use crate::{
@@ -53,6 +54,7 @@ use crate::{
     vfs::{self, OpenFlags},
 };
 use alloc::{string::String, vec::Vec};
+use core::sync::atomic::Ordering;
 use strat9_abi::{
     flag::posix_oflags_to_strat9,
     linux::{
@@ -75,7 +77,9 @@ const LINUX_MAP_ANONYMOUS: u32 = labi::MAP_ANONYMOUS;
 /// (negative values are `-errno`).
 pub fn dispatch(frame: &mut SyscallFrame) -> Result<u64, SyscallError> {
     let nr = frame.rax;
-    crate::silo::enforce_seccomp_current(nr)?;
+    if let Some(blocked) = crate::silo::enforce_seccomp_current(frame)? {
+        return Ok(blocked);
+    }
     let a1 = frame.rdi;
     let a2 = frame.rsi;
     let a3 = frame.rdx;
@@ -283,7 +287,9 @@ pub fn dispatch(frame: &mut SyscallFrame) -> Result<u64, SyscallError> {
         nr::CLOCK_GETRES => linux_clock_getres(a1 as u32, a2),
         nr::CLOCK_NANOSLEEP => super::time::sys_clock_nanosleep(a1 as u32, a2 as i32, a3, a4),
         nr::GETRANDOM => super::random::sys_getrandom(a1, a2 as usize, a3 as u32),
-        nr::PRCTL | nr::PERSONALITY => Ok(0),
+        nr::PRCTL => linux_prctl(a1, a2, a3, a4, a5),
+        nr::PERSONALITY => Ok(0),
+        nr::SECCOMP => linux_seccomp(a1, a2, a3),
         nr::GETRLIMIT => linux_getrlimit(a1 as u32, a2),
         nr::SETRLIMIT => Ok(0),
         nr::PRLIMIT64 => linux_prlimit64(a1, a2 as u32, a3, a4),
@@ -293,6 +299,133 @@ pub fn dispatch(frame: &mut SyscallFrame) -> Result<u64, SyscallError> {
         nr::SCHED_SETAFFINITY => linux_sched_setaffinity(a1, a2, a3),
 
         _ => Err(SyscallError::NotImplemented),
+    }
+}
+
+// ── Seccomp ──────────────────────────────────────────────────────────────────
+
+/// Loads and validates one classic BPF seccomp program from userspace.
+fn install_seccomp_filter(prog_ptr: u64, flags: u64) -> Result<(), SyscallError> {
+    if flags & !(labi::SECCOMP_FILTER_FLAG_TSYNC | labi::SECCOMP_FILTER_FLAG_LOG) != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    if !task.process.no_new_privs.load(Ordering::Relaxed) {
+        return Err(SyscallError::AccessDenied);
+    }
+    if prog_ptr == 0 {
+        return Err(SyscallError::Fault);
+    }
+    let header = UserSliceRead::new(prog_ptr, labi::SOCK_FPROG_SIZE)?.read_to_vec()?;
+    if header.len() != labi::SOCK_FPROG_SIZE {
+        return Err(SyscallError::Fault);
+    }
+    let len = u16::from_le_bytes([header[0], header[1]]) as usize;
+    if len == 0 || len > labi::SECCOMP_FILTER_MAX_INSNS {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let filter_ptr = u64::from_le_bytes([
+        header[labi::SOCK_FPROG_FILTER_OFFSET],
+        header[labi::SOCK_FPROG_FILTER_OFFSET + 1],
+        header[labi::SOCK_FPROG_FILTER_OFFSET + 2],
+        header[labi::SOCK_FPROG_FILTER_OFFSET + 3],
+        header[labi::SOCK_FPROG_FILTER_OFFSET + 4],
+        header[labi::SOCK_FPROG_FILTER_OFFSET + 5],
+        header[labi::SOCK_FPROG_FILTER_OFFSET + 6],
+        header[labi::SOCK_FPROG_FILTER_OFFSET + 7],
+    ]);
+    if filter_ptr == 0 {
+        return Err(SyscallError::Fault);
+    }
+    let byte_len = len
+        .checked_mul(labi::SECCOMP_FILTER_INSN_SIZE)
+        .ok_or(SyscallError::InvalidArgument)?;
+    let filter = UserSliceRead::new(filter_ptr, byte_len)?.read_to_vec()?;
+    if filter.len() != byte_len || !labi::validate_seccomp_filter(&filter) {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let mut filters = task.process.seccomp_filters.lock();
+    if filters.len() >= 32 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    filters
+        .try_reserve(1)
+        .map_err(|_| SyscallError::OutOfMemory)?;
+    filters.push(filter);
+    Ok(())
+}
+
+fn linux_prctl(
+    option: u64,
+    arg2: u64,
+    arg3: u64,
+    arg4: u64,
+    arg5: u64,
+) -> Result<u64, SyscallError> {
+    match option {
+        labi::PR_SET_NO_NEW_PRIVS => {
+            if arg2 != 1 || arg3 != 0 || arg4 != 0 || arg5 != 0 {
+                return Err(SyscallError::InvalidArgument);
+            }
+            let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+            task.process.no_new_privs.store(true, Ordering::Relaxed);
+            Ok(0)
+        }
+        labi::PR_GET_NO_NEW_PRIVS => {
+            let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+            Ok(if task.process.no_new_privs.load(Ordering::Relaxed) {
+                1
+            } else {
+                0
+            })
+        }
+        labi::PR_SET_SECCOMP => {
+            if arg2 != labi::SECCOMP_MODE_FILTER {
+                return Err(SyscallError::InvalidArgument);
+            }
+            install_seccomp_filter(arg3, 0)?;
+            Ok(0)
+        }
+        labi::PR_GET_SECCOMP => {
+            let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+            let mode = if task.process.seccomp_filters.lock().is_empty() {
+                0
+            } else {
+                2
+            };
+            Ok(mode)
+        }
+        _ => Ok(0),
+    }
+}
+
+fn linux_seccomp(operation: u64, flags: u64, args: u64) -> Result<u64, SyscallError> {
+    match operation {
+        labi::SECCOMP_SET_MODE_FILTER => {
+            install_seccomp_filter(args, flags)?;
+            Ok(0)
+        }
+        labi::SECCOMP_SET_MODE_STRICT => Err(SyscallError::NotSupported),
+        labi::SECCOMP_GET_ACTION_AVAIL => {
+            if flags != 0 || args == 0 {
+                return Err(SyscallError::InvalidArgument);
+            }
+            let raw = UserSliceRead::new(args, 4)?.read_to_vec()?;
+            if raw.len() != 4 {
+                return Err(SyscallError::Fault);
+            }
+            let action = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            match action {
+                labi::SECCOMP_RET_ALLOW
+                | labi::SECCOMP_RET_ERRNO
+                | labi::SECCOMP_RET_KILL_PROCESS
+                | labi::SECCOMP_RET_KILL_THREAD
+                | labi::SECCOMP_RET_LOG => Ok(0),
+                _ => Err(SyscallError::NotSupported),
+            }
+        }
+        labi::SECCOMP_GET_NOTIF_SIZES => Err(SyscallError::NotSupported),
+        _ => Err(SyscallError::InvalidArgument),
     }
 }
 

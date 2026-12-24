@@ -2109,33 +2109,94 @@ pub fn current_namespace_flags() -> u64 {
         .unwrap_or(0)
 }
 
-/// Enforce the current silo's seccomp policy for a Linux syscall number.
-pub fn enforce_seccomp_current(syscall_nr: u64) -> Result<(), SyscallError> {
-    let Some(task) = current_task_clone() else {
-        return Ok(());
-    };
-    let action = {
-        let mgr = SILO_MANAGER.lock();
-        let Some(silo_id) = mgr.silo_for_task(task.id) else {
-            return Ok(());
-        };
-        let Ok(silo) = mgr.get(silo_id) else {
-            return Ok(());
-        };
-        if !silo.seccomp_active {
-            return Ok(());
+/// Combined seccomp outcome for one syscall (silo policy + process BPF).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SeccompDecision {
+    Allow,
+    Errno(u16),
+    Kill,
+}
+
+impl SeccompDecision {
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Kill, _) | (_, Self::Kill) => Self::Kill,
+            (Self::Errno(errno), _) => Self::Errno(errno),
+            (_, Self::Errno(errno)) => Self::Errno(errno),
+            _ => Self::Allow,
         }
-        let nr = syscall_nr as u32;
-        silo.seccomp_rules
-            .iter()
-            .find(|(candidate, _)| *candidate == nr)
-            .map(|(_, action)| *action)
-            .unwrap_or(silo.seccomp_default)
+    }
+}
+
+/// Enforce the current silo's seccomp policy and any loaded seccomp BPF
+/// filters for a Linux syscall.
+///
+/// Returns `Ok(None)` when the syscall may proceed, `Ok(Some(value))` when the
+/// syscall must return `value` directly (negative errno or zero for
+/// `SECCOMP_RET_ERRNO`), and `Err(EPERM)` after queuing `SIGSYS` for kill
+/// actions.
+pub fn enforce_seccomp_current(
+    frame: &crate::syscall::SyscallFrame,
+) -> Result<Option<u64>, SyscallError> {
+    let Some(task) = current_task_clone() else {
+        return Ok(None);
     };
-    match action {
-        0 => Ok(()),
-        1 => Err(SyscallError::PermissionDenied),
-        _ => {
+    let mut decision = SeccompDecision::Allow;
+    {
+        let mgr = SILO_MANAGER.lock();
+        if let Some(silo_id) = mgr.silo_for_task(task.id) {
+            if let Ok(silo) = mgr.get(silo_id) {
+                if silo.seccomp_active {
+                    let nr = frame.rax as u32;
+                    let action = silo
+                        .seccomp_rules
+                        .iter()
+                        .find(|(candidate, _)| *candidate == nr)
+                        .map(|(_, action)| *action)
+                        .unwrap_or(silo.seccomp_default);
+                    let silo_decision = match action {
+                        0 => SeccompDecision::Allow,
+                        1 => SeccompDecision::Errno(1),
+                        _ => SeccompDecision::Kill,
+                    };
+                    decision = decision.combine(silo_decision);
+                }
+            }
+        }
+    }
+    {
+        let filters = task.process.seccomp_filters.lock();
+        if !filters.is_empty() {
+            let data = strat9_abi::linux::SeccompData {
+                nr: frame.rax as i32,
+                arch: strat9_abi::linux::AUDIT_ARCH_X86_64,
+                instruction_pointer: frame.rcx,
+                args: [
+                    frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
+                ],
+            };
+            for program in filters.iter() {
+                let filter_decision = match strat9_abi::linux::eval_seccomp_filter(program, &data) {
+                    Some(strat9_abi::linux::SeccompVerdict::Allow) => SeccompDecision::Allow,
+                    Some(strat9_abi::linux::SeccompVerdict::Errno(errno)) => {
+                        SeccompDecision::Errno(errno)
+                    }
+                    Some(strat9_abi::linux::SeccompVerdict::Kill) | None => SeccompDecision::Kill,
+                };
+                decision = decision.combine(filter_decision);
+            }
+        }
+    }
+    match decision {
+        SeccompDecision::Allow => Ok(None),
+        SeccompDecision::Errno(errno) => {
+            if errno == 0 {
+                Ok(Some(0))
+            } else {
+                Ok(Some((-(errno as i64)) as u64))
+            }
+        }
+        SeccompDecision::Kill => {
             let _ = crate::process::send_signal(task.id, crate::process::Signal::SIGSYS);
             Err(SyscallError::PermissionDenied)
         }

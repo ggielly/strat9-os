@@ -51,9 +51,11 @@ args), `execve`, `exit`, `exit_group`, `wait4` (zeroed rusage), `waitid` (siginf
 `uname`, `arch_prctl`, `set_tid_address`, `set_robust_list`,
 `get_robust_list`, `futex` (wait/wake), `sched_yield`, `nanosleep`,
 `clock_gettime`, `clock_getres`, `clock_nanosleep`, `gettimeofday`,
-`getrandom`, `rseq` (register/unregister, initial CPU ids), `prctl` (no-op),
-`personality` (no-op), `getrlimit`, `setrlimit`, `prlimit64` (read-only),
-`time`, `getcpu`, `sched_getaffinity`, `sched_setaffinity`.
+`getrandom`, `rseq` (register/unregister, initial CPU ids), `prctl` (with
+`PR_SET_NO_NEW_PRIVS`/`PR_GET_NO_NEW_PRIVS`, `PR_SET_SECCOMP`/`PR_GET_SECCOMP`,
+other options no-op), `seccomp` (`SECCOMP_SET_MODE_FILTER`), `personality`
+(no-op), `getrlimit`, `setrlimit`, `prlimit64` (read-only), `time`, `getcpu`,
+`sched_getaffinity`, `sched_setaffinity`.
 
 Async I/O: `io_uring_setup` (425), `io_uring_enter` (426) and
 `io_uring_register` (427) with Linux x86_64 ring layouts, synchronous
@@ -141,8 +143,16 @@ stream, in-memory buffers), `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg`,
   architectures and syscall rules; `strate-init` converts syscall names to
   Linux x86_64 numbers and passes `seccomp_default`/`SiloSeccompRule` to
   `SILO_SET_LAUNCH`. The Linux dispatcher enforces allow (`0`), errno (`EPERM`,
-  `1`) and kill (`SIGSYS`, `2`) actions; complex BPF filters are not
-  interpreted.
+  `1`) and kill (`SIGSYS`, `2`) actions.
+- **Classic BPF seccomp**: `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ...)` and
+  `seccomp(SECCOMP_SET_MODE_FILTER, ...)` require `PR_SET_NO_NEW_PRIVS` and load
+  validated `sock_filter` programs (up to 4096 instructions, max 32 filters).
+  The interpreter evaluates `struct seccomp_data` (`nr`, `arch`, instruction
+  pointer, six args) with classic BPF load/store/ALU/jump instructions and maps
+  `SECCOMP_RET_ALLOW`, `SECCOMP_RET_ERRNO` (including its errno payload) and
+  `SECCOMP_RET_KILL_PROCESS`/`KILL_THREAD` (`SIGSYS`). Filters stack across
+  loaded programs (kill > errno > allow), are inherited across `fork`, and are
+  combined with silo seccomp rules. Unsupported actions fail closed.
 - **`io_uring`** is synchronous for I/O opcodes: `io_uring_setup/enter/register`,
   Linux x86_64 SQ/CQ/SQE mappings via `IORING_OFF_*`, NOP/READ/WRITE/
   READV/WRITEV/FSYNC/CLOSE/POLL_ADD/SENDMSG/RECVMSG/SEND/RECV completions,
@@ -151,7 +161,8 @@ stream, in-memory buffers), `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg`,
   ACCEPT/CONNECT/OPENAT yet.
 - **Known remaining gaps**: real user/cgroup/time namespace backends and
   network namespace backend (fail-closed `/net` only), full cgroup hierarchy,
-  BPF seccomp filters, and `AF_UNIX` datagram/seqpacket sockets.
+  seccomp strict/trace/trap/user-notification actions, and `AF_UNIX`
+  datagram/seqpacket sockets.
 
 ## Container namespace (per silo)
 

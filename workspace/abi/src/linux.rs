@@ -151,6 +151,7 @@ pub mod nr {
     pub const WAITID: u64 = 247;
     pub const CLOCK_GETTIME: u64 = 228;
     pub const GETCPU: u64 = 309;
+    pub const SECCOMP: u64 = 317;
     pub const STATX: u64 = 332;
     pub const RSEQ: u64 = 334;
     pub const OPENAT2: u64 = 437;
@@ -1376,6 +1377,337 @@ pub fn parse_tcp_connection_line(line: &str) -> Option<TcpConnectionInfo> {
     })
 }
 
+// ── Seccomp classic BPF ─────────────────────────────────────────────────────
+/// `AUDIT_ARCH_X86_64` value carried in `struct seccomp_data::arch`.
+pub const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
+/// `prctl(PR_SET_SECCOMP, ...)` modes.
+pub const SECCOMP_MODE_STRICT: u64 = 1;
+pub const SECCOMP_MODE_FILTER: u64 = 2;
+/// `prctl` options used by seccomp loading.
+pub const PR_GET_SECCOMP: u64 = 21;
+pub const PR_SET_SECCOMP: u64 = 22;
+pub const PR_SET_NO_NEW_PRIVS: u64 = 38;
+pub const PR_GET_NO_NEW_PRIVS: u64 = 39;
+/// `seccomp(2)` operations.
+pub const SECCOMP_SET_MODE_STRICT: u64 = 0;
+pub const SECCOMP_SET_MODE_FILTER: u64 = 1;
+pub const SECCOMP_GET_ACTION_AVAIL: u64 = 2;
+pub const SECCOMP_GET_NOTIF_SIZES: u64 = 3;
+/// `SECCOMP_SET_MODE_FILTER` flags.
+pub const SECCOMP_FILTER_FLAG_TSYNC: u64 = 1;
+pub const SECCOMP_FILTER_FLAG_LOG: u64 = 2;
+/// Maximum number of classic BPF instructions in one filter.
+pub const SECCOMP_FILTER_MAX_INSNS: usize = 4096;
+/// Size of one `struct sock_filter` instruction on x86_64.
+pub const SECCOMP_FILTER_INSN_SIZE: usize = 8;
+/// Size of `struct sock_fprog` on x86_64 (`u16 len`, padding, `u64 filter`).
+pub const SOCK_FPROG_SIZE: usize = 16;
+/// Offset of the filter pointer inside `struct sock_fprog`.
+pub const SOCK_FPROG_FILTER_OFFSET: usize = 8;
+/// Size of `struct seccomp_data` on x86_64.
+pub const SECCOMP_DATA_SIZE: usize = 64;
+/// Number of scratch words in classic BPF.
+pub const SECCOMP_BPF_MEMWORDS: usize = 16;
+/// Seccomp return values (`SECCOMP_RET_*`).
+pub const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
+pub const SECCOMP_RET_KILL_THREAD: u32 = 0x0000_0000;
+pub const SECCOMP_RET_TRAP: u32 = 0x0003_0000;
+pub const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+pub const SECCOMP_RET_USER_NOTIF: u32 = 0x7FC0_0000;
+pub const SECCOMP_RET_TRACE: u32 = 0x7FF0_0000;
+pub const SECCOMP_RET_LOG: u32 = 0x7FFC_0000;
+pub const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
+pub const SECCOMP_RET_ACTION_FULL: u32 = 0xFFFF_0000;
+pub const SECCOMP_RET_DATA: u32 = 0x0000_FFFF;
+
+/// One decoded classic BPF instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BpfInsn {
+    pub code: u16,
+    pub jt: u8,
+    pub jf: u8,
+    pub k: u32,
+}
+
+/// Linux `struct seccomp_data` passed to seccomp BPF programs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeccompData {
+    pub nr: i32,
+    pub arch: u32,
+    pub instruction_pointer: u64,
+    pub args: [u64; 6],
+}
+
+impl SeccompData {
+    /// Serializes the structure in little-endian wire order.
+    pub fn to_bytes(self) -> [u8; SECCOMP_DATA_SIZE] {
+        let mut out = [0u8; SECCOMP_DATA_SIZE];
+        out[0..4].copy_from_slice(&self.nr.to_le_bytes());
+        out[4..8].copy_from_slice(&self.arch.to_le_bytes());
+        out[8..16].copy_from_slice(&self.instruction_pointer.to_le_bytes());
+        for i in 0..6 {
+            let off = 16 + i * 8;
+            out[off..off + 8].copy_from_slice(&self.args[i].to_le_bytes());
+        }
+        out
+    }
+}
+
+/// Outcome of evaluating seccomp filters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeccompVerdict {
+    Allow,
+    Errno(u16),
+    Kill,
+}
+
+/// Maps a raw `SECCOMP_RET_*` value to the actions supported by Strat9.
+pub fn seccomp_verdict_from_ret(ret: u32) -> SeccompVerdict {
+    match ret & SECCOMP_RET_ACTION_FULL {
+        SECCOMP_RET_ALLOW | SECCOMP_RET_LOG => SeccompVerdict::Allow,
+        SECCOMP_RET_ERRNO => SeccompVerdict::Errno((ret & SECCOMP_RET_DATA) as u16),
+        SECCOMP_RET_KILL_PROCESS | SECCOMP_RET_KILL_THREAD => SeccompVerdict::Kill,
+        _ => SeccompVerdict::Kill,
+    }
+}
+
+fn decode_bpf_insn(raw: &[u8], pc: usize) -> Option<BpfInsn> {
+    let off = pc.checked_mul(SECCOMP_FILTER_INSN_SIZE)?;
+    let bytes = raw.get(off..off + SECCOMP_FILTER_INSN_SIZE)?;
+    Some(BpfInsn {
+        code: u16::from_le_bytes([bytes[0], bytes[1]]),
+        jt: bytes[2],
+        jf: bytes[3],
+        k: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+    })
+}
+
+fn abs_offset_in_bounds(k: u32, size: usize) -> bool {
+    (k as usize)
+        .checked_add(size)
+        .map_or(false, |end| end <= SECCOMP_DATA_SIZE)
+}
+
+fn valid_seccomp_insn(insn: BpfInsn, pc: usize, count: usize) -> bool {
+    let code = insn.code;
+    let class = code & 0x07;
+    match class {
+        0x00 => match code {
+            0x00 | 0x80 => true,
+            0x20 => abs_offset_in_bounds(insn.k, 4),
+            0x28 => abs_offset_in_bounds(insn.k, 2),
+            0x30 => abs_offset_in_bounds(insn.k, 1),
+            0x60 => (insn.k as usize) < SECCOMP_BPF_MEMWORDS,
+            _ => false,
+        },
+        0x01 => match code {
+            0x01 | 0x81 => true,
+            0x61 => (insn.k as usize) < SECCOMP_BPF_MEMWORDS,
+            _ => false,
+        },
+        0x02 => code == 0x02 && (insn.k as usize) < SECCOMP_BPF_MEMWORDS,
+        0x03 => code == 0x03 && (insn.k as usize) < SECCOMP_BPF_MEMWORDS,
+        0x04 => {
+            let op = code & 0xF0;
+            let src = code & 0x08;
+            if !matches!(
+                op,
+                0x00 | 0x10 | 0x20 | 0x30 | 0x40 | 0x50 | 0x60 | 0x70 | 0x80 | 0x90 | 0xA0
+            ) {
+                return false;
+            }
+            if op == 0x80 && src != 0 {
+                return false;
+            }
+            if (op == 0x60 || op == 0x70) && src == 0 && insn.k >= 32 {
+                return false;
+            }
+            if (op == 0x30 || op == 0x90) && src == 0 && insn.k == 0 {
+                return false;
+            }
+            true
+        }
+        0x05 => {
+            let op = code & 0xF0;
+            let src = code & 0x08;
+            if op == 0x00 {
+                if src != 0 {
+                    return false;
+                }
+                let target = pc.saturating_add(1).saturating_add(insn.k as usize);
+                target < count
+            } else if matches!(op, 0x10 | 0x20 | 0x30 | 0x40) {
+                (pc + 1 + insn.jt as usize) < count && (pc + 1 + insn.jf as usize) < count
+            } else {
+                false
+            }
+        }
+        0x06 => code == 0x06 || code == 0x16,
+        0x07 => code == 0x07 || code == 0x87,
+        _ => false,
+    }
+}
+
+/// Validates a raw classic BPF seccomp program (`len * sizeof(sock_filter)`).
+pub fn validate_seccomp_filter(raw: &[u8]) -> bool {
+    if raw.is_empty() || raw.len() % SECCOMP_FILTER_INSN_SIZE != 0 {
+        return false;
+    }
+    let count = raw.len() / SECCOMP_FILTER_INSN_SIZE;
+    if count > SECCOMP_FILTER_MAX_INSNS {
+        return false;
+    }
+    let mut last_is_ret = false;
+    for pc in 0..count {
+        let Some(insn) = decode_bpf_insn(raw, pc) else {
+            return false;
+        };
+        if !valid_seccomp_insn(insn, pc, count) {
+            return false;
+        }
+        last_is_ret = (insn.code & 0x07) == 0x06;
+    }
+    last_is_ret
+}
+
+/// Evaluates a classic BPF seccomp program against `seccomp_data`.
+///
+/// Returns `None` when the program is invalid (the kernel rejects it on load
+/// and treats corruption as a fatal fail-closed kill).
+pub fn eval_seccomp_filter(raw: &[u8], data: &SeccompData) -> Option<SeccompVerdict> {
+    if !validate_seccomp_filter(raw) {
+        return None;
+    }
+    let count = raw.len() / SECCOMP_FILTER_INSN_SIZE;
+    let packet = data.to_bytes();
+    let mut a = 0u32;
+    let mut x = 0u32;
+    let mut mem = [0u32; SECCOMP_BPF_MEMWORDS];
+    let mut pc = 0usize;
+    while pc < count {
+        let insn = decode_bpf_insn(raw, pc)?;
+        let code = insn.code;
+        match code & 0x07 {
+            0x00 => {
+                a = match code {
+                    0x00 => insn.k,
+                    0x20 | 0x28 | 0x30 => {
+                        let n = match code {
+                            0x20 => 4usize,
+                            0x28 => 2usize,
+                            _ => 1usize,
+                        };
+                        let off = insn.k as usize;
+                        if off.checked_add(n)? > packet.len() {
+                            return None;
+                        }
+                        let mut value = 0u32;
+                        for i in 0..n {
+                            value |= (packet[off + i] as u32) << (8 * i);
+                        }
+                        value
+                    }
+                    0x80 => SECCOMP_DATA_SIZE as u32,
+                    0x60 => *mem.get(insn.k as usize)?,
+                    _ => return None,
+                };
+                pc += 1;
+            }
+            0x01 => {
+                x = match code {
+                    0x01 => insn.k,
+                    0x81 => SECCOMP_DATA_SIZE as u32,
+                    0x61 => *mem.get(insn.k as usize)?,
+                    _ => return None,
+                };
+                pc += 1;
+            }
+            0x02 => {
+                *mem.get_mut(insn.k as usize)? = a;
+                pc += 1;
+            }
+            0x03 => {
+                *mem.get_mut(insn.k as usize)? = x;
+                pc += 1;
+            }
+            0x04 => {
+                let op = code & 0xF0;
+                let operand = if code & 0x08 != 0 { x } else { insn.k };
+                a = match op {
+                    0x00 => a.wrapping_add(operand),
+                    0x10 => a.wrapping_sub(operand),
+                    0x20 => a.wrapping_mul(operand),
+                    0x30 => {
+                        if operand == 0 {
+                            return None;
+                        }
+                        a / operand
+                    }
+                    0x40 => a | operand,
+                    0x50 => a & operand,
+                    0x60 => {
+                        if operand >= 32 {
+                            return None;
+                        }
+                        a << operand
+                    }
+                    0x70 => {
+                        if operand >= 32 {
+                            return None;
+                        }
+                        a >> operand
+                    }
+                    0x80 => 0u32.wrapping_sub(a),
+                    0x90 => {
+                        if operand == 0 {
+                            return None;
+                        }
+                        a % operand
+                    }
+                    0xA0 => a ^ operand,
+                    _ => return None,
+                };
+                pc += 1;
+            }
+            0x05 => {
+                let op = code & 0xF0;
+                if op == 0x00 {
+                    pc = pc.checked_add(1)?.checked_add(insn.k as usize)?;
+                } else {
+                    let operand = if code & 0x08 != 0 { x } else { insn.k };
+                    let taken = match op {
+                        0x10 => a == operand,
+                        0x20 => a > operand,
+                        0x30 => a >= operand,
+                        0x40 => (a & operand) != 0,
+                        _ => return None,
+                    };
+                    pc = pc
+                        .checked_add(1)?
+                        .checked_add(if taken { insn.jt } else { insn.jf } as usize)?;
+                }
+                if pc >= count {
+                    return None;
+                }
+            }
+            0x06 => {
+                let value = if code == 0x16 { a } else { insn.k };
+                return Some(seccomp_verdict_from_ret(value));
+            }
+            0x07 => {
+                match code {
+                    0x07 => x = a,
+                    0x87 => a = x,
+                    _ => return None,
+                }
+                pc += 1;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 // ── Signal constants ─────────────────────────────────────────────────────────
 
 /// Linux signal numbers for the calls that need a raw number rather than a
@@ -1627,6 +1959,188 @@ mod tests {
         }
     }
 
+    fn bpf_insn(code: u16, jt: u8, jf: u8, k: u32) -> [u8; 8] {
+        let mut out = [0u8; 8];
+        out[0..2].copy_from_slice(&code.to_le_bytes());
+        out[2] = jt;
+        out[3] = jf;
+        out[4..8].copy_from_slice(&k.to_le_bytes());
+        out
+    }
+
+    fn bpf_program(buf: &mut [u8], insns: &[[u8; 8]]) -> usize {
+        let len = insns.len() * SECCOMP_FILTER_INSN_SIZE;
+        assert!(len <= buf.len());
+        for (i, insn) in insns.iter().enumerate() {
+            buf[i * 8..i * 8 + 8].copy_from_slice(insn);
+        }
+        len
+    }
+
+    #[test]
+    fn seccomp_data_wire_layout() {
+        let data = SeccompData {
+            nr: 39,
+            arch: AUDIT_ARCH_X86_64,
+            instruction_pointer: 0x1122_3344_5566_7788,
+            args: [1, 2, 3, 4, 5, 6],
+        };
+        let raw = data.to_bytes();
+        assert_eq!(SECCOMP_DATA_SIZE, 64);
+        assert_eq!(SOCK_FPROG_SIZE, 16);
+        assert_eq!(&raw[0..4], &39i32.to_le_bytes());
+        assert_eq!(&raw[4..8], &AUDIT_ARCH_X86_64.to_le_bytes());
+        assert_eq!(&raw[8..16], &0x1122_3344_5566_7788u64.to_le_bytes());
+        assert_eq!(&raw[16..24], &1u64.to_le_bytes());
+        assert_eq!(&raw[56..64], &6u64.to_le_bytes());
+    }
+
+    #[test]
+    fn seccomp_bpf_allow_errno_kill() {
+        let mut buf = [0u8; 64];
+        let insns = [
+            bpf_insn(0x20, 0, 0, 0),
+            bpf_insn(0x15, 0, 1, 39),
+            bpf_insn(0x06, 0, 0, SECCOMP_RET_ERRNO | 13),
+            bpf_insn(0x06, 0, 0, SECCOMP_RET_ALLOW),
+        ];
+        let len = bpf_program(&mut buf, &insns);
+        assert!(validate_seccomp_filter(&buf[..len]));
+        let mut data = SeccompData {
+            nr: 39,
+            arch: AUDIT_ARCH_X86_64,
+            instruction_pointer: 0,
+            args: [0; 6],
+        };
+        assert_eq!(
+            eval_seccomp_filter(&buf[..len], &data),
+            Some(SeccompVerdict::Errno(13))
+        );
+        data.nr = 102;
+        assert_eq!(
+            eval_seccomp_filter(&buf[..len], &data),
+            Some(SeccompVerdict::Allow)
+        );
+
+        let kill_insns = [
+            bpf_insn(0x20, 0, 0, 0),
+            bpf_insn(0x15, 0, 1, 39),
+            bpf_insn(0x06, 0, 0, SECCOMP_RET_KILL_PROCESS),
+            bpf_insn(0x06, 0, 0, SECCOMP_RET_ALLOW),
+        ];
+        let len = bpf_program(&mut buf, &kill_insns);
+        data.nr = 39;
+        assert_eq!(
+            eval_seccomp_filter(&buf[..len], &data),
+            Some(SeccompVerdict::Kill)
+        );
+        assert_eq!(
+            eval_seccomp_filter(&buf[..len], &data),
+            Some(SeccompVerdict::Kill)
+        );
+    }
+
+    #[test]
+    fn seccomp_bpf_arch_args_and_alu() {
+        let mut buf = [0u8; 64];
+        let insns = [
+            bpf_insn(0x20, 0, 0, 4),
+            bpf_insn(0x15, 0, 3, AUDIT_ARCH_X86_64),
+            bpf_insn(0x20, 0, 0, 16),
+            bpf_insn(0x15, 0, 1, 7),
+            bpf_insn(0x06, 0, 0, SECCOMP_RET_ALLOW),
+            bpf_insn(0x06, 0, 0, SECCOMP_RET_ERRNO | 1),
+        ];
+        let len = bpf_program(&mut buf, &insns);
+        assert!(validate_seccomp_filter(&buf[..len]));
+        let mut data = SeccompData {
+            nr: 1,
+            arch: AUDIT_ARCH_X86_64,
+            instruction_pointer: 0,
+            args: [7, 0, 0, 0, 0, 0],
+        };
+        assert_eq!(
+            eval_seccomp_filter(&buf[..len], &data),
+            Some(SeccompVerdict::Allow)
+        );
+        data.args[0] = 8;
+        assert_eq!(
+            eval_seccomp_filter(&buf[..len], &data),
+            Some(SeccompVerdict::Errno(1))
+        );
+        data.arch = 0;
+        data.args[0] = 7;
+        assert_eq!(
+            eval_seccomp_filter(&buf[..len], &data),
+            Some(SeccompVerdict::Errno(1))
+        );
+
+        let ret_a = [
+            bpf_insn(0x00, 0, 0, SECCOMP_RET_ALLOW),
+            bpf_insn(0x16, 0, 0, 0),
+        ];
+        let len = bpf_program(&mut buf, &ret_a);
+        assert_eq!(
+            eval_seccomp_filter(&buf[..len], &data),
+            Some(SeccompVerdict::Allow)
+        );
+
+        // Load nr, store to scratch, reload via LDX, compare X, return errno.
+        let misc = [
+            bpf_insn(0x20, 0, 0, 0),
+            bpf_insn(0x02, 0, 0, 0),
+            bpf_insn(0x01, 0, 0, 39),
+            bpf_insn(0x60, 0, 0, 0),
+            bpf_insn(0x2D, 0, 1, 0), // JGT X: A > X?
+            bpf_insn(0x06, 0, 0, SECCOMP_RET_ALLOW),
+            bpf_insn(0x06, 0, 0, SECCOMP_RET_ERRNO | 2),
+        ];
+        let len = bpf_program(&mut buf, &misc);
+        let mut d = SeccompData {
+            nr: 39,
+            arch: AUDIT_ARCH_X86_64,
+            instruction_pointer: 0,
+            args: [0; 6],
+        };
+        assert_eq!(
+            eval_seccomp_filter(&buf[..len], &d),
+            Some(SeccompVerdict::Errno(2))
+        );
+        d.nr = 40;
+        assert_eq!(
+            eval_seccomp_filter(&buf[..len], &d),
+            Some(SeccompVerdict::Allow)
+        );
+    }
+
+    #[test]
+    fn seccomp_bpf_rejects_invalid_programs() {
+        assert!(!validate_seccomp_filter(&[]));
+        assert!(!validate_seccomp_filter(&[0u8; 7]));
+        let mut buf = [0u8; 64];
+        let bad_jump = [
+            bpf_insn(0x15, 0, 5, 0),
+            bpf_insn(0x06, 0, 0, SECCOMP_RET_ALLOW),
+        ];
+        let len = bpf_program(&mut buf, &bad_jump);
+        assert!(!validate_seccomp_filter(&buf[..len]));
+        let no_ret = [bpf_insn(0x20, 0, 0, 0)];
+        let len = bpf_program(&mut buf, &no_ret);
+        assert!(!validate_seccomp_filter(&buf[..len]));
+        let bad_abs = [
+            bpf_insn(0x20, 0, 0, 61),
+            bpf_insn(0x06, 0, 0, SECCOMP_RET_ALLOW),
+        ];
+        let len = bpf_program(&mut buf, &bad_abs);
+        assert!(!validate_seccomp_filter(&buf[..len]));
+        let bad_div = [
+            bpf_insn(0x34, 0, 0, 0),
+            bpf_insn(0x06, 0, 0, SECCOMP_RET_ALLOW),
+        ];
+        let len = bpf_program(&mut buf, &bad_div);
+        assert!(!validate_seccomp_filter(&buf[..len]));
+    }
+
     #[test]
     fn sockaddr_un_roundtrip_and_validation() {
         let mut raw = [0u8; SOCKADDR_UN_MAX_LEN];
@@ -1732,6 +2246,10 @@ mod tests {
         assert_eq!(syscall_number_by_name("write"), Some(1));
         assert_eq!(syscall_number_by_name("waitid"), Some(247));
         assert_eq!(syscall_number_by_name("getcpu"), Some(309));
+        assert_eq!(syscall_number_by_name("seccomp"), Some(317));
+        assert_eq!(syscall_number_by_name("prctl"), Some(157));
+        assert_eq!(nr::SECCOMP, 317);
+        assert_eq!(nr::PRCTL, 157);
         assert_eq!(syscall_number_by_name("io_uring_setup"), Some(425));
         assert_eq!(syscall_number_by_name("not_a_syscall"), None);
     }
