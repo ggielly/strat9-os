@@ -29,9 +29,9 @@ capabilities, memory accounting and VFS schemes keep applying.
 
 ### Implemented syscalls
 
-File and metadata: `read`, `write`, `open`, `openat`, `close`, `lseek`,
+File and metadata: `read`, `write`, `open`, `openat`, `openat2`, `close`, `lseek`,
 `pread64`, `pwrite64`, `readv`, `writev`, `stat`, `lstat`, `fstat`,
-`newfstatat`, `getdents64`, `getcwd`, `chdir`, `fchdir`, `rename`, `mkdir`,
+`newfstatat`, `statx`, `getdents64`, `getcwd`, `chdir`, `fchdir`, `rename`, `mkdir`,
 `rmdir`, `link`, `unlink`, `symlink`, `readlink`, `chmod`, `fchmod`, `umask`,
 `access`, `faccessat`, `faccessat2`, `utimensat`, `truncate`, `ftruncate`,
 `fcntl`, `fsync`, `fdatasync`, `dup`, `dup2`, `dup3`, `pipe`, `pipe2`, `poll`,
@@ -40,8 +40,10 @@ File and metadata: `read`, `write`, `open`, `openat`, `close`, `lseek`,
 Memory: `mmap` (anonymous and file-backed `MAP_PRIVATE`), `munmap`,
 `mprotect`, `brk`, `mremap`, `madvise` (no-op).
 
-Process and signals: `fork`, `vfork`, `clone` (without `CLONE_VM`), `execve`,
-`exit`, `exit_group`, `wait4` (zeroed rusage), `getpid`, `gettid`, `getppid`,
+Process and signals: `fork`, `vfork`, `clone` (fork-like and
+`CLONE_VM|CLONE_THREAD` pthreads), `clone3` (thread creation up to 88-byte
+args), `execve`, `exit`, `exit_group`, `wait4` (zeroed rusage), `getpid`,
+`gettid`, `getppid`,
 `getuid`, `geteuid`, `getgid`, `getegid`, `setuid`, `setgid`, `getpgrp`,
 `getpgid`, `setpgid`, `setsid`, `getsid`, `kill`, `tkill`, `tgkill`,
 `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, `rt_sigpending`,
@@ -49,13 +51,14 @@ Process and signals: `fork`, `vfork`, `clone` (without `CLONE_VM`), `execve`,
 `uname`, `arch_prctl`, `set_tid_address`, `set_robust_list`,
 `get_robust_list`, `futex` (wait/wake), `sched_yield`, `nanosleep`,
 `clock_gettime`, `clock_getres`, `clock_nanosleep`, `gettimeofday`,
-`getrandom`, `prctl` (no-op), `personality` (no-op), `getrlimit`,
-`setrlimit`, `prlimit64` (read-only), `time`, `sched_getaffinity`,
-`sched_setaffinity`.
+`getrandom`, `rseq` (register/unregister, initial CPU ids), `prctl` (no-op),
+`personality` (no-op), `getrlimit`, `setrlimit`, `prlimit64` (read-only),
+`time`, `sched_getaffinity`, `sched_setaffinity`.
 
 Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream), `bind`, `connect`,
 `listen`, `accept`, `accept4`, `sendto`, `recvfrom`, `socketpair` (AF_UNIX
-stream, pipe-backed), `sendmsg`, `recvmsg`, `getsockname`, `getpeername`,
+stream, in-memory buffers), `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg`,
+`getsockname`, `getpeername`,
 `setsockopt`, `getsockopt`, `shutdown`, `epoll_create`, `epoll_create1`,
 `epoll_ctl`, `epoll_wait`, `epoll_pwait`, `epoll_pwait2`.
 
@@ -78,22 +81,37 @@ stream, pipe-backed), `sendmsg`, `recvmsg`, `getsockname`, `getpeername`,
 
 ### Not covered yet
 
-- **Sockets**: `sendmmsg`/`recvmmsg`, SCM_RIGHTS, `AF_UNIX` pathname
-  bind/connect and blocking `epoll_wait` timeouts. `connect` waits up to 5s
-  for ESTABLISHED via `/net/tcp/connections` when that info file is available
-  (and returns `ECONNREFUSED` on CLOSED); without it it returns after the
-  connect handle opens. `accept` fills the peer address from the same listing
-  when available.
-- **Threads**: `clone(CLONE_VM)` returns `ENOSYS`; `clone3` is refused so libc
-  falls back to `clone` where applicable. Single-threaded programs work.
+- **Sockets**: SCM_RIGHTS, `AF_UNIX` pathname bind/connect, blocking
+  `epoll_wait`/`recvmmsg` timeouts, and per-message `MSG_WAITFORONE` semantics
+  beyond switching subsequent iterations to nonblocking. `sendmmsg`/`recvmmsg`
+  iterate the existing `sendmsg`/`recvmsg` paths and fill `msg_len`.
+  `connect` waits up to 5s for ESTABLISHED via `/net/tcp/connections` when that
+  info file is available (and returns `ECONNREFUSED` on CLOSED); without it it
+  returns after the connect handle opens. `accept` fills the peer address from
+  the same listing when available.
+- **Threads**: `clone(CLONE_VM|CLONE_THREAD)` and `clone3` create pthread-style
+  threads sharing the process address space, fd table, signal actions and
+  credentials; the child resumes at the parent's syscall return RIP with
+  `RAX=0`, the supplied stack, optional TLS (`CLONE_SETTLS`) and
+  `parent_tid`/`child_tid`/`CLONE_CHILD_CLEARTID` handling. `clone3` accepts
+  64..88-byte `clone_args`, `set_tid*`/`cgroup`/`CLONE_PIDFD` return errors and
+  namespace clone flags return `ENOSYS`. `clone(CLONE_VM)` without
+  `CLONE_THREAD` is rejected with `EINVAL`. Threads are reaped by normal
+  process wait rather than detached async reaping.
+- **`statx`/`rseq`/`openat2`**: `statx` fills the basic 256-byte record
+  (`STATX_BASIC_STATS`). `rseq` validates the 32-byte aligned registration,
+  fills `cpu_id_start`/`cpu_id` at registration and enforces single
+  registration (`EBUSY`); it does not refresh the CPU ids on migration.
+  `openat2` validates `open_how` size/flags/mode and common `RESOLVE_*` bits,
+  rejects `RESOLVE_BENEATH|RESOLVE_IN_ROOT` together, and opens through the same
+  VFS path checks; the `RESOLVE_*` restrictions are not separately enforced.
 - **Namespaces**: `linux.namespaces` entry `pid` enables per-silo local PIDs
   from 1; `getpid`/`gettid`/`getppid`/`fork`/`wait4`/`kill`/`tkill`/`tgkill`
   and process-group calls translate between local and global IDs. Group and
   broadcast signals are refused inside a PID namespace. Network, IPC, user and
   cgroup namespaces, cgroups and seccomp are not enforced; other namespace
   names are carried without further effect.
-- **`io_uring`, `rseq`, `statx`, `openat2`, `waitid`, `getcpu`** and the rest
-  of the table return `ENOSYS`.
+- **`io_uring`, `waitid`, `getcpu`** and the rest of the table return `ENOSYS`.
 
 ## Container namespace (per silo)
 
@@ -165,5 +183,8 @@ normal `[[silos.strates]]` binary.
 - init tests: `cargo test -p init-config -p strate-init --target x86_64-unknown-linux-gnu`
 - Kernel selftest (`linux-abi-test`): a Ring-3 task with `ProcessAbi::Linux`
   runs `getpid`, `socket`+`close`, `brk`, `uname` (checking the `Linux`
-  utsname bytes), `getuid`, `exit_group`. It runs in the selftest ISO after
-  `fork-test` and logs `[linux-abi-test] summary: PASS`.
+  utsname bytes), `getuid`, `rseq` register/busy/unregister, `statx`,
+  `openat2`, `socketpair` I/O, `epoll` wait, `sendmmsg`/`recvmmsg`,
+  `clone(CLONE_VM|CLONE_THREAD)` and `clone3` thread creation, and
+  `exit_group`. It runs in the selftest ISO after `fork-test` and logs
+  `[linux-abi-test] summary: PASS`.

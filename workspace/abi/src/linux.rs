@@ -73,6 +73,8 @@ pub mod nr {
     pub const RECVFROM: u64 = 45;
     pub const SENDMSG: u64 = 46;
     pub const RECVMSG: u64 = 47;
+    pub const RECVMMSG: u64 = 299;
+    pub const SENDMMSG: u64 = 307;
     pub const SHUTDOWN: u64 = 48;
     pub const BIND: u64 = 49;
     pub const LISTEN: u64 = 50;
@@ -147,6 +149,9 @@ pub mod nr {
     pub const GETDENTS64: u64 = 217;
     pub const SET_TID_ADDRESS: u64 = 218;
     pub const CLOCK_GETTIME: u64 = 228;
+    pub const STATX: u64 = 332;
+    pub const RSEQ: u64 = 334;
+    pub const OPENAT2: u64 = 437;
     pub const CLOCK_GETRES: u64 = 229;
     pub const CLOCK_NANOSLEEP: u64 = 230;
     pub const EXIT_GROUP: u64 = 231;
@@ -176,6 +181,9 @@ pub mod nr {
     pub const GETRANDOM: u64 = 318;
     pub const FACCESSAT2: u64 = 439;
     pub const CLONE3: u64 = 435;
+    pub const IO_URING_SETUP: u64 = 425;
+    pub const IO_URING_ENTER: u64 = 426;
+    pub const IO_URING_REGISTER: u64 = 427;
 }
 
 // ── Linux wire structures ────────────────────────────────────────────────────
@@ -320,6 +328,201 @@ pub struct LinuxTimeVal {
     pub tv_sec: i64,
     pub tv_usec: i64,
 }
+
+/// Flags accepted by `SYS_STATX` (Linux `AT_*` subset).
+pub const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+pub const AT_EMPTY_PATH: u64 = 0x1000;
+/// `stx_mask` bits: type/mode/nlink/uid/gid/atime/mtime/ctime/ino/size/blocks.
+pub const STATX_BASIC_STATS: u32 = 0x0000_07ff;
+/// `stx_mask` for `stx_btime` (not filled by this kernel).
+pub const STATX_BTIME: u32 = 0x0000_0800;
+
+/// Linux `struct statx_timestamp` (16 bytes).
+#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, PartialEq, Eq, Default)]
+#[repr(C)]
+pub struct LinuxStatxTimestamp {
+    pub tv_sec: i64,
+    pub tv_nsec: u32,
+    pub __reserved: i32,
+}
+
+/// Linux `struct statx` (256 bytes on x86_64).
+#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, PartialEq, Eq)]
+#[repr(C)]
+pub struct LinuxStatx {
+    pub stx_mask: u32,
+    pub stx_blksize: u32,
+    pub stx_attributes: u64,
+    pub stx_nlink: u32,
+    pub stx_uid: u32,
+    pub stx_gid: u32,
+    pub stx_mode: u16,
+    pub __spare0: u16,
+    pub stx_ino: u64,
+    pub stx_size: u64,
+    pub stx_blocks: u64,
+    pub stx_attributes_mask: u64,
+    pub stx_atime: LinuxStatxTimestamp,
+    pub stx_btime: LinuxStatxTimestamp,
+    pub stx_ctime: LinuxStatxTimestamp,
+    pub stx_mtime: LinuxStatxTimestamp,
+    pub stx_rdev_major: u32,
+    pub stx_rdev_minor: u32,
+    pub stx_dev_major: u32,
+    pub stx_dev_minor: u32,
+    pub stx_mnt_id: u64,
+    pub stx_dio_mem_align: u32,
+    pub stx_dio_offset_align: u32,
+    pub stx_subvol: u64,
+    pub stx_atomic_write_unit_min: u32,
+    pub stx_atomic_write_unit_max: u32,
+    pub stx_atomic_write_segments_max: u32,
+    pub stx_atomic_write_unit_max_opt: u32,
+    pub __spare2: [u32; 1],
+    pub __spare2_pad: u32,
+    pub __spare3: [u64; 8],
+}
+
+impl LinuxStatx {
+    /// Size of the Linux x86_64 `struct statx`.
+    pub const SIZE: usize = core::mem::size_of::<Self>();
+
+    /// Build a statx record from a Strat9 [`FileStat`], filling the basic
+    /// fields this kernel tracks.
+    pub fn from_file_stat(st: &FileStat) -> Self {
+        let stat = LinuxStat::from_file_stat(st);
+        Self {
+            stx_mask: STATX_BASIC_STATS,
+            stx_blksize: stat.st_blksize as u32,
+            stx_attributes: 0,
+            stx_nlink: stat.st_nlink as u32,
+            stx_uid: stat.st_uid,
+            stx_gid: stat.st_gid,
+            stx_mode: stat.st_mode as u16,
+            __spare0: 0,
+            stx_ino: stat.st_ino,
+            stx_size: stat.st_size as u64,
+            stx_blocks: stat.st_blocks as u64,
+            stx_attributes_mask: 0,
+            stx_atime: LinuxStatxTimestamp {
+                tv_sec: stat.st_atime,
+                tv_nsec: stat.st_atime_nsec as u32,
+                __reserved: 0,
+            },
+            stx_btime: LinuxStatxTimestamp::default(),
+            stx_ctime: LinuxStatxTimestamp {
+                tv_sec: stat.st_ctime,
+                tv_nsec: stat.st_ctime_nsec as u32,
+                __reserved: 0,
+            },
+            stx_mtime: LinuxStatxTimestamp {
+                tv_sec: stat.st_mtime,
+                tv_nsec: stat.st_mtime_nsec as u32,
+                __reserved: 0,
+            },
+            stx_rdev_major: dev_major(stat.st_rdev),
+            stx_rdev_minor: dev_minor(stat.st_rdev),
+            stx_dev_major: dev_major(stat.st_dev),
+            stx_dev_minor: dev_minor(stat.st_dev),
+            stx_mnt_id: 0,
+            stx_dio_mem_align: 0,
+            stx_dio_offset_align: 0,
+            stx_subvol: 0,
+            stx_atomic_write_unit_min: 0,
+            stx_atomic_write_unit_max: 0,
+            stx_atomic_write_segments_max: 0,
+            stx_atomic_write_unit_max_opt: 0,
+            __spare2: [0],
+            __spare2_pad: 0,
+            __spare3: [0; 8],
+        }
+    }
+
+    /// Wire bytes of the structure.
+    pub fn wire_bytes(&self) -> &[u8] {
+        IntoBytes::as_bytes(self)
+    }
+}
+
+/// Linux `new_encode_dev` major component.
+fn dev_major(dev: u64) -> u32 {
+    (((dev >> 8) & 0xfff) | ((dev >> 32) & 0xffff_f000)) as u32
+}
+
+/// Linux `new_encode_dev` minor component.
+fn dev_minor(dev: u64) -> u32 {
+    ((dev & 0xff) | ((dev >> 12) & 0xffff_ff00)) as u32
+}
+
+const _: () = assert!(LinuxStatx::SIZE == 256);
+
+/// Linux `struct open_how` (24 bytes) for `SYS_OPENAT2`.
+#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, PartialEq, Eq)]
+#[repr(C)]
+pub struct LinuxOpenHow {
+    pub flags: u64,
+    pub mode: u64,
+    pub resolve: u64,
+}
+pub const LINUX_OPEN_HOW_SIZE: usize = core::mem::size_of::<LinuxOpenHow>();
+const _: () = assert!(LINUX_OPEN_HOW_SIZE == 24);
+/// `RESOLVE_*` flags understood by Linux `openat2`.
+pub const RESOLVE_NO_XDEV: u64 = 0x01;
+pub const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+pub const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+pub const RESOLVE_BENEATH: u64 = 0x08;
+pub const RESOLVE_IN_ROOT: u64 = 0x10;
+pub const RESOLVE_CACHED: u64 = 0x20;
+
+/// Linux `struct clone_args` (88 bytes) for `SYS_CLONE3`.
+#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, PartialEq, Eq, Default)]
+#[repr(C)]
+pub struct LinuxCloneArgs {
+    pub flags: u64,
+    pub pidfd: u64,
+    pub child_tid: u64,
+    pub parent_tid: u64,
+    pub exit_signal: u64,
+    pub stack: u64,
+    pub stack_size: u64,
+    pub tls: u64,
+    pub set_tid: u64,
+    pub set_tid_size: u64,
+    pub cgroup: u64,
+}
+pub const LINUX_CLONE_ARGS_SIZE: usize = core::mem::size_of::<LinuxCloneArgs>();
+const _: () = assert!(LINUX_CLONE_ARGS_SIZE == 88);
+/// Minimum `clone3` size accepted by Linux (`CLONE_ARGS_SIZE_VER0`).
+pub const LINUX_CLONE_ARGS_SIZE_VER0: usize = 64;
+
+/// Linux clone flags shared with `clone`/`clone3`.
+pub const CLONE_VM: u64 = 0x0000_0100;
+pub const CLONE_FS: u64 = 0x0000_0200;
+pub const CLONE_FILES: u64 = 0x0000_0400;
+pub const CLONE_SIGHAND: u64 = 0x0000_0800;
+pub const CLONE_PIDFD: u64 = 0x0000_1000;
+pub const CLONE_PTRACE: u64 = 0x0000_2000;
+pub const CLONE_VFORK: u64 = 0x0000_4000;
+pub const CLONE_PARENT: u64 = 0x0000_8000;
+pub const CLONE_THREAD: u64 = 0x0001_0000;
+pub const CLONE_NEWNS: u64 = 0x0002_0000;
+pub const CLONE_SYSVSEM: u64 = 0x0004_0000;
+pub const CLONE_SETTLS: u64 = 0x0008_0000;
+pub const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+pub const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+pub const CLONE_DETACHED: u64 = 0x0040_0000;
+pub const CLONE_UNTRACED: u64 = 0x0080_0000;
+pub const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+pub const CLONE_NEWCGROUP: u64 = 0x0200_0000;
+pub const CLONE_NEWUTS: u64 = 0x0400_0000;
+pub const CLONE_NEWIPC: u64 = 0x0800_0000;
+pub const CLONE_NEWUSER: u64 = 0x1000_0000;
+pub const CLONE_NEWPID: u64 = 0x2000_0000;
+pub const CLONE_NEWNET: u64 = 0x4000_0000;
+pub const CLONE_IO: u64 = 0x8000_0000;
+
+/// Linux `struct rseq` registration size (32 bytes).
+pub const LINUX_RSEQ_SIZE: usize = 32;
 
 /// Linux `struct linux_dirent64` fixed header length before `d_name`.
 pub const LINUX_DIRENT64_HEADER_LEN: usize = 19;
@@ -991,5 +1194,63 @@ mod tests {
         assert_eq!(parse_ipv4_port("1.2.3.4:65536"), None);
         assert_eq!(parse_ipv4_port("1.2.3:80"), None);
         assert_eq!(parse_ipv4_port("1.2.3.4.5:80"), None);
+    }
+    #[test]
+    fn statx_layout_and_conversion_match_linux() {
+        assert_eq!(LinuxStatx::SIZE, 256);
+        let mut st = FileStat::zeroed();
+        st.st_dev = (8 << 8) | 1;
+        st.st_ino = 77;
+        st.st_mode = 0o100644;
+        st.st_nlink = 2;
+        st.st_uid = 1000;
+        st.st_gid = 1001;
+        st.st_size = 4096;
+        st.st_blksize = 4096;
+        st.st_blocks = 8;
+        st.st_atime = crate::data::TimeSpec::from_nanos(1_500_000_000);
+        st.st_mtime = crate::data::TimeSpec::from_nanos(2_000_000_001);
+        st.st_ctime = crate::data::TimeSpec::from_nanos(3_000_000_002);
+        let sx = LinuxStatx::from_file_stat(&st);
+        assert_eq!(sx.stx_mask, STATX_BASIC_STATS);
+        assert_eq!(sx.stx_ino, 77);
+        assert_eq!(sx.stx_mode, 0o100644);
+        assert_eq!(sx.stx_nlink, 2);
+        assert_eq!(sx.stx_uid, 1000);
+        assert_eq!(sx.stx_gid, 1001);
+        assert_eq!(sx.stx_size, 4096);
+        assert_eq!(sx.stx_blksize, 4096);
+        assert_eq!(sx.stx_blocks, 8);
+        assert_eq!(sx.stx_atime.tv_sec, 1);
+        assert_eq!(sx.stx_atime.tv_nsec, 500_000_000);
+        assert_eq!(sx.stx_mtime.tv_sec, 2);
+        assert_eq!(sx.stx_mtime.tv_nsec, 1);
+        assert_eq!(sx.stx_ctime.tv_sec, 3);
+        assert_eq!(sx.stx_ctime.tv_nsec, 2);
+        assert_eq!(sx.stx_dev_major, 8);
+        assert_eq!(sx.stx_dev_minor, 1);
+        assert_eq!(sx.wire_bytes().len(), 256);
+    }
+
+    #[test]
+    fn open_how_and_clone_args_sizes() {
+        assert_eq!(LINUX_OPEN_HOW_SIZE, 24);
+        assert_eq!(LINUX_CLONE_ARGS_SIZE, 88);
+        assert_eq!(LINUX_CLONE_ARGS_SIZE_VER0, 64);
+        let how = LinuxOpenHow {
+            flags: 0o2000000,
+            mode: 0o755,
+            resolve: RESOLVE_BENEATH,
+        };
+        assert_eq!(how.as_bytes().len(), 24);
+        let args = LinuxCloneArgs {
+            flags: CLONE_VM | CLONE_THREAD,
+            stack: 0x1000,
+            stack_size: 0x2000,
+            ..LinuxCloneArgs::default()
+        };
+        assert_eq!(args.as_bytes().len(), 88);
+        assert_eq!(CLONE_VM, 0x100);
+        assert_eq!(CLONE_THREAD, 0x1_0000);
     }
 }

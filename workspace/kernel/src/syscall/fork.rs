@@ -336,9 +336,7 @@ fn build_child_task(
             // IPC v2 handles are per-process: copy objects/rights/generations
             // and take an extra reference for every inherited EP_RECV entry.
             ipc_v2: crate::sync::SpinLock::new(parent.process.ipc_v2.lock().fork_clone()),
-            linux_sockets: crate::sync::SpinLock::new(
-                parent.process.linux_sockets.lock().clone(),
-            ),
+            linux_sockets: crate::sync::SpinLock::new(parent.process.linux_sockets.lock().clone()),
         }),
         // POSIX: pending signals are NOT inherited by the child.
         pending_signals: SignalSet::new(),
@@ -346,6 +344,7 @@ fn build_child_task(
         blocked_signals: parent_blocked,
         irq_signal_delivery_blocked: AtomicBool::new(false),
         cleanup_on_drop: AtomicBool::new(false),
+        rseq_ptr: AtomicU64::new(0),
         signal_stack: SyncUnsafeCell::new(parent_sigstack),
         itimers: crate::process::timer::ITimers::new(),
         wake_pending: AtomicBool::new(false),

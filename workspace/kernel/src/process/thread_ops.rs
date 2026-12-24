@@ -147,20 +147,103 @@ pub fn reclaim_kernel_user_stack(task: &Arc<Task>) {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct ThreadUserContext {
+    r15: u64,
+    r14: u64,
+    r13: u64,
+    r12: u64,
+    rbp: u64,
+    rbx: u64,
+    r11: u64,
+    r10: u64,
+    r9: u64,
+    r8: u64,
+    rsi: u64,
+    rdi: u64,
+    rdx: u64,
+    rcx: u64,
     entry: u64,
     stack_top: u64,
-    arg0: u64,
     user_cs: u64,
     user_rflags: u64,
     user_ss: u64,
 }
 
+const THREAD_OFF_R15: usize = offset_of!(ThreadUserContext, r15);
+const THREAD_OFF_R14: usize = offset_of!(ThreadUserContext, r14);
+const THREAD_OFF_R13: usize = offset_of!(ThreadUserContext, r13);
+const THREAD_OFF_R12: usize = offset_of!(ThreadUserContext, r12);
+const THREAD_OFF_RBP: usize = offset_of!(ThreadUserContext, rbp);
+const THREAD_OFF_RBX: usize = offset_of!(ThreadUserContext, rbx);
+const THREAD_OFF_R11: usize = offset_of!(ThreadUserContext, r11);
+const THREAD_OFF_R10: usize = offset_of!(ThreadUserContext, r10);
+const THREAD_OFF_R9: usize = offset_of!(ThreadUserContext, r9);
+const THREAD_OFF_R8: usize = offset_of!(ThreadUserContext, r8);
+const THREAD_OFF_RSI: usize = offset_of!(ThreadUserContext, rsi);
+const THREAD_OFF_RDI: usize = offset_of!(ThreadUserContext, rdi);
+const THREAD_OFF_RDX: usize = offset_of!(ThreadUserContext, rdx);
+const THREAD_OFF_RCX: usize = offset_of!(ThreadUserContext, rcx);
 const THREAD_OFF_ENTRY: usize = offset_of!(ThreadUserContext, entry);
 const THREAD_OFF_STACK_TOP: usize = offset_of!(ThreadUserContext, stack_top);
-const THREAD_OFF_ARG0: usize = offset_of!(ThreadUserContext, arg0);
 const THREAD_OFF_USER_CS: usize = offset_of!(ThreadUserContext, user_cs);
 const THREAD_OFF_USER_RFLAGS: usize = offset_of!(ThreadUserContext, user_rflags);
 const THREAD_OFF_USER_SS: usize = offset_of!(ThreadUserContext, user_ss);
+
+impl ThreadUserContext {
+    fn new(
+        entry: u64,
+        stack_top: u64,
+        arg0: u64,
+        user_cs: u64,
+        user_rflags: u64,
+        user_ss: u64,
+    ) -> Self {
+        Self {
+            r15: 0,
+            r14: 0,
+            r13: 0,
+            r12: 0,
+            rbp: 0,
+            rbx: 0,
+            r11: 0,
+            r10: 0,
+            r9: 0,
+            r8: 0,
+            rsi: 0,
+            rdi: arg0,
+            rdx: 0,
+            rcx: 0,
+            entry,
+            stack_top,
+            user_cs,
+            user_rflags,
+            user_ss,
+        }
+    }
+
+    fn from_syscall_frame(frame: &SyscallFrame, child_stack: u64) -> Self {
+        Self {
+            r15: frame.r15,
+            r14: frame.r14,
+            r13: frame.r13,
+            r12: frame.r12,
+            rbp: frame.rbp,
+            rbx: frame.rbx,
+            r11: frame.r11,
+            r10: frame.r10,
+            r9: frame.r9,
+            r8: frame.r8,
+            rsi: frame.rsi,
+            rdi: frame.rdi,
+            rdx: frame.rdx,
+            rcx: frame.rcx,
+            entry: frame.iret_rip,
+            stack_top: child_stack,
+            user_cs: frame.iret_cs,
+            user_rflags: frame.iret_rflags,
+            user_ss: frame.iret_ss,
+        }
+    }
+}
 
 /// Performs the thread child start operation.
 extern "C" fn thread_child_start(ctx_ptr: u64) -> ! {
@@ -178,7 +261,7 @@ extern "C" fn thread_child_start(ctx_ptr: u64) -> ! {
 
 /// Reclaim the Box<ThreadUserContext> stored in a child task's start frame
 /// when the task is aborted before it ever runs.
-fn free_thread_bootstrap_ctx(task: &Task) {
+pub(crate) fn free_thread_bootstrap_ctx(task: &Task) {
     // SAFETY: task was built by build_user_thread_task and has never been
     // scheduled, so its initial frame still holds the raw Box pointer in r13.
     unsafe {
@@ -200,7 +283,7 @@ unsafe extern "C" fn thread_iret_from_ctx(_ctx: *const ThreadUserContext) -> ! {
         // Mask IRQs before touching GS. The user RFLAGS frame re-enables IF.
         "cli",
         "mov rsi, rdi",
-        // Build iret frame: SS, RSP, RFLAGS, CS, RIP
+        // Build iret frame FIRST (SS, RSP, RFLAGS, CS, RIP).
         "mov r8, [rsi + {off_user_ss}]",
         "push r8",
         "mov r8, [rsi + {off_stack_top}]",
@@ -211,15 +294,40 @@ unsafe extern "C" fn thread_iret_from_ctx(_ctx: *const ThreadUserContext) -> ! {
         "push r8",
         "mov r8, [rsi + {off_entry}]",
         "push r8",
-        // Argument convention for userspace entry: rdi = arg0
-        "mov rdi, [rsi + {off_arg0}]",
-        // Child thread returns 0 if entry routine ever reads rax.
+        // Restore all general-purpose registers; child return value is 0.
+        "mov r15, [rsi + {off_r15}]",
+        "mov r14, [rsi + {off_r14}]",
+        "mov r13, [rsi + {off_r13}]",
+        "mov r12, [rsi + {off_r12}]",
+        "mov rbp, [rsi + {off_rbp}]",
+        "mov rbx, [rsi + {off_rbx}]",
+        "mov r11, [rsi + {off_r11}]",
+        "mov r10, [rsi + {off_r10}]",
+        "mov r9,  [rsi + {off_r9}]",
+        "mov r8,  [rsi + {off_r8}]",
+        "mov rdx, [rsi + {off_rdx}]",
+        "mov rcx, [rsi + {off_rcx}]",
+        "mov rdi, [rsi + {off_rdi}]",
         "xor rax, rax",
+        "mov rsi, [rsi + {off_rsi}]",
         "swapgs",
         "iretq",
+        off_r15 = const THREAD_OFF_R15,
+        off_r14 = const THREAD_OFF_R14,
+        off_r13 = const THREAD_OFF_R13,
+        off_r12 = const THREAD_OFF_R12,
+        off_rbp = const THREAD_OFF_RBP,
+        off_rbx = const THREAD_OFF_RBX,
+        off_r11 = const THREAD_OFF_R11,
+        off_r10 = const THREAD_OFF_R10,
+        off_r9 = const THREAD_OFF_R9,
+        off_r8 = const THREAD_OFF_R8,
+        off_rsi = const THREAD_OFF_RSI,
+        off_rdi = const THREAD_OFF_RDI,
+        off_rdx = const THREAD_OFF_RDX,
+        off_rcx = const THREAD_OFF_RCX,
         off_entry = const THREAD_OFF_ENTRY,
         off_stack_top = const THREAD_OFF_STACK_TOP,
-        off_arg0 = const THREAD_OFF_ARG0,
         off_user_cs = const THREAD_OFF_USER_CS,
         off_user_rflags = const THREAD_OFF_USER_RFLAGS,
         off_user_ss = const THREAD_OFF_USER_SS,
@@ -227,10 +335,6 @@ unsafe extern "C" fn thread_iret_from_ctx(_ctx: *const ThreadUserContext) -> ! {
 }
 
 /// RISC-V variant: enter U-mode with `sret`.
-///
-/// `user_cs` / `user_ss` are x86 segment selectors with no RISC-V
-/// equivalent and are ignored; the x86 RFLAGS IF bit is mapped onto
-/// `sstatus.SPIE`.
 #[cfg(target_arch = "riscv64")]
 #[unsafe(naked)]
 unsafe extern "C" fn thread_iret_from_ctx(_ctx: *const ThreadUserContext) -> ! {
@@ -248,18 +352,16 @@ unsafe extern "C" fn thread_iret_from_ctx(_ctx: *const ThreadUserContext) -> ! {
         "and t1, t1, t2",
         "or t1, t1, t0",
         "csrw sstatus, t1",
-        // No interrupt window between here and sret: SIE is cleared and
-        // sret itself restores it from SPIE in U-mode.
         "csrci sstatus, 0x2",
         "ld t1, {off_entry}(a0)",
         "csrw sepc, t1",
-        "ld t1, {off_arg0}(a0)",
         "ld sp, {off_stack_top}(a0)",
+        "ld t1, {off_rdi}(a0)",
         "mv a0, t1",
         "sret",
         off_entry = const THREAD_OFF_ENTRY,
         off_stack_top = const THREAD_OFF_STACK_TOP,
-        off_arg0 = const THREAD_OFF_ARG0,
+        off_rdi = const THREAD_OFF_RDI,
         off_user_rflags = const THREAD_OFF_USER_RFLAGS,
     );
 }
@@ -319,7 +421,7 @@ fn build_user_thread_task(
         r9: 0,
         r8: 0,
         rsi: 0,
-        rdi: bootstrap_ctx.arg0,
+        rdi: bootstrap_ctx.rdi,
         rdx: 0,
         rcx: bootstrap_ctx.entry,
         rax: 0,
@@ -358,6 +460,7 @@ fn build_user_thread_task(
         blocked_signals: parent.blocked_signals.clone(),
         irq_signal_delivery_blocked: core::sync::atomic::AtomicBool::new(false),
         cleanup_on_drop: core::sync::atomic::AtomicBool::new(false),
+        rseq_ptr: core::sync::atomic::AtomicU64::new(0),
         signal_stack: SyncUnsafeCell::new(None),
         itimers: crate::process::timer::ITimers::new(),
         wake_pending: core::sync::atomic::AtomicBool::new(false),
@@ -460,19 +563,50 @@ pub fn create_user_thread(
     }
 
     let user_rflags = sanitize_user_rflags(entry_ctx.rflags);
-    let user_ctx = Box::new(ThreadUserContext {
+    let user_ctx = Box::new(ThreadUserContext::new(
         entry,
         stack_top,
         arg0,
-        user_cs: entry_ctx.cs,
+        entry_ctx.cs,
         user_rflags,
-        user_ss: entry_ctx.ss,
-    });
+        entry_ctx.ss,
+    ));
 
     let child = build_user_thread_task(&parent, user_ctx, tls_base)?;
     if let Err(error) = crate::silo::add_child_task_to_silo(parent.id, child.clone()) {
         free_thread_bootstrap_ctx(&child);
         return Err(error);
+    }
+    Ok(child)
+}
+
+/// Build a Linux `clone(CLONE_VM|CLONE_THREAD)` child that resumes the
+/// parent's syscall-return RIP with `child_stack` as RSP, RAX=0, and the
+/// parent's GPRs (Linux clone child contract). The child shares `parent`'s
+/// `Process` (address space, fd table, signal actions).
+pub fn create_clone_thread_task(
+    parent: &Arc<Task>,
+    frame: &SyscallFrame,
+    child_stack: u64,
+    tls_base: Option<u64>,
+    child_tid_clear_ptr: u64,
+) -> Result<Arc<Task>, SyscallError> {
+    if child_stack == 0 || child_stack >= USER_TOP_EXCLUSIVE || (child_stack & 0x7) != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let expected_cs = crate::arch::x86_64::gdt::user_code_selector().0 as u64;
+    let expected_ss = crate::arch::x86_64::gdt::user_data_selector().0 as u64;
+    if frame.iret_cs != expected_cs || frame.iret_ss != expected_ss {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let mut ctx = ThreadUserContext::from_syscall_frame(frame, child_stack);
+    ctx.user_rflags = sanitize_user_rflags(ctx.user_rflags);
+    let effective_tls = tls_base.unwrap_or_else(|| parent.user_fs_base.load(Ordering::Relaxed));
+    let child = build_user_thread_task(parent, Box::new(ctx), effective_tls)?;
+    if child_tid_clear_ptr != 0 {
+        child
+            .clear_child_tid
+            .store(child_tid_clear_ptr, Ordering::Relaxed);
     }
     Ok(child)
 }
@@ -561,14 +695,14 @@ fn create_user_thread_inner(
     if entry_ctx.cs != expected_cs || entry_ctx.ss != expected_ss {
         return Err(SyscallError::InvalidArgument);
     }
-    let user_ctx = Box::new(ThreadUserContext {
+    let user_ctx = Box::new(ThreadUserContext::new(
         entry,
         stack_top,
         arg0,
-        user_cs: entry_ctx.cs,
-        user_rflags: sanitize_user_rflags(entry_ctx.rflags),
-        user_ss: entry_ctx.ss,
-    });
+        entry_ctx.cs,
+        sanitize_user_rflags(entry_ctx.rflags),
+        entry_ctx.ss,
+    ));
     build_user_thread_task(parent, user_ctx, tls_base)
 }
 

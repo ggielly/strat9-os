@@ -173,6 +173,7 @@ pub fn create_user_test_task() {
         blocked_signals: super::signal::SignalSet::new(),
         irq_signal_delivery_blocked: core::sync::atomic::AtomicBool::new(false),
         cleanup_on_drop: core::sync::atomic::AtomicBool::new(false),
+        rseq_ptr: core::sync::atomic::AtomicU64::new(0),
         signal_stack: SyncUnsafeCell::new(None),
         itimers: super::timer::ITimers::new(),
         wake_pending: core::sync::atomic::AtomicBool::new(false),

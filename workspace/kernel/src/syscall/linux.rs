@@ -34,11 +34,12 @@
 //! return `-ENOSYS`; nothing falls back to the native dispatcher, whose
 //! numbers overlap (`read` is 0 on Linux, `SYS_NULL` on Strat9).
 //!
-//! Covered today: file I/O and metadata, virtio/VFS paths, memory (`mmap`,
-//! `brk`, ...), process lifecycle (`fork`, `execve`, `wait4`, groups,
-//! credentials), signals, futexes, timers, TLS. Not covered: BSD sockets
-//! (the `/net` scheme and its userspace shim live in `musl-compat`), kernel
-//! threads via `clone(CLONE_VM)`, `io_uring`/`aio` and `rseq`.
+//! Covered today: file I/O and metadata (`statx`, `openat2`), memory (`mmap`,
+//! `brk`, ...), process lifecycle (`fork`, `clone`/`clone3` threads, `execve`,
+//! `wait4`, groups, credentials), signals, futexes, timers, TLS, `rseq`, and
+//! BSD sockets over `/net` with `sendmsg`/`recvmsg`/`sendmmsg`/`recvmmsg` and
+//! epoll. Not covered: `io_uring`/`aio`, SCM_RIGHTS and full `AF_UNIX` path
+//! binding.
 
 use super::{error::SyscallError, SyscallFrame};
 use crate::{
@@ -51,8 +52,9 @@ use alloc::{string::String, vec::Vec};
 use strat9_abi::{
     flag::posix_oflags_to_strat9,
     linux::{
-        self as labi, dirent64_reclen, nr, strat9_open_flags_to_linux, write_dirent64, LinuxStat,
-        LinuxTimeVal, LinuxUtsName,
+        self as labi, dirent64_reclen, nr, strat9_open_flags_to_linux, write_dirent64,
+        LinuxCloneArgs, LinuxStat, LinuxStatx, LinuxTimeVal, LinuxUtsName, LINUX_CLONE_ARGS_SIZE,
+        LINUX_CLONE_ARGS_SIZE_VER0, LINUX_OPEN_HOW_SIZE, LINUX_RSEQ_SIZE,
     },
 };
 
@@ -62,9 +64,6 @@ const MAX_IOV: usize = 1024;
 const O_CLOEXEC: u32 = 0o2000000;
 /// Linux `MAP_ANONYMOUS` (shared with Strat9 so the call can pass it through).
 const LINUX_MAP_ANONYMOUS: u32 = labi::MAP_ANONYMOUS;
-/// Linux `CLONE_VM`; set only by `clone(2)` thread creation.
-const CLONE_VM: u64 = 0x0000_0100;
-
 /// Dispatches one Linux x86_64 syscall using the register frame.
 ///
 /// The caller (`__strat9_syscall_dispatch`) has already selected this path
@@ -85,6 +84,7 @@ pub fn dispatch(frame: &mut SyscallFrame) -> Result<u64, SyscallError> {
         nr::WRITE => linux_write_one(a1 as u32, a2, a3),
         nr::OPEN => linux_open(a1, a2),
         nr::OPENAT => linux_openat(a1, a2, a3),
+        nr::OPENAT2 => linux_openat2(a1, a2, a3, a4),
         nr::CLOSE => match super::linux_socket::close_if_socket(a1 as u32) {
             Some(result) => result,
             None => vfs::sys_close(a1 as u32),
@@ -97,6 +97,7 @@ pub fn dispatch(frame: &mut SyscallFrame) -> Result<u64, SyscallError> {
         nr::STAT | nr::LSTAT => linux_stat_path(a1, a2),
         nr::FSTAT => linux_fstat(a1 as u32, a2),
         nr::NEWFSTATAT => linux_fstatat(a1, a2, a3),
+        nr::STATX => linux_statx(a1, a2, a3, a4, a5),
         nr::POLL | nr::PPOLL => super::linux_socket::sys_poll(a1, a2, a3),
         nr::FCNTL => linux_fcntl(a1, a2, a3),
         nr::FLOCK => Ok(0),
@@ -133,10 +134,10 @@ pub fn dispatch(frame: &mut SyscallFrame) -> Result<u64, SyscallError> {
         }
         nr::FACCESSAT | nr::FACCESSAT2 => {
             let path = read_path(a2)?;
-            vfs::sys_faccessat(a1, a2, path.len() as u64, a3, 0)
+            vfs::sys_faccessat(linux_dirfd(a1), a2, path.len() as u64, a3, 0)
         }
         nr::UTIMENSAT => {
-            if a1 != AT_FDCWD as u64 {
+            if linux_dirfd(a1) != AT_FDCWD as u64 {
                 return Err(SyscallError::NotSupported);
             }
             let path = read_path(a2)?;
@@ -182,6 +183,8 @@ pub fn dispatch(frame: &mut SyscallFrame) -> Result<u64, SyscallError> {
         nr::SOCKETPAIR => super::linux_socket::sys_socketpair(a1, a2, a3, a4),
         nr::SENDMSG => super::linux_socket::sys_sendmsg(a1, a2, a3),
         nr::RECVMSG => super::linux_socket::sys_recvmsg(a1, a2, a3),
+        nr::SENDMMSG => super::linux_socket::sys_sendmmsg(a1, a2, a3 as u32, a4 as u32),
+        nr::RECVMMSG => super::linux_socket::sys_recvmmsg(a1, a2, a3 as u32, a4 as u32, a5),
         nr::EPOLL_CREATE => super::linux_socket::sys_epoll_create(a1),
         nr::EPOLL_CREATE1 => super::linux_socket::sys_epoll_create1(a1),
         nr::EPOLL_CTL => super::linux_socket::sys_epoll_ctl(a1, a2, a3, a4),
@@ -228,9 +231,10 @@ pub fn dispatch(frame: &mut SyscallFrame) -> Result<u64, SyscallError> {
         nr::GET_ROBUST_LIST => super::robust_list::sys_get_robust_list(a1 as i64, a2, a3),
         nr::FORK | nr::VFORK => linux_fork(frame),
         nr::CLONE => linux_clone(frame, a1, a2, a3, a4, a5),
-        nr::CLONE3 => Err(SyscallError::NotImplemented),
+        nr::CLONE3 => linux_clone3(frame, a1, a2),
         nr::EXECVE => super::exec::sys_execve(frame, a1, a2, a3),
-        nr::EXIT | nr::EXIT_GROUP => crate::process::scheduler::exit_current_task(a1 as i32),
+        nr::EXIT => crate::process::scheduler::exit_current_task(a1 as i32),
+        nr::EXIT_GROUP => super::process::sys_exit_group(a1),
         nr::WAIT4 => linux_wait4(a1 as i64, a2, a3, a4),
         nr::KILL => linux_kill(a1 as i64, a2 as u32),
         nr::TKILL => linux_tkill(a1, a2),
@@ -263,6 +267,7 @@ pub fn dispatch(frame: &mut SyscallFrame) -> Result<u64, SyscallError> {
         }
         nr::NANOSLEEP => super::time::sys_nanosleep(a1, a2),
         nr::CLOCK_GETTIME => super::time::sys_clock_gettime(a1 as u32, a2),
+        nr::RSEQ => linux_rseq(a1, a2, a3, a4),
         nr::CLOCK_GETRES => linux_clock_getres(a1 as u32, a2),
         nr::CLOCK_NANOSLEEP => super::time::sys_clock_nanosleep(a1 as u32, a2 as i32, a3, a4),
         nr::GETRANDOM => super::random::sys_getrandom(a1, a2 as usize, a3 as u32),
@@ -310,11 +315,141 @@ fn linux_open(path_ptr: u64, linux_flags: u64) -> Result<u64, SyscallError> {
 fn linux_openat(dir_fd: u64, path_ptr: u64, linux_flags: u64) -> Result<u64, SyscallError> {
     let path = read_path(path_ptr)?;
     let flags = posix_oflags_to_strat9(linux_flags as u32);
-    let fd = vfs::open_at(dir_fd, &path, flags)?;
+    let fd = vfs::open_at(linux_dirfd(dir_fd), &path, flags)?;
     if (linux_flags as u32) & O_CLOEXEC != 0 {
         set_cloexec(fd)?;
     }
     Ok(fd as u64)
+}
+
+/// Normalize a Linux `dirfd` register argument (which may be zero-extended
+/// 32-bit `-100` or sign-extended) to the kernel's 64-bit `AT_FDCWD` sentinel.
+#[inline]
+fn linux_dirfd(arg: u64) -> u64 {
+    (arg as u32 as i32 as i64) as u64
+}
+
+#[inline]
+fn le_u64(raw: &[u8], off: usize) -> Option<u64> {
+    raw.get(off..off + 8)
+        .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+}
+
+fn linux_openat2(dir_fd: u64, path_ptr: u64, how_ptr: u64, size: u64) -> Result<u64, SyscallError> {
+    let size_usize = usize::try_from(size).map_err(|_| SyscallError::InvalidArgument)?;
+    if size_usize < LINUX_OPEN_HOW_SIZE || size_usize > 4096 || how_ptr == 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let raw = UserSliceRead::new(how_ptr, LINUX_OPEN_HOW_SIZE)?.read_to_vec()?;
+    let flags = le_u64(&raw, 0).ok_or(SyscallError::Fault)?;
+    let mode = le_u64(&raw, 8).ok_or(SyscallError::Fault)?;
+    let resolve = le_u64(&raw, 16).ok_or(SyscallError::Fault)?;
+
+    const O_CREAT: u64 = 0o100;
+    const O_EXCL: u64 = 0o200;
+    const O_NOCTTY: u64 = 0o400;
+    const O_TRUNC: u64 = 0o1000;
+    const O_APPEND: u64 = 0o2000;
+    const O_NONBLOCK: u64 = 0o4000;
+    const O_DSYNC: u64 = 0o10000;
+    const O_DIRECT: u64 = 0o40000;
+    const O_LARGEFILE: u64 = 0o100000;
+    const O_DIRECTORY: u64 = 0o200000;
+    const O_NOFOLLOW: u64 = 0o400000;
+    const O_NOATIME: u64 = 0o1000000;
+    const O_CLOEXEC_U64: u64 = 0o2000000;
+    const O_SYNC_BITS: u64 = 0o4010000;
+    const O_PATH: u64 = 0o10000000;
+    const KNOWN_FLAGS: u64 = 0o3
+        | O_CREAT
+        | O_EXCL
+        | O_NOCTTY
+        | O_TRUNC
+        | O_APPEND
+        | O_NONBLOCK
+        | O_DSYNC
+        | O_DIRECT
+        | O_LARGEFILE
+        | O_DIRECTORY
+        | O_NOFOLLOW
+        | O_NOATIME
+        | O_CLOEXEC_U64
+        | O_SYNC_BITS
+        | O_PATH;
+    if flags & !KNOWN_FLAGS != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    if (flags & O_CREAT) == 0 && mode != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    if mode & !0o7777 != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let resolve_known = labi::RESOLVE_NO_XDEV
+        | labi::RESOLVE_NO_MAGICLINKS
+        | labi::RESOLVE_NO_SYMLINKS
+        | labi::RESOLVE_BENEATH
+        | labi::RESOLVE_IN_ROOT
+        | labi::RESOLVE_CACHED;
+    if resolve & !resolve_known != 0
+        || (resolve & labi::RESOLVE_BENEATH != 0 && resolve & labi::RESOLVE_IN_ROOT != 0)
+    {
+        return Err(SyscallError::InvalidArgument);
+    }
+
+    let path = read_path(path_ptr)?;
+    let converted = posix_oflags_to_strat9(flags as u32);
+    let fd = vfs::open_at(linux_dirfd(dir_fd), &path, converted)?;
+    if flags & O_CREAT != 0 && mode != 0 {
+        let _ = vfs::sys_fchmod(fd, mode & 0o7777);
+    }
+    if flags & O_CLOEXEC_U64 != 0 {
+        set_cloexec(fd)?;
+    }
+    Ok(fd as u64)
+}
+
+fn linux_statx(
+    dir_fd: u64,
+    path_ptr: u64,
+    flags: u64,
+    _mask: u64,
+    statx_ptr: u64,
+) -> Result<u64, SyscallError> {
+    if statx_ptr == 0 {
+        return Err(SyscallError::Fault);
+    }
+    const AT_NO_AUTOMOUNT: u64 = 0x800;
+    const AT_STATX_SYNC_TYPE: u64 = 0x6000;
+    let allowed =
+        labi::AT_SYMLINK_NOFOLLOW | labi::AT_EMPTY_PATH | AT_NO_AUTOMOUNT | AT_STATX_SYNC_TYPE;
+    if flags & !allowed != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let path = read_path(path_ptr)?;
+    let dir = linux_dirfd(dir_fd);
+    let st = if path.is_empty() && flags & labi::AT_EMPTY_PATH != 0 {
+        if dir == AT_FDCWD as u64 {
+            vfs::fstat_at(AT_FDCWD as u64, ".")?
+        } else {
+            let fd = u32::try_from(dir).map_err(|_| SyscallError::BadHandle)?;
+            if super::linux_socket::is_socket(fd) {
+                let mut st = crate::vfs::FileStat::zeroed();
+                st.st_mode = 0o140000 | 0o777;
+                st.st_nlink = 1;
+                st
+            } else {
+                vfs::fstat(fd)?
+            }
+        }
+    } else if path.is_empty() && flags & labi::AT_EMPTY_PATH == 0 {
+        return Err(SyscallError::NotFound);
+    } else {
+        vfs::fstat_at(dir, &path)?
+    };
+    let statx = LinuxStatx::from_file_stat(&st);
+    UserSliceWrite::new(statx_ptr, LinuxStatx::SIZE)?.copy_from(statx.wire_bytes());
+    Ok(0)
 }
 
 fn linux_one_path(
@@ -394,7 +529,7 @@ fn linux_fstat(fd: u32, stat_ptr: u64) -> Result<u64, SyscallError> {
 
 fn linux_fstatat(dir_fd: u64, path_ptr: u64, stat_ptr: u64) -> Result<u64, SyscallError> {
     let path = read_path(path_ptr)?;
-    let st = vfs::fstat_at(dir_fd, &path)?;
+    let st = vfs::fstat_at(linux_dirfd(dir_fd), &path)?;
     write_linux_stat(stat_ptr, &st)
 }
 
@@ -526,7 +661,7 @@ fn localize_global_pid(global: u64) -> u64 {
 }
 
 fn linux_getpid() -> Result<u64, SyscallError> {
-    if let Some(local) = crate::silo::local_pid_for_current_task() {
+    if let Some(local) = crate::silo::local_pid_for_current_tgid() {
         Ok(local as u64)
     } else {
         super::process::sys_getpid()
@@ -599,14 +734,31 @@ fn linux_kill(pid: i64, signal: u32) -> Result<u64, SyscallError> {
     }
 }
 
+fn translate_local_tid(tid: u64) -> Result<u64, SyscallError> {
+    if tid == 0 {
+        return Ok(0);
+    }
+    let local = u32::try_from(tid).map_err(|_| SyscallError::InvalidArgument)?;
+    crate::silo::global_tid_for_local_pid(local)
+        .map(|global| global as u64)
+        .ok_or(SyscallError::NoSuchProcess)
+}
+
 fn linux_tkill(tid: u64, signal: u64) -> Result<u64, SyscallError> {
-    let global = translate_local_pid(tid).map_err(|_| SyscallError::NoSuchProcess)?;
-    super::process::sys_tgkill(global, global, signal)
+    let global_tid = translate_local_tid(tid).map_err(|_| SyscallError::NoSuchProcess)?;
+    let global_tgid = current_global_tgid();
+    super::process::sys_tgkill(global_tgid, global_tid, signal)
+}
+
+fn current_global_tgid() -> u64 {
+    current_task_clone()
+        .map(|task| task.tgid as u64)
+        .unwrap_or(0)
 }
 
 fn linux_tgkill(tgid: u64, tid: u64, signal: u64) -> Result<u64, SyscallError> {
     let global_tgid = translate_local_pid(tgid).map_err(|_| SyscallError::NoSuchProcess)?;
-    let global_tid = translate_local_pid(tid).map_err(|_| SyscallError::NoSuchProcess)?;
+    let global_tid = translate_local_tid(tid).map_err(|_| SyscallError::NoSuchProcess)?;
     super::process::sys_tgkill(global_tgid, global_tid, signal)
 }
 
@@ -631,19 +783,188 @@ fn linux_uname(uts_ptr: u64) -> Result<u64, SyscallError> {
 fn linux_clone(
     frame: &mut SyscallFrame,
     flags: u64,
-    _stack: u64,
-    _parent_tid: u64,
-    _child_tid: u64,
-    _tls: u64,
+    stack: u64,
+    parent_tid: u64,
+    child_tid: u64,
+    tls: u64,
 ) -> Result<u64, SyscallError> {
-    // A clone without CLONE_VM is a fork-like process creation. Thread
-    // creation (CLONE_VM) needs a user stack/trampoline contract the Linux
-    // personality does not implement yet: report ENOSYS so libc can fall
-    // back or fail cleanly instead of corrupting the shared address space.
-    if flags & CLONE_VM != 0 {
+    let parent = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    // A clone without CLONE_VM is a fork-like process creation.
+    if flags & labi::CLONE_VM == 0 {
+        let result = super::fork::sys_fork(frame)?;
+        if flags & labi::CLONE_PARENT_SETTID != 0 {
+            if parent_tid == 0 {
+                return Err(SyscallError::Fault);
+            }
+            let tid = result.child_pid as u32;
+            UserSliceWrite::new(parent_tid, 4)?.copy_from(&tid.to_ne_bytes());
+        }
+        return Ok(localize_global_pid(result.child_pid as u64));
+    }
+
+    if parent.is_kernel() {
+        return Err(SyscallError::PermissionDenied);
+    }
+    let supported = labi::CLONE_VM
+        | labi::CLONE_FS
+        | labi::CLONE_FILES
+        | labi::CLONE_SIGHAND
+        | labi::CLONE_THREAD
+        | labi::CLONE_SYSVSEM
+        | labi::CLONE_SETTLS
+        | labi::CLONE_PARENT_SETTID
+        | labi::CLONE_CHILD_SETTID
+        | labi::CLONE_CHILD_CLEARTID
+        | labi::CLONE_DETACHED
+        | labi::CLONE_UNTRACED
+        | labi::CLONE_PARENT;
+    let unsupported_ns = labi::CLONE_NEWNS
+        | labi::CLONE_NEWCGROUP
+        | labi::CLONE_NEWUTS
+        | labi::CLONE_NEWIPC
+        | labi::CLONE_NEWUSER
+        | labi::CLONE_NEWPID
+        | labi::CLONE_NEWNET
+        | labi::CLONE_IO
+        | labi::CLONE_PIDFD;
+    if flags & !(supported | unsupported_ns) != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    if flags & unsupported_ns != 0 {
         return Err(SyscallError::NotImplemented);
     }
-    linux_fork(frame)
+    // Shared-VM clone is implemented for threads sharing this process.
+    if flags & labi::CLONE_THREAD == 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    if stack == 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let clear_ptr = if flags & labi::CLONE_CHILD_CLEARTID != 0 {
+        if child_tid == 0 {
+            return Err(SyscallError::Fault);
+        }
+        let _ = UserSliceWrite::new(child_tid, 4)?;
+        child_tid
+    } else {
+        0
+    };
+    if flags & labi::CLONE_PARENT_SETTID != 0 {
+        if parent_tid == 0 {
+            return Err(SyscallError::Fault);
+        }
+        let _ = UserSliceWrite::new(parent_tid, 4)?;
+    }
+    if flags & labi::CLONE_CHILD_SETTID != 0 {
+        if child_tid == 0 {
+            return Err(SyscallError::Fault);
+        }
+        let _ = UserSliceWrite::new(child_tid, 4)?;
+    }
+    let tls_base = if flags & labi::CLONE_SETTLS != 0 {
+        Some(tls)
+    } else {
+        None
+    };
+    let child = crate::process::thread_ops::create_clone_thread_task(
+        &parent, frame, stack, tls_base, clear_ptr,
+    )?;
+    let tid_value = child.tid;
+    if flags & labi::CLONE_PARENT_SETTID != 0 {
+        UserSliceWrite::new(parent_tid, 4)?.copy_from(&tid_value.to_ne_bytes());
+    }
+    if flags & labi::CLONE_CHILD_SETTID != 0 {
+        UserSliceWrite::new(child_tid, 4)?.copy_from(&tid_value.to_ne_bytes());
+    }
+    if let Err(error) = crate::silo::add_child_task_to_silo(parent.id, child.clone()) {
+        crate::process::thread_ops::free_thread_bootstrap_ctx(&child);
+        return Err(error);
+    }
+    Ok(tid_value as u64)
+}
+
+fn linux_clone3(frame: &mut SyscallFrame, args_ptr: u64, size: u64) -> Result<u64, SyscallError> {
+    let size_usize = usize::try_from(size).map_err(|_| SyscallError::InvalidArgument)?;
+    if args_ptr == 0 {
+        return Err(SyscallError::Fault);
+    }
+    if size_usize < LINUX_CLONE_ARGS_SIZE_VER0 || size_usize > 4096 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let copy_len = core::cmp::min(size_usize, LINUX_CLONE_ARGS_SIZE);
+    let raw = UserSliceRead::new(args_ptr, copy_len)?.read_to_vec()?;
+    let field = |off: usize| le_u64(&raw, off).unwrap_or(0);
+    let args = LinuxCloneArgs {
+        flags: field(0),
+        pidfd: field(8),
+        child_tid: field(16),
+        parent_tid: field(24),
+        exit_signal: field(32),
+        stack: field(40),
+        stack_size: field(48),
+        tls: field(56),
+        set_tid: field(64),
+        set_tid_size: field(72),
+        cgroup: field(80),
+    };
+    if args.set_tid != 0 || args.set_tid_size != 0 || args.cgroup != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    if args.flags & labi::CLONE_PIDFD != 0 {
+        return Err(SyscallError::NotImplemented);
+    }
+    let child_stack = if args.stack != 0 {
+        if args.stack_size == 0 {
+            return Err(SyscallError::InvalidArgument);
+        }
+        args.stack
+            .checked_add(args.stack_size)
+            .ok_or(SyscallError::InvalidArgument)?
+    } else if args.stack_size != 0 {
+        return Err(SyscallError::InvalidArgument);
+    } else {
+        0
+    };
+    linux_clone(
+        frame,
+        args.flags,
+        child_stack,
+        args.parent_tid,
+        args.child_tid,
+        args.tls,
+    )
+}
+
+fn linux_rseq(ptr: u64, len: u64, flags: u64, sig: u64) -> Result<u64, SyscallError> {
+    let task = current_task_clone().ok_or(SyscallError::Fault)?;
+    if ptr == 0 {
+        if len == 0 && flags == 0 && sig == 0 {
+            task.rseq_ptr
+                .store(0, core::sync::atomic::Ordering::Release);
+            return Ok(0);
+        }
+        return Err(SyscallError::InvalidArgument);
+    }
+    if len != LINUX_RSEQ_SIZE as u64 || flags != 0 || sig != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    if (ptr & 0x1f) != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    if task.rseq_ptr.load(core::sync::atomic::Ordering::Acquire) != 0 {
+        return Err(SyscallError::Busy);
+    }
+    if ptr >= crate::memory::userslice::USER_SPACE_END {
+        return Err(SyscallError::Fault);
+    }
+    let cpu = crate::arch::percpu::current_cpu_index() as u32;
+    let mut cpu_ids = [0u8; 8];
+    cpu_ids[0..4].copy_from_slice(&cpu.to_le_bytes());
+    cpu_ids[4..8].copy_from_slice(&cpu.to_le_bytes());
+    UserSliceWrite::new(ptr, cpu_ids.len())?.copy_from(&cpu_ids);
+    task.rseq_ptr
+        .store(ptr, core::sync::atomic::Ordering::Release);
+    Ok(0)
 }
 
 fn linux_wait4(

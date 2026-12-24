@@ -1944,6 +1944,37 @@ pub fn local_pid_for_current_task() -> Option<u32> {
     local_pid_for_task(task.id)
 }
 
+/// Local PID of the current thread group leader (what `getpid(2)` returns
+/// inside a PID namespace, even from a non-leader thread).
+pub fn local_pid_for_current_tgid() -> Option<u32> {
+    let task = current_task_clone()?;
+    let leader_id = crate::process::get_task_id_by_pid(task.tgid).unwrap_or(task.id);
+    local_pid_for_task(leader_id)
+}
+
+/// Global TID for a local PID in the current task's PID namespace.
+pub fn global_tid_for_local_pid(local_pid: crate::process::Pid) -> Option<crate::process::Tid> {
+    let Some(task) = current_task_clone() else {
+        return Some(local_pid);
+    };
+    let mgr = SILO_MANAGER.lock();
+    let Some(silo_id) = mgr.silo_for_task(task.id) else {
+        return Some(local_pid);
+    };
+    let Ok(silo) = mgr.get(silo_id) else {
+        return Some(local_pid);
+    };
+    if !silo.pid_namespace {
+        return Some(local_pid);
+    }
+    let task_id = silo
+        .ns_pids
+        .iter()
+        .find(|(pid, _)| *pid == local_pid)
+        .map(|(_, tid)| *tid)?;
+    crate::process::get_task_by_id(task_id).map(|task| task.tid)
+}
+
 /// Local PID for a global PID in the current task's PID namespace.
 pub fn local_pid_for_global_pid(global_pid: crate::process::Pid) -> Option<u32> {
     let task_id = crate::process::get_task_id_by_pid(global_pid)?;
@@ -1977,11 +2008,12 @@ pub fn global_pid_for_local_pid(local_pid: crate::process::Pid) -> Option<crate:
 /// parent is outside the silo, e.g. for container PID 1).
 pub fn local_ppid_for_current_task() -> Option<u32> {
     let task = current_task_clone()?;
-    let local = local_pid_for_task(task.id)?;
+    let leader_id = crate::process::get_task_id_by_pid(task.tgid).unwrap_or(task.id);
+    let local = local_pid_for_task(leader_id)?;
     if local == 0 {
         return None;
     }
-    let parent_id = crate::process::get_parent_id(task.id)?;
+    let parent_id = crate::process::get_parent_id(leader_id)?;
     let mgr = SILO_MANAGER.lock();
     let silo_id = mgr.silo_for_task(task.id)?;
     let silo = mgr.get(silo_id).ok()?;
@@ -3253,10 +3285,8 @@ pub fn sys_silo_set_launch(handle: u64, launch_ptr: u64) -> Result<u64, SyscallE
     let rootfs = read_launch_path(field(6), field(7))?;
     let hostname = read_launch_name(field(8), field(9))?;
     let domainname = read_launch_name(field(10), field(11))?;
-    let launch_uid =
-        u32::try_from(field(12)).map_err(|_| SyscallError::InvalidArgument)?;
-    let launch_gid =
-        u32::try_from(field(13)).map_err(|_| SyscallError::InvalidArgument)?;
+    let launch_uid = u32::try_from(field(12)).map_err(|_| SyscallError::InvalidArgument)?;
+    let launch_gid = u32::try_from(field(13)).map_err(|_| SyscallError::InvalidArgument)?;
     let root_flags = field(16);
     if root_flags & !1 != 0 {
         return Err(SyscallError::InvalidArgument);
