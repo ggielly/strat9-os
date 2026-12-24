@@ -118,7 +118,8 @@ pub fn parse_header_with_machine(
     // Compare the raw e_machine field: it is the authority, and it keeps
     // this check independent of the xmas-elf `Machine` enum coverage.
     let machine = hdr.machine().as_machine();
-    let raw_machine = u16::from_le_bytes([data[18], data[19]]);
+    let machine_bytes = data.get(18..20).ok_or("Truncated ELF header")?;
+    let raw_machine = u16::from_le_bytes([machine_bytes[0], machine_bytes[1]]);
     if raw_machine != expected_machine {
         log::error!(
             "[elf] Rejecting binary: machine={:?} (e_machine={}), expected e_machine={}",
@@ -164,8 +165,12 @@ pub fn parse_header_with_machine(
         return Err("Unexpected phentsize");
     }
 
-    let ph_end = (e_phoff as usize)
-        .checked_add((e_phnum as usize) * (e_phentsize as usize))
+    let phoff_usize = usize::try_from(e_phoff).map_err(|_| "Program header offset overflows")?;
+    let ph_table_bytes = (e_phnum as usize)
+        .checked_mul(e_phentsize as usize)
+        .ok_or("Program header table overflows")?;
+    let ph_end = phoff_usize
+        .checked_add(ph_table_bytes)
         .ok_or("Program header table overflows")?;
     if ph_end > data.len() {
         return Err("Program headers extend past file");
@@ -189,11 +194,14 @@ pub fn program_headers<'a>(
     let phsize = header.e_phentsize as usize;
     let phnum = header.e_phnum as usize;
 
-    (0..phnum).map(move |i| {
-        let offset = phoff + i * phsize;
-        // SAFETY: parse_header already validated that all program headers fit
-        // within `data`, and Elf64Phdr is packed (align 1).
-        unsafe { core::ptr::read_unaligned(data.as_ptr().add(offset) as *const Elf64Phdr) }
+    (0..phnum).filter_map(move |i| {
+        let offset = i.checked_mul(phsize)?.checked_add(phoff)?;
+        let end = offset.checked_add(phsize)?;
+        if end > data.len() || phsize < core::mem::size_of::<Elf64Phdr>() {
+            return None;
+        }
+        // SAFETY: bounds and size were validated above; Elf64Phdr is packed.
+        Some(unsafe { core::ptr::read_unaligned(data.as_ptr().add(offset) as *const Elf64Phdr) })
     })
 }
 
