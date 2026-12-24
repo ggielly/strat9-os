@@ -78,6 +78,17 @@
   APIC 20, mélange d'entropie hôte par monde, pilote invité `virtio_rng::fill`
   et marqueurs `Q`/`q` dans le noyau invité. Test de contrat hôte et
   compilation noyau/invité vérifiés.
+- **MSI-X des fonctions virtio-PCI** : la table MSI-X (16 o par vecteur,
+  adresse 64 bits, donnée, bit de masquage) et le PBA sont désormais
+  adressables dans la fenêtre BAR ; le registre de contrôle de la capacité
+  autorise l'activation et le masquage global en conservant la taille de
+  table en lecture seule. Une notification de file sur un vecteur assigné
+  produit un message MSI `(adresse, donnée)` si MSI-X est actif, non masqué
+  et le vecteur non masqué, sinon positionne le bit du PBA ; le démasquage
+  libère les vecteurs en attente. `PciHostBridge::take_pending_msi` draine les
+  messages et le chemin MMIO d'émulation les injecte dans l'APIC local via
+  `deliver_msi`. Test L2 couvrant table/PBA, activation, masquage global,
+  masquage de vecteur, attente PBA et livraison des messages.
 - **Périphérique virtio-vsock** : modèle noyau pur avec files RX (0) et TX (1),
   en-tête `virtio_vsock_hdr` de 44 octets, service d'écho intégré sur le port
   hôte 1024 et CID invité 3 exposé en configuration (`0x100`) ; transport MMIO

@@ -1196,6 +1196,53 @@ pub struct CapabilityHeader {
     pub next: u8,
 }
 
+/// One 16-byte MSI-X table entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MsixEntry {
+    /// Message address (`msg_addr_lo | msg_addr_hi << 32`).
+    pub address: u64,
+    /// Message data written to the address.
+    pub data: u32,
+    /// Vector control bit 0: masked when set.
+    pub masked: bool,
+}
+
+impl MsixEntry {
+    /// Serialises the 16-byte entry into `out`.
+    pub fn encode(&self) -> [u8; 16] {
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&self.address.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.data.to_le_bytes());
+        bytes[12..16].copy_from_slice(&u32::from(self.masked).to_le_bytes());
+        bytes
+    }
+
+    /// Parses a 16-byte entry.
+    pub fn decode(bytes: &[u8]) -> Self {
+        let address = u64::from_le_bytes(bytes[..8].try_into().unwrap_or([0; 8]));
+        let data = u32::from_le_bytes(bytes[8..12].try_into().unwrap_or([0; 4]));
+        let control = u32::from_le_bytes(bytes[12..16].try_into().unwrap_or([0; 4]));
+        Self {
+            address,
+            data,
+            masked: control & 1 != 0,
+        }
+    }
+
+    /// Encodes the vector control dword (mask bit 0).
+    pub fn control(&self) -> u32 {
+        u32::from(self.masked)
+    }
+}
+
+/// MSI-X message control bits (capability offset + 2).
+pub mod msix_control {
+    /// Function mask: all vectors masked when set.
+    pub const FUNCTION_MASK: u16 = 1 << 14;
+    /// MSI-X enable.
+    pub const ENABLE: u16 = 1 << 15;
+}
+
 // ---------------------------------------------------------------------------
 // Virtio PCI device
 // ---------------------------------------------------------------------------
@@ -1229,6 +1276,14 @@ pub struct VirtioPciDevice {
     isr: u8,
     /// Queue indices notified by the guest, waiting for the engine.
     notifications: Vec<u16>,
+    /// MSI-X table entries (one per vector).
+    msix_entries: Vec<MsixEntry>,
+    /// MSI-X message control register (enable + function mask).
+    msix_control: u16,
+    /// Pending-bit array: one flag per vector.
+    msix_pending: Vec<bool>,
+    /// MSI messages produced by the device and waiting for the host APIC.
+    msix_messages: Vec<(u64, u32)>,
 }
 
 impl VirtioPciDevice {
@@ -1237,6 +1292,10 @@ impl VirtioPciDevice {
     pub fn new(device_type: u8) -> Result<Self, PciError> {
         let common = VirtioCommonConfig::new(device_type)?;
         let queues = common.num_queues();
+        let mut msix_pending = Vec::with_capacity(usize::from(queues + 1));
+        msix_pending.resize(usize::from(queues + 1), false);
+        let mut msix_entries = Vec::with_capacity(usize::from(queues + 1));
+        msix_entries.resize(usize::from(queues + 1), MsixEntry::default());
         Ok(Self {
             device_type,
             common,
@@ -1295,6 +1354,10 @@ impl VirtioPciDevice {
             },
             isr: 0,
             notifications: Vec::with_capacity(MAX_PENDING_NOTIFICATIONS),
+            msix_entries,
+            msix_control: 0,
+            msix_pending,
+            msix_messages: Vec::with_capacity(8),
         })
     }
 
@@ -1343,6 +1406,179 @@ impl VirtioPciDevice {
         self.isr
     }
 
+    /// True when the guest enabled MSI-X in the capability (`bit 15`).
+    pub fn msix_enabled(&self) -> bool {
+        self.msix_control & msix_control::ENABLE != 0
+    }
+
+    /// True when the MSI-X function mask is set (`bit 14`).
+    pub fn msix_function_masked(&self) -> bool {
+        self.msix_control & msix_control::FUNCTION_MASK != 0
+    }
+
+    /// MSI-X vector count (table size).
+    pub fn msix_vector_count(&self) -> u16 {
+        self.msix_entries.len() as u16
+    }
+
+    /// MSI-X table entry of `vector`, if in range.
+    pub fn msix_entry(&self, vector: u16) -> Option<MsixEntry> {
+        self.msix_entries.get(usize::from(vector)).copied()
+    }
+
+    /// True when `vector` is currently pending in the PBA.
+    pub fn msix_pending(&self, vector: u16) -> bool {
+        self.msix_pending
+            .get(usize::from(vector))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Raises an interrupt on MSI-X `vector`.
+    ///
+    /// When MSI-X is enabled, the function is not masked and the vector is
+    /// unmasked, the message address/data pair is queued for the host APIC;
+    /// otherwise the vector's pending bit is set in the PBA and the message is
+    /// generated when the vector becomes deliverable.
+    pub fn raise_msix(&mut self, vector: u16) {
+        let index = usize::from(vector);
+        if index >= self.msix_entries.len() {
+            return;
+        }
+        if self.msix_enabled()
+            && !self.msix_function_masked()
+            && !self.msix_entries[index].masked
+        {
+            let entry = self.msix_entries[index];
+            self.msix_messages.push((entry.address, entry.data));
+        } else {
+            self.msix_pending[index] = true;
+        }
+    }
+
+    /// Moves deliverable pending vectors into the MSI message queue.
+    fn flush_msix_pending(&mut self) {
+        if !self.msix_enabled() || self.msix_function_masked() {
+            return;
+        }
+        for index in 0..self.msix_entries.len() {
+            if self.msix_pending[index] && !self.msix_entries[index].masked {
+                self.msix_pending[index] = false;
+                let entry = self.msix_entries[index];
+                self.msix_messages.push((entry.address, entry.data));
+            }
+        }
+    }
+
+    /// Takes the MSI messages pending delivery to the host APIC.
+    pub fn take_msi_messages(&mut self) -> Vec<(u64, u32)> {
+        core::mem::take(&mut self.msix_messages)
+    }
+
+    /// Reads the MSI-X table window (`size` is 1, 2 or 4; 32-bit aligned).
+    pub fn msix_table_read(&self, offset: u32, size: u8) -> Option<u32> {
+        if !matches!(size, 1 | 2 | 4) {
+            return None;
+        }
+        let rel = offset.checked_sub(MSIX_TABLE_OFFSET)?;
+        let vector = (rel / 16) as usize;
+        let lane = (rel % 16) as usize;
+        let entry = *self.msix_entries.get(vector)?;
+        let bytes = entry.encode();
+        if lane + size as usize > bytes.len() {
+            return None;
+        }
+        let mut value = 0u32;
+        for (index, byte) in bytes[lane..lane + size as usize].iter().enumerate() {
+            value |= u32::from(*byte) << (8 * index);
+        }
+        Some(value)
+    }
+
+    /// Writes the MSI-X table window.
+    pub fn msix_table_write(&mut self, offset: u32, size: u8, value: u32) -> bool {
+        if !matches!(size, 1 | 2 | 4) {
+            return false;
+        }
+        let Some(rel) = offset.checked_sub(MSIX_TABLE_OFFSET) else {
+            return false;
+        };
+        let vector = (rel / 16) as usize;
+        let lane = (rel % 16) as usize;
+        if lane + size as usize > 16 {
+            return false;
+        }
+        let Some(entry) = self.msix_entries.get_mut(vector) else {
+            return false;
+        };
+        let mut bytes = entry.encode();
+        for index in 0..size as usize {
+            bytes[lane + index] = (value >> (8 * index)) as u8;
+        }
+        *entry = MsixEntry::decode(&bytes);
+        self.flush_msix_pending();
+        true
+    }
+
+    /// Reads the MSI-X PBA window.
+    pub fn msix_pba_read(&self, offset: u32, size: u8) -> Option<u32> {
+        if !matches!(size, 1 | 2 | 4) {
+            return None;
+        }
+        let rel = offset.checked_sub(MSIX_PBA_OFFSET)?;
+        let mut value = 0u32;
+        for bit in 0..32usize {
+            let vector = ((rel / 4) as usize) * 32 + bit;
+            if let Some(true) = self.msix_pending.get(vector) {
+                value |= 1 << bit;
+            }
+        }
+        if size == 4 {
+            return Some(value);
+        }
+        let shift = 8 * (rel % 4) as u32;
+        let mask = if size == 1 { 0xFF } else { 0xFFFF };
+        Some((value >> shift) & mask)
+    }
+
+    /// Handles writes to configuration space inside the MSI-X capability.
+    pub(crate) fn write_msix_config(
+        &mut self,
+        config: &mut PciConfigSpace,
+        offset: u16,
+        size: u8,
+        value: u32,
+    ) -> Option<Result<(), PciError>> {
+        let base = u16::from(self.msix.config_offset);
+        let end = base.checked_add(12)?;
+        let access_end = offset.checked_add(u16::from(size))?;
+        if offset >= end || access_end <= base {
+            return None;
+        }
+        let control_start = base + 2;
+        let control_end = base + 4;
+        if size != 1 && size != 2 && size != 4 {
+            return Some(Err(PciError::InvalidSize));
+        }
+        if offset < control_start || access_end > control_end {
+            return Some(Err(PciError::ReadOnly));
+        }
+        let original = config.read_u16(control_start);
+        let mut bytes = original.to_le_bytes();
+        for lane in 0..usize::from(size) {
+            let target = (offset + lane as u16) - control_start;
+            if (target as u16) < 2 {
+                bytes[target as usize] = (value >> (8 * lane)) as u8;
+            }
+        }
+        let mask = msix_control::ENABLE | msix_control::FUNCTION_MASK;
+        let control = (original & !mask) | (u16::from_le_bytes(bytes) & mask);
+        self.msix_control = control;
+        config.write_u16(control_start, control);
+        self.flush_msix_pending();
+        Some(Ok(()))
+    }
+
     /// Queue notifications recorded since the last [`Self::take_notifications`].
     pub fn notifications(&self) -> &[u16] {
         &self.notifications
@@ -1358,16 +1594,22 @@ impl VirtioPciDevice {
         if queue >= self.common.num_queues {
             return Err(PciError::InvalidQueue);
         }
-        let state = self
-            .common
-            .queues()
-            .get(usize::from(queue))
-            .ok_or(PciError::InvalidQueue)?;
-        if !state.enabled || state.size == 0 {
-            return Err(PciError::QueueNotReady);
-        }
+        let vector = {
+            let state = self
+                .common
+                .queues()
+                .get(usize::from(queue))
+                .ok_or(PciError::InvalidQueue)?;
+            if !state.enabled || state.size == 0 {
+                return Err(PciError::QueueNotReady);
+            }
+            state.msix_vector
+        };
         if self.notifications.len() < MAX_PENDING_NOTIFICATIONS {
             self.notifications.push(queue);
+        }
+        if vector != MSIX_VECTOR_NONE {
+            self.raise_msix(vector);
         }
         Ok(())
     }
@@ -1625,6 +1867,14 @@ impl PciFunction {
         if offset as usize + usize::from(size) > CONFIG_SPACE_SIZE {
             return Err(PciError::OutOfBounds);
         }
+        // MSI-X capability registers (enable/mask control writable, rest RO).
+        if let FunctionKind::Virtio(device) = &mut self.kind {
+            if let Some(result) =
+                device.write_msix_config(&mut self.config, offset, size, value)
+            {
+                return result;
+            }
+        }
         // BAR programming (dword writes only).
         if size == 4 && offset >= config::BAR0 && offset < config::BAR0 + 24 {
             let index = usize::from((offset - config::BAR0) / 4);
@@ -1771,9 +2021,17 @@ impl PciFunction {
             }
             return self.config.read(config_offset, size);
         }
-        // MSI-X table/PBA and the remainder of the BAR are not backed yet.
-        if offset < u64::from(virtio_window::MSIX_PBA + VIRTIO_COMMON_SIZE) {
-            return Some(0);
+        if offset >= u64::from(virtio_window::MSIX_TABLE) && offset < u64::from(virtio_window::MSIX_PBA) {
+            let device = self.virtio()?;
+            return device.msix_table_read(offset as u32, size);
+        }
+        if offset >= u64::from(virtio_window::MSIX_PBA) {
+            let device = self.virtio()?;
+            let pba_end = u64::from(virtio_window::MSIX_PBA)
+                + 4 * u64::from((device.msix_vector_count() + 31) / 32);
+            if offset < pba_end {
+                return device.msix_pba_read(offset as u32, size);
+            }
         }
         None
     }
@@ -1822,8 +2080,17 @@ impl PciFunction {
         } else if offset < u64::from(virtio_window::PCI_CFG) {
             // Device-specific configuration is read-only.
             false
+        } else if offset < u64::from(virtio_window::PCI_CFG + VIRTIO_PCI_CFG_SIZE) {
+            // The PCI configuration window is read-only.
+            false
+        } else if offset >= u64::from(virtio_window::MSIX_TABLE)
+            && offset < u64::from(virtio_window::MSIX_PBA)
+        {
+            let Some(device) = self.virtio_mut() else {
+                return false;
+            };
+            device.msix_table_write(offset as u32, size, value)
         } else {
-            // PCI configuration window and MSI-X tables are read-only here.
             false
         }
     }
@@ -1997,6 +2264,17 @@ impl PciHostBridge {
         function.config.write_u8(config::INTERRUPT_LINE, line);
         self.add_function(function)?;
         Ok(address)
+    }
+
+    /// Drains the MSI messages raised by every virtio function.
+    pub fn take_pending_msi(&mut self) -> Vec<(u64, u32)> {
+        let mut messages = Vec::new();
+        for function in &mut self.functions {
+            if let FunctionKind::Virtio(device) = &mut function.kind {
+                messages.append(&mut device.take_msi_messages());
+            }
+        }
+        messages
     }
 
     /// Looks up a function by address.
