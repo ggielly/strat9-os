@@ -413,6 +413,12 @@ pub fn init() {
         log::info!("[s9vm] disabled by configuration");
         return;
     }
+    if let Some(value) = crate::boot_args().and_then(|args| args.env_get("s9vm.timing")) {
+        if matches!(value, "0" | "false" | "off" | "no") {
+            vm::set_timing_enabled(false);
+            log::info!("[s9vm] per-exit latency histograms disabled");
+        }
+    }
     // VT-x-free diagnostic: the loader dry run only needs world memory and the
     // kernel ELF loader, so it runs on any host (the full loader phase needs
     // VT-x for the guest entry).

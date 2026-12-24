@@ -2054,7 +2054,9 @@ pub const SYS_VMM_PAUSE: usize = 575;
 /// Resume a paused world. Argument: VMM capability handle.
 pub const SYS_VMM_RESUME: usize = 576;
 
-/// Reserved: set a vCPU affinity mask.
+/// Set the soft CPU affinity mask of a vCPU. Arguments: VCPU capability
+/// handle (write permission required), CPU bitmask (`0` = no preference;
+/// bit `N` = CPU `N` preferred).
 pub const SYS_VMM_SET_AFFINITY: usize = 577;
 
 /// Inject an NMI into a vCPU (delivered at the next `RUN`). Argument: VCPU

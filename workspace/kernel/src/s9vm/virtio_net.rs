@@ -414,12 +414,16 @@ impl VirtioNet {
             // guest already transmitted stay delivered on the host side, the
             // link state belongs to the physical device and the counters are
             // diagnostics: none of them are transport state.
+            let input = core::mem::take(&mut self.input);
+            let input_bytes = self.input_bytes;
             let output = core::mem::take(&mut self.output);
             let output_frames = core::mem::take(&mut self.output_frames);
             let frames_sent = self.frames_sent;
             let frames_received = self.frames_received;
             let link_up = self.link_up;
             *self = Self::new();
+            self.input = input;
+            self.input_bytes = input_bytes;
             self.output = output;
             self.output_frames = output_frames;
             self.frames_sent = frames_sent;

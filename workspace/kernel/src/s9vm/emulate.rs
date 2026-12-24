@@ -835,15 +835,28 @@ impl Devices {
     /// are also raised in the shared 8259 pair, and a deliverable legacy vector
     /// is injected into `current_apic`. An invalid current index leaves the PIC
     /// request pending for the next valid vCPU instead of panicking.
-    pub(crate) fn sync_interrupt_lines(&mut self, apics: &mut [LocalApic], current_apic: usize) {
-        let lines = [
+    /// Level of every emulated device interrupt line.
+    fn interrupt_line_states(&self) -> [(usize, bool); 6] {
+        [
             (CONSOLE_IRQ_LINE, self.console.interrupt_status() != 0),
             (BLK_IRQ_LINE, self.blk.interrupt_status() != 0),
             (NET_IRQ_LINE, self.net.interrupt_status() != 0),
             (HPET_IRQ_LINE, self.hpet.irq_asserted()),
             (isa_gsi(uart::IRQ_LINE), self.uart.irq_asserted()),
             (isa_gsi(rtc::IRQ_LINE), self.rtc.irq_asserted()),
-        ];
+        ]
+    }
+
+    /// True when at least one emulated device line is currently asserted.
+    ///
+    /// The run loop uses this to skip locking every local APIC of the world
+    /// when no interrupt can be routed by the device sync.
+    pub fn any_interrupt_line_asserted(&self) -> bool {
+        self.interrupt_line_states().iter().any(|(_, raised)| *raised)
+    }
+
+    pub(crate) fn sync_interrupt_lines(&mut self, apics: &mut [LocalApic], current_apic: usize) {
+        let lines = self.interrupt_line_states();
         for (line, asserted) in lines {
             if self.legacy_pic {
                 // Legacy firmware owns PIC acknowledgement and injection.

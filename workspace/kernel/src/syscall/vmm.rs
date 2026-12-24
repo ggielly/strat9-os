@@ -725,6 +725,20 @@ pub fn sys_vmm_resume(vmm_handle: u64) -> Result<u64, SyscallError> {
     Ok(0)
 }
 
+/// SYS_VMM_SET_AFFINITY (577): sets the soft CPU affinity mask of a vCPU.
+///
+/// `arg1` is the vCPU capability handle (write permission required), `arg2`
+/// the CPU bitmask (`0` = no preference; bit `N` = CPU `N` preferred).
+pub fn sys_vmm_set_affinity(vcpu_handle: u64, mask: u64) -> Result<u64, SyscallError> {
+    let required = CapPermissions {
+        write: true,
+        ..CapPermissions::none()
+    };
+    let vcpu = vcpu_target(vcpu_handle, required)?;
+    vm::set_vcpu_affinity(vcpu, mask).map_err(map_vcpu_error)?;
+    Ok(0)
+}
+
 /// SYS_VMM_INJECT_NMI (578): schedules an NMI for the next `RUN`.
 pub fn sys_vmm_inject_nmi(vcpu_handle: u64) -> Result<u64, SyscallError> {
     let required = CapPermissions {

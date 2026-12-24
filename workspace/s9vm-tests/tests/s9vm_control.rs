@@ -26,8 +26,8 @@
 mod control;
 
 use control::{
-    field, make_eptp, region_size_from_basic, revision_from_basic, ControlBlock, ControlError,
-    FieldWidth, RunPolicy,
+    cache_index, cacheable_field, field, make_eptp, region_size_from_basic, revision_from_basic,
+    ControlBlock, ControlError, FieldWidth, RunPolicy,
 };
 
 #[test]
@@ -169,6 +169,57 @@ fn run_policy_requires_a_real_hardware_bound() {
     assert_eq!(policy.validate(1 << 0, None), Ok(()));
     assert_eq!(policy.validate(1 << 6, Some(1)), Ok(()));
     assert_eq!(policy.validate((1 << 0) | (1 << 6), Some(1)), Ok(()));
+}
+
+#[test]
+fn write_cache_covers_host_and_control_fields_only() {
+    for encoding in [
+        field::HOST_CR3,
+        field::HOST_RIP,
+        field::HOST_GS_BASE,
+        field::PIN_BASED_CONTROLS,
+        field::PRIMARY_PROC_BASED_CONTROLS,
+        field::SECONDARY_PROC_BASED_CONTROLS,
+        field::ENTRY_CONTROLS,
+        field::EXIT_CONTROLS,
+        field::MSR_BITMAP,
+        field::EPT_POINTER,
+        field::VIRTUAL_PROCESSOR_ID,
+    ] {
+        assert!(cacheable_field(encoding), "{encoding:#x} must be cacheable");
+    }
+    for encoding in [
+        field::GUEST_RIP,
+        field::GUEST_RSP,
+        field::GUEST_RFLAGS,
+        field::GUEST_CR0,
+        field::GUEST_EFER,
+        field::GUEST_CS_SELECTOR,
+        field::GUEST_PDPTE0,
+        field::ENTRY_INTERRUPT_INFO,
+        field::ENTRY_EXCEPTION_ERROR_CODE,
+        field::ENTRY_INSTRUCTION_LENGTH,
+        field::VMX_PREEMPTION_TIMER,
+        field::EXIT_REASON,
+    ] {
+        assert!(
+            !cacheable_field(encoding),
+            "{encoding:#x} is written by hardware and must not be cached"
+        );
+    }
+    for encoding in [
+        field::HOST_CR0,
+        field::HOST_CR3,
+        field::HOST_CR4,
+        field::HOST_RSP,
+        field::HOST_RIP,
+        field::HOST_CS_SELECTOR,
+        field::HOST_SS_SELECTOR,
+        field::HOST_TR_SELECTOR,
+        field::HOST_GS_BASE,
+    ] {
+        assert!(cache_index(encoding) < 64);
+    }
 }
 
 #[test]

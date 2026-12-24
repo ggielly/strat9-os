@@ -35,6 +35,8 @@
 //! No policy is decided here: the module does not know what a guest OS, a
 //! device or a complete virtual machine is.
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
 use crate::{
     memory::frame::{FrameAllocOptions, FramePurpose, PhysFrame},
     s9vm::{
@@ -76,8 +78,12 @@ pub mod bits {
     pub const PRIMARY_UNCONDITIONAL_IO_EXITING: u32 = 1 << 24;
     /// Secondary control: enable EPT.
     pub const SECONDARY_ENABLE_EPT: u32 = 1 << 1;
+    /// Secondary control: enable VPID.
+    pub const SECONDARY_ENABLE_VPID: u32 = 1 << 5;
     /// Secondary control: unrestricted guest.
     pub const SECONDARY_UNRESTRICTED_GUEST: u32 = 1 << 7;
+    /// Secondary control: exit on a `PAUSE` loop (pause-loop exiting).
+    pub const SECONDARY_PAUSE_LOOP_EXITING: u32 = 1 << 10;
     /// Pin control: preemption timer (bounds guest time).
     pub const PIN_PREEMPTION_TIMER: u32 = 1 << 6;
     /// Pin control: exit on external interrupt.
@@ -480,6 +486,19 @@ fn primary_controls(caps: &HwCaps, window_exiting: bool) -> u32 {
     caps.primary_proc_allowed.apply(primary)
 }
 
+/// Next virtual-processor identifier handed out when VPID is available.
+///
+/// Identifiers are never reused within a boot (the 16-bit space is walked
+/// monotonically): a stale TLB entry tagged with a reused VPID could otherwise
+/// survive a world teardown.
+static NEXT_VPID: AtomicU32 = AtomicU32::new(0);
+
+/// Allocates a non-zero VPID in `1..=0xFFFF`.
+fn allocate_vpid() -> u16 {
+    let next = NEXT_VPID.fetch_add(1, Ordering::Relaxed);
+    ((next % 0xFFFF) + 1) as u16
+}
+
 /// A vCPU: resources, guest state and control block.
 pub struct Vcpu {
     control: ControlBlock,
@@ -515,6 +534,17 @@ pub struct Vcpu {
     entry_interrupt_info: u32,
     entry_exception_error: u32,
     run_policy: RunPolicy,
+    /// Virtual-processor identifier (`0` when VPID is unavailable).
+    vpid: u16,
+    /// Set when the second-level translations must be invalidated before the
+    /// next entry (mapping change or first entry).
+    needs_second_level_flush: bool,
+    /// Guest MSR values currently programmed in the entry/store lists.
+    msr_switch_guest: [u64; SWITCHED_MSR_COUNT],
+    /// Host MSR values programmed in the exit-load list (for failure restore).
+    msr_switch_host: [u64; SWITCHED_MSR_COUNT],
+    /// True once the host MSR list has been written at least once.
+    msr_switch_host_valid: bool,
 }
 
 const _: () = assert!(msr::MSR_SWITCH_BYTES <= 4096);
@@ -589,6 +619,11 @@ impl Vcpu {
             entry_interrupt_info: 0,
             entry_exception_error: 0,
             run_policy: RunPolicy::default(),
+            vpid: if caps.vpid { allocate_vpid() } else { 0 },
+            needs_second_level_flush: true,
+            msr_switch_guest: [0; SWITCHED_MSR_COUNT],
+            msr_switch_host: [0; SWITCHED_MSR_COUNT],
+            msr_switch_host_valid: false,
         })
     }
 
@@ -623,6 +658,26 @@ impl Vcpu {
     /// True after a VMCS failure; this vCPU must not be reused or migrated.
     pub fn is_poisoned(&self) -> bool {
         self.control.is_poisoned()
+    }
+
+    /// Virtual-processor identifier (`0` when VPID is unavailable).
+    pub fn vpid(&self) -> u16 {
+        self.vpid
+    }
+
+    /// True when entries are tagged with a VPID.
+    pub fn vpid_enabled(&self) -> bool {
+        self.vpid != 0
+    }
+
+    /// Requests one second-level invalidation before the next entry.
+    pub fn flush_second_level(&mut self) {
+        self.needs_second_level_flush = true;
+    }
+
+    /// Returns and clears the pending second-level invalidation request.
+    pub fn take_second_level_flush(&mut self) -> bool {
+        core::mem::replace(&mut self.needs_second_level_flush, false)
     }
 
     /// Effective RUN bounding policy.
@@ -1123,6 +1178,8 @@ impl Vcpu {
             self.control
                 .write_u64(field::EPT_POINTER, self.second_level_pointer)?;
             self.control
+                .write_u16(field::VIRTUAL_PROCESSOR_ID, self.vpid)?;
+            self.control
                 .write_u32(field::ENTRY_INTERRUPT_INFO, self.entry_interrupt_info)?;
             self.control.write_u32(
                 field::ENTRY_EXCEPTION_ERROR_CODE,
@@ -1323,6 +1380,12 @@ impl Vcpu {
         if self.msr_bitmap.is_some() {
             secondary |= bits::SECONDARY_USE_MSR_BITMAPS;
         }
+        if self.vpid != 0 {
+            secondary |= bits::SECONDARY_ENABLE_VPID;
+        }
+        if caps.pause_loop_exiting {
+            secondary |= bits::SECONDARY_PAUSE_LOOP_EXITING;
+        }
         let secondary = caps.secondary_proc_allowed.apply(secondary);
         if secondary & bits::SECONDARY_ENABLE_RDTSCP == 0 {
             return Err(VcpuError::MissingRequiredControl("RDTSCP"));
@@ -1354,13 +1417,13 @@ impl Vcpu {
         Ok(())
     }
 
-    /// Programs all three MSR lists, capturing host values on this CPU for
-    /// every entry so migration cannot restore another CPU's MSR state.
-    unsafe fn program_msr_switch(&self) -> Result<[u64; SWITCHED_MSR_COUNT], VcpuError> {
+    /// Programs the MSR switch lists, rewriting only the entries whose values
+    /// changed: the host values when the vCPU moved to another CPU, the guest
+    /// values when the guest updated one of the switched MSRs.
+    unsafe fn program_msr_switch(&mut self) -> Result<(), VcpuError> {
         if !host_has_rdtscp() {
             return Err(VcpuError::MissingRequiredControl("RDTSCP"));
         }
-        let guest = self.msr.switched_msr_values();
         let host = [
             crate::arch::x86_64::rdmsr(SWITCHED_MSRS[0]),
             crate::arch::x86_64::rdmsr(SWITCHED_MSRS[1]),
@@ -1369,12 +1432,25 @@ impl Vcpu {
             crate::arch::x86_64::rdmsr(SWITCHED_MSRS[4]),
             crate::arch::x86_64::rdmsr(SWITCHED_MSRS[5]),
         ];
+        if !self.msr_switch_host_valid || host != self.msr_switch_host {
+            // SAFETY: the frame is exclusively owned, HHDM-mapped and large
+            // enough; the offset is 16-byte aligned.
+            unsafe { self.write_msr_list(EXIT_MSR_LOAD_OFFSET, &host) };
+            self.msr_switch_host = host;
+            self.msr_switch_host_valid = true;
+        }
+        let guest = self.msr.switched_msr_values();
+        if guest != self.msr_switch_guest {
+            // SAFETY: same frame invariants as above.
+            unsafe {
+                self.write_msr_list(ENTRY_MSR_LOAD_OFFSET, &guest);
+                self.write_msr_list(EXIT_MSR_STORE_OFFSET, &guest);
+            }
+            self.msr_switch_guest = guest;
+        }
         // SAFETY: the frame is exclusively owned, HHDM-mapped and large enough;
         // every list offset is 16-byte aligned.
         unsafe {
-            self.write_msr_list(ENTRY_MSR_LOAD_OFFSET, &guest);
-            self.write_msr_list(EXIT_MSR_STORE_OFFSET, &guest);
-            self.write_msr_list(EXIT_MSR_LOAD_OFFSET, &host);
             let base = self.msr_switch.start_address.as_u64();
             self.control.write_u64(
                 field::ENTRY_MSR_LOAD_ADDRESS,
@@ -1395,7 +1471,7 @@ impl Vcpu {
             self.control
                 .write_u32(field::EXIT_MSR_LOAD_COUNT, SWITCHED_MSR_COUNT as u32)?;
         }
-        Ok(host)
+        Ok(())
     }
 
     unsafe fn write_msr_list(&self, offset: usize, values: &[u64; SWITCHED_MSR_COUNT]) {
@@ -1477,9 +1553,8 @@ impl Vcpu {
         if self.is_poisoned() {
             return Err(VcpuError::Control(ControlError::Poisoned));
         }
-        // SAFETY: caller contract; the VMCS is current. Host MSRs are captured
-        // again for every entry, not cached across a vCPU migration.
-        let host_msrs = unsafe { self.program_msr_switch()? };
+        // SAFETY: caller contract; the VMCS is current.
+        unsafe { self.program_msr_switch()? };
         // SAFETY: caller contract; the VMCS is current.
         let pin = unsafe { self.control.read_u32(field::PIN_BASED_CONTROLS)? };
         self.run_policy.validate(pin, self.preemption_timer)?;
@@ -1513,11 +1588,23 @@ impl Vcpu {
                 (failed, observed)
             }
         });
-        // A failed entry can occur after a partial MSR-list load, and an exit
-        // MSR-load failure can skip the hardware restore. Reapply the captured
-        // host values unconditionally; this is a no-op after a normal exit.
-        for (index, msr) in SWITCHED_MSRS.iter().copied().enumerate() {
-            crate::arch::x86_64::wrmsr(msr, host_msrs[index]);
+        // A normal exit has already reloaded the host MSRs through the exit
+        // list. Only a failed entry or an MSR-load failure needs the software
+        // restore.
+        let mut restore_host_msrs = failed != 0;
+        if !restore_host_msrs {
+            match unsafe { self.control.read_u32(field::EXIT_REASON) } {
+                Ok(raw) => {
+                    restore_host_msrs =
+                        (raw & 0xFFFF) == crate::s9vm::exit::MSR_LOAD_FAILURE as u32;
+                }
+                Err(_) => restore_host_msrs = true,
+            }
+        }
+        if restore_host_msrs {
+            for (index, msr) in SWITCHED_MSRS.iter().copied().enumerate() {
+                crate::arch::x86_64::wrmsr(msr, self.msr_switch_host[index]);
+            }
         }
         if failed == 0 {
             // The exit trampoline cleared physical DR7 before running host
