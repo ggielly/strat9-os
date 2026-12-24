@@ -57,11 +57,22 @@ pub fn open_listener(port: u16) -> usize {
 #[allow(dead_code)] // Retained low-level I/O helper.
 pub fn write_all(fd: usize, data: &[u8]) -> bool {
     let mut off = 0usize;
+    let mut retries = 0u32;
     while off < data.len() {
         match call::write(fd, &data[off..]) {
             Ok(0) => return false,
-            Ok(n) => off += n,
+            Ok(n) => {
+                if n > data.len() - off {
+                    return false;
+                }
+                off += n;
+                retries = 0;
+            }
             Err(e) if e.to_errno() == EAGAIN => {
+                retries += 1;
+                if retries > 500 {
+                    return false;
+                }
                 sleep_ms(1);
                 continue;
             }
@@ -87,6 +98,11 @@ pub fn read_file_buf(path: &str, buf: &mut [u8]) -> usize {
         match call::read(fd, &mut buf[total..]) {
             Ok(0) => break,
             Ok(n) => {
+                let remain = buf.len() - total;
+                if n > remain {
+                    total = buf.len();
+                    break;
+                }
                 total += n;
                 retries = 0;
             }
@@ -121,6 +137,10 @@ pub fn read_file_string(path: &str) -> Vec<u8> {
         match call::read(fd, &mut chunk) {
             Ok(0) => break,
             Ok(n) => {
+                let n = core::cmp::min(n, chunk.len());
+                if n == 0 {
+                    break;
+                }
                 let remain = MAX_FILE_READ_BYTES.saturating_sub(out.len());
                 let take = core::cmp::min(n, remain);
                 out.extend_from_slice(&chunk[..take]);
@@ -157,20 +177,29 @@ pub fn clock_gettime_ns() -> u64 {
         tv_nsec: 0,
     };
     let _ = call::clock_gettime(1, &mut ts);
-    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+    if ts.tv_sec < 0 {
+        return 0;
+    }
+    (ts.tv_sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(ts.tv_nsec.clamp(0, 999_999_999) as u64)
 }
 
 pub fn ipc_call_path(path: &str, msg_type: u32, payload: &[u8]) -> Option<IpcMessage> {
+    const IPC_CALL_TIMEOUT_NS: usize = 2_000_000_000;
     let h = call::ipc_connect(path.as_bytes()).ok()?;
     let mut req = IpcMessage::new(msg_type);
     let n = core::cmp::min(payload.len(), req.payload.len());
     if n > 0 {
         req.payload[..n].copy_from_slice(&payload[..n]);
     }
-    if call::ipc_call(h, &mut req).is_err() {
+    if call::ipc_call_timeout(h, &mut req, IPC_CALL_TIMEOUT_NS).is_err() {
         let _ = call::handle_close(h);
         return None;
     }
     let _ = call::handle_close(h);
+    if req.msg_type != IpcMessage::REPLY_MSG_TYPE {
+        return None;
+    }
     Some(req)
 }

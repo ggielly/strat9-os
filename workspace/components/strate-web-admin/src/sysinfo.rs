@@ -25,7 +25,7 @@ use core::{
     fmt::Write,
     sync::atomic::{AtomicU64, Ordering},
 };
-use strat9_syscall::{call, flag};
+use strat9_syscall::{call, dirent::DirentIter, flag};
 
 use crate::net;
 const WEBRTC_PATH: &str = "/srv/strate-webrtc/default";
@@ -144,6 +144,7 @@ pub fn net_netmask() -> String {
 
 /// Implements process list.
 pub fn process_list() -> Vec<ProcInfo> {
+    const MAX_PROCS: usize = 1024;
     let fd = match call::openat(
         0,
         "/proc",
@@ -156,30 +157,19 @@ pub fn process_list() -> Vec<ProcInfo> {
 
     let mut pids = Vec::new();
     let mut raw = [0u8; 4096];
-    const K_DIRENT_HDR: usize = 11; // ino(8) + type(1) + name_len(2)
-
-    loop {
-        let n = match call::getdents(fd, &mut raw) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(_) => break,
-        };
-
-        let mut offset = 0usize;
-        while offset + K_DIRENT_HDR <= n {
-            let name_len = u16::from_le_bytes([raw[offset + 9], raw[offset + 10]]) as usize;
-            let entry_size = K_DIRENT_HDR.saturating_add(name_len).saturating_add(1);
-            if entry_size == 0 || offset + entry_size > n {
+    // getdents returns a snapshot from the start each time (no fd cursor), so
+    // call it once; looping would repeatedly append the same PIDs forever.
+    if let Ok(n) = call::getdents(fd, &mut raw) {
+        let n = n.min(raw.len());
+        for entry in DirentIter::new(&raw, n) {
+            if pids.len() >= MAX_PROCS {
                 break;
             }
-            let name_start = offset + K_DIRENT_HDR;
-            let name_end = name_start + name_len;
-            if let Ok(name_str) = core::str::from_utf8(&raw[name_start..name_end]) {
+            if let Ok(name_str) = core::str::from_utf8(entry.name()) {
                 if let Ok(pid) = name_str.parse::<u32>() {
                     pids.push(pid);
                 }
             }
-            offset += entry_size;
         }
     }
     let _ = call::close(fd);
