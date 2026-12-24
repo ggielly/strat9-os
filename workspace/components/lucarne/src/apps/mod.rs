@@ -24,8 +24,8 @@
 //! Every application is an `App` trait object owned by its window in
 //! `desktop.rs`; the desktop forwards input in window-content-local
 //! coordinates and dispatches the actions returned by apps. Application
-//! modules are deliberately isolated: each stub file can be replaced by its
-//! full implementation without touching shared shell files.
+//! modules are deliberately isolated: each file owns one app's state,
+//! painting and input handling without touching shared shell files.
 //!
 //! Input coordinate convention: `local_x`/`local_y` are relative to the
 //! window content rectangle's top-left corner. `paint` receives `content` in
@@ -414,49 +414,6 @@ pub trait App {
     /// Open a path or perform the app-specific open action.
     fn open_path(&mut self, _path: &str, _env: &AppEnv, _out: &mut Vec<AppAction>) -> bool {
         false
-    }
-}
-
-/// Default stub body: shows the app title and the M1 limits note.
-pub struct Placeholder {
-    kind: WinKind,
-}
-
-impl Placeholder {
-    /// Create a placeholder for `kind`.
-    pub fn new(kind: WinKind) -> Self {
-        Self { kind }
-    }
-}
-
-impl App for Placeholder {
-    fn paint(&self, canvas: &mut Canvas, content: ThemeRect, env: &AppEnv) {
-        let _ = env;
-        let m = meta(self.kind);
-        win95::draw_text_aa_bold(
-            canvas,
-            content.x + 12,
-            content.y + 12,
-            m.title,
-            win95::WINDOW_TEXT,
-            content,
-        );
-        win95::draw_text_aa(
-            canvas,
-            content.x + 12,
-            content.y + 34,
-            "Module ready",
-            win95::WINDOW_TEXT,
-            content,
-        );
-        win95::draw_text_aa(
-            canvas,
-            content.x + 12,
-            content.y + 54,
-            "Limits: M1 stub; no VFS or system data is loaded yet.",
-            win95::DISABLED,
-            content,
-        );
     }
 }
 
