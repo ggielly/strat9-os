@@ -54,30 +54,52 @@ impl Namespace {
 
 static NAMESPACE: SpinLock<Namespace> = SpinLock::new(Namespace::new());
 
+/// Canonicalise a namespace path: absolute, no NUL, no `.`/`..` segments,
+/// collapsed duplicate slashes and no trailing slash (except `/` itself).
+fn normalize_path(path: &str) -> Result<String, SyscallError> {
+    if path.is_empty() || !path.starts_with('/') || path.contains('\0') {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let mut out = String::with_capacity(path.len());
+    for segment in path.split('/') {
+        if segment.is_empty() {
+            continue;
+        }
+        if segment == "." || segment == ".." {
+            return Err(SyscallError::InvalidArgument);
+        }
+        out.push('/');
+        out.push_str(segment);
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    Ok(out)
+}
+
 /// Performs the bind operation.
 ///
 /// `owner` is the binder identity (task tgid); it authorises a later
 /// [`unbind`] and lets [`bind`] take over a stale entry.
 pub fn bind(path: &str, port_id: u64, owner: Pid) -> Result<(), SyscallError> {
-    if path.is_empty() || !path.starts_with('/') {
-        return Err(SyscallError::InvalidArgument);
-    }
+    let path = normalize_path(path)?;
     let mut ns = NAMESPACE.lock();
-    ns.bindings
-        .insert(path.to_string(), Binding { port_id, owner });
+    ns.bindings.insert(path, Binding { port_id, owner });
     Ok(())
 }
 
 /// Performs the unbind operation.
 pub fn unbind(path: &str) -> Result<(), SyscallError> {
+    let path = normalize_path(path)?;
     let mut ns = NAMESPACE.lock();
-    ns.bindings.remove(path).ok_or(SyscallError::BadHandle)?;
+    ns.bindings.remove(&path).ok_or(SyscallError::BadHandle)?;
     Ok(())
 }
 
 /// Return the recorded owner of `path`, or `None` when it is not bound.
 pub fn owner_of(path: &str) -> Option<Pid> {
-    NAMESPACE.lock().bindings.get(path).map(|b| b.owner)
+    let path = normalize_path(path).ok()?;
+    NAMESPACE.lock().bindings.get(&path).map(|b| b.owner)
 }
 
 /// Remove every binding owned by `owner` (called on last-thread exit).
@@ -101,6 +123,7 @@ pub fn list_all_bindings() -> alloc::vec::Vec<(String, u64)> {
 ///
 /// Returns (port_id, remaining_path).
 pub fn resolve(path: &str) -> Option<(u64, String)> {
+    let path = normalize_path(path).ok()?;
     let ns = NAMESPACE.lock();
     let mut best: Option<(&String, &Binding)> = None;
     for (prefix, binding) in ns.bindings.iter() {
@@ -118,4 +141,33 @@ pub fn resolve(path: &str) -> Option<(u64, String)> {
         let remaining = path[prefix.len()..].to_string();
         (binding.port_id, remaining)
     })
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_collapses_slashes_and_rejects_dot_segments() {
+        assert_eq!(normalize_path("/").unwrap(), "/");
+        assert_eq!(normalize_path("//srv//a/").unwrap(), "/srv/a");
+        assert!(normalize_path("").is_err());
+        assert!(normalize_path("relative").is_err());
+        assert!(normalize_path("/srv/../etc").is_err());
+        assert!(normalize_path("/srv/./a").is_err());
+        assert!(normalize_path("/srv/\0bad").is_err());
+    }
+
+    #[test]
+    fn resolution_rejects_traversal_paths() {
+        bind("/ns-probe//svc", 17, 9001).expect("canonical bind");
+        assert_eq!(owner_of("/ns-probe/svc"), Some(9001));
+        let (port, rest) = resolve("/ns-probe/svc/child").expect("resolve child");
+        assert_eq!(port, 17);
+        assert_eq!(rest, "/child");
+        assert!(resolve("/ns-probe/svc/../secret").is_none());
+        assert!(resolve("/ns-probe/./svc").is_none());
+        assert!(bind("/ns-probe/..", 1, 9001).is_err());
+        unbind("/ns-probe/svc").expect("unbind");
+    }
 }

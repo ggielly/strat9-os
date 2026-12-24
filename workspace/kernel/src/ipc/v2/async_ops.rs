@@ -50,7 +50,7 @@ use crate::{
 use alloc::{sync::Arc, vec::Vec};
 use core::{
     mem::size_of,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 use strat9_abi::ipc_v2::{MsgBuf, MsgCall, IPC_NONBLOCK};
 
@@ -88,6 +88,13 @@ struct Parked {
 static PARKED: SpinLock<Vec<Parked>> = SpinLock::new(Vec::new());
 /// Fast path for [`notify_event`]: no lock when nothing is parked.
 static PARKED_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Bumped on every IPC event; lets `submit`/`poll` detect an event that
+/// raced with publishing/re-attaching a parked operation.
+static EVENT_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Limits on parked operations so a userspace process cannot grow the
+/// kernel-side parked list without bound.
+const MAX_PARKED_GLOBAL: usize = 16 * 1024;
+const MAX_PARKED_PER_RING: usize = 1024;
 
 /// Result of one non-blocking attempt.
 enum Attempt {
@@ -181,6 +188,7 @@ pub fn submit(
         addr,
         kind: Kind::Send,
     };
+    let epoch = EVENT_EPOCH.load(Ordering::SeqCst);
     let first = match opcode {
         OP_EP_SEND => attempt(process, &mut op),
         OP_EP_RECV => {
@@ -218,9 +226,26 @@ pub fn submit(
             // The count is updated under the same lock as the push, so a
             // concurrent notify/poll can never miss this operation once it is
             // visible in the list.
-            let mut parked = PARKED.lock();
-            parked.push(op);
-            PARKED_COUNT.fetch_add(1, Ordering::AcqRel);
+            {
+                let mut parked = PARKED.lock();
+                if parked.len() >= MAX_PARKED_GLOBAL
+                    || parked
+                        .iter()
+                        .filter(|p| p.ring_id == ring_id)
+                        .count()
+                        >= MAX_PARKED_PER_RING
+                {
+                    return Err(errno(SyscallError::QueueFull));
+                }
+                parked.push(op);
+                PARKED_COUNT.fetch_add(1, Ordering::AcqRel);
+            }
+            // Close the check-then-publish race with an event that fired
+            // after the first nonblocking attempt but before the op became
+            // visible in PARKED.
+            if EVENT_EPOCH.load(Ordering::SeqCst) != epoch {
+                notify_event();
+            }
             Ok(Submitted::InFlight)
         }
     }
@@ -229,6 +254,7 @@ pub fn submit(
 /// Retry the parked operations of `ring_id`. Must run in the ring owner's
 /// context (called from `SYS_ASYNC_ENTER`). Returns how many completed.
 pub fn poll(process: &Process, ring_id: u64) -> u32 {
+    let epoch = EVENT_EPOCH.load(Ordering::SeqCst);
     // Take this ring's operations out; attempts run with no lock held. The
     // emptiness check and the counter update happen under the lock so they
     // cannot race with `submit`.
@@ -261,6 +287,11 @@ pub fn poll(process: &Process, ring_id: u64) -> u32 {
         parked.extend(still);
         PARKED_COUNT.fetch_add(count, Ordering::AcqRel);
     }
+    // An IPC event may have fired while our operations were detached from
+    // PARKED; if so, kick the rings again now that they are visible.
+    if EVENT_EPOCH.load(Ordering::SeqCst) != epoch {
+        notify_event();
+    }
     completed
 }
 
@@ -268,11 +299,14 @@ pub fn poll(process: &Process, ring_id: u64) -> u32 {
 ///
 /// Called after the event, outside IPC locks. Cheap when nothing is parked.
 pub fn notify_event() {
+    // Publish the event before checking PARKED_COUNT: submit/poll compare
+    // against this epoch after making an operation visible.
+    EVENT_EPOCH.fetch_add(1, Ordering::SeqCst);
+    if PARKED_COUNT.load(Ordering::SeqCst) == 0 {
+        return;
+    }
     let mut rings: Vec<u64> = Vec::new();
     {
-        // No lock-free emptiness hint: `submit` may have parked an operation
-        // between a hint read and the lock, and a missed kick would leave it
-        // waiting for an unrelated event.
         let parked = PARKED.lock();
         for op in parked.iter() {
             if !rings.contains(&op.ring_id) {

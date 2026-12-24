@@ -60,6 +60,20 @@ pub struct SharedRing {
     frames: Vec<PhysFrame>,
     owner_cap_ids: Vec<CapId>,
     mapping_cap_ids: Vec<CapId>,
+    /// Creator-silo backing charge (v1 rings; MemObject charges separately).
+    _charge: Option<RingCharge>,
+}
+
+/// Releases the creator silo's memory charge when the backing is freed.
+struct RingCharge {
+    account: Arc<crate::silo::SiloMemoryAccount>,
+    bytes: u64,
+}
+
+impl Drop for RingCharge {
+    fn drop(&mut self) {
+        self.account.release(self.bytes);
+    }
 }
 
 impl SharedRing {
@@ -126,6 +140,8 @@ fn rollback_ring_frames(frames: Vec<PhysFrame>, owner_cap_ids: &[CapId], registe
 /// Upper bound on a shared ring allocation.  Prevents a caller-supplied size
 /// from driving `Vec::with_capacity` into capacity-overflow panic or OOM.
 const MAX_RING_SIZE: usize = 64 * 1024 * 1024;
+/// Hard cap on live registered rings (bounds global registry/backing).
+const MAX_RINGS: usize = 1024;
 
 static NEXT_RING_ID: AtomicU64 = AtomicU64::new(1);
 static RINGS: SpinLock<Option<BTreeMap<RingId, Arc<SharedRing>>>> = SpinLock::new(None);
@@ -139,11 +155,34 @@ fn ensure_registry(guard: &mut Option<BTreeMap<RingId, Arc<SharedRing>>>) {
 
 /// Creates ring.
 pub fn create_ring(size: usize) -> Result<RingId, RingError> {
-    let ring = Arc::new(allocate_ring(size)?);
+    if size == 0 || size > MAX_RING_SIZE {
+        return Err(RingError::InvalidSize);
+    }
+    let page_count = (size.saturating_add(4095)) / 4096;
+    let bytes = (page_count as u64)
+        .checked_mul(4096)
+        .ok_or(RingError::InvalidSize)?;
+    let charge = match crate::process::current_task_clone() {
+        Some(task) => match task.process.address_space_arc().silo_memory_account() {
+            Some(account) => {
+                account.charge(bytes).map_err(|_| RingError::Alloc)?;
+                Some(RingCharge { account, bytes })
+            }
+            None => None,
+        },
+        None => None,
+    };
+    let mut ring = allocate_ring(size)?;
+    ring._charge = charge;
+    let ring = Arc::new(ring);
     let id = RingId(NEXT_RING_ID.fetch_add(1, Ordering::Relaxed));
     let mut reg = RINGS.lock();
     ensure_registry(&mut *reg);
-    reg.as_mut().unwrap().insert(id, ring);
+    let map = reg.as_mut().unwrap();
+    if map.len() >= MAX_RINGS {
+        return Err(RingError::Alloc);
+    }
+    map.insert(id, ring);
     Ok(id)
 }
 
@@ -222,6 +261,7 @@ pub fn allocate_ring(size: usize) -> Result<SharedRing, RingError> {
         frames,
         owner_cap_ids,
         mapping_cap_ids,
+        _charge: None,
     })
 }
 

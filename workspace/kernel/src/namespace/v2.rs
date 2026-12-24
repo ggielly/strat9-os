@@ -29,7 +29,7 @@
 use crate::{ipc::v2::endpoint::Endpoint, sync::SpinLock, syscall::error::SyscallError};
 use alloc::{
     collections::BTreeMap,
-    string::{String, ToString},
+    string::String,
     sync::Arc,
 };
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -45,14 +45,18 @@ static NEXT_CONN: AtomicU64 = AtomicU64::new(1);
 
 /// Resolve `path` to its bound endpoint.
 pub fn lookup_ep(path: &str) -> Option<Arc<Endpoint>> {
-    NS_V2.lock().get(path).map(|entry| entry.ep.clone())
+    let path = super::normalize_path(path).ok()?;
+    NS_V2.lock().get(&path).map(|entry| entry.ep.clone())
 }
 
 /// Return whether `path` is bound and owned by `silo`.
 pub fn is_owned_by(path: &str, silo: u32) -> bool {
+    let Ok(path) = super::normalize_path(path) else {
+        return false;
+    };
     NS_V2
         .lock()
-        .get(path)
+        .get(&path)
         .is_some_and(|entry| entry.owner_silo == silo)
 }
 
@@ -67,26 +71,28 @@ pub fn bind(
     replace: bool,
     admin: bool,
 ) -> Result<(), SyscallError> {
+    let path = super::normalize_path(path)?;
     let mut ns = NS_V2.lock();
-    if let Some(existing) = ns.get(path) {
+    if let Some(existing) = ns.get(&path) {
         if !replace || (existing.owner_silo != owner_silo && !admin) {
             return Err(SyscallError::AlreadyExists);
         }
     }
-    ns.insert(path.to_string(), NsV2Entry { ep, owner_silo });
+    ns.insert(path, NsV2Entry { ep, owner_silo });
     Ok(())
 }
 
 /// Remove `path` when `caller_silo` owns it or the caller is the silo admin.
 pub fn unbind(path: &str, caller_silo: u32, admin: bool) -> Result<(), SyscallError> {
+    let path = super::normalize_path(path)?;
     let mut ns = NS_V2.lock();
-    let Some(entry) = ns.get(path) else {
+    let Some(entry) = ns.get(&path) else {
         return Err(SyscallError::NotFound);
     };
     if entry.owner_silo != caller_silo && !admin {
         return Err(SyscallError::PermissionDenied);
     }
-    ns.remove(path);
+    ns.remove(&path);
     Ok(())
 }
 

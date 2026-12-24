@@ -95,7 +95,10 @@ pub trait IpcProducer: IpcTransport {
     /// Default implementation concatenates buffers and calls `send()`.
     /// Subtypes may override for zero-copy scatter-gather.
     fn send_vectored(&self, bufs: &[&[u8]]) -> Result<(), IpcError> {
-        let total: usize = bufs.iter().map(|b| b.len()).sum();
+        let total = bufs
+            .iter()
+            .try_fold(0usize, |acc, b| acc.checked_add(b.len()))
+            .ok_or(IpcError::MessageTooLarge)?;
         if total > self.capabilities().max_message_size {
             return Err(IpcError::MessageTooLarge);
         }
@@ -584,7 +587,9 @@ impl TransportManager {
                 )
             }
             TransportLevel::LockFree => {
-                let ring = LockFreeRing::new(capacity.max(4), 2048)
+                // User-supplied capacities are bounded by the syscall too;
+                // clamp here so direct callers cannot request a huge queue.
+                let ring = LockFreeRing::new(capacity.clamp(4, 4096), 2048)
                     .map_err(|_| IpcError::TransportFailed)?;
                 (
                     TransportEndpoint::LockFree(ring.clone()),

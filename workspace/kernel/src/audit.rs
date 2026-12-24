@@ -84,6 +84,8 @@ struct AuditLog {
     head: usize,
     count: usize,
     next_seq: u64,
+    /// Number of oldest entries evicted because the ring was full.
+    overwritten: u64,
 }
 
 impl AuditLog {
@@ -94,13 +96,14 @@ impl AuditLog {
             head: 0,
             count: 0,
             next_seq: 1,
+            overwritten: 0,
         }
     }
 
     fn push(&mut self, category: AuditCategory, pid: u32, silo_id: u32, message: String) {
         let tick = crate::process::scheduler::ticks();
         let seq = self.next_seq;
-        self.next_seq += 1;
+        self.next_seq = self.next_seq.wrapping_add(1);
 
         let entry = AuditEntry {
             seq,
@@ -116,6 +119,7 @@ impl AuditLog {
             self.count += 1;
         } else {
             self.head = (self.head + 1) % AUDIT_CAPACITY;
+            self.overwritten = self.overwritten.saturating_add(1);
         }
     }
 
@@ -154,5 +158,10 @@ pub fn recent(n: usize) -> Vec<AuditEntry> {
 
 /// Return total number of audit events recorded since boot.
 pub fn total_count() -> u64 {
-    AUDIT.lock().next_seq - 1
+    AUDIT.lock().next_seq.wrapping_sub(1)
+}
+
+/// Number of old audit entries overwritten because the ring was full.
+pub fn overwritten_count() -> u64 {
+    AUDIT.lock().overwritten
 }
