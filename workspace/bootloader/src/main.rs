@@ -41,6 +41,7 @@ use uefi::{
 mod boot_plan;
 mod cpu;
 mod elf;
+mod env;
 mod graphics;
 mod memory;
 mod memory_map;
@@ -335,25 +336,42 @@ fn boot_kernel() -> BootResult<()> {
         Ok(handle) => {
             if let Some(mut cfg_file) = handle.into_regular_file() {
                 let mut cfg_buf = [0u8; MAX_BOOT_CONFIG];
-                match cfg_file.read(&mut cfg_buf) {
-                    Ok(n) => {
-                        // This is the only boot-path allocation not protected
-                        // against OOM: skip the config rather than panic.
-                        if boot_cfg.try_reserve(n).is_ok() {
-                            boot_cfg.extend_from_slice(&cfg_buf[..n]);
-                        } else {
-                            uefi::system::with_stdout(|stdout| {
-                                let _ = writeln!(
-                                    stdout,
-                                    "[boot] strat9.cfg skipped: out of memory"
-                                );
-                            });
+                let mut cfg_len = 0usize;
+                let mut read_error = None;
+                while cfg_len < cfg_buf.len() {
+                    match cfg_file.read(&mut cfg_buf[cfg_len..]) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let remaining = cfg_buf.len() - cfg_len;
+                            let n = n.min(remaining);
+                            if n == 0 {
+                                break;
+                            }
+                            cfg_len += n;
+                        }
+                        Err(error) => {
+                            read_error = Some(error.status());
+                            break;
                         }
                     }
-                    Err(error) => uefi::system::with_stdout(|stdout| {
-                        let _ =
-                            writeln!(stdout, "[boot] strat9.cfg read failed: {}", error.status());
-                    }),
+                }
+                if let Some(status) = read_error {
+                    uefi::system::with_stdout(|stdout| {
+                        let _ = writeln!(stdout, "[boot] strat9.cfg read failed: {}", status);
+                    });
+                } else if cfg_len != 0 {
+                    // This is the only boot-path allocation not protected
+                    // against OOM: skip the config rather than panic.
+                    if boot_cfg.try_reserve(cfg_len).is_ok() {
+                        boot_cfg.extend_from_slice(&cfg_buf[..cfg_len]);
+                    } else {
+                        uefi::system::with_stdout(|stdout| {
+                            let _ = writeln!(
+                                stdout,
+                                "[boot] strat9.cfg skipped: out of memory"
+                            );
+                        });
+                    }
                 }
             }
         }
@@ -371,61 +389,25 @@ fn boot_kernel() -> BootResult<()> {
         });
     }
 
-    // Build environment string
-    let mut env_buf = [0u8; 4096];
-    let mut env_len: usize = 0;
-
-    fn env_write(buf: &mut [u8], pos: &mut usize, s: &str) {
-        let bytes = s.as_bytes();
-        let end = (*pos + bytes.len()).min(buf.len() - 1);
-        buf[*pos..end].copy_from_slice(&bytes[..end - *pos]);
-        *pos = end;
-    }
-
+    // Build the loader-owned defaults first in a private buffer so user
+    // configuration can never crowd out mandatory handoff keys such as
+    // loader.paging (which tells the kernel to retire UEFI identity code).
+    let mut loader_env = [0u8; 512];
+    let mut loader_len = 0usize;
+    let loader_limit = loader_env.len() - 1;
+    let mut loader_ok = true;
     {
-        // User configuration first: first match wins in the kernel parser.
-        for raw in boot_cfg.split(|b| *b == b'\n') {
-            let line = match core::str::from_utf8(raw) {
-                Ok(line) => line.trim_end_matches('\r').trim(),
-                Err(_) => continue,
-            };
-            if line.is_empty() || line.starts_with('#') || !line.contains('=') {
-                continue;
-            }
-            // Reject control bytes (including NUL, which would make the kernel
-            // stop parsing the environment early while env_len still counts
-            // the rest) and keys that belong to the loader's own contract.
-            if line.bytes().any(|b| b.is_ascii_control()) {
-                continue;
-            }
-            let key = line.split('=').next().unwrap_or("").trim();
-            if reserved_loader_key(key) {
-                uefi::system::with_stdout(|stdout| {
-                    let _ = writeln!(
-                        stdout,
-                        "[boot] strat9.cfg: ignoring loader-owned key '{}'",
-                        key
-                    );
-                });
-                continue;
-            }
-            env_write(&mut env_buf, &mut env_len, line);
-            env_write(&mut env_buf, &mut env_len, "\n");
-        }
-
-        env_write(
-            &mut env_buf,
-            &mut env_len,
-            "loader=strat9-bootloader-uefi\n",
-        );
-        env_write(&mut env_buf, &mut env_len, "loader.version=0.1.0\n");
-        env_write(&mut env_buf, &mut env_len, "loader.paging=wx-uc-v1\n");
+        let mut push_loader =
+            |line: &str| env::push_line(&mut loader_env, &mut loader_len, loader_limit, line);
+        loader_ok &= push_loader("loader=strat9-bootloader-uefi");
+        loader_ok &= push_loader("loader.version=0.1.0");
+        loader_ok &= push_loader("loader.paging=wx-uc-v1");
 
         let mut tmp = [0u8; 32];
 
         let mut w = buf_str(&mut tmp);
-        let _ = write!(w, "fb.phys=0x{:x}\n", fb_phys);
-        env_write(&mut env_buf, &mut env_len, w.as_str());
+        let _ = write!(w, "fb.phys=0x{:x}", fb_phys);
+        loader_ok &= push_loader(w.as_str());
 
         let mut w = buf_str(&mut tmp);
         let fb_virt = if fb_phys == 0 {
@@ -433,39 +415,99 @@ fn boot_kernel() -> BootResult<()> {
         } else {
             paging::FRAMEBUFFER_BASE + (fb_phys & (PAGE_SIZE - 1))
         };
-        let _ = write!(w, "fb.virt=0x{:x}\n", fb_virt);
-        env_write(&mut env_buf, &mut env_len, w.as_str());
+        let _ = write!(w, "fb.virt=0x{:x}", fb_virt);
+        loader_ok &= push_loader(w.as_str());
 
         let mut w = buf_str(&mut tmp);
-        let _ = write!(w, "fb.width={}\n", fb_width);
-        env_write(&mut env_buf, &mut env_len, w.as_str());
+        let _ = write!(w, "fb.width={}", fb_width);
+        loader_ok &= push_loader(w.as_str());
 
         let mut w = buf_str(&mut tmp);
-        let _ = write!(w, "fb.height={}\n", fb_height);
-        env_write(&mut env_buf, &mut env_len, w.as_str());
+        let _ = write!(w, "fb.height={}", fb_height);
+        loader_ok &= push_loader(w.as_str());
 
         let mut w = buf_str(&mut tmp);
-        let _ = write!(w, "fb.stride={}\n", fb_stride);
-        env_write(&mut env_buf, &mut env_len, w.as_str());
+        let _ = write!(w, "fb.stride={}", fb_stride);
+        loader_ok &= push_loader(w.as_str());
 
         let mut w = buf_str(&mut tmp);
-        let _ = write!(w, "fb.bpp={}\n", fb_bpp);
-        env_write(&mut env_buf, &mut env_len, w.as_str());
+        let _ = write!(w, "fb.bpp={}", fb_bpp);
+        loader_ok &= push_loader(w.as_str());
 
         let mut w = buf_str(&mut tmp);
-        let _ = write!(w, "acpi.rsdp=0x{:x}\n", rsdp_addr);
-        env_write(&mut env_buf, &mut env_len, w.as_str());
+        let _ = write!(w, "acpi.rsdp=0x{:x}", rsdp_addr);
+        loader_ok &= push_loader(w.as_str());
 
-        env_write(&mut env_buf, &mut env_len, "console=ttyS0\n");
-        env_write(&mut env_buf, &mut env_len, "console.baud=115200\n");
+        loader_ok &= push_loader("console=ttyS0");
+        loader_ok &= push_loader("console.baud=115200");
 
         let mut w = buf_str(&mut tmp);
-        let _ = write!(w, "kernel.entry=0x{:x}\n", elf_info.entry);
-        env_write(&mut env_buf, &mut env_len, w.as_str());
+        let _ = write!(w, "kernel.entry=0x{:x}", elf_info.entry);
+        loader_ok &= push_loader(w.as_str());
+    }
+    if !loader_ok {
+        return Err(BootError::invalid(
+            "loader environment exceeds its fixed buffer",
+        ));
     }
 
-    // env_write clamps at buf.len() - 1 (reserving the final NUL slot); reaching
-    // that bound means at least one key=value pair was silently dropped.
+    // Build environment string: user configuration first (first match wins in
+    // the kernel parser), then the mandatory loader defaults.
+    let mut env_buf = [0u8; env::CAPACITY];
+    let mut env_len: usize = 0;
+    let user_limit = env_buf.len() - 1 - loader_len;
+    let mut user_truncated = false;
+
+    for raw in boot_cfg.split(|b| *b == b'\n') {
+        let line = match core::str::from_utf8(raw) {
+            Ok(line) => line.trim_end_matches('\r').trim(),
+            Err(_) => continue,
+        };
+        if line.is_empty() || line.starts_with('#') || !line.contains('=') {
+            continue;
+        }
+        // Reject control bytes (including NUL, which would make the kernel
+        // stop parsing the environment early while env_len still counts
+        // the rest) and keys that belong to the loader's own contract.
+        if line.bytes().any(|b| b.is_ascii_control()) {
+            continue;
+        }
+        let key = line.split('=').next().unwrap_or("").trim();
+        if reserved_loader_key(key) {
+            uefi::system::with_stdout(|stdout| {
+                let _ = writeln!(
+                    stdout,
+                    "[boot] strat9.cfg: ignoring loader-owned key '{}'",
+                    key
+                );
+            });
+            continue;
+        }
+        if !env::push_line(&mut env_buf, &mut env_len, user_limit, line) {
+            user_truncated = true;
+            break;
+        }
+    }
+    let env_limit = env_buf.len() - 1;
+    if !env::push_raw(
+        &mut env_buf,
+        &mut env_len,
+        env_limit,
+        &loader_env[..loader_len],
+    ) {
+        return Err(BootError::invalid("loader environment does not fit"));
+    }
+    env::write_nul(&mut env_buf, env_len);
+    if user_truncated {
+        uefi::system::with_stdout(|stdout| {
+            let _ = writeln!(
+                stdout,
+                "[boot] strat9.cfg truncated to preserve loader environment"
+            );
+        });
+    }
+    // Reaching this bound means the environment exactly filled or lost a
+    // config line; loader defaults are already guaranteed inside it.
     if env_len >= env_buf.len() - 1 {
         uefi::system::with_stdout(|stdout| {
             let _ = writeln!(
@@ -475,7 +517,6 @@ fn boot_kernel() -> BootResult<()> {
             );
         });
     }
-    env_buf[env_len] = 0;
     let env_total_size = env_len + 1;
 
     // Allocate every object that must survive the firmware before leaving UEFI.

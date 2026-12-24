@@ -2,6 +2,7 @@
 //!
 //! `kaslr.rs` is compiled verbatim with small deterministic shims for the
 //! entropy pool and timestamp counter.
+#![allow(dead_code, unused_imports)]
 
 use core::fmt::Write as _;
 use std::sync::Mutex;
