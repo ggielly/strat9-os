@@ -727,7 +727,7 @@ pub fn init() -> Result<usize, &'static str> {
 
     let mut max_apic_id: usize = 0;
     for i in 0..madt_info.local_apic_count {
-        if let Some(ref entry) = madt_info.local_apics[i] {
+        if let Some(ref entry) = madt_info.local_apics.get(i).and_then(|entry| entry.as_ref()) {
             let apic_id = entry.apic_id as usize;
             if apic_id >= MAX_APIC_IDS {
                 log::warn!(
@@ -759,12 +759,18 @@ pub fn init() -> Result<usize, &'static str> {
     let mut expected: usize = 1;
 
     for i in 0..madt_info.local_apic_count {
-        let Some(ref entry) = madt_info.local_apics[i] else {
+        let Some(ref entry) = madt_info.local_apics.get(i).and_then(|entry| entry.as_ref()) else {
             continue;
         };
 
         let apic_id = entry.apic_id as u32;
         if apic_id == bsp_apic_id {
+            continue;
+        }
+        // MADT flags bit 0: 1 = processor enabled. Do not try to boot a
+        // firmware-disabled CPU.
+        if entry.flags & 1 == 0 {
+            log::info!("SMP: skipping disabled APIC id {}", apic_id);
             continue;
         }
 

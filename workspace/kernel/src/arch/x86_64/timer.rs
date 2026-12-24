@@ -69,13 +69,17 @@ static APIC_TICKS_PER_10MS: AtomicU32 = AtomicU32::new(0);
 /// Configures PIT channel 0 to generate interrupts at the specified frequency.
 /// Used as a fallback when APIC timer calibration fails.
 pub fn init_pit(frequency_hz: u32) {
+    if frequency_hz == 0 {
+        log::warn!("PIT: refusing zero target frequency");
+        return;
+    }
     log::info!("========================================");
     log::info!("PIT INITIALIZATION (fallback mode)");
     log::info!("========================================");
     log::info!("Target frequency: {} Hz", frequency_hz);
     log::info!("PIT base frequency: {} Hz", PIT_FREQUENCY);
 
-    let divisor = PIT_FREQUENCY / frequency_hz;
+    let divisor = (PIT_FREQUENCY / frequency_hz).clamp(1, 0xFFFF);
     log::info!("Calculated divisor: {} (0x{:04X})", divisor, divisor);
 
     // Expected actual frequency

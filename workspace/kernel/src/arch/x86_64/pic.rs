@@ -116,6 +116,9 @@ pub fn disable_permanently() {
 
 /// Enable a specific IRQ line.
 pub fn enable_irq(mut irq: u8) {
+    if irq >= 16 {
+        return;
+    }
     let port = if irq < 8 {
         MASTER_DATA
     } else {
@@ -123,13 +126,16 @@ pub fn enable_irq(mut irq: u8) {
         SLAVE_DATA
     };
     unsafe {
-        let value = inb(port) & !(1 << irq);
+        let value = inb(port) & !(1u8 << irq);
         outb(port, value);
     }
 }
 
 /// Disable a specific IRQ line.
 pub fn disable_irq(mut irq: u8) {
+    if irq >= 16 {
+        return;
+    }
     let port = if irq < 8 {
         MASTER_DATA
     } else {
@@ -137,13 +143,16 @@ pub fn disable_irq(mut irq: u8) {
         SLAVE_DATA
     };
     unsafe {
-        let value = inb(port) | (1 << irq);
+        let value = inb(port) | (1u8 << irq);
         outb(port, value);
     }
 }
 
 /// Send End-Of-Interrupt to the PIC for the given IRQ.
 pub fn end_of_interrupt(irq: u8) {
+    if irq >= 16 {
+        return;
+    }
     unsafe {
         if irq >= 8 {
             outb(SLAVE_COMMAND, COMMAND_EOI);

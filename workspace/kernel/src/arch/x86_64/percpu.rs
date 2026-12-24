@@ -421,13 +421,27 @@ pub fn preempt_enable() {
 
 /// Returns `true` if preemption is currently allowed on this CPU
 /// (preempt_count == 0).
+///
+/// Reads the GS-relative counter in one instruction so an IRQ-driven task
+/// migration between the CPU lookup and the load cannot consult another
+/// CPU's slot.
 #[inline]
 pub fn is_preemptible() -> bool {
-    PERCPU[current_cpu_index()]
-        .arch
-        .preempt_count
-        .load(Ordering::Relaxed)
-        == 0
+    if !BSP_GS_INITIALIZED.load(Ordering::Acquire) {
+        return true;
+    }
+    let count: u32;
+    // SAFETY: GS base points at PERCPU[current].arch; offset 24 is
+    // preempt_count (layout asserted above).
+    unsafe {
+        core::arch::asm!(
+            "mov {count:e}, dword ptr gs:[{off}]",
+            count = out(reg) count,
+            off = const PREEMPT_COUNT_OFFSET,
+            options(nostack, preserves_flags, readonly),
+        );
+    }
+    count == 0
 }
 
 /// Get the APIC ID for a given CPU index, or `None` if not present.
