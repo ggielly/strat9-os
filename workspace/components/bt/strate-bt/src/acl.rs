@@ -169,6 +169,8 @@ pub fn fragment(
     if max_payload < 4 {
         return Err(AclError::MtuTooSmall);
     }
+    // Each fragment encodes its length in a 16-bit field.
+    let max_payload = core::cmp::min(max_payload, u16::MAX as usize);
 
     let mut written = 0usize;
     let mut off = 0usize;
@@ -378,4 +380,16 @@ mod tests {
         assert_eq!(done, Some(ln));
         assert_eq!(r.frame(), &l2[..ln]);
     }
+    #[test]
+    fn huge_mtu_is_capped_to_u16_fragment_length() {
+        let pdu = vec![0x5Au8; 70_000];
+        let mut out = vec![0u8; 70_020];
+        let n = fragment(0x40, &pdu, usize::MAX, false, &mut out).unwrap();
+        assert_eq!(u16::from_le_bytes([out[3], out[4]]), u16::MAX);
+        let second = 5 + u16::MAX as usize;
+        assert!(second < n);
+        let second_len = u16::from_le_bytes([out[second + 3], out[second + 4]]) as usize;
+        assert_eq!(second_len, 70_000 - u16::MAX as usize);
+    }
+
 }

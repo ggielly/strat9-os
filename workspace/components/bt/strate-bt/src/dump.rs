@@ -120,8 +120,9 @@ impl Dumper {
     /// Returns `None` when the input slice is exhausted.
     pub fn next_frame(&mut self, data: &[u8], out: &mut [u8], cursor: &mut usize) -> Option<usize> {
         if !self.hello_sent {
+            let n = self.emit(TYPE_HELLO, &[], out)?;
             self.hello_sent = true;
-            return self.emit(TYPE_HELLO, &[], out);
+            return Some(n);
         }
         if *cursor >= data.len() {
             return None;
@@ -288,4 +289,18 @@ mod tests {
         assert_eq!(f.seq, 1);
         assert_eq!(f.payload, &[9]);
     }
+    #[test]
+    fn failed_hello_emit_is_retried() {
+        let mut d = Dumper::new();
+        let mut tiny = [0u8; 4];
+        let mut cursor = 0usize;
+        assert_eq!(d.next_frame(&[1, 2, 3], &mut tiny, &mut cursor), None);
+        assert_eq!(d.seq(), 0);
+        let mut out = [0u8; 32];
+        let n = d.next_frame(&[1, 2, 3], &mut out, &mut cursor).unwrap();
+        let f = decode(&out[..n]).unwrap();
+        assert_eq!(f.kind, TYPE_HELLO);
+        assert_eq!(f.seq, 0);
+    }
+
 }

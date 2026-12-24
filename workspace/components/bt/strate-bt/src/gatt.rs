@@ -263,8 +263,11 @@ impl AttServer for GattServer {
         if offset > len {
             return None;
         }
-        let mut tmp = [0u8; 32];
+        let mut tmp = [0u8; MAX_RX];
         let n = self.copy_value(handle, &mut tmp)?;
+        if offset > n {
+            return None;
+        }
         let take = core::cmp::min(out.len(), n - offset);
         out[..take].copy_from_slice(&tmp[offset..offset + take]);
         Some(take)
@@ -579,4 +582,19 @@ mod tests {
         assert_eq!(s.mtu(), 23);
         assert_eq!(s.tx_value(), b"");
     }
+    #[test]
+    fn long_characteristic_values_are_readable() {
+        let mut s = GattServer::new();
+        let payload = [0xA5u8; 64];
+        s.set_tx(&payload);
+        let mut out = [0u8; 64];
+        let n = s.read(HANDLE_TX_VALUE, 0, &mut out).unwrap();
+        assert_eq!(n, 64);
+        assert_eq!(&out[..n], &payload);
+        let n = s.read(HANDLE_TX_VALUE, 32, &mut out).unwrap();
+        assert_eq!(n, 32);
+        assert_eq!(&out[..n], &payload[32..]);
+        assert!(s.read(HANDLE_TX_VALUE, 65, &mut out).is_none());
+    }
+
 }
