@@ -999,8 +999,16 @@ pub const SOL_SOCKET_LEVEL: u32 = 1;
 pub const SCM_RIGHTS_TYPE: u32 = 1;
 /// `SCM_CREDENTIALS` control-message type.
 pub const SCM_CREDENTIALS_TYPE: u32 = 2;
+/// `SCM_SECURITY` control-message type.
+pub const SCM_SECURITY_TYPE: u32 = 3;
 /// `SO_PASSCRED` socket option (level `SOL_SOCKET`).
 pub const SO_PASSCRED: u64 = 16;
+/// `SO_PEERCRED` socket option (level `SOL_SOCKET`).
+pub const SO_PEERCRED: u64 = 17;
+/// `SO_PEERSEC` socket option (level `SOL_SOCKET`).
+pub const SO_PEERSEC: u64 = 31;
+/// `SO_PASSSEC` socket option (level `SOL_SOCKET`).
+pub const SO_PASSSEC: u64 = 34;
 /// Truncated ancillary-data flag.
 pub const MSG_CTRUNC_FLAG: u32 = 0x08;
 
@@ -1157,14 +1165,16 @@ pub struct ScmCredentials {
     pub gid: u32,
 }
 
-/// Parses all supported control messages (`SCM_RIGHTS` and
-/// `SCM_CREDENTIALS`) in one pass. Returns `None` for malformed buffers.
-pub fn parse_scm_control(
-    raw: &[u8],
+/// Parses all supported control messages (`SCM_RIGHTS`, `SCM_CREDENTIALS`
+/// and `SCM_SECURITY`) in one pass. The security payload has its optional
+/// trailing NUL stripped. Returns `None` for malformed buffers.
+pub fn parse_scm_control_with_security<'a>(
+    raw: &'a [u8],
     fds_out: &mut [i32],
-) -> Option<(usize, Option<ScmCredentials>)> {
+) -> Option<(usize, Option<ScmCredentials>, Option<&'a [u8]>)> {
     let mut count = 0usize;
     let mut creds: Option<ScmCredentials> = None;
+    let mut security: Option<&'a [u8]> = None;
     let mut offset = 0usize;
     while offset + 16 <= raw.len() {
         let cmsg_len = u64::from_le_bytes([
@@ -1214,12 +1224,45 @@ pub fn parse_scm_control(
                 let uid = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
                 let gid = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
                 creds = Some(ScmCredentials { pid, uid, gid });
+            } else if typ == SCM_SECURITY_TYPE {
+                let trimmed = if data.last() == Some(&0) {
+                    &data[..data.len() - 1]
+                } else {
+                    data
+                };
+                security = Some(trimmed);
             }
         }
         let aligned = (cmsg_len + 7) & !7;
         offset = offset.checked_add(aligned)?;
     }
+    Some((count, creds, security))
+}
+
+/// Backwards-compatible parser returning only `SCM_RIGHTS`/`SCM_CREDENTIALS`.
+pub fn parse_scm_control(
+    raw: &[u8],
+    fds_out: &mut [i32],
+) -> Option<(usize, Option<ScmCredentials>)> {
+    let (count, creds, _) = parse_scm_control_with_security(raw, fds_out)?;
     Some((count, creds))
+}
+
+/// Encodes one `SCM_SECURITY` string control message (NUL-terminated payload).
+pub fn encode_scm_security(label: &str, out: &mut [u8]) -> Option<usize> {
+    let payload_len = label.len().checked_add(1)?;
+    let cmsg_len = 16usize.checked_add(payload_len)?;
+    let aligned = (cmsg_len + 7) & !7;
+    if out.len() < aligned {
+        return None;
+    }
+    out[..aligned].fill(0);
+    out[0..8].copy_from_slice(&(cmsg_len as u64).to_le_bytes());
+    out[8..12].copy_from_slice(&SOL_SOCKET_LEVEL.to_le_bytes());
+    out[12..16].copy_from_slice(&SCM_SECURITY_TYPE.to_le_bytes());
+    out[16..16 + label.len()].copy_from_slice(label.as_bytes());
+    out[16 + label.len()] = 0;
+    Some(aligned)
 }
 
 /// Encodes one `SCM_CREDENTIALS` control message into `out`, returning its
@@ -2332,6 +2375,41 @@ mod tests {
         assert_eq!(parsed, Some(cred));
         malformed[0..8].copy_from_slice(&20u64.to_le_bytes());
         assert!(parse_scm_control(&malformed[..24], &mut fds).is_none());
+    }
+
+    #[test]
+    fn scm_security_roundtrip_and_options() {
+        let cred = ScmCredentials {
+            pid: 77,
+            uid: 1000,
+            gid: 1001,
+        };
+        assert_eq!(SO_PEERCRED, 17);
+        assert_eq!(SO_PASSSEC, 34);
+        assert_eq!(SO_PEERSEC, 31);
+        let mut buf = [0u8; 128];
+        let rlen = encode_scm_rights(&[4], &mut buf).unwrap();
+        let clen = encode_scm_credentials(&cred, &mut buf[rlen..]).unwrap();
+        let slen = encode_scm_security("strat9:host", &mut buf[rlen + clen..]).unwrap();
+        let mut fds = [0i32; 4];
+        let (count, parsed_cred, parsed_sec) =
+            parse_scm_control_with_security(&buf[..rlen + clen + slen], &mut fds).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(fds[0], 4);
+        assert_eq!(parsed_cred, Some(cred));
+        assert_eq!(parsed_sec, Some(&b"strat9:host"[..]));
+
+        let mut sec_only = [0u8; 64];
+        let len = encode_scm_security("abc", &mut sec_only).unwrap();
+        assert_eq!(len, 24);
+        let (count, cred, sec) =
+            parse_scm_control_with_security(&sec_only[..len], &mut fds).unwrap();
+        assert_eq!(count, 0);
+        assert_eq!(cred, None);
+        assert_eq!(sec, Some(&b"abc"[..]));
+        assert!(encode_scm_security("long-label", &mut [0u8; 8]).is_none());
+        sec_only[0..8].copy_from_slice(&100u64.to_le_bytes());
+        assert!(parse_scm_control_with_security(&sec_only[..len], &mut fds).is_none());
     }
 
     #[test]

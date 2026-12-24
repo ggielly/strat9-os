@@ -2095,6 +2095,21 @@ pub fn current_cgroup_namespace_key() -> u32 {
     current_namespace_key(strat9_abi::data::SiloLaunch::NS_FLAG_CGROUP)
 }
 
+/// Stable LSM-style security context label for `SCM_SECURITY`/`SO_PASSSEC`.
+pub fn security_context_for_current_task() -> String {
+    let Some(task) = current_task_clone() else {
+        return String::from("strat9:host");
+    };
+    let silo = {
+        let mgr = SILO_MANAGER.lock();
+        mgr.silo_for_task(task.id)
+    };
+    match silo {
+        Some(silo_id) => alloc::format!("strat9:silo:{}", silo_id),
+        None => String::from("strat9:host"),
+    }
+}
+
 /// Namespace flags configured for the current task's silo (0 outside silos).
 pub fn current_namespace_flags() -> u64 {
     let Some(task) = current_task_clone() else {
