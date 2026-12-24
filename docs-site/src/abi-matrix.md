@@ -1,5 +1,7 @@
 # ABI Support Matrix
 
+> **Linux binaries:** Strat9 also ships an opt-in Linux x86_64 syscall personality for unmodified ELF binaries. See [Linux ABI & OCI Bundles](./linux-abi.md) for the kernel table, OCI bundle compiler and current gaps (notably sockets).
+
 Status of POSIX platform APIs on the Strat9 OS x86_64 target, as implemented by the `musl-compat` shim (`workspace/components/musl-compat/src/lib.rs`) and the kernel dispatcher it targets.
 
 Legend: **OK** = mapped to a working syscall · **Broken** = mapped to a syscall whose kernel handler is missing or stubbed, so the call returns `ENOSYS` at runtime · **Stub** = the shim itself returns `ENOSYS` · **Partial** = reachable but semantically degraded.
