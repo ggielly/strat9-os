@@ -101,13 +101,10 @@ fn reply(text: &str) {
 
 /// Human-readable lifecycle state for `list`/`status`.
 fn state_str(child: &SupervisedChild) -> &'static str {
-    if child.pid == 0 {
-        "stopped"
-    } else {
-        match child.health {
-            StrateHealth::Ready => "running",
-            StrateHealth::Failed => "failed",
-        }
+    match child.health {
+        StrateHealth::Ready => "running",
+        StrateHealth::Failed => "failed",
+        StrateHealth::Stopped => "stopped",
     }
 }
 
@@ -121,9 +118,12 @@ fn exit_str(kind: ExitKind) -> String {
     }
 }
 
-/// True when `sender` is a supervised child from an admin silo.
+/// True when `sender` is a live supervised child from an admin silo.
 fn authorized(children: &[SupervisedChild], sender: u64) -> bool {
-    children.iter().any(|c| c.pid == sender && c.admin)
+    sender != 0
+        && children
+            .iter()
+            .any(|c| c.pid != 0 && c.pid == sender && c.admin && c.health == StrateHealth::Ready)
 }
 
 /// Unloads the module of every child owned by `silo_name`.

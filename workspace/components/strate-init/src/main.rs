@@ -36,7 +36,7 @@ extern crate alloc;
 use alloc::{string::String, vec::Vec};
 use core::{alloc::Layout, panic::PanicInfo};
 use init_config::{
-    BootPlan, Diagnostic, PlannedKind, PlannedSilo, Policy, Selection, SiloDef,
+    BootPlan, Diagnostic, PlannedKind, PlannedSilo, Policy, Profile, Selection, SiloDef,
     build_plan_with_policy, build_plan_with_reserved, merge_overlay, parse_config,
 };
 use strat9_syscall::{
@@ -55,6 +55,8 @@ use fmt::log_u32;
 const EAGAIN: usize = 11;
 const MAX_READ_BYTES: usize = 64 * 1024 * 1024;
 const MAX_READ_EAGAIN: usize = 256;
+/// Upper bound for the first `/initfs/init.target` line.
+const MAX_SELECTION_SPEC_BYTES: usize = 4096;
 
 // ---------------------------------------------------------------------------
 // GLOBAL ALLOCATOR (BUMP + BRK)
@@ -106,14 +108,24 @@ fn read_file(path: &str) -> Result<Vec<u8>, &'static str> {
     loop {
         match call::read(fd as usize, &mut chunk) {
             Ok(0) => break,
-            Ok(n) => {
-                if out.len() + n > MAX_READ_BYTES {
+            Ok(n) if n <= chunk.len() => {
+                if n > MAX_READ_BYTES - out.len() {
                     let _ = call::close(fd as usize);
                     log("[init] read_file: file exceeds MAX_READ_BYTES\n");
                     return Err("file too large");
                 }
+                if out.try_reserve(n).is_err() {
+                    let _ = call::close(fd as usize);
+                    log("[init] read_file: out of memory\n");
+                    return Err("out of memory");
+                }
                 out.extend_from_slice(&chunk[..n]);
                 eagain = 0;
+            }
+            Ok(_) => {
+                let _ = call::close(fd as usize);
+                log("[init] read_file: invalid read count\n");
+                return Err("read failed");
             }
             Err(e) if e.to_errno() == EAGAIN => {
                 eagain += 1;
@@ -208,6 +220,10 @@ fn apply_init_target(policy: &mut Policy) {
         .find(|line| !line.trim().is_empty())
         .unwrap_or("")
         .trim();
+    if spec.len() > MAX_SELECTION_SPEC_BYTES {
+        log("[init] CONFIG ERROR: init.target: line too long\n");
+        return;
+    }
     match Selection::from_spec(spec) {
         Ok(selection) => {
             policy.selection.profile = selection.profile;
@@ -230,11 +246,15 @@ fn apply_init_target(policy: &mut Policy) {
     }
 }
 
-/// True when the kernel command line explicitly selects a boot profile.
+/// True when the kernel command line explicitly selects a valid boot profile.
 fn cmdline_sets_target(cmdline: &str) -> bool {
     cmdline
         .split(|c: char| c == '\0' || c.is_whitespace())
-        .any(|token| token.starts_with("init.target="))
+        .any(|token| {
+            token
+                .strip_prefix("init.target=")
+                .is_some_and(|value| Profile::from_name(value).is_some())
+        })
 }
 
 /// Applies `init.target=` / `init.disable=` from the kernel command line.
@@ -287,7 +307,12 @@ fn apply_kernel_cmdline(policy: &mut Policy) {
 /// them to a newly added silo. Shared by `_start` and the `/srv/init` `reload`
 /// command so both apply the same parse, overlay merge and policy rules.
 pub(crate) fn rebuild_plan(reserved: &[u32]) -> BootPlan {
-    let (mut silos, mut diagnostics, policy) = load_primary_silos();
+    let (mut silos, mut diagnostics, mut policy) = load_primary_silos();
+    // Reload must apply the same override precedence as boot: kernel cmdline >
+    // /initfs/init.target > [policy] target. Reading them again also picks up
+    // an updated init.target without a reboot.
+    apply_init_target(&mut policy);
+    apply_kernel_cmdline(&mut policy);
     diagnostics.extend(merge_wasm_test_overlay(&mut silos));
     build_plan_with_reserved(silos, diagnostics, policy, reserved)
 }
