@@ -27,7 +27,7 @@ extern crate alloc;
 #[path = "../../kernel/src/s9vm/decode.rs"]
 mod decode;
 
-use decode::{decode, DecodeError, Decoded, Extension};
+use decode::{decode, decode_cr8, DecodeError, Decoded, Extension};
 
 fn regs() -> [u64; 16] {
     let mut values = [0u64; 16];
@@ -837,4 +837,23 @@ fn decodes_cmp_qword_memory_imm8_sign_extended() {
     assert_eq!(access.size, 8);
     assert_eq!(access.immediate, Some(u64::MAX));
     assert_eq!(access.next_rip, 0x4004);
+}
+
+#[test]
+fn decodes_cr8_moves_only_for_rex_r_extended_cr8() {
+    // 44 0F 20 C1 : mov rcx, cr8 (REX.R selects CR8, rm=1 selects RCX).
+    let read = decode_cr8(&[0x44, 0x0F, 0x20, 0xC1], 0x1000).expect("read cr8");
+    assert!(!read.write);
+    assert_eq!(read.register, 1);
+    assert_eq!(read.next_rip, 0x1004);
+    // 45 0F 22 C1 : mov cr8, r9 (REX.B extends rm to r9).
+    let write = decode_cr8(&[0x45, 0x0F, 0x22, 0xC1], 0x2000).expect("write cr8");
+    assert!(write.write);
+    assert_eq!(write.register, 9);
+    assert_eq!(write.next_rip, 0x2004);
+    // Without REX.R the same ModRM targets CR0, not CR8.
+    assert!(decode_cr8(&[0x0F, 0x22, 0xC1], 0x3000).is_none());
+    // CR moves require a register operand.
+    assert!(decode_cr8(&[0x44, 0x0F, 0x20, 0x01], 0x4000).is_none());
+    assert!(decode_cr8(&[0x44, 0x0F, 0x20], 0x5000).is_none());
 }

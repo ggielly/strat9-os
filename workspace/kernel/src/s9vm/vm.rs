@@ -2107,7 +2107,20 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
                                     unsafe { hardware.set_guest_rip(next_rip) };
                                     Ok(true)
                                 }
-                                None => Ok(false),
+                                None => {
+                                    // AMD-V CR exits do not carry the VT-x
+                                    // qualification; replay CR8 from the
+                                    // instruction bytes through the normal
+                                    // exit handler.
+                                    // SAFETY: hardware current, guest inactive.
+                                    unsafe {
+                                        runtime_guard.machine.handle(
+                                            &mut hardware,
+                                            &mut apic,
+                                            &exit,
+                                        )
+                                    }
+                                }
                             }
                         } else if class == ExitClass::ExtendedState
                             && exit.reason.reason == exit::XSETBV

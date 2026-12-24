@@ -63,7 +63,7 @@ use super::{
     pic::Pic,
     pit::{self, Pit},
     rtc::{self, CmosRtc},
-    system::SystemControl,
+    system::{cr8_to_tpr, decode_cr8_access, tpr_to_cr8, Cr8Access, SystemControl},
     uart::{self, Uart},
     vga::Vga,
     virtio::QueueMemory,
@@ -1062,8 +1062,56 @@ pub fn handle_exit_with_length(
             guest_physical_address,
         ),
         ExitClass::Msr => handle_msr_exit(apic, devices, view, guest),
+        ExitClass::ControlRegister => {
+            handle_cr_exit(apic, view, guest, qualification, instruction_length)
+        }
         _ => Ok(false),
     }
+}
+
+/// Handles a control-register exit that targets CR8 (the architectural view
+/// of the local APIC TPR).
+///
+/// VT-x supplies the GPR and direction in the exit qualification. AMD-V
+/// interrupts CR8 reads/writes without that qualification, so when it is
+/// absent (or not a CR8 access) the instruction at RIP is decoded instead.
+fn handle_cr_exit(
+    apic: &mut LocalApic,
+    view: &mut MemoryView<'_>,
+    guest: &mut dyn GuestContext,
+    qualification: u64,
+    instruction_length: u32,
+) -> Result<bool, EmuError> {
+    if let Some(access) = decode_cr8_access(qualification) {
+        let next_rip = guest.rip().wrapping_add(u64::from(instruction_length));
+        match access {
+            Cr8Access::Read { register } => {
+                guest.set_gpr(register, tpr_to_cr8(apic.tpr()));
+            }
+            Cr8Access::Write { register } => {
+                let value = guest.gpr(register);
+                apic.mmio_write(apic_reg::TPR, u32::from(cr8_to_tpr(value)));
+            }
+        }
+        guest.set_rip(next_rip);
+        return Ok(true);
+    }
+    let linear = guest.cs_base().wrapping_add(guest.rip());
+    let mut bytes = [0u8; decode::MAX_INSTRUCTION];
+    if !view.read(linear, &mut bytes) {
+        return Ok(false);
+    }
+    let Some(access) = decode::decode_cr8(&bytes, guest.rip()) else {
+        return Ok(false);
+    };
+    if access.write {
+        let value = guest.gpr(access.register);
+        apic.mmio_write(apic_reg::TPR, u32::from(cr8_to_tpr(value)));
+    } else {
+        guest.set_gpr(access.register, tpr_to_cr8(apic.tpr()));
+    }
+    guest.set_rip(access.next_rip);
+    Ok(true)
 }
 
 /// Maximum elements moved in one replayed `INS`/`OUTS` instruction.

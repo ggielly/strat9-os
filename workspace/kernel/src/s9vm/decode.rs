@@ -141,6 +141,52 @@ pub struct MsrAccess {
     pub next_rip: u64,
 }
 
+/// A `MOV` to or from CR8 decoded from an instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cr8Access {
+    /// True for `mov cr8, r64` (`0F 22 /r`), false for `mov r64, cr8`.
+    pub write: bool,
+    /// General-purpose register operand (0 = RAX … 15 = R15).
+    pub register: u8,
+    /// Value of RIP after the instruction.
+    pub next_rip: u64,
+}
+
+/// Decodes `mov r64, cr8` or `mov cr8, r64` (the only control-register moves
+/// the AMD-V exit path has to replay from instruction bytes).
+///
+/// CR8 uses the `REX.R` extension of the ModRM `reg` field, so an encoding
+/// without that prefix targets CR0..CR7 and is reported as unsupported.
+pub fn decode_cr8(bytes: &[u8], rip: u64) -> Option<Cr8Access> {
+    let prefixes = parse_prefixes(bytes).ok()?;
+    let rex = prefixes.rex;
+    let mut index = prefixes.opcode_index;
+    if *bytes.get(index)? != 0x0F {
+        return None;
+    }
+    index += 1;
+    let opcode = *bytes.get(index)?;
+    index += 1;
+    if !matches!(opcode, 0x20 | 0x22) {
+        return None;
+    }
+    let modrm = *bytes.get(index)?;
+    index += 1;
+    if modrm >> 6 != 3 {
+        return None;
+    }
+    let control = ((modrm >> 3) & 7) | ((rex & 0x04) << 1);
+    if control != 8 {
+        return None;
+    }
+    let register = (modrm & 7) | ((rex & 0x01) << 3);
+    Some(Cr8Access {
+        write: opcode == 0x22,
+        register,
+        next_rip: rip.wrapping_add(index as u64),
+    })
+}
+
 /// A register-only move decoded from an instruction.
 ///
 /// These forms cannot cause a device exit, but decoding them keeps the
