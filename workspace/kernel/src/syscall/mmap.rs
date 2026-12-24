@@ -67,8 +67,15 @@ const MAP_SHARED: u32 = 1 << 0;
 const MAP_PRIVATE: u32 = 1 << 1;
 const MAP_FIXED: u32 = 1 << 4;
 const MAP_ANONYMOUS: u32 = 1 << 5;
-const MAP_HUGETLB: u32 = 1 << 11; // Standard Linux flag for huge pages
+const MAP_HUGETLB: u32 = 0x0004_0000; // Linux MAP_HUGETLB
 const MAP_FIXED_NOREPLACE: u32 = 1 << 20; // Linux-compatible extension bit.
+// Advisory hints accepted for Linux compatibility (no kernel effect here).
+const MAP_SHARED_HINTS: u32 = 0x0000_0040  // MAP_32BIT / native MAP_NORESERVE
+    | 0x0000_0100 // MAP_GROWSDOWN
+    | 0x0000_2000 // MAP_LOCKED
+    | 0x0000_4000 // MAP_NORESERVE
+    | 0x0000_8000 // MAP_POPULATE
+    | 0x0002_0000; // MAP_STACK
 
 const MREMAP_MAYMOVE: u64 = 1 << 0;
 
@@ -78,14 +85,37 @@ const MREMAP_MAYMOVE: u64 = 1 << 0;
 
 /// Round `addr` up to the nearest 4 KiB page boundary.
 #[inline]
-fn page_align_up(addr: u64) -> u64 {
-    (addr.wrapping_add(4095)) & !4095u64
+fn page_align_up(addr: u64) -> Option<u64> {
+    addr.checked_add(4095).map(|v| v & !4095u64)
 }
 
 /// Round `addr` up to the nearest 2 MiB boundary.
 #[inline]
-fn huge_page_align_up(addr: u64) -> u64 {
-    (addr.wrapping_add((2 * 1024 * 1024) - 1)) & !((2 * 1024 * 1024) - 1)
+fn huge_page_align_up(addr: u64) -> Option<u64> {
+    addr.checked_add((2 * 1024 * 1024) - 1)
+        .map(|v| v & !((2 * 1024 * 1024) - 1))
+}
+
+/// Whether `[start, start + len)` fits in the user address space without
+/// wrapping.
+#[inline]
+fn range_fits_user_space(start: u64, len: u64) -> bool {
+    if len == 0 {
+        return true;
+    }
+    match start.checked_add(len) {
+        Some(end) => start < USER_SPACE_END && end <= USER_SPACE_END,
+        None => false,
+    }
+}
+
+/// Convert a page count / aligned length pair into a `usize`.
+#[inline]
+fn page_count(len_aligned: u64, page_bytes: u64) -> Result<usize, SyscallError> {
+    if len_aligned == 0 || page_bytes == 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    usize::try_from(len_aligned / page_bytes).map_err(|_| SyscallError::InvalidArgument)
 }
 
 /// Convert POSIX protection flags to `VmaFlags`.
@@ -134,8 +164,9 @@ fn map_shared_file(
     }
 
     let task = current_task_clone().ok_or(SyscallError::Fault)?;
+    let fd = u32::try_from(fd_raw).map_err(|_| SyscallError::BadHandle)?;
     let open_file = {
-        task.process.fd_table.lock().get(fd_raw as u32)?
+        task.process.fd_table.lock().get(fd)?
     };
     let mapping = open_file
         .scheme()
@@ -155,11 +186,15 @@ fn map_shared_file(
     }
 
     let addr_space = task.process.address_space_arc();
-    let target = if flags & MAP_FIXED != 0 {
+    let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
+    if fixed && flags & MAP_FIXED != 0 && flags & MAP_FIXED_NOREPLACE != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let target = if fixed {
         if addr % page_bytes != 0 || addr == 0 {
             return Err(SyscallError::InvalidArgument);
         }
-        if addr.saturating_add(map_len) > USER_SPACE_END {
+        if !range_fits_user_space(addr, map_len) {
             return Err(SyscallError::InvalidArgument);
         }
         if flags & MAP_FIXED_NOREPLACE != 0 {
@@ -204,7 +239,7 @@ fn map_shared_file(
         )
         .map_err(|_| SyscallError::OutOfMemory)?;
 
-    if flags & MAP_FIXED == 0 {
+    if !fixed {
         let _ = task
             .process
             .mmap_hint
@@ -216,7 +251,7 @@ fn map_shared_file(
         target,
         target + map_len,
         page_count,
-        fd_raw as u32
+        fd
     );
     Ok(target)
 }
@@ -241,9 +276,17 @@ pub fn sys_mmap(
         return Err(SyscallError::InvalidArgument);
     }
 
-    let known_flags =
-        MAP_SHARED | MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS | MAP_HUGETLB | MAP_FIXED_NOREPLACE;
+    let known_flags = MAP_SHARED
+        | MAP_PRIVATE
+        | MAP_FIXED
+        | MAP_ANONYMOUS
+        | MAP_HUGETLB
+        | MAP_FIXED_NOREPLACE
+        | MAP_SHARED_HINTS;
     if flags & !known_flags != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    if flags & MAP_FIXED != 0 && flags & MAP_FIXED_NOREPLACE != 0 {
         return Err(SyscallError::InvalidArgument);
     }
 
@@ -257,7 +300,7 @@ pub fn sys_mmap(
 
     // File-backed mappings: MAP_PRIVATE + fd => copy file data into anonymous pages.
     if flags & MAP_ANONYMOUS == 0 {
-        let fd = fd_raw as u32;
+        let fd = u32::try_from(fd_raw).map_err(|_| SyscallError::BadHandle)?;
         let file_offset = offset;
 
         let is_private = flags & MAP_PRIVATE != 0;
@@ -276,11 +319,9 @@ pub fn sys_mmap(
             huge_page_align_up(len)
         } else {
             page_align_up(len)
-        };
-        if len_aligned == 0 {
-            return Err(SyscallError::InvalidArgument);
         }
-        let n_pages = (len_aligned / page_bytes) as usize;
+        .ok_or(SyscallError::InvalidArgument)?;
+        let n_pages = page_count(len_aligned, page_bytes)?;
 
         let task = current_task_clone().ok_or(SyscallError::Fault)?;
         let open_file = {
@@ -288,11 +329,12 @@ pub fn sys_mmap(
         };
         let addr_space = task.process.address_space_arc();
 
-        let target = if flags & MAP_FIXED != 0 {
+        let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
+        let target = if fixed {
             if addr % page_bytes != 0 || addr == 0 {
                 return Err(SyscallError::InvalidArgument);
             }
-            if addr.saturating_add(len_aligned) > USER_SPACE_END {
+            if !range_fits_user_space(addr, len_aligned) {
                 return Err(SyscallError::InvalidArgument);
             }
             if flags & MAP_FIXED_NOREPLACE != 0 {
@@ -325,7 +367,7 @@ pub fn sys_mmap(
             .map_err(|_| SyscallError::OutOfMemory)?;
 
         // Copy file content into the mapped pages via HHDM.
-        let read_len = len as usize;
+        let read_len = usize::try_from(len).map_err(|_| SyscallError::InvalidArgument)?;
         let mut kbuf = [0u8; 4096];
         let mut file_off = file_offset;
         let mut dst_off = 0usize;
@@ -353,7 +395,7 @@ pub fn sys_mmap(
             dst_off += n;
         }
 
-        if flags & MAP_FIXED == 0 {
+        if !fixed {
             let new_hint = target.saturating_add(len_aligned);
             let _ = task
                 .process
@@ -393,23 +435,22 @@ pub fn sys_mmap(
         huge_page_align_up(len)
     } else {
         page_align_up(len)
-    };
-    if len_aligned == 0 {
-        // len was so large that aligning it overflowed to 0.
-        return Err(SyscallError::InvalidArgument);
     }
-    let n_pages = (len_aligned / page_bytes) as usize;
+    .ok_or(SyscallError::InvalidArgument)?;
+    let n_pages = page_count(len_aligned, page_bytes)?;
 
     //  Determine the target virtual address
     let task = current_task_clone().ok_or(SyscallError::Fault)?;
     let addr_space = task.process.address_space_arc();
 
-    let target = if flags & MAP_FIXED != 0 {
-        // MAP_FIXED: the caller demands this exact page-aligned address.
+    let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
+    let target = if fixed {
+        // MAP_FIXED / MAP_FIXED_NOREPLACE: the caller demands this exact
+        // page-aligned address.
         if addr % page_bytes != 0 || addr == 0 {
             return Err(SyscallError::InvalidArgument);
         }
-        if addr.saturating_add(len_aligned) > USER_SPACE_END {
+        if !range_fits_user_space(addr, len_aligned) {
             return Err(SyscallError::InvalidArgument);
         }
         if flags & MAP_FIXED_NOREPLACE != 0 {
@@ -448,7 +489,7 @@ pub fn sys_mmap(
         .map_err(|_| SyscallError::OutOfMemory)?;
 
     //  Advance mmap_hint past the new mapping (non-fixed only)
-    if flags & MAP_FIXED == 0 {
+    if !fixed {
         let new_hint = target.saturating_add(len_aligned);
         // Atomically advance: only update if it moves forward.
         let _ = task
@@ -486,11 +527,8 @@ pub fn sys_munmap(addr: u64, len: u64) -> Result<u64, SyscallError> {
         return Err(SyscallError::InvalidArgument);
     }
 
-    let len_aligned = page_align_up(len);
-    if len_aligned == 0 {
-        return Err(SyscallError::InvalidArgument);
-    }
-    if addr.saturating_add(len_aligned) > USER_SPACE_END {
+    let len_aligned = page_align_up(len).ok_or(SyscallError::InvalidArgument)?;
+    if !range_fits_user_space(addr, len_aligned) {
         return Err(SyscallError::InvalidArgument);
     }
 
@@ -544,15 +582,14 @@ pub fn sys_mremap(
         huge_page_align_up(old_size)
     } else {
         page_align_up(old_size)
-    };
+    }
+    .ok_or(SyscallError::InvalidArgument)?;
     let new_len_aligned = if vma.page_size == crate::memory::address_space::VmaPageSize::Huge {
         huge_page_align_up(new_size)
     } else {
         page_align_up(new_size)
-    };
-    if old_len_aligned == 0 || new_len_aligned == 0 {
-        return Err(SyscallError::InvalidArgument);
     }
+    .ok_or(SyscallError::InvalidArgument)?;
 
     let tracked_len = (vma.page_count as u64)
         .checked_mul(page_bytes)
@@ -580,9 +617,12 @@ pub fn sys_mremap(
     let grow_start = old_addr
         .checked_add(old_len_aligned)
         .ok_or(SyscallError::InvalidArgument)?;
+    if !range_fits_user_space(grow_start, grow_len) {
+        return Err(SyscallError::InvalidArgument);
+    }
 
     if !addr_space.has_mapping_in_range(grow_start, grow_len) {
-        let grow_pages = (grow_len / page_bytes) as usize;
+        let grow_pages = page_count(grow_len, page_bytes)?;
         addr_space
             .reserve_region(
                 grow_start,
@@ -606,7 +646,7 @@ pub fn sys_mremap(
         return Err(SyscallError::OutOfMemory);
     }
 
-    let new_pages = (new_len_aligned / page_bytes) as usize;
+    let new_pages = page_count(new_len_aligned, page_bytes)?;
     let new_addr = addr_space
         .find_free_vma_range(crate::kaslr::mmap_base(), new_pages, vma.page_size)
         .ok_or(SyscallError::OutOfMemory)?;
@@ -630,11 +670,8 @@ pub fn sys_mprotect(addr: u64, len: u64, prot: u64) -> Result<u64, SyscallError>
         return Err(SyscallError::InvalidArgument);
     }
 
-    let len_aligned = page_align_up(len);
-    if len_aligned == 0 {
-        return Err(SyscallError::InvalidArgument);
-    }
-    if addr.saturating_add(len_aligned) > USER_SPACE_END {
+    let len_aligned = page_align_up(len).ok_or(SyscallError::InvalidArgument)?;
+    if !range_fits_user_space(addr, len_aligned) {
         return Err(SyscallError::InvalidArgument);
     }
 
@@ -719,6 +756,9 @@ pub fn sys_mem_region_map(handle: u64, addr_hint: u64, out_ptr: u64) -> Result<u
     if out_ptr == 0 {
         return Err(SyscallError::Fault);
     }
+    // Validate the output buffer before adding a mapping so EFAULT cannot
+    // leave a leaked VMA behind.
+    let user = crate::memory::UserSliceWrite::new(out_ptr, core::mem::size_of::<u64>())?;
 
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     let caps = unsafe { &*task.process.capabilities.get() };
@@ -753,8 +793,10 @@ pub fn sys_mem_region_map(handle: u64, addr_hint: u64, out_ptr: u64) -> Result<u
             crate::memory::RegionCapError::InconsistentState => SyscallError::IoError,
         })?;
 
-    let user = crate::memory::UserSliceWrite::new(out_ptr, core::mem::size_of::<u64>())?;
-    user.copy_from(&base.to_ne_bytes());
+    let bytes = base.to_ne_bytes();
+    if user.copy_from(&bytes) != bytes.len() {
+        return Err(SyscallError::Fault);
+    }
     Ok(size)
 }
 
@@ -791,7 +833,9 @@ pub fn sys_mem_region_info(handle: u64, out_ptr: u64) -> Result<u64, SyscallErro
             core::mem::size_of::<MemoryRegionInfoAbi>(),
         )
     };
-    user.copy_from(bytes);
+    if user.copy_from(bytes) != bytes.len() {
+        return Err(SyscallError::Fault);
+    }
     Ok(0)
 }
 
@@ -839,16 +883,20 @@ pub fn sys_brk(addr: u64) -> Result<u64, SyscallError> {
         return Ok(current_brk); // return unchanged (Linux behaviour)
     }
 
-    //  Compute page-aligned extents ========================================================================================================================
+    //  Compute page-aligned extents ========================================================================================================================================================
     // The heap occupies [BRK_BASE, page_align_up(current_brk)).
     // Any bytes in the last partial page are already backed but not accounted
     // for in the page-end calculation : they stay mapped on shrink.
-    let old_page_end = page_align_up(current_brk);
-    let new_page_end = page_align_up(addr);
+    let old_page_end = page_align_up(current_brk).unwrap_or(current_brk);
+    let Some(new_page_end) = page_align_up(addr) else {
+        // Aligning near the top of the address space would wrap; refuse the
+        // brk change and return the unchanged break (Linux brk contract).
+        return Ok(current_brk);
+    };
 
     if new_page_end > old_page_end {
         //  Grow: map [old_page_end, new_page_end) ================================================================================
-        let n_pages = ((new_page_end - old_page_end) / 4096) as usize;
+        let n_pages = page_count(new_page_end - old_page_end, 4096)?;
         let vma_flags = VmaFlags {
             readable: true,
             writable: true,

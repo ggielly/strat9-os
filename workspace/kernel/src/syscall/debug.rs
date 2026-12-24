@@ -45,6 +45,9 @@ pub fn sys_debug_log(buf_ptr: u64, buf_len: u64) -> Result<u64, SyscallError> {
     // Copy into kernel buffer
     let mut kbuf = [0u8; 4096];
     let copied = user_buf.copy_to(&mut kbuf);
+    if copied != len {
+        return Err(SyscallError::Fault);
+    }
 
     let msg = core::str::from_utf8(&kbuf[..copied]).unwrap_or("<invalid utf8>");
 

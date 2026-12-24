@@ -235,9 +235,6 @@ pub fn sys_chan_close(handle: u64) -> Result<u64, SyscallError> {
         return Err(SyscallError::BadHandle);
     }
     let chan_id = ChanId::from_u64(cap.resource as u64);
-    let has_revoke = cap.permissions.revoke;
-
-    // Look up the channel to get its capacity for quota release.
     let capacity = channel::get_channel(chan_id)
         .map(|c| c.capacity())
         .unwrap_or(0);
@@ -247,19 +244,23 @@ pub fn sys_chan_close(handle: u64) -> Result<u64, SyscallError> {
         .ok_or(SyscallError::BadHandle)?;
     debug_assert_eq!(cap.resource_type, ResourceType::Channel);
 
-    // Release per-process IPC quota for this handle.
-    task.process.ipc_quota.release(capacity);
-
-    if has_revoke {
-        // Full release: decrement global refcount and destroy channel if
-        // this was the last capability referencing it.
-        crate::capability::release_capability(&cap, Some(task.id));
-    } else {
-        // Local-only close: decrement the global refcount without triggering
-        // channel destruction.  The channel stays alive until all other
-        // capabilities (held by other processes) are also dropped.
-        crate::capability::get_capability_manager().revoke_capability(cap.id);
+    // `CapabilityTable::remove` already removed the handle from the global
+    // registry and decremented the resource refcount. Release the per-process
+    // quota only when this was the last handle system-wide (and only if this
+    // process actually owns a reservation; a forked child starts empty).
+    let remaining = crate::capability::get_capability_manager()
+        .resource_capability_count(ResourceType::Channel, cap.resource);
+    if remaining == 0 {
+        let quota = task.process.ipc_quota.snapshot();
+        if quota.channels > 0 && quota.queue_slots >= capacity as u64 {
+            task.process.ipc_quota.release(capacity);
+        }
     }
+
+    // Always run the last-reference destruction hook. The old revoke-only
+    // path leaked every channel because the creator capability does not
+    // carry the `revoke` permission.
+    crate::capability::release_capability(&cap, Some(task.id));
 
     log::debug!("syscall: CHAN_CLOSE(handle={}) => chan={}", handle, chan_id);
     Ok(0)

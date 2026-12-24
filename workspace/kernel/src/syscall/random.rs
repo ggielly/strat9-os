@@ -52,8 +52,11 @@ const GRND_FLAGS_MASK: u32 = GRND_NONBLOCK | GRND_RANDOM;
 /// # POSIX compatibility
 /// POSIX signature: `ssize_t getrandom(void *buf, size_t buflen, unsigned int flags)`
 pub fn sys_getrandom(buf: u64, len: usize, flags: u32) -> Result<u64, SyscallError> {
-    if buf == 0 || len == 0 {
-        return Err(SyscallError::InvalidArgument);
+    if len == 0 {
+        return Ok(0);
+    }
+    if buf == 0 {
+        return Err(SyscallError::Fault);
     }
 
     if flags & !GRND_FLAGS_MASK != 0 {
@@ -74,6 +77,8 @@ pub fn sys_getrandom(buf: u64, len: usize, flags: u32) -> Result<u64, SyscallErr
     crate::entropy::fill_random(&mut tmp[..actual_len]);
 
     let user = UserSliceWrite::new(buf, actual_len)?;
-    user.copy_from(&tmp[..actual_len]);
+    if user.copy_from(&tmp[..actual_len]) != actual_len {
+        return Err(SyscallError::Fault);
+    }
     Ok(actual_len as u64)
 }

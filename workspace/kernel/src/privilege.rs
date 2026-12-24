@@ -663,15 +663,26 @@ impl PrivilegeState {
 
     /// Replaces the limit with a subset of the current one and shrinks the
     /// other sets accordingly. Widening is rejected.
+    ///
+    /// The transition is transactional: if the resulting state fails
+    /// validation (for example when a permitted parent is narrowed to a
+    /// child leaf), the original state is left untouched. Sets are reduced
+    /// by closure so a narrower limit cannot leave `effective` holding a
+    /// descendant while `permitted` lost the parent that implied it.
     pub fn restrict_limit(&mut self, new_limit: PrivilegeSet) -> Result<(), PrivilegeError> {
-        if !new_limit.closure().is_subset_of(&self.limit.closure()) {
+        let new_limit_closure = new_limit.closure();
+        if !new_limit_closure.is_subset_of(&self.limit.closure()) {
             return Err(PrivilegeError::LimitWiden);
         }
-        self.limit = new_limit;
-        self.effective = self.effective.restrict_to(&new_limit);
-        self.permitted = self.permitted.restrict_to(&new_limit);
-        self.inheritable = self.inheritable.restrict_to(&new_limit);
-        self.validate()
+        let next = Self {
+            effective: self.effective.closure().intersection(&new_limit_closure),
+            permitted: self.permitted.closure().intersection(&new_limit_closure),
+            inheritable: self.inheritable.closure().intersection(&new_limit_closure),
+            limit: new_limit,
+        };
+        next.validate()?;
+        *self = next;
+        Ok(())
     }
 
     /// Computes the state after `exec` of an image carrying `file`
@@ -911,6 +922,42 @@ mod tests {
         assert!(state.permitted().is_empty());
         assert!(state.inheritable().is_empty());
         assert_eq!(state.limit(), empty);
+    }
+
+    #[test]
+    fn restricting_limit_that_narrows_a_parent_keeps_state_valid() {
+        // Effective/permitted/limit all hold the NetworkAdmin parent. The
+        // new limit only covers its child NetworkConfig: the closure
+        // reduction must downgrade permitted to the child too, instead of
+        // dropping the parent and leaving effective orphaned.
+        let admin = PrivilegeSet::single(Privilege::NetworkAdmin);
+        let child = PrivilegeSet::single(Privilege::NetworkConfig);
+        let mut state = PrivilegeState::new(child, admin, PrivilegeSet::EMPTY, admin).unwrap();
+        state.restrict_limit(child).unwrap();
+        assert!(state.has(Privilege::NetworkConfig));
+        assert!(!state.has(Privilege::RawIo));
+        assert!(state.validate().is_ok());
+        assert!(state.effective().is_subset_of(&state.permitted()));
+        assert!(state.permitted().is_subset_of(&state.limit().closure()));
+    }
+
+    #[test]
+    fn failed_limit_restriction_is_transactional() {
+        let admin = PrivilegeSet::single(Privilege::NetworkAdmin);
+        let mut state = PrivilegeState::new(
+            PrivilegeSet::EMPTY,
+            admin,
+            PrivilegeSet::EMPTY,
+            admin,
+        )
+        .unwrap();
+        let before = state;
+        let widened = PrivilegeSet::single(Privilege::Time);
+        assert_eq!(
+            state.restrict_limit(widened),
+            Err(PrivilegeError::LimitWiden)
+        );
+        assert_eq!(state, before);
     }
 
     #[test]

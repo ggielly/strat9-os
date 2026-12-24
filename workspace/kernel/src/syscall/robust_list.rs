@@ -57,9 +57,13 @@ const TID_MASK: u32 = 0x3FFF_FFFF;
 /// * 0 on success
 /// * -EINVAL if len is invalid
 pub fn sys_set_robust_list(head: u64, len: usize) -> Result<u64, SyscallError> {
-    // On x86_64, robust_list_head is 24 bytes. Accept any len >= 24.
-    if head != 0 && len < 24 {
+    // Linux requires len == sizeof(struct robust_list_head) (24 bytes on
+    // x86_64) and validates the user structure at registration time.
+    if len != 24 {
         return Err(SyscallError::InvalidArgument);
+    }
+    if head != 0 {
+        UserSliceRead::new(head, len)?;
     }
 
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
@@ -83,11 +87,22 @@ pub fn sys_set_robust_list(head: u64, len: usize) -> Result<u64, SyscallError> {
 /// * -EFAULT if head_ptr or len_ptr are invalid
 /// * -EPERM if not permitted to access the task
 pub fn sys_get_robust_list(pid: i64, head_ptr: u64, len_ptr: u64) -> Result<u64, SyscallError> {
+    if pid < 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let caller = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     let task = if pid == 0 {
-        current_task_clone().ok_or(SyscallError::PermissionDenied)?
+        caller.clone()
     } else {
-        let pid_u = pid as u32;
-        crate::process::get_task_by_pid(pid_u.into()).ok_or(SyscallError::NotFound)?
+        let pid_u = u32::try_from(pid).map_err(|_| SyscallError::InvalidArgument)?;
+        let target = crate::process::get_task_by_pid(pid_u.into())
+            .ok_or(SyscallError::NotFound)?;
+        // Same uid/permission rule as kill(2); otherwise any process could
+        // read another process's robust-list pointer and length.
+        if !super::signal::has_kill_permission(&caller, target.id)? {
+            return Err(SyscallError::PermissionDenied);
+        }
+        target
     };
 
     let head = task
@@ -97,13 +112,28 @@ pub fn sys_get_robust_list(pid: i64, head_ptr: u64, len_ptr: u64) -> Result<u64,
         .robust_list_len
         .load(core::sync::atomic::Ordering::Relaxed);
 
-    if head_ptr != 0 {
-        let user = UserSliceWrite::new(head_ptr, core::mem::size_of::<u64>())?;
-        user.copy_from(&head.to_ne_bytes());
+    // Validate both output pointers before writing either.
+    let head_out = if head_ptr != 0 {
+        Some(UserSliceWrite::new(head_ptr, core::mem::size_of::<u64>())?)
+    } else {
+        None
+    };
+    let len_out = if len_ptr != 0 {
+        Some(UserSliceWrite::new(len_ptr, core::mem::size_of::<usize>())?)
+    } else {
+        None
+    };
+    if let Some(user) = head_out {
+        let bytes = head.to_ne_bytes();
+        if user.copy_from(&bytes) != bytes.len() {
+            return Err(SyscallError::Fault);
+        }
     }
-    if len_ptr != 0 {
-        let user = UserSliceWrite::new(len_ptr, core::mem::size_of::<usize>())?;
-        user.copy_from(&len.to_ne_bytes());
+    if let Some(user) = len_out {
+        let bytes = len.to_ne_bytes();
+        if user.copy_from(&bytes) != bytes.len() {
+            return Err(SyscallError::Fault);
+        }
     }
 
     Ok(0)
@@ -125,6 +155,7 @@ pub fn cleanup_robust_list(task: &crate::process::Task) {
     }
 
     let tid = task.tid;
+    let tgid = task.tgid;
 
     // Read the robust_list_head fields from userspace via read_u64:
     //   offset 0: list.next (first entry pointer, u64)
@@ -150,7 +181,7 @@ pub fn cleanup_robust_list(task: &crate::process::Task) {
 
     // Handle the pending entry first (it may not be in the list yet)
     if pending != 0 && pending != head_ptr {
-        mark_futex_owner_died(pending, futex_offset, tid);
+        mark_futex_owner_died(pending, futex_offset, tid, tgid);
     }
 
     // Walk the linked list
@@ -168,7 +199,7 @@ pub fn cleanup_robust_list(task: &crate::process::Task) {
         };
 
         // Mark the futex as owner-died if this task still holds it
-        mark_futex_owner_died(entry, futex_offset, tid);
+        mark_futex_owner_died(entry, futex_offset, tid, tgid);
 
         entry = next_ptr;
         count += 1;
@@ -179,8 +210,14 @@ pub fn cleanup_robust_list(task: &crate::process::Task) {
 ///
 /// Reads the futex value at (entry + futex_offset). If the lower 30 bits
 /// match `tid`, sets bit 30 (FUTEX_OWNER_DIED) and does a FUTEX_WAKE.
-fn mark_futex_owner_died(entry: u64, futex_offset: i64, tid: u32) {
-    let futex_addr = (entry as i64 + futex_offset) as u64;
+fn mark_futex_owner_died(entry: u64, futex_offset: i64, tid: u32, tgid: u32) {
+    let Some(futex_addr) = (entry as i64).checked_add(futex_offset) else {
+        return;
+    };
+    let futex_addr = futex_addr as u64;
+    if futex_addr & 3 != 0 {
+        return;
+    }
 
     // Read the futex word (u32) by reading 4 bytes
     let futex_val = match read_u32_from_user(futex_addr) {
@@ -198,19 +235,20 @@ fn mark_futex_owner_died(entry: u64, futex_offset: i64, tid: u32) {
 
     // Write the new value to userspace
     if let Ok(user) = UserSliceWrite::new(futex_addr, 4) {
-        user.copy_from(&new_val.to_ne_bytes());
+        let bytes = new_val.to_ne_bytes();
+        if user.copy_from(&bytes) != bytes.len() {
+            return;
+        }
+    } else {
+        return;
     }
 
-    // Wake all waiters on this futex
-    let _ = crate::syscall::futex::sys_futex_wake(futex_addr, u32::MAX);
+    // Push the futex-level wake into the dying task's own thread group.
+    let _ = crate::syscall::futex::wake_for_tgid(tgid, futex_addr, u32::MAX);
 }
 
 /// Read a u32 from userspace memory at the given address.
 fn read_u32_from_user(addr: u64) -> Option<u32> {
     let slice = UserSliceRead::new(addr, 4).ok()?;
-    let b0 = slice.read_u8(0).ok()? as u32;
-    let b1 = slice.read_u8(1).ok()? as u32;
-    let b2 = slice.read_u8(2).ok()? as u32;
-    let b3 = slice.read_u8(3).ok()? as u32;
-    Some(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+    slice.read_val::<u32>().ok()
 }

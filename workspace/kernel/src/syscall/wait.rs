@@ -230,6 +230,9 @@ pub fn sys_waitpid(pid: i64, status_ptr: u64, options: u32) -> Result<u64, Sysca
     let wnohang = options & WNOHANG != 0;
 
     let parent_id = current_task_id().ok_or(SyscallError::Fault)?;
+    if status_ptr != 0 {
+        validate_user_write(status_ptr, core::mem::size_of::<i32>())?;
+    }
 
     // Build child filter.
     //   pid > 0  => wait for that specific child
@@ -237,7 +240,8 @@ pub fn sys_waitpid(pid: i64, status_ptr: u64, options: u32) -> Result<u64, Sysca
     //   pid == 0  => process-group semantics (not supported)
     //   pid < -1  => wait for group |pid| (not supported)
     let target: Option<TaskId> = if pid > 0 {
-        match get_child_task_id_by_pid(parent_id, pid as u32) {
+        let pid = u32::try_from(pid).map_err(|_| SyscallError::InvalidArgument)?;
+        match get_child_task_id_by_pid(parent_id, pid) {
             Some(t) => Some(t),
             None => return Err(SyscallError::NoChildren),
         }
@@ -279,6 +283,9 @@ pub fn sys_waitpid(pid: i64, status_ptr: u64, options: u32) -> Result<u64, Sysca
 /// Errors: `-ECHILD`, `-EINTR`.
 pub fn sys_wait(waitmsg_ptr: u64) -> Result<u64, SyscallError> {
     let parent_id = current_task_id().ok_or(SyscallError::Fault)?;
+    if waitmsg_ptr != 0 {
+        validate_user_write(waitmsg_ptr, core::mem::size_of::<Waitmsg>())?;
+    }
     let (_child, child_pid, status) = wait_blocking(parent_id, None)?;
 
     if waitmsg_ptr != 0 {
@@ -318,7 +325,11 @@ fn write_wstatus(status_ptr: u64, exit_code: i32) -> Result<(), SyscallError> {
     Ok(())
 }
 
-/// Performs the resolve cow for range operation.
+/// Resolve copy-on-write pages over a user range.
+///
+/// The range may include pages that are already writable; those are not COW
+/// faults and must be skipped. The caller revalidates the full range after
+/// resolving, which catches a genuinely read-only page.
 fn resolve_cow_for_range(ptr: u64, len: usize) -> Result<(), SyscallError> {
     if len == 0 {
         return Ok(());
@@ -326,32 +337,46 @@ fn resolve_cow_for_range(ptr: u64, len: usize) -> Result<(), SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::Fault)?;
     let address_space = task.process.address_space_arc();
     let start = ptr & !0xfff;
-    let end = (ptr + (len as u64).saturating_sub(1)) & !0xfff;
+    let end = ptr
+        .checked_add((len as u64).saturating_sub(1))
+        .ok_or(SyscallError::Fault)?
+        & !0xfff;
     let mut page = start;
     loop {
-        crate::syscall::fork::handle_cow_fault(page, &address_space)
-            .map_err(|_| SyscallError::Fault)?;
+        match crate::syscall::fork::handle_cow_fault(page, &address_space) {
+            Ok(()) => {}
+            // Already-writable (non-COW) page inside a mixed range: final
+            // UserSliceWrite validation decides whether it is really writable.
+            Err(crate::syscall::fork::NOT_COW_PAGE) => {}
+            Err(_) => return Err(SyscallError::Fault),
+        }
         if page == end {
             break;
         }
-        page = page.saturating_add(4096);
+        page = page.checked_add(4096).ok_or(SyscallError::Fault)?;
     }
     Ok(())
 }
 
-/// Writes user with cow.
-fn write_user_with_cow(ptr: u64, data: &[u8]) -> Result<(), SyscallError> {
-    match UserSliceWrite::new(ptr, data.len()) {
-        Ok(user) => {
-            user.copy_from(data);
-            Ok(())
-        }
+/// Validate that a user output range is writable, resolving COW pages.
+fn validate_user_write(ptr: u64, len: usize) -> Result<(), SyscallError> {
+    match UserSliceWrite::new(ptr, len) {
+        Ok(_) => Ok(()),
         Err(crate::memory::UserSliceError::PermissionDenied) => {
-            resolve_cow_for_range(ptr, data.len())?;
-            let user = UserSliceWrite::new(ptr, data.len())?;
-            user.copy_from(data);
+            resolve_cow_for_range(ptr, len)?;
+            UserSliceWrite::new(ptr, len)?;
             Ok(())
         }
         Err(e) => Err(e.into()),
     }
+}
+
+/// Writes user with cow.
+fn write_user_with_cow(ptr: u64, data: &[u8]) -> Result<(), SyscallError> {
+    validate_user_write(ptr, data.len())?;
+    let user = UserSliceWrite::new(ptr, data.len())?;
+    if user.copy_from(data) != data.len() {
+        return Err(SyscallError::Fault);
+    }
+    Ok(())
 }
