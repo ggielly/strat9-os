@@ -73,6 +73,8 @@ enum OpState {
     },
     Join {
         target_tid: u32,
+        /// Cached join result so partial reads can serve the remaining bytes.
+        status: Option<i32>,
     },
     Static(Op),
 }
@@ -251,7 +253,13 @@ impl Scheme for ThreadsScheme {
             "stats" => (Op::Stats, OpState::Static(Op::Stats)),
             p if p.starts_with("join/") => {
                 let target = Self::parse_join(p)?;
-                (Op::Join, OpState::Join { target_tid: target })
+                (
+                    Op::Join,
+                    OpState::Join {
+                        target_tid: target,
+                        status: None,
+                    },
+                )
             }
             p if p.starts_with("kill/") => {
                 Self::handle_kill_open(p)?;
@@ -291,35 +299,32 @@ impl Scheme for ThreadsScheme {
                     // read before write: protocol violation.
                     return Err(SyscallError::InvalidArgument);
                 };
-                if offset != 0 {
-                    return Ok(0);
-                }
-                let bytes = tid.to_le_bytes();
-                let n = bytes.len().min(buf.len());
-                buf[..n].copy_from_slice(&bytes[..n]);
-                Ok(n)
+                serve_bytes(&tid.to_le_bytes(), offset, buf)
             }
-            OpState::Join { target_tid } => {
-                // Blocking reap loop shared with SYS_THREAD_JOIN.
-                let (_tid, status) = thread_ops::join_task(target_tid)?;
-                if offset != 0 {
-                    return Ok(0);
-                }
-                let bytes = status.to_le_bytes();
-                let n = bytes.len().min(buf.len());
-                buf[..n].copy_from_slice(&bytes[..n]);
-                Ok(n)
+            OpState::Join {
+                target_tid,
+                status,
+            } => {
+                let status = match status {
+                    Some(status) => status,
+                    None => {
+                        // Blocking reap loop shared with SYS_THREAD_JOIN. It
+                        // runs without the states lock held.
+                        let (_tid, status) = thread_ops::join_task(target_tid)?;
+                        let mut states = self.states.lock();
+                        match states.get_mut(&file_id) {
+                            Some(OpState::Join { status: slot, .. }) => *slot = Some(status),
+                            _ => return Err(SyscallError::BadHandle),
+                        }
+                        status
+                    }
+                };
+                serve_bytes(&status.to_le_bytes(), offset, buf)
             }
             OpState::Static(op) => match op {
                 Op::Current => {
                     let tid = thread_ops::current_thread_tid()?;
-                    if offset != 0 {
-                        return Ok(0);
-                    }
-                    let bytes = tid.to_le_bytes();
-                    let n = bytes.len().min(buf.len());
-                    buf[..n].copy_from_slice(&bytes[..n]);
-                    Ok(n)
+                    serve_bytes(&tid.to_le_bytes(), offset, buf)
                 }
                 Op::Yield => {
                     crate::process::yield_task();
@@ -435,13 +440,21 @@ impl Scheme for ThreadsScheme {
 
 /// Serve string content honoring read offsets (procfs pattern).
 fn serve_string(content: &str, offset: u64, buf: &mut [u8]) -> Result<usize, SyscallError> {
-    if offset >= content.len() as u64 {
+    serve_bytes(content.as_bytes(), offset, buf)
+}
+
+/// Serve fixed binary content honoring read offsets.
+fn serve_bytes(content: &[u8], offset: u64, buf: &mut [u8]) -> Result<usize, SyscallError> {
+    let Ok(start) = usize::try_from(offset) else {
+        return Ok(0);
+    };
+    if start >= content.len() {
         return Ok(0);
     }
-    let start = offset as usize;
-    let end = core::cmp::min(start + buf.len(), content.len());
-    buf[..end - start].copy_from_slice(&content.as_bytes()[start..end]);
-    Ok(end - start)
+    let end = start.saturating_add(buf.len()).min(content.len());
+    let n = end - start;
+    buf[..n].copy_from_slice(&content[start..end]);
+    Ok(n)
 }
 
 /// Convenience constructor matching the other scheme registration sites.

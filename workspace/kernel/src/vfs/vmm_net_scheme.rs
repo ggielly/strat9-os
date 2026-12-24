@@ -73,10 +73,13 @@ use core::{
 };
 
 use crate::{
+    capability::{CapPermissions, ResourceType},
+    process::current_task_clone,
     s9vm::{
         virtio_net,
         vm::{self, MAX_FRAME_SIZE},
     },
+    silo,
     sync::SpinLock,
     syscall::error::SyscallError,
 };
@@ -112,7 +115,35 @@ enum Kind {
 
 struct VmmNetFile {
     kind: Kind,
-    cursor: u64,
+}
+
+/// World capabilities required for the guest network relay (mirrors the
+/// `/dev/vmm` diagnostic scheme: paths are never the authorization boundary).
+const VMM_READ: CapPermissions = CapPermissions {
+    read: true,
+    ..CapPermissions::none()
+};
+const VMM_WRITE: CapPermissions = CapPermissions {
+    write: true,
+    ..CapPermissions::none()
+};
+
+fn require_world_capability(world_id: u64, required: CapPermissions) -> Result<(), SyscallError> {
+    let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    // SAFETY: the capability table is internally synchronized.
+    let capabilities = unsafe { &*task.process.capabilities.get() };
+    if capabilities.has_resource_with_permissions(ResourceType::Vmm, world_id as usize, required) {
+        Ok(())
+    } else {
+        Err(SyscallError::PermissionDenied)
+    }
+}
+
+fn is_write_flags(flags: OpenFlags) -> bool {
+    flags.contains(OpenFlags::WRITE)
+        || flags.contains(OpenFlags::CREATE)
+        || flags.contains(OpenFlags::TRUNCATE)
+        || flags.contains(OpenFlags::APPEND)
 }
 
 /// Instance of the `/dev/vmm-net` scheme.
@@ -246,6 +277,61 @@ impl VmmNetScheme {
             Err(SyscallError::NotFound)
         }
     }
+
+    /// Authorization check for opening a scheme path with `flags`.
+    fn authorize_path(path: &str, flags: OpenFlags) -> Result<(), SyscallError> {
+        if path.is_empty() {
+            silo::require_silo_admin()?;
+            if is_write_flags(flags) {
+                return Err(SyscallError::PermissionDenied);
+            }
+            return Ok(());
+        }
+        if let Ok(id) = path.parse::<u64>() {
+            if is_write_flags(flags) {
+                return Err(SyscallError::PermissionDenied);
+            }
+            require_world_capability(id, VMM_READ)?;
+            return Self::world_alive(id);
+        }
+        let (id_text, leaf) = path.split_once('/').ok_or(SyscallError::NotFound)?;
+        let id = id_text.parse::<u64>().map_err(|_| SyscallError::NotFound)?;
+        match leaf {
+            "tx" => {
+                if flags.contains(OpenFlags::READ) {
+                    return Err(SyscallError::PermissionDenied);
+                }
+                require_world_capability(id, VMM_WRITE)?;
+            }
+            "rx" | "info" => {
+                if is_write_flags(flags) {
+                    return Err(SyscallError::PermissionDenied);
+                }
+                require_world_capability(id, VMM_READ)?;
+            }
+            _ => return Err(SyscallError::NotFound),
+        }
+        Self::world_alive(id)
+    }
+
+    /// Re-check authorization on an open handle before each operation.
+    fn authorize_file(kind: &Kind, write: bool) -> Result<(), SyscallError> {
+        match kind {
+            Kind::Root => {
+                if write {
+                    return Err(SyscallError::PermissionDenied);
+                }
+                silo::require_silo_admin()
+            }
+            Kind::WorldDir(id) | Kind::Info { world_id: id, .. } | Kind::Rx { world_id: id } => {
+                if write {
+                    return Err(SyscallError::PermissionDenied);
+                }
+                require_world_capability(*id, VMM_READ)
+            }
+            Kind::Tx { world_id } => require_world_capability(*world_id, VMM_WRITE),
+        }
+    }
 }
 
 impl Default for VmmNetScheme {
@@ -281,8 +367,9 @@ fn serve_text(text: &[u8], cursor: u64, buf: &mut [u8]) -> usize {
 }
 
 impl Scheme for VmmNetScheme {
-    fn open(&self, path: &str, _flags: OpenFlags) -> Result<OpenResult, SyscallError> {
+    fn open(&self, path: &str, flags: OpenFlags) -> Result<OpenResult, SyscallError> {
         let path = path.trim_start_matches('/');
+        Self::authorize_path(path, flags)?;
         let (kind, flags) = if path.is_empty() {
             (Kind::Root, FileFlags::DIRECTORY)
         } else {
@@ -293,9 +380,7 @@ impl Scheme for VmmNetScheme {
             _ => None,
         };
         let file_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        self.files
-            .lock()
-            .insert(file_id, VmmNetFile { kind, cursor: 0 });
+        self.files.lock().insert(file_id, VmmNetFile { kind });
         Ok(OpenResult {
             file_id,
             size,
@@ -303,9 +388,10 @@ impl Scheme for VmmNetScheme {
         })
     }
 
-    fn read(&self, file_id: u64, _offset: u64, buf: &mut [u8]) -> Result<usize, SyscallError> {
+    fn read(&self, file_id: u64, offset: u64, buf: &mut [u8]) -> Result<usize, SyscallError> {
         let mut files = self.files.lock();
         let entry = files.get_mut(&file_id).ok_or(SyscallError::BadHandle)?;
+        Self::authorize_file(&entry.kind, false)?;
         match &mut entry.kind {
             Kind::Root => Err(SyscallError::IsADirectory),
             Kind::WorldDir(id) => {
@@ -319,9 +405,7 @@ impl Scheme for VmmNetScheme {
             }
             Kind::Info { world_id, text } => {
                 Self::world_alive(*world_id)?;
-                let n = serve_text(text.as_bytes(), entry.cursor, buf);
-                entry.cursor += n as u64;
-                Ok(n)
+                Ok(serve_text(text.as_bytes(), offset, buf))
             }
             Kind::Rx { world_id } => {
                 let world_id = *world_id;
@@ -350,6 +434,7 @@ impl Scheme for VmmNetScheme {
     fn write(&self, file_id: u64, _offset: u64, buf: &[u8]) -> Result<usize, SyscallError> {
         let mut files = self.files.lock();
         let entry = files.get_mut(&file_id).ok_or(SyscallError::BadHandle)?;
+        Self::authorize_file(&entry.kind, true)?;
         match &mut entry.kind {
             Kind::Tx { world_id } => {
                 let world_id = *world_id;
@@ -387,6 +472,7 @@ impl Scheme for VmmNetScheme {
     fn size(&self, file_id: u64) -> Result<u64, SyscallError> {
         let files = self.files.lock();
         let entry = files.get(&file_id).ok_or(SyscallError::BadHandle)?;
+        Self::authorize_file(&entry.kind, false)?;
         match &entry.kind {
             Kind::Info { text, .. } => Ok(text.len() as u64),
             _ => Ok(0),
@@ -396,6 +482,7 @@ impl Scheme for VmmNetScheme {
     fn stat(&self, file_id: u64) -> Result<FileStat, SyscallError> {
         let files = self.files.lock();
         let entry = files.get(&file_id).ok_or(SyscallError::BadHandle)?;
+        Self::authorize_file(&entry.kind, false)?;
         let st = match &entry.kind {
             Kind::Root => FileStat {
                 st_ino: file_id,
@@ -463,6 +550,7 @@ impl Scheme for VmmNetScheme {
     fn readdir(&self, file_id: u64) -> Result<alloc::vec::Vec<DirEntry>, SyscallError> {
         let files = self.files.lock();
         let entry = files.get(&file_id).ok_or(SyscallError::BadHandle)?;
+        Self::authorize_file(&entry.kind, false)?;
         Self::dir_entries(&entry.kind)
     }
 }

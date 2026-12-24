@@ -191,8 +191,14 @@ impl<'a> Iterator for ExtentIter<'a> {
             return None;
         }
 
-        if self.offset + Extent::SIZE > self.buffer.len() {
-            return Some(Err(FsError::BufferTooSmall));
+        let end = self
+            .offset
+            .checked_add(Extent::SIZE)
+            .ok_or(FsError::ArithmeticOverflow);
+        match end {
+            Ok(end) if end <= self.buffer.len() => {}
+            Ok(_) => return Some(Err(FsError::BufferTooSmall)),
+            Err(err) => return Some(Err(err)),
         }
 
         let extent = Extent::parse(&self.buffer[self.offset..]);

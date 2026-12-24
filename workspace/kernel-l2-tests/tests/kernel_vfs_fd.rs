@@ -29,7 +29,7 @@
 use kernel_l2_tests::{
     syscall::error::SyscallError,
     vfs::{
-        fd::FileDescriptorTable,
+        fd::{FileDescriptorTable, MAX_FDS},
         file::OpenFile,
         scheme::{DirEntry, FileFlags, FileStat, KernelScheme, OpenFlags, OpenResult, Scheme},
     },
@@ -216,6 +216,59 @@ fn fd_duplicate_targets_lowest_free_fd() {
     // but same scheme+file_id; we pin handle identity instead).
     assert!(t.get(dup).is_ok());
     assert!(Arc::ptr_eq(&t.get(0).unwrap(), &t.get(dup).unwrap()));
+}
+
+#[test]
+fn fd_duplicate_rejects_oversized_target_without_growing_table() {
+    let mut t = FileDescriptorTable::new();
+    let f = open_file(OpenFlags::READ);
+    let old = t.insert(f);
+    assert!(
+        matches!(
+            t.duplicate_to(old, MAX_FDS as u32),
+            Err(SyscallError::Again)
+        ),
+        "dup2 must reject an out-of-range fd instead of allocating it"
+    );
+    assert_eq!(
+        t.duplicate_from(old, MAX_FDS as u32),
+        Err(SyscallError::Again),
+        "F_DUPFD must reject an out-of-range minimum fd"
+    );
+    assert!(t.contains(old));
+}
+
+#[test]
+fn fd_table_capacity_is_bounded() {
+    let mut t = FileDescriptorTable::new();
+    let f = open_file(OpenFlags::READ);
+    for expected in 0..MAX_FDS {
+        assert_eq!(t.try_insert(f.clone()), Ok(expected as u32));
+    }
+    assert_eq!(
+        t.try_insert(f),
+        Err(SyscallError::Again),
+        "insert must fail once the fd table reaches MAX_FDS"
+    );
+}
+
+#[test]
+fn openfile_lseek_rejects_overflow_and_negative_results() {
+    let f = Arc::new(OpenFile::new(
+        Arc::new(Mock::new(b"Hello")),
+        1,
+        "/mock/file".to_string(),
+        OpenFlags::READ | OpenFlags::WRITE,
+        FileFlags::empty(),
+        Some(5),
+    ));
+    f.seek(u64::MAX).unwrap();
+    assert_eq!(f.lseek(1, 1), Err(SyscallError::InvalidArgument));
+    f.seek(0).unwrap();
+    assert_eq!(f.lseek(-1, 0), Err(SyscallError::InvalidArgument));
+    assert_eq!(f.lseek(0, 2), Ok(5));
+    f.seek(u64::MAX - 1).unwrap();
+    assert_eq!(f.lseek(1, 1), Ok(u64::MAX));
 }
 
 #[test]

@@ -214,6 +214,9 @@ impl InodeCore {
         }
 
         let magic = buffer.read_be_u16(0x00)?;
+        if magic != XFS_DINODE_MAGIC {
+            return Err(FsError::InvalidMagic);
+        }
         let mode = buffer.read_be_u16(0x02)?;
         let version = buffer[0x04];
         let format = InodeFormat::from_u8(buffer[0x05])?;
@@ -404,7 +407,7 @@ impl InodeCore {
     pub fn data_fork_size(&self, _inode_size: usize) -> usize {
         if self.forkoff == 0 {
             // No attr fork, data extends to end of inode
-            _inode_size - self.data_fork_offset()
+            _inode_size.saturating_sub(self.data_fork_offset())
         } else {
             (self.forkoff as usize) * 8
         }
@@ -523,15 +526,21 @@ impl Inode {
         let core = InodeCore::parse(buffer)?;
         let data_fork_offset = core.data_fork_offset();
         let data_fork_size = core.data_fork_size(inode_size);
+        let data_fork_end = data_fork_offset
+            .checked_add(data_fork_size)
+            .ok_or(FsError::ArithmeticOverflow)?;
 
-        if data_fork_offset + data_fork_size > buffer.len() {
+        if data_fork_end > buffer.len() {
             return Err(FsError::BufferTooSmall);
         }
 
-        let data_fork_raw = &buffer[data_fork_offset..data_fork_offset + data_fork_size];
+        let data_fork_raw = &buffer[data_fork_offset..data_fork_end];
 
         let data_fork = match core.format {
             InodeFormat::Device => {
+                if data_fork_size < 4 {
+                    return Err(FsError::BufferTooSmall);
+                }
                 let dev = buffer.read_be_u32(data_fork_offset)?;
                 DataFork::Device {
                     major: (dev >> 8) & 0xFF,
@@ -539,7 +548,7 @@ impl Inode {
                 }
             }
             InodeFormat::Local => {
-                let len = (core.size as usize).min(data_fork_size);
+                let len = core.size.min(data_fork_size as u64) as usize;
                 #[cfg(feature = "alloc")]
                 {
                     DataFork::Local(alloc::vec::Vec::from(&data_fork_raw[..len]))
@@ -578,6 +587,9 @@ impl Inode {
                 }
             }
             InodeFormat::Btree => {
+                if data_fork_size < 4 {
+                    return Err(FsError::BufferTooSmall);
+                }
                 let level = buffer.read_be_u16(data_fork_offset)?;
                 let num_recs = buffer.read_be_u16(data_fork_offset + 2)?;
                 #[cfg(feature = "alloc")]

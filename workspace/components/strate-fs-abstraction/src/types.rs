@@ -135,17 +135,32 @@ impl VfsTimestamp {
     pub const fn to_filetime(&self) -> u64 {
         // Windows epoch is 11644473600 seconds before Unix epoch
         const WINDOWS_EPOCH_OFFSET: i64 = 11644473600;
-        let windows_secs = self.secs + WINDOWS_EPOCH_OFFSET;
-        if windows_secs < 0 {
-            return 0;
+        let windows_secs = match self.secs.checked_add(WINDOWS_EPOCH_OFFSET) {
+            Some(v) if v >= 0 => v as u64,
+            Some(_) => return 0,
+            None => return u64::MAX,
+        };
+        let scaled = match windows_secs.checked_mul(10_000_000) {
+            Some(v) => v,
+            None => return u64::MAX,
+        };
+        match scaled.checked_add((self.nsecs / 100) as u64) {
+            Some(v) => v,
+            None => u64::MAX,
         }
-        (windows_secs as u64) * 10_000_000 + (self.nsecs / 100) as u64
     }
 
     /// Create from Windows FILETIME.
     pub const fn from_filetime(ft: u64) -> Self {
         const WINDOWS_EPOCH_OFFSET: i64 = 11644473600;
-        let secs = (ft / 10_000_000) as i64 - WINDOWS_EPOCH_OFFSET;
+        let unix_secs = (ft / 10_000_000) as i128 - WINDOWS_EPOCH_OFFSET as i128;
+        let secs = if unix_secs > i64::MAX as i128 {
+            i64::MAX
+        } else if unix_secs < i64::MIN as i128 {
+            i64::MIN
+        } else {
+            unix_secs as i64
+        };
         let nsecs = ((ft % 10_000_000) * 100) as u32;
         Self { secs, nsecs }
     }
@@ -157,13 +172,16 @@ impl From<SystemTime> for VfsTimestamp {
     fn from(time: SystemTime) -> Self {
         match time.duration_since(SystemTime::UNIX_EPOCH) {
             Ok(duration) => Self {
-                secs: duration.as_secs() as i64,
+                secs: i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
                 nsecs: duration.subsec_nanos(),
             },
             Err(e) => {
                 let duration = e.duration();
+                let secs = i64::try_from(duration.as_secs())
+                    .map(|secs| -secs)
+                    .unwrap_or(i64::MIN + 1);
                 Self {
-                    secs: -(duration.as_secs() as i64),
+                    secs,
                     nsecs: duration.subsec_nanos(),
                 }
             }
@@ -177,9 +195,14 @@ impl From<VfsTimestamp> for SystemTime {
     fn from(ts: VfsTimestamp) -> Self {
         use std::time::Duration;
         if ts.secs >= 0 {
-            SystemTime::UNIX_EPOCH + Duration::new(ts.secs as u64, ts.nsecs)
+            SystemTime::UNIX_EPOCH
+                .checked_add(Duration::new(ts.secs as u64, ts.nsecs))
+                .unwrap_or(SystemTime::UNIX_EPOCH)
         } else {
-            SystemTime::UNIX_EPOCH - Duration::new((-ts.secs) as u64, ts.nsecs)
+            let secs = ts.secs.unsigned_abs();
+            SystemTime::UNIX_EPOCH
+                .checked_sub(Duration::new(secs, ts.nsecs))
+                .unwrap_or(SystemTime::UNIX_EPOCH)
         }
     }
 }

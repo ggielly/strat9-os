@@ -121,7 +121,10 @@ impl LogicalVolume {
 
     /// Physical copies of logical extent `lp`.
     pub fn mapping(&self, lp: u64) -> Option<&[PhysicalExtent]> {
-        self.extents.get(lp as usize).map(LogicalExtent::copies)
+        usize::try_from(lp)
+            .ok()
+            .and_then(|lp| self.extents.get(lp))
+            .map(LogicalExtent::copies)
     }
 
     /// All logical extents.
@@ -234,8 +237,12 @@ impl PvSpace {
         if index >= self.total {
             return;
         }
-        if self.runs.contains_key(&index) {
-            return;
+        // Already free? The run covering `index` may start below it, not
+        // only exactly at it; checking only a key hit would double-count.
+        if let Some((&start, &len)) = self.runs.range(..=index).next_back() {
+            if index < start.saturating_add(len) {
+                return;
+            }
         }
         let mut start = index;
         let mut len = 1u64;
@@ -374,12 +381,12 @@ impl VolumeGroup {
         if self.lvs.values().any(|lv| lv.name == name) {
             return Err(VolumeError::DuplicateName);
         }
-        let extents = self.allocate_extents(extents, copies)?;
         let id = self.next_lv;
-        self.next_lv = self
-            .next_lv
+        let next_lv = id
             .checked_add(1)
             .ok_or(VolumeError::InsufficientSpace)?;
+        let extents = self.allocate_extents(extents, copies)?;
+        self.next_lv = next_lv;
         let extents = extents
             .into_iter()
             .map(|copies| self.commit_extent(copies))
@@ -431,10 +438,19 @@ impl VolumeGroup {
             .extents
             .clone();
         let id = self.next_lv;
-        self.next_lv = self
-            .next_lv
+        let next_lv = id
             .checked_add(1)
             .ok_or(VolumeError::InsufficientSpace)?;
+        // Validate every refcount before mutating so overflow cannot leave a
+        // partially incremented snapshot behind.
+        for extent in &extents {
+            for copy in &extent.copies {
+                if self.ref_count(*copy) == u32::MAX {
+                    return Err(VolumeError::InsufficientSpace);
+                }
+            }
+        }
+        self.next_lv = next_lv;
         for extent in &extents {
             for copy in &extent.copies {
                 *self.refs.entry(*copy).or_insert(0) += 1;
@@ -475,8 +491,12 @@ impl VolumeGroup {
     pub fn break_sharing(&mut self, id: LvId, lp: u64) -> Result<BreakSharing, VolumeError> {
         let (extent_index, copies) = {
             let lv = self.lvs.get(&id).ok_or(VolumeError::UnknownLv)?;
-            let extent = lv.extents.get(lp as usize).ok_or(VolumeError::UnknownLp)?;
-            (lp as usize, extent.copies.clone())
+            let extent_index = usize::try_from(lp).map_err(|_| VolumeError::UnknownLp)?;
+            let extent = lv
+                .extents
+                .get(extent_index)
+                .ok_or(VolumeError::UnknownLp)?;
+            (extent_index, extent.copies.clone())
         };
 
         let mut shared = 0u32;
@@ -613,8 +633,11 @@ impl VolumeGroup {
         count: u64,
         copies: u8,
     ) -> Result<Vec<Vec<PhysicalExtent>>, VolumeError> {
+        let count_usize = usize::try_from(count).map_err(|_| VolumeError::InsufficientSpace)?;
         let mut out = Vec::new();
-        for _ in 0..count {
+        out.try_reserve_exact(count_usize)
+            .map_err(|_| VolumeError::InsufficientSpace)?;
+        for _ in 0..count_usize {
             match self.alloc_extent(copies) {
                 Ok(extent) => out.push(extent),
                 Err(err) => {
@@ -727,6 +750,36 @@ mod tests {
             vg.add_pv(*id, *extents).unwrap();
         }
         vg
+    }
+
+    #[test]
+    fn pv_space_release_inside_existing_run_is_a_noop() {
+        let mut space = PvSpace::new(4);
+        assert_eq!(space.alloc(), Some(0));
+        assert_eq!(space.alloc(), Some(1));
+        space.release(0);
+        // Runs are now [0..1) and [2..4). Freeing 1 coalesces to [0..4).
+        space.release(1);
+        assert_eq!(space.free_count(), 4);
+        assert_eq!(space.runs.get(&0), Some(&4));
+        // 2 is covered by the middle of that run, not a run start.
+        space.release(2);
+        assert_eq!(space.free_count(), 4);
+        assert_eq!(space.runs.len(), 1);
+        assert_eq!(space.runs.get(&0), Some(&4));
+        assert_eq!(space.alloc(), Some(0));
+        assert_eq!(space.free_count(), 3);
+    }
+
+    #[test]
+    fn absurd_extent_request_fails_cleanly() {
+        let mut vg = vg_with(&[(0, 4)]);
+        assert_eq!(
+            vg.create_lv("huge", u64::MAX, 1).unwrap_err(),
+            VolumeError::InsufficientSpace
+        );
+        assert_eq!(vg.lv_count(), 0);
+        assert_eq!(vg.free_extents(), 4);
     }
 
     #[test]

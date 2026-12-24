@@ -32,7 +32,7 @@ use std::sync::Arc;
 use kernel_l2_tests::{
     sync::SpinLock,
     syscall::error::SyscallError as SyscallErrorAlias,
-    vfs::pipe::{Pipe, PipeScheme, PIPE_BUF_SIZE},
+    vfs::pipe::{Pipe, PipeScheme, MAX_ACTIVE_PIPES, PIPE_BUF_SIZE},
 };
 
 // ===========================================================================
@@ -177,6 +177,26 @@ fn pipe_nonblocking_flag_propagates_to_scheme() {
     assert!(matches!(
         scheme.read(read_id, 0, &mut buf),
         Err(SyscallErrorAlias::Again)
+    ));
+}
+#[test]
+fn pipe_scheme_rejects_flags_on_unknown_handle() {
+    use kernel_l2_tests::vfs::scheme::{OpenFlags, Scheme};
+    let scheme = PipeScheme::new();
+    assert!(matches!(
+        scheme.set_flags(0xdead_beef, OpenFlags::NONBLOCK),
+        Err(SyscallErrorAlias::BadHandle)
+    ));
+}
+#[test]
+fn pipe_scheme_caps_active_pipe_count() {
+    let scheme = PipeScheme::new();
+    for _ in 0..MAX_ACTIVE_PIPES {
+        assert!(scheme.try_create_pipe().is_ok());
+    }
+    assert!(matches!(
+        scheme.try_create_pipe(),
+        Err(SyscallErrorAlias::OutOfMemory)
     ));
 }
 

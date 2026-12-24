@@ -28,6 +28,12 @@ use super::{file::OpenFile, scheme::OpenFlags};
 use crate::syscall::error::SyscallError;
 use alloc::{sync::Arc, vec::Vec};
 
+/// Maximum number of file descriptors a process may hold.
+///
+/// Bounds per-process table growth so a userspace `dup2(fd, u32::MAX)` or
+/// `F_DUPFD(min)` cannot make the kernel allocate a multi-gigabyte table.
+pub const MAX_FDS: usize = 4096;
+
 /// Standard file descriptor numbers.
 pub const STDIN: u32 = 0;
 pub const STDOUT: u32 = 1;
@@ -101,16 +107,39 @@ impl FileDescriptorTable {
         self.fds.len() as u32
     }
 
+    /// Grow the FD table to `len` entries without aborting on OOM.
+    fn ensure_len(&mut self, len: usize) -> Result<(), SyscallError> {
+        if len > MAX_FDS {
+            return Err(SyscallError::Again);
+        }
+        if len > self.fds.len() {
+            let additional = len - self.fds.len();
+            self.fds
+                .try_reserve(additional)
+                .map_err(|_| SyscallError::OutOfMemory)?;
+            self.fds.resize(len, None);
+        }
+        Ok(())
+    }
+
     /// Insert an open file and return its FD number.
     pub fn insert(&mut self, file: Arc<OpenFile>) -> u32 {
-        self.insert_with_flags(file, false)
+        self.try_insert(file).unwrap_or(u32::MAX)
+    }
+
+    /// Insert an open file, returning an error when the table is full.
+    pub fn try_insert(&mut self, file: Arc<OpenFile>) -> Result<u32, SyscallError> {
+        self.try_insert_with_flags(file, false)
     }
 
     /// Insert a file at a specific FD (for stdin/stdout/stderr).
     pub fn insert_at(&mut self, fd: u32, file: Arc<OpenFile>) {
         let fd_usize = fd as usize;
-        if fd_usize >= self.fds.len() {
-            self.fds.resize(fd_usize + 1, None);
+        if fd_usize >= MAX_FDS {
+            return;
+        }
+        if self.ensure_len(fd_usize + 1).is_err() {
+            return;
         }
         self.fds[fd_usize] = Some(FileDescriptor::new(file));
         if fd_usize == self.next_fd_hint {
@@ -121,17 +150,45 @@ impl FileDescriptorTable {
 
     /// Insert a file with explicit CLOEXEC flag.
     pub fn insert_with_flags(&mut self, file: Arc<OpenFile>, cloexec: bool) -> u32 {
+        self.try_insert_with_flags(file, cloexec)
+            .unwrap_or(u32::MAX)
+    }
+
+    /// Insert a file with explicit CLOEXEC flag, returning an error when
+    /// the FD table is full.
+    pub fn try_insert_with_flags(
+        &mut self,
+        file: Arc<OpenFile>,
+        cloexec: bool,
+    ) -> Result<u32, SyscallError> {
+        self.insert_with_flags_or_give_back(file, cloexec)
+            .map_err(|(_, err)| err)
+    }
+
+    /// Insert a file, handing the `Arc` back on failure so the caller can
+    /// drop it (and run a possibly blocking scheme close) outside the FD
+    /// table lock.
+    pub fn insert_with_flags_or_give_back(
+        &mut self,
+        file: Arc<OpenFile>,
+        cloexec: bool,
+    ) -> Result<u32, (Arc<OpenFile>, SyscallError)> {
         let fd = self.find_free_fd();
         let fd_usize = fd as usize;
+        if fd_usize >= MAX_FDS {
+            return Err((file, SyscallError::Again));
+        }
         if fd_usize >= self.fds.len() {
-            self.fds.resize(fd_usize + 1, None);
+            if let Err(err) = self.ensure_len(fd_usize + 1) {
+                return Err((file, err));
+            }
         }
         self.fds[fd_usize] = Some(FileDescriptor::new_cloexec(file, cloexec));
         if fd_usize == self.next_fd_hint {
             self.next_fd_hint = self.next_fd_hint.saturating_add(1);
             self.advance_next_fd_hint();
         }
-        fd
+        Ok(fd)
     }
 
     /// Get an open file by FD.
@@ -222,17 +279,20 @@ impl FileDescriptorTable {
     /// Duplicate an FD (fork/dup semantics).
     pub fn duplicate(&mut self, old_fd: u32) -> Result<u32, SyscallError> {
         let file = self.get(old_fd)?;
-        Ok(self.insert(file))
+        self.try_insert(file)
     }
 
     /// Duplicate an FD with a minimum target FD number (F_DUPFD semantics).
     pub fn duplicate_from(&mut self, old_fd: u32, min_fd: u32) -> Result<u32, SyscallError> {
-        let file = self.get(old_fd)?;
         let min = min_fd as usize;
-        if min >= self.fds.len() {
-            self.fds.resize(min + 1, None);
+        if min >= MAX_FDS {
+            return Err(SyscallError::Again);
         }
-        let start = core::cmp::max(min, self.next_fd_hint);
+        let file = self.get(old_fd)?;
+        if min >= self.fds.len() {
+            self.ensure_len(min + 1)?;
+        }
+        let start = core::cmp::min(core::cmp::max(min, self.next_fd_hint), self.fds.len());
         for i in start..self.fds.len() {
             if self.fds[i].is_none() {
                 self.fds[i] = Some(FileDescriptor::new(file));
@@ -243,7 +303,7 @@ impl FileDescriptorTable {
                 return Ok(i as u32);
             }
         }
-        for i in min..start.min(self.fds.len()) {
+        for i in min..start {
             if self.fds[i].is_none() {
                 self.fds[i] = Some(FileDescriptor::new(file));
                 if i == self.next_fd_hint {
@@ -253,13 +313,17 @@ impl FileDescriptorTable {
                 return Ok(i as u32);
             }
         }
-        let fd = self.fds.len() as u32;
-        self.fds.push(Some(FileDescriptor::new(file)));
-        if (fd as usize) == self.next_fd_hint {
+        let fd = self.fds.len();
+        if fd >= MAX_FDS {
+            return Err(SyscallError::Again);
+        }
+        self.ensure_len(fd + 1)?;
+        self.fds[fd] = Some(FileDescriptor::new(file));
+        if fd == self.next_fd_hint {
             self.next_fd_hint = self.next_fd_hint.saturating_add(1);
             self.advance_next_fd_hint();
         }
-        Ok(fd)
+        Ok(fd as u32)
     }
 
     /// Duplicate `old_fd` onto `new_fd` (dup2 semantics).
@@ -277,9 +341,10 @@ impl FileDescriptorTable {
             return Ok(None);
         }
         let new_idx = new_fd as usize;
-        if new_idx >= self.fds.len() {
-            self.fds.resize(new_idx + 1, None);
+        if new_idx >= MAX_FDS {
+            return Err(SyscallError::Again);
         }
+        self.ensure_len(new_idx + 1)?;
         let replaced = self.fds[new_idx].take().map(|desc| desc.file);
         self.fds[new_idx] = Some(FileDescriptor::new(file));
         if new_idx == self.next_fd_hint {

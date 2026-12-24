@@ -307,36 +307,52 @@ impl Superblock {
             return Err(FsError::Corrupted);
         }
 
-        // Check block_log matches block_size
-        if (1u32 << self.block_log) != self.block_size {
+        // Check block_log matches block_size. Check the shift amount first:
+        // the log field comes from untrusted on-disk metadata.
+        if self.block_log >= 32 || (1u32 << self.block_log) != self.block_size {
             return Err(FsError::Corrupted);
         }
 
-        // Check sector size
+        // Check sector size (cast block_size to u32: 64 KiB blocks must not
+        // wrap to 0 when compared as u16).
         if !self.sector_size.is_power_of_two()
             || self.sector_size < 512
-            || self.sector_size > self.block_size as u16
+            || self.sector_size as u32 > self.block_size
         {
             return Err(FsError::Corrupted);
         }
 
-        // Check inode size
+        // Check inode size and layout.
         if !self.inode_size.is_power_of_two()
             || (self.inode_size as usize) < XFS_MIN_INODE_SIZE
             || (self.inode_size as usize) > XFS_MAX_INODE_SIZE
         {
             return Err(FsError::Corrupted);
         }
-
-        // Check AG count
-        if self.ag_count == 0 {
+        if self.inodes_per_block == 0
+            || (self.inodes_per_block as u32)
+                .checked_mul(self.inode_size as u32)
+                .map(|total| total != self.block_size)
+                .unwrap_or(true)
+        {
             return Err(FsError::Corrupted);
         }
 
-        // Verify total blocks doesn't overflow
-        let _total = (self.ag_blocks as u64)
+        // Check AG count/geometry
+        if self.ag_count == 0 || self.ag_blocks == 0 {
+            return Err(FsError::Corrupted);
+        }
+
+        // Verify total blocks and total block geometry don't overflow
+        let total_blocks_available = (self.ag_blocks as u64)
             .checked_mul(self.ag_count as u64)
             .ok_or(FsError::ArithmeticOverflow)?;
+        if self.total_blocks > total_blocks_available {
+            return Err(FsError::Corrupted);
+        }
+        if self.ag_block_log >= 32 {
+            return Err(FsError::Corrupted);
+        }
 
         // Check version
         let version_num = self.version & 0x000F;
@@ -538,8 +554,9 @@ mod tests {
         buf[0x064..0x066].copy_from_slice(&4u16.to_be_bytes());
         // Set sector size
         buf[0x066..0x068].copy_from_slice(&512u16.to_be_bytes());
-        // Set inode size
+        // Set inode size / inodes per block (4096 / 256 = 16)
         buf[0x068..0x06A].copy_from_slice(&256u16.to_be_bytes());
+        buf[0x06A..0x06C].copy_from_slice(&16u16.to_be_bytes());
 
         // Logs
         buf[0x078] = 12; // block_log
@@ -555,6 +572,29 @@ mod tests {
     }
 
     #[test]
+    fn test_rejects_invalid_shift_and_zero_inodes_per_block() {
+        let mut buf = [0u8; XFS_SB_SIZE_V4];
+        buf[0..4].copy_from_slice(&XFS_SB_MAGIC.to_be_bytes());
+        buf[4..8].copy_from_slice(&4096u32.to_be_bytes());
+        buf[0x008..0x010].copy_from_slice(&1024u64.to_be_bytes());
+        buf[0x054..0x058].copy_from_slice(&1024u32.to_be_bytes());
+        buf[0x058..0x05C].copy_from_slice(&1u32.to_be_bytes());
+        buf[0x064..0x066].copy_from_slice(&4u16.to_be_bytes());
+        buf[0x066..0x068].copy_from_slice(&512u16.to_be_bytes());
+        buf[0x068..0x06A].copy_from_slice(&256u16.to_be_bytes());
+        buf[0x06A..0x06C].copy_from_slice(&16u16.to_be_bytes());
+        buf[0x078] = 40; // block_log out of u32 range must not panic
+        buf[0x079] = 9;
+        buf[0x07A] = 8;
+        buf[0x07C] = 10;
+        assert_eq!(Superblock::parse(&buf).unwrap_err(), FsError::Corrupted);
+
+        buf[0x078] = 12;
+        buf[0x06A..0x06C].copy_from_slice(&0u16.to_be_bytes());
+        assert_eq!(Superblock::parse(&buf).unwrap_err(), FsError::Corrupted);
+    }
+
+    #[test]
     /// Implements test is v5.
     fn test_is_v5() {
         let mut buf = [0u8; XFS_SB_SIZE_V4];
@@ -565,6 +605,7 @@ mod tests {
         buf[0x058..0x05C].copy_from_slice(&1u32.to_be_bytes());
         buf[0x066..0x068].copy_from_slice(&512u16.to_be_bytes());
         buf[0x068..0x06A].copy_from_slice(&256u16.to_be_bytes());
+        buf[0x06A..0x06C].copy_from_slice(&16u16.to_be_bytes());
         buf[0x078] = 12; // block_log
         buf[0x079] = 9; // sector_log
         buf[0x07A] = 8; // inode_log

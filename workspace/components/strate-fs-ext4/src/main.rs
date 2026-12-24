@@ -42,7 +42,7 @@ use strat9_syscall::{
     data::{
         IPC_FILE_FLAG_CHUNK_READ, IPC_FILE_FLAG_CHUNK_WRITE, IPC_FILE_FLAG_DIRECTORY, IpcMessage,
     },
-    error::{EBADF, EEXIST, EINVAL, ENOSYS},
+    error::{EBADF, EEXIST, EINVAL, ENOSYS, EPERM},
 };
 use syscalls::*;
 
@@ -273,8 +273,11 @@ impl Ext4Strate {
     }
 
     /// Creates a regular file at an absolute path.
-    fn create_file(&mut self, path: &str) -> core::result::Result<u32, u32> {
+    fn create_file(&mut self, path: &str, mode: u32) -> core::result::Result<u32, u32> {
         let (parent_path, name) = Self::split_parent(path);
+        if name.is_empty() {
+            return Err(EINVAL as u32);
+        }
         let parent_ino = if Self::is_root(parent_path) {
             EXT4_ROOT_INODE
         } else {
@@ -282,8 +285,9 @@ impl Ext4Strate {
                 .ext4_dir_open(parent_path)
                 .map_err(Self::ext4_status)?
         };
+        let file_mode = InodeFileType::S_IFREG.bits() | (mode as u16 & 0o7777);
         self.fs
-            .create(parent_ino, name, InodeFileType::S_IFREG.bits() | 0o644)
+            .create(parent_ino, name, file_mode)
             .map(|inode_ref| inode_ref.inode_num)
             .map_err(Self::ext4_status)
     }
@@ -325,10 +329,17 @@ impl Ext4Strate {
                 }
             }
         } else {
+            if flags.contains(OpenFlags::CREATE) && flags.contains(OpenFlags::EXCL) {
+                match self.fs.ext4_file_open(&path, "r") {
+                    Ok(_) => return Self::err_reply(sender, EEXIST as u32),
+                    Err(err) if err.error() == Errno::ENOENT => {}
+                    Err(err) => return Self::err_reply(sender, Self::ext4_status(err)),
+                }
+            }
             match self.fs.ext4_file_open(&path, Self::access_mode(flags)) {
                 Ok(ino) => ino as u64,
                 Err(err) if flags.contains(OpenFlags::CREATE) && err.error() == Errno::ENOENT => {
-                    match self.create_file(&path) {
+                    match self.create_file(&path, 0o644) {
                         Ok(ino) => ino as u64,
                         Err(code) => return Self::err_reply(sender, code),
                     }
@@ -339,6 +350,9 @@ impl Ext4Strate {
 
         let (_, is_dir) = Self::inode_info(&self.fs, ino);
         if flags.contains(OpenFlags::TRUNCATE) && !is_dir {
+            if !flags.contains(OpenFlags::WRITE) {
+                return Self::err_reply(sender, EPERM as u32);
+            }
             let mut inode_ref = self.fs.get_inode_ref(ino as u32);
             if let Err(err) = self.fs.truncate_inode(&mut inode_ref, 0) {
                 return Self::err_reply(sender, Self::ext4_status(err));
@@ -353,7 +367,10 @@ impl Ext4Strate {
                 refs: 0,
                 append: flags.contains(OpenFlags::APPEND),
             });
-        session.refs += 1;
+        session.refs = match session.refs.checked_add(1) {
+            Some(refs) => refs,
+            None => return Self::err_reply(sender, EINVAL as u32),
+        };
 
         let mut reply = Self::ok_reply(sender);
         reply.payload[4..12].copy_from_slice(&ino.to_le_bytes());
@@ -387,8 +404,12 @@ impl Ext4Strate {
         };
 
         let to_read = requested.min(MAX_READ_DATA);
+        let offset = match i64::try_from(offset) {
+            Ok(offset) => offset,
+            Err(_) => return Self::err_reply(sender, EINVAL as u32),
+        };
         let mut reply = Self::ok_reply(sender);
-        match self.fs.ext4_file_read(ino, to_read as u32, offset as i64) {
+        match self.fs.ext4_file_read(ino, to_read as u32, offset) {
             Ok(data) => {
                 let n = data.len().min(to_read);
                 reply.payload[4..8].copy_from_slice(&(n as u32).to_le_bytes());
@@ -431,9 +452,13 @@ impl Ext4Strate {
         } else {
             offset
         };
+        let write_offset = match i64::try_from(write_offset) {
+            Ok(offset) => offset,
+            Err(_) => return Self::err_reply(sender, EINVAL as u32),
+        };
 
         let mut reply = Self::ok_reply(sender);
-        match self.fs.ext4_file_write(ino, write_offset as i64, data) {
+        match self.fs.ext4_file_write(ino, write_offset, data) {
             Ok(n) => reply.payload[4..8].copy_from_slice(&(n as u32).to_le_bytes()),
             Err(err) => return Self::err_reply(sender, Self::ext4_status(err)),
         }
@@ -461,7 +486,7 @@ impl Ext4Strate {
 
     /// Implements handle create.
     fn handle_create(&mut self, sender: u64, payload: &[u8], is_dir: bool) -> IpcMessage {
-        let _mode = match Self::read_u32(payload, 0) {
+        let mode = match Self::read_u32(payload, 0) {
             Ok(v) => v,
             Err(code) => return Self::err_reply(sender, code),
         };
@@ -484,7 +509,7 @@ impl Ext4Strate {
             match self.fs.ext4_file_open(&path, "r") {
                 Ok(_) => Err(EEXIST as u32),
                 Err(err) if err.error() == Errno::ENOENT => {
-                    self.create_file(&path).map(|ino| ino as u64)
+                    self.create_file(&path, mode).map(|ino| ino as u64)
                 }
                 Err(err) => Err(Self::ext4_status(err)),
             }
@@ -507,6 +532,9 @@ impl Ext4Strate {
             Err(code) => return Self::err_reply(sender, code),
         };
         let path = Self::abs_path(path);
+        if Self::is_root(&path) {
+            return Self::err_reply(sender, EPERM as u32);
+        }
 
         let ino = match self.fs.ext4_file_open(&path, "r") {
             Ok(ino) => ino,
@@ -540,6 +568,9 @@ impl Ext4Strate {
             Ok(v) => v,
             Err(code) => return Self::err_reply(sender, code),
         };
+        if !self.open_sessions.contains_key(&(sender, ino)) {
+            return Self::err_reply(sender, EBADF as u32);
+        }
         let cursor = match Self::read_u16(payload, 8) {
             Ok(v) => v as usize,
             Err(code) => return Self::err_reply(sender, code),
@@ -569,13 +600,16 @@ impl Ext4Strate {
         while index < entries.len() {
             let entry = &entries[index];
             let name_len = entry.get_name_len();
-            let name_bytes = &entry.name[..name_len];
-            if name_bytes.len() > u8::MAX as usize {
+            if name_len > entry.name.len() || name_len > u8::MAX as usize {
                 return Self::err_reply(sender, EINVAL as u32);
             }
+            let name_bytes = &entry.name[..name_len];
 
             let needed = 8 + 1 + 1 + name_bytes.len();
-            if write_pos + needed > reply.payload.len() {
+            if count == u8::MAX
+                || needed > reply.payload.len().saturating_sub(write_pos)
+                || write_pos.saturating_add(needed) > 8 + u8::MAX as usize
+            {
                 break;
             }
 
@@ -614,11 +648,9 @@ impl Ext4Strate {
             }
 
             let reply = match msg.msg_type {
-                OPCODE_BOOTSTRAP => {
-                    let label = parse_bootstrap_label(&msg.payload);
-                    bind_srv_alias(port_handle, &label);
-                    Self::ok_reply(msg.sender)
-                }
+                // Bootstrap is consumed before `serve()` starts; a later
+                // message must not rebind the port alias.
+                OPCODE_BOOTSTRAP => Self::err_reply(msg.sender, EBADF as u32),
                 OPCODE_OPEN => self.handle_open(msg.sender, &msg.payload),
                 OPCODE_READ => self.handle_read(msg.sender, &msg.payload),
                 OPCODE_WRITE => self.handle_write(msg.sender, &msg.payload),
@@ -716,13 +748,23 @@ impl VolumeBlockDevice {
         (self.sector_count as usize).saturating_mul(SECTOR_SIZE)
     }
 
+    /// Device size in bytes (u64 form for superblock validation).
+    fn size_bytes_u64(&self) -> u64 {
+        self.sector_count
+            .checked_mul(SECTOR_SIZE as u64)
+            .unwrap_or(u64::MAX)
+    }
+
     /// Drops cached blocks overlapping a written range.
     fn invalidate_cache(&self, offset: usize, len: usize) {
         if len == 0 {
             return;
         }
         let first = (offset / BLOCK_SIZE) as u64;
-        let end = ((offset + len - 1) / BLOCK_SIZE) as u64 + 1;
+        let end = offset
+            .checked_add(len.saturating_sub(1))
+            .map(|last| (last / BLOCK_SIZE) as u64 + 1)
+            .unwrap_or(u64::MAX);
         self.cache.lock().invalidate(first, end);
     }
 }
@@ -747,7 +789,10 @@ fn validate_volume_handle(handle: u64) -> Result<u64> {
     );
     debug_log(&msg);
     let mut probe = [0u8; SECTOR_SIZE];
-    let _ = volume_read(handle, 0, &mut probe, 1)?;
+    let read = volume_read(handle, 0, &mut probe, 1)?;
+    if read != 1 {
+        return Err(Error::IoError);
+    }
     let msg = format!("[fs-ext4] Sector-0 probe OK: handle={}\n", handle);
     debug_log(&msg);
     Ok(sectors)
@@ -794,14 +839,21 @@ impl BlockDevice for VolumeBlockDevice {
         let sector_count = last_sector - first_sector;
 
         let mut bounce = vec![0u8; sector_count * SECTOR_SIZE];
-        if let Err(err) = volume_read(
+        match volume_read(
             self.handle,
             first_sector as u64,
             &mut bounce,
             sector_count as u64,
         ) {
-            log_sys_err("volume read failed", err);
-            return out;
+            Ok(n) if n == sector_count => {}
+            Ok(_) => {
+                log_sys_err("volume read short", Error::IoError);
+                return out;
+            }
+            Err(err) => {
+                log_sys_err("volume read failed", err);
+                return out;
+            }
         }
 
         let avail = bounce.len().saturating_sub(in_sector).min(BLOCK_SIZE);
@@ -828,13 +880,15 @@ impl BlockDevice for VolumeBlockDevice {
         let sector_count = last_sector - first_sector;
 
         if in_sector == 0 && len.is_multiple_of(SECTOR_SIZE) {
-            if let Err(err) = volume_write(
+            match volume_write(
                 self.handle,
                 first_sector as u64,
                 &data[..len],
                 sector_count as u64,
             ) {
-                log_sys_err("volume write failed", err);
+                Ok(n) if n == sector_count => {}
+                Ok(_) => log_sys_err("volume write short", Error::IoError),
+                Err(err) => log_sys_err("volume write failed", err),
             }
             self.invalidate_cache(offset, len);
             return;
@@ -842,23 +896,32 @@ impl BlockDevice for VolumeBlockDevice {
 
         // Partial sector: read-modify-write the covering sector range.
         let mut bounce = vec![0u8; sector_count * SECTOR_SIZE];
-        if let Err(err) = volume_read(
+        match volume_read(
             self.handle,
             first_sector as u64,
             &mut bounce,
             sector_count as u64,
         ) {
-            log_sys_err("volume read-modify-write failed", err);
-            return;
+            Ok(n) if n == sector_count => {}
+            Ok(_) => {
+                log_sys_err("volume read-modify-write short", Error::IoError);
+                return;
+            }
+            Err(err) => {
+                log_sys_err("volume read-modify-write failed", err);
+                return;
+            }
         }
         bounce[in_sector..in_sector + len].copy_from_slice(&data[..len]);
-        if let Err(err) = volume_write(
+        match volume_write(
             self.handle,
             first_sector as u64,
             &bounce,
             sector_count as u64,
         ) {
-            log_sys_err("volume write failed", err);
+            Ok(n) if n == sector_count => {}
+            Ok(_) => log_sys_err("volume write short", Error::IoError),
+            Err(err) => log_sys_err("volume write failed", err),
         }
         self.invalidate_cache(offset, len);
     }
@@ -1029,6 +1092,19 @@ pub extern "C" fn _start(bootstrap_handle: u64) -> ! {
             volume_handle, attempts
         );
         debug_log(&msg);
+
+        let sb_block = device.read_offset(fs_ext4::SUPERBLOCK_OFFSET);
+        if let Err(reason) = fs_ext4::validate_superblock(
+            &sb_block[..fs_ext4::SUPERBLOCK_LEN],
+            device.size_bytes_u64(),
+        ) {
+            let msg = format!("[fs-ext4] Invalid EXT4 superblock: {}\n", reason);
+            debug_log(&msg);
+            for _ in 0..2048 {
+                let _ = call::sched_yield();
+            }
+            continue;
+        }
 
         let fs = Ext4::open(device);
         let msg = format!(
