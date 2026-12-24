@@ -40,7 +40,10 @@ pub const MAX_ACTIVE_PIPES: usize = 256;
 
 /// Shared state for one pipe instance.
 struct PipeInner {
-    buf: [u8; PIPE_BUF_SIZE],
+    /// Heap-backed ring buffer. Keeping the 64 KiB buffer inline in `Pipe`
+    /// forced `Arc::new(Pipe { .. })` to materialise a 64 KiB+ temporary on
+    /// the caller's 64 KiB kernel stack, corrupting adjacent physical memory.
+    buf: Vec<u8>,
     read_pos: usize,
     write_pos: usize,
     /// Number of bytes currently buffered.
@@ -58,7 +61,7 @@ impl PipeInner {
     /// Creates a new instance.
     fn new() -> Self {
         PipeInner {
-            buf: [0u8; PIPE_BUF_SIZE],
+            buf: alloc::vec![0u8; PIPE_BUF_SIZE],
             read_pos: 0,
             write_pos: 0,
             len: 0,
