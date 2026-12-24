@@ -866,3 +866,100 @@ fn npt_rejects_non_default_memtype_before_allocation() {
     );
     assert_eq!(memory.allocations, 1);
 }
+
+fn mark_4k_dirty(memory: &mut HostTables, root: u64, gpa: u64) {
+    let pml4 = memory.read_entry(root, ((gpa >> 39) & 0x1FF) as usize);
+    let pdpt_table = pml4 & entry::ADDR_MASK;
+    let pdpt = memory.read_entry(pdpt_table, ((gpa >> 30) & 0x1FF) as usize);
+    let pd_table = pdpt & entry::ADDR_MASK;
+    let pd = memory.read_entry(pd_table, ((gpa >> 21) & 0x1FF) as usize);
+    let pt_table = pd & entry::ADDR_MASK;
+    let slot = ((gpa >> 12) & 0x1FF) as usize;
+    let leaf = memory.read_entry(pt_table, slot);
+    memory.write_entry(pt_table, slot, leaf | entry::DIRTY);
+}
+
+fn mark_2m_dirty(memory: &mut HostTables, root: u64, gpa: u64) {
+    let pml4 = memory.read_entry(root, ((gpa >> 39) & 0x1FF) as usize);
+    let pdpt_table = pml4 & entry::ADDR_MASK;
+    let pdpt = memory.read_entry(pdpt_table, ((gpa >> 30) & 0x1FF) as usize);
+    let pd_table = pdpt & entry::ADDR_MASK;
+    let slot = ((gpa >> 21) & 0x1FF) as usize;
+    let leaf = memory.read_entry(pd_table, slot);
+    memory.write_entry(pd_table, slot, leaf | entry::DIRTY);
+}
+
+#[test]
+fn dirty_scan_reports_and_clears_ept_leaves() {
+    let mut memory = HostTables::new();
+    let table = SecondLevel::new(&mut memory).expect("root");
+    table
+        .map_4k(
+            &mut memory,
+            0x2_0000,
+            0x4_0000,
+            2 * PAGE_SIZE,
+            Perms::read_write(),
+        )
+        .expect("map 4k");
+    table
+        .map_2m_leaf(&mut memory, 0x40_0000, 0x60_0000, Perms::read_write())
+        .expect("map 2m");
+    table
+        .map_4k(
+            &mut memory,
+            0x8_0000,
+            0x9_0000,
+            PAGE_SIZE,
+            Perms::read_write(),
+        )
+        .expect("map clean 4k");
+    mark_4k_dirty(&mut memory, table.root_phys(), 0x2_0000);
+    mark_4k_dirty(&mut memory, table.root_phys(), 0x2_1000);
+    mark_2m_dirty(&mut memory, table.root_phys(), 0x40_0000);
+
+    let mut seen = Vec::new();
+    let count = table.take_dirty(&mut memory, false, &mut |gpa, len| seen.push((gpa, len)));
+    assert_eq!(count, 3);
+    assert_eq!(
+        seen,
+        vec![
+            (0x2_0000, PAGE_SIZE),
+            (0x2_1000, PAGE_SIZE),
+            (0x40_0000, entry::LARGE_2MB)
+        ]
+    );
+
+    // A non-clearing scan is repeatable.
+    let mut again = Vec::new();
+    assert_eq!(
+        table.take_dirty(&mut memory, false, &mut |gpa, len| again.push((gpa, len))),
+        3
+    );
+    assert_eq!(again, seen);
+
+    let mut cleared = Vec::new();
+    assert_eq!(
+        table.take_dirty(&mut memory, true, &mut |gpa, len| cleared.push((gpa, len))),
+        3
+    );
+    assert_eq!(cleared, seen);
+    let mut after = Vec::new();
+    assert_eq!(
+        table.take_dirty(&mut memory, false, &mut |gpa, len| after.push((gpa, len))),
+        0
+    );
+    assert!(after.is_empty());
+    // The mappings themselves stay intact after the dirty bits are cleared.
+    assert_eq!(table.translate(&memory, 0x2_0000), Some(0x4_0000));
+    assert_eq!(table.translate(&memory, 0x40_0000), Some(0x60_0000));
+
+    let mut npt_memory = HostTables::new();
+    let npt = SecondLevel::new_npt(&mut npt_memory).expect("npt root");
+    npt.map_4k(&mut npt_memory, 0, 0x1000, PAGE_SIZE, Perms::read_write())
+        .expect("map npt");
+    assert_eq!(
+        npt.take_dirty(&mut npt_memory, false, &mut |_, _| {}),
+        0
+    );
+}

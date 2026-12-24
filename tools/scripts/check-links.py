@@ -18,7 +18,7 @@ import re
 import sys
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import unquote, urlsplit
 
 
 class LinkExtractor(HTMLParser):
@@ -34,40 +34,48 @@ class LinkExtractor(HTMLParser):
                 self.links.append((tag, attr_val))
 
 
+def _anchor_ids(content: str) -> set[str]:
+    anchors = set()
+    for match in re.finditer(r"\b(?:id|name)\s*=\s*(?:\"([^\"]*)\"|'([^']*)')", content):
+        anchors.add(match.group(1) if match.group(1) is not None else match.group(2))
+    return anchors
+
+
+def _read_site_files(html_files: list[Path]) -> dict[Path, str]:
+    contents: dict[Path, str] = {}
+    for html_file in html_files:
+        try:
+            contents[html_file] = html_file.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+    return contents
+
+
+def _is_rustdoc_line_anchor(fragment: str) -> bool:
+    return bool(re.match(r"^L\d+-\d+$", fragment) or re.match(r".*-\d+$", fragment))
+
+
 def check_internal_links(site_dir: Path) -> list[str]:
     """Check all internal links in HTML files under site_dir."""
     errors: list[str] = []
+    site_root = site_dir.resolve()
 
     html_files = sorted(site_dir.rglob("*.html"))
     if not html_files:
         print(f"No HTML files found in {site_dir}")
         return errors
 
-    # Build anchor index: file -> set of anchor ids
-    anchor_index: dict[Path, set[str]] = {}
-    for html_file in html_files:
-        anchors = set()
-        try:
-            content = html_file.read_text(encoding="utf-8", errors="replace")
-            # Extract id="..." and name="..." anchors
-            for match in re.finditer(r'id="([^"]+)"', content):
-                anchors.add(match.group(1))
-        except Exception:
-            pass
-        anchor_index[html_file] = anchors
-
+    contents = _read_site_files(html_files)
+    anchor_index = {
+        html_file: _anchor_ids(content) for html_file, content in contents.items()
+    }
     checked = 0
     broken = 0
 
-    for html_file in html_files:
+    for html_file, content in contents.items():
         # Skip rustdoc-generated source pages (they have line-range links
         # like #L25-30 that are valid in rustdoc but not resolvable as anchors)
         if "/src/" in str(html_file) or ".rs.html" in html_file.name:
-            continue
-
-        try:
-            content = html_file.read_text(encoding="utf-8", errors="replace")
-        except Exception:
             continue
 
         parser = LinkExtractor()
@@ -76,50 +84,54 @@ def check_internal_links(site_dir: Path) -> list[str]:
         except Exception:
             continue
 
+        rel = html_file.relative_to(site_dir)
         for tag, url in parser.links:
-            # Skip external URLs, mailto, javascript, data URIs
-            if url.startswith(("http://", "https://", "mailto:", "javascript:", "data:")):
+            try:
+                parsed = urlsplit(url)
+            except ValueError:
+                errors.append(f"  {rel}: malformed link -> {url}")
+                broken += 1
                 continue
 
-            if url.startswith("#"):
-                # Check fragment-only link
-                fragment = url[1:]
-                # Skip rustdoc line-range anchors (e.g., #L25-30, #functionname-5)
-                if re.match(r'^L\d+-\d+$', fragment) or re.match(r'.*-\d+$', fragment):
-                    continue
-                if fragment and fragment not in anchor_index.get(html_file, set()):
-                    rel = html_file.relative_to(site_dir)
-                    errors.append(f"  {rel}: broken anchor #{fragment}")
-                    broken += 1
+            scheme = parsed.scheme.lower()
+            # Skip external URLs and non-filesystem schemes.
+            if scheme in ("http", "https", "mailto", "javascript", "data", "tel", "ftp") or parsed.netloc:
+                continue
+            if scheme:
                 continue
 
-            checked += 1
+            path_part = unquote(parsed.path)
+            fragment = unquote(parsed.fragment)
+            if path_part:
+                checked += 1
 
-            # Split path and fragment
-            if "#" in url:
-                path_part, fragment = url.split("#", 1)
-            else:
-                path_part, fragment = url, ""
-
+            # Resolve relative to the HTML file's directory. Leading-slash
+            # links are rooted at the built site, never at the host filesystem.
             if not path_part:
-                continue
+                target = html_file.resolve()
+            elif path_part.startswith("/"):
+                target = site_root / path_part.lstrip("/")
+            else:
+                target = html_file.parent / path_part
+            target = target.resolve()
 
-            # Resolve relative to the HTML file's directory
-            target = (html_file.parent / path_part).resolve()
+            try:
+                target.relative_to(site_root)
+            except ValueError:
+                errors.append(f"  {rel}: broken link outside site -> {path_part or url}")
+                broken += 1
+                continue
 
             if not target.exists():
-                rel = html_file.relative_to(site_dir)
-                errors.append(f"  {rel}: broken link -> {path_part}")
+                errors.append(f"  {rel}: broken link -> {path_part or url}")
                 broken += 1
             elif fragment:
-                # Skip rustdoc line-range anchors
-                if re.match(r'^L\d+-\d+$', fragment) or re.match(r'.*-\d+$', fragment):
+                if _is_rustdoc_line_anchor(fragment):
                     continue
-                # Check fragment exists in target file
                 if target.suffix == ".html" and target in anchor_index:
                     if fragment not in anchor_index[target]:
-                        rel = html_file.relative_to(site_dir)
-                        errors.append(f"  {rel}: broken anchor #{fragment} in {path_part}")
+                        label = path_part or f"#{fragment}"
+                        errors.append(f"  {rel}: broken anchor #{fragment} in {label}")
                         broken += 1
 
     return errors
@@ -137,7 +149,7 @@ def check_external_links(site_dir: Path) -> list[str]:
     for html_file in html_files:
         try:
             content = html_file.read_text(encoding="utf-8", errors="replace")
-        except Exception:
+        except OSError:
             continue
 
         parser = LinkExtractor()
@@ -156,8 +168,9 @@ def check_external_links(site_dir: Path) -> list[str]:
             try:
                 req = urllib.request.Request(url, method="HEAD")
                 req.add_header("User-Agent", "Strat9-Docs-Link-Checker/1.0")
-                urllib.request.urlopen(req, timeout=10)
-            except (urllib.error.URLError, urllib.error.HTTPError, Exception) as e:
+                with urllib.request.urlopen(req, timeout=10):
+                    pass
+            except (urllib.error.URLError, OSError, ValueError) as e:
                 rel = html_file.relative_to(site_dir)
                 errors.append(f"  {rel}: external link broken -> {url} ({e})")
 

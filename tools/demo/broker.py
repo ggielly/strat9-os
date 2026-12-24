@@ -16,6 +16,7 @@ Ports (all loopback):
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import os
 import secrets
@@ -59,9 +60,42 @@ def _log(msg: str) -> None:
     print(f"[broker] {msg}", flush=True)
 
 
-def _wait_port(port: int, timeout: float = 25.0) -> bool:
+def origin_allowed(origin: str | None) -> bool:
+    """Allow same-origin browser requests, and non-browser clients with no Origin."""
+    return origin is None or origin.rstrip("/") == ORIGIN.rstrip("/")
+
+
+def qemu_path(value: str) -> str:
+    """Escape commas so a path cannot inject extra QEMU options."""
+    return value.replace(",", ",,")
+
+
+def token_matches(expected: str, supplied: str) -> bool:
+    return hmac.compare_digest(expected.encode("utf-8"), supplied.encode("utf-8"))
+
+
+def expiry_reason(sess: dict, now: float) -> str | None:
+    """Return why an inactive session should be destroyed, or None."""
+    if sess["assigned"]:
+        assigned_at = sess.get("assigned_at")
+        if assigned_at is None:
+            assigned_at = sess["created"]
+        if not sess["ws_opened"] and now - assigned_at > CONNECT_GRACE:
+            return "connect-grace"
+        if now - sess["last_seen"] > TTL:
+            return "ttl"
+        if sess.get("ws_closed_at") and now - sess["ws_closed_at"] > IDLE_GRACE:
+            return "idle-grace"
+    elif now - sess["created"] > POOL_MAX_AGE:
+        return "pool-age"
+    return None
+
+
+def _wait_port(port: int, timeout: float = 25.0, proc: subprocess.Popen | None = None) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
+        if proc is not None and proc.poll() is not None:
+            return False
         with socket.socket() as sock:
             sock.settimeout(0.5)
             if sock.connect_ex(("127.0.0.1", port)) == 0:
@@ -75,29 +109,40 @@ def _slot_in_use(slot: int) -> bool:
 
 
 def _kill(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except ProcessLookupError:
         return
     try:
         proc.wait(timeout=5)
+        return
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        pass
 
 
-def _destroy(session_id: str, release: bool = True) -> None:
+def _take_session(session_id: str) -> dict | None:
     with _cond:
         sess = _sessions.pop(session_id, None)
-        try:
-            _ready.remove(session_id)
-        except ValueError:
-            pass
+        if sess is not None:
+            try:
+                _ready.remove(session_id)
+            except ValueError:
+                pass
         _cond.notify_all()
-    if not sess:
-        return
+    return sess
+
+
+def _cleanup_session(session_id: str, sess: dict, release: bool = True) -> None:
     for proc in sess["procs"]:
         _kill(proc)
     shutil.rmtree(sess["dir"], ignore_errors=True)
@@ -109,67 +154,83 @@ def _destroy(session_id: str, release: bool = True) -> None:
     _log(f"session {session_id} destroyed (slot {sess['slot']}, assigned={sess['assigned']})")
 
 
+def _destroy(session_id: str, release: bool = True) -> None:
+    sess = _take_session(session_id)
+    if sess:
+        _cleanup_session(session_id, sess, release)
+
+
 def _spawn(assigned: bool) -> str | None:
     """Create one guest. Returns its id once its WebSocket port accepts."""
     sid = secrets.token_hex(8)
     token = secrets.token_hex(16)
     workdir = os.path.join(RUN_DIR, sid)
-    os.makedirs(workdir, mode=0o700, exist_ok=True)
     vars_file = os.path.join(workdir, "OVMF_VARS.fd")
-    shutil.copyfile(OVMF_VARS, vars_file)
-    os.chmod(vars_file, 0o600)
+    proc = None
+    try:
+        os.makedirs(workdir, mode=0o700, exist_ok=True)
+        shutil.copyfile(OVMF_VARS, vars_file)
+        os.chmod(vars_file, 0o600)
 
-    with _cond:
-        if len(_sessions) >= MAX_SESSIONS:
-            shutil.rmtree(workdir, ignore_errors=True)
-            raise RuntimeError("capacity")
-        slot = next(i for i in range(MAX_SESSIONS) if not _slot_in_use(i))
-        vnc_port, ws_port = VNC_BASE + slot, WS_BASE + slot
-        qemu = [
-            "qemu-system-x86_64",
-            "-machine", "q35",
-            "-cpu", "host" if os.access("/dev/kvm", os.R_OK) else "qemu64",
-            "-smp", "1",
-            "-m", GUEST_MEM,
-            "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF_CODE}",
-            "-drive", f"if=pflash,format=raw,file={vars_file}",
-            "-drive", f"file={IMAGE},format=raw,cache=unsafe",
-            "-snapshot",
-            "-device", "VGA",
-            "-vnc", f"127.0.0.1:{slot},websocket={ws_port}",
-            "-display", "none",
-            "-no-reboot",
-            "-serial", "null",
-        ]
-        if os.access("/dev/kvm", os.R_OK):
-            qemu.append("-enable-kvm")
-        env = dict(os.environ, TMPDIR=RUN_DIR)
-        proc = subprocess.Popen(
-            qemu,
-            cwd=workdir,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        sess = {
-            "slot": slot,
-            "token": token,
-            "ws_port": ws_port,
-            "procs": [proc],
-            "dir": workdir,
-            "created": time.time(),
-            "last_seen": time.time(),
-            "ws_closed_at": None,
-            "assigned": assigned,
-            "warm_at": time.time() + WARM_DELAY,
-            "ws_opened": False,
-        }
-        _sessions[sid] = sess
-        _cond.notify_all()
+        with _cond:
+            if len(_sessions) >= MAX_SESSIONS:
+                raise RuntimeError("capacity")
+            slot = next((i for i in range(MAX_SESSIONS) if not _slot_in_use(i)), None)
+            if slot is None:
+                raise RuntimeError("capacity")
+            ws_port = WS_BASE + slot
+            qemu = [
+                "qemu-system-x86_64",
+                "-machine", "q35",
+                "-cpu", "host" if os.access("/dev/kvm", os.R_OK) else "qemu64",
+                "-smp", "1",
+                "-m", GUEST_MEM,
+                "-drive", f"if=pflash,format=raw,readonly=on,file={qemu_path(OVMF_CODE)}",
+                "-drive", f"if=pflash,format=raw,file={qemu_path(vars_file)}",
+                "-drive", f"file={qemu_path(IMAGE)},format=raw,cache=unsafe",
+                "-snapshot",
+                "-device", "VGA",
+                "-vnc", f"127.0.0.1:{slot},websocket={ws_port}",
+                "-display", "none",
+                "-no-reboot",
+                "-serial", "null",
+            ]
+            if os.access("/dev/kvm", os.R_OK):
+                qemu.append("-enable-kvm")
+            env = dict(os.environ, TMPDIR=RUN_DIR)
+            proc = subprocess.Popen(
+                qemu,
+                cwd=workdir,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            created = time.time()
+            sess = {
+                "slot": slot,
+                "token": token,
+                "ws_port": ws_port,
+                "procs": [proc],
+                "dir": workdir,
+                "created": created,
+                "assigned_at": created if assigned else None,
+                "last_seen": created,
+                "ws_closed_at": None,
+                "assigned": assigned,
+                "warm_at": created + WARM_DELAY,
+                "ws_opened": False,
+            }
+            _sessions[sid] = sess
+            _cond.notify_all()
+    except Exception:
+        if proc is not None:
+            _kill(proc)
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise
 
-    if not _wait_port(ws_port):
+    if not _wait_port(ws_port, proc=proc):
         _destroy(sid)
         _log(f"session {sid} failed to open ws port {ws_port}")
         return None
@@ -206,20 +267,24 @@ def _janitor() -> None:
     while True:
         time.sleep(10)
         now = time.time()
-        for sid, sess in list(_sessions.items()):
-            if sess["assigned"]:
-                if not sess["ws_opened"] and now - sess["created"] > CONNECT_GRACE:
-                    _destroy(sid)
-                elif now - sess["last_seen"] > TTL:
-                    _destroy(sid)
-                elif sess.get("ws_closed_at") and now - sess["ws_closed_at"] > IDLE_GRACE:
-                    _destroy(sid)
-            elif now - sess["created"] > POOL_MAX_AGE:
-                # Do not hand out a guest that has been idling for too long.
-                with _cond:
-                    if sid in _ready:
-                        _ready.remove(sid)
-                _destroy(sid)
+        with _cond:
+            candidates = list(_sessions)
+        for sid in candidates:
+            with _cond:
+                sess = _sessions.get(sid)
+                if sess is None:
+                    continue
+                reason = expiry_reason(sess, now)
+                if reason is None:
+                    continue
+                _sessions.pop(sid, None)
+                try:
+                    _ready.remove(sid)
+                except ValueError:
+                    pass
+                _cond.notify_all()
+            _log(f"session {sid} expired ({reason})")
+            _cleanup_session(sid, sess)
 
 
 def _assign() -> dict:
@@ -234,6 +299,7 @@ def _assign() -> dict:
                 continue  # still booting; do not hand it out yet
             _ready.remove(sid)
             sess["assigned"] = True
+            sess["assigned_at"] = now
             sess["last_seen"] = now
             _cond.notify_all()
             return _info(sid, sess)
@@ -248,7 +314,10 @@ def _assign() -> dict:
     if sid is None:
         raise RuntimeError("timeout")
     with _cond:
-        return _info(sid, _sessions[sid])
+        sess = _sessions.get(sid)
+        if sess is None:
+            raise RuntimeError("session vanished")
+        return _info(sid, sess)
 
 
 def _info(sid: str, sess: dict) -> dict:
@@ -273,16 +342,32 @@ class ApiHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.send_header("Access-Control-Max-Age", "600")
 
+    def _origin_ok(self) -> bool:
+        return origin_allowed(self.headers.get("Origin"))
+
+    def _reject_origin(self) -> bool:
+        if self._origin_ok():
+            return False
+        self._json(403, {"error": "origin not allowed"})
+        return True
+
     def _json(self, code: int, payload: dict) -> None:
         body = json.dumps(payload).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self._cors()
         self.end_headers()
         self.wfile.write(body)
 
     def do_OPTIONS(self) -> None:  # noqa: N802 - stdlib hook
+        if not self._origin_ok():
+            self.send_response(403)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         self.send_response(204)
         self._cors()
         self.send_header("Content-Length", "0")
@@ -303,13 +388,24 @@ class ApiHandler(BaseHTTPRequestHandler):
         if self.path != "/session":
             self._json(404, {"error": "not found"})
             return
+        if self._reject_origin():
+            return
         try:
             self._json(200, _assign())
         except RuntimeError as exc:
             self._json(503, {"error": str(exc)})
 
     def do_DELETE(self) -> None:  # noqa: N802 - stdlib hook
-        sid = self.path.rsplit("/", 1)[-1]
+        prefix = "/session/"
+        if not self.path.startswith(prefix):
+            self._json(404, {"error": "not found"})
+            return
+        sid = self.path[len(prefix):]
+        if not sid or "/" in sid or "?" in sid:
+            self._json(404, {"error": "not found"})
+            return
+        if self._reject_origin():
+            return
         with _lock:
             known = sid in _sessions
         if not known:
@@ -327,19 +423,32 @@ async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> N
         while data := await reader.read(65536):
             writer.write(data)
             await writer.drain()
-    except (ConnectionError, asyncio.CancelledError):
+    except (ConnectionError, OSError, asyncio.CancelledError):
         pass
     finally:
         try:
             writer.write_eof()
-        except (AttributeError, OSError):
+        except (AttributeError, OSError, RuntimeError):
             pass
+
+
+def _header_origin(head: bytes) -> str | None:
+    for line in head.split(b"\r\n")[1:]:
+        name, separator, value = line.partition(b":")
+        if separator and name.strip().lower() == b"origin":
+            return value.strip().decode("latin1")
+    return None
 
 
 async def _handle_ws(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     try:
         head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10)
-    except (asyncio.TimeoutError, asyncio.IncompleteReadError):
+    except (
+        asyncio.TimeoutError,
+        asyncio.IncompleteReadError,
+        asyncio.LimitOverrunError,
+        ConnectionError,
+    ):
         writer.close()
         return
 
@@ -357,6 +466,12 @@ async def _handle_ws(reader: asyncio.StreamReader, writer: asyncio.StreamWriter)
         writer.close()
         return
 
+    if not origin_allowed(_header_origin(head)):
+        writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+        await writer.drain()
+        writer.close()
+        return
+
     try:
         slot_s, token = path[1:].split("-", 1)
         slot = int(slot_s)
@@ -368,7 +483,8 @@ async def _handle_ws(reader: asyncio.StreamReader, writer: asyncio.StreamWriter)
 
     with _cond:
         match = next(
-            (s for s in _sessions.values() if s["slot"] == slot and s["token"] == token),
+            (s for s in _sessions.values()
+             if s["slot"] == slot and token_matches(s["token"], token)),
             None,
         )
         if match:
@@ -388,23 +504,42 @@ async def _handle_ws(reader: asyncio.StreamReader, writer: asyncio.StreamWriter)
     except OSError:
         writer.close()
         return
-    lines = head.split(b"\r\n")
-    req = lines[0].split(b" ")
-    if len(req) >= 3:
-        req[1] = b"/"
-        lines[0] = b" ".join(req)
-    up_writer.write(b"\r\n".join(lines))
-    await up_writer.drain()
-    await asyncio.gather(_pipe(reader, up_writer), _pipe(up_reader, writer))
-    with _cond:
-        if match:
-            match["ws_closed_at"] = time.time()
+    try:
+        lines = head.split(b"\r\n")
+        req = lines[0].split(b" ")
+        if len(req) >= 3:
+            req[1] = b"/"
+            lines[0] = b" ".join(req)
+        up_writer.write(b"\r\n".join(lines))
+        await up_writer.drain()
+        tasks = [
+            asyncio.create_task(_pipe(reader, up_writer)),
+            asyncio.create_task(_pipe(up_reader, writer)),
+        ]
+        _, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+    except (ConnectionError, OSError):
+        pass
+    finally:
+        up_writer.close()
+        writer.close()
+        with _cond:
+            if match:
+                match["ws_closed_at"] = time.time()
 
 
 async def main_ws() -> None:
     server = await asyncio.start_server(_handle_ws, "127.0.0.1", 8091)
     async with server:
         await server.serve_forever()
+
+
+class ApiServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
 
 
 def main() -> int:
@@ -416,7 +551,7 @@ def main() -> int:
     threading.Thread(target=_janitor, daemon=True).start()
     threading.Thread(target=_prewarm, daemon=True).start()
     threading.Thread(target=lambda: asyncio.run(main_ws()), daemon=True).start()
-    api = ThreadingHTTPServer(("127.0.0.1", 8090), ApiHandler)
+    api = ApiServer(("127.0.0.1", 8090), ApiHandler)
     _log(f"api 127.0.0.1:8090, ws 127.0.0.1:8091, max {MAX_SESSIONS}, pool {POOL_SIZE}")
     try:
         api.serve_forever()

@@ -174,10 +174,12 @@ impl RealTimeClassRq {
 
 impl SchedClassRq for RealTimeClassRq {
     fn enqueue(&mut self, task: Arc<Task>) {
+        // The class table may deliberately route a Fair/Idle-policy task into
+        // the RealTime class. Do not drop it: give it the lowest RT priority.
         let prio = match task.sched_policy() {
             super::SchedPolicy::RealTimeRR { prio } => prio.get(),
             super::SchedPolicy::RealTimeFifo { prio } => prio.get(),
-            _ => return,
+            _ => RealTimePriority::MIN.get(),
         };
 
         // If the task was degraded and its period has expired, reset budget.

@@ -23,7 +23,18 @@ MEMORY=2048
 DISK=20
 SSH_KEY="$HOME/.ssh/id_rsa.pub"
 
+die_usage() {
+    echo "ERREUR: $*" >&2
+    exit 2
+}
+
 while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --vmid|--hostname|--storage|--bridge|--cores|--memory|--disk|--ssh-key)
+            [[ $# -ge 2 && -n "$2" ]] || die_usage "$1 requires a value" ;;
+        -h|--help) grep '^#' "$0"; exit 0 ;;
+        *) echo "option inconnue: $1" >&2; exit 2 ;;
+    esac
     case "$1" in
         --vmid) VMID="$2"; shift 2 ;;
         --hostname) HOSTNAME="$2"; shift 2 ;;
@@ -33,10 +44,16 @@ while [[ $# -gt 0 ]]; do
         --memory) MEMORY="$2"; shift 2 ;;
         --disk) DISK="$2"; shift 2 ;;
         --ssh-key) SSH_KEY="$2"; shift 2 ;;
-        -h|--help) grep '^#' "$0"; exit 0 ;;
-        *) echo "option inconnue: $1" >&2; exit 2 ;;
     esac
 done
+
+[[ "$VMID" =~ ^[0-9]{1,9}$ && "$VMID" != 0 ]] || die_usage "invalid VMID: $VMID"
+[[ "$CORES" =~ ^[1-9][0-9]*$ ]] || die_usage "invalid cores: $CORES"
+[[ "$MEMORY" =~ ^[1-9][0-9]*$ ]] || die_usage "invalid memory: $MEMORY"
+[[ "$DISK" =~ ^[1-9][0-9]*$ ]] || die_usage "invalid disk: $DISK"
+[[ "$HOSTNAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ ]] || die_usage "invalid hostname: $HOSTNAME"
+[[ "$STORAGE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die_usage "invalid storage: $STORAGE"
+[[ "$BRIDGE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die_usage "invalid bridge: $BRIDGE"
 
 command -v pct >/dev/null || { echo "ERREUR: lance ce script sur le host Proxmox (root)." >&2; exit 2; }
 [[ -f "$SSH_KEY" ]] || { echo "ERREUR: clé introuvable: $SSH_KEY (passe --ssh-key)." >&2; exit 2; }

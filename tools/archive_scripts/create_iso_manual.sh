@@ -1,5 +1,7 @@
 #!/bin/bash
 
+set -euo pipefail
+
 BUILD_DIR="build"
 ISO_ROOT="$BUILD_DIR/iso_root"
 

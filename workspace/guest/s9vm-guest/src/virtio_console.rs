@@ -45,12 +45,16 @@ use crate::virtio::{self, Bus, Transport, AVAIL_F_NO_INTERRUPT};
 
 /// Device id of a console.
 pub const DEVICE_ID: u32 = 3;
+/// Receive queue index of a console.
+const QUEUE_RX: u32 = 0;
 /// Transmit queue index of a console.
 const QUEUE_TX: u32 = 1;
 /// Queue size used by this driver (power of two, at most `QUEUE_NUM_MAX`).
 const QUEUE_SIZE: u16 = 8;
 /// Number of bytes one message can carry.
 pub const MAX_MESSAGE: usize = 128;
+/// Number of bytes one receive buffer can carry.
+pub const MAX_RECEIVE: usize = 256;
 /// Bounded number of used-ring polls after a notify.
 const USED_POLLS: u32 = 64;
 
@@ -87,12 +91,20 @@ static mut DESCRIPTORS: DescriptorTable = DescriptorTable([0; 16 * QUEUE_SIZE as
 static mut AVAILABLE: AvailRing = AvailRing([0; 4 + 2 * QUEUE_SIZE as usize]);
 static mut USED: UsedRing = UsedRing([0; 4 + 8 * QUEUE_SIZE as usize]);
 static mut MESSAGE: virtio::Aligned<MAX_MESSAGE> = virtio::Aligned([0; MAX_MESSAGE]);
+static mut RX_DESCRIPTORS: DescriptorTable = DescriptorTable([0; 16 * QUEUE_SIZE as usize]);
+static mut RX_AVAILABLE: AvailRing = AvailRing([0; 4 + 2 * QUEUE_SIZE as usize]);
+static mut RX_USED: UsedRing = UsedRing([0; 4 + 8 * QUEUE_SIZE as usize]);
+static mut RX_BUFFER: virtio::Aligned<MAX_RECEIVE> = virtio::Aligned([0; MAX_RECEIVE]);
 
-/// An initialized virtio-console transmit path.
+/// An initialized virtio-console transmit/receive path.
 pub struct Console<T: Transport> {
     bus: T,
     /// Number of messages already consumed by the device.
     sent: u16,
+    /// Used-ring index of the last received message.
+    rx_seen: u16,
+    /// Next receive available-ring index.
+    rx_avail: u16,
 }
 
 impl Console<Bus> {
@@ -150,10 +162,110 @@ impl<T: Transport> Console<T> {
                 4 + 8 * QUEUE_SIZE as usize,
             );
         }
+        // Program the receive queue (optional for transmit-only devices): one
+        // writable buffer is published so input queued by the kernel before
+        // DRIVER_OK is delivered during the handshake.
+        let rx_ready = {
+            // SAFETY: the RX tables and buffer are `.bss` objects.
+            unsafe {
+                core::ptr::write_bytes(
+                    addr_of_mut!(RX_DESCRIPTORS).cast::<u8>(),
+                    0,
+                    16 * QUEUE_SIZE as usize,
+                );
+                core::ptr::write_bytes(
+                    addr_of_mut!(RX_AVAILABLE).cast::<u8>(),
+                    0,
+                    4 + 2 * QUEUE_SIZE as usize,
+                );
+                core::ptr::write_bytes(
+                    addr_of_mut!(RX_USED).cast::<u8>(),
+                    0,
+                    4 + 8 * QUEUE_SIZE as usize,
+                );
+            }
+            let rx_desc_gpa = addr_of!(RX_DESCRIPTORS) as u64;
+            let rx_avail_gpa = addr_of!(RX_AVAILABLE) as u64;
+            let rx_used_gpa = addr_of!(RX_USED) as u64;
+            // SAFETY: same contract as the transmit queue setup.
+            if unsafe {
+                virtio::setup_queue(
+                    &bus,
+                    QUEUE_RX,
+                    QUEUE_SIZE,
+                    rx_desc_gpa,
+                    rx_avail_gpa,
+                    rx_used_gpa,
+                )
+            } {
+                // SAFETY: the RX tables were just zeroed.
+                unsafe {
+                    let desc = addr_of_mut!(RX_DESCRIPTORS).cast::<u8>();
+                    virtio::write_u64(desc, 0, addr_of!(RX_BUFFER) as u64);
+                    virtio::write_u32(desc, 8, MAX_RECEIVE as u32);
+                    // VIRTQ_DESC_F_WRITE: device-writable receive buffer.
+                    virtio::write_u16(desc, 12, 2);
+                    virtio::write_u16(desc, 14, 0);
+                    let avail = addr_of_mut!(RX_AVAILABLE).cast::<u8>();
+                    virtio::write_u16(avail, 0, AVAIL_F_NO_INTERRUPT);
+                    virtio::write_u16(avail, 2, 1);
+                    virtio::write_u16(avail, 4, 0);
+                }
+                true
+            } else {
+                false
+            }
+        };
         if !virtio::driver_ok(&bus) {
             return Err(failure::DRIVER_OK);
         }
-        Ok(Self { bus, sent: 0 })
+        if rx_ready {
+            virtio::notify(&bus, QUEUE_RX);
+        }
+        Ok(Self {
+            bus,
+            sent: 0,
+            rx_seen: 0,
+            rx_avail: 1,
+        })
+    }
+
+    /// Receives one available console message, or returns `None` when no input
+    /// is pending.
+    ///
+    /// The receive buffer is re-published after a message is consumed so
+    /// repeated calls keep receiving kernel input. The returned length may
+    /// exceed `out`; the extra bytes are dropped.
+    pub fn receive(&mut self, out: &mut [u8]) -> Option<usize> {
+        virtio::notify(&self.bus, QUEUE_RX);
+        let used_idx;
+        let written;
+        // SAFETY: `RX_USED` is a `.bss` object of the size read here.
+        unsafe {
+            let used = addr_of!(RX_USED).cast::<u8>();
+            used_idx = read_volatile(used.add(2).cast::<u16>());
+            if used_idx == self.rx_seen {
+                return None;
+            }
+            let entry = (used_idx.wrapping_sub(1) as usize) % QUEUE_SIZE as usize;
+            written = read_volatile(used.add(8 + entry * 8).cast::<u32>()) as usize;
+            let copied = written.min(out.len());
+            core::ptr::copy_nonoverlapping(
+                addr_of!(RX_BUFFER).cast::<u8>(),
+                out.as_mut_ptr(),
+                copied,
+            );
+        }
+        self.rx_seen = used_idx;
+        // SAFETY: the RX tables are `.bss` objects of the sizes written here.
+        unsafe {
+            let avail = addr_of_mut!(RX_AVAILABLE).cast::<u8>();
+            let slot = self.rx_avail % QUEUE_SIZE;
+            virtio::write_u16(avail, 4 + slot as usize * 2, 0);
+            self.rx_avail = self.rx_avail.wrapping_add(1);
+            virtio::write_u16(avail, 2, self.rx_avail);
+        }
+        Some(written)
     }
 
     /// Sends one message and waits (bounded) for the device to consume it.

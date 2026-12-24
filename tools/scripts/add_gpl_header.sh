@@ -15,18 +15,22 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         -Path|--path)
+            [[ $# -ge 2 ]] || { echo "Missing value for $1" >&2; exit 2; }
             path="$2"
             shift 2
             ;;
         -Exclude|--exclude)
+            [[ $# -ge 2 ]] || { echo "Missing value for $1" >&2; exit 2; }
             IFS=',' read -ra exclude <<< "$2"
             shift 2
             ;;
         -Website|--website)
+            [[ $# -ge 2 ]] || { echo "Missing value for $1" >&2; exit 2; }
             website="$2"
             shift 2
             ;;
         -Repository|--repository)
+            [[ $# -ge 2 ]] || { echo "Missing value for $1" >&2; exit 2; }
             repository="$2"
             shift 2
             ;;
@@ -36,6 +40,11 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ ! -e "$path" ]]; then
+    echo "Path not found: $path" >&2
+    exit 1
+fi
 
 header="/*
  * This file is part of strat9-os.
@@ -73,7 +82,9 @@ add_header() {
     # Never use `echo -e` here: it interprets backslash escapes in the file
     # content (\n, \t, \\, \x..), corrupting Rust literals. `printf` only
     # formats the header; `cat` copies the source byte-for-byte.
-    local tmp="${file}.gpl-header.tmp"
+    local tmp
+    tmp="$(mktemp "${file}.XXXXXX")" || return 1
+    cp -p -- "$file" "$tmp" || { rm -f -- "$tmp"; return 1; }
     if { printf '%s\n\n' "$header"; cat -- "$file"; } > "$tmp"; then
         mv -- "$tmp" "$file"
         echo "Added header to $file"
@@ -88,6 +99,12 @@ scanned=0
 added=0
 already=0
 
+find_args=("$path" -type f -name '*.rs')
+for pattern in "${exclude[@]}"; do
+    [[ -n "$pattern" ]] || continue
+    find_args+=( ! -path "*/$pattern/*" )
+done
+
 while IFS= read -r -d '' file; do
     scanned=$((scanned + 1))
     if ! has_header "$file"; then
@@ -96,7 +113,7 @@ while IFS= read -r -d '' file; do
     else
         already=$((already + 1))
     fi
-done < <(find "$path" -type f -name "*.rs" $(printf '! -path */%s/* ' "${exclude[@]}") -print0)
+done < <(find "${find_args[@]}" -print0)
 
 if [ "$dry_run" = true ]; then
     echo "Dry-run summary: scanned=$scanned would_add=$added already=$already"

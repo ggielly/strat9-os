@@ -20,7 +20,8 @@ QEMU_BIN="${QEMU_BIN:-qemu-system-x86_64}"
 OVMF_CODE="${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}"
 OVMF_VARS="${OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}"
 WEBSOCKIFY_CMD="${WEBSOCKIFY_CMD:-websockify}"
-DEMO_VNC_PASSWORD="${DEMO_VNC_PASSWORD:-}"
+VNC_PASSWORD="${DEMO_VNC_PASSWORD:-}"
+unset DEMO_VNC_PASSWORD || true
 
 usage() {
     cat <<'EOF'
@@ -55,6 +56,21 @@ EOF
 die() {
     echo "Error: $*" >&2
     exit 1
+}
+
+validate_demo_settings() {
+    [[ "${VNC_PORT}" =~ ^[0-9]{1,5}$ ]] && (( 10#${VNC_PORT} >= 1 && 10#${VNC_PORT} <= 65535 )) ||
+        die "invalid --vnc-port: ${VNC_PORT}"
+    [[ "${WS_PORT}" =~ ^[0-9]{1,5}$ ]] && (( 10#${WS_PORT} >= 1 && 10#${WS_PORT} <= 65535 )) ||
+        die "invalid --ws-port: ${WS_PORT}"
+    [[ "${SMP}" =~ ^[1-9][0-9]{0,3}$ ]] || die "invalid --smp: ${SMP}"
+    [[ "${MEM}" =~ ^[1-9][0-9]*[KMGkmg]?$ ]] || die "invalid --mem: ${MEM}"
+    [[ "${VNC_PASSWORD}" != *[[:cntrl:]]* ]] ||
+        die "DEMO_VNC_PASSWORD must not contain control characters"
+}
+
+qemu_escape() {
+    printf '%s' "${1//,/,,}"
 }
 
 while [[ $# -gt 0 ]]; do
@@ -114,6 +130,10 @@ done
 
 cd "${ROOT_DIR}"
 
+validate_demo_settings
+# Runtime files include the VARS copy and the monitor socket; keep them private.
+umask 077
+
 if [[ -z "${IMAGE}" ]]; then
     if [[ -f build/strat9-os-uefi.iso ]]; then
         IMAGE="build/strat9-os-uefi.iso"
@@ -139,8 +159,8 @@ QEMU_CMD=(
     -cpu qemu64
     -smp "${SMP}"
     -m "${MEM}"
-    -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}"
-    -drive "if=pflash,format=raw,file=${VARS_COPY}"
+    -drive "if=pflash,format=raw,readonly=on,file=$(qemu_escape "${OVMF_CODE}")"
+    -drive "if=pflash,format=raw,file=$(qemu_escape "${VARS_COPY}")"
 )
 
 case "${IMAGE}" in
@@ -148,7 +168,7 @@ case "${IMAGE}" in
         QEMU_CMD+=(-cdrom "${IMAGE}")
         ;;
     *.img)
-        QEMU_CMD+=(-drive "file=${IMAGE},format=raw,if=ide")
+        QEMU_CMD+=(-drive "file=$(qemu_escape "${IMAGE}"),format=raw,if=ide")
         ;;
     *)
         die "unsupported image type (expected .iso or .img): ${IMAGE}"
@@ -162,7 +182,7 @@ else
 fi
 
 VNC_ARGS="127.0.0.1:${VNC_PORT}"
-if [[ -n "${DEMO_VNC_PASSWORD}" ]]; then
+if [[ -n "${VNC_PASSWORD}" ]]; then
     VNC_ARGS+=",password=on"
     QEMU_CMD+=(-monitor "unix:${MONITOR_SOCK},server,nowait")
 fi
@@ -176,6 +196,7 @@ QEMU_CMD+=(
 )
 
 read -r -a WS_BIN <<< "${WEBSOCKIFY_CMD}"
+[[ ${#WS_BIN[@]} -gt 0 ]] || die "WEBSOCKIFY_CMD is empty"
 WS_CMD=("${WS_BIN[@]}" --web /dev/null)
 [[ -n "${CERT}" ]] && WS_CMD+=(--cert "${CERT}")
 [[ -n "${KEY}" ]] && WS_CMD+=(--key "${KEY}")
@@ -198,7 +219,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     print_cmd "${QEMU_CMD[@]}"
     echo "==> websockify:"
     print_cmd "${WS_CMD[@]}"
-    if [[ -n "${DEMO_VNC_PASSWORD}" ]]; then
+    if [[ -n "${VNC_PASSWORD}" ]]; then
         echo "==> VNC password: applied via the QEMU monitor socket after startup"
     fi
     echo "==> WebSocket URL: wss://<your-host>:${WS_PORT}/websockify"
@@ -214,6 +235,7 @@ command -v "${WS_BIN[0]}" >/dev/null 2>&1 \
 
 mkdir -p "${DEMO_DIR}"
 # Never mutate the packaged template: QEMU writes to its pflash var store.
+rm -f -- "${VARS_COPY}"
 cp -f "${OVMF_VARS}" "${VARS_COPY}"
 rm -f "${MONITOR_SOCK}" "${DEMO_DIR}/qemu.pid" "${DEMO_DIR}/websockify.pid"
 
@@ -230,26 +252,30 @@ trap cleanup EXIT INT TERM
 "${QEMU_CMD[@]}" &
 QEMU_PID=$!
 
-if [[ -n "${DEMO_VNC_PASSWORD}" ]]; then
+if [[ -n "${VNC_PASSWORD}" ]]; then
     # QEMU reads commands from the monitor socket; wait for it, then set the password.
     for _ in $(seq 1 50); do
         [[ -S "${MONITOR_SOCK}" ]] && break
         sleep 0.1
     done
     [[ -S "${MONITOR_SOCK}" ]] || die "QEMU monitor socket did not appear: ${MONITOR_SOCK}"
-    python3 - "${MONITOR_SOCK}" "${DEMO_VNC_PASSWORD}" <<'PY'
+    # Feed the password over stdin (not argv/environment) and keep it to one
+    # HMP command by rejecting control characters in validate_demo_settings.
+    printf '%s' "${VNC_PASSWORD}" | python3 -c '
 import socket
 import sys
 import time
 
-sock_path, password = sys.argv[1], sys.argv[2]
+sock_path = sys.argv[1]
+password = sys.stdin.read()
 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
     s.connect(sock_path)
     time.sleep(0.2)
     s.recv(4096)
-    s.sendall(f"change vnc password {password}\n".encode())
+    s.sendall(("change vnc password " + password + "\n").encode())
     time.sleep(0.2)
-PY
+    s.recv(4096)
+' "${MONITOR_SOCK}"
 fi
 
 "${WS_CMD[@]}" &

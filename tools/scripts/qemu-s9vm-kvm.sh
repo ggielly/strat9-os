@@ -58,7 +58,7 @@ case "${S9VM_REQUIRE_NESTED:-0}" in 0|1) ;; *) usage_error "S9VM_REQUIRE_NESTED 
 mkdir -p build || exit 2
 : > "$LOG"
 : > "$QEMU_LOG"
-for tool in "$QEMU" grep sed mktemp cp rm sleep cat; do
+for tool in "$QEMU" grep sed mktemp cp rm sleep cat stat; do
     command -v "$tool" >/dev/null 2>&1 || environment_error "required tool '$tool' not found"
 done
 [[ -s "$ISO" ]] || environment_error "ISO missing or empty: $ISO (run cargo make s9vm-iso)"
@@ -107,9 +107,11 @@ MONITOR_FD=""
 controlled=0
 reason=""
 qemu_status=0
+LAST_LOG_SIZE=""
+LOG_CHANGED=1
 
 cleanup() {
-    local status=$?
+    local status=$? resolved
     trap - EXIT
     if [[ -n "$QEMU_PID" ]]; then
         kill "$QEMU_PID" 2>/dev/null || true
@@ -121,7 +123,15 @@ cleanup() {
         wait "$QEMU_PID" 2>/dev/null || true
     fi
     if [[ -n "$MONITOR_FD" ]]; then exec {MONITOR_FD}>&-; fi
-    rm -rf -- "$RUN_DIR" || status=1
+    if [[ -d "$RUN_DIR" ]]; then
+        resolved="$(cd "$RUN_DIR" && pwd -P)" || status=1
+        if [[ "${resolved%/*}" == "$BUILD_DIR" && "${resolved##*/}" == .qemu-s9vm-kvm.* ]]; then
+            rm -rf -- "$resolved" || status=1
+        else
+            echo "ERROR: refusing cleanup outside the QEMU work directory" >&2
+            status=1
+        fi
+    fi
     exit "$status"
 }
 trap cleanup EXIT
@@ -130,8 +140,17 @@ trap 'exit 143' TERM
 trap '' PIPE
 
 refresh_log() {
-    # Serial output may contain SGR colours inside a verdict token.
-    sed -E $'s/\x1B\\[[0-9;]*[[:alpha:]]//g' "$SERIAL_LOG" > "$CLEAN_LOG"
+    # Serial output may contain SGR colours inside a verdict token. Only
+    # rewrite the cleaned copy when the serial log actually grew.
+    local size
+    size="$(stat -c%s "$SERIAL_LOG" 2>/dev/null)" || return 1
+    if [[ "$size" == "$LAST_LOG_SIZE" && -f "$CLEAN_LOG" ]]; then
+        LOG_CHANGED=0
+        return 0
+    fi
+    sed -E $'s/\x1B\\[[0-9;]*[[:alpha:]]//g' "$SERIAL_LOG" > "$CLEAN_LOG" || return 1
+    LAST_LOG_SIZE="$size"
+    LOG_CHANGED=1
 }
 failure_seen() {
     grep -qE "$FAIL_MARKER|$VMM_NON_PASS_MARKER|$NO_VTX_MARKER" "$CLEAN_LOG"
@@ -152,8 +171,8 @@ QEMU_ARGS=(
     -cpu host,+vmx
     -smp 2
     -m 2G
-    -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE"
-    -drive "if=pflash,format=raw,file=$RUN_DIR/OVMF_VARS.fd"
+    -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE//,/,,}"
+    -drive "if=pflash,format=raw,file=${RUN_DIR//,/,,}/OVMF_VARS.fd"
     -cdrom "$ISO"
     -display none
     -serial "file:$SERIAL_LOG"
@@ -169,10 +188,12 @@ QEMU_PID=$!
 deadline=$((SECONDS + TIMEOUT))
 while kill -0 "$QEMU_PID" 2>/dev/null; do
     refresh_log || { reason="LOG-ERROR"; break; }
-    if failure_seen; then reason="failure marker observed"; break; fi
-    if all_markers_seen; then
-        if printf 'quit\n' >&"$MONITOR_FD"; then controlled=1; else reason="MONITOR-ERROR"; fi
-        break
+    if [[ "$LOG_CHANGED" == 1 ]]; then
+        if failure_seen; then reason="failure marker observed"; break; fi
+        if all_markers_seen; then
+            if printf 'quit\n' >&"$MONITOR_FD"; then controlled=1; else reason="MONITOR-ERROR"; fi
+            break
+        fi
     fi
     if (( SECONDS >= deadline )); then reason="TIMEOUT (${TIMEOUT}s)"; break; fi
     sleep 0.2

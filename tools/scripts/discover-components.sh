@@ -25,6 +25,7 @@ fi
 # ---------------------------------------------------------------------------
 
 declare -A CRATES  # dir_name -> binary_name
+declare -A CRATE_PATHS  # dir_name -> cargo path relative to root
 
 scan_dir() {
     local base="$1"
@@ -42,24 +43,28 @@ scan_dir() {
         [[ "$dir_name" == "musl-compat" ]] && continue
         [[ "$dir_name" == "strat9-config" ]] && continue
         [[ "$dir_name" == "strate-bus" ]] && continue  # lib only
+        [[ "$dir_name" == "strate-fs-abstraction" ]] && continue
 
         # Check for [[bin]] or default main.rs
         local has_bin
-        has_bin=$(grep -c '^\[\[bin\]\]' "$toml" 2>/dev/null || echo 0)
-        local has_main
-        has_main=0
-        [ -f "$d/src/main.rs" ] && has_main=1
+        has_bin=$(grep -c '^\[\[bin\]\]' "$toml" 2>/dev/null || true)
+        has_bin=${has_bin:-0}
+        local has_main=0
+        if [ -f "$d/src/main.rs" ]; then
+            has_main=1
+        fi
 
-        if [ "$has_bin" -gt 0 ] || [ "$has_main" -gt 1 ]; then
+        if [ "$has_bin" -gt 0 ] || [ "$has_main" -gt 0 ]; then
             # Get binary name from [[bin]] or package name
             local bin_name
             if [ "$has_bin" -gt 0 ]; then
-                bin_name=$(grep -A1 '^\[\[bin\]\]' "$toml" | grep '^name' | head -1 | sed 's/name = "//;s/"//')
+                bin_name=$(grep -A1 '^\[\[bin\]\]' "$toml" | grep '^name' | head -1 | sed 's/^[[:space:]]*name[[:space:]]*=[[:space:]]*"//;s/"[[:space:]]*$//')
             else
-                bin_name=$(grep '^name' "$toml" | head -1 | sed 's/name = "//;s/"//')
+                bin_name=$(grep '^name' "$toml" | head -1 | sed 's/^[[:space:]]*name[[:space:]]*=[[:space:]]*"//;s/"[[:space:]]*$//')
             fi
-            if [ -n "$bin_name" ]; then
+            if [[ "$bin_name" =~ ^[A-Za-z0-9._-]+$ ]]; then
                 CRATES["$dir_name"]="$bin_name"
+                CRATE_PATHS["$dir_name"]="${d%/}"
             fi
         fi
     done
@@ -68,8 +73,10 @@ scan_dir() {
 scan_dir "workspace/components"
 scan_dir "workspace/components/netutils"
 
+mapfile -t SORTED_DIRS < <(printf '%s\n' "${!CRATES[@]}" | sort)
+
 echo "=== Discovered binary crates ==="
-for dir in $(echo "${!CRATES[@]}" | tr ' ' '\n' | sort); do
+for dir in "${SORTED_DIRS[@]}"; do
     echo "  $dir -> ${CRATES[$dir]}"
 done
 echo ""
@@ -88,6 +95,10 @@ add_task_if_missing() {
     local profile_flag="$4"
 
     if grep -q "^\[tasks\.${task_name}\]" "$MAKEFILE"; then
+        return 0
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        echo "  [DRY-RUN] would add task ${task_name}"
         return 0
     fi
 
@@ -116,17 +127,12 @@ TOML
 }
 
 echo "=== Updating Makefile.toml ==="
-for dir in $(echo "${!CRATES[@]}" | tr ' ' '\n' | sort); do
-    local bin_name="${CRATES[$dir]}"
-    local task_debug="strate-${dir#strate-}"
-    local task_release="${task_debug}-release"
-    local task_devopt="${task_debug}-dev-opt"
-
-    # Determine the cargo path
-    local cargo_path="workspace/components/$dir"
-    if [[ "$dir" == */* ]]; then
-        cargo_path="workspace/components/$dir"
-    fi
+for dir in "${SORTED_DIRS[@]}"; do
+    bin_name="${CRATES[$dir]}"
+    task_debug="strate-${dir#strate-}"
+    task_release="${task_debug}-release"
+    task_devopt="${task_debug}-dev-opt"
+    cargo_path="${CRATE_PATHS[$dir]}"
 
     add_task_if_missing "$task_debug" "Build ${bin_name} (debug)" "$cargo_path" ""
     add_task_if_missing "$task_release" "Build ${bin_name} (release)" "$cargo_path" "release"
@@ -141,14 +147,18 @@ echo "=== Checking limine-image dependencies ==="
 
 # Build the list of tasks that should be in limine-image
 REQUIRED_TASKS=()
-for dir in $(echo "${!CRATES[@]}" | tr ' ' '\n' | sort); do
+for dir in "${SORTED_DIRS[@]}"; do
     task_name="strate-${dir#strate-}"
     REQUIRED_TASKS+=("$task_name")
 done
 
 # Check which tasks are missing from limine-image
 for task in "${REQUIRED_TASKS[@]}"; do
-    if ! grep -q "\"${task}\"" "$MAKEFILE" | grep -q "limine-image"; then
+    if ! awk -v needle="\"${task}\"" '
+        /^\[tasks\./ { inside = ($0 == "[tasks.limine-image]") }
+        inside && index($0, needle) { found = 1 }
+        END { exit !found }
+    ' "$MAKEFILE"; then
         echo "  [INFO] ${task} may need to be added to limine-image dependencies"
     fi
 done

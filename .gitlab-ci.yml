@@ -29,7 +29,7 @@ build-selftest-iso:
         - source "$HOME/.cargo/env" 2>/dev/null || true
         - rustup show active-toolchain || rustup toolchain install nightly-2026-07-20 --component rust-src llvm-tools
         - rustup target add x86_64-unknown-none x86_64-unknown-uefi 2>/dev/null || true
-        - if ! command -v cargo-make &> /dev/null && ! cargo make --version &> /dev/null; then cargo install cargo-make; fi
+        - if ! command -v cargo-make &> /dev/null && ! cargo make --version &> /dev/null; then cargo install cargo-make --version 0.37.24 --locked; fi
     script:
         - bash tools/ci/build-selftest-iso.sh
     artifacts:
@@ -52,7 +52,7 @@ s9vm-kvm:
         - source "$HOME/.cargo/env" 2>/dev/null || true
         - rustup show active-toolchain || rustup toolchain install nightly-2026-07-20 --component rust-src llvm-tools
         - rustup target add x86_64-unknown-none x86_64-unknown-uefi 2>/dev/null || true
-        - if ! command -v cargo-make &> /dev/null && ! cargo make --version &> /dev/null; then cargo install cargo-make; fi
+        - if ! command -v cargo-make &> /dev/null && ! cargo make --version &> /dev/null; then cargo install cargo-make --version 0.37.24 --locked; fi
     script:
         - cargo make test-s9vm-kvm
     artifacts:
@@ -87,7 +87,7 @@ test-host:
         - source "$HOME/.cargo/env" 2>/dev/null || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && source "$HOME/.cargo/env"
         - rustup show active-toolchain || rustup toolchain install nightly-2026-07-20 --component rust-src llvm-tools
         - rustup target add x86_64-unknown-linux-gnu x86_64-unknown-none 2>/dev/null || true
-        - if ! command -v cargo-make &> /dev/null && ! cargo make --version &> /dev/null; then cargo install cargo-make; fi
+        - if ! command -v cargo-make &> /dev/null && ! cargo make --version &> /dev/null; then cargo install cargo-make --version 0.37.24 --locked; fi
     script:
         # Maximal L0/L1/L2 gate plus the no_std kernel validation build.
         # QEMU runtime coverage remains in the separate L3/L4 jobs.
@@ -96,9 +96,10 @@ test-host:
 build-docs:
     stage: build
     before_script:
-        - rustup default nightly || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && source "$HOME/.cargo/env" && rustup default nightly
-        - rustup component add rust-src llvm-tools-preview
-        - if ! command -v mdbook &> /dev/null; then cargo install mdbook --no-default-features --features search; fi
+        - if ! command -v rustup >/dev/null 2>&1; then curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path && source "$HOME/.cargo/env"; fi
+        - rustup show active-toolchain || rustup toolchain install nightly-2026-07-20 --component rust-src llvm-tools
+        - rustup component add rust-src llvm-tools-preview 2>/dev/null || true
+        - if ! command -v mdbook &> /dev/null; then cargo install mdbook --locked --no-default-features --features search; fi
     script:
         - bash tools/scripts/build-docs-site.sh
     artifacts:
@@ -110,10 +111,11 @@ build-os-release:
     before_script:
         # Sudo is required here ONLY if the runner isn't run as root and the tools aren't already installed:
         # - sudo apt-get update && sudo apt-get install -y xorriso mtools
-        - rustup default nightly || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && source "$HOME/.cargo/env" && rustup default nightly
-        - rustup component add rust-src llvm-tools-preview
-        - rustup target add x86_64-unknown-none
-        - if ! command -v cargo-make &> /dev/null; then cargo install cargo-make; fi
+        - if ! command -v rustup >/dev/null 2>&1; then curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path && source "$HOME/.cargo/env"; fi
+        - rustup show active-toolchain || rustup toolchain install nightly-2026-07-20 --component rust-src llvm-tools
+        - rustup component add rust-src llvm-tools-preview 2>/dev/null || true
+        - rustup target add x86_64-unknown-none 2>/dev/null || true
+        - if ! command -v cargo-make &> /dev/null; then cargo install cargo-make --version 0.37.24 --locked; fi
     script:
         - cargo make uboot-image-release
     artifacts:
@@ -124,7 +126,7 @@ build-os-release:
 
 release-latest:
     stage: release
-    image: registry.gitlab.com/gitlab-org/release-cli:latest
+    image: registry.gitlab.com/gitlab-org/release-cli:v0.24.0
     needs:
         - job: build-os-release
           artifacts: true
@@ -134,17 +136,18 @@ release-latest:
         PKG_URL: "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/strat9-os/${CI_COMMIT_SHORT_SHA}"
     script:
         - |
+            set -euo pipefail
             ISO_NAME="strat9-os-${CI_COMMIT_SHORT_SHA}.iso"
             IMG_NAME="strat9-os-${CI_COMMIT_SHORT_SHA}.img"
             test -f build/strat9-os.iso
             test -f build/strat9-os.img
             echo "==> Uploading ISO to package registry"
-            curl --silent --show-error --fail \
+            curl --proto '=https' --tlsv1.2 --silent --show-error --fail \
               --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
               --upload-file build/strat9-os.iso \
               "${PKG_URL}/${ISO_NAME}"
             echo "==> Uploading IMG to package registry"
-            curl --silent --show-error --fail \
+            curl --proto '=https' --tlsv1.2 --silent --show-error --fail \
               --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
               --upload-file build/strat9-os.img \
               "${PKG_URL}/${IMG_NAME}"
