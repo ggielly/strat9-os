@@ -241,6 +241,8 @@ pub struct LocalApic {
     tsc_deadline: u64,
     /// True while the TSC-deadline timer is armed.
     tsc_deadline_armed: bool,
+    /// Last outbound ICR write waiting for delivery to other vCPUs.
+    pending_ipi: Option<(u32, u32)>,
 }
 
 impl LocalApic {
@@ -268,7 +270,23 @@ impl LocalApic {
             tsc: 0,
             tsc_deadline: 0,
             tsc_deadline_armed: false,
+            pending_ipi: None,
         }
+    }
+
+    /// Resets the local APIC state on INIT, keeping its identifier.
+    pub fn reset(&mut self) {
+        let id = self.apic_id();
+        *self = Self::new(id);
+    }
+
+    /// Takes the last outbound ICR write `(low, high)` for delivery.
+    ///
+    /// Self-shorthand fixed IPIs are delivered locally at write time and are
+    /// not queued; every other ICR write (fixed external/broadcast, NMI,
+    /// INIT, STARTUP, SMI, ExtINT) is queued for the VM layer.
+    pub fn take_pending_ipi(&mut self) -> Option<(u32, u32)> {
+        self.pending_ipi.take()
     }
 
     /// APIC identifier (8-bit value, not shifted).
@@ -712,24 +730,20 @@ impl LocalApic {
         }
     }
 
-    /// Handles an ICR-low write: fixed IPI to self or NMI.
+    /// Handles an ICR-low write: self IPI locally, everything else queued
+    /// for the VM layer (`pending_ipi`).
     fn write_icr_low(&mut self, value: u32) {
         self.icr_low = value;
         let delivery_mode = (value >> 8) & 0x7;
         let destination = (value >> 18) & 0x3;
         let vector = (value & 0xFF) as u8;
-        match (delivery_mode, destination) {
-            (delivery::FIXED, shorthand::SELF) | (delivery::LOWEST, shorthand::SELF) => {
-                self.inject(vector);
-            }
-            (delivery::NMI, _) | (delivery::INIT, _) | (delivery::STARTUP, _) => {
-                // Handled outside the APIC (dedicated injection / reset): we
-                // accept the write so that the guest can continue.
-            }
-            _ => {
-                // External destination not modeled in P1 (a single guest CPU).
-            }
+        if destination == shorthand::SELF
+            && matches!(delivery_mode, delivery::FIXED | delivery::LOWEST)
+        {
+            self.inject(vector);
+            return;
         }
+        self.pending_ipi = Some((value, self.icr_high));
     }
 
     /// Reads an x2APIC MSR. Returns `None` outside the `0x800..=0x8FF` range.
