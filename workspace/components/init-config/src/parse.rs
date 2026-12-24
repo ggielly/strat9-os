@@ -30,6 +30,19 @@ use crate::{
     policy::RestartPolicy,
 };
 
+/// Maximum accepted configuration size in bytes.
+///
+/// The boot configuration is a small declarative file; refusing oversized
+/// inputs bounds every downstream allocation (silo/strate tables, path
+/// strings, diagnostics) and keeps the planner's quadratic graph checks cheap.
+pub const MAX_CONFIG_BYTES: usize = 256 * 1024;
+/// Maximum number of `[[silos]]` tables accepted from one configuration.
+pub const MAX_SILOS: usize = 256;
+/// Maximum number of `[[silos.strates]]` tables accepted per silo.
+pub const MAX_STRATES_PER_SILO: usize = 64;
+/// Maximum accumulated diagnostics before further reports are dropped.
+pub const MAX_DIAGNOSTICS: usize = 256;
+
 /// Result of parsing one configuration buffer.
 #[derive(Clone, Debug, Default)]
 pub struct ParsedConfig {
@@ -39,8 +52,29 @@ pub struct ParsedConfig {
     pub policy: Policy,
 }
 
+fn push_diag(out: &mut ParsedConfig, diagnostic: Diagnostic) {
+    if out.diagnostics.len() < MAX_DIAGNOSTICS {
+        out.diagnostics.push(diagnostic);
+    }
+}
+
 /// Parses the silo configuration.
 pub fn parse_config(data: &str) -> ParsedConfig {
+    if data.len() > MAX_CONFIG_BYTES {
+        let mut out = ParsedConfig::default();
+        push_diag(
+            &mut out,
+            Diagnostic::new(
+                0,
+                format!(
+                    "config: size {} exceeds maximum {} bytes, ignored\n",
+                    data.len(),
+                    MAX_CONFIG_BYTES
+                ),
+            ),
+        );
+        return out;
+    }
     #[derive(Clone, Copy)]
     enum Section {
         /// Keys belong to the current silo.
@@ -57,6 +91,7 @@ pub fn parse_config(data: &str) -> ParsedConfig {
     let mut current_silo: Option<SiloDef> = None;
     let mut section = Section::Silo;
     let mut current_target = StrateRef::default();
+    let mut silo_count = 0usize;
 
     for (index, raw_line) in data.lines().enumerate() {
         let line_no = index + 1;
@@ -69,6 +104,17 @@ pub fn parse_config(data: &str) -> ParsedConfig {
             if let Some(silo) = current_silo.take() {
                 out.silos.push(silo);
             }
+            if silo_count >= MAX_SILOS {
+                push_diag(
+                    &mut out,
+                    Diagnostic::new(
+                        line_no,
+                        format!("config: more than {} silos, remaining ignored\n", MAX_SILOS),
+                    ),
+                );
+                break;
+            }
+            silo_count += 1;
             let mut silo = SiloDef::default();
             silo.line = line_no;
             current_silo = Some(silo);
@@ -80,6 +126,20 @@ pub fn parse_config(data: &str) -> ParsedConfig {
         if line == "[[silos.strates]]" {
             match current_silo.as_mut() {
                 Some(silo) => {
+                    if silo.strates.len() >= MAX_STRATES_PER_SILO {
+                        push_diag(
+                            &mut out,
+                            Diagnostic::new(
+                                line_no,
+                                format!(
+                                    "config: more than {} strates for silo {}, ignored\n",
+                                    MAX_STRATES_PER_SILO, silo.name
+                                ),
+                            ),
+                        );
+                        section = Section::Ignored;
+                        continue;
+                    }
                     // One TOML table, one strate: a new table always starts a
                     // new definition instead of overwriting the previous one.
                     let mut strate = StrateDef::default();
@@ -89,7 +149,7 @@ pub fn parse_config(data: &str) -> ParsedConfig {
                     section = Section::Strate;
                 }
                 None => {
-                    out.diagnostics.push(Diagnostic::new(
+                    push_diag(&mut out, Diagnostic::new(
                         line_no,
                         String::from("config: [[silos.strates]] before any [[silos]], ignored\n"),
                     ));
@@ -105,7 +165,7 @@ pub fn parse_config(data: &str) -> ParsedConfig {
         }
 
         if line.starts_with('[') {
-            out.diagnostics.push(Diagnostic::new(
+            push_diag(&mut out, Diagnostic::new(
                 line_no,
                 format!(
                     "config: unsupported section '{}', its keys are ignored\n",
@@ -121,7 +181,7 @@ pub fn parse_config(data: &str) -> ParsedConfig {
         };
         let key = line[..idx].trim();
         let Some(val) = parse_value(&line[idx + 1..]) else {
-            out.diagnostics.push(Diagnostic::new(
+            push_diag(&mut out, Diagnostic::new(
                 line_no,
                 format!("config: unterminated string for key '{}', ignored\n", key),
             ));
@@ -136,7 +196,7 @@ pub fn parse_config(data: &str) -> ParsedConfig {
                 }
                 "target" => match Profile::from_name(val) {
                     Some(profile) => out.policy.selection.profile = profile,
-                    None => out.diagnostics.push(Diagnostic::new(
+                    None => push_diag(&mut out, Diagnostic::new(
                         line_no,
                         format!("config: unknown policy target '{}', ignored\n", val),
                     )),
@@ -148,7 +208,7 @@ pub fn parse_config(data: &str) -> ParsedConfig {
                         }
                     }
                 }
-                other => out.diagnostics.push(Diagnostic::new(
+                other => push_diag(&mut out, Diagnostic::new(
                     line_no,
                     format!("config: unknown policy key '{}', ignored\n", other),
                 )),
@@ -157,7 +217,7 @@ pub fn parse_config(data: &str) -> ParsedConfig {
         }
 
         let Some(silo) = current_silo.as_mut() else {
-            out.diagnostics.push(Diagnostic::new(
+            push_diag(&mut out, Diagnostic::new(
                 line_no,
                 format!("config: key '{}' outside any [[silos]], ignored\n", key),
             ));
@@ -193,7 +253,7 @@ pub fn parse_config(data: &str) -> ParsedConfig {
                 "dma_fault_policy" => silo.dma.fault_policy = FaultPolicy::from_name_or_num(val),
                 "restart" => match RestartPolicy::from_name(val) {
                     Some(policy) => silo.restart = policy,
-                    None => out.diagnostics.push(Diagnostic::new(
+                    None => push_diag(&mut out, Diagnostic::new(
                         line_no,
                         format!("config: unknown restart policy '{}', using 'always'\n", val),
                     )),
@@ -208,7 +268,7 @@ pub fn parse_config(data: &str) -> ParsedConfig {
                 }
                 "sha256" => match Sha256Digest::parse(val) {
                     Some(digest) => silo.sha256 = Some(digest),
-                    None => out.diagnostics.push(Diagnostic::new(
+                    None => push_diag(&mut out, Diagnostic::new(
                         line_no,
                         format!(
                             "config: invalid sha256 '{}' for silo {}, ignored\n",
@@ -242,7 +302,7 @@ pub fn parse_config(data: &str) -> ParsedConfig {
                         }
                         "sha256" => match Sha256Digest::parse(val) {
                             Some(digest) => strate.sha256 = Some(digest),
-                            None => out.diagnostics.push(Diagnostic::new(
+                            None => push_diag(&mut out, Diagnostic::new(
                                 line_no,
                                 format!(
                                     "config: invalid sha256 '{}' for strate {}, ignored\n",
@@ -363,13 +423,17 @@ fn service_list(
     for token in split_list(raw) {
         match ServicePath::parse(token) {
             Some(path) => out.push(path),
-            None => diagnostics.push(Diagnostic::new(
-                line,
-                format!(
-                    "config: invalid service path '{}' for key '{}', ignored\n",
-                    token, key
-                ),
-            )),
+            None => {
+                if diagnostics.len() < MAX_DIAGNOSTICS {
+                    diagnostics.push(Diagnostic::new(
+                        line,
+                        format!(
+                            "config: invalid service path '{}' for key '{}', ignored\n",
+                            token, key
+                        ),
+                    ));
+                }
+            }
         }
     }
     out
@@ -381,10 +445,14 @@ fn grant_list(raw: &str, line: usize, diagnostics: &mut Vec<Diagnostic>) -> Vec<
     for token in split_list(raw) {
         match Grant::parse(token) {
             Some(grant) => out.push(grant),
-            None => diagnostics.push(Diagnostic::new(
-                line,
-                format!("config: unknown grant '{}', ignored\n", token),
-            )),
+            None => {
+                if diagnostics.len() < MAX_DIAGNOSTICS {
+                    diagnostics.push(Diagnostic::new(
+                        line,
+                        format!("config: unknown grant '{}', ignored\n", token),
+                    ));
+                }
+            }
         }
     }
     out

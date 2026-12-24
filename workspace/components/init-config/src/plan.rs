@@ -153,6 +153,7 @@ pub fn build_plan_with_reserved(
         with_sids.push((def, checked));
     }
 
+    let with_sids = drop_duplicate_names(with_sids, &mut diagnostics);
     let with_sids = drop_duplicate_providers(with_sids, &mut diagnostics);
     let ordered = resolve_order(with_sids, &mut diagnostics);
 
@@ -322,6 +323,33 @@ fn effective_grants(def: &SiloDef) -> Vec<Grant> {
         out.extend(strate.grants.iter().cloned());
     }
     out
+}
+
+/// Drops the later silo when two silos share the same name.
+///
+/// Names key `/srv/init` commands, reload matching and the supervision table;
+/// keeping a duplicate would make those lookups ambiguous.
+fn drop_duplicate_names(
+    entries: Vec<(SiloDef, validate::Validated)>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<(SiloDef, validate::Validated)> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut kept = Vec::new();
+    for (def, checked) in entries {
+        if seen.iter().any(|name| name == &def.name) {
+            diagnostics.push(Diagnostic::new(
+                def.line,
+                format!(
+                    "CONFIG ERROR: duplicate silo name '{}', skipped\n",
+                    def.name
+                ),
+            ));
+            continue;
+        }
+        seen.push(def.name.clone());
+        kept.push((def, checked));
+    }
+    kept
 }
 
 /// Drops the later silo when two silos publish the same service path.
