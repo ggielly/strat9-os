@@ -847,6 +847,11 @@ fn apply_launch(handle: usize, plan: &oci_bundle::SiloSpec) -> Result<(), u32> {
     let (time_monotonic_offset_ns, time_boottime_offset_ns) =
         parse_time_namespace_offsets(&plan.annotations)?;
     let (uid_map_descs, gid_map_descs) = build_id_map_descs(plan);
+    let mut cgroups_buf: Vec<u8> = Vec::new();
+    if let Some(path) = &plan.cgroups_path {
+        cgroups_buf.extend_from_slice(path.as_bytes());
+        cgroups_buf.push(0);
+    }
     let mut namespace_flags = namespace_flags_for_names(&plan.namespaces);
     if !uid_map_descs.is_empty() || !gid_map_descs.is_empty() {
         namespace_flags |= SiloLaunch::NS_FLAG_USER;
@@ -891,6 +896,12 @@ fn apply_launch(handle: usize, plan: &oci_bundle::SiloSpec) -> Result<(), u32> {
             gid_map_descs.as_ptr() as u64
         },
         gid_map_count: gid_map_descs.len() as u64,
+        cgroups_path_ptr: if cgroups_buf.is_empty() {
+            0
+        } else {
+            cgroups_buf.as_ptr() as u64
+        },
+        cgroups_path_len: cgroups_buf.len() as u64,
     };
     call::silo_set_launch(handle, &launch)
         .map(|_| ())

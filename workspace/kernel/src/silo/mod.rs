@@ -85,6 +85,7 @@ impl SiloId {
     }
 }
 
+pub mod cgroup;
 #[cfg(feature = "selftest")]
 pub mod silo_test;
 
@@ -984,6 +985,9 @@ struct Silo {
     /// User namespace id maps (container id -> host id).
     uid_map: Vec<strat9_abi::data::SiloIdMap>,
     gid_map: Vec<strat9_abi::data::SiloIdMap>,
+    /// Per-silo cgroup hierarchy and configured path.
+    cgroup_tree: cgroup::CgroupTree,
+    cgroup_path: Option<String>,
     tasks: HVec<TaskId, 64>,
     granted_caps: HVec<u64, 64>,
     granted_resources: HVec<GrantedResource, 32>,
@@ -1217,6 +1221,8 @@ impl SiloManager {
             time_boottime_offset_ns: 0,
             uid_map: Vec::new(),
             gid_map: Vec::new(),
+            cgroup_tree: cgroup::CgroupTree::new(),
+            cgroup_path: None,
             tasks: HVec::new(),
             granted_caps: HVec::new(),
             granted_resources: HVec::new(),
@@ -2606,6 +2612,8 @@ pub fn kernel_spawn_strate(
             time_boottime_offset_ns: 0,
             uid_map: Vec::new(),
             gid_map: Vec::new(),
+            cgroup_tree: cgroup::CgroupTree::new(),
+            cgroup_path: None,
             tasks: HVec::new(),
             granted_caps: HVec::new(),
             granted_resources: HVec::new(),
@@ -2903,6 +2911,8 @@ pub fn register_boot_strate_task(task_id: TaskId, label: &str) -> Result<u32, Sy
             time_boottime_offset_ns: 0,
             uid_map: Vec::new(),
             gid_map: Vec::new(),
+            cgroup_tree: cgroup::CgroupTree::new(),
+            cgroup_path: None,
             tasks: {
                 let mut v = HVec::new();
                 let _ = v.push(task_id);
@@ -3483,6 +3493,26 @@ fn read_launch_strings(ptr: u64, len: u64) -> Result<Vec<String>, SyscallError> 
     Ok(out)
 }
 
+/// Reads an optional NUL-terminated text value (cgroups path) from userspace.
+fn read_launch_text(ptr: u64, len: u64) -> Result<Option<String>, SyscallError> {
+    if len == 0 {
+        return Ok(None);
+    }
+    if ptr == 0 || len > 256 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let bytes = UserSliceRead::new(ptr, len as usize)?.read_to_vec()?;
+    if bytes.len() != len as usize {
+        return Err(SyscallError::Fault);
+    }
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    if bytes[..end].is_empty() {
+        return Ok(None);
+    }
+    let text = core::str::from_utf8(&bytes[..end]).map_err(|_| SyscallError::InvalidArgument)?;
+    Ok(Some(String::from(text)))
+}
+
 /// Reads an optional NUL-terminated absolute path from a launch buffer.
 fn read_launch_path(ptr: u64, len: u64) -> Result<Option<String>, SyscallError> {
     if len == 0 {
@@ -3777,6 +3807,10 @@ pub fn sys_silo_set_launch(handle: u64, launch_ptr: u64) -> Result<u64, SyscallE
     let time_boottime_offset_ns = field(22) as i64;
     let uid_map = read_id_maps(field(23), field(24))?;
     let gid_map = read_id_maps(field(25), field(26))?;
+    let cgroups_path = match read_launch_text(field(27), field(28))? {
+        Some(raw) => Some(cgroup::CgroupTree::normalize_path(&raw)?),
+        None => None,
+    };
     if seccomp_rules_count > 512 {
         return Err(SyscallError::InvalidArgument);
     }
@@ -3802,7 +3836,7 @@ pub fn sys_silo_set_launch(handle: u64, launch_ptr: u64) -> Result<u64, SyscallE
     let seccomp_active = seccomp_default != 0 || !seccomp_rules.is_empty();
 
     // Validate the target before creating any tmpfs mounts.
-    {
+    let config_limits = {
         let mgr = SILO_MANAGER.lock();
         let silo = mgr.get(sid)?;
         let editable = matches!(
@@ -3815,8 +3849,21 @@ pub fn sys_silo_set_launch(handle: u64, launch_ptr: u64) -> Result<u64, SyscallE
         if silo.sandboxed {
             return Err(SyscallError::PermissionDenied);
         }
+        cgroup::CgroupLimits {
+            mem_max: silo.config.mem_max,
+            cpu_shares: silo.config.cpu_shares,
+            cpu_quota_us: silo.config.cpu_quota_us,
+            cpu_period_us: silo.config.cpu_period_us,
+            max_tasks: silo.config.max_tasks,
+        }
+    };
+    let mut cgroup_tree = cgroup::CgroupTree::new();
+    let mut effective_limits = config_limits;
+    if let Some(path) = &cgroups_path {
+        cgroup_tree.ensure_path(path)?;
+        cgroup_tree.set_limits(path, config_limits)?;
+        effective_limits = cgroup_tree.effective_limits(path)?;
     }
-
     let (mounts, tmpfs_mounts) = read_launch_mounts(sid, field(14), field(15))?;
     let old_tmpfs = {
         let mut mgr = SILO_MANAGER.lock();
@@ -3856,6 +3903,14 @@ pub fn sys_silo_set_launch(handle: u64, launch_ptr: u64) -> Result<u64, SyscallE
         silo.time_boottime_offset_ns = time_boottime_offset_ns;
         silo.uid_map = uid_map;
         silo.gid_map = gid_map;
+        silo.cgroup_tree = cgroup_tree;
+        silo.cgroup_path = cgroups_path;
+        silo.config.mem_max = effective_limits.mem_max;
+        silo.config.cpu_shares = effective_limits.cpu_shares;
+        silo.config.cpu_quota_us = effective_limits.cpu_quota_us;
+        silo.config.cpu_period_us = effective_limits.cpu_period_us;
+        silo.config.max_tasks = effective_limits.max_tasks;
+        let _ = silo.memory_account.set_max(effective_limits.mem_max);
         silo.mounts = mounts;
         silo.pid_namespace = pid_namespace;
         silo.namespace_flags = namespace_flags;
@@ -5203,6 +5258,25 @@ pub fn kernel_limit_silo(selector: &str, key: &str, value: u64) -> Result<u32, S
     }
     if next_cpu_quota != 0 && next_cpu_quota < crate::process::scheduler::silo_cpu::MIN_QUOTA_US {
         return Err(SyscallError::InvalidArgument);
+    }
+    if let Some(path) = silo.cgroup_path.clone() {
+        let limits = cgroup::CgroupLimits {
+            mem_max: next_mem_max,
+            cpu_shares: next_cpu_shares,
+            cpu_quota_us: next_cpu_quota,
+            cpu_period_us: next_cpu_period,
+            max_tasks: next_max_tasks,
+        };
+        silo.cgroup_tree.set_limits(&path, limits)?;
+        let effective = silo.cgroup_tree.effective_limits(&path)?;
+        next_mem_max = effective.mem_max;
+        next_max_tasks = effective.max_tasks;
+        next_cpu_shares = effective.cpu_shares;
+        next_cpu_quota = effective.cpu_quota_us;
+        next_cpu_period = effective.cpu_period_us;
+        if next_mem_max != 0 && next_mem_min > next_mem_max {
+            return Err(SyscallError::InvalidArgument);
+        }
     }
     silo.memory_account.set_max(next_mem_max)?;
     silo.config.mem_min = next_mem_min;

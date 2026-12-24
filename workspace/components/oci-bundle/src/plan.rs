@@ -78,6 +78,8 @@ pub struct SiloSpec {
     pub uid_mappings: Vec<OciIdMap>,
     /// `linux.gidMappings` user-namespace id maps.
     pub gid_mappings: Vec<OciIdMap>,
+    /// `linux.cgroupsPath` normalized absolute cgroup path.
+    pub cgroups_path: Option<String>,
     /// `linux.resources` cgroup limits.
     pub resources: OciResources,
     /// `linux.seccomp` profile subset.
@@ -247,6 +249,7 @@ pub fn compile(spec: &OciSpec, name: &str, bundle_path: &str) -> Result<SiloSpec
         namespaces: spec.namespaces.clone(),
         uid_mappings: spec.uid_mappings.clone(),
         gid_mappings: spec.gid_mappings.clone(),
+        cgroups_path: spec.cgroups_path.clone(),
         resources: spec.resources,
         seccomp: spec.seccomp.clone(),
         mounts,

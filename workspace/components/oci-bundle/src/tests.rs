@@ -366,3 +366,30 @@ fn parses_user_namespace_id_mappings_and_rejects_bad_ranges() {
     }"#;
     assert!(parse_config(missing).is_err());
 }
+
+#[test]
+fn parses_and_normalizes_cgroups_path() {
+    let spec = parse_config(
+        br#"{
+            "root": {"path": "rootfs"},
+            "process": {"args": ["/x"]},
+            "linux": {"cgroupsPath": "parent/child"}
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(spec.cgroups_path.as_deref(), Some("/parent/child"));
+    let plan = compile(&spec, "cgexp", "/b").unwrap();
+    assert_eq!(plan.cgroups_path.as_deref(), Some("/parent/child"));
+
+    let root = parse_config(br#"{"linux": {"cgroupsPath": "/"}}"#).unwrap();
+    assert_eq!(root.cgroups_path.as_deref(), Some("/"));
+    assert!(parse_config(br#"{"linux": {"cgroupsPath": "../escape"}}"#).is_err());
+    assert!(parse_config(br#"{"linux": {"cgroupsPath": "/a//b"}}"#).is_err());
+    assert!(parse_config(br#"{"linux": {"cgroupsPath": "/a/"}}"#).is_err());
+    let deep = format!(
+        r#"{{"linux": {{"cgroupsPath": "{}"}}}}"#,
+        (0..17).map(|i| format!("n{i}")).collect::<Vec<_>>().join("/")
+    );
+    assert!(parse_config(deep.as_bytes()).is_err());
+    assert!(parse_config(br#"{"linux": {"cgroupsPath": 42}}"#).is_err());
+}
