@@ -74,7 +74,13 @@ pub fn ccm_decrypt(
     for i in 0..8 {
         diff |= (mac[i] ^ a0[i]) ^ mic[i];
     }
-    diff == 0
+    if diff == 0 {
+        true
+    } else {
+        // Do not expose unauthenticated plaintext to the caller.
+        data.fill(0);
+        false
+    }
 }
 
 fn ctr_block(nonce: &[u8; 13], counter: u16) -> [u8; 16] {
@@ -207,5 +213,9 @@ mod tests {
         data[0] ^= 0x80;
         let mut cipher = data;
         assert!(!ccm_decrypt(&key, &nonce, &aad, &mut cipher, &mic));
+        assert!(
+            cipher.iter().all(|&b| b == 0),
+            "failed authentication must not leave plaintext in the buffer"
+        );
     }
 }

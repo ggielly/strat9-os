@@ -22,6 +22,9 @@
 
 #![no_std]
 
+#[cfg(test)]
+extern crate std;
+
 use core::ptr;
 use intel_ethernet::{
     ctrl, eerd, int_bits, rctl, regs, rx_errors, rx_status, tctl, tx_status, LegacyRxDesc,
@@ -43,6 +46,39 @@ const EEPROM_MAX_POLLS: u32 = 50_000;
 /// Watchdog timeout in successful TX completions. If no TX completes
 /// within this many transmit attempts the link is considered stalled.
 const WATCHDOG_TX_THRESHOLD: u64 = 10_000;
+
+/// Upper bound on spin iterations waiting for a TX completion.
+const TX_WAIT_MAX_SPINS: u32 = 1_000_000;
+
+fn dma_valid(region: &DmaRegion, size: usize) -> bool {
+    !region.is_null() && region.size >= size && region.device_addr() != 0
+}
+
+fn alloc_dma_checked(alloc: &dyn DmaAllocator, size: usize) -> Result<DmaRegion, NetError> {
+    let region = alloc.alloc_dma(size).map_err(|_| NetError::NotReady)?;
+    if !dma_valid(&region, size) {
+        if !region.is_null() {
+            // SAFETY: it was just returned by this allocator and is not used.
+            unsafe { alloc.free_dma(region) };
+        }
+        return Err(NetError::NotReady);
+    }
+    Ok(region)
+}
+
+fn free_regions(alloc: &dyn DmaAllocator, regions: &[DmaRegion]) {
+    for region in regions {
+        if !region.is_null() {
+            // SAFETY: every non-ZERO entry here came from `alloc` and has not
+            // been freed yet.
+            unsafe { alloc.free_dma(*region) };
+        }
+    }
+}
+
+fn align_ok<T>(region: &DmaRegion) -> bool {
+    (region.virt as usize) % core::mem::align_of::<T>() == 0
+}
 
 pub const E1000_DEVICE_IDS: &[u16] = &[0x100E, 0x100F, 0x10D3, 0x153A, 0x1539];
 pub const INTEL_VENDOR: u16 = 0x8086;
@@ -94,6 +130,10 @@ pub struct E1000Nic {
     last_tdh: usize,
     /// Number of RX descriptors recycled since the last RDT write.
     rx_refill: usize,
+    /// Next submitted TX slot the software still owns (not reclaimed).
+    tx_clean: usize,
+    /// Number of submitted-but-unreclaimed TX descriptors.
+    tx_pending: usize,
 }
 
 // SAFETY: E1000Nic owns its MMIO region and DMA buffers. It is safe to send
@@ -182,20 +222,32 @@ impl E1000Nic {
             // is needed.
 
             // --- RX ring ---
-            let rx_ring_region = alloc
-                .alloc_dma(NUM_RX * core::mem::size_of::<LegacyRxDesc>())
-                .map_err(|_| NetError::NotReady)?;
-            ptr::write_bytes(rx_ring_region.virt, 0, rx_ring_region.size);
+            const RX_RING_BYTES: usize = NUM_RX * core::mem::size_of::<LegacyRxDesc>();
+            const TX_RING_BYTES: usize = NUM_TX * core::mem::size_of::<LegacyTxDesc>();
+
+            let rx_ring_region = alloc_dma_checked(alloc, RX_RING_BYTES)?;
+            if !align_ok::<LegacyRxDesc>(&rx_ring_region) {
+                free_regions(alloc, &[rx_ring_region]);
+                return Err(NetError::NotReady);
+            }
+            ptr::write_bytes(rx_ring_region.virt, 0, RX_RING_BYTES);
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             let rx_descs = rx_ring_region.virt as *mut LegacyRxDesc;
 
             let mut rx_bufs = [DmaRegion::ZERO; NUM_RX];
-            for rx_buf in rx_bufs.iter_mut().take(NUM_RX) {
-                let buf = alloc
-                    .alloc_dma(RX_BUF_SIZE)
-                    .map_err(|_| NetError::NotReady)?;
+            for i in 0..NUM_RX {
+                let buf = match alloc_dma_checked(alloc, RX_BUF_SIZE) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        free_regions(alloc, &rx_bufs[..i]);
+                        free_regions(alloc, &[rx_ring_region]);
+                        return Err(e);
+                    }
+                };
                 ptr::write_bytes(buf.virt, 0, RX_BUF_SIZE);
-                *rx_buf = buf;
+                rx_bufs[i] = buf;
             }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
 
             wr(mmio_base, regs::RDBAL, rx_ring_region.device_addr() as u32);
             wr(
@@ -203,19 +255,31 @@ impl E1000Nic {
                 regs::RDBAH,
                 (rx_ring_region.device_addr() >> 32) as u32,
             );
-            wr(mmio_base, regs::RDLEN, rx_ring_region.size as u32);
+            wr(mmio_base, regs::RDLEN, RX_RING_BYTES as u32);
             wr(mmio_base, regs::RDH, 0);
             wr(mmio_base, regs::RDT, (NUM_RX - 1) as u32);
 
-            for (i, buf) in rx_bufs.iter().enumerate().take(NUM_RX) {
-                (*rx_descs.add(i)).addr = buf.device_addr();
+            let mut rx = RxRing::new(rx_descs, NUM_RX);
+            for (i, buf) in rx_bufs.iter().enumerate() {
+                rx.setup_desc(i, buf.device_addr());
             }
 
             // --- TX ring ---
-            let tx_ring_region = alloc
-                .alloc_dma(NUM_TX * core::mem::size_of::<LegacyTxDesc>())
-                .map_err(|_| NetError::NotReady)?;
-            ptr::write_bytes(tx_ring_region.virt, 0, tx_ring_region.size);
+            let tx_ring_region = match alloc_dma_checked(alloc, TX_RING_BYTES) {
+                Ok(r) => r,
+                Err(e) => {
+                    free_regions(alloc, &rx_bufs);
+                    free_regions(alloc, &[rx_ring_region]);
+                    return Err(e);
+                }
+            };
+            if !align_ok::<LegacyTxDesc>(&tx_ring_region) {
+                free_regions(alloc, &rx_bufs);
+                free_regions(alloc, &[rx_ring_region, tx_ring_region]);
+                return Err(NetError::NotReady);
+            }
+            ptr::write_bytes(tx_ring_region.virt, 0, TX_RING_BYTES);
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             let tx_descs = tx_ring_region.virt as *mut LegacyTxDesc;
 
             wr(mmio_base, regs::TDBAL, tx_ring_region.device_addr() as u32);
@@ -224,19 +288,27 @@ impl E1000Nic {
                 regs::TDBAH,
                 (tx_ring_region.device_addr() >> 32) as u32,
             );
-            wr(mmio_base, regs::TDLEN, tx_ring_region.size as u32);
+            wr(mmio_base, regs::TDLEN, TX_RING_BYTES as u32);
             wr(mmio_base, regs::TDH, 0);
             wr(mmio_base, regs::TDT, 0);
 
             // Pre-allocate TX buffer pool (avoid per-packet DMA alloc).
             let mut tx_bufs = [DmaRegion::ZERO; NUM_TX];
-            for tx_buf in tx_bufs.iter_mut().take(NUM_TX) {
-                let buf = alloc
-                    .alloc_dma(net_core::MTU)
-                    .map_err(|_| NetError::NotReady)?;
+            for i in 0..NUM_TX {
+                let buf = match alloc_dma_checked(alloc, net_core::MTU) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        free_regions(alloc, &tx_bufs[..i]);
+                        free_regions(alloc, &rx_bufs);
+                        free_regions(alloc, &[rx_ring_region, tx_ring_region]);
+                        return Err(e);
+                    }
+                };
                 ptr::write_bytes(buf.virt, 0, net_core::MTU);
-                *tx_buf = buf;
+                tx_bufs[i] = buf;
             }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            let tx = TxRing::new(tx_descs, NUM_TX);
 
             // Enable TX
             wr(
@@ -292,10 +364,10 @@ impl E1000Nic {
 
             Ok(Self {
                 mmio: mmio_base,
-                rx: RxRing::new(rx_descs, NUM_RX),
+                rx,
                 rx_bufs,
                 rx_ring_phys: rx_ring_region.device_addr(),
-                tx: TxRing::new(tx_descs, NUM_TX),
+                tx,
                 tx_bufs,
                 tx_ring_phys: tx_ring_region.device_addr(),
                 mac,
@@ -304,6 +376,8 @@ impl E1000Nic {
                 tx_since_last_reclaim: 0,
                 last_tdh: 0,
                 rx_refill: 0,
+                tx_clean: 0,
+                tx_pending: 0,
             })
         }
     }
@@ -333,10 +407,12 @@ impl E1000Nic {
     /// costly MMIO round trip; batching keeps the ring full without stalling
     /// the device (128 descriptors, batch of 8).
     fn recycle_rx_desc(&mut self, idx: usize) {
-        self.rx.desc_mut(idx).clear_status();
-        self.rx
-            .desc_mut(idx)
-            .set_buffer_addr(self.rx_bufs[idx].device_addr());
+        let buf_addr = self.rx_bufs[idx].device_addr();
+        {
+            let mut desc = self.rx.desc_mut(idx);
+            desc.clear_status();
+            desc.set_buffer_addr(buf_addr);
+        }
         let new_tail = self.rx.advance();
         self.rx_refill += 1;
         if self.rx_refill >= RX_REFILL_BATCH || new_tail == 0 {
@@ -355,8 +431,9 @@ impl E1000Nic {
         let (idx, pkt_len) = self.rx.poll().ok_or(NetError::NoPacket)?;
 
         // --- RX error checking ---
-        let err = self.rx.desc(idx).errors;
-        let st = self.rx.desc(idx).status;
+        let desc = self.rx.load(idx);
+        let err = desc.errors;
+        let st = desc.status;
 
         if (err & rx_errors::CE) != 0 {
             log::warn!("e1000: RX CRC error on descriptor {}", idx);
@@ -383,6 +460,36 @@ impl E1000Nic {
             self.stats.rx_errors += 1;
             return Err(NetError::NoPacket);
         }
+        if (err & (rx_errors::SEQ_ERR | rx_errors::CXE | rx_errors::RXE)) != 0 {
+            log::warn!(
+                "e1000: RX sequence/data error ({:#x}) on descriptor {}",
+                err,
+                idx
+            );
+            self.recycle_rx_desc(idx);
+            self.stats.rx_length_errors += 1;
+            self.stats.rx_errors += 1;
+            return Err(NetError::NoPacket);
+        }
+        if (err
+            & !(rx_errors::CE
+                | rx_errors::SE
+                | rx_errors::SEQ_ERR
+                | rx_errors::CXE
+                | rx_errors::RXE
+                | rx_errors::TCPE
+                | rx_errors::IPE))
+            != 0
+        {
+            log::warn!(
+                "e1000: RX reserved error bits ({:#x}) descriptor {}",
+                err,
+                idx
+            );
+            self.recycle_rx_desc(idx);
+            self.stats.rx_errors += 1;
+            return Err(NetError::NoPacket);
+        }
         if (st & rx_status::EOP) == 0 {
             log::warn!(
                 "e1000: RX descriptor {} missing EOP : fragment dropped",
@@ -397,8 +504,20 @@ impl E1000Nic {
         // pkt_len comes from the DMA descriptor, i.e. from the device.
         // A buggy or hostile device reporting a length larger than the RX
         // buffer would make the copy below read past the DMA allocation
-        // (heap info-leak). Clamp to what was actually allocated.
-        let len = (pkt_len as usize).min(RX_BUF_SIZE);
+        // (heap info-leak). Drop oversized descriptors outright rather than
+        // forwarding a truncated frame.
+        let len = pkt_len as usize;
+        if len > RX_BUF_SIZE {
+            log::warn!(
+                "e1000: RX descriptor {} reports oversized length {}",
+                idx,
+                len
+            );
+            self.recycle_rx_desc(idx);
+            self.stats.rx_length_errors += 1;
+            self.stats.rx_errors += 1;
+            return Err(NetError::NoPacket);
+        }
         if buf.len() < len {
             self.recycle_rx_desc(idx);
             return Err(NetError::BufferTooSmall);
@@ -427,8 +546,14 @@ impl E1000Nic {
         // Reclaim completed TX buffers before checking fullness.
         self.reclaim_completed_tx_buffers();
 
+        if self.tx_pending >= NUM_TX {
+            self.stats.tx_dropped += 1;
+            return Err(NetError::TxQueueFull);
+        }
+
         // Check if slot is still busy after reclaim.
-        if self.tx.desc(idx).cmd != 0 && !self.tx.is_done(idx) {
+        let slot = self.tx.load(idx);
+        if slot.cmd != 0 && !self.tx.is_done(idx) {
             self.stats.tx_dropped += 1;
             return Err(NetError::TxQueueFull);
         }
@@ -441,11 +566,12 @@ impl E1000Nic {
         let _submitted = self
             .tx
             .submit(self.tx_bufs[idx].device_addr(), buf.len() as u16);
+        self.tx_pending += 1;
         unsafe {
             wr(self.mmio, regs::TDT, self.tx.tail() as u32);
         }
 
-        self.tx_since_last_reclaim += 1;
+        self.tx_since_last_reclaim = self.tx_since_last_reclaim.saturating_add(1);
         self.stats.tx_ok += 1;
         Ok(())
     }
@@ -454,41 +580,57 @@ impl E1000Nic {
     /// No per-packet DMA free is needed because the buffer pool is
     /// pre-allocated; we only reset the descriptor for reuse.
     fn reclaim_completed_tx_buffers(&mut self) {
-        // Scan all slots that might be in-flight.
-        let head = unsafe { rd(self.mmio, regs::TDH) } as usize % NUM_TX;
-        let tail = self.tx.tail();
-
-        let mut idx = head;
-        while idx != tail {
-            if self.tx.is_done(idx) {
-                let st = self.tx.desc(idx).status;
-                if (st & tx_status::LC) != 0 {
-                    log::warn!("e1000: TX late collision at descriptor {}", idx);
-                    self.stats.tx_late_collision += 1;
-                    self.stats.tx_errors += 1;
-                }
-                if (st & tx_status::TU) != 0 {
-                    log::warn!("e1000: TX underrun at descriptor {}", idx);
-                    self.stats.tx_underrun += 1;
-                    self.stats.tx_errors += 1;
-                }
-                // Reset the descriptor for reuse.
-                self.tx.desc_mut(idx).clear();
+        let mut reclaimed = false;
+        while self.tx_pending > 0 {
+            let idx = self.tx_clean;
+            if !self.tx.is_done(idx) {
+                break;
             }
-            idx = (idx + 1) % NUM_TX;
+            let st = self.tx.load(idx).status;
+            if (st & tx_status::LC) != 0 {
+                log::warn!("e1000: TX late collision at descriptor {}", idx);
+                self.stats.tx_late_collision += 1;
+                self.stats.tx_errors += 1;
+            }
+            if (st & tx_status::TU) != 0 {
+                log::warn!("e1000: TX underrun at descriptor {}", idx);
+                self.stats.tx_underrun += 1;
+                self.stats.tx_errors += 1;
+            }
+            if (st & tx_status::EC) != 0 {
+                log::warn!("e1000: TX excess collisions at descriptor {}", idx);
+                self.stats.tx_errors += 1;
+            }
+            // Reset the descriptor for reuse.
+            {
+                let mut desc = self.tx.desc_mut(idx);
+                desc.clear();
+            }
+            self.tx_clean = (idx + 1) % NUM_TX;
+            self.tx_pending -= 1;
+            reclaimed = true;
         }
-        self.tx_since_last_reclaim = 0;
+        if reclaimed {
+            self.tx_since_last_reclaim = 0;
+        }
     }
 
     /// Non-blocking: check if the last submitted TX has completed.
     pub fn is_transmit_complete(&self) -> bool {
-        let idx = self.tx.tail();
-        self.tx.is_done(idx)
+        if self.tx_pending == 0 {
+            return true;
+        }
+        let last = (self.tx.tail() + NUM_TX - 1) % NUM_TX;
+        self.tx.is_done(last)
     }
 
-    /// Blocking spin until the last TX completes.
+    /// Blocking spin until the last TX completes (bounded to avoid hanging
+    /// the caller forever on a wedged device).
     pub fn wait_for_transmit(&self) {
-        while !self.is_transmit_complete() {
+        for _ in 0..TX_WAIT_MAX_SPINS {
+            if self.is_transmit_complete() {
+                return;
+            }
             core::hint::spin_loop();
         }
     }
@@ -608,6 +750,30 @@ impl E1000Nic {
             }
 
             // Re-point the rings using the stored physical addresses.
+            // A software reset does not reliably reload RAL0/RAH0 from NVM,
+            // so restore the unicast filter explicitly as in `init`.
+            const RAH_AV: u32 = 1 << 31;
+            let mac = self.mac;
+            let ral = u32::from(mac[0])
+                | (u32::from(mac[1]) << 8)
+                | (u32::from(mac[2]) << 16)
+                | (u32::from(mac[3]) << 24);
+            let rah = u32::from(mac[4]) | (u32::from(mac[5]) << 8) | RAH_AV;
+            wr(self.mmio, regs::RAL0, ral);
+            wr(self.mmio, regs::RAH0, rah);
+
+            // Reset software ring state so tail indices, descriptor statuses
+            // and hardware heads restart together at slot 0.
+            self.rx.reset();
+            for i in 0..NUM_RX {
+                let addr = self.rx_bufs[i].device_addr();
+                self.rx.setup_desc(i, addr);
+            }
+            self.tx.reset();
+            self.tx_clean = 0;
+            self.tx_pending = 0;
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+
             wr(self.mmio, regs::RDBAL, self.rx_ring_phys as u32);
             wr(self.mmio, regs::RDBAH, (self.rx_ring_phys >> 32) as u32);
             wr(
@@ -728,5 +894,168 @@ impl E1000Nic {
             EEPROM_MAX_POLLS
         );
         Err(NetError::NotReady)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{boxed::Box, vec};
+
+    fn make_nic() -> E1000Nic {
+        let regs = Box::leak(vec![0u32; 0x4000 / 4].into_boxed_slice());
+        let mmio = regs.as_mut_ptr() as u64;
+
+        let rx_desc_mem = Box::leak(vec![LegacyRxDesc::default(); NUM_RX].into_boxed_slice());
+        let tx_desc_mem = Box::leak(vec![LegacyTxDesc::default(); NUM_TX].into_boxed_slice());
+
+        let rx_mem = Box::leak(vec![0u8; NUM_RX * RX_BUF_SIZE].into_boxed_slice());
+        let rx_base = rx_mem.as_mut_ptr();
+        let mut rx_bufs = [DmaRegion::ZERO; NUM_RX];
+        for (i, slot) in rx_bufs.iter_mut().enumerate() {
+            *slot = DmaRegion {
+                phys: 0x1000_0000 + (i * RX_BUF_SIZE) as u64,
+                iova: 0,
+                domain_id: 0,
+                virt: unsafe { rx_base.add(i * RX_BUF_SIZE) },
+                size: RX_BUF_SIZE,
+            };
+        }
+
+        let tx_mem = Box::leak(vec![0u8; NUM_TX * net_core::MTU].into_boxed_slice());
+        let tx_base = tx_mem.as_mut_ptr();
+        let mut tx_bufs = [DmaRegion::ZERO; NUM_TX];
+        for (i, slot) in tx_bufs.iter_mut().enumerate() {
+            *slot = DmaRegion {
+                phys: 0x2000_0000 + (i * net_core::MTU) as u64,
+                iova: 0,
+                domain_id: 0,
+                virt: unsafe { tx_base.add(i * net_core::MTU) },
+                size: net_core::MTU,
+            };
+        }
+
+        let mut rx = unsafe { RxRing::new(rx_desc_mem.as_mut_ptr(), NUM_RX) };
+        for (i, buf) in rx_bufs.iter().enumerate() {
+            rx.setup_desc(i, buf.device_addr());
+        }
+        let tx = unsafe { TxRing::new(tx_desc_mem.as_mut_ptr(), NUM_TX) };
+
+        E1000Nic {
+            mmio,
+            rx,
+            rx_bufs,
+            rx_ring_phys: 0x3000_0000,
+            tx,
+            tx_bufs,
+            tx_ring_phys: 0x3000_1000,
+            mac: [0x02, 0, 0, 0, 0, 1],
+            link_up: true,
+            stats: E1000Stats::new(),
+            tx_since_last_reclaim: 0,
+            last_tdh: 0,
+            rx_refill: 0,
+            tx_clean: 0,
+            tx_pending: 0,
+        }
+    }
+
+    fn set_rx_desc(nic: &mut E1000Nic, length: u16, status: u8, errors: u8) {
+        let mut d = nic.rx.desc_mut(0);
+        d.addr = nic.rx_bufs[0].device_addr();
+        d.length = length;
+        d.status = status;
+        d.errors = errors;
+    }
+
+    #[test]
+    fn receive_copies_valid_frame_and_recycles() {
+        let mut nic = make_nic();
+        let payload = [0x5Au8; 42];
+        unsafe {
+            ptr::copy_nonoverlapping(payload.as_ptr(), nic.rx_bufs[0].virt, payload.len());
+        }
+        set_rx_desc(
+            &mut nic,
+            payload.len() as u16,
+            rx_status::DD | rx_status::EOP,
+            0,
+        );
+        let mut out = [0u8; 64];
+        assert_eq!(nic.receive(&mut out), Ok(payload.len()));
+        assert_eq!(&out[..payload.len()], &payload);
+        assert_eq!(nic.stats.rx_ok, 1);
+        assert_eq!(nic.rx.tail(), 0);
+        assert!(!nic.rx.load(0).is_done());
+    }
+
+    #[test]
+    fn receive_drops_rx_data_error_descriptors() {
+        let mut nic = make_nic();
+        set_rx_desc(
+            &mut nic,
+            RX_BUF_SIZE as u16,
+            rx_status::DD | rx_status::EOP,
+            rx_errors::RXE,
+        );
+        let mut out = [0u8; 64];
+        assert_eq!(nic.receive(&mut out), Err(NetError::NoPacket));
+        assert_eq!(nic.stats.rx_errors, 1);
+        assert_eq!(nic.stats.rx_length_errors, 1);
+        assert!(!nic.rx.load(0).is_done());
+    }
+
+    #[test]
+    fn receive_drops_oversized_descriptor_length() {
+        let mut nic = make_nic();
+        set_rx_desc(
+            &mut nic,
+            (RX_BUF_SIZE + 1) as u16,
+            rx_status::DD | rx_status::EOP,
+            0,
+        );
+        let mut out = vec![0u8; RX_BUF_SIZE + 16];
+        assert_eq!(nic.receive(&mut out), Err(NetError::NoPacket));
+        assert_eq!(nic.stats.rx_length_errors, 1);
+        assert_eq!(nic.stats.rx_errors, 1);
+        assert!(!nic.rx.load(0).is_done());
+    }
+
+    #[test]
+    fn last_tx_completion_tracks_submitted_slot() {
+        let mut nic = make_nic();
+        assert!(nic.is_transmit_complete());
+        let frame = [0x33u8; 60];
+        assert_eq!(nic.transmit(&frame), Ok(()));
+        assert_eq!(nic.tx_pending, 1);
+        assert_eq!(nic.tx.tail(), 1);
+        assert!(!nic.is_transmit_complete());
+        {
+            let mut d = nic.tx.desc_mut(0);
+            d.status = tx_status::DD;
+        }
+        assert!(nic.is_transmit_complete());
+        assert!(nic.tx_is_done(0));
+    }
+
+    #[test]
+    fn handle_interrupt_reclaims_completed_tx_and_counts_errors() {
+        let mut nic = make_nic();
+        let frame = [0x44u8; 60];
+        nic.transmit(&frame).unwrap();
+        {
+            let mut d = nic.tx.desc_mut(0);
+            d.status = tx_status::DD | tx_status::LC | tx_status::TU | tx_status::EC;
+        }
+        unsafe {
+            wr(nic.mmio, regs::ICR, int_bits::TXDW);
+        }
+        let icr = nic.handle_interrupt();
+        assert_eq!(icr & int_bits::TXDW, int_bits::TXDW);
+        assert_eq!(nic.tx_pending, 0);
+        assert_eq!(nic.stats.tx_late_collision, 1);
+        assert_eq!(nic.stats.tx_underrun, 1);
+        assert_eq!(nic.stats.tx_errors, 3);
+        assert!(!nic.tx.is_done(0));
     }
 }

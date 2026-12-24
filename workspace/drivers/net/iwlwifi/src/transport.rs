@@ -113,6 +113,69 @@ const CMD_SLOTS: usize = 64;
 const CMD_SLOT_SIZE: usize = 512;
 const TFD_SIZE: usize = 256;
 
+// Volatile little-endian helpers for descriptor/command memory shared with
+// the device. Byte-wise volatile accesses avoid both unaligned-pointer UB and
+// compiler caching/reordering of DMA-visible fields.
+#[inline]
+unsafe fn dma_read_u16(ptr: *const u8) -> u16 {
+    unsafe {
+        u16::from_le_bytes([
+            core::ptr::read_volatile(ptr),
+            core::ptr::read_volatile(ptr.add(1)),
+        ])
+    }
+}
+
+#[inline]
+unsafe fn dma_read_u32(ptr: *const u8) -> u32 {
+    unsafe {
+        u32::from_le_bytes([
+            core::ptr::read_volatile(ptr),
+            core::ptr::read_volatile(ptr.add(1)),
+            core::ptr::read_volatile(ptr.add(2)),
+            core::ptr::read_volatile(ptr.add(3)),
+        ])
+    }
+}
+
+#[inline]
+unsafe fn dma_write_u16(ptr: *mut u8, value: u16) {
+    let bytes = value.to_le_bytes();
+    unsafe {
+        core::ptr::write_volatile(ptr, bytes[0]);
+        core::ptr::write_volatile(ptr.add(1), bytes[1]);
+    }
+}
+
+#[inline]
+unsafe fn dma_write_u32(ptr: *mut u8, value: u32) {
+    let bytes = value.to_le_bytes();
+    unsafe {
+        for (i, b) in bytes.into_iter().enumerate() {
+            core::ptr::write_volatile(ptr.add(i), b);
+        }
+    }
+}
+
+#[inline]
+unsafe fn dma_write_u64(ptr: *mut u8, value: u64) {
+    let bytes = value.to_le_bytes();
+    unsafe {
+        for (i, b) in bytes.into_iter().enumerate() {
+            core::ptr::write_volatile(ptr.add(i), b);
+        }
+    }
+}
+
+#[inline]
+unsafe fn dma_zero(ptr: *mut u8, len: usize) {
+    unsafe {
+        for i in 0..len {
+            core::ptr::write_volatile(ptr.add(i), 0);
+        }
+    }
+}
+
 struct RxQueue {
     free_bd: DmaRegion,
     used_bd: DmaRegion,
@@ -294,12 +357,24 @@ impl<B: Bus> IwlTransport<B> {
 
     // -- queues ------------------------------------------------------------
 
+    fn alloc_dma_checked(&self, size: usize) -> Result<DmaRegion, TransportError> {
+        let region = self.bus.alloc_dma(size).ok_or(TransportError::NoDma)?;
+        if region.is_null() || region.size < size || region.device_addr() == 0 {
+            return Err(TransportError::NoDma);
+        }
+        Ok(region)
+    }
+
     fn alloc_32bit(&self, size: usize) -> Result<DmaRegion, TransportError> {
         // Context info and RBD pointers are 32-bit; retry a few times because
         // the buddy allocator does not guarantee placement below 4 GiB.
         for _ in 0..8 {
-            let region = self.bus.alloc_dma(size).ok_or(TransportError::NoDma)?;
-            if region.device_addr() + size as u64 <= u32::MAX as u64 {
+            let region = self.alloc_dma_checked(size)?;
+            if region
+                .device_addr()
+                .checked_add(size as u64)
+                .is_some_and(|end| end <= u32::MAX as u64)
+            {
                 return Ok(region);
             }
             // Leak the region rather than free it: the driver core has no
@@ -316,12 +391,23 @@ impl<B: Bus> IwlTransport<B> {
         let status = self.alloc_32bit(8)?;
         let mut buffers = Vec::with_capacity(RX_BD_ENTRIES);
         for _ in 0..RX_BD_ENTRIES {
-            let buf = self
-                .bus
-                .alloc_dma(RX_BUF_SIZE)
-                .ok_or(TransportError::NoDma)?;
+            let buf = self.alloc_dma_checked(RX_BUF_SIZE)?;
+            // Zero DMA buffers before publishing them so a short device write
+            // can never expose stale kernel heap bytes to the network stack.
+            unsafe {
+                core::ptr::write_bytes(buf.virt, 0, RX_BUF_SIZE);
+            }
             buffers.push(buf);
         }
+
+        // Zero ring equipment memory before the device can read stale DMA
+        // heap contents; descriptors are then filled with buffer addresses.
+        unsafe {
+            core::ptr::write_bytes(free_bd.virt, 0, RX_BD_ENTRIES * 8);
+            core::ptr::write_bytes(used_bd.virt, 0, RX_BD_ENTRIES * 4);
+            core::ptr::write_bytes(status.virt, 0, 8);
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
 
         // Fill the free RBD ring with buffer addresses (bits 35:8 in the low
         // 32-bit register; the high nibble is only needed above 4 GiB and the
@@ -329,10 +415,10 @@ impl<B: Bus> IwlTransport<B> {
         for (i, buf) in buffers.iter().enumerate() {
             let addr = buf.device_addr();
             unsafe {
-                let bd = free_bd.virt.add(i * 8) as *mut u64;
-                bd.write_unaligned(addr);
+                dma_write_u64(free_bd.virt.add(i * 8), addr);
             }
         }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
 
         let rx = RxQueue {
             free_bd,
@@ -415,6 +501,9 @@ impl<B: Bus> IwlTransport<B> {
         // Copy every section into 32-bit DMA memory and remember its device
         // address for the context-info DRAM map.
         let (lmac, umac, paging) = img.split_context_sections();
+        if lmac.len() > 64 || umac.len() > 64 || paging.len() > 64 {
+            return Err(TransportError::BadFirmware);
+        }
         let mut lmac_phys = Vec::new();
         let mut umac_phys = Vec::new();
         let mut paging_phys = Vec::new();
@@ -436,8 +525,11 @@ impl<B: Bus> IwlTransport<B> {
 
         let ctxt = self.alloc_32bit(core::mem::size_of::<ContextInfo>())?;
         unsafe {
+            // Clear the whole context-info block: reserved/dump fields and
+            // trailing DRAM-map slots must not leak stale DMA heap contents
+            // or program the firmware with garbage descriptors.
+            core::ptr::write_bytes(ctxt.virt, 0, core::mem::size_of::<ContextInfo>());
             let p = ctxt.virt as *mut ContextInfo;
-            p.write_bytes(0, 1);
             (*p).version.mac_id = (self.hw.hw_rev & 0xffff) as u16;
             (*p).version.version = 0;
             (*p).version.size = (core::mem::size_of::<ContextInfo>() / 4) as u16;
@@ -465,6 +557,7 @@ impl<B: Bus> IwlTransport<B> {
                 (*p).dram.virtual_img[i] = *phys;
             }
         }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
 
         let phys = ctxt.device_addr();
         self.context_info = Some(ctxt);
@@ -479,6 +572,9 @@ impl<B: Bus> IwlTransport<B> {
         let size = core::cmp::max(section.data.len(), 4);
         let region = self.alloc_32bit(size)?;
         unsafe {
+            if section.data.len() < size {
+                core::ptr::write_bytes(region.virt, 0, size);
+            }
             if !section.data.is_empty() {
                 core::ptr::copy_nonoverlapping(
                     section.data.as_ptr(),
@@ -535,52 +631,61 @@ impl<B: Bus> IwlTransport<B> {
     /// retain a slice into DMA memory.
     pub fn rx_next_into(&mut self, out: &mut [u8]) -> Option<RxPacketInfo> {
         if let Some(pkt) = self.deferred_rx.pop_front() {
-            let n = pkt.data.len().min(out.len());
-            out[..n].copy_from_slice(&pkt.data[..n]);
+            if pkt.data.len() > out.len() {
+                // Drop rather than silently truncating a notification.
+                return None;
+            }
+            out[..pkt.data.len()].copy_from_slice(&pkt.data);
             return Some(RxPacketInfo {
                 cmd: pkt.cmd,
                 group: pkt.group,
                 sequence: pkt.sequence,
-                payload_len: n,
+                payload_len: pkt.data.len(),
             });
         }
-        let info = {
-            let rx = self.rx.as_mut()?;
-            // closed_rb_num is the first u16 of the status word for 22000.
-            let closed =
-                unsafe { (rx.status.virt as *const u16).read_unaligned() } as usize & 0xfff;
-            if rx.read == closed {
-                return None;
-            }
-            let idx = rx.read & (RX_BD_ENTRIES - 1);
-            let buf = &rx.buffers[idx];
-            let info = unsafe {
-                let pkt = buf.virt;
-                let len_n_flags = (pkt as *const u32).read_unaligned();
-                let len = (len_n_flags & 0x3fff) as usize;
-                rx.read = (rx.read + 1) & (RX_BD_ENTRIES - 1);
-                // Re-arm the consumed RBD before handing the packet back.
-                rx.write = (rx.write + 1) & (RX_BD_ENTRIES - 1);
-                let addr = rx.buffers[rx.write].device_addr();
-                (rx.free_bd.virt.add(rx.write * 8) as *mut u64).write_unaligned(addr);
-                self.bus
-                    .write32(regs::RFH_Q_FRBDCB_WIDX_TRG, (rx.write & !7) as u32);
-                if len < 8 || len > RX_BUF_SIZE {
-                    return None;
-                }
-                let cmd = *pkt.add(4);
-                let group = *pkt.add(5);
-                let seq = (pkt.add(6) as *const u16).read_unaligned();
-                let payload_len = (len - 8).min(out.len());
-                core::ptr::copy_nonoverlapping(pkt.add(8), out.as_mut_ptr(), payload_len);
-                RxPacketInfo {
-                    cmd,
-                    group,
-                    sequence: seq,
-                    payload_len,
-                }
-            };
-            info
+        self.rx_next_hw_into(out)
+    }
+
+    fn rx_next_hw_into(&mut self, out: &mut [u8]) -> Option<RxPacketInfo> {
+        let rx = self.rx.as_mut()?;
+        // closed_rb_num is the first u16 of the status word for 22000 and is
+        // written by the device via DMA: read it with volatile semantics.
+        let closed = unsafe { dma_read_u16(rx.status.virt) } as usize & 0xfff;
+        if rx.read == closed {
+            return None;
+        }
+        let idx = rx.read & (RX_BD_ENTRIES - 1);
+        let pkt = rx.buffers[idx].virt;
+        let len = (unsafe { dma_read_u32(pkt) } & 0x3fff) as usize;
+        rx.read = (rx.read + 1) & (RX_BD_ENTRIES - 1);
+        // Re-arm the consumed RBD before handing the packet back.
+        rx.write = (rx.write + 1) & (RX_BD_ENTRIES - 1);
+        let addr = rx.buffers[rx.write].device_addr();
+        unsafe {
+            dma_write_u64(rx.free_bd.virt.add(rx.write * 8), addr);
+        }
+        self.bus
+            .write32(regs::RFH_Q_FRBDCB_WIDX_TRG, (rx.write & !7) as u32);
+        if len < 8 || len > RX_BUF_SIZE {
+            return None;
+        }
+        let payload_len = len - 8;
+        if payload_len > out.len() {
+            // Truncating a frame here would hand a malformed packet to the
+            // network stack; drop the oversized notification instead.
+            return None;
+        }
+        let cmd = unsafe { core::ptr::read_volatile(pkt.add(4)) };
+        let group = unsafe { core::ptr::read_volatile(pkt.add(5)) };
+        let seq = unsafe { dma_read_u16(pkt.add(6)) };
+        unsafe {
+            core::ptr::copy_nonoverlapping(pkt.add(8), out.as_mut_ptr(), payload_len);
+        }
+        let info = RxPacketInfo {
+            cmd,
+            group,
+            sequence: seq,
+            payload_len,
         };
 
         // A TX_CMD response releases its TFD slot.
@@ -592,13 +697,9 @@ impl<B: Bus> IwlTransport<B> {
         Some(info)
     }
 
-    /// Copy the next received notification into an owned buffer.
-    pub fn rx_poll_owned(&mut self) -> Option<RxOwned> {
-        if let Some(pkt) = self.deferred_rx.pop_front() {
-            return Some(pkt);
-        }
+    fn rx_poll_hw_owned(&mut self) -> Option<RxOwned> {
         let mut block = [0u8; 2048];
-        let info = self.rx_next_into(&mut block)?;
+        let info = self.rx_next_hw_into(&mut block)?;
         Some(RxOwned {
             cmd: info.cmd,
             group: info.group,
@@ -607,14 +708,31 @@ impl<B: Bus> IwlTransport<B> {
         })
     }
 
+    /// Copy the next received notification into an owned buffer.
+    pub fn rx_poll_owned(&mut self) -> Option<RxOwned> {
+        if let Some(pkt) = self.deferred_rx.pop_front() {
+            return Some(pkt);
+        }
+        self.rx_poll_hw_owned()
+    }
+
     /// Wait for the response to command sequence `seq`.
     ///
     /// Non-matching notifications are preserved in `deferred_rx` so the
     /// normal RX path still sees them.
     pub fn wait_response(&mut self, seq: u16, timeout_ms: u32) -> Option<Vec<u8>> {
+        // Check previously deferred notifications once without re-queuing
+        // them in an endless loop.
+        if let Some(pos) = self
+            .deferred_rx
+            .iter()
+            .position(|pkt| pkt.sequence == seq && pkt.sequence & 0x8000 == 0)
+        {
+            return self.deferred_rx.remove(pos).map(|pkt| pkt.data);
+        }
         let steps = timeout_ms.saturating_mul(100);
         for _ in 0..steps {
-            while let Some(pkt) = self.rx_poll_owned() {
+            while let Some(pkt) = self.rx_poll_hw_owned() {
                 // Responses carry the request sequence without SEQ_RX_FRAME.
                 if pkt.sequence == seq && pkt.sequence & 0x8000 == 0 {
                     return Some(pkt.data);
@@ -651,32 +769,38 @@ impl<B: Bus> IwlTransport<B> {
         version: u8,
         payload: &[u8],
     ) -> Result<u16, TransportError> {
-        if payload.len() + 8 > CMD_SLOT_SIZE {
+        let total = payload
+            .len()
+            .checked_add(8)
+            .ok_or(TransportError::TxQueueFull)?;
+        if total > CMD_SLOT_SIZE {
             return Err(TransportError::TxQueueFull);
         }
         let tx = self.tx.as_mut().ok_or(TransportError::TxQueueFull)?;
         let slot = tx.write;
         let seq = (self.sequence & 0xff) | ((regs::IWL_CMD_QUEUE_ID as u16) << 8);
         self.sequence = self.sequence.wrapping_add(1);
-        let total = payload.len() + 8;
 
         unsafe {
             let base = tx.cmd_bufs.virt.add(slot * CMD_SLOT_SIZE);
-            *base = cmd;
-            *base.add(1) = group;
-            (base.add(2) as *mut u16).write_unaligned(seq);
-            (base.add(4) as *mut u16).write_unaligned(total as u16);
-            *base.add(6) = 0;
-            *base.add(7) = version;
+            dma_zero(base, 8);
+            core::ptr::write_volatile(base, cmd);
+            core::ptr::write_volatile(base.add(1), group);
+            dma_write_u16(base.add(2), seq);
+            dma_write_u16(base.add(4), total as u16);
+            core::ptr::write_volatile(base.add(6), 0);
+            core::ptr::write_volatile(base.add(7), version);
             core::ptr::copy_nonoverlapping(payload.as_ptr(), base.add(8), payload.len());
 
             let tfd = tx.tfd_table.virt.add(slot * TFD_SIZE);
-            (tfd as *mut u16).write_unaligned(1); // num_tbs
-                                                  // struct iwl_tfh_tb { u16 tb_len; u64 addr; }
-            (tfd.add(2) as *mut u16).write_unaligned(total as u16);
-            (tfd.add(4) as *mut u64)
-                .write_unaligned(tx.cmd_bufs.device_addr() + (slot * CMD_SLOT_SIZE) as u64);
+            dma_write_u16(tfd, 1); // num_tbs
+            dma_write_u16(tfd.add(2), total as u16);
+            dma_write_u64(
+                tfd.add(4),
+                tx.cmd_bufs.device_addr() + (slot * CMD_SLOT_SIZE) as u64,
+            );
         }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
 
         tx.write = (slot + 1) % CMD_SLOTS;
         self.bus.write32(
@@ -690,6 +814,9 @@ impl<B: Bus> IwlTransport<B> {
     pub fn data_tx_alloc(&mut self, id: u8) -> Result<(), TransportError> {
         const SLOTS: usize = 128;
         const SLOT_SIZE: usize = 2048;
+        if id >= 16 {
+            return Err(TransportError::UnsupportedHw);
+        }
         let tfd_table = self.alloc_32bit(SLOTS * TFD_SIZE)?;
         let bc_table = self.alloc_32bit(SLOTS * 2)?;
         let cmd_bufs = self.alloc_32bit(SLOTS * SLOT_SIZE)?;
@@ -735,12 +862,7 @@ impl<B: Bus> IwlTransport<B> {
         // DATA_PATH_GROUP = 5, SCD_QUEUE_CONFIG_CMD = 0x17.
         if let Some(resp) = self.send_cmd_wait(0x17, 5, 3, &cfg, 200) {
             // Response starts with a little-endian status (0 = success).
-            let status = if resp.len() >= 4 {
-                u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]])
-            } else {
-                0
-            };
-            if status == 0 {
+            if resp.len() >= 4 && u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]) == 0 {
                 return Ok(());
             }
         }
@@ -756,8 +878,21 @@ impl<B: Bus> IwlTransport<B> {
         old[6] = 0; // tx_fifo BE
         old[7] = 64; // BA window
         old[8..10].copy_from_slice(&0u16.to_le_bytes());
-        let _ = self.send_cmd_wait(0x1d, 0, 1, &old, 200);
-        Ok(())
+        match self.send_cmd_wait(0x1d, 0, 1, &old, 200) {
+            Some(resp) => {
+                let status = if resp.len() >= 4 {
+                    u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]])
+                } else {
+                    0
+                };
+                if status == 0 {
+                    Ok(())
+                } else {
+                    Err(TransportError::TxQueueFull)
+                }
+            }
+            None => Err(TransportError::Timeout),
+        }
     }
 
     /// Transmit one 802.11 MPDU on the data queue.
@@ -776,24 +911,27 @@ impl<B: Bus> IwlTransport<B> {
             return Err(TransportError::TxQueueFull);
         }
         let slot = q.write;
-        let total = 24 + mpdu.len();
+        let total = 24usize
+            .checked_add(mpdu.len())
+            .ok_or(TransportError::TxQueueFull)?;
         if total > SLOT_SIZE {
             return Err(TransportError::TxQueueFull);
         }
         let seq = (slot as u16 & 0xff) | ((q.id as u16) << 8);
+        let base_addr = q.cmd_bufs.device_addr();
 
         unsafe {
             let base = q.cmd_bufs.virt.add(slot * SLOT_SIZE);
             // Clear the header + TX command; the slot is reused and may hold
             // stale dram_info / rate bytes from a previous frame.
-            core::ptr::write_bytes(base, 0, 24);
-            *base = TX_CMD;
-            *base.add(1) = 0;
-            (base.add(2) as *mut u16).write_unaligned(seq);
+            dma_zero(base, 24);
+            core::ptr::write_volatile(base, TX_CMD);
+            core::ptr::write_volatile(base.add(1), 0);
+            dma_write_u16(base.add(2), seq);
             // iwl_tx_cmd_v9
             let cmd = base.add(4);
-            (cmd as *mut u16).write_unaligned(mpdu.len() as u16);
-            (cmd.add(2) as *mut u16).write_unaligned(0); // offload_assist
+            dma_write_u16(cmd, mpdu.len() as u16);
+            dma_write_u16(cmd.add(2), 0); // offload_assist
             let mut flags = (1u32 << 0) // IWL_TX_FLAGS_CMD_RATE
                 | (1u32 << 2) // IWL_TX_FLAGS_HIGH_PRI
                 | (1u32 << 3) // TX_CMD_FLG_ACK
@@ -801,25 +939,27 @@ impl<B: Bus> IwlTransport<B> {
             if encrypt_disabled {
                 flags |= 1u32 << 1; // IWL_TX_FLAGS_ENCRYPT_DIS
             }
-            (cmd.add(4) as *mut u32).write_unaligned(flags);
-            // dram_info (8 bytes) remains zero.
+            dma_write_u32(cmd.add(4), flags);
+            // dram_info (8 bytes) remains zero from dma_zero above.
             // rate_n_flags: 1 Mbps CCK, antenna A (management/pre-assoc).
-            (cmd.add(16) as *mut u32).write_unaligned(0x0000_4000);
+            dma_write_u32(cmd.add(16), 0x0000_4000);
             core::ptr::copy_nonoverlapping(mpdu.as_ptr(), cmd.add(20), mpdu.len());
+            // Clear word padding so the device never sees stale heap bytes.
+            let pad = (4 - (mpdu.len() & 3)) & 3;
+            if pad != 0 {
+                dma_zero(cmd.add(20 + mpdu.len()), pad);
+            }
 
             let tb0_len = 64usize.min(total);
             let tb1_len = total - tb0_len;
             let tfd = q.tfd_table.virt.add(slot * TFD_SIZE);
             let num_tbs = if tb1_len > 0 { 2 } else { 1 };
-            (tfd as *mut u16).write_unaligned(num_tbs);
-            (tfd.add(2) as *mut u16).write_unaligned(tb0_len as u16);
-            (tfd.add(4) as *mut u64)
-                .write_unaligned(q.cmd_bufs.device_addr() + (slot * SLOT_SIZE) as u64);
+            dma_write_u16(tfd, num_tbs);
+            dma_write_u16(tfd.add(2), tb0_len as u16);
+            dma_write_u64(tfd.add(4), base_addr + (slot * SLOT_SIZE) as u64);
             if num_tbs == 2 {
-                (tfd.add(2 + 10) as *mut u16).write_unaligned(tb1_len as u16);
-                (tfd.add(2 + 10 + 2) as *mut u64).write_unaligned(
-                    q.cmd_bufs.device_addr() + (slot * SLOT_SIZE + tb0_len) as u64,
-                );
+                dma_write_u16(tfd.add(12), tb1_len as u16);
+                dma_write_u64(tfd.add(14), base_addr + (slot * SLOT_SIZE + tb0_len) as u64);
             }
 
             // Byte-count table entry: four-byte units + fetch chunks in
@@ -828,8 +968,9 @@ impl<B: Bus> IwlTransport<B> {
             let chunks = ((filled + 63) / 64).saturating_sub(1) as u16;
             let words = ((mpdu.len() as u32 + 3) / 4) as u16;
             let bc = (words & 0x0fff) | ((chunks & 0x3) << 12);
-            (q.bc_table.virt.add(slot * 2) as *mut u16).write_unaligned(bc);
+            dma_write_u16(q.bc_table.virt.add(slot * 2), bc);
         }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
 
         q.write = (slot + 1) % q.slots;
         self.bus.write32(
@@ -931,11 +1072,12 @@ struct ContextInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::cell::RefCell;
+    use core::cell::{Cell, RefCell};
 
     struct MockBus {
         regs: RefCell<[u32; 0x4000 / 4]>,
         mem: RefCell<Vec<u8>>,
+        next: Cell<usize>,
         base: u64,
     }
 
@@ -943,7 +1085,8 @@ mod tests {
         fn new() -> Self {
             Self {
                 regs: RefCell::new([0u32; 0x4000 / 4]),
-                mem: RefCell::new(alloc::vec![0u8; 1 << 20]),
+                mem: RefCell::new(alloc::vec![0u8; 4 << 20]),
+                next: Cell::new(0),
                 base: 0x1000_0000,
             }
         }
@@ -958,17 +1101,18 @@ mod tests {
         }
         fn alloc_dma(&self, size: usize) -> Option<DmaRegion> {
             let mut mem = self.mem.borrow_mut();
-            static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-            let off = NEXT.fetch_add(size as u64, core::sync::atomic::Ordering::Relaxed);
-            if off as usize + size > mem.len() {
+            let off = self.next.get();
+            let end = off.checked_add(size)?;
+            if end > mem.len() {
                 return None;
             }
+            self.next.set(end);
             let _ = &mut *mem;
             Some(DmaRegion {
-                phys: self.base + off,
+                phys: self.base + off as u64,
                 iova: 0,
                 domain_id: 0,
-                virt: unsafe { mem.as_mut_ptr().add(off as usize) },
+                virt: unsafe { mem.as_mut_ptr().add(off) },
                 size,
             })
         }
@@ -1021,6 +1165,123 @@ mod tests {
             assert_eq!(*base.add(1), 0);
             assert_eq!((base.add(4) as *const u16).read_unaligned(), 10);
             assert_eq!(*base.add(8), 0xaa);
+        }
+    }
+
+    fn make_rx_transport() -> IwlTransport<MockBus> {
+        let bus = MockBus::new();
+        bus.write32(regs::CSR_GP_CNTRL, regs::GP_CNTRL_MAC_CLOCK_READY);
+        let mut t = IwlTransport::new(bus);
+        t.rx_init().unwrap();
+        t
+    }
+
+    fn write_rx_notification(
+        t: &mut IwlTransport<MockBus>,
+        len: usize,
+        cmd: u8,
+        group: u8,
+        sequence: u16,
+        payload: &[u8],
+    ) {
+        let rx = t.rx.as_ref().unwrap();
+        let buf = rx.buffers[0].virt;
+        unsafe {
+            let bytes = core::slice::from_raw_parts_mut(buf, RX_BUF_SIZE);
+            bytes.fill(0);
+            bytes[..4].copy_from_slice(&(len as u32).to_le_bytes());
+            bytes[4] = cmd;
+            bytes[5] = group;
+            bytes[6..8].copy_from_slice(&sequence.to_le_bytes());
+            bytes[8..8 + payload.len()].copy_from_slice(payload);
+            // closed_rb_num = 1: one used buffer ready in the status word.
+            core::ptr::write_unaligned(rx.status.virt as *mut u16, 1);
+        }
+    }
+
+    #[test]
+    fn wait_response_defers_non_matching_and_does_not_spin() {
+        let mut t = make_rx_transport();
+        write_rx_notification(&mut t, 12, 0x42, 0, 0x0007, &[1, 2, 3, 4]);
+        // No response matches seq 0; old code looped forever re-queueing the
+        // same deferred notification.
+        assert!(t.wait_response(0x0000, 1).is_none());
+        assert_eq!(t.deferred_rx.len(), 1);
+        assert_eq!(t.deferred_rx.front().unwrap().sequence, 0x0007);
+    }
+
+    #[test]
+    fn rx_next_into_rejects_oversized_payload_instead_of_truncating() {
+        let mut t = make_rx_transport();
+        let payload = [0x5Au8; 32];
+        write_rx_notification(&mut t, payload.len() + 8, 0x42, 0, 1, &payload);
+        let mut small = [0u8; 8];
+        assert!(t.rx_next_into(&mut small).is_none());
+        // The oversized entry was consumed and the next call observes no more.
+        let mut big = [0u8; 64];
+        assert!(t.rx_next_into(&mut big).is_none());
+    }
+
+    #[test]
+    fn load_firmware_zeroes_full_context_info_and_section_padding() {
+        let bus = MockBus::new();
+        bus.mem.borrow_mut().fill(0xAA);
+        let mut t = IwlTransport::new(bus);
+        let image = UcodeImage {
+            version: 77u32 << 8,
+            build: 1,
+            api: 77,
+            serial: 0,
+            human_readable_len: 0,
+            human_readable: [0u8; 64],
+            runtime: alloc::vec![FwSection {
+                dest: 0x1000,
+                data: &[0x55],
+            }],
+            init: alloc::vec![],
+            paging: alloc::vec![],
+            num_cpus: 1,
+        };
+        t.load_firmware(&image).unwrap();
+
+        // Section allocation was rounded to 4 bytes; the 3 trailing bytes
+        // must be zeroed instead of leaking poisoned DMA memory.
+        let region = &t.fw_sections[0]._region;
+        let sec = unsafe { core::slice::from_raw_parts(region.virt, 4) };
+        assert_eq!(sec, &[0x55, 0, 0, 0]);
+
+        // The full context-info block must be zeroed, not just its first byte.
+        let ctxt = t.context_info.as_ref().unwrap();
+        let bytes =
+            unsafe { core::slice::from_raw_parts(ctxt.virt, core::mem::size_of::<ContextInfo>()) };
+        assert!(
+            bytes.iter().all(|&b| b != 0xAA),
+            "stale poisoned bytes leaked into context info"
+        );
+    }
+
+    #[test]
+    fn send_mpdu_zeros_slot_and_padding() {
+        let bus = MockBus::new();
+        bus.write32(regs::CSR_GP_CNTRL, regs::GP_CNTRL_MAC_CLOCK_READY);
+        let mut t = IwlTransport::new(bus);
+        t.tx_init().unwrap();
+        t.data_tx_alloc(1).unwrap();
+        let q = t.data_q.as_ref().unwrap();
+        unsafe {
+            let base = q.cmd_bufs.virt;
+            core::slice::from_raw_parts_mut(base, 2048).fill(0xAA);
+        }
+        let mpdu = [0x11u8; 5];
+        t.send_mpdu(&mpdu, true).unwrap();
+        let q = t.data_q.as_ref().unwrap();
+        unsafe {
+            let base = q.cmd_bufs.virt;
+            let bytes = core::slice::from_raw_parts(base, 64);
+            assert_eq!(bytes[0], 0x1c);
+            assert_eq!(&bytes[24..29], &mpdu);
+            assert_eq!(&bytes[29..32], &[0, 0, 0], "word padding must be zero");
+            assert_eq!(&bytes[12..20], &[0u8; 8], "dram_info must be zeroed");
         }
     }
 }

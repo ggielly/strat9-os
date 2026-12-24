@@ -167,6 +167,9 @@ impl BusDriver for Da8xxMstpri {
     /// Performs the init operation.
     fn init(&mut self, base: usize) -> Result<(), BusError> {
         self.regs.init(base, 0x10);
+        if !self.regs.is_valid() {
+            return Err(BusError::InitFailed);
+        }
         self.apply_priorities();
         self.power_state = PowerState::On;
         Ok(())

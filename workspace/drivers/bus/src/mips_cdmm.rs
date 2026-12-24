@@ -116,10 +116,14 @@ impl MipsCdmm {
             .get(dev_index)
             .ok_or(BusError::DeviceNotFound)?;
         // Validate the composed address before touching MMIO: `offset` is
-        // caller-supplied and drb_offset + offset could otherwise trip the
-        // panic backstop in MmioRegion.
-        self.regs.check_user_offset(dev.drb_offset + offset)?;
-        Ok(self.regs.read32(dev.drb_offset + offset))
+        // caller-supplied and could overflow or trip the panic backstop in
+        // MmioRegion.
+        let addr = dev
+            .drb_offset
+            .checked_add(offset)
+            .ok_or(BusError::InvalidAddress)?;
+        self.regs.check_user_offset(addr)?;
+        Ok(self.regs.read32(addr))
     }
 
     /// Performs the device write32 operation.
@@ -133,8 +137,12 @@ impl MipsCdmm {
             .devices
             .get(dev_index)
             .ok_or(BusError::DeviceNotFound)?;
-        self.regs.check_user_offset(dev.drb_offset + offset)?;
-        self.regs.write32(dev.drb_offset + offset, val);
+        let addr = dev
+            .drb_offset
+            .checked_add(offset)
+            .ok_or(BusError::InvalidAddress)?;
+        self.regs.check_user_offset(addr)?;
+        self.regs.write32(addr, val);
         Ok(())
     }
 }
@@ -153,6 +161,9 @@ impl BusDriver for MipsCdmm {
     /// Performs the init operation.
     fn init(&mut self, base: usize) -> Result<(), BusError> {
         self.regs.init(base, MAX_DRBS * CDMM_DRB_SIZE);
+        if !self.regs.is_valid() {
+            return Err(BusError::InitFailed);
+        }
         self.discover_devices();
         self.power_state = PowerState::On;
         Ok(())

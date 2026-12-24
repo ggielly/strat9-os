@@ -74,12 +74,18 @@ impl Stm32Rifsc {
         }
     }
 
-    /// Reads hwcfg.
-    fn read_hwcfg(&mut self) {
+    /// Reads hwcfg and validates that the reported peripheral count fits
+    /// inside the 0x1000-byte register window.
+    fn read_hwcfg(&mut self) -> Result<(), BusError> {
         let hwcfg = self.regs.read32(RIFSC_RISC_HWCFGR2);
         self.nb_risup = hwcfg & HWCFGR2_CONF1_MASK;
         self.nb_rimu = (hwcfg & HWCFGR2_CONF2_MASK) >> HWCFGR2_CONF2_SHIFT;
         self.nb_risal = (hwcfg & HWCFGR2_CONF3_MASK) >> HWCFGR2_CONF3_SHIFT;
+        let max_per = (0x1000 - RIFSC_RISC_PER0_CIDCFGR) / CIDCFGR_STRIDE;
+        if self.nb_risup as usize > max_per {
+            return Err(BusError::InvalidArgument);
+        }
+        Ok(())
     }
 
     /// Returns whether secure.
@@ -217,7 +223,10 @@ impl BusDriver for Stm32Rifsc {
     /// Performs the init operation.
     fn init(&mut self, base: usize) -> Result<(), BusError> {
         self.regs.init(base, 0x1000);
-        self.read_hwcfg();
+        if !self.regs.is_valid() {
+            return Err(BusError::InitFailed);
+        }
+        self.read_hwcfg()?;
         self.power_state = PowerState::On;
         Ok(())
     }

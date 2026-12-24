@@ -112,7 +112,10 @@ impl FirewallController for Stm32Etzpc {
     }
 
     /// Performs the release access operation.
-    fn release_access(&self, _firewall_id: u32) -> Result<(), BusError> {
+    fn release_access(&self, firewall_id: u32) -> Result<(), BusError> {
+        if firewall_id >= self.num_per + self.num_master {
+            return Err(BusError::InvalidArgument);
+        }
         Ok(())
     }
 }
@@ -136,6 +139,9 @@ impl BusDriver for Stm32Etzpc {
     /// Performs the init operation.
     fn init(&mut self, base: usize) -> Result<(), BusError> {
         self.regs.init(base, 0x400);
+        if !self.regs.is_valid() {
+            return Err(BusError::InitFailed);
+        }
         self.read_hwcfg();
         self.power_state = PowerState::On;
         Ok(())
