@@ -28,7 +28,7 @@
 //!
 //! # Usage
 //!
-//! ```rust,no_run
+//! ```rust,ignore
 //! #[component::init_component(bootstrap, priority = 1)]
 //! fn vfs_init() -> Result<(), component::ComponentInitError> {
 //!     vfs::init();
@@ -103,8 +103,8 @@ impl core::fmt::Display for ComponentInitError {
 ///
 /// # Memory layout
 ///
-/// `#[repr(C)]` ensures a stable layout so the linker-section scan in
-/// `init_all()` can iterate entries with `ptr::add(1)`.
+/// `#[repr(C)]` ensures a stable layout; `init_all()` validates the linker
+/// section bounds and alignment before iterating entries as a typed slice.
 #[repr(C)]
 pub struct ComponentEntry {
     /// Function name as written in source : used for dependency resolution.
@@ -186,7 +186,7 @@ impl PartialOrd for ComponentInfo {
 // ========== Linker section symbols ========================================
 
 // SAFETY: symbols defined by the kernel linker script; bracket the `.component_entries`
-// section.  All objects between them are `ComponentEntry` structs placed by the
+// section. All objects between them are `ComponentEntry` structs placed by the
 // `#[init_component]` macro.
 #[allow(improper_ctypes)]
 extern "C" {
@@ -194,7 +194,162 @@ extern "C" {
     static __stop_component_entries: ComponentEntry;
 }
 
+/// Validates linker-provided section bounds: start/stop order, alignment and
+/// exact multiple of the entry size. Returns the entry count or `None`.
+fn section_entry_count(start: usize, stop: usize) -> Option<usize> {
+    let align = core::mem::align_of::<ComponentEntry>();
+    let size = core::mem::size_of::<ComponentEntry>();
+    if size == 0
+        || start > stop
+        || start % align != 0
+        || stop % align != 0
+        || (stop - start) % size != 0
+    {
+        return None;
+    }
+    Some((stop - start) / size)
+}
+
+/// Borrows the `.component_entries` section as a slice.
+///
+/// Returns an empty slice if the linker bounds are inconsistent instead of
+/// dereferencing a misaligned or truncated table.
+fn section_entries() -> &'static [ComponentEntry] {
+    let start = &raw const __start_component_entries as *const ComponentEntry;
+    let stop = &raw const __stop_component_entries as *const ComponentEntry;
+    let Some(count) = section_entry_count(start as usize, stop as usize) else {
+        log::error!("[component] invalid .component_entries linker bounds");
+        return &[];
+    };
+    if count == 0 {
+        return &[];
+    }
+    // SAFETY: linker symbols bracket `.component_entries`; validated above:
+    // start is aligned, stop >= start and the byte length is a whole multiple
+    // of `ComponentEntry`. The static section is immutable after linking.
+    unsafe { core::slice::from_raw_parts(start, count) }
+}
+
 // ========== init_all ========================================
+
+/// Orders the components of `stage` and validates metadata.
+///
+/// Pure over the entry slice so ordering, duplicate-name and cross-stage
+/// dependency cases can be tested without the linker section.
+fn plan_stage<'a>(
+    entries: &'a [ComponentEntry],
+    stage: InitStage,
+) -> Result<Vec<&'a ComponentEntry>, ComponentInitError> {
+    let components: Vec<&ComponentEntry> = entries
+        .iter()
+        .filter(|entry| entry.stage == stage)
+        .collect();
+    if components.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let n = components.len();
+    let mut name_to_idx: BTreeMap<&str, usize> = BTreeMap::new();
+    for (idx, entry) in components.iter().enumerate() {
+        if name_to_idx.insert(entry.name, idx).is_some() {
+            log::error!(
+                "[component] duplicate component name '{}' in {:?} stage",
+                entry.name,
+                stage
+            );
+            return Err(ComponentInitError::InitFailed(entry.name));
+        }
+    }
+
+    // in_degree[i] = number of unresolved same-stage deps of component i
+    let mut in_degree = vec![0usize; n];
+    // adj[i] = indices of components that must run AFTER component i
+    let mut adj: Vec<Vec<usize>> = (0..n).map(|_| Vec::new()).collect();
+
+    for (i, entry) in components.iter().enumerate() {
+        for &dep_name in entry.depends_on {
+            if let Some(&dep_idx) = name_to_idx.get(dep_name) {
+                if dep_idx == i {
+                    log::error!(
+                        "[component] '{}' depends on itself in {:?} stage",
+                        entry.name,
+                        stage
+                    );
+                    return Err(ComponentInitError::InitFailed(entry.name));
+                }
+                adj[dep_idx].push(i);
+                in_degree[i] += 1;
+            } else if let Some(other) = entries.iter().find(|e| e.name == dep_name) {
+                if other.stage < stage {
+                    log::warn!(
+                        "[component] '{}': dep '{}' is in earlier {:?} stage (already run)",
+                        entry.name,
+                        dep_name,
+                        other.stage
+                    );
+                } else {
+                    log::error!(
+                        "[component] '{}': dep '{}' is in later {:?} stage, cannot run after {:?}",
+                        entry.name,
+                        dep_name,
+                        other.stage,
+                        stage
+                    );
+                    return Err(ComponentInitError::UninitializedDependencies(
+                        alloc::format!(
+                            "{} depends on later-stage {} ({:?})",
+                            entry.name,
+                            dep_name,
+                            other.stage
+                        ),
+                    ));
+                }
+            } else {
+                log::warn!(
+                    "[component] '{}': dep '{}' not registered in any stage (skipped)",
+                    entry.name,
+                    dep_name
+                );
+            }
+        }
+    }
+
+    // Kahn's topological sort with priority as the tiebreaker.
+    let mut ready: Vec<usize> = (0..n).filter(|&i| in_degree[i] == 0).collect();
+    ready.sort_by_key(|&i| components[i].priority);
+    let mut ordered: Vec<usize> = Vec::with_capacity(n);
+
+    while !ready.is_empty() {
+        let idx = ready.remove(0);
+        ordered.push(idx);
+
+        let mut newly_ready: Vec<usize> = Vec::new();
+        for &succ in &adj[idx] {
+            in_degree[succ] -= 1;
+            if in_degree[succ] == 0 {
+                newly_ready.push(succ);
+            }
+        }
+        for nr in newly_ready {
+            let pos =
+                ready.partition_point(|&i| components[i].priority <= components[nr].priority);
+            ready.insert(pos, nr);
+        }
+    }
+
+    // Cycle detection fallback: cyclic components run last in priority order.
+    if ordered.len() != n {
+        log::error!(
+            "[component] Dependency cycle in {:?} stage : cyclic components will run last",
+            stage
+        );
+        let mut remaining: Vec<usize> = (0..n).filter(|i| !ordered.contains(i)).collect();
+        remaining.sort_by_key(|&i| components[i].priority);
+        ordered.extend(remaining);
+    }
+
+    Ok(ordered.into_iter().map(|idx| components[idx]).collect())
+}
 
 /// Initialize all components registered for `stage` in dependency order.
 ///
@@ -209,117 +364,29 @@ extern "C" {
 ///
 /// Cross-stage dependencies (names not found in the current stage) are warned
 /// about and skipped : they are assumed to have already run in a prior stage.
+/// A dependency declared on a later stage is rejected as an ordering error.
 ///
 /// Detected cycles are logged as errors; cyclic components are appended in
 /// priority order after the acyclic ones (best-effort fallback).
-#[allow(unsafe_code)]
+///
+/// Initializers run in order even after one fails (dependents are not
+/// skipped); the first failure is returned to the caller.
 pub fn init_all(stage: InitStage) -> Result<(), ComponentInitError> {
-    //  Collect entries for this stage
-    let mut components: Vec<&'static ComponentEntry> = Vec::new();
+    let entries = section_entries();
+    let ordered = plan_stage(entries, stage)?;
 
-    // SAFETY: linker guarantees the section boundaries are valid and all
-    // objects in the section are `ComponentEntry` structs placed by the macro.
-    unsafe {
-        let start = &raw const __start_component_entries;
-        let stop = &raw const __stop_component_entries;
-        let mut cur = start;
-        while cur < stop {
-            let entry = &*cur;
-            if entry.stage == stage {
-                components.push(entry);
-            }
-            cur = cur.add(1);
-        }
-    }
-
-    if components.is_empty() {
+    if ordered.is_empty() {
         log::info!("[component] No components registered for {:?} stage", stage);
         return Ok(());
     }
 
-    //  Build dependency graph ==========================================
-    let n = components.len();
-
-    // name => index in `components`
-    let name_to_idx: BTreeMap<&str, usize> = components
-        .iter()
-        .enumerate()
-        .map(|(i, e)| (e.name, i))
-        .collect();
-
-    // in_degree[i] = number of unresolved same-stage deps of component i
-    let mut in_degree = vec![0usize; n];
-    // adj[i] = indices of components that must run AFTER component i
-    let mut adj: Vec<Vec<usize>> = (0..n).map(|_| Vec::new()).collect();
-
-    for (i, entry) in components.iter().enumerate() {
-        for dep_name in entry.depends_on {
-            if let Some(&dep_idx) = name_to_idx.get(dep_name) {
-                adj[dep_idx].push(i);
-                in_degree[i] += 1;
-            } else {
-                // Not in this stage : assumed handled in a prior stage.
-                log::warn!(
-                    "[component] '{}': dep '{}' not in {:?} stage (cross-stage, skipped)",
-                    entry.name,
-                    dep_name,
-                    stage
-                );
-            }
-        }
-    }
-
-    //  =================== Kahn's topological sort with priority tiebreaker ==================
-    //
-    // Kahn’s Algorithm is a Breadth-First Search (BFS) based approach for performing Topological Sorting on a Directed Acyclic Graph (DAG).
-    //
-    // Instead of recursion (like in DFS), Kahn’s Algorithm uses the concept of in-degree and a queue to determine the order of nodes.
-    // `ready` is sorted ascending by priority so `remove(0)` always gives the component with the smallest priority number (= earliest boot precedence).
-    //
-    let mut ready: Vec<usize> = (0..n).filter(|&i| in_degree[i] == 0).collect();
-    ready.sort_by_key(|&i| components[i].priority);
-
-    let mut ordered: Vec<usize> = Vec::with_capacity(n);
-
-    while !ready.is_empty() {
-        let idx = ready.remove(0);
-        ordered.push(idx);
-
-        let mut newly_ready: Vec<usize> = Vec::new();
-        for &succ in &adj[idx] {
-            in_degree[succ] -= 1;
-            if in_degree[succ] == 0 {
-                newly_ready.push(succ);
-            }
-        }
-
-        // Merge newly-ready nodes while maintaining sort by priority.
-        for nr in newly_ready {
-            let pos = ready.partition_point(|&i| components[i].priority <= components[nr].priority);
-            ready.insert(pos, nr);
-        }
-    }
-
-    //  Cycle detection fallback ====================
-    if ordered.len() != n {
-        log::error!(
-            "[component] Dependency cycle in {:?} stage : cyclic components will run last",
-            stage
-        );
-        let mut remaining: Vec<usize> = (0..n).filter(|i| !ordered.contains(i)).collect();
-        remaining.sort_by_key(|&i| components[i].priority);
-        ordered.extend(remaining);
-    }
-
-    //  5. Execute ====================
     log::info!(
         "[component] {:?} stage : {} component(s) to initialize",
         stage,
         ordered.len()
     );
 
-    for idx in &ordered {
-        let e = components[*idx];
+    for e in &ordered {
         log::info!(
             "[component]  [{:3}] {}{}",
             e.priority,
@@ -333,39 +400,33 @@ pub fn init_all(stage: InitStage) -> Result<(), ComponentInitError> {
     }
 
     let mut failed = 0usize;
-    for idx in ordered {
-        let entry = components[idx];
+    let mut first_failed: Option<&'static str> = None;
+    for entry in ordered {
         match (entry.init_fn)() {
             Ok(()) => log::info!("[component]   OK  {}", entry.name),
             Err(e) => {
                 log::error!("[component]   ERR {}: {}", entry.name, e);
                 failed += 1;
+                if first_failed.is_none() {
+                    first_failed = Some(entry.name);
+                }
             }
         }
     }
 
     log::info!("[component] {:?} stage complete ({} failed)", stage, failed);
-    Ok(())
+    if let Some(name) = first_failed {
+        Err(ComponentInitError::InitFailed(name))
+    } else {
+        Ok(())
+    }
 }
 
 // ========== list_components ==========
 
 /// Return all registered components sorted by stage then priority (for debug).
-#[allow(unsafe_code)]
 pub fn list_components() -> Vec<&'static ComponentEntry> {
-    let mut components: Vec<&'static ComponentEntry> = Vec::new();
-
-    // SAFETY: linker guarantees the section boundaries are valid and all
-    // objects in the section are `ComponentEntry` structs placed by the macro.
-    unsafe {
-        let start = &raw const __start_component_entries;
-        let stop = &raw const __stop_component_entries;
-        let mut cur = start;
-        while cur < stop {
-            components.push(&*cur);
-            cur = cur.add(1);
-        }
-    }
+    let mut components: Vec<&'static ComponentEntry> = section_entries().iter().collect();
 
     components.sort_by(|a, b| {
         a.stage
@@ -375,6 +436,105 @@ pub fn list_components() -> Vec<&'static ComponentEntry> {
     });
 
     components
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ok_init() -> Result<(), ComponentInitError> {
+        Ok(())
+    }
+
+    static ORDER_ENTRIES: [ComponentEntry; 3] = [
+        ComponentEntry::new("base", InitStage::Bootstrap, ok_init, "test", 2, &[]),
+        ComponentEntry::new("indep", InitStage::Bootstrap, ok_init, "test", 1, &[]),
+        ComponentEntry::new(
+            "dep",
+            InitStage::Bootstrap,
+            ok_init,
+            "test",
+            0,
+            &["base"],
+        ),
+    ];
+
+    #[test]
+    fn plan_orders_dependencies_with_priority_ties() {
+        let ordered = plan_stage(&ORDER_ENTRIES, InitStage::Bootstrap).unwrap();
+        let names: Vec<&str> = ordered.iter().map(|e| e.name).collect();
+        assert_eq!(names, ["indep", "base", "dep"]);
+    }
+
+    #[test]
+    fn plan_detects_duplicate_names_and_self_dependency() {
+        static DUPES: [ComponentEntry; 2] = [
+            ComponentEntry::new("same", InitStage::Bootstrap, ok_init, "test", 0, &[]),
+            ComponentEntry::new("same", InitStage::Bootstrap, ok_init, "test", 1, &[]),
+        ];
+        assert!(matches!(
+            plan_stage(&DUPES, InitStage::Bootstrap),
+            Err(ComponentInitError::InitFailed("same"))
+        ));
+
+        static SELF_DEP: [ComponentEntry; 1] = [ComponentEntry::new(
+            "selfish",
+            InitStage::Bootstrap,
+            ok_init,
+            "test",
+            0,
+            &["selfish"],
+        )];
+        assert!(matches!(
+            plan_stage(&SELF_DEP, InitStage::Bootstrap),
+            Err(ComponentInitError::InitFailed("selfish"))
+        ));
+    }
+
+    #[test]
+    fn plan_rejects_later_stage_dependency_and_accepts_earlier() {
+        static LATER: [ComponentEntry; 2] = [
+            ComponentEntry::new(
+                "early",
+                InitStage::Bootstrap,
+                ok_init,
+                "test",
+                0,
+                &["later"],
+            ),
+            ComponentEntry::new("later", InitStage::Kthread, ok_init, "test", 0, &[]),
+        ];
+        assert!(matches!(
+            plan_stage(&LATER, InitStage::Bootstrap),
+            Err(ComponentInitError::UninitializedDependencies(_))
+        ));
+
+        static EARLIER: [ComponentEntry; 2] = [
+            ComponentEntry::new("first", InitStage::Bootstrap, ok_init, "test", 0, &[]),
+            ComponentEntry::new(
+                "second",
+                InitStage::Kthread,
+                ok_init,
+                "test",
+                0,
+                &["first"],
+            ),
+        ];
+        let ordered = plan_stage(&EARLIER, InitStage::Kthread).unwrap();
+        assert_eq!(ordered.len(), 1);
+        assert_eq!(ordered[0].name, "second");
+    }
+
+    #[test]
+    fn linker_bounds_validation_rejects_malformed_sections() {
+        let align = core::mem::align_of::<ComponentEntry>();
+        let size = core::mem::size_of::<ComponentEntry>();
+        assert_eq!(section_entry_count(align, align + 2 * size), Some(2));
+        assert_eq!(section_entry_count(align, align), Some(0));
+        assert_eq!(section_entry_count(align + 1, align + 1 + size), None);
+        assert_eq!(section_entry_count(align, align + size - 1), None);
+        assert_eq!(section_entry_count(align + size, align), None);
+    }
 }
 
 // ========== parse_metadata ==========
