@@ -21,6 +21,25 @@ pub mod scheme {
     pub use kernel_l2_tests::vfs::scheme::*;
 }
 
+pub mod silo {
+    pub fn current_net_namespace_key() -> u32 {
+        0
+    }
+}
+
+pub mod vfs {
+    pub mod netns_scheme {
+        pub fn scheme() -> crate::scheme::DynScheme {
+            alloc::sync::Arc::new(crate::DummyScheme)
+        }
+    }
+    pub mod cgroupfs {
+        pub fn scheme() -> crate::scheme::DynScheme {
+            alloc::sync::Arc::new(crate::DummyScheme)
+        }
+    }
+}
+
 #[path = "../../kernel/src/vfs/mount.rs"]
 mod mount;
 
