@@ -743,7 +743,7 @@ impl Devices {
         Self::new_with_virtio(false)
     }
 
-    fn new_with_virtio(_virtio: bool) -> Self {
+    fn new_with_virtio(virtio: bool) -> Self {
         let mut ioapic = IoApic::new(0);
         ioapic.set_pin(CONSOLE_IRQ_LINE, CONSOLE_IRQ_VECTOR, false);
         ioapic.set_pin(BLK_IRQ_LINE, BLK_IRQ_VECTOR, false);
@@ -771,11 +771,15 @@ impl Devices {
         let rtc_pin = isa_gsi(rtc::IRQ_LINE);
         ioapic.set_pin_mode(rtc_pin, RTC_IRQ_VECTOR, false, true, false);
         ioapic.set_pin_mode(HPET_IRQ_LINE, HPET_IRQ_VECTOR, false, true, false);
-        // The standalone virtio-PCI transport model has no queue-engine
-        // binding. Do not announce those functions by default: the working
-        // devices above use the fixed virtio-MMIO transports, whose notify
-        // writes complete queues and raise interrupt lines.
-        let pci = PciHostBridge::new();
+        // Modern virtio-PCI functions are exposed on bus 0 by default for
+        // full machines, and their queue engine is bound to the same device
+        // models as the legacy virtio-MMIO transports (see `serve_pci_mmio`).
+        let mut pci = PciHostBridge::new();
+        if virtio {
+            let _ = pci.add_virtio(PCI_CONSOLE_SLOT, pci::virtio_device_type::CONSOLE);
+            let _ = pci.add_virtio(PCI_BLK_SLOT, pci::virtio_device_type::BLOCK);
+            let _ = pci.add_virtio(PCI_NET_SLOT, pci::virtio_device_type::NET);
+        }
         Self {
             pic: Pic::new(),
             ioapic,
@@ -2045,7 +2049,7 @@ fn handle_mmio_exit(
     let Some(page) = device_page(gpa) else {
         // A PCI function BAR is not a fixed device page: resolve the translated
         // guest-physical address through the bridge's live placement map.
-        if !serve_pci_mmio(devices, apic, guest, &access, gpa) {
+        if !serve_pci_mmio(devices, apic, view, guest, &access, gpa) {
             return Ok(false);
         }
         guest.set_rip(access.next_rip);
@@ -2108,9 +2112,96 @@ fn serve_hpet(
 /// The access must be naturally aligned for its size: the configuration and
 /// transport windows are made of 32-bit registers, and a misaligned access is
 /// outside the modeled subset (the exit is reported to policy).
+/// Backing device model of a virtio-PCI function on bus 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PciVirtioTarget {
+    Console,
+    Blk,
+    Net,
+}
+
+fn pci_virtio_target(slot: u8) -> Option<PciVirtioTarget> {
+    match slot {
+        PCI_CONSOLE_SLOT => Some(PciVirtioTarget::Console),
+        PCI_BLK_SLOT => Some(PciVirtioTarget::Blk),
+        PCI_NET_SLOT => Some(PciVirtioTarget::Net),
+        _ => None,
+    }
+}
+
+/// Writes one virtio-MMIO register to the backing model.
+fn pci_virtio_reg_write<M: QueueMemory + ?Sized>(
+    devices: &mut Devices,
+    target: PciVirtioTarget,
+    offset: u32,
+    value: u32,
+    memory: &mut M,
+) {
+    match target {
+        PciVirtioTarget::Console => devices.console.write(offset, value, memory),
+        PciVirtioTarget::Blk => devices.blk.write(offset, value, memory),
+        PciVirtioTarget::Net => devices.net.write(offset, value, memory),
+    }
+}
+
+fn pci_virtio_irq_status(devices: &Devices, target: PciVirtioTarget) -> u32 {
+    match target {
+        PciVirtioTarget::Console => devices.console.interrupt_status(),
+        PciVirtioTarget::Blk => devices.blk.interrupt_status(),
+        PciVirtioTarget::Net => devices.net.interrupt_status(),
+    }
+}
+
+/// Mirrors a PCI common-configuration write (modern virtio layout) into the
+/// corresponding virtio-MMIO model so features, queue programming and device
+/// status stay in sync with the queue engine.
+fn mirror_pci_virtio_common<M: QueueMemory + ?Sized>(
+    devices: &mut Devices,
+    target: PciVirtioTarget,
+    offset: u32,
+    value: u32,
+    memory: &mut M,
+) {
+    // Virtio-MMIO register offsets.
+    const DRIVER_FEATURES_SEL: u32 = 0x024;
+    const DRIVER_FEATURES: u32 = 0x020;
+    const STATUS: u32 = 0x070;
+    const QUEUE_SEL: u32 = 0x030;
+    const QUEUE_NUM: u32 = 0x038;
+    const QUEUE_READY: u32 = 0x044;
+    const QUEUE_DESC_LOW: u32 = 0x080;
+    const QUEUE_DESC_HIGH: u32 = 0x084;
+    const QUEUE_AVAIL_LOW: u32 = 0x090;
+    const QUEUE_AVAIL_HIGH: u32 = 0x094;
+    const QUEUE_USED_LOW: u32 = 0x0A0;
+    const QUEUE_USED_HIGH: u32 = 0x0A4;
+    match offset {
+        0x08 => {
+            pci_virtio_reg_write(devices, target, DRIVER_FEATURES_SEL, 0, memory);
+            pci_virtio_reg_write(devices, target, DRIVER_FEATURES, value, memory);
+        }
+        0x0C => {
+            pci_virtio_reg_write(devices, target, DRIVER_FEATURES_SEL, 1, memory);
+            pci_virtio_reg_write(devices, target, DRIVER_FEATURES, value, memory);
+        }
+        0x14 => pci_virtio_reg_write(devices, target, STATUS, value, memory),
+        0x16 => pci_virtio_reg_write(devices, target, QUEUE_SEL, value, memory),
+        0x18 => pci_virtio_reg_write(devices, target, QUEUE_NUM, value, memory),
+        0x1C => pci_virtio_reg_write(devices, target, QUEUE_READY, value, memory),
+        0x20 => pci_virtio_reg_write(devices, target, QUEUE_DESC_LOW, value, memory),
+        0x24 => pci_virtio_reg_write(devices, target, QUEUE_DESC_HIGH, value, memory),
+        0x28 => pci_virtio_reg_write(devices, target, QUEUE_AVAIL_LOW, value, memory),
+        0x2C => pci_virtio_reg_write(devices, target, QUEUE_AVAIL_HIGH, value, memory),
+        0x30 => pci_virtio_reg_write(devices, target, QUEUE_USED_LOW, value, memory),
+        0x34 => pci_virtio_reg_write(devices, target, QUEUE_USED_HIGH, value, memory),
+        _ => {}
+    }
+}
+
 fn serve_pci_mmio(
     devices: &mut Devices,
     apic: &mut LocalApic,
+    view: &mut MemoryView<'_>,
     guest: &mut dyn GuestContext,
     access: &MemoryAccess,
     gpa: u64,
@@ -2122,8 +2213,31 @@ fn serve_pci_mmio(
         let value = access
             .immediate
             .unwrap_or_else(|| guest.gpr(access.register)) as u32;
+        let window = devices
+            .pci
+            .memory_map()
+            .find(gpa)
+            .map(|window| (window.base, window.address.device));
         let handled = devices.pci.mmio_write(gpa, access.size, value);
         if handled {
+            if let Some((base, slot)) = window {
+                if let Some(target) = pci_virtio_target(slot) {
+                    let offset = gpa.saturating_sub(base) as u32;
+                    if offset < u32::from(pci::virtio_window::ISR) {
+                        mirror_pci_virtio_common(devices, target, offset, value, view);
+                    } else if offset >= u32::from(pci::virtio_window::NOTIFY)
+                        && offset < u32::from(pci::virtio_window::DEVICE_CFG)
+                        && access.size == 2
+                    {
+                        let queue = (offset - u32::from(pci::virtio_window::NOTIFY)) / 2;
+                        pci_virtio_reg_write(devices, target, 0x050, queue, view);
+                        let irq = pci_virtio_irq_status(devices, target);
+                        if irq != 0 {
+                            pci_virtio_reg_write(devices, target, 0x064, irq, view);
+                        }
+                    }
+                }
+            }
             for (address, data) in devices.pci.take_pending_msi() {
                 deliver_msi(apic, address, data);
             }
