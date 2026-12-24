@@ -231,6 +231,7 @@ pub mod io_uring {
     pub const IORING_OP_WRITE_FIXED: u8 = 5;
     pub const IORING_OP_POLL_ADD: u8 = 6;
     pub const IORING_OP_POLL_REMOVE: u8 = 7;
+    pub const IORING_OP_SYNC_FILE_RANGE: u8 = 8;
     pub const IORING_OP_SENDMSG: u8 = 9;
     pub const IORING_OP_RECVMSG: u8 = 10;
     pub const IORING_OP_TIMEOUT: u8 = 11;
@@ -239,14 +240,24 @@ pub mod io_uring {
     pub const IORING_OP_ASYNC_CANCEL: u8 = 14;
     pub const IORING_OP_LINK_TIMEOUT: u8 = 15;
     pub const IORING_OP_CONNECT: u8 = 16;
+    pub const IORING_OP_FALLOCATE: u8 = 17;
     pub const IORING_OP_OPENAT: u8 = 18;
     pub const IORING_OP_CLOSE: u8 = 19;
+    pub const IORING_OP_FILES_UPDATE: u8 = 20;
     pub const IORING_OP_STATX: u8 = 21;
     pub const IORING_OP_READ: u8 = 22;
     pub const IORING_OP_WRITE: u8 = 23;
+    pub const IORING_OP_FADVISE: u8 = 24;
+    pub const IORING_OP_MADVISE: u8 = 25;
     pub const IORING_OP_SEND: u8 = 26;
     pub const IORING_OP_RECV: u8 = 27;
     pub const IORING_OP_OPENAT2: u8 = 28;
+    pub const IORING_OP_SPLICE: u8 = 30;
+    pub const IORING_OP_TEE: u8 = 33;
+    pub const IORING_OP_SHUTDOWN: u8 = 34;
+
+    pub const SPLICE_F_FD_IN_FIXED: u32 = 1 << 31;
+    pub const IORING_REGISTER_FILES_SKIP: i32 = -2;
 }
 
 /// Map a Linux x86_64 syscall name (as used in OCI seccomp profiles) to its

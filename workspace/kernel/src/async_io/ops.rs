@@ -117,8 +117,10 @@ pub struct AsyncSqe {
     pub buf_index: u16,
     /// Personality / capability context (Linux SQE offset 42).
     pub personality: u16,
+    /// Splice input fd / file index (Linux SQE offset 44).
+    pub splice_fd_in: u32,
     /// Padding to 64 bytes (cache-line aligned).
-    pub _pad: [u8; 20],
+    pub _pad: [u8; 16],
 }
 
 // Compile-time size check : must be exactly 64 bytes.
