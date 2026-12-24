@@ -46,6 +46,7 @@ use nic_buffers::{DmaAllocator, DmaRegion};
 /// device domain and returns the IOVA in [`DmaRegion::device_addr`].  When
 /// translation is inactive it behaves exactly as before and returns the
 /// physical address.
+#[derive(Clone)]
 pub struct KernelDma {
     domain: Option<Arc<Domain>>,
 }
@@ -82,7 +83,16 @@ impl KernelDma {
 impl DmaAllocator for KernelDma {
     /// Allocates a physically contiguous DMA region of at least `size` bytes.
     fn alloc_dma(&self, size: usize) -> Result<DmaRegion, nic_buffers::DmaAllocError> {
-        let pages = (size + 4095) / 4096;
+        if size == 0 {
+            return Err(nic_buffers::DmaAllocError);
+        }
+        let pages = size
+            .checked_add(4095)
+            .ok_or(nic_buffers::DmaAllocError)?
+            / 4096;
+        if pages == 0 || pages > (1usize << 20) {
+            return Err(nic_buffers::DmaAllocError);
+        }
         let order = pages.next_power_of_two().trailing_zeros() as u8;
         let frame = crate::sync::with_irqs_disabled(|token| {
             crate::memory::allocate_phys_contiguous(token, order)
@@ -90,7 +100,7 @@ impl DmaAllocator for KernelDma {
         .map_err(|_| nic_buffers::DmaAllocError)?;
         let phys = frame.start_address.as_u64();
         let virt = memory::phys_to_virt(phys) as *mut u8;
-        let size = pages * 4096;
+        let size = pages.checked_mul(4096).ok_or(nic_buffers::DmaAllocError)?;
         let (iova, domain_id) = self.map(phys, size);
         Ok(DmaRegion {
             phys,
@@ -193,8 +203,24 @@ pub fn probe_e1000_pci(device_ids: &[u16]) -> Option<ProbeResult> {
                 continue;
             }
         };
+        if mmio_phys == 0
+            || mmio_phys & 0xFFF != 0
+            || mmio_phys.checked_add(0x2_0000).is_none()
+        {
+            log::error!(
+                "e1000-family: invalid MMIO BAR {:#x} for {:04x}:{:04x}",
+                mmio_phys,
+                pci_dev.vendor_id,
+                pci_dev.device_id
+            );
+            continue;
+        }
 
         memory::paging::ensure_identity_map_range(mmio_phys, 0x2_0000);
+        if !memory::paging::is_hhdm_range_mapped_now(mmio_phys, 0x2_0000) {
+            log::error!("e1000-family: MMIO range not mapped at {:#x}", mmio_phys);
+            continue;
+        }
         let mmio_virt = memory::phys_to_virt(mmio_phys);
         let mmio_page_phys = mmio_phys & !0xFFF;
         let mmio_page_virt = mmio_virt & !0xFFF;
@@ -237,6 +263,7 @@ pub struct KernelE1000Adapter {
     mac: [u8; 6],
     name: &'static str,
     sbdf: Sbdf,
+    dma: KernelDma,
     epoch: core::sync::atomic::AtomicU32,
 }
 
@@ -244,11 +271,13 @@ impl KernelE1000Adapter {
     /// Wrap an initialised `E1000Nic` and produce an `Arc<dyn NetworkDevice>`.
     pub fn new(nic: E1000Nic, driver_name: &'static str, sbdf: Sbdf) -> Arc<Self> {
         let mac = nic.mac_address();
+        let dma = KernelDma::for_sbdf(sbdf);
         Arc::new(Self {
             inner: SpinLock::new(nic),
             mac,
             name: driver_name,
             sbdf,
+            dma,
             epoch: core::sync::atomic::AtomicU32::new(1),
         })
     }
@@ -282,7 +311,7 @@ impl NetworkDevice for KernelE1000Adapter {
     fn poll(&self) {
         let mut nic = self.inner.lock();
         nic.check_link();
-        nic.watchdog_tick(&KernelDma::for_sbdf(self.sbdf));
+        nic.watchdog_tick(&self.dma);
     }
 
     fn features(&self) -> u64 {
@@ -313,14 +342,14 @@ impl NetworkDevice for KernelE1000Adapter {
     }
 
     fn resume(&self) -> Result<(), NetError> {
-        self.inner.lock().reset(&KernelDma::for_sbdf(self.sbdf));
+        self.inner.lock().reset(&self.dma);
         self.epoch
             .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
         Ok(())
     }
 
     fn reset(&self) -> Result<(), NetError> {
-        self.inner.lock().reset(&KernelDma::for_sbdf(self.sbdf));
+        self.inner.lock().reset(&self.dma);
         self.epoch
             .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
         Ok(())

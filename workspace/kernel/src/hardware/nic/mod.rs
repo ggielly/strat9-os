@@ -404,6 +404,11 @@ pub fn unregister_device(resource: usize) -> bool {
         }
     };
     if let Some(entry) = removed {
+        if NIC_RESOURCE.load(core::sync::atomic::Ordering::Acquire) == resource {
+            *NIC_DEVICE.lock() = None;
+            NIC_RESOURCE.store(0, core::sync::atomic::Ordering::Release);
+            NIC_IRQ_LINE.store(0xFF, core::sync::atomic::Ordering::Relaxed);
+        }
         hotplug::push(hotplug::DeviceEvent::new(
             strat9_abi::net::event::DEVICE_REMOVE,
             resource as u64,
