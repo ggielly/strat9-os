@@ -45,6 +45,7 @@ use crate::{
     memory::frame::{FrameAllocOptions, FramePurpose, PhysFrame},
     process::{kthread, scheduler::ticks, sleep_current_task_ticks, TaskId},
     s9vm::{
+        ap_sched::AutoSched,
         apic::LocalApic,
         apicv::{Apicv, PostOutcome},
         backend::{HwVcpu, VcpuOps},
@@ -778,6 +779,8 @@ pub struct VcpuSlot {
     smp_startup_pending: Option<u8>,
     /// Per-vCPU APICv state (virtual-APIC page, posted-interrupt descriptor).
     apicv: Apicv,
+    /// Autonomous AP scheduling state (STARTUP -> run loop, HLT parking).
+    auto_sched: AutoSched,
     /// Lock-free per-vCPU shutdown observation by the RUN loop.
     stop: Arc<AtomicBool>,
     /// Kernel task driving this vCPU (created with the vCPU).
@@ -1088,6 +1091,7 @@ fn new_vcpu_slot(id: u64, apic_id: u32) -> VcpuSlot {
         smp_init_pending: false,
         smp_startup_pending: None,
         apicv: Apicv::new(apic_id as u8),
+        auto_sched: AutoSched::disabled(),
         stop: Arc::new(AtomicBool::new(false)),
         task: None,
         creating: false,
@@ -1930,6 +1934,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
         current_apic,
         control,
         stop,
+        auto_engine,
     ) = {
         let mut worlds = WORLDS.lock();
         let world = vcpu_world_mut(&mut worlds, vcpu_id).ok_or(RunError::UnknownVcpu)?;
@@ -1963,6 +1968,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
             current_apic,
             Arc::clone(&world.control),
             Arc::clone(&slot.stop),
+            slot.auto_sched.is_autonomous(),
         )
     };
     let mut registry = RunRegistryGuard {
@@ -1978,6 +1984,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
     let mut stats = WorldStats::default();
     let mut handler_timing = ExitLatencyHistogram::default();
     let mut resumed = false;
+    let mut suppress_halt = false;
     let mut hardware = match registry.hardware.take() {
         Some(existing) => {
             resumed = existing.entered();
@@ -2429,6 +2436,12 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
                         continue;
                     }
 
+                    if class == ExitClass::Halt && auto_engine {
+                        // Autonomous AP idle: absorb HLT without publishing a
+                        // policy exit; the task parks until an interrupt.
+                        suppress_halt = true;
+                        break;
+                    }
                     stats.policy_exits += 1;
                     if class == ExitClass::EptViolation {
                         log::warn!(
@@ -2495,7 +2508,22 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
     // Registers and hardware are now back in the registry: the exit event can
     // be published without racing the run's own state commit.
     drop(registry);
+    if suppress_halt {
+        let mut worlds = WORLDS.lock();
+        if let Some((world, index)) = locate_slot(&mut worlds, vcpu_id) {
+            let slot = &mut world.vcpus[index];
+            slot.auto_sched.on_halt();
+        }
+        return result;
+    }
     if let Some(event) = policy_event {
+        if auto_engine {
+            let mut worlds = WORLDS.lock();
+            if let Some((world, index)) = locate_slot(&mut worlds, vcpu_id) {
+                let slot = &mut world.vcpus[index];
+                slot.auto_sched.on_policy_exit();
+            }
+        }
         let pushed = {
             let mut runtime_guard = runtime.lock();
             let pushed = runtime_guard.exits.push(event);
@@ -2622,6 +2650,17 @@ fn deliver_guest_ipi(world_id: u64, source_vcpu: u64, icr_low: u32, icr_high: u3
         };
         for action in actions.iter() {
             match action {
+                IpiAction::Inject { target, .. } => {
+                    if let Some(slot) = world
+                        .vcpus
+                        .iter_mut()
+                        .find(|slot| slot.apic_id as u8 == target)
+                    {
+                        if slot.auto_sched.on_interrupt() {
+                            wakes.push(Arc::clone(&slot.run_wait));
+                        }
+                    }
+                }
                 IpiAction::Nmi { target } => {
                     if let Some(slot) = world
                         .vcpus
@@ -2629,6 +2668,9 @@ fn deliver_guest_ipi(world_id: u64, source_vcpu: u64, icr_low: u32, icr_high: u3
                         .find(|slot| slot.apic_id as u8 == target)
                     {
                         slot.pending_nmi = true;
+                        if slot.auto_sched.on_interrupt() {
+                            wakes.push(Arc::clone(&slot.run_wait));
+                        }
                     }
                 }
                 IpiAction::Init {
@@ -2640,6 +2682,7 @@ fn deliver_guest_ipi(world_id: u64, source_vcpu: u64, icr_low: u32, icr_high: u3
                         .iter_mut()
                         .find(|slot| slot.apic_id as u8 == target)
                     {
+                        slot.auto_sched.init();
                         slot.smp_init_pending = true;
                         slot.smp_startup_pending = None;
                         if !slot.in_guest && !slot.run_in_flight {
@@ -2653,20 +2696,13 @@ fn deliver_guest_ipi(world_id: u64, source_vcpu: u64, icr_low: u32, icr_high: u3
                         .iter_mut()
                         .find(|slot| slot.apic_id as u8 == target)
                     {
+                        slot.auto_sched.start();
                         slot.smp_startup_pending = Some(vector);
                         if !slot.in_guest && !slot.run_in_flight {
                             apply_pending_smp(slot);
-                            if slot.task.is_some()
-                                && run_request_available(
-                                    slot.run_in_flight,
-                                    slot.run_requested,
-                                    slot.run_done,
-                                )
-                            {
-                                slot.run_in_flight = true;
-                                slot.run_requested = true;
-                                wakes.push(Arc::clone(&slot.run_wait));
-                            }
+                        }
+                        if slot.task.is_some() {
+                            wakes.push(Arc::clone(&slot.run_wait));
                         }
                     }
                 }
@@ -4442,42 +4478,110 @@ fn destroy_vcpu_inner(vcpu_id: u64, deadline: Option<u64>) -> Result<(), VcpuReg
     }
 }
 
+/// Why the vCPU task is about to enter the guest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunClaim {
+    /// Autonomous AP run claimed from the STARTUP-driven state machine.
+    Auto,
+    /// Policy `RUN` request (existing protocol with `run_done`/`run_result`).
+    Policy,
+}
+
+/// Result of one non-blocking scheduling check for a vCPU task.
+enum PollClaim {
+    Exit,
+    Ready(RunClaim),
+    NotReady { poll: bool },
+}
+
+/// Evaluates one vCPU's scheduling state under the registry lock.
+fn poll_vcpu_run(vcpu_id: u64) -> PollClaim {
+    let mut worlds = WORLDS.lock();
+    let Some((world, index)) = locate_slot(&mut worlds, vcpu_id) else {
+        return PollClaim::Exit;
+    };
+    let slot = &mut world.vcpus[index];
+    if slot.shutdown {
+        return PollClaim::Exit;
+    }
+    if slot.auto_sched.should_auto_run() {
+        slot.run_requested = false;
+        slot.auto_sched.begin_run();
+        return PollClaim::Ready(RunClaim::Auto);
+    }
+    if slot.run_requested {
+        slot.run_requested = false;
+        return PollClaim::Ready(RunClaim::Policy);
+    }
+    if slot.auto_sched.pending_halt() {
+        let pending = slot.pending_nmi || slot.apic.lock().pending_vector().is_some();
+        if pending && slot.auto_sched.on_interrupt() {
+            slot.auto_sched.begin_run();
+            return PollClaim::Ready(RunClaim::Auto);
+        }
+        return PollClaim::NotReady { poll: true };
+    }
+    PollClaim::NotReady { poll: false }
+}
+
+/// Sleeps until the vCPU can run (autonomous AP or policy request) or must
+/// exit. Autonomous halted APs use a short polling deadline so an interrupt
+/// injected by a path without a vCPU wake-up is still observed.
+fn vcpu_wait_next_run(vcpu_id: u64) -> Option<RunClaim> {
+    loop {
+        let run_wait = {
+            let mut worlds = WORLDS.lock();
+            let Some((world, index)) = locate_slot(&mut worlds, vcpu_id) else {
+                return None;
+            };
+            Arc::clone(&world.vcpus[index].run_wait)
+        };
+        match poll_vcpu_run(vcpu_id) {
+            PollClaim::Exit => return None,
+            PollClaim::Ready(claim) => return Some(claim),
+            PollClaim::NotReady { poll } => {
+                if poll {
+                    let deadline =
+                        crate::process::scheduler::now_ns().saturating_add(1_000_000);
+                    match run_wait.wait_until_deadline(Some(deadline), || match poll_vcpu_run(vcpu_id)
+                    {
+                        PollClaim::Exit => Some(None),
+                        PollClaim::Ready(claim) => Some(Some(claim)),
+                        PollClaim::NotReady { .. } => None,
+                    }) {
+                        Some(Some(claim)) => return Some(claim),
+                        Some(None) => return None,
+                        None => continue,
+                    }
+                } else {
+                    match run_wait.wait_until(|| match poll_vcpu_run(vcpu_id) {
+                        PollClaim::Exit => Some(None),
+                        PollClaim::Ready(claim) => Some(Some(claim)),
+                        PollClaim::NotReady { .. } => None,
+                    }) {
+                        Some(claim) => return Some(claim),
+                        None => return None,
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Body of a vCPU's kernel task: waits for `RUN` requests, runs the guest
 /// until the next policy exit, publishes the event then waits again.
+///
+/// Autonomous APs (STARTUP accepted) skip the policy request path: their task
+/// loops while [`AutoSched::should_auto_run`] is true, parks on absorbed HLT
+/// exits and resumes when an interrupt/NMI wakes them, and waits for policy
+/// completion after any other policy exit.
 fn vcpu_task_main(world_id: u64, vcpu_id: u64) {
     let _ = world_id;
     'run: loop {
-        // Sleeps until a RUN request (or a shutdown) is posted. The wake-up is
-        // sent by `request_run*`/`destroy*` through `run_wait`, so an idle
-        // vCPU does not burn a core. The condition is re-evaluated under the
-        // registry lock, which closes the wake-up/check race.
-        let shutdown = {
-            let run_wait = {
-                let mut worlds = WORLDS.lock();
-                let Some((world, index)) = locate_slot(&mut worlds, vcpu_id) else {
-                    return;
-                };
-                Arc::clone(&world.vcpus[index].run_wait)
-            };
-            run_wait.wait_until(|| {
-                let mut worlds = WORLDS.lock();
-                let Some((world, index)) = locate_slot(&mut worlds, vcpu_id) else {
-                    return Some(true);
-                };
-                let slot = &mut world.vcpus[index];
-                if slot.shutdown {
-                    Some(true)
-                } else if slot.run_requested {
-                    slot.run_requested = false;
-                    Some(false)
-                } else {
-                    None
-                }
-            })
+        let claim = match vcpu_wait_next_run(vcpu_id) {
+            Some(claim) => claim,
+            None => break 'run,
         };
-        if shutdown {
-            break 'run;
-        }
 
         {
             let mut worlds = WORLDS.lock();
@@ -4487,20 +4591,36 @@ fn vcpu_task_main(world_id: u64, vcpu_id: u64) {
         }
         let result = execute_one_run(vcpu_id);
 
-        let done_wait = {
-            let mut worlds = WORLDS.lock();
-            let Some((world, index)) = locate_slot(&mut worlds, vcpu_id) else {
-                return;
-            };
-            let slot = &mut world.vcpus[index];
-            slot.in_guest = false;
-            slot.runs = slot.runs.saturating_add(1);
-            slot.run_done = true;
-            slot.run_in_flight = false;
-            slot.run_result = Some(result);
-            Arc::clone(&slot.done_wait)
-        };
-        done_wait.wake_all();
+        match claim {
+            RunClaim::Policy => {
+                let done_wait = {
+                    let mut worlds = WORLDS.lock();
+                    let Some((world, index)) = locate_slot(&mut worlds, vcpu_id) else {
+                        return;
+                    };
+                    let slot = &mut world.vcpus[index];
+                    slot.in_guest = false;
+                    slot.runs = slot.runs.saturating_add(1);
+                    slot.run_done = true;
+                    slot.run_in_flight = false;
+                    slot.run_result = Some(result);
+                    Arc::clone(&slot.done_wait)
+                };
+                done_wait.wake_all();
+            }
+            RunClaim::Auto => {
+                let mut worlds = WORLDS.lock();
+                let Some((world, index)) = locate_slot(&mut worlds, vcpu_id) else {
+                    return;
+                };
+                let slot = &mut world.vcpus[index];
+                slot.in_guest = false;
+                slot.runs = slot.runs.saturating_add(1);
+                if result.is_err() {
+                    slot.auto_sched.on_error();
+                }
+            }
+        }
     }
     cleanup_vcpu(vcpu_id);
 }
@@ -4816,15 +4936,25 @@ pub fn wait_exit(vcpu_id: u64, timeout_ns: u64) -> Result<bool, VcpuRegistryErro
 /// after emulation (EPT violations, MMIO). Only the software register block is
 /// updated: the next `RUN` rebuilds the guest state from it.
 pub fn complete_exit(vcpu_id: u64, value: u64, advance: u64) -> Result<(), VcpuRegistryError> {
-    let mut worlds = WORLDS.lock();
-    let world = vcpu_world_mut(&mut worlds, vcpu_id).ok_or(VcpuRegistryError::Unknown)?;
-    let slot = world
-        .vcpus
-        .iter_mut()
-        .find(|slot| slot.id == vcpu_id)
-        .ok_or(VcpuRegistryError::Unknown)?;
-    slot.regs.rax = value;
-    slot.regs.rip = slot.regs.rip.wrapping_add(advance);
+    let wake = {
+        let mut worlds = WORLDS.lock();
+        let world = vcpu_world_mut(&mut worlds, vcpu_id).ok_or(VcpuRegistryError::Unknown)?;
+        let slot = world
+            .vcpus
+            .iter_mut()
+            .find(|slot| slot.id == vcpu_id)
+            .ok_or(VcpuRegistryError::Unknown)?;
+        slot.regs.rax = value;
+        slot.regs.rip = slot.regs.rip.wrapping_add(advance);
+        if slot.auto_sched.complete_policy() {
+            Some(Arc::clone(&slot.run_wait))
+        } else {
+            None
+        }
+    };
+    if let Some(wake) = wake {
+        wake.wake_all();
+    }
     Ok(())
 }
 
@@ -4834,31 +4964,51 @@ pub fn complete_exit(vcpu_id: u64, value: u64, advance: u64) -> Result<(), VcpuR
 /// "VM-entry interruption information" field at the next `run_vcpu`. Returns
 /// `Unknown` if the vCPU does not exist.
 pub fn inject_irq(vcpu_id: u64, vector: u8) -> Result<(), VcpuRegistryError> {
-    let mut worlds = WORLDS.lock();
-    let world = vcpu_world_mut(&mut worlds, vcpu_id).ok_or(VcpuRegistryError::Unknown)?;
-    let slot = world
-        .vcpus
-        .iter_mut()
-        .find(|slot| slot.id == vcpu_id)
-        .ok_or(VcpuRegistryError::Unknown)?;
-    // The local APIC is the single delivery path: the vector waits in the IRR
-    // until the guest is interruptible (the execution loop injects it and
-    // arms the interrupt window when needed).
-    slot.apic.lock().inject(vector);
+    let wake = {
+        let mut worlds = WORLDS.lock();
+        let world = vcpu_world_mut(&mut worlds, vcpu_id).ok_or(VcpuRegistryError::Unknown)?;
+        let slot = world
+            .vcpus
+            .iter_mut()
+            .find(|slot| slot.id == vcpu_id)
+            .ok_or(VcpuRegistryError::Unknown)?;
+        // The local APIC is the single delivery path: the vector waits in the
+        // IRR until the guest is interruptible (the execution loop injects it
+        // and arms the interrupt window when needed).
+        slot.apic.lock().inject(vector);
+        if slot.auto_sched.on_interrupt() {
+            Some(Arc::clone(&slot.run_wait))
+        } else {
+            None
+        }
+    };
+    if let Some(wake) = wake {
+        wake.wake_all();
+    }
     Ok(())
 }
 
 /// Schedules the injection of an NMI into a vCPU (delivered at the next
 /// `RUN`).
 pub fn inject_nmi(vcpu_id: u64) -> Result<(), VcpuRegistryError> {
-    let mut worlds = WORLDS.lock();
-    let world = vcpu_world_mut(&mut worlds, vcpu_id).ok_or(VcpuRegistryError::Unknown)?;
-    let slot = world
-        .vcpus
-        .iter_mut()
-        .find(|slot| slot.id == vcpu_id)
-        .ok_or(VcpuRegistryError::Unknown)?;
-    slot.pending_nmi = true;
+    let wake = {
+        let mut worlds = WORLDS.lock();
+        let world = vcpu_world_mut(&mut worlds, vcpu_id).ok_or(VcpuRegistryError::Unknown)?;
+        let slot = world
+            .vcpus
+            .iter_mut()
+            .find(|slot| slot.id == vcpu_id)
+            .ok_or(VcpuRegistryError::Unknown)?;
+        slot.pending_nmi = true;
+        if slot.auto_sched.on_interrupt() {
+            Some(Arc::clone(&slot.run_wait))
+        } else {
+            None
+        }
+    };
+    if let Some(wake) = wake {
+        wake.wake_all();
+    }
     Ok(())
 }
 
@@ -4869,26 +5019,39 @@ pub fn inject_nmi(vcpu_id: u64) -> Result<(), VcpuRegistryError> {
 /// the number of vectors moved (0 for an already-pending/rejected vector) or
 /// `None` when the vCPU does not exist.
 pub fn post_interrupt(vcpu_id: u64, vector: u8) -> Option<u32> {
-    let mut worlds = WORLDS.lock();
-    let world = vcpu_world_mut(&mut worlds, vcpu_id)?;
-    let slot = world
-        .vcpus
-        .iter_mut()
-        .find(|slot| slot.id == vcpu_id)?;
-    let outcome = slot.apicv.post_interrupt(vector);
-    if matches!(outcome, PostOutcome::Rejected) {
-        return Some(0);
-    }
-    let notification = slot.apicv.posted.notification_vector;
-    let moved = slot.apicv.handle_notification(notification);
-    let bitmap = slot.apicv.drain_virtual_irr();
-    let mut apic = slot.apic.lock();
-    for (word_index, mut bits) in bitmap.into_iter().enumerate() {
-        while bits != 0 {
-            let bit = bits.trailing_zeros() as u8;
-            bits &= bits - 1;
-            apic.inject((word_index as u8) * 32 + bit);
+    let (moved, wake) = {
+        let mut worlds = WORLDS.lock();
+        let world = vcpu_world_mut(&mut worlds, vcpu_id)?;
+        let slot = world
+            .vcpus
+            .iter_mut()
+            .find(|slot| slot.id == vcpu_id)?;
+        let outcome = slot.apicv.post_interrupt(vector);
+        if matches!(outcome, PostOutcome::Rejected) {
+            return Some(0);
         }
+        let notification = slot.apicv.posted.notification_vector;
+        let moved = slot.apicv.handle_notification(notification);
+        let bitmap = slot.apicv.drain_virtual_irr();
+        {
+            let mut apic = slot.apic.lock();
+            for (word_index, mut bits) in bitmap.into_iter().enumerate() {
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as u8;
+                    bits &= bits - 1;
+                    apic.inject((word_index as u8) * 32 + bit);
+                }
+            }
+        }
+        let wake = if moved > 0 && slot.auto_sched.on_interrupt() {
+            Some(Arc::clone(&slot.run_wait))
+        } else {
+            None
+        };
+        (moved, wake)
+    };
+    if let Some(wake) = wake {
+        wake.wake_all();
     }
     Some(moved)
 }
@@ -5198,6 +5361,7 @@ pub fn restore_snapshot(world_id: u64, bytes: &[u8]) -> Result<u32, SnapshotRest
         slot.smp_init_pending = snap_vcpu.smp_init_pending;
         slot.smp_startup_pending = snap_vcpu.smp_startup_pending;
         slot.apicv = Apicv::new(slot.apic_id as u8);
+        slot.auto_sched = AutoSched::disabled();
         *slot.apic.lock() = snap_vcpu.restore_apic();
     }
     // Apply guest memory bytes (ranges were validated above).
