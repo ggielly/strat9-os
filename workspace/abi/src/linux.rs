@@ -95,6 +95,9 @@ pub mod nr {
     pub const FLOCK: u64 = 73;
     pub const FSYNC: u64 = 74;
     pub const FDATASYNC: u64 = 75;
+    pub const SPLICE: u64 = 275;
+    pub const TEE: u64 = 276;
+    pub const FALLOCATE: u64 = 285;
     pub const TRUNCATE: u64 = 76;
     pub const FTRUNCATE: u64 = 77;
     pub const GETDENTS: u64 = 78;
@@ -787,6 +790,19 @@ pub struct LinuxTimeVal {
 }
 
 /// Flags accepted by `SYS_STATX` (Linux `AT_*` subset).
+/// `fallocate(2)` mode flags (Linux x86_64).
+pub const FALLOC_FL_KEEP_SIZE: u32 = 0x01;
+pub const FALLOC_FL_PUNCH_HOLE: u32 = 0x02;
+pub const FALLOC_FL_COLLAPSE_RANGE: u32 = 0x08;
+pub const FALLOC_FL_ZERO_RANGE: u32 = 0x10;
+pub const FALLOC_FL_INSERT_RANGE: u32 = 0x20;
+pub const FALLOC_FL_UNSHARE_RANGE: u32 = 0x40;
+/// `splice(2)`/`tee(2)` flags.
+pub const SPLICE_F_MOVE: u32 = 0x01;
+pub const SPLICE_F_NONBLOCK: u32 = 0x02;
+pub const SPLICE_F_MORE: u32 = 0x04;
+pub const SPLICE_F_GIFT: u32 = 0x08;
+
 pub const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 pub const AT_EMPTY_PATH: u64 = 0x1000;
 /// `stx_mask` bits: type/mode/nlink/uid/gid/atime/mtime/ctime/ino/size/blocks.
