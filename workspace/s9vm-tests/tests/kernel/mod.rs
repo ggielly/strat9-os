@@ -5,6 +5,8 @@
 
 #[path = "../../../kernel/src/s9vm/virtio.rs"]
 pub mod virtio;
+#[path = "../../../kernel/src/s9vm/virtio_balloon.rs"]
+pub mod virtio_balloon;
 #[path = "../../../kernel/src/s9vm/virtio_blk.rs"]
 pub mod virtio_blk;
 #[path = "../../../kernel/src/s9vm/virtio_console.rs"]
