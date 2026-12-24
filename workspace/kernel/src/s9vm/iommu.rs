@@ -339,6 +339,9 @@ pub struct IommuModel {
     /// Context table: device -> domain. A device is bound to at most one
     /// domain at a time.
     devices: BTreeMap<DeviceId, DomainId>,
+    /// Devices in IOMMU passthrough (identity translation) mode with the
+    /// device-visible permissions.
+    passthrough: BTreeMap<DeviceId, Perms>,
     next_domain_id: u32,
     stats: IommuStats,
 }
@@ -389,14 +392,55 @@ impl IommuModel {
         if !self.domains.contains_key(&domain) {
             return Err(IommuError::UnknownDomain);
         }
-        if self.devices.contains_key(&device) {
+        if self.devices.contains_key(&device) || self.passthrough.contains_key(&device) {
             return Err(IommuError::AlreadyBound);
         }
-        if self.devices.len() >= MAX_DEVICES {
+        if self.devices.len() + self.passthrough.len() >= MAX_DEVICES {
             return Err(IommuError::QuotaExceeded);
         }
         self.devices.insert(device, domain);
         Ok(())
+    }
+
+    /// Enables IOMMU passthrough for `device`: the device bypasses domain
+    /// translation and every device-visible address below [`MAX_ADDRESS`] is
+    /// identity-translated, subject to `perms`.
+    ///
+    /// A device already bound to a domain (or already in passthrough mode) is
+    /// refused with [`IommuError::AlreadyBound`].
+    pub fn enable_passthrough(
+        &mut self,
+        device: DeviceId,
+        perms: Perms,
+    ) -> Result<(), IommuError> {
+        if self.devices.contains_key(&device) || self.passthrough.contains_key(&device) {
+            return Err(IommuError::AlreadyBound);
+        }
+        if self.devices.len() + self.passthrough.len() >= MAX_DEVICES {
+            return Err(IommuError::QuotaExceeded);
+        }
+        self.passthrough.insert(device, perms);
+        Ok(())
+    }
+
+    /// Disables passthrough for `device`. Returns `true` when it was enabled.
+    pub fn disable_passthrough(&mut self, device: DeviceId) -> bool {
+        self.passthrough.remove(&device).is_some()
+    }
+
+    /// True when `device` is in passthrough mode.
+    pub fn is_passthrough(&self, device: DeviceId) -> bool {
+        self.passthrough.contains_key(&device)
+    }
+
+    /// Permissions granted to a passthrough device, if enabled.
+    pub fn passthrough_perms(&self, device: DeviceId) -> Option<Perms> {
+        self.passthrough.get(&device).copied()
+    }
+
+    /// Number of devices in passthrough mode.
+    pub fn passthrough_count(&self) -> usize {
+        self.passthrough.len()
     }
 
     /// Removes a context-table entry. Returns `true` when the device was
@@ -410,9 +454,9 @@ impl IommuModel {
         self.devices.get(&device).copied()
     }
 
-    /// Number of bound devices.
+    /// Number of bound devices (context-table and passthrough).
     pub fn device_count(&self) -> usize {
-        self.devices.len()
+        self.devices.len() + self.passthrough.len()
     }
 
     /// Destroys a domain and every device binding that points to it.
@@ -439,6 +483,7 @@ impl IommuModel {
     pub fn destroy(&mut self) {
         self.domains.clear();
         self.devices.clear();
+        self.passthrough.clear();
         self.next_domain_id = 0;
         self.stats = IommuStats::default();
     }
@@ -628,6 +673,14 @@ impl IommuModel {
     /// Like [`Self::translate`], permissions are not checked; use
     /// [`Self::translate_device_access`] for a permission-checked variant.
     pub fn translate_device(&mut self, device: DeviceId, gpa: u64) -> Option<u64> {
+        if self.passthrough.contains_key(&device) {
+            if gpa >= MAX_ADDRESS {
+                self.stats.note_fault();
+                return None;
+            }
+            self.stats.note_translation();
+            return Some(gpa);
+        }
         let domain = match self.devices.get(&device).copied() {
             Some(domain) if self.domains.contains_key(&domain) => domain,
             _ => {
@@ -649,6 +702,14 @@ impl IommuModel {
         gpa: u64,
         access: Access,
     ) -> Option<u64> {
+        if let Some(perms) = self.passthrough.get(&device).copied() {
+            if gpa >= MAX_ADDRESS || !access.allowed_by(perms) {
+                self.stats.note_fault();
+                return None;
+            }
+            self.stats.note_translation();
+            return Some(gpa);
+        }
         let domain = match self.devices.get(&device).copied() {
             Some(domain) if self.domains.contains_key(&domain) => domain,
             _ => {
@@ -668,6 +729,18 @@ impl IommuModel {
         device: DeviceId,
         gpa: u64,
     ) -> Option<IommuTranslation> {
+        if let Some(perms) = self.passthrough.get(&device).copied() {
+            if gpa >= MAX_ADDRESS {
+                self.stats.note_fault();
+                return None;
+            }
+            self.stats.note_translation();
+            return Some(IommuTranslation {
+                hpa: gpa,
+                size: LeafSize::Page4K,
+                perms,
+            });
+        }
         let domain = match self.devices.get(&device).copied() {
             Some(domain) if self.domains.contains_key(&domain) => domain,
             _ => {
@@ -741,6 +814,9 @@ impl IommuModel {
     /// Returns `None` for an unbound device or a stale binding to a destroyed
     /// domain. The snapshot is identical to querying that domain directly.
     pub fn entries_for_device(&self, device: DeviceId) -> Option<Vec<IommuEntry>> {
+        if self.passthrough.contains_key(&device) {
+            return Some(Vec::new());
+        }
         let domain = self.devices.get(&device).copied()?;
         self.entries(domain)
     }

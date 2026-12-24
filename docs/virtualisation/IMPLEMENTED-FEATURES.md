@@ -78,6 +78,20 @@
   APIC 20, mélange d'entropie hôte par monde, pilote invité `virtio_rng::fill`
   et marqueurs `Q`/`q` dans le noyau invité. Test de contrat hôte et
   compilation noyau/invité vérifiés.
+- **Passthrough IOMMU** : le modèle noyau pur `s9vm/iommu.rs` gère désormais
+  des dispositifs en mode passthrough explicite (`enable_passthrough`,
+  `disable_passthrough`, `is_passthrough`, `passthrough_perms`,
+  `passthrough_count`) : traduction identité dans la plage 48 bits avec
+  contrôle des permissions lecture/écriture/exécution, sans repli implicite
+  pour les dispositifs liés à un domaine, et exclusion mutuelle avec la table
+  de contextes (`AlreadyBound` dans les deux sens). Les opérations de
+  traduction par dispositif (`translate_device`, `translate_device_access`,
+  `translate_device_entry`) couvrent le passthrough ; `destroy` et
+  `device_count` tiennent compte de ces dispositifs. Intégration monde/syscall :
+  `vm::iommu_set_passthrough`, `SYS_VMM_IOMMU_PASSTHROUGH` (598) et
+  `VmmIommuPassthrough` (24 octets, flags `ENABLE`, permissions 1..=7, monde
+  arrêté requis). Tests L2 `s9vm_iommu` : traduction identité et permissions,
+  refus croisés domaine/passthrough, désactivation et destruction.
 - **APICv et posted interrupts** : module noyau pur `s9vm/apicv.rs`
   modélisant la page APIC virtuelle de 4 Kio (`VirtualApic` : ID/VERSION/TPR/PPR/
   SVR/LDR/DFR, IRR/ISR/TMR, livraison virtuelle `VIRR -> VISR` selon la
