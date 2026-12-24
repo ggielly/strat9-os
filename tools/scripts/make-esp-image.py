@@ -19,6 +19,7 @@ import argparse
 import os
 import struct
 import sys
+import tempfile
 
 SECTOR = 512
 PART_START_LBA = 2048
@@ -31,6 +32,42 @@ FAT_ENTRIES_PER_SECTOR = SECTOR // 4
 FAT_DATE = ((2026 - 1980) << 9) | (1 << 5) | 1
 FAT_TIME = 0
 SHORT_OK = set("$%'-_@~`!(){}^#&")
+MIN_FAT32_CLUSTERS = 65525
+MAX_FAT32_CLUSTERS = 0x0FFFFFF5
+MAX_SIZE_MB = 2048
+MAX_LFN_UTF16_UNITS = 255
+
+
+def validate_entry_name(name):
+    if not name or name in (".", "..") or "/" in name or "\\" in name or "\x00" in name:
+        raise ValueError(f"invalid file name: {name!r}")
+    try:
+        encoded = name.encode("utf-16-le")
+    except UnicodeEncodeError as error:
+        raise ValueError(f"file name is not valid Unicode: {name!r}") from error
+    if len(encoded) // 2 > MAX_LFN_UTF16_UNITS:
+        raise ValueError(f"file name is too long for FAT: {name!r}")
+
+
+def validate_source_tree(source):
+    """Reject symlinks, special files and names that cannot be represented."""
+    pending = [os.fspath(source)]
+    while pending:
+        directory = pending.pop()
+        seen = set()
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                validate_entry_name(entry.name)
+                key = entry.name.casefold()
+                if key in seen:
+                    raise ValueError(f"duplicate case-insensitive name: {entry.name!r}")
+                seen.add(key)
+                if entry.is_symlink():
+                    raise ValueError(f"symlink not allowed in image source: {entry.path}")
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(entry.path)
+                elif not entry.is_file(follow_symlinks=False):
+                    raise ValueError(f"unsupported file type in image source: {entry.path}")
 
 
 class Entry:
@@ -54,7 +91,10 @@ def is_plain_83(name):
         return False
     if name != name.upper():
         return False
-    return all(char.isalnum() or char in SHORT_OK for char in base + ext)
+    return all(
+        (char.isascii() and char.isalnum()) or char in SHORT_OK
+        for char in base + ext
+    )
 
 
 def natural_short(name):
@@ -68,9 +108,13 @@ def make_short(name, used):
         used.add(short)
         return short
     base, ext = split_name(name)
-    cleaned = "".join(char.upper() if char.isalnum() else "_" for char in base)
+    cleaned = "".join(
+        char.upper() if char.isascii() and char.isalnum() else "_" for char in base
+    )
     cleaned = cleaned[:6] or "FILE"
-    ext_clean = "".join(char.upper() if char.isalnum() else "_" for char in ext)[:3]
+    ext_clean = "".join(
+        char.upper() if char.isascii() and char.isalnum() else "_" for char in ext
+    )[:3]
     for index in range(1, 10000):
         candidate = f"{cleaned}~{index}"[:8].ljust(8) + ext_clean.ljust(3)
         if candidate not in used:
@@ -143,6 +187,8 @@ def dir_entries_for(name, cluster, size, used):
 
 class Fat32Image:
     def __init__(self, total_bytes):
+        if total_bytes < 0 or total_bytes % SECTOR != 0:
+            raise ValueError("image size must be a non-negative multiple of 512 bytes")
         self.part_sectors = (total_bytes // SECTOR) - PART_START_LBA
         self.fat_sectors, self.clusters = self._layout()
         self.data_start_sector = RESERVED_SECTORS + NUM_FATS * self.fat_sectors
@@ -154,14 +200,24 @@ class Fat32Image:
         self._format_mbr()
 
     def _layout(self):
+        if self.part_sectors <= RESERVED_SECTORS + NUM_FATS:
+            raise ValueError("image is too small for a FAT32 partition")
         fat_sectors = 1
         while True:
             data_sectors = self.part_sectors - RESERVED_SECTORS - NUM_FATS * fat_sectors
             clusters = data_sectors // SECTORS_PER_CLUSTER
             needed = (clusters + 2 + FAT_ENTRIES_PER_SECTOR - 1) // FAT_ENTRIES_PER_SECTOR
             if needed <= fat_sectors:
-                return fat_sectors, clusters
+                break
             fat_sectors = needed
+        if clusters < MIN_FAT32_CLUSTERS:
+            raise ValueError(
+                f"image is too small for FAT32 ({clusters} clusters, "
+                f"need at least {MIN_FAT32_CLUSTERS})"
+            )
+        if clusters >= MAX_FAT32_CLUSTERS:
+            raise ValueError(f"image is too large for FAT32 ({clusters} clusters)")
+        return fat_sectors, clusters
 
     def _format_mbr(self):
         entry = bytearray(16)
@@ -215,8 +271,17 @@ class Fat32Image:
         return bytes(self.image)
 
     def _populate(self, source, entries):
-        for name in sorted(os.listdir(source)):
+        names = sorted(os.listdir(source))
+        seen = set()
+        for name in names:
             path = os.path.join(source, name)
+            validate_entry_name(name)
+            key = name.casefold()
+            if key in seen:
+                raise ValueError(f"duplicate case-insensitive name: {name!r}")
+            seen.add(key)
+            if os.path.islink(path):
+                raise ValueError(f"symlink not allowed in image source: {path}")
             if os.path.isdir(path):
                 cluster = self.alloc_cluster()
                 self.fat[cluster] = EOC
@@ -224,13 +289,17 @@ class Fat32Image:
                 self._populate(path, child_entries)
                 self._write_directory(cluster, child_entries)
                 entries.append(Entry(name, 0x10, cluster, 0))
-            else:
+            elif os.path.isfile(path):
                 with open(path, "rb") as handle:
                     data = handle.read()
                 self.allocate_file(entries, name, data)
+            else:
+                raise ValueError(f"unsupported file type in image source: {path}")
 
     def _write_directory(self, cluster, entries):
-        used = set()
+        # Reserve every plain 8.3 name before generating aliases so a
+        # generated short name cannot collide with a later plain entry.
+        used = {natural_short(entry.name) for entry in entries if is_plain_83(entry.name)}
         raw = bytearray()
         for entry in entries:
             raw.extend(b"".join(dir_entries_for(entry.name, entry.cluster, entry.size if entry.attr == 0x20 else None, used)))
@@ -290,21 +359,51 @@ class Fat32Image:
         self.image[start + 7 * SECTOR : start + 8 * SECTOR] = fsinfo
 
 
+def write_atomic(path, data):
+    parent = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".esp-image-", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
 def main():
     parser = argparse.ArgumentParser(description="Create a UEFI FAT32 disk image (MBR).")
     parser.add_argument("--source", required=True, help="directory to copy (ESP root)")
     parser.add_argument("--output", required=True, help="image file to write")
-    parser.add_argument("--size-mb", type=int, default=280, help="image size in MiB")
+    parser.add_argument(
+        "--size-mb",
+        type=int,
+        default=280,
+        help=f"image size in MiB (default 280, max {MAX_SIZE_MB})",
+    )
     args = parser.parse_args()
 
     if not os.path.isdir(args.source):
         print(f"source not found: {args.source}", file=sys.stderr)
         return 1
-    image = Fat32Image(args.size_mb * 1024 * 1024)
-    data = image.build(args.source)
-    os.makedirs(os.path.dirname(os.path.abspath(args.output)) or ".", exist_ok=True)
-    with open(args.output, "wb") as handle:
-        handle.write(data)
+    if args.size_mb <= 0 or args.size_mb > MAX_SIZE_MB:
+        print(f"invalid --size-mb: must be between 1 and {MAX_SIZE_MB}", file=sys.stderr)
+        return 1
+    try:
+        validate_source_tree(args.source)
+        image = Fat32Image(args.size_mb * 1024 * 1024)
+        data = image.build(args.source)
+        write_atomic(args.output, data)
+    except (OSError, ValueError, RuntimeError, MemoryError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
     print(f"image written: {args.output} ({len(data)} bytes, {image.clusters} FAT32 clusters)")
     return 0
 

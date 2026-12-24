@@ -22,6 +22,7 @@ import gzip
 import hashlib
 import os
 import sys
+import tempfile
 import urllib.request
 
 VERSION = "1.17.0"
@@ -38,21 +39,42 @@ VGA_SHA256 = "373675d9cbb08973cf4921a6e83ac191134d2836348c29d27a738189ff73ab48"
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DESTINATION = os.path.join(ROOT, "workspace", "assets", "firmware")
+MAX_DOWNLOAD_BYTES = 32 * 1024 * 1024
 
 
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def download(url: str) -> bytes:
+def download(url: str, max_bytes: int = MAX_DOWNLOAD_BYTES) -> bytes:
     print(f"downloading {url}")
     with urllib.request.urlopen(url, timeout=120) as response:
-        return response.read()
+        final_url = response.geturl()
+        if not final_url.startswith("https://"):
+            raise ValueError(f"refusing non-HTTPS download URL: {final_url}")
+        data = response.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError(f"download exceeds {max_bytes} byte limit")
+        return data
 
 
 def write_if_needed(path: str, data: bytes) -> None:
-    with open(path, "wb") as stream:
-        stream.write(data)
+    parent = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".seabios-", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
     print(f"wrote: {os.path.basename(path)} ({len(data)} bytes, sha256 {sha256(data)})")
 
 
@@ -74,7 +96,11 @@ def main() -> int:
         with open(bios_path, "rb") as stream:
             bios_current = sha256(stream.read()) == BIOS_SHA256
     if not bios_current:
-        archive = download(f"{BASE_URL}/{BIOS_GZ}")
+        try:
+            archive = download(f"{BASE_URL}/{BIOS_GZ}")
+        except (OSError, ValueError) as error:
+            print(f"error: {BIOS_GZ}: {error}", file=sys.stderr)
+            return 1
         if sha256(archive) != BIOS_GZ_SHA256:
             print(
                 f"error: {BIOS_GZ} checksum mismatch "
@@ -96,7 +122,11 @@ def main() -> int:
 
     # Keep the source archive identity documented and checked even though s9vm
     # embeds only the built ROM: a later rebuild must start from these bytes.
-    source_archive = download(f"{BASE_URL}/{SOURCE_TAR}")
+    try:
+        source_archive = download(f"{BASE_URL}/{SOURCE_TAR}")
+    except (OSError, ValueError) as error:
+        print(f"error: {SOURCE_TAR}: {error}", file=sys.stderr)
+        return 1
     if sha256(source_archive) != SOURCE_TAR_SHA256:
         print(
             f"error: {SOURCE_TAR} checksum mismatch "

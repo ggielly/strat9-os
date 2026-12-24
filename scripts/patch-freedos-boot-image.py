@@ -31,8 +31,11 @@ Usage: python scripts/patch-freedos-boot-image.py <image>
 from __future__ import annotations
 
 import hashlib
+import os
+import stat
 import struct
 import sys
+import tempfile
 from pathlib import Path
 
 #: SHA-256 of the official `144m/x86BOOT.img`.
@@ -77,15 +80,24 @@ def sha256(data: bytes) -> str:
 
 def read_bpb(image: bytes) -> dict[str, int]:
     """Decodes the FAT12 BIOS parameter block of a 1.44 MiB floppy."""
+    if len(image) < 512 or len(image) % 512:
+        raise ValueError("image is not a whole number of 512-byte sectors")
     (bytes_per_sector,) = struct.unpack_from("<H", image, 0x0B)
     (reserved,) = struct.unpack_from("<H", image, 0x0E)
     (root_entries,) = struct.unpack_from("<H", image, 0x11)
     (fat_size,) = struct.unpack_from("<H", image, 0x16)
     sectors_per_cluster = image[0x0D]
     fats = image[0x10]
+    if (bytes_per_sector != 512 or sectors_per_cluster == 0 or
+            reserved == 0 or fats == 0 or root_entries == 0 or fat_size == 0):
+        raise ValueError("invalid FAT12 BIOS parameter block")
     root_dir_sectors = (root_entries * 32 + bytes_per_sector - 1) // bytes_per_sector
     root_dir_offset = (reserved + fats * fat_size) * bytes_per_sector
     data_offset = (reserved + fats * fat_size + root_dir_sectors) * bytes_per_sector
+    if root_dir_offset >= data_offset or data_offset > len(image):
+        raise ValueError("FAT12 layout does not fit in the image")
+    if (len(image) - data_offset) < sectors_per_cluster * bytes_per_sector:
+        raise ValueError("FAT12 image has no data clusters")
     return {
         BASE_SECTORS: bytes_per_sector,
         SECTORS_PER_CLUSTER: sectors_per_cluster,
@@ -106,6 +118,9 @@ def short_name(name: str) -> tuple[bytes, bytes]:
 
 def find_entry(image: bytes, bpb: dict[str, int], name: bytes, ext: bytes) -> int:
     """Returns the byte offset of one 8.3 root-directory entry."""
+    root_dir_end = bpb[ROOT_DIR_OFFSET] + bpb[ROOT_ENTRIES] * 32
+    if root_dir_end > len(image):
+        raise ValueError("root directory lies outside the image")
     for index in range(bpb[ROOT_ENTRIES]):
         offset = bpb[ROOT_DIR_OFFSET] + index * 32
         entry = image[offset : offset + 32]
@@ -115,10 +130,12 @@ def find_entry(image: bytes, bpb: dict[str, int], name: bytes, ext: bytes) -> in
             continue
         if bytes(entry[0:8]) == name and bytes(entry[8:11]) == ext:
             return offset
-    raise SystemExit(f"{name.decode()}.{ext.decode()} not found in the root directory")
+    raise ValueError(f"{name.decode()}.{ext.decode()} not found in the root directory")
 
 
 def cluster_offset(cluster: int, bpb: dict[str, int]) -> int:
+    if cluster < 2:
+        raise ValueError(f"invalid cluster {cluster}")
     return (
         bpb[DATA_OFFSET]
         + (cluster - 2) * bpb[SECTORS_PER_CLUSTER] * bpb[BASE_SECTORS]
@@ -127,7 +144,11 @@ def cluster_offset(cluster: int, bpb: dict[str, int]) -> int:
 
 def fat12_next(image: bytes, cluster: int, bpb: dict[str, int]) -> int:
     """Reads one FAT12 entry (12 bits, little endian, odd entries shifted)."""
-    entry = bpb[RESERVED] * bpb[BASE_SECTORS] + cluster + cluster // 2
+    fat_start = bpb[RESERVED] * bpb[BASE_SECTORS]
+    fat_end = fat_start + bpb[FATS] * bpb[FAT_SIZE] * bpb[BASE_SECTORS]
+    entry = fat_start + cluster + cluster // 2
+    if fat_end > len(image) or entry < fat_start or entry + 2 > fat_end:
+        raise ValueError("cluster index lies outside the FAT table")
     (word,) = struct.unpack_from("<H", image, entry)
     return (word >> 4) if cluster & 1 else (word & 0x0FFF)
 
@@ -136,20 +157,31 @@ def cluster_chain(image: bytes, start: int, bpb: dict[str, int]) -> list[int]:
     chain = []
     cluster = start
     while 2 <= cluster < 0xFF8:
+        offset = cluster_offset(cluster, bpb)
+        length = bpb[SECTORS_PER_CLUSTER] * bpb[BASE_SECTORS]
+        if offset + length > len(image):
+            raise ValueError(f"cluster {cluster} lies outside the image")
         chain.append(cluster)
         cluster = fat12_next(image, cluster, bpb)
         if len(chain) > 4096:
-            raise SystemExit("FAT chain loop")
+            raise ValueError("FAT chain loop")
     return chain
 
 
 def read_file(image: bytes, entry_offset: int, bpb: dict[str, int]) -> bytes:
+    if entry_offset < 0 or entry_offset + 32 > len(image):
+        raise ValueError("directory entry lies outside the image")
     (start,) = struct.unpack_from("<H", image, entry_offset + 0x1A)
     (size,) = struct.unpack_from("<I", image, entry_offset + 0x1C)
     cluster_length = bpb[SECTORS_PER_CLUSTER] * bpb[BASE_SECTORS]
+    chain = cluster_chain(image, start, bpb)
+    if size > len(chain) * cluster_length:
+        raise ValueError("file size exceeds its cluster chain")
     data = bytearray()
-    for cluster in cluster_chain(image, start, bpb):
+    for cluster in chain:
         offset = cluster_offset(cluster, bpb)
+        if offset + cluster_length > len(image):
+            raise ValueError(f"cluster {cluster} lies outside the image")
         data += image[offset : offset + cluster_length]
         if len(data) >= size:
             break
@@ -158,17 +190,21 @@ def read_file(image: bytes, entry_offset: int, bpb: dict[str, int]) -> bytes:
 
 def write_file(image: bytearray, entry_offset: int, payload: bytes, bpb: dict[str, int]) -> None:
     """Rewrites a file payload inside its existing clusters."""
+    if entry_offset < 0 or entry_offset + 32 > len(image):
+        raise ValueError("directory entry lies outside the image")
     (start,) = struct.unpack_from("<H", image, entry_offset + 0x1A)
     chain = cluster_chain(image, start, bpb)
     cluster_length = bpb[SECTORS_PER_CLUSTER] * bpb[BASE_SECTORS]
     capacity = len(chain) * cluster_length
     if len(payload) > capacity:
-        raise SystemExit(f"payload of {len(payload)} bytes does not fit in {capacity}")
+        raise ValueError(f"payload of {len(payload)} bytes does not fit in {capacity}")
     written = 0
     for cluster in chain:
         if written >= len(payload):
             break
         offset = cluster_offset(cluster, bpb)
+        if offset + cluster_length > len(image):
+            raise ValueError(f"cluster {cluster} lies outside the image")
         chunk = payload[written : written + cluster_length]
         image[offset : offset + len(chunk)] = chunk
         written += len(chunk)
@@ -181,12 +217,14 @@ def clear_preceding_long_name(image: bytearray, entry_offset: int) -> None:
     while offset >= 32:
         offset -= 32
         entry = image[offset : offset + 32]
-        if entry[0] == 0x00 or entry[0] == 0xE5 or entry[0x0B] != 0x0F:
+        if len(entry) != 32 or entry[0] == 0x00 or entry[0] == 0xE5 or entry[0x0B] != 0x0F:
             break
         image[offset] = 0xE5
 
 
 def rename_entry(image: bytearray, entry_offset: int, name: bytes, ext: bytes) -> None:
+    if entry_offset < 0 or entry_offset + 32 > len(image):
+        raise ValueError("directory entry lies outside the image")
     image[entry_offset : entry_offset + 8] = name
     image[entry_offset + 8 : entry_offset + 11] = ext
     for index in range(0x0C, 0x1A):
@@ -213,26 +251,50 @@ def apply_patch(image: bytearray, bpb: dict[str, int]) -> None:
     write_file(image, setup, S9VMK_COM, bpb)
 
 
+def write_atomic(path: Path, data: bytes) -> None:
+    mode = stat.S_IMODE(path.stat().st_mode)
+    fd, temporary = tempfile.mkstemp(prefix=".freedos-patch-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, mode)
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print(__doc__)
         return 2
     path = Path(sys.argv[1])
-    image = bytearray(path.read_bytes())
-    original = sha256(image)
-    bpb = read_bpb(image)
+    try:
+        with path.open("rb") as handle:
+            image = bytearray(handle.read())
+        original = sha256(image)
+        bpb = read_bpb(image)
 
-    if original == PRISTINE_SHA256:
-        apply_patch(image, bpb)
-        action = "patched from the official image"
-    elif patch_fdconfig(image, bpb):
-        action = "removed the stray @echo off line"
-    else:
-        print(f"already patched ({original}); nothing to do")
-        return 0
+        if original == PRISTINE_SHA256:
+            apply_patch(image, bpb)
+            action = "patched from the official image"
+        elif patch_fdconfig(image, bpb):
+            action = "removed the stray @echo off line"
+        else:
+            print(f"already patched ({original}); nothing to do")
+            return 0
 
-    path.write_bytes(bytes(image))
-    patched = sha256(image)
+        patched = sha256(image)
+        write_atomic(path, bytes(image))
+    except (OSError, ValueError, struct.error) as error:
+        print(f"error: {path}: {error}", file=sys.stderr)
+        return 1
+
     print(f"original: {original}")
     print(f"patched:  {patched}")
     print(action)
