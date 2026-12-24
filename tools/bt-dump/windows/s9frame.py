@@ -71,7 +71,12 @@ def decode_frames(buf, expect=None, reports=None):
                 reports.append(typ)
             junk = True
             nxt = _find_header(buf, i + 1, want)
-            i = i + 1 if nxt is None else nxt
+            if nxt is None:
+                # No plausible header anywhere in the rest of the junk: keep
+                # only the trailing bytes that could start a split header.
+                i = max(i + 1, n - HEADER + 1)
+            else:
+                i = nxt
             continue
         junk = False
         seq = _seq_at(buf, i)
