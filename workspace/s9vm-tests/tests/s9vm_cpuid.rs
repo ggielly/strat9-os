@@ -317,6 +317,26 @@ fn cache_and_xsave_leaves_are_zero() {
 }
 
 #[test]
+fn xsave_avx_profile_is_self_consistent() {
+    let mut policy = CpuidPolicy::new();
+    assert_eq!(policy.leaf(0x0000_000D, 0), [0; 4]);
+    policy.enable_xsave_avx(832, true);
+    let leaf1 = policy.leaf(1, 0)[2];
+    assert_ne!(leaf1 & cpuid::leaf1_ecx::XSAVE, 0);
+    assert_ne!(leaf1 & cpuid::leaf1_ecx::OSXSAVE, 0);
+    assert_ne!(leaf1 & cpuid::leaf1_ecx::AVX, 0);
+    let leaf7 = policy.leaf(0x0000_0007, 0);
+    assert_ne!(leaf7[1] & cpuid::leaf7_ebx::AVX2, 0);
+    let xsave0 = policy.leaf(0x0000_000D, 0);
+    assert_eq!(xsave0[0], 0x7);
+    assert_eq!(xsave0[1], 832);
+    assert_eq!(xsave0[2], 832);
+    assert_eq!(policy.leaf(0x0000_000D, 1), [0; 4]);
+    assert_eq!(policy.leaf(0x0000_000D, 2), [256, 576, 0, 0]);
+    assert_eq!(policy.leaf(0x0000_000D, 3), [0; 4]);
+}
+
+#[test]
 fn address_sizes_are_advertised() {
     let result = CpuidPolicy::default().leaf(0x8000_0008, 0);
     assert_eq!(result[0] & 0xFF, cpuid::PHYSICAL_ADDRESS_BITS);
