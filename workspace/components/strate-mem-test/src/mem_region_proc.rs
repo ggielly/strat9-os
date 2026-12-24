@@ -192,7 +192,8 @@ fn write_all(fd: usize, mut buf: &[u8]) -> Result<(), Error> {
     while !buf.is_empty() {
         match call::write(fd, buf) {
             Ok(0) => return Err(Error::Pipe),
-            Ok(count) => buf = &buf[count..],
+            Ok(count) if count <= buf.len() => buf = &buf[count..],
+            Ok(_) => return Err(Error::IoError),
             Err(Error::Interrupted) | Err(Error::Again) => {
                 let _ = call::sched_yield();
             }
@@ -207,10 +208,11 @@ fn read_exact(fd: usize, mut buf: &mut [u8]) -> Result<(), Error> {
     while !buf.is_empty() {
         match call::read(fd, buf) {
             Ok(0) => return Err(Error::Pipe),
-            Ok(count) => {
+            Ok(count) if count <= buf.len() => {
                 let (_, tail) = buf.split_at_mut(count);
                 buf = tail;
             }
+            Ok(_) => return Err(Error::IoError),
             Err(Error::Interrupted) | Err(Error::Again) => {
                 let _ = call::sched_yield();
             }
@@ -263,7 +265,7 @@ fn seed_region(addr: usize) {
 
 /// Create the anonymous source mapping used for export tests.
 fn map_source_region(ctx: &mut Ctx) -> Option<usize> {
-    check_ok(ctx, "mmap anon private RW 2 pages", unsafe {
+    let addr = check_ok(ctx, "mmap anon private RW 2 pages", unsafe {
         syscall6(
             number::SYS_MMAP,
             0,
@@ -273,7 +275,13 @@ fn map_source_region(ctx: &mut Ctx) -> Option<usize> {
             0,
             0,
         )
-    })
+    })?;
+    if addr == 0 || addr % PAGE_SIZE != 0 {
+        ctx.fail += 1;
+        log_err("[FAIL] mmap returned invalid address\n");
+        return None;
+    }
+    Some(addr)
 }
 
 /// Check one byte in the source region.
@@ -366,8 +374,9 @@ fn child_main(parent_to_child_read: usize, child_to_parent_write: usize) -> ! {
     }
 
     let mut mapped_addr = 0usize;
-    if call::mem_region_map(granted_handle, 0, &mut mapped_addr).is_err() {
-        child_abort(66, "mem_region_map(granted) failed");
+    match call::mem_region_map(granted_handle, 0, &mut mapped_addr) {
+        Ok(size) if size == REGION_LEN && mapped_addr != 0 && mapped_addr % PAGE_SIZE == 0 => {}
+        _ => child_abort(66, "mem_region_map(granted) failed or invalid bounds"),
     }
 
     let child_slice =
