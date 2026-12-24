@@ -65,13 +65,17 @@ impl GpioPin {
     /// Offset of the direction register (bit set = output).
     pub const DIR_REG_OFFSET: usize = 0x04;
 
-    /// Returns true when this pin points at a real controller (`base != 0`).
+    /// Returns true when this pin points at a real controller (`base != 0`
+    /// and the two 32-bit registers fit in the address space).
     pub fn is_configured(&self) -> bool {
-        self.base != 0 && self.offset < 32
+        self.base != 0 && self.offset < 32 && self.base.checked_add(8).is_some()
     }
 
     /// Reads the data register.
     fn read_data(&self) -> u32 {
+        if !self.is_configured() {
+            return 0;
+        }
         // SAFETY: callers guarantee `base` is the mapped base of a GPIO
         // controller register block and `DATA_REG_OFFSET + 4` stays within it.
         unsafe { core::ptr::read_volatile((self.base + Self::DATA_REG_OFFSET) as *const u32) }
@@ -79,12 +83,18 @@ impl GpioPin {
 
     /// Writes the data register.
     fn write_data(&self, val: u32) {
+        if !self.is_configured() {
+            return;
+        }
         // SAFETY: see `read_data`.
         unsafe { core::ptr::write_volatile((self.base + Self::DATA_REG_OFFSET) as *mut u32, val) }
     }
 
     /// Sets or clears bit `offset` of a register via volatile read-modify-write.
     fn rmw_bit(&self, reg_offset: usize, set: bool) {
+        if !self.is_configured() {
+            return;
+        }
         let addr = (self.base + reg_offset) as *const u32;
         // SAFETY: see `read_data`; read-modify-write keeps sibling lines intact.
         let mut val = unsafe { core::ptr::read_volatile(addr) };
@@ -112,6 +122,9 @@ impl GpioPin {
 
     /// Samples the current logical level of the line.
     pub fn get_value(&self) -> bool {
+        if !self.is_configured() {
+            return false;
+        }
         let raw = self.read_data() & (1u32 << self.offset) != 0;
         raw != self.active_low
     }
@@ -287,6 +300,7 @@ impl TsNbus {
 
     /// Performs the bus read operation.
     pub fn bus_read(&self, address: u16) -> Result<u16, BusError> {
+        self.validate_pins()?;
         self.set_data_direction(true);
         if let Some(ref t) = self.txrx {
             t.set_low();
@@ -330,6 +344,7 @@ impl TsNbus {
 
     /// Performs the bus write operation.
     pub fn bus_write(&self, address: u16, value: u16) -> Result<(), BusError> {
+        self.validate_pins()?;
         self.set_data_direction(true);
         if let Some(ref t) = self.txrx {
             t.set_high();

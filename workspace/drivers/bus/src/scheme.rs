@@ -374,12 +374,7 @@ impl BusSchemeServer {
         let id_str = sub_path
             .strip_prefix(FIREWALL_GRANT_PREFIX)
             .or_else(|| sub_path.strip_prefix(FIREWALL_RELEASE_PREFIX))?;
-        if id_str.is_empty() {
-            return None;
-        }
-        usize::from_str_radix(id_str.trim_start_matches("0x"), 16)
-            .ok()
-            .and_then(|v| u32::try_from(v).ok())
+        BusSchemeServer::parse_hex_usize(id_str).and_then(|v| u32::try_from(v).ok())
     }
 
     // === Open ================================================================
@@ -403,16 +398,16 @@ impl BusSchemeServer {
             return Self::err_reply(sender, ENOENT);
         }
 
-        let file_id = match self.alloc_id() {
-            Some(id) => id,
-            // Handle id space exhausted.
-            None => return Self::err_reply(sender, ENOMEM),
-        };
         if self.handles.len() >= MAX_OPEN_HANDLES
             || self.count_handles_of(sender) >= MAX_HANDLES_PER_SENDER
         {
             return Self::err_reply(sender, ENOMEM);
         }
+        let file_id = match self.alloc_id() {
+            Some(id) => id,
+            // Handle id space exhausted.
+            None => return Self::err_reply(sender, ENOMEM),
+        };
         let is_dir;
         let kind = if path.is_empty() {
             is_dir = true;
@@ -1016,10 +1011,12 @@ impl BusSchemeServer {
         }
         let addr = BusSchemeServer::parse_pci_bdf(bdf)?;
         let offset = BusSchemeServer::parse_hex_u8(off)?;
-        let width = width.parse::<u8>().ok()?;
-        if !matches!(width, 1 | 2 | 4) {
-            return None;
-        }
+        let width = match width {
+            "1" => 1u8,
+            "2" => 2u8,
+            "4" => 4u8,
+            _ => return None,
+        };
         Some((addr, offset, width))
     }
 
@@ -1156,5 +1153,27 @@ mod review_tests {
         assert!(BusSchemeServer::parse_pci_bdf("ff:1f.7").is_some());
         assert!(BusSchemeServer::parse_pci_bdf("00:20.0").is_none()); // device 32
         assert!(BusSchemeServer::parse_pci_bdf("00:00.8").is_none()); // function 8
+    }
+
+    #[test]
+    fn v3_firewall_id_parser_is_strict_hex() {
+        assert_eq!(
+            BusSchemeServer::parse_firewall_id("firewall/grant/0x3"),
+            Some(3)
+        );
+        assert_eq!(
+            BusSchemeServer::parse_firewall_id("firewall/release/10"),
+            Some(16)
+        );
+        assert!(BusSchemeServer::parse_firewall_id("firewall/grant/+3").is_none());
+        assert!(BusSchemeServer::parse_firewall_id("firewall/grant/0x0x3").is_none());
+        assert!(BusSchemeServer::parse_firewall_id("firewall/grant/").is_none());
+    }
+
+    #[test]
+    fn v3_pci_cfg_width_rejects_non_canonical_decimal() {
+        assert!(BusSchemeServer::parse_cfg_path("pci/cfg/00:1f.2/10/+4").is_none());
+        assert!(BusSchemeServer::parse_cfg_path("pci/cfg/00:1f.2/10/04").is_none());
+        assert!(BusSchemeServer::parse_cfg_path("pci/cfg/00:1f.2/10/4").is_some());
     }
 }
