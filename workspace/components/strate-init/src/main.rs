@@ -607,6 +607,13 @@ fn start_strates(
 /// The compiled plan comes from the pure `oci-bundle` crate; this function
 /// only performs the VFS read. Returns false (and logs) when the bundle is
 /// unreadable or its config is invalid.
+/// Maps OCI `linux.namespaces` names to `SiloLaunch::namespace_flags`.
+fn namespace_flags_for_names(names: &[String]) -> u64 {
+    names.iter().fold(0, |flags, name| {
+        flags | SiloLaunch::namespace_flag_for_oci(name).unwrap_or(0)
+    })
+}
+
 fn apply_oci_bundle(s_def: &mut PlannedSilo, launch: &mut Option<oci_bundle::SiloSpec>) -> bool {
     let Some(bundle) = s_def.oci_bundle.clone() else {
         return true;
@@ -750,11 +757,7 @@ fn apply_launch(handle: usize, plan: &oci_bundle::SiloSpec) -> Result<(), u32> {
         mounts_ptr: mount_descs.as_ptr() as u64,
         mounts_count: mount_descs.len() as u64,
         root_flags: if plan.readonly_rootfs { 1 } else { 0 },
-        namespace_flags: if plan.namespaces.iter().any(|ns| ns == "pid") {
-            SiloLaunch::NS_FLAG_PID
-        } else {
-            0
-        },
+        namespace_flags: namespace_flags_for_names(&plan.namespaces),
     };
     call::silo_set_launch(handle, &launch)
         .map(|_| ())
@@ -1065,4 +1068,20 @@ mod tests {
         assert_eq!(descs[3].kind, SILO_GRANT_DMA);
         assert_eq!(descs[3].id, 16 * 1024 * 1024);
     }
+    #[test]
+    fn maps_all_oci_namespace_names_to_flags() {
+        let names: Vec<String> = [
+            "pid", "uts", "mount", "ipc", "network", "user", "cgroup", "time",
+        ]
+        .iter()
+        .map(|s| String::from(*s))
+        .collect();
+        assert_eq!(namespace_flags_for_names(&names), SiloLaunch::NS_FLAG_ALL);
+        assert_eq!(
+            namespace_flags_for_names(&[String::from("network"), String::from("ipc")]),
+            SiloLaunch::NS_FLAG_NET | SiloLaunch::NS_FLAG_IPC
+        );
+        assert_eq!(namespace_flags_for_names(&[String::from("bogus")]), 0);
+    }
+
 }

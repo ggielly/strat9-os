@@ -331,6 +331,8 @@ pub struct Task {
     pub cleanup_on_drop: AtomicBool,
     /// User address of the registered `struct rseq` (0 = not registered).
     pub rseq_ptr: AtomicU64,
+    /// Last CPU index written into the registered rseq block.
+    pub rseq_cpu: AtomicU32,
     /// Signal actions (handlers) for this task
     /// Signal alternate stack for this task
     pub signal_stack: SyncUnsafeCell<Option<super::signal::SigStack>>,
@@ -1201,6 +1203,7 @@ impl Task {
             irq_signal_delivery_blocked: AtomicBool::new(false),
             cleanup_on_drop: AtomicBool::new(false),
             rseq_ptr: AtomicU64::new(0),
+            rseq_cpu: AtomicU32::new(u32::MAX),
             signal_stack: SyncUnsafeCell::new(None),
             itimers: super::timer::ITimers::new(),
             wake_pending: AtomicBool::new(false),
@@ -1290,6 +1293,7 @@ impl Task {
             irq_signal_delivery_blocked: AtomicBool::new(false),
             cleanup_on_drop: AtomicBool::new(false),
             rseq_ptr: AtomicU64::new(0),
+            rseq_cpu: AtomicU32::new(u32::MAX),
             signal_stack: SyncUnsafeCell::new(None),
             itimers: super::timer::ITimers::new(),
             wake_pending: AtomicBool::new(false),

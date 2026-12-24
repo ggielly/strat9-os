@@ -160,8 +160,7 @@ fn is_within_root(path: &str, root: &str) -> bool {
         return path.starts_with('/');
     }
     let root = root.trim_end_matches('/');
-    path == root
-        || (path.starts_with(root) && path.as_bytes().get(root.len()) == Some(&b'/'))
+    path == root || (path.starts_with(root) && path.as_bytes().get(root.len()) == Some(&b'/'))
 }
 
 /// Translate a container-visible absolute path to its host path under root.
@@ -226,11 +225,7 @@ fn visible_path_from_host(host: &str) -> alloc::string::String {
             if suffix == "/" {
                 return mount.destination.clone();
             }
-            return alloc::format!(
-                "{}{}",
-                mount.destination.trim_end_matches('/'),
-                suffix
-            );
+            return alloc::format!("{}{}", mount.destination.trim_end_matches('/'), suffix);
         }
     }
     if let Some(root) = namespace.rootfs.as_deref() {
@@ -410,6 +405,186 @@ pub fn open_at(dir_fd: u64, path: &str, flags: OpenFlags) -> Result<u32, Syscall
         )?;
         open(&host, flags)
     }
+}
+
+/// Clamp `raw` under `base` (Linux `RESOLVE_IN_ROOT`): absolute paths are
+/// interpreted relative to `base`, and `..` never climbs above `base`.
+fn resolve_clamped(base: &str, raw: &str) -> String {
+    let mut parts: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            parts.pop();
+        } else {
+            parts.push(seg);
+        }
+    }
+    let mut out = String::from(base.trim_end_matches('/'));
+    if out.is_empty() {
+        out.push('/');
+    }
+    for part in parts {
+        if out != "/" {
+            out.push('/');
+        }
+        out.push_str(part);
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    out
+}
+
+/// Remove the final path component from an absolute-ish path string.
+fn pop_component(path: &mut String) {
+    if path == "/" || path.is_empty() {
+        return;
+    }
+    if let Some(pos) = path.rfind('/') {
+        if pos == 0 {
+            path.truncate(1);
+        } else {
+            path.truncate(pos);
+        }
+    } else {
+        path.clear();
+        path.push('/');
+    }
+}
+
+/// Best-effort `RESOLVE_NO_SYMLINKS` check: walk each path component and
+/// reject any that resolves as a symlink (`readlink` succeeds).
+fn path_has_symlink(base: &str, raw: &str) -> bool {
+    let mut cur = String::from(base.trim_end_matches('/'));
+    if cur.is_empty() {
+        cur.push('/');
+    }
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            pop_component(&mut cur);
+            continue;
+        }
+        if cur != "/" {
+            cur.push('/');
+        }
+        cur.push_str(seg);
+        if readlink(&cur).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Enforce silo read-only rootfs/bind-mount policy for a host path computed
+/// directly (used by `RESOLVE_IN_ROOT`).
+fn check_host_write_policy(host: &str, wants_write: bool) -> Result<(), SyscallError> {
+    if !wants_write {
+        return Ok(());
+    }
+    let namespace = current_namespace();
+    let best_mount = namespace
+        .mounts
+        .iter()
+        .filter(|mount| is_within_root(host, &mount.source))
+        .max_by_key(|mount| mount.source.len());
+    if let Some(mount) = best_mount {
+        if mount.read_only {
+            return Err(SyscallError::AccessDenied);
+        }
+    } else if namespace.root_readonly
+        && namespace
+            .rootfs
+            .as_deref()
+            .map(|root| is_within_root(host, root))
+            .unwrap_or(false)
+    {
+        return Err(SyscallError::AccessDenied);
+    }
+    Ok(())
+}
+
+/// Linux `openat2(2)`-style open with `RESOLVE_*` restrictions applied on top
+/// of the existing silo namespace checks.
+pub fn open_at2(
+    dir_fd: u64,
+    path: &str,
+    flags: OpenFlags,
+    resolve: u64,
+) -> Result<u32, SyscallError> {
+    use strat9_abi::linux::{
+        RESOLVE_BENEATH, RESOLVE_IN_ROOT, RESOLVE_NO_SYMLINKS, RESOLVE_NO_XDEV,
+    };
+    let wants_write = flags.contains(OpenFlags::WRITE)
+        || flags.contains(OpenFlags::CREATE)
+        || flags.contains(OpenFlags::TRUNCATE)
+        || flags.contains(OpenFlags::APPEND);
+    let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    let base_host;
+    let host;
+    if dir_fd == AT_FDCWD as u64 {
+        let cwd = task.process.cwd.lock().clone();
+        base_host = resolve_visible_and_host(&cwd, &cwd, false)?.1;
+        if resolve & RESOLVE_BENEATH != 0 && path.starts_with('/') {
+            return Err(SyscallError::CrossDevice);
+        }
+        if resolve & RESOLVE_IN_ROOT != 0 {
+            host = resolve_clamped(&base_host, path);
+            check_host_write_policy(&host, wants_write)?;
+        } else {
+            let (_, resolved) = resolve_visible_and_host(path, &cwd, wants_write)?;
+            host = resolved;
+        }
+    } else {
+        let dir_file = task.process.fd_table.lock().get(dir_fd as u32)?;
+        if !dir_file.flags().contains(FileFlags::DIRECTORY) {
+            return Err(SyscallError::NotADirectory);
+        }
+        base_host = String::from(dir_file.path());
+        if resolve & RESOLVE_BENEATH != 0 && path.starts_with('/') {
+            return Err(SyscallError::CrossDevice);
+        }
+        if resolve & RESOLVE_IN_ROOT != 0 {
+            host = resolve_clamped(&base_host, path);
+            check_host_write_policy(&host, wants_write)?;
+        } else {
+            host = resolve_from_dirfd(&dir_file, path, wants_write)?;
+        }
+    }
+    if resolve & RESOLVE_BENEATH != 0 && !is_within_root(&host, &base_host) {
+        return Err(SyscallError::CrossDevice);
+    }
+    if resolve & RESOLVE_NO_SYMLINKS != 0 {
+        let symlink_base =
+            if path.starts_with('/') && resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT) == 0 {
+                crate::silo::rootfs_for_current_task().unwrap_or_else(|| String::from("/"))
+            } else {
+                base_host.clone()
+            };
+        if path_has_symlink(&symlink_base, path) {
+            return Err(SyscallError::Loop);
+        }
+    }
+    if resolve & RESOLVE_NO_XDEV != 0 {
+        let base_scheme = mount::resolve(&base_host).ok().map(|(scheme, _)| scheme);
+        let target_scheme = mount::resolve(&host).ok().map(|(scheme, _)| scheme);
+        if let (Some(from), Some(to)) = (base_scheme, target_scheme) {
+            if !Arc::ptr_eq(&from, &to) {
+                return Err(SyscallError::CrossDevice);
+            }
+        }
+    }
+    crate::silo::enforce_path_for_current_task(
+        &host,
+        flags.contains(OpenFlags::READ) || flags.contains(OpenFlags::DIRECTORY),
+        flags.contains(OpenFlags::WRITE) || flags.contains(OpenFlags::CREATE),
+        false,
+    )?;
+    open(&host, flags)
 }
 
 /// Stat a file relative to a directory FD.
@@ -965,9 +1140,7 @@ pub fn sys_write(fd: u32, buf_ptr: u64, buf_len: u64) -> Result<u64, SyscallErro
     // after dup2 redirection) the normal VFS path is used.
     if fd == 1 || fd == 2 {
         let use_console = match current_task_clone() {
-            Some(t) => {
-                !t.process.fd_table.lock().contains(fd)
-            }
+            Some(t) => !t.process.fd_table.lock().contains(fd),
             None => true,
         };
         if use_console {
@@ -1164,7 +1337,10 @@ pub fn sys_dup2(old_fd: u32, new_fd: u32) -> Result<u64, SyscallError> {
 ///
 /// `path_ptr` and `path_len` come directly from syscall arguments.
 /// If `path_len` is 0 the string is assumed to be NUL-terminated up to 4096 bytes.
-pub(crate) fn read_user_path(path_ptr: u64, path_len: u64) -> Result<alloc::string::String, SyscallError> {
+pub(crate) fn read_user_path(
+    path_ptr: u64,
+    path_len: u64,
+) -> Result<alloc::string::String, SyscallError> {
     const MAX_PATH: usize = 4096;
     let limit = if path_len == 0 {
         MAX_PATH

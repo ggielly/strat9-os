@@ -141,7 +141,8 @@ pub struct SiloLaunch {
     pub mounts_count: u64,
     /// Rootfs flags; bit 0 marks the silo rootfs read-only.
     pub root_flags: u64,
-    /// Namespace flags; bit 0 enables a per-silo PID namespace.
+    /// Namespace flags (`NS_FLAG_*`): PID, UTS, mount, IPC, network, user,
+    /// cgroup and time markers.
     pub namespace_flags: u64,
 }
 
@@ -161,7 +162,45 @@ pub struct SiloMountDesc {
 
 impl SiloLaunch {
     /// `namespace_flags` bit: allocate per-silo local PIDs starting at 1.
-    pub const NS_FLAG_PID: u64 = 1;
+    pub const NS_FLAG_PID: u64 = 1 << 0;
+    /// `namespace_flags` bit: per-silo UTS nodename/domainname.
+    pub const NS_FLAG_UTS: u64 = 1 << 1;
+    /// `namespace_flags` bit: per-silo rootfs/bind-mount view.
+    pub const NS_FLAG_MOUNT: u64 = 1 << 2;
+    /// `namespace_flags` bit: per-silo IPC namespace path table.
+    pub const NS_FLAG_IPC: u64 = 1 << 3;
+    /// `namespace_flags` bit: reserved network namespace marker.
+    pub const NS_FLAG_NET: u64 = 1 << 4;
+    /// `namespace_flags` bit: reserved user namespace marker.
+    pub const NS_FLAG_USER: u64 = 1 << 5;
+    /// `namespace_flags` bit: reserved cgroup namespace marker.
+    pub const NS_FLAG_CGROUP: u64 = 1 << 6;
+    /// `namespace_flags` bit: reserved time namespace marker.
+    pub const NS_FLAG_TIME: u64 = 1 << 7;
+    /// All known `namespace_flags` bits.
+    pub const NS_FLAG_ALL: u64 = Self::NS_FLAG_PID
+        | Self::NS_FLAG_UTS
+        | Self::NS_FLAG_MOUNT
+        | Self::NS_FLAG_IPC
+        | Self::NS_FLAG_NET
+        | Self::NS_FLAG_USER
+        | Self::NS_FLAG_CGROUP
+        | Self::NS_FLAG_TIME;
+
+    /// Map an OCI runtime-spec namespace type to its `namespace_flags` bit.
+    pub fn namespace_flag_for_oci(name: &str) -> Option<u64> {
+        match name {
+            "pid" => Some(Self::NS_FLAG_PID),
+            "uts" => Some(Self::NS_FLAG_UTS),
+            "mount" => Some(Self::NS_FLAG_MOUNT),
+            "ipc" => Some(Self::NS_FLAG_IPC),
+            "network" => Some(Self::NS_FLAG_NET),
+            "user" => Some(Self::NS_FLAG_USER),
+            "cgroup" => Some(Self::NS_FLAG_CGROUP),
+            "time" => Some(Self::NS_FLAG_TIME),
+            _ => None,
+        }
+    }
 }
 
 impl SiloMountDesc {
