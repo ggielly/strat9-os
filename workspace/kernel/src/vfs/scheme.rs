@@ -741,6 +741,9 @@ impl Scheme for IpcScheme {
             Self::parse_status(&reply)?;
 
             // READ reply: [status][count u32 @ 4..8][data @ 8..] (ReadReply).
+            if reply.payload.len() < ReadReply::DATA_OFFSET {
+                return Err(SyscallError::IoError);
+            }
             let count = get_u32(&reply.payload, 4).ok_or(SyscallError::IoError)? as usize;
             let available = core::cmp::min(count, reply.payload.len() - ReadReply::DATA_OFFSET);
             let to_copy = core::cmp::min(available, request_len);
@@ -749,7 +752,10 @@ impl Scheme for IpcScheme {
             );
 
             total += to_copy;
-            current_offset += to_copy as u64;
+            match current_offset.checked_add(to_copy as u64) {
+                Some(next) => current_offset = next,
+                None => break,
+            }
 
             if !chunked || to_copy < request_len {
                 break;
@@ -807,7 +813,10 @@ impl Scheme for IpcScheme {
 
             let chunk_written = bytes_written.min(packed);
             total += chunk_written;
-            current_offset += chunk_written as u64;
+            match current_offset.checked_add(chunk_written as u64) {
+                Some(next) => current_offset = next,
+                None => break,
+            }
 
             if !chunked || chunk_written < packed {
                 break;
@@ -1069,7 +1078,7 @@ impl Scheme for KernelScheme {
             }
 
             let start = offset as usize;
-            let end = core::cmp::min(start + buf.len(), list.len());
+            let end = start.saturating_add(buf.len()).min(list.len());
             let to_copy = end - start;
             buf[..to_copy].copy_from_slice(&list.as_bytes()[start..end]);
             return Ok(to_copy);

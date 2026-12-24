@@ -224,13 +224,15 @@ impl AllocBtreeBlock {
 
         let (block_no, lsn, uuid, owner, crc) = if is_v5 {
             let mut uuid = [0u8; 16];
-            uuid.copy_from_slice(&buffer[28..44]);
+            // XFS short btree v5 layout: blkno@16 u64, lsn@24 u64,
+            // uuid@32..48, owner@48 u32, crc@52 u32.
+            uuid.copy_from_slice(buffer.get_checked(32, 16)?);
             (
                 buffer.read_be_u64(16)?,
                 buffer.read_be_u64(24)?,
                 uuid,
-                buffer.read_be_u32(44)?,
                 buffer.read_be_u32(48)?,
+                buffer.read_be_u32(52)?,
             )
         } else {
             (0, 0, [0u8; 16], 0, 0)
@@ -264,9 +266,9 @@ impl AllocBtreeBlock {
         if is_v5 {
             buf[16..24].copy_from_slice(&self.block_no.to_be_bytes());
             buf[24..32].copy_from_slice(&self.lsn.to_be_bytes());
-            buf[28..44].copy_from_slice(&self.uuid);
-            buf[44..48].copy_from_slice(&self.owner.to_be_bytes());
-            buf[48..52].copy_from_slice(&self.crc.to_be_bytes());
+            buf[32..48].copy_from_slice(&self.uuid);
+            buf[48..52].copy_from_slice(&self.owner.to_be_bytes());
+            buf[52..56].copy_from_slice(&self.crc.to_be_bytes());
         }
 
         buf
@@ -309,6 +311,22 @@ pub enum SearchResult {
     NotFound(usize),
 }
 
+/// Validate that a leaf block declares a record count that fits in `buffer`.
+fn leaf_record_limit(buffer: &[u8], header: &AllocBtreeBlock, is_v5: bool) -> FsResult<usize> {
+    let header_size = header.header_size(is_v5);
+    let num_recs = header.num_recs as usize;
+    let records_bytes = num_recs
+        .checked_mul(AllocRec::SIZE)
+        .ok_or(FsError::ArithmeticOverflow)?;
+    let end = header_size
+        .checked_add(records_bytes)
+        .ok_or(FsError::ArithmeticOverflow)?;
+    if end > buffer.len() {
+        return Err(FsError::BufferTooSmall);
+    }
+    Ok(num_recs)
+}
+
 /// Search a leaf block for a record by start block (BNO tree).
 pub fn search_bno_leaf(
     buffer: &[u8],
@@ -317,7 +335,7 @@ pub fn search_bno_leaf(
     is_v5: bool,
 ) -> FsResult<SearchResult> {
     let header_size = header.header_size(is_v5);
-    let num_recs = header.num_recs as usize;
+    let num_recs = leaf_record_limit(buffer, header, is_v5)?;
 
     // Binary search
     let mut left = 0;
@@ -349,7 +367,7 @@ pub fn search_cnt_leaf(
     is_v5: bool,
 ) -> FsResult<SearchResult> {
     let header_size = header.header_size(is_v5);
-    let num_recs = header.num_recs as usize;
+    let num_recs = leaf_record_limit(buffer, header, is_v5)?;
 
     // Binary search by count, then by start_block
     let mut left = 0;
@@ -386,10 +404,10 @@ pub fn find_free_extent_by_size(
     }
 
     let header_size = header.header_size(is_v5);
+    let num_recs = leaf_record_limit(buffer, header, is_v5)?;
 
     // In CNT tree, records are sorted by count ascending
     // Binary search for the first record with count >= min_blocks
-    let num_recs = header.num_recs as usize;
     let mut left = 0;
     let mut right = num_recs;
 
@@ -427,9 +445,13 @@ pub fn read_leaf_records(
     }
 
     let header_size = header.header_size(is_v5);
-    let mut records = Vec::with_capacity(header.num_recs as usize);
+    let num_recs = leaf_record_limit(buffer, header, is_v5)?;
+    let mut records = Vec::new();
+    records
+        .try_reserve_exact(num_recs)
+        .map_err(|_| FsError::OutOfMemory)?;
 
-    for i in 0..header.num_recs as usize {
+    for i in 0..num_recs {
         let rec_offset = header_size + i * AllocRec::SIZE;
         records.push(AllocRec::parse(&buffer[rec_offset..])?);
     }
@@ -447,12 +469,76 @@ pub fn write_leaf_records(
     let header_size = header.header_size(is_v5);
 
     for (i, rec) in records.iter().enumerate() {
-        let rec_offset = header_size + i * AllocRec::SIZE;
-        if rec_offset + AllocRec::SIZE > buffer.len() {
+        let rec_offset = header_size
+            .checked_add(i.checked_mul(AllocRec::SIZE).ok_or(FsError::ArithmeticOverflow)?)
+            .ok_or(FsError::ArithmeticOverflow)?;
+        let end = rec_offset
+            .checked_add(AllocRec::SIZE)
+            .ok_or(FsError::ArithmeticOverflow)?;
+        if end > buffer.len() {
             return Err(FsError::BufferTooSmall);
         }
-        buffer[rec_offset..rec_offset + AllocRec::SIZE].copy_from_slice(&rec.to_bytes());
+        buffer[rec_offset..end].copy_from_slice(&rec.to_bytes());
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header(num_recs: u16) -> AllocBtreeBlock {
+        AllocBtreeBlock {
+            magic: XFS_ABTB_MAGIC,
+            level: 0,
+            num_recs,
+            left_sibling: NULLAGBLOCK,
+            right_sibling: NULLAGBLOCK,
+            block_no: 0,
+            lsn: 0,
+            uuid: [0u8; 16],
+            owner: 0,
+            crc: 0,
+        }
+    }
+
+    #[test]
+    fn leaf_search_validates_record_bounds() {
+        let h = header(10);
+        let buf = [0u8; 16];
+        assert!(matches!(
+            search_bno_leaf(&buf, &h, 0, false),
+            Err(FsError::BufferTooSmall)
+        ));
+        assert!(matches!(
+            search_cnt_leaf(&buf, &h, 1, 0, false),
+            Err(FsError::BufferTooSmall)
+        ));
+        assert!(matches!(
+            find_free_extent_by_size(&buf, &h, 1, false),
+            Err(FsError::BufferTooSmall)
+        ));
+        assert!(matches!(
+            read_leaf_records(&buf, &h, false),
+            Err(FsError::BufferTooSmall)
+        ));
+    }
+
+    #[test]
+    fn v5_header_roundtrip_preserves_identity_fields() {
+        let mut h = header(1);
+        h.block_no = 42;
+        h.lsn = 7;
+        h.uuid = [0xAB; 16];
+        h.owner = 3;
+        h.crc = 0xDEADBEEF;
+        let bytes = h.to_bytes(true);
+        let parsed = AllocBtreeBlock::parse(&bytes, true).unwrap();
+        assert_eq!(parsed.block_no, 42);
+        assert_eq!(parsed.lsn, 7);
+        assert_eq!(parsed.uuid, [0xAB; 16]);
+        assert_eq!(parsed.owner, 3);
+        assert_eq!(parsed.crc, 0xDEADBEEF);
+    }
 }

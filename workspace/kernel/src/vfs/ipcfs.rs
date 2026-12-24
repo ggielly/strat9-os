@@ -88,7 +88,9 @@ impl IpcControlScheme {
     /// Reads static.
     fn read_static(offset: u64, out: &mut [u8], s: &str) -> usize {
         let bytes = s.as_bytes();
-        let start = offset as usize;
+        let Ok(start) = usize::try_from(offset) else {
+            return 0;
+        };
         if start >= bytes.len() {
             return 0;
         }
@@ -121,7 +123,8 @@ impl Scheme for IpcControlScheme {
             HandleKind::SemDir
         } else if let Some(rest) = p.strip_prefix("shm/new/") {
             crate::silo::require_silo_admin()?;
-            let size = Self::parse_u64(rest)? as usize;
+            let size = usize::try_from(Self::parse_u64(rest)?)
+                .map_err(|_| SyscallError::InvalidArgument)?;
             let id = shared_ring::create_ring(size).map_err(|e| match e {
                 shared_ring::RingError::InvalidSize => SyscallError::InvalidArgument,
                 shared_ring::RingError::Alloc => SyscallError::OutOfMemory,
@@ -142,10 +145,16 @@ impl Scheme for IpcControlScheme {
             })?;
             HandleKind::Sem(id)
         } else if let Some(rest) = p.strip_prefix("shm/") {
+            // /ipc is a privileged control view: opening an existing ring by
+            // raw id must not bypass the capability checks of SYS_IPC_RING_MAP.
+            crate::silo::require_silo_admin()?;
             let id = RingId::from_u64(Self::parse_u64(rest)?);
             let _ = shared_ring::get_ring(id).ok_or(SyscallError::NotFound)?;
             HandleKind::Ring(id)
         } else if let Some(rest) = p.strip_prefix("sem/") {
+            // Same rule for semaphores: path opens must not bypass capability
+            // checks enforced by the semaphore syscalls.
+            crate::silo::require_silo_admin()?;
             let id = SemId::from_u64(Self::parse_u64(rest)?);
             let _ = semaphore::get_semaphore(id).ok_or(SyscallError::NotFound)?;
             HandleKind::Sem(id)
@@ -205,7 +214,14 @@ impl Scheme for IpcControlScheme {
             .map_err(|_| SyscallError::InvalidArgument)?
             .trim();
 
-        self.handle_mut(file_id, |state| match state.kind {
+        // Snapshot the handle kind and release the registry lock before any
+        // operation that may block (`sem.wait`) or take address-space locks.
+        let kind = {
+            let handles = self.handles.lock();
+            handles.get(&file_id).ok_or(SyscallError::BadHandle)?.kind
+        };
+
+        match kind {
             HandleKind::Sem(id) => {
                 let sem = semaphore::get_semaphore(id).ok_or(SyscallError::NotFound)?;
                 match cmd {
@@ -245,14 +261,6 @@ impl Scheme for IpcControlScheme {
                 let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
                 let addr_space = task.process.address_space_arc();
 
-                // Unmap the previous mapping if any, to avoid leaking VMA space.
-                if let Some((old_pid, old_base, old_size)) = state.last_map.take() {
-                    if let Some(old_task) = get_task_by_pid(old_pid) {
-                        let old_as = old_task.process.address_space_arc();
-                        let _ = old_as.unmap_range(old_base, old_size);
-                    }
-                }
-
                 let base = addr_space
                     .find_free_vma_range(crate::kaslr::mmap_base(), page_count, VmaPageSize::Small)
                     .ok_or(SyscallError::OutOfMemory)?;
@@ -270,13 +278,40 @@ impl Scheme for IpcControlScheme {
                         VmaType::Anonymous,
                     )
                     .map_err(|_| SyscallError::OutOfMemory)?;
-                state.last_map = Some((task.pid, base, map_size));
+
+                // Install the new mapping and take the old one under a short
+                // registry lock; unmap the old mapping outside the lock.
+                let (valid, old_map) = {
+                    let mut handles = self.handles.lock();
+                    let valid = matches!(
+                        handles.get(&file_id).map(|state| state.kind),
+                        Some(HandleKind::Ring(rid)) if rid == id
+                    );
+                    let old_map = if valid {
+                        handles
+                            .get_mut(&file_id)
+                            .and_then(|state| state.last_map.replace((task.pid, base, map_size)))
+                    } else {
+                        None
+                    };
+                    (valid, old_map)
+                };
+                if !valid {
+                    let _ = addr_space.unmap_range(base, map_size);
+                    return Err(SyscallError::BadHandle);
+                }
+                if let Some((old_pid, old_base, old_size)) = old_map {
+                    if let Some(old_task) = get_task_by_pid(old_pid) {
+                        let old_as = old_task.process.address_space_arc();
+                        let _ = old_as.unmap_range(old_base, old_size);
+                    }
+                }
                 Ok(buf.len())
             }
             HandleKind::Root | HandleKind::ShmDir | HandleKind::SemDir => {
                 Err(SyscallError::InvalidArgument)
             }
-        })
+        }
     }
 
     /// Performs the close operation.
