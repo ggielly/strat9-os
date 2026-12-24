@@ -36,6 +36,17 @@ pub struct Tokenizer {
 
 impl Tokenizer {
     pub fn parse(bytes: &[u8], vocab_size: usize) -> Result<Self, &'static str> {
+        if bytes.len() < 4 || vocab_size <= EOS {
+            return Err("tokenizer truncated");
+        }
+        // Each token record has at least 8 bytes (score + length).
+        let min_bytes = vocab_size
+            .checked_mul(8)
+            .and_then(|v| v.checked_add(4))
+            .ok_or("tokenizer truncated")?;
+        if bytes.len() < min_bytes {
+            return Err("tokenizer truncated");
+        }
         let mut p = 4; // skip max_token_length
         let rd4 = |p: usize| -> Result<[u8; 4], &'static str> {
             bytes
@@ -50,8 +61,9 @@ impl Tokenizer {
             scores.push(f32::from_le_bytes(rd4(p)?));
             let len = i32::from_le_bytes(rd4(p + 4)?).max(0) as usize;
             p += 8;
-            let piece = bytes.get(p..p + len).ok_or("tokenizer truncated")?.to_vec();
-            p += len;
+            let end = p.checked_add(len).ok_or("tokenizer truncated")?;
+            let piece = bytes.get(p..end).ok_or("tokenizer truncated")?.to_vec();
+            p = end;
             lookup.entry(piece.clone()).or_insert(id);
             vocab.push(piece);
         }
@@ -64,7 +76,7 @@ impl Tokenizer {
 
     pub fn encode(&self, text: &[u8], bos: bool) -> Vec<usize> {
         let mut tokens = Vec::new();
-        if bos {
+        if bos && BOS < self.vocab.len() {
             tokens.push(BOS);
         }
         if !text.is_empty() {
@@ -86,7 +98,14 @@ impl Tokenizer {
             let end = (i + len).min(text.len());
             match self.lookup.get(&text[i..end]) {
                 Some(&id) => tokens.push(id),
-                None => tokens.extend(text[i..end].iter().map(|&b| b as usize + 3)),
+                None => {
+                    for &b in &text[i..end] {
+                        let id = b as usize + 3;
+                        if id < self.vocab.len() {
+                            tokens.push(id);
+                        }
+                    }
+                }
             }
             i = end;
         }
@@ -115,7 +134,10 @@ impl Tokenizer {
     /// Bytes for `token`, following `prev` (strips the leading space after BOS
     /// and decodes `<0xHH>` byte tokens).
     pub fn decode<'a>(&'a self, prev: usize, token: usize, byte: &'a mut [u8; 1]) -> &'a [u8] {
-        let mut piece: &[u8] = &self.vocab[token];
+        let Some(vocab_piece) = self.vocab.get(token) else {
+            return &[];
+        };
+        let mut piece: &[u8] = vocab_piece;
         if prev == BOS && piece.first() == Some(&b' ') {
             piece = &piece[1..];
         }

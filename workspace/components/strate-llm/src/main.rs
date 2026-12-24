@@ -53,10 +53,16 @@ struct BrkGrower;
 impl OomHandler for BrkGrower {
     fn handle_oom(talc: &mut Talc<Self>, layout: Layout) -> Result<(), ()> {
         let current = call::brk(0).map_err(|_| ())?;
-        let growth = (layout.size().max(layout.align()) + (1 << 20)) & !4095;
-        let new = call::brk(current + growth).map_err(|_| ())?;
+        let need = layout
+            .size()
+            .max(layout.align())
+            .checked_add(1 << 20)
+            .ok_or(())?;
+        let growth = need & !4095;
+        let target = current.checked_add(growth).ok_or(())?;
+        let new = call::brk(target).map_err(|_| ())?;
         let actual = new.saturating_sub(current);
-        if actual == 0 {
+        if actual == 0 || new < current {
             return Err(());
         }
         unsafe {
@@ -99,16 +105,29 @@ fn read_file<T: Copy + Default>(path: &str) -> Result<(Vec<T>, usize), &'static 
     let mut buf: Vec<T> = Vec::new();
     let mut len = 0usize; // bytes
     loop {
-        let need = (len + CHUNK).div_ceil(word);
+        let next = len.checked_add(CHUNK).ok_or("file too large")?;
+        let need = next.div_ceil(word);
         if buf.len() < need {
             buf.resize(need, T::default());
         }
+        let total = buf
+            .len()
+            .checked_mul(word)
+            .ok_or("file too large")?;
         let bytes = unsafe {
-            core::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, buf.len() * word)
+            core::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, total)
         };
-        match call::read(fd, &mut bytes[len..len + CHUNK]) {
+        let avail = total.saturating_sub(len).min(CHUNK);
+        if avail == 0 {
+            let _ = call::close(fd);
+            return Err("file too large");
+        }
+        match call::read(fd, &mut bytes[len..len + avail]) {
             Ok(0) => break,
-            Ok(n) => len += n,
+            Ok(n) => {
+                let n = core::cmp::min(n, avail);
+                len += n;
+            }
             Err(_) => {
                 let _ = call::close(fd);
                 return Err("read failed");
