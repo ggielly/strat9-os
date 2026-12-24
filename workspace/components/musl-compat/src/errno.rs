@@ -19,6 +19,7 @@ pub const EMFILE: i64 = 24;
 pub const ENOTTY: i64 = 25;
 pub const ENOSPC: i64 = 28;
 pub const EPIPE: i64 = 32;
+pub const ENAMETOOLONG: i64 = 36;
 pub const ENOTSOCK: i64 = 88;
 pub const EDESTADDRREQ: i64 = 89;
 pub const EMSGSIZE: i64 = 90;
