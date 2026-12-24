@@ -107,10 +107,28 @@ impl Bpb {
         if bytes_per_sector != SECTOR_SIZE as u16 {
             return None;
         }
-        if num_fats == 0 || sectors_per_fat_32 == 0 {
+        if !sectors_per_cluster.is_power_of_two() || sectors_per_cluster > 128 {
             return None;
         }
-        if root_cluster < 2 {
+        if reserved_sectors == 0
+            || num_fats == 0
+            || sectors_per_fat_32 == 0
+            || total_sectors_32 == 0
+            || root_cluster < 2
+        {
+            return None;
+        }
+        let fat_sectors = sectors_per_fat_32.checked_mul(num_fats as u32)?;
+        let data_start = (reserved_sectors as u32).checked_add(fat_sectors)?;
+        if data_start >= total_sectors_32 {
+            return None;
+        }
+        let clusters = (total_sectors_32 - data_start) / sectors_per_cluster as u32;
+        if clusters == 0 {
+            return None;
+        }
+        let max_cluster = 2u32.checked_add(clusters)?;
+        if root_cluster >= max_cluster {
             return None;
         }
 
@@ -141,7 +159,7 @@ impl Bpb {
     /// Convert a cluster number to the LBA of its first sector.
     /// Returns None if the cluster number is invalid.
     fn cluster_to_lba(&self, cluster: u32) -> Option<u32> {
-        if cluster < 2 {
+        if cluster < 2 || cluster >= self.max_cluster() {
             return None;
         }
         let offset = (cluster as u64 - 2) * self.sectors_per_cluster as u64;
@@ -152,8 +170,7 @@ impl Bpb {
         Some(lba as u32)
     }
 
-    /// Maximum valid cluster id for this volume.
-    #[allow(dead_code)] // Retained FAT32 cluster-bound helper.
+    /// Exclusive upper bound on valid cluster ids for this volume.
     fn max_cluster(&self) -> u32 {
         let data_sectors = self
             .total_sectors_32
@@ -182,6 +199,17 @@ impl DirEntry {
 
     fn is_file(&self) -> bool {
         self.attr & ATTR_DIRECTORY == 0
+    }
+    fn full_name(&self) -> heapless::String<255> {
+        match &self.name {
+            DirEntryName::Long(name) => name.clone(),
+            DirEntryName::Short(sfn) => {
+                let short = ShortNameDisplay::from_sfn(sfn);
+                let mut out = heapless::String::<255>::new();
+                let _ = out.push_str(short.as_str());
+                out
+            }
+        }
     }
 }
 
@@ -419,24 +447,20 @@ impl<'a, B: BlockDevice> FatFs<'a, B> {
         buf: &mut [u8; SECTOR_SIZE],
         kernel_block_size: usize,
     ) -> Option<()> {
-        if kernel_block_size >= SECTOR_SIZE {
-            // Kernel block >= FAT sector: read one block, take first 512 bytes
-            let mut block_buf = [0u8; 4096];
-            dev.read_block(fat32_sector as u64, &mut block_buf[..kernel_block_size])
-                .ok()?;
-            let n = SECTOR_SIZE.min(kernel_block_size);
-            buf[..n].copy_from_slice(&block_buf[..n]);
-        } else {
-            // Kernel block < FAT sector: read multiple blocks
-            let blocks_per_sector = SECTOR_SIZE / kernel_block_size;
-            let base_lba = fat32_sector as u64 * blocks_per_sector as u64;
-            let mut block_buf = [0u8; 4096];
-            for i in 0..blocks_per_sector {
-                dev.read_block(base_lba + i as u64, &mut block_buf[..kernel_block_size])
-                    .ok()?;
-                let dst = i * kernel_block_size;
-                buf[dst..dst + kernel_block_size].copy_from_slice(&block_buf[..kernel_block_size]);
-            }
+        if kernel_block_size == 0 || kernel_block_size > 4096 {
+            return None;
+        }
+        let mut block_buf = [0u8; 4096];
+        let mut byte_offset = (fat32_sector as u64).checked_mul(SECTOR_SIZE as u64)?;
+        let mut copied = 0usize;
+        while copied < SECTOR_SIZE {
+            let lba = byte_offset / kernel_block_size as u64;
+            let in_block = (byte_offset % kernel_block_size as u64) as usize;
+            dev.read_block(lba, &mut block_buf[..kernel_block_size]).ok()?;
+            let take = (kernel_block_size - in_block).min(SECTOR_SIZE - copied);
+            buf[copied..copied + take].copy_from_slice(&block_buf[in_block..in_block + take]);
+            copied += take;
+            byte_offset = byte_offset.checked_add(take as u64)?;
         }
         Some(())
     }
@@ -448,19 +472,20 @@ impl<'a, B: BlockDevice> FatFs<'a, B> {
 
     /// Read the next cluster number from the FAT table.
     fn next_cluster(&mut self, cluster: u32) -> Option<u32> {
-        if cluster < 2 {
+        if cluster < 2 || cluster >= self.bpb.max_cluster() {
             return None;
         }
 
-        let fat_offset = cluster as usize * 4;
-        let fat_sector = self.bpb.fat_start_sector() + (fat_offset / SECTOR_SIZE) as u32;
-        let entry_offset = fat_offset % SECTOR_SIZE;
-
-        // Bounds check: ensure the 4-byte entry fits within the sector
-        if entry_offset + 4 > SECTOR_SIZE {
-            crate::serial_println!("[fat32] FAT entry crosses sector boundary (corrupt?)");
+        let fat_offset = (cluster as u64).checked_mul(4)?;
+        let fat_sector_offset = fat_offset / SECTOR_SIZE as u64;
+        if fat_sector_offset >= self.bpb.sectors_per_fat_32 as u64 {
             return None;
         }
+        let fat_sector = self
+            .bpb
+            .fat_start_sector()
+            .checked_add(fat_sector_offset as u32)?;
+        let entry_offset = (fat_offset % SECTOR_SIZE as u64) as usize;
 
         let mut sector_buf = [0u8; SECTOR_SIZE];
         self.read_sector(fat_sector, &mut sector_buf)?;
@@ -472,8 +497,11 @@ impl<'a, B: BlockDevice> FatFs<'a, B> {
             sector_buf[entry_offset + 3],
         ]) & 0x0FFF_FFFF;
 
-        if entry >= FAT32_EOC {
+        if entry >= FAT32_EOC || entry < 2 {
             Some(0)
+        } else if entry >= 0x0FFF_FFF0 {
+            // Reserved/bad cluster marker (including 0x0FFFFFF7).
+            None
         } else {
             Some(entry)
         }
@@ -492,13 +520,16 @@ impl<'a, B: BlockDevice> FatFs<'a, B> {
         let spc = self.bpb.sectors_per_cluster as u32;
         let mut data = alloc::vec::Vec::new();
 
-        // Pre-allocate based on max_bytes if known
+        // Pre-allocate a bounded amount based on max_bytes if known.
         if let Some(max) = max_bytes {
-            data.reserve(max);
+            data.try_reserve(max.min(1024 * 1024)).ok()?;
         }
 
         let mut current = start_cluster;
 
+        if clusters_to_skip > MAX_CLUSTER_CHAIN {
+            return None;
+        }
         // Skip clusters
         for _ in 0..clusters_to_skip {
             current = self.next_cluster(current)?;
@@ -517,9 +548,12 @@ impl<'a, B: BlockDevice> FatFs<'a, B> {
 
             let cluster_lba = self.bpb.cluster_to_lba(current)?;
 
+            data.try_reserve((spc as usize).saturating_mul(SECTOR_SIZE))
+                .ok()?;
             for s in 0..spc {
                 let mut sector_buf = [0u8; SECTOR_SIZE];
-                self.read_sector(cluster_lba + s, &mut sector_buf)?;
+                let lba = cluster_lba.checked_add(s)?;
+                self.read_sector(lba, &mut sector_buf)?;
                 data.extend_from_slice(&sector_buf);
 
                 if let Some(max) = max_bytes {
@@ -556,8 +590,11 @@ impl<'a, B: BlockDevice> FatFs<'a, B> {
     /// - Volume ID entries (attr == 0x08)
     fn parse_dir_entries(&self, data: &[u8]) -> Option<alloc::vec::Vec<DirEntry>> {
         let mut entries = alloc::vec::Vec::new();
-        let mut lfn_chars: heapless::Vec<char, 255> = heapless::Vec::new();
+        let mut lfn_units = [0xFFFFu16; 260];
+        let mut lfn_len = 0usize;
         let mut lfn_checksum: u8 = 0;
+        // Expected next ordinal in a valid LFN sequence (0 when inactive).
+        let mut lfn_next: u8 = 0;
         let mut i = 0;
 
         while i + DIR_ENTRY_SIZE <= data.len() {
@@ -571,7 +608,7 @@ impl<'a, B: BlockDevice> FatFs<'a, B> {
 
             // Deleted entry : clear LFN state
             if raw[0] == 0xE5 {
-                lfn_chars.clear();
+                lfn_next = 0;
                 continue;
             }
 
@@ -581,16 +618,28 @@ impl<'a, B: BlockDevice> FatFs<'a, B> {
             if attr == ATTR_LFN {
                 let seq = raw[0];
                 let is_last = (seq & 0x40) != 0;
-                let _index = seq & 0x3F;
+                let ordinal = seq & 0x1F;
                 let chksum = raw[13];
 
-                if is_last {
-                    lfn_chars.clear();
-                    lfn_checksum = chksum;
-                } else if lfn_checksum != chksum {
-                    // Checksum mismatch : broken LFN sequence, discard
-                    lfn_chars.clear();
+                if ordinal == 0 || ordinal > 20 {
+                    lfn_next = 0;
                     continue;
+                }
+                if is_last {
+                    lfn_len = ordinal as usize * 13;
+                    if lfn_len > lfn_units.len() {
+                        lfn_next = 0;
+                        continue;
+                    }
+                    lfn_units[..lfn_len].fill(0xFFFF);
+                    lfn_checksum = chksum;
+                    lfn_next = ordinal;
+                } else if lfn_next == 0 || lfn_next != ordinal + 1 || chksum != lfn_checksum {
+                    // Checksum or sequence mismatch: discard the partial name.
+                    lfn_next = 0;
+                    continue;
+                } else {
+                    lfn_next = ordinal;
                 }
 
                 // LFN character positions in the 32-byte entry
@@ -598,19 +647,9 @@ impl<'a, B: BlockDevice> FatFs<'a, B> {
                 // Chars 5-10:  offsets 14,16,18,20,22,24
                 // Chars 11-12: offsets 28,30
                 let positions = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
-                for &pos in &positions {
-                    let lo = raw[pos] as u16;
-                    let hi = raw[pos + 1] as u16;
-                    let ch16 = (hi << 8) | lo;
-                    if ch16 == 0x0000 || ch16 == 0xFFFF {
-                        continue;
-                    }
-                    if let Some(c) = char::from_u32(ch16 as u32) {
-                        // Push in order : LFN entries arrive last-to-first,
-                        // so we push each entry's chars in forward order,
-                        // then reverse the entire collected sequence at the end.
-                        let _ = lfn_chars.push(c);
-                    }
+                let base = (ordinal as usize - 1) * 13;
+                for (slot, &pos) in positions.iter().enumerate() {
+                    lfn_units[base + slot] = u16::from_le_bytes([raw[pos], raw[pos + 1]]);
                 }
                 continue;
             }
@@ -621,17 +660,28 @@ impl<'a, B: BlockDevice> FatFs<'a, B> {
             let cluster = (cluster_hi << 16) | cluster_lo;
             let size = u32::from_le_bytes([raw[28], raw[29], raw[30], raw[31]]);
 
-            let name = if !lfn_chars.is_empty() {
-                // LFN entries arrive last-to-first, chars within each entry are forward.
-                // We pushed chars in forward order per entry, but entries are reverse.
-                // So reverse the whole collected sequence to get the correct name.
+            let name = if lfn_next == 1 && lfn_len != 0 {
                 let mut lfn_str = heapless::String::<255>::new();
-                for &c in lfn_chars.iter().rev() {
-                    let _ = lfn_str.push(c);
+                for &unit in &lfn_units[..lfn_len] {
+                    if unit == 0 || unit == 0xFFFF {
+                        break;
+                    }
+                    if let Some(c) = char::from_u32(unit as u32) {
+                        if lfn_str.push(c).is_err() {
+                            break;
+                        }
+                    }
                 }
-                lfn_chars.clear();
-                DirEntryName::Long(lfn_str)
+                lfn_next = 0;
+                if lfn_str.is_empty() {
+                    let mut sfn = [0u8; 11];
+                    sfn.copy_from_slice(&raw[0..11]);
+                    DirEntryName::Short(sfn)
+                } else {
+                    DirEntryName::Long(lfn_str)
+                }
             } else {
+                lfn_next = 0;
                 let mut sfn = [0u8; 11];
                 sfn.copy_from_slice(&raw[0..11]);
                 DirEntryName::Short(sfn)
@@ -695,11 +745,15 @@ impl<'a, B: BlockDevice> FatFs<'a, B> {
                         break;
                     }
                 }
-                // SFN display match (handles lowercase comparison)
-                let display = entry.name.display_name();
-                if display.as_str().eq_ignore_ascii_case(part) {
-                    found = Some(entry.clone());
-                    break;
+                // SFN display match (handles lowercase comparison). Long names
+                // were already compared in full above; never match a truncated
+                // display prefix against a path component.
+                if let DirEntryName::Short(sfn) = &entry.name {
+                    let display = ShortNameDisplay::from_sfn(sfn);
+                    if display.as_str().eq_ignore_ascii_case(part) {
+                        found = Some(entry.clone());
+                        break;
+                    }
                 }
             }
 
@@ -728,8 +782,11 @@ impl<'a, B: BlockDevice> FatFs<'a, B> {
             return Some(alloc::vec::Vec::new());
         }
 
-        let data = self.read_cluster_chain_alloc(entry.cluster)?;
         let file_size = entry.size as usize;
+        if file_size == 0 {
+            return Some(alloc::vec::Vec::new());
+        }
+        let data = self.read_chain(entry.cluster, 0, Some(file_size))?;
 
         // Validate that we read enough data
         if data.len() < file_size {
@@ -768,7 +825,8 @@ impl<'a, B: BlockDevice> FatFs<'a, B> {
 /// - Data: little-endian (1)
 /// - Type: relocatable (1), executable (2), shared (3), or core (4)
 fn is_valid_elf(data: &[u8]) -> bool {
-    if data.len() < 16 {
+    // e_type is read at offsets 16..18; require the complete header prefix.
+    if data.len() < 18 {
         return false;
     }
 
@@ -893,8 +951,8 @@ pub fn load_all_modules<B: BlockDevice>(block_dev: &mut B) -> BootModules {
             continue;
         }
 
-        // Get display name : owns the buffer so no dangling reference
-        let display = entry.name.display_name();
+        // Get the complete display name (LFN names are not truncated).
+        let display = entry.full_name();
         let name_str = display.as_str();
 
         let stem = name_str.strip_suffix(".elf").unwrap_or(name_str);
@@ -952,8 +1010,8 @@ fn load_elf_from_fat<B: BlockDevice>(
     }
 
     // Read the file data
-    let file_data = fs.read_cluster_chain_alloc(entry.cluster)?;
     let file_size = entry.size as usize;
+    let file_data = fs.read_chain(entry.cluster, 0, Some(file_size))?;
 
     // Validate that we read enough data
     if file_data.len() < file_size {
