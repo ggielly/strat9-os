@@ -26,3 +26,34 @@ pub use strat9_abi::boot::{KernelArgs, MemoryKind, MemoryRegion};
 pub use crate::arch::riscv64::boot::{
     DtbError, RiscvBootInfo, RiscvMemoryRegion, RiscvMemoryRegionKind, MAX_DTB_MEMORY_REGIONS,
 };
+
+/// Validate the bootloader-supplied kernel ELF physical window and return its
+/// canonical HHDM virtual start and length.
+pub fn kernel_elf_window(base: u64, size: u64, hhdm: u64) -> Option<(u64, usize)> {
+    if base == 0 || size == 0 || size > isize::MAX as u64 {
+        return None;
+    }
+    let size = usize::try_from(size).ok()?;
+    let virt_base = base.checked_add(hhdm)?;
+    let virt_last = virt_base.checked_add(size as u64 - 1)?;
+    if !canonical_virtual(virt_base)
+        || !canonical_virtual(virt_last)
+        || (virt_base >> 47) != (virt_last >> 47)
+    {
+        return None;
+    }
+    Some((virt_base, size))
+}
+
+/// Check the handoff layout version before interpreting pointer fields.
+pub fn validate_abi_version(version: u32) -> Result<(), &'static str> {
+    if version == strat9_abi::boot::STRAT9_BOOT_ABI_VERSION {
+        Ok(())
+    } else {
+        Err("unsupported boot ABI version")
+    }
+}
+
+fn canonical_virtual(address: u64) -> bool {
+    address < (1 << 47) || address >= 0xFFFF_8000_0000_0000
+}
