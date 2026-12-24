@@ -1348,17 +1348,19 @@ pub fn paint_text_field<T: Target + ?Sized>(
 pub fn scrollbar_thumb_rect(track: Rect, value: i32, min: i32, max: i32, page: i32) -> Rect {
     const ARROW: u32 = 16;
     let inner_h = track.h.saturating_sub(2 * ARROW);
-    let range = (max - min - page).max(1);
-    let thumb_h = ((page as i64 * inner_h as i64) / range as i64).clamp(8, inner_h as i64) as u32;
-    let pos = if max - min - page <= 0 {
+    let range = (max as i64 - min as i64 - page as i64).max(1);
+    let max_thumb = inner_h as i64;
+    let thumb_h = ((page as i64 * inner_h as i64) / range)
+        .clamp(max_thumb.min(8), max_thumb) as u32;
+    let span = (max as i64 - min as i64 - page as i64).max(0);
+    let pos = if span == 0 {
         0
     } else {
-        (value - min).clamp(0, max - min - page) as i64 * (inner_h as i64 - thumb_h as i64)
-            / range as i64
+        (value as i64 - min as i64).clamp(0, span) * (inner_h as i64 - thumb_h as i64) / range
     };
     Rect {
-        x: track.x + 2,
-        y: track.y + ARROW as i32 + pos as i32,
+        x: clamp_i32(track.x as i64 + 2),
+        y: clamp_i32(track.y as i64 + ARROW as i64 + pos),
         w: track.w.saturating_sub(4),
         h: thumb_h,
     }
@@ -2264,6 +2266,22 @@ mod tests {
         assert!(thumb.y + thumb.h as i32 <= track.y + track.h as i32 - 16);
         assert!(thumb.x >= track.x);
         assert!(thumb.x + thumb.w as i32 <= track.x + track.w as i32);
+    }
+
+    #[test]
+    fn scrollbar_small_tracks_do_not_panic() {
+        for h in [0u32, 1, 2, 10, 31, 32] {
+            let track = Rect {
+                x: 0,
+                y: 0,
+                w: 16,
+                h,
+            };
+            let thumb = scrollbar_thumb_rect(track, 0, 0, 100, 20);
+            assert!(thumb.h <= h);
+            let mut t = Buf::new(32, 32);
+            paint_scrollbar(&mut t, track, &WIN95_PALETTE, 0, 0, 100, 20);
+        }
     }
 
     #[test]
