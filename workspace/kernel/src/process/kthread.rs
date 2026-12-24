@@ -59,6 +59,31 @@ extern "C" fn kthread_trampoline(arg0: u64) -> ! {
 /// Returns the `TaskId` of the new task once it is registered with the
 /// scheduler (it may not have started running yet).
 pub fn spawn<F: FnOnce() + Send + 'static>(name: &str, f: F) -> Result<TaskId, &'static str> {
+    spawn_inner(name, None, None, f)
+}
+
+/// Spawn a kernel worker thread that borrows `process` (address space and fd
+/// table) from an owner task, optionally with a fixed CPU affinity mask.
+///
+/// Used by `IORING_SETUP_SQPOLL` so the polling thread runs in the ring
+/// owner's VFS/fd/user-memory context without sharing its signal/exit
+/// lifecycle. Its exit path skips process teardown.
+pub fn spawn_with_process<F: FnOnce() + Send + 'static>(
+    name: &str,
+    process: Arc<crate::process::process::Process>,
+    priority: TaskPriority,
+    affinity_cpu: Option<usize>,
+    f: F,
+) -> Result<TaskId, &'static str> {
+    spawn_inner(name, Some(process), Some((priority, affinity_cpu)), f)
+}
+
+fn spawn_inner<F: FnOnce() + Send + 'static>(
+    name: &str,
+    process: Option<Arc<crate::process::process::Process>>,
+    options: Option<(TaskPriority, Option<usize>)>,
+    f: F,
+) -> Result<TaskId, &'static str> {
     let stored: Box<dyn FnOnce() + Send> = Box::new(f);
 
     // `Task::new_kernel_task_with_stack` declares `extern "C" fn() -> !`, while
@@ -69,12 +94,25 @@ pub fn spawn<F: FnOnce() + Send + 'static>(name: &str, f: F) -> Result<TaskId, &
     let entry: extern "C" fn() -> ! =
         unsafe { core::mem::transmute(kthread_trampoline as *const ()) };
 
-    let task = Task::new_kernel_task_with_stack(
+    let (priority, affinity_cpu) = options.unwrap_or((TaskPriority::Normal, None));
+    let mut task = Task::new_kernel_task_with_stack(
         entry,
         name,
-        TaskPriority::Normal,
+        priority,
         Task::DEFAULT_STACK_SIZE,
     )?;
+
+    if let Some(process) = process {
+        let task_mut = Arc::get_mut(&mut task).ok_or("kthread task already shared")?;
+        task_mut.process = process;
+        task_mut.is_kthread.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(cpu) = affinity_cpu {
+        let task_mut = Arc::get_mut(&mut task).ok_or("kthread task already shared")?;
+        let bit = 1u64.checked_shl(cpu as u32).unwrap_or(0);
+        task_mut.affinity_mask.store(bit, core::sync::atomic::Ordering::Relaxed);
+        task_mut.home_cpu.store(cpu, core::sync::atomic::Ordering::Relaxed);
+    }
 
     // Only leak the closure into the task frame once task creation succeeded,
     // so a failed allocation cannot leak the box.

@@ -40,6 +40,7 @@ unsafe impl crate::memory::userslice::UserPod for TimeSpec {}
 /// Clock IDs for clock_gettime (POSIX-compatible subset)
 pub const CLOCK_MONOTONIC: u32 = 1;
 pub const CLOCK_REALTIME: u32 = 0;
+pub const CLOCK_BOOTTIME: u32 = 7;
 
 /// Flag for clock_nanosleep: request is an absolute time based on the clock.
 const TIMER_ABSTIME: i32 = 1;
@@ -137,18 +138,49 @@ pub fn set_realtime_ns(unix_ns: u64) {
 ///
 /// # POSIX compatibility
 /// This follows the POSIX signature: `int clock_gettime(clockid_t clock_id, struct timespec *tp)`
+/// Read the current time in nanoseconds for a supported clock id.
+pub fn clock_gettime_ns(clock_id: u32) -> Result<u64, SyscallError> {
+    // CLOCK_MONOTONIC/CLOCK_BOOTTIME count from boot (with optional per-silo
+    // time-namespace offsets); CLOCK_REALTIME is the RTC-backed wall clock.
+    match clock_id {
+        CLOCK_MONOTONIC => Ok(apply_time_namespace_offset(
+            current_time_ns(),
+            time_namespace_offset(CLOCK_MONOTONIC),
+        )),
+        CLOCK_BOOTTIME => Ok(apply_time_namespace_offset(
+            current_time_ns(),
+            time_namespace_offset(CLOCK_BOOTTIME),
+        )),
+        CLOCK_REALTIME => Ok(realtime_ns()),
+        _ => Err(SyscallError::InvalidArgument),
+    }
+}
+
+fn time_namespace_offset(clock_id: u32) -> i64 {
+    let Some((monotonic, boottime)) = crate::silo::time_offsets_for_current_task() else {
+        return 0;
+    };
+    match clock_id {
+        CLOCK_MONOTONIC => monotonic,
+        CLOCK_BOOTTIME => boottime,
+        _ => 0,
+    }
+}
+
+fn apply_time_namespace_offset(base_ns: u64, offset_ns: i64) -> u64 {
+    if offset_ns >= 0 {
+        base_ns.saturating_add(offset_ns as u64)
+    } else {
+        base_ns.saturating_sub(offset_ns.unsigned_abs())
+    }
+}
+
 pub fn sys_clock_gettime(clock_id: u32, tp_ptr: u64) -> Result<u64, SyscallError> {
     if tp_ptr == 0 {
         return Err(SyscallError::Fault);
     }
 
-    // CLOCK_MONOTONIC counts from boot; CLOCK_REALTIME is the RTC-backed
-    // wall clock (Unix epoch).
-    let now_ns = match clock_id {
-        CLOCK_MONOTONIC => current_time_ns(),
-        CLOCK_REALTIME => realtime_ns(),
-        _ => return Err(SyscallError::InvalidArgument),
-    };
+    let now_ns = clock_gettime_ns(clock_id)?;
     let ts = TimeSpec::from_nanos(now_ns);
 
     let user = UserSliceReadWrite::new(tp_ptr, core::mem::size_of::<TimeSpec>())?;
@@ -277,7 +309,7 @@ pub fn sys_clock_nanosleep(
 
     // Validate clock_id
     match clock_id {
-        CLOCK_MONOTONIC | CLOCK_REALTIME => {}
+        CLOCK_MONOTONIC | CLOCK_BOOTTIME | CLOCK_REALTIME => {}
         _ => return Err(SyscallError::InvalidArgument),
     }
 
@@ -303,6 +335,13 @@ pub fn sys_clock_nanosleep(
         let mut deadline = req.to_nanos();
         if clock_id == CLOCK_REALTIME {
             let off = wall_offset_ns();
+            deadline = if off >= 0 {
+                deadline.saturating_sub(off as u64)
+            } else {
+                deadline.saturating_add(off.unsigned_abs())
+            };
+        } else {
+            let off = time_namespace_offset(clock_id);
             deadline = if off >= 0 {
                 deadline.saturating_sub(off as u64)
             } else {

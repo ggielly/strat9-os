@@ -300,6 +300,7 @@ fn build_child_task(
         name: alloc::string::String::from("fork-child"),
         process: alloc::sync::Arc::new(crate::process::process::Process {
             pid,
+            abi: core::sync::atomic::AtomicU8::new(parent.process.abi().as_raw()),
             address_space: crate::process::task::SyncUnsafeCell::new(child_as),
             address_space_lock: crate::sync::SpinLock::new(()),
             fd_table: crate::sync::SpinLock::new(parent_fd),
@@ -335,12 +336,39 @@ fn build_child_task(
             // IPC v2 handles are per-process: copy objects/rights/generations
             // and take an extra reference for every inherited EP_RECV entry.
             ipc_v2: crate::sync::SpinLock::new(parent.process.ipc_v2.lock().fork_clone()),
+            linux_sockets: crate::sync::SpinLock::new(parent.process.linux_sockets.lock().clone()),
+            linux_io_urings: crate::sync::SpinLock::new(
+                parent.process.linux_io_urings.lock().clone(),
+            ),
+            no_new_privs: core::sync::atomic::AtomicBool::new(
+                parent
+                    .process
+                    .no_new_privs
+                    .load(core::sync::atomic::Ordering::Relaxed),
+            ),
+            seccomp_filters: crate::sync::SpinLock::new(
+                parent.process.seccomp_filters.lock().clone(),
+            ),
+            seccomp_strict: core::sync::atomic::AtomicBool::new(
+                parent
+                    .process
+                    .seccomp_strict
+                    .load(core::sync::atomic::Ordering::Relaxed),
+            ),
+            seccomp_listener_fds: crate::sync::SpinLock::new(
+                parent.process.seccomp_listener_fds.lock().clone(),
+            ),
         }),
         // POSIX: pending signals are NOT inherited by the child.
         pending_signals: SignalSet::new(),
+        pending_siginfo: crate::sync::SpinLock::new([None; 64]),
+        is_kthread: core::sync::atomic::AtomicBool::new(false),
         // POSIX: signal mask IS inherited.
         blocked_signals: parent_blocked,
         irq_signal_delivery_blocked: AtomicBool::new(false),
+        cleanup_on_drop: AtomicBool::new(false),
+        rseq_ptr: AtomicU64::new(0),
+        rseq_cpu: AtomicU32::new(u32::MAX),
         signal_stack: SyncUnsafeCell::new(parent_sigstack),
         itimers: crate::process::timer::ITimers::new(),
         wake_pending: AtomicBool::new(false),

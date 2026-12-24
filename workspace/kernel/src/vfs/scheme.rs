@@ -176,6 +176,42 @@ pub trait Scheme: Send + Sync {
         Ok(AsyncSubmitResult::Completed(n as i32))
     }
 
+    /// Submit a hardware-polled read against a userspace buffer.
+    ///
+    /// Default returns `NotImplemented` so unsupported schemes fail closed for
+    /// Linux `IORING_SETUP_IOPOLL` instead of silently falling back to software.
+    fn polled_read(
+        &self,
+        _file_id: u64,
+        _offset: u64,
+        _user_buf_vaddr: u64,
+        _len: usize,
+    ) -> Result<PolledIoOutcome, SyscallError> {
+        Err(SyscallError::NotImplemented)
+    }
+
+    /// Submit a hardware-polled write sourced from a userspace buffer.
+    ///
+    /// Default returns `NotImplemented` so unsupported schemes fail closed for
+    /// Linux `IORING_SETUP_IOPOLL` instead of silently falling back to software.
+    fn polled_write(
+        &self,
+        _file_id: u64,
+        _offset: u64,
+        _user_buf_vaddr: u64,
+        _len: usize,
+    ) -> Result<PolledIoOutcome, SyscallError> {
+        Err(SyscallError::NotImplemented)
+    }
+
+    /// Poll a previously submitted hardware-polled operation.
+    ///
+    /// Returns `Ok(None)` while the operation is in flight and `Ok(Some(result))`
+    /// with a byte count or negative errno once it completes.
+    fn poll_polled_io(&self, _token: u64) -> Result<Option<i32>, SyscallError> {
+        Err(SyscallError::NotImplemented)
+    }
+
     /// Close an open file.
     fn close(&self, file_id: u64) -> Result<(), SyscallError>;
 
@@ -318,6 +354,15 @@ pub type DynScheme = Arc<dyn Scheme>;
 pub enum AsyncSubmitResult {
     Completed(i32),
     InFlight,
+}
+
+/// Outcome of a hardware-polled read/write submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolledIoOutcome {
+    /// Completed immediately with a byte count or negative errno.
+    Completed(i32),
+    /// Operation is in flight; the token is passed to [`Scheme::poll_polled_io`].
+    InFlight(u64),
 }
 
 pub const DEV_RAMFS: u64 = 1;

@@ -69,6 +69,8 @@ pub enum DeferredWork {
     /// Poll the thermal/EC state. EC transactions can spin for a long
     /// time, so they must not run in the timer interrupt.
     ThermalPoll = 1 << 4,
+    /// Retry pending Linux `io_uring` async requests and drive SQPOLL rings.
+    IoUring = 1 << 5,
 }
 
 /// Minimum ticks between two NIC watchdog passes.
@@ -244,6 +246,10 @@ pub fn process_deferred_work() -> bool {
 
     if pending & DeferredWork::PerTaskAccounting as u32 != 0 {
         super::silo_cpu::tick_sweep();
+    }
+
+    if pending & DeferredWork::IoUring as u32 != 0 {
+        crate::syscall::linux_io_uring::process_current_task_rings();
     }
 
     if pending & DeferredWork::NicPoll as u32 != 0 {

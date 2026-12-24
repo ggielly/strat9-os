@@ -1580,6 +1580,17 @@ pub mod call {
         unsafe { syscall2(number::SYS_SILO_CONFIG, silo_id, config_ptr) }
     }
 
+    /// Configure argv/environment/working directory used when starting a silo.
+    pub fn silo_set_launch(silo_handle: usize, launch: &data::SiloLaunch) -> error::Result<usize> {
+        unsafe {
+            syscall2(
+                number::SYS_SILO_SET_LAUNCH,
+                silo_handle,
+                launch as *const data::SiloLaunch as usize,
+            )
+        }
+    }
+
     /// Grant per-subsystem access (PATH/IRQ/PCI/DMA) to a silo.
     ///
     /// An empty slice is a no-op and does not enter the kernel.

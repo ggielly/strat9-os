@@ -130,11 +130,11 @@ pub const SMP_ENABLED: bool = true;
 
 /// Run the storage drivers (VirtIO-blk, AHCI, NVMe) during the hardware stage.
 ///
-/// Disabled temporarily: on the Lenovo X13 the storage probe resets the machine
-/// (triple fault, no panic output) right after the VirtIO scan, before USB is
-/// initialised. The BT test only needs initfs/ramfs, so storage can stay off
-/// until the AHCI/NVMe probe is fixed.
-pub const STORAGE_ENABLED: bool = false;
+/// Disabled on bare-metal builds temporarily: on the Lenovo X13 the storage
+/// probe resets the machine (triple fault, no panic output) right after the
+/// VirtIO scan, before USB is initialised. The selftest image enables it to
+/// exercise the AHCI polled I/O path against the QEMU selftest disk.
+pub const STORAGE_ENABLED: bool = cfg!(feature = "selftest");
 
 /// Bluetooth (btusb HCI transport, xHCI event routing, BT summary) at boot.
 ///

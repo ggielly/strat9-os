@@ -649,6 +649,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "oci-bundle"
+version = "0.1.0"
+
+[[package]]
 name = "picoserve"
 version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1143,6 +1147,8 @@ version = "0.1.0"
 dependencies = [
  "alloc-freelist",
  "init-config",
+ "oci-bundle",
+ "strat9-abi",
  "strat9-syscall",
 ]
 

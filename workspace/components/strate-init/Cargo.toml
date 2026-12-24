@@ -9,8 +9,10 @@ authors = ["Guillaume Gielly <guillaume@gielly.fr>"]
 [dependencies]
 # Strat9 Kernel integration
 strat9-syscall = { path = "../syscall", features = ["userspace"] }
+strat9-abi = { workspace = true }
 alloc-freelist = { path = "../alloc-freelist" }
 init-config = { path = "../init-config" }
+oci-bundle = { path = "../oci-bundle" }
 
 [features]
 default = []

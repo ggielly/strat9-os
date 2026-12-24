@@ -96,6 +96,180 @@ pub struct SiloGrantDesc {
     pub _reserved: u64,
 }
 
+/// Launch arguments configured on a silo before `SYS_SILO_START`.
+///
+/// Passed to `SYS_SILO_SET_LAUNCH` (815). Each pointer refers to a flat
+/// byte buffer of NUL-terminated strings (`argv_ptr` is the argv array,
+/// `env_ptr` is the `KEY=VALUE` environment); `cwd_ptr` is an optional
+/// NUL-terminated working directory. Lengths are byte lengths in the calling
+/// process's address space. All fields are little-endian `u64`s, `repr(C)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+pub struct SiloLaunch {
+    /// Pointer to NUL-separated argv strings.
+    pub argv_ptr: u64,
+    /// Byte length of the argv buffer (0 = use the default task name).
+    pub argv_len: u64,
+    /// Pointer to NUL-separated `KEY=VALUE` environment strings.
+    pub env_ptr: u64,
+    /// Byte length of the environment buffer (0 = empty).
+    pub env_len: u64,
+    /// Optional pointer to a NUL-terminated working directory.
+    pub cwd_ptr: u64,
+    /// Byte length of the working directory (including NUL).
+    pub cwd_len: u64,
+    /// Optional pointer to a NUL-terminated container rootfs host path.
+    /// When set, the silo's tasks see this directory as `/`.
+    pub root_ptr: u64,
+    /// Byte length of the rootfs path (including NUL).
+    pub root_len: u64,
+    /// Optional pointer to a NUL-terminated UTS nodename.
+    pub hostname_ptr: u64,
+    /// Byte length of the hostname (including NUL).
+    pub hostname_len: u64,
+    /// Optional pointer to a NUL-terminated UTS domainname.
+    pub domainname_ptr: u64,
+    /// Byte length of the domainname (including NUL).
+    pub domainname_len: u64,
+    /// User id applied to the launched task.
+    pub uid: u64,
+    /// Group id applied to the launched task.
+    pub gid: u64,
+    /// Pointer to an array of `SiloMountDesc` (0 = none).
+    pub mounts_ptr: u64,
+    /// Number of mount descriptors in the array.
+    pub mounts_count: u64,
+    /// Rootfs flags; bit 0 marks the silo rootfs read-only.
+    pub root_flags: u64,
+    /// Namespace flags (`NS_FLAG_*`): PID, UTS, mount, IPC, network, user,
+    /// cgroup and time markers.
+    pub namespace_flags: u64,
+    /// Default seccomp action when no rule matches (`SECCOMP_ACTION_*`).
+    pub seccomp_default: u64,
+    /// Pointer to an array of `SiloSeccompRule` (0 = none).
+    pub seccomp_rules_ptr: u64,
+    /// Number of seccomp rules in the array.
+    pub seccomp_rules_count: u64,
+    /// Time namespace CLOCK_MONOTONIC offset in nanoseconds (two's-complement i64).
+    pub time_monotonic_offset_ns: u64,
+    /// Time namespace CLOCK_BOOTTIME offset in nanoseconds (two's-complement i64).
+    pub time_boottime_offset_ns: u64,
+    /// Pointer to an array of `SiloIdMap` for uid mappings (0 = none).
+    pub uid_map_ptr: u64,
+    /// Number of uid mapping descriptors in the array.
+    pub uid_map_count: u64,
+    /// Pointer to an array of `SiloIdMap` for gid mappings (0 = none).
+    pub gid_map_ptr: u64,
+    /// Number of gid mapping descriptors in the array.
+    pub gid_map_count: u64,
+    /// Optional NUL-terminated OCI `linux.cgroupsPath` string.
+    pub cgroups_path_ptr: u64,
+    /// Byte length of the cgroups path (including NUL).
+    pub cgroups_path_len: u64,
+}
+
+/// One OCI user-namespace id mapping `{containerID, hostID, size}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+pub struct SiloIdMap {
+    pub container_id: u32,
+    pub host_id: u32,
+    pub size: u32,
+    pub _reserved: u32,
+}
+
+impl SiloIdMap {
+    pub const SIZE: usize = core::mem::size_of::<Self>();
+}
+
+/// One seccomp syscall rule: `nr` with action (`SECCOMP_ACTION_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+pub struct SiloSeccompRule {
+    pub nr: u32,
+    pub action: u32,
+}
+impl SiloSeccompRule {
+    pub const SIZE: usize = core::mem::size_of::<Self>();
+    /// Allow the syscall.
+    pub const ACTION_ALLOW: u32 = 0;
+    /// Refuse the syscall with `EPERM`.
+    pub const ACTION_ERRNO: u32 = 1;
+    /// Kill the task on the syscall (`SIGSYS`).
+    pub const ACTION_KILL: u32 = 2;
+}
+
+/// One bind mount requested for a silo through `SYS_SILO_SET_LAUNCH`.
+///
+/// Both paths are NUL-terminated strings in the caller's address space;
+/// lengths include the NUL. `flags` bit 0 marks the mount read-only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+pub struct SiloMountDesc {
+    pub dest_ptr: u64,
+    pub dest_len: u64,
+    pub src_ptr: u64,
+    pub src_len: u64,
+    pub flags: u64,
+}
+
+impl SiloLaunch {
+    /// `namespace_flags` bit: allocate per-silo local PIDs starting at 1.
+    pub const NS_FLAG_PID: u64 = 1 << 0;
+    /// `namespace_flags` bit: per-silo UTS nodename/domainname.
+    pub const NS_FLAG_UTS: u64 = 1 << 1;
+    /// `namespace_flags` bit: per-silo rootfs/bind-mount view.
+    pub const NS_FLAG_MOUNT: u64 = 1 << 2;
+    /// `namespace_flags` bit: per-silo IPC namespace path table.
+    pub const NS_FLAG_IPC: u64 = 1 << 3;
+    /// `namespace_flags` bit: per-silo network namespace (`/net` backend).
+    pub const NS_FLAG_NET: u64 = 1 << 4;
+    /// `namespace_flags` bit: per-silo user namespace (uid/gid maps).
+    pub const NS_FLAG_USER: u64 = 1 << 5;
+    /// `namespace_flags` bit: per-silo cgroup namespace view (`/sys/fs/cgroup`).
+    pub const NS_FLAG_CGROUP: u64 = 1 << 6;
+    /// `namespace_flags` bit: per-silo time namespace clock offsets.
+    pub const NS_FLAG_TIME: u64 = 1 << 7;
+    /// All known `namespace_flags` bits.
+    pub const NS_FLAG_ALL: u64 = Self::NS_FLAG_PID
+        | Self::NS_FLAG_UTS
+        | Self::NS_FLAG_MOUNT
+        | Self::NS_FLAG_IPC
+        | Self::NS_FLAG_NET
+        | Self::NS_FLAG_USER
+        | Self::NS_FLAG_CGROUP
+        | Self::NS_FLAG_TIME;
+
+    /// Map an OCI runtime-spec namespace type to its `namespace_flags` bit.
+    pub fn namespace_flag_for_oci(name: &str) -> Option<u64> {
+        match name {
+            "pid" => Some(Self::NS_FLAG_PID),
+            "uts" => Some(Self::NS_FLAG_UTS),
+            "mount" => Some(Self::NS_FLAG_MOUNT),
+            "ipc" => Some(Self::NS_FLAG_IPC),
+            "network" => Some(Self::NS_FLAG_NET),
+            "user" => Some(Self::NS_FLAG_USER),
+            "cgroup" => Some(Self::NS_FLAG_CGROUP),
+            "time" => Some(Self::NS_FLAG_TIME),
+            _ => None,
+        }
+    }
+}
+
+impl SiloMountDesc {
+    /// Size of one mount descriptor.
+    pub const SIZE: usize = core::mem::size_of::<Self>();
+    /// `flags` bit: writes under this mount are refused.
+    pub const FLAG_READ_ONLY: u64 = 1;
+    /// `flags` bit: create a private memory-backed tmpfs for the mount.
+    pub const FLAG_TMPFS: u64 = 1 << 1;
+}
+
+impl SiloLaunch {
+    /// Size of the wire structure.
+    pub const SIZE: usize = core::mem::size_of::<Self>();
+}
+
 // ── SiloMode ────────────────────────────────────────────────────────────────
 
 /// 9-bit octal silo permission mode (3 control + 3 hardware + 3 registry).
@@ -698,6 +872,12 @@ pub struct SiloConfig {
     /// Reserved for ABI expansion.
     pub dma_reserved: [u8; 7],
 }
+
+/// Silo flag: tasks started in this silo use the Linux x86_64 syscall ABI.
+///
+/// Set by the OCI/bundle runtime (`SiloConfig::flags`); the kernel sets
+/// `ProcessAbi::Linux` on the task before it starts executing.
+pub const SILO_FLAG_LINUX_ABI: u64 = 1 << 5;
 
 impl SiloConfig {
     /// Return a zero-initialized silo configuration.

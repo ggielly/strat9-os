@@ -534,6 +534,9 @@ pub fn sys_ipc_bind_port(
     let path = core::str::from_utf8(&bytes).map_err(SyscallError::from)?;
 
     silo::grant::check_current_task_path(path, true)?;
+    if path == "/net" && crate::silo::current_net_namespace_key() != 0 {
+        return Err(SyscallError::PermissionDenied);
+    }
 
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     let caps = unsafe { &*task.process.capabilities.get() };

@@ -149,6 +149,9 @@ pub fn timer_tick() {
     // inline on the BSP. Now ALL CPUs raise their own deferred work, and the
     // processing happens at safe points on each CPU independently.
     super::deferred_work::raise_tick_deferred_work();
+    if crate::syscall::linux_io_uring::has_active_rings() {
+        super::deferred_work::raise_deferred_work(super::deferred_work::DeferredWork::IoUring);
+    }
 }
 
 /// Check wake deadlines for all tasks and wake up those whose sleep has expired.
