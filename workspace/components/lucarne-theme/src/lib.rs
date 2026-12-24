@@ -53,6 +53,179 @@ pub struct PanelEntry<'a> {
     pub minimized: bool,
 }
 
+/// One row of a theme popup/dropdown menu.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct MenuItem {
+    pub label: &'static str,
+    pub shortcut: &'static str,
+    pub enabled: bool,
+    pub separator: bool,
+    pub checked: bool,
+}
+
+/// Height of a normal popup-menu row.
+pub const MENU_ROW_H: u32 = 20;
+/// Height of a separator row.
+pub const MENU_SEP_H: u32 = 8;
+/// Padding around the menu rows.
+pub const MENU_PAD: u32 = 2;
+/// Check-mark / gutter column width before the label.
+pub const MENU_CHECK_W: u32 = 18;
+/// Eight-row check mark, one bit per column.
+pub const MENU_CHECK_MARK: [u8; 8] = [0x00, 0x00, 0x00, 0x01, 0x03, 0x06, 0x0C, 0x00];
+
+/// `MENU_ROW_H` or `MENU_SEP_H` for one item.
+pub fn menu_item_height(item: &MenuItem) -> u32 {
+    if item.separator {
+        MENU_SEP_H
+    } else {
+        MENU_ROW_H
+    }
+}
+
+/// Total height of a popup menu for `items`, including its 2 px padding.
+pub fn menu_height(items: &[MenuItem]) -> u32 {
+    items.iter().fold(2 * MENU_PAD, |acc, item| {
+        acc.saturating_add(menu_item_height(item))
+    })
+}
+
+fn clamp_i32(v: i64) -> i32 {
+    v.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+}
+
+/// Place a popup menu near `(anchor_x, anchor_y)` so it is fully inside
+/// `screen`, shifting left and/or up when it would overflow. Returns `None`
+/// when the menu cannot fit (zero width or larger than the screen).
+pub fn menu_rect(
+    anchor_x: i32,
+    anchor_y: i32,
+    width: u32,
+    items: &[MenuItem],
+    screen: serenity::Rect,
+) -> Option<serenity::Rect> {
+    let h = menu_height(items);
+    if width == 0 || screen.w == 0 || screen.h == 0 || width > screen.w || h > screen.h {
+        return None;
+    }
+    let sx0 = screen.x as i64;
+    let sy0 = screen.y as i64;
+    let sx1 = sx0 + screen.w as i64;
+    let sy1 = sy0 + screen.h as i64;
+    let mut x = anchor_x as i64;
+    let mut y = anchor_y as i64;
+    if x + width as i64 > sx1 {
+        x = sx1 - width as i64;
+    }
+    if y + h as i64 > sy1 {
+        y = sy1 - h as i64;
+    }
+    if x < sx0 {
+        x = sx0;
+    }
+    if y < sy0 {
+        y = sy0;
+    }
+    Some(serenity::Rect {
+        x: clamp_i32(x),
+        y: clamp_i32(y),
+        w: width,
+        h,
+    })
+}
+
+/// Padded row rect of item `index` inside `menu`.
+pub fn menu_item_rect(
+    menu: serenity::Rect,
+    items: &[MenuItem],
+    index: usize,
+) -> Option<serenity::Rect> {
+    if index >= items.len() {
+        return None;
+    }
+    let mut y = menu.y as i64 + MENU_PAD as i64;
+    for item in &items[..index] {
+        y = y.saturating_add(menu_item_height(item) as i64);
+    }
+    Some(serenity::Rect {
+        x: clamp_i32(menu.x as i64 + MENU_PAD as i64),
+        y: clamp_i32(y),
+        w: menu.w.saturating_sub(2 * MENU_PAD),
+        h: menu_item_height(&items[index]),
+    })
+}
+
+/// Enabled, non-separator item index under `(px, py)`, or `None`. Separators
+/// and disabled rows are transparent to hit-testing.
+pub fn menu_item_at(rect: serenity::Rect, items: &[MenuItem], px: i32, py: i32) -> Option<usize> {
+    if rect.w == 0 || rect.h == 0 {
+        return None;
+    }
+    let menu_bottom = rect.y as i64 + rect.h as i64;
+    for (i, item) in items.iter().enumerate() {
+        if item.separator || !item.enabled {
+            continue;
+        }
+        let Some(r) = menu_item_rect(rect, items, i) else {
+            continue;
+        };
+        if r.y as i64 + r.h as i64 > menu_bottom {
+            continue;
+        }
+        let inside = (px as i64) >= r.x as i64
+            && (py as i64) >= r.y as i64
+            && (px as i64) < r.x as i64 + r.w as i64
+            && (py as i64) < r.y as i64 + r.h as i64;
+        if inside {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Move to the next/previous enabled, non-separator item from `from` by
+/// `step` rows (negative = up). `None` starts before the first item in the
+/// direction of travel.
+pub fn menu_next_enabled(items: &[MenuItem], from: Option<usize>, step: isize) -> Option<usize> {
+    let len = items.len();
+    let enabled = |i: usize| {
+        items
+            .get(i)
+            .is_some_and(|item| item.enabled && !item.separator)
+    };
+    if len == 0 {
+        return None;
+    }
+    if step == 0 {
+        return from.filter(|&i| enabled(i));
+    }
+    let dir = if step > 0 { 1isize } else { -1isize };
+    let mut remaining = step.unsigned_abs();
+    let mut cur = match from {
+        Some(i) => i as isize,
+        None => {
+            if dir > 0 {
+                -1
+            } else {
+                len as isize
+            }
+        }
+    };
+    while remaining > 0 {
+        cur += dir;
+        if cur < 0 || cur >= len as isize {
+            break;
+        }
+        if enabled(cur as usize) {
+            remaining -= 1;
+            if remaining == 0 {
+                return Some(cur as usize);
+            }
+        }
+    }
+    None
+}
+
 /// A desktop theme. One implementation per look (`serenity`, `cde`).
 pub trait Theme {
     fn metrics(&self) -> serenity::Metrics;
@@ -118,6 +291,53 @@ pub trait Theme {
 
     /// Paint the menu row of `frame` (`["File", "Edit", …]`).
     fn paint_menubar<T: serenity::Target>(&self, t: &mut T, frame: serenity::Rect, labels: &[&str]);
+
+    /// Paint the menu row, highlighting the active top-level menu label.
+    fn paint_menubar_active<T: serenity::Target>(
+        &self,
+        t: &mut T,
+        frame: serenity::Rect,
+        labels: &[&str],
+        active: Option<usize>,
+    );
+
+    /// Menu-row rect of a frame, or `None` for themes without a menu row.
+    fn menubar_rect(&self, frame: serenity::Rect) -> Option<serenity::Rect>;
+
+    /// Painted label rect of top-level menu `index`.
+    fn menubar_label_rect(
+        &self,
+        frame: serenity::Rect,
+        labels: &[&str],
+        index: usize,
+    ) -> Option<serenity::Rect>;
+
+    /// Top-level menu label index under `(px, py)`, matching `paint_menubar`.
+    fn menubar_label_at(
+        &self,
+        frame: serenity::Rect,
+        labels: &[&str],
+        px: i32,
+        py: i32,
+    ) -> Option<usize>;
+
+    /// Painted width for a popup/dropdown menu containing `items`.
+    fn menu_width(&self, items: &[MenuItem]) -> u32;
+
+    /// Paint a popup/dropdown menu (body, bevel, check/disabled/shortcut).
+    fn paint_menu<T: serenity::Target>(
+        &self,
+        t: &mut T,
+        rect: serenity::Rect,
+        items: &[MenuItem],
+        hover: Option<usize>,
+    );
+
+    /// Outer edge-grab margin for resizing, in pixels.
+    fn resize_margin(&self) -> i32;
+
+    /// Bottom-right resize grip size, in pixels.
+    fn resize_grip(&self) -> i32;
 
     /// Paint a window icon inside `rect`.
     fn paint_window_icon<T: serenity::Target>(
@@ -237,6 +457,61 @@ impl Theme for Serenity {
         labels: &[&str],
     ) {
         serenity::paint_menubar(t, frame, labels, &serenity::DEFAULT_PALETTE);
+    }
+
+    fn paint_menubar_active<T: serenity::Target>(
+        &self,
+        t: &mut T,
+        frame: serenity::Rect,
+        labels: &[&str],
+        active: Option<usize>,
+    ) {
+        serenity::paint_menubar_active(t, frame, labels, active, &serenity::DEFAULT_PALETTE);
+    }
+
+    fn menubar_rect(&self, frame: serenity::Rect) -> Option<serenity::Rect> {
+        serenity::menubar_rect(frame)
+    }
+
+    fn menubar_label_rect(
+        &self,
+        frame: serenity::Rect,
+        labels: &[&str],
+        index: usize,
+    ) -> Option<serenity::Rect> {
+        serenity::menubar_label_rect(frame, labels, index)
+    }
+
+    fn menubar_label_at(
+        &self,
+        frame: serenity::Rect,
+        labels: &[&str],
+        px: i32,
+        py: i32,
+    ) -> Option<usize> {
+        serenity::menubar_label_at(frame, labels, px, py)
+    }
+
+    fn menu_width(&self, items: &[MenuItem]) -> u32 {
+        serenity::menu_width(items)
+    }
+
+    fn paint_menu<T: serenity::Target>(
+        &self,
+        t: &mut T,
+        rect: serenity::Rect,
+        items: &[MenuItem],
+        hover: Option<usize>,
+    ) {
+        serenity::paint_menu(t, rect, items, hover);
+    }
+
+    fn resize_margin(&self) -> i32 {
+        6
+    }
+
+    fn resize_grip(&self) -> i32 {
+        12
     }
 
     fn paint_window_icon<T: serenity::Target>(
@@ -399,6 +674,61 @@ impl Theme for Cde {
     ) {
     }
 
+    fn paint_menubar_active<T: serenity::Target>(
+        &self,
+        t: &mut T,
+        frame: serenity::Rect,
+        labels: &[&str],
+        active: Option<usize>,
+    ) {
+        cde::paint_menubar_active(t, frame, labels, active);
+    }
+
+    fn menubar_rect(&self, frame: serenity::Rect) -> Option<serenity::Rect> {
+        cde::menubar_rect(frame)
+    }
+
+    fn menubar_label_rect(
+        &self,
+        frame: serenity::Rect,
+        labels: &[&str],
+        index: usize,
+    ) -> Option<serenity::Rect> {
+        cde::menubar_label_rect(frame, labels, index)
+    }
+
+    fn menubar_label_at(
+        &self,
+        frame: serenity::Rect,
+        labels: &[&str],
+        px: i32,
+        py: i32,
+    ) -> Option<usize> {
+        cde::menubar_label_at(frame, labels, px, py)
+    }
+
+    fn menu_width(&self, items: &[MenuItem]) -> u32 {
+        cde::menu_width(items)
+    }
+
+    fn paint_menu<T: serenity::Target>(
+        &self,
+        t: &mut T,
+        rect: serenity::Rect,
+        items: &[MenuItem],
+        hover: Option<usize>,
+    ) {
+        cde::paint_menu(t, rect, items, hover);
+    }
+
+    fn resize_margin(&self) -> i32 {
+        6
+    }
+
+    fn resize_grip(&self) -> i32 {
+        12
+    }
+
     fn paint_window_icon<T: serenity::Target>(
         &self,
         _t: &mut T,
@@ -512,6 +842,61 @@ impl Theme for Win95 {
         labels: &[&str],
     ) {
         win95::paint_menubar(t, frame, labels);
+    }
+
+    fn paint_menubar_active<T: serenity::Target>(
+        &self,
+        t: &mut T,
+        frame: serenity::Rect,
+        labels: &[&str],
+        active: Option<usize>,
+    ) {
+        win95::paint_menubar_active(t, frame, labels, active);
+    }
+
+    fn menubar_rect(&self, frame: serenity::Rect) -> Option<serenity::Rect> {
+        win95::menubar_rect(frame)
+    }
+
+    fn menubar_label_rect(
+        &self,
+        frame: serenity::Rect,
+        labels: &[&str],
+        index: usize,
+    ) -> Option<serenity::Rect> {
+        win95::menubar_label_rect(frame, labels, index)
+    }
+
+    fn menubar_label_at(
+        &self,
+        frame: serenity::Rect,
+        labels: &[&str],
+        px: i32,
+        py: i32,
+    ) -> Option<usize> {
+        win95::menubar_label_at(frame, labels, px, py)
+    }
+
+    fn menu_width(&self, items: &[MenuItem]) -> u32 {
+        win95::menu_width(items)
+    }
+
+    fn paint_menu<T: serenity::Target>(
+        &self,
+        t: &mut T,
+        rect: serenity::Rect,
+        items: &[MenuItem],
+        hover: Option<usize>,
+    ) {
+        win95::paint_menu(t, rect, items, hover);
+    }
+
+    fn resize_margin(&self) -> i32 {
+        6
+    }
+
+    fn resize_grip(&self) -> i32 {
+        12
     }
 
     fn paint_window_icon<T: serenity::Target>(
@@ -818,6 +1203,260 @@ mod tests {
             let mut t = Buf::new(1600, 1200);
             Serenity.paint_overlay(&mut t, rect, &["Alpha", "Beta"], 1);
             Cde.paint_overlay(&mut t, rect, &["Alpha", "Beta"], 1);
+        }
+    }
+
+    fn theme_menu_items(checked: bool, shortcut: &'static str) -> [MenuItem; 4] {
+        [
+            MenuItem {
+                label: "Open",
+                shortcut,
+                enabled: true,
+                separator: false,
+                checked,
+            },
+            MenuItem {
+                label: "Disabled",
+                shortcut: "",
+                enabled: false,
+                separator: false,
+                checked: false,
+            },
+            MenuItem {
+                label: "",
+                shortcut: "",
+                enabled: true,
+                separator: true,
+                checked: false,
+            },
+            MenuItem {
+                label: "Quit",
+                shortcut: "Ctrl+Q",
+                enabled: true,
+                separator: false,
+                checked: false,
+            },
+        ]
+    }
+
+    fn diff_pixels(a: &Buf, b: &Buf, region: Rect) -> usize {
+        let mut n = 0usize;
+        let y0 = region.y.max(0) as u32;
+        let x0 = region.x.max(0) as u32;
+        for y in y0..(region.y + region.h as i32).max(0) as u32 {
+            for x in x0..(region.x + region.w as i32).max(0) as u32 {
+                if a.get(x, y) != b.get(x, y) {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    fn check_theme_menu<T: Theme>(theme: &T) {
+        let items = theme_menu_items(true, "F1");
+        let width = theme.menu_width(&items);
+        assert!(width >= 120, "menu width too small: {width}");
+        let screen = Rect {
+            x: 0,
+            y: 0,
+            w: 400,
+            h: 300,
+        };
+        let rect = menu_rect(20, 20, width, &items, screen).expect("menu fits");
+        let mut t = Buf::new(400, 300);
+        theme.paint_menu(&mut t, rect, &items, Some(0));
+        for y in rect.y as u32..(rect.y + rect.h as i32) as u32 {
+            for x in rect.x as u32..(rect.x + rect.w as i32) as u32 {
+                assert_ne!(t.get(x, y), SENTINEL, "({x},{y}) untouched");
+            }
+        }
+
+        let row0 = menu_item_rect(rect, &items, 0).expect("row 0");
+        let mut plain = Buf::new(400, 300);
+        theme.paint_menu(&mut plain, rect, &items, None);
+        let hover_region = Rect {
+            x: row0.x,
+            y: row0.y,
+            w: row0.w,
+            h: row0.h,
+        };
+        assert!(
+            diff_pixels(&t, &plain, hover_region) > 0,
+            "hover did not change any row pixel"
+        );
+
+        // Disabled rows ignore hover.
+        let row1 = menu_item_rect(rect, &items, 1).expect("row 1");
+        let mut disabled_hover = Buf::new(400, 300);
+        theme.paint_menu(&mut disabled_hover, rect, &items, Some(1));
+        assert_eq!(
+            diff_pixels(&disabled_hover, &plain, row1),
+            0,
+            "disabled row was highlighted"
+        );
+
+        // Checked column depends on `checked`.
+        let unchecked = theme_menu_items(false, "F1");
+        let mut no_check = Buf::new(400, 300);
+        theme.paint_menu(&mut no_check, rect, &unchecked, Some(0));
+        let check_region = Rect {
+            x: row0.x,
+            y: row0.y,
+            w: MENU_CHECK_W as u32,
+            h: row0.h,
+        };
+        assert!(
+            diff_pixels(&t, &no_check, check_region) > 0,
+            "check mark not painted"
+        );
+
+        // Shortcut column depends on the shortcut string.
+        let no_shortcut = theme_menu_items(true, "");
+        let mut no_shortcut_t = Buf::new(400, 300);
+        theme.paint_menu(&mut no_shortcut_t, rect, &no_shortcut, Some(0));
+        let shortcut_region = Rect {
+            x: row0.x + row0.w as i32 - 64,
+            y: row0.y,
+            w: 60,
+            h: row0.h,
+        };
+        assert!(
+            diff_pixels(&t, &no_shortcut_t, shortcut_region) > 0,
+            "shortcut not painted"
+        );
+    }
+
+    #[test]
+    fn all_themes_paint_menu_rows_checks_and_shortcuts() {
+        check_theme_menu(&Serenity);
+        check_theme_menu(&Cde);
+        check_theme_menu(&Win95);
+    }
+
+    #[test]
+    fn menu_next_enabled_skips_disabled_and_separators() {
+        let items = theme_menu_items(false, "");
+        assert_eq!(menu_next_enabled(&items, None, 1), Some(0));
+        assert_eq!(menu_next_enabled(&items, Some(0), 1), Some(3));
+        assert_eq!(menu_next_enabled(&items, Some(3), 1), None);
+        assert_eq!(menu_next_enabled(&items, None, -1), Some(3));
+        assert_eq!(menu_next_enabled(&items, Some(3), -1), Some(0));
+        assert_eq!(menu_next_enabled(&items, Some(1), 1), Some(3));
+        assert_eq!(menu_next_enabled(&[], None, 1), None);
+    }
+
+    #[test]
+    fn win95_menubar_labels_hit_test_and_active_paint() {
+        let frame = Rect {
+            x: 100,
+            y: 50,
+            w: 300,
+            h: 200,
+        };
+        let labels = ["File", "Edit", "View", "Help"];
+        let bar = Win95.menubar_rect(frame).expect("menubar");
+        let r0 = Win95
+            .menubar_label_rect(frame, &labels, 0)
+            .expect("label 0");
+        assert_eq!(r0.x, bar.x + 8);
+        assert_eq!(r0.w, win95::text_width("File") + 12);
+        assert_eq!((r0.y, r0.h), (bar.y, bar.h));
+        let r1 = Win95
+            .menubar_label_rect(frame, &labels, 1)
+            .expect("label 1");
+        assert_eq!(r1.x, r0.x + win95::text_width("File") as i32 + 12);
+        assert_eq!(
+            Win95.menubar_label_at(frame, &labels, r0.x + 1, r0.y + 1),
+            Some(0)
+        );
+        assert_eq!(
+            Win95.menubar_label_at(frame, &labels, r1.x + 1, r1.y + 1),
+            Some(1)
+        );
+        assert_eq!(
+            Win95.menubar_label_at(frame, &labels, bar.x + 1, bar.y + 1),
+            None
+        );
+        assert_eq!(Win95.menubar_label_rect(frame, &labels, 99), None);
+
+        let mut plain = Buf::new(600, 400);
+        Win95.paint_menubar(&mut plain, frame, &labels);
+        let mut active = Buf::new(600, 400);
+        Win95.paint_menubar_active(&mut active, frame, &labels, Some(0));
+        assert_ne!(
+            plain.get((r0.x + 1) as u32, (r0.y + 1) as u32),
+            active.get((r0.x + 1) as u32, (r0.y + 1) as u32)
+        );
+    }
+
+    #[test]
+    fn serenity_menubar_labels_hit_test_and_active_paint() {
+        let frame = Rect {
+            x: 100,
+            y: 50,
+            w: 300,
+            h: 200,
+        };
+        let labels = ["File", "Edit", "View", "Help"];
+        let bar = Serenity.menubar_rect(frame).expect("menubar");
+        let r0 = Serenity
+            .menubar_label_rect(frame, &labels, 0)
+            .expect("label 0");
+        assert_eq!(r0.x, bar.x + 16);
+        assert_eq!(r0.w, "File".len() as u32 * 8 + 16);
+        let r1 = Serenity
+            .menubar_label_rect(frame, &labels, 1)
+            .expect("label 1");
+        assert_eq!(r1.x, r0.x + "File".len() as i32 * 8 + 16);
+        assert_eq!(
+            Serenity.menubar_label_at(frame, &labels, r0.x + 1, r0.y + 1),
+            Some(0)
+        );
+        assert_eq!(
+            Serenity.menubar_label_at(frame, &labels, r1.x + 1, r1.y + 1),
+            Some(1)
+        );
+        assert_eq!(
+            Serenity.menubar_label_at(frame, &labels, bar.x + 1, bar.y + 1),
+            None
+        );
+
+        let mut plain = Buf::new(600, 400);
+        Serenity.paint_menubar(&mut plain, frame, &labels);
+        let mut active = Buf::new(600, 400);
+        Serenity.paint_menubar_active(&mut active, frame, &labels, Some(0));
+        assert_ne!(
+            plain.get((r0.x + 1) as u32, (r0.y + 1) as u32),
+            active.get((r0.x + 1) as u32, (r0.y + 1) as u32)
+        );
+    }
+
+    #[test]
+    fn cde_has_no_menubar() {
+        let frame = Rect {
+            x: 0,
+            y: 0,
+            w: 300,
+            h: 200,
+        };
+        let labels = ["File", "Edit"];
+        assert!(Cde.menubar_rect(frame).is_none());
+        assert!(Cde.menubar_label_rect(frame, &labels, 0).is_none());
+        assert!(Cde.menubar_label_at(frame, &labels, 10, 10).is_none());
+        let mut t = Buf::new(400, 300);
+        Cde.paint_menubar_active(&mut t, frame, &labels, Some(0));
+    }
+
+    #[test]
+    fn resize_metrics_are_exposed_by_all_themes() {
+        for (margin, grip) in [
+            (Serenity.resize_margin(), Serenity.resize_grip()),
+            (Cde.resize_margin(), Cde.resize_grip()),
+            (Win95.resize_margin(), Win95.resize_grip()),
+        ] {
+            assert!(margin > 0 && margin <= 12);
+            assert!(grip >= margin / 2 && grip <= 32);
         }
     }
 }

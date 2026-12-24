@@ -196,6 +196,16 @@ fn lines_for(tab: usize, env: &AppEnv, max_w: u32) -> Vec<String> {
                 "Double-click titlebar - maximize or restore window",
                 max_w,
             );
+            push_wrapped(
+                &mut out,
+                "Drag titlebar - move window; drag edges/corners - resize in 8 directions",
+                max_w,
+            );
+            push_wrapped(
+                &mut out,
+                "F10 - open window menu bar; Up/Down/Left/Right/Enter/Escape navigate menus",
+                max_w,
+            );
             push_wrapped(&mut out, "", max_w);
             push_wrapped(&mut out, "Per-application hints", max_w);
             push_wrapped(
@@ -266,7 +276,12 @@ fn lines_for(tab: usize, env: &AppEnv, max_w: u32) -> Vec<String> {
             push_wrapped(&mut out, "Limitations", max_w);
             push_wrapped(
                 &mut out,
-                "Rendering: 12h/24h panel clock, up to 20 taskbar entries with dynamic widths, a scrollable Start menu on short screens, and runtime theme switching are available.",
+                "Rendering: 12h/24h panel clock, up to 20 taskbar entries with dynamic widths, a scrollable Start menu on short screens, runtime theme switching, theme-drawn context/dropdown menus and 8-way window resizing are available.",
+                max_w,
+            );
+            push_wrapped(
+                &mut out,
+                "Menus: window dropdown entries are fixed; Edit/Format commands and media transport controls are disabled when no backend exists.",
                 max_w,
             );
             push_wrapped(

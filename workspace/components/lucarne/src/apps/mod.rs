@@ -40,7 +40,7 @@
 //! Backspace twice when they already handle them in `text()`.
 
 use alloc::{boxed::Box, string::String, vec::Vec};
-use lucarne_theme::{serenity::Rect as ThemeRect, win95};
+use lucarne_theme::{serenity::Rect as ThemeRect, win95, MenuItem};
 
 use crate::desktop::{Canvas, ThemeKind};
 
@@ -279,6 +279,261 @@ pub fn meta(kind: WinKind) -> AppMeta {
     }
 }
 
+/// One shell menu action dispatched from a window menubar dropdown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuAction {
+    CloseWindow,
+    Minimize,
+    MaximizeRestore,
+    LogOff,
+    OpenApp(WinKind),
+    Help,
+    Shortcuts,
+    About,
+}
+
+const MENU_FILE: [MenuItem; 3] = [
+    MenuItem {
+        label: "Close Window",
+        shortcut: "",
+        enabled: true,
+        separator: false,
+        checked: false,
+    },
+    MenuItem {
+        label: "",
+        shortcut: "",
+        enabled: false,
+        separator: true,
+        checked: false,
+    },
+    MenuItem {
+        label: "Log Off...",
+        shortcut: "Ctrl+Alt+L",
+        enabled: true,
+        separator: false,
+        checked: false,
+    },
+];
+
+const MENU_EDIT: [MenuItem; 5] = [
+    MenuItem {
+        label: "Undo",
+        shortcut: "",
+        enabled: false,
+        separator: false,
+        checked: false,
+    },
+    MenuItem {
+        label: "Cut",
+        shortcut: "",
+        enabled: false,
+        separator: false,
+        checked: false,
+    },
+    MenuItem {
+        label: "Copy",
+        shortcut: "",
+        enabled: false,
+        separator: false,
+        checked: false,
+    },
+    MenuItem {
+        label: "Paste",
+        shortcut: "",
+        enabled: false,
+        separator: false,
+        checked: false,
+    },
+    MenuItem {
+        label: "Select All",
+        shortcut: "",
+        enabled: false,
+        separator: false,
+        checked: false,
+    },
+];
+
+const MENU_VIEW: [MenuItem; 4] = [
+    MenuItem {
+        label: "Maximize / Restore",
+        shortcut: "",
+        enabled: true,
+        separator: false,
+        checked: false,
+    },
+    MenuItem {
+        label: "Minimize",
+        shortcut: "",
+        enabled: true,
+        separator: false,
+        checked: false,
+    },
+    MenuItem {
+        label: "",
+        shortcut: "",
+        enabled: false,
+        separator: true,
+        checked: false,
+    },
+    MenuItem {
+        label: "Close Window",
+        shortcut: "",
+        enabled: true,
+        separator: false,
+        checked: false,
+    },
+];
+
+const MENU_HELP: [MenuItem; 4] = [
+    MenuItem {
+        label: "Help",
+        shortcut: "F1",
+        enabled: true,
+        separator: false,
+        checked: false,
+    },
+    MenuItem {
+        label: "Shortcuts",
+        shortcut: "",
+        enabled: true,
+        separator: false,
+        checked: false,
+    },
+    MenuItem {
+        label: "",
+        shortcut: "",
+        enabled: false,
+        separator: true,
+        checked: false,
+    },
+    MenuItem {
+        label: "About Lucarne",
+        shortcut: "",
+        enabled: true,
+        separator: false,
+        checked: false,
+    },
+];
+
+const MENU_FORMAT: [MenuItem; 2] = [
+    MenuItem {
+        label: "Word Wrap",
+        shortcut: "",
+        enabled: false,
+        separator: false,
+        checked: false,
+    },
+    MenuItem {
+        label: "Font...",
+        shortcut: "",
+        enabled: false,
+        separator: false,
+        checked: false,
+    },
+];
+
+const MENU_OPTIONS: [MenuItem; 3] = [
+    MenuItem {
+        label: "Settings...",
+        shortcut: "",
+        enabled: true,
+        separator: false,
+        checked: false,
+    },
+    MenuItem {
+        label: "",
+        shortcut: "",
+        enabled: false,
+        separator: true,
+        checked: false,
+    },
+    MenuItem {
+        label: "Log Off...",
+        shortcut: "Ctrl+Alt+L",
+        enabled: true,
+        separator: false,
+        checked: false,
+    },
+];
+
+const MENU_PLAY: [MenuItem; 5] = [
+    MenuItem {
+        label: "Open Media Player",
+        shortcut: "",
+        enabled: true,
+        separator: false,
+        checked: false,
+    },
+    MenuItem {
+        label: "",
+        shortcut: "",
+        enabled: false,
+        separator: true,
+        checked: false,
+    },
+    MenuItem {
+        label: "Play/Pause",
+        shortcut: "",
+        enabled: false,
+        separator: false,
+        checked: false,
+    },
+    MenuItem {
+        label: "Stop",
+        shortcut: "",
+        enabled: false,
+        separator: false,
+        checked: false,
+    },
+    MenuItem {
+        label: "Next Track",
+        shortcut: "",
+        enabled: false,
+        separator: false,
+        checked: false,
+    },
+];
+
+/// Dropdown items for top-level menu `label` of a `kind` window. Unknown or
+/// inapplicable labels return an empty slice (honest unavailable).
+pub fn menu_items_for(kind: WinKind, label: &'static str) -> &'static [MenuItem] {
+    if !meta(kind).menus.iter().any(|&m| m == label) {
+        return &[];
+    }
+    match label {
+        "File" => &MENU_FILE,
+        "Edit" => &MENU_EDIT,
+        "View" => &MENU_VIEW,
+        "Help" => &MENU_HELP,
+        "Format" => &MENU_FORMAT,
+        "Options" => &MENU_OPTIONS,
+        "Play" => &MENU_PLAY,
+        _ => &[],
+    }
+}
+
+/// Map an enabled dropdown item onto the shell action it executes.
+pub fn menu_action_for(kind: WinKind, menu: &str, item: &str) -> Option<MenuAction> {
+    if !meta(kind).menus.iter().any(|&m| m == menu) {
+        return None;
+    }
+    match (menu, item) {
+        ("File", "Close Window") => Some(MenuAction::CloseWindow),
+        ("File", "Log Off...") => Some(MenuAction::LogOff),
+        ("View", "Maximize / Restore") => Some(MenuAction::MaximizeRestore),
+        ("View", "Minimize") => Some(MenuAction::Minimize),
+        ("View", "Close Window") => Some(MenuAction::CloseWindow),
+        ("Help", "Help") => Some(MenuAction::Help),
+        ("Help", "Shortcuts") => Some(MenuAction::Shortcuts),
+        ("Help", "About Lucarne") => Some(MenuAction::About),
+        ("Options", "Settings...") => Some(MenuAction::OpenApp(WinKind::Settings)),
+        ("Options", "Log Off...") => Some(MenuAction::LogOff),
+        ("Play", "Open Media Player") => Some(MenuAction::OpenApp(WinKind::MediaPlayer)),
+        _ => None,
+    }
+}
+
 /// One decoded key press or release.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeyEvent {
@@ -442,6 +697,19 @@ pub trait App {
 
     /// Open a path or perform the app-specific open action.
     fn open_path(&mut self, _path: &str, _env: &AppEnv, _out: &mut Vec<AppAction>) -> bool {
+        false
+    }
+
+    /// Optional application-specific menu command. Return true when the app
+    /// handled the item itself; the desktop otherwise applies generic shell
+    /// actions. Defaults to false so existing apps are unaffected.
+    fn menu_command(
+        &mut self,
+        _menu: &'static str,
+        _item: &'static str,
+        _env: &AppEnv,
+        _out: &mut Vec<AppAction>,
+    ) -> bool {
         false
     }
 }

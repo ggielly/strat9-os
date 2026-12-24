@@ -39,6 +39,7 @@ pub mod geom;
 pub mod image;
 pub mod path;
 pub mod procfs;
+pub mod resize;
 pub mod selection;
 pub mod time;
 pub mod treemap;

@@ -862,8 +862,8 @@ pub fn paint_window_frame<T: Target + ?Sized>(t: &mut T, frame: Rect, title: &st
     draw_text_aa_bold(t, text_x as i32, ty, prefix, TITLE_TEXT, tb);
 }
 
-/// Paint the menu row of `frame`: face-coloured strip, labels left-aligned.
-pub fn paint_menubar<T: Target + ?Sized>(t: &mut T, frame: Rect, labels: &[&str]) {
+/// Menu-row rect of `frame`, matching `paint_menubar`.
+pub fn menubar_rect(frame: Rect) -> Option<Rect> {
     let b = BORDER as i64;
     let rect = Rect {
         x: clamp_i32(frame.x as i64 + b),
@@ -871,19 +871,80 @@ pub fn paint_menubar<T: Target + ?Sized>(t: &mut T, frame: Rect, labels: &[&str]
         w: frame.w.saturating_sub(2 * BORDER),
         h: MENUBAR_H,
     };
-    if rect.w == 0 || rect.h == 0 {
-        return;
-    }
-    fill_rect(t, rect, rect, FACE);
-    let ty = rect.y + ((rect.h as i64 - font_line_height() as i64) / 2) as i32;
+    (rect.w != 0 && rect.h != 0).then_some(rect)
+}
+
+/// Painted rect of top-level label `index` (start x+8, width
+/// `text_width(label)+12`), clipped to the menu row's right edge.
+pub fn menubar_label_rect(frame: Rect, labels: &[&str], index: usize) -> Option<Rect> {
+    let rect = menubar_rect(frame)?;
+    let right = rect.x as i64 + rect.w as i64;
     let mut x = rect.x as i64 + 8;
-    for label in labels {
-        draw_text_aa(t, x as i32, ty, label, WINDOW_TEXT, rect);
-        x += text_width(label) as i64 + 12;
-        if x >= rect.x as i64 + rect.w as i64 {
+    for (i, label) in labels.iter().enumerate() {
+        if x >= right {
             break;
         }
+        let advance = text_width(label) as i64 + 12;
+        if i == index {
+            let w = advance.min(right - x).max(0) as u32;
+            if w == 0 {
+                return None;
+            }
+            return Some(Rect {
+                x: clamp_i32(x),
+                y: rect.y,
+                w,
+                h: rect.h,
+            });
+        }
+        x += advance;
     }
+    None
+}
+
+/// Top-level menu label index under `(px, py)`.
+pub fn menubar_label_at(frame: Rect, labels: &[&str], px: i32, py: i32) -> Option<usize> {
+    for (i, _) in labels.iter().enumerate() {
+        let r = menubar_label_rect(frame, labels, i)?;
+        if contains(r, px as i64, py as i64) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Paint the menu row of `frame`, highlighting `active` (if any).
+pub fn paint_menubar_active<T: Target + ?Sized>(
+    t: &mut T,
+    frame: Rect,
+    labels: &[&str],
+    active: Option<usize>,
+) {
+    let Some(rect) = menubar_rect(frame) else {
+        return;
+    };
+    fill_rect(t, rect, rect, FACE);
+    let ty = rect.y + ((rect.h as i64 - font_line_height() as i64) / 2) as i32;
+    for (i, label) in labels.iter().enumerate() {
+        let Some(lr) = menubar_label_rect(frame, labels, i) else {
+            break;
+        };
+        let is_active = active == Some(i);
+        if is_active {
+            fill_rect(t, rect, lr, SELECTION);
+        }
+        let color = if is_active {
+            SELECTION_TEXT
+        } else {
+            WINDOW_TEXT
+        };
+        draw_text_aa(t, lr.x, ty, label, color, rect);
+    }
+}
+
+/// Paint the menu row of `frame`: face-coloured strip, labels left-aligned.
+pub fn paint_menubar<T: Target + ?Sized>(t: &mut T, frame: Rect, labels: &[&str]) {
+    paint_menubar_active(t, frame, labels, None);
 }
 
 // ---------------------------------------------------------------------------
@@ -1565,119 +1626,34 @@ pub fn paint_tooltip<T: Target + ?Sized>(t: &mut T, rect: Rect, text: &str) {
 // group box, settings card)
 // ---------------------------------------------------------------------------
 
-/// One row of a generic popup menu.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct MenuItem {
-    pub label: &'static str,
-    pub enabled: bool,
-    pub separator: bool,
-    pub checked: bool,
-}
+pub use crate::{
+    menu_height, menu_item_at, menu_item_height, menu_item_rect, menu_next_enabled, menu_rect,
+    MenuItem, MENU_CHECK_W, MENU_PAD, MENU_ROW_H, MENU_SEP_H,
+};
 
-/// Height of a normal popup-menu row.
-pub const MENU_ROW_H: u32 = 20;
-/// Height of a separator row.
-pub const MENU_SEP_H: u32 = 8;
-const MENU_PAD: u32 = 2;
-const MENU_CHECK_W: i64 = 18;
-
-fn menu_item_height(item: &MenuItem) -> u32 {
-    if item.separator {
-        MENU_SEP_H
-    } else {
-        MENU_ROW_H
-    }
-}
-
-/// Total height of a popup menu for `items`, including its 2px padding.
-pub fn menu_height(items: &[MenuItem]) -> u32 {
-    items.iter().fold(2 * MENU_PAD, |acc, item| {
-        acc.saturating_add(menu_item_height(item))
-    })
-}
-
-/// Place a popup menu near `(anchor_x, anchor_y)` so it is fully inside
-/// `screen`, shifting left and/or up when it would overflow. Returns `None`
-/// when the menu cannot fit (zero width or larger than the screen).
-pub fn menu_rect(
-    anchor_x: i32,
-    anchor_y: i32,
-    width: u32,
-    items: &[MenuItem],
-    screen: Rect,
-) -> Option<Rect> {
-    let h = menu_height(items);
-    if width == 0 || screen.w == 0 || screen.h == 0 || width > screen.w || h > screen.h {
-        return None;
-    }
-    let sx0 = screen.x as i64;
-    let sy0 = screen.y as i64;
-    let sx1 = sx0 + screen.w as i64;
-    let sy1 = sy0 + screen.h as i64;
-    let mut x = anchor_x as i64;
-    let mut y = anchor_y as i64;
-    if x + width as i64 > sx1 {
-        x = sx1 - width as i64;
-    }
-    if y + h as i64 > sy1 {
-        y = sy1 - h as i64;
-    }
-    if x < sx0 {
-        x = sx0;
-    }
-    if y < sy0 {
-        y = sy0;
-    }
-    Some(Rect {
-        x: clamp_i32(x),
-        y: clamp_i32(y),
-        w: width,
-        h,
-    })
-}
-
-fn menu_item_rect(menu: Rect, items: &[MenuItem], index: usize) -> Option<Rect> {
-    if index >= items.len() {
-        return None;
-    }
-    let mut y = menu.y as i64 + MENU_PAD as i64;
-    for item in &items[..index] {
-        y = y.saturating_add(menu_item_height(item) as i64);
-    }
-    Some(Rect {
-        x: clamp_i32(menu.x as i64 + MENU_PAD as i64),
-        y: clamp_i32(y),
-        w: menu.w.saturating_sub(2 * MENU_PAD),
-        h: menu_item_height(&items[index]),
-    })
-}
-
-/// Enabled, non-separator item index under `(px, py)`, or `None`. Separators
-/// and disabled rows are transparent to hit-testing.
-pub fn menu_item_at(rect: Rect, items: &[MenuItem], px: i32, py: i32) -> Option<usize> {
-    if rect.w == 0 || rect.h == 0 {
-        return None;
-    }
-    let menu_bottom = rect.y as i64 + rect.h as i64;
-    for (i, item) in items.iter().enumerate() {
-        if item.separator || !item.enabled {
+/// Painted width for a popup menu containing `items`.
+pub fn menu_width(items: &[MenuItem]) -> u32 {
+    let mut width = 120u32;
+    for item in items {
+        if item.separator {
             continue;
         }
-        let Some(r) = menu_item_rect(rect, items, i) else {
-            continue;
-        };
-        if r.y as i64 + r.h as i64 > menu_bottom {
-            continue;
+        let mut row = MENU_CHECK_W
+            .saturating_add(text_width(item.label))
+            .saturating_add(16);
+        if !item.shortcut.is_empty() {
+            row = row
+                .saturating_add(12)
+                .saturating_add(text_width(item.shortcut));
         }
-        if contains(r, px as i64, py as i64) {
-            return Some(i);
-        }
+        width = width.max(row);
     }
-    None
+    width
 }
 
 /// Paint a popup menu: face body, raised bevel, optional check mark, blue
-/// hover gradient with white text, grey disabled rows, etched separators.
+/// hover gradient with white text, grey disabled rows, etched separators,
+/// and a right-aligned shortcut column.
 ///
 /// Like [`paint_tooltip`], the menu has no clip parameter, so its soft drop
 /// shadow is clipped to the whole target before the menu body is drawn.
@@ -1749,12 +1725,33 @@ pub fn paint_menu<T: Target + ?Sized>(
                 }
             }
         }
-        let label_x = row.x as i64 + MENU_CHECK_W;
+        let label_x = row.x as i64 + MENU_CHECK_W as i64;
         let right_pad = row.x as i64 + row.w as i64 - 4;
-        let avail = (right_pad - label_x).max(0);
+        let sw = if item.shortcut.is_empty() {
+            0
+        } else {
+            text_width(item.shortcut) as i64
+        };
+        let raw_shortcut_x = row.x as i64 + row.w as i64 - 4 - sw;
+        let show_shortcut = sw > 0 && raw_shortcut_x >= label_x + 8;
+        let avail = if show_shortcut {
+            (raw_shortcut_x - 8 - label_x).max(0)
+        } else {
+            (right_pad - label_x).max(0)
+        };
         let prefix = longest_prefix_fit(item.label, avail, false);
         let ty = y + (h - font_line_height() as i64) / 2;
         draw_text_aa(t, clamp_i32(label_x), clamp_i32(ty), prefix, color, row);
+        if show_shortcut {
+            draw_text_aa(
+                t,
+                clamp_i32(raw_shortcut_x),
+                clamp_i32(ty),
+                item.shortcut,
+                color,
+                row,
+            );
+        }
         y += h;
     }
 }
@@ -3285,24 +3282,28 @@ mod tests {
         [
             MenuItem {
                 label: "Open",
+                shortcut: "",
                 enabled: true,
                 separator: false,
                 checked: true,
             },
             MenuItem {
                 label: "Disabled",
+                shortcut: "",
                 enabled: false,
                 separator: false,
                 checked: false,
             },
             MenuItem {
                 label: "",
+                shortcut: "",
                 enabled: true,
                 separator: true,
                 checked: false,
             },
             MenuItem {
                 label: "Quit",
+                shortcut: "",
                 enabled: true,
                 separator: false,
                 checked: false,
