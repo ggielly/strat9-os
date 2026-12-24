@@ -2071,3 +2071,9 @@ cargo fmt --check -p lucarne -p lucarne-theme → seule reste l'artefact CRLF de
   documenté sur `pointer_press`.
 - L'artefact CRLF des fichiers non touchés demeure (conversion non faite : `git status` les
   marquerait modifiés).
+
+---
+
+## 9.46 Inventaire et plan de portage des applications de bureau façon Windows (2026-12-24)
+
+**Statut.** Document de planification créé avant implémentation : [`docs/GUI_WINLIKE_2026-12.md`](GUI_WINLIKE_2026-12.md). Il inventorie la suite de référence (applications, modules, surfaces visibles, dépendances Windows-only), l'implémentation actuelle de `lucarne` et `lucarne-theme`, les capacités VFS/`/proc`/`/sys`/syscall disponibles, les écarts, et un plan par jalons M0–M5 avec commandes de vérification ; baseline mesurée dans `wt-winlike` : `cargo test -p lucarne -p lucarne-theme` 7 + 51 passés (exit 0) et `cargo check -p lucarne --target x86_64-unknown-none` exit 0 (0 warning). Aucun code source modifié ; contraintes §7 rappelées (surface unique, compositeur inchangé, look dans `lucarne-theme`, aucune nouvelle crate/strate, aucun nom du projet de référence dans les sources, aucune API Windows supposée).
