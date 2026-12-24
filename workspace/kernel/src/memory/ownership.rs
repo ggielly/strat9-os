@@ -131,9 +131,13 @@ impl OwnershipTable {
     }
 
     fn total_refs(entry: &OwnerEntry) -> Result<u32, OwnerError> {
-        let cap_refs = u32::try_from(entry.caps.len()).map_err(|_| OwnerError::CountOverflow)?;
+        Self::total_refs_for_counts(entry.caps.len(), entry.transient_refs)
+    }
+
+    fn total_refs_for_counts(cap_count: usize, transient_refs: u32) -> Result<u32, OwnerError> {
+        let cap_refs = u32::try_from(cap_count).map_err(|_| OwnerError::CountOverflow)?;
         cap_refs
-            .checked_add(entry.transient_refs)
+            .checked_add(transient_refs)
             .ok_or(OwnerError::CountOverflow)
     }
 
@@ -163,14 +167,23 @@ impl OwnershipTable {
     }
 
     /// Ensures `cap_id` is recorded as a live reference on `handle`.
+    ///
+    /// Every call adds one independent reference, even when `cap_id` is
+    /// already present: one capability may cover several mappings of the same
+    /// block (e.g. a memory-region export mapped into multiple address spaces),
+    /// and each mapping must keep the block alive until it is unmapped.
+    /// [`Self::remove_ref`] removes one occurrence per call.
     pub fn ensure_ref(&self, handle: BlockHandle, cap_id: CapId) -> Result<BlockState, OwnerError> {
         let mut entries = self.entries.lock();
         if let Some(entry) = entries.get_mut(&handle) {
-            if entry.caps.iter().any(|existing| *existing == cap_id) {
-                return Err(OwnerError::CapAlreadyPresent);
-            }
+            let new_caps = entry
+                .caps
+                .len()
+                .checked_add(1)
+                .ok_or(OwnerError::CountOverflow)?;
+            let refcount = Self::total_refs_for_counts(new_caps, entry.transient_refs)?;
             entry.caps.push(cap_id);
-            entry.refcount = Self::total_refs(entry)?;
+            entry.refcount = refcount;
             entry.state = Self::classify_refcount(entry.refcount);
             Self::sync_meta(handle, entry.refcount);
             Ok(entry.state)
@@ -198,8 +211,14 @@ impl OwnershipTable {
             return Err(OwnerError::CapAlreadyPresent);
         }
 
+        let new_caps = entry
+            .caps
+            .len()
+            .checked_add(1)
+            .ok_or(OwnerError::CountOverflow)?;
+        let refcount = Self::total_refs_for_counts(new_caps, entry.transient_refs)?;
         entry.caps.push(cap_id);
-        entry.refcount = Self::total_refs(entry)?;
+        entry.refcount = refcount;
         entry.state = Self::classify_refcount(entry.refcount);
         Self::sync_meta(handle, entry.refcount);
 
@@ -323,7 +342,10 @@ impl OwnershipTable {
     pub fn mark_shared(&self, handle: BlockHandle) -> Result<(), OwnerError> {
         let mut entries = self.entries.lock();
         let entry = entries.get_mut(&handle).ok_or(OwnerError::NotFound)?;
-        entry.shared_refs = entry.shared_refs.saturating_add(1);
+        entry.shared_refs = entry
+            .shared_refs
+            .checked_add(1)
+            .ok_or(OwnerError::CountOverflow)?;
         Ok(())
     }
 
@@ -347,21 +369,31 @@ impl OwnershipTable {
 
     /// Returns the live handle whose base physical address matches `base`, if any.
     pub fn handle_for_base(&self, base: crate::arch::xshim::PhysAddr) -> Option<BlockHandle> {
-        self.entries
-            .lock()
-            .keys()
-            .find(|handle| handle.base == base)
-            .copied()
+        let entries = self.entries.lock();
+        let low = BlockHandle::new(base, 0);
+        let high = BlockHandle::new(base, u8::MAX);
+        entries.range(low..=high).next().map(|(&handle, _)| handle)
     }
 
     /// Returns the live handle whose block currently contains `phys`, if any.
     pub fn handle_containing(&self, phys: crate::arch::xshim::PhysAddr) -> Option<BlockHandle> {
-        self.entries.lock().keys().find_map(|handle| {
+        let entries = self.entries.lock();
+        let addr = phys.as_u64();
+        let key = BlockHandle::new(phys, u8::MAX);
+        // Keys are sorted by (base, order). Ownership blocks are disjoint, so
+        // the first entry at/below `phys` is the only candidate: once its end
+        // is <= phys every earlier block ends even lower.
+        for (&handle, _) in entries.range(..=key).rev() {
             let start = handle.base.as_u64();
             let end = start.checked_add(handle.size_bytes())?;
-            let addr = phys.as_u64();
-            (addr >= start && addr < end).then_some(*handle)
-        })
+            if addr >= start && addr < end {
+                return Some(handle);
+            }
+            if end <= addr {
+                break;
+            }
+        }
+        None
     }
 
     /// Returns the current reference count for the given block.

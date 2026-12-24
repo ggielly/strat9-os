@@ -38,9 +38,13 @@ macro_rules! define_freelist_allocator {
         const __MIN_BLOCK_SIZE: usize = core::mem::size_of::<__FreeNode>();
 
         #[inline]
-        /// Implements align up.
-        fn __align_up(v: usize, align: usize) -> usize {
-            (v + align - 1) & !(align - 1)
+        /// Overflow-checked align up.
+        fn __align_up(v: usize, align: usize) -> Option<usize> {
+            if align <= 1 {
+                return Some(v);
+            }
+            let aligned = v.checked_add(align - 1)?;
+            Some(aligned & !(align - 1))
         }
 
         #[inline]
@@ -67,7 +71,7 @@ macro_rules! define_freelist_allocator {
 
         #[inline]
         /// Implements alloc size.
-        fn __alloc_size(layout: core::alloc::Layout) -> usize {
+        fn __alloc_size(layout: core::alloc::Layout) -> Option<usize> {
             __align_up(layout.size().max(__MIN_BLOCK_SIZE), __MIN_BLOCK_SIZE)
         }
 
@@ -76,7 +80,9 @@ macro_rules! define_freelist_allocator {
             /// Implements alloc.
             unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
                 let align = layout.align().max(__MIN_ALIGN);
-                let size = __alloc_size(layout);
+                let Some(size) = __alloc_size(layout) else {
+                    return core::ptr::null_mut();
+                };
 
                 __lock_alloc();
 
@@ -114,12 +120,29 @@ macro_rules! define_freelist_allocator {
                 }
 
                 let raw_base = core::ptr::addr_of_mut!(__HEAP) as usize;
-                let base = __align_up(raw_base, __MIN_ALIGN);
+                let Some(base) = __align_up(raw_base, __MIN_ALIGN) else {
+                    __unlock_alloc();
+                    return core::ptr::null_mut();
+                };
                 let usable = ($heap_size as usize).saturating_sub(base - raw_base);
 
                 let mut offset = __HEAP_OFFSET.load(core::sync::atomic::Ordering::Relaxed);
                 loop {
-                    let aligned = __align_up(base + offset, align) - base;
+                    let base_plus_offset = match base.checked_add(offset) {
+                        Some(v) => v,
+                        None => {
+                            __unlock_alloc();
+                            return core::ptr::null_mut();
+                        }
+                    };
+                    let aligned_abs = match __align_up(base_plus_offset, align) {
+                        Some(v) => v,
+                        None => {
+                            __unlock_alloc();
+                            return core::ptr::null_mut();
+                        }
+                    };
+                    let aligned = aligned_abs - base;
                     let next = match aligned.checked_add(size) {
                         Some(v) => v,
                         None => {
@@ -152,7 +175,9 @@ macro_rules! define_freelist_allocator {
                 if ptr.is_null() {
                     return;
                 }
-                let size = __alloc_size(layout);
+                let Some(size) = __alloc_size(layout) else {
+                    return;
+                };
 
                 __lock_alloc();
 
@@ -165,8 +190,19 @@ macro_rules! define_freelist_allocator {
                 let mut cur = __FREE_LIST_HEAD.load(core::sync::atomic::Ordering::Relaxed)
                     as *mut __FreeNode;
                 while !cur.is_null() && (cur as usize) < addr {
+                    if addr < (cur as usize).saturating_add((*cur).size) {
+                        __unlock_alloc();
+                        return;
+                    }
                     prev = cur;
                     cur = (*cur).next;
+                }
+                if !cur.is_null()
+                    && (cur as usize == addr
+                        || addr.saturating_add(size) > cur as usize)
+                {
+                    __unlock_alloc();
+                    return;
                 }
 
                 (*node).next = cur;
@@ -222,9 +258,13 @@ macro_rules! define_freelist_brk_allocator {
         const __MIN_BLOCK_SIZE: usize = core::mem::size_of::<__FreeNode>();
 
         #[inline]
-        /// Implements align up.
-        fn __align_up(v: usize, align: usize) -> usize {
-            (v + align - 1) & !(align - 1)
+        /// Overflow-checked align up.
+        fn __align_up(v: usize, align: usize) -> Option<usize> {
+            if align <= 1 {
+                return Some(v);
+            }
+            let aligned = v.checked_add(align - 1)?;
+            Some(aligned & !(align - 1))
         }
 
         #[inline]
@@ -251,7 +291,7 @@ macro_rules! define_freelist_brk_allocator {
 
         #[inline]
         /// Implements alloc size.
-        fn __alloc_size(layout: core::alloc::Layout) -> usize {
+        fn __alloc_size(layout: core::alloc::Layout) -> Option<usize> {
             __align_up(layout.size().max(__MIN_BLOCK_SIZE), __MIN_BLOCK_SIZE)
         }
 
@@ -260,7 +300,9 @@ macro_rules! define_freelist_brk_allocator {
             /// Implements alloc.
             unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
                 let align = layout.align().max(__MIN_ALIGN);
-                let size = __alloc_size(layout);
+                let Some(size) = __alloc_size(layout) else {
+                    return core::ptr::null_mut();
+                };
 
                 __lock_alloc();
 
@@ -300,7 +342,11 @@ macro_rules! define_freelist_brk_allocator {
                 let mut start = __HEAP_START.load(core::sync::atomic::Ordering::Relaxed);
                 if start == 0 {
                     if let Ok(cur) = $brk(0) {
-                        if $brk(cur + ($heap_max as usize)).is_ok() {
+                        let Some(brk_end) = cur.checked_add($heap_max as usize) else {
+                            __unlock_alloc();
+                            return core::ptr::null_mut();
+                        };
+                        if $brk(brk_end).is_ok() {
                             __HEAP_START.store(cur, core::sync::atomic::Ordering::SeqCst);
                             start = cur;
                         } else {
@@ -313,11 +359,28 @@ macro_rules! define_freelist_brk_allocator {
                     }
                 }
 
-                let base = __align_up(start, __MIN_ALIGN);
+                let Some(base) = __align_up(start, __MIN_ALIGN) else {
+                    __unlock_alloc();
+                    return core::ptr::null_mut();
+                };
                 let usable = ($heap_max as usize).saturating_sub(base - start);
                 let mut offset = __HEAP_OFFSET.load(core::sync::atomic::Ordering::Relaxed);
                 loop {
-                    let aligned = __align_up(base + offset, align) - base;
+                    let base_plus_offset = match base.checked_add(offset) {
+                        Some(v) => v,
+                        None => {
+                            __unlock_alloc();
+                            return core::ptr::null_mut();
+                        }
+                    };
+                    let aligned_abs = match __align_up(base_plus_offset, align) {
+                        Some(v) => v,
+                        None => {
+                            __unlock_alloc();
+                            return core::ptr::null_mut();
+                        }
+                    };
+                    let aligned = aligned_abs - base;
                     let next = match aligned.checked_add(size) {
                         Some(v) => v,
                         None => {
@@ -350,7 +413,9 @@ macro_rules! define_freelist_brk_allocator {
                 if ptr.is_null() {
                     return;
                 }
-                let size = __alloc_size(layout);
+                let Some(size) = __alloc_size(layout) else {
+                    return;
+                };
 
                 __lock_alloc();
 
@@ -363,8 +428,19 @@ macro_rules! define_freelist_brk_allocator {
                 let mut cur = __FREE_LIST_HEAD.load(core::sync::atomic::Ordering::Relaxed)
                     as *mut __FreeNode;
                 while !cur.is_null() && (cur as usize) < addr {
+                    if addr < (cur as usize).saturating_add((*cur).size) {
+                        __unlock_alloc();
+                        return;
+                    }
                     prev = cur;
                     cur = (*cur).next;
+                }
+                if !cur.is_null()
+                    && (cur as usize == addr
+                        || addr.saturating_add(size) > cur as usize)
+                {
+                    __unlock_alloc();
+                    return;
                 }
 
                 (*node).next = cur;

@@ -64,6 +64,7 @@ static SV39_LOCK: SpinLock<()> = SpinLock::new(());
 pub enum MapError {
     Unaligned,
     SizeOverflow,
+    InvalidAddress,
     UnsupportedRoot(usize),
     InvalidLevel1(usize),
     TooManyRegions,
@@ -71,6 +72,27 @@ pub enum MapError {
     AlreadyMapped,
     NotMapped,
     HugePage,
+}
+
+#[inline]
+fn is_canonical_sv39(va: u64) -> bool {
+    let upper = va >> 39;
+    if (va >> 38) & 1 != 0 {
+        upper == (1u64 << 25) - 1
+    } else {
+        upper == 0
+    }
+}
+
+#[inline]
+fn validate_root(root: u64) -> Result<(), MapError> {
+    if root == 0 {
+        return Err(MapError::UnsupportedRoot(0));
+    }
+    if root % PAGE_SIZE != 0 {
+        return Err(MapError::InvalidAddress);
+    }
+    Ok(())
 }
 
 pub struct Sv39Mapper {
@@ -232,12 +254,17 @@ pub fn map_4k_in(root: u64, virt: u64, phys: u64, flags: u64) -> Result<(), MapE
     if virt % PAGE_SIZE != 0 || phys % PAGE_SIZE != 0 {
         return Err(MapError::Unaligned);
     }
-    if root == 0 {
-        return Err(MapError::UnsupportedRoot(0));
+    if !is_canonical_sv39(virt) {
+        return Err(MapError::InvalidAddress);
     }
+    validate_root(root)?;
     let leaf_flags = flags | PTE_VALID | PTE_ACCESSED | PTE_DIRTY;
     let user = leaf_flags & PTE_USER != 0;
-    let inter_flags = if user { PTE_VALID | PTE_USER } else { PTE_VALID };
+    let inter_flags = if user {
+        PTE_VALID | PTE_USER
+    } else {
+        PTE_VALID
+    };
     let root_index = ((virt >> 30) & 0x1ff) as usize;
     let level1_index = ((virt >> 21) & 0x1ff) as usize;
     let level0_index = ((virt >> 12) & 0x1ff) as usize;
@@ -299,16 +326,23 @@ pub fn unmap_4k(virt: u64) -> Result<u64, MapError> {
 ///
 /// Returns the physical base address of the removed mapping.
 pub fn unmap_in(root: u64, virt: u64, page_size: u64) -> Result<u64, MapError> {
-    if root == 0 || virt % page_size != 0 {
+    validate_root(root)?;
+    if page_size != PAGE_SIZE && page_size != MEGAPAGE_SIZE {
         return Err(MapError::Unaligned);
+    }
+    if virt % page_size != 0 {
+        return Err(MapError::Unaligned);
+    }
+    if !is_canonical_sv39(virt) {
+        return Err(MapError::InvalidAddress);
     }
     let _guard = SV39_LOCK.lock();
     // SAFETY: the root pointer is stable for the lifetime of the address space.
     unsafe {
         let root_table = table_ptr(root);
         reject_shared_kernel_subtree(root, root_table, ((virt >> 30) & 0x1ff) as usize)?;
-        let level1 = next_table(root_table, ((virt >> 30) & 0x1ff) as usize)
-            .ok_or(MapError::NotMapped)?;
+        let level1 =
+            next_table(root_table, ((virt >> 30) & 0x1ff) as usize).ok_or(MapError::NotMapped)?;
         let level1_index = ((virt >> 21) & 0x1ff) as usize;
         let level1_entry = (*level1).entries[level1_index];
         if page_size == MEGAPAGE_SIZE {
@@ -342,12 +376,17 @@ pub fn map_2mib_in(root: u64, virt: u64, phys: u64, flags: u64) -> Result<(), Ma
     if virt % MEGAPAGE_SIZE != 0 || phys % MEGAPAGE_SIZE != 0 {
         return Err(MapError::Unaligned);
     }
-    if root == 0 {
-        return Err(MapError::UnsupportedRoot(0));
+    if !is_canonical_sv39(virt) {
+        return Err(MapError::InvalidAddress);
     }
+    validate_root(root)?;
     let leaf_flags = flags | PTE_VALID | PTE_ACCESSED | PTE_DIRTY;
     let user = leaf_flags & PTE_USER != 0;
-    let inter_flags = if user { PTE_VALID | PTE_USER } else { PTE_VALID };
+    let inter_flags = if user {
+        PTE_VALID | PTE_USER
+    } else {
+        PTE_VALID
+    };
     let root_index = ((virt >> 30) & 0x1ff) as usize;
     let level1_index = ((virt >> 21) & 0x1ff) as usize;
     let _guard = SV39_LOCK.lock();
@@ -373,18 +412,30 @@ pub fn map_2mib_in(root: u64, virt: u64, phys: u64, flags: u64) -> Result<(), Ma
 /// Replace the leaf flags of the mapping at `virt` in `root`, preserving its
 /// physical address. `page_size` selects the Sv39 level (4 KiB or 2 MiB).
 pub fn set_flags_in_root(root: u64, virt: u64, page_size: u64, flags: u64) -> Result<(), MapError> {
-    if root == 0 || virt % page_size != 0 {
+    validate_root(root)?;
+    if page_size != PAGE_SIZE && page_size != MEGAPAGE_SIZE {
         return Err(MapError::Unaligned);
     }
+    if virt % page_size != 0 {
+        return Err(MapError::Unaligned);
+    }
+    if !is_canonical_sv39(virt) {
+        return Err(MapError::InvalidAddress);
+    }
     let leaf_flags = flags | PTE_VALID | PTE_ACCESSED | PTE_DIRTY;
+    let user = leaf_flags & PTE_USER != 0;
+    let root_index = ((virt >> 30) & 0x1ff) as usize;
     let _guard = SV39_LOCK.lock();
     // SAFETY: the root pointer is stable for the lifetime of the address space.
     unsafe {
         let root_table = table_ptr(root);
-        reject_shared_kernel_subtree(root, root_table, ((virt >> 30) & 0x1ff) as usize)?;
-        let level1 = next_table(root_table, ((virt >> 30) & 0x1ff) as usize)
-            .ok_or(MapError::NotMapped)?;
+        reject_shared_kernel_subtree(root, root_table, root_index)?;
+        let level1 = next_table(root_table, root_index).ok_or(MapError::NotMapped)?;
         let level1_index = ((virt >> 21) & 0x1ff) as usize;
+        if user {
+            // Sv39 requires U=1 at every level of a U-mode translation.
+            (*root_table).entries[root_index] |= PTE_USER;
+        }
         if page_size == MEGAPAGE_SIZE {
             let slot = &mut (*level1).entries[level1_index];
             if *slot & PTE_VALID == 0 || !pte_is_leaf(*slot) {
@@ -393,6 +444,9 @@ pub fn set_flags_in_root(root: u64, virt: u64, page_size: u64, flags: u64) -> Re
             *slot = pte_for(pte_pa(*slot), leaf_flags);
         } else {
             let level0 = next_table(level1, level1_index).ok_or(MapError::NotMapped)?;
+            if user {
+                (*level1).entries[level1_index] |= PTE_USER;
+            }
             let slot = &mut (*level0).entries[((virt >> 12) & 0x1ff) as usize];
             if *slot & PTE_VALID == 0 || !pte_is_leaf(*slot) {
                 return Err(MapError::NotMapped);
@@ -420,7 +474,7 @@ pub fn translate_in_root(root: u64, virt: u64) -> Option<u64> {
 
 /// Like [`translate_in_root`], but also returns the leaf PTE.
 pub fn translate_pte_in_root(root: u64, virt: u64) -> Option<(u64, u64)> {
-    if root == 0 {
+    if root == 0 || root % PAGE_SIZE != 0 || !is_canonical_sv39(virt) {
         return None;
     }
     // SAFETY: the root pointer is stable for the lifetime of the address space.
@@ -448,7 +502,10 @@ pub fn translate_pte_in_root(root: u64, virt: u64) -> Option<(u64, u64)> {
         if level0_entry & PTE_VALID == 0 || !pte_is_leaf(level0_entry) {
             return None;
         }
-        Some((pte_pa(level0_entry) + (virt & (PAGE_SIZE - 1)), level0_entry))
+        Some((
+            pte_pa(level0_entry) + (virt & (PAGE_SIZE - 1)),
+            level0_entry,
+        ))
     }
 }
 
@@ -492,6 +549,19 @@ unsafe fn copy_level0_locked(src: *const PageTable) -> Result<u64, MapError> {
     Ok(dst_pa)
 }
 
+/// Return one order-0 page-table frame allocated by the raw Sv39 helpers to
+/// the buddy allocator.
+///
+/// # Safety
+/// `pa` must be a page-table frame allocated by `alloc_zeroed_table_locked`.
+unsafe fn free_table_frame(pa: u64) {
+    let token = unsafe { IrqDisabledToken::token_from_trusted_context() };
+    let frame = memory::frame::PhysFrame {
+        start_address: crate::arch::xshim::PhysAddr::new(pa),
+    };
+    memory::buddy::free(&token, frame, 0);
+}
+
 /// Deep-copy one level-1 table (and every level-0 table below it) and return
 /// the new table's physical address. Superpage leaves are copied verbatim so
 /// the copy still sees the kernel's shared physical mappings.
@@ -513,11 +583,39 @@ unsafe fn copy_level1_locked(src: *const PageTable) -> Result<u64, MapError> {
             continue;
         }
         let src_l0 = table_ptr(pte_pa(entry));
-        let dst_l0 = unsafe { copy_level0_locked(src_l0) }?;
+        let dst_l0 = match unsafe { copy_level0_locked(src_l0) } {
+            Ok(pa) => pa,
+            Err(error) => {
+                // Roll back level-0 tables created for earlier entries.
+                for prev in 0..index {
+                    let prev_entry = unsafe { (*dst).entries[prev] };
+                    if prev_entry & PTE_VALID != 0 && !pte_is_leaf(prev_entry) {
+                        unsafe { free_table_frame(pte_pa(prev_entry)) };
+                    }
+                }
+                unsafe { free_table_frame(dst_pa) };
+                return Err(error);
+            }
+        };
         let flags = entry & (PTE_VALID | PTE_USER);
         unsafe { (*dst).entries[index] = pte_for(dst_l0, flags) };
     }
     Ok(dst_pa)
+}
+
+/// Release a copied level-1 table and its private level-0 children.
+///
+/// # Safety
+/// `pa` must be a table built by `copy_level1_locked` and not yet freed.
+unsafe fn free_copied_level1(pa: u64) {
+    let table = table_ptr(pa);
+    for index in 0..512 {
+        let entry = unsafe { (*table).entries[index] };
+        if entry & PTE_VALID != 0 && !pte_is_leaf(entry) {
+            unsafe { free_table_frame(pte_pa(entry)) };
+        }
+    }
+    unsafe { free_table_frame(pa) };
 }
 
 /// Clone the kernel's root-level mappings into `new_root`.
@@ -555,7 +653,20 @@ pub fn clone_kernel_mappings(new_root: u64) -> Result<(), MapError> {
                 (*dst).entries[index] = entry;
                 continue;
             }
-            let new_l1 = copy_level1_locked(table_ptr(pte_pa(entry)))?;
+            let new_l1 = match copy_level1_locked(table_ptr(pte_pa(entry))) {
+                Ok(new_l1) => new_l1,
+                Err(error) => {
+                    // Roll back private tables copied for earlier low-half
+                    // entries; high-half entries and leaves are shared.
+                    for prev in 0..index {
+                        let prev_entry = (*dst).entries[prev];
+                        if prev_entry & PTE_VALID != 0 && !pte_is_leaf(prev_entry) {
+                            free_copied_level1(pte_pa(prev_entry));
+                        }
+                    }
+                    return Err(error);
+                }
+            };
             let flags = entry & (PTE_VALID | PTE_USER);
             (*dst).entries[index] = pte_for(new_l1, flags);
         }
@@ -694,8 +805,7 @@ impl Sv39Mapper {
         unsafe {
             (*self.root).entries[root_index] = pte_for(level1_phys, PTE_VALID);
             (*self.level1.add(root_index)).entries[level1_index] = pte_for(level0_phys, PTE_VALID);
-            (*self.level0.add(table_index)).entries[level0_index] =
-                pte_for(phys, MMIO_LEAF_FLAGS);
+            (*self.level0.add(table_index)).entries[level0_index] = pte_for(phys, MMIO_LEAF_FLAGS);
         }
         Ok(())
     }

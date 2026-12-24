@@ -267,6 +267,9 @@ impl ZoneSegment {
 
     /// Count the number of free blocks at a given order and migratetype.
     pub fn free_list_count_for(&self, order: u8, migratetype: Migratetype) -> usize {
+        if order as usize > MAX_ORDER {
+            return 0;
+        }
         let mut count = 0usize;
         let mut phys = self.free_lists[migratetype.index()][order as usize];
         while phys != 0 {
