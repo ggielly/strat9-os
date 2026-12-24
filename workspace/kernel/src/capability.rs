@@ -597,17 +597,26 @@ impl CapabilityManager {
             resource,
             dma,
         };
-
-        self.all_capabilities.lock().insert(cap.id, cap.clone());
-        self.increment_resource_refcount(resource_type, resource);
+        self.register_capability(cap.clone());
         cap
     }
 
     /// Register an already-created capability in the global table.
+    ///
+    /// Idempotent per capability ID: callers that got a capability from
+    /// [`create_capability`](Self::create_capability) or
+    /// [`create_dma_capability`](Self::create_dma_capability) and then insert
+    /// it into a [`CapabilityTable`] (which also registers) must not count the
+    /// same capability twice, or the resource would never reach zero.
     pub fn register_capability(&self, cap: Capability) {
         let key = ResourceKey(cap.resource_type, cap.resource);
-        self.all_capabilities.lock().insert(cap.id, cap);
-        self.increment_resource_refcount_key(&key);
+        let inserted = {
+            let mut caps = self.all_capabilities.lock();
+            caps.insert(cap.id, cap).is_none()
+        };
+        if inserted {
+            self.increment_resource_refcount_key(&key);
+        }
     }
 
     /// Revoke a capability (removes it from the global table)
@@ -723,6 +732,35 @@ mod tests {
             0
         );
 
+        let table = CapabilityTable::new();
+        let id = table.insert(cap);
+        assert_eq!(
+            manager.resource_capability_count(ResourceType::Device, resource),
+            1
+        );
+        assert!(table.remove(id).is_some());
+        assert_eq!(
+            manager.resource_capability_count(ResourceType::Device, resource),
+            0
+        );
+    }
+
+    #[test]
+    fn create_capability_then_table_insert_is_counted_once() {
+        let manager = get_capability_manager();
+        let resource = usize::MAX - 2;
+        let cap = manager.create_capability(
+            ResourceType::Device,
+            resource,
+            CapPermissions {
+                read: true,
+                ..CapPermissions::none()
+            },
+        );
+        assert_eq!(
+            manager.resource_capability_count(ResourceType::Device, resource),
+            1
+        );
         let table = CapabilityTable::new();
         let id = table.insert(cap);
         assert_eq!(
