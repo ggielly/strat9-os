@@ -27,6 +27,8 @@
 //! counter and check the interrupt status. The ACPI description table is
 //! checked byte by byte (signature, length, checksum, base address).
 
+extern crate alloc;
+
 #[path = "../../kernel/src/s9vm/hpet.rs"]
 mod hpet;
 

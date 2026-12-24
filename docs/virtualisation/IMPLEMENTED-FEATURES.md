@@ -91,7 +91,8 @@
   `vm::iommu_set_passthrough`, `SYS_VMM_IOMMU_PASSTHROUGH` (598) et
   `VmmIommuPassthrough` (24 octets, flags `ENABLE`, permissions 1..=7, monde
   arrêté requis). Tests L2 `s9vm_iommu` : traduction identité et permissions,
-  refus croisés domaine/passthrough, désactivation et destruction.
+  refus croisés domaine/passthrough, désactivation, destruction et
+  snapshot/restauration complet de l'IOMMU.
 - **Activation matérielle VMX de l'APICv** : nouveau planificateur pur
   `s9vm/apicv_vmx.rs` traduisant les capacités VT-x et les masques de contrôles
   autorisés en bits secondaires (`APIC_REGISTER_VIRTUALIZATION`,
@@ -127,20 +128,30 @@
 - **Snapshots et migration de mondes** : module noyau pur `s9vm/snapshot.rs`
   définissant `WorldSnapshot` (nom du monde, silo, ligne de commande, vCPUs
   avec bloc de registres ABI, état d'APIC local complet et drapeaux
-  SMP/NMI, régions mémoire invité, blobs d'état de dispositifs). Encodage
-  canonique little-endian versionné (magic `S9VMSNAP`, version 1, compteurs
-  bornés, longueurs vérifiées, checksum FNV-1a final) et décodage validant
-  l'intégralité du flux sans panique (erreurs typées : magie, version,
-  checksum, troncature, limites, octets résiduels). `apic.rs` expose
-  `snapshot`/`from_snapshot`; les dispositifs capturent/restaurent le disque
-  bloc, le générateur RNG et l'ensemble de pages du balloon. `vm.rs` fournit
+  SMP/NMI, régions mémoire invité, blobs d'état de dispositifs et état IOMMU
+  complet). Encodage canonique little-endian versionné (magic `S9VMSNAP`,
+  version 2, compteurs bornés, longueurs vérifiées, checksum FNV-1a final) et
+  décodage validant l'intégralité du flux sans panique (erreurs typées :
+  magie, version, checksum, troncature, limites, valeur invalide, octets
+  résiduels). `apic.rs` expose `snapshot`/`from_snapshot` ; les dispositifs
+  capturent/restaurent le disque bloc, le générateur RNG, l'ensemble de pages
+  du balloon, les entrées/sorties du console, l'état/cadres du réseau, les
+  paquets vsock, le HPET (compteur, config, ISR, comparateurs) et le CMOS RTC
+  (horloge, statuts, accumulateurs, RAM). L'IOMMU expose
+  `IommuModel::snapshot`/`from_snapshot` : domaines, feuilles 4K/2M avec
+  permissions, table de contextes, dispositifs passthrough, compteurs et
+  allocation d'identifiants, avec validation complète (chevauchements,
+  alignements, domaines inconnus, doubles liaisons, quotas). `vm.rs` fournit
   `export_snapshot` (monde arrêté uniquement) et `restore_snapshot` (valide
-  vCPUs, régions mémoire et état dispositifs avant application atomique).
-  Surface ABI/syscall : `SYS_VMM_SNAPSHOT_EXPORT` (594) et
+  vCPUs, régions mémoire, IOMMU et état dispositifs avant application
+  atomique ; le modèle IOMMU restauré remplace celui du monde). Surface
+  ABI/syscall : `SYS_VMM_SNAPSHOT_EXPORT` (594) et
   `SYS_VMM_SNAPSHOT_IMPORT` (595), `VmmSnapshotInfo` et constantes de format.
-  Tests L2 : `s9vm_snapshot` (aller-retour vide/complet, déterminisme,
-  corruption magie/checksum/version, troncature/octets résiduels, limites)
-  et test de round-trip de l'état des dispositifs dans `s9vm_emulate`.
+  Tests L2 : `s9vm_snapshot` (aller-retour vide/complet avec IOMMU,
+  déterminisme, corruption magie/checksum/version, troncature/octets
+  résiduels, limites), `s9vm_iommu` (round-trip domaines/mappings/devices/
+  passthrough et rejet de snapshots malformés) et round-trip complet des
+  dispositifs dans `s9vm_emulate`.
 - **Ordonnancement autonome des APs** : nouveau module pur
   `s9vm/ap_sched.rs` (`AutoSched`, états `Disabled`/`Runnable`/`Halted`/
   `WaitingPolicy`) et intégration dans `vm.rs`. Un STARTUP active le mode

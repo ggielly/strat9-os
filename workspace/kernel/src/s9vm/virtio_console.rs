@@ -235,6 +235,48 @@ impl VirtioConsole {
         // only after a receive buffer is actually completed.
     }
 
+    /// Serialises buffered input/output bytes for snapshot/migration.
+    pub fn snapshot_state(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + self.output.len() + self.input.len());
+        out.extend_from_slice(&(self.output.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.output);
+        out.extend_from_slice(&(self.input.len() as u32).to_le_bytes());
+        let (first, second) = self.input.as_slices();
+        out.extend_from_slice(first);
+        out.extend_from_slice(second);
+        out
+    }
+
+    /// Restores buffered input/output bytes from [`Self::snapshot_state`].
+    pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
+        if bytes.len() < 4 {
+            return false;
+        }
+        let out_len = u32::from_le_bytes(bytes[0..4].try_into().unwrap_or([0; 4])) as usize;
+        let mut cursor = 4usize;
+        let Some(out_end) = cursor.checked_add(out_len) else {
+            return false;
+        };
+        if out_len > OUTPUT_CAPACITY || out_end + 4 > bytes.len() {
+            return false;
+        }
+        let output = bytes[cursor..out_end].to_vec();
+        cursor = out_end;
+        let in_len =
+            u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
+        cursor += 4;
+        let Some(in_end) = cursor.checked_add(in_len) else {
+            return false;
+        };
+        if in_len > INPUT_CAPACITY || in_end != bytes.len() {
+            return false;
+        }
+        self.output = output;
+        self.input.clear();
+        self.input.extend(bytes[cursor..in_end].iter().copied());
+        true
+    }
+
     /// Number of input bytes waiting for the driver.
     pub fn pending_input(&self) -> usize {
         self.input.len()
