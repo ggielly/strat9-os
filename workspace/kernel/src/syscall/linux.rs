@@ -44,7 +44,11 @@
 use super::{error::SyscallError, SyscallFrame};
 use crate::{
     memory::{UserSliceRead, UserSliceWrite},
-    process::current_task_clone,
+    process::{
+        block_current_task, current_task_clone, current_task_id, get_child_task_id_by_pid,
+        has_pending_signals,
+        scheduler::{try_wait_child, WaitChildResult},
+    },
     syscall::numbers::AT_FDCWD,
     vfs::{self, OpenFlags},
 };
@@ -243,6 +247,7 @@ pub fn dispatch(frame: &mut SyscallFrame) -> Result<u64, SyscallError> {
         nr::EXIT => crate::process::scheduler::exit_current_task(a1 as i32),
         nr::EXIT_GROUP => super::process::sys_exit_group(a1),
         nr::WAIT4 => linux_wait4(a1 as i64, a2, a3, a4),
+        nr::WAITID => linux_waitid(a1 as u32, a2 as u64, a3, a4 as u32, a5),
         nr::KILL => linux_kill(a1 as i64, a2 as u32),
         nr::TKILL => linux_tkill(a1, a2),
         nr::TGKILL => linux_tgkill(a1, a2, a3),
@@ -283,6 +288,7 @@ pub fn dispatch(frame: &mut SyscallFrame) -> Result<u64, SyscallError> {
         nr::SETRLIMIT => Ok(0),
         nr::PRLIMIT64 => linux_prlimit64(a1, a2 as u32, a3, a4),
         nr::TIME => linux_time(a1),
+        nr::GETCPU => linux_getcpu(a1, a2, a3),
         nr::SCHED_GETAFFINITY => linux_sched_getaffinity(a1, a2, a3),
         nr::SCHED_SETAFFINITY => linux_sched_setaffinity(a1, a2, a3),
 
@@ -1022,6 +1028,122 @@ fn linux_wait4(
         UserSliceWrite::new(rusage_ptr, zeros.len())?.copy_from(&zeros);
     }
     Ok(result)
+}
+
+fn write_siginfo(
+    infop: u64,
+    signo: i32,
+    code: i32,
+    pid: i32,
+    uid: u32,
+    status: i32,
+) -> Result<(), SyscallError> {
+    let mut info = [0u8; 128];
+    info[0..4].copy_from_slice(&signo.to_le_bytes());
+    info[4..8].copy_from_slice(&0i32.to_le_bytes());
+    info[8..12].copy_from_slice(&code.to_le_bytes());
+    info[16..20].copy_from_slice(&pid.to_le_bytes());
+    info[20..24].copy_from_slice(&uid.to_le_bytes());
+    info[24..28].copy_from_slice(&status.to_le_bytes());
+    let user = UserSliceWrite::new(infop, info.len())?;
+    if user.copy_from(&info) != info.len() {
+        return Err(SyscallError::Fault);
+    }
+    Ok(())
+}
+
+fn linux_waitid(
+    idtype: u32,
+    id: u64,
+    infop: u64,
+    options: u32,
+    rusage_ptr: u64,
+) -> Result<u64, SyscallError> {
+    const P_ALL: u32 = 0;
+    const P_PID: u32 = 1;
+    const WNOHANG: u32 = 1;
+    const WEXITED: u32 = 4;
+    const WNOWAIT: u32 = 0x0100_0000;
+    if options & !(WNOHANG | WEXITED | 2 | 8) != 0 || options & WNOWAIT != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    if options & WEXITED == 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    if infop == 0 {
+        return Err(SyscallError::Fault);
+    }
+    let parent_id = current_task_id().ok_or(SyscallError::Fault)?;
+    let target = match idtype {
+        P_ALL => None,
+        P_PID => {
+            let local = u32::try_from(id).map_err(|_| SyscallError::InvalidArgument)?;
+            let global = translate_local_pid(local as u64)?;
+            let global = u32::try_from(global).map_err(|_| SyscallError::InvalidArgument)?;
+            Some(get_child_task_id_by_pid(parent_id, global).ok_or(SyscallError::NoChildren)?)
+        }
+        _ => return Err(SyscallError::InvalidArgument),
+    };
+    let wnohang = options & WNOHANG != 0;
+    let result = loop {
+        match try_wait_child(parent_id, target) {
+            WaitChildResult::Reaped { pid, status, .. } => break Some((pid, status)),
+            WaitChildResult::NoChildren => return Err(SyscallError::NoChildren),
+            WaitChildResult::StillRunning => {
+                if wnohang {
+                    break None;
+                }
+                if has_pending_signals() {
+                    return Err(SyscallError::Interrupted);
+                }
+                block_current_task();
+            }
+        }
+    };
+    match result {
+        Some((pid, status)) => {
+            let uid = current_task_clone()
+                .map(|task| task.uid.load(core::sync::atomic::Ordering::Relaxed))
+                .unwrap_or(0);
+            write_siginfo(
+                infop,
+                17, // SIGCHLD
+                1,  // CLD_EXITED
+                localize_global_pid(pid as u64) as i32,
+                uid,
+                status & 0xff,
+            )?;
+        }
+        None => {
+            write_siginfo(infop, 0, 0, 0, 0, 0)?;
+        }
+    }
+    if rusage_ptr != 0 {
+        let zeros = [0u8; 144];
+        let user = UserSliceWrite::new(rusage_ptr, zeros.len())?;
+        if user.copy_from(&zeros) != zeros.len() {
+            return Err(SyscallError::Fault);
+        }
+    }
+    Ok(0)
+}
+
+fn linux_getcpu(cpu_ptr: u64, node_ptr: u64, _cache_ptr: u64) -> Result<u64, SyscallError> {
+    if cpu_ptr != 0 {
+        let cpu = crate::arch::percpu::current_cpu_index() as u32;
+        let user = UserSliceWrite::new(cpu_ptr, 4)?;
+        if user.copy_from(&cpu.to_le_bytes()) != 4 {
+            return Err(SyscallError::Fault);
+        }
+    }
+    if node_ptr != 0 {
+        let node = 0u32;
+        let user = UserSliceWrite::new(node_ptr, 4)?;
+        if user.copy_from(&node.to_le_bytes()) != 4 {
+            return Err(SyscallError::Fault);
+        }
+    }
+    Ok(0)
 }
 
 fn linux_gettimeofday(tv_ptr: u64, tz_ptr: u64) -> Result<u64, SyscallError> {

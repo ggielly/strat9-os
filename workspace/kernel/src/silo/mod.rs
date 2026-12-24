@@ -427,6 +427,14 @@ pub fn enforce_path_for_current_task(
     if silo.sandboxed {
         return Err(SyscallError::PermissionDenied);
     }
+    // A silo with its own network namespace has no host `/net` view until a
+    // per-namespace network backend is mounted: fail closed rather than
+    // exposing the host network stack.
+    if silo.namespace_flags & strat9_abi::data::SiloLaunch::NS_FLAG_NET != 0
+        && (path == "/net" || path.starts_with("/net/"))
+    {
+        return Err(SyscallError::NetworkUnreachable);
+    }
     if silo.unveil_rules.is_empty() {
         return Ok(());
     }
