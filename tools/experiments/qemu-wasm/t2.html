@@ -1,7 +1,7 @@
 <!doctype html><meta charset="utf-8"><pre id="out"></pre>
 <script type="module">
 import init from "./out.js";
-import "https://unpkg.com/xterm-pty/index.js";
+import "https://unpkg.com/xterm-pty@0.13.0/index.js";
 const out = document.getElementById("out");
 const log = (s) => { out.textContent += s; };
 const { master, slave } = globalThis.openpty();

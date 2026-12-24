@@ -76,11 +76,12 @@ case "$TASK" in
     exec_in_container "cd /workspace && source /root/.cargo/env && cargo make run-debug" true
     ;;
   *)
-    # forward to cargo make
-    args=""
-    if [ ${#TASK_ARGS[@]} -gt 0 ]; then
-        args=" ${TASK_ARGS[*]}"
-    fi
-    exec_in_container "cd /workspace && source /root/.cargo/env && cargo make $TASK$args" true
+    # Build one safely single-quoted command for the remote login shell:
+    # task names and arguments may contain shell metacharacters or spaces.
+    remote_cmd="cd /workspace && source /root/.cargo/env && cargo make $(printf '%q' "$TASK")"
+    for arg in "${TASK_ARGS[@]}"; do
+        remote_cmd+=" $(printf '%q' "$arg")"
+    done
+    exec_in_container "$remote_cmd" true
     ;;
 esac

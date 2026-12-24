@@ -46,12 +46,23 @@ done
 
 NAMES=()
 PATHS=()
+trim() {
+    local value="$1"
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    printf '%s' "$value"
+}
 while IFS='|' read -r name relpath; do
     name="${name%%#*}"
-    name="$(echo "$name" | xargs)"
-    relpath="$(echo "$relpath" | xargs)"
+    name="$(trim "$name")"
+    relpath="$(trim "$relpath")"
     [[ -z "$name" ]] && continue
     [[ -n "$relpath" ]] || { echo "malformed manifest line: $name" >&2; exit 1; }
+    [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "invalid crate name in manifest: $name" >&2; exit 1; }
+    if [[ "$relpath" == /* || "/$relpath/" == */../* ]]; then
+        echo "invalid crate path in manifest: $relpath" >&2
+        exit 1
+    fi
     NAMES+=("$name")
     PATHS+=("$relpath")
 done < "$MANIFEST"
@@ -77,7 +88,12 @@ else
 fi
 
 if [[ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]]; then
-    echo "preflight: WARNING working tree is dirty (--allow-dirty is used)"
+    if [[ "$MODE" == "publish" && "${CRATES_IO_ALLOW_DIRTY:-0}" != "1" ]]; then
+        echo "preflight: refusing to publish from a dirty working tree (set CRATES_IO_ALLOW_DIRTY=1 to override)" >&2
+        preflight_failed=1
+    else
+        echo "preflight: WARNING working tree is dirty (--allow-dirty is used)"
+    fi
 fi
 
 for i in "${!NAMES[@]}"; do

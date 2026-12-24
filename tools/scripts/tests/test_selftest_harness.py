@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shlex
 import sys
+import time
 import unittest
 
 from test_uefi_images import FixtureTest, SCRIPTS, module
@@ -194,6 +195,31 @@ class HarnessTests(FixtureTest):
                 result = self.run_harness(*args)
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertFalse((self.root / "argv.txt").exists())
+
+    def test_monitor_write_failure_does_not_hang(self):
+        qemu = self.root / "closing-qemu"
+        qemu.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -u\n"
+            "serial=''\n"
+            "previous=''\n"
+            "for arg in \"$@\"; do\n"
+            "    if [[ \"$previous\" == -serial ]]; then serial=\"${arg#file:}\"; fi\n"
+            "    previous=\"$arg\"\n"
+            "done\n"
+            "exec 0<&-\n"
+            "printf '%s\\n' \"$FAKE_SERIAL\" > \"$serial\"\n"
+            "sleep 60\n",
+            newline="\n",
+        )
+        qemu.chmod(0o755)
+        self.env["QEMU"] = str(qemu)
+        started = time.monotonic()
+        result = self.run_harness()
+        elapsed = time.monotonic() - started
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertLess(elapsed, 5.0)
+        self.assertNotIn("RESULT: PASS", result.stdout)
 
 
 if __name__ == "__main__":

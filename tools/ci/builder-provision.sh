@@ -24,9 +24,9 @@ CONCURRENT=2
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --gitlab-url)   GITLAB_URL="$2"; shift 2 ;;
-        --gitlab-token) GITLAB_TOKEN="$2"; shift 2 ;;
-        --concurrent)   CONCURRENT="$2"; shift 2 ;;
+        --gitlab-url)   GITLAB_URL="${2:?--gitlab-url requires a value}"; shift 2 ;;
+        --gitlab-token) GITLAB_TOKEN="${2:?--gitlab-token requires a value}"; shift 2 ;;
+        --concurrent)   CONCURRENT="${2:?--concurrent requires a value}"; shift 2 ;;
         -h|--help)      grep '^#' "$0" | head -30; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
@@ -40,6 +40,12 @@ if [[ -z "$GITLAB_URL" || -z "$GITLAB_TOKEN" ]]; then
     echo "ERROR: --gitlab-url and --gitlab-token are required." >&2
     exit 2
 fi
+[[ "$GITLAB_URL" =~ ^https?://[^[:space:]]+$ ]] || {
+    echo "ERROR: --gitlab-url must be an http(s) URL" >&2; exit 2;
+}
+[[ "$CONCURRENT" =~ ^[1-9][0-9]*$ ]] || {
+    echo "ERROR: --concurrent must be a positive integer" >&2; exit 2;
+}
 
 echo "==> [1/4] pacman packages"
 pacman -Syu --noconfirm --needed \
@@ -51,7 +57,6 @@ pacman -Syu --noconfirm --needed \
 echo "==> [2/4] KVM + OVMF sanity checks"
 if [[ -e /dev/kvm ]]; then
     echo "    [OK] /dev/kvm present (nested virtualization)"
-    chmod 666 /dev/kvm || true
 else
     echo "    [WARN] /dev/kvm MISSING : QEMU will fall back to TCG (10x slower)."
     echo "           Fix ON THE PROXMOX HOST (container stopped, cannot be done from inside):"
@@ -93,6 +98,16 @@ echo "==> [3/4] Rust toolchain (pinned via rust-toolchain.toml) + cargo-make"
 if ! id gitlab-runner >/dev/null 2>&1; then
     useradd -m -s /bin/bash gitlab-runner
 fi
+getent group kvm >/dev/null 2>&1 || groupadd --system kvm
+usermod -aG kvm gitlab-runner
+if [[ -e /dev/kvm ]]; then
+    # Grant only root/kvm-group, never world-writable.
+    if chown root:kvm /dev/kvm 2>/dev/null && chmod 0660 /dev/kvm 2>/dev/null; then
+        echo "    [OK] /dev/kvm root:kvm 0660 (gitlab-runner in kvm group)"
+    else
+        echo "    [WARN] could not tighten /dev/kvm ownership/mode; verify runner access manually." >&2
+    fi
+fi
 export CARGO_HOME="${CARGO_HOME:-/var/cache/cargo}"
 export RUSTUP_HOME="${RUSTUP_HOME:-/var/cache/rustup}"
 mkdir -p "$CARGO_HOME" "$RUSTUP_HOME"
@@ -106,7 +121,7 @@ rustup toolchain install nightly-2026-07-20 --component rust-src llvm-tools 2>/d
 rustup target add x86_64-unknown-none --toolchain nightly-2026-07-20 2>/dev/null || true
 rustup target add x86_64-unknown-linux-gnu --toolchain nightly-2026-07-20 2>/dev/null || true
 if ! command -v cargo-make >/dev/null 2>&1; then
-    "$CARGO_HOME/bin/cargo" install cargo-make
+    "$CARGO_HOME/bin/cargo" install cargo-make --version 0.37.24 --locked
 fi
 chown -R gitlab-runner:gitlab-runner "$CARGO_HOME" "$RUSTUP_HOME"
 # CI shell jobs run with a minimal PATH: expose the toolchain system-wide.
@@ -117,9 +132,29 @@ echo "    [OK] $(cargo --version) | $(cargo make --version 2>/dev/null || echo n
 
 echo "==> [4/4] GitLab Runner (shell executor, systemd)"
 if ! command -v gitlab-runner >/dev/null 2>&1; then
-    curl -L --fail -o /usr/local/bin/gitlab-runner \
-        "https://gitlab-runner-downloads.s3.amazonaws.com/latest/binaries/gitlab-runner-linux-amd64"
-    chmod +x /usr/local/bin/gitlab-runner
+    # Pin a release and verify its official checksum before installing.
+    GITLAB_RUNNER_VERSION="${GITLAB_RUNNER_VERSION:-v19.5.6}"
+    RUNNER_BASE="https://gitlab-runner-downloads.s3.amazonaws.com/${GITLAB_RUNNER_VERSION}"
+    tmp_dir="$(mktemp -d)"
+    trap 'rm -rf -- "$tmp_dir"' EXIT
+    curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
+        -o "$tmp_dir/gitlab-runner" \
+        "${RUNNER_BASE}/binaries/gitlab-runner-linux-amd64"
+    curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
+        -o "$tmp_dir/release.sha256" \
+        "${RUNNER_BASE}/release.sha256"
+    expected="$(awk '$2 == "binaries/gitlab-runner-linux-amd64" {print $1}' "$tmp_dir/release.sha256")"
+    [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || {
+        echo "ERROR: missing runner checksum for ${GITLAB_RUNNER_VERSION}" >&2; exit 1;
+    }
+    actual="$(sha256sum "$tmp_dir/gitlab-runner" | awk '{print $1}')"
+    [[ "$actual" == "$expected" ]] || {
+        echo "ERROR: gitlab-runner checksum mismatch (expected $expected, got $actual)" >&2; exit 1;
+    }
+    chmod 0755 "$tmp_dir/gitlab-runner"
+    mv -f -- "$tmp_dir/gitlab-runner" /usr/local/bin/gitlab-runner
+    rm -rf -- "$tmp_dir"
+    trap - EXIT
     gitlab-runner install --user=gitlab-runner --working-directory=/home/gitlab-runner
 fi
 if ! gitlab-runner list 2>/dev/null | grep -q "strat9-builder"; then
@@ -133,6 +168,10 @@ if ! gitlab-runner list 2>/dev/null | grep -q "strat9-builder"; then
         --limit "$CONCURRENT"
 fi
 systemctl enable --now gitlab-runner
+# A rerun may have just added gitlab-runner to the kvm group.
+if systemctl is-active --quiet gitlab-runner; then
+    systemctl restart gitlab-runner
+fi
 systemctl is-active --quiet gitlab-runner && echo "    [OK] gitlab-runner active"
 
 echo ""
