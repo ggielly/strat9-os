@@ -687,7 +687,7 @@ mod tests {
 
     #[test]
     fn intersection_narrows_to_grant_ceiling() {
-        let requested = CapPermissions::read_write();
+        let requested = CapPermissions::all();
         let granted = CapPermissions {
             read: true,
             write: false,
@@ -698,8 +698,15 @@ mod tests {
         let narrowed = requested.intersection(&granted);
         assert!(narrowed.read);
         assert!(!narrowed.write);
+        assert!(!narrowed.execute);
         assert!(narrowed.grant);
+        assert!(!narrowed.revoke);
         assert!(narrowed.is_subset_of(&granted));
+
+        // Rights absent from the request must not be introduced by the ceiling.
+        let narrowed = CapPermissions::read_write().intersection(&granted);
+        assert!(narrowed.read);
+        assert!(!narrowed.grant);
     }
 
     #[test]
