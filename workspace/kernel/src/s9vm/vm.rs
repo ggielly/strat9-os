@@ -5094,6 +5094,23 @@ pub fn set_apicv_hw(vcpu_id: u64, enabled: bool) -> Option<bool> {
     Some(true)
 }
 
+/// Autonomous AP scheduler diagnostics:
+/// `(auto_runs, suppressed_halts, wakeups, policy_waits)`.
+pub fn auto_sched_stats(vcpu_id: u64) -> Option<(u32, u32, u32, u32)> {
+    let mut worlds = WORLDS.lock();
+    let world = vcpu_world_mut(&mut worlds, vcpu_id)?;
+    let slot = world
+        .vcpus
+        .iter()
+        .find(|slot| slot.id == vcpu_id)?;
+    Some((
+        slot.auto_sched.auto_runs(),
+        slot.auto_sched.suppressed_halts(),
+        slot.auto_sched.wakeups(),
+        slot.auto_sched.policy_waits(),
+    ))
+}
+
 /// APICv diagnostics for a vCPU: `(flags, notification_vector, pending,
 /// delivered)`.
 pub fn apicv_info(vcpu_id: u64) -> Option<(u32, u32, u32, u32)> {
