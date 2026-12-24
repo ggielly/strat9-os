@@ -26,6 +26,8 @@
 //! guest uses, advance the model in bus ticks and check the IRQ0 pulse and the
 //! read-back behaviour.
 
+extern crate alloc;
+
 #[path = "../../kernel/src/s9vm/pit.rs"]
 mod pit;
 

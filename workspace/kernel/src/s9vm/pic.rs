@@ -352,6 +352,56 @@ impl Pic {
         }
     }
 
+    /// Serialises both 8259A chips for snapshot/migration.
+    pub fn snapshot_state(&self) -> alloc::vec::Vec<u8> {
+        fn encode(chip: &Chip, out: &mut alloc::vec::Vec<u8>) {
+            out.push(chip.irr);
+            out.push(chip.isr);
+            out.push(chip.imr);
+            out.push(chip.vector_base);
+            out.push(u8::from(chip.single));
+            out.push(u8::from(chip.level_triggered));
+            out.push(u8::from(chip.needs_icw4));
+            out.push(u8::from(chip.auto_eoi));
+            out.push(chip.init_step);
+            out.push(u8::from(chip.ocw3_selected));
+            out.push(u8::from(chip.read_isr));
+            out.push(u8::from(chip.poll_mode));
+            out.push(u8::from(chip.special_mask));
+        }
+        let mut out = alloc::vec::Vec::with_capacity(26);
+        encode(&self.master, &mut out);
+        encode(&self.slave, &mut out);
+        out
+    }
+
+    /// Restores both chips from [`Self::snapshot_state`].
+    pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
+        if bytes.len() != 26 {
+            return false;
+        }
+        fn decode(bytes: &[u8]) -> Chip {
+            Chip {
+                irr: bytes[0],
+                isr: bytes[1],
+                imr: bytes[2],
+                vector_base: bytes[3],
+                single: bytes[4] != 0,
+                level_triggered: bytes[5] != 0,
+                needs_icw4: bytes[6] != 0,
+                auto_eoi: bytes[7] != 0,
+                init_step: bytes[8],
+                ocw3_selected: bytes[9] != 0,
+                read_isr: bytes[10] != 0,
+                poll_mode: bytes[11] != 0,
+                special_mask: bytes[12] != 0,
+            }
+        }
+        self.master = decode(&bytes[..13]);
+        self.slave = decode(&bytes[13..26]);
+        true
+    }
+
     /// Master chip state.
     pub const fn master(&self) -> &Chip {
         &self.master
