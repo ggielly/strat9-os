@@ -21,6 +21,30 @@
  */
 
 use super::*;
+use crate::shell::parser::Command;
+
+/// Execute the watched command once from its already-parsed tokens.
+///
+/// Dispatching the original argument vector avoids re-parsing a re-joined
+/// string, which both dropped quoting (`watch 1 echo "a b"`) and let an
+/// argument containing `;` or `|` be reinterpreted as shell syntax.
+fn run_watched(command: &[String], registry: &crate::shell::commands::CommandRegistry) {
+    if command.is_empty() {
+        return;
+    }
+    let parsed = Command {
+        name: crate::shell::scripting::expand_vars(&command[0]),
+        args: command[1..]
+            .iter()
+            .map(|arg| crate::shell::scripting::expand_vars(arg))
+            .collect(),
+    };
+    crate::shell::output::clear_pipe_input();
+    match registry.execute(&parsed) {
+        Ok(()) => crate::shell::scripting::set_last_exit(0),
+        Err(err) => crate::shell::report_command_error(err, &parsed.name),
+    }
+}
 
 /// Execute a command repeatedly at a given interval.
 ///
@@ -40,9 +64,11 @@ pub fn cmd_watch(args: &[String]) -> Result<(), ShellError> {
         shell_println!("watch: interval must be >= 1 second");
         return Err(ShellError::InvalidArguments);
     }
-    let cmd_line = args[1..].join(" ");
-    let hz = crate::arch::timer::TIMER_HZ;
-    let interval_ticks = interval_secs * hz;
+    let command = &args[1..];
+    let cmd_line = command.join(" ");
+    let hz = crate::arch::timer::TIMER_HZ.max(1);
+    let interval = crate::shell::pure::interval_ticks(interval_secs, hz);
+    let registry = crate::shell::commands::CommandRegistry::new();
 
     shell_println!("Every {}s: {}", interval_secs, cmd_line);
     shell_println!("Press Ctrl+C to stop.\n");
@@ -57,10 +83,10 @@ pub fn cmd_watch(args: &[String]) -> Result<(), ShellError> {
             }
         }
 
-        crate::shell::run_line(&cmd_line);
+        run_watched(command, &registry);
 
         let start = crate::process::scheduler::ticks();
-        while crate::process::scheduler::ticks() - start < interval_ticks {
+        while crate::process::scheduler::ticks().saturating_sub(start) < interval {
             if crate::shell::is_interrupted() {
                 return Ok(());
             }
@@ -69,7 +95,7 @@ pub fn cmd_watch(args: &[String]) -> Result<(), ShellError> {
                     return Ok(());
                 }
             }
-            crate::process::yield_task();
+            crate::process::sleep_current_task_ticks(1);
         }
     }
     Ok(())

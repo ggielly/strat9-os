@@ -368,7 +368,13 @@ fn read_silo_toml_from_initfs() -> Result<String, ShellError> {
     let path = "/initfs/silo.toml";
     match vfs::open(path, vfs::OpenFlags::READ) {
         Ok(fd) => {
-            let data = vfs::read_all(fd).map_err(|_| ShellError::ExecutionFailed)?;
+            let data = match vfs::read_all(fd) {
+                Ok(d) => d,
+                Err(_) => {
+                    let _ = vfs::close(fd);
+                    return Err(ShellError::ExecutionFailed);
+                }
+            };
             let _ = vfs::close(fd);
             let text = core::str::from_utf8(&data).map_err(|_| ShellError::ExecutionFailed)?;
             Ok(String::from(text))
@@ -814,11 +820,17 @@ fn write_silo_toml_to_initfs(text: &str) -> Result<(), ShellError> {
     let bytes = text.as_bytes();
     let mut written = 0usize;
     while written < bytes.len() {
-        let n = vfs::write(fd, &bytes[written..]).map_err(|_| ShellError::ExecutionFailed)?;
-        if n == 0 {
-            let _ = vfs::close(fd);
-            return Err(ShellError::ExecutionFailed);
-        }
+        let n = match vfs::write(fd, &bytes[written..]) {
+            Ok(0) => {
+                let _ = vfs::close(fd);
+                return Err(ShellError::ExecutionFailed);
+            }
+            Ok(n) => n.min(bytes.len() - written),
+            Err(_) => {
+                let _ = vfs::close(fd);
+                return Err(ShellError::ExecutionFailed);
+            }
+        };
         written += n;
     }
     let _ = vfs::close(fd);
@@ -944,6 +956,8 @@ pub(super) fn cmd_cpuinfo_impl(_args: &[String]) -> Result<(), ShellError> {
 pub(super) fn cmd_reboot_impl(_args: &[String]) -> Result<(), ShellError> {
     shell_println!("Rebooting system...");
     unsafe {
+        // SAFETY: ring-0 shell task; interrupts are disabled and the machine
+        // is being reset (no return path relies on saved state).
         crate::arch::cli();
         crate::arch::io::outb(0x64, 0xFE);
         loop {
@@ -2292,8 +2306,7 @@ fn cmd_silo_logs(args: &[String]) -> Result<(), ShellError> {
         return Ok(());
     }
     for ev in &events {
-        let tick_s = ev.tick / 100;
-        let tick_cs = ev.tick % 100;
+        let (tick_s, tick_cs) = crate::shell::output::format_ticks(ev.tick);
         shell_println!(
             "[{:>6}.{:02}] sid={} {}",
             tick_s,
@@ -2311,14 +2324,20 @@ pub(super) fn cmd_wasm_run_impl(args: &[String]) -> Result<(), ShellError> {
         return Err(ShellError::InvalidArguments);
     }
     let wasm_path = &args[0];
+    if wasm_path.len() > 63 {
+        shell_println!("wasm-run: path too long (max 63 bytes)");
+        return Err(ShellError::InvalidArguments);
+    }
 
     shell_println!("wasm-run: using running strate-wasm service...");
     let default_service_path = String::from("/srv/strate-wasm/default");
     let bootstrap_service_path = String::from("/srv/strate-wasm/bootstrap");
     shell_println!("wasm-run: waiting for service {} ...", default_service_path);
 
+    let wait_start = crate::process::scheduler::ticks();
+    let wait_timeout = crate::arch::timer::TIMER_HZ.saturating_mul(5).max(1);
     let mut selected_service_path: Option<String> = None;
-    for _ in 0..100 {
+    loop {
         if crate::shell::is_interrupted() {
             shell_println!("wasm-run: cancelled");
             return Err(ShellError::ExecutionFailed);
@@ -2331,7 +2350,10 @@ pub(super) fn cmd_wasm_run_impl(args: &[String]) -> Result<(), ShellError> {
             selected_service_path = Some(bootstrap_service_path.clone());
             break;
         }
-        crate::process::yield_task();
+        if crate::process::scheduler::ticks().saturating_sub(wait_start) >= wait_timeout {
+            break;
+        }
+        crate::process::sleep_current_task_ticks(10);
     }
 
     let Some(service_path) = selected_service_path else {
@@ -2349,7 +2371,7 @@ pub(super) fn cmd_wasm_run_impl(args: &[String]) -> Result<(), ShellError> {
 
     let mut load_msg = crate::ipc::IpcMessage::new(0x100);
     let path_bytes = wasm_path.as_bytes();
-    let copy_len = core::cmp::min(path_bytes.len(), 63);
+    let copy_len = path_bytes.len().min(63);
     load_msg.payload[0] = copy_len as u8;
     load_msg.payload[1..1 + copy_len].copy_from_slice(&path_bytes[..copy_len]);
 
