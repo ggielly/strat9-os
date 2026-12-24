@@ -209,7 +209,10 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket/raw), `b
   (`SIGSYS`), `SECCOMP_RET_TRACE` (`-ENOSYS`, no tracer attached) and
   `SECCOMP_RET_USER_NOTIF`. Filters stack across loaded programs
   (kill > trap > errno > user-notif > trace > allow), are inherited across
-  `fork`, and combine with silo seccomp rules.
+  `fork`, and combine with silo seccomp rules. Linux `clone(CLONE_THREAD)`
+  threads share the owning `Process`, so `SECCOMP_FILTER_FLAG_TSYNC` filters
+  apply immediately to all existing threads in the thread group (verified by a
+  thread spawned before the `TSYNC` install).
 - **Seccomp user notifications**: each `SECCOMP_SET_MODE_FILTER` with
   `SECCOMP_FILTER_FLAG_NEW_LISTENER` returns an independent listener fd and
   attaches it to that filter; filter stacks are evaluated newest-first so the
@@ -221,7 +224,8 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket/raw), `b
   (24-byte `seccomp_notif_addfd`, 0x40182103) which installs a duplicate of
   the listener's `srcfd` into the notified target task (auto fd or
   `SECCOMP_ADDFD_FLAG_SETFD`/`newfd`, `O_CLOEXEC` via `newfd_flags`, optional
-  atomic `SECCOMP_ADDFD_FLAG_SEND` reply with the new fd as return value).
+  atomic `SECCOMP_ADDFD_FLAG_SEND` reply with the new fd as return value),
+  including cross-process targets created by `fork` and Linux socket fds.
   Listener fds are pollable; closing one listener cancels only that filter's
   notifications with `ENOSYS` while other listeners keep working, and
   `SECCOMP_GET_NOTIF_SIZES` reports `{notif:80, resp:24, data:64}`.
@@ -263,7 +267,11 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket/raw), `b
   `len` bytes, `splice_fd_in` input fd with `SPLICE_F_FD_IN_FIXED` support;
   other splice flags are ignored) and `IORING_OP_TEE` (pipe-to-pipe duplicate
   without consuming the source; non-pipe handles yield `-EINVAL` and empty
-  open pipes park as `WouldBlock`).
+  open pipes park as `WouldBlock`). `IOSQE_IO_DRAIN` barriers were verified
+  with linked requests (success continuation and soft-link failure
+  cancellation) and across submission batches where the drain waits on a
+  timeout parked by an earlier `io_uring_enter`; `SPLICE_F_FD_IN_FIXED` is
+  covered by the selftest.
 - **Known remaining gaps**: external network routing/interface
   configuration inside network namespaces, hardware polled I/O, a dedicated
   SQPOLL kthread, zero-copy/splice-flag semantics beyond the copy loop, and
@@ -353,7 +361,10 @@ normal `[[silos.strates]]` binary.
   wakeup, IOPOLL `GETEVENTS` reaping, fixed buffer/file ops with
   `IOSQE_FIXED_FILE` + `REGISTER_FILES_UPDATE`, `IOSQE_IO_DRAIN` barrier and
   `SQ_AFF` validation, `FILES_UPDATE` SQE op, `FALLOCATE`, `FADVISE`/`MADVISE`,
-  `SYNC_FILE_RANGE`, `SHUTDOWN`, `SPLICE` and `TEE`, network-namespace TCP/UDP loopback
+  `SYNC_FILE_RANGE`, `SHUTDOWN`, `SPLICE` (including fixed input fd)/`TEE`,
+  `IOSQE_IO_DRAIN` with linked failure/continuation and cross-batch timeout
+  ordering, `TSYNC` propagation to a pre-existing thread, ADDFD to a `fork`ed
+  process and to a Linux socket fd, network-namespace TCP/UDP loopback
   (`bind`/`listen`/`connect`/`accept`/adopt and UDP datagrams),
   cgroup-namespace `/sys/fs/cgroup` reads, path-isolation checks and writable
   limit controls with parent-limit clamping plus `/proc/self/cgroup`,
