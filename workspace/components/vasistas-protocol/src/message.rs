@@ -777,7 +777,7 @@ impl<'a> Body<'a> {
                 exact(body, 8)?;
                 check_reserved32(body, 4)?;
                 let shape = rd32(body, 0);
-                if !(CURSOR_SHAPE_DEFAULT..=CURSOR_SHAPE_POINTER).contains(&shape) {
+                if !(CURSOR_SHAPE_DEFAULT..=CURSOR_SHAPE_MAX).contains(&shape) {
                     return Err(DecodeError::BadValue);
                 }
                 Ok(Body::SetCursorShape { shape })
@@ -1207,7 +1207,7 @@ impl<'a> Body<'a> {
                 Ok(8)
             }
             Body::SetCursorShape { shape } => {
-                if !(CURSOR_SHAPE_DEFAULT..=CURSOR_SHAPE_POINTER).contains(shape) {
+                if !(CURSOR_SHAPE_DEFAULT..=CURSOR_SHAPE_MAX).contains(shape) {
                     return Err(DecodeError::BadValue);
                 }
                 ensure(out, 8)?;
@@ -1796,6 +1796,18 @@ mod tests {
             },
             Body::SetCursorShape {
                 shape: CURSOR_SHAPE_POINTER,
+            },
+            Body::SetCursorShape {
+                shape: CURSOR_SHAPE_RESIZE_H,
+            },
+            Body::SetCursorShape {
+                shape: CURSOR_SHAPE_RESIZE_V,
+            },
+            Body::SetCursorShape {
+                shape: CURSOR_SHAPE_RESIZE_NWSE,
+            },
+            Body::SetCursorShape {
+                shape: CURSOR_SHAPE_MAX,
             },
             Body::RequestResize {
                 width: 1,
@@ -2829,5 +2841,29 @@ mod tests {
         ] {
             assert_eq!(invalid.encode(&mut [0u8; 24]), Err(DecodeError::BadValue));
         }
+    }
+
+    #[test]
+    fn cursor_shape_range_is_validated_both_ways() {
+        for shape in CURSOR_SHAPE_DEFAULT..=CURSOR_SHAPE_MAX {
+            let body = Body::SetCursorShape { shape };
+            let mut out = [0u8; 8];
+            assert_eq!(body.encode(&mut out), Ok(8));
+            assert_eq!(
+                Body::decode(Opcode::SET_CURSOR_SHAPE.value(), 0, &out),
+                Ok(body)
+            );
+        }
+
+        let beyond = Body::SetCursorShape {
+            shape: CURSOR_SHAPE_MAX + 1,
+        };
+        assert_eq!(beyond.encode(&mut [0u8; 8]), Err(DecodeError::BadValue));
+        let mut wire = [0u8; 8];
+        wire[0..4].copy_from_slice(&(CURSOR_SHAPE_MAX + 1).to_le_bytes());
+        assert_eq!(
+            Body::decode(Opcode::SET_CURSOR_SHAPE.value(), 0, &wire),
+            Err(DecodeError::BadValue)
+        );
     }
 }

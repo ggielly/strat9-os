@@ -38,6 +38,16 @@ pub const CURSOR_SHAPE_DEFAULT: u32 = 0;
 pub const CURSOR_SHAPE_TEXT: u32 = 1;
 /// `SET_CURSOR_SHAPE` shape: pointer hand.
 pub const CURSOR_SHAPE_POINTER: u32 = 2;
+/// `SET_CURSOR_SHAPE` shape: horizontal resize (left-right double arrow).
+pub const CURSOR_SHAPE_RESIZE_H: u32 = 3;
+/// `SET_CURSOR_SHAPE` shape: vertical resize (up-down double arrow).
+pub const CURSOR_SHAPE_RESIZE_V: u32 = 4;
+/// `SET_CURSOR_SHAPE` shape: diagonal resize (NW-SE double arrow).
+pub const CURSOR_SHAPE_RESIZE_NWSE: u32 = 5;
+/// `SET_CURSOR_SHAPE` shape: diagonal resize (NE-SW double arrow).
+pub const CURSOR_SHAPE_RESIZE_NESW: u32 = 6;
+/// Highest valid `SET_CURSOR_SHAPE` shape.
+pub const CURSOR_SHAPE_MAX: u32 = CURSOR_SHAPE_RESIZE_NESW;
 
 /// `IMPORT_RESULT` status: the buffer was imported.
 pub const IMPORT_OK: u32 = 0;
