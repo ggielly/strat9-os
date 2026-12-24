@@ -29,7 +29,14 @@
 
 #![no_std]
 
+extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod calc;
+pub mod editor;
 pub mod geom;
+pub mod path;
+pub mod procfs;
+pub mod selection;
+pub mod treemap;
