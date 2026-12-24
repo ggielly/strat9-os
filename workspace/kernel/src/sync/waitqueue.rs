@@ -160,10 +160,11 @@ impl WaitQueue {
 
     /// Block the calling task until `condition()` returns `Some(T)`.
     ///
-    /// The condition is checked under the waiters lock, then the task is
-    /// inserted into the queue (still under the lock) before blocking.
-    /// This makes the check-then-block sequence atomic with respect to
-    /// concurrent `wake_one()` / `wake_all()` calls.
+    /// The condition is evaluated before registering, after registering and
+    /// after every wakeup; the scheduler's `wake_pending` flag closes the
+    /// window between the post-registration check and `block_current_task()`.
+    /// Conditions therefore run without the waiters lock held and may call
+    /// back into the queue.
     ///
     /// The task is re-woken for every notification and re-evaluates the
     /// condition; spurious wakeups are impossible because the condition is
@@ -214,56 +215,58 @@ impl WaitQueue {
         };
 
         let outcome = loop {
-            // Hold the waiters lock while evaluating the condition so that a
-            // concurrent wake_one() either:
-            //   (a) finds us in the waiter list and calls wake_task() : which
-            //       sets wake_pending if we haven't blocked yet, or unblocks us
-            //       if we already have, or
-            //   (b) runs before we push ourselves : in which case it won't pop
-            //       us, but the condition will be true on the next evaluation.
+            // Fast path: condition already satisfied. Evaluated without the
+            // waiters lock so a condition is free to wake waiters (e.g. flush
+            // deferred completions) without re-entering this lock.
+            if let Some(value) = condition() {
+                self.remove(id);
+                break Some(value);
+            }
+
+            if let Some(deadline) = deadline_ns {
+                if scheduler_clock_ns() >= deadline {
+                    // Final condition evaluation after expiry: an event that
+                    // raced with the deadline still wins.
+                    if let Some(value) = condition() {
+                        self.remove(id);
+                        break Some(value);
+                    }
+                    self.remove(id);
+                    break None;
+                }
+            }
+
+            // Register before re-checking the condition: a waker that runs
+            // between the first check and the registration either observes
+            // the registration, or its state change is visible to the
+            // post-registration check below.
             {
                 let mut waiters = self.waiters.lock();
-
-                if let Some(value) = condition() {
-                    // Drop any registration left from a previous iteration.
-                    waiters.retain(|&w| w != id);
-                    break Some(value);
-                }
-
-                // Deadline passed and the condition is still false (checked
-                // just above, under the lock): time out.
-                if let Some(deadline) = deadline_ns {
-                    if scheduler_clock_ns() >= deadline {
-                        waiters.retain(|&w| w != id);
-                        break None;
-                    }
-                }
-
-                // Condition not yet met: register ourselves as a waiter while
-                // the lock is still held, preventing a wakeup from being missed.
-                // Dedupe to survive spurious wakeups.
                 if !waiters.contains(&id) {
                     waiters.push_back(id);
                 }
-            } // waiters lock released here
+            }
 
-            // Arm the timer wake before every sleep: any wake (wake_task,
-            // timer expiry) clears `wake_deadline_ns`. If the timer scan runs
-            // before we are in BLOCKED_TASKS it misses us, but the next tick
-            // finds the already-expired deadline and wakes us then.
+            // Re-check after registration; if already satisfied, unregister
+            // and return without sleeping.
+            if let Some(value) = condition() {
+                self.remove(id);
+                break Some(value);
+            }
+
+            // Arm the timer wake before sleeping. A wake_task racing with
+            // this store sets wake_pending / wakes via BLOCKED_TASKS and is
+            // never lost; the timer tick wakes expired deadlines.
             if let (Some(deadline), Some(task)) = (deadline_ns, task.as_ref()) {
                 task.wake_deadline_ns
                     .store(deadline, core::sync::atomic::Ordering::Relaxed);
             }
 
-            // Sleep until woken.  If wake_task() already fired (racing with
-            // the lock drop above), the scheduler's wake_pending flag ensures
-            // block_current_task() returns immediately.
             block_current_task();
 
             // Remove ourselves in case we were woken externally rather than
-            // popped by wake_one/wake_all, then re-evaluate the condition.
-            self.waiters.lock().retain(|&w| w != id);
+            // popped by wake_one/wake_all, then re-evaluate.
+            self.remove(id);
         };
 
         // Never leave a stale deadline armed for an unrelated later block.
@@ -419,5 +422,35 @@ impl<F: Fn() -> bool> WaitCondition<F> {
     /// number of tasks that were moved back to the ready queue.
     pub fn notify_all(&self) -> usize {
         self.queue.wake_all()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn condition_can_wake_its_own_queue_without_deadlock() {
+        let queue = WaitQueue::new();
+        let value = queue.wait_until(|| {
+            let _ = queue.wake_all();
+            Some(7u32)
+        });
+        assert_eq!(value, 7);
+        assert_eq!(queue.waiter_count(), 0);
+    }
+
+    #[test]
+    fn expired_deadline_returns_none_without_blocking() {
+        let queue = WaitQueue::new();
+        let result = queue.wait_until_deadline(Some(0), || None::<u32>);
+        assert_eq!(result, None);
+        assert_eq!(queue.waiter_count(), 0);
+    }
+
+    #[test]
+    fn deadline_after_ns_treats_zero_as_no_timeout() {
+        assert_eq!(deadline_after_ns(0), None);
+        assert!(deadline_after_ns(10).is_some());
     }
 }

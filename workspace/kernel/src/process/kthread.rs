@@ -60,7 +60,6 @@ extern "C" fn kthread_trampoline(arg0: u64) -> ! {
 /// scheduler (it may not have started running yet).
 pub fn spawn<F: FnOnce() + Send + 'static>(name: &str, f: F) -> Result<TaskId, &'static str> {
     let stored: Box<dyn FnOnce() + Send> = Box::new(f);
-    let arg0 = Box::into_raw(Box::new(stored)) as u64;
 
     // `Task::new_kernel_task_with_stack` declares `extern "C" fn() -> !`, while
     // the scheduler bootstrap (`task_entry_trampoline` -> `task_post_switch_enter`)
@@ -76,6 +75,10 @@ pub fn spawn<F: FnOnce() + Send + 'static>(name: &str, f: F) -> Result<TaskId, &
         TaskPriority::Normal,
         Task::DEFAULT_STACK_SIZE,
     )?;
+
+    // Only leak the closure into the task frame once task creation succeeded,
+    // so a failed allocation cannot leak the box.
+    let arg0 = Box::into_raw(Box::new(stored)) as u64;
 
     // CpuContext initial stack layout: r15, r14, r13(arg), r12(entry), rbp, rbx, ret.
     // Seed r13 with the closure pointer: task_entry_trampoline forwards it to

@@ -160,19 +160,25 @@ pub mod bits {
     /// Aligns a value up to the given alignment
     #[inline]
     pub const fn align_up(value: usize, align: usize) -> usize {
-        (value + align - 1) & !(align - 1)
+        if align <= 1 {
+            return value;
+        }
+        value.saturating_add(align - 1) & !(align - 1)
     }
 
     /// Aligns a value down to the given alignment
     #[inline]
     pub const fn align_down(value: usize, align: usize) -> usize {
+        if align <= 1 {
+            return value;
+        }
         value & !(align - 1)
     }
 
     /// Checks if a value is aligned to the given alignment
     #[inline]
     pub const fn is_aligned(value: usize, align: usize) -> bool {
-        value & (align - 1) == 0
+        align <= 1 || value & (align - 1) == 0
     }
 
     /// Returns the number of leading zeros in a u64
@@ -199,6 +205,10 @@ pub mod bits {
         if x == 0 {
             return 1;
         }
+        if x > usize::MAX / 2 + 1 {
+            // No representable power of two is >= x.
+            return 0;
+        }
         x -= 1;
         x |= x >> 1;
         x |= x >> 2;
@@ -218,7 +228,7 @@ pub mod bits {
         if x == 0 {
             return 0;
         }
-        31 - x.leading_zeros()
+        usize::BITS - 1 - x.leading_zeros()
     }
 
     /// Returns the log2 of x, rounded up

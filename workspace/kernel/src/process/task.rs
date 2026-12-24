@@ -37,18 +37,28 @@ pub type Pid = u32;
 /// POSIX thread ID.
 pub type Tid = u32;
 
-/// Performs the next pid operation.
+/// Performs the next pid operation (0 is reserved as an invalid PID).
 #[inline]
 fn next_pid() -> Pid {
-    static NEXT_PID: AtomicU32 = AtomicU32::new(1);
-    NEXT_PID.fetch_add(1, Ordering::SeqCst)
+    static NEXT_PID: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let value = NEXT_PID.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        if value != 0 {
+            return value;
+        }
+    }
 }
 
-/// Performs the next tid operation.
+/// Performs the next tid operation (0 is reserved as an invalid TID).
 #[inline]
 fn next_tid() -> Tid {
-    static NEXT_TID: AtomicU32 = AtomicU32::new(1);
-    NEXT_TID.fetch_add(1, Ordering::SeqCst)
+    static NEXT_TID: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let value = NEXT_TID.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        if value != 0 {
+            return value;
+        }
+    }
 }
 
 /// Unique identifier for a task
@@ -999,6 +1009,9 @@ pub struct KernelStack {
 impl KernelStack {
     /// Allocate a new kernel stack using the buddy allocator
     pub fn allocate(size: usize) -> Result<Self, &'static str> {
+        if !(64..=1024 * 1024).contains(&size) {
+            return Err("Unsupported kernel stack size");
+        }
         // Calculate number of pages needed (round up)
         let pages = (size + 4095) / 4096;
         let order = pages.next_power_of_two().trailing_zeros() as u8;

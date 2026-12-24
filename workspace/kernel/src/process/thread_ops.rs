@@ -176,6 +176,22 @@ extern "C" fn thread_child_start(ctx_ptr: u64) -> ! {
     unsafe { thread_iret_from_ctx(&ctx as *const ThreadUserContext) }
 }
 
+/// Reclaim the Box<ThreadUserContext> stored in a child task's start frame
+/// when the task is aborted before it ever runs.
+fn free_thread_bootstrap_ctx(task: &Task) {
+    // SAFETY: task was built by build_user_thread_task and has never been
+    // scheduled, so its initial frame still holds the raw Box pointer in r13.
+    unsafe {
+        let ctx = &*task.context.get();
+        let frame = ctx.saved_rsp as *mut u64;
+        let ptr = *frame.add(2);
+        if ptr != 0 {
+            *frame.add(2) = 0;
+            drop(Box::from_raw(ptr as *mut ThreadUserContext));
+        }
+    }
+}
+
 /// Performs the thread iret from ctx operation.
 #[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
@@ -431,23 +447,32 @@ pub fn create_user_thread(
     {
         return Err(SyscallError::InvalidArgument);
     }
+    let expected_cs = crate::arch::x86_64::gdt::user_code_selector().0 as u64;
+    let expected_ss = crate::arch::x86_64::gdt::user_data_selector().0 as u64;
+    if entry_ctx.cs != expected_cs || entry_ctx.ss != expected_ss {
+        return Err(SyscallError::InvalidArgument);
+    }
 
     let parent = current_task_clone().ok_or(SyscallError::Fault)?;
     if parent.is_kernel() {
         return Err(SyscallError::PermissionDenied);
     }
 
+    let user_rflags = sanitize_user_rflags(entry_ctx.rflags);
     let user_ctx = Box::new(ThreadUserContext {
         entry,
         stack_top,
         arg0,
         user_cs: entry_ctx.cs,
-        user_rflags: entry_ctx.rflags | (1 << 9),
+        user_rflags,
         user_ss: entry_ctx.ss,
     });
 
     let child = build_user_thread_task(&parent, user_ctx, tls_base)?;
-    crate::silo::add_child_task_to_silo(parent.id, child.clone())?;
+    if let Err(error) = crate::silo::add_child_task_to_silo(parent.id, child.clone()) {
+        free_thread_bootstrap_ctx(&child);
+        return Err(error);
+    }
     Ok(child)
 }
 
@@ -480,7 +505,18 @@ pub fn create_user_thread_with_kernel_stack(
     }
 
     let (stack_base, stack_len) = alloc_kernel_user_stack(&parent, stack_size)?;
-    let stack_top = stack_base + stack_len;
+    let stack_top = match stack_base.checked_add(stack_len) {
+        Some(top) => top,
+        None => {
+            let _ = parent
+                .process
+                .address_space_arc()
+                .unmap_range(stack_base, stack_len);
+            KERNEL_USER_STACKS_ALLOCATED.fetch_sub(1, Ordering::Relaxed);
+            KERNEL_USER_STACKS_ACTIVE.fetch_sub(1, Ordering::Relaxed);
+            return Err(SyscallError::OutOfMemory);
+        }
+    };
 
     let child = match create_user_thread_inner(&parent, entry_ctx, entry, stack_top, arg0, tls_base)
     {
@@ -500,9 +536,15 @@ pub fn create_user_thread_with_kernel_stack(
 
     if let Err(error) = crate::silo::add_child_task_to_silo(parent.id, child.clone()) {
         reclaim_kernel_user_stack(&child);
+        free_thread_bootstrap_ctx(&child);
         return Err(error);
     }
     Ok(child)
+}
+
+/// Keep user-mode flags but clear ring-0-only IOPL/NT and force IF/reserved.
+fn sanitize_user_rflags(rflags: u64) -> u64 {
+    (rflags & !((3 << 12) | (1 << 14))) | (1 << 9) | (1 << 1)
 }
 
 fn create_user_thread_inner(
@@ -513,12 +555,17 @@ fn create_user_thread_inner(
     arg0: u64,
     tls_base: u64,
 ) -> Result<Arc<Task>, SyscallError> {
+    let expected_cs = crate::arch::x86_64::gdt::user_code_selector().0 as u64;
+    let expected_ss = crate::arch::x86_64::gdt::user_data_selector().0 as u64;
+    if entry_ctx.cs != expected_cs || entry_ctx.ss != expected_ss {
+        return Err(SyscallError::InvalidArgument);
+    }
     let user_ctx = Box::new(ThreadUserContext {
         entry,
         stack_top,
         arg0,
         user_cs: entry_ctx.cs,
-        user_rflags: entry_ctx.rflags | (1 << 9),
+        user_rflags: sanitize_user_rflags(entry_ctx.rflags),
         user_ss: entry_ctx.ss,
     });
     build_user_thread_task(parent, user_ctx, tls_base)

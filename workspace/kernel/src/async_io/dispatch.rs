@@ -33,7 +33,7 @@ use crate::{
 
 use super::{
     complete::{inc_in_flight_for_ring, push_completion_for_ring},
-    ops::AsyncOp,
+    ops::{AsyncOp, MAX_IN_FLIGHT},
     ring::find_ring,
 };
 
@@ -57,20 +57,33 @@ pub fn drain_submissions(ring_id: u64, count: u32) -> u32 {
     let Some(ring) = find_ring(ring_id) else {
         return 0;
     };
+    if ring.destroyed.load(core::sync::atomic::Ordering::Acquire) != 0 {
+        return 0;
+    }
 
     let head = ring.sq_head();
     let tail = ring.sq_tail();
-    let mask = ring
-        .sq_meta()
-        .mask
-        .load(core::sync::atomic::Ordering::Relaxed);
-    let available = tail.wrapping_sub(head).min(count);
+    // Trust only the kernel-owned ring geometry. The shared `mask`/`entries`
+    // words are user-writable and must never size an index.
+    let available = tail
+        .wrapping_sub(head)
+        .min(count)
+        .min(ring.entries);
     if available == 0 {
         return 0;
     }
 
+    let mut processed = 0u32;
     for i in 0..available {
-        let idx = (head.wrapping_add(i)) & mask;
+        // Bound outstanding work + queued completions so a ring owner that
+        // never drains its CQ cannot grow the kernel backlog without bound.
+        let outstanding = ring.in_flight.load(core::sync::atomic::Ordering::Relaxed) as usize
+            + ring.completion_backlog.lock().len();
+        if outstanding >= MAX_IN_FLIGHT {
+            break;
+        }
+
+        let idx = head.wrapping_add(i) & ring.mask();
         let sqe = unsafe { &*ring.sqe_at(idx) };
         match dispatch_one(sqe, &ring) {
             Err(e) => {
@@ -81,10 +94,13 @@ pub fn drain_submissions(ring_id: u64, count: u32) -> u32 {
                 inc_in_flight_for_ring(&ring);
             }
         }
+        processed += 1;
     }
 
-    ring.sq_advance_head(available);
-    available
+    if processed > 0 {
+        ring.sq_advance_head(processed);
+    }
+    processed
 }
 
 /// Dispatch a single SQE by opcode.

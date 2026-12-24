@@ -69,11 +69,46 @@ pub mod arch {
     }
 
     pub mod x86_64 {
-        /// Fake RFLAGS save/restore: single thread, nothing to mask.
-        pub fn save_flags_and_cli() -> u64 {
-            0x200 // pretend IF was set
+        use std::cell::Cell;
+
+        /// Fake RFLAGS returned by `save_flags_and_cli` (IF set).
+        pub const FAKE_IF_FLAGS: u64 = 0x200;
+
+        std::thread_local! {
+            static FLAGS_SAVES: Cell<u64> = const { Cell::new(0) };
+            static FLAGS_RESTORES: Cell<u64> = const { Cell::new(0) };
+            static LAST_RESTORED_FLAGS: Cell<u64> = const { Cell::new(0) };
         }
-        pub fn restore_flags(_flags: u64) {}
+
+        /// Fake RFLAGS save/restore: single thread, nothing to mask, but the
+        /// calls are counted so guardian tests can assert balanced
+        /// enter/exit pairs and the exact restored value.
+        pub fn save_flags_and_cli() -> u64 {
+            FLAGS_SAVES.with(|c| c.set(c.get() + 1));
+            FAKE_IF_FLAGS
+        }
+        pub fn restore_flags(flags: u64) {
+            FLAGS_RESTORES.with(|c| c.set(c.get() + 1));
+            LAST_RESTORED_FLAGS.with(|c| c.set(flags));
+        }
+        /// Number of flag saves on the current thread.
+        pub fn flags_save_count() -> u64 {
+            FLAGS_SAVES.with(Cell::get)
+        }
+        /// Number of flag restores on the current thread.
+        pub fn flags_restore_count() -> u64 {
+            FLAGS_RESTORES.with(Cell::get)
+        }
+        /// Flags passed to the most recent restore on the current thread.
+        pub fn last_restored_flags() -> u64 {
+            LAST_RESTORED_FLAGS.with(Cell::get)
+        }
+        /// Reset the per-thread counters (test isolation).
+        pub fn reset_flags_tracking() {
+            FLAGS_SAVES.with(|c| c.set(0));
+            FLAGS_RESTORES.with(|c| c.set(0));
+            LAST_RESTORED_FLAGS.with(|c| c.set(0));
+        }
 
         pub mod percpu {
             pub const MAX_CPUS: usize = 32;
