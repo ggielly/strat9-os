@@ -74,6 +74,10 @@ impl TerminalCore {
         default_fg: u32,
         default_bg: u32,
     ) {
+        // The fixed screen storage cannot address larger grids; clamp so the
+        // public constructor and every cursor/erase loop stay in bounds.
+        let cols = cols.min(MAX_COLS);
+        let rows = rows.min(MAX_ROWS);
         let blank = Cell::blank(default_fg, default_bg);
         // SAFETY: caller guarantees `ptr` is valid for writes.
         unsafe {

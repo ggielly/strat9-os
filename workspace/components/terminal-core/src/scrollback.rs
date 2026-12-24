@@ -113,7 +113,7 @@ impl CircularBuffer {
             self.head = (self.head + 1) % SCROLLBACK_LINES;
         }
         let line = &mut self.lines[idx];
-        let copy_len = len.min(MAX_COLS);
+        let copy_len = len.min(MAX_COLS).min(cells.len());
         line.cells[..copy_len].copy_from_slice(&cells[..copy_len]);
         line.len = copy_len;
     }

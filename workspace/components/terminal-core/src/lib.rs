@@ -173,6 +173,28 @@ mod tests {
     }
 
     #[test]
+    fn sgr_truecolor_uses_the_standard_parameter_positions() {
+        with_term(80, 24, |term| {
+            assert!(term.process_bytes(b"\x1b[38;2;1;2;3m"));
+            assert_eq!(term.fg, 0x010203);
+            assert!(term.process_bytes(b"\x1b[48;2;300;10;16m"));
+            assert_eq!(term.bg, 0xFF0A10);
+            assert!(term.process_bytes(b"\x1b[38;5;67m"));
+            assert_ne!(term.fg, 0x010203);
+        });
+    }
+
+    #[test]
+    fn oversized_dimensions_are_clamped_to_the_grid() {
+        with_term(1000, 1000, |term| {
+            assert_eq!((term.cols, term.rows), (256, 64));
+            assert_eq!(term.scroll_bottom, 64);
+            assert!(term.process_bytes(b"\x1b[2Jhello"));
+            assert_eq!(term.screen[0][0].ch, b'h' as u32);
+        });
+    }
+
+    #[test]
     fn backspace_erases_cell_and_moves_cursor_back() {
         with_term(80, 24, |term| {
             term.process_bytes(b"AB");

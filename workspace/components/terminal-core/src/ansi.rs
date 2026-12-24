@@ -173,18 +173,18 @@ fn parse_sgr(params: &vte::Params) -> SgrParam {
 fn parse_sgr_colorspace(params: &vte::Params, is_fg: bool) -> SgrParam {
     let second = param_or(params, 1);
     if second == 5 && has_params(params, 2) {
-        let c = param_or(params, 2) as u8;
+        let c = param_or(params, 2).min(255) as u8;
         if is_fg {
             SgrParam::FgColor(c)
         } else {
             SgrParam::BgColor(c)
         }
-    } else if second == 2 && has_params(params, 3) && has_params(params, 4) && has_params(params, 5)
+    } else if second == 2 && has_params(params, 2) && has_params(params, 3) && has_params(params, 4)
     {
         let (r, g, b) = (
-            param_or(params, 3) as u8,
-            param_or(params, 4) as u8,
-            param_or(params, 5) as u8,
+            param_or(params, 2).min(255) as u8,
+            param_or(params, 3).min(255) as u8,
+            param_or(params, 4).min(255) as u8,
         );
         if is_fg {
             SgrParam::FgRgb(r, g, b)
