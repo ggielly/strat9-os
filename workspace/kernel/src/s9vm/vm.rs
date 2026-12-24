@@ -3857,6 +3857,32 @@ fn release_iommu_reservations(world_id: u64) {
         .retain(|_, owner| *owner != world_id);
 }
 
+/// Enables or disables identity IOMMU passthrough for one device of a world.
+///
+/// The world must be stopped. Enabling refuses devices already bound to a
+/// domain; disabling returns [`IommuError::NotMapped`] when the device is not
+/// in passthrough mode.
+pub fn iommu_set_passthrough(
+    world_id: u64,
+    device: u32,
+    perms: MmuPerms,
+    enable: bool,
+) -> Result<(), IommuError> {
+    let _ops = crate::sync::lock_mutex(&IOMMU_OP_LOCK);
+    let mut worlds = WORLDS.lock();
+    let world = worlds.get_mut(&world_id).ok_or(IommuError::UnknownDomain)?;
+    if world.closing || world.memory_busy || world.iommu_busy || world.active_runs != 0 {
+        return Err(IommuError::NotMapped);
+    }
+    if enable {
+        world.iommu.enable_passthrough(DeviceId(device), perms)?;
+    } else if !world.iommu.disable_passthrough(DeviceId(device)) {
+        return Err(IommuError::NotMapped);
+    }
+    world.iommu_generation = world.iommu_generation.saturating_add(1);
+    Ok(())
+}
+
 /// Maps an IOVA range to the host frames backing this world's guest memory.
 ///
 /// The software model and host mirror commit together. A missing backend, a
