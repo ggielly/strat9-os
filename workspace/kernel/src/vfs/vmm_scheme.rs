@@ -36,7 +36,7 @@
 //!   info               engine summary (snapshot taken at open)
 //!   worlds             list of worlds, one line per world
 //!   control            write-only root command file (start/stop/pause/resume <id>)
-//!   <id>/              directory: info, stats, timing, exits, vcpus, console, disk, control
+//!   <id>/              directory: info, stats, timing, exits, vcpus, console, disk, dirty, control
 //!   <id>/info          snapshot of a world
 //!   <id>/stats         snapshot of every world counter (pause, vCPUs, queue)
 //!   <id>/timing        exit-latency and exit-rate aggregates (cycles, plus ns
@@ -261,7 +261,7 @@ impl VmmScheme {
                     }
                     require_world_capability(world_id, VMM_WRITE)
                 }
-                "info" | "stats" | "timing" | "exits" | "vcpus" => {
+                "info" | "stats" | "timing" | "exits" | "vcpus" | "dirty" => {
                     if flags.contains(OpenFlags::WRITE) {
                         return Err(SyscallError::PermissionDenied);
                     }
@@ -440,6 +440,19 @@ impl VmmScheme {
     /// raw cycles itself. See the timing module documentation for what each
     /// class means and why asynchronous exits include the preceding guest time
     /// slice.
+    /// Text snapshot of the world dirty-page log.
+    fn dirty_text(id: u64) -> Result<String, SyscallError> {
+        let log = vm::dirty_log(id, false).map_err(|_| SyscallError::NotFound)?;
+        let mut text = String::new();
+        let _ = writeln!(text, "world {}", id);
+        let _ = writeln!(text, "supported={}", log.supported);
+        let _ = writeln!(text, "ranges={}", log.ranges.len());
+        for range in log.ranges {
+            let _ = writeln!(text, "{:#x} {:#x}", range.gpa, range.len);
+        }
+        Ok(text)
+    }
+
     fn timing_text(id: u64) -> Result<String, SyscallError> {
         let world = vm::get(id).ok_or(SyscallError::NotFound)?;
         let timing = vm::timing(id).ok_or(SyscallError::NotFound)?;
@@ -676,6 +689,7 @@ impl VmmScheme {
         match text.trim_end_matches(|c: char| c.is_ascii_whitespace()) {
             "pause" | "stop" => Ok("pause"),
             "resume" | "start" => Ok("resume"),
+            "clear-dirty" | "dirty-clear" => Ok("clear-dirty"),
             _ => Err(SyscallError::InvalidArgument),
         }
     }
@@ -757,6 +771,7 @@ impl VmmScheme {
                             "timing" => Self::timing_text(id),
                             "exits" => Self::exits_text(id),
                             "vcpus" => Self::vcpus_text(id),
+                            "dirty" => Self::dirty_text(id),
                             _ => Err(SyscallError::NotFound),
                         };
                     }
@@ -851,6 +866,11 @@ impl VmmScheme {
                         ino: 0,
                         file_type: DT_REG,
                         name: String::from("disk"),
+                    },
+                    DirEntry {
+                        ino: 0,
+                        file_type: DT_REG,
+                        name: String::from("dirty"),
                     },
                     DirEntry {
                         ino: 0,
@@ -1008,6 +1028,7 @@ impl Scheme for VmmScheme {
                 let command = Self::control_command(buf)?;
                 let outcome = match command {
                     "pause" => vm::pause(world_id),
+                    "clear-dirty" => vm::dirty_log(world_id, true).map(|_| ()),
                     _ => vm::resume(world_id),
                 };
                 // The engine reports `VmError::Unknown` for a world that

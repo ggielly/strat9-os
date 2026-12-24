@@ -40,10 +40,12 @@
 //! | Offset | Table | Size |
 //! |---|---|---|
 //! | 0 | RSDP revision 2 | 36 |
-//! | 64-aligned | XSDT (lists FADT, MADT) | 52 |
+//! | 64-aligned | XSDT (lists FADT, MADT, SPCR, HPET) | 68 |
 //! | 64-aligned | FADT revision 6 | 276 |
 //! | 64-aligned | MADT (local APICs, I/O APIC, ISA overrides) | 44 + entries |
-//! | 64-aligned, optional | RSDT v1 view (lists FADT, MADT) | 44 |
+//! | 64-aligned | SPCR (COM1 serial console) | 80 |
+//! | 64-aligned | HPET (high precision event timer) | 56 |
+//! | 64-aligned, optional | RSDT v1 view (lists FADT, MADT, SPCR, HPET) | 52 |
 //! | 64-aligned | DSDT (`Scope (\_SB) {}`) | 43 |
 //!
 //! Each table starts on a 64-byte boundary and the image itself must be copied
@@ -81,9 +83,9 @@ pub const RSDP_LEN: usize = 36;
 /// Length of a standard ACPI system description table header.
 pub const SDT_HEADER_LEN: usize = 36;
 /// Length of the XSDT: header plus one 64-bit pointer per listed table.
-pub const XSDT_LEN: usize = SDT_HEADER_LEN + 3 * 8;
+pub const XSDT_LEN: usize = SDT_HEADER_LEN + 4 * 8;
 /// Length of the RSDT v1 view: header plus one 32-bit pointer per table.
-pub const RSDT_LEN: usize = SDT_HEADER_LEN + 3 * 4;
+pub const RSDT_LEN: usize = SDT_HEADER_LEN + 4 * 4;
 /// Length of the FADT revision 6 layout.
 pub const FADT_LEN: usize = 276;
 /// Length of the MADT fixed header.
@@ -137,6 +139,20 @@ pub const SPCR_TERMINAL_VT100: u8 = 0;
 pub const SPCR_COM1_PORT: u16 = 0x3F8;
 /// Global system interrupt COM1 is wired to (ISA IRQ4, identity-mapped).
 pub const SPCR_COM1_GSI: u32 = 4;
+/// Signature of the high precision event timer description table.
+pub const HPET_SIGNATURE: &[u8; 4] = b"HPET";
+/// Revision of the emitted HPET table.
+pub const HPET_REVISION: u8 = 1;
+/// Length of the HPET description table.
+pub const HPET_LEN: usize = 56;
+/// Guest-physical address of the HPET MMIO window.
+pub const HPET_ADDRESS: u64 = 0xFED0_0000;
+/// Event Timer Block ID advertised by the modelled timer.
+pub const HPET_EVENT_TIMER_BLOCK_ID: u32 = 0x5347_A201;
+/// Minimum tick between periodic interrupts, in 100 ns units.
+pub const HPET_MINIMUM_TICK: u16 = 0x0055;
+/// Page protection field of the HPET table (none).
+pub const HPET_PAGE_PROTECTION: u8 = 0;
 
 /// OEM id written in every table header (six ASCII bytes).
 pub const OEM_ID: &[u8; 6] = b"S9VM  ";
@@ -299,6 +315,8 @@ pub struct AcpiLayout {
     pub madt_offset: usize,
     /// Offset of the SPCR (serial console redirection).
     pub spcr_offset: usize,
+    /// Offset of the HPET description table.
+    pub hpet_offset: usize,
     /// Offset of the RSDT v1 view, when one is emitted.
     pub rsdt_offset: Option<usize>,
     /// Offset of the DSDT.
@@ -320,6 +338,8 @@ pub struct AcpiImage {
     pub madt_offset: usize,
     /// Offset of the SPCR (serial console redirection).
     pub spcr_offset: usize,
+    /// Offset of the HPET description table.
+    pub hpet_offset: usize,
     /// Offset of the RSDT v1 view, when one is emitted.
     pub rsdt_offset: Option<usize>,
     /// Offset of the DSDT.
@@ -350,6 +370,7 @@ impl AcpiImage {
             fadt_offset: layout.fadt_offset,
             madt_offset: layout.madt_offset,
             spcr_offset: layout.spcr_offset,
+            hpet_offset: layout.hpet_offset,
             rsdt_offset: layout.rsdt_offset,
             dsdt_offset: layout.dsdt_offset,
         }
@@ -451,6 +472,8 @@ impl<'a> AcpiBuilder<'a> {
         let offset = madt_offset + madt_len;
         let spcr_offset = align_up(offset, TABLE_ALIGN);
         let offset = spcr_offset + SPCR_LEN;
+        let hpet_offset = align_up(offset, TABLE_ALIGN);
+        let offset = hpet_offset + HPET_LEN;
         let (rsdt_offset, offset) = if self.legacy_rsdt {
             let rsdt_offset = align_up(offset, TABLE_ALIGN);
             (Some(rsdt_offset), rsdt_offset + RSDT_LEN)
@@ -481,6 +504,7 @@ impl<'a> AcpiBuilder<'a> {
             fadt_offset,
             madt_offset,
             spcr_offset,
+            hpet_offset,
             rsdt_offset,
             dsdt_offset,
         })
@@ -518,6 +542,7 @@ impl<'a> AcpiBuilder<'a> {
         self.write_fadt(buffer, &layout);
         self.write_madt(buffer, &layout);
         self.write_spcr(buffer, &layout);
+        self.write_hpet(buffer, &layout);
         if let Some(rsdt_offset) = layout.rsdt_offset {
             self.write_rsdt(buffer, &layout, rsdt_offset);
         }
@@ -551,7 +576,7 @@ impl<'a> AcpiBuilder<'a> {
         buffer[offset + 32] = 0u8.wrapping_sub(extended);
     }
 
-    /// Writes the XSDT listing the FADT, the MADT and the SPCR.
+    /// Writes the XSDT listing the FADT, the MADT, the SPCR and the HPET.
     fn write_xsdt(&self, buffer: &mut [u8], layout: &AcpiLayout) {
         let offset = layout.xsdt_offset;
         write_sdt_header(buffer, offset, XSDT_SIGNATURE, XSDT_LEN, XSDT_REVISION);
@@ -570,10 +595,16 @@ impl<'a> AcpiBuilder<'a> {
             offset + SDT_HEADER_LEN + 16,
             address(self.base_gpa, layout.spcr_offset),
         );
+        put_u64(
+            buffer,
+            offset + SDT_HEADER_LEN + 24,
+            address(self.base_gpa, layout.hpet_offset),
+        );
         seal_table(buffer, offset, XSDT_LEN);
     }
 
-    /// Writes the legacy RSDT v1 view listing the FADT, the MADT and the SPCR.
+    /// Writes the legacy RSDT v1 view listing the FADT, the MADT, the SPCR and
+    /// the HPET.
     fn write_rsdt(&self, buffer: &mut [u8], layout: &AcpiLayout, rsdt_offset: usize) {
         write_sdt_header(buffer, rsdt_offset, RSDT_SIGNATURE, RSDT_LEN, RSDT_REVISION);
         put_u32(
@@ -590,6 +621,11 @@ impl<'a> AcpiBuilder<'a> {
             buffer,
             rsdt_offset + SDT_HEADER_LEN + 8,
             address(self.base_gpa, layout.spcr_offset) as u32,
+        );
+        put_u32(
+            buffer,
+            rsdt_offset + SDT_HEADER_LEN + 12,
+            address(self.base_gpa, layout.hpet_offset) as u32,
         );
         seal_table(buffer, rsdt_offset, RSDT_LEN);
     }
@@ -772,7 +808,19 @@ impl<'a> AcpiBuilder<'a> {
         seal_table(buffer, offset, SPCR_LEN);
     }
 
-    /// Writes the DSDT holding the minimal AML namespace.
+    /// Writes the HPET description table for the modelled timer.
+fn write_hpet(&self, buffer: &mut [u8], layout: &AcpiLayout) {
+    let offset = layout.hpet_offset;
+    write_sdt_header(buffer, offset, HPET_SIGNATURE, HPET_LEN, HPET_REVISION);
+    put_u32(buffer, offset + 36, HPET_EVENT_TIMER_BLOCK_ID);
+    write_gas(buffer, offset + 40, 0, 64, 0, 0, HPET_ADDRESS);
+    put_u8(buffer, offset + 52, 0);
+    put_u16(buffer, offset + 53, HPET_MINIMUM_TICK);
+    put_u8(buffer, offset + 55, HPET_PAGE_PROTECTION);
+    seal_table(buffer, offset, HPET_LEN);
+}
+
+/// Writes the DSDT holding the minimal AML namespace.
     fn write_dsdt(&self, buffer: &mut [u8], layout: &AcpiLayout) {
         let offset = layout.dsdt_offset;
         write_sdt_header(buffer, offset, DSDT_SIGNATURE, DSDT_LEN, DSDT_REVISION);
