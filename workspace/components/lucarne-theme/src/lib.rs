@@ -40,6 +40,11 @@ mod text;
 pub mod win95;
 pub mod win95_assets;
 
+/// Painted width of the permanent taskbar Log Off button.
+pub const PANEL_LOGOFF_W: u32 = 76;
+/// Right inset/gap between the Log Off button and the window entries.
+pub const PANEL_LOGOFF_GAP: u32 = 8;
+
 /// One window entry shown in a theme's bottom panel.
 #[derive(Clone, Copy, Debug)]
 pub struct PanelEntry<'a> {
@@ -81,6 +86,11 @@ pub trait Theme {
 
     /// Launcher button rect, or `None` when the theme has no launcher.
     fn panel_launcher_rect(&self, screen: serenity::Rect) -> Option<serenity::Rect>;
+
+    /// Width reserved on the right edge of the panel for the clock zone
+    /// (including padding and separator), enough for the longest 12h/24h
+    /// clock string so entries and the Log Off button never overlap it.
+    fn clock_zone_width(&self, clock: Option<&str>) -> u32;
 
     /// Rect of entry `index` among `count`, or `None` when the theme does not
     /// list windows (CDE keeps its icon panel).
@@ -190,6 +200,10 @@ impl Theme for Serenity {
 
     fn panel_launcher_rect(&self, screen: serenity::Rect) -> Option<serenity::Rect> {
         serenity::panel_launcher_rect(screen)
+    }
+
+    fn clock_zone_width(&self, clock: Option<&str>) -> u32 {
+        serenity::clock_zone_width(clock)
     }
 
     fn panel_entry_rect(
@@ -349,24 +363,28 @@ impl Theme for Cde {
         None
     }
 
+    fn clock_zone_width(&self, clock: Option<&str>) -> u32 {
+        cde::clock_zone_width(clock)
+    }
+
     fn panel_entry_rect(
         &self,
-        _screen: serenity::Rect,
-        _count: usize,
-        _index: usize,
+        screen: serenity::Rect,
+        count: usize,
+        index: usize,
     ) -> Option<serenity::Rect> {
-        None
+        cde::panel_entry_rect(screen, count, index)
     }
 
     fn paint_panel<T: serenity::Target>(
         &self,
         t: &mut T,
         _screen: serenity::Rect,
-        _entries: &[PanelEntry<'_>],
-        _clock: Option<&str>,
-        _active_desktop: usize,
+        entries: &[PanelEntry<'_>],
+        clock: Option<&str>,
+        active_desktop: usize,
     ) {
-        cde::draw_front_panel(t);
+        cde::draw_front_panel(t, entries, clock, active_desktop);
     }
 
     fn menubar_height(&self) -> u32 {
@@ -457,6 +475,10 @@ impl Theme for Win95 {
 
     fn panel_launcher_rect(&self, screen: serenity::Rect) -> Option<serenity::Rect> {
         win95::start_rect(screen)
+    }
+
+    fn clock_zone_width(&self, clock: Option<&str>) -> u32 {
+        win95::clock_zone_width(clock)
     }
 
     fn panel_entry_rect(
@@ -573,6 +595,72 @@ mod tests {
     }
 
     #[test]
+    fn serenity_taskbar_entries_reserve_clock_and_logoff_zone() {
+        let s = screen();
+        for count in [1usize, 8, 20] {
+            let mut prev: Option<Rect> = None;
+            let mut fitted = 0;
+            for i in 0..count {
+                let Some(r) = Serenity.panel_entry_rect(s, count, i) else {
+                    break;
+                };
+                assert!(r.w >= 16 && r.w <= 160);
+                if let Some(p) = prev {
+                    assert!(r.x >= p.x + p.w as i32, "entries overlap");
+                }
+                let right_limit = 1600
+                    - Serenity.clock_zone_width(None) as i32
+                    - PANEL_LOGOFF_W as i32
+                    - PANEL_LOGOFF_GAP as i32;
+                assert!(r.x + r.w as i32 <= right_limit);
+                prev = Some(r);
+                fitted += 1;
+            }
+            if count == 20 {
+                assert_eq!(fitted, 20, "20 entries must fit on 1600 px");
+            } else {
+                assert_eq!(fitted, count);
+            }
+        }
+    }
+
+    #[test]
+    fn cde_panel_paints_real_clock_and_active_desktop() {
+        let mut with_clock = Buf::new(1600, 400);
+        Cde.paint_panel(&mut with_clock, screen(), &[], Some("11:05 PM"), 2);
+        let mut without_clock = Buf::new(1600, 400);
+        Cde.paint_panel(&mut without_clock, screen(), &[], None, 2);
+        let mut clock_pixels = 0usize;
+        for y in 400 - cde::PANEL_H..400 {
+            for x in 1600 - cde::clock_zone_width(None)..1600 {
+                if with_clock.get(x, y) != without_clock.get(x, y) {
+                    clock_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            clock_pixels > 0,
+            "CDE clock did not paint the passed string"
+        );
+
+        let active_rect = cde::panel_entry_rect(screen(), 0, 0);
+        assert!(active_rect.is_none());
+        let mut desktop_0 = Buf::new(1600, 400);
+        Cde.paint_panel(&mut desktop_0, screen(), &[], None, 0);
+        let mut desktop_2 = Buf::new(1600, 400);
+        Cde.paint_panel(&mut desktop_2, screen(), &[], None, 2);
+        let mut differs = 0usize;
+        for y in 400 - cde::PANEL_H..400 {
+            for x in 0..112 {
+                if desktop_0.get(x, y) != desktop_2.get(x, y) {
+                    differs += 1;
+                }
+            }
+        }
+        assert!(differs > 0, "CDE active desktop highlight did not move");
+    }
+
+    #[test]
     fn serenity_entries_stay_inside_the_band() {
         let s = screen();
         let band_y = 1200 - serenity::TASKBAR_H as i32;
@@ -623,11 +711,13 @@ mod tests {
     }
 
     #[test]
-    fn cde_panel_has_no_launcher_or_entries() {
+    fn cde_panel_has_no_launcher_and_dynamic_entries() {
         let s = screen();
         assert_eq!(Cde.panel_height(), 64);
         assert!(Cde.panel_launcher_rect(s).is_none());
-        assert!(Cde.panel_entry_rect(s, 3, 0).is_none());
+        assert!(Cde.panel_entry_rect(s, 0, 0).is_none());
+        assert!(Cde.panel_entry_rect(s, 20, 19).is_some());
+        assert!(Cde.panel_entry_rect(s, 20, 20).is_none());
     }
 
     #[test]

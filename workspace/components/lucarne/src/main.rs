@@ -264,26 +264,54 @@ fn desktop_for_target(target: LoginTarget, screen_w: u32, screen_h: u32) -> Desk
     }
 }
 
-/// Format CLOCK_REALTIME as `HH:MM` into `out`, at most once per second.
+/// Format CLOCK_REALTIME into `out` (24h `HH:MM` or 12h `H:MM AM`/`H:MM PM`),
+/// recomputing only when the second or the 12h/24h mode changes.
 /// Returns false when the clock cannot be read (the panel then shows none).
-fn update_clock(out: &mut [u8; 5], last: &mut i64) -> bool {
+fn update_clock(
+    out: &mut [u8; 8],
+    len: &mut usize,
+    last_sec: &mut i64,
+    last_mode: &mut bool,
+    use_24h: bool,
+) -> bool {
     let mut ts = TimeSpec::zero();
     if call::clock_gettime(0, &mut ts).is_err() {
         return false;
     }
-    if ts.tv_sec == *last {
+    if ts.tv_sec == *last_sec && use_24h == *last_mode {
         return true;
     }
-    *last = ts.tv_sec;
-    let day = ts.tv_sec.rem_euclid(86_400);
-    let hours = (day / 3_600) as u8;
-    let minutes = ((day % 3_600) / 60) as u8;
-    out[0] = b'0' + hours / 10;
-    out[1] = b'0' + hours % 10;
-    out[2] = b':';
-    out[3] = b'0' + minutes / 10;
-    out[4] = b'0' + minutes % 10;
+    *last_sec = ts.tv_sec;
+    *last_mode = use_24h;
+    let day = ts.tv_sec.rem_euclid(86_400) as u32;
+    *len = lucarne_core::time::format_clock(day, use_24h, out);
     true
+}
+
+/// 12h/24h preference for the active screen: login uses 24h by default.
+fn clock_use_24h(screen: &Screen) -> bool {
+    match screen {
+        Screen::Desktop(desktop) => desktop.clock_24h(),
+        Screen::Login(_) => true,
+    }
+}
+
+fn clock_str<'a>(ok: bool, buf: &'a [u8; 8], len: usize) -> Option<&'a str> {
+    if ok {
+        core::str::from_utf8(&buf[..len.min(buf.len())]).ok()
+    } else {
+        None
+    }
+}
+
+fn refresh_clock(
+    screen: &Screen,
+    buf: &mut [u8; 8],
+    len: &mut usize,
+    sec: &mut i64,
+    mode: &mut bool,
+) -> bool {
+    update_clock(buf, len, sec, mode, clock_use_24h(screen))
 }
 
 /// Current monotonic time in nanoseconds, or 0 when unreadable.
@@ -427,14 +455,18 @@ pub extern "C" fn _start() -> ! {
 
     let mut screen = Screen::Login(Login::new(surf_w, surf_h));
 
-    let mut clock_buf = [b'0'; 5];
+    let mut clock_buf = [b' '; 8];
+    let mut clock_len = 0usize;
     let mut clock_sec = i64::MIN;
-    let mut clock_ok = update_clock(&mut clock_buf, &mut clock_sec);
-    let initial_clock = if clock_ok {
-        core::str::from_utf8(&clock_buf).ok()
-    } else {
-        None
-    };
+    let mut clock_mode_24h = true;
+    let mut clock_ok = update_clock(
+        &mut clock_buf,
+        &mut clock_len,
+        &mut clock_sec,
+        &mut clock_mode_24h,
+        true,
+    );
+    let initial_clock = clock_str(clock_ok, &clock_buf, clock_len);
 
     // Place the full-screen surface at the origin and acknowledge the
     // configure serial it returns on the first commit.
@@ -489,13 +521,19 @@ pub extern "C" fn _start() -> ! {
 
     loop {
         let prev_clock = clock_buf;
-        clock_ok = update_clock(&mut clock_buf, &mut clock_sec);
-        let clock_changed = clock_buf != prev_clock;
-        let clock = if clock_ok {
-            core::str::from_utf8(&clock_buf).ok()
-        } else {
-            None
-        };
+        let prev_clock_len = clock_len;
+        let prev_clock_ok = clock_ok;
+        let use_24h = clock_use_24h(&screen);
+        clock_ok = update_clock(
+            &mut clock_buf,
+            &mut clock_len,
+            &mut clock_sec,
+            &mut clock_mode_24h,
+            use_24h,
+        );
+        let clock_changed = prev_clock_ok != clock_ok
+            || (clock_ok && (clock_buf != prev_clock || clock_len != prev_clock_len));
+        let clock = clock_str(clock_ok, &clock_buf, clock_len);
         match client.recv(BLINK_TICK_NS) {
             Some(event) => match event {
                 Event::InputBatch { batch, .. } => {
@@ -627,6 +665,14 @@ pub extern "C" fn _start() -> ! {
                     if let Some(target) = launch {
                         reset_terminal(term);
                         screen = Screen::Desktop(desktop_for_target(target, surf_w, surf_h));
+                        clock_ok = refresh_clock(
+                            &screen,
+                            &mut clock_buf,
+                            &mut clock_len,
+                            &mut clock_sec,
+                            &mut clock_mode_24h,
+                        );
+                        let clock = clock_str(clock_ok, &clock_buf, clock_len);
                         paint_both(
                             &mut stage.front,
                             &mut stage.back,
@@ -647,6 +693,14 @@ pub extern "C" fn _start() -> ! {
                     if logged_out {
                         reset_terminal(term);
                         screen = Screen::Login(Login::new(surf_w, surf_h));
+                        clock_ok = refresh_clock(
+                            &screen,
+                            &mut clock_buf,
+                            &mut clock_len,
+                            &mut clock_sec,
+                            &mut clock_mode_24h,
+                        );
+                        let clock = clock_str(clock_ok, &clock_buf, clock_len);
                         paint_both(
                             &mut stage.front,
                             &mut stage.back,
@@ -660,6 +714,14 @@ pub extern "C" fn _start() -> ! {
                         continue;
                     }
 
+                    clock_ok = refresh_clock(
+                        &screen,
+                        &mut clock_buf,
+                        &mut clock_len,
+                        &mut clock_sec,
+                        &mut clock_mode_24h,
+                    );
+                    let clock = clock_str(clock_ok, &clock_buf, clock_len);
                     if dmg.any {
                         let cursor_on =
                             cursor_visible && surface_focused && desktop_terminal_focused(&screen);

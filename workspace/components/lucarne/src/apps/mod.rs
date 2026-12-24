@@ -42,7 +42,7 @@
 use alloc::{boxed::Box, string::String, vec::Vec};
 use lucarne_theme::{serenity::Rect as ThemeRect, win95};
 
-use crate::desktop::Canvas;
+use crate::desktop::{Canvas, ThemeKind};
 
 mod calculator;
 mod configedit;
@@ -340,6 +340,8 @@ pub struct AppEnv<'a> {
     pub output_w: u32,
     pub output_h: u32,
     pub config: &'a ShellConfig,
+    /// Desktop look currently in effect (changes immediately on SetTheme).
+    pub theme: ThemeKind,
     pub notifications: &'a [Notification],
     pub events: &'a [EventRecord],
     pub trash: &'a [TrashItem],
@@ -352,6 +354,7 @@ pub enum ConfigChange {
     ToggleDesktopIcons,
     ToggleClock24h,
     ToggleToasts,
+    SetTheme(ThemeKind),
 }
 
 /// Shell actions an app may request from the desktop.

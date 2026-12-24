@@ -266,12 +266,17 @@ fn lines_for(tab: usize, env: &AppEnv, max_w: u32) -> Vec<String> {
             push_wrapped(&mut out, "Limitations", max_w);
             push_wrapped(
                 &mut out,
+                "Rendering: 12h/24h panel clock, up to 20 taskbar entries with dynamic widths, a scrollable Start menu on short screens, and runtime theme switching are available.",
+                max_w,
+            );
+            push_wrapped(
+                &mut out,
                 "Terminal: local echo only; there is no PTY or shell process behind it.",
                 max_w,
             );
             push_wrapped(
                 &mut out,
-                "Images: image viewing is limited to files with supported decoders.",
+                "Images: only binary/ASCII PPM and uncompressed 24/32-bit BMP images are decoded.",
                 max_w,
             );
             push_wrapped(

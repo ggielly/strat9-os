@@ -29,7 +29,7 @@
 
 use crate::{
     cde_assets::{self, Icon},
-    serenity::{self, Target},
+    serenity::{self, Rect, Target},
     text,
 };
 
@@ -362,10 +362,10 @@ pub fn draw_window<T: Target + ?Sized>(
 // Front panel
 // ---------------------------------------------------------------------------
 
-fn panel_workspaces<T: Target + ?Sized>(t: &mut T, y0: u32) {
+fn panel_workspaces<T: Target + ?Sized>(t: &mut T, y0: u32, active_desktop: usize) {
     for index in 0..4u32 {
         let x = 8 + index * 26;
-        let active = index == 0;
+        let active = index as usize == active_desktop;
         button(t, x, y0 + 10, 22, 22, active);
         text::draw_glyph(t, x as i32 + 7, y0 as i32 + 3, b'1' + index as u8, BLACK);
     }
@@ -380,22 +380,113 @@ fn panel_apps<T: Target + ?Sized>(t: &mut T, y0: u32) {
     }
 }
 
-fn panel_clock<T: Target + ?Sized>(t: &mut T, sw: u32, y0: u32) {
-    let x = sw.saturating_sub(64) as i32;
-    text::draw_text(t, x, y0 as i32 + 24, "12:34", BLACK);
+fn panel_clock<T: Target + ?Sized>(t: &mut T, sw: u32, y0: u32, clock: Option<&str>) {
+    if let Some(clock) = clock {
+        let text_w = clock.len() as u32 * 8;
+        let x = sw.saturating_sub(8 + text_w) as i32;
+        text::draw_text(t, x, y0 as i32 + 24, clock, BLACK);
+    }
+}
+
+/// Longest clock string (12-hour with two-digit hour and PM).
+const CLOCK_SAMPLE: &str = "12:57 PM";
+/// Padding inside the CDE clock zone.
+const CLOCK_PAD: u32 = 16;
+const ENTRY_MIN_W: u32 = 24;
+const ENTRY_MAX_W: u32 = 140;
+const ENTRY_GAP: u32 = 3;
+const ENTRY_H: u32 = 24;
+/// Left edge of the window-entry strip (after the front-panel app icons).
+const ENTRY_LEFT: u32 = 436;
+
+fn clamp_i32(v: i64) -> i32 {
+    v.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+}
+
+/// Width reserved at the right edge of the front panel for the clock zone.
+pub fn clock_zone_width(clock: Option<&str>) -> u32 {
+    let mut len = CLOCK_SAMPLE.len();
+    if let Some(clock) = clock {
+        len = len.max(clock.len());
+    }
+    len as u32 * 8 + CLOCK_PAD
+}
+
+/// Entry `index` of `count` in the front-panel entry strip, sharing the
+/// bounded width between the app icons and the clock/Log Off zone.
+pub fn panel_entry_rect(screen: Rect, count: usize, index: usize) -> Option<Rect> {
+    if screen.h < PANEL_H || screen.w == 0 || count == 0 || index >= count {
+        return None;
+    }
+    let left = screen.x as i64 + ENTRY_LEFT as i64;
+    let right_limit = screen.x as i64 + screen.w as i64
+        - clock_zone_width(None) as i64
+        - crate::PANEL_LOGOFF_W as i64
+        - crate::PANEL_LOGOFF_GAP as i64;
+    let zone = right_limit - left;
+    if zone < ENTRY_MIN_W as i64 {
+        return None;
+    }
+    let gaps = count.saturating_sub(1) as i64 * ENTRY_GAP as i64;
+    let width = ((zone - gaps) / count as i64).clamp(ENTRY_MIN_W as i64, ENTRY_MAX_W as i64);
+    let x = left + index as i64 * (width + ENTRY_GAP as i64);
+    if x < left || x + width > right_limit {
+        return None;
+    }
+    let y = screen.y as i64 + screen.h as i64 - PANEL_H as i64 + (PANEL_H - ENTRY_H) as i64 / 2;
+    Some(Rect {
+        x: clamp_i32(x),
+        y: clamp_i32(y),
+        w: width as u32,
+        h: ENTRY_H,
+    })
+}
+
+fn truncate_ascii(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((i, _)) => &s[..i],
+        None => s,
+    }
+}
+
+fn panel_entries<T: Target + ?Sized>(t: &mut T, y0: u32, entries: &[crate::PanelEntry<'_>]) {
+    let screen = Rect {
+        x: 0,
+        y: 0,
+        w: t.width(),
+        h: t.height(),
+    };
+    for (index, entry) in entries.iter().enumerate() {
+        let Some(r) = panel_entry_rect(screen, entries.len(), index) else {
+            continue;
+        };
+        let x = r.x.max(0) as u32;
+        let y = r.y.max(y0 as i32) as u32;
+        button(t, x, y, r.w, r.h, entry.active);
+        let max_chars = (r.w.saturating_sub(8) / 8) as usize;
+        let label = truncate_ascii(entry.title, max_chars);
+        let ty = r.y + ((r.h as i64 - 16) / 2) as i32;
+        text::draw_text_clipped(t, r, r.x + 4, ty, label, BLACK, r.x as i64 + r.w as i64 - 4);
+    }
 }
 
 /// Draw the CDE front panel along the bottom edge.
-pub fn draw_front_panel<T: Target + ?Sized>(t: &mut T) {
+pub fn draw_front_panel<T: Target + ?Sized>(
+    t: &mut T,
+    entries: &[crate::PanelEntry<'_>],
+    clock: Option<&str>,
+    active_desktop: usize,
+) {
     if t.height() < PANEL_H + 8 {
         return;
     }
     let y0 = t.height() - PANEL_H;
     fill(t, 0, y0, t.width(), PANEL_H, BASE);
     bevel_up(t, 0, y0, t.width(), PANEL_H);
-    panel_workspaces(t, y0);
+    panel_workspaces(t, y0, active_desktop);
     panel_apps(t, y0);
-    panel_clock(t, t.width(), y0);
+    panel_entries(t, y0, entries);
+    panel_clock(t, t.width(), y0, clock);
 }
 
 // ---------------------------------------------------------------------------
