@@ -575,6 +575,32 @@ fn ioapic_page_access_uses_the_indirect_window() {
     assert_eq!(guest.regs[1], u64::from(ioapic::VERSION));
     assert_eq!(guest.rip, rip + 5);
 }
+#[test]
+fn ioapic_page_offsets_beyond_the_register_window_do_not_alias() {
+    let mut memory = machine();
+    // mov [rax], ecx
+    let rip = load_code(&mut memory, &[0x89, 0x08]);
+    let mut guest = TestGuest::new(rip);
+    guest.regs[0] = IOAPIC_BASE + 0x100;
+    guest.regs[1] = 0x01;
+    let mut devices = Devices::new();
+    let mut apic = apic::LocalApic::new(0);
+    let mut view = view(&mut memory, &guest);
+    let handled = handle_exit(
+        &mut devices,
+        &mut apic,
+        &mut view,
+        &mut guest,
+        ExitClass::EptViolation,
+        0b010,
+        IOAPIC_BASE + 0x100,
+    )
+    .expect("emulated");
+    assert!(handled);
+    // 0x100 is not the selector register at 0x00.
+    assert_eq!(devices.ioapic.selected(), 0);
+    assert_eq!(guest.rip, rip + 2);
+}
 
 #[test]
 fn instruction_fetch_violation_is_left_to_policy() {

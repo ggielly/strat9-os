@@ -1730,7 +1730,7 @@ fn handle_msr_exit(
     }
 
     if in_x2apic_window {
-        debug_assert!(x2apic::TPR <= msr);
+        debug_assert!((X2APIC_MSR_FIRST..=X2APIC_MSR_LAST).contains(&msr));
     }
     let eoi_vector = (access.write && in_x2apic_window && msr == x2apic::EOI)
         .then(|| in_service_vector(apic))
@@ -2101,11 +2101,11 @@ fn serve_mmio(
 /// Reads the 32-bit device register containing `offset`.
 fn read_mmio(devices: &Devices, apic: &LocalApic, page: DevicePage, offset: usize) -> u32 {
     match page {
-        DevicePage::Apic => apic.mmio_read(offset & 0xFFF),
-        DevicePage::IoApic => devices.ioapic.mmio_read(offset & 0xFF),
-        DevicePage::Console => devices.console.read(offset as u32 & 0xFFF),
-        DevicePage::Blk => devices.blk.read(offset as u32 & 0xFFF),
-        DevicePage::Net => devices.net.read(offset as u32 & 0xFFF),
+        DevicePage::Apic => apic.mmio_read(offset),
+        DevicePage::IoApic => devices.ioapic.mmio_read(offset),
+        DevicePage::Console => devices.console.read(offset as u32),
+        DevicePage::Blk => devices.blk.read(offset as u32),
+        DevicePage::Net => devices.net.read(offset as u32),
         // The HPET has 32/64-bit registers and is served before this path.
         DevicePage::Hpet => 0,
     }
@@ -2122,10 +2122,10 @@ fn write_mmio(
 ) {
     match page {
         DevicePage::Apic => {
-            let eoi_vector = (offset & 0xFFF == apic_reg::EOI)
+            let eoi_vector = (offset == apic_reg::EOI)
                 .then(|| in_service_vector(apic))
                 .flatten();
-            apic.mmio_write(offset & 0xFFF, value);
+            apic.mmio_write(offset, value);
             if let Some(vector) = eoi_vector {
                 devices
                     .ioapic
@@ -2133,7 +2133,7 @@ fn write_mmio(
             }
         }
         DevicePage::IoApic => {
-            devices.ioapic.mmio_write(offset & 0xFF, value);
+            devices.ioapic.mmio_write(offset, value);
             // A redirection entry may have been unmasked or reprogrammed while
             // its input line was already asserted.
             for pin in 0..PIN_COUNT {
@@ -2145,7 +2145,7 @@ fn write_mmio(
             }
         }
         DevicePage::Console => {
-            devices.console.write(offset as u32 & 0xFFF, value, view);
+            devices.console.write(offset as u32, value, view);
             // The line stays asserted until the guest acknowledges the virtio
             // interrupt status; a level-triggered entry therefore re-raises on
             // EOI while the status is still pending.
@@ -2153,12 +2153,12 @@ fn write_mmio(
             set_device_line(devices, apic, CONSOLE_IRQ_LINE, asserted);
         }
         DevicePage::Blk => {
-            devices.blk.write(offset as u32 & 0xFFF, value, view);
+            devices.blk.write(offset as u32, value, view);
             let asserted = devices.blk.interrupt_status() != 0;
             set_device_line(devices, apic, BLK_IRQ_LINE, asserted);
         }
         DevicePage::Net => {
-            devices.net.write(offset as u32 & 0xFFF, value, view);
+            devices.net.write(offset as u32, value, view);
             let asserted = devices.net.interrupt_status() != 0;
             set_device_line(devices, apic, NET_IRQ_LINE, asserted);
         }
