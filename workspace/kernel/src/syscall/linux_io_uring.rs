@@ -225,6 +225,11 @@ pub fn sys_setup(entries: u64, params_ptr: u64) -> Result<u64, SyscallError> {
         let _ = vfs::sys_close(fd);
         return Err(err);
     }
+    // The SQPOLL kthread may have been created long enough before this point
+    // for its idle timer to expire (e.g. slow serial/task creation); arm a
+    // fresh activity window and wake it so the first submitted SQEs are not
+    // missed while NEED_WAKEUP is set.
+    ring.arm_sqpoll_activity();
     Ok(fd as u64)
 }
 
@@ -1313,9 +1318,8 @@ pub fn sys_enter(
     Ok(submitted as u64)
 }
 
-/// Drive pending completions (and SQPOLL submissions) for the current task.
-/// Called from the post-switch deferred worker and from the syscall-entry
-/// SQPOLL driver. Never yields.
+/// Retry pending completions for non-SQPOLL rings owned by the current task.
+/// Called from the post-switch deferred worker. Never yields.
 fn auto_drive_ring(ring: &LinuxIoUring, now: u64) {
     if ring.is_enter_active() || ring.is_sqpoll() || !ring.has_pending_ops() {
         return;
@@ -1332,14 +1336,11 @@ fn auto_drive_ring(ring: &LinuxIoUring, now: u64) {
 /// `sq_thread_idle` ms it sets `IORING_SQ_NEED_WAKEUP` and sleeps until an
 /// `IORING_ENTER_SQ_WAKEUP` kick or ring teardown.
 fn sqpoll_thread_main(weak: Weak<LinuxIoUring>, control: Arc<SqpollControl>) {
-    crate::serial_println!("[sqpoll-dbg] kthread start");
     loop {
         if control.should_stop() {
-            crate::serial_println!("[sqpoll-dbg] kthread stop flag");
             break;
         }
         let Some(ring) = weak.upgrade() else {
-            crate::serial_println!("[sqpoll-dbg] weak gone");
             break;
         };
         let mut now = crate::syscall::time::current_time_ns();
@@ -1411,11 +1412,10 @@ fn sqpoll_thread_main(weak: Weak<LinuxIoUring>, control: Arc<SqpollControl>) {
         drop(ring);
         crate::process::yield_task();
     }
-    crate::serial_println!("[sqpoll-dbg] kthread exit");
 }
 
-/// Deferred-work entry point: retry async requests for all rings owned by the
-/// current task and let active SQPOLL rings consume newly posted SQEs.
+/// Deferred-work entry point: retry async requests for non-SQPOLL rings owned
+/// by the current task. SQPOLL rings are driven by their dedicated kthread.
 pub fn process_current_task_rings() {
     if !has_active_rings() {
         return;

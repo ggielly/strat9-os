@@ -89,7 +89,7 @@ pub fn has_active_rings() -> bool {
     ACTIVE_RINGS.load(Ordering::Relaxed) > 0
 }
 
-/// True while any SQPOLL ring exists (used by the syscall entry driver).
+/// True while any SQPOLL ring exists (diagnostics/selftest helper).
 pub fn has_sqpoll_rings() -> bool {
     ACTIVE_SQPOLL_RINGS.load(Ordering::Relaxed) > 0
 }
@@ -371,6 +371,26 @@ impl LinuxIoUring {
         self.last_sq_activity_ns.load(Ordering::Relaxed)
     }
 
+    /// Arm a fresh SQPOLL idle window at the end of setup: clear a
+    /// potentially already-raised `NEED_WAKEUP` flag and wake the kthread.
+    pub fn arm_sqpoll_activity(&self) {
+        if let Some(control) = &self.sqpoll_control {
+            let sq_virt = self.sq_virt();
+            let flags_ptr = (sq_virt + SQ_FLAGS_OFF) as *mut u32;
+            let flags = unsafe { core::ptr::read_volatile(flags_ptr) };
+            if flags & uring::IORING_SQ_NEED_WAKEUP != 0 {
+                unsafe {
+                    core::ptr::write_volatile(
+                        flags_ptr,
+                        flags & !uring::IORING_SQ_NEED_WAKEUP,
+                    );
+                }
+            }
+            self.mark_sq_activity(crate::syscall::time::current_time_ns());
+            control.kick();
+        }
+    }
+
     /// Earliest deadline among pending timeouts and linked timeouts.
     pub fn next_deadline(&self) -> Option<u64> {
         let mut min: Option<u64> = None;
@@ -405,7 +425,6 @@ impl Drop for LinuxIoUring {
             ACTIVE_SQPOLL_RINGS.fetch_sub(1, Ordering::Relaxed);
         }
         if let Some(control) = &self.sqpoll_control {
-            crate::serial_println!("[sqpoll-dbg] ring {} drop", self.id);
             control.request_stop();
         }
         let caps = core::mem::take(&mut *self.mapping_caps.lock());
