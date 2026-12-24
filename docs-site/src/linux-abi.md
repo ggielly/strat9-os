@@ -63,7 +63,7 @@ Async I/O: `io_uring_setup` (425), `io_uring_enter` (426) and
 READ/WRITE/READV/WRITEV/FSYNC/CLOSE/POLL_ADD/SENDMSG/RECVMSG/SEND/RECV
 completions and queued TIMEOUT delivery (with `min_complete` waiting on the
 next timeout).
-Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket), `bind`,
+Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket/raw), `bind`,
 `connect`, `listen`, `accept`, `accept4`, `sendto`, `recvfrom`, `socketpair`
 (AF_UNIX stream/dgram/seqpacket, in-memory queues), `sendmsg`, `recvmsg`,
 `sendmmsg`, `recvmmsg`,
@@ -90,8 +90,10 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket), `bind`
   `SCM_CREDENTIALS`/`SCM_SECURITY` are accepted from `sendmsg`.
 - `SO_PEERCRED` (`getsockopt`) returns the peer pid/uid/gid captured at
   `socketpair`, `connect`, `listen`/`accept` or datagram `connect` time.
-  `SCM_SECURITY` labels are derived from the task's silo (`strat9:silo:<id>`
-  or `strat9:host`).
+  `SO_PEERSEC` returns the peer's NUL-terminated security context (updating
+  `optlen`, returning `ERANGE` with the required length when the buffer is too
+  small). `SCM_SECURITY` labels are derived from the task's silo
+  (`strat9:silo:<id>` or `strat9:host`).
 - `AF_UNIX` `SOCK_STREAM`/`SOCK_SEQPACKET` support pathname and abstract
   (leading-NUL) addresses for `bind`/`listen`/`connect`/`accept`: bindings are
   validated through the silo unveil path policy, scoped by IPC namespace, and
@@ -99,6 +101,10 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket), `bind`
 - `AF_UNIX` `SOCK_DGRAM` supports pathname/abstract `bind`, `sendto`/`sendmsg`
   destinations, `connect` + `write`/`send`, and `recvfrom`/`recvmsg` source
   paths; `SOCK_SEQPACKET` preserves message boundaries across connected pairs.
+- `AF_UNIX` `SOCK_RAW` provides datagram-like pathname/abstract `bind`,
+  `connect`, `sendto`/`sendmsg`, connected `read`/`write` and `socketpair`
+  support without returning sender addresses (`recvfrom` sets `addrlen=0`,
+  `recvmsg` sets `msg_namelen=0`).
 - `socketpair(AF_UNIX, ...)` supports stream, datagram and seqpacket modes over
   in-memory directional queues stored in the two slots (no VFS fds beyond the
   fd placeholders).
@@ -111,9 +117,8 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket), `bind`
 
 ### Not covered yet
 
-- **Sockets**: `AF_UNIX` `SOCK_RAW` and `SO_PEERSEC`, and per-message
-  `MSG_WAITFORONE` semantics beyond switching subsequent iterations to
-  nonblocking. `sendmmsg`/`recvmmsg` iterate the existing
+- **Sockets**: per-message `MSG_WAITFORONE` semantics beyond switching
+  subsequent iterations to nonblocking. `sendmmsg`/`recvmmsg` iterate the existing
   `sendmsg`/`recvmsg` paths and fill `msg_len`.
   `connect` waits up to 5s for ESTABLISHED via `/net/tcp/connections` when that
   info file is available (and returns `ECONNREFUSED` on CLOSED); without it it
@@ -186,8 +191,7 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket), `bind`
   ACCEPT/CONNECT/OPENAT yet.
 - **Known remaining gaps**: real user/cgroup/time namespace backends and
   network namespace backend (fail-closed `/net` only), full cgroup hierarchy,
-  seccomp user-notification listener transport/`SECCOMP_GET_NOTIF_SIZES`, and
-  `AF_UNIX` `SOCK_RAW`/`SO_PEERSEC`.
+  and seccomp user-notification listener transport/`SECCOMP_GET_NOTIF_SIZES`.
 
 ## Container namespace (per silo)
 

@@ -1265,6 +1265,18 @@ pub fn encode_scm_security(label: &str, out: &mut [u8]) -> Option<usize> {
     Some(aligned)
 }
 
+/// Copies a NUL-terminated `SO_PEERSEC` context into `out`, returning the
+/// required byte length including the trailing NUL.
+pub fn encode_peersec_context(label: &str, out: &mut [u8]) -> Option<usize> {
+    let required = label.len().checked_add(1)?;
+    if out.len() < required {
+        return None;
+    }
+    out[..label.len()].copy_from_slice(label.as_bytes());
+    out[label.len()] = 0;
+    Some(required)
+}
+
 /// Encodes one `SCM_CREDENTIALS` control message into `out`, returning its
 /// aligned byte length (32).
 pub fn encode_scm_credentials(cred: &ScmCredentials, out: &mut [u8]) -> Option<usize> {
@@ -2438,6 +2450,14 @@ mod tests {
         assert_eq!(fds[0], 4);
         assert_eq!(parsed_cred, Some(cred));
         assert_eq!(parsed_sec, Some(&b"strat9:host"[..]));
+
+        let mut peersec = [0u8; 32];
+        assert_eq!(
+            encode_peersec_context("strat9:host", &mut peersec),
+            Some(12)
+        );
+        assert_eq!(&peersec[..12], b"strat9:host\0");
+        assert!(encode_peersec_context("strat9:host", &mut [0u8; 4]).is_none());
 
         let mut sec_only = [0u8; 64];
         let len = encode_scm_security("abc", &mut sec_only).unwrap();
