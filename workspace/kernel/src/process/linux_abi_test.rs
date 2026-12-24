@@ -4982,7 +4982,7 @@ pub fn create_linux_abi_test_task() {
         linux_abi_test_main,
         "linux-abi-test",
         TaskPriority::Normal,
-        32 * 1024,
+        128 * 1024,
     ) {
         crate::process::add_task(task);
     } else {

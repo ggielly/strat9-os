@@ -1119,8 +1119,9 @@ pub struct UserStack {
 }
 
 impl Task {
-    /// Default kernel stack size (64 KB - increased from 16KB due to overflow)
-    pub const DEFAULT_STACK_SIZE: usize = 65536;
+    /// Default kernel stack size (128 KB: deep kernel paths such as
+    /// ELF loading and strate spawning nest several large debug-build frames).
+    pub const DEFAULT_STACK_SIZE: usize = 128 * 1024;
 
     /// Create a new kernel task with a real allocated stack
     pub fn new_kernel_task(
