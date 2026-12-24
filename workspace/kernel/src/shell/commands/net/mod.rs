@@ -112,9 +112,9 @@ pub(super) fn cmd_ping_spawn_impl(args: &[String]) -> Result<(), ShellError> {
 }
 
 /// Busy-wait for approximately `ms` milliseconds, yielding to other tasks.
-/// Scheduler ticks are 10ms each.
 pub(super) fn shell_sleep_ms(ms: u64) {
-    let ticks_to_wait = (ms + 9) / 10; // round up
+    let hz = crate::arch::timer::TIMER_HZ.max(1);
+    let ticks_to_wait = ms.saturating_mul(hz).div_ceil(1000).max(1);
     let start = crate::process::scheduler::ticks();
     loop {
         crate::process::yield_task();

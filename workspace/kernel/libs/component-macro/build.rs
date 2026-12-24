@@ -93,7 +93,8 @@ fn validate_components_toml(path: &std::path::Path) {
         let deps: Vec<String> = if let Some(di) = rest.find("deps") {
             let after = rest[di + 4..].trim_start_matches([' ', '=']).trim_start();
             if let Some(bs) = after.find('[') {
-                if let Some(be) = after.find(']') {
+                if let Some(rel_end) = after[bs + 1..].find(']') {
+                    let be = bs + 1 + rel_end;
                     after[bs + 1..be]
                         .split(',')
                         .map(|s| s.trim().trim_matches('"').to_string())

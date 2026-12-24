@@ -116,14 +116,21 @@ const MAX_BOOT_MMAP_REGIONS_WORK: usize = strat9_abi::boot::MAX_BOOT_MEMORY_REGI
 static mut MMAP_WORK: [boot::entry::MemoryRegion; MAX_BOOT_MMAP_REGIONS_WORK] =
     [null_region(); MAX_BOOT_MMAP_REGIONS_WORK];
 
-/// Global pointer to KernelArgs, set once during early boot.
-/// Components use this to access boot-time information (framebuffer, memory map, etc.).
-static mut BOOT_ARGS: Option<&'static boot::entry::KernelArgs> = None;
+/// Global pointer to KernelArgs, set once during early boot and read-only
+/// thereafter. Atomic so readers after boot need no `static mut` access.
+static BOOT_ARGS: core::sync::atomic::AtomicPtr<boot::entry::KernelArgs> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
 /// Get the boot arguments. Returns `None` if called before `kernel_main`.
 pub fn boot_args() -> Option<&'static boot::entry::KernelArgs> {
-    // SAFETY: written once during early boot, read-only thereafter.
-    unsafe { BOOT_ARGS }
+    let ptr = BOOT_ARGS.load(core::sync::atomic::Ordering::Acquire);
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `kernel_main` validates and publishes the bootloader's
+    // `KernelArgs` once before any component or shell uses it; the loader-owned
+    // struct remains valid for the lifetime of the kernel.
+    Some(unsafe { &*ptr })
 }
 
 /// Performs the null region operation.
@@ -584,8 +591,10 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
     e9_mark!(b'w');
 
     // Store boot args globally so components can access them.
-    // SAFETY: written once here, read-only thereafter.
-    unsafe { BOOT_ARGS = Some(args) };
+    BOOT_ARGS.store(
+        args as *const _ as *mut _,
+        core::sync::atomic::Ordering::Release,
+    );
     e9_mark!(b'X');
 
     // SAFETY: KernelArgs is packed; read fields via addr_of! to avoid unaligned references.
@@ -1041,7 +1050,7 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
         };
         let fb_virt = memory::phys_to_virt(fb_phys) as usize;
         let mask = |size: u8, shift: u8| -> u32 {
-            if size == 0 || size >= 32 {
+            if size == 0 || size >= 32 || shift >= 32 || u32::from(size) + u32::from(shift) > 32 {
                 0
             } else {
                 ((1u32 << size) - 1) << shift

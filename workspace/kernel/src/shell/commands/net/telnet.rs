@@ -23,8 +23,22 @@
 use super::*;
 
 /// Idle limit before leaving an interactive telnet session (about ten
-/// minutes: one tick per 10 ms poll).  Ctrl+C always exits earlier.
-const TELNET_IDLE_LIMIT_TICKS: u32 = 60_000;
+/// minutes). Ctrl+C always exits earlier.
+fn telnet_idle_limit_ticks() -> u32 {
+    crate::arch::timer::TIMER_HZ.saturating_mul(600).min(u32::MAX as u64) as u32
+}
+
+/// Writes the whole slice, retrying partial writes; false on error/short write.
+fn write_all_fd(fd: u32, data: &[u8]) -> bool {
+    let mut written = 0usize;
+    while written < data.len() {
+        match vfs::write(fd, &data[written..]) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => written += n.min(data.len() - written),
+        }
+    }
+    true
+}
 
 /// Open a TCP connection and exchange data interactively.
 ///
@@ -62,7 +76,11 @@ pub fn cmd_telnet(args: &[String]) -> Result<(), ShellError> {
 
     if http_mode {
         let req = alloc::format!("GET / HTTP/1.0\r\nHost: {}\r\n\r\n", ip);
-        let _ = vfs::write(fd, req.as_bytes());
+        if !write_all_fd(fd, req.as_bytes()) {
+            let _ = vfs::close(fd);
+            shell_println!("telnet: failed to send HTTP request");
+            return Err(ShellError::ExecutionFailed);
+        }
     }
 
     let mut buf = [0u8; 512];
@@ -82,19 +100,19 @@ pub fn cmd_telnet(args: &[String]) -> Result<(), ShellError> {
             match ch {
                 0x03 | 0x1b => break,
                 b'\r' | b'\n' => {
-                    let _ = vfs::write(fd, b"\r\n");
+                    let _ = write_all_fd(fd, b"\r\n");
                     crate::shell_print!("\n");
                 }
                 8 | 127 => {
-                    let _ = vfs::write(fd, &[8]);
+                    let _ = write_all_fd(fd, &[8]);
                     crate::shell_print!("\x08 \x08");
                 }
                 c if c.is_ascii_graphic() || c == b' ' => {
-                    let _ = vfs::write(fd, &[c]);
+                    let _ = write_all_fd(fd, &[c]);
                     crate::shell_print!("{}", c as char);
                 }
                 c => {
-                    let _ = vfs::write(fd, &[c]);
+                    let _ = write_all_fd(fd, &[c]);
                 }
             }
         }
@@ -107,6 +125,7 @@ pub fn cmd_telnet(args: &[String]) -> Result<(), ShellError> {
                 break;
             }
             Ok(n) => {
+                let n = n.min(buf.len());
                 idle_ticks = 0;
                 total += n;
                 if let Ok(s) = core::str::from_utf8(&buf[..n]) {
@@ -119,7 +138,7 @@ pub fn cmd_telnet(args: &[String]) -> Result<(), ShellError> {
             }
             Err(_) => {
                 idle_ticks += 1;
-                if idle_ticks > TELNET_IDLE_LIMIT_TICKS {
+                if idle_ticks > telnet_idle_limit_ticks() {
                     shell_println!("\ntelnet: idle timeout ({} bytes received)", total);
                     break;
                 }

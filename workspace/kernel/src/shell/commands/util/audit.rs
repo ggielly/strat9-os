@@ -27,14 +27,23 @@ use alloc::string::String;
 ///
 /// Usage: `audit [count]`  (default: last 30 entries)
 pub fn cmd_audit(args: &[String]) -> Result<(), ShellError> {
-    let count: usize = if !args.is_empty() {
-        args[0].parse().unwrap_or(30)
-    } else {
-        30
+    if args.len() > 1 {
+        shell_println!("Usage: audit [count]");
+        return Err(ShellError::InvalidArguments);
+    }
+    let count: usize = match args.first() {
+        None => 30,
+        Some(arg) => match crate::shell::pure::parse_positive_count(arg) {
+            Some(count) => count,
+            None => {
+                shell_println!("audit: invalid count '{}' (want a positive number)", arg);
+                return Err(ShellError::InvalidArguments);
+            }
+        },
     };
 
     let entries = crate::audit::recent(count);
-    let hz = crate::arch::timer::TIMER_HZ;
+    let hz = crate::arch::timer::TIMER_HZ.max(1);
 
     if entries.is_empty() {
         shell_println!("(no audit events)");
