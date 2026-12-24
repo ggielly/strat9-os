@@ -1861,13 +1861,16 @@ pub fn load_elf_task_with_caps(
 pub(crate) fn load_elf_task_in_silo(
     elf_data: &[u8],
     name: &str,
+    argv: &[&str],
+    envp: &[&str],
     seed_caps: &[Capability],
     account: Arc<crate::silo::SiloMemoryAccount>,
 ) -> Result<Arc<Task>, &'static str> {
-    load_elf_task_inner(
+    load_elf_task_inner_args(
         elf_data,
         name,
-        &[],
+        argv,
+        envp,
         seed_caps,
         USER_STACK_PAGES,
         Some(account),
@@ -1965,8 +1968,8 @@ fn push_auxv(
 /// ```
 fn setup_boot_user_stack(
     user_as: &AddressSpace,
-    name: &str,
-    extra_args: &[&str],
+    argv: &[&str],
+    envp: &[&str],
     phdr_vaddr: u64,
     phent: u16,
     phnum: u16,
@@ -1975,79 +1978,74 @@ fn setup_boot_user_stack(
     stack_base: u64,
     stack_top: u64,
 ) -> Result<u64, &'static str> {
+    let overflow = "User stack overflow during boot stack setup";
     let mut sp = stack_top;
 
-    // Write argv[0] = program name (null-terminated)
-    let name_nul_len = (name.len() as u64)
-        .checked_add(1)
-        .ok_or("User stack overflow during boot stack setup")?;
-    sp = sp
-        .checked_sub(name_nul_len)
-        .ok_or("User stack overflow during boot stack setup")?;
-    if sp < stack_base {
-        return Err("User stack overflow during boot stack setup");
-    }
-    let argv0_ptr = sp;
-    write_user_mapped_bytes(user_as, sp, name.as_bytes())?;
-    write_user_mapped_bytes(
-        user_as,
-        sp.checked_add(name.len() as u64)
-            .ok_or("User stack overflow during boot stack setup")?,
-        &[0],
-    )?;
-
-    // Write extra arg strings and record their user-space pointers
-    let mut extra_ptrs: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
-    // Fallible pre-allocation: argv can be large; fail the load instead of
-    // aborting on OOM (issue #67). Exact capacity => pushes never realloc.
-    extra_ptrs
-        .try_reserve_exact(extra_args.len())
-        .map_err(|_| "User stack overflow during boot stack setup")?;
-    for &arg in extra_args.iter() {
-        let arg_nul_len = (arg.len() as u64)
-            .checked_add(1)
-            .ok_or("User stack overflow during boot stack setup")?;
-        sp = sp
-            .checked_sub(arg_nul_len)
-            .ok_or("User stack overflow during boot stack setup")?;
+    // Write argv strings (highest addresses first) and remember their pointers.
+    let mut argv_ptrs: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    argv_ptrs
+        .try_reserve_exact(argv.len())
+        .map_err(|_| overflow)?;
+    for &arg in argv.iter().rev() {
+        let nul_len = (arg.len() as u64).checked_add(1).ok_or(overflow)?;
+        sp = sp.checked_sub(nul_len).ok_or(overflow)?;
         if sp < stack_base {
-            return Err("User stack overflow during boot stack setup");
+            return Err(overflow);
         }
-        extra_ptrs.push(sp);
         write_user_mapped_bytes(user_as, sp, arg.as_bytes())?;
-        write_user_mapped_bytes(
-            user_as,
-            sp.checked_add(arg.len() as u64)
-                .ok_or("User stack overflow during boot stack setup")?,
-            &[0],
-        )?;
+        let nul_at = sp.checked_add(arg.len() as u64).ok_or(overflow)?;
+        write_user_mapped_bytes(user_as, nul_at, &[0])?;
+        argv_ptrs.push(sp);
     }
+    argv_ptrs.reverse();
+
+    // Environment strings follow the argv strings in memory.
+    let mut env_ptrs: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    env_ptrs
+        .try_reserve_exact(envp.len())
+        .map_err(|_| overflow)?;
+    for &env in envp.iter().rev() {
+        let nul_len = (env.len() as u64).checked_add(1).ok_or(overflow)?;
+        sp = sp.checked_sub(nul_len).ok_or(overflow)?;
+        if sp < stack_base {
+            return Err(overflow);
+        }
+        write_user_mapped_bytes(user_as, sp, env.as_bytes())?;
+        let nul_at = sp.checked_add(env.len() as u64).ok_or(overflow)?;
+        write_user_mapped_bytes(user_as, nul_at, &[0])?;
+        env_ptrs.push(sp);
+    }
+    env_ptrs.reverse();
 
     sp &= !0xF;
-    sp = sp
-        .checked_sub(16)
-        .ok_or("User stack overflow during boot stack setup")?;
+    sp = sp.checked_sub(16).ok_or(overflow)?;
     if sp < stack_base {
-        return Err("User stack overflow during boot stack setup");
+        return Err(overflow);
     }
     let random_ptr = sp;
     let random_seed = generate_aux_random_seed();
     write_user_mapped_bytes(user_as, sp, &random_seed)?;
-    let auxv_pairs = if interp_base.is_some() { 8u64 } else { 7u64 };
-    // argc(1) + argv[0..=N](1+N) + argv_NULL(1) + envp_NULL(1) + auxv(pairs*2)
-    let stack_words = (extra_args.len() as u64)
-        .checked_add(4)
-        .and_then(|v| v.checked_add(auxv_pairs * 2))
-        .ok_or("User stack overflow during boot stack setup")?;
-    let stack_bytes = stack_words
-        .checked_mul(8)
-        .ok_or("User stack overflow during boot stack setup")?;
-    let align_pad = (0u64.wrapping_sub(stack_bytes)) & 0xF;
-    sp = sp
-        .checked_sub(align_pad)
-        .ok_or("User stack overflow during boot stack setup")?;
 
-    // Auxv (written high-to-low since push_auxv decrements sp)
+    // argc + argv[] + NULL + envp[] + NULL + auxv pairs.
+    let auxv_pairs = 6u64
+        .checked_add(u64::from(interp_base.is_some()))
+        .and_then(|v| v.checked_add(u64::from(phdr_vaddr != 0)))
+        .ok_or(overflow)?;
+    let stack_words = 1u64
+        .checked_add(argv.len() as u64)
+        .and_then(|v| v.checked_add(1))
+        .and_then(|v| v.checked_add(envp.len() as u64))
+        .and_then(|v| v.checked_add(1))
+        .and_then(|v| v.checked_add(auxv_pairs.checked_mul(2)?))
+        .ok_or(overflow)?;
+    let stack_bytes = stack_words.checked_mul(8).ok_or(overflow)?;
+    let align_pad = (0u64.wrapping_sub(stack_bytes)) & 0xF;
+    sp = sp.checked_sub(align_pad).ok_or(overflow)?;
+    if sp < stack_base {
+        return Err(overflow);
+    }
+
+    // Auxv (written high-to-low since push_auxv decrements sp).
     push_auxv(user_as, &mut sp, stack_base, 0, 0)?; // AT_NULL
     push_auxv(user_as, &mut sp, stack_base, AT_RANDOM, random_ptr)?;
     push_auxv(user_as, &mut sp, stack_base, AT_ENTRY, program_entry)?;
@@ -2064,29 +2062,27 @@ fn setup_boot_user_stack(
     }
 
     let mut push_u64 = |sp: &mut u64, value: u64| -> Result<(), &'static str> {
-        *sp = sp.checked_sub(8).ok_or("User stack overflow during boot stack setup")?;
+        *sp = sp.checked_sub(8).ok_or(overflow)?;
         if *sp < stack_base {
-            return Err("User stack overflow during boot stack setup");
+            return Err(overflow);
         }
         write_user_u64(user_as, *sp, value)
     };
 
-    // envp NULL terminator
+    // envp NULL terminator, then envp pointers from last to first.
     push_u64(&mut sp, 0)?;
-
-    // argv NULL terminator
-    push_u64(&mut sp, 0)?;
-
-    // Extra argv pointers in reverse (last arg highest in stack, first arg lowest)
-    for &ptr in extra_ptrs.iter().rev() {
+    for &ptr in env_ptrs.iter().rev() {
         push_u64(&mut sp, ptr)?;
     }
 
-    // argv[0] = program name
-    push_u64(&mut sp, argv0_ptr)?;
+    // argv NULL terminator, then argv pointers from last to first.
+    push_u64(&mut sp, 0)?;
+    for &ptr in argv_ptrs.iter().rev() {
+        push_u64(&mut sp, ptr)?;
+    }
 
-    // argc = 1 (name) + extra_args
-    push_u64(&mut sp, 1u64 + extra_args.len() as u64)?;
+    // argc
+    push_u64(&mut sp, argv.len() as u64)?;
 
     debug_assert_eq!(sp & 0xF, 0);
     Ok(sp)
@@ -2567,6 +2563,39 @@ fn load_elf_task_inner(
     stack_pages: usize,
     memory_account: Option<Arc<crate::silo::SiloMemoryAccount>>,
 ) -> Result<Arc<Task>, &'static str> {
+    // Historic API: argv[0] is the task name, `extra_args` maps to argv[1..].
+    let mut argv: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
+    argv.try_reserve_exact(extra_args.len() + 1)
+        .map_err(|_| "User stack overflow during boot stack setup")?;
+    argv.push(name);
+    argv.extend_from_slice(extra_args);
+    load_elf_task_inner_args(
+        elf_data,
+        name,
+        &argv,
+        &[],
+        seed_caps,
+        stack_pages,
+        memory_account,
+    )
+}
+
+/// Loader entry with full argv/envp control (used by silo launches).
+fn load_elf_task_inner_args(
+    elf_data: &[u8],
+    name: &str,
+    argv: &[&str],
+    envp: &[&str],
+    seed_caps: &[Capability],
+    stack_pages: usize,
+    memory_account: Option<Arc<crate::silo::SiloMemoryAccount>>,
+) -> Result<Arc<Task>, &'static str> {
+    let default_argv = [name];
+    let argv = if argv.is_empty() {
+        &default_argv[..]
+    } else {
+        argv
+    };
     if !(USER_STACK_MIN_PAGES..=USER_STACK_MAX_PAGES).contains(&stack_pages) {
         return Err("User stack size out of range");
     }
@@ -2657,8 +2686,8 @@ fn load_elf_task_inner(
 
     let boot_sp = setup_boot_user_stack(
         &user_as,
-        name,
-        extra_args,
+        argv,
+        envp,
         phdr_vaddr,
         header.e_phentsize,
         header.e_phnum,

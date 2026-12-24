@@ -13,6 +13,7 @@
 - [ABI Overview](abi.md)
 - [ABI Changelog](abi-changelog.md)
 - [ABI Support Matrix](abi-matrix.md)
+- [Linux ABI & OCI Bundles](linux-abi.md)
 - [Syscall Reference](syscalls.md)
 - [Syscall Layer](syscall.md)
 - [Changelog](changelog.md)

@@ -43,8 +43,8 @@ use init_config::{
 use strat9_syscall::{
     call,
     data::{
-        SiloConfig, SiloGrantDesc, SILO_GRANT_ACCESS_WRITE, SILO_GRANT_DMA, SILO_GRANT_IRQ,
-        SILO_GRANT_PATH, SILO_GRANT_PCI,
+        SiloConfig, SiloGrantDesc, SiloLaunch, SILO_GRANT_ACCESS_WRITE, SILO_GRANT_DMA,
+        SILO_GRANT_IRQ, SILO_GRANT_PATH, SILO_GRANT_PCI,
     },
 };
 mod control;
@@ -607,7 +607,7 @@ fn start_strates(
 /// The compiled plan comes from the pure `oci-bundle` crate; this function
 /// only performs the VFS read. Returns false (and logs) when the bundle is
 /// unreadable or its config is invalid.
-fn apply_oci_bundle(s_def: &mut PlannedSilo) -> bool {
+fn apply_oci_bundle(s_def: &mut PlannedSilo, launch: &mut Option<oci_bundle::SiloSpec>) -> bool {
     let Some(bundle) = s_def.oci_bundle.clone() else {
         return true;
     };
@@ -639,7 +639,7 @@ fn apply_oci_bundle(s_def: &mut PlannedSilo) -> bool {
             s_def.strates.clear();
             s_def.strates.push(PlannedStrate {
                 name: String::from("oci-container"),
-                binary: plan.entrypoint,
+                binary: plan.entrypoint.clone(),
                 kind: PlannedKind::Elf,
                 restart: s_def.restart,
                 critical: false,
@@ -649,6 +649,7 @@ fn apply_oci_bundle(s_def: &mut PlannedSilo) -> bool {
                 sha256: None,
                 grants: Vec::new(),
             });
+            *launch = Some(plan);
             true
         }
         Err(err) => {
@@ -657,6 +658,37 @@ fn apply_oci_bundle(s_def: &mut PlannedSilo) -> bool {
             false
         }
     }
+}
+
+/// Pushes the compiled OCI argv/env/cwd into the kernel silo record.
+///
+/// Buffers stay alive until `SYS_SILO_SET_LAUNCH` returns; the kernel copies
+/// them before the call completes.
+fn apply_launch(handle: usize, plan: &oci_bundle::SiloSpec) -> Result<(), u32> {
+    let mut argv_buf: Vec<u8> = Vec::new();
+    for arg in &plan.argv {
+        argv_buf.extend_from_slice(arg.as_bytes());
+        argv_buf.push(0);
+    }
+    let mut env_buf: Vec<u8> = Vec::new();
+    for env in &plan.env {
+        env_buf.extend_from_slice(env.as_bytes());
+        env_buf.push(0);
+    }
+    let mut cwd_buf: Vec<u8> = Vec::new();
+    cwd_buf.extend_from_slice(plan.cwd.as_bytes());
+    cwd_buf.push(0);
+    let launch = SiloLaunch {
+        argv_ptr: argv_buf.as_ptr() as u64,
+        argv_len: argv_buf.len() as u64,
+        env_ptr: env_buf.as_ptr() as u64,
+        env_len: env_buf.len() as u64,
+        cwd_ptr: cwd_buf.as_ptr() as u64,
+        cwd_len: cwd_buf.len() as u64,
+    };
+    call::silo_set_launch(handle, &launch)
+        .map(|_| ())
+        .map_err(|e| e.to_errno() as u32)
 }
 
 /// Creates and starts every strate of one planned silo.
@@ -670,7 +702,8 @@ pub(crate) fn boot_silo(
     supervised: &mut Vec<supervisor::SupervisedChild>,
     runtimes: &mut Vec<SiloRuntime>,
 ) -> Option<usize> {
-    if !apply_oci_bundle(&mut s_def) {
+    let mut launch = None;
+    if !apply_oci_bundle(&mut s_def, &mut launch) {
         return None;
     }
     for path in &s_def.requires {
@@ -701,6 +734,17 @@ pub(crate) fn boot_silo(
             return None;
         }
     };
+
+    if let Some(plan) = &launch {
+        if let Err(code) = apply_launch(silo_handle, plan) {
+            log("[init] silo_set_launch failed: ");
+            log_u32(code);
+            log("\n");
+            let _ = call::silo_destroy(silo_handle);
+            let _ = call::handle_close(silo_handle);
+            return None;
+        }
+    }
 
     // Apply declared grants before any strate is attached or started. With the
     // kernel's deny-by-default-when-declared rule, a silo whose grants failed to
@@ -768,12 +812,16 @@ pub(crate) fn reconfigure_silo(
     supervised: &mut Vec<supervisor::SupervisedChild>,
 ) -> Result<u32, &'static str> {
     let mut s_def = s_def.clone();
-    if !apply_oci_bundle(&mut s_def) {
+    let mut launch = None;
+    if !apply_oci_bundle(&mut s_def, &mut launch) {
         return Err("oci bundle failed");
     }
     let s_def = &s_def;
     let config = build_silo_config(s_def);
     call::silo_config(handle, (&config as *const SiloConfig) as usize).map_err(|e| e.name())?;
+    if let Some(plan) = &launch {
+        apply_launch(handle, plan).map_err(|_| "silo_set_launch failed")?;
+    }
     call::silo_grant_reset(handle).map_err(|e| e.name())?;
     apply_grants(handle, &s_def.grants)?;
 

@@ -907,6 +907,12 @@ struct Silo {
     memory_account: Arc<SiloMemoryAccount>,
     flags: u32,
     module_id: Option<u64>,
+    /// argv configured by `SYS_SILO_SET_LAUNCH`; empty = use the task name.
+    launch_argv: Vec<String>,
+    /// `KEY=VALUE` environment configured by `SYS_SILO_SET_LAUNCH`.
+    launch_env: Vec<String>,
+    /// Working directory configured by `SYS_SILO_SET_LAUNCH`.
+    launch_cwd: Option<String>,
     tasks: HVec<TaskId, 64>,
     granted_caps: HVec<u64, 64>,
     granted_resources: HVec<GrantedResource, 32>,
@@ -1047,7 +1053,6 @@ impl Silo {
     fn clear_grants(&mut self) {
         self.grants.clear();
     }
-
 }
 
 impl SiloManager {
@@ -1103,6 +1108,9 @@ impl SiloManager {
             memory_account: Arc::new(SiloMemoryAccount::new(config.mem_max)),
             flags: config.flags as u32,
             module_id: None,
+            launch_argv: Vec::new(),
+            launch_env: Vec::new(),
+            launch_cwd: None,
             tasks: HVec::new(),
             granted_caps: HVec::new(),
             granted_resources: HVec::new(),
@@ -1430,9 +1438,7 @@ fn parse_module_header(data: &[u8]) -> Result<Option<Strat9ModuleHeader>, Syscal
 
 /// Reads u32 le.
 fn read_u32_le(data: &[u8], offset: usize) -> Result<u32, SyscallError> {
-    let end = offset
-        .checked_add(4)
-        .ok_or(SyscallError::InvalidArgument)?;
+    let end = offset.checked_add(4).ok_or(SyscallError::InvalidArgument)?;
     if end > data.len() {
         return Err(SyscallError::InvalidArgument);
     }
@@ -1443,9 +1449,7 @@ fn read_u32_le(data: &[u8], offset: usize) -> Result<u32, SyscallError> {
 
 /// Reads u64 le.
 fn read_u64_le(data: &[u8], offset: usize) -> Result<u64, SyscallError> {
-    let end = offset
-        .checked_add(8)
-        .ok_or(SyscallError::InvalidArgument)?;
+    let end = offset.checked_add(8).ok_or(SyscallError::InvalidArgument)?;
     if end > data.len() {
         return Err(SyscallError::InvalidArgument);
     }
@@ -1974,6 +1978,9 @@ pub fn kernel_spawn_strate(
             memory_account: Arc::new(SiloMemoryAccount::new(cfg.mem_max)),
             flags: 0,
             module_id: Some(module_id),
+            launch_argv: Vec::new(),
+            launch_env: Vec::new(),
+            launch_cwd: None,
             tasks: HVec::new(),
             granted_caps: HVec::new(),
             granted_resources: HVec::new(),
@@ -2031,6 +2038,8 @@ pub fn kernel_spawn_strate(
         crate::process::elf::load_elf_task_in_silo(
             module_data.as_slice(),
             &task_name,
+            &[],
+            &[],
             &seed_caps,
             account,
         )
@@ -2239,6 +2248,9 @@ pub fn register_boot_strate_task(task_id: TaskId, label: &str) -> Result<u32, Sy
             memory_account: Arc::new(SiloMemoryAccount::new(0)),
             flags: 0,
             module_id: None,
+            launch_argv: Vec::new(),
+            launch_env: Vec::new(),
+            launch_cwd: None,
             tasks: {
                 let mut v = HVec::new();
                 let _ = v.push(task_id);
@@ -2782,6 +2794,119 @@ pub fn sys_silo_grant_reset(silo_handle: u64) -> Result<u64, SyscallError> {
     Ok(0)
 }
 
+/// Maximum bytes accepted for one `SiloLaunch` argv/env buffer.
+const MAX_LAUNCH_BUFFER: u64 = 64 * 1024;
+/// Maximum entries accepted in argv or env.
+const MAX_LAUNCH_ENTRIES: usize = 256;
+/// Maximum length of one argv/env/cwd string.
+const MAX_LAUNCH_STRING: usize = 4096;
+
+fn read_launch_strings(ptr: u64, len: u64) -> Result<Vec<String>, SyscallError> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    if ptr == 0 || len > MAX_LAUNCH_BUFFER {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let bytes = UserSliceRead::new(ptr, len as usize)?.read_to_vec()?;
+    if bytes.last().copied() != Some(0) {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let body = &bytes[..bytes.len() - 1];
+    if body.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for chunk in body.split(|&b| b == 0) {
+        if chunk.is_empty() || chunk.len() > MAX_LAUNCH_STRING {
+            return Err(SyscallError::InvalidArgument);
+        }
+        if out.len() >= MAX_LAUNCH_ENTRIES {
+            return Err(SyscallError::NoSpace);
+        }
+        let text = core::str::from_utf8(chunk).map_err(|_| SyscallError::InvalidArgument)?;
+        out.try_reserve(1).map_err(|_| SyscallError::OutOfMemory)?;
+        out.push(String::from(text));
+    }
+    Ok(out)
+}
+
+/// SYS_SILO_SET_LAUNCH (815): configure argv/env/cwd for the next start.
+///
+/// The caller must hold the silo-admin capability and a write capability on
+/// the handle. The silo must be editable and not sandboxed. All buffers are
+/// copied before returning, so the caller may free them immediately.
+pub fn sys_silo_set_launch(handle: u64, launch_ptr: u64) -> Result<u64, SyscallError> {
+    require_silo_admin()?;
+    let sid = resolve_silo_handle(handle, CapPermissions::read_write())?;
+    if launch_ptr == 0 {
+        return Err(SyscallError::Fault);
+    }
+    let raw = UserSliceRead::new(launch_ptr, strat9_abi::data::SiloLaunch::SIZE)?.read_to_vec()?;
+    if raw.len() != strat9_abi::data::SiloLaunch::SIZE {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let field = |index: usize| -> u64 {
+        let start = index * 8;
+        u64::from_le_bytes([
+            raw[start],
+            raw[start + 1],
+            raw[start + 2],
+            raw[start + 3],
+            raw[start + 4],
+            raw[start + 5],
+            raw[start + 6],
+            raw[start + 7],
+        ])
+    };
+
+    let argv = read_launch_strings(field(0), field(1))?;
+    let env = read_launch_strings(field(2), field(3))?;
+    let cwd = if field(5) == 0 {
+        None
+    } else {
+        if field(4) == 0 || field(5) > MAX_LAUNCH_STRING as u64 {
+            return Err(SyscallError::InvalidArgument);
+        }
+        let bytes = UserSliceRead::new(field(4), field(5) as usize)?.read_to_vec()?;
+        let end = bytes
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or(SyscallError::InvalidArgument)?;
+        let text =
+            core::str::from_utf8(&bytes[..end]).map_err(|_| SyscallError::InvalidArgument)?;
+        if !text.starts_with('/') {
+            return Err(SyscallError::InvalidArgument);
+        }
+        Some(String::from(text))
+    };
+
+    let mut mgr = SILO_MANAGER.lock();
+    let silo = mgr.get_mut(sid)?;
+    let editable = matches!(
+        silo.state,
+        SiloState::Created | SiloState::Ready | SiloState::Stopped | SiloState::Crashed
+    );
+    if !editable {
+        return Err(SyscallError::InvalidArgument);
+    }
+    if silo.sandboxed {
+        return Err(SyscallError::PermissionDenied);
+    }
+    silo.launch_argv = argv;
+    silo.launch_env = env;
+    silo.launch_cwd = cwd;
+    mgr.push_event(SiloEvent {
+        silo_id: sid as u64,
+        kind: SiloEventKind::Updated,
+        _pad: 0,
+        data0: 0,
+        data1: 0,
+        tick: crate::process::scheduler::ticks(),
+    });
+    Ok(0)
+}
+
 /// Performs the sys silo attach module operation.
 pub fn sys_silo_attach_module(handle: u64, module_handle: u64) -> Result<u64, SyscallError> {
     require_silo_admin()?;
@@ -2828,6 +2953,9 @@ fn start_silo_by_id(silo_id: u32, instance_name: Option<&str>) -> Result<u64, Sy
         within_task_limit,
         silo_name,
         silo_label,
+        launch_argv,
+        launch_env,
+        launch_cwd,
     ) = {
         let mut mgr = SILO_MANAGER.lock();
         let silo = mgr.get_mut(silo_id)?;
@@ -2843,6 +2971,9 @@ fn start_silo_by_id(silo_id: u32, instance_name: Option<&str>) -> Result<u64, Sy
         let silo_flags = silo.config.flags;
         let silo_name = silo.name.clone();
         let silo_label = silo.strate_label.clone();
+        let launch_argv = silo.launch_argv.clone();
+        let launch_env = silo.launch_env.clone();
+        let launch_cwd = silo.launch_cwd.clone();
         if can_start && within_task_limit {
             silo.state = SiloState::Loading;
         }
@@ -2856,6 +2987,9 @@ fn start_silo_by_id(silo_id: u32, instance_name: Option<&str>) -> Result<u64, Sy
             within_task_limit,
             silo_name,
             silo_label,
+            launch_argv,
+            launch_env,
+            launch_cwd,
         )
     };
 
@@ -2973,9 +3107,13 @@ fn start_silo_by_id(silo_id: u32, instance_name: Option<&str>) -> Result<u64, Sy
         let mgr = SILO_MANAGER.lock();
         mgr.get(silo_id)?.memory_account.clone()
     };
+    let launch_argv_refs: Vec<&str> = launch_argv.iter().map(String::as_str).collect();
+    let launch_env_refs: Vec<&str> = launch_env.iter().map(String::as_str).collect();
     let load_result = crate::process::elf::load_elf_task_in_silo(
         module_data.as_slice(),
         &task_name,
+        &launch_argv_refs,
+        &launch_env_refs,
         &seed_caps,
         account,
     )
@@ -3006,6 +3144,9 @@ fn start_silo_by_id(silo_id: u32, instance_name: Option<&str>) -> Result<u64, Sy
     };
     if silo_flags & SILO_FLAG_LINUX_ABI != 0 {
         task.process.set_abi(crate::process::ProcessAbi::Linux);
+    }
+    if let Some(cwd) = launch_cwd {
+        *task.process.cwd.lock() = cwd;
     }
     let task_id = task.id;
     let task_pid = task.pid;
