@@ -32,8 +32,9 @@ use crate::{
         add_task, current_pid, current_task_clone, current_task_id, current_tid, get_parent_pid,
         Task, TaskPriority,
     },
-    syscall::process as proc_sys,
+    syscall::{error::SyscallError, process as proc_sys},
 };
+use core::sync::atomic::Ordering;
 
 fn log_section(title: &str) {
     crate::serial_println!(
@@ -198,6 +199,7 @@ fn run_process_id_suite() -> bool {
     log_section("8. SETUID + GETUID ROUND-TRIP");
     let mut s = true;
     let orig_uid = proc_sys::sys_getuid().unwrap_or(0);
+    let orig_euid = proc_sys::sys_geteuid().unwrap_or(0);
     match proc_sys::sys_setuid(1000) {
         Ok(_) => {
             let new_uid = proc_sys::sys_getuid().unwrap_or(0);
@@ -206,7 +208,13 @@ fn run_process_id_suite() -> bool {
                 crate::serial_println!("[proc-id-test][ASSERT] FAIL: uid != 1000 after setuid");
                 s = false;
             }
-            let _ = proc_sys::sys_setuid(orig_uid);
+            // Dropping euid to 1000 intentionally prevents an unprivileged
+            // setuid(0) restore; the harness restores its creds directly so
+            // later scenarios keep running as root.
+            if let Some(task) = current_task_clone() {
+                task.uid.store(orig_uid as u32, Ordering::Relaxed);
+                task.euid.store(orig_euid as u32, Ordering::Relaxed);
+            }
         }
         Err(e) => {
             crate::serial_println!("[proc-id-test][STEP] setuid(1000) => {:?}", e);
@@ -301,12 +309,13 @@ fn run_process_id_suite() -> bool {
     }
     record("setsid", s, &mut passed, &mut total);
 
-    //  14. setpgid(0, 0) sets pgid to own pid ==========================================================================================
+    //  14. setpgid(0, 0) sets pgid to own pid (EPERM for session leader) ==========================================================================================
     log_section("14. SETPGID(0, 0)");
     let mut s = true;
+    let my_pid = proc_sys::sys_getpid().unwrap_or(0);
+    let my_sid = proc_sys::sys_getsid(0).unwrap_or(0);
     match proc_sys::sys_setpgid(0, 0) {
         Ok(_) => {
-            let my_pid = proc_sys::sys_getpid().unwrap_or(0);
             let my_pgid = proc_sys::sys_getpgid(0).unwrap_or(0);
             crate::serial_println!(
                 "[proc-id-test][STEP] setpgid(0,0): pid={} pgid={}",
@@ -319,6 +328,12 @@ fn run_process_id_suite() -> bool {
                 );
                 s = false;
             }
+        }
+        Err(SyscallError::PermissionDenied) if my_sid == my_pid => {
+            // POSIX: a session leader may not change its process group.
+            crate::serial_println!(
+                "[proc-id-test][STEP] setpgid(0,0) => EPERM (session leader, expected)"
+            );
         }
         Err(e) => {
             crate::serial_println!("[proc-id-test][STEP] setpgid(0,0) => {:?}", e);

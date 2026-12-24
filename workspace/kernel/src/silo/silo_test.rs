@@ -320,7 +320,13 @@ fn run_pure_suite() -> bool {
     );
     check(
         "extract label from /srv path",
-        extract_strate_label("/srv/strate-fs-ramfs/alpha/data").as_deref() == Some("alpha"),
+        extract_strate_label("/srv/strate-fs-ramfs/alpha").as_deref() == Some("alpha"),
+        &mut passed,
+        &mut total,
+    );
+    check(
+        "extract label rejects subpaths",
+        extract_strate_label("/srv/strate-fs-ramfs/alpha/data").is_none(),
         &mut passed,
         &mut total,
     );

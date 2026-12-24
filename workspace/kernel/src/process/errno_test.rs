@@ -317,7 +317,7 @@ fn run_errno_suite() -> bool {
         (SyscallError::InvalidArgument, -22),
         (SyscallError::Pipe, -32),
         (SyscallError::NotImplemented, -38),
-        (SyscallError::NotSupported, -52),
+        (SyscallError::NotSupported, -95),
         (SyscallError::TimedOut, -110),
     ];
     for &(err, expected_raw) in cases {
