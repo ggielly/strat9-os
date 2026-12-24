@@ -380,10 +380,10 @@ impl<P: PageSource, D: Diagnostics> SlabAllocator<P, D> {
         }
 
         let block = unsafe { (*header).free_head };
-        debug_assert!(
-            !block.is_null(),
-            "alloc_block: partial page has null free_head"
-        );
+        if block.is_null() {
+            debug_assert!(false, "alloc_block: partial page has null free_head");
+            return None;
+        }
 
         unsafe {
             (*header).free_head = *(block as *const *mut u8);
@@ -431,7 +431,8 @@ impl<P: PageSource, D: Diagnostics> SlabAllocator<P, D> {
                 });
             }
             if slab_size >= 12 {
-                let canary = unsafe { *(block.add(slab_size - 4) as *const u32) };
+                let cp = unsafe { block.add(slab_size - 4) as *mut u32 };
+                let canary = unsafe { *cp };
                 if canary != SLAB_CANARY {
                     self.diag.canary_overflow(CanaryOverflow {
                         slab_size,
@@ -439,6 +440,10 @@ impl<P: PageSource, D: Diagnostics> SlabAllocator<P, D> {
                         expected: SLAB_CANARY,
                         got: canary,
                     });
+                    // Repair the canary after reporting so a later in-bounds
+                    // free of this freshly allocated block does not trip the
+                    // dealloc assertion on stale corruption.
+                    unsafe { *cp = SLAB_CANARY };
                 }
             }
         }
@@ -759,10 +764,25 @@ mod tests {
             assert_eq!(q, p);
             assert_eq!(a.diag.canary.get(), 1);
             assert_eq!(a.diag.uaf.get(), 0);
-            // Restore the canary so the diagnostic dealloc assertion stays quiet.
-            unsafe { *(q.as_ptr().add(12) as *mut u32) = SLAB_CANARY };
             unsafe { a.dealloc(q, l, &()) };
             unsafe { a.dealloc(keeper, l, &()) };
+        }
+
+        #[test]
+        fn reuse_repairs_reported_canary_corruption() {
+            let mut a = SlabAllocator::new(TestSource::new(), CountingDiag::default());
+            let l = layout(8, 8);
+            let p = unsafe { a.alloc(l, &()) }.unwrap();
+            let keeper = unsafe { a.alloc(l, &()) }.unwrap();
+            unsafe { a.dealloc(p, l, &()) };
+            unsafe { *(p.as_ptr().add(12) as *mut u32) = 0xCAFE_BABE };
+            let q = unsafe { a.alloc(l, &()) }.expect("realloc");
+            assert_eq!(a.diag.canary.get(), 1);
+            // The allocator must have re-stamped the canary; freeing the
+            // reused block must not panic on the stale corruption.
+            unsafe { a.dealloc(q, l, &()) };
+            unsafe { a.dealloc(keeper, l, &()) };
+            assert_eq!(a.stats().pages_live, 0);
         }
     }
 }
