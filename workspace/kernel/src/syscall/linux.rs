@@ -311,6 +311,9 @@ fn install_seccomp_filter(prog_ptr: u64, flags: u64) -> Result<(), SyscallError>
         return Err(SyscallError::InvalidArgument);
     }
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    if task.process.seccomp_strict.load(Ordering::Relaxed) {
+        return Err(SyscallError::InvalidArgument);
+    }
     if !task.process.no_new_privs.load(Ordering::Relaxed) {
         return Err(SyscallError::AccessDenied);
     }
@@ -356,6 +359,15 @@ fn install_seccomp_filter(prog_ptr: u64, flags: u64) -> Result<(), SyscallError>
     Ok(())
 }
 
+fn set_seccomp_strict() -> Result<(), SyscallError> {
+    let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    if !task.process.seccomp_filters.lock().is_empty() {
+        return Err(SyscallError::InvalidArgument);
+    }
+    task.process.seccomp_strict.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
 fn linux_prctl(
     option: u64,
     arg2: u64,
@@ -380,16 +392,22 @@ fn linux_prctl(
                 0
             })
         }
-        labi::PR_SET_SECCOMP => {
-            if arg2 != labi::SECCOMP_MODE_FILTER {
-                return Err(SyscallError::InvalidArgument);
+        labi::PR_SET_SECCOMP => match arg2 {
+            labi::SECCOMP_MODE_FILTER => {
+                install_seccomp_filter(arg3, 0)?;
+                Ok(0)
             }
-            install_seccomp_filter(arg3, 0)?;
-            Ok(0)
-        }
+            labi::SECCOMP_MODE_STRICT => {
+                set_seccomp_strict()?;
+                Ok(0)
+            }
+            _ => Err(SyscallError::InvalidArgument),
+        },
         labi::PR_GET_SECCOMP => {
             let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-            let mode = if task.process.seccomp_filters.lock().is_empty() {
+            let mode = if task.process.seccomp_strict.load(Ordering::Relaxed) {
+                1
+            } else if task.process.seccomp_filters.lock().is_empty() {
                 0
             } else {
                 2
@@ -406,7 +424,13 @@ fn linux_seccomp(operation: u64, flags: u64, args: u64) -> Result<u64, SyscallEr
             install_seccomp_filter(args, flags)?;
             Ok(0)
         }
-        labi::SECCOMP_SET_MODE_STRICT => Err(SyscallError::NotSupported),
+        labi::SECCOMP_SET_MODE_STRICT => {
+            if flags != 0 {
+                return Err(SyscallError::InvalidArgument);
+            }
+            set_seccomp_strict()?;
+            Ok(0)
+        }
         labi::SECCOMP_GET_ACTION_AVAIL => {
             if flags != 0 || args == 0 {
                 return Err(SyscallError::InvalidArgument);
@@ -419,6 +443,9 @@ fn linux_seccomp(operation: u64, flags: u64, args: u64) -> Result<u64, SyscallEr
             match action {
                 labi::SECCOMP_RET_ALLOW
                 | labi::SECCOMP_RET_ERRNO
+                | labi::SECCOMP_RET_TRAP
+                | labi::SECCOMP_RET_TRACE
+                | labi::SECCOMP_RET_USER_NOTIF
                 | labi::SECCOMP_RET_KILL_PROCESS
                 | labi::SECCOMP_RET_KILL_THREAD
                 | labi::SECCOMP_RET_LOG => Ok(0),

@@ -124,6 +124,8 @@ pub struct Process {
     pub no_new_privs: AtomicBool,
     /// Installed classic BPF seccomp filters as raw `sock_filter` byte programs.
     pub seccomp_filters: SpinLock<Vec<Vec<u8>>>,
+    /// Legacy `SECCOMP_MODE_STRICT` flag.
+    pub seccomp_strict: AtomicBool,
 }
 
 impl Process {
@@ -149,6 +151,7 @@ impl Process {
             linux_io_urings: SpinLock::new(crate::process::linux_io_uring::LinuxIoUringTable::new()),
             no_new_privs: AtomicBool::new(false),
             seccomp_filters: SpinLock::new(Vec::new()),
+            seccomp_strict: AtomicBool::new(false),
         }
     }
 

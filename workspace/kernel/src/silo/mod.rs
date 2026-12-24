@@ -2128,34 +2128,57 @@ pub fn current_namespace_flags() -> u64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SeccompDecision {
     Allow,
+    Trace,
+    UserNotif,
     Errno(u16),
+    Trap,
     Kill,
 }
 
 impl SeccompDecision {
+    fn rank(self) -> u8 {
+        match self {
+            Self::Allow => 0,
+            Self::Trace => 1,
+            Self::UserNotif => 2,
+            Self::Errno(_) => 3,
+            Self::Trap => 4,
+            Self::Kill => 5,
+        }
+    }
+
     fn combine(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Kill, _) | (_, Self::Kill) => Self::Kill,
-            (Self::Errno(errno), _) => Self::Errno(errno),
-            (_, Self::Errno(errno)) => Self::Errno(errno),
-            _ => Self::Allow,
+        if other.rank() > self.rank() {
+            other
+        } else {
+            self
         }
     }
 }
 
-/// Enforce the current silo's seccomp policy and any loaded seccomp BPF
-/// filters for a Linux syscall.
+/// Enforce the current silo's seccomp policy, legacy strict mode and any
+/// loaded seccomp BPF filters for a Linux syscall.
 ///
 /// Returns `Ok(None)` when the syscall may proceed, `Ok(Some(value))` when the
-/// syscall must return `value` directly (negative errno or zero for
-/// `SECCOMP_RET_ERRNO`), and `Err(EPERM)` after queuing `SIGSYS` for kill
-/// actions.
+/// syscall must return `value` directly (negative errno or zero), and
+/// `Err(EPERM)` after queuing a fatal signal for kill/trap/strict actions.
+/// `TRACE` and `USER_NOTIF` have no tracer/listener support and fail closed
+/// with `ENOSYS`.
 pub fn enforce_seccomp_current(
     frame: &crate::syscall::SyscallFrame,
 ) -> Result<Option<u64>, SyscallError> {
     let Some(task) = current_task_clone() else {
         return Ok(None);
     };
+    if task
+        .process
+        .seccomp_strict
+        .load(core::sync::atomic::Ordering::Relaxed)
+        && !strat9_abi::linux::seccomp_strict_allows_syscall(frame.rax)
+    {
+        let _ = crate::process::send_signal(task.id, crate::process::Signal::SIGKILL);
+        return Err(SyscallError::PermissionDenied);
+    }
     let mut decision = SeccompDecision::Allow;
     {
         let mgr = SILO_MANAGER.lock();
@@ -2196,6 +2219,11 @@ pub fn enforce_seccomp_current(
                     Some(strat9_abi::linux::SeccompVerdict::Errno(errno)) => {
                         SeccompDecision::Errno(errno)
                     }
+                    Some(strat9_abi::linux::SeccompVerdict::Trap) => SeccompDecision::Trap,
+                    Some(strat9_abi::linux::SeccompVerdict::Trace) => SeccompDecision::Trace,
+                    Some(strat9_abi::linux::SeccompVerdict::UserNotif) => {
+                        SeccompDecision::UserNotif
+                    }
                     Some(strat9_abi::linux::SeccompVerdict::Kill) | None => SeccompDecision::Kill,
                 };
                 decision = decision.combine(filter_decision);
@@ -2204,6 +2232,9 @@ pub fn enforce_seccomp_current(
     }
     match decision {
         SeccompDecision::Allow => Ok(None),
+        SeccompDecision::Trace | SeccompDecision::UserNotif => {
+            Ok(Some(SyscallError::NotImplemented.to_raw()))
+        }
         SeccompDecision::Errno(errno) => {
             if errno == 0 {
                 Ok(Some(0))
@@ -2211,7 +2242,7 @@ pub fn enforce_seccomp_current(
                 Ok(Some((-(errno as i64)) as u64))
             }
         }
-        SeccompDecision::Kill => {
+        SeccompDecision::Trap | SeccompDecision::Kill => {
             let _ = crate::process::send_signal(task.id, crate::process::Signal::SIGSYS);
             Err(SyscallError::PermissionDenied)
         }
