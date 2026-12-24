@@ -46,7 +46,7 @@ pub fn unix_wait_queue() -> &'static WaitQueue {
     &UNIX_EVENT_WAITERS
 }
 
-fn unix_wake_waiters() {
+pub(crate) fn unix_wake_waiters() {
     let _ = UNIX_EVENT_WAITERS.wake_all();
 }
 

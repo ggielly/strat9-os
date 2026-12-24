@@ -428,14 +428,6 @@ pub fn enforce_path_for_current_task(
     if silo.sandboxed {
         return Err(SyscallError::PermissionDenied);
     }
-    // A silo with its own network namespace has no host `/net` view until a
-    // per-namespace network backend is mounted: fail closed rather than
-    // exposing the host network stack.
-    if silo.namespace_flags & strat9_abi::data::SiloLaunch::NS_FLAG_NET != 0
-        && (path == "/net" || path.starts_with("/net/"))
-    {
-        return Err(SyscallError::NetworkUnreachable);
-    }
     if silo.unveil_rules.is_empty() {
         return Ok(());
     }
@@ -4431,8 +4423,8 @@ fn request_silo_task_termination(tasks: &HVec<TaskId, 64>, force_kill: bool) {
 
 /// Admit descendants before publication, preserving silo limits and affinity.
 /// Keeping the registry lock through publication prevents stop racing admission.
-/// Selftest helper: create a running silo with a time namespace and map an
-/// already-created task into it.
+/// Selftest helper: create a running silo with time, user and network
+/// namespaces and map an already-created task into it.
 #[cfg(feature = "selftest")]
 pub fn test_attach_task_time_namespace(
     task: &Arc<Task>,
@@ -4456,7 +4448,8 @@ pub fn test_attach_task_time_namespace(
     let id = mgr.create_silo(&cfg)?;
     let silo = mgr.get_mut(id.sid)?;
     silo.state = SiloState::Running;
-    let mut namespace_flags = strat9_abi::data::SiloLaunch::NS_FLAG_TIME;
+    let mut namespace_flags =
+        strat9_abi::data::SiloLaunch::NS_FLAG_TIME | strat9_abi::data::SiloLaunch::NS_FLAG_NET;
     if !uid_map.is_empty() || !gid_map.is_empty() {
         namespace_flags |= strat9_abi::data::SiloLaunch::NS_FLAG_USER;
     }

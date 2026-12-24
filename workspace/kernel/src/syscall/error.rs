@@ -108,6 +108,8 @@ pub enum SyscallError {
     NotConnected = -107,
     #[error("Connection refused")]
     ConnectionRefused = -111,
+    #[error("Address already in use")]
+    AddrInUse = -98,
 }
 
 impl SyscallError {
@@ -169,6 +171,7 @@ impl SyscallError {
             SyscallError::NetworkUnreachable => "ENETUNREACH",
             SyscallError::NotConnected => "ENOTCONN",
             SyscallError::ConnectionRefused => "ECONNREFUSED",
+            SyscallError::AddrInUse => "EADDRINUSE",
         }
     }
 }

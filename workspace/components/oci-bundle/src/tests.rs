@@ -114,6 +114,17 @@ fn rejects_bad_shapes() {
     )
     .unwrap();
     assert_eq!(all_ns.namespaces.len(), 8);
+    assert!(all_ns.namespaces.iter().any(|ns| ns == "network"));
+    let with_net = parse_config(
+        br#"{
+            "root": {"path": "rootfs"},
+            "process": {"args": ["/x"]},
+            "linux": {"namespaces": [{"type": "network"}]}
+        }"#,
+    )
+    .unwrap();
+    let plan = compile(&with_net, "net-ns", "/b").unwrap();
+    assert_eq!(plan.namespaces, vec![String::from("network")]);
     assert!(matches!(
         parse_config(br#"{"process": {"args": ["/x"], "env": [1]}}"#),
         Err(OciError::Invalid(_))
