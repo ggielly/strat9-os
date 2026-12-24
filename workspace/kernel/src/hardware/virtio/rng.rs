@@ -51,6 +51,7 @@ struct Virtqueue {
     entropy_phys: u64,
     free: Vec<u16>,
     last_used_idx: u16,
+    poisoned: bool,
 }
 
 unsafe impl Send for Virtqueue {}
@@ -127,12 +128,18 @@ impl VirtioRng {
 
     /// Reads entropy.
     pub fn read_entropy(&self, buf: &mut [u8]) -> Result<usize, &'static str> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         // The entropy buffer is a single 4 KiB frame : a longer descriptor
         // would make the device DMA past it into adjacent physical memory.
         if buf.len() > 4096 {
             return Err("Entropy request too large");
         }
         let mut queue = self.queue.lock();
+        if queue.poisoned {
+            return Err("VirtIO RNG queue poisoned");
+        }
 
         if queue.free.is_empty() {
             return Err("No free descriptors");
@@ -141,15 +148,20 @@ impl VirtioRng {
 
         unsafe {
             let desc = &mut *queue.desc.add(desc_idx as usize);
-            desc.addr = Le::<u64>::from_ne(queue.entropy_phys);
-            desc.len = Le::<u32>::from_ne(buf.len() as u32);
-            desc.flags = Le::<u16>::from_ne(1u16);
-            desc.next = Le::<u16>::from_ne(0u16);
+            core::ptr::write_volatile(&mut desc.addr, Le::<u64>::from_ne(queue.entropy_phys));
+            core::ptr::write_volatile(&mut desc.len, Le::<u32>::from_ne(buf.len() as u32));
+            // Descriptor is device-writable (VIRTQ_DESC_F_WRITE = 2).
+            core::ptr::write_volatile(&mut desc.flags, Le::<u16>::from_ne(2u16));
+            core::ptr::write_volatile(&mut desc.next, Le::<u16>::from_ne(0u16));
 
             let avail = &mut *queue.avail;
-            let idx = avail.idx.to_ne() as usize % VIRTIO_RING_SIZE;
-            avail.ring[idx] = Le::<u16>::from_ne(desc_idx);
-            avail.idx = Le::<u16>::from_ne(avail.idx.to_ne().wrapping_add(1));
+            let idx = core::ptr::read_volatile(&avail.idx).to_ne() as usize % VIRTIO_RING_SIZE;
+            core::ptr::write_volatile(&mut avail.ring[idx], Le::<u16>::from_ne(desc_idx));
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            core::ptr::write_volatile(
+                &mut avail.idx,
+                Le::<u16>::from_ne(core::ptr::read_volatile(&avail.idx).to_ne().wrapping_add(1)),
+            );
         }
 
         self.device.notify_queue(0);
@@ -158,31 +170,28 @@ impl VirtioRng {
         loop {
             unsafe {
                 let used = &*queue.used;
-                if queue.last_used_idx != used.idx.to_ne() {
+                if queue.last_used_idx != core::ptr::read_volatile(&used.idx).to_ne() {
                     let idx = queue.last_used_idx as usize % VIRTIO_RING_SIZE;
-                    let elem = used.ring[idx];
-
-                    if elem.len.to_ne() as usize <= buf.len() {
-                        core::ptr::copy_nonoverlapping(
-                            queue.entropy_virt,
-                            buf.as_mut_ptr(),
-                            elem.len.to_ne() as usize,
-                        );
-                        queue.free.push(desc_idx);
-                        queue.last_used_idx = queue.last_used_idx.wrapping_add(1);
-                        return Ok(elem.len.to_ne() as usize);
-                    }
-
-                    queue.free.push(desc_idx);
+                    let elem = core::ptr::read_volatile(&used.ring[idx]);
                     queue.last_used_idx = queue.last_used_idx.wrapping_add(1);
-                    return Err("Invalid entropy length");
+                    if elem.id.to_ne() as u16 != desc_idx {
+                        continue;
+                    }
+                    let len = elem.len.to_ne() as usize;
+                    if len > buf.len() {
+                        queue.poisoned = true;
+                        return Err("Invalid entropy length");
+                    }
+                    core::ptr::copy_nonoverlapping(queue.entropy_virt, buf.as_mut_ptr(), len);
+                    queue.free.push(desc_idx);
+                    return Ok(len);
                 }
             }
             spins += 1;
             if spins >= 10_000_000 {
-                // Recycle the descriptor so a stuck device does not drain
-                // the queue permanently.
-                queue.free.push(desc_idx);
+                // The device may still DMA into the shared entropy frame:
+                // stop reusing the queue instead of racing the device.
+                queue.poisoned = true;
                 return Err("VirtIO RNG timeout");
             }
             core::hint::spin_loop();
@@ -292,6 +301,7 @@ impl Virtqueue {
                 entropy_phys,
                 free,
                 last_used_idx: 0,
+                poisoned: false,
             })
         }
     }

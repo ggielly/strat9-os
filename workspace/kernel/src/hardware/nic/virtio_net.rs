@@ -44,7 +44,7 @@ use crate::{
     sync::{FixedQueue, SpinLock},
 };
 use alloc::sync::Arc;
-use core::{mem, ptr};
+use core::{mem, ptr, sync::atomic::Ordering};
 use endian_num::Le;
 use net_core::{NetError, NetworkDevice};
 use spin::RwLock as SpinRwLock;
@@ -114,8 +114,8 @@ pub struct VirtioNetDevice {
     hdr_size: usize,
     /// Physical -> device address translator (identity when IOMMU is off).
     dma: DmaMapper,
-    pub rx_frames: SpinLock<FixedQueue<(PhysFrame, u8, u64), RX_FRAME_TRACK_CAPACITY>>,
-    tx_frames: SpinLock<FixedQueue<(PhysFrame, u8, u64), TX_FRAME_TRACK_CAPACITY>>,
+    pub rx_frames: SpinLock<FixedQueue<(PhysFrame, u8, u64, u16), RX_FRAME_TRACK_CAPACITY>>,
+    tx_frames: SpinLock<FixedQueue<(PhysFrame, u8, u64, u16), TX_FRAME_TRACK_CAPACITY>>,
     /// Completed TX buffers, reused instead of freeing/reallocating.
     tx_pool: SpinLock<FixedQueue<(PhysFrame, u8, u64), TX_FRAME_TRACK_CAPACITY>>,
 }
@@ -201,8 +201,8 @@ impl VirtioNetDevice {
         }
 
         // Setup queues with device
-        device.setup_queue(0, &rx_queue);
-        device.setup_queue(1, &tx_queue);
+        device.setup_queue(0, &rx_queue)?;
+        device.setup_queue(1, &tx_queue)?;
 
         // Read MAC address from device config space
         // For legacy devices, MAC is at offset 20 + 0
@@ -280,15 +280,14 @@ impl VirtioNetDevice {
 
             // Add buffer to RX queue (device Writable)
             match rx_queue.add_buffer(&[(dev_addr, buf_size as u32, true)]) {
-                Ok(_) => {
+                Ok(token) => {
                     if rx_frames
-                        .push_back((buf_frame, buf_order, dev_addr))
+                        .push_back((buf_frame, buf_order, dev_addr, token))
                         .is_err()
                     {
-                        self.dma.release(dev_addr, buf_size);
-                        crate::sync::with_irqs_disabled(|token| {
-                            memory::free_phys_contiguous(token, buf_frame, buf_order);
-                        });
+                        // The descriptor was published to the device; freeing
+                        // the buffer would risk DMA into recycled memory.
+                        log::warn!("[vtnet] RX tracking queue full; leaking one buffer");
                         break;
                     }
                     added += 1;
@@ -326,9 +325,9 @@ impl VirtioNetDevice {
     ) {
         let buf_size = self.hdr_size + net::MTU;
         match rx_queue.add_buffer(&[(dev_addr, buf_size as u32, true)]) {
-            Ok(_) => {
+            Ok(token) => {
                 let mut frames = self.rx_frames.lock();
-                if frames.push_back((frame, order, dev_addr)).is_err() {
+                if frames.push_back((frame, order, dev_addr, token)).is_err() {
                     // The buffer is already published to the device; freeing
                     // it would let the device DMA into reused memory.  Leak
                     // it instead (unreachable with equal capacities).
@@ -389,23 +388,31 @@ impl NetworkDevice for VirtioNetDevice {
         let hdr_size = self.hdr_size;
         let (token, len) = rx_queue.get_used().ok_or(NetError::NoPacket)?;
 
-        let _desc_index = token as usize;
-        let _desc_table = rx_queue.desc_area(); // Physical address
-
-        let (frame, order, dev_addr) = self
-            .rx_frames
-            .lock()
-            .pop_front()
-            .ok_or(NetError::NotReady)?;
+        let (frame, order, dev_addr, _) = {
+            let mut frames = self.rx_frames.lock();
+            match frames.remove_first_where(|entry| entry.3 == token) {
+                Some(entry) => entry,
+                None => {
+                    log::error!("[vtnet] RX completion for unknown token {}", token);
+                    return Err(NetError::NotReady);
+                }
+            }
+        };
 
         let buf_addr = frame.start_address.as_u64();
         let virt_addr = crate::memory::phys_to_virt(buf_addr);
 
-        let header_ptr = virt_addr as *const VirtioNetHeader;
-        let data_ptr = (virt_addr + hdr_size as u64) as *const u8;
+        let max_packet = self.hdr_size + net::MTU;
+        if (len as usize) > max_packet || (len as usize) < hdr_size {
+            log::warn!("[vtnet] RX length {} outside [{}..={}]", len, hdr_size, max_packet);
+            self.recycle_rx_frame(rx_queue, frame, order, dev_addr);
+            return Err(NetError::NotReady);
+        }
 
-        let header = unsafe { ptr::read(header_ptr) };
-        let packet_len = (len as usize).saturating_sub(hdr_size);
+        let data_ptr = (virt_addr + hdr_size as u64) as *const u8;
+        let header = unsafe { ptr::read_volatile(virt_addr as *const VirtioNetHeader) };
+
+        let packet_len = (len as usize) - hdr_size;
 
         log::trace!(
             "[vtnet] rx: token={} len={} pkt={} flags={}",
@@ -474,17 +481,22 @@ impl NetworkDevice for VirtioNetDevice {
 
         // Write header
         unsafe {
-            ptr::write(header_ptr, VirtioNetHeader::default());
+            ptr::write_volatile(header_ptr, VirtioNetHeader::default());
             ptr::copy_nonoverlapping(buf.as_ptr(), data_ptr, buf.len());
+            core::sync::atomic::fence(Ordering::Release);
         }
 
         // Submit to TX queue
         let mut tx_queue = self.tx_queue.lock();
 
-        // Reclaim completed TX buffers before submitting.  The used ring is
-        // FIFO, so frames are recycled in submission order into `tx_pool`.
-        while tx_queue.get_used().is_some() {
-            if let Some((frame, order, mapped)) = self.tx_frames.lock().pop_front() {
+        // Reclaim completed TX buffers before submitting. Match by the used
+        // descriptor head token: completions may be out of order.
+        while let Some((token, _)) = tx_queue.get_used() {
+            let frame = self
+                .tx_frames
+                .lock()
+                .remove_first_where(|entry| entry.3 == token);
+            if let Some((frame, order, mapped, _)) = frame {
                 if self
                     .tx_pool
                     .lock()
@@ -496,10 +508,12 @@ impl NetworkDevice for VirtioNetDevice {
                         memory::free_phys_contiguous(token, frame, order);
                     });
                 }
+            } else {
+                log::warn!("[vtnet] TX completion for unknown token {}", token);
             }
         }
 
-        let _head = match tx_queue.add_buffer(&[(dev_addr, buf_size as u32, false)]) {
+        let head = match tx_queue.add_buffer(&[(dev_addr, buf_size as u32, false)]) {
             Ok(head) => head,
             Err(_) => {
                 self.release_tx_frame(buf_frame, buf_order, dev_addr);
@@ -510,7 +524,7 @@ impl NetworkDevice for VirtioNetDevice {
         if self
             .tx_frames
             .lock()
-            .push_back((buf_frame, buf_order, dev_addr))
+            .push_back((buf_frame, buf_order, dev_addr, head))
             .is_err()
         {
             // Should be unreachable: `tx_frames` has the same capacity as the
