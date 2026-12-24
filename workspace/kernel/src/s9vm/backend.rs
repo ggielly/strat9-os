@@ -461,7 +461,15 @@ impl HwVcpu {
         }
     }
 
-    /// Enables or disables hardware APICv on the next VT-x configuration.
+    /// Sets the guest TSC offset applied by hardware on the next configuration.
+pub fn set_tsc_offset(&mut self, offset: u64) {
+    match self {
+        Self::Vmx(v) => v.set_tsc_offset(offset),
+        Self::Svm(s) => s.vcpu.set_tsc_offset(offset),
+    }
+}
+
+/// Enables or disables hardware APICv on the next VT-x configuration.
     pub fn set_apicv_hw(&mut self, enabled: bool, apic_id: u8) {
         match self {
             Self::Vmx(v) => v.set_apicv_hw(enabled, apic_id),

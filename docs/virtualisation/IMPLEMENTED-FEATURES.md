@@ -131,6 +131,13 @@
   l'AP, HLT absorbé par le noyau et réveil de l'AP autonome par un IPI fixe
   matériel du BSP livré dans l'APIC de l'AP cible (`s9vm_smp_ipi`), avec
   reprise de la boucle de runs autonome.
+- **Offset TSC par vCPU** : champ `tsc_offset` (64 bits, complément à deux)
+  par vCPU, programmé dans `VMCS.TSC_OFFSET` (VT-x) et `VMCB.TSC_OFFSET`
+  (AMD-V) à chaque configuration matérielle, préservé dans les snapshots
+  (format v4) et réglable via `vm::set_vcpu_tsc_offset` /
+  `SYS_VMM_SET_VCPU_TSC_OFFSET` (604, handle VCPU avec permission d'écriture).
+  Permet de décaler l'horloge timestamp guest pour la migration/reprise sans
+  changer le TSC hôte.
 - **Activation matérielle VMX de l'APICv** : nouveau planificateur pur
   `s9vm/apicv_vmx.rs` traduisant les capacités VT-x et les masques de contrôles
   autorisés en bits secondaires (`APIC_REGISTER_VIRTUALIZATION`,
@@ -169,10 +176,11 @@
   SMP/NMI, état complet du scheduler autonome AP (`AutoSchedSnapshot` :
   état, compteurs), état APICv par vCPU (`ApicvSnapshot` : page APIC
   virtuelle 4 Kio, descripteur posted-interrupt 64 o, bitmap EOI-exit,
-  compteur de vecteurs livrés) et indicateur d'activation APICv VMX,
-  régions mémoire invité, blobs d'état de dispositifs et état IOMMU
-  complet). Encodage canonique little-endian versionné (magic `S9VMSNAP`,
-  version 3, compteurs bornés, longueurs vérifiées, checksum FNV-1a final) et
+  compteur de vecteurs livrés), indicateur d'activation APICv VMX et offset
+  TSC par vCPU, régions mémoire invité, blobs d'état de dispositifs et état
+  IOMMU complet). Encodage canonique little-endian versionné (magic
+  `S9VMSNAP`, version 4, compteurs bornés, longueurs vérifiées, checksum
+  FNV-1a final) et
   décodage validant l'intégralité du flux sans panique (erreurs typées :
   magie, version, checksum, troncature, limites, valeur invalide, octets
   résiduels). `apic.rs` expose `snapshot`/`from_snapshot` ; les dispositifs

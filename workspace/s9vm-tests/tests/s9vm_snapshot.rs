@@ -80,6 +80,7 @@ fn sample_snapshot() -> WorldSnapshot {
                 auto_sched: AutoSched::disabled().snapshot(),
                 apicv: apicv0.snapshot(),
                 apicv_hw: true,
+                tsc_offset: 0x1000_0000_0000,
             },
             VcpuSnapshot {
                 id: 12,
@@ -99,6 +100,7 @@ fn sample_snapshot() -> WorldSnapshot {
                 auto_sched: auto1.snapshot(),
                 apicv: Apicv::new(1).snapshot(),
                 apicv_hw: false,
+                tsc_offset: (-4096i64) as u64,
             },
         ],
         memory: vec![
@@ -211,6 +213,8 @@ fn full_snapshot_roundtrips_all_state() {
     assert_eq!(restored_apicv, Apicv::from_snapshot(&snapshot.vcpus[0].apicv));
     let restored_auto = AutoSched::from_snapshot(&decoded.vcpus[1].auto_sched);
     assert_eq!(restored_auto.state(), AutoApState::Halted);
+    assert_eq!(decoded.vcpus[0].tsc_offset, 0x1000_0000_0000);
+    assert_eq!(decoded.vcpus[1].tsc_offset, (-4096i64) as u64);
 }
 
 #[test]
