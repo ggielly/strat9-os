@@ -274,6 +274,21 @@ fn topology_leaf_1f_matches_leaf_0b() {
 }
 
 #[test]
+fn topology_core_count_is_not_clamped_to_the_leaf1_byte() {
+    let mut policy = CpuidPolicy::new();
+    policy.cores = 16;
+    policy.threads = 16;
+    assert_eq!(policy.logical_processors(), 0xFF);
+    assert_eq!(policy.leaf(0x0000_0001, 0)[1] >> 16 & 0xFF, 0xFF);
+    assert_eq!(policy.leaf(0x0000_000B, 1)[1], 256);
+    assert_eq!(policy.leaf(0x0000_001F, 1)[1], 256);
+    policy.cores = u32::MAX;
+    policy.threads = u32::MAX;
+    assert_eq!(policy.leaf(0x0000_000B, 0)[1], 0xFFFF);
+    assert_eq!(policy.leaf(0x0000_000B, 1)[1], 0xFFFF);
+}
+
+#[test]
 fn topology_counts_are_configurable_and_never_zero() {
     let mut policy = CpuidPolicy::new();
     policy.cores = 3;

@@ -674,9 +674,17 @@ impl CpuidPolicy {
         match subleaf {
             // SMT level: `threads` logical processors sharing this core.
             // `EBX[15:0]` is the count; the upper bits are reserved.
-            0 => [0, self.threads.max(1) & 0xFFFF, 1 << 8, 0],
+            0 => [0, self.threads.max(1).min(0xFFFF), 1 << 8, 0],
             // Core level: `cores * threads` logical processors in the package.
-            1 => [1, self.logical_processors(), 2 << 8, 0],
+            1 => [
+                1,
+                self.cores
+                    .max(1)
+                    .saturating_mul(self.threads.max(1))
+                    .min(0xFFFF),
+                2 << 8,
+                0,
+            ],
             // Invalid level type terminates the enumeration.
             _ => [0; 4],
         }
