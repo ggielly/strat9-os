@@ -64,7 +64,8 @@ Async I/O: `io_uring_setup` (425), `io_uring_enter` (426) and
 WRITEV/FSYNC/CLOSE/POLL_ADD/SENDMSG/RECVMSG/SEND/RECV completions, queued
 TIMEOUT/LINK_TIMEOUT and ACCEPT/CONNECT/OPENAT/OPENAT2/STATX/ASYNC_CANCEL
 opcodes, linked SQE chains, an async retry queue (`IOSQE_ASYNC` and blocked
-ops), cooperative SQPOLL and software IOPOLL (`GETEVENTS` reaping).
+ops), dedicated-kthread SQPOLL (with `SQ_AFF` affinity and idle/wakeup) and
+software IOPOLL (`GETEVENTS` reaping).
 Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket/raw), `bind`,
 `connect`, `listen`, `accept`, `accept4`, `sendto`, `recvfrom`, `socketpair`
 (AF_UNIX stream/dgram/seqpacket, in-memory queues), `sendmsg`, `recvmsg`,
@@ -260,15 +261,17 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket/raw), `b
   `IORING_OP_LINK_TIMEOUT` (expiry cancels the target with `-ECANCELED` and
   delivers `-ETIME` on the timeout; early completion cancels the timeout with
   `-ECANCELED`). Requests that would block are parked in a per-ring async queue
-  and retried by `io_uring_enter` waits, the post-switch deferred worker, and
-  for `IORING_SETUP_SQPOLL` rings by a cooperative syscall-entry driver that
-  consumes SQEs without requiring `enter`; SQPOLL idle expiry sets
-  `IORING_SQ_NEED_WAKEUP` and is cleared by `IORING_ENTER_SQ_WAKEUP`.
-  `IORING_SETUP_IOPOLL` is software-emulated: completions are held and reaped
-  on `io_uring_enter` with `IORING_ENTER_GETEVENTS` (no hardware polled block
-  I/O). SQPOLL uses the task's kernel context rather than a dedicated polling
-  kthread; `IORING_SETUP_SQ_AFF` is validated (requires SQPOLL and an online
-  `sq_thread_cpu`, echoed in params) though no dedicated kthread is pinned.
+  and retried by `io_uring_enter` waits and the post-switch deferred worker.
+  `IORING_SETUP_SQPOLL` spawns a dedicated kernel polling thread that borrows
+  the owner's address space/fd table, consumes posted SQEs and retries pending
+  async requests without requiring `enter`. `IORING_SETUP_SQ_AFF` requires
+  SQPOLL and an online `sq_thread_cpu` (echoed in params) and pins the thread
+  through the scheduler affinity mask/home CPU; after `sq_thread_idle` ms
+  without SQ or pending work the thread sets `IORING_SQ_NEED_WAKEUP` and
+  blocks on its wake queue until `IORING_ENTER_SQ_WAKEUP` kicks it or the ring
+  is closed. `IORING_SETUP_IOPOLL` is software-emulated: completions are held
+  and reaped on `io_uring_enter` with `IORING_ENTER_GETEVENTS` (no hardware
+  polled block I/O).
   Registered buffers support `IORING_OP_READ_FIXED`/`WRITE_FIXED` with bounds
   checks against the registered iovec; registered files support
   `IOSQE_FIXED_FILE`, sparse `-1` slots and `IORING_REGISTER_FILES_UPDATE`
@@ -302,9 +305,9 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket/raw), `b
   soft-link failure cancellation) and across submission batches where the
   drain waits on a timeout parked by an earlier `io_uring_enter`;
   `SPLICE_F_FD_IN_FIXED` is covered by the selftest.
-- **Known remaining gaps**: hardware polled I/O and a dedicated SQPOLL kthread.
-  SPLICE page-level zero-copy is not applicable to the in-memory byte-array
-  VFS; `SPLICE_F_MOVE` follows Linux's post-2.6.21 hint semantics.
+- **Known remaining gaps**: hardware polled I/O (software-emulated IOPOLL
+  only). SPLICE page-level zero-copy is not applicable to the in-memory
+  byte-array VFS; `SPLICE_F_MOVE` follows Linux's post-2.6.21 hint semantics.
 
 ## Container namespace (per silo)
 
@@ -386,8 +389,9 @@ normal `[[silos.strates]]` binary.
   utsname bytes), `getuid`, `rseq` register/busy/unregister, `statx`,
   `openat2` (including `RESOLVE_BENEATH`), `io_uring` setup/enter/register
   with POLL_ADD/SENDMSG/RECVMSG/TIMEOUT/OPENAT/ACCEPT/CONNECT, `IOSQE_ASYNC`,
-  linked `LINK_TIMEOUT` (expiry and early-cancel paths), SQPOLL auto-submit and
-  wakeup, IOPOLL `GETEVENTS` reaping, fixed buffer/file ops with
+  linked `LINK_TIMEOUT` (expiry and early-cancel paths), dedicated SQPOLL
+  kthread auto-submit, idle `NEED_WAKEUP` and `SQ_WAKEUP` wakeup, IOPOLL
+  `GETEVENTS` reaping, fixed buffer/file ops with
   `IOSQE_FIXED_FILE` + `REGISTER_FILES_UPDATE`, `IOSQE_IO_DRAIN` barrier and
   interface/route control files (`/net/ifaces/eth0/addr|up`,
   `/net/routes/default|table`) with local routed TCP/UDP, `SQ_AFF` validation,
