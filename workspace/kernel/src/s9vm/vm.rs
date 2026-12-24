@@ -5333,6 +5333,7 @@ pub fn export_snapshot(world_id: u64) -> Option<Vec<u8>> {
             data: runtime.machine.devices().snapshot_state(),
         });
     }
+    snapshot.iommu = world.iommu.snapshot();
     snapshot.encode().ok()
 }
 
@@ -5356,6 +5357,8 @@ pub fn restore_snapshot(world_id: u64, bytes: &[u8]) -> Result<u32, SnapshotRest
     {
         return Err(SnapshotRestoreError::NotStopped);
     }
+    let restored_iommu = IommuModel::from_snapshot(&snapshot.iommu)
+        .map_err(|_| SnapshotRestoreError::LayoutMismatch)?;
     if world.vcpus.len() != snapshot.vcpus.len() {
         return Err(SnapshotRestoreError::LayoutMismatch);
     }
@@ -5439,6 +5442,11 @@ pub fn restore_snapshot(world_id: u64, bytes: &[u8]) -> Result<u32, SnapshotRest
             }
         }
     }
+    // Apply the complete IOMMU model state (domains, mappings, context
+    // bindings, passthrough devices and counters).
+    world.iommu = restored_iommu;
+    world.iommu_devices.clear();
+    world.iommu_generation = world.iommu_generation.saturating_add(1);
     // Apply name and command line.
     let name_len = snapshot.name.len().min(NAME_MAX);
     world.record.name = [0u8; NAME_MAX];

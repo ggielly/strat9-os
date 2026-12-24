@@ -29,7 +29,7 @@
 //! The model implements a single stream echo service on host port 1024: a
 //! well-formed `RW` stream packet sent on TX gets an echoed `RW` response
 //! queued on RX with source and destination swapped.
-use alloc::collections::VecDeque;
+use alloc::{collections::VecDeque, vec::Vec};
 
 use super::virtio::{
     apply_status, DeviceFeatures, QueueBudget, QueueMemory, QueueNotify, QueueState, SplitQueue,
@@ -252,6 +252,58 @@ impl VirtioVsock {
     /// Number of RX packets delivered to the guest.
     pub const fn responses(&self) -> u32 {
         self.responses
+    }
+
+    /// Serialises counters and pending RX packets.
+    pub fn snapshot_state(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&self.requests.to_le_bytes());
+        out.extend_from_slice(&self.responses.to_le_bytes());
+        out.extend_from_slice(&(self.pending_rx.len() as u32).to_le_bytes());
+        for packet in &self.pending_rx {
+            out.extend_from_slice(&(packet.len() as u32).to_le_bytes());
+            out.extend_from_slice(packet);
+        }
+        out
+    }
+
+    /// Restores the state produced by [`Self::snapshot_state`].
+    pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
+        if bytes.len() < 12 {
+            return false;
+        }
+        let requests = u32::from_le_bytes(bytes[0..4].try_into().unwrap_or([0; 4]));
+        let responses = u32::from_le_bytes(bytes[4..8].try_into().unwrap_or([0; 4]));
+        let count =
+            u32::from_le_bytes(bytes[8..12].try_into().unwrap_or([0; 4])) as usize;
+        if count > MAX_PENDING_RX {
+            return false;
+        }
+        let mut cursor = 12usize;
+        let mut pending = VecDeque::new();
+        for _ in 0..count {
+            if cursor + 4 > bytes.len() {
+                return false;
+            }
+            let len =
+                u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
+            cursor += 4;
+            let Some(end) = cursor.checked_add(len) else {
+                return false;
+            };
+            if len > HEADER_SIZE + MAX_PAYLOAD || end > bytes.len() {
+                return false;
+            }
+            pending.push_back(bytes[cursor..end].to_vec());
+            cursor = end;
+        }
+        if cursor != bytes.len() {
+            return false;
+        }
+        self.requests = requests;
+        self.responses = responses;
+        self.pending_rx = pending;
+        true
     }
 
     /// Number of RX packets waiting for guest buffers.

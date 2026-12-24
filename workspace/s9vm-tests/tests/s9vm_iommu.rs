@@ -626,3 +626,96 @@ fn passthrough_and_domain_binding_are_mutually_exclusive() {
     assert!(!iommu.is_passthrough(device));
     assert_eq!(iommu.device_count(), 0);
 }
+
+#[test]
+fn snapshot_roundtrips_domains_mappings_devices_and_passthrough() {
+    let mut iommu = model();
+    let domain = domain_of(&mut iommu);
+    let device = DeviceId(0x10);
+    assert_eq!(iommu.bind_device(domain, device), Ok(()));
+    assert_eq!(iommu.map(domain, 0x1000, 0x20_0000, PAGE, perms()), Ok(1));
+    assert_eq!(
+        iommu.map_2m(domain, TWO_M, 0x40_0000, TWO_M, Perms::read_execute()),
+        Ok(512)
+    );
+    let passthrough = DeviceId(0x20);
+    assert_eq!(iommu.enable_passthrough(passthrough, perms()), Ok(()));
+    let snapshot = iommu.snapshot();
+    assert_eq!(snapshot.domains.len(), 1);
+    assert_eq!(snapshot.domains[0].entries.len(), 2);
+    assert_eq!(snapshot.devices, alloc::vec![(device, domain)]);
+    assert_eq!(snapshot.passthrough, alloc::vec![(passthrough, perms())]);
+    let restored = IommuModel::from_snapshot(&snapshot).expect("valid snapshot");
+    assert_eq!(restored.snapshot(), snapshot);
+    // Translation behavior is preserved after restoration.
+    let mut restored = restored;
+    assert_eq!(restored.stats(), snapshot.stats);
+    assert_eq!(restored.translate_device(device, 0x1234), Some(0x20_0234));
+    assert_eq!(
+        restored.translate_device_access(device, 0x20_0000, Access::Read),
+        Some(0x40_0000)
+    );
+    assert_eq!(
+        restored.translate_device_access(device, 0x20_0000, Access::Write),
+        None
+    );
+    assert_eq!(restored.translate_device(passthrough, 0x9000), Some(0x9000));
+    assert_eq!(restored.passthrough_count(), 1);
+    assert_eq!(restored.device_count(), 2);
+}
+
+#[test]
+fn malformed_iommu_snapshots_are_rejected() {
+    let mut iommu = model();
+    let domain = domain_of(&mut iommu);
+    let device = DeviceId(1);
+    assert_eq!(iommu.bind_device(domain, device), Ok(()));
+    assert_eq!(iommu.map(domain, 0x1000, 0x2000, PAGE, perms()), Ok(1));
+    let good = iommu.snapshot();
+
+    // Context entry referencing an unknown domain.
+    let mut bad = good.clone();
+    bad.devices[0].1 = DomainId(99);
+    assert_eq!(
+        IommuModel::from_snapshot(&bad).err(),
+        Some(IommuError::UnknownDomain)
+    );
+
+    // Same device both context-bound and passthrough.
+    let mut bad = good.clone();
+    bad.passthrough.push((device, perms()));
+    assert_eq!(
+        IommuModel::from_snapshot(&bad).err(),
+        Some(IommuError::AlreadyBound)
+    );
+
+    // Overlapping leaves in one domain.
+    let mut bad = good.clone();
+    let duplicate = bad.domains[0].entries[0];
+    bad.domains[0].entries.push(duplicate);
+    assert_eq!(
+        IommuModel::from_snapshot(&bad).err(),
+        Some(IommuError::Overlap)
+    );
+
+    // Misaligned 2 MiB leaf.
+    let mut bad = good.clone();
+    bad.domains[0].entries[0].size = LeafSize::Page2M;
+    assert_eq!(
+        IommuModel::from_snapshot(&bad).err(),
+        Some(IommuError::InvalidRange)
+    );
+
+    // Too many domains.
+    let mut bad = good.clone();
+    for id in 0..=MAX_DOMAINS {
+        bad.domains.push(iommu::IommuDomainSnapshot {
+            id: DomainId(1000 + id as u32),
+            entries: Vec::new(),
+        });
+    }
+    assert_eq!(
+        IommuModel::from_snapshot(&bad).err(),
+        Some(IommuError::TooManyDomains)
+    );
+}
