@@ -19,13 +19,644 @@
  *
  * Copyright (C) 2023-26 Guillaume Gielly
  */
-//! Disk management application stub.
+//! Disk Management: read-only mount overview probed through the VFS.
 
-use alloc::boxed::Box;
+use alloc::{boxed::Box, format, string::String, vec::Vec};
 
-use super::{App, Placeholder, WinKind};
+use lucarne_core::{
+    path,
+    procfs::format_bytes,
+    selection::{clamp_scroll, move_selection, page_delta},
+};
+use lucarne_theme::{
+    serenity::{FrameStyle, Rect},
+    win95,
+};
 
-/// Create the Disk management application state.
+use super::{App, AppAction, AppEnv, KeyEvent, WinKind};
+use crate::{desktop::Canvas, vfs};
+
+const MOUNTS: [&str; 7] = ["/", "/ram", "/initfs", "/proc", "/dev", "/net", "/srv"];
+const ROW_H: u32 = 18;
+const HEADER_H: u32 = 18;
+const SCROLL_W: u32 = 14;
+const WALK_LIMIT: usize = 1024;
+
+/// Create the Disk Management application state.
 pub fn new() -> Box<dyn App> {
-    Box::new(Placeholder::new(WinKind::DiskManagement))
+    Box::new(DisksApp {
+        rows: load_rows(),
+        selected: Some(0),
+        scroll: 0,
+    })
+}
+
+struct VolumeRow {
+    mount: &'static str,
+    status: String,
+    entries: Option<usize>,
+    bytes: Option<u64>,
+    truncated: bool,
+    error: Option<String>,
+}
+
+struct DisksApp {
+    rows: Vec<VolumeRow>,
+    selected: Option<usize>,
+    scroll: usize,
+}
+
+struct Layout {
+    buttons: [Rect; 3],
+    table: Rect,
+    details: Rect,
+    note: Rect,
+}
+
+fn hit(r: Rect, x: i32, y: i32) -> bool {
+    let (x, y) = (x as i64, y as i64);
+    x >= r.x as i64 && y >= r.y as i64 && x < r.x as i64 + r.w as i64 && y < r.y as i64 + r.h as i64
+}
+
+fn make_rect(x: i32, y: i32, w: u32, h: u32) -> Rect {
+    Rect { x, y, w, h }
+}
+
+fn layout(content: Rect) -> Layout {
+    let pad = 6u32;
+    let left = content.x + pad as i32;
+    let width = content.w.saturating_sub(pad * 2);
+    let btn_y = content.y + 5;
+    let btn_h = 22u32;
+    let gap = 4u32;
+    let labels = ["Refresh", "Open Files", "Open Disk Map"];
+    let natural: u32 = labels
+        .iter()
+        .map(|l| win95::text_width(l).saturating_add(14))
+        .sum();
+    let avail = width.saturating_sub(gap * 2);
+    let use_natural = natural <= avail;
+    let equal = avail / 3;
+    let mut buttons = [make_rect(0, 0, 0, 0); 3];
+    let mut bx = left;
+    for i in 0..3 {
+        let w = if use_natural {
+            win95::text_width(labels[i]).saturating_add(14).min(avail)
+        } else {
+            equal
+        };
+        buttons[i] = make_rect(bx, btn_y, w, btn_h);
+        bx = bx.saturating_add(w as i32 + gap as i32);
+    }
+    let note_h = 30u32;
+    let note_y = content.y + content.h as i32 - 4 - note_h as i32;
+    let note = make_rect(left, note_y, width, note_h);
+    let main_y = btn_y + btn_h as i32 + 5;
+    let main_h = (note_y - 4 - main_y).max(0) as u32;
+    let table_h = main_h * 56 / 100;
+    let table = make_rect(left, main_y, width, table_h);
+    let details = make_rect(
+        left,
+        main_y + table_h as i32 + 4,
+        width,
+        main_h.saturating_sub(table_h + 4),
+    );
+    Layout {
+        buttons,
+        table,
+        details,
+        note,
+    }
+}
+
+fn rows_rect(table: Rect) -> Rect {
+    make_rect(
+        table.x,
+        table.y + HEADER_H as i32,
+        table.w,
+        table.h.saturating_sub(HEADER_H),
+    )
+}
+
+fn visible_rows(table: Rect) -> usize {
+    ((rows_rect(table).h / ROW_H) as usize).max(1)
+}
+
+fn scrollbar_rect(table: Rect, count: usize, visible: usize) -> Option<Rect> {
+    let rows = rows_rect(table);
+    if count <= visible || rows.h < 32 {
+        return None;
+    }
+    Some(make_rect(
+        rows.x + rows.w as i32 - SCROLL_W as i32,
+        rows.y,
+        SCROLL_W,
+        rows.h,
+    ))
+}
+
+fn click_scrollbar(track: Rect, y: i32, scroll: usize, count: usize, visible: usize) -> usize {
+    let page = page_delta(visible);
+    let next = if y < track.y + 16 {
+        scroll.saturating_sub(1)
+    } else if y >= track.y + track.h as i32 - 16 {
+        scroll.saturating_add(1)
+    } else if y < track.y + track.h as i32 / 2 {
+        scroll.saturating_sub(page)
+    } else {
+        scroll.saturating_add(page)
+    };
+    clamp_scroll(next, None, visible, count)
+}
+
+fn walk_size(path: &str, budget: &mut usize, depth: usize) -> u64 {
+    if *budget == 0 || depth > 8 {
+        return 0;
+    }
+    let Ok(entries) = vfs::read_dir(path) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries {
+        if *budget == 0 {
+            break;
+        }
+        *budget -= 1;
+        let child = path::join(path, &entry.name);
+        if entry.is_dir && !entry.is_link {
+            total = total.saturating_add(walk_size(&child, budget, depth + 1));
+        } else if let Ok(st) = vfs::stat(&child) {
+            total = total.saturating_add(st.st_size);
+        }
+    }
+    total
+}
+
+fn probe(mount: &'static str) -> VolumeRow {
+    if !vfs::exists(mount) {
+        return VolumeRow {
+            mount,
+            status: String::from("Absent"),
+            entries: None,
+            bytes: None,
+            truncated: false,
+            error: Some(String::from("Path does not exist")),
+        };
+    }
+    if !vfs::is_dir(mount) {
+        return VolumeRow {
+            mount,
+            status: String::from("Not a dir"),
+            entries: None,
+            bytes: None,
+            truncated: false,
+            error: Some(String::from("Path exists but is not a directory")),
+        };
+    }
+    match vfs::read_dir(mount) {
+        Ok(entries) => {
+            let mut bytes = None;
+            let mut truncated = false;
+            if mount == "/ram" {
+                let mut budget = WALK_LIMIT;
+                let sum = walk_size(mount, &mut budget, 0);
+                bytes = Some(sum);
+                truncated = budget == 0;
+            }
+            VolumeRow {
+                mount,
+                status: String::from("Mounted"),
+                entries: Some(entries.len()),
+                bytes,
+                truncated,
+                error: None,
+            }
+        }
+        Err(e) => VolumeRow {
+            mount,
+            status: String::from("Error"),
+            entries: None,
+            bytes: None,
+            truncated: false,
+            error: Some(format!("{:?}", e)),
+        },
+    }
+}
+
+fn load_rows() -> Vec<VolumeRow> {
+    MOUNTS.iter().map(|m| probe(m)).collect()
+}
+
+fn wrap_text(text: &str, max_w: u32, max_lines: usize) -> Vec<String> {
+    let max_w = max_w.max(12);
+    let mut out = Vec::new();
+    for para in text.split('\n') {
+        if out.len() >= max_lines {
+            break;
+        }
+        if para.trim().is_empty() {
+            if out.len() < max_lines {
+                out.push(String::new());
+            }
+            continue;
+        }
+        let mut line = String::new();
+        for word in para.split_whitespace() {
+            if out.len() >= max_lines {
+                break;
+            }
+            if !line.is_empty()
+                && win95::text_width(&line).saturating_add(win95::text_width(word)) + 5 > max_w
+            {
+                out.push(line);
+                line = String::new();
+                if out.len() >= max_lines {
+                    break;
+                }
+            }
+            if win95::text_width(word) > max_w {
+                for ch in word.chars() {
+                    if out.len() >= max_lines {
+                        break;
+                    }
+                    let mut trial = line.clone();
+                    trial.push(ch);
+                    if !line.is_empty() && win95::text_width(&trial) > max_w {
+                        out.push(line);
+                        line = String::new();
+                    }
+                    line.push(ch);
+                }
+            } else {
+                if !line.is_empty() {
+                    line.push(' ');
+                }
+                line.push_str(word);
+            }
+        }
+        if !line.is_empty() && out.len() < max_lines {
+            out.push(line);
+        }
+    }
+    out
+}
+
+fn effective_selection(selected: Option<usize>, count: usize) -> Option<usize> {
+    if count == 0 {
+        None
+    } else {
+        Some(selected.unwrap_or(0).min(count - 1))
+    }
+}
+
+impl DisksApp {
+    fn clamp_state(&mut self, content: Rect) {
+        let count = self.rows.len();
+        let lay = layout(content);
+        let visible = visible_rows(lay.table);
+        self.selected = effective_selection(self.selected, count);
+        self.scroll = clamp_scroll(self.scroll, self.selected, visible, count);
+    }
+}
+
+impl App for DisksApp {
+    fn paint(&self, canvas: &mut Canvas, content: Rect, env: &AppEnv) {
+        let pal = &win95::WIN95_PALETTE;
+        let lay = layout(content);
+        let labels = ["Refresh", "Open Files", "Open Disk Map"];
+        for i in 0..3 {
+            win95::paint_button_labeled(
+                canvas,
+                lay.buttons[i],
+                pal,
+                labels[i],
+                false,
+                false,
+                true,
+                false,
+            );
+        }
+
+        win95::paint_list_row(canvas, lay.table, false, false, true);
+        win95::paint_frame(canvas, lay.table, pal, FrameStyle::SunkenBox);
+        let count = self.rows.len();
+        let visible = visible_rows(lay.table);
+        let sel = effective_selection(self.selected, count);
+        let scroll = clamp_scroll(self.scroll, sel, visible, count);
+        let bar = scrollbar_rect(lay.table, count, visible);
+        let rows = rows_rect(lay.table);
+        let col_w = rows
+            .w
+            .saturating_sub(4 + if bar.is_some() { SCROLL_W } else { 0 });
+        let mount_w = (col_w * 22 / 100).clamp(40, 90);
+        let status_w = (col_w * 30 / 100).clamp(48, 110);
+        let entries_w = (col_w * 20 / 100).clamp(40, 80);
+        let bytes_w = col_w.saturating_sub(mount_w + status_w + entries_w);
+        let hx = lay.table.x + 2;
+        let hy = lay.table.y + 2;
+        win95::paint_header_cell(
+            canvas,
+            make_rect(hx, hy, mount_w, HEADER_H - 2),
+            "Mount",
+            false,
+        );
+        win95::paint_header_cell(
+            canvas,
+            make_rect(hx + mount_w as i32, hy, status_w, HEADER_H - 2),
+            "Status",
+            false,
+        );
+        win95::paint_header_cell(
+            canvas,
+            make_rect(
+                hx + (mount_w + status_w) as i32,
+                hy,
+                entries_w,
+                HEADER_H - 2,
+            ),
+            "Entries",
+            true,
+        );
+        win95::paint_header_cell(
+            canvas,
+            make_rect(
+                hx + (mount_w + status_w + entries_w) as i32,
+                hy,
+                bytes_w,
+                HEADER_H - 2,
+            ),
+            "Bytes",
+            true,
+        );
+
+        if count == 0 {
+            win95::draw_text_aa(
+                canvas,
+                rows.x + 8,
+                rows.y + 8,
+                "No volumes",
+                win95::WINDOW_TEXT,
+                rows,
+            );
+        } else {
+            for row in 0..visible {
+                let idx = scroll + row;
+                let Some(v) = self.rows.get(idx) else {
+                    break;
+                };
+                let ry = rows.y + row as i32 * ROW_H as i32;
+                if ry >= rows.y + rows.h as i32 {
+                    break;
+                }
+                let row_rect = make_rect(rows.x + 2, ry, col_w, ROW_H);
+                let is_sel = sel == Some(idx);
+                win95::paint_list_row(canvas, row_rect, is_sel, false, true);
+                let color = if is_sel {
+                    win95::SELECTION_TEXT
+                } else {
+                    win95::WINDOW_TEXT
+                };
+                let c_mount = make_rect(row_rect.x + 4, ry, mount_w.saturating_sub(4), ROW_H);
+                win95::draw_text_aa(canvas, c_mount.x, ry + 1, v.mount, color, c_mount);
+                let c_status = make_rect(row_rect.x + mount_w as i32, ry, status_w, ROW_H);
+                win95::draw_text_aa(canvas, c_status.x + 4, ry + 1, &v.status, color, c_status);
+                let c_ent = make_rect(
+                    row_rect.x + (mount_w + status_w) as i32,
+                    ry,
+                    entries_w,
+                    ROW_H,
+                );
+                let ent = v
+                    .entries
+                    .map(|n| format!("{}", n))
+                    .unwrap_or_else(|| String::from("-"));
+                let ent_w = win95::text_width(&ent) as i32;
+                win95::draw_text_aa(
+                    canvas,
+                    c_ent.x + c_ent.w as i32 - ent_w - 4,
+                    ry + 1,
+                    &ent,
+                    color,
+                    c_ent,
+                );
+                let c_bytes = make_rect(
+                    row_rect.x + (mount_w + status_w + entries_w) as i32,
+                    ry,
+                    bytes_w,
+                    ROW_H,
+                );
+                let bytes = v
+                    .bytes
+                    .map(format_bytes)
+                    .unwrap_or_else(|| String::from("n/a"));
+                let b_w = win95::text_width(&bytes) as i32;
+                win95::draw_text_aa(
+                    canvas,
+                    c_bytes.x + c_bytes.w as i32 - b_w - 4,
+                    ry + 1,
+                    &bytes,
+                    color,
+                    c_bytes,
+                );
+            }
+            if let Some(track) = bar {
+                win95::paint_scrollbar(
+                    canvas,
+                    track,
+                    pal,
+                    scroll as i32,
+                    0,
+                    count as i32,
+                    visible as i32,
+                );
+            }
+        }
+
+        win95::paint_list_row(canvas, lay.details, false, false, true);
+        win95::paint_frame(canvas, lay.details, pal, FrameStyle::SunkenBox);
+        let detail_clip = make_rect(
+            lay.details.x + 6,
+            lay.details.y + 4,
+            lay.details.w.saturating_sub(12),
+            lay.details.h.saturating_sub(8),
+        );
+        let mut lines: Vec<String> = Vec::new();
+        if let Some(v) = sel.and_then(|i| self.rows.get(i)) {
+            let entries = v
+                .entries
+                .map(|n| format!("{}", n))
+                .unwrap_or_else(|| String::from("-"));
+            let mut logical = Vec::new();
+            logical.push(format!("Mount: {}", v.mount));
+            logical.push(format!("Status: {}", v.status));
+            logical.push(format!("Top-level entries: {}", entries));
+            if let Some(b) = v.bytes {
+                logical.push(format!("Bytes (/ram walk): {}", b));
+                if v.truncated {
+                    logical.push(format!("Walk capped at {} entries", WALK_LIMIT));
+                }
+            } else {
+                logical.push(String::from("Bytes: not summed for this mount"));
+            }
+            if let Some(e) = &v.error {
+                logical.push(format!("Error: {}", e));
+            }
+            for line in logical {
+                for wrapped in wrap_text(&line, detail_clip.w, 16usize.saturating_sub(lines.len()))
+                {
+                    if lines.len() >= 16 {
+                        break;
+                    }
+                    lines.push(wrapped);
+                }
+            }
+        } else {
+            lines.push(String::from("No volume selected"));
+        }
+        let lh = win95::font_line_height() as i32 + 2;
+        let mut cy = detail_clip.y;
+        for line in lines {
+            if cy + lh > detail_clip.y + detail_clip.h as i32 {
+                break;
+            }
+            win95::draw_text_aa(
+                canvas,
+                detail_clip.x,
+                cy,
+                &line,
+                win95::WINDOW_TEXT,
+                detail_clip,
+            );
+            cy += lh;
+        }
+
+        let note_lines = wrap_text(
+            "statvfs capacity unavailable; format/resize/create/delete unavailable in this cooperative desktop",
+            lay.note.w,
+            2,
+        );
+        let mut ny = lay.note.y;
+        for line in note_lines {
+            if ny + lh > lay.note.y + lay.note.h as i32 {
+                break;
+            }
+            win95::draw_text_aa(canvas, lay.note.x, ny, &line, win95::WINDOW_TEXT, lay.note);
+            ny += lh;
+        }
+        let _ = env;
+    }
+
+    fn pointer_press(
+        &mut self,
+        x: i32,
+        y: i32,
+        _button: u8,
+        env: &AppEnv,
+        out: &mut Vec<AppAction>,
+    ) -> bool {
+        let lay = layout(env.content);
+        if hit(lay.buttons[0], x, y) {
+            self.rows = load_rows();
+            self.clamp_state(env.content);
+            return true;
+        }
+        if hit(lay.buttons[1], x, y) {
+            out.push(AppAction::OpenApp(WinKind::Files));
+            return true;
+        }
+        if hit(lay.buttons[2], x, y) {
+            out.push(AppAction::OpenApp(WinKind::DiskMap));
+            return true;
+        }
+        let count = self.rows.len();
+        let visible = visible_rows(lay.table);
+        let sel = effective_selection(self.selected, count);
+        if let Some(track) = scrollbar_rect(lay.table, count, visible) {
+            if hit(track, x, y) {
+                let next = click_scrollbar(
+                    track,
+                    y,
+                    clamp_scroll(self.scroll, sel, visible, count),
+                    count,
+                    visible,
+                );
+                if next != self.scroll {
+                    self.scroll = next;
+                    return true;
+                }
+                return false;
+            }
+        }
+        let rows = rows_rect(lay.table);
+        if hit(rows, x, y) && count > 0 {
+            let ry = y - rows.y;
+            if ry >= 0 {
+                let row = (ry / ROW_H as i32) as usize;
+                let idx = clamp_scroll(self.scroll, sel, visible, count) + row;
+                if row < visible && idx < count {
+                    self.selected = Some(idx);
+                    self.scroll = clamp_scroll(self.scroll, Some(idx), visible, count);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn pointer_axis(
+        &mut self,
+        _x: i32,
+        _y: i32,
+        delta: i32,
+        env: &AppEnv,
+        _out: &mut Vec<AppAction>,
+    ) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        let lay = layout(env.content);
+        let count = self.rows.len();
+        let visible = visible_rows(lay.table);
+        let sel = effective_selection(self.selected, count);
+        let cur = clamp_scroll(self.scroll, sel, visible, count);
+        let next = if delta > 0 {
+            cur.saturating_sub(3)
+        } else {
+            cur.saturating_add(3)
+        };
+        let next = clamp_scroll(next, sel, visible, count);
+        if next != self.scroll {
+            self.scroll = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn key(&mut self, key: KeyEvent, env: &AppEnv, _out: &mut Vec<AppAction>) -> bool {
+        if !key.pressed {
+            return false;
+        }
+        let count = self.rows.len();
+        if count == 0 {
+            return false;
+        }
+        let lay = layout(env.content);
+        let visible = visible_rows(lay.table);
+        let sel = effective_selection(self.selected, count);
+        let next = match key.code {
+            0x150 => move_selection(sel, count, 1),
+            0x148 => move_selection(sel, count, -1),
+            0x149 => move_selection(sel, count, -(page_delta(visible) as i32)),
+            0x151 => move_selection(sel, count, page_delta(visible) as i32),
+            0x147 => Some(0),
+            0x14F => Some(count - 1),
+            _ => return false,
+        };
+        self.selected = next;
+        let scroll = clamp_scroll(self.scroll, self.selected, visible, count);
+        let changed = next != sel || scroll != self.scroll;
+        self.scroll = scroll;
+        changed
+    }
 }
