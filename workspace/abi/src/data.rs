@@ -222,7 +222,7 @@ impl SiloLaunch {
     pub const NS_FLAG_MOUNT: u64 = 1 << 2;
     /// `namespace_flags` bit: per-silo IPC namespace path table.
     pub const NS_FLAG_IPC: u64 = 1 << 3;
-    /// `namespace_flags` bit: reserved network namespace marker.
+    /// `namespace_flags` bit: per-silo network namespace (`/net` backend).
     pub const NS_FLAG_NET: u64 = 1 << 4;
     /// `namespace_flags` bit: reserved user namespace marker.
     pub const NS_FLAG_USER: u64 = 1 << 5;

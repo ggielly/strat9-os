@@ -250,6 +250,20 @@ fn run_pure_suite() -> bool {
         &mut passed,
         &mut total,
     );
+    // --- Network namespace backend isolation --------------------------------
+    check(
+        "network namespace scheme isolates TCP endpoints and fids",
+        crate::vfs::netns_scheme::selftest_tcp_isolation().is_ok(),
+        &mut passed,
+        &mut total,
+    );
+    check(
+        "network namespace scheme isolates UDP ports and datagrams",
+        crate::vfs::netns_scheme::selftest_udp_isolation().is_ok(),
+        &mut passed,
+        &mut total,
+    );
+
     let mut unsupported = SiloConfig::default();
     unsupported.io_bw_read = 4096;
     check(

@@ -57,6 +57,7 @@ pub mod ipcfs;
 pub mod log_scheme;
 pub mod meminfo;
 pub mod mount;
+pub mod netns_scheme;
 pub use bulk::BulkHandle;
 pub mod pipe;
 pub mod procfs;
@@ -247,6 +248,11 @@ fn resolve_visible_and_host(
     want_write: bool,
 ) -> Result<(alloc::string::String, alloc::string::String), SyscallError> {
     let visible = resolve_path(raw, cwd);
+    if (visible == "/net" || visible.starts_with("/net/"))
+        && crate::silo::current_net_namespace_key() != 0
+    {
+        return Ok((visible.clone(), visible));
+    }
     let namespace = current_namespace();
     if let Some(mount) = mount_for_visible(&namespace, &visible) {
         if want_write && mount.read_only {
@@ -286,7 +292,9 @@ fn resolve_from_dirfd(
         .filter(|mount| is_within_root(&host, &mount.source))
         .max_by_key(|mount| mount.source.len());
     let under_mount = best_mount.is_some();
-    let allowed = !restricted || under_root || under_mount;
+    let under_netns = (host == "/net" || host.starts_with("/net/"))
+        && crate::silo::current_net_namespace_key() != 0;
+    let allowed = !restricted || under_root || under_mount || under_netns;
     if !allowed {
         return Err(SyscallError::AccessDenied);
     }
