@@ -46,6 +46,7 @@ use crate::{
     process::{kthread, scheduler::ticks, sleep_current_task_ticks, TaskId},
     s9vm::{
         apic::LocalApic,
+        apicv::{Apicv, PostOutcome},
         backend::{HwVcpu, VcpuOps},
         caps::HwCaps,
         emulate::{interrupt_action, interrupt_deliverable, InterruptAction},
@@ -775,6 +776,8 @@ pub struct VcpuSlot {
     smp_init_pending: bool,
     /// A STARTUP IPI vector is pending for this vCPU.
     smp_startup_pending: Option<u8>,
+    /// Per-vCPU APICv state (virtual-APIC page, posted-interrupt descriptor).
+    apicv: Apicv,
     /// Lock-free per-vCPU shutdown observation by the RUN loop.
     stop: Arc<AtomicBool>,
     /// Kernel task driving this vCPU (created with the vCPU).
@@ -1084,6 +1087,7 @@ fn new_vcpu_slot(id: u64, apic_id: u32) -> VcpuSlot {
         pending_nmi: false,
         smp_init_pending: false,
         smp_startup_pending: None,
+        apicv: Apicv::new(apic_id as u8),
         stop: Arc::new(AtomicBool::new(false)),
         task: None,
         creating: false,
@@ -4832,6 +4836,56 @@ pub fn inject_nmi(vcpu_id: u64) -> Result<(), VcpuRegistryError> {
     Ok(())
 }
 
+/// Posts `vector` to `vcpu_id` through the APICv posted-interrupt model.
+///
+/// Sets the target's PIR bit, runs the notification-vector handler and
+/// forwards the resulting virtual-IRR vectors into the vCPU local APIC. Returns
+/// the number of vectors moved (0 for an already-pending/rejected vector) or
+/// `None` when the vCPU does not exist.
+pub fn post_interrupt(vcpu_id: u64, vector: u8) -> Option<u32> {
+    let mut worlds = WORLDS.lock();
+    let world = vcpu_world_mut(&mut worlds, vcpu_id)?;
+    let slot = world
+        .vcpus
+        .iter_mut()
+        .find(|slot| slot.id == vcpu_id)?;
+    let outcome = slot.apicv.post_interrupt(vector);
+    if matches!(outcome, PostOutcome::Rejected) {
+        return Some(0);
+    }
+    let notification = slot.apicv.posted.notification_vector;
+    let moved = slot.apicv.handle_notification(notification);
+    let bitmap = slot.apicv.drain_virtual_irr();
+    let mut apic = slot.apic.lock();
+    for (word_index, mut bits) in bitmap.into_iter().enumerate() {
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as u8;
+            bits &= bits - 1;
+            apic.inject((word_index as u8) * 32 + bit);
+        }
+    }
+    Some(moved)
+}
+
+/// APICv diagnostics for a vCPU: `(flags, notification_vector, pending,
+/// delivered)`.
+pub fn apicv_info(vcpu_id: u64) -> Option<(u32, u32, u32, u32)> {
+    let mut worlds = WORLDS.lock();
+    let world = vcpu_world_mut(&mut worlds, vcpu_id)?;
+    let slot = world
+        .vcpus
+        .iter()
+        .find(|slot| slot.id == vcpu_id)?;
+    // Model always supports virtual APIC, virtual interrupt delivery and
+    // posted interrupts.
+    Some((
+        0x7,
+        u32::from(slot.apicv.posted.notification_vector),
+        slot.apicv.pending_count(),
+        slot.apicv.delivered_vectors,
+    ))
+}
+
 /// Pauses a world (`RUN` refused until resumed).
 pub fn pause(world_id: u64) -> Result<(), VmError> {
     let mut worlds = WORLDS.lock();
@@ -5117,6 +5171,7 @@ pub fn restore_snapshot(world_id: u64, bytes: &[u8]) -> Result<u32, SnapshotRest
         slot.pending_nmi = snap_vcpu.pending_nmi;
         slot.smp_init_pending = snap_vcpu.smp_init_pending;
         slot.smp_startup_pending = snap_vcpu.smp_startup_pending;
+        slot.apicv = Apicv::new(slot.apic_id as u8);
         *slot.apic.lock() = snap_vcpu.restore_apic();
     }
     // Apply guest memory bytes (ranges were validated above).

@@ -53,7 +53,8 @@ use crate::{
 };
 use alloc::{vec, vec::Vec};
 use strat9_abi::vmm::{
-    iommu_flags, state, vcpu_flags, VmmCpuidPolicy, VmmImageInfo, VmmInfo, VmmIommuMap, VmmRegs,
+    iommu_flags, state, vcpu_flags, VmmApicvInfo, VmmCpuidPolicy, VmmImageInfo, VmmInfo,
+    VmmIommuMap, VmmRegs,
     VmmVcpuInfo, VmmWorldEntry, VmmWorldStats, VMM_ABI_VERSION, VMM_CMDLINE_MAX,
     VMM_DISK_MAX_BYTES, VMM_DISK_SECTOR_SIZE, VMM_IOMMU_MAX_MAP_BYTES, VMM_LIST_MAX,
     VMM_MODULE_MAX_BYTES, VMM_NAME_MAX, VMM_VCPU_LIST_MAX,
@@ -1439,6 +1440,42 @@ pub fn sys_vmm_snapshot_import(
         vm::SnapshotRestoreError::LayoutMismatch => SyscallError::InvalidArgument,
     })?;
     Ok(u64::from(vcpus))
+}
+
+/// SYS_VMM_POST_INTERRUPT (596): posts an interrupt through APICv.
+pub fn sys_vmm_post_interrupt(vcpu_handle: u64, vector: u64) -> Result<u64, SyscallError> {
+    let required = CapPermissions {
+        write: true,
+        ..CapPermissions::none()
+    };
+    let vcpu = vcpu_target(vcpu_handle, required)?;
+    if vector == 0 || vector >= 0xFF {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let delivered = vm::post_interrupt(vcpu, vector as u8).ok_or(SyscallError::NotFound)?;
+    Ok(u64::from(delivered))
+}
+
+/// SYS_VMM_APICV_INFO (597): reads the APICv diagnostics of a vCPU.
+pub fn sys_vmm_apicv_info(vcpu_handle: u64, out_ptr: u64) -> Result<u64, SyscallError> {
+    let required = CapPermissions {
+        read: true,
+        ..CapPermissions::none()
+    };
+    let vcpu = vcpu_target(vcpu_handle, required)?;
+    let (flags, notification_vector, pending_vectors, delivered_vectors) =
+        vm::apicv_info(vcpu).ok_or(SyscallError::NotFound)?;
+    let info = VmmApicvInfo {
+        abi_version: VMM_ABI_VERSION,
+        flags,
+        notification_vector,
+        pending_vectors,
+        delivered_vectors,
+        reserved: 0,
+    };
+    let out = UserSliceWrite::new(out_ptr, core::mem::size_of::<VmmApicvInfo>())?;
+    write_struct_to(&out, 0, &info)?;
+    Ok(0)
 }
 
 fn map_vm_error(error: VmError) -> SyscallError {
