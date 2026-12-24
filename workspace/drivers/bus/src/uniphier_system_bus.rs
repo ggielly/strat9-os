@@ -81,8 +81,8 @@ impl UniphierSystemBus {
     /// Sets bank.
     pub fn set_bank(&mut self, index: usize, base: u32, end: u32) {
         if index < UNIPHIER_SBC_NR_BANKS {
-            let aligned_base = base & !((MIN_BANK_SIZE) - 1);
-            let aligned_end = (end + MIN_BANK_SIZE - 1) & !((MIN_BANK_SIZE) - 1);
+            let aligned_base = base & !(MIN_BANK_SIZE - 1);
+            let aligned_end = (end.saturating_add(MIN_BANK_SIZE - 1)) & !(MIN_BANK_SIZE - 1);
             self.banks[index] = BankConfig {
                 base: aligned_base,
                 end: aligned_end,
@@ -92,6 +92,9 @@ impl UniphierSystemBus {
 
     /// Performs the check boot swap operation.
     pub fn check_boot_swap(&mut self) {
+        if !self.regs.is_valid() {
+            return;
+        }
         let bank0_base = self.regs.read32(UNIPHIER_SBC_BASE);
         self.boot_swap = (bank0_base & UNIPHIER_SBC_BASE_BE) != 0;
         if self.boot_swap {
@@ -101,6 +104,9 @@ impl UniphierSystemBus {
 
     /// Performs the apply bank config operation.
     fn apply_bank_config(&self) {
+        if !self.regs.is_valid() {
+            return;
+        }
         for i in 0..UNIPHIER_SBC_NR_BANKS {
             let offset = UNIPHIER_SBC_BASE + i * UNIPHIER_SBC_STRIDE;
 

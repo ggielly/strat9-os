@@ -84,6 +84,9 @@ impl HisiLpc {
 
     /// Performs the lpc read operation.
     pub fn lpc_read(&self, addr: u32, width: u32) -> Result<u32, BusError> {
+        if !self.regs.is_valid() {
+            return Err(BusError::InitFailed);
+        }
         if width == 0 || width > LPC_MAX_DWIDTH {
             return Err(BusError::InvalidArgument);
         }
@@ -109,6 +112,9 @@ impl HisiLpc {
 
     /// Performs the lpc write operation.
     pub fn lpc_write(&self, addr: u32, width: u32, data: u32) -> Result<(), BusError> {
+        if !self.regs.is_valid() {
+            return Err(BusError::InitFailed);
+        }
         if width == 0 || width > LPC_MAX_DWIDTH {
             return Err(BusError::InvalidArgument);
         }
@@ -181,6 +187,9 @@ impl BusDriver for HisiLpc {
     /// Performs the init operation.
     fn init(&mut self, base: usize) -> Result<(), BusError> {
         self.regs.init(base, 0x30);
+        if !self.regs.is_valid() {
+            return Err(BusError::InitFailed);
+        }
         self.wait_idle()?;
         self.power_state = PowerState::On;
         Ok(())

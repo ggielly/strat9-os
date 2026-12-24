@@ -81,7 +81,7 @@ impl core::fmt::Display for ConfigError {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct WifiConfig {
     pub enabled: bool,
     pub interface: String,
@@ -98,6 +98,23 @@ pub struct WifiConfig {
     pub bssid: Option<[u8; 6]>,
     /// Optional channel hint; required for a direct join without scanning.
     pub channel: Option<u8>,
+}
+
+impl core::fmt::Debug for WifiConfig {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WifiConfig")
+            .field("enabled", &self.enabled)
+            .field("interface", &self.interface)
+            .field("country", &self.country)
+            .field("ssid", &self.ssid())
+            .field("passphrase", &"<redacted>")
+            .field("psk", &self.psk.as_ref().map(|_| "<redacted>"))
+            .field("firmware", &self.firmware)
+            .field("hidden", &self.hidden)
+            .field("bssid", &self.bssid)
+            .field("channel", &self.channel)
+            .finish()
+    }
 }
 
 impl Default for WifiConfig {
@@ -481,5 +498,22 @@ hidden = false
     fn comment_inside_string_is_preserved() {
         let cfg = parse("[wifi]\nenabled=true\nssid=\"a#b\"\npassphrase=\"12345678\"\n").unwrap();
         assert_eq!(cfg.ssid(), b"a#b");
+    }
+
+    #[test]
+    fn debug_redacts_secret_material() {
+        let cfg = parse(SAMPLE).unwrap();
+        let dbg = alloc::format!("{:?}", cfg);
+        assert!(!dbg.contains("correct horse"));
+        assert!(dbg.contains("<redacted>"));
+        let psk = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let cfg = parse(&alloc::format!(
+            "[wifi]\nenabled=true\nssid=\"x\"\npsk=\"{}\"\n",
+            psk
+        ))
+        .unwrap();
+        let dbg = alloc::format!("{:?}", cfg);
+        assert!(!dbg.contains(psk));
+        assert!(dbg.contains("<redacted>"));
     }
 }

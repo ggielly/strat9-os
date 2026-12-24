@@ -27,7 +27,7 @@
 //! directly : any padding/offset drift breaks DMA silently.
 
 use intel_ethernet::{regs::*, rx_errors, rx_status, tx_status, LegacyRxDesc, LegacyTxDesc};
-use nic_queues::{RxDescriptor, RxRing, TxDescriptor};
+use nic_queues::{RxRing, TxDescriptor};
 
 // ===========================================================================
 // Wire layouts (hardware contract)

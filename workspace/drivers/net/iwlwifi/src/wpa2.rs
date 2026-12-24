@@ -120,7 +120,7 @@ pub fn parse_eapol_key(frame: &[u8]) -> Result<EapolKey, WpaError> {
         return Err(WpaError::Malformed);
     }
     let body_len = u16::from_be_bytes([frame[2], frame[3]]) as usize;
-    if 4 + body_len > frame.len() {
+    if body_len < KEY_FRAME_FIXED_LEN || 4 + body_len > frame.len() {
         return Err(WpaError::Malformed);
     }
     let b = &frame[4..4 + body_len];
@@ -158,6 +158,15 @@ pub fn parse_eapol_key(frame: &[u8]) -> Result<EapolKey, WpaError> {
         key_data_len,
         key_data_offset,
     })
+}
+
+/// Constant-time comparison of two 128-bit MICs.
+fn ct_eq16(a: &[u8; 16], b: &[u8; 16]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..16 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
 }
 
 /// Compute the EAPOL-Key MIC (HMAC-SHA1 truncated to 16 bytes) over the
@@ -277,6 +286,11 @@ impl Wpa2Supplicant {
         let mut out = Vec::new();
         if key.is_pairwise() {
             if key.key_info & KEY_INFO_ACK != 0 && !key.has_mic() {
+                // A stray Msg 1 must not clobber keys from an established
+                // session; re-association allocates a fresh supplicant.
+                if self.state == WpaState::Installed {
+                    return Err(WpaError::UnexpectedMessage);
+                }
                 // Msg 1: derive PTK and answer with Msg 2.
                 self.anonce = key.nonce;
                 self.snonce = *snonce;
@@ -305,12 +319,12 @@ impl Wpa2Supplicant {
                 if self.state != WpaState::WaitMsg4 && self.state != WpaState::Installed {
                     return Err(WpaError::UnexpectedMessage);
                 }
-                if key.replay_counter <= self.last_replay && self.state == WpaState::WaitMsg4 {
+                if key.replay_counter <= self.last_replay {
                     return Err(WpaError::WrongReplay);
                 }
                 let mic_off = 4 + 77;
                 let expect = compute_mic(&self.keys.kck(), frame, mic_off);
-                if expect != key.mic {
+                if !ct_eq16(&expect, &key.mic) {
                     return Err(WpaError::MicFailure);
                 }
                 if key.is_encrypted() {
@@ -344,8 +358,11 @@ impl Wpa2Supplicant {
             if self.state != WpaState::Installed {
                 return Err(WpaError::UnexpectedMessage);
             }
+            if key.replay_counter <= self.last_replay {
+                return Err(WpaError::WrongReplay);
+            }
             let mic_off = 4 + 77;
-            if compute_mic(&self.keys.kck(), frame, mic_off) != key.mic {
+            if !ct_eq16(&compute_mic(&self.keys.kck(), frame, mic_off), &key.mic) {
                 return Err(WpaError::MicFailure);
             }
             if key.is_encrypted() {
@@ -353,6 +370,7 @@ impl Wpa2Supplicant {
                 let wrapped = &frame[key.key_data_offset..key.key_data_offset + key.key_data_len];
                 self.parse_group_key_data(&kek, wrapped, true)?;
             }
+            self.last_replay = key.replay_counter;
             let kck = self.keys.kck();
             let reply = self.build_key_frame(
                 key.replay_counter,
@@ -564,5 +582,39 @@ mod tests {
         let mic = compute_mic(kck, &f, 4 + 77);
         f[4 + 77..4 + 93].copy_from_slice(&mic);
         f
+    }
+
+    #[test]
+    fn parse_rejects_short_body_without_panicking() {
+        for body_len in [0u16, 1, 4, 94] {
+            let mut frame = Vec::new();
+            frame.extend_from_slice(&[EAPOL_VERSION_2004, EAPOL_TYPE_KEY]);
+            frame.extend_from_slice(&body_len.to_be_bytes());
+            frame.extend_from_slice(&[0u8; 200]);
+            assert!(matches!(parse_eapol_key(&frame), Err(WpaError::Malformed)));
+        }
+    }
+
+    #[test]
+    fn replayed_msg3_is_rejected_after_install() {
+        let sta = [0x02, 0, 0, 0, 0, 0x01];
+        let bssid = [0x02, 0, 0, 0, 0, 0x02];
+        let pmk = derive_pmk(b"password", b"IEEE");
+        let mut supp = Wpa2Supplicant::new(pmk, sta, bssid);
+        let anonce = [0x11u8; 32];
+        let snonce = [0x22u8; 32];
+        let msg1 = build_msg1(anonce, 1);
+        supp.handle_eapol(&msg1, &snonce).unwrap();
+        let ap_ptk = derive_ptk(&pmk, &sta, &bssid, &anonce, &snonce);
+        let mut ap_kck = [0u8; 16];
+        ap_kck.copy_from_slice(&ap_ptk[0..16]);
+        let mut ap_kek = [0u8; 16];
+        ap_kek.copy_from_slice(&ap_ptk[16..32]);
+        let msg3 = build_msg3(anonce, 2, &ap_kck, &ap_kek, &[0x33u8; 16]);
+        supp.handle_eapol(&msg3, &snonce).unwrap();
+        assert_eq!(
+            supp.handle_eapol(&msg3, &snonce).unwrap_err(),
+            WpaError::WrongReplay
+        );
     }
 }

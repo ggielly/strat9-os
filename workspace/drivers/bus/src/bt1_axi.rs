@@ -57,7 +57,10 @@ impl Bt1Axi {
 
     /// Reads error info.
     pub fn read_error_info(&self) -> Option<AxiErrorInfo> {
-        if !self.sys_regs.is_valid() {
+        if !self.sys_regs.is_valid()
+            || !self.sys_regs.contains(BT1_AXI_WERRL, 4)
+            || !self.sys_regs.contains(BT1_AXI_WERRH, 4)
+        {
             return None;
         }
         let low = self.sys_regs.read32(BT1_AXI_WERRL);

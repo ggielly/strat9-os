@@ -121,6 +121,9 @@ impl IntelIxp4xxEb {
 
     /// Performs the configure cs operation.
     pub fn configure_cs(&self, cs: usize, config: &CsTimingConfig) -> Result<(), BusError> {
+        if !self.regs.is_valid() {
+            return Err(BusError::InitFailed);
+        }
         if cs >= self.num_cs {
             return Err(BusError::InvalidArgument);
         }
@@ -183,6 +186,9 @@ impl BusDriver for IntelIxp4xxEb {
     /// Performs the init operation.
     fn init(&mut self, base: usize) -> Result<(), BusError> {
         self.regs.init(base, 0x30);
+        if !self.regs.is_valid() {
+            return Err(BusError::InitFailed);
+        }
         self.detect_bus_base();
         self.power_state = PowerState::On;
         Ok(())

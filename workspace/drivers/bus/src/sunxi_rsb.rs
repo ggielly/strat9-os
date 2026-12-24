@@ -123,6 +123,9 @@ impl SunxiRsb {
 
     /// Performs the soft reset operation.
     fn soft_reset(&self) {
+        if !self.regs.is_valid() {
+            return;
+        }
         self.regs.write32(RSB_CTRL, RSB_CTRL_SOFT_RST);
         for _ in 0..MAX_POLL {
             if self.regs.read32(RSB_CTRL) & RSB_CTRL_SOFT_RST == 0 {
@@ -159,6 +162,9 @@ impl SunxiRsb {
 
     /// Sets runtime address.
     pub fn set_runtime_address(&self, hwaddr: u16, rtaddr: u8) -> Result<(), BusError> {
+        if !self.regs.is_valid() {
+            return Err(BusError::InitFailed);
+        }
         self.regs.write32(RSB_CMD, RSB_CMD_STRA);
         self.regs
             .write32(RSB_DAR, dar_rta(rtaddr as u32) | dar_da(hwaddr as u32));
@@ -169,6 +175,9 @@ impl SunxiRsb {
 
     /// Initializes device mode.
     pub fn init_device_mode(&self) -> Result<(), BusError> {
+        if !self.regs.is_valid() {
+            return Err(BusError::InitFailed);
+        }
         self.regs.write32(
             RSB_DMCR,
             RSB_DMCR_DEVICE_START | RSB_DMCR_MODE_DATA | RSB_DMCR_MODE_REG,
@@ -183,6 +192,9 @@ impl SunxiRsb {
 
     /// Performs the read8 operation.
     pub fn read8(&self, rtaddr: u8, reg: u8) -> Result<u8, BusError> {
+        if !self.regs.is_valid() {
+            return Err(BusError::InitFailed);
+        }
         self.regs.write32(RSB_CMD, RSB_CMD_RD8);
         self.regs.write32(RSB_DAR, dar_rta(rtaddr as u32));
         self.regs.write32(RSB_ADDR, reg as u32);
@@ -193,6 +205,9 @@ impl SunxiRsb {
 
     /// Performs the write8 operation.
     pub fn write8(&self, rtaddr: u8, reg: u8, val: u8) -> Result<(), BusError> {
+        if !self.regs.is_valid() {
+            return Err(BusError::InitFailed);
+        }
         self.regs.write32(RSB_CMD, RSB_CMD_WR8);
         self.regs.write32(RSB_DAR, dar_rta(rtaddr as u32));
         self.regs.write32(RSB_ADDR, reg as u32);
@@ -204,6 +219,9 @@ impl SunxiRsb {
 
     /// Performs the read16 operation.
     pub fn read16(&self, rtaddr: u8, reg: u8) -> Result<u16, BusError> {
+        if !self.regs.is_valid() {
+            return Err(BusError::InitFailed);
+        }
         self.regs.write32(RSB_CMD, RSB_CMD_RD16);
         self.regs.write32(RSB_DAR, dar_rta(rtaddr as u32));
         self.regs.write32(RSB_ADDR, reg as u32);
@@ -214,6 +232,9 @@ impl SunxiRsb {
 
     /// Performs the write16 operation.
     pub fn write16(&self, rtaddr: u8, reg: u8, val: u16) -> Result<(), BusError> {
+        if !self.regs.is_valid() {
+            return Err(BusError::InitFailed);
+        }
         self.regs.write32(RSB_CMD, RSB_CMD_WR16);
         self.regs.write32(RSB_DAR, dar_rta(rtaddr as u32));
         self.regs.write32(RSB_ADDR, reg as u32);
@@ -243,6 +264,9 @@ impl BusDriver for SunxiRsb {
     /// Performs the init operation.
     fn init(&mut self, base: usize) -> Result<(), BusError> {
         self.regs.init(base, 0x40);
+        if !self.regs.is_valid() {
+            return Err(BusError::InitFailed);
+        }
         self.soft_reset();
         self.regs
             .write32(RSB_CCR, ccr_sda_out_delay(1) | ccr_clk_div(3));

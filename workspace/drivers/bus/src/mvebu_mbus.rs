@@ -92,7 +92,7 @@ impl MvebuMbus {
             mbus_regs: MmioRegion::new(),
             sdram_regs: MmioRegion::new(),
             bridge_regs: MmioRegion::new(),
-            num_wins,
+            num_wins: num_wins.min(MAX_WINS),
             has_bridge,
             hw_io_coherency: false,
             saved_wins: [MbusWindowData {
@@ -137,6 +137,15 @@ impl MvebuMbus {
 
     /// Reads window.
     pub fn read_window(&self, win: usize) -> MbusWindowData {
+        let empty = MbusWindowData {
+            ctrl: 0,
+            base: 0,
+            remap_lo: 0,
+            remap_hi: 0,
+        };
+        if win >= self.num_wins || !self.mbus_regs.is_valid() {
+            return empty;
+        }
         let off = self.win_offset(win);
         MbusWindowData {
             ctrl: self.mbus_regs.read32(off + WIN_CTRL_OFF),
@@ -164,6 +173,9 @@ impl MvebuMbus {
         attr: u8,
         remap: Option<u64>,
     ) {
+        if win >= self.num_wins || !self.mbus_regs.is_valid() {
+            return;
+        }
         let off = self.win_offset(win);
 
         self.mbus_regs.write32(off + WIN_CTRL_OFF, 0);
@@ -182,7 +194,7 @@ impl MvebuMbus {
             }
         }
 
-        let size_field = size / 0x10000 - 1;
+        let size_field = (size / 0x10000).saturating_sub(1);
         let ctrl = WIN_CTRL_ENABLE
             | ((target as u32) << WIN_CTRL_TGT_SHIFT) & WIN_CTRL_TGT_MASK
             | ((attr as u32) << WIN_CTRL_ATTR_SHIFT) & WIN_CTRL_ATTR_MASK
@@ -193,6 +205,9 @@ impl MvebuMbus {
 
     /// Disables window.
     pub fn disable_window(&self, win: usize) {
+        if win >= self.num_wins || !self.mbus_regs.is_valid() {
+            return;
+        }
         let off = self.win_offset(win);
         self.mbus_regs.write32(off + WIN_CTRL_OFF, 0);
         self.mbus_regs.write32(off + WIN_BASE_OFF, 0);
