@@ -186,31 +186,36 @@ fn mix_timing_fallback(drbg: &mut Drbg) {
 
 /// One-time boot-time seed of the pool from RDRAND (if available).
 pub fn seed_from_rdrand() {
-    let mut drbg = DRBG.lock();
-    let mut seeded = false;
-    #[cfg(target_arch = "x86_64")]
-    {
-        let (_, _, ecx, _) = crate::arch::cpuid(1, 0);
-        if ecx & (1 << 30) != 0 {
-            seeded = true;
-            for _ in 0..8u8 {
-                match rdrand64() {
-                    Some(value) => drbg.mix_sample(7, value),
-                    None => {
-                        seeded = false;
-                        break;
+    let seeded = {
+        let mut drbg = DRBG.lock();
+        let mut seeded = false;
+        #[cfg(target_arch = "x86_64")]
+        {
+            let (_, _, ecx, _) = crate::arch::cpuid(1, 0);
+            if ecx & (1 << 30) != 0 {
+                seeded = true;
+                for _ in 0..8u8 {
+                    match rdrand64() {
+                        Some(value) => drbg.mix_sample(7, value),
+                        None => {
+                            seeded = false;
+                            break;
+                        }
                     }
                 }
             }
         }
-    }
-    if seeded {
-        drbg.credit(ENTROPY_HIGH_WATER);
+        if seeded {
+            drbg.credit(ENTROPY_HIGH_WATER);
+        } else {
+            mix_timing_fallback(&mut drbg);
+        }
         drbg.seeded = true;
+        seeded
+    };
+    if seeded {
         log::info!("[entropy] pool seeded from RDRAND");
     } else {
-        mix_timing_fallback(&mut drbg);
-        drbg.seeded = true;
         log::warn!("[entropy] RDRAND unavailable; using timing-jitter fallback seed");
     }
 }
