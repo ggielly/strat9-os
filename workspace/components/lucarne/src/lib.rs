@@ -42,5 +42,7 @@ pub mod path;
 pub mod procfs;
 pub mod resize;
 pub mod selection;
+pub mod shell;
 pub mod time;
 pub mod treemap;
+pub mod vfs;
