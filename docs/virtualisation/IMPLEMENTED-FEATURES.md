@@ -93,6 +93,26 @@
   arrêté requis). Tests L2 `s9vm_iommu` : traduction identité et permissions,
   refus croisés domaine/passthrough, désactivation, destruction et
   snapshot/restauration complet de l'IOMMU.
+- **Virtio-PCI exposés par défaut avec moteur de files** : `Devices::new()`
+  (machines complètes) ajoute les fonctions modernes virtio-PCI console (slot
+  2), bloc (slot 3) et réseau (slot 4) sur le bus 0, tandis que
+  `Devices::new_legacy()` reste sans fonction virtio. `serve_pci_mmio`
+  identifie la fenêtre BAR et la fonction, puis reflète les écritures de la
+  configuration commune moderne (features pilote, statut, sélection/taille
+  de file, adresses desc/avail/used, ready) vers le modèle virtio-MMIO
+  correspondant ; une notification dans la fenêtre notify réveille le moteur
+  de file du modèle (traitement réel des chaînes de descripteurs en mémoire
+  invité), acquitte l'interruption du modèle et signale l'achèvement côté
+  virtio-PCI (ISR ou MSI-X), les messages MSI-X étant livrés à l'APIC local.
+  Tests L2 : fonctions présentes par défaut et absentes en mode legacy,
+  requête blocs IN complète servie à travers la BAR PCI (descripteurs,
+  avail/used, statut, compteur d'achèvement, ISR), notification MSI-X
+  virtio-PCI livrée à l'APIC local.
+- **Démarrage SMP invité avec AP autonome** : test de séquence complet
+  combinant BSP/APIC local, INIT puis STARTUP, activation `AutoSched` de
+  l'AP, HLT absorbé par le noyau et réveil de l'AP autonome par un IPI fixe
+  matériel du BSP livré dans l'APIC de l'AP cible (`s9vm_smp_ipi`), avec
+  reprise de la boucle de runs autonome.
 - **Activation matérielle VMX de l'APICv** : nouveau planificateur pur
   `s9vm/apicv_vmx.rs` traduisant les capacités VT-x et les masques de contrôles
   autorisés en bits secondaires (`APIC_REGISTER_VIRTUALIZATION`,
