@@ -144,10 +144,17 @@
   table en lecture seule. Une notification de file sur un vecteur assigné
   produit un message MSI `(adresse, donnée)` si MSI-X est actif, non masqué
   et le vecteur non masqué, sinon positionne le bit du PBA ; le démasquage
-  libère les vecteurs en attente. `PciHostBridge::take_pending_msi` draine les
-  messages et le chemin MMIO d'émulation les injecte dans l'APIC local via
-  `deliver_msi`. Test L2 couvrant table/PBA, activation, masquage global,
-  masquage de vecteur, attente PBA et livraison des messages.
+  libère les vecteurs en attente. L'achèvement de file (`complete_queue`,
+  `PciHostBridge::complete_virtio_queue`) et les notifications de file
+  routent vers le vecteur MSI-X de la file ; un changement de configuration
+  (`notify_config_change`) incrémente la génération et signale le vecteur
+  config, MSI-X désactivé retombant sur les bits ISR classiques (`0x01` used
+  ring, `0x02` config). `PciHostBridge::take_pending_msi` draine les messages
+  et le chemin MMIO d'émulation ainsi que les écritures de configuration PCI
+  par ports les injectent dans l'APIC local via `deliver_msi`. Tests L2 :
+  table/PBA, activation, masquage global/vecteur, attente PBA, livraison des
+  messages, routage file/config, repli ISR, et injection réelle d'une
+  notification virtio-PCI dans l'APIC local via `s9vm_emulate`.
 - **Périphérique virtio-vsock** : modèle noyau pur avec files RX (0) et TX (1),
   en-tête `virtio_vsock_hdr` de 44 octets, service d'écho intégré sur le port
   hôte 1024 et CID invité 3 exposé en configuration (`0x100`) ; transport MMIO

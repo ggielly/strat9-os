@@ -2811,3 +2811,75 @@ fn device_state_snapshot_roundtrips() {
     assert_eq!(&restored.blk.disk()[..8], b"SNAP-DEV");
     assert!(!restored.restore_state(&snapshot[..snapshot.len() - 1]));
 }
+
+#[test]
+fn pci_virtio_msix_notification_reaches_local_apic() {
+    let mut memory = machine();
+    let mut guest = TestGuest::new(0);
+    let mut devices = Devices::new();
+    let mut apic = apic::LocalApic::new(0);
+    devices
+        .pci
+        .add_virtio(emulate::PCI_CONSOLE_SLOT, pci::virtio_device_type::CONSOLE)
+        .unwrap();
+    let address =
+        pci::PciAddress::bus0(emulate::PCI_CONSOLE_SLOT, 0).expect("valid slot");
+    let base = 0xFE00_0000u64;
+    assert!(devices.pci.config_write(
+        address,
+        pci::config::BAR0,
+        4,
+        base as u32
+    ));
+    assert!(devices.pci.config_write(
+        address,
+        pci::config::BAR1,
+        4,
+        (base >> 32) as u32
+    ));
+    let table = base + u64::from(pci::virtio_window::MSIX_TABLE);
+    assert!(devices.pci.mmio_write(table + 16, 4, 0xFEE0_0000));
+    assert!(devices.pci.mmio_write(table + 24, 4, 0x33));
+    let cap = devices
+        .pci
+        .function(address)
+        .unwrap()
+        .msix_capability()
+        .unwrap()
+        .config_offset as u16;
+    assert!(devices.pci.config_write(
+        address,
+        cap + 2,
+        2,
+        u32::from(pci::msix_control::ENABLE)
+    ));
+    assert!(devices.pci.mmio_write(base + 0x18, 2, 8));
+    assert!(devices.pci.mmio_write(base + 0x1A, 2, 1));
+    assert!(devices.pci.mmio_write(base + 0x20, 4, 0x2000));
+    assert!(devices.pci.mmio_write(base + 0x28, 4, 0x3000));
+    assert!(devices.pci.mmio_write(base + 0x30, 4, 0x4000));
+    assert!(devices.pci.mmio_write(base + 0x1C, 2, 1));
+    let off = devices.pci.mmio_read(base + 0x1E, 2).unwrap();
+    let notify = base + u64::from(pci::virtio_window::NOTIFY) + u64::from(off) * 2;
+    // Guest instruction: `mov [rax], cx` (16-bit notify write).
+    let rip = load_code(&mut memory, &[0x66, 0x89, 0x08]);
+    guest.rip = rip;
+    guest.regs[0] = notify;
+    guest.regs[1] = 0;
+    let mut memory_view = view(&mut memory, &guest);
+    assert!(handle_exit(
+        &mut devices,
+        &mut apic,
+        &mut memory_view,
+        &mut guest,
+        ExitClass::EptViolation,
+        0b010,
+        notify,
+    )
+    .expect("emulated notify write"));
+    assert_eq!(
+        apic.pending_vector(),
+        Some(0x33),
+        "the MSI-X message must be injected into the local APIC"
+    );
+}
