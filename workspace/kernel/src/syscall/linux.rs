@@ -71,6 +71,7 @@ const LINUX_MAP_ANONYMOUS: u32 = labi::MAP_ANONYMOUS;
 /// (negative values are `-errno`).
 pub fn dispatch(frame: &mut SyscallFrame) -> Result<u64, SyscallError> {
     let nr = frame.rax;
+    crate::silo::enforce_seccomp_current(nr)?;
     let a1 = frame.rdi;
     let a2 = frame.rsi;
     let a3 = frame.rdx;
@@ -85,9 +86,12 @@ pub fn dispatch(frame: &mut SyscallFrame) -> Result<u64, SyscallError> {
         nr::OPEN => linux_open(a1, a2),
         nr::OPENAT => linux_openat(a1, a2, a3),
         nr::OPENAT2 => linux_openat2(a1, a2, a3, a4),
-        nr::CLOSE => match super::linux_socket::close_if_socket(a1 as u32) {
+        nr::CLOSE => match super::linux_io_uring::close_if_uring(a1 as u32) {
             Some(result) => result,
-            None => vfs::sys_close(a1 as u32),
+            None => match super::linux_socket::close_if_socket(a1 as u32) {
+                Some(result) => result,
+                None => vfs::sys_close(a1 as u32),
+            },
         },
         nr::LSEEK => vfs::sys_lseek(a1 as u32, a2 as i64, a3 as u32),
         nr::PREAD64 => vfs::sys_pread(a1 as u32, a2, a3, a4),
@@ -192,6 +196,9 @@ pub fn dispatch(frame: &mut SyscallFrame) -> Result<u64, SyscallError> {
         nr::EPOLL_PWAIT => super::linux_socket::sys_epoll_pwait(a1, a2, a3, a4, a5, a6),
         nr::EPOLL_PWAIT2 => super::linux_socket::sys_epoll_pwait2(a1, a2, a3, a4, a5, a6),
         nr::GETTIMEOFDAY => linux_gettimeofday(a1, a2),
+        nr::IO_URING_SETUP => super::linux_io_uring::sys_setup(a1, a2),
+        nr::IO_URING_ENTER => super::linux_io_uring::sys_enter(a1, a2, a3, a4, a5),
+        nr::IO_URING_REGISTER => super::linux_io_uring::sys_register(a1, a2, a3, a4),
 
         // ── Memory ───────────────────────────────────────────────────────
         nr::MMAP => {

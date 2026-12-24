@@ -67,6 +67,31 @@ pub struct OciMount {
     pub options: Vec<String>,
 }
 
+/// One `linux.seccomp.syscalls` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OciSeccompRule {
+    pub names: Vec<String>,
+    pub action: String,
+}
+
+/// Parsed `linux.seccomp` profile subset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OciSeccomp {
+    pub default_action: String,
+    pub rules: Vec<OciSeccompRule>,
+}
+
+/// `linux.resources` cgroup limits mapped onto silo controllers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OciResources {
+    pub mem_min: u64,
+    pub mem_max: u64,
+    pub cpu_shares: u32,
+    pub cpu_quota_us: u64,
+    pub cpu_period_us: u64,
+    pub max_tasks: u32,
+}
+
 /// Parsed OCI runtime spec.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OciSpec {
@@ -79,6 +104,10 @@ pub struct OciSpec {
     pub mounts: Vec<OciMount>,
     /// `linux.namespaces[*].type` in declaration order.
     pub namespaces: Vec<String>,
+    /// `linux.resources` cgroup limits (memory/cpu/pids).
+    pub resources: OciResources,
+    /// `linux.seccomp` profile subset (default action + syscall rules).
+    pub seccomp: Option<OciSeccomp>,
     pub annotations: BTreeMap<String, String>,
 }
 
@@ -275,6 +304,175 @@ fn parse_namespaces(linux: &Value) -> Result<Vec<String>, OciError> {
     Ok(out)
 }
 
+fn seccomp_action_valid(action: &str) -> bool {
+    matches!(
+        action,
+        "SCMP_ACT_ALLOW"
+            | "SCMP_ACT_ERRNO"
+            | "SCMP_ACT_KILL"
+            | "SCMP_ACT_KILL_PROCESS"
+            | "SCMP_ACT_TRAP"
+            | "SCMP_ACT_LOG"
+    )
+}
+
+fn parse_seccomp(linux: &Value) -> Result<Option<OciSeccomp>, OciError> {
+    let Some(obj) = linux.as_object() else {
+        return Err(OciError::Invalid("linux must be an object"));
+    };
+    let Some(sc) = obj.get("seccomp") else {
+        return Ok(None);
+    };
+    if matches!(sc, Value::Null) {
+        return Ok(None);
+    }
+    let sc = sc
+        .as_object()
+        .ok_or(OciError::Invalid("linux.seccomp must be an object"))?;
+    let default_action =
+        opt_string(sc, "defaultAction")?.ok_or(OciError::Missing("seccomp.defaultAction"))?;
+    if !seccomp_action_valid(&default_action) {
+        return Err(OciError::Invalid("unsupported seccomp defaultAction"));
+    }
+    if let Some(arch) = sc
+        .get("architectures")
+        .filter(|v| !matches!(v, Value::Null))
+    {
+        let arches = string_array(arch, "seccomp.architectures must be an array")?;
+        for entry in arches {
+            if !matches!(
+                entry.as_str(),
+                "SCMP_ARCH_X86_64" | "SCMP_ARCH_X86" | "SCMP_ARCH_X32"
+            ) {
+                return Err(OciError::Invalid("unsupported seccomp architecture"));
+            }
+        }
+    }
+    let mut rules = Vec::new();
+    if let Some(list) = sc.get("syscalls").filter(|v| !matches!(v, Value::Null)) {
+        let items = list
+            .as_array()
+            .ok_or(OciError::Invalid("seccomp.syscalls must be an array"))?;
+        if items.len() > MAX_LIST_ITEMS {
+            return Err(OciError::Invalid("seccomp.syscalls too long"));
+        }
+        for item in items {
+            let rule = item
+                .as_object()
+                .ok_or(OciError::Invalid("seccomp rule must be an object"))?;
+            let names_v = rule
+                .get("names")
+                .ok_or(OciError::Missing("seccomp.syscalls.names"))?;
+            let names = string_array(names_v, "seccomp syscall names must be an array")?;
+            let action =
+                opt_string(rule, "action")?.ok_or(OciError::Missing("seccomp.syscalls.action"))?;
+            if !seccomp_action_valid(&action) {
+                return Err(OciError::Invalid("unsupported seccomp action"));
+            }
+            if names.is_empty() {
+                return Err(OciError::Invalid("seccomp rule has no names"));
+            }
+            rules.push(OciSeccompRule { names, action });
+        }
+    }
+    Ok(Some(OciSeccomp {
+        default_action,
+        rules,
+    }))
+}
+
+fn parse_resources(linux: &Value) -> Result<OciResources, OciError> {
+    let Some(obj) = linux.as_object() else {
+        return Err(OciError::Invalid("linux must be an object"));
+    };
+    let Some(res) = obj.get("resources") else {
+        return Ok(OciResources::default());
+    };
+    if matches!(res, Value::Null) {
+        return Ok(OciResources::default());
+    }
+    let res = res
+        .as_object()
+        .ok_or(OciError::Invalid("linux.resources must be an object"))?;
+    let mut out = OciResources::default();
+    if let Some(mem) = res.get("memory").filter(|v| !matches!(v, Value::Null)) {
+        let mem = mem.as_object().ok_or(OciError::Invalid(
+            "linux.resources.memory must be an object",
+        ))?;
+        if let Some(v) = mem
+            .get("reservation")
+            .or_else(|| mem.get("min"))
+            .filter(|v| !matches!(v, Value::Null))
+        {
+            out.mem_min = v
+                .as_u64()
+                .ok_or(OciError::Invalid("memory.reservation must be unsigned"))?;
+        }
+        if let Some(v) = mem.get("limit").filter(|v| !matches!(v, Value::Null)) {
+            out.mem_max = v
+                .as_u64()
+                .ok_or(OciError::Invalid("memory.limit must be unsigned"))?;
+        }
+    }
+    if let Some(cpu) = res.get("cpu").filter(|v| !matches!(v, Value::Null)) {
+        let cpu = cpu
+            .as_object()
+            .ok_or(OciError::Invalid("linux.resources.cpu must be an object"))?;
+        if let Some(v) = cpu.get("shares").filter(|v| !matches!(v, Value::Null)) {
+            let shares = v
+                .as_u64()
+                .ok_or(OciError::Invalid("cpu.shares must be unsigned"))?;
+            out.cpu_shares =
+                u32::try_from(shares).map_err(|_| OciError::Invalid("cpu.shares too large"))?;
+        }
+        if let Some(v) = cpu.get("quota").filter(|v| !matches!(v, Value::Null)) {
+            let quota = v
+                .as_i64()
+                .ok_or(OciError::Invalid("cpu.quota must be an integer"))?;
+            if quota < -1 {
+                return Err(OciError::Invalid("cpu.quota must be >= -1"));
+            }
+            out.cpu_quota_us = if quota > 0 { quota as u64 } else { 0 };
+        }
+        if let Some(v) = cpu.get("period").filter(|v| !matches!(v, Value::Null)) {
+            out.cpu_period_us = v
+                .as_u64()
+                .ok_or(OciError::Invalid("cpu.period must be unsigned"))?;
+        }
+    }
+    if let Some(pids) = res.get("pids").filter(|v| !matches!(v, Value::Null)) {
+        let pids = pids
+            .as_object()
+            .ok_or(OciError::Invalid("linux.resources.pids must be an object"))?;
+        if let Some(v) = pids.get("limit").filter(|v| !matches!(v, Value::Null)) {
+            let limit = v
+                .as_u64()
+                .ok_or(OciError::Invalid("pids.limit must be unsigned"))?;
+            out.max_tasks =
+                u32::try_from(limit).map_err(|_| OciError::Invalid("pids.limit too large"))?;
+        }
+    }
+    if out.mem_max != 0 && out.mem_min > out.mem_max {
+        return Err(OciError::Invalid("memory.reservation exceeds limit"));
+    }
+    if out.cpu_shares != 0 && !(2..=262_144).contains(&out.cpu_shares) {
+        return Err(OciError::Invalid("cpu.shares out of range"));
+    }
+    if out.cpu_quota_us != 0 && out.cpu_period_us == 0 {
+        return Err(OciError::Invalid("cpu.quota requires cpu.period"));
+    }
+    if out.cpu_period_us != 0 && !(1_000..=1_000_000).contains(&out.cpu_period_us) {
+        return Err(OciError::Invalid("cpu.period out of range"));
+    }
+    if out.cpu_quota_us != 0 && out.cpu_quota_us < 1_000 {
+        return Err(OciError::Invalid("cpu.quota out of range"));
+    }
+    if out.max_tasks > 64 {
+        return Err(OciError::Invalid("pids.limit exceeds silo capacity"));
+    }
+    Ok(out)
+}
+
 /// Parses an OCI `config.json` document.
 pub fn parse_config(bytes: &[u8]) -> Result<OciSpec, OciError> {
     let value = json::parse(bytes).map_err(OciError::Json)?;
@@ -313,9 +511,9 @@ pub fn parse_config(bytes: &[u8]) -> Result<OciSpec, OciError> {
         None | Some(Value::Null) => BTreeMap::new(),
         Some(v) => parse_annotations(v)?,
     };
-    let namespaces = match obj.get("linux") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(v) => parse_namespaces(v)?,
+    let (namespaces, resources, seccomp) = match obj.get("linux") {
+        None | Some(Value::Null) => (Vec::new(), OciResources::default(), None),
+        Some(v) => (parse_namespaces(v)?, parse_resources(v)?, parse_seccomp(v)?),
     };
 
     Ok(OciSpec {
@@ -326,6 +524,8 @@ pub fn parse_config(bytes: &[u8]) -> Result<OciSpec, OciError> {
         domainname,
         mounts,
         namespaces,
+        resources,
+        seccomp,
         annotations,
     })
 }

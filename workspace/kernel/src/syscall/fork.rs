@@ -337,6 +337,9 @@ fn build_child_task(
             // and take an extra reference for every inherited EP_RECV entry.
             ipc_v2: crate::sync::SpinLock::new(parent.process.ipc_v2.lock().fork_clone()),
             linux_sockets: crate::sync::SpinLock::new(parent.process.linux_sockets.lock().clone()),
+            linux_io_urings: crate::sync::SpinLock::new(
+                parent.process.linux_io_urings.lock().clone(),
+            ),
         }),
         // POSIX: pending signals are NOT inherited by the child.
         pending_signals: SignalSet::new(),

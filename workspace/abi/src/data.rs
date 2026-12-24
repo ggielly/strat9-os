@@ -144,6 +144,29 @@ pub struct SiloLaunch {
     /// Namespace flags (`NS_FLAG_*`): PID, UTS, mount, IPC, network, user,
     /// cgroup and time markers.
     pub namespace_flags: u64,
+    /// Default seccomp action when no rule matches (`SECCOMP_ACTION_*`).
+    pub seccomp_default: u64,
+    /// Pointer to an array of `SiloSeccompRule` (0 = none).
+    pub seccomp_rules_ptr: u64,
+    /// Number of seccomp rules in the array.
+    pub seccomp_rules_count: u64,
+}
+
+/// One seccomp syscall rule: `nr` with action (`SECCOMP_ACTION_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+pub struct SiloSeccompRule {
+    pub nr: u32,
+    pub action: u32,
+}
+impl SiloSeccompRule {
+    pub const SIZE: usize = core::mem::size_of::<Self>();
+    /// Allow the syscall.
+    pub const ACTION_ALLOW: u32 = 0;
+    /// Refuse the syscall with `EPERM`.
+    pub const ACTION_ERRNO: u32 = 1;
+    /// Kill the task on the syscall (`SIGSYS`).
+    pub const ACTION_KILL: u32 = 2;
 }
 
 /// One bind mount requested for a silo through `SYS_SILO_SET_LAUNCH`.

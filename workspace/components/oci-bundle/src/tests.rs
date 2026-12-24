@@ -239,3 +239,80 @@ fn hostname_defaults_to_name_and_can_be_overridden() {
     let spec = parse_config(br#"{"root":{"path":"rootfs"},"process":{"args":["/x"]}}"#).unwrap();
     assert_eq!(compile(&spec, "c", "/b").unwrap().hostname, "c");
 }
+
+#[test]
+fn parses_linux_resources_limits() {
+    let spec = parse_config(
+        br#"{
+                "root": {"path": "rootfs"},
+                "process": {"args": ["/x"]},
+                "linux": {
+                    "namespaces": [{"type": "cgroup"}],
+                    "resources": {
+                        "memory": {"limit": 134217728, "reservation": 16777216},
+                        "cpu": {"shares": 1024, "quota": 50000, "period": 100000},
+                        "pids": {"limit": 64}
+                    }
+                }
+            }"#,
+    )
+    .unwrap();
+    assert_eq!(spec.resources.mem_max, 128 * 1024 * 1024);
+    assert_eq!(spec.resources.mem_min, 16 * 1024 * 1024);
+    assert_eq!(spec.resources.cpu_shares, 1024);
+    assert_eq!(spec.resources.cpu_quota_us, 50_000);
+    assert_eq!(spec.resources.cpu_period_us, 100_000);
+    assert_eq!(spec.resources.max_tasks, 64);
+    let plan = compile(&spec, "cg", "/b").unwrap();
+    assert_eq!(plan.resources, spec.resources);
+
+    let bad = br#"{
+            "root": {"path": "rootfs"},
+            "process": {"args": ["/x"]},
+            "linux": {"resources": {"memory": {"limit": 1, "reservation": 2}}}
+        }"#;
+    assert!(parse_config(bad).is_err());
+    let bad_cpu = br#"{
+            "root": {"path": "rootfs"},
+            "process": {"args": ["/x"]},
+            "linux": {"resources": {"cpu": {"quota": 1000}}}
+        }"#;
+    assert!(parse_config(bad_cpu).is_err());
+}
+#[test]
+fn parses_linux_seccomp_profile_and_rejects_bad_actions() {
+    let ok = parse_config(
+        br#"{
+                "linux": {
+                    "seccomp": {
+                        "defaultAction": "SCMP_ACT_ERRNO",
+                        "architectures": ["SCMP_ARCH_X86_64"],
+                        "syscalls": [
+                            {"names": ["read", "write"], "action": "SCMP_ACT_ALLOW"},
+                            {"names": ["getpid"], "action": "SCMP_ACT_KILL_PROCESS"}
+                        ]
+                    }
+                }
+            }"#,
+    )
+    .unwrap();
+    let sc = ok.seccomp.expect("seccomp profile");
+    assert_eq!(sc.default_action, "SCMP_ACT_ERRNO");
+    assert_eq!(sc.rules.len(), 2);
+    assert_eq!(
+        sc.rules[0].names,
+        vec!["read".to_string(), "write".to_string()]
+    );
+    assert_eq!(sc.rules[1].action, "SCMP_ACT_KILL_PROCESS");
+    assert!(
+        parse_config(br#"{"linux": {"seccomp": {"defaultAction": "SCMP_ACT_BOGUS"}}}"#).is_err()
+    );
+    assert!(parse_config(
+            br#"{"linux": {"seccomp": {"defaultAction": "SCMP_ACT_ERRNO", "syscalls": [{"names": ["read"], "action": "BAD"}]}}}"#
+        )
+        .is_err());
+    assert!(parse_config(
+            br#"{"linux": {"seccomp": {"defaultAction": "SCMP_ACT_ERRNO", "syscalls": [{"names": [], "action": "SCMP_ACT_ALLOW"}]}}}"#
+        )
+        .is_err());
+}

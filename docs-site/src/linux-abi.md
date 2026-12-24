@@ -55,6 +55,8 @@ args), `execve`, `exit`, `exit_group`, `wait4` (zeroed rusage), `getpid`,
 `personality` (no-op), `getrlimit`, `setrlimit`, `prlimit64` (read-only),
 `time`, `sched_getaffinity`, `sched_setaffinity`.
 
+Async I/O: `io_uring_setup` (425), `io_uring_enter` (426) and
+`io_uring_register` (427) with Linux x86_64 ring layouts.
 Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream), `bind`, `connect`,
 `listen`, `accept`, `accept4`, `sendto`, `recvfrom`, `socketpair` (AF_UNIX
 stream, in-memory buffers), `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg`,
@@ -121,15 +123,27 @@ stream, in-memory buffers), `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg`,
   silo); the global VFS mount table is still shared by IPC port mount paths.
   `network`, `user`, `cgroup` and `time` are validated and carried in the silo
   record, but full network-stack, uid/gid-map, cgroup and time namespace
-  isolation, cgroup resource controllers and seccomp filters are not enforced.
-- **Known remaining gaps**: `io_uring`, `waitid`, `getcpu`, seccomp, real
-  network/user/cgroup namespace backends and cgroup controllers return
+  isolation are not enforced.
+- **Silo cgroup controllers and seccomp**: OCI `linux.resources` maps
+  `memory.limit`/`reservation`, `cpu.shares`/`quota`/`period` and
+  `pids.limit` onto `SiloConfig` limits (kernel memory account, scheduler
+  bandwidth and max task checks). OCI `linux.seccomp` parses `defaultAction`,
+  architectures and syscall rules; `strate-init` converts syscall names to
+  Linux x86_64 numbers and passes `seccomp_default`/`SiloSeccompRule` to
+  `SILO_SET_LAUNCH`. The Linux dispatcher enforces allow (`0`), errno (`EPERM`,
+  `1`) and kill (`SIGSYS`, `2`) actions; complex BPF filters are not
+  interpreted.
+- **`io_uring`** is synchronous/basic: `io_uring_setup/enter/register`,
+  Linux x86_64 SQ/CQ/SQE mappings via `IORING_OFF_*`, NOP/READ/WRITE/
+  READV/WRITEV/FSYNC/CLOSE completions, buffer/file registration. No SQPOLL/
+  IOPOLL, async workers, timeouts or advanced opcodes.
+- **Known remaining gaps**: `waitid`, `getcpu`, real network/user/cgroup/time
+  namespace backends, SCM_RIGHTS and full `AF_UNIX` pathname binding return
   `ENOSYS`/remain unenforced.
-- **`io_uring`, `waitid`, `getcpu`** and the rest of the table return `ENOSYS`.
 
 ## Container namespace (per silo)
 
-`SiloLaunch` (144 bytes, `SYS_SILO_SET_LAUNCH` = 815) configures:
+`SiloLaunch` (168 bytes, `SYS_SILO_SET_LAUNCH` = 815) configures:
 
 | Field | Effect |
 |---|---|
@@ -140,6 +154,8 @@ stream, in-memory buffers), `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg`,
 | `hostname_ptr`/`hostname_len`, `domainname_ptr`/`domainname_len` | per-silo UTS names (`uname`) |
 | `uid`, `gid` | task credentials applied at start |
 | `namespace_flags` | `NS_FLAG_*`: bit 0 PID, bit 1 UTS, bit 2 mount, bit 3 IPC, bit 4 network, bit 5 user, bit 6 cgroup, bit 7 time |
+| `seccomp_default` | default seccomp action (`0` allow, `1` EPERM, `2` SIGSYS/kill) |
+| `seccomp_rules_ptr`/`seccomp_rules_count` | array of `SiloSeccompRule { nr: u32, action: u32 }` (8 bytes each, max 512) |
 | `mounts_ptr`/`mounts_count` | up to 32 `SiloMountDesc { dest_ptr, dest_len, src_ptr, src_len, flags }` (40 bytes each) |
 
 Mount flags: bit 0 `FLAG_READ_ONLY`, bit 1 `FLAG_TMPFS`.
@@ -159,7 +175,8 @@ compiles a validated `SiloSpec`:
 
 - dependency-free JSON parser with escapes/surrogates and a depth cap;
 - `process.args/env/cwd/user`, `root.path/readonly`, `hostname`, `domainname`,
-  `mounts`, `linux.namespaces`, `annotations`;
+  `mounts`, `linux.namespaces`, `linux.resources` (memory/cpu/pids limits),
+`linux.seccomp` (default action + syscall rules), `annotations`;
 - path validation: bundle/rootfs/entrypoint/cwd/mount destinations normalised,
   escapes rejected, container name validated, `SILO_FLAG_LINUX_ABI` set.
 
@@ -198,7 +215,8 @@ normal `[[silos.strates]]` binary.
 - Kernel selftest (`linux-abi-test`): a Ring-3 task with `ProcessAbi::Linux`
   runs `getpid`, `socket`+`close`, `brk`, `uname` (checking the `Linux`
   utsname bytes), `getuid`, `rseq` register/busy/unregister, `statx`,
-  `openat2` (including `RESOLVE_BENEATH`), `socketpair` I/O, `epoll` wait,
+  `openat2` (including `RESOLVE_BENEATH`), `io_uring_setup/enter/register`,
+  `socketpair` I/O, `epoll` wait,
   `sendmmsg`/`recvmmsg`,
   `clone(CLONE_VM|CLONE_THREAD)` and `clone3` thread creation, and
   `exit_group`. It runs in the selftest ISO after `fork-test` and logs
