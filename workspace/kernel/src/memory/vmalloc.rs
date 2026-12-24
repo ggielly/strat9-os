@@ -982,16 +982,35 @@ pub fn vfree(ptr: *mut u8, token: &IrqDisabledToken) -> bool {
 
             let page_count = (*node).page_count;
             let virt_start = VMALLOC_VIRT_START + ((*node).start_page as u64 * 4096);
-            let frames = (*node).frames.take().unwrap();
 
+            let mut unmap_failed = false;
             for i in 0..page_count {
                 let page_start = virt_start + (i as u64 * 4096);
+                if crate::memory::paging::translate(VirtAddr::new(page_start)).is_none() {
+                    continue;
+                }
                 let page = Page::containing_address(VirtAddr::new(page_start));
                 // unmap_page_kernel acquires/releases KERNEL_PT_LOCK internally.
                 // Lock order: VMALLOC => KERNEL_PT_LOCK : consistent with vmalloc().
-                let _ = unmap_page_kernel(page);
+                if unmap_page_kernel(page).is_err() {
+                    unmap_failed = true;
+                    break;
+                }
+            }
+            if unmap_failed {
+                // Keep the node live and its frames pinned: freeing them with
+                // a mapping still present would let the buddy hand them out
+                // while stale translations point at them. A later vfree can
+                // skip already-unmapped pages and complete the release.
+                vm.insert_alloc_node(node);
+                serial_println!(
+                    "[vmalloc] vfree: unmap failed for 0x{:x}; keeping allocation live",
+                    addr
+                );
+                return false;
             }
 
+            let frames = (*node).frames.take().unwrap();
             let range_start = VirtAddr::new(virt_start);
             let range_end = VirtAddr::new(virt_start + (page_count as u64 * 4096));
 
