@@ -55,6 +55,7 @@
 
 pub mod acpi;
 pub mod apic;
+pub mod apicv;
 pub mod backend;
 pub mod bios;
 pub mod biosrom;
