@@ -249,3 +249,34 @@ impl From<crate::ipc::channel::ChannelError> for SyscallError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_errors_follow_linux_negative_errno_encoding() {
+        assert_eq!(SyscallError::PermissionDenied.to_raw() as i64, -1);
+        assert_eq!(SyscallError::NotFound.to_raw() as i64, -2);
+        assert_eq!(SyscallError::BadHandle.to_raw() as i64, -9);
+        assert_eq!(SyscallError::Fault.to_raw() as i64, -14);
+        assert_eq!(SyscallError::InvalidArgument.to_raw() as i64, -22);
+        assert_eq!(SyscallError::Pipe.to_raw() as i64, -32);
+        assert_eq!(SyscallError::NotImplemented.to_raw() as i64, -38);
+        assert_eq!(SyscallError::NotSupported.to_raw() as i64, -95);
+        assert_eq!(SyscallError::TimedOut.to_raw() as i64, -110);
+    }
+
+    #[test]
+    fn from_code_round_trips_and_rejects_unknown() {
+        assert_eq!(SyscallError::from_code(-2), SyscallError::NotFound);
+        assert_eq!(
+            SyscallError::from_code(-95),
+            SyscallError::NotSupported
+        );
+        assert_eq!(
+            SyscallError::from_code(-12345),
+            SyscallError::InvalidArgument
+        );
+    }
+}

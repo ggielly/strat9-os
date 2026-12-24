@@ -159,15 +159,17 @@ pub fn sys_volume_read(
     // Allocate a single kernel buffer for the full transfer, then copy to user
     // in one shot. This eliminates the per-sector alloc/free overhead inside
     // the driver (see virtio_block.rs do_request / ahci.rs submit_cmd).
+    let user = UserSliceWrite::new(buf_ptr, nbytes)?;
     let mut kbuf = alloc::vec![0u8; nbytes];
     let buf_slice = &mut kbuf[..nbytes];
     device.read_sectors(sector, count, buf_slice)?;
 
-    let user = UserSliceWrite::new(buf_ptr, nbytes)?;
-    user.copy_from(buf_slice);
+    if user.copy_from(buf_slice) != nbytes {
+        return Err(SyscallError::Fault);
+    }
 
     if sector == 0 {
-        crate::serial_println!(
+        log::trace!(
             "[volume-read] bulk handle={} sector={} count={} ptr={:#x}",
             handle,
             sector,

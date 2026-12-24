@@ -27,7 +27,7 @@ use core::sync::atomic::Ordering;
 use super::error::SyscallError;
 use crate::{
     memory::userslice::{UserSliceRead, UserSliceReadWrite},
-    process::{block_current_task, current_task_id, wake_task},
+    process::{block_current_task, wake_task},
     sync::{FixedQueue, SpinLock, SpinLockGuard},
 };
 
@@ -85,6 +85,10 @@ impl FutexQueue {
 }
 
 struct FutexBucketEntry {
+    /// Thread group owning the futex word. Futex addresses are virtual
+    /// per-process values, so two processes mapping the same VA must not
+    /// share a wait queue.
+    tgid: u32,
     addr: u64,
     queue: Arc<FutexQueue>,
 }
@@ -100,19 +104,21 @@ impl FutexBucket {
         }
     }
 
-    fn lookup(&self, addr: u64) -> Option<Arc<FutexQueue>> {
+    fn lookup(&self, tgid: u32, addr: u64) -> Option<Arc<FutexQueue>> {
         self.entries.iter().find_map(|slot| match slot {
-            Some(entry) if entry.addr == addr => Some(entry.queue.clone()),
+            Some(entry) if entry.tgid == tgid && entry.addr == addr => Some(entry.queue.clone()),
             _ => None,
         })
     }
 
-    fn get_or_insert(&mut self, addr: u64) -> Result<Arc<FutexQueue>, SyscallError> {
+    fn get_or_insert(&mut self, tgid: u32, addr: u64) -> Result<Arc<FutexQueue>, SyscallError> {
         let mut empty_slot = None;
 
         for (index, slot) in self.entries.iter_mut().enumerate() {
             match slot {
-                Some(entry) if entry.addr == addr => return Ok(entry.queue.clone()),
+                Some(entry) if entry.tgid == tgid && entry.addr == addr => {
+                    return Ok(entry.queue.clone())
+                }
                 None if empty_slot.is_none() => empty_slot = Some(index),
                 _ => {}
             }
@@ -124,6 +130,7 @@ impl FutexBucket {
 
         let queue = Arc::new(FutexQueue::new());
         self.entries[index] = Some(FutexBucketEntry {
+            tgid,
             addr,
             queue: queue.clone(),
         });
@@ -146,11 +153,12 @@ impl FutexBucket {
     /// `queue.waiters.lock()` in the syscall handlers release the bucket
     /// lock before acquiring waiters (bucket is released inside `get_queue`/
     /// `lookup_queue` before the returned Arc is used).
-    fn remove_if_empty(&mut self, addr: u64, queue: &Arc<FutexQueue>) {
+    fn remove_if_empty(&mut self, tgid: u32, addr: u64, queue: &Arc<FutexQueue>) {
         for slot in &mut self.entries {
             let should_remove = match slot {
                 Some(entry)
-                    if entry.addr == addr
+                    if entry.tgid == tgid
+                        && entry.addr == addr
                         && Arc::ptr_eq(&entry.queue, queue)
                         && entry.queue.is_empty() =>
                 {
@@ -171,30 +179,29 @@ static FUTEX_QUEUES: [SpinLock<FutexBucket>; FUTEX_QUEUE_BUCKETS] =
     [const { SpinLock::new(FutexBucket::new()) }; FUTEX_QUEUE_BUCKETS];
 
 #[inline]
-fn futex_bucket_index(addr: u64) -> usize {
-    // Fibonacci hashing: multiply by the 64-bit golden-ratio constant then
-    // take the top byte.  This spreads all address bits across the index,
-    // avoiding the hot-bucket problem of the old `(addr >> 2) & 63` which
-    // only used 6 bits and caused all page-offset-0 addresses to collide.
-    // FUTEX_QUEUE_BUCKETS must remain a power of two for the mask to work.
-    let h = addr.wrapping_mul(0x9e37_79b9_7f4a_7c15_u64);
+fn futex_bucket_index(tgid: u32, addr: u64) -> usize {
+    // Fibonacci hashing: mix both the owning thread group and the virtual
+    // address before taking the top bits. FUTEX_QUEUE_BUCKETS must remain a
+    // power of two for the mask to work.
+    let key = addr ^ ((tgid as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15_u64));
+    let h = key.wrapping_mul(0x9e37_79b9_7f4a_7c15_u64);
     (h >> (64 - FUTEX_QUEUE_BUCKETS.trailing_zeros())) as usize
 }
 
 #[inline]
-fn futex_bucket(addr: u64) -> &'static SpinLock<FutexBucket> {
-    &FUTEX_QUEUES[futex_bucket_index(addr)]
+fn futex_bucket(tgid: u32, addr: u64) -> &'static SpinLock<FutexBucket> {
+    &FUTEX_QUEUES[futex_bucket_index(tgid, addr)]
 }
 
-fn lookup_queue(addr: u64) -> Option<Arc<FutexQueue>> {
-    let bucket = futex_bucket(addr).lock();
-    bucket.lookup(addr)
+fn lookup_queue(tgid: u32, addr: u64) -> Option<Arc<FutexQueue>> {
+    let bucket = futex_bucket(tgid, addr).lock();
+    bucket.lookup(tgid, addr)
 }
 
 /// Returns queue.
-fn get_queue(addr: u64) -> Result<Arc<FutexQueue>, SyscallError> {
-    let mut bucket = futex_bucket(addr).lock();
-    bucket.get_or_insert(addr)
+fn get_queue(tgid: u32, addr: u64) -> Result<Arc<FutexQueue>, SyscallError> {
+    let mut bucket = futex_bucket(tgid, addr).lock();
+    bucket.get_or_insert(tgid, addr)
 }
 
 /// Reads u32.
@@ -226,6 +233,7 @@ where
     if (addr & 0x3) != 0 {
         return Err(SyscallError::InvalidArgument);
     }
+    let _guard = crate::memory::userslice::UserAccessGuard::new();
     let _slice = UserSliceReadWrite::new(addr, core::mem::size_of::<u32>())
         .map_err(|_| SyscallError::Fault)?;
     let ptr = addr as *mut u32;
@@ -282,21 +290,22 @@ fn wake_from_waiters(
 
 /// Performs the do requeue operation.
 fn do_requeue(
+    tgid: u32,
     addr1: u64,
     max_wake: u32,
     max_requeue: u32,
     addr2: u64,
 ) -> Result<u64, SyscallError> {
     if addr1 == addr2 {
-        return sys_futex_wake(addr1, max_wake);
+        return wake_for_tgid(tgid, addr1, max_wake);
     }
 
-    let queue1 = lookup_queue(addr1);
+    let queue1 = lookup_queue(tgid, addr1);
     let Some(queue1) = queue1 else {
         return Ok(0);
     };
 
-    let queue2 = get_queue(addr2)?;
+    let queue2 = get_queue(tgid, addr2)?;
 
     let mut woke = 0u64;
     let mut requeued = 0u64;
@@ -327,8 +336,8 @@ fn do_requeue(
         }
     }
 
-    try_gc_queue(addr1, &queue1);
-    try_gc_queue(addr2, &queue2);
+    try_gc_queue(tgid, addr1, &queue1);
+    try_gc_queue(tgid, addr2, &queue2);
 
     Ok(woke + requeued)
 }
@@ -348,7 +357,7 @@ fn do_requeue(
 /// TOCTOU note: a task may enqueue between phase 1 and phase 2.  This is
 /// safe: `remove_if_empty` re-checks `is_empty()` under the bucket lock,
 /// so a queue with live waiters is never removed.
-fn try_gc_queue(addr: u64, queue: &Arc<FutexQueue>) {
+fn try_gc_queue(tgid: u32, addr: u64, queue: &Arc<FutexQueue>) {
     // Phase 1: early exit if still has waiters.
     {
         let waiters = queue.waiters.lock();
@@ -357,8 +366,8 @@ fn try_gc_queue(addr: u64, queue: &Arc<FutexQueue>) {
         }
     }
     // Phase 2: remove under bucket lock, with re-verification inside.
-    let mut bucket = futex_bucket(addr).lock();
-    bucket.remove_if_empty(addr, queue);
+    let mut bucket = futex_bucket(tgid, addr).lock();
+    bucket.remove_if_empty(tgid, addr, queue);
 }
 
 struct FutexWakeOpEncode {
@@ -437,39 +446,61 @@ pub fn sys_futex_wait(_addr: u64, _val: u32, _timeout_ns: u64) -> Result<u64, Sy
         return Err(SyscallError::InvalidArgument);
     }
 
-    let id = current_task_id().ok_or(SyscallError::PermissionDenied)?;
-    let queue = get_queue(addr)?;
+    let task = crate::process::current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    let id = task.id;
+    let tgid = task.tgid;
+    let queue = get_queue(tgid, addr)?;
 
     let saved_deadline = if timeout_ns != 0 {
         let deadline = crate::syscall::time::current_time_ns().saturating_add(timeout_ns);
-        if let Some(task) = crate::process::get_task_by_id(id) {
-            task.wake_deadline_ns.store(deadline, Ordering::Relaxed);
-        }
+        task.wake_deadline_ns.store(deadline, Ordering::Relaxed);
         deadline
     } else {
         0
     };
 
     // Hold the futex queue lock while validating the futex word and enqueuing.
-    {
+    let enqueue = {
         let mut waiters = queue.waiters.lock();
-        let cur = read_u32(addr)?;
+        let cur = match read_u32(addr) {
+            Ok(cur) => cur,
+            Err(error) => {
+                drop(waiters);
+                if timeout_ns != 0 {
+                    task.wake_deadline_ns.store(0, Ordering::Relaxed);
+                }
+                try_gc_queue(tgid, addr, &queue);
+                return Err(error);
+            }
+        };
         if cur != val {
-            if let Some(task) = crate::process::get_task_by_id(id) {
+            drop(waiters);
+            if timeout_ns != 0 {
                 task.wake_deadline_ns.store(0, Ordering::Relaxed);
             }
+            try_gc_queue(tgid, addr, &queue);
             return Err(SyscallError::Again);
         }
-        waiters.push_back(id).map_err(|_| SyscallError::QueueFull)?;
+        waiters.push_back(id).map_err(|_| SyscallError::QueueFull)
+    };
+    if enqueue.is_err() {
+        if timeout_ns != 0 {
+            task.wake_deadline_ns.store(0, Ordering::Relaxed);
+        }
+        try_gc_queue(tgid, addr, &queue);
+        return Err(SyscallError::QueueFull);
     }
 
     block_current_task();
 
     queue.remove_waiter(id);
-    try_gc_queue(addr, &queue);
+    try_gc_queue(tgid, addr, &queue);
 
-    if let Some(task) = crate::process::get_task_by_id(id) {
+    if timeout_ns != 0 {
         task.wake_deadline_ns.store(0, Ordering::Relaxed);
+    }
+    if crate::process::has_pending_signals() {
+        return Err(SyscallError::Interrupted);
     }
     if timeout_ns != 0 && saved_deadline != 0 {
         let now = crate::syscall::time::current_time_ns();
@@ -481,11 +512,13 @@ pub fn sys_futex_wait(_addr: u64, _val: u32, _timeout_ns: u64) -> Result<u64, Sy
     Ok(0)
 }
 
-/// SYS_FUTEX_WAKE: Wake waiters on a futex
-pub fn sys_futex_wake(_addr: u64, _max_wake: u32) -> Result<u64, SyscallError> {
-    let addr = _addr;
-    let max_wake = _max_wake;
-    let queue = lookup_queue(addr);
+/// Wake waiters of `addr` in thread group `tgid` (shared with cleanup paths).
+pub(crate) fn wake_for_tgid(
+    tgid: u32,
+    addr: u64,
+    max_wake: u32,
+) -> Result<u64, SyscallError> {
+    let queue = lookup_queue(tgid, addr);
 
     let Some(queue) = queue else {
         return Ok(0);
@@ -502,41 +535,62 @@ pub fn sys_futex_wake(_addr: u64, _max_wake: u32) -> Result<u64, SyscallError> {
         }
     }
 
-    try_gc_queue(addr, &queue);
+    try_gc_queue(tgid, addr, &queue);
 
     Ok(woke)
 }
 
+/// SYS_FUTEX_WAKE: Wake waiters on a futex
+pub fn sys_futex_wake(addr: u64, max_wake: u32) -> Result<u64, SyscallError> {
+    if addr & 3 != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let task = crate::process::current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    wake_for_tgid(task.tgid, addr, max_wake)
+}
+
 /// SYS_FUTEX_REQUEUE: Requeue waiters from one futex to another
 pub fn sys_futex_requeue(
-    _addr1: u64,
-    _max_wake: u32,
-    _max_requeue: u32,
-    _addr2: u64,
+    addr1: u64,
+    max_wake: u32,
+    max_requeue: u32,
+    addr2: u64,
 ) -> Result<u64, SyscallError> {
-    do_requeue(_addr1, _max_wake, _max_requeue, _addr2)
+    if addr1 & 3 != 0 || addr2 & 3 != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let tgid = crate::process::current_task_clone()
+        .ok_or(SyscallError::PermissionDenied)?
+        .tgid;
+    do_requeue(tgid, addr1, max_wake, max_requeue, addr2)
 }
 
 /// SYS_FUTEX_CMP_REQUEUE: Conditional requeue
 pub fn sys_futex_cmp_requeue(
-    _addr1: u64,
-    _max_wake: u32,
-    _max_requeue: u32,
-    _addr2: u64,
-    _expected_val: u32,
+    addr1: u64,
+    max_wake: u32,
+    max_requeue: u32,
+    addr2: u64,
+    expected_val: u32,
 ) -> Result<u64, SyscallError> {
-    if _addr1 == _addr2 {
-        let cur = read_u32(_addr1)?;
-        if cur != _expected_val {
+    if addr1 & 3 != 0 || addr2 & 3 != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let tgid = crate::process::current_task_clone()
+        .ok_or(SyscallError::PermissionDenied)?
+        .tgid;
+    if addr1 == addr2 {
+        let cur = read_u32(addr1)?;
+        if cur != expected_val {
             return Err(SyscallError::Again);
         }
-        return sys_futex_wake(_addr1, _max_wake);
+        return wake_for_tgid(tgid, addr1, max_wake);
     }
 
-    let queue1 = lookup_queue(_addr1);
+    let queue1 = lookup_queue(tgid, addr1);
     let Some(queue1) = queue1 else {
-        let cur = read_u32(_addr1)?;
-        if cur != _expected_val {
+        let cur = read_u32(addr1)?;
+        if cur != expected_val {
             return Err(SyscallError::Again);
         }
         return Ok(0);
@@ -546,48 +600,54 @@ pub fn sys_futex_cmp_requeue(
     // This avoids consuming a slot on the common EAGAIN path (e.g. lock
     // already taken by another thread).  The authoritative check is
     // re-done under the waiter locks below to close the race window.
-    let cur_prelim = read_u32(_addr1)?;
-    if cur_prelim != _expected_val {
+    let cur_prelim = read_u32(addr1)?;
+    if cur_prelim != expected_val {
         return Err(SyscallError::Again);
     }
 
-    let queue2 = get_queue(_addr2)?;
+    let queue2 = get_queue(tgid, addr2)?;
     let mut woke = 0u64;
     let mut requeued = 0u64;
+    let mut failure: Option<SyscallError> = None;
 
     {
-        let (mut w1, mut w2) = lock_two_queues(_addr1, &queue1, _addr2, &queue2);
+        let (mut w1, mut w2) = lock_two_queues(addr1, &queue1, addr2, &queue2);
         // Authoritative check: re-read under both waiter locks so no waker
         // can race between the val read and the requeue.
-        let cur = read_u32(_addr1)?;
-        if cur != _expected_val {
-            return Err(SyscallError::Again);
-        }
-        while woke < _max_wake as u64 {
-            if let Some(id) = w1.pop_front() {
-                if wake_task(id) {
-                    woke += 1;
+        match read_u32(addr1) {
+            Ok(cur) if cur == expected_val => {
+                while woke < max_wake as u64 {
+                    if let Some(id) = w1.pop_front() {
+                        if wake_task(id) {
+                            woke += 1;
+                        }
+                    } else {
+                        break;
+                    }
                 }
-            } else {
-                break;
-            }
-        }
-        while requeued < _max_requeue as u64 {
-            if let Some(id) = w1.pop_front() {
-                if w2.push_back(id).is_err() {
-                    let _ = w1.push_back(id);
-                    break;
+                while requeued < max_requeue as u64 {
+                    if let Some(id) = w1.pop_front() {
+                        if w2.push_back(id).is_err() {
+                            let _ = w1.push_back(id);
+                            break;
+                        }
+                        requeued += 1;
+                    } else {
+                        break;
+                    }
                 }
-                requeued += 1;
-            } else {
-                break;
             }
+            Ok(_) => failure = Some(SyscallError::Again),
+            Err(error) => failure = Some(error),
         }
     }
 
-    try_gc_queue(_addr1, &queue1);
-    try_gc_queue(_addr2, &queue2);
+    try_gc_queue(tgid, addr1, &queue1);
+    try_gc_queue(tgid, addr2, &queue2);
 
+    if let Some(error) = failure {
+        return Err(error);
+    }
     Ok(woke + requeued)
 }
 
@@ -604,29 +664,38 @@ pub fn sys_futex_wake_op(
     let max_wake1 = _max_wake1;
     let max_wake2 = _max_wake2;
     let wake_op = FutexWakeOpEncode::decode(_op)?;
+    let tgid = crate::process::current_task_clone()
+        .ok_or(SyscallError::PermissionDenied)?
+        .tgid;
+
+    if (addr1 & 0x3) != 0 || (addr2 & 0x3) != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
 
     // Materialize queues so wake and wait operations serialize on queue locks.
-    let q1 = get_queue(addr1)?;
-    let q2 = get_queue(addr2)?;
+    let q1 = get_queue(tgid, addr1)?;
+    let q2 = get_queue(tgid, addr2)?;
 
-    let woke = if addr1 == addr2 {
-        let mut waiters = q1.waiters.lock();
-        let old = atomic_fetch_update_u32(addr2, |v| wake_op.calculate_new_val(v))?;
-        let mut woke = wake_from_waiters(&mut waiters, max_wake1);
-        if wake_op.should_wake(old) {
-            woke += wake_from_waiters(&mut waiters, max_wake2);
+    let result = (|| -> Result<u64, SyscallError> {
+        if addr1 == addr2 {
+            let mut waiters = q1.waiters.lock();
+            let old = atomic_fetch_update_u32(addr2, |v| wake_op.calculate_new_val(v))?;
+            let mut woke = wake_from_waiters(&mut waiters, max_wake1);
+            if wake_op.should_wake(old) {
+                woke += wake_from_waiters(&mut waiters, max_wake2);
+            }
+            Ok(woke)
+        } else {
+            let (mut w1, mut w2) = lock_two_queues(addr1, &q1, addr2, &q2);
+            let old = atomic_fetch_update_u32(addr2, |v| wake_op.calculate_new_val(v))?;
+            let mut woke = wake_from_waiters(&mut w1, max_wake1);
+            if wake_op.should_wake(old) {
+                woke += wake_from_waiters(&mut w2, max_wake2);
+            }
+            Ok(woke)
         }
-        woke
-    } else {
-        let (mut w1, mut w2) = lock_two_queues(addr1, &q1, addr2, &q2);
-        let old = atomic_fetch_update_u32(addr2, |v| wake_op.calculate_new_val(v))?;
-        let mut woke = wake_from_waiters(&mut w1, max_wake1);
-        if wake_op.should_wake(old) {
-            woke += wake_from_waiters(&mut w2, max_wake2);
-        }
-        woke
-    };
-    try_gc_queue(addr1, &q1);
-    try_gc_queue(addr2, &q2);
-    Ok(woke)
+    })();
+    try_gc_queue(tgid, addr1, &q1);
+    try_gc_queue(tgid, addr2, &q2);
+    result
 }

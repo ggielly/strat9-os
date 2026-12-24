@@ -271,6 +271,10 @@ pub fn sys_clock_nanosleep(
     req_ptr: u64,
     rem_ptr: u64,
 ) -> Result<u64, SyscallError> {
+    if !matches!(flags, 0 | TIMER_ABSTIME) {
+        return Err(SyscallError::InvalidArgument);
+    }
+
     // Validate clock_id
     match clock_id {
         CLOCK_MONOTONIC | CLOCK_REALTIME => {}

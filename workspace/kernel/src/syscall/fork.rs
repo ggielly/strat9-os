@@ -285,8 +285,16 @@ fn build_child_task(
         interrupt_rsp: AtomicU64::new(0),
         kernel_stack,
         user_stack: None,
-        stack_canary: core::sync::atomic::AtomicU64::new(0),
-        stack_canary_addr: core::sync::atomic::AtomicU64::new(0),
+        // The child shares the parent's COW address space, so the stack
+        // canary location/value and TLS base remain valid; fork must keep
+        // them (the child's exit check otherwise silently disables itself
+        // and TLS reads in the child would use FS base 0).
+        stack_canary: core::sync::atomic::AtomicU64::new(
+            parent.stack_canary.load(Ordering::Relaxed),
+        ),
+        stack_canary_addr: core::sync::atomic::AtomicU64::new(
+            parent.stack_canary_addr.load(Ordering::Relaxed),
+        ),
         kernel_stack_user: SyncUnsafeCell::new(None),
 
         name: alloc::string::String::from("fork-child"),
@@ -357,8 +365,9 @@ fn build_child_task(
         robust_list_len: AtomicUsize::new(0),
         // POSIX: cwd IS inherited.
         // POSIX: umask IS inherited.
-        // FS.base: child starts with 0 (its own TLS not yet set up).
-        user_fs_base: AtomicU64::new(0),
+        // POSIX: the child inherits the parent's TLS FS base (same COW
+        // address space); it does not start with FS base 0.
+        user_fs_base: AtomicU64::new(parent.user_fs_base.load(Ordering::Relaxed)),
         fpu_state: {
             let parent_fpu = unsafe { &*parent.fpu_state.get() };
             let mut child_fpu = crate::process::task::ExtendedState::new();
@@ -456,6 +465,9 @@ pub fn sys_fork(frame: &SyscallFrame) -> Result<ForkResult, SyscallError> {
     Ok(ForkResult { child_pid })
 }
 
+/// Error returned by [`handle_cow_fault`] when the page is not COW-marked.
+pub(crate) const NOT_COW_PAGE: &str = "Not a COW page";
+
 /// Called from the page fault handler when a write fault occurs on a present page.
 /// Returns Ok(()) if the fault was successfully handled (COW resolution),
 /// or Err if it wasn't a COW fault (real access violation).
@@ -498,7 +510,7 @@ pub fn handle_cow_fault(virt_addr: u64, address_space: &AddressSpace) -> Result<
     const COW_BIT: PageTableFlags = PageTableFlags::BIT_9;
 
     if !flags.contains(COW_BIT) {
-        return Err("Not a COW page");
+        return Err(NOT_COW_PAGE);
     }
 
     let old_handle = mapping.handle;
