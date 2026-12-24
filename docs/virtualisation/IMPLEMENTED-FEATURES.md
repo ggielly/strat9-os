@@ -78,6 +78,13 @@
   APIC 20, mélange d'entropie hôte par monde, pilote invité `virtio_rng::fill`
   et marqueurs `Q`/`q` dans le noyau invité. Test de contrat hôte et
   compilation noyau/invité vérifiés.
+- **Périphérique virtio-balloon** : modèle noyau pur avec files gonflage (0)
+  et dégonflage (1), ensemble des PFN gonflés sans doublon, configuration
+  `num_pages`, transport MMIO à `0xFEB0_4000` sur la ligne I/O APIC 21 et
+  vecteur `0x25` ; pilote invité `virtio_balloon::inflate`/`deflate` avec
+  bornage à 16 PFN par requête, auto-test de gonflage/dégonflage au boot et
+  marqueurs `U`/`u` dans le noyau invité. Test de contrat hôte : gonflage,
+  dégonflage, configuration `num_pages` et rejet d'une requête trop grande.
 - **Écriture et flush virtio-blk invités** : le pilote bloc invité partage un
   chemin de requête unique (`IN`, `OUT`, `FLUSH`), négocie
   `VIRTIO_BLK_F_FLUSH` lorsqu'il est proposé, expose `write_sector` /
