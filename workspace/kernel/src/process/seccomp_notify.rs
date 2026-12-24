@@ -174,6 +174,7 @@ impl SeccompListener {
         let notif = SeccompNotification::new(id, target_task_id, pid, data);
         self.pending.lock().push(notif.clone());
         self.recv_wait.wake_all();
+        crate::process::linux_socket::unix_wake_waiters();
         Some(notif.wait())
     }
 
@@ -314,6 +315,7 @@ impl SeccompListener {
             notif.cancel();
         }
         self.recv_wait.wake_all();
+        crate::process::linux_socket::unix_wake_waiters();
     }
 }
 

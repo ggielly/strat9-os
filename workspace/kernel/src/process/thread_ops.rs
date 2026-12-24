@@ -457,6 +457,7 @@ fn build_user_thread_task(
         name: alloc::string::String::from("user-thread"),
         process: parent.process.clone(),
         pending_signals: crate::process::signal::SignalSet::new(),
+        pending_siginfo: crate::sync::SpinLock::new([None; 64]),
         blocked_signals: parent.blocked_signals.clone(),
         irq_signal_delivery_blocked: core::sync::atomic::AtomicBool::new(false),
         cleanup_on_drop: core::sync::atomic::AtomicBool::new(false),

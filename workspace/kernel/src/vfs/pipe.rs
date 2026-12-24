@@ -146,6 +146,7 @@ impl Pipe {
             // (ABBA deadlock).
             if let Some(to_read) = consumed {
                 self.writers.wake_one();
+                crate::process::linux_socket::unix_wake_waiters();
                 return Ok(to_read);
             }
 
@@ -214,6 +215,7 @@ impl Pipe {
             // Wake readers outside the data lock (same lock-order reason).
             if wrote {
                 self.readers.wake_one();
+                crate::process::linux_socket::unix_wake_waiters();
             }
 
             match result {
@@ -252,6 +254,7 @@ impl Pipe {
             inner.read_closed = true;
             drop(inner);
             self.writers.wake_all();
+            crate::process::linux_socket::unix_wake_waiters();
             true
         } else {
             false
@@ -270,6 +273,7 @@ impl Pipe {
             inner.write_closed = true;
             drop(inner);
             self.readers.wake_all();
+            crate::process::linux_socket::unix_wake_waiters();
             true
         } else {
             false
@@ -556,7 +560,9 @@ impl Scheme for PipeScheme {
     /// writer is gone (EOF); the write end is writable while it has room and
     /// the reader is still open.
     fn poll(&self, file_id: u64, events: u32) -> Result<u64, SyscallError> {
-        use strat9_abi::data::{WAIT_EVENT_READABLE, WAIT_EVENT_WRITABLE};
+        use strat9_abi::data::{
+            WAIT_EVENT_HANGUP, WAIT_EVENT_READABLE, WAIT_EVENT_WRITABLE,
+        };
 
         let pipe = self.get_pipe(file_id)?;
         let inner = pipe.inner.lock();
@@ -567,11 +573,19 @@ impl Scheme for PipeScheme {
             {
                 revents |= WAIT_EVENT_READABLE as u64;
             }
-        } else if events & WAIT_EVENT_WRITABLE != 0
-            && inner.available_write() > 0
-            && !inner.read_closed
-        {
-            revents |= WAIT_EVENT_WRITABLE as u64;
+            if events & WAIT_EVENT_HANGUP != 0 && inner.write_closed {
+                revents |= WAIT_EVENT_HANGUP as u64;
+            }
+        } else {
+            if events & WAIT_EVENT_WRITABLE != 0
+                && inner.available_write() > 0
+                && !inner.read_closed
+            {
+                revents |= WAIT_EVENT_WRITABLE as u64;
+            }
+            if events & WAIT_EVENT_HANGUP != 0 && inner.read_closed {
+                revents |= WAIT_EVENT_HANGUP as u64;
+            }
         }
         Ok(revents)
     }

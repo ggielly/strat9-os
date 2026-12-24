@@ -365,6 +365,48 @@ impl Default for SigActionData {
     }
 }
 
+/// Kernel-generated siginfo payload associated with a pending signal.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SignalInfo {
+    pub code: i32,
+    pub syscall_nr: i32,
+    pub arch: u32,
+    pub call_addr: u64,
+    pub pid: i32,
+    pub uid: u32,
+}
+
+impl SignalInfo {
+    /// Build a `SIGSYS` siginfo for `SECCOMP_RET_TRAP` (`si_code=SYS_SECCOMP`).
+    pub fn seccomp_sigsys(syscall_nr: i32, call_addr: u64) -> Self {
+        Self {
+            code: 1, // SYS_SECCOMP
+            syscall_nr,
+            arch: strat9_abi::linux::AUDIT_ARCH_X86_64,
+            call_addr,
+            pid: 0,
+            uid: 0,
+        }
+    }
+
+    /// Serialize a Linux x86_64 `siginfo_t` (128 bytes).
+    pub fn to_siginfo_bytes(&self, signo: u32) -> [u8; 128] {
+        let mut out = [0u8; 128];
+        out[0..4].copy_from_slice(&(signo as i32).to_le_bytes());
+        out[4..8].copy_from_slice(&0i32.to_le_bytes());
+        out[8..12].copy_from_slice(&self.code.to_le_bytes());
+        if self.code == 1 {
+            out[16..24].copy_from_slice(&self.call_addr.to_le_bytes());
+            out[24..28].copy_from_slice(&self.syscall_nr.to_le_bytes());
+            out[28..32].copy_from_slice(&self.arch.to_le_bytes());
+        } else {
+            out[16..20].copy_from_slice(&self.pid.to_le_bytes());
+            out[20..24].copy_from_slice(&self.uid.to_le_bytes());
+        }
+        out
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DefaultAction {
     Term,
@@ -693,15 +735,39 @@ fn deliver_pending_signal_inner(
     }
 
     let user_rsp = frame.iret_rsp;
+    let siginfo_mode = flags & (SA_SIGINFO as u64) != 0;
+    let frame_size = core::mem::size_of::<SignalFrame>() as u64;
+    let extra_size = if siginfo_mode { 1104u64 } else { 0u64 };
+    let Some(reserved) = frame_size.checked_add(extra_size) else {
+        return deliver_signal_stack_fault(task.as_ref(), signal, mode);
+    };
+    let signal_idx = signal.as_u32() as usize;
+    let pending_info = if siginfo_mode {
+        task.pending_siginfo.lock()[signal_idx]
+    } else {
+        None
+    };
 
     #[cfg(target_arch = "x86_64")]
-    let (new_rsp, sig_frame) = {
-        let frame_size = core::mem::size_of::<SignalFrame>() as u64;
-        let Some(aligned) = user_rsp.checked_sub(frame_size).map(|v| v & !0xF) else {
+    let (new_rsp, siginfo_addr, ucontext_addr, sig_frame) = {
+        let Some(aligned) = user_rsp.checked_sub(reserved).map(|v| v & !0xF) else {
             return deliver_signal_stack_fault(task.as_ref(), signal, mode);
         };
         let Some(new_rsp) = aligned.checked_sub(8) else {
             return deliver_signal_stack_fault(task.as_ref(), signal, mode);
+        };
+        let siginfo_addr = if siginfo_mode {
+            new_rsp.checked_add(frame_size).unwrap_or(0)
+        } else {
+            0
+        };
+        let ucontext_addr = if siginfo_mode {
+            siginfo_addr
+                .checked_add(128)
+                .map(|v| (v.saturating_add(15)) & !0xF)
+                .unwrap_or(0)
+        } else {
+            0
         };
         let sig_frame = SignalFrame {
             restorer,
@@ -727,17 +793,29 @@ fn deliver_pending_signal_inner(
             r15: frame.r15,
             magic: SIGNAL_FRAME_MAGIC,
         };
-        (new_rsp, sig_frame)
+        (new_rsp, siginfo_addr, ucontext_addr, sig_frame)
     };
 
     #[cfg(target_arch = "riscv64")]
-    let (new_rsp, sig_frame) = {
-        let frame_size = core::mem::size_of::<SignalFrame>() as u64;
+    let (new_rsp, siginfo_addr, ucontext_addr, sig_frame) = {
         // The handler runs with sp pointing at the frame itself; the restorer
         // is reached through `ra` (a `ret`), so -- unlike x86_64 -- there is
         // no return address to skip over when recovering the frame.
-        let Some(new_rsp) = user_rsp.checked_sub(frame_size).map(|v| v & !0xF) else {
+        let Some(new_rsp) = user_rsp.checked_sub(reserved).map(|v| v & !0xF) else {
             return deliver_signal_stack_fault(task.as_ref(), signal, mode);
+        };
+        let siginfo_addr = if siginfo_mode {
+            new_rsp.checked_add(frame_size).unwrap_or(0)
+        } else {
+            0
+        };
+        let ucontext_addr = if siginfo_mode {
+            siginfo_addr
+                .checked_add(128)
+                .map(|v| (v.saturating_add(15)) & !0xF)
+                .unwrap_or(0)
+        } else {
+            0
         };
         let mut sig_frame = match crate::arch::riscv64::trap::with_current_trap_frame(|tf| {
             SignalFrame::capture(tf)
@@ -755,7 +833,7 @@ fn deliver_pending_signal_inner(
         sig_frame.restorer = restorer;
         sig_frame.signo = signal.as_u32() as u64;
         sig_frame.saved_mask = task.blocked_signals.get_mask();
-        (new_rsp, sig_frame)
+        (new_rsp, siginfo_addr, ucontext_addr, sig_frame)
     };
 
     let bytes: &[u8] = unsafe {
@@ -765,21 +843,47 @@ fn deliver_pending_signal_inner(
         )
     };
 
-    match crate::memory::UserSliceWrite::new(new_rsp, bytes.len()) {
-        Ok(slice) => {
-            slice.copy_from(bytes);
-        }
-        Err(_) => {
-            if mode == SignalDeliveryMode::InterruptReturn {
-                task.irq_signal_delivery_blocked
-                    .store(true, Ordering::Release);
-                task.pending_signals.add(signal);
-                return false;
+    let write_ok = match crate::memory::UserSliceWrite::new(new_rsp, bytes.len()) {
+        Ok(slice) => slice.copy_from(bytes) == bytes.len(),
+        Err(_) => false,
+    };
+    let mut write_ok = write_ok;
+    if write_ok && siginfo_mode {
+        let info = pending_info.unwrap_or_default();
+        let sig_info = info.to_siginfo_bytes(signal.as_u32());
+        write_ok = match crate::memory::UserSliceWrite::new(siginfo_addr, sig_info.len()) {
+            Ok(slice) => slice.copy_from(&sig_info) == sig_info.len(),
+            Err(_) => false,
+        };
+        if write_ok {
+            let zeros = [0u8; 256];
+            let mut off = 0u64;
+            while off < 968 {
+                let n = core::cmp::min(zeros.len(), (968 - off) as usize);
+                match crate::memory::UserSliceWrite::new(ucontext_addr.saturating_add(off), n) {
+                    Ok(slice) if slice.copy_from(&zeros[..n]) == n => {}
+                    _ => {
+                        write_ok = false;
+                        break;
+                    }
+                }
+                off += n as u64;
             }
-            log::warn!("[signal] fault writing signal frame, killing");
-            crate::process::kill_task(task.id);
-            return true;
         }
+    }
+    if !write_ok {
+        if mode == SignalDeliveryMode::InterruptReturn {
+            task.irq_signal_delivery_blocked
+                .store(true, Ordering::Release);
+            task.pending_signals.add(signal);
+            return false;
+        }
+        log::warn!("[signal] fault writing signal frame, killing");
+        crate::process::kill_task(task.id);
+        return true;
+    }
+    if siginfo_mode {
+        task.pending_siginfo.lock()[signal_idx] = None;
     }
 
     // Block signals specified in sa_mask, plus the signal itself (unless SA_NODEFER)
@@ -800,8 +904,8 @@ fn deliver_pending_signal_inner(
     frame.iret_rip = handler;
     frame.iret_rsp = new_rsp;
     frame.rdi = signal.as_u32() as u64;
-    frame.rsi = 0;
-    frame.rdx = 0;
+    frame.rsi = siginfo_addr;
+    frame.rdx = ucontext_addr;
     #[cfg(target_arch = "riscv64")]
     {
         // RISC-V returns from the handler through `ra`, not the stack:
@@ -869,6 +973,23 @@ pub fn send_signal(
     target: crate::process::TaskId,
     signal: Signal,
 ) -> Result<(), crate::syscall::error::SyscallError> {
+    enqueue_signal(target, signal, None)
+}
+
+/// Send a signal with an associated kernel siginfo payload (`SA_SIGINFO`).
+pub fn send_signal_with_info(
+    target: crate::process::TaskId,
+    signal: Signal,
+    info: SignalInfo,
+) -> Result<(), crate::syscall::error::SyscallError> {
+    enqueue_signal(target, signal, Some(info))
+}
+
+fn enqueue_signal(
+    target: crate::process::TaskId,
+    signal: Signal,
+    info: Option<SignalInfo>,
+) -> Result<(), crate::syscall::error::SyscallError> {
     use crate::{process::get_task_by_id, syscall::error::SyscallError};
 
     // SIGKILL and SIGSTOP cannot be ignored
@@ -877,6 +998,13 @@ pub fn send_signal(
     }
 
     let task = get_task_by_id(target).ok_or(SyscallError::InvalidArgument)?;
+    {
+        let mut table = task.pending_siginfo.lock();
+        let idx = signal.as_u32() as usize;
+        if idx < table.len() {
+            table[idx] = info;
+        }
+    }
 
     // Add signal to the task's pending set.
     // We have a reference to the task, so it's safe to access its fields.

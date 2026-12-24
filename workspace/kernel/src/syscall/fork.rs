@@ -361,6 +361,7 @@ fn build_child_task(
         }),
         // POSIX: pending signals are NOT inherited by the child.
         pending_signals: SignalSet::new(),
+        pending_siginfo: crate::sync::SpinLock::new([None; 64]),
         // POSIX: signal mask IS inherited.
         blocked_signals: parent_blocked,
         irq_signal_delivery_blocked: AtomicBool::new(false),
