@@ -43,7 +43,7 @@ use init_config::{
 use strat9_syscall::{
     call,
     data::{
-        SiloConfig, SiloGrantDesc, SiloLaunch, SiloMountDesc, SiloSeccompRule,
+        SiloConfig, SiloGrantDesc, SiloIdMap, SiloLaunch, SiloMountDesc, SiloSeccompRule,
         SILO_GRANT_ACCESS_WRITE, SILO_GRANT_DMA, SILO_GRANT_IRQ, SILO_GRANT_PATH, SILO_GRANT_PCI,
     },
 };
@@ -722,6 +722,31 @@ fn apply_oci_bundle(s_def: &mut PlannedSilo, launch: &mut Option<oci_bundle::Sil
     }
 }
 
+/// Converts OCI user-namespace id mappings into wire descriptors.
+fn build_id_map_descs(plan: &oci_bundle::SiloSpec) -> (Vec<SiloIdMap>, Vec<SiloIdMap>) {
+    let uid = plan
+        .uid_mappings
+        .iter()
+        .map(|m| SiloIdMap {
+            container_id: m.container_id,
+            host_id: m.host_id,
+            size: m.size,
+            _reserved: 0,
+        })
+        .collect();
+    let gid = plan
+        .gid_mappings
+        .iter()
+        .map(|m| SiloIdMap {
+            container_id: m.container_id,
+            host_id: m.host_id,
+            size: m.size,
+            _reserved: 0,
+        })
+        .collect();
+    (uid, gid)
+}
+
 /// Parses optional time-namespace offset annotations into serialized wire
 /// fields (`i64` nanoseconds as two's-complement `u64`).
 fn parse_time_namespace_offsets(
@@ -821,6 +846,11 @@ fn apply_launch(handle: usize, plan: &oci_bundle::SiloSpec) -> Result<(), u32> {
     let (seccomp_default, seccomp_rules) = build_seccomp_launch(plan);
     let (time_monotonic_offset_ns, time_boottime_offset_ns) =
         parse_time_namespace_offsets(&plan.annotations)?;
+    let (uid_map_descs, gid_map_descs) = build_id_map_descs(plan);
+    let mut namespace_flags = namespace_flags_for_names(&plan.namespaces);
+    if !uid_map_descs.is_empty() || !gid_map_descs.is_empty() {
+        namespace_flags |= SiloLaunch::NS_FLAG_USER;
+    }
     let launch = SiloLaunch {
         argv_ptr: argv_buf.as_ptr() as u64,
         argv_len: argv_buf.len() as u64,
@@ -839,7 +869,7 @@ fn apply_launch(handle: usize, plan: &oci_bundle::SiloSpec) -> Result<(), u32> {
         mounts_ptr: mount_descs.as_ptr() as u64,
         mounts_count: mount_descs.len() as u64,
         root_flags: if plan.readonly_rootfs { 1 } else { 0 },
-        namespace_flags: namespace_flags_for_names(&plan.namespaces),
+        namespace_flags,
         seccomp_default,
         seccomp_rules_ptr: if seccomp_rules.is_empty() {
             0
@@ -849,6 +879,18 @@ fn apply_launch(handle: usize, plan: &oci_bundle::SiloSpec) -> Result<(), u32> {
         seccomp_rules_count: seccomp_rules.len() as u64,
         time_monotonic_offset_ns,
         time_boottime_offset_ns,
+        uid_map_ptr: if uid_map_descs.is_empty() {
+            0
+        } else {
+            uid_map_descs.as_ptr() as u64
+        },
+        uid_map_count: uid_map_descs.len() as u64,
+        gid_map_ptr: if gid_map_descs.is_empty() {
+            0
+        } else {
+            gid_map_descs.as_ptr() as u64
+        },
+        gid_map_count: gid_map_descs.len() as u64,
     };
     call::silo_set_launch(handle, &launch)
         .map(|_| ())
@@ -1265,5 +1307,35 @@ mod tests {
             String::from("not-a-number"),
         );
         assert!(parse_time_namespace_offsets(&map).is_err());
+    }
+
+    #[test]
+    fn maps_user_namespace_descriptors_from_oci_plan() {
+        let plan = oci_bundle::parse_and_compile(
+            br#"{
+                "root": {"path": "rootfs"},
+                "process": {"args": ["/x"]},
+                "linux": {
+                    "namespaces": [{"type": "user"}],
+                    "uidMappings": [
+                        {"containerID": 0, "hostID": 1000, "size": 1}
+                    ],
+                    "gidMappings": [
+                        {"containerID": 0, "hostID": 2000, "size": 2}
+                    ]
+                }
+            }"#,
+            "userns",
+            "/b",
+        )
+        .unwrap();
+        let (uid, gid) = build_id_map_descs(&plan);
+        assert_eq!(uid.len(), 1);
+        assert_eq!(uid[0].container_id, 0);
+        assert_eq!(uid[0].host_id, 1000);
+        assert_eq!(uid[0].size, 1);
+        assert_eq!(gid.len(), 1);
+        assert_eq!(gid[0].host_id, 2000);
+        assert_eq!(gid[0].size, 2);
     }
 }

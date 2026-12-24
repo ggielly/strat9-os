@@ -31,8 +31,9 @@
 //!    and pledge escalation rejection.
 
 use super::{
-    extract_strate_label, is_valid_label, normalize_unveil_path, pack_fault, path_rule_matches,
-    sanitize_label, OctalMode, SiloConfig, SiloFaultReason, SiloId, SiloOutputBuf, SiloTier,
+    extract_strate_label, is_valid_label, map_container_to_host, map_host_to_container,
+    normalize_unveil_path, pack_fault, path_rule_matches, sanitize_label, OctalMode, SiloConfig,
+    SiloFaultReason, SiloId, SiloOutputBuf, SiloTier,
 };
 use crate::{
     process::{add_task, Task, TaskPriority},
@@ -77,6 +78,34 @@ fn run_pure_suite() -> bool {
     check(
         "out-of-range CPU period rejected",
         matches!(invalid_cpu.validate(), Err(SyscallError::InvalidArgument)),
+        &mut passed,
+        &mut total,
+    );
+    let id_map = [
+        strat9_abi::data::SiloIdMap {
+            container_id: 0,
+            host_id: 1000,
+            size: 1,
+            _reserved: 0,
+        },
+        strat9_abi::data::SiloIdMap {
+            container_id: 1000,
+            host_id: 5000,
+            size: 10,
+            _reserved: 0,
+        },
+    ];
+    check(
+        "user namespace container->host id mapping",
+        map_container_to_host(&id_map, 0) == Some(1000)
+            && map_container_to_host(&id_map, 1005) == Some(5005),
+        &mut passed,
+        &mut total,
+    );
+    check(
+        "user namespace host->container id mapping",
+        map_host_to_container(&id_map, 5005) == Some(1005)
+            && map_host_to_container(&id_map, 9999).is_none(),
         &mut passed,
         &mut total,
     );

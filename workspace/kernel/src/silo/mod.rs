@@ -981,6 +981,9 @@ struct Silo {
     /// Time namespace offsets (nanoseconds) for CLOCK_MONOTONIC/CLOCK_BOOTTIME.
     time_monotonic_offset_ns: i64,
     time_boottime_offset_ns: i64,
+    /// User namespace id maps (container id -> host id).
+    uid_map: Vec<strat9_abi::data::SiloIdMap>,
+    gid_map: Vec<strat9_abi::data::SiloIdMap>,
     tasks: HVec<TaskId, 64>,
     granted_caps: HVec<u64, 64>,
     granted_resources: HVec<GrantedResource, 32>,
@@ -1212,6 +1215,8 @@ impl SiloManager {
             launch_gid: 0,
             time_monotonic_offset_ns: 0,
             time_boottime_offset_ns: 0,
+            uid_map: Vec::new(),
+            gid_map: Vec::new(),
             tasks: HVec::new(),
             granted_caps: HVec::new(),
             granted_resources: HVec::new(),
@@ -2128,6 +2133,140 @@ pub fn time_offsets_for_current_task() -> Option<(i64, i64)> {
     Some((silo.time_monotonic_offset_ns, silo.time_boottime_offset_ns))
 }
 
+/// Maps a container id through a user-namespace id map to its host id.
+pub(crate) fn map_container_to_host(
+    map: &[strat9_abi::data::SiloIdMap],
+    container_id: u32,
+) -> Option<u32> {
+    for entry in map {
+        let start = entry.container_id as u64;
+        let end = start + entry.size as u64;
+        let id = container_id as u64;
+        if id >= start && id < end {
+            let host = entry.host_id as u64 + (id - start);
+            return u32::try_from(host).ok();
+        }
+    }
+    None
+}
+
+/// Maps a host id through a user-namespace id map to its container id.
+pub(crate) fn map_host_to_container(
+    map: &[strat9_abi::data::SiloIdMap],
+    host_id: u32,
+) -> Option<u32> {
+    for entry in map {
+        let start = entry.host_id as u64;
+        let end = start + entry.size as u64;
+        let id = host_id as u64;
+        if id >= start && id < end {
+            let container = entry.container_id as u64 + (id - start);
+            return u32::try_from(container).ok();
+        }
+    }
+    None
+}
+
+/// Translate a host uid to the current task's user-namespace uid.
+pub fn translate_uid_from_host(host_uid: u32) -> u32 {
+    let Some(task) = current_task_clone() else {
+        return host_uid;
+    };
+    let mgr = SILO_MANAGER.lock();
+    let Some(silo_id) = mgr.silo_for_task(task.id) else {
+        return host_uid;
+    };
+    let Ok(silo) = mgr.get(silo_id) else {
+        return host_uid;
+    };
+    if silo.namespace_flags & strat9_abi::data::SiloLaunch::NS_FLAG_USER == 0
+        || silo.uid_map.is_empty()
+    {
+        return host_uid;
+    }
+    map_host_to_container(&silo.uid_map, host_uid).unwrap_or(host_uid)
+}
+
+/// Translate a user-namespace uid to the host uid used by task credentials.
+pub fn translate_uid_to_host(container_uid: u32) -> Result<u32, SyscallError> {
+    let Some(task) = current_task_clone() else {
+        return Ok(container_uid);
+    };
+    let mgr = SILO_MANAGER.lock();
+    let Some(silo_id) = mgr.silo_for_task(task.id) else {
+        return Ok(container_uid);
+    };
+    let Ok(silo) = mgr.get(silo_id) else {
+        return Ok(container_uid);
+    };
+    if silo.namespace_flags & strat9_abi::data::SiloLaunch::NS_FLAG_USER == 0
+        || silo.uid_map.is_empty()
+    {
+        return Ok(container_uid);
+    }
+    map_container_to_host(&silo.uid_map, container_uid).ok_or(SyscallError::InvalidArgument)
+}
+
+/// Translate a host gid to the current task's user-namespace gid.
+pub fn translate_gid_from_host(host_gid: u32) -> u32 {
+    let Some(task) = current_task_clone() else {
+        return host_gid;
+    };
+    let mgr = SILO_MANAGER.lock();
+    let Some(silo_id) = mgr.silo_for_task(task.id) else {
+        return host_gid;
+    };
+    let Ok(silo) = mgr.get(silo_id) else {
+        return host_gid;
+    };
+    if silo.namespace_flags & strat9_abi::data::SiloLaunch::NS_FLAG_USER == 0
+        || silo.gid_map.is_empty()
+    {
+        return host_gid;
+    }
+    map_host_to_container(&silo.gid_map, host_gid).unwrap_or(host_gid)
+}
+
+/// Translate a user-namespace gid to the host gid used by task credentials.
+pub fn translate_gid_to_host(container_gid: u32) -> Result<u32, SyscallError> {
+    let Some(task) = current_task_clone() else {
+        return Ok(container_gid);
+    };
+    let mgr = SILO_MANAGER.lock();
+    let Some(silo_id) = mgr.silo_for_task(task.id) else {
+        return Ok(container_gid);
+    };
+    let Ok(silo) = mgr.get(silo_id) else {
+        return Ok(container_gid);
+    };
+    if silo.namespace_flags & strat9_abi::data::SiloLaunch::NS_FLAG_USER == 0
+        || silo.gid_map.is_empty()
+    {
+        return Ok(container_gid);
+    }
+    map_container_to_host(&silo.gid_map, container_gid).ok_or(SyscallError::InvalidArgument)
+}
+
+/// True when `host_uid` is root (0) or maps to container id 0 in the current
+/// task's user namespace.
+pub fn host_uid_is_namespace_root(host_uid: u32) -> bool {
+    if host_uid == 0 {
+        return true;
+    }
+    let Some(task) = current_task_clone() else {
+        return false;
+    };
+    let mgr = SILO_MANAGER.lock();
+    let Some(silo_id) = mgr.silo_for_task(task.id) else {
+        return false;
+    };
+    let Ok(silo) = mgr.get(silo_id) else {
+        return false;
+    };
+    silo.namespace_flags & strat9_abi::data::SiloLaunch::NS_FLAG_USER != 0
+        && map_host_to_container(&silo.uid_map, host_uid) == Some(0)
+}
+
 /// Namespace flags configured for the current task's silo (0 outside silos).
 pub fn current_namespace_flags() -> u64 {
     let Some(task) = current_task_clone() else {
@@ -2465,6 +2604,8 @@ pub fn kernel_spawn_strate(
             launch_gid: 0,
             time_monotonic_offset_ns: 0,
             time_boottime_offset_ns: 0,
+            uid_map: Vec::new(),
+            gid_map: Vec::new(),
             tasks: HVec::new(),
             granted_caps: HVec::new(),
             granted_resources: HVec::new(),
@@ -2760,6 +2901,8 @@ pub fn register_boot_strate_task(task_id: TaskId, label: &str) -> Result<u32, Sy
             launch_gid: 0,
             time_monotonic_offset_ns: 0,
             time_boottime_offset_ns: 0,
+            uid_map: Vec::new(),
+            gid_map: Vec::new(),
             tasks: {
                 let mut v = HVec::new();
                 let _ = v.push(task_id);
@@ -3528,6 +3671,60 @@ fn read_launch_mounts(
 /// The caller must hold the silo-admin capability and a write capability on
 /// the handle. The silo must be editable and not sandboxed. All buffers are
 /// copied before returning, so the caller may free them immediately.
+fn read_id_maps(ptr: u64, count: u64) -> Result<Vec<strat9_abi::data::SiloIdMap>, SyscallError> {
+    if count > 32 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    if ptr == 0 {
+        return Err(SyscallError::Fault);
+    }
+    let len = usize::try_from(count)
+        .ok()
+        .and_then(|c| c.checked_mul(strat9_abi::data::SiloIdMap::SIZE))
+        .ok_or(SyscallError::InvalidArgument)?;
+    let bytes = UserSliceRead::new(ptr, len)?.read_to_vec()?;
+    if bytes.len() != len {
+        return Err(SyscallError::Fault);
+    }
+    let mut out: Vec<strat9_abi::data::SiloIdMap> = Vec::new();
+    out.try_reserve(count as usize)
+        .map_err(|_| SyscallError::OutOfMemory)?;
+    for chunk in bytes.chunks_exact(strat9_abi::data::SiloIdMap::SIZE) {
+        let container_id = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
+        let host_id = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
+        let size = u32::from_le_bytes(chunk[8..12].try_into().unwrap());
+        if size == 0
+            || (container_id as u64) + (size as u64) > (1u64 << 32)
+            || (host_id as u64) + (size as u64) > (1u64 << 32)
+        {
+            return Err(SyscallError::InvalidArgument);
+        }
+        for prev in &out {
+            let pc_end = prev.container_id as u64 + prev.size as u64;
+            let ph_end = prev.host_id as u64 + prev.size as u64;
+            if (container_id as u64) < pc_end
+                && (prev.container_id as u64) < (container_id as u64) + (size as u64)
+            {
+                return Err(SyscallError::InvalidArgument);
+            }
+            if (host_id as u64) < ph_end && (prev.host_id as u64) < (host_id as u64) + (size as u64)
+            {
+                return Err(SyscallError::InvalidArgument);
+            }
+        }
+        out.push(strat9_abi::data::SiloIdMap {
+            container_id,
+            host_id,
+            size,
+            _reserved: 0,
+        });
+    }
+    Ok(out)
+}
+
 pub fn sys_silo_set_launch(handle: u64, launch_ptr: u64) -> Result<u64, SyscallError> {
     require_silo_admin()?;
     let sid = resolve_silo_handle(handle, CapPermissions::read_write())?;
@@ -3578,6 +3775,8 @@ pub fn sys_silo_set_launch(handle: u64, launch_ptr: u64) -> Result<u64, SyscallE
     let seccomp_rules_count = field(20);
     let time_monotonic_offset_ns = field(21) as i64;
     let time_boottime_offset_ns = field(22) as i64;
+    let uid_map = read_id_maps(field(23), field(24))?;
+    let gid_map = read_id_maps(field(25), field(26))?;
     if seccomp_rules_count > 512 {
         return Err(SyscallError::InvalidArgument);
     }
@@ -3655,6 +3854,8 @@ pub fn sys_silo_set_launch(handle: u64, launch_ptr: u64) -> Result<u64, SyscallE
         silo.launch_gid = launch_gid;
         silo.time_monotonic_offset_ns = time_monotonic_offset_ns;
         silo.time_boottime_offset_ns = time_boottime_offset_ns;
+        silo.uid_map = uid_map;
+        silo.gid_map = gid_map;
         silo.mounts = mounts;
         silo.pid_namespace = pid_namespace;
         silo.namespace_flags = namespace_flags;
@@ -3733,6 +3934,9 @@ fn start_silo_by_id(silo_id: u32, instance_name: Option<&str>) -> Result<u64, Sy
         launch_rootfs,
         launch_uid,
         launch_gid,
+        namespace_flags,
+        uid_map,
+        gid_map,
     ) = {
         let mut mgr = SILO_MANAGER.lock();
         let silo = mgr.get_mut(silo_id)?;
@@ -3754,6 +3958,9 @@ fn start_silo_by_id(silo_id: u32, instance_name: Option<&str>) -> Result<u64, Sy
         let launch_rootfs = silo.rootfs.clone();
         let launch_uid = silo.launch_uid;
         let launch_gid = silo.launch_gid;
+        let namespace_flags = silo.namespace_flags;
+        let uid_map = silo.uid_map.clone();
+        let gid_map = silo.gid_map.clone();
         if can_start && within_task_limit {
             silo.state = SiloState::Loading;
         }
@@ -3773,6 +3980,9 @@ fn start_silo_by_id(silo_id: u32, instance_name: Option<&str>) -> Result<u64, Sy
             launch_rootfs,
             launch_uid,
             launch_gid,
+            namespace_flags,
+            uid_map,
+            gid_map,
         )
     };
 
@@ -3932,10 +4142,19 @@ fn start_silo_by_id(silo_id: u32, instance_name: Option<&str>) -> Result<u64, Sy
     if let Some(cwd) = launch_cwd {
         *task.process.cwd.lock() = cwd;
     }
-    task.uid.store(launch_uid, Ordering::Relaxed);
-    task.euid.store(launch_uid, Ordering::Relaxed);
-    task.gid.store(launch_gid, Ordering::Relaxed);
-    task.egid.store(launch_gid, Ordering::Relaxed);
+    let (host_launch_uid, host_launch_gid) =
+        if namespace_flags & strat9_abi::data::SiloLaunch::NS_FLAG_USER != 0 {
+            (
+                map_container_to_host(&uid_map, launch_uid).unwrap_or(launch_uid),
+                map_container_to_host(&gid_map, launch_gid).unwrap_or(launch_gid),
+            )
+        } else {
+            (launch_uid, launch_gid)
+        };
+    task.uid.store(host_launch_uid, Ordering::Relaxed);
+    task.euid.store(host_launch_uid, Ordering::Relaxed);
+    task.gid.store(host_launch_gid, Ordering::Relaxed);
+    task.egid.store(host_launch_gid, Ordering::Relaxed);
     let task_id = task.id;
     let task_pid = task.pid;
 
@@ -4164,6 +4383,8 @@ pub fn test_attach_task_time_namespace(
     task: &Arc<Task>,
     monotonic_offset_ns: i64,
     boottime_offset_ns: i64,
+    uid_map: &[strat9_abi::data::SiloIdMap],
+    gid_map: &[strat9_abi::data::SiloIdMap],
 ) -> Result<u32, SyscallError> {
     let mut mgr = SILO_MANAGER.lock();
     let mut sid = 2000u32;
@@ -4180,9 +4401,15 @@ pub fn test_attach_task_time_namespace(
     let id = mgr.create_silo(&cfg)?;
     let silo = mgr.get_mut(id.sid)?;
     silo.state = SiloState::Running;
-    silo.namespace_flags = strat9_abi::data::SiloLaunch::NS_FLAG_TIME;
+    let mut namespace_flags = strat9_abi::data::SiloLaunch::NS_FLAG_TIME;
+    if !uid_map.is_empty() || !gid_map.is_empty() {
+        namespace_flags |= strat9_abi::data::SiloLaunch::NS_FLAG_USER;
+    }
+    silo.namespace_flags = namespace_flags;
     silo.time_monotonic_offset_ns = monotonic_offset_ns;
     silo.time_boottime_offset_ns = boottime_offset_ns;
+    silo.uid_map = uid_map.to_vec();
+    silo.gid_map = gid_map.to_vec();
     silo.tasks
         .push(task.id)
         .map_err(|_| SyscallError::QueueFull)?;

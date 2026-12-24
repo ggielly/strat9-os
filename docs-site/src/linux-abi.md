@@ -161,10 +161,15 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket/raw), `b
   `org.strat9.time.monotonic_offset_ns` / `org.strat9.time.boottime_offset_ns`
   annotations) for `clock_gettime`, `clock_getres` and absolute
   `clock_nanosleep`; `CLOCK_REALTIME` and relative sleeps are unaffected.
-  `network`, `user` and `cgroup` are validated and carried in the silo record.
-  A silo with `NS_FLAG_NET` fails closed for `/net` paths (`ENETUNREACH`)
-  until a per-namespace network backend exists; real user/cgroup namespace
-  backends (uid/gid maps, nested cgroup trees) are not implemented yet.
+  `user` applies OCI `linux.uidMappings`/`linux.gidMappings` (loaded through
+  `SiloLaunch::uid_map_*`/`gid_map_*` `SiloIdMap` arrays): task credentials are
+  stored as host ids after launch mapping, and Linux
+  `getuid`/`geteuid`/`getgid`/`getegid`/`setuid`/`setgid` translate
+  container <-> host ids, reject unmapped ids with `EINVAL`, and treat a host
+  euid mapping to container uid 0 as namespace root. `network` and `cgroup`
+  remain validated markers; a silo with `NS_FLAG_NET` fails closed for `/net`
+  paths (`ENETUNREACH`) until a per-namespace network backend exists, and
+  nested cgroup trees are not implemented yet.
 - **Silo cgroup controllers and seccomp**: OCI `linux.resources` maps
   `memory.limit`/`reservation`, `cpu.shares`/`quota`/`period` and
   `pids.limit` onto `SiloConfig` limits (kernel memory account, scheduler
@@ -203,13 +208,13 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket/raw), `b
   queued TIMEOUT expiry (`-ETIME`) and buffer/file registration. No SQPOLL/
   IOPOLL, async worker queue, linked timeouts or advanced opcodes such as
   ACCEPT/CONNECT/OPENAT yet.
-- **Known remaining gaps**: real user/cgroup namespace backends and network
+- **Known remaining gaps**: real cgroup namespace backend and network
   namespace backend (fail-closed `/net` only), full cgroup hierarchy, and
   `SECCOMP_IOCTL_NOTIF_ADDFD`/multiple independent listener filters.
 
 ## Container namespace (per silo)
 
-`SiloLaunch` (184 bytes, `SYS_SILO_SET_LAUNCH` = 815) configures:
+`SiloLaunch` (216 bytes, `SYS_SILO_SET_LAUNCH` = 815) configures:
 
 | Field | Effect |
 |---|---|
@@ -224,6 +229,7 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket/raw), `b
 | `seccomp_rules_ptr`/`seccomp_rules_count` | array of `SiloSeccompRule { nr: u32, action: u32 }` (8 bytes each, max 512) |
 | `time_monotonic_offset_ns` | time namespace `CLOCK_MONOTONIC` offset (two's-complement `i64`, applies with `NS_FLAG_TIME`) |
 | `time_boottime_offset_ns` | time namespace `CLOCK_BOOTTIME` offset (two's-complement `i64`, applies with `NS_FLAG_TIME`) |
+| `uid_map_ptr`/`uid_map_count`, `gid_map_ptr`/`gid_map_count` | arrays of `SiloIdMap { container_id: u32, host_id: u32, size: u32, _reserved: u32 }` (16 bytes each, max 32) for `NS_FLAG_USER` |
 | `mounts_ptr`/`mounts_count` | up to 32 `SiloMountDesc { dest_ptr, dest_len, src_ptr, src_len, flags }` (40 bytes each) |
 
 Mount flags: bit 0 `FLAG_READ_ONLY`, bit 1 `FLAG_TMPFS`.

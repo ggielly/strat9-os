@@ -154,6 +154,28 @@ pub struct SiloLaunch {
     pub time_monotonic_offset_ns: u64,
     /// Time namespace CLOCK_BOOTTIME offset in nanoseconds (two's-complement i64).
     pub time_boottime_offset_ns: u64,
+    /// Pointer to an array of `SiloIdMap` for uid mappings (0 = none).
+    pub uid_map_ptr: u64,
+    /// Number of uid mapping descriptors in the array.
+    pub uid_map_count: u64,
+    /// Pointer to an array of `SiloIdMap` for gid mappings (0 = none).
+    pub gid_map_ptr: u64,
+    /// Number of gid mapping descriptors in the array.
+    pub gid_map_count: u64,
+}
+
+/// One OCI user-namespace id mapping `{containerID, hostID, size}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+pub struct SiloIdMap {
+    pub container_id: u32,
+    pub host_id: u32,
+    pub size: u32,
+    pub _reserved: u32,
+}
+
+impl SiloIdMap {
+    pub const SIZE: usize = core::mem::size_of::<Self>();
 }
 
 /// One seccomp syscall rule: `nr` with action (`SECCOMP_ACTION_*`).
