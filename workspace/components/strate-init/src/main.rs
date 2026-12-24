@@ -355,6 +355,7 @@ const SILO_FLAG_GRAPHICS: u64 = 1 << 1;
 const SILO_FLAG_WEBRTC_NATIVE: u64 = 1 << 2;
 const SILO_FLAG_GRAPHICS_READ_ONLY: u64 = 1 << 3;
 const SILO_FLAG_WEBRTC_TURN_FORCE: u64 = 1 << 4;
+const SILO_FLAG_LINUX_ABI: u64 = 1 << 5;
 
 /// Builds the kernel [`SiloConfig`] for one planned silo.
 fn build_silo_config(silo: &init_config::PlannedSilo) -> SiloConfig {
@@ -362,6 +363,9 @@ fn build_silo_config(silo: &init_config::PlannedSilo) -> SiloConfig {
     // The admin policy was already validated: only SYS may request it.
     if silo.admin {
         flags |= SILO_FLAG_ADMIN;
+    }
+    if silo.linux_abi {
+        flags |= SILO_FLAG_LINUX_ABI;
     }
     if silo.graphics.enabled {
         flags |= SILO_FLAG_GRAPHICS;
@@ -777,6 +781,7 @@ mod tests {
             family_id: 0,
             mode: Mode(0o700),
             admin: true,
+            linux_abi: false,
             graphics: Graphics::default(),
             dma: Dma::default(),
             restart: RestartPolicy::Always,
@@ -804,6 +809,9 @@ mod tests {
         let mut silo = planned_silo();
         let cfg = build_silo_config(&silo);
         assert_eq!(cfg.flags, SILO_FLAG_ADMIN);
+        silo.linux_abi = true;
+        assert_eq!(build_silo_config(&silo).flags, SILO_FLAG_ADMIN | SILO_FLAG_LINUX_ABI);
+        silo.linux_abi = false;
         assert_eq!(cfg.graphics_max_sessions, 0);
         assert_eq!(cfg.graphics_session_ttl_sec, 0);
         assert_eq!(cfg.mode, 0o700);

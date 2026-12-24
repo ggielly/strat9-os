@@ -1084,3 +1084,15 @@ fn invalid_service_path_is_reported() {
         .iter()
         .any(|d| d.message.contains("invalid service path 'relative'")));
 }
+
+#[test]
+fn linux_abi_flag_parses_per_silo() {
+    let parsed = parse_config(
+        "[[silos]]\nname = \"linux\"\nfamily = \"USR\"\nmode = \"004\"\nlinux_abi = true\n[[silos]]\nname = \"native\"\nfamily = \"USR\"\nmode = \"004\"\n",
+    );
+    assert!(parsed.silos[0].linux_abi);
+    assert!(!parsed.silos[1].linux_abi);
+    let plan = build_plan(parsed.silos, parsed.diagnostics);
+    assert!(plan.silos[0].linux_abi);
+    assert!(!plan.silos[1].linux_abi);
+}
