@@ -70,6 +70,7 @@ use super::{
     virtio_blk::VirtioBlk,
     virtio_console::VirtioConsole,
     virtio_net::VirtioNet,
+    virtio_rng::VirtioRng,
 };
 
 /// Page size of the second-level and guest page tables.
@@ -114,12 +115,18 @@ pub const BLK_IRQ_VECTOR: u8 = 0x22;
 pub const NET_BASE: u64 = 0xFEB0_2000;
 /// Interrupt vector used to signal the network device.
 pub const NET_IRQ_VECTOR: u8 = 0x23;
+/// Base of the virtio entropy transport page (virtio-mmio layout).
+pub const RNG_BASE: u64 = 0xFEB0_3000;
+/// Interrupt vector used to signal the entropy device.
+pub const RNG_IRQ_VECTOR: u8 = 0x24;
 /// I/O APIC line wired to the console.
 pub const CONSOLE_IRQ_LINE: usize = 16;
 /// I/O APIC line wired to the block device.
 pub const BLK_IRQ_LINE: usize = 17;
 /// I/O APIC line wired to the network device.
 pub const NET_IRQ_LINE: usize = 18;
+/// I/O APIC line wired to the entropy device.
+pub const RNG_IRQ_LINE: usize = 20;
 /// Interrupt vector used to signal the console.
 ///
 /// The virtio-mmio transport does not define its own interrupt: the platform
@@ -671,6 +678,8 @@ pub struct Devices {
     pub blk: VirtioBlk,
     /// Virtio network device (MMIO transport page).
     pub net: VirtioNet,
+    /// Virtio entropy device (MMIO transport page).
+    pub rng: VirtioRng,
     /// Deliver ISA interrupt lines to the 8259 pair only.
     ///
     /// A PC firmware (SeaBIOS, a DOS ROM) installs its `INT 08h`/`INT 0Eh`
@@ -719,12 +728,14 @@ impl Devices {
         ioapic.set_pin(CONSOLE_IRQ_LINE, CONSOLE_IRQ_VECTOR, false);
         ioapic.set_pin(BLK_IRQ_LINE, BLK_IRQ_VECTOR, false);
         ioapic.set_pin(NET_IRQ_LINE, NET_IRQ_VECTOR, false);
+        ioapic.set_pin(RNG_IRQ_LINE, RNG_IRQ_VECTOR, false);
         // Device interrupt lines are level-triggered (virtio asserts until the
         // guest acknowledges the interrupt status): model the trigger mode so
         // the remote-IRR/EOI path is exercised.
         ioapic.set_pin_mode(CONSOLE_IRQ_LINE, CONSOLE_IRQ_VECTOR, false, true, false);
         ioapic.set_pin_mode(BLK_IRQ_LINE, BLK_IRQ_VECTOR, false, true, false);
         ioapic.set_pin_mode(NET_IRQ_LINE, NET_IRQ_VECTOR, false, true, false);
+        ioapic.set_pin_mode(RNG_IRQ_LINE, RNG_IRQ_VECTOR, false, true, false);
         // Legacy devices, on the global system interrupts the MADT advertises
         // (IRQ0 -> GSI2 for the 8254 cascade, IRQ4 serial, IRQ8 RTC). A guest
         // that does not reprogram the redirection table still receives them;
@@ -761,6 +772,7 @@ impl Devices {
             console: VirtioConsole::new(),
             blk: VirtioBlk::new(64 * 1024),
             net: VirtioNet::new(),
+            rng: VirtioRng::new(),
             legacy_pic: false,
             legacy_irq_grace: 0,
         }
@@ -836,11 +848,12 @@ impl Devices {
     /// is injected into `current_apic`. An invalid current index leaves the PIC
     /// request pending for the next valid vCPU instead of panicking.
     /// Level of every emulated device interrupt line.
-    fn interrupt_line_states(&self) -> [(usize, bool); 6] {
+    fn interrupt_line_states(&self) -> [(usize, bool); 7] {
         [
             (CONSOLE_IRQ_LINE, self.console.interrupt_status() != 0),
             (BLK_IRQ_LINE, self.blk.interrupt_status() != 0),
             (NET_IRQ_LINE, self.net.interrupt_status() != 0),
+            (RNG_IRQ_LINE, self.rng.interrupt_status() != 0),
             (HPET_IRQ_LINE, self.hpet.irq_asserted()),
             (isa_gsi(uart::IRQ_LINE), self.uart.irq_asserted()),
             (isa_gsi(rtc::IRQ_LINE), self.rtc.irq_asserted()),
@@ -1959,6 +1972,8 @@ pub enum DevicePage {
     Blk,
     /// Virtio network transport page.
     Net,
+    /// Virtio entropy transport page.
+    Rng,
     /// High-precision event timer page.
     Hpet,
 }
@@ -1976,6 +1991,8 @@ pub fn device_page(address: u64) -> Option<DevicePage> {
         Some(DevicePage::Blk)
     } else if page == NET_BASE {
         Some(DevicePage::Net)
+    } else if page == RNG_BASE {
+        Some(DevicePage::Rng)
     } else if page == hpet::BASE_GPA {
         Some(DevicePage::Hpet)
     } else {
@@ -2167,6 +2184,7 @@ fn read_mmio(devices: &Devices, apic: &LocalApic, page: DevicePage, offset: usiz
         DevicePage::Console => devices.console.read(offset as u32),
         DevicePage::Blk => devices.blk.read(offset as u32),
         DevicePage::Net => devices.net.read(offset as u32),
+        DevicePage::Rng => devices.rng.read(offset as u32),
         // The HPET has 32/64-bit registers and is served before this path.
         DevicePage::Hpet => 0,
     }
@@ -2222,6 +2240,11 @@ fn write_mmio(
             devices.net.write(offset as u32, value, view);
             let asserted = devices.net.interrupt_status() != 0;
             set_device_line(devices, apic, NET_IRQ_LINE, asserted);
+        }
+        DevicePage::Rng => {
+            devices.rng.write(offset as u32, value, view);
+            let asserted = devices.rng.interrupt_status() != 0;
+            set_device_line(devices, apic, RNG_IRQ_LINE, asserted);
         }
         // The HPET has 32/64-bit registers and is served before this path.
         DevicePage::Hpet => {}
