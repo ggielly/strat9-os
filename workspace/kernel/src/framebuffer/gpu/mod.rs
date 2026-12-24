@@ -45,9 +45,17 @@ impl GraphicsBackend for CpuFramebuffer {
         let end_y = core::cmp::min(end_y, self.height);
         let end_x = core::cmp::min(end_x, self.width);
         let actual_w = end_x.saturating_sub(x);
+        if actual_w == 0 {
+            return;
+        }
 
         for cur_y in y..end_y {
-            let offset = (cur_y as usize) * (self.stride as usize) + (x as usize);
+            let Some(offset) = (cur_y as usize)
+                .checked_mul(self.stride as usize)
+                .and_then(|row| row.checked_add(x as usize))
+            else {
+                return;
+            };
             unsafe {
                 (self.ops.fill)(self.buffer.add(offset), color, actual_w as usize);
             }
@@ -79,7 +87,12 @@ impl GraphicsBackend for CpuFramebuffer {
             if copy_w == 0 {
                 continue;
             }
-            let dst_offset = ((dst_y + i) as usize) * (self.stride as usize) + (dst_x as usize);
+            let Some(dst_offset) = ((dst_y + i) as usize)
+                .checked_mul(self.stride as usize)
+                .and_then(|row| row.checked_add(dst_x as usize))
+            else {
+                return;
+            };
             unsafe {
                 (self.ops.blit)(
                     self.buffer.add(dst_offset),
