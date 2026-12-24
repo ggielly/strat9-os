@@ -42,6 +42,8 @@ pub mod errno_test;
 pub mod fork_test;
 #[cfg(feature = "selftest")]
 pub mod futex_test;
+#[cfg(feature = "selftest")]
+pub mod linux_abi_test;
 pub mod kthread;
 #[cfg(feature = "selftest")]
 pub mod mmap_test;

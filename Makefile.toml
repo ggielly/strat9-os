@@ -196,6 +196,8 @@ args = [
     "-p",
     "init-config",
     "-p",
+    "oci-bundle",
+    "-p",
     "input-protocol",
     "-p",
     "strat9-keymap",

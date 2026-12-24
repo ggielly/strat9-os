@@ -175,6 +175,9 @@ extern "C" fn selftest_orchestrator() -> ! {
     crate::process::fork_test::create_fork_test_task();
     let _ = wait_task_exit("fork-test", 4_000);
 
+    crate::process::linux_abi_test::create_linux_abi_test_task();
+    let _ = wait_task_exit("linux-abi-test", 3_000);
+
     crate::process::posix_signal_test::create_posix_signal_test_task();
     let _ = wait_task_exit("posix-signal-test", 2_000);
 
