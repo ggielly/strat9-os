@@ -38,17 +38,17 @@ pub mod opcode;
 
 pub use commit::{Commit, Rect, COMMIT_BODY_LEN, FLAG_FULL_DAMAGE, MAX_RECTS, RECT_LEN};
 pub use constants::{
-    CLOSE_REASON_DESTROYED, CLOSE_REASON_REQUESTED, CLOSE_REASON_SHUTDOWN, CURSOR_SHAPE_DEFAULT,
-    CURSOR_SHAPE_POINTER, CURSOR_SHAPE_TEXT, ERROR_BAD_FLAGS, ERROR_BAD_FORMAT, ERROR_BAD_LENGTH,
-    ERROR_BAD_OBJECT, ERROR_BAD_STATE, ERROR_INTERNAL, ERROR_NO_CREDIT, ERROR_QUOTA,
-    ERROR_UNSUPPORTED, FORMAT_XRGB8888, IMPORT_FAILED, IMPORT_OK, INPUT_BATCH_FIXED_LEN,
-    INPUT_EVENT_FOCUS_GAINED, INPUT_EVENT_FOCUS_LOST, INPUT_EVENT_KEY, INPUT_EVENT_POINTER_AXIS,
-    INPUT_EVENT_POINTER_BUTTON, INPUT_EVENT_POINTER_ENTER, INPUT_EVENT_POINTER_LEAVE,
-    INPUT_EVENT_POINTER_MOTION, INPUT_EVENT_TEXT, INPUT_FLAG_ABSOLUTE, INPUT_RECORD_LEN,
-    INPUT_RESET_RESYNC, INPUT_RESET_SERVICE_CHANGED, INPUT_TEXT_LEN, MAX_ERROR_DETAIL,
-    MAX_INPUT_RECORDS, MAX_MESSAGE_BYTES, MAX_NAME, MAX_PATH, MAX_SURFACE_DIM, MAX_TITLE,
-    WINDOW_ACTION_LOWER, WINDOW_ACTION_MAXIMIZE, WINDOW_ACTION_MINIMIZE, WINDOW_ACTION_RAISE,
-    WINDOW_ACTION_RESTORE,
+    is_valid_event_path, CLOSE_REASON_DESTROYED, CLOSE_REASON_REQUESTED, CLOSE_REASON_SHUTDOWN,
+    CURSOR_SHAPE_DEFAULT, CURSOR_SHAPE_POINTER, CURSOR_SHAPE_TEXT, ERROR_BAD_FLAGS,
+    ERROR_BAD_FORMAT, ERROR_BAD_LENGTH, ERROR_BAD_OBJECT, ERROR_BAD_STATE, ERROR_INTERNAL,
+    ERROR_NO_CREDIT, ERROR_QUOTA, ERROR_UNSUPPORTED, EVENT_PATH_PREFIX, FORMAT_XRGB8888,
+    IMPORT_FAILED, IMPORT_OK, INPUT_BATCH_FIXED_LEN, INPUT_EVENT_FOCUS_GAINED,
+    INPUT_EVENT_FOCUS_LOST, INPUT_EVENT_KEY, INPUT_EVENT_POINTER_AXIS, INPUT_EVENT_POINTER_BUTTON,
+    INPUT_EVENT_POINTER_ENTER, INPUT_EVENT_POINTER_LEAVE, INPUT_EVENT_POINTER_MOTION,
+    INPUT_EVENT_TEXT, INPUT_FLAG_ABSOLUTE, INPUT_RECORD_LEN, INPUT_RESET_RESYNC,
+    INPUT_RESET_SERVICE_CHANGED, INPUT_TEXT_LEN, MAX_ERROR_DETAIL, MAX_INPUT_RECORDS,
+    MAX_MESSAGE_BYTES, MAX_NAME, MAX_PATH, MAX_SURFACE_DIM, MAX_TITLE, WINDOW_ACTION_LOWER,
+    WINDOW_ACTION_MAXIMIZE, WINDOW_ACTION_MINIMIZE, WINDOW_ACTION_RAISE, WINDOW_ACTION_RESTORE,
 };
 pub use error::DecodeError;
 pub use header::{Header, HEADER_LEN, MAGIC, VERSION_MAJOR, VERSION_MINOR};
@@ -235,6 +235,37 @@ mod tests {
         assert_eq!(Commit::decode(&body), Ok(full));
         assert!(full.is_full_damage());
         assert!(HEADER_LEN + COMMIT_BODY_LEN + MAX_RECTS * RECT_LEN <= 1008);
+    }
+
+    #[test]
+    fn header_rejects_messages_above_protocol_max() {
+        let mut header = golden_header();
+        header.message_bytes = MAX_MESSAGE_BYTES + 1;
+        let mut out = [0u8; HEADER_LEN];
+        assert_eq!(header.encode(&mut out), Err(DecodeError::SizeMismatch));
+
+        let mut bytes = GOLDEN_HEADER;
+        bytes[12..16].copy_from_slice(&(MAX_MESSAGE_BYTES + 1).to_le_bytes());
+        assert_eq!(Header::decode(&bytes), Err(DecodeError::SizeMismatch));
+
+        let mut at_max = golden_header();
+        at_max.message_bytes = MAX_MESSAGE_BYTES;
+        assert_eq!(at_max.encode(&mut out), Ok(()));
+        assert_eq!(Header::decode(&out), Ok(at_max));
+    }
+
+    #[test]
+    fn event_paths_are_restricted_to_the_client_namespace() {
+        assert!(EVENT_PATH_PREFIX.starts_with(b"/srv/vasistas/c/"));
+        assert!(is_valid_event_path(b"/srv/vasistas/c/1"));
+        assert!(is_valid_event_path(b"/srv/vasistas/c/4294967295"));
+        assert!(!is_valid_event_path(b"/srv/vasistas"));
+        assert!(!is_valid_event_path(b"/srv/vasistas/c/"));
+        assert!(!is_valid_event_path(b"/srv/vasistas/c/12x"));
+        assert!(!is_valid_event_path(b"/srv/vasistas/c/1/2"));
+        assert!(!is_valid_event_path(b"/srv/vasistas/c/12345678901"));
+        assert!(!is_valid_event_path(b"/srv/input/c/1"));
+        assert!(!is_valid_event_path(&[b'a'; 65]));
     }
 
     #[test]

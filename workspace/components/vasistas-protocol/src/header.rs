@@ -28,7 +28,7 @@
 //! | 16     | `object_id`    | u64  |
 //! | 24     | `request_id`   | u64  |
 
-use crate::error::DecodeError;
+use crate::{constants::MAX_MESSAGE_BYTES, error::DecodeError};
 
 /// Encoded header size in bytes.
 pub const HEADER_LEN: usize = 32;
@@ -90,7 +90,7 @@ impl Header {
         if flags != 0 {
             return Err(DecodeError::BadFlags);
         }
-        if message_bytes < HEADER_LEN as u32 {
+        if message_bytes < HEADER_LEN as u32 || message_bytes > MAX_MESSAGE_BYTES {
             return Err(DecodeError::SizeMismatch);
         }
 
@@ -125,7 +125,7 @@ impl Header {
         if self.flags != 0 {
             return Err(DecodeError::BadFlags);
         }
-        if self.message_bytes < HEADER_LEN as u32 {
+        if self.message_bytes < HEADER_LEN as u32 || self.message_bytes > MAX_MESSAGE_BYTES {
             return Err(DecodeError::SizeMismatch);
         }
 

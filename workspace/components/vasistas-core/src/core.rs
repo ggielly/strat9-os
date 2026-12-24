@@ -696,6 +696,7 @@ impl<B: Backend> DisplayCore<B> {
             surface.y = y_final;
             surface.width = width;
             surface.height = height;
+            surface.format = format;
             surface.configure_serial = serial;
             surface.full_damage_next = true;
         }
@@ -767,8 +768,8 @@ impl<B: Backend> DisplayCore<B> {
                     surface_id,
                     0,
                     0,
-                    self.output_width,
-                    self.output_height,
+                    self.output_width.min(MAX_SURFACE_DIM),
+                    self.output_height.min(MAX_SURFACE_DIM),
                     format,
                 )
                 .map(Some),
@@ -1715,6 +1716,27 @@ mod tests {
         assert_eq!(core.commit(session, surface, commit), Err(expected));
         assert_eq!(snapshot(core, session, surface), before);
         assert_eq!(core.used_bytes(session).unwrap(), used);
+    }
+
+    #[test]
+    fn maximize_clamps_output_to_protocol_dimension() {
+        let (mut core, session) = new_core();
+        let surface = add_surface(&mut core, session);
+        core.set_output_size(5000, 5000);
+        let outcome = core
+            .window_action(session, surface, WINDOW_ACTION_MAXIMIZE)
+            .expect("maximize")
+            .expect("geometry");
+        assert_eq!(
+            (outcome.width, outcome.height),
+            (MAX_SURFACE_DIM, MAX_SURFACE_DIM)
+        );
+        let record = core.surface(session, surface).expect("surface");
+        assert_eq!(
+            (record.width, record.height),
+            (MAX_SURFACE_DIM, MAX_SURFACE_DIM)
+        );
+        assert_eq!(record.format, FORMAT_XRGB8888);
     }
 
     #[test]

@@ -64,6 +64,9 @@ pub fn render_cell<T: Target + ?Sized>(
     cursor_visible: bool,
     origin: (u32, u32),
 ) {
+    if row >= term.rows || col >= term.cols {
+        return;
+    }
     draw_cell(t, origin, row, col, term.screen[row][col], cursor_visible);
 }
 

@@ -98,6 +98,9 @@ impl InputRecord {
             return Err(DecodeError::BadFlags);
         }
         if self.event_type == INPUT_EVENT_TEXT {
+            if self.code != 0 {
+                return Err(DecodeError::BadValue);
+            }
             let len = self.value;
             if !(1..=INPUT_TEXT_LEN as i32).contains(&len) {
                 return Err(DecodeError::BadValue);
@@ -113,10 +116,28 @@ impl InputRecord {
             // `zéro sinon`: only `TEXT` uses the text area.
             return Err(DecodeError::BadValue);
         }
-        if self.event_type == INPUT_EVENT_POINTER_MOTION {
-            if self.value < i16::MIN as i32 || self.value > i16::MAX as i32 {
-                return Err(DecodeError::Overflow);
+        match self.event_type {
+            INPUT_EVENT_POINTER_MOTION => {
+                if self.value < i16::MIN as i32 || self.value > i16::MAX as i32 {
+                    return Err(DecodeError::Overflow);
+                }
             }
+            INPUT_EVENT_POINTER_BUTTON | INPUT_EVENT_KEY => {
+                if self.value != 0 && self.value != 1 {
+                    return Err(DecodeError::BadValue);
+                }
+            }
+            INPUT_EVENT_POINTER_AXIS => {
+                if self.code != 0 && self.code != 1 {
+                    return Err(DecodeError::BadValue);
+                }
+            }
+            INPUT_EVENT_FOCUS_GAINED | INPUT_EVENT_FOCUS_LOST => {
+                if self.code != 0 || self.value != 0 {
+                    return Err(DecodeError::BadValue);
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -2286,6 +2307,31 @@ mod tests {
         assert_eq!(
             input_with(record(INPUT_EVENT_KEY, 30, 1, INPUT_FLAG_ABSOLUTE, [0; 16])).check(),
             Err(DecodeError::BadFlags)
+        );
+        // Event-specific field ranges follow A.5/A.3.1.
+        assert_eq!(
+            input_with(record(INPUT_EVENT_KEY, 30, 2, 0, [0; 16])).check(),
+            Err(DecodeError::BadValue)
+        );
+        assert_eq!(
+            input_with(record(INPUT_EVENT_POINTER_BUTTON, 0, -1, 0, [0; 16])).check(),
+            Err(DecodeError::BadValue)
+        );
+        assert_eq!(
+            input_with(record(INPUT_EVENT_POINTER_AXIS, 2, 1, 0, [0; 16])).check(),
+            Err(DecodeError::BadValue)
+        );
+        assert_eq!(
+            input_with(record(INPUT_EVENT_TEXT, 1, 1, 0, text)).check(),
+            Err(DecodeError::BadValue)
+        );
+        assert_eq!(
+            input_with(record(INPUT_EVENT_FOCUS_GAINED, 0, 1, 0, [0; 16])).check(),
+            Err(DecodeError::BadValue)
+        );
+        assert_eq!(
+            input_with(record(INPUT_EVENT_FOCUS_LOST, 1, 0, 0, [0; 16])).check(),
+            Err(DecodeError::BadValue)
         );
         // Unknown event type.
         assert_eq!(
