@@ -57,9 +57,9 @@ mod apps;
 mod desktop;
 mod login;
 mod renderer;
-// VFS wrappers are the shared M1 API for M2+ applications.
-#[allow(dead_code)]
-mod vfs;
+// VFS wrappers and the local shell are shared with lucarne-core.
+use lucarne_core::shell::Shell;
+pub use lucarne_core::vfs;
 
 use desktop::{Canvas, Damage, Desktop, WinKind, COLS, DEFAULT_BG, DEFAULT_FG, ROWS};
 use login::{Login, LoginTarget};
@@ -247,10 +247,13 @@ fn repaint(
     paint_buffer(&mut stage.back, screen, term, cursor_on, clock);
 }
 
-/// Clear the terminal grid and write the fresh banner.
-fn reset_terminal(term: &mut TerminalCore) {
+/// Clear the terminal grid, write the fresh banner, then reset the shell and
+/// print its prompt.
+fn reset_terminal(term: &mut TerminalCore, shell: &mut Shell) {
     term.process_bytes(b"\x1b[2J\x1b[H");
     term.process_bytes(TERM_BANNER);
+    shell.reset();
+    shell.print_prompt(term);
 }
 
 /// True when the active screen is a desktop with the terminal focused.
@@ -468,7 +471,8 @@ pub extern "C" fn _start() -> ! {
         TerminalCore::init_in_place(slot, COLS, ROWS, DEFAULT_FG, DEFAULT_BG);
         &mut *slot
     };
-    reset_terminal(term);
+    let mut shell = Shell::new();
+    reset_terminal(term, &mut shell);
 
     let mut screen = Screen::Login(Login::new(surf_w, surf_h));
 
@@ -658,7 +662,7 @@ pub extern "C" fn _start() -> ! {
                     if pending_len > 0 {
                         if let Screen::Desktop(desktop) = &mut screen {
                             if desktop.terminal_focused() {
-                                let dirty = term.process_bytes(&pending[..pending_len]);
+                                let dirty = shell.handle_bytes(term, &pending[..pending_len]);
                                 if dirty {
                                     // Typing may scroll or erase anywhere in the
                                     // grid and `process_bytes` reports no per-cell
@@ -681,7 +685,7 @@ pub extern "C" fn _start() -> ! {
                         launch = login.take_launch();
                     }
                     if let Some(target) = launch {
-                        reset_terminal(term);
+                        reset_terminal(term, &mut shell);
                         screen = Screen::Desktop(desktop_for_target(target, surf_w, surf_h));
                         clock_ok = refresh_clock(
                             &screen,
@@ -710,7 +714,7 @@ pub extern "C" fn _start() -> ! {
                         logged_out = desktop.take_logout();
                     }
                     if logged_out {
-                        reset_terminal(term);
+                        reset_terminal(term, &mut shell);
                         screen = Screen::Login(Login::new(surf_w, surf_h));
                         clock_ok = refresh_clock(
                             &screen,
