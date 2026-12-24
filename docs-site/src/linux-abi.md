@@ -186,11 +186,22 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket/raw), `b
   limits (`max` cannot widen past a parent ceiling), while other files stay
   read-only. `network` routes the silo's `/net` prefix to an
   in-kernel per-namespace backend keyed by the silo id: each namespace owns
-  separate TCP listeners/connections/fids and UDP port/datagram tables, with
-  loopback-only delivery inside the namespace (no host `/net` userspace strate
-  and no cross-namespace endpoints or fids); tasks without `NS_FLAG_NET` keep
-  using the host `/net` mount. External routing/interfaces inside a network
-  namespace are not exposed yet.
+  separate TCP listeners/connections/fids and UDP port/datagram tables (no
+  host `/net` userspace strate and no cross-namespace endpoint/fid leakage);
+  tasks without `NS_FLAG_NET` keep using the host `/net` mount. Each namespace
+  has a loopback interface `lo` (`127.0.0.1/8`, up) plus configurable external
+  interfaces and a default route exposed through the `/net` control paths:
+  `/net/ifaces` lists interfaces, `/net/ifaces/<name>/addr` reads or writes
+  `a.b.c.d/prefix` (or `none` to remove a non-loopback interface),
+  `/net/ifaces/<name>/up` reads/writes `1`/`0`, `/net/routes/default` reads or
+  writes `via <gateway>` (or `none`), and `/net/routes/table` snapshots all
+  interfaces, connected subnet routes and the default route. External
+  interface addresses must be unique across network namespaces; connected and
+  default-gateway routes forward TCP and UDP between namespaces through the
+  shared virtual external segment (gateway namespaces forward toward a
+  connected destination, bounded to 8 hops) while unconfigured namespaces stay
+  loopback-only and isolated. UDP datagrams carry the resolved interface
+  source address in the 19-byte header.
 - **Silo cgroup controllers and seccomp**: OCI `linux.resources` maps
   `memory.limit`/`reservation`, `cpu.shares`/`quota`/`period` and
   `pids.limit` onto `SiloConfig` limits (kernel memory account, scheduler
@@ -272,10 +283,9 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket/raw), `b
   cancellation) and across submission batches where the drain waits on a
   timeout parked by an earlier `io_uring_enter`; `SPLICE_F_FD_IN_FIXED` is
   covered by the selftest.
-- **Known remaining gaps**: external network routing/interface
-  configuration inside network namespaces, hardware polled I/O, a dedicated
-  SQPOLL kthread, zero-copy/splice-flag semantics beyond the copy loop, and
-  `FALLOCATE` modes other than 0.
+- **Known remaining gaps**: hardware polled I/O, a dedicated SQPOLL kthread,
+  zero-copy/splice-flag semantics beyond the copy loop, and `FALLOCATE` modes
+  other than 0.
 
 ## Container namespace (per silo)
 
@@ -360,7 +370,9 @@ normal `[[silos.strates]]` binary.
   linked `LINK_TIMEOUT` (expiry and early-cancel paths), SQPOLL auto-submit and
   wakeup, IOPOLL `GETEVENTS` reaping, fixed buffer/file ops with
   `IOSQE_FIXED_FILE` + `REGISTER_FILES_UPDATE`, `IOSQE_IO_DRAIN` barrier and
-  `SQ_AFF` validation, `FILES_UPDATE` SQE op, `FALLOCATE`, `FADVISE`/`MADVISE`,
+  interface/route control files (`/net/ifaces/eth0/addr|up`,
+  `/net/routes/default|table`) with local routed TCP/UDP, `SQ_AFF` validation,
+  `FILES_UPDATE` SQE op, `FALLOCATE`, `FADVISE`/`MADVISE`,
   `SYNC_FILE_RANGE`, `SHUTDOWN`, `SPLICE` (including fixed input fd)/`TEE`,
   `IOSQE_IO_DRAIN` with linked failure/continuation and cross-batch timeout
   ordering, `TSYNC` propagation to a pre-existing thread, ADDFD to a `fork`ed
@@ -369,7 +381,8 @@ normal `[[silos.strates]]` binary.
   cgroup-namespace `/sys/fs/cgroup` reads, path-isolation checks and writable
   limit controls with parent-limit clamping plus `/proc/self/cgroup`,
   independent USER_NOTIF listeners and `NOTIF_ADDFD` auto/SETFD/CLOEXEC/SEND
-  injection; scheme-level cgroup/network namespace isolation checks in `silo-test`,
+  injection; scheme-level cgroup/network namespace isolation and cross-namespace
+  gateway routing checks in `silo-test`,
   `getcpu`, `waitid`, `socketpair` I/O,
   pathname `AF_UNIX` `bind`/`listen`/`connect`/`accept`, `SCM_RIGHTS` over
   `sendmsg`/`recvmsg`, `AF_UNIX` `SOCK_DGRAM`/`SOCK_SEQPACKET` and
