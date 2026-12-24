@@ -92,6 +92,22 @@
   `VmmIommuPassthrough` (24 octets, flags `ENABLE`, permissions 1..=7, monde
   arrêté requis). Tests L2 `s9vm_iommu` : traduction identité et permissions,
   refus croisés domaine/passthrough, désactivation et destruction.
+- **Activation matérielle VMX de l'APICv** : nouveau planificateur pur
+  `s9vm/apicv_vmx.rs` traduisant les capacités VT-x et les masques de contrôles
+  autorisés en bits secondaires (`APIC_REGISTER_VIRTUALIZATION`,
+  `VIRTUAL_INTERRUPT_DELIVERY`) et pin (`POSTED_INTERRUPTS`). `vcpu.rs` porte
+  l'activation opt-in (`set_apicv_hw`), alloue et initialise la page APIC
+  virtuelle (ID/VERSION/LDR/DFR/SVR) et le descripteur posted-interrupt
+  (64 octets, vecteur de notification `0xFE`), écrit les champs VMCS
+  `VIRTUAL_APIC_ADDRESS`, `POSTED_INTERRUPT_DESCRIPTOR` et les quatre
+  `EOI_EXIT_BITMAP`, et ajoute les bits de contrôle correspondants dans
+  `write_controls` ; les frames sont libérées au drop. `HwVcpu::set_apicv_hw`
+  transmet la demande au backend VT-x (AMD-V sans effet). Surface syscall :
+  `SYS_VMM_SET_APICV_HW` (599), activable par vCPU via
+  `vm::set_apicv_hw` (refusé `NotSupported` si les capacités/masques hôtes ne
+  permettent pas APICv). Tests L2 `s9vm_apicv_vmx` : plan complet, posted
+  interrupts optionnels et refusés par masque, capacités partielles ou
+  contrôles masqués désactivant l'APICv.
 - **APICv et posted interrupts** : module noyau pur `s9vm/apicv.rs`
   modélisant la page APIC virtuelle de 4 Kio (`VirtualApic` : ID/VERSION/TPR/PPR/
   SVR/LDR/DFR, IRR/ISR/TMR, livraison virtuelle `VIRR -> VISR` selon la

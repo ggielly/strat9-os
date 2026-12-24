@@ -2296,6 +2296,19 @@ pub const SYS_VMM_APICV_INFO: usize = 597;
 /// returns `ENOENT`. The world must be stopped. Returns 0.
 pub const SYS_VMM_IOMMU_PASSTHROUGH: usize = 598;
 
+/// Enable or disable opt-in hardware APICv for a vCPU.
+///
+/// `arg1` = VCPU capability handle (write capability required),
+/// `arg2` = non-zero to enable, zero to disable.
+///
+/// When enabled on a VT-x host exposing APIC-register virtualization and
+/// virtual-interrupt delivery (and posted interrupts when allowed), the next
+/// VM configuration writes the virtual-APIC page and posted-interrupt
+/// descriptor addresses and sets the corresponding secondary/pin controls.
+/// Returns `NotSupported` when the host capabilities/allowed masks do not
+/// permit APICv.
+pub const SYS_VMM_SET_APICV_HW: usize = 599;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2311,5 +2324,6 @@ mod tests {
         assert_eq!(SYS_VMM_POST_INTERRUPT, 596);
         assert_eq!(SYS_VMM_APICV_INFO, 597);
         assert_eq!(SYS_VMM_IOMMU_PASSTHROUGH, 598);
+        assert_eq!(SYS_VMM_SET_APICV_HW, 599);
     }
 }
