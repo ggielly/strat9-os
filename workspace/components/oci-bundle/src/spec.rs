@@ -81,6 +81,14 @@ pub struct OciSeccomp {
     pub rules: Vec<OciSeccompRule>,
 }
 
+/// One `linux.uidMappings` / `linux.gidMappings` entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OciIdMap {
+    pub container_id: u32,
+    pub host_id: u32,
+    pub size: u32,
+}
+
 /// `linux.resources` cgroup limits mapped onto silo controllers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct OciResources {
@@ -104,6 +112,10 @@ pub struct OciSpec {
     pub mounts: Vec<OciMount>,
     /// `linux.namespaces[*].type` in declaration order.
     pub namespaces: Vec<String>,
+    /// `linux.uidMappings` user-namespace id maps.
+    pub uid_mappings: Vec<OciIdMap>,
+    /// `linux.gidMappings` user-namespace id maps.
+    pub gid_mappings: Vec<OciIdMap>,
     /// `linux.resources` cgroup limits (memory/cpu/pids).
     pub resources: OciResources,
     /// `linux.seccomp` profile subset (default action + syscall rules).
@@ -381,6 +393,63 @@ fn parse_seccomp(linux: &Value) -> Result<Option<OciSeccomp>, OciError> {
     }))
 }
 
+fn parse_id_mappings(linux: &Value, key: &'static str) -> Result<Vec<OciIdMap>, OciError> {
+    let obj = linux
+        .as_object()
+        .ok_or(OciError::Invalid("linux must be an object"))?;
+    let items = match obj.get(key) {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(v) => v
+            .as_array()
+            .ok_or(OciError::Invalid("linux id mappings must be an array"))?,
+    };
+    if items.len() > 32 {
+        return Err(OciError::Invalid("linux id mappings too long"));
+    }
+    let mut out: Vec<OciIdMap> = Vec::with_capacity(items.len());
+    for item in items {
+        let entry = item
+            .as_object()
+            .ok_or(OciError::Invalid("id mapping must be an object"))?;
+        let get = |field: &'static str| -> Result<u32, OciError> {
+            let value = entry
+                .get(field)
+                .ok_or(OciError::Missing("id mapping field"))?;
+            let n = value
+                .as_u64()
+                .ok_or(OciError::Invalid("id mapping field must be unsigned"))?;
+            u32::try_from(n).map_err(|_| OciError::Invalid("id mapping field out of range"))
+        };
+        let container_id = get("containerID")?;
+        let host_id = get("hostID")?;
+        let size = get("size")?;
+        if size == 0 {
+            return Err(OciError::Invalid("id mapping size must be non-zero"));
+        }
+        let c_end = container_id as u64 + size as u64;
+        let h_end = host_id as u64 + size as u64;
+        if c_end > (1u64 << 32) || h_end > (1u64 << 32) {
+            return Err(OciError::Invalid("id mapping range overflows"));
+        }
+        for prev in &out {
+            let pc_end = prev.container_id as u64 + prev.size as u64;
+            let ph_end = prev.host_id as u64 + prev.size as u64;
+            if (container_id as u64) < pc_end && (prev.container_id as u64) < c_end {
+                return Err(OciError::Invalid("container id mapping overlaps"));
+            }
+            if (host_id as u64) < ph_end && (prev.host_id as u64) < h_end {
+                return Err(OciError::Invalid("host id mapping overlaps"));
+            }
+        }
+        out.push(OciIdMap {
+            container_id,
+            host_id,
+            size,
+        });
+    }
+    Ok(out)
+}
+
 fn parse_resources(linux: &Value) -> Result<OciResources, OciError> {
     let Some(obj) = linux.as_object() else {
         return Err(OciError::Invalid("linux must be an object"));
@@ -511,9 +580,21 @@ pub fn parse_config(bytes: &[u8]) -> Result<OciSpec, OciError> {
         None | Some(Value::Null) => BTreeMap::new(),
         Some(v) => parse_annotations(v)?,
     };
-    let (namespaces, resources, seccomp) = match obj.get("linux") {
-        None | Some(Value::Null) => (Vec::new(), OciResources::default(), None),
-        Some(v) => (parse_namespaces(v)?, parse_resources(v)?, parse_seccomp(v)?),
+    let (namespaces, uid_mappings, gid_mappings, resources, seccomp) = match obj.get("linux") {
+        None | Some(Value::Null) => (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            OciResources::default(),
+            None,
+        ),
+        Some(v) => (
+            parse_namespaces(v)?,
+            parse_id_mappings(v, "uidMappings")?,
+            parse_id_mappings(v, "gidMappings")?,
+            parse_resources(v)?,
+            parse_seccomp(v)?,
+        ),
     };
 
     Ok(OciSpec {
@@ -524,6 +605,8 @@ pub fn parse_config(bytes: &[u8]) -> Result<OciSpec, OciError> {
         domainname,
         mounts,
         namespaces,
+        uid_mappings,
+        gid_mappings,
         resources,
         seccomp,
         annotations,

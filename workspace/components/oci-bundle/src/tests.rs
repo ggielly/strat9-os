@@ -316,3 +316,53 @@ fn parses_linux_seccomp_profile_and_rejects_bad_actions() {
         )
         .is_err());
 }
+
+#[test]
+fn parses_user_namespace_id_mappings_and_rejects_bad_ranges() {
+    let spec = parse_config(
+        br#"{
+            "root": {"path": "rootfs"},
+            "process": {"args": ["/x"]},
+            "linux": {
+                "namespaces": [{"type": "user"}],
+                "uidMappings": [
+                    {"containerID": 0, "hostID": 1000, "size": 1},
+                    {"containerID": 1000, "hostID": 5000, "size": 10}
+                ],
+                "gidMappings": [
+                    {"containerID": 0, "hostID": 2000, "size": 1}
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(spec.uid_mappings.len(), 2);
+    assert_eq!(spec.uid_mappings[0].container_id, 0);
+    assert_eq!(spec.uid_mappings[0].host_id, 1000);
+    assert_eq!(spec.uid_mappings[1].size, 10);
+    assert_eq!(spec.gid_mappings.len(), 1);
+    assert_eq!(spec.gid_mappings[0].host_id, 2000);
+    let plan = compile(&spec, "userns", "/b").unwrap();
+    assert_eq!(plan.uid_mappings, spec.uid_mappings);
+    assert_eq!(plan.gid_mappings, spec.gid_mappings);
+
+    let zero_size = br#"{
+        "linux": {"uidMappings": [{"containerID": 0, "hostID": 1000, "size": 0}]}
+    }"#;
+    assert!(parse_config(zero_size).is_err());
+    let overlap = br#"{
+        "linux": {"uidMappings": [
+            {"containerID": 0, "hostID": 1000, "size": 10},
+            {"containerID": 5, "hostID": 2000, "size": 10}
+        ]}
+    }"#;
+    assert!(parse_config(overlap).is_err());
+    let overflow = br#"{
+        "linux": {"gidMappings": [{"containerID": 4294967295, "hostID": 0, "size": 2}]}
+    }"#;
+    assert!(parse_config(overflow).is_err());
+    let missing = br#"{
+        "linux": {"uidMappings": [{"containerID": 0, "size": 1}]}
+    }"#;
+    assert!(parse_config(missing).is_err());
+}

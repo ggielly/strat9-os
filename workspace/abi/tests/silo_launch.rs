@@ -2,13 +2,13 @@
 // Copyright (C) 2023-26 Guillaume Gielly
 
 use strat9_abi::{
-    data::{SiloLaunch, SiloMountDesc, SiloSeccompRule},
+    data::{SiloIdMap, SiloLaunch, SiloMountDesc, SiloSeccompRule},
     syscall::{PROC_ABI_LINUX, PROC_ABI_NATIVE, SYS_PROC_SET_ABI, SYS_SILO_SET_LAUNCH},
 };
 
 #[test]
 fn silo_launch_wire_layout_is_stable() {
-    assert_eq!(core::mem::size_of::<SiloLaunch>(), 184);
+    assert_eq!(core::mem::size_of::<SiloLaunch>(), 216);
     assert_eq!(core::mem::offset_of!(SiloLaunch, argv_ptr), 0);
     assert_eq!(core::mem::offset_of!(SiloLaunch, argv_len), 8);
     assert_eq!(core::mem::offset_of!(SiloLaunch, env_ptr), 16);
@@ -38,6 +38,15 @@ fn silo_launch_wire_layout_is_stable() {
         core::mem::offset_of!(SiloLaunch, time_boottime_offset_ns),
         176
     );
+    assert_eq!(core::mem::offset_of!(SiloLaunch, uid_map_ptr), 184);
+    assert_eq!(core::mem::offset_of!(SiloLaunch, uid_map_count), 192);
+    assert_eq!(core::mem::offset_of!(SiloLaunch, gid_map_ptr), 200);
+    assert_eq!(core::mem::offset_of!(SiloLaunch, gid_map_count), 208);
+    assert_eq!(core::mem::size_of::<SiloIdMap>(), 16);
+    assert_eq!(core::mem::offset_of!(SiloIdMap, container_id), 0);
+    assert_eq!(core::mem::offset_of!(SiloIdMap, host_id), 4);
+    assert_eq!(core::mem::offset_of!(SiloIdMap, size), 8);
+    assert_eq!(core::mem::offset_of!(SiloIdMap, _reserved), 12);
     assert_eq!(core::mem::size_of::<SiloSeccompRule>(), 8);
     assert_eq!(SiloSeccompRule::ACTION_ALLOW, 0);
     assert_eq!(SiloSeccompRule::ACTION_ERRNO, 1);

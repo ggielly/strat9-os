@@ -242,12 +242,12 @@ pub fn dispatch(frame: &mut SyscallFrame) -> Result<u64, SyscallError> {
         nr::SETPGID => linux_setpgid(a1 as i64, a2 as i64),
         nr::SETSID => super::process::sys_setsid().map(localize_global_pid),
         nr::GETSID => linux_getsid(a1 as i64),
-        nr::GETUID => super::process::sys_getuid(),
-        nr::GETEUID => super::process::sys_geteuid(),
-        nr::GETGID => super::process::sys_getgid(),
-        nr::GETEGID => super::process::sys_getegid(),
-        nr::SETUID => super::process::sys_setuid(a1),
-        nr::SETGID => super::process::sys_setgid(a1),
+        nr::GETUID => linux_getuid(),
+        nr::GETEUID => linux_geteuid(),
+        nr::GETGID => linux_getgid(),
+        nr::GETEGID => linux_getegid(),
+        nr::SETUID => linux_setuid(a1),
+        nr::SETGID => linux_setgid(a1),
         nr::UNAME => linux_uname(a1),
         nr::ARCH_PRCTL => super::process::sys_arch_prctl(a1, a2),
         nr::SET_TID_ADDRESS => super::process::sys_set_tid_address(a1),
@@ -935,6 +935,65 @@ fn localize_global_pid(global: u64) -> u64 {
     crate::silo::local_pid_for_global_pid(pid)
         .map(|local| local as u64)
         .unwrap_or(global)
+}
+
+fn linux_getuid() -> Result<u64, SyscallError> {
+    let task = current_task_clone().ok_or(SyscallError::Fault)?;
+    let host = task.uid.load(Ordering::Relaxed);
+    Ok(crate::silo::translate_uid_from_host(host) as u64)
+}
+
+fn linux_geteuid() -> Result<u64, SyscallError> {
+    let task = current_task_clone().ok_or(SyscallError::Fault)?;
+    let host = task.euid.load(Ordering::Relaxed);
+    Ok(crate::silo::translate_uid_from_host(host) as u64)
+}
+
+fn linux_getgid() -> Result<u64, SyscallError> {
+    let task = current_task_clone().ok_or(SyscallError::Fault)?;
+    let host = task.gid.load(Ordering::Relaxed);
+    Ok(crate::silo::translate_gid_from_host(host) as u64)
+}
+
+fn linux_getegid() -> Result<u64, SyscallError> {
+    let task = current_task_clone().ok_or(SyscallError::Fault)?;
+    let host = task.egid.load(Ordering::Relaxed);
+    Ok(crate::silo::translate_gid_from_host(host) as u64)
+}
+
+fn linux_setuid(uid: u64) -> Result<u64, SyscallError> {
+    if uid > u32::MAX as u64 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let task = current_task_clone().ok_or(SyscallError::Fault)?;
+    let host_uid = crate::silo::translate_uid_to_host(uid as u32)?;
+    let host_euid = task.euid.load(Ordering::Relaxed);
+    let cur_host_uid = task.uid.load(Ordering::Relaxed);
+    let privileged = crate::silo::host_uid_is_namespace_root(host_euid);
+    if !privileged && host_uid != cur_host_uid && host_uid != host_euid {
+        return Err(SyscallError::PermissionDenied);
+    }
+    task.uid.store(host_uid, Ordering::Relaxed);
+    task.euid.store(host_uid, Ordering::Relaxed);
+    Ok(0)
+}
+
+fn linux_setgid(gid: u64) -> Result<u64, SyscallError> {
+    if gid > u32::MAX as u64 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let task = current_task_clone().ok_or(SyscallError::Fault)?;
+    let host_gid = crate::silo::translate_gid_to_host(gid as u32)?;
+    let host_euid = task.euid.load(Ordering::Relaxed);
+    let cur_host_gid = task.gid.load(Ordering::Relaxed);
+    let cur_host_egid = task.egid.load(Ordering::Relaxed);
+    let privileged = crate::silo::host_uid_is_namespace_root(host_euid);
+    if !privileged && host_gid != cur_host_gid && host_gid != cur_host_egid {
+        return Err(SyscallError::PermissionDenied);
+    }
+    task.gid.store(host_gid, Ordering::Relaxed);
+    task.egid.store(host_gid, Ordering::Relaxed);
+    Ok(0)
 }
 
 fn linux_getpid() -> Result<u64, SyscallError> {
