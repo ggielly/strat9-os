@@ -54,6 +54,11 @@
   expose `received_frame_len` / `copy_received_frame` ; le modèle noyau
   conserve les trames en attente lors d'un reset du périphérique.
   Test de contrat hôte : `workspace/s9vm-tests/tests/s9vm_guest_virtio_contract.rs`.
+- **Réception console virtio-console** : le pilote invité programme la file de
+  réception (file 0), expose `Console::receive` et republie son tampon après
+  chaque message consommé ; l'entrée poussée avant ou après l'initialisation
+  est restituée sans boucle d'interruption.
+  Test de contrat hôte : `workspace/s9vm-tests/tests/s9vm_guest_virtio_contract.rs`.
 
 ## Tests
 

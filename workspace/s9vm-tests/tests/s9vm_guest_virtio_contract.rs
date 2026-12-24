@@ -141,11 +141,24 @@ fn disk_sector() -> [u8; 512] {
 fn guest_drivers_speak_the_engine_device_protocol() {
     // --- virtio-console: two messages through one transmit queue ----------
     let console_device = Rc::new(RefCell::new(kernel::virtio_console::VirtioConsole::new()));
+    console_device.borrow_mut().push_input(b"boot-input\n");
     let console = ConsoleTransport {
         device: Rc::clone(&console_device),
     };
     let mut driver = virtio_console::Console::init_with(console)
         .expect("console handshake must complete against the engine model");
+    let mut input = [0u8; 32];
+    assert_eq!(
+        driver.receive(&mut input),
+        Some(11),
+        "input queued before DRIVER_OK must be delivered to the guest receive buffer"
+    );
+    assert_eq!(&input[..11], b"boot-input\n");
+    assert_eq!(
+        driver.receive(&mut input),
+        None,
+        "the receive ring must not report the same message twice"
+    );
     let greeting = b"s9vm-guest: virtio-console online\n";
     let summary = b"acpi: XSDT 2 tables madt=1 facp=1\n";
     driver
@@ -162,6 +175,13 @@ fn guest_drivers_speak_the_engine_device_protocol() {
         expected,
         "the engine model must receive exactly the bytes the guest sent"
     );
+    console_device.borrow_mut().push_input(b"late-input");
+    assert_eq!(
+        driver.receive(&mut input),
+        Some(10),
+        "input queued after the handshake must be delivered on the next receive"
+    );
+    assert_eq!(&input[..10], b"late-input");
 
     // --- virtio-block: read sector 0 and match the label ------------------
     let mut block = kernel::virtio_blk::VirtioBlk::new(4096);
