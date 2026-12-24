@@ -20,9 +20,9 @@
  * Copyright (C) 2023-26 Guillaume Gielly
  */
 
-#![no_std]
-#![no_main]
-#![feature(alloc_error_handler)]
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), no_main)]
+#![cfg_attr(not(test), feature(alloc_error_handler))]
 
 extern crate alloc;
 
@@ -34,10 +34,11 @@ extern crate alloc;
 //
 
 use alloc::{string::String, vec::Vec};
+#[cfg(not(test))]
 use core::{alloc::Layout, panic::PanicInfo};
 use init_config::{
-    BootPlan, Diagnostic, PlannedKind, PlannedSilo, Policy, Selection, SiloDef,
-    build_plan_with_policy, build_plan_with_reserved, merge_overlay, parse_config,
+    BootPlan, Diagnostic, PlannedKind, PlannedSilo, Policy, Profile, Selection, SiloDef,
+    build_plan_with_policy, build_plan_with_reserved_live, merge_overlay, parse_config,
 };
 use strat9_syscall::{
     call,
@@ -55,6 +56,8 @@ use fmt::log_u32;
 const EAGAIN: usize = 11;
 const MAX_READ_BYTES: usize = 64 * 1024 * 1024;
 const MAX_READ_EAGAIN: usize = 256;
+/// Upper bound for the first `/initfs/init.target` line.
+const MAX_SELECTION_SPEC_BYTES: usize = 4096;
 
 // ---------------------------------------------------------------------------
 // GLOBAL ALLOCATOR (BUMP + BRK)
@@ -66,9 +69,11 @@ alloc_freelist::define_freelist_brk_allocator!(
     heap_max = 64 * 1024 * 1024;
 );
 
+#[cfg(not(test))]
 #[global_allocator]
 static ALLOCATOR: BumpAllocator = BumpAllocator;
 
+#[cfg(not(test))]
 #[alloc_error_handler]
 /// Implements alloc error.
 fn alloc_error(_layout: Layout) -> ! {
@@ -106,14 +111,24 @@ fn read_file(path: &str) -> Result<Vec<u8>, &'static str> {
     loop {
         match call::read(fd as usize, &mut chunk) {
             Ok(0) => break,
-            Ok(n) => {
-                if out.len() + n > MAX_READ_BYTES {
+            Ok(n) if n <= chunk.len() => {
+                if n > MAX_READ_BYTES - out.len() {
                     let _ = call::close(fd as usize);
                     log("[init] read_file: file exceeds MAX_READ_BYTES\n");
                     return Err("file too large");
                 }
+                if out.try_reserve(n).is_err() {
+                    let _ = call::close(fd as usize);
+                    log("[init] read_file: out of memory\n");
+                    return Err("out of memory");
+                }
                 out.extend_from_slice(&chunk[..n]);
                 eagain = 0;
+            }
+            Ok(_) => {
+                let _ = call::close(fd as usize);
+                log("[init] read_file: invalid read count\n");
+                return Err("read failed");
             }
             Err(e) if e.to_errno() == EAGAIN => {
                 eagain += 1;
@@ -208,6 +223,10 @@ fn apply_init_target(policy: &mut Policy) {
         .find(|line| !line.trim().is_empty())
         .unwrap_or("")
         .trim();
+    if spec.len() > MAX_SELECTION_SPEC_BYTES {
+        log("[init] CONFIG ERROR: init.target: line too long\n");
+        return;
+    }
     match Selection::from_spec(spec) {
         Ok(selection) => {
             policy.selection.profile = selection.profile;
@@ -230,11 +249,15 @@ fn apply_init_target(policy: &mut Policy) {
     }
 }
 
-/// True when the kernel command line explicitly selects a boot profile.
+/// True when the kernel command line explicitly selects a valid boot profile.
 fn cmdline_sets_target(cmdline: &str) -> bool {
     cmdline
         .split(|c: char| c == '\0' || c.is_whitespace())
-        .any(|token| token.starts_with("init.target="))
+        .any(|token| {
+            token
+                .strip_prefix("init.target=")
+                .is_some_and(|value| Profile::from_name(value).is_some())
+        })
 }
 
 /// Applies `init.target=` / `init.disable=` from the kernel command line.
@@ -283,13 +306,17 @@ fn apply_kernel_cmdline(policy: &mut Policy) {
 }
 
 ///
-/// `reserved` holds the SIDs of live children so a reload cannot hand one of
-/// them to a newly added silo. Shared by `_start` and the `/srv/init` `reload`
-/// command so both apply the same parse, overlay merge and policy rules.
-pub(crate) fn rebuild_plan(reserved: &[u32]) -> BootPlan {
-    let (mut silos, mut diagnostics, policy) = load_primary_silos();
+/// `live` holds `(sid, name)` of live silos so a reload cannot hand their SID
+/// to a newly added silo, while a silo keeping its own fixed SID stays valid.
+pub(crate) fn rebuild_plan(live: &[(u32, &str)]) -> BootPlan {
+    let (mut silos, mut diagnostics, mut policy) = load_primary_silos();
+    // Reload must apply the same override precedence as boot: kernel cmdline >
+    // /initfs/init.target > [policy] target. Reading them again also picks up
+    // an updated init.target without a reboot.
+    apply_init_target(&mut policy);
+    apply_kernel_cmdline(&mut policy);
     diagnostics.extend(merge_wasm_test_overlay(&mut silos));
-    build_plan_with_reserved(silos, diagnostics, policy, reserved)
+    build_plan_with_reserved_live(silos, diagnostics, policy, live)
 }
 
 /// Merges `/initfs/wasm-test.toml` silos that are not already declared.
@@ -691,6 +718,7 @@ pub(crate) fn reconfigure_silo(
     Ok(start_strates(handle, s_def, supervised))
 }
 
+#[cfg(not(test))]
 #[unsafe(no_mangle)]
 /// Implements start.
 pub unsafe extern "C" fn _start() -> ! {
@@ -730,7 +758,115 @@ pub unsafe extern "C" fn _start() -> ! {
     supervisor::run(supervised, control_port, plan_order, runtimes);
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     call::handle_panic("init", info)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use init_config::{Dma, Grant, GrantKind, Graphics, Mode, RestartPolicy};
+
+    fn planned_silo() -> PlannedSilo {
+        PlannedSilo {
+            name: String::from("svc"),
+            label: None,
+            sid: 100,
+            family_id: 0,
+            mode: Mode(0o700),
+            admin: true,
+            graphics: Graphics::default(),
+            dma: Dma::default(),
+            restart: RestartPolicy::Always,
+            critical: false,
+            max_restarts: 3,
+            strates: Vec::new(),
+            provides: Vec::new(),
+            requires: Vec::new(),
+            sha256: None,
+            grants: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn cmdline_target_requires_a_known_profile() {
+        assert!(cmdline_sets_target("quiet init.target=minimal"));
+        assert!(cmdline_sets_target("init.target=full\0root=/dev/vda"));
+        assert!(!cmdline_sets_target("quiet"));
+        assert!(!cmdline_sets_target("init.target=nope"));
+        assert!(!cmdline_sets_target("init.target="));
+    }
+
+    #[test]
+    fn silo_config_maps_graphics_defaults_and_flags() {
+        let mut silo = planned_silo();
+        let cfg = build_silo_config(&silo);
+        assert_eq!(cfg.flags, SILO_FLAG_ADMIN);
+        assert_eq!(cfg.graphics_max_sessions, 0);
+        assert_eq!(cfg.graphics_session_ttl_sec, 0);
+        assert_eq!(cfg.mode, 0o700);
+        assert_eq!(cfg.family, 0);
+
+        silo.graphics = Graphics {
+            enabled: true,
+            mode: String::from("webrtc-native"),
+            read_only: true,
+            max_sessions: 0,
+            session_ttl_sec: 0,
+            turn_policy: String::from("force"),
+        };
+        let cfg = build_silo_config(&silo);
+        assert_eq!(
+            cfg.flags,
+            SILO_FLAG_ADMIN
+                | SILO_FLAG_GRAPHICS
+                | SILO_FLAG_WEBRTC_NATIVE
+                | SILO_FLAG_GRAPHICS_READ_ONLY
+                | SILO_FLAG_WEBRTC_TURN_FORCE
+        );
+        assert_eq!(cfg.graphics_max_sessions, 1);
+        assert_eq!(cfg.graphics_session_ttl_sec, 1800);
+
+        silo.graphics.max_sessions = 8;
+        silo.graphics.session_ttl_sec = 60;
+        silo.graphics.read_only = false;
+        silo.graphics.turn_policy = String::from("auto");
+        let cfg = build_silo_config(&silo);
+        assert_eq!(cfg.graphics_max_sessions, 8);
+        assert_eq!(cfg.graphics_session_ttl_sec, 60);
+        assert_eq!(
+            cfg.flags,
+            SILO_FLAG_ADMIN | SILO_FLAG_GRAPHICS | SILO_FLAG_WEBRTC_NATIVE
+        );
+    }
+
+    #[test]
+    fn grant_descriptors_keep_path_buffers_alive_and_encode_fields() {
+        let grants = vec![
+            Grant::parse("/cfg:rw").unwrap(),
+            Grant::parse("irq:5").unwrap(),
+            Grant::parse("pci:00:1f.2").unwrap(),
+            Grant::parse("dma:16M").unwrap(),
+        ];
+        assert!(matches!(
+            grants[0].kind,
+            GrantKind::Path { write: true, .. }
+        ));
+        let (descs, buffers) = grant_descriptors(&grants);
+        assert_eq!(descs.len(), 4);
+        assert_eq!(buffers.len(), 1);
+        assert_eq!(buffers[0], b"/cfg");
+        assert_eq!(descs[0].kind, SILO_GRANT_PATH);
+        assert_eq!(descs[0].access, SILO_GRANT_ACCESS_WRITE);
+        assert_eq!(descs[0].id, buffers[0].as_ptr() as u64);
+        assert_eq!(descs[0].len, 4);
+        assert_eq!(descs[1].kind, SILO_GRANT_IRQ);
+        assert_eq!(descs[1].id, 5);
+        assert_eq!(descs[2].kind, SILO_GRANT_PCI);
+        assert_eq!(descs[2].id, (0u64 << 16) | (0x1f << 8) | 2);
+        assert_eq!(descs[3].kind, SILO_GRANT_DMA);
+        assert_eq!(descs[3].id, 16 * 1024 * 1024);
+    }
 }

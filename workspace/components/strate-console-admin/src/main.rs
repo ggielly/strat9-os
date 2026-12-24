@@ -20,16 +20,15 @@
  * Copyright (C) 2023-26 Guillaume Gielly
  */
 
-#![no_std]
-#![no_main]
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), no_main)]
 #![allow(dead_code)]
 
-use core::{
-    panic::PanicInfo,
-    sync::atomic::{AtomicU32, Ordering},
-};
+#[cfg(not(test))]
+use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicU32, Ordering};
 use input_client::{Client, Poll};
-use input_protocol::{INPUT_EVENT_TEXT, INPUT_TEXT_LEN};
+use input_protocol::{INPUT_EVENT_TEXT, INPUT_TEXT_LEN, MAX_INPUT_RECORDS};
 use strat9_syscall::{call, data::TimeSpec, number};
 
 // ---------------------------------------------------------------------------
@@ -85,6 +84,7 @@ const LINE_BUF_SIZE: usize = 256;
 struct LineBuf {
     buf: [u8; LINE_BUF_SIZE],
     len: usize,
+    overflow: bool,
 }
 
 impl LineBuf {
@@ -93,12 +93,14 @@ impl LineBuf {
         LineBuf {
             buf: [0u8; LINE_BUF_SIZE],
             len: 0,
+            overflow: false,
         }
     }
 
     /// Implements clear.
     fn clear(&mut self) {
         self.len = 0;
+        self.overflow = false;
     }
 
     /// Implements push.
@@ -108,18 +110,21 @@ impl LineBuf {
             self.len += 1;
             true
         } else {
+            self.overflow = true;
             false
         }
     }
 
-    /// Implements pop.
-    fn pop(&mut self) -> bool {
-        if self.len > 0 {
-            self.len -= 1;
-            true
-        } else {
-            false
+    /// Removes one byte, or one whole UTF-8 sequence for a multi-byte char.
+    fn pop_char(&mut self) -> bool {
+        if self.len == 0 {
+            return false;
         }
+        self.len -= 1;
+        while self.len > 0 && (self.buf[self.len] & 0xC0) == 0x80 {
+            self.len -= 1;
+        }
+        true
     }
 
     /// Returns this value as str, or an empty string if the bytes are not
@@ -134,9 +139,28 @@ impl LineBuf {
 // ---------------------------------------------------------------------------
 
 /// Total bytes one `InputBatch` can carry in TEXT records.
-const INPUT_PENDING_MAX: usize = 16 * INPUT_TEXT_LEN;
+const INPUT_PENDING_MAX: usize = MAX_INPUT_RECORDS * INPUT_TEXT_LEN;
 /// Attempts to reach `inputd` before giving up this round (~1 s at 20 ms).
 const INPUT_OPEN_ATTEMPTS: u32 = 50;
+
+/// Persistent input subscription + undelivered bytes between lines.
+struct LineReader {
+    client: Option<Client>,
+    pending: [u8; INPUT_PENDING_MAX],
+    pending_len: usize,
+    pending_pos: usize,
+}
+
+impl LineReader {
+    const fn new() -> Self {
+        LineReader {
+            client: None,
+            pending: [0u8; INPUT_PENDING_MAX],
+            pending_len: 0,
+            pending_pos: 0,
+        }
+    }
+}
 
 /// Sleeps for `milliseconds` without requiring an allocator.
 fn sleep_ms(milliseconds: u64) {
@@ -175,31 +199,32 @@ fn open_input() -> Option<Client> {
 }
 
 /// Reads line.
-fn read_line(input: &mut Option<Client>, line: &mut LineBuf) {
+fn read_line(reader: &mut LineReader, line: &mut LineBuf) {
     line.clear();
-    if input.is_none() {
-        *input = open_input();
+    if reader.client.is_none() {
+        reader.client = open_input();
     }
-    let Some(client) = input.as_mut() else {
+    if reader.client.is_none() {
         write_str("[console-admin] inputd unavailable; retry the command later\n");
         return;
-    };
-    let mut pending = [0u8; INPUT_PENDING_MAX];
-    let mut pending_len = 0usize;
-    let mut pending_pos = 0usize;
+    }
 
     loop {
         // Apply buffered text bytes first so no byte is lost mid-line.
-        while pending_pos < pending_len {
-            let b = pending[pending_pos];
-            pending_pos += 1;
+        while reader.pending_pos < reader.pending_len {
+            let b = reader.pending[reader.pending_pos];
+            reader.pending_pos += 1;
             match b {
                 b'\n' | b'\r' => {
                     write_str("\n");
+                    if line.overflow {
+                        write_str("[console-admin] line too long, ignored\n");
+                        line.clear();
+                    }
                     return;
                 }
                 0x7F | 0x08 => {
-                    if line.pop() {
+                    if line.pop_char() {
                         write_str("\x08 \x08");
                     }
                 }
@@ -212,9 +237,12 @@ fn read_line(input: &mut Option<Client>, line: &mut LineBuf) {
                 _ => {}
             }
         }
-        pending_len = 0;
-        pending_pos = 0;
+        reader.pending_len = 0;
+        reader.pending_pos = 0;
 
+        let Some(client) = reader.client.as_mut() else {
+            return;
+        };
         match client.poll() {
             Poll::Batch(batch) => {
                 for record in batch.records() {
@@ -223,9 +251,9 @@ fn read_line(input: &mut Option<Client>, line: &mut LineBuf) {
                     }
                     let len = (record.event.value.max(0) as usize).min(INPUT_TEXT_LEN);
                     for &byte in &record.text[..len] {
-                        if pending_len < INPUT_PENDING_MAX {
-                            pending[pending_len] = byte;
-                            pending_len += 1;
+                        if reader.pending_len < INPUT_PENDING_MAX {
+                            reader.pending[reader.pending_len] = byte;
+                            reader.pending_len += 1;
                         }
                     }
                 }
@@ -233,11 +261,12 @@ fn read_line(input: &mut Option<Client>, line: &mut LineBuf) {
             // Resynchronise: nothing to replay for a line editor.
             Poll::Reset { .. } => {}
             Poll::Empty => {
-                let _ = call::sched_yield();
+                // Idle at the prompt: sleep briefly instead of burning CPU.
+                sleep_ms(5);
             }
             Poll::Error => {
                 // Drop the dead subscription; the next line re-opens it.
-                if let Some(dead) = input.take() {
+                if let Some(dead) = reader.client.take() {
                     dead.close();
                 }
                 write_str("[console-admin] lost inputd; retry the command later\n");
@@ -490,7 +519,7 @@ fn cmd_silo_kill(args: &str) {
 /// Load an ELF from initfs into a kernel module (blob mode).
 fn cmd_mod_load(args: &str) {
     let path = trim(args);
-    if path.is_empty() {
+    if path.is_empty() || !path.starts_with('/') {
         write_str("Usage: mod-load <initfs-path>\n");
         write_str("  e.g.: mod-load /initfs/strate-fs-ramfs\n");
         return;
@@ -523,10 +552,17 @@ fn cmd_mod_load(args: &str) {
             break;
         }
         let chunk_size = if remaining > 4096 { 4096 } else { remaining };
+        // SAFETY: `total + chunk_size <= SCRATCH_SIZE` and the buffer is a
+        // single-threaded static, so the sub-slice is in bounds and unique.
         let chunk = unsafe { core::slice::from_raw_parts_mut(scratch_ptr.add(total), chunk_size) };
         match call::read(fd as usize, chunk) {
             Ok(0) => break,
-            Ok(n) => total += n,
+            Ok(n) if n <= chunk_size => total += n,
+            Ok(_) => {
+                write_str("read failed: invalid count\n");
+                let _ = call::close(fd as usize);
+                return;
+            }
             Err(e) => {
                 write_str("read failed: ");
                 write_str(e.name());
@@ -536,7 +572,30 @@ fn cmd_mod_load(args: &str) {
             }
         }
     }
+    // A file exactly filling the buffer must not be silently truncated.
+    let mut too_large = false;
+    if total == SCRATCH_SIZE {
+        let mut probe = [0u8; 1];
+        loop {
+            match call::read(fd as usize, &mut probe) {
+                Ok(0) => break,
+                Ok(_) => {
+                    too_large = true;
+                    break;
+                }
+                Err(strat9_syscall::error::Error::Interrupted)
+                | Err(strat9_syscall::error::Error::Again) => {
+                    let _ = call::sched_yield();
+                }
+                Err(_) => break,
+            }
+        }
+    }
     let _ = call::close(fd as usize);
+    if too_large {
+        write_str("module_load failed: file exceeds 128KB buffer\n");
+        return;
+    }
 
     write_str("Read ");
     write_u64(total as u64);
@@ -643,33 +702,81 @@ fn prompt() {
     write_str("admin> ");
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     call::handle_panic("console-admin", info);
+}
 
-    #[no_mangle]
-    /// Implements start.
-    pub extern "C" fn _start() -> ! {
-        write_str("\n");
-        write_str("============================================================\n");
-        write_str("[console-admin] strat9-os: silo console admin\n");
-        write_str("[console-admin] Ready (IPC mode : use chevron shell to interact).\n");
-        write_str("============================================================\n");
+#[cfg(not(test))]
+#[no_mangle]
+/// Implements start.
+pub extern "C" fn _start() -> ! {
+    write_str("\n");
+    write_str("============================================================\n");
+    write_str("[console-admin] strat9-os: silo console admin\n");
+    write_str("[console-admin] Ready (IPC mode : use chevron shell to interact).\n");
+    write_str("============================================================\n");
 
-        // Jalon 3: the rescue console now reads text events from inputd
-        // (/srv/input), never /dev/input. Each line reuses the same fixed
-        // buffer and dispatch table.
-        let mut input: Option<Client> = None;
-        loop {
-            prompt();
-            let mut line = LineBuf::new();
-            read_line(&mut input, &mut line);
-            if line.len == 0 {
-                // inputd absent or the line was empty: avoid a busy prompt.
-                sleep_ms(20);
-                continue;
-            }
-            dispatch(line.as_str());
+    // Jalon 3: the rescue console now reads text events from inputd
+    // (/srv/input), never /dev/input. Each line reuses the same fixed
+    // buffer and dispatch table.
+    let mut reader = LineReader::new();
+    loop {
+        prompt();
+        let mut line = LineBuf::new();
+        read_line(&mut reader, &mut line);
+        if line.len == 0 {
+            // inputd absent or the line was empty: avoid a busy prompt.
+            sleep_ms(20);
+            continue;
         }
+        dispatch(line.as_str());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_usize_rejects_negative_garbage_and_overflow() {
+        assert_eq!(parse_usize("0"), Some(0));
+        assert_eq!(parse_usize("4294967295"), Some(4294967295));
+        assert_eq!(parse_usize(""), None);
+        assert_eq!(parse_usize("-1"), None);
+        assert_eq!(parse_usize("12x"), None);
+        assert_eq!(parse_usize("99999999999999999999999999999999999999"), None);
+    }
+
+    #[test]
+    fn trim_and_split_first_word_are_boundary_safe() {
+        assert_eq!(trim("  silo-start   12  "), "silo-start   12");
+        assert_eq!(
+            split_first_word("mod-load /initfs/x"),
+            ("mod-load", "/initfs/x")
+        );
+        assert_eq!(split_first_word("help"), ("help", ""));
+        assert_eq!(trim(""), "");
+    }
+
+    #[test]
+    fn line_buffer_tracks_overflow_and_pops_utf8_chars() {
+        let mut line = LineBuf::new();
+        for _ in 0..LINE_BUF_SIZE {
+            assert!(line.push(b'a'));
+        }
+        assert!(!line.push(b'b'));
+        assert!(line.overflow);
+        line.clear();
+        assert!(!line.overflow);
+        assert_eq!(line.len, 0);
+        for byte in "é".as_bytes() {
+            assert!(line.push(*byte));
+        }
+        assert_eq!(line.len, 2);
+        assert!(line.pop_char());
+        assert_eq!(line.len, 0);
+        assert!(!line.pop_char());
     }
 }

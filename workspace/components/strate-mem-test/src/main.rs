@@ -132,7 +132,14 @@ fn fill_and_verify_pages(base: usize, pages: usize, seed: u8, tag: &str) {
     log_hex_u64(seed as u64);
     log("\n");
 
-    let total = pages * PAGE_SIZE;
+    let Some(total) = pages.checked_mul(PAGE_SIZE) else {
+        log_err("[test_mem] page count overflow\n");
+        call::exit(103);
+    };
+    if base == 0 || base % PAGE_SIZE != 0 {
+        log_err("[test_mem] invalid brk address\n");
+        call::exit(103);
+    }
     let buf = unsafe { core::slice::from_raw_parts_mut(base as *mut u8, total) };
     for p in 0..pages {
         let page_off = p * PAGE_SIZE;

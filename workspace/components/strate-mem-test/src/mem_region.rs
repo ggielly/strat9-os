@@ -167,8 +167,12 @@ fn check_expect_err(
 
 /// Print a short memory snapshot for one mapped view.
 fn dump_memory_registers(label: &str, addr: usize, len: usize) {
-    let slice = unsafe { core::slice::from_raw_parts(addr as *const u8, len) };
     let mid = PAGE_SIZE;
+    if addr == 0 || len < mid + 128 {
+        log_err("[memreg] skip dump: invalid mapping bounds\n");
+        return;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(addr as *const u8, len) };
     log("[memreg] ");
     log(label);
     log(" base=");
@@ -282,7 +286,7 @@ fn log_region_info(label: &str, info: &MemoryRegionInfo) {
 
 /// Create the anonymous source mapping used for export tests.
 fn map_source_region(ctx: &mut Ctx) -> Option<usize> {
-    check_ok(ctx, "mmap anon private RW 2 pages", unsafe {
+    let addr = check_ok(ctx, "mmap anon private RW 2 pages", unsafe {
         syscall6(
             number::SYS_MMAP,
             0,
@@ -292,7 +296,13 @@ fn map_source_region(ctx: &mut Ctx) -> Option<usize> {
             0,
             0,
         )
-    })
+    })?;
+    if addr == 0 || addr % PAGE_SIZE != 0 {
+        ctx.fail += 1;
+        log_err("[FAIL] mmap returned invalid address\n");
+        return None;
+    }
+    Some(addr)
 }
 
 /// Exercise invalid argument paths that should stay deterministic.
@@ -417,6 +427,11 @@ fn test_mapping_alias(ctx: &mut Ctx, source: usize, handle: usize, label: &str) 
         label,
         call::mem_region_map(handle, 0, &mut mapped_addr),
     )?;
+    if size != REGION_LEN || mapped_addr == 0 || mapped_addr % PAGE_SIZE != 0 {
+        ctx.fail += 1;
+        log_err("[FAIL] mem_region_map returned invalid mapping bounds\n");
+        return None;
+    }
     log("[map] ");
     log(label);
     log(" addr=");

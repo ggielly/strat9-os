@@ -92,7 +92,10 @@ impl ServicePath {
         if s.is_empty() || s.len() > Self::MAX_LEN {
             return None;
         }
-        if !s.starts_with('/') || s.chars().any(|c| c.is_whitespace()) {
+        if !s.starts_with('/')
+            || s.chars().any(|c| c.is_whitespace() || c.is_control())
+            || s.split('/').any(|segment| segment == "..")
+        {
             return None;
         }
         Some(ServicePath(String::from(s)))

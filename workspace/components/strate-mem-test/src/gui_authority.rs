@@ -478,6 +478,9 @@ fn a9_grant_to_endpoint(ctx: &mut Ctx) {
     }
     .ok()
     .and_then(|base| {
+        if base == 0 || base % common::PAGE_SIZE != 0 {
+            return None;
+        }
         // Touch every page so the mapping has effective frames to export.
         unsafe { (base as *mut u8).write_volatile(0) };
         unsafe { ((base + REGION_LEN - 1) as *mut u8).write_volatile(0) };

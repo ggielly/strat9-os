@@ -16,11 +16,12 @@
 //! Exhaustive, table-driven host coverage for the public `init-config` API.
 
 use init_config::{
-    build_plan, build_plan_with_policy, build_plan_with_reserved, classify, ensure_required_silos,
-    merge_overlay, parse_config, sha256, sha256_hex, validate_silo, validate_silo_with_allowlist,
-    Backoff, BootPlan, ExitKind, Family, Grant, GrantKind, Mode, PciAddress, PlannedKind, Policy,
-    Profile, RestartBudget, RestartPolicy, Selection, ServicePath, Sha256Digest, Sid, SiloDef,
-    StrateKind, DEFAULT_ADMIN_ALLOW, SID_AUTO_SENTINEL, SID_SYSTEM_FIRST, SID_USER_FIRST,
+    build_plan, build_plan_with_policy, build_plan_with_reserved, build_plan_with_reserved_live,
+    classify, ensure_required_silos, merge_overlay, parse_config, sha256, sha256_hex,
+    validate_silo, validate_silo_with_allowlist, Backoff, BootPlan, ExitKind, Family, Grant,
+    GrantKind, Mode, PciAddress, PlannedKind, Policy, Profile, RestartBudget, RestartPolicy,
+    Selection, ServicePath, Sha256Digest, Sid, SiloDef, StrateKind, DEFAULT_ADMIN_ALLOW,
+    SID_AUTO_SENTINEL, SID_SYSTEM_FIRST, SID_USER_FIRST,
 };
 
 macro_rules! table_test {
@@ -2343,4 +2344,162 @@ fn restart_budget_stability_boundary_and_clock_reversal() {
         ..RestartBudget::new()
     };
     assert!(zero_stable.is_stable(9_999, 10_000));
+}
+
+// ---------------------------------------------------------------------------
+// Regression tests: security / bounds hardening
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mode_above_nine_bits_is_rejected() {
+    let mut def = silo_def("wide", "SYS", "777");
+    def.mode = Ok(Mode(0o1000));
+    let err = validate_silo(&def).unwrap_err();
+    assert!(
+        err.message.contains("exceeds family ceiling"),
+        "{}",
+        err.message
+    );
+    let mut def = silo_def("wide", "USR", "000");
+    def.mode = Ok(Mode(0o1777));
+    assert!(validate_silo(&def).is_err());
+}
+
+table_test!(
+    service_path_rejects_traversal_and_controls,
+    ["/../etc", "/a/../b", "/a\0b", "/a\u{1}b"],
+    |text| {
+        assert!(ServicePath::parse(text).is_none(), "{text:?}");
+    }
+);
+
+#[test]
+fn strate_grants_are_validated_with_silo_grants() {
+    let plan = plan_of(
+        "[[silos]]\nname='wasm'\nfamily='WASM'\nmode='006'\n\
+         [[silos.strates]]\nname='app'\ntype='elf'\ngrants=['irq:5']\n",
+    );
+    assert!(planned(&plan, "wasm").is_none());
+    assert!(plan
+        .diagnostics
+        .iter()
+        .any(|d| d.message.contains("grant 'irq:5' not allowed")));
+
+    let plan = plan_of(
+        "[[silos]]\nname='usr'\nfamily='USR'\nmode='004'\n\
+         [[silos.strates]]\nname='app'\ntype='elf'\ngrants=['/data:rw']\n",
+    );
+    assert!(planned(&plan, "usr").is_none());
+    assert!(plan
+        .diagnostics
+        .iter()
+        .any(|d| d.message.contains("write grant 'path:/data:rw'")));
+
+    let plan = plan_of(
+        "[[silos]]\nname='drv'\nfamily='DRV'\nmode='076'\ngrants=['irq:1']\n\
+         [[silos.strates]]\nname='app'\ntype='elf'\ngrants=['irq:01']\n",
+    );
+    assert!(planned(&plan, "drv").is_none());
+    assert!(plan
+        .diagnostics
+        .iter()
+        .any(|d| d.message.contains("duplicate grant")));
+}
+
+#[test]
+fn duplicate_silo_names_drop_the_later_definition() {
+    let plan = plan_of(
+        "[[silos]]\nname='dup'\nfamily='NET'\nmode='076'\nsid=500\n\
+         [[silos]]\nname='dup'\nfamily='NET'\nmode='076'\nsid=501\n",
+    );
+    let dups: Vec<&init_config::PlannedSilo> =
+        plan.silos.iter().filter(|s| s.name == "dup").collect();
+    assert_eq!(dups.len(), 1);
+    assert_eq!(dups[0].sid, 500);
+    assert!(plan
+        .diagnostics
+        .iter()
+        .any(|d| d.message.contains("duplicate silo name 'dup'")));
+}
+
+#[test]
+fn parser_enforces_size_and_table_bounds() {
+    use init_config::parse::{MAX_CONFIG_BYTES, MAX_DIAGNOSTICS, MAX_SILOS, MAX_STRATES_PER_SILO};
+
+    let oversized = "a".repeat(MAX_CONFIG_BYTES + 1);
+    let parsed = parse_config(&oversized);
+    assert!(parsed.silos.is_empty());
+    assert!(parsed
+        .diagnostics
+        .iter()
+        .any(|d| d.message.contains("exceeds maximum")));
+
+    let mut many = String::new();
+    for i in 0..MAX_SILOS + 2 {
+        many.push_str(&format!(
+            "[[silos]]\nname='s{i}'\nfamily='NET'\nmode='076'\n"
+        ));
+    }
+    let parsed = parse_config(&many);
+    assert_eq!(parsed.silos.len(), MAX_SILOS);
+    assert!(parsed
+        .diagnostics
+        .iter()
+        .any(|d| d.message.contains("more than")));
+
+    let mut strates = String::from("[[silos]]\nname='s'\nfamily='NET'\nmode='076'\n");
+    for i in 0..MAX_STRATES_PER_SILO + 1 {
+        strates.push_str(&format!(
+            "[[silos.strates]]\nname='t{i}'\nbinary='/initfs/x'\ntype='elf'\n"
+        ));
+    }
+    let parsed = parse_config(&strates);
+    assert_eq!(parsed.silos.len(), 1);
+    assert_eq!(parsed.silos[0].strates.len(), MAX_STRATES_PER_SILO);
+    assert!(parsed
+        .diagnostics
+        .iter()
+        .any(|d| d.message.contains("more than")));
+
+    let mut noisy = String::from("[[silos]]\nname='s'\nfamily='NET'\nmode='076'\n");
+    for _ in 0..MAX_DIAGNOSTICS + 32 {
+        noisy.push_str("provides=['relative']\n");
+    }
+    let parsed = parse_config(&noisy);
+    assert!(parsed.diagnostics.len() <= MAX_DIAGNOSTICS);
+}
+
+#[test]
+fn reload_live_reservation_allows_fixed_sid_for_owning_silo() {
+    let toml = "[[silos]]\nname='bus'\nfamily='DRV'\nmode='076'\nsid=500\n\
+                [[silos]]\nname='network'\nfamily='NET'\nmode='076'\nsid=501\n\
+                [[silos]]\nname='dhcp-client'\nfamily='NET'\nmode='076'\nsid=502\n\
+                [[silos]]\nname='pinned'\nfamily='NET'\nmode='076'\nsid=600\n\
+                [[silos]]\nname='auto'\nfamily='NET'\nmode='076'\n";
+    let mut parsed = parse_config(toml);
+    let live = [(600u32, "pinned")];
+    let plan = build_plan_with_reserved_live(
+        core::mem::take(&mut parsed.silos),
+        parsed.diagnostics,
+        Policy::default(),
+        &live,
+    );
+    assert_eq!(planned(&plan, "pinned").unwrap().sid, 600);
+    let auto = planned(&plan, "auto").unwrap().sid;
+    assert_ne!(auto, 600);
+    assert!(auto >= SID_SYSTEM_FIRST);
+
+    let mut parsed = parse_config(toml);
+    let live = [(600u32, "someone-else")];
+    let plan = build_plan_with_reserved_live(
+        core::mem::take(&mut parsed.silos),
+        parsed.diagnostics,
+        Policy::default(),
+        &live,
+    );
+    assert!(planned(&plan, "pinned").is_none());
+    assert!(has_diagnostic(
+        &plan,
+        "sid 600 is already used, silo pinned skipped"
+    ));
 }

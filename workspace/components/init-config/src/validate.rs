@@ -104,7 +104,10 @@ pub fn validate_silo_with_allowlist(
         }
     }
 
-    if !mode.is_subset_of(&ceiling) {
+    // Modes are 9-bit octal. Reject bits above 0o777 explicitly: the subset
+    // predicate only inspects the low nine bits, so an out-of-range value
+    // like 0o1000 would otherwise pass every family ceiling check.
+    if mode.0 & !0o777 != 0 || !mode.is_subset_of(&ceiling) {
         return Err(Diagnostic::new(
             def.line,
             format!(
@@ -116,11 +119,18 @@ pub fn validate_silo_with_allowlist(
 
     // Grant ceiling: hardware/DMA grants are reserved to DRV/SYS; a read-write
     // path grant requires the registry write bit in the family ceiling while a
-    // read-only path is available to every family.
+    // read-only path is available to every family. Validate grants declared on
+    // the silo table *and* on its strates: the planner aggregates both into
+    // the kernel grant set.
     let host_family = matches!(def.family, Family::Sys | Family::Drv);
     let write_bit = ceiling.0 & 0o002 != 0;
-    for (index, grant) in def.grants.iter().enumerate() {
-        if def.grants[..index].iter().any(|earlier| earlier == grant) {
+    let mut seen_grants: Vec<&crate::model::Grant> = Vec::new();
+    for grant in def
+        .grants
+        .iter()
+        .chain(def.strates.iter().flat_map(|strate| strate.grants.iter()))
+    {
+        if seen_grants.iter().any(|earlier| *earlier == grant) {
             return Err(Diagnostic::new(
                 def.line,
                 format!(
@@ -130,6 +140,7 @@ pub fn validate_silo_with_allowlist(
                 ),
             ));
         }
+        seen_grants.push(grant);
         match &grant.kind {
             GrantKind::Irq(_) | GrantKind::Pci(_) | GrantKind::Dma(_) => {
                 if !host_family {

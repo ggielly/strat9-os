@@ -200,7 +200,8 @@ pub fn write_all(fd: usize, mut buf: &[u8]) -> bool {
     while !buf.is_empty() {
         match call::write(fd, buf) {
             Ok(0) => return false,
-            Ok(n) => buf = &buf[n..],
+            Ok(n) if n <= buf.len() => buf = &buf[n..],
+            Ok(_) => return false,
             Err(Error::Interrupted) | Err(Error::Again) => {
                 let _ = call::sched_yield();
             }
@@ -214,10 +215,11 @@ pub fn read_exact(fd: usize, mut buf: &mut [u8]) -> bool {
     while !buf.is_empty() {
         match call::read(fd, buf) {
             Ok(0) => return false, // EOF: writer gone
-            Ok(n) => {
+            Ok(n) if n <= buf.len() => {
                 let (_, tail) = buf.split_at_mut(n);
                 buf = tail;
             }
+            Ok(_) => return false,
             Err(Error::Interrupted) | Err(Error::Again) => {
                 let _ = call::sched_yield();
             }
