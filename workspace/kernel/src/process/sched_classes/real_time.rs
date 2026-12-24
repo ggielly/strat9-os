@@ -234,6 +234,15 @@ impl SchedClassRq for RealTimeClassRq {
                 continue;
             }
 
+            // A degraded task whose budget period has elapsed gets its
+            // budget replenished before being dispatched again.
+            if let Some(task) = q.list.front().get() {
+                if task.rt_degraded.load(Ordering::Relaxed)
+                    && !Self::is_budget_exhausted(task, now)
+                {
+                    Self::reset_budget(task, now);
+                }
+            }
             let task = q.pop_front()?;
             if q.is_empty() {
                 self.clear_bit(prio);

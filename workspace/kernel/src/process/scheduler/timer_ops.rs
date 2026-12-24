@@ -172,106 +172,68 @@ pub(super) fn check_wake_deadlines(current_time_ns: u64) {
     let my_cpu = current_cpu_index();
 
     const BATCH: usize = 128;
-    let mut deferred_drops: [Option<Arc<Task>>; BATCH] = [const { None }; BATCH];
-    let mut drop_count = 0usize;
+    lockdep_acquire(LockRank::Blocked, None);
+    let mut blocked = match super::BLOCKED_TASKS.try_lock_no_irqsave() {
+        Some(guard) => guard,
+        None => {
+            lockdep_release(LockRank::Blocked);
+            return;
+        }
+    };
 
-    {
-        // Lock order: BLOCKED (rank 3) -> LOCAL (rank 4).
-        lockdep_acquire(LockRank::Blocked, None);
-        let mut blocked = match super::BLOCKED_TASKS.try_lock_no_irqsave() {
-            Some(guard) => guard,
-            None => {
-                lockdep_release(LockRank::Blocked);
-                return;
-            }
-        };
-
-        let mut to_wake = [TaskId::from_u64(0); BATCH];
-        let mut count = 0usize;
-        for (id, task) in blocked.iter() {
-            let deadline = task.wake_deadline_ns.load(Ordering::Relaxed);
-            if deadline != 0 && current_time_ns >= deadline {
-                if count < BATCH {
-                    to_wake[count] = *id;
-                    count += 1;
-                } else {
-                    break;
-                }
+    let mut to_wake = [TaskId::from_u64(0); BATCH];
+    let mut count = 0usize;
+    for (id, task) in blocked.iter() {
+        let deadline = task.wake_deadline_ns.load(Ordering::Relaxed);
+        if deadline != 0 && current_time_ns >= deadline {
+            if count < BATCH {
+                to_wake[count] = *id;
+                count += 1;
+            } else {
+                break;
             }
         }
+    }
 
-        for id in to_wake.iter().copied().take(count) {
-            if let Some(blocked_task) = blocked.remove(&id) {
-                blocked_task.end_block();
-                if crate::trace::enabled(crate::trace::category::SCHED_WAKE) {
-                    crate::trace::record(
-                        crate::trace::category::SCHED_WAKE,
-                        crate::trace::TraceKind::SchedWake,
-                        0,
-                        crate::trace::TraceTaskCtx::from_task(blocked_task.as_ref()),
-                        0,
-                        0,
-                        blocked_task.id.as_u64(),
-                        0,
-                    );
-                }
-                // Keep the deadline so a contended re-insert below still wakes
-                // on a later tick; clearing it here would strand a deadline-only
-                // sleeper (e.g. nanosleep, which has no wait queue) forever.
-                let deadline = blocked_task.wake_deadline_ns.swap(0, Ordering::Relaxed);
-                blocked_task.set_state(TaskState::Ready);
+    for id in to_wake.iter().copied().take(count) {
+        if let Some(blocked_task) = blocked.remove(&id) {
+            blocked_task.end_block();
+            if crate::trace::enabled(crate::trace::category::SCHED_WAKE) {
+                crate::trace::record(
+                    crate::trace::category::SCHED_WAKE,
+                    crate::trace::TraceKind::SchedWake,
+                    0,
+                    crate::trace::TraceTaskCtx::from_task(blocked_task.as_ref()),
+                    0,
+                    0,
+                    blocked_task.id.as_u64(),
+                    0,
+                );
+            }
+            let deadline = blocked_task.wake_deadline_ns.swap(0, Ordering::Relaxed);
+            blocked_task.set_state(TaskState::Ready);
 
-                // --- CPU placement: prefer last_cpu, then home_cpu ---
-                let last = blocked_task.last_cpu.load(Ordering::Relaxed);
-                let home = blocked_task.home_cpu.load(Ordering::Relaxed);
-                // IRQ context: non-blocking placement that never selects an
-                // offline/sparse slot.
-                let cpu = super::placement_cpu_try(last, home);
-                // Use try_lock to avoid blocking in IRQ context. If the target
-                // CPU's LOCAL lock is contended, re-insert the task into
-                // BLOCKED_TASKS so it will be retried on the next tick.
-                match LOCAL_SCHEDULERS[cpu].try_lock_no_irqsave() {
-                    Some(mut guard) => {
-                        lockdep_acquire(LockRank::Local, Some(cpu));
-                        if let Some(ref mut local_cpu) = *guard {
-                            let class = local_cpu.class_table.class_for_task(&blocked_task);
-                            local_cpu.class_rqs.enqueue(class, blocked_task);
-                            local_cpu.need_resched = true;
-                            if cpu != my_cpu && cpu_is_valid(cpu) {
-                                ipi_targets[cpu] = true;
-                            }
-                        } else {
-                            // CPU slot not initialized : drop the task.
-                            if drop_count < BATCH {
-                                deferred_drops[drop_count] = Some(blocked_task);
-                                drop_count += 1;
-                            }
-                        }
-                        lockdep_release(LockRank::Local);
-                        drop(guard);
-                    }
-                    None => {
-                        // LOCAL lock contended : re-insert into BLOCKED_TASKS
-                        // so the next tick retries this wake.
-                        blocked_task
-                            .wake_deadline_ns
-                            .store(deadline, Ordering::Relaxed);
-                        blocked_task.set_state(TaskState::Blocked);
-                        blocked_task.begin_block();
-                        blocked.insert(id, blocked_task);
-                    }
+            let last = blocked_task.last_cpu.load(Ordering::Relaxed);
+            let home = blocked_task.home_cpu.load(Ordering::Relaxed);
+            let cpu = super::placement_cpu_try(last, home);
+            if let Some(placed) =
+                super::core_impl::enqueue_ready_on_any_cpu(&blocked_task, cpu)
+            {
+                if placed != my_cpu && cpu_is_valid(placed) {
+                    ipi_targets[placed] = true;
                 }
+            } else {
+                // No local scheduler available: restore the deadline and
+                // blocked state so a later tick retries the wake.
+                blocked_task.wake_deadline_ns.store(deadline, Ordering::Relaxed);
+                blocked_task.set_state(TaskState::Blocked);
+                blocked_task.begin_block();
+                blocked.insert(id, blocked_task);
             }
         }
-        lockdep_release(LockRank::Blocked);
-        drop(blocked);
     }
-    // Drop orphaned task Arcs outside the scheduler lock so that
-    // KernelStack::drop => free_frames => buddy_alloc.lock() does not race
-    // with any other GLOBAL_SCHED_STATE lock acquisition on this or another CPU.
-    for slot in deferred_drops[..drop_count].iter_mut() {
-        drop(slot.take());
-    }
+    lockdep_release(LockRank::Blocked);
+    drop(blocked);
 
     for (cpu, send) in ipi_targets.iter().copied().enumerate() {
         if send {

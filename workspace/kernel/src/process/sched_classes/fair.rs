@@ -259,9 +259,9 @@ impl SchedClassRq for FairClassRq {
             let delta_vruntime = if weight == 0 {
                 0
             } else {
-                rt.delta_ns * WEIGHT_0 / weight
+                rt.delta_ns.saturating_mul(WEIGHT_0) / weight
             };
-            let vruntime = task.vruntime() + delta_vruntime;
+            let vruntime = task.vruntime().saturating_add(delta_vruntime);
             task.set_vruntime(vruntime);
 
             // The leftmost entry is O(log n) to peek on a BTreeMap.

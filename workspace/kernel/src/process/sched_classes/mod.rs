@@ -375,7 +375,7 @@ impl CurrentRuntime {
     pub fn update(&mut self) {
         let now = crate::process::scheduler::now_ns();
         self.delta_ns = now.saturating_sub(core::mem::replace(&mut self.start_ns, now));
-        self.period_delta_ns += self.delta_ns;
+        self.period_delta_ns = self.period_delta_ns.saturating_add(self.delta_ns);
     }
 }
 
