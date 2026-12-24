@@ -364,12 +364,16 @@ fn layout_scales_with_vcpu_count() {
         assert!(layout.rsdp_offset < layout.xsdt_offset);
         assert!(layout.xsdt_offset < layout.fadt_offset);
         assert!(layout.fadt_offset < layout.madt_offset);
-        assert!(layout.madt_offset < layout.dsdt_offset);
+        assert!(layout.madt_offset < layout.spcr_offset);
+        assert!(layout.spcr_offset < layout.hpet_offset);
+        assert!(layout.hpet_offset < layout.dsdt_offset);
         assert!(layout.rsdt_offset.expect("RSDT present") < layout.dsdt_offset);
         for offset in [
             layout.xsdt_offset,
             layout.fadt_offset,
             layout.madt_offset,
+            layout.spcr_offset,
+            layout.hpet_offset,
             layout.rsdt_offset.expect("RSDT present"),
             layout.dsdt_offset,
         ] {
@@ -508,6 +512,8 @@ fn every_table_checksum_sums_to_zero() {
         ("XSDT", image.xsdt_offset, acpi::XSDT_LEN),
         ("FADT", image.fadt_offset, acpi::FADT_LEN),
         ("MADT", image.madt_offset, madt_len),
+        ("SPCR", image.spcr_offset, acpi::SPCR_LEN),
+        ("HPET", image.hpet_offset, acpi::HPET_LEN),
         ("RSDT", rsdt_offset, acpi::RSDT_LEN),
         ("DSDT", image.dsdt_offset, acpi::DSDT_LEN),
     ] {
@@ -522,18 +528,27 @@ fn xsdt_and_rsdt_list_the_serial_console_table() {
     let ids = [0u8];
     let builder = AcpiBuilder::new(BASE, &ids);
     let (bytes, image) = encode(&builder);
-    // XSDT: FADT, MADT, SPCR in order.
+    // XSDT: FADT, MADT, SPCR, HPET in order.
     let xsdt = image.xsdt_offset;
     assert_eq!(
         u64::from_le_bytes(bytes[xsdt + 52..xsdt + 60].try_into().unwrap()),
         BASE + image.spcr_offset as u64,
         "the SPCR must be reachable through the XSDT"
     );
+    assert_eq!(
+        u64::from_le_bytes(bytes[xsdt + 60..xsdt + 68].try_into().unwrap()),
+        BASE + image.hpet_offset as u64,
+        "the HPET must be reachable through the XSDT"
+    );
     // The legacy RSDT view lists it too.
     let rsdt = image.rsdt_offset.expect("legacy RSDT present");
     assert_eq!(
         u32::from_le_bytes(bytes[rsdt + 44..rsdt + 48].try_into().unwrap()),
         (BASE + image.spcr_offset as u64) as u32
+    );
+    assert_eq!(
+        u32::from_le_bytes(bytes[rsdt + 48..rsdt + 52].try_into().unwrap()),
+        (BASE + image.hpet_offset as u64) as u32
     );
 }
 
@@ -564,6 +579,36 @@ fn spcr_describes_the_modeled_com1_uart() {
     );
     assert_eq!(bytes[offset + 58], acpi::SPCR_BAUD_115200);
     assert_eq!(checksum(&bytes[offset..offset + acpi::SPCR_LEN]), 0);
+}
+
+#[test]
+fn hpet_describes_the_modeled_timer() {
+    let ids = [0u8];
+    let builder = AcpiBuilder::new(BASE, &ids);
+    let (bytes, image) = encode(&builder);
+    let offset = image.hpet_offset;
+    assert_eq!(offset % acpi::TABLE_ALIGN, 0);
+    assert_eq!(signature(&bytes, offset), b"HPET".as_slice());
+    assert_eq!(u32_at(&bytes, offset + 4) as usize, acpi::HPET_LEN);
+    assert_eq!(bytes[offset + 8], acpi::HPET_REVISION);
+    assert_eq!(checksum(table(&bytes, offset)), 0);
+    assert_eq!(
+        u32_at(&bytes, offset + 36),
+        acpi::HPET_EVENT_TIMER_BLOCK_ID
+    );
+    // Generic address structure: system memory, 64-bit registers, page base.
+    assert_eq!(bytes[offset + 40], 0);
+    assert_eq!(bytes[offset + 41], 64);
+    assert_eq!(bytes[offset + 42], 0);
+    assert_eq!(bytes[offset + 43], 0);
+    assert_eq!(
+        u64_at(&bytes, offset + 44),
+        acpi::HPET_ADDRESS,
+        "the table must point at the modelled HPET page"
+    );
+    assert_eq!(bytes[offset + 52], 0);
+    assert_eq!(u16_at(&bytes, offset + 53), acpi::HPET_MINIMUM_TICK);
+    assert_eq!(bytes[offset + 55], acpi::HPET_PAGE_PROTECTION);
 }
 
 #[test]
