@@ -197,13 +197,16 @@ consignés comme pré-existants/hors périmètre. Les résultats finaux d'orches
 
 ## 4. Runtime QEMU/UEFI
 
-- `cargo make selftest-iso-uefi` : **succès, exit 0**, ISO produite de **67 518 464 octets**.
-- Boot QEMU réel via `qemu-selftest.sh --skip-build` : **le marqueur de complétion n'a pas été
-  atteint (timeout)**.
+- `cargo make selftest-iso-uefi` : **succès, exit 0**, ISO UEFI produite (67 518 464 octets).
+- Boot QEMU réel via `qemu-selftest.sh --skip-build --timeout 120` : **PASS**
+  (`SELFTEST-HARNESS RESULT: PASS (2 expected results, orchestrator complete, QEMU exit 0)`),
+  marqueur `[selftest] orchestrator done` atteint, aucune ligne `FAIL` dans le log série,
+  `[sched][test] summary ... fail=0 overall=PASS`, self-tests ABI/errno/process-id/time/silo
+  et `[selftest][strate]` tous PASS.
 
 ### Défauts runtime réels trouvés et corrigés pendant cette validation
 
-Commit `b061aeef` (`fix(kernel): correct runtime regressions found by UEFI selftest boot`) :
+Commits `b061aeef` (`fix(kernel): correct runtime regressions found by UEFI selftest boot`) :
 1. `arch/x86_64/tss.rs` : lecture/écriture `RSP0` volatile sur un champ non aligné de
    `TaskStateSegment` (`repr(C, packed(4))`) — UB de précondition d'alignement ; remplacée par
    des déplacements non alignés en asm (`load_rsp0_slot`/`store_rsp0_slot`).
@@ -216,24 +219,37 @@ Commit `b061aeef` (`fix(kernel): correct runtime regressions found by UEFI selft
    remappage dynamique de table de classes routait une politique Fair/Idle/RT vers une autre
    classe ; fallback nice 0 / priorité RT minimale.
 5. `process/scheduler.rs` (et `runtime_ops.rs`) : validation d'invariants scheduler sujette à
-   courses inter-CPU (snapshots `try_lock` indépendants) ; durcie/retirée du chemin risqué.
+   courses inter-CPU (snapshots `try_lock` indépendants) ; remplacée par une validation
+   sérialisée sous `GLOBAL_SCHED_STATE`.
 
 Commit `009f669a` (`test(selftest): make task-exit and IPC handoff checks SMP-safe`) :
 6. `ipc/test.rs` : course de teardown de port dans le selftest IPC (le sender sortait et
    détruisait le port avant consommation par le receiver en SMP) ; ajout du handshake
    `TEST_RECV_DONE` et sécurisation des checks task-exit/selftest.
 
-### Blocages runtime restants (non corrigés à ce stade)
+Commits `96a09cb7` et `8a16609f` (cause racine et complétion du self-test) :
+7. **Corruption mémoire `vfs-ops-test`** : `vfs/pipe.rs` stockait `[u8; 65536]` inline dans
+   `PipeInner` ; `Pipe::new` matérialisait ~192 Kio de temporaire sur la pile noyau de 64 Kio
+   de la tâche test, écrasant les pages physiques adjacentes (`Arc<Task> strong=0`, slab
+   `free_head` nul, panic buddy frame 0x0). Le tampon est désormais un `Vec<u8>` alloué sur le
+   tas (frame de `Pipe::new` ramenée à ~1 Kio).
+8. `process/scheduler/runtime_ops.rs` : `finish_switch` exécute `cleanup_task_resources` et
+   `flush_deferred_silo_cleanups` pour les tâches mortes, y compris le self-kill par signal,
+   permettant aux stops de silo (`SIGTERM`) d'atteindre `Stopped`.
 
-- Attentes de layout ABI obsolètes dans les selftests : `IpcMessage` **64 vs 1024** octets,
-  minor ABI **1 vs 5**.
-- Écart `smp-online`.
-- Étape pipe de `vfs-ops-test` : `suspicious Arc refcount strong=0`, puis corruption
-  mémoire/slab et panique buddy frame-0.
+Commit `234db7f4` (`test(selftest): align ABI, errno, identity and time checks with current ABI`) :
+9. Self-tests alignés : `IpcMessage` 1024 octets et `ABI_VERSION_MINOR=5`,
+   `SyscallError::NotSupported=-95`, validation des pointeurs user de `clock_gettime`
+   (`EFAULT`), restauration des creds après `setuid`, `setpgid` du session leader (`EPERM`
+   POSIX), extraction de label `/srv/strate-fs-*`, module `virtio_rng` du harnais
+   `s9vm_emulate`.
 
-**Le runtime QEMU reste non vérifié / en échec** : ces éléments sont des risques résiduels,
-pas des correctifs revendiqués. Aucun test QEMU/KVM/s9vm réel n'a par ailleurs été exécuté
-dans les revues ciblées (compilations/tests hôte seulement).
+### Runtime restant
+
+- Aucun blocage restant dans le self-test UEFI TCG courant (`SELFTEST-HARNESS RESULT: PASS`).
+- Restent non exécutés : boot QEMU/KVM matériel hors self-test TCG, nidification s9vm
+  matérielle, runtime RISC-V userspace/QEMU, et `shell-util-test` explicitement sauté
+  (module orphelin).
 
 ## 5. Registre des risques résiduels (top ~10, par sévérité)
 
@@ -256,9 +272,9 @@ dans les revues ciblées (compilations/tests hôte seulement).
 6. **DMA/IOMMU/TLB** : `DmaMapper::translate`/`KernelDma::map` retombent silencieusement en
    physique si `map_auto` échoue (fail-open) ; activation VT-d/QI/IRTE jamais validée
    matériellement (IR compile-time désactivé, scalable rejeté) ; TLB/SMP runtime non validé.
-7. **Runtime noyau/QEMU** : boot selftest UEFI non complété (timeout) ; ABI selftest
-   obsolète (`IpcMessage`, minor ABI), écart `smp-online`, corruption pipe `vfs-ops-test`
-   (`Arc refcount strong=0` → corruption slab/buddy frame-0) ; RISC-V userspace/QEMU non testé.
+7. **Runtime noyau/QEMU** : self-test UEFI TCG validé PASS (corrections pipe/scheduler/ABI
+   incluses, aucun blocage restant) ; boot QEMU/KVM matériel hors self-test, nidification s9vm
+   matérielle et runtime RISC-V userspace/QEMU non testés ; `shell-util-test` reste sauté.
 8. **Frontière user/kernel** : `user_fs_base` jamais rechargé au changement de tâche ;
    `signal_actions` mutées sans verrou (`SyncUnsafeCell`), `sigaltstack` ignoré et red zone
    x86 non réservée ; course CR3/profiling.
