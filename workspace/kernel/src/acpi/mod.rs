@@ -71,15 +71,10 @@ struct Rsdp {
     rsdt_address: u32,
 }
 
-/// RSDP extended : ACPI 2.0+
-#[repr(C, packed)]
-struct Rsdp2 {
-    base: Rsdp,
-    length: u32,
-    xsdt_address: u64,
-    extended_checksum: u8,
-    _reserved: [u8; 3],
-}
+/// Hard cap on any ACPI table length accepted from firmware (1 MiB).
+pub const MAX_ACPI_TABLE_LEN: usize = 1 << 20;
+/// Hard cap on the RSDP structure length accepted from firmware.
+pub const MAX_RSDP_LEN: usize = 4096;
 
 /// Table storage to keep track of discovered ACPI tables
 pub struct AcpiTables {
@@ -160,8 +155,11 @@ pub fn init(rsdp_vaddr: u64) -> Result<bool, &'static str> {
 
     let rsdp = rsdp_vaddr as *const Rsdp;
 
-    // Validate signature "RSD PTR "
-    let sig = unsafe { (*rsdp).signature };
+    // Validate signature "RSD PTR " (unaligned-safe read).
+    let mut sig = [0u8; 8];
+    unsafe {
+        core::ptr::copy_nonoverlapping(rsdp_vaddr as *const u8, sig.as_mut_ptr(), 8);
+    }
     if &sig != b"RSD PTR " {
         return Err("ACPI: Invalid RSDP signature");
     }
@@ -173,10 +171,16 @@ pub fn init(rsdp_vaddr: u64) -> Result<bool, &'static str> {
 
     let revision = unsafe { (*rsdp).revision };
 
-    // For ACPI 2.0+, validate extended checksum
+    // For ACPI 2.0+, validate the structure length before checksumming:
+    // firmware controls `length`, and an unbounded value would read past the
+    // mapped RSDP page. Then validate the extended checksum.
     if revision >= 2 {
-        let rsdp2 = rsdp_vaddr as *const Rsdp2;
-        let length = unsafe { (*rsdp2).length } as usize;
+        let length = unsafe {
+            core::ptr::read_unaligned((rsdp_vaddr as *const u8).add(20) as *const u32)
+        } as usize;
+        if !(36..=MAX_RSDP_LEN).contains(&length) {
+            return Err("ACPI: RSDP extended length invalid");
+        }
         if !validate_checksum(rsdp as *const u8, length) {
             return Err("ACPI: RSDP extended checksum failed");
         }
@@ -210,13 +214,24 @@ fn discover_tables(rsdp_vaddr: u64, revision: u8) -> Result<(), &'static str> {
     let rxsdt = rsdt::RsdtXsdt::from_rsdp(rsdp_vaddr, revision)
         .ok_or("ACPI: Failed to find RSDT/XSDT from RSDP")?;
     let root_sdt = rxsdt.sdt();
-    if root_sdt.length < core::mem::size_of::<Sdt>() as u32 {
+    let root_sig = root_sdt.signature;
+    let root_len = root_sdt.length as usize;
+    if root_len < core::mem::size_of::<Sdt>() || root_len > MAX_ACPI_TABLE_LEN {
         return Err("ACPI: Root SDT has invalid length");
     }
+    // Signature must match the table kind selected from the RSDP revision.
+    let expected_sig = match &rxsdt {
+        rsdt::RsdtXsdt::Regular(_) => rsdt::RSDT_SIGNATURE,
+        rsdt::RsdtXsdt::Extended(_) => rsdt::XSDT_SIGNATURE,
+    };
+    if &root_sig != expected_sig {
+        return Err("ACPI: Root SDT signature mismatch");
+    }
     let root_phys = memory::virt_to_phys(root_sdt as *const Sdt as u64);
-    let root_len = root_sdt.length;
     memory::paging::ensure_identity_map_range(root_phys, root_len as u64);
-    let root_sig = root_sdt.signature;
+    if !validate_checksum(root_sdt as *const Sdt as *const u8, root_len) {
+        return Err("ACPI: Root SDT checksum failed");
+    }
     let root_sig_str = core::str::from_utf8(&root_sig).unwrap_or("????");
     log::info!(
         "ACPI: root table {} phys={:#x} len={}",
@@ -267,9 +282,12 @@ fn validate_sdt_at_phys(sdt_phys: u64) -> Result<([u8; 4], *const Sdt), &'static
     let sdt_virt = memory::phys_to_virt(sdt_phys);
     let sdt = sdt_virt as *const Sdt;
     let length = unsafe { (*sdt).length as usize };
-    if length < core::mem::size_of::<Sdt>() {
-        return Err("ACPI: SDT length smaller than header");
+    if length < core::mem::size_of::<Sdt>() || length > MAX_ACPI_TABLE_LEN {
+        return Err("ACPI: SDT length smaller than header or too large");
     }
+    sdt_phys
+        .checked_add(length as u64)
+        .ok_or("ACPI: SDT physical range overflow")?;
     memory::paging::ensure_identity_map_range(sdt_phys, length as u64);
     if !validate_checksum(sdt as *const u8, length) {
         return Err("ACPI: SDT checksum failed");

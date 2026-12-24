@@ -54,7 +54,7 @@ pub struct Bgrt {
 impl Bgrt {
     /// Finds the BGRT and returns a reference to it.
     pub fn get() -> Option<&'static Bgrt> {
-        unsafe { super::find_table(BGRT_SIGNATURE).map(|ptr| &*(ptr as *const Bgrt)) }
+        super::get_table::<Bgrt>(BGRT_SIGNATURE)
     }
 
     /// Check if the image was displayed by firmware

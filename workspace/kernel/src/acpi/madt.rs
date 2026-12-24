@@ -41,7 +41,7 @@ pub struct MadtAcpiTable {
 impl MadtAcpiTable {
     /// Finds the MADT and returns a reference to it.
     pub fn get() -> Option<&'static MadtAcpiTable> {
-        unsafe { super::find_table(MADT_SIGNATURE).map(|ptr| &*(ptr as *const MadtAcpiTable)) }
+        super::get_table::<MadtAcpiTable>(MADT_SIGNATURE)
     }
 }
 
@@ -174,13 +174,17 @@ impl MadtInfo {
 
 /// Parses madt.
 pub fn parse_madt() -> Option<MadtInfo> {
-    let madt_ptr = super::find_table(MADT_SIGNATURE)? as *const MadtAcpiTable;
-    let madt = unsafe { &*madt_ptr };
+    let madt = super::get_table::<MadtAcpiTable>(MADT_SIGNATURE)?;
+    let madt_ptr = madt as *const MadtAcpiTable;
     if madt.header.length < core::mem::size_of::<MadtAcpiTable>() as u32 {
         log::error!("ACPI: MADT length smaller than header");
         return None;
     }
     let madt_len = madt.header.length as usize;
+    if madt_len > super::MAX_ACPI_TABLE_LEN {
+        log::error!("ACPI: MADT length too large");
+        return None;
+    }
     let mut sum: u8 = 0;
     for i in 0..madt_len {
         sum = sum.wrapping_add(unsafe { *((madt_ptr as *const u8).add(i)) });
@@ -202,21 +206,24 @@ pub fn parse_madt() -> Option<MadtInfo> {
     };
 
     let total_length = madt_len;
-    let entries_start = madt_ptr as usize + core::mem::size_of::<MadtAcpiTable>();
-    let entries_end = madt_ptr as usize + total_length;
+    let entries_start = (madt_ptr as usize).checked_add(core::mem::size_of::<MadtAcpiTable>())?;
+    let entries_end = (madt_ptr as usize).checked_add(total_length)?;
+    if entries_start > entries_end {
+        return None;
+    }
     let mut offset = entries_start;
 
-    while offset + 2 <= entries_end {
+    while entries_end.saturating_sub(offset) >= 2 {
         let record = unsafe { &*(offset as *const EntryRecord) };
         let entry_type = record.typ;
         let entry_size = record.size as usize;
 
-        if entry_size < 2 || offset + entry_size > entries_end {
+        if entry_size < 2 || entry_size > entries_end - offset {
             break;
         }
 
         match entry_type {
-            0 => {
+            0 if entry_size >= core::mem::size_of::<MadtLocalApic>() => {
                 if info.local_apic_count < info.local_apics.len() {
                     let entry = unsafe { &*(offset as *const MadtLocalApic) };
                     // MADT flags bit 0: 1 = enabled, 0 = disabled (usable).
@@ -238,7 +245,7 @@ pub fn parse_madt() -> Option<MadtInfo> {
                     }
                 }
             }
-            9 => {
+            9 if entry_size >= core::mem::size_of::<MadtLocalX2Apic>() => {
                 if info.local_apic_count < info.local_apics.len() {
                     let entry = unsafe { &*(offset as *const MadtLocalX2Apic) };
                     // Copy the packed fields out before use: taking a reference
@@ -263,7 +270,7 @@ pub fn parse_madt() -> Option<MadtInfo> {
                     }
                 }
             }
-            1 => {
+            1 if entry_size >= core::mem::size_of::<MadtIoApic>() => {
                 if info.io_apic_count < info.io_apics.len() {
                     let entry = unsafe { &*(offset as *const MadtIoApic) };
                     info.io_apics[info.io_apic_count] = Some(IoApicEntry {
@@ -274,7 +281,7 @@ pub fn parse_madt() -> Option<MadtInfo> {
                     info.io_apic_count += 1;
                 }
             }
-            2 => {
+            2 if entry_size >= core::mem::size_of::<MadtIntSrcOverride>() => {
                 if info.override_count < info.overrides.len() {
                     let entry = unsafe { &*(offset as *const MadtIntSrcOverride) };
                     info.overrides[info.override_count] = Some(InterruptSourceOverride {
@@ -286,7 +293,7 @@ pub fn parse_madt() -> Option<MadtInfo> {
                     info.override_count += 1;
                 }
             }
-            5 => {
+            5 if entry_size >= core::mem::size_of::<MadtLocalApicOverride>() => {
                 let entry = unsafe { &*(offset as *const MadtLocalApicOverride) };
                 let lapic_override_addr =
                     unsafe { core::ptr::read_unaligned(core::ptr::addr_of!((*entry).phys_addr)) };

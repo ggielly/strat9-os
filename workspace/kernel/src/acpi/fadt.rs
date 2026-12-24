@@ -91,6 +91,6 @@ pub struct Fadt {
 impl Fadt {
     /// Finds the FADT in the given `AcpiTables` and returns a reference to it.
     pub fn get() -> Option<&'static Fadt> {
-        unsafe { super::find_table(FADT_SIGNATURE).map(|ptr| &*(ptr as *const Fadt)) }
+        super::get_table::<Fadt>(FADT_SIGNATURE)
     }
 }
