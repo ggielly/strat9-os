@@ -28,7 +28,6 @@ $WarningPreference = "Continue"
 $RootDir = (Get-Item $PSScriptRoot).Parent.Parent.FullName
 $BuildDir = Join-Path $RootDir "build"
 $Target = "x86_64-unknown-none"
-$CargoProfile = if ($Profile -eq "debug") { "" } else { "--profile $Profile" }
 $ProfileDir = if ($Profile -eq "debug") { "debug" } elseif ($Profile -eq "release") { "release" } else { "dev-opt" }
 
 function Step([string]$Name) {
@@ -36,10 +35,12 @@ function Step([string]$Name) {
 }
 
 function CargoBuild([string]$Cwd, [string[]]$ExtraArgs = @()) {
-    $Args = @("build", "--target", $Target) + $CargoProfile.Split(" ") + $ExtraArgs
+    $CargoArgs = @("build", "--target", $Target)
+    if ($Profile -ne "debug") { $CargoArgs += @("--profile", $Profile) }
+    $CargoArgs += $ExtraArgs
     Push-Location $Cwd
     try {
-        & cargo $Args 2>&1 | ForEach-Object { Write-Host $_ }
+        & cargo $CargoArgs 2>&1 | ForEach-Object { Write-Host $_ }
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed in $Cwd" }
     } finally {
         Pop-Location
@@ -202,6 +203,7 @@ Copy-Optional (Join-Path $RootDir "workspace\assets\boot\silo.toml") (Join-Path 
 Step "4. Creating ISO"
 
 $IsoFile = Join-Path $BuildDir "strat9-os.iso"
+if (Test-Path $IsoFile) { Remove-Item -Force $IsoFile }
 
 # Try native Windows xorriso first, then WSL fallback
 $UseXorrisoWsl = $false
@@ -244,10 +246,12 @@ if ($XorrisoBundled -or $XorrisoNative -or $UseXorrisoWsl) {
         $IsoFileWsl = $IsoFile.Replace('\', '/').Replace('C:', '/mnt/c')
         $XorrisoArgs += @($IsoRootWsl, "-o", $IsoFileWsl)
         & wsl -d $WslDistro -- xorriso @XorrisoArgs 2>&1 | ForEach-Object { Write-Host "    $_" }
+        if ($LASTEXITCODE -ne 0) { Write-Host "  [ERROR] xorriso failed" -ForegroundColor Red; exit 1 }
     } else {
         $XorrisoCmd = if ($XorrisoBundled) { $XorrisoBundled } else { "xorriso" }
         $XorrisoArgs += @($IsoRoot, "-o", $IsoFile)
         & $XorrisoCmd @XorrisoArgs 2>&1 | ForEach-Object { Write-Host "    $_" }
+        if ($LASTEXITCODE -ne 0) { Write-Host "  [ERROR] xorriso failed" -ForegroundColor Red; exit 1 }
     }
 
     if ((Test-Path $IsoFile) -and ((Get-Item $IsoFile).Length -gt 1MB)) {

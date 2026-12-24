@@ -20,7 +20,7 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-WORKDIR="/workspace"
+WORKDIR="${STRAT9_WORKDIR:-/workspace}"
 ISO="$WORKDIR/build/strat9-os.iso"
 IMG="$WORKDIR/qemu-stuff/disk.img"
 LOG="$WORKDIR/build/qemu-gui.log"
@@ -68,7 +68,7 @@ echo "QEMU command: ${QEMU_CMD[*]}"
 if [ "$foreground" = true ]; then
     exec "${QEMU_CMD[@]}"
 else
-    nohup bash -lc "\"${QEMU_CMD[@]}\"" >/dev/null 2>&1 &
+    nohup "${QEMU_CMD[@]}" >/dev/null 2>&1 &
     echo $! > "$PIDFILE"
     echo "QEMU (GUI/GTK) started (detached) with PID $(cat $PIDFILE)"
     echo "Logs: $LOG"

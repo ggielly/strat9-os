@@ -54,7 +54,7 @@ case "$FIRMWARE" in uefi|bios) ;; *) usage_error "firmware must be uefi or bios"
 for value in "$TIMEOUT" "$SMP" "$MEM_MB"; do
     [[ "$value" =~ ^[1-9][0-9]{0,6}$ ]] || usage_error "timeout/smp/mem must be positive integers"
 done
-for tool in "$QEMU" python3 grep mktemp mkdir cp rm sleep; do
+for tool in "$QEMU" python3 grep mktemp mkdir cp rm sleep stat; do
     command -v "$tool" >/dev/null 2>&1 || usage_error "required tool '$tool' not found"
 done
 
@@ -153,10 +153,25 @@ exec {MONITOR_FD}> >(exec "$QEMU" "${QEMU_ARGS[@]}" > "$QEMU_LOG" 2>&1)
 QEMU_PID=$!
 deadline=$((SECONDS + TIMEOUT))
 controlled=0
+last_size=""
 while kill -0 "$QEMU_PID" 2>/dev/null; do
-    if grep -qE "$MARKER_DONE"$'\r?$' "$SERIAL_LOG"; then
-        if printf 'quit\n' >&"$MONITOR_FD"; then controlled=1; fi
-        break
+    size="$(stat -c%s "$SERIAL_LOG" 2>/dev/null || echo 0)"
+    if [[ "$size" != "$last_size" ]]; then
+        last_size="$size"
+        if grep -qE "$MARKER_DONE"$'\r?$' "$SERIAL_LOG"; then
+            if printf 'quit\n' >&"$MONITOR_FD"; then
+                controlled=1
+            else
+                echo "SELFTEST-HARNESS RESULT: MONITOR-ERROR" >&2
+                kill "$QEMU_PID" 2>/dev/null || true
+                for _ in {1..20}; do
+                    kill -0 "$QEMU_PID" 2>/dev/null || break
+                    sleep 0.1
+                done
+                kill -KILL "$QEMU_PID" 2>/dev/null || true
+            fi
+            break
+        fi
     fi
     if (( SECONDS >= deadline )); then
         echo "SELFTEST-HARNESS RESULT: TIMEOUT (${TIMEOUT}s)"; exit 1

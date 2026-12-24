@@ -22,6 +22,26 @@
 
 //! Host checks of the actual kernel pixel operations; no privileged instructions.
 extern crate alloc;
+
+/// Host-side stand-in for the one legacy PixelFormat type referenced by the
+/// kernel framebuffer adapter (the tool does not compile the GOP hardware).
+pub mod hardware {
+    pub mod video {
+        pub mod framebuffer {
+            #[derive(Clone, Copy, Debug, Default)]
+            pub struct PixelFormat {
+                pub red_mask: u32,
+                pub red_shift: u8,
+                pub green_mask: u32,
+                pub green_shift: u8,
+                pub blue_mask: u32,
+                pub blue_shift: u8,
+                pub bits_per_pixel: u8,
+            }
+        }
+    }
+}
+
 #[path = "../../../workspace/kernel/src/framebuffer/mod.rs"]
 pub mod framebuffer;
 #[path = "../../../workspace/kernel/src/arch/x86_64/vga/log_queue.rs"]
@@ -76,7 +96,7 @@ mod regression {
             addr: hw.as_mut_ptr().cast(), width, height, pitch: stride * 4, bpp: 32,
             back_buffer: None, draw_to_back: false, dirty: DirtyRectSet::empty(),
             track_dirty: false, present_pending: false, last_present_tick: 0,
-            ops: FramebufferOps::detect(), present_row_buf: None,
+            ops: FramebufferOps::detect(), wc: false, present_row_buf: None,
         }
     }
 
@@ -124,17 +144,17 @@ mod regression {
         c.last_present_tick = 100;
         c.fill_rect(0, 0, 2, 1, 7);
         c.request_present();
-        c.present_if_due(false, 101);
+        c.present_if_due(false, 100 + PRESENT_MIN_TICKS - 1);
         assert!(c.present_pending);
         assert!(hw.iter().all(|&p| p == 0));
         c.fill_rect(4, 2, 2, 1, 9);
-        c.present_if_due(false, 102);
+        c.present_if_due(false, 100 + PRESENT_MIN_TICKS);
         assert_eq!(&hw[..2], &[7, 7]);
         assert_eq!(&hw[20..22], &[9, 9]);
         assert!(!c.present_pending);
         c.fill_rect(7, 3, 1, 1, 11);
         c.request_present();
-        c.present_if_due(true, 102);
+        c.present_if_due(true, 100 + PRESENT_MIN_TICKS);
         assert_eq!(hw[31], 11);
     }
 

@@ -28,7 +28,6 @@ $WarningPreference = "Continue"
 $RootDir = (Get-Item $PSScriptRoot).Parent.Parent.FullName
 $BuildDir = Join-Path $RootDir "build"
 $Target = "x86_64-unknown-none"
-$CargoProfile = if ($Profile -eq "debug") { "" } else { "--profile $Profile" }
 $ProfileDir = if ($Profile -eq "debug") { "debug" } elseif ($Profile -eq "release") { "release" } else { "dev-opt" }
 
 function Step([string]$Name) {
@@ -36,8 +35,10 @@ function Step([string]$Name) {
 }
 
 function CargoBuild([string]$Cwd, [string[]]$ExtraArgs = @(), [string]$TargetDir = "", [hashtable]$Env = @{}) {
-    $Args = @("build", "--target", $Target) + $CargoProfile.Split(" ") + $ExtraArgs
-    if ($TargetDir) { $Args += @("--target-dir", $TargetDir) }
+    $CargoArgs = @("build", "--target", $Target)
+    if ($Profile -ne "debug") { $CargoArgs += @("--profile", $Profile) }
+    $CargoArgs += $ExtraArgs
+    if ($TargetDir) { $CargoArgs += @("--target-dir", $TargetDir) }
     # Optional per-component environment (e.g. RUSTFLAGS for a standalone
     # package that does not inherit workspace/components/.cargo/config.toml).
     $SavedEnv = @{}
@@ -47,7 +48,7 @@ function CargoBuild([string]$Cwd, [string[]]$ExtraArgs = @(), [string]$TargetDir
     }
     Push-Location $Cwd
     try {
-        & cargo $Args 2>&1 | ForEach-Object { Write-Host $_ }
+        & cargo $CargoArgs 2>&1 | ForEach-Object { Write-Host $_ }
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed in $Cwd" }
     }
     finally {
@@ -230,6 +231,7 @@ Copy-Optional (Join-Path $RootDir "workspace\assets\boot\silo.toml") (Join-Path 
 Step "4. Creating ISO"
 
 $IsoFile = Join-Path $BuildDir "strat9-os.iso"
+if (Test-Path $IsoFile) { Remove-Item -Force $IsoFile }
 
 # Try native Windows xorriso first, then WSL fallback
 $UseXorrisoWsl = $false
@@ -276,6 +278,7 @@ if ($HasBundledXorriso -or $XorrisoNative -or $UseXorrisoWsl) {
         $IsoFileWsl = $IsoFile.Replace('\', '/').Replace('C:', '/mnt/c')
         $XorrisoArgs += @($IsoRootWsl, "-o", $IsoFileWsl)
         & wsl -d $WslDistro -- xorriso @XorrisoArgs 2>&1 | ForEach-Object { Write-Host "    $_" }
+        if ($LASTEXITCODE -ne 0) { Write-Host "  [ERROR] xorriso failed" -ForegroundColor Red; exit 1 }
     }
     else {
         $XorrisoCmd = if ($HasBundledXorriso) { $XorrisoBundled } else { "xorriso" }
@@ -285,6 +288,7 @@ if ($HasBundledXorriso -or $XorrisoNative -or $UseXorrisoWsl) {
             # Run from build/ and pass relative paths so the source tree is resolved correctly.
             $XorrisoArgs += @("iso_root", "-o", "strat9-os.iso")
             & $XorrisoCmd @XorrisoArgs 2>&1 | ForEach-Object { Write-Host "    $_" }
+            if ($LASTEXITCODE -ne 0) { Write-Host "  [ERROR] xorriso failed" -ForegroundColor Red; exit 1 }
         }
         finally {
             Pop-Location

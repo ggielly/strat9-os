@@ -35,7 +35,19 @@ DISK_GB=60
 DEBIAN_ISO="local:iso/debian-12-generic-amd64.iso"
 FORCE=0
 
+die_usage() {
+    echo "ERROR: $*" >&2
+    exit 2
+}
+
 while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --force) FORCE=1; shift; continue ;;
+        --node|--vmid|--name|--storage|--bridge0|--bridge1|--cores|--memory|--disk|--debian-iso)
+            [[ $# -ge 2 && -n "$2" ]] || die_usage "$1 requires a value" ;;
+        -h|--help)    grep '^#' "$0" | head -40; exit 0 ;;
+        *) echo "unknown option: $1" >&2; exit 2 ;;
+    esac
     case "$1" in
         --node)       NODE="$2"; shift 2 ;;
         --vmid)       VMID="$2"; shift 2 ;;
@@ -47,11 +59,19 @@ while [[ $# -gt 0 ]]; do
         --memory)     MEMORY="$2"; shift 2 ;;
         --disk)       DISK_GB="$2"; shift 2 ;;
         --debian-iso) DEBIAN_ISO="$2"; shift 2 ;;
-        --force)      FORCE=1; shift ;;
-        -h|--help)    grep '^#' "$0" | head -40; exit 0 ;;
-        *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
+
+[[ "$VMID" =~ ^[0-9]{1,9}$ && "$VMID" != 0 ]] || die_usage "invalid VMID: $VMID"
+[[ "$CORES" =~ ^[1-9][0-9]*$ ]] || die_usage "invalid cores: $CORES"
+[[ "$MEMORY" =~ ^[1-9][0-9]*$ ]] || die_usage "invalid memory: $MEMORY"
+[[ "$DISK_GB" =~ ^[1-9][0-9]*$ ]] || die_usage "invalid disk size: $DISK_GB"
+[[ "$NODE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die_usage "invalid node name: $NODE"
+[[ "$NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ ]] || die_usage "invalid VM name: $NAME"
+[[ "$STORAGE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die_usage "invalid storage: $STORAGE"
+[[ "$BRIDGE0" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die_usage "invalid bridge0: $BRIDGE0"
+[[ "$BRIDGE1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die_usage "invalid bridge1: $BRIDGE1"
+[[ "$DEBIAN_ISO" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]*$ ]] || die_usage "invalid Debian ISO volume: $DEBIAN_ISO"
 
 if ! command -v qm >/dev/null 2>&1; then
     echo "ERROR: 'qm' not found : run this script ON the Proxmox host (root)." >&2

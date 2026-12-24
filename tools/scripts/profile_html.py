@@ -219,7 +219,16 @@ def _build_tree(stacks):
 def _tree_depth(node):
     if not node.children:
         return 0
-    return 1 + max(_tree_depth(child) for child in node.children.values())
+    deepest = 0
+    stack = [(node, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if not current.children:
+            deepest = max(deepest, depth)
+            continue
+        for child in current.children.values():
+            stack.append((child, depth + 1))
+    return deepest
 
 
 def _cap_label(label):
@@ -242,24 +251,31 @@ def _truncate_label(label, width):
 
 
 def _frame_svg(node, x, width, depth):
-    y = SVG_MARGIN + depth * ROW_HEIGHT
-    color = FRAME_COLORS[min(depth, len(FRAME_COLORS) - 1)]
-    lines = [
-        f'<rect class="frame" x="{x:.3f}" y="{y}" width="{width:.3f}" '
-        f'height="{RECT_HEIGHT}" rx="2" fill="{color}" stroke="#5b4636" '
-        f'data-name="{escape(_cap_label(node.name), quote=True)}" data-count="{node.count}"/>',
-    ]
-    label = _truncate_label(f"{node.name} ({node.count} samples)", width)
-    if label is not None:
-        lines.append(f'<text x="{x + 4:.3f}" y="{y + 13:.3f}">{escape(label)}</text>')
-    cursor = x
-    cumulative = 0
-    children = sorted(node.children.values(), key=lambda item: (-item.count, item.name))
-    for index, child in enumerate(children):
-        cumulative += child.count
-        end = x + width if index == len(children) - 1 else x + width * cumulative / node.count
-        lines.extend(_frame_svg(child, cursor, end - cursor, depth + 1))
-        cursor = end
+    lines = []
+    stack = [(node, x, width, depth)]
+    while stack:
+        current, left, span, level = stack.pop()
+        y = SVG_MARGIN + level * ROW_HEIGHT
+        color = FRAME_COLORS[min(level, len(FRAME_COLORS) - 1)]
+        lines.append(
+            f'<rect class="frame" x="{left:.3f}" y="{y}" width="{span:.3f}" '
+            f'height="{RECT_HEIGHT}" rx="2" fill="{color}" stroke="#5b4636" '
+            f'data-name="{escape(_cap_label(current.name), quote=True)}" '
+            f'data-count="{current.count}"/>',
+        )
+        label = _truncate_label(f"{current.name} ({current.count} samples)", span)
+        if label is not None:
+            lines.append(f'<text x="{left + 4:.3f}" y="{y + 13:.3f}">{escape(label)}</text>')
+        cursor = left
+        cumulative = 0
+        children = sorted(current.children.values(), key=lambda item: (-item.count, item.name))
+        pending = []
+        for index, child in enumerate(children):
+            cumulative += child.count
+            end = left + span if index == len(children) - 1 else left + span * cumulative / current.count
+            pending.append((child, cursor, end - cursor, level + 1))
+            cursor = end
+        stack.extend(reversed(pending))
     return lines
 
 

@@ -8,8 +8,12 @@ export DEBIAN_FRONTEND=noninteractive
 apt update
 apt install -y fluxbox xterm tigervnc-standalone-server dbus-x11 x11vnc xvfb
 
-# Setup VNC password (default 'strat9' if VNC_PASS not provided)
-VNC_PASS=${VNC_PASS:-strat9}
+# Setup VNC password. Never ship a hard-coded default: require VNC_PASS or
+# generate a random one and print it once for the container operator.
+if [ -z "${VNC_PASS:-}" ]; then
+    VNC_PASS="$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 8)"
+    echo "Generated VNC password: ${VNC_PASS} (set VNC_PASS to choose your own)"
+fi
 mkdir -p /root/.vnc
 printf "%s\n" "$VNC_PASS" | vncpasswd -f > /root/.vnc/passwd
 chmod 600 /root/.vnc/passwd

@@ -103,6 +103,11 @@ class DecodeTests(unittest.TestCase):
         self.assertEqual(decoder.feed_frame(b"\x99\x00\x00\x00\x00x"), [])
         self.assertEqual(decoder.take_unknown(), [0x99])
 
+    def test_large_unknown_junk_keeps_only_possible_split_header(self):
+        frames, rest = decode_frames(b"\x99" * 10_000)
+        self.assertEqual(frames, [])
+        self.assertEqual(rest, b"\x99" * 4)
+
 
 if __name__ == "__main__":
     unittest.main()
