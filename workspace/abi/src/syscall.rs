@@ -2264,6 +2264,25 @@ pub const SYS_VMM_SNAPSHOT_EXPORT: usize = 594;
 /// stream or layout mismatch, `Busy` if the world is not stopped.
 pub const SYS_VMM_SNAPSHOT_IMPORT: usize = 595;
 
+/// Post an interrupt to a vCPU through APICv posted-interrupt delivery.
+///
+/// `arg1` = VCPU capability handle (write capability required),
+/// `arg2` = interrupt vector (1..=254; 0 and 255 are rejected).
+///
+/// Sets the vector in the vCPU's posted-interrupt request register, runs the
+/// posted-notification handler and forwards the result to the local APIC. The
+/// value 1 is returned when a new vector was notified, 0 when it was already
+/// pending or rejected.
+pub const SYS_VMM_POST_INTERRUPT: usize = 596;
+
+/// Query the APICv state of a vCPU.
+///
+/// `arg1` = VCPU capability handle (read capability required),
+/// `arg2` = pointer to a [`strat9_abi::vmm::VmmApicvInfo`] filled by the
+/// kernel (capability flags, notification vector, pending and delivered
+/// counts). Returns 0.
+pub const SYS_VMM_APICV_INFO: usize = 597;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2276,5 +2295,7 @@ mod tests {
         assert_eq!(SYS_VMM_LOAD_DISK, 593);
         assert_eq!(SYS_VMM_SNAPSHOT_EXPORT, 594);
         assert_eq!(SYS_VMM_SNAPSHOT_IMPORT, 595);
+        assert_eq!(SYS_VMM_POST_INTERRUPT, 596);
+        assert_eq!(SYS_VMM_APICV_INFO, 597);
     }
 }
