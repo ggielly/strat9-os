@@ -409,8 +409,17 @@ pub fn finish_switch() {
     // are consistent (no task in two places, no orphaned zombies, etc.).
     super::validate_scheduler_invariants();
 
+    // A task dropped here (normal exit or self-kill via signal) must run
+    // resource teardown now that no scheduler lock is held. Deferred silo
+    // cleanup queued by that teardown is flushed immediately below.
+    if let Some(task) = task_to_drop.0 {
+        super::task_ops::cleanup_task_resources(&task);
+        drop(task);
+    }
+    if let Some(stale) = task_to_drop.1 {
+        drop(stale);
+    }
     super::task_ops::flush_deferred_silo_cleanups();
-    drop(task_to_drop);
 }
 
 /// Finalize a preemption-driven switch once the raw timer stub has already
@@ -513,9 +522,16 @@ pub fn finish_interrupt_switch() {
     // per-task accounting that were deferred from the hardirq handler.
     super::deferred_work::process_deferred_work();
 
-    // No scheduler lock held here: safe to drop the old task's `Arc` (its
-    // kernel stack is freed by `KernelStack::drop`).
-    drop(task_to_drop);
+    // No scheduler lock held here: safe to run resource teardown and drop the
+    // old task's `Arc` (its kernel stack is freed by `KernelStack::drop`).
+    if let Some(task) = task_to_drop.0 {
+        super::task_ops::cleanup_task_resources(&task);
+        drop(task);
+    }
+    if let Some(stale) = task_to_drop.1 {
+        drop(stale);
+    }
+    super::task_ops::flush_deferred_silo_cleanups();
 }
 
 /// Yield the current task to allow other tasks to run (cooperative).
