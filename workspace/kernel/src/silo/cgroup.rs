@@ -98,6 +98,7 @@ impl CgroupLimits {
     }
 }
 
+#[derive(Clone)]
 struct CgroupNode {
     name: String,
     path: String,
@@ -108,6 +109,7 @@ struct CgroupNode {
 }
 
 /// Hierarchical cgroup tree rooted at `/`.
+#[derive(Clone)]
 pub struct CgroupTree {
     nodes: Vec<CgroupNode>,
 }
@@ -276,6 +278,20 @@ impl CgroupTree {
     pub fn node_limits(&self, path: &str) -> Result<CgroupLimits, SyscallError> {
         let index = self.find(path)?;
         Ok(self.nodes[index].limits)
+    }
+
+    pub fn contains_path(&self, path: &str) -> bool {
+        self.find(path).is_ok()
+    }
+
+    /// Child directory names of the node at `path`.
+    pub fn child_names(&self, path: &str) -> Result<Vec<String>, SyscallError> {
+        let index = self.find(path)?;
+        Ok(self.nodes[index]
+            .children
+            .iter()
+            .map(|&child| self.nodes[child].name.clone())
+            .collect())
     }
 
     /// Computes effective limits by composing the root-to-leaf path.

@@ -252,7 +252,24 @@ pub fn resolve(path: &str) -> Result<(DynScheme, String), SyscallError> {
             return Ok((crate::vfs::netns_scheme::scheme(), relative));
         }
     }
+    if path.starts_with("/sys/fs/cgroup") {
+        if let Some(relative) = cgroup_relative(path) {
+            return Ok((crate::vfs::cgroupfs::scheme(), relative));
+        }
+    }
     GLOBAL_MOUNTS.read().resolve(path)
+}
+
+/// Return the `/sys/fs/cgroup`-relative path when `path` is inside it.
+fn cgroup_relative(path: &str) -> Option<String> {
+    let normalized = normalize_abs(path)?;
+    if normalized == "/sys/fs/cgroup" {
+        Some(String::new())
+    } else if normalized.starts_with("/sys/fs/cgroup/") {
+        Some(String::from(&normalized[14..]))
+    } else {
+        None
+    }
 }
 
 /// Return the `/net`-relative path when `path` is `/net` or below it.

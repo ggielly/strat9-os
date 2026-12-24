@@ -259,6 +259,7 @@ fn parses_linux_resources_limits() {
                 "process": {"args": ["/x"]},
                 "linux": {
                     "namespaces": [{"type": "cgroup"}],
+                    "cgroupsPath": "parent/child",
                     "resources": {
                         "memory": {"limit": 134217728, "reservation": 16777216},
                         "cpu": {"shares": 1024, "quota": 50000, "period": 100000},
@@ -276,6 +277,8 @@ fn parses_linux_resources_limits() {
     assert_eq!(spec.resources.max_tasks, 64);
     let plan = compile(&spec, "cg", "/b").unwrap();
     assert_eq!(plan.resources, spec.resources);
+    assert_eq!(plan.cgroups_path.as_deref(), Some("/parent/child"));
+    assert_eq!(plan.namespaces, vec![String::from("cgroup")]);
 
     let bad = br#"{
             "root": {"path": "rootfs"},
