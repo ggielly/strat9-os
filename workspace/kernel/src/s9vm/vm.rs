@@ -783,6 +783,8 @@ pub struct VcpuSlot {
     auto_sched: AutoSched,
     /// Opt-in hardware APICv activation for this vCPU.
     apicv_hw: bool,
+    /// Guest TSC offset added by hardware (`TSC_OFFSET`).
+    tsc_offset: u64,
     /// Lock-free per-vCPU shutdown observation by the RUN loop.
     stop: Arc<AtomicBool>,
     /// Kernel task driving this vCPU (created with the vCPU).
@@ -1095,6 +1097,7 @@ fn new_vcpu_slot(id: u64, apic_id: u32) -> VcpuSlot {
         apicv: Apicv::new(apic_id as u8),
         auto_sched: AutoSched::disabled(),
         apicv_hw: false,
+        tsc_offset: 0,
         stop: Arc::new(AtomicBool::new(false)),
         task: None,
         creating: false,
@@ -1940,6 +1943,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
         auto_engine,
         apicv_hw,
         guest_apic_id,
+        tsc_offset,
     ) = {
         let mut worlds = WORLDS.lock();
         let world = vcpu_world_mut(&mut worlds, vcpu_id).ok_or(RunError::UnknownVcpu)?;
@@ -1976,6 +1980,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
             slot.auto_sched.is_autonomous(),
             slot.apicv_hw,
             slot.apic_id as u8,
+            slot.tsc_offset,
         )
     };
     let mut registry = RunRegistryGuard {
@@ -2060,6 +2065,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
                 }
                 if result.is_ok() {
                     hardware.set_apicv_hw(apicv_hw, guest_apic_id);
+                    hardware.set_tsc_offset(tsc_offset);
                     if let Err(error) = hardware.configure(caps, &guest) {
                         result = Err(RunError::Hardware(error));
                     } else {
@@ -5064,6 +5070,19 @@ pub fn post_interrupt(vcpu_id: u64, vector: u8) -> Option<u32> {
     Some(moved)
 }
 
+/// Sets the guest TSC offset applied by hardware on the next `RUN`.
+pub fn set_vcpu_tsc_offset(vcpu_id: u64, offset: u64) -> bool {
+    let mut worlds = WORLDS.lock();
+    let Some(world) = vcpu_world_mut(&mut worlds, vcpu_id) else {
+        return false;
+    };
+    let Some(slot) = world.vcpus.iter_mut().find(|slot| slot.id == vcpu_id) else {
+        return false;
+    };
+    slot.tsc_offset = offset;
+    true
+}
+
 /// Enables or disables opt-in hardware APICv for a vCPU.
 ///
 /// Returns `None` for an unknown vCPU, `Some(false)` when hardware APICv is
@@ -5315,6 +5334,7 @@ pub fn export_snapshot(world_id: u64) -> Option<Vec<u8>> {
             auto_sched: slot.auto_sched.snapshot(),
             apicv: slot.apicv.snapshot(),
             apicv_hw: slot.apicv_hw,
+            tsc_offset: slot.tsc_offset,
         });
     }
     if let Some(memory) = world.memory.as_ref() {
@@ -5424,6 +5444,7 @@ pub fn restore_snapshot(world_id: u64, bytes: &[u8]) -> Result<u32, SnapshotRest
         slot.apicv = Apicv::from_snapshot(&snap_vcpu.apicv);
         slot.auto_sched = AutoSched::from_snapshot(&snap_vcpu.auto_sched);
         slot.apicv_hw = snap_vcpu.apicv_hw;
+        slot.tsc_offset = snap_vcpu.tsc_offset;
         *slot.apic.lock() = snap_vcpu.restore_apic();
     }
     // Apply guest memory bytes (ranges were validated above).
