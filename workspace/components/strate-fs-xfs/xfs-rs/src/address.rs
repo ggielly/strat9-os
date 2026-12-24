@@ -40,8 +40,11 @@ use crate::Superblock;
 /// The split point is determined by `sb.ag_block_log + sb.inode_per_block_log`.
 pub fn split_inode_number(sb: &Superblock, inode: u64) -> FsResult<(u32, u32)> {
     // Calculate the number of bits for the AG-relative part
-    let ino_bits = sb.ag_block_log + sb.inode_per_block_log;
+    let ino_bits = sb.ag_block_log as u32 + sb.inode_per_block_log as u32;
     if ino_bits >= 32 {
+        return Err(FsError::Corrupted);
+    }
+    if sb.inodes_per_block == 0 {
         return Err(FsError::Corrupted);
     }
 
@@ -62,6 +65,9 @@ pub fn split_inode_number(sb: &Superblock, inode: u64) -> FsResult<(u32, u32)> {
 /// - AG's starting block + (ag_ino / inodes_per_block)
 pub fn inode_to_block(sb: &Superblock, inode: u64) -> FsResult<u64> {
     let (ag, ag_ino) = split_inode_number(sb, inode)?;
+    if sb.inodes_per_block == 0 {
+        return Err(FsError::Corrupted);
+    }
 
     // Calculate the block within the AG
     let ag_block = ag_ino / sb.inodes_per_block as u32;
@@ -72,10 +78,14 @@ pub fn inode_to_block(sb: &Superblock, inode: u64) -> FsResult<u64> {
 
 /// Calculates the byte offset within a block for an inode.
 pub fn inode_block_offset(sb: &Superblock, inode: u64) -> FsResult<usize> {
+    if sb.inodes_per_block == 0 {
+        return Err(FsError::Corrupted);
+    }
     let (_, ag_ino) = split_inode_number(sb, inode)?;
 
     // Offset within the block
-    let offset_in_block = (ag_ino % sb.inodes_per_block as u32) as usize * sb.inode_size as usize;
+    let offset_in_block = (ag_ino % sb.inodes_per_block as u32) as usize
+        * sb.inode_size as usize;
 
     Ok(offset_in_block)
 }
@@ -94,8 +104,14 @@ pub fn make_inode_number(sb: &Superblock, ag: u32, ag_ino: u32) -> FsResult<u64>
     if ag >= sb.ag_count {
         return Err(FsError::InvalidBlockAddress);
     }
+    if sb.inodes_per_block == 0 {
+        return Err(FsError::Corrupted);
+    }
 
-    let ino_bits = sb.ag_block_log + sb.inode_per_block_log;
+    let ino_bits = sb.ag_block_log as u32 + sb.inode_per_block_log as u32;
+    if ino_bits >= 32 {
+        return Err(FsError::Corrupted);
+    }
     let inode = ((ag as u64) << ino_bits) | (ag_ino as u64);
 
     Ok(inode)
@@ -108,19 +124,23 @@ pub fn byte_to_file_block(sb: &Superblock, byte_offset: u64) -> u64 {
 
 /// Converts a file block number to a byte offset.
 pub fn file_block_to_byte(sb: &Superblock, block: u64) -> FsResult<u64> {
-    block
-        .checked_shl(sb.block_log as u32)
-        .ok_or(FsError::ArithmeticOverflow)
+    block.checked_shl_safe(sb.block_log as u32)
 }
 
 /// Calculates the offset within a block for a given byte offset.
 pub fn byte_offset_in_block(sb: &Superblock, byte_offset: u64) -> usize {
-    (byte_offset & ((1 << sb.block_log) - 1)) as usize
+    if sb.block_log >= 64 {
+        return 0;
+    }
+    (byte_offset & ((1u64 << sb.block_log) - 1)) as usize
 }
 
 /// Calculates how many blocks are needed to store a given number of bytes.
 pub fn bytes_to_blocks(sb: &Superblock, bytes: u64) -> FsResult<u64> {
     let block_size = sb.block_size as u64;
+    if block_size == 0 {
+        return Err(FsError::Corrupted);
+    }
     // (bytes + block_size - 1) / block_size, but checked
     bytes
         .checked_add(block_size - 1)

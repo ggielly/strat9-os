@@ -223,10 +223,16 @@ impl BtreeBlockLong {
         }
 
         let header_size = self.header_size();
+        let required = crate::extent::Extent::SIZE
+            .checked_mul(self.num_recs as usize)
+            .and_then(|n| header_size.checked_add(n))
+            .ok_or(FsError::ArithmeticOverflow)?;
+        if buffer.len() < required {
+            return Err(FsError::BufferTooSmall);
+        }
         for i in 0..self.num_recs as usize {
-            let extent = crate::extent::Extent::parse(
-                &buffer[header_size + i * crate::extent::Extent::SIZE..],
-            )?;
+            let offset = header_size + i * crate::extent::Extent::SIZE;
+            let extent = crate::extent::Extent::parse(&buffer[offset..])?;
             if extent.contains_file_block(file_offset) {
                 return Ok(Some(extent));
             }
@@ -442,7 +448,10 @@ impl BmbtRoot {
     /// then returns the corresponding pointer.
     #[cfg(feature = "alloc")]
     pub fn find_child_ptr(&self, file_offset: u64) -> FsResult<u64> {
-        if self.num_recs == 0 {
+        if self.num_recs == 0
+            || self.keys.len() < self.num_recs as usize
+            || self.ptrs.len() < self.num_recs as usize
+        {
             return Err(FsError::NotFound);
         }
 
@@ -463,15 +472,7 @@ impl BmbtRoot {
 
         match result_idx {
             Some(idx) => Ok(self.ptrs[idx].block),
-            None => {
-                // file_offset is before the first key - this shouldn't happen
-                // for valid file blocks, but return the first pointer anyway
-                if self.num_recs > 0 && file_offset < self.keys[0].file_offset {
-                    Err(FsError::NotFound)
-                } else {
-                    Err(FsError::NotFound)
-                }
-            }
+            None => Err(FsError::NotFound),
         }
     }
 }
@@ -515,9 +516,14 @@ pub fn btree_lookup_extent<R: BlockReader>(
     // Start with the root's child pointer for this file offset
     let mut current_block = root.find_child_ptr(file_block)?;
     let mut current_level = root.level;
+    let mut depth = 0usize;
 
-    // Traverse down the tree
+    // Traverse down the tree, bounded against corrupted level loops.
     while current_level > 0 {
+        depth += 1;
+        if depth > 64 {
+            return Err(FsError::Corrupted);
+        }
         let block_data = reader.read_block(current_block)?;
         let header = BtreeBlockLong::parse(&block_data, is_v5)?;
 
@@ -525,6 +531,9 @@ pub fn btree_lookup_extent<R: BlockReader>(
             // We've reached a leaf node - search for the extent
             return header.get_extent_for_offset(&block_data, file_block);
         } else {
+            if header.level >= current_level {
+                return Err(FsError::Corrupted);
+            }
             // Intermediate node - find the next block to visit
             current_block = header.get_ptr_for_offset(&block_data, file_block)?;
             current_level = header.level;
@@ -553,29 +562,49 @@ pub fn btree_collect_extents<R: BlockReader>(
     }
 
     // Find the leftmost leaf by always taking the first pointer
-    let mut current_block = root.ptrs[0].block;
+    let mut current_block = root
+        .ptrs
+        .first()
+        .map(|ptr| ptr.block)
+        .ok_or(FsError::Corrupted)?;
     let mut current_level = root.level;
+    let mut depth = 0usize;
 
     // Traverse down to the leftmost leaf
     while current_level > 1 {
+        depth += 1;
+        if depth > 64 {
+            return Err(FsError::Corrupted);
+        }
         let block_data = reader.read_block(current_block)?;
         let header = BtreeBlockLong::parse(&block_data, is_v5)?;
 
-        if header.num_recs == 0 {
+        if header.num_recs == 0 || header.level >= current_level {
             return Err(FsError::Corrupted);
         }
 
         // Get the first (leftmost) pointer
         let header_size = header.header_size();
-        let ptrs_offset = header_size + (header.num_recs as usize * BmbtKey::SIZE);
-        let ptr = BmbtPtr::parse(&block_data[ptrs_offset..])?;
+        let ptrs_offset = header_size
+            .checked_add(header.num_recs as usize * BmbtKey::SIZE)
+            .ok_or(FsError::ArithmeticOverflow)?;
+        let ptr = BmbtPtr::parse(
+            block_data
+                .get(ptrs_offset..)
+                .ok_or(FsError::BufferTooSmall)?,
+        )?;
 
         current_block = ptr.block;
         current_level = header.level;
     }
 
-    // Now traverse all leaves using sibling pointers
+    // Now traverse all leaves using sibling pointers.
+    let mut visited_leaves = 0usize;
     loop {
+        visited_leaves += 1;
+        if visited_leaves > 1_000_000 || extents.len() > 1_000_000 {
+            return Err(FsError::Corrupted);
+        }
         let block_data = reader.read_block(current_block)?;
         let header = BtreeBlockLong::parse(&block_data, is_v5)?;
 
@@ -585,6 +614,13 @@ pub fn btree_collect_extents<R: BlockReader>(
 
         // Read all extents from this leaf
         let header_size = header.header_size();
+        let required = crate::extent::Extent::SIZE
+            .checked_mul(header.num_recs as usize)
+            .and_then(|n| header_size.checked_add(n))
+            .ok_or(FsError::ArithmeticOverflow)?;
+        if block_data.len() < required {
+            return Err(FsError::BufferTooSmall);
+        }
         for i in 0..header.num_recs as usize {
             let extent_offset = header_size + i * crate::extent::Extent::SIZE;
             let extent = crate::extent::Extent::parse(&block_data[extent_offset..])?;
@@ -594,6 +630,9 @@ pub fn btree_collect_extents<R: BlockReader>(
         // Move to right sibling, or stop if there is none
         if header.right_sibling == u64::MAX || header.right_sibling == 0 {
             break;
+        }
+        if header.right_sibling == current_block {
+            return Err(FsError::Corrupted);
         }
         current_block = header.right_sibling;
     }
