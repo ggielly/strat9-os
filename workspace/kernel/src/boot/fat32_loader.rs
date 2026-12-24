@@ -1018,7 +1018,7 @@ fn load_elf_from_fat<B: BlockDevice>(
         crate::serial_println!(
             "[fat32] {} truncated (read {} bytes, expected {})",
             path,
-            file_size,
+            file_data.len(),
             file_size
         );
         return None;
