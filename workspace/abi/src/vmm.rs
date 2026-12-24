@@ -472,6 +472,34 @@ pub struct VmmSnapshotInfo {
 static_assertions::assert_eq_size!(VmmSnapshotInfo, [u8; 40]);
 static_assertions::const_assert_eq!(core::mem::align_of::<VmmSnapshotInfo>(), 8);
 
+/// APICv capability: virtual-APIC page is modeled.
+pub const VMM_APICV_VIRTUAL_APIC: u32 = 1 << 0;
+/// APICv capability: virtual interrupt delivery (`VIRR -> VISR`).
+pub const VMM_APICV_VIRTUAL_INTERRUPT_DELIVERY: u32 = 1 << 1;
+/// APICv capability: posted-interrupt descriptor and notifications.
+pub const VMM_APICV_POSTED_INTERRUPTS: u32 = 1 << 2;
+/// Default notification vector used by the APICv model.
+pub const VMM_APICV_NOTIFICATION_VECTOR: u8 = 0xFE;
+
+/// APICv diagnostics of one vCPU.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmmApicvInfo {
+    pub abi_version: u32,
+    /// Bitmask of [`VMM_APICV_VIRTUAL_APIC`], ... capabilities.
+    pub flags: u32,
+    /// Notification vector programmed in the posted descriptor.
+    pub notification_vector: u32,
+    /// Vectors pending in PIR + virtual IRR.
+    pub pending_vectors: u32,
+    /// Vectors delivered so far through virtual delivery / posted path.
+    pub delivered_vectors: u32,
+    pub reserved: u32,
+}
+
+static_assertions::assert_eq_size!(VmmApicvInfo, [u8; 24]);
+static_assertions::const_assert_eq!(core::mem::align_of::<VmmApicvInfo>(), 4);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -489,6 +517,7 @@ mod tests {
         assert_eq!(size_of::<VmmCpuidPolicy>(), 56);
         assert_eq!(size_of::<VmmIommuMap>(), 40);
         assert_eq!(size_of::<VmmSnapshotInfo>(), 40);
+        assert_eq!(size_of::<VmmApicvInfo>(), 24);
     }
 
     #[test]
