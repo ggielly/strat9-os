@@ -21,22 +21,26 @@
  */
 
 use super::*;
+use crate::shell::pure::{valid_host_name, validate_ntp_response, NTP_HEADER_LEN};
 use alloc::string::String;
 use strat9_abi::ip::parse_ipv4_literal;
 
 const NTP_PORT: u16 = 123;
-const NTP_UNIX_EPOCH_DELTA: u64 = 2_208_988_800; // 1900 -> 1970
 
 /// Resolves ntp server.
 fn resolve_ntp_server(server: &str) -> Result<[u8; 4], ShellError> {
     if let Some(ip) = parse_ipv4_literal(server) {
         return Ok(ip);
     }
+    if !valid_host_name(server) {
+        shell_println!("ntpdate: invalid server name '{}'", server);
+        return Err(ShellError::InvalidArguments);
+    }
 
     let path = alloc::format!("/net/resolve/{}", server);
     let fd = vfs::open(&path, vfs::OpenFlags::READ).map_err(|_| ShellError::ExecutionFailed)?;
     let mut buf = [0u8; 64];
-    let n = vfs::read(fd, &mut buf).unwrap_or(0);
+    let n = vfs::read(fd, &mut buf).unwrap_or(0).min(buf.len());
     let _ = vfs::close(fd);
     if n == 0 {
         return Err(ShellError::ExecutionFailed);
@@ -65,7 +69,7 @@ fn ntp_query(server_ip: &[u8; 4]) -> Result<(u64, u32), ShellError> {
     let fd = vfs::open(&path, vfs::OpenFlags::RDWR).map_err(|_| ShellError::ExecutionFailed)?;
 
     // NTP packet: 48 bytes. LI=0, VN=4, Mode=3 (client).
-    let mut req = [0u8; 48];
+    let mut req = [0u8; NTP_HEADER_LEN];
     req[0] = 0x23;
     req[2] = 6; // poll interval hint
     req[3] = 0xEC; // precision (~2^-20)
@@ -75,43 +79,52 @@ fn ntp_query(server_ip: &[u8; 4]) -> Result<(u64, u32), ShellError> {
     let frac = (((now_ns % 1_000_000_000) as u128) << 32) / 1_000_000_000u128;
     req[44..48].copy_from_slice(&(frac as u32).to_be_bytes());
 
-    if vfs::write(fd, &req).is_err() {
-        let _ = vfs::close(fd);
-        return Err(ShellError::ExecutionFailed);
+    let mut written = 0usize;
+    while written < req.len() {
+        match vfs::write(fd, &req[written..]) {
+            Ok(0) | Err(_) => {
+                let _ = vfs::close(fd);
+                return Err(ShellError::ExecutionFailed);
+            }
+            Ok(n) => written += n.min(req.len() - written),
+        }
     }
 
     let start_tick = crate::process::scheduler::ticks();
-    let timeout_ticks = crate::arch::timer::TIMER_HZ * 3; // ~3s
+    let timeout_ticks = crate::arch::timer::TIMER_HZ.saturating_mul(3); // ~3s
     let mut resp = [0u8; 64];
 
     loop {
+        if crate::shell::is_interrupted() {
+            let _ = vfs::close(fd);
+            return Err(ShellError::ExecutionFailed);
+        }
         match vfs::read(fd, &mut resp) {
-            Ok(n) if n >= 48 => {
+            Ok(0) | Err(crate::syscall::error::SyscallError::Again) => {}
+            Ok(n) => {
                 let _ = vfs::close(fd);
-                let li_vn_mode = resp[0];
-                let mode = li_vn_mode & 0x07;
-                let stratum = resp[1];
-                if mode != 4 || stratum == 0 {
+                let n = n.min(resp.len());
+                if n < NTP_HEADER_LEN {
+                    shell_println!("ntpdate: rejected: response is {} bytes", n);
                     return Err(ShellError::ExecutionFailed);
                 }
-
-                let ntp_secs = u32::from_be_bytes([resp[40], resp[41], resp[42], resp[43]]) as u64;
-                let ntp_frac = u32::from_be_bytes([resp[44], resp[45], resp[46], resp[47]]);
-                if ntp_secs < NTP_UNIX_EPOCH_DELTA {
-                    return Err(ShellError::ExecutionFailed);
-                }
-                let unix_secs = ntp_secs - NTP_UNIX_EPOCH_DELTA;
-                let unix_nanos = (((ntp_frac as u128) * 1_000_000_000u128) >> 32) as u32;
-                return Ok((unix_secs, unix_nanos));
+                return validate_ntp_response(&resp[..n]).map_err(|e| {
+                    shell_println!("ntpdate: rejected: {}", e.reason());
+                    ShellError::ExecutionFailed
+                });
             }
-            Ok(_) => {}
-            Err(_) => {}
+            Err(e) => {
+                let _ = vfs::close(fd);
+                shell_println!("ntpdate: query failed: {:?}", e);
+                return Err(ShellError::ExecutionFailed);
+            }
         }
 
         crate::process::yield_task();
         let elapsed = crate::process::scheduler::ticks().wrapping_sub(start_tick);
         if elapsed >= timeout_ticks {
             let _ = vfs::close(fd);
+            shell_println!("ntpdate: timeout waiting for reply");
             return Err(ShellError::ExecutionFailed);
         }
     }

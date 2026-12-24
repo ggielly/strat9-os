@@ -292,54 +292,19 @@ fn format_mode(mode: u32) -> alloc::string::String {
             b'-'
         }
     };
-    unsafe { alloc::string::String::from_utf8_unchecked(buf.to_vec()) }
+    core::str::from_utf8(&buf)
+        .map(alloc::string::String::from)
+        .unwrap_or_else(|_| alloc::string::String::from("----------"))
 }
 
 /// Format mtime (seconds since epoch) into `Mon DD HH:MM`.
 fn format_mtime(mtime: strat9_abi::data::TimeSpec) -> alloc::string::String {
-    let secs = mtime.tv_sec as u64;
-    let days = secs / 86400;
-    let rem = secs % 86400;
-    let hours = rem / 3600;
-    let mins = (rem % 3600) / 60;
-
-    // Simple day-of-year calculation (no leap year handling : good enough)
-    let month_days: &[(u32, &str)] = &[
-        (31, "Jan"),
-        (28, "Feb"),
-        (31, "Mar"),
-        (30, "Apr"),
-        (31, "May"),
-        (30, "Jun"),
-        (31, "Jul"),
-        (31, "Aug"),
-        (30, "Sep"),
-        (31, "Oct"),
-        (30, "Nov"),
-        (31, "Dec"),
-    ];
-    let mut day_of_year = (days % 365) as u32;
-    let mut month_idx = 0;
-    for &(days_in_month, _) in month_days {
-        if day_of_year < days_in_month {
-            break;
-        }
-        day_of_year -= days_in_month;
-        month_idx += 1;
-    }
-    if month_idx >= 12 {
-        month_idx = 11;
-        day_of_year = 30;
-    }
-    let month_name = month_days[month_idx].1;
-
-    alloc::format!(
-        "{} {:>2} {:02}:{:02}",
-        month_name,
-        day_of_year + 1,
-        hours,
-        mins
-    )
+    let secs = if mtime.tv_sec < 0 {
+        0
+    } else {
+        mtime.tv_sec as u64
+    };
+    crate::shell::output::format_epoch_time(secs)
 }
 
 // ========== cat ==================================================
@@ -352,7 +317,7 @@ fn format_mtime(mtime: strat9_abi::data::TimeSpec) -> alloc::string::String {
 pub(super) fn cmd_cat_impl(args: &[String]) -> Result<(), ShellError> {
     if let Some(piped) = crate::shell::output::take_pipe_input() {
         if args.is_empty() {
-            let s = core::str::from_utf8(&piped).unwrap_or("(non-UTF8 data)");
+            let s = String::from_utf8_lossy(&piped);
             crate::shell_print!("{}", s);
             if !s.ends_with('\n') {
                 shell_println!();
@@ -374,6 +339,7 @@ pub(super) fn cmd_cat_impl(args: &[String]) -> Result<(), ShellError> {
                 match vfs::read(fd, &mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
+                        let n = n.min(buf.len());
                         let s = core::str::from_utf8(&buf[..n]).unwrap_or("(non-UTF8 data)");
                         crate::shell_print!("{}", s);
                     }
@@ -515,23 +481,45 @@ pub(super) fn cmd_rm_impl(args: &[String]) -> Result<(), ShellError> {
 
 pub(super) fn cmd_write_impl(args: &[String]) -> Result<(), ShellError> {
     if args.len() < 2 {
-        shell_println!("Usage: write <path> <text>");
+        shell_println!("Usage: write <path> <text...>");
         return Ok(());
     }
     let path = resolve_shell_path(&args[0]);
-    let text = &args[1];
+    let text = args[1..].join(" ");
 
-    match vfs::open(&path, OpenFlags::WRITE | OpenFlags::CREATE) {
-        Ok(fd) => {
-            match vfs::write(fd, text.as_bytes()) {
-                Ok(n) => shell_println!("write: {} bytes -> {}", n, path),
-                Err(e) => shell_println!("write: {}: {:?}", path, e),
-            }
-            let _ = vfs::close(fd);
+    let fd = match vfs::open(
+        &path,
+        OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE,
+    ) {
+        Ok(fd) => fd,
+        Err(e) => {
+            shell_println!("write: {}: {:?}", path, e);
+            return Err(ShellError::ExecutionFailed);
         }
-        Err(e) => shell_println!("write: {}: {:?}", path, e),
+    };
+    let mut written = 0usize;
+    let bytes = text.as_bytes();
+    let mut result = Ok(());
+    while written < bytes.len() {
+        match vfs::write(fd, &bytes[written..]) {
+            Ok(0) => {
+                shell_println!("write: {}: short write", path);
+                result = Err(ShellError::ExecutionFailed);
+                break;
+            }
+            Ok(n) => written += n.min(bytes.len() - written),
+            Err(e) => {
+                shell_println!("write: {}: {:?}", path, e);
+                result = Err(ShellError::ExecutionFailed);
+                break;
+            }
+        }
     }
-    Ok(())
+    let _ = vfs::close(fd);
+    if result.is_ok() {
+        shell_println!("write: {} bytes -> {}", written, path);
+    }
+    result
 }
 
 // ========== stat ==================================================
@@ -574,35 +562,69 @@ pub(super) fn cmd_cp_impl(args: &[String]) -> Result<(), ShellError> {
     }
     let src = resolve_shell_path(&args[0]);
     let dst = resolve_shell_path(&args[1]);
+    if src == dst {
+        shell_println!("cp: '{}' and '{}' are the same file", src, dst);
+        return Err(ShellError::InvalidArguments);
+    }
 
     let fd_src = vfs::open(&src, OpenFlags::READ).map_err(|e| {
         shell_println!("cp: cannot open '{}': {:?}", src, e);
         ShellError::ExecutionFailed
     })?;
-    let data = match vfs::read_all(fd_src) {
-        Ok(d) => d,
+    let fd_dst = match vfs::open(
+        &dst,
+        OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE,
+    ) {
+        Ok(fd) => fd,
         Err(e) => {
             let _ = vfs::close(fd_src);
-            shell_println!("cp: cannot read '{}': {:?}", src, e);
+            shell_println!("cp: cannot create '{}': {:?}", dst, e);
             return Err(ShellError::ExecutionFailed);
         }
     };
-    let _ = vfs::close(fd_src);
 
-    let fd_dst = vfs::open(
-        &dst,
-        OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE,
-    )
-    .map_err(|e| {
-        shell_println!("cp: cannot create '{}': {:?}", dst, e);
-        ShellError::ExecutionFailed
-    })?;
-    match vfs::write(fd_dst, &data) {
-        Ok(n) => shell_println!("cp: {} -> {} ({} bytes)", src, dst, n),
-        Err(e) => shell_println!("cp: write to '{}': {:?}", dst, e),
+    let mut buf = [0u8; 4096];
+    let mut total = 0usize;
+    let mut failed = false;
+    loop {
+        let n = match vfs::read(fd_src, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => n.min(buf.len()),
+            Err(e) => {
+                shell_println!("cp: cannot read '{}': {:?}", src, e);
+                failed = true;
+                break;
+            }
+        };
+        let mut written = 0usize;
+        while written < n {
+            match vfs::write(fd_dst, &buf[written..n]) {
+                Ok(0) => {
+                    shell_println!("cp: short write to '{}'", dst);
+                    failed = true;
+                    break;
+                }
+                Ok(w) => written += w.min(n - written),
+                Err(e) => {
+                    shell_println!("cp: write to '{}': {:?}", dst, e);
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        if failed {
+            break;
+        }
+        total += n;
     }
+    let _ = vfs::close(fd_src);
     let _ = vfs::close(fd_dst);
-    Ok(())
+    if failed {
+        Err(ShellError::ExecutionFailed)
+    } else {
+        shell_println!("cp: {} -> {} ({} bytes)", src, dst, total);
+        Ok(())
+    }
 }
 
 // ========== mv ==================================================

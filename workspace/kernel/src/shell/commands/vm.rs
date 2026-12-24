@@ -54,13 +54,21 @@ const VMM_ROOT: &str = "/dev/vmm";
 
 /// Reads one scheme file completely into a string.
 fn read_file(path: &str) -> Result<String, ShellError> {
+    const MAX_SCHEME_READ: usize = 1024 * 1024;
     let fd = vfs::open(path, OpenFlags::READ).map_err(|_| ShellError::ExecutionFailed)?;
-    let mut text = String::new();
+    let mut bytes = Vec::new();
     let mut buf = [0u8; 1024];
     loop {
         match vfs::read(fd, &mut buf) {
             Ok(0) => break,
-            Ok(n) => text.push_str(core::str::from_utf8(&buf[..n]).unwrap_or("<non-utf8>")),
+            Ok(n) => {
+                let n = n.min(buf.len());
+                if bytes.len().saturating_add(n) > MAX_SCHEME_READ {
+                    let _ = vfs::close(fd);
+                    return Err(ShellError::ExecutionFailed);
+                }
+                bytes.extend_from_slice(&buf[..n]);
+            }
             Err(_) => {
                 let _ = vfs::close(fd);
                 return Err(ShellError::ExecutionFailed);
@@ -68,13 +76,25 @@ fn read_file(path: &str) -> Result<String, ShellError> {
         }
     }
     let _ = vfs::close(fd);
-    Ok(text)
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn write_all(fd: u32, bytes: &[u8]) -> Result<usize, ShellError> {
+    let mut written = 0usize;
+    while written < bytes.len() {
+        match vfs::write(fd, &bytes[written..]) {
+            Ok(0) => return Err(ShellError::ExecutionFailed),
+            Ok(n) => written += n.min(bytes.len() - written),
+            Err(_) => return Err(ShellError::ExecutionFailed),
+        }
+    }
+    Ok(written)
 }
 
 /// Writes one command to a scheme control file.
 fn write_text(path: &str, text: &str) -> Result<usize, ShellError> {
     let fd = vfs::open(path, OpenFlags::WRITE).map_err(|_| ShellError::ExecutionFailed)?;
-    let written = vfs::write(fd, text.as_bytes()).map_err(|_| ShellError::ExecutionFailed);
+    let written = write_all(fd, text.as_bytes());
     let _ = vfs::close(fd);
     written
 }
@@ -472,7 +492,7 @@ fn cmd_test(args: &[String]) -> Result<(), ShellError> {
 /// Writes raw bytes to a scheme device file.
 fn write_bytes(path: &str, bytes: &[u8]) -> Result<usize, ShellError> {
     let fd = vfs::open(path, OpenFlags::WRITE).map_err(|_| ShellError::ExecutionFailed)?;
-    let written = vfs::write(fd, bytes).map_err(|_| ShellError::ExecutionFailed);
+    let written = write_all(fd, bytes);
     let _ = vfs::close(fd);
     written
 }
