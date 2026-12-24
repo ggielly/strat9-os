@@ -4,6 +4,8 @@
 //! for fixed/NMI/INIT/STARTUP deliveries and injection into the target local
 //! APICs.
 
+#[path = "../../kernel/src/s9vm/ap_sched.rs"]
+mod ap_sched;
 #[path = "../../kernel/src/s9vm/apic.rs"]
 mod apic;
 #[path = "../../kernel/src/s9vm/smp.rs"]
@@ -11,6 +13,7 @@ mod smp;
 #[path = "../../kernel/src/s9vm/smp_ipi.rs"]
 mod smp_ipi;
 
+use ap_sched::AutoSched;
 use apic::{delivery, reg, shorthand, x2apic, LocalApic};
 use smp::{SmpController, VCpuState, DEFAULT_TSC_HZ};
 use smp_ipi::{apply_apic_action, decode_icr, IpiAction};
@@ -159,6 +162,61 @@ fn init_to_self_is_ignored() {
     let actions = decode_icr(&mut smp, 0, low | (1 << 14), high, 0);
     assert!(actions.is_empty());
     assert_eq!(smp.state(0), Some(VCpuState::Running));
+}
+
+#[test]
+fn sipi_starts_autonomous_ap_and_hardware_ipi_wakes_it_after_hlt() {
+    let mut smp = controller();
+    let mut apics = apics();
+    let mut ap = AutoSched::disabled();
+    let mut bsp = AutoSched::disabled();
+    // BSP sends INIT then STARTUP 0x08 to AP 1.
+    let (mut low, mut high) = icr_low(delivery::INIT, 0, shorthand::NO_SHORTHAND);
+    low |= 1 << 14;
+    high |= 1 << 24;
+    let init = decode_icr(&mut smp, 0, low, high, 0);
+    for action in init.iter() {
+        if matches!(
+            action,
+            IpiAction::Init {
+                target: 1,
+                level_assert: true
+            }
+        ) {
+            ap.init();
+        }
+        apply_apic_action(action, &mut apics);
+    }
+    assert!(!ap.should_auto_run());
+    let (low, high) = icr_low(delivery::STARTUP, 0x08, shorthand::NO_SHORTHAND);
+    let startup = decode_icr(&mut smp, 0, low, high | (1 << 24), 0);
+    for action in startup.iter() {
+        if matches!(action, IpiAction::Startup { target: 1, vector: 0x08 }) {
+            ap.start();
+        }
+        apply_apic_action(action, &mut apics);
+    }
+    assert!(ap.should_auto_run(), "STARTUP arms the autonomous AP loop");
+    assert!(!bsp.is_autonomous());
+    ap.begin_run();
+    assert_eq!(ap.auto_runs(), 1);
+    // The AP reaches its idle loop and halts: the kernel absorbs the HLT.
+    assert!(ap.on_halt());
+    assert!(ap.pending_halt());
+    // The BSP sends a fixed IPI (vector 0x40) through the local APIC.
+    let actions = decode_icr(&mut smp, 0, 0x40, 1 << 24, 1);
+    for action in actions.iter() {
+        apply_apic_action(action, &mut apics);
+        if let IpiAction::Inject { target: 1, .. } = action {
+            assert!(ap.on_interrupt(), "IPI wakes the halted AP");
+        }
+    }
+    assert_eq!(apics[1].pending_vector(), Some(0x40));
+    assert!(ap.should_auto_run());
+    ap.begin_run();
+    assert_eq!(ap.wakeups(), 1);
+    assert_eq!(ap.suppressed_halts(), 1);
+    assert_eq!(ap.auto_runs(), 2);
 }
 
 #[test]
