@@ -222,6 +222,35 @@ pub fn configure_base_controls(vmcb: &mut Vmcb, msrpm_pa: u64, iopm_pa: u64) {
     vmcb.write32(ctl::CLEAN, 0);
 }
 
+/// Default pause-filter count: number of `PAUSE` executions accepted before
+/// the processor raises a pause-loop exit.
+pub const PAUSE_FILTER_COUNT_DEFAULT: u16 = 3000;
+
+/// Default pause-filter threshold (window used by processors that implement
+/// the advanced pause filter).
+pub const PAUSE_FILTER_THRESHOLD_DEFAULT: u16 = 128;
+
+/// Enables pause-loop exiting (`PAUSE` intercept) with the default filter.
+///
+/// `advanced` selects whether the processor advertises the threshold
+/// extension; the threshold field is only written when it does.
+pub fn configure_pause_filter(vmcb: &mut Vmcb, filter: bool, advanced: bool) {
+    if !filter {
+        return;
+    }
+    let v3 = vmcb.read32(ctl::INTERCEPT3);
+    vmcb.write32(ctl::INTERCEPT3, v3 | intercept3::PAUSE);
+    vmcb.write16(ctl::PAUSE_FILTER_COUNT, PAUSE_FILTER_COUNT_DEFAULT);
+    if advanced {
+        vmcb.write16(
+            ctl::PAUSE_FILTER_THRESHOLD,
+            PAUSE_FILTER_THRESHOLD_DEFAULT,
+        );
+    }
+    // The intercept vectors belong to a clean group: force their reload.
+    vmcb.write32(ctl::CLEAN, 0);
+}
+
 /// Sets every bit of a permission map: every access exits.
 pub fn fill_all_intercepted(map: &mut [u8]) {
     map.fill(0xFF);

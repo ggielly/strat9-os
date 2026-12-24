@@ -35,6 +35,8 @@
 //! No policy is decided here: the module does not know what a guest OS, a
 //! device or a complete virtual machine is.
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
 use crate::{
     memory::frame::{FrameAllocOptions, FramePurpose, PhysFrame},
     s9vm::{
@@ -76,8 +78,12 @@ pub mod bits {
     pub const PRIMARY_UNCONDITIONAL_IO_EXITING: u32 = 1 << 24;
     /// Secondary control: enable EPT.
     pub const SECONDARY_ENABLE_EPT: u32 = 1 << 1;
+    /// Secondary control: enable VPID.
+    pub const SECONDARY_ENABLE_VPID: u32 = 1 << 5;
     /// Secondary control: unrestricted guest.
     pub const SECONDARY_UNRESTRICTED_GUEST: u32 = 1 << 7;
+    /// Secondary control: exit on a `PAUSE` loop (pause-loop exiting).
+    pub const SECONDARY_PAUSE_LOOP_EXITING: u32 = 1 << 10;
     /// Pin control: preemption timer (bounds guest time).
     pub const PIN_PREEMPTION_TIMER: u32 = 1 << 6;
     /// Pin control: exit on external interrupt.
@@ -480,6 +486,19 @@ fn primary_controls(caps: &HwCaps, window_exiting: bool) -> u32 {
     caps.primary_proc_allowed.apply(primary)
 }
 
+/// Next virtual-processor identifier handed out when VPID is available.
+///
+/// Identifiers are never reused within a boot (the 16-bit space is walked
+/// monotonically): a stale TLB entry tagged with a reused VPID could otherwise
+/// survive a world teardown.
+static NEXT_VPID: AtomicU32 = AtomicU32::new(0);
+
+/// Allocates a non-zero VPID in `1..=0xFFFF`.
+fn allocate_vpid() -> u16 {
+    let next = NEXT_VPID.fetch_add(1, Ordering::Relaxed);
+    ((next % 0xFFFF) + 1) as u16
+}
+
 /// A vCPU: resources, guest state and control block.
 pub struct Vcpu {
     control: ControlBlock,
@@ -515,6 +534,11 @@ pub struct Vcpu {
     entry_interrupt_info: u32,
     entry_exception_error: u32,
     run_policy: RunPolicy,
+    /// Virtual-processor identifier (`0` when VPID is unavailable).
+    vpid: u16,
+    /// Set when the second-level translations must be invalidated before the
+    /// next entry (mapping change or first entry).
+    needs_second_level_flush: bool,
 }
 
 const _: () = assert!(msr::MSR_SWITCH_BYTES <= 4096);
@@ -589,6 +613,8 @@ impl Vcpu {
             entry_interrupt_info: 0,
             entry_exception_error: 0,
             run_policy: RunPolicy::default(),
+            vpid: if caps.vpid { allocate_vpid() } else { 0 },
+            needs_second_level_flush: true,
         })
     }
 
@@ -623,6 +649,26 @@ impl Vcpu {
     /// True after a VMCS failure; this vCPU must not be reused or migrated.
     pub fn is_poisoned(&self) -> bool {
         self.control.is_poisoned()
+    }
+
+    /// Virtual-processor identifier (`0` when VPID is unavailable).
+    pub fn vpid(&self) -> u16 {
+        self.vpid
+    }
+
+    /// True when entries are tagged with a VPID.
+    pub fn vpid_enabled(&self) -> bool {
+        self.vpid != 0
+    }
+
+    /// Requests one second-level invalidation before the next entry.
+    pub fn flush_second_level(&mut self) {
+        self.needs_second_level_flush = true;
+    }
+
+    /// Returns and clears the pending second-level invalidation request.
+    pub fn take_second_level_flush(&mut self) -> bool {
+        core::mem::replace(&mut self.needs_second_level_flush, false)
     }
 
     /// Effective RUN bounding policy.
@@ -1123,6 +1169,8 @@ impl Vcpu {
             self.control
                 .write_u64(field::EPT_POINTER, self.second_level_pointer)?;
             self.control
+                .write_u16(field::VIRTUAL_PROCESSOR_ID, self.vpid)?;
+            self.control
                 .write_u32(field::ENTRY_INTERRUPT_INFO, self.entry_interrupt_info)?;
             self.control.write_u32(
                 field::ENTRY_EXCEPTION_ERROR_CODE,
@@ -1322,6 +1370,12 @@ impl Vcpu {
             | bits::SECONDARY_ENABLE_RDTSCP;
         if self.msr_bitmap.is_some() {
             secondary |= bits::SECONDARY_USE_MSR_BITMAPS;
+        }
+        if self.vpid != 0 {
+            secondary |= bits::SECONDARY_ENABLE_VPID;
+        }
+        if caps.pause_loop_exiting {
+            secondary |= bits::SECONDARY_PAUSE_LOOP_EXITING;
         }
         let secondary = caps.secondary_proc_allowed.apply(secondary);
         if secondary & bits::SECONDARY_ENABLE_RDTSCP == 0 {
