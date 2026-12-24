@@ -20,9 +20,9 @@
  * Copyright (C) 2023-26 Guillaume Gielly
  */
 
-#![no_std]
-#![no_main]
-#![feature(alloc_error_handler)]
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), no_main)]
+#![cfg_attr(not(test), feature(alloc_error_handler))]
 
 extern crate alloc;
 
@@ -34,6 +34,7 @@ extern crate alloc;
 //
 
 use alloc::{string::String, vec::Vec};
+#[cfg(not(test))]
 use core::{alloc::Layout, panic::PanicInfo};
 use init_config::{
     BootPlan, Diagnostic, PlannedKind, PlannedSilo, Policy, Profile, Selection, SiloDef,
@@ -68,9 +69,11 @@ alloc_freelist::define_freelist_brk_allocator!(
     heap_max = 64 * 1024 * 1024;
 );
 
+#[cfg(not(test))]
 #[global_allocator]
 static ALLOCATOR: BumpAllocator = BumpAllocator;
 
+#[cfg(not(test))]
 #[alloc_error_handler]
 /// Implements alloc error.
 fn alloc_error(_layout: Layout) -> ! {
@@ -715,6 +718,7 @@ pub(crate) fn reconfigure_silo(
     Ok(start_strates(handle, s_def, supervised))
 }
 
+#[cfg(not(test))]
 #[unsafe(no_mangle)]
 /// Implements start.
 pub unsafe extern "C" fn _start() -> ! {
@@ -754,7 +758,112 @@ pub unsafe extern "C" fn _start() -> ! {
     supervisor::run(supervised, control_port, plan_order, runtimes);
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     call::handle_panic("init", info)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use init_config::{Dma, Grant, GrantKind, Graphics, Mode, RestartPolicy};
+
+    fn planned_silo() -> PlannedSilo {
+        PlannedSilo {
+            name: String::from("svc"),
+            label: None,
+            sid: 100,
+            family_id: 0,
+            mode: Mode(0o700),
+            admin: true,
+            graphics: Graphics::default(),
+            dma: Dma::default(),
+            restart: RestartPolicy::Always,
+            critical: false,
+            max_restarts: 3,
+            strates: Vec::new(),
+            provides: Vec::new(),
+            requires: Vec::new(),
+            sha256: None,
+            grants: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn cmdline_target_requires_a_known_profile() {
+        assert!(cmdline_sets_target("quiet init.target=minimal"));
+        assert!(cmdline_sets_target("init.target=full\0root=/dev/vda"));
+        assert!(!cmdline_sets_target("quiet"));
+        assert!(!cmdline_sets_target("init.target=nope"));
+        assert!(!cmdline_sets_target("init.target="));
+    }
+
+    #[test]
+    fn silo_config_maps_graphics_defaults_and_flags() {
+        let mut silo = planned_silo();
+        let cfg = build_silo_config(&silo);
+        assert_eq!(cfg.flags, SILO_FLAG_ADMIN);
+        assert_eq!(cfg.graphics_max_sessions, 0);
+        assert_eq!(cfg.graphics_session_ttl_sec, 0);
+        assert_eq!(cfg.mode, 0o700);
+        assert_eq!(cfg.family, 0);
+
+        silo.graphics = Graphics {
+            enabled: true,
+            mode: String::from("webrtc-native"),
+            read_only: true,
+            max_sessions: 0,
+            session_ttl_sec: 0,
+            turn_policy: String::from("force"),
+        };
+        let cfg = build_silo_config(&silo);
+        assert_eq!(
+            cfg.flags,
+            SILO_FLAG_ADMIN
+                | SILO_FLAG_GRAPHICS
+                | SILO_FLAG_WEBRTC_NATIVE
+                | SILO_FLAG_GRAPHICS_READ_ONLY
+                | SILO_FLAG_WEBRTC_TURN_FORCE
+        );
+        assert_eq!(cfg.graphics_max_sessions, 1);
+        assert_eq!(cfg.graphics_session_ttl_sec, 1800);
+
+        silo.graphics.max_sessions = 8;
+        silo.graphics.session_ttl_sec = 60;
+        silo.graphics.read_only = false;
+        silo.graphics.turn_policy = String::from("auto");
+        let cfg = build_silo_config(&silo);
+        assert_eq!(cfg.graphics_max_sessions, 8);
+        assert_eq!(cfg.graphics_session_ttl_sec, 60);
+        assert_eq!(
+            cfg.flags,
+            SILO_FLAG_ADMIN | SILO_FLAG_GRAPHICS | SILO_FLAG_WEBRTC_NATIVE
+        );
+    }
+
+    #[test]
+    fn grant_descriptors_keep_path_buffers_alive_and_encode_fields() {
+        let grants = vec![
+            Grant::parse("/cfg:rw").unwrap(),
+            Grant::parse("irq:5").unwrap(),
+            Grant::parse("pci:00:1f.2").unwrap(),
+            Grant::parse("dma:16M").unwrap(),
+        ];
+        assert!(matches!(grants[0].kind, GrantKind::Path { write: true, .. }));
+        let (descs, buffers) = grant_descriptors(&grants);
+        assert_eq!(descs.len(), 4);
+        assert_eq!(buffers.len(), 1);
+        assert_eq!(buffers[0], b"/cfg");
+        assert_eq!(descs[0].kind, SILO_GRANT_PATH);
+        assert_eq!(descs[0].access, SILO_GRANT_ACCESS_WRITE);
+        assert_eq!(descs[0].id, buffers[0].as_ptr() as u64);
+        assert_eq!(descs[0].len, 4);
+        assert_eq!(descs[1].kind, SILO_GRANT_IRQ);
+        assert_eq!(descs[1].id, 5);
+        assert_eq!(descs[2].kind, SILO_GRANT_PCI);
+        assert_eq!(descs[2].id, (0u64 << 16) | (0x1f << 8) | 2);
+        assert_eq!(descs[3].kind, SILO_GRANT_DMA);
+        assert_eq!(descs[3].id, 16 * 1024 * 1024);
+    }
 }
