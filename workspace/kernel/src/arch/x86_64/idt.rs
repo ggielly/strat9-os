@@ -299,11 +299,15 @@ unsafe extern "C" fn lapic_timer_entry() -> ! {
         "push r14",
         "push r15",
         // SysV large-struct return uses an implicit out-pointer in RDI.
-        // Reserve 48 bytes (InterruptReturnDecision) and keep RSP 16-byte
-        // aligned before `call`.
+        // Save the original frame pointer in RBX (already saved in the
+        // frame), reserve 48 bytes and align RSP to 16 before `call`. A
+        // Ring-0 interrupt can arrive with RSP only 8-byte aligned; `and`
+        // inserts at most 8 padding bytes below the decision block.
+        "mov rbx, rsp",
         "sub rsp, 48",
+        "and rsp, -16",
         "mov rdi, rsp",
-        "lea rsi, [rsp + 48]",
+        "mov rsi, rbx",
         "call {inner}",
         // Load returned InterruptReturnDecision fields.
         "mov rax, [rsp + 0]",  // next_rsp
@@ -312,9 +316,14 @@ unsafe extern "C" fn lapic_timer_entry() -> ! {
         "mov r8,  [rsp + 24]", // old_xcr0
         "mov r9,  [rsp + 32]", // new_xcr0
         "mov r10, [rsp + 40]", // use_xsave
-        "add rsp, 48",
         "test rax, rax",
-        "jz 3f",
+        "jnz .Ltimer_switch",
+        // No context switch: restore the original frame pointer and skip
+        // FPU save/restore entirely. The interrupted task's FPU state is
+        // unchanged.
+        "mov rsp, rbx",
+        "jmp .Ltimer_restore",
+        ".Ltimer_switch:",
         // Context-switch path: save the outgoing task's extended state, pivot
         // to the incoming task's kernel stack, restore its extended state.
         // The whole path runs with IF=0, so scratch registers stay intact.
@@ -322,16 +331,16 @@ unsafe extern "C" fn lapic_timer_entry() -> ! {
         "mov rsi, rcx", // new_fpu save area
         "mov r11, rax", // preserve next_rsp across the FPU code
         "test r10, r10",
-        "jz 9f", // use_xsave == 0 -> legacy fxsave/fxrstor
+        "jz .Ltimer_fxsave", // use_xsave == 0 -> legacy fxsave/fxrstor
         // XSAVE path: same sequence as switch_context_xsave. Normalize 0 -> 3.
         "test r8, r8",
-        "jnz 5f",
+        "jnz .Ltimer_have_old_xcr0",
         "mov r8, 3",
-        "5:",
+        ".Ltimer_have_old_xcr0:",
         "test r9, r9",
-        "jnz 6f",
+        "jnz .Ltimer_have_new_xcr0",
         "mov r9, 3",
-        "6:",
+        ".Ltimer_have_new_xcr0:",
         "mov rbx, r8",  // normalized old_xcr0 (for the xsetbv compare)
         "mov eax, r8d", // EDX:EAX = old_xcr0
         "shr r8, 32",
@@ -339,31 +348,29 @@ unsafe extern "C" fn lapic_timer_entry() -> ! {
         "xsave [rdi]",
         "mov rsp, r11", // pivot to the incoming task's stack
         "cmp r9, rbx",  // program new XCR0 only if it differs
-        "je 7f",
+        "je .Ltimer_xcr0_done",
         "mov ecx, 0",
         "mov eax, r9d",
         "mov r8, r9",
         "shr r8, 32",
         "mov edx, r8d",
         "xsetbv",
-        "7:",
+        ".Ltimer_xcr0_done:",
         "mov eax, r9d", // EDX:EAX = new_xcr0
         "mov r8, r9",
         "shr r8, 32",
         "mov edx, r8d",
         "xrstor [rsi]",
         "call {switch_finish}",
-        "jmp 3f",
-        "9:",
+        "jmp .Ltimer_restore",
+        ".Ltimer_fxsave:",
         // FXSAVE path (XSAVE unavailable): x87/SSE only.
         "fxsave [rdi]",
         "mov rsp, r11",
         "fxrstor [rsi]",
         "call {switch_finish}",
-        "3:",
-        // No context switch (rax == 0): skip FPU save/restore entirely.
-        // The interrupted task's FPU state remains unchanged.
-        // Restore current SyscallFrame.
+        ".Ltimer_restore:",
+        // Restore current SyscallFrame (possibly the incoming task's).
         "pop r15",
         "pop r14",
         "pop r13",
@@ -423,14 +430,16 @@ unsafe extern "C" fn resched_ipi_entry() -> ! {
         "push r13",
         "push r14",
         "push r15",
+        "mov rbx, rsp",
         "sub rsp, 48",
+        "and rsp, -16",
         "mov rdi, rsp",
-        "lea rsi, [rsp + 48]",
+        "mov rsi, rbx",
         "call {inner}",
         "mov rax, [rsp + 0]",
         "mov rdx, [rsp + 8]",
         "mov rcx, [rsp + 16]",
-        "add rsp, 48",
+        "mov rsp, rbx",
         "test rax, rax",
         "jz 3f",
         // Non-fatal diagnostic: next_rsp != 0 in reschedule IPI path.
@@ -439,7 +448,6 @@ unsafe extern "C" fn resched_ipi_entry() -> ! {
         "mov al, 0x21",   /* '!' : unexpected switch decision */
         "out 0xe9, al",
         "pop rax",
-        "jmp 3f",
         "3:",
         "pop r15",
         "pop r14",
@@ -547,6 +555,7 @@ extern "C" fn resched_ipi_inner(
     frame: &mut crate::syscall::SyscallFrame,
 ) -> InterruptReturnDecision {
     let cpu = crate::arch::x86_64::percpu::current_cpu_index();
+    let from_ring3 = (frame.iret_cs & 3) == 3;
     let should_trace = RESCHED_IPI_TRACE_BUDGET
         .try_update(Ordering::AcqRel, Ordering::Relaxed, |budget| {
             budget.checked_sub(1)
@@ -556,7 +565,9 @@ extern "C" fn resched_ipi_inner(
         let rsp0 = crate::arch::x86_64::tss::kernel_stack_for(cpu)
             .map(|addr| addr.as_u64())
             .unwrap_or(0);
-        let (slot_rip, slot_cs, slot_rsp, slot_ss) = if rsp0 >= 40 {
+        // A Ring-0 interrupt frame only contains RIP/CS/RFLAGS: do not read
+        // the Ring-3 RSP/SS fields (or probe rsp0-40) in that case.
+        let (slot_rip, slot_cs, slot_rsp, slot_ss) = if from_ring3 && rsp0 >= 40 {
             // SAFETY: rsp0 points at the top of the current CPU's kernel stack.
             // During a Ring3->Ring0 interrupt, the CPU-saved IRET frame lives at
             // [rsp0-40 .. rsp0-8]. We only read those 5 u64 words for diagnosis.
@@ -572,6 +583,11 @@ extern "C" fn resched_ipi_inner(
         } else {
             (0, 0, 0, 0)
         };
+        let (frame_rsp, frame_ss) = if from_ring3 {
+            (frame.iret_rsp, frame.iret_ss)
+        } else {
+            (0, 0)
+        };
         crate::e9_println!(
             "[ipi-rsp0] cpu={} rsp0={:#x} slot_rip={:#x} slot_cs={:#x} slot_rsp={:#x} slot_ss={:#x} frame_rip={:#x} frame_cs={:#x} frame_rsp={:#x} frame_ss={:#x}",
             cpu,
@@ -582,8 +598,8 @@ extern "C" fn resched_ipi_inner(
             slot_ss,
             frame.iret_rip,
             frame.iret_cs,
-            frame.iret_rsp,
-            frame.iret_ss,
+            frame_rsp,
+            frame_ss,
         );
     }
     super::apic::eoi();
@@ -908,6 +924,7 @@ extern "x86-interrupt" fn invalid_opcode_handler(stack_frame: InterruptStackFram
     // Use ONLY inline asm : no Rust function calls, no format_args, no
     // to_le_bytes() : to avoid identity-mapped function pointer issues.
     let rip: u64 = stack_frame.instruction_pointer.as_u64();
+    let mut al = rip as u8;
     unsafe {
         core::arch::asm!(
             "out 0xe9, al",
@@ -933,10 +950,11 @@ extern "x86-interrupt" fn invalid_opcode_handler(stack_frame: InterruptStackFram
             "mov al, cl",
             "out 0xe9, al",
             inout("rcx") rip => _,
-            in("al") rip as u8,
+            inout("al") al,
             options(nostack, nomem),
         );
     }
+    let _ = al;
     // Halt forever.
     loop {
         crate::arch::hlt();
@@ -976,7 +994,22 @@ extern "x86-interrupt" fn page_fault_handler(
     // needs_swapgs() uses rdmsr to catch both cases.
     let swapgs_needed = needs_swapgs(cs);
     let _gs = SwapGsGuard::new(swapgs_needed);
-    {
+    // Bound diagnostic volume on the demand-paging hot path; the raw COM1
+    // marker must not busy-wait on every user fault.
+    let do_pf_trace = if is_user {
+        USER_PF_TRACE_BUDGET
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                if v > 0 {
+                    Some(v - 1)
+                } else {
+                    None
+                }
+            })
+            .is_ok()
+    } else {
+        true
+    };
+    if do_pf_trace {
         let thr: u16 = 0x3F8;
         let lsr: u16 = 0x3F8 + 5;
         for &b in b"[PF]" {
@@ -1020,7 +1053,8 @@ extern "x86-interrupt" fn page_fault_handler(
         if let Some(task) = crate::process::current_task_clone() {
             crate::process::kill_task(task.id);
         }
-        drop(_gs);
+        // Keep kernel GS active: exit_current_task touches per-CPU state and
+        // never returns, so SwapGsGuard must not be dropped here.
         crate::process::scheduler::exit_current_task(-11); // SIGSEGV
     }
 
@@ -1043,19 +1077,6 @@ extern "x86-interrupt" fn page_fault_handler(
         }
     }
 
-    let do_pf_trace = if is_user {
-        USER_PF_TRACE_BUDGET
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                if v > 0 {
-                    Some(v - 1)
-                } else {
-                    None
-                }
-            })
-            .is_ok()
-    } else {
-        true
-    };
     if do_pf_trace {
         crate::trace_mem!(
             crate::trace::category::MEM_PF,
@@ -2049,7 +2070,8 @@ extern "x86-interrupt" fn general_protection_fault_handler(
         if let Some(task) = crate::process::current_task_clone() {
             crate::process::kill_task(task.id);
         }
-        drop(_gs);
+        // Keep kernel GS active: exit_current_task touches per-CPU state and
+        // never returns, so SwapGsGuard must not be dropped here.
         crate::process::scheduler::exit_current_task(-11); // SIGSEGV
     }
     if is_user {
@@ -2102,14 +2124,34 @@ extern "x86-interrupt" fn stack_segment_fault_handler(
     stack_frame: InterruptStackFrame,
     error_code: u64,
 ) {
+    let cs = stack_frame.code_segment.0;
+    let is_user = (cs & 3) == 3;
     // Use rdmsr-based check: iretq can trigger #SS if the user SS is bad,
     // and at that point GS is already swapped to user.
-    let _gs = SwapGsGuard::new(needs_swapgs(stack_frame.code_segment.0));
+    let _gs = SwapGsGuard::new(needs_swapgs(cs));
+    if is_user {
+        if let Some(tid) = crate::process::current_task_id() {
+            crate::serial_force_println!(
+                "\x1b[31;1m[STACK_FAULT]\x1b[0m USER tid={} rip={:#x} err={:#x}",
+                tid,
+                stack_frame.instruction_pointer.as_u64(),
+                error_code
+            );
+            crate::silo::handle_user_fault(
+                tid,
+                crate::silo::SiloFaultReason::GeneralProtection,
+                stack_frame.stack_pointer.as_u64(),
+                error_code,
+                stack_frame.instruction_pointer.as_u64(),
+            );
+            return;
+        }
+    }
     crate::serial_force_println!(
         "\x1b[31;1m[STACK_FAULT]\x1b[0m rip={:#x} err={:#x} cs={:#x} rsp={:#x}",
         stack_frame.instruction_pointer.as_u64(),
         error_code,
-        stack_frame.code_segment.0,
+        cs,
         stack_frame.stack_pointer.as_u64()
     );
     panic!("Stack segment fault");

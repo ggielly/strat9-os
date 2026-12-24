@@ -63,9 +63,15 @@ const IST_COUNT: usize = 2;
 /// IST stack size (20 KB)
 const IST_STACK_SIZE: usize = 4096 * 5;
 
-/// Static IST stacks (per-CPU, per-IST entry)
-static mut IST_STACKS: [[[u8; IST_STACK_SIZE]; IST_COUNT]; crate::arch::x86_64::percpu::MAX_CPUS] =
-    [[[0; IST_STACK_SIZE]; IST_COUNT]; crate::arch::x86_64::percpu::MAX_CPUS];
+/// Static IST stacks (per-CPU, per-IST entry), 16-byte aligned so exception
+/// entry can safely execute SSE-free ABI code that still expects aligned rsp.
+#[repr(align(16))]
+struct IstStacks(
+    [[[u8; IST_STACK_SIZE]; IST_COUNT]; crate::arch::x86_64::percpu::MAX_CPUS],
+);
+static mut IST_STACKS: IstStacks = IstStacks(
+    [[[0; IST_STACK_SIZE]; IST_COUNT]; crate::arch::x86_64::percpu::MAX_CPUS],
+);
 
 /// Per-CPU TSS slot.
 ///
@@ -133,7 +139,7 @@ pub fn init_cpu(cpu_index: usize) {
     unsafe {
         let tss = TSS[cpu_index].get_mut();
         for ist_index in 0..IST_COUNT {
-            let stack_ptr = &raw const IST_STACKS[cpu_index][ist_index] as *const u8;
+            let stack_ptr = &raw const IST_STACKS.0[cpu_index][ist_index] as *const u8;
             let stack_end = VirtAddr::from_ptr(stack_ptr) + IST_STACK_SIZE as u64;
             tss.interrupt_stack_table[ist_index] = stack_end;
         }
@@ -172,9 +178,13 @@ pub fn kernel_stack_for(cpu_index: usize) -> Option<VirtAddr> {
     if !TSS_INIT[cpu_index].load(Ordering::Acquire) {
         return None;
     }
-    // SAFETY: The TSS for this CPU is initialized; rsp0 is a single aligned u64.
-    let tss = unsafe { TSS[cpu_index].get() };
-    Some(tss.privilege_stack_table[0])
+    // Read the single aligned u64 through a raw pointer instead of creating
+    // a shared reference while the owning CPU may write it.
+    let slot = unsafe {
+        &raw const (*TSS[cpu_index].0.get()).privilege_stack_table[0]
+    };
+    let rsp0 = unsafe { core::ptr::read_volatile(slot as *const u64) };
+    Some(VirtAddr::new(rsp0))
 }
 
 /// Read the TSS currently loaded in TR by decoding the live GDT entry.
@@ -257,17 +267,20 @@ pub fn set_kernel_stack_for(cpu_index: usize, stack_top: VirtAddr) {
     }
     let caller = Location::caller();
     // SAFETY: only the owning CPU updates its own slot, with IRQs disabled or
-    // from the scheduler with the LOCAL lock held, so no other reference to
-    // this slot is used concurrently.
+    // from the scheduler with the LOCAL lock held. Use raw field access to
+    // avoid creating a `&mut TaskStateSegment` while other CPUs read rsp0
+    // through raw pointers.
+    let slot = unsafe {
+        &raw mut (*TSS[cpu_index].0.get()).privilege_stack_table[0]
+    };
     unsafe {
-        let tss = TSS[cpu_index].get_mut();
-        let old_stack_top = tss.privilege_stack_table[0];
-        tss.privilege_stack_table[0] = stack_top;
+        let old_stack_top = core::ptr::read_volatile(slot as *const u64);
+        core::ptr::write_volatile(slot as *mut u64, stack_top.as_u64());
         if crate::debug_cfg::E9_TRACE_TSS {
             crate::e9_println!(
                 "[tss-set] cpu={} old={:#x} new={:#x} caller={}:{}",
                 cpu_index,
-                old_stack_top.as_u64(),
+                old_stack_top,
                 stack_top.as_u64(),
                 caller.file(),
                 caller.line()

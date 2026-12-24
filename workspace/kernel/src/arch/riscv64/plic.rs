@@ -54,6 +54,8 @@ const PLIC_SMODE_CONTEXT: u32 = 1;
 
 /// Maximum number of interrupt sources addressable by the PLIC.
 pub const PLIC_MAX_SOURCES: u32 = 1024;
+/// PLIC contexts are a finite resource; bound register arithmetic.
+const PLIC_MAX_CONTEXTS: u32 = 15_872;
 /// Upper bound on sources serviced in a single dispatch pass, so a
 /// misbehaving device cannot monopolize the trap handler.
 const MAX_CLAIMS_PER_PASS: usize = 32;
@@ -94,6 +96,15 @@ pub fn init_context(base: u64, context: u32) -> Result<(), &'static str> {
     if base == 0 {
         return Err("PLIC base is null");
     }
+    if context >= PLIC_MAX_CONTEXTS {
+        return Err("PLIC context out of range");
+    }
+    if base
+        .checked_add(PLIC_CONTEXT_OFFSET + context as u64 * PLIC_CONTEXT_STRIDE + 4)
+        .is_none()
+    {
+        return Err("PLIC base address overflow");
+    }
     BASE.store(base, Ordering::Release);
     CONTEXT.store(context as u64, Ordering::Release);
     set_threshold(0);
@@ -113,12 +124,19 @@ pub fn context() -> Option<u32> {
 /// priority lower than or equal to it are masked.
 pub fn set_threshold(threshold: u32) {
     if let (Some(base), Some(context)) = (base(), context()) {
-        write32(
-            base,
-            PLIC_CONTEXT_OFFSET + context as u64 * PLIC_CONTEXT_STRIDE + PLIC_CONTEXT_THRESHOLD,
-            threshold,
-        );
+        if let Some(address) = context_address(base, context, PLIC_CONTEXT_THRESHOLD) {
+            write32_addr(address, threshold);
+        }
     }
+}
+
+fn context_address(base: u64, context: u32, offset: u64) -> Option<u64> {
+    if context >= PLIC_MAX_CONTEXTS {
+        return None;
+    }
+    base.checked_add(PLIC_CONTEXT_OFFSET)?
+        .checked_add(context as u64 * PLIC_CONTEXT_STRIDE)?
+        .checked_add(offset)
 }
 
 /// Enable an interrupt source with the given priority (must be non-zero).
@@ -131,11 +149,20 @@ pub fn enable(irq: u32, priority: u32) -> Result<(), &'static str> {
     if priority == 0 {
         return Err("PLIC priority must be non-zero to enable a source");
     }
-    write32(base, PLIC_PRIORITY_OFFSET + irq as u64 * 4, priority);
-    let enable_word =
-        PLIC_ENABLE_OFFSET + context as u64 * PLIC_ENABLE_CONTEXT_STRIDE + (irq / 32) as u64 * 4;
-    let value = read32(base, enable_word);
-    write32(base, enable_word, value | (1 << (irq % 32)));
+    let priority_addr = base
+        .checked_add(PLIC_PRIORITY_OFFSET)
+        .and_then(|v| v.checked_add(irq as u64 * 4))
+        .ok_or("PLIC address overflow")?;
+    write32_addr(priority_addr, priority);
+    let enable_offset = PLIC_ENABLE_OFFSET
+        .checked_add(context as u64 * PLIC_ENABLE_CONTEXT_STRIDE)
+        .and_then(|v| v.checked_add((irq / 32) as u64 * 4))
+        .ok_or("PLIC address overflow")?;
+    let enable_addr = base
+        .checked_add(enable_offset)
+        .ok_or("PLIC address overflow")?;
+    let value = read32_addr(enable_addr);
+    write32_addr(enable_addr, value | (1 << (irq % 32)));
     Ok(())
 }
 
@@ -152,10 +179,15 @@ pub fn disable(irq: u32) {
     if irq == 0 || irq >= PLIC_MAX_SOURCES {
         return;
     }
-    let enable_word =
-        PLIC_ENABLE_OFFSET + context as u64 * PLIC_ENABLE_CONTEXT_STRIDE + (irq / 32) as u64 * 4;
-    let value = read32(base, enable_word);
-    write32(base, enable_word, value & !(1 << (irq % 32)));
+    let Some(enable_addr) = PLIC_ENABLE_OFFSET
+        .checked_add(context as u64 * PLIC_ENABLE_CONTEXT_STRIDE)
+        .and_then(|v| v.checked_add((irq / 32) as u64 * 4))
+        .and_then(|v| base.checked_add(v))
+    else {
+        return;
+    };
+    let value = read32_addr(enable_addr);
+    write32_addr(enable_addr, value & !(1 << (irq % 32)));
 }
 
 /// Register the handler invoked for `irq`.
@@ -167,12 +199,17 @@ pub fn register_handler(irq: u32, handler: IrqHandler, context: usize) -> Result
     if irq == 0 || irq >= PLIC_MAX_SOURCES {
         return Err("PLIC source out of range");
     }
-    HANDLERS[irq as usize]
+    let slot = irq as usize;
+    // Publish the context before the handler pointer: a dispatcher that
+    // observes the new handler must also observe its matching context.
+    let previous_context = HANDLER_CONTEXTS[slot].swap(context, Ordering::AcqRel);
+    if HANDLERS[slot]
         .compare_exchange(0, handler as usize, Ordering::AcqRel, Ordering::Acquire)
-        .map_err(|_| "PLIC handler already registered")?;
-    // The source must not be enabled yet, so no dispatcher can observe
-    // the handler before its context is published.
-    HANDLER_CONTEXTS[irq as usize].store(context, Ordering::Release);
+        .is_err()
+    {
+        HANDLER_CONTEXTS[slot].store(previous_context, Ordering::Release);
+        return Err("PLIC handler already registered");
+    }
     Ok(())
 }
 
@@ -191,8 +228,7 @@ pub fn unregister_handler(irq: u32) {
 pub fn claim() -> Option<u32> {
     let base = base()?;
     let context = context()?;
-    let address =
-        base + PLIC_CONTEXT_OFFSET + context as u64 * PLIC_CONTEXT_STRIDE + PLIC_CONTEXT_CLAIM;
+    let address = context_address(base, context, PLIC_CONTEXT_CLAIM)?;
     let irq = read32_addr(address);
     (irq != 0).then_some(irq)
 }
@@ -202,9 +238,9 @@ pub fn complete(irq: u32) {
     let (Some(base), Some(context)) = (base(), context()) else {
         return;
     };
-    let address =
-        base + PLIC_CONTEXT_OFFSET + context as u64 * PLIC_CONTEXT_STRIDE + PLIC_CONTEXT_CLAIM;
-    write32_addr(address, irq);
+    if let Some(address) = context_address(base, context, PLIC_CONTEXT_CLAIM) {
+        write32_addr(address, irq);
+    }
 }
 
 /// Service all currently pending sources; returns the number serviced.
@@ -252,18 +288,15 @@ fn base() -> Option<u64> {
     (value != 0).then_some(value)
 }
 
-fn read32(base: u64, offset: u64) -> u32 {
-    read32_addr(base + offset)
-}
-
-fn write32(base: u64, offset: u64, value: u32) {
-    write32_addr(base + offset, value);
-}
-
 fn read32_addr(address: u64) -> u32 {
-    unsafe { core::ptr::read_volatile(address as *const u32) }
+    let value = unsafe { core::ptr::read_volatile(address as *const u32) };
+    // Order the MMIO load before subsequent handler/claim processing.
+    core::sync::atomic::fence(Ordering::SeqCst);
+    value
 }
 
 fn write32_addr(address: u64, value: u32) {
+    // Publish prior memory writes before the device-visible store.
+    core::sync::atomic::fence(Ordering::SeqCst);
     unsafe { core::ptr::write_volatile(address as *mut u32, value) }
 }

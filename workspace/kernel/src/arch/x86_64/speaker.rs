@@ -125,14 +125,12 @@ fn pit_busy_wait(ms: u32) {
         return;
     }
     // PIT one-shot: count = microseconds * PIT_FREQ / 1_000_000
-    // For large waits, split into chunks of ~50ms (PIT 16-bit max count ~54ms)
-    let chunk_ms = core::cmp::min(ms, 50);
-    let chunks = (ms + chunk_ms - 1) / chunk_ms;
-
-    for _ in 0..chunks {
-        let wait_ms = core::cmp::min(chunk_ms, ms);
-        let count = (PIT_FREQ * wait_ms) / 1000;
-        let count = count.min(0xFFFF) as u16;
+    // Split into chunks of <=50ms (PIT 16-bit max count ~54ms) and wait for
+    // exactly the requested total duration.
+    let mut remaining = ms;
+    while remaining > 0 {
+        let wait_ms = core::cmp::min(remaining, 50);
+        let count = ((PIT_FREQ * wait_ms) / 1000).min(0xFFFF) as u16;
 
         unsafe {
             // Gate LOW => disable counting
@@ -155,6 +153,7 @@ fn pit_busy_wait(ms: u32) {
                 core::hint::spin_loop();
             }
         }
+        remaining -= wait_ms;
     }
 }
 
@@ -311,17 +310,19 @@ pub const END: u32 = 0xFFFF; // end of sequence
 /// # Safety
 /// `notes` and `durs` must remain valid until playback completes.
 pub unsafe fn music_start(notes: &[u32], durs: &[u32], tempo_bpm: u32) {
-    if notes.is_empty() || durs.is_empty() {
+    if notes.is_empty() || durs.len() < notes.len() || tempo_bpm == 0 {
         return;
     }
     // Tempo: quarter note duration in ms = 60000 / bpm
     // Multiply by 100 for precision: 6_000_000 / bpm
     let quarter_ms = 6_000_000u32 / tempo_bpm;
-    TEMPO.store((quarter_ms / 100) as u16, Ordering::Relaxed);
+    let tempo = (quarter_ms / 100).clamp(1, u16::MAX as u32);
+    TEMPO.store(tempo as u16, Ordering::Relaxed);
 
     NOTE_SEQ_PTR = notes.as_ptr();
     NOTE_DUR_PTR = durs.as_ptr();
-    NOTE_TOTAL.store(notes.len() as u32, Ordering::Relaxed);
+    let notes_len = notes.len().min(u32::MAX as usize) as u32;
+    NOTE_TOTAL.store(notes_len, Ordering::Relaxed);
     NOTE_INDEX.store(0, Ordering::Relaxed);
     MUSIC_PLAYING.store(true, Ordering::SeqCst);
 

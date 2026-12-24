@@ -103,7 +103,7 @@ const PHYS_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 ///
 /// Handles 1 GiB (PDPT) and 2 MiB (PD) huge pages: stop descending once a
 /// huge-page entry is found with USER_ACCESSIBLE.
-fn check_user_mapping(vaddr: u64) -> Result<(), &'static str> {
+fn check_user_mapping(vaddr: u64) -> Result<u64, &'static str> {
     let hhdm = crate::memory::hhdm_offset();
 
     // == PML4 ==================================================================
@@ -139,7 +139,7 @@ fn check_user_mapping(vaddr: u64) -> Result<(), &'static str> {
     }
     // Huge page 1 GiB no need to descend further
     if fp.contains(PageTableFlags::HUGE_PAGE) {
-        return Ok(());
+        return Ok(pdpt_e);
     }
 
     // == PD ==================================================================
@@ -158,7 +158,7 @@ fn check_user_mapping(vaddr: u64) -> Result<(), &'static str> {
     }
     // Huge page 2 Mo pas besoin de descendre plus loin
     if fd.contains(PageTableFlags::HUGE_PAGE) {
-        return Ok(());
+        return Ok(pd_e);
     }
 
     // == PT ==================================================================
@@ -176,7 +176,7 @@ fn check_user_mapping(vaddr: u64) -> Result<(), &'static str> {
         return Err("PT (page 4 KiB): bit USER_ACCESSIBLE missing");
     }
 
-    Ok(())
+    Ok(pt_e)
 }
 
 //  Main validation routine ===============================================================
@@ -366,9 +366,26 @@ pub fn validate_ring3_state(target_rip: u64, target_rsp: u64, cs: u16, ss: u16) 
     // which will be the first used during a push) are accessible from
     // Ring 3 at all levels of the paged hierarchy.
 
+    // User addresses must be in the low canonical half.
+    const USER_ADDR_LIMIT: u64 = 0x0000_8000_0000_0000;
+    if target_rip >= USER_ADDR_LIMIT || target_rsp >= USER_ADDR_LIMIT {
+        panic!(
+            "[validate_ring3] non-canonical or kernel address: RIP={:#x} RSP={:#x}",
+            target_rip, target_rsp
+        );
+    }
+
     // -- RIP ------------------------------------------------------------------
     match check_user_mapping(target_rip) {
-        Ok(()) => {
+        Ok(leaf) => {
+            // Bit 63 = NX. Instruction fetch from an NX page would fault
+            // immediately in Ring 3.
+            if leaf & (1u64 << 63) != 0 {
+                panic!(
+                    "[validate_ring3] Pagination RIP {:#x} is mapped NO_EXECUTE",
+                    target_rip
+                );
+            }
             crate::serial_force_println!(
                 "[validate_ring3] Pagination RIP OK : {:#x} USER_ACCESSIBLE \
                  on 4 levels (PML4 -> PDPT -> PD -> PT)",
@@ -393,7 +410,7 @@ pub fn validate_ring3_state(target_rip: u64, target_rsp: u64, cs: u16, ss: u16) 
     // PUSH will access the previous page (RSP - 8). We check both.
     for &probe in &[target_rsp, target_rsp.wrapping_sub(8)] {
         match check_user_mapping(probe) {
-            Ok(()) => {
+            Ok(_) => {
                 crate::serial_force_println!(
                     "[validate_ring3] Pagination RSP OK : page de {:#x} USER_ACCESSIBLE",
                     probe,
@@ -443,10 +460,12 @@ pub fn validate_ring3_state(target_rip: u64, target_rsp: u64, cs: u16, ss: u16) 
         );
     }
 
-    // Verify rsp0 via our TSS abstraction (TSS::privilege_stack_table[0]) since the CPU would load rsp0 from there on exception.
+    // Verify rsp0 via our TSS abstraction since the CPU loads rsp0 from
+    // there on exception; use the raw reader to avoid aliasing TSS writes.
     let cpu_index = crate::arch::x86_64::percpu::current_cpu_index();
-    let tss = crate::arch::x86_64::tss::tss_for(cpu_index);
-    let rsp0 = tss.privilege_stack_table[0].as_u64();
+    let rsp0 = crate::arch::x86_64::tss::kernel_stack_for(cpu_index)
+        .map(|addr| addr.as_u64())
+        .unwrap_or(0);
     let loaded_tss = crate::arch::x86_64::tss::loaded_tss_info();
 
     if rsp0 == 0 {
