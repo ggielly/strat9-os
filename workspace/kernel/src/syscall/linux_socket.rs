@@ -1244,6 +1244,80 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, _flags: u64) -> Result<u64, SyscallErr
     }
 }
 
+fn write_mmsg_len(base: u64, len: u64) -> Result<(), SyscallError> {
+    let ptr = base.checked_add(56).ok_or(SyscallError::Fault)?;
+    let n = u32::try_from(len).unwrap_or(u32::MAX);
+    UserSliceWrite::new(ptr, 4)?.copy_from(&n.to_ne_bytes());
+    Ok(())
+}
+
+pub fn sys_sendmmsg(fd: u64, msgvec: u64, vlen: u32, flags: u32) -> Result<u64, SyscallError> {
+    if vlen == 0 {
+        return Ok(0);
+    }
+    if vlen > 1024 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let mut sent = 0u64;
+    for i in 0..vlen {
+        let base = msgvec
+            .checked_add((i as u64).checked_mul(64).ok_or(SyscallError::Fault)?)
+            .ok_or(SyscallError::Fault)?;
+        match sys_sendmsg(fd, base, flags as u64) {
+            Ok(n) => {
+                write_mmsg_len(base, n)?;
+                sent += 1;
+            }
+            Err(e) => {
+                if sent == 0 {
+                    return Err(e);
+                }
+                break;
+            }
+        }
+    }
+    Ok(sent)
+}
+
+pub fn sys_recvmmsg(
+    fd: u64,
+    msgvec: u64,
+    vlen: u32,
+    flags: u32,
+    _timeout_ptr: u64,
+) -> Result<u64, SyscallError> {
+    const MSG_WAITFORONE: u32 = 0x10000;
+    if vlen == 0 {
+        return Ok(0);
+    }
+    if vlen > 1024 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let mut count = 0u64;
+    let mut call_flags = flags;
+    for i in 0..vlen {
+        let base = msgvec
+            .checked_add((i as u64).checked_mul(64).ok_or(SyscallError::Fault)?)
+            .ok_or(SyscallError::Fault)?;
+        match sys_recvmsg(fd, base, call_flags as u64) {
+            Ok(n) => {
+                write_mmsg_len(base, n)?;
+                count += 1;
+                if flags & MSG_WAITFORONE != 0 {
+                    call_flags |= 0x40; // MSG_DONTWAIT for subsequent messages
+                }
+            }
+            Err(e) => {
+                if count == 0 {
+                    return Err(e);
+                }
+                break;
+            }
+        }
+    }
+    Ok(count)
+}
+
 // ── epoll ────────────────────────────────────────────────────────────────────
 
 fn read_epoll_event(ptr: u64) -> Result<(u32, u64), SyscallError> {

@@ -1351,10 +1351,7 @@ fn load_segment(
 
     // Calculate page-aligned mapping
     let page_start = vaddr & !0xFFF;
-    let page_end = end
-        .checked_add(0xFFF)
-        .ok_or("PT_LOAD end page overflow")?
-        & !0xFFF;
+    let page_end = end.checked_add(0xFFF).ok_or("PT_LOAD end page overflow")? & !0xFFF;
     let page_count = ((page_end - page_start) / 4096) as usize;
 
     // Map writable during copy, then restore final ELF flags.
@@ -1943,12 +1940,16 @@ fn push_auxv(
     tag: u64,
     val: u64,
 ) -> Result<(), &'static str> {
-    *sp = sp.checked_sub(8).ok_or("User stack overflow during boot stack setup")?;
+    *sp = sp
+        .checked_sub(8)
+        .ok_or("User stack overflow during boot stack setup")?;
     if *sp < stack_base {
         return Err("User stack overflow during boot stack setup");
     }
     write_user_u64(user_as, *sp, val)?;
-    *sp = sp.checked_sub(8).ok_or("User stack overflow during boot stack setup")?;
+    *sp = sp
+        .checked_sub(8)
+        .ok_or("User stack overflow during boot stack setup")?;
     if *sp < stack_base {
         return Err("User stack overflow during boot stack setup");
     }
@@ -2258,9 +2259,7 @@ fn setup_tls_block(
         .map(|v| v & !(tls_align - 1))
         .filter(|&v| v <= 16 * 1024 * 1024)
         .ok_or("PT_TLS size too large")?;
-    let total_size = aligned_memsz
-        .checked_add(8)
-        .ok_or("PT_TLS size overflow")?;
+    let total_size = aligned_memsz.checked_add(8).ok_or("PT_TLS size overflow")?;
     let n_tls_pages = total_size.div_ceil(4096) as usize;
     let tls_flags = VmaFlags {
         readable: true,
@@ -2440,6 +2439,7 @@ fn build_ring3_task(params: Ring3TaskParams<'_>) -> Result<Arc<Task>, &'static s
         blocked_signals: super::signal::SignalSet::new(),
         irq_signal_delivery_blocked: core::sync::atomic::AtomicBool::new(false),
         cleanup_on_drop: core::sync::atomic::AtomicBool::new(false),
+        rseq_ptr: core::sync::atomic::AtomicU64::new(0),
         signal_stack: SyncUnsafeCell::new(None),
         itimers: super::timer::ITimers::new(),
         wake_pending: core::sync::atomic::AtomicBool::new(false),
