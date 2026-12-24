@@ -860,6 +860,18 @@ impl Client {
         None
     }
 
+    /// Ask the server to change the pointer shape (`SET_CURSOR_SHAPE`).
+    ///
+    /// Fire-and-forget: sends the request with object id 0 and returns `true`
+    /// when the frame left the port. The server `ACK`/`ERROR` reply is ignored
+    /// by the main event loop. The shape is bounded by the protocol encoder
+    /// (`CURSOR_SHAPE_DEFAULT..=CURSOR_SHAPE_MAX`): an invalid shape fails
+    /// encoding and returns `false`.
+    pub fn set_cursor_shape(&mut self, shape: u32) -> bool {
+        self.request(Opcode::SET_CURSOR_SHAPE, 0, &Body::SetCursorShape { shape })
+            .is_some()
+    }
+
     /// Commit `buffer` to `surface`.
     ///
     /// `full` requests `FULL_DAMAGE` and ignores `damage`; otherwise `damage`
@@ -1416,10 +1428,10 @@ mod tests {
     use super::*;
     use std::vec::Vec;
     use vasistas_protocol::{
-        InputRecord, INPUT_EVENT_FOCUS_GAINED, INPUT_EVENT_FOCUS_LOST, INPUT_EVENT_KEY,
-        INPUT_EVENT_POINTER_BUTTON, INPUT_EVENT_POINTER_MOTION, INPUT_EVENT_TEXT,
-        INPUT_FLAG_ABSOLUTE, INPUT_RESET_RESYNC, INPUT_RESET_SERVICE_CHANGED, INPUT_TEXT_LEN,
-        MAX_INPUT_RECORDS,
+        InputRecord, CURSOR_SHAPE_DEFAULT, CURSOR_SHAPE_MAX, INPUT_EVENT_FOCUS_GAINED,
+        INPUT_EVENT_FOCUS_LOST, INPUT_EVENT_KEY, INPUT_EVENT_POINTER_BUTTON,
+        INPUT_EVENT_POINTER_MOTION, INPUT_EVENT_TEXT, INPUT_FLAG_ABSOLUTE, INPUT_RESET_RESYNC,
+        INPUT_RESET_SERVICE_CHANGED, INPUT_TEXT_LEN, MAX_INPUT_RECORDS,
     };
 
     fn frame(opcode: Opcode, object_id: u64, request_id: u64, body: &Body<'_>) -> Vec<u8> {
@@ -1489,6 +1501,35 @@ mod tests {
             Body::decode(header.opcode, header.object_id, body).unwrap(),
             Body::ImportResult { status: IMPORT_OK }
         );
+    }
+
+    #[test]
+    fn set_cursor_shape_frame_encodes_valid_range_only() {
+        for shape in CURSOR_SHAPE_DEFAULT..=CURSOR_SHAPE_MAX {
+            let message = frame(
+                Opcode::SET_CURSOR_SHAPE,
+                0,
+                3,
+                &Body::SetCursorShape { shape },
+            );
+            let (header, body) = Header::decode_message(&message).unwrap();
+            assert_eq!(header.opcode, Opcode::SET_CURSOR_SHAPE.value());
+            assert_eq!(header.object_id, 0);
+            assert_eq!(
+                Body::decode(header.opcode, header.object_id, body).unwrap(),
+                Body::SetCursorShape { shape }
+            );
+        }
+        assert!(encode_message(
+            Opcode::SET_CURSOR_SHAPE,
+            0,
+            3,
+            &Body::SetCursorShape {
+                shape: CURSOR_SHAPE_MAX + 1,
+            },
+            &mut [0u8; MAX_MESSAGE],
+        )
+        .is_none());
     }
 
     #[test]

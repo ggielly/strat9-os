@@ -68,7 +68,11 @@
 #![cfg_attr(not(test), no_std)]
 #![cfg_attr(not(test), no_main)]
 
+mod cursor_assets;
+
 use core::{fmt::Write as _, panic::PanicInfo, slice};
+
+use cursor_assets::{CURSOR_COUNT, CURSOR_HOTSPOTS, CURSOR_SHAPES};
 
 use input_client::{Client as InputClient, Poll};
 use input_protocol::{
@@ -154,79 +158,6 @@ const RESCUE_RESERVE_BYTES: u64 = 32 * 1024 * 1024;
 /// Smallest pixel budget offered to the core (A.6).
 const MIN_GLOBAL_BUDGET_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Click point of each [`CURSOR_SHAPES`] entry, in the shape's pixel grid.
-///
-/// Like SerenityOS `CursorParams`, the logical pointer position is the hotspot
-/// and the painted shape is offset by it. 0: AIX `left_ptr` tip at table
-/// `(1, 1)` (the glyph has a one-pixel margin); 1: text caret bar at column 7,
-/// first drawn row 1; 2: hand fingertip at row 0/1, column 6.
-const CURSOR_HOTSPOTS: [(i32, i32); 3] = [(1, 1), (7, 1), (6, 0)];
-
-/// Software cursor, one byte per pixel: `0` transparent, `1` black border,
-/// `2` white fill. One 16x16 table per A.3.1 shape: 0 default arrow, 1 text
-/// caret, 2 pointer hand. The click point of each table is in
-/// [`CURSOR_HOTSPOTS`].
-const CURSOR_SHAPES: [[[u8; 16]; 16]; 3] = [
-    // 0: AIX X11 `left_ptr` (cursor font glyph 68 + mask 69): black core,
-    // white outline. The glyph has a one-pixel margin, so the tip is at (1,1).
-    [
-        [2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-        [2, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-        [2, 1, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-        [2, 1, 1, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-        [2, 1, 1, 1, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-        [2, 1, 1, 1, 1, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-        [2, 1, 1, 1, 1, 1, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0],
-        [2, 1, 1, 1, 1, 1, 1, 1, 2, 0, 0, 0, 0, 0, 0, 0],
-        [2, 1, 1, 1, 1, 1, 1, 1, 1, 2, 0, 0, 0, 0, 0, 0],
-        [2, 1, 1, 1, 1, 1, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0],
-        [2, 1, 1, 2, 1, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-        [2, 1, 2, 0, 2, 1, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0],
-        [2, 2, 0, 0, 2, 1, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 0, 2, 1, 1, 2, 0, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 0, 2, 1, 1, 2, 0, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 0, 0, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0],
-    ],
-    // 1: text caret, thin vertical bar.
-    [
-        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 0, 0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 0, 0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 0, 0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 0, 0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 0, 0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 0, 0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 0, 0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 0, 0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 0, 0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 0, 0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 0, 0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 0, 0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 0, 0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 0, 0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-    ],
-    // 2: pointer hand, simple silhouette.
-    [
-        [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 1, 1, 1, 2, 1, 1, 1, 0, 0, 0, 0, 0, 0],
-        [0, 0, 1, 2, 2, 2, 2, 2, 2, 1, 0, 0, 0, 0, 0, 0],
-        [0, 0, 1, 2, 2, 2, 2, 2, 2, 2, 1, 0, 0, 0, 0, 0],
-        [0, 1, 2, 2, 2, 2, 2, 2, 2, 2, 1, 0, 0, 0, 0, 0],
-        [0, 1, 2, 2, 2, 2, 2, 2, 2, 2, 1, 0, 0, 0, 0, 0],
-        [0, 1, 2, 2, 2, 2, 2, 2, 2, 2, 1, 0, 0, 0, 0, 0],
-        [0, 1, 2, 2, 2, 2, 2, 2, 2, 1, 0, 0, 0, 0, 0, 0],
-        [0, 0, 1, 2, 2, 1, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0],
-        [0, 0, 1, 2, 2, 1, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0],
-        [0, 0, 1, 1, 1, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-    ],
-];
-
 const PROT_NONE: usize = 0;
 const PROT_READ_WRITE: usize = 3;
 const MAP_SHARED: usize = 1;
@@ -260,7 +191,7 @@ struct DisplayBackend {
     /// Pointer hotspot, in screen space. Starts at the screen centre.
     cursor_x: u32,
     cursor_y: u32,
-    /// Selected A.3.1 cursor shape (`0..=2`).
+    /// Selected A.3.1 cursor shape (`0..CURSOR_COUNT`).
     cursor_shape: u32,
     /// Set once the cursor has been painted over the framebuffer.
     cursor_drawn: bool,
@@ -309,7 +240,8 @@ impl DisplayBackend {
     /// the top/left edge without underflow; the result is then clamped to the
     /// screen and only then cast to `u32`.
     fn cursor_origin(&self) -> (u32, u32) {
-        let (hotspot_x, hotspot_y) = CURSOR_HOTSPOTS[self.cursor_shape.min(2) as usize];
+        let (hotspot_x, hotspot_y) =
+            CURSOR_HOTSPOTS[self.cursor_shape.min(CURSOR_COUNT as u32 - 1) as usize];
         let x = self.cursor_x as i32 - hotspot_x;
         let y = self.cursor_y as i32 - hotspot_y;
         let x = x.max(0) as u32;
@@ -438,7 +370,7 @@ impl DisplayBackend {
         debug_assert_eq!(self.cursor_rect(), Some(rect));
         let stride = self.screen.stride as usize;
         let (x, y) = self.cursor_origin();
-        let shape = &CURSOR_SHAPES[self.cursor_shape.min(2) as usize];
+        let shape = &CURSOR_SHAPES[self.cursor_shape.min(CURSOR_COUNT as u32 - 1) as usize];
         for row in rect.y..(rect.y as u32 + rect.h) as i32 {
             let shape = &shape[(row as u32 - y) as usize];
             for col in rect.x..(rect.x as u32 + rect.w) as i32 {
@@ -913,9 +845,9 @@ impl Backend for DisplayBackend {
     }
 
     fn set_cursor_shape(&mut self, shape: u32) {
-        // The protocol decoder only accepts 0..=2; clamp anyway so a future
+        // The protocol decoder only accepts 0..=6; clamp anyway so a future
         // caller can never index `CURSOR_SHAPES` out of bounds.
-        let shape = shape.min(2);
+        let shape = shape.min(CURSOR_COUNT as u32 - 1);
         if shape == self.cursor_shape {
             return;
         }

@@ -35,6 +35,7 @@ extern crate std;
 
 pub mod cde;
 pub mod cde_assets;
+pub mod cursor_assets;
 pub mod serenity;
 mod text;
 pub mod win95;
@@ -1446,6 +1447,28 @@ mod tests {
         assert!(Cde.menubar_label_at(frame, &labels, 10, 10).is_none());
         let mut t = Buf::new(400, 300);
         Cde.paint_menubar_active(&mut t, frame, &labels, Some(0));
+    }
+
+    #[test]
+    fn cursor_assets_have_pixels_and_valid_hotspots() {
+        let tables: [&[[u8; 16]; 16]; 8] = [
+            &cursor_assets::CURSOR_ARROW,
+            &cursor_assets::CURSOR_IBEAM,
+            &cursor_assets::CURSOR_WAIT,
+            &cursor_assets::CURSOR_HAND,
+            &cursor_assets::CURSOR_RESIZE_H,
+            &cursor_assets::CURSOR_RESIZE_V,
+            &cursor_assets::CURSOR_RESIZE_NWSE,
+            &cursor_assets::CURSOR_RESIZE_NESW,
+        ];
+        for table in tables {
+            assert!(table.iter().flatten().any(|&style| style != 0));
+            assert!(table.iter().flatten().all(|&style| style <= 2));
+        }
+        assert_eq!(cursor_assets::CURSOR_HOTSPOTS.len(), tables.len());
+        for &(x, y) in &cursor_assets::CURSOR_HOTSPOTS {
+            assert!((0..16).contains(&x) && (0..16).contains(&y));
+        }
     }
 
     #[test]
