@@ -870,6 +870,25 @@ pub fn create_background_stdin() -> Arc<OpenFile> {
 }
 
 /// Create a pipe, returning (read_fd, write_fd).
+/// Duplicate data between two pipe ends for io_uring TEE.
+///
+/// Returns `None` when either file is not a PipeScheme handle (Linux TEE only
+/// supports pipes). The source bytes remain in the source pipe.
+pub(crate) fn pipe_tee_files(
+    in_file: &OpenFile,
+    out_file: &OpenFile,
+    len: usize,
+) -> Option<Result<usize, SyscallError>> {
+    let pipe_scheme = get_pipe_scheme();
+    let dyn_scheme: DynScheme = pipe_scheme.clone() as DynScheme;
+    if !Arc::ptr_eq(in_file.scheme(), &dyn_scheme)
+        || !Arc::ptr_eq(out_file.scheme(), &dyn_scheme)
+    {
+        return None;
+    }
+    Some(pipe_scheme.tee(in_file.file_id(), out_file.file_id(), len))
+}
+
 pub fn pipe() -> Result<(u32, u32), SyscallError> {
     let pipe_scheme = get_pipe_scheme();
     let (base_id, _pipe) = pipe_scheme.try_create_pipe()?;

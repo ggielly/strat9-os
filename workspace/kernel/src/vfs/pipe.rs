@@ -341,6 +341,79 @@ impl PipeScheme {
     fn is_read_end(file_id: u64) -> bool {
         file_id & 1 == 0
     }
+
+    /// Linux `tee(2)` for two pipes: duplicate up to `len` bytes from the
+    /// source pipe into the destination pipe without consuming the source.
+    pub(crate) fn tee(
+        &self,
+        file_id_in: u64,
+        file_id_out: u64,
+        len: usize,
+    ) -> Result<usize, SyscallError> {
+        if len == 0 {
+            return Ok(0);
+        }
+        if !Self::is_read_end(file_id_in) || Self::is_read_end(file_id_out) {
+            return Err(SyscallError::InvalidArgument);
+        }
+        let src_base = file_id_in & !1;
+        let dst_base = file_id_out & !1;
+        if src_base == dst_base {
+            return Err(SyscallError::InvalidArgument);
+        }
+        let src = self.get_pipe(file_id_in)?;
+        let dst = self.get_pipe(file_id_out)?;
+        let copied = if src_base < dst_base {
+            let mut src_inner = src.inner.lock();
+            let mut dst_inner = dst.inner.lock();
+            tee_copy(&mut src_inner, &mut dst_inner, len)?
+        } else {
+            let mut dst_inner = dst.inner.lock();
+            let mut src_inner = src.inner.lock();
+            tee_copy(&mut src_inner, &mut dst_inner, len)?
+        };
+        if copied > 0 {
+            dst.readers.wake_one();
+        }
+        Ok(copied)
+    }
+}
+
+fn tee_copy(
+    src: &mut PipeInner,
+    dst: &mut PipeInner,
+    len: usize,
+) -> Result<usize, SyscallError> {
+    if dst.read_closed {
+        return Err(SyscallError::Pipe);
+    }
+    let available = src.available_read();
+    if available == 0 {
+        if src.write_closed {
+            return Ok(0);
+        }
+        return Err(SyscallError::Again);
+    }
+    let count = core::cmp::min(len, core::cmp::min(available, dst.available_write()));
+    if count == 0 {
+        return Err(SyscallError::Again);
+    }
+    let mut remaining = count;
+    let mut src_pos = src.read_pos;
+    let mut dst_pos = dst.write_pos;
+    while remaining > 0 {
+        let step = remaining
+            .min(PIPE_BUF_SIZE - src_pos)
+            .min(PIPE_BUF_SIZE - dst_pos);
+        dst.buf[dst_pos..dst_pos + step]
+            .copy_from_slice(&src.buf[src_pos..src_pos + step]);
+        src_pos = (src_pos + step) % PIPE_BUF_SIZE;
+        dst_pos = (dst_pos + step) % PIPE_BUF_SIZE;
+        remaining -= step;
+    }
+    dst.write_pos = dst_pos;
+    dst.len += count;
+    Ok(count)
 }
 
 impl Scheme for PipeScheme {

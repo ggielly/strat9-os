@@ -438,6 +438,201 @@ fn parse_timeout_ns(ptr: u64) -> Result<u64, SyscallError> {
         .saturating_add(nsec as u64))
 }
 
+fn resolve_fixed_file(ring: &LinuxIoUring, index: u32) -> Option<u32> {
+    match ring
+        .registered_files
+        .lock()
+        .get(index as usize)
+        .copied()
+    {
+        Some(fd) if fd >= 0 => Some(fd as u32),
+        _ => None,
+    }
+}
+
+fn fd_exists(fd: u32) -> bool {
+    current_task_clone()
+        .map(|task| task.process.fd_table.lock().contains(fd))
+        .unwrap_or(false)
+}
+
+fn do_fallocate(sqe: &crate::async_io::ops::AsyncSqe) -> Attempt {
+    if sqe.op_flags != 0 {
+        return Attempt::Done(errno_i32(SyscallError::NotSupported));
+    }
+    let Some(end) = sqe.off.checked_add(sqe.len as u64) else {
+        return Attempt::Done(errno_i32(SyscallError::InvalidArgument));
+    };
+    if end == 0 {
+        return Attempt::Done(0);
+    }
+    let current = match vfs::fsize(sqe.fd) {
+        Ok(size) => size,
+        Err(err) => return Attempt::Done(errno_i32(err)),
+    };
+    if current >= end {
+        return Attempt::Done(0);
+    }
+    match vfs::ftruncate(sqe.fd, end) {
+        Ok(()) => Attempt::Done(0),
+        Err(err) => Attempt::Done(errno_i32(err)),
+    }
+}
+
+fn splice_fds(
+    fd_in: u32,
+    fd_out: u32,
+    off_in: u64,
+    off_out: u64,
+    len: usize,
+) -> Result<u64, SyscallError> {
+    if len == 0 {
+        return Ok(0);
+    }
+    let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    let in_file = { task.process.fd_table.lock().get(fd_in)? };
+    let out_file = { task.process.fd_table.lock().get(fd_out)? };
+    let mut buf = [0u8; 4096];
+    let mut total = 0usize;
+    while total < len {
+        let want = core::cmp::min(buf.len(), len - total);
+        let n = if off_in == u64::MAX {
+            in_file.read(&mut buf[..want])?
+        } else {
+            in_file.pread(off_in.saturating_add(total as u64), &mut buf[..want])?
+        };
+        if n == 0 {
+            break;
+        }
+        let mut written = 0usize;
+        while written < n {
+            let w = if off_out == u64::MAX {
+                out_file.write(&buf[written..n])?
+            } else {
+                out_file.pwrite(
+                    off_out.saturating_add((total + written) as u64),
+                    &buf[written..n],
+                )?
+            };
+            if w == 0 {
+                return Ok(total as u64);
+            }
+            written += w;
+        }
+        total += written;
+        if n < want {
+            break;
+        }
+    }
+    Ok(total as u64)
+}
+
+fn do_splice(
+    ring: &LinuxIoUring,
+    sqe: &crate::async_io::ops::AsyncSqe,
+) -> Attempt {
+    let fd_in = if sqe.op_flags & uring::SPLICE_F_FD_IN_FIXED != 0 {
+        match resolve_fixed_file(ring, sqe.splice_fd_in) {
+            Some(fd) => fd,
+            None => return Attempt::Done(errno_i32(SyscallError::BadHandle)),
+        }
+    } else {
+        sqe.splice_fd_in
+    };
+    attempt(splice_fds(
+        fd_in,
+        sqe.fd,
+        sqe.addr,
+        sqe.off,
+        sqe.len as usize,
+    ))
+}
+
+fn do_tee(ring: &LinuxIoUring, sqe: &crate::async_io::ops::AsyncSqe) -> Attempt {
+    let task = match current_task_clone() {
+        Some(task) => task,
+        None => return Attempt::Done(errno_i32(SyscallError::PermissionDenied)),
+    };
+    let fd_in = if sqe.op_flags & uring::SPLICE_F_FD_IN_FIXED != 0 {
+        match resolve_fixed_file(ring, sqe.splice_fd_in) {
+            Some(fd) => fd,
+            None => return Attempt::Done(errno_i32(SyscallError::BadHandle)),
+        }
+    } else {
+        sqe.splice_fd_in
+    };
+    let in_file = match task.process.fd_table.lock().get(fd_in) {
+        Ok(file) => file,
+        Err(err) => return Attempt::Done(errno_i32(err)),
+    };
+    let out_file = match task.process.fd_table.lock().get(sqe.fd) {
+        Ok(file) => file,
+        Err(err) => return Attempt::Done(errno_i32(err)),
+    };
+    match crate::vfs::pipe_tee_files(&in_file, &out_file, sqe.len as usize) {
+        Some(Ok(n)) => Attempt::Done(n.min(i32::MAX as usize) as i32),
+        Some(Err(SyscallError::Again)) => Attempt::WouldBlock,
+        Some(Err(err)) => Attempt::Done(errno_i32(err)),
+        None => Attempt::Done(errno_i32(SyscallError::InvalidArgument)),
+    }
+}
+
+fn apply_files_update(
+    ring: &LinuxIoUring,
+    offset: u32,
+    fds_ptr: u64,
+    nr_args: u32,
+) -> Result<(), SyscallError> {
+    if nr_args == 0 {
+        return Ok(());
+    }
+    if nr_args > MAX_REGISTER_ENTRIES || fds_ptr == 0 {
+        return Err(if fds_ptr == 0 {
+            SyscallError::Fault
+        } else {
+            SyscallError::InvalidArgument
+        });
+    }
+    let end = (offset as usize)
+        .checked_add(nr_args as usize)
+        .ok_or(SyscallError::InvalidArgument)?;
+    if end > ring.registered_files.lock().len() {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    let mut updates = Vec::new();
+    updates
+        .try_reserve(nr_args as usize)
+        .map_err(|_| SyscallError::OutOfMemory)?;
+    for i in 0..nr_args {
+        let p = fds_ptr
+            .checked_add(i as u64 * 4)
+            .ok_or(SyscallError::Fault)?;
+        let raw = UserSliceRead::new(p, 4)?.read_to_vec()?;
+        let fd = i32::from_le_bytes(raw[0..4].try_into().unwrap());
+        if fd == uring::IORING_REGISTER_FILES_SKIP || fd == -1 {
+            updates.push(fd);
+        } else if fd >= 0 {
+            if !task.process.fd_table.lock().contains(fd as u32) {
+                return Err(SyscallError::BadHandle);
+            }
+            updates.push(fd);
+        } else {
+            return Err(SyscallError::InvalidArgument);
+        }
+    }
+    let mut files = ring.registered_files.lock();
+    if end > files.len() {
+        return Err(SyscallError::InvalidArgument);
+    }
+    for (i, fd) in updates.into_iter().enumerate() {
+        if fd != uring::IORING_REGISTER_FILES_SKIP {
+            files[offset as usize + i] = fd;
+        }
+    }
+    Ok(())
+}
+
 fn fixed_buffer_valid(ring: &LinuxIoUring, sqe: &crate::async_io::ops::AsyncSqe) -> bool {
     let buffers = ring.registered_buffers.lock();
     let Some(&(base, len)) = buffers.get(sqe.buf_index as usize) else {
@@ -454,7 +649,9 @@ fn fixed_buffer_valid(ring: &LinuxIoUring, sqe: &crate::async_io::ops::AsyncSqe)
 
 fn dispatch_one(ring: &LinuxIoUring, sqe: &crate::async_io::ops::AsyncSqe) -> Attempt {
     let mut effective = *sqe;
-    if effective.flags & uring::IOSQE_FIXED_FILE != 0 {
+    if effective.opcode != uring::IORING_OP_FILES_UPDATE
+        && effective.flags & uring::IOSQE_FIXED_FILE != 0
+    {
         let fixed_fd = ring
             .registered_files
             .lock()
@@ -497,6 +694,31 @@ fn dispatch_one(ring: &LinuxIoUring, sqe: &crate::async_io::ops::AsyncSqe) -> At
             }
         }
         uring::IORING_OP_POLL_REMOVE | uring::IORING_OP_TIMEOUT_REMOVE => Attempt::Done(0),
+        uring::IORING_OP_SYNC_FILE_RANGE => match vfs::sys_fsync(sqe.fd) {
+            Ok(_) => Attempt::Done(0),
+            Err(e) => Attempt::Done(errno_i32(e)),
+        },
+        uring::IORING_OP_FALLOCATE => do_fallocate(sqe),
+        uring::IORING_OP_FILES_UPDATE => {
+            match apply_files_update(ring, sqe.fd, sqe.addr, sqe.len) {
+                Ok(()) => Attempt::Done(0),
+                Err(e) => Attempt::Done(errno_i32(e)),
+            }
+        }
+        uring::IORING_OP_FADVISE => {
+            if fd_exists(sqe.fd) {
+                Attempt::Done(0)
+            } else {
+                Attempt::Done(errno_i32(SyscallError::BadHandle))
+            }
+        }
+        uring::IORING_OP_MADVISE => Attempt::Done(0),
+        uring::IORING_OP_SPLICE => do_splice(ring, sqe),
+        uring::IORING_OP_TEE => do_tee(ring, sqe),
+        uring::IORING_OP_SHUTDOWN => attempt(linux_socket::sys_shutdown(
+            sqe.fd as u64,
+            sqe.len as u64,
+        )),
         uring::IORING_OP_SENDMSG => {
             if readiness_blocks(sqe.fd, POLLOUT) {
                 return Attempt::WouldBlock;
@@ -1271,43 +1493,7 @@ pub fn sys_register(fd: u64, opcode: u64, arg: u64, nr_args: u64) -> Result<u64,
             if fds_ptr == 0 {
                 return Err(SyscallError::Fault);
             }
-            let end = (offset as usize)
-                .checked_add(nr_args as usize)
-                .ok_or(SyscallError::InvalidArgument)?;
-            if end > ring.registered_files.lock().len() {
-                return Err(SyscallError::InvalidArgument);
-            }
-            let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-            let mut updates = Vec::new();
-            updates
-                .try_reserve(nr_args as usize)
-                .map_err(|_| SyscallError::OutOfMemory)?;
-            for i in 0..nr_args {
-                let p = fds_ptr
-                    .checked_add(i as u64 * 4)
-                    .ok_or(SyscallError::Fault)?;
-                let raw = UserSliceRead::new(p, 4)?.read_to_vec()?;
-                let fd = i32::from_le_bytes(raw[0..4].try_into().unwrap());
-                if fd == -2 || fd == -1 {
-                    updates.push(fd);
-                } else if fd >= 0 {
-                    if !task.process.fd_table.lock().contains(fd as u32) {
-                        return Err(SyscallError::BadHandle);
-                    }
-                    updates.push(fd);
-                } else {
-                    return Err(SyscallError::InvalidArgument);
-                }
-            }
-            let mut files = ring.registered_files.lock();
-            if end > files.len() {
-                return Err(SyscallError::InvalidArgument);
-            }
-            for (i, fd) in updates.into_iter().enumerate() {
-                if fd != -2 {
-                    files[offset as usize + i] = fd;
-                }
-            }
+            apply_files_update(&ring, offset, fds_ptr, nr_args)?;
             Ok(0)
         }
         _ => Err(SyscallError::NotImplemented),

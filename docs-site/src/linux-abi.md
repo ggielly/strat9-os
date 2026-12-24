@@ -250,13 +250,24 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket/raw), `b
   Registered buffers support `IORING_OP_READ_FIXED`/`WRITE_FIXED` with bounds
   checks against the registered iovec; registered files support
   `IOSQE_FIXED_FILE`, sparse `-1` slots and `IORING_REGISTER_FILES_UPDATE`
-  (offset/reserved/fds struct, `-2` skip entries); `IOSQE_IO_DRAIN` inserts an
-  ordering barrier behind all earlier pending requests and blocks later ones
-  until the drain request completes.
+  (offset/reserved/fds struct, `-2` skip entries); `IORING_OP_FILES_UPDATE`
+  applies the same update from an SQE (`fd`=offset, `addr`=fds array, `len`=count).
+  `IOSQE_IO_DRAIN` inserts an ordering barrier behind all earlier pending
+  requests and blocks later ones until the drain request completes.
+  Additional advanced opcodes: `IORING_OP_FALLOCATE` (mode 0 extent growth via
+  file resize; other modes return `-EOPNOTSUPP`), `IORING_OP_FADVISE`
+  (validates fd, advice is a no-op), `IORING_OP_MADVISE` (no-op),
+  `IORING_OP_SYNC_FILE_RANGE` (fsync semantics), `IORING_OP_SHUTDOWN`
+  (`len` carries `how`), `IORING_OP_SPLICE` (userspace copy loop into
+  `fd`/`off`, `addr`=`splice_off_in` where `-1` uses the current file offset,
+  `len` bytes, `splice_fd_in` input fd with `SPLICE_F_FD_IN_FIXED` support;
+  other splice flags are ignored) and `IORING_OP_TEE` (pipe-to-pipe duplicate
+  without consuming the source; non-pipe handles yield `-EINVAL` and empty
+  open pipes park as `WouldBlock`).
 - **Known remaining gaps**: external network routing/interface
-  configuration inside network namespaces, and remaining io_uring advanced
-  opcodes (e.g. `IORING_OP_FILES_UPDATE`, splice/tee/fallocate) plus hardware
-  polled I/O and a dedicated SQPOLL kthread.
+  configuration inside network namespaces, hardware polled I/O, a dedicated
+  SQPOLL kthread, zero-copy/splice-flag semantics beyond the copy loop, and
+  `FALLOCATE` modes other than 0.
 
 ## Container namespace (per silo)
 
@@ -341,7 +352,8 @@ normal `[[silos.strates]]` binary.
   linked `LINK_TIMEOUT` (expiry and early-cancel paths), SQPOLL auto-submit and
   wakeup, IOPOLL `GETEVENTS` reaping, fixed buffer/file ops with
   `IOSQE_FIXED_FILE` + `REGISTER_FILES_UPDATE`, `IOSQE_IO_DRAIN` barrier and
-  `SQ_AFF` validation, network-namespace TCP/UDP loopback
+  `SQ_AFF` validation, `FILES_UPDATE` SQE op, `FALLOCATE`, `FADVISE`/`MADVISE`,
+  `SYNC_FILE_RANGE`, `SHUTDOWN`, `SPLICE` and `TEE`, network-namespace TCP/UDP loopback
   (`bind`/`listen`/`connect`/`accept`/adopt and UDP datagrams),
   cgroup-namespace `/sys/fs/cgroup` reads, path-isolation checks and writable
   limit controls with parent-limit clamping plus `/proc/self/cgroup`,
