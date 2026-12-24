@@ -63,6 +63,14 @@ const INO_FIRST: u64 = 2;
 /// kernel heap. 1 GiB is far above any legitimate in-memory use.
 const MAX_FILE_SIZE: u64 = 1 << 30;
 
+/// Total bytes of file/symlink payload allowed across the whole ramfs.
+/// Bounds aggregate memory use (many files or many `/tmp` files) instead of
+/// only checking each file independently.
+const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Hard cap on inode count (metadata memory bound against empty-file floods).
+const MAX_INODES: usize = 8192;
+
 // ========== Inode types ==============================
 
 enum RamKind {
@@ -105,9 +113,56 @@ impl RamInode {
 
 struct RamState {
     inodes: BTreeMap<u64, RamInode>,
+    /// Accounted file data and symlink target bytes.
+    data_bytes: u64,
 }
 
 impl RamState {
+    /// Payload bytes counted against `MAX_TOTAL_BYTES`.
+    fn accounted_bytes(inode: &RamInode) -> u64 {
+        match &inode.kind {
+            RamKind::File { data } => data.len() as u64,
+            RamKind::Symlink { target } => target.len() as u64,
+            RamKind::Dir { .. } => 0,
+        }
+    }
+
+    /// Reserve `bytes` of the global payload budget.
+    fn charge(&mut self, bytes: u64) -> Result<(), SyscallError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let next = self
+            .data_bytes
+            .checked_add(bytes)
+            .ok_or(SyscallError::OutOfMemory)?;
+        if next > MAX_TOTAL_BYTES {
+            return Err(SyscallError::OutOfMemory);
+        }
+        self.data_bytes = next;
+        Ok(())
+    }
+
+    /// Return `bytes` to the global payload budget.
+    fn release(&mut self, bytes: u64) {
+        self.data_bytes = self.data_bytes.saturating_sub(bytes);
+    }
+
+    /// Reject metadata growth past the inode cap.
+    fn ensure_inode_capacity(&self, adding: usize) -> Result<(), SyscallError> {
+        if self.inodes.len().saturating_add(adding) > MAX_INODES {
+            return Err(SyscallError::OutOfMemory);
+        }
+        Ok(())
+    }
+
+    /// Remove an inode from the table and release its accounted bytes.
+    fn remove_inode(&mut self, ino: u64) -> Option<RamInode> {
+        let removed = self.inodes.remove(&ino)?;
+        let bytes = Self::accounted_bytes(&removed);
+        self.release(bytes);
+        Some(removed)
+    }
     /// Performs the now ns operation.
     fn now_ns() -> u64 {
         crate::syscall::time::realtime_ns()
@@ -220,7 +275,10 @@ impl RamState {
                 rdev: 0,
             },
         );
-        RamState { inodes }
+        RamState {
+            inodes,
+            data_bytes: 0,
+        }
     }
 
     /// Resolve a relative path to its inode number.
@@ -399,6 +457,7 @@ impl RamfsScheme {
         let ino = self.alloc_ino();
         let mut st = self.state.lock();
         let now = RamState::now_ns();
+        let content_len = content.len() as u64;
         st.inodes.insert(
             ino,
             RamInode {
@@ -415,6 +474,7 @@ impl RamfsScheme {
                 rdev: 0,
             },
         );
+        st.data_bytes = st.data_bytes.saturating_add(content_len);
         if let Some(root) = st.inodes.get_mut(&INO_ROOT) {
             if let RamKind::Dir { ref mut children } = root.kind {
                 children.insert(String::from(name), ino);
@@ -444,23 +504,43 @@ impl Scheme for RamfsScheme {
                 let is_dir = st.inodes.get(&ino).map(|i| i.is_dir()).unwrap_or(false);
                 let want = RamState::required_access(flags) | if is_dir { 1 } else { 0 };
                 st.require(ino, want)?;
-                let inode = st.inodes.get_mut(&ino).ok_or(SyscallError::IoError)?;
-                // POSIX: open() never updates atime; read/readdir do.
-                if inode.is_dir() {
+                if flags.contains(OpenFlags::DIRECTORY) && !is_dir {
+                    return Err(SyscallError::NotADirectory);
+                }
+                if is_dir && (want & 2) != 0 {
+                    return Err(SyscallError::IsADirectory);
+                }
+                if is_dir {
                     return Ok(OpenResult {
                         file_id: ino,
                         size: Some(0),
                         flags: FileFlags::DIRECTORY,
                     });
                 }
-                if flags.contains(OpenFlags::TRUNCATE) {
-                    if let RamKind::File { ref mut data } = inode.kind {
-                        data.clear();
-                    }
+                let truncated = if flags.contains(OpenFlags::TRUNCATE) {
+                    let inode = st.inodes.get_mut(&ino).ok_or(SyscallError::IoError)?;
+                    let old = match &mut inode.kind {
+                        RamKind::File { data } => {
+                            let old = data.len() as u64;
+                            data.clear();
+                            old
+                        }
+                        _ => return Err(SyscallError::NotADirectory),
+                    };
                     inode.mtime_ns = now;
                     inode.ctime_ns = now;
+                    old
+                } else {
+                    0
+                };
+                if truncated > 0 {
+                    st.release(truncated);
                 }
-                let size = inode.byte_size();
+                let size = st
+                    .inodes
+                    .get(&ino)
+                    .map(RamInode::byte_size)
+                    .unwrap_or(0);
                 return Ok(OpenResult {
                     file_id: ino,
                     size: Some(size),
@@ -474,6 +554,7 @@ impl Scheme for RamfsScheme {
                 return Err(SyscallError::InvalidArgument);
             }
             st.require(parent_ino, 3)?; // w+x on the parent directory
+            st.ensure_inode_capacity(1)?;
             let new_ino = self.next_ino.fetch_add(1, Ordering::Relaxed);
             let (uid, gid) = RamState::current_ids();
             st.inodes.insert(
@@ -506,29 +587,55 @@ impl Scheme for RamfsScheme {
 
         // Normal open (no O_CREAT).
         let mut st = self.state.lock();
+        let now = RamState::now_ns();
         // No atime update here: `stat`/`ls -l` open the path too, and merely
         // looking at a file must not change its access time.
         let ino = st.lookup(path).ok_or(SyscallError::NotFound)?;
         let is_dir = st.inodes.get(&ino).map(|i| i.is_dir()).unwrap_or(false);
-        st.require(
-            ino,
-            RamState::required_access(flags) | if is_dir { 1 } else { 0 },
-        )?;
-        let inode = st.inodes.get_mut(&ino).ok_or(SyscallError::IoError)?;
-
-        if inode.is_dir() {
-            Ok(OpenResult {
+        let want = RamState::required_access(flags) | if is_dir { 1 } else { 0 };
+        st.require(ino, want)?;
+        if flags.contains(OpenFlags::DIRECTORY) && !is_dir {
+            return Err(SyscallError::NotADirectory);
+        }
+        if is_dir && (want & 2) != 0 {
+            return Err(SyscallError::IsADirectory);
+        }
+        if is_dir {
+            return Ok(OpenResult {
                 file_id: ino,
                 size: Some(0),
                 flags: FileFlags::DIRECTORY,
-            })
-        } else {
-            Ok(OpenResult {
-                file_id: ino,
-                size: Some(inode.byte_size()),
-                flags: FileFlags::empty(),
-            })
+            });
         }
+        if flags.contains(OpenFlags::TRUNCATE) {
+            let old = {
+                let inode = st.inodes.get_mut(&ino).ok_or(SyscallError::IoError)?;
+                let old = match &mut inode.kind {
+                    RamKind::File { data } => {
+                        let old = data.len() as u64;
+                        data.clear();
+                        old
+                    }
+                    _ => return Err(SyscallError::NotADirectory),
+                };
+                inode.mtime_ns = now;
+                inode.ctime_ns = now;
+                old
+            };
+            if old > 0 {
+                st.release(old);
+            }
+        }
+        let size = st
+            .inodes
+            .get(&ino)
+            .map(RamInode::byte_size)
+            .unwrap_or(0);
+        Ok(OpenResult {
+            file_id: ino,
+            size: Some(size),
+            flags: FileFlags::empty(),
+        })
     }
 
     //  read ========================================
@@ -540,7 +647,10 @@ impl Scheme for RamfsScheme {
         let inode = st.inodes.get_mut(&file_id).ok_or(SyscallError::BadHandle)?;
         match &inode.kind {
             RamKind::File { data } => {
-                let start = offset as usize;
+                let Ok(start) = usize::try_from(offset) else {
+                    inode.atime_ns = now;
+                    return Ok(0);
+                };
                 if start >= data.len() {
                     inode.atime_ns = now;
                     return Ok(0);
@@ -560,28 +670,61 @@ impl Scheme for RamfsScheme {
     fn write(&self, file_id: u64, offset: u64, buf: &[u8]) -> Result<usize, SyscallError> {
         let mut st = self.state.lock();
         let now = RamState::now_ns();
-        let inode = st.inodes.get_mut(&file_id).ok_or(SyscallError::BadHandle)?;
-        match &mut inode.kind {
-            RamKind::File { ref mut data } => {
-                let start = offset as usize;
-                let end = start
-                    .checked_add(buf.len())
-                    .ok_or(SyscallError::InvalidArgument)?;
-                if end as u64 > MAX_FILE_SIZE {
-                    return Err(SyscallError::OutOfMemory);
-                }
-                if end > data.len() {
-                    data.try_reserve(end - data.len())
-                        .map_err(|_| SyscallError::OutOfMemory)?;
-                    data.resize(end, 0);
-                }
-                data[start..end].copy_from_slice(buf);
-                inode.mtime_ns = now;
-                inode.ctime_ns = now;
-                Ok(buf.len())
-            }
-            RamKind::Dir { .. } | RamKind::Symlink { .. } => Err(SyscallError::InvalidArgument),
+
+        let start = usize::try_from(offset).map_err(|_| SyscallError::InvalidArgument)?;
+        let end = start
+            .checked_add(buf.len())
+            .ok_or(SyscallError::InvalidArgument)?;
+        if end as u64 > MAX_FILE_SIZE {
+            return Err(SyscallError::OutOfMemory);
         }
+
+        let growth = {
+            let inode = st.inodes.get(&file_id).ok_or(SyscallError::BadHandle)?;
+            match &inode.kind {
+                RamKind::File { data } => {
+                    let growth = end.saturating_sub(data.len()) as u64;
+                    if growth > 0 {
+                        let next = st
+                            .data_bytes
+                            .checked_add(growth)
+                            .ok_or(SyscallError::OutOfMemory)?;
+                        if next > MAX_TOTAL_BYTES {
+                            return Err(SyscallError::OutOfMemory);
+                        }
+                    }
+                    growth
+                }
+                _ => return Err(SyscallError::InvalidArgument),
+            }
+        };
+
+        let mut reserve_failed = false;
+        {
+            let inode = st.inodes.get_mut(&file_id).ok_or(SyscallError::BadHandle)?;
+            match &mut inode.kind {
+                RamKind::File { ref mut data } => {
+                    if end > data.len() {
+                        if data.try_reserve(end - data.len()).is_err() {
+                            reserve_failed = true;
+                        } else {
+                            data.resize(end, 0);
+                        }
+                    }
+                    if !reserve_failed {
+                        data[start..end].copy_from_slice(buf);
+                        inode.mtime_ns = now;
+                        inode.ctime_ns = now;
+                    }
+                }
+                _ => return Err(SyscallError::InvalidArgument),
+            }
+        }
+        if reserve_failed {
+            return Err(SyscallError::OutOfMemory);
+        }
+        st.data_bytes = st.data_bytes.saturating_add(growth);
+        Ok(buf.len())
     }
 
     //  close ========================================
@@ -606,24 +749,58 @@ impl Scheme for RamfsScheme {
     fn truncate(&self, file_id: u64, new_size: u64) -> Result<(), SyscallError> {
         let mut st = self.state.lock();
         let now = RamState::now_ns();
-        let inode = st.inodes.get_mut(&file_id).ok_or(SyscallError::BadHandle)?;
-        match &mut inode.kind {
-            RamKind::File { ref mut data } => {
-                if new_size > MAX_FILE_SIZE {
-                    return Err(SyscallError::OutOfMemory);
-                }
-                let new_size = new_size as usize;
-                if new_size > data.len() {
-                    data.try_reserve(new_size - data.len())
-                        .map_err(|_| SyscallError::OutOfMemory)?;
-                }
-                data.resize(new_size, 0);
-                inode.mtime_ns = now;
-                inode.ctime_ns = now;
-                Ok(())
-            }
-            RamKind::Dir { .. } | RamKind::Symlink { .. } => Err(SyscallError::InvalidArgument),
+        if new_size > MAX_FILE_SIZE {
+            return Err(SyscallError::OutOfMemory);
         }
+        let new_size = usize::try_from(new_size).map_err(|_| SyscallError::OutOfMemory)?;
+        let old_len = match &st.inodes.get(&file_id).ok_or(SyscallError::BadHandle)?.kind {
+            RamKind::File { data } => data.len(),
+            RamKind::Dir { .. } | RamKind::Symlink { .. } => {
+                return Err(SyscallError::InvalidArgument)
+            }
+        };
+
+        if new_size > old_len {
+            let growth = (new_size - old_len) as u64;
+            let next = st
+                .data_bytes
+                .checked_add(growth)
+                .ok_or(SyscallError::OutOfMemory)?;
+            if next > MAX_TOTAL_BYTES {
+                return Err(SyscallError::OutOfMemory);
+            }
+            let mut reserve_failed = false;
+            {
+                let inode = st.inodes.get_mut(&file_id).ok_or(SyscallError::BadHandle)?;
+                if let RamKind::File { ref mut data } = inode.kind {
+                    if data.try_reserve(new_size - old_len).is_err() {
+                        reserve_failed = true;
+                    } else {
+                        data.resize(new_size, 0);
+                        inode.mtime_ns = now;
+                        inode.ctime_ns = now;
+                    }
+                }
+            }
+            if reserve_failed {
+                return Err(SyscallError::OutOfMemory);
+            }
+            st.data_bytes = next;
+        } else {
+            let freed = (old_len - new_size) as u64;
+            {
+                let inode = st.inodes.get_mut(&file_id).ok_or(SyscallError::BadHandle)?;
+                if let RamKind::File { ref mut data } = inode.kind {
+                    data.resize(new_size, 0);
+                    inode.mtime_ns = now;
+                    inode.ctime_ns = now;
+                }
+            }
+            if freed > 0 {
+                st.release(freed);
+            }
+        }
+        Ok(())
     }
 
     //  create_file ====================
@@ -644,6 +821,7 @@ impl Scheme for RamfsScheme {
             return Err(SyscallError::InvalidArgument);
         }
         st.require(parent_ino, 3)?; // w+x on the parent directory
+        st.ensure_inode_capacity(1)?;
 
         let new_ino = self.next_ino.fetch_add(1, Ordering::Relaxed);
         // Ensure the mode has the regular-file type bits set.
@@ -686,15 +864,12 @@ impl Scheme for RamfsScheme {
         let now = RamState::now_ns();
         let (uid, gid) = RamState::current_ids();
 
-        // Idempotent: return Ok if it already exists as a directory.
+        // Existing directories report EEXIST (init helpers ignore the error
+        // via `ensure_dir`).
         if let Some(ino) = st.lookup(path) {
             let inode = st.inodes.get(&ino).ok_or(SyscallError::IoError)?;
             if inode.is_dir() {
-                return Ok(OpenResult {
-                    file_id: ino,
-                    size: Some(0),
-                    flags: FileFlags::DIRECTORY,
-                });
+                return Err(SyscallError::AlreadyExists);
             }
             return Err(SyscallError::AlreadyExists);
         }
@@ -704,6 +879,7 @@ impl Scheme for RamfsScheme {
             return Err(SyscallError::InvalidArgument);
         }
         st.require(parent_ino, 3)?; // w+x on the parent directory
+        st.ensure_inode_capacity(1)?;
 
         let new_ino = self.next_ino.fetch_add(1, Ordering::Relaxed);
         let dir_mode = (mode & 0o7777) | 0o040_000;
@@ -782,7 +958,7 @@ impl Scheme for RamfsScheme {
             .unwrap_or(false)
             || !st.has_any_name_ref(ino)
         {
-            st.inodes.remove(&ino);
+            st.remove_inode(ino);
         }
 
         Ok(())
@@ -934,7 +1110,7 @@ impl Scheme for RamfsScheme {
         }
         if let Some(existing) = existing {
             if !st.has_any_name_ref(existing) {
-                st.inodes.remove(&existing);
+                st.remove_inode(existing);
             }
         }
         Ok(())
@@ -1064,6 +1240,8 @@ impl Scheme for RamfsScheme {
 
         let (parent_ino, name) = st.lookup_parent(link_path)?;
         st.require(parent_ino, 3)?;
+        st.ensure_inode_capacity(1)?;
+        st.charge(target.len() as u64)?;
         let new_ino = self.next_ino.fetch_add(1, Ordering::Relaxed);
         st.inodes.insert(
             new_ino,
