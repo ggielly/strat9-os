@@ -286,8 +286,28 @@ pub fn destroy_port(id: PortId, caller: TaskId) -> Result<(), IpcError> {
     };
 
     port.destroy();
+    // Calls still queued on the port can no longer be received or replied
+    // to: fail them with EPIPE instead of leaving their callers blocked.
+    fail_queued_calls(&port);
     log::debug!("IPC: destroyed port {} (by task {})", id, caller);
     Ok(())
+}
+
+/// Deliver an EPIPE reply for every queued call message, so callers waiting
+/// on a destroyed port are released. Plain sends have no pending slot and are
+/// simply discarded.
+fn fail_queued_calls(port: &Port) {
+    while let Some(msg) = port.queue.pop() {
+        let sender = TaskId::from_u64(msg.sender);
+        if sender == port.owner {
+            continue;
+        }
+        let mut err_reply = IpcMessage::new(0x80);
+        let epipe: u32 = 32;
+        err_reply.payload[0..4].copy_from_slice(&epipe.to_le_bytes());
+        // The port owner is the awaited responder.
+        let _ = super::reply::deliver_reply(port.owner, sender, err_reply);
+    }
 }
 
 /// Clean up all ports owned by a dying task.
@@ -323,16 +343,6 @@ pub fn cleanup_ports_for_task(owner: TaskId) {
 
     for port in owned {
         port.destroy();
-        while let Some(msg) = port.queue.pop() {
-            let sender = TaskId::from_u64(msg.sender);
-            if sender == owner {
-                continue;
-            }
-            let mut err_reply = IpcMessage::new(0x80);
-            let epipe: u32 = 32;
-            err_reply.payload[0..4].copy_from_slice(&epipe.to_le_bytes());
-            // The dead owner is the awaited responder: authorization passes.
-            let _ = super::reply::deliver_reply(owner, sender, err_reply);
-        }
+        fail_queued_calls(&port);
     }
 }
