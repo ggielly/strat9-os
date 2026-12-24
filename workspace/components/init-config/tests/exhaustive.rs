@@ -16,7 +16,8 @@
 //! Exhaustive, table-driven host coverage for the public `init-config` API.
 
 use init_config::{
-    build_plan, build_plan_with_policy, build_plan_with_reserved, classify, ensure_required_silos,
+    build_plan, build_plan_with_policy, build_plan_with_reserved, build_plan_with_reserved_live,
+    classify, ensure_required_silos,
     merge_overlay, parse_config, sha256, sha256_hex, validate_silo, validate_silo_with_allowlist,
     Backoff, BootPlan, ExitKind, Family, Grant, GrantKind, Mode, PciAddress, PlannedKind, Policy,
     Profile, RestartBudget, RestartPolicy, Selection, ServicePath, Sha256Digest, Sid, SiloDef,
@@ -2464,4 +2465,39 @@ fn parser_enforces_size_and_table_bounds() {
     }
     let parsed = parse_config(&noisy);
     assert!(parsed.diagnostics.len() <= MAX_DIAGNOSTICS);
+}
+
+#[test]
+fn reload_live_reservation_allows_fixed_sid_for_owning_silo() {
+    let toml = "[[silos]]\nname='bus'\nfamily='DRV'\nmode='076'\nsid=500\n\
+                [[silos]]\nname='network'\nfamily='NET'\nmode='076'\nsid=501\n\
+                [[silos]]\nname='dhcp-client'\nfamily='NET'\nmode='076'\nsid=502\n\
+                [[silos]]\nname='pinned'\nfamily='NET'\nmode='076'\nsid=600\n\
+                [[silos]]\nname='auto'\nfamily='NET'\nmode='076'\n";
+    let mut parsed = parse_config(toml);
+    let live = [(600u32, "pinned")];
+    let plan = build_plan_with_reserved_live(
+        core::mem::take(&mut parsed.silos),
+        parsed.diagnostics,
+        Policy::default(),
+        &live,
+    );
+    assert_eq!(planned(&plan, "pinned").unwrap().sid, 600);
+    let auto = planned(&plan, "auto").unwrap().sid;
+    assert_ne!(auto, 600);
+    assert!(auto >= SID_SYSTEM_FIRST);
+
+    let mut parsed = parse_config(toml);
+    let live = [(600u32, "someone-else")];
+    let plan = build_plan_with_reserved_live(
+        core::mem::take(&mut parsed.silos),
+        parsed.diagnostics,
+        Policy::default(),
+        &live,
+    );
+    assert!(planned(&plan, "pinned").is_none());
+    assert!(has_diagnostic(
+        &plan,
+        "sid 600 is already used, silo pinned skipped"
+    ));
 }

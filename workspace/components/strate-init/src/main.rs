@@ -37,7 +37,7 @@ use alloc::{string::String, vec::Vec};
 use core::{alloc::Layout, panic::PanicInfo};
 use init_config::{
     BootPlan, Diagnostic, PlannedKind, PlannedSilo, Policy, Profile, Selection, SiloDef,
-    build_plan_with_policy, build_plan_with_reserved, merge_overlay, parse_config,
+    build_plan_with_policy, build_plan_with_reserved_live, merge_overlay, parse_config,
 };
 use strat9_syscall::{
     call,
@@ -303,10 +303,9 @@ fn apply_kernel_cmdline(policy: &mut Policy) {
 }
 
 ///
-/// `reserved` holds the SIDs of live children so a reload cannot hand one of
-/// them to a newly added silo. Shared by `_start` and the `/srv/init` `reload`
-/// command so both apply the same parse, overlay merge and policy rules.
-pub(crate) fn rebuild_plan(reserved: &[u32]) -> BootPlan {
+/// `live` holds `(sid, name)` of live silos so a reload cannot hand their SID
+/// to a newly added silo, while a silo keeping its own fixed SID stays valid.
+pub(crate) fn rebuild_plan(live: &[(u32, &str)]) -> BootPlan {
     let (mut silos, mut diagnostics, mut policy) = load_primary_silos();
     // Reload must apply the same override precedence as boot: kernel cmdline >
     // /initfs/init.target > [policy] target. Reading them again also picks up
@@ -314,7 +313,7 @@ pub(crate) fn rebuild_plan(reserved: &[u32]) -> BootPlan {
     apply_init_target(&mut policy);
     apply_kernel_cmdline(&mut policy);
     diagnostics.extend(merge_wasm_test_overlay(&mut silos));
-    build_plan_with_reserved(silos, diagnostics, policy, reserved)
+    build_plan_with_reserved_live(silos, diagnostics, policy, live)
 }
 
 /// Merges `/initfs/wasm-test.toml` silos that are not already declared.

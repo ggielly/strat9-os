@@ -93,9 +93,11 @@ pub fn init_port() -> usize {
 /// Sends a text reply to the sender of the last received message.
 fn reply(text: &str) {
     let mut msg = IpcMessage::new(IpcMessage::REPLY_MSG_TYPE);
-    let bytes = text.as_bytes();
-    let n = bytes.len().min(msg.payload.len());
-    msg.payload[..n].copy_from_slice(&bytes[..n]);
+    let mut n = text.len().min(msg.payload.len());
+    while n > 0 && !text.is_char_boundary(n) {
+        n -= 1;
+    }
+    msg.payload[..n].copy_from_slice(&text.as_bytes()[..n]);
     let _ = call::ipc_reply(&msg);
 }
 
@@ -219,9 +221,13 @@ pub fn handle(
         },
         "reload" => {
             // Every runtime reserves its SID even when it has no live child,
-            // so a new silo cannot be allocated a SID still in use.
-            let reserved: Vec<u32> = runtimes.iter().map(|r| r.sid).collect();
-            let plan = crate::rebuild_plan(&reserved);
+            // so a new silo cannot be allocated a SID still in use. The name
+            // lets an existing fixed SID keep its own reservation.
+            let live: Vec<(u32, &str)> = runtimes
+                .iter()
+                .map(|r| (r.sid, r.name.as_str()))
+                .collect();
+            let plan = crate::rebuild_plan(&live);
 
             // Pass 1: classify each runtime as removed or changed. Removals are
             // applied immediately; changed silos are stopped in pass 2.
