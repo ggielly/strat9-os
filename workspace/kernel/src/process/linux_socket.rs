@@ -63,6 +63,8 @@ pub enum SocketKind {
     UnixDatagram,
     /// `AF_UNIX`/`SOCK_SEQPACKET` connection-oriented packet socket.
     UnixSeqpacket,
+    /// `AF_UNIX`/`SOCK_RAW` datagram-like socket without sender addresses.
+    UnixRaw,
 }
 
 /// Lifecycle of a Linux socket slot.
