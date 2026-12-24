@@ -101,6 +101,29 @@ pub const INPUT_FLAG_ABSOLUTE: u32 = 1 << 0;
 pub const MAX_NAME: usize = 64;
 /// Maximum client path length in bytes (`HELLO`).
 pub const MAX_PATH: usize = 64;
+
+/// Namespace prefix of the per-client display event ports (`HELLO.path`).
+pub const EVENT_PATH_PREFIX: &[u8] = b"/srv/vasistas/c/";
+
+/// True when `path` is a well-formed per-client event port path.
+///
+/// A `HELLO` path selects which IPC port the server connects to and grants
+/// pixel regions to, so only the dedicated client namespace (a decimal PID
+/// under [`EVENT_PATH_PREFIX`]) is accepted; arbitrary service paths are
+/// rejected instead of being injected with server replies.
+pub fn is_valid_event_path(path: &[u8]) -> bool {
+    if path.len() <= EVENT_PATH_PREFIX.len() || path.len() > MAX_PATH {
+        return false;
+    }
+    if !path.starts_with(EVENT_PATH_PREFIX) {
+        return false;
+    }
+    let suffix = &path[EVENT_PATH_PREFIX.len()..];
+    if suffix.len() > 10 {
+        return false;
+    }
+    suffix.iter().all(u8::is_ascii_digit)
+}
 /// Maximum surface title length in bytes.
 pub const MAX_TITLE: usize = 128;
 /// Maximum `ERROR` detail length in bytes.

@@ -34,8 +34,8 @@
 //! changes commit the union of the old and new window rects (or a full frame
 //! when the panel/backdrop must change).
 
-#![no_std]
-#![no_main]
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), no_main)]
 #![feature(alloc_error_handler)]
 
 extern crate alloc;
@@ -84,9 +84,11 @@ alloc_freelist::define_freelist_brk_allocator!(
     heap_max = 16 * 1024 * 1024;
 );
 
+#[cfg(not(test))]
 #[global_allocator]
 static GLOBAL_ALLOCATOR: BumpAllocator = BumpAllocator;
 
+#[cfg(not(test))]
 #[alloc_error_handler]
 fn alloc_error(_layout: Layout) -> ! {
     let _ = call::debug_log(b"[lucarne] OOM\n");
@@ -95,6 +97,7 @@ fn alloc_error(_layout: Layout) -> ! {
     }
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     call::handle_panic("lucarne", info);
@@ -171,7 +174,10 @@ fn repaint(
     let stride = stage.back.stride as usize;
     let width = stage.back.width;
     let height = stage.back.height;
-    let mut canvas = Canvas::new(stage.back.pixels_mut(), stride, width, height);
+    // SAFETY: `stage.back` is one of the live ping-pong buffers owned by the
+    // client; it is destroyed only when the client closes.
+    let pixels = unsafe { stage.back.pixels_mut() };
+    let mut canvas = Canvas::new(pixels, stride, width, height);
     desktop::paint_frame(desktop, &mut canvas, term, cursor_on, clock);
 }
 
@@ -207,6 +213,7 @@ fn cursor_rect(term: &TerminalCore, origin: (u32, u32)) -> Rect {
     }
 }
 
+#[cfg(not(test))]
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     log(b"[lucarne] waiting for /srv/vasistas\n");
@@ -358,7 +365,9 @@ pub extern "C" fn _start() -> ! {
         let stride = buffer.stride as usize;
         let width = buffer.width;
         let height = buffer.height;
-        let mut canvas = Canvas::new(buffer.pixels_mut(), stride, width, height);
+        // SAFETY: both buffers are live mappings owned by `client`.
+        let pixels = unsafe { buffer.pixels_mut() };
+        let mut canvas = Canvas::new(pixels, stride, width, height);
         desktop::paint_frame(&desktop, &mut canvas, term, true, initial_clock);
     }
 
@@ -543,7 +552,9 @@ pub extern "C" fn _start() -> ! {
                     let stride = stage.back.stride as usize;
                     let width = stage.back.width;
                     let height = stage.back.height;
-                    let mut canvas = Canvas::new(stage.back.pixels_mut(), stride, width, height);
+                    // SAFETY: `stage.back` mapping is live until `client.close`.
+                    let pixels = unsafe { stage.back.pixels_mut() };
+                    let mut canvas = Canvas::new(pixels, stride, width, height);
                     renderer::render_cell(
                         &mut canvas,
                         term,

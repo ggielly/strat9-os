@@ -201,7 +201,9 @@ impl<const N: usize> Region<N> {
     }
 
     pub fn area(&self) -> u64 {
-        self.iter().map(|r| r.w as u64 * r.h as u64).sum()
+        self.iter().fold(0u64, |total, r| {
+            total.saturating_add(r.w as u64 * r.h as u64)
+        })
     }
 
     pub fn bounds(&self) -> Rect {

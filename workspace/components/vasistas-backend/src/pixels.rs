@@ -158,8 +158,9 @@ impl<'a> SharedPixels<'a> {
         check_dst(dst_x, dst_y, w, h, dst_stride, dst.len())?;
         let row_bytes = w as usize * 4;
         for row in 0..h {
-            let src_off = (y + row) as usize * self.stride as usize + x as usize * 4;
-            let dst_off = (dst_y + row) as usize * dst_stride as usize + dst_x as usize * 4;
+            let row = row as usize;
+            let src_off = (y as usize + row) * self.stride as usize + x as usize * 4;
+            let dst_off = (dst_y as usize + row) * dst_stride as usize + dst_x as usize * 4;
             dst[dst_off..dst_off + row_bytes]
                 .copy_from_slice(&self.bytes[src_off..src_off + row_bytes]);
         }

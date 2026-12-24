@@ -42,13 +42,22 @@
 //! panicking kernel never steals the framebuffer back from the display
 //! server. That invariant is unchanged by this module.
 
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
-/// Number of writable display handles currently held by userspace.
-static VASISTAS_OWNERS: AtomicUsize = AtomicUsize::new(0);
+/// Packed ownership state: `0` means the kernel owns the framebuffer; otherwise
+/// bit 0 is the ownership flag and bits 32..63 hold the owner PID.
+///
+/// Keeping the flag and PID in one atomic makes acquire/release a single
+/// compare-exchange, so a release can never clear the PID of a new owner that
+/// acquired the screen concurrently.
+static STATE: AtomicU64 = AtomicU64::new(0);
 
-/// PID that took the framebuffer on the 0 -> 1 ownership transition (0 = none).
-static OWNER_PID: AtomicU32 = AtomicU32::new(0);
+const OWNED_BIT: u64 = 1;
+
+#[inline]
+const fn owned_state(pid: u32) -> u64 {
+    ((pid as u64) << 32) | OWNED_BIT
+}
 
 /// Try to take exclusive framebuffer ownership for `pid`.
 ///
@@ -57,15 +66,9 @@ static OWNER_PID: AtomicU32 = AtomicU32::new(0);
 /// caller must refuse the open and close no reference. On success the owner's
 /// PID is recorded so damage/clear writes can be attributed.
 pub fn try_acquire_vasistas(pid: u32) -> bool {
-    if VASISTAS_OWNERS
-        .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+    STATE
+        .compare_exchange(0, owned_state(pid), Ordering::SeqCst, Ordering::SeqCst)
         .is_ok()
-    {
-        OWNER_PID.store(pid, Ordering::SeqCst);
-        true
-    } else {
-        false
-    }
 }
 
 /// Release one userspace display ownership reference.
@@ -73,33 +76,22 @@ pub fn try_acquire_vasistas(pid: u32) -> bool {
 /// Called by the display scheme when a writable screen handle is closed.
 /// The last release hands the framebuffer back to the kernel (boot console).
 pub fn release_vasistas() {
-    let mut current = VASISTAS_OWNERS.load(Ordering::SeqCst);
-    while current != 0 {
-        match VASISTAS_OWNERS.compare_exchange_weak(
-            current,
-            current - 1,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        ) {
-            Ok(_) => {
-                if current == 1 {
-                    OWNER_PID.store(0, Ordering::SeqCst);
-                }
-                return;
-            }
-            Err(observed) => current = observed,
-        }
+    let current = STATE.load(Ordering::SeqCst);
+    if current != 0 {
+        // A failed exchange means a release/acquire changed the state in
+        // between; never clear the new owner's state.
+        let _ = STATE.compare_exchange(current, 0, Ordering::SeqCst, Ordering::SeqCst);
     }
 }
 
 /// PID of the current framebuffer owner, or 0 when the kernel owns it.
 pub fn vasistas_owner_pid() -> u32 {
-    OWNER_PID.load(Ordering::SeqCst)
+    (STATE.load(Ordering::SeqCst) >> 32) as u32
 }
 
 /// Returns true while at least one userspace display owner exists.
 pub fn vasistas_owned() -> bool {
-    VASISTAS_OWNERS.load(Ordering::SeqCst) != 0
+    STATE.load(Ordering::SeqCst) & OWNED_BIT != 0
 }
 
 /// Returns true if the kernel may draw on the framebuffer.
@@ -116,5 +108,41 @@ pub fn owner_name() -> &'static str {
         "vasistas"
     } else {
         "kernel"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ownership_transitions_keep_pid_and_flag_consistent() {
+        assert!(!vasistas_owned());
+        assert_eq!(vasistas_owner_pid(), 0);
+        assert_eq!(owner_name(), "kernel");
+        assert!(kernel_fb_allowed());
+
+        assert!(try_acquire_vasistas(42));
+        assert!(vasistas_owned());
+        assert_eq!(vasistas_owner_pid(), 42);
+        assert_eq!(owner_name(), "vasistas");
+        assert!(!kernel_fb_allowed());
+        // Exclusive: a second owner is refused without changing the PID.
+        assert!(!try_acquire_vasistas(99));
+        assert_eq!(vasistas_owner_pid(), 42);
+
+        release_vasistas();
+        assert!(!vasistas_owned());
+        assert_eq!(vasistas_owner_pid(), 0);
+        assert!(kernel_fb_allowed());
+        // A duplicate release is a no-op.
+        release_vasistas();
+        assert!(!vasistas_owned());
+
+        // Re-acquire immediately after release: the PID is the new owner's.
+        assert!(try_acquire_vasistas(7));
+        assert_eq!(vasistas_owner_pid(), 7);
+        release_vasistas();
+        assert!(!vasistas_owned());
     }
 }

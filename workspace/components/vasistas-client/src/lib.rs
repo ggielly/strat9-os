@@ -299,10 +299,11 @@ pub struct Buffer {
     pub id: u64,
     /// Capability handle the server used when transferring the region.
     pub region_handle: u64,
-    /// User virtual address of the mapping.
-    pub addr: usize,
-    /// Mapped length in bytes (`>= stride * height`).
-    pub len: usize,
+    /// User virtual address of the mapping (private: access must go through
+    /// the validated slice accessors).
+    addr: usize,
+    /// Validated byte length of the mapped pixel area.
+    pixel_len: usize,
     pub stride: u32,
     pub width: u32,
     pub height: u32,
@@ -311,29 +312,35 @@ pub struct Buffer {
 impl Buffer {
     /// Byte length of the pixels covered by [`Buffer::pixels`].
     pub fn pixel_len(&self) -> usize {
-        self.stride as usize * self.height as usize
+        self.pixel_len
     }
 
     /// Read-only view of `stride * height` bytes.
     ///
-    /// The memory is released by [`Client::destroy_buffer`],
-    /// [`Client::destroy_surface`] or [`Client::close`]: this accessor is
-    /// invalid afterwards even if the `Buffer` value is still held.
-    pub fn pixels(&self) -> &[u8] {
-        // SAFETY: `addr` is the base of a region the kernel mapped for this
-        // process with the length validated in `alloc_buffer`; the mapping is
-        // live until the owning `Client` destroys the buffer or closes.
-        unsafe { slice::from_raw_parts(self.addr as *const u8, self.pixel_len()) }
+    /// # Safety
+    ///
+    /// The owning [`Client`] must still hold the buffer: calling this after
+    /// [`Client::destroy_buffer`], [`Client::destroy_surface`] or
+    /// [`Client::close`] (or after the client is dropped) dereferences an
+    /// unmapped region. The returned slice must not outlive `self`.
+    pub unsafe fn pixels(&self) -> &[u8] {
+        // SAFETY: the caller guarantees the mapping is still live; `addr` and
+        // `pixel_len` were validated against the kernel-reported mapping size
+        // in `alloc_buffer`.
+        unsafe { slice::from_raw_parts(self.addr as *const u8, self.pixel_len) }
     }
 
     /// Writable view of `stride * height` bytes.
     ///
-    /// Same lifetime rule as [`Buffer::pixels`]: invalid after the owning
-    /// `Client` destroys the buffer, its surface, or closes.
-    pub fn pixels_mut(&mut self) -> &mut [u8] {
-        // SAFETY: same mapping as `pixels`; `&mut self` guarantees exclusive
-        // access to this buffer value for the returned lifetime.
-        unsafe { slice::from_raw_parts_mut(self.addr as *mut u8, self.pixel_len()) }
+    /// # Safety
+    ///
+    /// Same lifetime and liveness rule as [`Buffer::pixels`]. The caller must
+    /// also ensure no other Rust reference to the mapping is live for the
+    /// returned lifetime.
+    pub unsafe fn pixels_mut(&mut self) -> &mut [u8] {
+        // SAFETY: `addr` and `pixel_len` describe a live mapping created in
+        // `alloc_buffer`; `&mut self` makes this access exclusive.
+        unsafe { slice::from_raw_parts_mut(self.addr as *mut u8, self.pixel_len) }
     }
 }
 
@@ -577,20 +584,36 @@ impl Client {
                         self.destroy_buffer(buffer);
                         return None;
                     }
-                    let required = (created_stride as u64).checked_mul(created_height as u64)?;
-                    if region_len < required || region_handle == 0 {
+                    if region_handle == 0 {
                         self.destroy_buffer(buffer);
                         return None;
                     }
                     let mut addr = 0usize;
-                    if call::mem_region_map(region_handle as usize, 0, &mut addr).is_err()
-                        || addr == 0
-                    {
-                        // No mapping exists, but the imported handle does.
+                    let mapped_len =
+                        match call::mem_region_map(region_handle as usize, 0, &mut addr) {
+                            Ok(mapped_len) if addr != 0 => mapped_len,
+                            _ => {
+                                // No mapping exists, but the imported handle does.
+                                close_handle(region_handle as usize);
+                                self.destroy_buffer(buffer);
+                                return None;
+                            }
+                        };
+                    let Some(pixel_len) = validate_created_buffer(
+                        width,
+                        height,
+                        stride,
+                        created_width,
+                        created_height,
+                        created_stride,
+                        region_len,
+                        mapped_len,
+                    ) else {
+                        let _ = unsafe { call::funmap(addr, mapped_len) };
                         close_handle(region_handle as usize);
                         self.destroy_buffer(buffer);
                         return None;
-                    }
+                    };
                     // A.4: the buffer stays `ImportPending` until the client
                     // reports the mapping result. Without this the first commit
                     // would be rejected as BAD_STATE.
@@ -598,7 +621,7 @@ impl Client {
                         buffer,
                         surface,
                         addr,
-                        len: region_len as usize,
+                        len: mapped_len,
                         region_handle,
                     };
                     if !self.mappings.insert(mapping) {
@@ -623,7 +646,7 @@ impl Client {
                         id: buffer,
                         region_handle,
                         addr,
-                        len: region_len as usize,
+                        pixel_len,
                         stride: created_stride,
                         width: created_width,
                         height: created_height,
@@ -1193,11 +1216,43 @@ fn try_send(port: usize, msg: &IpcMessage) -> bool {
     false
 }
 
+/// Validate a `BUFFER_CREATED` reply against the request and the kernel's
+/// actual mapping size. Returns the pixel byte length to expose.
+fn validate_created_buffer(
+    requested_width: u32,
+    requested_height: u32,
+    requested_stride: u32,
+    created_width: u32,
+    created_height: u32,
+    created_stride: u32,
+    region_len: u64,
+    mapped_len: usize,
+) -> Option<usize> {
+    if created_width != requested_width
+        || created_height != requested_height
+        || created_stride != requested_stride
+    {
+        return None;
+    }
+    if created_width == 0 || created_height == 0 {
+        return None;
+    }
+    if created_stride % 4 != 0 || (created_stride as u64) < (created_width as u64) * 4 {
+        return None;
+    }
+    let required = (created_stride as u64).checked_mul(created_height as u64)?;
+    let mapped_len = mapped_len as u64;
+    if region_len < required || mapped_len < required || region_len > mapped_len {
+        return None;
+    }
+    usize::try_from(required).ok()
+}
+
 /// Decode one complete frame from a fixed-size IPC payload.
 fn decode_frame(payload: &[u8]) -> Option<(Header, Event)> {
     let header = Header::decode(payload).ok()?;
     let total = header.message_bytes as usize;
-    if total < HEADER_LEN || total > payload.len() {
+    if total < HEADER_LEN || total > MAX_MESSAGE || total > payload.len() {
         return None;
     }
     let (header, body) = Header::decode_message(&payload[..total]).ok()?;
@@ -1824,7 +1879,7 @@ mod tests {
             *slot = record(
                 INPUT_EVENT_KEY,
                 100 + index as u16,
-                index as i32,
+                (index & 1) as i32,
                 0,
                 [0; INPUT_TEXT_LEN],
             );
@@ -2092,5 +2147,29 @@ mod tests {
         let mut count = 0;
         mappings.clear(|_| count += 1);
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn created_buffer_must_match_request_and_mapping() {
+        // Requested 4x3 with a 16-byte stride: 48 bytes over a page mapping.
+        assert_eq!(
+            validate_created_buffer(4, 3, 16, 4, 3, 16, 48, 4096),
+            Some(48)
+        );
+        // Mismatched server geometry is rejected.
+        assert_eq!(validate_created_buffer(4, 3, 16, 4, 3, 20, 60, 4096), None);
+        assert_eq!(validate_created_buffer(4, 3, 16, 5, 3, 16, 60, 4096), None);
+        // Protocol length larger than the kernel mapping is rejected.
+        assert_eq!(
+            validate_created_buffer(4, 3, 16, 4, 3, 16, 8 * 1024 * 1024, 4096),
+            None
+        );
+        // Protocol length smaller than the pixels, or short mapping.
+        assert_eq!(validate_created_buffer(4, 3, 16, 4, 3, 16, 47, 4096), None);
+        assert_eq!(validate_created_buffer(4, 3, 16, 4, 3, 16, 48, 47), None);
+        // Bad geometry values.
+        assert_eq!(validate_created_buffer(0, 3, 16, 0, 3, 16, 0, 4096), None);
+        assert_eq!(validate_created_buffer(4, 3, 15, 4, 3, 15, 45, 4096), None);
+        assert_eq!(validate_created_buffer(5, 3, 16, 5, 3, 16, 48, 4096), None);
     }
 }
