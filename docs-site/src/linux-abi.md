@@ -81,10 +81,16 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket), `bind`
   (read on a bound UDP handle strips the 19-byte datagram header).
 - `sendmsg`/`recvmsg` coalesce/scatter iovecs, honour `msg_name`, and decode/
   encode `SCM_RIGHTS` (`SOL_SOCKET`/`SCM_RIGHTS`, transferring VFS open files
-  or `AF_UNIX` sockets with `MSG_CMSG_CLOEXEC`/`MSG_CTRUNC`) and
-  `SCM_CREDENTIALS` (`struct ucred` pid/uid/gid) in one combined control buffer.
-- `SO_PASSCRED` (`setsockopt`/`getsockopt`) enables automatic sender credential
-  delivery; explicit `SCM_CREDENTIALS` is accepted from `sendmsg`.
+  or `AF_UNIX` sockets with `MSG_CMSG_CLOEXEC`/`MSG_CTRUNC`),
+  `SCM_CREDENTIALS` (`struct ucred` pid/uid/gid) and `SCM_SECURITY`
+  (NUL-terminated security context string) in one combined control buffer.
+- `SO_PASSCRED` and `SO_PASSSEC` (`setsockopt`/`getsockopt`) enable automatic
+  sender credential and security-context delivery; explicit
+  `SCM_CREDENTIALS`/`SCM_SECURITY` are accepted from `sendmsg`.
+- `SO_PEERCRED` (`getsockopt`) returns the peer pid/uid/gid captured at
+  `socketpair`, `connect`, `listen`/`accept` or datagram `connect` time.
+  `SCM_SECURITY` labels are derived from the task's silo (`strat9:silo:<id>`
+  or `strat9:host`).
 - `AF_UNIX` `SOCK_STREAM`/`SOCK_SEQPACKET` support pathname and abstract
   (leading-NUL) addresses for `bind`/`listen`/`connect`/`accept`: bindings are
   validated through the silo unveil path policy, scoped by IPC namespace, and
@@ -104,9 +110,9 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket), `bind`
 
 ### Not covered yet
 
-- **Sockets**: `AF_UNIX` `SOCK_RAW`/`SCM_SECURITY`, `SO_PEERCRED`, and
-  per-message `MSG_WAITFORONE` semantics beyond switching subsequent iterations
-  to nonblocking. `sendmmsg`/`recvmmsg` iterate the existing
+- **Sockets**: `AF_UNIX` `SOCK_RAW` and `SO_PEERSEC`, and per-message
+  `MSG_WAITFORONE` semantics beyond switching subsequent iterations to
+  nonblocking. `sendmmsg`/`recvmmsg` iterate the existing
   `sendmsg`/`recvmsg` paths and fill `msg_len`.
   `connect` waits up to 5s for ESTABLISHED via `/net/tcp/connections` when that
   info file is available (and returns `ECONNREFUSED` on CLOSED); without it it
@@ -173,7 +179,7 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket), `bind`
 - **Known remaining gaps**: real user/cgroup/time namespace backends and
   network namespace backend (fail-closed `/net` only), full cgroup hierarchy,
   seccomp strict/trace/trap/user-notification actions, and `AF_UNIX`
-  `SOCK_RAW`/`SCM_SECURITY`/`SO_PEERCRED`.
+  `SOCK_RAW`/`SO_PEERSEC`.
 
 ## Container namespace (per silo)
 

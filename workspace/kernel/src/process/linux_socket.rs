@@ -78,13 +78,20 @@ pub enum SocketState {
     Connected,
 }
 
+/// Ancillary data attached to one `AF_UNIX` stream write.
+pub struct UnixAncillary {
+    pub rights: Vec<UnixFd>,
+    pub creds: Option<ScmCredentials>,
+    pub security: Option<String>,
+}
+
 /// One direction of an in-memory `AF_UNIX` socket pair.
 pub struct UnixStreamInner {
     data: SpinLock<Vec<u8>>,
     eof: AtomicBool,
-    rights: SpinLock<Vec<Vec<UnixFd>>>,
-    creds: SpinLock<Vec<ScmCredentials>>,
+    ancillary: SpinLock<Vec<UnixAncillary>>,
     passcred: AtomicBool,
+    passsec: AtomicBool,
 }
 
 impl core::fmt::Debug for UnixStreamInner {
@@ -101,9 +108,9 @@ impl UnixStreamInner {
         Arc::new(Self {
             data: SpinLock::new(Vec::new()),
             eof: AtomicBool::new(false),
-            rights: SpinLock::new(Vec::new()),
-            creds: SpinLock::new(Vec::new()),
+            ancillary: SpinLock::new(Vec::new()),
             passcred: AtomicBool::new(false),
+            passsec: AtomicBool::new(false),
         })
     }
 
@@ -151,33 +158,17 @@ impl UnixStreamInner {
         self.eof.load(Ordering::Acquire)
     }
 
-    pub fn push_rights(&self, fds: Vec<UnixFd>) {
-        if !fds.is_empty() {
-            self.rights.lock().push(fds);
-            unix_wake_waiters();
-        }
-    }
-
-    pub fn pop_rights(&self) -> Option<Vec<UnixFd>> {
-        let mut rights = self.rights.lock();
-        if rights.is_empty() {
-            None
-        } else {
-            Some(rights.remove(0))
-        }
-    }
-
-    pub fn push_creds(&self, creds: ScmCredentials) {
-        self.creds.lock().push(creds);
+    pub fn push_ancillary(&self, ancillary: UnixAncillary) {
+        self.ancillary.lock().push(ancillary);
         unix_wake_waiters();
     }
 
-    pub fn pop_creds(&self) -> Option<ScmCredentials> {
-        let mut creds = self.creds.lock();
-        if creds.is_empty() {
+    pub fn pop_ancillary(&self) -> Option<UnixAncillary> {
+        let mut ancillary = self.ancillary.lock();
+        if ancillary.is_empty() {
             None
         } else {
-            Some(creds.remove(0))
+            Some(ancillary.remove(0))
         }
     }
 
@@ -187,6 +178,14 @@ impl UnixStreamInner {
 
     pub fn passcred(&self) -> bool {
         self.passcred.load(Ordering::Acquire)
+    }
+
+    pub fn set_passsec(&self, enabled: bool) {
+        self.passsec.store(enabled, Ordering::Release);
+    }
+
+    pub fn passsec(&self) -> bool {
+        self.passsec.load(Ordering::Acquire)
     }
 }
 
@@ -200,6 +199,7 @@ pub struct UnixPacket {
     pub data: Vec<u8>,
     pub rights: Vec<UnixFd>,
     pub creds: Option<ScmCredentials>,
+    pub security: Option<String>,
     pub source: Option<String>,
 }
 
@@ -208,6 +208,7 @@ pub struct UnixPacketQueue {
     queue: SpinLock<Vec<UnixPacket>>,
     eof: AtomicBool,
     passcred: AtomicBool,
+    passsec: AtomicBool,
 }
 
 impl core::fmt::Debug for UnixPacketQueue {
@@ -225,6 +226,7 @@ impl UnixPacketQueue {
             queue: SpinLock::new(Vec::new()),
             eof: AtomicBool::new(false),
             passcred: AtomicBool::new(false),
+            passsec: AtomicBool::new(false),
         })
     }
 
@@ -278,6 +280,14 @@ impl UnixPacketQueue {
     pub fn passcred(&self) -> bool {
         self.passcred.load(Ordering::Acquire)
     }
+
+    pub fn set_passsec(&self, enabled: bool) {
+        self.passsec.store(enabled, Ordering::Release);
+    }
+
+    pub fn passsec(&self) -> bool {
+        self.passsec.load(Ordering::Acquire)
+    }
 }
 
 /// File object transferred through an `AF_UNIX` SCM_RIGHTS message.
@@ -293,8 +303,24 @@ pub enum UnixFd {
 pub struct UnixListener {
     pub path: String,
     pub listening: AtomicBool,
-    pub pending: SpinLock<Vec<(Arc<UnixStreamInner>, Arc<UnixStreamInner>)>>,
-    pub pending_packets: SpinLock<Vec<(Arc<UnixPacketQueue>, Arc<UnixPacketQueue>)>>,
+    pub owner_creds: ScmCredentials,
+    pub owner_security: String,
+    pub pending: SpinLock<
+        Vec<(
+            Arc<UnixStreamInner>,
+            Arc<UnixStreamInner>,
+            ScmCredentials,
+            String,
+        )>,
+    >,
+    pub pending_packets: SpinLock<
+        Vec<(
+            Arc<UnixPacketQueue>,
+            Arc<UnixPacketQueue>,
+            ScmCredentials,
+            String,
+        )>,
+    >,
 }
 
 impl core::fmt::Debug for UnixListener {
@@ -307,10 +333,12 @@ impl core::fmt::Debug for UnixListener {
 }
 
 impl UnixListener {
-    pub fn new(path: String) -> Arc<Self> {
+    pub fn new(path: String, owner_creds: ScmCredentials, owner_security: String) -> Arc<Self> {
         Arc::new(Self {
             path,
             listening: AtomicBool::new(false),
+            owner_creds,
+            owner_security,
             pending: SpinLock::new(Vec::new()),
             pending_packets: SpinLock::new(Vec::new()),
         })
@@ -325,12 +353,24 @@ impl UnixListener {
         self.listening.load(Ordering::Acquire)
     }
 
-    pub fn push(&self, pair: (Arc<UnixStreamInner>, Arc<UnixStreamInner>)) {
-        self.pending.lock().push(pair);
+    pub fn push(
+        &self,
+        pair: (Arc<UnixStreamInner>, Arc<UnixStreamInner>),
+        creds: ScmCredentials,
+        security: String,
+    ) {
+        self.pending.lock().push((pair.0, pair.1, creds, security));
         unix_wake_waiters();
     }
 
-    pub fn pop(&self) -> Option<(Arc<UnixStreamInner>, Arc<UnixStreamInner>)> {
+    pub fn pop(
+        &self,
+    ) -> Option<(
+        Arc<UnixStreamInner>,
+        Arc<UnixStreamInner>,
+        ScmCredentials,
+        String,
+    )> {
         let mut pending = self.pending.lock();
         if pending.is_empty() {
             None
@@ -343,12 +383,26 @@ impl UnixListener {
         !self.pending.lock().is_empty()
     }
 
-    pub fn push_packet(&self, pair: (Arc<UnixPacketQueue>, Arc<UnixPacketQueue>)) {
-        self.pending_packets.lock().push(pair);
+    pub fn push_packet(
+        &self,
+        pair: (Arc<UnixPacketQueue>, Arc<UnixPacketQueue>),
+        creds: ScmCredentials,
+        security: String,
+    ) {
+        self.pending_packets
+            .lock()
+            .push((pair.0, pair.1, creds, security));
         unix_wake_waiters();
     }
 
-    pub fn pop_packet(&self) -> Option<(Arc<UnixPacketQueue>, Arc<UnixPacketQueue>)> {
+    pub fn pop_packet(
+        &self,
+    ) -> Option<(
+        Arc<UnixPacketQueue>,
+        Arc<UnixPacketQueue>,
+        ScmCredentials,
+        String,
+    )> {
         let mut pending = self.pending_packets.lock();
         if pending.is_empty() {
             None
@@ -365,6 +419,8 @@ impl UnixListener {
 /// Pathname `AF_UNIX` `SOCK_DGRAM` binding.
 pub struct UnixDatagramEndpoint {
     pub path: String,
+    pub owner_creds: ScmCredentials,
+    pub owner_security: String,
     pub queue: Arc<UnixPacketQueue>,
 }
 
@@ -377,9 +433,11 @@ impl core::fmt::Debug for UnixDatagramEndpoint {
 }
 
 impl UnixDatagramEndpoint {
-    pub fn new(path: String) -> Arc<Self> {
+    pub fn new(path: String, owner_creds: ScmCredentials, owner_security: String) -> Arc<Self> {
         Arc::new(Self {
             path,
+            owner_creds,
+            owner_security,
             queue: UnixPacketQueue::new(),
         })
     }
@@ -481,6 +539,10 @@ pub struct LinuxSocket {
     pub unix_path: Option<String>,
     /// Peer pathname for connected `AF_UNIX` sockets.
     pub unix_peer_path: Option<String>,
+    /// Peer credentials captured at connect/listen/accept time.
+    pub unix_peer_creds: Option<ScmCredentials>,
+    /// Peer LSM-style security context label.
+    pub unix_peer_security: Option<String>,
     /// Local TCP/UDP port (host byte order; 0 = unknown).
     pub local_port: u16,
     /// Peer IPv4 address (for connected sockets).
@@ -493,6 +555,8 @@ pub struct LinuxSocket {
     pub cloexec: bool,
     /// `SO_PASSCRED` socket option.
     pub passcred: bool,
+    /// `SO_PASSSEC` socket option.
+    pub passsec: bool,
 }
 
 impl LinuxSocket {
@@ -509,12 +573,15 @@ impl LinuxSocket {
             unix_listener: None,
             unix_path: None,
             unix_peer_path: None,
+            unix_peer_creds: None,
+            unix_peer_security: None,
             local_port: 0,
             peer_addr: [0; 4],
             peer_port: 0,
             nonblock,
             cloexec,
             passcred: false,
+            passsec: false,
         }
     }
 
