@@ -210,13 +210,20 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket/raw), `b
   `SECCOMP_RET_USER_NOTIF`. Filters stack across loaded programs
   (kill > trap > errno > user-notif > trace > allow), are inherited across
   `fork`, and combine with silo seccomp rules.
-- **Seccomp user notifications**: `SECCOMP_SET_MODE_FILTER` with
-  `SECCOMP_FILTER_FLAG_NEW_LISTENER` returns a listener fd (one listener per
-  process); target tasks block until replied. Listener `ioctl`s:
+- **Seccomp user notifications**: each `SECCOMP_SET_MODE_FILTER` with
+  `SECCOMP_FILTER_FLAG_NEW_LISTENER` returns an independent listener fd and
+  attaches it to that filter; filter stacks are evaluated newest-first so the
+  most recently installed matching `USER_NOTIF` filter (and listener) wins.
+  Target tasks block until replied. Listener `ioctl`s:
   `SECCOMP_IOCTL_NOTIF_RECV` (80-byte `seccomp_notif`), `NOTIF_SEND` (24-byte
   `seccomp_notif_resp`, `SECCOMP_USER_NOTIF_FLAG_CONTINUE` resumes syscall,
-  otherwise `error`/`val` is returned), `NOTIF_ID_VALID`. Listener fds are
-  pollable, closing them fails pending/future notifications with `ENOSYS`, and
+  otherwise `error`/`val` is returned), `NOTIF_ID_VALID`, and `NOTIF_ADDFD`
+  (24-byte `seccomp_notif_addfd`, 0x40182103) which installs a duplicate of
+  the listener's `srcfd` into the notified target task (auto fd or
+  `SECCOMP_ADDFD_FLAG_SETFD`/`newfd`, `O_CLOEXEC` via `newfd_flags`, optional
+  atomic `SECCOMP_ADDFD_FLAG_SEND` reply with the new fd as return value).
+  Listener fds are pollable; closing one listener cancels only that filter's
+  notifications with `ENOSYS` while other listeners keep working, and
   `SECCOMP_GET_NOTIF_SIZES` reports `{notif:80, resp:24, data:64}`.
 - **Legacy seccomp strict mode**: `prctl(PR_SET_SECCOMP, SECCOMP_MODE_STRICT)`
   or `seccomp(SECCOMP_SET_MODE_STRICT)` permits only `read`, `write`,
@@ -241,9 +248,8 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket/raw), `b
   kthread, and `IORING_SETUP_SQ_AFF`/fixed-file/buffer opcode variants and
   `IOSQE_IO_DRAIN` remain unsupported.
 - **Known remaining gaps**: external network routing/interface
-  configuration inside network namespaces,
-  `SECCOMP_IOCTL_NOTIF_ADDFD`/multiple independent listener filters, and the
-  remaining io_uring advanced opcodes/fixed-buffer semantics listed above.
+  configuration inside network namespaces, and the remaining io_uring
+  advanced opcodes/fixed-buffer semantics listed above.
 
 ## Container namespace (per silo)
 
@@ -329,8 +335,9 @@ normal `[[silos.strates]]` binary.
   wakeup, IOPOLL `GETEVENTS` reaping, network-namespace TCP/UDP loopback
   (`bind`/`listen`/`connect`/`accept`/adopt and UDP datagrams),
   cgroup-namespace `/sys/fs/cgroup` reads, path-isolation checks and writable
-  limit controls with parent-limit clamping plus `/proc/self/cgroup`;
-  scheme-level cgroup/network namespace isolation checks in `silo-test`,
+  limit controls with parent-limit clamping plus `/proc/self/cgroup`,
+  independent USER_NOTIF listeners and `NOTIF_ADDFD` auto/SETFD/CLOEXEC/SEND
+  injection; scheme-level cgroup/network namespace isolation checks in `silo-test`,
   `getcpu`, `waitid`, `socketpair` I/O,
   pathname `AF_UNIX` `bind`/`listen`/`connect`/`accept`, `SCM_RIGHTS` over
   `sendmsg`/`recvmsg`, `AF_UNIX` `SOCK_DGRAM`/`SOCK_SEQPACKET` and

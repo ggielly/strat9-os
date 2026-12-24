@@ -368,10 +368,12 @@ fn install_seccomp_filter(prog_ptr: u64, flags: u64) -> Result<Option<u32>, Sysc
         return Err(SyscallError::InvalidArgument);
     }
     let want_listener = flags & labi::SECCOMP_FILTER_FLAG_NEW_LISTENER != 0;
+    let listener = if want_listener {
+        Some(crate::process::seccomp_notify::SeccompListener::new())
+    } else {
+        None
+    };
     let listener_fd = if want_listener {
-        if task.process.seccomp_listener.lock().is_some() {
-            return Err(SyscallError::Busy);
-        }
         Some(vfs::open("/dev/null", OpenFlags::READ | OpenFlags::WRITE)?)
     } else {
         None
@@ -389,11 +391,13 @@ fn install_seccomp_filter(prog_ptr: u64, flags: u64) -> Result<Option<u32>, Sysc
         }
         return Err(SyscallError::OutOfMemory);
     }
-    filters.push(filter);
+    filters.push(crate::process::seccomp_notify::SeccompFilter::new(
+        filter,
+        listener.clone(),
+    ));
     drop(filters);
     if let Some(fd) = listener_fd {
-        let listener = crate::process::seccomp_notify::SeccompListener::new();
-        *task.process.seccomp_listener.lock() = Some(listener.clone());
+        let listener = listener.expect("listener allocated above");
         task.process
             .seccomp_listener_fds
             .lock()
@@ -454,6 +458,21 @@ fn linux_ioctl(fd: u64, request: u64, arg: u64) -> Result<u64, SyscallError> {
             } else {
                 Err(SyscallError::NotFound)
             }
+        }
+        labi::SECCOMP_IOCTL_NOTIF_ADDFD => {
+            if arg == 0 {
+                return Err(SyscallError::Fault);
+            }
+            let raw =
+                UserSliceRead::new(arg, labi::SECCOMP_NOTIF_ADDFD_SIZE)?.read_to_vec()?;
+            if raw.len() != labi::SECCOMP_NOTIF_ADDFD_SIZE {
+                return Err(SyscallError::Fault);
+            }
+            let addfd = labi::SeccompNotifAddfd::from_bytes(&raw)
+                .ok_or(SyscallError::InvalidArgument)?;
+            let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+            let remote_fd = listener.addfd(&task, addfd)?;
+            Ok(remote_fd as u64)
         }
         _ => Err(SyscallError::InvalidArgument),
     }
