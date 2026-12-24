@@ -32,7 +32,7 @@
 use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::sync::SpinLock;
+use crate::{sync::SpinLock, syscall::error::SyscallError, vfs::OpenFile};
 
 /// Socket type requested by `socket(2)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +62,7 @@ pub enum SocketState {
 pub struct UnixStreamInner {
     data: SpinLock<Vec<u8>>,
     eof: AtomicBool,
+    rights: SpinLock<Vec<Vec<UnixFd>>>,
 }
 
 impl core::fmt::Debug for UnixStreamInner {
@@ -78,6 +79,7 @@ impl UnixStreamInner {
         Arc::new(Self {
             data: SpinLock::new(Vec::new()),
             eof: AtomicBool::new(false),
+            rights: SpinLock::new(Vec::new()),
         })
     }
 
@@ -121,6 +123,113 @@ impl UnixStreamInner {
     pub fn is_eof(&self) -> bool {
         self.eof.load(Ordering::Acquire)
     }
+
+    pub fn push_rights(&self, fds: Vec<UnixFd>) {
+        if !fds.is_empty() {
+            self.rights.lock().push(fds);
+        }
+    }
+
+    pub fn pop_rights(&self) -> Option<Vec<UnixFd>> {
+        let mut rights = self.rights.lock();
+        if rights.is_empty() {
+            None
+        } else {
+            Some(rights.remove(0))
+        }
+    }
+}
+
+/// File object transferred through an `AF_UNIX` SCM_RIGHTS message.
+#[derive(Clone)]
+pub enum UnixFd {
+    /// Regular VFS open file.
+    File(Arc<OpenFile>),
+    /// Another Linux socket slot (socketpair endpoint).
+    Socket(LinuxSocket),
+}
+
+/// Listener state for a pathname `AF_UNIX` socket.
+pub struct UnixListener {
+    pub path: String,
+    pub listening: AtomicBool,
+    pub pending: SpinLock<Vec<(Arc<UnixStreamInner>, Arc<UnixStreamInner>)>>,
+}
+
+impl core::fmt::Debug for UnixListener {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("UnixListener")
+            .field("path", &self.path)
+            .field("listening", &self.is_listening())
+            .finish()
+    }
+}
+
+impl UnixListener {
+    pub fn new(path: String) -> Arc<Self> {
+        Arc::new(Self {
+            path,
+            listening: AtomicBool::new(false),
+            pending: SpinLock::new(Vec::new()),
+        })
+    }
+
+    pub fn set_listening(&self) {
+        self.listening.store(true, Ordering::Release);
+    }
+
+    pub fn is_listening(&self) -> bool {
+        self.listening.load(Ordering::Acquire)
+    }
+
+    pub fn push(&self, pair: (Arc<UnixStreamInner>, Arc<UnixStreamInner>)) {
+        self.pending.lock().push(pair);
+    }
+
+    pub fn pop(&self) -> Option<(Arc<UnixStreamInner>, Arc<UnixStreamInner>)> {
+        let mut pending = self.pending.lock();
+        if pending.is_empty() {
+            None
+        } else {
+            Some(pending.remove(0))
+        }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.pending.lock().is_empty()
+    }
+}
+
+/// Pathname `AF_UNIX` bindings, scoped by IPC namespace key.
+static UNIX_PATHS: SpinLock<BTreeMap<(u32, String), Arc<UnixListener>>> =
+    SpinLock::new(BTreeMap::new());
+
+pub fn unix_bind_path(
+    key: u32,
+    path: &str,
+    listener: Arc<UnixListener>,
+) -> Result<(), SyscallError> {
+    let mut map = UNIX_PATHS.lock();
+    if map.contains_key(&(key, String::from(path))) {
+        return Err(SyscallError::AlreadyExists);
+    }
+    map.insert((key, String::from(path)), listener);
+    Ok(())
+}
+
+pub fn unix_lookup_path(key: u32, path: &str) -> Option<Arc<UnixListener>> {
+    UNIX_PATHS.lock().get(&(key, String::from(path))).cloned()
+}
+
+pub fn unix_unbind_path(key: u32, path: &str, listener: &Arc<UnixListener>) {
+    let mut map = UNIX_PATHS.lock();
+    let remove = map
+        .get(&(key, String::from(path)))
+        .map(|current| Arc::ptr_eq(current, listener))
+        .unwrap_or(false);
+    if remove {
+        map.remove(&(key, String::from(path)));
+    }
 }
 
 /// One Linux socket slot keyed by its fake fd number.
@@ -134,6 +243,12 @@ pub struct LinuxSocket {
     pub unix_read: Option<Arc<UnixStreamInner>>,
     /// Write direction of a Unix stream pair (data read by the peer).
     pub unix_write: Option<Arc<UnixStreamInner>>,
+    /// Listener state for a pathname-bound `AF_UNIX` socket.
+    pub unix_listener: Option<Arc<UnixListener>>,
+    /// Bound/connected pathname for `getsockname`/close cleanup.
+    pub unix_path: Option<String>,
+    /// Peer pathname for connected `AF_UNIX` sockets.
+    pub unix_peer_path: Option<String>,
     /// Local TCP/UDP port (host byte order; 0 = unknown).
     pub local_port: u16,
     /// Peer IPv4 address (for connected sockets).
@@ -154,6 +269,9 @@ impl LinuxSocket {
             real_fd: None,
             unix_read: None,
             unix_write: None,
+            unix_listener: None,
+            unix_path: None,
+            unix_peer_path: None,
             local_port: 0,
             peer_addr: [0; 4],
             peer_port: 0,

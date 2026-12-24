@@ -76,19 +76,24 @@ stream, in-memory buffers), `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg`,
   `/net/tcp/adopt/<fid>`. UDP uses `/net/udp/bind/<port>`,
   `/net/udp/connect/<ip>/<port>` and ephemeral `/net/udp/send/<ip>/<port>`
   (read on a bound UDP handle strips the 19-byte datagram header).
-- `sendmsg`/`recvmsg` coalesce/scatter iovecs and honour `msg_name`; control
-  data (SCM_RIGHTS) is ignored.
+- `sendmsg`/`recvmsg` coalesce/scatter iovecs, honour `msg_name`, and decode/
+  encode `SCM_RIGHTS` control data (`SOL_SOCKET`/`SCM_RIGHTS`) transferring
+  VFS open files or `AF_UNIX` sockets with `MSG_CMSG_CLOEXEC`/`MSG_CTRUNC`.
+- `AF_UNIX` `SOCK_STREAM` supports pathname and abstract (leading-NUL) addresses
+  for `bind`/`listen`/`connect`/`accept`: bindings are validated through the
+  silo unveil path policy, scoped by IPC namespace, and removed on close.
 - `socketpair(AF_UNIX, SOCK_STREAM)` uses two in-memory directional buffers
-  stored in the two slots (no VFS fds beyond the fd placeholders).
+  stored in the two slots (no VFS fds beyond the fd placeholders); both
+  endpoints support `SCM_RIGHTS`.
 - `/net` paths go through the silo unveil policy. `poll` and epoll report
   socket readiness optimistically; `epoll_wait` returns immediately (0 when
   nothing is ready) and ignores timeouts.
 
 ### Not covered yet
 
-- **Sockets**: SCM_RIGHTS, `AF_UNIX` pathname bind/connect, blocking
-  `epoll_wait`/`recvmmsg` timeouts, and per-message `MSG_WAITFORONE` semantics
-  beyond switching subsequent iterations to nonblocking. `sendmmsg`/`recvmmsg`
+- **Sockets**: `AF_UNIX` `SOCK_DGRAM`/`SOCK_SEQPACKET` and `SCM_CREDENTIALS`,
+  blocking `epoll_wait`/`recvmmsg` timeouts, and per-message `MSG_WAITFORONE`
+  semantics beyond switching subsequent iterations to nonblocking. `sendmmsg`/`recvmmsg`
   iterate the existing `sendmsg`/`recvmsg` paths and fill `msg_len`.
   `connect` waits up to 5s for ESTABLISHED via `/net/tcp/connections` when that
   info file is available (and returns `ECONNREFUSED` on CLOSED); without it it
@@ -146,7 +151,7 @@ stream, in-memory buffers), `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg`,
   ACCEPT/CONNECT/OPENAT yet.
 - **Known remaining gaps**: real user/cgroup/time namespace backends and
   network namespace backend (fail-closed `/net` only), full cgroup hierarchy,
-  BPF seccomp filters, SCM_RIGHTS and full `AF_UNIX` pathname binding.
+  BPF seccomp filters, and `AF_UNIX` datagram/seqpacket sockets.
 
 ## Container namespace (per silo)
 
@@ -224,7 +229,8 @@ normal `[[silos.strates]]` binary.
   utsname bytes), `getuid`, `rseq` register/busy/unregister, `statx`,
   `openat2` (including `RESOLVE_BENEATH`), `io_uring` setup/enter/register
   with POLL_ADD/SENDMSG/RECVMSG/TIMEOUT, `getcpu`, `waitid`, `socketpair` I/O,
-  `epoll` wait,
+  pathname `AF_UNIX` `bind`/`listen`/`connect`/`accept`, `SCM_RIGHTS` over
+  `sendmsg`/`recvmsg`, `epoll` wait,
   `sendmmsg`/`recvmmsg`,
   `clone(CLONE_VM|CLONE_THREAD)` and `clone3` thread creation, and
   `exit_group`. It runs in the selftest ISO after `fork-test` and logs
