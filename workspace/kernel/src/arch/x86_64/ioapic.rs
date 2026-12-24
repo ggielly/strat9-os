@@ -37,6 +37,8 @@ static IOAPIC_BASE_VIRT: AtomicU64 = AtomicU64::new(0);
 
 /// GSI base for this I/O APIC
 static IOAPIC_GSI_BASE: AtomicU32 = AtomicU32::new(0);
+/// Number of redirection entries reported by IOAPICVER (0 = uninitialized).
+static IOAPIC_REDIR_COUNT: AtomicU32 = AtomicU32::new(0);
 
 /// MADT interrupt-source overrides, stored so PCI NIC drivers can route
 /// their IRQ correctly after the APIC init phase.
@@ -146,7 +148,8 @@ pub fn init(phys_addr: u32, gsi_base: u32) {
         }
     }
 
-    IOAPIC_INITIALIZED.store(true, Ordering::Relaxed);
+    IOAPIC_REDIR_COUNT.store(max_redir, Ordering::Release);
+    IOAPIC_INITIALIZED.store(true, Ordering::Release);
 
     log::info!(
         "I/O APIC: id={}, version={}, {} entries, GSI base={}, virt=0x{:X}",
@@ -166,12 +169,23 @@ pub fn init(phys_addr: u32, gsi_base: u32) {
 /// `trigger` is the trigger mode (0=edge, 1=level).
 /// `polarity` is the polarity (0=active high, 1=active low).
 pub fn route_irq(gsi: u32, lapic_id: u32, vector: u8, trigger: u8, polarity: u8) {
-    let gsi_base = IOAPIC_GSI_BASE.load(Ordering::Relaxed);
-    if gsi < gsi_base {
-        log::warn!("I/O APIC: GSI {} below base {}", gsi, gsi_base);
+    let Some(index) = redir_index(gsi) else {
+        log::warn!("I/O APIC: GSI {} out of range/uninitialized", gsi);
+        return;
+    };
+    if vector < 0x20 {
+        log::warn!("I/O APIC: refusing reserved vector {:#x} for GSI {}", vector, gsi);
         return;
     }
-    let index = gsi - gsi_base;
+    // The IOAPIC redirection destination field is 8 bits. Refuse oversized
+    // x2APIC IDs instead of truncating them onto another CPU.
+    if lapic_id > 0xFF {
+        log::warn!(
+            "I/O APIC: LAPIC ID {} cannot be encoded in IOAPIC destination field",
+            lapic_id
+        );
+        return;
+    }
 
     // Build redirection entry:
     // [7:0]   vector
@@ -193,9 +207,15 @@ pub fn route_irq(gsi: u32, lapic_id: u32, vector: u8, trigger: u8, polarity: u8)
     // Destination in bits [63:56]
     entry |= (lapic_id as u64) << 56;
 
-    // SAFETY: I/O APIC is initialized, index is valid
+    // SAFETY: I/O APIC is initialized, index validated above.
     unsafe {
-        write_redir(index, entry);
+        let reg_low = IOREDTBL_BASE + index * 2;
+        let reg_high = reg_low + 1;
+        // Program masked first so the destination/vector pair changes
+        // atomically from the device's point of view.
+        ioapic_write(reg_low, (entry as u32) | REDIR_MASK as u32);
+        ioapic_write(reg_high, (entry >> 32) as u32);
+        ioapic_write(reg_low, entry as u32);
     }
 
     log::debug!(
@@ -247,14 +267,24 @@ pub fn mask_legacy_irq(irq: u8, overrides: &[Option<InterruptSourceOverride>]) {
     log::debug!("I/O APIC: masked legacy IRQ{} (GSI{})", irq, gsi);
 }
 
+fn redir_index(gsi: u32) -> Option<u32> {
+    if !IOAPIC_INITIALIZED.load(Ordering::Acquire) {
+        return None;
+    }
+    let gsi_base = IOAPIC_GSI_BASE.load(Ordering::Acquire);
+    let index = gsi.checked_sub(gsi_base)?;
+    if index >= IOAPIC_REDIR_COUNT.load(Ordering::Acquire) {
+        return None;
+    }
+    Some(index)
+}
+
 /// Mask a GSI (disable the interrupt)
 pub fn mask_irq(gsi: u32) {
-    let gsi_base = IOAPIC_GSI_BASE.load(Ordering::Relaxed);
-    if gsi < gsi_base {
+    let Some(index) = redir_index(gsi) else {
         return;
-    }
-    let index = gsi - gsi_base;
-    // SAFETY: I/O APIC is initialized
+    };
+    // SAFETY: I/O APIC is initialized and index validated.
     unsafe {
         let entry = read_redir(index);
         write_redir(index, entry | REDIR_MASK);
@@ -264,12 +294,10 @@ pub fn mask_irq(gsi: u32) {
 /// Unmask a GSI (enable the interrupt)
 #[allow(dead_code)]
 pub fn unmask_irq(gsi: u32) {
-    let gsi_base = IOAPIC_GSI_BASE.load(Ordering::Relaxed);
-    if gsi < gsi_base {
+    let Some(index) = redir_index(gsi) else {
         return;
-    }
-    let index = gsi - gsi_base;
-    // SAFETY: I/O APIC is initialized
+    };
+    // SAFETY: I/O APIC is initialized and index validated.
     unsafe {
         let entry = read_redir(index);
         write_redir(index, entry & !REDIR_MASK);

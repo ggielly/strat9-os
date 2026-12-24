@@ -595,10 +595,17 @@ fn panic_draw_char(
 
 /// Pack RGB into a u32 using the pixel-format globals.
 pub(crate) fn panic_pack_rgb(fmt: u64, r: u8, g: u8, b: u8) -> u32 {
-    let red_shift = ((fmt >> 24) & 0xFF) as u8;
-    let green_shift = ((fmt >> 16) & 0xFF) as u8;
-    let blue_shift = ((fmt >> 8) & 0xFF) as u8;
-    (r as u32) << red_shift | (g as u32) << green_shift | (b as u32) << blue_shift
+    let red_shift = ((fmt >> 24) & 0xFF) as u32;
+    let green_shift = ((fmt >> 16) & 0xFF) as u32;
+    let blue_shift = ((fmt >> 8) & 0xFF) as u32;
+    fn place(value: u8, shift: u32) -> u32 {
+        if shift < 32 {
+            (value as u32) << shift
+        } else {
+            0
+        }
+    }
+    place(r, red_shift) | place(g, green_shift) | place(b, blue_shift)
 }
 
 /// Draw a NUL-terminated ASCII string at (x, y) using the panic framebuffer.
