@@ -303,6 +303,9 @@ impl<B: Backend> Server<B> {
         message: &[u8],
         transport: &mut dyn Transport,
     ) -> Result<(), ServerError> {
+        if message.len() > CAPACITY {
+            return send_error(transport, 0, 0, ERROR_BAD_LENGTH);
+        }
         let (header, body) = match Header::decode_message(message) {
             Ok(decoded) => decoded,
             Err(error) => {
@@ -1334,6 +1337,14 @@ mod tests {
         let mut long = frame(Opcode::PING, 0, 7, &Body::Ping { cookie });
         long.push(0);
         server.handle(peer, &long, &mut transport).expect("long");
+        assert_eq!(error_code_of(&transport.messages[0]), ERROR_BAD_LENGTH);
+
+        // Datagram larger than the protocol maximum is rejected before decoding.
+        transport.messages.clear();
+        let oversized = std::vec![0u8; CAPACITY + 1];
+        server
+            .handle(peer, &oversized, &mut transport)
+            .expect("oversized");
         assert_eq!(error_code_of(&transport.messages[0]), ERROR_BAD_LENGTH);
     }
 
