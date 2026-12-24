@@ -123,6 +123,7 @@ impl<'a> IeWriter<'a> {
     }
 
     pub fn raw(&mut self, id: u8, body: &[u8]) {
+        let body = &body[..body.len().min(255)];
         self.buf.push(id);
         self.buf.push(body.len() as u8);
         self.buf.extend_from_slice(body);
@@ -535,6 +536,11 @@ pub fn data_to_ethernet(frame: &[u8]) -> Option<Vec<u8>> {
 /// CCMP AAD for a data frame.  Returns the AAD and its length, which depends
 /// on A4 (WDS) and QoS control presence.
 pub fn ccmp_aad(frame: &[u8]) -> ([u8; 30], usize) {
+    // Callers normally pass a validated full 802.11 header; keep this
+    // helper panic-free for malformed/short frames too.
+    if frame.len() < 24 {
+        return ([0u8; 30], 0);
+    }
     let fc = u16::from_le_bytes([frame[0], frame[1]]);
     // Mask Retry/PM/MoreData, clear subtype bits for data, set Protected.
     let mut mask = fc & !(0x0800 | 0x1000 | 0x2000);
@@ -551,11 +557,17 @@ pub fn ccmp_aad(frame: &[u8]) -> ([u8; 30], usize) {
     aad[21] = 0;
     let mut len = 22usize;
     if a4 {
+        if frame.len() < 30 {
+            return (aad, len);
+        }
         aad[len..len + 6].copy_from_slice(&frame[24..30]);
         len += 6;
     }
     if qos {
         let qc = if a4 { 30 } else { 24 };
+        if frame.len() <= qc {
+            return (aad, len);
+        }
         aad[len] = frame[qc];
         aad[len + 1] = 0;
         len += 2;
@@ -565,15 +577,15 @@ pub fn ccmp_aad(frame: &[u8]) -> ([u8; 30], usize) {
 
 /// CCMP 13-byte nonce: priority | A2 | PN.
 pub fn ccmp_nonce(frame: &[u8], pn: &[u8; 6]) -> [u8; 13] {
-    let fc = u16::from_le_bytes([frame[0], frame[1]]);
-    let hdr = header_len(fc);
     let mut nonce = [0u8; 13];
-    nonce[0] = if fc & 0x0080 != 0 && hdr >= 26 {
-        frame[hdr - 2] & 0x0f // QoS TID for 802.11 data
-    } else {
-        0
-    };
-    nonce[1..7].copy_from_slice(&frame[10..16]);
+    if frame.len() >= 16 {
+        let fc = u16::from_le_bytes([frame[0], frame[1]]);
+        let hdr = header_len(fc);
+        if fc & 0x0080 != 0 && hdr >= 26 && frame.len() >= hdr - 2 {
+            nonce[0] = frame[hdr - 2] & 0x0f; // QoS TID for 802.11 data
+        }
+        nonce[1..7].copy_from_slice(&frame[10..16]);
+    }
     nonce[7..13].copy_from_slice(pn);
     nonce
 }
@@ -628,13 +640,23 @@ pub fn ccmp_unprotect(key: &[u8; 16], frame: &mut Vec<u8>, hdr_len: usize) -> Op
     let (aad, aad_len) = ccmp_aad(frame);
     let nonce = ccmp_nonce(frame, &pn);
     let mut mic = [0u8; CCMP_MIC_LEN];
-    mic.copy_from_slice(&frame[frame.len() - CCMP_MIC_LEN..]);
-    let mut payload = frame[hdr_len + CCMP_HDR_LEN..frame.len() - CCMP_MIC_LEN].to_vec();
-    if !ccm_decrypt(key, &nonce, &aad[..aad_len], &mut payload, &mic) {
+    let total = frame.len();
+    let payload_start = hdr_len + CCMP_HDR_LEN;
+    let payload_end = total - CCMP_MIC_LEN;
+    mic.copy_from_slice(&frame[payload_end..]);
+    if !ccm_decrypt(
+        key,
+        &nonce,
+        &aad[..aad_len],
+        &mut frame[payload_start..payload_end],
+        &mic,
+    ) {
         return None;
     }
-    frame.truncate(hdr_len);
-    frame.extend_from_slice(&payload);
+    // Drop the CCMP header and MIC by shifting the decrypted payload left.
+    let payload_len = payload_end - payload_start;
+    frame.copy_within(payload_start..payload_end, hdr_len);
+    frame.truncate(hdr_len + payload_len);
     Some(hdr_len)
 }
 
@@ -709,6 +731,26 @@ mod tests {
         assert!(ccmp_unprotect(&key, &mut f, hdr).is_some());
         let eth = data_to_ethernet(&f).unwrap();
         assert_eq!(&eth[12..], &[0x08, 0x00, 0xde, 0xad]);
+    }
+
+    #[test]
+    fn ccmp_helpers_reject_short_frames_without_panicking() {
+        let empty = [];
+        assert_eq!(ccmp_aad(&empty).1, 0);
+        let nonce = ccmp_nonce(&empty, &[1, 2, 3, 4, 5, 6]);
+        assert_eq!(&nonce[7..], &[1, 2, 3, 4, 5, 6]);
+
+        // A frame shorter than header+CCMP header+MIC is rejected.
+        let mut short = alloc::vec![0u8; 20];
+        assert!(ccmp_unprotect(&[0u8; 16], &mut short, 24).is_none());
+
+        // IeWriter must never emit a length byte that disagrees with the body.
+        let mut buf = Vec::new();
+        let mut ie = IeWriter::new(&mut buf);
+        ie.raw(1, &[0xAA; 300]);
+        assert_eq!(buf[0], 1);
+        assert_eq!(buf[1], 255);
+        assert_eq!(buf.len(), 2 + 255);
     }
 
     #[test]

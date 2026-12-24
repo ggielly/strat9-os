@@ -124,10 +124,9 @@ impl Mlme {
         let Some(info) = parse_beacon(frame, rssi) else {
             return;
         };
-        if info.ssid() != cfg.ssid() {
-            if !cfg.hidden {
-                return;
-            }
+        let ssid_matches = info.ssid() == cfg.ssid() || (cfg.hidden && info.ssid().is_empty());
+        if !ssid_matches {
+            return;
         }
         if !info.wpa2_psk_ccmp {
             return;
@@ -199,9 +198,13 @@ impl Mlme {
         };
         let mut out = Vec::new();
         let mut event = None;
+        let addr_ok = frame.len() >= 24
+            && frame[4..10] == self.sta
+            && frame[10..16] == bss.bssid
+            && frame[16..22] == bss.bssid;
 
         if let Some((seq, status)) = parse_auth_response(frame) {
-            if seq != 2 {
+            if !addr_ok || seq != 2 {
                 return Ok((out, None));
             }
             if self.state != MlmeState::Authenticating {
@@ -228,6 +231,9 @@ impl Mlme {
         }
 
         if let Some((status, aid)) = parse_assoc_response(frame) {
+            if !addr_ok {
+                return Ok((out, None));
+            }
             if self.state != MlmeState::Associating {
                 return Ok((out, None));
             }
@@ -425,5 +431,57 @@ mod tests {
         eapol.extend_from_slice(&[2, EAPOL_TYPE_KEY, 0, 0]);
         let frame = build_eapol_data_frame(bssid, sta, &eapol, 0);
         assert!(extract_eapol(&frame).is_some());
+    }
+
+    fn beacon(ssid: &[u8], bssid: [u8; 6]) -> Vec<u8> {
+        let mut f = Vec::new();
+        f.extend_from_slice(
+            &(crate::dot11::FC_TYPE_MGMT | crate::dot11::FC_SUBTYPE_BEACON).to_le_bytes(),
+        );
+        f.extend_from_slice(&[0, 0]);
+        f.extend_from_slice(&bssid);
+        f.extend_from_slice(&bssid);
+        f.extend_from_slice(&bssid);
+        f.extend_from_slice(&[0, 0]);
+        f.extend_from_slice(&[0u8; 8]);
+        f.extend_from_slice(&100u16.to_le_bytes());
+        f.extend_from_slice(&0x0431u16.to_le_bytes());
+        let mut ie = crate::dot11::IeWriter::new(&mut f);
+        if !ssid.is_empty() {
+            ie.ssid(ssid);
+        }
+        ie.ds_param(6);
+        ie.rsn_wpa2_psk_ccmp();
+        f
+    }
+
+    #[test]
+    fn hidden_scan_does_not_accept_wrong_ssid() {
+        let text = "[wifi]\nenabled=true\nssid=\"IEEE\"\npassphrase=\"password\"\nhidden=true\n";
+        let hidden_cfg = crate::config::parse(text).unwrap();
+        let mut mlme = Mlme::new([2; 6]);
+        mlme.start_scan();
+        mlme.on_beacon(&beacon(b"Other", [3; 6]), -40, &hidden_cfg);
+        assert!(mlme.candidate().is_none());
+        mlme.on_beacon(&beacon(b"", [4; 6]), -30, &hidden_cfg);
+        assert!(mlme.candidate().is_some());
+    }
+
+    #[test]
+    fn auth_response_from_wrong_bssid_is_ignored() {
+        let cfg = cfg();
+        let sta = [0x02, 0, 0, 0, 0, 1];
+        let bssid = [0x02, 0, 0, 0, 0, 2];
+        let mut mlme = Mlme::new(sta);
+        mlme.begin_direct_join(&cfg, bssid, 6).unwrap();
+        let mut body = Vec::new();
+        body.extend_from_slice(&0u16.to_le_bytes());
+        body.extend_from_slice(&2u16.to_le_bytes());
+        body.extend_from_slice(&0u16.to_le_bytes());
+        let spoofed = mgmt(FC_TYPE_MGMT | FC_SUBTYPE_AUTH, sta, [9; 6], &body);
+        let (out, ev) = mlme.on_mgmt(&spoofed, &cfg, &[0; 32]).unwrap();
+        assert!(out.is_empty());
+        assert_eq!(ev, None);
+        assert_eq!(mlme.state, MlmeState::Authenticating);
     }
 }

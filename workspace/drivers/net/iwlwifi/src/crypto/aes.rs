@@ -267,10 +267,17 @@ pub fn key_unwrap(kek: &[u8; 16], wrapped: &[u8], out: &mut [u8]) -> Option<usiz
             out[i * 8..i * 8 + 8].copy_from_slice(&block[8..]);
         }
     }
-    // Integrity check: A must equal the default IV 0xA6A6A6A6A6A6A6A6.
-    if a == [0xA6; 8] {
+    // Integrity check (constant-time): A must equal the default IV
+    // 0xA6A6A6A6A6A6A6A6.
+    let mut diff = 0u8;
+    for b in a {
+        diff |= b ^ 0xA6;
+    }
+    if diff == 0 {
         Some(n * 8)
     } else {
+        // Never leave unauthenticated unwrapped bytes in the caller buffer.
+        out[..n * 8].fill(0);
         None
     }
 }
@@ -360,5 +367,12 @@ mod tests {
         let m = key_unwrap(&kek, &wrapped[..24], &mut out).unwrap();
         assert_eq!(m, 16);
         assert_eq!(out, key);
+
+        // Tampering must fail and clear any unwrapped bytes.
+        let mut bad = wrapped[..24].to_vec();
+        bad[5] ^= 0xff;
+        let mut leaked = [0xAAu8; 16];
+        assert!(key_unwrap(&kek, &bad, &mut leaked).is_none());
+        assert!(leaked.iter().all(|&b| b == 0));
     }
 }
