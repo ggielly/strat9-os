@@ -264,6 +264,12 @@ fn parse_namespaces(linux: &Value) -> Result<Vec<String>, OciError> {
             .as_object()
             .ok_or(OciError::Invalid("namespace must be an object"))?;
         let typ = opt_string(ns_obj, "type")?.ok_or(OciError::Missing("namespaces.type"))?;
+        if !matches!(
+            typ.as_str(),
+            "pid" | "uts" | "mount" | "ipc" | "network" | "user" | "cgroup" | "time"
+        ) {
+            return Err(OciError::Invalid("unknown namespace type"));
+        }
         out.push(typ);
     }
     Ok(out)

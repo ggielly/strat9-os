@@ -345,6 +345,7 @@ fn build_child_task(
         irq_signal_delivery_blocked: AtomicBool::new(false),
         cleanup_on_drop: AtomicBool::new(false),
         rseq_ptr: AtomicU64::new(0),
+        rseq_cpu: AtomicU32::new(u32::MAX),
         signal_stack: SyncUnsafeCell::new(parent_sigstack),
         itimers: crate::process::timer::ITimers::new(),
         wake_pending: AtomicBool::new(false),

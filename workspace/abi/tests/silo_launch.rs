@@ -41,6 +41,28 @@ fn silo_mount_desc_layout_is_stable() {
 
 #[test]
 fn linux_abi_syscall_numbers_are_stable() {
+    assert_eq!(SiloLaunch::NS_FLAG_PID, 1);
+    assert_eq!(SiloLaunch::NS_FLAG_UTS, 1 << 1);
+    assert_eq!(SiloLaunch::NS_FLAG_MOUNT, 1 << 2);
+    assert_eq!(SiloLaunch::NS_FLAG_IPC, 1 << 3);
+    assert_eq!(SiloLaunch::NS_FLAG_NET, 1 << 4);
+    assert_eq!(SiloLaunch::NS_FLAG_USER, 1 << 5);
+    assert_eq!(SiloLaunch::NS_FLAG_CGROUP, 1 << 6);
+    assert_eq!(SiloLaunch::NS_FLAG_TIME, 1 << 7);
+    assert_eq!(SiloLaunch::NS_FLAG_ALL, 0xff);
+    assert_eq!(
+        SiloLaunch::namespace_flag_for_oci("pid"),
+        Some(SiloLaunch::NS_FLAG_PID)
+    );
+    assert_eq!(
+        SiloLaunch::namespace_flag_for_oci("network"),
+        Some(SiloLaunch::NS_FLAG_NET)
+    );
+    assert_eq!(
+        SiloLaunch::namespace_flag_for_oci("cgroup"),
+        Some(SiloLaunch::NS_FLAG_CGROUP)
+    );
+    assert_eq!(SiloLaunch::namespace_flag_for_oci("bogus"), None);
     assert_eq!(SYS_PROC_SET_ABI, 313);
     assert_eq!(SYS_SILO_SET_LAUNCH, 815);
     assert_eq!(PROC_ABI_NATIVE, 0);

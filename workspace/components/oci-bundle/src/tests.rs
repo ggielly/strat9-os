@@ -102,6 +102,18 @@ fn rejects_bad_shapes() {
         parse_config(br#"{"root": {"path": 1}}"#),
         Err(OciError::Invalid(_))
     ));
+    assert_eq!(
+        parse_config(br#"{"linux": {"namespaces": [{"type": "bogus"}]}}"#).unwrap_err(),
+        OciError::Invalid("unknown namespace type")
+    );
+    let all_ns = parse_config(
+        br#"{"linux": {"namespaces": [
+            {"type":"pid"},{"type":"uts"},{"type":"mount"},{"type":"ipc"},
+            {"type":"network"},{"type":"user"},{"type":"cgroup"},{"type":"time"}
+        ]}}"#,
+    )
+    .unwrap();
+    assert_eq!(all_ns.namespaces.len(), 8);
     assert!(matches!(
         parse_config(br#"{"process": {"args": ["/x"], "env": [1]}}"#),
         Err(OciError::Invalid(_))

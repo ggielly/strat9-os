@@ -100,17 +100,31 @@ stream, in-memory buffers), `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg`,
   process wait rather than detached async reaping.
 - **`statx`/`rseq`/`openat2`**: `statx` fills the basic 256-byte record
   (`STATX_BASIC_STATS`). `rseq` validates the 32-byte aligned registration,
-  fills `cpu_id_start`/`cpu_id` at registration and enforces single
-  registration (`EBUSY`); it does not refresh the CPU ids on migration.
-  `openat2` validates `open_how` size/flags/mode and common `RESOLVE_*` bits,
-  rejects `RESOLVE_BENEATH|RESOLVE_IN_ROOT` together, and opens through the same
-  VFS path checks; the `RESOLVE_*` restrictions are not separately enforced.
-- **Namespaces**: `linux.namespaces` entry `pid` enables per-silo local PIDs
-  from 1; `getpid`/`gettid`/`getppid`/`fork`/`wait4`/`kill`/`tkill`/`tgkill`
-  and process-group calls translate between local and global IDs. Group and
-  broadcast signals are refused inside a PID namespace. Network, IPC, user and
-  cgroup namespaces, cgroups and seccomp are not enforced; other namespace
-  names are carried without further effect.
+  fills `cpu_id_start`/`cpu_id` at registration, enforces single registration
+  (`EBUSY`) and refreshes the CPU ids at context-switch safe points when the
+  task migrates. `openat2` validates `open_how` size/flags/mode and common
+  `RESOLVE_*` bits, rejects `RESOLVE_BENEATH|RESOLVE_IN_ROOT` together, and
+  enforces `RESOLVE_BENEATH` (EXDEV on absolute/escaping paths),
+  `RESOLVE_IN_ROOT` (component clamping at the dirfd/cwd base),
+  `RESOLVE_NO_XDEV` (mount-scheme comparison) and a best-effort
+  `RESOLVE_NO_SYMLINKS` walk (ELOOP). `RESOLVE_NO_MAGICLINKS` and
+  `RESOLVE_CACHED` are accepted as no-ops.
+- **Namespaces**: `linux.namespaces` maps every OCI type (`pid`, `uts`,
+  `mount`, `ipc`, `network`, `user`, `cgroup`, `time`) to a validated
+  `SiloLaunch::namespace_flags` bit. `pid` enables per-silo local PIDs from 1;
+  `getpid`/`gettid`/`getppid`/`fork`/`wait4`/`kill`/`tkill`/`tgkill` and
+  process-group calls translate between local and global IDs, with
+  group/broadcast signals refused inside a PID namespace. `uts` and `mount`
+  match the per-silo hostname/domainname and rootfs/bind-mount views. `ipc`
+  scopes the v1 and v2 namespace binding tables by silo id (a silo with
+  `NS_FLAG_IPC` no longer resolves endpoints bound by the host or another
+  silo); the global VFS mount table is still shared by IPC port mount paths.
+  `network`, `user`, `cgroup` and `time` are validated and carried in the silo
+  record, but full network-stack, uid/gid-map, cgroup and time namespace
+  isolation, cgroup resource controllers and seccomp filters are not enforced.
+- **Known remaining gaps**: `io_uring`, `waitid`, `getcpu`, seccomp, real
+  network/user/cgroup namespace backends and cgroup controllers return
+  `ENOSYS`/remain unenforced.
 - **`io_uring`, `waitid`, `getcpu`** and the rest of the table return `ENOSYS`.
 
 ## Container namespace (per silo)
@@ -125,7 +139,7 @@ stream, in-memory buffers), `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg`,
 | `root_flags` | bit 0 = rootfs read-only (writes under the rootfs are refused) |
 | `hostname_ptr`/`hostname_len`, `domainname_ptr`/`domainname_len` | per-silo UTS names (`uname`) |
 | `uid`, `gid` | task credentials applied at start |
-| `namespace_flags` | bit 0 = PID namespace (`SiloLaunch::NS_FLAG_PID`) |
+| `namespace_flags` | `NS_FLAG_*`: bit 0 PID, bit 1 UTS, bit 2 mount, bit 3 IPC, bit 4 network, bit 5 user, bit 6 cgroup, bit 7 time |
 | `mounts_ptr`/`mounts_count` | up to 32 `SiloMountDesc { dest_ptr, dest_len, src_ptr, src_len, flags }` (40 bytes each) |
 
 Mount flags: bit 0 `FLAG_READ_ONLY`, bit 1 `FLAG_TMPFS`.
@@ -184,7 +198,8 @@ normal `[[silos.strates]]` binary.
 - Kernel selftest (`linux-abi-test`): a Ring-3 task with `ProcessAbi::Linux`
   runs `getpid`, `socket`+`close`, `brk`, `uname` (checking the `Linux`
   utsname bytes), `getuid`, `rseq` register/busy/unregister, `statx`,
-  `openat2`, `socketpair` I/O, `epoll` wait, `sendmmsg`/`recvmmsg`,
+  `openat2` (including `RESOLVE_BENEATH`), `socketpair` I/O, `epoll` wait,
+  `sendmmsg`/`recvmmsg`,
   `clone(CLONE_VM|CLONE_THREAD)` and `clone3` thread creation, and
   `exit_group`. It runs in the selftest ISO after `fork-test` and logs
   `[linux-abi-test] summary: PASS`.

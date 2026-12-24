@@ -27,11 +27,7 @@
 //! effect and existing SEND handles keep working after an unbind.
 
 use crate::{ipc::v2::endpoint::Endpoint, sync::SpinLock, syscall::error::SyscallError};
-use alloc::{
-    collections::BTreeMap,
-    string::String,
-    sync::Arc,
-};
+use alloc::{collections::BTreeMap, string::String, sync::Arc};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 struct NsV2Entry {
@@ -39,14 +35,16 @@ struct NsV2Entry {
     owner_silo: u32,
 }
 
-static NS_V2: SpinLock<BTreeMap<String, NsV2Entry>> = SpinLock::new(BTreeMap::new());
+/// `(ipc_namespace_key, path) -> endpoint`.
+static NS_V2: SpinLock<BTreeMap<(u32, String), NsV2Entry>> = SpinLock::new(BTreeMap::new());
 /// Boot-lifetime connection id source; ids are never reused.
 static NEXT_CONN: AtomicU64 = AtomicU64::new(1);
 
 /// Resolve `path` to its bound endpoint.
 pub fn lookup_ep(path: &str) -> Option<Arc<Endpoint>> {
     let path = super::normalize_path(path).ok()?;
-    NS_V2.lock().get(&path).map(|entry| entry.ep.clone())
+    let key = crate::silo::current_ipc_namespace_key();
+    NS_V2.lock().get(&(key, path)).map(|entry| entry.ep.clone())
 }
 
 /// Return whether `path` is bound and owned by `silo`.
@@ -56,8 +54,8 @@ pub fn is_owned_by(path: &str, silo: u32) -> bool {
     };
     NS_V2
         .lock()
-        .get(&path)
-        .is_some_and(|entry| entry.owner_silo == silo)
+        .iter()
+        .any(|((_, p), entry)| *p == path && entry.owner_silo == silo)
 }
 
 /// Bind `ep` at `path` on behalf of `owner_silo`.
@@ -72,27 +70,31 @@ pub fn bind(
     admin: bool,
 ) -> Result<(), SyscallError> {
     let path = super::normalize_path(path)?;
+    let key = crate::silo::current_ipc_namespace_key();
     let mut ns = NS_V2.lock();
-    if let Some(existing) = ns.get(&path) {
+    let map_key = (key, path);
+    if let Some(existing) = ns.get(&map_key) {
         if !replace || (existing.owner_silo != owner_silo && !admin) {
             return Err(SyscallError::AlreadyExists);
         }
     }
-    ns.insert(path, NsV2Entry { ep, owner_silo });
+    ns.insert(map_key, NsV2Entry { ep, owner_silo });
     Ok(())
 }
 
 /// Remove `path` when `caller_silo` owns it or the caller is the silo admin.
 pub fn unbind(path: &str, caller_silo: u32, admin: bool) -> Result<(), SyscallError> {
     let path = super::normalize_path(path)?;
+    let key = crate::silo::current_ipc_namespace_key();
     let mut ns = NS_V2.lock();
-    let Some(entry) = ns.get(&path) else {
+    let map_key = (key, path);
+    let Some(entry) = ns.get(&map_key) else {
         return Err(SyscallError::NotFound);
     };
     if entry.owner_silo != caller_silo && !admin {
         return Err(SyscallError::PermissionDenied);
     }
-    ns.remove(&path);
+    ns.remove(&map_key);
     Ok(())
 }
 

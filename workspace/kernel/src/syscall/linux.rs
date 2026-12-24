@@ -399,7 +399,7 @@ fn linux_openat2(dir_fd: u64, path_ptr: u64, how_ptr: u64, size: u64) -> Result<
 
     let path = read_path(path_ptr)?;
     let converted = posix_oflags_to_strat9(flags as u32);
-    let fd = vfs::open_at(linux_dirfd(dir_fd), &path, converted)?;
+    let fd = vfs::open_at2(linux_dirfd(dir_fd), &path, converted, resolve)?;
     if flags & O_CREAT != 0 && mode != 0 {
         let _ = vfs::sys_fchmod(fd, mode & 0o7777);
     }
@@ -935,6 +935,32 @@ fn linux_clone3(frame: &mut SyscallFrame, args_ptr: u64, size: u64) -> Result<u6
     )
 }
 
+/// Refresh the registered Linux `struct rseq` CPU ids for the current task
+/// when it is scheduled on a different CPU. Called at context-switch safe
+/// points (after the new address space is active).
+pub(crate) fn sync_current_rseq_cpu() {
+    let Some(task) = current_task_clone() else {
+        return;
+    };
+    let ptr = task.rseq_ptr.load(core::sync::atomic::Ordering::Acquire);
+    if ptr == 0 {
+        return;
+    }
+    let cpu = crate::arch::percpu::current_cpu_index() as u32;
+    if task.rseq_cpu.load(core::sync::atomic::Ordering::Relaxed) == cpu {
+        return;
+    }
+    let mut cpu_ids = [0u8; 8];
+    cpu_ids[0..4].copy_from_slice(&cpu.to_le_bytes());
+    cpu_ids[4..8].copy_from_slice(&cpu.to_le_bytes());
+    if let Ok(slice) = UserSliceWrite::new(ptr, cpu_ids.len()) {
+        if slice.copy_from(&cpu_ids) == cpu_ids.len() {
+            task.rseq_cpu
+                .store(cpu, core::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 fn linux_rseq(ptr: u64, len: u64, flags: u64, sig: u64) -> Result<u64, SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::Fault)?;
     if ptr == 0 {
@@ -964,6 +990,8 @@ fn linux_rseq(ptr: u64, len: u64, flags: u64, sig: u64) -> Result<u64, SyscallEr
     UserSliceWrite::new(ptr, cpu_ids.len())?.copy_from(&cpu_ids);
     task.rseq_ptr
         .store(ptr, core::sync::atomic::Ordering::Release);
+    task.rseq_cpu
+        .store(cpu, core::sync::atomic::Ordering::Release);
     Ok(0)
 }
 

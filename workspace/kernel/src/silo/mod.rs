@@ -942,6 +942,9 @@ struct Silo {
     root_readonly: bool,
     /// Per-silo PID namespace (local PIDs start at 1).
     pid_namespace: bool,
+    /// Namespace flags configured by `SiloLaunch::namespace_flags`
+    /// (PID/UTS/mount/IPC/network/user/cgroup/time).
+    namespace_flags: u64,
     ns_pids: Vec<(u32, TaskId)>,
     /// Per-silo UTS nodename/domainname (partial UTS namespace).
     hostname: Option<String>,
@@ -1169,6 +1172,7 @@ impl SiloManager {
             tmpfs_mounts: Vec::new(),
             root_readonly: false,
             pid_namespace: false,
+            namespace_flags: 0,
             ns_pids: Vec::new(),
             hostname: None,
             domainname: None,
@@ -2026,6 +2030,56 @@ pub fn local_ppid_for_current_task() -> Option<u32> {
     )
 }
 
+/// Namespace key for the current task: the silo id when the silo has the
+/// given namespace flag, or 0 for the shared host namespace.
+pub fn current_namespace_key(flag: u64) -> u32 {
+    let Some(task) = current_task_clone() else {
+        return 0;
+    };
+    let mgr = SILO_MANAGER.lock();
+    let Some(silo_id) = mgr.silo_for_task(task.id) else {
+        return 0;
+    };
+    match mgr.get(silo_id) {
+        Ok(silo) if silo.namespace_flags & flag != 0 => silo_id,
+        _ => 0,
+    }
+}
+
+/// Per-silo IPC namespace key (`NS_FLAG_IPC`).
+pub fn current_ipc_namespace_key() -> u32 {
+    current_namespace_key(strat9_abi::data::SiloLaunch::NS_FLAG_IPC)
+}
+
+/// Per-silo network namespace key (`NS_FLAG_NET`).
+pub fn current_net_namespace_key() -> u32 {
+    current_namespace_key(strat9_abi::data::SiloLaunch::NS_FLAG_NET)
+}
+
+/// Per-silo user namespace key (`NS_FLAG_USER`).
+pub fn current_user_namespace_key() -> u32 {
+    current_namespace_key(strat9_abi::data::SiloLaunch::NS_FLAG_USER)
+}
+
+/// Per-silo cgroup namespace key (`NS_FLAG_CGROUP`).
+pub fn current_cgroup_namespace_key() -> u32 {
+    current_namespace_key(strat9_abi::data::SiloLaunch::NS_FLAG_CGROUP)
+}
+
+/// Namespace flags configured for the current task's silo (0 outside silos).
+pub fn current_namespace_flags() -> u64 {
+    let Some(task) = current_task_clone() else {
+        return 0;
+    };
+    let mgr = SILO_MANAGER.lock();
+    let Some(silo_id) = mgr.silo_for_task(task.id) else {
+        return 0;
+    };
+    mgr.get(silo_id)
+        .map(|silo| silo.namespace_flags)
+        .unwrap_or(0)
+}
+
 /// Full path namespace (rootfs + bind mounts) of the current task's silo.
 pub fn namespace_for_current_task() -> SiloNamespace {
     let Some(task) = current_task_clone() else {
@@ -2193,6 +2247,7 @@ pub fn kernel_spawn_strate(
             tmpfs_mounts: Vec::new(),
             root_readonly: false,
             pid_namespace: false,
+            namespace_flags: 0,
             ns_pids: Vec::new(),
             hostname: None,
             domainname: None,
@@ -2482,6 +2537,7 @@ pub fn register_boot_strate_task(task_id: TaskId, label: &str) -> Result<u32, Sy
             tmpfs_mounts: Vec::new(),
             root_readonly: false,
             pid_namespace: false,
+            namespace_flags: 0,
             ns_pids: Vec::new(),
             hostname: None,
             domainname: None,
@@ -3293,7 +3349,7 @@ pub fn sys_silo_set_launch(handle: u64, launch_ptr: u64) -> Result<u64, SyscallE
     }
     let root_readonly = root_flags & 1 != 0;
     let namespace_flags = field(17);
-    if namespace_flags & !strat9_abi::data::SiloLaunch::NS_FLAG_PID != 0 {
+    if namespace_flags & !strat9_abi::data::SiloLaunch::NS_FLAG_ALL != 0 {
         return Err(SyscallError::InvalidArgument);
     }
     let pid_namespace = namespace_flags & strat9_abi::data::SiloLaunch::NS_FLAG_PID != 0;
@@ -3351,6 +3407,7 @@ pub fn sys_silo_set_launch(handle: u64, launch_ptr: u64) -> Result<u64, SyscallE
         silo.launch_gid = launch_gid;
         silo.mounts = mounts;
         silo.pid_namespace = pid_namespace;
+        silo.namespace_flags = namespace_flags;
         silo.ns_pids.clear();
         core::mem::replace(&mut silo.tmpfs_mounts, tmpfs_mounts)
     };

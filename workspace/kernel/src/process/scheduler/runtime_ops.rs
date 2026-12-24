@@ -43,9 +43,8 @@ pub fn sleep_current_task_ticks(ticks: u64) {
         return;
     };
 
-    let deadline = super::now_ns().saturating_add(
-        ticks.saturating_mul(crate::arch::timer::NS_PER_TICK),
-    );
+    let deadline =
+        super::now_ns().saturating_add(ticks.saturating_mul(crate::arch::timer::NS_PER_TICK));
     task.wake_deadline_ns
         .store(deadline, core::sync::atomic::Ordering::Relaxed);
 
@@ -397,6 +396,7 @@ pub fn finish_switch() {
     }
 
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    crate::syscall::linux::sync_current_rseq_cpu();
 
     // Process deferred work raised by the timer interrupt.
     // This is a safe point: we're on the new task's kernel stack with no
@@ -508,6 +508,8 @@ pub fn finish_interrupt_switch() {
         }
         core::hint::spin_loop();
     }
+
+    crate::syscall::linux::sync_current_rseq_cpu();
 
     // Process deferred work raised by the timer interrupt.
     // Safe point: we're on the new task's kernel stack with no scheduler
@@ -869,7 +871,9 @@ pub fn maybe_preempt_from_interrupt(
             };
             if let Some(reason) = invalid_reason {
                 #[cfg(target_arch = "x86_64")]
-                unsafe { core::arch::asm!("mov al, 'A'; out 0xe9, al", out("al") _) };
+                unsafe {
+                    core::arch::asm!("mov al, 'A'; out 0xe9, al", out("al") _)
+                };
                 if let Some(frame) = iret_frame {
                     crate::serial_force_println!(
                         "[sched-iret] reject task='{}' id={} cpu={} frame={:#018x} reason={} rip={:#018x} cs={:#06x} rflags={:#018x} rsp={:#018x} ss={:#06x}",
