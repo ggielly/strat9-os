@@ -37,6 +37,12 @@ mod reuse {
     define_freelist_allocator!(pub(super) struct ReuseAlloc; heap_size = 1 << 20;);
 }
 
+mod guards {
+    use alloc_freelist::define_freelist_allocator;
+
+    define_freelist_allocator!(pub(super) struct GuardAlloc; heap_size = 1 << 20;);
+}
+
 #[test]
 fn basic_alloc_write_read_dealloc() {
     unsafe {
@@ -145,5 +151,40 @@ fn oversized_allocation_returns_null_not_panics() {
         let layout = Layout::from_size_align(1 << 30, 8).unwrap(); // 1 GiB
         let p = ALLOC.alloc(layout);
         assert!(p.is_null());
+    }
+}
+
+#[test]
+fn over_aligned_impossible_layout_returns_null_without_overflow() {
+    unsafe {
+        // Alignment larger than the address space can satisfy must fail
+        // cleanly instead of wrapping the alignment arithmetic.
+        let layout = Layout::from_size_align(16, 1usize << 40).unwrap();
+        let p = guards::GuardAlloc.alloc(layout);
+        assert!(p.is_null(), "impossible alignment must fail cleanly");
+    }
+}
+
+#[test]
+fn double_free_is_ignored_without_corrupting_the_free_list() {
+    unsafe {
+        let layout = Layout::from_size_align(64, 8).unwrap();
+        let a = guards::GuardAlloc.alloc(layout);
+        assert!(!a.is_null());
+        guards::GuardAlloc.dealloc(a, layout);
+        // A second free of the same pointer must not insert it twice.
+        guards::GuardAlloc.dealloc(a, layout);
+
+        let b = guards::GuardAlloc.alloc(layout);
+        let c = guards::GuardAlloc.alloc(layout);
+        assert!(!b.is_null());
+        assert!(!c.is_null());
+        assert_ne!(b, c, "double-free corrupted the free list (aliased blocks)");
+        *b = 0xAA;
+        *c = 0x55;
+        assert_eq!(*b, 0xAA);
+        assert_eq!(*c, 0x55);
+        guards::GuardAlloc.dealloc(b, layout);
+        guards::GuardAlloc.dealloc(c, layout);
     }
 }

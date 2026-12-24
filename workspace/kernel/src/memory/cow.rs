@@ -40,16 +40,10 @@
 //! - COW_LOCK protects flag changes and frame free
 //! - TLB shootdown is performed after modifying page table flags
 
-use crate::{
-    memory::{
-        frame::{frame_flags, get_meta, PhysFrame},
-        ownership_table, release_owned_block, resolve_handle, BlockHandle, OwnerError,
-        RemoveRefResult,
-    },
-    sync::SpinLock,
+use crate::memory::{
+    frame::{frame_flags, get_meta, PhysFrame},
+    ownership_table, release_owned_block, resolve_handle, BlockHandle, OwnerError, RemoveRefResult,
 };
-
-static COW_LOCK: SpinLock<()> = SpinLock::new(());
 
 /// Performs the frame to pfn operation.
 #[inline]
@@ -117,18 +111,12 @@ pub fn frame_get_refcount(frame: PhysFrame) -> u32 {
 
 /// Set COW flag on a frame (SMP-safe).
 pub fn frame_set_cow(frame: PhysFrame) {
-    let _lock = COW_LOCK.lock();
-    let meta = frame_meta(frame);
-    let flags = meta.get_flags() | frame_flags::COW;
-    meta.set_flags(flags);
+    frame_meta(frame).or_flags(frame_flags::COW);
 }
 
 /// Clear COW flag on a frame (SMP-safe).
 pub fn frame_clear_cow(frame: PhysFrame) {
-    let _lock = COW_LOCK.lock();
-    let meta = frame_meta(frame);
-    let flags = meta.get_flags() & !frame_flags::COW;
-    meta.set_flags(flags);
+    frame_meta(frame).and_flags(!frame_flags::COW);
 }
 
 /// Check if a frame is marked as COW (lock-free read).
@@ -138,10 +126,7 @@ pub fn frame_is_cow(frame: PhysFrame) -> bool {
 
 /// Mark a frame as DLL (shared, never COW) (SMP-safe).
 pub fn frame_set_dll(frame: PhysFrame) {
-    let _lock = COW_LOCK.lock();
-    let meta = frame_meta(frame);
-    let flags = meta.get_flags() | frame_flags::DLL;
-    meta.set_flags(flags);
+    frame_meta(frame).or_flags(frame_flags::DLL);
 }
 
 /// Check if a frame is a DLL frame (lock-free read).

@@ -861,6 +861,8 @@ pub(crate) fn vmalloc(size: usize, token: &IrqDisabledToken) -> Result<*mut u8, 
 
         let virt_base = VMALLOC_VIRT_START + ((*alloc_node).start_page as u64 * 4096);
 
+        let mut mapped_pages = 0usize;
+        let mut map_failed = false;
         for i in 0..pages {
             let frame = frames.get(i);
             let page_virt = virt_base + (i as u64 * 4096);
@@ -877,14 +879,34 @@ pub(crate) fn vmalloc(size: usize, token: &IrqDisabledToken) -> Result<*mut u8, 
                     let pg = Page::containing_address(VirtAddr::new(pv));
                     let _ = unmap_page_kernel(pg);
                 }
-                (*alloc_node).frames = None;
-                vm.insert_free_node_merge(alloc_node);
-                for j in 0..pages {
-                    crate::memory::free_frame(token, frames.get(j));
-                }
-                frames.free_storage(token);
-                return Err(vm.record_failure(size, pages, VmallocError::KernelMapFailed));
+                map_failed = true;
+                break;
             }
+            mapped_pages = i + 1;
+        }
+        if map_failed {
+            (*alloc_node).frames = None;
+            let error = vm.record_failure(size, pages, VmallocError::KernelMapFailed);
+            // Do not return the VA range to the free list or recycle physical
+            // frames until every CPU has dropped translations for the partial
+            // mapping. Returning the range earlier lets a concurrent vmalloc
+            // reuse the same VA while remote TLB entries still point at the
+            // old (soon freed) frames.
+            drop(guard);
+            if mapped_pages != 0 {
+                shootdown_range(virt_base, virt_base + (mapped_pages as u64 * 4096));
+            }
+            {
+                let mut guard = VMALLOC.lock();
+                // SAFETY: `alloc_node` was reserved above and never published
+                // and remains exclusively owned across the shootdown.
+                (&mut *guard).insert_free_node_merge(alloc_node);
+            }
+            for j in 0..pages {
+                crate::memory::free_frame(token, frames.get(j));
+            }
+            frames.free_storage(token);
+            return Err(error);
         }
 
         (*alloc_node).frames = Some(frames);
@@ -960,16 +982,35 @@ pub fn vfree(ptr: *mut u8, token: &IrqDisabledToken) -> bool {
 
             let page_count = (*node).page_count;
             let virt_start = VMALLOC_VIRT_START + ((*node).start_page as u64 * 4096);
-            let frames = (*node).frames.take().unwrap();
 
+            let mut unmap_failed = false;
             for i in 0..page_count {
                 let page_start = virt_start + (i as u64 * 4096);
+                if crate::memory::paging::translate(VirtAddr::new(page_start)).is_none() {
+                    continue;
+                }
                 let page = Page::containing_address(VirtAddr::new(page_start));
                 // unmap_page_kernel acquires/releases KERNEL_PT_LOCK internally.
                 // Lock order: VMALLOC => KERNEL_PT_LOCK : consistent with vmalloc().
-                let _ = unmap_page_kernel(page);
+                if unmap_page_kernel(page).is_err() {
+                    unmap_failed = true;
+                    break;
+                }
+            }
+            if unmap_failed {
+                // Keep the node live and its frames pinned: freeing them with
+                // a mapping still present would let the buddy hand them out
+                // while stale translations point at them. A later vfree can
+                // skip already-unmapped pages and complete the release.
+                vm.insert_alloc_node(node);
+                serial_println!(
+                    "[vmalloc] vfree: unmap failed for 0x{:x}; keeping allocation live",
+                    addr
+                );
+                return false;
             }
 
+            let frames = (*node).frames.take().unwrap();
             let range_start = VirtAddr::new(virt_start);
             let range_end = VirtAddr::new(virt_start + (page_count as u64 * 4096));
 

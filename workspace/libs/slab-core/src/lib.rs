@@ -39,8 +39,13 @@ pub const PAGE_SIZE: usize = 4096;
 
 /// Byte pattern written to the body of freed slab blocks.
 pub const POISON_BYTE: u8 = 0xDE;
-/// Canary word placed at the last 4 bytes of each slab block.
+/// Canary word placed at the last 4 bytes of each slab block while allocated.
 pub const SLAB_CANARY: u32 = 0xDEAD_BEEF;
+/// Canary state written when a block is on the free list (poison feature).
+///
+/// Reusing a block transitions it back to [`SLAB_CANARY`]; freeing a block that
+/// already carries this value is a double free and is rejected.
+const SLAB_FREED_CANARY: u32 = 0;
 /// Bytes reserved at the end of every slab block for the canary + padding.
 /// The user-visible allocation size is `slab_size - REDZONE_TAIL`, ensuring
 /// writes to the full user area cannot overwrite the canary.
@@ -352,7 +357,7 @@ impl<P: PageSource, D: Diagnostics> SlabAllocator<P, D> {
                 }
                 if slab_size >= 12 {
                     let cp = unsafe { block.add(slab_size - 4) as *mut u32 };
-                    unsafe { *cp = SLAB_CANARY };
+                    unsafe { *cp = SLAB_FREED_CANARY };
                 }
             }
             unsafe {
@@ -380,10 +385,10 @@ impl<P: PageSource, D: Diagnostics> SlabAllocator<P, D> {
         }
 
         let block = unsafe { (*header).free_head };
-        debug_assert!(
-            !block.is_null(),
-            "alloc_block: partial page has null free_head"
-        );
+        if block.is_null() {
+            debug_assert!(false, "alloc_block: partial page has null free_head");
+            return None;
+        }
 
         unsafe {
             (*header).free_head = *(block as *const *mut u8);
@@ -431,8 +436,9 @@ impl<P: PageSource, D: Diagnostics> SlabAllocator<P, D> {
                 });
             }
             if slab_size >= 12 {
-                let canary = unsafe { *(block.add(slab_size - 4) as *const u32) };
-                if canary != SLAB_CANARY {
+                let cp = unsafe { block.add(slab_size - 4) as *mut u32 };
+                let canary = unsafe { *cp };
+                if canary != SLAB_FREED_CANARY {
                     self.diag.canary_overflow(CanaryOverflow {
                         slab_size,
                         block: block as usize,
@@ -440,6 +446,10 @@ impl<P: PageSource, D: Diagnostics> SlabAllocator<P, D> {
                         got: canary,
                     });
                 }
+                // Re-stamp the allocated-state canary on every reuse (also
+                // repairs corruption after reporting so an in-bounds free of
+                // the freshly allocated block does not trip later).
+                unsafe { *cp = SLAB_CANARY };
             }
         }
 
@@ -456,13 +466,19 @@ impl<P: PageSource, D: Diagnostics> SlabAllocator<P, D> {
         if cfg!(feature = "poison") {
             if slab_size >= 12 {
                 let cp = unsafe { ptr.add(slab_size - 4) as *mut u32 };
-                assert_eq!(
-                    unsafe { *cp },
-                    SLAB_CANARY,
-                    "slab buffer overflow: class={} block={:p}",
-                    slab_size,
-                    ptr,
-                );
+                let canary = unsafe { *cp };
+                if canary != SLAB_CANARY {
+                    if canary == SLAB_FREED_CANARY {
+                        panic!("slab double free: class={} block={:p}", slab_size, ptr,);
+                    }
+                    panic!(
+                        "slab buffer overflow: class={} block={:p} canary={:#x}",
+                        slab_size, ptr, canary,
+                    );
+                }
+                // Mark the block as freed/free-list-owned so a second free is
+                // distinguishable from a normal allocated block.
+                unsafe { *cp = SLAB_FREED_CANARY };
             }
             let end = slab_size.saturating_sub(4);
             for off in 8..end {
@@ -759,10 +775,36 @@ mod tests {
             assert_eq!(q, p);
             assert_eq!(a.diag.canary.get(), 1);
             assert_eq!(a.diag.uaf.get(), 0);
-            // Restore the canary so the diagnostic dealloc assertion stays quiet.
-            unsafe { *(q.as_ptr().add(12) as *mut u32) = SLAB_CANARY };
             unsafe { a.dealloc(q, l, &()) };
             unsafe { a.dealloc(keeper, l, &()) };
+        }
+
+        #[test]
+        fn reuse_repairs_reported_canary_corruption() {
+            let mut a = SlabAllocator::new(TestSource::new(), CountingDiag::default());
+            let l = layout(8, 8);
+            let p = unsafe { a.alloc(l, &()) }.unwrap();
+            let keeper = unsafe { a.alloc(l, &()) }.unwrap();
+            unsafe { a.dealloc(p, l, &()) };
+            unsafe { *(p.as_ptr().add(12) as *mut u32) = 0xCAFE_BABE };
+            let q = unsafe { a.alloc(l, &()) }.expect("realloc");
+            assert_eq!(a.diag.canary.get(), 1);
+            // The allocator must have re-stamped the canary; freeing the
+            // reused block must not panic on the stale corruption.
+            unsafe { a.dealloc(q, l, &()) };
+            unsafe { a.dealloc(keeper, l, &()) };
+            assert_eq!(a.stats().pages_live, 0);
+        }
+
+        #[test]
+        #[should_panic(expected = "slab double free")]
+        fn double_free_is_rejected_with_poison() {
+            let mut a = SlabAllocator::new(TestSource::new(), CountingDiag::default());
+            let l = layout(8, 8);
+            let p = unsafe { a.alloc(l, &()) }.unwrap();
+            let _keeper = unsafe { a.alloc(l, &()) }.unwrap();
+            unsafe { a.dealloc(p, l, &()) };
+            unsafe { a.dealloc(p, l, &()) };
         }
     }
 }
