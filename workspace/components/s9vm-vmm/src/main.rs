@@ -1593,6 +1593,8 @@ fn guest_marker_name(byte: u8) -> &'static str {
         b'q' => "virtio-rng unavailable",
         b'U' => "virtio-balloon inflate/deflate ok",
         b'u' => "virtio-balloon unavailable",
+        b'Y' => "virtio-vsock echo ok",
+        b'y' => "virtio-vsock unavailable",
         b'W' => "legacy UART online",
         b'w' => "legacy UART unavailable",
         b'Z' => "CMOS clock read",

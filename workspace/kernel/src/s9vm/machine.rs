@@ -351,6 +351,8 @@ impl Machine {
         devices.rng.service_requests(&mut view);
         devices.balloon.service_queue(true, &mut view);
         devices.balloon.service_queue(false, &mut view);
+        devices.vsock.service_tx(&mut view);
+        devices.vsock.service_rx(&mut view);
         devices.net.service_rx(&mut view);
         devices.net.service_tx(&mut view);
     }

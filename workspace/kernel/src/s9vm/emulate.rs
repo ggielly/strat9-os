@@ -72,6 +72,7 @@ use super::{
     virtio_console::VirtioConsole,
     virtio_net::VirtioNet,
     virtio_rng::VirtioRng,
+virtio_vsock::VirtioVsock,
 };
 
 /// Page size of the second-level and guest page tables.
@@ -124,6 +125,10 @@ pub const RNG_IRQ_VECTOR: u8 = 0x24;
 pub const BALLOON_BASE: u64 = 0xFEB0_4000;
 /// Interrupt vector used to signal the balloon device.
 pub const BALLOON_IRQ_VECTOR: u8 = 0x25;
+/// Base of the virtio vsock transport page (virtio-mmio layout).
+pub const VSOCK_BASE: u64 = 0xFEB0_5000;
+/// Interrupt vector used to signal the vsock device.
+pub const VSOCK_IRQ_VECTOR: u8 = 0x26;
 /// I/O APIC line wired to the console.
 pub const CONSOLE_IRQ_LINE: usize = 16;
 /// I/O APIC line wired to the block device.
@@ -134,6 +139,8 @@ pub const NET_IRQ_LINE: usize = 18;
 pub const RNG_IRQ_LINE: usize = 20;
 /// I/O APIC line wired to the balloon device.
 pub const BALLOON_IRQ_LINE: usize = 21;
+/// I/O APIC line wired to the vsock device.
+pub const VSOCK_IRQ_LINE: usize = 22;
 /// Interrupt vector used to signal the console.
 ///
 /// The virtio-mmio transport does not define its own interrupt: the platform
@@ -689,6 +696,8 @@ pub struct Devices {
     pub rng: VirtioRng,
     /// Virtio balloon device (MMIO transport page).
     pub balloon: VirtioBalloon,
+    /// Virtio vsock device (MMIO transport page).
+    pub vsock: VirtioVsock,
     /// Deliver ISA interrupt lines to the 8259 pair only.
     ///
     /// A PC firmware (SeaBIOS, a DOS ROM) installs its `INT 08h`/`INT 0Eh`
@@ -739,6 +748,7 @@ impl Devices {
         ioapic.set_pin(NET_IRQ_LINE, NET_IRQ_VECTOR, false);
         ioapic.set_pin(RNG_IRQ_LINE, RNG_IRQ_VECTOR, false);
         ioapic.set_pin(BALLOON_IRQ_LINE, BALLOON_IRQ_VECTOR, false);
+        ioapic.set_pin(VSOCK_IRQ_LINE, VSOCK_IRQ_VECTOR, false);
         // Device interrupt lines are level-triggered (virtio asserts until the
         // guest acknowledges the interrupt status): model the trigger mode so
         // the remote-IRR/EOI path is exercised.
@@ -747,6 +757,7 @@ impl Devices {
         ioapic.set_pin_mode(NET_IRQ_LINE, NET_IRQ_VECTOR, false, true, false);
         ioapic.set_pin_mode(RNG_IRQ_LINE, RNG_IRQ_VECTOR, false, true, false);
         ioapic.set_pin_mode(BALLOON_IRQ_LINE, BALLOON_IRQ_VECTOR, false, true, false);
+        ioapic.set_pin_mode(VSOCK_IRQ_LINE, VSOCK_IRQ_VECTOR, false, true, false);
         // Legacy devices, on the global system interrupts the MADT advertises
         // (IRQ0 -> GSI2 for the 8254 cascade, IRQ4 serial, IRQ8 RTC). A guest
         // that does not reprogram the redirection table still receives them;
@@ -785,6 +796,7 @@ impl Devices {
             net: VirtioNet::new(),
             rng: VirtioRng::new(),
             balloon: VirtioBalloon::new(),
+            vsock: VirtioVsock::new(),
             legacy_pic: false,
             legacy_irq_grace: 0,
         }
@@ -860,13 +872,14 @@ impl Devices {
     /// is injected into `current_apic`. An invalid current index leaves the PIC
     /// request pending for the next valid vCPU instead of panicking.
     /// Level of every emulated device interrupt line.
-    fn interrupt_line_states(&self) -> [(usize, bool); 8] {
+    fn interrupt_line_states(&self) -> [(usize, bool); 9] {
         [
             (CONSOLE_IRQ_LINE, self.console.interrupt_status() != 0),
             (BLK_IRQ_LINE, self.blk.interrupt_status() != 0),
             (NET_IRQ_LINE, self.net.interrupt_status() != 0),
             (RNG_IRQ_LINE, self.rng.interrupt_status() != 0),
             (BALLOON_IRQ_LINE, self.balloon.interrupt_status() != 0),
+            (VSOCK_IRQ_LINE, self.vsock.interrupt_status() != 0),
             (HPET_IRQ_LINE, self.hpet.irq_asserted()),
             (isa_gsi(uart::IRQ_LINE), self.uart.irq_asserted()),
             (isa_gsi(rtc::IRQ_LINE), self.rtc.irq_asserted()),
@@ -1989,6 +2002,8 @@ pub enum DevicePage {
     Rng,
     /// Virtio balloon transport page.
     Balloon,
+    /// Virtio vsock transport page.
+    Vsock,
     /// High-precision event timer page.
     Hpet,
 }
@@ -2010,6 +2025,8 @@ pub fn device_page(address: u64) -> Option<DevicePage> {
         Some(DevicePage::Rng)
     } else if page == BALLOON_BASE {
         Some(DevicePage::Balloon)
+    } else if page == VSOCK_BASE {
+        Some(DevicePage::Vsock)
     } else if page == hpet::BASE_GPA {
         Some(DevicePage::Hpet)
     } else {
@@ -2203,6 +2220,7 @@ fn read_mmio(devices: &Devices, apic: &LocalApic, page: DevicePage, offset: usiz
         DevicePage::Net => devices.net.read(offset as u32),
         DevicePage::Rng => devices.rng.read(offset as u32),
         DevicePage::Balloon => devices.balloon.read(offset as u32),
+        DevicePage::Vsock => devices.vsock.read(offset as u32),
         // The HPET has 32/64-bit registers and is served before this path.
         DevicePage::Hpet => 0,
     }
@@ -2268,6 +2286,11 @@ fn write_mmio(
             devices.balloon.write(offset as u32, value, view);
             let asserted = devices.balloon.interrupt_status() != 0;
             set_device_line(devices, apic, BALLOON_IRQ_LINE, asserted);
+        }
+        DevicePage::Vsock => {
+            devices.vsock.write(offset as u32, value, view);
+            let asserted = devices.vsock.interrupt_status() != 0;
+            set_device_line(devices, apic, VSOCK_IRQ_LINE, asserted);
         }
         // The HPET has 32/64-bit registers and is served before this path.
         DevicePage::Hpet => {}
