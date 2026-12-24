@@ -71,6 +71,12 @@
   APIC 20, mélange d'entropie hôte par monde, pilote invité `virtio_rng::fill`
   et marqueurs `Q`/`q` dans le noyau invité. Test de contrat hôte et
   compilation noyau/invité vérifiés.
+- **Écriture et flush virtio-blk invités** : le pilote bloc invité partage un
+  chemin de requête unique (`IN`, `OUT`, `FLUSH`), négocie
+  `VIRTIO_BLK_F_FLUSH` lorsqu'il est proposé, expose `write_sector` /
+  `write_sector_with` et `flush` / `flush_with`, et rejette les données de plus
+  d'un secteur avant toute mise en file. Test de contrat hôte : secteur écrit
+  vérifié dans le disque de backing store et requête `FLUSH` complétée.
 
 ## Tests
 
