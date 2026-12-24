@@ -281,13 +281,26 @@ impl Virtqueue {
     ///
     /// Returns the head descriptor index, or `None` if none are free.
     pub fn alloc_descriptor(&mut self) -> Option<u16> {
-        if self.free_count == 0 {
+        if self.free_count == 0 || self.queue_size == 0 {
             return None;
         }
         let idx = self.first_free;
-        // SAFETY: idx is a valid free descriptor (free_count > 0).
-        let desc = unsafe { &*self.desc_ptr.add(idx as usize) };
-        self.first_free = desc.next.to_ne(); // chain to next free
+        if idx >= self.queue_size {
+            // Free-list corruption: fail closed instead of indexing past the
+            // descriptor table.
+            self.free_count = 0;
+            log::error!("virtio: free list head {} out of range {}", idx, self.queue_size);
+            return None;
+        }
+        // SAFETY: idx is a valid descriptor index.
+        let next = unsafe { core::ptr::read_volatile(&(*self.desc_ptr.add(idx as usize)).next) }
+            .to_ne();
+        if next >= self.queue_size && self.free_count > 1 {
+            self.free_count = 0;
+            log::error!("virtio: corrupted free-list next {} (size {})", next, self.queue_size);
+            return None;
+        }
+        self.first_free = next;
         self.free_count -= 1;
         Some(idx)
     }
@@ -298,20 +311,43 @@ impl Virtqueue {
     /// at the head of the free list.
     pub fn free_descriptor(&mut self, head: u16) {
         let mut current = head;
+        let mut steps = 0usize;
 
-        loop {
+        // Bound the walk: device-supplied used-ring ids or a corrupted chain
+        // must never cause an out-of-bounds access or an infinite loop.
+        while steps < self.queue_size as usize {
+            steps += 1;
+            if current >= self.queue_size {
+                log::error!("virtio: free invalid descriptor {}", current);
+                break;
+            }
+            if self.free_count >= self.queue_size {
+                log::error!("virtio: double free detected (descriptor {})", current);
+                break;
+            }
             // SAFETY: current is a valid descriptor index (belongs to this queue).
             let desc = unsafe { &*self.desc_ptr.add(current as usize) };
-            let has_next = desc.flags.to_ne() & vring_flags::NEXT != 0;
-            let next = desc.next.to_ne();
+            let flags = unsafe { core::ptr::read_volatile(&desc.flags) }.to_ne();
+            let next = unsafe { core::ptr::read_volatile(&desc.next) }.to_ne();
+            let has_next = flags & vring_flags::NEXT != 0;
 
             // Re-link this descriptor at the head of the free list.
             let desc_mut = unsafe { &mut *self.desc_ptr.add(current as usize) };
-            desc_mut.next = Le::<u16>::from_ne(self.first_free);
+            unsafe {
+                core::ptr::write_volatile(
+                    &mut desc_mut.next,
+                    Le::<u16>::from_ne(self.first_free),
+                );
+                core::ptr::write_volatile(&mut desc_mut.flags, Le::<u16>::from_ne(0));
+            }
             self.first_free = current;
             self.free_count += 1;
 
             if !has_next {
+                break;
+            }
+            if next >= self.queue_size || next == current {
+                log::error!("virtio: invalid descriptor chain at {}", current);
                 break;
             }
             current = next;
@@ -328,8 +364,11 @@ impl Virtqueue {
         if buffers.is_empty() {
             return Err("Empty buffer list");
         }
+        if self.queue_size == 0 || buffers.len() > self.queue_size as usize {
+            return Err("Buffer list exceeds queue size");
+        }
 
-        if (buffers.len() as u16) > self.free_count {
+        if buffers.len() > self.free_count as usize {
             return Err("Not enough free descriptors");
         }
 
@@ -339,17 +378,40 @@ impl Virtqueue {
 
         for (i, &(addr, len, write)) in buffers.iter().enumerate() {
             let is_last = i == buffers.len() - 1;
+            if current >= self.queue_size {
+                self.free_descriptor(head);
+                return Err("Invalid descriptor index");
+            }
 
-            // SAFETY: current is a valid index regulated by alloc_descriptor
+            // SAFETY: current is a valid index regulated by alloc_descriptor.
+            // Descriptor fields are written with volatile stores: the device
+            // reads this DMA memory concurrently.
             let desc = unsafe { &mut *self.desc_ptr.add(current as usize) };
-            desc.addr = Le::<u64>::from_ne(addr);
-            desc.len = Le::<u32>::from_ne(len);
-            desc.flags = Le::<u16>::from_ne(if write { vring_flags::WRITE } else { 0 });
+            unsafe {
+                core::ptr::write_volatile(&mut desc.addr, Le::<u64>::from_ne(addr));
+                core::ptr::write_volatile(&mut desc.len, Le::<u32>::from_ne(len));
+                core::ptr::write_volatile(
+                    &mut desc.flags,
+                    Le::<u16>::from_ne(if write { vring_flags::WRITE } else { 0 }),
+                );
+            }
 
             if !is_last {
-                let next = self.alloc_descriptor().ok_or("No free descriptors")?;
-                desc.flags = Le::<u16>::from_ne(desc.flags.to_ne() | vring_flags::NEXT);
-                desc.next = Le::<u16>::from_ne(next);
+                let next = match self.alloc_descriptor() {
+                    Some(next) if next < self.queue_size => next,
+                    _ => {
+                        self.free_descriptor(head);
+                        return Err("No free descriptors");
+                    }
+                };
+                unsafe {
+                    let flags = core::ptr::read_volatile(&desc.flags).to_ne();
+                    core::ptr::write_volatile(
+                        &mut desc.flags,
+                        Le::<u16>::from_ne(flags | vring_flags::NEXT),
+                    );
+                    core::ptr::write_volatile(&mut desc.next, Le::<u16>::from_ne(next));
+                }
                 current = next;
             }
         }
@@ -357,14 +419,15 @@ impl Virtqueue {
         // Add to available ring
         // SAFETY: Atomic load
         let avail_idx = unsafe { (*self.avail_ptr).idx.load(Ordering::Acquire) };
-        let ring_idx = (avail_idx % self.queue_size) as usize;
+        let ring_idx = (avail_idx as usize % self.queue_size as usize) as usize;
+
+        // Publish all descriptor writes before exposing the head to the device.
+        fence(Ordering::Release);
 
         // SAFETY: ring_idx is bounded by queue_size
         unsafe {
             write_volatile(self.avail_ring_ptr.add(ring_idx), head);
         }
-
-        // Memory barrier before updating index to ensure device sees the descriptor table updates
         fence(Ordering::Release);
 
         // Update available index
@@ -401,12 +464,18 @@ impl Virtqueue {
     /// `get_used` afterwards to actually consume the entry.
     /// Returns `None` if the used ring is empty.
     pub fn peek_used(&self) -> Option<(u16, u32)> {
+        if self.queue_size == 0 {
+            return None;
+        }
         let used_idx = unsafe { (*self.used_ptr).idx.load(Ordering::Acquire) };
         if self.last_used_idx == used_idx {
             return None;
         }
-        let ring_idx = (self.last_used_idx % self.queue_size) as usize;
+        let ring_idx = (self.last_used_idx as usize % self.queue_size as usize) as usize;
         let elem = unsafe { read_volatile(self.used_ring_ptr.add(ring_idx)) };
+        if elem.id >= self.queue_size as u32 {
+            return None;
+        }
         Some((elem.id as u16, elem.len))
     }
 
@@ -414,23 +483,30 @@ impl Virtqueue {
     ///
     /// Returns (descriptor_index, length_written)
     pub fn get_used(&mut self) -> Option<(u16, u32)> {
-        // SAFETY: Atomic load
-        let used_idx = unsafe { (*self.used_ptr).idx.load(Ordering::Acquire) };
-
-        if self.last_used_idx == used_idx {
+        if self.queue_size == 0 {
             return None;
         }
-
-        let ring_idx = (self.last_used_idx % self.queue_size) as usize;
-
-        // SAFETY: ring_idx is bounded by queue_size
-        let elem = unsafe { read_volatile(self.used_ring_ptr.add(ring_idx)) };
-
-        self.last_used_idx = self.last_used_idx.wrapping_add(1);
-
-        self.free_descriptor(elem.id as u16);
-
-        Some((elem.id as u16, elem.len))
+        // SAFETY: Atomic load
+        let used_idx = unsafe { (*self.used_ptr).idx.load(Ordering::Acquire) };
+        let mut scanned = 0usize;
+        while self.last_used_idx != used_idx && scanned < self.queue_size as usize {
+            scanned += 1;
+            let ring_idx = (self.last_used_idx as usize % self.queue_size as usize) as usize;
+            // SAFETY: ring_idx is bounded by queue_size.
+            let elem = unsafe { read_volatile(self.used_ring_ptr.add(ring_idx)) };
+            self.last_used_idx = self.last_used_idx.wrapping_add(1);
+            if elem.id >= self.queue_size as u32 {
+                log::error!(
+                    "virtio: device returned out-of-range descriptor id {} (size {})",
+                    elem.id,
+                    self.queue_size
+                );
+                continue;
+            }
+            self.free_descriptor(elem.id as u16);
+            return Some((elem.id as u16, elem.len));
+        }
+        None
     }
 
     /// Notify the device (should write to queue_notify register)
@@ -500,43 +576,43 @@ impl VirtioDevice {
 
     /// Read a 16-bit value from the **device-specific** configuration.
     pub fn read_cfg_u16(&self, offset: u16) -> u16 {
-        self.read_reg_u16(self.cfg_offset + offset)
+        self.read_reg_u16(self.cfg_offset.wrapping_add(offset))
     }
 
     /// Read an 8-bit value from a device register
     pub fn read_reg_u8(&self, offset: u16) -> u8 {
         // SAFETY: I/O port access to VirtIO device registers
-        unsafe { crate::arch::io::inb(self.io_base + offset) }
+        unsafe { crate::arch::io::inb(self.io_base.wrapping_add(offset)) }
     }
 
     /// Read a 16-bit value from a device register
     pub fn read_reg_u16(&self, offset: u16) -> u16 {
         // SAFETY: I/O port access to VirtIO device registers
-        unsafe { crate::arch::io::inw(self.io_base + offset) }
+        unsafe { crate::arch::io::inw(self.io_base.wrapping_add(offset)) }
     }
 
     /// Read a 32-bit value from a device register
     pub fn read_reg_u32(&self, offset: u16) -> u32 {
         // SAFETY: I/O port access to VirtIO device registers
-        unsafe { crate::arch::io::inl(self.io_base + offset) }
+        unsafe { crate::arch::io::inl(self.io_base.wrapping_add(offset)) }
     }
 
     /// Write an 8-bit value to a device register
     pub fn write_reg_u8(&self, offset: u16, value: u8) {
         // SAFETY: I/O port access to VirtIO device registers
-        unsafe { crate::arch::io::outb(self.io_base + offset, value) }
+        unsafe { crate::arch::io::outb(self.io_base.wrapping_add(offset), value) }
     }
 
     /// Write a 16-bit value to a device register
     pub fn write_reg_u16(&self, offset: u16, value: u16) {
         // SAFETY: I/O port access to VirtIO device registers
-        unsafe { crate::arch::io::outw(self.io_base + offset, value) }
+        unsafe { crate::arch::io::outw(self.io_base.wrapping_add(offset), value) }
     }
 
     /// Write a 32-bit value to a device register
     pub fn write_reg_u32(&self, offset: u16, value: u32) {
         // SAFETY: I/O port access to VirtIO device registers
-        unsafe { crate::arch::io::outl(self.io_base + offset, value) }
+        unsafe { crate::arch::io::outl(self.io_base.wrapping_add(offset), value) }
     }
 
     /// Read device features
@@ -581,24 +657,39 @@ impl VirtioDevice {
         let _ = self.read_reg_u8(19); // VIRTIO_PCI_ISR
     }
 
-    /// Setup a virtqueue
-    pub fn setup_queue(&self, queue_index: u16, queue: &Virtqueue) {
+    /// Setup a virtqueue.
+    ///
+    /// Refuses sizes larger than the device's queue or unaligned/truncated
+    /// legacy ring addresses instead of silently programming a mismatched
+    /// ring layout.
+    pub fn setup_queue(&self, queue_index: u16, queue: &Virtqueue) -> Result<(), &'static str> {
         // Select queue
         self.write_reg_u16(14, queue_index); // VIRTIO_PCI_QUEUE_SEL
 
-        // Read max queue size; warn if our size exceeds it
         let max = self.read_reg_u16(12); // VIRTIO_PCI_QUEUE_NUM
-        if max != 0 && (queue.queue_size() as u16) > max {
-            log::warn!(
+        if max == 0 {
+            return Err("virtio device queue unavailable");
+        }
+        if (queue.queue_size() as u16) > max {
+            log::error!(
                 "virtio: queue {} size {} > device max {}",
                 queue_index,
                 queue.queue_size(),
                 max,
             );
+            return Err("virtio queue larger than device maximum");
+        }
+        let base = queue.desc_area_dev();
+        if base & 0xFFF != 0 {
+            return Err("virtio queue address not page aligned");
+        }
+        let pfn = base >> 12;
+        if pfn > u32::MAX as u64 {
+            return Err("virtio queue address exceeds legacy PFN range");
         }
 
         // Set queue addresses (page-aligned physical addresses >> 12)
-        let desc_pfn = (queue.desc_area_dev() >> 12) as u32;
+        let desc_pfn = pfn as u32;
         self.write_reg_u32(8, desc_pfn); // VIRTIO_PCI_QUEUE_PFN
 
         log::info!(
@@ -607,6 +698,7 @@ impl VirtioDevice {
             queue.queue_size(),
             desc_pfn,
         );
+        Ok(())
     }
 
     /// Read the queue size exposed by the selected legacy PCI queue.

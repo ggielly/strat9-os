@@ -87,6 +87,8 @@ struct Virtqueue {
     payload_capacity: usize,
     resp_phys: u64,
     resp_virt: *mut u8,
+    /// Set when a command times out; the queue is never reused afterwards.
+    poisoned: bool,
 }
 
 unsafe impl Send for Virtqueue {}
@@ -340,6 +342,15 @@ const VIRTIO_PCI_NOTIFY_BASE: usize = 0x50;
 /// Bounded spin while waiting for the device to acknowledge a reset.
 const RESET_POLL_LIMIT: usize = 100_000;
 
+fn clamp_rect(width: u32, height: u32, x: u32, y: u32, w: u32, h: u32) -> Option<(u32, u32, u32, u32)> {
+    if x >= width || y >= height || w == 0 || h == 0 {
+        return None;
+    }
+    let cw = w.min(width - x);
+    let ch = h.min(height - y);
+    if cw == 0 || ch == 0 { None } else { Some((x, y, cw, ch)) }
+}
+
 impl VirtioGpu {
     /// Creates a new instance.
     pub unsafe fn new(pci_dev: pci::PciDevice) -> Result<Self, &'static str> {
@@ -355,8 +366,14 @@ impl VirtioGpu {
             })
             .ok_or("no memory BAR for virtio-gpu")?;
 
-        // The queue registers are only a page; the notify window follows.
-        paging::ensure_identity_map_range(bar, 0x1000);
+        if bar == 0 || bar.checked_add(0x4000).is_none() {
+            return Err("invalid virtio-gpu BAR address");
+        }
+        // Queue registers plus the notify window are mapped in the same BAR.
+        paging::ensure_identity_map_range(bar, 0x4000);
+        if !paging::is_hhdm_range_mapped_now(bar, 0x4000) {
+            return Err("virtio-gpu BAR not mapped");
+        }
         let mmio = phys_to_virt(bar) as usize;
 
         let mut device = VirtioDevice {
@@ -430,9 +447,14 @@ impl VirtioGpu {
     fn init_display(&mut self) -> Result<(), &'static str> {
         self.get_display_info()?;
 
-        let framebuffer_size = self.info.stride as usize * self.info.height as usize;
+        let framebuffer_size = (self.info.stride as usize)
+            .checked_mul(self.info.height as usize)
+            .ok_or("Framebuffer size overflow")?;
         if framebuffer_size == 0 {
             return Err("Display reports zero-sized framebuffer");
+        }
+        if self.info.stride < self.info.width.saturating_mul(4) {
+            return Err("Display stride smaller than width");
         }
         let page_count = (framebuffer_size + PAGE_SIZE - 1) / PAGE_SIZE;
         let mut pages = Vec::with_capacity(page_count);
@@ -707,6 +729,9 @@ impl VirtioGpu {
 
         let payload_len = payload.map_or(0, |p| p.len());
         let mut ctrl_queue = self.ctrl_queue.lock();
+        if ctrl_queue.poisoned {
+            return Err("VirtIO GPU queue poisoned");
+        }
         if payload_len > ctrl_queue.payload_capacity {
             return Err("Payload too large");
         }
@@ -725,6 +750,7 @@ impl VirtioGpu {
         let resp_idx = ctrl_queue.pop_desc().ok_or("Missing response descriptor")?;
 
         unsafe {
+            core::ptr::write_bytes(ctrl_queue.resp_virt, 0, resp_size);
             core::ptr::copy_nonoverlapping(
                 cmd as *const _ as *const u8,
                 ctrl_queue.cmd_virt,
@@ -735,29 +761,49 @@ impl VirtioGpu {
             }
 
             let head_desc = &mut *ctrl_queue.desc.add(head_idx as usize);
-            head_desc.addr = Le::<u64>::from_ne(ctrl_queue.cmd_phys);
-            head_desc.len = Le::<u32>::from_ne(cmd_size as u32);
-            head_desc.flags = Le::<u16>::from_ne(VIRTQ_DESC_F_NEXT);
-            head_desc.next = Le::<u16>::from_ne(middle_idx.unwrap_or(resp_idx));
+            core::ptr::write_volatile(&mut head_desc.addr, Le::<u64>::from_ne(ctrl_queue.cmd_phys));
+            core::ptr::write_volatile(&mut head_desc.len, Le::<u32>::from_ne(cmd_size as u32));
+            core::ptr::write_volatile(&mut head_desc.flags, Le::<u16>::from_ne(VIRTQ_DESC_F_NEXT));
+            core::ptr::write_volatile(
+                &mut head_desc.next,
+                Le::<u16>::from_ne(middle_idx.unwrap_or(resp_idx)),
+            );
 
             if let Some(mid) = middle_idx {
                 let data_desc = &mut *ctrl_queue.desc.add(mid as usize);
-                data_desc.addr = Le::<u64>::from_ne(ctrl_queue.payload_phys);
-                data_desc.len = Le::<u32>::from_ne(payload_len as u32);
-                data_desc.flags = Le::<u16>::from_ne(VIRTQ_DESC_F_NEXT);
-                data_desc.next = Le::<u16>::from_ne(resp_idx);
+                core::ptr::write_volatile(
+                    &mut data_desc.addr,
+                    Le::<u64>::from_ne(ctrl_queue.payload_phys),
+                );
+                core::ptr::write_volatile(
+                    &mut data_desc.len,
+                    Le::<u32>::from_ne(payload_len as u32),
+                );
+                core::ptr::write_volatile(
+                    &mut data_desc.flags,
+                    Le::<u16>::from_ne(VIRTQ_DESC_F_NEXT),
+                );
+                core::ptr::write_volatile(&mut data_desc.next, Le::<u16>::from_ne(resp_idx));
             }
 
             let resp_desc = &mut *ctrl_queue.desc.add(resp_idx as usize);
-            resp_desc.addr = Le::<u64>::from_ne(ctrl_queue.resp_phys);
-            resp_desc.len = Le::<u32>::from_ne(resp_size as u32);
-            resp_desc.flags = Le::<u16>::from_ne(VIRTQ_DESC_F_WRITE);
-            resp_desc.next = Le::<u16>::from_ne(0u16);
+            core::ptr::write_volatile(
+                &mut resp_desc.addr,
+                Le::<u64>::from_ne(ctrl_queue.resp_phys),
+            );
+            core::ptr::write_volatile(&mut resp_desc.len, Le::<u32>::from_ne(resp_size as u32));
+            core::ptr::write_volatile(
+                &mut resp_desc.flags,
+                Le::<u16>::from_ne(VIRTQ_DESC_F_WRITE),
+            );
+            core::ptr::write_volatile(&mut resp_desc.next, Le::<u16>::from_ne(0u16));
 
             let avail = &mut *ctrl_queue.avail;
-            let ring_idx = (avail.idx.to_ne() as usize) % (ctrl_queue.queue_size as usize);
-            avail.ring[ring_idx] = Le::<u16>::from_ne(head_idx);
-            avail.idx = Le::<u16>::from_ne(avail.idx.to_ne().wrapping_add(1));
+            let avail_idx = core::ptr::read_volatile(&avail.idx).to_ne();
+            let ring_idx = (avail_idx as usize) % (ctrl_queue.queue_size as usize);
+            core::ptr::write_volatile(&mut avail.ring[ring_idx], Le::<u16>::from_ne(head_idx));
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            core::ptr::write_volatile(&mut avail.idx, Le::<u16>::from_ne(avail_idx.wrapping_add(1)));
         }
 
         unsafe {
@@ -765,29 +811,34 @@ impl VirtioGpu {
         }
 
         let mut spins: u32 = 0;
+        let mut short_response = false;
         loop {
             unsafe {
                 let used = &*ctrl_queue.used;
-                if ctrl_queue.last_used_idx != used.idx.to_ne() {
+                let used_idx = core::ptr::read_volatile(&used.idx).to_ne();
+                while ctrl_queue.last_used_idx != used_idx {
                     let idx =
                         (ctrl_queue.last_used_idx as usize) % (ctrl_queue.queue_size as usize);
-                    let elem = used.ring[idx];
+                    let elem = core::ptr::read_volatile(&used.ring[idx]);
                     ctrl_queue.last_used_idx = ctrl_queue.last_used_idx.wrapping_add(1);
                     if elem.id.to_ne() as u16 == head_idx {
+                        if elem.len.to_ne() < resp_size as u32 {
+                            short_response = true;
+                        }
+                        spins = u32::MAX; // signal completion
                         break;
                     }
                 }
             }
+            if spins == u32::MAX {
+                break;
+            }
 
             spins = spins.wrapping_add(1);
             if spins >= 10_000_000 {
-                // Give the descriptors back before bailing out, otherwise
-                // every timeout would permanently shrink the queue.
-                ctrl_queue.push_desc(head_idx);
-                if let Some(mid) = middle_idx {
-                    ctrl_queue.push_desc(mid);
-                }
-                ctrl_queue.push_desc(resp_idx);
+                // The device may still write into these descriptors/buffers.
+                // Stop using the queue instead of recycling live memory.
+                ctrl_queue.poisoned = true;
                 return Err("VirtIO GPU command timeout");
             }
             if (spins & 0x3ff) == 0 {
@@ -797,7 +848,16 @@ impl VirtioGpu {
             }
         }
 
-        let response = unsafe { core::ptr::read_unaligned(ctrl_queue.resp_virt as *const R) };
+        if short_response {
+            ctrl_queue.push_desc(head_idx);
+            if let Some(mid) = middle_idx {
+                ctrl_queue.push_desc(mid);
+            }
+            ctrl_queue.push_desc(resp_idx);
+            return Err("VirtIO GPU short response");
+        }
+
+        let response = unsafe { core::ptr::read_volatile(ctrl_queue.resp_virt as *const R) };
 
         ctrl_queue.push_desc(head_idx);
         if let Some(mid) = middle_idx {
@@ -825,9 +885,9 @@ impl VirtioGpu {
             return Err("Copy out of bounds");
         }
         let mut seg_start = 0usize;
-        for seg in st.segments.iter().take(st.segments.len()) {
-            let seg_end = seg_start.saturating_add(seg.len);
-            if dst_offset < seg_end && len > 0 {
+        for seg in st.segments.iter() {
+            let seg_end = seg_start.checked_add(seg.len).ok_or("Backing segment overflow")?;
+            if len > 0 && dst_offset >= seg_start && dst_offset < seg_end {
                 let seg_off = dst_offset - seg_start;
                 let chunk = core::cmp::min(len, seg.len - seg_off);
                 unsafe {
@@ -856,8 +916,19 @@ impl VirtioGpu {
     /// [`Self::present_scanout_rect`] becomes zero-copy. The caller keeps
     /// ownership of the memory (it must outlive the device or re-attach).
     pub fn attach_external_backing(&self, phys: u64, len: usize) -> Result<(), &'static str> {
-        if phys == 0 || len == 0 || phys % PAGE_SIZE as u64 != 0 || len > u32::MAX as usize {
+        if phys == 0
+            || len == 0
+            || phys % PAGE_SIZE as u64 != 0
+            || len > u32::MAX as usize
+            || phys.checked_add(len as u64).is_none()
+        {
             return Err("Invalid external backing parameters");
+        }
+        let required = (self.info.stride as usize)
+            .checked_mul(self.info.height as usize)
+            .ok_or("Backing size overflow")?;
+        if len < required {
+            return Err("External backing smaller than framebuffer");
         }
 
         // Best-effort detach of the current backing; ignore failures (the
@@ -953,6 +1024,9 @@ impl VirtioGpu {
         let src_stride = src_stride as usize;
         let dst_stride = self.info.stride as usize;
         let row_bytes = (width as usize).checked_mul(4).ok_or("Row overflow")?;
+        if (src_stride as usize) < row_bytes {
+            return Err("Source stride smaller than row");
+        }
 
         for row in 0..height as usize {
             let src_off = (y as usize + row)
@@ -993,8 +1067,10 @@ impl VirtioGpu {
         let h = dirty.y1.saturating_sub(dirty.y0);
         *dirty = DirtyRect::empty();
         drop(dirty);
-        let _ = self.transfer_to_host_2d(1, x0, y0, w, h);
-        let _ = self.resource_flush(1, x0, y0, w, h);
+        if let Some((cx, cy, cw, ch)) = clamp_rect(self.info.width, self.info.height, x0, y0, w, h) {
+            let _ = self.transfer_to_host_2d(1, cx, cy, cw, ch);
+            let _ = self.resource_flush(1, cx, cy, cw, ch);
+        }
     }
 
     /// Performs the flush now operation.
@@ -1011,8 +1087,10 @@ impl VirtioGpu {
             *dirty = DirtyRect::empty();
             (x0, y0, w, h)
         };
-        let _ = self.transfer_to_host_2d(1, x0, y0, w, h);
-        let _ = self.resource_flush(1, x0, y0, w, h);
+        if let Some((cx, cy, cw, ch)) = clamp_rect(self.info.width, self.info.height, x0, y0, w, h) {
+            let _ = self.transfer_to_host_2d(1, cx, cy, cw, ch);
+            let _ = self.resource_flush(1, cx, cy, cw, ch);
+        }
     }
 }
 
@@ -1063,10 +1141,15 @@ impl VirtioDevice {
     }
 
     /// Notify address for the selected queue.
-    fn queue_notify(&self, queue_idx: u16) -> usize {
+    fn queue_notify(&self, queue_idx: u16) -> Option<usize> {
         self.write_u16(VIRTIO_PCI_QUEUE_SEL, queue_idx);
         let off = self.read_u16(VIRTIO_PCI_QUEUE_NOTIFY_OFF) as usize;
-        self.mmio + VIRTIO_PCI_NOTIFY_BASE + off * self.notify_mult
+        let delta = VIRTIO_PCI_NOTIFY_BASE
+            .checked_add(off.checked_mul(self.notify_mult)?)?;
+        if delta.checked_add(4)? > 0x4000 {
+            return None;
+        }
+        self.mmio.checked_add(delta)
     }
 
     /// Performs the reset operation.
@@ -1126,7 +1209,12 @@ impl Virtqueue {
                 return Err("Queue size is zero");
             }
 
-            let queue_size = core::cmp::min(max_size, VIRTIO_RING_SIZE) as u16;
+            let capped = core::cmp::min(max_size, VIRTIO_RING_SIZE);
+            let queue_size = 1usize << (usize::BITS - 1 - capped.leading_zeros());
+            if queue_size == 0 || queue_size > VIRTIO_RING_SIZE {
+                return Err("Invalid queue size");
+            }
+            let queue_size = queue_size as u16;
             device.write_u16(VIRTIO_PCI_QUEUE_SIZE, queue_size);
             // No MSI-X vector for this queue.
             device.write_u16(VIRTIO_PCI_QUEUE_MSIX, 0xFFFF);
@@ -1173,7 +1261,9 @@ impl Virtqueue {
             device.write_u64(VIRTIO_PCI_QUEUE_USED, used_phys);
             device.write_u16(VIRTIO_PCI_QUEUE_ENABLE, 1);
 
-            let notify_addr = device.queue_notify(queue_idx);
+            let notify_addr = device
+                .queue_notify(queue_idx)
+                .ok_or("notify offset outside MMIO window")?;
 
             let mut free_stack = [0u16; VIRTIO_RING_SIZE];
             for i in 0..(queue_size as usize) {
@@ -1197,6 +1287,7 @@ impl Virtqueue {
                 payload_capacity: PAGE_SIZE << (VIRTQ_PAYLOAD_ORDER as usize),
                 resp_phys,
                 resp_virt,
+                poisoned: false,
             })
         }
     }
@@ -1207,13 +1298,14 @@ impl Virtqueue {
             None
         } else {
             self.free_len -= 1;
-            Some(self.free_stack[self.free_len])
+            let idx = self.free_stack[self.free_len];
+            if idx < self.queue_size { Some(idx) } else { None }
         }
     }
 
     /// Performs the push desc operation.
     fn push_desc(&mut self, idx: u16) {
-        if self.free_len < self.free_stack.len() {
+        if idx < self.queue_size && self.free_len < self.free_stack.len() {
             self.free_stack[self.free_len] = idx;
             self.free_len += 1;
         }
