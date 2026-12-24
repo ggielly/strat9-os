@@ -35,6 +35,8 @@ pub mod fixed_queue;
 pub mod guardian;
 #[path = "../../../kernel/src/sync/preempt.rs"]
 pub mod preempt;
+#[path = "../../../kernel/src/sync/rwlock.rs"]
+pub mod rwlock;
 #[path = "../../../kernel/src/sync/spinlock.rs"]
 pub mod spinlock;
 #[path = "../../../kernel/src/sync/waitqueue.rs"]
@@ -44,6 +46,7 @@ pub use fixed_queue::FixedQueue;
 pub use guardian::{Guardian, IrqDisabled, PreemptDisabled};
 pub use irq::{irq_probe_token, with_irqs_disabled, IrqDisabledToken};
 pub use preempt::PreemptGuard;
+pub use rwlock::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 pub use spinlock::{
     debug_clear_watch_lock_addr, debug_set_trace_buddy_addr, debug_set_trace_lock_addr,
     debug_set_trace_slab_addr, debug_set_watch_lock_addr, SpinLock, SpinLockGuard,
