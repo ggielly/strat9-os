@@ -651,6 +651,12 @@ pub const PCI_CONSOLE_SLOT: u8 = 2;
 pub const PCI_BLK_SLOT: u8 = 3;
 /// PCI slot of the network function.
 pub const PCI_NET_SLOT: u8 = 4;
+/// PCI slot of the virtio entropy function (slot 5).
+pub const PCI_RNG_SLOT: u8 = 5;
+/// PCI slot of the virtio balloon function (slot 6).
+pub const PCI_BALLOON_SLOT: u8 = 6;
+/// PCI slot of the virtio vsock function (slot 7).
+pub const PCI_VSOCK_SLOT: u8 = 7;
 
 /// Device model owned by a world: the chipset devices shared by all its
 /// vCPUs. The local APIC is per-vCPU and lives in the vCPU slot; the exit
@@ -779,6 +785,9 @@ impl Devices {
             let _ = pci.add_virtio(PCI_CONSOLE_SLOT, pci::virtio_device_type::CONSOLE);
             let _ = pci.add_virtio(PCI_BLK_SLOT, pci::virtio_device_type::BLOCK);
             let _ = pci.add_virtio(PCI_NET_SLOT, pci::virtio_device_type::NET);
+            let _ = pci.add_virtio(PCI_RNG_SLOT, pci::virtio_device_type::RNG);
+            let _ = pci.add_virtio(PCI_BALLOON_SLOT, pci::virtio_device_type::BALLOON);
+            let _ = pci.add_virtio(PCI_VSOCK_SLOT, pci::virtio_device_type::VSOCK);
         }
         Self {
             pic: Pic::new(),
@@ -2118,6 +2127,9 @@ enum PciVirtioTarget {
     Console,
     Blk,
     Net,
+    Rng,
+    Balloon,
+    Vsock,
 }
 
 fn pci_virtio_target(slot: u8) -> Option<PciVirtioTarget> {
@@ -2125,6 +2137,9 @@ fn pci_virtio_target(slot: u8) -> Option<PciVirtioTarget> {
         PCI_CONSOLE_SLOT => Some(PciVirtioTarget::Console),
         PCI_BLK_SLOT => Some(PciVirtioTarget::Blk),
         PCI_NET_SLOT => Some(PciVirtioTarget::Net),
+        PCI_RNG_SLOT => Some(PciVirtioTarget::Rng),
+        PCI_BALLOON_SLOT => Some(PciVirtioTarget::Balloon),
+        PCI_VSOCK_SLOT => Some(PciVirtioTarget::Vsock),
         _ => None,
     }
 }
@@ -2141,6 +2156,9 @@ fn pci_virtio_reg_write<M: QueueMemory + ?Sized>(
         PciVirtioTarget::Console => devices.console.write(offset, value, memory),
         PciVirtioTarget::Blk => devices.blk.write(offset, value, memory),
         PciVirtioTarget::Net => devices.net.write(offset, value, memory),
+        PciVirtioTarget::Rng => devices.rng.write(offset, value, memory),
+        PciVirtioTarget::Balloon => devices.balloon.write(offset, value, memory),
+        PciVirtioTarget::Vsock => devices.vsock.write(offset, value, memory),
     }
 }
 
@@ -2149,6 +2167,9 @@ fn pci_virtio_irq_status(devices: &Devices, target: PciVirtioTarget) -> u32 {
         PciVirtioTarget::Console => devices.console.interrupt_status(),
         PciVirtioTarget::Blk => devices.blk.interrupt_status(),
         PciVirtioTarget::Net => devices.net.interrupt_status(),
+        PciVirtioTarget::Rng => devices.rng.interrupt_status(),
+        PciVirtioTarget::Balloon => devices.balloon.interrupt_status(),
+        PciVirtioTarget::Vsock => devices.vsock.interrupt_status(),
     }
 }
 

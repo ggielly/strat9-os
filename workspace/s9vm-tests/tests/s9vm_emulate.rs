@@ -2043,8 +2043,8 @@ fn pci_exposes_virtio_functions_by_default_and_hides_them_in_legacy_mode() {
     let devices = Devices::new();
     assert_eq!(
         devices.pci.enumerate().len(),
-        4,
-        "host bridge plus 3 virtio functions"
+        7,
+        "host bridge plus 6 virtio functions"
     );
     let legacy = Devices::new_legacy();
     assert_eq!(legacy.pci.enumerate().len(), 1, "legacy mode: host bridge only");
@@ -2854,7 +2854,7 @@ fn device_state_snapshot_roundtrips() {
     let mut restored = Devices::new();
     assert!(restored.restore_state(&snapshot));
     assert_eq!(restored.snapshot_state(), snapshot);
-    assert_eq!(restored.pci.enumerate().len(), 4);
+    assert_eq!(restored.pci.enumerate().len(), 7);
     assert!(restored.pci.function(virtio_address).is_some());
     assert_eq!(
         restored.pci.memory_map().find(0xFE00_0000).map(|w| w.size),
@@ -3018,6 +3018,96 @@ fn pci_virtio_block_queue_engine_serves_requests_through_bar() {
         virtio_blk::request_status::OK
     );
     assert_eq!(devices.blk.completed(), 1);
+    assert_ne!(devices.pci.virtio(address).unwrap().isr_status() & 0x01, 0);
+}
+
+#[test]
+fn pci_virtio_rng_queue_engine_serves_requests_through_bar() {
+    let mut memory = machine();
+    let mut guest = TestGuest::new(CODE_PAGE);
+    let mut devices = Devices::new();
+    let mut apic = apic::LocalApic::new(0);
+    let address = pci::PciAddress::bus0(emulate::PCI_RNG_SLOT, 0).expect("rng function");
+    let base = 0xFE00_0000u64;
+    assert!(devices.pci.config_write(address, pci::config::BAR0, 4, base as u32));
+    assert!(devices.pci.config_write(address, pci::config::BAR1, 4, 0));
+    let common = base + u64::from(pci::virtio_window::COMMON);
+    assert!(pci_virtio_write(
+        &mut devices,
+        &mut apic,
+        &mut memory,
+        &mut guest,
+        common + 0x0C,
+        4,
+        1
+    ));
+    assert!(pci_virtio_write(
+        &mut devices,
+        &mut apic,
+        &mut memory,
+        &mut guest,
+        common + 0x14,
+        1,
+        virtio_blk::status::ACKNOWLEDGE
+            | virtio_blk::status::DRIVER
+            | virtio_blk::status::FEATURES_OK
+            | virtio_blk::status::DRIVER_OK
+    ));
+    for (offset, size, value) in [
+        (0x16u64, 2u8, 0u32),
+        (0x18, 2, 8),
+        (0x20, 4, BLK_DESC as u32),
+        (0x24, 4, (BLK_DESC >> 32) as u32),
+        (0x28, 4, BLK_AVAIL as u32),
+        (0x2C, 4, (BLK_AVAIL >> 32) as u32),
+        (0x30, 4, BLK_USED as u32),
+        (0x34, 4, (BLK_USED >> 32) as u32),
+        (0x1C, 2, 1),
+    ] {
+        assert!(pci_virtio_write(
+            &mut devices,
+            &mut apic,
+            &mut memory,
+            &mut guest,
+            common + offset,
+            size,
+            value
+        ));
+    }
+    let descriptor = virtio::Descriptor {
+        addr: BLK_DATA,
+        len: 32,
+        flags: virtio::DESC_F_WRITE,
+        next: 0,
+    };
+    memory.write_bytes(BLK_DESC, &descriptor.encode());
+    memory.write_bytes(BLK_AVAIL + 2, &1u16.to_le_bytes());
+    memory.write_bytes(BLK_AVAIL + 4, &0u16.to_le_bytes());
+    let notify_off = devices
+        .pci
+        .virtio(address)
+        .unwrap()
+        .common
+        .read(0x1E, 2)
+        .unwrap();
+    let notify = base
+        + u64::from(pci::virtio_window::NOTIFY)
+        + u64::from(notify_off) * 2;
+    assert!(pci_virtio_write(
+        &mut devices,
+        &mut apic,
+        &mut memory,
+        &mut guest,
+        notify,
+        2,
+        0
+    ));
+    assert_eq!(devices.rng.completed(), 1);
+    assert!(devices.rng.bytes_generated() >= 32);
+    assert_eq!(
+        u16::from_le_bytes(memory.slice(BLK_USED + 2, 2).try_into().unwrap()),
+        1
+    );
     assert_ne!(devices.pci.virtio(address).unwrap().isr_status() & 0x01, 0);
 }
 

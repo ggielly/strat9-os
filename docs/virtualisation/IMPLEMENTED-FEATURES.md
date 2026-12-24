@@ -107,7 +107,8 @@
   snapshot/restauration complet de l'IOMMU.
 - **Virtio-PCI exposés par défaut avec moteur de files** : `Devices::new()`
   (machines complètes) ajoute les fonctions modernes virtio-PCI console (slot
-  2), bloc (slot 3) et réseau (slot 4) sur le bus 0, tandis que
+  2), bloc (slot 3), réseau (slot 4), entropie/RNG (slot 5), balloon (slot 6)
+  et vsock (slot 7) sur le bus 0, tandis que
   `Devices::new_legacy()` reste sans fonction virtio. `serve_pci_mmio`
   identifie la fenêtre BAR et la fonction, puis reflète les écritures de la
   configuration commune moderne (features pilote, statut, sélection/taille
@@ -118,8 +119,9 @@
   virtio-PCI (ISR ou MSI-X), les messages MSI-X étant livrés à l'APIC local.
   Tests L2 : fonctions présentes par défaut et absentes en mode legacy,
   requête blocs IN complète servie à travers la BAR PCI (descripteurs,
-  avail/used, statut, compteur d'achèvement, ISR), notification MSI-X
-  virtio-PCI livrée à l'APIC local.
+  avail/used, statut, compteur d'achèvement, ISR), requête RNG servie à
+  travers la BAR PCI (octets générés, used ring, compteur, ISR), notification
+  MSI-X virtio-PCI livrée à l'APIC local.
 - **Selftests noyau SMP autonome et APICv (validation VMX)** : ajout dans
   `s9vm/selftest.rs` de deux phases exécutées par la tâche `smptest` quand
   VT-x est actif. `run_smp_autonomous` crée un monde à deux vCPU en mode réel :
