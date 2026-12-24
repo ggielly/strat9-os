@@ -87,7 +87,7 @@ fn open_class(path: &str, flags: u32) -> u8 {
 fn kernel_owns_display() -> Option<bool> {
     let fd = call::open("/dev/vasistas/info", O_RDONLY).ok()?;
     let mut buf = [0u8; 512];
-    let n = call::read(fd, &mut buf).ok()?;
+    let n = call::read(fd, &mut buf).ok()?.min(buf.len());
     let _ = call::close(fd);
     let hay = &buf[..n];
     let needle = b"owner=kernel";
@@ -106,6 +106,9 @@ fn d4_child() -> ! {
     else {
         call::exit(11)
     };
+    if addr == 0 {
+        call::exit(11);
+    }
     let _ = call::close(fd); // releases the ownership reference
                              // SAFETY: mapping established above; a fault here is the experiment's answer.
     unsafe { core::ptr::write_volatile(addr as *mut u8, 0x01) };
@@ -249,6 +252,7 @@ fn d123(ctx: &mut Ctx) {
         return;
     };
     let Ok(dmg) = call::open("/dev/vasistas/damage", O_RDWR) else {
+        let _ = call::close(h1);
         check(ctx, "open /dev/vasistas/damage", false, "");
         return;
     };
