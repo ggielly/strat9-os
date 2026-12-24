@@ -510,10 +510,19 @@ where
             if !matches!(operand, ModRmOperand::Memory { reg: 7, .. }) {
                 return Err(DecodeError::Unsupported);
             }
-            let value = if opcode == 0x83 || opcode == 0x80 {
-                u64::from(read_u8(bytes, &mut after_modrm)?)
-            } else {
-                read_immediate(bytes, &mut after_modrm, size)?
+            let value = match opcode {
+                0x80 => u64::from(read_u8(bytes, &mut after_modrm)?),
+                0x83 => {
+                    let raw = read_u8(bytes, &mut after_modrm)?;
+                    match size {
+                        1 => u64::from(raw),
+                        2 => u64::from(raw as i8 as i16 as u16),
+                        4 => u64::from(raw as i8 as u32),
+                        _ => raw as i8 as i64 as u64,
+                    }
+                }
+                _ if size == 8 => read_u32(bytes, &mut after_modrm)? as i32 as i64 as u64,
+                _ => read_immediate(bytes, &mut after_modrm, size)?,
             };
             decode_read_only_memory(operand, size, Some(value), rip, after_modrm)
         }

@@ -806,3 +806,35 @@ fn rejects_read_only_probes_on_registers_and_non_cmp_immediate_groups() {
         Err(DecodeError::Unsupported)
     );
 }
+
+#[test]
+fn decodes_cmp_qword_memory_immediate_with_a_sign_extended_imm32() {
+    // 48 81 38 FF FF FF FF : cmp qword [rax], -1
+    let mut values = [0u64; 16];
+    values[0] = 0x5_0000;
+    let access = memory(
+        decode_with_regs(
+            &[0x48, 0x81, 0x38, 0xFF, 0xFF, 0xFF, 0xFF],
+            0x3000,
+            &values,
+        )
+        .unwrap(),
+    );
+    assert_eq!(access.address, 0x5_0000);
+    assert_eq!(access.size, 8);
+    assert_eq!(access.register_size, 0);
+    assert_eq!(access.immediate, Some(u64::MAX));
+    assert_eq!(access.next_rip, 0x3007);
+}
+
+#[test]
+fn decodes_cmp_qword_memory_imm8_sign_extended() {
+    // 48 83 38 FF : cmp qword [rax], -1
+    let mut values = [0u64; 16];
+    values[0] = 0x5_0000;
+    let access =
+        memory(decode_with_regs(&[0x48, 0x83, 0x38, 0xFF], 0x4000, &values).unwrap());
+    assert_eq!(access.size, 8);
+    assert_eq!(access.immediate, Some(u64::MAX));
+    assert_eq!(access.next_rip, 0x4004);
+}
