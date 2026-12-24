@@ -68,6 +68,9 @@ pub fn write_all(fd: usize, data: &[u8]) -> bool {
         match call::write(fd, &data[off..]) {
             Ok(0) => return false,
             Ok(n) => {
+                if n > data.len() - off {
+                    return false;
+                }
                 off += n;
                 retries = 0;
             }
@@ -262,7 +265,7 @@ pub fn read_dir(path: &str) -> Res<Vec<DirEntry>> {
     let mut buf = alloc::vec![0u8; 32 * 1024];
     let res = call::getdents(fd, &mut buf);
     let _ = call::close(fd);
-    let n = res?;
+    let n = res?.min(buf.len());
     let mut entries: Vec<DirEntry> = DirentIter::new(&buf, n)
         .filter_map(|d| {
             let name = core::str::from_utf8(d.name()).ok()?;
@@ -292,9 +295,19 @@ pub fn read_file(path: &str, cap: usize) -> Res<Vec<u8>> {
         match call::read(fd, &mut chunk) {
             Ok(0) => break,
             Ok(n) => {
+                let n = n.min(chunk.len());
+                if n == 0 {
+                    break;
+                }
                 empty_retries = 0;
                 let take = n.min(cap - data.len());
+                if take == 0 {
+                    break;
+                }
                 data.extend_from_slice(&chunk[..take]);
+                if take < n {
+                    break;
+                }
             }
             Err(e) if e.to_errno() == EAGAIN && empty_retries < 100 => {
                 empty_retries += 1;
@@ -318,7 +331,7 @@ pub fn read_text_file(path: &str, out: &mut [u8]) -> usize {
     };
     let n = call::read(fd, out).unwrap_or(0);
     let _ = call::close(fd);
-    n
+    n.min(out.len())
 }
 
 // ── Date formatting (UTC) ───────────────────────────────────────────────────

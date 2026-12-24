@@ -20,7 +20,6 @@
  * Copyright (C) 2023-26 Guillaume Gielly
  */
 
-use alloc::vec::Vec;
 use strate_net::syscalls::call;
 
 use smoltcp::{
@@ -30,18 +29,26 @@ use smoltcp::{
 };
 use strat9_abi::ipc_payload::parse_bulk_setup;
 use strat9_syscall::data::IPC_FILE_FLAG_DIRECTORY;
-use strate_net::IpcMessage;
-
-use crate::{
-    ip::{parse_ip, parse_ip_cidr, parse_ipv4, parse_ipv4_cidr, parse_ipv6, parse_ipv6_cidr},
+use strate_net::{
     ipc::{
         message_file_id, open_path, read_request, reply_ok, reply_open, reply_read,
         reply_read_count, reply_write, reply_write_data_len, write_data, HANDLE_FLAG_CONTROL,
         HANDLE_FLAG_DATAGRAM, HANDLE_FLAG_INFO, HANDLE_FLAG_STREAM,
     },
+    limits,
+    paths::{classify_open_path, OpenRoute, ROOT_ENTRIES},
+    readdir::encode_readdir,
+    IpcMessage,
+};
+
+use crate::{
+    ip::{parse_ip, parse_ip_cidr, parse_ipv4, parse_ipv4_cidr, parse_ipv6, parse_ipv6_cidr},
     state::{
-        NetworkStrate, OpenedFile, TcpConnState, TcpListenerState, UdpBoundState, UdpConnState,
+        NetworkStrate, OpenedFile, TcpAcceptorState, TcpConnState, TcpListenerState,
+        UdpBoundState, UdpConnState, MAX_OPEN_HANDLES, MAX_TCP_ACCEPTORS,
+        MAX_TCP_CONNECTIONS, MAX_TCP_LISTENERS, MAX_UDP_SOCKETS, TCP_ACCEPT_BACKLOG,
     },
+    transport::new_tcp_socket,
 };
 
 impl NetworkStrate {
@@ -63,16 +70,53 @@ impl NetworkStrate {
         port: u16,
         auto_relisten: bool,
     ) -> IpcMessage {
-        let rx_buf = tcp::SocketBuffer::new(alloc::vec![0u8; 16384]);
-        let tx_buf = tcp::SocketBuffer::new(alloc::vec![0u8; 16384]);
-        let mut socket = tcp::Socket::new(rx_buf, tx_buf);
-        if socket.listen(port).is_err() {
+        // smoltcp delivers a segment to the first matching socket: a second
+        // listener on the same port would be silently shadowed (or hijack
+        // the first one, depending on open order).
+        if self.tcp_local_port_in_use(port) {
             return IpcMessage::error_reply(sender, -98);
         }
-        let socket = self.sockets.add(socket);
+        if self.tcp_listeners.len() >= MAX_TCP_LISTENERS {
+            return IpcMessage::error_reply(sender, -105);
+        }
+        let Ok(socket) = self.add_tcp_listener_socket(port) else {
+            return IpcMessage::error_reply(sender, -98);
+        };
         let fid = self.insert_open_handle(sender, path);
         self.tcp_listeners
             .insert(fid, TcpListenerState::new(socket, port, auto_relisten));
+        reply_open(sender, fid, u64::MAX, HANDLE_FLAG_STREAM)
+    }
+
+    /// `/net/tcp/accept/<port>`: a pool of listening sockets.
+    ///
+    /// smoltcp has no accept queue: a listening socket becomes the
+    /// connection itself. The pool provides the backlog by letting the
+    /// interface hand each new SYN to whichever socket is still in
+    /// `Listen`. A read transfers one established socket to a fresh fid
+    /// (returned in the payload) and replenishes the pool.
+    fn open_tcp_acceptor_handle(&mut self, sender: u64, path: &str, port: u16) -> IpcMessage {
+        if self.tcp_local_port_in_use(port) {
+            return IpcMessage::error_reply(sender, -98);
+        }
+        if self.tcp_acceptors.len() >= MAX_TCP_ACCEPTORS {
+            return IpcMessage::error_reply(sender, -105);
+        }
+        let mut sockets = alloc::vec::Vec::with_capacity(TCP_ACCEPT_BACKLOG);
+        for _ in 0..TCP_ACCEPT_BACKLOG {
+            match self.add_tcp_listener_socket(port) {
+                Ok(handle) => sockets.push(handle),
+                Err(()) => {
+                    for handle in sockets {
+                        self.sockets.remove(handle);
+                    }
+                    return IpcMessage::error_reply(sender, -98);
+                }
+            }
+        }
+        let fid = self.insert_open_handle(sender, path);
+        self.tcp_acceptors
+            .insert(fid, TcpAcceptorState { port, sockets });
         reply_open(sender, fid, u64::MAX, HANDLE_FLAG_STREAM)
     }
 
@@ -84,9 +128,13 @@ impl NetworkStrate {
         remote_port: u16,
         local_port: u16,
     ) -> IpcMessage {
-        let rx_buf = tcp::SocketBuffer::new(alloc::vec![0u8; 16384]);
-        let tx_buf = tcp::SocketBuffer::new(alloc::vec![0u8; 16384]);
-        let socket = tcp::Socket::new(rx_buf, tx_buf);
+        if self.tcp_local_port_in_use(local_port) {
+            return IpcMessage::error_reply(sender, -98);
+        }
+        if self.tcp_connections.len() >= MAX_TCP_CONNECTIONS {
+            return IpcMessage::error_reply(sender, -105);
+        }
+        let socket = new_tcp_socket();
         let handle = self.sockets.add(socket);
         if self
             .sockets
@@ -109,9 +157,49 @@ impl NetworkStrate {
                 socket: handle,
                 local_port,
                 remote: IpEndpoint::new(remote_ip, remote_port),
+                origin: None,
             },
         );
         reply_open(sender, fid, u64::MAX, HANDLE_FLAG_STREAM)
+    }
+
+    /// `/net/tcp/adopt/<fid>`: hand an accept-read fid to the VFS.
+    ///
+    /// The VFS ties one server fid to one kernel file description and has
+    /// no way to adopt a fid created behind its back, so an accept is a
+    /// two-step operation: read the accept handle to obtain a connection
+    /// fid, then open `tcp/adopt/<fid>` to get a normal handle for it.
+    /// Only the process that owns the fid may adopt it.
+    fn adopt_tcp_connection(&mut self, sender: u64, path: &str, fid: u64) -> IpcMessage {
+        if !self.is_owner(fid, sender) {
+            return IpcMessage::error_reply(sender, -9); // EBADF
+        }
+        let Some(mut conn) = self.tcp_connections.remove(&fid) else {
+            return IpcMessage::error_reply(sender, -9);
+        };
+        self.open_handles.remove(&fid);
+        self.forget_handle(fid);
+        // The connection is now owned by the adopting handle: closing the
+        // acceptor must no longer reap it.
+        conn.origin = None;
+
+        let new_fid = self.new_fid(sender);
+        self.open_handles.insert(new_fid, OpenedFile::new(path));
+        self.tcp_connections.insert(new_fid, conn);
+        reply_open(sender, new_fid, u64::MAX, HANDLE_FLAG_STREAM)
+    }
+
+    /// Close a TCP connection handle: start the FIN handshake and let the
+    /// serve loop reap the socket once it is closed or its linger expires.
+    fn close_tcp_connection(&mut self, fid: u64) {
+        if let Some(conn) = self.tcp_connections.remove(&fid) {
+            let socket = self.sockets.get_mut::<tcp::Socket>(conn.socket);
+            if socket.state() != tcp::State::Closed {
+                socket.close();
+            }
+            self.lingering_sockets
+                .push((conn.socket, crate::monotonic_ns()));
+        }
     }
 
     fn open_udp_connection_handle(
@@ -120,6 +208,9 @@ impl NetworkStrate {
         path: &str,
         remote: IpEndpoint,
     ) -> IpcMessage {
+        if self.udp_bound.len() + self.udp_connections.len() >= MAX_UDP_SOCKETS {
+            return IpcMessage::error_reply(sender, -105);
+        }
         let Some(local_port) = self.alloc_udp_ephemeral_port() else {
             return IpcMessage::error_reply(sender, -28);
         };
@@ -145,91 +236,53 @@ impl NetworkStrate {
             Err(err) => return IpcMessage::error_reply(msg.sender, err),
         };
 
-        match path {
-            "" => {
+        let route = classify_open_path(path);
+        if self.open_handles.len() >= MAX_OPEN_HANDLES
+            && !matches!(route, OpenRoute::TcpAdopt { .. })
+        {
+            return IpcMessage::error_reply(msg.sender, -24); // EMFILE
+        }
+        match route {
+            OpenRoute::Root => {
                 let fid = self.insert_open_handle(msg.sender, "");
                 reply_open(msg.sender, fid, u64::MAX, IPC_FILE_FLAG_DIRECTORY)
             }
-            "ip" | "address" | "prefix" | "netmask" | "broadcast" | "gateway" | "route"
-            | "routes" | "dns" | "resolve" | "ping" | "tcp" | "tcp/listeners"
-            | "tcp/connections" | "tcp/stats" | "udp" | "dhcp" | "ip6" | "ip6/address"
-            | "ip6/gateway" => self.reply_open_path(msg.sender, path, HANDLE_FLAG_INFO),
-            path if path.starts_with("resolve/") => {
-                if path.len() <= 8 {
-                    return IpcMessage::error_reply(msg.sender, -22);
-                }
-                self.reply_open_path(msg.sender, path, HANDLE_FLAG_INFO)
-            }
-            path if path.starts_with("ping/") => {
-                if parse_ipv4(&path[5..]).is_none() {
-                    return IpcMessage::error_reply(msg.sender, -22);
-                }
+            OpenRoute::Info(_) => self.reply_open_path(msg.sender, path, HANDLE_FLAG_INFO),
+            OpenRoute::Resolve(_) => self.reply_open_path(msg.sender, path, HANDLE_FLAG_INFO),
+            OpenRoute::Ping4(_) | OpenRoute::Ping6(_) => {
                 self.reply_open_path(msg.sender, path, HANDLE_FLAG_CONTROL)
             }
-            path if path.starts_with("ping6/") => {
-                if parse_ipv6(&path[6..]).is_none() {
-                    return IpcMessage::error_reply(msg.sender, -22);
-                }
-                self.reply_open_path(msg.sender, path, HANDLE_FLAG_CONTROL)
-            }
-            path if path.starts_with("tcp/connect/") => {
-                let rest = &path[12..];
-                let parts: Vec<&str> = rest.split('/').collect();
-                if parts.len() < 2 || parts.len() > 3 {
-                    return IpcMessage::error_reply(msg.sender, -22);
-                }
-                let Some(remote_ip) = parse_ip(parts[0]) else {
-                    return IpcMessage::error_reply(msg.sender, -22);
-                };
-                let Some(remote_port) = parts[1].parse::<u16>().ok() else {
-                    return IpcMessage::error_reply(msg.sender, -22);
-                };
-                if remote_port == 0 {
-                    return IpcMessage::error_reply(msg.sender, -22);
-                }
-                let local_port = if parts.len() == 3 {
-                    let Some(local_port) = parts[2].parse::<u16>().ok() else {
-                        return IpcMessage::error_reply(msg.sender, -22);
-                    };
-                    if local_port == 0 {
-                        return IpcMessage::error_reply(msg.sender, -22);
-                    }
-                    local_port
-                } else {
-                    49152 + (self.next_fid as u16 % 16384)
+            OpenRoute::TcpConnect {
+                remote,
+                remote_port,
+                local_port,
+            } => {
+                let local_port = match local_port {
+                    Some(port) => port,
+                    None => match self.alloc_tcp_ephemeral_port() {
+                        Some(port) => port,
+                        None => return IpcMessage::error_reply(msg.sender, -28),
+                    },
                 };
                 self.open_tcp_connection_handle(
                     msg.sender,
                     path,
-                    remote_ip,
+                    remote,
                     remote_port,
                     local_port,
                 )
             }
-            path if path.starts_with("tcp/listen-once/") => {
-                let Some(port) = path[16..].parse::<u16>().ok() else {
-                    return IpcMessage::error_reply(msg.sender, -22);
-                };
-                if port == 0 {
-                    return IpcMessage::error_reply(msg.sender, -22);
-                }
-                self.open_tcp_listener_handle(msg.sender, path, port, false)
+            OpenRoute::TcpListen { port, auto_relisten } => {
+                self.open_tcp_listener_handle(msg.sender, path, port, auto_relisten)
             }
-            path if path.starts_with("tcp/listen/") => {
-                let Some(port) = path[11..].parse::<u16>().ok() else {
-                    return IpcMessage::error_reply(msg.sender, -22);
-                };
-                if port == 0 {
-                    return IpcMessage::error_reply(msg.sender, -22);
-                }
-                self.open_tcp_listener_handle(msg.sender, path, port, true)
-            }
-            path if path.starts_with("udp/bind/") => {
-                let Some(port) = path[9..].parse::<u16>().ok() else {
-                    return IpcMessage::error_reply(msg.sender, -22);
-                };
-                if port == 0 || self.udp_port_in_use(port) {
+            OpenRoute::TcpAccept { port } => self.open_tcp_acceptor_handle(msg.sender, path, port),
+            OpenRoute::TcpAdopt { fid } => self.adopt_tcp_connection(msg.sender, path, fid),
+            OpenRoute::UdpBind { port } => {
+                if self.udp_port_in_use(port) {
                     return IpcMessage::error_reply(msg.sender, -98);
+                }
+                if self.udp_bound.len() + self.udp_connections.len() >= MAX_UDP_SOCKETS {
+                    return IpcMessage::error_reply(msg.sender, -105);
                 }
                 let Ok(socket) = self.create_udp_socket(port) else {
                     return IpcMessage::error_reply(msg.sender, -98);
@@ -245,64 +298,12 @@ impl NetworkStrate {
                 );
                 reply_open(msg.sender, fid, u64::MAX, HANDLE_FLAG_DATAGRAM)
             }
-            path if path.starts_with("udp/connect/") => {
-                let rest = &path[12..];
-                let parts: Vec<&str> = rest.splitn(2, '/').collect();
-                if parts.len() != 2 {
-                    return IpcMessage::error_reply(msg.sender, -22);
-                }
-                let Some(remote_ip) = parse_ip(parts[0]) else {
-                    return IpcMessage::error_reply(msg.sender, -22);
-                };
-                let Some(remote_port) = parts[1].parse::<u16>().ok() else {
-                    return IpcMessage::error_reply(msg.sender, -22);
-                };
-                if remote_port == 0 {
-                    return IpcMessage::error_reply(msg.sender, -22);
-                }
-                self.open_udp_connection_handle(
-                    msg.sender,
-                    path,
-                    IpEndpoint::new(remote_ip, remote_port),
-                )
+            OpenRoute::UdpPeer { remote } => {
+                self.open_udp_connection_handle(msg.sender, path, remote)
             }
-            path if path.starts_with("udp/send/") => {
-                let rest = &path[9..];
-                let parts: Vec<&str> = rest.splitn(2, '/').collect();
-                if parts.len() != 2 {
-                    return IpcMessage::error_reply(msg.sender, -22);
-                }
-                let Some(remote_ip) = parse_ip(parts[0]) else {
-                    return IpcMessage::error_reply(msg.sender, -22);
-                };
-                let Some(remote_port) = parts[1].parse::<u16>().ok() else {
-                    return IpcMessage::error_reply(msg.sender, -22);
-                };
-                if remote_port == 0 {
-                    return IpcMessage::error_reply(msg.sender, -22);
-                }
-                self.open_udp_connection_handle(
-                    msg.sender,
-                    path,
-                    IpEndpoint::new(remote_ip, remote_port),
-                )
-            }
-            path if path.starts_with("route/add/")
-                || path.starts_with("route/del/")
-                || path.starts_with("route/default/set/")
-                || path == "route/default/clear" =>
-            {
-                self.reply_open_path(msg.sender, path, HANDLE_FLAG_CONTROL)
-            }
-            path if path.starts_with("ip/set/")
-                || path.starts_with("ip6/set/")
-                || path.starts_with("dns/set/")
-                || path == "dhcp/enable"
-                || path == "dhcp/disable" =>
-            {
-                self.reply_open_path(msg.sender, path, HANDLE_FLAG_CONTROL)
-            }
-            _ => IpcMessage::error_reply(msg.sender, -2),
+            OpenRoute::Control(_) => self.reply_open_path(msg.sender, path, HANDLE_FLAG_CONTROL),
+            OpenRoute::Invalid => IpcMessage::error_reply(msg.sender, -22),
+            OpenRoute::Unknown => IpcMessage::error_reply(msg.sender, -2),
         }
     }
 
@@ -323,6 +324,9 @@ impl NetworkStrate {
             }
         }
 
+        if self.tcp_acceptors.contains_key(&file_id) {
+            return self.handle_tcp_accept_read(msg.sender, file_id, requested);
+        }
         if self.tcp_listeners.contains_key(&file_id) {
             return self.handle_tcp_read(msg.sender, file_id, requested);
         }
@@ -398,6 +402,10 @@ impl NetworkStrate {
             }
         }
 
+        if self.tcp_acceptors.contains_key(&file_id) {
+            // An acceptor only yields new connection fids on read.
+            return IpcMessage::error_reply(msg.sender, -95); // EOPNOTSUPP
+        }
         if self.tcp_listeners.contains_key(&file_id) {
             return self.handle_tcp_write(msg.sender, file_id, msg);
         }
@@ -660,6 +668,9 @@ impl NetworkStrate {
         if !self.is_owner(ino, msg.sender) {
             return IpcMessage::error_reply(msg.sender, -9);
         }
+        if !limits::valid_bulk_region(base, len as usize) {
+            return IpcMessage::error_reply(msg.sender, -22);
+        }
         match self.open_handles.get_mut(&ino) {
             Some(handle) => {
                 handle.bulk_base = base;
@@ -682,7 +693,7 @@ impl NetworkStrate {
         reply_ok(msg.sender)
     }
 
-    fn bulk_region(&self, file_id: u64) -> Option<(usize, usize)> {
+    pub(crate) fn bulk_region(&self, file_id: u64) -> Option<(usize, usize)> {
         let handle = self.open_handles.get(&file_id)?;
         if handle.bulk_base == 0 || handle.bulk_len == 0 {
             return None;
@@ -759,25 +770,53 @@ impl NetworkStrate {
         }
         self.forget_handle(file_id);
         self.open_handles.remove(&file_id);
+        let now_ns = crate::monotonic_ns();
+        if let Some(acceptor) = self.tcp_acceptors.remove(&file_id) {
+            for socket in acceptor.sockets {
+                let sock = self.sockets.get_mut::<tcp::Socket>(socket);
+                match sock.state() {
+                    tcp::State::Listen | tcp::State::Closed => {
+                        self.sockets.remove(socket);
+                    }
+                    _ => {
+                        sock.close();
+                        self.lingering_sockets.push((socket, now_ns));
+                    }
+                }
+            }
+            // Connections accepted from this handle but never adopted die
+            // with it: their fids were only known to the acceptor's reader.
+            let orphans: alloc::vec::Vec<u64> = self
+                .tcp_connections
+                .iter()
+                .filter(|(_, conn)| conn.origin == Some(file_id))
+                .map(|(&fid, _)| fid)
+                .collect();
+            for fid in orphans {
+                self.open_handles.remove(&fid);
+                self.forget_handle(fid);
+                self.close_tcp_connection(fid);
+            }
+        }
         if let Some(listener) = self.tcp_listeners.remove(&file_id) {
             // A LISTEN socket has no connection state to flush: drop it now.
             let _ = self.sockets.remove(listener.socket);
             if let Some(session) = listener.session {
                 let socket = self.sockets.get_mut::<tcp::Socket>(session);
-                socket.close();
-                self.lingering_sockets.push(session);
+                if socket.state() != tcp::State::Closed {
+                    socket.close();
+                }
+                self.lingering_sockets.push((session, now_ns));
             }
             for handle in listener.backlog.into_iter().flatten() {
                 let socket = self.sockets.get_mut::<tcp::Socket>(handle);
-                socket.close();
-                self.lingering_sockets.push(handle);
+                if socket.state() != tcp::State::Closed {
+                    socket.close();
+                }
+                self.lingering_sockets.push((handle, now_ns));
             }
         }
-        if let Some(conn) = self.tcp_connections.remove(&file_id) {
-            let socket = self.sockets.get_mut::<tcp::Socket>(conn.socket);
-            socket.close();
-            self.lingering_sockets.push(conn.socket);
-        }
+        self.close_tcp_connection(file_id);
         if let Some(state) = self.udp_bound.remove(&file_id) {
             let socket = self.sockets.get_mut::<udp::Socket>(state.socket);
             socket.close();
@@ -788,6 +827,7 @@ impl NetworkStrate {
             socket.close();
             self.sockets.remove(conn.socket);
         }
+        self.cancel_dns(file_id);
         reply_ok(msg.sender)
     }
 }
@@ -795,26 +835,6 @@ impl NetworkStrate {
 // ===========================================================================
 // STAT / READDIR
 // ===========================================================================
-
-/// Entries of the `/net` root: `(name, is_dir)`. Nested names such as
-/// `ip6/address` are reachable by path but not listed flat.
-const NET_ROOT_ENTRIES: &[(&str, bool)] = &[
-    ("ip", false),
-    ("address", false),
-    ("prefix", false),
-    ("netmask", false),
-    ("broadcast", false),
-    ("gateway", false),
-    ("route", false),
-    ("routes", false),
-    ("dns", false),
-    ("dhcp", false),
-    ("resolve", false),
-    ("ping", false),
-    ("tcp", false),
-    ("udp", false),
-    ("ip6", false),
-];
 
 impl NetworkStrate {
     /// `OPCODE_STAT`: metadata for an open handle.
@@ -836,6 +856,7 @@ impl NetworkStrate {
         };
 
         let is_socket = self.tcp_listeners.contains_key(&fid)
+            || self.tcp_acceptors.contains_key(&fid)
             || self.tcp_connections.contains_key(&fid)
             || self.udp_bound.contains_key(&fid)
             || self.udp_connections.contains_key(&fid);
@@ -884,13 +905,13 @@ impl NetworkStrate {
 
     /// `OPCODE_READDIR`: list the `/net` root.
     ///
-    /// Reply: `status @ 0..4`, `next_cursor @ 4..6` (`u16::MAX` = done),
-    /// `count @ 6`, `used_bytes @ 7`, then `count` records of
-    /// `ino u64 | type u8 | name_len u8 | name`.
+    /// Reply layout (parsed by `workspace/kernel/src/vfs/scheme.rs` and
+    /// encoded by `strate_net::readdir::encode_readdir`):
+    /// `[status u32][next_cursor u16][entry_count u8][used_bytes u8]`
+    /// followed by `entry_count` entries
+    /// `[ino u64][file_type u8][name_len u8][name bytes]`.
+    /// `next_cursor == u16::MAX` means end of directory.
     pub(crate) fn handle_readdir(&mut self, msg: &IpcMessage) -> IpcMessage {
-        const DT_REG: u8 = 8;
-        const DT_DIR: u8 = 4;
-
         let fid = message_file_id(msg);
         if !self.is_owner(fid, msg.sender) {
             return IpcMessage::error_reply(msg.sender, -9);
@@ -900,40 +921,14 @@ impl NetworkStrate {
             Some(_) => return IpcMessage::error_reply(msg.sender, -20), // ENOTDIR
             None => return IpcMessage::error_reply(msg.sender, -9),
         }
-        let cursor = u16::from_le_bytes([msg.payload[8], msg.payload[9]]) as usize;
+        let cursor = u16::from_le_bytes([msg.payload[8], msg.payload[9]]);
         if let Some(h) = self.open_handles.get_mut(&fid) {
             h.accessed_at = strate_net::syscalls::realtime();
         }
 
         let mut reply = IpcMessage::new(IpcMessage::REPLY_MSG_TYPE);
         reply.sender = msg.sender;
-        let mut offset = 8usize;
-        let mut count = 0u8;
-        let mut next = cursor;
-        // `used_bytes` is a single byte on the wire: keep the chunk <= 255.
-        while next < NET_ROOT_ENTRIES.len() {
-            let (name, is_dir) = NET_ROOT_ENTRIES[next];
-            let rec = 10 + name.len();
-            if offset - 8 + rec > 255 {
-                break;
-            }
-            reply.payload[offset..offset + 8].copy_from_slice(&((next + 1) as u64).to_le_bytes());
-            reply.payload[offset + 8] = if is_dir { DT_DIR } else { DT_REG };
-            reply.payload[offset + 9] = name.len() as u8;
-            reply.payload[offset + 10..offset + 10 + name.len()].copy_from_slice(name.as_bytes());
-            offset += rec;
-            count += 1;
-            next += 1;
-        }
-        let next_cursor = if next >= NET_ROOT_ENTRIES.len() {
-            u16::MAX
-        } else {
-            next as u16
-        };
-        reply.payload[0..4].copy_from_slice(&0u32.to_le_bytes());
-        reply.payload[4..6].copy_from_slice(&next_cursor.to_le_bytes());
-        reply.payload[6] = count;
-        reply.payload[7] = (offset - 8) as u8;
+        let _ = encode_readdir(ROOT_ENTRIES, cursor, &mut reply.payload);
         reply
     }
 }

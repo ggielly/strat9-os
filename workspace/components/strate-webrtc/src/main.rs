@@ -59,7 +59,15 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 use strat9_abi::ip::parse_ipv4_literal;
-use strat9_syscall::{call, data::IpcMessage, CLOCK_MONOTONIC};
+use strate_webrtc::{
+    ct_eq_u64, encode_endpoint_candidate, extract_label, parse_endpoint_candidate, parse_u16,
+    parse_u32, parse_u64,
+};
+use strat9_syscall::{
+    call,
+    data::{IpcMessage, TimeSpec},
+    number, CLOCK_MONOTONIC,
+};
 
 alloc_freelist::define_freelist_brk_allocator!(
     pub struct BumpAllocator;
@@ -211,18 +219,37 @@ impl Runtime {
 
 /// Monotonic counter used only to diversify the entropy fallback.
 static ENTROPY_COUNTER: AtomicU64 = AtomicU64::new(1);
+/// Last successfully read monotonic timestamp (never move time backwards).
+static LAST_NOW_NS: AtomicU64 = AtomicU64::new(0);
 
 fn log(msg: &str) {
     let _ = call::debug_log(msg.as_bytes());
 }
 
 fn now_ns() -> u64 {
-    let mut ts = strat9_syscall::data::TimeSpec::zero();
+    let mut ts = TimeSpec::zero();
     if call::clock_gettime(CLOCK_MONOTONIC, &mut ts).is_ok() {
-        ts.to_nanos()
+        let ns = ts.to_nanos();
+        LAST_NOW_NS.store(ns, Ordering::Relaxed);
+        ns
     } else {
-        ENTROPY_COUNTER.load(Ordering::Relaxed)
+        // Keep a monotonic approximation advancing even if the clock syscall
+        // fails, so session TTLs (and rate limits) still expire.
+        let last = LAST_NOW_NS.load(Ordering::Relaxed);
+        let next = last.saturating_add(1_000_000);
+        LAST_NOW_NS.store(next, Ordering::Relaxed);
+        next
     }
+}
+
+fn sleep_ms(ms: u64) {
+    let req = TimeSpec {
+        tv_sec: (ms / 1000) as i64,
+        tv_nsec: ((ms % 1000) * 1_000_000) as i64,
+    };
+    let _ = unsafe {
+        strat9_syscall::syscall2(number::SYS_NANOSLEEP, &req as *const TimeSpec as usize, 0)
+    };
 }
 
 /// Returns a 64-bit value from the kernel CSPRNG, falling back to a mixed
@@ -237,13 +264,6 @@ fn entropy_u64() -> u64 {
     x = x.wrapping_mul(0xff51afd7ed558ccd);
     x ^= x >> 33;
     x.wrapping_mul(0xc4ceb9fe1a85ec53) ^ (x >> 29)
-}
-
-/// Constant-time comparison of two tokens.
-fn ct_eq_u64(a: u64, b: u64) -> bool {
-    let x = a ^ b;
-    // Zero if and only if x == 0, without data-dependent branches.
-    (x | x.wrapping_neg()) >> 63 == 0
 }
 
 /// Removes a session and closes every file descriptor it owns.
@@ -307,44 +327,6 @@ fn bind_random_udp(rt: &Runtime) -> (Option<usize>, u16) {
     (None, 0)
 }
 
-fn parse_u16(payload: &[u8], off: usize) -> Option<u16> {
-    let end = off.checked_add(2)?;
-    if end > payload.len() {
-        return None;
-    }
-    Some(u16::from_le_bytes([payload[off], payload[off + 1]]))
-}
-
-fn parse_u32(payload: &[u8], off: usize) -> Option<u32> {
-    let end = off.checked_add(4)?;
-    if end > payload.len() {
-        return None;
-    }
-    Some(u32::from_le_bytes([
-        payload[off],
-        payload[off + 1],
-        payload[off + 2],
-        payload[off + 3],
-    ]))
-}
-
-fn parse_u64(payload: &[u8], off: usize) -> Option<u64> {
-    let end = off.checked_add(8)?;
-    if end > payload.len() {
-        return None;
-    }
-    Some(u64::from_le_bytes([
-        payload[off],
-        payload[off + 1],
-        payload[off + 2],
-        payload[off + 3],
-        payload[off + 4],
-        payload[off + 5],
-        payload[off + 6],
-        payload[off + 7],
-    ]))
-}
-
 fn read_text_file(path: &str) -> Option<String> {
     let fd = call::openat(0, path, 0x1, 0).ok()?;
     let mut out = Vec::new();
@@ -352,7 +334,13 @@ fn read_text_file(path: &str) -> Option<String> {
     loop {
         match call::read(fd as usize, &mut chunk) {
             Ok(0) => break,
-            Ok(n) => out.extend_from_slice(&chunk[..n]),
+            Ok(n) => {
+                let n = core::cmp::min(n, chunk.len());
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
             Err(_) => {
                 let _ = call::close(fd as usize);
                 return None;
@@ -431,30 +419,6 @@ fn read_local_ipv4() -> Option<[u8; 4]> {
     parse_ipv4_literal(ip_only)
 }
 
-fn parse_endpoint_candidate(raw: &[u8]) -> Option<([u8; 4], u16)> {
-    let s = core::str::from_utf8(raw).ok()?.trim();
-    let s = if let Some(rest) = s.strip_prefix("udp4:") {
-        rest
-    } else {
-        s
-    };
-    let (ip_s, port_s) = s.rsplit_once(':')?;
-    let ip = parse_ipv4_literal(ip_s.trim())?;
-    let port = port_s.trim().parse::<u16>().ok()?;
-    if port == 0 {
-        return None;
-    }
-    Some((ip, port))
-}
-
-fn encode_endpoint_candidate(ip: [u8; 4], port: u16, out: &mut [u8; 38]) -> usize {
-    let s = format!("udp4:{}.{}.{}.{}:{}", ip[0], ip[1], ip[2], ip[3], port);
-    let b = s.as_bytes();
-    let n = core::cmp::min(b.len(), out.len());
-    out[..n].copy_from_slice(&b[..n]);
-    n
-}
-
 fn open_udp_bind(local_port: u16) -> Option<usize> {
     let path = format!("/net/udp/bind/{}", local_port);
     call::openat(0, &path, 0x3, 0).ok().map(|fd| fd)
@@ -481,27 +445,6 @@ fn bind_alias(port_h: usize, label: &str) {
     let _ = call::ipc_bind_port(port_h, p.as_bytes());
 }
 
-fn extract_label(payload: &[u8]) -> String {
-    let len = payload[0] as usize;
-    if len == 0 {
-        return String::from("default");
-    }
-    let end = core::cmp::min(1 + len, payload.len());
-    let raw = &payload[1..end];
-    let mut out = String::new();
-    for &b in raw {
-        let c = b as char;
-        if c.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' {
-            out.push(c);
-        }
-    }
-    if out.is_empty() {
-        String::from("default")
-    } else {
-        out
-    }
-}
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _start() -> ! {
     let mut rt = Runtime::new();
@@ -512,6 +455,7 @@ pub unsafe extern "C" fn _start() -> ! {
     log("[strate-webrtc] online\n");
 
     loop {
+        let mut udp_activity = false;
         cleanup_expired(&mut rt, now_ns());
         for s in rt.sessions.values_mut() {
             let Some(fd) = s.udp_rx_fd else {
@@ -521,6 +465,11 @@ pub unsafe extern "C" fn _start() -> ! {
             let Ok(n) = call::read(fd, &mut buf) else {
                 continue;
             };
+            let n = core::cmp::min(n, buf.len());
+            if n == 0 {
+                continue;
+            }
+            udp_activity = true;
             // /net/udp/bind datagram:
             // [family u8][address 16 bytes][port u16 BE][payload...]
             // Only IPv4 peers are supported by the media path.
@@ -554,13 +503,12 @@ pub unsafe extern "C" fn _start() -> ! {
                     if !ct_eq_u64(cookie, s.token) {
                         continue;
                     }
-                    if let Some(old) = s.udp_tx_fd.take() {
-                        let _ = call::close(old);
-                    }
                     let Some(tx) = open_udp_connect(src_ip, src_port) else {
                         continue;
                     };
-                    s.udp_tx_fd = Some(tx);
+                    if let Some(old) = s.udp_tx_fd.replace(tx) {
+                        let _ = call::close(old);
+                    }
                     s.peer = Some((src_ip, src_port));
 
                     let mut cand = Candidate {
@@ -586,7 +534,9 @@ pub unsafe extern "C" fn _start() -> ! {
 
         let mut msg = IpcMessage::new(0);
         if call::ipc_try_recv(port_h, &mut msg).is_err() {
-            let _ = call::sched_yield();
+            if !udp_activity {
+                sleep_ms(1);
+            }
             continue;
         }
 
@@ -633,7 +583,10 @@ pub unsafe extern "C" fn _start() -> ! {
                 if force_ro {
                     flags |= SILO_FLAG_GRAPHICS_READ_ONLY;
                 }
-                let token = entropy_u64();
+                let mut token = entropy_u64();
+                if token == 0 {
+                    token = 1;
+                }
                 let (udp_rx_fd, local_port) = bind_random_udp(&rt);
                 let mut sess = Session::new(
                     id,
@@ -752,10 +705,11 @@ pub unsafe extern "C" fn _start() -> ! {
                             // Never redirect the media path away from the
                             // peer pinned by the cookie handshake.
                             if s.peer.map_or(true, |peer| peer == (ip, port)) {
-                                if let Some(old) = s.udp_tx_fd.take() {
-                                    let _ = call::close(old);
+                                if let Some(new_fd) = open_udp_connect(ip, port) {
+                                    if let Some(old) = s.udp_tx_fd.replace(new_fd) {
+                                        let _ = call::close(old);
+                                    }
                                 }
-                                s.udp_tx_fd = open_udp_connect(ip, port);
                             }
                         }
                         send_response(msg.sender, RESP_OK, |_| {});

@@ -20,11 +20,36 @@
  * Copyright (C) 2023-26 Guillaume Gielly
  */
 
-#![no_std]
+//! Shared library for the `strate-net` silo.
+//!
+//! Host-testable pure helpers live here: path routing (`paths`), readdir
+//! reply encoding (`readdir`), ephemeral port allocation (`ports`), the
+//! bounded DNS cache (`dns_cache`) and IPC payload parsing (`ipc`).
+//!
+//! Unit tests run on the host with:
+//!
+//! ```text
+//! cargo test -p strate-net --lib
+//! ```
+//!
+//! The silo binary (`no_main`, custom global allocator) cannot be host
+//! tested; it is verified with `cargo check -p strate-net --bins`.
+#![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
 
+pub mod bounded;
+pub mod datagram;
+pub mod dns_cache;
+pub mod ipc;
+pub mod limits;
+pub mod paths;
+pub mod ports;
+pub mod readdir;
 pub mod syscalls;
+
+#[cfg(test)]
+pub(crate) mod fuzz;
 
 pub use strat9_syscall::data::IpcMessage;
 

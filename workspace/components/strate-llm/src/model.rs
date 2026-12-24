@@ -123,57 +123,94 @@ impl Transformer {
             return Err("checkpoint too small");
         }
         let h = |i: usize| data[i].to_bits() as i32;
+        let raw_dim = h(0);
+        let raw_hidden = h(1);
+        let raw_layers = h(2);
+        let raw_heads = h(3);
+        let raw_kv_heads = h(4);
         let raw_vocab = h(5);
+        let raw_seq = h(6);
+        if raw_dim <= 0
+            || raw_hidden <= 0
+            || raw_layers <= 0
+            || raw_heads <= 0
+            || raw_kv_heads <= 0
+            || raw_vocab == 0
+            || raw_seq <= 0
+        {
+            return Err("invalid header");
+        }
         let config = Config {
-            dim: h(0).max(0) as usize,
-            hidden_dim: h(1).max(0) as usize,
-            n_layers: h(2).max(0) as usize,
-            n_heads: h(3).max(1) as usize,
-            n_kv_heads: h(4).max(1) as usize,
+            dim: raw_dim as usize,
+            hidden_dim: raw_hidden as usize,
+            n_layers: raw_layers as usize,
+            n_heads: raw_heads as usize,
+            n_kv_heads: raw_kv_heads as usize,
             vocab_size: raw_vocab.unsigned_abs() as usize,
-            seq_len: h(6).max(0) as usize,
+            seq_len: raw_seq as usize,
         };
         let shared = raw_vocab > 0;
         let c = config;
-        if c.dim == 0 || c.dim % c.n_heads != 0 || c.n_heads % c.n_kv_heads != 0 {
+        // Sanity caps keep a malformed checkpoint from driving huge
+        // allocations or arithmetic overflow while computing tensor offsets.
+        if c.dim == 0
+            || c.hidden_dim == 0
+            || c.n_layers == 0
+            || c.seq_len == 0
+            || c.vocab_size == 0
+            || c.dim > 8192
+            || c.hidden_dim > 65536
+            || c.n_layers > 128
+            || c.n_heads > 256
+            || c.vocab_size > 1_000_000
+            || c.seq_len > 8192
+            || c.dim % c.n_heads != 0
+            || c.n_kv_heads > c.n_heads
+            || c.n_heads % c.n_kv_heads != 0
+        {
             return Err("invalid header");
         }
         let head = c.dim / c.n_heads;
-        let kv_dim = c.dim * c.n_kv_heads / c.n_heads;
+        let kv_dim = head
+            .checked_mul(c.n_kv_heads)
+            .ok_or("checkpoint size overflow")?;
         let l = c.n_layers;
+        let data_len = data.len();
 
-        let mut p = 7;
-        let mut take = |len: usize| {
-            let at = p;
-            p += len;
-            at
+        let mul = |a: usize, b: usize| -> Result<usize, &'static str> {
+            a.checked_mul(b).ok_or("checkpoint size overflow")
         };
-        let token_embedding = take(c.vocab_size * c.dim);
-        let rms_att = take(l * c.dim);
-        let wq = take(l * c.dim * c.dim);
-        let wk = take(l * c.dim * kv_dim);
-        let wv = take(l * c.dim * kv_dim);
-        let wo = take(l * c.dim * c.dim);
-        let rms_ffn = take(l * c.dim);
-        let w1 = take(l * c.dim * c.hidden_dim);
-        let w2 = take(l * c.hidden_dim * c.dim);
-        let w3 = take(l * c.dim * c.hidden_dim);
-        let rms_final = take(c.dim);
-        take(c.seq_len * head / 2); // freq_cis_real (unused, RoPE recomputed)
-        take(c.seq_len * head / 2); // freq_cis_imag
+        let mut p = 7usize;
+        let mut take = |len: usize| -> Result<usize, &'static str> {
+            let at = p;
+            p = p.checked_add(len).ok_or("checkpoint size overflow")?;
+            if p > data_len {
+                return Err("checkpoint truncated");
+            }
+            Ok(at)
+        };
+        let token_embedding = take(mul(c.vocab_size, c.dim)?)?;
+        let rms_att = take(mul(l, c.dim)?)?;
+        let dim_sq = mul(c.dim, c.dim)?;
+        let wq = take(mul(l, dim_sq)?)?;
+        let attn_proj = mul(mul(l, c.dim)?, kv_dim)?;
+        let wk = take(attn_proj)?;
+        let wv = take(attn_proj)?;
+        let wo = take(mul(l, dim_sq)?)?;
+        let rms_ffn = take(mul(l, c.dim)?)?;
+        let ffn_dim = mul(l, c.dim)?;
+        let w1 = take(mul(ffn_dim, c.hidden_dim)?)?;
+        let w2 = take(mul(mul(l, c.hidden_dim)?, c.dim)?)?;
+        let w3 = take(mul(ffn_dim, c.hidden_dim)?)?;
+        let rms_final = take(c.dim)?;
+        let freq = mul(c.seq_len, head)? / 2;
+        take(freq)?; // freq_cis_real (unused, RoPE recomputed)
+        take(freq)?; // freq_cis_imag
         let wcls = if shared {
             token_embedding
         } else {
-            take(c.vocab_size * c.dim)
+            take(mul(c.vocab_size, c.dim)?)?
         };
-        let end = if shared {
-            p
-        } else {
-            wcls + c.vocab_size * c.dim
-        };
-        if end > data.len() {
-            return Err("checkpoint truncated");
-        }
 
         let off = Offsets {
             token_embedding,
@@ -213,6 +250,9 @@ impl Transformer {
     /// Run one token at `pos`; the result is left in `self.logits`.
     pub fn forward(&mut self, token: usize, pos: usize) {
         let c = self.config;
+        if token >= c.vocab_size || pos >= c.seq_len {
+            return;
+        }
         let dim = c.dim;
         let hidden = c.hidden_dim;
         let head = dim / c.n_heads;
@@ -328,6 +368,9 @@ impl Transformer {
 
 /// Greedy (temperature 0) or temperature sampling with an xorshift RNG.
 pub fn sample(logits: &mut [f32], temperature: f32, rng: &mut u64) -> usize {
+    if logits.is_empty() {
+        return 0;
+    }
     if temperature <= 0.0 {
         let mut best = 0;
         for i in 1..logits.len() {

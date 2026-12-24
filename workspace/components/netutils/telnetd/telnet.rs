@@ -218,7 +218,7 @@ impl Session {
     fn redraw(&self, out: &mut Out) {
         out.raw(b"\r");
         self.draw_prompt(out);
-        out.raw(&self.line);
+        out.text_bytes(&self.line);
         out.raw(b"\x1b[K");
         let after = chars_in(&self.line[self.pos..]);
         if after > 0 {

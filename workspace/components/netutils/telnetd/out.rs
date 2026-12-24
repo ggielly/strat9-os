@@ -115,6 +115,7 @@ impl Out {
         match call::read(self.fd, &mut tmp) {
             Ok(0) => self.peer_closed = true,
             Ok(n) => {
+                let n = n.min(tmp.len());
                 for &b in &tmp[..n] {
                     if b == 0x03 {
                         self.interrupted = true;
@@ -131,34 +132,57 @@ impl Out {
         if self.buf.is_empty() {
             return;
         }
+        if self.failed {
+            self.buf.clear();
+            return;
+        }
+        let redirected = self.redirect.is_some();
         let ok = match self.redirect {
             Some(fd) => sys::write_all(fd, &self.buf),
             None => sys::write_all(self.fd, &self.buf),
         };
         if !ok {
             self.failed = true;
+            if !redirected {
+                self.peer_closed = true;
+            }
         }
         self.buf.clear();
     }
 
     fn push(&mut self, b: u8) {
+        if self.failed {
+            return;
+        }
         self.buf.push(b);
         if self.buf.len() >= 1536 {
             self.flush();
         }
     }
 
-    /// Terminal text: `\n` becomes CRLF, 0xFF is IAC-escaped.
+    /// Terminal text: `\n` becomes CRLF, 0xFF is IAC-escaped and other C0
+    /// control bytes (ESC, CR, BS, ...) are neutralised so file names or
+    /// client-supplied strings cannot inject terminal sequences.
     pub fn text(&mut self, s: &str) {
+        self.text_bytes(s.as_bytes());
+    }
+
+    pub fn text_bytes(&mut self, bytes: &[u8]) {
         if self.failed {
             return;
         }
-        for &b in s.as_bytes() {
+        for &b in bytes {
+            if self.failed {
+                break;
+            }
             self.byte(b);
         }
     }
 
     fn byte(&mut self, b: u8) {
+        if self.failed {
+            return;
+        }
         if self.redirect.is_some() {
             self.push(b);
             return;
@@ -168,11 +192,12 @@ impl Out {
                 self.push(b'\r');
                 self.push(b'\n');
             }
+            b'\t' | 0x20..=0x7e | 0x80..=0xfe => self.push(b),
             255 => {
                 self.push(255);
                 self.push(255);
             }
-            _ => self.push(b),
+            _ => self.push(b'.'),
         }
     }
 
@@ -182,6 +207,9 @@ impl Out {
             return;
         }
         for &b in bytes {
+            if self.failed {
+                break;
+            }
             self.push(b);
         }
     }
@@ -194,11 +222,17 @@ impl Out {
         }
         if self.redirect.is_some() {
             for &b in bytes {
+                if self.failed {
+                    break;
+                }
                 self.push(b);
             }
             return;
         }
         for &b in bytes {
+            if self.failed {
+                break;
+            }
             match b {
                 b'\n' | b'\t' | 0x20..=0x7e | 0x80..=0xfe => self.byte(b),
                 b'\r' => {}

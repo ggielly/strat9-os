@@ -649,6 +649,10 @@ fn cmd_cat(sess: &mut Session, out: &mut Out, args: &[String]) {
             match call::read(fd, &mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
+                    let n = n.min(buf.len());
+                    if n == 0 {
+                        break;
+                    }
                     waits = 0;
                     out.data(&buf[..n]);
                     last = buf[n - 1];
@@ -670,7 +674,11 @@ fn cmd_cat(sess: &mut Session, out: &mut Out, args: &[String]) {
     }
 }
 
-const READ_CAP: usize = 2 * 1024 * 1024;
+/// Maximum file size loaded into memory by grep/head/tail.  telnetd's heap
+/// is 512 KiB; keeping this small ensures a large file cannot OOM the daemon.
+const READ_CAP: usize = 64 * 1024;
+/// Recursion limit for tree/copy/remove walks.
+const MAX_WALK_DEPTH: usize = 16;
 
 /// Parse `-n N` (or `-N`) for head/tail. Returns `(count, file)`.
 fn lines_args<'a>(args: &'a [String]) -> Option<(usize, &'a str)> {
@@ -724,9 +732,12 @@ fn cmd_tail(sess: &mut Session, out: &mut Out, args: &[String]) {
     let path = sys::resolve(&sess.cwd, file);
     match sys::read_file(&path, READ_CAP) {
         Ok(d) => {
-            let lines: Vec<&[u8]> = d.split_inclusive(|&b| b == b'\n').collect();
-            let skip = lines.len().saturating_sub(n);
-            for line in &lines[skip..] {
+            let total = d.split_inclusive(|&b| b == b'\n').count();
+            let skip = total.saturating_sub(n);
+            for line in d.split_inclusive(|&b| b == b'\n').skip(skip) {
+                if out.stop() {
+                    break;
+                }
                 out.data(line);
             }
             if d.last().map_or(false, |&b| b != b'\n') && !out.redirected() && !d.is_empty() {
@@ -737,6 +748,49 @@ fn cmd_tail(sess: &mut Session, out: &mut Out, args: &[String]) {
     }
 }
 
+/// Count lines, words and bytes by streaming, so arbitrarily large files do
+/// not need to fit in the daemon's small heap.
+fn count_file(out: &mut Out, path: &str) -> Result<(usize, usize, usize), Error> {
+    let fd = sys::open(path, OpenFlags::READ)?;
+    let mut buf = [0u8; 1024];
+    let mut lines = 0usize;
+    let mut words = 0usize;
+    let mut bytes = 0usize;
+    let mut in_word = false;
+    let mut waits = 0u32;
+    let res = loop {
+        if out.stop() {
+            break Err(Error::Interrupted);
+        }
+        match call::read(fd, &mut buf) {
+            Ok(0) => break Ok((lines, words, bytes)),
+            Ok(n) => {
+                let n = n.min(buf.len());
+                waits = 0;
+                bytes = bytes.saturating_add(n);
+                for &b in &buf[..n] {
+                    if b == b'\n' {
+                        lines = lines.saturating_add(1);
+                    }
+                    if b.is_ascii_whitespace() {
+                        in_word = false;
+                    } else if !in_word {
+                        in_word = true;
+                        words = words.saturating_add(1);
+                    }
+                }
+            }
+            Err(e) if e.to_errno() == EAGAIN && waits < 100 => {
+                waits += 1;
+                sys::sleep_ms(10);
+            }
+            Err(e) => break Err(e),
+        }
+    };
+    let _ = call::close(fd);
+    res
+}
+
 fn cmd_wc(sess: &mut Session, out: &mut Out, args: &[String]) {
     if args.is_empty() {
         return usage(out, "wc");
@@ -744,15 +798,14 @@ fn cmd_wc(sess: &mut Session, out: &mut Out, args: &[String]) {
     let mut totals = (0usize, 0usize, 0usize);
     for a in args {
         let path = sys::resolve(&sess.cwd, a);
-        match sys::read_file(&path, 64 * 1024 * 1024) {
-            Ok(d) => {
-                let lines = d.iter().filter(|&&b| b == b'\n').count();
-                let words = d
-                    .split(|b| b.is_ascii_whitespace())
-                    .filter(|w| !w.is_empty())
-                    .count();
-                totals = (totals.0 + lines, totals.1 + words, totals.2 + d.len());
-                let _ = write!(out, "{:>8} {:>8} {:>8} {}\n", lines, words, d.len(), a);
+        match count_file(out, &path) {
+            Ok((lines, words, bytes)) => {
+                totals = (
+                    totals.0.saturating_add(lines),
+                    totals.1.saturating_add(words),
+                    totals.2.saturating_add(bytes),
+                );
+                let _ = write!(out, "{:>8} {:>8} {:>8} {}\n", lines, words, bytes, a);
             }
             Err(e) => path_err(out, "wc", &path, e),
         }
@@ -1010,8 +1063,8 @@ fn cmd_tree(sess: &mut Session, out: &mut Out, args: &[String]) {
             "-a" => ctx.all = true,
             "-L" => {
                 i += 1;
-                match args.get(i).and_then(|s| s.parse().ok()) {
-                    Some(d) => ctx.max_depth = d,
+                match args.get(i).and_then(|s| s.parse::<usize>().ok()) {
+                    Some(d) => ctx.max_depth = d.min(MAX_WALK_DEPTH),
                     None => return usage(out, "tree"),
                 }
             }
@@ -1090,19 +1143,21 @@ fn cmd_touch(sess: &mut Session, out: &mut Out, args: &[String]) {
     });
     for a in files {
         let path = sys::resolve(&sess.cwd, a);
+        let mut created = false;
         if sys::stat(&path).is_err() {
             match sys::open(&path, OpenFlags::WRITE | OpenFlags::CREATE) {
                 Ok(fd) => {
                     let _ = call::close(fd);
+                    created = true;
                 }
                 Err(e) => {
                     path_err(out, "touch", &path, e);
                     continue;
                 }
             }
-            if times.is_none() {
-                continue; // freshly created: already stamped "now"
-            }
+        }
+        if times.is_none() && created {
+            continue; // freshly created: already stamped "now"
         }
         if let Err(e) = sys::utimens(&path, times) {
             path_err(out, "touch", &path, e);
@@ -1116,12 +1171,19 @@ fn cmd_date(_: &mut Session, out: &mut Out, _: &[String]) {
 }
 
 fn remove_tree(out: &mut Out, path: &str) -> Result<(), Error> {
+    remove_tree_at(out, path, 0)
+}
+
+fn remove_tree_at(out: &mut Out, path: &str, depth: usize) -> Result<(), Error> {
+    if depth > MAX_WALK_DEPTH {
+        return Err(Error::SymlinkLoop);
+    }
     if sys::is_dir(path) {
         for e in sys::read_dir(path)? {
             if out.stop() {
                 return Err(Error::Interrupted);
             }
-            remove_tree(out, &sys::join(path, &e.name))?;
+            remove_tree_at(out, &sys::join(path, &e.name), depth + 1)?;
         }
         sys::rmdir(path).or_else(|_| sys::unlink(path))
     } else {
@@ -1195,6 +1257,10 @@ fn copy_file(out: &mut Out, src: &str, dst: &str) -> Result<(), Error> {
         match call::read(sfd, &mut buf) {
             Ok(0) => break,
             Ok(n) => {
+                let n = n.min(buf.len());
+                if n == 0 {
+                    break;
+                }
                 if !sys::write_all(dfd, &buf[..n]) {
                     res = Err(Error::IoError);
                     break;
@@ -1212,12 +1278,30 @@ fn copy_file(out: &mut Out, src: &str, dst: &str) -> Result<(), Error> {
 }
 
 fn copy_tree(out: &mut Out, src: &str, dst: &str) -> Result<(), Error> {
+    copy_tree_at(out, src, dst, 0)
+}
+
+fn copy_tree_at(out: &mut Out, src: &str, dst: &str, depth: usize) -> Result<(), Error> {
+    if out.stop() {
+        return Err(Error::Interrupted);
+    }
+    if depth > MAX_WALK_DEPTH {
+        return Err(Error::SymlinkLoop);
+    }
     if sys::is_dir(src) {
         if !sys::is_dir(dst) {
             sys::mkdir(dst, 0o755)?;
         }
         for e in sys::read_dir(src)? {
-            copy_tree(out, &sys::join(src, &e.name), &sys::join(dst, &e.name))?;
+            if out.stop() {
+                return Err(Error::Interrupted);
+            }
+            copy_tree_at(
+                out,
+                &sys::join(src, &e.name),
+                &sys::join(dst, &e.name),
+                depth + 1,
+            )?;
         }
         Ok(())
     } else {
@@ -1268,6 +1352,11 @@ fn cmd_mv(sess: &mut Session, out: &mut Out, args: &[String]) {
     }
     let src = sys::resolve(&sess.cwd, ops[0]);
     let dst = dest_path(&src, sys::resolve(&sess.cwd, ops[1]));
+    if sys::is_dir(&src)
+        && (dst == src || dst.starts_with(&alloc::format!("{}/", src.trim_end_matches('/'))))
+    {
+        return out.error("mv", format_args!("cannot move a directory into itself"));
+    }
     match sys::rename(&src, &dst) {
         Ok(()) => {}
         Err(Error::NotSupported) | Err(Error::NotImplemented) => {

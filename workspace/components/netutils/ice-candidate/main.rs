@@ -29,6 +29,7 @@ extern crate alloc;
 use alloc::format;
 use core::{alloc::Layout, panic::PanicInfo};
 use strat9_abi::ip::parse_ipv4_literal;
+use ice_candidate::{parse_stun_binding, parse_u16_decimal};
 use strat9_syscall::{call, data::TimeSpec, number};
 
 /// Default STUN host used when /net/stun-config is absent or unreadable.
@@ -81,7 +82,7 @@ fn scheme_read(path: &str, buf: &mut [u8]) -> Result<usize, ()> {
         let _ = call::close(fd as usize);
     })?;
     let _ = call::close(fd as usize);
-    Ok(n)
+    Ok(n.min(buf.len()))
 }
 
 fn scheme_open(path: &str, flags: usize) -> Result<usize, ()> {
@@ -93,7 +94,22 @@ fn resolve_target<'a>(target: &'a str, resolved_buf: &'a mut [u8; 64]) -> Option
         return Some(target);
     }
     let path = format!("/net/resolve/{}", target);
-    let n = scheme_read(&path, resolved_buf).ok()?;
+    let fd = scheme_open(&path, O_RDONLY).ok()?;
+    let mut tries = 0u32;
+    let n = loop {
+        match call::read(fd, resolved_buf) {
+            Ok(k) => break k.min(resolved_buf.len()),
+            Err(e) if e.to_errno() == 11 && tries < 260 => {
+                tries += 1;
+                sleep_ms(50);
+            }
+            Err(_) => {
+                let _ = call::close(fd);
+                return None;
+            }
+        }
+    };
+    let _ = call::close(fd);
     if n == 0 {
         return None;
     }
@@ -110,23 +126,6 @@ fn resolve_target<'a>(target: &'a str, resolved_buf: &'a mut [u8; 64]) -> Option
     } else {
         None
     }
-}
-
-fn parse_u16_decimal(s: &[u8]) -> Option<u16> {
-    if s.is_empty() {
-        return None;
-    }
-    let mut v: u32 = 0;
-    for &b in s {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        v = v * 10 + (b - b'0') as u32;
-        if v > 65535 {
-            return None;
-        }
-    }
-    Some(v as u16)
 }
 
 /// Read STUN configuration from /net/stun-config.
@@ -192,67 +191,6 @@ fn read_local_ip<'a>(out: &'a mut [u8; 64]) -> Option<&'a str> {
     }
 }
 
-fn parse_stun_binding(resp: &[u8], txid: &[u8; 12]) -> Option<([u8; 4], u16)> {
-    if resp.len() < 20 {
-        return None;
-    }
-    let msg_type = u16::from_be_bytes([resp[0], resp[1]]);
-    if msg_type != 0x0101 {
-        return None;
-    }
-    let msg_len = u16::from_be_bytes([resp[2], resp[3]]) as usize;
-    if msg_len + 20 > resp.len() {
-        return None;
-    }
-    if resp[4..8] != [0x21, 0x12, 0xA4, 0x42] {
-        return None;
-    }
-    if resp[8..20] != txid[..] {
-        return None;
-    }
-    let mut off = 20usize;
-    let end = 20 + msg_len;
-    while off + 4 <= end && off + 4 <= resp.len() {
-        let attr_ty = u16::from_be_bytes([resp[off], resp[off + 1]]);
-        let attr_len = u16::from_be_bytes([resp[off + 2], resp[off + 3]]) as usize;
-        let val_off = off + 4;
-        let val_end = val_off + attr_len;
-        if val_end > end || val_end > resp.len() {
-            return None;
-        }
-        if attr_ty == 0x0020 && attr_len >= 8 {
-            if resp[val_off + 1] != 0x01 {
-                return None;
-            }
-            let xport = u16::from_be_bytes([resp[val_off + 2], resp[val_off + 3]]);
-            let port = xport ^ 0x2112;
-            let ip = [
-                resp[val_off + 4] ^ 0x21,
-                resp[val_off + 5] ^ 0x12,
-                resp[val_off + 6] ^ 0xA4,
-                resp[val_off + 7] ^ 0x42,
-            ];
-            return Some((ip, port));
-        }
-        if attr_ty == 0x0001 && attr_len >= 8 {
-            if resp[val_off + 1] != 0x01 {
-                return None;
-            }
-            let port = u16::from_be_bytes([resp[val_off + 2], resp[val_off + 3]]);
-            let ip = [
-                resp[val_off + 4],
-                resp[val_off + 5],
-                resp[val_off + 6],
-                resp[val_off + 7],
-            ];
-            return Some((ip, port));
-        }
-        let pad = (4 - (attr_len % 4)) % 4;
-        off = val_end + pad;
-    }
-    None
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
     let mut stun_port: u16 = DEFAULT_STUN_PORT;
@@ -269,12 +207,23 @@ pub extern "C" fn _start() -> ! {
     req[0..2].copy_from_slice(&0x0001u16.to_be_bytes());
     req[2..4].copy_from_slice(&0u16.to_be_bytes());
     req[4..8].copy_from_slice(&0x2112A442u32.to_be_bytes());
-    let now = unsafe { strat9_syscall::syscall0(number::SYS_CLOCK_GETTIME) }.unwrap_or(0) as u64;
-    let tid = now.to_be_bytes();
-    req[8..16].copy_from_slice(&tid);
-    req[16..20].copy_from_slice(&[0x53, 0x49, 0x4C, 0x4F]);
+    // STUN requires a 96-bit unpredictable transaction ID; predictable
+    // timestamps would let an off-path attacker forge a binding response.
     let mut txid = [0u8; 12];
-    txid.copy_from_slice(&req[8..20]);
+    let filled = matches!(call::getrandom(&mut txid, 0), Ok(12));
+    if !filled {
+        // Fallback: mix the clock with the process identity bytes; never all
+        // zero so the txid remains non-degenerate.
+        let now = unsafe { strat9_syscall::syscall0(number::SYS_CLOCK_GETTIME) }
+            .unwrap_or(0) as u64;
+        let mix = now ^ 0x9E37_79B9_7F4A_7C15;
+        txid[0..8].copy_from_slice(&mix.to_be_bytes());
+        txid[8..12].copy_from_slice(&[0x53, 0x49, 0x4C, 0x4F]);
+    }
+    if txid.iter().all(|&b| b == 0) {
+        txid[11] = 1;
+    }
+    req[8..20].copy_from_slice(&txid);
 
     let fd = match scheme_open(&path, O_RDWR) {
         Ok(fd) => fd,
@@ -296,6 +245,7 @@ pub extern "C" fn _start() -> ! {
     while tries < 50 {
         tries += 1;
         if let Ok(n) = call::read(fd as usize, &mut resp) {
+            let n = n.min(resp.len());
             if n > 0 {
                 mapped = parse_stun_binding(&resp[..n], &txid);
                 if mapped.is_some() {
