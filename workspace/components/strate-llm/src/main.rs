@@ -35,12 +35,12 @@ mod kernels;
 mod math;
 mod model;
 mod pool;
-mod tokenizer;
 
 use alloc::{format, vec::Vec};
 use core::{alloc::Layout, panic::PanicInfo};
 use strat9_syscall::{call, data::TimeSpec};
 use talc::*;
+use strate_llm::tokenizer;
 
 const MODEL_PATH: &str = "/initfs/llm/model.bin";
 const TOKENIZER_PATH: &str = "/initfs/llm/tokenizer.bin";
