@@ -126,6 +126,11 @@ pub struct Process {
     pub seccomp_filters: SpinLock<Vec<Vec<u8>>>,
     /// Legacy `SECCOMP_MODE_STRICT` flag.
     pub seccomp_strict: AtomicBool,
+    /// Seccomp user-notification listener attached to the filter stack.
+    pub seccomp_listener: SpinLock<Option<Arc<crate::process::seccomp_notify::SeccompListener>>>,
+    /// Open listener fd numbers mapped to their listener instance.
+    pub seccomp_listener_fds:
+        SpinLock<Vec<(u32, Arc<crate::process::seccomp_notify::SeccompListener>)>>,
 }
 
 impl Process {
@@ -152,6 +157,8 @@ impl Process {
             no_new_privs: AtomicBool::new(false),
             seccomp_filters: SpinLock::new(Vec::new()),
             seccomp_strict: AtomicBool::new(false),
+            seccomp_listener: SpinLock::new(None),
+            seccomp_listener_fds: SpinLock::new(Vec::new()),
         }
     }
 

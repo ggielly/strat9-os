@@ -54,7 +54,8 @@ args), `execve`, `exit`, `exit_group`, `wait4` (zeroed rusage), `waitid` (siginf
 `getrandom`, `rseq` (register/unregister, initial CPU ids), `prctl` (with
 `PR_SET_NO_NEW_PRIVS`/`PR_GET_NO_NEW_PRIVS`, `PR_SET_SECCOMP`/`PR_GET_SECCOMP`,
 other options no-op), `seccomp` (`SECCOMP_SET_MODE_FILTER`,
-`SECCOMP_SET_MODE_STRICT`, `SECCOMP_GET_ACTION_AVAIL`), `personality` (no-op),
+`SECCOMP_SET_MODE_STRICT`, `SECCOMP_GET_ACTION_AVAIL`,
+`SECCOMP_GET_NOTIF_SIZES`), `personality` (no-op),
 `getrlimit`, `setrlimit`, `prlimit64` (read-only), `time`, `getcpu`,
 `sched_getaffinity`, `sched_setaffinity`.
 
@@ -175,9 +176,17 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket/raw), `b
   `SECCOMP_RET_ALLOW`/`LOG` (allow), `SECCOMP_RET_ERRNO` (custom errno),
   `SECCOMP_RET_TRAP` (`SIGSYS`), `SECCOMP_RET_KILL_PROCESS`/`KILL_THREAD`
   (`SIGSYS`), `SECCOMP_RET_TRACE` (`-ENOSYS`, no tracer attached) and
-  `SECCOMP_RET_USER_NOTIF` (`-ENOSYS`, no listener attached). Filters stack
-  across loaded programs (kill > trap > errno > user-notif > trace > allow),
-  are inherited across `fork`, and combine with silo seccomp rules.
+  `SECCOMP_RET_USER_NOTIF`. Filters stack across loaded programs
+  (kill > trap > errno > user-notif > trace > allow), are inherited across
+  `fork`, and combine with silo seccomp rules.
+- **Seccomp user notifications**: `SECCOMP_SET_MODE_FILTER` with
+  `SECCOMP_FILTER_FLAG_NEW_LISTENER` returns a listener fd (one listener per
+  process); target tasks block until replied. Listener `ioctl`s:
+  `SECCOMP_IOCTL_NOTIF_RECV` (80-byte `seccomp_notif`), `NOTIF_SEND` (24-byte
+  `seccomp_notif_resp`, `SECCOMP_USER_NOTIF_FLAG_CONTINUE` resumes syscall,
+  otherwise `error`/`val` is returned), `NOTIF_ID_VALID`. Listener fds are
+  pollable, closing them fails pending/future notifications with `ENOSYS`, and
+  `SECCOMP_GET_NOTIF_SIZES` reports `{notif:80, resp:24, data:64}`.
 - **Legacy seccomp strict mode**: `prctl(PR_SET_SECCOMP, SECCOMP_MODE_STRICT)`
   or `seccomp(SECCOMP_SET_MODE_STRICT)` permits only `read`, `write`,
   `rt_sigreturn` and `exit`; any other syscall terminates the task with
@@ -191,7 +200,7 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket/raw), `b
   ACCEPT/CONNECT/OPENAT yet.
 - **Known remaining gaps**: real user/cgroup/time namespace backends and
   network namespace backend (fail-closed `/net` only), full cgroup hierarchy,
-  and seccomp user-notification listener transport/`SECCOMP_GET_NOTIF_SIZES`.
+  and `SECCOMP_IOCTL_NOTIF_ADDFD`/multiple independent listener filters.
 
 ## Container namespace (per silo)
 
