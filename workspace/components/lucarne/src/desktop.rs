@@ -89,72 +89,74 @@ const TRASH_DIR: &str = "/ram/.trash";
 const CONTEXT_DESKTOP_W: u32 = 176;
 const CONTEXT_WINDOW_W: u32 = 140;
 
-/// Desktop look. Build-time switch: `Theme` is not object-safe (generic draw
-/// methods), so the theme is selected by this enum and dispatched with `match`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ThemeKind {
+/// Desktop look. `Theme` is not object-safe (generic draw methods), so the
+/// theme is selected by this enum and dispatched with `match`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ThemeKind {
     Serenity,
     Cde,
     Win95,
 }
 
-const THEME: ThemeKind = ThemeKind::Win95;
-
 /// Number of virtual desktops. Must equal `win95::DESKTOPS`.
 const DESKTOPS: usize = win95::DESKTOPS;
 
-/// Desktop wallpaper mode (SerenityOS `WallpaperMode`). Build-time switch,
-/// like `THEME`.
+/// Desktop wallpaper mode (SerenityOS `WallpaperMode`).
 const WALLPAPER_MODE: serenity::WallpaperMode = serenity::WallpaperMode::Tile;
 
-/// Frame metrics of the selected theme.
-fn metrics() -> Metrics {
-    match THEME {
+/// Frame metrics of `theme`.
+fn metrics(theme: ThemeKind) -> Metrics {
+    match theme {
         ThemeKind::Serenity => Serenity.metrics(),
         ThemeKind::Cde => Cde.metrics(),
         ThemeKind::Win95 => Win95.metrics(),
     }
 }
 
-/// Height of the bottom panel/taskbar for the selected theme.
-pub fn panel_h() -> u32 {
-    match THEME {
+/// Height of the bottom panel/taskbar for `theme`.
+pub fn panel_h(theme: ThemeKind) -> u32 {
+    match theme {
         ThemeKind::Serenity => Serenity.panel_height(),
         ThemeKind::Cde => Cde.panel_height(),
         ThemeKind::Win95 => Win95.panel_height(),
     }
 }
 
-/// Shadow extent for the active theme: Win95's soft drop shadow reaches
-/// further than the simple bevel margin, so its damage rect is larger.
-fn shadow_margin() -> i32 {
-    match THEME {
+/// Shadow extent for `theme`: Win95's soft drop shadow reaches further than
+/// the simple bevel margin, so its damage rect is larger.
+fn shadow_margin(theme: ThemeKind) -> i32 {
+    match theme {
         ThemeKind::Win95 => win95::SHADOW_MARGIN,
         ThemeKind::Serenity | ThemeKind::Cde => SHADOW,
     }
 }
 
-/// Launcher rect of the selected theme's panel, if it has one.
-fn panel_launcher_rect(screen: ThemeRect) -> Option<ThemeRect> {
-    match THEME {
+/// Launcher rect of `theme`'s panel, if it has one.
+fn panel_launcher_rect(theme: ThemeKind, screen: ThemeRect) -> Option<ThemeRect> {
+    match theme {
         ThemeKind::Serenity => Serenity.panel_launcher_rect(screen),
         ThemeKind::Cde => Cde.panel_launcher_rect(screen),
         ThemeKind::Win95 => Win95.panel_launcher_rect(screen),
     }
 }
 
-/// Entry rect of the selected theme's panel, if it lists windows.
-fn panel_entry_rect(screen: ThemeRect, count: usize, index: usize) -> Option<ThemeRect> {
-    match THEME {
+/// Entry rect of `theme`'s panel, if it lists windows.
+fn panel_entry_rect(
+    theme: ThemeKind,
+    screen: ThemeRect,
+    count: usize,
+    index: usize,
+) -> Option<ThemeRect> {
+    match theme {
         ThemeKind::Serenity => Serenity.panel_entry_rect(screen, count, index),
         ThemeKind::Cde => Cde.panel_entry_rect(screen, count, index),
         ThemeKind::Win95 => Win95.panel_entry_rect(screen, count, index),
     }
 }
 
-/// Height of one switcher-overlay row for the selected theme.
-fn overlay_row_height() -> u32 {
-    match THEME {
+/// Height of one switcher-overlay row for `theme`.
+fn overlay_row_height(theme: ThemeKind) -> u32 {
+    match theme {
         ThemeKind::Serenity => Serenity.overlay_row_height(),
         ThemeKind::Cde => Cde.overlay_row_height(),
         ThemeKind::Win95 => Win95.overlay_row_height(),
@@ -162,16 +164,16 @@ fn overlay_row_height() -> u32 {
 }
 
 /// Extra pixel that Serenity's `content_rect` reserves under the title bar.
-fn content_extra() -> u32 {
-    match THEME {
+fn content_extra(theme: ThemeKind) -> u32 {
+    match theme {
         ThemeKind::Serenity => 1,
         ThemeKind::Cde | ThemeKind::Win95 => 0,
     }
 }
 
 /// Height of the menu row under the title bar.
-fn menubar_h() -> u32 {
-    match THEME {
+fn menubar_h(theme: ThemeKind) -> u32 {
+    match theme {
         ThemeKind::Serenity => Serenity.menubar_height(),
         ThemeKind::Cde => Cde.menubar_height(),
         ThemeKind::Win95 => Win95.menubar_height(),
@@ -221,13 +223,13 @@ impl Win {
         }
     }
 
-    fn content(&self) -> ThemeRect {
-        match THEME {
+    fn content(&self, theme: ThemeKind) -> ThemeRect {
+        match theme {
             ThemeKind::Serenity => {
-                let mut c = serenity::content_rect(self.frame(), metrics());
+                let mut c = serenity::content_rect(self.frame(), metrics(theme));
                 // The menu row sits between the title bar and the content.
-                c.y += menubar_h() as i32;
-                c.h = c.h.saturating_sub(menubar_h());
+                c.y += menubar_h(theme) as i32;
+                c.h = c.h.saturating_sub(menubar_h(theme));
                 c
             }
             ThemeKind::Cde => {
@@ -244,8 +246,8 @@ impl Win {
     }
 
     /// Frame rect grown by the drop shadow, in surface coordinates.
-    fn damage_rect(&self) -> Rect {
-        let s = shadow_margin();
+    fn damage_rect(&self, theme: ThemeKind) -> Rect {
+        let s = shadow_margin(theme);
         Rect {
             x: self.x - s,
             y: self.y - s,
@@ -275,7 +277,7 @@ const fn sep_item() -> win95::StartMenuEntry {
 }
 
 /// Every application, grouped and launchable from the Start menu.
-static START_MENU_ENTRIES: [win95::StartMenuEntry; 24] = [
+static START_MENU_ENTRIES: [win95::StartMenuEntry; 26] = [
     app_item("Terminal", win95::WindowIcon::Terminal),
     app_item("Files", win95::WindowIcon::FileManager),
     app_item("Notepad", win95::WindowIcon::Notepad),
@@ -300,6 +302,8 @@ static START_MENU_ENTRIES: [win95::StartMenuEntry; 24] = [
     app_item("Recycle Bin", win95::WindowIcon::RecycleBin),
     app_item("Widgets", win95::WindowIcon::Generic),
     app_item("Help", win95::WindowIcon::Help),
+    sep_item(),
+    app_item("Log Off...", win95::WindowIcon::Generic),
 ];
 
 /// Map a Start-menu label onto its window kind.
@@ -359,7 +363,7 @@ struct ContextMenu {
     y: i32,
 }
 
-const DESKTOP_MENU: [win95::MenuItem; 9] = [
+const DESKTOP_MENU: [win95::MenuItem; 11] = [
     win95::MenuItem {
         label: "Open Files",
         enabled: true,
@@ -414,9 +418,21 @@ const DESKTOP_MENU: [win95::MenuItem; 9] = [
         separator: false,
         checked: false,
     },
+    win95::MenuItem {
+        label: "",
+        enabled: false,
+        separator: true,
+        checked: false,
+    },
+    win95::MenuItem {
+        label: "Log Off...",
+        enabled: true,
+        separator: false,
+        checked: false,
+    },
 ];
 
-const WINDOW_MENU: [win95::MenuItem; 4] = [
+const WINDOW_MENU: [win95::MenuItem; 6] = [
     win95::MenuItem {
         label: "Restore",
         enabled: false,
@@ -441,9 +457,21 @@ const WINDOW_MENU: [win95::MenuItem; 4] = [
         separator: false,
         checked: false,
     },
+    win95::MenuItem {
+        label: "",
+        enabled: false,
+        separator: true,
+        checked: false,
+    },
+    win95::MenuItem {
+        label: "Log Off...",
+        enabled: true,
+        separator: false,
+        checked: false,
+    },
 ];
 
-const WINDOW_MENU_MAX: [win95::MenuItem; 4] = [
+const WINDOW_MENU_MAX: [win95::MenuItem; 6] = [
     win95::MenuItem {
         label: "Restore",
         enabled: true,
@@ -464,6 +492,18 @@ const WINDOW_MENU_MAX: [win95::MenuItem; 4] = [
     },
     win95::MenuItem {
         label: "Close",
+        enabled: true,
+        separator: false,
+        checked: false,
+    },
+    win95::MenuItem {
+        label: "",
+        enabled: false,
+        separator: true,
+        checked: false,
+    },
+    win95::MenuItem {
+        label: "Log Off...",
         enabled: true,
         separator: false,
         checked: false,
@@ -601,21 +641,25 @@ pub struct Desktop {
     now_ns: u64,
     screen_w: u32,
     screen_h: u32,
+    /// Runtime-selected desktop look.
+    theme: ThemeKind,
+    /// Set by any logout entry point; `main` swaps back to the login screen.
+    logout_requested: bool,
 }
 
 pub use lucarne_core::geom::{panel_entry_count, point_in, Damage, PANEL_MAX_ENTRIES};
 
-fn frame_size(content_w: u32, content_h: u32) -> (u32, u32) {
-    let m = metrics();
+fn frame_size(theme: ThemeKind, content_w: u32, content_h: u32) -> (u32, u32) {
+    let m = metrics(theme);
     (
         content_w + 2 * m.border,
-        content_h + 2 * m.border + m.title_h + content_extra() + menubar_h(),
+        content_h + 2 * m.border + m.title_h + content_extra(theme) + menubar_h(theme),
     )
 }
 
-fn min_frame(kind: WinKind) -> (u32, u32) {
+fn min_frame(theme: ThemeKind, kind: WinKind) -> (u32, u32) {
     let m = apps::meta(kind);
-    frame_size(m.min_content.0, m.min_content.1)
+    frame_size(theme, m.min_content.0, m.min_content.1)
 }
 
 fn open_content(kind: WinKind) -> (u32, u32) {
@@ -641,7 +685,16 @@ fn kind_for_icon(name: &str) -> WinKind {
 
 impl Desktop {
     pub fn new(screen_w: u32, screen_h: u32) -> Self {
-        crate::logf(format_args!("[lucarne] gradient backdrop (win95)\n"));
+        Self::new_with_theme(screen_w, screen_h, ThemeKind::Win95)
+    }
+
+    pub fn new_with_theme(screen_w: u32, screen_h: u32, theme: ThemeKind) -> Self {
+        let name = match theme {
+            ThemeKind::Serenity => "serenity",
+            ThemeKind::Cde => "cde",
+            ThemeKind::Win95 => "win95",
+        };
+        crate::logf(format_args!("[lucarne] desktop theme {}\n", name));
         Self {
             workspaces: core::array::from_fn(|_| Workspace { wins: Vec::new() }),
             active_workspace: 0,
@@ -669,7 +722,55 @@ impl Desktop {
             now_ns: 0,
             screen_w,
             screen_h,
+            theme,
+            logout_requested: false,
         }
+    }
+
+    /// Open `kind` as the only window of a fresh desktop, maximized.
+    pub fn launch_interface(&mut self, kind: WinKind) -> Damage {
+        let mut dmg = self.open(kind);
+        let ws = self.active_workspace;
+        if let Some(index) = self.workspaces[ws]
+            .wins
+            .iter()
+            .rposition(|w| w.kind == kind)
+        {
+            self.maximize(index, &mut dmg);
+        }
+        dmg
+    }
+
+    /// True once after a logout entry point requested leaving the desktop.
+    pub fn take_logout(&mut self) -> bool {
+        core::mem::replace(&mut self.logout_requested, false)
+    }
+
+    fn request_logout(&mut self, dmg: &mut Damage) {
+        self.logout_requested = true;
+        self.start_menu = false;
+        self.context_menu = None;
+        self.menu_hover = None;
+        self.drag = None;
+        self.overlay = None;
+        self.overlay_alt = false;
+        self.record_event("shell", String::from("log off"));
+        dmg.set_full();
+    }
+
+    /// Rect of the permanently visible taskbar "Log Off" button, left of the
+    /// taskbar clock zone.
+    fn logoff_rect(&self) -> ThemeRect {
+        let ph = panel_h(self.theme);
+        let h = 20.min(ph.saturating_sub(4)).max(1);
+        let w = 76.min(self.screen_w.saturating_sub(8)).max(1);
+        let x = self
+            .screen_w
+            .saturating_sub(64)
+            .saturating_sub(4)
+            .saturating_sub(w) as i32;
+        let y = self.screen_h.saturating_sub(ph) as i32 + (ph.saturating_sub(h) / 2) as i32;
+        ThemeRect { x, y, w, h }
     }
 
     fn damage(&self) -> Damage {
@@ -690,15 +791,15 @@ impl Desktop {
     fn panel_rect(&self) -> Rect {
         Rect {
             x: 0,
-            y: self.screen_h.saturating_sub(panel_h()) as i32,
+            y: self.screen_h.saturating_sub(panel_h(self.theme)) as i32,
             w: self.screen_w,
-            h: panel_h(),
+            h: panel_h(self.theme),
         }
     }
 
     /// Damage rect of the open start menu, grown by the shadow extent.
     fn start_menu_damage_rect(&self, menu: ThemeRect) -> Rect {
-        let s = shadow_margin();
+        let s = shadow_margin(self.theme);
         Rect {
             x: menu.x - s,
             y: menu.y - s,
@@ -815,16 +916,19 @@ impl Desktop {
     }
 
     fn clamp_y(&self, y: i32, h: u32) -> i32 {
-        let max = (self.screen_h.saturating_sub(panel_h()).saturating_sub(h)) as i32;
+        let max = (self
+            .screen_h
+            .saturating_sub(panel_h(self.theme))
+            .saturating_sub(h)) as i32;
         y.clamp(0, max.max(0))
     }
 
-    /// Overlay geometry: 360 px wide, one `overlay_row_height()` row per window
+    /// Overlay geometry: 360 px wide, one `overlay_row_height(self.theme)` row per window
     /// plus 12 px of padding, centred and clamped inside the screen.
     fn overlay_rect(&self) -> ThemeRect {
         let count = self.workspaces[self.active_workspace].wins.len().min(8) as u32;
         let w = 360u32.min(self.screen_w);
-        let h = (overlay_row_height() * count + 12).min(self.screen_h);
+        let h = (overlay_row_height(self.theme) * count + 12).min(self.screen_h);
         ThemeRect {
             x: self.screen_w.saturating_sub(w) as i32 / 2,
             y: self.screen_h.saturating_sub(h) as i32 / 2,
@@ -850,11 +954,11 @@ impl Desktop {
         if rel < 0 {
             return None;
         }
-        let row = (rel / overlay_row_height() as i32) as usize;
+        let row = (rel / overlay_row_height(self.theme) as i32) as usize;
         if row >= self.workspaces[self.active_workspace].wins.len().min(8) {
             return None;
         }
-        let bottom = rect.y + 6 + (row as i32 + 1) * overlay_row_height() as i32;
+        let bottom = rect.y + 6 + (row as i32 + 1) * overlay_row_height(self.theme) as i32;
         if py < bottom {
             Some(row)
         } else {
@@ -896,7 +1000,7 @@ impl Desktop {
 
         let ws = self.active_workspace;
         let (cw, ch) = open_content(kind);
-        let (w, h) = frame_size(cw, ch);
+        let (w, h) = frame_size(self.theme, cw, ch);
         let step = CASCADE_BASE + CASCADE_STEP * self.workspaces[ws].wins.len() as i32;
         let x = self.clamp_x(step, w);
         let y = self.clamp_y(step, h);
@@ -953,12 +1057,12 @@ impl Desktop {
             if old != index {
                 if let Some(win) = self.workspaces[ws].wins.get(old) {
                     if !win.minimized {
-                        dmg.add(win.damage_rect());
+                        dmg.add(win.damage_rect(self.theme));
                     }
                 }
             }
         }
-        dmg.add(self.workspaces[ws].wins[index].damage_rect());
+        dmg.add(self.workspaces[ws].wins[index].damage_rect(self.theme));
         let new_index = if is_top {
             index
         } else {
@@ -988,7 +1092,7 @@ impl Desktop {
         }
         let win = self.workspaces[ws].wins.remove(index);
         let title = win.title_str();
-        dmg.add(win.damage_rect());
+        dmg.add(win.damage_rect(self.theme));
         // The taskbar entry disappears and the following entries shift left.
         dmg.add(self.panel_rect());
         if self.focus == Some(index) {
@@ -1030,7 +1134,7 @@ impl Desktop {
         if index >= self.workspaces[ws].wins.len() {
             return;
         }
-        let old = self.workspaces[ws].wins[index].damage_rect();
+        let old = self.workspaces[ws].wins[index].damage_rect(self.theme);
         {
             let win = &mut self.workspaces[ws].wins[index];
             if win.maximized {
@@ -1046,11 +1150,11 @@ impl Desktop {
                 win.x = 0;
                 win.y = 0;
                 win.w = self.screen_w;
-                win.h = self.screen_h.saturating_sub(panel_h());
+                win.h = self.screen_h.saturating_sub(panel_h(self.theme));
                 win.maximized = true;
             }
         }
-        let new = self.workspaces[ws].wins[index].damage_rect();
+        let new = self.workspaces[ws].wins[index].damage_rect(self.theme);
         dmg.add(old);
         dmg.add(new);
     }
@@ -1129,7 +1233,7 @@ impl Desktop {
         }
 
         // The panel/taskbar is above every window and never occluded.
-        let panel_y = self.screen_h.saturating_sub(panel_h()) as i32;
+        let panel_y = self.screen_h.saturating_sub(panel_h(self.theme)) as i32;
         if py >= panel_y {
             if button != 0 {
                 return dmg;
@@ -1144,12 +1248,17 @@ impl Desktop {
                 x: 0,
                 y: panel_y,
                 w: self.screen_w,
-                h: panel_h(),
+                h: panel_h(self.theme),
             };
 
-            if let Some(launcher) = panel_launcher_rect(screen) {
+            if point_in(self.logoff_rect(), px, py) {
+                self.request_logout(&mut dmg);
+                return dmg;
+            }
+
+            if let Some(launcher) = panel_launcher_rect(self.theme, screen) {
                 if point_in(launcher, px, py) {
-                    if THEME == ThemeKind::Win95 {
+                    if self.theme == ThemeKind::Win95 {
                         // Start button: toggle the start menu.
                         if self.start_menu {
                             let closed = self.close_start_menu();
@@ -1172,7 +1281,7 @@ impl Desktop {
             }
 
             // Win95: the four virtual-desktop buttons switch desktops.
-            if THEME == ThemeKind::Win95 {
+            if self.theme == ThemeKind::Win95 {
                 for i in 0..DESKTOPS {
                     if let Some(button_rect) = win95::desktop_button_rect(screen, i) {
                         if point_in(button_rect, px, py) {
@@ -1182,7 +1291,7 @@ impl Desktop {
                 }
             }
 
-            if THEME == ThemeKind::Cde {
+            if self.theme == ThemeKind::Cde {
                 if let Some(icon) = cde::front_panel_icon_at(self.screen_h, px, py) {
                     return self.open(kind_for_icon(icon.name));
                 }
@@ -1196,7 +1305,7 @@ impl Desktop {
             let ws = self.active_workspace;
             let count = panel_entry_count(self.workspaces[ws].wins.len());
             for index in 0..count {
-                let Some(entry) = panel_entry_rect(screen, count, index) else {
+                let Some(entry) = panel_entry_rect(self.theme, screen, count, index) else {
                     continue;
                 };
                 if !point_in(entry, px, py) {
@@ -1225,14 +1334,14 @@ impl Desktop {
         }
 
         let Some(index) = self.window_at(px, py) else {
-            if THEME == ThemeKind::Cde && button == 0 {
+            if self.theme == ThemeKind::Cde && button == 0 {
                 if let Some(icon) = cde::desktop_icon_at(px, py) {
                     return self.open(kind_for_icon(icon.name));
                 }
             }
             // Win95: desktop icons single click selects, double click
             // launches; right click on empty desktop opens the shell menu.
-            if THEME == ThemeKind::Win95 && self.config.show_desktop_icons {
+            if self.theme == ThemeKind::Win95 && self.config.show_desktop_icons {
                 if let Some(icon) = win95::desktop_icon_at(px, py, self.screen_h) {
                     if button == 0 {
                         let is_double = self.selected_icon == Some(icon)
@@ -1270,7 +1379,7 @@ impl Desktop {
                 return dmg;
             };
             let frame = win.frame();
-            let content = win.content();
+            let content = win.content(self.theme);
             let grip = ThemeRect {
                 x: frame.x + frame.w as i32 - GRIP,
                 y: frame.y + frame.h as i32 - GRIP,
@@ -1283,9 +1392,9 @@ impl Desktop {
         let last_title = self.last_title_click.take();
 
         if button == 0 {
-            match THEME {
+            match self.theme {
                 ThemeKind::Serenity => {
-                    let m = metrics();
+                    let m = metrics(self.theme);
                     if serenity::hit_button(frame, m, serenity::ButtonKind::Close, px, py) {
                         self.close(index, &mut dmg);
                         return dmg;
@@ -1381,10 +1490,12 @@ impl Desktop {
 
     /// True when `(px, py)` is inside the title bar region of `frame`.
     fn titlebar_hit(&self, frame: ThemeRect, px: i32, py: i32) -> bool {
-        match THEME {
-            ThemeKind::Serenity => point_in(serenity::titlebar_rect(frame, metrics()), px, py),
+        match self.theme {
+            ThemeKind::Serenity => {
+                point_in(serenity::titlebar_rect(frame, metrics(self.theme)), px, py)
+            }
             ThemeKind::Cde => {
-                point_in(serenity::titlebar_rect(frame, metrics()), px, py)
+                point_in(serenity::titlebar_rect(frame, metrics(self.theme)), px, py)
                     || (px >= frame.x + cde::BORDER as i32
                         && px < frame.x + frame.w as i32 - cde::BORDER as i32
                         && py >= frame.y + cde::BORDER as i32
@@ -1399,7 +1510,7 @@ impl Desktop {
         if let Some(old) = self.focus.take() {
             let ws = self.active_workspace;
             if let Some(win) = self.workspaces[ws].wins.get(old) {
-                dmg.add(win.damage_rect());
+                dmg.add(win.damage_rect(self.theme));
             }
             dmg.add(self.panel_rect());
         }
@@ -1419,7 +1530,7 @@ impl Desktop {
         if let Some(old) = self.focus.take() {
             let ws = self.active_workspace;
             if let Some(win) = self.workspaces[ws].wins.get(old) {
-                dmg.add(win.damage_rect());
+                dmg.add(win.damage_rect(self.theme));
             }
             dmg.add(self.panel_rect());
         }
@@ -1442,6 +1553,12 @@ impl Desktop {
             if button == 0 {
                 if let Some(item) = win95::start_menu_item_at(menu, &START_MENU_ENTRIES, px, py) {
                     if let Some(entry) = START_MENU_ENTRIES.get(item) {
+                        if entry.label == "Log Off..." {
+                            self.start_menu = false;
+                            self.menu_hover = None;
+                            self.request_logout(dmg);
+                            return true;
+                        }
                         if let Some(kind) = kind_for_label(entry.label) {
                             self.start_menu = false;
                             self.menu_hover = None;
@@ -1526,9 +1643,14 @@ impl Desktop {
                     self.record_event("shell", String::from("desktop refresh"));
                     dmg.set_full();
                 }
+                "Log Off..." => self.request_logout(dmg),
                 _ => dmg.set_full(),
             },
             ContextKind::WindowTitle(index) => {
+                if label == "Log Off..." {
+                    self.request_logout(dmg);
+                    return;
+                }
                 if index >= self.workspaces[self.active_workspace].wins.len() {
                     dmg.set_full();
                     return;
@@ -1556,14 +1678,14 @@ impl Desktop {
     /// Tile every visible window in the active desktop in a cascade.
     fn cascade_windows(&mut self, dmg: &mut Damage) {
         let screen_w = self.screen_w;
-        let max_h = self.screen_h.saturating_sub(panel_h());
+        let max_h = self.screen_h.saturating_sub(panel_h(self.theme));
         let ws = self.active_workspace;
         for (i, win) in self.workspaces[ws].wins.iter_mut().enumerate() {
             if win.minimized {
                 continue;
             }
             let (cw, ch) = open_content(win.kind);
-            let (fw, fh) = frame_size(cw, ch);
+            let (fw, fh) = frame_size(self.theme, cw, ch);
             let w = fw.min(screen_w).max(1);
             let h = fh.min(max_h).max(1);
             let step = CASCADE_BASE + CASCADE_STEP * i as i32;
@@ -1642,7 +1764,7 @@ impl Desktop {
                 self.drag = None;
                 return dmg;
             }
-            let old = self.workspaces[ws].wins[drag.index].damage_rect();
+            let old = self.workspaces[ws].wins[drag.index].damage_rect(self.theme);
             match drag.kind {
                 DragKind::Move => {
                     let x = self.clamp_x(px - drag.off_x, self.workspaces[ws].wins[drag.index].w);
@@ -1659,11 +1781,11 @@ impl Desktop {
                     if win.maximized {
                         return dmg;
                     }
-                    let (min_w, min_h) = min_frame(win.kind);
+                    let (min_w, min_h) = min_frame(self.theme, win.kind);
                     let max_w = self.screen_w.saturating_sub(win.x.max(0) as u32).max(min_w);
                     let max_h = self
                         .screen_h
-                        .saturating_sub(panel_h())
+                        .saturating_sub(panel_h(self.theme))
                         .saturating_sub(win.y.max(0) as u32)
                         .max(min_h);
                     let w = (px - win.x).clamp(min_w as i32, max_w as i32) as u32;
@@ -1675,7 +1797,7 @@ impl Desktop {
                     win.h = h;
                 }
             }
-            let new = self.workspaces[ws].wins[drag.index].damage_rect();
+            let new = self.workspaces[ws].wins[drag.index].damage_rect(self.theme);
             dmg.add(old);
             dmg.add(new);
             return dmg;
@@ -1688,7 +1810,7 @@ impl Desktop {
                 let content = self.workspaces[self.active_workspace]
                     .wins
                     .get(index)
-                    .map(|w| w.content());
+                    .map(|w| w.content(self.theme));
                 if let Some(content) = content {
                     if point_in(content, px, py) {
                         self.deliver_to_app(index, &mut dmg, |app, env, out| {
@@ -1731,7 +1853,7 @@ impl Desktop {
             let content = self.workspaces[self.active_workspace]
                 .wins
                 .get(index)
-                .map(|w| w.content());
+                .map(|w| w.content(self.theme));
             if let Some(content) = content {
                 if point_in(content, px, py) {
                     self.deliver_to_app(index, &mut dmg, |app, env, out| {
@@ -1760,6 +1882,12 @@ impl Desktop {
             ctrl: self.ctrl,
             alt: self.alt,
         };
+
+        // Ctrl+Alt+L logs off from any interface.
+        if code == 0x26 && pressed && self.ctrl && self.alt {
+            self.request_logout(&mut dmg);
+            return dmg;
+        }
 
         // Ctrl+Esc toggles the Start menu.
         if code == 0x01 && pressed && self.ctrl {
@@ -1915,7 +2043,11 @@ impl Desktop {
         F: FnOnce(&mut dyn App, &AppEnv<'_>, &mut Vec<AppAction>) -> bool,
     {
         let ws = self.active_workspace;
-        let Some(content) = self.workspaces[ws].wins.get(index).map(|w| w.content()) else {
+        let Some(content) = self.workspaces[ws]
+            .wins
+            .get(index)
+            .map(|w| w.content(self.theme))
+        else {
             return false;
         };
         let Some(mut app) = self.workspaces[ws].wins[index].app.take() else {
@@ -2178,7 +2310,7 @@ impl Desktop {
         if win.minimized {
             return None;
         }
-        let content = win.content();
+        let content = win.content(self.theme);
         Some((content.x.max(0) as u32, content.y.max(0) as u32))
     }
 }
@@ -2284,14 +2416,14 @@ fn paint_window(
     let frame = win.frame();
     let title = win.title_str();
     let m = apps::meta(win.kind);
-    match THEME {
+    match desktop.theme {
         ThemeKind::Serenity => {
             Serenity.paint_window_frame(canvas, frame, title, focused);
-            for (kind, rect) in serenity::button_rects(frame, metrics()) {
+            for (kind, rect) in serenity::button_rects(frame, metrics(desktop.theme)) {
                 Serenity.paint_title_button(canvas, rect, kind, false, false);
             }
             Serenity.paint_menubar(canvas, frame, m.menus);
-            let metrics = metrics();
+            let metrics = metrics(desktop.theme);
             let tb = serenity::titlebar_rect(frame, metrics);
             let icon_rect = ThemeRect {
                 x: frame.x + metrics.border as i32 + 2,
@@ -2335,14 +2467,14 @@ fn paint_window(
         }
     }
 
-    let content = win.content();
-    if THEME == ThemeKind::Serenity {
+    let content = win.content(desktop.theme);
+    if desktop.theme == ThemeKind::Serenity {
         let bg = match win.kind {
             WinKind::Terminal => DEFAULT_BG,
             _ => Serenity.palette().base,
         };
         fill(canvas, content, bg);
-    } else if THEME == ThemeKind::Win95 {
+    } else if desktop.theme == ThemeKind::Win95 {
         let bg = match win.kind {
             WinKind::Terminal => DEFAULT_BG,
             _ => win95::FACE,
@@ -2357,7 +2489,7 @@ fn paint_window(
             (content.x.max(0) as u32, content.y.max(0) as u32),
         );
     } else if win.kind == WinKind::Widgets {
-        match THEME {
+        match desktop.theme {
             ThemeKind::Serenity => paint_widgets(canvas, content),
             ThemeKind::Win95 => paint_win95_widgets(canvas, content),
             ThemeKind::Cde => {}
@@ -2611,7 +2743,7 @@ pub fn paint_frame(
         w: canvas.width(),
         h: canvas.height(),
     };
-    match THEME {
+    match desktop.theme {
         ThemeKind::Serenity => Serenity.paint_desktop(
             canvas,
             screen,
@@ -2670,7 +2802,7 @@ pub fn paint_frame(
     }
     let entries = &entries[..count];
 
-    match THEME {
+    match desktop.theme {
         ThemeKind::Serenity => {
             Serenity.paint_panel(canvas, screen, entries, clock, desktop.active_workspace)
         }
@@ -2679,6 +2811,18 @@ pub fn paint_frame(
             Win95.paint_panel(canvas, screen, entries, clock, desktop.active_workspace)
         }
     }
+
+    // Permanently visible logout button over the panel, left of the clock.
+    win95::paint_button_labeled(
+        canvas,
+        desktop.logoff_rect(),
+        Win95.palette(),
+        "Log Off",
+        false,
+        false,
+        true,
+        false,
+    );
 
     // Context menu popup: above windows/panel, below the start menu and toast.
     if let Some(menu) = desktop.context_menu {
@@ -2704,7 +2848,10 @@ pub fn paint_frame(
         let w = (tw + 12).clamp(64, max_w);
         let clipped = clip_to_width(text, w.saturating_sub(6));
         let h = 22u32;
-        let bottom = desktop.screen_h.saturating_sub(panel_h()).saturating_sub(8);
+        let bottom = desktop
+            .screen_h
+            .saturating_sub(panel_h(desktop.theme))
+            .saturating_sub(8);
         let rect = ThemeRect {
             x: desktop.screen_w.saturating_sub(w + 8) as i32,
             y: bottom.saturating_sub(h) as i32,
@@ -2733,7 +2880,7 @@ pub fn paint_frame(
             count += 1;
         }
         let rect = desktop.overlay_rect();
-        match THEME {
+        match desktop.theme {
             ThemeKind::Serenity => {
                 Serenity.paint_overlay(canvas, rect, &titles[..count], overlay.selected)
             }
