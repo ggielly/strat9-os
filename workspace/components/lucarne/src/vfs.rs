@@ -187,23 +187,16 @@ pub fn read_file(path: &str, cap: usize) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-/// Create or truncate `path` and write `data`, syncing best-effort.
-pub fn write_file(path: &str, data: &[u8]) -> Result<(), Error> {
-    let fd = open_flags(
-        path,
-        OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE,
-    )?;
+/// Write all of `data` to `fd`, retrying transient `EAGAIN`.
+fn write_all(fd: usize, data: &[u8]) -> Result<(), Error> {
     let mut off = 0usize;
     let mut retries = 0u32;
-    let result = loop {
-        if off >= data.len() {
-            break Ok(());
-        }
+    while off < data.len() {
         match call::write(fd, &data[off..]) {
-            Ok(0) => break Err(Error::IoError),
+            Ok(0) => return Err(Error::IoError),
             Ok(n) => {
                 if n > data.len() - off {
-                    break Err(Error::IoError);
+                    return Err(Error::IoError);
                 }
                 off += n;
                 retries = 0;
@@ -212,9 +205,40 @@ pub fn write_file(path: &str, data: &[u8]) -> Result<(), Error> {
                 retries += 1;
                 sleep_ms(10);
             }
-            Err(e) => break Err(e),
+            Err(e) => return Err(e),
         }
-    };
+    }
+    Ok(())
+}
+
+/// Create or truncate `path` and write `data`, syncing best-effort.
+pub fn write_file(path: &str, data: &[u8]) -> Result<(), Error> {
+    let fd = open_flags(
+        path,
+        OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE,
+    )?;
+    let result = write_all(fd, data);
+    if result.is_ok() {
+        let _ = call::fsync(fd);
+    }
+    close(fd);
+    result
+}
+
+/// Create `path` empty if missing, leaving existing content untouched.
+pub fn touch(path: &str) -> Result<(), Error> {
+    let fd = open_flags(path, OpenFlags::CREATE | OpenFlags::WRITE)?;
+    close(fd);
+    Ok(())
+}
+
+/// Create `path` if missing and append `data` at the end.
+pub fn append_file(path: &str, data: &[u8]) -> Result<(), Error> {
+    let fd = open_flags(
+        path,
+        OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::APPEND,
+    )?;
+    let result = write_all(fd, data);
     if result.is_ok() {
         let _ = call::fsync(fd);
     }
