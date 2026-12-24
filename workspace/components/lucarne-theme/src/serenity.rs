@@ -37,7 +37,7 @@
 //! Everything clips to both the target bounds and the drawn rect, uses only
 //! `core`, and never allocates or panics on degenerate rects.
 
-use crate::{text, PanelEntry};
+use crate::{menu_item_rect, text, MenuItem, PanelEntry, MENU_CHECK_MARK, MENU_CHECK_W};
 
 /// A rectangle, matching SerenityOS' integer `IntRect` (right/bottom are
 /// inclusive).
@@ -684,6 +684,13 @@ pub fn paint_window_frame<T: Target>(
                 i += 2;
             }
         }
+    }
+
+    // Subtle bottom-right resize grip (three diagonal dots).
+    for i in 0..3i64 {
+        let px = x1 - 3 - i * 2;
+        let py = y1 - 3 - i * 2;
+        put_clipped(t, frame, px, py, pal.threed_shadow1);
     }
 }
 
@@ -1384,14 +1391,8 @@ pub fn menubar_height() -> u32 {
     22
 }
 
-/// Paint the menu row of `frame`: button-coloured strip, labels left-aligned
-/// with 16 px padding. Labels are decorative for now.
-pub fn paint_menubar<T: Target + ?Sized>(
-    t: &mut T,
-    frame: Rect,
-    labels: &[&str],
-    palette: &Palette,
-) {
+/// Menu-row rect of `frame`, matching `paint_menubar`.
+pub fn menubar_rect(frame: Rect) -> Option<Rect> {
     let m = DEFAULT_METRICS;
     let b = m.border as i64;
     let rect = Rect {
@@ -1400,25 +1401,232 @@ pub fn paint_menubar<T: Target + ?Sized>(
         w: frame.w.saturating_sub(2 * m.border),
         h: menubar_height(),
     };
-    if rect.w == 0 || rect.h == 0 {
-        return;
+    (rect.w != 0 && rect.h != 0).then_some(rect)
+}
+
+/// Painted rect of top-level label `index` (start x+16, width
+/// `label.len()*8+16`), clipped to the menu row's right edge.
+pub fn menubar_label_rect(frame: Rect, labels: &[&str], index: usize) -> Option<Rect> {
+    let rect = menubar_rect(frame)?;
+    let right = rect.x as i64 + rect.w as i64;
+    let mut x = rect.x as i64 + 16;
+    for (i, label) in labels.iter().enumerate() {
+        if x >= right {
+            break;
+        }
+        let advance = label.len() as i64 * 8 + 16;
+        if i == index {
+            let w = advance.min(right - x).max(0) as u32;
+            if w == 0 {
+                return None;
+            }
+            return Some(Rect {
+                x: clamp_i32(x),
+                y: rect.y,
+                w,
+                h: rect.h,
+            });
+        }
+        x += advance;
     }
+    None
+}
+
+/// Top-level menu label index under `(px, py)`.
+pub fn menubar_label_at(frame: Rect, labels: &[&str], px: i32, py: i32) -> Option<usize> {
+    for (i, _) in labels.iter().enumerate() {
+        let r = menubar_label_rect(frame, labels, i)?;
+        if contains(r, px as i64, py as i64) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Paint the menu row of `frame`, highlighting `active` (if any).
+pub fn paint_menubar_active<T: Target + ?Sized>(
+    t: &mut T,
+    frame: Rect,
+    labels: &[&str],
+    active: Option<usize>,
+    palette: &Palette,
+) {
+    let Some(rect) = menubar_rect(frame) else {
+        return;
+    };
     fill_rect(t, rect, rect, palette.button);
     let ty = rect.y + ((rect.h as i64 - 16) / 2) as i32;
-    let mut x = rect.x as i64 + 16;
-    for label in labels {
+    for (i, label) in labels.iter().enumerate() {
+        let Some(lr) = menubar_label_rect(frame, labels, i) else {
+            break;
+        };
+        let is_active = active == Some(i);
+        if is_active {
+            fill_rect(t, rect, lr, palette.active_border1);
+        }
+        let color = if is_active {
+            palette.active_title
+        } else {
+            palette.base_text
+        };
         text::draw_text_clipped(
             t,
             rect,
-            x as i32,
+            lr.x,
             ty,
             label,
-            palette.base_text,
+            color,
             rect.x as i64 + rect.w as i64,
         );
-        x += label.len() as i64 * 8 + 16;
-        if x >= rect.x as i64 + rect.w as i64 {
+    }
+}
+
+/// Paint the menu row of `frame`: button-coloured strip, labels left-aligned
+/// with 16 px padding.
+pub fn paint_menubar<T: Target + ?Sized>(
+    t: &mut T,
+    frame: Rect,
+    labels: &[&str],
+    palette: &Palette,
+) {
+    paint_menubar_active(t, frame, labels, None, palette);
+}
+
+/// Painted width for a popup menu containing `items`.
+pub fn menu_width(items: &[MenuItem]) -> u32 {
+    let mut width = 120u32;
+    for item in items {
+        if item.separator {
+            continue;
+        }
+        let mut row = MENU_CHECK_W
+            .saturating_add((item.label.len() as u32).saturating_mul(8))
+            .saturating_add(16);
+        if !item.shortcut.is_empty() {
+            row = row
+                .saturating_add(12)
+                .saturating_add((item.shortcut.len() as u32).saturating_mul(8));
+        }
+        width = width.max(row);
+    }
+    width
+}
+
+/// Soft drop shadow under a popup menu, clipped to the target.
+fn paint_menu_shadow<T: Target + ?Sized>(t: &mut T, rect: Rect) {
+    let x0 = (rect.x as i64 + 3).max(0);
+    let y0 = (rect.y as i64 + 3).max(0);
+    let x1 = (rect.x as i64 + 3 + rect.w as i64).min(t.width() as i64);
+    let y1 = (rect.y as i64 + 3 + rect.h as i64).min(t.height() as i64);
+    let mut y = y0;
+    while y < y1 {
+        let mut x = x0;
+        while x < x1 {
+            put_rgba(t, x as u32, y as u32, 0, 0, 0, 96);
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+/// Paint a Serenity-style popup/dropdown menu: drop shadow, button face,
+/// raised bevel, hover highlight, check column, disabled text, separators and
+/// a right-aligned shortcut column.
+pub fn paint_menu<T: Target + ?Sized>(
+    t: &mut T,
+    rect: Rect,
+    items: &[MenuItem],
+    hover: Option<usize>,
+) {
+    if rect.w == 0 || rect.h == 0 {
+        return;
+    }
+    let pal = active_palette();
+    paint_menu_shadow(t, rect);
+    fill_rect(t, rect, rect, pal.button);
+    paint_frame(t, rect, pal, FrameStyle::RaisedBox);
+
+    let menu_right = rect.x as i64 + rect.w as i64;
+    let menu_bottom = rect.y as i64 + rect.h as i64;
+    for (i, item) in items.iter().enumerate() {
+        let Some(row) = menu_item_rect(rect, items, i) else {
+            continue;
+        };
+        if row.y as i64 + row.h as i64 > menu_bottom {
             break;
+        }
+        if item.separator {
+            let sy = row.y as i64 + row.h as i64 / 2;
+            hline(
+                t,
+                rect,
+                rect.x as i64 + 4,
+                menu_right - 5,
+                sy,
+                pal.threed_shadow1,
+            );
+            hline(
+                t,
+                rect,
+                rect.x as i64 + 4,
+                menu_right - 5,
+                sy + 1,
+                pal.threed_highlight,
+            );
+            continue;
+        }
+        let is_hover = item.enabled && hover == Some(i);
+        if is_hover {
+            fill_rect(t, rect, row, pal.hover_highlight);
+        }
+        let color = if !item.enabled {
+            pal.threed_shadow1
+        } else {
+            pal.base_text
+        };
+        if item.checked {
+            let ox = row.x as i64 + 5;
+            let oy = row.y as i64 + (row.h as i64 - 8) / 2;
+            for (row_index, bits) in MENU_CHECK_MARK.iter().enumerate() {
+                for col in 0..8i64 {
+                    if *bits & (0x80 >> col) != 0 {
+                        put_clipped(t, row, ox + col, oy + row_index as i64, color);
+                    }
+                }
+            }
+        }
+        let ty = row.y + ((row.h as i64 - 16) / 2) as i32;
+        let label_x = row.x as i64 + MENU_CHECK_W as i64;
+        let sw = item.shortcut.len() as i64 * 8;
+        let raw_shortcut_x = row.x as i64 + row.w as i64 - 4 - sw;
+        let show_shortcut = sw > 0 && raw_shortcut_x >= label_x + 8;
+        let avail = if show_shortcut {
+            (raw_shortcut_x - 8 - label_x).max(0)
+        } else {
+            (row.x as i64 + row.w as i64 - 4 - label_x).max(0)
+        };
+        let max_chars = (avail / 8).max(0) as usize;
+        let n = item.label.len().min(max_chars);
+        let label = core::str::from_utf8(&item.label.as_bytes()[..n]).unwrap_or("");
+        text::draw_text_clipped(
+            t,
+            row,
+            label_x as i32,
+            ty,
+            label,
+            color,
+            row.x as i64 + row.w as i64 - 4,
+        );
+        if show_shortcut {
+            text::draw_text_clipped(
+                t,
+                row,
+                raw_shortcut_x as i32,
+                ty,
+                item.shortcut,
+                color,
+                row.x as i64 + row.w as i64 - 4,
+            );
         }
     }
 }

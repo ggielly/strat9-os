@@ -34,10 +34,11 @@
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
 
+use lucarne_core::resize::{self, ResizeEdges};
 use lucarne_theme::{
     cde, serenity,
     serenity::{Metrics, Rect as ThemeRect, Target as ThemeTarget},
-    win95, Cde, PanelEntry, Serenity, Theme, Win95,
+    win95, Cde, MenuItem, PanelEntry, Serenity, Theme, Win95,
 };
 use strat9_syscall::{call, data::TimeSpec, CLOCK_MONOTONIC, CLOCK_REALTIME};
 use terminal_core::TerminalCore;
@@ -45,8 +46,8 @@ use vasistas_protocol::Rect;
 
 use crate::{
     apps::{
-        self, App, AppAction, AppEnv, ConfigChange, EventRecord, Notification, ShellConfig,
-        TrashItem,
+        self, App, AppAction, AppEnv, ConfigChange, EventRecord, MenuAction, Notification,
+        ShellConfig, TrashItem,
     },
     renderer::{self, CELL_H, CELL_W},
     vfs,
@@ -70,8 +71,6 @@ const SHADOW: i32 = 6;
 /// Double-click window for launching desktop icons and title bars, in
 /// nanoseconds (500 ms).
 const DOUBLE_CLICK_NS: u64 = 500_000_000;
-/// Bottom-right resize grip, in pixels.
-const GRIP: i32 = 12;
 /// Cascade step and base origin for new windows.
 const CASCADE_BASE: i32 = 48;
 const CASCADE_STEP: i32 = 24;
@@ -200,6 +199,62 @@ fn menubar_h(theme: ThemeKind) -> u32 {
         ThemeKind::Serenity => Serenity.menubar_height(),
         ThemeKind::Cde => Cde.menubar_height(),
         ThemeKind::Win95 => Win95.menubar_height(),
+    }
+}
+
+/// Outer resize edge-grab margin of `theme`.
+fn resize_margin(theme: ThemeKind) -> i32 {
+    match theme {
+        ThemeKind::Serenity => Serenity.resize_margin(),
+        ThemeKind::Cde => Cde.resize_margin(),
+        ThemeKind::Win95 => Win95.resize_margin(),
+    }
+}
+
+/// Bottom-right resize grip size of `theme`.
+fn resize_grip(theme: ThemeKind) -> i32 {
+    match theme {
+        ThemeKind::Serenity => Serenity.resize_grip(),
+        ThemeKind::Cde => Cde.resize_grip(),
+        ThemeKind::Win95 => Win95.resize_grip(),
+    }
+}
+
+/// Painted width of a popup menu in `theme`.
+fn theme_menu_width(theme: ThemeKind, items: &[MenuItem]) -> u32 {
+    match theme {
+        ThemeKind::Serenity => Serenity.menu_width(items),
+        ThemeKind::Cde => Cde.menu_width(items),
+        ThemeKind::Win95 => Win95.menu_width(items),
+    }
+}
+
+/// Painted top-level menu label rect in `theme`.
+fn theme_menubar_label_rect(
+    theme: ThemeKind,
+    frame: ThemeRect,
+    labels: &[&str],
+    index: usize,
+) -> Option<ThemeRect> {
+    match theme {
+        ThemeKind::Serenity => Serenity.menubar_label_rect(frame, labels, index),
+        ThemeKind::Cde => Cde.menubar_label_rect(frame, labels, index),
+        ThemeKind::Win95 => Win95.menubar_label_rect(frame, labels, index),
+    }
+}
+
+/// Top-level menu label index under `(px, py)` in `theme`.
+fn theme_menubar_label_at(
+    theme: ThemeKind,
+    frame: ThemeRect,
+    labels: &[&str],
+    px: i32,
+    py: i32,
+) -> Option<usize> {
+    match theme {
+        ThemeKind::Serenity => Serenity.menubar_label_at(frame, labels, px, py),
+        ThemeKind::Cde => Cde.menubar_label_at(frame, labels, px, py),
+        ThemeKind::Win95 => Win95.menubar_label_at(frame, labels, px, py),
     }
 }
 
@@ -424,152 +479,175 @@ enum ContextKind {
 #[derive(Clone, Copy)]
 struct ContextMenu {
     kind: ContextKind,
-    items: &'static [win95::MenuItem],
+    items: &'static [MenuItem],
     x: i32,
     y: i32,
 }
 
-const DESKTOP_MENU: [win95::MenuItem; 11] = [
-    win95::MenuItem {
+const DESKTOP_MENU: [MenuItem; 11] = [
+    MenuItem {
         label: "Open Files",
+        shortcut: "",
         enabled: true,
         separator: false,
         checked: false,
     },
-    win95::MenuItem {
+    MenuItem {
         label: "Open Settings",
+        shortcut: "",
         enabled: true,
         separator: false,
         checked: false,
     },
-    win95::MenuItem {
+    MenuItem {
         label: "Open Terminal",
+        shortcut: "",
         enabled: true,
         separator: false,
         checked: false,
     },
-    win95::MenuItem {
+    MenuItem {
         label: "",
+        shortcut: "",
         enabled: false,
         separator: true,
         checked: false,
     },
-    win95::MenuItem {
+    MenuItem {
         label: "Cascade Windows",
+        shortcut: "",
         enabled: true,
         separator: false,
         checked: false,
     },
-    win95::MenuItem {
+    MenuItem {
         label: "Minimize All",
+        shortcut: "",
         enabled: true,
         separator: false,
         checked: false,
     },
-    win95::MenuItem {
+    MenuItem {
         label: "Toggle Desktop Icons",
+        shortcut: "",
         enabled: true,
         separator: false,
         checked: false,
     },
-    win95::MenuItem {
+    MenuItem {
         label: "",
+        shortcut: "",
         enabled: false,
         separator: true,
         checked: false,
     },
-    win95::MenuItem {
+    MenuItem {
         label: "Refresh",
+        shortcut: "",
         enabled: true,
         separator: false,
         checked: false,
     },
-    win95::MenuItem {
+    MenuItem {
         label: "",
+        shortcut: "",
         enabled: false,
         separator: true,
         checked: false,
     },
-    win95::MenuItem {
+    MenuItem {
         label: "Log Off...",
+        shortcut: "",
         enabled: true,
         separator: false,
         checked: false,
     },
 ];
 
-const WINDOW_MENU: [win95::MenuItem; 6] = [
-    win95::MenuItem {
+const WINDOW_MENU: [MenuItem; 6] = [
+    MenuItem {
         label: "Restore",
+        shortcut: "",
         enabled: false,
         separator: false,
         checked: false,
     },
-    win95::MenuItem {
+    MenuItem {
         label: "Minimize",
+        shortcut: "",
         enabled: true,
         separator: false,
         checked: false,
     },
-    win95::MenuItem {
+    MenuItem {
         label: "Maximize",
+        shortcut: "",
         enabled: true,
         separator: false,
         checked: false,
     },
-    win95::MenuItem {
+    MenuItem {
         label: "Close",
+        shortcut: "",
         enabled: true,
         separator: false,
         checked: false,
     },
-    win95::MenuItem {
+    MenuItem {
         label: "",
+        shortcut: "",
         enabled: false,
         separator: true,
         checked: false,
     },
-    win95::MenuItem {
+    MenuItem {
         label: "Log Off...",
+        shortcut: "",
         enabled: true,
         separator: false,
         checked: false,
     },
 ];
 
-const WINDOW_MENU_MAX: [win95::MenuItem; 6] = [
-    win95::MenuItem {
+const WINDOW_MENU_MAX: [MenuItem; 6] = [
+    MenuItem {
         label: "Restore",
+        shortcut: "",
         enabled: true,
         separator: false,
         checked: false,
     },
-    win95::MenuItem {
+    MenuItem {
         label: "Minimize",
+        shortcut: "",
         enabled: true,
         separator: false,
         checked: false,
     },
-    win95::MenuItem {
+    MenuItem {
         label: "Maximize",
+        shortcut: "",
         enabled: false,
         separator: false,
         checked: false,
     },
-    win95::MenuItem {
+    MenuItem {
         label: "Close",
+        shortcut: "",
         enabled: true,
         separator: false,
         checked: false,
     },
-    win95::MenuItem {
+    MenuItem {
         label: "",
+        shortcut: "",
         enabled: false,
         separator: true,
         checked: false,
     },
-    win95::MenuItem {
+    MenuItem {
         label: "Log Off...",
+        shortcut: "",
         enabled: true,
         separator: false,
         checked: false,
@@ -650,6 +728,22 @@ struct Drag {
     off_x: i32,
     off_y: i32,
     kind: DragKind,
+    edges: ResizeEdges,
+    start_frame: ThemeRect,
+    start_px: i32,
+    start_py: i32,
+}
+
+/// Open menubar dropdown for a focused window's top-level menu.
+#[derive(Clone, Copy)]
+struct Dropdown {
+    win: usize,
+    menu: usize,
+    items: &'static [MenuItem],
+    label_rect: ThemeRect,
+    rect: Option<ThemeRect>,
+    hover: Option<usize>,
+    keyboard: bool,
 }
 
 /// Open window-switcher overlay. `selected` indexes the z-order list painted by
@@ -684,6 +778,7 @@ pub struct Desktop {
     menu_hover: Option<usize>,
     start_menu_scroll: usize,
     context_menu: Option<ContextMenu>,
+    dropdown: Option<Dropdown>,
     /// Selected desktop icon and the last click time (double-click detection).
     selected_icon: Option<usize>,
     last_click_ns: u64,
@@ -773,6 +868,7 @@ impl Desktop {
             menu_hover: None,
             start_menu_scroll: 0,
             context_menu: None,
+            dropdown: None,
             selected_icon: None,
             last_click_ns: 0,
             last_title_click: None,
@@ -819,6 +915,7 @@ impl Desktop {
         self.start_menu = false;
         self.start_menu_scroll = 0;
         self.context_menu = None;
+        self.dropdown = None;
         self.menu_hover = None;
         self.drag = None;
         self.overlay = None;
@@ -860,6 +957,15 @@ impl Desktop {
             h: self.screen_h,
         }
     }
+    /// Work area: the screen minus the bottom panel/taskbar.
+    fn work_area(&self) -> ThemeRect {
+        ThemeRect {
+            x: 0,
+            y: 0,
+            w: self.screen_w,
+            h: self.screen_h.saturating_sub(panel_h(self.theme)),
+        }
+    }
 
     /// Bottom panel/taskbar rect, in surface coordinates.
     fn panel_rect(&self) -> Rect {
@@ -899,7 +1005,10 @@ impl Desktop {
     /// open. Partial repaints (the cursor blink) must be suppressed while it
     /// is.
     pub fn popup_open(&self) -> bool {
-        self.start_menu || self.context_menu.is_some() || self.overlay.is_some()
+        self.start_menu
+            || self.context_menu.is_some()
+            || self.dropdown.is_some()
+            || self.overlay.is_some()
     }
 
     /// Close the start menu (Escape, or clicking outside / on Start again).
@@ -1088,7 +1197,7 @@ impl Desktop {
     fn open_context_menu(
         &mut self,
         kind: ContextKind,
-        items: &'static [win95::MenuItem],
+        items: &'static [MenuItem],
         x: i32,
         y: i32,
         dmg: &mut Damage,
@@ -1096,6 +1205,7 @@ impl Desktop {
         self.start_menu = false;
         self.start_menu_scroll = 0;
         self.menu_hover = None;
+        self.dropdown = None;
         self.context_menu = Some(ContextMenu { kind, items, x, y });
         dmg.set_full();
     }
@@ -1108,6 +1218,244 @@ impl Desktop {
             true
         } else {
             false
+        }
+    }
+
+    /// Top-level menu label under `(px, py)` on window `win`.
+    fn menubar_label_for_window(&self, win: usize, px: i32, py: i32) -> Option<usize> {
+        let ws = self.active_workspace;
+        let w = self.workspaces[ws].wins.get(win)?;
+        let labels = apps::meta(w.kind).menus;
+        theme_menubar_label_at(self.theme, w.frame(), labels, px, py)
+    }
+
+    /// Open (or switch) the menubar dropdown for window `win`'s top-level
+    /// menu `menu`, closing every other shell popup.
+    fn open_dropdown(&mut self, win: usize, menu: usize, dmg: &mut Damage) {
+        let ws = self.active_workspace;
+        let Some(w) = self.workspaces[ws].wins.get(win) else {
+            return;
+        };
+        let kind = w.kind;
+        let frame = w.frame();
+        let labels = apps::meta(kind).menus;
+        let Some(&label) = labels.get(menu) else {
+            return;
+        };
+        let items = apps::menu_items_for(kind, label);
+        if items.is_empty() {
+            return;
+        }
+        let Some(label_rect) = theme_menubar_label_rect(self.theme, frame, labels, menu) else {
+            return;
+        };
+        let width = theme_menu_width(self.theme, items);
+        let anchor_x = label_rect.x;
+        let anchor_y = label_rect.y + label_rect.h as i32;
+        let rect = lucarne_theme::menu_rect(anchor_x, anchor_y, width, items, self.work_area());
+        self.start_menu = false;
+        self.start_menu_scroll = 0;
+        self.menu_hover = None;
+        self.context_menu = None;
+        self.overlay = None;
+        self.overlay_alt = false;
+        self.drag = None;
+        self.last_title_click = None;
+        self.dropdown = Some(Dropdown {
+            win,
+            menu,
+            items,
+            label_rect,
+            rect,
+            hover: None,
+            keyboard: false,
+        });
+        dmg.set_full();
+    }
+
+    /// Close the dropdown if open; returns true when one was open.
+    fn close_dropdown(&mut self, dmg: &mut Damage) -> bool {
+        if self.dropdown.take().is_some() {
+            dmg.set_full();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Execute dropdown item `item_idx` of `win`'s top-level menu `menu`.
+    fn dispatch_menu_item(&mut self, win: usize, menu: usize, item_idx: usize, dmg: &mut Damage) {
+        let ws = self.active_workspace;
+        let Some(w) = self.workspaces[ws].wins.get(win) else {
+            return;
+        };
+        let kind = w.kind;
+        let labels = apps::meta(kind).menus;
+        let Some(&menu_label) = labels.get(menu) else {
+            return;
+        };
+        let items: &'static [MenuItem] = apps::menu_items_for(kind, menu_label);
+        let Some(item) = items.get(item_idx) else {
+            return;
+        };
+        if item.separator || !item.enabled {
+            return;
+        }
+        let item_label = item.label;
+        let app_handles = self.workspaces[ws]
+            .wins
+            .get(win)
+            .is_some_and(|w| w.app.is_some());
+        let handled = if app_handles {
+            self.deliver_to_app(win, dmg, |app, env, out| {
+                app.menu_command(menu_label, item_label, env, out)
+            })
+        } else {
+            false
+        };
+        if !handled {
+            if let Some(action) = apps::menu_action_for(kind, menu_label, item_label) {
+                self.run_menu_action(action, dmg);
+            }
+        }
+        dmg.set_full();
+    }
+
+    /// Execute one generic shell menu action.
+    fn run_menu_action(&mut self, action: MenuAction, dmg: &mut Damage) {
+        match action {
+            MenuAction::CloseWindow => {
+                if let Some(index) = self.focus {
+                    self.close(index, dmg);
+                }
+            }
+            MenuAction::Minimize => {
+                if let Some(index) = self.focus {
+                    self.minimize(index, dmg);
+                }
+            }
+            MenuAction::MaximizeRestore => {
+                if let Some(index) = self.focus {
+                    self.maximize(index, dmg);
+                }
+            }
+            MenuAction::LogOff => self.request_logout(dmg),
+            MenuAction::OpenApp(kind) => {
+                let opened = self.open(kind);
+                dmg.merge(opened);
+            }
+            MenuAction::Help => {
+                let opened = self.open(WinKind::Help);
+                dmg.merge(opened);
+            }
+            MenuAction::Shortcuts => {
+                let opened = self.open(WinKind::Shortcuts);
+                dmg.merge(opened);
+            }
+            MenuAction::About => {
+                self.record_event("shell", String::from("about lucarne"));
+            }
+        }
+        dmg.set_full();
+    }
+
+    /// Handle a click while a dropdown is open. Inside on an enabled item
+    /// executes and closes; inside elsewhere is swallowed; a click on the
+    /// active label closes and on a sibling label switches menus; anywhere
+    /// else closes and is swallowed.
+    fn press_dropdown(&mut self, px: i32, py: i32, button: u8, dmg: &mut Damage) -> bool {
+        let Some(dd) = self.dropdown else {
+            return false;
+        };
+        if button == 0 {
+            if let Some(rect) = dd.rect {
+                if point_in(rect, px, py) {
+                    if let Some(item_idx) = lucarne_theme::menu_item_at(rect, dd.items, px, py) {
+                        self.dropdown = None;
+                        self.menu_hover = None;
+                        dmg.set_full();
+                        self.dispatch_menu_item(dd.win, dd.menu, item_idx, dmg);
+                    }
+                    return true;
+                }
+            }
+            if point_in(dd.label_rect, px, py) {
+                self.close_dropdown(dmg);
+                return true;
+            }
+            if let Some(label_idx) = self.menubar_label_for_window(dd.win, px, py) {
+                if label_idx == dd.menu {
+                    self.close_dropdown(dmg);
+                } else {
+                    self.open_dropdown(dd.win, label_idx, dmg);
+                }
+                return true;
+            }
+        }
+        self.close_dropdown(dmg);
+        true
+    }
+
+    /// Keyboard navigation while a dropdown is open. Returns true when the
+    /// key was consumed by the menu.
+    fn dropdown_key(&mut self, code: u16, dmg: &mut Damage) -> bool {
+        let Some(dd) = self.dropdown else {
+            return false;
+        };
+        match code {
+            0x148 | 0x150 | 0x147 | 0x14F => {
+                let next = match code {
+                    0x148 => lucarne_theme::menu_next_enabled(dd.items, dd.hover, -1),
+                    0x150 => lucarne_theme::menu_next_enabled(dd.items, dd.hover, 1),
+                    0x147 => lucarne_theme::menu_next_enabled(dd.items, None, 1),
+                    _ => lucarne_theme::menu_next_enabled(dd.items, None, -1),
+                }
+                .or(dd.hover);
+                if let Some(d) = self.dropdown.as_mut() {
+                    if d.hover != next || !d.keyboard {
+                        d.hover = next;
+                        d.keyboard = true;
+                        dmg.set_full();
+                    }
+                }
+                true
+            }
+            0x14B | 0x14D => {
+                let ws = self.active_workspace;
+                let Some(w) = self.workspaces[ws].wins.get(dd.win) else {
+                    return true;
+                };
+                let labels = apps::meta(w.kind).menus;
+                if labels.is_empty() {
+                    return true;
+                }
+                let n = labels.len();
+                let next = if code == 0x14B {
+                    (dd.menu + n - 1) % n
+                } else {
+                    (dd.menu + 1) % n
+                };
+                if next != dd.menu {
+                    self.open_dropdown(dd.win, next, dmg);
+                }
+                true
+            }
+            0x1C => {
+                if let Some(hover) = dd.hover {
+                    if dd
+                        .items
+                        .get(hover)
+                        .is_some_and(|item| item.enabled && !item.separator)
+                    {
+                        self.dropdown = None;
+                        self.menu_hover = None;
+                        dmg.set_full();
+                        self.dispatch_menu_item(dd.win, dd.menu, hover, dmg);
+                    }
+                }
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1146,6 +1494,7 @@ impl Desktop {
             Some(focus) => len.saturating_sub(1).saturating_sub(focus),
             None => 0,
         };
+        self.dropdown = None;
         self.overlay = Some(Overlay { selected });
     }
 
@@ -1234,6 +1583,7 @@ impl Desktop {
         self.start_menu = false;
         self.start_menu_scroll = 0;
         self.context_menu = None;
+        self.dropdown = None;
         self.menu_hover = None;
         self.app_pointer_button = None;
         // Focus the topmost visible window of the newly active desktop, if
@@ -1310,6 +1660,7 @@ impl Desktop {
             self.context_menu = None;
             self.menu_hover = None;
         }
+        self.dropdown = None;
         self.app_pointer_button = None;
         self.last_title_click = None;
         self.drag = None;
@@ -1326,6 +1677,7 @@ impl Desktop {
             self.focus = top_visible(&self.workspaces[ws]);
         }
         self.drag = None;
+        self.dropdown = None;
         // The window vanished and whatever it covered (panel included) must
         // be fully repainted.
         dmg.set_full();
@@ -1336,6 +1688,9 @@ impl Desktop {
         if index >= self.workspaces[ws].wins.len() {
             return;
         }
+        self.drag = None;
+        self.dropdown = None;
+        self.last_title_click = None;
         let old = self.workspaces[ws].wins[index].damage_rect(self.theme);
         {
             let win = &mut self.workspaces[ws].wins[index];
@@ -1431,6 +1786,12 @@ impl Desktop {
         // Context menu capture: an enabled item executes, anything else only
         // closes the menu and is swallowed.
         if self.press_context_menu(px, py, &mut dmg) {
+            return dmg;
+        }
+
+        // Dropdown menu capture: its click is consumed before the panel or
+        // any window sees it.
+        if self.press_dropdown(px, py, button, &mut dmg) {
             return dmg;
         }
 
@@ -1571,19 +1932,27 @@ impl Desktop {
         dmg.merge(raised);
 
         let ws = self.active_workspace;
-        let (frame, content, grip, has_app) = {
+        let (frame, content, grip, has_app, kind, maximized) = {
             let Some(win) = self.workspaces[ws].wins.get(index) else {
                 return dmg;
             };
             let frame = win.frame();
             let content = win.content(self.theme);
+            let grip_size = resize_grip(self.theme).max(0) as u32;
             let grip = ThemeRect {
-                x: frame.x + frame.w as i32 - GRIP,
-                y: frame.y + frame.h as i32 - GRIP,
-                w: GRIP as u32,
-                h: GRIP as u32,
+                x: frame.x + frame.w as i32 - grip_size as i32,
+                y: frame.y + frame.h as i32 - grip_size as i32,
+                w: grip_size,
+                h: grip_size,
             };
-            (frame, content, grip, win.app.is_some())
+            (
+                frame,
+                content,
+                grip,
+                win.app.is_some(),
+                win.kind,
+                win.maximized,
+            )
         };
         let title_hit = self.titlebar_hit(frame, px, py);
         let last_title = self.last_title_click.take();
@@ -1638,7 +2007,7 @@ impl Desktop {
                     .wins
                     .get(index)
                     .is_some_and(|w| w.maximized);
-                let items: &'static [win95::MenuItem] = if maximized {
+                let items: &'static [MenuItem] = if maximized {
                     &WINDOW_MENU_MAX
                 } else {
                     &WINDOW_MENU
@@ -1656,6 +2025,22 @@ impl Desktop {
         }
 
         if button == 0 {
+            let menus = apps::meta(kind).menus;
+            if let Some(menu_idx) = theme_menubar_label_at(self.theme, frame, menus, px, py) {
+                self.open_dropdown(index, menu_idx, &mut dmg);
+                return dmg;
+            }
+            if !maximized {
+                let margin = resize_margin(self.theme);
+                let mut edges = resize::hit_edges(frame, px, py, margin);
+                if edges.empty() && point_in(grip, px, py) {
+                    edges = ResizeEdges::SE;
+                }
+                if !edges.empty() {
+                    self.start_resize(index, px, py, edges);
+                    return dmg;
+                }
+            }
             if title_hit {
                 let is_double = last_title.is_some_and(|(last_index, last_ns)| {
                     last_index == index && now_ns.saturating_sub(last_ns) <= DOUBLE_CLICK_NS
@@ -1666,10 +2051,6 @@ impl Desktop {
                     self.last_title_click = Some((index, now_ns));
                     self.start_drag(index, px, py, DragKind::Move);
                 }
-                return dmg;
-            }
-            if point_in(grip, px, py) {
-                self.start_drag(index, px, py, DragKind::Resize);
                 return dmg;
             }
         }
@@ -1890,6 +2271,7 @@ impl Desktop {
         }
         self.focus = None;
         self.drag = None;
+        self.dropdown = None;
         self.overlay = None;
         self.overlay_alt = false;
         self.last_title_click = None;
@@ -1908,6 +2290,29 @@ impl Desktop {
             off_x,
             off_y,
             kind,
+            edges: ResizeEdges::NONE,
+            start_frame: win.frame(),
+            start_px: px,
+            start_py: py,
+        });
+    }
+
+    fn start_resize(&mut self, index: usize, px: i32, py: i32, edges: ResizeEdges) {
+        let ws = self.active_workspace;
+        let Some(win) = self.workspaces[ws].wins.get(index) else {
+            return;
+        };
+        self.dropdown = None;
+        self.last_title_click = None;
+        self.drag = Some(Drag {
+            index,
+            off_x: 0,
+            off_y: 0,
+            kind: DragKind::Resize,
+            edges,
+            start_frame: win.frame(),
+            start_px: px,
+            start_py: py,
         });
     }
 
@@ -1932,10 +2337,34 @@ impl Desktop {
         } else if let Some(menu) = self.context_menu {
             let new_hover = self
                 .context_menu_rect(menu)
-                .and_then(|rect| win95::menu_item_at(rect, menu.items, px, py));
+                .and_then(|rect| lucarne_theme::menu_item_at(rect, menu.items, px, py));
             if new_hover != self.menu_hover {
                 self.menu_hover = new_hover;
                 dmg.set_full();
+            }
+        } else if let Some(dd) = self.dropdown {
+            if let Some(d) = self.dropdown.as_mut() {
+                d.keyboard = false;
+            }
+            if let Some(label_idx) = self.menubar_label_for_window(dd.win, px, py) {
+                if label_idx != dd.menu {
+                    self.open_dropdown(dd.win, label_idx, &mut dmg);
+                } else if dd.hover.is_some() {
+                    if let Some(d) = self.dropdown.as_mut() {
+                        d.hover = None;
+                    }
+                    dmg.set_full();
+                }
+            } else {
+                let new_hover = dd
+                    .rect
+                    .and_then(|rect| lucarne_theme::menu_item_at(rect, dd.items, px, py));
+                if new_hover != dd.hover {
+                    if let Some(d) = self.dropdown.as_mut() {
+                        d.hover = new_hover;
+                    }
+                    dmg.set_full();
+                }
             }
         }
 
@@ -1958,24 +2387,36 @@ impl Desktop {
                     win.y = y;
                 }
                 DragKind::Resize => {
+                    if self.workspaces[ws].wins[drag.index].maximized {
+                        return dmg;
+                    }
+                    let kind = self.workspaces[ws].wins[drag.index].kind;
+                    let (min_w, min_h) = min_frame(self.theme, kind);
+                    let bounds = ThemeRect {
+                        x: 0,
+                        y: 0,
+                        w: self.screen_w,
+                        h: self.screen_h.saturating_sub(panel_h(self.theme)),
+                    };
+                    let dx = px.saturating_sub(drag.start_px);
+                    let dy = py.saturating_sub(drag.start_py);
+                    let res = resize::apply_resize(
+                        drag.start_frame,
+                        drag.edges,
+                        dx,
+                        dy,
+                        min_w,
+                        min_h,
+                        bounds,
+                    );
                     let win = &mut self.workspaces[ws].wins[drag.index];
-                    if win.maximized {
+                    if win.x == res.x && win.y == res.y && win.w == res.w && win.h == res.h {
                         return dmg;
                     }
-                    let (min_w, min_h) = min_frame(self.theme, win.kind);
-                    let max_w = self.screen_w.saturating_sub(win.x.max(0) as u32).max(min_w);
-                    let max_h = self
-                        .screen_h
-                        .saturating_sub(panel_h(self.theme))
-                        .saturating_sub(win.y.max(0) as u32)
-                        .max(min_h);
-                    let w = (px - win.x).clamp(min_w as i32, max_w as i32) as u32;
-                    let h = (py - win.y).clamp(min_h as i32, max_h as i32) as u32;
-                    if win.w == w && win.h == h {
-                        return dmg;
-                    }
-                    win.w = w;
-                    win.h = h;
+                    win.x = res.x;
+                    win.y = res.y;
+                    win.w = res.w;
+                    win.h = res.h;
                 }
             }
             let new = self.workspaces[ws].wins[drag.index].damage_rect(self.theme);
@@ -2101,6 +2542,7 @@ impl Desktop {
                 dmg.set_full();
             } else {
                 self.context_menu = None;
+                self.dropdown = None;
                 self.menu_hover = None;
                 self.start_menu_scroll = 0;
                 self.start_menu = true;
@@ -2125,9 +2567,13 @@ impl Desktop {
             return dmg;
         }
 
-        // Escape closes context menu, start menu, overlay, else routes to app.
+        // Escape closes context menu, dropdown, start menu, overlay, else
+        // routes to the app.
         if code == 0x01 && pressed {
             if self.close_context_menu(&mut dmg) {
+                return dmg;
+            }
+            if self.close_dropdown(&mut dmg) {
                 return dmg;
             }
             if self.start_menu {
@@ -2137,6 +2583,35 @@ impl Desktop {
                 self.overlay = None;
                 self.overlay_alt = false;
                 dmg.set_full();
+                return dmg;
+            }
+        }
+
+        // F10 opens the focused window's first menubar menu (or closes an
+        // open dropdown).
+        if code == 0x44 && pressed {
+            if self.close_dropdown(&mut dmg) {
+                return dmg;
+            }
+            if self.theme != ThemeKind::Cde {
+                if let Some(index) = self.focus {
+                    let ws = self.active_workspace;
+                    let eligible = self.workspaces[ws]
+                        .wins
+                        .get(index)
+                        .is_some_and(|w| !w.minimized && !apps::meta(w.kind).menus.is_empty());
+                    if eligible {
+                        self.open_dropdown(index, 0, &mut dmg);
+                        return dmg;
+                    }
+                }
+            }
+            return dmg;
+        }
+
+        // Dropdown keyboard navigation (hover/activate/switch top-level).
+        if self.dropdown.is_some() && pressed {
+            if self.dropdown_key(code, &mut dmg) {
                 return dmg;
             }
         }
@@ -2157,6 +2632,7 @@ impl Desktop {
             self.start_menu = false;
             self.start_menu_scroll = 0;
             self.context_menu = None;
+            self.dropdown = None;
             self.menu_hover = None;
             self.overlay = None;
             self.overlay_alt = false;
@@ -2355,6 +2831,11 @@ impl Desktop {
                             if self.theme != theme {
                                 self.theme = theme;
                                 self.start_menu_scroll = 0;
+                                self.context_menu = None;
+                                self.dropdown = None;
+                                self.menu_hover = None;
+                                self.drag = None;
+                                self.last_title_click = None;
                                 let closed = self.close_start_menu();
                                 dmg.merge(closed);
                                 self.record_event("config", format!("theme {}", theme.label()));
@@ -2639,6 +3120,7 @@ fn paint_window(
     term: &TerminalCore,
     focused: bool,
     cursor_on: bool,
+    active_menu: Option<usize>,
 ) {
     let frame = win.frame();
     let title = win.title_str();
@@ -2649,7 +3131,7 @@ fn paint_window(
             for (kind, rect) in serenity::button_rects(frame, metrics(desktop.theme)) {
                 Serenity.paint_title_button(canvas, rect, kind, false, false);
             }
-            Serenity.paint_menubar(canvas, frame, m.menus);
+            Serenity.paint_menubar_active(canvas, frame, m.menus, active_menu);
             let metrics = metrics(desktop.theme);
             let tb = serenity::titlebar_rect(frame, metrics);
             let icon_rect = ThemeRect {
@@ -2682,7 +3164,7 @@ fn paint_window(
             for (kind, rect) in win95::button_rects(frame) {
                 Win95.paint_title_button(canvas, rect, kind, false, false);
             }
-            Win95.paint_menubar(canvas, frame, m.menus);
+            Win95.paint_menubar_active(canvas, frame, m.menus, active_menu);
             let tb = win95::titlebar_rect(frame);
             let icon_rect = ThemeRect {
                 x: frame.x + win95::BORDER as i32 + 2,
@@ -2957,6 +3439,30 @@ fn paint_win95_widgets(canvas: &mut Canvas, content: ThemeRect) {
     );
 }
 
+/// Paint a popup/dropdown menu in the active theme's look.
+fn paint_theme_menu(
+    canvas: &mut Canvas,
+    theme: ThemeKind,
+    rect: ThemeRect,
+    items: &[MenuItem],
+    hover: Option<usize>,
+) {
+    match theme {
+        ThemeKind::Serenity => Serenity.paint_menu(canvas, rect, items, hover),
+        ThemeKind::Cde => Cde.paint_menu(canvas, rect, items, hover),
+        ThemeKind::Win95 => {
+            let screen = ThemeRect {
+                x: 0,
+                y: 0,
+                w: canvas.width(),
+                h: canvas.height(),
+            };
+            win95::paint_drop_shadow(canvas, rect, screen);
+            win95::paint_menu(canvas, rect, items, hover);
+        }
+    }
+}
+
 /// Full-frame paint: backdrop, desktop icons, windows bottom to top, panel.
 pub fn paint_frame(
     desktop: &Desktop,
@@ -3001,7 +3507,11 @@ pub fn paint_frame(
             continue;
         }
         let focused = desktop.focus == Some(index);
-        paint_window(desktop, canvas, win, term, focused, cursor_on);
+        let active_menu = desktop
+            .dropdown
+            .filter(|dd| dd.win == index)
+            .map(|dd| dd.menu);
+        paint_window(desktop, canvas, win, term, focused, cursor_on, active_menu);
     }
 
     // The panel lists up to PANEL_MAX_ENTRIES (20) windows of the active
@@ -3055,8 +3565,15 @@ pub fn paint_frame(
     // Context menu popup: above windows/panel, below the start menu and toast.
     if let Some(menu) = desktop.context_menu {
         if let Some(rect) = desktop.context_menu_rect(menu) {
-            win95::paint_drop_shadow(canvas, rect, screen);
-            win95::paint_menu(canvas, rect, menu.items, desktop.menu_hover);
+            paint_theme_menu(canvas, desktop.theme, rect, menu.items, desktop.menu_hover);
+        }
+    }
+
+    // Window menubar dropdown: same layer as context menus, above windows
+    // and panel, below the start menu and switcher overlay.
+    if let Some(dd) = desktop.dropdown {
+        if let Some(rect) = dd.rect {
+            paint_theme_menu(canvas, desktop.theme, rect, dd.items, dd.hover);
         }
     }
 

@@ -29,8 +29,9 @@
 
 use crate::{
     cde_assets::{self, Icon},
+    menu_item_rect,
     serenity::{self, Rect, Target},
-    text,
+    text, MenuItem, MENU_CHECK_MARK, MENU_CHECK_W,
 };
 
 // ---------------------------------------------------------------------------
@@ -673,6 +674,188 @@ pub fn paint_overlay<T: Target + ?Sized>(
             color,
             text_limit,
         );
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Menubar and popup menus */
+/* ------------------------------------------------------------------------- */
+
+/// CDE has no menu row under the title bar.
+pub fn menubar_rect(_frame: Rect) -> Option<Rect> {
+    None
+}
+
+/// CDE has no menu row labels.
+pub fn menubar_label_rect(_frame: Rect, _labels: &[&str], _index: usize) -> Option<Rect> {
+    None
+}
+
+/// CDE has no menu row labels.
+pub fn menubar_label_at(_frame: Rect, _labels: &[&str], _px: i32, _py: i32) -> Option<usize> {
+    None
+}
+
+/// CDE has no menu row to highlight.
+pub fn paint_menubar_active<T: Target + ?Sized>(
+    _t: &mut T,
+    _frame: Rect,
+    _labels: &[&str],
+    _active: Option<usize>,
+) {
+}
+
+/// Painted width for a Motif popup menu containing `items`.
+pub fn menu_width(items: &[MenuItem]) -> u32 {
+    let mut width = 120u32;
+    for item in items {
+        if item.separator {
+            continue;
+        }
+        let mut row = MENU_CHECK_W
+            .saturating_add((item.label.len() as u32).saturating_mul(8))
+            .saturating_add(16);
+        if !item.shortcut.is_empty() {
+            row = row
+                .saturating_add(12)
+                .saturating_add((item.shortcut.len() as u32).saturating_mul(8));
+        }
+        width = width.max(row);
+    }
+    width
+}
+
+/// Paint a Motif-style popup/dropdown menu: black drop shadow, `BASE` face,
+/// raised bevel, active-title selection, check column, disabled text,
+/// separators and a right-aligned shortcut column.
+pub fn paint_menu<T: Target + ?Sized>(
+    t: &mut T,
+    rect: Rect,
+    items: &[MenuItem],
+    hover: Option<usize>,
+) {
+    if rect.w == 0 || rect.h == 0 {
+        return;
+    }
+    let full = Rect {
+        x: 0,
+        y: 0,
+        w: t.width(),
+        h: t.height(),
+    };
+    let shadow = Rect {
+        x: rect.x.saturating_add(3),
+        y: rect.y.saturating_add(3),
+        w: rect.w,
+        h: rect.h,
+    };
+    overlay_fill(t, full, shadow, BLACK);
+    overlay_fill(t, rect, rect, BASE);
+    overlay_bevel(t, rect, rect, true);
+    overlay_bevel(
+        t,
+        rect,
+        Rect {
+            x: rect.x.saturating_add(1),
+            y: rect.y.saturating_add(1),
+            w: rect.w.saturating_sub(2),
+            h: rect.h.saturating_sub(2),
+        },
+        false,
+    );
+
+    let menu_bottom = rect.y as i64 + rect.h as i64;
+    for (i, item) in items.iter().enumerate() {
+        let Some(row) = menu_item_rect(rect, items, i) else {
+            continue;
+        };
+        if row.y as i64 + row.h as i64 > menu_bottom {
+            break;
+        }
+        if item.separator {
+            let sy = row.y as i64 + row.h as i64 / 2;
+            overlay_fill(
+                t,
+                rect,
+                Rect {
+                    x: row.x.saturating_add(2),
+                    y: clamp_i32(sy),
+                    w: row.w.saturating_sub(4),
+                    h: 1,
+                },
+                DARK,
+            );
+            overlay_fill(
+                t,
+                rect,
+                Rect {
+                    x: row.x.saturating_add(2),
+                    y: clamp_i32(sy + 1),
+                    w: row.w.saturating_sub(4),
+                    h: 1,
+                },
+                LIGHT,
+            );
+            continue;
+        }
+        let is_hover = item.enabled && hover == Some(i);
+        if is_hover {
+            overlay_fill(t, rect, row, TITLE_ACTIVE);
+        }
+        let color = if !item.enabled {
+            DARK
+        } else if is_hover {
+            WHITE
+        } else {
+            BLACK
+        };
+        if item.checked {
+            let ox = row.x as i64 + 5;
+            let oy = row.y as i64 + (row.h as i64 - 8) / 2;
+            for (row_index, bits) in MENU_CHECK_MARK.iter().enumerate() {
+                for col in 0..8i64 {
+                    if *bits & (0x80 >> col) != 0 {
+                        overlay_fill(
+                            t,
+                            rect,
+                            Rect {
+                                x: clamp_i32(ox + col),
+                                y: clamp_i32(oy + row_index as i64),
+                                w: 1,
+                                h: 1,
+                            },
+                            color,
+                        );
+                    }
+                }
+            }
+        }
+        let row_right = row.x as i64 + row.w as i64;
+        let label_x = row.x as i64 + MENU_CHECK_W as i64;
+        let sw = item.shortcut.len() as i64 * 8;
+        let raw_shortcut_x = row_right - 4 - sw;
+        let show_shortcut = sw > 0 && raw_shortcut_x >= label_x + 8;
+        let avail = if show_shortcut {
+            (raw_shortcut_x - 8 - label_x).max(0)
+        } else {
+            (row_right - 4 - label_x).max(0)
+        };
+        let max_chars = (avail / 8).max(0) as usize;
+        let n = item.label.len().min(max_chars);
+        let label = core::str::from_utf8(&item.label.as_bytes()[..n]).unwrap_or("");
+        let ty = clamp_i32(row.y as i64 + (row.h as i64 - 16) / 2);
+        text::draw_text_clipped(t, row, clamp_i32(label_x), ty, label, color, row_right - 4);
+        if show_shortcut {
+            text::draw_text_clipped(
+                t,
+                row,
+                clamp_i32(raw_shortcut_x),
+                ty,
+                item.shortcut,
+                color,
+                row_right - 4,
+            );
+        }
     }
 }
 
