@@ -22,6 +22,8 @@
 
 //! L2: s9vm CMOS RTC model (real kernel code, not executed).
 
+extern crate alloc;
+
 #[path = "../../kernel/src/s9vm/rtc.rs"]
 mod rtc;
 
