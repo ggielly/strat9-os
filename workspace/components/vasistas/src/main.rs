@@ -89,10 +89,10 @@ use vasistas_core::{
     Backend, Layer, PeerId, RegionHandle, Server, SessionId, SurfaceId, Transport,
 };
 use vasistas_protocol::{
-    Body, Header, InputBatch, InputRecord, Opcode, Rect, ERROR_BAD_FLAGS, ERROR_BAD_FORMAT,
-    ERROR_BAD_LENGTH, ERROR_BAD_OBJECT, ERROR_BAD_STATE, ERROR_QUOTA, ERROR_UNSUPPORTED,
-    HEADER_LEN, INPUT_EVENT_FOCUS_GAINED, INPUT_EVENT_FOCUS_LOST, INPUT_FLAG_ABSOLUTE,
-    MAX_MESSAGE_BYTES, MAX_RECTS,
+    is_valid_event_path, Body, Header, InputBatch, InputRecord, Opcode, Rect, ERROR_BAD_FLAGS,
+    ERROR_BAD_FORMAT, ERROR_BAD_LENGTH, ERROR_BAD_OBJECT, ERROR_BAD_STATE, ERROR_QUOTA,
+    ERROR_UNSUPPORTED, HEADER_LEN, INPUT_EVENT_FOCUS_GAINED, INPUT_EVENT_FOCUS_LOST,
+    INPUT_FLAG_ABSOLUTE, MAX_MESSAGE_BYTES, MAX_RECTS,
 };
 
 /// Server namespace path (A.1).
@@ -349,9 +349,29 @@ impl DisplayBackend {
     fn save_cursor(&mut self, rect: Rect) {
         let stride = self.screen.stride as usize;
         let row_bytes = rect.w as usize * 4;
+        let fb_len = (self.screen.stride as u64) * (self.screen.height as u64);
         let mut offset = 0usize;
+        let mut ok = true;
         for row in rect.y as usize..(rect.y as u32 + rect.h) as usize {
-            let src = row * stride + rect.x as usize * 4;
+            let Some(src) = row
+                .checked_mul(stride)
+                .and_then(|row_off| row_off.checked_add(rect.x as usize * 4))
+            else {
+                ok = false;
+                break;
+            };
+            let Some(src_end) = src.checked_add(row_bytes) else {
+                ok = false;
+                break;
+            };
+            let Some(save_end) = offset.checked_add(row_bytes) else {
+                ok = false;
+                break;
+            };
+            if src_end as u64 > fb_len || save_end > self.cursor_save.len() {
+                ok = false;
+                break;
+            }
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     (self.screen.fb as *const u8).add(src),
@@ -359,9 +379,9 @@ impl DisplayBackend {
                     row_bytes,
                 );
             }
-            offset += row_bytes;
+            offset = save_end;
         }
-        self.cursor_saved = true;
+        self.cursor_saved = ok;
     }
 
     /// Restore the pixels hidden by the painted cursor, if any.
@@ -377,9 +397,24 @@ impl DisplayBackend {
         if let Some(rect) = self.cursor_rect() {
             let stride = self.screen.stride as usize;
             let row_bytes = rect.w as usize * 4;
+            let fb_len = (self.screen.stride as u64) * (self.screen.height as u64);
             let mut offset = 0usize;
             for row in rect.y as usize..(rect.y as u32 + rect.h) as usize {
-                let dst = row * stride + rect.x as usize * 4;
+                let Some(dst) = row
+                    .checked_mul(stride)
+                    .and_then(|row_off| row_off.checked_add(rect.x as usize * 4))
+                else {
+                    break;
+                };
+                let Some(dst_end) = dst.checked_add(row_bytes) else {
+                    break;
+                };
+                let Some(save_end) = offset.checked_add(row_bytes) else {
+                    break;
+                };
+                if dst_end as u64 > fb_len || save_end > self.cursor_save.len() {
+                    break;
+                }
                 unsafe {
                     core::ptr::copy_nonoverlapping(
                         self.cursor_save.as_ptr().add(offset),
@@ -387,7 +422,7 @@ impl DisplayBackend {
                         row_bytes,
                     );
                 }
-                offset += row_bytes;
+                offset = save_end;
             }
         }
         self.cursor_saved = false;
@@ -631,7 +666,12 @@ impl DisplayBackend {
         // outlives this layer's copy.
         // SAFETY: `allocate` mapped `region.len` bytes (>= `source_len`) at
         // `region.addr` and the entry is still live in the regions table.
-        let source_len = region.stride as usize * region.height as usize;
+        let Some(source_len) = (region.stride as usize).checked_mul(region.height as usize) else {
+            return;
+        };
+        if source_len > region.len {
+            return;
+        }
         let source = unsafe { slice::from_raw_parts(region.addr as *const u8, source_len) };
         let source_stride = region.stride as u64;
 
@@ -1573,7 +1613,7 @@ fn frame_shape(payload: &[u8]) -> Option<(u16, usize)> {
         return None;
     }
     let len = u32::from_le_bytes([payload[12], payload[13], payload[14], payload[15]]) as usize;
-    if len < HEADER_LEN || len > payload.len() {
+    if len < HEADER_LEN || len > MAX_MESSAGE || len > payload.len() {
         return None;
     }
     let opcode = u16::from_le_bytes([payload[8], payload[9]]);
@@ -1935,7 +1975,7 @@ fn handle_input(
 /// Decode `HELLO.path` and connect to the client's event port.
 fn connect_event_port(body: &[u8]) -> Option<usize> {
     match Body::decode(Opcode::HELLO.value(), 0, body).ok()? {
-        Body::Hello { path, .. } => call::ipc_connect(path).ok(),
+        Body::Hello { path, .. } if is_valid_event_path(path) => call::ipc_connect(path).ok(),
         _ => None,
     }
 }
@@ -2059,6 +2099,22 @@ fn open_screen() -> Screen {
         log(&format_args!(
             "vasistas: unsupported screen bpp={} shifts={}/{}/{}",
             bpp, red_shift, green_shift, blue_shift
+        ));
+        halt();
+    }
+    // DMG2 rects are u16 and every pixel loop derives i32/u32 indices from the
+    // screen dimensions; reject truncated/overflowing or misaligned geometry
+    // before any cursor or framebuffer copy runs.
+    if width == 0
+        || height == 0
+        || width > u16::MAX as u32
+        || height > u16::MAX as u32
+        || stride % 4 != 0
+        || (stride as u64) < (width as u64) * 4
+    {
+        log(&format_args!(
+            "vasistas: invalid screen geometry {}x{} stride={}",
+            width, height, stride
         ));
         halt();
     }
