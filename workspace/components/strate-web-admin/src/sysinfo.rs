@@ -28,6 +28,7 @@ use core::{
 use strat9_syscall::{call, dirent::DirentIter, flag};
 
 use crate::net;
+use strate_web_admin::json_escape;
 const WEBRTC_PATH: &str = "/srv/strate-webrtc/default";
 const WEBRTC_OP_SESSION_OPEN: u32 = 0x300;
 const WEBRTC_OP_SESSION_CLOSE: u32 = 0x301;
@@ -462,27 +463,4 @@ pub fn json_graphics_info(session_id: u64) -> String {
         r#"{{"ok":true,"status":0,"silo_id":{},"token":{},"flags":{},"expires_at_ns":{}}}"#,
         sid, token, flags, expires_at_ns
     )
-}
-
-// ---------------------------------------------------------------------------
-// JSON string escaping
-// ---------------------------------------------------------------------------
-
-/// Implements json escape.
-pub fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + s.len() / 8);
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out
 }

@@ -59,6 +59,10 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 use strat9_abi::ip::parse_ipv4_literal;
+use strate_webrtc::{
+    ct_eq_u64, encode_endpoint_candidate, extract_label, parse_endpoint_candidate, parse_u16,
+    parse_u32, parse_u64,
+};
 use strat9_syscall::{
     call,
     data::{IpcMessage, TimeSpec},
@@ -262,13 +266,6 @@ fn entropy_u64() -> u64 {
     x.wrapping_mul(0xc4ceb9fe1a85ec53) ^ (x >> 29)
 }
 
-/// Constant-time comparison of two tokens.
-fn ct_eq_u64(a: u64, b: u64) -> bool {
-    let x = a ^ b;
-    // Zero if and only if x == 0, without data-dependent branches.
-    (x | x.wrapping_neg()) >> 63 == 0
-}
-
 /// Removes a session and closes every file descriptor it owns.
 fn close_session(rt: &mut Runtime, id: u64) {
     if let Some(mut s) = rt.sessions.remove(&id) {
@@ -328,44 +325,6 @@ fn bind_random_udp(rt: &Runtime) -> (Option<usize>, u16) {
         }
     }
     (None, 0)
-}
-
-fn parse_u16(payload: &[u8], off: usize) -> Option<u16> {
-    let end = off.checked_add(2)?;
-    if end > payload.len() {
-        return None;
-    }
-    Some(u16::from_le_bytes([payload[off], payload[off + 1]]))
-}
-
-fn parse_u32(payload: &[u8], off: usize) -> Option<u32> {
-    let end = off.checked_add(4)?;
-    if end > payload.len() {
-        return None;
-    }
-    Some(u32::from_le_bytes([
-        payload[off],
-        payload[off + 1],
-        payload[off + 2],
-        payload[off + 3],
-    ]))
-}
-
-fn parse_u64(payload: &[u8], off: usize) -> Option<u64> {
-    let end = off.checked_add(8)?;
-    if end > payload.len() {
-        return None;
-    }
-    Some(u64::from_le_bytes([
-        payload[off],
-        payload[off + 1],
-        payload[off + 2],
-        payload[off + 3],
-        payload[off + 4],
-        payload[off + 5],
-        payload[off + 6],
-        payload[off + 7],
-    ]))
 }
 
 fn read_text_file(path: &str) -> Option<String> {
@@ -460,30 +419,6 @@ fn read_local_ipv4() -> Option<[u8; 4]> {
     parse_ipv4_literal(ip_only)
 }
 
-fn parse_endpoint_candidate(raw: &[u8]) -> Option<([u8; 4], u16)> {
-    let s = core::str::from_utf8(raw).ok()?.trim();
-    let s = if let Some(rest) = s.strip_prefix("udp4:") {
-        rest
-    } else {
-        s
-    };
-    let (ip_s, port_s) = s.rsplit_once(':')?;
-    let ip = parse_ipv4_literal(ip_s.trim())?;
-    let port = port_s.trim().parse::<u16>().ok()?;
-    if port == 0 {
-        return None;
-    }
-    Some((ip, port))
-}
-
-fn encode_endpoint_candidate(ip: [u8; 4], port: u16, out: &mut [u8; 38]) -> usize {
-    let s = format!("udp4:{}.{}.{}.{}:{}", ip[0], ip[1], ip[2], ip[3], port);
-    let b = s.as_bytes();
-    let n = core::cmp::min(b.len(), out.len());
-    out[..n].copy_from_slice(&b[..n]);
-    n
-}
-
 fn open_udp_bind(local_port: u16) -> Option<usize> {
     let path = format!("/net/udp/bind/{}", local_port);
     call::openat(0, &path, 0x3, 0).ok().map(|fd| fd)
@@ -508,27 +443,6 @@ fn send_response(sender: u64, status: u32, fill: impl FnOnce(&mut IpcMessage)) {
 fn bind_alias(port_h: usize, label: &str) {
     let p = format!("/srv/strate-webrtc/{}", label);
     let _ = call::ipc_bind_port(port_h, p.as_bytes());
-}
-
-fn extract_label(payload: &[u8]) -> String {
-    let len = payload[0] as usize;
-    if len == 0 {
-        return String::from("default");
-    }
-    let end = core::cmp::min(1 + len, payload.len());
-    let raw = &payload[1..end];
-    let mut out = String::new();
-    for &b in raw {
-        let c = b as char;
-        if c.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' {
-            out.push(c);
-        }
-    }
-    if out.is_empty() || out == "." || out == ".." {
-        String::from("default")
-    } else {
-        out
-    }
 }
 
 #[unsafe(no_mangle)]

@@ -14,3 +14,7 @@ path = "main.rs"
 strat9-syscall = { path = "../../syscall", features = ["userspace"] }
 strat9-abi = { workspace = true }
 alloc-freelist = { path = "../../alloc-freelist" }
+
+[lib]
+name = "ice_candidate"
+path = "lib.rs"

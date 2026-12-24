@@ -29,6 +29,7 @@ extern crate alloc;
 use alloc::{format, string::String, vec::Vec};
 use core::{alloc::Layout, panic::PanicInfo};
 use strat9_syscall::{call, data::IpcMessage};
+use strate_wasm::{extract_string, sanitize_label, wasm_effective_len};
 use talc::*;
 use wasmi::{
     Caller, Config, Engine, Instance, Linker, Module, Store, StoreLimits, StoreLimitsBuilder,
@@ -88,26 +89,6 @@ fn panic(info: &PanicInfo) -> ! {
     call::handle_panic("strate-wasm", info);
 }
 
-/// Implements extract string.
-fn extract_string(payload: &[u8], offset: usize, len: usize) -> String {
-    let Some(end) = offset.checked_add(len) else {
-        return String::from("invalid");
-    };
-    if len == 0 || end > payload.len() {
-        return String::from("invalid");
-    }
-    let slice = &payload[offset..end];
-    let mut s = String::with_capacity(len);
-    for &b in slice {
-        if b.is_ascii() && !b.is_ascii_control() {
-            s.push(b as char);
-        } else {
-            s.push('?');
-        }
-    }
-    s
-}
-
 /// Implements send response.
 fn send_response(original_sender: u64, status: u32) {
     let mut msg = IpcMessage::new(REPLY_MSG_TYPE);
@@ -116,83 +97,10 @@ fn send_response(original_sender: u64, status: u32) {
     let _ = call::ipc_reply(&msg);
 }
 
-/// Sanitize an alias label so an IPC bootstrap message cannot inject path
-/// separators or `..` segments into `/srv/strate-wasm/<label>`.
-fn sanitize_label(raw: &str) -> String {
-    let mut out = String::new();
-    for &b in raw.as_bytes() {
-        if out.len() >= 64 {
-            break;
-        }
-        if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' {
-            out.push(b as char);
-        }
-    }
-    if out.is_empty() || out == "." || out == ".." {
-        String::from("default")
-    } else {
-        out
-    }
-}
-
 /// Implements bind runtime alias.
 fn bind_runtime_alias(port_h: usize, label: &str) {
     let path = format!("/srv/strate-wasm/{}", label);
     let _ = call::ipc_bind_port(port_h, path.as_bytes());
-}
-
-/// Reads leb u32.
-fn read_leb_u32(bytes: &[u8], mut idx: usize) -> Option<(u32, usize)> {
-    let mut result: u32 = 0;
-    let mut shift = 0u32;
-    for i in 0..5 {
-        let b = *bytes.get(idx)?;
-        idx += 1;
-        // The 5th byte may only contribute the low 4 bits of a u32.
-        if i == 4 && (b & 0xf0) != 0 {
-            return None;
-        }
-        result |= ((b & 0x7f) as u32) << shift;
-        if (b & 0x80) == 0 {
-            return Some((result, idx));
-        }
-        shift += 7;
-    }
-    None
-}
-
-/// Implements wasm effective len.
-fn wasm_effective_len(bytes: &[u8]) -> Option<usize> {
-    if bytes.len() < 8 {
-        return None;
-    }
-    if bytes[0] != 0x00
-        || bytes[1] != b'a'
-        || bytes[2] != b's'
-        || bytes[3] != b'm'
-        || bytes[4] != 0x01
-        || bytes[5] != 0x00
-        || bytes[6] != 0x00
-        || bytes[7] != 0x00
-    {
-        return None;
-    }
-    let mut i = 8usize;
-    while i < bytes.len() {
-        let id = bytes[i];
-        if id > 12 {
-            return Some(i);
-        }
-        i += 1;
-        let (section_len, next) = read_leb_u32(bytes, i)?;
-        i = next;
-        let end = i.checked_add(section_len as usize)?;
-        if end > bytes.len() {
-            return None;
-        }
-        i = end;
-    }
-    Some(i)
 }
 
 // ---------------------------------------------------------------------------

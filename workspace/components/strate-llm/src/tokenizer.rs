@@ -156,3 +156,45 @@ impl Tokenizer {
         piece
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build(pieces: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&16i32.to_le_bytes());
+        for piece in pieces {
+            out.extend_from_slice(&0.0f32.to_le_bytes());
+            out.extend_from_slice(&(piece.len() as i32).to_le_bytes());
+            out.extend_from_slice(piece);
+        }
+        out
+    }
+
+    #[test]
+    fn parse_rejects_small_or_truncated_vocab() {
+        assert!(Tokenizer::parse(&build(&[b"a", b"b", b"c"]), 3).is_ok());
+        assert!(Tokenizer::parse(&build(&[b"a", b"b"]), 3).is_err());
+        assert!(Tokenizer::parse(&build(&[b"a", b"b", b"c"]), 2).is_err());
+        let mut bytes = build(&[b"a", b"b", b"c"]);
+        bytes.pop();
+        assert!(Tokenizer::parse(&bytes, 3).is_err());
+        // A huge declared length must fail without allocating.
+        let mut huge = Vec::new();
+        huge.extend_from_slice(&16i32.to_le_bytes());
+        huge.extend_from_slice(&0.0f32.to_le_bytes());
+        huge.extend_from_slice(&i32::MAX.to_le_bytes());
+        assert!(Tokenizer::parse(&huge, 3).is_err());
+    }
+
+    #[test]
+    fn encode_and_decode_guard_token_indices() {
+        let tok = Tokenizer::parse(&build(&[b"<unk>", b"a", b"b"]), 3).unwrap();
+        assert_eq!(tok.encode(b"a", false), alloc::vec![1]);
+        // Byte fallback tokens that do not exist in a tiny vocab are skipped.
+        assert!(tok.encode(&[0xff], false).is_empty());
+        assert_eq!(tok.decode(0, 1, &mut [0u8; 1]), b"a");
+        assert_eq!(tok.decode(0, 99, &mut [0u8; 1]), b"");
+    }
+}

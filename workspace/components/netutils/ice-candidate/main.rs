@@ -29,6 +29,7 @@ extern crate alloc;
 use alloc::format;
 use core::{alloc::Layout, panic::PanicInfo};
 use strat9_abi::ip::parse_ipv4_literal;
+use ice_candidate::{parse_stun_binding, parse_u16_decimal};
 use strat9_syscall::{call, data::TimeSpec, number};
 
 /// Default STUN host used when /net/stun-config is absent or unreadable.
@@ -112,23 +113,6 @@ fn resolve_target<'a>(target: &'a str, resolved_buf: &'a mut [u8; 64]) -> Option
     }
 }
 
-fn parse_u16_decimal(s: &[u8]) -> Option<u16> {
-    if s.is_empty() {
-        return None;
-    }
-    let mut v: u32 = 0;
-    for &b in s {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        v = v * 10 + (b - b'0') as u32;
-        if v > 65535 {
-            return None;
-        }
-    }
-    Some(v as u16)
-}
-
 /// Read STUN configuration from /net/stun-config.
 ///
 /// Accepted formats (newline-terminated):
@@ -190,67 +174,6 @@ fn read_local_ip<'a>(out: &'a mut [u8; 64]) -> Option<&'a str> {
     } else {
         None
     }
-}
-
-fn parse_stun_binding(resp: &[u8], txid: &[u8; 12]) -> Option<([u8; 4], u16)> {
-    if resp.len() < 20 {
-        return None;
-    }
-    let msg_type = u16::from_be_bytes([resp[0], resp[1]]);
-    if msg_type != 0x0101 {
-        return None;
-    }
-    let msg_len = u16::from_be_bytes([resp[2], resp[3]]) as usize;
-    if msg_len + 20 > resp.len() {
-        return None;
-    }
-    if resp[4..8] != [0x21, 0x12, 0xA4, 0x42] {
-        return None;
-    }
-    if resp[8..20] != txid[..] {
-        return None;
-    }
-    let mut off = 20usize;
-    let end = 20 + msg_len;
-    while off + 4 <= end && off + 4 <= resp.len() {
-        let attr_ty = u16::from_be_bytes([resp[off], resp[off + 1]]);
-        let attr_len = u16::from_be_bytes([resp[off + 2], resp[off + 3]]) as usize;
-        let val_off = off + 4;
-        let val_end = val_off + attr_len;
-        if val_end > end || val_end > resp.len() {
-            return None;
-        }
-        if attr_ty == 0x0020 && attr_len >= 8 {
-            if resp[val_off + 1] != 0x01 {
-                return None;
-            }
-            let xport = u16::from_be_bytes([resp[val_off + 2], resp[val_off + 3]]);
-            let port = xport ^ 0x2112;
-            let ip = [
-                resp[val_off + 4] ^ 0x21,
-                resp[val_off + 5] ^ 0x12,
-                resp[val_off + 6] ^ 0xA4,
-                resp[val_off + 7] ^ 0x42,
-            ];
-            return Some((ip, port));
-        }
-        if attr_ty == 0x0001 && attr_len >= 8 {
-            if resp[val_off + 1] != 0x01 {
-                return None;
-            }
-            let port = u16::from_be_bytes([resp[val_off + 2], resp[val_off + 3]]);
-            let ip = [
-                resp[val_off + 4],
-                resp[val_off + 5],
-                resp[val_off + 6],
-                resp[val_off + 7],
-            ];
-            return Some((ip, port));
-        }
-        let pad = (4 - (attr_len % 4)) % 4;
-        off = val_end + pad;
-    }
-    None
 }
 
 #[unsafe(no_mangle)]
