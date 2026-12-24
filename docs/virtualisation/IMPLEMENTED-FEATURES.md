@@ -78,6 +78,15 @@
   APIC 20, mélange d'entropie hôte par monde, pilote invité `virtio_rng::fill`
   et marqueurs `Q`/`q` dans le noyau invité. Test de contrat hôte et
   compilation noyau/invité vérifiés.
+- **Périphérique virtio-vsock** : modèle noyau pur avec files RX (0) et TX (1),
+  en-tête `virtio_vsock_hdr` de 44 octets, service d'écho intégré sur le port
+  hôte 1024 et CID invité 3 exposé en configuration (`0x100`) ; transport MMIO
+  à `0xFEB0_5000` sur la ligne I/O APIC 22 et vecteur `0x26`. Pilote invité
+  `virtio_vsock::echo`/`echo_with` (chemin TX/RX complet, validation de la
+  réponse, borne de 1024 octets de charge utile), auto-test au boot et
+  marqueurs `Y`/`y` dans le noyau invité et `s9vm-vmm`. Test de contrat hôte :
+  paquet TX traité, écho relu côté invité, compteurs et CID en configuration,
+  rejet d'une charge utile trop grande.
 - **Périphérique virtio-balloon** : modèle noyau pur avec files gonflage (0)
   et dégonflage (1), ensemble des PFN gonflés sans doublon, configuration
   `num_pages`, transport MMIO à `0xFEB0_4000` sur la ligne I/O APIC 21 et

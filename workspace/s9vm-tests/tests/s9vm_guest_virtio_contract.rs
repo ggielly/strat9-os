@@ -49,6 +49,8 @@ mod virtio_console;
 mod virtio_net;
 #[path = "../../guest/s9vm-guest/src/virtio_rng.rs"]
 mod virtio_rng;
+#[path = "../../guest/s9vm-guest/src/virtio_vsock.rs"]
+mod virtio_vsock;
 
 use alloc::{rc::Rc, vec::Vec};
 use core::cell::RefCell;
@@ -123,6 +125,23 @@ struct BalloonTransport {
 }
 
 impl Transport for BalloonTransport {
+    fn read(&self, offset: u64) -> u32 {
+        self.device.borrow().read(offset as u32)
+    }
+
+    fn write(&self, offset: u64, value: u32) {
+        self.device
+            .borrow_mut()
+            .write(offset as u32, value, &mut GuestMemory);
+    }
+}
+
+/// Transport over the kernel virtio-vsock model.
+struct VsockTransport {
+    device: Rc<RefCell<kernel::virtio_vsock::VirtioVsock>>,
+}
+
+impl Transport for VsockTransport {
     fn read(&self, offset: u64) -> u32 {
         self.device.borrow().read(offset as u32)
     }
@@ -324,6 +343,34 @@ fn guest_drivers_speak_the_engine_device_protocol() {
         net_device.borrow().frames_received(),
         1,
         "the model must record exactly one received frame"
+    );
+
+    // --- virtio-vsock: TX stream packet echoed on the RX queue ------------
+    let vsock_device = Rc::new(RefCell::new(kernel::virtio_vsock::VirtioVsock::new()));
+    let vsock = VsockTransport {
+        device: Rc::clone(&vsock_device),
+    };
+    let mut reply = [0u8; 32];
+    let len = virtio_vsock::echo_with(vsock, 40_000, b"hello-vsock", &mut reply);
+    assert_eq!(len, Ok(11), "the guest vsock driver must receive the echo");
+    assert_eq!(&reply[..11], b"hello-vsock");
+    assert_eq!(vsock_device.borrow().requests(), 1);
+    assert_eq!(vsock_device.borrow().responses(), 1);
+    assert_eq!(
+        vsock_device.borrow().read(kernel::virtio_vsock::CONFIG_GUEST_CID),
+        kernel::virtio_vsock::GUEST_CID as u32,
+        "the configuration space must expose the guest CID"
+    );
+    assert_eq!(
+        virtio_vsock::echo_with(
+            VsockTransport {
+                device: Rc::clone(&vsock_device),
+            },
+            40_000,
+            &[0u8; 1025],
+            &mut reply,
+        ),
+        Err(virtio_vsock::failure::REQUEST_SIZE)
     );
 
     // --- virtio-rng: entropy bytes through the request queue --------------
