@@ -256,6 +256,10 @@ impl Scheme for BlkDevScheme {
         Ok(()) // stateless: nothing to clean up
     }
 
+    /// AHCI direct async path for the native `async_io` ring. Linux io_uring
+    /// IOPOLL intentionally does not bind to this IRQ-driven path; it uses
+    /// the software hold/reap in `syscall/linux_io_uring.rs` because block
+    /// VFS reads/writes remain synchronous byte-oriented operations.
     fn async_read(
         &self,
         file_id: u64,

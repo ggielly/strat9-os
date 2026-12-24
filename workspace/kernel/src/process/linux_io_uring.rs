@@ -177,7 +177,8 @@ pub struct LinuxIoUring {
     mapping_caps: SpinLock<Vec<crate::capability::CapId>>,
     /// Pending async requests (including timeouts and link chains).
     pub pending_ops: SpinLock<Vec<PendingOp>>,
-    /// IOPOLL completions held until `io_uring_enter(GETEVENTS)`.
+    /// IOPOLL completions held until `io_uring_enter(GETEVENTS)` (software
+    /// emulation; no hardware device polling queue is attached).
     pub deferred_cqes: SpinLock<Vec<(u64, i32, u32)>>,
     /// Dedicated SQPOLL kthread control (None for non-SQPOLL rings).
     pub sqpoll_control: Option<Arc<SqpollControl>>,
