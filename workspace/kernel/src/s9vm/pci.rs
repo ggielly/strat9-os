@@ -1441,6 +1441,9 @@ impl VirtioPciDevice {
     /// otherwise the vector's pending bit is set in the PBA and the message is
     /// generated when the vector becomes deliverable.
     pub fn raise_msix(&mut self, vector: u16) {
+        if !self.msix_enabled() {
+            return;
+        }
         let index = usize::from(vector);
         if index >= self.msix_entries.len() {
             return;
@@ -1608,10 +1611,49 @@ impl VirtioPciDevice {
         if self.notifications.len() < MAX_PENDING_NOTIFICATIONS {
             self.notifications.push(queue);
         }
-        if vector != MSIX_VECTOR_NONE {
-            self.raise_msix(vector);
-        }
+        self.raise_queue_interrupt(vector);
         Ok(())
+    }
+
+    /// Raises the interrupt associated with a queue (used-ring completion).
+    ///
+    /// With MSI-X enabled and a vector assigned to the queue, the MSI message
+    /// goes through the MSI-X table (pending in the PBA while masked). With
+    /// MSI-X disabled or no vector assigned, the legacy ISR used-ring bit is
+    /// set for INTx delivery.
+    pub fn complete_queue(&mut self, queue: u16) -> Result<(), PciError> {
+        let vector = {
+            let state = self
+                .common
+                .queues()
+                .get(usize::from(queue))
+                .ok_or(PciError::InvalidQueue)?;
+            if !state.enabled || state.size == 0 {
+                return Err(PciError::QueueNotReady);
+            }
+            state.msix_vector
+        };
+        self.raise_queue_interrupt(vector);
+        Ok(())
+    }
+
+    fn raise_queue_interrupt(&mut self, vector: u16) {
+        if self.msix_enabled() && vector != MSIX_VECTOR_NONE {
+            self.raise_msix(vector);
+        } else {
+            self.isr |= 0x01;
+        }
+    }
+
+    /// Signals a device configuration change (config-generation bump and
+    /// MSI-X config vector, or legacy ISR configuration bit).
+    pub fn notify_config_change(&mut self) {
+        self.common.config_generation = self.common.config_generation.wrapping_add(1);
+        if self.msix_enabled() && self.common.msix_config != MSIX_VECTOR_NONE {
+            self.raise_msix(self.common.msix_config);
+        } else {
+            self.isr |= 0x02;
+        }
     }
 
     /// Reads a byte (or lane) of the device-specific configuration window.
@@ -2264,6 +2306,15 @@ impl PciHostBridge {
         function.config.write_u8(config::INTERRUPT_LINE, line);
         self.add_function(function)?;
         Ok(address)
+    }
+
+    /// Completes `queue` on the virtio function at `address`, raising its
+    /// MSI-X vector (or legacy ISR bit). Returns `false` for a missing
+    /// function, unknown queue or disabled queue.
+    pub fn complete_virtio_queue(&mut self, address: PciAddress, queue: u16) -> bool {
+        self.function_mut(address)
+            .and_then(|function| function.virtio_mut())
+            .is_some_and(|device| device.complete_queue(queue).is_ok())
     }
 
     /// Drains the MSI messages raised by every virtio function.
