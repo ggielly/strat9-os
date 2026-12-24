@@ -23,19 +23,24 @@
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
 
-use lucarne_core::selection::{clamp_scroll, move_selection, page_delta};
+use lucarne_core::{
+    columns,
+    selection::{clamp_scroll, move_selection, page_delta},
+};
 use lucarne_theme::{
     serenity::{FrameStyle, Rect},
     win95,
 };
+use vasistas_protocol::CURSOR_SHAPE_RESIZE_H;
 
-use super::{App, AppAction, AppEnv, EventRecord, KeyEvent};
+use super::{App, AppAction, AppEnv, ColumnState, EventRecord, KeyEvent};
 use crate::desktop::Canvas;
 
 const ROW_H: u32 = 18;
 const HEADER_H: u32 = 18;
 const SCROLL_W: u32 = 14;
 const MAX_CATS: usize = 8;
+const COLUMN_WEIGHTS: [u32; 3] = [4, 2, 3];
 
 /// Create the Event Viewer application state.
 pub fn new() -> Box<dyn App> {
@@ -43,6 +48,7 @@ pub fn new() -> Box<dyn App> {
         selected: None,
         scroll: 0,
         filter: None,
+        cols: ColumnState::new(),
     })
 }
 
@@ -50,6 +56,7 @@ struct EventsApp {
     selected: Option<usize>,
     scroll: usize,
     filter: Option<&'static str>,
+    cols: ColumnState,
 }
 
 struct Layout {
@@ -179,6 +186,26 @@ fn scrollbar_rect(list: Rect, count: usize, visible: usize) -> Option<Rect> {
         SCROLL_W,
         rows.h,
     ))
+}
+
+fn table_column_widths(
+    list: Rect,
+    count: usize,
+    visible: usize,
+    cols: &ColumnState,
+) -> (u32, [u32; 3]) {
+    let bar = scrollbar_rect(list, count, visible);
+    let col_w = list
+        .w
+        .saturating_sub(4)
+        .saturating_sub(if bar.is_some() { SCROLL_W } else { 0 });
+    let mut widths = [0u32; 3];
+    cols.fitted_into(col_w, &COLUMN_WEIGHTS, columns::MIN_COLUMN_W, &mut widths);
+    (col_w, widths)
+}
+
+fn table_header(list: Rect, col_w: u32) -> Rect {
+    make_rect(list.x + 2, list.y + 2, col_w, HEADER_H - 2)
 }
 
 fn click_scrollbar(track: Rect, y: i32, scroll: usize, count: usize, visible: usize) -> usize {
@@ -354,15 +381,10 @@ impl App for EventsApp {
         win95::paint_frame(canvas, lay.list, pal, FrameStyle::SunkenBox);
         let bar = scrollbar_rect(lay.list, count, visible);
         let row_area = list_rows_rect(lay.list);
-        let col_w = lay
-            .list
-            .w
-            .saturating_sub(4)
-            .saturating_sub(if bar.is_some() { SCROLL_W } else { 0 });
-        let time_nat = win95::text_width("0000-00-00 00:00:00 UTC").saturating_add(10);
-        let time_w = time_nat.min(col_w * 40 / 100);
-        let source_w = (col_w / 5).clamp(32, 90).min(col_w.saturating_sub(time_w));
-        let msg_w = col_w.saturating_sub(time_w + source_w);
+        let (col_w, widths) = table_column_widths(lay.list, count, visible, &self.cols);
+        let time_w = widths[0];
+        let source_w = widths[1];
+        let msg_w = widths[2];
         let hx = lay.list.x + 2;
         let hy = lay.list.y + 2;
         win95::paint_header_cell(
@@ -382,6 +404,19 @@ impl App for EventsApp {
             make_rect(hx + (time_w + source_w) as i32, hy, msg_w, HEADER_H - 2),
             "Message",
             false,
+        );
+        let header = table_header(lay.list, col_w);
+        win95::paint_header_divider(
+            canvas,
+            header,
+            hx + time_w as i32,
+            self.cols.highlighted() == Some(0),
+        );
+        win95::paint_header_divider(
+            canvas,
+            header,
+            hx + (time_w + source_w) as i32,
+            self.cols.highlighted() == Some(1),
         );
 
         if count == 0 {
@@ -524,6 +559,8 @@ impl App for EventsApp {
         env: &AppEnv,
         _out: &mut Vec<AppAction>,
     ) -> bool {
+        let x = env.content.x + x;
+        let y = env.content.y + y;
         let lay = layout(env.content, env);
         for i in 0..lay.filter_count {
             if hit(lay.filters[i], x, y) {
@@ -534,6 +571,18 @@ impl App for EventsApp {
                 }
                 return false;
             }
+        }
+        let filter0 = active_filter(self.filter, env);
+        let count0 = count_filtered(env.events, filter0);
+        let visible0 = visible_rows(lay.list);
+        let (col_w0, _) = table_column_widths(lay.list, count0, visible0, &self.cols);
+        let header0 = table_header(lay.list, col_w0);
+        if hit(header0, x, y)
+            && self
+                .cols
+                .press(col_w0, &COLUMN_WEIGHTS, columns::MIN_COLUMN_W, header0.x, x)
+        {
+            return true;
         }
         if hit(lay.refresh, x, y) {
             let filter = active_filter(self.filter, env);
@@ -582,6 +631,66 @@ impl App for EventsApp {
             }
         }
         false
+    }
+
+    fn pointer_motion(
+        &mut self,
+        local_x: i32,
+        local_y: i32,
+        env: &AppEnv,
+        _out: &mut Vec<AppAction>,
+    ) -> bool {
+        let x = env.content.x + local_x;
+        let y = env.content.y + local_y;
+        let lay = layout(env.content, env);
+        let filter = active_filter(self.filter, env);
+        let count = count_filtered(env.events, filter);
+        let visible = visible_rows(lay.list);
+        let (col_w, _) = table_column_widths(lay.list, count, visible, &self.cols);
+        let header = table_header(lay.list, col_w);
+        if self.cols.dragging() {
+            return self
+                .cols
+                .motion(col_w, &COLUMN_WEIGHTS, columns::MIN_COLUMN_W, x);
+        }
+        self.cols.hover_update(
+            col_w,
+            &COLUMN_WEIGHTS,
+            columns::MIN_COLUMN_W,
+            header.x,
+            x,
+            hit(header, x, y),
+        )
+    }
+
+    fn pointer_release(
+        &mut self,
+        _local_x: i32,
+        _local_y: i32,
+        _button: u8,
+        _env: &AppEnv,
+        _out: &mut Vec<AppAction>,
+    ) -> bool {
+        self.cols.release()
+    }
+
+    fn cursor_at(&self, local_x: i32, local_y: i32, env: &AppEnv) -> Option<u32> {
+        if self.cols.dragging() {
+            return Some(CURSOR_SHAPE_RESIZE_H);
+        }
+        let x = env.content.x + local_x;
+        let y = env.content.y + local_y;
+        let lay = layout(env.content, env);
+        let filter = active_filter(self.filter, env);
+        let count = count_filtered(env.events, filter);
+        let visible = visible_rows(lay.list);
+        let (col_w, widths) = table_column_widths(lay.list, count, visible, &self.cols);
+        let header = table_header(lay.list, col_w);
+        if !hit(header, x, y) {
+            return None;
+        }
+        columns::hit_divider(&widths, header.x, x, columns::COLUMN_GRIP_TOLERANCE)
+            .map(|_| CURSOR_SHAPE_RESIZE_H)
     }
 
     fn pointer_axis(

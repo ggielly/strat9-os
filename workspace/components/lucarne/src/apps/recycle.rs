@@ -27,13 +27,14 @@
 
 use alloc::{boxed::Box, format, vec::Vec};
 
-use lucarne_core::{path, procfs, selection};
+use lucarne_core::{columns, path, procfs, selection};
 use lucarne_theme::{
     serenity::{FrameStyle, Rect as ThemeRect},
     win95::{self, WindowIcon},
 };
+use vasistas_protocol::CURSOR_SHAPE_RESIZE_H;
 
-use super::{App, AppAction, AppEnv, KeyEvent, TrashItem, WinKind};
+use super::{App, AppAction, AppEnv, ColumnState, KeyEvent, TrashItem, WinKind};
 use crate::desktop::Canvas;
 
 const DOUBLE_CLICK_NS: u64 = 500_000_000;
@@ -48,6 +49,7 @@ const SCROLLBAR_W: i32 = 16;
 const GAP: i32 = 4;
 
 const TOOLBAR_BUTTONS: usize = 3;
+const COLUMN_WEIGHTS: [u32; 3] = [2, 2, 1];
 const BTN_RESTORE: usize = 0;
 const BTN_EMPTY: usize = 1;
 const BTN_FILES: usize = 2;
@@ -106,7 +108,7 @@ struct Layout {
 }
 
 impl Layout {
-    fn compute(content_w: u32, content_h: u32) -> Self {
+    fn compute(content_w: u32, content_h: u32, cols: &ColumnState) -> Self {
         let w = content_w.min(i32::MAX as u32) as i32;
         let h = content_h.min(i32::MAX as u32) as i32;
 
@@ -128,12 +130,16 @@ impl Layout {
         let scrollbar = make_rect(GAP + list_w, list_y, SCROLLBAR_W, list_h);
         let header = make_rect(GAP, TOOLBAR_H, (w - 2 * GAP).max(0), HEADER_H);
 
-        let size_w = (list_w / 5).clamp(44, 84).min(list_w);
-        let remaining = (list_w - size_w).max(0);
-        let name_w = ((remaining as i64 * 45 / 100) as i32)
-            .clamp(48, 160)
-            .min(remaining);
-        let path_w = (remaining - name_w).max(0);
+        let mut widths = [0u32; 3];
+        cols.fitted_into(
+            list_w as u32,
+            &COLUMN_WEIGHTS,
+            columns::MIN_COLUMN_W,
+            &mut widths,
+        );
+        let name_w = widths[0] as i32;
+        let path_w = widths[1] as i32;
+        let size_w = widths[2] as i32;
         let columns = [
             make_rect(GAP, list_y, name_w, list_h),
             make_rect(GAP + name_w, list_y, path_w, list_h),
@@ -223,6 +229,7 @@ struct RecycleApp {
     confirm_empty: bool,
     last_click_index: Option<usize>,
     last_click_ns: u64,
+    cols: ColumnState,
 }
 
 /// Create the Recycle bin application state.
@@ -233,6 +240,7 @@ pub fn new() -> Box<dyn App> {
         confirm_empty: false,
         last_click_index: None,
         last_click_ns: 0,
+        cols: ColumnState::new(),
     })
 }
 
@@ -461,7 +469,7 @@ impl RecycleApp {
 
 impl App for RecycleApp {
     fn paint(&self, canvas: &mut Canvas, content: ThemeRect, env: &AppEnv) {
-        let layout = Layout::compute(content.w, content.h);
+        let layout = Layout::compute(content.w, content.h, &self.cols);
         let pal = &win95::WIN95_PALETTE;
         let count = env.trash.len();
         let selected = self.effective_selection(count);
@@ -505,6 +513,16 @@ impl App for RecycleApp {
                 );
                 let extra = offset_rect(content, extra_local);
                 win95::paint_header_cell(canvas, extra, "", false);
+            }
+            let mut div_x = header.x as i64;
+            for i in 0..layout.columns.len() - 1 {
+                div_x += layout.columns[i].w as i64;
+                win95::paint_header_divider(
+                    canvas,
+                    header,
+                    div_x as i32,
+                    self.cols.highlighted() == Some(i),
+                );
             }
         }
 
@@ -574,9 +592,20 @@ impl App for RecycleApp {
         if button != 0 {
             return false;
         }
-        let layout = Layout::compute(env.content.w, env.content.h);
+        let layout = Layout::compute(env.content.w, env.content.h, &self.cols);
         let count = env.trash.len();
 
+        if hit(layout.header, local_x, local_y)
+            && self.cols.press(
+                layout.list.w,
+                &COLUMN_WEIGHTS,
+                columns::MIN_COLUMN_W,
+                layout.header.x,
+                local_x,
+            )
+        {
+            return true;
+        }
         for (i, button_rect) in layout.buttons.iter().enumerate() {
             if hit(*button_rect, local_x, local_y) {
                 return self.press_button(i, env, out);
@@ -629,6 +658,66 @@ impl App for RecycleApp {
         changed
     }
 
+    fn pointer_motion(
+        &mut self,
+        local_x: i32,
+        local_y: i32,
+        env: &AppEnv,
+        _out: &mut Vec<AppAction>,
+    ) -> bool {
+        let layout = Layout::compute(env.content.w, env.content.h, &self.cols);
+        if self.cols.dragging() {
+            return self.cols.motion(
+                layout.list.w,
+                &COLUMN_WEIGHTS,
+                columns::MIN_COLUMN_W,
+                local_x,
+            );
+        }
+        let in_header = hit(layout.header, local_x, local_y);
+        self.cols.hover_update(
+            layout.list.w,
+            &COLUMN_WEIGHTS,
+            columns::MIN_COLUMN_W,
+            layout.header.x,
+            local_x,
+            in_header,
+        )
+    }
+
+    fn pointer_release(
+        &mut self,
+        _local_x: i32,
+        _local_y: i32,
+        _button: u8,
+        _env: &AppEnv,
+        _out: &mut Vec<AppAction>,
+    ) -> bool {
+        self.cols.release()
+    }
+
+    fn cursor_at(&self, local_x: i32, local_y: i32, env: &AppEnv) -> Option<u32> {
+        if self.cols.dragging() {
+            return Some(CURSOR_SHAPE_RESIZE_H);
+        }
+        let layout = Layout::compute(env.content.w, env.content.h, &self.cols);
+        if !hit(layout.header, local_x, local_y) {
+            return None;
+        }
+        let widths = [
+            layout.columns[0].w,
+            layout.columns[1].w,
+            layout.columns[2].w,
+        ];
+        columns::hit_divider(
+            &widths,
+            layout.header.x,
+            local_x,
+            columns::COLUMN_GRIP_TOLERANCE,
+        )
+        .map(|_| CURSOR_SHAPE_RESIZE_H)
+    }
+
     fn pointer_axis(
         &mut self,
         _local_x: i32,
@@ -640,7 +729,7 @@ impl App for RecycleApp {
         if delta == 0 {
             return false;
         }
-        let layout = Layout::compute(env.content.w, env.content.h);
+        let layout = Layout::compute(env.content.w, env.content.h, &self.cols);
         let count = env.trash.len();
         let visible = layout.visible_rows;
         if count == 0 || visible == 0 {
@@ -664,7 +753,7 @@ impl App for RecycleApp {
         if !key.pressed {
             return false;
         }
-        let layout = Layout::compute(env.content.w, env.content.h);
+        let layout = Layout::compute(env.content.w, env.content.h, &self.cols);
         let visible = layout.visible_rows;
         let count = env.trash.len();
         match key.code {
@@ -701,7 +790,7 @@ impl App for RecycleApp {
 
     fn tick(&mut self, env: &AppEnv, _out: &mut Vec<AppAction>) -> bool {
         let count = env.trash.len();
-        let layout = Layout::compute(env.content.w, env.content.h);
+        let layout = Layout::compute(env.content.w, env.content.h, &self.cols);
         let mut changed = false;
         if self.selected.is_some_and(|i| i >= count) {
             self.selected = if count == 0 { None } else { Some(count - 1) };

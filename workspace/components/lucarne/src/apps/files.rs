@@ -28,13 +28,14 @@
 use alloc::{boxed::Box, format, string::String, vec::Vec};
 use core::cmp::Ordering;
 
-use lucarne_core::{path, procfs, selection};
+use lucarne_core::{columns, path, procfs, selection};
 use lucarne_theme::{
     serenity::{FrameStyle, Rect as ThemeRect},
     win95::{self, WindowIcon},
 };
+use vasistas_protocol::CURSOR_SHAPE_RESIZE_H;
 
-use super::{App, AppAction, AppEnv, KeyEvent};
+use super::{App, AppAction, AppEnv, ColumnState, KeyEvent};
 use crate::{desktop::Canvas, vfs};
 
 const START_PATH: &str = "/";
@@ -58,6 +59,7 @@ const LABELS_MIN_W: i32 = 540;
 const SIDEBAR_MIN_W: i32 = 420;
 
 const TOOLBAR_BUTTONS: usize = 9;
+const COLUMN_WEIGHTS: [u32; 3] = [2, 1, 1];
 const BTN_BACK: usize = 0;
 const BTN_FWD: usize = 1;
 const BTN_UP: usize = 2;
@@ -260,7 +262,7 @@ struct Layout {
 }
 
 impl Layout {
-    fn compute(content_w: u32, content_h: u32) -> Self {
+    fn compute(content_w: u32, content_h: u32, cols: &ColumnState) -> Self {
         let w = content_w.min(i32::MAX as u32) as i32;
         let h = content_h.min(i32::MAX as u32) as i32;
 
@@ -306,9 +308,16 @@ impl Layout {
         let list = make_rect(main_x, list_y, list_w, list_h);
         let scrollbar = make_rect(main_x + list_w, list_y, SCROLLBAR_W, list_h);
 
-        let size_w = (list_w / 4).clamp(48, 84).min(list_w);
-        let type_w = (list_w / 4).clamp(40, 84).min(list_w - size_w);
-        let name_w = (list_w - size_w - type_w).max(0);
+        let mut widths = [0u32; 3];
+        cols.fitted_into(
+            list_w as u32,
+            &COLUMN_WEIGHTS,
+            columns::MIN_COLUMN_W,
+            &mut widths,
+        );
+        let name_w = widths[0] as i32;
+        let type_w = widths[1] as i32;
+        let size_w = widths[2] as i32;
         let columns = [
             make_rect(main_x, list_y, name_w, list_h),
             make_rect(main_x + name_w, list_y, type_w, list_h),
@@ -364,6 +373,7 @@ struct FilesApp {
     pending_refresh: bool,
     last_click: Option<usize>,
     last_click_ns: u64,
+    cols: ColumnState,
 }
 
 /// Create the Files application state.
@@ -379,6 +389,7 @@ pub fn new() -> Box<dyn App> {
         pending_refresh: false,
         last_click: None,
         last_click_ns: 0,
+        cols: ColumnState::new(),
     };
     app.load_initial();
     Box::new(app)
@@ -431,7 +442,8 @@ impl FilesApp {
                     push_history(&mut self.back, old);
                     self.forward.clear();
                 }
-                let visible = Layout::compute(env.content.w, env.content.h).visible_rows;
+                let visible =
+                    Layout::compute(env.content.w, env.content.h, &self.cols).visible_rows;
                 self.apply_entries(entries, None, None, visible);
                 true
             }
@@ -450,7 +462,8 @@ impl FilesApp {
             Ok(entries) => {
                 let old = core::mem::replace(&mut self.current, target);
                 push_history(&mut self.forward, old);
-                let visible = Layout::compute(env.content.w, env.content.h).visible_rows;
+                let visible =
+                    Layout::compute(env.content.w, env.content.h, &self.cols).visible_rows;
                 self.apply_entries(entries, None, None, visible);
                 true
             }
@@ -470,7 +483,8 @@ impl FilesApp {
             Ok(entries) => {
                 let old = core::mem::replace(&mut self.current, target);
                 push_history(&mut self.back, old);
-                let visible = Layout::compute(env.content.w, env.content.h).visible_rows;
+                let visible =
+                    Layout::compute(env.content.w, env.content.h, &self.cols).visible_rows;
                 self.apply_entries(entries, None, None, visible);
                 true
             }
@@ -490,7 +504,7 @@ impl FilesApp {
     }
 
     fn refresh(&mut self, env: &AppEnv) {
-        let visible = Layout::compute(env.content.w, env.content.h).visible_rows;
+        let visible = Layout::compute(env.content.w, env.content.h, &self.cols).visible_rows;
         match read_entries(&self.current) {
             Ok(entries) => {
                 let previous = self
@@ -595,7 +609,7 @@ impl FilesApp {
             self.status = Some(String::from("No free name for new item"));
             return true;
         };
-        let visible = Layout::compute(env.content.w, env.content.h).visible_rows;
+        let visible = Layout::compute(env.content.w, env.content.h, &self.cols).visible_rows;
         let status = Some(format!("Created {}", name));
         match read_entries(&self.current) {
             Ok(entries) => {
@@ -821,7 +835,7 @@ fn paint_empty(
 
 impl App for FilesApp {
     fn paint(&self, canvas: &mut Canvas, content: ThemeRect, _env: &AppEnv) {
-        let layout = Layout::compute(content.w, content.h);
+        let layout = Layout::compute(content.w, content.h, &self.cols);
         let pal = &win95::WIN95_PALETTE;
 
         for (i, button) in layout.buttons.iter().enumerate() {
@@ -922,6 +936,16 @@ impl App for FilesApp {
                 let extra = offset_rect(content, extra_local);
                 win95::paint_header_cell(canvas, extra, "", false);
             }
+            let mut div_x = header.x as i64;
+            for i in 0..layout.columns.len() - 1 {
+                div_x += layout.columns[i].w as i64;
+                win95::paint_header_divider(
+                    canvas,
+                    header,
+                    div_x as i32,
+                    self.cols.highlighted() == Some(i),
+                );
+            }
         }
 
         let list = offset_rect(content, layout.list);
@@ -976,7 +1000,19 @@ impl App for FilesApp {
         if button != 0 {
             return false;
         }
-        let layout = Layout::compute(env.content.w, env.content.h);
+        let layout = Layout::compute(env.content.w, env.content.h, &self.cols);
+        if hit(layout.header, local_x, local_y)
+            && self.cols.press(
+                layout.list.w,
+                &COLUMN_WEIGHTS,
+                columns::MIN_COLUMN_W,
+                layout.header.x,
+                local_x,
+            )
+        {
+            self.last_click = None;
+            return true;
+        }
         for (i, button_rect) in layout.buttons.iter().enumerate() {
             if hit(*button_rect, local_x, local_y) {
                 self.last_click = None;
@@ -1031,6 +1067,66 @@ impl App for FilesApp {
         false
     }
 
+    fn pointer_motion(
+        &mut self,
+        local_x: i32,
+        local_y: i32,
+        env: &AppEnv,
+        _out: &mut Vec<AppAction>,
+    ) -> bool {
+        let layout = Layout::compute(env.content.w, env.content.h, &self.cols);
+        if self.cols.dragging() {
+            return self.cols.motion(
+                layout.list.w,
+                &COLUMN_WEIGHTS,
+                columns::MIN_COLUMN_W,
+                local_x,
+            );
+        }
+        let in_header = hit(layout.header, local_x, local_y);
+        self.cols.hover_update(
+            layout.list.w,
+            &COLUMN_WEIGHTS,
+            columns::MIN_COLUMN_W,
+            layout.header.x,
+            local_x,
+            in_header,
+        )
+    }
+
+    fn pointer_release(
+        &mut self,
+        _local_x: i32,
+        _local_y: i32,
+        _button: u8,
+        _env: &AppEnv,
+        _out: &mut Vec<AppAction>,
+    ) -> bool {
+        self.cols.release()
+    }
+
+    fn cursor_at(&self, local_x: i32, local_y: i32, env: &AppEnv) -> Option<u32> {
+        if self.cols.dragging() {
+            return Some(CURSOR_SHAPE_RESIZE_H);
+        }
+        let layout = Layout::compute(env.content.w, env.content.h, &self.cols);
+        if !hit(layout.header, local_x, local_y) {
+            return None;
+        }
+        let widths = [
+            layout.columns[0].w,
+            layout.columns[1].w,
+            layout.columns[2].w,
+        ];
+        columns::hit_divider(
+            &widths,
+            layout.header.x,
+            local_x,
+            columns::COLUMN_GRIP_TOLERANCE,
+        )
+        .map(|_| CURSOR_SHAPE_RESIZE_H)
+    }
+
     fn pointer_axis(
         &mut self,
         _local_x: i32,
@@ -1042,7 +1138,7 @@ impl App for FilesApp {
         if delta == 0 {
             return false;
         }
-        let layout = Layout::compute(env.content.w, env.content.h);
+        let layout = Layout::compute(env.content.w, env.content.h, &self.cols);
         let count = self.entries.len();
         let visible = layout.visible_rows;
         if count == 0 || visible == 0 {
@@ -1066,7 +1162,7 @@ impl App for FilesApp {
         if !key.pressed {
             return false;
         }
-        let layout = Layout::compute(env.content.w, env.content.h);
+        let layout = Layout::compute(env.content.w, env.content.h, &self.cols);
         let visible = layout.visible_rows;
         match key.code {
             0x148 => self.move_selection(-1, visible),
@@ -1107,7 +1203,7 @@ impl App for FilesApp {
             self.selected = None;
             changed = true;
         }
-        let visible = Layout::compute(env.content.w, env.content.h).visible_rows;
+        let visible = Layout::compute(env.content.w, env.content.h, &self.cols).visible_rows;
         let clamped =
             selection::clamp_scroll(self.scroll, self.selected, visible, self.entries.len());
         if clamped != self.scroll {

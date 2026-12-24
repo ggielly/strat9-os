@@ -67,6 +67,50 @@ impl ResizeEdges {
     }
 }
 
+/// Pointer shape implied by a set of resize edges.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ResizeCursor {
+    /// East/west edges: horizontal double arrow.
+    Horizontal,
+    /// North/south edges: vertical double arrow.
+    Vertical,
+    /// NW or SE corner: NW-SE diagonal double arrow.
+    Nwse,
+    /// NE or SW corner: NE-SW diagonal double arrow.
+    Nesw,
+}
+
+impl ResizeCursor {
+    /// Protocol `SET_CURSOR_SHAPE` value for this cursor (3..=6, matching
+    /// `vasistas_protocol::CURSOR_SHAPE_RESIZE_*` without depending on it).
+    pub const fn shape_id(self) -> u8 {
+        match self {
+            ResizeCursor::Horizontal => 3,
+            ResizeCursor::Vertical => 4,
+            ResizeCursor::Nwse => 5,
+            ResizeCursor::Nesw => 6,
+        }
+    }
+}
+
+/// Map an edge set onto its resize cursor, or `None` when no edge is active.
+pub fn cursor_for_edges(edges: ResizeEdges) -> Option<ResizeCursor> {
+    let horiz = edges.contains(ResizeEdges::E) || edges.contains(ResizeEdges::W);
+    let vert = edges.contains(ResizeEdges::N) || edges.contains(ResizeEdges::S);
+    match (horiz, vert) {
+        (false, false) => None,
+        (true, false) => Some(ResizeCursor::Horizontal),
+        (false, true) => Some(ResizeCursor::Vertical),
+        (true, true) => {
+            if edges.contains(ResizeEdges::NW) || edges.contains(ResizeEdges::SE) {
+                Some(ResizeCursor::Nwse)
+            } else {
+                Some(ResizeCursor::Nesw)
+            }
+        }
+    }
+}
+
 fn clamp_i32(v: i64) -> i32 {
     v.clamp(i32::MIN as i64, i32::MAX as i64) as i32
 }
@@ -205,6 +249,36 @@ mod tests {
 
     fn r(x: i32, y: i32, w: u32, h: u32) -> ThemeRect {
         ThemeRect { x, y, w, h }
+    }
+
+    #[test]
+    fn cursor_for_edges_maps_edges_and_corners() {
+        assert_eq!(cursor_for_edges(ResizeEdges::NONE), None);
+        assert_eq!(
+            cursor_for_edges(ResizeEdges::W),
+            Some(ResizeCursor::Horizontal)
+        );
+        assert_eq!(
+            cursor_for_edges(ResizeEdges::E),
+            Some(ResizeCursor::Horizontal)
+        );
+        assert_eq!(
+            cursor_for_edges(ResizeEdges::N),
+            Some(ResizeCursor::Vertical)
+        );
+        assert_eq!(
+            cursor_for_edges(ResizeEdges::S),
+            Some(ResizeCursor::Vertical)
+        );
+        assert_eq!(cursor_for_edges(ResizeEdges::NW), Some(ResizeCursor::Nwse));
+        assert_eq!(cursor_for_edges(ResizeEdges::SE), Some(ResizeCursor::Nwse));
+        assert_eq!(cursor_for_edges(ResizeEdges::NE), Some(ResizeCursor::Nesw));
+        assert_eq!(cursor_for_edges(ResizeEdges::SW), Some(ResizeCursor::Nesw));
+        // Protocol shape ids 3..=6.
+        assert_eq!(ResizeCursor::Horizontal.shape_id(), 3);
+        assert_eq!(ResizeCursor::Vertical.shape_id(), 4);
+        assert_eq!(ResizeCursor::Nwse.shape_id(), 5);
+        assert_eq!(ResizeCursor::Nesw.shape_id(), 6);
     }
 
     #[test]

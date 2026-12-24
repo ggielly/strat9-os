@@ -23,13 +23,14 @@
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
 
-use lucarne_core::{calc, editor::TextEdit, path, selection};
+use lucarne_core::{calc, columns, editor::TextEdit, path, selection};
 use lucarne_theme::{
     serenity::{Rect, Target as _},
     win95,
 };
+use vasistas_protocol::CURSOR_SHAPE_RESIZE_H;
 
-use super::{meta, App, AppAction, AppEnv, KeyEvent, WinKind};
+use super::{meta, App, AppAction, AppEnv, ColumnState, KeyEvent, WinKind};
 use crate::{desktop::Canvas, vfs};
 
 const MAX_QUERY: usize = 128;
@@ -50,6 +51,7 @@ const LIST_ROW_H: u32 = 18;
 const STATUS_H: u32 = 20;
 const SCROLLBAR_W: u32 = 16;
 const WHEEL_STEP: usize = 3;
+const COLUMN_WEIGHTS: [u32; 2] = [42, 58];
 
 const SKIP_DIRS: &[&str] = &["proc", "dev", "net", "srv", "bus", "thread", "sys"];
 const APPS: &[WinKind] = &[
@@ -122,7 +124,7 @@ impl Layout {
     }
 }
 
-fn layout(content: Rect, quick_rows: usize) -> Layout {
+fn layout(content: Rect, quick_rows: usize, cols: &ColumnState) -> Layout {
     let inner_w = content.w.saturating_sub((2 * PAD) as u32);
     let left = content.x + PAD;
     let right = left + inner_w as i32;
@@ -172,7 +174,9 @@ fn layout(content: Rect, quick_rows: usize) -> Layout {
         h: STATUS_H,
     };
     let header_y = y;
-    let name_w = (inner_w.saturating_mul(42) / 100).max(96).min(inner_w);
+    let mut col_w = [0u32; 2];
+    cols.fitted_into(inner_w, &COLUMN_WEIGHTS, columns::MIN_COLUMN_W, &mut col_w);
+    let name_w = col_w[0];
     let header_name = Rect {
         x: left,
         y: header_y,
@@ -182,7 +186,7 @@ fn layout(content: Rect, quick_rows: usize) -> Layout {
     let header_path = Rect {
         x: left + name_w as i32,
         y: header_y,
-        w: inner_w.saturating_sub(name_w),
+        w: col_w[1],
         h: HEADER_H,
     };
     let list_y = header_y + HEADER_H as i32 + 2;
@@ -413,6 +417,7 @@ struct SearchApp {
     searched: bool,
     query_dirty: bool,
     last_click: Option<(usize, u64)>,
+    cols: ColumnState,
 }
 
 impl SearchApp {
@@ -429,6 +434,7 @@ impl SearchApp {
             searched: false,
             query_dirty: false,
             last_click: None,
+            cols: ColumnState::new(),
         }
     }
 
@@ -598,7 +604,7 @@ impl SearchApp {
 
 impl App for SearchApp {
     fn paint(&self, canvas: &mut Canvas, content: Rect, _env: &AppEnv) {
-        let l = layout(content, self.quick.len());
+        let l = layout(content, self.quick.len(), &self.cols);
         let pal = &win95::WIN95_PALETTE;
         fill_clipped(canvas, l.query, l.query, win95::FIELD);
         win95::paint_bevel(canvas, l.query, false);
@@ -671,6 +677,14 @@ impl App for SearchApp {
 
         win95::paint_header_cell(canvas, l.header_name, "Name", false);
         win95::paint_header_cell(canvas, l.header_path, "Path", false);
+        let header = Rect {
+            x: l.header_name.x,
+            y: l.header_name.y,
+            w: l.header_name.w.saturating_add(l.header_path.w),
+            h: l.header_name.h,
+        };
+        let div_x = l.header_name.x + l.header_name.w as i32;
+        win95::paint_header_divider(canvas, header, div_x, self.cols.highlighted() == Some(0));
 
         let visible = l.visible_rows;
         let scroll = self.paint_scroll(visible);
@@ -752,7 +766,7 @@ impl App for SearchApp {
         if button != 0 {
             return false;
         }
-        let l = layout(env.content, self.quick.len());
+        let l = layout(env.content, self.quick.len(), &self.cols);
         let x = env.content.x + local_x;
         let y = env.content.y + local_y;
         if point_in(l.search_btn, x, y) {
@@ -761,6 +775,23 @@ impl App for SearchApp {
         }
         if point_in(l.clear_btn, x, y) {
             self.clear_all();
+            return true;
+        }
+        let header = Rect {
+            x: l.header_name.x,
+            y: l.header_name.y,
+            w: l.header_name.w.saturating_add(l.header_path.w),
+            h: l.header_name.h,
+        };
+        if point_in(header, x, y)
+            && self.cols.press(
+                header.w,
+                &COLUMN_WEIGHTS,
+                columns::MIN_COLUMN_W,
+                header.x,
+                x,
+            )
+        {
             return true;
         }
         if point_in(l.quick, x, y) {
@@ -815,6 +846,74 @@ impl App for SearchApp {
         false
     }
 
+    fn pointer_motion(
+        &mut self,
+        local_x: i32,
+        local_y: i32,
+        env: &AppEnv,
+        _out: &mut Vec<AppAction>,
+    ) -> bool {
+        let l = layout(env.content, self.quick.len(), &self.cols);
+        if self.cols.dragging() {
+            let x = env.content.x + local_x;
+            return self.cols.motion(
+                l.header_name.w.saturating_add(l.header_path.w),
+                &COLUMN_WEIGHTS,
+                columns::MIN_COLUMN_W,
+                x,
+            );
+        }
+        let x = env.content.x + local_x;
+        let y = env.content.y + local_y;
+        let header = Rect {
+            x: l.header_name.x,
+            y: l.header_name.y,
+            w: l.header_name.w.saturating_add(l.header_path.w),
+            h: l.header_name.h,
+        };
+        let in_header = point_in(header, x, y);
+        self.cols.hover_update(
+            header.w,
+            &COLUMN_WEIGHTS,
+            columns::MIN_COLUMN_W,
+            header.x,
+            x,
+            in_header,
+        )
+    }
+
+    fn pointer_release(
+        &mut self,
+        _local_x: i32,
+        _local_y: i32,
+        _button: u8,
+        _env: &AppEnv,
+        _out: &mut Vec<AppAction>,
+    ) -> bool {
+        self.cols.release()
+    }
+
+    fn cursor_at(&self, local_x: i32, local_y: i32, env: &AppEnv) -> Option<u32> {
+        if self.cols.dragging() {
+            return Some(CURSOR_SHAPE_RESIZE_H);
+        }
+        let l = layout(env.content, self.quick.len(), &self.cols);
+        let x = env.content.x + local_x;
+        let y = env.content.y + local_y;
+        let header = Rect {
+            x: l.header_name.x,
+            y: l.header_name.y,
+            w: l.header_name.w.saturating_add(l.header_path.w),
+            h: l.header_name.h,
+        };
+        if !point_in(header, x, y) {
+            return None;
+        }
+        let widths = [l.header_name.w, l.header_path.w];
+        columns::hit_divider(&widths, header.x, x, columns::COLUMN_GRIP_TOLERANCE)
+            .map(|_| CURSOR_SHAPE_RESIZE_H)
+    }
+
     fn pointer_axis(
         &mut self,
         _local_x: i32,
@@ -826,7 +925,7 @@ impl App for SearchApp {
         if delta == 0 || self.results.is_empty() {
             return false;
         }
-        let l = layout(env.content, self.quick.len());
+        let l = layout(env.content, self.quick.len(), &self.cols);
         if l.visible_rows == 0 {
             return false;
         }
@@ -849,7 +948,7 @@ impl App for SearchApp {
         if !key.pressed {
             return false;
         }
-        let l = layout(env.content, self.quick.len());
+        let l = layout(env.content, self.quick.len(), &self.cols);
         let visible = l.visible_rows;
         let total = self.quick.len() + self.results.len();
         if key.code == 0x153 {

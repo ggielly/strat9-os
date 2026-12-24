@@ -42,7 +42,7 @@ use lucarne_theme::{
 };
 use strat9_syscall::{call, data::TimeSpec, CLOCK_MONOTONIC, CLOCK_REALTIME};
 use terminal_core::TerminalCore;
-use vasistas_protocol::Rect;
+use vasistas_protocol::{Rect, CURSOR_SHAPE_DEFAULT};
 
 use crate::{
     apps::{
@@ -1570,6 +1570,15 @@ impl Desktop {
         if index >= DESKTOPS || index == self.active_workspace {
             return dmg;
         }
+        // Cancel any captured app press (column drag) on the old desktop so
+        // the app does not keep a stale drag when it is shown again.
+        if let Some(button) = self.app_pointer_button.take() {
+            let px = self.pointer_x;
+            let py = self.pointer_y;
+            self.deliver_to_focused(&mut dmg, |app, env, out| {
+                app.pointer_release(px - env.content.x, py - env.content.y, button, env, out)
+            });
+        }
         self.switch_workspace_inner(index);
         dmg.set_full();
         dmg
@@ -1691,6 +1700,7 @@ impl Desktop {
         self.drag = None;
         self.dropdown = None;
         self.last_title_click = None;
+        self.app_pointer_button = None;
         let old = self.workspaces[ws].wins[index].damage_rect(self.theme);
         {
             let win = &mut self.workspaces[ws].wins[index];
@@ -1736,6 +1746,99 @@ impl Desktop {
             w,
             h,
         }
+    }
+
+    /// Pointer shape (`CURSOR_SHAPE_*`) that should be shown at surface
+    /// coordinates `(px, py)`.
+    ///
+    /// Priority: active window resize drag, then outer window resize
+    /// edges/corner grip (topmost non-minimized window, non-maximized), then
+    /// the focused app's own divider hit/drag, else the default arrow. Menus
+    /// and popups always report the default shape.
+    pub fn cursor_shape(&self, px: i32, py: i32) -> u32 {
+        if let Some(drag) = self.drag {
+            if drag.kind == DragKind::Resize {
+                return resize::cursor_for_edges(drag.edges)
+                    .map_or(CURSOR_SHAPE_DEFAULT, |c| c.shape_id() as u32);
+            }
+            return CURSOR_SHAPE_DEFAULT;
+        }
+        if self.popup_open() {
+            return CURSOR_SHAPE_DEFAULT;
+        }
+        let panel_y = self.screen_h.saturating_sub(panel_h(self.theme)) as i32;
+        if py >= panel_y {
+            return CURSOR_SHAPE_DEFAULT;
+        }
+        let ws = self.active_workspace;
+        for win in self.workspaces[ws].wins.iter().rev() {
+            if win.minimized {
+                continue;
+            }
+            let frame = win.frame();
+            if win.maximized {
+                if point_in(frame, px, py) {
+                    break;
+                }
+                continue;
+            }
+            let margin = resize_margin(self.theme);
+            let mut edges = resize::hit_edges(frame, px, py, margin);
+            if edges.empty() {
+                let grip_size = resize_grip(self.theme).max(0) as u32;
+                let grip = ThemeRect {
+                    x: frame.x + frame.w as i32 - grip_size as i32,
+                    y: frame.y + frame.h as i32 - grip_size as i32,
+                    w: grip_size,
+                    h: grip_size,
+                };
+                if point_in(grip, px, py) {
+                    edges = ResizeEdges::SE;
+                }
+            }
+            if !edges.empty() {
+                return resize::cursor_for_edges(edges)
+                    .map_or(CURSOR_SHAPE_DEFAULT, |c| c.shape_id() as u32);
+            }
+            if point_in(frame, px, py) {
+                break;
+            }
+        }
+        if let Some(shape) = self.focused_app_cursor(px, py) {
+            return shape;
+        }
+        CURSOR_SHAPE_DEFAULT
+    }
+
+    /// Ask the focused app for its pointer shape. Hover queries are ignored
+    /// when another window covers the focused window at `(px, py)`; while a
+    /// button press is captured (column drag), the app is queried even when
+    /// the pointer left its content.
+    fn focused_app_cursor(&self, px: i32, py: i32) -> Option<u32> {
+        let ws = self.active_workspace;
+        let index = self.focus?;
+        let win = self.workspaces[ws].wins.get(index)?;
+        if win.minimized {
+            return None;
+        }
+        let app = win.app.as_deref()?;
+        let content = win.content(self.theme);
+        let over = point_in(content, px, py) && self.window_at(px, py) == Some(index);
+        if !over && self.app_pointer_button.is_none() {
+            return None;
+        }
+        let env = AppEnv {
+            now_ns: self.now_ns,
+            content,
+            output_w: self.screen_w,
+            output_h: self.screen_h,
+            config: &self.config,
+            theme: self.theme,
+            notifications: &self.notifications,
+            events: &self.events,
+            trash: &self.trash,
+        };
+        app.cursor_at(px - content.x, py - content.y, &env)
     }
 
     /// Handle a pointer button press at surface coordinates. `button` is 0
@@ -2425,21 +2528,15 @@ impl Desktop {
             return dmg;
         }
 
-        // Hover motion to the focused app while inside its content and no
-        // popup is capturing the pointer.
+        // Hover motion to the focused app while no popup is capturing the
+        // pointer. Delivered even outside the content so hover highlights
+        // clear and a captured drag (e.g. a column divider) follows the
+        // pointer until release; apps bounds-check their own coordinates.
         if !self.popup_open() {
             if let Some(index) = self.focused_app_index() {
-                let content = self.workspaces[self.active_workspace]
-                    .wins
-                    .get(index)
-                    .map(|w| w.content(self.theme));
-                if let Some(content) = content {
-                    if point_in(content, px, py) {
-                        self.deliver_to_app(index, &mut dmg, |app, env, out| {
-                            app.pointer_motion(px - env.content.x, py - env.content.y, env, out)
-                        });
-                    }
-                }
+                self.deliver_to_app(index, &mut dmg, |app, env, out| {
+                    app.pointer_motion(px - env.content.x, py - env.content.y, env, out)
+                });
             }
         }
         dmg
@@ -2829,6 +2926,19 @@ impl Desktop {
                         }
                         ConfigChange::SetTheme(theme) => {
                             if self.theme != theme {
+                                if let Some(button) = self.app_pointer_button.take() {
+                                    let px = self.pointer_x;
+                                    let py = self.pointer_y;
+                                    self.deliver_to_focused(dmg, |app, env, out| {
+                                        app.pointer_release(
+                                            px - env.content.x,
+                                            py - env.content.y,
+                                            button,
+                                            env,
+                                            out,
+                                        )
+                                    });
+                                }
                                 self.theme = theme;
                                 self.start_menu_scroll = 0;
                                 self.context_menu = None;

@@ -49,8 +49,8 @@ use strat9_syscall::{call, data::TimeSpec, CLOCK_MONOTONIC};
 use terminal_core::TerminalCore;
 use vasistas_client::{Buffer, Client, Event};
 use vasistas_protocol::{
-    Rect, INPUT_EVENT_KEY, INPUT_EVENT_POINTER_AXIS, INPUT_EVENT_POINTER_BUTTON,
-    INPUT_EVENT_POINTER_MOTION, INPUT_FLAG_ABSOLUTE,
+    Rect, CURSOR_SHAPE_DEFAULT, INPUT_EVENT_KEY, INPUT_EVENT_POINTER_AXIS,
+    INPUT_EVENT_POINTER_BUTTON, INPUT_EVENT_POINTER_MOTION, INPUT_FLAG_ABSOLUTE,
 };
 
 mod apps;
@@ -79,6 +79,23 @@ const TERM_BANNER: &[u8] = b"\n\
 enum Screen {
     Login(Login),
     Desktop(Desktop),
+}
+
+/// Desired pointer shape for the current screen and pointer position.
+fn desired_cursor(screen: &Screen, pointer: (i32, i32)) -> u32 {
+    match screen {
+        Screen::Login(_) => CURSOR_SHAPE_DEFAULT,
+        Screen::Desktop(desktop) => desktop.cursor_shape(pointer.0, pointer.1),
+    }
+}
+
+/// Send a fire-and-forget `SET_CURSOR_SHAPE` only when the shape changed.
+fn sync_cursor(client: &mut Client, screen: &Screen, pointer: (i32, i32), current: &mut u32) {
+    let shape = desired_cursor(screen, pointer);
+    if shape != *current {
+        let _ = client.set_cursor_shape(shape);
+        *current = shape;
+    }
 }
 
 /// One full blink period (cursor on + off) spans two recv timeouts.
@@ -515,6 +532,7 @@ pub extern "C" fn _start() -> ! {
     };
     let mut surface_focused = true;
     let mut cursor_visible = true;
+    let mut cursor_shape = CURSOR_SHAPE_DEFAULT;
     let mut pointer = (0i32, 0i32);
     let mut pending = [0u8; PENDING_MAX];
     let mut pending_len = 0usize;
@@ -682,6 +700,7 @@ pub extern "C" fn _start() -> ! {
                             clock,
                         );
                         stage.present(&mut client, surface, &[], true);
+                        sync_cursor(&mut client, &screen, pointer, &mut cursor_shape);
                         log(b"[lucarne] desktop up\n");
                         continue;
                     }
@@ -710,9 +729,12 @@ pub extern "C" fn _start() -> ! {
                             clock,
                         );
                         stage.present(&mut client, surface, &[], true);
+                        sync_cursor(&mut client, &screen, pointer, &mut cursor_shape);
                         log(b"[lucarne] logged out\n");
                         continue;
                     }
+
+                    sync_cursor(&mut client, &screen, pointer, &mut cursor_shape);
 
                     clock_ok = refresh_clock(
                         &screen,
@@ -767,6 +789,7 @@ pub extern "C" fn _start() -> ! {
                     Screen::Desktop(desktop) => desktop.tick(now_monotonic_ns()),
                     Screen::Login(_) => Damage::new(surf_w, surf_h),
                 };
+                sync_cursor(&mut client, &screen, pointer, &mut cursor_shape);
                 if stage.stale || clock_changed {
                     let cursor_on =
                         cursor_visible && surface_focused && desktop_terminal_focused(&screen);
