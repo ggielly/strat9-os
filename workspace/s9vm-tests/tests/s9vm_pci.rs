@@ -388,6 +388,71 @@ fn msi_and_msix_are_discovered_without_enabling() {
 }
 
 #[test]
+fn msix_table_enable_masking_and_pending_delivery() {
+    let (mut bridge, address) = virtio_bridge(virtio_device_type::CONSOLE);
+    program_bar(&mut bridge, address, 0x2_0000);
+    let base = 0x2_0000u64;
+    let cap = bridge
+        .function(address)
+        .unwrap()
+        .msix_capability()
+        .expect("MSI-X capability")
+        .config_offset as u16;
+    let table_base = base + u64::from(pci::virtio_window::MSIX_TABLE);
+    let pba_base = base + u64::from(pci::virtio_window::MSIX_PBA);
+    // Vector 1: masked at first, address/data directed at one APIC.
+    assert!(bridge.mmio_write(table_base + 16, 4, 0xFEE0_1000));
+    assert!(bridge.mmio_write(table_base + 20, 4, 0));
+    assert!(bridge.mmio_write(table_base + 24, 4, 0x25));
+    assert!(bridge.mmio_write(table_base + 28, 4, 1));
+    assert_eq!(bridge.mmio_read(table_base + 24, 4), Some(0x25));
+    assert_eq!(bridge.mmio_read(table_base + 28, 4), Some(1));
+    // Table/PBA offset registers are read-only.
+    assert!(!bridge.config_write(address, cap + 4, 4, 0x1000));
+    // Enable MSI-X: bit 15, table size bits (2) preserved.
+    assert!(bridge.config_write(address, cap + 2, 2, u32::from(pci::msix_control::ENABLE)));
+    assert_eq!(
+        bridge.config_read(address, cap + 2, 2),
+        Some(0x8002),
+        "the enable bit is writable, table size bits stay read-only"
+    );
+    // Program queue 0 with MSI-X vector 1 and notify.
+    assert!(bridge.mmio_write(base + 0x18, 2, 8));
+    assert!(bridge.mmio_write(base + 0x1A, 2, 1));
+    assert!(bridge.mmio_write(base + 0x20, 4, 0x2000));
+    assert!(bridge.mmio_write(base + 0x28, 4, 0x3000));
+    assert!(bridge.mmio_write(base + 0x30, 4, 0x4000));
+    assert!(bridge.mmio_write(base + 0x1C, 2, 1));
+    let off = bridge.mmio_read(base + 0x1E, 2).unwrap();
+    let notify = base + u64::from(pci::virtio_window::NOTIFY) + u64::from(off) * 2;
+    assert!(bridge.mmio_write(notify, 2, 0));
+    // Vector 1 is masked: the interrupt is pending, no message yet.
+    assert!(bridge.take_pending_msi().is_empty());
+    assert_eq!(bridge.mmio_read(pba_base, 4), Some(0x2));
+    // Unmasking the vector flushes the pending bit into a message.
+    assert!(bridge.mmio_write(table_base + 28, 4, 0));
+    assert_eq!(bridge.take_pending_msi(), alloc::vec![(0xFEE0_1000, 0x25)]);
+    assert_eq!(bridge.mmio_read(pba_base, 4), Some(0));
+    // Unmasked and enabled: the next notify raises the message immediately.
+    assert!(bridge.mmio_write(notify, 2, 0));
+    assert_eq!(bridge.take_pending_msi(), alloc::vec![(0xFEE0_1000, 0x25)]);
+    // Function mask suppresses delivery and sets the pending bit again.
+    assert!(bridge.config_write(
+        address,
+        cap + 2,
+        2,
+        u32::from(pci::msix_control::ENABLE | pci::msix_control::FUNCTION_MASK)
+    ));
+    assert!(bridge.mmio_write(notify, 2, 0));
+    assert!(bridge.take_pending_msi().is_empty());
+    assert_eq!(bridge.mmio_read(pba_base, 4), Some(0x2));
+    // Clearing the function mask releases the pending message.
+    assert!(bridge.config_write(address, cap + 2, 2, u32::from(pci::msix_control::ENABLE)));
+    assert_eq!(bridge.take_pending_msi(), alloc::vec![(0xFEE0_1000, 0x25)]);
+    assert_eq!(bridge.mmio_read(pba_base, 4), Some(0));
+}
+
+#[test]
 fn virtio_device_features_are_advertised() {
     let (bridge, address) = virtio_bridge(virtio_device_type::CONSOLE);
     let device = bridge.virtio(address).unwrap();
