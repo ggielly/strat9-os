@@ -1450,6 +1450,14 @@ pub fn load_module(world_id: u64, caps: &HwCaps, gpa: u64, bytes: &[u8]) -> Resu
     world.memory = Some(memory);
     world.record.mapped_pages = pages;
     world.memory_generation = world.memory_generation.saturating_add(1);
+    // The mappings of the world changed: every vCPU that already has a
+    // hardware context must drop its cached translations before its next
+    // entry.
+    for slot in world.vcpus.iter_mut() {
+        if let Some(hardware) = slot.hardware.as_mut() {
+            hardware.flush_second_level();
+        }
+    }
     world.modules.push(GuestModule { base: gpa, len });
     let module_count = world.modules.len();
     drop(worlds);
@@ -1876,7 +1884,12 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
         // and no other task can enter it while `run_in_flight` is set.
         unsafe {
             if caps.invept {
-                crate::s9vm::control::invalidate_second_level(hardware.second_level_pointer());
+                let pending = hardware.take_second_level_flush();
+                if pending || !hardware.tags_translations() {
+                    crate::s9vm::control::invalidate_second_level(
+                        hardware.second_level_pointer(),
+                    );
+                }
             }
             if let Err(error) = hardware.clear() {
                 result = Err(RunError::Hardware(error));
@@ -2271,7 +2284,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
         }
     }
 
-    if caps.invept {
+    if caps.invept && !hardware.tags_translations() {
         unsafe {
             crate::s9vm::control::invalidate_second_level(hardware.second_level_pointer());
         }
@@ -2369,18 +2382,34 @@ fn prepare_run_devices<V: VcpuOps>(
         runtime_guard.machine.push_network_frame(frame);
     }
 
-    // `service_devices` takes a contiguous slice. Keep all APIC locks held from
-    // snapshot through write-back so an external injection cannot be lost.
-    let mut guards = lock_apics(apics);
-    let mut copies: Vec<LocalApic> = guards.iter().map(|guard| **guard).collect();
-    // SAFETY: control block loaded, guest inactive, all APICs locked.
+    // Service the device queues first: pending input/frames may raise a new
+    // device interrupt line.
+    // SAFETY: control block loaded, guest inactive.
     unsafe {
+        runtime_guard.machine.service_device_queues(hardware);
+    }
+    if runtime_guard
+        .machine
+        .devices()
+        .any_interrupt_line_asserted()
+    {
+        // Take every APIC, in stable order, from snapshot through write-back
+        // so an external injection cannot be lost.
+        let mut guards = lock_apics(apics);
+        let mut copies: Vec<LocalApic> = guards.iter().map(|guard| **guard).collect();
         runtime_guard
             .machine
-            .service_devices(hardware, &mut copies, current_apic);
-    }
-    for (guard, copy) in guards.iter_mut().zip(copies) {
-        **guard = copy;
+            .sync_device_interrupts(&mut copies, current_apic);
+        for (guard, copy) in guards.iter_mut().zip(copies) {
+            **guard = copy;
+        }
+    } else {
+        // No line is asserted: lowering the lines cannot inject anything, so
+        // the APICs need not be locked or copied at all.
+        let mut empty: [LocalApic; 0] = [];
+        runtime_guard
+            .machine
+            .sync_device_interrupts(&mut empty, current_apic);
     }
 }
 

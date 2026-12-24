@@ -41,11 +41,12 @@ use guest::{
 };
 use svm_caps::EFER_SVME;
 use svm_state::{
-    ar_to_attrib, attrib_to_ar, configure_base_controls, load_guest_state, msrpm_allow, msrpm_bits,
-    run_bound_satisfied, set_interrupt_window, store_guest_state, v_intr, validate_xcr0,
-    validate_xsetbv, BASE_INTERCEPT3, DEFAULT_PAT, MSRPM_BYTES,
+    ar_to_attrib, attrib_to_ar, configure_base_controls, configure_pause_filter,
+    load_guest_state, msrpm_allow, msrpm_bits, run_bound_satisfied, set_interrupt_window,
+    store_guest_state, v_intr, validate_xcr0, validate_xsetbv, BASE_INTERCEPT3, DEFAULT_PAT,
+    MSRPM_BYTES, PAUSE_FILTER_COUNT_DEFAULT, PAUSE_FILTER_THRESHOLD_DEFAULT,
 };
-use svm_vmcb::{ctl, intercept3, intercept4, intercept_cr, save, Vmcb};
+use svm_vmcb::{clean, ctl, intercept3, intercept4, intercept_cr, save, Vmcb, CLEAN_STABLE};
 
 #[test]
 fn access_rights_round_trip_through_attrib() {
@@ -386,6 +387,57 @@ fn msr_policy_hides_the_amd_platform_range() {
     for msr in [0xC001_0114u32, 0xC001_0117, 0xC001_0118, 0xC001_0010] {
         assert!(read_intercepted(&map, msr), "rdmsr {msr:#x} must exit");
     }
+}
+
+#[test]
+fn clean_bits_cover_only_the_creation_time_state() {
+    // The stable groups must not include any group whose fields are rewritten
+    // at run time (guest state, injections, interrupt window, NPT gPAT).
+    for runtime_group in [
+        clean::INTERCEPTS,
+        clean::INTR,
+        clean::NPT,
+        clean::CR,
+        clean::DR,
+        clean::DT,
+        clean::SEG,
+        clean::CR2,
+        clean::LBR,
+        clean::AVIC,
+    ] {
+        assert_eq!(CLEAN_STABLE & runtime_group, 0);
+    }
+    assert_eq!(CLEAN_STABLE, clean::PERM_MAP | clean::ASID);
+}
+
+#[test]
+fn pause_filter_sets_intercept_and_defaults() {
+    let mut vmcb = Vmcb::new();
+    vmcb.write32(ctl::CLEAN, 0xFFFF_FFFF);
+    configure_pause_filter(&mut vmcb, true, true);
+    assert_ne!(vmcb.read32(ctl::INTERCEPT3) & intercept3::PAUSE, 0);
+    assert_eq!(
+        vmcb.read16(ctl::PAUSE_FILTER_COUNT),
+        PAUSE_FILTER_COUNT_DEFAULT
+    );
+    assert_eq!(
+        vmcb.read16(ctl::PAUSE_FILTER_THRESHOLD),
+        PAUSE_FILTER_THRESHOLD_DEFAULT
+    );
+    assert_eq!(vmcb.read32(ctl::CLEAN), 0, "intercepts must be reloaded");
+
+    // Without the advanced feature, the threshold field stays untouched.
+    let mut basic = Vmcb::new();
+    basic.write16(ctl::PAUSE_FILTER_THRESHOLD, 0x1234);
+    configure_pause_filter(&mut basic, true, false);
+    assert_ne!(basic.read32(ctl::INTERCEPT3) & intercept3::PAUSE, 0);
+    assert_eq!(basic.read16(ctl::PAUSE_FILTER_THRESHOLD), 0x1234);
+
+    // Disabled filter leaves the VMCB alone.
+    let mut untouched = Vmcb::new();
+    configure_pause_filter(&mut untouched, false, true);
+    assert_eq!(untouched.read32(ctl::INTERCEPT3) & intercept3::PAUSE, 0);
+    assert_eq!(untouched.read16(ctl::PAUSE_FILTER_COUNT), 0);
 }
 
 #[test]

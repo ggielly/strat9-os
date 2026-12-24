@@ -319,12 +319,7 @@ impl Machine {
     ///
     /// # Safety
     /// The control block must be loaded and the guest must not be running.
-    pub unsafe fn service_devices<V: VcpuOps>(
-        &mut self,
-        vcpu: &mut V,
-        apics: &mut [LocalApic],
-        current_apic: usize,
-    ) {
+    pub unsafe fn service_device_queues<V: VcpuOps>(&mut self, vcpu: &mut V) {
         let Self {
             devices,
             memory,
@@ -341,10 +336,25 @@ impl Machine {
         devices.blk.service_requests(&mut view);
         devices.net.service_rx(&mut view);
         devices.net.service_tx(&mut view);
+    }
+
+    /// Routes the device interrupt lines to the local APICs.
+    pub fn sync_device_interrupts(&mut self, apics: &mut [LocalApic], current_apic: usize) {
         // RX/TX used entries and level-triggered chipset devices update every
         // vCPU through the I/O APIC; legacy/PIC delivery also targets the
         // currently entering vCPU.
-        devices.sync_interrupt_lines(apics, current_apic);
+        self.devices.sync_interrupt_lines(apics, current_apic);
+    }
+
+    pub unsafe fn service_devices<V: VcpuOps>(
+        &mut self,
+        vcpu: &mut V,
+        apics: &mut [LocalApic],
+        current_apic: usize,
+    ) {
+        // SAFETY: forwarded from the caller.
+        unsafe { self.service_device_queues(vcpu) };
+        self.sync_device_interrupts(apics, current_apic);
     }
 
     /// Tries to consume an exit by replaying the faulting instruction against
