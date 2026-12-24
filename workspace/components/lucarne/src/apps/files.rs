@@ -197,7 +197,11 @@ fn read_entries(dir: &str) -> Result<Vec<Entry>, String> {
     let mut entries = Vec::with_capacity(raw.len());
     for item in raw {
         let full = path::join(dir, &item.name);
-        let size = vfs::stat(&full).map(|st| st.st_size).unwrap_or(0);
+        let size = if item.is_dir {
+            0
+        } else {
+            vfs::stat(&full).map(|st| st.st_size).unwrap_or(0)
+        };
         entries.push(Entry {
             name: item.name,
             is_dir: item.is_dir,
