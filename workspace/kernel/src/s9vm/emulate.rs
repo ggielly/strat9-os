@@ -1899,7 +1899,7 @@ fn handle_mmio_exit(
     let Some(page) = device_page(gpa) else {
         // A PCI function BAR is not a fixed device page: resolve the translated
         // guest-physical address through the bridge's live placement map.
-        if !serve_pci_mmio(devices, guest, &access, gpa) {
+        if !serve_pci_mmio(devices, apic, guest, &access, gpa) {
             return Ok(false);
         }
         guest.set_rip(access.next_rip);
@@ -1964,6 +1964,7 @@ fn serve_hpet(
 /// outside the modeled subset (the exit is reported to policy).
 fn serve_pci_mmio(
     devices: &mut Devices,
+    apic: &mut LocalApic,
     guest: &mut dyn GuestContext,
     access: &MemoryAccess,
     gpa: u64,
@@ -1975,7 +1976,13 @@ fn serve_pci_mmio(
         let value = access
             .immediate
             .unwrap_or_else(|| guest.gpr(access.register)) as u32;
-        devices.pci.mmio_write(gpa, access.size, value)
+        let handled = devices.pci.mmio_write(gpa, access.size, value);
+        if handled {
+            for (address, data) in devices.pci.take_pending_msi() {
+                deliver_msi(apic, address, data);
+            }
+        }
+        handled
     } else {
         let Some(value) = devices.pci.mmio_read(gpa, access.size) else {
             return false;
