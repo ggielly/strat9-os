@@ -752,6 +752,19 @@ pub fn draw_text_aa<T: Target + ?Sized>(
     }
 }
 
+/// Draw `text` clipped to `clip`; an alias of [`draw_text_aa`] that spells the
+/// clipping contract out at the call site.
+pub fn draw_text_aa_clipped<T: Target + ?Sized>(
+    t: &mut T,
+    x: i32,
+    y: i32,
+    text: &str,
+    color: u32,
+    clip: Rect,
+) {
+    draw_text_aa(t, x, y, text, color, clip);
+}
+
 /// Bold variant of [`draw_text_aa`] (titles, banner).
 pub fn draw_text_aa_bold<T: Target + ?Sized>(
     t: &mut T,
@@ -888,6 +901,24 @@ pub enum WindowIcon {
     Settings,
     Help,
     Generic,
+    Notepad,
+    Calculator,
+    Search,
+    TaskManager,
+    ImageViewer,
+    MediaPlayer,
+    DiskMap,
+    Shortcuts,
+    Notifications,
+    DeviceManager,
+    EventViewer,
+    DiskManagement,
+    ConfigEditor,
+    Maintenance,
+    Folder,
+    TextFile,
+    ImageFile,
+    Drive,
 }
 
 fn icon16(icon: WindowIcon) -> &'static [u8; 1024] {
@@ -898,6 +929,24 @@ fn icon16(icon: WindowIcon) -> &'static [u8; 1024] {
         WindowIcon::Settings => win95_assets::SETTINGS16,
         WindowIcon::Help => win95_assets::HELP16,
         WindowIcon::Generic => win95_assets::GENERIC16,
+        WindowIcon::Notepad => win95_assets::NOTEPAD16,
+        WindowIcon::Calculator => win95_assets::CALCULATOR16,
+        WindowIcon::Search => win95_assets::SEARCH16,
+        WindowIcon::TaskManager => win95_assets::TASK_MANAGER16,
+        WindowIcon::ImageViewer => win95_assets::IMAGE_VIEWER16,
+        WindowIcon::MediaPlayer => win95_assets::MEDIA_PLAYER16,
+        WindowIcon::DiskMap => win95_assets::DISK_MAP16,
+        WindowIcon::Shortcuts => win95_assets::SHORTCUTS16,
+        WindowIcon::Notifications => win95_assets::NOTIFICATIONS16,
+        WindowIcon::DeviceManager => win95_assets::DEVICE_MANAGER16,
+        WindowIcon::EventViewer => win95_assets::EVENT_VIEWER16,
+        WindowIcon::DiskManagement => win95_assets::DISK_MANAGEMENT16,
+        WindowIcon::ConfigEditor => win95_assets::CONFIG_EDITOR16,
+        WindowIcon::Maintenance => win95_assets::MAINTENANCE16,
+        WindowIcon::Folder => win95_assets::FOLDER16,
+        WindowIcon::TextFile => win95_assets::TEXT_FILE16,
+        WindowIcon::ImageFile => win95_assets::IMAGE_FILE16,
+        WindowIcon::Drive => win95_assets::DRIVE16,
     }
 }
 
@@ -909,7 +958,37 @@ fn icon32(icon: WindowIcon) -> &'static [u8; 4096] {
         WindowIcon::Settings => win95_assets::SETTINGS32,
         WindowIcon::Help => win95_assets::HELP32,
         WindowIcon::Generic => win95_assets::GENERIC32,
+        WindowIcon::Notepad => win95_assets::NOTEPAD32,
+        WindowIcon::Calculator => win95_assets::CALCULATOR32,
+        WindowIcon::Search => win95_assets::SEARCH32,
+        WindowIcon::TaskManager => win95_assets::TASK_MANAGER32,
+        WindowIcon::ImageViewer => win95_assets::IMAGE_VIEWER32,
+        WindowIcon::MediaPlayer => win95_assets::MEDIA_PLAYER32,
+        WindowIcon::DiskMap => win95_assets::DISK_MAP32,
+        WindowIcon::Shortcuts => win95_assets::SHORTCUTS32,
+        WindowIcon::Notifications => win95_assets::NOTIFICATIONS32,
+        WindowIcon::DeviceManager => win95_assets::DEVICE_MANAGER32,
+        WindowIcon::EventViewer => win95_assets::EVENT_VIEWER32,
+        WindowIcon::DiskManagement => win95_assets::DISK_MANAGEMENT32,
+        WindowIcon::ConfigEditor => win95_assets::CONFIG_EDITOR32,
+        WindowIcon::Maintenance => win95_assets::MAINTENANCE32,
+        WindowIcon::Folder => win95_assets::FOLDER32,
+        WindowIcon::TextFile => win95_assets::TEXT_FILE32,
+        WindowIcon::ImageFile => win95_assets::IMAGE_FILE32,
+        WindowIcon::Drive => win95_assets::DRIVE32,
     }
+}
+
+/// Paint a 16x16 icon with its top-left corner at `(x, y)`, source-over and
+/// clipped to the target bounds.
+pub fn paint_icon16<T: Target + ?Sized>(t: &mut T, x: i32, y: i32, icon: WindowIcon) {
+    draw_icon16(t, x, y, icon16(icon));
+}
+
+/// Paint a 32x32 icon with its top-left corner at `(x, y)`, source-over and
+/// clipped to the target bounds.
+pub fn paint_icon32<T: Target + ?Sized>(t: &mut T, x: i32, y: i32, icon: WindowIcon) {
+    draw_icon32(t, x, y, icon);
 }
 
 /// Source-over a 16x16 window icon at `rect`.
@@ -1479,6 +1558,441 @@ pub fn paint_tooltip<T: Target + ?Sized>(t: &mut T, rect: Rect, text: &str) {
     );
     let ty = rect.y + ((rect.h as i64 - font_line_height() as i64) / 2) as i32;
     draw_text_aa(t, rect.x + 3, ty, text, WINDOW_TEXT, rect);
+}
+
+// ---------------------------------------------------------------------------
+// Reusable widget primitives (menu, button, list row, header, tab, status,
+// group box, settings card)
+// ---------------------------------------------------------------------------
+
+/// One row of a generic popup menu.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct MenuItem {
+    pub label: &'static str,
+    pub enabled: bool,
+    pub separator: bool,
+    pub checked: bool,
+}
+
+/// Height of a normal popup-menu row.
+pub const MENU_ROW_H: u32 = 20;
+/// Height of a separator row.
+pub const MENU_SEP_H: u32 = 8;
+const MENU_PAD: u32 = 2;
+const MENU_CHECK_W: i64 = 18;
+
+fn menu_item_height(item: &MenuItem) -> u32 {
+    if item.separator {
+        MENU_SEP_H
+    } else {
+        MENU_ROW_H
+    }
+}
+
+/// Total height of a popup menu for `items`, including its 2px padding.
+pub fn menu_height(items: &[MenuItem]) -> u32 {
+    items.iter().fold(2 * MENU_PAD, |acc, item| {
+        acc.saturating_add(menu_item_height(item))
+    })
+}
+
+/// Place a popup menu near `(anchor_x, anchor_y)` so it is fully inside
+/// `screen`, shifting left and/or up when it would overflow. Returns `None`
+/// when the menu cannot fit (zero width or larger than the screen).
+pub fn menu_rect(
+    anchor_x: i32,
+    anchor_y: i32,
+    width: u32,
+    items: &[MenuItem],
+    screen: Rect,
+) -> Option<Rect> {
+    let h = menu_height(items);
+    if width == 0 || screen.w == 0 || screen.h == 0 || width > screen.w || h > screen.h {
+        return None;
+    }
+    let sx0 = screen.x as i64;
+    let sy0 = screen.y as i64;
+    let sx1 = sx0 + screen.w as i64;
+    let sy1 = sy0 + screen.h as i64;
+    let mut x = anchor_x as i64;
+    let mut y = anchor_y as i64;
+    if x + width as i64 > sx1 {
+        x = sx1 - width as i64;
+    }
+    if y + h as i64 > sy1 {
+        y = sy1 - h as i64;
+    }
+    if x < sx0 {
+        x = sx0;
+    }
+    if y < sy0 {
+        y = sy0;
+    }
+    Some(Rect {
+        x: clamp_i32(x),
+        y: clamp_i32(y),
+        w: width,
+        h,
+    })
+}
+
+fn menu_item_rect(menu: Rect, items: &[MenuItem], index: usize) -> Option<Rect> {
+    if index >= items.len() {
+        return None;
+    }
+    let mut y = menu.y as i64 + MENU_PAD as i64;
+    for item in &items[..index] {
+        y = y.saturating_add(menu_item_height(item) as i64);
+    }
+    Some(Rect {
+        x: clamp_i32(menu.x as i64 + MENU_PAD as i64),
+        y: clamp_i32(y),
+        w: menu.w.saturating_sub(2 * MENU_PAD),
+        h: menu_item_height(&items[index]),
+    })
+}
+
+/// Enabled, non-separator item index under `(px, py)`, or `None`. Separators
+/// and disabled rows are transparent to hit-testing.
+pub fn menu_item_at(rect: Rect, items: &[MenuItem], px: i32, py: i32) -> Option<usize> {
+    if rect.w == 0 || rect.h == 0 {
+        return None;
+    }
+    let menu_bottom = rect.y as i64 + rect.h as i64;
+    for (i, item) in items.iter().enumerate() {
+        if item.separator || !item.enabled {
+            continue;
+        }
+        let Some(r) = menu_item_rect(rect, items, i) else {
+            continue;
+        };
+        if r.y as i64 + r.h as i64 > menu_bottom {
+            continue;
+        }
+        if contains(r, px as i64, py as i64) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Paint a popup menu: face body, raised bevel, optional check mark, blue
+/// hover gradient with white text, grey disabled rows, etched separators.
+///
+/// Like [`paint_tooltip`], the menu has no clip parameter, so its soft drop
+/// shadow is clipped to the whole target before the menu body is drawn.
+pub fn paint_menu<T: Target + ?Sized>(
+    t: &mut T,
+    rect: Rect,
+    items: &[MenuItem],
+    hover: Option<usize>,
+) {
+    if rect.w == 0 || rect.h == 0 {
+        return;
+    }
+    let full = Rect {
+        x: 0,
+        y: 0,
+        w: t.width(),
+        h: t.height(),
+    };
+    paint_drop_shadow(t, rect, full);
+    fill_rect(t, rect, rect, FACE);
+    paint_bevel(t, rect, true);
+
+    let bottom = rect.y as i64 + rect.h as i64 - MENU_PAD as i64;
+    let mut y = rect.y as i64 + MENU_PAD as i64;
+    for (i, item) in items.iter().enumerate() {
+        let h = menu_item_height(item) as i64;
+        if y + h > bottom {
+            break;
+        }
+        if item.separator {
+            let sy = y + h / 2;
+            hline(t, rect, rect.x as i64 + 4, rect_right(rect) - 4, sy, SHADOW);
+            hline(
+                t,
+                rect,
+                rect.x as i64 + 4,
+                rect_right(rect) - 4,
+                sy + 1,
+                LIGHT,
+            );
+            y += h;
+            continue;
+        }
+        let row = Rect {
+            x: clamp_i32(rect.x as i64 + MENU_PAD as i64),
+            y: clamp_i32(y),
+            w: rect.w.saturating_sub(2 * MENU_PAD),
+            h: h as u32,
+        };
+        let is_hover = item.enabled && hover == Some(i);
+        if is_hover {
+            fill_vgradient(t, rect, row, MENU_HOVER_TOP, MENU_HOVER_BOTTOM);
+        }
+        let color = if !item.enabled {
+            DISABLED
+        } else if is_hover {
+            SELECTION_TEXT
+        } else {
+            WINDOW_TEXT
+        };
+        if item.checked {
+            let ox = row.x as i64 + 5;
+            let oy = y + (h - 8) / 2;
+            for (row_index, bits) in CHECK_MARK.iter().enumerate() {
+                for col in 0..8i64 {
+                    if *bits & (0x80 >> col) != 0 {
+                        put_clipped(t, rect, ox + col, oy + row_index as i64, color);
+                    }
+                }
+            }
+        }
+        let label_x = row.x as i64 + MENU_CHECK_W;
+        let right_pad = row.x as i64 + row.w as i64 - 4;
+        let avail = (right_pad - label_x).max(0);
+        let prefix = longest_prefix_fit(item.label, avail, false);
+        let ty = y + (h - font_line_height() as i64) / 2;
+        draw_text_aa(t, clamp_i32(label_x), clamp_i32(ty), prefix, color, row);
+        y += h;
+    }
+}
+
+/// Push button with centered, clipped label; disabled text is grey.
+pub fn paint_button_labeled<T: Target + ?Sized>(
+    t: &mut T,
+    rect: Rect,
+    palette: &Palette,
+    label: &str,
+    pressed: bool,
+    hovered: bool,
+    enabled: bool,
+    focused: bool,
+) {
+    if rect.w < 2 || rect.h < 2 {
+        return;
+    }
+    paint_button(t, rect, palette, pressed, hovered, enabled, focused);
+    let clip = shrink(rect, 4, 2);
+    if clip.w == 0 || clip.h == 0 || label.is_empty() {
+        return;
+    }
+    let prefix = longest_prefix_fit(label, clip.w as i64, false);
+    let tw = text_width(prefix) as i64;
+    let shift = if pressed { 1 } else { 0 };
+    let tx = clip.x as i64 + (clip.w as i64 - tw) / 2 + shift;
+    let ty = clip.y as i64 + (clip.h as i64 - font_line_height() as i64) / 2 + shift;
+    let color = if enabled { WINDOW_TEXT } else { DISABLED };
+    draw_text_aa(t, clamp_i32(tx), clamp_i32(ty), prefix, color, clip);
+}
+
+/// Toolbar button: push-button chrome with a centered 16x16 icon.
+pub fn paint_toolbar_button<T: Target + ?Sized>(
+    t: &mut T,
+    rect: Rect,
+    palette: &Palette,
+    icon: WindowIcon,
+    pressed: bool,
+    hovered: bool,
+    enabled: bool,
+) {
+    if rect.w < 2 || rect.h < 2 {
+        return;
+    }
+    paint_button(t, rect, palette, pressed, hovered, enabled, false);
+    if rect.w < 16 || rect.h < 16 {
+        return;
+    }
+    let ix = clamp_i32(rect.x as i64 + (rect.w as i64 - 16) / 2);
+    let iy = clamp_i32(rect.y as i64 + (rect.h as i64 - 16) / 2);
+    paint_icon16(t, ix, iy, icon);
+    if !enabled {
+        let icon_rect = Rect {
+            x: ix,
+            y: iy,
+            w: 16,
+            h: 16,
+        };
+        tint_rect(t, rect, icon_rect, FACE, 150);
+    }
+}
+
+fn paint_dotted_outline<T: Target + ?Sized>(t: &mut T, clip: Rect, r: Rect, color: u32) {
+    if r.w < 2 || r.h < 2 {
+        return;
+    }
+    let x0 = r.x as i64;
+    let x1 = rect_right(r);
+    let y0 = r.y as i64;
+    let y1 = rect_bottom(r);
+    if let Some((a, b)) = clamp_span(t, clip, x0, x1, true) {
+        let mut x = if (a - x0) % 2 == 0 { a } else { a + 1 };
+        while x <= b {
+            put_clipped(t, clip, x, y0, color);
+            put_clipped(t, clip, x, y1, color);
+            x += 2;
+        }
+    }
+    if let Some((a, b)) = clamp_span(t, clip, y0, y1, false) {
+        let mut y = if (a - y0) % 2 == 0 { a } else { a + 1 };
+        while y <= b {
+            put_clipped(t, clip, x0, y, color);
+            put_clipped(t, clip, x1, y, color);
+            y += 2;
+        }
+    }
+}
+
+/// List row: `SELECTION` when selected, focused rows get an inner dotted
+/// outline, others use `FIELD`; disabled rows fall back to `FACE`.
+pub fn paint_list_row<T: Target + ?Sized>(
+    t: &mut T,
+    rect: Rect,
+    selected: bool,
+    focused: bool,
+    enabled: bool,
+) {
+    if rect.w == 0 || rect.h == 0 {
+        return;
+    }
+    if !enabled {
+        fill_rect(t, rect, rect, FACE);
+        return;
+    }
+    fill_rect(t, rect, rect, if selected { SELECTION } else { FIELD });
+    if focused {
+        let inner = shrink(rect, 2, 2);
+        if inner.w >= 2 && inner.h >= 2 {
+            let color = if selected { LIGHT } else { DARK_SHADOW };
+            paint_dotted_outline(t, rect, inner, color);
+        }
+    }
+}
+
+/// Raised column header cell with clipped text, left- or right-aligned.
+pub fn paint_header_cell<T: Target + ?Sized>(
+    t: &mut T,
+    rect: Rect,
+    label: &str,
+    right_align: bool,
+) {
+    if rect.w == 0 || rect.h == 0 {
+        return;
+    }
+    fill_rect(t, rect, rect, FACE);
+    paint_bevel(t, rect, true);
+    if label.is_empty() {
+        return;
+    }
+    let clip = shrink(rect, 4, 2);
+    if clip.w == 0 || clip.h == 0 {
+        return;
+    }
+    let prefix = longest_prefix_fit(label, clip.w as i64, false);
+    let tw = text_width(prefix) as i64;
+    let x = if right_align {
+        clip.x as i64 + clip.w as i64 - tw
+    } else {
+        clip.x as i64
+    };
+    let ty = clip.y as i64 + (clip.h as i64 - font_line_height() as i64) / 2;
+    draw_text_aa(t, clamp_i32(x), clamp_i32(ty), prefix, WINDOW_TEXT, clip);
+}
+
+/// Tab: active tab raised with a lit face, inactive tab face recessed; label
+/// centered and clipped to the tab.
+pub fn paint_tab<T: Target + ?Sized>(t: &mut T, rect: Rect, label: &str, active: bool) {
+    if rect.w == 0 || rect.h == 0 {
+        return;
+    }
+    if active {
+        fill_vgradient(t, rect, rect, BUTTON_TOP, BUTTON_BOTTOM);
+        paint_bevel(t, rect, true);
+    } else {
+        fill_rect(t, rect, rect, FACE);
+        paint_bevel(t, rect, false);
+    }
+    if label.is_empty() || rect.w < 2 || rect.h < 2 {
+        return;
+    }
+    let clip = shrink(rect, 4, 2);
+    if clip.w == 0 || clip.h == 0 {
+        return;
+    }
+    let prefix = longest_prefix_fit(label, clip.w as i64, false);
+    let tw = text_width(prefix) as i64;
+    let tx = clip.x as i64 + (clip.w as i64 - tw) / 2;
+    let ty = clip.y as i64 + (clip.h as i64 - font_line_height() as i64) / 2;
+    draw_text_aa(t, clamp_i32(tx), clamp_i32(ty), prefix, WINDOW_TEXT, clip);
+}
+
+/// Sunken status-bar cell filled with `FACE`; the caller draws its text.
+pub fn paint_status_panel<T: Target + ?Sized>(t: &mut T, rect: Rect) {
+    if rect.w == 0 || rect.h == 0 {
+        return;
+    }
+    fill_rect(t, rect, rect, FACE);
+    paint_bevel(t, rect, false);
+}
+
+/// Etched group box with the title sitting in a notch of the top border.
+pub fn paint_group_box<T: Target + ?Sized>(t: &mut T, rect: Rect, title: &str) {
+    if rect.w == 0 || rect.h == 0 {
+        return;
+    }
+    let x0 = rect.x as i64;
+    let y0 = rect.y as i64;
+    let x1 = rect_right(rect);
+    let y1 = rect_bottom(rect);
+
+    let max_title = (rect.w as i64 - 16).max(0);
+    let prefix = longest_prefix_fit(title, max_title, false);
+    let tw = text_width(prefix) as i64;
+    let title_x = x0 + 8;
+    if prefix.is_empty() {
+        hline(t, rect, x0, x1, y0, SHADOW);
+    } else {
+        let gap_start = title_x - 3;
+        let gap_end = title_x + tw + 3;
+        let left_end = (gap_start - 1).min(x1);
+        if left_end >= x0 {
+            hline(t, rect, x0, left_end, y0, SHADOW);
+        }
+        let right_start = (gap_end + 1).max(x0);
+        if right_start <= x1 {
+            hline(t, rect, right_start, x1, y0, SHADOW);
+        }
+    }
+    vline(t, rect, x0, y0, y1, SHADOW);
+    hline(t, rect, x0, x1, y1, LIGHT);
+    vline(t, rect, x1, y0, y1, LIGHT);
+
+    if !prefix.is_empty() {
+        let line_h = font_line_height() as i64;
+        let clip = Rect {
+            x: rect.x,
+            y: clamp_i32(y0 - line_h),
+            w: rect.w,
+            h: clamp_u32(rect.h as i64 + 2 * line_h),
+        };
+        let ty = (y0 - line_h / 2) as i32;
+        draw_text_aa(t, clamp_i32(title_x), ty, prefix, WINDOW_TEXT, clip);
+    }
+}
+
+/// Raised clickable settings card; hover lifts it with a light gradient. The
+/// caller paints its icon and text inside.
+pub fn paint_card<T: Target + ?Sized>(t: &mut T, rect: Rect, hovered: bool) {
+    if rect.w == 0 || rect.h == 0 {
+        return;
+    }
+    if hovered {
+        fill_vgradient(t, rect, rect, BUTTON_HOVER_TOP, BUTTON_HOVER_BOTTOM);
+    } else {
+        fill_rect(t, rect, rect, FACE);
+    }
+    paint_bevel(t, rect, true);
 }
 
 // ---------------------------------------------------------------------------
@@ -2550,5 +3064,633 @@ mod tests {
         );
         assert_eq!(t.spans, 16, "one fill_span per gradient row");
         assert_eq!(t.pixels, 64 * 16);
+    }
+
+    const ALL_ICONS: [WindowIcon; 24] = [
+        WindowIcon::Terminal,
+        WindowIcon::FileManager,
+        WindowIcon::RecycleBin,
+        WindowIcon::Settings,
+        WindowIcon::Help,
+        WindowIcon::Generic,
+        WindowIcon::Notepad,
+        WindowIcon::Calculator,
+        WindowIcon::Search,
+        WindowIcon::TaskManager,
+        WindowIcon::ImageViewer,
+        WindowIcon::MediaPlayer,
+        WindowIcon::DiskMap,
+        WindowIcon::Shortcuts,
+        WindowIcon::Notifications,
+        WindowIcon::DeviceManager,
+        WindowIcon::EventViewer,
+        WindowIcon::DiskManagement,
+        WindowIcon::ConfigEditor,
+        WindowIcon::Maintenance,
+        WindowIcon::Folder,
+        WindowIcon::TextFile,
+        WindowIcon::ImageFile,
+        WindowIcon::Drive,
+    ];
+
+    #[test]
+    fn all_icons_have_alpha_and_are_2x_upscaled() {
+        for icon in ALL_ICONS {
+            let small = icon16(icon);
+            let big = icon32(icon);
+            assert_eq!(small.len(), 1024);
+            assert_eq!(big.len(), 4096);
+            let mut opaque = 0usize;
+            for px in small.chunks_exact(4) {
+                assert!(px[3] == 0 || px[3] == 255, "{icon:?} partial alpha");
+                if px[3] != 0 {
+                    opaque += 1;
+                }
+            }
+            assert!(opaque > 0, "{icon:?} has no opaque pixels");
+            for y in 0..16usize {
+                for x in 0..16usize {
+                    let si = (y * 16 + x) * 4;
+                    for dy in 0..2usize {
+                        for dx in 0..2usize {
+                            let bi = ((y * 2 + dy) * 32 + (x * 2 + dx)) * 4;
+                            assert_eq!(
+                                &big[bi..bi + 4],
+                                &small[si..si + 4],
+                                "{icon:?} 32x32 is not a 2x upscale at ({x},{y})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn icon_painters_are_bounds_safe() {
+        let mut tiny = Buf::new(8, 8);
+        for icon in ALL_ICONS {
+            paint_icon16(&mut tiny, -8, -8, icon);
+            paint_icon16(&mut tiny, 4, 4, icon);
+            paint_icon16(&mut tiny, i32::MAX, i32::MAX, icon);
+            paint_icon32(&mut tiny, -20, -20, icon);
+            paint_icon32(&mut tiny, 3, 3, icon);
+            paint_icon32(&mut tiny, i32::MIN, i32::MIN, icon);
+            paint_window_icon(
+                &mut tiny,
+                Rect {
+                    x: -1,
+                    y: -1,
+                    w: 4,
+                    h: 4,
+                },
+                icon,
+            );
+        }
+        let mut t16 = Buf::new(16, 16);
+        paint_icon16(&mut t16, 0, 0, WindowIcon::Terminal);
+        assert_ne!(t16.get(0, 0), SENTINEL);
+        let mut t32 = Buf::new(32, 32);
+        paint_icon32(&mut t32, 0, 0, WindowIcon::Terminal);
+        assert_ne!(t32.get(0, 0), SENTINEL);
+        // Clipped at the target edge: no panic and visible part inside.
+        let mut edge = Buf::new(8, 8);
+        paint_icon32(&mut edge, 4, 4, WindowIcon::Terminal);
+        assert_ne!(edge.get(4, 4), SENTINEL);
+    }
+
+    fn sample_menu() -> [MenuItem; 4] {
+        [
+            MenuItem {
+                label: "Open",
+                enabled: true,
+                separator: false,
+                checked: true,
+            },
+            MenuItem {
+                label: "Disabled",
+                enabled: false,
+                separator: false,
+                checked: false,
+            },
+            MenuItem {
+                label: "",
+                enabled: true,
+                separator: true,
+                checked: false,
+            },
+            MenuItem {
+                label: "Quit",
+                enabled: true,
+                separator: false,
+                checked: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn menu_geometry_clamping_and_hit_test() {
+        let items = sample_menu();
+        assert_eq!(menu_height(&items), 4 + 20 + 20 + 8 + 20);
+        assert_eq!(menu_height(&[]), 4);
+
+        let screen = Rect {
+            x: 100,
+            y: 100,
+            w: 400,
+            h: 300,
+        };
+        let normal = menu_rect(110, 120, 120, &items, screen).expect("fits");
+        assert_eq!((normal.x, normal.y, normal.w), (110, 120, 120));
+        assert_eq!(normal.h, menu_height(&items));
+
+        // Overflow to the right and bottom: shifted fully inside the screen.
+        let clamped = menu_rect(480, 420, 120, &items, screen).expect("shifted");
+        assert_eq!(clamped.x, 380);
+        assert_eq!(clamped.y, 328);
+        assert!(clamped.x >= screen.x && clamped.y >= screen.y);
+        assert!(clamped.x + clamped.w as i32 <= screen.x + screen.w as i32);
+        assert!(clamped.y + clamped.h as i32 <= screen.y + screen.h as i32);
+
+        // Negative anchor: clamped to the screen origin.
+        let neg = menu_rect(-50, -50, 120, &items, screen).expect("clamped");
+        assert_eq!((neg.x, neg.y), (100, 100));
+
+        // Cannot fit: zero width or larger than the screen.
+        assert!(menu_rect(0, 0, 0, &items, screen).is_none());
+        assert!(menu_rect(0, 0, 401, &items, screen).is_none());
+        let zero_screen = Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        };
+        assert!(menu_rect(0, 0, 120, &items, zero_screen).is_none());
+
+        // Hit-test: enabled non-separator rows hit; disabled/separator do not.
+        for index in [0usize, 3] {
+            let r = menu_item_rect(normal, &items, index).expect("row");
+            assert_eq!(
+                menu_item_at(normal, &items, r.x + r.w as i32 / 2, r.y + r.h as i32 / 2),
+                Some(index)
+            );
+        }
+        let disabled = menu_item_rect(normal, &items, 1).expect("disabled row");
+        assert_eq!(
+            menu_item_at(
+                normal,
+                &items,
+                disabled.x + disabled.w as i32 / 2,
+                disabled.y + disabled.h as i32 / 2
+            ),
+            None
+        );
+        let sep = menu_item_rect(normal, &items, 2).expect("separator");
+        assert_eq!(
+            menu_item_at(
+                normal,
+                &items,
+                sep.x + sep.w as i32 / 2,
+                sep.y + sep.h as i32 / 2
+            ),
+            None
+        );
+        assert_eq!(menu_item_at(normal, &items, normal.x - 1, normal.y), None);
+        assert_eq!(menu_item_at(normal, &items, 900, 900), None);
+        let flat = Rect {
+            x: normal.x,
+            y: normal.y,
+            w: 40,
+            h: 10,
+        };
+        assert_eq!(menu_item_at(flat, &items, flat.x + 10, flat.y + 10), None);
+    }
+
+    #[test]
+    fn paint_menu_draws_hover_check_disabled_and_separator() {
+        let items = sample_menu();
+        let screen = Rect {
+            x: 0,
+            y: 0,
+            w: 300,
+            h: 200,
+        };
+        let rect = menu_rect(20, 20, 140, &items, screen).expect("menu");
+        let mut t = Buf::new(300, 200);
+        paint_menu(&mut t, rect, &items, Some(0));
+
+        for y in rect.y as u32..(rect.y as u32 + rect.h) {
+            for x in rect.x as u32..(rect.x as u32 + rect.w) {
+                assert_ne!(t.get(x, y), SENTINEL, "({x},{y}) untouched");
+            }
+        }
+
+        let row0 = menu_item_rect(rect, &items, 0).expect("row 0");
+        let hover_x = (row0.x + row0.w as i32 - 2) as u32;
+        assert_eq!(
+            t.get(hover_x, row0.y as u32),
+            MENU_HOVER_TOP,
+            "hovered row top should use the hover gradient"
+        );
+        // Check mark is white on the hovered row. CHECK_MARK row 4 has bits
+        // for columns 6 and 7; the mark origin is (row.x + 5, row.y + 6).
+        assert_eq!(
+            t.get((row0.x + 12) as u32, (row0.y + 10) as u32),
+            SELECTION_TEXT
+        );
+
+        let disabled = menu_item_rect(rect, &items, 1).expect("disabled");
+        assert_eq!(
+            t.get(
+                (disabled.x + disabled.w as i32 - 2) as u32,
+                disabled.y as u32 + 2
+            ),
+            FACE
+        );
+
+        let sep = menu_item_rect(rect, &items, 2).expect("separator");
+        let sx = (sep.x + 6) as u32;
+        let sy = (sep.y + sep.h as i32 / 2) as u32;
+        assert_eq!(t.get(sx, sy), SHADOW);
+        assert_eq!(t.get(sx, sy + 1), LIGHT);
+
+        // Hovering a disabled row must not highlight it.
+        let mut disabled_hover = Buf::new(300, 200);
+        paint_menu(&mut disabled_hover, rect, &items, Some(1));
+        assert_eq!(
+            disabled_hover.get(
+                (disabled.x + disabled.w as i32 - 2) as u32,
+                disabled.y as u32 + 2
+            ),
+            FACE
+        );
+    }
+
+    #[test]
+    fn labeled_button_and_toolbar_icon_paint_expected_pixels() {
+        let rect = Rect {
+            x: 4,
+            y: 4,
+            w: 80,
+            h: 24,
+        };
+        let mut up = Buf::new(100, 40);
+        paint_button_labeled(
+            &mut up,
+            rect,
+            &WIN95_PALETTE,
+            "OK",
+            false,
+            false,
+            true,
+            false,
+        );
+        assert_eq!(up.get(rect.x as u32, rect.y as u32), LIGHT);
+        assert!(up.count(WINDOW_TEXT) > 0, "label not painted");
+
+        let mut focused = Buf::new(100, 40);
+        paint_button_labeled(
+            &mut focused,
+            rect,
+            &WIN95_PALETTE,
+            "OK",
+            false,
+            false,
+            true,
+            true,
+        );
+        assert_eq!(
+            focused.get((rect.x + 3) as u32, (rect.y + 3) as u32),
+            DARK_SHADOW,
+            "focus ring missing"
+        );
+
+        let mut pressed = Buf::new(100, 40);
+        paint_button_labeled(
+            &mut pressed,
+            rect,
+            &WIN95_PALETTE,
+            "OK",
+            true,
+            false,
+            true,
+            false,
+        );
+        assert_eq!(pressed.get(rect.x as u32, rect.y as u32), DARK_SHADOW);
+
+        let mut disabled = Buf::new(100, 40);
+        paint_button_labeled(
+            &mut disabled,
+            rect,
+            &WIN95_PALETTE,
+            "OK",
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(disabled.get(rect.x as u32, rect.y as u32), SHADOW);
+        assert_eq!(disabled.count(WINDOW_TEXT), 0, "disabled label is black");
+
+        // Toolbar button: 32x24 button centers a 16x16 icon at (12, 8); the
+        // generated terminal icon has an opaque grey pixel at its top-left.
+        let tool = Rect {
+            x: 4,
+            y: 4,
+            w: 32,
+            h: 24,
+        };
+        let mut tb = Buf::new(44, 32);
+        paint_toolbar_button(
+            &mut tb,
+            tool,
+            &WIN95_PALETTE,
+            WindowIcon::Terminal,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(tb.get(tool.x as u32, tool.y as u32), LIGHT);
+        assert_eq!(tb.get((tool.x + 8) as u32, (tool.y + 4) as u32), SHADOW);
+
+        let mut tb_disabled = Buf::new(44, 32);
+        paint_toolbar_button(
+            &mut tb_disabled,
+            tool,
+            &WIN95_PALETTE,
+            WindowIcon::Terminal,
+            false,
+            false,
+            false,
+        );
+        assert_ne!(
+            tb_disabled.get((tool.x + 8) as u32, (tool.y + 4) as u32),
+            SHADOW,
+            "disabled icon should be dimmed"
+        );
+    }
+
+    #[test]
+    fn list_row_header_tab_and_status_paint_expected_pixels() {
+        let row = Rect {
+            x: 2,
+            y: 2,
+            w: 60,
+            h: 18,
+        };
+        let mut sel = Buf::new(80, 30);
+        paint_list_row(&mut sel, row, true, true, true);
+        assert_eq!(sel.get((row.x + 10) as u32, (row.y + 10) as u32), SELECTION);
+        assert_eq!(sel.get((row.x + 2) as u32, (row.y + 2) as u32), LIGHT);
+
+        let mut plain = Buf::new(80, 30);
+        paint_list_row(&mut plain, row, false, true, true);
+        assert_eq!(plain.get((row.x + 10) as u32, (row.y + 10) as u32), FIELD);
+        assert_eq!(
+            plain.get((row.x + 2) as u32, (row.y + 2) as u32),
+            DARK_SHADOW
+        );
+
+        let mut sel_plain = Buf::new(80, 30);
+        paint_list_row(&mut sel_plain, row, true, false, true);
+        assert_eq!(
+            sel_plain.get((row.x + 2) as u32, (row.y + 2) as u32),
+            SELECTION
+        );
+
+        let mut disabled = Buf::new(80, 30);
+        paint_list_row(&mut disabled, row, true, true, false);
+        assert_eq!(disabled.get((row.x + 10) as u32, (row.y + 10) as u32), FACE);
+        assert_eq!(disabled.get((row.x + 2) as u32, (row.y + 2) as u32), FACE);
+
+        let header = Rect {
+            x: 2,
+            y: 2,
+            w: 120,
+            h: 20,
+        };
+        let mut left = Buf::new(160, 40);
+        paint_header_cell(&mut left, header, "Name", false);
+        assert_eq!(left.get(header.x as u32, header.y as u32), LIGHT);
+        assert_eq!(
+            left.get(
+                (header.x + header.w as i32 - 1) as u32,
+                (header.y + header.h as i32 - 1) as u32
+            ),
+            DARK_SHADOW
+        );
+        assert!(left.count(WINDOW_TEXT) > 0, "header text missing");
+        let mut right = Buf::new(160, 40);
+        paint_header_cell(&mut right, header, "Name", true);
+        assert_ne!(left.px, right.px, "right align should differ");
+        let min_x = |b: &Buf| -> u32 {
+            let mut m = u32::MAX;
+            for y in (header.y + 1) as u32..(header.y + header.h as i32 - 1) as u32 {
+                for x in (header.x + 1) as u32..(header.x + header.w as i32 - 1) as u32 {
+                    if b.get(x, y) == WINDOW_TEXT {
+                        m = m.min(x);
+                    }
+                }
+            }
+            m
+        };
+        assert!(min_x(&right) > min_x(&left));
+
+        let tab = Rect {
+            x: 2,
+            y: 2,
+            w: 80,
+            h: 24,
+        };
+        let mut active = Buf::new(100, 40);
+        paint_tab(&mut active, tab, "General", true);
+        assert_eq!(active.get(tab.x as u32, tab.y as u32), LIGHT);
+        assert!(active.count(WINDOW_TEXT) > 0, "tab text missing");
+        let mut inactive = Buf::new(100, 40);
+        paint_tab(&mut inactive, tab, "General", false);
+        assert_eq!(inactive.get(tab.x as u32, tab.y as u32), DARK_SHADOW);
+        assert!(active.px != inactive.px);
+
+        let status = Rect {
+            x: 2,
+            y: 2,
+            w: 100,
+            h: 22,
+        };
+        let mut st = Buf::new(120, 30);
+        paint_status_panel(&mut st, status);
+        assert_eq!(st.get(status.x as u32, status.y as u32), DARK_SHADOW);
+        assert_eq!(
+            st.get(
+                (status.x + status.w as i32 - 1) as u32,
+                (status.y + status.h as i32 - 1) as u32
+            ),
+            LIGHT
+        );
+        assert_eq!(st.get((status.x + 10) as u32, (status.y + 10) as u32), FACE);
+    }
+
+    #[test]
+    fn group_box_notch_and_card_hover_paint_expected_pixels() {
+        let rect = Rect {
+            x: 10,
+            y: 20,
+            w: 120,
+            h: 60,
+        };
+        let mut t = Buf::new(160, 100);
+        paint_group_box(&mut t, rect, "Options");
+        assert_eq!(t.get(rect.x as u32, rect.y as u32), SHADOW);
+        assert_eq!(t.get((rect.x + 4) as u32, rect.y as u32), SHADOW);
+        // The top edge is skipped at the start of the title notch.
+        assert_ne!(t.get((rect.x + 6) as u32, rect.y as u32), SHADOW);
+        assert_eq!(
+            t.get((rect.x + rect.w as i32 - 5) as u32, rect.y as u32),
+            SHADOW
+        );
+        assert_eq!(
+            t.get(rect.x as u32, (rect.y + 30) as u32),
+            SHADOW,
+            "left edge"
+        );
+        assert_eq!(
+            t.get((rect.x + 50) as u32, (rect.y + rect.h as i32 - 1) as u32),
+            LIGHT,
+            "bottom edge"
+        );
+        assert_eq!(
+            t.get((rect.x + rect.w as i32 - 1) as u32, (rect.y + 30) as u32),
+            LIGHT,
+            "right edge"
+        );
+        assert!(t.count(WINDOW_TEXT) > 0, "group title missing");
+
+        let mut plain = Buf::new(160, 100);
+        paint_group_box(&mut plain, rect, "");
+        assert_eq!(
+            plain.get((rect.x + 50) as u32, rect.y as u32),
+            SHADOW,
+            "empty title keeps the top border continuous"
+        );
+
+        let card = Rect {
+            x: 5,
+            y: 5,
+            w: 80,
+            h: 50,
+        };
+        let mut normal = Buf::new(100, 70);
+        paint_card(&mut normal, card, false);
+        assert_eq!(normal.get(card.x as u32, card.y as u32), LIGHT);
+        assert_eq!(normal.get((card.x + 10) as u32, (card.y + 10) as u32), FACE);
+        let mut hovered = Buf::new(100, 70);
+        paint_card(&mut hovered, card, true);
+        assert_eq!(hovered.get(card.x as u32, card.y as u32), LIGHT);
+        assert_ne!(
+            hovered.get((card.x + 10) as u32, (card.y + 2) as u32),
+            FACE,
+            "hover card should lift with a lighter gradient"
+        );
+        assert!(normal.px != hovered.px);
+    }
+
+    #[test]
+    fn widget_primitives_do_not_panic_on_degenerate_rects() {
+        let items = sample_menu();
+        let rects = [
+            Rect {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+            },
+            Rect {
+                x: 0,
+                y: 0,
+                w: 1,
+                h: 1,
+            },
+            Rect {
+                x: -50,
+                y: -50,
+                w: 10,
+                h: 10,
+            },
+            Rect {
+                x: 4,
+                y: 4,
+                w: 2,
+                h: 2,
+            },
+            Rect {
+                x: 7,
+                y: 7,
+                w: 1,
+                h: 20,
+            },
+            Rect {
+                x: 5,
+                y: 5,
+                w: 20,
+                h: 1,
+            },
+            Rect {
+                x: 1_000_000,
+                y: 1_000_000,
+                w: 100,
+                h: 100,
+            },
+            Rect {
+                x: -1_000_000,
+                y: -1_000_000,
+                w: 100,
+                h: 100,
+            },
+        ];
+        for rect in rects {
+            let mut t = Buf::new(32, 32);
+            paint_menu(&mut t, rect, &items, Some(0));
+            paint_menu(&mut t, rect, &items, Some(99));
+            paint_menu(&mut t, rect, &[], None);
+            paint_button_labeled(
+                &mut t,
+                rect,
+                &WIN95_PALETTE,
+                "A very long button label",
+                true,
+                true,
+                true,
+                true,
+            );
+            paint_toolbar_button(
+                &mut t,
+                rect,
+                &WIN95_PALETTE,
+                WindowIcon::Drive,
+                false,
+                true,
+                true,
+            );
+            paint_list_row(&mut t, rect, true, true, true);
+            paint_list_row(&mut t, rect, false, true, false);
+            paint_header_cell(&mut t, rect, "Column", true);
+            paint_tab(&mut t, rect, "Tab", true);
+            paint_tab(&mut t, rect, "Tab", false);
+            paint_status_panel(&mut t, rect);
+            paint_group_box(&mut t, rect, "Group");
+            paint_group_box(&mut t, rect, "");
+            paint_card(&mut t, rect, true);
+            paint_card(&mut t, rect, false);
+            let _ = menu_item_at(rect, &items, 0, 0);
+        }
+        let tiny_screen = Rect {
+            x: 0,
+            y: 0,
+            w: 10,
+            h: 10,
+        };
+        assert!(menu_rect(0, 0, 100, &items, tiny_screen).is_none());
+        assert!(menu_rect(0, 0, 10, &items, tiny_screen).is_none());
+        assert!(menu_rect(i32::MIN, i32::MIN, 10, &[], tiny_screen).is_some());
     }
 }
