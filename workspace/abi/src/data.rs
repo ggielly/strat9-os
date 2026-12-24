@@ -150,6 +150,10 @@ pub struct SiloLaunch {
     pub seccomp_rules_ptr: u64,
     /// Number of seccomp rules in the array.
     pub seccomp_rules_count: u64,
+    /// Time namespace CLOCK_MONOTONIC offset in nanoseconds (two's-complement i64).
+    pub time_monotonic_offset_ns: u64,
+    /// Time namespace CLOCK_BOOTTIME offset in nanoseconds (two's-complement i64).
+    pub time_boottime_offset_ns: u64,
 }
 
 /// One seccomp syscall rule: `nr` with action (`SECCOMP_ACTION_*`).

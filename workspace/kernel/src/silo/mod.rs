@@ -978,6 +978,9 @@ struct Silo {
     /// Credentials applied to tasks started in this silo.
     launch_uid: u32,
     launch_gid: u32,
+    /// Time namespace offsets (nanoseconds) for CLOCK_MONOTONIC/CLOCK_BOOTTIME.
+    time_monotonic_offset_ns: i64,
+    time_boottime_offset_ns: i64,
     tasks: HVec<TaskId, 64>,
     granted_caps: HVec<u64, 64>,
     granted_resources: HVec<GrantedResource, 32>,
@@ -1207,6 +1210,8 @@ impl SiloManager {
             domainname: None,
             launch_uid: 0,
             launch_gid: 0,
+            time_monotonic_offset_ns: 0,
+            time_boottime_offset_ns: 0,
             tasks: HVec::new(),
             granted_caps: HVec::new(),
             granted_resources: HVec::new(),
@@ -2110,6 +2115,19 @@ pub fn security_context_for_current_task() -> String {
     }
 }
 
+/// Time-namespace offsets `(CLOCK_MONOTONIC, CLOCK_BOOTTIME)` for the current
+/// task, or `None` when the task is outside a time namespace.
+pub fn time_offsets_for_current_task() -> Option<(i64, i64)> {
+    let task = current_task_clone()?;
+    let mgr = SILO_MANAGER.lock();
+    let silo_id = mgr.silo_for_task(task.id)?;
+    let silo = mgr.get(silo_id).ok()?;
+    if silo.namespace_flags & strat9_abi::data::SiloLaunch::NS_FLAG_TIME == 0 {
+        return None;
+    }
+    Some((silo.time_monotonic_offset_ns, silo.time_boottime_offset_ns))
+}
+
 /// Namespace flags configured for the current task's silo (0 outside silos).
 pub fn current_namespace_flags() -> u64 {
     let Some(task) = current_task_clone() else {
@@ -2445,6 +2463,8 @@ pub fn kernel_spawn_strate(
             domainname: None,
             launch_uid: 0,
             launch_gid: 0,
+            time_monotonic_offset_ns: 0,
+            time_boottime_offset_ns: 0,
             tasks: HVec::new(),
             granted_caps: HVec::new(),
             granted_resources: HVec::new(),
@@ -2738,6 +2758,8 @@ pub fn register_boot_strate_task(task_id: TaskId, label: &str) -> Result<u32, Sy
             domainname: None,
             launch_uid: 0,
             launch_gid: 0,
+            time_monotonic_offset_ns: 0,
+            time_boottime_offset_ns: 0,
             tasks: {
                 let mut v = HVec::new();
                 let _ = v.push(task_id);
@@ -3554,6 +3576,8 @@ pub fn sys_silo_set_launch(handle: u64, launch_ptr: u64) -> Result<u64, SyscallE
     }
     let seccomp_rules_ptr = field(19);
     let seccomp_rules_count = field(20);
+    let time_monotonic_offset_ns = field(21) as i64;
+    let time_boottime_offset_ns = field(22) as i64;
     if seccomp_rules_count > 512 {
         return Err(SyscallError::InvalidArgument);
     }
@@ -3629,6 +3653,8 @@ pub fn sys_silo_set_launch(handle: u64, launch_ptr: u64) -> Result<u64, SyscallE
         silo.domainname = domainname;
         silo.launch_uid = launch_uid;
         silo.launch_gid = launch_gid;
+        silo.time_monotonic_offset_ns = time_monotonic_offset_ns;
+        silo.time_boottime_offset_ns = time_boottime_offset_ns;
         silo.mounts = mounts;
         silo.pid_namespace = pid_namespace;
         silo.namespace_flags = namespace_flags;
@@ -4131,6 +4157,40 @@ fn request_silo_task_termination(tasks: &HVec<TaskId, 64>, force_kill: bool) {
 
 /// Admit descendants before publication, preserving silo limits and affinity.
 /// Keeping the registry lock through publication prevents stop racing admission.
+/// Selftest helper: create a running silo with a time namespace and map an
+/// already-created task into it.
+#[cfg(feature = "selftest")]
+pub fn test_attach_task_time_namespace(
+    task: &Arc<Task>,
+    monotonic_offset_ns: i64,
+    boottime_offset_ns: i64,
+) -> Result<u32, SyscallError> {
+    let mut mgr = SILO_MANAGER.lock();
+    let mut sid = 2000u32;
+    while mgr.silos.contains_key(&sid) || mgr.retired_sids.contains(&sid) {
+        sid = sid.checked_add(1).ok_or(SyscallError::OutOfMemory)?;
+    }
+    let mut cfg = SiloConfig {
+        sid,
+        mode: 0o000,
+        family: StrateFamily::USR as u8,
+        ..SiloConfig::default()
+    };
+    cfg.xcr0_mask = compute_silo_xcr0(&cfg);
+    let id = mgr.create_silo(&cfg)?;
+    let silo = mgr.get_mut(id.sid)?;
+    silo.state = SiloState::Running;
+    silo.namespace_flags = strat9_abi::data::SiloLaunch::NS_FLAG_TIME;
+    silo.time_monotonic_offset_ns = monotonic_offset_ns;
+    silo.time_boottime_offset_ns = boottime_offset_ns;
+    silo.tasks
+        .push(task.id)
+        .map_err(|_| SyscallError::QueueFull)?;
+    mgr.task_to_silo.insert(task.id, id.sid);
+    task.silo_id.store(id.sid, Ordering::Relaxed);
+    Ok(id.sid)
+}
+
 pub(crate) fn add_child_task_to_silo(parent: TaskId, child: Arc<Task>) -> Result<(), SyscallError> {
     let mut mgr = SILO_MANAGER.lock();
     if let Some(sid) = mgr.silo_for_task(parent) {

@@ -722,6 +722,30 @@ fn apply_oci_bundle(s_def: &mut PlannedSilo, launch: &mut Option<oci_bundle::Sil
     }
 }
 
+/// Parses optional time-namespace offset annotations into serialized wire
+/// fields (`i64` nanoseconds as two's-complement `u64`).
+fn parse_time_namespace_offsets(
+    annotations: &alloc::collections::BTreeMap<String, String>,
+) -> Result<(u64, u64), u32> {
+    fn one(
+        annotations: &alloc::collections::BTreeMap<String, String>,
+        key: &str,
+    ) -> Result<u64, u32> {
+        match annotations.get(key) {
+            None => Ok(0),
+            Some(text) => text
+                .trim()
+                .parse::<i64>()
+                .map(|value| value as u64)
+                .map_err(|_| 22),
+        }
+    }
+    Ok((
+        one(annotations, "org.strat9.time.monotonic_offset_ns")?,
+        one(annotations, "org.strat9.time.boottime_offset_ns")?,
+    ))
+}
+
 /// Pushes the compiled OCI argv/env/cwd into the kernel silo record.
 ///
 /// Buffers stay alive until `SYS_SILO_SET_LAUNCH` returns; the kernel copies
@@ -795,6 +819,8 @@ fn apply_launch(handle: usize, plan: &oci_bundle::SiloSpec) -> Result<(), u32> {
         });
     }
     let (seccomp_default, seccomp_rules) = build_seccomp_launch(plan);
+    let (time_monotonic_offset_ns, time_boottime_offset_ns) =
+        parse_time_namespace_offsets(&plan.annotations)?;
     let launch = SiloLaunch {
         argv_ptr: argv_buf.as_ptr() as u64,
         argv_len: argv_buf.len() as u64,
@@ -821,6 +847,8 @@ fn apply_launch(handle: usize, plan: &oci_bundle::SiloSpec) -> Result<(), u32> {
             seccomp_rules.as_ptr() as u64
         },
         seccomp_rules_count: seccomp_rules.len() as u64,
+        time_monotonic_offset_ns,
+        time_boottime_offset_ns,
     };
     call::silo_set_launch(handle, &launch)
         .map(|_| ())
@@ -1214,5 +1242,28 @@ mod tests {
             SiloLaunch::NS_FLAG_NET | SiloLaunch::NS_FLAG_IPC
         );
         assert_eq!(namespace_flags_for_names(&[String::from("bogus")]), 0);
+    }
+
+    #[test]
+    fn parses_time_namespace_annotation_offsets() {
+        let mut map = alloc::collections::BTreeMap::new();
+        assert_eq!(parse_time_namespace_offsets(&map), Ok((0, 0)));
+        map.insert(
+            String::from("org.strat9.time.monotonic_offset_ns"),
+            String::from("1000000000"),
+        );
+        map.insert(
+            String::from("org.strat9.time.boottime_offset_ns"),
+            String::from("-5"),
+        );
+        assert_eq!(
+            parse_time_namespace_offsets(&map),
+            Ok((1_000_000_000, (-5i64) as u64))
+        );
+        map.insert(
+            String::from("org.strat9.time.monotonic_offset_ns"),
+            String::from("not-a-number"),
+        );
+        assert!(parse_time_namespace_offsets(&map).is_err());
     }
 }

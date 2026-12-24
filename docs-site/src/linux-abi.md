@@ -155,11 +155,16 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket/raw), `b
   scopes the v1 and v2 namespace binding tables by silo id (a silo with
   `NS_FLAG_IPC` no longer resolves endpoints bound by the host or another
   silo); the global VFS mount table is still shared by IPC port mount paths.
-  `network`, `user`, `cgroup` and `time` are validated and carried in the silo
-  record. A silo with `NS_FLAG_NET` fails closed for `/net` paths
-  (`ENETUNREACH`) until a per-namespace network backend exists; user/cgroup/
-  time namespace backends (uid/gid maps, nested cgroup trees, time offsets)
-  are not implemented yet.
+  `time` applies per-silo nanosecond offsets to `CLOCK_MONOTONIC` and
+  `CLOCK_BOOTTIME` (via `SiloLaunch::time_monotonic_offset_ns` /
+  `time_boottime_offset_ns`, populated from the
+  `org.strat9.time.monotonic_offset_ns` / `org.strat9.time.boottime_offset_ns`
+  annotations) for `clock_gettime`, `clock_getres` and absolute
+  `clock_nanosleep`; `CLOCK_REALTIME` and relative sleeps are unaffected.
+  `network`, `user` and `cgroup` are validated and carried in the silo record.
+  A silo with `NS_FLAG_NET` fails closed for `/net` paths (`ENETUNREACH`)
+  until a per-namespace network backend exists; real user/cgroup namespace
+  backends (uid/gid maps, nested cgroup trees) are not implemented yet.
 - **Silo cgroup controllers and seccomp**: OCI `linux.resources` maps
   `memory.limit`/`reservation`, `cpu.shares`/`quota`/`period` and
   `pids.limit` onto `SiloConfig` limits (kernel memory account, scheduler
@@ -198,13 +203,13 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket/raw), `b
   queued TIMEOUT expiry (`-ETIME`) and buffer/file registration. No SQPOLL/
   IOPOLL, async worker queue, linked timeouts or advanced opcodes such as
   ACCEPT/CONNECT/OPENAT yet.
-- **Known remaining gaps**: real user/cgroup/time namespace backends and
-  network namespace backend (fail-closed `/net` only), full cgroup hierarchy,
-  and `SECCOMP_IOCTL_NOTIF_ADDFD`/multiple independent listener filters.
+- **Known remaining gaps**: real user/cgroup namespace backends and network
+  namespace backend (fail-closed `/net` only), full cgroup hierarchy, and
+  `SECCOMP_IOCTL_NOTIF_ADDFD`/multiple independent listener filters.
 
 ## Container namespace (per silo)
 
-`SiloLaunch` (168 bytes, `SYS_SILO_SET_LAUNCH` = 815) configures:
+`SiloLaunch` (184 bytes, `SYS_SILO_SET_LAUNCH` = 815) configures:
 
 | Field | Effect |
 |---|---|
@@ -217,6 +222,8 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket/raw), `b
 | `namespace_flags` | `NS_FLAG_*`: bit 0 PID, bit 1 UTS, bit 2 mount, bit 3 IPC, bit 4 network, bit 5 user, bit 6 cgroup, bit 7 time |
 | `seccomp_default` | default seccomp action (`0` allow, `1` EPERM, `2` SIGSYS/kill) |
 | `seccomp_rules_ptr`/`seccomp_rules_count` | array of `SiloSeccompRule { nr: u32, action: u32 }` (8 bytes each, max 512) |
+| `time_monotonic_offset_ns` | time namespace `CLOCK_MONOTONIC` offset (two's-complement `i64`, applies with `NS_FLAG_TIME`) |
+| `time_boottime_offset_ns` | time namespace `CLOCK_BOOTTIME` offset (two's-complement `i64`, applies with `NS_FLAG_TIME`) |
 | `mounts_ptr`/`mounts_count` | up to 32 `SiloMountDesc { dest_ptr, dest_len, src_ptr, src_len, flags }` (40 bytes each) |
 
 Mount flags: bit 0 `FLAG_READ_ONLY`, bit 1 `FLAG_TMPFS`.
