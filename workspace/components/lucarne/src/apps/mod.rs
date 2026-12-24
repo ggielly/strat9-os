@@ -88,6 +88,32 @@ pub enum WinKind {
     Help,
 }
 
+impl WinKind {
+    /// Exhaustive, fixed list of every application interface.
+    pub const ALL: [WinKind; 20] = [
+        WinKind::Terminal,
+        WinKind::Widgets,
+        WinKind::Files,
+        WinKind::RecycleBin,
+        WinKind::Notepad,
+        WinKind::Calculator,
+        WinKind::Search,
+        WinKind::TaskManager,
+        WinKind::Settings,
+        WinKind::ImageViewer,
+        WinKind::MediaPlayer,
+        WinKind::DiskMap,
+        WinKind::Shortcuts,
+        WinKind::Notifications,
+        WinKind::DeviceManager,
+        WinKind::EventViewer,
+        WinKind::DiskManagement,
+        WinKind::ConfigEditor,
+        WinKind::Maintenance,
+        WinKind::Help,
+    ];
+}
+
 /// Static metadata of one application window.
 #[derive(Clone, Copy, Debug)]
 pub struct AppMeta {

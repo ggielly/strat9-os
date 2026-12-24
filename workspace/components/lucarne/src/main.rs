@@ -55,16 +55,31 @@ use vasistas_protocol::{
 
 mod apps;
 mod desktop;
+mod login;
 mod renderer;
 // VFS wrappers are the shared M1 API for M2+ applications.
 #[allow(dead_code)]
 mod vfs;
 
 use desktop::{Canvas, Damage, Desktop, WinKind, COLS, DEFAULT_BG, DEFAULT_FG, ROWS};
+use login::{Login, LoginTarget};
 use renderer::{CELL_H, CELL_W};
 
 /// Surface title, used as the window-manager title of the full-screen surface.
 const TITLE: &str = "lucarne desktop";
+
+/// Terminal banner written after a clear on every desktop launch.
+const TERM_BANNER: &[u8] = b"\n\
+    \x1b[1;36m========================================\x1b[0m\n\
+    \x1b[1;36m  lucarne desktop\x1b[0m\n\
+    \x1b[1;36m========================================\x1b[0m\n\
+    \x1b[90mType 'help' for commands.\x1b[0m\n\n";
+
+/// Active full-screen UI: startup login screen or the desktop.
+enum Screen {
+    Login(Login),
+    Desktop(Desktop),
+}
 
 /// One full blink period (cursor on + off) spans two recv timeouts.
 const CURSOR_BLINK_MS: u64 = 500;
@@ -167,22 +182,86 @@ impl Stage {
     }
 }
 
-/// Paint the whole desktop into the stage's back buffer.
-fn repaint(
-    stage: &mut Stage,
-    desktop: &Desktop,
+/// Paint one ping-pong buffer with the active screen.
+fn paint_buffer(
+    buffer: &mut Buffer,
+    screen: &Screen,
     term: &TerminalCore,
     cursor_on: bool,
     clock: Option<&str>,
 ) {
-    let stride = stage.back.stride as usize;
-    let width = stage.back.width;
-    let height = stage.back.height;
-    // SAFETY: `stage.back` is one of the live ping-pong buffers owned by the
+    let stride = buffer.stride as usize;
+    let width = buffer.width;
+    let height = buffer.height;
+    // SAFETY: `buffer` is one of the live ping-pong buffers owned by the
     // client; it is destroyed only when the client closes.
-    let pixels = unsafe { stage.back.pixels_mut() };
+    let pixels = unsafe { buffer.pixels_mut() };
     let mut canvas = Canvas::new(pixels, stride, width, height);
-    desktop::paint_frame(desktop, &mut canvas, term, cursor_on, clock);
+    match screen {
+        Screen::Login(login) => login::paint_login(login, &mut canvas, clock),
+        Screen::Desktop(desktop) => {
+            desktop::paint_frame(desktop, &mut canvas, term, cursor_on, clock)
+        }
+    }
+}
+
+/// Paint both ping-pong buffers so a later partial commit never copies stale
+/// pixels from the other slot.
+fn paint_both(
+    front: &mut Buffer,
+    back: &mut Buffer,
+    screen: &Screen,
+    term: &TerminalCore,
+    cursor_on: bool,
+    clock: Option<&str>,
+) {
+    paint_buffer(front, screen, term, cursor_on, clock);
+    paint_buffer(back, screen, term, cursor_on, clock);
+}
+
+/// Paint the whole active screen into the stage's back buffer.
+fn repaint(
+    stage: &mut Stage,
+    screen: &Screen,
+    term: &TerminalCore,
+    cursor_on: bool,
+    clock: Option<&str>,
+) {
+    paint_buffer(&mut stage.back, screen, term, cursor_on, clock);
+}
+
+/// Clear the terminal grid and write the fresh banner.
+fn reset_terminal(term: &mut TerminalCore) {
+    term.process_bytes(b"\x1b[2J\x1b[H");
+    term.process_bytes(TERM_BANNER);
+}
+
+/// True when the active screen is a desktop with the terminal focused.
+fn desktop_terminal_focused(screen: &Screen) -> bool {
+    match screen {
+        Screen::Desktop(desktop) => desktop.terminal_focused(),
+        Screen::Login(_) => false,
+    }
+}
+
+/// Build the desktop selected on the login screen. Desktop interfaces open the
+/// default startup windows; application interfaces open only that app,
+/// maximized.
+fn desktop_for_target(target: LoginTarget, screen_w: u32, screen_h: u32) -> Desktop {
+    match target {
+        LoginTarget::Desktop(theme) => {
+            let mut desktop = Desktop::new_with_theme(screen_w, screen_h, theme);
+            desktop.open(WinKind::Files);
+            desktop.open(WinKind::Notepad);
+            desktop.open(WinKind::Terminal);
+            desktop
+        }
+        LoginTarget::App(kind) => {
+            let mut desktop = Desktop::new(screen_w, screen_h);
+            desktop.launch_interface(kind);
+            desktop
+        }
+    }
 }
 
 /// Format CLOCK_REALTIME as `HH:MM` into `out`, at most once per second.
@@ -344,17 +423,9 @@ pub extern "C" fn _start() -> ! {
         TerminalCore::init_in_place(slot, COLS, ROWS, DEFAULT_FG, DEFAULT_BG);
         &mut *slot
     };
-    let banner = b"\n\
-        \x1b[1;36m========================================\x1b[0m\n\
-        \x1b[1;36m  lucarne desktop\x1b[0m\n\
-        \x1b[1;36m========================================\x1b[0m\n\
-        \x1b[90mType 'help' for commands.\x1b[0m\n\n";
-    term.process_bytes(banner);
+    reset_terminal(term);
 
-    let mut desktop = Desktop::new(surf_w, surf_h);
-    desktop.open(WinKind::Files);
-    desktop.open(WinKind::Notepad);
-    desktop.open(WinKind::Terminal);
+    let mut screen = Screen::Login(Login::new(surf_w, surf_h));
 
     let mut clock_buf = [b'0'; 5];
     let mut clock_sec = i64::MIN;
@@ -378,15 +449,7 @@ pub extern "C" fn _start() -> ! {
 
     // Paint both ping-pong buffers so a later partial (blink) commit never
     // copies an unpainted slot.
-    for buffer in [&mut front, &mut back] {
-        let stride = buffer.stride as usize;
-        let width = buffer.width;
-        let height = buffer.height;
-        // SAFETY: both buffers are live mappings owned by `client`.
-        let pixels = unsafe { buffer.pixels_mut() };
-        let mut canvas = Canvas::new(pixels, stride, width, height);
-        desktop::paint_frame(&desktop, &mut canvas, term, true, initial_clock);
-    }
+    paint_both(&mut front, &mut back, &screen, term, true, initial_clock);
 
     // First frame: full damage, acknowledging the geometry serial.
     let mut commit_id = 1u64;
@@ -409,7 +472,7 @@ pub extern "C" fn _start() -> ! {
             }
         }
     }
-    log(b"[lucarne] desktop up\n");
+    log(b"[lucarne] login up\n");
 
     let mut stage = Stage {
         front,
@@ -437,22 +500,27 @@ pub extern "C" fn _start() -> ! {
             Some(event) => match event {
                 Event::InputBatch { batch, .. } => {
                     let mut dmg = Damage::new(surf_w, surf_h);
+                    let mut login_full = false;
                     for record in batch.records() {
                         match record.event_type {
                             INPUT_EVENT_TEXT => {
-                                let len = (record.value.max(0) as usize).min(INPUT_TEXT_LEN);
-                                for &byte in &record.text[..len] {
-                                    if pending_len < PENDING_MAX {
-                                        pending[pending_len] = byte;
-                                        pending_len += 1;
+                                if let Screen::Desktop(_) = screen {
+                                    let len = (record.value.max(0) as usize).min(INPUT_TEXT_LEN);
+                                    for &byte in &record.text[..len] {
+                                        if pending_len < PENDING_MAX {
+                                            pending[pending_len] = byte;
+                                            pending_len += 1;
+                                        }
                                     }
                                 }
                             }
                             INPUT_EVENT_FOCUS_GAINED | INPUT_EVENT_FOCUS_LOST => {
                                 surface_focused = record.event_type == INPUT_EVENT_FOCUS_GAINED;
-                                if desktop.terminal_focused() {
-                                    if let Some(origin) = desktop.terminal_origin() {
-                                        dmg.add(cursor_rect(term, origin));
+                                if let Screen::Desktop(desktop) = &screen {
+                                    if desktop.terminal_focused() {
+                                        if let Some(origin) = desktop.terminal_origin() {
+                                            dmg.add(cursor_rect(term, origin));
+                                        }
                                     }
                                 }
                             }
@@ -466,50 +534,136 @@ pub extern "C" fn _start() -> ! {
                                     pointer.1 =
                                         pointer.1.saturating_add(i32::from(record.code as i16));
                                 }
-                                dmg.merge(desktop.pointer_motion(pointer.0, pointer.1));
-                            }
-                            INPUT_EVENT_POINTER_AXIS => {
-                                dmg.merge(desktop.pointer_axis(pointer.0, pointer.1, record.value));
-                            }
-                            INPUT_EVENT_POINTER_BUTTON => {
-                                if record.value != 0 {
-                                    dmg.merge(desktop.pointer_press(
-                                        pointer.0,
-                                        pointer.1,
-                                        record.code as u8,
-                                        record.timestamp_ns,
-                                    ));
-                                } else {
-                                    dmg.merge(desktop.pointer_release());
+                                match &mut screen {
+                                    Screen::Login(login) => {
+                                        if login.pointer_motion(pointer.0, pointer.1) {
+                                            login_full = true;
+                                        }
+                                    }
+                                    Screen::Desktop(desktop) => {
+                                        dmg.merge(desktop.pointer_motion(pointer.0, pointer.1));
+                                    }
                                 }
                             }
-                            INPUT_EVENT_KEY => {
-                                dmg.merge(desktop.key_event(record.code, record.value != 0));
-                            }
+                            INPUT_EVENT_POINTER_AXIS => match &mut screen {
+                                Screen::Login(login) => {
+                                    if login.pointer_axis(pointer.0, pointer.1, record.value) {
+                                        login_full = true;
+                                    }
+                                }
+                                Screen::Desktop(desktop) => {
+                                    dmg.merge(desktop.pointer_axis(
+                                        pointer.0,
+                                        pointer.1,
+                                        record.value,
+                                    ));
+                                }
+                            },
+                            INPUT_EVENT_POINTER_BUTTON => match &mut screen {
+                                Screen::Login(login) => {
+                                    if record.value != 0
+                                        && login.pointer_press(
+                                            pointer.0,
+                                            pointer.1,
+                                            record.code as u8,
+                                            record.timestamp_ns,
+                                        )
+                                    {
+                                        login_full = true;
+                                    }
+                                }
+                                Screen::Desktop(desktop) => {
+                                    if record.value != 0 {
+                                        dmg.merge(desktop.pointer_press(
+                                            pointer.0,
+                                            pointer.1,
+                                            record.code as u8,
+                                            record.timestamp_ns,
+                                        ));
+                                    } else {
+                                        dmg.merge(desktop.pointer_release());
+                                    }
+                                }
+                            },
+                            INPUT_EVENT_KEY => match &mut screen {
+                                Screen::Login(login) => {
+                                    if login.key_event(record.code, record.value != 0) {
+                                        login_full = true;
+                                    }
+                                }
+                                Screen::Desktop(desktop) => {
+                                    dmg.merge(desktop.key_event(record.code, record.value != 0));
+                                }
+                            },
                             _ => {}
                         }
                     }
 
                     if pending_len > 0 {
-                        if desktop.terminal_focused() {
-                            let dirty = term.process_bytes(&pending[..pending_len]);
-                            if dirty {
-                                // Typing may scroll or erase anywhere in the
-                                // grid and `process_bytes` reports no per-cell
-                                // diff, so commit the whole surface: the
-                                // back buffer already holds a complete image.
-                                dmg.set_full();
+                        if let Screen::Desktop(desktop) = &mut screen {
+                            if desktop.terminal_focused() {
+                                let dirty = term.process_bytes(&pending[..pending_len]);
+                                if dirty {
+                                    // Typing may scroll or erase anywhere in the
+                                    // grid and `process_bytes` reports no per-cell
+                                    // diff, so commit the whole surface: the
+                                    // back buffer already holds a complete image.
+                                    dmg.set_full();
+                                }
+                            } else if let Ok(text) = core::str::from_utf8(&pending[..pending_len]) {
+                                dmg.merge(desktop.text_input(text));
                             }
-                        } else if let Ok(text) = core::str::from_utf8(&pending[..pending_len]) {
-                            dmg.merge(desktop.text_input(text));
                         }
                         pending_len = 0;
+                    }
+                    if login_full {
+                        dmg.set_full();
+                    }
+
+                    let mut launch = None;
+                    if let Screen::Login(login) = &mut screen {
+                        launch = login.take_launch();
+                    }
+                    if let Some(target) = launch {
+                        reset_terminal(term);
+                        screen = Screen::Desktop(desktop_for_target(target, surf_w, surf_h));
+                        paint_both(
+                            &mut stage.front,
+                            &mut stage.back,
+                            &screen,
+                            term,
+                            true,
+                            clock,
+                        );
+                        stage.present(&mut client, surface, &[], true);
+                        log(b"[lucarne] desktop up\n");
+                        continue;
+                    }
+
+                    let mut logged_out = false;
+                    if let Screen::Desktop(desktop) = &mut screen {
+                        logged_out = desktop.take_logout();
+                    }
+                    if logged_out {
+                        reset_terminal(term);
+                        screen = Screen::Login(Login::new(surf_w, surf_h));
+                        paint_both(
+                            &mut stage.front,
+                            &mut stage.back,
+                            &screen,
+                            term,
+                            true,
+                            clock,
+                        );
+                        stage.present(&mut client, surface, &[], true);
+                        log(b"[lucarne] logged out\n");
+                        continue;
                     }
 
                     if dmg.any {
                         let cursor_on =
-                            cursor_visible && surface_focused && desktop.terminal_focused();
-                        repaint(&mut stage, &desktop, term, cursor_on, clock);
+                            cursor_visible && surface_focused && desktop_terminal_focused(&screen);
+                        repaint(&mut stage, &screen, term, cursor_on, clock);
                         if dmg.full {
                             stage.present(&mut client, surface, &[], true);
                         } else {
@@ -545,26 +699,23 @@ pub extern "C" fn _start() -> ! {
                 _ => {}
             },
             None => {
-                // recv timeout: tick the shell (toast expiry, focused-app
+                // recv timeout: tick the desktop (toast expiry, focused-app
                 // tick), then handle resync, clock change or cursor blink.
-                let tick_damage = desktop.tick(now_monotonic_ns());
-                if stage.stale {
-                    let cursor_on = cursor_visible && surface_focused && desktop.terminal_focused();
-                    repaint(&mut stage, &desktop, term, cursor_on, clock);
-                    stage.present(&mut client, surface, &[], true);
-                    continue;
-                }
-                if clock_changed {
-                    // The panel clock ticked: repaint the whole frame so it
-                    // advances even when nothing else damages the desktop.
-                    let cursor_on = cursor_visible && surface_focused && desktop.terminal_focused();
-                    repaint(&mut stage, &desktop, term, cursor_on, clock);
+                let tick_damage = match &mut screen {
+                    Screen::Desktop(desktop) => desktop.tick(now_monotonic_ns()),
+                    Screen::Login(_) => Damage::new(surf_w, surf_h),
+                };
+                if stage.stale || clock_changed {
+                    let cursor_on =
+                        cursor_visible && surface_focused && desktop_terminal_focused(&screen);
+                    repaint(&mut stage, &screen, term, cursor_on, clock);
                     stage.present(&mut client, surface, &[], true);
                     continue;
                 }
                 if tick_damage.any {
-                    let cursor_on = cursor_visible && surface_focused && desktop.terminal_focused();
-                    repaint(&mut stage, &desktop, term, cursor_on, clock);
+                    let cursor_on =
+                        cursor_visible && surface_focused && desktop_terminal_focused(&screen);
+                    repaint(&mut stage, &screen, term, cursor_on, clock);
                     if tick_damage.full {
                         stage.present(&mut client, surface, &[], true);
                     } else {
@@ -577,10 +728,18 @@ pub extern "C" fn _start() -> ! {
                     }
                     continue;
                 }
-                if desktop.popup_open() || !(surface_focused && desktop.terminal_focused()) {
+                let (popup, focused, origin) = match &screen {
+                    Screen::Desktop(desktop) => (
+                        desktop.popup_open(),
+                        desktop.terminal_focused(),
+                        desktop.terminal_origin(),
+                    ),
+                    Screen::Login(_) => continue,
+                };
+                if popup || !(surface_focused && focused) {
                     continue;
                 }
-                let Some(origin) = desktop.terminal_origin() else {
+                let Some(origin) = origin else {
                     continue;
                 };
                 cursor_visible = !cursor_visible;
