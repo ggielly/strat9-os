@@ -1777,6 +1777,11 @@ fn serve_port(
             if !devices.pci.io_write(access.port, access.size, value) {
                 return false;
             }
+            // A configuration write may enable/unmask MSI-X and release
+            // pending vectors: deliver them to the local APIC.
+            for (address, data) in devices.pci.take_pending_msi() {
+                deliver_msi(apic, address, data);
+            }
         } else {
             let Some(value) = devices.pci.io_read(access.port, access.size) else {
                 return false;

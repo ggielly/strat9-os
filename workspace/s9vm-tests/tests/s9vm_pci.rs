@@ -453,6 +453,61 @@ fn msix_table_enable_masking_and_pending_delivery() {
 }
 
 #[test]
+fn queue_completion_and_config_change_route_msix_vectors() {
+    let (mut bridge, address) = virtio_bridge(virtio_device_type::CONSOLE);
+    program_bar(&mut bridge, address, 0x3_0000);
+    let base = 0x3_0000u64;
+    let cap = bridge
+        .function(address)
+        .unwrap()
+        .msix_capability()
+        .expect("MSI-X capability")
+        .config_offset as u16;
+    let table_base = base + u64::from(pci::virtio_window::MSIX_TABLE);
+    // Vector 0: config changes; vector 1: queue 0 completions.
+    assert!(bridge.mmio_write(table_base, 4, 0xFEE0_0000));
+    assert!(bridge.mmio_write(table_base + 8, 4, 0x31));
+    assert!(bridge.mmio_write(table_base + 16, 4, 0xFEE0_0000));
+    assert!(bridge.mmio_write(table_base + 20, 4, 0));
+    assert!(bridge.mmio_write(table_base + 24, 4, 0x30));
+    assert!(bridge.mmio_write(table_base + 28, 4, 0));
+    assert!(bridge.config_write(
+        address,
+        cap + 2,
+        2,
+        u32::from(pci::msix_control::ENABLE)
+    ));
+    // Program queue 0 with MSI-X vector 1 and enable it.
+    assert!(bridge.mmio_write(base + 0x18, 2, 8));
+    assert!(bridge.mmio_write(base + 0x1A, 2, 1));
+    assert!(bridge.mmio_write(base + 0x20, 4, 0x2000));
+    assert!(bridge.mmio_write(base + 0x28, 4, 0x3000));
+    assert!(bridge.mmio_write(base + 0x30, 4, 0x4000));
+    assert!(bridge.mmio_write(base + 0x1C, 2, 1));
+    // Queue completion (used-ring) raises vector 1.
+    assert!(bridge.complete_virtio_queue(address, 0));
+    assert_eq!(bridge.take_pending_msi(), alloc::vec![(0xFEE0_0000, 0x30)]);
+    let off = bridge.mmio_read(base + 0x1E, 2).unwrap();
+    let notify = base + u64::from(pci::virtio_window::NOTIFY) + u64::from(off) * 2;
+    // A driver notify records the queue and raises the same vector.
+    assert!(bridge.mmio_write(notify, 2, 0));
+    assert_eq!(bridge.take_pending_msi(), alloc::vec![(0xFEE0_0000, 0x30)]);
+    // Configuration changes raise the config vector (0) and bump generation.
+    assert!(bridge.mmio_write(base + 0x10, 2, 0));
+    bridge.virtio_mut(address).unwrap().notify_config_change();
+    assert_eq!(bridge.take_pending_msi(), alloc::vec![(0xFEE0_0000, 0x31)]);
+    assert_eq!(bridge.mmio_read(base + 0x15, 1), Some(1));
+    // Disabling MSI-X falls back to the legacy ISR bits, no MSI messages.
+    assert!(bridge.config_write(address, cap + 2, 2, 0));
+    assert!(bridge.complete_virtio_queue(address, 0));
+    bridge.virtio_mut(address).unwrap().notify_config_change();
+    assert!(bridge.take_pending_msi().is_empty());
+    assert_eq!(bridge.mmio_read(base + u64::from(pci::virtio_window::ISR), 1), Some(0x03));
+    // No completion for a disabled or unknown queue.
+    assert!(!bridge.complete_virtio_queue(address, 7));
+}
+
+#[test]
 fn virtio_device_features_are_advertised() {
     let (bridge, address) = virtio_bridge(virtio_device_type::CONSOLE);
     let device = bridge.virtio(address).unwrap();
