@@ -289,9 +289,14 @@ fn base() -> Option<u64> {
 }
 
 fn read32_addr(address: u64) -> u32 {
-    unsafe { core::ptr::read_volatile(address as *const u32) }
+    let value = unsafe { core::ptr::read_volatile(address as *const u32) };
+    // Order the MMIO load before subsequent handler/claim processing.
+    core::sync::atomic::fence(Ordering::SeqCst);
+    value
 }
 
 fn write32_addr(address: u64, value: u32) {
+    // Publish prior memory writes before the device-visible store.
+    core::sync::atomic::fence(Ordering::SeqCst);
     unsafe { core::ptr::write_volatile(address as *mut u32, value) }
 }

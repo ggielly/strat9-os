@@ -102,8 +102,15 @@ impl VirtioRng {
                 }
             };
             let written = written as usize;
-            if written == 0 || written > chunk {
-                return Err("virtio-rng: invalid response length");
+            if written > chunk {
+                // The device overran its descriptor: reset it and refuse
+                // further requests so a corrupted queue is never reused.
+                self.broken = true;
+                virtio_mmio::reset_device(self.base);
+                return Err("virtio-rng: response exceeds submitted buffer");
+            }
+            if written == 0 {
+                return Err("virtio-rng: empty response");
             }
             // SAFETY: the device wrote `written` bytes into the DMA buffer.
             unsafe {
