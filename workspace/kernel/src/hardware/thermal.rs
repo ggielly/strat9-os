@@ -182,7 +182,8 @@ pub fn poll() {
     let mut current = THERMAL_STATE.lock();
     *current = state;
 
-    if AUTO_FAN_CONTROL.load(Ordering::Relaxed) {
+    let temp_valid = state.cpu_temp_c > 0 && state.cpu_temp_c < 130;
+    if AUTO_FAN_CONTROL.load(Ordering::Relaxed) && temp_valid {
         drop(current);
         auto_fan_control(state.cpu_temp_c);
     }

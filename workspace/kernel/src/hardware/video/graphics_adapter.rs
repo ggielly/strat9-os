@@ -202,10 +202,24 @@ impl HeapScreen {
     /// On frame-allocation failure the screen is left empty (`pages` empty):
     /// all surface operations then become no-ops instead of panicking.
     pub fn new_with_format(width: u32, height: u32, bpp: u8, mut format: PixelFormat) -> Self {
+        const MAX_SURFACE_BYTES: usize = 64 * 1024 * 1024;
         format.bits_per_pixel = bpp;
-        let stride = width.saturating_mul(bpp as u32 / 8);
-        let size = stride as usize * height as usize;
-        let page_count = (size + 4095) / 4096;
+        let bpx = (bpp as u32) / 8;
+        let stride = width.checked_mul(bpx).unwrap_or(0);
+        let size = (stride as usize).checked_mul(height as usize).unwrap_or(0);
+        if bpx == 0 || stride == 0 || size == 0 || size > MAX_SURFACE_BYTES {
+            return Self {
+                width,
+                height,
+                stride,
+                bpp,
+                format,
+                pages: Vec::new(),
+                owner_caps: Vec::new(),
+                size: 0,
+            };
+        }
+        let page_count = size.div_ceil(4096);
 
         let mut pages = Vec::with_capacity(page_count);
         let mut owner_caps = Vec::with_capacity(page_count);
@@ -426,7 +440,7 @@ impl DisplayScreen for HeapScreen {
         // full-screen fill would always read back correctly, so only arm the
         // probe for rects of at most 64x64 (the cursor is 16x16). After the
         // copy, read the first four destination bytes back and print them once.
-        if d.width <= 64 && d.height <= 64 {
+        if row_bytes >= 4 && d.width <= 64 && d.height <= 64 {
             if FIRST_COPY.swap(false, core::sync::atomic::Ordering::Relaxed) {
                 let off = d.y as usize * dst_stride + d.x as usize * bpp_bytes;
                 // SAFETY: the clipped damage bounds `off` inside the destination;
@@ -554,18 +568,31 @@ impl GraphicsAdapter for SimpleDisplayAdapter {
             }
         }
 
+        // Clip against both the offscreen surface and the physical display
+        // before copying: a screen larger than the scanout must never write
+        // past the framebuffer stride/height.
+        let d = damage
+            .clip(screen.width(), screen.height())
+            .clip(self.fb_width, self.fb_height);
+        if !d.is_valid() {
+            return;
+        }
+        if (self.fb_stride as usize) < (self.fb_width as usize).saturating_mul(bpp_bytes) {
+            return;
+        }
+
         // Frame-backed surface: copy only the damaged rows, page-aware.
         screen.copy_rows_to(
             self.fb_virt as *mut u8,
             self.fb_stride as usize,
-            damage,
+            d,
             bpp_bytes,
         );
 
         // VirtIO scans out from its own resource: the memcpy above only
         // updates memory, so ask the GPU to transfer + flush the damage.
         if super::framebuffer::Framebuffer::source() == FramebufferSource::VirtioGpu {
-            let d = damage.clip(self.fb_width, self.fb_height);
+            let d = d;
             if d.is_valid() {
                 if let Some(gpu) = crate::hardware::virtio::gpu::get_gpu() {
                     if gpu.using_external_backing() {

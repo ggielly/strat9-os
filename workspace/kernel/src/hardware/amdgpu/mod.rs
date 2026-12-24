@@ -122,13 +122,24 @@ pub fn init() {
         dev.subclass
     );
 
-    let bar0 = match dev.read_bar_raw(0) {
-        Some(addr) => addr,
-        None => {
-            crate::serial_println!("[amdgpu] BAR0 not available");
+    let bar0 = match dev.read_bar(0) {
+        Some(pci::Bar::Memory32 { addr, .. }) => addr as u64,
+        Some(pci::Bar::Memory64 { addr, .. }) => addr,
+        _ => {
+            crate::serial_println!("[amdgpu] BAR0 not a memory BAR");
             return;
         }
     };
+    if bar0 == 0 || bar0 & 3 != 0 || bar0.checked_add(0x7000).is_none() {
+        crate::serial_println!("[amdgpu] invalid BAR0 {:#x}", bar0);
+        return;
+    }
+    dev.enable_memory_space();
+    crate::memory::paging::ensure_identity_map_range(bar0, 0x7000);
+    if !crate::memory::paging::is_hhdm_range_mapped_now(bar0, 0x7000) {
+        crate::serial_println!("[amdgpu] BAR0 not mapped");
+        return;
+    }
 
     let hhdm = crate::memory::hhdm_offset();
     let mmio = unsafe { Mmio::new((bar0 + hhdm) as usize) };

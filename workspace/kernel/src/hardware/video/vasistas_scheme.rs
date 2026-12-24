@@ -283,7 +283,16 @@ impl Scheme for DisplayScheme {
             }
         }
 
-        self.handles.write().insert(id, handle.clone());
+        {
+            let mut handles = self.handles.write();
+            if handles.len() >= MAX_HANDLES {
+                if let Handle::Screen(_, _, true) = &handle {
+                    crate::vasistas_state::release_vasistas();
+                }
+                return Err(SyscallError::OutOfMemory);
+            }
+            handles.insert(id, handle.clone());
+        }
 
         let flags = match &handle {
             Handle::Root => FileFlags::DIRECTORY,
@@ -400,7 +409,10 @@ impl Scheme for DisplayScheme {
             Handle::Root | Handle::Info | Handle::Snapshot(..) => {
                 Err(SyscallError::PermissionDenied)
             }
-            Handle::Screen(_display_id, screen, _) => {
+            Handle::Screen(_display_id, screen, writable) => {
+                if !*writable {
+                    return Err(SyscallError::PermissionDenied);
+                }
                 // Write pixel data to offscreen buffer.
                 //
                 // Wire format v2:

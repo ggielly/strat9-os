@@ -307,6 +307,16 @@ fn validate_boot_geometry(
     if !format.is_supported() {
         return Err("Unsupported pixel format (expected 32/24 bpp R-G-B)");
     }
+    let bytes_per_pixel = (format.bits_per_pixel as usize) / 8;
+    let row_bytes = (width as usize)
+        .checked_mul(bytes_per_pixel)
+        .ok_or("Framebuffer row overflow")?;
+    if (stride as usize) < row_bytes {
+        return Err("Framebuffer stride smaller than width");
+    }
+    (stride as usize)
+        .checked_mul(height as usize)
+        .ok_or("Framebuffer size overflow")?;
     Ok(())
 }
 
@@ -417,6 +427,11 @@ impl Framebuffer {
     /// Returns the buffers owned by this instance to the allocator.
     fn release_owned_buffers(&self) {
         if let Some(db) = self.double_buffer.as_ref() {
+            if self.zero_copy_backing {
+                if let Some(gpu) = gpu::get_gpu() {
+                    gpu.detach_external_backing();
+                }
+            }
             crate::sync::with_irqs_disabled(|token| {
                 memory::free_phys_contiguous(token, db.frame, db.order);
             });
@@ -518,7 +533,12 @@ impl Framebuffer {
 
         // Allocate double buffer for VirtIO GPU (physically contiguous).
         let stride = gpu_info.stride;
-        let db_size = (stride as usize) * (gpu_info.height as usize);
+        if (stride as usize) < (gpu_info.width as usize).saturating_mul(4) {
+            return Err("Invalid VirtIO framebuffer stride");
+        }
+        let db_size = (stride as usize)
+            .checked_mul(gpu_info.height as usize)
+            .ok_or("Invalid VirtIO framebuffer size")?;
         if db_size == 0 {
             return Err("Invalid VirtIO framebuffer size");
         }

@@ -65,9 +65,18 @@ unsafe impl Sync for HpetInfo {}
 static HPET_INFO: Mutex<Option<HpetInfo>> = Mutex::new(None);
 static HPET_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
-/// Performs the hpet read operation.
+/// Performs the hpet read operation (respecting 32-bit main counter).
 unsafe fn hpet_read(mmio_base: usize, offset: usize) -> u64 {
     core::ptr::read_volatile((mmio_base + offset) as *const u64)
+}
+
+/// Read the main counter using its real width.
+unsafe fn read_counter_raw(mmio_base: usize, is_64bit: bool) -> u64 {
+    if is_64bit {
+        hpet_read(mmio_base, HPET_MAIN_COUNTER)
+    } else {
+        core::ptr::read_volatile((mmio_base + HPET_MAIN_COUNTER) as *const u32) as u64
+    }
 }
 
 /// Performs the hpet write operation.
@@ -155,7 +164,7 @@ pub fn init() -> Result<(), &'static str> {
 pub fn read_counter() -> u64 {
     let info = HPET_INFO.lock();
     match *info {
-        Some(ref hpet) => unsafe { hpet_read(hpet.mmio_base, HPET_MAIN_COUNTER) },
+        Some(ref hpet) => unsafe { read_counter_raw(hpet.mmio_base, hpet.is_64bit) },
         None => 0,
     }
 }
@@ -210,10 +219,12 @@ pub fn delay_us(us: u64) {
     }
 
     // Snapshot the values we need under a single lock acquisition.
-    let (mmio_base, period_ns) = {
+    let (mmio_base, period_ns, is_64bit) = {
         let info = HPET_INFO.lock();
         match *info {
-            Some(ref h) if h.tick_period_ns > 0 => (h.mmio_base, h.tick_period_ns as u64),
+            Some(ref h) if h.tick_period_ns > 0 => {
+                (h.mmio_base, h.tick_period_ns as u64, h.is_64bit)
+            }
             _ => return,
         }
     };
@@ -225,8 +236,17 @@ pub fn delay_us(us: u64) {
     };
 
     // Direct volatile read : no Mutex involved.
-    let start = unsafe { hpet_read(mmio_base, HPET_MAIN_COUNTER) };
-    while unsafe { hpet_read(mmio_base, HPET_MAIN_COUNTER) }.wrapping_sub(start) < ticks_needed {
+    let start = unsafe { read_counter_raw(mmio_base, is_64bit) };
+    loop {
+        let now = unsafe { read_counter_raw(mmio_base, is_64bit) };
+        let elapsed = if is_64bit {
+            now.wrapping_sub(start)
+        } else {
+            (now as u32).wrapping_sub(start as u32) as u64
+        };
+        if elapsed >= ticks_needed {
+            break;
+        }
         core::hint::spin_loop();
     }
 }
