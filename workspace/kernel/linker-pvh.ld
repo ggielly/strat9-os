@@ -36,6 +36,7 @@ SECTIONS
         *(.data .data.*)
 
         /* Component initialization entries */
+        . = ALIGN(8);
         __start_component_entries = .;
         KEEP(*(.component_entries))
         __stop_component_entries = .;
