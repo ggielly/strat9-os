@@ -2798,3 +2798,16 @@ fn control_register_exit_replays_cr8_from_instruction_bytes() {
     assert_eq!(guest.regs[0], 7);
     assert_eq!(guest.rip, rip + 4);
 }
+
+#[test]
+fn device_state_snapshot_roundtrips() {
+    let mut devices = Devices::new();
+    assert!(devices.blk.write_sector(0, b"SNAP-DEV"));
+    devices.rng.mix_seed(0x1234_5678);
+    let snapshot = devices.snapshot_state();
+    let mut restored = Devices::new();
+    assert!(restored.restore_state(&snapshot));
+    assert_eq!(restored.snapshot_state(), snapshot);
+    assert_eq!(&restored.blk.disk()[..8], b"SNAP-DEV");
+    assert!(!restored.restore_state(&snapshot[..snapshot.len() - 1]));
+}
