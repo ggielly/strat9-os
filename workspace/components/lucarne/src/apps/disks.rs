@@ -24,7 +24,7 @@
 use alloc::{boxed::Box, format, string::String, vec::Vec};
 
 use lucarne_core::{
-    path,
+    columns, path,
     procfs::format_bytes,
     selection::{clamp_scroll, move_selection, page_delta},
 };
@@ -32,8 +32,9 @@ use lucarne_theme::{
     serenity::{FrameStyle, Rect},
     win95,
 };
+use vasistas_protocol::CURSOR_SHAPE_RESIZE_H;
 
-use super::{App, AppAction, AppEnv, KeyEvent, WinKind};
+use super::{App, AppAction, AppEnv, ColumnState, KeyEvent, WinKind};
 use crate::{desktop::Canvas, vfs};
 
 const MOUNTS: [&str; 7] = ["/", "/ram", "/initfs", "/proc", "/dev", "/net", "/srv"];
@@ -41,6 +42,7 @@ const ROW_H: u32 = 18;
 const HEADER_H: u32 = 18;
 const SCROLL_W: u32 = 14;
 const WALK_LIMIT: usize = 1024;
+const COLUMN_WEIGHTS: [u32; 4] = [22, 30, 20, 28];
 
 /// Create the Disk Management application state.
 pub fn new() -> Box<dyn App> {
@@ -48,6 +50,7 @@ pub fn new() -> Box<dyn App> {
         rows: load_rows(),
         selected: Some(0),
         scroll: 0,
+        cols: ColumnState::new(),
     })
 }
 
@@ -64,6 +67,7 @@ struct DisksApp {
     rows: Vec<VolumeRow>,
     selected: Option<usize>,
     scroll: usize,
+    cols: ColumnState,
 }
 
 struct Layout {
@@ -153,6 +157,25 @@ fn scrollbar_rect(table: Rect, count: usize, visible: usize) -> Option<Rect> {
         SCROLL_W,
         rows.h,
     ))
+}
+
+fn table_column_widths(
+    table: Rect,
+    count: usize,
+    visible: usize,
+    cols: &ColumnState,
+) -> (u32, [u32; 4]) {
+    let bar = scrollbar_rect(table, count, visible);
+    let col_w = table
+        .w
+        .saturating_sub(4 + if bar.is_some() { SCROLL_W } else { 0 });
+    let mut widths = [0u32; 4];
+    cols.fitted_into(col_w, &COLUMN_WEIGHTS, columns::MIN_COLUMN_W, &mut widths);
+    (col_w, widths)
+}
+
+fn table_header(table: Rect, col_w: u32) -> Rect {
+    make_rect(table.x + 2, table.y + 2, col_w, HEADER_H - 2)
 }
 
 fn click_scrollbar(track: Rect, y: i32, scroll: usize, count: usize, visible: usize) -> usize {
@@ -345,13 +368,11 @@ impl App for DisksApp {
         let scroll = clamp_scroll(self.scroll, sel, visible, count);
         let bar = scrollbar_rect(lay.table, count, visible);
         let rows = rows_rect(lay.table);
-        let col_w = rows
-            .w
-            .saturating_sub(4 + if bar.is_some() { SCROLL_W } else { 0 });
-        let mount_w = (col_w * 22 / 100).clamp(40, 90);
-        let status_w = (col_w * 30 / 100).clamp(48, 110);
-        let entries_w = (col_w * 20 / 100).clamp(40, 80);
-        let bytes_w = col_w.saturating_sub(mount_w + status_w + entries_w);
+        let (col_w, widths) = table_column_widths(lay.table, count, visible, &self.cols);
+        let mount_w = widths[0];
+        let status_w = widths[1];
+        let entries_w = widths[2];
+        let bytes_w = widths[3];
         let hx = lay.table.x + 2;
         let hy = lay.table.y + 2;
         win95::paint_header_cell(
@@ -388,6 +409,17 @@ impl App for DisksApp {
             "Bytes",
             true,
         );
+        let header = table_header(lay.table, col_w);
+        let mut div_x = hx as i64;
+        for (i, &w) in widths.iter().enumerate().take(3) {
+            div_x += w as i64;
+            win95::paint_header_divider(
+                canvas,
+                header,
+                div_x as i32,
+                self.cols.highlighted() == Some(i),
+            );
+        }
 
         if count == 0 {
             win95::draw_text_aa(
@@ -554,6 +586,8 @@ impl App for DisksApp {
         env: &AppEnv,
         out: &mut Vec<AppAction>,
     ) -> bool {
+        let x = env.content.x + x;
+        let y = env.content.y + y;
         let lay = layout(env.content);
         if hit(lay.buttons[0], x, y) {
             self.rows = load_rows();
@@ -571,6 +605,17 @@ impl App for DisksApp {
         let count = self.rows.len();
         let visible = visible_rows(lay.table);
         let sel = effective_selection(self.selected, count);
+        {
+            let (col_w, _) = table_column_widths(lay.table, count, visible, &self.cols);
+            let header = table_header(lay.table, col_w);
+            if hit(header, x, y)
+                && self
+                    .cols
+                    .press(col_w, &COLUMN_WEIGHTS, columns::MIN_COLUMN_W, header.x, x)
+            {
+                return true;
+            }
+        }
         if let Some(track) = scrollbar_rect(lay.table, count, visible) {
             if hit(track, x, y) {
                 let next = click_scrollbar(
@@ -601,6 +646,64 @@ impl App for DisksApp {
             }
         }
         false
+    }
+
+    fn pointer_motion(
+        &mut self,
+        local_x: i32,
+        local_y: i32,
+        env: &AppEnv,
+        _out: &mut Vec<AppAction>,
+    ) -> bool {
+        let x = env.content.x + local_x;
+        let y = env.content.y + local_y;
+        let lay = layout(env.content);
+        let count = self.rows.len();
+        let visible = visible_rows(lay.table);
+        let (col_w, _) = table_column_widths(lay.table, count, visible, &self.cols);
+        let header = table_header(lay.table, col_w);
+        if self.cols.dragging() {
+            return self
+                .cols
+                .motion(col_w, &COLUMN_WEIGHTS, columns::MIN_COLUMN_W, x);
+        }
+        self.cols.hover_update(
+            col_w,
+            &COLUMN_WEIGHTS,
+            columns::MIN_COLUMN_W,
+            header.x,
+            x,
+            hit(header, x, y),
+        )
+    }
+
+    fn pointer_release(
+        &mut self,
+        _local_x: i32,
+        _local_y: i32,
+        _button: u8,
+        _env: &AppEnv,
+        _out: &mut Vec<AppAction>,
+    ) -> bool {
+        self.cols.release()
+    }
+
+    fn cursor_at(&self, local_x: i32, local_y: i32, env: &AppEnv) -> Option<u32> {
+        if self.cols.dragging() {
+            return Some(CURSOR_SHAPE_RESIZE_H);
+        }
+        let x = env.content.x + local_x;
+        let y = env.content.y + local_y;
+        let lay = layout(env.content);
+        let count = self.rows.len();
+        let visible = visible_rows(lay.table);
+        let (col_w, widths) = table_column_widths(lay.table, count, visible, &self.cols);
+        let header = table_header(lay.table, col_w);
+        if !hit(header, x, y) {
+            return None;
+        }
+        columns::hit_divider(&widths, header.x, x, columns::COLUMN_GRIP_TOLERANCE)
+            .map(|_| CURSOR_SHAPE_RESIZE_H)
     }
 
     fn pointer_axis(

@@ -21,8 +21,9 @@
  */
 //! Task manager application: processes, memory performance and silos.
 
-use alloc::{boxed::Box, format, string::String, vec::Vec};
+use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
 use lucarne_core::{
+    columns,
     procfs::{self, MemInfo, ProcStatus},
     selection,
 };
@@ -30,8 +31,9 @@ use lucarne_theme::{
     serenity::{Rect, Target},
     win95,
 };
+use vasistas_protocol::CURSOR_SHAPE_RESIZE_H;
 
-use super::{App, AppAction, AppEnv, KeyEvent};
+use super::{App, AppAction, AppEnv, ColumnState, KeyEvent};
 use crate::{desktop::Canvas, vfs};
 
 const MAX_PROCS: usize = 128;
@@ -64,6 +66,8 @@ const KEY_PGDN: u16 = 0x151;
 const TAB_LABELS: [&str; 3] = ["Processes", "Performance", "Services"];
 const PROC_COLS: [&str; 5] = ["PID", "Name", "State", "PPID", "Memory"];
 const SILO_COLS: [&str; 5] = ["ID", "State", "Name", "Tasks", "Mem"];
+const PROC_WEIGHTS: [u32; 5] = [1, 4, 2, 1, 2];
+const SILO_FALLBACK_WEIGHTS: [u32; 5] = [1, 1, 3, 1, 1];
 
 #[derive(Clone)]
 struct ProcRow {
@@ -103,6 +107,8 @@ pub struct TaskManager {
     silos: Silos,
     selected_silo: Option<usize>,
     scroll_silo: usize,
+    proc_cols: ColumnState,
+    silo_cols: ColumnState,
     last_refresh_ns: u64,
 }
 
@@ -131,6 +137,8 @@ pub fn new() -> Box<dyn App> {
         },
         selected_silo: None,
         scroll_silo: 0,
+        proc_cols: ColumnState::new(),
+        silo_cols: ColumnState::new(),
         last_refresh_ns: 0,
     };
     app.refresh();
@@ -234,11 +242,17 @@ fn parse_silos(raw: &str) -> Silos {
     }
 }
 
-fn silo_index(columns: &[String], name: &str, default: usize) -> usize {
-    columns
-        .iter()
-        .position(|c| c.eq_ignore_ascii_case(name))
-        .unwrap_or(default)
+fn silo_column_weight(name: &str) -> u32 {
+    if name.eq_ignore_ascii_case("name") {
+        3
+    } else if name.eq_ignore_ascii_case("id")
+        || name.eq_ignore_ascii_case("state")
+        || name.eq_ignore_ascii_case("tasks")
+    {
+        1
+    } else {
+        2
+    }
 }
 
 fn silo_cell(row: &SiloRow, idx: usize) -> &str {
@@ -379,6 +393,32 @@ impl TaskManager {
         }
     }
 
+    fn services_labels(&self) -> Vec<&str> {
+        if self.silos.columns.is_empty() {
+            SILO_COLS.to_vec()
+        } else {
+            self.silos
+                .columns
+                .iter()
+                .take(MAX_SILO_CELLS)
+                .map(String::as_str)
+                .collect()
+        }
+    }
+
+    fn services_weights(&self) -> Vec<u32> {
+        if self.silos.columns.is_empty() {
+            SILO_FALLBACK_WEIGHTS.to_vec()
+        } else {
+            self.silos
+                .columns
+                .iter()
+                .take(MAX_SILO_CELLS)
+                .map(|name| silo_column_weight(name))
+                .collect()
+        }
+    }
+
     fn tab_count(&self) -> usize {
         match self.tab {
             0 => self.procs.len(),
@@ -439,8 +479,17 @@ impl TaskManager {
         );
 
         let (area, track, visible) = rows_area(width, height);
-        let cols = columns_for(area.w, false);
-        self.paint_table_header(canvas, content, area.x, cols, &PROC_COLS);
+        let mut cols = [0u32; 5];
+        self.proc_cols
+            .fitted_into(area.w, &PROC_WEIGHTS, columns::MIN_COLUMN_W, &mut cols);
+        self.paint_table_header(
+            canvas,
+            content,
+            area.x,
+            &cols,
+            &PROC_COLS,
+            self.proc_cols.highlighted(),
+        );
         let count = self.procs.len();
         let scroll = if visible == 0 {
             0
@@ -744,8 +793,19 @@ impl TaskManager {
         );
 
         let (area, track, visible) = rows_area(width, height);
-        let cols = columns_for(area.w, true);
-        self.paint_table_header(canvas, content, area.x, cols, &SILO_COLS);
+        let labels = self.services_labels();
+        let weights = self.services_weights();
+        let mut cols = vec![0u32; labels.len()];
+        self.silo_cols
+            .fitted_into(area.w, &weights, columns::MIN_COLUMN_W, &mut cols);
+        self.paint_table_header(
+            canvas,
+            content,
+            area.x,
+            &cols,
+            &labels,
+            self.silo_cols.highlighted(),
+        );
         let count = self.silos.rows.len();
         let scroll = if visible == 0 {
             0
@@ -763,12 +823,6 @@ impl TaskManager {
                 visible as i32,
             );
         }
-        let columns = &self.silos.columns;
-        let id_idx = silo_index(columns, "id", 0);
-        let state_idx = silo_index(columns, "state", 1);
-        let name_idx = silo_index(columns, "name", 10);
-        let tasks_idx = silo_index(columns, "tasks", 2);
-        let mem_idx = silo_index(columns, "mem_used", 3);
         for vi in 0..visible {
             let idx = scroll + vi;
             let Some(row) = self.silos.rows.get(idx) else {
@@ -788,18 +842,20 @@ impl TaskManager {
             } else {
                 win95::WINDOW_TEXT
             };
-            let mem = silo_mem_text(silo_cell(row, mem_idx));
-            let id = silo_cell(row, id_idx);
-            let state = silo_cell(row, state_idx);
-            let name = silo_cell(row, name_idx);
-            let tasks = silo_cell(row, tasks_idx);
-            paint_cells(
-                canvas,
-                surf,
-                &cols,
-                &[id, state, name, tasks, mem.as_str()],
-                color,
-            );
+            let cells_owned: Vec<String> = labels
+                .iter()
+                .enumerate()
+                .map(|(ci, label)| {
+                    let raw = silo_cell(row, ci);
+                    if label.to_ascii_lowercase().contains("mem") {
+                        silo_mem_text(raw)
+                    } else {
+                        String::from(raw)
+                    }
+                })
+                .collect();
+            let cells: Vec<&str> = cells_owned.iter().map(String::as_str).collect();
+            paint_cells(canvas, surf, &cols, &cells, color);
         }
 
         let details = details_rect(width, height);
@@ -860,20 +916,39 @@ impl TaskManager {
         canvas: &mut Canvas,
         content: Rect,
         x: i32,
-        cols: [u32; 5],
-        labels: &[&str; 5],
+        cols: &[u32],
+        labels: &[&str],
+        highlighted: Option<usize>,
     ) {
         let mut cx = x;
-        for (i, width) in cols.iter().enumerate() {
+        for (i, &width) in cols.iter().enumerate() {
             let cell_local = Rect {
                 x: cx,
                 y: HEADER_Y,
-                w: *width,
+                w: width,
                 h: HEADER_H,
             };
             let surf = on(content, cell_local);
-            win95::paint_header_cell(canvas, surf, labels[i], false);
-            cx += *width as i32;
+            win95::paint_header_cell(canvas, surf, labels.get(i).copied().unwrap_or(""), false);
+            cx += width as i32;
+        }
+        let total_w: u32 = cols
+            .iter()
+            .fold(0u64, |acc, &w| acc + w as u64)
+            .min(u32::MAX as u64) as u32;
+        let header = on(
+            content,
+            Rect {
+                x,
+                y: HEADER_Y,
+                w: total_w,
+                h: HEADER_H,
+            },
+        );
+        let mut div_x = header.x as i64;
+        for (i, &width) in cols.iter().enumerate().take(cols.len().saturating_sub(1)) {
+            div_x += width as i64;
+            win95::paint_header_divider(canvas, header, div_x as i32, highlighted == Some(i));
         }
     }
 }
@@ -921,6 +996,8 @@ impl App for TaskManager {
                 if self.tab == i {
                     return false;
                 }
+                self.proc_cols.reset_interaction();
+                self.silo_cols.reset_interaction();
                 self.tab = i;
                 return true;
             }
@@ -934,6 +1011,25 @@ impl App for TaskManager {
             return false;
         }
         let (area, _, visible) = rows_area(width, height);
+        let header = table_header_rect(width, height);
+        if in_rect(header, local_x, local_y) {
+            let started = if self.tab == 0 {
+                self.proc_cols.press(
+                    area.w,
+                    &PROC_WEIGHTS,
+                    columns::MIN_COLUMN_W,
+                    header.x,
+                    local_x,
+                )
+            } else {
+                let weights = self.services_weights();
+                self.silo_cols
+                    .press(area.w, &weights, columns::MIN_COLUMN_W, header.x, local_x)
+            };
+            if started {
+                return true;
+            }
+        }
         if visible == 0 || !in_rect(area, local_x, local_y) {
             return false;
         }
@@ -953,6 +1049,102 @@ impl App for TaskManager {
         let scroll = selection::clamp_scroll(self.active_scroll(), Some(row), visible, count);
         self.set_active_scroll(scroll);
         true
+    }
+
+    fn pointer_motion(
+        &mut self,
+        local_x: i32,
+        local_y: i32,
+        env: &AppEnv,
+        _out: &mut Vec<AppAction>,
+    ) -> bool {
+        if self.tab != 0 && self.tab != 2 {
+            return false;
+        }
+        let width = env.content.w;
+        let height = env.content.h;
+        let (area, _, _) = rows_area(width, height);
+        let header = table_header_rect(width, height);
+        let in_header = in_rect(header, local_x, local_y);
+        if self.tab == 0 {
+            if self.proc_cols.dragging() {
+                return self.proc_cols.motion(
+                    area.w,
+                    &PROC_WEIGHTS,
+                    columns::MIN_COLUMN_W,
+                    local_x,
+                );
+            }
+            self.proc_cols.hover_update(
+                area.w,
+                &PROC_WEIGHTS,
+                columns::MIN_COLUMN_W,
+                header.x,
+                local_x,
+                in_header,
+            )
+        } else {
+            let weights = self.services_weights();
+            if self.silo_cols.dragging() {
+                return self
+                    .silo_cols
+                    .motion(area.w, &weights, columns::MIN_COLUMN_W, local_x);
+            }
+            self.silo_cols.hover_update(
+                area.w,
+                &weights,
+                columns::MIN_COLUMN_W,
+                header.x,
+                local_x,
+                in_header,
+            )
+        }
+    }
+
+    fn pointer_release(
+        &mut self,
+        _local_x: i32,
+        _local_y: i32,
+        _button: u8,
+        _env: &AppEnv,
+        _out: &mut Vec<AppAction>,
+    ) -> bool {
+        let proc_changed = self.proc_cols.release();
+        let silo_changed = self.silo_cols.release();
+        proc_changed || silo_changed
+    }
+
+    fn cursor_at(&self, local_x: i32, local_y: i32, env: &AppEnv) -> Option<u32> {
+        if self.tab == 0 && self.proc_cols.dragging() {
+            return Some(CURSOR_SHAPE_RESIZE_H);
+        }
+        if self.tab == 2 && self.silo_cols.dragging() {
+            return Some(CURSOR_SHAPE_RESIZE_H);
+        }
+        if self.tab != 0 && self.tab != 2 {
+            return None;
+        }
+        let width = env.content.w;
+        let height = env.content.h;
+        let (area, _, _) = rows_area(width, height);
+        let header = table_header_rect(width, height);
+        if !in_rect(header, local_x, local_y) {
+            return None;
+        }
+        if self.tab == 0 {
+            let mut cols = [0u32; 5];
+            self.proc_cols
+                .fitted_into(area.w, &PROC_WEIGHTS, columns::MIN_COLUMN_W, &mut cols);
+            columns::hit_divider(&cols, header.x, local_x, columns::COLUMN_GRIP_TOLERANCE)
+                .map(|_| CURSOR_SHAPE_RESIZE_H)
+        } else {
+            let weights = self.services_weights();
+            let mut cols = vec![0u32; weights.len()];
+            self.silo_cols
+                .fitted_into(area.w, &weights, columns::MIN_COLUMN_W, &mut cols);
+            columns::hit_divider(&cols, header.x, local_x, columns::COLUMN_GRIP_TOLERANCE)
+                .map(|_| CURSOR_SHAPE_RESIZE_H)
+        }
     }
 
     fn pointer_axis(
@@ -1139,39 +1331,33 @@ fn rows_area(width: u32, height: u32) -> (Rect, Rect, usize) {
     (area, track, visible)
 }
 
-fn columns_for(width: u32, services: bool) -> [u32; 5] {
-    if services {
-        let id = 40.min(width / 5).max(28);
-        let state = (width / 5).clamp(44, 84);
-        let tasks = 48.min(width / 6).max(34);
-        let mem = (width / 4).clamp(54, 84);
-        let name = width.saturating_sub(id + state + tasks + mem);
-        [id, state, name, tasks, mem]
-    } else {
-        let pid = 44.min(width / 6).max(32);
-        let ppid = 44.min(width / 6).max(32);
-        let state = (width / 4).clamp(52, 96);
-        let mem = (width / 4).clamp(56, 88);
-        let name = width.saturating_sub(pid + ppid + state + mem);
-        [pid, name, state, ppid, mem]
+fn table_header_rect(width: u32, height: u32) -> Rect {
+    let (area, _, _) = rows_area(width, height);
+    Rect {
+        x: area.x,
+        y: HEADER_Y,
+        w: area.w,
+        h: HEADER_H,
     }
 }
 
-fn paint_cells(canvas: &mut Canvas, row: Rect, cols: &[u32; 5], cells: &[&str; 5], color: u32) {
+fn paint_cells(canvas: &mut Canvas, row: Rect, cols: &[u32], cells: &[&str], color: u32) {
     let line_h = win95::font_line_height() as i32;
     let ty = row.y + ((row.h as i32 - line_h) / 2).max(0);
     let mut cx = row.x;
-    for (i, width) in cols.iter().enumerate() {
-        if *width >= 6 {
+    for (i, &width) in cols.iter().enumerate() {
+        if width >= 6 {
             let cell = Rect {
                 x: cx,
                 y: row.y,
-                w: *width,
+                w: width,
                 h: row.h,
             };
-            win95::draw_text_aa(canvas, cell.x + 3, ty, cells[i], color, cell);
+            if let Some(text) = cells.get(i) {
+                win95::draw_text_aa(canvas, cell.x + 3, ty, text, color, cell);
+            }
         }
-        cx += *width as i32;
+        cx += width as i32;
     }
 }
 

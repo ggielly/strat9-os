@@ -34,6 +34,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod calc;
+pub mod columns;
 pub mod editor;
 pub mod geom;
 pub mod image;

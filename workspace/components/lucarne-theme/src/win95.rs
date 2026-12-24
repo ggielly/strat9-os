@@ -1897,6 +1897,34 @@ pub fn paint_header_cell<T: Target + ?Sized>(
     draw_text_aa(t, clamp_i32(x), clamp_i32(ty), prefix, WINDOW_TEXT, clip);
 }
 
+/// Resizable column divider inside a header strip: a subtle etched 1 px
+/// separator (`SHADOW` left, `LIGHT` right), replaced by a `SELECTION`
+/// highlight while hovered or dragged. Coordinates are clipped to `header`
+/// so a divider on an edge or degenerate header paints nothing.
+pub fn paint_header_divider<T: Target + ?Sized>(t: &mut T, header: Rect, x: i32, hovered: bool) {
+    if header.w == 0 || header.h == 0 {
+        return;
+    }
+    let x0 = header.x as i64;
+    let x1 = x0 + header.w as i64;
+    let x = x as i64;
+    if x <= x0 || x >= x1 {
+        return;
+    }
+    let y0 = header.y as i64;
+    let y1 = y0 + header.h as i64;
+    let mut y = y0;
+    while y < y1 {
+        if hovered {
+            put_clipped(t, header, x, y, SELECTION);
+        } else {
+            put_clipped(t, header, x - 1, y, SHADOW);
+            put_clipped(t, header, x, y, LIGHT);
+        }
+        y += 1;
+    }
+}
+
 /// Tab: active tab raised with a lit face, inactive tab face recessed; label
 /// centered and clipped to the tab.
 pub fn paint_tab<T: Target + ?Sized>(t: &mut T, rect: Rect, label: &str, active: bool) {
@@ -3916,5 +3944,49 @@ mod tests {
         let scroll = start_menu_scroll_for_index(&entries, max_h, entries.len() - 1);
         let (s, e) = start_menu_visible_range(&entries, max_h, scroll);
         assert!(scroll <= max_scroll && entries.len() - 1 >= s && entries.len() - 1 < e);
+    }
+
+    #[test]
+    fn header_divider_paints_etched_and_hovered_clipped() {
+        let header = Rect {
+            x: 4,
+            y: 2,
+            w: 20,
+            h: 10,
+        };
+        let mut t = Buf::new(32, 16);
+        paint_header_divider(&mut t, header, 10, false);
+        for y in 2..12u32 {
+            assert_eq!(t.get(9, y), SHADOW);
+            assert_eq!(t.get(10, y), LIGHT);
+        }
+        // Edges outside the header remain untouched.
+        assert_eq!(t.get(8, 2), SENTINEL);
+        assert_eq!(t.get(11, 2), SENTINEL);
+        assert_eq!(t.get(10, 12), SENTINEL);
+
+        let mut hover = Buf::new(32, 16);
+        paint_header_divider(&mut hover, header, 10, true);
+        for y in 2..12u32 {
+            assert_eq!(hover.get(10, y), SELECTION);
+            assert_eq!(hover.get(9, y), SENTINEL);
+        }
+
+        // Boundary calls paint nothing.
+        let mut t = Buf::new(32, 16);
+        paint_header_divider(&mut t, header, 4, false);
+        paint_header_divider(&mut t, header, 24, false);
+        paint_header_divider(&mut t, header, 3, false);
+        paint_header_divider(&mut t, header, 25, false);
+        assert_eq!(t.count(SENTINEL), 32 * 16);
+        let mut t = Buf::new(32, 16);
+        let empty = Rect {
+            x: 4,
+            y: 2,
+            w: 0,
+            h: 10,
+        };
+        paint_header_divider(&mut t, empty, 4, true);
+        assert_eq!(t.count(SENTINEL), 32 * 16);
     }
 }

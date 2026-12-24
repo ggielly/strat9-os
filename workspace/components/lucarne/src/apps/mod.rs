@@ -39,7 +39,8 @@
 //! 0x01) plus the modifier state. Applications must not handle Enter or
 //! Backspace twice when they already handle them in `text()`.
 
-use alloc::{boxed::Box, string::String, vec::Vec};
+use alloc::{boxed::Box, string::String, vec, vec::Vec};
+use lucarne_core::columns::{self, COLUMN_GRIP_TOLERANCE};
 use lucarne_theme::{serenity::Rect as ThemeRect, win95, MenuItem};
 
 use crate::desktop::{Canvas, ThemeKind};
@@ -602,6 +603,153 @@ pub struct AppEnv<'a> {
     pub trash: &'a [TrashItem],
 }
 
+/// Resizable column store shared by the table applications.
+///
+/// Widths are lazily initialized from proportional `default_widths` the first
+/// time they are fitted or hit-tested, then re-fitted to the current table
+/// width on every paint/input so a window resize preserves the user's prefix
+/// widths and keeps the last column filling the remainder. Only one divider
+/// drag is active at a time; the pointer x is remembered in the same
+/// coordinate space the caller passes to [`ColumnState::press`] and
+/// [`ColumnState::motion`].
+#[derive(Default)]
+pub(crate) struct ColumnState {
+    widths: Vec<u32>,
+    drag: Option<usize>,
+    drag_last_x: i32,
+    hover: Option<usize>,
+}
+
+impl ColumnState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn ready(&self, n: usize) -> bool {
+        self.widths.len() == n && self.widths.iter().any(|&w| w != 0)
+    }
+
+    /// Initialize or re-fit the stored widths for `weights.len()` columns.
+    fn ensure(&mut self, total_w: u32, weights: &[u32], min_w: u32) {
+        let n = weights.len();
+        if n == 0 {
+            self.widths.clear();
+            self.drag = None;
+            self.hover = None;
+            return;
+        }
+        if self.widths.len() != n {
+            self.widths = vec![0u32; n];
+            self.drag = None;
+            self.hover = None;
+        }
+        if self.widths.iter().all(|&w| w == 0) {
+            columns::default_widths(&mut self.widths, total_w, weights, min_w);
+        } else {
+            columns::fit_columns(&mut self.widths, total_w, min_w);
+        }
+    }
+
+    /// Write the fitted widths for `total_w` into `out` without mutating the
+    /// stored state (safe to call from `&self` paint methods).
+    pub fn fitted_into(&self, total_w: u32, weights: &[u32], min_w: u32, out: &mut [u32]) {
+        let n = out.len().min(weights.len());
+        for (i, slot) in out.iter_mut().enumerate().take(n) {
+            *slot = self.widths.get(i).copied().unwrap_or(0);
+        }
+        for slot in out.iter_mut().skip(n) {
+            *slot = 0;
+        }
+        if n == 0 {
+            return;
+        }
+        if self.ready(n) {
+            columns::fit_columns(&mut out[..n], total_w, min_w);
+        } else {
+            columns::default_widths(&mut out[..n], total_w, &weights[..n], min_w);
+        }
+    }
+
+    /// Try to start a divider drag at `px` (in the coordinate space whose
+    /// first column starts at `x0`). Returns true when a divider was hit.
+    pub fn press(&mut self, total_w: u32, weights: &[u32], min_w: u32, x0: i32, px: i32) -> bool {
+        self.ensure(total_w, weights, min_w);
+        if let Some(i) = columns::hit_divider(&self.widths, x0, px, COLUMN_GRIP_TOLERANCE) {
+            self.drag = Some(i);
+            self.drag_last_x = px;
+            self.hover = Some(i);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Continue an active divider drag to `px`. Returns true when a width
+    /// changed.
+    pub fn motion(&mut self, total_w: u32, weights: &[u32], min_w: u32, px: i32) -> bool {
+        let Some(i) = self.drag else {
+            return false;
+        };
+        if self.widths.len() != weights.len() {
+            self.drag = None;
+            return false;
+        }
+        let delta = px.saturating_sub(self.drag_last_x);
+        self.drag_last_x = px;
+        if delta == 0 {
+            return false;
+        }
+        columns::drag_divider(&mut self.widths, i, delta, total_w, min_w)
+    }
+
+    /// Update the hovered divider while no drag is active; returns true when
+    /// the highlighted divider changed (for a hover repaint).
+    pub fn hover_update(
+        &mut self,
+        total_w: u32,
+        weights: &[u32],
+        min_w: u32,
+        x0: i32,
+        px: i32,
+        in_header: bool,
+    ) -> bool {
+        if self.drag.is_some() {
+            return false;
+        }
+        self.ensure(total_w, weights, min_w);
+        let next = if in_header {
+            columns::hit_divider(&self.widths, x0, px, COLUMN_GRIP_TOLERANCE)
+        } else {
+            None
+        };
+        if next != self.hover {
+            self.hover = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn release(&mut self) -> bool {
+        self.drag.take().is_some()
+    }
+
+    pub fn dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    /// Divider to highlight in the header: active drag wins over hover.
+    pub fn highlighted(&self) -> Option<usize> {
+        self.drag.or(self.hover)
+    }
+
+    /// Drop any active drag/hover highlight (e.g. tab switch).
+    pub fn reset_interaction(&mut self) {
+        self.drag = None;
+        self.hover = None;
+    }
+}
+
 /// Shell-level configuration mutations requested by an app.
 #[allow(dead_code)] // Requested by app implementations in M2+.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -698,6 +846,15 @@ pub trait App {
     /// Open a path or perform the app-specific open action.
     fn open_path(&mut self, _path: &str, _env: &AppEnv, _out: &mut Vec<AppAction>) -> bool {
         false
+    }
+
+    /// Pointer shape (protocol `CURSOR_SHAPE_*` value) for the pointer at
+    /// content-local `(local_x, local_y)`. `env.content` is the content rect
+    /// in surface coordinates; coordinates stay content-local and may fall
+    /// outside the rect while a drag is captured. Returns `Some` over a
+    /// resizable column divider or while dragging one.
+    fn cursor_at(&self, _local_x: i32, _local_y: i32, _env: &AppEnv) -> Option<u32> {
+        None
     }
 
     /// Optional application-specific menu command. Return true when the app
