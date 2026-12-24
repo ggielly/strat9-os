@@ -30,7 +30,7 @@ use strat9_components_api::{
     BlockDevice, FileHandle, FileStat, FileSystem, FileType, FsError, FsResult,
 };
 use xfs_rs::{
-    extent::{Extent, ExtentIter},
+    extent::Extent,
     Inode, Superblock,
 };
 
@@ -44,9 +44,12 @@ impl XfsDriver {
     /// Creates a new instance.
     pub fn new(device: Arc<dyn BlockDevice>) -> FsResult<Self> {
         let mut sb_buf = [0u8; 512];
-        device
+        let read = device
             .read_at(0, &mut sb_buf)
             .map_err(|_| FsError::DiskError)?;
+        if read != sb_buf.len() {
+            return Err(FsError::DiskError);
+        }
 
         if &sb_buf[0..4] != b"XFSB" {
             return Err(FsError::InvalidMagic);
@@ -67,42 +70,36 @@ impl XfsDriver {
         let inode_offset = self.calculate_inode_offset(ino)?;
 
         let mut buf = alloc::vec![0u8; inode_size];
-        self.device
+        let read = self
+            .device
             .read_at(inode_offset, &mut buf)
             .map_err(|_| FsError::DiskError)?;
+        if read != inode_size {
+            return Err(FsError::DiskError);
+        }
 
         Inode::parse(&buf, inode_size).map_err(|_| FsError::Corrupted)
     }
 
     /// Implements calculate inode offset.
     fn calculate_inode_offset(&self, ino: u64) -> FsResult<u64> {
-        let sb = &self.superblock;
-
-        let ag_number = ino >> (sb.ag_block_log + sb.inode_per_block_log);
-        let inode_in_ag = ino & ((1 << (sb.ag_block_log + sb.inode_per_block_log)) - 1);
-
-        let ag_start = ag_number * (sb.ag_blocks as u64) * (sb.block_size as u64);
-
-        let block_in_ag = inode_in_ag >> sb.inode_per_block_log;
-        let inode_in_block = inode_in_ag & ((1 << sb.inode_per_block_log) - 1);
-
-        let offset = ag_start
-            + block_in_ag * (sb.block_size as u64)
-            + inode_in_block * (sb.inode_size as u64);
-
-        Ok(offset)
+        xfs_rs::address::inode_to_byte_offset(&self.superblock, ino)
+            .map_err(|_| FsError::Corrupted)
     }
 
     /// Reads file data.
     fn read_file_data(&self, inode: &Inode, offset: u64, buf: &mut [u8]) -> FsResult<usize> {
         match &inode.data_fork {
             xfs_rs::DataFork::Local(data) => {
-                let start = offset as usize;
+                let start = usize::try_from(offset).map_err(|_| FsError::InvalidBlockAddress)?;
                 if start >= data.len() {
                     return Ok(0);
                 }
 
-                let end = ((offset + buf.len() as u64) as usize).min(data.len());
+                let end = start
+                    .checked_add(buf.len())
+                    .ok_or(FsError::ArithmeticOverflow)?
+                    .min(data.len());
                 let read_len = end - start;
 
                 buf[..read_len].copy_from_slice(&data[start..end]);
@@ -128,6 +125,9 @@ impl XfsDriver {
         buf: &mut [u8],
     ) -> FsResult<usize> {
         let block_size = self.superblock.block_size as u64;
+        if block_size == 0 {
+            return Err(FsError::Corrupted);
+        }
         let start_block = offset / block_size;
         let start_block_offset = offset % block_size;
 
@@ -138,18 +138,25 @@ impl XfsDriver {
                 let physical_block = extent
                     .translate(start_block)
                     .map_err(|_| FsError::InvalidBlockAddress)?;
-                let block_offset = physical_block * block_size;
+                let block_offset = physical_block
+                    .checked_mul(block_size)
+                    .ok_or(FsError::ArithmeticOverflow)?;
 
                 let mut block_buf = alloc::vec![0u8; block_size as usize];
-                self.device
+                let read = self
+                    .device
                     .read_at(block_offset, &mut block_buf)
                     .map_err(|_| FsError::DiskError)?;
+                if read < block_buf.len() {
+                    return Err(FsError::DiskError);
+                }
 
                 let copy_start = start_block_offset as usize;
                 let copy_len = (block_size - start_block_offset).min(buf.len() as u64) as usize;
 
                 if copy_len > 0 {
-                    buf[0..copy_len].copy_from_slice(&block_buf[copy_start..copy_start + copy_len]);
+                    buf[0..copy_len]
+                        .copy_from_slice(&block_buf[copy_start..copy_start + copy_len]);
                     bytes_read += copy_len;
                 }
 
@@ -278,16 +285,28 @@ impl FileSystem for XfsDriver {
             xfs_rs::DataFork::Extents(extents) => {
                 for extent in extents {
                     let block_size = self.superblock.block_size as u64;
+                    if block_size == 0 || entries.len() > 65536 {
+                        return Err(FsError::Corrupted);
+                    }
 
                     for block_offset in 0..extent.block_count {
-                        let disk_block = extent.start_block + block_offset as u64;
+                        let disk_block = extent
+                            .start_block
+                            .checked_add(block_offset as u64)
+                            .ok_or(FsError::ArithmeticOverflow)?;
 
-                        let block_offset_bytes = disk_block * block_size;
+                        let block_offset_bytes = disk_block
+                            .checked_mul(block_size)
+                            .ok_or(FsError::ArithmeticOverflow)?;
                         let mut block_data = alloc::vec![0u8; block_size as usize];
 
-                        self.device
+                        let read = self
+                            .device
                             .read_at(block_offset_bytes, &mut block_data)
                             .map_err(|_| FsError::DiskError)?;
+                        if read < block_data.len() {
+                            return Err(FsError::DiskError);
+                        }
 
                         entries.push((alloc::string::String::from("placeholder"), ino));
                     }

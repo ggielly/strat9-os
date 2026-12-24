@@ -350,7 +350,7 @@ impl DataHeaderV5 {
         let block_no = buffer.read_be_u64(8)?;
         let lsn = buffer.read_be_u64(16)?;
         let mut uuid = [0u8; 16];
-        uuid.copy_from_slice(&buffer[24..40]);
+        uuid.copy_from_slice(buffer.get_checked(24, 16)?);
         let owner = buffer.read_be_u64(40)?;
         let best_free = [
             DataFree::parse(buffer, 48)?,
@@ -467,7 +467,10 @@ impl BlockInfoV5 {
     /// Implements parse.
     pub fn parse(buffer: &[u8], offset: usize) -> FsResult<Self> {
         let mut uuid = [0u8; 16];
-        uuid.copy_from_slice(&buffer[offset + 32..offset + 48]);
+        let uuid_off = offset
+            .checked_add(32)
+            .ok_or(FsError::ArithmeticOverflow)?;
+        uuid.copy_from_slice(buffer.get_checked(uuid_off, 16)?);
         Ok(Self {
             forw: buffer.read_be_u32(offset)?,
             back: buffer.read_be_u32(offset + 4)?,
@@ -506,7 +509,8 @@ impl<'a> Iterator for DataDirIter<'a> {
 
     /// Implements next.
     fn next(&mut self) -> Option<Self::Item> {
-        while self.offset < self.end_offset {
+        let end = self.end_offset.min(self.buffer.len());
+        while self.offset < end {
             // Check for unused entry (freetag = 0xFFFF)
             let freetag = match self.buffer.read_be_u16(self.offset) {
                 Ok(v) => v,
@@ -522,11 +526,22 @@ impl<'a> Iterator for DataDirIter<'a> {
                 if length == 0 {
                     return Some(Err(FsError::Corrupted));
                 }
-                self.offset += length as usize;
+                let next = match self.offset.checked_add(length as usize) {
+                    Some(next) if next <= end => next,
+                    _ => return Some(Err(FsError::Corrupted)),
+                };
+                self.offset = next;
                 continue;
             }
 
-            // Data entry
+            // Data entry needs at least inode(8) + name_len(1) before reading.
+            if self
+                .offset
+                .checked_add(9)
+                .map_or(true, |need| need > end)
+            {
+                return Some(Err(FsError::BufferTooSmall));
+            }
             let inode = match self.buffer.read_be_u64(self.offset) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
@@ -534,8 +549,14 @@ impl<'a> Iterator for DataDirIter<'a> {
             let name_len = self.buffer[self.offset + 8];
             let name_offset = self.offset + 9;
 
-            if name_offset + name_len as usize > self.buffer.len() {
-                return Some(Err(FsError::BufferTooSmall));
+            let entry_size = 8 + 1 + name_len as usize + if self.has_ftype { 1 } else { 0 } + 2;
+            let aligned_size = (entry_size + 7) & !7;
+            let next = match self.offset.checked_add(aligned_size) {
+                Some(next) if next <= end => next,
+                _ => return Some(Err(FsError::Corrupted)),
+            };
+            if name_offset + name_len as usize + if self.has_ftype { 1 } else { 0 } > next {
+                return Some(Err(FsError::Corrupted));
             }
 
             let mut name = [0u8; 256];
@@ -544,19 +565,12 @@ impl<'a> Iterator for DataDirIter<'a> {
 
             let file_type = if self.has_ftype {
                 let ft_offset = name_offset + name_len as usize;
-                if ft_offset >= self.buffer.len() {
-                    return Some(Err(FsError::BufferTooSmall));
-                }
                 DirFileType::from_u8(self.buffer[ft_offset])
             } else {
                 DirFileType::Unknown
             };
 
-            // Calculate aligned size: inumber(8) + namelen(1) + name + ftype?(1) + tag(2)
-            let entry_size = 8 + 1 + name_len as usize + if self.has_ftype { 1 } else { 0 } + 2;
-            let aligned_size = (entry_size + 7) & !7;
-
-            self.offset += aligned_size;
+            self.offset = next;
 
             return Some(Ok(DirEntry {
                 inode,
@@ -577,10 +591,11 @@ pub fn find_entry_block(
     has_ftype: bool,
     is_v5: bool,
 ) -> FsResult<DirEntry> {
-    let tail_offset = block_size as usize - BlockTail::SIZE;
-    if buffer.len() < block_size as usize {
+    let block_size = block_size as usize;
+    if block_size < BlockTail::SIZE || buffer.len() < block_size {
         return Err(FsError::BufferTooSmall);
     }
+    let tail_offset = block_size - BlockTail::SIZE;
     let tail = BlockTail::parse(buffer, tail_offset)?;
 
     let header_size = if is_v5 {
@@ -590,7 +605,12 @@ pub fn find_entry_block(
     };
 
     // End offset for entries is start of leaf entries
-    let end_offset = tail_offset - (tail.count as usize * LeafEntry::SIZE);
+    let leaf_bytes = (tail.count as usize)
+        .checked_mul(LeafEntry::SIZE)
+        .ok_or(FsError::ArithmeticOverflow)?;
+    let end_offset = tail_offset
+        .checked_sub(leaf_bytes)
+        .ok_or(FsError::Corrupted)?;
     if end_offset < header_size {
         return Err(FsError::Corrupted);
     }
@@ -620,9 +640,22 @@ pub fn parse_data_block<'a>(
     };
 
     let end_offset = if is_block_format {
-        let tail_offset = block_size as usize - BlockTail::SIZE;
+        let block_size = block_size as usize;
+        if block_size < BlockTail::SIZE || buffer.len() < block_size {
+            return Err(FsError::BufferTooSmall);
+        }
+        let tail_offset = block_size - BlockTail::SIZE;
         let tail = BlockTail::parse(buffer, tail_offset)?;
-        tail_offset - (tail.count as usize * LeafEntry::SIZE)
+        let leaf_bytes = (tail.count as usize)
+            .checked_mul(LeafEntry::SIZE)
+            .ok_or(FsError::ArithmeticOverflow)?;
+        let end = tail_offset
+            .checked_sub(leaf_bytes)
+            .ok_or(FsError::Corrupted)?;
+        if end < header_size {
+            return Err(FsError::Corrupted);
+        }
+        end
     } else {
         buffer.len()
     };
@@ -636,4 +669,33 @@ pub fn validate_dir_block_magic(magic: u32) -> bool {
         magic,
         XFS_DIR2_BLOCK_MAGIC | XFS_DIR3_BLOCK_MAGIC | XFS_DIR2_DATA_MAGIC | XFS_DIR3_DATA_MAGIC
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_v5_header_does_not_panic() {
+        assert!(DataHeaderV5::parse(&[0u8; 16]).is_err());
+        assert!(BlockInfoV5::parse(&[0u8; 16], 0).is_err());
+    }
+
+    #[test]
+    fn data_iter_rejects_zero_free_entry_length() {
+        let mut buf = [0u8; 64];
+        buf[16..18].copy_from_slice(&0xFFFFu16.to_be_bytes());
+        buf[18..20].copy_from_slice(&0u16.to_be_bytes());
+        let mut iter = DataDirIter::new(&buf, 16, 64, false);
+        assert_eq!(iter.next().unwrap().unwrap_err(), FsError::Corrupted);
+    }
+
+    #[test]
+    fn find_entry_block_rejects_tiny_block_size() {
+        assert!(matches!(
+            find_entry_block(&[0u8; 8], b"x", 4, false, false),
+            Err(FsError::BufferTooSmall)
+        ));
+        assert!(parse_data_block(&[0u8; 8], false, false, true, 4).is_err());
+    }
 }
