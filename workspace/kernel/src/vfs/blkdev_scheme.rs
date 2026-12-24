@@ -40,6 +40,13 @@
 //!
 //! `BlkDevScheme` implements the kernel `Scheme` trait so it can be mounted
 //! with `vfs::mount::mount("/dev", Arc::new(BlkDevScheme))` during `vfs::init()`.
+//!
+//! ## Hardware-polled I/O
+//!
+//! `/dev/sda` implements the `Scheme` polled hooks on top of the AHCI polled
+//! submit/poll path for sector-aligned Linux io_uring `IORING_SETUP_IOPOLL`
+//! transfers with `O_DIRECT`. Other block devices (`/dev/vda`, `/dev/nvme0n1`)
+//! keep the default `NotImplemented` and fail closed.
 
 use alloc::{string::String, vec::Vec};
 
@@ -52,7 +59,7 @@ use crate::{
     syscall::error::SyscallError,
     vfs::scheme::{
         finalize_pseudo_stat, AsyncSubmitResult, DirEntry, FileFlags, FileStat, OpenFlags,
-        OpenResult, Scheme, DEV_DEVFS, DT_BLK, DT_CHR,
+        OpenResult, PolledIoOutcome, Scheme, DEV_DEVFS, DT_BLK, DT_CHR,
     },
 };
 
@@ -104,6 +111,47 @@ fn try_direct_async_request(offset: u64, len: usize) -> Option<(u64, u32)> {
     let lba = offset / SECTOR_SIZE as u64;
     let byte_count = u32::try_from(len).ok()?;
     Some((lba, byte_count))
+}
+
+/// Hardware-polled I/O is implemented for `/dev/sda` (AHCI) only.
+/// Other block devices stay fail-closed via the default `NotImplemented`.
+fn polled_sda_io(
+    file_id: u64,
+    offset: u64,
+    user_buf_vaddr: u64,
+    len: usize,
+    write: bool,
+) -> Result<PolledIoOutcome, SyscallError> {
+    if file_id != FID_SDA {
+        return Err(SyscallError::NotImplemented);
+    }
+    let dev = ahci::get_device().ok_or(SyscallError::BadHandle)?;
+    if len == 0 {
+        return Ok(PolledIoOutcome::Completed(0));
+    }
+    let (lba, byte_count) =
+        try_direct_async_request(offset, len).ok_or(SyscallError::InvalidArgument)?;
+    let sectors = byte_count as u64 / SECTOR_SIZE as u64;
+    if lba
+        .checked_add(sectors)
+        .map_or(true, |end| end > dev.sector_count())
+    {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let port_idx = dev.first_port_num().ok_or(SyscallError::BadHandle)?;
+    match ahci::submit_polled_storage_op(
+        port_idx,
+        lba,
+        byte_count,
+        user_buf_vaddr,
+        write,
+    ) {
+        Ok(()) => Ok(PolledIoOutcome::InFlight(port_idx as u64)),
+        Err(ahci::AhciError::Busy) => Err(SyscallError::Again),
+        Err(ahci::AhciError::InvalidUserBuffer) => Err(SyscallError::Fault),
+        Err(ahci::AhciError::InvalidSector) => Err(SyscallError::InvalidArgument),
+        Err(_) => Err(SyscallError::IoError),
+    }
 }
 
 impl BlkDevScheme {
@@ -257,9 +305,8 @@ impl Scheme for BlkDevScheme {
     }
 
     /// AHCI direct async path for the native `async_io` ring. Linux io_uring
-    /// IOPOLL intentionally does not bind to this IRQ-driven path; it uses
-    /// the software hold/reap in `syscall/linux_io_uring.rs` because block
-    /// VFS reads/writes remain synchronous byte-oriented operations.
+    /// IOPOLL hardware polling uses `polled_read`/`polled_write` below (AHCI
+    /// only); other schemes fail closed via the trait defaults.
     fn async_read(
         &self,
         file_id: u64,
@@ -351,6 +398,36 @@ impl Scheme for BlkDevScheme {
         let kernel_buf = user_buf.read_to_vec()?;
         let n = self.write(file_id, offset, &kernel_buf)?;
         Ok(AsyncSubmitResult::Completed(n as i32))
+    }
+
+    //  hardware-polled I/O (Linux io_uring IORING_SETUP_IOPOLL) ============
+
+    fn polled_read(
+        &self,
+        file_id: u64,
+        offset: u64,
+        user_buf_vaddr: u64,
+        len: usize,
+    ) -> Result<PolledIoOutcome, SyscallError> {
+        polled_sda_io(file_id, offset, user_buf_vaddr, len, false)
+    }
+
+    fn polled_write(
+        &self,
+        file_id: u64,
+        offset: u64,
+        user_buf_vaddr: u64,
+        len: usize,
+    ) -> Result<PolledIoOutcome, SyscallError> {
+        polled_sda_io(file_id, offset, user_buf_vaddr, len, true)
+    }
+
+    fn poll_polled_io(&self, token: u64) -> Result<Option<i32>, SyscallError> {
+        let port = u8::try_from(token).map_err(|_| SyscallError::InvalidArgument)?;
+        ahci::poll_polled_storage_op(port).map_err(|e| match e {
+            ahci::AhciError::NoPolledOp | ahci::AhciError::NoPort => SyscallError::BadHandle,
+            _ => SyscallError::IoError,
+        })
     }
 
     //  size ========================================

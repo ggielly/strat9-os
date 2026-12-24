@@ -34,6 +34,7 @@ const O_APPEND: u32 = 0o2000;
 const O_NONBLOCK: u32 = 0o4000;
 const O_DIRECTORY: u32 = 0o200000;
 const O_NOFOLLOW: u32 = 0o400000;
+const O_DIRECT: u32 = 0o40000;
 const O_SYNC: u32 = 0o4010000; // full Linux value incl. O_DSYNC bit (0o4000000 | O_WRONLY)
 
 #[test]
@@ -83,10 +84,11 @@ fn all_modifier_combinations_translate() {
         (O_NOFOLLOW, |f| f.contains(OpenFlags::NOFOLLOW)),
         (O_NOCTTY, |f| f.contains(OpenFlags::NOCTTY)),
         (O_SYNC, |f| f.contains(OpenFlags::SYNC)),
+        (O_DIRECT, |f| f.contains(OpenFlags::DIRECT)),
     ];
     const ACCESS_MODES: [u32; 3] = [O_RDONLY, O_WRONLY, O_RDWR];
 
-    // Exhaustive: 2^9 modifiers × 3 access modes = 1536 combinations.
+    // Exhaustive: 2^10 modifiers × 3 access modes = 3072 combinations.
     for mask in 0..(1u32 << MODIFIERS.len()) {
         let mut posix = 0u32;
         for (i, (bit, _)) in MODIFIERS.iter().enumerate() {
@@ -149,6 +151,10 @@ fn classic_open_calls_translate_correctly() {
     // open(dir, O_RDONLY | O_DIRECTORY)
     let f = posix_oflags_to_strat9(O_RDONLY | O_DIRECTORY);
     assert_eq!(f, OpenFlags::READ | OpenFlags::DIRECTORY);
+
+    // open(blockdev, O_RDWR | O_DIRECT)
+    let f = posix_oflags_to_strat9(O_RDWR | O_DIRECT);
+    assert_eq!(f, OpenFlags::RDWR | OpenFlags::DIRECT);
 }
 
 #[test]
@@ -164,6 +170,7 @@ fn openflags_bit_values_are_pinned() {
     assert_eq!(OpenFlags::NOFOLLOW.bits(), 1 << 8);
     assert_eq!(OpenFlags::NOCTTY.bits(), 1 << 9);
     assert_eq!(OpenFlags::SYNC.bits(), 1 << 10);
+    assert_eq!(OpenFlags::DIRECT.bits(), 1 << 11);
 }
 
 #[test]

@@ -2201,6 +2201,7 @@ pub fn strat9_open_flags_to_linux(flags: OpenFlags) -> u32 {
     const O_NONBLOCK: u32 = 0o4000;
     const O_DIRECTORY: u32 = 0o200000;
     const O_NOFOLLOW: u32 = 0o400000;
+    const O_DIRECT: u32 = 0o40000;
     const O_SYNC: u32 = 0o4010000;
 
     let mut out = match (
@@ -2237,6 +2238,9 @@ pub fn strat9_open_flags_to_linux(flags: OpenFlags) -> u32 {
     }
     if flags.contains(OpenFlags::SYNC) {
         out |= O_SYNC;
+    }
+    if flags.contains(OpenFlags::DIRECT) {
+        out |= O_DIRECT;
     }
     out
 }
