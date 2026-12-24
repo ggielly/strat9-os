@@ -1258,6 +1258,16 @@ fn build_page_tables_rejects_kernel_overlap() {
 }
 
 #[test]
+fn build_page_tables_rejects_framebuffer_overlap() {
+    let mut fixture = PlanFixture::new();
+    fixture.framebuffer = range(0x18_0000, PAGE_SIZE);
+    let plan = fixture.plan();
+    assert!(plan.validate().is_ok());
+    let mut words = vec![0; (plan.table_pages().unwrap() * PAGE_SIZE / 8) as usize];
+    assert!(build_page_tables(&mut words, 0x18_0000, &plan).is_err());
+}
+
+#[test]
 fn build_page_tables_rejects_non_wb_arena() {
     let fixture = PlanFixture::new();
     let plan = fixture.plan();
