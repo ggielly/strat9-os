@@ -34,9 +34,12 @@ use alloc::vec::Vec;
 fn wait_task_exit(name: &'static str, timeout_ticks: u64) -> bool {
     let start = ticks();
     loop {
-        let mut alive = false;
+        let mut alive = true;
         if let Some(tasks) = get_all_tasks() {
-            alive = tasks.iter().any(|t| t.name == name);
+            alive = tasks.iter().any(|t| {
+                t.name == name
+                    && t.get_state() != crate::process::task::TaskState::Dead
+            });
         }
         if !alive {
             return true;
