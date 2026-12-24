@@ -135,6 +135,116 @@ impl FwCfg {
         cfg
     }
 
+    /// Serialises selectors, cursor, named files and legacy entries.
+    pub fn snapshot_state(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&self.selector.to_le_bytes());
+        out.extend_from_slice(&(self.cursor as u64).to_le_bytes());
+        out.extend_from_slice(&(self.files.len() as u32).to_le_bytes());
+        for file in &self.files {
+            out.extend_from_slice(&(file.name.len() as u32).to_le_bytes());
+            out.extend_from_slice(&file.name);
+            out.extend_from_slice(&file.select.to_le_bytes());
+            out.extend_from_slice(&(file.data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&file.data);
+        }
+        out.extend_from_slice(&(self.legacy.len() as u32).to_le_bytes());
+        for (select, data) in &self.legacy {
+            out.extend_from_slice(&select.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(data);
+        }
+        out
+    }
+
+    /// Restores the state produced by [`Self::snapshot_state`].
+    pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
+        if bytes.len() < 14 {
+            return false;
+        }
+        let selector = u16::from_le_bytes(bytes[0..2].try_into().unwrap_or([0; 2]));
+        let cursor = u64::from_le_bytes(bytes[2..10].try_into().unwrap_or([0; 8])) as usize;
+        let mut pos = 10usize;
+        let file_count =
+            u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap_or([0; 4])) as usize;
+        pos += 4;
+        if file_count > 256 {
+            return false;
+        }
+        let mut files = Vec::with_capacity(file_count);
+        for _ in 0..file_count {
+            if pos + 4 > bytes.len() {
+                return false;
+            }
+            let name_len =
+                u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap_or([0; 4])) as usize;
+            pos += 4;
+            let Some(name_end) = pos.checked_add(name_len) else {
+                return false;
+            };
+            if name_end + 2 + 4 > bytes.len() {
+                return false;
+            }
+            let name = bytes[pos..name_end].to_vec();
+            pos = name_end;
+            let select = u16::from_le_bytes(bytes[pos..pos + 2].try_into().unwrap_or([0; 2]));
+            pos += 2;
+            let data_len =
+                u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap_or([0; 4])) as usize;
+            pos += 4;
+            let Some(data_end) = pos.checked_add(data_len) else {
+                return false;
+            };
+            if data_end > bytes.len() {
+                return false;
+            }
+            let data = bytes[pos..data_end].to_vec();
+            pos = data_end;
+            files.push(FwCfgFile {
+                name,
+                select,
+                data,
+            });
+        }
+        if pos + 4 > bytes.len() {
+            return false;
+        }
+        let legacy_count =
+            u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap_or([0; 4])) as usize;
+        pos += 4;
+        if legacy_count > 256 {
+            return false;
+        }
+        let mut legacy = Vec::with_capacity(legacy_count);
+        for _ in 0..legacy_count {
+            if pos + 2 + 4 > bytes.len() {
+                return false;
+            }
+            let select = u16::from_le_bytes(bytes[pos..pos + 2].try_into().unwrap_or([0; 2]));
+            pos += 2;
+            let data_len =
+                u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap_or([0; 4])) as usize;
+            pos += 4;
+            let Some(data_end) = pos.checked_add(data_len) else {
+                return false;
+            };
+            if data_end > bytes.len() {
+                return false;
+            }
+            legacy.push((select, bytes[pos..data_end].to_vec()));
+            pos = data_end;
+        }
+        if pos != bytes.len() {
+            return false;
+        }
+        self.selector = selector;
+        self.cursor = cursor;
+        self.files = files;
+        self.legacy = legacy;
+        self.directory_bytes = self.directory();
+        true
+    }
+
     /// Adds a named file and returns the selector assigned to it.
     ///
     /// Returns `0` (the signature selector, which is never assigned to a
