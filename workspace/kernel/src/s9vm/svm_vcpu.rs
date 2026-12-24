@@ -257,6 +257,8 @@ pub struct SvmVcpu {
     ncr3: u64,
     asid: u32,
     flush_by_asid: bool,
+    /// True when the processor supports VMCB clean bits.
+    vmcb_clean: bool,
     /// CPU of the previous entry; a change (or none) forces a TLB flush.
     last_cpu: Option<usize>,
     exit: Option<SvmExit>,
@@ -312,6 +314,7 @@ impl SvmVcpu {
             ncr3,
             asid,
             flush_by_asid: caps.has(feature::FLUSH_BY_ASID),
+            vmcb_clean: caps.has(feature::VMCB_CLEAN),
             last_cpu: None,
             exit: None,
             entered: false,
@@ -321,6 +324,11 @@ impl SvmVcpu {
         let vmcb = vcpu.vmcb_mut();
         svm_state::configure_base_controls(vmcb, msrpm_pa, iopm_pa);
         vmcb.enable_nested_paging(ncr3, asid);
+        svm_state::configure_pause_filter(
+            vmcb,
+            caps.has(feature::PAUSE_FILTER),
+            caps.has(feature::PAUSE_FILTER_THRESHOLD),
+        );
         Ok(vcpu)
     }
 
@@ -377,7 +385,25 @@ impl SvmVcpu {
             guest.sysenter_esp,
             guest.sysenter_eip,
         );
-        self.vmcb_mut().write32(ctl::CLEAN, 0);
+        let clean = self.clean_bits();
+        self.vmcb_mut().write32(ctl::CLEAN, clean);
+    }
+
+    /// Clean bits usable for the next entry.
+    ///
+    /// The stable groups were configured once at creation and are never
+    /// rewritten, so they can stay marked clean across entries on the same
+    /// CPU. The first entry and any migration start from a full reload.
+    fn clean_bits(&self) -> u32 {
+        if !self.vmcb_clean || !self.entered {
+            return 0;
+        }
+        let cpu = crate::arch::x86_64::percpu::current_cpu_index();
+        if self.last_cpu == Some(cpu) {
+            crate::s9vm::svm_vmcb::CLEAN_STABLE
+        } else {
+            0
+        }
     }
 
     /// Nested page table root (`nCR3`) of this vCPU.
@@ -437,7 +463,8 @@ impl SvmVcpu {
         vmcb.write64(save::LSTAR, targets.lstar);
         vmcb.write64(save::CSTAR, targets.cstar);
         vmcb.write64(save::SFMASK, targets.sfmask);
-        vmcb.write32(ctl::CLEAN, 0);
+        // `EFER` and `gPAT` belong to the CR and NPT clean groups, which are
+        // never marked clean here; the stable groups are untouched.
     }
 
     /// One-line dump of the guest state, for logs.
@@ -543,11 +570,11 @@ impl SvmVcpu {
         self.seen_gen = generation;
         self.last_cpu = Some(cpu);
         LAST_VMCB[cpu].store(vmcb_pa, Ordering::Relaxed);
+        let clean = self.clean_bits();
         {
             let vmcb = self.vmcb_mut();
             vmcb.write8(ctl::TLB_CONTROL, flush);
-            // No clean-bit optimisation: the whole VMCB is reloaded.
-            vmcb.write32(ctl::CLEAN, 0);
+            vmcb.write32(ctl::CLEAN, clean);
         }
 
         // --- host state out, guest state in -------------------------------
