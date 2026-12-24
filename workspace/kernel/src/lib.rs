@@ -55,6 +55,7 @@ pub mod vasistas_state;
 pub mod async_io;
 pub mod dma;
 pub mod entropy;
+pub mod errlog;
 pub mod framebuffer;
 pub mod hal;
 pub mod hardware;
