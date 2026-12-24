@@ -81,7 +81,7 @@ fn scheme_read(path: &str, buf: &mut [u8]) -> Result<usize, ()> {
         let _ = call::close(fd as usize);
     })?;
     let _ = call::close(fd as usize);
-    Ok(n)
+    Ok(n.min(buf.len()))
 }
 
 fn scheme_open(path: &str, flags: usize) -> Result<usize, ()> {
@@ -269,12 +269,23 @@ pub extern "C" fn _start() -> ! {
     req[0..2].copy_from_slice(&0x0001u16.to_be_bytes());
     req[2..4].copy_from_slice(&0u16.to_be_bytes());
     req[4..8].copy_from_slice(&0x2112A442u32.to_be_bytes());
-    let now = unsafe { strat9_syscall::syscall0(number::SYS_CLOCK_GETTIME) }.unwrap_or(0) as u64;
-    let tid = now.to_be_bytes();
-    req[8..16].copy_from_slice(&tid);
-    req[16..20].copy_from_slice(&[0x53, 0x49, 0x4C, 0x4F]);
+    // STUN requires a 96-bit unpredictable transaction ID; predictable
+    // timestamps would let an off-path attacker forge a binding response.
     let mut txid = [0u8; 12];
-    txid.copy_from_slice(&req[8..20]);
+    let filled = matches!(call::getrandom(&mut txid, 0), Ok(12));
+    if !filled {
+        // Fallback: mix the clock with the process identity bytes; never all
+        // zero so the txid remains non-degenerate.
+        let now = unsafe { strat9_syscall::syscall0(number::SYS_CLOCK_GETTIME) }
+            .unwrap_or(0) as u64;
+        let mix = now ^ 0x9E37_79B9_7F4A_7C15;
+        txid[0..8].copy_from_slice(&mix.to_be_bytes());
+        txid[8..12].copy_from_slice(&[0x53, 0x49, 0x4C, 0x4F]);
+    }
+    if txid.iter().all(|&b| b == 0) {
+        txid[11] = 1;
+    }
+    req[8..20].copy_from_slice(&txid);
 
     let fd = match scheme_open(&path, O_RDWR) {
         Ok(fd) => fd,
@@ -296,6 +307,7 @@ pub extern "C" fn _start() -> ! {
     while tries < 50 {
         tries += 1;
         if let Ok(n) = call::read(fd as usize, &mut resp) {
+            let n = n.min(resp.len());
             if n > 0 {
                 mapped = parse_stun_binding(&resp[..n], &txid);
                 if mapped.is_some() {
