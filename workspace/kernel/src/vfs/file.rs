@@ -113,6 +113,8 @@ impl OpenFile {
             // is stale after the first append and would overwrite data.
             if let Ok(sz) = self.scheme.size(self.file_id) {
                 self.offset.store(sz, Ordering::Relaxed);
+            } else if let Some(sz) = self.size {
+                self.offset.store(sz, Ordering::Relaxed);
             }
         }
 
@@ -146,23 +148,22 @@ impl OpenFile {
 
     /// POSIX lseek: whence=0 SET, 1 CUR, 2 END.
     pub fn lseek(&self, off: i64, whence: u32) -> Result<u64, SyscallError> {
-        let cur = self.offset.load(Ordering::Relaxed);
-        let new_pos: i64 = match whence {
-            0 => off,
-            1 => (cur as i64)
-                .checked_add(off)
-                .ok_or(SyscallError::InvalidArgument)?,
+        let cur = self.offset.load(Ordering::Relaxed) as i128;
+        let new_pos: i128 = match whence {
+            0 => off as i128,
+            1 => cur + off as i128,
             2 => {
-                let sz = self.size().unwrap_or(0) as i64;
-                sz.checked_add(off).ok_or(SyscallError::InvalidArgument)?
+                let sz = self.size().unwrap_or(0) as i128;
+                sz + off as i128
             }
             _ => return Err(SyscallError::InvalidArgument),
         };
-        if new_pos < 0 {
+        if new_pos < 0 || new_pos > u64::MAX as i128 {
             return Err(SyscallError::InvalidArgument);
         }
-        self.offset.store(new_pos as u64, Ordering::Relaxed);
-        Ok(new_pos as u64)
+        let new_pos = new_pos as u64;
+        self.offset.store(new_pos, Ordering::Relaxed);
+        Ok(new_pos)
     }
 
     /// Get current offset.
@@ -172,12 +173,10 @@ impl OpenFile {
 
     /// Get file size.
     pub fn size(&self) -> Result<u64, SyscallError> {
-        if let Ok(sz) = self.scheme.size(self.file_id) {
-            Ok(sz)
-        } else if let Some(sz) = self.size {
-            Ok(sz)
-        } else {
-            Err(SyscallError::NotImplemented)
+        match self.scheme.size(self.file_id) {
+            Ok(sz) => Ok(sz),
+            Err(SyscallError::NotImplemented) => self.size.ok_or(SyscallError::NotImplemented),
+            Err(err) => Err(err),
         }
     }
 

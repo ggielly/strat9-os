@@ -95,8 +95,10 @@ struct PtyPair {
     to_slave: RingBuf,
     /// Data written by slave, read by master.
     to_master: RingBuf,
-    master_open: bool,
-    slave_open: bool,
+    /// Number of open handles per side (dup/fork share one master handle but
+    /// opening the slave twice must not clear its reference on the first close).
+    master_open_refs: u32,
+    slave_open_refs: u32,
 }
 
 /// Manages all PTY pairs.
@@ -133,8 +135,8 @@ impl Scheme for PtyScheme {
             let pair = PtyPair {
                 to_slave: RingBuf::new(),
                 to_master: RingBuf::new(),
-                master_open: true,
-                slave_open: false,
+                master_open_refs: 1,
+                slave_open_refs: 0,
             };
             self.pairs.lock().insert(pty_id, pair);
 
@@ -149,7 +151,10 @@ impl Scheme for PtyScheme {
         } else if let Ok(pty_id) = path.parse::<u64>() {
             let mut pairs = self.pairs.lock();
             let pair = pairs.get_mut(&pty_id).ok_or(SyscallError::NotFound)?;
-            pair.slave_open = true;
+            pair.slave_open_refs = pair
+                .slave_open_refs
+                .checked_add(1)
+                .ok_or(SyscallError::Again)?;
 
             let fid = self.alloc_fid();
             self.handles.lock().insert(fid, (pty_id, false));
@@ -172,14 +177,14 @@ impl Scheme for PtyScheme {
         }
     }
 
-    fn read(&self, file_id: u64, _offset: u64, buf: &mut [u8]) -> Result<usize, SyscallError> {
+    fn read(&self, file_id: u64, offset: u64, buf: &mut [u8]) -> Result<usize, SyscallError> {
         let (pty_id, is_master) = {
             let handles = self.handles.lock();
             *handles.get(&file_id).ok_or(SyscallError::BadHandle)?
         };
 
         if pty_id == u64::MAX {
-            return self.readdir_root(buf);
+            return self.readdir_root(buf, offset);
         }
 
         let mut pairs = self.pairs.lock();
@@ -219,11 +224,11 @@ impl Scheme for PtyScheme {
                 let mut pairs = self.pairs.lock();
                 if let Some(pair) = pairs.get_mut(&pty_id) {
                     if is_master {
-                        pair.master_open = false;
+                        pair.master_open_refs = pair.master_open_refs.saturating_sub(1);
                     } else {
-                        pair.slave_open = false;
+                        pair.slave_open_refs = pair.slave_open_refs.saturating_sub(1);
                     }
-                    if !pair.master_open && !pair.slave_open {
+                    if pair.master_open_refs == 0 && pair.slave_open_refs == 0 {
                         pairs.remove(&pty_id);
                     }
                 }
@@ -261,15 +266,21 @@ impl Scheme for PtyScheme {
 }
 
 impl PtyScheme {
-    fn readdir_root(&self, buf: &mut [u8]) -> Result<usize, SyscallError> {
+    fn readdir_root(&self, buf: &mut [u8], offset: u64) -> Result<usize, SyscallError> {
         let pairs = self.pairs.lock();
         let mut out = String::new();
         for &pty_id in pairs.keys() {
             out.push_str(&alloc::format!("{}\n", pty_id));
         }
         let bytes = out.as_bytes();
-        let n = bytes.len().min(buf.len());
-        buf[..n].copy_from_slice(&bytes[..n]);
+        let Ok(start) = usize::try_from(offset) else {
+            return Ok(0);
+        };
+        if start >= bytes.len() || buf.is_empty() {
+            return Ok(0);
+        }
+        let n = (bytes.len() - start).min(buf.len());
+        buf[..n].copy_from_slice(&bytes[start..start + n]);
         Ok(n)
     }
 }

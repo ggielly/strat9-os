@@ -63,10 +63,11 @@ impl ProcScheme {
 
     /// Get procfs entry content
     fn get_entry(&self, path: &str) -> Result<ProcEntry, SyscallError> {
-        // Handle /proc/self
+        // Handle /proc/self (directory; entries below are handled by the
+        // prefix branch first).
         if path == "self" || path == "self/" {
-            if let Some(pid) = current_pid() {
-                return Ok(ProcEntry::File(format!("{}\n", pid)));
+            if current_pid().is_some() {
+                return Ok(ProcEntry::Directory);
             }
             return Err(SyscallError::NotFound);
         }
@@ -422,12 +423,14 @@ impl Scheme for ProcScheme {
             }
         };
 
-        if offset >= content.len() as u64 {
+        let Ok(start) = usize::try_from(offset) else {
+            return Ok(0);
+        };
+        if start >= content.len() {
             return Ok(0);
         }
 
-        let start = offset as usize;
-        let end = core::cmp::min(start + buf.len(), content.len());
+        let end = start.saturating_add(buf.len()).min(content.len());
         let to_copy = end - start;
 
         buf[..to_copy].copy_from_slice(&content.as_bytes()[start..end]);

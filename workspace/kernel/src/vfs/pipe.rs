@@ -34,6 +34,10 @@ use alloc::sync::Arc;
 
 pub const PIPE_BUF_SIZE: usize = 64 * 1024;
 
+/// Maximum simultaneously-open pipe pairs. Each pair reserves a 64 KiB ring,
+/// so an unbounded pipe() loop would otherwise exhaust kernel memory.
+pub const MAX_ACTIVE_PIPES: usize = 256;
+
 /// Shared state for one pipe instance.
 struct PipeInner {
     buf: [u8; PIPE_BUF_SIZE],
@@ -215,6 +219,12 @@ impl Pipe {
                     if total >= buf.len() {
                         break;
                     }
+                    // The peer closed after a partial write: report the
+                    // bytes already accepted instead of spinning forever on
+                    // the closure's immediate `Some(Ok(()))` return.
+                    if !wrote {
+                        return Ok(total);
+                    }
                 }
                 // Buffer full in non-blocking mode: report what was written
                 // rather than discarding a partial transfer.
@@ -301,6 +311,18 @@ impl PipeScheme {
         let pipe = Pipe::new();
         self.pipes.lock().insert(base_id, pipe.clone());
         (base_id, pipe)
+    }
+
+    /// Create a new pipe pair honoring the global active-pipe cap.
+    pub fn try_create_pipe(&self) -> Result<(u64, Arc<Pipe>), SyscallError> {
+        let mut pipes = self.pipes.lock();
+        if pipes.len() >= MAX_ACTIVE_PIPES {
+            return Err(SyscallError::OutOfMemory);
+        }
+        let base_id = NEXT_PIPE_ID.fetch_add(2, Ordering::SeqCst);
+        let pipe = Pipe::new();
+        pipes.insert(base_id, pipe.clone());
+        Ok((base_id, pipe))
     }
 
     /// Returns pipe.
@@ -409,6 +431,7 @@ impl Scheme for PipeScheme {
 
     /// Apply fcntl F_SETFL changes (O_NONBLOCK) to this pipe end.
     fn set_flags(&self, file_id: u64, flags: OpenFlags) -> Result<(), SyscallError> {
+        let _ = self.get_pipe(file_id)?;
         self.flags.lock().insert(file_id, flags);
         Ok(())
     }

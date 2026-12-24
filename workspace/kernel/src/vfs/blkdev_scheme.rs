@@ -42,7 +42,6 @@
 //! with `vfs::mount::mount("/dev", Arc::new(BlkDevScheme))` during `vfs::init()`.
 
 use alloc::{string::String, vec::Vec};
-use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{
     hardware::storage::{
@@ -77,25 +76,17 @@ const RDEV_VDA: u64 = (254u64 << 8) | 0;
 const RDEV_NVME0: u64 = (259u64 << 8) | 0;
 
 // ========== xorshift64 fallback PRNG ====================================
-static PRNG_STATE: AtomicU64 = AtomicU64::new(0xdeadbeef_cafebabe);
 
-/// Performs the prng fill operation.
+/// Fill a device read buffer from the kernel entropy DRBG.
 fn prng_fill(buf: &mut [u8]) {
-    if crate::hardware::virtio::rng::is_available() {
-        let _ = crate::hardware::virtio::rng::read_entropy(buf);
-        return;
-    }
-    let ticks = crate::process::scheduler::ticks();
-    let mut state = PRNG_STATE.load(Ordering::Relaxed) ^ ticks;
-    for chunk in buf.chunks_mut(8) {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        let bytes = state.to_le_bytes();
-        let n = chunk.len();
-        chunk.copy_from_slice(&bytes[..n]);
-    }
-    PRNG_STATE.store(state, Ordering::Relaxed);
+    crate::entropy::fill_random(buf);
+}
+
+/// Byte size of a block device, saturating instead of wrapping.
+fn device_bytes(sectors: u64) -> u64 {
+    sectors
+        .checked_mul(SECTOR_SIZE as u64)
+        .unwrap_or(u64::MAX)
 }
 
 // ========== BlkDevScheme ==============================
@@ -140,7 +131,7 @@ impl Scheme for BlkDevScheme {
                 let dev = ahci::get_device().ok_or(SyscallError::NotFound)?;
                 Ok(OpenResult {
                     file_id: FID_SDA,
-                    size: Some(dev.sector_count() * SECTOR_SIZE as u64),
+                    size: Some(device_bytes(dev.sector_count())),
                     flags: FileFlags::DEVICE,
                 })
             }
@@ -149,7 +140,7 @@ impl Scheme for BlkDevScheme {
                     .ok_or(SyscallError::NotFound)?;
                 Ok(OpenResult {
                     file_id: FID_VDA,
-                    size: Some(dev.sector_count() * SECTOR_SIZE as u64),
+                    size: Some(device_bytes(dev.sector_count())),
                     flags: FileFlags::DEVICE,
                 })
             }
@@ -277,18 +268,24 @@ impl Scheme for BlkDevScheme {
         if file_id == FID_SDA {
             let dev = ahci::get_device().ok_or(SyscallError::BadHandle)?;
             if let Some((lba, byte_count)) = try_direct_async_request(offset, len) {
-                let port_idx = dev.first_port_num().ok_or(SyscallError::BadHandle)?;
-                ahci::submit_async_storage_op(
-                    port_idx,
-                    lba,
-                    byte_count,
-                    user_buf_vaddr,
-                    false,
-                    ring_id,
-                    user_data,
-                )
-                .map_err(|_| SyscallError::IoError)?;
-                return Ok(AsyncSubmitResult::InFlight);
+                let sectors = byte_count as u64 / SECTOR_SIZE as u64;
+                if lba
+                    .checked_add(sectors)
+                    .is_some_and(|end| end <= dev.sector_count())
+                {
+                    let port_idx = dev.first_port_num().ok_or(SyscallError::BadHandle)?;
+                    ahci::submit_async_storage_op(
+                        port_idx,
+                        lba,
+                        byte_count,
+                        user_buf_vaddr,
+                        false,
+                        ring_id,
+                        user_data,
+                    )
+                    .map_err(|_| SyscallError::IoError)?;
+                    return Ok(AsyncSubmitResult::InFlight);
+                }
             }
         }
 
@@ -298,7 +295,11 @@ impl Scheme for BlkDevScheme {
             return Err(SyscallError::InvalidArgument);
         }
         let user_buf = UserSliceWrite::new(user_buf_vaddr, len)?;
-        let mut kernel_buf = alloc::vec![0u8; len];
+        let mut kernel_buf = alloc::vec::Vec::new();
+        kernel_buf
+            .try_reserve_exact(len)
+            .map_err(|_| SyscallError::OutOfMemory)?;
+        kernel_buf.resize(len, 0);
         let n = self.read(file_id, offset, &mut kernel_buf)?;
         user_buf.copy_from(&kernel_buf[..n]);
         Ok(AsyncSubmitResult::Completed(n as i32))
@@ -316,18 +317,24 @@ impl Scheme for BlkDevScheme {
         if file_id == FID_SDA {
             let dev = ahci::get_device().ok_or(SyscallError::BadHandle)?;
             if let Some((lba, byte_count)) = try_direct_async_request(offset, len) {
-                let port_idx = dev.first_port_num().ok_or(SyscallError::BadHandle)?;
-                ahci::submit_async_storage_op(
-                    port_idx,
-                    lba,
-                    byte_count,
-                    user_buf_vaddr,
-                    true,
-                    ring_id,
-                    user_data,
-                )
-                .map_err(|_| SyscallError::IoError)?;
-                return Ok(AsyncSubmitResult::InFlight);
+                let sectors = byte_count as u64 / SECTOR_SIZE as u64;
+                if lba
+                    .checked_add(sectors)
+                    .is_some_and(|end| end <= dev.sector_count())
+                {
+                    let port_idx = dev.first_port_num().ok_or(SyscallError::BadHandle)?;
+                    ahci::submit_async_storage_op(
+                        port_idx,
+                        lba,
+                        byte_count,
+                        user_buf_vaddr,
+                        true,
+                        ring_id,
+                        user_data,
+                    )
+                    .map_err(|_| SyscallError::IoError)?;
+                    return Ok(AsyncSubmitResult::InFlight);
+                }
             }
         }
 
@@ -348,12 +355,12 @@ impl Scheme for BlkDevScheme {
     fn size(&self, file_id: u64) -> Result<u64, SyscallError> {
         if file_id == FID_SDA {
             let dev = ahci::get_device().ok_or(SyscallError::BadHandle)?;
-            return Ok(dev.sector_count() * SECTOR_SIZE as u64);
+            return Ok(device_bytes(dev.sector_count()));
         }
         if file_id == FID_VDA {
             let dev = crate::hardware::storage::virtio_block::get_device()
                 .ok_or(SyscallError::BadHandle)?;
-            return Ok(dev.sector_count() * SECTOR_SIZE as u64);
+            return Ok(device_bytes(dev.sector_count()));
         }
         if file_id == FID_NVME0 {
             return Ok(nvme_device()?.bytes());
@@ -460,7 +467,7 @@ impl Scheme for BlkDevScheme {
             )),
             FID_SDA => {
                 let dev = ahci::get_device().ok_or(SyscallError::BadHandle)?;
-                let size = dev.sector_count() * SECTOR_SIZE as u64;
+                let size = device_bytes(dev.sector_count());
                 Ok(finalize_pseudo_stat(
                     FileStat {
                         st_ino: FID_SDA,
@@ -478,7 +485,7 @@ impl Scheme for BlkDevScheme {
             FID_VDA => {
                 let dev = crate::hardware::storage::virtio_block::get_device()
                     .ok_or(SyscallError::BadHandle)?;
-                let size = dev.sector_count() * SECTOR_SIZE as u64;
+                let size = device_bytes(dev.sector_count());
                 Ok(finalize_pseudo_stat(
                     FileStat {
                         st_ino: FID_VDA,
@@ -703,7 +710,7 @@ fn sector_read<D: BlockDevice>(dev: &D, offset: u64, buf: &mut [u8]) -> Result<u
         return Ok(0);
     }
 
-    let disk_size = BlockDevice::sector_count(dev) * SECTOR_SIZE as u64;
+    let disk_size = device_bytes(BlockDevice::sector_count(dev));
     if offset >= disk_size {
         return Ok(0); // EOF
     }
@@ -752,7 +759,7 @@ fn sector_write<D: BlockDevice>(dev: &D, offset: u64, data: &[u8]) -> Result<usi
         return Ok(0);
     }
 
-    let disk_size = BlockDevice::sector_count(dev) * SECTOR_SIZE as u64;
+    let disk_size = device_bytes(BlockDevice::sector_count(dev));
     if offset >= disk_size {
         return Err(BlockError::InvalidSector);
     }
@@ -765,17 +772,22 @@ fn sector_write<D: BlockDevice>(dev: &D, offset: u64, data: &[u8]) -> Result<usi
         let sector = byte_off / SECTOR_SIZE as u64;
         let sector_off = (byte_off % SECTOR_SIZE as u64) as usize;
         let remaining = (end - byte_off) as usize;
-        let to_write = (SECTOR_SIZE - sector_off).min(remaining);
 
-        // Bulk path: full-sector-aligned chunk of 2+ sectors.
-        if sector_off == 0 && to_write >= SECTOR_SIZE * 2 {
-            let count = (to_write / SECTOR_SIZE).min(u16::MAX as usize) as u16;
-            let nbytes = (count as usize) * SECTOR_SIZE;
+        // Bulk path: full-sector-aligned chunk of 2+ sectors. `remaining`
+        // must be used here (not a single-sector slice) or large aligned
+        // writes degrade to one I/O per 512 bytes.
+        if sector_off == 0 && remaining >= SECTOR_SIZE * 2 {
+            let count = (remaining / SECTOR_SIZE).min(u16::MAX as usize) as u16;
+            let nbytes = count as usize * SECTOR_SIZE;
+            if data_pos + nbytes > total {
+                break;
+            }
             dev.write_sectors(sector, count, &data[data_pos..data_pos + nbytes])?;
             data_pos += nbytes;
             byte_off += nbytes as u64;
         } else {
             // Partial / single-sector: read-modify-write with a 512-byte bounce.
+            let to_write = (SECTOR_SIZE - sector_off).min(remaining);
             let mut tmp = [0u8; SECTOR_SIZE];
             if sector_off != 0 || to_write != SECTOR_SIZE {
                 dev.read_sector(sector, &mut tmp)?;

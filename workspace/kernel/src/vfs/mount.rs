@@ -64,8 +64,8 @@ impl MountTable {
             return Err(SyscallError::InvalidArgument);
         }
 
-        // Normalize path (remove trailing slash except for root)
-        let prefix = normalize(prefix);
+        // Canonicalize the mount prefix (collapse `.`, `..`, duplicate `/`).
+        let prefix = normalize_abs(prefix).ok_or(SyscallError::InvalidArgument)?;
 
         // Check for duplicate mount
         if self.mounts.iter().any(|m| m.prefix == prefix) {
@@ -73,7 +73,7 @@ impl MountTable {
         }
 
         self.mounts.push(Mount {
-            prefix: String::from(prefix),
+            prefix,
             scheme,
             owner,
         });
@@ -99,10 +99,10 @@ impl MountTable {
         if prefix.is_empty() || !prefix.starts_with('/') {
             return Err(SyscallError::InvalidArgument);
         }
-        let prefix = normalize(prefix);
-        self.mounts.retain(|m| m.prefix.as_str() != prefix);
+        let prefix = normalize_abs(prefix).ok_or(SyscallError::InvalidArgument)?;
+        self.mounts.retain(|m| m.prefix != prefix);
         self.mounts.push(Mount {
-            prefix: String::from(prefix),
+            prefix,
             scheme,
             owner,
         });
@@ -113,7 +113,7 @@ impl MountTable {
 
     /// Unmount a path prefix.
     pub fn unmount(&mut self, prefix: &str) -> Result<(), SyscallError> {
-        let prefix = normalize(prefix);
+        let prefix = normalize_abs(prefix).ok_or(SyscallError::BadHandle)?;
         let pos = self
             .mounts
             .iter()
@@ -126,7 +126,7 @@ impl MountTable {
     /// Recorded owner of `prefix`: outer `None` means "not mounted", inner
     /// `None` means mounted by the kernel/shell (untracked).
     pub fn owner_of(&self, prefix: &str) -> Option<Option<Pid>> {
-        let prefix = normalize(prefix);
+        let prefix = normalize_abs(prefix)?;
         self.mounts
             .iter()
             .find(|m| m.prefix == prefix)
@@ -140,11 +140,10 @@ impl MountTable {
 
     /// Resolve a path to (scheme, relative_path).
     ///
-    /// Returns the longest matching mount point.
+    /// The path is lexically canonicalized before matching so a raw `..`
+    /// cannot select a more specific mount than its final absolute path.
     pub fn resolve(&self, path: &str) -> Result<(DynScheme, String), SyscallError> {
-        if !path.starts_with('/') {
-            return Err(SyscallError::InvalidArgument);
-        }
+        let path = normalize_abs(path).ok_or(SyscallError::InvalidArgument)?;
 
         for mount in &self.mounts {
             if path == mount.prefix {
@@ -182,13 +181,34 @@ impl MountTable {
     }
 }
 
-/// Strip a trailing slash (except from root) for mount table lookups.
-fn normalize(prefix: &str) -> &str {
-    if prefix.len() > 1 && prefix.ends_with('/') {
-        &prefix[..prefix.len() - 1]
-    } else {
-        prefix
+/// Collapse `.`, `..` and duplicate `/` in an absolute path.
+///
+/// Returns `None` when the path is not absolute. `..` at the root is clamped
+/// to the root, matching POSIX path canonicalization.
+fn normalize_abs(path: &str) -> Option<String> {
+    if !path.starts_with('/') {
+        return None;
     }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    let mut out = String::with_capacity(path.len());
+    if parts.is_empty() {
+        out.push('/');
+    } else {
+        for part in parts {
+            out.push('/');
+            out.push_str(part);
+        }
+    }
+    Some(out)
 }
 
 static GLOBAL_MOUNTS: Lazy<RwLock<MountTable>> = Lazy::new(|| RwLock::new(MountTable::new()));
