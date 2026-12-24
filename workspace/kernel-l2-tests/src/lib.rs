@@ -238,12 +238,23 @@ pub mod process {
             false
         }
     }
+
+    /// Kernel worker threads in the Linux socket layer wake waiters after
+    /// pipe/socket buffer mutations; host tests have no socket waiters.
+    pub mod linux_socket {
+        pub fn unix_wake_waiters() {}
+    }
 }
 
 /// Fake silo layer: boot-time debug registration is off on the host.
 pub mod silo {
     pub fn debug_boot_reg_active() -> bool {
         false
+    }
+
+    /// Default IPC namespace key for host-side namespace tests.
+    pub fn current_ipc_namespace_key() -> u32 {
+        0
     }
 }
 
