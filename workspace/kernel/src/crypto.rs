@@ -198,14 +198,16 @@ pub fn verify_signature(
     }
     */
 
-    // Stub: accept all signatures from trusted keys
+    // Ed25519 verification is temporarily unavailable (LLVM backend bug).
+    // Fail closed: a trusted key id plus an arbitrary non-zero signature
+    // must never authenticate a module.
     let _ = data;
     log::warn!(
-        "[crypto] ed25519 verification DISABLED (LLVM backend bug) : accepting key {} (id={:02x?})",
+        "[crypto] ed25519 verification unavailable (LLVM backend bug): rejecting key {} (id={:02x?})",
         key.label,
         key_id
     );
-    VerifyResult::Valid
+    VerifyResult::InvalidSignature
 }
 
 /// Verify a CMOD module's signature.
@@ -225,18 +227,24 @@ pub fn verify_cmod_signature(
     payload: &[u8],
 ) -> VerifyResult {
     // Bounds: key_id must fit before signature, signature must fit in header.
-    if key_id_offset + KEY_ID_SIZE > sig_offset {
+    let Some(key_end) = key_id_offset.checked_add(KEY_ID_SIZE) else {
+        return VerifyResult::InvalidSignature;
+    };
+    if key_end > sig_offset {
         return VerifyResult::InvalidSignature;
     }
-    if sig_offset + ED25519_SIGNATURE_SIZE > header_bytes.len() {
+    let Some(sig_end) = sig_offset.checked_add(ED25519_SIGNATURE_SIZE) else {
+        return VerifyResult::InvalidSignature;
+    };
+    if sig_end > header_bytes.len() {
         return VerifyResult::InvalidSignature;
     }
 
     let mut key_id = [0u8; KEY_ID_SIZE];
-    key_id.copy_from_slice(&header_bytes[key_id_offset..key_id_offset + KEY_ID_SIZE]);
+    key_id.copy_from_slice(&header_bytes[key_id_offset..key_end]);
 
     let mut signature = [0u8; ED25519_SIGNATURE_SIZE];
-    signature.copy_from_slice(&header_bytes[sig_offset..sig_offset + ED25519_SIGNATURE_SIZE]);
+    signature.copy_from_slice(&header_bytes[sig_offset..sig_end]);
 
     verify_signature(&key_id, &signature, payload)
 }
@@ -282,6 +290,30 @@ mod tests {
         assert_eq!(
             verify_signature(&key_id, &sig, &[]),
             VerifyResult::KeyNotFound
+        );
+    }
+
+    #[test]
+    fn trusted_key_does_not_accept_arbitrary_signature_while_disabled() {
+        let key_id = [0xA5; KEY_ID_SIZE];
+        register_trusted_key(key_id, [0x42; ED25519_PUBLIC_KEY_SIZE], "test");
+        let sig = [1u8; ED25519_SIGNATURE_SIZE];
+        assert_eq!(
+            verify_signature(&key_id, &sig, b"payload"),
+            VerifyResult::InvalidSignature
+        );
+        assert!(remove_trusted_key(key_id));
+    }
+
+    #[test]
+    fn cmod_signature_offsets_are_overflow_checked() {
+        assert_eq!(
+            verify_cmod_signature(&[], usize::MAX, 0, &[]),
+            VerifyResult::InvalidSignature
+        );
+        assert_eq!(
+            verify_cmod_signature(&[], 0, usize::MAX, &[]),
+            VerifyResult::InvalidSignature
         );
     }
 }

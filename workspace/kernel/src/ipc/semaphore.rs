@@ -88,18 +88,20 @@ impl PosixSemaphore {
             if self.destroyed.load(Ordering::Acquire) {
                 return Some(Err(SemaphoreError::Destroyed));
             }
-            let cur = self.count.load(Ordering::Acquire);
-            if cur <= 0 {
-                return None;
-            }
-            match self.count.compare_exchange_weak(
-                cur,
-                cur - 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => Some(Ok(())),
-                Err(_) => None,
+            // Retry on a spurious weak-CAS failure or a racing post/try_wait:
+            // returning None here would sleep despite a released permit.
+            loop {
+                let cur = self.count.load(Ordering::Acquire);
+                if cur <= 0 {
+                    return None;
+                }
+                if self
+                    .count
+                    .compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    return Some(Ok(()));
+                }
             }
         });
         result.unwrap_or(Err(SemaphoreError::TimedOut))
@@ -207,4 +209,34 @@ pub fn destroy_semaphore(id: SemId) -> Result<(), SemaphoreError> {
     };
     sem.destroy();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_wait_and_post_roundtrip() {
+        let id = create_semaphore(1).expect("create");
+        let sem = get_semaphore(id).expect("lookup");
+        assert_eq!(sem.count(), 1);
+        assert!(sem.try_wait().is_ok());
+        assert!(matches!(sem.try_wait(), Err(SemaphoreError::WouldBlock)));
+        sem.post().expect("post");
+        assert_eq!(sem.count(), 1);
+        assert!(destroy_semaphore(id).is_ok());
+        assert!(matches!(sem.post(), Err(SemaphoreError::Destroyed)));
+    }
+
+    #[test]
+    fn rejects_out_of_range_initial_value() {
+        assert!(matches!(
+            create_semaphore(i32::MAX as u32 + 1),
+            Err(SemaphoreError::InvalidValue)
+        ));
+        let id = create_semaphore(i32::MAX as u32).expect("max create");
+        let sem = get_semaphore(id).expect("lookup");
+        assert!(matches!(sem.post(), Err(SemaphoreError::InvalidValue)));
+        let _ = destroy_semaphore(id);
+    }
 }

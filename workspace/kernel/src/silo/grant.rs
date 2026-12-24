@@ -42,6 +42,16 @@ use super::{is_admin_task, SILO_MANAGER};
 /// Maximum accepted PATH grant length in bytes.
 pub const MAX_GRANT_PATH_LEN: usize = 1024;
 
+/// Reject malformed/traversal paths before lexical grant matching.
+fn is_safe_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.starts_with('/')
+        && !path.contains('\0')
+        && path
+            .split('/')
+            .all(|segment| segment.is_empty() || (segment != "." && segment != ".."))
+}
+
 /// Kind of a silo grant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GrantKind {
@@ -141,6 +151,9 @@ pub fn parse_desc(
                 return Err(SyscallError::InvalidArgument);
             }
             let text = core::str::from_utf8(bytes).map_err(|_| SyscallError::InvalidArgument)?;
+            if !is_safe_path(text) {
+                return Err(SyscallError::InvalidArgument);
+            }
             Ok(GrantEntry {
                 kind,
                 write,
@@ -157,6 +170,9 @@ pub fn parse_desc(
             len: desc.len,
         }),
         GrantKind::Pci => {
+            if desc.id > 0x00FF_FFFF {
+                return Err(SyscallError::InvalidArgument);
+            }
             let device = ((desc.id >> 8) & 0xff) as u8;
             let function = (desc.id & 0xff) as u8;
             if device > 0x1f || function > 0x07 {
@@ -261,6 +277,12 @@ pub fn packed_pci(bus: u8, device: u8, function: u8) -> u64 {
 /// Tasks outside a silo and admin tasks are unrestricted. A task whose silo
 /// has no PATH grant is unrestricted.
 pub fn check_current_task_path(path: &str, need_write: bool) -> Result<(), SyscallError> {
+    if !is_safe_path(path) {
+        return Err(SyscallError::InvalidArgument);
+    }
+    // Apply unveil/sandbox path policy for the legacy namespace path too
+    // (v1 connect/bind call this helper without going through VFS lookup).
+    crate::silo::enforce_path_for_current_task(path, false, need_write, false)?;
     let Some(task) = current_task_clone() else {
         return Ok(());
     };
@@ -272,6 +294,12 @@ pub fn check_current_task_path(path: &str, need_write: bool) -> Result<(), Sysca
         return Ok(());
     };
     let silo = mgr.get(silo_id)?;
+    if silo.sandboxed {
+        return Err(SyscallError::PermissionDenied);
+    }
+    if !need_write && !silo.mode.registry.contains(super::RegistryMode::LOOKUP) {
+        return Err(SyscallError::PermissionDenied);
+    }
     if path_allows(silo.grants.as_slice(), path, need_write) {
         Ok(())
     } else {
@@ -406,5 +434,31 @@ mod tests {
             id_grant(GrantKind::Dma, 8),
         ];
         assert_eq!(dma_limit(&grants, 0), u64::MAX);
+    }
+
+    fn desc(kind: u32, access: u32, id: u64, len: u64) -> SiloGrantDesc {
+        SiloGrantDesc {
+            kind,
+            access,
+            id,
+            len,
+            _reserved: 0,
+        }
+    }
+
+    #[test]
+    fn path_grant_rejects_traversal_and_nul() {
+        let d = desc(SILO_GRANT_PATH, 0, 0, 12);
+        assert!(parse_desc(&d, Some(b"/srv/../etc")).is_err());
+        let d = desc(SILO_GRANT_PATH, 0, 0, 7);
+        assert!(parse_desc(&d, Some(b"/srv/a\0")).is_err());
+        assert!(parse_desc(&d, Some(b"/srv/a")).is_ok());
+    }
+
+    #[test]
+    fn pci_grant_rejects_out_of_range_id() {
+        let def = packed_pci(0, 1, 0);
+        assert!(parse_desc(&desc(SILO_GRANT_PCI, 0, def, 0), None).is_ok());
+        assert!(parse_desc(&desc(SILO_GRANT_PCI, 0, 0x0100_0000, 0), None).is_err());
     }
 }

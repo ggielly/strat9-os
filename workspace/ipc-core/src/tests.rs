@@ -373,6 +373,56 @@ fn received_caps_are_attenuated() {
     assert_eq!(r.caps[0].rights, EP_SEND | RIGHT_TRANSFER);
 }
 
+#[test]
+fn xfer_move_rejects_duplicate_source_handles() {
+    let (mut c, server, client) = pair();
+    let (ep, recv) = make_ep(&mut c, server, 8);
+    let send = make_send(&mut c, server, client, recv, 1, RIGHT_TRANSFER);
+    grant_xfer(&mut c, client, send);
+    let src = make_send(&mut c, server, client, recv, 2, RIGHT_TRANSFER);
+    grant(&mut c, client, src, RIGHT_TRANSFER);
+    let before = table_live(&c, client);
+
+    assert_eq!(
+        c.ep_send(
+            client,
+            send,
+            meta(1),
+            vec![
+                xfer(src, RIGHTS_SAME, XFER_MOVE),
+                xfer(src, RIGHTS_SAME, XFER_MOVE),
+            ],
+            true,
+        ),
+        Err(Error::Inval)
+    );
+    assert_eq!(c.queued_len(ep), 0);
+    assert!(live(&c, client, src));
+    assert_eq!(table_live(&c, client), before);
+}
+
+#[test]
+fn xfer_move_attenuating_ep_recv_closes_endpoint() {
+    let (mut c, server, client) = pair();
+    let (src_ep, src_recv) = make_ep(&mut c, client, 4);
+    grant(&mut c, client, src_recv, RIGHT_TRANSFER);
+    let (_, srv_recv) = make_ep(&mut c, server, 8);
+    let send = make_send(&mut c, server, client, srv_recv, 1, RIGHT_TRANSFER);
+    grant_xfer(&mut c, client, send);
+
+    c.ep_send(
+        client,
+        send,
+        meta(1),
+        vec![xfer(src_recv, EP_MINT, XFER_MOVE)],
+        true,
+    )
+    .unwrap();
+    // The moved handle keeps EP_MINT but not EP_RECV, so the endpoint's
+    // last receive reference is gone.
+    assert_eq!(c.endpoint_alive(src_ep), Some(false));
+}
+
 // --- receive -------------------------------------------------------------
 
 #[test]
@@ -455,6 +505,24 @@ fn bound_notification_precedes_queued_messages() {
         c.ep_recv(server, recv, 4096, 4, true).unwrap().kind,
         MSG_KIND_SEND
     );
+}
+
+#[test]
+fn notify_binding_is_one_to_one_and_close_unbinds() {
+    let (mut c, server, _client) = pair();
+    let (ep1, recv1) = make_ep(&mut c, server, 4);
+    let (_, recv2) = make_ep(&mut c, server, 4);
+    let notif = c.notif_create(server).unwrap();
+    c.ep_bind_notif(server, recv1, notif).unwrap();
+    assert_eq!(c.ep_bind_notif(server, recv2, notif), Err(Error::Busy));
+
+    c.handle_close(server, recv1).unwrap();
+    assert_eq!(c.endpoint_alive(ep1), Some(false));
+    c.ep_bind_notif(server, recv2, notif).unwrap();
+    c.notif_signal(server, notif, 0b11).unwrap();
+    let r = c.ep_recv(server, recv2, 0, 0, true).unwrap();
+    assert_eq!(r.kind, MSG_KIND_NOTIF);
+    assert_eq!(r.badge, 0b11);
 }
 
 #[test]
