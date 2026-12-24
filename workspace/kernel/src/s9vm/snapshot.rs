@@ -50,8 +50,8 @@ use super::mmu::Perms;
 
 /// Stream magic (8 bytes).
 pub const MAGIC: [u8; 8] = *b"S9VMSNAP";
-/// Stream format version (3 adds autonomous AP and APICv vCPU state).
-pub const VERSION: u32 = 3;
+/// Stream format version (4 adds the per-vCPU TSC offset).
+pub const VERSION: u32 = 4;
 /// Maximum vCPUs in one snapshot.
 pub const MAX_VCPUS: usize = 64;
 /// Maximum guest memory regions.
@@ -99,6 +99,7 @@ pub struct VcpuSnapshot {
     pub auto_sched: AutoSchedSnapshot,
     pub apicv: ApicvSnapshot,
     pub apicv_hw: bool,
+    pub tsc_offset: u64,
 }
 
 impl VcpuSnapshot {
@@ -529,6 +530,7 @@ fn encode_vcpu(out: &mut Vec<u8>, vcpu: &VcpuSnapshot) {
         push_u32(out, word);
     }
     push_u32(out, vcpu.apicv.delivered_vectors);
+    push_u64(out, vcpu.tsc_offset);
 }
 
 fn decode_vcpu(cursor: &mut Cursor<'_>) -> Result<VcpuSnapshot, SnapshotError> {
@@ -627,6 +629,7 @@ fn decode_vcpu(cursor: &mut Cursor<'_>) -> Result<VcpuSnapshot, SnapshotError> {
         *word = cursor.u32()?;
     }
     let delivered_vectors = cursor.u32()?;
+    let tsc_offset = cursor.u64()?;
     Ok(VcpuSnapshot {
         id,
         apic_id,
@@ -646,6 +649,7 @@ fn decode_vcpu(cursor: &mut Cursor<'_>) -> Result<VcpuSnapshot, SnapshotError> {
             delivered_vectors,
         },
         apicv_hw,
+        tsc_offset,
         apic: ApicSnapshot {
             id: apic_id_field,
             tpr,

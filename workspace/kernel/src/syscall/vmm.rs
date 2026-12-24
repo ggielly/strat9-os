@@ -1502,6 +1502,19 @@ pub fn sys_vmm_set_apicv_hw(vcpu_handle: u64, enable: u64) -> Result<u64, Syscal
     }
 }
 
+/// SYS_VMM_SET_VCPU_TSC_OFFSET (604): sets the per-vCPU TSC offset.
+pub fn sys_vmm_set_vcpu_tsc_offset(vcpu_handle: u64, offset: u64) -> Result<u64, SyscallError> {
+    let required = CapPermissions {
+        write: true,
+        ..CapPermissions::none()
+    };
+    let vcpu = vcpu_target(vcpu_handle, required)?;
+    if !vm::set_vcpu_tsc_offset(vcpu, offset) {
+        return Err(SyscallError::NotFound);
+    }
+    Ok(0)
+}
+
 /// SYS_VMM_APICV_INFO (597): reads the APICv diagnostics of a vCPU.
 pub fn sys_vmm_apicv_info(vcpu_handle: u64, out_ptr: u64) -> Result<u64, SyscallError> {
     let required = CapPermissions {
