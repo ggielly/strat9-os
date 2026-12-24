@@ -243,8 +243,45 @@ pub fn unmount_owned_by(owner: Pid) {
 }
 
 /// Resolve a path using the global mount table.
+///
+/// Tasks in a silo with `NS_FLAG_NET` are routed to the in-kernel
+/// per-network-namespace `/net` scheme instead of the host `/net` mount.
 pub fn resolve(path: &str) -> Result<(DynScheme, String), SyscallError> {
+    if path.starts_with("/net") && crate::silo::current_net_namespace_key() != 0 {
+        if let Some(relative) = netns_relative(path) {
+            return Ok((crate::vfs::netns_scheme::scheme(), relative));
+        }
+    }
+    if path.starts_with("/sys/fs/cgroup") {
+        if let Some(relative) = cgroup_relative(path) {
+            return Ok((crate::vfs::cgroupfs::scheme(), relative));
+        }
+    }
     GLOBAL_MOUNTS.read().resolve(path)
+}
+
+/// Return the `/sys/fs/cgroup`-relative path when `path` is inside it.
+fn cgroup_relative(path: &str) -> Option<String> {
+    let normalized = normalize_abs(path)?;
+    if normalized == "/sys/fs/cgroup" {
+        Some(String::new())
+    } else if normalized.starts_with("/sys/fs/cgroup/") {
+        Some(String::from(&normalized[14..]))
+    } else {
+        None
+    }
+}
+
+/// Return the `/net`-relative path when `path` is `/net` or below it.
+fn netns_relative(path: &str) -> Option<String> {
+    let normalized = normalize_abs(path)?;
+    if normalized == "/net" {
+        Some(String::new())
+    } else if normalized.starts_with("/net/") {
+        Some(String::from(&normalized[5..]))
+    } else {
+        None
+    }
 }
 
 /// List all global mount points.

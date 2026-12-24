@@ -48,6 +48,7 @@
 
 pub mod blkdev_scheme;
 pub mod bt_scheme;
+pub mod cgroupfs;
 pub mod bulk;
 pub mod console_scheme;
 pub mod fd;
@@ -57,6 +58,7 @@ pub mod ipcfs;
 pub mod log_scheme;
 pub mod meminfo;
 pub mod mount;
+pub mod netns_scheme;
 pub use bulk::BulkHandle;
 pub mod pipe;
 pub mod procfs;
@@ -149,6 +151,173 @@ pub fn open(path: &str, flags: OpenFlags) -> Result<u32, SyscallError> {
     }
 }
 
+/// Namespace (rootfs prefix + bind mounts) of the calling task's silo.
+fn current_namespace() -> crate::silo::SiloNamespace {
+    crate::silo::namespace_for_current_task()
+}
+
+/// True when `path` is `root` or a descendant of it.
+fn is_within_root(path: &str, root: &str) -> bool {
+    if root.is_empty() || root == "/" {
+        return path.starts_with('/');
+    }
+    let root = root.trim_end_matches('/');
+    path == root || (path.starts_with(root) && path.as_bytes().get(root.len()) == Some(&b'/'))
+}
+
+/// Translate a container-visible absolute path to its host path under root.
+fn host_path_for_visible(visible: &str, root: &str) -> alloc::string::String {
+    let root = root.trim_end_matches('/');
+    if root.is_empty() || root == "/" {
+        return alloc::string::String::from(visible);
+    }
+    if visible == "/" {
+        return alloc::string::String::from(root);
+    }
+    alloc::format!("{}{}", root, visible)
+}
+
+/// Longest-prefix mount matching `visible`, if any.
+fn mount_for_visible<'a>(
+    namespace: &'a crate::silo::SiloNamespace,
+    visible: &str,
+) -> Option<&'a crate::silo::SiloMount> {
+    namespace
+        .mounts
+        .iter()
+        .filter(|mount| is_within_root(visible, &mount.destination))
+        .max_by_key(|mount| mount.destination.len())
+}
+
+/// Translate a path under a bind mount destination to its host source.
+fn host_path_for_mount(visible: &str, mount: &crate::silo::SiloMount) -> alloc::string::String {
+    let base = mount.destination.trim_end_matches('/');
+    let suffix = if base.is_empty() {
+        visible
+    } else {
+        visible.strip_prefix(base).unwrap_or("")
+    };
+    let suffix = if suffix.is_empty() { "/" } else { suffix };
+    normalize_path(&alloc::format!(
+        "{}{}",
+        mount.source.trim_end_matches('/'),
+        suffix
+    ))
+}
+
+/// Strip a host path prefix, returning the container-visible suffix.
+fn strip_host_prefix(host: &str, prefix: &str) -> Option<alloc::string::String> {
+    let prefix = prefix.trim_end_matches('/');
+    if prefix.is_empty() {
+        return Some(alloc::string::String::from(host));
+    }
+    if host == prefix {
+        return Some(alloc::string::String::from("/"));
+    }
+    host.strip_prefix(prefix)
+        .filter(|rest| rest.starts_with('/'))
+        .map(alloc::string::String::from)
+}
+
+/// Map a host path back to the container-visible path (for `fchdir`).
+fn visible_path_from_host(host: &str) -> alloc::string::String {
+    let namespace = current_namespace();
+    for mount in &namespace.mounts {
+        if let Some(suffix) = strip_host_prefix(host, &mount.source) {
+            if suffix == "/" {
+                return mount.destination.clone();
+            }
+            return alloc::format!("{}{}", mount.destination.trim_end_matches('/'), suffix);
+        }
+    }
+    if let Some(root) = namespace.rootfs.as_deref() {
+        if let Some(suffix) = strip_host_prefix(host, root) {
+            return suffix;
+        }
+    }
+    alloc::string::String::from(host)
+}
+
+/// Resolve `raw` against the calling task's cwd, returning both the
+/// container-visible absolute path and the host path VFS operations use.
+///
+/// Bind mounts take precedence over the rootfs prefix; `want_write` denies
+/// writes under a read-only mount.
+fn resolve_visible_and_host(
+    raw: &str,
+    cwd: &str,
+    want_write: bool,
+) -> Result<(alloc::string::String, alloc::string::String), SyscallError> {
+    let visible = resolve_path(raw, cwd);
+    if (visible == "/net" || visible.starts_with("/net/"))
+        && crate::silo::current_net_namespace_key() != 0
+    {
+        return Ok((visible.clone(), visible));
+    }
+    if (visible == "/sys/fs/cgroup" || visible.starts_with("/sys/fs/cgroup/"))
+        && crate::silo::current_cgroup_namespace_key() != 0
+    {
+        return Ok((visible.clone(), visible));
+    }
+    let namespace = current_namespace();
+    if let Some(mount) = mount_for_visible(&namespace, &visible) {
+        if want_write && mount.read_only {
+            return Err(SyscallError::AccessDenied);
+        }
+        let host = host_path_for_mount(&visible, mount);
+        return Ok((visible, host));
+    }
+    if want_write && namespace.root_readonly && namespace.rootfs.is_some() {
+        return Err(SyscallError::AccessDenied);
+    }
+    let host = match namespace.rootfs.as_deref() {
+        Some(root) => normalize_path(&host_path_for_visible(&visible, root)),
+        None => visible.clone(),
+    };
+    Ok((visible, host))
+}
+
+/// Resolve `raw` relative to an open directory FD host path, refusing to
+/// leave the calling task's namespace.
+fn resolve_from_dirfd(
+    dir_file: &OpenFile,
+    raw: &str,
+    want_write: bool,
+) -> Result<alloc::string::String, SyscallError> {
+    let host = resolve_path(raw, dir_file.path());
+    let namespace = current_namespace();
+    let restricted = namespace.rootfs.is_some() || !namespace.mounts.is_empty();
+    let under_root = namespace
+        .rootfs
+        .as_deref()
+        .map(|root| is_within_root(&host, root))
+        .unwrap_or(false);
+    let best_mount = namespace
+        .mounts
+        .iter()
+        .filter(|mount| is_within_root(&host, &mount.source))
+        .max_by_key(|mount| mount.source.len());
+    let under_mount = best_mount.is_some();
+    let under_netns = (host == "/net" || host.starts_with("/net/"))
+        && crate::silo::current_net_namespace_key() != 0;
+    let under_cgroupns = (host == "/sys/fs/cgroup" || host.starts_with("/sys/fs/cgroup/"))
+        && crate::silo::current_cgroup_namespace_key() != 0;
+    let allowed = !restricted || under_root || under_mount || under_netns || under_cgroupns;
+    if !allowed {
+        return Err(SyscallError::AccessDenied);
+    }
+    if want_write {
+        if let Some(mount) = best_mount {
+            if mount.read_only {
+                return Err(SyscallError::AccessDenied);
+            }
+        } else if under_root && namespace.root_readonly {
+            return Err(SyscallError::AccessDenied);
+        }
+    }
+    Ok(host)
+}
+
 /// Resolve `path` against the current task CWD and enforce silo path policy.
 pub fn resolve_and_check_path_for_current_task(
     path: &str,
@@ -158,9 +327,9 @@ pub fn resolve_and_check_path_for_current_task(
 ) -> Result<String, SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     let cwd = task.process.cwd.lock().clone();
-    let abs = resolve_path(path, &cwd);
-    crate::silo::enforce_path_for_current_task(&abs, want_read, want_write, want_execute)?;
-    Ok(abs)
+    let (_, host) = resolve_visible_and_host(path, &cwd, want_write)?;
+    crate::silo::enforce_path_for_current_task(&host, want_read, want_write, want_execute)?;
+    Ok(host)
 }
 
 /// Current working directory of the calling task.
@@ -180,9 +349,9 @@ pub fn current_dir() -> Result<String, SyscallError> {
 pub fn set_current_dir(path: &str) -> Result<(), SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     let cwd = task.process.cwd.lock().clone();
-    let abs = resolve_path(path, &cwd);
+    let (visible, host) = resolve_visible_and_host(path, &cwd, false)?;
 
-    let (scheme, rel) = mount::resolve(&abs)?;
+    let (scheme, rel) = mount::resolve(&host)?;
     let res = scheme.open(&rel, OpenFlags::READ | OpenFlags::DIRECTORY)?;
     if !res.flags.contains(FileFlags::DIRECTORY) {
         let _ = scheme.close(res.file_id);
@@ -190,7 +359,7 @@ pub fn set_current_dir(path: &str) -> Result<(), SyscallError> {
     }
     let _ = scheme.close(res.file_id);
 
-    *task.process.cwd.lock() = abs;
+    *task.process.cwd.lock() = visible;
     Ok(())
 }
 
@@ -220,18 +389,22 @@ pub fn resolve_path_for_current_task(path: &str) -> Result<String, SyscallError>
 /// the silo policy (`enforce_path_for_current_task`) applied after
 /// resolution.
 pub fn open_at(dir_fd: u64, path: &str, flags: OpenFlags) -> Result<u32, SyscallError> {
+    let wants_write = flags.contains(OpenFlags::WRITE)
+        || flags.contains(OpenFlags::CREATE)
+        || flags.contains(OpenFlags::TRUNCATE)
+        || flags.contains(OpenFlags::APPEND);
     if dir_fd == AT_FDCWD as u64 {
         // Fall back to process CWD : original open() behavior.
         let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
         let cwd = task.process.cwd.lock().clone();
-        let abs = resolve_path(path, &cwd);
+        let (_, host) = resolve_visible_and_host(path, &cwd, wants_write)?;
         crate::silo::enforce_path_for_current_task(
-            &abs,
+            &host,
             flags.contains(OpenFlags::READ) || flags.contains(OpenFlags::DIRECTORY),
             flags.contains(OpenFlags::WRITE) || flags.contains(OpenFlags::CREATE),
             false,
         )?;
-        open(&abs, flags)
+        open(&host, flags)
     } else {
         // Resolve relative to the directory FD.
         let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
@@ -239,16 +412,195 @@ pub fn open_at(dir_fd: u64, path: &str, flags: OpenFlags) -> Result<u32, Syscall
         if !dir_file.flags().contains(FileFlags::DIRECTORY) {
             return Err(SyscallError::NotADirectory);
         }
-        let dir_path = dir_file.path();
-        let abs = resolve_path(path, dir_path);
+        let host = resolve_from_dirfd(&dir_file, path, wants_write)?;
         crate::silo::enforce_path_for_current_task(
-            &abs,
+            &host,
             flags.contains(OpenFlags::READ) || flags.contains(OpenFlags::DIRECTORY),
             flags.contains(OpenFlags::WRITE) || flags.contains(OpenFlags::CREATE),
             false,
         )?;
-        open(&abs, flags)
+        open(&host, flags)
     }
+}
+
+/// Clamp `raw` under `base` (Linux `RESOLVE_IN_ROOT`): absolute paths are
+/// interpreted relative to `base`, and `..` never climbs above `base`.
+fn resolve_clamped(base: &str, raw: &str) -> String {
+    let mut parts: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            parts.pop();
+        } else {
+            parts.push(seg);
+        }
+    }
+    let mut out = String::from(base.trim_end_matches('/'));
+    if out.is_empty() {
+        out.push('/');
+    }
+    for part in parts {
+        if out != "/" {
+            out.push('/');
+        }
+        out.push_str(part);
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    out
+}
+
+/// Remove the final path component from an absolute-ish path string.
+fn pop_component(path: &mut String) {
+    if path == "/" || path.is_empty() {
+        return;
+    }
+    if let Some(pos) = path.rfind('/') {
+        if pos == 0 {
+            path.truncate(1);
+        } else {
+            path.truncate(pos);
+        }
+    } else {
+        path.clear();
+        path.push('/');
+    }
+}
+
+/// Best-effort `RESOLVE_NO_SYMLINKS` check: walk each path component and
+/// reject any that resolves as a symlink (`readlink` succeeds).
+fn path_has_symlink(base: &str, raw: &str) -> bool {
+    let mut cur = String::from(base.trim_end_matches('/'));
+    if cur.is_empty() {
+        cur.push('/');
+    }
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            pop_component(&mut cur);
+            continue;
+        }
+        if cur != "/" {
+            cur.push('/');
+        }
+        cur.push_str(seg);
+        if readlink(&cur).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Enforce silo read-only rootfs/bind-mount policy for a host path computed
+/// directly (used by `RESOLVE_IN_ROOT`).
+fn check_host_write_policy(host: &str, wants_write: bool) -> Result<(), SyscallError> {
+    if !wants_write {
+        return Ok(());
+    }
+    let namespace = current_namespace();
+    let best_mount = namespace
+        .mounts
+        .iter()
+        .filter(|mount| is_within_root(host, &mount.source))
+        .max_by_key(|mount| mount.source.len());
+    if let Some(mount) = best_mount {
+        if mount.read_only {
+            return Err(SyscallError::AccessDenied);
+        }
+    } else if namespace.root_readonly
+        && namespace
+            .rootfs
+            .as_deref()
+            .map(|root| is_within_root(host, root))
+            .unwrap_or(false)
+    {
+        return Err(SyscallError::AccessDenied);
+    }
+    Ok(())
+}
+
+/// Linux `openat2(2)`-style open with `RESOLVE_*` restrictions applied on top
+/// of the existing silo namespace checks.
+pub fn open_at2(
+    dir_fd: u64,
+    path: &str,
+    flags: OpenFlags,
+    resolve: u64,
+) -> Result<u32, SyscallError> {
+    use strat9_abi::linux::{
+        RESOLVE_BENEATH, RESOLVE_IN_ROOT, RESOLVE_NO_SYMLINKS, RESOLVE_NO_XDEV,
+    };
+    let wants_write = flags.contains(OpenFlags::WRITE)
+        || flags.contains(OpenFlags::CREATE)
+        || flags.contains(OpenFlags::TRUNCATE)
+        || flags.contains(OpenFlags::APPEND);
+    let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    let base_host;
+    let host;
+    if dir_fd == AT_FDCWD as u64 {
+        let cwd = task.process.cwd.lock().clone();
+        base_host = resolve_visible_and_host(&cwd, &cwd, false)?.1;
+        if resolve & RESOLVE_BENEATH != 0 && path.starts_with('/') {
+            return Err(SyscallError::CrossDevice);
+        }
+        if resolve & RESOLVE_IN_ROOT != 0 {
+            host = resolve_clamped(&base_host, path);
+            check_host_write_policy(&host, wants_write)?;
+        } else {
+            let (_, resolved) = resolve_visible_and_host(path, &cwd, wants_write)?;
+            host = resolved;
+        }
+    } else {
+        let dir_file = task.process.fd_table.lock().get(dir_fd as u32)?;
+        if !dir_file.flags().contains(FileFlags::DIRECTORY) {
+            return Err(SyscallError::NotADirectory);
+        }
+        base_host = String::from(dir_file.path());
+        if resolve & RESOLVE_BENEATH != 0 && path.starts_with('/') {
+            return Err(SyscallError::CrossDevice);
+        }
+        if resolve & RESOLVE_IN_ROOT != 0 {
+            host = resolve_clamped(&base_host, path);
+            check_host_write_policy(&host, wants_write)?;
+        } else {
+            host = resolve_from_dirfd(&dir_file, path, wants_write)?;
+        }
+    }
+    if resolve & RESOLVE_BENEATH != 0 && !is_within_root(&host, &base_host) {
+        return Err(SyscallError::CrossDevice);
+    }
+    if resolve & RESOLVE_NO_SYMLINKS != 0 {
+        let symlink_base =
+            if path.starts_with('/') && resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT) == 0 {
+                crate::silo::rootfs_for_current_task().unwrap_or_else(|| String::from("/"))
+            } else {
+                base_host.clone()
+            };
+        if path_has_symlink(&symlink_base, path) {
+            return Err(SyscallError::Loop);
+        }
+    }
+    if resolve & RESOLVE_NO_XDEV != 0 {
+        let base_scheme = mount::resolve(&base_host).ok().map(|(scheme, _)| scheme);
+        let target_scheme = mount::resolve(&host).ok().map(|(scheme, _)| scheme);
+        if let (Some(from), Some(to)) = (base_scheme, target_scheme) {
+            if !Arc::ptr_eq(&from, &to) {
+                return Err(SyscallError::CrossDevice);
+            }
+        }
+    }
+    crate::silo::enforce_path_for_current_task(
+        &host,
+        flags.contains(OpenFlags::READ) || flags.contains(OpenFlags::DIRECTORY),
+        flags.contains(OpenFlags::WRITE) || flags.contains(OpenFlags::CREATE),
+        false,
+    )?;
+    open(&host, flags)
 }
 
 /// Stat a file relative to a directory FD.
@@ -258,19 +610,18 @@ pub fn fstat_at(dir_fd: u64, path: &str) -> Result<FileStat, SyscallError> {
     if dir_fd == AT_FDCWD as u64 {
         let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
         let cwd = task.process.cwd.lock().clone();
-        let abs = resolve_path(path, &cwd);
-        crate::silo::enforce_path_for_current_task(&abs, true, false, false)?;
-        stat_path(&abs)
+        let (_, host) = resolve_visible_and_host(path, &cwd, false)?;
+        crate::silo::enforce_path_for_current_task(&host, true, false, false)?;
+        stat_path(&host)
     } else {
         let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
         let dir_file = task.process.fd_table.lock().get(dir_fd as u32)?;
         if !dir_file.flags().contains(FileFlags::DIRECTORY) {
             return Err(SyscallError::NotADirectory);
         }
-        let dir_path = dir_file.path();
-        let abs = resolve_path(path, dir_path);
-        crate::silo::enforce_path_for_current_task(&abs, true, false, false)?;
-        stat_path(&abs)
+        let host = resolve_from_dirfd(&dir_file, path, false)?;
+        crate::silo::enforce_path_for_current_task(&host, true, false, false)?;
+        stat_path(&host)
     }
 }
 
@@ -519,6 +870,370 @@ pub fn create_background_stdin() -> Arc<OpenFile> {
 }
 
 /// Create a pipe, returning (read_fd, write_fd).
+/// Duplicate data between two pipe ends for io_uring TEE.
+///
+/// Returns `None` when either file is not a PipeScheme handle (Linux TEE only
+/// supports pipes). The source bytes remain in the source pipe.
+pub(crate) fn pipe_tee_files(
+    in_file: &OpenFile,
+    out_file: &OpenFile,
+    len: usize,
+) -> Option<Result<usize, SyscallError>> {
+    let pipe_scheme = get_pipe_scheme();
+    let dyn_scheme: DynScheme = pipe_scheme.clone() as DynScheme;
+    if !Arc::ptr_eq(in_file.scheme(), &dyn_scheme)
+        || !Arc::ptr_eq(out_file.scheme(), &dyn_scheme)
+    {
+        return None;
+    }
+    Some(pipe_scheme.tee(in_file.file_id(), out_file.file_id(), len))
+}
+
+fn file_is_pipe(file: &OpenFile) -> bool {
+    let pipe_scheme = get_pipe_scheme();
+    let dyn_scheme: DynScheme = pipe_scheme.clone() as DynScheme;
+    Arc::ptr_eq(file.scheme(), &dyn_scheme)
+}
+
+fn read_exact_at(file: &OpenFile, mut offset: u64, buf: &mut [u8]) -> Result<(), SyscallError> {
+    let mut done = 0usize;
+    while done < buf.len() {
+        let n = file.pread(offset, &mut buf[done..])?;
+        if n == 0 {
+            return Err(SyscallError::IoError);
+        }
+        offset = offset
+            .checked_add(n as u64)
+            .ok_or(SyscallError::InvalidArgument)?;
+        done += n;
+    }
+    Ok(())
+}
+
+fn write_all_at(file: &OpenFile, mut offset: u64, buf: &[u8]) -> Result<(), SyscallError> {
+    let mut done = 0usize;
+    while done < buf.len() {
+        let n = file.pwrite(offset, &buf[done..])?;
+        if n == 0 {
+            return Err(SyscallError::NoSpace);
+        }
+        offset = offset
+            .checked_add(n as u64)
+            .ok_or(SyscallError::InvalidArgument)?;
+        done += n;
+    }
+    Ok(())
+}
+
+fn write_zeros_at(file: &OpenFile, mut offset: u64, mut len: u64) -> Result<(), SyscallError> {
+    let zeros = [0u8; 4096];
+    while len > 0 {
+        let chunk = core::cmp::min(len as usize, zeros.len());
+        write_all_at(file, offset, &zeros[..chunk])?;
+        offset = offset
+            .checked_add(chunk as u64)
+            .ok_or(SyscallError::InvalidArgument)?;
+        len -= chunk as u64;
+    }
+    Ok(())
+}
+
+/// Emulates Linux `fallocate(2)` modes on the generic VFS file model.
+///
+/// Space allocation is virtual in the ramfs-backed VFS; observable range
+/// operations (keep-size, hole punching, zeroing, collapse, insert and
+/// unshare) are implemented on top of `pread`/`pwrite`/`truncate`.
+pub fn fallocate(fd: u32, mode: u32, offset: u64, len: u64) -> Result<(), SyscallError> {
+    use strat9_abi::linux::{
+        FALLOC_FL_COLLAPSE_RANGE, FALLOC_FL_INSERT_RANGE, FALLOC_FL_KEEP_SIZE, FALLOC_FL_PUNCH_HOLE,
+        FALLOC_FL_UNSHARE_RANGE, FALLOC_FL_ZERO_RANGE,
+    };
+    let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    let file = task.process.fd_table.lock().get(fd)?;
+    if !file.open_flags().contains(OpenFlags::WRITE) {
+        return Err(SyscallError::PermissionDenied);
+    }
+    if file_is_pipe(&file) {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let supported = mode == 0
+        || mode == FALLOC_FL_KEEP_SIZE
+        || mode == (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)
+        || mode == FALLOC_FL_COLLAPSE_RANGE
+        || mode == FALLOC_FL_ZERO_RANGE
+        || mode == (FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE)
+        || mode == FALLOC_FL_INSERT_RANGE
+        || mode == FALLOC_FL_UNSHARE_RANGE
+        || mode == (FALLOC_FL_UNSHARE_RANGE | FALLOC_FL_KEEP_SIZE);
+    if !supported {
+        return Err(SyscallError::NotSupported);
+    }
+    if len == 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let end = offset.checked_add(len).ok_or(SyscallError::InvalidArgument)?;
+    let current = file.size()?;
+    if mode == 0 {
+        if end > current {
+            file.scheme().truncate(file.file_id(), end)?;
+        }
+    } else if mode == FALLOC_FL_KEEP_SIZE
+        || mode == FALLOC_FL_UNSHARE_RANGE
+        || mode == (FALLOC_FL_UNSHARE_RANGE | FALLOC_FL_KEEP_SIZE)
+    {
+        // Block allocation / COW unsharing has no persistent side effect in
+        // the in-memory VFS: validate the request and succeed.
+    } else if mode == (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE) {
+        if offset < current {
+            let zero_end = core::cmp::min(end, current);
+            write_zeros_at(&file, offset, zero_end - offset)?;
+        }
+    } else if mode == FALLOC_FL_ZERO_RANGE || mode == (FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE) {
+        if offset < current {
+            let zero_end = core::cmp::min(end, current);
+            write_zeros_at(&file, offset, zero_end - offset)?;
+        }
+        if mode == FALLOC_FL_ZERO_RANGE && end > current {
+            file.scheme().truncate(file.file_id(), end)?;
+        }
+    } else if mode == FALLOC_FL_COLLAPSE_RANGE {
+        if end > current {
+            return Err(SyscallError::InvalidArgument);
+        }
+        let mut remaining = current - end;
+        let mut src = end;
+        let mut dst = offset;
+        let mut buf = [0u8; 4096];
+        while remaining > 0 {
+            let chunk = core::cmp::min(remaining as usize, buf.len());
+            read_exact_at(&file, src, &mut buf[..chunk])?;
+            write_all_at(&file, dst, &buf[..chunk])?;
+            src = src.checked_add(chunk as u64).ok_or(SyscallError::InvalidArgument)?;
+            dst = dst.checked_add(chunk as u64).ok_or(SyscallError::InvalidArgument)?;
+            remaining -= chunk as u64;
+        }
+        let new_size = current.checked_sub(len).ok_or(SyscallError::InvalidArgument)?;
+        file.scheme().truncate(file.file_id(), new_size)?;
+    } else if mode == FALLOC_FL_INSERT_RANGE {
+        if offset > current {
+            return Err(SyscallError::InvalidArgument);
+        }
+        let new_size = current.checked_add(len).ok_or(SyscallError::InvalidArgument)?;
+        file.scheme().truncate(file.file_id(), new_size)?;
+        let mut remaining = current - offset;
+        let mut src_end = current;
+        let mut buf = [0u8; 4096];
+        while remaining > 0 {
+            let chunk = core::cmp::min(remaining as usize, buf.len());
+            let src_start = src_end - chunk as u64;
+            read_exact_at(&file, src_start, &mut buf[..chunk])?;
+            let dst_start = src_start.checked_add(len).ok_or(SyscallError::InvalidArgument)?;
+            write_all_at(&file, dst_start, &buf[..chunk])?;
+            src_end = src_start;
+            remaining -= chunk as u64;
+        }
+        write_zeros_at(&file, offset, len)?;
+    }
+    Ok(())
+}
+
+fn write_splice_out(
+    out_file: &OpenFile,
+    off_out: u64,
+    base: u64,
+    buf: &[u8],
+) -> Result<usize, SyscallError> {
+    let mut written = 0usize;
+    while written < buf.len() {
+        let result = if off_out == u64::MAX {
+            out_file.write(&buf[written..])
+        } else {
+            out_file.pwrite(
+                off_out
+                    .checked_add(base)
+                    .and_then(|v| v.checked_add(written as u64))
+                    .ok_or(SyscallError::InvalidArgument)?,
+                &buf[written..],
+            )
+        };
+        match result {
+            Ok(0) => break,
+            Ok(n) => written += n,
+            Err(err) if written > 0 => {
+                let _ = err;
+                break;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(written)
+}
+
+/// Linux `splice(2)`/`IORING_OP_SPLICE` transfer between a pipe end and a
+/// file (or the legacy stream-copy fallback for non-pipe pairs).
+///
+/// The helper never blocks the kernel task: a would-block pipe operation
+/// returns [`SyscallError::Again`] so io_uring can park/retry or return
+/// `-EAGAIN` for `SPLICE_F_NONBLOCK`, and syscall callers can retry/yield.
+pub fn splice(
+    fd_in: u32,
+    fd_out: u32,
+    off_in: u64,
+    off_out: u64,
+    len: usize,
+    flags: u32,
+) -> Result<u64, SyscallError> {
+    use strat9_abi::linux::{
+        SPLICE_F_GIFT, SPLICE_F_MORE, SPLICE_F_MOVE, SPLICE_F_NONBLOCK,
+    };
+    let allowed = SPLICE_F_MOVE | SPLICE_F_NONBLOCK | SPLICE_F_MORE | SPLICE_F_GIFT;
+    if flags & !allowed != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let _hints = flags & (SPLICE_F_MOVE | SPLICE_F_MORE | SPLICE_F_GIFT);
+    if len == 0 {
+        return Ok(0);
+    }
+    let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    let in_file = { task.process.fd_table.lock().get(fd_in)? };
+    let out_file = { task.process.fd_table.lock().get(fd_out)? };
+    let in_pipe = file_is_pipe(&in_file);
+    let out_pipe = file_is_pipe(&out_file);
+    if in_pipe && out_pipe {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let pipe_scheme = get_pipe_scheme();
+    if in_pipe {
+        if off_in != u64::MAX {
+            return Err(SyscallError::InvalidArgument);
+        }
+        let mut buf = [0u8; 4096];
+        let mut total = 0usize;
+        while total < len {
+            let want = core::cmp::min(len - total, buf.len());
+            let n = match pipe_scheme.splice_read(in_file.file_id(), &mut buf[..want], true) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(SyscallError::Again) => {
+                    if total == 0 {
+                        return Err(SyscallError::Again);
+                    }
+                    break;
+                }
+                Err(err) => return Err(err),
+            };
+            let written = write_splice_out(&out_file, off_out, total as u64, &buf[..n])?;
+            total += written;
+            if written < n || n < want {
+                break;
+            }
+        }
+        return Ok(total as u64);
+    }
+    if out_pipe {
+        if off_out != u64::MAX {
+            return Err(SyscallError::InvalidArgument);
+        }
+        let mut buf = [0u8; 4096];
+        let mut total = 0usize;
+        while total < len {
+            let cap = pipe_scheme.splice_available_write(out_file.file_id())?;
+            if cap == 0 {
+                if total > 0 {
+                    break;
+                }
+                return Err(SyscallError::Again);
+            }
+            let want = core::cmp::min(len - total, core::cmp::min(buf.len(), cap));
+            let before = if off_in == u64::MAX {
+                Some(in_file.tell())
+            } else {
+                None
+            };
+            let n = if off_in == u64::MAX {
+                in_file.read(&mut buf[..want])?
+            } else {
+                in_file.pread(off_in.saturating_add(total as u64), &mut buf[..want])?
+            };
+            if n == 0 {
+                break;
+            }
+            let mut written = 0usize;
+            while written < n {
+                match pipe_scheme.splice_write(
+                    out_file.file_id(),
+                    &buf[written..n],
+                    true,
+                ) {
+                    Ok(0) => break,
+                    Ok(w) => written += w,
+                    Err(SyscallError::Again) => {
+                        if total == 0 && written == 0 {
+                            if let Some(pos) = before {
+                                let _ = in_file.seek(pos);
+                            }
+                            return Err(SyscallError::Again);
+                        }
+                        break;
+                    }
+                    Err(err) => {
+                        if total == 0 && written == 0 {
+                            if let Some(pos) = before {
+                                let _ = in_file.seek(pos);
+                            }
+                            return Err(err);
+                        }
+                        break;
+                    }
+                }
+            }
+            if written == 0 {
+                break;
+            }
+            total += written;
+            if written < n || n < want {
+                break;
+            }
+        }
+        return Ok(total as u64);
+    }
+    // Legacy stream-copy fallback for non-pipe descriptor pairs.
+    let mut buf = [0u8; 4096];
+    let mut total = 0usize;
+    while total < len {
+        let want = core::cmp::min(buf.len(), len - total);
+        let n = if off_in == u64::MAX {
+            in_file.read(&mut buf[..want])?
+        } else {
+            in_file.pread(off_in.saturating_add(total as u64), &mut buf[..want])?
+        };
+        if n == 0 {
+            break;
+        }
+        let written = write_splice_out(&out_file, off_out, total as u64, &buf[..n])?;
+        if written == 0 {
+            return Ok(total as u64);
+        }
+        total += written;
+        if written < n || n < want {
+            break;
+        }
+    }
+    Ok(total as u64)
+}
+
+/// Linux `tee(2)` over two file descriptors.
+pub fn tee_fds(fd_in: u32, fd_out: u32, len: usize) -> Result<u64, SyscallError> {
+    let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    let in_file = { task.process.fd_table.lock().get(fd_in)? };
+    let out_file = { task.process.fd_table.lock().get(fd_out)? };
+    match pipe_tee_files(&in_file, &out_file, len) {
+        Some(Ok(n)) => Ok(n as u64),
+        Some(Err(err)) => Err(err),
+        None => Err(SyscallError::InvalidArgument),
+    }
+}
+
 pub fn pipe() -> Result<(u32, u32), SyscallError> {
     let pipe_scheme = get_pipe_scheme();
     let (base_id, _pipe) = pipe_scheme.try_create_pipe()?;
@@ -692,15 +1407,14 @@ pub fn sys_faccessat(
     let abs = if dir_fd == AT_FDCWD as u64 {
         let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
         let cwd = task.process.cwd.lock().clone();
-        resolve_path(&raw, &cwd)
+        resolve_visible_and_host(&raw, &cwd, false)?.1
     } else {
         let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
         let dir_file = task.process.fd_table.lock().get(dir_fd as u32)?;
         if !dir_file.flags().contains(FileFlags::DIRECTORY) {
             return Err(SyscallError::NotADirectory);
         }
-        let dir_path = dir_file.path();
-        resolve_path(&raw, dir_path)
+        resolve_from_dirfd(&dir_file, &raw, false)?
     };
 
     crate::silo::enforce_path_for_current_task(&abs, true, false, false)?;
@@ -806,9 +1520,7 @@ pub fn sys_write(fd: u32, buf_ptr: u64, buf_len: u64) -> Result<u64, SyscallErro
     // after dup2 redirection) the normal VFS path is used.
     if fd == 1 || fd == 2 {
         let use_console = match current_task_clone() {
-            Some(t) => {
-                !t.process.fd_table.lock().contains(fd)
-            }
+            Some(t) => !t.process.fd_table.lock().contains(fd),
             None => true,
         };
         if use_console {
@@ -1005,7 +1717,10 @@ pub fn sys_dup2(old_fd: u32, new_fd: u32) -> Result<u64, SyscallError> {
 ///
 /// `path_ptr` and `path_len` come directly from syscall arguments.
 /// If `path_len` is 0 the string is assumed to be NUL-terminated up to 4096 bytes.
-fn read_user_path(path_ptr: u64, path_len: u64) -> Result<alloc::string::String, SyscallError> {
+pub(crate) fn read_user_path(
+    path_ptr: u64,
+    path_len: u64,
+) -> Result<alloc::string::String, SyscallError> {
     const MAX_PATH: usize = 4096;
     let limit = if path_len == 0 {
         MAX_PATH
@@ -1067,9 +1782,9 @@ fn resolve_for_syscall(
     let raw = read_user_path(path_ptr, path_len)?;
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     let cwd = task.process.cwd.lock().clone();
-    let abs = resolve_path(&raw, &cwd);
-    crate::silo::enforce_path_for_current_task(&abs, want_read, want_write, want_execute)?;
-    Ok(abs)
+    let (_, host) = resolve_visible_and_host(&raw, &cwd, want_write)?;
+    crate::silo::enforce_path_for_current_task(&host, want_read, want_write, want_execute)?;
+    Ok(host)
 }
 
 /// Resolve `path` relative to the current working directory when it is not
@@ -1113,9 +1828,13 @@ fn normalize_path(path: &str) -> alloc::string::String {
 
 /// SYS_CHDIR (440): Change current working directory.
 pub fn sys_chdir(path_ptr: u64, path_len: u64) -> Result<u64, SyscallError> {
-    let abs = resolve_for_syscall(path_ptr, path_len, true, false, false)?;
+    let raw = read_user_path(path_ptr, path_len)?;
+    let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    let cwd = task.process.cwd.lock().clone();
+    let (visible, host) = resolve_visible_and_host(&raw, &cwd, false)?;
+    crate::silo::enforce_path_for_current_task(&host, true, false, false)?;
 
-    let (scheme, rel) = mount::resolve(&abs)?;
+    let (scheme, rel) = mount::resolve(&host)?;
     let res = scheme.open(&rel, OpenFlags::READ | OpenFlags::DIRECTORY)?;
     if !res.flags.contains(FileFlags::DIRECTORY) {
         let _ = scheme.close(res.file_id);
@@ -1123,8 +1842,7 @@ pub fn sys_chdir(path_ptr: u64, path_len: u64) -> Result<u64, SyscallError> {
     }
     let _ = scheme.close(res.file_id);
 
-    let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    *task.process.cwd.lock() = abs;
+    *task.process.cwd.lock() = visible;
     Ok(0)
 }
 
@@ -1141,7 +1859,7 @@ pub fn sys_fchdir(fd: u32) -> Result<u64, SyscallError> {
     if !is_dir {
         return Err(SyscallError::NotADirectory);
     }
-    *task.process.cwd.lock() = path;
+    *task.process.cwd.lock() = visible_path_from_host(&path);
     Ok(0)
 }
 

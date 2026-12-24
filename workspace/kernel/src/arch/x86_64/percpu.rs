@@ -599,6 +599,43 @@ pub fn set_signal_pending_for_cpu(cpu: usize, task_id: u64) {
     }
 }
 
+/// Arm the tagged hint on `cpu` only if its slot is empty.
+///
+/// Used when signalling a task that may be running or runnable on `cpu`;
+/// never overwrites a hint already armed for a different task (the target
+/// will be re-armed by the scheduler when picked).
+#[inline]
+pub fn arm_signal_pending_for_cpu(cpu: usize, task_id: u64) {
+    if let Some(slot) = PERCPU.get(cpu) {
+        let packed = encode_signal_hint(task_id);
+        if slot.signal_pending.load(Ordering::Acquire) == 0 {
+            let _ = slot.signal_pending.compare_exchange(
+                0,
+                packed,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+}
+
+/// Set or clear the current CPU's signal hint when scheduling `task_id`.
+///
+/// The hint is a one-shot fast path; arming it at every pick guarantees a
+/// pending deliverable signal is seen on the task's next syscall return even
+/// if the original send raced with a migration or an occupied hint slot.
+#[inline]
+pub fn arm_signal_hint_for_scheduled(cpu: usize, task_id: u64, pending: bool) {
+    if let Some(slot) = PERCPU.get(cpu) {
+        let packed = if pending {
+            encode_signal_hint(task_id)
+        } else {
+            0
+        };
+        slot.signal_pending.store(packed, Ordering::Release);
+    }
+}
+
 /// Set the tagged `signal_pending` hint for the current CPU.
 #[inline]
 pub fn set_signal_pending_current_for_task(task_id: u64) {

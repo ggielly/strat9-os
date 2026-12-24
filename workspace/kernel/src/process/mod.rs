@@ -42,7 +42,12 @@ pub mod errno_test;
 pub mod fork_test;
 #[cfg(feature = "selftest")]
 pub mod futex_test;
+#[cfg(feature = "selftest")]
+pub mod linux_abi_test;
 pub mod kthread;
+pub mod linux_io_uring;
+pub mod linux_socket;
+pub mod seccomp_notify;
 #[cfg(feature = "selftest")]
 pub mod mmap_test;
 #[cfg(feature = "selftest")]
@@ -90,5 +95,6 @@ pub use scheduler::{
     yield_task, CpuUsageSnapshot, SchedulerMetricsSnapshot, SchedulerStateSnapshot,
     WaitChildResult,
 };
+pub use process::ProcessAbi;
 pub use signal::{has_pending_signals, send_signal, Signal, SignalSet};
 pub use task::{Pid, Task, TaskId, TaskPriority, TaskState, Tid};
