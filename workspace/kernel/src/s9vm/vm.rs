@@ -609,6 +609,8 @@ struct WorldRuntime {
     pending_frames: Vec<Vec<u8>>,
     network_output: Vec<Vec<u8>>,
     network_output_bytes: usize,
+    /// Waiters blocked in `SYS_VMM_IRQ_WAIT` on this world's exit queue.
+    exit_wait: Arc<WaitQueue>,
 }
 
 impl WorldRuntime {
@@ -625,6 +627,7 @@ impl WorldRuntime {
             pending_frames: Vec::new(),
             network_output: Vec::new(),
             network_output_bytes: 0,
+            exit_wait: Arc::new(WaitQueue::new()),
         }
     }
 }
@@ -853,6 +856,7 @@ fn destroy_inner(id: u64, timeout_ns: Option<u64>) -> Option<WorldRecord> {
         let world = worlds.get_mut(&id)?;
         world.closing = true;
         world.control.fetch_or(WORLD_CLOSING, Ordering::Release);
+        wakers.push(Arc::clone(&world.runtime.lock().exit_wait));
         for slot in world.vcpus.iter_mut() {
             slot.shutdown = true;
             slot.stop.store(true, Ordering::Release);
@@ -2315,7 +2319,12 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
     // be published without racing the run's own state commit.
     drop(registry);
     if let Some(event) = policy_event {
-        if let Err(error) = runtime.lock().exits.push(event) {
+        let pushed = {
+            let mut runtime_guard = runtime.lock();
+            let pushed = runtime_guard.exits.push(event);
+            (pushed, Arc::clone(&runtime_guard.exit_wait))
+        };
+        if let Err(error) = pushed.0 {
             log::warn!(
                 "[s9vm] vcpu {}: exit queue full ({:?}); event kind={}",
                 vcpu_id,
@@ -2324,6 +2333,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
             );
             result = Err(RunError::Busy);
         }
+        pushed.1.wake_all();
     }
     result
 }
@@ -3043,7 +3053,14 @@ pub fn push_exit(world_id: u64, event: VmmExitEvent) -> Result<(), ()> {
         let worlds = WORLDS.lock();
         Arc::clone(&worlds.get(&world_id).ok_or(())?.runtime)
     };
-    let result = runtime.lock().exits.push(event).map_err(|_| ());
+    let (result, waiters) = {
+        let mut runtime = runtime.lock();
+        let result = runtime.exits.push(event).map_err(|_| ());
+        (result, Arc::clone(&runtime.exit_wait))
+    };
+    if result.is_ok() {
+        waiters.wake_all();
+    }
     result
 }
 
@@ -4042,7 +4059,7 @@ pub fn destroy_vcpu_timeout(vcpu_id: u64, timeout_ns: u64) -> Result<(), VcpuReg
 }
 
 fn destroy_vcpu_inner(vcpu_id: u64, deadline: Option<u64>) -> Result<(), VcpuRegistryError> {
-    let (run_wait, done_wait, has_task) = {
+    let (run_wait, done_wait, exit_wait, has_task) = {
         let mut worlds = WORLDS.lock();
         let Some((world, index)) = locate_slot(&mut worlds, vcpu_id) else {
             return Err(VcpuRegistryError::Unknown);
@@ -4053,14 +4070,17 @@ fn destroy_vcpu_inner(vcpu_id: u64, deadline: Option<u64>) -> Result<(), VcpuReg
         }
         slot.shutdown = true;
         slot.stop.store(true, Ordering::Release);
+        let exit_wait = Arc::clone(&world.runtime.lock().exit_wait);
         (
             Arc::clone(&slot.run_wait),
             Arc::clone(&slot.done_wait),
+            exit_wait,
             slot.task.is_some(),
         )
     };
     run_wait.wake_all();
     done_wait.wake_all();
+    exit_wait.wake_all();
     if has_task {
         let exited = match deadline {
             Some(deadline) => wait_vcpu_exited_until(vcpu_id, deadline),
@@ -4404,7 +4424,7 @@ fn request_run_inner(vcpu_id: u64, timeout_ns: Option<u64>) -> Result<(), RunErr
 /// `timeout_ns = 0` tests immediately (no wait). Returns `true` if an event is
 /// pending, `false` on timeout.
 pub fn wait_exit(vcpu_id: u64, timeout_ns: u64) -> Result<bool, VcpuRegistryError> {
-    let world_id = {
+    let (world_id, exit_wait) = {
         let mut worlds = WORLDS.lock();
         let Some((world, index)) = locate_slot(&mut worlds, vcpu_id) else {
             return Err(VcpuRegistryError::Unknown);
@@ -4412,7 +4432,8 @@ pub fn wait_exit(vcpu_id: u64, timeout_ns: u64) -> Result<bool, VcpuRegistryErro
         if world.closing || world.vcpus[index].shutdown {
             return Err(VcpuRegistryError::Unknown);
         }
-        world.record.id
+        let exit_wait = Arc::clone(&world.runtime.lock().exit_wait);
+        (world.record.id, exit_wait)
     };
     if exit_count(world_id).unwrap_or(0) > 0 {
         return Ok(true);
@@ -4420,17 +4441,29 @@ pub fn wait_exit(vcpu_id: u64, timeout_ns: u64) -> Result<bool, VcpuRegistryErro
     if timeout_ns == 0 {
         return Ok(false);
     }
-    let budget_ticks = (timeout_ns / crate::arch::timer::NS_PER_TICK).max(1);
-    let deadline = ticks().saturating_add(budget_ticks);
-    loop {
-        if exit_count(world_id).unwrap_or(0) > 0 {
-            return Ok(true);
+    let deadline = crate::process::scheduler::now_ns().saturating_add(timeout_ns);
+    let outcome = exit_wait.wait_until_deadline(Some(deadline), || {
+        let worlds = WORLDS.lock();
+        let Some(world) = worlds.get(&world_id) else {
+            return Some(Err(VcpuRegistryError::Unknown));
+        };
+        if world.closing
+            || world
+                .vcpus
+                .iter()
+                .any(|slot| slot.id == vcpu_id && slot.shutdown)
+        {
+            return Some(Err(VcpuRegistryError::Unknown));
         }
-        if ticks() >= deadline {
-            return Ok(false);
+        let runtime = Arc::clone(&world.runtime);
+        drop(worlds);
+        if runtime.lock().exits.len() > 0 {
+            Some(Ok(true))
+        } else {
+            None
         }
-        sleep_current_task_ticks(1);
-    }
+    });
+    outcome.unwrap_or(Ok(false))
 }
 
 /// Completes an exit that the policy emulated: writes the result value to
