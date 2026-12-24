@@ -39,6 +39,8 @@ mod kernel;
 
 #[path = "../../guest/s9vm-guest/src/virtio.rs"]
 mod virtio;
+#[path = "../../guest/s9vm-guest/src/virtio_balloon.rs"]
+mod virtio_balloon;
 #[path = "../../guest/s9vm-guest/src/virtio_blk.rs"]
 mod virtio_blk;
 #[path = "../../guest/s9vm-guest/src/virtio_console.rs"]
@@ -47,6 +49,8 @@ mod virtio_console;
 mod virtio_net;
 #[path = "../../guest/s9vm-guest/src/virtio_rng.rs"]
 mod virtio_rng;
+#[path = "../../guest/s9vm-guest/src/virtio_vsock.rs"]
+mod virtio_vsock;
 
 use alloc::{rc::Rc, vec::Vec};
 use core::cell::RefCell;
@@ -104,6 +108,40 @@ struct BlockTransport {
 }
 
 impl Transport for BlockTransport {
+    fn read(&self, offset: u64) -> u32 {
+        self.device.borrow().read(offset as u32)
+    }
+
+    fn write(&self, offset: u64, value: u32) {
+        self.device
+            .borrow_mut()
+            .write(offset as u32, value, &mut GuestMemory);
+    }
+}
+
+/// Transport over the kernel virtio-balloon model.
+struct BalloonTransport {
+    device: Rc<RefCell<kernel::virtio_balloon::VirtioBalloon>>,
+}
+
+impl Transport for BalloonTransport {
+    fn read(&self, offset: u64) -> u32 {
+        self.device.borrow().read(offset as u32)
+    }
+
+    fn write(&self, offset: u64, value: u32) {
+        self.device
+            .borrow_mut()
+            .write(offset as u32, value, &mut GuestMemory);
+    }
+}
+
+/// Transport over the kernel virtio-vsock model.
+struct VsockTransport {
+    device: Rc<RefCell<kernel::virtio_vsock::VirtioVsock>>,
+}
+
+impl Transport for VsockTransport {
     fn read(&self, offset: u64) -> u32 {
         self.device.borrow().read(offset as u32)
     }
@@ -307,6 +345,34 @@ fn guest_drivers_speak_the_engine_device_protocol() {
         "the model must record exactly one received frame"
     );
 
+    // --- virtio-vsock: TX stream packet echoed on the RX queue ------------
+    let vsock_device = Rc::new(RefCell::new(kernel::virtio_vsock::VirtioVsock::new()));
+    let vsock = VsockTransport {
+        device: Rc::clone(&vsock_device),
+    };
+    let mut reply = [0u8; 32];
+    let len = virtio_vsock::echo_with(vsock, 40_000, b"hello-vsock", &mut reply);
+    assert_eq!(len, Ok(11), "the guest vsock driver must receive the echo");
+    assert_eq!(&reply[..11], b"hello-vsock");
+    assert_eq!(vsock_device.borrow().requests(), 1);
+    assert_eq!(vsock_device.borrow().responses(), 1);
+    assert_eq!(
+        vsock_device.borrow().read(kernel::virtio_vsock::CONFIG_GUEST_CID),
+        kernel::virtio_vsock::GUEST_CID as u32,
+        "the configuration space must expose the guest CID"
+    );
+    assert_eq!(
+        virtio_vsock::echo_with(
+            VsockTransport {
+                device: Rc::clone(&vsock_device),
+            },
+            40_000,
+            &[0u8; 1025],
+            &mut reply,
+        ),
+        Err(virtio_vsock::failure::REQUEST_SIZE)
+    );
+
     // --- virtio-rng: entropy bytes through the request queue --------------
     let rng_device = Rc::new(RefCell::new(kernel::virtio_rng::VirtioRng::new()));
     let rng = RngTransport {
@@ -324,4 +390,40 @@ fn guest_drivers_speak_the_engine_device_protocol() {
     );
     assert_eq!(rng_device.borrow().completed(), 1);
     assert!(rng_device.borrow().bytes_generated() >= 32);
+
+    // --- virtio-balloon: inflate and deflate queues -----------------------
+    let balloon_device = Rc::new(RefCell::new(kernel::virtio_balloon::VirtioBalloon::new()));
+    let inflater = BalloonTransport {
+        device: Rc::clone(&balloon_device),
+    };
+    assert_eq!(
+        virtio_balloon::inflate_with(inflater, &[0x100, 0x101]),
+        Ok(()),
+        "the guest balloon driver must complete an inflate request"
+    );
+    assert_eq!(balloon_device.borrow().ballooned_pages(), 2);
+    assert!(balloon_device.borrow().is_ballooned(0x100));
+    let deflater = BalloonTransport {
+        device: Rc::clone(&balloon_device),
+    };
+    assert_eq!(
+        virtio_balloon::deflate_with(deflater, &[0x100]),
+        Ok(()),
+        "the guest balloon driver must complete a deflate request"
+    );
+    assert_eq!(balloon_device.borrow().ballooned_pages(), 1);
+    assert!(!balloon_device.borrow().is_ballooned(0x100));
+    assert!(balloon_device.borrow().is_ballooned(0x101));
+    assert_eq!(
+        balloon_device.borrow().read(kernel::virtio_balloon::CONFIG_NUM_PAGES),
+        1,
+        "the configuration space must report the current balloon size"
+    );
+    let oversized = BalloonTransport {
+        device: Rc::clone(&balloon_device),
+    };
+    assert_eq!(
+        virtio_balloon::inflate_with(oversized, &[0u32; 17]),
+        Err(virtio_balloon::failure::REQUEST_SIZE)
+    );
 }

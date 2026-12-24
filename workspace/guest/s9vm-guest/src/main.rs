@@ -93,6 +93,10 @@
 //! | `b'x'` | no network device, or the transmit failed (non-fatal) |
 //! | `b'Q'` | virtio-rng filled the request buffer with random bytes |
 //! | `b'q'` | no entropy device, or the request failed (non-fatal) |
+//! | `b'U'` | virtio-balloon inflated then deflated a page frame |
+//! | `b'u'` | no balloon device, or the request failed (non-fatal) |
+//! | `b'Y'` | virtio-vsock echo service returned the payload |
+//! | `b'y'` | no vsock device, or the request failed (non-fatal) |
 //! | `b'E'` + vector | CPU exception caught by the private IDT; then halt |
 //! | `b'F'` + code | failure; the next byte is a [`failure`] code |
 //! | `b'P'` | Rust panic (the next byte is not emitted; the guest halts) |
@@ -116,10 +120,12 @@ use core::{
 
 mod guest_acpi;
 mod virtio;
+mod virtio_balloon;
 mod virtio_blk;
 mod virtio_console;
 mod virtio_net;
 mod virtio_rng;
+mod virtio_vsock;
 
 /// Guest-physical address the image is linked and loaded at.
 pub const LINK_ADDRESS: u64 = 0x0010_0000;
@@ -224,6 +230,11 @@ const GDT_DATA: u64 = 0x00CF_9200_0000_FFFF;
 struct Gdt([u64; GDT_ENTRIES]);
 /// The private GDT itself.
 static mut GDT: Gdt = Gdt([GDT_NULL; GDT_ENTRIES]);
+
+/// Dedicated unused page offered to the balloon self-test at boot.
+#[repr(C, align(4096))]
+struct BalloonPage([u8; 4096]);
+static mut BALLOON_PAGE: BalloonPage = BalloonPage([0; 4096]);
 
 // Interrupt descriptor table.
 /// Number of gates of the private IDT (exceptions plus the legacy IRQ range).
@@ -879,8 +890,42 @@ pub unsafe extern "C" fn guest_main(boot_params_gpa: u64) -> ! {
             debug_write(code);
         }
     }
+    // 16c. Balloon device: inflate and deflate one dedicated unused page on
+    //      the balloon transport page (console base + four 4 KiB pages).
+    let balloon_base = console_base + virtio_balloon::BASE_OFFSET_FROM_CONSOLE;
+    let balloon_pfn = (core::ptr::addr_of!(BALLOON_PAGE) as u64 >> 12) as u32;
+    let balloon_error = unsafe {
+        match virtio_balloon::inflate(balloon_base, &[balloon_pfn]) {
+            Ok(()) => virtio_balloon::deflate(balloon_base, &[balloon_pfn]).err(),
+            Err(code) => Some(code),
+        }
+    };
+    match balloon_error {
+        None => debug_write(b'U'),
+        Some(code) => {
+            debug_write(b'u');
+            debug_write(code);
+        }
+    }
 
-    // 17. Legacy serial console: emit one line on the in-kernel 16550 model
+    // 16d. Vsock device: send a small payload to the host echo service and
+//      check it comes back unchanged.
+let vsock_base = console_base + virtio_vsock::BASE_OFFSET_FROM_CONSOLE;
+let mut echo_reply = [0u8; 16];
+let vsock_error = match unsafe { virtio_vsock::echo(vsock_base, 40_000, b"vsock-ok", &mut echo_reply) } {
+    Ok(len) if len == 8 && &echo_reply[..8] == b"vsock-ok" => None,
+    Ok(_) => Some(virtio_vsock::failure::REPLY),
+    Err(code) => Some(code),
+};
+match vsock_error {
+    None => debug_write(b'Y'),
+    Some(code) => {
+        debug_write(b'y');
+        debug_write(code);
+    }
+}
+
+// 17. Legacy serial console: emit one line on the in-kernel 16550 model
     //     (COM1) and verify the transmitter reports ready through the line
     //     status register. This is the console path a stock x86 kernel uses
     //     before any PCI/virtio driver loads: `W` on success, `w` + code

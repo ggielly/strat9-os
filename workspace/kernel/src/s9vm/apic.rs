@@ -198,6 +198,33 @@ pub mod shorthand {
     pub const ALL_EXCLUDING_SELF: u32 = 3;
 }
 
+/// Serializable state of a guest local APIC (snapshot/migration).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ApicSnapshot {
+    pub id: u32,
+    pub tpr: u8,
+    pub svr: u32,
+    pub ldr: u32,
+    pub dfr: u32,
+    pub esr: u32,
+    pub isr: [u32; 8],
+    pub irr: [u32; 8],
+    pub lvt: [u32; 6],
+    pub icr_low: u32,
+    pub icr_high: u32,
+    pub initial_count: u32,
+    pub current_count: u32,
+    pub divide_config: u32,
+    pub timer_armed: bool,
+    pub timer_fraction: u64,
+    pub apic_bus_hz: u64,
+    pub tsc_fraction: u64,
+    pub tsc: u64,
+    pub tsc_deadline: u64,
+    pub tsc_deadline_armed: bool,
+    pub pending_ipi: Option<(u32, u32)>,
+}
+
 /// Complete state of a guest local APIC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LocalApic {
@@ -241,6 +268,8 @@ pub struct LocalApic {
     tsc_deadline: u64,
     /// True while the TSC-deadline timer is armed.
     tsc_deadline_armed: bool,
+    /// Last outbound ICR write waiting for delivery to other vCPUs.
+    pending_ipi: Option<(u32, u32)>,
 }
 
 impl LocalApic {
@@ -268,7 +297,79 @@ impl LocalApic {
             tsc: 0,
             tsc_deadline: 0,
             tsc_deadline_armed: false,
+            pending_ipi: None,
         }
+    }
+
+    /// Captures the full local APIC state for snapshot/migration.
+    pub fn snapshot(&self) -> ApicSnapshot {
+        ApicSnapshot {
+            id: self.id,
+            tpr: self.tpr,
+            svr: self.svr,
+            ldr: self.ldr,
+            dfr: self.dfr,
+            esr: self.esr,
+            isr: self.isr,
+            irr: self.irr,
+            lvt: self.lvt,
+            icr_low: self.icr_low,
+            icr_high: self.icr_high,
+            initial_count: self.initial_count,
+            current_count: self.current_count,
+            divide_config: self.divide_config,
+            timer_armed: self.timer_armed,
+            timer_fraction: self.timer_fraction,
+            apic_bus_hz: self.apic_bus_hz,
+            tsc_fraction: self.tsc_fraction,
+            tsc: self.tsc,
+            tsc_deadline: self.tsc_deadline,
+            tsc_deadline_armed: self.tsc_deadline_armed,
+            pending_ipi: self.pending_ipi,
+        }
+    }
+
+    /// Restores a local APIC from a snapshot (identifier included).
+    pub fn from_snapshot(snapshot: &ApicSnapshot) -> Self {
+        Self {
+            id: snapshot.id,
+            tpr: snapshot.tpr,
+            svr: snapshot.svr,
+            ldr: snapshot.ldr,
+            dfr: snapshot.dfr,
+            esr: snapshot.esr,
+            isr: snapshot.isr,
+            irr: snapshot.irr,
+            lvt: snapshot.lvt,
+            icr_low: snapshot.icr_low,
+            icr_high: snapshot.icr_high,
+            initial_count: snapshot.initial_count,
+            current_count: snapshot.current_count,
+            divide_config: snapshot.divide_config,
+            timer_armed: snapshot.timer_armed,
+            timer_fraction: snapshot.timer_fraction,
+            apic_bus_hz: snapshot.apic_bus_hz,
+            tsc_fraction: snapshot.tsc_fraction,
+            tsc: snapshot.tsc,
+            tsc_deadline: snapshot.tsc_deadline,
+            tsc_deadline_armed: snapshot.tsc_deadline_armed,
+            pending_ipi: snapshot.pending_ipi,
+        }
+    }
+
+    /// Resets the local APIC state on INIT, keeping its identifier.
+    pub fn reset(&mut self) {
+        let id = self.apic_id();
+        *self = Self::new(id);
+    }
+
+    /// Takes the last outbound ICR write `(low, high)` for delivery.
+    ///
+    /// Self-shorthand fixed IPIs are delivered locally at write time and are
+    /// not queued; every other ICR write (fixed external/broadcast, NMI,
+    /// INIT, STARTUP, SMI, ExtINT) is queued for the VM layer.
+    pub fn take_pending_ipi(&mut self) -> Option<(u32, u32)> {
+        self.pending_ipi.take()
     }
 
     /// APIC identifier (8-bit value, not shifted).
@@ -712,24 +813,20 @@ impl LocalApic {
         }
     }
 
-    /// Handles an ICR-low write: fixed IPI to self or NMI.
+    /// Handles an ICR-low write: self IPI locally, everything else queued
+    /// for the VM layer (`pending_ipi`).
     fn write_icr_low(&mut self, value: u32) {
         self.icr_low = value;
         let delivery_mode = (value >> 8) & 0x7;
         let destination = (value >> 18) & 0x3;
         let vector = (value & 0xFF) as u8;
-        match (delivery_mode, destination) {
-            (delivery::FIXED, shorthand::SELF) | (delivery::LOWEST, shorthand::SELF) => {
-                self.inject(vector);
-            }
-            (delivery::NMI, _) | (delivery::INIT, _) | (delivery::STARTUP, _) => {
-                // Handled outside the APIC (dedicated injection / reset): we
-                // accept the write so that the guest can continue.
-            }
-            _ => {
-                // External destination not modeled in P1 (a single guest CPU).
-            }
+        if destination == shorthand::SELF
+            && matches!(delivery_mode, delivery::FIXED | delivery::LOWEST)
+        {
+            self.inject(vector);
+            return;
         }
+        self.pending_ipi = Some((value, self.icr_high));
     }
 
     /// Reads an x2APIC MSR. Returns `None` outside the `0x800..=0x8FF` range.

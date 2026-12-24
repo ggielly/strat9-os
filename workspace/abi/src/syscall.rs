@@ -2236,6 +2236,34 @@ pub const SYS_VMM_SET_CMDLINE: usize = 592;
 /// the image afterwards. Returns 0.
 pub const SYS_VMM_LOAD_DISK: usize = 593;
 
+/// Export a stopped world's snapshot (CPU, guest memory, devices).
+///
+/// `arg1` = VMM capability handle (read capability required),
+/// `arg2` = user buffer pointer (`0` for a size query),
+/// `arg3` = user buffer capacity in bytes.
+///
+/// With `arg2 == 0` or `arg3 == 0`, returns the exact encoded snapshot size
+/// without copying. Otherwise copies the complete snapshot (at most
+/// [`strat9_abi::vmm::VMM_SNAPSHOT_MAX_BYTES`]) and returns its byte length.
+/// The world must be stopped (no active `RUN`); returns `Busy` otherwise and
+/// `Range` when the buffer is too small. The format is the pure
+/// `s9vm/snapshot` model (magic `S9VMSNAP`, version 1, FNV-1a checksum).
+pub const SYS_VMM_SNAPSHOT_EXPORT: usize = 594;
+
+/// Restore a world snapshot produced by [`SYS_VMM_SNAPSHOT_EXPORT`].
+///
+/// `arg1` = VMM capability handle (write capability required),
+/// `arg2` = user pointer to the encoded snapshot,
+/// `arg3` = length in bytes.
+///
+/// The target world must have the same vCPU APIC identifiers and mapped guest
+/// memory ranges; vCPU registers, local APIC states, guest memory bytes,
+/// world name/command line and device state (block disk, RNG generator,
+/// balloon page set) are restored atomically after validation. Returns the
+/// number of restored vCPUs, or `InvalidArgument` for a malformed/corrupted
+/// stream or layout mismatch, `Busy` if the world is not stopped.
+pub const SYS_VMM_SNAPSHOT_IMPORT: usize = 595;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2246,5 +2274,7 @@ mod tests {
         assert_eq!(SYS_VMM_LOAD_MODULE, 591);
         assert_eq!(SYS_VMM_SET_CMDLINE, 592);
         assert_eq!(SYS_VMM_LOAD_DISK, 593);
+        assert_eq!(SYS_VMM_SNAPSHOT_EXPORT, 594);
+        assert_eq!(SYS_VMM_SNAPSHOT_IMPORT, 595);
     }
 }

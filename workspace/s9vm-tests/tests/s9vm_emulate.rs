@@ -52,6 +52,8 @@ mod uart;
 mod vga;
 #[path = "../../kernel/src/s9vm/virtio.rs"]
 mod virtio;
+#[path = "../../kernel/src/s9vm/virtio_balloon.rs"]
+mod virtio_balloon;
 #[path = "../../kernel/src/s9vm/virtio_blk.rs"]
 mod virtio_blk;
 #[path = "../../kernel/src/s9vm/virtio_console.rs"]
@@ -60,6 +62,8 @@ mod virtio_console;
 mod virtio_net;
 #[path = "../../kernel/src/s9vm/virtio_rng.rs"]
 mod virtio_rng;
+#[path = "../../kernel/src/s9vm/virtio_vsock.rs"]
+mod virtio_vsock;
 
 use emulate::{
     handle_exit, handle_exit_with_length, interrupt_action, interrupt_deliverable, walk_guest,
@@ -2793,4 +2797,17 @@ fn control_register_exit_replays_cr8_from_instruction_bytes() {
     assert!(handled);
     assert_eq!(guest.regs[0], 7);
     assert_eq!(guest.rip, rip + 4);
+}
+
+#[test]
+fn device_state_snapshot_roundtrips() {
+    let mut devices = Devices::new();
+    assert!(devices.blk.write_sector(0, b"SNAP-DEV"));
+    devices.rng.mix_seed(0x1234_5678);
+    let snapshot = devices.snapshot_state();
+    let mut restored = Devices::new();
+    assert!(restored.restore_state(&snapshot));
+    assert_eq!(restored.snapshot_state(), snapshot);
+    assert_eq!(&restored.blk.disk()[..8], b"SNAP-DEV");
+    assert!(!restored.restore_state(&snapshot[..snapshot.len() - 1]));
 }

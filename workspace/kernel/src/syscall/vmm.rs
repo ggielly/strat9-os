@@ -1367,6 +1367,8 @@ fn cpuid_policy_from_abi(request: &VmmCpuidPolicy) -> Result<CpuidPolicy, Syscal
         tsc_ratio_numerator: defaults.tsc_ratio_numerator,
         crystal_hz: defaults.crystal_hz,
         base_mhz: defaults.base_mhz,
+        leaf7_ebx: defaults.leaf7_ebx,
+        xstate_size: defaults.xstate_size,
     })
 }
 
@@ -1377,6 +1379,66 @@ fn defaulted(value: u32, default: u32) -> u32 {
     } else {
         value
     }
+}
+
+/// SYS_VMM_SNAPSHOT_EXPORT (594): exports a stopped world's snapshot.
+pub fn sys_vmm_snapshot_export(
+    vmm_handle: u64,
+    buf_ptr: u64,
+    len: u64,
+) -> Result<u64, SyscallError> {
+    let required = CapPermissions {
+        read: true,
+        ..CapPermissions::none()
+    };
+    let world = vmm_world(vmm_handle, required)?;
+    let bytes = vm::export_snapshot(world).ok_or(SyscallError::Busy)?;
+    let needed = bytes.len() as u64;
+    if buf_ptr == 0 || len == 0 {
+        return Ok(needed);
+    }
+    if len > crate::s9vm::snapshot::MAX_SNAPSHOT_BYTES as u64 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    if len < needed {
+        return Err(SyscallError::Range);
+    }
+    let out = UserSliceWrite::new(buf_ptr, needed as usize)?;
+    if out.copy_from(&bytes) != needed as usize {
+        return Err(SyscallError::Fault);
+    }
+    Ok(needed)
+}
+
+/// SYS_VMM_SNAPSHOT_IMPORT (595): restores a snapshot into a stopped world.
+pub fn sys_vmm_snapshot_import(
+    vmm_handle: u64,
+    buf_ptr: u64,
+    len: u64,
+) -> Result<u64, SyscallError> {
+    let required = CapPermissions {
+        write: true,
+        ..CapPermissions::none()
+    };
+    let world = vmm_world(vmm_handle, required)?;
+    if buf_ptr == 0
+        || len < 32
+        || len > crate::s9vm::snapshot::MAX_SNAPSHOT_BYTES as u64
+    {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let mut bytes = alloc::vec![0u8; len as usize];
+    let input = UserSliceRead::new(buf_ptr, len as usize)?;
+    if input.copy_to(&mut bytes) != len as usize {
+        return Err(SyscallError::Fault);
+    }
+    let vcpus = vm::restore_snapshot(world, &bytes).map_err(|error| match error {
+        vm::SnapshotRestoreError::Decode(_) => SyscallError::InvalidArgument,
+        vm::SnapshotRestoreError::UnknownWorld => SyscallError::NotFound,
+        vm::SnapshotRestoreError::NotStopped => SyscallError::Busy,
+        vm::SnapshotRestoreError::LayoutMismatch => SyscallError::InvalidArgument,
+    })?;
+    Ok(u64::from(vcpus))
 }
 
 fn map_vm_error(error: VmError) -> SyscallError {
