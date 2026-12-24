@@ -23,7 +23,8 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 const ECAM_BUS_STRIDE: u64 = 0x100000;
-const ECAM_DEVICE_STRIDE: u64 = 0x1000;
+const ECAM_DEVICE_STRIDE: u64 = 0x8000;
+const ECAM_FUNCTION_STRIDE: u64 = 0x1000;
 const PCI_MAX_BUS: u8 = 1;
 const PCI_MAX_DEVICE: u8 = 32;
 const PCI_MAX_FUNCTION: u8 = 8;
@@ -156,10 +157,10 @@ pub fn write_config_u8(bus: u8, device: u8, function: u8, offset: u8, value: u8)
 /// ECAM address of a configuration space register:
 /// `base + bus * 1 MiB + device * 32 KiB + function * 4 KiB + offset`.
 fn config_address(base: u64, bus: u8, device: u8, function: u8, offset: u8) -> u64 {
-    base + bus as u64 * ECAM_BUS_STRIDE
-        + device as u64 * ECAM_DEVICE_STRIDE
-        + function as u64 * 0x100
-        + offset as u64
+    base.wrapping_add(bus as u64 * ECAM_BUS_STRIDE)
+        .wrapping_add((device as u64 & 0x1f) * ECAM_DEVICE_STRIDE)
+        .wrapping_add((function as u64 & 0x07) * ECAM_FUNCTION_STRIDE)
+        .wrapping_add(offset as u64)
 }
 
 fn base() -> Option<u64> {
