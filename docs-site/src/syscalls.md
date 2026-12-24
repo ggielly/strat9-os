@@ -310,6 +310,7 @@ The ABI header describes event notification on a file descriptor. The kernel imp
 | 310 | `SYS_PROC_WAITPID` | `pid: i64, status_ptr: u64, options: u32` | child PID | OK | Wait for a child. Only `WNOHANG` is accepted |
 | 311 | `SYS_GETPID` | : | process ID | OK | Alias for `SYS_PROC_GETPID` |
 | 312 | `SYS_GETTID` | : | thread ID | OK | Current TID |
+| 313 | `SYS_PROC_SET_ABI` | `abi: u64` (`0` native, `1` Linux) | `0` | OK | Select the syscall ABI personality (one-way, single-threaded). See [Linux ABI](linux-abi.md) |
 | 314 | `SYS_PROC_WAIT` | : | child PID | OK | Wait for any child |
 | 315 | `SYS_PROC_EXECVE` | `path_ptr, argv_ptr, envp_ptr` | : (replaces image) | OK | Execute a new program. Path is NUL-terminated; **no length argument**. Returns `ENOTSUP` for a multithreaded process |
 | 316 | `SYS_FCNTL` | `fd: u64, cmd: u64, arg: u64` | depends on cmd | OK | File control operations |
@@ -549,6 +550,7 @@ Volumes are addressed in **512-byte sectors**, not byte offsets.
 | 811 | `SYS_SILO_ENTER_SANDBOX` | : | `0` | OK | Enter sandbox mode (irreversible) |
 | 812 | `SYS_SILO_RENAME` | `handle: u64, label_ptr, label_len` | `0` | OK | Rename a silo |
 | 814 | `SYS_SILO_DESTROY` | `handle: u64` | silo id | OK | Destroy a quiescent silo and free its module. Requires the silo admin capability |
+| 815 | `SYS_SILO_SET_LAUNCH` | `handle: u64, launch_ptr: u64` | `0` | OK | Configures `SiloLaunch { argv_ptr, argv_len, env_ptr, env_len, cwd_ptr, cwd_len }` for the next start. Editable/sandboxed checks like `SYS_SILO_CONFIG`; requires the silo admin capability |
 
 `SYS_SILO_UNVEIL` limits: path ≤ 1024 bytes, at most 128 unveil rules (`ENOBUFS` beyond that). Re-unveiling an existing path only ever **narrows** the rights.
 

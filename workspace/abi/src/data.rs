@@ -96,6 +96,35 @@ pub struct SiloGrantDesc {
     pub _reserved: u64,
 }
 
+/// Launch arguments configured on a silo before `SYS_SILO_START`.
+///
+/// Passed to `SYS_SILO_SET_LAUNCH` (815). Each pointer refers to a flat
+/// byte buffer of NUL-terminated strings (`argv_ptr` is the argv array,
+/// `env_ptr` is the `KEY=VALUE` environment); `cwd_ptr` is an optional
+/// NUL-terminated working directory. Lengths are byte lengths in the calling
+/// process's address space. All fields are little-endian `u64`s, `repr(C)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+pub struct SiloLaunch {
+    /// Pointer to NUL-separated argv strings.
+    pub argv_ptr: u64,
+    /// Byte length of the argv buffer (0 = use the default task name).
+    pub argv_len: u64,
+    /// Pointer to NUL-separated `KEY=VALUE` environment strings.
+    pub env_ptr: u64,
+    /// Byte length of the environment buffer (0 = empty).
+    pub env_len: u64,
+    /// Optional pointer to a NUL-terminated working directory.
+    pub cwd_ptr: u64,
+    /// Byte length of the working directory (including NUL).
+    pub cwd_len: u64,
+}
+
+impl SiloLaunch {
+    /// Size of the wire structure.
+    pub const SIZE: usize = core::mem::size_of::<Self>();
+}
+
 // ── SiloMode ────────────────────────────────────────────────────────────────
 
 /// 9-bit octal silo permission mode (3 control + 3 hardware + 3 registry).

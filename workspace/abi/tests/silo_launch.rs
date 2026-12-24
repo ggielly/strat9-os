@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2023-26 Guillaume Gielly
+
+use strat9_abi::{
+    data::SiloLaunch,
+    syscall::{PROC_ABI_LINUX, PROC_ABI_NATIVE, SYS_PROC_SET_ABI, SYS_SILO_SET_LAUNCH},
+};
+
+#[test]
+fn silo_launch_wire_layout_is_stable() {
+    assert_eq!(core::mem::size_of::<SiloLaunch>(), 48);
+    assert_eq!(core::mem::offset_of!(SiloLaunch, argv_ptr), 0);
+    assert_eq!(core::mem::offset_of!(SiloLaunch, argv_len), 8);
+    assert_eq!(core::mem::offset_of!(SiloLaunch, env_ptr), 16);
+    assert_eq!(core::mem::offset_of!(SiloLaunch, env_len), 24);
+    assert_eq!(core::mem::offset_of!(SiloLaunch, cwd_ptr), 32);
+    assert_eq!(core::mem::offset_of!(SiloLaunch, cwd_len), 40);
+}
+
+#[test]
+fn linux_abi_syscall_numbers_are_stable() {
+    assert_eq!(SYS_PROC_SET_ABI, 313);
+    assert_eq!(SYS_SILO_SET_LAUNCH, 815);
+    assert_eq!(PROC_ABI_NATIVE, 0);
+    assert_eq!(PROC_ABI_LINUX, 1);
+}

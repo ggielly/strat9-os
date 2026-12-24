@@ -1909,6 +1909,16 @@ pub const SYS_SILO_RENAME: usize = 812;
 /// Existing SYS_SILO_START remains a one-argument syscall.
 pub const SYS_SILO_START_NAMED: usize = 813;
 
+/// Configure the argv/environment/working directory used when starting a silo.
+///
+/// - `handle`: silo capability handle (admin or write permission)
+/// - `launch_ptr`: pointer to a [`crate::data::SiloLaunch`] structure
+///
+/// Applies while the silo is not running. The buffers stay owned by the
+/// caller and are copied into the kernel before the syscall returns. Returns
+/// `0` on success.
+pub const SYS_SILO_SET_LAUNCH: usize = 815;
+
 /// Destroy a silo and release everything it owns.
 ///
 /// - `silo_handle`: capability handle of the silo to destroy
