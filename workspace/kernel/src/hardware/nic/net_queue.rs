@@ -394,7 +394,9 @@ impl NetQueue {
 
     /// Release an RX slot after the stack copied its payload.
     pub fn release_rx(&self, slot: u32) {
-        self.header().free_rx_slot(slot);
+        if (slot as usize) < strat9_abi::net::NET_POOL_SLOTS {
+            self.header().free_rx_slot(slot);
+        }
     }
 
     /// Allocate a TX slot and return its kernel VA.
@@ -411,7 +413,9 @@ impl NetQueue {
 
     /// Publish a TX descriptor after the stack filled the slot.
     pub fn push_tx(&self, desc: NetFrameDesc) -> bool {
-        if desc.slot as usize >= strat9_abi::net::NET_POOL_SLOTS {
+        if desc.slot as usize >= strat9_abi::net::NET_POOL_SLOTS
+            || desc.len as usize > NET_FRAME_SIZE
+        {
             return false;
         }
         // SAFETY: single TX producer.
@@ -432,7 +436,9 @@ impl NetQueue {
 
     /// Release a transmitted TX slot.
     pub fn release_tx(&self, slot: u32) {
-        self.header().free_tx_slot(slot);
+        if (slot as usize) < strat9_abi::net::NET_POOL_SLOTS {
+            self.header().free_tx_slot(slot);
+        }
     }
 
     /// Update the shared link state.

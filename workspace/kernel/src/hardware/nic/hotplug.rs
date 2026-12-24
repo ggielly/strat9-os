@@ -113,31 +113,40 @@ fn pci_ids() -> alloc::vec::Vec<u64> {
 /// thread, never in the timer IRQ.
 pub fn poll_pci() {
     let current = pci_ids();
-    let mut previous = LAST_PCI.lock();
-    let Some(old) = previous.as_mut() else {
-        *previous = Some(current);
-        return;
+    let (added, removed) = {
+        let mut previous = LAST_PCI.lock();
+        let Some(old) = previous.as_mut() else {
+            *previous = Some(current);
+            return;
+        };
+        let added: alloc::vec::Vec<u64> = current
+            .iter()
+            .copied()
+            .filter(|id| !old.contains(id))
+            .collect();
+        let removed: alloc::vec::Vec<u64> = old
+            .iter()
+            .copied()
+            .filter(|id| !current.contains(id))
+            .collect();
+        *old = current;
+        (added, removed)
     };
 
-    for id in current.iter() {
-        if !old.contains(id) {
-            push(DeviceEvent::new(event::DEVICE_ADD, *id, 1, 0));
-        }
+    // Publish events / revoke domains after dropping the inventory lock.
+    for id in added {
+        push(DeviceEvent::new(event::DEVICE_ADD, id, 1, 0));
     }
-    for id in old.iter() {
-        if !current.contains(id) {
-            push(DeviceEvent::new(event::DEVICE_REMOVE, *id, 1, 0));
-            // Revoke any DMA domain bound to the removed function.
-            let sbdf = crate::hardware::iommu::Sbdf::new(
-                0,
-                (*id >> 16) as u8,
-                (*id >> 8) as u8,
-                (*id & 0xff) as u8,
-            );
-            crate::hardware::iommu::detach_device(sbdf);
-        }
+    for id in removed {
+        push(DeviceEvent::new(event::DEVICE_REMOVE, id, 1, 0));
+        let sbdf = crate::hardware::iommu::Sbdf::new(
+            0,
+            (id >> 16) as u8,
+            (id >> 8) as u8,
+            (id & 0xff) as u8,
+        );
+        crate::hardware::iommu::detach_device(sbdf);
     }
-    *old = current;
 
     // Refresh the cached inventory used by the probe paths.  This runs every
     // 500 ms, so use the quiet variant: the full PCI inventory must not be

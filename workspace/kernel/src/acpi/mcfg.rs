@@ -38,7 +38,7 @@ pub struct Mcfg {
 impl Mcfg {
     /// Finds the MCFG and returns a reference to it.
     pub fn get() -> Option<&'static Mcfg> {
-        unsafe { super::find_table(MCFG_SIGNATURE).map(|ptr| &*(ptr as *const Mcfg)) }
+        super::get_table::<Mcfg>(MCFG_SIGNATURE)
     }
 }
 
@@ -110,13 +110,13 @@ fn overlaps(a: &McfgEntry, b: &McfgEntry) -> bool {
 
 /// Parses mcfg.
 pub fn parse_mcfg() -> Option<McfgInfo> {
-    let mcfg_ptr = super::find_table(MCFG_SIGNATURE)? as *const Mcfg;
-    let mcfg = unsafe { &*mcfg_ptr };
+    let mcfg = super::get_table::<Mcfg>(MCFG_SIGNATURE)?;
+    let mcfg_ptr = mcfg as *const Mcfg;
 
     let header_len = mcfg.header.length as usize;
     let min_len = core::mem::size_of::<Mcfg>();
-    if header_len < min_len {
-        log::error!("ACPI: MCFG length too small: {}", header_len);
+    if header_len < min_len || header_len > super::MAX_ACPI_TABLE_LEN {
+        log::error!("ACPI: MCFG length invalid: {}", header_len);
         return None;
     }
 
@@ -131,10 +131,15 @@ pub fn parse_mcfg() -> Option<McfgInfo> {
     }
 
     let mut entries = Vec::new();
-    let mut offset = mcfg_ptr as usize + min_len;
-    let end = mcfg_ptr as usize + header_len;
+    let base = mcfg_ptr as usize;
+    let Some(mut offset) = base.checked_add(min_len) else {
+        return None;
+    };
+    let Some(end) = base.checked_add(header_len) else {
+        return None;
+    };
 
-    while offset + alloc_len <= end {
+    while end.saturating_sub(offset) >= alloc_len {
         let alloc = unsafe { core::ptr::read_unaligned(offset as *const McfgAllocation) };
         let candidate = McfgEntry {
             base_address: alloc.base_address,

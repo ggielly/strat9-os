@@ -107,7 +107,12 @@ impl IoChain {
     }
 
     pub fn run(&self, src: PortId, frame: &[u8]) -> FilterAction {
-        for filter in &self.filters {
+        Self::run_snapshot(&self.filters, src, frame)
+    }
+
+    /// Run an already-snapshotted filter list without holding `chain`'s lock.
+    fn run_snapshot(filters: &[Arc<dyn Filter>], src: PortId, frame: &[u8]) -> FilterAction {
+        for filter in filters {
             match filter.filter(src, frame) {
                 FilterAction::Accept => continue,
                 other => return other,
@@ -151,7 +156,8 @@ impl TokenBucket {
         }
         if now_ns > self.last_ns {
             let elapsed = now_ns - self.last_ns;
-            let added = (self.rate_bps as u128 * elapsed as u128 / 8_000_000_000u128) as u64;
+            let added = (self.rate_bps as u128 * elapsed as u128 / 8_000_000_000u128)
+                .min(u64::MAX as u128) as u64;
             self.tokens = self.tokens.saturating_add(added).min(self.burst_bytes);
             self.last_ns = now_ns;
         }
@@ -201,10 +207,16 @@ impl PortSet {
     }
 
     pub fn remove_port(&self, id: PortId) {
+        if id.portset() != self.id {
+            return;
+        }
         let mut ports = self.ports.lock();
         if let Some(slot) = ports.get_mut(id.port() as usize) {
-            *slot = None;
+            if slot.as_ref().map(|p| p.id == id).unwrap_or(false) {
+                *slot = None;
+            }
         }
+        drop(ports);
         self.fdb.lock().retain(|_, port| *port != id);
     }
 
@@ -222,11 +234,22 @@ impl PortSet {
     /// Learning + VLAN check + IOChain + FDB lookup + flood.  This is the
     /// analogue of `Port_Input` + `devImpl.input` in ESXi.
     pub fn input(&self, src: PortId, frame: &[u8], now_ns: u64) -> bool {
-        if frame.len() < 14 {
+        if frame.len() < 14 || src.portset() != self.id {
             return false;
         }
         let src_mac = [frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]];
         let dst_mac = [frame[0], frame[1], frame[2], frame[3], frame[4], frame[5]];
+
+        // The source port must exist and belong to this portset.
+        let ingress_vlan = match self
+            .ports
+            .lock()
+            .get(src.port() as usize)
+            .and_then(|slot| slot.as_ref())
+        {
+            Some(port) if port.id == src => port.vlan,
+            _ => return false,
+        };
 
         // Shaping before the switch, like NetSched.
         if !self.shaper.lock().allow(frame.len() as u64, now_ns) {
@@ -235,22 +258,15 @@ impl PortSet {
                 .lock()
                 .get(src.port() as usize)
                 .and_then(|slot| slot.as_ref())
+                .filter(|port| port.id == src)
             {
                 port.stats.drops.fetch_add(1, Ordering::Relaxed);
             }
             return false;
         }
 
-        // VLAN isolation (0 = untagged/trunk, otherwise exact match).
-        let ingress_vlan = self
-            .ports
-            .lock()
-            .get(src.port() as usize)
-            .and_then(|slot| slot.as_ref())
-            .map(|port| port.vlan)
-            .unwrap_or(0);
-
-        match self.chain.lock().run(src, frame) {
+        let filters = self.chain.lock().filters.clone();
+        match IoChain::run_snapshot(&filters, src, frame) {
             FilterAction::Drop => return false,
             FilterAction::Redirect(port) => {
                 if let Some(sink) = self.port_sink(port) {
@@ -261,7 +277,15 @@ impl PortSet {
             FilterAction::Accept => {}
         }
 
-        self.fdb.lock().insert(src_mac, src);
+        // Ignore multicast/zero source addresses when learning the FDB and
+        // bound its size against spoofed random source MACs.
+        let learnable = src_mac != [0; 6] && (src_mac[0] & 1) == 0;
+        if learnable {
+            let mut fdb = self.fdb.lock();
+            if fdb.contains_key(&src_mac) || fdb.len() < 4096 {
+                fdb.insert(src_mac, src);
+            }
+        }
 
         let egress = self.fdb.lock().get(&dst_mac).copied();
         let broadcast = frame[0] & 1 != 0;
@@ -277,7 +301,9 @@ impl PortSet {
                     if let Some(target) = ports
                         .get(port.port() as usize)
                         .and_then(|slot| slot.as_ref())
-                        .filter(|p| p.vlan == 0 || p.vlan == ingress_vlan)
+                        .filter(|p| {
+                            p.id == port && (p.vlan == 0 || p.vlan == ingress_vlan)
+                        })
                     {
                         targets.push((target.id, target.sink.clone()));
                     }

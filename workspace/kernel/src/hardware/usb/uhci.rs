@@ -34,12 +34,27 @@
 use crate::{
     arch::x86_64::io::inw,
     hardware::pci_client::{self as pci, Bar, ProbeCriteria},
-    memory::{allocate_zeroed_frame, phys_to_virt},
+    memory::{phys_to_virt, PhysFrame},
     x86_crate_shim::instructions::port::Port,
 };
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
+
+/// Allocate a zeroed frame whose entire 4 KiB fits in 32-bit DMA space.
+fn alloc_low_frame() -> Option<PhysFrame> {
+    for _ in 0..8 {
+        let frame = crate::memory::allocate_zeroed_frame()?;
+        let end = frame.start_address.as_u64().checked_add(4096)?;
+        if end <= 1u64 << 32 {
+            return Some(frame);
+        }
+        crate::sync::with_irqs_disabled(|token| {
+            crate::memory::free_frame(token, frame);
+        });
+    }
+    None
+}
 
 const UHCI_USBCMD: u16 = 0x00;
 const UHCI_USBSTS: u16 = 0x02;
@@ -126,7 +141,7 @@ impl UhciController {
     /// Creates a new instance.
     pub unsafe fn new(pci_dev: pci::PciDevice) -> Result<Arc<Self>, &'static str> {
         let io_base = match pci_dev.read_bar(4) {
-            Some(Bar::Io { port }) => port as u16,
+            Some(Bar::Io { port }) if port != 0 && (port & 3) == 0 => port,
             _ => return Err("Invalid BAR4"),
         };
 
@@ -207,7 +222,7 @@ impl UhciController {
     /// Initializes frame list.
     unsafe fn init_frame_list(&mut self) -> Result<(), &'static str> {
         // Allocate frame list (4KB aligned, 1024 entries for 1ms frames)
-        let frame = allocate_zeroed_frame().ok_or("Failed to allocate frame list")?;
+        let frame = alloc_low_frame().ok_or("Failed to allocate frame list")?;
         self.frame_list_phys = frame.start_address.as_u64();
         self.frame_list = phys_to_virt(self.frame_list_phys) as *mut u32;
         core::ptr::write_bytes(self.frame_list as *mut u8, 0, 4096);
@@ -301,18 +316,26 @@ impl UhciController {
         _max_packet: u32,
         low_speed: bool,
     ) -> Result<usize, &'static str> {
+        if data_len > 4096 {
+            return Err("UHCI: control transfer too large");
+        }
+        if let Some(buf) = &data_buf {
+            if buf.len() < data_len {
+                return Err("UHCI: control buffer too small");
+            }
+        }
         // Allocate QH
-        let qh_frame = allocate_zeroed_frame().ok_or("UHCI: QH alloc failed")?;
+        let qh_frame = alloc_low_frame().ok_or("UHCI: QH alloc failed")?;
         let qh_phys = qh_frame.start_address.as_u64();
         let qh_virt = phys_to_virt(qh_phys) as *mut UhciQH;
 
         // Allocate setup TD
-        let td_setup_frame = allocate_zeroed_frame().ok_or("UHCI: TD alloc failed")?;
+        let td_setup_frame = alloc_low_frame().ok_or("UHCI: TD alloc failed")?;
         let td_setup_phys = td_setup_frame.start_address.as_u64();
         let td_setup_virt = phys_to_virt(td_setup_phys) as *mut UhciTD;
 
         // Allocate setup buffer
-        let setup_buf_frame = allocate_zeroed_frame().ok_or("UHCI: setup buf alloc failed")?;
+        let setup_buf_frame = alloc_low_frame().ok_or("UHCI: setup buf alloc failed")?;
         let setup_buf_phys = setup_buf_frame.start_address.as_u64();
         let setup_buf_virt = phys_to_virt(setup_buf_phys) as *mut u8;
         core::ptr::copy_nonoverlapping(setup_data.as_ptr(), setup_buf_virt, 8);
@@ -352,14 +375,14 @@ impl UhciController {
         (*td_setup_virt).buffer = setup_buf_phys as u32;
 
         // Allocate status TD (always needed)
-        let td_status_frame = allocate_zeroed_frame().ok_or("UHCI: status TD alloc failed")?;
+        let td_status_frame = alloc_low_frame().ok_or("UHCI: status TD alloc failed")?;
         let td_status_phys = td_status_frame.start_address.as_u64();
         let td_status_virt = phys_to_virt(td_status_phys) as *mut UhciTD;
 
         let mut data_dma_phys: u64 = 0;
         if has_data && data_len > 0 {
             // Allocate data buffer
-            let data_buf_frame = allocate_zeroed_frame().ok_or("UHCI: data buf alloc failed")?;
+            let data_buf_frame = alloc_low_frame().ok_or("UHCI: data buf alloc failed")?;
             let data_buf_phys_addr = data_buf_frame.start_address.as_u64();
             data_dma_phys = data_buf_phys_addr;
             let data_buf_virt_addr = phys_to_virt(data_buf_phys_addr) as *mut u8;
@@ -371,7 +394,7 @@ impl UhciController {
             }
 
             // Data TD: toggle=1 (DATA1), PID IN/OUT
-            let td_data_frame = allocate_zeroed_frame().ok_or("UHCI: data TD alloc failed")?;
+            let td_data_frame = alloc_low_frame().ok_or("UHCI: data TD alloc failed")?;
             let td_data_phys = td_data_frame.start_address.as_u64();
             let td_data_virt = phys_to_virt(td_data_phys) as *mut UhciTD;
 
@@ -437,6 +460,7 @@ impl UhciController {
         // Wait for completion: poll the status TD
         let status_td_virt = phys_to_virt(status_td_phys) as *const UhciTD;
         let mut transferred = 0;
+        let mut completed = false;
         for _ in 0..1_000_000u32 {
             let token = core::ptr::read_volatile(core::ptr::addr_of!((*status_td_virt).token));
             if token & TD_TOKEN_ACTIVE == 0 {
@@ -449,9 +473,13 @@ impl UhciController {
                         transferred = data_len;
                     }
                 }
+                completed = true;
                 break;
             }
             core::hint::spin_loop();
+        }
+        if !completed {
+            return Err("UHCI: control transfer timeout");
         }
 
         // Restore frame list
@@ -587,6 +615,7 @@ pub fn init() {
         );
 
         pci_dev.enable_bus_master();
+        pci_dev.enable_io_space();
 
         match unsafe { UhciController::new(pci_dev) } {
             Ok(controller) => {

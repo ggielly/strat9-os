@@ -176,7 +176,8 @@ pub struct RtcDriver {
 unsafe impl Send for RtcDriver {}
 unsafe impl Sync for RtcDriver {}
 
-static RTC_DRIVER: Mutex<Option<RtcDriver>> = Mutex::new(None);
+static RTC_DRIVER: crate::sync::SpinLock<Option<RtcDriver>> =
+    crate::sync::SpinLock::new(None);
 static RTC_INITIALIZED: AtomicBool = AtomicBool::new(false);
 static RTC_LAST_TICK: AtomicU64 = AtomicU64::new(0);
 
@@ -297,16 +298,22 @@ fn read_rtc_time() -> RtcDateTime {
         }
     };
 
+    let mut attempts = 0u32;
     let mut raw = loop {
-        while is_update_in_progress() {
+        let mut wait = 0u32;
+        while is_update_in_progress() && wait < 1_000_000 {
+            wait += 1;
             core::hint::spin_loop();
         }
         let a = read_raw_once(century_reg);
-        while is_update_in_progress() {
+        let mut wait2 = 0u32;
+        while is_update_in_progress() && wait2 < 1_000_000 {
+            wait2 += 1;
             core::hint::spin_loop();
         }
         let b = read_raw_once(century_reg);
-        if a == b {
+        attempts += 1;
+        if a == b || attempts >= 16 {
             break b;
         }
     };

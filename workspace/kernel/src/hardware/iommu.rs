@@ -522,7 +522,8 @@ static PANIC_ON_INVALID_RMRR: AtomicBool = AtomicBool::new(false);
 /// Replace the reserved-region set with the firmware description.
 pub fn set_reserved_regions(regions: Vec<ReservedRegion>, panic_on_invalid: bool) {
     PANIC_ON_INVALID_RMRR.store(panic_on_invalid, Ordering::Release);
-    for region in &regions {
+    let mut valid = Vec::with_capacity(regions.len());
+    for region in regions {
         if region.base > region.limit {
             if panic_on_invalid {
                 panic!(
@@ -536,9 +537,11 @@ pub fn set_reserved_regions(regions: Vec<ReservedRegion>, panic_on_invalid: bool
                 region.limit,
                 region.segment
             );
+            continue;
         }
+        valid.push(region);
     }
-    *RESERVED.lock() = regions;
+    *RESERVED.lock() = valid;
 }
 
 /// Snapshot of the reserved regions, for diagnostics and `/srv/iommu`.
@@ -601,6 +604,8 @@ struct DomainState {
     refs: usize,
     generation: u64,
     quiesced: bool,
+    dead: bool,
+    resetting: bool,
     owner: Option<u32>,
     policy: FaultPolicy,
     fault_budget: u32,
@@ -614,6 +619,8 @@ impl DomainState {
             refs: 1,
             generation: 0,
             quiesced: false,
+            dead: false,
+            resetting: false,
             owner,
             policy,
             fault_budget: FAULT_BURST,
@@ -723,6 +730,14 @@ impl Domain {
     pub fn resume(&self) {
         let mut state = self.state.lock();
         state.quiesced = false;
+        state.generation = state.generation.wrapping_add(1);
+    }
+
+    /// Permanently revoke the domain before tearing it down.
+    fn mark_dead(&self) {
+        let mut state = self.state.lock();
+        state.dead = true;
+        state.quiesced = true;
         state.generation = state.generation.wrapping_add(1);
     }
 
@@ -905,6 +920,9 @@ impl Domain {
         validate_range(iova, len)?;
         let end = iova + len;
         let mut state = self.state.lock();
+        if state.dead || state.resetting {
+            return Err(IommuError::UnknownDomain);
+        }
 
         let mut keys: Vec<u64> = Vec::new();
         if let Some((&start, prev)) = state.mappings.range(..end).next_back() {
@@ -962,6 +980,9 @@ impl Domain {
     /// Remove exactly one mapping that starts at `iova`.
     pub fn unmap_exact(&self, iova: u64) -> Result<Mapping, IommuError> {
         let mut state = self.state.lock();
+        if state.dead || state.resetting {
+            return Err(IommuError::UnknownDomain);
+        }
         let mapping = *state.mappings.get(&iova).ok_or(IommuError::NotMapped)?;
         crate::arch::iommu::unmap_domain(
             self.id,
@@ -984,6 +1005,9 @@ impl Domain {
     /// a verification aid afterwards.
     pub fn translate(&self, iova: u64) -> Option<Translation> {
         let state = self.state.lock();
+        if state.dead || state.resetting {
+            return None;
+        }
         let (_, mapping) = state.mappings.range(..=iova).next_back()?;
         if !mapping.contains(iova) {
             return None;
@@ -997,7 +1021,21 @@ impl Domain {
 
     /// Remove every mapping, keeping the domain alive.
     pub fn reset(&self) {
-        let mappings: Vec<Mapping> = self.state.lock().mappings.values().copied().collect();
+        let mappings: Vec<Mapping> = {
+            let mut state = self.state.lock();
+            state.resetting = true;
+            let mappings: Vec<Mapping> = state.mappings.values().copied().collect();
+            if !mappings.is_empty() {
+                state.mappings.clear();
+                state.stats.unmaps = state
+                    .stats
+                    .unmaps
+                    .wrapping_add(mappings.len() as u64);
+                state.stats.bytes_mapped = 0;
+                state.generation = state.generation.wrapping_add(1);
+            }
+            mappings
+        };
         for mapping in mappings {
             let _ = crate::arch::iommu::unmap_domain(
                 self.id,
@@ -1008,11 +1046,7 @@ impl Domain {
             );
         }
         let mut state = self.state.lock();
-        if !state.mappings.is_empty() {
-            state.mappings.clear();
-            state.stats.bytes_mapped = 0;
-            state.generation = state.generation.wrapping_add(1);
-        }
+        state.resetting = false;
     }
 
     /// Record a fault for this domain and apply its policy.
@@ -1238,28 +1272,43 @@ pub fn release_domain(domain: &Arc<Domain>) -> bool {
         return false;
     }
     let id = domain.id();
+    let removed = {
+        let mut domains = DOMAINS.lock();
+        let same = domains
+            .get(&id)
+            .map(|entry| Arc::ptr_eq(entry, domain))
+            .unwrap_or(false);
+        if same {
+            let removed = domains.remove(&id);
+            if let Some(d) = &removed {
+                d.mark_dead();
+            }
+            removed
+        } else {
+            None
+        }
+    };
+    let Some(domain) = removed else {
+        return false;
+    };
     domain.reset();
-    let mut domains = DOMAINS.lock();
-    // Only remove the registry entry if it is still the same object.
-    let same = domains
-        .get(&id)
-        .map(|entry| Arc::ptr_eq(entry, domain))
-        .unwrap_or(false);
-    if same {
-        domains.remove(&id);
-        free_domain_id(id);
-        let mut global = STATS.lock();
-        global.domains_destroyed = global.domains_destroyed.wrapping_add(1);
-        true
-    } else {
-        false
-    }
+    free_domain_id(id);
+    let mut global = STATS.lock();
+    global.domains_destroyed = global.domains_destroyed.wrapping_add(1);
+    true
 }
 
 /// Destroy a domain unconditionally (hot-unplug, forced teardown).
 pub fn teardown(id: DomainId) -> bool {
-    let mut domains = DOMAINS.lock();
-    let Some(domain) = domains.remove(&id) else {
+    let removed = {
+        let mut domains = DOMAINS.lock();
+        let removed = domains.remove(&id);
+        if let Some(d) = &removed {
+            d.mark_dead();
+        }
+        removed
+    };
+    let Some(domain) = removed else {
         return false;
     };
     domain.reset();
@@ -1307,13 +1356,11 @@ pub fn domain_count() -> usize {
 
 /// Number of live domains and mapped bytes owned by a silo.
 pub fn owner_usage(sid: u32) -> (usize, u64) {
-    let domains = DOMAINS.lock();
-    let owned: Vec<Arc<Domain>> = domains
-        .values()
+    let all: Vec<Arc<Domain>> = DOMAINS.lock().values().cloned().collect();
+    let owned: Vec<Arc<Domain>> = all
+        .into_iter()
         .filter(|domain| domain.owner() == Some(sid))
-        .cloned()
         .collect();
-    drop(domains);
     let mut bytes = 0u64;
     for domain in &owned {
         bytes = bytes.saturating_add(domain.mapped_bytes());
@@ -1323,14 +1370,12 @@ pub fn owner_usage(sid: u32) -> (usize, u64) {
 
 /// Destroy every domain owned by `sid` (silo death, hot-unplug, fault).
 pub fn revoke_owner(sid: u32) -> usize {
-    let ids: Vec<DomainId> = {
-        let domains = DOMAINS.lock();
-        domains
-            .values()
-            .filter(|domain| domain.owner() == Some(sid))
-            .map(|domain| domain.id())
-            .collect()
-    };
+    let all: Vec<Arc<Domain>> = DOMAINS.lock().values().cloned().collect();
+    let ids: Vec<DomainId> = all
+        .into_iter()
+        .filter(|domain| domain.owner() == Some(sid))
+        .map(|domain| domain.id())
+        .collect();
     let mut revoked = 0;
     for id in ids {
         if teardown(id) {

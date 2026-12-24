@@ -28,7 +28,7 @@ use crate::{
         nic::NetworkDevice,
         pci_client::{self as pci, Bar, ProbeCriteria},
     },
-    memory::{allocate_zeroed_frame, phys_to_virt},
+    memory::{allocate_zeroed_frame, phys_to_virt, PhysFrame},
     sync::SpinLock,
 };
 use alloc::{format, string::String, sync::Arc, vec::Vec};
@@ -54,8 +54,25 @@ fn log2(x: u8) -> u8 {
     8 - 1 - x.leading_zeros() as u8
 }
 
+/// Allocate a zeroed frame whose physical address fits a 32-bit DMA register.
+fn alloc_zeroed_frame_low() -> Option<PhysFrame> {
+    for _ in 0..8 {
+        let frame = allocate_zeroed_frame()?;
+        let addr = frame.start_address.as_u64();
+        if addr <= u32::MAX as u64 {
+            return Some(frame);
+        }
+        crate::sync::with_irqs_disabled(|token| {
+            crate::memory::free_frame(token, frame);
+        });
+    }
+    None
+}
+
 pub struct PcnetDevice {
     ports: SpinLock<Ports>,
+    /// Serialises the shared descriptor rings between RX/TX callers.
+    op_lock: SpinLock<()>,
     rx_buffers: [*mut u8; RX_BUFFERS_COUNT],
     rx_phys: [u64; RX_BUFFERS_COUNT],
     tx_buffers: [*mut u8; TX_BUFFERS_COUNT],
@@ -189,7 +206,7 @@ impl PcnetDevice {
     /// Creates a new instance.
     pub unsafe fn new(pci_dev: pci::PciDevice) -> Result<Self, &'static str> {
         let io_base = match pci_dev.read_bar(0) {
-            Some(Bar::Io { port }) => port as u16,
+            Some(Bar::Io { port }) if port != 0 && (port & 3) == 0 => port,
             _ => return Err("Invalid BAR"),
         };
 
@@ -200,7 +217,7 @@ impl PcnetDevice {
         let mut rx_buffers = [core::ptr::null_mut(); RX_BUFFERS_COUNT];
         let mut rx_phys = [0u64; RX_BUFFERS_COUNT];
         for i in 0..RX_BUFFERS_COUNT {
-            let frame = allocate_zeroed_frame().ok_or("Failed to allocate RX buffer")?;
+            let frame = alloc_zeroed_frame_low().ok_or("Failed to allocate RX buffer")?;
             rx_phys[i] = frame.start_address.as_u64();
             rx_buffers[i] = phys_to_virt(rx_phys[i]) as *mut u8;
         }
@@ -208,19 +225,19 @@ impl PcnetDevice {
         let mut tx_buffers = [core::ptr::null_mut(); TX_BUFFERS_COUNT];
         let mut tx_phys = [0u64; TX_BUFFERS_COUNT];
         for i in 0..TX_BUFFERS_COUNT {
-            let frame = allocate_zeroed_frame().ok_or("Failed to allocate TX buffer")?;
+            let frame = alloc_zeroed_frame_low().ok_or("Failed to allocate TX buffer")?;
             tx_phys[i] = frame.start_address.as_u64();
             tx_buffers[i] = phys_to_virt(tx_phys[i]) as *mut u8;
         }
 
-        let rx_des_frame = allocate_zeroed_frame().ok_or("Failed to allocate RX descriptors")?;
+        let rx_des_frame = alloc_zeroed_frame_low().ok_or("Failed to allocate RX descriptors")?;
         let rx_des_phys = rx_des_frame.start_address.as_u64();
         let rx_des = phys_to_virt(rx_des_phys) as *mut u8;
         unsafe {
             core::ptr::write_bytes(rx_des, 0, RX_BUFFERS_COUNT * DESC_LEN);
         }
 
-        let tx_des_frame = allocate_zeroed_frame().ok_or("Failed to allocate TX descriptors")?;
+        let tx_des_frame = alloc_zeroed_frame_low().ok_or("Failed to allocate TX descriptors")?;
         let tx_des_phys = tx_des_frame.start_address.as_u64();
         let tx_des = phys_to_virt(tx_des_phys) as *mut u8;
         unsafe {
@@ -229,6 +246,7 @@ impl PcnetDevice {
 
         let mut device = Self {
             ports: SpinLock::new(ports),
+            op_lock: SpinLock::new(()),
             rx_buffers,
             rx_phys,
             tx_buffers,
@@ -243,12 +261,12 @@ impl PcnetDevice {
             name,
         };
 
-        device.init();
+        device.init()?;
         Ok(device)
     }
 
     /// Performs the init operation.
-    fn init(&mut self) {
+    fn init(&mut self) -> Result<(), &'static str> {
         let mut ports = self.ports.lock();
 
         ports.read8(0x18);
@@ -270,7 +288,8 @@ impl PcnetDevice {
             self.init_tx_descriptor(i);
         }
 
-        let init_struct_frame = allocate_zeroed_frame().unwrap();
+        let init_struct_frame =
+            alloc_zeroed_frame_low().ok_or("Failed to allocate init block")?;
         let init_phys = init_struct_frame.start_address.as_u64();
         let init_virt = phys_to_virt(init_phys) as *mut u8;
         unsafe {
@@ -324,7 +343,18 @@ impl PcnetDevice {
         csr_0 |= 1 << CSR0_INIT;
         ports.write_csr(0, csr_0);
 
-        core::hint::spin_loop();
+        // Wait for IDON (CSR0 bit 8) before starting the controller.
+        let mut init_ok = false;
+        for _ in 0..100_000u32 {
+            if ports.read_csr(0) & (1 << 8) != 0 {
+                init_ok = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if !init_ok {
+            return Err("PCnet init timeout");
+        }
 
         let mut csr_0 = ports.read_csr(0);
         csr_0 |= 1 << CSR0_STRT;
@@ -339,6 +369,11 @@ impl PcnetDevice {
             self.mac[4],
             self.mac[5]
         );
+        // Init block only needed for the INIT command; release the frame.
+        crate::sync::with_irqs_disabled(|token| {
+            crate::memory::free_frame(token, init_struct_frame);
+        });
+        Ok(())
     }
 
     /// Initializes rx descriptor.
@@ -373,8 +408,9 @@ impl PcnetDevice {
         }
     }
 
-    /// Performs the receive inner operation.
-    fn receive_inner(&self) -> Option<Vec<u8>> {
+    /// Performs the receive inner operation into `buf` without allocation.
+    fn receive_inner(&self, buf: &mut [u8]) -> Result<usize, NetError> {
+        let _lock = self.op_lock.lock();
         let rx_id = self.rx_id.load(Ordering::Relaxed);
 
         unsafe {
@@ -382,29 +418,37 @@ impl PcnetDevice {
             let status = desc.read_volatile();
 
             if (status & (1 << DE_OWN)) != 0 {
-                return None;
+                return Err(NetError::NoPacket);
             }
 
             let stp = (status & (1 << DE_STP)) != 0;
             let enp = (status & (1 << DE_ENP)) != 0;
+            let err = (status & 0x40) != 0; // RMD1 ERR bit
 
-            if stp && enp {
+            if stp && enp && !err {
                 let len_offset = rx_id * DESC_LEN + 8;
-                let len_lo = self.rx_des.add(len_offset).read() as usize;
-                let len_hi = self.rx_des.add(len_offset + 1).read() as usize & 0xF;
+                let len_lo = self.rx_des.add(len_offset).read_volatile() as usize;
+                let len_hi = self.rx_des.add(len_offset + 1).read_volatile() as usize & 0xF;
                 let len = ((len_hi << 8) | len_lo) & 0xFFF;
 
                 if len <= MTU {
-                    let mut buf = Vec::with_capacity(len);
-                    core::ptr::copy_nonoverlapping(self.rx_buffers[rx_id], buf.as_mut_ptr(), len);
-                    buf.set_len(len);
+                    if len > buf.len() {
+                        // Leave the descriptor owned by the driver so a retry
+                        // with a larger buffer can consume it.
+                        return Err(NetError::BufferTooSmall);
+                    }
+                    core::ptr::copy_nonoverlapping(
+                        self.rx_buffers[rx_id],
+                        buf.as_mut_ptr(),
+                        len,
+                    );
 
                     let desc = self.rx_des.add(rx_id * DESC_LEN + 7);
                     desc.write_volatile(0x80);
 
                     self.rx_id
                         .store((rx_id + 1) % RX_BUFFERS_COUNT, Ordering::Relaxed);
-                    return Some(buf);
+                    return Ok(len);
                 }
             }
 
@@ -412,9 +456,8 @@ impl PcnetDevice {
             desc.write_volatile(0x80);
             self.rx_id
                 .store((rx_id + 1) % RX_BUFFERS_COUNT, Ordering::Relaxed);
+            Err(NetError::NoPacket)
         }
-
-        None
     }
 
     /// Performs the transmit inner operation.
@@ -422,7 +465,7 @@ impl PcnetDevice {
         if data.len() > MTU {
             return Err(NetError::BufferTooSmall);
         }
-
+        let _lock = self.op_lock.lock();
         let tx_id = self.tx_id.load(Ordering::Relaxed);
 
         unsafe {
@@ -444,10 +487,11 @@ impl PcnetDevice {
 
             let desc = self.tx_des.add(tx_id * DESC_LEN);
             let bcnt = (!(data.len() as u16)).wrapping_add(1) & 0x0FFF;
-            desc.add(4).write((bcnt & 0xFF) as u8);
-            desc.add(5).write(((bcnt >> 8) as u8) | 0xF0);
-            desc.add(6).write(0);
-            desc.add(7).write(0x83);
+            desc.add(4).write_volatile((bcnt & 0xFF) as u8);
+            desc.add(5).write_volatile(((bcnt >> 8) as u8) | 0xF0);
+            desc.add(6).write_volatile(0);
+            desc.add(7).write_volatile(0x83);
+            core::sync::atomic::fence(Ordering::Release);
 
             self.tx_id
                 .store((tx_id + 1) % TX_BUFFERS_COUNT, Ordering::Relaxed);
@@ -482,13 +526,7 @@ impl NetworkDevice for PcnetDevice {
 
     /// Performs the receive operation.
     fn receive(&self, buf: &mut [u8]) -> Result<usize, NetError> {
-        if let Some(packet) = self.receive_inner() {
-            let len = core::cmp::min(packet.len(), buf.len());
-            buf[..len].copy_from_slice(&packet[..len]);
-            Ok(len)
-        } else {
-            Err(NetError::NoPacket)
-        }
+        self.receive_inner(buf)
     }
 
     /// Performs the transmit operation.
@@ -524,6 +562,7 @@ pub fn init() {
         );
 
         pci_dev.enable_bus_master();
+        pci_dev.enable_io_space();
 
         match unsafe { PcnetDevice::new(pci_dev) } {
             Ok(device) => {
