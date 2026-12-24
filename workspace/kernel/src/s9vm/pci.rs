@@ -148,6 +148,9 @@ pub mod virtio_device_type {
     pub const NET: u8 = 1;
     pub const BLOCK: u8 = 2;
     pub const CONSOLE: u8 = 3;
+    pub const RNG: u8 = 4;
+    pub const BALLOON: u8 = 5;
+    pub const VSOCK: u8 = 19;
 }
 
 /// Virtio PCI configuration types carried by the vendor capabilities.
@@ -845,6 +848,9 @@ impl VirtioCommonConfig {
                 2,
                 virtio_features::VERSION_1 | virtio_features::CONSOLE_SIZE,
             ),
+            virtio_device_type::RNG => (1, virtio_features::VERSION_1),
+            virtio_device_type::BALLOON => (2, virtio_features::VERSION_1),
+            virtio_device_type::VSOCK => (2, virtio_features::VERSION_1),
             _ => return Err(PciError::InvalidValue),
         };
         Ok(Self {
@@ -1672,6 +1678,9 @@ impl VirtioPciDevice {
                 bytes[..8].copy_from_slice(&BLOCK_CAPACITY_SECTORS.to_le_bytes());
             }
             virtio_device_type::NET => bytes[..6].copy_from_slice(&NET_MAC),
+            virtio_device_type::RNG
+            | virtio_device_type::BALLOON
+            | virtio_device_type::VSOCK => {}
             _ => return None,
         }
         let start = offset as usize;
