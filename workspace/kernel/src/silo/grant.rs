@@ -280,6 +280,9 @@ pub fn check_current_task_path(path: &str, need_write: bool) -> Result<(), Sysca
     if !is_safe_path(path) {
         return Err(SyscallError::InvalidArgument);
     }
+    // Apply unveil/sandbox path policy for the legacy namespace path too
+    // (v1 connect/bind call this helper without going through VFS lookup).
+    crate::silo::enforce_path_for_current_task(path, false, need_write, false)?;
     let Some(task) = current_task_clone() else {
         return Ok(());
     };
@@ -291,6 +294,12 @@ pub fn check_current_task_path(path: &str, need_write: bool) -> Result<(), Sysca
         return Ok(());
     };
     let silo = mgr.get(silo_id)?;
+    if silo.sandboxed {
+        return Err(SyscallError::PermissionDenied);
+    }
+    if !need_write && !silo.mode.registry.contains(super::RegistryMode::LOOKUP) {
+        return Err(SyscallError::PermissionDenied);
+    }
     if path_allows(silo.grants.as_slice(), path, need_write) {
         Ok(())
     } else {

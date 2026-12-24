@@ -2629,10 +2629,14 @@ pub fn sys_silo_config(handle: u64, res_ptr: u64) -> Result<u64, SyscallError> {
     if !editable {
         return Err(SyscallError::InvalidArgument);
     }
-    if silo.sandboxed && !requested_mode.is_subset_of(&silo.mode) {
-        return Err(SyscallError::PermissionDenied);
-    }
-    if silo.sandboxed && !requested_mode.registry.is_empty() {
+    if silo.sandboxed
+        && (!requested_mode.is_subset_of(&silo.mode)
+            || !requested_mode.registry.is_empty()
+            || config.family != silo.config.family
+            || config.flags != silo.config.flags
+            || granted_caps != silo.granted_caps
+            || granted_resources != silo.granted_resources)
+    {
         return Err(SyscallError::PermissionDenied);
     }
 
@@ -2710,6 +2714,9 @@ pub fn sys_silo_grant(silo_handle: u64, desc_ptr: u64, count: u64) -> Result<u64
     if !editable {
         return Err(SyscallError::InvalidArgument);
     }
+    if silo.sandboxed {
+        return Err(SyscallError::PermissionDenied);
+    }
 
     for entry in &entries {
         match entry.kind() {
@@ -2757,6 +2764,9 @@ pub fn sys_silo_grant_reset(silo_handle: u64) -> Result<u64, SyscallError> {
     if !editable {
         return Err(SyscallError::InvalidArgument);
     }
+    if silo.sandboxed {
+        return Err(SyscallError::PermissionDenied);
+    }
 
     silo.clear_grants();
     mgr.push_event(SiloEvent {
@@ -2786,6 +2796,9 @@ pub fn sys_silo_attach_module(handle: u64, module_handle: u64) -> Result<u64, Sy
 
     let mut mgr = SILO_MANAGER.lock();
     let silo = mgr.get_mut(silo_id)?;
+    if silo.sandboxed {
+        return Err(SyscallError::PermissionDenied);
+    }
 
     match silo.state {
         SiloState::Created | SiloState::Stopped | SiloState::Ready => {
@@ -3544,10 +3557,12 @@ pub fn enforce_console_access() -> Result<(), SyscallError> {
     let mgr = SILO_MANAGER.lock();
     if let Some(silo_id) = mgr.silo_for_task(task.id) {
         if let Ok(silo) = mgr.get(silo_id) {
-            if matches!(
-                silo.family,
-                StrateFamily::SYS | StrateFamily::DRV | StrateFamily::NET
-            ) {
+            if !silo.sandboxed
+                && matches!(
+                    silo.family,
+                    StrateFamily::SYS | StrateFamily::DRV | StrateFamily::NET
+                )
+            {
                 return Ok(());
             }
         }
