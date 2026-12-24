@@ -1,8 +1,8 @@
-# Applications de bureau « façon Windows » pour Lucarne — inventaire et plan de portage (2026-12)
+# Applications de bureau « façon Windows » pour Lucarne — inventaire, portage et vérification (2026-12)
 
 **Date** : 2026-12-24
 **Branche / worktree** : `feat/winlike-desktop` (`/home/etc/src/strat9-os/wt-winlike`)
-**Statut** : M1 livré — cadre applicatif, shell et routage d'entrée (voir §5.1).
+**Statut** : M0–M5 livrés — inventaire/plan, cadre applicatif et shell, 20 applications en processus, correctifs `/ram` et `stat` répertoires, vérification hôte et QEMU/KVM (voir §5.1–§5.5 et journal §6).
 **Documents liés** : [`docs/GUI_AUDIT_2026-11.md`](GUI_AUDIT_2026-11.md) (§2.1 nommage, §6 Jalon 5, §7 règles, §9.24–§9.45 état Lucarne/thèmes), [`docs/reviews/gui-win95.md`](reviews/gui-win95.md).
 
 ## 0. Résumé
@@ -158,6 +158,8 @@ Légende « App kind prévu » : `shell` = politique dans `desktop.rs` + primiti
 
 ## 3. Inventaire actuel de Lucarne (worktree `feat/winlike-desktop`)
 
+> Instantané avant portage (M0/M1) ; l'état livré et les fichiers définitifs sont décrits aux §5.2–§5.5.
+
 ### 3.1 Crates, fichiers et lignes
 
 | Composant | Fichiers / lignes |
@@ -280,7 +282,7 @@ Légende « App kind prévu » : `shell` = politique dans `desktop.rs` + primiti
   3. **Primitives `lucarne-theme`** (look uniquement, `no_std` sans alloc) : `paint_button_labeled`, `paint_tab_bar`, `paint_list_row` (normal/sélectionné/désactivé/focus), en-tête de colonne, `paint_tree_row` (indentation/chevron), `paint_text_edit` (curseur/selection/défilement), `paint_menu` générique (lignes, séparateur, désactivé, survol, sous-menu simple), `paint_dialog_frame`, `paint_scrollbar` horizontal (vertical Win95 existant), `paint_status_bar`, `paint_group_box`, styles d'icônes supplémentaires (dossier, fichier générique, corbeille, taskmgr, notepad, calculatrice, réglages, recherche, photo, disque, lecteur, événement, périphérique, raccourcis) en RGBA originaux GPL (mêmes conventions `include_bytes!`), extension de l'atlas DejaVu (Latin-1/accents) ou décision documentée de libellés ASCII.
   4. **Shell Win95/Serenity/CDE** : brancher les 7 entrées du menu Démarrer sur les vraies apps/actions (Files, Settings, Help/About, Shut Down désactivé faute d'API d'arrêt) ; associer les 6 icônes de bureau aux apps réelles (Files, RecycleBin, Settings, Help/About) ; zone de notification simulée (icônes des apps ouvertes + horloge) ; menu contextuel bureau (fond/apparence, rafraîchir, taille d'icônes) ; barre d'état par fenêtre ; snapper les fenêtres par glisser avec aperçu (primitive thème) ; clic droit sur bouton de tâche (restaurer/fermer) ; garder 4 bureaux virtuels et sélecteur.
   5. **Paramètres de base en mémoire** : table `Config` (thème parmi les 3, mode wallpaper, langue ASCII, préférences shell) ; chargement/sauvegarde `/ram` derrière une feature de fichier optionnelle (si accès VFS validé), sinon mémoire seule.
-- **Non-objectifs** : données `/proc`, contenu des apps (placeholders encore), animations.
+- **Non-objectifs (M1)** : données `/proc`, contenu des apps (alors des stubs ; remplacés en M2–M4), animations.
 - **Vérification** :
   - `cargo test -p lucarne -p lucarne-theme` (nouveaux tests : registre d'apps, routing d'entrée, layout/hit-test menus/listes/onglets, tests thème des primitives)
   - `cargo check -p lucarne --target x86_64-unknown-none`
@@ -397,7 +399,7 @@ exit: 0 — 0 warning, 0 erreur
 
 - **Fichiers** :
   - `workspace/components/lucarne/src/vfs.rs` : enveloppes VFS sûres et bornées (`read_dir`, `stat`, `is_dir`, `exists`, `read_file`, `write_file`, `mkdir`, `unlink`, `rmdir`, `rename`, `statvfs`) ; syscalls bruts `SYS_MKDIR`/`SYS_UNLINK`/`SYS_RMDIR`/`SYS_RENAME` vérifiés contre le dispatcher noyau et `workspace/components/netutils/telnetd/sys.rs`.
-  - `workspace/components/lucarne/src/apps/mod.rs` + 18 stubs (`files.rs`, `recycle.rs`, `notepad.rs`, `calculator.rs`, `search.rs`, `taskmgr.rs`, `settings.rs`, `imageviewer.rs`, `player.rs`, `diskmap.rs`, `shortcuts.rs`, `notifications.rs`, `devices.rs`, `events.rs`, `disks.rs`, `configedit.rs`, `maintenance.rs`, `help.rs`) : `WinKind` à 20 variantes (sans `Demo`), `AppMeta`/`meta`, `KeyEvent`, `AppEnv`, `AppAction`/`ConfigChange`, trait `App`, `ShellConfig`/`Notification`/`EventRecord`/`TrashItem`, `Placeholder`, `create()`.
+  - `workspace/components/lucarne/src/apps/mod.rs` + 18 modules (`files.rs`, `recycle.rs`, `notepad.rs`, `calculator.rs`, `search.rs`, `taskmgr.rs`, `settings.rs`, `imageviewer.rs`, `player.rs`, `diskmap.rs`, `shortcuts.rs`, `notifications.rs`, `devices.rs`, `events.rs`, `disks.rs`, `configedit.rs`, `maintenance.rs`, `help.rs`), initialement stubs « Module ready » puis remplacés en M2–M4 par les applications complètes : `WinKind` à 20 variantes (sans `Demo`), `AppMeta`/`meta`, `KeyEvent`, `AppEnv`, `AppAction`/`ConfigChange`, trait `App`, `ShellConfig`/`Notification`/`EventRecord`/`TrashItem`, `Placeholder` (supprimé depuis au commit `5b6923db`), `create()`.
   - `workspace/components/lucarne/src/desktop.rs` : `Win` non-`Copy` avec `Option<Box<dyn App>>`, icônes/libellés/menus/sizes par app, menu Démarrer à 20 apps + 4 séparateurs, menus contextuels bureau et barre de titre, routage pointeur/clavier/texte/molette, modificateurs, Ctrl+Esc/Alt+Tab/F1, double-clic barre de titre, toasts/notifications/événements/corbeille, `show_desktop_icons`.
   - `workspace/components/lucarne/src/main.rs` : ouverture initiale Files/Notepad/Terminal, tous boutons pointeur, axe, KEY et TEXT vers l'app focalisée, tick `CLOCK_MONOTONIC`.
   - `workspace/components/lucarne/src/geom.rs` : `PANEL_MAX_ENTRIES` 5 → 8 et test mis à jour.
@@ -410,21 +412,121 @@ exit: 0 — 0 warning, 0 erreur
 - **Limites honnêtes** :
   - Aucun run QEMU/KVM ni pixels réels en M1 (à reporter en M5).
   - `statvfs` renvoie `None` : `call::fstatvfs` est un stub `NotSupported` et aucun `SYS_FSTATVFS` n'existe dans l'ABI noyau ; aucune API inventée.
-  - Les 18 applications sont des stubs « Module ready » ; seuls Terminal et Widgets ont un rendu réel ; `open_path` par défaut répond `false`.
+  - Les 18 applications étaient des stubs « Module ready » à la livraison M1 ; elles ont été remplacées par les applications complètes en M2–M4 et `Placeholder` a été supprimé au commit `5b6923db`.
   - `ToggleClock24h` met à jour la configuration et l'événement ; l'horloge du panneau reste en HH:MM 24 h en M1.
   - Corbeille en mémoire avec mouvements physiques réels sur `/ram/.trash`, sans scan au démarrage ; `EmptyTrash` conserve et signale les éléments dont `unlink` échoue.
   - Menu Démarrer de 516 px de haut : sur une surface de moins d'environ 576 px, le haut du menu sort de l'écran (thème non défilant) et n'est pas cliquable.
   - Libellés ASCII uniquement (atlas Win95 actuel) ; pas de PTY/shell ; aucune nouvelle crate ni modification compositeur/noyau.
 
+### 5.2 M2 — Applications de base (2026-12-24)
+
+- **Commits** : `953f85ed` (Files, RecycleBin), `495d57ea` (Notepad, Calculator, Search), fusion `f4e6eb73` ; briques pures testables `d6e08d5b` (`calc.rs`, `editor.rs`, `path.rs`, `procfs.rs`, `selection.rs`, `treemap.rs`).
+- **Fichiers / lignes** : `apps/files.rs` 1 129 l., `apps/recycle.rs` 727 l., `apps/notepad.rs` 628 l., `apps/calculator.rs` 524 l., `apps/search.rs` 951 l. ; cœur : `calc.rs` 535 l., `editor.rs` 466 l., `path.rs` 191 l., `procfs.rs` 266 l., `selection.rs` 117 l., `treemap.rs` 279 l.
+- **Fonctionnalités livrées** :
+  1. **Files** : navigation VFS bornée (`getdents`/`stat` via `vfs.rs`), barre d'outils Back/Fwd/Up/Home/Refresh/NewDir/NewFile/Delete/Open, barre d'adresse éditable, favoris statiques (`/`, `/ram`, `/proc`, `/initfs`, `/dev`), tri dossiers d'abord puis noms (insensible à la casse), sélection clavier/souris/molette, double-clic ou Entrée ouvre un dossier ou un fichier texte dans Notepad ; écritures limitées à `/ram` (hors `/ram/.trash`) : création fichier/dossier, suppression vers la corbeille logique avec déplacement physique `/ram/.trash` ; erreurs affichées dans la barre d'état.
+  2. **RecycleBin** : liste des entrées `TrashItem` du shell (nom, origine, taille), Restore, Open Files, Empty avec confirmation en deux clics, état vide.
+  3. **Notepad** : tampon UTF-8 unique via `lucarne_core::editor::TextEdit` (curseur, sélection, insertion/suppression, flèches/Home/End/PgUp/PgDn), New/Open/Save, Ctrl+S/Ctrl+N, champ chemin (défaut `/ram/notes.txt`), état modifié/propre, limite 65 536 octets, erreurs VFS explicites.
+  4. **Calculator** : évaluateur no_std testé (`calc.rs` : décimales/exposants, `+ - * / % ^`, unaires, parenthèses, erreurs), pavé 20 touches + clavier matériel, historique d'expressions borné (192), affichage du résultat/erreur.
+  5. **Search** : champ de requête, recherche par nom bornée sur le VFS (`MAX_VISITED` 2000, profondeur 6, 128 résultats, dossiers pseudo ignorés), lignes rapides (résultat calculatrice, apps du registre), activation par clic/Entrée (ouvre l'app ou le chemin).
+- **Limites honnêtes** :
+  - Files : pas de copier/coller/couper/renommer, pas d'onglets, favoris non éditables, pas de marquee ni de groupement, pas de ZIP/7z/MTP/réseau ; lecture seule hors `/ram` ; `stat` par fichier à chaque listing (les répertoires ne sont plus `stat`és, voir §5.5).
+  - RecycleBin : état en mémoire de session, sans scan au démarrage ; nécessite `/ram` pour le déplacement physique ; plafond 128 entrées.
+  - Notepad : un seul tampon (pas d'onglets), pas de détection de conflit par `stat`, pas de recherche/remplacement.
+  - Calculator : mode standard uniquement ; pas de scientifique/programmeur/convertisseur malgré le plan.
+  - Search : pas de `kill`, pas de mode Run global ni d'historique ; pas de hook Alt+Space/Win+R.
+  - Search/Notepad/Calculator dépendent de `lucarne_core` (`52` tests hôtes à M5).
+
+### 5.3 M3 — Applications système (2026-12-24)
+
+- **Commit** : `5ae75273`, fusion `0b75abb8`.
+- **Fichiers / lignes** : `apps/taskmgr.rs` 1 317 l., `apps/settings.rs` 1 780 l., `apps/diskmap.rs` 743 l., `apps/shortcuts.rs` 773 l.
+- **Fonctionnalités livrées** :
+  1. **Task Manager** : 3 onglets Processes/Performance/Services ; lecture `/proc/<pid>/status` via parsers `procfs.rs`, mémoire `/proc/meminfo`, silos `/proc/silos` (colonnes PID/Name/State/PPID/Memory et ID/State/Name/Tasks/Mem), sélection/scroll, rafraîchissement automatique borné (2 s) et bouton Refresh.
+  2. **Settings** : 13 catégories (Display, Personalization, Power & Storage, Network, Devices, Apps, Time & Date, Sound, Bluetooth, Security, Updates, Maintenance, About) avec cartes et pages ; lecture `/proc/version`, `/sys/version`, CPU, mémoire, silos, PCI, sortie Vasistas et services réseau exposés ; bascules shell (icônes bureau, horloge 24 h, toasts) via `ConfigChange` ; raccourcis vers Device Manager, Maintenance, Event Viewer, Task Manager ; pages indisponibles explicites (son, Bluetooth, sécurité, mises à jour).
+  3. **Disk Map** : parcours VFS borné (`MAX_VISITED` 2048, profondeur 6, 256 tuiles) sur `/`, `/ram`, `/initfs` avec dossiers pseudo ignorés (`/proc`, `/dev`, `/net`, `/srv`, `/bus`, `/thread`, `/sys`), treemap `lucarne_core::treemap`, double-clic pour rescanner un sous-dossier, liste des tailles, Up/Refresh.
+  4. **Shortcuts** : référence groupée des raccourcis clavier et testeur de touches focalisé (dernière touche/modificateurs).
+- **Limites honnêtes** :
+  - Task Manager : lecture seule, pas de fin de tâche/priorité/affinité (pas d'API noyau câblée dans Lucarne), pas de graphes historiques.
+  - Settings : thème non commutable au runtime (seule la compilation choisit Win95/Serenity/CDE), mode wallpaper non modifiable ; `ToggleClock24h` modifie la configuration mais le panneau n'affiche toujours qu'une horloge HH:MM 24 h ; préférences de session non persistées.
+  - Disk Map : pas de `statvfs`, pas de MFT ; parcours synchrone borné (pas de progression/annulation interactive) ; tailles `stat` des seuls fichiers.
+  - Shortcuts : référence fixe + testeur, pas de capture/édition/conflits/reset/persistance malgré le plan.
+
+### 5.4 M4 — Médias, finitions et composants non portés (2026-12-24)
+
+- **Commits** : `d836fbe2` (ImageViewer, MediaPlayer, décodeur `image.rs`), `d7ade80a` (Notifications, Event Viewer, Device Manager, Disk Management, Config Editor, Maintenance, Help), fusions `cd554904`/`ba9583db`, `5b6923db` (suppression `Placeholder`), `0c61e812` (fix `/ram` + `stat` répertoires).
+- **Fichiers / lignes** : `apps/notifications.rs` 538 l., `apps/events.rs` 650 l., `apps/devices.rs` 979 l., `apps/disks.rs` 662 l., `apps/configedit.rs` 732 l., `apps/maintenance.rs` 575 l., `apps/help.rs` 562 l., `apps/imageviewer.rs` 929 l., `apps/player.rs` 627 l., `image.rs` 508 l., `desktop.rs` 2 746 l., `main.rs` 680 l. ; thème `win95.rs` 3 696 l. (+1 144 l. pour primitives/app icons), `win95_assets.rs` 1 566 l. (+44 l.), 50 icônes RGBA 16/32 dans `assets/win95/icons/`.
+- **Fonctionnalités livrées** :
+  1. **Notifications** : historique de session (max 32, plus récent en tête), sélection/scroll, bouton Toasts On/Off, raccourcis Settings/Maintenance.
+  2. **Event Viewer** : journal circulaire en mémoire du shell (max 64), filtres par source, liste/détail, Refresh, lecture seule.
+  3. **Device Manager** : 4 catégories dépliables (System, Kernel, Character devices, Services / Silos), lecture `/proc/cpuinfo`, `/proc/meminfo`, `/proc/version`, `/dev`, `/proc/silos`, Refresh, lecture seule.
+  4. **Disk Management** : vue des montages `/`, `/ram`, `/initfs`, `/proc`, `/dev`, `/net`, `/srv` par sondage VFS borné (1024 entrées), Refresh, raccourcis Files/Disk Map ; aucune opération format/resize/delete.
+  5. **Config Editor** : arborescence adaptée au shell (Shell, Display, System, Limits / About) — options shell en mémoire modifiables via Entrée/clic et instantané `/proc` en lecture seule ; absence de registre et persistance de session explicitement affichées.
+  6. **Maintenance** : état système en lecture seule, raccourcis Task Manager/Disk Management/Event Viewer, vidage corbeille avec confirmation ; actions destructives Windows (debloat, purge, registre/services) marquées indisponibles.
+  7. **Help** : onglets About/Shortcuts/Apps/Limits, texte ASCII enroulé et défilable, limites documentées dans l'UI.
+  8. **ImageViewer** : galerie d'échantillons intégrée + album VFS, Prev/Next/Zoom+/Zoom-/Fit/100 %/RotL/RotR/Open, limite fichier 4 Mio, décodeur pur PPM (P6/P3) et BMP 24/32 bits BI_RGB non compressé, message explicite « Unsupported image format (PPM/BMP only) » pour les autres formats ; `image.rs` couvert par 12 tests.
+  9. **Media Player** : playlist des fichiers média de `/ram` (wav/mp3/ogg/flac/m4a/mp4/mkv/avi/webm), Prev/Play/Pause/Stop/Next/Refresh/Files, affichage explicite « Playback unavailable: no audio/video decoder or output device in Lucarne » ; aucun faux succès.
+  10. **Widgets / Terminal / shell** : Widgets reste la galerie de primitives de thème (360×240, cas spécial de `desktop.rs`) ; Terminal = écho local `TerminalCore` (pas de PTY ni de shell) ; shell : menu Démarrer 20 apps groupées (24 lignes), icônes bureau, menus contextuels bureau (Open Files/Open Settings/Open Terminal/Cascade Windows/Minimize All/Toggle Desktop Icons/Refresh) et titre (Restore/Minimize/Maximize/Close), barre des tâches plafonnée à `PANEL_MAX_ENTRIES` 8, overlay sélecteur, 4 bureaux virtuels, toasts (4 s), journal d'événements, corbeille, Ctrl+Esc/Alt+Tab/F1, double-clic barre de titre.
+- **Correctifs** :
+  - `workspace/assets/boot/silo.toml` : `requires = ["/srv/vasistas", "/ram"]` — corrige la course au boot où le service ramfs n'était pas prêt quand Files/Lucarne interrogeait `/ram`, bloquant le bureau avant `desktop up` (commit `0c61e812`).
+  - `workspace/components/lucarne/src/apps/files.rs` : `read_entries` ne fait plus `vfs::stat` pour les répertoires (taille 0) et ne `stat` que les fichiers ; supprime un blocage sur les répertoires pseudo/montés et un stall au démarrage, tout en gardant les tailles paresseuses (commit `0c61e812`).
+  - Suppression du `Placeholder` inutilisé (`5b6923db`).
+- **Limites honnêtes** :
+  - Pas de PTY/shell, pas d'audio/vidéo/décodeurs, pas d'apps réseau, pas de changement de thème au runtime.
+  - Images : PPM/BMP uniquement, pas d'EXIF/cache, pas de suppression vers corbeille depuis la visionneuse.
+  - Notifications/Config Editor/Event Viewer : état en mémoire de session, sans persistance disque.
+  - Menu Démarrer de 516 px de haut : tronqué sous ~576 px de hauteur d'écran ; libellés ASCII uniquement (atlas Win95) ; barre des tâches limitée à 8 entrées ; horloge 12 h non rendue.
+
+### 5.5 M5 — Vérification finale et preuves (2026-12-24)
+
+- **Tableau complet des modules d'application (`wc -l`, 2026-12-24)** :
+
+| Module | Lignes | Rôle / jalon |
+| --- | ---: | --- |
+| `apps/mod.rs` | 444 | Cadre `App`/`WinKind` (20), `AppMeta`, `AppEnv`, actions, `create()` (M1) |
+| `apps/files.rs` | 1 129 | Files (M2) |
+| `apps/recycle.rs` | 727 | Recycle Bin (M2) |
+| `apps/notepad.rs` | 628 | Notepad (M2) |
+| `apps/calculator.rs` | 524 | Calculator (M2) |
+| `apps/search.rs` | 951 | Search (M2) |
+| `apps/taskmgr.rs` | 1 317 | Task Manager (M3) |
+| `apps/settings.rs` | 1 780 | Settings (M3) |
+| `apps/diskmap.rs` | 743 | Disk Map (M3) |
+| `apps/shortcuts.rs` | 773 | Shortcuts (M3) |
+| `apps/notifications.rs` | 538 | Notifications (M4) |
+| `apps/events.rs` | 650 | Event Viewer (M4) |
+| `apps/devices.rs` | 979 | Device Manager (M4) |
+| `apps/disks.rs` | 662 | Disk Management (M4) |
+| `apps/configedit.rs` | 732 | Config Editor (M4) |
+| `apps/maintenance.rs` | 575 | Maintenance (M4) |
+| `apps/help.rs` | 562 | Help (M4) |
+| `apps/imageviewer.rs` | 929 | Image Viewer (M4) |
+| `apps/player.rs` | 627 | Media Player (M4) |
+| **Total `apps/`** | **15 270** | 18 apps + `mod.rs` (Terminal/Widgets spéciaux dans `desktop.rs`) |
+
+- **Volumétrie globale** : `workspace/components/lucarne/src` = 21 770 l. (dont `desktop.rs` 2 746, `main.rs` 680, `image.rs` 508, `calc.rs` 535, `editor.rs` 466, `vfs.rs` 289) ; `workspace/components/lucarne-theme/src` = 9 126 l. (`win95.rs` 3 696, `serenity.rs` 2 145, `win95_assets.rs` 1 566, `cde.rs` 734, `lib.rs` 733, `cde_assets.rs` 137, `text.rs` 115) ; assets Win95 : 50 icônes RGBA (25 × 16/32 px).
+- **Commandes hôtes exécutées (sorties brutes concises, exit 0 sauf mention)** :
+  - `cargo test -p lucarne -p lucarne-theme` → `lucarne_core`: `52 passed; 0 failed; 0 ignored` (dont 12 tests `image`) ; `lucarne_theme`: `59 passed; 0 failed; 0 ignored` ; doc-tests 0 ; exit 0.
+  - `cargo check -p lucarne -p lucarne-theme --target x86_64-unknown-none` → `Finished dev profile` ; exit 0, 0 warning.
+  - `cargo build -p lucarne --target x86_64-unknown-none --release` → `Finished release profile` ; exit 0.
+  - `cargo fmt --check -p lucarne -p lucarne-theme` → exit 0.
+  - `python3 -m unittest discover -s tools/scripts/tests` → `Ran 189 tests in 7.738s` / `OK` ; exit 0.
+  - `git grep -n -i -E 'winrust|win95winrust' -- workspace/components/lucarne workspace/components/lucarne-theme workspace/assets/boot/silo.toml` → aucune correspondance (exit 1).
+  - `git diff --stat 1e79f9bd..HEAD -- . ':(exclude)docs' ':(exclude)tools/gen_win95_assets.py'` → 71 files changed, 20 593 insertions(+), 287 deletions(-), uniquement `workspace/components/lucarne`, `workspace/components/lucarne-theme` et `workspace/assets/boot/silo.toml` ; aucun changement noyau/`vasistas*`.
+- **Preuves QEMU/KVM (orchestrateur, logs/captures locaux `/tmp/opencode/` non commités)** :
+  - Image UEFI release construite avec `STRAT9_IMAGE_BASENAME=strat9-os` ; boot en 1600×1200 avec bureau affiché ; série `[lucarne] surface placed`, `[lucarne] desktop up`, aucun panic/OOM (logs `/tmp/opencode/lucarne-serial*.log`).
+  - Build smoke temporaire ouvrant les 20 apps `WinKind` : série `[lucarne] smoke all apps opened` puis `desktop up`, toutes les fenêtres peintes, aucun crash ; build réverté, aucun changement source résiduel.
+  - HMP/QMP interactif : saisie `help`+Entrée reçue par le Terminal focalisé ; clic droit bureau ouvre le menu contextuel (Open Files/Open Settings/Open Terminal/Cascade Windows/Minimize All/Toggle Desktop Icons/Refresh) ; clic sur zone vide de la barre des tâches ouvre l'overlay sélecteur ; clic Démarrer ouvre le menu 24 lignes avec les 20 apps + groupes ; clic Calculator le lance et met à jour la barre des tâches ; Entrée envoyée à Calculator affiche `Error: empty expression` avec clavier AZERTY non shifté (routage clavier fonctionnel). Captures `/tmp/opencode/shot*.png` et `lucarne*.png` locales uniquement.
+- **Limites finales assumées (toutes UI/OS)** : horloge 12 h non rendue par le panneau ; `statvfs` non supporté ; barre des tâches plafonnée à 8 entrées ; menu Démarrer 516 px tronqué sous ~576 px ; libellés ASCII ; pas de PTY/audio/vidéo/codecs/apps réseau/thème runtime ; images PPM/BMP uniquement ; état de session en mémoire ; terminal en écho local seul ; `/ram` requis pour stockage inscriptible/corbeille ; pas de copier/coller/renommer/onglets dans Files ; Calculator standard seul ; raccourcis non éditables ; QEMU/KVM vérifié en 1600×1200 principalement (menus/overlays), pas de campagne exhaustive 1280×720 ni test de fuite longue durée.
+
 ---
 
-## 6. Journal de progression (à remplir à chaque jalon)
+## 6. Journal de progression
 
 | Jalon | Statut / date | Commit | Commandes exécutées (exit / compteurs) | Preuves, écarts, limites |
 | --- | --- | --- | --- | --- |
-| M0 — Inventaire et plan | | | | |
-| M1 — Shell et fondations | Livré 2026-12-24 | `feat(lucarne): app framework, shell menus and input routing (M1)` | test exit 0 (40 + 59 passed, 0 failed) ; check x86_64-unknown-none exit 0 (0 warning) ; build release x86_64-unknown-none exit 0 ; fmt --check exit 0 | VFS + cadre apps + 18 stubs + shell/menus/entrée/toasts/corbeille ; limites : pas de QEMU, `statvfs` indisponible (`NotSupported`), horloge 12 h non rendue, menu Démarrer non défilant, libellés ASCII |
-| M2 — Applications de base | | | | |
-| M3 — Applications système | | | | |
-| M4 — Médias et reste | | | | |
-| M5 — Vérification | | | | |
+| M0 — Inventaire et plan | Livré 2026-12-24 | `a35a6437` `docs(gui): inventory reference apps and winlike port plan` | `cargo test -p lucarne -p lucarne-theme` exit 0 (7 + 51 passés) ; `cargo check -p lucarne --target x86_64-unknown-none` exit 0 | Inventaire référence + Lucarne + plan M0–M5 ; aucun code source modifié ; aucun QEMU |
+| M1 — Shell et fondations | Livré 2026-12-24 | `3be805d5` `feat(lucarne): app framework, shell menus and input routing (M1)` | test exit 0 (40 + 59 passed, 0 failed) ; check x86_64-unknown-none exit 0 (0 warning) ; build release x86_64-unknown-none exit 0 ; fmt --check exit 0 | VFS + cadre apps + 18 stubs (remplacés en M2–M4 ; `Placeholder` supprimé en `5b6923db`) + shell/menus/entrée/toasts/corbeille ; limites : pas de QEMU, `statvfs` indisponible (`NotSupported`), horloge 12 h non rendue, menu Démarrer non défilant, libellés ASCII |
+| M2 — Applications de base | Livré 2026-12-24 | `953f85ed`, `495d57ea`, fusion `f4e6eb73` ; cœur `d6e08d5b` | test exit 0 (52 + 59 passed, 0 failed) ; check/build/fmt exit 0 | Files, RecycleBin, Notepad, Calculator, Search + `calc`/`editor`/`path`/`procfs`/`selection`/`treemap` ; limites : écriture `/ram` seule, pas de copier/coller/renommer/onglets, Search sans kill/Run/historique, Calculator standard seul, corbeille de session |
+| M3 — Applications système | Livré 2026-12-24 | `5ae75273`, fusion `0b75abb8` | test exit 0 (52 + 59 passed, 0 failed) ; check/build/fmt exit 0 | TaskManager, Settings (13 catégories), DiskMap (treemap borné), Shortcuts (référence + testeur) ; limites : lecture seule, pas de kill/priorité, thème runtime non commutable, `statvfs`/MFT absents, raccourcis non éditables |
+| M4 — Médias et reste | Livré 2026-12-24 | `d836fbe2`, `d7ade80a`, fusions `cd554904`/`ba9583db`, `5b6923db`, fix `0c61e812` | test exit 0 (52 + 59 passed, 0 failed) ; check/build/fmt exit 0 | Notifications, EventViewer, DeviceManager, DiskManagement, ConfigEditor, Maintenance, Help, ImageViewer (PPM/BMP), MediaPlayer (sans lecture), Widgets/Terminal/shell ; fix `requires /ram` + `stat` répertoires ; `Placeholder` supprimé ; limites : pas PTY/audio/vidéo/réseau/thème runtime, ASCII, session seule |
+| M5 — Vérification | Livré 2026-12-24 | `0c61e812` + `docs(gui): record M2-M5 application port, fixes and QEMU verification` | test exit 0 (52 + 59 passed, 0 failed) ; check x86_64-unknown-none exit 0 (0 warning) ; build release exit 0 ; fmt --check exit 0 ; unittest 189 OK ; git grep référence 0 ; diff 71 fichiers limité à lucarne/lucarne-theme/silo.toml | QEMU/KVM UEFI release 1600×1200 : surface placed/desktop up, smoke 20 apps OK, HMP/QMP menus/sélecteur/Start/Calculator/Terminal ; captures locaux `/tmp/opencode` non commitées ; limites : horloge 12 h, `statvfs`, barre 8 entrées, menu 516 px, ASCII, pas de PTY/médias/réseau/thème runtime, PPM/BMP, état session, `/ram` requis |
