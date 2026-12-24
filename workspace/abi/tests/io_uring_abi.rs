@@ -1,4 +1,4 @@
-use strat9_abi::linux::io_uring as u;
+use strat9_abi::linux::{self as l, io_uring as u};
 
 #[test]
 fn io_uring_constants_match_linux_x86_64_abi() {
@@ -46,4 +46,17 @@ fn io_uring_constants_match_linux_x86_64_abi() {
     assert_eq!(u::IORING_OP_SHUTDOWN, 34);
     assert_eq!(u::SPLICE_F_FD_IN_FIXED, 1 << 31);
     assert_eq!(u::IORING_REGISTER_FILES_SKIP, -2);
+    assert_eq!(l::FALLOC_FL_KEEP_SIZE, 1);
+    assert_eq!(l::FALLOC_FL_PUNCH_HOLE, 2);
+    assert_eq!(l::FALLOC_FL_COLLAPSE_RANGE, 8);
+    assert_eq!(l::FALLOC_FL_ZERO_RANGE, 0x10);
+    assert_eq!(l::FALLOC_FL_INSERT_RANGE, 0x20);
+    assert_eq!(l::FALLOC_FL_UNSHARE_RANGE, 0x40);
+    assert_eq!(l::SPLICE_F_MOVE, 1);
+    assert_eq!(l::SPLICE_F_NONBLOCK, 2);
+    assert_eq!(l::SPLICE_F_MORE, 4);
+    assert_eq!(l::SPLICE_F_GIFT, 8);
+    assert_eq!(l::nr::SPLICE, 275);
+    assert_eq!(l::nr::TEE, 276);
+    assert_eq!(l::nr::FALLOCATE, 285);
 }

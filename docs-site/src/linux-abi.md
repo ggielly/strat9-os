@@ -269,23 +269,35 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket/raw), `b
   applies the same update from an SQE (`fd`=offset, `addr`=fds array, `len`=count).
   `IOSQE_IO_DRAIN` inserts an ordering barrier behind all earlier pending
   requests and blocks later ones until the drain request completes.
-  Additional advanced opcodes: `IORING_OP_FALLOCATE` (mode 0 extent growth via
-  file resize; other modes return `-EOPNOTSUPP`), `IORING_OP_FADVISE`
-  (validates fd, advice is a no-op), `IORING_OP_MADVISE` (no-op),
-  `IORING_OP_SYNC_FILE_RANGE` (fsync semantics), `IORING_OP_SHUTDOWN`
-  (`len` carries `how`), `IORING_OP_SPLICE` (userspace copy loop into
-  `fd`/`off`, `addr`=`splice_off_in` where `-1` uses the current file offset,
-  `len` bytes, `splice_fd_in` input fd with `SPLICE_F_FD_IN_FIXED` support;
-  other splice flags are ignored) and `IORING_OP_TEE` (pipe-to-pipe duplicate
-  without consuming the source; non-pipe handles yield `-EINVAL` and empty
-  open pipes park as `WouldBlock`). `IOSQE_IO_DRAIN` barriers were verified
-  with linked requests (success continuation and soft-link failure
-  cancellation) and across submission batches where the drain waits on a
-  timeout parked by an earlier `io_uring_enter`; `SPLICE_F_FD_IN_FIXED` is
-  covered by the selftest.
-- **Known remaining gaps**: hardware polled I/O, a dedicated SQPOLL kthread,
-  zero-copy/splice-flag semantics beyond the copy loop, and `FALLOCATE` modes
-  other than 0.
+  Additional advanced opcodes: `IORING_OP_FALLOCATE` uses the Linux SQE layout
+  (`len` = mode, `addr` = length, `off` = offset) and supports mode `0`
+  (extent growth), `FALLOC_FL_KEEP_SIZE`, `FALLOC_FL_PUNCH_HOLE|KEEP_SIZE`,
+  `FALLOC_FL_ZERO_RANGE` with/without `KEEP_SIZE`, `FALLOC_FL_COLLAPSE_RANGE`,
+  `FALLOC_FL_INSERT_RANGE`, and `FALLOC_FL_UNSHARE_RANGE` with/without
+  `KEEP_SIZE`; unsupported combinations return `-EOPNOTSUPP` and invalid
+  ranges/lengths return `-EINVAL`. `IORING_OP_FADVISE` validates the fd (advice
+  is a no-op), `IORING_OP_MADVISE` is a no-op, `IORING_OP_SYNC_FILE_RANGE`
+  uses fsync semantics, and `IORING_OP_SHUTDOWN` takes `how` in `len`.
+  `IORING_OP_SPLICE` uses the Linux fields (`fd`=out, `off`=off_out,
+  `addr`=`splice_off_in` with `-1` for current offset, `len` bytes,
+  `splice_fd_in`=input fd with `SPLICE_F_FD_IN_FIXED`, `op_flags`=splice
+  flags): it requires one endpoint to be a pipe, rejects pipe-to-pipe with
+  `-EINVAL`, supports `SPLICE_F_NONBLOCK` (returning `-EAGAIN` immediately
+  instead of parking/retrying), accepts `SPLICE_F_MOVE`/`MORE`/`GIFT` as
+  Linux splice hints, updates offsets only when explicit pointers/fields are
+  used, and retains a stream-copy fallback for legacy non-pipe file pairs.
+  `IORING_OP_TEE` validates splice flags, duplicates pipe-to-pipe data without
+  consuming the source, rejects non-pipe handles with `-EINVAL`, and honors
+  `SPLICE_F_NONBLOCK` for empty open pipes (otherwise park/retry). Linux
+  syscalls `splice(275)`, `tee(276)` and `fallocate(285)` share the same VFS
+  helpers, including user offset-pointer readback for `splice`. `IOSQE_IO_DRAIN`
+  barriers were verified with linked requests (success continuation and
+  soft-link failure cancellation) and across submission batches where the
+  drain waits on a timeout parked by an earlier `io_uring_enter`;
+  `SPLICE_F_FD_IN_FIXED` is covered by the selftest.
+- **Known remaining gaps**: hardware polled I/O and a dedicated SQPOLL kthread.
+  SPLICE page-level zero-copy is not applicable to the in-memory byte-array
+  VFS; `SPLICE_F_MOVE` follows Linux's post-2.6.21 hint semantics.
 
 ## Container namespace (per silo)
 
@@ -372,11 +384,13 @@ normal `[[silos.strates]]` binary.
   `IOSQE_FIXED_FILE` + `REGISTER_FILES_UPDATE`, `IOSQE_IO_DRAIN` barrier and
   interface/route control files (`/net/ifaces/eth0/addr|up`,
   `/net/routes/default|table`) with local routed TCP/UDP, `SQ_AFF` validation,
-  `FILES_UPDATE` SQE op, `FALLOCATE`, `FADVISE`/`MADVISE`,
-  `SYNC_FILE_RANGE`, `SHUTDOWN`, `SPLICE` (including fixed input fd)/`TEE`,
-  `IOSQE_IO_DRAIN` with linked failure/continuation and cross-batch timeout
-  ordering, `TSYNC` propagation to a pre-existing thread, ADDFD to a `fork`ed
-  process and to a Linux socket fd, network-namespace TCP/UDP loopback
+  `FILES_UPDATE` SQE op, `FALLOCATE` modes (keep-size, punch-hole, zero,
+  collapse, insert, unshare), `FADVISE`/`MADVISE`, `SYNC_FILE_RANGE`,
+  `SHUTDOWN`, `SPLICE` flags/pipe paths including fixed input fd and
+  `SPLICE_F_NONBLOCK`/pending retry, `TEE`, Linux `splice`/`tee`/`fallocate`
+  syscalls, `IOSQE_IO_DRAIN` with linked failure/continuation and
+  cross-batch timeout ordering, `TSYNC` propagation to a pre-existing thread,
+  ADDFD to a `fork`ed process and to a Linux socket fd, network-namespace TCP/UDP loopback
   (`bind`/`listen`/`connect`/`accept`/adopt and UDP datagrams),
   cgroup-namespace `/sys/fs/cgroup` reads, path-isolation checks and writable
   limit controls with parent-limit clamping plus `/proc/self/cgroup`,

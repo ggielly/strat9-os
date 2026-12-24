@@ -342,6 +342,47 @@ impl PipeScheme {
         file_id & 1 == 0
     }
 
+    /// Non-blocking read for `splice(2)` from an open pipe read end.
+    pub(crate) fn splice_read(
+        &self,
+        file_id: u64,
+        buf: &mut [u8],
+        nonblock: bool,
+    ) -> Result<usize, SyscallError> {
+        if !Self::is_read_end(file_id) {
+            return Err(SyscallError::BadHandle);
+        }
+        let pipe = self.get_pipe(file_id)?;
+        pipe.read(buf, nonblock)
+    }
+
+    /// Non-blocking write for `splice(2)` to an open pipe write end.
+    pub(crate) fn splice_write(
+        &self,
+        file_id: u64,
+        buf: &[u8],
+        nonblock: bool,
+    ) -> Result<usize, SyscallError> {
+        if Self::is_read_end(file_id) {
+            return Err(SyscallError::BadHandle);
+        }
+        let pipe = self.get_pipe(file_id)?;
+        pipe.write(buf, nonblock)
+    }
+
+    /// Free byte capacity of an open pipe write end.
+    pub(crate) fn splice_available_write(&self, file_id: u64) -> Result<usize, SyscallError> {
+        if Self::is_read_end(file_id) {
+            return Err(SyscallError::BadHandle);
+        }
+        let pipe = self.get_pipe(file_id)?;
+        let inner = pipe.inner.lock();
+        if inner.read_closed {
+            return Err(SyscallError::Pipe);
+        }
+        Ok(inner.available_write())
+    }
+
     /// Linux `tee(2)` for two pipes: duplicate up to `len` bytes from the
     /// source pipe into the destination pipe without consuming the source.
     pub(crate) fn tee(

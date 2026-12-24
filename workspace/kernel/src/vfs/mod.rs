@@ -889,6 +889,351 @@ pub(crate) fn pipe_tee_files(
     Some(pipe_scheme.tee(in_file.file_id(), out_file.file_id(), len))
 }
 
+fn file_is_pipe(file: &OpenFile) -> bool {
+    let pipe_scheme = get_pipe_scheme();
+    let dyn_scheme: DynScheme = pipe_scheme.clone() as DynScheme;
+    Arc::ptr_eq(file.scheme(), &dyn_scheme)
+}
+
+fn read_exact_at(file: &OpenFile, mut offset: u64, buf: &mut [u8]) -> Result<(), SyscallError> {
+    let mut done = 0usize;
+    while done < buf.len() {
+        let n = file.pread(offset, &mut buf[done..])?;
+        if n == 0 {
+            return Err(SyscallError::IoError);
+        }
+        offset = offset
+            .checked_add(n as u64)
+            .ok_or(SyscallError::InvalidArgument)?;
+        done += n;
+    }
+    Ok(())
+}
+
+fn write_all_at(file: &OpenFile, mut offset: u64, buf: &[u8]) -> Result<(), SyscallError> {
+    let mut done = 0usize;
+    while done < buf.len() {
+        let n = file.pwrite(offset, &buf[done..])?;
+        if n == 0 {
+            return Err(SyscallError::NoSpace);
+        }
+        offset = offset
+            .checked_add(n as u64)
+            .ok_or(SyscallError::InvalidArgument)?;
+        done += n;
+    }
+    Ok(())
+}
+
+fn write_zeros_at(file: &OpenFile, mut offset: u64, mut len: u64) -> Result<(), SyscallError> {
+    let zeros = [0u8; 4096];
+    while len > 0 {
+        let chunk = core::cmp::min(len as usize, zeros.len());
+        write_all_at(file, offset, &zeros[..chunk])?;
+        offset = offset
+            .checked_add(chunk as u64)
+            .ok_or(SyscallError::InvalidArgument)?;
+        len -= chunk as u64;
+    }
+    Ok(())
+}
+
+/// Emulates Linux `fallocate(2)` modes on the generic VFS file model.
+///
+/// Space allocation is virtual in the ramfs-backed VFS; observable range
+/// operations (keep-size, hole punching, zeroing, collapse, insert and
+/// unshare) are implemented on top of `pread`/`pwrite`/`truncate`.
+pub fn fallocate(fd: u32, mode: u32, offset: u64, len: u64) -> Result<(), SyscallError> {
+    use strat9_abi::linux::{
+        FALLOC_FL_COLLAPSE_RANGE, FALLOC_FL_INSERT_RANGE, FALLOC_FL_KEEP_SIZE, FALLOC_FL_PUNCH_HOLE,
+        FALLOC_FL_UNSHARE_RANGE, FALLOC_FL_ZERO_RANGE,
+    };
+    let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    let file = task.process.fd_table.lock().get(fd)?;
+    if !file.open_flags().contains(OpenFlags::WRITE) {
+        return Err(SyscallError::PermissionDenied);
+    }
+    if file_is_pipe(&file) {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let supported = mode == 0
+        || mode == FALLOC_FL_KEEP_SIZE
+        || mode == (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)
+        || mode == FALLOC_FL_COLLAPSE_RANGE
+        || mode == FALLOC_FL_ZERO_RANGE
+        || mode == (FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE)
+        || mode == FALLOC_FL_INSERT_RANGE
+        || mode == FALLOC_FL_UNSHARE_RANGE
+        || mode == (FALLOC_FL_UNSHARE_RANGE | FALLOC_FL_KEEP_SIZE);
+    if !supported {
+        return Err(SyscallError::NotSupported);
+    }
+    if len == 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let end = offset.checked_add(len).ok_or(SyscallError::InvalidArgument)?;
+    let current = file.size()?;
+    if mode == 0 {
+        if end > current {
+            file.scheme().truncate(file.file_id(), end)?;
+        }
+    } else if mode == FALLOC_FL_KEEP_SIZE
+        || mode == FALLOC_FL_UNSHARE_RANGE
+        || mode == (FALLOC_FL_UNSHARE_RANGE | FALLOC_FL_KEEP_SIZE)
+    {
+        // Block allocation / COW unsharing has no persistent side effect in
+        // the in-memory VFS: validate the request and succeed.
+    } else if mode == (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE) {
+        if offset < current {
+            let zero_end = core::cmp::min(end, current);
+            write_zeros_at(&file, offset, zero_end - offset)?;
+        }
+    } else if mode == FALLOC_FL_ZERO_RANGE || mode == (FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE) {
+        if offset < current {
+            let zero_end = core::cmp::min(end, current);
+            write_zeros_at(&file, offset, zero_end - offset)?;
+        }
+        if mode == FALLOC_FL_ZERO_RANGE && end > current {
+            file.scheme().truncate(file.file_id(), end)?;
+        }
+    } else if mode == FALLOC_FL_COLLAPSE_RANGE {
+        if end > current {
+            return Err(SyscallError::InvalidArgument);
+        }
+        let mut remaining = current - end;
+        let mut src = end;
+        let mut dst = offset;
+        let mut buf = [0u8; 4096];
+        while remaining > 0 {
+            let chunk = core::cmp::min(remaining as usize, buf.len());
+            read_exact_at(&file, src, &mut buf[..chunk])?;
+            write_all_at(&file, dst, &buf[..chunk])?;
+            src = src.checked_add(chunk as u64).ok_or(SyscallError::InvalidArgument)?;
+            dst = dst.checked_add(chunk as u64).ok_or(SyscallError::InvalidArgument)?;
+            remaining -= chunk as u64;
+        }
+        let new_size = current.checked_sub(len).ok_or(SyscallError::InvalidArgument)?;
+        file.scheme().truncate(file.file_id(), new_size)?;
+    } else if mode == FALLOC_FL_INSERT_RANGE {
+        if offset > current {
+            return Err(SyscallError::InvalidArgument);
+        }
+        let new_size = current.checked_add(len).ok_or(SyscallError::InvalidArgument)?;
+        file.scheme().truncate(file.file_id(), new_size)?;
+        let mut remaining = current - offset;
+        let mut src_end = current;
+        let mut buf = [0u8; 4096];
+        while remaining > 0 {
+            let chunk = core::cmp::min(remaining as usize, buf.len());
+            let src_start = src_end - chunk as u64;
+            read_exact_at(&file, src_start, &mut buf[..chunk])?;
+            let dst_start = src_start.checked_add(len).ok_or(SyscallError::InvalidArgument)?;
+            write_all_at(&file, dst_start, &buf[..chunk])?;
+            src_end = src_start;
+            remaining -= chunk as u64;
+        }
+        write_zeros_at(&file, offset, len)?;
+    }
+    Ok(())
+}
+
+fn write_splice_out(
+    out_file: &OpenFile,
+    off_out: u64,
+    base: u64,
+    buf: &[u8],
+) -> Result<usize, SyscallError> {
+    let mut written = 0usize;
+    while written < buf.len() {
+        let result = if off_out == u64::MAX {
+            out_file.write(&buf[written..])
+        } else {
+            out_file.pwrite(
+                off_out
+                    .checked_add(base)
+                    .and_then(|v| v.checked_add(written as u64))
+                    .ok_or(SyscallError::InvalidArgument)?,
+                &buf[written..],
+            )
+        };
+        match result {
+            Ok(0) => break,
+            Ok(n) => written += n,
+            Err(err) if written > 0 => {
+                let _ = err;
+                break;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(written)
+}
+
+/// Linux `splice(2)`/`IORING_OP_SPLICE` transfer between a pipe end and a
+/// file (or the legacy stream-copy fallback for non-pipe pairs).
+///
+/// The helper never blocks the kernel task: a would-block pipe operation
+/// returns [`SyscallError::Again`] so io_uring can park/retry or return
+/// `-EAGAIN` for `SPLICE_F_NONBLOCK`, and syscall callers can retry/yield.
+pub fn splice(
+    fd_in: u32,
+    fd_out: u32,
+    off_in: u64,
+    off_out: u64,
+    len: usize,
+    flags: u32,
+) -> Result<u64, SyscallError> {
+    use strat9_abi::linux::{
+        SPLICE_F_GIFT, SPLICE_F_MORE, SPLICE_F_MOVE, SPLICE_F_NONBLOCK,
+    };
+    let allowed = SPLICE_F_MOVE | SPLICE_F_NONBLOCK | SPLICE_F_MORE | SPLICE_F_GIFT;
+    if flags & !allowed != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let _hints = flags & (SPLICE_F_MOVE | SPLICE_F_MORE | SPLICE_F_GIFT);
+    if len == 0 {
+        return Ok(0);
+    }
+    let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    let in_file = { task.process.fd_table.lock().get(fd_in)? };
+    let out_file = { task.process.fd_table.lock().get(fd_out)? };
+    let in_pipe = file_is_pipe(&in_file);
+    let out_pipe = file_is_pipe(&out_file);
+    if in_pipe && out_pipe {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let pipe_scheme = get_pipe_scheme();
+    if in_pipe {
+        if off_in != u64::MAX {
+            return Err(SyscallError::InvalidArgument);
+        }
+        let mut buf = [0u8; 4096];
+        let mut total = 0usize;
+        while total < len {
+            let want = core::cmp::min(len - total, buf.len());
+            let n = match pipe_scheme.splice_read(in_file.file_id(), &mut buf[..want], true) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(SyscallError::Again) => {
+                    if total == 0 {
+                        return Err(SyscallError::Again);
+                    }
+                    break;
+                }
+                Err(err) => return Err(err),
+            };
+            let written = write_splice_out(&out_file, off_out, total as u64, &buf[..n])?;
+            total += written;
+            if written < n || n < want {
+                break;
+            }
+        }
+        return Ok(total as u64);
+    }
+    if out_pipe {
+        if off_out != u64::MAX {
+            return Err(SyscallError::InvalidArgument);
+        }
+        let mut buf = [0u8; 4096];
+        let mut total = 0usize;
+        while total < len {
+            let cap = pipe_scheme.splice_available_write(out_file.file_id())?;
+            if cap == 0 {
+                if total > 0 {
+                    break;
+                }
+                return Err(SyscallError::Again);
+            }
+            let want = core::cmp::min(len - total, core::cmp::min(buf.len(), cap));
+            let before = if off_in == u64::MAX {
+                Some(in_file.tell())
+            } else {
+                None
+            };
+            let n = if off_in == u64::MAX {
+                in_file.read(&mut buf[..want])?
+            } else {
+                in_file.pread(off_in.saturating_add(total as u64), &mut buf[..want])?
+            };
+            if n == 0 {
+                break;
+            }
+            let mut written = 0usize;
+            while written < n {
+                match pipe_scheme.splice_write(
+                    out_file.file_id(),
+                    &buf[written..n],
+                    true,
+                ) {
+                    Ok(0) => break,
+                    Ok(w) => written += w,
+                    Err(SyscallError::Again) => {
+                        if total == 0 && written == 0 {
+                            if let Some(pos) = before {
+                                let _ = in_file.seek(pos);
+                            }
+                            return Err(SyscallError::Again);
+                        }
+                        break;
+                    }
+                    Err(err) => {
+                        if total == 0 && written == 0 {
+                            if let Some(pos) = before {
+                                let _ = in_file.seek(pos);
+                            }
+                            return Err(err);
+                        }
+                        break;
+                    }
+                }
+            }
+            if written == 0 {
+                break;
+            }
+            total += written;
+            if written < n || n < want {
+                break;
+            }
+        }
+        return Ok(total as u64);
+    }
+    // Legacy stream-copy fallback for non-pipe descriptor pairs.
+    let mut buf = [0u8; 4096];
+    let mut total = 0usize;
+    while total < len {
+        let want = core::cmp::min(buf.len(), len - total);
+        let n = if off_in == u64::MAX {
+            in_file.read(&mut buf[..want])?
+        } else {
+            in_file.pread(off_in.saturating_add(total as u64), &mut buf[..want])?
+        };
+        if n == 0 {
+            break;
+        }
+        let written = write_splice_out(&out_file, off_out, total as u64, &buf[..n])?;
+        if written == 0 {
+            return Ok(total as u64);
+        }
+        total += written;
+        if written < n || n < want {
+            break;
+        }
+    }
+    Ok(total as u64)
+}
+
+/// Linux `tee(2)` over two file descriptors.
+pub fn tee_fds(fd_in: u32, fd_out: u32, len: usize) -> Result<u64, SyscallError> {
+    let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    let in_file = { task.process.fd_table.lock().get(fd_in)? };
+    let out_file = { task.process.fd_table.lock().get(fd_out)? };
+    match pipe_tee_files(&in_file, &out_file, len) {
+        Some(Ok(n)) => Ok(n as u64),
+        Some(Err(err)) => Err(err),
+        None => Err(SyscallError::InvalidArgument),
+    }
+}
+
 pub fn pipe() -> Result<(u32, u32), SyscallError> {
     let pipe_scheme = get_pipe_scheme();
     let (base_id, _pipe) = pipe_scheme.try_create_pipe()?;

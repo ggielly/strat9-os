@@ -457,74 +457,14 @@ fn fd_exists(fd: u32) -> bool {
 }
 
 fn do_fallocate(sqe: &crate::async_io::ops::AsyncSqe) -> Attempt {
-    if sqe.op_flags != 0 {
-        return Attempt::Done(errno_i32(SyscallError::NotSupported));
-    }
-    let Some(end) = sqe.off.checked_add(sqe.len as u64) else {
-        return Attempt::Done(errno_i32(SyscallError::InvalidArgument));
-    };
-    if end == 0 {
-        return Attempt::Done(0);
-    }
-    let current = match vfs::fsize(sqe.fd) {
-        Ok(size) => size,
-        Err(err) => return Attempt::Done(errno_i32(err)),
-    };
-    if current >= end {
-        return Attempt::Done(0);
-    }
-    match vfs::ftruncate(sqe.fd, end) {
+    // Linux io_uring FALLOCATE SQE layout (liburing io_uring_prep_fallocate):
+    // sqe->len carries the mode flags and sqe->addr carries the length.
+    let mode = sqe.len;
+    let length = sqe.addr;
+    match crate::vfs::fallocate(sqe.fd, mode, sqe.off, length) {
         Ok(()) => Attempt::Done(0),
         Err(err) => Attempt::Done(errno_i32(err)),
     }
-}
-
-fn splice_fds(
-    fd_in: u32,
-    fd_out: u32,
-    off_in: u64,
-    off_out: u64,
-    len: usize,
-) -> Result<u64, SyscallError> {
-    if len == 0 {
-        return Ok(0);
-    }
-    let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let in_file = { task.process.fd_table.lock().get(fd_in)? };
-    let out_file = { task.process.fd_table.lock().get(fd_out)? };
-    let mut buf = [0u8; 4096];
-    let mut total = 0usize;
-    while total < len {
-        let want = core::cmp::min(buf.len(), len - total);
-        let n = if off_in == u64::MAX {
-            in_file.read(&mut buf[..want])?
-        } else {
-            in_file.pread(off_in.saturating_add(total as u64), &mut buf[..want])?
-        };
-        if n == 0 {
-            break;
-        }
-        let mut written = 0usize;
-        while written < n {
-            let w = if off_out == u64::MAX {
-                out_file.write(&buf[written..n])?
-            } else {
-                out_file.pwrite(
-                    off_out.saturating_add((total + written) as u64),
-                    &buf[written..n],
-                )?
-            };
-            if w == 0 {
-                return Ok(total as u64);
-            }
-            written += w;
-        }
-        total += written;
-        if n < want {
-            break;
-        }
-    }
-    Ok(total as u64)
 }
 
 fn do_splice(
@@ -539,16 +479,36 @@ fn do_splice(
     } else {
         sqe.splice_fd_in
     };
-    attempt(splice_fds(
+    let splice_flags = sqe.op_flags & !uring::SPLICE_F_FD_IN_FIXED;
+    match crate::vfs::splice(
         fd_in,
         sqe.fd,
         sqe.addr,
         sqe.off,
         sqe.len as usize,
-    ))
+        splice_flags,
+    ) {
+        Ok(n) => Attempt::Done(n.min(i32::MAX as u64) as i32),
+        Err(SyscallError::Again) => {
+            if splice_flags & strat9_abi::linux::SPLICE_F_NONBLOCK != 0 {
+                Attempt::Done(errno_i32(SyscallError::Again))
+            } else {
+                Attempt::WouldBlock
+            }
+        }
+        Err(err) => Attempt::Done(errno_i32(err)),
+    }
 }
 
 fn do_tee(ring: &LinuxIoUring, sqe: &crate::async_io::ops::AsyncSqe) -> Attempt {
+    let allowed = strat9_abi::linux::SPLICE_F_MOVE
+        | strat9_abi::linux::SPLICE_F_NONBLOCK
+        | strat9_abi::linux::SPLICE_F_MORE
+        | strat9_abi::linux::SPLICE_F_GIFT;
+    let tee_flags = sqe.op_flags & !uring::SPLICE_F_FD_IN_FIXED;
+    if tee_flags & !allowed != 0 {
+        return Attempt::Done(errno_i32(SyscallError::InvalidArgument));
+    }
     let task = match current_task_clone() {
         Some(task) => task,
         None => return Attempt::Done(errno_i32(SyscallError::PermissionDenied)),
@@ -571,7 +531,13 @@ fn do_tee(ring: &LinuxIoUring, sqe: &crate::async_io::ops::AsyncSqe) -> Attempt 
     };
     match crate::vfs::pipe_tee_files(&in_file, &out_file, sqe.len as usize) {
         Some(Ok(n)) => Attempt::Done(n.min(i32::MAX as usize) as i32),
-        Some(Err(SyscallError::Again)) => Attempt::WouldBlock,
+        Some(Err(SyscallError::Again)) => {
+            if tee_flags & strat9_abi::linux::SPLICE_F_NONBLOCK != 0 {
+                Attempt::Done(errno_i32(SyscallError::Again))
+            } else {
+                Attempt::WouldBlock
+            }
+        }
         Some(Err(err)) => Attempt::Done(errno_i32(err)),
         None => Attempt::Done(errno_i32(SyscallError::InvalidArgument)),
     }

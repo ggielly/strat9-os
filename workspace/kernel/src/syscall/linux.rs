@@ -130,6 +130,9 @@ pub fn dispatch(frame: &mut SyscallFrame) -> Result<u64, SyscallError> {
         nr::FLOCK => Ok(0),
         nr::FSYNC => vfs::sys_fsync(a1 as u32),
         nr::FDATASYNC => vfs::sys_fdatasync(a1 as u32),
+        nr::SPLICE => linux_splice(a1, a2, a3, a4, a5, a6),
+        nr::TEE => linux_tee(a1, a2, a3, a4),
+        nr::FALLOCATE => vfs::fallocate(a1 as u32, a2 as u32, a3, a4).map(|_| 0),
         nr::TRUNCATE => {
             let path = read_path(a1)?;
             let abs = vfs::resolve_and_check_path_for_current_task(&path, false, true, false)?;
@@ -314,6 +317,100 @@ pub fn dispatch(frame: &mut SyscallFrame) -> Result<u64, SyscallError> {
         nr::SCHED_SETAFFINITY => linux_sched_setaffinity(a1, a2, a3),
 
         _ => Err(SyscallError::NotImplemented),
+    }
+}
+
+fn read_user_u64(ptr: u64) -> Result<u64, SyscallError> {
+    if ptr == 0 {
+        return Err(SyscallError::Fault);
+    }
+    let raw = UserSliceRead::new(ptr, 8)?.read_to_vec()?;
+    if raw.len() != 8 {
+        return Err(SyscallError::Fault);
+    }
+    Ok(u64::from_le_bytes(raw[..8].try_into().unwrap()))
+}
+
+fn write_user_u64(ptr: u64, value: u64) -> Result<(), SyscallError> {
+    if ptr == 0 {
+        return Err(SyscallError::Fault);
+    }
+    let bytes = value.to_le_bytes();
+    if UserSliceWrite::new(ptr, 8)?.copy_from(&bytes) != 8 {
+        return Err(SyscallError::Fault);
+    }
+    Ok(())
+}
+
+fn linux_splice(
+    fd_in: u64,
+    off_in_ptr: u64,
+    fd_out: u64,
+    off_out_ptr: u64,
+    len: u64,
+    flags: u64,
+) -> Result<u64, SyscallError> {
+    let fd_in = u32::try_from(fd_in).map_err(|_| SyscallError::BadHandle)?;
+    let fd_out = u32::try_from(fd_out).map_err(|_| SyscallError::BadHandle)?;
+    let flags = u32::try_from(flags).map_err(|_| SyscallError::InvalidArgument)?;
+    let off_in = if off_in_ptr == 0 {
+        u64::MAX
+    } else {
+        read_user_u64(off_in_ptr)?
+    };
+    let off_out = if off_out_ptr == 0 {
+        u64::MAX
+    } else {
+        read_user_u64(off_out_ptr)?
+    };
+    let nonblock = flags & strat9_abi::linux::SPLICE_F_NONBLOCK != 0;
+    loop {
+        match vfs::splice(fd_in, fd_out, off_in, off_out, len as usize, flags) {
+            Ok(n) => {
+                if off_in_ptr != 0 {
+                    let next = off_in.checked_add(n).ok_or(SyscallError::InvalidArgument)?;
+                    write_user_u64(off_in_ptr, next)?;
+                }
+                if off_out_ptr != 0 {
+                    let next = off_out.checked_add(n).ok_or(SyscallError::InvalidArgument)?;
+                    write_user_u64(off_out_ptr, next)?;
+                }
+                return Ok(n);
+            }
+            Err(SyscallError::Again) if !nonblock => {
+                if has_pending_signals() {
+                    return Err(SyscallError::Interrupted);
+                }
+                crate::process::yield_task();
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn linux_tee(fd_in: u64, fd_out: u64, len: u64, flags: u64) -> Result<u64, SyscallError> {
+    let fd_in = u32::try_from(fd_in).map_err(|_| SyscallError::BadHandle)?;
+    let fd_out = u32::try_from(fd_out).map_err(|_| SyscallError::BadHandle)?;
+    let flags = u32::try_from(flags).map_err(|_| SyscallError::InvalidArgument)?;
+    let allowed = strat9_abi::linux::SPLICE_F_MOVE
+        | strat9_abi::linux::SPLICE_F_NONBLOCK
+        | strat9_abi::linux::SPLICE_F_MORE
+        | strat9_abi::linux::SPLICE_F_GIFT;
+    if flags & !allowed != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let nonblock = flags & strat9_abi::linux::SPLICE_F_NONBLOCK != 0;
+    loop {
+        match vfs::tee_fds(fd_in, fd_out, len as usize) {
+            Ok(n) => return Ok(n),
+            Err(SyscallError::Again) if !nonblock => {
+                if has_pending_signals() {
+                    return Err(SyscallError::Interrupted);
+                }
+                crate::process::yield_task();
+            }
+            Err(err) => return Err(err),
+        }
     }
 }
 
