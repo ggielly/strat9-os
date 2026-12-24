@@ -120,7 +120,7 @@ pub extern "C" fn _start() -> ! {
     );
 
     let mut cursor_visible = true;
-    let mut next_blink_ms = now_ms() + CURSOR_BLINK_MS;
+    let mut next_blink_ms = now_ms().saturating_add(CURSOR_BLINK_MS);
     let mut input = [0u8; 64];
 
     loop {
@@ -134,11 +134,11 @@ pub extern "C" fn _start() -> ! {
 
         // Cursor blink is the only periodic redraw source.
         let now = now_ms();
-        if now >= next_blink_ms {
+        if now >= next_blink_ms && next_blink_ms != u64::MAX {
             cursor_visible = !cursor_visible;
-            while next_blink_ms <= now {
-                next_blink_ms += CURSOR_BLINK_MS;
-            }
+            let steps = (now - next_blink_ms) / CURSOR_BLINK_MS + 1;
+            next_blink_ms = next_blink_ms
+                .saturating_add(steps.saturating_mul(CURSOR_BLINK_MS));
             dirty = true;
         }
 
@@ -174,7 +174,9 @@ fn now_ms() -> u64 {
         tv_nsec: 0,
     };
     if call::clock_gettime(strat9_syscall::CLOCK_MONOTONIC, &mut ts).is_ok() {
-        (ts.tv_sec.max(0) as u64) * 1000 + (ts.tv_nsec.max(0) as u64) / 1_000_000
+        (ts.tv_sec.max(0) as u64)
+            .saturating_mul(1000)
+            .saturating_add((ts.tv_nsec.max(0) as u64) / 1_000_000)
     } else {
         0
     }
