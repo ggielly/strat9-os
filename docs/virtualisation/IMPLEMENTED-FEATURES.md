@@ -38,6 +38,13 @@
 - **Affinité de vCPU** : `SYS_VMM_SET_AFFINITY` applique un masque CPU au task
   noyau qui porte le vCPU.
 
+- **XSAVE/AVX côté invité** : lorsque l'hôte expose XSAVE, OSXSAVE, AVX et
+  les composants XCR0 x87/SSE/AVX, la politique CPUID par défaut du monde
+  active `CPUID.1:ECX.{XSAVE,OSXSAVE,AVX}`, `CPUID.7:EBX.AVX2` si disponible,
+  et les feuilles `CPUID.0xD` cohérentes (XCR0=0x7, taille d'aire XSAVE,
+  composant AVX 256 o à l'offset 576). Le profil reste désactivé par défaut
+  dans les tests purs et les CPU hôtes sans AVX.
+
 ## Moteur de virtualisation — AMD-V
 
 - **VMCB clean bits** : les groupes stables (bases des cartes de permissions,
