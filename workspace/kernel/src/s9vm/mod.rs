@@ -54,6 +54,7 @@
 //! logs `virtualisation inactive`.
 
 pub mod acpi;
+pub mod ap_sched;
 pub mod apic;
 pub mod apicv;
 pub mod backend;
