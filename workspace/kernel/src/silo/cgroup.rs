@@ -83,7 +83,7 @@ impl CgroupLimits {
         Ok(())
     }
 
-    fn controllers_used(&self) -> u32 {
+    pub(crate) fn controllers_used(&self) -> u32 {
         let mut mask = 0;
         if self.mem_max != 0 {
             mask |= CONTROLLER_MEMORY;
@@ -294,19 +294,10 @@ impl CgroupTree {
             .collect())
     }
 
-    /// Computes effective limits by composing the root-to-leaf path.
-    pub fn effective_limits(&self, path: &str) -> Result<CgroupLimits, SyscallError> {
-        let index = self.find(path)?;
-        let mut chain = Vec::new();
-        let mut cur = Some(index);
-        while let Some(item) = cur {
-            chain.push(item);
-            cur = self.nodes[item].parent;
-        }
-        chain.reverse();
+    fn compose_limits(&self, chain: &[usize]) -> CgroupLimits {
         let mut effective = CgroupLimits::default();
         let mut cpu_pair: Option<(u64, u64)> = None;
-        for node_index in chain {
+        for &node_index in chain {
             let node = &self.nodes[node_index];
             let limits = node.limits;
             if limits.mem_max != 0 && (effective.mem_max == 0 || limits.mem_max < effective.mem_max)
@@ -338,6 +329,32 @@ impl CgroupTree {
             effective.cpu_quota_us = quota;
             effective.cpu_period_us = period;
         }
-        Ok(effective)
+        effective
+    }
+
+    /// Computes effective limits by composing the root-to-leaf path.
+    pub fn effective_limits(&self, path: &str) -> Result<CgroupLimits, SyscallError> {
+        let index = self.find(path)?;
+        let mut chain = Vec::new();
+        let mut cur = Some(index);
+        while let Some(item) = cur {
+            chain.push(item);
+            cur = self.nodes[item].parent;
+        }
+        chain.reverse();
+        Ok(self.compose_limits(&chain))
+    }
+
+    /// Effective limits inherited from ancestors only (excluding `path`).
+    pub fn effective_parent_limits(&self, path: &str) -> Result<CgroupLimits, SyscallError> {
+        let index = self.find(path)?;
+        let mut chain = Vec::new();
+        let mut cur = self.nodes[index].parent;
+        while let Some(item) = cur {
+            chain.push(item);
+            cur = self.nodes[item].parent;
+        }
+        chain.reverse();
+        Ok(self.compose_limits(&chain))
     }
 }
