@@ -162,6 +162,10 @@ pub struct SiloLaunch {
     pub gid_map_ptr: u64,
     /// Number of gid mapping descriptors in the array.
     pub gid_map_count: u64,
+    /// Optional NUL-terminated OCI `linux.cgroupsPath` string.
+    pub cgroups_path_ptr: u64,
+    /// Byte length of the cgroups path (including NUL).
+    pub cgroups_path_len: u64,
 }
 
 /// One OCI user-namespace id mapping `{containerID, hostID, size}`.

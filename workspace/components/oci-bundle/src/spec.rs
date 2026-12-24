@@ -116,6 +116,8 @@ pub struct OciSpec {
     pub uid_mappings: Vec<OciIdMap>,
     /// `linux.gidMappings` user-namespace id maps.
     pub gid_mappings: Vec<OciIdMap>,
+    /// `linux.cgroupsPath` normalized absolute cgroup path.
+    pub cgroups_path: Option<String>,
     /// `linux.resources` cgroup limits (memory/cpu/pids).
     pub resources: OciResources,
     /// `linux.seccomp` profile subset (default action + syscall rules).
@@ -450,6 +452,52 @@ fn parse_id_mappings(linux: &Value, key: &'static str) -> Result<Vec<OciIdMap>, 
     Ok(out)
 }
 
+fn normalize_cgroups_path(raw: &str) -> Result<String, OciError> {
+    if raw.is_empty() || raw.len() > 256 {
+        return Err(OciError::Invalid("invalid cgroupsPath"));
+    }
+    if raw
+        .bytes()
+        .any(|b| b == 0 || b < 0x20 || b == 0x7f)
+    {
+        return Err(OciError::Invalid("invalid cgroupsPath characters"));
+    }
+    let trimmed = raw.strip_prefix('/').unwrap_or(raw);
+    if trimmed.is_empty() {
+        return Ok(String::from("/"));
+    }
+    if trimmed.ends_with('/') || trimmed.contains("//") {
+        return Err(OciError::Invalid("invalid cgroupsPath separators"));
+    }
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    if segments.len() > 16 {
+        return Err(OciError::Invalid("cgroupsPath too deep"));
+    }
+    let mut out = String::new();
+    for segment in segments {
+        if segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || segment.len() > 64
+        {
+            return Err(OciError::Invalid("invalid cgroupsPath segment"));
+        }
+        out.push('/');
+        out.push_str(segment);
+    }
+    Ok(out)
+}
+
+fn parse_cgroups_path(linux: &Value) -> Result<Option<String>, OciError> {
+    let obj = linux
+        .as_object()
+        .ok_or(OciError::Invalid("linux must be an object"))?;
+    match opt_string(obj, "cgroupsPath")? {
+        None => Ok(None),
+        Some(raw) => Ok(Some(normalize_cgroups_path(&raw)?)),
+    }
+}
+
 fn parse_resources(linux: &Value) -> Result<OciResources, OciError> {
     let Some(obj) = linux.as_object() else {
         return Err(OciError::Invalid("linux must be an object"));
@@ -580,22 +628,25 @@ pub fn parse_config(bytes: &[u8]) -> Result<OciSpec, OciError> {
         None | Some(Value::Null) => BTreeMap::new(),
         Some(v) => parse_annotations(v)?,
     };
-    let (namespaces, uid_mappings, gid_mappings, resources, seccomp) = match obj.get("linux") {
-        None | Some(Value::Null) => (
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            OciResources::default(),
-            None,
-        ),
-        Some(v) => (
-            parse_namespaces(v)?,
-            parse_id_mappings(v, "uidMappings")?,
-            parse_id_mappings(v, "gidMappings")?,
-            parse_resources(v)?,
-            parse_seccomp(v)?,
-        ),
-    };
+    let (namespaces, uid_mappings, gid_mappings, resources, seccomp, cgroups_path) =
+        match obj.get("linux") {
+            None | Some(Value::Null) => (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                OciResources::default(),
+                None,
+                None,
+            ),
+            Some(v) => (
+                parse_namespaces(v)?,
+                parse_id_mappings(v, "uidMappings")?,
+                parse_id_mappings(v, "gidMappings")?,
+                parse_resources(v)?,
+                parse_seccomp(v)?,
+                parse_cgroups_path(v)?,
+            ),
+        };
 
     Ok(OciSpec {
         oci_version,
@@ -607,6 +658,7 @@ pub fn parse_config(bytes: &[u8]) -> Result<OciSpec, OciError> {
         namespaces,
         uid_mappings,
         gid_mappings,
+        cgroups_path,
         resources,
         seccomp,
         annotations,

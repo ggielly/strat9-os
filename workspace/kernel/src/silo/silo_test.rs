@@ -31,6 +31,10 @@
 //!    and pledge escalation rejection.
 
 use super::{
+    cgroup::{
+        CgroupLimits, CgroupTree, CONTROLLER_ALL, CONTROLLER_CPU, CONTROLLER_MEMORY,
+        CONTROLLER_PIDS,
+    },
     extract_strate_label, is_valid_label, map_container_to_host, map_host_to_container,
     normalize_unveil_path, pack_fault, path_rule_matches, sanitize_label, OctalMode, SiloConfig,
     SiloFaultReason, SiloId, SiloOutputBuf, SiloTier,
@@ -106,6 +110,143 @@ fn run_pure_suite() -> bool {
         "user namespace host->container id mapping",
         map_host_to_container(&id_map, 5005) == Some(1005)
             && map_host_to_container(&id_map, 9999).is_none(),
+        &mut passed,
+        &mut total,
+    );
+    // --- Cgroup hierarchy --------------------------------------------------
+    let mut cgroups = CgroupTree::new();
+    check(
+        "cgroup tree starts with root",
+        cgroups.node_count() == 1
+            && cgroups.controllers("/") == Ok(CONTROLLER_ALL)
+            && CgroupTree::normalize_path("parent/child").as_deref() == Ok("/parent/child"),
+        &mut passed,
+        &mut total,
+    );
+    check(
+        "cgroup path validation rejects traversal and empty segments",
+        CgroupTree::normalize_path("../x").is_err()
+            && CgroupTree::normalize_path("/a//b").is_err()
+            && CgroupTree::normalize_path("/a/").is_err(),
+        &mut passed,
+        &mut total,
+    );
+    let parent_ok = cgroups.ensure_path("/parent").is_ok();
+    let child_ok = cgroups.ensure_path("/parent/child").is_ok();
+    check(
+        "cgroup nested path creates parent and child",
+        parent_ok && child_ok && cgroups.node_count() == 3,
+        &mut passed,
+        &mut total,
+    );
+    let narrowed = cgroups
+        .set_controllers("/parent", CONTROLLER_MEMORY | CONTROLLER_CPU)
+        .is_ok();
+    check(
+        "cgroup controllers inherit downward",
+        narrowed
+            && cgroups.controllers("/parent") == Ok(CONTROLLER_MEMORY | CONTROLLER_CPU)
+            && cgroups.controllers("/parent/child") == Ok(CONTROLLER_MEMORY | CONTROLLER_CPU),
+        &mut passed,
+        &mut total,
+    );
+    check(
+        "cgroup child cannot widen parent controllers",
+        cgroups
+            .set_controllers("/parent/child", CONTROLLER_ALL)
+            .is_err()
+            && cgroups
+                .set_limits(
+                    "/parent/child",
+                    CgroupLimits {
+                        max_tasks: 4,
+                        ..CgroupLimits::default()
+                    },
+                )
+                .is_err(),
+        &mut passed,
+        &mut total,
+    );
+    let parent_limits = CgroupLimits {
+        mem_max: 1024,
+        cpu_shares: 128,
+        cpu_quota_us: 50_000,
+        cpu_period_us: 100_000,
+        max_tasks: 0,
+    };
+    let child_limits = CgroupLimits {
+        mem_max: 2048,
+        cpu_shares: 0,
+        cpu_quota_us: 100_000,
+        cpu_period_us: 100_000,
+        max_tasks: 0,
+    };
+    let limits_set = cgroups.set_limits("/parent", parent_limits).is_ok()
+        && cgroups.set_limits("/parent/child", child_limits).is_ok();
+    let effective = cgroups.effective_limits("/parent/child").ok();
+    check(
+        "cgroup limits inherit and clamp to most restrictive ancestor",
+        limits_set
+            && effective
+                == Some(CgroupLimits {
+                    mem_max: 1024,
+                    cpu_shares: 128,
+                    cpu_quota_us: 50_000,
+                    cpu_period_us: 100_000,
+                    max_tasks: 0,
+                }),
+        &mut passed,
+        &mut total,
+    );
+    let child_override = CgroupLimits {
+        mem_max: 512,
+        cpu_shares: 256,
+        cpu_quota_us: 20_000,
+        cpu_period_us: 100_000,
+        max_tasks: 0,
+    };
+    check(
+        "cgroup child limit can tighten inherited values",
+        cgroups.set_limits("/parent/child", child_override).is_ok()
+            && cgroups.effective_limits("/parent/child")
+                == Ok(CgroupLimits {
+                    mem_max: 512,
+                    cpu_shares: 256,
+                    cpu_quota_us: 20_000,
+                    cpu_period_us: 100_000,
+                    max_tasks: 0,
+                }),
+        &mut passed,
+        &mut total,
+    );
+    check(
+        "cgroup pids controller limit path works on root branch",
+        cgroups
+            .set_limits(
+                "/parent",
+                CgroupLimits {
+                    max_tasks: 4,
+                    ..CgroupLimits::default()
+                },
+            )
+            .is_err(),
+        &mut passed,
+        &mut total,
+    );
+    let pids_branch = cgroups.ensure_path("/pids").is_ok()
+        && cgroups
+            .set_limits(
+                "/pids",
+                CgroupLimits {
+                    max_tasks: 10,
+                    ..CgroupLimits::default()
+                },
+            )
+            .is_ok();
+    let pids_effective = cgroups.effective_limits("/pids").ok();
+    check(
+        "cgroup pids limit applies when controller enabled",
+        pids_branch && pids_effective.map(|l| l.max_tasks) == Some(10),
         &mut passed,
         &mut total,
     );
