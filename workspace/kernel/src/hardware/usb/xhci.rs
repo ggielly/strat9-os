@@ -245,9 +245,12 @@ struct EndpointContext {
 
 #[repr(C, packed)]
 struct InputControlContext {
+    /// Drop Context flags.
     d0: u32,
+    /// Add Context flags (bit0 slot, bit N = DCI N).
     d1: u32,
-    d2: [u32; 30],
+    /// Reserved (24 bytes) -> fixed 32-byte input control context.
+    d2: [u32; 6],
 }
 
 #[repr(C, packed)]
@@ -269,6 +272,8 @@ struct DeviceSlot {
     usb_address: u8,
     input_ctx: *mut InputContext,
     input_ctx_phys: u64,
+    output_ctx: *mut u8,
+    output_ctx_phys: u64,
     ep_transfer_rings: [*mut Trb; MAX_ENDPOINTS],
     ep_transfer_ring_phys: [u64; MAX_ENDPOINTS],
     ep_dequeue: [usize; MAX_ENDPOINTS],
@@ -290,6 +295,8 @@ impl DeviceSlot {
             usb_address: 0,
             input_ctx: core::ptr::null_mut(),
             input_ctx_phys: 0,
+            output_ctx: core::ptr::null_mut(),
+            output_ctx_phys: 0,
             ep_transfer_rings: [core::ptr::null_mut(); MAX_ENDPOINTS],
             ep_transfer_ring_phys: [0; MAX_ENDPOINTS],
             ep_dequeue: [0; MAX_ENDPOINTS],
@@ -700,6 +707,10 @@ impl XhciController {
         let frame = allocate_zeroed_frame().ok_or("Failed to allocate input context")?;
         let phys = frame.start_address.as_u64();
         let virt = phys_to_virt(phys) as *mut InputContext;
+        let out_frame = allocate_zeroed_frame().ok_or("Failed to allocate device context")?;
+        let out_phys = out_frame.start_address.as_u64();
+        let out_virt = phys_to_virt(out_phys) as *mut u8;
+        core::ptr::write_bytes(out_virt, 0, 4096);
 
         let idx = slot_id as usize;
         if idx >= self.device_slots.len() {
@@ -708,9 +719,15 @@ impl XhciController {
         let dev = self.device_slots[idx].as_mut().unwrap();
         dev.input_ctx = virt;
         dev.input_ctx_phys = phys;
+        dev.output_ctx = out_virt;
+        dev.output_ctx_phys = out_phys;
 
+        // DCBAA entry points to the output device context, never the input
+        // context (the controller writes contexts there).
         let dcbaa = self.device_ctx as *mut u64;
-        dcbaa.add(idx as usize).write_volatile(phys);
+        if idx < 256 {
+            dcbaa.add(idx).write_volatile(out_phys);
+        }
 
         Ok(())
     }
@@ -755,20 +772,19 @@ impl XhciController {
         if endpoint == 0 || endpoint as usize >= MAX_ENDPOINTS || slot_id == 0 {
             return;
         }
-        let dcbaa = self.device_ctx as *mut u64;
-        if dcbaa.is_null() || slot_id as usize >= 256 {
+        let idx = slot_id as usize;
+        let Some(Some(dev)) = self.device_slots.get(idx) else {
+            return;
+        };
+        let ctx = dev.input_ctx;
+        if ctx.is_null() {
             return;
         }
-        let ctx_addr = dcbaa.add(slot_id as usize).read_volatile() as *mut u8;
-        if ctx_addr.is_null() {
-            return;
-        }
+        // Input context EP contexts: DCI 1..31 at eps[DCI-1].
+        let ep_ctx = &mut (*ctx).eps[endpoint as usize - 1];
 
-        let ep_offset = 32 * (endpoint as usize - 1) + 32;
-        let ep_ctx = ctx_addr.add(ep_offset) as *mut EndpointContext;
-
-        let d0 = (ep_type & 0x7) << 3 | 0;
-        let d1 = (max_packet & 0x7FF) | (0 << 16);
+        let d0 = (ep_type & 0x7) << 3;
+        let d1 = max_packet & 0x7FF;
         let d2 = (tr_phys & 0xFFFFFFFF) as u32;
         let d3 = ((tr_phys >> 32) & 0xFFFFFFFF) as u32;
         let d4 = interval & 0xFF;
@@ -844,8 +860,13 @@ impl XhciController {
             self.alloc_input_context(slot_id)?;
             self.alloc_transfer_ring(slot_id, 1)?;
 
-            let slot_ctx = &mut (*self.device_slots[idx].as_ref().unwrap().input_ctx).slot;
-            slot_ctx.d0 = (1 << 27) | (slot_id as u32);
+            let input = &mut *self.device_slots[idx].as_ref().unwrap().input_ctx;
+            input.ctrl.d0 = 0;
+            // Slot Context (bit0) + EP0 (DCI 1, bit1).
+            input.ctrl.d1 = (1 << 0) | (1 << 1);
+            let slot_ctx = &mut input.slot;
+            // Root-hub device: route string 0, Context Entries = 1 (EP0).
+            slot_ctx.d0 = 1 << 27;
             slot_ctx.d1 = 0;
             slot_ctx.d2 = 0;
 
@@ -875,8 +896,11 @@ impl XhciController {
 
             let input_ctx_phys = self.device_slots[idx].as_ref().unwrap().input_ctx_phys;
 
-            let slot_ctx = &mut (*self.device_slots[idx].as_ref().unwrap().input_ctx).slot;
-            slot_ctx.d0 = (1 << 27) | (address as u32);
+            let input = &mut *self.device_slots[idx].as_ref().unwrap().input_ctx;
+            input.ctrl.d0 = 0;
+            input.ctrl.d1 = (1 << 0) | (1 << 1);
+            let slot_ctx = &mut input.slot;
+            slot_ctx.d0 = 1 << 27;
             slot_ctx.d1 = 0;
             slot_ctx.d2 = 0;
 
@@ -941,6 +965,16 @@ impl XhciController {
             );
 
             let input_ctx_phys = self.device_slots[idx].as_ref().unwrap().input_ctx_phys;
+            {
+                let input = &mut *self.device_slots[idx].as_ref().unwrap().input_ctx;
+                input.ctrl.d0 = 0;
+                // Add Slot Context plus the new endpoint's DCI context.
+                input.ctrl.d1 = (1 << 0) | (1u32 << endpoint);
+                let entries = (input.slot.d0 >> 27) & 0x1F;
+                if (endpoint as u32) > entries {
+                    input.slot.d0 = (input.slot.d0 & 0x07FF_FFFF) | ((endpoint as u32) << 27);
+                }
+            }
 
             self.cmd_ring_enqueue(Trb {
                 d0: (input_ctx_phys & 0xFFFFFFFF) as u32,
