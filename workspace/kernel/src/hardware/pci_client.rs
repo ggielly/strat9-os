@@ -112,6 +112,7 @@ impl ProbeCriteria {
 
 /// Opens read all.
 fn open_read_all(path: &str) -> Option<Vec<u8>> {
+    const MAX_FILE_BYTES: usize = 256 * 1024;
     let fd = vfs::open(path, OpenFlags::READ).ok()?;
     let mut out = Vec::new();
     let mut chunk = [0u8; 256];
@@ -125,6 +126,10 @@ fn open_read_all(path: &str) -> Option<Vec<u8>> {
         };
         if n == 0 {
             break;
+        }
+        if out.len().saturating_add(n) > MAX_FILE_BYTES {
+            let _ = vfs::close(fd);
+            return None;
         }
         out.extend_from_slice(&chunk[..n]);
     }
@@ -394,11 +399,20 @@ impl PciDevice {
         }
         let mut ptr = self.read_config_u8(config::CAPABILITIES_PTR);
         ptr &= 0xFC; // bits 0-1 are reserved
-        while ptr != 0 {
+        let mut steps = 0u32;
+        while ptr != 0 && steps < 48 {
+            steps += 1;
+            if ptr < 0x40 {
+                return None;
+            }
             if self.read_config_u8(ptr) == id {
                 return Some(ptr);
             }
-            ptr = self.read_config_u8(ptr + 1) & 0xFC;
+            let next = self.read_config_u8(ptr + 1) & 0xFC;
+            if next == ptr {
+                return None;
+            }
+            ptr = next;
         }
         None
     }

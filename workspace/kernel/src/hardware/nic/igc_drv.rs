@@ -43,6 +43,7 @@ pub struct KernelIgc {
     inner: SpinLock<E1000Nic>,
     mac: [u8; 6],
     sbdf: Sbdf,
+    dma: KernelDma,
 }
 
 impl NetworkDevice for KernelIgc {
@@ -66,7 +67,8 @@ impl NetworkDevice for KernelIgc {
     }
     fn poll(&self) {
         let mut nic = self.inner.lock();
-        nic.watchdog_tick(&KernelDma::for_sbdf(self.sbdf));
+        nic.check_link();
+        nic.watchdog_tick(&self.dma);
     }
 }
 
@@ -120,6 +122,7 @@ pub fn init() {
                 mac,
                 inner: SpinLock::new(nic),
                 sbdf,
+                dma: KernelDma::for_sbdf(sbdf),
             });
             register_device(dev);
         }

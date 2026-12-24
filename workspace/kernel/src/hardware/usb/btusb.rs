@@ -480,17 +480,24 @@ pub fn parse_hci_config(config: &[u8], total_len: usize) -> Option<HciEndpoints>
             }
             5 if length >= 7 => {
                 if let Some(candidate) = current.as_mut() {
+                    let addr = config[offset + 2];
+                    let max_packet =
+                        u16::from_le_bytes([config[offset + 4], config[offset + 5]]) & 0x7FF;
                     let endpoint = Endpoint {
-                        addr: config[offset + 2],
-                        max_packet: u16::from_le_bytes([config[offset + 4], config[offset + 5]]),
+                        addr,
+                        max_packet,
                         interval: config[offset + 6],
                     };
-                    let transfer_type = config[offset + 3] & 0x03;
-                    match (transfer_type, endpoint.is_in()) {
-                        (2, true) => candidate.bulk_in = endpoint,
-                        (2, false) => candidate.bulk_out = endpoint,
-                        (3, true) => candidate.intr_in = Some(endpoint),
-                        _ => {}
+                    // Ignore malformed endpoint descriptors (no endpoint
+                    // number or zero/oversized wMaxPacketSize).
+                    if addr & 0x0F != 0 && max_packet != 0 && max_packet <= 1024 {
+                        let transfer_type = config[offset + 3] & 0x03;
+                        match (transfer_type, endpoint.is_in()) {
+                            (2, true) => candidate.bulk_in = endpoint,
+                            (2, false) => candidate.bulk_out = endpoint,
+                            (3, true) => candidate.intr_in = Some(endpoint),
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -852,18 +859,6 @@ pub fn enumerate_device(
         return;
     }
 
-    // Arm the receive paths.
-    controller
-        .submit_interrupt_transfer(slot_id, hci.bulk_in.dci())
-        .ok();
-    if let Some(intr) = hci.intr_in {
-        if intr.dci() != hci.bulk_in.dci() {
-            controller
-                .submit_interrupt_transfer(slot_id, intr.dci())
-                .ok();
-        }
-    }
-
     {
         let mut state = STATE.lock();
         state.reset();
@@ -879,6 +874,18 @@ pub fn enumerate_device(
 
     BT_SLOT.store(slot_id, Ordering::Release);
     BULK_OUT_ADDR.store(hci.bulk_out.addr & 0x7F, Ordering::Release);
+
+    // Arm the receive paths only after the IRQ routing state is visible.
+    controller
+        .submit_interrupt_transfer(slot_id, hci.bulk_in.dci())
+        .ok();
+    if let Some(intr) = hci.intr_in {
+        if intr.dci() != hci.bulk_in.dci() {
+            controller
+                .submit_interrupt_transfer(slot_id, intr.dci())
+                .ok();
+        }
+    }
 
     log::info!(
         "[USB-BT] Attached vid={:04x} pid={:04x} slot={}",
@@ -1025,6 +1032,14 @@ pub fn on_transfer(slot_id: u8, ep_id: u8, data: &[u8]) {
 
     if append_reasm(&mut state, use_evt, data) {
         state.rx_dropped = state.rx_dropped.saturating_add(1);
+        // The partial packet cannot fit in the bounded reassembly buffer;
+        // discard it so subsequent transfers can resynchronise.
+        if use_evt {
+            state.evt_reasm_len = 0;
+        } else {
+            state.acl_reasm_len = 0;
+        }
+        return;
     }
 
     let mut packet = [0u8; 1100];
@@ -1086,6 +1101,10 @@ pub fn next_tx_packet(buf: &mut [u8]) -> Option<usize> {
             state.tx.pop();
             state.in_flight = Some(len);
             Some(len)
+        }
+        Err(RingError::Truncated) => {
+            // Caller buffer too small: leave the packet queued.
+            None
         }
         Err(_) => {
             // A queued packet that cannot be copied indicates a size bug in
