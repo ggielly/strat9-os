@@ -245,11 +245,18 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket/raw), `b
   `IORING_SETUP_IOPOLL` is software-emulated: completions are held and reaped
   on `io_uring_enter` with `IORING_ENTER_GETEVENTS` (no hardware polled block
   I/O). SQPOLL uses the task's kernel context rather than a dedicated polling
-  kthread, and `IORING_SETUP_SQ_AFF`/fixed-file/buffer opcode variants and
-  `IOSQE_IO_DRAIN` remain unsupported.
+  kthread; `IORING_SETUP_SQ_AFF` is validated (requires SQPOLL and an online
+  `sq_thread_cpu`, echoed in params) though no dedicated kthread is pinned.
+  Registered buffers support `IORING_OP_READ_FIXED`/`WRITE_FIXED` with bounds
+  checks against the registered iovec; registered files support
+  `IOSQE_FIXED_FILE`, sparse `-1` slots and `IORING_REGISTER_FILES_UPDATE`
+  (offset/reserved/fds struct, `-2` skip entries); `IOSQE_IO_DRAIN` inserts an
+  ordering barrier behind all earlier pending requests and blocks later ones
+  until the drain request completes.
 - **Known remaining gaps**: external network routing/interface
-  configuration inside network namespaces, and the remaining io_uring
-  advanced opcodes/fixed-buffer semantics listed above.
+  configuration inside network namespaces, and remaining io_uring advanced
+  opcodes (e.g. `IORING_OP_FILES_UPDATE`, splice/tee/fallocate) plus hardware
+  polled I/O and a dedicated SQPOLL kthread.
 
 ## Container namespace (per silo)
 
@@ -332,7 +339,9 @@ normal `[[silos.strates]]` binary.
   `openat2` (including `RESOLVE_BENEATH`), `io_uring` setup/enter/register
   with POLL_ADD/SENDMSG/RECVMSG/TIMEOUT/OPENAT/ACCEPT/CONNECT, `IOSQE_ASYNC`,
   linked `LINK_TIMEOUT` (expiry and early-cancel paths), SQPOLL auto-submit and
-  wakeup, IOPOLL `GETEVENTS` reaping, network-namespace TCP/UDP loopback
+  wakeup, IOPOLL `GETEVENTS` reaping, fixed buffer/file ops with
+  `IOSQE_FIXED_FILE` + `REGISTER_FILES_UPDATE`, `IOSQE_IO_DRAIN` barrier and
+  `SQ_AFF` validation, network-namespace TCP/UDP loopback
   (`bind`/`listen`/`connect`/`accept`/adopt and UDP datagrams),
   cgroup-namespace `/sys/fs/cgroup` reads, path-isolation checks and writable
   limit controls with parent-limit clamping plus `/proc/self/cgroup`,

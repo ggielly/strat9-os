@@ -227,6 +227,8 @@ pub mod io_uring {
     pub const IORING_OP_READV: u8 = 1;
     pub const IORING_OP_WRITEV: u8 = 2;
     pub const IORING_OP_FSYNC: u8 = 3;
+    pub const IORING_OP_READ_FIXED: u8 = 4;
+    pub const IORING_OP_WRITE_FIXED: u8 = 5;
     pub const IORING_OP_POLL_ADD: u8 = 6;
     pub const IORING_OP_POLL_REMOVE: u8 = 7;
     pub const IORING_OP_SENDMSG: u8 = 9;

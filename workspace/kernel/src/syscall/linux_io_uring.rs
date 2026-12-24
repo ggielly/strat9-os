@@ -105,6 +105,12 @@ fn open_placeholder() -> Result<u32, SyscallError> {
     vfs::open("/dev/null", OpenFlags::READ | OpenFlags::WRITE)
 }
 
+fn cpu_is_online(cpu: u32) -> bool {
+    let mut indices = [0usize; crate::arch::percpu::MAX_CPUS];
+    let count = crate::arch::percpu::online_cpu_indices(&mut indices);
+    indices[..count].iter().any(|index| *index as u32 == cpu)
+}
+
 /// SYS_IO_URING_SETUP(425): create an io_uring instance and return its fd.
 pub fn sys_setup(entries: u64, params_ptr: u64) -> Result<u64, SyscallError> {
     if params_ptr == 0 {
@@ -115,11 +121,17 @@ pub fn sys_setup(entries: u64, params_ptr: u64) -> Result<u64, SyscallError> {
     let setup_flags = read_u32(&in_raw, 8).ok_or(SyscallError::Fault)?;
     let sq_thread_cpu = read_u32(&in_raw, 12).ok_or(SyscallError::Fault)?;
     let raw_idle = read_u32(&in_raw, 16).ok_or(SyscallError::Fault)?;
-    let supported = uring::IORING_SETUP_IOPOLL | uring::IORING_SETUP_SQPOLL;
+    let supported = uring::IORING_SETUP_IOPOLL
+        | uring::IORING_SETUP_SQPOLL
+        | uring::IORING_SETUP_SQ_AFF;
     if setup_flags & !supported != 0 {
         return Err(SyscallError::InvalidArgument);
     }
     let sqpoll = setup_flags & uring::IORING_SETUP_SQPOLL != 0;
+    let sq_aff = setup_flags & uring::IORING_SETUP_SQ_AFF != 0;
+    if sq_aff && !sqpoll {
+        return Err(SyscallError::InvalidArgument);
+    }
     let sq_thread_idle = if sqpoll {
         if raw_idle == 0 {
             1000
@@ -129,7 +141,14 @@ pub fn sys_setup(entries: u64, params_ptr: u64) -> Result<u64, SyscallError> {
     } else {
         0
     };
-    let sq_thread_cpu = if sqpoll { sq_thread_cpu } else { 0 };
+    let sq_thread_cpu = if sqpoll && sq_aff {
+        if !cpu_is_online(sq_thread_cpu) {
+            return Err(SyscallError::InvalidArgument);
+        }
+        sq_thread_cpu
+    } else {
+        0
+    };
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     let ring = LinuxIoUring::create(
         task.pid,
@@ -419,9 +438,51 @@ fn parse_timeout_ns(ptr: u64) -> Result<u64, SyscallError> {
         .saturating_add(nsec as u64))
 }
 
-fn dispatch_one(sqe: &crate::async_io::ops::AsyncSqe) -> Attempt {
+fn fixed_buffer_valid(ring: &LinuxIoUring, sqe: &crate::async_io::ops::AsyncSqe) -> bool {
+    let buffers = ring.registered_buffers.lock();
+    let Some(&(base, len)) = buffers.get(sqe.buf_index as usize) else {
+        return false;
+    };
+    let Some(end) = sqe.addr.checked_add(sqe.len as u64) else {
+        return false;
+    };
+    let Some(buffer_end) = base.checked_add(len) else {
+        return false;
+    };
+    sqe.addr >= base && end <= buffer_end
+}
+
+fn dispatch_one(ring: &LinuxIoUring, sqe: &crate::async_io::ops::AsyncSqe) -> Attempt {
+    let mut effective = *sqe;
+    if effective.flags & uring::IOSQE_FIXED_FILE != 0 {
+        let fixed_fd = ring
+            .registered_files
+            .lock()
+            .get(effective.fd as usize)
+            .copied();
+        match fixed_fd {
+            Some(fd) if fd >= 0 => {
+                effective.fd = fd as u32;
+                effective.flags &= !uring::IOSQE_FIXED_FILE;
+            }
+            _ => return Attempt::Done(errno_i32(SyscallError::BadHandle)),
+        }
+    }
+    let sqe = &effective;
     match sqe.opcode {
         uring::IORING_OP_NOP => Attempt::Done(0),
+        uring::IORING_OP_READ_FIXED => {
+            if !fixed_buffer_valid(ring, sqe) {
+                return Attempt::Done(errno_i32(SyscallError::Fault));
+            }
+            do_rw(sqe, false)
+        }
+        uring::IORING_OP_WRITE_FIXED => {
+            if !fixed_buffer_valid(ring, sqe) {
+                return Attempt::Done(errno_i32(SyscallError::Fault));
+            }
+            do_rw(sqe, true)
+        }
         uring::IORING_OP_READ => do_rw(sqe, false),
         uring::IORING_OP_WRITE => do_rw(sqe, true),
         uring::IORING_OP_READV => do_rwv(sqe, false),
@@ -543,14 +604,14 @@ fn dispatch_one(sqe: &crate::async_io::ops::AsyncSqe) -> Attempt {
     }
 }
 
-fn try_pending(op: &PendingOp, now: u64) -> Attempt {
+fn try_pending(ring: &LinuxIoUring, op: &PendingOp, now: u64) -> Attempt {
     if op.sqe.opcode == uring::IORING_OP_TIMEOUT {
         return match op.deadline_ns {
             Some(deadline) if now >= deadline => Attempt::Done(ETIME),
             _ => Attempt::WouldBlock,
         };
     }
-    dispatch_one(&op.sqe)
+    dispatch_one(ring, &op.sqe)
 }
 
 fn retry_pending(ring: &LinuxIoUring, now: u64, cq: &mut CqWriter<'_>) {
@@ -564,16 +625,33 @@ fn retry_pending(ring: &LinuxIoUring, now: u64, cq: &mut CqWriter<'_>) {
     let mut remaining: Vec<PendingOp> = Vec::new();
     let mut i = 0usize;
     let mut chain_blocked = false;
+    let mut drain_blocked = false;
+    let mut earlier_pending = false;
     while i < ops.len() {
         let op = ops[i];
         i += 1;
         let has_link =
             op.sqe.flags & (uring::IOSQE_IO_LINK | uring::IOSQE_IO_HARDLINK) != 0;
+        let is_drain = op.sqe.flags & uring::IOSQE_IO_DRAIN != 0;
         if chain_blocked {
             remaining.push(op);
             if !has_link {
                 chain_blocked = false;
             }
+            earlier_pending = true;
+            if is_drain {
+                drain_blocked = true;
+            }
+            continue;
+        }
+        if drain_blocked {
+            remaining.push(op);
+            earlier_pending = true;
+            continue;
+        }
+        if is_drain && earlier_pending {
+            remaining.push(op);
+            drain_blocked = true;
             continue;
         }
         if let Some(link) = op.link_timeout {
@@ -594,10 +672,14 @@ fn retry_pending(ring: &LinuxIoUring, now: u64, cq: &mut CqWriter<'_>) {
                 continue;
             }
         }
-        match try_pending(&op, now) {
+        match try_pending(ring, &op, now) {
             Attempt::WouldBlock => {
                 remaining.push(op);
+                earlier_pending = true;
                 chain_blocked = has_link;
+                if is_drain {
+                    drain_blocked = true;
+                }
             }
             Attempt::Done(res) => {
                 let skip = op.sqe.flags & uring::IOSQE_CQE_SKIP_SUCCESS != 0 && res >= 0;
@@ -685,6 +767,8 @@ fn process_sqes(
     let mut prev_had_link = false;
     let mut prev_success = false;
     let mut prev_failed = false;
+    let had_prior_pending = ring.has_pending_ops();
+    let mut drain_blocked = false;
 
     for i in 0..available {
         let pos = sq_head.wrapping_add(i) & sq_mask;
@@ -698,6 +782,7 @@ fn process_sqes(
         let has_link =
             sqe.flags & (uring::IOSQE_IO_LINK | uring::IOSQE_IO_HARDLINK) != 0;
         let hardlink = sqe.flags & uring::IOSQE_IO_HARDLINK != 0;
+        let drain_flag = sqe.flags & uring::IOSQE_IO_DRAIN != 0;
 
         if cancel_next {
             if sqe.opcode == uring::IORING_OP_LINK_TIMEOUT {
@@ -710,6 +795,16 @@ fn process_sqes(
             prev_success = false;
             prev_failed = true;
             blocked_chain_prev = None;
+            continue;
+        }
+
+        if drain_blocked {
+            let idx = new_pending.len();
+            new_pending.push(empty_pending(sqe));
+            blocked_chain_prev = if has_link { Some(idx) } else { None };
+            prev_had_link = has_link;
+            prev_success = false;
+            prev_failed = false;
             continue;
         }
 
@@ -734,6 +829,20 @@ fn process_sqes(
             }
             let idx = new_pending.len();
             new_pending.push(empty_pending(sqe));
+            if drain_flag {
+                drain_blocked = true;
+            }
+            blocked_chain_prev = if has_link { Some(idx) } else { None };
+            prev_had_link = has_link;
+            prev_success = false;
+            prev_failed = false;
+            continue;
+        }
+
+        if drain_flag && (had_prior_pending || !new_pending.is_empty()) {
+            let idx = new_pending.len();
+            new_pending.push(empty_pending(sqe));
+            drain_blocked = true;
             blocked_chain_prev = if has_link { Some(idx) } else { None };
             prev_had_link = has_link;
             prev_success = false;
@@ -770,6 +879,9 @@ fn process_sqes(
                         let mut op = empty_pending(sqe);
                         op.deadline_ns = Some(now.saturating_add(ns));
                         new_pending.push(op);
+                        if drain_flag {
+                            drain_blocked = true;
+                        }
                         blocked_chain_prev = if has_link { Some(idx) } else { None };
                         prev_had_link = has_link;
                         prev_success = false;
@@ -828,15 +940,21 @@ fn process_sqes(
                 if defer {
                     let idx = new_pending.len();
                     new_pending.push(empty_pending(sqe));
+                    if drain_flag {
+                        drain_blocked = true;
+                    }
                     blocked_chain_prev = if has_link { Some(idx) } else { None };
                     prev_had_link = has_link;
                     prev_success = false;
                     prev_failed = false;
                 } else {
-                    match dispatch_one(&sqe) {
+                    match dispatch_one(ring, &sqe) {
                         Attempt::WouldBlock => {
                             let idx = new_pending.len();
                             new_pending.push(empty_pending(sqe));
+                            if drain_flag {
+                                drain_blocked = true;
+                            }
                             blocked_chain_prev = if has_link { Some(idx) } else { None };
                             prev_had_link = has_link;
                             prev_success = false;
@@ -1076,6 +1194,11 @@ pub fn sys_register(fd: u64, opcode: u64, arg: u64, nr_args: u64) -> Result<u64,
                 return Err(SyscallError::Fault);
             }
             let iovs = read_iovs(arg, nr_args)?;
+            for &(base, len) in &iovs {
+                if len != 0 && base.checked_add(len).is_none() {
+                    return Err(SyscallError::InvalidArgument);
+                }
+            }
             *ring.registered_buffers.lock() = iovs;
             Ok(0)
         }
@@ -1096,6 +1219,7 @@ pub fn sys_register(fd: u64, opcode: u64, arg: u64, nr_args: u64) -> Result<u64,
             if arg == 0 {
                 return Err(SyscallError::Fault);
             }
+            let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
             let mut files = Vec::new();
             files
                 .try_reserve(nr_args as usize)
@@ -1104,7 +1228,16 @@ pub fn sys_register(fd: u64, opcode: u64, arg: u64, nr_args: u64) -> Result<u64,
                 let p = arg.checked_add(i as u64 * 4).ok_or(SyscallError::Fault)?;
                 let raw = UserSliceRead::new(p, 4)?.read_to_vec()?;
                 let fd = i32::from_le_bytes(raw[0..4].try_into().unwrap());
-                files.push(fd);
+                if fd == -1 {
+                    files.push(-1);
+                } else if fd >= 0 {
+                    if !task.process.fd_table.lock().contains(fd as u32) {
+                        return Err(SyscallError::BadHandle);
+                    }
+                    files.push(fd);
+                } else {
+                    return Err(SyscallError::InvalidArgument);
+                }
             }
             *ring.registered_files.lock() = files;
             Ok(0)
@@ -1117,7 +1250,66 @@ pub fn sys_register(fd: u64, opcode: u64, arg: u64, nr_args: u64) -> Result<u64,
             ring.registered_files.lock().clear();
             Ok(0)
         }
-        6 => Ok(0), // IORING_REGISTER_FILES_UPDATE
+        6 => {
+            // IORING_REGISTER_FILES_UPDATE
+            if nr_args == 0 {
+                return Ok(0);
+            }
+            if arg == 0 {
+                return Err(SyscallError::Fault);
+            }
+            let raw = UserSliceRead::new(arg, 16)?.read_to_vec()?;
+            if raw.len() != 16 {
+                return Err(SyscallError::Fault);
+            }
+            let offset = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+            let resv = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+            let fds_ptr = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+            if resv != 0 {
+                return Err(SyscallError::InvalidArgument);
+            }
+            if fds_ptr == 0 {
+                return Err(SyscallError::Fault);
+            }
+            let end = (offset as usize)
+                .checked_add(nr_args as usize)
+                .ok_or(SyscallError::InvalidArgument)?;
+            if end > ring.registered_files.lock().len() {
+                return Err(SyscallError::InvalidArgument);
+            }
+            let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+            let mut updates = Vec::new();
+            updates
+                .try_reserve(nr_args as usize)
+                .map_err(|_| SyscallError::OutOfMemory)?;
+            for i in 0..nr_args {
+                let p = fds_ptr
+                    .checked_add(i as u64 * 4)
+                    .ok_or(SyscallError::Fault)?;
+                let raw = UserSliceRead::new(p, 4)?.read_to_vec()?;
+                let fd = i32::from_le_bytes(raw[0..4].try_into().unwrap());
+                if fd == -2 || fd == -1 {
+                    updates.push(fd);
+                } else if fd >= 0 {
+                    if !task.process.fd_table.lock().contains(fd as u32) {
+                        return Err(SyscallError::BadHandle);
+                    }
+                    updates.push(fd);
+                } else {
+                    return Err(SyscallError::InvalidArgument);
+                }
+            }
+            let mut files = ring.registered_files.lock();
+            if end > files.len() {
+                return Err(SyscallError::InvalidArgument);
+            }
+            for (i, fd) in updates.into_iter().enumerate() {
+                if fd != -2 {
+                    files[offset as usize + i] = fd;
+                }
+            }
+            Ok(0)
+        }
         _ => Err(SyscallError::NotImplemented),
     }
 }
