@@ -37,11 +37,16 @@ use alloc::vec::Vec;
 use strat9_abi::vmm::VmmRegs;
 
 use super::apic::{ApicSnapshot, LocalApic};
+use super::iommu::{
+    DeviceId, DomainId, IommuDomainSnapshot, IommuEntry, IommuModel, IommuSnapshot, LeafSize,
+    MAX_DOMAINS, MAX_DEVICES as IOMMU_MAX_DEVICES, MAX_ENTRIES_PER_DOMAIN,
+};
+use super::mmu::Perms;
 
 /// Stream magic (8 bytes).
 pub const MAGIC: [u8; 8] = *b"S9VMSNAP";
-/// Stream format version.
-pub const VERSION: u32 = 1;
+/// Stream format version (2 adds the complete IOMMU state).
+pub const VERSION: u32 = 2;
 /// Maximum vCPUs in one snapshot.
 pub const MAX_VCPUS: usize = 64;
 /// Maximum guest memory regions.
@@ -70,6 +75,8 @@ pub enum SnapshotError {
     BadChecksum,
     /// Count or length field exceeds its fixed bound.
     LimitExceeded,
+    /// An enum field (leaf size, permission mask, ...) is invalid.
+    InvalidValue,
     /// Bytes remain after the last record.
     TrailingBytes,
 }
@@ -116,6 +123,7 @@ pub struct WorldSnapshot {
     pub vcpus: Vec<VcpuSnapshot>,
     pub memory: Vec<MemoryRegion>,
     pub devices: Vec<DeviceState>,
+    pub iommu: IommuSnapshot,
 }
 
 impl Default for WorldSnapshot {
@@ -126,7 +134,7 @@ impl Default for WorldSnapshot {
 
 impl WorldSnapshot {
     /// Empty snapshot (no vCPU, memory or device).
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             name: Vec::new(),
             silo_id: 0,
@@ -134,6 +142,7 @@ impl WorldSnapshot {
             vcpus: Vec::new(),
             memory: Vec::new(),
             devices: Vec::new(),
+            iommu: IommuSnapshot::default(),
         }
     }
 
@@ -181,6 +190,7 @@ impl WorldSnapshot {
                 return Err(SnapshotError::LimitExceeded);
             }
         }
+        encode_iommu(&mut out, &self.iommu)?;
         if out.len() > MAX_SNAPSHOT_BYTES {
             return Err(SnapshotError::LimitExceeded);
         }
@@ -262,6 +272,7 @@ impl WorldSnapshot {
             let data = cursor.bytes(len)?.to_vec();
             devices.push(DeviceState { id, data });
         }
+        let iommu = decode_iommu(&mut cursor)?;
         if cursor.remaining() != 0 {
             return Err(SnapshotError::TrailingBytes);
         }
@@ -272,8 +283,141 @@ impl WorldSnapshot {
             vcpus,
             memory,
             devices,
+            iommu,
         })
     }
+}
+
+fn perms_to_bits(perms: Perms) -> u8 {
+    (u8::from(perms.read))
+        | (u8::from(perms.write) << 1)
+        | (u8::from(perms.execute) << 2)
+}
+
+fn perms_from_bits(bits: u8) -> Result<Perms, SnapshotError> {
+    if bits & !0x7 != 0 {
+        return Err(SnapshotError::InvalidValue);
+    }
+    Ok(Perms {
+        read: bits & 0x1 != 0,
+        write: bits & 0x2 != 0,
+        execute: bits & 0x4 != 0,
+    })
+}
+
+fn encode_iommu(out: &mut Vec<u8>, iommu: &IommuSnapshot) -> Result<(), SnapshotError> {
+    if iommu.domains.len() > MAX_DOMAINS
+        || iommu.devices.len() > IOMMU_MAX_DEVICES
+        || iommu.passthrough.len() > IOMMU_MAX_DEVICES
+    {
+        return Err(SnapshotError::LimitExceeded);
+    }
+    push_u32(out, iommu.domains.len() as u32);
+    for domain in &iommu.domains {
+        if domain.entries.len() > MAX_ENTRIES_PER_DOMAIN {
+            return Err(SnapshotError::LimitExceeded);
+        }
+        push_u32(out, domain.id.0);
+        push_u32(out, domain.entries.len() as u32);
+        for entry in &domain.entries {
+            push_u64(out, entry.gpa);
+            push_u64(out, entry.hpa);
+            out.push(match entry.size {
+                LeafSize::Page4K => 0,
+                LeafSize::Page2M => 1,
+            });
+            out.push(perms_to_bits(entry.perms));
+            if out.len() > MAX_SNAPSHOT_BYTES {
+                return Err(SnapshotError::LimitExceeded);
+            }
+        }
+    }
+    push_u32(out, iommu.devices.len() as u32);
+    for (device, domain) in &iommu.devices {
+        push_u32(out, device.0);
+        push_u32(out, domain.0);
+    }
+    push_u32(out, iommu.passthrough.len() as u32);
+    for (device, perms) in &iommu.passthrough {
+        push_u32(out, device.0);
+        out.push(perms_to_bits(*perms));
+    }
+    push_u32(out, iommu.next_domain_id);
+    push_u64(out, iommu.stats.mapped_pages);
+    push_u64(out, iommu.stats.unmapped_pages);
+    push_u64(out, iommu.stats.translations);
+    push_u64(out, iommu.stats.faults);
+    Ok(())
+}
+
+fn decode_iommu(cursor: &mut Cursor<'_>) -> Result<IommuSnapshot, SnapshotError> {
+    let domain_count = cursor.u32()? as usize;
+    if domain_count > MAX_DOMAINS {
+        return Err(SnapshotError::LimitExceeded);
+    }
+    let mut domains = Vec::with_capacity(domain_count);
+    for _ in 0..domain_count {
+        let id = DomainId(cursor.u32()?);
+        let entry_count = cursor.u32()? as usize;
+        if entry_count > MAX_ENTRIES_PER_DOMAIN {
+            return Err(SnapshotError::LimitExceeded);
+        }
+        let mut entries = Vec::with_capacity(entry_count);
+        for _ in 0..entry_count {
+            let gpa = cursor.u64()?;
+            let hpa = cursor.u64()?;
+            let size = match cursor.u8()? {
+                0 => LeafSize::Page4K,
+                1 => LeafSize::Page2M,
+                _ => return Err(SnapshotError::InvalidValue),
+            };
+            let perms = perms_from_bits(cursor.u8()?)?;
+            entries.push(IommuEntry {
+                gpa,
+                hpa,
+                size,
+                perms,
+            });
+        }
+        domains.push(IommuDomainSnapshot { id, entries });
+    }
+    let device_count = cursor.u32()? as usize;
+    if device_count > IOMMU_MAX_DEVICES {
+        return Err(SnapshotError::LimitExceeded);
+    }
+    let mut devices = Vec::with_capacity(device_count);
+    for _ in 0..device_count {
+        let device = DeviceId(cursor.u32()?);
+        let domain = DomainId(cursor.u32()?);
+        devices.push((device, domain));
+    }
+    let passthrough_count = cursor.u32()? as usize;
+    if passthrough_count > IOMMU_MAX_DEVICES {
+        return Err(SnapshotError::LimitExceeded);
+    }
+    let mut passthrough = Vec::with_capacity(passthrough_count);
+    for _ in 0..passthrough_count {
+        let device = DeviceId(cursor.u32()?);
+        let perms = perms_from_bits(cursor.u8()?)?;
+        passthrough.push((device, perms));
+    }
+    let next_domain_id = cursor.u32()?;
+    let stats = super::iommu::IommuStats {
+        mapped_pages: cursor.u64()?,
+        unmapped_pages: cursor.u64()?,
+        translations: cursor.u64()?,
+        faults: cursor.u64()?,
+    };
+    let snapshot = IommuSnapshot {
+        domains,
+        devices,
+        passthrough,
+        next_domain_id,
+        stats,
+    };
+    // Validate every invariant once so a malformed stream is rejected here.
+    IommuModel::from_snapshot(&snapshot).map_err(|_| SnapshotError::InvalidValue)?;
+    Ok(snapshot)
 }
 
 fn encode_vcpu(out: &mut Vec<u8>, vcpu: &VcpuSnapshot) {

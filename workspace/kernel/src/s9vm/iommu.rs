@@ -111,7 +111,7 @@ pub enum IommuError {
 }
 
 /// Identifier of an address space, allocated by [`IommuModel::create_domain`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DomainId(pub u32);
 
 impl DomainId {
@@ -330,6 +330,25 @@ impl Domain {
             None
         }
     }
+}
+
+/// Snapshot of one translation domain (identifier and ordered leaves).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IommuDomainSnapshot {
+    pub id: DomainId,
+    pub entries: Vec<IommuEntry>,
+}
+
+/// Complete serialisable state of an [`IommuModel`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IommuSnapshot {
+    pub domains: Vec<IommuDomainSnapshot>,
+    /// Context-table bindings `(device, domain)`.
+    pub devices: Vec<(DeviceId, DomainId)>,
+    /// Identity-passthrough devices with their permissions.
+    pub passthrough: Vec<(DeviceId, Perms)>,
+    pub next_domain_id: u32,
+    pub stats: IommuStats,
 }
 
 /// Software model of the device translation unit.
@@ -824,6 +843,104 @@ impl IommuModel {
     /// Cumulative diagnostics.
     pub const fn stats(&self) -> IommuStats {
         self.stats
+    }
+
+    /// Captures the complete state: domains and leaves, context-table
+    /// bindings, passthrough devices, identifier allocator and counters.
+    pub fn snapshot(&self) -> IommuSnapshot {
+        let domains = self
+            .domains
+            .iter()
+            .map(|(id, domain)| IommuDomainSnapshot {
+                id: *id,
+                entries: domain
+                    .leaves
+                    .iter()
+                    .map(|(gpa, leaf)| IommuEntry {
+                        gpa: *gpa,
+                        hpa: leaf.hpa,
+                        size: leaf.size,
+                        perms: leaf.perms,
+                    })
+                    .collect(),
+            })
+            .collect();
+        IommuSnapshot {
+            domains,
+            devices: self
+                .devices
+                .iter()
+                .map(|(device, domain)| (*device, *domain))
+                .collect(),
+            passthrough: self
+                .passthrough
+                .iter()
+                .map(|(device, perms)| (*device, *perms))
+                .collect(),
+            next_domain_id: self.next_domain_id,
+            stats: self.stats,
+        }
+    }
+
+    /// Rebuilds a model from a snapshot after validating every invariant
+    /// (bounds, alignment, non-overlap, domain/device consistency).
+    pub fn from_snapshot(snapshot: &IommuSnapshot) -> Result<Self, IommuError> {
+        if snapshot.domains.len() > MAX_DOMAINS {
+            return Err(IommuError::TooManyDomains);
+        }
+        if snapshot.devices.len() > MAX_DEVICES
+            || snapshot.devices.len() + snapshot.passthrough.len() > MAX_DEVICES
+        {
+            return Err(IommuError::QuotaExceeded);
+        }
+        let mut domains: BTreeMap<DomainId, Domain> = BTreeMap::new();
+        for domain_snapshot in &snapshot.domains {
+            if domains.contains_key(&domain_snapshot.id) {
+                return Err(IommuError::InvalidRange);
+            }
+            if domain_snapshot.entries.len() > MAX_ENTRIES_PER_DOMAIN {
+                return Err(IommuError::QuotaExceeded);
+            }
+            let mut domain = Domain::default();
+            for entry in &domain_snapshot.entries {
+                let size = entry.size.bytes();
+                if entry.gpa % size != 0 || entry.gpa.checked_add(size).map_or(true, |end| end > MAX_ADDRESS) {
+                    return Err(IommuError::InvalidRange);
+                }
+                if domain.conflicts(entry.gpa, entry.gpa + size) {
+                    return Err(IommuError::Overlap);
+                }
+                let leaf = Leaf::new(entry.hpa, entry.size, entry.perms)?;
+                domain.leaves.insert(entry.gpa, leaf);
+            }
+            domains.insert(domain_snapshot.id, domain);
+        }
+        let mut devices: BTreeMap<DeviceId, DomainId> = BTreeMap::new();
+        for &(device, domain) in &snapshot.devices {
+            if !domains.contains_key(&domain) {
+                return Err(IommuError::UnknownDomain);
+            }
+            if devices.contains_key(&device)
+                || snapshot.passthrough.iter().any(|(passthrough, _)| *passthrough == device)
+            {
+                return Err(IommuError::AlreadyBound);
+            }
+            devices.insert(device, domain);
+        }
+        let mut passthrough: BTreeMap<DeviceId, Perms> = BTreeMap::new();
+        for &(device, perms) in &snapshot.passthrough {
+            if devices.contains_key(&device) || passthrough.contains_key(&device) {
+                return Err(IommuError::AlreadyBound);
+            }
+            passthrough.insert(device, perms);
+        }
+        Ok(Self {
+            domains,
+            devices,
+            passthrough,
+            next_domain_id: snapshot.next_domain_id,
+            stats: snapshot.stats,
+        })
     }
 }
 

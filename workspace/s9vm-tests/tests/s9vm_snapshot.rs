@@ -8,10 +8,18 @@ extern crate alloc;
 
 #[path = "../../kernel/src/s9vm/apic.rs"]
 mod apic;
+#[path = "../../kernel/src/s9vm/iommu.rs"]
+mod iommu;
+#[path = "../../kernel/src/s9vm/mmu.rs"]
+mod mmu;
 #[path = "../../kernel/src/s9vm/snapshot.rs"]
 mod snapshot;
 
 use apic::{reg, LocalApic};
+use iommu::{
+    DeviceId, DomainId, IommuDomainSnapshot, IommuEntry, IommuSnapshot, IommuStats, LeafSize,
+};
+use mmu::Perms;
 use snapshot::{
     fnv1a, DeviceState, MemoryRegion, SnapshotError, VcpuSnapshot, WorldSnapshot, MAGIC,
     MAX_NAME, VERSION,
@@ -89,6 +97,38 @@ fn sample_snapshot() -> WorldSnapshot {
                 data: vec![1, 2, 3, 4],
             },
         ],
+        iommu: IommuSnapshot {
+            domains: vec![IommuDomainSnapshot {
+                id: DomainId(3),
+                entries: vec![
+                    IommuEntry {
+                        gpa: 0x1000,
+                        hpa: 0x20_0000,
+                        size: LeafSize::Page4K,
+                        perms: Perms::read_write(),
+                    },
+                    IommuEntry {
+                        gpa: 0x20_0000,
+                        hpa: 0x40_0000,
+                        size: LeafSize::Page2M,
+                        perms: Perms {
+                            read: true,
+                            write: false,
+                            execute: true,
+                        },
+                    },
+                ],
+            }],
+            devices: vec![(DeviceId(0x100), DomainId(3))],
+            passthrough: vec![(DeviceId(0x200), Perms::read_write())],
+            next_domain_id: 4,
+            stats: IommuStats {
+                mapped_pages: 513,
+                unmapped_pages: 2,
+                translations: 7,
+                faults: 1,
+            },
+        },
     }
 }
 
@@ -111,6 +151,12 @@ fn full_snapshot_roundtrips_all_state() {
     assert_eq!(decoded.memory[0].data.len(), 4096);
     assert_eq!(decoded.memory[0].data[0x123], 0x23);
     assert_eq!(decoded.devices[0].data, b"device-blob");
+    assert_eq!(decoded.iommu, snapshot.iommu);
+    assert_eq!(decoded.iommu.domains[0].entries[1].size, LeafSize::Page2M);
+    assert_eq!(decoded.iommu.passthrough, snapshot.iommu.passthrough);
+    // The decoded IOMMU snapshot rebuilds a working model.
+    let model = iommu::IommuModel::from_snapshot(&decoded.iommu).expect("valid iommu");
+    assert_eq!(model.snapshot(), snapshot.iommu);
     // Local APIC state and pending IPI survive restoration.
     let apic0 = decoded.vcpus[0].restore_apic();
     assert_eq!(apic0.apic_id(), 0);

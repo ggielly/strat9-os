@@ -312,6 +312,117 @@ impl VirtioNet {
         // RX completion raises USED_RING when a driver buffer is serviced.
     }
 
+    /// Serialises link state, counters and buffered frames.
+    pub fn snapshot_state(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.push(u8::from(self.link_up));
+        out.extend_from_slice(&self.frames_sent.to_le_bytes());
+        out.extend_from_slice(&self.frames_received.to_le_bytes());
+        out.extend_from_slice(&(self.output.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.output);
+        out.extend_from_slice(&(self.input.len() as u32).to_le_bytes());
+        for frame in &self.input {
+            out.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+            out.extend_from_slice(frame);
+        }
+        out.extend_from_slice(&(self.output_frames.len() as u32).to_le_bytes());
+        for frame in &self.output_frames {
+            out.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+            out.extend_from_slice(frame);
+        }
+        out
+    }
+
+    /// Restores the state produced by [`Self::snapshot_state`].
+    pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
+        if bytes.len() < 1 + 4 + 4 + 4 {
+            return false;
+        }
+        let link_up = bytes[0] != 0;
+        let frames_sent = u32::from_le_bytes(bytes[1..5].try_into().unwrap_or([0; 4]));
+        let frames_received = u32::from_le_bytes(bytes[5..9].try_into().unwrap_or([0; 4]));
+        let mut cursor = 9usize;
+        let output_len =
+            u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
+        cursor += 4;
+        if output_len > INPUT_BYTE_CAPACITY {
+            return false;
+        }
+        let Some(output_end) = cursor.checked_add(output_len) else {
+            return false;
+        };
+        if output_end + 4 > bytes.len() {
+            return false;
+        }
+        let output = bytes[cursor..output_end].to_vec();
+        cursor = output_end;
+        let input_count =
+            u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
+        cursor += 4;
+        if input_count > INPUT_CAPACITY {
+            return false;
+        }
+        let mut input = VecDeque::new();
+        let mut input_bytes = 0usize;
+        for _ in 0..input_count {
+            if cursor + 4 > bytes.len() {
+                return false;
+            }
+            let len =
+                u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
+            cursor += 4;
+            let Some(end) = cursor.checked_add(len) else {
+                return false;
+            };
+            if len > MAX_FRAME_SIZE || end > bytes.len() {
+                return false;
+            }
+            input_bytes = input_bytes.saturating_add(len);
+            if input_bytes > INPUT_BYTE_CAPACITY {
+                return false;
+            }
+            input.push_back(bytes[cursor..end].to_vec());
+            cursor = end;
+        }
+        if cursor + 4 > bytes.len() {
+            return false;
+        }
+        let output_count =
+            u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
+        cursor += 4;
+        if output_count > INPUT_CAPACITY {
+            return false;
+        }
+        let mut output_frames = VecDeque::new();
+        for _ in 0..output_count {
+            if cursor + 4 > bytes.len() {
+                return false;
+            }
+            let len =
+                u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
+            cursor += 4;
+            let Some(end) = cursor.checked_add(len) else {
+                return false;
+            };
+            if len > MAX_FRAME_SIZE || end > bytes.len() {
+                return false;
+            }
+            output_frames.push_back(bytes[cursor..end].to_vec());
+            cursor = end;
+        }
+        if cursor != bytes.len() {
+            return false;
+        }
+        self.link_up = link_up;
+        self.frames_sent = frames_sent;
+        self.frames_received = frames_received;
+        self.output = output;
+        self.input = input;
+        self.input_bytes = input_bytes;
+        self.output_frames = output_frames;
+        true
+    }
+
     /// Number of frames waiting for the driver.
     pub fn pending_frames(&self) -> usize {
         self.input.len()

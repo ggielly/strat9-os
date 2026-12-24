@@ -115,6 +115,8 @@
 //!
 //! This module is pure `core` code and is host-tested by `s9vm-tests`.
 
+use alloc::vec::Vec;
+
 use crate::rtc_math;
 
 /// I/O port selecting a CMOS register (and gating the NMI with bit 7).
@@ -598,6 +600,78 @@ impl CmosRtc {
     /// and a caller cannot force it.
     pub fn raise_status_c(&mut self, flags: u8) {
         self.status_c |= flags & status_c::EVENT_FLAGS;
+    }
+
+    /// Serialises the clock, status registers, accumulation state and CMOS RAM.
+    pub fn snapshot_state(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64 + REGISTER_COUNT);
+        out.push(self.index);
+        out.push(u8::from(self.nmi_disabled));
+        out.extend_from_slice(&self.unix_time.to_le_bytes());
+        match self.frozen {
+            Some(value) => {
+                out.push(1);
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+            None => {
+                out.push(0);
+                out.extend_from_slice(&0u64.to_le_bytes());
+            }
+        }
+        out.push(self.status_a);
+        out.push(self.status_b);
+        out.push(self.status_c);
+        out.extend_from_slice(&self.sub_second_remainder.to_le_bytes());
+        out.extend_from_slice(&self.periodic_accumulator.to_le_bytes());
+        out.push(u8::from(self.day_alarm_programmed));
+        out.extend_from_slice(&self.ram);
+        out
+    }
+
+    /// Restores the state produced by [`Self::snapshot_state`].
+    pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
+        let expected = 1 + 1 + 8 + 1 + 8 + 1 + 1 + 1 + 8 + 8 + 1 + REGISTER_COUNT;
+        if bytes.len() != expected {
+            return false;
+        }
+        let mut cursor = 0usize;
+        let index = bytes[cursor];
+        cursor += 1;
+        let nmi_disabled = bytes[cursor] != 0;
+        cursor += 1;
+        let unix_time = u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().unwrap_or([0; 8]));
+        cursor += 8;
+        let frozen_present = bytes[cursor] != 0;
+        cursor += 1;
+        let frozen_value =
+            u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().unwrap_or([0; 8]));
+        cursor += 8;
+        let status_a = bytes[cursor];
+        let status_b = bytes[cursor + 1];
+        let status_c = bytes[cursor + 2];
+        cursor += 3;
+        let sub_second_remainder =
+            u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().unwrap_or([0; 8]));
+        cursor += 8;
+        let periodic_accumulator =
+            u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().unwrap_or([0; 8]));
+        cursor += 8;
+        let day_alarm_programmed = bytes[cursor] != 0;
+        cursor += 1;
+        let mut ram = [0u8; REGISTER_COUNT];
+        ram.copy_from_slice(&bytes[cursor..cursor + REGISTER_COUNT]);
+        self.index = index;
+        self.nmi_disabled = nmi_disabled;
+        self.unix_time = unix_time;
+        self.frozen = frozen_present.then_some(frozen_value);
+        self.status_a = status_a;
+        self.status_b = status_b;
+        self.status_c = status_c;
+        self.sub_second_remainder = sub_second_remainder;
+        self.periodic_accumulator = periodic_accumulator;
+        self.day_alarm_programmed = day_alarm_programmed;
+        self.ram = ram;
+        true
     }
 
     /// Writes status register B, capturing or releasing the SET freeze.

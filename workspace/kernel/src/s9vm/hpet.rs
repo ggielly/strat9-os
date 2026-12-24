@@ -69,6 +69,8 @@
 //! integrator can copy it into the guest firmware tables.
 
 /// Guest physical base address of the HPET MMIO window.
+use alloc::vec::Vec;
+
 pub const BASE_GPA: u64 = 0xFED0_0000;
 /// Size of the HPET MMIO window, in bytes.
 pub const MMIO_SIZE: u32 = 0x400;
@@ -514,6 +516,61 @@ impl Hpet {
             }
         }
         self.isr & mask != 0
+    }
+
+    /// Serialises the counter, configuration, ISR and comparator timers.
+    pub fn snapshot_state(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + TIMER_COUNT * 23);
+        out.extend_from_slice(&self.config.to_le_bytes());
+        out.extend_from_slice(&self.isr.to_le_bytes());
+        out.extend_from_slice(&self.counter.to_le_bytes());
+        out.extend_from_slice(&self.frac_fs.to_le_bytes());
+        for timer in &self.timers {
+            out.extend_from_slice(&timer.config.to_le_bytes());
+            out.extend_from_slice(&timer.comparator.to_le_bytes());
+            out.extend_from_slice(&timer.period.to_le_bytes());
+            out.push(u8::from(timer.armed));
+            out.push(u8::from(timer.expired));
+        }
+        out
+    }
+
+    /// Restores the state produced by [`Self::snapshot_state`].
+    pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
+        let expected = 24 + TIMER_COUNT * 22;
+        if bytes.len() != expected {
+            return false;
+        }
+        let cfg = &bytes[..];
+        let mut cursor = 0usize;
+        let config = u32::from_le_bytes(cfg[cursor..cursor + 4].try_into().unwrap_or([0; 4]));
+        cursor += 4;
+        let isr = u32::from_le_bytes(cfg[cursor..cursor + 4].try_into().unwrap_or([0; 4]));
+        cursor += 4;
+        let counter = u64::from_le_bytes(cfg[cursor..cursor + 8].try_into().unwrap_or([0; 8]));
+        cursor += 8;
+        let frac_fs = u64::from_le_bytes(cfg[cursor..cursor + 8].try_into().unwrap_or([0; 8]));
+        cursor += 8;
+        let mut timers = [Timer::new(); TIMER_COUNT];
+        for timer in &mut timers {
+            timer.config =
+                u32::from_le_bytes(cfg[cursor..cursor + 4].try_into().unwrap_or([0; 4]));
+            cursor += 4;
+            timer.comparator =
+                u64::from_le_bytes(cfg[cursor..cursor + 8].try_into().unwrap_or([0; 8]));
+            cursor += 8;
+            timer.period = u64::from_le_bytes(cfg[cursor..cursor + 8].try_into().unwrap_or([0; 8]));
+            cursor += 8;
+            timer.armed = cfg[cursor] != 0;
+            timer.expired = cfg[cursor + 1] != 0;
+            cursor += 2;
+        }
+        self.config = config;
+        self.isr = isr;
+        self.counter = counter;
+        self.frac_fs = frac_fs;
+        self.timers = timers;
+        true
     }
 
     /// Encodes the 64-bit capabilities/ID register.

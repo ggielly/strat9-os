@@ -2804,11 +2804,25 @@ fn device_state_snapshot_roundtrips() {
     let mut devices = Devices::new();
     assert!(devices.blk.write_sector(0, b"SNAP-DEV"));
     devices.rng.mix_seed(0x1234_5678);
+    devices.console.push_input(b"console-in");
+    devices.net.push_frame(b"frame-bytes");
+    assert!(devices.hpet.write(
+        hpet::CONFIG,
+        4,
+        u64::from(hpet::CONFIG_ENABLE)
+    ));
+    devices.hpet.advance_ticks(123);
+    devices.rtc.set_unix_time(1_700_000_000);
     let snapshot = devices.snapshot_state();
     let mut restored = Devices::new();
     assert!(restored.restore_state(&snapshot));
     assert_eq!(restored.snapshot_state(), snapshot);
     assert_eq!(&restored.blk.disk()[..8], b"SNAP-DEV");
+    assert_eq!(restored.console.pending_input(), 10);
+    assert_eq!(restored.net.pending_frames(), 1);
+    assert_eq!(restored.hpet.counter(), devices.hpet.counter());
+    assert!(restored.hpet.enabled());
+    assert_eq!(restored.rtc.ram(0), devices.rtc.ram(0));
     assert!(!restored.restore_state(&snapshot[..snapshot.len() - 1]));
 }
 
