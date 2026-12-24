@@ -109,6 +109,7 @@ pub mod uart;
 pub mod vcpu;
 pub mod vga;
 pub mod virtio;
+pub mod virtio_balloon;
 pub mod virtio_blk;
 pub mod virtio_console;
 pub mod virtio_net;
