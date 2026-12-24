@@ -60,7 +60,7 @@ pub extern "C" fn mouse_task_main() -> ! {
             let mut mouse_events_seen = 0usize;
             while let Some(ev) = crate::arch::mouse::read_event() {
                 had_events = true;
-                scroll_delta += ev.dz as i32;
+                scroll_delta = scroll_delta.saturating_add(ev.dz as i32);
                 if ev.left && !prev_left {
                     left_pressed = true;
                 }

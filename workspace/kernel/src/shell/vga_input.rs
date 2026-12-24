@@ -247,7 +247,7 @@ fn apply_turn(
 
     for &cmd in cmds {
         match cmd {
-            InputCommand::Wheel(dz) => wheel_delta += dz,
+            InputCommand::Wheel(dz) => wheel_delta = wheel_delta.saturating_add(dz),
             InputCommand::Press(x, y) => press = Some((x, y)),
             InputCommand::Held(x, y) => held = Some((x, y)),
             InputCommand::Release => released = true,
@@ -256,7 +256,7 @@ fn apply_turn(
         }
     }
 
-    state.pending_scroll_delta += wheel_delta;
+    state.pending_scroll_delta = state.pending_scroll_delta.saturating_add(wheel_delta);
 
     if let Some((x, y)) = press {
         let (mx, my) = (x as usize, y as usize);
