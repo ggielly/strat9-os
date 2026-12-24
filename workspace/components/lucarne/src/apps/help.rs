@@ -247,7 +247,7 @@ fn lines_for(tab: usize, env: &AppEnv, max_w: u32) -> Vec<String> {
         2 => {
             push_wrapped(&mut out, "Applications", max_w);
             let apps = [
-                "Terminal - local echo terminal; no PTY or shell process",
+                "Terminal - local built-in shell over VFS; no PTY or external process",
                 "Widgets - theme widget and primitive gallery",
                 "Files - VFS file browser",
                 "Recycle Bin - session recycle bin for VFS files",
@@ -286,7 +286,7 @@ fn lines_for(tab: usize, env: &AppEnv, max_w: u32) -> Vec<String> {
             );
             push_wrapped(
                 &mut out,
-                "Terminal: local echo only; there is no PTY or shell process behind it.",
+                "Terminal: built-in local shell for VFS file and directory commands (help, ls, cat, write, rm, ...); no PTY or external process.",
                 max_w,
             );
             push_wrapped(
