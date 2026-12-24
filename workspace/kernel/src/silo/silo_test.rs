@@ -264,6 +264,12 @@ fn run_pure_suite() -> bool {
         &mut total,
     );
     check(
+        "network namespace routing/interfaces forward across configured namespaces",
+        crate::vfs::netns_scheme::selftest_netns_routing().is_ok(),
+        &mut passed,
+        &mut total,
+    );
+    check(
         "cgroup namespace view isolates paths and exposes limits",
         crate::vfs::cgroupfs::selftest_cgroup_view_isolation().is_ok(),
         &mut passed,
