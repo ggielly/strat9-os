@@ -84,7 +84,10 @@ impl VmaFlags {
         if !self.executable {
             flags |= PageTableFlags::NO_EXECUTE;
         }
-        if self.user_accessible {
+        // x86 cannot express read-disable with PRESENT set, so PROT_NONE
+        // (all access bits clear) must drop USER_ACCESSIBLE: the supervisor
+        // PTE then faults for Ring-3 access while remaining unmap-able.
+        if self.user_accessible && (self.readable || self.writable || self.executable) {
             flags |= PageTableFlags::USER_ACCESSIBLE;
         }
         flags

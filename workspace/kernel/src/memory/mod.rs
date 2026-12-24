@@ -328,7 +328,8 @@ pub(crate) fn allocate_phys_contiguous(
 ) -> Result<PhysFrame, AllocError> {
     match buddy::alloc(token, order) {
         Ok(frame) => {
-            CONTIGUOUS_ALLOC_PAGES.fetch_add(1usize << order, Ordering::Relaxed);
+            let pages = 1usize.checked_shl(order as u32).unwrap_or(0);
+            CONTIGUOUS_ALLOC_PAGES.fetch_add(pages, Ordering::Relaxed);
             Ok(frame)
         }
         Err(e) => {
@@ -357,7 +358,8 @@ pub fn free_frames(token: &IrqDisabledToken, frame: PhysFrame, order: u8) {
 /// DO NOT USE to free frames from [`allocate_frame`] : use [`free_frame`] instead.
 #[inline]
 pub(crate) fn free_phys_contiguous(token: &IrqDisabledToken, frame: PhysFrame, order: u8) {
-    CONTIGUOUS_FREE_PAGES.fetch_add(1usize << order, Ordering::Relaxed);
+    let pages = 1usize.checked_shl(order as u32).unwrap_or(0);
+    CONTIGUOUS_FREE_PAGES.fetch_add(pages, Ordering::Relaxed);
     buddy::free(token, frame, order);
 }
 
