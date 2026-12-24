@@ -126,10 +126,27 @@ pub fn open(path: &str, flags: OpenFlags) -> Result<u32, SyscallError> {
         open_result.size,
     ));
 
-    let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let fd = task.process.fd_table.lock().insert(open_file);
-
-    Ok(fd)
+    let task = match current_task_clone() {
+        Some(task) => task,
+        None => {
+            // Dropping the OpenFile performs the single scheme close.
+            drop(open_file);
+            return Err(SyscallError::PermissionDenied);
+        }
+    };
+    let inserted = task
+        .process
+        .fd_table
+        .lock()
+        .insert_with_flags_or_give_back(open_file, false);
+    match inserted {
+        Ok(fd) => Ok(fd),
+        Err((file, err)) => {
+            // Drop (and therefore scheme.close) outside the table lock.
+            drop(file);
+            Err(err)
+        }
+    }
 }
 
 /// Resolve `path` against the current task CWD and enforce silo path policy.
@@ -504,7 +521,7 @@ pub fn create_background_stdin() -> Arc<OpenFile> {
 /// Create a pipe, returning (read_fd, write_fd).
 pub fn pipe() -> Result<(u32, u32), SyscallError> {
     let pipe_scheme = get_pipe_scheme();
-    let (base_id, _pipe) = pipe_scheme.create_pipe();
+    let (base_id, _pipe) = pipe_scheme.try_create_pipe()?;
 
     let dyn_scheme: DynScheme = pipe_scheme as Arc<dyn Scheme>;
 
@@ -526,12 +543,39 @@ pub fn pipe() -> Result<(u32, u32), SyscallError> {
     ));
 
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let (read_fd, write_fd) = {
+    let (read_res, write_res) = {
         let mut fd_table = task.process.fd_table.lock();
-        (fd_table.insert(read_file), fd_table.insert(write_file))
+        (
+            fd_table.insert_with_flags_or_give_back(read_file, false),
+            fd_table.insert_with_flags_or_give_back(write_file, false),
+        )
     };
-
-    Ok((read_fd, write_fd))
+    match (read_res, write_res) {
+        (Ok(r), Ok(w)) => Ok((r, w)),
+        (read_res, write_res) => {
+            // Drop removed/failed OpenFiles outside the table lock so their
+            // scheme close can run safely.
+            let mut dropped: alloc::vec::Vec<Arc<OpenFile>> = alloc::vec::Vec::new();
+            match read_res {
+                Ok(r) => {
+                    if let Some(file) = task.process.fd_table.lock().remove(r).ok() {
+                        dropped.push(file);
+                    }
+                }
+                Err((file, _)) => dropped.push(file),
+            }
+            match write_res {
+                Ok(w) => {
+                    if let Some(file) = task.process.fd_table.lock().remove(w).ok() {
+                        dropped.push(file);
+                    }
+                }
+                Err((file, _)) => dropped.push(file),
+            }
+            drop(dropped);
+            Err(SyscallError::OutOfMemory)
+        }
+    }
 }
 
 /// Duplicate a file descriptor (POSIX dup).
@@ -652,6 +696,9 @@ pub fn sys_faccessat(
     } else {
         let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
         let dir_file = task.process.fd_table.lock().get(dir_fd as u32)?;
+        if !dir_file.flags().contains(FileFlags::DIRECTORY) {
+            return Err(SyscallError::NotADirectory);
+        }
         let dir_path = dir_file.path();
         resolve_path(&raw, dir_path)
     };
@@ -687,42 +734,27 @@ fn check_access_permissions(st: &FileStat, mode: u32) -> Result<(), SyscallError
     let file_gid = st.st_gid;
     let file_mode = st.st_mode;
 
-    let mut granted = 0u32;
-
-    // Owner permissions
-    if uid == file_uid {
-        if file_mode & 0o400 != 0 {
-            granted |= R_OK;
+    // POSIX access() selects exactly one permission class: owner if the
+    // real uid matches, else group if the real gid matches, else other.
+    // It must not OR classes together (otherwise "other" bits would widen
+    // the owner's rights).
+    let granted = if uid == 0 {
+        // Root may read/write; execute still requires at least one x bit.
+        let mut bits = R_OK | W_OK;
+        if file_mode & 0o111 != 0 {
+            bits |= X_OK;
         }
-        if file_mode & 0o200 != 0 {
-            granted |= W_OK;
-        }
-        if file_mode & 0o100 != 0 {
-            granted |= X_OK;
-        }
-    }
-    // Group permissions
-    if gid == file_gid {
-        if file_mode & 0o040 != 0 {
-            granted |= R_OK;
-        }
-        if file_mode & 0o020 != 0 {
-            granted |= W_OK;
-        }
-        if file_mode & 0o010 != 0 {
-            granted |= X_OK;
-        }
-    }
-    // Other permissions
-    if file_mode & 0o004 != 0 {
-        granted |= R_OK;
-    }
-    if file_mode & 0o002 != 0 {
-        granted |= W_OK;
-    }
-    if file_mode & 0o001 != 0 {
-        granted |= X_OK;
-    }
+        bits
+    } else if uid == file_uid {
+        ((file_mode >> 6) & 0o7) << 0
+    } else if gid == file_gid {
+        ((file_mode >> 3) & 0o7) << 0
+    } else {
+        (file_mode & 0o7) << 0
+    };
+    let granted = (if granted & 0o4 != 0 { R_OK } else { 0 })
+        | (if granted & 0o2 != 0 { W_OK } else { 0 })
+        | (if granted & 0o1 != 0 { X_OK } else { 0 });
 
     // Check that ALL requested bits are granted
     if mode & !granted != 0 {
@@ -814,27 +846,30 @@ pub fn sys_write(fd: u32, buf_ptr: u64, buf_len: u64) -> Result<u64, SyscallErro
     // Device frames must reach the scheme in one piece: copy the complete
     // user buffer and issue a single write instead of the 4 KiB chunk loop.
     if buf_len <= MAX_ATOMIC_DEVICE_WRITE {
-        if let Some(task) = current_task_clone() {
-            // SAFETY: syscall context; the fd table belongs to the current task.
-            if let Ok(file) = task.process.fd_table.lock().get(fd) {
-                let flags = file.flags();
-                if flags.contains(FileFlags::DEVICE) && flags.contains(FileFlags::CHUNK_WRITE) {
-                    let len = buf_len as usize;
-                    let user = UserSliceRead::new(buf_ptr, len)?;
-                    // Device frames can legitimately be large, but this is
-                    // still userspace-controlled: never let an unchecked
-                    // `vec![0; len]` abort the kernel on allocation failure.
-                    let mut kbuf = alloc::vec::Vec::new();
-                    kbuf.try_reserve_exact(len)
-                        .map_err(|_| SyscallError::OutOfMemory)?;
-                    kbuf.resize(len, 0);
-                    if user.copy_to(&mut kbuf) != len {
-                        return Err(SyscallError::Fault);
-                    }
-                    let n = write(fd, &kbuf)?;
-                    return Ok(n as u64);
-                }
+        let chunk_file = current_task_clone().and_then(|task| {
+            let file = task.process.fd_table.lock().get(fd).ok()?;
+            let flags = file.flags();
+            if flags.contains(FileFlags::DEVICE) && flags.contains(FileFlags::CHUNK_WRITE) {
+                Some(file)
+            } else {
+                None
             }
+        });
+        if let Some(file) = chunk_file {
+            let len = buf_len as usize;
+            let user = UserSliceRead::new(buf_ptr, len)?;
+            // Device frames can legitimately be large, but this is
+            // still userspace-controlled: never let an unchecked
+            // `vec![0; len]` abort the kernel on allocation failure.
+            let mut kbuf = alloc::vec::Vec::new();
+            kbuf.try_reserve_exact(len)
+                .map_err(|_| SyscallError::OutOfMemory)?;
+            kbuf.resize(len, 0);
+            if user.copy_to(&mut kbuf) != len {
+                return Err(SyscallError::Fault);
+            }
+            let n = file.write(&kbuf)?;
+            return Ok(n as u64);
         }
     }
 
@@ -915,9 +950,10 @@ pub fn sys_getdents(fd: u32, buf_ptr: u64, buf_len: u64) -> Result<u64, SyscallE
         let name_len = core::cmp::min(name_bytes.len(), 255) as u16;
         let entry_size = DirentHeader::SIZE + name_len as usize + 1;
 
-        if offset + entry_size > buf_size {
-            break;
-        }
+        let end = match offset.checked_add(entry_size) {
+            Some(end) if end <= buf_size => end,
+            _ => break,
+        };
 
         let user = UserSliceWrite::new(
             buf_ptr
@@ -934,7 +970,7 @@ pub fn sys_getdents(fd: u32, buf_ptr: u64, buf_len: u64) -> Result<u64, SyscallE
         kbuf[12 + name_len as usize] = 0;
         user.copy_from(&kbuf[..entry_size]);
 
-        offset += entry_size;
+        offset = end;
     }
 
     Ok(offset as u64)
@@ -1095,10 +1131,16 @@ pub fn sys_chdir(path_ptr: u64, path_len: u64) -> Result<u64, SyscallError> {
 /// SYS_FCHDIR (441): Change cwd using an open file descriptor.
 pub fn sys_fchdir(fd: u32) -> Result<u64, SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let path = {
+    let (is_dir, path) = {
         let file = task.process.fd_table.lock().get(fd)?;
-        alloc::string::String::from(file.path())
+        (
+            file.flags().contains(FileFlags::DIRECTORY),
+            alloc::string::String::from(file.path()),
+        )
     };
+    if !is_dir {
+        return Err(SyscallError::NotADirectory);
+    }
     *task.process.cwd.lock() = path;
     Ok(0)
 }
@@ -1144,6 +1186,10 @@ pub fn sys_umask(mask: u64) -> Result<u64, SyscallError> {
 /// SYS_UNLINK (445): Remove a file.
 pub fn sys_unlink(path_ptr: u64, path_len: u64) -> Result<u64, SyscallError> {
     let abs = resolve_for_syscall(path_ptr, path_len, false, true, false)?;
+    let st = stat_path(&abs)?;
+    if st.st_mode & 0o170000 == 0o040000 {
+        return Err(SyscallError::IsADirectory);
+    }
     unlink(&abs)?;
     Ok(0)
 }
@@ -1333,7 +1379,10 @@ pub fn sys_pread(fd: u32, buf_ptr: u64, buf_len: u64, offset: u64) -> Result<u64
         )?;
         user.copy_from(&kbuf[..n]);
         total += n;
-        off += n as u64;
+        match off.checked_add(n as u64) {
+            Some(next) => off = next,
+            None => break,
+        }
         if n < to_read {
             break;
         }
@@ -1362,7 +1411,10 @@ pub fn sys_pwrite(fd: u32, buf_ptr: u64, buf_len: u64, offset: u64) -> Result<u6
         user.copy_to(&mut kbuf[..to_write]);
         let n = file.pwrite(off, &kbuf[..to_write])?;
         total += n;
-        off += n as u64;
+        match off.checked_add(n as u64) {
+            Some(next) => off = next,
+            None => break,
+        }
         if n < to_write {
             break;
         }

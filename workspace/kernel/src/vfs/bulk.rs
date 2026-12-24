@@ -74,10 +74,16 @@ impl BulkHandle {
         let size = pages.checked_mul(4096).ok_or("bulk ring size overflow")?;
 
         let server_space = server.process.address_space_arc();
-        let base = server_space
+        let base = match server_space
             .find_free_vma_range(crate::kaslr::mmap_base(), pages, VmaPageSize::Small)
-            .ok_or("no VMA for bulk ring")?;
-        server_space
+        {
+            Some(base) => base,
+            None => {
+                let _ = shared_ring::destroy_ring(ring_id);
+                return Err("no VMA for bulk ring");
+            }
+        };
+        if server_space
             .map_shared_frames_with_cap_ids(
                 base,
                 &frames,
@@ -90,7 +96,11 @@ impl BulkHandle {
                 },
                 VmaType::Anonymous,
             )
-            .map_err(|_| "bulk ring map failed")?;
+            .is_err()
+        {
+            let _ = shared_ring::destroy_ring(ring_id);
+            return Err("bulk ring map failed");
+        }
 
         let vas = frames
             .iter()
