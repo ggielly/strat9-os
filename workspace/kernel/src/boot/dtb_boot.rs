@@ -96,23 +96,9 @@ static mut KERNEL_ELF_SIZE: u64 = 0;
 pub fn kernel_elf_bytes() -> Option<&'static [u8]> {
     let base = unsafe { KERNEL_ELF_BASE };
     let size = unsafe { KERNEL_ELF_SIZE };
-    if base == 0 || size == 0 || size > isize::MAX as u64 {
-        return None;
-    }
-    let size = usize::try_from(size).ok()?;
-    let virt_base = base.checked_add(crate::memory::hhdm_offset())?;
-    let virt_last = virt_base.checked_add(size as u64 - 1)?;
-    if !canonical_virtual(virt_base)
-        || !canonical_virtual(virt_last)
-        || (virt_base >> 47) != (virt_last >> 47)
-    {
-        return None;
-    }
+    let (virt_base, size) =
+        super::entry::kernel_elf_window(base, size, crate::memory::hhdm_offset())?;
     Some(unsafe { core::slice::from_raw_parts(virt_base as *const u8, size) })
-}
-
-fn canonical_virtual(address: u64) -> bool {
-    address < (1 << 47) || address >= 0xFFFF_8000_0000_0000
 }
 
 /// Enable SSE (OSFXSR, OSXMMEXCPT) and FPU (NE) in CR0/CR4.
@@ -233,7 +219,7 @@ pub unsafe extern "C" fn kmain(args_ptr: u64) -> ! {
         early_print(b"\r\n");
         hlt_loop();
     }
-    if args.abi_version != strat9_abi::boot::STRAT9_BOOT_ABI_VERSION {
+    if super::entry::validate_abi_version(args.abi_version).is_err() {
         // Validate the layout version before consuming any pointer field whose
         // offset/meaning depends on it (cmdline_ptr is read next).
         early_print(b"[kmain] ERROR: Unsupported boot ABI version\r\n");
