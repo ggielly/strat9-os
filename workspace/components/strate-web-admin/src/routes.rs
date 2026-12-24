@@ -25,7 +25,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use picoserve::{
     extract::FromRequestParts,
     request::RequestParts,
-    response::Response,
+    response::{Response, StatusCode},
     routing::{get, parse_path_segment, post},
 };
 
@@ -122,7 +122,7 @@ fn allow_mutation_now() -> bool {
 struct AdminAuth;
 
 impl<'r, State> FromRequestParts<'r, State> for AdminAuth {
-    type Rejection = String;
+    type Rejection = (StatusCode, JsonContent);
 
     /// Builds a value from request parts.
     async fn from_request_parts(
@@ -131,8 +131,11 @@ impl<'r, State> FromRequestParts<'r, State> for AdminAuth {
     ) -> Result<Self, Self::Rejection> {
         let expected = admin_token();
         if expected.is_empty() {
-            return Err(String::from(
-                r#"{"killed":false,"error":"admin token not configured"}"#,
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                JsonContent(String::from(
+                    r#"{"killed":false,"error":"admin token not configured"}"#,
+                )),
             ));
         }
         let provided = request_parts
@@ -141,11 +144,15 @@ impl<'r, State> FromRequestParts<'r, State> for AdminAuth {
             .and_then(|v| v.as_str().ok())
             .unwrap_or("");
         let candidate = provided.strip_prefix("Bearer ").unwrap_or(provided);
-        let ok = ct_eq(candidate.as_bytes(), expected.as_bytes());
-        if ok {
+        if ct_eq(candidate.as_bytes(), expected.as_bytes()) {
             Ok(Self)
         } else {
-            Err(String::from(r#"{"killed":false,"error":"unauthorized"}"#))
+            Err((
+                StatusCode::UNAUTHORIZED,
+                JsonContent(String::from(
+                    r#"{"killed":false,"error":"unauthorized"}"#,
+                )),
+            ))
         }
     }
 }
