@@ -91,7 +91,7 @@ fn scheme_read(path: &str, buf: &mut [u8]) -> Result<usize, ()> {
         let _ = call::close(fd as usize);
     })?;
     let _ = call::close(fd as usize);
-    Ok(n)
+    Ok(n.min(buf.len()))
 }
 
 /// Implements sleep ms.

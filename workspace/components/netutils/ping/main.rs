@@ -154,7 +154,10 @@ fn scheme_write_fd(fd: usize, data: &[u8]) -> Result<usize, ()> {
 
 /// Read from an open scheme fd, return bytes read.
 fn scheme_read_fd(fd: usize, buf: &mut [u8]) -> Result<usize, ()> {
-    call::read(fd, buf).map_err(|_| ())
+    match call::read(fd, buf) {
+        Ok(n) if n <= buf.len() => Ok(n),
+        _ => Err(()),
+    }
 }
 
 /// Close a scheme fd.
@@ -293,7 +296,10 @@ fn print_usage() {
 }
 
 fn copy_target(dst: &mut [u8; 64], value: &str) -> usize {
-    let len = value.len().min(dst.len() - 1);
+    let mut len = value.len().min(dst.len() - 1);
+    while len > 0 && !value.is_char_boundary(len) {
+        len -= 1;
+    }
     dst[..len].copy_from_slice(&value.as_bytes()[..len]);
     len
 }
@@ -344,18 +350,38 @@ struct PingArgs {
     family: Option<AddressFamily>,
 }
 
-/// Convert a null-terminated C string pointer to a `&'static str`.
+/// Maximum bytes scanned for one argv string (prevents unbounded scans on a
+/// malformed or unterminated argument vector).
+const ARG_MAX_BYTES: usize = 512;
+/// Maximum argv entries parsed from the initial stack.
+const ARG_MAX_COUNT: usize = 64;
+
+/// Convert a null-terminated C string pointer to a UTF-8 `&'static str`.
 ///
 /// # Safety
-/// `ptr` must point to a valid null-terminated byte sequence that remains
-/// valid for the lifetime of the process (true for argv pointers on the
-/// initial user stack).
-unsafe fn cstr_to_str(ptr: *const u8) -> &'static str {
+/// `ptr` must point to a readable byte sequence that remains valid for the
+/// lifetime of the process (true for argv pointers on the initial user stack).
+/// Returns `None` when the string is not NUL-terminated within
+/// [`ARG_MAX_BYTES`] or is not valid UTF-8.
+unsafe fn cstr_to_str(ptr: *const u8) -> Option<&'static str> {
     let mut len = 0usize;
-    while *ptr.add(len) != 0 {
+    while len < ARG_MAX_BYTES {
+        if *ptr.add(len) == 0 {
+            let bytes = core::slice::from_raw_parts(ptr, len);
+            return core::str::from_utf8(bytes).ok();
+        }
         len += 1;
     }
-    core::str::from_utf8_unchecked(core::slice::from_raw_parts(ptr, len))
+    None
+}
+
+fn arg_at(argv: *const *const u8, index: usize) -> Option<&'static str> {
+    unsafe { cstr_to_str(*argv.add(index)) }
+}
+
+fn usage_error_exit() -> ! {
+    print_usage();
+    call::exit(1)
 }
 
 /// Parse an ASCII decimal string into a `u32`.
@@ -389,7 +415,10 @@ fn parse_args_from_stack(argc: usize, argv: *const *const u8) -> PingArgs {
 
     let mut i = 1usize;
     while i < argc {
-        let arg = unsafe { cstr_to_str(*argv.add(i)) };
+        let Some(arg) = arg_at(argv, i) else {
+            log("ping: invalid argument string\n");
+            usage_error_exit();
+        };
         match arg {
             "-h" | "--help" => {
                 print_usage();
@@ -405,10 +434,12 @@ fn parse_args_from_stack(argc: usize, argv: *const *const u8) -> PingArgs {
                 i += 1;
                 if i >= argc {
                     log("ping: missing value for -c\n");
-                    print_usage();
-                    call::exit(1);
+                    usage_error_exit();
                 }
-                let count_arg = unsafe { cstr_to_str(*argv.add(i)) };
+                let Some(count_arg) = arg_at(argv, i) else {
+                    log("ping: invalid argument string\n");
+                    usage_error_exit();
+                };
                 let Some(parsed) = str_to_u32(count_arg) else {
                     log("ping: invalid count: ");
                     log(count_arg);
@@ -455,8 +486,7 @@ fn parse_args_from_stack(argc: usize, argv: *const *const u8) -> PingArgs {
             Some(len) => len,
             None => {
                 log("ping: no target specified and no default gateway configured\n");
-                print_usage();
-                call::exit(1);
+                usage_error_exit();
             }
         };
     }
@@ -501,9 +531,19 @@ pub unsafe extern "C" fn _start() -> ! {
 /// has run, so `*initial_sp` == argc and `*(initial_sp + 1)` == argv[0].
 extern "C" fn start_impl(initial_sp: *const u64) -> ! {
     let argc = unsafe { *initial_sp } as usize;
+    if argc > ARG_MAX_COUNT {
+        log("ping: too many arguments\n");
+        call::exit(1);
+    }
     let argv = unsafe { initial_sp.add(1) as *const *const u8 };
     let args = parse_args_from_stack(argc, argv);
-    let raw_target = unsafe { core::str::from_utf8_unchecked(&args.target[..args.target_len]) };
+    let raw_target = match core::str::from_utf8(&args.target[..args.target_len]) {
+        Ok(target) => target,
+        Err(_) => {
+            log("ping: invalid target\n");
+            call::exit(1);
+        }
+    };
     let mut resolved_buf = [0u8; 64];
     let target = match resolve_target(raw_target, args.family, &mut resolved_buf) {
         Ok(target) => target,
@@ -577,15 +617,18 @@ extern "C" fn start_impl(initial_sp: *const u64) -> ! {
         // Build the request payload: only the sequence number is consumed.
         let req_bytes = (seq as u16).to_le_bytes();
 
+        const MAX_TRIES: u32 = (PING_TIMEOUT_MS / POLL_INTERVAL_MS) as u32;
         let mut wrote = false;
         let write_deadline_ns = clock_ns().saturating_add(PING_TIMEOUT_MS * 1_000_000);
-        while clock_ns() < write_deadline_ns {
+        let mut write_tries = 0u32;
+        while clock_ns() < write_deadline_ns && write_tries < MAX_TRIES {
             log("[pt] wr ");
             if scheme_write_fd(fd, &req_bytes).is_ok() {
                 wrote = true;
                 log("ok\n");
                 break;
             }
+            write_tries += 1;
             log(".");
             // NOTE: do NOT read-drain here : with a persistent FD, a drain
             // would consume replies from previously sent pings, losing them.
@@ -604,7 +647,15 @@ extern "C" fn start_impl(initial_sp: *const u64) -> ! {
         log("[pt] rd ");
         let mut got_reply = false;
         let read_deadline_ns = clock_ns().saturating_add(PING_TIMEOUT_MS * 1_000_000);
-        while clock_ns() < read_deadline_ns {
+        let mut read_tries = 0u32;
+        // Stale replies consume queue entries but do not delay the next clock
+        // check; cap total loop iterations so a dead clock cannot spin forever.
+        let mut loop_guard = 0u32;
+        while clock_ns() < read_deadline_ns
+            && read_tries < MAX_TRIES
+            && loop_guard < MAX_TRIES * 4
+        {
+            loop_guard += 1;
             let mut reply_buf = [0u8; 64];
             match scheme_read_fd(fd, &mut reply_buf) {
                 Ok(n) if n >= 10 => {
@@ -639,10 +690,12 @@ extern "C" fn start_impl(initial_sp: *const u64) -> ! {
                     break;
                 }
                 Ok(0) => {
+                    read_tries += 1;
                     log(".");
                     sleep_ms(POLL_INTERVAL_MS);
                 }
                 _ => {
+                    read_tries += 1;
                     log("x");
                     sleep_ms(POLL_INTERVAL_MS);
                 }

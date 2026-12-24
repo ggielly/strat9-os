@@ -72,6 +72,7 @@ fn network_configured() -> bool {
     if n == 0 {
         return false;
     }
+    let n = n.min(buf.len());
     let s = core::str::from_utf8(&buf[..n]).unwrap_or("").trim();
     if s.is_empty() {
         return false;
@@ -169,6 +170,7 @@ pub extern "C" fn _start() -> ! {
                     sess.send_negotiation(&mut out);
                     sess.send_banner(&mut out);
                 }
+                let n = n.min(buf.len());
                 if !sess.feed(&mut out, &buf[..n]) {
                     log("[telnetd] client quit\n");
                     (fd, out) = restart_listener(fd, &mut sess);

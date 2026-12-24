@@ -107,7 +107,7 @@ fn read_text(path: &str, out: &mut [u8]) -> usize {
     };
     let n = call::read(fd, out).unwrap_or(0);
     let _ = call::close(fd);
-    n
+    n.min(out.len())
 }
 
 fn parse_first_ipv4_line(path: &str, buf: &mut [u8; 128]) -> Option<[u8; 4]> {
@@ -228,6 +228,7 @@ pub extern "C" fn _start() -> ! {
             // [family u8][address 16 bytes][port u16 BE][payload...]
             // The header is 19 bytes for both IPv4 and IPv6.
             Ok(n) if n >= 19 => {
+                let n = n.min(rx_buf.len());
                 let src_port = u16::from_be_bytes([rx_buf[17], rx_buf[18]]);
                 let payload = &rx_buf[19..n];
 
