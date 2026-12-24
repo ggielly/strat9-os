@@ -96,6 +96,7 @@ pub mod pit;
 pub mod rtc;
 pub mod selftest;
 pub mod smp;
+pub mod smp_ipi;
 pub mod svm;
 pub mod svm_caps;
 pub mod svm_exit;
