@@ -681,6 +681,32 @@ fn rdmsr_reads_the_x2apic_tpr_into_edx_eax() {
     assert_eq!(guest.regs[2], 0x0000_0000);
     assert_eq!(guest.rip, rip + 2);
 }
+#[test]
+fn rdmsr_reads_the_x2apic_id_below_the_tpr_msr() {
+    let mut memory = machine();
+    let rip = load_code(&mut memory, &[0x0F, 0x32]);
+    let mut guest = TestGuest::new(rip);
+    guest.regs[1] = u64::from(apic::x2apic::ID);
+    let mut devices = Devices::new();
+    let mut apic = apic::LocalApic::new(7);
+    let mut view = view(&mut memory, &guest);
+    let handled = handle_exit(
+        &mut devices,
+        &mut apic,
+        &mut view,
+        &mut guest,
+        ExitClass::Msr,
+        0,
+        0,
+    )
+    .expect("emulated");
+    assert!(handled);
+    // x2APIC ID is 0x802, below TPR (0x808), and reports the APIC id in
+    // bits 31:24 of EAX like the xAPIC ID register.
+    assert_eq!(guest.regs[0], 0x0700_0000);
+    assert_eq!(guest.regs[2], 0);
+    assert_eq!(guest.rip, rip + 2);
+}
 
 #[test]
 fn msr_outside_the_x2apic_window_is_left_to_policy() {

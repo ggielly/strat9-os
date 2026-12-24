@@ -53,11 +53,11 @@ use crate::{
         exitqueue::{run_request_available, take_run_result, ExitQueue},
         guest::{FixedBits, GuestState},
         image::{Image, Segment},
-        iommu::{DeviceId, DomainId, IommuError, IommuModel},
+        iommu::{DeviceId, DomainId, IommuError, IommuModel, MAX_ENTRIES_PER_DOMAIN},
         machine::Machine,
-        memmap::{contiguous_2m_aligned, perms_from_abi, plan_map, GuestMap, MapError, MAX_GPA},
+        memmap::{contiguous_2m_aligned, perms_from_abi, GuestMap, MapError, MAX_GPA},
         mmu::{EptMemType, Perms as MmuPerms, PAGE_SIZE},
-        system::{decode_cr8_access, Cr8Access},
+        system::{cr8_to_tpr, decode_cr8_access, tpr_to_cr8, Cr8Access},
         timing::{ExitLatencyHistogram, WorldTiming, EXIT_LATENCY_BUCKETS},
         vcpu::{ExitInfo, SecondLevelMemory, VcpuError},
         virtio_blk::VirtioBlk,
@@ -347,14 +347,15 @@ impl WorldMemory {
         perms_bits: u32,
         memtype: u8,
     ) -> Result<u64, VmError> {
-        // 1. Plan the granularity, then validate and reserve the quota before
-        //    allocating anything.
-        let plan = plan_map(gpa, len)?;
+        // 1. Validate and reserve the request against the quota before
+        //    allocating anything. Planning allocates one segment per 2 MiB of
+        //    range, so the quota check must come first or a huge request would
+        //    build a huge plan before being refused.
         if memtype != 0 {
             return Err(VmError::Map(MapError::InvalidRange));
         }
+        let (_, plan) = self.map.reserve_with_plan(gpa, len, perms_bits, 0)?;
         let memtype = EptMemType::WriteBack;
-        self.map.reserve(gpa, len, perms_bits, 0)?;
         let decoded = perms_from_abi(perms_bits);
         let perms = MmuPerms {
             read: decoded.read,
@@ -529,10 +530,12 @@ impl WorldMemory {
         let Some(end) = gpa.checked_add(len) else {
             return false;
         };
+        if end > MAX_GPA {
+            return false;
+        }
         (0..len)
             .step_by(PAGE_SIZE as usize)
             .all(|offset| self.second_level.translate(gpa + offset as u64).is_some())
-            && end <= MAX_GPA
     }
 
     /// Removes one mapping created by [`Self::map`] or [`Self::alias`].
@@ -1829,7 +1832,6 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
     };
 
     let mut timing = WorldTiming::default();
-    timing.advance_window();
     let mut stats = WorldStats::default();
     let mut handler_timing = ExitLatencyHistogram::default();
     let mut resumed = false;
@@ -1937,7 +1939,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
             // processing an exit, never while the guest executes. External
             // injections therefore cannot be overwritten by a stale copy.
             let mut apic = apics[current_apic].lock();
-            if let Err(error) = hardware.set_virtual_cr8(u64::from(apic.tpr())) {
+            if let Err(error) = hardware.set_virtual_cr8(tpr_to_cr8(apic.tpr())) {
                 result = Err(RunError::Hardware(error));
                 break;
             }
@@ -2081,7 +2083,10 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
                                     }
                                     // LocalApic has no dedicated set_tpr API in
                                     // this tree; its MMIO TPR write is equivalent.
-                                    apic.mmio_write(crate::s9vm::apic::reg::TPR, value as u32);
+                                    apic.mmio_write(
+                                        crate::s9vm::apic::reg::TPR,
+                                        u32::from(cr8_to_tpr(value)),
+                                    );
                                     let next_rip = hardware
                                         .guest()
                                         .rip
@@ -2169,20 +2174,30 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
                                 }
                                 let frames = runtime_guard.machine.drain_network_frames();
                                 for frame in frames {
-                                    if frame.len() > MAX_FRAME_SIZE {
+                                    if frame.len() > MAX_FRAME_SIZE
+                                        || frame.len() > MAX_NETWORK_OUTPUT_BYTES
+                                    {
                                         continue;
                                     }
-                                    if runtime_guard.network_output.len()
-                                        >= MAX_NETWORK_OUTPUT_FRAMES
-                                        || runtime_guard.network_output_bytes + frame.len()
-                                            > MAX_NETWORK_OUTPUT_BYTES
+                                    // Keep both the frame count and the byte
+                                    // total within their bounds: evict oldest
+                                    // frames until the new frame fits.
+                                    while !runtime_guard.network_output.is_empty()
+                                        && (runtime_guard.network_output.len()
+                                            >= MAX_NETWORK_OUTPUT_FRAMES
+                                            || runtime_guard
+                                                .network_output_bytes
+                                                .saturating_add(frame.len())
+                                                > MAX_NETWORK_OUTPUT_BYTES)
                                     {
                                         let dropped = runtime_guard.network_output.remove(0);
                                         runtime_guard.network_output_bytes = runtime_guard
                                             .network_output_bytes
                                             .saturating_sub(dropped.len());
                                     }
-                                    runtime_guard.network_output_bytes += frame.len();
+                                    runtime_guard.network_output_bytes = runtime_guard
+                                        .network_output_bytes
+                                        .saturating_add(frame.len());
                                     runtime_guard.network_output.push(frame);
                                 }
                                 let output = runtime_guard.machine.drain_console();
@@ -2295,7 +2310,8 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
     {
         let mut runtime_guard = runtime.lock();
         runtime_guard.stats.add(&stats);
-        runtime_guard.timing.merge(&timing);
+        runtime_guard.timing.advance_window();
+        runtime_guard.timing.merge_slice(&timing);
         runtime_guard.handler_timing.merge(&handler_timing);
     }
     // Registers and hardware are now back in the registry: the exit event can
@@ -3525,6 +3541,14 @@ pub fn iommu_map(
         return Err(IommuError::UnknownDomain);
     }
     let pages = len / IOMMU_PAGE_SIZE;
+    let entries = if require_2m {
+        len / IOMMU_LARGE_PAGE_SIZE
+    } else {
+        pages
+    };
+    if entries > MAX_ENTRIES_PER_DOMAIN as u64 {
+        return Err(IommuError::QuotaExceeded);
+    }
     let _ops = crate::sync::lock_mutex(&IOMMU_OP_LOCK);
     let mut busy = IommuBusyGuard::new(world_id, device);
     let (segments, domain, generation, next_generation) = {
