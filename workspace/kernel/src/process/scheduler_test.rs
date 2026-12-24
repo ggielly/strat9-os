@@ -51,7 +51,11 @@ fn wait_exit(id: TaskId, timeout_ticks: u64) -> bool {
     let spin_budget = timeout_ticks.saturating_mul(100_000).max(10_000_000);
     let mut iterations: u64 = 0;
     loop {
-        if get_task_by_id(id).is_none() {
+        let dead_or_gone = match get_task_by_id(id) {
+            None => true,
+            Some(task) => task.get_state() == crate::process::task::TaskState::Dead,
+        };
+        if dead_or_gone {
             return true;
         }
         if ticks().saturating_sub(start) > timeout_ticks {

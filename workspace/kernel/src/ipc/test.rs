@@ -42,7 +42,7 @@ use crate::{
     process::{add_task, Task, TaskPriority},
     sync::SpinLock,
 };
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 // ================================================================================
 // Port ping-pong test
@@ -51,9 +51,15 @@ use core::sync::atomic::{AtomicU64, Ordering};
 /// Shared port ID between the two test tasks.
 /// 0 = not yet created.
 static TEST_PORT_ID: AtomicU64 = AtomicU64::new(0);
+/// Set by the receiver once it has consumed and verified the message.
+/// The sender must keep its owned port alive until then: exit tears down
+/// ports owned by the dying task.
+static TEST_RECV_DONE: AtomicBool = AtomicBool::new(false);
 
 /// Create and schedule the IPC test tasks.
 pub fn create_ipc_test_tasks() {
+    TEST_PORT_ID.store(0, Ordering::Release);
+    TEST_RECV_DONE.store(false, Ordering::Release);
     let task_a = Task::new_kernel_task(ipc_sender_main, "ipc-sender", TaskPriority::Normal)
         .expect("Failed to create IPC sender task");
     add_task(task_a);
@@ -91,6 +97,12 @@ extern "C" fn ipc_sender_main() -> ! {
     crate::serial_println!("[ipc-test] Task A: sending message (type=42)...");
     let port = ipc::get_port(port_id).expect("port should exist");
     port.send(msg).expect("send should succeed");
+    // Keep the owned port alive until the receiver has actually consumed the
+    // message. Exiting earlier destroys the port and races a receiver that has
+    // not yet run (SMP).
+    while !TEST_RECV_DONE.load(Ordering::Acquire) {
+        crate::process::yield_task();
+    }
     crate::serial_println!("[ipc-test] Task A: message sent, exiting");
 
     crate::process::scheduler::exit_current_task(0);
@@ -129,6 +141,7 @@ extern "C" fn ipc_receiver_main() -> ! {
     } else {
         crate::serial_println!("[ipc-test] IPC ping-pong test FAILED (unexpected data)");
     }
+    TEST_RECV_DONE.store(true, Ordering::Release);
 
     crate::process::scheduler::exit_current_task(0);
 }
