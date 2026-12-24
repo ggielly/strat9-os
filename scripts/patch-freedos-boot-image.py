@@ -289,21 +289,25 @@ def main() -> int:
             print(f"already patched ({original}); nothing to do")
             return 0
 
+        details = []
+        for name in ("FDCONFIG.SYS", "FDAUTO.BAT", "S9VMK.COM"):
+            entry_offset = find_entry(image, bpb, *short_name(name))
+            content = read_file(image, entry_offset, bpb)
+            details.append((name, len(content)))
+        fdconfig = read_file(image, find_entry(image, bpb, *short_name("FDCONFIG.SYS")), bpb)
+        first_line = fdconfig.splitlines()[0].decode("ascii")
         patched = sha256(image)
         write_atomic(path, bytes(image))
-    except (OSError, ValueError, struct.error) as error:
+    except (OSError, ValueError, struct.error, IndexError) as error:
         print(f"error: {path}: {error}", file=sys.stderr)
         return 1
 
     print(f"original: {original}")
     print(f"patched:  {patched}")
     print(action)
-    for name in ("FDCONFIG.SYS", "FDAUTO.BAT", "S9VMK.COM"):
-        entry_offset = find_entry(image, bpb, *short_name(name))
-        content = read_file(image, entry_offset, bpb)
-        print(f"{name}: {len(content)} bytes")
-    fdconfig = read_file(image, find_entry(image, bpb, *short_name("FDCONFIG.SYS")), bpb)
-    print(f"FDCONFIG.SYS first line: {fdconfig.splitlines()[0].decode('ascii')!r}")
+    for name, size in details:
+        print(f"{name}: {size} bytes")
+    print(f"FDCONFIG.SYS first line: {first_line!r}")
     return 0
 
 

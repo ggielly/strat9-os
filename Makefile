@@ -6,7 +6,7 @@ QEMU := qemu-system-x86_64
 TARGET := x86_64-unknown-none
 
 # Paths
-KERNEL_DIR := kernel
+KERNEL_DIR := workspace/kernel
 KERNEL_ELF := $(KERNEL_DIR)/target/$(TARGET)/release/libstrat9_kernel.a
 BUILD_DIR := build
 

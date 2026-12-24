@@ -26,7 +26,7 @@ done
 
 
 # Paths
-WORKDIR="/workspace"
+WORKDIR="${STRAT9_WORKDIR:-/workspace}"
 ISO="$WORKDIR/build/strat9-os.iso"
 IMG="$WORKDIR/qemu-stuff/disk.img"
 LOG="$WORKDIR/build/qemu.log"
@@ -83,9 +83,10 @@ echo "QEMU command: ${QEMU_CMD[*]}"
 if [ "$foreground" = true ]; then
     exec "${QEMU_CMD[@]}"
 else
-    # Start in background and record PID
-    nohup bash -lc "\"${QEMU_CMD[@]}\"" >/dev/null 2>&1 &
+    # Start in background and record PID. Never re-parse argv through a shell:
+    # extra CLI arguments must be passed verbatim to QEMU.
+    nohup "${QEMU_CMD[@]}" >/dev/null 2>&1 &
     echo $! > "$PIDFILE"
-    echo "QEMU started (detached) with PID $(cat $PIDFILE)"
+    echo "QEMU started (detached) with PID $(cat "$PIDFILE")"
     echo "Logs: $LOG"
 fi

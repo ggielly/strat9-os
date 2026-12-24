@@ -18,6 +18,26 @@ VHOST_SSH_ALIAS="${VHOST_SSH_ALIAS:-strat9web}"
 VHOST_SSH_PORT="${VHOST_SSH_PORT:-2223}"
 VHOST_REMOTE_PATH="${VHOST_REMOTE_PATH:-/var/www/ram_strat9/api.strat9-os.org/public}"
 
+die() {
+  echo "Error: $*" >&2
+  exit 1
+}
+
+validate_vhost_settings() {
+  [[ "${VHOST_SSH_PORT}" =~ ^[0-9]{1,5}$ ]] || die "invalid VHOST_SSH_PORT: ${VHOST_SSH_PORT}"
+  (( 10#${VHOST_SSH_PORT} >= 1 && 10#${VHOST_SSH_PORT} <= 65535 )) ||
+    die "VHOST_SSH_PORT out of range: ${VHOST_SSH_PORT}"
+  [[ "${VHOST_SSH_ALIAS}" =~ ^[A-Za-z0-9_.@:%\[\]-]+$ && "${VHOST_SSH_ALIAS}" != -* ]] ||
+    die "invalid VHOST_SSH_ALIAS: ${VHOST_SSH_ALIAS}"
+  [[ "${VHOST_REMOTE_PATH}" =~ ^/[A-Za-z0-9._/+:@-]+$ ]] ||
+    die "invalid VHOST_REMOTE_PATH (absolute path without spaces/quotes expected): ${VHOST_REMOTE_PATH}"
+  case "/${VHOST_REMOTE_PATH#/}/" in
+    */../*) die "VHOST_REMOTE_PATH must not contain '..'" ;;
+  esac
+  [[ "${REMOTE_NAME}" =~ ^[A-Za-z0-9._-]+$ && "${REMOTE_NAME}" != -* ]] ||
+    die "invalid REMOTE_NAME: ${REMOTE_NAME}"
+}
+
 usage() {
   cat <<'EOF'
 Usage: ./publish-doc.sh [options]
@@ -82,6 +102,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+validate_vhost_settings
+
 echo "==> Building docs website"
 cargo make docs-site
 
@@ -126,8 +148,9 @@ if [[ "${NO_VHOST_UPLOAD}" -eq 0 ]]; then
   # -p overrides a stale Port in ~/.ssh/config (ex: 32222 ferme depuis la migration)
   SSH_BASE=(ssh -p "${VHOST_SSH_PORT}" -o BatchMode=yes -o ConnectTimeout=10)
   RSYNC_SSH="ssh -p ${VHOST_SSH_PORT} -o BatchMode=yes -o ConnectTimeout=10"
-  SSH_ERR="$(mktemp)"
-  if ! "${SSH_BASE[@]}" "${VHOST_SSH_ALIAS}" exit 2>"${SSH_ERR}"; then
+  SSH_ERR="$(mktemp)" || die "mktemp failed"
+  trap 'rm -f "${SSH_ERR}"' EXIT
+  if ! "${SSH_BASE[@]}" -- "${VHOST_SSH_ALIAS}" exit 2>"${SSH_ERR}"; then
     echo "Error: unable to join '${VHOST_SSH_ALIAS}' (port ${VHOST_SSH_PORT}) : vhost deployment FAILED." >&2
     echo "--- ssh diagnostic ---" >&2
     cat "${SSH_ERR}" >&2
@@ -135,27 +158,29 @@ if [[ "${NO_VHOST_UPLOAD}" -eq 0 ]]; then
     VHOST_HOSTNAME="$(ssh -G "${VHOST_SSH_ALIAS}" 2>/dev/null | awk '/^hostname /{print $2; exit}')"
     if [[ -n "${VHOST_HOSTNAME:-}" ]]; then
       echo "ssh_config hostname: ${VHOST_HOSTNAME}" >&2
-      if ! getent hosts "${VHOST_HOSTNAME}" >/dev/null 2>&1; then
+      if [[ ! "${VHOST_HOSTNAME}" =~ ^[A-Za-z0-9._:%-]+$ ]]; then
+        echo "-> hostname non sur, diagnostic TCP ignore." >&2
+      elif ! getent hosts "${VHOST_HOSTNAME}" >/dev/null 2>&1; then
         echo "-> DNS ne resout pas ${VHOST_HOSTNAME} (piste migration DNS)." >&2
       else
         echo "-> DNS OK: $(getent hosts "${VHOST_HOSTNAME}" | head -n 1)" >&2
-      fi
-      if ! timeout 5 bash -c "</dev/tcp/${VHOST_HOSTNAME}/${VHOST_SSH_PORT}" 2>/dev/null; then
-        echo "-> TCP ${VHOST_HOSTNAME}:${VHOST_SSH_PORT} refuse/ferme (firewall ou NAT post-migration ? port 32222 historique ferme, 22 ouvert)." >&2
-      else
-        echo "-> TCP OK, donc echec d'authentification : verifiez" >&2
-        echo "   1) ~/.ssh/config : Port ${VHOST_SSH_PORT} (plus 32222), HostName a jour" >&2
-        echo "   2) cle publique re-deployeee sur le nouveau vhost (authorized_keys vide apres migration ?)" >&2
-        echo "      cles locales : $(ssh-add -l 2>/dev/null | cut -d' ' -f3- | tr '\n' ' ')" >&2
-        echo "   3) VHOST_SSH_PORT / VHOST_SSH_ALIAS si le vhost a change" >&2
+        if ! timeout 5 bash -c 'exec 3<>/dev/tcp/"$1"/"$2"' _ "${VHOST_HOSTNAME}" "${VHOST_SSH_PORT}" 2>/dev/null; then
+          echo "-> TCP ${VHOST_HOSTNAME}:${VHOST_SSH_PORT} refuse/ferme (firewall ou NAT post-migration ? port 32222 historique ferme, 22 ouvert)." >&2
+        else
+          echo "-> TCP OK, donc echec d'authentification : verifiez" >&2
+          echo "   1) ~/.ssh/config : Port ${VHOST_SSH_PORT} (plus 32222), HostName a jour" >&2
+          echo "   2) cle publique re-deployeee sur le nouveau vhost (authorized_keys vide apres migration ?)" >&2
+          echo "      cles locales : $(ssh-add -l 2>/dev/null | cut -d' ' -f3- | tr '\n' ' ')" >&2
+          echo "   3) VHOST_SSH_PORT / VHOST_SSH_ALIAS si le vhost a change" >&2
+        fi
       fi
     fi
-    rm -f "${SSH_ERR}"
     echo "Deploiement annule. Relancez avec --no-vhost-upload pour ignorer, ou corrigez le SSH." >&2
     exit 1
   fi
   rm -f "${SSH_ERR}"
-  "${SSH_BASE[@]}" "${VHOST_SSH_ALIAS}" "mkdir -p '${VHOST_REMOTE_PATH}'"
+  trap - EXIT
+  "${SSH_BASE[@]}" -- "${VHOST_SSH_ALIAS}" "mkdir -p -- '${VHOST_REMOTE_PATH}'"
   rsync -az --delete --checksum \
     -e "${RSYNC_SSH}" \
     "build/docs-site/" \

@@ -4,7 +4,7 @@
 <pre id="out" style="white-space:pre-wrap;font:12px monospace"></pre>
 <script type="module">
 import initEmscriptenModule from "./out.js";
-import "https://unpkg.com/xterm-pty/index.js";
+import "https://unpkg.com/xterm-pty@0.13.0/index.js";
 
 const out = document.getElementById("out");
 const log = (s) => { out.textContent += s; console.log(s); };

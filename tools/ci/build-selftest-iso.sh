@@ -22,12 +22,15 @@ SKIP_BUILD=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --profile)    PROFILE="$2"; shift 2 ;;
+        --profile)
+            [[ $# -ge 2 ]] || { echo "ERROR: $1 requires a value" >&2; exit 2; }
+            PROFILE="$2"; shift 2 ;;
         --skip-build) SKIP_BUILD=1; shift ;;
         -h|--help)    grep '^#' "$0" | head -20; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
+case "$PROFILE" in debug|release) ;; *) echo "ERROR: profile must be debug or release" >&2; exit 2 ;; esac
 
 ISO="build/strat9-os-selftest-uefi.iso"
 

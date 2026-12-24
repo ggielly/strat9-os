@@ -26,7 +26,7 @@ script = ['''
     musl_dir="$root_dir/sdk/musl"
     if [ ! -d "$musl_dir/.git" ]; then
         rm -rf "$musl_dir"
-        git clone git://git.musl-libc.org/musl "$musl_dir"
+        git clone --depth 1 https://git.musl-libc.org/git/musl "$musl_dir"
     fi
     ''']
 
@@ -444,8 +444,11 @@ description = "Verify routed TAP networking; optional guest IP: cargo make net-c
 script_runner = "@shell"
 script = ['''
 if [ -n "${CARGO_MAKE_TASK_ARGS:-}" ]; then
-    set -- $(printf '%s' "$CARGO_MAKE_TASK_ARGS" | tr ';' ' ')
-    if [ "$1" = "--" ]; then
+    args=$(printf '%s' "$CARGO_MAKE_TASK_ARGS" | tr ';' ' ')
+    set -f
+    set -- $args
+    set +f
+    if [ "${1:-}" = "--" ]; then
         shift
     fi
     bash tools/scripts/net-tap-routed.sh check "$@"
