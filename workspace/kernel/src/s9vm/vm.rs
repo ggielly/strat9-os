@@ -5312,6 +5312,9 @@ pub fn export_snapshot(world_id: u64) -> Option<Vec<u8>> {
             smp_init_pending: slot.smp_init_pending,
             smp_startup_pending: slot.smp_startup_pending,
             apic,
+            auto_sched: slot.auto_sched.snapshot(),
+            apicv: slot.apicv.snapshot(),
+            apicv_hw: slot.apicv_hw,
         });
     }
     if let Some(memory) = world.memory.as_ref() {
@@ -5418,9 +5421,9 @@ pub fn restore_snapshot(world_id: u64, bytes: &[u8]) -> Result<u32, SnapshotRest
         slot.pending_nmi = snap_vcpu.pending_nmi;
         slot.smp_init_pending = snap_vcpu.smp_init_pending;
         slot.smp_startup_pending = snap_vcpu.smp_startup_pending;
-        slot.apicv = Apicv::new(slot.apic_id as u8);
-        slot.auto_sched = AutoSched::disabled();
-        slot.apicv_hw = false;
+        slot.apicv = Apicv::from_snapshot(&snap_vcpu.apicv);
+        slot.auto_sched = AutoSched::from_snapshot(&snap_vcpu.auto_sched);
+        slot.apicv_hw = snap_vcpu.apicv_hw;
         *slot.apic.lock() = snap_vcpu.restore_apic();
     }
     // Apply guest memory bytes (ranges were validated above).
