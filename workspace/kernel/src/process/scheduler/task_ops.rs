@@ -128,6 +128,28 @@ pub fn exit_current_task(exit_code: i32) -> ! {
             if let Some(current) = current {
                 let current_id = current.id;
                 let current_pid = current.pid;
+                // Serialize the Dead transition with block/suspend (BLOCKED ->
+                // LOCAL, under GLOBAL) and drop any stale blocked entry a
+                // racing suspend could have installed.
+                lockdep_acquire(LockRank::Blocked, None);
+                let mut blocked = super::BLOCKED_TASKS.lock();
+                lockdep_acquire(LockRank::Local, Some(cpu_index));
+                {
+                    let mut local = LOCAL_SCHEDULERS[cpu_index].lock();
+                    if let Some(ref cpu) = *local {
+                        if let Some(ref cur) = cpu.current_task {
+                            if cur.id == current_id {
+                                cur.set_state(TaskState::Dead);
+                            }
+                        }
+                    }
+                }
+                lockdep_release(LockRank::Local);
+                if let Some(stale) = blocked.remove(&current_id) {
+                    stale.end_block();
+                }
+                lockdep_release(LockRank::Blocked);
+                drop(blocked);
                 let parent = {
                     lockdep_acquire(LockRank::IdentityR, None);
                     let identity = SCHED_IDENTITY.read();
@@ -732,15 +754,20 @@ pub fn get_parent_pid(child: TaskId) -> Option<Pid> {
 /// `target=None` means "any child".
 pub fn try_wait_child(parent: TaskId, target: Option<TaskId>) -> WaitChildResult {
     let saved_flags = save_flags_and_cli();
-    let result = {
+    let (result, cleanup_task) = {
         let mut scheduler = GLOBAL_SCHED_STATE.lock();
         if let Some(ref mut sched) = *scheduler {
             sched.try_reap_child_locked(parent, target)
         } else {
-            WaitChildResult::NoChildren
+            (WaitChildResult::NoChildren, None)
         }
     };
     restore_flags(saved_flags);
+    if let Some(task) = cleanup_task {
+        // Resource teardown (ports, VFS bindings, address space) may allocate
+        // or take VFS/IPC locks: run it after releasing the scheduler lock.
+        cleanup_task_resources(&task);
+    }
     result
 }
 
@@ -778,7 +805,11 @@ pub fn block_current_task() {
         let mut local = LOCAL_SCHEDULERS[cpu_index].lock();
         let out = if let Some(ref mut cpu) = *local {
             if let Some(ref current) = cpu.current_task {
-                if current
+                if current.get_state() == TaskState::Dead {
+                    // A kill raced us while we were entering block: yield as a
+                    // dead task instead of resurrecting it into BLOCKED_TASKS.
+                    super::core_impl::yield_cpu_local(cpu, cpu_index)
+                } else if current
                     .wake_pending
                     .swap(false, core::sync::atomic::Ordering::AcqRel)
                 {
@@ -906,20 +937,18 @@ fn wake_task_with(id: TaskId, here: bool) -> bool {
                 super::placement_cpu(last, home)
             };
 
-            lockdep_acquire(LockRank::Local, Some(cpu_index));
-            if let Some(ref mut local_cpu) = *LOCAL_SCHEDULERS[cpu_index].lock() {
-                let class = local_cpu.class_table.class_for_task(&task);
-                local_cpu.class_rqs.enqueue(class, task.clone());
-                local_cpu.need_resched = true;
-            }
-            lockdep_release(LockRank::Local);
-
-            ipi_cpu = if cpu_index != current_cpu_index() {
-                Some(cpu_index)
+            if let Some(placed) = super::core_impl::enqueue_ready_on_any_cpu(&task, cpu_index) {
+                if placed != here_cpu {
+                    ipi_cpu = Some(placed);
+                }
+                woken = true;
             } else {
-                None
-            };
-            woken = true;
+                // No local scheduler anywhere: restore blocked state so the
+                // wake can be retried instead of losing the task.
+                task.set_state(TaskState::Blocked);
+                task.begin_block();
+                blocked.insert(task.id, task);
+            }
         }
         lockdep_release(LockRank::Blocked);
         drop(blocked);
@@ -994,46 +1023,94 @@ pub fn clear_task_wake_deadline(id: TaskId) -> bool {
 /// BLOCKED is acquired (no nesting).
 pub fn suspend_task(id: TaskId) -> bool {
     let saved_flags = save_flags_and_cli();
-
     let mut switch_target: Option<SwitchTarget> = None;
     let mut suspended = false;
     let mut ipi_to_cpu: Option<usize> = None;
-
     let my_cpu = current_cpu_index();
+    let known_task = get_task_by_id(id);
+    let mut current_cpu: Option<usize> = None;
 
-    // Path 1: Check if the task is the current task on any CPU.
-    // Lock order: LOCAL (state transition) → release → BLOCKED → LOCAL (yield).
-    // The state change happens *while* LOCAL is held and re-reads `current_task`
-    // under the guard, so a concurrent switch on that CPU (which also takes
-    // LOCAL) observes `Blocked` and moves the task to `task_to_drop` rather
-    // than re-queueing it. BLOCKED is only taken after LOCAL is released.
-    for ci in 0..crate::arch::percpu::MAX_CPUS {
-        if !super::cpu_is_online(ci) {
-            continue;
-        }
-        lockdep_acquire(LockRank::Local, Some(ci));
-        let running = LOCAL_SCHEDULERS[ci].lock().as_ref().and_then(|cpu| {
-            cpu.current_task.as_ref().and_then(|t| {
-                if t.id == id {
-                    t.set_state(TaskState::Blocked);
-                    Some(t.clone())
-                } else {
-                    None
-                }
-            })
-        });
-        lockdep_release(LockRank::Local);
-        if let Some(current) = running {
-            current
-                .home_cpu
-                .store(ci, core::sync::atomic::Ordering::Relaxed);
-            // Insert into BLOCKED_TASKS (rank 3).
-            lockdep_acquire(LockRank::Blocked, None);
-            super::BLOCKED_TASKS
-                .lock()
-                .insert(current.id, current.clone());
-            lockdep_release(LockRank::Blocked);
+    {
+        // Hold BLOCKED across the current/ready-queue inspection and insertion
+        // so a concurrent wake cannot set wake_pending and be lost between the
+        // state change and the blocked-map insert. Lock order: BLOCKED (rank 3)
+        // -> LOCAL (rank 4), one LOCAL at a time.
+        lockdep_acquire(LockRank::Blocked, None);
+        let mut blocked = super::BLOCKED_TASKS.lock();
+        if blocked.contains_key(&id) {
             suspended = true;
+        } else {
+            // Path 1: current task on some CPU.
+            for ci in 0..crate::arch::percpu::MAX_CPUS {
+                if !super::cpu_is_online(ci) {
+                    continue;
+                }
+                lockdep_acquire(LockRank::Local, Some(ci));
+                let mut local = LOCAL_SCHEDULERS[ci].lock();
+                let found = if let Some(ref mut cpu) = *local {
+                    if let Some(ref current) = cpu.current_task {
+                        if current.id == id && current.get_state() != TaskState::Dead {
+                            current.set_state(TaskState::Blocked);
+                            current
+                                .home_cpu
+                                .store(ci, core::sync::atomic::Ordering::Relaxed);
+                            current.begin_block();
+                            blocked.insert(id, current.clone());
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                drop(local);
+                lockdep_release(LockRank::Local);
+                if found {
+                    current_cpu = Some(ci);
+                    suspended = true;
+                    break;
+                }
+            }
+
+            // Path 2: ready queue (task is not running anywhere).
+            if !suspended {
+                if let Some(task) = known_task {
+                    for ci in 0..crate::arch::percpu::MAX_CPUS {
+                        if !super::cpu_is_online(ci) {
+                            continue;
+                        }
+                        lockdep_acquire(LockRank::Local, Some(ci));
+                        let removed = {
+                            let mut local = LOCAL_SCHEDULERS[ci].lock();
+                            if let Some(ref mut cpu) = *local {
+                                cpu.class_rqs.remove(id)
+                            } else {
+                                false
+                            }
+                        };
+                        lockdep_release(LockRank::Local);
+                        if removed {
+                            task.set_state(TaskState::Blocked);
+                            task.home_cpu
+                                .store(ci, core::sync::atomic::Ordering::Relaxed);
+                            task.begin_block();
+                            blocked.insert(task.id, task);
+                            suspended = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        lockdep_release(LockRank::Blocked);
+        drop(blocked);
+    }
+
+    if suspended {
+        if let Some(ci) = current_cpu {
             if ci == my_cpu {
                 // Re-acquire LOCAL (rank 4) to yield. Safe because IRQs
                 // are disabled and BLOCKED is released.
@@ -1046,51 +1123,7 @@ pub fn suspend_task(id: TaskId) -> bool {
             } else {
                 ipi_to_cpu = Some(ci);
             }
-            break;
         }
-    }
-
-    // Path 2: Remove from ready queues (task was not running anywhere).
-    // Lock order: LOCAL (remove from queue) → release → BLOCKED (insert).
-    // No nesting: LOCAL is fully released before BLOCKED is acquired.
-    if !suspended {
-        for ci in 0..crate::arch::percpu::MAX_CPUS {
-            if !super::cpu_is_online(ci) {
-                continue;
-            }
-            lockdep_acquire(LockRank::Local, Some(ci));
-            let removed = {
-                let mut local = LOCAL_SCHEDULERS[ci].lock();
-                if let Some(ref mut cpu) = *local {
-                    cpu.class_rqs.remove(id)
-                } else {
-                    false
-                }
-            };
-            lockdep_release(LockRank::Local);
-            if removed {
-                if let Some(task) = get_task_by_id(id) {
-                    task.set_state(TaskState::Blocked);
-                    task.home_cpu
-                        .store(ci, core::sync::atomic::Ordering::Relaxed);
-                    lockdep_acquire(LockRank::Blocked, None);
-                    task.begin_block();
-                    super::BLOCKED_TASKS.lock().insert(task.id, task.clone());
-                    lockdep_release(LockRank::Blocked);
-                }
-                suspended = true;
-                break;
-            }
-        }
-    }
-
-    // Already blocked.
-    if !suspended {
-        lockdep_acquire(LockRank::Blocked, None);
-        if super::BLOCKED_TASKS.lock().contains_key(&id) {
-            suspended = true;
-        }
-        lockdep_release(LockRank::Blocked);
     }
 
     if let Some(ref target) = switch_target {
@@ -1099,11 +1132,9 @@ pub fn suspend_task(id: TaskId) -> bool {
         }
         finish_switch();
     }
-
     if let Some(ci) = ipi_to_cpu {
         send_resched_ipi_to_cpu(ci);
     }
-
     restore_flags(saved_flags);
     suspended
 }
@@ -1140,29 +1171,26 @@ pub fn resume_task(id: TaskId) -> bool {
                 );
             }
             task.set_state(TaskState::Ready);
-
             // --- CPU placement: prefer last_cpu, then home_cpu ---
             let last = task.last_cpu.load(core::sync::atomic::Ordering::Relaxed);
             let home = task.home_cpu.load(core::sync::atomic::Ordering::Relaxed);
             let cpu_index = super::placement_cpu(last, home);
-
-            // Release BLOCKED before acquiring LOCAL.
-            lockdep_release(LockRank::Blocked);
-            drop(blocked);
-
-            // Lock order: LOCAL (rank 4).
-            lockdep_acquire(LockRank::Local, Some(cpu_index));
-            if let Some(ref mut local_cpu) = *LOCAL_SCHEDULERS[cpu_index].lock() {
-                let class = local_cpu.class_table.class_for_task(&task);
-                local_cpu.class_rqs.enqueue(class, task.clone());
-                local_cpu.need_resched = true;
+            if let Some(placed) =
+                super::core_impl::enqueue_ready_on_any_cpu(&task, cpu_index)
+            {
+                lockdep_release(LockRank::Blocked);
+                drop(blocked);
+                if placed != current_cpu_index() {
+                    ipi_to_cpu = Some(placed);
+                }
+                task_to_enqueue = Some(task);
+            } else {
+                task.set_state(TaskState::Blocked);
+                task.begin_block();
+                blocked.insert(task.id, task);
+                lockdep_release(LockRank::Blocked);
+                drop(blocked);
             }
-            lockdep_release(LockRank::Local);
-
-            if cpu_index != current_cpu_index() {
-                ipi_to_cpu = Some(cpu_index);
-            }
-            task_to_enqueue = Some(task);
         } else {
             lockdep_release(LockRank::Blocked);
             drop(blocked);
@@ -1202,6 +1230,7 @@ pub fn kill_task(id: TaskId) -> bool {
     let mut killed = false;
     let mut ipi_to_cpu: Option<usize> = None;
     let mut parent_to_signal: Option<TaskId> = None;
+    let mut cleanup_task: Option<Arc<Task>> = None;
 
     {
         lockdep_acquire(LockRank::Global, None);
@@ -1248,6 +1277,13 @@ pub fn kill_task(id: TaskId) -> bool {
                 let task_pid = current.pid;
                 let _ = sched.clear_task_wake_deadline_locked(id);
                 crate::arch::percpu::clear_signal_hint_for_task(id.as_u64());
+                // A racing suspend may have parked the running task in the
+                // blocked map; remove it now that the task is Dead.
+                lockdep_acquire(LockRank::Blocked, None);
+                if let Some(stale) = super::BLOCKED_TASKS.lock().remove(&id) {
+                    stale.end_block();
+                }
+                lockdep_release(LockRank::Blocked);
                 sched.task_cpu.remove(&id);
                 // Single identity write: unregister + reparent + remove parent.
                 {
@@ -1330,7 +1366,6 @@ pub fn kill_task(id: TaskId) -> bool {
                         let task_pid = task.pid;
                         crate::arch::percpu::clear_signal_hint_for_task(id.as_u64());
                         task.set_state(TaskState::Dead);
-                        cleanup_task_resources(&task);
                         sched.task_cpu.remove(&id);
                         {
                             lockdep_acquire(LockRank::IdentityW, None);
@@ -1350,6 +1385,7 @@ pub fn kill_task(id: TaskId) -> bool {
                         if ipi_to_cpu.is_none() {
                             ipi_to_cpu = ipi_death;
                         }
+                        cleanup_task = Some(task);
                     }
                     killed = true;
                 }
@@ -1358,14 +1394,17 @@ pub fn kill_task(id: TaskId) -> bool {
             // Remove from blocked map.
             if !killed {
                 lockdep_acquire(LockRank::Blocked, None);
-                if let Some(task) = super::BLOCKED_TASKS.lock().remove(&id) {
+                let removed_blocked = {
+                    let mut blocked = super::BLOCKED_TASKS.lock();
+                    blocked.remove(&id)
+                };
+                lockdep_release(LockRank::Blocked);
+                if let Some(task) = removed_blocked {
                     task.end_block();
-                    lockdep_release(LockRank::Blocked);
                     let task_pid = task.pid;
                     let _ = sched.clear_task_wake_deadline_locked(id);
                     crate::arch::percpu::clear_signal_hint_for_task(id.as_u64());
                     task.set_state(TaskState::Dead);
-                    cleanup_task_resources(&task);
                     let _ = sched.remove_all_task_locked(id);
                     sched.task_cpu.remove(&id);
                     {
@@ -1386,33 +1425,51 @@ pub fn kill_task(id: TaskId) -> bool {
                     if ipi_to_cpu.is_none() {
                         ipi_to_cpu = ipi_death;
                     }
+                    cleanup_task = Some(task);
                     killed = true;
-                } else {
-                    lockdep_release(LockRank::Blocked);
                 }
             }
         }
         lockdep_release(LockRank::Global);
-    } // scheduler lock released before IPI and context switch
+    } // scheduler lock released
 
-    if let Some(ref target) = switch_target {
-        unsafe {
-            crate::process::task::do_switch_context(target);
+    if switch_target.is_some() {
+        // Self-kill: switch away with IRQs still masked; the dead task never
+        // resumes and the next task restores its own flag state.
+        if let Some(ref target) = switch_target {
+            unsafe {
+                crate::process::task::do_switch_context(target);
+            }
+            finish_switch();
         }
-        finish_switch();
+        if let Some(ci) = ipi_to_cpu {
+            send_resched_ipi_to_cpu(ci);
+        }
+        if let Some(parent_id) = parent_to_signal {
+            let _ = crate::process::signal::send_signal(
+                parent_id,
+                crate::process::signal::Signal::SIGCHLD,
+            );
+        }
+        restore_flags(saved_flags);
+        return killed;
     }
 
+    // Non-current kill: restore IRQs before resource teardown (which may take
+    // VFS/IPC/memory locks) and before IPI/signal delivery.
+    restore_flags(saved_flags);
+    if let Some(task) = cleanup_task {
+        cleanup_task_resources(&task);
+        drop(task);
+    }
     if let Some(ci) = ipi_to_cpu {
         send_resched_ipi_to_cpu(ci);
     }
-
     if let Some(parent_id) = parent_to_signal {
         // Must happen outside scheduler lock to avoid lock recursion.
         let _ =
             crate::process::signal::send_signal(parent_id, crate::process::signal::Signal::SIGCHLD);
     }
-
-    restore_flags(saved_flags);
     killed
 }
 
