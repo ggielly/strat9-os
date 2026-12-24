@@ -127,6 +127,7 @@ impl Renderer {
             Ok(fd) => fd,
             Err(_) => {
                 let _ = call::debug_log(b"[console] FATAL: cannot open /dev/vasistas/damage\n");
+                let _ = call::close(fd);
                 return None;
             }
         };
@@ -147,18 +148,21 @@ impl Renderer {
         let info_str = core::str::from_utf8(&info_buf[..info_n])
             .unwrap_or("display.0=800x600")
             .trim_end_matches('\0');
-        let parsed = parse_display_size(info_str).unwrap_or((800, 600));
-        let (w, h) = if parsed.0 >= GLYPH_W && parsed.1 >= GLYPH_H {
-            parsed
-        } else {
-            (800, 600)
+        let (w, h, geometry_known) = match parse_display_size(info_str) {
+            Some((pw, ph)) if pw >= GLYPH_W && ph >= GLYPH_H => (pw, ph, true),
+            _ => (800, 600, false),
         };
         let cols = (w / GLYPH_W).min(MAX_COLS);
         let rows = (h / GLYPH_H).min(MAX_ROWS);
 
-        // Zero-copy path: map the frame-backed surface writable. On any
-        // failure, fall back to the rectangle write protocol.
-        let surface = map_surface(fd, info_str, w, h);
+        // Zero-copy path: map the frame-backed surface writable only when the
+        // display geometry was reported. On any failure, fall back to the
+        // rectangle write protocol.
+        let surface = if geometry_known {
+            map_surface(fd, info_str, w, h)
+        } else {
+            None
+        };
 
         let blank = Cell::blank(0xE2E8F0, 0x12161E);
 
