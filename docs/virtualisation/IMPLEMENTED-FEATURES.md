@@ -108,6 +108,24 @@
   requête blocs IN complète servie à travers la BAR PCI (descripteurs,
   avail/used, statut, compteur d'achèvement, ISR), notification MSI-X
   virtio-PCI livrée à l'APIC local.
+- **Selftests noyau SMP autonome et APICv (validation VMX)** : ajout dans
+  `s9vm/selftest.rs` de deux phases exécutées par la tâche `smptest` quand
+  VT-x est actif. `run_smp_autonomous` crée un monde à deux vCPU en mode réel :
+  le BSP écrit l'ICR de l'APIC (INIT puis SIPI vecteur `0x20`) et sort sur le
+  port de test, l'AP démarre de manière autonome à `0x20000`, écrit son
+  marqueur, active les interruptions et exécute `HLT` (absorbé sans exit
+  policy) ; le BSP est relancé et envoie un IPI fixe (vecteur `0x42`) à l'AP,
+  dont le handler IVT écrit son second marqueur après réveil. Le selftest
+  vérifie l'absence d'exit HLT dans la file policy, les compteurs
+  `auto_sched_stats` de l'AP (`auto_runs`, `suppressed_halts`, `wakeups`,
+  `policy_waits`) et BSP non autonome, puis journalise
+  `smpautotest PASS`. `run_apicv` active `SYS_VMM_SET_APICV_HW` sur un vCPU
+  réel, exécute un invité minimal sous les contrôles VMX APICv programmés
+  (page APIC virtuelle, descripteur posté) et journalise `apicvtest PASS`
+  (ou `SKIP` si les capacités/masques hôtes ne permettent pas APICv). Ces
+  phases sont compilées et vérifiées, mais leur exécution matérielle reste à
+  faire sur un hôte Linux KVM/QEMU (absent de l'environnement de
+  développement actuel).
 - **Démarrage SMP invité avec AP autonome** : test de séquence complet
   combinant BSP/APIC local, INIT puis STARTUP, activation `AutoSched` de
   l'AP, HLT absorbé par le noyau et réveil de l'AP autonome par un IPI fixe
