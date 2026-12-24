@@ -29,8 +29,10 @@
 //! `io_uring_enter` and by the post-switch deferred worker;
 //! `IORING_SETUP_SQPOLL` rings use a dedicated kernel polling thread with
 //! `SQ_AFF` affinity and idle/`IORING_SQ_NEED_WAKEUP` sleep-wake semantics.
-//! `IORING_SETUP_IOPOLL` completions are held until
-//! `io_uring_enter(..., IORING_ENTER_GETEVENTS, ...)`. Linked SQEs,
+//! `IORING_SETUP_IOPOLL` completions are held in the ring's deferred CQ list
+//! until `io_uring_enter(..., IORING_ENTER_GETEVENTS, ...)` (software
+//! emulation: block storage has no polled completion queue wired to Linux
+//! io_uring). Linked SQEs,
 //! `IORING_OP_LINK_TIMEOUT`, `IORING_OP_ASYNC_CANCEL` and advanced opcodes
 //! (`ACCEPT`, `CONNECT`, `OPENAT`, `OPENAT2`, `STATX`) are supported.
 

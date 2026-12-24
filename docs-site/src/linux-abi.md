@@ -65,7 +65,7 @@ WRITEV/FSYNC/CLOSE/POLL_ADD/SENDMSG/RECVMSG/SEND/RECV completions, queued
 TIMEOUT/LINK_TIMEOUT and ACCEPT/CONNECT/OPENAT/OPENAT2/STATX/ASYNC_CANCEL
 opcodes, linked SQE chains, an async retry queue (`IOSQE_ASYNC` and blocked
 ops), dedicated-kthread SQPOLL (with `SQ_AFF` affinity and idle/wakeup) and
-software IOPOLL (`GETEVENTS` reaping).
+software IOPOLL (completions held until `GETEVENTS`; no hardware poll queue).
 Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket/raw), `bind`,
 `connect`, `listen`, `accept`, `accept4`, `sendto`, `recvfrom`, `socketpair`
 (AF_UNIX stream/dgram/seqpacket, in-memory queues), `sendmsg`, `recvmsg`,
@@ -269,9 +269,18 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket/raw), `b
   through the scheduler affinity mask/home CPU; after `sq_thread_idle` ms
   without SQ or pending work the thread sets `IORING_SQ_NEED_WAKEUP` and
   blocks on its wake queue until `IORING_ENTER_SQ_WAKEUP` kicks it or the ring
-  is closed. `IORING_SETUP_IOPOLL` is software-emulated: completions are held
-  and reaped on `io_uring_enter` with `IORING_ENTER_GETEVENTS` (no hardware
-  polled block I/O).
+  is closed. `IORING_SETUP_IOPOLL` is software-emulated: `CqWriter` holds
+  completions in `LinuxIoUring.deferred_cqes` (`hold_iopoll` in
+  `workspace/kernel/src/syscall/linux_io_uring.rs`) and flushes them only on
+  `io_uring_enter(..., IORING_ENTER_GETEVENTS, ...)`. Hardware polled block
+  I/O is not wired: Linux VFS block handles are byte-oriented synchronous
+  `BlkDevScheme` reads/writes (bounce buffers over `/dev/sda` AHCI or
+  `/dev/vda` virtio-blk), AHCI/NVMe completions are IRQ/WaitQueue-driven
+  (`handle_interrupt` in `hardware/storage/ahci.rs` and `nvme.rs`; the
+  AHCI `submit_async_storage_op` path feeds the separate native
+  `async_io` ring), no `O_DIRECT`/polled-queue ABI is exposed, and the
+  selftest QEMU command line attaches only firmware/ISO media (no `/dev`
+  block disk).
   Registered buffers support `IORING_OP_READ_FIXED`/`WRITE_FIXED` with bounds
   checks against the registered iovec; registered files support
   `IOSQE_FIXED_FILE`, sparse `-1` slots and `IORING_REGISTER_FILES_UPDATE`
@@ -305,9 +314,18 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket/raw), `b
   soft-link failure cancellation) and across submission batches where the
   drain waits on a timeout parked by an earlier `io_uring_enter`;
   `SPLICE_F_FD_IN_FIXED` is covered by the selftest.
-- **Known remaining gaps**: hardware polled I/O (software-emulated IOPOLL
-  only). SPLICE page-level zero-copy is not applicable to the in-memory
-  byte-array VFS; `SPLICE_F_MOVE` follows Linux's post-2.6.21 hint semantics.
+- **Scope limitation — hardware IOPOLL**: `IORING_SETUP_IOPOLL` is fully
+  supported under its software emulation contract (submission succeeds, CQEs
+  stay hidden in `deferred_cqes` until `GETEVENTS`, verified by the IOPOLL
+  Ring-3 selftest), but there is no device-level polled completion queue.
+  Hardware path blockers are explicit: the storage drivers complete through
+  interrupts/`WaitQueue`, the `/dev` block scheme is synchronous byte I/O, and
+  the QEMU selftest image has no attached block disk. A real hardware path
+  would require a polled submit/complete API on AHCI/NVMe/virtio-blk plus an
+  `O_DIRECT`-style block-device ABI in the silo rootfs.
+- **Other scope notes**: SPLICE page-level zero-copy is not applicable to the
+  in-memory byte-array VFS; `SPLICE_F_MOVE` follows Linux's post-2.6.21 hint
+  semantics.
 
 ## Container namespace (per silo)
 
@@ -390,8 +408,8 @@ normal `[[silos.strates]]` binary.
   `openat2` (including `RESOLVE_BENEATH`), `io_uring` setup/enter/register
   with POLL_ADD/SENDMSG/RECVMSG/TIMEOUT/OPENAT/ACCEPT/CONNECT, `IOSQE_ASYNC`,
   linked `LINK_TIMEOUT` (expiry and early-cancel paths), dedicated SQPOLL
-  kthread auto-submit, idle `NEED_WAKEUP` and `SQ_WAKEUP` wakeup, IOPOLL
-  `GETEVENTS` reaping, fixed buffer/file ops with
+  kthread auto-submit, idle `NEED_WAKEUP` and `SQ_WAKEUP` wakeup, software
+  IOPOLL completion hold until `GETEVENTS`, fixed buffer/file ops with
   `IOSQE_FIXED_FILE` + `REGISTER_FILES_UPDATE`, `IOSQE_IO_DRAIN` barrier and
   interface/route control files (`/net/ifaces/eth0/addr|up`,
   `/net/routes/default|table`) with local routed TCP/UDP, `SQ_AFF` validation,
