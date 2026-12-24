@@ -690,32 +690,46 @@ fn apply_launch(handle: usize, plan: &oci_bundle::SiloSpec) -> Result<(), u32> {
     let mut mount_descs: Vec<SiloMountDesc> = Vec::new();
     let mut mount_bufs: Vec<Vec<u8>> = Vec::new();
     for mount in &plan.mounts {
-        let Some(source) = mount.source.as_deref() else {
-            continue;
-        };
-        if !source.starts_with('/') || !mount.destination.starts_with('/') {
+        if !mount.destination.starts_with('/') {
             continue;
         }
+        let mut flags = if mount.read_only {
+            SiloMountDesc::FLAG_READ_ONLY
+        } else {
+            0
+        };
+        let source: Option<&str> = if mount.typ.as_deref() == Some("tmpfs") {
+            flags |= SiloMountDesc::FLAG_TMPFS;
+            None
+        } else {
+            match mount.source.as_deref() {
+                Some(src) if src.starts_with('/') => Some(src),
+                _ if mount.typ.as_deref() == Some("proc") => Some("/proc"),
+                _ if mount.typ.as_deref() == Some("sysfs") => Some("/sys"),
+                _ => continue,
+            }
+        };
         let mut dest_buf = mount.destination.as_bytes().to_vec();
         dest_buf.push(0);
-        let mut src_buf = source.as_bytes().to_vec();
-        src_buf.push(0);
         let dest_ptr = dest_buf.as_ptr() as u64;
         let dest_len = dest_buf.len() as u64;
-        let src_ptr = src_buf.as_ptr() as u64;
-        let src_len = src_buf.len() as u64;
         mount_bufs.push(dest_buf);
-        mount_bufs.push(src_buf);
+        let (src_ptr, src_len) = if let Some(source) = source {
+            let mut src_buf = source.as_bytes().to_vec();
+            src_buf.push(0);
+            let src_ptr = src_buf.as_ptr() as u64;
+            let src_len = src_buf.len() as u64;
+            mount_bufs.push(src_buf);
+            (src_ptr, src_len)
+        } else {
+            (0, 0)
+        };
         mount_descs.push(SiloMountDesc {
             dest_ptr,
             dest_len,
             src_ptr,
             src_len,
-            flags: if mount.read_only {
-                SiloMountDesc::FLAG_READ_ONLY
-            } else {
-                0
-            },
+            flags,
         });
     }
     let launch = SiloLaunch {
@@ -735,6 +749,12 @@ fn apply_launch(handle: usize, plan: &oci_bundle::SiloSpec) -> Result<(), u32> {
         gid: plan.gid as u64,
         mounts_ptr: mount_descs.as_ptr() as u64,
         mounts_count: mount_descs.len() as u64,
+        root_flags: if plan.readonly_rootfs { 1 } else { 0 },
+        namespace_flags: if plan.namespaces.iter().any(|ns| ns == "pid") {
+            SiloLaunch::NS_FLAG_PID
+        } else {
+            0
+        },
     };
     call::silo_set_launch(handle, &launch)
         .map(|_| ())

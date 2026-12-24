@@ -143,6 +143,7 @@ pub mod nr {
     pub const SCHED_SETAFFINITY: u64 = 203;
     pub const SCHED_GETAFFINITY: u64 = 204;
     pub const EPOLL_CREATE: u64 = 213;
+    pub const EPOLL_CREATE1: u64 = 291;
     pub const GETDENTS64: u64 = 217;
     pub const SET_TID_ADDRESS: u64 = 218;
     pub const CLOCK_GETTIME: u64 = 228;
@@ -167,6 +168,8 @@ pub mod nr {
     pub const GET_ROBUST_LIST: u64 = 274;
     pub const UTIMENSAT: u64 = 280;
     pub const ACCEPT4: u64 = 288;
+    pub const EPOLL_PWAIT: u64 = 281;
+    pub const EPOLL_PWAIT2: u64 = 441;
     pub const DUP3: u64 = 292;
     pub const PIPE2: u64 = 293;
     pub const PRLIMIT64: u64 = 302;
@@ -547,6 +550,110 @@ impl core::fmt::Debug for LinuxNetPath {
     }
 }
 
+// ── /net/tcp/connections parser ──────────────────────────────────────────────
+
+/// TCP state reported by `/net/tcp/connections`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TcpConnState {
+    Closed,
+    Listen,
+    SynSent,
+    SynReceived,
+    Established,
+    FinWait1,
+    FinWait2,
+    CloseWait,
+    Closing,
+    LastAck,
+    TimeWait,
+    Unknown,
+}
+
+/// One parsed line of `/net/tcp/connections`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcpConnectionInfo {
+    pub fid: u64,
+    pub local_addr: [u8; 4],
+    pub local_port: u16,
+    pub remote_addr: [u8; 4],
+    pub remote_port: u16,
+    pub state: TcpConnState,
+}
+
+fn parse_tcp_state(name: &str) -> TcpConnState {
+    match name {
+        "CLOSED" => TcpConnState::Closed,
+        "LISTEN" => TcpConnState::Listen,
+        "SYN-SENT" => TcpConnState::SynSent,
+        "SYN-RECEIVED" => TcpConnState::SynReceived,
+        "ESTABLISHED" => TcpConnState::Established,
+        "FIN-WAIT-1" => TcpConnState::FinWait1,
+        "FIN-WAIT-2" => TcpConnState::FinWait2,
+        "CLOSE-WAIT" => TcpConnState::CloseWait,
+        "CLOSING" => TcpConnState::Closing,
+        "LAST-ACK" => TcpConnState::LastAck,
+        "TIME-WAIT" => TcpConnState::TimeWait,
+        _ => TcpConnState::Unknown,
+    }
+}
+
+/// Parses `a.b.c.d:port` (as printed by strate-net).
+pub fn parse_ipv4_port(token: &str) -> Option<([u8; 4], u16)> {
+    let (addr, port) = token.split_once(':')?;
+    let mut octets = [0u8; 4];
+    let mut parts = addr.split('.');
+    for octet in &mut octets {
+        *octet = parts.next()?.parse::<u8>().ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    let port = port.parse::<u16>().ok()?;
+    Some((octets, port))
+}
+
+/// Parses one `/net/tcp/connections` line:
+/// `fid=<n> local=<ip:port> remote=<ip:port> state=<NAME>` or the
+/// `local_port=<n>` variant used before endpoints are known.
+pub fn parse_tcp_connection_line(line: &str) -> Option<TcpConnectionInfo> {
+    let mut fid = 0u64;
+    let mut has_fid = false;
+    let mut local: Option<([u8; 4], u16)> = None;
+    let mut local_port = 0u16;
+    let mut remote: Option<([u8; 4], u16)> = None;
+    let mut state = TcpConnState::Unknown;
+    for token in line.split_whitespace() {
+        if let Some(value) = token.strip_prefix("fid=") {
+            fid = value.parse().ok()?;
+            has_fid = true;
+        } else if let Some(value) = token.strip_prefix("local=") {
+            local = parse_ipv4_port(value);
+        } else if let Some(value) = token.strip_prefix("local_port=") {
+            local_port = value.parse().ok()?;
+        } else if let Some(value) = token.strip_prefix("remote=") {
+            remote = parse_ipv4_port(value);
+        } else if let Some(value) = token.strip_prefix("state=") {
+            state = parse_tcp_state(value);
+        }
+    }
+    if !has_fid {
+        return None;
+    }
+    let (local_addr, local_port) = match local {
+        Some((addr, port)) => (addr, port),
+        None => ([0; 4], local_port),
+    };
+    let (remote_addr, remote_port) = remote.unwrap_or(([0; 4], 0));
+    Some(TcpConnectionInfo {
+        fid,
+        local_addr,
+        local_port,
+        remote_addr,
+        remote_port,
+        state,
+    })
+}
+
 // ── Signal constants ─────────────────────────────────────────────────────────
 
 /// Linux signal numbers for the calls that need a raw number rather than a
@@ -852,5 +959,37 @@ mod tests {
                 .as_str(),
             "/net/udp/send/255.255.255.255/65535"
         );
+    }
+
+    #[test]
+    fn parses_net_tcp_connections_lines() {
+        let established = parse_tcp_connection_line(
+            "fid=7 local=10.0.0.2:40000 remote=10.0.0.1:80 state=ESTABLISHED",
+        )
+        .unwrap();
+        assert_eq!(established.fid, 7);
+        assert_eq!(established.local_addr, [10, 0, 0, 2]);
+        assert_eq!(established.local_port, 40000);
+        assert_eq!(established.remote_addr, [10, 0, 0, 1]);
+        assert_eq!(established.remote_port, 80);
+        assert_eq!(established.state, TcpConnState::Established);
+
+        let pending = parse_tcp_connection_line(
+            "fid=9 local_port=40001 remote=192.168.0.1:443 state=SYN-SENT",
+        )
+        .unwrap();
+        assert_eq!(pending.local_port, 40001);
+        assert_eq!(pending.state, TcpConnState::SynSent);
+        assert_eq!(pending.remote_addr, [192, 168, 0, 1]);
+
+        assert!(parse_tcp_connection_line("none").is_none());
+        assert!(parse_tcp_connection_line("state=CLOSED").is_none());
+        assert_eq!(
+            parse_ipv4_port("1.2.3.4:65535"),
+            Some(([1, 2, 3, 4], 65535))
+        );
+        assert_eq!(parse_ipv4_port("1.2.3.4:65536"), None);
+        assert_eq!(parse_ipv4_port("1.2.3:80"), None);
+        assert_eq!(parse_ipv4_port("1.2.3.4.5:80"), None);
     }
 }
