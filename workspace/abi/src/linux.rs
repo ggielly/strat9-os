@@ -355,6 +355,198 @@ pub fn write_dirent64(
     Some(reclen)
 }
 
+// ── Sockets (AF_INET) ────────────────────────────────────────────────────────
+
+/// Linux `struct sockaddr_in` (16 bytes on x86_64).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SockAddrIn {
+    /// Address family (`AF_INET` = 2).
+    pub family: u16,
+    /// Port in host byte order (wire is big-endian).
+    pub port: u16,
+    /// IPv4 address bytes.
+    pub addr: [u8; 4],
+}
+
+impl SockAddrIn {
+    /// Parses a userspace `sockaddr_in`; returns `None` for a short buffer or
+    /// a family other than `AF_INET`.
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 16 {
+            return None;
+        }
+        let family = u16::from_le_bytes([bytes[0], bytes[1]]);
+        if family != 2 {
+            return None;
+        }
+        let port = u16::from_be_bytes([bytes[2], bytes[3]]);
+        Some(Self {
+            family,
+            port,
+            addr: [bytes[4], bytes[5], bytes[6], bytes[7]],
+        })
+    }
+
+    /// Encodes the wire representation.
+    pub fn to_bytes(&self) -> [u8; 16] {
+        let mut raw = [0u8; 16];
+        raw[0..2].copy_from_slice(&self.family.to_ne_bytes());
+        raw[2..4].copy_from_slice(&self.port.to_be_bytes());
+        raw[4..8].copy_from_slice(&self.addr);
+        raw
+    }
+}
+
+/// Allocation-free formatter for `/net` VFS paths used by the Linux socket
+/// layer. The kernel and the host tests share this exact formatting.
+#[derive(Clone, Copy)]
+pub struct LinuxNetPath {
+    buf: [u8; 96],
+    len: usize,
+}
+
+impl LinuxNetPath {
+    fn new() -> Self {
+        Self {
+            buf: [0; 96],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, text: &str) -> Option<()> {
+        let bytes = text.as_bytes();
+        if self.len + bytes.len() > self.buf.len() {
+            return None;
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        Some(())
+    }
+
+    fn push_u16(&mut self, value: u16) -> Option<()> {
+        let mut digits = [0u8; 5];
+        let mut v = value;
+        let mut n = 0;
+        loop {
+            digits[n] = b'0' + (v % 10) as u8;
+            n += 1;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        let mut out = [0u8; 5];
+        let mut i = 0;
+        while n > 0 {
+            n -= 1;
+            out[i] = digits[n];
+            i += 1;
+        }
+        self.push(core::str::from_utf8(&out[..i]).ok()?)
+    }
+
+    fn push_u64(&mut self, value: u64) -> Option<()> {
+        let mut digits = [0u8; 20];
+        let mut v = value;
+        let mut n = 0;
+        loop {
+            digits[n] = b'0' + (v % 10) as u8;
+            n += 1;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        let mut out = [0u8; 20];
+        let mut i = 0;
+        while n > 0 {
+            n -= 1;
+            out[i] = digits[n];
+            i += 1;
+        }
+        self.push(core::str::from_utf8(&out[..i]).ok()?)
+    }
+
+    fn push_ipv4(&mut self, addr: [u8; 4]) -> Option<()> {
+        for (i, octet) in addr.iter().enumerate() {
+            self.push_u16(u16::from(*octet))?;
+            if i != 3 {
+                self.push(".")?;
+            }
+        }
+        Some(())
+    }
+
+    /// `/net/tcp/connect/<ip>/<port>[/<local_port>]` (`local_port == 0`
+    /// omits the optional trailing component).
+    pub fn tcp_connect(addr: [u8; 4], port: u16, local_port: u16) -> Option<Self> {
+        let mut path = Self::new();
+        path.push("/net/tcp/connect/")?;
+        path.push_ipv4(addr)?;
+        path.push("/")?;
+        path.push_u16(port)?;
+        if local_port != 0 {
+            path.push("/")?;
+            path.push_u16(local_port)?;
+        }
+        Some(path)
+    }
+
+    /// `/net/tcp/accept/<port>`
+    pub fn tcp_accept(port: u16) -> Option<Self> {
+        let mut path = Self::new();
+        path.push("/net/tcp/accept/")?;
+        path.push_u16(port)?;
+        Some(path)
+    }
+
+    /// `/net/tcp/adopt/<fid>`
+    pub fn tcp_adopt(fid: u64) -> Option<Self> {
+        let mut path = Self::new();
+        path.push("/net/tcp/adopt/")?;
+        path.push_u64(fid)?;
+        Some(path)
+    }
+
+    /// `/net/udp/bind/<port>`
+    pub fn udp_bind(port: u16) -> Option<Self> {
+        let mut path = Self::new();
+        path.push("/net/udp/bind/")?;
+        path.push_u16(port)?;
+        Some(path)
+    }
+
+    /// `/net/udp/connect/<ip>/<port>`
+    pub fn udp_connect(addr: [u8; 4], port: u16) -> Option<Self> {
+        let mut path = Self::new();
+        path.push("/net/udp/connect/")?;
+        path.push_ipv4(addr)?;
+        path.push("/")?;
+        path.push_u16(port)?;
+        Some(path)
+    }
+
+    /// `/net/udp/send/<ip>/<port>`
+    pub fn udp_send(addr: [u8; 4], port: u16) -> Option<Self> {
+        let mut path = Self::new();
+        path.push("/net/udp/send/")?;
+        path.push_ipv4(addr)?;
+        path.push("/")?;
+        path.push_u16(port)?;
+        Some(path)
+    }
+
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl core::fmt::Debug for LinuxNetPath {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("LinuxNetPath").field(&self.as_str()).finish()
+    }
+}
+
 // ── Signal constants ─────────────────────────────────────────────────────────
 
 /// Linux signal numbers for the calls that need a raw number rather than a
@@ -604,5 +796,61 @@ mod tests {
             let back = strat9_open_flags_to_linux(strat9);
             assert_eq!(back, linux, "linux={:#o} back={:#o}", linux, back);
         }
+    }
+
+    #[test]
+    fn sockaddr_in_roundtrip_and_validation() {
+        let sa = SockAddrIn {
+            family: 2,
+            port: 8080,
+            addr: [10, 0, 0, 7],
+        };
+        let raw = sa.to_bytes();
+        assert_eq!(&raw[0..2], &[2, 0]);
+        assert_eq!(&raw[2..4], &[0x1f, 0x90]);
+        assert_eq!(SockAddrIn::parse(&raw), Some(sa));
+        assert!(SockAddrIn::parse(&raw[..8]).is_none());
+        let mut bad = raw;
+        bad[0] = 10;
+        assert!(SockAddrIn::parse(&bad).is_none());
+    }
+
+    #[test]
+    fn net_paths_match_strate_net_routes() {
+        let a = [192, 168, 1, 20];
+        assert_eq!(
+            LinuxNetPath::tcp_connect(a, 443, 0).unwrap().as_str(),
+            "/net/tcp/connect/192.168.1.20/443"
+        );
+        assert_eq!(
+            LinuxNetPath::tcp_connect(a, 443, 40000).unwrap().as_str(),
+            "/net/tcp/connect/192.168.1.20/443/40000"
+        );
+        assert_eq!(
+            LinuxNetPath::tcp_accept(8080).unwrap().as_str(),
+            "/net/tcp/accept/8080"
+        );
+        assert_eq!(
+            LinuxNetPath::tcp_adopt(42).unwrap().as_str(),
+            "/net/tcp/adopt/42"
+        );
+        assert_eq!(
+            LinuxNetPath::udp_bind(9999).unwrap().as_str(),
+            "/net/udp/bind/9999"
+        );
+        assert_eq!(
+            LinuxNetPath::udp_connect(a, 53).unwrap().as_str(),
+            "/net/udp/connect/192.168.1.20/53"
+        );
+        assert_eq!(
+            LinuxNetPath::udp_send(a, 53).unwrap().as_str(),
+            "/net/udp/send/192.168.1.20/53"
+        );
+        assert_eq!(
+            LinuxNetPath::udp_send([255, 255, 255, 255], 65535)
+                .unwrap()
+                .as_str(),
+            "/net/udp/send/255.255.255.255/65535"
+        );
     }
 }

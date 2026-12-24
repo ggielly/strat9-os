@@ -48,6 +48,7 @@ pub mod ipc_port;
 pub mod ipc_ring;
 pub mod ipc_v2;
 pub mod linux;
+pub mod linux_socket;
 pub mod mmap;
 pub mod net;
 pub mod numbers;

@@ -913,6 +913,15 @@ struct Silo {
     launch_env: Vec<String>,
     /// Working directory configured by `SYS_SILO_SET_LAUNCH`.
     launch_cwd: Option<String>,
+    /// Container rootfs configured by `SYS_SILO_SET_LAUNCH`; when set the
+    /// silo's tasks resolve absolute paths under this host directory.
+    rootfs: Option<String>,
+    /// Per-silo UTS nodename/domainname (partial UTS namespace).
+    hostname: Option<String>,
+    domainname: Option<String>,
+    /// Credentials applied to tasks started in this silo.
+    launch_uid: u32,
+    launch_gid: u32,
     tasks: HVec<TaskId, 64>,
     granted_caps: HVec<u64, 64>,
     granted_resources: HVec<GrantedResource, 32>,
@@ -1111,6 +1120,11 @@ impl SiloManager {
             launch_argv: Vec::new(),
             launch_env: Vec::new(),
             launch_cwd: None,
+            rootfs: None,
+            hostname: None,
+            domainname: None,
+            launch_uid: 0,
+            launch_gid: 0,
             tasks: HVec::new(),
             granted_caps: HVec::new(),
             granted_resources: HVec::new(),
@@ -1861,6 +1875,29 @@ pub fn try_silo_id_for_task(task: &Task) -> Option<u32> {
     }
 }
 
+/// Container rootfs prefix configured for the current task's silo.
+pub fn rootfs_for_current_task() -> Option<String> {
+    let task = current_task_clone()?;
+    let mgr = SILO_MANAGER.lock();
+    let silo_id = mgr.silo_for_task(task.id)?;
+    mgr.get(silo_id).ok()?.rootfs.clone()
+}
+
+/// UTS nodename/domainname configured for the current task's silo.
+pub fn uts_for_current_task() -> Option<(String, String)> {
+    let task = current_task_clone()?;
+    let mgr = SILO_MANAGER.lock();
+    let silo_id = mgr.silo_for_task(task.id)?;
+    let silo = mgr.get(silo_id).ok()?;
+    if silo.hostname.is_none() && silo.domainname.is_none() {
+        return None;
+    }
+    Some((
+        silo.hostname.clone().unwrap_or_default(),
+        silo.domainname.clone().unwrap_or_default(),
+    ))
+}
+
 /// Return silo identity + memory accounting for a task, if the task belongs to a silo.
 ///
 /// Tuple layout:
@@ -1981,6 +2018,11 @@ pub fn kernel_spawn_strate(
             launch_argv: Vec::new(),
             launch_env: Vec::new(),
             launch_cwd: None,
+            rootfs: None,
+            hostname: None,
+            domainname: None,
+            launch_uid: 0,
+            launch_gid: 0,
             tasks: HVec::new(),
             granted_caps: HVec::new(),
             granted_resources: HVec::new(),
@@ -2040,6 +2082,7 @@ pub fn kernel_spawn_strate(
             &task_name,
             &[],
             &[],
+            None,
             &seed_caps,
             account,
         )
@@ -2251,6 +2294,11 @@ pub fn register_boot_strate_task(task_id: TaskId, label: &str) -> Result<u32, Sy
             launch_argv: Vec::new(),
             launch_env: Vec::new(),
             launch_cwd: None,
+            rootfs: None,
+            hostname: None,
+            domainname: None,
+            launch_uid: 0,
+            launch_gid: 0,
             tasks: {
                 let mut v = HVec::new();
                 let _ = v.push(task_id);
@@ -2831,6 +2879,47 @@ fn read_launch_strings(ptr: u64, len: u64) -> Result<Vec<String>, SyscallError> 
     Ok(out)
 }
 
+/// Reads an optional NUL-terminated absolute path from a launch buffer.
+fn read_launch_path(ptr: u64, len: u64) -> Result<Option<String>, SyscallError> {
+    if len == 0 {
+        return Ok(None);
+    }
+    if ptr == 0 || len > MAX_LAUNCH_STRING as u64 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let bytes = UserSliceRead::new(ptr, len as usize)?.read_to_vec()?;
+    let end = bytes
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or(SyscallError::InvalidArgument)?;
+    let text = core::str::from_utf8(&bytes[..end]).map_err(|_| SyscallError::InvalidArgument)?;
+    if !text.starts_with('/') || text.bytes().any(|b| b == 0) {
+        return Err(SyscallError::InvalidArgument);
+    }
+    Ok(Some(String::from(text)))
+}
+
+/// Reads an optional NUL-terminated short name (UTS hostname/domainname).
+fn read_launch_name(ptr: u64, len: u64) -> Result<Option<String>, SyscallError> {
+    if len == 0 {
+        return Ok(None);
+    }
+    const MAX_UTS_NAME: u64 = 65;
+    if ptr == 0 || len > MAX_UTS_NAME {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let bytes = UserSliceRead::new(ptr, len as usize)?.read_to_vec()?;
+    let end = bytes
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or(SyscallError::InvalidArgument)?;
+    let text = core::str::from_utf8(&bytes[..end]).map_err(|_| SyscallError::InvalidArgument)?;
+    if text.bytes().any(|b| b == 0) {
+        return Err(SyscallError::InvalidArgument);
+    }
+    Ok(Some(String::from(text)))
+}
+
 /// SYS_SILO_SET_LAUNCH (815): configure argv/env/cwd for the next start.
 ///
 /// The caller must hold the silo-admin capability and a write capability on
@@ -2862,24 +2951,14 @@ pub fn sys_silo_set_launch(handle: u64, launch_ptr: u64) -> Result<u64, SyscallE
 
     let argv = read_launch_strings(field(0), field(1))?;
     let env = read_launch_strings(field(2), field(3))?;
-    let cwd = if field(5) == 0 {
-        None
-    } else {
-        if field(4) == 0 || field(5) > MAX_LAUNCH_STRING as u64 {
-            return Err(SyscallError::InvalidArgument);
-        }
-        let bytes = UserSliceRead::new(field(4), field(5) as usize)?.read_to_vec()?;
-        let end = bytes
-            .iter()
-            .position(|&b| b == 0)
-            .ok_or(SyscallError::InvalidArgument)?;
-        let text =
-            core::str::from_utf8(&bytes[..end]).map_err(|_| SyscallError::InvalidArgument)?;
-        if !text.starts_with('/') {
-            return Err(SyscallError::InvalidArgument);
-        }
-        Some(String::from(text))
-    };
+    let cwd = read_launch_path(field(4), field(5))?;
+    let rootfs = read_launch_path(field(6), field(7))?;
+    let hostname = read_launch_name(field(8), field(9))?;
+    let domainname = read_launch_name(field(10), field(11))?;
+    let launch_uid =
+        u32::try_from(field(12)).map_err(|_| SyscallError::InvalidArgument)?;
+    let launch_gid =
+        u32::try_from(field(13)).map_err(|_| SyscallError::InvalidArgument)?;
 
     let mut mgr = SILO_MANAGER.lock();
     let silo = mgr.get_mut(sid)?;
@@ -2896,6 +2975,11 @@ pub fn sys_silo_set_launch(handle: u64, launch_ptr: u64) -> Result<u64, SyscallE
     silo.launch_argv = argv;
     silo.launch_env = env;
     silo.launch_cwd = cwd;
+    silo.rootfs = rootfs;
+    silo.hostname = hostname;
+    silo.domainname = domainname;
+    silo.launch_uid = launch_uid;
+    silo.launch_gid = launch_gid;
     mgr.push_event(SiloEvent {
         silo_id: sid as u64,
         kind: SiloEventKind::Updated,
@@ -2956,6 +3040,9 @@ fn start_silo_by_id(silo_id: u32, instance_name: Option<&str>) -> Result<u64, Sy
         launch_argv,
         launch_env,
         launch_cwd,
+        launch_rootfs,
+        launch_uid,
+        launch_gid,
     ) = {
         let mut mgr = SILO_MANAGER.lock();
         let silo = mgr.get_mut(silo_id)?;
@@ -2974,6 +3061,9 @@ fn start_silo_by_id(silo_id: u32, instance_name: Option<&str>) -> Result<u64, Sy
         let launch_argv = silo.launch_argv.clone();
         let launch_env = silo.launch_env.clone();
         let launch_cwd = silo.launch_cwd.clone();
+        let launch_rootfs = silo.rootfs.clone();
+        let launch_uid = silo.launch_uid;
+        let launch_gid = silo.launch_gid;
         if can_start && within_task_limit {
             silo.state = SiloState::Loading;
         }
@@ -2990,6 +3080,9 @@ fn start_silo_by_id(silo_id: u32, instance_name: Option<&str>) -> Result<u64, Sy
             launch_argv,
             launch_env,
             launch_cwd,
+            launch_rootfs,
+            launch_uid,
+            launch_gid,
         )
     };
 
@@ -3114,6 +3207,7 @@ fn start_silo_by_id(silo_id: u32, instance_name: Option<&str>) -> Result<u64, Sy
         &task_name,
         &launch_argv_refs,
         &launch_env_refs,
+        launch_rootfs.as_deref(),
         &seed_caps,
         account,
     )
@@ -3148,6 +3242,10 @@ fn start_silo_by_id(silo_id: u32, instance_name: Option<&str>) -> Result<u64, Sy
     if let Some(cwd) = launch_cwd {
         *task.process.cwd.lock() = cwd;
     }
+    task.uid.store(launch_uid, Ordering::Relaxed);
+    task.euid.store(launch_uid, Ordering::Relaxed);
+    task.gid.store(launch_gid, Ordering::Relaxed);
+    task.egid.store(launch_gid, Ordering::Relaxed);
     let task_id = task.id;
     let task_pid = task.pid;
 

@@ -115,6 +115,9 @@ pub struct Process {
 
     /// IPC ABI v2 generation-tagged handle table.
     pub ipc_v2: SpinLock<crate::ipc::v2::HandleTable>,
+
+    /// Linux ABI socket table (fake socket fd -> slot + backing /net fd).
+    pub linux_sockets: SpinLock<crate::process::linux_socket::LinuxSocketTable>,
 }
 
 impl Process {
@@ -136,6 +139,7 @@ impl Process {
             umask: AtomicU32::new(0o022),
             ipc_quota: IpcQuota::new(),
             ipc_v2: SpinLock::new(crate::ipc::v2::HandleTable::new()),
+            linux_sockets: SpinLock::new(crate::process::linux_socket::LinuxSocketTable::new()),
         }
     }
 

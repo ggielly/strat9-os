@@ -1863,6 +1863,7 @@ pub(crate) fn load_elf_task_in_silo(
     name: &str,
     argv: &[&str],
     envp: &[&str],
+    rootfs: Option<&str>,
     seed_caps: &[Capability],
     account: Arc<crate::silo::SiloMemoryAccount>,
 ) -> Result<Arc<Task>, &'static str> {
@@ -1871,6 +1872,7 @@ pub(crate) fn load_elf_task_in_silo(
         name,
         argv,
         envp,
+        rootfs,
         seed_caps,
         USER_STACK_PAGES,
         Some(account),
@@ -2179,8 +2181,18 @@ struct InterpreterImage {
 }
 
 /// Read, map and relocate the `PT_INTERP` dynamic loader named `path`.
-fn load_interpreter(user_as: &AddressSpace, path: &str) -> Result<InterpreterImage, &'static str> {
-    let interp_data = read_elf_from_vfs(path)?;
+fn load_interpreter(
+    user_as: &AddressSpace,
+    path: &str,
+    rootfs: Option<&str>,
+) -> Result<InterpreterImage, &'static str> {
+    let full_path = match (rootfs, path.starts_with('/')) {
+        (Some(root), true) if !root.is_empty() && root != "/" => {
+            alloc::format!("{}{}", root.trim_end_matches('/'), path)
+        }
+        _ => alloc::string::String::from(path),
+    };
+    let interp_data = read_elf_from_vfs(&full_path)?;
     let interp_header = parse_header(&interp_data)?;
     let interp_phdrs: Vec<Elf64Phdr> =
         try_collect_exact(interp_header.program_headers(&interp_data))?;
@@ -2574,6 +2586,7 @@ fn load_elf_task_inner(
         name,
         &argv,
         &[],
+        None,
         seed_caps,
         stack_pages,
         memory_account,
@@ -2586,6 +2599,7 @@ fn load_elf_task_inner_args(
     name: &str,
     argv: &[&str],
     envp: &[&str],
+    rootfs: Option<&str>,
     seed_caps: &[Capability],
     stack_pages: usize,
     memory_account: Option<Arc<crate::silo::SiloMemoryAccount>>,
@@ -2667,7 +2681,7 @@ fn load_elf_task_inner_args(
     let mut runtime_entry = entry;
     let mut interp_base: Option<u64> = None;
     if let Some(path) = interp_path {
-        let interp = load_interpreter(&user_as, path)?;
+        let interp = load_interpreter(&user_as, path, rootfs)?;
         runtime_entry = interp.entry;
         interp_base = Some(interp.base);
         log::info!(
@@ -2767,7 +2781,8 @@ pub fn load_elf_image(
     let mut runtime_entry = entry;
     let mut interp_base = None;
     if let Some(path) = interp_path {
-        let interp = load_interpreter(user_as, path)?;
+        let rootfs = crate::silo::rootfs_for_current_task();
+        let interp = load_interpreter(user_as, path, rootfs.as_deref())?;
         runtime_entry = interp.entry;
         interp_base = Some(interp.base);
     }

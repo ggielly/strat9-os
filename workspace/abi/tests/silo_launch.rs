@@ -8,13 +8,21 @@ use strat9_abi::{
 
 #[test]
 fn silo_launch_wire_layout_is_stable() {
-    assert_eq!(core::mem::size_of::<SiloLaunch>(), 48);
+    assert_eq!(core::mem::size_of::<SiloLaunch>(), 112);
     assert_eq!(core::mem::offset_of!(SiloLaunch, argv_ptr), 0);
     assert_eq!(core::mem::offset_of!(SiloLaunch, argv_len), 8);
     assert_eq!(core::mem::offset_of!(SiloLaunch, env_ptr), 16);
     assert_eq!(core::mem::offset_of!(SiloLaunch, env_len), 24);
     assert_eq!(core::mem::offset_of!(SiloLaunch, cwd_ptr), 32);
     assert_eq!(core::mem::offset_of!(SiloLaunch, cwd_len), 40);
+    assert_eq!(core::mem::offset_of!(SiloLaunch, root_ptr), 48);
+    assert_eq!(core::mem::offset_of!(SiloLaunch, root_len), 56);
+    assert_eq!(core::mem::offset_of!(SiloLaunch, hostname_ptr), 64);
+    assert_eq!(core::mem::offset_of!(SiloLaunch, hostname_len), 72);
+    assert_eq!(core::mem::offset_of!(SiloLaunch, domainname_ptr), 80);
+    assert_eq!(core::mem::offset_of!(SiloLaunch, domainname_len), 88);
+    assert_eq!(core::mem::offset_of!(SiloLaunch, uid), 96);
+    assert_eq!(core::mem::offset_of!(SiloLaunch, gid), 104);
 }
 
 #[test]
