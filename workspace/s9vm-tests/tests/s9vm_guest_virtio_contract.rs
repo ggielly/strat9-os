@@ -197,8 +197,14 @@ fn guest_drivers_speak_the_engine_device_protocol() {
         "an unlabelled sector must be reported as a label mismatch"
     );
 
-    // --- virtio-net: one frame through the transmit queue -----------------
+    // --- virtio-net: one frame through the transmit queue, one through RX --
     let net_device = Rc::new(RefCell::new(kernel::virtio_net::VirtioNet::new()));
+    let mut inbound = [0u8; 60];
+    inbound[..6].copy_from_slice(&[0xFF; 6]);
+    for (index, byte) in inbound.iter_mut().enumerate().skip(6) {
+        *byte = index as u8;
+    }
+    net_device.borrow_mut().push_frame(&inbound);
     let net = NetworkTransport {
         device: Rc::clone(&net_device),
     };
@@ -211,5 +217,25 @@ fn guest_drivers_speak_the_engine_device_protocol() {
         net_device.borrow().frames_sent(),
         1,
         "the model must record exactly one transmitted frame"
+    );
+    assert_eq!(
+        virtio_net::received_frame_len(),
+        Some(inbound.len()),
+        "the pending inbound frame must be delivered to the guest RX buffer"
+    );
+    let mut received = [0u8; 64];
+    assert_eq!(
+        virtio_net::copy_received_frame(&mut received),
+        Some(inbound.len())
+    );
+    assert_eq!(
+        &received[..inbound.len()],
+        &inbound[..],
+        "the guest must receive the exact bytes the model delivered"
+    );
+    assert_eq!(
+        net_device.borrow().frames_received(),
+        1,
+        "the model must record exactly one received frame"
     );
 }
