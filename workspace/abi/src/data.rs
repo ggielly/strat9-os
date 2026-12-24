@@ -135,6 +135,31 @@ pub struct SiloLaunch {
     pub uid: u64,
     /// Group id applied to the launched task.
     pub gid: u64,
+    /// Pointer to an array of `SiloMountDesc` (0 = none).
+    pub mounts_ptr: u64,
+    /// Number of mount descriptors in the array.
+    pub mounts_count: u64,
+}
+
+/// One bind mount requested for a silo through `SYS_SILO_SET_LAUNCH`.
+///
+/// Both paths are NUL-terminated strings in the caller's address space;
+/// lengths include the NUL. `flags` bit 0 marks the mount read-only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+pub struct SiloMountDesc {
+    pub dest_ptr: u64,
+    pub dest_len: u64,
+    pub src_ptr: u64,
+    pub src_len: u64,
+    pub flags: u64,
+}
+
+impl SiloMountDesc {
+    /// Size of one mount descriptor.
+    pub const SIZE: usize = core::mem::size_of::<Self>();
+    /// `flags` bit: writes under this mount are refused.
+    pub const FLAG_READ_ONLY: u64 = 1;
 }
 
 impl SiloLaunch {

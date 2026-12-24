@@ -81,9 +81,11 @@ Process and signals: `fork`, `vfork`, `clone` (without `CLONE_VM`), `execve`,
   paths are translated under the silo rootfs before the silo unveil policy is
   checked, and `PT_INTERP` is resolved inside that rootfs. Per-silo UTS
   nodename/domainname and the spec's `uid`/`gid` are applied to the launched
-  task (`uname` reports them), but mount tables, full namespaces, cgroups and
-  seccomp are not enforced yet; `mounts` and `namespaces` are carried in
-  `SiloSpec` without being applied.
+  task (`uname` reports them). Bind mounts whose source is an absolute path
+  are applied as per-silo prefix redirections with read-only enforcement;
+  `tmpfs`/`proc` style mounts without a host source are skipped, and full
+  namespaces, cgroups and seccomp are not enforced yet. The `namespaces`
+  list is carried in `SiloSpec` without being applied.
 - **Dynamic linking** works when the interpreter is present under the silo
   rootfs (`/lib/...`); static Linux binaries run without one.
 - `io_uring`, `rseq`, `statx`, `clone3`, `openat2`, `waitid`, `getcpu` and
@@ -124,14 +126,16 @@ with `SYS_SILO_SET_LAUNCH` and starts the resolved entrypoint as the silo's
 `oci-container` strate. Unreadable or invalid bundles refuse the silo launch
 with a diagnostic.
 
-`SYS_SILO_SET_LAUNCH` (815) takes a `SiloLaunch` ABI structure (112 bytes)
+`SYS_SILO_SET_LAUNCH` (815) takes a `SiloLaunch` ABI structure (128 bytes)
 pointing to NUL-separated `argv`/`env` buffers, optional `cwd`, `rootfs`,
-`hostname` and `domainname`, plus `uid`/`gid`. The kernel copies them into the
-silo record: the ELF loader builds the initial stack (`argc`/`argv`/`envp`/
-auxv), `PT_INTERP` is resolved inside `rootfs`, the VFS prefix-maps every
-absolute path of the silo's tasks under `rootfs` (with `..`/dirfd escapes
-refused), `uname` reports the silo UTS names, and the launched task gets the
-spec credentials. `mounts` and full `namespaces` are still carried only.
+`hostname` and `domainname`, `uid`/`gid`, and an optional array of
+`SiloMountDesc { dest_ptr, dest_len, src_ptr, src_len, flags }` (40 bytes each,
+`FLAG_READ_ONLY` = bit 0). The kernel copies them into the silo record: the ELF
+loader builds the initial stack (`argc`/`argv`/`envp`/auxv), `PT_INTERP` is
+resolved inside `rootfs`, the VFS prefix-maps every absolute path of the
+silo's tasks under `rootfs` with longest-prefix bind mounts on top (and
+`..`/dirfd escapes or writes to read-only mounts refused), `uname` reports the
+silo UTS names, and the launched task gets the spec credentials.
 
 The pure `linux_abi` / `oci_bundle` keys are validated by `init-config`
 (absolute bundle path, no `..`) and covered by its host tests.

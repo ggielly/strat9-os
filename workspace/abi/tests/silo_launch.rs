@@ -2,13 +2,13 @@
 // Copyright (C) 2023-26 Guillaume Gielly
 
 use strat9_abi::{
-    data::SiloLaunch,
+    data::{SiloLaunch, SiloMountDesc},
     syscall::{PROC_ABI_LINUX, PROC_ABI_NATIVE, SYS_PROC_SET_ABI, SYS_SILO_SET_LAUNCH},
 };
 
 #[test]
 fn silo_launch_wire_layout_is_stable() {
-    assert_eq!(core::mem::size_of::<SiloLaunch>(), 112);
+    assert_eq!(core::mem::size_of::<SiloLaunch>(), 128);
     assert_eq!(core::mem::offset_of!(SiloLaunch, argv_ptr), 0);
     assert_eq!(core::mem::offset_of!(SiloLaunch, argv_len), 8);
     assert_eq!(core::mem::offset_of!(SiloLaunch, env_ptr), 16);
@@ -23,6 +23,18 @@ fn silo_launch_wire_layout_is_stable() {
     assert_eq!(core::mem::offset_of!(SiloLaunch, domainname_len), 88);
     assert_eq!(core::mem::offset_of!(SiloLaunch, uid), 96);
     assert_eq!(core::mem::offset_of!(SiloLaunch, gid), 104);
+    assert_eq!(core::mem::offset_of!(SiloLaunch, mounts_ptr), 112);
+    assert_eq!(core::mem::offset_of!(SiloLaunch, mounts_count), 120);
+}
+
+#[test]
+fn silo_mount_desc_layout_is_stable() {
+    assert_eq!(core::mem::size_of::<SiloMountDesc>(), 40);
+    assert_eq!(core::mem::offset_of!(SiloMountDesc, dest_ptr), 0);
+    assert_eq!(core::mem::offset_of!(SiloMountDesc, dest_len), 8);
+    assert_eq!(core::mem::offset_of!(SiloMountDesc, src_ptr), 16);
+    assert_eq!(core::mem::offset_of!(SiloMountDesc, src_len), 24);
+    assert_eq!(core::mem::offset_of!(SiloMountDesc, flags), 32);
 }
 
 #[test]
