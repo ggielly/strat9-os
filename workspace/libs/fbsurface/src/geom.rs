@@ -322,9 +322,11 @@ impl<const N: usize> RectSet<N> {
     }
 
     /// Sum of the areas. Adjacent rects are merged, so this does not
-    /// double-count the common case.
+    /// double-count the common case. Saturates instead of overflowing on
+    /// caller-supplied extreme rectangles.
     pub fn total_area(&self) -> u64 {
-        self.iter().map(Rect::area).sum()
+        self.iter()
+            .fold(0u64, |total, rect| total.saturating_add(rect.area()))
     }
 }
 
@@ -503,5 +505,14 @@ mod tests {
         let mut set = RectSet::<0>::empty();
         set.include(Rect::new(1, 2, 3, 4));
         assert!(set.is_empty());
+    }
+
+    #[test]
+    fn total_area_saturates_instead_of_overflowing() {
+        let mut set = RectSet::<4>::empty();
+        set.include(Rect::new(0, 0, u32::MAX, 3_000_000_000));
+        set.include(Rect::new(0, 3_000_000_001, u32::MAX, 3_000_000_000));
+        assert_eq!(set.len(), 2);
+        assert_eq!(set.total_area(), u64::MAX);
     }
 }

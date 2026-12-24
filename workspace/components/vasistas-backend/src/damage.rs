@@ -128,8 +128,11 @@ impl<const N: usize> DamageSet<N> {
     }
 
     /// Sum of the rectangle areas. Disjoint rectangles do not double-count.
+    /// Saturates instead of overflowing on caller-supplied extreme rectangles.
     pub fn total_area(&self) -> u64 {
-        self.iter().map(|r| r.w as u64 * r.h as u64).sum()
+        self.iter().fold(0u64, |total, r| {
+            total.saturating_add(r.w as u64 * r.h as u64)
+        })
     }
 }
 
@@ -241,6 +244,15 @@ mod tests {
         // then the new rect was appended. Coverage is a superset, no drop.
         assert_eq!(set.total_area(), 1100 + 4);
         assert_eq!(set.bounds(), rect(0, 0, 110, 10));
+    }
+
+    #[test]
+    fn total_area_saturates_instead_of_overflowing() {
+        let mut set = DamageSet::<4>::empty();
+        set.include(rect(0, i32::MIN, u32::MAX, 2_200_000_000));
+        set.include(rect(0, 52_516_353, u32::MAX, 2_200_000_000));
+        assert_eq!(set.len(), 2);
+        assert_eq!(set.total_area(), u64::MAX);
     }
 
     #[test]
