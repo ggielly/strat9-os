@@ -761,9 +761,15 @@ impl SvmVcpu {
     }
 
     /// Sets the guest instruction pointer.
+    ///
+    /// The instruction that caused the exit has completed once its `rip` is
+    /// advanced; drop any STI / MOV-SS interrupt shadow it left in the VMCB.
     pub fn set_guest_rip(&mut self, rip: u64) {
         self.guest.rip = rip;
-        self.vmcb_mut().write64(save::RIP, rip);
+        self.guest.interruptibility &= !0b11;
+        let vmcb = self.vmcb_mut();
+        vmcb.write64(save::RIP, rip);
+        svm_state::clear_interrupt_shadow(vmcb);
     }
 
     /// Advances the guest `rip` past the instruction that caused an exit.

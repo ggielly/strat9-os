@@ -575,3 +575,16 @@ fn push_used_validates_the_whole_used_entry_before_writing() {
     assert_eq!(queue.push_used(&mut memory, 0, 1), Err(QueueError::Memory));
     assert_eq!(memory.read_u16(MEMORY_SIZE as u64 - 2), Some(0xAAAA));
 }
+
+#[test]
+fn gpa_range_valid_accepts_a_range_ending_on_a_page_boundary() {
+    let mut memory = memory();
+    // Range ends exactly at the end of guest memory: no byte past the end is
+    // accessed or probed.
+    assert!(memory.gpa_range_valid(MEMORY_SIZE as u64 - 16, 16));
+    assert!(!memory.gpa_range_valid(MEMORY_SIZE as u64 - 16, 17));
+    // Same across internal pages, refusing a range that leaves guest memory.
+    let last_page = MEMORY_SIZE as u64 - 0x1000;
+    assert!(memory.gpa_range_valid(last_page, 0x1000));
+    assert!(!memory.gpa_range_valid(last_page, 0x1001));
+}

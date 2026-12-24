@@ -312,3 +312,27 @@ fn independent_timing_samples_merge_without_loss() {
     assert_eq!(first.total_rate().total(), 4);
     assert_eq!(first.total_rate().window(), 4);
 }
+
+#[test]
+fn merge_slice_charges_the_current_window_slot_and_ages() {
+    let mut world = WorldTiming::new();
+    for _ in 0..EXIT_RATE_WINDOW {
+        let mut slice = WorldTiming::new();
+        slice.record(ExitClass::IoPort, 10);
+        world.advance_window();
+        world.merge_slice(&slice);
+    }
+    // Each slice occupied its own slot: after a full window the total is 8
+    // and the window still holds all 8 records.
+    assert_eq!(world.rate(ExitClass::IoPort).total(), EXIT_RATE_WINDOW as u64);
+    assert_eq!(world.rate(ExitClass::IoPort).window(), EXIT_RATE_WINDOW as u64);
+    assert_eq!(world.total_rate().window(), EXIT_RATE_WINDOW as u64);
+    assert_eq!(world.total_rate().peak_window(), EXIT_RATE_WINDOW as u64);
+    // Advancing one more slice expires only the oldest record.
+    world.advance_window();
+    let mut slice = WorldTiming::new();
+    slice.record(ExitClass::IoPort, 10);
+    world.merge_slice(&slice);
+    assert_eq!(world.total_rate().window(), EXIT_RATE_WINDOW as u64);
+    assert_eq!(world.total_rate().total(), EXIT_RATE_WINDOW as u64 + 1);
+}

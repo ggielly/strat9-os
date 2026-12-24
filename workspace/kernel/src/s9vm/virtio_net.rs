@@ -270,7 +270,12 @@ impl VirtioNet {
     }
 
     /// Takes the transmitted bytes.
+    ///
+    /// The same output is also available with frame boundaries through
+    /// [`Self::drain_frames`]; draining either view clears both so the flat
+    /// buffer cannot fill permanently while the frame view is being consumed.
     pub fn drain_output(&mut self) -> Vec<u8> {
+        self.output_frames.clear();
         core::mem::take(&mut self.output)
     }
 
@@ -284,6 +289,7 @@ impl VirtioNet {
             return frames;
         }
         frames.extend(self.output_frames.drain(..));
+        self.output.clear();
         frames
     }
 

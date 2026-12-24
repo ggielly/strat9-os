@@ -426,6 +426,14 @@ fn cmdline_rejects_invalid_pointers() {
         ZeroPage::new().with_cmdline(u64::MAX, 1),
         Err(ZeroPageError::InvalidCmdlineAddress)
     );
+    // The terminating NUL itself must not land inside the zero page.
+    assert_eq!(
+        ZeroPage::new().with_cmdline(BOOT_PARAMS_GPA - 8, 8),
+        Err(ZeroPageError::InvalidCmdlineAddress)
+    );
+    assert!(ZeroPage::new()
+        .with_cmdline(BOOT_PARAMS_GPA + BOOT_PARAMS_SIZE as u64, 8)
+        .is_ok());
 }
 
 #[test]

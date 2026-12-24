@@ -62,6 +62,16 @@ pub const fn decode_cr8_access(qualification: u64) -> Option<Cr8Access> {
     }
 }
 
+/// Extracts the architectural CR8 value (TPR priority nibble, bits 7:4).
+pub const fn tpr_to_cr8(tpr: u8) -> u64 {
+    ((tpr >> 4) & 0xF) as u64
+}
+
+/// Expands a four-bit CR8 value into the local APIC TPR byte (bits 7:4).
+pub const fn cr8_to_tpr(cr8: u64) -> u8 {
+    ((cr8 & 0xF) as u8) << 4
+}
+
 /// Classifies a mapped region before device/ACPI windows are applied.
 pub const fn boot_region_kind(memtype: u8) -> u32 {
     if memtype == 0 {

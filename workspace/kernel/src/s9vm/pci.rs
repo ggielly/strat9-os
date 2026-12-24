@@ -917,17 +917,48 @@ impl VirtioCommonConfig {
     /// A driver that sets `DRIVER_OK` without having accepted the feature set
     /// first leaves the device in the `FAILED` state, as the specification
     /// requires; the MMIO transports apply the same rule through
-    /// `apply_status`.
+    /// `apply_status`. Unknown status bits, `FEATURES_OK` with an invalid
+    /// feature request (including a missing `VIRTIO_F_VERSION_1`) and
+    /// `DRIVER_OK` without `FEATURES_OK` all fail the device as well.
     pub fn set_device_status(&mut self, value: u8) {
         if value == 0 {
             self.reset_driver_state();
             return;
         }
-        if value & virtio_status::DRIVER_OK != 0 && value & virtio_status::FEATURES_OK == 0 {
-            self.device_status = virtio_status::FAILED | (value & !virtio_status::DRIVER_OK);
+        let known = virtio_status::ACKNOWLEDGE
+            | virtio_status::DRIVER
+            | virtio_status::DRIVER_OK
+            | virtio_status::FEATURES_OK
+            | virtio_status::NEEDS_RESET
+            | virtio_status::FAILED;
+        if value & !known != 0 {
+            self.device_status =
+                (self.device_status & !virtio_status::FEATURES_OK) | virtio_status::FAILED;
             return;
         }
-        self.device_status = value;
+        let mut next = value & !virtio_status::NEEDS_RESET;
+        if value & virtio_status::FAILED != 0 {
+            self.device_status = next | virtio_status::FAILED;
+            return;
+        }
+        if value & virtio_status::FEATURES_OK != 0 {
+            if self.device_status & virtio_status::FEATURES_OK == 0 {
+                let driver = self.driver_features;
+                if driver & !self.device_features != 0
+                    || (driver != 0 && driver & virtio_features::VERSION_1 == 0)
+                {
+                    self.device_status =
+                        (next & !virtio_status::FEATURES_OK) | virtio_status::FAILED;
+                    return;
+                }
+            }
+            next |= virtio_status::FEATURES_OK;
+        }
+        if value & virtio_status::DRIVER_OK != 0 && next & virtio_status::FEATURES_OK == 0 {
+            self.device_status = next | virtio_status::FAILED;
+            return;
+        }
+        self.device_status = next;
     }
 
     /// Full reset of the driver-visible state (status=0 semantics).

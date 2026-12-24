@@ -63,7 +63,7 @@ use super::{
     pic::Pic,
     pit::{self, Pit},
     rtc::{self, CmosRtc},
-    system::SystemControl,
+    system::{cr8_to_tpr, decode_cr8_access, tpr_to_cr8, Cr8Access, SystemControl},
     uart::{self, Uart},
     vga::Vga,
     virtio::QueueMemory,
@@ -92,8 +92,13 @@ const GUEST_1G_ADDR_MASK: u64 = 0x000F_FFFF_C000_0000;
 const LARGE_PAGE: u64 = 1 << 7;
 /// Present bit of a guest table entry.
 const GUEST_PRESENT: u64 = 1 << 0;
-/// Readable EPT entry (bit 0) : an EPT walk only succeeds on readable memory.
+/// Maximum guest physical address width covered (48 bits).
+const MAX_GPA: u64 = 1 << 48;
+
+/// Read permission bit of an EPT/NPT second-level entry (EPT bit 0).
 const EPT_READ: u64 = 1 << 0;
+/// Write permission bit of an EPT/NPT second-level entry (EPT bit 1).
+const EPT_WRITE: u64 = 1 << 1;
 
 /// Base of the local APIC page in the conventional guest memory map.
 pub const APIC_BASE: u64 = 0xFEE0_0000;
@@ -225,16 +230,30 @@ pub fn walk_second_level<M: PhysMemory + ?Sized>(
     ept_root: u64,
     gpa: u64,
 ) -> Option<(u64, u64)> {
+    walk_second_level_with_access(memory, ept_root, gpa, EPT_READ)
+}
+
+/// Walks the second-level tables requiring `required` permissions at every
+/// level (EPT/NPT permissions are the AND of every level's bits).
+fn walk_second_level_with_access<M: PhysMemory + ?Sized>(
+    memory: &mut M,
+    ept_root: u64,
+    gpa: u64,
+    required: u64,
+) -> Option<(u64, u64)> {
+    if gpa >= MAX_GPA {
+        return None;
+    }
     let table = ept_root & EPT_ADDR_MASK;
 
     let entry = memory.read_u64(table + index(gpa, 39) * 8)?;
-    if entry & EPT_READ == 0 {
+    if entry & required == 0 {
         return None;
     }
     let table = entry & EPT_ADDR_MASK;
 
     let entry = memory.read_u64(table + index(gpa, 30) * 8)?;
-    if entry & EPT_READ == 0 {
+    if entry & required == 0 {
         return None;
     }
     if entry & LARGE_PAGE != 0 {
@@ -244,7 +263,7 @@ pub fn walk_second_level<M: PhysMemory + ?Sized>(
     let table = entry & EPT_ADDR_MASK;
 
     let entry = memory.read_u64(table + index(gpa, 21) * 8)?;
-    if entry & EPT_READ == 0 {
+    if entry & required == 0 {
         return None;
     }
     if entry & LARGE_PAGE != 0 {
@@ -254,7 +273,7 @@ pub fn walk_second_level<M: PhysMemory + ?Sized>(
     let table = entry & EPT_ADDR_MASK;
 
     let entry = memory.read_u64(table + index(gpa, 12) * 8)?;
-    if entry & EPT_READ == 0 {
+    if entry & required == 0 {
         return None;
     }
     Some((
@@ -277,6 +296,9 @@ pub fn walk_guest<M: PhysMemory + ?Sized>(
     cr3: u64,
     linear: u64,
 ) -> Option<u64> {
+    if !is_canonical_linear(linear) {
+        return None;
+    }
     let table = cr3 & EPT_ADDR_MASK;
     let entry = read_physical_u64(memory, ept_root, table + index(linear, 39) * 8)?;
     if entry & GUEST_PRESENT == 0 {
@@ -307,6 +329,12 @@ pub fn walk_guest<M: PhysMemory + ?Sized>(
         return None;
     }
     Some((entry & GUEST_ADDR_MASK) | (linear & PAGE_OFFSET_MASK))
+}
+
+/// True when `linear` is canonical for 4-level paging (48-bit).
+const fn is_canonical_linear(linear: u64) -> bool {
+    let upper = linear >> 47;
+    upper == 0 || upper == 0x1_FFFF
 }
 
 /// Reads a 64-bit value at a guest-physical address.
@@ -408,41 +436,62 @@ impl<'a> MemoryView<'a> {
         }
     }
 
-    /// Returns true when every page of a linear byte range translates.
+    /// Returns true when every page of a linear byte range translates for a
+    /// guest read (guest and second-level tables, read permission).
     pub fn linear_range_valid(&mut self, linear: u64, len: u64) -> bool {
+        self.linear_range_valid_access(linear, len, EPT_READ)
+    }
+
+    /// Returns true when every page of a linear byte range translates for a
+    /// guest write (guest and second-level tables, write permission).
+    pub fn linear_write_range_valid(&mut self, linear: u64, len: u64) -> bool {
+        self.linear_range_valid_access(linear, len, EPT_WRITE)
+    }
+
+    fn linear_range_valid_access(&mut self, linear: u64, len: u64, required: u64) -> bool {
+        if len == 0 {
+            return true;
+        }
         let Some(end) = linear.checked_add(len) else {
             return false;
         };
         let mut address = linear;
         loop {
-            if self.translate_gpa(address).is_none() {
+            let Some(gpa) = self.translate_gpa(address) else {
+                return false;
+            };
+            if walk_second_level_with_access(self.memory, self.ept_root, gpa, required).is_none() {
                 return false;
             }
-            if address == end {
+            let page_remaining = PAGE_SIZE - (address & PAGE_OFFSET_MASK);
+            if page_remaining >= end - address {
                 return true;
             }
-            let next = address
-                .saturating_add(PAGE_SIZE - (address & PAGE_OFFSET_MASK))
-                .min(end);
-            if next <= address {
-                return false;
-            }
-            address = next;
+            address += page_remaining;
         }
     }
 
-    /// Translates a linear address to a host-physical address.
-    fn translate(&mut self, linear: u64) -> Option<u64> {
+    /// Translates a linear address to a host-physical address for `required`
+    /// second-level permissions.
+    fn translate_access(&mut self, linear: u64, required: u64) -> Option<u64> {
         let gpa = self.translate_gpa(linear)?;
-        let (hpa, _) = walk_second_level(self.memory, self.ept_root, gpa)?;
+        let (hpa, _) =
+            walk_second_level_with_access(self.memory, self.ept_root, gpa, required)?;
         Some(hpa)
+    }
+
+    /// Translates a linear address to a host-physical address for a read.
+    fn translate(&mut self, linear: u64) -> Option<u64> {
+        self.translate_access(linear, EPT_READ)
     }
 
     /// Reads `out.len()` bytes starting at a linear address.
     pub fn read(&mut self, linear: u64, out: &mut [u8]) -> bool {
         let mut done = 0usize;
         while done < out.len() {
-            let address = linear.wrapping_add(done as u64);
+            let Some(address) = linear.checked_add(done as u64) else {
+                return false;
+            };
             let Some(hpa) = self.translate(address) else {
                 return false;
             };
@@ -462,8 +511,10 @@ impl<'a> MemoryView<'a> {
     pub fn write(&mut self, linear: u64, bytes: &[u8]) -> bool {
         let mut done = 0usize;
         while done < bytes.len() {
-            let address = linear.wrapping_add(done as u64);
-            let Some(hpa) = self.translate(address) else {
+            let Some(address) = linear.checked_add(done as u64) else {
+                return false;
+            };
+            let Some(hpa) = self.translate_access(address, EPT_WRITE) else {
                 return false;
             };
             let chunk = core::cmp::min(
@@ -482,7 +533,9 @@ impl<'a> MemoryView<'a> {
     pub fn read_physical(&mut self, gpa: u64, out: &mut [u8]) -> bool {
         let mut done = 0usize;
         while done < out.len() {
-            let address = gpa.wrapping_add(done as u64);
+            let Some(address) = gpa.checked_add(done as u64) else {
+                return false;
+            };
             let Some((hpa, _)) = walk_second_level(self.memory, self.ept_root, address) else {
                 return false;
             };
@@ -502,8 +555,12 @@ impl<'a> MemoryView<'a> {
     pub fn write_physical(&mut self, gpa: u64, bytes: &[u8]) -> bool {
         let mut done = 0usize;
         while done < bytes.len() {
-            let address = gpa.wrapping_add(done as u64);
-            let Some((hpa, _)) = walk_second_level(self.memory, self.ept_root, address) else {
+            let Some(address) = gpa.checked_add(done as u64) else {
+                return false;
+            };
+            let Some((hpa, _)) =
+                walk_second_level_with_access(self.memory, self.ept_root, address, EPT_WRITE)
+            else {
                 return false;
             };
             let chunk = core::cmp::min(
@@ -545,27 +602,22 @@ impl QueueMemory for MemoryView<'_> {
     }
 
     fn gpa_range_valid(&mut self, gpa: u64, len: u64) -> bool {
-        let Some(end) = gpa.checked_add(len) else {
-            return false;
-        };
         if len == 0 {
             return true;
         }
+        let Some(end) = gpa.checked_add(len) else {
+            return false;
+        };
         let mut address = gpa;
         loop {
             if walk_second_level(self.memory, self.ept_root, address).is_none() {
                 return false;
             }
-            if address == end {
+            let page_remaining = PAGE_SIZE - (address & PAGE_OFFSET_MASK);
+            if page_remaining >= end - address {
                 return true;
             }
-            let next = address
-                .saturating_add(PAGE_SIZE - (address & PAGE_OFFSET_MASK))
-                .min(end);
-            if next <= address {
-                return false;
-            }
-            address = next;
+            address += page_remaining;
         }
     }
 }
@@ -1010,8 +1062,56 @@ pub fn handle_exit_with_length(
             guest_physical_address,
         ),
         ExitClass::Msr => handle_msr_exit(apic, devices, view, guest),
+        ExitClass::ControlRegister => {
+            handle_cr_exit(apic, view, guest, qualification, instruction_length)
+        }
         _ => Ok(false),
     }
+}
+
+/// Handles a control-register exit that targets CR8 (the architectural view
+/// of the local APIC TPR).
+///
+/// VT-x supplies the GPR and direction in the exit qualification. AMD-V
+/// interrupts CR8 reads/writes without that qualification, so when it is
+/// absent (or not a CR8 access) the instruction at RIP is decoded instead.
+fn handle_cr_exit(
+    apic: &mut LocalApic,
+    view: &mut MemoryView<'_>,
+    guest: &mut dyn GuestContext,
+    qualification: u64,
+    instruction_length: u32,
+) -> Result<bool, EmuError> {
+    if let Some(access) = decode_cr8_access(qualification) {
+        let next_rip = guest.rip().wrapping_add(u64::from(instruction_length));
+        match access {
+            Cr8Access::Read { register } => {
+                guest.set_gpr(register, tpr_to_cr8(apic.tpr()));
+            }
+            Cr8Access::Write { register } => {
+                let value = guest.gpr(register);
+                apic.mmio_write(apic_reg::TPR, u32::from(cr8_to_tpr(value)));
+            }
+        }
+        guest.set_rip(next_rip);
+        return Ok(true);
+    }
+    let linear = guest.cs_base().wrapping_add(guest.rip());
+    let mut bytes = [0u8; decode::MAX_INSTRUCTION];
+    if !view.read(linear, &mut bytes) {
+        return Ok(false);
+    }
+    let Some(access) = decode::decode_cr8(&bytes, guest.rip()) else {
+        return Ok(false);
+    };
+    if access.write {
+        let value = guest.gpr(access.register);
+        apic.mmio_write(apic_reg::TPR, u32::from(cr8_to_tpr(value)));
+    } else {
+        guest.set_gpr(access.register, tpr_to_cr8(apic.tpr()));
+    }
+    guest.set_rip(access.next_rip);
+    Ok(true)
 }
 
 /// Maximum elements moved in one replayed `INS`/`OUTS` instruction.
@@ -1186,7 +1286,12 @@ fn handle_string_port(
         let Some(linear) = base.checked_add(start) else {
             return Ok(false);
         };
-        if !view.linear_range_valid(linear, total_bytes) {
+        let valid = if is_in {
+            view.linear_write_range_valid(linear, total_bytes)
+        } else {
+            view.linear_range_valid(linear, total_bytes)
+        };
+        if !valid {
             return Ok(false);
         }
     }
@@ -1673,7 +1778,7 @@ fn handle_msr_exit(
     }
 
     if in_x2apic_window {
-        debug_assert!(x2apic::TPR <= msr);
+        debug_assert!((X2APIC_MSR_FIRST..=X2APIC_MSR_LAST).contains(&msr));
     }
     let eoi_vector = (access.write && in_x2apic_window && msr == x2apic::EOI)
         .then(|| in_service_vector(apic))
@@ -2017,21 +2122,24 @@ fn serve_mmio(
         _ => return false,
     };
     // Byte lanes may share a dword, but an access may never straddle two
-    // architectural registers.
+    // architectural registers. Device register files are dword-indexed, so
+    // the containing word is read and written at the aligned `word_offset`
+    // and the value is shifted into its byte lanes here.
     if offset / 4 != (end - 1) / 4 {
         return false;
     }
+    let word_offset = offset & !0x3;
     let shift = ((offset as u32) & 0x3) * 8;
     let mask = width_mask(u64::from(access.size));
     if access.write {
         let value = access
             .immediate
             .unwrap_or_else(|| guest.gpr(access.register));
-        let word = read_mmio(devices, apic, page, offset);
+        let word = read_mmio(devices, apic, page, word_offset);
         let merged = (word & !((mask as u32) << shift)) | (((value as u32) & mask as u32) << shift);
-        write_mmio(devices, apic, view, page, offset, merged);
+        write_mmio(devices, apic, view, page, word_offset, merged);
     } else {
-        let word = read_mmio(devices, apic, page, offset);
+        let word = read_mmio(devices, apic, page, word_offset);
         let value = (u64::from(word) >> shift) & mask;
         write_extended_register(guest, access, value);
     }
@@ -2041,11 +2149,11 @@ fn serve_mmio(
 /// Reads the 32-bit device register containing `offset`.
 fn read_mmio(devices: &Devices, apic: &LocalApic, page: DevicePage, offset: usize) -> u32 {
     match page {
-        DevicePage::Apic => apic.mmio_read(offset & 0xFFF),
-        DevicePage::IoApic => devices.ioapic.mmio_read(offset & 0xFF),
-        DevicePage::Console => devices.console.read(offset as u32 & 0xFFF),
-        DevicePage::Blk => devices.blk.read(offset as u32 & 0xFFF),
-        DevicePage::Net => devices.net.read(offset as u32 & 0xFFF),
+        DevicePage::Apic => apic.mmio_read(offset),
+        DevicePage::IoApic => devices.ioapic.mmio_read(offset),
+        DevicePage::Console => devices.console.read(offset as u32),
+        DevicePage::Blk => devices.blk.read(offset as u32),
+        DevicePage::Net => devices.net.read(offset as u32),
         // The HPET has 32/64-bit registers and is served before this path.
         DevicePage::Hpet => 0,
     }
@@ -2062,10 +2170,10 @@ fn write_mmio(
 ) {
     match page {
         DevicePage::Apic => {
-            let eoi_vector = (offset & 0xFFF == apic_reg::EOI)
+            let eoi_vector = (offset == apic_reg::EOI)
                 .then(|| in_service_vector(apic))
                 .flatten();
-            apic.mmio_write(offset & 0xFFF, value);
+            apic.mmio_write(offset, value);
             if let Some(vector) = eoi_vector {
                 devices
                     .ioapic
@@ -2073,7 +2181,7 @@ fn write_mmio(
             }
         }
         DevicePage::IoApic => {
-            devices.ioapic.mmio_write(offset & 0xFF, value);
+            devices.ioapic.mmio_write(offset, value);
             // A redirection entry may have been unmasked or reprogrammed while
             // its input line was already asserted.
             for pin in 0..PIN_COUNT {
@@ -2085,7 +2193,7 @@ fn write_mmio(
             }
         }
         DevicePage::Console => {
-            devices.console.write(offset as u32 & 0xFFF, value, view);
+            devices.console.write(offset as u32, value, view);
             // The line stays asserted until the guest acknowledges the virtio
             // interrupt status; a level-triggered entry therefore re-raises on
             // EOI while the status is still pending.
@@ -2093,12 +2201,12 @@ fn write_mmio(
             set_device_line(devices, apic, CONSOLE_IRQ_LINE, asserted);
         }
         DevicePage::Blk => {
-            devices.blk.write(offset as u32 & 0xFFF, value, view);
+            devices.blk.write(offset as u32, value, view);
             let asserted = devices.blk.interrupt_status() != 0;
             set_device_line(devices, apic, BLK_IRQ_LINE, asserted);
         }
         DevicePage::Net => {
-            devices.net.write(offset as u32 & 0xFFF, value, view);
+            devices.net.write(offset as u32, value, view);
             let asserted = devices.net.interrupt_status() != 0;
             set_device_line(devices, apic, NET_IRQ_LINE, asserted);
         }

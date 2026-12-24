@@ -9,9 +9,10 @@ mod pci;
 use alloc::vec::Vec;
 use pci::{
     class_code, command, common_reg, config as cfg, status, virtio_cfg_type, virtio_device_type,
-    virtio_features, Bar, BarKind, Capability, ConfigAddress, PciAddress, PciError, PciFunction,
-    PciHostBridge, CONFIG_ADDRESS, CONFIG_ADDRESS_ENABLE, CONFIG_DATA, HOST_BRIDGE_DEVICE_ID,
-    HOST_BRIDGE_VENDOR_ID, VIRTIO_BAR_SIZE, VIRTIO_MODERN_DEVICE_ID_BASE, VIRTIO_VENDOR_ID,
+    virtio_features, virtio_status, Bar, BarKind, Capability, ConfigAddress, PciAddress, PciError,
+    PciFunction, PciHostBridge, CONFIG_ADDRESS, CONFIG_ADDRESS_ENABLE, CONFIG_DATA,
+    HOST_BRIDGE_DEVICE_ID, HOST_BRIDGE_VENDOR_ID, VIRTIO_BAR_SIZE, VIRTIO_MODERN_DEVICE_ID_BASE,
+    VIRTIO_VENDOR_ID,
 };
 
 fn bridge() -> PciHostBridge {
@@ -630,6 +631,61 @@ fn device_status_reset_clears_driver_state() {
         0
     );
     assert_eq!(bridge.mmio_read(base + 0x1C, 2), Some(0));
+}
+
+#[test]
+fn device_status_applies_feature_and_status_validation() {
+    let (mut bridge, address) = virtio_bridge(virtio_device_type::CONSOLE);
+    program_bar(&mut bridge, address, 0x1_0000);
+    let base = 0x1_0000;
+    let status_offset = base + u64::from(common_reg::DEVICE_STATUS);
+    // Requesting a feature without VIRTIO_F_VERSION_1 must fail FEATURES_OK.
+    assert!(bridge.mmio_write(base + u64::from(common_reg::DRIVER_FEATURE), 4, 1));
+    assert!(bridge.mmio_write(
+        status_offset,
+        1,
+        u32::from(virtio_status::FEATURES_OK | virtio_status::DRIVER_OK)
+    ));
+    assert_eq!(
+        bridge.mmio_read(status_offset, 1),
+        Some(u32::from(virtio_status::FAILED | virtio_status::DRIVER_OK))
+    );
+    // Reset, request the console feature together with VERSION_1, and finish.
+    assert!(bridge.mmio_write(status_offset, 1, 0));
+    assert!(bridge.mmio_write(base + u64::from(common_reg::DRIVER_FEATURE), 4, 1));
+    assert!(bridge.mmio_write(base + 0x0C, 4, 1));
+    assert!(bridge.mmio_write(
+        status_offset,
+        1,
+        u32::from(virtio_status::ACKNOWLEDGE | virtio_status::DRIVER | virtio_status::FEATURES_OK)
+    ));
+    assert_eq!(
+        bridge.mmio_read(status_offset, 1),
+        Some(u32::from(
+            virtio_status::ACKNOWLEDGE | virtio_status::DRIVER | virtio_status::FEATURES_OK
+        ))
+    );
+    assert!(bridge.mmio_write(
+        status_offset,
+        1,
+        u32::from(
+            virtio_status::ACKNOWLEDGE
+                | virtio_status::DRIVER
+                | virtio_status::FEATURES_OK
+                | virtio_status::DRIVER_OK
+        )
+    ));
+    // Unknown status bits fail the device and clear FEATURES_OK.
+    assert!(bridge.mmio_write(status_offset, 1, 0x2F));
+    assert_eq!(
+        bridge.mmio_read(status_offset, 1),
+        Some(u32::from(
+            virtio_status::FAILED
+                | virtio_status::ACKNOWLEDGE
+                | virtio_status::DRIVER
+                | virtio_status::DRIVER_OK
+        ))
+    );
 }
 
 #[test]

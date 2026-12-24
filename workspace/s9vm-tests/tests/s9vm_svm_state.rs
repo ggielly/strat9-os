@@ -41,9 +41,9 @@ use guest::{
 };
 use svm_caps::EFER_SVME;
 use svm_state::{
-    ar_to_attrib, attrib_to_ar, configure_base_controls, load_guest_state, msrpm_allow, msrpm_bits,
-    run_bound_satisfied, set_interrupt_window, store_guest_state, v_intr, validate_xcr0,
-    validate_xsetbv, BASE_INTERCEPT3, DEFAULT_PAT, MSRPM_BYTES,
+    ar_to_attrib, attrib_to_ar, clear_interrupt_shadow, configure_base_controls, load_guest_state,
+    msrpm_allow, msrpm_bits, run_bound_satisfied, set_interrupt_window, store_guest_state, v_intr,
+    validate_xcr0, validate_xsetbv, BASE_INTERCEPT3, DEFAULT_PAT, MSRPM_BYTES,
 };
 use svm_vmcb::{ctl, intercept3, intercept4, intercept_cr, save, Vmcb};
 
@@ -395,4 +395,19 @@ fn msr_policy_is_idempotent_on_a_dirty_map() {
     build_msr_policy(&mut dirty, &[0x1B]);
     build_msr_policy(&mut clean, &[0x1B]);
     assert_eq!(dirty, clean);
+}
+
+#[test]
+fn clearing_the_interrupt_shadow_clears_the_guest_state() {
+    let mut vmcb = Vmcb::new();
+    let mut guest = sample_guest();
+    guest.interruptibility = 1;
+    load_guest_state(&mut vmcb, &guest);
+    assert_eq!(vmcb.read64(ctl::INTERRUPT_SHADOW), 1);
+    clear_interrupt_shadow(&mut vmcb);
+    assert_eq!(vmcb.read64(ctl::INTERRUPT_SHADOW), 0);
+    let mut out = sample_guest();
+    out.interruptibility = 1;
+    store_guest_state(&vmcb, &mut out);
+    assert_eq!(out.interruptibility, 0);
 }

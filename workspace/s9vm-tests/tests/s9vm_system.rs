@@ -86,3 +86,16 @@ fn decodes_only_cr8_control_register_exits() {
     assert_eq!(decode_cr8_access(3), None);
     assert_eq!(decode_cr8_access(9), None);
 }
+
+#[test]
+fn cr8_and_tpr_convert_through_the_priority_nibble() {
+    use system::{cr8_to_tpr, tpr_to_cr8};
+    assert_eq!(cr8_to_tpr(0), 0x00);
+    assert_eq!(cr8_to_tpr(0xF), 0xF0);
+    assert_eq!(tpr_to_cr8(0x00), 0);
+    assert_eq!(tpr_to_cr8(0xF0), 0xF);
+    assert_eq!(tpr_to_cr8(0x5F), 0x5);
+    for cr8 in 0..=0xF {
+        assert_eq!(tpr_to_cr8(cr8_to_tpr(cr8)), cr8);
+    }
+}

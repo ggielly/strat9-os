@@ -66,6 +66,7 @@ use emulate::{
     INTERRUPTIBILITY_STI_BLOCKING, IOAPIC_BASE,
 };
 use exit::ExitClass;
+use virtio::QueueMemory;
 
 // Physical layout of the synthetic machine (all identity mapped in EPT).
 const EPT_PML4: u64 = 0x0000;
@@ -574,6 +575,32 @@ fn ioapic_page_access_uses_the_indirect_window() {
     assert_eq!(guest.regs[1], u64::from(ioapic::VERSION));
     assert_eq!(guest.rip, rip + 5);
 }
+#[test]
+fn ioapic_page_offsets_beyond_the_register_window_do_not_alias() {
+    let mut memory = machine();
+    // mov [rax], ecx
+    let rip = load_code(&mut memory, &[0x89, 0x08]);
+    let mut guest = TestGuest::new(rip);
+    guest.regs[0] = IOAPIC_BASE + 0x100;
+    guest.regs[1] = 0x01;
+    let mut devices = Devices::new();
+    let mut apic = apic::LocalApic::new(0);
+    let mut view = view(&mut memory, &guest);
+    let handled = handle_exit(
+        &mut devices,
+        &mut apic,
+        &mut view,
+        &mut guest,
+        ExitClass::EptViolation,
+        0b010,
+        IOAPIC_BASE + 0x100,
+    )
+    .expect("emulated");
+    assert!(handled);
+    // 0x100 is not the selector register at 0x00.
+    assert_eq!(devices.ioapic.selected(), 0);
+    assert_eq!(guest.rip, rip + 2);
+}
 
 #[test]
 fn instruction_fetch_violation_is_left_to_policy() {
@@ -678,6 +705,32 @@ fn rdmsr_reads_the_x2apic_tpr_into_edx_eax() {
     // EAX and EDX are 32-bit destinations, so their upper halves are cleared.
     assert_eq!(guest.regs[0], 0x0000_0050);
     assert_eq!(guest.regs[2], 0x0000_0000);
+    assert_eq!(guest.rip, rip + 2);
+}
+#[test]
+fn rdmsr_reads_the_x2apic_id_below_the_tpr_msr() {
+    let mut memory = machine();
+    let rip = load_code(&mut memory, &[0x0F, 0x32]);
+    let mut guest = TestGuest::new(rip);
+    guest.regs[1] = u64::from(apic::x2apic::ID);
+    let mut devices = Devices::new();
+    let mut apic = apic::LocalApic::new(7);
+    let mut view = view(&mut memory, &guest);
+    let handled = handle_exit(
+        &mut devices,
+        &mut apic,
+        &mut view,
+        &mut guest,
+        ExitClass::Msr,
+        0,
+        0,
+    )
+    .expect("emulated");
+    assert!(handled);
+    // x2APIC ID is 0x802, below TPR (0x808), and reports the APIC id in
+    // bits 31:24 of EAX like the xAPIC ID register.
+    assert_eq!(guest.regs[0], 0x0700_0000);
+    assert_eq!(guest.regs[2], 0);
     assert_eq!(guest.rip, rip + 2);
 }
 
@@ -2601,4 +2654,141 @@ fn sync_injects_pic_legacy_vector_into_the_current_vcpu() {
     assert_eq!(apics[0].pending_vector(), Some(emulate::UART_IRQ_VECTOR));
     assert_eq!(apics[1].pending_vector(), Some(emulate::UART_IRQ_VECTOR));
     assert_eq!(devices.pic.master().isr(), 1 << uart::IRQ_LINE);
+}
+
+#[test]
+fn second_level_walk_rejects_gpas_above_the_48_bit_limit() {
+    let mut memory = machine();
+    // The low 48-bit alias is mapped; bits 48+ must not alias it.
+    assert!(walk_second_level(&mut memory, EPT_PML4, 0x1234).is_some());
+    assert!(walk_second_level(&mut memory, EPT_PML4, (1u64 << 48) | 0x1234).is_none());
+}
+
+#[test]
+fn memory_view_enforces_ept_write_permission() {
+    let mut memory = machine();
+    // Clear the EPT write bit on the 2 MiB leaf, keeping read/execute.
+    memory.write_u64(EPT_PD, 0x0 | 0x5 | 0x80);
+    let guest = TestGuest::new(CODE_PAGE);
+    let mut view = view(&mut memory, &guest);
+    let mut byte = [0u8; 1];
+    assert!(view.read(DATA_PAGE, &mut byte));
+    assert!(!view.write(DATA_PAGE, &[0x5A]));
+    assert!(!view.write_physical(DATA_PAGE, &[0x5A]));
+}
+
+#[test]
+fn linear_and_gpa_ranges_ending_on_a_page_boundary_validate() {
+    let mut memory = machine();
+    let guest = TestGuest::new(CODE_PAGE);
+    let mut view = view(&mut memory, &guest);
+    // The guest page table maps 0x0000..0x10000 and the EPT leaf maps
+    // 0x000000..0x200000: both ranges end exactly at a mapped boundary.
+    assert!(view.linear_range_valid(0xF000, 0x1000));
+    assert!(!view.linear_range_valid(0xF000, 0x1001));
+    assert!(view.gpa_range_valid(0x1F_FFF0, 16));
+    assert!(!view.gpa_range_valid(0x1F_FFF0, 17));
+}
+
+#[test]
+fn apic_page_byte_read_extracts_the_containing_dword_lane() {
+    let mut memory = machine();
+    // mov cl, byte [rax]
+    let rip = load_code(&mut memory, &[0x8A, 0x08]);
+    let mut guest = TestGuest::new(rip);
+    guest.regs[0] = emulate::APIC_BASE + 0x23;
+    let mut devices = Devices::new();
+    let mut apic = apic::LocalApic::new(5);
+    let mut view = view(&mut memory, &guest);
+    let handled = handle_exit(
+        &mut devices,
+        &mut apic,
+        &mut view,
+        &mut guest,
+        ExitClass::EptViolation,
+        0b001,
+        emulate::APIC_BASE + 0x23,
+    )
+    .expect("byte MMIO read");
+    assert!(handled);
+    // APIC id 5 lives in bits 31:24 of the ID dword at offset 0x20.
+    assert_eq!(guest.regs[1] & 0xFF, 5);
+    assert_eq!(guest.rip, rip + 2);
+}
+
+#[test]
+fn string_ins_prevalidation_honours_ept_write_permission() {
+    let mut memory = machine();
+    // Deny writes in the second-level tables.
+    memory.write_u64(EPT_PD, 0x0 | 0x5 | 0x80);
+    let rip = load_code(&mut memory, &[0xF3, 0x6C]);
+    let mut guest = TestGuest::new(rip);
+    guest.regs[7] = DATA_PAGE;
+    guest.regs[1] = 4;
+    let mut devices = Devices::new();
+    devices.fw_cfg.select(fwcfg::SIGNATURE);
+    let qualification =
+        (u64::from(fwcfg::DATA_PORT) << 16) | 0x08 | 0x10 | 0x20;
+    let mut view = view(&mut memory, &guest);
+    let handled = handle_exit_with_length(
+        &mut devices,
+        &mut apic::LocalApic::new(0),
+        &mut view,
+        &mut guest,
+        ExitClass::IoPort,
+        qualification,
+        0,
+        2,
+    )
+    .expect("no host error");
+    assert!(!handled);
+    assert_eq!(guest.rip, rip);
+    assert_eq!(guest.regs[7], DATA_PAGE);
+    // The fw_cfg cursor was not advanced by the refused transfer.
+    assert_eq!(devices.fw_cfg.read_byte(), b'Q');
+}
+
+#[test]
+fn control_register_exit_replays_cr8_from_instruction_bytes() {
+    let mut memory = machine();
+    // 44 0F 22 C1 : mov cr8, rcx (REX.R selects CR8, rm=1 selects RCX).
+    let rip = load_code(&mut memory, &[0x44, 0x0F, 0x22, 0xC1]);
+    let mut guest = TestGuest::new(rip);
+    guest.regs[1] = 0x02;
+    let mut devices = Devices::new();
+    let mut apic = apic::LocalApic::new(0);
+    let mut memory_view = view(&mut memory, &guest);
+    let handled = handle_exit(
+        &mut devices,
+        &mut apic,
+        &mut memory_view,
+        &mut guest,
+        ExitClass::ControlRegister,
+        0,
+        0,
+    )
+    .expect("emulated cr8 write");
+    assert!(handled);
+    assert_eq!(apic.tpr(), 0x20);
+    assert_eq!(guest.rip, rip + 4);
+    drop(memory_view);
+
+    // 44 0F 20 C0 : mov rax, cr8.
+    let rip = load_code(&mut memory, &[0x44, 0x0F, 0x20, 0xC0]);
+    let mut guest = TestGuest::new(rip);
+    let mut memory_view = view(&mut memory, &guest);
+    apic.mmio_write(apic::reg::TPR, 0x70);
+    let handled = handle_exit(
+        &mut devices,
+        &mut apic,
+        &mut memory_view,
+        &mut guest,
+        ExitClass::ControlRegister,
+        0,
+        0,
+    )
+    .expect("emulated cr8 read");
+    assert!(handled);
+    assert_eq!(guest.regs[0], 7);
+    assert_eq!(guest.rip, rip + 4);
 }

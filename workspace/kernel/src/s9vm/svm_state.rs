@@ -314,6 +314,16 @@ pub fn set_interrupt_window(vmcb: &mut Vmcb, enable: bool) {
     vmcb.write32(ctl::CLEAN, 0);
 }
 
+/// Clears the guest STI / MOV-SS interrupt shadow after an instruction
+/// completed through host emulation (the hardware would have cleared it when
+/// the instruction retired).
+pub fn clear_interrupt_shadow(vmcb: &mut Vmcb) {
+    let shadow = vmcb.read64(ctl::INTERRUPT_SHADOW);
+    if shadow & 1 != 0 {
+        vmcb.write64(ctl::INTERRUPT_SHADOW, shadow & !1);
+    }
+}
+
 /// True if a guest `xsetbv` of `value` into XCR0 is architecturally valid
 /// given the host-supported mask `supported`.
 ///
