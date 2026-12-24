@@ -60,10 +60,11 @@ other options no-op), `seccomp` (`SECCOMP_SET_MODE_FILTER`,
 `sched_getaffinity`, `sched_setaffinity`.
 
 Async I/O: `io_uring_setup` (425), `io_uring_enter` (426) and
-`io_uring_register` (427) with Linux x86_64 ring layouts, synchronous
-READ/WRITE/READV/WRITEV/FSYNC/CLOSE/POLL_ADD/SENDMSG/RECVMSG/SEND/RECV
-completions and queued TIMEOUT delivery (with `min_complete` waiting on the
-next timeout).
+`io_uring_register` (427) with Linux x86_64 ring layouts, READ/WRITE/READV/
+WRITEV/FSYNC/CLOSE/POLL_ADD/SENDMSG/RECVMSG/SEND/RECV completions, queued
+TIMEOUT/LINK_TIMEOUT and ACCEPT/CONNECT/OPENAT/OPENAT2/STATX/ASYNC_CANCEL
+opcodes, linked SQE chains, an async retry queue (`IOSQE_ASYNC` and blocked
+ops), cooperative SQPOLL and software IOPOLL (`GETEVENTS` reaping).
 Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket/raw), `bind`,
 `connect`, `listen`, `accept`, `accept4`, `sendto`, `recvfrom`, `socketpair`
 (AF_UNIX stream/dgram/seqpacket, in-memory queues), `sendmsg`, `recvmsg`,
@@ -208,15 +209,27 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket/raw), `b
   `rt_sigreturn` and `exit`; any other syscall terminates the task with
   `SIGKILL`. Strict mode and BPF filters are mutually exclusive, `fork`
   inherits the mode, and `PR_GET_SECCOMP` reports 1 (strict) or 2 (filter).
-- **`io_uring`** is synchronous for I/O opcodes: `io_uring_setup/enter/register`,
-  Linux x86_64 SQ/CQ/SQE mappings via `IORING_OFF_*`, NOP/READ/WRITE/
-  READV/WRITEV/FSYNC/CLOSE/POLL_ADD/SENDMSG/RECVMSG/SEND/RECV completions,
-  queued TIMEOUT expiry (`-ETIME`) and buffer/file registration. No SQPOLL/
-  IOPOLL, async worker queue, linked timeouts or advanced opcodes such as
-  ACCEPT/CONNECT/OPENAT yet.
+- **`io_uring`** uses Linux x86_64 SQ/CQ/SQE mappings via `IORING_OFF_*` and
+  supports NOP/READ/WRITE/READV/WRITEV/FSYNC/CLOSE/POLL_ADD/SENDMSG/RECVMSG/
+  SEND/RECV plus advanced opcodes ACCEPT, CONNECT, OPENAT, OPENAT2, STATX and
+  ASYNC_CANCEL, buffer/file registration, `IOSQE_ASYNC`, `IOSQE_IO_LINK`/
+  `IOSQE_IO_HARDLINK`, `IOSQE_CQE_SKIP_SUCCESS`, and linked chains with
+  `IORING_OP_LINK_TIMEOUT` (expiry cancels the target with `-ECANCELED` and
+  delivers `-ETIME` on the timeout; early completion cancels the timeout with
+  `-ECANCELED`). Requests that would block are parked in a per-ring async queue
+  and retried by `io_uring_enter` waits, the post-switch deferred worker, and
+  for `IORING_SETUP_SQPOLL` rings by a cooperative syscall-entry driver that
+  consumes SQEs without requiring `enter`; SQPOLL idle expiry sets
+  `IORING_SQ_NEED_WAKEUP` and is cleared by `IORING_ENTER_SQ_WAKEUP`.
+  `IORING_SETUP_IOPOLL` is software-emulated: completions are held and reaped
+  on `io_uring_enter` with `IORING_ENTER_GETEVENTS` (no hardware polled block
+  I/O). SQPOLL uses the task's kernel context rather than a dedicated polling
+  kthread, and `IORING_SETUP_SQ_AFF`/fixed-file/buffer opcode variants and
+  `IOSQE_IO_DRAIN` remain unsupported.
 - **Known remaining gaps**: cgroup namespace view/filesystem interface and
-  network namespace backend (fail-closed `/net` only), and
-  `SECCOMP_IOCTL_NOTIF_ADDFD`/multiple independent listener filters.
+  network namespace backend (fail-closed `/net` only),
+  `SECCOMP_IOCTL_NOTIF_ADDFD`/multiple independent listener filters, and the
+  remaining io_uring advanced opcodes/fixed-buffer semantics listed above.
 
 ## Container namespace (per silo)
 
@@ -297,7 +310,9 @@ normal `[[silos.strates]]` binary.
   runs `getpid`, `socket`+`close`, `brk`, `uname` (checking the `Linux`
   utsname bytes), `getuid`, `rseq` register/busy/unregister, `statx`,
   `openat2` (including `RESOLVE_BENEATH`), `io_uring` setup/enter/register
-  with POLL_ADD/SENDMSG/RECVMSG/TIMEOUT, `getcpu`, `waitid`, `socketpair` I/O,
+  with POLL_ADD/SENDMSG/RECVMSG/TIMEOUT/OPENAT/ACCEPT/CONNECT, `IOSQE_ASYNC`,
+  linked `LINK_TIMEOUT` (expiry and early-cancel paths), SQPOLL auto-submit and
+  wakeup, IOPOLL `GETEVENTS` reaping, `getcpu`, `waitid`, `socketpair` I/O,
   pathname `AF_UNIX` `bind`/`listen`/`connect`/`accept`, `SCM_RIGHTS` over
   `sendmsg`/`recvmsg`, `AF_UNIX` `SOCK_DGRAM`/`SOCK_SEQPACKET` and
   `SCM_CREDENTIALS`, blocking `poll`/`epoll_wait`/`recvmmsg` timeout expiry and

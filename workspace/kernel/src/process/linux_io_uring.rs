@@ -29,7 +29,8 @@
 //! through the direct map.
 
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use strat9_abi::linux::io_uring as uring;
 
 use crate::{
     memory::{self, phys_to_virt, PhysFrame},
@@ -63,6 +64,35 @@ pub const CQ_CQES_OFF: u64 = 64;
 pub const MAX_IO_URING_ENTRIES: u32 = 256;
 
 static NEXT_RING_ID: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_RINGS: AtomicU32 = AtomicU32::new(0);
+static ACTIVE_SQPOLL_RINGS: AtomicU32 = AtomicU32::new(0);
+
+/// A linked timeout armed on a pending request.
+#[derive(Clone, Copy, Debug)]
+pub struct LinkTimeout {
+    pub user_data: u64,
+    pub deadline_ns: u64,
+}
+
+/// A submission parked in the ring's async worker queue.
+#[derive(Clone, Copy)]
+pub struct PendingOp {
+    pub sqe: crate::async_io::ops::AsyncSqe,
+    /// Deadline for `IORING_OP_TIMEOUT` requests.
+    pub deadline_ns: Option<u64>,
+    /// Optional `IORING_OP_LINK_TIMEOUT` attached to this request.
+    pub link_timeout: Option<LinkTimeout>,
+}
+
+/// True while any ring exists (used by deferred-work tick scheduling).
+pub fn has_active_rings() -> bool {
+    ACTIVE_RINGS.load(Ordering::Relaxed) > 0
+}
+
+/// True while any SQPOLL ring exists (used by the syscall entry driver).
+pub fn has_sqpoll_rings() -> bool {
+    ACTIVE_SQPOLL_RINGS.load(Ordering::Relaxed) > 0
+}
 
 /// A single Linux io_uring instance.
 pub struct LinuxIoUring {
@@ -76,13 +106,24 @@ pub struct LinuxIoUring {
     pub cq_order: u8,
     pub sqes_frame: PhysFrame,
     pub sqes_order: u8,
+    pub setup_flags: u32,
+    pub sq_thread_cpu: u32,
+    pub sq_thread_idle: u32,
     pub registered_buffers: SpinLock<Vec<(u64, u64)>>,
     pub registered_files: SpinLock<Vec<i32>>,
     /// Mapping cap ids handed to mapped ring pages; their ownership refs
     /// keep the frames alive and release them on unmap/revoke.
     mapping_caps: SpinLock<Vec<crate::capability::CapId>>,
-    /// Pending `IORING_OP_TIMEOUT` entries as `(user_data, deadline_ns)`.
-    pending_timeouts: SpinLock<Vec<(u64, u64)>>,
+    /// Pending async requests (including timeouts and link chains).
+    pub pending_ops: SpinLock<Vec<PendingOp>>,
+    /// IOPOLL completions held until `io_uring_enter(GETEVENTS)`.
+    pub deferred_cqes: SpinLock<Vec<(u64, i32, u32)>>,
+    /// Last SQ activity timestamp for SQPOLL idle handling.
+    last_sq_activity_ns: AtomicU64,
+    /// Set while `io_uring_enter` is running for this ring so the deferred
+    /// worker does not mutate CQ state concurrently with the syscall's local
+    /// CQ writer (the syscall retries pending ops itself while waiting).
+    enter_active: AtomicBool,
 }
 
 fn write_u32(base: u64, off: u64, value: u32) {
@@ -110,7 +151,13 @@ fn pages_for(bytes: usize) -> usize {
 
 impl LinuxIoUring {
     /// Allocate and initialize a ring with at least `requested` SQ entries.
-    pub fn create(owner_pid: u32, requested: u32) -> Result<Arc<Self>, SyscallError> {
+    pub fn create(
+        owner_pid: u32,
+        requested: u32,
+        setup_flags: u32,
+        sq_thread_cpu: u32,
+        sq_thread_idle: u32,
+    ) -> Result<Arc<Self>, SyscallError> {
         if requested == 0 || requested > MAX_IO_URING_ENTRIES {
             return Err(SyscallError::InvalidArgument);
         }
@@ -156,11 +203,14 @@ impl LinuxIoUring {
         write_u32(cq, CQ_TAIL_OFF, 0);
         write_u32(cq, CQ_OVERFLOW_OFF, 0);
 
-        Ok(Arc::new(Self {
+        let ring = Arc::new(Self {
             id: NEXT_RING_ID.fetch_add(1, Ordering::Relaxed),
             owner_pid,
             entries,
             cq_entries,
+            setup_flags,
+            sq_thread_cpu,
+            sq_thread_idle,
             sq_frame,
             sq_order,
             cq_frame,
@@ -170,8 +220,18 @@ impl LinuxIoUring {
             registered_buffers: SpinLock::new(Vec::new()),
             registered_files: SpinLock::new(Vec::new()),
             mapping_caps: SpinLock::new(Vec::new()),
-            pending_timeouts: SpinLock::new(Vec::new()),
-        }))
+            pending_ops: SpinLock::new(Vec::new()),
+            deferred_cqes: SpinLock::new(Vec::new()),
+            last_sq_activity_ns: AtomicU64::new(
+                crate::syscall::time::current_time_ns(),
+            ),
+            enter_active: AtomicBool::new(false),
+        });
+        ACTIVE_RINGS.fetch_add(1, Ordering::Relaxed);
+        if setup_flags & uring::IORING_SETUP_SQPOLL != 0 {
+            ACTIVE_SQPOLL_RINGS.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(ring)
     }
 
     pub fn sq_virt(&self) -> u64 {
@@ -223,37 +283,55 @@ impl LinuxIoUring {
         self.mapping_caps.lock().extend(caps);
     }
 
-    pub fn add_timeout(&self, user_data: u64, deadline_ns: u64) {
-        self.pending_timeouts.lock().push((user_data, deadline_ns));
+    pub fn is_sqpoll(&self) -> bool {
+        self.setup_flags & uring::IORING_SETUP_SQPOLL != 0
     }
 
-    /// Remove and return user_data of expired timeouts.
-    pub fn take_expired_timeouts(&self, now_ns: u64) -> Vec<u64> {
-        let mut pending = self.pending_timeouts.lock();
-        let mut expired = Vec::new();
-        let mut keep = Vec::new();
-        for (user_data, deadline) in pending.drain(..) {
-            if deadline <= now_ns {
-                expired.push(user_data);
-            } else {
-                keep.push((user_data, deadline));
+    pub fn is_iopoll(&self) -> bool {
+        self.setup_flags & uring::IORING_SETUP_IOPOLL != 0
+    }
+
+    pub fn mark_sq_activity(&self, now_ns: u64) {
+        self.last_sq_activity_ns.store(now_ns, Ordering::Relaxed);
+    }
+
+    pub fn last_sq_activity(&self) -> u64 {
+        self.last_sq_activity_ns.load(Ordering::Relaxed)
+    }
+
+    /// Earliest deadline among pending timeouts and linked timeouts.
+    pub fn next_deadline(&self) -> Option<u64> {
+        let mut min: Option<u64> = None;
+        for op in self.pending_ops.lock().iter() {
+            if let Some(deadline) = op.deadline_ns {
+                min = Some(min.map_or(deadline, |current| current.min(deadline)));
+            }
+            if let Some(link) = op.link_timeout {
+                min = Some(min.map_or(link.deadline_ns, |current| current.min(link.deadline_ns)));
             }
         }
-        *pending = keep;
-        expired
+        min
     }
 
-    pub fn next_timeout_deadline(&self) -> Option<u64> {
-        self.pending_timeouts
-            .lock()
-            .iter()
-            .map(|(_, deadline)| *deadline)
-            .min()
+    pub fn has_pending_ops(&self) -> bool {
+        !self.pending_ops.lock().is_empty()
+    }
+
+    pub fn is_enter_active(&self) -> bool {
+        self.enter_active.load(Ordering::Acquire)
+    }
+
+    pub fn set_enter_active(&self, active: bool) {
+        self.enter_active.store(active, Ordering::Release);
     }
 }
 
 impl Drop for LinuxIoUring {
     fn drop(&mut self) {
+        ACTIVE_RINGS.fetch_sub(1, Ordering::Relaxed);
+        if self.is_sqpoll() {
+            ACTIVE_SQPOLL_RINGS.fetch_sub(1, Ordering::Relaxed);
+        }
         let caps = core::mem::take(&mut *self.mapping_caps.lock());
         if caps.is_empty() {
             // Never mapped: the ring owns the contiguous blocks directly.
@@ -295,6 +373,10 @@ impl LinuxIoUringTable {
 
     pub fn remove(&mut self, fd: u32) -> Option<Arc<LinuxIoUring>> {
         self.entries.remove(&fd)
+    }
+
+    pub fn snapshot(&self) -> Vec<Arc<LinuxIoUring>> {
+        self.entries.values().cloned().collect()
     }
 
     pub fn is_empty(&self) -> bool {

@@ -23,9 +23,15 @@
 //!
 //! The ring pages use the Linux x86_64 layout: SQ ring with
 //! head/tail/mask/entries/flags/dropped/array, a separate SQE array, and a
-//! CQ ring with head/tail/mask/entries/overflow/cqes. Operations are
-//! completed synchronously by `io_uring_enter` for NOP, READV/WRITEV,
-//! READ/WRITE, FSYNC and CLOSE; unsupported opcodes complete with `-ENOSYS`.
+//! CQ ring with head/tail/mask/entries/overflow/cqes. Submissions complete
+//! inline when they can make progress; operations that would block (or carry
+//! `IOSQE_ASYNC`) are parked in a per-ring async queue and retried by
+//! `io_uring_enter`, by the post-switch deferred worker, and for
+//! `IORING_SETUP_SQPOLL` rings by the cooperative SQPOLL driver on syscall
+//! entry. `IORING_SETUP_IOPOLL` completions are held until
+//! `io_uring_enter(..., IORING_ENTER_GETEVENTS, ...)`. Linked SQEs,
+//! `IORING_OP_LINK_TIMEOUT`, `IORING_OP_ASYNC_CANCEL` and advanced opcodes
+//! (`ACCEPT`, `CONNECT`, `OPENAT`, `OPENAT2`, `STATX`) are supported.
 
 use alloc::vec::Vec;
 
@@ -34,41 +40,31 @@ use crate::{
     process::{
         current_task_clone,
         linux_io_uring::{
-            LinuxIoUring, CQ_CQES_OFF, CQ_ENTRIES_OFF, CQ_HEAD_OFF, CQ_MASK_OFF, CQ_OVERFLOW_OFF,
-            CQ_TAIL_OFF, SQ_ARRAY_OFF, SQ_DROPPED_OFF, SQ_ENTRIES_OFF, SQ_FLAGS_OFF, SQ_HEAD_OFF,
-            SQ_MASK_OFF, SQ_TAIL_OFF,
+            LinuxIoUring, LinkTimeout, PendingOp, CQ_CQES_OFF,
+            CQ_ENTRIES_OFF, CQ_HEAD_OFF, CQ_MASK_OFF, CQ_OVERFLOW_OFF, CQ_TAIL_OFF, SQ_ARRAY_OFF,
+            SQ_DROPPED_OFF, SQ_ENTRIES_OFF, SQ_FLAGS_OFF, SQ_HEAD_OFF, SQ_MASK_OFF, SQ_TAIL_OFF,
         },
     },
+    syscall::{error::SyscallError, linux, linux_socket},
     vfs::{self, OpenFlags},
 };
 use core::sync::atomic::{fence, Ordering};
+use strat9_abi::linux::io_uring as uring;
 
-use super::{error::SyscallError, linux_socket};
+pub use crate::process::linux_io_uring::{has_active_rings, has_sqpoll_rings};
 
 const PARAMS_SIZE: usize = 120;
 const MAX_REGISTER_ENTRIES: u32 = 1024;
 
-const IORING_OP_NOP: u8 = 0;
-const IORING_OP_READV: u8 = 1;
-const IORING_OP_WRITEV: u8 = 2;
-const IORING_OP_FSYNC: u8 = 3;
-const IORING_OP_POLL_ADD: u8 = 6;
-const IORING_OP_POLL_REMOVE: u8 = 7;
-const IORING_OP_SENDMSG: u8 = 9;
-const IORING_OP_RECVMSG: u8 = 10;
-const IORING_OP_TIMEOUT: u8 = 11;
-const IORING_OP_TIMEOUT_REMOVE: u8 = 12;
-const IORING_OP_CLOSE: u8 = 19;
-const IORING_OP_READ: u8 = 22;
-const IORING_OP_WRITE: u8 = 23;
-const IORING_OP_SEND: u8 = 26;
-const IORING_OP_RECV: u8 = 27;
+const ETIME: i32 = -62;
+const MSG_DONTWAIT: u32 = 0x40;
+const POLLIN: i16 = 0x0001;
+const POLLOUT: i16 = 0x0004;
 
-const IORING_REGISTER_BUFFERS: u32 = 0;
-const IORING_UNREGISTER_BUFFERS: u32 = 1;
-const IORING_REGISTER_FILES: u32 = 2;
-const IORING_UNREGISTER_FILES: u32 = 3;
-const IORING_REGISTER_FILES_UPDATE: u32 = 6;
+enum Attempt {
+    Done(i32),
+    WouldBlock,
+}
 
 fn put_u32(buf: &mut [u8], off: usize, value: u32) {
     buf[off..off + 4].copy_from_slice(&value.to_le_bytes());
@@ -78,8 +74,25 @@ fn put_u64(buf: &mut [u8], off: usize, value: u64) {
     buf[off..off + 8].copy_from_slice(&value.to_le_bytes());
 }
 
+fn read_u32(raw: &[u8], off: usize) -> Option<u32> {
+    raw.get(off..off + 4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+}
+
 fn errno_i32(err: SyscallError) -> i32 {
     (err.to_raw() as i64) as i32
+}
+
+fn canceled() -> i32 {
+    errno_i32(SyscallError::Canceled)
+}
+
+fn not_found() -> i32 {
+    errno_i32(SyscallError::NotFound)
+}
+
+fn invalid() -> i32 {
+    errno_i32(SyscallError::InvalidArgument)
 }
 
 fn lookup_ring(fd: u32) -> Result<alloc::sync::Arc<LinuxIoUring>, SyscallError> {
@@ -98,8 +111,33 @@ pub fn sys_setup(entries: u64, params_ptr: u64) -> Result<u64, SyscallError> {
         return Err(SyscallError::Fault);
     }
     let entries_u32 = u32::try_from(entries).map_err(|_| SyscallError::InvalidArgument)?;
+    let in_raw = UserSliceRead::new(params_ptr, 40)?.read_to_vec()?;
+    let setup_flags = read_u32(&in_raw, 8).ok_or(SyscallError::Fault)?;
+    let sq_thread_cpu = read_u32(&in_raw, 12).ok_or(SyscallError::Fault)?;
+    let raw_idle = read_u32(&in_raw, 16).ok_or(SyscallError::Fault)?;
+    let supported = uring::IORING_SETUP_IOPOLL | uring::IORING_SETUP_SQPOLL;
+    if setup_flags & !supported != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let sqpoll = setup_flags & uring::IORING_SETUP_SQPOLL != 0;
+    let sq_thread_idle = if sqpoll {
+        if raw_idle == 0 {
+            1000
+        } else {
+            raw_idle
+        }
+    } else {
+        0
+    };
+    let sq_thread_cpu = if sqpoll { sq_thread_cpu } else { 0 };
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    let ring = LinuxIoUring::create(task.pid, entries_u32)?;
+    let ring = LinuxIoUring::create(
+        task.pid,
+        entries_u32,
+        setup_flags,
+        sq_thread_cpu,
+        sq_thread_idle,
+    )?;
 
     let fd = open_placeholder()?;
     task.process.linux_io_urings.lock().insert(fd, ring.clone());
@@ -107,9 +145,9 @@ pub fn sys_setup(entries: u64, params_ptr: u64) -> Result<u64, SyscallError> {
     let mut params = [0u8; PARAMS_SIZE];
     put_u32(&mut params, 0, ring.entries);
     put_u32(&mut params, 4, ring.cq_entries);
-    put_u32(&mut params, 8, 0); // flags
-    put_u32(&mut params, 12, 0); // sq_thread_cpu
-    put_u32(&mut params, 16, 0); // sq_thread_idle
+    put_u32(&mut params, 8, setup_flags);
+    put_u32(&mut params, 12, sq_thread_cpu);
+    put_u32(&mut params, 16, sq_thread_idle);
     put_u32(&mut params, 20, 0); // features
     put_u32(&mut params, 24, 0); // wq_fd
                                  // io_sqring_offsets at offset 40.
@@ -158,16 +196,85 @@ fn write_u32_at(ptr: u64, off: u64, value: u32) {
     }
 }
 
-fn u64_at_ptr(ptr: u64) -> u64 {
-    unsafe { core::ptr::read_volatile(ptr as *const u64) }
-}
-
 fn write_cqe(cq_virt: u64, idx: u32, user_data: u64, res: i32, flags: u32) {
     let base = cq_virt + CQ_CQES_OFF + (idx as u64) * 16;
     unsafe {
         core::ptr::write_volatile(base as *mut u64, user_data);
         core::ptr::write_volatile((base + 8) as *mut i32, res);
         core::ptr::write_volatile((base + 12) as *mut u32, flags);
+    }
+}
+
+struct CqWriter<'a> {
+    ring: &'a LinuxIoUring,
+    cq_virt: u64,
+    cq_mask: u32,
+    cq_entries: u32,
+    cq_head: u32,
+    cq_tail: u32,
+    hold_iopoll: bool,
+}
+
+impl<'a> CqWriter<'a> {
+    fn new(ring: &'a LinuxIoUring, reaping_iopoll: bool) -> Self {
+        let cq_virt = ring.cq_virt();
+        Self {
+            ring,
+            cq_virt,
+            cq_mask: ring.cq_entries - 1,
+            cq_entries: ring.cq_entries,
+            cq_head: u32_at(cq_virt, CQ_HEAD_OFF),
+            cq_tail: u32_at(cq_virt, CQ_TAIL_OFF),
+            hold_iopoll: ring.is_iopoll() && !reaping_iopoll,
+        }
+    }
+
+    fn pending(&self) -> u32 {
+        self.cq_tail.wrapping_sub(self.cq_head)
+    }
+
+    fn push_raw(&mut self, user_data: u64, res: i32, flags: u32) {
+        if self.cq_tail.wrapping_sub(self.cq_head) < self.cq_entries {
+            write_cqe(
+                self.cq_virt,
+                self.cq_tail & self.cq_mask,
+                user_data,
+                res,
+                flags,
+            );
+            self.cq_tail = self.cq_tail.wrapping_add(1);
+        } else {
+            let overflow = u32_at(self.cq_virt, CQ_OVERFLOW_OFF).wrapping_add(1);
+            write_u32_at(self.cq_virt, CQ_OVERFLOW_OFF, overflow);
+        }
+    }
+
+    fn push(&mut self, user_data: u64, res: i32, flags: u32) {
+        if self.hold_iopoll {
+            self.ring
+                .deferred_cqes
+                .lock()
+                .push((user_data, res, flags));
+        } else {
+            self.push_raw(user_data, res, flags);
+        }
+    }
+
+    fn flush_deferred(&mut self) {
+        let items = {
+            let mut guard = self.ring.deferred_cqes.lock();
+            core::mem::take(&mut *guard)
+        };
+        for (user_data, res, flags) in items {
+            self.push_raw(user_data, res, flags);
+        }
+    }
+
+    fn finish(self) {
+        if self.cq_tail != u32_at(self.cq_virt, CQ_TAIL_OFF) {
+            fence(Ordering::Release);
+            write_u32_at(self.cq_virt, CQ_TAIL_OFF, self.cq_tail);
+        }
     }
 }
 
@@ -191,17 +298,45 @@ fn read_iovs(ptr: u64, count: u32) -> Result<Vec<(u64, u64)>, SyscallError> {
     Ok(out)
 }
 
-fn do_rw(sqe: &crate::async_io::ops::AsyncSqe, write: bool) -> i32 {
+fn attempt(result: Result<u64, SyscallError>) -> Attempt {
+    match result {
+        Ok(n) => Attempt::Done(n.min(i32::MAX as u64) as i32),
+        Err(SyscallError::Again) => Attempt::WouldBlock,
+        Err(e) => Attempt::Done(errno_i32(e)),
+    }
+}
+
+fn readiness_blocks(fd: u32, events: i16) -> bool {
+    if !linux_socket::is_socket(fd) {
+        return false;
+    }
+    let mask = linux_socket::poll_fd_events(fd, events);
+    mask & events == 0
+}
+
+fn do_rw(sqe: &crate::async_io::ops::AsyncSqe, write: bool) -> Attempt {
     let fd = sqe.fd;
     if sqe.off == u64::MAX {
+        if linux_socket::is_socket(fd) {
+            let events = if write { POLLOUT } else { POLLIN };
+            if readiness_blocks(fd, events) {
+                return Attempt::WouldBlock;
+            }
+            let r = if write {
+                linux::linux_write_one(fd, sqe.addr, sqe.len as u64)
+            } else {
+                linux::linux_read_one(fd, sqe.addr, sqe.len as u64)
+            };
+            return attempt(r);
+        }
         let r = if write {
             vfs::sys_write(fd, sqe.addr, sqe.len as u64)
         } else {
             vfs::sys_read(fd, sqe.addr, sqe.len as u64)
         };
         return match r {
-            Ok(n) => n.min(i32::MAX as u64) as i32,
-            Err(e) => errno_i32(e),
+            Ok(n) => Attempt::Done(n.min(i32::MAX as u64) as i32),
+            Err(e) => Attempt::Done(errno_i32(e)),
         };
     }
     let r = if write {
@@ -210,15 +345,27 @@ fn do_rw(sqe: &crate::async_io::ops::AsyncSqe, write: bool) -> i32 {
         vfs::sys_pread(fd, sqe.addr, sqe.len as u64, sqe.off)
     };
     match r {
-        Ok(n) => n.min(i32::MAX as u64) as i32,
-        Err(e) => errno_i32(e),
+        Ok(n) => Attempt::Done(n.min(i32::MAX as u64) as i32),
+        Err(e) => Attempt::Done(errno_i32(e)),
     }
 }
 
-fn do_rwv(sqe: &crate::async_io::ops::AsyncSqe, write: bool) -> i32 {
+fn do_rwv(sqe: &crate::async_io::ops::AsyncSqe, write: bool) -> Attempt {
+    if sqe.off == u64::MAX && linux_socket::is_socket(sqe.fd) {
+        let events = if write { POLLOUT } else { POLLIN };
+        if readiness_blocks(sqe.fd, events) {
+            return Attempt::WouldBlock;
+        }
+        let r = if write {
+            linux::linux_writev(sqe.fd, sqe.addr, sqe.len as u64)
+        } else {
+            linux::linux_readv(sqe.fd, sqe.addr, sqe.len as u64)
+        };
+        return attempt(r);
+    }
     let iovs = match read_iovs(sqe.addr, sqe.len) {
         Ok(v) => v,
-        Err(e) => return errno_i32(e),
+        Err(e) => return Attempt::Done(errno_i32(e)),
     };
     let mut total = 0u64;
     for (base, len) in iovs {
@@ -245,20 +392,16 @@ fn do_rwv(sqe: &crate::async_io::ops::AsyncSqe, write: bool) -> i32 {
             }
             Err(e) => {
                 if total == 0 {
-                    return errno_i32(e);
+                    return match e {
+                        SyscallError::Again => Attempt::WouldBlock,
+                        other => Attempt::Done(errno_i32(other)),
+                    };
                 }
                 break;
             }
         }
     }
-    total.min(i32::MAX as u64) as i32
-}
-
-fn sys_result(result: Result<u64, SyscallError>) -> i32 {
-    match result {
-        Ok(n) => n.min(i32::MAX as u64) as i32,
-        Err(e) => errno_i32(e),
-    }
+    Attempt::Done(total.min(i32::MAX as u64) as i32)
 }
 
 fn parse_timeout_ns(ptr: u64) -> Result<u64, SyscallError> {
@@ -276,111 +419,273 @@ fn parse_timeout_ns(ptr: u64) -> Result<u64, SyscallError> {
         .saturating_add(nsec as u64))
 }
 
-fn dispatch_one(sqe: &crate::async_io::ops::AsyncSqe) -> i32 {
+fn dispatch_one(sqe: &crate::async_io::ops::AsyncSqe) -> Attempt {
     match sqe.opcode {
-        IORING_OP_NOP => 0,
-        IORING_OP_READ => do_rw(sqe, false),
-        IORING_OP_WRITE => do_rw(sqe, true),
-        IORING_OP_READV => do_rwv(sqe, false),
-        IORING_OP_WRITEV => do_rwv(sqe, true),
-        IORING_OP_POLL_ADD => {
+        uring::IORING_OP_NOP => Attempt::Done(0),
+        uring::IORING_OP_READ => do_rw(sqe, false),
+        uring::IORING_OP_WRITE => do_rw(sqe, true),
+        uring::IORING_OP_READV => do_rwv(sqe, false),
+        uring::IORING_OP_WRITEV => do_rwv(sqe, true),
+        uring::IORING_OP_POLL_ADD => {
             let events = (sqe.op_flags & 0xffff) as i16;
-            linux_socket::poll_fd_events(sqe.fd, events) as i32
+            let mask = linux_socket::poll_fd_events(sqe.fd, events);
+            if events != 0 && mask & events == 0 {
+                Attempt::WouldBlock
+            } else {
+                Attempt::Done(mask as i32)
+            }
         }
-        IORING_OP_POLL_REMOVE | IORING_OP_TIMEOUT_REMOVE => 0,
-        IORING_OP_SENDMSG => sys_result(linux_socket::sys_sendmsg(
+        uring::IORING_OP_POLL_REMOVE | uring::IORING_OP_TIMEOUT_REMOVE => Attempt::Done(0),
+        uring::IORING_OP_SENDMSG => {
+            if readiness_blocks(sqe.fd, POLLOUT) {
+                return Attempt::WouldBlock;
+            }
+            attempt(linux_socket::sys_sendmsg(
+                sqe.fd as u64,
+                sqe.addr,
+                (sqe.op_flags | MSG_DONTWAIT) as u64,
+            ))
+        }
+        uring::IORING_OP_RECVMSG => {
+            if readiness_blocks(sqe.fd, POLLIN) {
+                return Attempt::WouldBlock;
+            }
+            attempt(linux_socket::sys_recvmsg(
+                sqe.fd as u64,
+                sqe.addr,
+                (sqe.op_flags | MSG_DONTWAIT) as u64,
+            ))
+        }
+        uring::IORING_OP_SEND => {
+            if readiness_blocks(sqe.fd, POLLOUT) {
+                return Attempt::WouldBlock;
+            }
+            attempt(linux_socket::sys_sendto(
+                sqe.fd as u64,
+                sqe.addr,
+                sqe.len as u64,
+                (sqe.op_flags | MSG_DONTWAIT) as u64,
+                0,
+                0,
+            ))
+        }
+        uring::IORING_OP_RECV => {
+            if readiness_blocks(sqe.fd, POLLIN) {
+                return Attempt::WouldBlock;
+            }
+            attempt(linux_socket::sys_recvfrom(
+                sqe.fd as u64,
+                sqe.addr,
+                sqe.len as u64,
+                (sqe.op_flags | MSG_DONTWAIT) as u64,
+                0,
+                0,
+            ))
+        }
+        uring::IORING_OP_ACCEPT => {
+            if readiness_blocks(sqe.fd, POLLIN) {
+                return Attempt::WouldBlock;
+            }
+            attempt(linux_socket::sys_accept(
+                sqe.fd as u64,
+                sqe.addr,
+                sqe.off,
+                sqe.op_flags as u64,
+            ))
+        }
+        uring::IORING_OP_CONNECT => attempt(linux_socket::sys_connect(
+            sqe.fd as u64,
+            sqe.addr,
+            sqe.off as u32,
+        )),
+        uring::IORING_OP_OPENAT => attempt(linux::linux_openat(
             sqe.fd as u64,
             sqe.addr,
             sqe.op_flags as u64,
         )),
-        IORING_OP_RECVMSG => sys_result(linux_socket::sys_recvmsg(
+        uring::IORING_OP_OPENAT2 => attempt(linux::linux_openat2(
             sqe.fd as u64,
             sqe.addr,
-            sqe.op_flags as u64,
-        )),
-        IORING_OP_SEND => sys_result(linux_socket::sys_sendto(
-            sqe.fd as u64,
-            sqe.addr,
+            sqe.off,
             sqe.len as u64,
-            sqe.op_flags as u64,
-            0,
-            0,
         )),
-        IORING_OP_RECV => sys_result(linux_socket::sys_recvfrom(
+        uring::IORING_OP_STATX => attempt(linux::linux_statx(
             sqe.fd as u64,
             sqe.addr,
-            sqe.len as u64,
             sqe.op_flags as u64,
-            0,
-            0,
+            sqe.len as u64,
+            sqe.off,
         )),
-        IORING_OP_FSYNC => match vfs::sys_fsync(sqe.fd) {
-            Ok(_) => 0,
-            Err(e) => errno_i32(e),
+        uring::IORING_OP_FSYNC => match vfs::sys_fsync(sqe.fd) {
+            Ok(_) => Attempt::Done(0),
+            Err(e) => Attempt::Done(errno_i32(e)),
         },
-        IORING_OP_CLOSE => {
+        uring::IORING_OP_CLOSE => {
             let fd = sqe.fd;
             if let Some(result) = linux_socket::close_if_socket(fd) {
                 match result {
-                    Ok(_) => 0,
-                    Err(e) => errno_i32(e),
+                    Ok(_) => Attempt::Done(0),
+                    Err(e) => Attempt::Done(errno_i32(e)),
                 }
             } else if let Some(result) = close_if_uring(fd) {
                 match result {
-                    Ok(_) => 0,
-                    Err(e) => errno_i32(e),
+                    Ok(_) => Attempt::Done(0),
+                    Err(e) => Attempt::Done(errno_i32(e)),
                 }
             } else {
                 match vfs::sys_close(fd) {
-                    Ok(_) => 0,
-                    Err(e) => errno_i32(e),
+                    Ok(_) => Attempt::Done(0),
+                    Err(e) => Attempt::Done(errno_i32(e)),
                 }
             }
         }
-        _ => errno_i32(SyscallError::NotImplemented),
+        _ => Attempt::Done(errno_i32(SyscallError::NotImplemented)),
     }
 }
 
-/// SYS_IO_URING_ENTER(426): submit SQEs and post completions.
-pub fn sys_enter(
-    fd: u64,
-    to_submit: u64,
-    min_complete: u64,
-    _flags: u64,
-    _sig: u64,
-) -> Result<u64, SyscallError> {
-    const ETIME: i32 = -62;
-    let fd = u32::try_from(fd).map_err(|_| SyscallError::BadHandle)?;
-    let ring = lookup_ring(fd)?;
-    let to_submit = u32::try_from(to_submit).unwrap_or(u32::MAX);
-    let min_complete = u32::try_from(min_complete).unwrap_or(u32::MAX);
+fn try_pending(op: &PendingOp, now: u64) -> Attempt {
+    if op.sqe.opcode == uring::IORING_OP_TIMEOUT {
+        return match op.deadline_ns {
+            Some(deadline) if now >= deadline => Attempt::Done(ETIME),
+            _ => Attempt::WouldBlock,
+        };
+    }
+    dispatch_one(&op.sqe)
+}
 
-    let sq_virt = ring.sq_virt();
-    let cq_virt = ring.cq_virt();
-    let sqes_virt = ring.sqes_virt();
-
-    let sq_head = u32_at(sq_virt, SQ_HEAD_OFF);
-    let sq_tail = u32_at(sq_virt, SQ_TAIL_OFF);
-    let cq_head = u32_at(cq_virt, CQ_HEAD_OFF);
-    let mut cq_tail = u32_at(cq_virt, CQ_TAIL_OFF);
-
-    let sq_mask = ring.entries - 1;
-    let cq_mask = ring.cq_entries - 1;
-    let mut now = crate::syscall::time::current_time_ns();
-
-    // Deliver expired pending timeouts first.
-    for user_data in ring.take_expired_timeouts(now) {
-        if cq_tail.wrapping_sub(cq_head) < ring.cq_entries {
-            write_cqe(cq_virt, cq_tail & cq_mask, user_data, ETIME, 0);
-            cq_tail = cq_tail.wrapping_add(1);
+fn retry_pending(ring: &LinuxIoUring, now: u64, cq: &mut CqWriter<'_>) {
+    let ops = {
+        let mut guard = ring.pending_ops.lock();
+        core::mem::take(&mut *guard)
+    };
+    if ops.is_empty() {
+        return;
+    }
+    let mut remaining: Vec<PendingOp> = Vec::new();
+    let mut i = 0usize;
+    let mut chain_blocked = false;
+    while i < ops.len() {
+        let op = ops[i];
+        i += 1;
+        let has_link =
+            op.sqe.flags & (uring::IOSQE_IO_LINK | uring::IOSQE_IO_HARDLINK) != 0;
+        if chain_blocked {
+            remaining.push(op);
+            if !has_link {
+                chain_blocked = false;
+            }
+            continue;
+        }
+        if let Some(link) = op.link_timeout {
+            if now >= link.deadline_ns {
+                cq.push(op.sqe.user_data, canceled(), 0);
+                cq.push(link.user_data, ETIME, 0);
+                let mut cancel_chain = has_link;
+                while cancel_chain && i < ops.len() {
+                    let next = ops[i];
+                    i += 1;
+                    cq.push(next.sqe.user_data, canceled(), 0);
+                    if let Some(lt) = next.link_timeout {
+                        cq.push(lt.user_data, canceled(), 0);
+                    }
+                    cancel_chain =
+                        next.sqe.flags & (uring::IOSQE_IO_LINK | uring::IOSQE_IO_HARDLINK) != 0;
+                }
+                continue;
+            }
+        }
+        match try_pending(&op, now) {
+            Attempt::WouldBlock => {
+                remaining.push(op);
+                chain_blocked = has_link;
+            }
+            Attempt::Done(res) => {
+                let skip = op.sqe.flags & uring::IOSQE_CQE_SKIP_SUCCESS != 0 && res >= 0;
+                if !skip {
+                    cq.push(op.sqe.user_data, res, 0);
+                }
+                if let Some(link) = op.link_timeout {
+                    cq.push(link.user_data, canceled(), 0);
+                }
+                if res < 0
+                    && op.sqe.flags & uring::IOSQE_IO_LINK != 0
+                    && op.sqe.flags & uring::IOSQE_IO_HARDLINK == 0
+                {
+                    let mut cancel_chain = true;
+                    while cancel_chain && i < ops.len() {
+                        let next = ops[i];
+                        i += 1;
+                        cq.push(next.sqe.user_data, canceled(), 0);
+                        if let Some(lt) = next.link_timeout {
+                            cq.push(lt.user_data, canceled(), 0);
+                        }
+                        cancel_chain =
+                            next.sqe.flags & (uring::IOSQE_IO_LINK | uring::IOSQE_IO_HARDLINK) != 0;
+                    }
+                    chain_blocked = false;
+                }
+            }
         }
     }
+    if !remaining.is_empty() {
+        let mut guard = ring.pending_ops.lock();
+        let mut merged = remaining;
+        merged.extend(guard.drain(..));
+        *guard = merged;
+    }
+}
 
+fn handle_async_cancel(ring: &LinuxIoUring, sqe: &crate::async_io::ops::AsyncSqe, cq: &mut CqWriter<'_>) -> i32 {
+    let target = sqe.addr;
+    let removed = {
+        let mut guard = ring.pending_ops.lock();
+        guard
+            .iter()
+            .position(|op| op.sqe.user_data == target)
+            .map(|pos| guard.remove(pos))
+    };
+    if let Some(op) = removed {
+        cq.push(op.sqe.user_data, canceled(), 0);
+        if let Some(link) = op.link_timeout {
+            cq.push(link.user_data, canceled(), 0);
+        }
+        return 0;
+    }
+    not_found()
+}
+
+fn empty_pending(sqe: crate::async_io::ops::AsyncSqe) -> PendingOp {
+    PendingOp {
+        sqe,
+        deadline_ns: None,
+        link_timeout: None,
+    }
+}
+
+fn process_sqes(
+    ring: &LinuxIoUring,
+    sq_virt: u64,
+    sqes_virt: u64,
+    cq: &mut CqWriter<'_>,
+    now: u64,
+    to_submit: u32,
+    defer_async: bool,
+) -> u32 {
+    let sq_mask = ring.entries - 1;
+    let sq_head = u32_at(sq_virt, SQ_HEAD_OFF);
+    let sq_tail = u32_at(sq_virt, SQ_TAIL_OFF);
     let available = sq_tail
         .wrapping_sub(sq_head)
         .min(to_submit)
         .min(ring.entries);
     let mut submitted = 0u32;
+    let mut new_pending: Vec<PendingOp> = Vec::new();
+    let mut blocked_chain_prev: Option<usize> = None;
+    let mut cancel_next = false;
+    let mut prev_had_link = false;
+    let mut prev_success = false;
+    let mut prev_failed = false;
+
     for i in 0..available {
         let pos = sq_head.wrapping_add(i) & sq_mask;
         let sqe_index = u32_at(sq_virt, SQ_ARRAY_OFF + (pos as u64) * 4) & sq_mask;
@@ -389,55 +694,366 @@ pub fn sys_enter(
         // process; the index is masked to the ring geometry above.
         let sqe =
             unsafe { core::ptr::read_volatile(sqe_ptr as *const crate::async_io::ops::AsyncSqe) };
-        if sqe.opcode == IORING_OP_TIMEOUT {
-            let res = match parse_timeout_ns(sqe.addr) {
-                Ok(0) => ETIME,
-                Ok(ns) => {
-                    ring.add_timeout(sqe.user_data, now.saturating_add(ns));
-                    submitted += 1;
-                    continue;
-                }
-                Err(e) => errno_i32(e),
-            };
-            if cq_tail.wrapping_sub(cq_head) < ring.cq_entries {
-                write_cqe(cq_virt, cq_tail & cq_mask, sqe.user_data, res, 0);
-                cq_tail = cq_tail.wrapping_add(1);
+        submitted += 1;
+        let has_link =
+            sqe.flags & (uring::IOSQE_IO_LINK | uring::IOSQE_IO_HARDLINK) != 0;
+        let hardlink = sqe.flags & uring::IOSQE_IO_HARDLINK != 0;
+
+        if cancel_next {
+            if sqe.opcode == uring::IORING_OP_LINK_TIMEOUT {
+                cq.push(sqe.user_data, canceled(), 0);
+            } else {
+                cq.push(sqe.user_data, canceled(), 0);
             }
-            submitted += 1;
+            cancel_next = has_link && !hardlink;
+            prev_had_link = has_link;
+            prev_success = false;
+            prev_failed = true;
+            blocked_chain_prev = None;
             continue;
         }
-        let res = dispatch_one(&sqe);
-        if cq_tail.wrapping_sub(cq_head) < ring.cq_entries {
-            write_cqe(cq_virt, cq_tail & cq_mask, sqe.user_data, res, 0);
-            cq_tail = cq_tail.wrapping_add(1);
-        }
-        submitted += 1;
-    }
 
-    if min_complete > 0 && cq_tail.wrapping_sub(cq_head) < min_complete {
-        if let Some(deadline) = ring.next_timeout_deadline() {
-            while now < deadline && !crate::process::has_pending_signals() {
-                crate::process::yield_task();
-                now = crate::syscall::time::current_time_ns();
+        if let Some(pidx) = blocked_chain_prev {
+            if sqe.opcode == uring::IORING_OP_LINK_TIMEOUT {
+                match parse_timeout_ns(sqe.addr) {
+                    Ok(ns) => {
+                        new_pending[pidx].link_timeout = Some(LinkTimeout {
+                            user_data: sqe.user_data,
+                            deadline_ns: now.saturating_add(ns),
+                        });
+                    }
+                    Err(e) => {
+                        cq.push(sqe.user_data, errno_i32(e), 0);
+                    }
+                }
+                blocked_chain_prev = None;
+                prev_had_link = has_link;
+                prev_success = false;
+                prev_failed = false;
+                continue;
             }
-            for user_data in ring.take_expired_timeouts(now) {
-                if cq_tail.wrapping_sub(cq_head) < ring.cq_entries {
-                    write_cqe(cq_virt, cq_tail & cq_mask, user_data, ETIME, 0);
-                    cq_tail = cq_tail.wrapping_add(1);
+            let idx = new_pending.len();
+            new_pending.push(empty_pending(sqe));
+            blocked_chain_prev = if has_link { Some(idx) } else { None };
+            prev_had_link = has_link;
+            prev_success = false;
+            prev_failed = false;
+            continue;
+        }
+
+        match sqe.opcode {
+            uring::IORING_OP_LINK_TIMEOUT => {
+                if !prev_had_link {
+                    cq.push(sqe.user_data, invalid(), 0);
+                } else {
+                    // Previous linked request already completed or failed.
+                    cq.push(sqe.user_data, canceled(), 0);
+                }
+                prev_had_link = has_link;
+                prev_success = false;
+                prev_failed = false;
+                blocked_chain_prev = None;
+            }
+            uring::IORING_OP_TIMEOUT => {
+                match parse_timeout_ns(sqe.addr) {
+                    Ok(0) => {
+                        let res = ETIME;
+                        cq.push(sqe.user_data, res, 0);
+                        cancel_next = has_link && !hardlink;
+                        prev_had_link = has_link;
+                        prev_success = false;
+                        prev_failed = true;
+                        blocked_chain_prev = None;
+                    }
+                    Ok(ns) => {
+                        let idx = new_pending.len();
+                        let mut op = empty_pending(sqe);
+                        op.deadline_ns = Some(now.saturating_add(ns));
+                        new_pending.push(op);
+                        blocked_chain_prev = if has_link { Some(idx) } else { None };
+                        prev_had_link = has_link;
+                        prev_success = false;
+                        prev_failed = false;
+                    }
+                    Err(e) => {
+                        cq.push(sqe.user_data, errno_i32(e), 0);
+                        cancel_next = has_link && !hardlink;
+                        prev_had_link = has_link;
+                        prev_success = false;
+                        prev_failed = true;
+                        blocked_chain_prev = None;
+                    }
+                }
+            }
+            uring::IORING_OP_ASYNC_CANCEL => {
+                let res = handle_async_cancel(ring, &sqe, cq);
+                let skip = sqe.flags & uring::IOSQE_CQE_SKIP_SUCCESS != 0 && res >= 0;
+                if !skip {
+                    cq.push(sqe.user_data, res, 0);
+                }
+                cancel_next = res < 0 && has_link && !hardlink;
+                prev_had_link = has_link;
+                prev_success = res >= 0;
+                prev_failed = res < 0;
+                blocked_chain_prev = None;
+            }
+            uring::IORING_OP_TIMEOUT_REMOVE => {
+                let target = sqe.addr;
+                let removed = {
+                    let mut guard = ring.pending_ops.lock();
+                    guard
+                        .iter()
+                        .position(|op| op.sqe.user_data == target)
+                        .map(|pos| guard.remove(pos))
+                };
+                let res = match removed {
+                    Some(op) => {
+                        cq.push(op.sqe.user_data, canceled(), 0);
+                        if let Some(link) = op.link_timeout {
+                            cq.push(link.user_data, canceled(), 0);
+                        }
+                        0
+                    }
+                    None => not_found(),
+                };
+                cq.push(sqe.user_data, res, 0);
+                cancel_next = res < 0 && has_link && !hardlink;
+                prev_had_link = has_link;
+                prev_success = res >= 0;
+                prev_failed = res < 0;
+                blocked_chain_prev = None;
+            }
+            _ => {
+                let defer = defer_async && sqe.flags & uring::IOSQE_ASYNC != 0;
+                if defer {
+                    let idx = new_pending.len();
+                    new_pending.push(empty_pending(sqe));
+                    blocked_chain_prev = if has_link { Some(idx) } else { None };
+                    prev_had_link = has_link;
+                    prev_success = false;
+                    prev_failed = false;
+                } else {
+                    match dispatch_one(&sqe) {
+                        Attempt::WouldBlock => {
+                            let idx = new_pending.len();
+                            new_pending.push(empty_pending(sqe));
+                            blocked_chain_prev = if has_link { Some(idx) } else { None };
+                            prev_had_link = has_link;
+                            prev_success = false;
+                            prev_failed = false;
+                        }
+                        Attempt::Done(res) => {
+                            let skip =
+                                sqe.flags & uring::IOSQE_CQE_SKIP_SUCCESS != 0 && res >= 0;
+                            if !skip {
+                                cq.push(sqe.user_data, res, 0);
+                            }
+                            cancel_next = res < 0 && has_link && !hardlink;
+                            prev_had_link = has_link;
+                            prev_success = res >= 0;
+                            prev_failed = res < 0;
+                            blocked_chain_prev = None;
+                        }
+                    }
                 }
             }
         }
     }
 
+    if !new_pending.is_empty() {
+        ring.pending_ops.lock().extend(new_pending);
+    }
     if submitted != 0 {
         fence(Ordering::Release);
         write_u32_at(sq_virt, SQ_HEAD_OFF, sq_head.wrapping_add(submitted));
     }
-    if cq_tail != u32_at(cq_virt, CQ_TAIL_OFF) {
-        fence(Ordering::Release);
-        write_u32_at(cq_virt, CQ_TAIL_OFF, cq_tail);
+    submitted
+}
+
+/// SYS_IO_URING_ENTER(426): submit SQEs and post completions.
+pub fn sys_enter(
+    fd: u64,
+    to_submit: u64,
+    min_complete: u64,
+    flags: u64,
+    _sig: u64,
+) -> Result<u64, SyscallError> {
+    let fd = u32::try_from(fd).map_err(|_| SyscallError::BadHandle)?;
+    let ring = lookup_ring(fd)?;
+    let flags = u32::try_from(flags).map_err(|_| SyscallError::InvalidArgument)?;
+    if ring.is_enter_active() {
+        return Err(SyscallError::Busy);
     }
+    ring.set_enter_active(true);
+    let to_submit = u32::try_from(to_submit).unwrap_or(u32::MAX);
+    let min_complete = u32::try_from(min_complete).unwrap_or(u32::MAX);
+    let reaping_iopoll = ring.is_iopoll() && flags & uring::IORING_ENTER_GETEVENTS != 0;
+    let sq_virt = ring.sq_virt();
+    let sqes_virt = ring.sqes_virt();
+    let mut now = crate::syscall::time::current_time_ns();
+    let mut cq = CqWriter::new(&ring, reaping_iopoll);
+    if reaping_iopoll {
+        cq.flush_deferred();
+    }
+    retry_pending(&ring, now, &mut cq);
+
+    let mut submitted = 0u32;
+    if ring.is_sqpoll() {
+        let wake = flags & uring::IORING_ENTER_SQ_WAKEUP != 0;
+        let sq_flags = u32_at(sq_virt, SQ_FLAGS_OFF);
+        if wake {
+            write_u32_at(sq_virt, SQ_FLAGS_OFF, sq_flags & !uring::IORING_SQ_NEED_WAKEUP);
+            ring.mark_sq_activity(now);
+            submitted = process_sqes(
+                &ring,
+                sq_virt,
+                sqes_virt,
+                &mut cq,
+                now,
+                u32::MAX,
+                false,
+            );
+        } else if to_submit > 0 && sq_flags & uring::IORING_SQ_NEED_WAKEUP == 0 {
+            submitted = process_sqes(
+                &ring,
+                sq_virt,
+                sqes_virt,
+                &mut cq,
+                now,
+                to_submit,
+                false,
+            );
+        }
+        if submitted != 0 {
+            ring.mark_sq_activity(now);
+        }
+    } else {
+        submitted = process_sqes(
+            &ring,
+            sq_virt,
+            sqes_virt,
+            &mut cq,
+            now,
+            to_submit,
+            true,
+        );
+    }
+
+    if min_complete > 0 {
+        let mut spins = 0u32;
+        while cq.pending() < min_complete {
+            retry_pending(&ring, now, &mut cq);
+            if cq.pending() >= min_complete {
+                break;
+            }
+            if crate::process::has_pending_signals() {
+                break;
+            }
+            if !ring.has_pending_ops() {
+                break;
+            }
+            if let Some(deadline) = ring.next_deadline() {
+                if now < deadline {
+                    crate::process::yield_task();
+                    now = crate::syscall::time::current_time_ns();
+                    continue;
+                }
+            }
+            spins = spins.saturating_add(1);
+            if spins > 100_000 {
+                break;
+            }
+            crate::process::yield_task();
+            now = crate::syscall::time::current_time_ns();
+        }
+    }
+    if reaping_iopoll {
+        cq.flush_deferred();
+    }
+    cq.finish();
+    ring.set_enter_active(false);
     Ok(submitted as u64)
+}
+
+/// Drive pending completions (and SQPOLL submissions) for the current task.
+/// Called from the post-switch deferred worker and from the syscall-entry
+/// SQPOLL driver. Never yields.
+fn auto_drive_ring(ring: &LinuxIoUring, now: u64) {
+    if ring.is_enter_active() || (!ring.has_pending_ops() && !ring.is_sqpoll()) {
+        return;
+    }
+    let mut cq = CqWriter::new(ring, false);
+    retry_pending(ring, now, &mut cq);
+    if ring.is_sqpoll() {
+        let sq_virt = ring.sq_virt();
+        let sq_flags = u32_at(sq_virt, SQ_FLAGS_OFF);
+        if sq_flags & uring::IORING_SQ_NEED_WAKEUP == 0 {
+            let idle_ns = (ring.sq_thread_idle as u64)
+                .max(1)
+                .saturating_mul(1_000_000);
+            if now.saturating_sub(ring.last_sq_activity()) >= idle_ns {
+                write_u32_at(
+                    sq_virt,
+                    SQ_FLAGS_OFF,
+                    sq_flags | uring::IORING_SQ_NEED_WAKEUP,
+                );
+            } else {
+                let submitted = process_sqes(
+                    ring,
+                    sq_virt,
+                    ring.sqes_virt(),
+                    &mut cq,
+                    now,
+                    u32::MAX,
+                    false,
+                );
+                if submitted != 0 {
+                    ring.mark_sq_activity(now);
+                }
+            }
+        }
+    }
+    cq.finish();
+}
+
+/// Deferred-work entry point: retry async requests for all rings owned by the
+/// current task and let active SQPOLL rings consume newly posted SQEs.
+pub fn process_current_task_rings() {
+    if !has_active_rings() {
+        return;
+    }
+    let Some(task) = current_task_clone() else {
+        return;
+    };
+    let rings = { task.process.linux_io_urings.lock().snapshot() };
+    if rings.is_empty() {
+        return;
+    }
+    let now = crate::syscall::time::current_time_ns();
+    for ring in rings {
+        auto_drive_ring(&ring, now);
+    }
+}
+
+/// Syscall-entry SQPOLL driver: gives SQPOLL rings progress without requiring
+/// `io_uring_enter`.
+pub fn drive_sqpoll_for_current_task() {
+    if !has_sqpoll_rings() {
+        return;
+    }
+    let Some(task) = current_task_clone() else {
+        return;
+    };
+    let rings = { task.process.linux_io_urings.lock().snapshot() };
+    if rings.is_empty() {
+        return;
+    }
+    let now = crate::syscall::time::current_time_ns();
+    for ring in rings {
+        if ring.is_sqpoll() {
+            auto_drive_ring(&ring, now);
+        }
+    }
 }
 
 /// SYS_IO_URING_REGISTER(427): register buffers/files on the ring.
@@ -450,7 +1066,8 @@ pub fn sys_register(fd: u64, opcode: u64, arg: u64, nr_args: u64) -> Result<u64,
         return Err(SyscallError::InvalidArgument);
     }
     match opcode {
-        IORING_REGISTER_BUFFERS => {
+        0 => {
+            // IORING_REGISTER_BUFFERS
             if nr_args == 0 {
                 ring.registered_buffers.lock().clear();
                 return Ok(0);
@@ -462,14 +1079,16 @@ pub fn sys_register(fd: u64, opcode: u64, arg: u64, nr_args: u64) -> Result<u64,
             *ring.registered_buffers.lock() = iovs;
             Ok(0)
         }
-        IORING_UNREGISTER_BUFFERS => {
+        1 => {
+            // IORING_UNREGISTER_BUFFERS
             if nr_args != 0 || arg != 0 {
                 return Err(SyscallError::InvalidArgument);
             }
             ring.registered_buffers.lock().clear();
             Ok(0)
         }
-        IORING_REGISTER_FILES => {
+        2 => {
+            // IORING_REGISTER_FILES
             if nr_args == 0 {
                 ring.registered_files.lock().clear();
                 return Ok(0);
@@ -490,14 +1109,15 @@ pub fn sys_register(fd: u64, opcode: u64, arg: u64, nr_args: u64) -> Result<u64,
             *ring.registered_files.lock() = files;
             Ok(0)
         }
-        IORING_UNREGISTER_FILES => {
+        3 => {
+            // IORING_UNREGISTER_FILES
             if nr_args != 0 || arg != 0 {
                 return Err(SyscallError::InvalidArgument);
             }
             ring.registered_files.lock().clear();
             Ok(0)
         }
-        IORING_REGISTER_FILES_UPDATE => Ok(0),
+        6 => Ok(0), // IORING_REGISTER_FILES_UPDATE
         _ => Err(SyscallError::NotImplemented),
     }
 }
