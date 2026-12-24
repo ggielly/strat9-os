@@ -161,7 +161,9 @@ impl GenEvent {
         }
         self.sleepers.fetch_add(1, Ordering::SeqCst);
         let g = self.queue.wait_until(|| {
-            let g = self.current();
+            // SeqCst pairs with publish()'s SeqCst generation increment and
+            // sleepers check (Dekker store-load pairing).
+            let g = self.generation.load(Ordering::SeqCst);
             (g != seen).then_some(g)
         });
         self.sleepers.fetch_sub(1, Ordering::SeqCst);
@@ -197,7 +199,10 @@ impl<const N: usize> CompletionTable<N> {
     /// Worker `index` has finished `generation` (Release: its results are
     /// visible to the coordinator once it observes the slot).
     pub fn complete(&self, index: usize, generation: u64) {
-        self.slots[index].0.store(generation, Ordering::SeqCst);
+        let Some(slot) = self.slots.get(index) else {
+            return;
+        };
+        slot.0.store(generation, Ordering::SeqCst);
         if self.coordinator_sleeping.load(Ordering::SeqCst) {
             self.queue.wake_all();
         }
@@ -207,7 +212,7 @@ impl<const N: usize> CompletionTable<N> {
     pub fn all_done(&self, generation: u64, workers: usize) -> bool {
         self.slots[..workers.min(N)]
             .iter()
-            .all(|s| s.0.load(Ordering::Acquire) >= generation)
+            .all(|s| s.0.load(Ordering::SeqCst) >= generation)
     }
 
     /// Coordinator: wait until workers `0..workers` finished `generation`.
@@ -219,5 +224,33 @@ impl<const N: usize> CompletionTable<N> {
         self.queue
             .wait_until(|| self.all_done(generation, workers).then_some(()));
         self.coordinator_sleeping.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completion_table_ignores_out_of_range_worker() {
+        let table: CompletionTable<4> = CompletionTable::new();
+        table.complete(4, 1);
+        table.complete(usize::MAX, 1);
+        assert!(!table.all_done(1, 4));
+        for index in 0..4 {
+            table.complete(index, 1);
+        }
+        assert!(table.all_done(1, 4));
+        assert!(table.all_done(1, 99), "workers are capped to table size");
+        table.wait_all(1, 4);
+    }
+
+    #[test]
+    fn gen_event_generation_advances() {
+        let event = GenEvent::new();
+        assert_eq!(event.current(), 0);
+        assert_eq!(event.publish(), 1);
+        assert_eq!(event.current(), 1);
+        assert_eq!(event.wait_past(0), 1);
     }
 }

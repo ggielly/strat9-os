@@ -91,11 +91,16 @@ impl IrqDisabledToken {
 /// Saves and disables IRQs before calling `f`, then restores the previous flag state.
 #[inline]
 pub fn with_irqs_disabled<R>(f: impl FnOnce(&IrqDisabledToken) -> R) -> R {
-    let saved = crate::arch::save_flags_and_cli();
+    struct RestoreFlags(u64);
+    impl Drop for RestoreFlags {
+        fn drop(&mut self) {
+            crate::arch::restore_flags(self.0);
+        }
+    }
+    let _restore = RestoreFlags(crate::arch::save_flags_and_cli());
     // SAFETY: save_flags_and_cli() has just disabled interrupts on this CPU;
-    // the token is dropped before restore_flags() re-enables them.
+    // the token is dropped before RestoreFlags re-enables them on unwind or
+    // normal return.
     let token = unsafe { IrqDisabledToken::new_unchecked() };
-    let result = f(&token);
-    crate::arch::restore_flags(saved);
-    result
+    f(&token)
 }
