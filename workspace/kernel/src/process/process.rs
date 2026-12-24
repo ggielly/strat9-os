@@ -28,8 +28,8 @@ use crate::{
     sync::SpinLock,
     vfs::FileDescriptorTable,
 };
-use alloc::{string::String, sync::Arc};
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8};
+use alloc::{string::String, sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8};
 
 /// Syscall ABI personality of a process.
 ///
@@ -120,6 +120,10 @@ pub struct Process {
     pub linux_sockets: SpinLock<crate::process::linux_socket::LinuxSocketTable>,
     /// Linux io_uring fd -> ring instance.
     pub linux_io_urings: SpinLock<crate::process::linux_io_uring::LinuxIoUringTable>,
+    /// Linux `PR_SET_NO_NEW_PRIVS` state (required for unprivileged seccomp filters).
+    pub no_new_privs: AtomicBool,
+    /// Installed classic BPF seccomp filters as raw `sock_filter` byte programs.
+    pub seccomp_filters: SpinLock<Vec<Vec<u8>>>,
 }
 
 impl Process {
@@ -143,6 +147,8 @@ impl Process {
             ipc_v2: SpinLock::new(crate::ipc::v2::HandleTable::new()),
             linux_sockets: SpinLock::new(crate::process::linux_socket::LinuxSocketTable::new()),
             linux_io_urings: SpinLock::new(crate::process::linux_io_uring::LinuxIoUringTable::new()),
+            no_new_privs: AtomicBool::new(false),
+            seccomp_filters: SpinLock::new(Vec::new()),
         }
     }
 
