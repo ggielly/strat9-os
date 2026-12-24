@@ -112,3 +112,18 @@ impl Default for Mutex {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mutex_uncontended_lock_try_unlock() {
+        let mutex = Mutex::new();
+        assert!(mutex.try_lock());
+        assert!(!mutex.try_lock());
+        mutex.unlock();
+        mutex.lock();
+        mutex.unlock();
+    }
+}

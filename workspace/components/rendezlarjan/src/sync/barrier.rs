@@ -36,9 +36,11 @@ pub struct Barrier {
 }
 
 impl Barrier {
-    /// Creates a barrier for `total` participants (1..=65535).
+    /// Creates a barrier for `total` participants (clamped to 1..=65535).
     pub fn new(total: u32) -> Self {
-        debug_assert!(total >= 1 && total <= u16::MAX as u32);
+        // The arrival counter lives in the low 16 bits; a value outside
+        // 1..=65535 would overflow into the phase field.
+        let total = total.clamp(1, u16::MAX as u32);
         Barrier {
             total,
             state: AtomicU32::new(0),
@@ -84,5 +86,17 @@ impl Barrier {
                 return true;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn barrier_total_is_clamped_to_counter_range() {
+        assert_eq!(Barrier::new(0).total, 1);
+        assert_eq!(Barrier::new(8).total, 8);
+        assert_eq!(Barrier::new(u32::MAX).total, u16::MAX as u32);
     }
 }

@@ -20,46 +20,49 @@
  * Copyright (C) 2023-26 Guillaume Gielly
  */
 
-//! One-time initialization: atomic state + spin (acceptable for v1).
-//!
-//! Futex-backed handoff is listed as a future improvement; the spin window
-//! only covers the duration of the initializer itself.
+//! One-time initialization: atomic state + futex-backed wait.
 
-use core::sync::atomic::{AtomicU8, Ordering};
+use super::{futex_wait, futex_wake_all};
+use core::sync::atomic::{AtomicU32, Ordering};
 
-const NEW: u8 = 0;
-const RUNNING: u8 = 1;
-const DONE: u8 = 2;
+const NEW: u32 = 0;
+const RUNNING: u32 = 1;
+const DONE: u32 = 2;
 
 /// Executes a closure at most once, even under concurrency.
 pub struct Once {
-    state: AtomicU8,
+    state: AtomicU32,
 }
 
 impl Once {
     /// Creates an uninitialized cell.
     pub const fn new() -> Self {
         Once {
-            state: AtomicU8::new(NEW),
+            state: AtomicU32::new(NEW),
         }
     }
 
     /// Run `f` exactly once; all other callers observe completion before
-    /// returning (spinning while the winner executes).
+    /// returning (blocking on the futex while the winner executes).
     pub fn call<F: FnOnce()>(&self, f: F) {
-        match self
-            .state
-            .compare_exchange(NEW, RUNNING, Ordering::AcqRel, Ordering::Acquire)
-        {
-            Ok(_) => {
-                f();
-                self.state.store(DONE, Ordering::Release);
-            }
-            Err(DONE) => return,
-            Err(RUNNING) | Err(_) => {
-                // Someone else is initializing: wait for DONE.
-                while self.state.load(Ordering::Acquire) != DONE {
-                    core::hint::spin_loop();
+        loop {
+            match self
+                .state
+                .compare_exchange(NEW, RUNNING, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    f();
+                    self.state.store(DONE, Ordering::Release);
+                    futex_wake_all(&self.state);
+                    return;
+                }
+                Err(DONE) => return,
+                Err(state) => {
+                    if state == RUNNING {
+                        futex_wait(&self.state, RUNNING);
+                    } else {
+                        core::hint::spin_loop();
+                    }
                 }
             }
         }
@@ -74,5 +77,22 @@ impl Once {
 impl Default for Once {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::cell::Cell;
+
+    #[test]
+    fn once_runs_initializer_exactly_once() {
+        let once = Once::new();
+        assert!(!once.is_completed());
+        let runs = Cell::new(0);
+        once.call(|| runs.set(runs.get() + 1));
+        once.call(|| runs.set(runs.get() + 1));
+        assert_eq!(runs.get(), 1);
+        assert!(once.is_completed());
     }
 }
