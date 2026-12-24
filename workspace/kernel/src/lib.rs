@@ -64,6 +64,7 @@ pub mod log_ring;
 pub mod memory;
 pub mod namespace;
 pub mod power;
+pub mod privilege;
 pub mod process;
 pub mod profiling;
 pub mod rtc_math;
