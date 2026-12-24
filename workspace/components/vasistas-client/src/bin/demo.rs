@@ -33,8 +33,8 @@
 //! resize block below does exactly that; the `Event::Configure` arm stays
 //! correct for a future server that emits it.
 
-#![no_std]
-#![no_main]
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), no_main)]
 
 use core::{fmt::Write as _, panic::PanicInfo};
 
@@ -69,6 +69,7 @@ struct EventLog {
     output: bool,
 }
 
+#[cfg(not(test))]
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     log(b"[vasistas-demo] waiting for /srv/vasistas\n");
@@ -366,7 +367,8 @@ fn fill_gradient(buffer: &mut vasistas_client::Buffer) {
     let width = buffer.width as usize;
     let height = buffer.height as usize;
     let stride = buffer.stride as usize;
-    let pixels = buffer.pixels_mut();
+    // SAFETY: `buffer` is a live mapping owned by the running client.
+    let pixels = unsafe { buffer.pixels_mut() };
     for y in 0..height {
         for x in 0..width {
             let color = gradient_color(x as u32, y as u32, width as u32, height as u32);
@@ -384,7 +386,8 @@ fn draw_square_at(buffer: &mut vasistas_client::Buffer, x: i32, y: i32) {
     let y0 = y.max(0);
     let x1 = (x + SQUARE as i32).min(width);
     let y1 = (y + SQUARE as i32).min(height);
-    let pixels = buffer.pixels_mut();
+    // SAFETY: `buffer` is a live mapping owned by the running client.
+    let pixels = unsafe { buffer.pixels_mut() };
     for yy in y0..y1 {
         for xx in x0..x1 {
             let offset = yy as usize * stride + xx as usize * 4;
@@ -461,6 +464,7 @@ fn log_args(args: core::fmt::Arguments<'_>) {
     let _ = call::write(2, &line.buffer[..line.len]);
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     call::handle_panic("vasistas-demo", info)
