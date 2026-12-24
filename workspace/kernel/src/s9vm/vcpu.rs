@@ -539,6 +539,12 @@ pub struct Vcpu {
     /// Set when the second-level translations must be invalidated before the
     /// next entry (mapping change or first entry).
     needs_second_level_flush: bool,
+    /// Guest MSR values currently programmed in the entry/store lists.
+    msr_switch_guest: [u64; SWITCHED_MSR_COUNT],
+    /// Host MSR values programmed in the exit-load list (for failure restore).
+    msr_switch_host: [u64; SWITCHED_MSR_COUNT],
+    /// True once the host MSR list has been written at least once.
+    msr_switch_host_valid: bool,
 }
 
 const _: () = assert!(msr::MSR_SWITCH_BYTES <= 4096);
@@ -615,6 +621,9 @@ impl Vcpu {
             run_policy: RunPolicy::default(),
             vpid: if caps.vpid { allocate_vpid() } else { 0 },
             needs_second_level_flush: true,
+            msr_switch_guest: [0; SWITCHED_MSR_COUNT],
+            msr_switch_host: [0; SWITCHED_MSR_COUNT],
+            msr_switch_host_valid: false,
         })
     }
 
@@ -1408,13 +1417,13 @@ impl Vcpu {
         Ok(())
     }
 
-    /// Programs all three MSR lists, capturing host values on this CPU for
-    /// every entry so migration cannot restore another CPU's MSR state.
-    unsafe fn program_msr_switch(&self) -> Result<[u64; SWITCHED_MSR_COUNT], VcpuError> {
+    /// Programs the MSR switch lists, rewriting only the entries whose values
+    /// changed: the host values when the vCPU moved to another CPU, the guest
+    /// values when the guest updated one of the switched MSRs.
+    unsafe fn program_msr_switch(&mut self) -> Result<(), VcpuError> {
         if !host_has_rdtscp() {
             return Err(VcpuError::MissingRequiredControl("RDTSCP"));
         }
-        let guest = self.msr.switched_msr_values();
         let host = [
             crate::arch::x86_64::rdmsr(SWITCHED_MSRS[0]),
             crate::arch::x86_64::rdmsr(SWITCHED_MSRS[1]),
@@ -1423,12 +1432,25 @@ impl Vcpu {
             crate::arch::x86_64::rdmsr(SWITCHED_MSRS[4]),
             crate::arch::x86_64::rdmsr(SWITCHED_MSRS[5]),
         ];
+        if !self.msr_switch_host_valid || host != self.msr_switch_host {
+            // SAFETY: the frame is exclusively owned, HHDM-mapped and large
+            // enough; the offset is 16-byte aligned.
+            unsafe { self.write_msr_list(EXIT_MSR_LOAD_OFFSET, &host) };
+            self.msr_switch_host = host;
+            self.msr_switch_host_valid = true;
+        }
+        let guest = self.msr.switched_msr_values();
+        if guest != self.msr_switch_guest {
+            // SAFETY: same frame invariants as above.
+            unsafe {
+                self.write_msr_list(ENTRY_MSR_LOAD_OFFSET, &guest);
+                self.write_msr_list(EXIT_MSR_STORE_OFFSET, &guest);
+            }
+            self.msr_switch_guest = guest;
+        }
         // SAFETY: the frame is exclusively owned, HHDM-mapped and large enough;
         // every list offset is 16-byte aligned.
         unsafe {
-            self.write_msr_list(ENTRY_MSR_LOAD_OFFSET, &guest);
-            self.write_msr_list(EXIT_MSR_STORE_OFFSET, &guest);
-            self.write_msr_list(EXIT_MSR_LOAD_OFFSET, &host);
             let base = self.msr_switch.start_address.as_u64();
             self.control.write_u64(
                 field::ENTRY_MSR_LOAD_ADDRESS,
@@ -1449,7 +1471,7 @@ impl Vcpu {
             self.control
                 .write_u32(field::EXIT_MSR_LOAD_COUNT, SWITCHED_MSR_COUNT as u32)?;
         }
-        Ok(host)
+        Ok(())
     }
 
     unsafe fn write_msr_list(&self, offset: usize, values: &[u64; SWITCHED_MSR_COUNT]) {
@@ -1531,9 +1553,8 @@ impl Vcpu {
         if self.is_poisoned() {
             return Err(VcpuError::Control(ControlError::Poisoned));
         }
-        // SAFETY: caller contract; the VMCS is current. Host MSRs are captured
-        // again for every entry, not cached across a vCPU migration.
-        let host_msrs = unsafe { self.program_msr_switch()? };
+        // SAFETY: caller contract; the VMCS is current.
+        unsafe { self.program_msr_switch()? };
         // SAFETY: caller contract; the VMCS is current.
         let pin = unsafe { self.control.read_u32(field::PIN_BASED_CONTROLS)? };
         self.run_policy.validate(pin, self.preemption_timer)?;
@@ -1567,11 +1588,23 @@ impl Vcpu {
                 (failed, observed)
             }
         });
-        // A failed entry can occur after a partial MSR-list load, and an exit
-        // MSR-load failure can skip the hardware restore. Reapply the captured
-        // host values unconditionally; this is a no-op after a normal exit.
-        for (index, msr) in SWITCHED_MSRS.iter().copied().enumerate() {
-            crate::arch::x86_64::wrmsr(msr, host_msrs[index]);
+        // A normal exit has already reloaded the host MSRs through the exit
+        // list. Only a failed entry or an MSR-load failure needs the software
+        // restore.
+        let mut restore_host_msrs = failed != 0;
+        if !restore_host_msrs {
+            match unsafe { self.control.read_u32(field::EXIT_REASON) } {
+                Ok(raw) => {
+                    restore_host_msrs =
+                        (raw & 0xFFFF) == crate::s9vm::exit::MSR_LOAD_FAILURE as u32;
+                }
+                Err(_) => restore_host_msrs = true,
+            }
+        }
+        if restore_host_msrs {
+            for (index, msr) in SWITCHED_MSRS.iter().copied().enumerate() {
+                crate::arch::x86_64::wrmsr(msr, self.msr_switch_host[index]);
+            }
         }
         if failed == 0 {
             // The exit trampoline cleared physical DR7 before running host
