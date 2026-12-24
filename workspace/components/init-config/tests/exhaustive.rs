@@ -2344,3 +2344,124 @@ fn restart_budget_stability_boundary_and_clock_reversal() {
     };
     assert!(zero_stable.is_stable(9_999, 10_000));
 }
+
+// ---------------------------------------------------------------------------
+// Regression tests: security / bounds hardening
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mode_above_nine_bits_is_rejected() {
+    let mut def = silo_def("wide", "SYS", "777");
+    def.mode = Ok(Mode(0o1000));
+    let err = validate_silo(&def).unwrap_err();
+    assert!(err.message.contains("exceeds family ceiling"), "{}", err.message);
+    let mut def = silo_def("wide", "USR", "000");
+    def.mode = Ok(Mode(0o1777));
+    assert!(validate_silo(&def).is_err());
+}
+
+table_test!(
+    service_path_rejects_traversal_and_controls,
+    ["/../etc", "/a/../b", "/a\0b", "/a\u{1}b"],
+    |text| {
+        assert!(ServicePath::parse(text).is_none(), "{text:?}");
+    }
+);
+
+#[test]
+fn strate_grants_are_validated_with_silo_grants() {
+    let plan = plan_of(
+        "[[silos]]\nname='wasm'\nfamily='WASM'\nmode='006'\n\
+         [[silos.strates]]\nname='app'\ntype='elf'\ngrants=['irq:5']\n",
+    );
+    assert!(planned(&plan, "wasm").is_none());
+    assert!(plan
+        .diagnostics
+        .iter()
+        .any(|d| d.message.contains("grant 'irq:5' not allowed")));
+
+    let plan = plan_of(
+        "[[silos]]\nname='usr'\nfamily='USR'\nmode='004'\n\
+         [[silos.strates]]\nname='app'\ntype='elf'\ngrants=['/data:rw']\n",
+    );
+    assert!(planned(&plan, "usr").is_none());
+    assert!(plan
+        .diagnostics
+        .iter()
+        .any(|d| d.message.contains("write grant 'path:/data:rw'")));
+
+    let plan = plan_of(
+        "[[silos]]\nname='drv'\nfamily='DRV'\nmode='076'\ngrants=['irq:1']\n\
+         [[silos.strates]]\nname='app'\ntype='elf'\ngrants=['irq:01']\n",
+    );
+    assert!(planned(&plan, "drv").is_none());
+    assert!(plan
+        .diagnostics
+        .iter()
+        .any(|d| d.message.contains("duplicate grant")));
+}
+
+#[test]
+fn duplicate_silo_names_drop_the_later_definition() {
+    let plan = plan_of(
+        "[[silos]]\nname='dup'\nfamily='NET'\nmode='076'\nsid=500\n\
+         [[silos]]\nname='dup'\nfamily='NET'\nmode='076'\nsid=501\n",
+    );
+    let dups: Vec<&init_config::PlannedSilo> =
+        plan.silos.iter().filter(|s| s.name == "dup").collect();
+    assert_eq!(dups.len(), 1);
+    assert_eq!(dups[0].sid, 500);
+    assert!(plan
+        .diagnostics
+        .iter()
+        .any(|d| d.message.contains("duplicate silo name 'dup'")));
+}
+
+#[test]
+fn parser_enforces_size_and_table_bounds() {
+    use init_config::parse::{
+        MAX_CONFIG_BYTES, MAX_DIAGNOSTICS, MAX_SILOS, MAX_STRATES_PER_SILO,
+    };
+
+    let oversized = "a".repeat(MAX_CONFIG_BYTES + 1);
+    let parsed = parse_config(&oversized);
+    assert!(parsed.silos.is_empty());
+    assert!(parsed
+        .diagnostics
+        .iter()
+        .any(|d| d.message.contains("exceeds maximum")));
+
+    let mut many = String::new();
+    for i in 0..MAX_SILOS + 2 {
+        many.push_str(&format!(
+            "[[silos]]\nname='s{i}'\nfamily='NET'\nmode='076'\n"
+        ));
+    }
+    let parsed = parse_config(&many);
+    assert_eq!(parsed.silos.len(), MAX_SILOS);
+    assert!(parsed
+        .diagnostics
+        .iter()
+        .any(|d| d.message.contains("more than")));
+
+    let mut strates = String::from("[[silos]]\nname='s'\nfamily='NET'\nmode='076'\n");
+    for i in 0..MAX_STRATES_PER_SILO + 1 {
+        strates.push_str(&format!(
+            "[[silos.strates]]\nname='t{i}'\nbinary='/initfs/x'\ntype='elf'\n"
+        ));
+    }
+    let parsed = parse_config(&strates);
+    assert_eq!(parsed.silos.len(), 1);
+    assert_eq!(parsed.silos[0].strates.len(), MAX_STRATES_PER_SILO);
+    assert!(parsed
+        .diagnostics
+        .iter()
+        .any(|d| d.message.contains("more than")));
+
+    let mut noisy = String::from("[[silos]]\nname='s'\nfamily='NET'\nmode='076'\n");
+    for _ in 0..MAX_DIAGNOSTICS + 32 {
+        noisy.push_str("provides=['relative']\n");
+    }
+    let parsed = parse_config(&noisy);
+    assert!(parsed.diagnostics.len() <= MAX_DIAGNOSTICS);
+}
