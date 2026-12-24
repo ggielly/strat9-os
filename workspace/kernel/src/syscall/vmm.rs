@@ -53,8 +53,8 @@ use crate::{
 };
 use alloc::{vec, vec::Vec};
 use strat9_abi::vmm::{
-    iommu_flags, state, vcpu_flags, VmmApicvInfo, VmmCpuidPolicy, VmmImageInfo, VmmInfo,
-    VmmIommuMap, VmmRegs,
+    iommu_flags, iommu_passthrough_flags, state, vcpu_flags, VmmApicvInfo, VmmCpuidPolicy,
+    VmmImageInfo, VmmInfo, VmmIommuMap, VmmIommuPassthrough, VmmRegs,
     VmmVcpuInfo, VmmWorldEntry, VmmWorldStats, VMM_ABI_VERSION, VMM_CMDLINE_MAX,
     VMM_DISK_MAX_BYTES, VMM_DISK_SECTOR_SIZE, VMM_IOMMU_MAX_MAP_BYTES, VMM_LIST_MAX,
     VMM_MODULE_MAX_BYTES, VMM_NAME_MAX, VMM_VCPU_LIST_MAX,
@@ -693,6 +693,38 @@ pub fn sys_vmm_map_iommu(vmm_handle: u64, req_ptr: u64) -> Result<u64, SyscallEr
 ///
 /// `InvalidRange`→`EINVAL`, `Overlap`→`EEXIST`, `NotMapped`→`ENOENT`,
 /// quota/domain exhaustion→`ENOMEM`, unknown world/domain→`EBADF`.
+/// SYS_VMM_IOMMU_PASSTHROUGH (598): enables/disables identity IOMMU
+/// passthrough for one device of a world.
+pub fn sys_vmm_iommu_passthrough(
+    vmm_handle: u64,
+    req_ptr: u64,
+) -> Result<u64, SyscallError> {
+    let required = CapPermissions {
+        write: true,
+        ..CapPermissions::none()
+    };
+    let world = vmm_world(vmm_handle, required)?;
+    let request: VmmIommuPassthrough = read_struct(req_ptr)?;
+    if request.abi_version != VMM_ABI_VERSION || request.reserved != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    if request.flags & !iommu_passthrough_flags::ALL != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let enable = request.flags & iommu_passthrough_flags::ENABLE != 0;
+    if enable && (request.perms == 0 || request.perms & !0x7 != 0) {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let perms = crate::s9vm::mmu::Perms {
+        read: request.perms & 0x1 != 0,
+        write: request.perms & 0x2 != 0,
+        execute: request.perms & 0x4 != 0,
+    };
+    vm::iommu_set_passthrough(world, request.device, perms, enable)
+        .map_err(map_iommu_error)?;
+    Ok(0)
+}
+
 fn map_iommu_error(error: IommuError) -> SyscallError {
     match error {
         IommuError::InvalidRange => SyscallError::InvalidArgument,

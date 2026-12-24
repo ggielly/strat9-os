@@ -451,6 +451,35 @@ pub struct VmmIommuMap {
 static_assertions::assert_eq_size!(VmmIommuMap, [u8; 40]);
 static_assertions::const_assert_eq!(core::mem::align_of::<VmmIommuMap>(), 8);
 
+/// Flags of [`VmmIommuPassthrough`].
+pub mod iommu_passthrough_flags {
+/// Enable identity passthrough for the device; clear to disable it.
+pub const ENABLE: u32 = 1 << 0;
+/// Every defined bit.
+pub const ALL: u32 = ENABLE;
+}
+
+/// Request of `SYS_VMM_IOMMU_PASSTHROUGH` (598): enable or disable identity
+/// IOMMU passthrough for one assigned device of a world.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmmIommuPassthrough {
+/// ABI version of the structure ([`VMM_ABI_VERSION`]).
+pub abi_version: u32,
+/// [`iommu_passthrough_flags`] bits (`ENABLE` set = enable).
+pub flags: u32,
+/// PCI segment/bus/device/function identifier of the device.
+pub device: u32,
+/// Device-visible permissions (1 = read, 2 = write, 4 = execute), required
+/// to be 1..=7 when enabling, ignored when disabling.
+pub perms: u32,
+/// Reserved, must be zero.
+pub reserved: u64,
+}
+
+static_assertions::assert_eq_size!(VmmIommuPassthrough, [u8; 24]);
+static_assertions::const_assert_eq!(core::mem::align_of::<VmmIommuPassthrough>(), 8);
+
 /// Maximum encoded snapshot size exchanged by the snapshot syscalls.
 pub const VMM_SNAPSHOT_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// Snapshot format version carried in the stream header.
@@ -518,6 +547,7 @@ mod tests {
         assert_eq!(size_of::<VmmIommuMap>(), 40);
         assert_eq!(size_of::<VmmSnapshotInfo>(), 40);
         assert_eq!(size_of::<VmmApicvInfo>(), 24);
+        assert_eq!(size_of::<VmmIommuPassthrough>(), 24);
     }
 
     #[test]
