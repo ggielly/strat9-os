@@ -970,6 +970,24 @@ impl VirtioGpu {
         Ok(())
     }
 
+    /// Detach the external backing before its owner frees the memory.
+    pub fn detach_external_backing(&self) {
+        let det = CmdResourceDetachBacking {
+            hdr: CtrlHeader {
+                cmd_and_flags: VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING,
+                fence_id: 0,
+                ctx_id: 0,
+                _padding: 0,
+            },
+            resource_id: 1,
+        };
+        let _ = self.send_command::<CmdResourceDetachBacking, CtrlHeader>(&det);
+        let mut st = self.backing.lock();
+        st.segments.clear();
+        st.size = 0;
+        st.external = false;
+    }
+
     /// Whether an externally-provided contiguous backing is attached.
     pub fn using_external_backing(&self) -> bool {
         self.backing.lock().external
