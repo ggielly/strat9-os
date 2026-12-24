@@ -380,6 +380,24 @@ impl ExitRateMeter {
         self.slots.get(index).copied().unwrap_or(0)
     }
 
+    /// Adds `count` records to the current slot.
+    ///
+    /// Used when a per-slice accumulator is merged into the world aggregate:
+    /// all exits of one slice belong to the current sliding-window slot.
+    fn add_batch(&mut self, count: u64) {
+        if count == 0 {
+            return;
+        }
+        self.total = self.total.saturating_add(count);
+        self.window = self.window.saturating_add(count);
+        if let Some(slot) = self.slots.get_mut(self.cursor) {
+            *slot = slot.saturating_add(count);
+        }
+        if self.window > self.peak {
+            self.peak = self.window;
+        }
+    }
+
     /// Adds another meter's cumulative and sliding-window state.
     ///
     /// Slots are combined by index. This is exact for the cumulative total and
@@ -553,6 +571,20 @@ impl WorldTiming {
             self.rates[index].merge(&other.rates[index]);
         }
         self.total_rate.merge(&other.total_rate);
+    }
+
+    /// Merges one execution slice into the world aggregate.
+    ///
+    /// Unlike [`Self::merge`], the slice's records are charged to the current
+    /// sliding-window slot (call [`Self::advance_window`] once per slice before
+    /// merging), so the world window ages correctly instead of accumulating
+    /// every run in one slot forever.
+    pub fn merge_slice(&mut self, other: &Self) {
+        for index in 0..EXIT_CLASS_COUNT {
+            self.latency[index].merge(&other.latency[index]);
+            self.rates[index].add_batch(other.rates[index].window());
+        }
+        self.total_rate.add_batch(other.total_rate.window());
     }
 
     /// Resets every aggregate.

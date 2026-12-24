@@ -156,3 +156,16 @@ fn device_config_carries_capacity_and_mac() {
     assert_eq!(decoded.devices[0].config, 4096);
     assert_eq!(decoded.devices[1].config, 0x0102_0304);
 }
+
+#[test]
+fn hand_built_counts_are_clamped_without_panicking() {
+    let mut info = sample();
+    info.memory_count = u8::MAX;
+    info.device_count = u8::MAX;
+    let page = encoded(&info);
+    let decoded = BootInfo::decode(&page).expect("clamped page");
+    assert_eq!(decoded.memory_count, MAX_MEMORY_ENTRIES as u8);
+    assert_eq!(decoded.device_count, MAX_DEVICE_ENTRIES as u8);
+    assert_eq!(decoded.memory[1], info.memory[1]);
+    assert_eq!(decoded.devices[1], info.devices[1]);
+}

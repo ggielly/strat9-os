@@ -493,8 +493,11 @@ impl ZeroPage {
 
     /// Mutable form of [`ZeroPage::with_cmdline`].
     pub fn set_cmdline(&mut self, gpa: u64, len: u32) -> Result<(), ZeroPageError> {
+        // The command line includes its terminating NUL: the whole pointer
+        // range must stay clear of the zero page, not just the bytes before
+        // the terminator.
         if gpa == 0
-            || overlaps_zero_page(gpa, u64::from(len))
+            || overlaps_zero_page(gpa, u64::from(len) + 1)
             || gpa.checked_add(u64::from(len) + 1).is_none()
         {
             return Err(ZeroPageError::InvalidCmdlineAddress);

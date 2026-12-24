@@ -319,28 +319,23 @@ pub trait QueueMemory {
     /// walk over their own tables) override it.
     fn gpa_range_valid(&mut self, gpa: u64, len: u64) -> bool {
         const PAGE_SIZE: u64 = 4096;
-        let Some(end) = gpa.checked_add(len) else {
-            return false;
-        };
         if len == 0 {
             return true;
         }
+        let Some(end) = gpa.checked_add(len) else {
+            return false;
+        };
         let mut probe = [0u8; 1];
         let mut address = gpa;
         loop {
             if !self.read_gpa(address, &mut probe) {
                 return false;
             }
-            if address == end {
+            let page_remaining = PAGE_SIZE - (address % PAGE_SIZE);
+            if page_remaining >= end - address {
                 return true;
             }
-            let next = address
-                .saturating_add(PAGE_SIZE - (address % PAGE_SIZE))
-                .min(end);
-            if next <= address {
-                return false;
-            }
-            address = next;
+            address += page_remaining;
         }
     }
 

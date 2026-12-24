@@ -27,7 +27,7 @@ extern crate alloc;
 #[path = "../../kernel/src/s9vm/decode.rs"]
 mod decode;
 
-use decode::{decode, DecodeError, Decoded, Extension};
+use decode::{decode, decode_cr8, DecodeError, Decoded, Extension};
 
 fn regs() -> [u64; 16] {
     let mut values = [0u64; 16];
@@ -805,4 +805,55 @@ fn rejects_read_only_probes_on_registers_and_non_cmp_immediate_groups() {
         decode_with(&[0x81, 0x00, 0x01, 0x00, 0x00, 0x00], 0x2000),
         Err(DecodeError::Unsupported)
     );
+}
+
+#[test]
+fn decodes_cmp_qword_memory_immediate_with_a_sign_extended_imm32() {
+    // 48 81 38 FF FF FF FF : cmp qword [rax], -1
+    let mut values = [0u64; 16];
+    values[0] = 0x5_0000;
+    let access = memory(
+        decode_with_regs(
+            &[0x48, 0x81, 0x38, 0xFF, 0xFF, 0xFF, 0xFF],
+            0x3000,
+            &values,
+        )
+        .unwrap(),
+    );
+    assert_eq!(access.address, 0x5_0000);
+    assert_eq!(access.size, 8);
+    assert_eq!(access.register_size, 0);
+    assert_eq!(access.immediate, Some(u64::MAX));
+    assert_eq!(access.next_rip, 0x3007);
+}
+
+#[test]
+fn decodes_cmp_qword_memory_imm8_sign_extended() {
+    // 48 83 38 FF : cmp qword [rax], -1
+    let mut values = [0u64; 16];
+    values[0] = 0x5_0000;
+    let access =
+        memory(decode_with_regs(&[0x48, 0x83, 0x38, 0xFF], 0x4000, &values).unwrap());
+    assert_eq!(access.size, 8);
+    assert_eq!(access.immediate, Some(u64::MAX));
+    assert_eq!(access.next_rip, 0x4004);
+}
+
+#[test]
+fn decodes_cr8_moves_only_for_rex_r_extended_cr8() {
+    // 44 0F 20 C1 : mov rcx, cr8 (REX.R selects CR8, rm=1 selects RCX).
+    let read = decode_cr8(&[0x44, 0x0F, 0x20, 0xC1], 0x1000).expect("read cr8");
+    assert!(!read.write);
+    assert_eq!(read.register, 1);
+    assert_eq!(read.next_rip, 0x1004);
+    // 45 0F 22 C1 : mov cr8, r9 (REX.B extends rm to r9).
+    let write = decode_cr8(&[0x45, 0x0F, 0x22, 0xC1], 0x2000).expect("write cr8");
+    assert!(write.write);
+    assert_eq!(write.register, 9);
+    assert_eq!(write.next_rip, 0x2004);
+    // Without REX.R the same ModRM targets CR0, not CR8.
+    assert!(decode_cr8(&[0x0F, 0x22, 0xC1], 0x3000).is_none());
+    // CR moves require a register operand.
+    assert!(decode_cr8(&[0x44, 0x0F, 0x20, 0x01], 0x4000).is_none());
+    assert!(decode_cr8(&[0x44, 0x0F, 0x20], 0x5000).is_none());
 }

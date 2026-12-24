@@ -156,6 +156,38 @@ fn transmit_strips_the_network_header() {
     assert_eq!(device.frames_sent(), 1);
     assert_eq!(used_entry(&memory, 0), (0, (NET_HDR_SIZE + 5) as u32));
 }
+#[test]
+fn draining_frames_releases_the_flat_output_buffer() {
+    let mut memory = Memory::new();
+    let mut device = ready_device(&mut memory);
+    let mut packet = alloc::vec![0u8; NET_HDR_SIZE];
+    packet.extend_from_slice(b"frame");
+    memory.write_bytes(BUFFERS, &packet);
+    write_descriptor(
+        &mut memory,
+        0,
+        Descriptor {
+            addr: BUFFERS,
+            len: packet.len() as u32,
+            flags: 0,
+            next: 0,
+        },
+    );
+    memory.write_u16(AVAIL + 4, 0);
+    memory.write_u16(AVAIL + 6, 0);
+    publish(&mut memory, 1);
+    device.write(reg::QUEUE_NOTIFY, virtio_net::QUEUE_TX, &mut memory);
+    assert_eq!(device.output(), b"frame");
+    let frames = device.drain_frames();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0], b"frame");
+    assert!(device.output().is_empty());
+    // A second transmit must not be blocked by a stale flat buffer.
+    publish(&mut memory, 2);
+    device.write(reg::QUEUE_NOTIFY, virtio_net::QUEUE_TX, &mut memory);
+    assert_eq!(device.output(), b"frame");
+    assert_eq!(device.frames_sent(), 2);
+}
 
 #[test]
 fn transmit_collects_a_descriptor_chain() {

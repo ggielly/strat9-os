@@ -128,6 +128,16 @@ fn pat_validates_memory_types() {
         model.write(IA32_PAT, invalid_high),
         Err(MsrError::GeneralProtection)
     );
+    // Bits 7:3 of every byte are reserved, not only bit 3.
+    for bit in 3..=7 {
+        let reserved = PAT_RESET | (1u64 << bit);
+        assert_eq!(
+            model.write(IA32_PAT, reserved),
+            Err(MsrError::GeneralProtection),
+            "reserved PAT bit {} was accepted",
+            bit
+        );
+    }
     assert_eq!(model.pat(), PAT_RESET);
 }
 
