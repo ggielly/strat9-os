@@ -39,6 +39,7 @@ members = [
     "workspace/components/strate-webrtc",
     "workspace/components/strate-fs-ramfs",
     "workspace/components/init-config",
+    "workspace/components/oci-bundle",
     "workspace/components/strate-init",
     "workspace/components/strate-console-admin",
     "workspace/components/keymap",

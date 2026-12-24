@@ -37,14 +37,14 @@ use alloc::{string::String, vec::Vec};
 #[cfg(not(test))]
 use core::{alloc::Layout, panic::PanicInfo};
 use init_config::{
-    BootPlan, Diagnostic, PlannedKind, PlannedSilo, Policy, Profile, Selection, SiloDef,
-    build_plan_with_policy, build_plan_with_reserved_live, merge_overlay, parse_config,
+    build_plan_with_policy, build_plan_with_reserved_live, merge_overlay, parse_config, BootPlan,
+    Diagnostic, PlannedKind, PlannedSilo, PlannedStrate, Policy, Profile, Selection, SiloDef,
 };
 use strat9_syscall::{
     call,
     data::{
+        SiloConfig, SiloGrantDesc, SiloIdMap, SiloLaunch, SiloMountDesc, SiloSeccompRule,
         SILO_GRANT_ACCESS_WRITE, SILO_GRANT_DMA, SILO_GRANT_IRQ, SILO_GRANT_PATH, SILO_GRANT_PCI,
-        SiloConfig, SiloGrantDesc,
     },
 };
 mod control;
@@ -355,6 +355,7 @@ const SILO_FLAG_GRAPHICS: u64 = 1 << 1;
 const SILO_FLAG_WEBRTC_NATIVE: u64 = 1 << 2;
 const SILO_FLAG_GRAPHICS_READ_ONLY: u64 = 1 << 3;
 const SILO_FLAG_WEBRTC_TURN_FORCE: u64 = 1 << 4;
+const SILO_FLAG_LINUX_ABI: u64 = 1 << 5;
 
 /// Builds the kernel [`SiloConfig`] for one planned silo.
 fn build_silo_config(silo: &init_config::PlannedSilo) -> SiloConfig {
@@ -362,6 +363,9 @@ fn build_silo_config(silo: &init_config::PlannedSilo) -> SiloConfig {
     // The admin policy was already validated: only SYS may request it.
     if silo.admin {
         flags |= SILO_FLAG_ADMIN;
+    }
+    if silo.linux_abi {
+        flags |= SILO_FLAG_LINUX_ABI;
     }
     if silo.graphics.enabled {
         flags |= SILO_FLAG_GRAPHICS;
@@ -597,6 +601,313 @@ fn start_strates(
     active_strates
 }
 
+/// Loads `config.json` from an OCI bundle and rewrites `s_def` so the
+/// regular silo launcher starts the bundle entrypoint with the Linux ABI.
+///
+/// The compiled plan comes from the pure `oci-bundle` crate; this function
+/// only performs the VFS read. Returns false (and logs) when the bundle is
+/// unreadable or its config is invalid.
+/// Applies OCI `linux.resources` limits onto the silo cgroup/controller config.
+fn apply_oci_resources(config: &mut SiloConfig, plan: &oci_bundle::SiloSpec) {
+    let r = &plan.resources;
+    if r.mem_min != 0 {
+        config.mem_min = r.mem_min;
+    }
+    if r.mem_max != 0 {
+        config.mem_max = r.mem_max;
+    }
+    if r.cpu_shares != 0 {
+        config.cpu_shares = r.cpu_shares;
+    }
+    if r.cpu_quota_us != 0 {
+        config.cpu_quota_us = r.cpu_quota_us;
+    }
+    if r.cpu_period_us != 0 {
+        config.cpu_period_us = r.cpu_period_us;
+    }
+    if r.max_tasks != 0 {
+        config.max_tasks = r.max_tasks;
+    }
+}
+
+fn seccomp_action_code(action: &str) -> u32 {
+    match action {
+        "SCMP_ACT_ALLOW" => SiloSeccompRule::ACTION_ALLOW,
+        "SCMP_ACT_ERRNO" => SiloSeccompRule::ACTION_ERRNO,
+        "SCMP_ACT_KILL" | "SCMP_ACT_KILL_PROCESS" | "SCMP_ACT_TRAP" => SiloSeccompRule::ACTION_KILL,
+        _ => SiloSeccompRule::ACTION_ALLOW,
+    }
+}
+
+/// Builds numeric seccomp descriptors from an OCI seccomp profile.
+fn build_seccomp_launch(plan: &oci_bundle::SiloSpec) -> (u64, Vec<SiloSeccompRule>) {
+    let Some(profile) = &plan.seccomp else {
+        return (0, Vec::new());
+    };
+    let default = seccomp_action_code(&profile.default_action) as u64;
+    let mut rules = Vec::new();
+    for rule in &profile.rules {
+        let action = seccomp_action_code(&rule.action);
+        for name in &rule.names {
+            if let Some(nr) = strat9_abi::linux::syscall_number_by_name(name) {
+                if nr <= u32::MAX as u64 {
+                    rules.push(SiloSeccompRule {
+                        nr: nr as u32,
+                        action,
+                    });
+                }
+            }
+        }
+    }
+    (default, rules)
+}
+
+/// Maps OCI `linux.namespaces` names to `SiloLaunch::namespace_flags`.
+fn namespace_flags_for_names(names: &[String]) -> u64 {
+    names.iter().fold(0, |flags, name| {
+        flags | SiloLaunch::namespace_flag_for_oci(name).unwrap_or(0)
+    })
+}
+
+fn apply_oci_bundle(s_def: &mut PlannedSilo, launch: &mut Option<oci_bundle::SiloSpec>) -> bool {
+    let Some(bundle) = s_def.oci_bundle.clone() else {
+        return true;
+    };
+    let dir = if bundle == "/" {
+        "/"
+    } else {
+        bundle.trim_end_matches('/')
+    };
+    let config_path = if dir == "/" {
+        String::from("/config.json")
+    } else {
+        alloc::format!("{}/config.json", dir)
+    };
+    let bytes = match read_file(&config_path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            log("[init] OCI bundle config read failed: ");
+            log(err);
+            log("\n");
+            return false;
+        }
+    };
+    match oci_bundle::parse_and_compile(&bytes, &s_def.name, dir) {
+        Ok(plan) => {
+            log("[init] OCI bundle: ");
+            log(&plan.entrypoint);
+            log("\n");
+            s_def.linux_abi = true;
+            s_def.strates.clear();
+            s_def.strates.push(PlannedStrate {
+                name: String::from("oci-container"),
+                binary: plan.entrypoint.clone(),
+                kind: PlannedKind::Elf,
+                restart: s_def.restart,
+                critical: false,
+                max_restarts: s_def.max_restarts,
+                provides: Vec::new(),
+                requires: Vec::new(),
+                sha256: None,
+                grants: Vec::new(),
+            });
+            *launch = Some(plan);
+            true
+        }
+        Err(err) => {
+            log("[init] OCI bundle invalid: ");
+            log(&alloc::format!("{}\n", err));
+            false
+        }
+    }
+}
+
+/// Converts OCI user-namespace id mappings into wire descriptors.
+fn build_id_map_descs(plan: &oci_bundle::SiloSpec) -> (Vec<SiloIdMap>, Vec<SiloIdMap>) {
+    let uid = plan
+        .uid_mappings
+        .iter()
+        .map(|m| SiloIdMap {
+            container_id: m.container_id,
+            host_id: m.host_id,
+            size: m.size,
+            _reserved: 0,
+        })
+        .collect();
+    let gid = plan
+        .gid_mappings
+        .iter()
+        .map(|m| SiloIdMap {
+            container_id: m.container_id,
+            host_id: m.host_id,
+            size: m.size,
+            _reserved: 0,
+        })
+        .collect();
+    (uid, gid)
+}
+
+/// Parses optional time-namespace offset annotations into serialized wire
+/// fields (`i64` nanoseconds as two's-complement `u64`).
+fn parse_time_namespace_offsets(
+    annotations: &alloc::collections::BTreeMap<String, String>,
+) -> Result<(u64, u64), u32> {
+    fn one(
+        annotations: &alloc::collections::BTreeMap<String, String>,
+        key: &str,
+    ) -> Result<u64, u32> {
+        match annotations.get(key) {
+            None => Ok(0),
+            Some(text) => text
+                .trim()
+                .parse::<i64>()
+                .map(|value| value as u64)
+                .map_err(|_| 22),
+        }
+    }
+    Ok((
+        one(annotations, "org.strat9.time.monotonic_offset_ns")?,
+        one(annotations, "org.strat9.time.boottime_offset_ns")?,
+    ))
+}
+
+/// Pushes the compiled OCI argv/env/cwd into the kernel silo record.
+///
+/// Buffers stay alive until `SYS_SILO_SET_LAUNCH` returns; the kernel copies
+/// them before the call completes.
+fn apply_launch(handle: usize, plan: &oci_bundle::SiloSpec) -> Result<(), u32> {
+    let mut argv_buf: Vec<u8> = Vec::new();
+    for arg in &plan.argv {
+        argv_buf.extend_from_slice(arg.as_bytes());
+        argv_buf.push(0);
+    }
+    let mut env_buf: Vec<u8> = Vec::new();
+    for env in &plan.env {
+        env_buf.extend_from_slice(env.as_bytes());
+        env_buf.push(0);
+    }
+    let mut cwd_buf: Vec<u8> = Vec::new();
+    cwd_buf.extend_from_slice(plan.cwd.as_bytes());
+    cwd_buf.push(0);
+    let mut root_buf: Vec<u8> = Vec::new();
+    root_buf.extend_from_slice(plan.rootfs.as_bytes());
+    root_buf.push(0);
+    let mut host_buf: Vec<u8> = Vec::new();
+    host_buf.extend_from_slice(plan.hostname.as_bytes());
+    host_buf.push(0);
+    let mut domain_buf: Vec<u8> = Vec::new();
+    domain_buf.extend_from_slice(plan.domainname.as_bytes());
+    domain_buf.push(0);
+    let mut mount_descs: Vec<SiloMountDesc> = Vec::new();
+    let mut mount_bufs: Vec<Vec<u8>> = Vec::new();
+    for mount in &plan.mounts {
+        if !mount.destination.starts_with('/') {
+            continue;
+        }
+        let mut flags = if mount.read_only {
+            SiloMountDesc::FLAG_READ_ONLY
+        } else {
+            0
+        };
+        let source: Option<&str> = if mount.typ.as_deref() == Some("tmpfs") {
+            flags |= SiloMountDesc::FLAG_TMPFS;
+            None
+        } else {
+            match mount.source.as_deref() {
+                Some(src) if src.starts_with('/') => Some(src),
+                _ if mount.typ.as_deref() == Some("proc") => Some("/proc"),
+                _ if mount.typ.as_deref() == Some("sysfs") => Some("/sys"),
+                _ => continue,
+            }
+        };
+        let mut dest_buf = mount.destination.as_bytes().to_vec();
+        dest_buf.push(0);
+        let dest_ptr = dest_buf.as_ptr() as u64;
+        let dest_len = dest_buf.len() as u64;
+        mount_bufs.push(dest_buf);
+        let (src_ptr, src_len) = if let Some(source) = source {
+            let mut src_buf = source.as_bytes().to_vec();
+            src_buf.push(0);
+            let src_ptr = src_buf.as_ptr() as u64;
+            let src_len = src_buf.len() as u64;
+            mount_bufs.push(src_buf);
+            (src_ptr, src_len)
+        } else {
+            (0, 0)
+        };
+        mount_descs.push(SiloMountDesc {
+            dest_ptr,
+            dest_len,
+            src_ptr,
+            src_len,
+            flags,
+        });
+    }
+    let (seccomp_default, seccomp_rules) = build_seccomp_launch(plan);
+    let (time_monotonic_offset_ns, time_boottime_offset_ns) =
+        parse_time_namespace_offsets(&plan.annotations)?;
+    let (uid_map_descs, gid_map_descs) = build_id_map_descs(plan);
+    let mut cgroups_buf: Vec<u8> = Vec::new();
+    if let Some(path) = &plan.cgroups_path {
+        cgroups_buf.extend_from_slice(path.as_bytes());
+        cgroups_buf.push(0);
+    }
+    let mut namespace_flags = namespace_flags_for_names(&plan.namespaces);
+    if !uid_map_descs.is_empty() || !gid_map_descs.is_empty() {
+        namespace_flags |= SiloLaunch::NS_FLAG_USER;
+    }
+    let launch = SiloLaunch {
+        argv_ptr: argv_buf.as_ptr() as u64,
+        argv_len: argv_buf.len() as u64,
+        env_ptr: env_buf.as_ptr() as u64,
+        env_len: env_buf.len() as u64,
+        cwd_ptr: cwd_buf.as_ptr() as u64,
+        cwd_len: cwd_buf.len() as u64,
+        root_ptr: root_buf.as_ptr() as u64,
+        root_len: root_buf.len() as u64,
+        hostname_ptr: host_buf.as_ptr() as u64,
+        hostname_len: host_buf.len() as u64,
+        domainname_ptr: domain_buf.as_ptr() as u64,
+        domainname_len: domain_buf.len() as u64,
+        uid: plan.uid as u64,
+        gid: plan.gid as u64,
+        mounts_ptr: mount_descs.as_ptr() as u64,
+        mounts_count: mount_descs.len() as u64,
+        root_flags: if plan.readonly_rootfs { 1 } else { 0 },
+        namespace_flags,
+        seccomp_default,
+        seccomp_rules_ptr: if seccomp_rules.is_empty() {
+            0
+        } else {
+            seccomp_rules.as_ptr() as u64
+        },
+        seccomp_rules_count: seccomp_rules.len() as u64,
+        time_monotonic_offset_ns,
+        time_boottime_offset_ns,
+        uid_map_ptr: if uid_map_descs.is_empty() {
+            0
+        } else {
+            uid_map_descs.as_ptr() as u64
+        },
+        uid_map_count: uid_map_descs.len() as u64,
+        gid_map_ptr: if gid_map_descs.is_empty() {
+            0
+        } else {
+            gid_map_descs.as_ptr() as u64
+        },
+        gid_map_count: gid_map_descs.len() as u64,
+        cgroups_path_ptr: if cgroups_buf.is_empty() {
+            0
+        } else {
+            cgroups_buf.as_ptr() as u64
+        },
+        cgroups_path_len: cgroups_buf.len() as u64,
+    };
+    call::silo_set_launch(handle, &launch)
+        .map(|_| ())
+        .map_err(|e| e.to_errno() as u32)
+}
+
 /// Creates and starts every strate of one planned silo.
 ///
 /// A silo whose `requires` service is not reachable within the readiness budget
@@ -604,10 +915,14 @@ fn start_strates(
 /// Returns the silo handle when at least one strate became active, and records
 /// the binding in `runtimes` so a later `reload` can reconfigure it in place.
 pub(crate) fn boot_silo(
-    s_def: PlannedSilo,
+    mut s_def: PlannedSilo,
     supervised: &mut Vec<supervisor::SupervisedChild>,
     runtimes: &mut Vec<SiloRuntime>,
 ) -> Option<usize> {
+    let mut launch = None;
+    if !apply_oci_bundle(&mut s_def, &mut launch) {
+        return None;
+    }
     for path in &s_def.requires {
         if !wait_for_service(path.as_str()) {
             log("[init] DEGRADED: silo ");
@@ -625,7 +940,10 @@ pub(crate) fn boot_silo(
     log_u32(s_def.sid);
     log(")\n");
 
-    let config = build_silo_config(&s_def);
+    let mut config = build_silo_config(&s_def);
+    if let Some(plan) = &launch {
+        apply_oci_resources(&mut config, plan);
+    }
 
     let silo_handle = match call::silo_create((&config as *const SiloConfig) as usize) {
         Ok(h) => h,
@@ -636,6 +954,17 @@ pub(crate) fn boot_silo(
             return None;
         }
     };
+
+    if let Some(plan) = &launch {
+        if let Err(code) = apply_launch(silo_handle, plan) {
+            log("[init] silo_set_launch failed: ");
+            log_u32(code);
+            log("\n");
+            let _ = call::silo_destroy(silo_handle);
+            let _ = call::handle_close(silo_handle);
+            return None;
+        }
+    }
 
     // Apply declared grants before any strate is attached or started. With the
     // kernel's deny-by-default-when-declared rule, a silo whose grants failed to
@@ -702,8 +1031,20 @@ pub(crate) fn reconfigure_silo(
     s_def: &PlannedSilo,
     supervised: &mut Vec<supervisor::SupervisedChild>,
 ) -> Result<u32, &'static str> {
-    let config = build_silo_config(s_def);
+    let mut s_def = s_def.clone();
+    let mut launch = None;
+    if !apply_oci_bundle(&mut s_def, &mut launch) {
+        return Err("oci bundle failed");
+    }
+    let s_def = &s_def;
+    let mut config = build_silo_config(s_def);
+    if let Some(plan) = &launch {
+        apply_oci_resources(&mut config, plan);
+    }
     call::silo_config(handle, (&config as *const SiloConfig) as usize).map_err(|e| e.name())?;
+    if let Some(plan) = &launch {
+        apply_launch(handle, plan).map_err(|_| "silo_set_launch failed")?;
+    }
     call::silo_grant_reset(handle).map_err(|e| e.name())?;
     apply_grants(handle, &s_def.grants)?;
 
@@ -777,6 +1118,8 @@ mod tests {
             family_id: 0,
             mode: Mode(0o700),
             admin: true,
+            linux_abi: false,
+            oci_bundle: None,
             graphics: Graphics::default(),
             dma: Dma::default(),
             restart: RestartPolicy::Always,
@@ -804,6 +1147,12 @@ mod tests {
         let mut silo = planned_silo();
         let cfg = build_silo_config(&silo);
         assert_eq!(cfg.flags, SILO_FLAG_ADMIN);
+        silo.linux_abi = true;
+        assert_eq!(
+            build_silo_config(&silo).flags,
+            SILO_FLAG_ADMIN | SILO_FLAG_LINUX_ABI
+        );
+        silo.linux_abi = false;
         assert_eq!(cfg.graphics_max_sessions, 0);
         assert_eq!(cfg.graphics_session_ttl_sec, 0);
         assert_eq!(cfg.mode, 0o700);
@@ -868,5 +1217,136 @@ mod tests {
         assert_eq!(descs[2].id, (0u64 << 16) | (0x1f << 8) | 2);
         assert_eq!(descs[3].kind, SILO_GRANT_DMA);
         assert_eq!(descs[3].id, 16 * 1024 * 1024);
+    }
+    #[test]
+    fn applies_oci_resources_to_silo_config() {
+        let mut config = SiloConfig::zero();
+        let mut plan = oci_bundle::parse_and_compile(
+            br#"{
+                "root": {"path": "rootfs"},
+                "process": {"args": ["/x"]},
+                "linux": {"resources": {
+                    "memory": {"limit": 67108864, "reservation": 8388608},
+                    "cpu": {"shares": 512, "quota": 50000, "period": 100000},
+                    "pids": {"limit": 32}
+                }}
+            }"#,
+            "cg",
+            "/b",
+        )
+        .unwrap();
+        apply_oci_resources(&mut config, &plan);
+        assert_eq!(config.mem_min, 8_388_608);
+        assert_eq!(config.mem_max, 67_108_864);
+        assert_eq!(config.cpu_shares, 512);
+        assert_eq!(config.cpu_quota_us, 50_000);
+        assert_eq!(config.cpu_period_us, 100_000);
+        assert_eq!(config.max_tasks, 32);
+    }
+
+    #[test]
+    fn builds_seccomp_rules_from_oci_profile() {
+        let plan = oci_bundle::parse_and_compile(
+            br#"{
+                "root": {"path": "rootfs"},
+                "process": {"args": ["/x"]},
+                "linux": {
+                    "seccomp": {
+                        "defaultAction": "SCMP_ACT_ERRNO",
+                        "architectures": ["SCMP_ARCH_X86_64"],
+                        "syscalls": [
+                            {"names": ["read", "write", "exit_group"], "action": "SCMP_ACT_ALLOW"},
+                            {"names": ["getpid"], "action": "SCMP_ACT_ERRNO"}
+                        ]
+                    }
+                }
+            }"#,
+            "sc",
+            "/b",
+        )
+        .unwrap();
+        let (default, rules) = build_seccomp_launch(&plan);
+        assert_eq!(default, SiloSeccompRule::ACTION_ERRNO as u64);
+        assert_eq!(rules.len(), 4);
+        assert!(rules.iter().any(|r| r.nr == 0 && r.action == 0));
+        assert!(rules.iter().any(|r| r.nr == 1 && r.action == 0));
+        assert!(rules.iter().any(|r| r.nr == 231 && r.action == 0));
+        assert!(rules.iter().any(|r| r.nr == 39 && r.action == 1));
+        let minimal = oci_bundle::parse_and_compile(
+            br#"{"root": {"path": "rootfs"}, "process": {"args": ["/x"]}}"#,
+            "no-sc",
+            "/b",
+        )
+        .unwrap();
+        assert_eq!(build_seccomp_launch(&minimal), (0, Vec::new()));
+    }
+
+    #[test]
+    fn maps_all_oci_namespace_names_to_flags() {
+        let names: Vec<String> = [
+            "pid", "uts", "mount", "ipc", "network", "user", "cgroup", "time",
+        ]
+        .iter()
+        .map(|s| String::from(*s))
+        .collect();
+        assert_eq!(namespace_flags_for_names(&names), SiloLaunch::NS_FLAG_ALL);
+        assert_eq!(
+            namespace_flags_for_names(&[String::from("network"), String::from("ipc")]),
+            SiloLaunch::NS_FLAG_NET | SiloLaunch::NS_FLAG_IPC
+        );
+        assert_eq!(namespace_flags_for_names(&[String::from("bogus")]), 0);
+    }
+
+    #[test]
+    fn parses_time_namespace_annotation_offsets() {
+        let mut map = alloc::collections::BTreeMap::new();
+        assert_eq!(parse_time_namespace_offsets(&map), Ok((0, 0)));
+        map.insert(
+            String::from("org.strat9.time.monotonic_offset_ns"),
+            String::from("1000000000"),
+        );
+        map.insert(
+            String::from("org.strat9.time.boottime_offset_ns"),
+            String::from("-5"),
+        );
+        assert_eq!(
+            parse_time_namespace_offsets(&map),
+            Ok((1_000_000_000, (-5i64) as u64))
+        );
+        map.insert(
+            String::from("org.strat9.time.monotonic_offset_ns"),
+            String::from("not-a-number"),
+        );
+        assert!(parse_time_namespace_offsets(&map).is_err());
+    }
+
+    #[test]
+    fn maps_user_namespace_descriptors_from_oci_plan() {
+        let plan = oci_bundle::parse_and_compile(
+            br#"{
+                "root": {"path": "rootfs"},
+                "process": {"args": ["/x"]},
+                "linux": {
+                    "namespaces": [{"type": "user"}],
+                    "uidMappings": [
+                        {"containerID": 0, "hostID": 1000, "size": 1}
+                    ],
+                    "gidMappings": [
+                        {"containerID": 0, "hostID": 2000, "size": 2}
+                    ]
+                }
+            }"#,
+            "userns",
+            "/b",
+        )
+        .unwrap();
+        let (uid, gid) = build_id_map_descs(&plan);
+        assert_eq!(uid.len(), 1);
+        assert_eq!(uid[0].container_id, 0);
+        assert_eq!(uid[0].host_id, 1000);
+        assert_eq!(uid[0].size, 1);
+        assert_eq!(gid.len(), 1);
+        assert_eq!(gid[0].host_id, 2000);
+        assert_eq!(gid[0].size, 2);
     }
 }

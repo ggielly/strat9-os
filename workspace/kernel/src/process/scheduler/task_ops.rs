@@ -28,6 +28,27 @@ const PENDING_SILO_CLEANUPS_CAPACITY: usize = 256;
 static PENDING_SILO_CLEANUPS: SpinLock<FixedQueue<TaskId, PENDING_SILO_CLEANUPS_CAPACITY>> =
     SpinLock::new(FixedQueue::new());
 
+/// Dead tasks killed while still running whose resource teardown must happen
+/// only after the target CPU has switched away from them.
+static PENDING_TASK_CLEANUPS: SpinLock<FixedQueue<Arc<Task>, PENDING_SILO_CLEANUPS_CAPACITY>> =
+    SpinLock::new(FixedQueue::new());
+
+/// Queues resource teardown for a dead task once it is no longer current, or
+/// drops it directly when no teardown was requested.
+pub(crate) fn defer_or_drop_dead_task(task: Option<Arc<Task>>) {
+    let Some(task) = task else {
+        return;
+    };
+    if task.cleanup_on_drop.swap(false, Ordering::AcqRel) {
+        let mut guard = PENDING_TASK_CLEANUPS.lock();
+        let rejected = guard.push_back(task).err();
+        drop(guard);
+        if rejected.is_some() {
+            log::error!("[sched] pending task cleanup queue full; resources leaked");
+        }
+    }
+}
+
 /// Thread groups whose namespace/VFS bindings must be released at a safe
 /// point (the reap path holds the scheduler lock, where VFS access is
 /// forbidden).
@@ -81,7 +102,9 @@ pub fn exit_current_task(exit_code: i32) -> ! {
         // The fd table is shared by the whole thread group, so only the last
         // thread may close it. Closing here (not at reap) releases pipe ends
         // so peers waiting for EOF can proceed while we are still a zombie.
-        if crate::process::get_task_ids_in_tgid(task.tgid).len() <= 1 {
+        if !task.is_kthread.load(core::sync::atomic::Ordering::Relaxed)
+        && crate::process::get_task_ids_in_tgid(task.tgid).len() <= 1
+    {
             // SAFETY: last thread of the process; no other thread can
             // concurrently access the shared descriptor table.
             {
@@ -111,6 +134,7 @@ pub fn exit_current_task(exit_code: i32) -> ! {
     let cpu_index = current_cpu_index();
     let mut parent_to_signal: Option<TaskId> = None;
     let mut ipi_to_cpu: Option<usize> = None;
+    let mut terminated_task: Option<TaskId> = None;
     {
         let saved_flags = save_flags_and_cli();
         // Lock order: GLOBAL (rank 1) -> IDENTITY write (rank 2).
@@ -128,6 +152,7 @@ pub fn exit_current_task(exit_code: i32) -> ! {
             if let Some(current) = current {
                 let current_id = current.id;
                 let current_pid = current.pid;
+                terminated_task = Some(current_id);
                 // Serialize the Dead transition with block/suspend (BLOCKED ->
                 // LOCAL, under GLOBAL) and drop any stale blocked entry a
                 // racing suspend could have installed.
@@ -201,6 +226,9 @@ pub fn exit_current_task(exit_code: i32) -> ! {
         lockdep_release(LockRank::Global);
         drop(scheduler);
         restore_flags(saved_flags);
+    }
+    if let Some(task_id) = terminated_task {
+        queue_silo_cleanup(task_id);
     }
     if let Some(ci) = ipi_to_cpu {
         send_resched_ipi_to_cpu(ci);
@@ -1285,6 +1313,8 @@ pub fn kill_task(id: TaskId) -> bool {
                 }
                 lockdep_release(LockRank::Blocked);
                 sched.task_cpu.remove(&id);
+                let _ = sched.remove_all_task_locked(id);
+                current.cleanup_on_drop.store(true, Ordering::Release);
                 // Single identity write: unregister + reparent + remove parent.
                 {
                     lockdep_acquire(LockRank::IdentityW, None);
@@ -1581,6 +1611,14 @@ fn queue_silo_cleanup(task_id: TaskId) {
 }
 
 pub fn flush_deferred_silo_cleanups() {
+    let mut tasks = FixedQueue::<Arc<Task>, PENDING_SILO_CLEANUPS_CAPACITY>::new();
+    if let Some(mut guard) = PENDING_TASK_CLEANUPS.try_lock() {
+        core::mem::swap(&mut *guard, &mut tasks);
+    }
+    while let Some(task) = tasks.pop_front() {
+        cleanup_task_resources(&task);
+    }
+
     // Binding owners are queued only from the reap path, which holds the
     // scheduler lock; release the mount/namespace tables outside any lock.
     let mut bindings = FixedQueue::<Pid, PENDING_SILO_CLEANUPS_CAPACITY>::new();

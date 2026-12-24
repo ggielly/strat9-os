@@ -29,6 +29,7 @@ pub mod iommu;
 pub mod ip;
 pub mod ipc;
 pub mod ipc_codec;
+pub mod linux;
 pub mod ipc_payload;
 pub mod ipc_v2;
 pub mod net;

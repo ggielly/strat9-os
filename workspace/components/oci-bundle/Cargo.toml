@@ -1,0 +1,11 @@
+[package]
+name = "oci-bundle"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "OCI bundle config.json parser and Linux silo spec compiler for Strat9-OS."
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]

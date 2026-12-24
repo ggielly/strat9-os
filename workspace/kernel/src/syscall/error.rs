@@ -61,6 +61,8 @@ pub enum SyscallError {
     Busy = -16,
     #[error("File exists")]
     AlreadyExists = -17,
+    #[error("Invalid cross-device link")]
+    CrossDevice = -18,
     #[error("Invalid argument")]
     InvalidArgument = -22,
     #[error("Not a typewriter")]
@@ -79,6 +81,8 @@ pub enum SyscallError {
     NameTooLong = -36,
     #[error("Function not implemented")]
     NotImplemented = -38,
+    #[error("Too many levels of symbolic links")]
+    Loop = -40,
     #[error("Directory not empty")]
     NotEmpty = -39,
     #[error("Not supported")]
@@ -94,6 +98,18 @@ pub enum SyscallError {
     TimedOut = -110,
     #[error("Operation canceled")]
     Canceled = -125,
+    #[error("Too many open files")]
+    TooManyFiles = -24,
+    #[error("Socket operation on non-socket")]
+    NotASocket = -88,
+    #[error("Network is unreachable")]
+    NetworkUnreachable = -101,
+    #[error("Transport endpoint is not connected")]
+    NotConnected = -107,
+    #[error("Connection refused")]
+    ConnectionRefused = -111,
+    #[error("Address already in use")]
+    AddrInUse = -98,
 }
 
 impl SyscallError {
@@ -133,6 +149,7 @@ impl SyscallError {
             SyscallError::Fault => "EFAULT",
             SyscallError::Busy => "EBUSY",
             SyscallError::AlreadyExists => "EEXIST",
+            SyscallError::CrossDevice => "EXDEV",
             SyscallError::InvalidArgument => "EINVAL",
             SyscallError::NotADirectory => "ENOTDIR",
             SyscallError::IsADirectory => "EISDIR",
@@ -142,12 +159,19 @@ impl SyscallError {
             SyscallError::Range => "ERANGE",
             SyscallError::NameTooLong => "ENAMETOOLONG",
             SyscallError::NotImplemented => "ENOSYS",
+            SyscallError::Loop => "ELOOP",
             SyscallError::NotEmpty => "ENOTEMPTY",
             SyscallError::NotSupported => "ENOTSUP",
             SyscallError::MessageSize => "EMSGSIZE",
             SyscallError::QueueFull => "ENOBUFS",
             SyscallError::TimedOut => "ETIMEDOUT",
             SyscallError::Canceled => "ECANCELED",
+            SyscallError::TooManyFiles => "EMFILE",
+            SyscallError::NotASocket => "ENOTSOCK",
+            SyscallError::NetworkUnreachable => "ENETUNREACH",
+            SyscallError::NotConnected => "ENOTCONN",
+            SyscallError::ConnectionRefused => "ECONNREFUSED",
+            SyscallError::AddrInUse => "EADDRINUSE",
         }
     }
 }
@@ -270,10 +294,7 @@ mod tests {
     #[test]
     fn from_code_round_trips_and_rejects_unknown() {
         assert_eq!(SyscallError::from_code(-2), SyscallError::NotFound);
-        assert_eq!(
-            SyscallError::from_code(-95),
-            SyscallError::NotSupported
-        );
+        assert_eq!(SyscallError::from_code(-95), SyscallError::NotSupported);
         assert_eq!(
             SyscallError::from_code(-12345),
             SyscallError::InvalidArgument

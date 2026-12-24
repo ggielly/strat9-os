@@ -148,6 +148,30 @@ impl FileDescriptorTable {
         }
     }
 
+    /// Insert (or replace) a file at an explicit FD with CLOEXEC.
+    ///
+    /// Returns the previously stored `OpenFile`, if any; callers must drop it
+    /// after releasing the table lock so a scheme close cannot run under it.
+    pub fn try_insert_at_with_flags(
+        &mut self,
+        fd: u32,
+        file: Arc<OpenFile>,
+        cloexec: bool,
+    ) -> Result<Option<Arc<OpenFile>>, SyscallError> {
+        let idx = fd as usize;
+        if idx >= MAX_FDS {
+            return Err(SyscallError::InvalidArgument);
+        }
+        self.ensure_len(idx + 1)?;
+        let replaced = self.fds[idx].take().map(|desc| desc.file);
+        self.fds[idx] = Some(FileDescriptor::new_cloexec(file, cloexec));
+        if idx == self.next_fd_hint {
+            self.next_fd_hint = self.next_fd_hint.saturating_add(1);
+            self.advance_next_fd_hint();
+        }
+        Ok(replaced)
+    }
+
     /// Insert a file with explicit CLOEXEC flag.
     pub fn insert_with_flags(&mut self, file: Arc<OpenFile>, cloexec: bool) -> u32 {
         self.try_insert_with_flags(file, cloexec)
