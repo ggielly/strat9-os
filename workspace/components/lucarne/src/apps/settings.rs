@@ -34,7 +34,10 @@ use lucarne_theme::{
 use strat9_syscall::{call, data::TimeSpec, CLOCK_REALTIME};
 
 use super::{meta, App, AppAction, AppEnv, ConfigChange, KeyEvent, WinKind};
-use crate::{desktop::Canvas, vfs};
+use crate::{
+    desktop::{Canvas, ThemeKind},
+    vfs,
+};
 
 const BODY_Y: i32 = 36;
 const KEY_ESC: u16 = 0x01;
@@ -437,7 +440,7 @@ impl Settings {
 
     fn page_content_height(&self, page: Page) -> u32 {
         match page {
-            Page::Display => 150,
+            Page::Display => 190,
             Page::Personalization => 190,
             Page::PowerStorage => 300,
             Page::Network => 140 + (self.net_services.len() as u32) * LINE_H as u32,
@@ -529,28 +532,51 @@ impl Settings {
     ) {
         let x = content.x + 16;
         let mut y = content.y + top + 10;
+        let palette = &win95::WIN95_PALETTE;
         let res = format!("Output resolution: {} x {}", env.output_w, env.output_h);
         win95::draw_text_aa(canvas, x, y, &res, win95::WINDOW_TEXT, clip);
         y += LINE_H + 6;
+        let theme_text = format!("Theme: {}", env.theme.label());
+        win95::draw_text_aa_bold(canvas, x, y, &theme_text, win95::WINDOW_TEXT, clip);
+        y = content.y + top + DISPLAY_THEME_HINT_Y;
         win95::draw_text_aa(
             canvas,
             x,
             y,
-            "Theme: Win95 desktop",
-            win95::WINDOW_TEXT,
-            clip,
-        );
-        y += LINE_H + 6;
-        draw_wrapped(
-            canvas,
-            clip,
-            x,
-            y,
-            (content.x + content.w as i32 - 16 - x).max(40),
-            4,
-            "Output size is the Vasistas surface. Runtime theme switching is not available.",
+            "Select a desktop theme (click or Up/Down, applies immediately):",
             win95::DISABLED,
+            clip,
         );
+        for i in 0..ThemeKind::ALL.len() {
+            let local = display_theme_row_rect(i, content.w, top);
+            if !fully_in_body(local, content.w, content.h) {
+                continue;
+            }
+            let surf = on(content, local);
+            let current = env.theme == ThemeKind::ALL[i];
+            win95::paint_list_row(canvas, surf, current, false, true);
+            let radio = Rect {
+                x: surf.x + 6,
+                y: surf.y + (surf.h as i32 - 16) / 2,
+                w: 16,
+                h: 16,
+            };
+            win95::paint_radio_button(canvas, radio, palette, current, false);
+            let text_color = if current {
+                win95::SELECTION_TEXT
+            } else {
+                win95::WINDOW_TEXT
+            };
+            let ty = surf.y + ((surf.h as i32 - win95::font_line_height() as i32) / 2);
+            win95::draw_text_aa(
+                canvas,
+                surf.x + 28,
+                ty,
+                ThemeKind::ALL[i].label(),
+                text_color,
+                surf,
+            );
+        }
     }
 
     fn paint_personalization(
@@ -599,7 +625,7 @@ impl Settings {
             note_y,
             (content.x + content.w as i32 - 16 - (content.x + 16)).max(40),
             4,
-            "Toggles update the shell configuration immediately. Note: the panel clock display change for the 24-hour setting is pending.",
+            "Toggles update the shell configuration immediately, including the panel clock format. Taskbar entries share the width dynamically (up to 20) and the Start menu scrolls on short screens.",
             win95::DISABLED,
         );
     }
@@ -1205,6 +1231,17 @@ impl App for Settings {
         let scroll = self.page_scroll.min(self.page_max_scroll(page, height));
         let top = BODY_Y - scroll as i32;
         match page {
+            Page::Display => {
+                for i in 0..ThemeKind::ALL.len() {
+                    let row = display_theme_row_rect(i, width, top);
+                    if fully_in_body(row, width, height) && in_rect(row, local_x, local_y) {
+                        out.push(AppAction::SetConfig(ConfigChange::SetTheme(
+                            ThemeKind::ALL[i],
+                        )));
+                        return true;
+                    }
+                }
+            }
             Page::Personalization => {
                 for i in 0..3 {
                     let row = personalization_row_rect(i, width, top);
@@ -1407,6 +1444,28 @@ impl App for Settings {
             self.go_home();
             return true;
         }
+        if page == Page::Display {
+            let current = ThemeKind::ALL
+                .iter()
+                .position(|&theme| theme == env.theme)
+                .unwrap_or(0);
+            let count = ThemeKind::ALL.len();
+            let next = match key.code {
+                KEY_UP | KEY_LEFT => Some((current + count - 1) % count),
+                KEY_DOWN | KEY_RIGHT => Some((current + 1) % count),
+                KEY_HOME => Some(0),
+                KEY_END => Some(count - 1),
+                _ => None,
+            };
+            if let Some(next) = next {
+                if next != current {
+                    out.push(AppAction::SetConfig(ConfigChange::SetTheme(
+                        ThemeKind::ALL[next],
+                    )));
+                    return true;
+                }
+            }
+        }
         if page == Page::Apps {
             let width = env.content.w;
             let height = env.content.h;
@@ -1533,6 +1592,19 @@ fn home_card_at(x: i32, y: i32, width: u32, height: u32, scroll: u32) -> Option<
         }
     }
     None
+}
+
+const DISPLAY_THEME_HINT_Y: i32 = 10 + LINE_H + 6 + LINE_H + 8;
+const DISPLAY_THEME_ROW_H: u32 = 24;
+const DISPLAY_THEME_ROW_STEP: i32 = 30;
+
+fn display_theme_row_rect(i: usize, width: u32, top: i32) -> Rect {
+    Rect {
+        x: 16,
+        y: top + DISPLAY_THEME_HINT_Y + LINE_H + 4 + i as i32 * DISPLAY_THEME_ROW_STEP,
+        w: 260.min(width.saturating_sub(32)),
+        h: DISPLAY_THEME_ROW_H,
+    }
 }
 
 fn personalization_row_rect(i: usize, width: u32, top: i32) -> Rect {

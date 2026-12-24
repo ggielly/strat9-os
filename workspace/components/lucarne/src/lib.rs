@@ -40,4 +40,5 @@ pub mod image;
 pub mod path;
 pub mod procfs;
 pub mod selection;
+pub mod time;
 pub mod treemap;

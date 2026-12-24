@@ -1438,10 +1438,29 @@ const ENTRY_MAX_W: u32 = 160;
 const ENTRY_MIN_W: u32 = 16;
 const ENTRY_GAP: u32 = 2;
 const ENTRY_H: u32 = 18;
-/// Right inset so the last entry never touches the screen edge.
-const ENTRY_INSET: u32 = 2;
 /// Space between the launcher and the first entry.
 const ENTRY_LEAD: u32 = 4;
+/// Longest clock string (12-hour with two-digit hour and PM).
+const CLOCK_SAMPLE: &str = "12:57 PM";
+/// Padding inside the clock zone.
+const CLOCK_PAD: u32 = 16;
+
+/// Width reserved at the right edge of the taskbar for the clock zone.
+pub fn clock_zone_width(clock: Option<&str>) -> u32 {
+    let mut len = CLOCK_SAMPLE.len();
+    if let Some(clock) = clock {
+        len = len.max(clock.len());
+    }
+    len as u32 * 8 + CLOCK_PAD
+}
+
+/// Right boundary for entries: left of the Log Off button and clock zone.
+fn entry_right_limit(band: Rect) -> i64 {
+    rect_right(band)
+        - clock_zone_width(None) as i64
+        - crate::PANEL_LOGOFF_W as i64
+        - crate::PANEL_LOGOFF_GAP as i64
+}
 
 fn panel_band(screen: Rect) -> Option<Rect> {
     if screen.h < TASKBAR_H || screen.w == 0 {
@@ -1469,25 +1488,30 @@ pub fn panel_launcher_rect(screen: Rect) -> Option<Rect> {
     })
 }
 
-/// Entry `index` of `count` along the taskbar. Entries that would cross the
-/// right inset return `None`, so the last one never overflows the panel.
+/// Entry `index` of `count` along the taskbar. Entries share the available
+/// width dynamically, clamped to `[ENTRY_MIN_W, ENTRY_MAX_W]`; entries that
+/// would cross the trailing zone return `None`.
 pub fn panel_entry_rect(screen: Rect, count: usize, index: usize) -> Option<Rect> {
     let band = panel_band(screen)?;
-    if index >= count {
+    if count == 0 || index >= count {
         return None;
     }
-    let x = band.x as i64
-        + (LAUNCHER_INSET + LAUNCHER_W + ENTRY_LEAD) as i64
-        + index as i64 * (ENTRY_MAX_W + ENTRY_GAP) as i64;
-    let right_limit = band.x as i64 + band.w as i64 - ENTRY_INSET as i64;
-    let avail = right_limit - x;
-    if avail < ENTRY_MIN_W as i64 {
+    let left = band.x as i64 + (LAUNCHER_INSET + LAUNCHER_W + ENTRY_LEAD) as i64;
+    let right_limit = entry_right_limit(band);
+    let zone = right_limit - left;
+    if zone < ENTRY_MIN_W as i64 {
+        return None;
+    }
+    let gaps = count.saturating_sub(1) as i64 * ENTRY_GAP as i64;
+    let width = ((zone - gaps) / count as i64).clamp(ENTRY_MIN_W as i64, ENTRY_MAX_W as i64);
+    let x = left + index as i64 * (width + ENTRY_GAP as i64);
+    if x < left || x + width > right_limit {
         return None;
     }
     Some(Rect {
         x: clamp_i32(x),
         y: band.y + (TASKBAR_H - ENTRY_H) as i32 / 2,
-        w: (avail as u32).min(ENTRY_MAX_W),
+        w: width as u32,
         h: ENTRY_H,
     })
 }
@@ -1574,7 +1598,8 @@ pub fn paint_panel<T: Target + ?Sized>(
     }
 
     if let Some(clock) = clock {
-        let x = screen.x as i64 + screen.w as i64 - 8 - 5 * 8;
+        let text_w = clock.len() as i64 * 8;
+        let x = band.x as i64 + band.w as i64 - 8 - text_w;
         let y = band.y + ((TASKBAR_H as i64 - 16) / 2) as i32;
         text::draw_text(t, clamp_i32(x), y, clock, pal.base_text);
     }

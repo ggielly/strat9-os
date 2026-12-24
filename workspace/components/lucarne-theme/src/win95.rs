@@ -2009,8 +2009,30 @@ const ENTRY_MAX_W: u32 = 160;
 const ENTRY_MIN_W: u32 = 16;
 const ENTRY_GAP: u32 = 2;
 const ENTRY_H: u32 = 22;
-const CLOCK_W: u32 = 64;
 const SEP: i64 = 2;
+/// Longest clock string (12-hour with two-digit hour and PM).
+const CLOCK_SAMPLE: &str = "12:57 PM";
+/// Horizontal padding inside the clock zone (field insets + separator gap).
+const CLOCK_PAD: u32 = 16;
+
+/// Width reserved at the right edge of the taskbar for the clock zone,
+/// enough for the longest 12h/24h string.
+pub fn clock_zone_width(clock: Option<&str>) -> u32 {
+    let mut text_w = text_width(CLOCK_SAMPLE);
+    if let Some(clock) = clock {
+        text_w = text_w.max(text_width(clock));
+    }
+    text_w + CLOCK_PAD
+}
+
+/// Right boundary for window entries: left of the Log Off button, which is
+/// itself left of the clock zone.
+fn entry_right_limit(band: Rect) -> i64 {
+    rect_right(band)
+        - clock_zone_width(None) as i64
+        - crate::PANEL_LOGOFF_W as i64
+        - crate::PANEL_LOGOFF_GAP as i64
+}
 
 fn panel_band(screen: Rect) -> Option<Rect> {
     if screen.h < TASKBAR_H || screen.w == 0 {
@@ -2063,7 +2085,7 @@ pub fn desktop_button_rect(screen: Rect, index: usize) -> Option<Rect> {
         + SEP
         + 2
         + index as i64 * (DESKTOP_BTN_W as i64 + DESKTOP_GAP as i64);
-    if x + DESKTOP_BTN_W as i64 > band.x as i64 + band.w as i64 - CLOCK_W as i64 {
+    if x + DESKTOP_BTN_W as i64 > entry_right_limit(band) {
         return None;
     }
     Some(Rect {
@@ -2075,21 +2097,29 @@ pub fn desktop_button_rect(screen: Rect, index: usize) -> Option<Rect> {
 }
 
 /// Entry `index` of `count` along the taskbar, after the desktop buttons.
+/// Entries share the available width dynamically, clamped to
+/// `[ENTRY_MIN_W, ENTRY_MAX_W]`; entries that no longer fit return `None`.
 pub fn panel_entry_rect(screen: Rect, count: usize, index: usize) -> Option<Rect> {
     let band = panel_band(screen)?;
-    if index >= count {
+    if count == 0 || index >= count {
         return None;
     }
-    let x = entries_left(band) + index as i64 * (ENTRY_MAX_W + ENTRY_GAP) as i64;
-    let right_limit = band.x as i64 + band.w as i64 - CLOCK_W as i64 - SEP - 2;
-    let avail = right_limit - x;
-    if avail < ENTRY_MIN_W as i64 {
+    let left = entries_left(band);
+    let right_limit = entry_right_limit(band);
+    let zone = right_limit - left;
+    if zone < ENTRY_MIN_W as i64 {
+        return None;
+    }
+    let gaps = count.saturating_sub(1) as i64 * ENTRY_GAP as i64;
+    let width = ((zone - gaps) / count as i64).clamp(ENTRY_MIN_W as i64, ENTRY_MAX_W as i64);
+    let x = left + index as i64 * (width + ENTRY_GAP as i64);
+    if x < left || x + width > right_limit {
         return None;
     }
     Some(Rect {
         x: clamp_i32(x),
         y: band.y + ((TASKBAR_H - ENTRY_H) as i32) / 2,
-        w: (avail as u32).min(ENTRY_MAX_W),
+        w: width as u32,
         h: ENTRY_H,
     })
 }
@@ -2177,13 +2207,14 @@ pub fn paint_panel<T: Target + ?Sized>(
         draw_text_aa(t, r.x + 4, ty, prefix, color, r);
     }
 
-    // Clock zone: separator + sunken field + right-aligned HH:MM.
-    let cx = band.x as i64 + band.w as i64 - CLOCK_W as i64;
+    // Clock zone: separator + sunken field + centered HH:MM / H:MM AM.
+    let clock_w = clock_zone_width(None);
+    let cx = band.x as i64 + band.w as i64 - clock_w as i64;
     paint_separator(t, band, cx - 2);
     let zone = Rect {
         x: clamp_i32(cx),
         y: band.y + 4,
-        w: CLOCK_W - 6,
+        w: clock_w - 6,
         h: TASKBAR_H - 8,
     };
     fill_rect(t, band, zone, FACE);
@@ -2332,6 +2363,96 @@ pub fn start_menu_rect(screen: Rect, entries: &[StartMenuEntry]) -> Option<Rect>
         w: START_MENU_W,
         h,
     })
+}
+
+/// Global range `(start, end)` of entries visible from `scroll` within
+/// `max_h` pixels. Leading and trailing separators are dropped so the menu
+/// never opens on a bare separator line.
+pub fn start_menu_visible_range(
+    entries: &[StartMenuEntry],
+    max_h: u32,
+    scroll: usize,
+) -> (usize, usize) {
+    let len = entries.len();
+    let mut start = scroll.min(len);
+    while start < len && entries[start].separator {
+        start += 1;
+    }
+    if start >= len {
+        return (start, start);
+    }
+    let avail = max_h.saturating_sub(2 * START_MENU_PAD);
+    let mut used = 0u32;
+    let mut end = start;
+    let mut last_content = start;
+    while end < len {
+        let h = menu_row_h(&entries[end]);
+        if used.saturating_add(h) > avail {
+            break;
+        }
+        used += h;
+        end += 1;
+        if !entries[end - 1].separator {
+            last_content = end;
+        }
+    }
+    if last_content <= start {
+        (start, start)
+    } else {
+        (start, last_content)
+    }
+}
+
+/// Highest useful scroll offset: the trailing page that still fits `max_h`.
+pub fn start_menu_max_scroll(entries: &[StartMenuEntry], max_h: u32) -> usize {
+    let len = entries.len();
+    if len == 0 {
+        return 0;
+    }
+    let avail = max_h.saturating_sub(2 * START_MENU_PAD);
+    let mut used = 0u32;
+    let mut start = len;
+    for i in (0..len).rev() {
+        let h = menu_row_h(&entries[i]);
+        if used.saturating_add(h) > avail {
+            break;
+        }
+        used += h;
+        start = i;
+    }
+    let mut s = start.min(len - 1);
+    while s < len && entries[s].separator {
+        s += 1;
+    }
+    s.min(len - 1)
+}
+
+/// Scroll offset that keeps entry `index` inside the visible range.
+pub fn start_menu_scroll_for_index(entries: &[StartMenuEntry], max_h: u32, index: usize) -> usize {
+    let len = entries.len();
+    if len == 0 {
+        return 0;
+    }
+    let index = index.min(len - 1);
+    let max_scroll = start_menu_max_scroll(entries, max_h);
+    let ceiling = index.min(max_scroll);
+    for scroll in (0..=ceiling).rev() {
+        let (start, end) = start_menu_visible_range(entries, max_h, scroll);
+        if index >= start && index < end {
+            return scroll;
+        }
+    }
+    ceiling
+}
+
+/// Bounded scrollbar track painted on a scrolled start menu's right edge.
+pub fn start_menu_scrollbar_rect(menu: Rect) -> Rect {
+    Rect {
+        x: clamp_i32(menu.x as i64 + menu.w as i64 - 18),
+        y: menu.y + 4,
+        w: 16,
+        h: menu.h.saturating_sub(8),
+    }
 }
 
 /// Row rect of entry `index` (right of the banner), or `None`.
@@ -2730,12 +2851,13 @@ mod tests {
         }
         let entry = panel_entry_rect(screen, 1, 0).expect("entry");
         assert!(entry.x >= prev_right, "entry overlaps desktop buttons");
-        assert!(entry.x + entry.w as i32 <= 1600 - CLOCK_W as i32 - 2);
+        let clock_zone = clock_zone_width(None) as i32;
+        assert!(entry.x + entry.w as i32 <= 1600 - clock_zone - 2);
 
-        // Clock right-aligned: the HH:MM text is painted in the right zone.
+        // Clock right-aligned: the time text is painted in the right zone.
         let mut clock_pixels = 0;
         for y in band_y..1200 {
-            for x in (1600 - CLOCK_W as i32) as u32..1600 {
+            for x in (1600 - clock_zone) as u32..1600 {
                 if t.get(x, y) == WINDOW_TEXT {
                     clock_pixels += 1;
                 }
@@ -3692,5 +3814,106 @@ mod tests {
         assert!(menu_rect(0, 0, 100, &items, tiny_screen).is_none());
         assert!(menu_rect(0, 0, 10, &items, tiny_screen).is_none());
         assert!(menu_rect(i32::MIN, i32::MIN, 10, &[], tiny_screen).is_some());
+    }
+
+    #[test]
+    fn clock_zone_reserves_longest_12h_string() {
+        let sample = text_width("12:57 PM");
+        assert!(clock_zone_width(None) >= sample + CLOCK_PAD);
+        assert!(clock_zone_width(Some("12:57 PM")) >= sample + CLOCK_PAD);
+        assert!(clock_zone_width(None) >= text_width("12:34"));
+    }
+
+    #[test]
+    fn taskbar_dynamic_entries_fit_twenty_on_wide_and_are_bounded_on_narrow() {
+        let wide = Rect {
+            x: 0,
+            y: 0,
+            w: 1600,
+            h: 1200,
+        };
+        let mut prev_right = -1i32;
+        let mut count = 0usize;
+        for index in 0..20 {
+            let rect = panel_entry_rect(wide, 20, index)
+                .unwrap_or_else(|| panic!("entry {index} did not fit on 1600 px"));
+            assert!(
+                rect.x >= prev_right,
+                "entry {index} overlaps the previous entry"
+            );
+            assert!(rect.w >= ENTRY_MIN_W && rect.w <= ENTRY_MAX_W);
+            prev_right = rect.x + rect.w as i32;
+            count += 1;
+        }
+        assert_eq!(count, 20);
+
+        let narrow = Rect {
+            x: 0,
+            y: 0,
+            w: 640,
+            h: 360,
+        };
+        let right_limit = 640
+            - clock_zone_width(None) as i32
+            - crate::PANEL_LOGOFF_W as i32
+            - crate::PANEL_LOGOFF_GAP as i32;
+        let mut fitted = 0usize;
+        let mut prev_right = -1i32;
+        for index in 0..20 {
+            match panel_entry_rect(narrow, 20, index) {
+                Some(rect) => {
+                    assert!(rect.x >= prev_right);
+                    assert!(rect.x + rect.w as i32 <= right_limit);
+                    prev_right = rect.x + rect.w as i32;
+                    fitted += 1;
+                }
+                None => break,
+            }
+        }
+        assert!(fitted > 0 && fitted < 20, "640 px fit {fitted} entries");
+    }
+
+    #[test]
+    fn start_menu_visible_range_fits_short_screens_and_drops_separators() {
+        let item = StartMenuEntry {
+            label: "App",
+            icon: WindowIcon::Generic,
+            enabled: true,
+            separator: false,
+        };
+        let sep = StartMenuEntry {
+            label: "",
+            icon: WindowIcon::Generic,
+            enabled: false,
+            separator: true,
+        };
+        let mut entries = [item; 26];
+        for index in [5, 9, 14, 18] {
+            entries[index] = sep;
+        }
+        assert!(start_menu_height(&entries) > 540);
+
+        for screen_h in [360u32, 576u32] {
+            let max_h = screen_h - TASKBAR_H - 8;
+            let (start, end) = start_menu_visible_range(&entries, max_h, 0);
+            assert!(end > start);
+            assert!(!entries[start].separator);
+            assert!(!entries[end - 1].separator);
+            assert!(
+                start_menu_height(&entries[start..end]) <= max_h,
+                "menu height {} exceeds {max_h}",
+                start_menu_height(&entries[start..end])
+            );
+        }
+
+        let max_h = 360 - TASKBAR_H - 8;
+        let max_scroll = start_menu_max_scroll(&entries, max_h);
+        let (start, end) = start_menu_visible_range(&entries, max_h, max_scroll);
+        assert!(end == entries.len(), "trailing page misses the last entry");
+        assert!(!entries[start].separator);
+        assert!(start_menu_height(&entries[start..end]) <= max_h);
+        let scroll = start_menu_scroll_for_index(&entries, max_h, entries.len() - 1);
+        let (s, e) = start_menu_visible_range(&entries, max_h, scroll);
+        assert!(scroll <= max_scroll && entries.len() - 1 >= s && entries.len() - 1 < e);
     }
 }

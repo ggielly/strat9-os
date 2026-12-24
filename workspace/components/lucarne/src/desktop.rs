@@ -98,6 +98,20 @@ pub enum ThemeKind {
     Win95,
 }
 
+impl ThemeKind {
+    /// Every selectable desktop look, in selector order.
+    pub const ALL: [ThemeKind; 3] = [ThemeKind::Win95, ThemeKind::Serenity, ThemeKind::Cde];
+
+    /// Human-readable name shown in Settings and shell events.
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemeKind::Serenity => "Serenity Classic",
+            ThemeKind::Cde => "CDE Motif",
+            ThemeKind::Win95 => "Windows 95",
+        }
+    }
+}
+
 /// Number of virtual desktops. Must equal `win95::DESKTOPS`.
 const DESKTOPS: usize = win95::DESKTOPS;
 
@@ -137,6 +151,15 @@ fn panel_launcher_rect(theme: ThemeKind, screen: ThemeRect) -> Option<ThemeRect>
         ThemeKind::Serenity => Serenity.panel_launcher_rect(screen),
         ThemeKind::Cde => Cde.panel_launcher_rect(screen),
         ThemeKind::Win95 => Win95.panel_launcher_rect(screen),
+    }
+}
+
+/// Width reserved at the right edge of `theme`'s panel for the clock zone.
+fn clock_zone_width(theme: ThemeKind, clock: Option<&str>) -> u32 {
+    match theme {
+        ThemeKind::Serenity => Serenity.clock_zone_width(clock),
+        ThemeKind::Cde => Cde.clock_zone_width(clock),
+        ThemeKind::Win95 => Win95.clock_zone_width(clock),
     }
 }
 
@@ -331,6 +354,49 @@ fn kind_for_label(label: &str) -> Option<WinKind> {
         "Help" => WinKind::Help,
         _ => return None,
     })
+}
+
+/// Next/previous enabled, non-separator start-menu item from `from` by
+/// `step` enabled rows (negative = up).
+fn start_menu_step(from: Option<usize>, step: isize) -> Option<usize> {
+    let len = START_MENU_ENTRIES.len();
+    if len == 0 || step == 0 {
+        return from.filter(|&i| {
+            START_MENU_ENTRIES
+                .get(i)
+                .is_some_and(|e| e.enabled && !e.separator)
+        });
+    }
+    let enabled = |i: usize| {
+        START_MENU_ENTRIES
+            .get(i)
+            .is_some_and(|e| e.enabled && !e.separator)
+    };
+    let dir = if step > 0 { 1isize } else { -1isize };
+    let mut remaining = step.unsigned_abs();
+    let mut cur = match from {
+        Some(i) => i as isize,
+        None => {
+            if dir > 0 {
+                -1
+            } else {
+                len as isize
+            }
+        }
+    };
+    while remaining > 0 {
+        cur += dir;
+        if cur < 0 || cur >= len as isize {
+            break;
+        }
+        if enabled(cur as usize) {
+            remaining -= 1;
+            if remaining == 0 {
+                return Some(cur as usize);
+            }
+        }
+    }
+    None
 }
 
 /// Window launched by desktop icon `index` (the six theme icons).
@@ -612,10 +678,11 @@ pub struct Desktop {
     overlay: Option<Overlay>,
     /// True while the overlay was opened with Alt+Tab (Alt release activates).
     overlay_alt: bool,
-    /// Start menu open/closed and the hovered item index (also used by the
-    /// context menu while it is open).
+    /// Start menu open/closed, hovered item (global index; also used by the
+    /// context menu while it is open) and bounded scroll offset.
     start_menu: bool,
     menu_hover: Option<usize>,
+    start_menu_scroll: usize,
     context_menu: Option<ContextMenu>,
     /// Selected desktop icon and the last click time (double-click detection).
     selected_icon: Option<usize>,
@@ -704,6 +771,7 @@ impl Desktop {
             overlay_alt: false,
             start_menu: false,
             menu_hover: None,
+            start_menu_scroll: 0,
             context_menu: None,
             selected_icon: None,
             last_click_ns: 0,
@@ -749,6 +817,7 @@ impl Desktop {
     fn request_logout(&mut self, dmg: &mut Damage) {
         self.logout_requested = true;
         self.start_menu = false;
+        self.start_menu_scroll = 0;
         self.context_menu = None;
         self.menu_hover = None;
         self.drag = None;
@@ -759,18 +828,23 @@ impl Desktop {
     }
 
     /// Rect of the permanently visible taskbar "Log Off" button, left of the
-    /// taskbar clock zone.
+    /// taskbar clock zone and clear of the window entries.
     fn logoff_rect(&self) -> ThemeRect {
         let ph = panel_h(self.theme);
         let h = 20.min(ph.saturating_sub(4)).max(1);
-        let w = 76.min(self.screen_w.saturating_sub(8)).max(1);
-        let x = self
-            .screen_w
-            .saturating_sub(64)
-            .saturating_sub(4)
-            .saturating_sub(w) as i32;
+        let w = lucarne_theme::PANEL_LOGOFF_W
+            .min(self.screen_w.saturating_sub(8))
+            .max(1);
+        let clock_w = clock_zone_width(self.theme, None);
+        let right = self.screen_w.saturating_sub(clock_w).saturating_sub(4);
+        let x = right.saturating_sub(w) as i32;
         let y = self.screen_h.saturating_sub(ph) as i32 + (ph.saturating_sub(h) / 2) as i32;
         ThemeRect { x, y, w, h }
+    }
+
+    /// Current clock format preference (used by the main loop).
+    pub fn clock_24h(&self) -> bool {
+        self.config.clock_24h
     }
 
     fn damage(&self) -> Damage {
@@ -832,13 +906,139 @@ impl Desktop {
     pub fn close_start_menu(&mut self) -> Damage {
         let mut dmg = self.damage();
         if self.start_menu {
+            let menu = self.start_menu_layout().map(|(menu, _, _)| menu);
             self.start_menu = false;
             self.menu_hover = None;
-            if let Some(menu) = win95::start_menu_rect(self.screen(), &START_MENU_ENTRIES) {
+            self.start_menu_scroll = 0;
+            if let Some(menu) = menu {
                 dmg.add(self.start_menu_damage_rect(menu));
             }
         }
         dmg
+    }
+
+    /// Maximum height of the Start menu above the taskbar, leaving an 8 px
+    /// top margin so short screens never clip it.
+    fn start_menu_max_height(&self) -> u32 {
+        self.screen_h
+            .saturating_sub(panel_h(self.theme))
+            .saturating_sub(8)
+    }
+
+    /// Visible global entry range `(start, end)` for the current scroll.
+    fn start_menu_range(&self) -> (usize, usize) {
+        win95::start_menu_visible_range(
+            &START_MENU_ENTRIES,
+            self.start_menu_max_height(),
+            self.start_menu_scroll,
+        )
+    }
+
+    /// Current start-menu geometry: rect, visible slice, and global offset.
+    fn start_menu_layout(&self) -> Option<(ThemeRect, &'static [win95::StartMenuEntry], usize)> {
+        let (start, end) = self.start_menu_range();
+        if start >= end {
+            return None;
+        }
+        let slice = &START_MENU_ENTRIES[start..end];
+        let menu = win95::start_menu_rect(self.screen(), slice)?;
+        Some((menu, slice, start))
+    }
+
+    /// Clamp the start-menu scroll to its bounded maximum.
+    fn clamp_start_menu_scroll(&mut self) {
+        let max = win95::start_menu_max_scroll(&START_MENU_ENTRIES, self.start_menu_max_height());
+        self.start_menu_scroll = self.start_menu_scroll.min(max);
+    }
+
+    /// Activate enabled start-menu entry `index` (global index).
+    fn activate_start_menu_item(&mut self, index: usize, dmg: &mut Damage) {
+        let Some(entry) = START_MENU_ENTRIES.get(index) else {
+            return;
+        };
+        if entry.separator || !entry.enabled {
+            return;
+        }
+        if entry.label == "Log Off..." {
+            self.request_logout(dmg);
+            return;
+        }
+        if let Some(kind) = kind_for_label(entry.label) {
+            let closed = self.close_start_menu();
+            dmg.merge(closed);
+            let opened = self.open(kind);
+            dmg.merge(opened);
+        }
+    }
+
+    /// Move the start-menu hover/scroll with the keyboard.
+    fn start_menu_key(&mut self, code: u16, dmg: &mut Damage) {
+        let entries = &START_MENU_ENTRIES;
+        let max_h = self.start_menu_max_height();
+        let old_menu = self.start_menu_layout().map(|(menu, _, _)| menu);
+        let (range_start, range_end) = self.start_menu_range();
+        let page = range_end.saturating_sub(range_start).max(1);
+        let mut new_hover = self.menu_hover;
+        let mut force_home = false;
+        let mut force_end = false;
+        match code {
+            0x148 => new_hover = start_menu_step(new_hover, -1),
+            0x150 => new_hover = start_menu_step(new_hover, 1),
+            0x149 | 0x151 => {
+                let dir = if code == 0x149 { -1 } else { 1 };
+                let mut hover = new_hover;
+                if hover.is_none() {
+                    hover = start_menu_step(None, dir);
+                }
+                for _ in 0..page {
+                    match start_menu_step(hover, dir) {
+                        Some(next) => hover = Some(next),
+                        None => break,
+                    }
+                }
+                new_hover = hover;
+            }
+            0x147 => {
+                new_hover = start_menu_step(None, 1);
+                force_home = true;
+            }
+            0x14F => {
+                new_hover = start_menu_step(None, -1);
+                force_end = true;
+            }
+            0x1C => {
+                let enabled = |i: usize| entries.get(i).is_some_and(|e| e.enabled && !e.separator);
+                let target = self
+                    .menu_hover
+                    .filter(|&i| enabled(i))
+                    .or_else(|| (range_start..range_end).find(|&i| enabled(i)));
+                if let Some(index) = target {
+                    self.activate_start_menu_item(index, dmg);
+                    return;
+                }
+                return;
+            }
+            _ => return,
+        }
+        if new_hover != self.menu_hover {
+            self.menu_hover = new_hover;
+        }
+        if let Some(hover) = new_hover {
+            if force_home {
+                self.start_menu_scroll = 0;
+            } else if force_end {
+                self.start_menu_scroll = win95::start_menu_max_scroll(entries, max_h);
+            } else {
+                self.start_menu_scroll = win95::start_menu_scroll_for_index(entries, max_h, hover);
+            }
+        }
+        self.clamp_start_menu_scroll();
+        if let Some(menu) = old_menu {
+            dmg.add(self.start_menu_damage_rect(menu));
+        }
+        if let Some((menu, _, _)) = self.start_menu_layout() {
+            dmg.add(self.start_menu_damage_rect(menu));
+        }
     }
 
     /// Append a bounded event to the in-memory event log.
@@ -894,6 +1094,7 @@ impl Desktop {
         dmg: &mut Damage,
     ) {
         self.start_menu = false;
+        self.start_menu_scroll = 0;
         self.menu_hover = None;
         self.context_menu = Some(ContextMenu { kind, items, x, y });
         dmg.set_full();
@@ -1031,6 +1232,7 @@ impl Desktop {
         self.overlay = None;
         self.overlay_alt = false;
         self.start_menu = false;
+        self.start_menu_scroll = 0;
         self.context_menu = None;
         self.menu_hover = None;
         self.app_pointer_button = None;
@@ -1267,8 +1469,8 @@ impl Desktop {
                         } else {
                             self.start_menu = true;
                             self.menu_hover = None;
-                            if let Some(menu) = win95::start_menu_rect(screen, &START_MENU_ENTRIES)
-                            {
+                            self.start_menu_scroll = 0;
+                            if let Some((menu, _, _)) = self.start_menu_layout() {
                                 dmg.add(self.start_menu_damage_rect(menu));
                             }
                         }
@@ -1295,11 +1497,6 @@ impl Desktop {
                 if let Some(icon) = cde::front_panel_icon_at(self.screen_h, px, py) {
                     return self.open(kind_for_icon(icon.name));
                 }
-                // CDE has no entries: the empty panel area toggles the
-                // switcher (icons above keep priority).
-                self.open_overlay();
-                dmg.set_full();
-                return dmg;
             }
 
             let ws = self.active_workspace;
@@ -1543,39 +1740,23 @@ impl Desktop {
         if !self.start_menu {
             return false;
         }
-        let screen = self.screen();
-        let Some(menu) = win95::start_menu_rect(screen, &START_MENU_ENTRIES) else {
-            self.start_menu = false;
-            self.menu_hover = None;
+        let Some((menu, slice, offset)) = self.start_menu_layout() else {
+            let closed = self.close_start_menu();
+            dmg.merge(closed);
             return true;
         };
         if point_in(menu, px, py) {
             if button == 0 {
-                if let Some(item) = win95::start_menu_item_at(menu, &START_MENU_ENTRIES, px, py) {
-                    if let Some(entry) = START_MENU_ENTRIES.get(item) {
-                        if entry.label == "Log Off..." {
-                            self.start_menu = false;
-                            self.menu_hover = None;
-                            self.request_logout(dmg);
-                            return true;
-                        }
-                        if let Some(kind) = kind_for_label(entry.label) {
-                            self.start_menu = false;
-                            self.menu_hover = None;
-                            dmg.add(self.start_menu_damage_rect(menu));
-                            let opened = self.open(kind);
-                            dmg.merge(opened);
-                        }
-                    }
+                if let Some(local) = win95::start_menu_item_at(menu, slice, px, py) {
+                    self.activate_start_menu_item(offset + local, dmg);
                 }
             }
             // Banner / separator / disabled row: swallow the click.
             return true;
         }
         // Click outside the menu closes it (and is swallowed).
-        self.start_menu = false;
-        self.menu_hover = None;
-        dmg.add(self.start_menu_damage_rect(menu));
+        let closed = self.close_start_menu();
+        dmg.merge(closed);
         true
     }
 
@@ -1739,12 +1920,12 @@ impl Desktop {
 
         // Start-menu / context-menu hover highlight.
         if self.start_menu {
-            let screen = self.screen();
-            let new_hover = win95::start_menu_rect(screen, &START_MENU_ENTRIES)
-                .and_then(|m| win95::start_menu_item_at(m, &START_MENU_ENTRIES, px, py));
+            let new_hover = self.start_menu_layout().and_then(|(menu, slice, offset)| {
+                win95::start_menu_item_at(menu, slice, px, py).map(|local| offset + local)
+            });
             if new_hover != self.menu_hover {
                 self.menu_hover = new_hover;
-                if let Some(menu) = win95::start_menu_rect(screen, &START_MENU_ENTRIES) {
+                if let Some((menu, _, _)) = self.start_menu_layout() {
                     dmg.add(self.start_menu_damage_rect(menu));
                 }
             }
@@ -1846,6 +2027,29 @@ impl Desktop {
         self.pointer_x = px;
         self.pointer_y = py;
         let mut dmg = self.damage();
+        if delta == 0 {
+            return dmg;
+        }
+        if self.start_menu {
+            let entries = &START_MENU_ENTRIES;
+            let max_scroll = win95::start_menu_max_scroll(entries, self.start_menu_max_height());
+            let current = self.start_menu_scroll.min(max_scroll);
+            let step = if delta > 0 { -3 } else { 3 };
+            let next = (current as i32 + step).clamp(0, max_scroll as i32) as usize;
+            if next == current {
+                return dmg;
+            }
+            let old = self.start_menu_layout().map(|(menu, _, _)| menu);
+            self.start_menu_scroll = next;
+            self.menu_hover = None;
+            if let Some(menu) = old {
+                dmg.add(self.start_menu_damage_rect(menu));
+            }
+            if let Some((menu, _, _)) = self.start_menu_layout() {
+                dmg.add(self.start_menu_damage_rect(menu));
+            }
+            return dmg;
+        }
         if self.popup_open() {
             return dmg;
         }
@@ -1898,6 +2102,7 @@ impl Desktop {
             } else {
                 self.context_menu = None;
                 self.menu_hover = None;
+                self.start_menu_scroll = 0;
                 self.start_menu = true;
                 dmg.set_full();
             }
@@ -1936,9 +2141,21 @@ impl Desktop {
             }
         }
 
+        // Start-menu keyboard navigation (scroll/hover, Enter activates).
+        if self.start_menu && pressed {
+            match code {
+                0x148 | 0x150 | 0x149 | 0x151 | 0x147 | 0x14F | 0x1C => {
+                    self.start_menu_key(code, &mut dmg);
+                    return dmg;
+                }
+                _ => {}
+            }
+        }
+
         // F1 opens Help.
         if code == 0x3B && pressed {
             self.start_menu = false;
+            self.start_menu_scroll = 0;
             self.context_menu = None;
             self.menu_hover = None;
             self.overlay = None;
@@ -2061,6 +2278,7 @@ impl Desktop {
                 output_w: self.screen_w,
                 output_h: self.screen_h,
                 config: &self.config,
+                theme: self.theme,
                 notifications: &self.notifications,
                 events: &self.events,
                 trash: &self.trash,
@@ -2132,6 +2350,15 @@ impl Desktop {
                             }
                             let state = if self.config.toasts { "on" } else { "off" };
                             self.record_event("config", format!("toasts {}", state));
+                        }
+                        ConfigChange::SetTheme(theme) => {
+                            if self.theme != theme {
+                                self.theme = theme;
+                                self.start_menu_scroll = 0;
+                                let closed = self.close_start_menu();
+                                dmg.merge(closed);
+                                self.record_event("config", format!("theme {}", theme.label()));
+                            }
                         }
                     }
                     dmg.set_full();
@@ -2501,6 +2728,7 @@ fn paint_window(
             output_w: desktop.screen_w,
             output_h: desktop.screen_h,
             config: &desktop.config,
+            theme: desktop.theme,
             notifications: &desktop.notifications,
             events: &desktop.events,
             trash: &desktop.trash,
@@ -2776,8 +3004,8 @@ pub fn paint_frame(
         paint_window(desktop, canvas, win, term, focused, cursor_on);
     }
 
-    // The panel lists up to eight windows of the active desktop in z-order,
-    // minimized ones included.
+    // The panel lists up to PANEL_MAX_ENTRIES (20) windows of the active
+    // desktop in z-order, minimized ones included.
     let blank = PanelEntry {
         title: "",
         active: false,
@@ -2833,11 +3061,26 @@ pub fn paint_frame(
     }
 
     // Start menu popup: shadow first (so the body overwrites the interior),
-    // then the menu, above the panel and every window.
+    // then the visible bounded slice, above the panel and every window.
     if desktop.start_menu {
-        if let Some(menu) = win95::start_menu_rect(screen, &START_MENU_ENTRIES) {
+        if let Some((menu, slice, offset)) = desktop.start_menu_layout() {
             win95::paint_drop_shadow(canvas, menu, screen);
-            win95::paint_start_menu(canvas, menu, &START_MENU_ENTRIES, desktop.menu_hover);
+            let hover_local = desktop
+                .menu_hover
+                .and_then(|hover| hover.checked_sub(offset))
+                .filter(|&local| local < slice.len());
+            win95::paint_start_menu(canvas, menu, slice, hover_local);
+            if slice.len() < START_MENU_ENTRIES.len() {
+                win95::paint_scrollbar(
+                    canvas,
+                    win95::start_menu_scrollbar_rect(menu),
+                    Win95.palette(),
+                    desktop.start_menu_scroll as i32,
+                    0,
+                    START_MENU_ENTRIES.len() as i32,
+                    slice.len() as i32,
+                );
+            }
         }
     }
 
