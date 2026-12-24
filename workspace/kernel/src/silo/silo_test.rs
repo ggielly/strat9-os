@@ -56,25 +56,31 @@ fn run_pure_suite() -> bool {
     let mut passed = 0usize;
     let mut total = 0usize;
 
+    let mut supported = SiloConfig::default();
+    supported.cpu_shares = 100;
+    check(
+        "CPU shares accepted with scheduler enforcement",
+        supported.validate().is_ok(),
+        &mut passed,
+        &mut total,
+    );
+    supported.cpu_quota_us = 1000;
+    supported.cpu_period_us = 10000;
+    check(
+        "CPU quota accepted with scheduler enforcement",
+        supported.validate().is_ok(),
+        &mut passed,
+        &mut total,
+    );
+    let mut invalid_cpu = SiloConfig::default();
+    invalid_cpu.cpu_period_us = 100;
+    check(
+        "out-of-range CPU period rejected",
+        matches!(invalid_cpu.validate(), Err(SyscallError::InvalidArgument)),
+        &mut passed,
+        &mut total,
+    );
     let mut unsupported = SiloConfig::default();
-    unsupported.cpu_shares = 100;
-    check(
-        "CPU shares refused without enforcement",
-        matches!(unsupported.validate(), Err(SyscallError::NotSupported)),
-        &mut passed,
-        &mut total,
-    );
-    unsupported.cpu_shares = 0;
-    unsupported.cpu_quota_us = 1000;
-    unsupported.cpu_period_us = 10000;
-    check(
-        "CPU quota refused without enforcement",
-        matches!(unsupported.validate(), Err(SyscallError::NotSupported)),
-        &mut passed,
-        &mut total,
-    );
-    unsupported.cpu_quota_us = 0;
-    unsupported.cpu_period_us = 0;
     unsupported.io_bw_read = 4096;
     check(
         "I/O quota refused without enforcement",

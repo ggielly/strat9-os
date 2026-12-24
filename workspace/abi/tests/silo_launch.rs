@@ -2,13 +2,13 @@
 // Copyright (C) 2023-26 Guillaume Gielly
 
 use strat9_abi::{
-    data::{SiloLaunch, SiloMountDesc},
+    data::{SiloLaunch, SiloMountDesc, SiloSeccompRule},
     syscall::{PROC_ABI_LINUX, PROC_ABI_NATIVE, SYS_PROC_SET_ABI, SYS_SILO_SET_LAUNCH},
 };
 
 #[test]
 fn silo_launch_wire_layout_is_stable() {
-    assert_eq!(core::mem::size_of::<SiloLaunch>(), 144);
+    assert_eq!(core::mem::size_of::<SiloLaunch>(), 168);
     assert_eq!(core::mem::offset_of!(SiloLaunch, argv_ptr), 0);
     assert_eq!(core::mem::offset_of!(SiloLaunch, argv_len), 8);
     assert_eq!(core::mem::offset_of!(SiloLaunch, env_ptr), 16);
@@ -27,6 +27,13 @@ fn silo_launch_wire_layout_is_stable() {
     assert_eq!(core::mem::offset_of!(SiloLaunch, mounts_count), 120);
     assert_eq!(core::mem::offset_of!(SiloLaunch, root_flags), 128);
     assert_eq!(core::mem::offset_of!(SiloLaunch, namespace_flags), 136);
+    assert_eq!(core::mem::offset_of!(SiloLaunch, seccomp_default), 144);
+    assert_eq!(core::mem::offset_of!(SiloLaunch, seccomp_rules_ptr), 152);
+    assert_eq!(core::mem::offset_of!(SiloLaunch, seccomp_rules_count), 160);
+    assert_eq!(core::mem::size_of::<SiloSeccompRule>(), 8);
+    assert_eq!(SiloSeccompRule::ACTION_ALLOW, 0);
+    assert_eq!(SiloSeccompRule::ACTION_ERRNO, 1);
+    assert_eq!(SiloSeccompRule::ACTION_KILL, 2);
 }
 
 #[test]

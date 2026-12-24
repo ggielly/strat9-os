@@ -43,8 +43,8 @@ use init_config::{
 use strat9_syscall::{
     call,
     data::{
-        SiloConfig, SiloGrantDesc, SiloLaunch, SiloMountDesc, SILO_GRANT_ACCESS_WRITE,
-        SILO_GRANT_DMA, SILO_GRANT_IRQ, SILO_GRANT_PATH, SILO_GRANT_PCI,
+        SiloConfig, SiloGrantDesc, SiloLaunch, SiloMountDesc, SiloSeccompRule,
+        SILO_GRANT_ACCESS_WRITE, SILO_GRANT_DMA, SILO_GRANT_IRQ, SILO_GRANT_PATH, SILO_GRANT_PCI,
     },
 };
 mod control;
@@ -607,6 +607,61 @@ fn start_strates(
 /// The compiled plan comes from the pure `oci-bundle` crate; this function
 /// only performs the VFS read. Returns false (and logs) when the bundle is
 /// unreadable or its config is invalid.
+/// Applies OCI `linux.resources` limits onto the silo cgroup/controller config.
+fn apply_oci_resources(config: &mut SiloConfig, plan: &oci_bundle::SiloSpec) {
+    let r = &plan.resources;
+    if r.mem_min != 0 {
+        config.mem_min = r.mem_min;
+    }
+    if r.mem_max != 0 {
+        config.mem_max = r.mem_max;
+    }
+    if r.cpu_shares != 0 {
+        config.cpu_shares = r.cpu_shares;
+    }
+    if r.cpu_quota_us != 0 {
+        config.cpu_quota_us = r.cpu_quota_us;
+    }
+    if r.cpu_period_us != 0 {
+        config.cpu_period_us = r.cpu_period_us;
+    }
+    if r.max_tasks != 0 {
+        config.max_tasks = r.max_tasks;
+    }
+}
+
+fn seccomp_action_code(action: &str) -> u32 {
+    match action {
+        "SCMP_ACT_ALLOW" => SiloSeccompRule::ACTION_ALLOW,
+        "SCMP_ACT_ERRNO" => SiloSeccompRule::ACTION_ERRNO,
+        "SCMP_ACT_KILL" | "SCMP_ACT_KILL_PROCESS" | "SCMP_ACT_TRAP" => SiloSeccompRule::ACTION_KILL,
+        _ => SiloSeccompRule::ACTION_ALLOW,
+    }
+}
+
+/// Builds numeric seccomp descriptors from an OCI seccomp profile.
+fn build_seccomp_launch(plan: &oci_bundle::SiloSpec) -> (u64, Vec<SiloSeccompRule>) {
+    let Some(profile) = &plan.seccomp else {
+        return (0, Vec::new());
+    };
+    let default = seccomp_action_code(&profile.default_action) as u64;
+    let mut rules = Vec::new();
+    for rule in &profile.rules {
+        let action = seccomp_action_code(&rule.action);
+        for name in &rule.names {
+            if let Some(nr) = strat9_abi::linux::syscall_number_by_name(name) {
+                if nr <= u32::MAX as u64 {
+                    rules.push(SiloSeccompRule {
+                        nr: nr as u32,
+                        action,
+                    });
+                }
+            }
+        }
+    }
+    (default, rules)
+}
+
 /// Maps OCI `linux.namespaces` names to `SiloLaunch::namespace_flags`.
 fn namespace_flags_for_names(names: &[String]) -> u64 {
     names.iter().fold(0, |flags, name| {
@@ -739,6 +794,7 @@ fn apply_launch(handle: usize, plan: &oci_bundle::SiloSpec) -> Result<(), u32> {
             flags,
         });
     }
+    let (seccomp_default, seccomp_rules) = build_seccomp_launch(plan);
     let launch = SiloLaunch {
         argv_ptr: argv_buf.as_ptr() as u64,
         argv_len: argv_buf.len() as u64,
@@ -758,6 +814,13 @@ fn apply_launch(handle: usize, plan: &oci_bundle::SiloSpec) -> Result<(), u32> {
         mounts_count: mount_descs.len() as u64,
         root_flags: if plan.readonly_rootfs { 1 } else { 0 },
         namespace_flags: namespace_flags_for_names(&plan.namespaces),
+        seccomp_default,
+        seccomp_rules_ptr: if seccomp_rules.is_empty() {
+            0
+        } else {
+            seccomp_rules.as_ptr() as u64
+        },
+        seccomp_rules_count: seccomp_rules.len() as u64,
     };
     call::silo_set_launch(handle, &launch)
         .map(|_| ())
@@ -796,7 +859,10 @@ pub(crate) fn boot_silo(
     log_u32(s_def.sid);
     log(")\n");
 
-    let config = build_silo_config(&s_def);
+    let mut config = build_silo_config(&s_def);
+    if let Some(plan) = &launch {
+        apply_oci_resources(&mut config, plan);
+    }
 
     let silo_handle = match call::silo_create((&config as *const SiloConfig) as usize) {
         Ok(h) => h,
@@ -890,7 +956,10 @@ pub(crate) fn reconfigure_silo(
         return Err("oci bundle failed");
     }
     let s_def = &s_def;
-    let config = build_silo_config(s_def);
+    let mut config = build_silo_config(s_def);
+    if let Some(plan) = &launch {
+        apply_oci_resources(&mut config, plan);
+    }
     call::silo_config(handle, (&config as *const SiloConfig) as usize).map_err(|e| e.name())?;
     if let Some(plan) = &launch {
         apply_launch(handle, plan).map_err(|_| "silo_set_launch failed")?;
@@ -1069,6 +1138,69 @@ mod tests {
         assert_eq!(descs[3].id, 16 * 1024 * 1024);
     }
     #[test]
+    fn applies_oci_resources_to_silo_config() {
+        let mut config = SiloConfig::zero();
+        let mut plan = oci_bundle::parse_and_compile(
+            br#"{
+                "root": {"path": "rootfs"},
+                "process": {"args": ["/x"]},
+                "linux": {"resources": {
+                    "memory": {"limit": 67108864, "reservation": 8388608},
+                    "cpu": {"shares": 512, "quota": 50000, "period": 100000},
+                    "pids": {"limit": 32}
+                }}
+            }"#,
+            "cg",
+            "/b",
+        )
+        .unwrap();
+        apply_oci_resources(&mut config, &plan);
+        assert_eq!(config.mem_min, 8_388_608);
+        assert_eq!(config.mem_max, 67_108_864);
+        assert_eq!(config.cpu_shares, 512);
+        assert_eq!(config.cpu_quota_us, 50_000);
+        assert_eq!(config.cpu_period_us, 100_000);
+        assert_eq!(config.max_tasks, 32);
+    }
+
+    #[test]
+    fn builds_seccomp_rules_from_oci_profile() {
+        let plan = oci_bundle::parse_and_compile(
+            br#"{
+                "root": {"path": "rootfs"},
+                "process": {"args": ["/x"]},
+                "linux": {
+                    "seccomp": {
+                        "defaultAction": "SCMP_ACT_ERRNO",
+                        "architectures": ["SCMP_ARCH_X86_64"],
+                        "syscalls": [
+                            {"names": ["read", "write", "exit_group"], "action": "SCMP_ACT_ALLOW"},
+                            {"names": ["getpid"], "action": "SCMP_ACT_ERRNO"}
+                        ]
+                    }
+                }
+            }"#,
+            "sc",
+            "/b",
+        )
+        .unwrap();
+        let (default, rules) = build_seccomp_launch(&plan);
+        assert_eq!(default, SiloSeccompRule::ACTION_ERRNO as u64);
+        assert_eq!(rules.len(), 4);
+        assert!(rules.iter().any(|r| r.nr == 0 && r.action == 0));
+        assert!(rules.iter().any(|r| r.nr == 1 && r.action == 0));
+        assert!(rules.iter().any(|r| r.nr == 231 && r.action == 0));
+        assert!(rules.iter().any(|r| r.nr == 39 && r.action == 1));
+        let minimal = oci_bundle::parse_and_compile(
+            br#"{"root": {"path": "rootfs"}, "process": {"args": ["/x"]}}"#,
+            "no-sc",
+            "/b",
+        )
+        .unwrap();
+        assert_eq!(build_seccomp_launch(&minimal), (0, Vec::new()));
+    }
+
+    #[test]
     fn maps_all_oci_namespace_names_to_flags() {
         let names: Vec<String> = [
             "pid", "uts", "mount", "ipc", "network", "user", "cgroup", "time",
@@ -1083,5 +1215,4 @@ mod tests {
         );
         assert_eq!(namespace_flags_for_names(&[String::from("bogus")]), 0);
     }
-
 }

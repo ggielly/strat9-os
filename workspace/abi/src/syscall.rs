@@ -1919,7 +1919,8 @@ pub const SYS_SILO_START_NAMED: usize = 813;
 /// addition to argv/env the structure carries `cwd`, the container `rootfs`
 /// prefix and `root_flags` (bit 0 read-only), UTS `hostname`/`domainname`,
 /// `uid`/`gid`, `namespace_flags` (`NS_FLAG_*`: PID/UTS/mount/IPC/network/
-/// user/cgroup/time), and an array of
+/// user/cgroup/time), `seccomp_default`/`seccomp_rules_*` (syscall
+/// allow/errno/kill rules), and an array of
 /// [`SiloMountDesc`](crate::data::SiloMountDesc) bind/tmpfs mounts (bit 0
 /// read-only, bit 1 tmpfs). Returns `0` on success.
 pub const SYS_SILO_SET_LAUNCH: usize = 815;

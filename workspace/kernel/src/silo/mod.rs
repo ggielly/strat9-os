@@ -681,16 +681,30 @@ impl SiloConfig {
                 return Err(SyscallError::InvalidArgument);
             }
         }
+        if self.cpu_shares != 0
+            && !(crate::process::scheduler::silo_cpu::MIN_SHARES
+                ..=crate::process::scheduler::silo_cpu::MAX_SHARES)
+                .contains(&self.cpu_shares)
+        {
+            return Err(SyscallError::InvalidArgument);
+        }
         if self.cpu_quota_us > 0 && self.cpu_period_us == 0 {
             return Err(SyscallError::InvalidArgument);
         }
-        // Refuse quotas that have no scheduler/I/O enforcement yet.
-        if self.cpu_shares != 0
-            || self.cpu_quota_us != 0
-            || self.cpu_period_us != 0
-            || self.io_bw_read != 0
-            || self.io_bw_write != 0
+        if self.cpu_period_us != 0
+            && !(crate::process::scheduler::silo_cpu::MIN_PERIOD_US
+                ..=crate::process::scheduler::silo_cpu::MAX_PERIOD_US)
+                .contains(&self.cpu_period_us)
         {
+            return Err(SyscallError::InvalidArgument);
+        }
+        if self.cpu_quota_us != 0
+            && self.cpu_quota_us < crate::process::scheduler::silo_cpu::MIN_QUOTA_US
+        {
+            return Err(SyscallError::InvalidArgument);
+        }
+        // I/O bandwidth limits have no enforcement backend yet.
+        if self.io_bw_read != 0 || self.io_bw_write != 0 {
             return Err(SyscallError::NotSupported);
         }
         if self.caps_len > MAX_SILO_CAPS as u64 {
@@ -945,6 +959,10 @@ struct Silo {
     /// Namespace flags configured by `SiloLaunch::namespace_flags`
     /// (PID/UTS/mount/IPC/network/user/cgroup/time).
     namespace_flags: u64,
+    /// Seccomp policy configured by `SiloLaunch` (0 allow, 1 EPERM, 2 kill).
+    seccomp_default: u32,
+    seccomp_active: bool,
+    seccomp_rules: Vec<(u32, u32)>,
     ns_pids: Vec<(u32, TaskId)>,
     /// Per-silo UTS nodename/domainname (partial UTS namespace).
     hostname: Option<String>,
@@ -1173,6 +1191,9 @@ impl SiloManager {
             root_readonly: false,
             pid_namespace: false,
             namespace_flags: 0,
+            seccomp_default: 0,
+            seccomp_active: false,
+            seccomp_rules: Vec::new(),
             ns_pids: Vec::new(),
             hostname: None,
             domainname: None,
@@ -2080,6 +2101,39 @@ pub fn current_namespace_flags() -> u64 {
         .unwrap_or(0)
 }
 
+/// Enforce the current silo's seccomp policy for a Linux syscall number.
+pub fn enforce_seccomp_current(syscall_nr: u64) -> Result<(), SyscallError> {
+    let Some(task) = current_task_clone() else {
+        return Ok(());
+    };
+    let action = {
+        let mgr = SILO_MANAGER.lock();
+        let Some(silo_id) = mgr.silo_for_task(task.id) else {
+            return Ok(());
+        };
+        let Ok(silo) = mgr.get(silo_id) else {
+            return Ok(());
+        };
+        if !silo.seccomp_active {
+            return Ok(());
+        }
+        let nr = syscall_nr as u32;
+        silo.seccomp_rules
+            .iter()
+            .find(|(candidate, _)| *candidate == nr)
+            .map(|(_, action)| *action)
+            .unwrap_or(silo.seccomp_default)
+    };
+    match action {
+        0 => Ok(()),
+        1 => Err(SyscallError::PermissionDenied),
+        _ => {
+            let _ = crate::process::send_signal(task.id, crate::process::Signal::SIGSYS);
+            Err(SyscallError::PermissionDenied)
+        }
+    }
+}
+
 /// Full path namespace (rootfs + bind mounts) of the current task's silo.
 pub fn namespace_for_current_task() -> SiloNamespace {
     let Some(task) = current_task_clone() else {
@@ -2248,6 +2302,9 @@ pub fn kernel_spawn_strate(
             root_readonly: false,
             pid_namespace: false,
             namespace_flags: 0,
+            seccomp_default: 0,
+            seccomp_active: false,
+            seccomp_rules: Vec::new(),
             ns_pids: Vec::new(),
             hostname: None,
             domainname: None,
@@ -2538,6 +2595,9 @@ pub fn register_boot_strate_task(task_id: TaskId, label: &str) -> Result<u32, Sy
             root_readonly: false,
             pid_namespace: false,
             namespace_flags: 0,
+            seccomp_default: 0,
+            seccomp_active: false,
+            seccomp_rules: Vec::new(),
             ns_pids: Vec::new(),
             hostname: None,
             domainname: None,
@@ -3353,6 +3413,35 @@ pub fn sys_silo_set_launch(handle: u64, launch_ptr: u64) -> Result<u64, SyscallE
         return Err(SyscallError::InvalidArgument);
     }
     let pid_namespace = namespace_flags & strat9_abi::data::SiloLaunch::NS_FLAG_PID != 0;
+    let seccomp_default = field(18);
+    if seccomp_default > 2 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let seccomp_rules_ptr = field(19);
+    let seccomp_rules_count = field(20);
+    if seccomp_rules_count > 512 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let mut seccomp_rules: Vec<(u32, u32)> = Vec::new();
+    if seccomp_rules_count != 0 {
+        if seccomp_rules_ptr == 0 {
+            return Err(SyscallError::Fault);
+        }
+        let rule_bytes = UserSliceRead::new(seccomp_rules_ptr, (seccomp_rules_count as usize) * 8)?
+            .read_to_vec()?;
+        seccomp_rules
+            .try_reserve(seccomp_rules_count as usize)
+            .map_err(|_| SyscallError::OutOfMemory)?;
+        for chunk in rule_bytes.chunks_exact(8) {
+            let nr = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
+            let action = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
+            if action > 2 {
+                return Err(SyscallError::InvalidArgument);
+            }
+            seccomp_rules.push((nr, action));
+        }
+    }
+    let seccomp_active = seccomp_default != 0 || !seccomp_rules.is_empty();
 
     // Validate the target before creating any tmpfs mounts.
     {
@@ -3408,6 +3497,9 @@ pub fn sys_silo_set_launch(handle: u64, launch_ptr: u64) -> Result<u64, SyscallE
         silo.mounts = mounts;
         silo.pid_namespace = pid_namespace;
         silo.namespace_flags = namespace_flags;
+        silo.seccomp_default = seccomp_default as u32;
+        silo.seccomp_active = seccomp_active;
+        silo.seccomp_rules = seccomp_rules;
         silo.ns_pids.clear();
         core::mem::replace(&mut silo.tmpfs_mounts, tmpfs_mounts)
     };
@@ -4649,6 +4741,8 @@ pub fn kernel_limit_silo(selector: &str, key: &str, value: u64) -> Result<u32, S
     let mut next_mem_max = silo.config.mem_max;
     let mut next_max_tasks = silo.config.max_tasks;
     let mut next_cpu_shares = silo.config.cpu_shares;
+    let mut next_cpu_quota = silo.config.cpu_quota_us;
+    let mut next_cpu_period = silo.config.cpu_period_us;
     match key {
         "mem_max" => next_mem_max = value,
         "mem_min" => next_mem_min = value,
@@ -4659,14 +4753,33 @@ pub fn kernel_limit_silo(selector: &str, key: &str, value: u64) -> Result<u32, S
             next_max_tasks = value as u32;
         }
         "cpu_shares" => {
-            if value != 0 {
-                return Err(SyscallError::NotSupported);
+            if value != 0
+                && !(crate::process::scheduler::silo_cpu::MIN_SHARES as u64
+                    ..=crate::process::scheduler::silo_cpu::MAX_SHARES as u64)
+                    .contains(&value)
+            {
+                return Err(SyscallError::InvalidArgument);
             }
-            next_cpu_shares = 0;
+            next_cpu_shares = value as u32;
         }
+        "cpu_quota_us" => next_cpu_quota = value,
+        "cpu_period_us" => next_cpu_period = value,
         _ => return Err(SyscallError::InvalidArgument),
     }
     if next_mem_max != 0 && next_mem_min > next_mem_max {
+        return Err(SyscallError::InvalidArgument);
+    }
+    if next_cpu_quota != 0 && next_cpu_period == 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    if next_cpu_period != 0
+        && !(crate::process::scheduler::silo_cpu::MIN_PERIOD_US
+            ..=crate::process::scheduler::silo_cpu::MAX_PERIOD_US)
+            .contains(&next_cpu_period)
+    {
+        return Err(SyscallError::InvalidArgument);
+    }
+    if next_cpu_quota != 0 && next_cpu_quota < crate::process::scheduler::silo_cpu::MIN_QUOTA_US {
         return Err(SyscallError::InvalidArgument);
     }
     silo.memory_account.set_max(next_mem_max)?;
@@ -4674,6 +4787,8 @@ pub fn kernel_limit_silo(selector: &str, key: &str, value: u64) -> Result<u32, S
     silo.config.mem_max = next_mem_max;
     silo.config.max_tasks = next_max_tasks;
     silo.config.cpu_shares = next_cpu_shares;
+    silo.config.cpu_quota_us = next_cpu_quota;
+    silo.config.cpu_period_us = next_cpu_period;
     crate::audit::log(
         crate::audit::AuditCategory::Security,
         0,

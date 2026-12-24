@@ -17,7 +17,7 @@
 
 use crate::{
     error::OciError,
-    spec::{OciSpec, MAX_LIST_ITEMS},
+    spec::{OciResources, OciSeccomp, OciSpec, MAX_LIST_ITEMS},
 };
 use alloc::{
     collections::BTreeMap,
@@ -74,6 +74,10 @@ pub struct SiloSpec {
     pub readonly_rootfs: bool,
     /// Linux namespace types declared in the spec, in order.
     pub namespaces: Vec<String>,
+    /// `linux.resources` cgroup limits.
+    pub resources: OciResources,
+    /// `linux.seccomp` profile subset.
+    pub seccomp: Option<OciSeccomp>,
     /// Mounts, validated by destination.
     pub mounts: Vec<MountSpec>,
     /// OCI annotations carried for the runtime/logging.
@@ -237,6 +241,8 @@ pub fn compile(spec: &OciSpec, name: &str, bundle_path: &str) -> Result<SiloSpec
         domainname,
         readonly_rootfs: root.readonly,
         namespaces: spec.namespaces.clone(),
+        resources: spec.resources,
+        seccomp: spec.seccomp.clone(),
         mounts,
         annotations: spec.annotations.clone(),
         flags: LINUX_ABI_SILO_FLAG,

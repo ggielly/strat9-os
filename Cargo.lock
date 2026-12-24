@@ -1148,6 +1148,7 @@ dependencies = [
  "alloc-freelist",
  "init-config",
  "oci-bundle",
+ "strat9-abi",
  "strat9-syscall",
 ]
 

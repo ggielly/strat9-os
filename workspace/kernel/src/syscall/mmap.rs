@@ -69,7 +69,7 @@ const MAP_FIXED: u32 = 1 << 4;
 const MAP_ANONYMOUS: u32 = 1 << 5;
 const MAP_HUGETLB: u32 = 0x0004_0000; // Linux MAP_HUGETLB
 const MAP_FIXED_NOREPLACE: u32 = 1 << 20; // Linux-compatible extension bit.
-// Advisory hints accepted for Linux compatibility (no kernel effect here).
+                                          // Advisory hints accepted for Linux compatibility (no kernel effect here).
 const MAP_SHARED_HINTS: u32 = 0x0000_0040  // MAP_32BIT / native MAP_NORESERVE
     | 0x0000_0100 // MAP_GROWSDOWN
     | 0x0000_2000 // MAP_LOCKED
@@ -165,9 +165,7 @@ fn map_shared_file(
 
     let task = current_task_clone().ok_or(SyscallError::Fault)?;
     let fd = u32::try_from(fd_raw).map_err(|_| SyscallError::BadHandle)?;
-    let open_file = {
-        task.process.fd_table.lock().get(fd)?
-    };
+    let open_file = { task.process.fd_table.lock().get(fd)? };
     let mapping = open_file
         .scheme()
         .mmap_frames(open_file.file_id())
@@ -256,6 +254,99 @@ fn map_shared_file(
     Ok(target)
 }
 
+/// Map physical pages exposed by a Linux io_uring fd (`IORING_OFF_*`).
+/// Returns `Ok(None)` when `fd` is not an io_uring fd.
+fn map_uring_frames(
+    fd: u32,
+    addr: u64,
+    len: u64,
+    prot: u32,
+    flags: u32,
+    offset: u64,
+) -> Result<Option<u64>, SyscallError> {
+    let Some((frames, caps)) = crate::syscall::linux_io_uring::mmap_frames(fd, offset, len)? else {
+        return Ok(None);
+    };
+    if len == 0 || frames.is_empty() {
+        return Err(SyscallError::InvalidArgument);
+    }
+    if flags & MAP_SHARED == 0 || flags & MAP_PRIVATE != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    if prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 || flags & MAP_HUGETLB != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let page_bytes = 4096u64;
+    let page_count = frames.len();
+    let map_len = (page_count as u64)
+        .checked_mul(page_bytes)
+        .ok_or(SyscallError::InvalidArgument)?;
+    if len > map_len {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let task = current_task_clone().ok_or(SyscallError::Fault)?;
+    let addr_space = task.process.address_space_arc();
+    let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
+    if fixed && flags & MAP_FIXED != 0 && flags & MAP_FIXED_NOREPLACE != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let target = if fixed {
+        if addr % page_bytes != 0 || addr == 0 {
+            return Err(SyscallError::InvalidArgument);
+        }
+        if !range_fits_user_space(addr, map_len) {
+            return Err(SyscallError::InvalidArgument);
+        }
+        if flags & MAP_FIXED_NOREPLACE != 0 {
+            if addr_space.has_mapping_in_range(addr, map_len) {
+                return Err(SyscallError::AlreadyExists);
+            }
+        } else {
+            addr_space
+                .unmap_range(addr, map_len)
+                .map_err(|_| SyscallError::InvalidArgument)?;
+        }
+        addr
+    } else {
+        let hint = if addr != 0 {
+            addr
+        } else {
+            task.process.mmap_hint.load(Ordering::Relaxed)
+        };
+        addr_space
+            .find_free_vma_range(
+                hint,
+                page_count,
+                crate::memory::address_space::VmaPageSize::Small,
+            )
+            .or_else(|| {
+                addr_space.find_free_vma_range(
+                    crate::kaslr::mmap_base(),
+                    page_count,
+                    crate::memory::address_space::VmaPageSize::Small,
+                )
+            })
+            .ok_or(SyscallError::OutOfMemory)?
+    };
+    addr_space
+        .map_shared_frames_with_cap_ids(
+            target,
+            &frames,
+            Some(&caps),
+            prot_to_vma_flags(prot),
+            VmaType::Anonymous,
+        )
+        .map_err(|_| SyscallError::OutOfMemory)?;
+    crate::syscall::linux_io_uring::note_mapping(fd, caps);
+    if !fixed {
+        let _ = task
+            .process
+            .mmap_hint
+            .fetch_max(target.saturating_add(map_len), Ordering::Relaxed);
+    }
+    Ok(Some(target))
+}
+
 /// SYS_MMAP (100): map anonymous virtual memory.
 ///
 /// `MAP_ANONYMOUS` maps fresh anonymous frames. File-backed `MAP_PRIVATE`
@@ -303,6 +394,9 @@ pub fn sys_mmap(
         let fd = u32::try_from(fd_raw).map_err(|_| SyscallError::BadHandle)?;
         let file_offset = offset;
 
+        if let Some(target) = map_uring_frames(fd, addr, len, prot, flags, file_offset)? {
+            return Ok(target);
+        }
         let is_private = flags & MAP_PRIVATE != 0;
         let is_shared = flags & MAP_SHARED != 0;
         if is_private == is_shared {
@@ -324,9 +418,7 @@ pub fn sys_mmap(
         let n_pages = page_count(len_aligned, page_bytes)?;
 
         let task = current_task_clone().ok_or(SyscallError::Fault)?;
-        let open_file = {
-            task.process.fd_table.lock().get(fd)?
-        };
+        let open_file = { task.process.fd_table.lock().get(fd)? };
         let addr_space = task.process.address_space_arc();
 
         let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;

@@ -118,6 +118,8 @@ pub struct Process {
 
     /// Linux ABI socket table (fake socket fd -> slot + backing /net fd).
     pub linux_sockets: SpinLock<crate::process::linux_socket::LinuxSocketTable>,
+    /// Linux io_uring fd -> ring instance.
+    pub linux_io_urings: SpinLock<crate::process::linux_io_uring::LinuxIoUringTable>,
 }
 
 impl Process {
@@ -140,6 +142,7 @@ impl Process {
             ipc_quota: IpcQuota::new(),
             ipc_v2: SpinLock::new(crate::ipc::v2::HandleTable::new()),
             linux_sockets: SpinLock::new(crate::process::linux_socket::LinuxSocketTable::new()),
+            linux_io_urings: SpinLock::new(crate::process::linux_io_uring::LinuxIoUringTable::new()),
         }
     }
 
