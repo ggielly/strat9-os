@@ -32,8 +32,23 @@
 use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::{sync::SpinLock, syscall::error::SyscallError, vfs::OpenFile};
+use crate::{
+    sync::{SpinLock, WaitQueue},
+    syscall::error::SyscallError,
+    vfs::OpenFile,
+};
 use strat9_abi::linux::ScmCredentials;
+
+/// Global wait queue woken when an in-memory `AF_UNIX` queue changes state.
+static UNIX_EVENT_WAITERS: WaitQueue = WaitQueue::new();
+
+pub fn unix_wait_queue() -> &'static WaitQueue {
+    &UNIX_EVENT_WAITERS
+}
+
+fn unix_wake_waiters() {
+    let _ = UNIX_EVENT_WAITERS.wake_all();
+}
 
 /// Socket type requested by `socket(2)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +119,8 @@ impl UnixStreamInner {
             return 0;
         }
         data.extend_from_slice(&bytes[..accept]);
+        drop(data);
+        unix_wake_waiters();
         accept
     }
 
@@ -127,6 +144,7 @@ impl UnixStreamInner {
     /// Marks the write side closed so the peer observes EOF after draining.
     pub fn close(&self) {
         self.eof.store(true, Ordering::Release);
+        unix_wake_waiters();
     }
 
     pub fn is_eof(&self) -> bool {
@@ -136,6 +154,7 @@ impl UnixStreamInner {
     pub fn push_rights(&self, fds: Vec<UnixFd>) {
         if !fds.is_empty() {
             self.rights.lock().push(fds);
+            unix_wake_waiters();
         }
     }
 
@@ -150,6 +169,7 @@ impl UnixStreamInner {
 
     pub fn push_creds(&self, creds: ScmCredentials) {
         self.creds.lock().push(creds);
+        unix_wake_waiters();
     }
 
     pub fn pop_creds(&self) -> Option<ScmCredentials> {
@@ -209,20 +229,23 @@ impl UnixPacketQueue {
     }
 
     pub fn push(&self, packet: UnixPacket) -> bool {
-        let mut queue = self.queue.lock();
-        if queue.len() >= UNIX_PACKET_QUEUE_MAX_MSGS {
-            return false;
+        {
+            let mut queue = self.queue.lock();
+            if queue.len() >= UNIX_PACKET_QUEUE_MAX_MSGS {
+                return false;
+            }
+            let total = queue
+                .iter()
+                .fold(0usize, |acc, item| acc.saturating_add(item.data.len()));
+            if total.saturating_add(packet.data.len()) > UNIX_PACKET_QUEUE_MAX_BYTES {
+                return false;
+            }
+            if queue.try_reserve(1).is_err() {
+                return false;
+            }
+            queue.push(packet);
         }
-        let total = queue
-            .iter()
-            .fold(0usize, |acc, item| acc.saturating_add(item.data.len()));
-        if total.saturating_add(packet.data.len()) > UNIX_PACKET_QUEUE_MAX_BYTES {
-            return false;
-        }
-        if queue.try_reserve(1).is_err() {
-            return false;
-        }
-        queue.push(packet);
+        unix_wake_waiters();
         true
     }
 
@@ -241,6 +264,7 @@ impl UnixPacketQueue {
 
     pub fn close(&self) {
         self.eof.store(true, Ordering::Release);
+        unix_wake_waiters();
     }
 
     pub fn is_eof(&self) -> bool {
@@ -294,6 +318,7 @@ impl UnixListener {
 
     pub fn set_listening(&self) {
         self.listening.store(true, Ordering::Release);
+        unix_wake_waiters();
     }
 
     pub fn is_listening(&self) -> bool {
@@ -302,6 +327,7 @@ impl UnixListener {
 
     pub fn push(&self, pair: (Arc<UnixStreamInner>, Arc<UnixStreamInner>)) {
         self.pending.lock().push(pair);
+        unix_wake_waiters();
     }
 
     pub fn pop(&self) -> Option<(Arc<UnixStreamInner>, Arc<UnixStreamInner>)> {
@@ -319,6 +345,7 @@ impl UnixListener {
 
     pub fn push_packet(&self, pair: (Arc<UnixPacketQueue>, Arc<UnixPacketQueue>)) {
         self.pending_packets.lock().push(pair);
+        unix_wake_waiters();
     }
 
     pub fn pop_packet(&self) -> Option<(Arc<UnixPacketQueue>, Arc<UnixPacketQueue>)> {

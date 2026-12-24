@@ -416,6 +416,35 @@ fn recv_unix_packet_simple(
     }
 }
 
+fn recv_unix_chunk(
+    slot: &LinuxSocket,
+    cap: usize,
+    force_nonblock: bool,
+) -> Result<Vec<u8>, SyscallError> {
+    let reader = slot.unix_read.as_ref().ok_or(SyscallError::NotConnected)?;
+    if cap == 0 {
+        return Ok(Vec::new());
+    }
+    let mut tmp = alloc::vec![0u8; cap];
+    loop {
+        let n = reader.pop(&mut tmp);
+        if n != 0 {
+            tmp.truncate(n);
+            return Ok(tmp);
+        }
+        if reader.is_eof() {
+            return Ok(Vec::new());
+        }
+        if slot.nonblock || force_nonblock {
+            return Err(SyscallError::Again);
+        }
+        if crate::process::has_pending_signals() {
+            return Err(SyscallError::Interrupted);
+        }
+        crate::process::yield_task();
+    }
+}
+
 fn wait_unix_packet(queue: &UnixPacketQueue, nonblock: bool) -> Result<UnixPacket, SyscallError> {
     loop {
         if let Some(packet) = queue.pop() {
@@ -1366,7 +1395,53 @@ pub fn poll_fd_events(fd: u32, events: i16) -> i16 {
     }
 }
 
-pub fn sys_poll(fds_ptr: u64, nfds: u64, _timeout_ms: u64) -> Result<u64, SyscallError> {
+fn poll_timeout_deadline(timeout_ms: u64) -> Option<u64> {
+    let ms = (timeout_ms as u32) as i32;
+    if ms < 0 {
+        None
+    } else {
+        Some(super::time::current_time_ns().saturating_add((ms as u64).saturating_mul(1_000_000)))
+    }
+}
+
+fn timespec_timeout_deadline(timeout_ptr: u64) -> Result<Option<u64>, SyscallError> {
+    if timeout_ptr == 0 {
+        return Ok(None);
+    }
+    let raw = UserSliceRead::new(timeout_ptr, 16)?.read_to_vec()?;
+    if raw.len() != 16 {
+        return Err(SyscallError::Fault);
+    }
+    let ns = strat9_abi::linux::parse_timespec_ns(&raw).ok_or(SyscallError::InvalidArgument)?;
+    Ok(Some(super::time::current_time_ns().saturating_add(ns)))
+}
+
+fn wait_linux_socket_event<T>(
+    deadline_ns: Option<u64>,
+    mut probe: impl FnMut() -> Result<Option<T>, SyscallError>,
+) -> Result<Option<T>, SyscallError> {
+    let outcome =
+        crate::process::linux_socket::unix_wait_queue().wait_until_deadline(deadline_ns, || {
+            match probe() {
+                Ok(Some(value)) => Some(Ok(Some(value))),
+                Ok(None) => {
+                    if crate::process::has_pending_signals() {
+                        Some(Err(SyscallError::Interrupted))
+                    } else {
+                        None
+                    }
+                }
+                Err(err) => Some(Err(err)),
+            }
+        });
+    match outcome {
+        Some(Ok(value)) => Ok(value),
+        Some(Err(err)) => Err(err),
+        None => Ok(None),
+    }
+}
+
+fn poll_impl(fds_ptr: u64, nfds: u64, deadline: Option<u64>) -> Result<u64, SyscallError> {
     if nfds == 0 {
         return Ok(0);
     }
@@ -1376,25 +1451,41 @@ pub fn sys_poll(fds_ptr: u64, nfds: u64, _timeout_ms: u64) -> Result<u64, Syscal
     let n = nfds as usize;
     let byte_len = n * POLLFD_SIZE;
     let mut buf = UserSliceRead::new(fds_ptr, byte_len)?.read_to_vec()?;
-    let mut ready_count = 0u64;
-    for i in 0..n {
-        let off = i * POLLFD_SIZE;
-        let fd = i32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
-        let events = i16::from_le_bytes([buf[off + 4], buf[off + 5]]);
-        let revents = if fd < 0 {
-            0i16
-        } else {
-            poll_fd_events(fd as u32, events)
-        };
-        let rev = revents.to_le_bytes();
-        buf[off + 6] = rev[0];
-        buf[off + 7] = rev[1];
-        if revents != 0 {
-            ready_count += 1;
+    let result = wait_linux_socket_event(deadline, || -> Result<Option<u64>, SyscallError> {
+        let mut ready_count = 0u64;
+        for i in 0..n {
+            let off = i * POLLFD_SIZE;
+            let fd = i32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+            let events = i16::from_le_bytes([buf[off + 4], buf[off + 5]]);
+            let revents = if fd < 0 {
+                0i16
+            } else {
+                poll_fd_events(fd as u32, events)
+            };
+            let rev = revents.to_le_bytes();
+            buf[off + 6] = rev[0];
+            buf[off + 7] = rev[1];
+            if revents != 0 {
+                ready_count += 1;
+            }
         }
-    }
-    UserSliceWrite::new(fds_ptr, byte_len)?.copy_from(&buf);
-    Ok(ready_count)
+        UserSliceWrite::new(fds_ptr, byte_len)?.copy_from(&buf);
+        if ready_count != 0 {
+            Ok(Some(ready_count))
+        } else {
+            Ok(None)
+        }
+    })?;
+    Ok(result.unwrap_or(0))
+}
+
+pub fn sys_poll(fds_ptr: u64, nfds: u64, timeout_ms: u64) -> Result<u64, SyscallError> {
+    poll_impl(fds_ptr, nfds, poll_timeout_deadline(timeout_ms))
+}
+
+pub fn sys_ppoll(fds_ptr: u64, nfds: u64, timeout_ptr: u64) -> Result<u64, SyscallError> {
+    let deadline = timespec_timeout_deadline(timeout_ptr)?;
+    poll_impl(fds_ptr, nfds, deadline)
 }
 
 // ── Misc socket calls ────────────────────────────────────────────────────────
@@ -2082,26 +2173,21 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> Result<u64, SyscallErro
         }
         SocketKind::UnixStream => {
             let reader = slot.unix_read.clone().ok_or(SyscallError::NotConnected)?;
-            let mut total = 0u64;
-            for &(base, len) in &iovs {
-                if len == 0 {
-                    continue;
-                }
-                let n = match read_if_socket(fd as u32, base, len) {
-                    Some(result) => result?,
-                    None => return Err(SyscallError::NotASocket),
-                };
-                total += n;
-                if n < len {
-                    break;
-                }
-            }
-            let rights = if total > 0 {
+            let cap = iovs
+                .iter()
+                .fold(0usize, |acc, (_, len)| {
+                    acc.saturating_add((*len as usize).min(MAX_SOCKET_MSG))
+                })
+                .min(MAX_SOCKET_MSG);
+            let force_nonblock = (flags & MSG_DONTWAIT) != 0;
+            let data = recv_unix_chunk(&slot, cap, force_nonblock)?;
+            let copied = scatter_iovs(&iovs, &data)?;
+            let rights = if copied > 0 {
                 reader.pop_rights().unwrap_or_default()
             } else {
                 Vec::new()
             };
-            let creds = if total > 0 { reader.pop_creds() } else { None };
+            let creds = if copied > 0 { reader.pop_creds() } else { None };
             let (control_len, out_flags) = write_unix_control(
                 hdr.control_ptr,
                 hdr.control_len,
@@ -2110,7 +2196,7 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> Result<u64, SyscallErro
                 flags & MSG_CMSG_CLOEXEC != 0,
             )?;
             write_msg_result(msg_ptr, hdr.namelen, out_flags, control_len)?;
-            Ok(total)
+            Ok(copied as u64)
         }
         SocketKind::UnixDatagram | SocketKind::UnixSeqpacket => {
             let queue = slot
@@ -2234,7 +2320,7 @@ pub fn sys_recvmmsg(
     msgvec: u64,
     vlen: u32,
     flags: u32,
-    _timeout_ptr: u64,
+    timeout_ptr: u64,
 ) -> Result<u64, SyscallError> {
     const MSG_WAITFORONE: u32 = 0x10000;
     if vlen == 0 {
@@ -2243,23 +2329,78 @@ pub fn sys_recvmmsg(
     if vlen > 1024 {
         return Err(SyscallError::InvalidArgument);
     }
+    let deadline = if (flags & MSG_DONTWAIT as u32) != 0 {
+        Some(super::time::current_time_ns())
+    } else {
+        timespec_timeout_deadline(timeout_ptr)?
+    };
     let mut count = 0u64;
     let mut call_flags = flags;
-    for i in 0..vlen {
+    while count < vlen as u64 {
+        let ready = poll_fd_events(fd as u32, POLLIN) & POLLIN != 0;
+        if !ready {
+            if count > 0 && (flags & MSG_WAITFORONE) != 0 {
+                break;
+            }
+            if (flags & MSG_DONTWAIT as u32) != 0 {
+                if count == 0 {
+                    return Err(SyscallError::Again);
+                }
+                break;
+            }
+            match wait_linux_socket_event(deadline, || {
+                if poll_fd_events(fd as u32, POLLIN) & POLLIN != 0 {
+                    Ok(Some(()))
+                } else {
+                    Ok(None)
+                }
+            }) {
+                Ok(Some(())) => {}
+                Ok(None) => {
+                    if count == 0 {
+                        return Err(SyscallError::Again);
+                    }
+                    break;
+                }
+                Err(SyscallError::Interrupted) => {
+                    if count == 0 {
+                        return Err(SyscallError::Interrupted);
+                    }
+                    break;
+                }
+                Err(err) => return Err(err),
+            }
+        }
         let base = msgvec
-            .checked_add((i as u64).checked_mul(64).ok_or(SyscallError::Fault)?)
+            .checked_add(count.checked_mul(64).ok_or(SyscallError::Fault)?)
             .ok_or(SyscallError::Fault)?;
-        match sys_recvmsg(fd, base, call_flags as u64) {
+        if (flags & MSG_WAITFORONE) != 0 && count > 0 {
+            call_flags |= MSG_DONTWAIT as u32;
+        }
+        let recv_flags = call_flags | MSG_DONTWAIT as u32;
+        match sys_recvmsg(fd, base, recv_flags as u64) {
             Ok(n) => {
+                if n == 0 {
+                    break;
+                }
                 write_mmsg_len(base, n)?;
                 count += 1;
-                if flags & MSG_WAITFORONE != 0 {
-                    call_flags |= 0x40; // MSG_DONTWAIT for subsequent messages
-                }
             }
-            Err(e) => {
+            Err(SyscallError::Again) => {
+                if deadline
+                    .map(|d| super::time::current_time_ns() >= d)
+                    .unwrap_or(false)
+                {
+                    if count == 0 {
+                        return Err(SyscallError::Again);
+                    }
+                    break;
+                }
+                crate::process::yield_task();
+            }
+            Err(err) => {
                 if count == 0 {
-                    return Err(e);
+                    return Err(err);
                 }
                 break;
             }
@@ -2455,11 +2596,11 @@ fn ready_events_for_fd(task: &crate::process::Task, fd: u32, mask: u32) -> u32 {
     }
 }
 
-pub fn sys_epoll_wait(
+fn epoll_wait_impl(
     epfd: u64,
     events_ptr: u64,
     maxevents: u64,
-    _timeout_ms: u64,
+    deadline: Option<u64>,
 ) -> Result<u64, SyscallError> {
     if events_ptr == 0 || maxevents == 0 || maxevents > MAX_EPOLL_EVENTS {
         return Err(SyscallError::InvalidArgument);
@@ -2473,22 +2614,40 @@ pub fn sys_epoll_wait(
             .cloned()
             .ok_or(SyscallError::BadHandle)?
     };
-    let mut out: Vec<u8> = Vec::new();
-    let mut ready = 0u64;
-    for entry in entries {
-        if ready >= maxevents {
-            break;
+    let result = wait_linux_socket_event(deadline, || -> Result<Option<u64>, SyscallError> {
+        let mut out: Vec<u8> = Vec::new();
+        let mut ready = 0u64;
+        for entry in &entries {
+            if ready >= maxevents {
+                break;
+            }
+            let revents = ready_events_for_fd(task.as_ref(), entry.fd, entry.events);
+            if revents != 0 {
+                write_epoll_event(&mut out, revents, entry.data)?;
+                ready += 1;
+            }
         }
-        let revents = ready_events_for_fd(task.as_ref(), entry.fd, entry.events);
-        if revents != 0 {
-            write_epoll_event(&mut out, revents, entry.data)?;
-            ready += 1;
+        if ready == 0 {
+            return Ok(None);
         }
-    }
-    if !out.is_empty() {
         UserSliceWrite::new(events_ptr, out.len())?.copy_from(&out);
-    }
-    Ok(ready)
+        Ok(Some(ready))
+    })?;
+    Ok(result.unwrap_or(0))
+}
+
+pub fn sys_epoll_wait(
+    epfd: u64,
+    events_ptr: u64,
+    maxevents: u64,
+    timeout_ms: u64,
+) -> Result<u64, SyscallError> {
+    epoll_wait_impl(
+        epfd,
+        events_ptr,
+        maxevents,
+        poll_timeout_deadline(timeout_ms),
+    )
 }
 
 pub fn sys_epoll_pwait(
@@ -2506,9 +2665,10 @@ pub fn sys_epoll_pwait2(
     epfd: u64,
     events_ptr: u64,
     maxevents: u64,
-    _timeout_ptr: u64,
+    timeout_ptr: u64,
     _sigmask: u64,
     _sigsetsize: u64,
 ) -> Result<u64, SyscallError> {
-    sys_epoll_wait(epfd, events_ptr, maxevents, 0)
+    let deadline = timespec_timeout_deadline(timeout_ptr)?;
+    epoll_wait_impl(epfd, events_ptr, maxevents, deadline)
 }
