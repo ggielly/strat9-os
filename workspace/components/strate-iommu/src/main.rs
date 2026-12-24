@@ -57,6 +57,7 @@ use strat9_syscall::{
     data::{IpcMessage, TimeSpec},
     error, number, syscall2,
 };
+use strate_iommu::{clamp_entry_count, PayloadWriter};
 
 alloc_freelist::define_freelist_brk_allocator!(
     pub struct BumpAllocator;
@@ -98,35 +99,6 @@ fn log_errno(prefix: &str, err: error::Error) {
     };
     if let Ok(message) = core::str::from_utf8(&buffer[..len]) {
         log(message);
-    }
-}
-
-struct PayloadWriter<'a> {
-    buffer: &'a mut [u8],
-    position: usize,
-}
-
-impl<'a> PayloadWriter<'a> {
-    fn new(buffer: &'a mut [u8]) -> Self {
-        Self {
-            buffer,
-            position: 0,
-        }
-    }
-
-    fn position(&self) -> usize {
-        self.position
-    }
-}
-
-impl Write for PayloadWriter<'_> {
-    fn write_str(&mut self, text: &str) -> core::fmt::Result {
-        let available = self.buffer.len().saturating_sub(self.position);
-        let length = text.len().min(available);
-        self.buffer[self.position..self.position + length]
-            .copy_from_slice(&text.as_bytes()[..length]);
-        self.position += length;
-        Ok(())
     }
 }
 
@@ -217,6 +189,7 @@ fn render_reserved(writer: &mut PayloadWriter<'_>) {
     let mut regions = [IommuReservedRegion::default(); 16];
     match call::iommu_reserved(&mut regions) {
         Ok(count) => {
+            let count = clamp_entry_count(count, regions.len());
             for region in &regions[..count] {
                 let _ = writeln!(
                     writer,
@@ -242,6 +215,7 @@ fn render_groups(writer: &mut PayloadWriter<'_>) {
     let mut groups = [IommuGroupInfo::default(); 16];
     match call::iommu_groups(&mut groups) {
         Ok(count) => {
+            let count = clamp_entry_count(count, groups.len());
             for group in &groups[..count] {
                 let _ = writeln!(
                     writer,
