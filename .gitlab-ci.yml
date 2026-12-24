@@ -96,8 +96,9 @@ test-host:
 build-docs:
     stage: build
     before_script:
-        - rustup default nightly || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && source "$HOME/.cargo/env" && rustup default nightly
-        - rustup component add rust-src llvm-tools-preview
+        - if ! command -v rustup >/dev/null 2>&1; then curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path && source "$HOME/.cargo/env"; fi
+        - rustup show active-toolchain || rustup toolchain install nightly-2026-07-20 --component rust-src llvm-tools
+        - rustup component add rust-src llvm-tools-preview 2>/dev/null || true
         - if ! command -v mdbook &> /dev/null; then cargo install mdbook --locked --no-default-features --features search; fi
     script:
         - bash tools/scripts/build-docs-site.sh
@@ -110,9 +111,10 @@ build-os-release:
     before_script:
         # Sudo is required here ONLY if the runner isn't run as root and the tools aren't already installed:
         # - sudo apt-get update && sudo apt-get install -y xorriso mtools
-        - rustup default nightly || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && source "$HOME/.cargo/env" && rustup default nightly
-        - rustup component add rust-src llvm-tools-preview
-        - rustup target add x86_64-unknown-none
+        - if ! command -v rustup >/dev/null 2>&1; then curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path && source "$HOME/.cargo/env"; fi
+        - rustup show active-toolchain || rustup toolchain install nightly-2026-07-20 --component rust-src llvm-tools
+        - rustup component add rust-src llvm-tools-preview 2>/dev/null || true
+        - rustup target add x86_64-unknown-none 2>/dev/null || true
         - if ! command -v cargo-make &> /dev/null; then cargo install cargo-make --version 0.37.24 --locked; fi
     script:
         - cargo make uboot-image-release

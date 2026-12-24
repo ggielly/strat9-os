@@ -10,6 +10,7 @@ SITE_DIR="${ROOT_DIR}/build/docs-site"
 RUSTDOC_DIR="${ROOT_DIR}/target/doc"
 ABI_LIB_RS="${ROOT_DIR}/workspace/abi/src/lib.rs"
 ABI_CHANGELOG_MD="${ROOT_DIR}/docs-site/src/abi-changelog.md"
+cd "${ROOT_DIR}"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/strat9-docs.XXXXXXXX")"
 trap 'rm -rf -- "${TMP_DIR}"' EXIT
 
@@ -111,7 +112,7 @@ for pkg in "${WORKSPACE_PACKAGES[@]}"; do
   echo "   - doc ${pkg}"
   DOC_STDOUT="$(mktemp "${TMP_DIR}/doc-out.XXXXXX")"
   DOC_STDERR="$(mktemp "${TMP_DIR}/doc-err.XXXXXX")"
-  if ! cargo +nightly doc \
+  if ! cargo doc \
       --manifest-path "${ROOT_DIR}/Cargo.toml" \
       -p "${pkg}" \
       --no-deps \
