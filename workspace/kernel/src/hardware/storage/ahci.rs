@@ -140,6 +140,10 @@ const ATA_FLUSH_CACHE_EXT: u8 = 0xEA;
 
 const EFAULT: i32 = -14;
 
+/// Largest single ATA DMA transfer: one PRDT entry covers at most 4 MiB.
+const MAX_SECTORS_PER_CMD: usize = 8192;
+const MAX_PRDT_BYTES: usize = 4 * 1024 * 1024;
+
 // PxIS bit 30 = Task File Error Status
 const PXIS_TFES: u32 = 1 << 30;
 
@@ -423,8 +427,11 @@ fn submit_cmd(
     // per-port completion flags are single-instance.
     let _port_guard = PORT_IO_LOCK[port.port_num as usize].lock();
 
+    if count == 0 || count as usize > MAX_SECTORS_PER_CMD {
+        return Err(AhciError::BufferTooSmall);
+    }
     let nbytes = (count as usize) * SECTOR_SIZE;
-    if buf.len() < nbytes {
+    if nbytes > MAX_PRDT_BYTES || buf.len() < nbytes {
         return Err(AhciError::BufferTooSmall);
     }
 
@@ -522,7 +529,8 @@ fn issue_and_await_slot0(port: &AhciPort) -> Result<(), AhciError> {
     PORT_SLOT0_DONE[idx].store(false, Ordering::Release);
     PORT_SLOT0_ERROR[idx].store(false, Ordering::Release);
 
-    // Issue command in slot 0
+    // Issue command in slot 0; publish command structures before the MMIO doorbell.
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     // SAFETY: MMIO write to PxCI
     unsafe { wr32(port.port_virt, PORT_CI, 1) };
 
@@ -532,7 +540,8 @@ fn issue_and_await_slot0(port: &AhciPort) -> Result<(), AhciError> {
         // WaitQueue::wait_until() atomically checks the condition under the
         // waiters SpinLock (which disables IRQs via CLI), so the completion
         // interrupt cannot be lost between the check and the block.
-        PORT_WQ[idx].wait_until(|| {
+        let deadline = crate::sync::waitqueue::deadline_after_ns(5_000_000_000);
+        let woke = PORT_WQ[idx].wait_until_deadline(deadline, || {
             if PORT_SLOT0_DONE[idx].load(Ordering::Acquire) {
                 // Consume the flag atomically before returning
                 PORT_SLOT0_DONE[idx].store(false, Ordering::Release);
@@ -541,6 +550,9 @@ fn issue_and_await_slot0(port: &AhciPort) -> Result<(), AhciError> {
                 None
             }
         });
+        if woke.is_none() {
+            return Err(AhciError::Timeout);
+        }
 
         // Check whether the IRQ reported an error
         if PORT_SLOT0_ERROR[idx].load(Ordering::Acquire) {
@@ -587,6 +599,8 @@ fn issue_and_await_slot0(port: &AhciPort) -> Result<(), AhciError> {
 /// DMA buffer is allocated. `fsync` must not report success before this
 /// returns, otherwise the write-back cache can still lose acknowledged writes.
 fn submit_flush(port: &AhciPort) -> Result<(), AhciError> {
+    // Slot 0 and its command table are shared with data requests.
+    let _port_guard = PORT_IO_LOCK[port.port_num as usize].lock();
     // SAFETY: MMIO read to check device readiness
     let tfd = unsafe { rd32(port.port_virt, PORT_TFD) };
     if tfd & (TFD_BSY | TFD_DRQ) != 0 {
@@ -655,19 +669,19 @@ fn submit_async_cmd(
         return Err(AhciError::Busy);
     }
 
-    // For writes: copy user data into the DMA buffer before issuing
+    // For writes: copy user data into the DMA buffer before issuing.
     if write {
         let user_vaddr = PORT_ASYNC_BUF_VADDR[idx].load(Ordering::Acquire);
-        if user_vaddr != 0 {
-            // SAFETY: user buffer vaddr was validated at dispatch time,
-            // nbytes ≤ allocated DMA buffer capacity.
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    user_vaddr as *const u8,
-                    dma_buf.virt_addr() as *mut u8,
-                    nbytes,
-                );
-            }
+        if user_vaddr == 0 {
+            return Err(AhciError::InvalidUserBuffer);
+        }
+        let user = UserSliceRead::new(user_vaddr, nbytes)
+            .map_err(|_| AhciError::InvalidUserBuffer)?;
+        let dst = unsafe {
+            core::slice::from_raw_parts_mut(dma_buf.virt_addr() as *mut u8, nbytes)
+        };
+        if user.copy_to(dst) != nbytes {
+            return Err(AhciError::InvalidUserBuffer);
         }
     }
 
@@ -723,9 +737,11 @@ fn submit_async_cmd(
     let dma_ptr = Box::into_raw(Box::new(dma_buf));
     PORT_ASYNC_DMA_PTR[idx].store(dma_ptr as u64, Ordering::Release);
 
-    // Clear stale flags and issue the command
+    // Publish completion metadata before exposing the command to the IRQ.
+    PORT_ASYNC_ACTIVE[idx].store(true, Ordering::Release);
     PORT_SLOT0_DONE[idx].store(false, Ordering::Release);
     PORT_SLOT0_ERROR[idx].store(false, Ordering::Release);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
 
     // SAFETY: MMIO write to PxCI issues slot 0
     unsafe { wr32(port.port_virt, PORT_CI, 1) };
@@ -753,12 +769,22 @@ pub(crate) fn submit_async_storage_op(
     let controller = get_device().ok_or(AhciError::NoController)?;
     let port = controller.port_by_num(port_idx).ok_or(AhciError::NoPort)?;
 
-    if lba >= port.sector_count {
+    if byte_count == 0 || lba >= port.sector_count {
         return Err(AhciError::InvalidSector);
     }
 
-    let count = ((byte_count as usize + SECTOR_SIZE - 1) / SECTOR_SIZE) as u16;
-    if count == 0 {
+    let count_u32 = (byte_count as usize)
+        .checked_add(SECTOR_SIZE - 1)
+        .ok_or(AhciError::BufferTooSmall)?
+        / SECTOR_SIZE;
+    if count_u32 == 0 || count_u32 > MAX_SECTORS_PER_CMD {
+        return Err(AhciError::BufferTooSmall);
+    }
+    let count = count_u32 as u16;
+    let nbytes = count_u32
+        .checked_mul(SECTOR_SIZE)
+        .ok_or(AhciError::BufferTooSmall)?;
+    if nbytes > MAX_PRDT_BYTES {
         return Err(AhciError::BufferTooSmall);
     }
     // The whole transfer must fit on the device, not just its first sector.
@@ -768,7 +794,6 @@ pub(crate) fn submit_async_storage_op(
     {
         return Err(AhciError::InvalidSector);
     }
-    let nbytes = (count as usize) * SECTOR_SIZE;
 
     if write {
         UserSliceRead::new(user_buf_vaddr, nbytes).map_err(|_| AhciError::InvalidUserBuffer)?;
@@ -800,13 +825,14 @@ pub(crate) fn submit_async_storage_op(
         ATA_READ_DMA_EXT
     };
 
-    // Store async metadata *before* issuing the command.
+    // Store async metadata while ACTIVE is still false; submit_async_cmd
+    // publishes ACTIVE only after every command structure is ready.
     PORT_ASYNC_RING_ID[idx].store(ring_id, Ordering::Release);
     PORT_ASYNC_USER_DATA[idx].store(user_data, Ordering::Release);
     PORT_ASYNC_BUF_VADDR[idx].store(user_buf_vaddr, Ordering::Release);
     PORT_ASYNC_LEN[idx].store(nbytes as u32, Ordering::Release);
     PORT_ASYNC_IS_WRITE[idx].store(write, Ordering::Release);
-    PORT_ASYNC_ACTIVE[idx].store(true, Ordering::Release);
+    PORT_ASYNC_ACTIVE[idx].store(false, Ordering::Release);
 
     match submit_async_cmd(port, lba, count, write, ata_cmd, dma_buf) {
         Ok(()) => Ok(()),
@@ -884,30 +910,14 @@ pub(crate) fn flush_deferred_async_read_completions(ring_id: u64) -> u32 {
                     */
 
                     let src = completion.dma_buf.virt_addr() as *const u8;
-                    let dst = user_buf.as_ptr() as *mut u8;
-                    let n = completion.len;
-
-                    if n >= 128 {
-                        // Fast path for sector-aligned copies: rep movsb on
-                        // x86-64 (ERMSB/FSRM), plain copy elsewhere.
-                        #[cfg(target_arch = "x86_64")]
-                        unsafe {
-                            core::arch::asm!(
-                                "rep movsb",
-                                inout("rcx") n => _,
-                                inout("rsi") src => _,
-                                inout("rdi") dst => _,
-                                options(nostack),
-                            );
-                        }
-                        #[cfg(not(target_arch = "x86_64"))]
-                        user_buf
-                            .copy_from(unsafe { core::slice::from_raw_parts(src, completion.len) });
+                    let copied = user_buf.copy_from(unsafe {
+                        core::slice::from_raw_parts(src, completion.len)
+                    });
+                    if copied == completion.len {
+                        completion.len as i32
                     } else {
-                        user_buf
-                            .copy_from(unsafe { core::slice::from_raw_parts(src, completion.len) });
+                        EFAULT
                     }
-                    completion.len as i32
                 }
                 Err(_) => EFAULT,
             };
@@ -1029,9 +1039,9 @@ pub fn handle_interrupt() {
                 if is_write || result < 0 {
                     crate::async_io::complete::push_completion(ring_id, user_data, result, 0);
                 } else {
-                    PENDING_ASYNC_READ_COMPLETIONS
-                        .lock()
-                        .push(PendingAsyncReadCompletion {
+                    let mut pending = PENDING_ASYNC_READ_COMPLETIONS.lock();
+                    if pending.len() < 32 {
+                        pending.push(PendingAsyncReadCompletion {
                             ring_id,
                             user_data,
                             user_buf_vaddr: buf_vaddr,
@@ -1039,9 +1049,19 @@ pub fn handle_interrupt() {
                             len: nbytes,
                             result,
                         });
-
-                    if let Some(ring) = crate::async_io::ring::find_ring(ring_id) {
-                        ring.wq.wake_all();
+                        drop(pending);
+                        if let Some(ring) = crate::async_io::ring::find_ring(ring_id) {
+                            ring.wq.wake_all();
+                        }
+                    } else {
+                        drop(pending);
+                        drop(dma_buf);
+                        crate::async_io::complete::push_completion(
+                            ring_id,
+                            user_data,
+                            -12i32,
+                            0,
+                        );
                     }
                 }
             }
@@ -1090,14 +1110,21 @@ impl AhciController {
         #[cfg(target_arch = "riscv64")]
         let irq_vector = 0;
 
-        // BAR5 = ABAR (AHCI Base Memory Register)
-        let abar_phys = pci_dev.read_bar_raw(5).ok_or(AhciError::BadAbar)?;
-        if abar_phys == 0 {
+        // BAR5 = ABAR (AHCI Base Memory Register) must be a memory BAR.
+        let abar_phys = match pci_dev.read_bar(5) {
+            Some(pci::Bar::Memory32 { addr, .. }) => addr as u64,
+            Some(pci::Bar::Memory64 { addr, .. }) => addr,
+            _ => return Err(AhciError::BadAbar),
+        };
+        if abar_phys == 0 || abar_phys & 0x3 != 0 || abar_phys.checked_add(0x1200).is_none() {
             return Err(AhciError::BadAbar);
         }
 
         // Map the entire HBA register space (0x100 + 32 ports * 0x80 = 0x1100 bytes)
         crate::memory::paging::ensure_identity_map_range(abar_phys, 0x1200);
+        if !crate::memory::paging::is_hhdm_range_mapped_now(abar_phys, 0x1200) {
+            return Err(AhciError::BadAbar);
+        }
         let abar_virt = phys_to_virt(abar_phys);
 
         // SAFETY: abar_virt is now a mapped MMIO virtual address
@@ -1211,7 +1238,15 @@ impl AhciController {
                     let w1 = u16::from_le_bytes([id_buf[202], id_buf[203]]) as u64;
                     let w2 = u16::from_le_bytes([id_buf[204], id_buf[205]]) as u64;
                     let w3 = u16::from_le_bytes([id_buf[206], id_buf[207]]) as u64;
-                    port.sector_count = w0 | (w1 << 16) | (w2 << 32) | (w3 << 48);
+                    let lba48 = w0 | (w1 << 16) | (w2 << 32) | (w3 << 48);
+                    if lba48 != 0 {
+                        port.sector_count = lba48;
+                    } else {
+                        // Fall back to LBA28 capacity words 60-61.
+                        let l28 = u16::from_le_bytes([id_buf[120], id_buf[121]]) as u64
+                            | ((u16::from_le_bytes([id_buf[122], id_buf[123]]) as u64) << 16);
+                        port.sector_count = l28;
+                    }
                     log::info!(
                         "AHCI: port {} SATA : {} sectors ({} MiB)",
                         port_num,
@@ -1235,6 +1270,9 @@ impl AhciController {
         // interrupt handler can reach them without going through the controller lock.
         AHCI_ABAR_VIRT.store(abar_virt, Ordering::Relaxed);
         AHCI_IRQ_LINE.store(irq_vector, Ordering::Relaxed);
+
+        // Reserve deferred-read storage before the IRQ path can touch it.
+        PENDING_ASYNC_READ_COMPLETIONS.lock().reserve(32);
 
         // Enable global HBA interrupts (GHC.IE)
         // SAFETY: MMIO write : all port interrupts already enabled above
@@ -1329,33 +1367,73 @@ impl BlockDevice for AhciController {
     /// this override uses it directly instead of looping per sector.
     fn read_sectors(&self, sector: u64, count: u16, buf: &mut [u8]) -> Result<(), BlockError> {
         let port = self.first_port().ok_or(BlockError::NotReady)?;
+        if count == 0 {
+            return Ok(());
+        }
         let nbytes = (count as usize) * SECTOR_SIZE;
-        if sector.saturating_add(count as u64) > port.sector_count {
+        if sector
+            .checked_add(count as u64)
+            .map_or(true, |end| end > port.sector_count)
+        {
             return Err(BlockError::InvalidSector);
         }
         if buf.len() < nbytes {
             return Err(BlockError::BufferTooSmall);
         }
-        submit_cmd(port, sector, count, buf, false, ATA_READ_DMA_EXT)
-            .map_err(|_| BlockError::IoError)
+        let mut done = 0usize;
+        while done < count as usize {
+            let chunk = core::cmp::min(MAX_SECTORS_PER_CMD, count as usize - done);
+            let off = done * SECTOR_SIZE;
+            let bytes = chunk * SECTOR_SIZE;
+            submit_cmd(
+                port,
+                sector + done as u64,
+                chunk as u16,
+                &mut buf[off..off + bytes],
+                false,
+                ATA_READ_DMA_EXT,
+            )
+            .map_err(|_| BlockError::IoError)?;
+            done += chunk;
+        }
+        Ok(())
     }
 
     /// Write multiple sectors in a single ATA command.
     fn write_sectors(&self, sector: u64, count: u16, buf: &[u8]) -> Result<(), BlockError> {
         let port = self.first_port().ok_or(BlockError::NotReady)?;
+        if count == 0 {
+            return Ok(());
+        }
         let nbytes = (count as usize) * SECTOR_SIZE;
-        if sector.saturating_add(count as u64) > port.sector_count {
+        if sector
+            .checked_add(count as u64)
+            .map_or(true, |end| end > port.sector_count)
+        {
             return Err(BlockError::InvalidSector);
         }
         if buf.len() < nbytes {
             return Err(BlockError::BufferTooSmall);
         }
-        // submit_cmd copies the data into a DMA buffer before issuing the
-        // command, so the const-to-mut cast is safe.
-        let buf_mut = buf.as_ptr() as *mut u8;
-        let buf_slice = unsafe { core::slice::from_raw_parts_mut(buf_mut, buf.len()) };
-        submit_cmd(port, sector, count, buf_slice, true, ATA_WRITE_DMA_EXT)
-            .map_err(|_| BlockError::IoError)
+        let mut done = 0usize;
+        while done < count as usize {
+            let chunk = core::cmp::min(MAX_SECTORS_PER_CMD, count as usize - done);
+            let off = done * SECTOR_SIZE;
+            let bytes = chunk * SECTOR_SIZE;
+            let buf_mut = buf[off..off + bytes].as_ptr() as *mut u8;
+            let slice = unsafe { core::slice::from_raw_parts_mut(buf_mut, bytes) };
+            submit_cmd(
+                port,
+                sector + done as u64,
+                chunk as u16,
+                slice,
+                true,
+                ATA_WRITE_DMA_EXT,
+            )
+            .map_err(|_| BlockError::IoError)?;
+            done += chunk;
+        }
+        Ok(())
     }
 
     /// Performs the sector count operation.
