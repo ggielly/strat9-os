@@ -122,12 +122,11 @@ pub struct Process {
     pub linux_io_urings: SpinLock<crate::process::linux_io_uring::LinuxIoUringTable>,
     /// Linux `PR_SET_NO_NEW_PRIVS` state (required for unprivileged seccomp filters).
     pub no_new_privs: AtomicBool,
-    /// Installed classic BPF seccomp filters as raw `sock_filter` byte programs.
-    pub seccomp_filters: SpinLock<Vec<Vec<u8>>>,
+    /// Installed classic BPF seccomp filters with their optional finite
+    /// user-notification listener.
+    pub seccomp_filters: SpinLock<Vec<crate::process::seccomp_notify::SeccompFilter>>,
     /// Legacy `SECCOMP_MODE_STRICT` flag.
     pub seccomp_strict: AtomicBool,
-    /// Seccomp user-notification listener attached to the filter stack.
-    pub seccomp_listener: SpinLock<Option<Arc<crate::process::seccomp_notify::SeccompListener>>>,
     /// Open listener fd numbers mapped to their listener instance.
     pub seccomp_listener_fds:
         SpinLock<Vec<(u32, Arc<crate::process::seccomp_notify::SeccompListener>)>>,
@@ -157,7 +156,6 @@ impl Process {
             no_new_privs: AtomicBool::new(false),
             seccomp_filters: SpinLock::new(Vec::new()),
             seccomp_strict: AtomicBool::new(false),
-            seccomp_listener: SpinLock::new(None),
             seccomp_listener_fds: SpinLock::new(Vec::new()),
         }
     }

@@ -1288,6 +1288,77 @@ pub fn close_if_socket(fd: u32) -> Option<Result<u64, SyscallError>> {
 }
 
 /// Duplicates a socket fd (`dup`/`dup2`/`dup3`). `None` if not a socket.
+/// Duplicate a Linux socket fd into another process's fd table.
+///
+/// Returns `Ok(None)` when `src_fd` is not a Linux socket in `caller` (the
+/// caller then falls back to a regular VFS fd duplication). Returns
+/// `Ok(Some(remote_fd))` after installing the placeholder fd, a duplicated
+/// backend fd (if any) and the socket slot into `target_process`.
+pub fn duplicate_socket_to_process(
+    caller: &Arc<crate::process::Task>,
+    target_process: &Arc<crate::process::process::Process>,
+    src_fd: u32,
+    dest: Option<u32>,
+    cloexec: bool,
+) -> Result<Option<u32>, SyscallError> {
+    let slot = {
+        let table = caller.process.linux_sockets.lock();
+        table.get(src_fd).cloned()
+    };
+    let Some(mut new_slot) = slot else {
+        return Ok(None);
+    };
+    let placeholder = { caller.process.fd_table.lock().get(src_fd)? };
+    if let Some(fd) = dest {
+        if fd as usize >= crate::vfs::fd::MAX_FDS {
+            return Err(SyscallError::InvalidArgument);
+        }
+        if let Some(old) = target_process.linux_sockets.lock().remove(fd) {
+            if let Some(real) = old.real_fd {
+                let _ = target_process.fd_table.lock().remove(real);
+            }
+        }
+    }
+    let new_placeholder = {
+        let mut table = target_process.fd_table.lock();
+        if let Some(fd) = dest {
+            let replaced = table.try_insert_at_with_flags(fd, placeholder, cloexec)?;
+            drop(table);
+            drop(replaced);
+            fd
+        } else {
+            let fd = table.try_insert_with_flags(placeholder, cloexec)?;
+            drop(table);
+            fd
+        }
+    };
+    if let Some(real) = new_slot.real_fd {
+        let real_file = match caller.process.fd_table.lock().get(real) {
+            Ok(file) => file,
+            Err(err) => {
+                let _ = target_process.fd_table.lock().remove(new_placeholder);
+                return Err(err);
+            }
+        };
+        match target_process
+            .fd_table
+            .lock()
+            .try_insert_with_flags(real_file, cloexec)
+        {
+            Ok(dup) => new_slot.real_fd = Some(dup),
+            Err(err) => {
+                let _ = target_process.fd_table.lock().remove(new_placeholder);
+                return Err(err);
+            }
+        }
+    }
+    target_process
+        .linux_sockets
+        .lock()
+        .insert(new_placeholder, new_slot);
+    Ok(Some(new_placeholder))
+}
+
 pub fn dup_if_socket(old_fd: u64, new_fd: Option<u64>) -> Option<Result<u64, SyscallError>> {
     let task = current_task_clone()?;
     let slot = {

@@ -355,9 +355,6 @@ fn build_child_task(
                     .seccomp_strict
                     .load(core::sync::atomic::Ordering::Relaxed),
             ),
-            seccomp_listener: crate::sync::SpinLock::new(
-                parent.process.seccomp_listener.lock().clone(),
-            ),
             seccomp_listener_fds: crate::sync::SpinLock::new(
                 parent.process.seccomp_listener_fds.lock().clone(),
             ),

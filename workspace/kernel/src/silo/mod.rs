@@ -2614,6 +2614,9 @@ pub fn enforce_seccomp_current(
         return Err(SyscallError::PermissionDenied);
     }
     let mut decision = SeccompDecision::Allow;
+    let mut notif_listener: Option<
+        alloc::sync::Arc<crate::process::seccomp_notify::SeccompListener>,
+    > = None;
     {
         let mgr = SILO_MANAGER.lock();
         if let Some(silo_id) = mgr.silo_for_task(task.id) {
@@ -2631,13 +2634,17 @@ pub fn enforce_seccomp_current(
                         1 => SeccompDecision::Errno(1),
                         _ => SeccompDecision::Kill,
                     };
-                    decision = decision.combine(silo_decision);
+                    let combined = decision.combine(silo_decision);
+                    if combined != decision {
+                        decision = combined;
+                        notif_listener = None;
+                    }
                 }
             }
         }
     }
     {
-        let filters = task.process.seccomp_filters.lock();
+        let filters = task.process.seccomp_filters.lock().clone();
         if !filters.is_empty() {
             let data = strat9_abi::linux::SeccompData {
                 nr: frame.rax as i32,
@@ -2647,20 +2654,33 @@ pub fn enforce_seccomp_current(
                     frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
                 ],
             };
-            for program in filters.iter() {
-                let filter_decision = match strat9_abi::linux::eval_seccomp_filter(program, &data) {
-                    Some(strat9_abi::linux::SeccompVerdict::Allow) => SeccompDecision::Allow,
-                    Some(strat9_abi::linux::SeccompVerdict::Errno(errno)) => {
-                        SeccompDecision::Errno(errno)
-                    }
-                    Some(strat9_abi::linux::SeccompVerdict::Trap) => SeccompDecision::Trap,
-                    Some(strat9_abi::linux::SeccompVerdict::Trace) => SeccompDecision::Trace,
-                    Some(strat9_abi::linux::SeccompVerdict::UserNotif) => {
-                        SeccompDecision::UserNotif
-                    }
-                    Some(strat9_abi::linux::SeccompVerdict::Kill) | None => SeccompDecision::Kill,
-                };
-                decision = decision.combine(filter_decision);
+            // Linux evaluates the filter stack newest-first; on equal actions
+            // the most recently installed filter (and its listener) wins.
+            for filter in filters.iter().rev() {
+                let filter_decision =
+                    match strat9_abi::linux::eval_seccomp_filter(&filter.program, &data) {
+                        Some(strat9_abi::linux::SeccompVerdict::Allow) => SeccompDecision::Allow,
+                        Some(strat9_abi::linux::SeccompVerdict::Errno(errno)) => {
+                            SeccompDecision::Errno(errno)
+                        }
+                        Some(strat9_abi::linux::SeccompVerdict::Trap) => SeccompDecision::Trap,
+                        Some(strat9_abi::linux::SeccompVerdict::Trace) => SeccompDecision::Trace,
+                        Some(strat9_abi::linux::SeccompVerdict::UserNotif) => {
+                            SeccompDecision::UserNotif
+                        }
+                        Some(strat9_abi::linux::SeccompVerdict::Kill) | None => {
+                            SeccompDecision::Kill
+                        }
+                    };
+                let combined = decision.combine(filter_decision);
+                if combined != decision {
+                    decision = combined;
+                    notif_listener = if matches!(decision, SeccompDecision::UserNotif) {
+                        filter.listener.clone()
+                    } else {
+                        None
+                    };
+                }
             }
         }
     }
@@ -2668,8 +2688,7 @@ pub fn enforce_seccomp_current(
         SeccompDecision::Allow => Ok(None),
         SeccompDecision::Trace => Ok(Some(SyscallError::NotImplemented.to_raw())),
         SeccompDecision::UserNotif => {
-            let listener = task.process.seccomp_listener.lock().clone();
-            let Some(listener) = listener else {
+            let Some(listener) = notif_listener else {
                 return Ok(Some(SyscallError::NotImplemented.to_raw()));
             };
             let data = strat9_abi::linux::SeccompData {
@@ -2681,7 +2700,7 @@ pub fn enforce_seccomp_current(
                 ],
             };
             let pid = crate::silo::local_pid_for_current_task().unwrap_or(task.pid) as u32;
-            match listener.submit_and_wait(pid, data) {
+            match listener.submit_and_wait(task.id, pid, data) {
                 None => Ok(Some(SyscallError::NotImplemented.to_raw())),
                 Some(crate::process::seccomp_notify::SeccompNotifResult::Continue) => Ok(None),
                 Some(crate::process::seccomp_notify::SeccompNotifResult::Return(value)) => {
