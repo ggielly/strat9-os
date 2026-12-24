@@ -349,6 +349,12 @@ fn build_child_task(
             seccomp_filters: crate::sync::SpinLock::new(
                 parent.process.seccomp_filters.lock().clone(),
             ),
+            seccomp_strict: core::sync::atomic::AtomicBool::new(
+                parent
+                    .process
+                    .seccomp_strict
+                    .load(core::sync::atomic::Ordering::Relaxed),
+            ),
         }),
         // POSIX: pending signals are NOT inherited by the child.
         pending_signals: SignalSet::new(),

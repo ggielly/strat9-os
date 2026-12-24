@@ -53,8 +53,9 @@ args), `execve`, `exit`, `exit_group`, `wait4` (zeroed rusage), `waitid` (siginf
 `clock_gettime`, `clock_getres`, `clock_nanosleep`, `gettimeofday`,
 `getrandom`, `rseq` (register/unregister, initial CPU ids), `prctl` (with
 `PR_SET_NO_NEW_PRIVS`/`PR_GET_NO_NEW_PRIVS`, `PR_SET_SECCOMP`/`PR_GET_SECCOMP`,
-other options no-op), `seccomp` (`SECCOMP_SET_MODE_FILTER`), `personality`
-(no-op), `getrlimit`, `setrlimit`, `prlimit64` (read-only), `time`, `getcpu`,
+other options no-op), `seccomp` (`SECCOMP_SET_MODE_FILTER`,
+`SECCOMP_SET_MODE_STRICT`, `SECCOMP_GET_ACTION_AVAIL`), `personality` (no-op),
+`getrlimit`, `setrlimit`, `prlimit64` (read-only), `time`, `getcpu`,
 `sched_getaffinity`, `sched_setaffinity`.
 
 Async I/O: `io_uring_setup` (425), `io_uring_enter` (426) and
@@ -166,10 +167,17 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket), `bind`
   validated `sock_filter` programs (up to 4096 instructions, max 32 filters).
   The interpreter evaluates `struct seccomp_data` (`nr`, `arch`, instruction
   pointer, six args) with classic BPF load/store/ALU/jump instructions and maps
-  `SECCOMP_RET_ALLOW`, `SECCOMP_RET_ERRNO` (including its errno payload) and
-  `SECCOMP_RET_KILL_PROCESS`/`KILL_THREAD` (`SIGSYS`). Filters stack across
-  loaded programs (kill > errno > allow), are inherited across `fork`, and are
-  combined with silo seccomp rules. Unsupported actions fail closed.
+  `SECCOMP_RET_ALLOW`/`LOG` (allow), `SECCOMP_RET_ERRNO` (custom errno),
+  `SECCOMP_RET_TRAP` (`SIGSYS`), `SECCOMP_RET_KILL_PROCESS`/`KILL_THREAD`
+  (`SIGSYS`), `SECCOMP_RET_TRACE` (`-ENOSYS`, no tracer attached) and
+  `SECCOMP_RET_USER_NOTIF` (`-ENOSYS`, no listener attached). Filters stack
+  across loaded programs (kill > trap > errno > user-notif > trace > allow),
+  are inherited across `fork`, and combine with silo seccomp rules.
+- **Legacy seccomp strict mode**: `prctl(PR_SET_SECCOMP, SECCOMP_MODE_STRICT)`
+  or `seccomp(SECCOMP_SET_MODE_STRICT)` permits only `read`, `write`,
+  `rt_sigreturn` and `exit`; any other syscall terminates the task with
+  `SIGKILL`. Strict mode and BPF filters are mutually exclusive, `fork`
+  inherits the mode, and `PR_GET_SECCOMP` reports 1 (strict) or 2 (filter).
 - **`io_uring`** is synchronous for I/O opcodes: `io_uring_setup/enter/register`,
   Linux x86_64 SQ/CQ/SQE mappings via `IORING_OFF_*`, NOP/READ/WRITE/
   READV/WRITEV/FSYNC/CLOSE/POLL_ADD/SENDMSG/RECVMSG/SEND/RECV completions,
@@ -178,8 +186,8 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket), `bind`
   ACCEPT/CONNECT/OPENAT yet.
 - **Known remaining gaps**: real user/cgroup/time namespace backends and
   network namespace backend (fail-closed `/net` only), full cgroup hierarchy,
-  seccomp strict/trace/trap/user-notification actions, and `AF_UNIX`
-  `SOCK_RAW`/`SO_PEERSEC`.
+  seccomp user-notification listener transport/`SECCOMP_GET_NOTIF_SIZES`, and
+  `AF_UNIX` `SOCK_RAW`/`SO_PEERSEC`.
 
 ## Container namespace (per silo)
 

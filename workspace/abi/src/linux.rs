@@ -1618,17 +1618,28 @@ impl SeccompData {
 pub enum SeccompVerdict {
     Allow,
     Errno(u16),
+    Trap,
+    Trace,
+    UserNotif,
     Kill,
 }
 
-/// Maps a raw `SECCOMP_RET_*` value to the actions supported by Strat9.
+/// Maps a raw `SECCOMP_RET_*` value to the action evaluated by Strat9.
 pub fn seccomp_verdict_from_ret(ret: u32) -> SeccompVerdict {
     match ret & SECCOMP_RET_ACTION_FULL {
         SECCOMP_RET_ALLOW | SECCOMP_RET_LOG => SeccompVerdict::Allow,
         SECCOMP_RET_ERRNO => SeccompVerdict::Errno((ret & SECCOMP_RET_DATA) as u16),
+        SECCOMP_RET_TRAP => SeccompVerdict::Trap,
+        SECCOMP_RET_TRACE => SeccompVerdict::Trace,
+        SECCOMP_RET_USER_NOTIF => SeccompVerdict::UserNotif,
         SECCOMP_RET_KILL_PROCESS | SECCOMP_RET_KILL_THREAD => SeccompVerdict::Kill,
         _ => SeccompVerdict::Kill,
     }
+}
+
+/// Legacy `SECCOMP_MODE_STRICT` allow-list (Linux x86_64).
+pub fn seccomp_strict_allows_syscall(nr: u64) -> bool {
+    matches!(nr, nr::READ | nr::WRITE | nr::RT_SIGRETURN | nr::EXIT)
 }
 
 fn decode_bpf_insn(raw: &[u8], pc: usize) -> Option<BpfInsn> {
@@ -2198,6 +2209,35 @@ mod tests {
             eval_seccomp_filter(&buf[..len], &data),
             Some(SeccompVerdict::Kill)
         );
+
+        for (ret, expected) in [
+            (SECCOMP_RET_TRAP, SeccompVerdict::Trap),
+            (SECCOMP_RET_TRACE, SeccompVerdict::Trace),
+            (SECCOMP_RET_USER_NOTIF, SeccompVerdict::UserNotif),
+            (SECCOMP_RET_LOG, SeccompVerdict::Allow),
+        ] {
+            let insns = [
+                bpf_insn(0x20, 0, 0, 0),
+                bpf_insn(0x15, 0, 1, 39),
+                bpf_insn(0x06, 0, 0, ret),
+                bpf_insn(0x06, 0, 0, SECCOMP_RET_ALLOW),
+            ];
+            let len = bpf_program(&mut buf, &insns);
+            data.nr = 39;
+            assert_eq!(eval_seccomp_filter(&buf[..len], &data), Some(expected));
+        }
+    }
+
+    #[test]
+    fn seccomp_strict_allow_list() {
+        assert!(seccomp_strict_allows_syscall(nr::READ));
+        assert!(seccomp_strict_allows_syscall(nr::WRITE));
+        assert!(seccomp_strict_allows_syscall(nr::RT_SIGRETURN));
+        assert!(seccomp_strict_allows_syscall(nr::EXIT));
+        assert!(!seccomp_strict_allows_syscall(nr::GETPID));
+        assert!(!seccomp_strict_allows_syscall(nr::SOCKET));
+        assert!(!seccomp_strict_allows_syscall(nr::EXIT_GROUP));
+        assert!(!seccomp_strict_allows_syscall(nr::OPENAT));
     }
 
     #[test]
