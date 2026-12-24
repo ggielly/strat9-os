@@ -75,13 +75,17 @@ pub struct LinkTimeout {
 }
 
 /// A submission parked in the ring's async worker queue.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct PendingOp {
     pub sqe: crate::async_io::ops::AsyncSqe,
     /// Deadline for `IORING_OP_TIMEOUT` requests.
     pub deadline_ns: Option<u64>,
     /// Optional `IORING_OP_LINK_TIMEOUT` attached to this request.
     pub link_timeout: Option<LinkTimeout>,
+    /// AHCI port token for an in-flight hardware-polled IOPOLL operation.
+    pub polled_port: Option<u8>,
+    /// Scheme owning an in-flight hardware-polled operation.
+    pub polled_scheme: Option<crate::vfs::scheme::DynScheme>,
 }
 
 /// True while any ring exists (used by deferred-work tick scheduling).
@@ -175,10 +179,12 @@ pub struct LinuxIoUring {
     /// Mapping cap ids handed to mapped ring pages; their ownership refs
     /// keep the frames alive and release them on unmap/revoke.
     mapping_caps: SpinLock<Vec<crate::capability::CapId>>,
-    /// Pending async requests (including timeouts and link chains).
+    /// Pending async requests (including timeouts, link chains and hardware
+    /// IOPOLL ops in flight).
     pub pending_ops: SpinLock<Vec<PendingOp>>,
-    /// IOPOLL completions held until `io_uring_enter(GETEVENTS)` (software
-    /// emulation; no hardware device polling queue is attached).
+    /// IOPOLL completions held until `io_uring_enter(GETEVENTS)` (NOP and
+    /// other software-emulated opcodes; AHCI O_DIRECT READ/WRITE complete via
+    /// hardware polling in `retry_pending`).
     pub deferred_cqes: SpinLock<Vec<(u64, i32, u32)>>,
     /// Dedicated SQPOLL kthread control (None for non-SQPOLL rings).
     pub sqpoll_control: Option<Arc<SqpollControl>>,
@@ -427,6 +433,32 @@ impl Drop for LinuxIoUring {
         }
         if let Some(control) = &self.sqpoll_control {
             control.request_stop();
+        }
+        // Reap any hardware-polled operation still in flight so closing the
+        // ring does not leak its AHCI port lock or DMA buffer.
+        let pending = core::mem::take(&mut *self.pending_ops.lock());
+        for op in pending {
+            let (Some(port), Some(scheme)) = (op.polled_port, op.polled_scheme.as_ref()) else {
+                continue;
+            };
+            let deadline = crate::sync::waitqueue::scheduler_clock_ns()
+                .saturating_add(5_000_000_000);
+            loop {
+                match scheme.poll_polled_io(port as u64) {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => {
+                        if crate::sync::waitqueue::scheduler_clock_ns() >= deadline {
+                            log::warn!(
+                                "[io_uring {}] polled op on port {} still in flight at drop",
+                                self.id,
+                                port
+                            );
+                            break;
+                        }
+                        crate::process::yield_task();
+                    }
+                }
+            }
         }
         let caps = core::mem::take(&mut *self.mapping_caps.lock());
         if caps.is_empty() {

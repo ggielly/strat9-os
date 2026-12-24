@@ -52,6 +52,8 @@ bitflags! {
         const NOCTTY    = 1 << 9;
         /// Synchronous writes: data + metadata flushed to disk before return.
         const SYNC      = 1 << 10;
+        /// Direct hardware I/O: bypass VFS buffering for polled block I/O.
+        const DIRECT    = 1 << 11;
 
         /// Open for reading only (alias for `READ`).
         const RDONLY = Self::READ.bits();
@@ -149,6 +151,7 @@ pub fn posix_oflags_to_strat9(posix: u32) -> OpenFlags {
     const O_NONBLOCK: u32 = 0o004000;
     const O_DIRECTORY: u32 = 0o0200000;
     const O_NOFOLLOW: u32 = 0o0400000;
+    const O_DIRECT: u32 = 0o040000;
     const O_SYNC: u32 = 0o04000000;
 
     let access = posix & O_ACCMODE;
@@ -193,6 +196,9 @@ pub fn posix_oflags_to_strat9(posix: u32) -> OpenFlags {
     }
     if posix & O_SYNC != 0 {
         out |= OpenFlags::SYNC;
+    }
+    if posix & O_DIRECT != 0 {
+        out |= OpenFlags::DIRECT;
     }
 
     out

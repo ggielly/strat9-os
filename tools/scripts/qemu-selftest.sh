@@ -54,7 +54,7 @@ case "$FIRMWARE" in uefi|bios) ;; *) usage_error "firmware must be uefi or bios"
 for value in "$TIMEOUT" "$SMP" "$MEM_MB"; do
     [[ "$value" =~ ^[1-9][0-9]{0,6}$ ]] || usage_error "timeout/smp/mem must be positive integers"
 done
-for tool in "$QEMU" python3 grep mktemp mkdir cp rm sleep stat; do
+for tool in "$QEMU" python3 grep mktemp mkdir cp rm sleep stat truncate; do
     command -v "$tool" >/dev/null 2>&1 || usage_error "required tool '$tool' not found"
 done
 
@@ -132,6 +132,10 @@ trap 'exit 143' TERM
 # A broken monitor pipe is a failed run, not a signal that bypasses cleanup.
 trap '' PIPE
 
+# Per-run raw disk for the AHCI hardware-polled I/O selftest.
+SELFTEST_DISK="$RUN_DIR/selftest-disk.img"
+truncate -s 1M "$SELFTEST_DISK" || exit 2
+
 QEMU_ARGS=(-machine q35 -cpu qemu64 -smp "$SMP" -m "${MEM_MB}M"
     -serial "file:$SERIAL_LOG" -display none -no-reboot -no-shutdown -monitor stdio)
 if [[ "$FIRMWARE" == uefi ]]; then
@@ -146,6 +150,10 @@ else
     # Snapshot mode keeps guest writes away from the validated disk artifact.
     QEMU_ARGS+=(-drive "file=${BOOT_IMAGE//,/,,},format=raw,snapshot=on")
 fi
+QEMU_ARGS+=(
+    -drive "file=${SELFTEST_DISK//,/,,},format=raw,if=none,id=selftestdisk"
+    -device "ide-hd,drive=selftestdisk,bus=ide.1"
+)
 echo "==> Booting $BOOT_IMAGE (firmware=$FIRMWARE, media=$MEDIA, timeout=${TIMEOUT}s)"
 # Keep a private pipe to the HMP monitor. The kernel need not write a special
 # exit I/O port: quit is requested only after the completion marker is seen.

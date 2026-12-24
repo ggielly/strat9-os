@@ -29,10 +29,12 @@
 //! `io_uring_enter` and by the post-switch deferred worker;
 //! `IORING_SETUP_SQPOLL` rings use a dedicated kernel polling thread with
 //! `SQ_AFF` affinity and idle/`IORING_SQ_NEED_WAKEUP` sleep-wake semantics.
-//! `IORING_SETUP_IOPOLL` completions are held in the ring's deferred CQ list
-//! until `io_uring_enter(..., IORING_ENTER_GETEVENTS, ...)` (software
-//! emulation: block storage has no polled completion queue wired to Linux
-//! io_uring). Linked SQEs,
+//! `IORING_SETUP_IOPOLL` READ/WRITE on an `O_DIRECT` `/dev/sda` handle use the
+//! AHCI hardware-polled path: submission posts the command and parks the
+//! request, and completions are reaped only by
+//! `io_uring_enter(..., IORING_ENTER_GETEVENTS, ...)`. Other opcodes (e.g.
+//! NOP) and unsupported devices keep the software hold/fail-closed behavior.
+//! Linked SQEs,
 //! `IORING_OP_LINK_TIMEOUT`, `IORING_OP_ASYNC_CANCEL` and advanced opcodes
 //! (`ACCEPT`, `CONNECT`, `OPENAT`, `OPENAT2`, `STATX`) are supported.
 
@@ -67,6 +69,8 @@ const POLLOUT: i16 = 0x0004;
 enum Attempt {
     Done(i32),
     WouldBlock,
+    /// Hardware-polled IOPOLL op newly submitted on an AHCI port token.
+    Polled(u8, crate::vfs::scheme::DynScheme),
 }
 
 fn put_u32(buf: &mut [u8], off: usize, value: u32) {
@@ -643,6 +647,50 @@ fn fixed_buffer_valid(ring: &LinuxIoUring, sqe: &crate::async_io::ops::AsyncSqe)
     sqe.addr >= base && end <= buffer_end
 }
 
+fn dispatch_iopoll_rw(sqe: &crate::async_io::ops::AsyncSqe, write: bool) -> Attempt {
+    let task = match current_task_clone() {
+        Some(task) => task,
+        None => return Attempt::Done(errno_i32(SyscallError::PermissionDenied)),
+    };
+    let file = match task.process.fd_table.lock().get(sqe.fd) {
+        Ok(file) => file,
+        Err(err) => return Attempt::Done(errno_i32(err)),
+    };
+    let flags = file.open_flags();
+    if !flags.contains(OpenFlags::DIRECT) {
+        // Linux rejects IOPOLL file I/O without O_DIRECT.
+        return Attempt::Done(invalid());
+    }
+    if (write && !flags.contains(OpenFlags::WRITE))
+        || (!write && !flags.contains(OpenFlags::READ))
+    {
+        return Attempt::Done(errno_i32(SyscallError::PermissionDenied));
+    }
+    if sqe.off == u64::MAX {
+        return Attempt::Done(invalid());
+    }
+    let len = sqe.len as usize;
+    let result = if write {
+        file.scheme()
+            .polled_write(file.file_id(), sqe.off, sqe.addr, len)
+    } else {
+        file.scheme()
+            .polled_read(file.file_id(), sqe.off, sqe.addr, len)
+    };
+    match result {
+        Ok(crate::vfs::scheme::PolledIoOutcome::Completed(n)) => Attempt::Done(n),
+        Ok(crate::vfs::scheme::PolledIoOutcome::InFlight(token)) => match u8::try_from(token) {
+            Ok(port) => Attempt::Polled(port, file.scheme().clone()),
+            Err(_) => Attempt::Done(invalid()),
+        },
+        Err(SyscallError::NotImplemented) => {
+            Attempt::Done(errno_i32(SyscallError::NotSupported))
+        }
+        Err(SyscallError::Again) => Attempt::WouldBlock,
+        Err(err) => Attempt::Done(errno_i32(err)),
+    }
+}
+
 fn dispatch_one(ring: &LinuxIoUring, sqe: &crate::async_io::ops::AsyncSqe) -> Attempt {
     let mut effective = *sqe;
     if effective.opcode != uring::IORING_OP_FILES_UPDATE
@@ -662,6 +710,25 @@ fn dispatch_one(ring: &LinuxIoUring, sqe: &crate::async_io::ops::AsyncSqe) -> At
         }
     }
     let sqe = &effective;
+    if ring.is_iopoll() {
+        match sqe.opcode {
+            uring::IORING_OP_READ => return dispatch_iopoll_rw(sqe, false),
+            uring::IORING_OP_WRITE => return dispatch_iopoll_rw(sqe, true),
+            uring::IORING_OP_READ_FIXED => {
+                if !fixed_buffer_valid(ring, sqe) {
+                    return Attempt::Done(errno_i32(SyscallError::Fault));
+                }
+                return dispatch_iopoll_rw(sqe, false);
+            }
+            uring::IORING_OP_WRITE_FIXED => {
+                if !fixed_buffer_valid(ring, sqe) {
+                    return Attempt::Done(errno_i32(SyscallError::Fault));
+                }
+                return dispatch_iopoll_rw(sqe, true);
+            }
+            _ => {}
+        }
+    }
     match sqe.opcode {
         uring::IORING_OP_NOP => Attempt::Done(0),
         uring::IORING_OP_READ_FIXED => {
@@ -822,6 +889,16 @@ fn dispatch_one(ring: &LinuxIoUring, sqe: &crate::async_io::ops::AsyncSqe) -> At
     }
 }
 
+fn is_hw_iopoll_opcode(opcode: u8) -> bool {
+    matches!(
+        opcode,
+        uring::IORING_OP_READ
+            | uring::IORING_OP_WRITE
+            | uring::IORING_OP_READ_FIXED
+            | uring::IORING_OP_WRITE_FIXED
+    )
+}
+
 fn try_pending(ring: &LinuxIoUring, op: &PendingOp, now: u64) -> Attempt {
     if op.sqe.opcode == uring::IORING_OP_TIMEOUT {
         return match op.deadline_ns {
@@ -829,10 +906,28 @@ fn try_pending(ring: &LinuxIoUring, op: &PendingOp, now: u64) -> Attempt {
             _ => Attempt::WouldBlock,
         };
     }
+    if let Some(port) = op.polled_port {
+        let Some(scheme) = op.polled_scheme.as_ref() else {
+            return Attempt::Done(invalid());
+        };
+        return match scheme.poll_polled_io(port as u64) {
+            Ok(Some(res)) => Attempt::Done(res),
+            Ok(None) => Attempt::WouldBlock,
+            Err(SyscallError::NotImplemented) => {
+                Attempt::Done(errno_i32(SyscallError::NotSupported))
+            }
+            Err(err) => Attempt::Done(errno_i32(err)),
+        };
+    }
     dispatch_one(ring, &op.sqe)
 }
 
-fn retry_pending(ring: &LinuxIoUring, now: u64, cq: &mut CqWriter<'_>) {
+fn retry_pending(
+    ring: &LinuxIoUring,
+    now: u64,
+    cq: &mut CqWriter<'_>,
+    reap_iopoll: bool,
+) {
     let ops = {
         let mut guard = ring.pending_ops.lock();
         core::mem::take(&mut *guard)
@@ -846,7 +941,7 @@ fn retry_pending(ring: &LinuxIoUring, now: u64, cq: &mut CqWriter<'_>) {
     let mut drain_blocked = false;
     let mut earlier_pending = false;
     while i < ops.len() {
-        let op = ops[i];
+        let mut op = ops[i].clone();
         i += 1;
         let has_link =
             op.sqe.flags & (uring::IOSQE_IO_LINK | uring::IOSQE_IO_HARDLINK) != 0;
@@ -872,13 +967,27 @@ fn retry_pending(ring: &LinuxIoUring, now: u64, cq: &mut CqWriter<'_>) {
             drain_blocked = true;
             continue;
         }
+        // Hardware-polled IOPOLL requests must not be polled or completed
+        // outside io_uring_enter(GETEVENTS).
+        if !reap_iopoll
+            && (op.polled_port.is_some()
+                || (ring.is_iopoll() && is_hw_iopoll_opcode(op.sqe.opcode)))
+        {
+            remaining.push(op);
+            earlier_pending = true;
+            chain_blocked = has_link;
+            if is_drain {
+                drain_blocked = true;
+            }
+            continue;
+        }
         if let Some(link) = op.link_timeout {
-            if now >= link.deadline_ns {
+            if op.polled_port.is_none() && now >= link.deadline_ns {
                 cq.push(op.sqe.user_data, canceled(), 0);
                 cq.push(link.user_data, ETIME, 0);
                 let mut cancel_chain = has_link;
                 while cancel_chain && i < ops.len() {
-                    let next = ops[i];
+                    let next = ops[i].clone();
                     i += 1;
                     cq.push(next.sqe.user_data, canceled(), 0);
                     if let Some(lt) = next.link_timeout {
@@ -913,7 +1022,7 @@ fn retry_pending(ring: &LinuxIoUring, now: u64, cq: &mut CqWriter<'_>) {
                 {
                     let mut cancel_chain = true;
                     while cancel_chain && i < ops.len() {
-                        let next = ops[i];
+                        let next = ops[i].clone();
                         i += 1;
                         cq.push(next.sqe.user_data, canceled(), 0);
                         if let Some(lt) = next.link_timeout {
@@ -923,6 +1032,16 @@ fn retry_pending(ring: &LinuxIoUring, now: u64, cq: &mut CqWriter<'_>) {
                             next.sqe.flags & (uring::IOSQE_IO_LINK | uring::IOSQE_IO_HARDLINK) != 0;
                     }
                     chain_blocked = false;
+                }
+            }
+            Attempt::Polled(port, scheme) => {
+                op.polled_port = Some(port);
+                op.polled_scheme = Some(scheme);
+                remaining.push(op);
+                earlier_pending = true;
+                chain_blocked = has_link;
+                if is_drain {
+                    drain_blocked = true;
                 }
             }
         }
@@ -939,10 +1058,17 @@ fn handle_async_cancel(ring: &LinuxIoUring, sqe: &crate::async_io::ops::AsyncSqe
     let target = sqe.addr;
     let removed = {
         let mut guard = ring.pending_ops.lock();
-        guard
-            .iter()
-            .position(|op| op.sqe.user_data == target)
-            .map(|pos| guard.remove(pos))
+        match guard.iter().position(|op| op.sqe.user_data == target) {
+            Some(pos) => {
+                // In-flight hardware polled I/O cannot be aborted without
+                // losing the DMA/port ownership; leave it for GETEVENTS.
+                if guard[pos].polled_port.is_some() {
+                    return errno_i32(SyscallError::Busy);
+                }
+                Some(guard.remove(pos))
+            }
+            None => None,
+        }
     };
     if let Some(op) = removed {
         cq.push(op.sqe.user_data, canceled(), 0);
@@ -959,6 +1085,8 @@ fn empty_pending(sqe: crate::async_io::ops::AsyncSqe) -> PendingOp {
         sqe,
         deadline_ns: None,
         link_timeout: None,
+        polled_port: None,
+        polled_scheme: None,
     }
 }
 
@@ -1129,22 +1257,34 @@ fn process_sqes(
             }
             uring::IORING_OP_TIMEOUT_REMOVE => {
                 let target = sqe.addr;
+                let mut polled_busy = false;
                 let removed = {
                     let mut guard = ring.pending_ops.lock();
-                    guard
-                        .iter()
-                        .position(|op| op.sqe.user_data == target)
-                        .map(|pos| guard.remove(pos))
-                };
-                let res = match removed {
-                    Some(op) => {
-                        cq.push(op.sqe.user_data, canceled(), 0);
-                        if let Some(link) = op.link_timeout {
-                            cq.push(link.user_data, canceled(), 0);
+                    match guard.iter().position(|op| op.sqe.user_data == target) {
+                        Some(pos) => {
+                            if guard[pos].polled_port.is_some() {
+                                polled_busy = true;
+                                None
+                            } else {
+                                Some(guard.remove(pos))
+                            }
                         }
-                        0
+                        None => None,
                     }
-                    None => not_found(),
+                };
+                let res = if polled_busy {
+                    errno_i32(SyscallError::Busy)
+                } else {
+                    match removed {
+                        Some(op) => {
+                            cq.push(op.sqe.user_data, canceled(), 0);
+                            if let Some(link) = op.link_timeout {
+                                cq.push(link.user_data, canceled(), 0);
+                            }
+                            0
+                        }
+                        None => not_found(),
+                    }
                 };
                 cq.push(sqe.user_data, res, 0);
                 cancel_next = res < 0 && has_link && !hardlink;
@@ -1190,6 +1330,20 @@ fn process_sqes(
                             prev_failed = res < 0;
                             blocked_chain_prev = None;
                         }
+                        Attempt::Polled(port, scheme) => {
+                            let idx = new_pending.len();
+                            let mut op = empty_pending(sqe);
+                            op.polled_port = Some(port);
+                            op.polled_scheme = Some(scheme);
+                            new_pending.push(op);
+                            if drain_flag {
+                                drain_blocked = true;
+                            }
+                            blocked_chain_prev = if has_link { Some(idx) } else { None };
+                            prev_had_link = has_link;
+                            prev_success = false;
+                            prev_failed = false;
+                        }
                     }
                 }
             }
@@ -1231,7 +1385,7 @@ pub fn sys_enter(
     if reaping_iopoll {
         cq.flush_deferred();
     }
-    retry_pending(&ring, now, &mut cq);
+    retry_pending(&ring, now, &mut cq, reaping_iopoll);
 
     let mut submitted = 0u32;
     if ring.is_sqpoll() {
@@ -1284,10 +1438,15 @@ pub fn sys_enter(
         );
     }
 
+    if reaping_iopoll {
+        // Poll hardware completions for IOPOLL SQEs submitted in this call.
+        retry_pending(&ring, now, &mut cq, true);
+    }
+
     if min_complete > 0 {
         let mut spins = 0u32;
         while cq.pending() < min_complete {
-            retry_pending(&ring, now, &mut cq);
+            retry_pending(&ring, now, &mut cq, reaping_iopoll);
             if cq.pending() >= min_complete {
                 break;
             }
@@ -1323,11 +1482,16 @@ pub fn sys_enter(
 /// Retry pending completions for non-SQPOLL rings owned by the current task.
 /// Called from the post-switch deferred worker. Never yields.
 fn auto_drive_ring(ring: &LinuxIoUring, now: u64) {
-    if ring.is_enter_active() || ring.is_sqpoll() || !ring.has_pending_ops() {
+    // IOPOLL completions must only be reaped by io_uring_enter(GETEVENTS).
+    if ring.is_enter_active()
+        || ring.is_sqpoll()
+        || ring.is_iopoll()
+        || !ring.has_pending_ops()
+    {
         return;
     }
     let mut cq = CqWriter::new(ring, false);
-    retry_pending(ring, now, &mut cq);
+    retry_pending(ring, now, &mut cq, false);
     cq.finish();
 }
 
@@ -1348,7 +1512,7 @@ fn sqpoll_thread_main(weak: Weak<LinuxIoUring>, control: Arc<SqpollControl>) {
         let mut now = crate::syscall::time::current_time_ns();
         if !ring.is_enter_active() {
             let mut cq = CqWriter::new(&ring, false);
-            retry_pending(&ring, now, &mut cq);
+            retry_pending(&ring, now, &mut cq, false);
             let sq_virt = ring.sq_virt();
             let sq_flags = u32_at(sq_virt, SQ_FLAGS_OFF);
             if sq_flags & uring::IORING_SQ_NEED_WAKEUP == 0 {
