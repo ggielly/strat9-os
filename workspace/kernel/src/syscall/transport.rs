@@ -57,6 +57,8 @@ pub(crate) static TRANSPORT_MANAGER: TransportManager = TransportManager::new();
 /// and scheduler context stay wrong, so it is unsafe to expose. The N3 code
 /// remains in place but is unreachable from this syscall.
 pub fn sys_transport_create(dst_silo_val: u64, config_flags: u64) -> Result<u64, SyscallError> {
+    let dst_silo_val =
+        u32::try_from(dst_silo_val).map_err(|_| SyscallError::InvalidArgument)? as u64;
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     let src_silo_id = silo::try_silo_id_for_task(&task).ok_or(SyscallError::BadHandle)?;
     let src_silo = SiloId::new(src_silo_id);
@@ -70,6 +72,11 @@ pub fn sys_transport_create(dst_silo_val: u64, config_flags: u64) -> Result<u64,
     }
 
     // Decode config_flags: bits [3:0] = min_level, bits [23:8] = ring_capacity.
+    // Reject reserved/high bits instead of silently dropping them.
+    const CONFIG_FLAGS_MASK: u64 = 0xF | 0x00FF_FF00;
+    if config_flags & !CONFIG_FLAGS_MASK != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
     let level_raw = (config_flags & 0xF) as u8;
     let min_level = match level_raw {
         0 => TransportLevel::LockFree, // default
@@ -181,7 +188,9 @@ pub fn sys_transport_recv(handle: u64, buf_ptr: u64, buf_len: u64) -> Result<u64
     let n = endpoint
         .recv(&mut kbuf)
         .map_err(|e| transport_to_syscall_err(e))?;
-    user_buf.copy_from(&kbuf[..n]);
+    if n > kbuf.len() || user_buf.copy_from(&kbuf[..n]) != n {
+        return Err(SyscallError::Fault);
+    }
 
     // Increment received stats
     TRANSPORT_MANAGER.stats.lock().received += 1;
@@ -198,6 +207,10 @@ pub fn sys_transport_close(handle: u64) -> Result<u64, SyscallError> {
     let cap_id = CapId::from_raw(handle);
     // SAFETY: the capability table is internally synchronized.
     let caps = unsafe { &*task.process.capabilities.get() };
+    let cap = caps.get(cap_id).ok_or(SyscallError::BadHandle)?;
+    if cap.resource_type != ResourceType::IpcTransport {
+        return Err(SyscallError::BadHandle);
+    }
     if let Some(cap) = caps.remove(cap_id) {
         release_capability(&cap, Some(task.id));
         log::trace!("transport_close: handle={}", handle);
@@ -227,7 +240,10 @@ pub fn sys_transport_info(handle: u64, out_ptr: u64) -> Result<u64, SyscallError
         .ok_or(SyscallError::BadHandle)?;
     let level = endpoint.level() as u64;
     let out = UserSliceWrite::new(out_ptr, 8)?;
-    out.copy_from(&level.to_ne_bytes());
+    let bytes = level.to_ne_bytes();
+    if out.copy_from(&bytes) != bytes.len() {
+        return Err(SyscallError::Fault);
+    }
     Ok(8)
 }
 

@@ -81,7 +81,9 @@ fn read_pci_address(addr_ptr: u64) -> Result<pci::PciAddress, SyscallError> {
     }
     let user = UserSliceRead::new(addr_ptr, core::mem::size_of::<PciAddressAbi>())?;
     let mut raw = [0u8; core::mem::size_of::<PciAddressAbi>()];
-    user.copy_to(&mut raw);
+    if user.copy_to(&mut raw) != raw.len() {
+        return Err(SyscallError::Fault);
+    }
     let abi = unsafe { core::ptr::read_unaligned(raw.as_ptr() as *const PciAddressAbi) };
     if abi.device > 31 || abi.function > 7 {
         return Err(SyscallError::InvalidArgument);
@@ -106,9 +108,19 @@ pub fn sys_pci_enum(
     let user_criteria =
         UserSliceRead::new(criteria_ptr, core::mem::size_of::<PciProbeCriteriaAbi>())?;
     let mut criteria_bytes = [0u8; core::mem::size_of::<PciProbeCriteriaAbi>()];
-    user_criteria.copy_to(&mut criteria_bytes);
+    if user_criteria.copy_to(&mut criteria_bytes) != criteria_bytes.len() {
+        return Err(SyscallError::Fault);
+    }
     let criteria_abi =
         unsafe { core::ptr::read_unaligned(criteria_bytes.as_ptr() as *const PciProbeCriteriaAbi) };
+    const KNOWN_MATCH_FLAGS: u32 = PCI_MATCH_VENDOR_ID
+        | PCI_MATCH_DEVICE_ID
+        | PCI_MATCH_CLASS_CODE
+        | PCI_MATCH_SUBCLASS
+        | PCI_MATCH_PROG_IF;
+    if criteria_abi.match_flags & !KNOWN_MATCH_FLAGS != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
 
     let criteria = pci::ProbeCriteria {
         vendor_id: if (criteria_abi.match_flags & PCI_MATCH_VENDOR_ID) != 0 {
@@ -179,7 +191,9 @@ pub fn sys_pci_enum(
     let user_out = UserSliceWrite::new(out_ptr, out_bytes_len)?;
     let out_bytes =
         unsafe { core::slice::from_raw_parts(out.as_ptr() as *const u8, out_bytes_len) };
-    user_out.copy_from(out_bytes);
+    if user_out.copy_from(out_bytes) != out_bytes_len {
+        return Err(SyscallError::Fault);
+    }
     Ok(out.len() as u64)
 }
 

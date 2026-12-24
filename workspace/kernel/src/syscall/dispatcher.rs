@@ -89,7 +89,7 @@ pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
     }
     let arg4 = frame.r10;
     let arg5 = frame.r8;
-    let _arg6 = frame.r9;
+    let arg6 = frame.r9;
 
     // Syscall tracing. The mask is checked first so the common (disabled)
     // path does not even take the scheduler lock to build a context.
@@ -149,19 +149,27 @@ pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
         }
     }
 
-    let result = match syscall_num {
+    let result = (|| -> Result<u64, SyscallError> {
+        match syscall_num {
         SYS_NULL => sys_null(),
         SYS_HANDLE_DUPLICATE => sys_handle_duplicate(arg1, arg2),
         SYS_HANDLE_CLOSE => sys_handle_close(arg1),
         SYS_HANDLE_WAIT => sys_handle_wait(arg1, arg2),
         SYS_HANDLE_GRANT => sys_handle_grant(arg1, arg2),
-        SYS_HANDLE_GRANT_TO => sys_handle_grant_to(arg1, arg2, arg3 as u32),
+        SYS_HANDLE_GRANT_TO => {
+            let rights = u32::try_from(arg3).map_err(|_| SyscallError::InvalidArgument)?;
+            sys_handle_grant_to(arg1, arg2, rights)
+        }
         SYS_HANDLE_REVOKE => sys_handle_revoke(arg1),
         SYS_HANDLE_INFO => sys_handle_info(arg1, arg2),
         SYS_HANDLE_WAIT_MANY => sys_handle_wait_many(arg1, arg2, arg3),
 
         // Memory management (block 100-199)
-        SYS_MMAP => super::mmap::sys_mmap(arg1, arg2, arg3 as u32, arg4 as u32, frame.r8, frame.r9),
+        SYS_MMAP => {
+            let prot = u32::try_from(arg3).map_err(|_| SyscallError::InvalidArgument)?;
+            let flags = u32::try_from(arg4).map_err(|_| SyscallError::InvalidArgument)?;
+            super::mmap::sys_mmap(arg1, arg2, prot, flags, arg5, arg6)
+        }
         SYS_MUNMAP => super::mmap::sys_munmap(arg1, arg2),
         SYS_BRK => super::mmap::sys_brk(arg1),
         SYS_MREMAP => super::mmap::sys_mremap(arg1, arg2, arg3, arg4),
@@ -180,7 +188,8 @@ pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_PROC_GETPPID => proc_sys::sys_getppid(),
         SYS_GETTID => proc_sys::sys_gettid(),
         SYS_PROC_WAITPID => {
-            super::wait::sys_waitpid(arg1 as i64, arg2, arg3 as u32).map(|pid| pid as u64)
+            let options = u32::try_from(arg3).map_err(|_| SyscallError::InvalidArgument)?;
+            super::wait::sys_waitpid(arg1 as i64, arg2, options).map(|pid| pid as u64)
         }
         SYS_PROC_WAIT => super::wait::sys_wait(arg1),
         SYS_PROC_EXECVE => sys_execve(frame, arg1, arg2, arg3),
@@ -232,17 +241,35 @@ pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_FUTEX_WAKE_OP => {
             super::futex::sys_futex_wake_op(arg1, arg2 as u32, arg3 as u32, arg4, frame.r8 as u32)
         }
-        SYS_KILL => super::signal::sys_kill(arg1 as i64, arg2 as u32),
-        SYS_SIGPROCMASK => sys_sigprocmask(arg1 as i32, arg2, arg3),
+        SYS_KILL => {
+            let signum = u32::try_from(arg2).map_err(|_| SyscallError::InvalidArgument)?;
+            super::signal::sys_kill(arg1 as i64, signum)
+        }
+        SYS_SIGPROCMASK => {
+            let how = i32::try_from(arg1).map_err(|_| SyscallError::InvalidArgument)?;
+            sys_sigprocmask(how, arg2, arg3)
+        }
         SYS_SIGACTION => super::signal::sys_sigaction(arg1, arg2, arg3),
         SYS_SIGALTSTACK => super::signal::sys_sigaltstack(arg1, arg2),
         SYS_SIGPENDING => super::signal::sys_sigpending(arg1),
         SYS_SIGSUSPEND => super::signal::sys_sigsuspend(arg1),
         SYS_SIGTIMEDWAIT => super::signal::sys_sigtimedwait(arg1, arg2, arg3),
-        SYS_SIGQUEUE => super::signal::sys_sigqueue(arg1 as i64, arg2 as u32, arg3),
-        SYS_KILLPG => super::signal::sys_killpg(arg1, arg2 as u32),
-        SYS_GETITIMER => super::signal::sys_getitimer(arg1 as u32, arg2),
-        SYS_SETITIMER => super::signal::sys_setitimer(arg1 as u32, arg2, arg3),
+        SYS_SIGQUEUE => {
+            let signum = u32::try_from(arg2).map_err(|_| SyscallError::InvalidArgument)?;
+            super::signal::sys_sigqueue(arg1 as i64, signum, arg3)
+        }
+        SYS_KILLPG => {
+            let signum = u32::try_from(arg2).map_err(|_| SyscallError::InvalidArgument)?;
+            super::signal::sys_killpg(arg1, signum)
+        }
+        SYS_GETITIMER => {
+            let which = u32::try_from(arg1).map_err(|_| SyscallError::InvalidArgument)?;
+            super::signal::sys_getitimer(which, arg2)
+        }
+        SYS_SETITIMER => {
+            let which = u32::try_from(arg1).map_err(|_| SyscallError::InvalidArgument)?;
+            super::signal::sys_setitimer(which, arg2, arg3)
+        }
 
         // IPC port syscalls ================================================
         SYS_IPC_CREATE_PORT => ipc_port::sys_ipc_create_port(arg1),
@@ -339,9 +366,15 @@ pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
 
         // VFS syscalls (440-455)  ========================================
         SYS_CHDIR => crate::vfs::sys_chdir(arg1, arg2),
-        SYS_FCHDIR => crate::vfs::sys_fchdir(arg1 as u32),
+        SYS_FCHDIR => {
+            let fd = fd32(arg1)?;
+            crate::vfs::sys_fchdir(fd)
+        }
         SYS_GETCWD => crate::vfs::sys_getcwd(arg1, arg2),
-        SYS_IOCTL => crate::vfs::sys_ioctl(arg1 as u32, arg2, arg3),
+        SYS_IOCTL => {
+            let fd = fd32(arg1)?;
+            crate::vfs::sys_ioctl(fd, arg2, arg3)
+        }
         SYS_UMASK => crate::vfs::sys_umask(arg1),
         SYS_UNLINK => crate::vfs::sys_unlink(arg1, arg2),
         SYS_RMDIR => crate::vfs::sys_rmdir(arg1, arg2),
@@ -351,18 +384,78 @@ pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_SYMLINK => crate::vfs::sys_symlink(arg1, arg2, arg3, arg4),
         SYS_READLINK => crate::vfs::sys_readlink(arg1, arg2, arg3, arg4),
         SYS_CHMOD => crate::vfs::sys_chmod(arg1, arg2, arg3),
-        SYS_FCHMOD => crate::vfs::sys_fchmod(arg1 as u32, arg2),
+        SYS_FCHMOD => {
+            let fd = fd32(arg1)?;
+            crate::vfs::sys_fchmod(fd, arg2)
+        }
         SYS_TRUNCATE => crate::vfs::sys_truncate(arg1, arg2, arg3),
-        SYS_FTRUNCATE => crate::vfs::sys_ftruncate(arg1 as u32, arg2),
-        SYS_PREAD => crate::vfs::sys_pread(arg1 as u32, arg2, arg3, arg4),
-        SYS_PWRITE => crate::vfs::sys_pwrite(arg1 as u32, arg2, arg3, arg4),
+        SYS_FTRUNCATE => {
+            let fd = fd32(arg1)?;
+            crate::vfs::sys_ftruncate(fd, arg2)
+        }
+        SYS_PREAD => {
+            let fd = fd32(arg1)?;
+            crate::vfs::sys_pread(fd, arg2, arg3, arg4)
+        }
+        SYS_PWRITE => {
+            let fd = fd32(arg1)?;
+            crate::vfs::sys_pwrite(fd, arg2, arg3, arg4)
+        }
+        SYS_FSYNC => {
+            let fd = fd32(arg1)?;
+            crate::vfs::sys_fsync(fd)
+        }
+        SYS_FDATASYNC => {
+            let fd = fd32(arg1)?;
+            crate::vfs::sys_fdatasync(fd)
+        }
         SYS_POLL => super::poll::sys_poll(arg1, arg2, arg3),
-        SYS_PPOLL => super::poll::sys_poll(arg1, arg2, 0),
+        SYS_PPOLL => super::poll::sys_ppoll(arg1, arg2, arg3),
 
         // *at() syscalls : FD-relative path resolution ======================
         SYS_OPENAT => crate::vfs::sys_openat(arg1, arg2, arg3, arg4),
-        SYS_FSTATAT => crate::vfs::sys_fstatat(arg1, arg2, arg3, arg5),
-        SYS_FACCESSAT => crate::vfs::sys_faccessat(arg1, arg2, arg3, arg4, frame.r8),
+        SYS_FSTATAT => crate::vfs::sys_fstatat(arg1, arg2, arg3, arg4),
+        SYS_UNLINKAT => {
+            if arg1 != crate::syscall::numbers::AT_FDCWD as u64 {
+                Err(SyscallError::NotSupported)
+            } else {
+                // Accept the Linux AT_REMOVEDIR bit (0x200) and the native
+                // UnlinkFlags::REMOVEDIR constant.
+                let removedir =
+                    0x200u64 | strat9_abi::flag::UnlinkFlags::REMOVEDIR.bits() as u64;
+                if arg4 == 0 {
+                    crate::vfs::sys_unlink(arg2, arg3)
+                } else if arg4 & !removedir == 0 && arg4 & removedir != 0 {
+                    crate::vfs::sys_rmdir(arg2, arg3)
+                } else {
+                    Err(SyscallError::InvalidArgument)
+                }
+            }
+        }
+        SYS_RENAMEAT => {
+            if arg1 != crate::syscall::numbers::AT_FDCWD as u64
+                || arg4 != crate::syscall::numbers::AT_FDCWD as u64
+            {
+                Err(SyscallError::NotSupported)
+            } else {
+                crate::vfs::sys_rename(arg2, arg3, arg5, arg6)
+            }
+        }
+        SYS_MKDIRAT => {
+            if arg1 != crate::syscall::numbers::AT_FDCWD as u64 {
+                Err(SyscallError::NotSupported)
+            } else {
+                crate::vfs::sys_mkdir(arg2, arg3, arg4)
+            }
+        }
+        SYS_READLINKAT => {
+            if arg1 != crate::syscall::numbers::AT_FDCWD as u64 {
+                Err(SyscallError::NotSupported)
+            } else {
+                crate::vfs::sys_readlink(arg2, arg3, arg4, arg5)
+            }
+        }
+        SYS_FACCESSAT => crate::vfs::sys_faccessat(arg1, arg2, arg3, arg4, arg5),
         SYS_UTIMENSAT => crate::vfs::sys_utimensat(arg1, arg2, arg3, arg4),
 
         // Network syscalls (470-489) ========================================
@@ -475,13 +568,21 @@ pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_VOLUME_READ => volume::sys_volume_read(arg1, arg2, arg3, arg4),
         SYS_VOLUME_WRITE => volume::sys_volume_write(arg1, arg2, arg3, arg4),
         SYS_VOLUME_INFO => volume::sys_volume_info(arg1),
-        SYS_CLOCK_GETTIME => super::time::sys_clock_gettime(arg1 as u32, arg2),
+        SYS_CLOCK_GETTIME => {
+            let clock_id = u32::try_from(arg1).map_err(|_| SyscallError::InvalidArgument)?;
+            super::time::sys_clock_gettime(clock_id, arg2)
+        }
         SYS_NANOSLEEP => super::time::sys_nanosleep(arg1, arg2),
         SYS_CLOCK_NANOSLEEP => {
-            super::time::sys_clock_nanosleep(arg1 as u32, arg2 as i32, arg3, arg4)
+            let clock_id = u32::try_from(arg1).map_err(|_| SyscallError::InvalidArgument)?;
+            let flags = i32::try_from(arg2).map_err(|_| SyscallError::InvalidArgument)?;
+            super::time::sys_clock_nanosleep(clock_id, flags, arg3, arg4)
         }
         SYS_DEBUG_LOG => debug::sys_debug_log(arg1, arg2),
-        SYS_GETRANDOM => super::random::sys_getrandom(arg1, arg2 as usize, arg3 as u32),
+        SYS_GETRANDOM => {
+            let flags = u32::try_from(arg3).map_err(|_| SyscallError::InvalidArgument)?;
+            super::random::sys_getrandom(arg1, arg2 as usize, flags)
+        }
         SYS_TRACE_CTL => trace::sys_trace_ctl(arg1, arg2),
         SYS_TRACE_READ => trace::sys_trace_read(arg1, arg2, arg3),
         SYS_SET_ROBUST_LIST => super::robust_list::sys_set_robust_list(arg1, arg2 as usize),
@@ -517,7 +618,8 @@ pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
             log::warn!("Unknown syscall: {} (0x{:x})", syscall_num, syscall_num);
             Err(SyscallError::NotImplemented)
         }
-    };
+        }
+    })();
     //=============================================================================================================================
 
     if crate::trace::enabled(crate::trace::category::SYSCALL_EXIT) {
@@ -587,6 +689,13 @@ pub extern "C" fn dispatch(frame: &mut SyscallFrame) -> u64 {
 // ============================================================
 // Syscall handlers
 // ============================================================
+
+/// Narrow a file-descriptor syscall argument without silently aliasing a
+/// different (valid) descriptor through truncation.
+#[inline]
+fn fd32(fd: u64) -> Result<u32, SyscallError> {
+    u32::try_from(fd).map_err(|_| SyscallError::BadHandle)
+}
 
 /// SYS_NULL (0): Ping/test syscall. Returns magic value 0x57A79 ("STRAT9").
 fn sys_null() -> Result<u64, SyscallError> {
@@ -675,8 +784,9 @@ fn sys_handle_duplicate(handle: u64, rights: u64) -> Result<u64, SyscallError> {
             strat9_abi::ipc_v2::RIGHT_DUPLICATE,
         ) {
             Ok(_) => {
+                let rights = u32::try_from(rights).map_err(|_| SyscallError::InvalidArgument)?;
                 let dup =
-                    table.duplicate(strat9_abi::ipc_v2::Handle::from_raw(handle), rights as u32)?;
+                    table.duplicate(strat9_abi::ipc_v2::Handle::from_raw(handle), rights)?;
                 return Ok(dup.raw());
             }
             Err(SyscallError::BadHandle) => {}
@@ -812,8 +922,12 @@ fn wait_for_ready<T>(
     };
 
     loop {
-        if let Ok(ready) = probe() {
-            return Ok(ready);
+        match probe() {
+            Ok(ready) => return Ok(ready),
+            Err(SyscallError::Again) => {}
+            // Any other error (bad handle, permission denied, I/O fault) is
+            // final: retrying until timeout/forever would turn it into a hang.
+            Err(error) => return Err(error),
         }
 
         if crate::process::has_pending_signals() {
@@ -886,7 +1000,9 @@ fn sys_handle_wait_many(list_ptr: u64, count: u64, timeout_ns: u64) -> Result<u6
     let list = UserSliceReadWrite::new(list_ptr, byte_len)?;
 
     let mut raw = alloc::vec![0u8; byte_len];
-    list.copy_to(&mut raw);
+    if list.copy_to(&mut raw) != byte_len {
+        return Err(SyscallError::Fault);
+    }
     let mut sources = alloc::vec::Vec::with_capacity(count as usize);
     for entry in raw.chunks_exact(WAIT_SOURCE_SIZE) {
         sources.push(wait_source_from_bytes(entry));
@@ -895,17 +1011,22 @@ fn sys_handle_wait_many(list_ptr: u64, count: u64, timeout_ns: u64) -> Result<u6
     let check_ready = || -> Result<usize, SyscallError> {
         for (i, source) in sources.iter().enumerate() {
             let revents = match source.kind {
-                WAIT_SOURCE_HANDLE => match poll_handle_events(source.id) {
-                    Ok(events) => events,
-                    // A port/channel whose owner died is a hangup, not a
-                    // failure of the whole wait: let the caller drop it.
-                    Err(SyscallError::BadHandle | SyscallError::Pipe)
-                        if source.events & WAIT_EVENT_HANGUP != 0 =>
-                    {
-                        HANDLE_EVENT_HANGUP
+                WAIT_SOURCE_HANDLE => {
+                    // SYS_HANDLE_WAIT enforces the silo capability policy;
+                    // this batched path must enforce the same boundary.
+                    crate::silo::enforce_cap_for_current_task(source.id)?;
+                    match poll_handle_events(source.id) {
+                        Ok(events) => events,
+                        // A port/channel whose owner died is a hangup, not a
+                        // failure of the whole wait: let the caller drop it.
+                        Err(SyscallError::BadHandle | SyscallError::Pipe)
+                            if source.events & WAIT_EVENT_HANGUP != 0 =>
+                        {
+                            HANDLE_EVENT_HANGUP
+                        }
+                        Err(error) => return Err(error),
                     }
-                    Err(error) => return Err(error),
-                },
+                }
                 WAIT_SOURCE_FD => {
                     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
                     let fd = u32::try_from(source.id).map_err(|_| SyscallError::InvalidArgument)?;
@@ -924,11 +1045,14 @@ fn sys_handle_wait_many(list_ptr: u64, count: u64, timeout_ns: u64) -> Result<u6
             } & (source.events as u64);
             if revents != 0 {
                 // revents is the last field of the 24-byte entry.
-                let out = UserSliceWrite::new(
-                    list_ptr + (i * WAIT_SOURCE_SIZE + WAIT_SOURCE_SIZE - 8) as u64,
-                    core::mem::size_of::<u64>(),
-                )?;
-                out.copy_from(&revents.to_le_bytes());
+                let out_addr = list_ptr
+                    .checked_add((i * WAIT_SOURCE_SIZE + WAIT_SOURCE_SIZE - 8) as u64)
+                    .ok_or(SyscallError::Fault)?;
+                let out = UserSliceWrite::new(out_addr, core::mem::size_of::<u64>())?;
+                let bytes = revents.to_le_bytes();
+                if out.copy_from(&bytes) != bytes.len() {
+                    return Err(SyscallError::Fault);
+                }
                 return Ok(i);
             }
         }
@@ -1105,7 +1229,9 @@ fn sys_handle_info(handle: u64, out_ptr: u64) -> Result<u64, SyscallError> {
                     core::mem::size_of::<HandleInfoAbi>(),
                 )
             };
-            user.copy_from(bytes);
+            if user.copy_from(bytes) != bytes.len() {
+                return Err(SyscallError::Fault);
+            }
             return Ok(0);
         }
         Err(SyscallError::BadHandle) => {}
@@ -1132,7 +1258,9 @@ fn sys_handle_info(handle: u64, out_ptr: u64) -> Result<u64, SyscallError> {
             core::mem::size_of::<HandleInfoAbi>(),
         )
     };
-    user.copy_from(bytes);
+    if user.copy_from(bytes) != bytes.len() {
+        return Err(SyscallError::Fault);
+    }
     Ok(0)
 }
 
@@ -1163,31 +1291,48 @@ fn sys_sigprocmask(how: i32, set_ptr: u64, oldset_ptr: u64) -> Result<u64, Sysca
     const SIG_UNBLOCK: i32 = 1;
     const SIG_SETMASK: i32 = 2;
 
+    if !matches!(how, SIG_BLOCK | SIG_UNBLOCK | SIG_SETMASK) {
+        return Err(SyscallError::InvalidArgument);
+    }
+
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
 
     let blocked = &task.blocked_signals;
 
-    if oldset_ptr != 0 {
-        let old_mask = blocked.get_mask();
-        let user = UserSliceWrite::new(oldset_ptr, 8)?;
-        user.copy_from(&old_mask.to_ne_bytes());
-    }
-
-    if set_ptr != 0 {
+    // Validate both user buffers before mutating the signal mask.
+    let old_out = if oldset_ptr != 0 {
+        Some(UserSliceWrite::new(oldset_ptr, 8)?)
+    } else {
+        None
+    };
+    let new_mask = if set_ptr != 0 {
         let user = UserSliceRead::new(set_ptr, 8)?;
         let mut buf = [0u8; 8];
-        user.copy_to(&mut buf);
-        let new_mask = u64::from_ne_bytes(buf);
+        if user.copy_to(&mut buf) != buf.len() {
+            return Err(SyscallError::Fault);
+        }
+        Some(u64::from_ne_bytes(buf))
+    } else {
+        None
+    };
 
-        let old_mask = blocked.get_mask();
+    let old_mask = blocked.get_mask();
+
+    if let Some(new_mask) = new_mask {
         let updated_mask = match how {
             SIG_BLOCK => old_mask | new_mask,
             SIG_UNBLOCK => old_mask & !new_mask,
             SIG_SETMASK => new_mask,
-            _ => return Err(SyscallError::InvalidArgument),
+            _ => unreachable!(),
         };
-
         blocked.set_mask(updated_mask);
+    }
+
+    if let Some(user) = old_out {
+        let bytes = old_mask.to_ne_bytes();
+        if user.copy_from(&bytes) != bytes.len() {
+            return Err(SyscallError::Fault);
+        }
     }
 
     Ok(0)
@@ -1223,13 +1368,15 @@ fn sys_uname(uts_ptr: u64) -> Result<u64, SyscallError> {
     );
 
     let user = UserSliceWrite::new(uts_ptr, UTS_TOTAL_LEN)?;
-    user.copy_from(&uts);
+    if user.copy_from(&uts) != UTS_TOTAL_LEN {
+        return Err(SyscallError::Fault);
+    }
     Ok(0)
 }
 
 /// SYS_WRITE (404): Write bytes to a file descriptor.
 fn sys_write(fd: u64, buf_ptr: u64, buf_len: u64) -> Result<u64, SyscallError> {
-    crate::vfs::sys_write(fd as u32, buf_ptr, buf_len)
+    crate::vfs::sys_write(fd32(fd)?, buf_ptr, buf_len)
 }
 
 /// SYS_OPEN (403): Open a path from the minimal in-kernel namespace.
@@ -1239,22 +1386,23 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> Result<u64, SyscallErro
 
 /// SYS_READ (405): Read bytes from a handle.
 fn sys_read(fd: u64, buf_ptr: u64, buf_len: u64) -> Result<u64, SyscallError> {
-    crate::vfs::sys_read(fd as u32, buf_ptr, buf_len)
+    crate::vfs::sys_read(fd32(fd)?, buf_ptr, buf_len)
 }
 
 /// SYS_CLOSE (406): Close a handle (fd).
 fn sys_close(fd: u64) -> Result<u64, SyscallError> {
-    crate::vfs::sys_close(fd as u32)
+    crate::vfs::sys_close(fd32(fd)?)
 }
 
 /// SYS_LSEEK (407): Seek in a file.
 fn sys_lseek(fd: u64, offset: u64, whence: u64) -> Result<u64, SyscallError> {
-    crate::vfs::sys_lseek(fd as u32, offset as i64, whence as u32)
+    let whence = u32::try_from(whence).map_err(|_| SyscallError::InvalidArgument)?;
+    crate::vfs::sys_lseek(fd32(fd)?, offset as i64, whence)
 }
 
 /// SYS_FSTAT (408): Get metadata of an open file.
 fn sys_fstat(fd: u64, stat_ptr: u64) -> Result<u64, SyscallError> {
-    crate::vfs::sys_fstat(fd as u32, stat_ptr)
+    crate::vfs::sys_fstat(fd32(fd)?, stat_ptr)
 }
 
 /// SYS_STAT (409): Get metadata by path.
@@ -1262,9 +1410,54 @@ fn sys_stat(path_ptr: u64, path_len: u64, stat_ptr: u64) -> Result<u64, SyscallE
     crate::vfs::sys_stat(path_ptr, path_len, stat_ptr)
 }
 
-/// SYS_GETDENTS (430): Read directory entries.
+/// SYS_GETDENTS (430): Read directory entries, advancing the directory fd's
+/// byte offset so repeated calls stream entries and eventually return 0.
 fn sys_getdents(fd: u64, buf_ptr: u64, buf_len: u64) -> Result<u64, SyscallError> {
-    crate::vfs::sys_getdents(fd as u32, buf_ptr, buf_len)
+    let fd = fd32(fd)?;
+    if buf_len == 0 {
+        return Ok(0);
+    }
+    let buf_size = usize::try_from(buf_len).map_err(|_| SyscallError::InvalidArgument)?;
+    let entries = crate::vfs::getdents(fd)?;
+    let start = crate::vfs::tell(fd)?;
+    let mut stream_pos = 0u64;
+    let mut out_off = 0usize;
+    let mut new_offset = start;
+    for entry in &entries {
+        let name_bytes = entry.name.as_bytes();
+        let name_len = core::cmp::min(name_bytes.len(), 255);
+        let entry_size = 12 + name_len + 1;
+        let entry_start = stream_pos;
+        stream_pos = stream_pos
+            .checked_add(entry_size as u64)
+            .ok_or(SyscallError::InvalidArgument)?;
+        if entry_start < start {
+            continue;
+        }
+        if out_off + entry_size > buf_size {
+            break;
+        }
+        let mut kbuf = [0u8; 268];
+        kbuf[0..8].copy_from_slice(&entry.ino.to_le_bytes());
+        kbuf[8] = entry.file_type;
+        kbuf[9..11].copy_from_slice(&(name_len as u16).to_le_bytes());
+        kbuf[11] = 0;
+        kbuf[12..12 + name_len].copy_from_slice(&name_bytes[..name_len]);
+        kbuf[12 + name_len] = 0;
+        let addr = buf_ptr
+            .checked_add(out_off as u64)
+            .ok_or(SyscallError::Fault)?;
+        let user = crate::memory::UserSliceWrite::new(addr, entry_size)?;
+        if user.copy_from(&kbuf[..entry_size]) != entry_size {
+            return Err(SyscallError::Fault);
+        }
+        out_off += entry_size;
+        new_offset = stream_pos;
+    }
+    if new_offset > start {
+        crate::vfs::seek(fd, new_offset)?;
+    }
+    Ok(out_off as u64)
 }
 
 /// SYS_PIPE (431): Create a pipe pair.
@@ -1274,10 +1467,10 @@ fn sys_pipe(fds_ptr: u64) -> Result<u64, SyscallError> {
 
 /// SYS_DUP (432): Duplicate a file descriptor.
 fn sys_dup(old_fd: u64) -> Result<u64, SyscallError> {
-    crate::vfs::sys_dup(old_fd as u32)
+    crate::vfs::sys_dup(fd32(old_fd)?)
 }
 
 /// SYS_DUP2 (433): Duplicate fd to a specific number.
 fn sys_dup2(old_fd: u64, new_fd: u64) -> Result<u64, SyscallError> {
-    crate::vfs::sys_dup2(old_fd as u32, new_fd as u32)
+    crate::vfs::sys_dup2(fd32(old_fd)?, fd32(new_fd)?)
 }

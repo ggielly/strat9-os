@@ -3575,8 +3575,8 @@ pub fn epoll_pwait(epfd: i32, events: usize, maxevents: usize, timeout_ms: i32) 
 
 // ── fstat / statx ────────────────────────────────────────────────────────
 
-/// Size of the kernel's `FileStat` (the `SYS_FSTAT` ABI).
-const FILESTAT_SIZE: usize = 112;
+/// Size of Linux x86_64 `struct stat`.
+const LINUX_STAT_SIZE: usize = 144;
 /// Size of Linux `struct statx`.
 const STATX_SIZE: usize = 256;
 /// `STATX_BASIC_STATS`: the fields musl converts out of statx.
@@ -3584,20 +3584,19 @@ const STATX_BASIC_STATS: u32 = 0x7ff;
 /// `AT_EMPTY_PATH`: operate on the fd itself.
 const AT_EMPTY_PATH: u32 = 0x1000;
 
-/// Fill a `SYS_FSTAT` buffer for a socket.
-///
-/// The kernel's `FileStat` puts `st_mode` at offset 16, while musl's
-/// x86_64 `struct stat` (the buffer `fstat` passes when its build has no
-/// `fstatat`) expects it at offset 24. Both are written so `S_ISSOCK` is
-/// true either way; the overlapping fields are harmless.
-fn stat_socket(out: &mut [u8; FILESTAT_SIZE]) {
-    *out = [0; FILESTAT_SIZE];
-    out[8..16].copy_from_slice(&1u64.to_ne_bytes()); // FileStat st_ino
-    out[16..20].copy_from_slice(&0o140777u32.to_ne_bytes()); // FileStat S_IFSOCK|0777
-    out[20..24].copy_from_slice(&1u32.to_ne_bytes()); // FileStat st_nlink
-    out[24..28].copy_from_slice(&0o140777u32.to_ne_bytes()); // musl st_mode
-    out[48..56].copy_from_slice(&4096u64.to_ne_bytes()); // FileStat st_blksize
-    out[56..64].copy_from_slice(&4096u64.to_ne_bytes()); // musl st_blksize
+/// Fill a Linux x86_64 `struct stat` for a socket.
+fn stat_socket(out: &mut [u8; LINUX_STAT_SIZE]) {
+    *out = [0; LINUX_STAT_SIZE];
+    out[0..8].copy_from_slice(&0u64.to_ne_bytes()); // st_dev
+    out[8..16].copy_from_slice(&1u64.to_ne_bytes()); // st_ino
+    out[16..24].copy_from_slice(&1u64.to_ne_bytes()); // st_nlink
+    out[24..28].copy_from_slice(&0o140777u32.to_ne_bytes()); // st_mode (S_IFSOCK|0777)
+    out[28..32].copy_from_slice(&0u32.to_ne_bytes()); // st_uid
+    out[32..36].copy_from_slice(&0u32.to_ne_bytes()); // st_gid
+    out[40..48].copy_from_slice(&0u64.to_ne_bytes()); // st_rdev
+    out[48..56].copy_from_slice(&0u64.to_ne_bytes()); // st_size
+    out[56..64].copy_from_slice(&4096u64.to_ne_bytes()); // st_blksize
+    out[64..72].copy_from_slice(&0u64.to_ne_bytes()); // st_blocks
 }
 
 /// Fill a Linux `struct statx` for a socket.
@@ -3623,10 +3622,10 @@ pub fn fstat(fd: i32, stat_ptr: usize) -> Option<i64> {
     if stat_ptr == 0 {
         return Some(-EFAULT);
     }
-    let mut buf = [0u8; FILESTAT_SIZE];
+    let mut buf = [0u8; LINUX_STAT_SIZE];
     stat_socket(&mut buf);
     // SAFETY: caller-provided stat buffer, as for the kernel syscall.
-    unsafe { ptr::copy_nonoverlapping(buf.as_ptr(), stat_ptr as *mut u8, FILESTAT_SIZE) };
+    unsafe { ptr::copy_nonoverlapping(buf.as_ptr(), stat_ptr as *mut u8, LINUX_STAT_SIZE) };
     Some(0)
 }
 
@@ -3925,18 +3924,13 @@ mod tests {
 
     #[test]
     fn fstat_reports_socket() {
-        let mut buf = [0u8; FILESTAT_SIZE];
+        let mut buf = [0u8; LINUX_STAT_SIZE];
         stat_socket(&mut buf);
-        // Kernel FileStat layout.
-        let mode = u32::from_ne_bytes(buf[16..20].try_into().unwrap());
-        assert_eq!(mode & 0o170000, 0o140000); // S_IFSOCK
-        let nlink = u32::from_ne_bytes(buf[20..24].try_into().unwrap());
-        assert_eq!(nlink, 1);
-        let blksize = u64::from_ne_bytes(buf[48..56].try_into().unwrap());
-        assert_eq!(blksize, 4096);
         // musl x86_64 struct stat layout.
         let mode = u32::from_ne_bytes(buf[24..28].try_into().unwrap());
-        assert_eq!(mode & 0o170000, 0o140000);
+        assert_eq!(mode & 0o170000, 0o140000); // S_IFSOCK
+        let nlink = u64::from_ne_bytes(buf[16..24].try_into().unwrap());
+        assert_eq!(nlink, 1);
         let blksize = u64::from_ne_bytes(buf[56..64].try_into().unwrap());
         assert_eq!(blksize, 4096);
     }

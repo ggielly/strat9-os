@@ -65,6 +65,9 @@ pub fn sys_ipc_ring_map(ring_handle: u64, out_ptr: u64) -> Result<u64, SyscallEr
     }
 
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    // Validate the output pointer before creating the mapping; an EFAULT
+    // must not leak a shared ring mapping into the caller.
+    let out = UserSliceWrite::new(out_ptr, core::mem::size_of::<u64>())?;
     let caps = unsafe { &*task.process.capabilities.get() };
     let required = CapPermissions {
         read: true,
@@ -113,7 +116,9 @@ pub fn sys_ipc_ring_map(ring_handle: u64, out_ptr: u64) -> Result<u64, SyscallEr
         )
         .map_err(|_| SyscallError::OutOfMemory)?;
 
-    let out = UserSliceWrite::new(out_ptr, core::mem::size_of::<u64>())?;
-    out.copy_from(&base.to_ne_bytes());
+    let bytes = base.to_ne_bytes();
+    if out.copy_from(&bytes) != bytes.len() {
+        return Err(SyscallError::Fault);
+    }
     Ok(map_size)
 }

@@ -76,6 +76,21 @@ fn domain_from_handle(
     handle: u64,
     required: DmaRights,
 ) -> Result<Arc<iommu::Domain>, SyscallError> {
+    let needs_write = required.map || required.unmap || required.irq;
+    domain_from_handle_impl(handle, required, needs_write)
+}
+
+/// Resolve an `IommuDomain` capability for a mutating control operation
+/// (destroy/quiesce/policy), which requires write permission on the handle.
+fn domain_from_handle_control(handle: u64) -> Result<Arc<iommu::Domain>, SyscallError> {
+    domain_from_handle_impl(handle, DmaRights::none(), true)
+}
+
+fn domain_from_handle_impl(
+    handle: u64,
+    required: DmaRights,
+    require_write: bool,
+) -> Result<Arc<iommu::Domain>, SyscallError> {
     silo::enforce_cap_for_current_task(handle)?;
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     // SAFETY: the table is internally synchronized; a shared reference is
@@ -86,6 +101,9 @@ fn domain_from_handle(
         .ok_or(SyscallError::BadHandle)?;
     if cap.resource_type != ResourceType::IommuDomain {
         return Err(SyscallError::BadHandle);
+    }
+    if !cap.permissions.read || (require_write && !cap.permissions.write) {
+        return Err(SyscallError::PermissionDenied);
     }
     if !cap.dma.contains(required) {
         return Err(SyscallError::PermissionDenied);
@@ -140,7 +158,9 @@ fn write_array<T: Copy>(ptr: u64, entries: &[T]) -> Result<(), SyscallError> {
     let slice = UserSliceWrite::new(ptr, bytes)?;
     // SAFETY: the slice covers a valid `&[T]`.
     let raw = unsafe { core::slice::from_raw_parts(entries.as_ptr() as *const u8, bytes) };
-    slice.copy_from(raw);
+    if slice.copy_from(raw) != bytes {
+        return Err(SyscallError::Fault);
+    }
     Ok(())
 }
 
@@ -153,7 +173,9 @@ fn write_struct<T: Copy>(ptr: u64, value: &T) -> Result<(), SyscallError> {
     let bytes = unsafe {
         core::slice::from_raw_parts(value as *const T as *const u8, core::mem::size_of::<T>())
     };
-    slice.copy_from(bytes);
+    if slice.copy_from(bytes) != bytes.len() {
+        return Err(SyscallError::Fault);
+    }
     Ok(())
 }
 
@@ -260,7 +282,7 @@ pub fn sys_iommu_domain_create(sbdf_raw: u64) -> Result<u64, SyscallError> {
 /// SYS_IOMMU_DOMAIN_DESTROY (522): revoke all mappings of a domain.
 pub fn sys_iommu_domain_destroy(handle: u64) -> Result<u64, SyscallError> {
     require_control()?;
-    let domain = domain_from_handle(handle, DmaRights::none())?;
+    let domain = domain_from_handle_control(handle)?;
     if iommu::teardown(domain.id()) {
         Ok(0)
     } else {
@@ -370,6 +392,12 @@ pub fn sys_pci_msi_alloc(sbdf_raw: u64, vector: u64, out_ptr: u64) -> Result<u64
         return Err(SyscallError::InvalidArgument);
     }
     let sbdf = Sbdf::from_u32(sbdf_raw as u32);
+    // Validate the output pointer before allocating an IRTE: EFAULT must not
+    // leak the interrupt allocation.
+    let out = UserSliceWrite::new(
+        out_ptr,
+        core::mem::size_of::<IommuMsi>(),
+    )?;
     let allocation = crate::arch::iommu::allocate_msi(sbdf, vector as u8).map_err(backend_error)?;
     let msi = IommuMsi {
         cookie: allocation.cookie,
@@ -378,7 +406,16 @@ pub fn sys_pci_msi_alloc(sbdf_raw: u64, vector: u64, out_ptr: u64) -> Result<u64
         data: allocation.data,
         reserved: 0,
     };
-    write_struct(out_ptr, &msi)?;
+    let bytes = unsafe {
+        core::slice::from_raw_parts(
+            &msi as *const IommuMsi as *const u8,
+            core::mem::size_of::<IommuMsi>(),
+        )
+    };
+    if out.copy_from(bytes) != bytes.len() {
+        let _ = crate::arch::iommu::free_msi(allocation.cookie);
+        return Err(SyscallError::Fault);
+    }
     Ok(0)
 }
 
@@ -395,6 +432,12 @@ pub fn sys_pci_msi_free(cookie: u64) -> Result<u64, SyscallError> {
 /// SYS_IOMMU_FAULT_NEXT (527): pop one fault record.
 pub fn sys_iommu_fault_next(out_ptr: u64) -> Result<u64, SyscallError> {
     require_control()?;
+    // Validate the output buffer before dequeuing: losing a fault record to
+    // EFAULT would hide the event from the next reader.
+    let out = UserSliceWrite::new(
+        out_ptr,
+        core::mem::size_of::<strat9_abi::iommu::IommuFault>(),
+    )?;
     let Some(fault) = iommu::next_fault() else {
         return Ok(0);
     };
@@ -413,14 +456,22 @@ pub fn sys_iommu_fault_next(out_ptr: u64) -> Result<u64, SyscallError> {
         prot: fault.access.bits() as u32,
         owner: fault.owner.unwrap_or(u32::MAX),
     };
-    write_struct(out_ptr, &abi)?;
+    let bytes = unsafe {
+        core::slice::from_raw_parts(
+            &abi as *const IommuFault as *const u8,
+            core::mem::size_of::<IommuFault>(),
+        )
+    };
+    if out.copy_from(bytes) != bytes.len() {
+        return Err(SyscallError::Fault);
+    }
     Ok(1)
 }
 
 /// SYS_IOMMU_DOMAIN_CTL (528): quiesce / resume / detach / policy.
 pub fn sys_iommu_domain_ctl(handle: u64, command: u64, argument: u64) -> Result<u64, SyscallError> {
     require_control()?;
-    let domain = domain_from_handle(handle, DmaRights::none())?;
+    let domain = domain_from_handle_control(handle)?;
     let id = domain.id();
     match command {
         0 => iommu::quiesce(id).map_err(map_error)?,
