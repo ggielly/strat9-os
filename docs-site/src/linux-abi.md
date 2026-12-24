@@ -42,7 +42,7 @@ Memory: `mmap` (anonymous and file-backed `MAP_PRIVATE`), `munmap`,
 
 Process and signals: `fork`, `vfork`, `clone` (fork-like and
 `CLONE_VM|CLONE_THREAD` pthreads), `clone3` (thread creation up to 88-byte
-args), `execve`, `exit`, `exit_group`, `wait4` (zeroed rusage), `getpid`,
+args), `execve`, `exit`, `exit_group`, `wait4` (zeroed rusage), `waitid` (siginfo_t), `getpid`,
 `gettid`, `getppid`,
 `getuid`, `geteuid`, `getgid`, `getegid`, `setuid`, `setgid`, `getpgrp`,
 `getpgid`, `setpgid`, `setsid`, `getsid`, `kill`, `tkill`, `tgkill`,
@@ -53,10 +53,13 @@ args), `execve`, `exit`, `exit_group`, `wait4` (zeroed rusage), `getpid`,
 `clock_gettime`, `clock_getres`, `clock_nanosleep`, `gettimeofday`,
 `getrandom`, `rseq` (register/unregister, initial CPU ids), `prctl` (no-op),
 `personality` (no-op), `getrlimit`, `setrlimit`, `prlimit64` (read-only),
-`time`, `sched_getaffinity`, `sched_setaffinity`.
+`time`, `getcpu`, `sched_getaffinity`, `sched_setaffinity`.
 
 Async I/O: `io_uring_setup` (425), `io_uring_enter` (426) and
-`io_uring_register` (427) with Linux x86_64 ring layouts.
+`io_uring_register` (427) with Linux x86_64 ring layouts, synchronous
+READ/WRITE/READV/WRITEV/FSYNC/CLOSE/POLL_ADD/SENDMSG/RECVMSG/SEND/RECV
+completions and queued TIMEOUT delivery (with `min_complete` waiting on the
+next timeout).
 Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream), `bind`, `connect`,
 `listen`, `accept`, `accept4`, `sendto`, `recvfrom`, `socketpair` (AF_UNIX
 stream, in-memory buffers), `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg`,
@@ -122,8 +125,10 @@ stream, in-memory buffers), `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg`,
   `NS_FLAG_IPC` no longer resolves endpoints bound by the host or another
   silo); the global VFS mount table is still shared by IPC port mount paths.
   `network`, `user`, `cgroup` and `time` are validated and carried in the silo
-  record, but full network-stack, uid/gid-map, cgroup and time namespace
-  isolation are not enforced.
+  record. A silo with `NS_FLAG_NET` fails closed for `/net` paths
+  (`ENETUNREACH`) until a per-namespace network backend exists; user/cgroup/
+  time namespace backends (uid/gid maps, nested cgroup trees, time offsets)
+  are not implemented yet.
 - **Silo cgroup controllers and seccomp**: OCI `linux.resources` maps
   `memory.limit`/`reservation`, `cpu.shares`/`quota`/`period` and
   `pids.limit` onto `SiloConfig` limits (kernel memory account, scheduler
@@ -133,13 +138,15 @@ stream, in-memory buffers), `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg`,
   `SILO_SET_LAUNCH`. The Linux dispatcher enforces allow (`0`), errno (`EPERM`,
   `1`) and kill (`SIGSYS`, `2`) actions; complex BPF filters are not
   interpreted.
-- **`io_uring`** is synchronous/basic: `io_uring_setup/enter/register`,
+- **`io_uring`** is synchronous for I/O opcodes: `io_uring_setup/enter/register`,
   Linux x86_64 SQ/CQ/SQE mappings via `IORING_OFF_*`, NOP/READ/WRITE/
-  READV/WRITEV/FSYNC/CLOSE completions, buffer/file registration. No SQPOLL/
-  IOPOLL, async workers, timeouts or advanced opcodes.
-- **Known remaining gaps**: `waitid`, `getcpu`, real network/user/cgroup/time
-  namespace backends, SCM_RIGHTS and full `AF_UNIX` pathname binding return
-  `ENOSYS`/remain unenforced.
+  READV/WRITEV/FSYNC/CLOSE/POLL_ADD/SENDMSG/RECVMSG/SEND/RECV completions,
+  queued TIMEOUT expiry (`-ETIME`) and buffer/file registration. No SQPOLL/
+  IOPOLL, async worker queue, linked timeouts or advanced opcodes such as
+  ACCEPT/CONNECT/OPENAT yet.
+- **Known remaining gaps**: real user/cgroup/time namespace backends and
+  network namespace backend (fail-closed `/net` only), full cgroup hierarchy,
+  BPF seccomp filters, SCM_RIGHTS and full `AF_UNIX` pathname binding.
 
 ## Container namespace (per silo)
 
@@ -215,8 +222,9 @@ normal `[[silos.strates]]` binary.
 - Kernel selftest (`linux-abi-test`): a Ring-3 task with `ProcessAbi::Linux`
   runs `getpid`, `socket`+`close`, `brk`, `uname` (checking the `Linux`
   utsname bytes), `getuid`, `rseq` register/busy/unregister, `statx`,
-  `openat2` (including `RESOLVE_BENEATH`), `io_uring_setup/enter/register`,
-  `socketpair` I/O, `epoll` wait,
+  `openat2` (including `RESOLVE_BENEATH`), `io_uring` setup/enter/register
+  with POLL_ADD/SENDMSG/RECVMSG/TIMEOUT, `getcpu`, `waitid`, `socketpair` I/O,
+  `epoll` wait,
   `sendmmsg`/`recvmmsg`,
   `clone(CLONE_VM|CLONE_THREAD)` and `clone3` thread creation, and
   `exit_group`. It runs in the selftest ISO after `fork-test` and logs

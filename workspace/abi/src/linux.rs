@@ -148,7 +148,9 @@ pub mod nr {
     pub const EPOLL_CREATE1: u64 = 291;
     pub const GETDENTS64: u64 = 217;
     pub const SET_TID_ADDRESS: u64 = 218;
+    pub const WAITID: u64 = 247;
     pub const CLOCK_GETTIME: u64 = 228;
+    pub const GETCPU: u64 = 309;
     pub const STATX: u64 = 332;
     pub const RSEQ: u64 = 334;
     pub const OPENAT2: u64 = 437;
@@ -1545,6 +1547,16 @@ mod tests {
                 .as_str(),
             "/net/udp/send/255.255.255.255/65535"
         );
+    }
+
+    #[test]
+    fn syscall_name_table_maps_common_calls() {
+        assert_eq!(syscall_number_by_name("read"), Some(0));
+        assert_eq!(syscall_number_by_name("write"), Some(1));
+        assert_eq!(syscall_number_by_name("waitid"), Some(247));
+        assert_eq!(syscall_number_by_name("getcpu"), Some(309));
+        assert_eq!(syscall_number_by_name("io_uring_setup"), Some(425));
+        assert_eq!(syscall_number_by_name("not_a_syscall"), None);
     }
 
     #[test]

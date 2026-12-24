@@ -733,6 +733,76 @@ pub fn fcntl_if_socket(fd: u64, cmd: u64, arg: u64) -> Option<Result<u64, Syscal
 }
 
 /// Linux `poll(2)` that also understands socket fds.
+/// Readiness mask for one fd, shared by `poll` and io_uring `POLL_ADD`.
+pub fn poll_fd_events(fd: u32, events: i16) -> i16 {
+    let Some(task) = current_task_clone() else {
+        return 0;
+    };
+    let socket_events = task
+        .process
+        .linux_sockets
+        .lock()
+        .get(fd)
+        .map(|slot| match slot.kind {
+            SocketKind::Stream => {
+                let mut r = 0i16;
+                if slot.state == SocketState::Listening && events & POLLIN != 0 {
+                    r |= POLLIN;
+                }
+                if slot.state == SocketState::Connected {
+                    if events & POLLIN != 0 {
+                        r |= POLLIN;
+                    }
+                    if events & POLLOUT != 0 {
+                        r |= POLLOUT;
+                    }
+                }
+                r
+            }
+            SocketKind::UnixStream => {
+                let mut r = 0i16;
+                if events & POLLIN != 0 {
+                    if let Some(reader) = slot.unix_read.as_ref() {
+                        if reader.buffered() != 0 || reader.is_eof() {
+                            r |= POLLIN;
+                        }
+                    }
+                }
+                if events & POLLOUT != 0 && slot.unix_write.is_some() {
+                    r |= POLLOUT;
+                }
+                r
+            }
+            SocketKind::Datagram => {
+                let mut r = 0i16;
+                if events & POLLIN != 0 {
+                    r |= POLLIN;
+                }
+                if events & POLLOUT != 0 && slot.real_fd.is_some() {
+                    r |= POLLOUT;
+                }
+                r
+            }
+        });
+    match socket_events {
+        Some(r) => r & events,
+        None => {
+            if task.process.fd_table.lock().contains(fd) {
+                let mut r = 0i16;
+                if events & POLLIN != 0 {
+                    r |= POLLIN;
+                }
+                if events & POLLOUT != 0 {
+                    r |= POLLOUT;
+                }
+                r
+            } else {
+                POLLNVAL
+            }
+        }
+    }
+}
+
 pub fn sys_poll(fds_ptr: u64, nfds: u64, _timeout_ms: u64) -> Result<u64, SyscallError> {
     if nfds == 0 {
         return Ok(0);
@@ -743,7 +813,6 @@ pub fn sys_poll(fds_ptr: u64, nfds: u64, _timeout_ms: u64) -> Result<u64, Syscal
     let n = nfds as usize;
     let byte_len = n * POLLFD_SIZE;
     let mut buf = UserSliceRead::new(fds_ptr, byte_len)?.read_to_vec()?;
-    let task = current_task_clone().ok_or(SyscallError::Fault)?;
     let mut ready_count = 0u64;
     for i in 0..n {
         let off = i * POLLFD_SIZE;
@@ -752,70 +821,7 @@ pub fn sys_poll(fds_ptr: u64, nfds: u64, _timeout_ms: u64) -> Result<u64, Syscal
         let revents = if fd < 0 {
             0i16
         } else {
-            let fd_u = fd as u32;
-            let socket_events = task
-                .process
-                .linux_sockets
-                .lock()
-                .get(fd_u)
-                .map(|slot| match slot.kind {
-                    SocketKind::Stream => {
-                        let mut r = 0i16;
-                        if slot.state == SocketState::Listening && events & POLLIN != 0 {
-                            r |= POLLIN;
-                        }
-                        if slot.state == SocketState::Connected {
-                            if events & POLLIN != 0 {
-                                r |= POLLIN;
-                            }
-                            if events & POLLOUT != 0 {
-                                r |= POLLOUT;
-                            }
-                        }
-                        r
-                    }
-                    SocketKind::UnixStream => {
-                        let mut r = 0i16;
-                        if events & POLLIN != 0 {
-                            if let Some(reader) = slot.unix_read.as_ref() {
-                                if reader.buffered() != 0 || reader.is_eof() {
-                                    r |= POLLIN;
-                                }
-                            }
-                        }
-                        if events & POLLOUT != 0 && slot.unix_write.is_some() {
-                            r |= POLLOUT;
-                        }
-                        r
-                    }
-                    SocketKind::Datagram => {
-                        let mut r = 0i16;
-                        if events & POLLIN != 0 {
-                            r |= POLLIN;
-                        }
-                        if events & POLLOUT != 0 && slot.real_fd.is_some() {
-                            r |= POLLOUT;
-                        }
-                        r
-                    }
-                });
-            match socket_events {
-                Some(r) => r & events,
-                None => {
-                    if task.process.fd_table.lock().contains(fd_u) {
-                        let mut r = 0i16;
-                        if events & POLLIN != 0 {
-                            r |= POLLIN;
-                        }
-                        if events & POLLOUT != 0 {
-                            r |= POLLOUT;
-                        }
-                        r
-                    } else {
-                        POLLNVAL
-                    }
-                }
-            }
+            poll_fd_events(fd as u32, events)
         };
         let rev = revents.to_le_bytes();
         buf[off + 6] = rev[0];

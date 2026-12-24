@@ -52,9 +52,17 @@ const IORING_OP_NOP: u8 = 0;
 const IORING_OP_READV: u8 = 1;
 const IORING_OP_WRITEV: u8 = 2;
 const IORING_OP_FSYNC: u8 = 3;
+const IORING_OP_POLL_ADD: u8 = 6;
+const IORING_OP_POLL_REMOVE: u8 = 7;
+const IORING_OP_SENDMSG: u8 = 9;
+const IORING_OP_RECVMSG: u8 = 10;
+const IORING_OP_TIMEOUT: u8 = 11;
+const IORING_OP_TIMEOUT_REMOVE: u8 = 12;
 const IORING_OP_CLOSE: u8 = 19;
 const IORING_OP_READ: u8 = 22;
 const IORING_OP_WRITE: u8 = 23;
+const IORING_OP_SEND: u8 = 26;
+const IORING_OP_RECV: u8 = 27;
 
 const IORING_REGISTER_BUFFERS: u32 = 0;
 const IORING_UNREGISTER_BUFFERS: u32 = 1;
@@ -246,6 +254,28 @@ fn do_rwv(sqe: &crate::async_io::ops::AsyncSqe, write: bool) -> i32 {
     total.min(i32::MAX as u64) as i32
 }
 
+fn sys_result(result: Result<u64, SyscallError>) -> i32 {
+    match result {
+        Ok(n) => n.min(i32::MAX as u64) as i32,
+        Err(e) => errno_i32(e),
+    }
+}
+
+fn parse_timeout_ns(ptr: u64) -> Result<u64, SyscallError> {
+    if ptr == 0 {
+        return Err(SyscallError::Fault);
+    }
+    let raw = UserSliceRead::new(ptr, 16)?.read_to_vec()?;
+    let sec = i64::from_le_bytes(raw[0..8].try_into().unwrap());
+    let nsec = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+        return Err(SyscallError::InvalidArgument);
+    }
+    Ok((sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(nsec as u64))
+}
+
 fn dispatch_one(sqe: &crate::async_io::ops::AsyncSqe) -> i32 {
     match sqe.opcode {
         IORING_OP_NOP => 0,
@@ -253,6 +283,37 @@ fn dispatch_one(sqe: &crate::async_io::ops::AsyncSqe) -> i32 {
         IORING_OP_WRITE => do_rw(sqe, true),
         IORING_OP_READV => do_rwv(sqe, false),
         IORING_OP_WRITEV => do_rwv(sqe, true),
+        IORING_OP_POLL_ADD => {
+            let events = (sqe.op_flags & 0xffff) as i16;
+            linux_socket::poll_fd_events(sqe.fd, events) as i32
+        }
+        IORING_OP_POLL_REMOVE | IORING_OP_TIMEOUT_REMOVE => 0,
+        IORING_OP_SENDMSG => sys_result(linux_socket::sys_sendmsg(
+            sqe.fd as u64,
+            sqe.addr,
+            sqe.op_flags as u64,
+        )),
+        IORING_OP_RECVMSG => sys_result(linux_socket::sys_recvmsg(
+            sqe.fd as u64,
+            sqe.addr,
+            sqe.op_flags as u64,
+        )),
+        IORING_OP_SEND => sys_result(linux_socket::sys_sendto(
+            sqe.fd as u64,
+            sqe.addr,
+            sqe.len as u64,
+            sqe.op_flags as u64,
+            0,
+            0,
+        )),
+        IORING_OP_RECV => sys_result(linux_socket::sys_recvfrom(
+            sqe.fd as u64,
+            sqe.addr,
+            sqe.len as u64,
+            sqe.op_flags as u64,
+            0,
+            0,
+        )),
         IORING_OP_FSYNC => match vfs::sys_fsync(sqe.fd) {
             Ok(_) => 0,
             Err(e) => errno_i32(e),
@@ -284,13 +345,15 @@ fn dispatch_one(sqe: &crate::async_io::ops::AsyncSqe) -> i32 {
 pub fn sys_enter(
     fd: u64,
     to_submit: u64,
-    _min_complete: u64,
+    min_complete: u64,
     _flags: u64,
     _sig: u64,
 ) -> Result<u64, SyscallError> {
+    const ETIME: i32 = -62;
     let fd = u32::try_from(fd).map_err(|_| SyscallError::BadHandle)?;
     let ring = lookup_ring(fd)?;
     let to_submit = u32::try_from(to_submit).unwrap_or(u32::MAX);
+    let min_complete = u32::try_from(min_complete).unwrap_or(u32::MAX);
 
     let sq_virt = ring.sq_virt();
     let cq_virt = ring.cq_virt();
@@ -303,6 +366,16 @@ pub fn sys_enter(
 
     let sq_mask = ring.entries - 1;
     let cq_mask = ring.cq_entries - 1;
+    let mut now = crate::syscall::time::current_time_ns();
+
+    // Deliver expired pending timeouts first.
+    for user_data in ring.take_expired_timeouts(now) {
+        if cq_tail.wrapping_sub(cq_head) < ring.cq_entries {
+            write_cqe(cq_virt, cq_tail & cq_mask, user_data, ETIME, 0);
+            cq_tail = cq_tail.wrapping_add(1);
+        }
+    }
+
     let available = sq_tail
         .wrapping_sub(sq_head)
         .min(to_submit)
@@ -316,14 +389,46 @@ pub fn sys_enter(
         // process; the index is masked to the ring geometry above.
         let sqe =
             unsafe { core::ptr::read_volatile(sqe_ptr as *const crate::async_io::ops::AsyncSqe) };
+        if sqe.opcode == IORING_OP_TIMEOUT {
+            let res = match parse_timeout_ns(sqe.addr) {
+                Ok(0) => ETIME,
+                Ok(ns) => {
+                    ring.add_timeout(sqe.user_data, now.saturating_add(ns));
+                    submitted += 1;
+                    continue;
+                }
+                Err(e) => errno_i32(e),
+            };
+            if cq_tail.wrapping_sub(cq_head) < ring.cq_entries {
+                write_cqe(cq_virt, cq_tail & cq_mask, sqe.user_data, res, 0);
+                cq_tail = cq_tail.wrapping_add(1);
+            }
+            submitted += 1;
+            continue;
+        }
         let res = dispatch_one(&sqe);
-        let in_flight = cq_tail.wrapping_sub(cq_head);
-        if in_flight < ring.cq_entries {
+        if cq_tail.wrapping_sub(cq_head) < ring.cq_entries {
             write_cqe(cq_virt, cq_tail & cq_mask, sqe.user_data, res, 0);
             cq_tail = cq_tail.wrapping_add(1);
         }
         submitted += 1;
     }
+
+    if min_complete > 0 && cq_tail.wrapping_sub(cq_head) < min_complete {
+        if let Some(deadline) = ring.next_timeout_deadline() {
+            while now < deadline && !crate::process::has_pending_signals() {
+                crate::process::yield_task();
+                now = crate::syscall::time::current_time_ns();
+            }
+            for user_data in ring.take_expired_timeouts(now) {
+                if cq_tail.wrapping_sub(cq_head) < ring.cq_entries {
+                    write_cqe(cq_virt, cq_tail & cq_mask, user_data, ETIME, 0);
+                    cq_tail = cq_tail.wrapping_add(1);
+                }
+            }
+        }
+    }
+
     if submitted != 0 {
         fence(Ordering::Release);
         write_u32_at(sq_virt, SQ_HEAD_OFF, sq_head.wrapping_add(submitted));

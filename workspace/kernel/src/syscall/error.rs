@@ -102,6 +102,8 @@ pub enum SyscallError {
     TooManyFiles = -24,
     #[error("Socket operation on non-socket")]
     NotASocket = -88,
+    #[error("Network is unreachable")]
+    NetworkUnreachable = -101,
     #[error("Transport endpoint is not connected")]
     NotConnected = -107,
     #[error("Connection refused")]
@@ -164,6 +166,7 @@ impl SyscallError {
             SyscallError::Canceled => "ECANCELED",
             SyscallError::TooManyFiles => "EMFILE",
             SyscallError::NotASocket => "ENOTSOCK",
+            SyscallError::NetworkUnreachable => "ENETUNREACH",
             SyscallError::NotConnected => "ENOTCONN",
             SyscallError::ConnectionRefused => "ECONNREFUSED",
         }

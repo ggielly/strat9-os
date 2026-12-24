@@ -81,6 +81,8 @@ pub struct LinuxIoUring {
     /// Mapping cap ids handed to mapped ring pages; their ownership refs
     /// keep the frames alive and release them on unmap/revoke.
     mapping_caps: SpinLock<Vec<crate::capability::CapId>>,
+    /// Pending `IORING_OP_TIMEOUT` entries as `(user_data, deadline_ns)`.
+    pending_timeouts: SpinLock<Vec<(u64, u64)>>,
 }
 
 fn write_u32(base: u64, off: u64, value: u32) {
@@ -168,6 +170,7 @@ impl LinuxIoUring {
             registered_buffers: SpinLock::new(Vec::new()),
             registered_files: SpinLock::new(Vec::new()),
             mapping_caps: SpinLock::new(Vec::new()),
+            pending_timeouts: SpinLock::new(Vec::new()),
         }))
     }
 
@@ -218,6 +221,34 @@ impl LinuxIoUring {
 
     pub fn note_mapping(&self, caps: Vec<crate::capability::CapId>) {
         self.mapping_caps.lock().extend(caps);
+    }
+
+    pub fn add_timeout(&self, user_data: u64, deadline_ns: u64) {
+        self.pending_timeouts.lock().push((user_data, deadline_ns));
+    }
+
+    /// Remove and return user_data of expired timeouts.
+    pub fn take_expired_timeouts(&self, now_ns: u64) -> Vec<u64> {
+        let mut pending = self.pending_timeouts.lock();
+        let mut expired = Vec::new();
+        let mut keep = Vec::new();
+        for (user_data, deadline) in pending.drain(..) {
+            if deadline <= now_ns {
+                expired.push(user_data);
+            } else {
+                keep.push((user_data, deadline));
+            }
+        }
+        *pending = keep;
+        expired
+    }
+
+    pub fn next_timeout_deadline(&self) -> Option<u64> {
+        self.pending_timeouts
+            .lock()
+            .iter()
+            .map(|(_, deadline)| *deadline)
+            .min()
     }
 }
 
