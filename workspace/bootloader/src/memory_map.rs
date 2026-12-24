@@ -130,6 +130,9 @@ impl<'a> MemoryMapBuilder<'a> {
             .base
             .checked_add(region.size)
             .ok_or("memory descriptor overflow")?;
+        if region.base % PAGE_SIZE != 0 || region.size % PAGE_SIZE != 0 {
+            return Err("unaligned memory descriptor");
+        }
         if !matches!(region.kind, MemoryKind::Free | MemoryKind::Reclaim) {
             return self.emit(region.base, end, region.kind);
         }
@@ -161,6 +164,15 @@ impl<'a> MemoryMapBuilder<'a> {
             return Ok(());
         }
         let size = end.checked_sub(base).ok_or("inverted memory region")?;
+        for existing in &self.output[..self.len] {
+            let existing_end = existing
+                .base
+                .checked_add(existing.size)
+                .ok_or("memory descriptor overflow")?;
+            if base < existing_end && existing.base < end {
+                return Err("overlapping memory descriptors");
+            }
+        }
         if self.len > 0 {
             let previous = &mut self.output[self.len - 1];
             if previous.kind == kind && previous.base.checked_add(previous.size) == Some(base) {

@@ -435,6 +435,67 @@ fn memory_map_builder_descriptor_overflow() {
 }
 
 #[test]
+fn memory_map_builder_rejects_unaligned_descriptors() {
+    for (base, size) in [(0x1001, PAGE_SIZE), (0x1000, PAGE_SIZE + 1)] {
+        let mut output = empty_output::<1>();
+        let mut builder = MemoryMapBuilder::new(&mut output, &[]).unwrap();
+        for kind in [MemoryKind::Free, MemoryKind::Reserved] {
+            assert_eq!(
+                builder.push(region(base, size, kind)),
+                Err("unaligned memory descriptor")
+            );
+        }
+        assert_eq!(builder.len(), 0);
+        assert_eq!(output[0].kind, MemoryKind::Null);
+    }
+}
+
+#[test]
+fn memory_map_builder_rejects_overlapping_descriptors() {
+    for (first, second, expected_len) in [
+        (
+            region(0x1000, 2 * PAGE_SIZE, MemoryKind::Free),
+            region(0x2000, 2 * PAGE_SIZE, MemoryKind::Free),
+            1,
+        ),
+        (
+            region(0x1000, 2 * PAGE_SIZE, MemoryKind::Reserved),
+            region(0x2000, PAGE_SIZE, MemoryKind::Bad),
+            1,
+        ),
+        (
+            region(0x3000, 2 * PAGE_SIZE, MemoryKind::Reclaim),
+            region(0x2000, 2 * PAGE_SIZE, MemoryKind::Reclaim),
+            1,
+        ),
+    ] {
+        let mut output = empty_output::<4>();
+        let mut builder = MemoryMapBuilder::new(&mut output, &[]).unwrap();
+        builder.push(first).unwrap();
+        assert_eq!(
+            builder.push(second),
+            Err("overlapping memory descriptors")
+        );
+        assert_eq!(builder.len(), expected_len);
+    }
+}
+
+#[test]
+fn memory_map_builder_allows_unsorted_disjoint_descriptors() {
+    let mut output = empty_output::<2>();
+    let mut builder = MemoryMapBuilder::new(&mut output, &[]).unwrap();
+    builder
+        .push(region(0x3000, PAGE_SIZE, MemoryKind::Reclaim))
+        .unwrap();
+    builder
+        .push(region(0x1000, PAGE_SIZE, MemoryKind::Free))
+        .unwrap();
+    assert_eq!(builder.len(), 2);
+    assert_region(output[0], 0x3000, PAGE_SIZE, MemoryKind::Reclaim);
+    assert_region(output[1], 0x1000, PAGE_SIZE, MemoryKind::Free);
+}
+
+#[test]
 fn memory_map_builder_reservation_after_descriptor() {
     let reservations = [range(0x5000, PAGE_SIZE)];
     let mut output = empty_output::<1>();
