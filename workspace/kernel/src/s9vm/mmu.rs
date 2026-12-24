@@ -60,6 +60,10 @@ pub mod entry {
     pub const MEMTYPE_WB: u64 = 6 << 3;
     /// Large page (bit 7, 2 MiB page at the PD level).
     pub const LARGE_PAGE: u64 = 1 << 7;
+    /// EPT accessed bit (leaf and non-leaf entries, A/D enabled).
+    pub const ACCESSED: u64 = 1 << 8;
+    /// EPT dirty bit (leaf entries, A/D enabled).
+    pub const DIRTY: u64 = 1 << 9;
     /// Mask of the encoded physical address (bits 51:12).
     pub const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
     /// Alignment of a 2 MiB page.
@@ -461,6 +465,80 @@ impl SecondLevel {
             return None;
         }
         Some((pt & entry::ADDR_MASK) | (gpa & (PAGE_SIZE - 1)))
+    }
+
+    /// Walks the EPT leaves, reporting every dirty GPA range in ascending
+    /// order, and optionally clears the dirty bits.
+    ///
+    /// Only Intel EPT with A/D enabled tracks dirty bits; the NPT format has
+    /// no equivalent and reports nothing. Each reported range is one leaf
+    /// (4 KiB, 2 MiB or 1 GiB), aligned on its size. Clearing the bits also
+    /// requires the caller to invalidate the second-level translations so the
+    /// processor observes the cleared entries.
+    pub fn take_dirty<M: TableMemory>(
+        &self,
+        memory: &mut M,
+        clear: bool,
+        report: &mut dyn FnMut(u64, u64),
+    ) -> usize {
+        if self.format != Format::Ept {
+            return 0;
+        }
+        let mut count = 0usize;
+        for i4 in 0..ENTRY_COUNT {
+            let pml4 = memory.read_entry(self.root, i4);
+            if pml4 & entry::PRESENT == 0 {
+                continue;
+            }
+            let pdpt_table = pml4 & entry::ADDR_MASK;
+            for i3 in 0..ENTRY_COUNT {
+                let pdpt = memory.read_entry(pdpt_table, i3);
+                if pdpt & entry::PRESENT == 0 {
+                    continue;
+                }
+                let base3 = ((i4 as u64) << SHIFT_PML4) | ((i3 as u64) << SHIFT_PDPT);
+                if pdpt & entry::LARGE_PAGE != 0 {
+                    if pdpt & entry::DIRTY != 0 {
+                        report(base3, entry::LARGE_1GB);
+                        count += 1;
+                        if clear {
+                            memory.write_entry(pdpt_table, i3, pdpt & !entry::DIRTY);
+                        }
+                    }
+                    continue;
+                }
+                let pd_table = pdpt & entry::ADDR_MASK;
+                for i2 in 0..ENTRY_COUNT {
+                    let pd = memory.read_entry(pd_table, i2);
+                    if pd & entry::PRESENT == 0 {
+                        continue;
+                    }
+                    let base2 = base3 | ((i2 as u64) << SHIFT_PD);
+                    if pd & entry::LARGE_PAGE != 0 {
+                        if pd & entry::DIRTY != 0 {
+                            report(base2, entry::LARGE_2MB);
+                            count += 1;
+                            if clear {
+                                memory.write_entry(pd_table, i2, pd & !entry::DIRTY);
+                            }
+                        }
+                        continue;
+                    }
+                    let pt_table = pd & entry::ADDR_MASK;
+                    for i1 in 0..ENTRY_COUNT {
+                        let pt = memory.read_entry(pt_table, i1);
+                        if pt & entry::PRESENT != 0 && pt & entry::DIRTY != 0 {
+                            report(base2 | ((i1 as u64) << SHIFT_PT), PAGE_SIZE);
+                            count += 1;
+                            if clear {
+                                memory.write_entry(pt_table, i1, pt & !entry::DIRTY);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        count
     }
 
     /// Removes a 4 KiB mapping. Returns `true` if a leaf existed.

@@ -573,6 +573,25 @@ impl WorldMemory {
         self.second_level.translate(gpa)
     }
 
+    /// Collects the guest-physical ranges dirtied by guest writes since the
+    /// last clear, merging adjacent leaves, and optionally clears the dirty
+    /// bits.
+    pub fn dirty_ranges(&mut self, clear: bool) -> Vec<DirtyRange> {
+        let mut ranges: Vec<DirtyRange> = Vec::new();
+        let root = &self.second_level.root;
+        let tables = &mut self.second_level.tables;
+        root.take_dirty(tables, clear, &mut |gpa, len| {
+            if let Some(last) = ranges.last_mut() {
+                if last.gpa.saturating_add(last.len) == gpa {
+                    last.len = last.len.saturating_add(len);
+                    return;
+                }
+            }
+            ranges.push(DirtyRange { gpa, len });
+        });
+        ranges
+    }
+
     /// Reserved guest-physical ranges, in address order.
     pub fn regions(&self) -> impl Iterator<Item = &crate::s9vm::memmap::Region> {
         self.map.regions()
@@ -1282,6 +1301,46 @@ pub fn alias_memory(
     let caps = crate::s9vm::detect().unwrap_or_default();
     with_world_memory(id, &caps, |memory| {
         memory.alias(gpa, source_gpa, len, perms_bits)
+    })
+}
+
+/// One guest-physical range marked dirty by guest writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirtyRange {
+    /// Guest-physical start address (leaf-aligned).
+    pub gpa: u64,
+    /// Length of the range in bytes.
+    pub len: u64,
+}
+
+/// Dirty-page log of a world and whether hardware A/D tracking is active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirtyLog {
+    pub supported: bool,
+    pub ranges: Vec<DirtyRange>,
+}
+
+/// Reads the dirty-page log of a world.
+///
+/// When `clear` is true the dirty bits are cleared and the second-level
+/// translations are invalidated so later guest writes set them again. The
+/// hardware A/D tracking requires Intel EPT with the accessed/dirty
+/// capability; other backends report `supported = false` with an empty list.
+pub fn dirty_log(world_id: u64, clear: bool) -> Result<DirtyLog, VmError> {
+    let caps = crate::s9vm::detect().unwrap_or_default();
+    with_world_memory(world_id, &caps, |memory| {
+        let supported = caps.ept_ad
+            && memory.second_level.root.format() == crate::s9vm::mmu::Format::Ept;
+        if !supported {
+            return Ok(DirtyLog {
+                supported: false,
+                ranges: Vec::new(),
+            });
+        }
+        Ok(DirtyLog {
+            supported: true,
+            ranges: memory.dirty_ranges(clear),
+        })
     })
 }
 

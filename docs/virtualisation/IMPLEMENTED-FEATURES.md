@@ -23,6 +23,12 @@
   n'est faite qu'en cas d'échec d'entrée ou d'échec de chargement MSR.
 - **Histogrammes d'exit optionnels** : option de démarrage `s9vm.timing=0`
   pour désactiver la collecte des latences par exit dans le chemin d'exécution.
+- **Suivi des pages sales EPT** : sur les CPU exposant les bits A/D EPT, le
+  noyau parcourt les feuilles 4 Kio, 2 Mio et 1 Gio, fusionne les plages
+  contiguës sales et peut les remettre à zéro avec invalidation EPT ; exposé
+  par `/dev/vmm/<id>/dirty` (lecture) et la commande `clear-dirty` de
+  `/dev/vmm/<id>/control`. Les backends sans A/D (NPT) rapportent
+  `supported=false`. Tests unitaires : `workspace/s9vm-tests/tests/s9vm_mmu.rs`.
 - **Verrouillage APIC ciblé** : quand aucune ligne d'interruption de
   périphérique n'est assertée, la boucle d'exécution ne verrouille ni ne copie
   aucun APIC local ; le service des files de périphériques est séparé de la
