@@ -988,6 +988,140 @@ impl SockAddrIn {
     }
 }
 
+/// `AF_UNIX` address family value and maximum `sockaddr_un` length.
+pub const AF_UNIX_FAMILY: u16 = 1;
+/// Maximum byte length of a Linux `struct sockaddr_un` on x86_64.
+pub const SOCKADDR_UN_MAX_LEN: usize = 110;
+/// `SOL_SOCKET` control-message level.
+pub const SOL_SOCKET_LEVEL: u32 = 1;
+/// `SCM_RIGHTS` control-message type.
+pub const SCM_RIGHTS_TYPE: u32 = 1;
+/// Truncated ancillary-data flag.
+pub const MSG_CTRUNC_FLAG: u32 = 0x08;
+
+/// Parses a Linux `sockaddr_un`. Returns `(abstract_name, path_bytes)` where
+/// the abstract name is non-empty for the leading-NUL namespace.
+pub fn parse_sockaddr_un(raw: &[u8]) -> Option<(bool, &str)> {
+    if raw.len() < 2 {
+        return None;
+    }
+    if u16::from_le_bytes([raw[0], raw[1]]) != AF_UNIX_FAMILY {
+        return None;
+    }
+    let bytes = &raw[2..];
+    let (is_abstract, rest) = if bytes.first() == Some(&0) {
+        (true, &bytes[1..])
+    } else {
+        (false, bytes)
+    };
+    let end = rest.iter().position(|b| *b == 0).unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    let name = core::str::from_utf8(&rest[..end]).ok()?;
+    Some((is_abstract, name))
+}
+
+/// Encodes an `AF_UNIX` address into `out`, returning the address length.
+/// A leading NUL in `path` denotes an abstract address.
+pub fn encode_sockaddr_un(path: &str, out: &mut [u8]) -> Option<usize> {
+    if out.len() < 2 {
+        return None;
+    }
+    let bytes = path.as_bytes();
+    let (is_abstract, name) = if bytes.first() == Some(&0) {
+        (true, &bytes[1..])
+    } else {
+        (false, bytes)
+    };
+    let max = core::cmp::min(out.len(), SOCKADDR_UN_MAX_LEN);
+    if name.is_empty() || max < 3 + name.len() {
+        return None;
+    }
+    out[0..2].copy_from_slice(&AF_UNIX_FAMILY.to_le_bytes());
+    if is_abstract {
+        out[2] = 0;
+        out[3..3 + name.len()].copy_from_slice(name);
+    } else {
+        out[2..2 + name.len()].copy_from_slice(name);
+        out[2 + name.len()] = 0;
+    }
+    Some(3 + name.len())
+}
+
+/// Extracts `SCM_RIGHTS` file descriptors from a control-message buffer into
+/// `out`. Returns the number written, or `None` for malformed/truncated data.
+pub fn parse_scm_rights(raw: &[u8], out: &mut [i32]) -> Option<usize> {
+    let mut count = 0usize;
+    let mut offset = 0usize;
+    while offset + 16 <= raw.len() {
+        let cmsg_len = u64::from_le_bytes([
+            raw[offset],
+            raw[offset + 1],
+            raw[offset + 2],
+            raw[offset + 3],
+            raw[offset + 4],
+            raw[offset + 5],
+            raw[offset + 6],
+            raw[offset + 7],
+        ]) as usize;
+        if cmsg_len < 16 || offset.checked_add(cmsg_len)? > raw.len() {
+            return None;
+        }
+        let level = u32::from_le_bytes([
+            raw[offset + 8],
+            raw[offset + 9],
+            raw[offset + 10],
+            raw[offset + 11],
+        ]);
+        let typ = u32::from_le_bytes([
+            raw[offset + 12],
+            raw[offset + 13],
+            raw[offset + 14],
+            raw[offset + 15],
+        ]);
+        if level == SOL_SOCKET_LEVEL && typ == SCM_RIGHTS_TYPE {
+            let data = &raw[offset + 16..offset + cmsg_len];
+            if data.len() % 4 != 0 {
+                return None;
+            }
+            for chunk in data.chunks_exact(4) {
+                let fd = i32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                if fd < 0 || count >= out.len() {
+                    return None;
+                }
+                out[count] = fd;
+                count += 1;
+            }
+        }
+        let aligned = (cmsg_len + 7) & !7;
+        offset = offset.checked_add(aligned)?;
+    }
+    Some(count)
+}
+
+/// Encodes one `SCM_RIGHTS` control message into `out`, returning its aligned
+/// byte length.
+pub fn encode_scm_rights(fds: &[i32], out: &mut [u8]) -> Option<usize> {
+    if fds.is_empty() {
+        return Some(0);
+    }
+    let cmsg_len = 16usize.checked_add(fds.len().checked_mul(4)?)?;
+    let aligned = (cmsg_len + 7) & !7;
+    if out.len() < aligned {
+        return None;
+    }
+    out[..aligned].fill(0);
+    out[0..8].copy_from_slice(&(cmsg_len as u64).to_le_bytes());
+    out[8..12].copy_from_slice(&SOL_SOCKET_LEVEL.to_le_bytes());
+    out[12..16].copy_from_slice(&SCM_RIGHTS_TYPE.to_le_bytes());
+    for (index, fd) in fds.iter().enumerate() {
+        let off = 16 + index * 4;
+        out[off..off + 4].copy_from_slice(&fd.to_ne_bytes());
+    }
+    Some(aligned)
+}
+
 /// Allocation-free formatter for `/net` VFS paths used by the Linux socket
 /// layer. The kernel and the host tests share this exact formatting.
 #[derive(Clone, Copy)]
@@ -1491,6 +1625,49 @@ mod tests {
             let back = strat9_open_flags_to_linux(strat9);
             assert_eq!(back, linux, "linux={:#o} back={:#o}", linux, back);
         }
+    }
+
+    #[test]
+    fn sockaddr_un_roundtrip_and_validation() {
+        let mut raw = [0u8; SOCKADDR_UN_MAX_LEN];
+        let len = encode_sockaddr_un("/unix-test", &mut raw).unwrap();
+        assert_eq!(len, 13);
+        assert_eq!(parse_sockaddr_un(&raw[..len]), Some((false, "/unix-test")));
+        assert!(parse_sockaddr_un(&raw[..2]).is_none());
+
+        let len = encode_sockaddr_un("\0abstract", &mut raw).unwrap();
+        assert_eq!(len, 11);
+        assert_eq!(parse_sockaddr_un(&raw[..len]), Some((true, "abstract")));
+
+        let mut bad = [0u8; 6];
+        bad[0..2].copy_from_slice(&7u16.to_le_bytes());
+        bad[2] = b'x';
+        assert!(parse_sockaddr_un(&bad).is_none());
+        assert!(encode_sockaddr_un("", &mut raw).is_none());
+        assert!(encode_sockaddr_un("/x", &mut [0u8; 2]).is_none());
+    }
+
+    #[test]
+    fn scm_rights_roundtrip_and_validation() {
+        let mut buf = [0u8; 32];
+        let len = encode_scm_rights(&[3, 5], &mut buf).unwrap();
+        assert_eq!(len, 24);
+        let mut out = [0i32; 4];
+        assert_eq!(parse_scm_rights(&buf[..len], &mut out), Some(2));
+        assert_eq!(&out[..2], &[3, 5]);
+        out.fill(0);
+        assert_eq!(parse_scm_rights(&buf, &mut out), Some(2));
+
+        let mut too_small = [0i32; 1];
+        assert!(parse_scm_rights(&buf[..len], &mut too_small).is_none());
+        assert!(parse_scm_rights(&buf[..15], &mut out).is_some()); // trailing header skipped
+        assert!(parse_scm_rights(&buf[..12], &mut out).is_some());
+        buf[0..8].copy_from_slice(&1000u64.to_le_bytes());
+        assert!(parse_scm_rights(&buf[..len], &mut out).is_none());
+        buf[0..8].copy_from_slice(&21u64.to_le_bytes());
+        assert!(parse_scm_rights(&buf[..24], &mut out).is_none()); // non-multiple fd bytes
+        let mut short = [0u8; 8];
+        assert!(encode_scm_rights(&[1, 2], &mut short).is_none());
     }
 
     #[test]
