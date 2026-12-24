@@ -1589,6 +1589,8 @@ fn guest_marker_name(byte: u8) -> &'static str {
         b'v' => "timer interrupt not observed",
         b'X' => "virtio-net frame transmitted",
         b'x' => "virtio-net unavailable",
+        b'Q' => "virtio-rng bytes returned",
+        b'q' => "virtio-rng unavailable",
         b'W' => "legacy UART online",
         b'w' => "legacy UART unavailable",
         b'Z' => "CMOS clock read",

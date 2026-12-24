@@ -65,6 +65,12 @@
   chaque message consommé ; l'entrée poussée avant ou après l'initialisation
   est restituée sans boucle d'interruption.
   Test de contrat hôte : `workspace/s9vm-tests/tests/s9vm_guest_virtio_contract.rs`.
+- **Périphérique d'entropie virtio-rng** : modèle noyau pur (file de requêtes 0,
+  remplissage des tampons inscriptibles, interrupteur de ligne, remise à zéro
+  en conservant la graine), transport MMIO à `0xFEB0_3000` sur la ligne I/O
+  APIC 20, mélange d'entropie hôte par monde, pilote invité `virtio_rng::fill`
+  et marqueurs `Q`/`q` dans le noyau invité. Test de contrat hôte et
+  compilation noyau/invité vérifiés.
 
 ## Tests
 
