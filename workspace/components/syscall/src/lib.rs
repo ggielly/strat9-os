@@ -108,7 +108,8 @@ pub mod call {
 
     /// Duplicate a capability handle (legacy).
     pub fn handle_dup(fd: usize) -> error::Result<usize> {
-        unsafe { syscall1(number::SYS_HANDLE_DUPLICATE, fd) }
+        // RIGHTS_SAME keeps every v2 right; v1 handles ignore the mask.
+        unsafe { syscall2(number::SYS_HANDLE_DUPLICATE, fd, u32::MAX as usize) }
     }
 
     /// Duplicate a file descriptor (POSIX dup). Returns the new fd.
@@ -132,8 +133,7 @@ pub mod call {
 
     /// Change file permissions
     pub fn fchmod(fd: usize, mode: u16) -> error::Result<usize> {
-        let _ = (fd, mode);
-        Err(error::Error::NotSupported)
+        unsafe { syscall2(number::SYS_FCHMOD, fd, mode as usize) }
     }
 
     /// Change file ownership
@@ -246,14 +246,12 @@ pub mod call {
 
     /// Sync a file descriptor to its underlying medium
     pub fn fsync(fd: usize) -> error::Result<usize> {
-        let _ = fd;
-        Err(error::Error::NotSupported)
+        unsafe { syscall1(number::SYS_FSYNC, fd) }
     }
 
     /// Truncate or extend a file to a specified length
     pub fn ftruncate(fd: usize, len: usize) -> error::Result<usize> {
-        let _ = (fd, len);
-        Err(error::Error::NotSupported)
+        unsafe { syscall2(number::SYS_FTRUNCATE, fd, len) }
     }
 
     /// Set access/modify timestamps for an open file descriptor.
@@ -341,11 +339,11 @@ pub mod call {
         flags: usize,
         fcntl_flags: usize,
     ) -> error::Result<usize> {
-        let _ = fd;
         let path = path.as_ref();
         unsafe {
-            syscall3(
-                number::SYS_OPEN,
+            syscall4(
+                number::SYS_OPENAT,
+                fd,
                 path.as_ptr() as usize,
                 path.len(),
                 flags | fcntl_flags,
@@ -388,8 +386,16 @@ pub mod call {
 
     /// Remove a file at at specific path
     pub fn unlinkat<T: AsRef<str>>(fd: usize, path: T, flags: usize) -> error::Result<usize> {
-        let _ = (fd, path.as_ref(), flags);
-        Err(error::Error::NotSupported)
+        let path = path.as_ref();
+        unsafe {
+            syscall4(
+                number::SYS_UNLINKAT,
+                fd,
+                path.as_ptr() as usize,
+                path.len(),
+                flags,
+            )
+        }
     }
 
     /// Remove a file at at specific path with filter
@@ -1719,7 +1725,7 @@ pub mod call {
     /// Create an async I/O ring with `entries` slots (power of 2, min 2, max 256).
     /// Returns a ring id on success.
     pub fn async_setup(entries: u32) -> error::Result<usize> {
-        unsafe { syscall1(number::SYS_ASYNC_SETUP, entries as usize) }
+        unsafe { syscall2(number::SYS_ASYNC_SETUP, entries as usize, 0) }
     }
 
     /// Map an async ring's SQ/CQ pages into the process address space.
@@ -1748,12 +1754,12 @@ pub mod call {
 
     /// Destroy an async ring and free its pages.
     pub fn async_destroy(ring_id: usize) -> error::Result<usize> {
-        unsafe { syscall1(number::SYS_ASYNC_DESTROY, ring_id) }
+        unsafe { syscall2(number::SYS_ASYNC_DESTROY, ring_id, 0) }
     }
 
     /// Cancel an in-flight operation by `user_data`.
     pub fn async_cancel(ring_id: usize, user_data: u64) -> error::Result<usize> {
-        unsafe { syscall2(number::SYS_ASYNC_CANCEL, ring_id, user_data as usize) }
+        unsafe { syscall3(number::SYS_ASYNC_CANCEL, ring_id, user_data as usize, 0) }
     }
 
     // ========================================================================

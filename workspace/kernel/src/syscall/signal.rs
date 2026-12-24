@@ -37,18 +37,45 @@ use crate::{
 pub fn sys_sigaction(signum: u64, act_ptr: u64, oact_ptr: u64) -> Result<u64, SyscallError> {
     use core::mem;
 
-    let signal = Signal::from_u32(signum as u32).ok_or(SyscallError::InvalidArgument)?;
+    // Validate the full 64-bit argument before narrowing: indexing the action
+    // table with a truncated-but-unchecked `signum` would let a huge value
+    // reach an arbitrary offset past the 64-entry array.
+    let signum = u32::try_from(signum).map_err(|_| SyscallError::InvalidArgument)?;
+    let signal = Signal::from_u32(signum).ok_or(SyscallError::InvalidArgument)?;
     if signal.is_uncatchable() {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let index = signal.as_u32() as usize;
+    if index >= 64 {
         return Err(SyscallError::InvalidArgument);
     }
 
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
 
+    // Copy the new action in first: a faulting `act_ptr` must not leave a
+    // partially written `oact_ptr` or a half-updated disposition behind.
+    let new_action = if act_ptr != 0 {
+        let user = UserSliceRead::new(act_ptr, mem::size_of::<SigActionRaw>())?;
+        let bytes = user.read_to_vec()?;
+        if bytes.len() != mem::size_of::<SigActionRaw>() {
+            return Err(SyscallError::InvalidArgument);
+        }
+        let raw = SigActionRaw::from_bytes(&bytes);
+        Some(SigActionData {
+            handler: raw.sa_handler,
+            flags: raw.sa_flags,
+            restorer: raw.sa_restorer,
+            mask: raw.sa_mask,
+        })
+    } else {
+        None
+    };
+
     unsafe {
         let actions = &mut *task.process.signal_actions.get();
+        let old = actions[index];
 
         if oact_ptr != 0 {
-            let old = actions[signum as usize];
             let raw = SigActionRaw {
                 sa_handler: old.handler,
                 sa_flags: old.flags,
@@ -56,22 +83,14 @@ pub fn sys_sigaction(signum: u64, act_ptr: u64, oact_ptr: u64) -> Result<u64, Sy
                 sa_mask: old.mask,
             };
             let user = UserSliceWrite::new(oact_ptr, mem::size_of::<SigActionRaw>())?;
-            user.copy_from(&raw.to_bytes());
+            let bytes = raw.to_bytes();
+            if user.copy_from(&bytes) != bytes.len() {
+                return Err(SyscallError::Fault);
+            }
         }
 
-        if act_ptr != 0 {
-            let user = UserSliceRead::new(act_ptr, mem::size_of::<SigActionRaw>())?;
-            let bytes = user.read_to_vec()?;
-            if bytes.len() != mem::size_of::<SigActionRaw>() {
-                return Err(SyscallError::InvalidArgument);
-            }
-            let raw = SigActionRaw::from_bytes(&bytes);
-            actions[signum as usize] = SigActionData {
-                handler: raw.sa_handler,
-                flags: raw.sa_flags,
-                restorer: raw.sa_restorer,
-                mask: raw.sa_mask,
-            };
+        if let Some(action) = new_action {
+            actions[index] = action;
         }
     }
 
@@ -115,11 +134,40 @@ impl SigActionRaw {
 pub fn sys_sigaltstack(ss_ptr: u64, old_ss_ptr: u64) -> Result<u64, SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
 
+    // Native ABI uses bit 0 for SS_DISABLE (see components/strate-silo-test);
+    // reject unknown flag bits instead of silently treating them as enabled.
+    let ss_disable: i32 = 1;
+    let update: Option<Option<SigStack>> = if ss_ptr != 0 {
+        let user = UserSliceRead::new(ss_ptr, 24)?;
+        let bytes = user.read_to_vec()?;
+        if bytes.len() != 24 {
+            return Err(SyscallError::InvalidArgument);
+        }
+        let raw = SigStackRaw::from_bytes(&bytes);
+        if raw.ss_flags & !ss_disable != 0 {
+            return Err(SyscallError::InvalidArgument);
+        }
+        if raw.ss_flags & ss_disable != 0 {
+            Some(None)
+        } else {
+            if raw.ss_sp == 0 || raw.ss_size == 0 {
+                return Err(SyscallError::InvalidArgument);
+            }
+            Some(Some(SigStack {
+                ss_sp: raw.ss_sp,
+                ss_flags: raw.ss_flags,
+                ss_size: raw.ss_size,
+            }))
+        }
+    } else {
+        None
+    };
+
     // SAFETY: We have a reference to the task.
     unsafe {
         let stack = &mut *task.signal_stack.get();
 
-        // If old_ss_ptr is not null, write the old stack.
+        // Write the old stack only after the new value has been validated.
         if old_ss_ptr != 0 {
             let user = UserSliceWrite::new(old_ss_ptr, 24)?; // sizeof(SigStack)
             let raw = match stack {
@@ -130,32 +178,18 @@ pub fn sys_sigaltstack(ss_ptr: u64, old_ss_ptr: u64) -> Result<u64, SyscallError
                 },
                 None => SigStackRaw {
                     ss_sp: 0,
-                    ss_flags: 1, // SS_DISABLE
+                    ss_flags: ss_disable,
                     ss_size: 0,
                 },
             };
-            user.copy_from(&raw.to_bytes());
+            let bytes = raw.to_bytes();
+            if user.copy_from(&bytes) != bytes.len() {
+                return Err(SyscallError::Fault);
+            }
         }
 
-        // If ss_ptr is not null, update the stack.
-        if ss_ptr != 0 {
-            let user = UserSliceRead::new(ss_ptr, 24)?;
-            let bytes = user.read_to_vec()?;
-            if bytes.len() != 24 {
-                return Err(SyscallError::InvalidArgument);
-            }
-            let raw = SigStackRaw::from_bytes(&bytes);
-
-            if raw.ss_flags & 1 != 0 {
-                // SS_DISABLE
-                *stack = None;
-            } else {
-                *stack = Some(SigStack {
-                    ss_sp: raw.ss_sp,
-                    ss_flags: raw.ss_flags,
-                    ss_size: raw.ss_size,
-                });
-            }
+        if let Some(new_stack) = update {
+            *stack = new_stack;
         }
     }
 
@@ -203,7 +237,10 @@ pub fn sys_sigpending(set_ptr: u64) -> Result<u64, SyscallError> {
 
     if set_ptr != 0 {
         let user = UserSliceWrite::new(set_ptr, 8)?;
-        user.copy_from(&mask.to_ne_bytes());
+        let bytes = mask.to_ne_bytes();
+        if user.copy_from(&bytes) != bytes.len() {
+            return Err(SyscallError::Fault);
+        }
     }
 
     Ok(0)
@@ -221,18 +258,28 @@ pub fn sys_sigsuspend(mask_ptr: u64) -> Result<u64, SyscallError> {
     let blocked = &task.blocked_signals;
     let old_mask = blocked.get_mask();
 
-    // Set the new mask
-    if mask_ptr != 0 {
+    // Validate and copy the temporary mask before changing process state.
+    let new_mask = if mask_ptr != 0 {
         let user = UserSliceRead::new(mask_ptr, 8)?;
         let mut buf = [0u8; 8];
-        user.copy_to(&mut buf);
-        let new_mask = u64::from_ne_bytes(buf);
-        blocked.set_mask(new_mask);
+        if user.copy_to(&mut buf) != buf.len() {
+            return Err(SyscallError::Fault);
+        }
+        Some(u64::from_ne_bytes(buf))
+    } else {
+        None
+    };
+
+    if let Some(mask) = new_mask {
+        blocked.set_mask(mask);
     }
 
-    // Block the task until a signal arrives
-    // The task will be woken by send_signal() if an unblocked signal is pending
-    crate::process::block_current_task();
+    // A signal may already be pending (or arrive between mask update and
+    // block); check before sleeping so sigsuspend can never sleep forever on
+    // an already-deliverable signal.
+    while !crate::process::has_pending_signals() {
+        crate::process::block_current_task();
+    }
 
     // Restore the old mask
     blocked.set_mask(old_mask);
@@ -262,7 +309,9 @@ pub fn sys_sigtimedwait(
     if set_ptr != 0 {
         let user = UserSliceRead::new(set_ptr, 8)?;
         let mut buf = [0u8; 8];
-        user.copy_to(&mut buf);
+        if user.copy_to(&mut buf) != buf.len() {
+            return Err(SyscallError::Fault);
+        }
         let wait_mask = u64::from_ne_bytes(buf);
 
         // Check if any signal in wait_mask is pending and not blocked
@@ -273,8 +322,12 @@ pub fn sys_sigtimedwait(
         if deliverable != 0 {
             // Return the lowest signal number
             let signal_num = deliverable.trailing_zeros() + 1;
-            pending.remove(Signal::from_u32(signal_num).unwrap());
-            return Ok(signal_num as u64);
+            let Some(signal) = Signal::from_u32(signal_num) else {
+                return Err(SyscallError::InvalidArgument);
+            };
+            if pending.try_consume(signal) {
+                return Ok(signal_num as u64);
+            }
         }
     }
 
@@ -294,7 +347,7 @@ pub fn sys_sigqueue(pid: i64, signum: u32, _sigval_ptr: u64) -> Result<u64, Sysc
 ///
 /// arg1 = pgrp, arg2 = signum
 pub fn sys_killpg(pgrp: u64, signum: u32) -> Result<u64, SyscallError> {
-    if pgrp == 0 {
+    if pgrp == 0 || pgrp > u32::MAX as u64 {
         return Err(SyscallError::InvalidArgument);
     }
     sys_kill(-(pgrp as i64), signum)
@@ -330,7 +383,7 @@ pub fn sys_kill(pid: i64, signum: u32) -> Result<u64, SyscallError> {
 }
 
 /// Returns whether kill permission is available.
-fn has_kill_permission(
+pub(crate) fn has_kill_permission(
     sender: &alloc::sync::Arc<crate::process::Task>,
     target_id: TaskId,
 ) -> Result<bool, SyscallError> {
@@ -357,7 +410,8 @@ fn resolve_kill_targets(pid: i64) -> Result<alloc::vec::Vec<TaskId>, SyscallErro
     let mut targets = Vec::new();
     match pid {
         p if p > 0 => {
-            let target = get_task_id_by_pid(p as u32).ok_or(SyscallError::NotFound)?;
+            let p = u32::try_from(p).map_err(|_| SyscallError::InvalidArgument)?;
+            let target = get_task_id_by_pid(p).ok_or(SyscallError::NotFound)?;
             targets.push(target);
         }
         0 => {
@@ -379,7 +433,8 @@ fn resolve_kill_targets(pid: i64) -> Result<alloc::vec::Vec<TaskId>, SyscallErro
             }
         }
         p => {
-            let pgid = (-p) as u32;
+            let pgid = p.checked_neg().ok_or(SyscallError::InvalidArgument)?;
+            let pgid = u32::try_from(pgid).map_err(|_| SyscallError::InvalidArgument)?;
             targets = get_task_ids_in_pgid(pgid);
         }
     }
@@ -400,16 +455,17 @@ pub fn sys_getitimer(which: u32, value_ptr: u64) -> Result<u64, SyscallError> {
     let which = ITimerWhich::from_u32(which).ok_or(SyscallError::InvalidArgument)?;
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
 
-    // Get current monotonic time (stub for now - returns 0)
-    // TODO: Implement proper time source
-    let current_time_ns = 0u64;
+    let current_time_ns = crate::syscall::time::current_time_ns();
 
     let timer = task.itimers.get(which);
     let value = timer.get(current_time_ns);
 
     if value_ptr != 0 {
         let user = UserSliceWrite::new(value_ptr, mem::size_of::<ITimerVal>())?;
-        user.copy_from(&itimerval_to_bytes(&value));
+        let bytes = itimerval_to_bytes(&value);
+        if user.copy_from(&bytes) != bytes.len() {
+            return Err(SyscallError::Fault);
+        }
     }
 
     Ok(0)
@@ -433,15 +489,9 @@ pub fn sys_setitimer(
 
     let timer = task.itimers.get(which);
 
-    // Get old value if requested
-    if old_value_ptr != 0 {
-        let old_value = timer.get(current_time_ns);
-        let user = UserSliceWrite::new(old_value_ptr, mem::size_of::<ITimerVal>())?;
-        user.copy_from(&itimerval_to_bytes(&old_value));
-    }
-
-    // Set new value if provided
-    if new_value_ptr != 0 {
+    // Read and validate the new value before writing the old one: an EFAULT
+    // or EINVAL must not partially update the timer or its output buffer.
+    let new_value = if new_value_ptr != 0 {
         let user = UserSliceRead::new(new_value_ptr, mem::size_of::<ITimerVal>())?;
         let bytes = user.read_to_vec()?;
         if bytes.len() != mem::size_of::<ITimerVal>() {
@@ -454,6 +504,20 @@ pub fn sys_setitimer(
         {
             return Err(SyscallError::InvalidArgument);
         }
+        Some(new_value)
+    } else {
+        None
+    };
+
+    if old_value_ptr != 0 {
+        let old_bytes = itimerval_to_bytes(&timer.get(current_time_ns));
+        let user = UserSliceWrite::new(old_value_ptr, mem::size_of::<ITimerVal>())?;
+        if user.copy_from(&old_bytes) != old_bytes.len() {
+            return Err(SyscallError::Fault);
+        }
+    }
+
+    if let Some(new_value) = new_value {
         timer.set(&new_value, current_time_ns);
     }
 
@@ -499,7 +563,7 @@ pub fn sys_rt_sigreturn(frame: &mut super::SyscallFrame) -> Result<u64, SyscallE
     // to the frame start. riscv64: the restorer is in `ra`, sp already points
     // at the frame.
     #[cfg(target_arch = "x86_64")]
-    let sig_frame_addr = user_rsp - 8;
+    let sig_frame_addr = user_rsp.checked_sub(8).ok_or(SyscallError::Fault)?;
     #[cfg(target_arch = "riscv64")]
     let sig_frame_addr = user_rsp;
 
@@ -519,13 +583,31 @@ pub fn sys_rt_sigreturn(frame: &mut super::SyscallFrame) -> Result<u64, SyscallE
         return Err(SyscallError::Fault);
     }
 
+    // The frame is user-controlled memory. Validate the instruction and stack
+    // pointers and strip privileged RFLAGS bits before they reach IRETQ: an
+    // arbitrary IOPL would otherwise be installed by the kernel on return to
+    // ring 3 (port I/O privilege escalation) and NT/VM/reserved bits can
+    // fault in ring 0 during IRET.
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !super::canonical_user_addr(sig_frame.rip)
+            || !super::canonical_user_addr(sig_frame.rsp)
+        {
+            return Err(SyscallError::Fault);
+        }
+    }
+
     task.blocked_signals.set_mask(sig_frame.saved_mask);
 
     #[cfg(target_arch = "x86_64")]
     {
+        // User-visible arithmetic/status flags plus IF and AC; force IF=1,
+        // clear IOPL/NT/VM/RF and any reserved high bits.
+        const USER_RFLAGS_MASK: u64 = 0x1 | 0x4 | 0x10 | 0x40 | 0x80 | 0x100 | 0x400 | 0x800
+            | 0x40_000 | 0x20_0000;
         frame.iret_rip = sig_frame.rip;
         frame.iret_rsp = sig_frame.rsp;
-        frame.iret_rflags = sig_frame.rflags;
+        frame.iret_rflags = (sig_frame.rflags & USER_RFLAGS_MASK) | 0x200;
         frame.rax = sig_frame.rax;
         frame.rcx = sig_frame.rcx;
         frame.rdx = sig_frame.rdx;
@@ -547,9 +629,15 @@ pub fn sys_rt_sigreturn(frame: &mut super::SyscallFrame) -> Result<u64, SyscallE
     {
         // Restore the complete RISC-V register file into the trap frame that
         // `sret` will resume, then resynchronise the SyscallFrame projection
-        // so the trap return path writes the same values back.
+        // so the trap return path writes the same values back. The user frame
+        // also carries sstatus: force U-mode return (SPP=0), interrupts
+        // enabled on return (SPIE=1), and clear supervisor-only permission
+        // controls (SUM/MXR) so the restored CSR cannot grant ring-0 access.
         let restored = crate::arch::riscv64::trap::with_current_trap_frame(|tf| {
             sig_frame.restore(tf);
+            let sstatus = (tf.sstatus as u64)
+                & !((1u64 << 8) | (1u64 << 18) | (1u64 << 19));
+            tf.sstatus = ((sstatus | (1u64 << 5)) as usize) & !1usize;
             (
                 tf.sepc, tf.sp, tf.sstatus, tf.a0, tf.a1, tf.a2, tf.a3, tf.a4, tf.a5,
             )

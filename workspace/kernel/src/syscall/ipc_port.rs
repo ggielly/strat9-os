@@ -94,7 +94,9 @@ fn prepare_send(
     const MSG_SIZE: usize = core::mem::size_of::<IpcMessage>();
     let user = UserSliceRead::new(msg_ptr, MSG_SIZE)?;
     let mut buf = [0u8; MSG_SIZE];
-    user.copy_to(&mut buf);
+    if user.copy_to(&mut buf) != MSG_SIZE {
+        return Err(SyscallError::Fault);
+    }
     let mut msg = crate::ipc::message::ipc_message_from_raw(&buf);
 
     // The sender identity is the TaskId, not the capability badge: the reply
@@ -241,7 +243,9 @@ pub fn sys_ipc_recv_timeout(
 
     let mut buf = [0u8; MSG_SIZE];
     crate::ipc::message::ipc_message_to_raw(&msg, &mut buf);
-    user.copy_from(&buf);
+    if user.copy_from(&buf) != MSG_SIZE {
+        return Err(SyscallError::Fault);
+    }
     Ok(0)
 }
 
@@ -303,7 +307,9 @@ pub fn sys_ipc_try_recv(port_handle: u64, msg_ptr: u64) -> Result<u64, SyscallEr
 
     let mut buf = [0u8; MSG_SIZE];
     crate::ipc::message::ipc_message_to_raw(&msg, &mut buf);
-    user.copy_from(&buf);
+    if user.copy_from(&buf) != MSG_SIZE {
+        return Err(SyscallError::Fault);
+    }
     Ok(0)
 }
 
@@ -394,7 +400,9 @@ fn ipc_call_impl(
 
     let user = UserSliceRead::new(msg_ptr, MSG_SIZE)?;
     let mut buf = [0u8; MSG_SIZE];
-    user.copy_to(&mut buf);
+    if user.copy_to(&mut buf) != MSG_SIZE {
+        return Err(SyscallError::Fault);
+    }
     let mut msg = crate::ipc::message::ipc_message_from_raw(&buf);
     // See `prepare_send`: the sender identity used by the reply path is the
     // TaskId.
@@ -445,7 +453,9 @@ fn ipc_call_impl(
     };
     let mut out_buf = [0u8; MSG_SIZE];
     crate::ipc::message::ipc_message_to_raw(&reply_msg, &mut out_buf);
-    reply_user.copy_from(&out_buf);
+    if reply_user.copy_from(&out_buf) != MSG_SIZE {
+        return Err(SyscallError::Fault);
+    }
     Ok(0)
 }
 
@@ -457,7 +467,9 @@ pub fn sys_ipc_reply(msg_ptr: u64) -> Result<u64, SyscallError> {
     const MSG_SIZE: usize = core::mem::size_of::<IpcMessage>();
     let user = UserSliceRead::new(msg_ptr, MSG_SIZE)?;
     let mut buf = [0u8; MSG_SIZE];
-    user.copy_to(&mut buf);
+    if user.copy_to(&mut buf) != MSG_SIZE {
+        return Err(SyscallError::Fault);
+    }
     let msg = crate::ipc::message::ipc_message_from_raw(&buf);
 
     let target = crate::process::TaskId::from_u64(msg.sender);

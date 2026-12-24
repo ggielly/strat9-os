@@ -66,6 +66,22 @@ pub mod vmm;
 pub mod volume;
 pub mod wait;
 
+/// Returns whether `addr` is a canonical x86_64 virtual address (4-level
+/// paging). Other architectures accept every address here.
+#[inline]
+pub(crate) fn canonical_user_addr(addr: u64) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let sign = addr >> 47;
+        sign == 0 || sign == 0x1_FFFF
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = addr;
+        true
+    }
+}
+
 pub use dispatcher::dispatch;
 pub use exec::sys_execve;
 pub use fcntl::sys_fcntl;

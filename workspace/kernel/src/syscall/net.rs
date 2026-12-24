@@ -206,7 +206,9 @@ pub fn sys_net_info(info_type: u64, buf_ptr: u64) -> Result<u64, SyscallError> {
         0 => {
             let mac = dev.mac_address();
             let user = UserSliceWrite::new(buf_ptr, mac.len())?;
-            user.copy_from(&mac);
+            if user.copy_from(&mac) != mac.len() {
+                return Err(SyscallError::Fault);
+            }
             Ok(mac.len() as u64)
         }
         1 => {
@@ -241,25 +243,33 @@ pub fn sys_net_info(info_type: u64, buf_ptr: u64) -> Result<u64, SyscallError> {
                     core::mem::size_of::<NetLinkInfo>(),
                 )
             };
-            user.copy_from(bytes);
+            if user.copy_from(bytes) != bytes.len() {
+                return Err(SyscallError::Fault);
+            }
             Ok(core::mem::size_of::<NetLinkInfo>() as u64)
         }
         2 => {
             let mtu: u32 = dev.mtu() as u32;
             let user = UserSliceWrite::new(buf_ptr, 4)?;
-            user.copy_from(&mtu.to_le_bytes());
+            if user.copy_from(&mtu.to_le_bytes()) != 4 {
+                return Err(SyscallError::Fault);
+            }
             Ok(4)
         }
         3 => {
             let up = if dev.link_up() { 1u8 } else { 0u8 };
             let user = UserSliceWrite::new(buf_ptr, 1)?;
-            user.copy_from(&[up]);
+            if user.copy_from(&[up]) != 1 {
+                return Err(SyscallError::Fault);
+            }
             Ok(1)
         }
         4 => {
             let count = nic::default_queue_count() as u32;
             let user = UserSliceWrite::new(buf_ptr, 4)?;
-            user.copy_from(&count.to_le_bytes());
+            if user.copy_from(&count.to_le_bytes()) != 4 {
+                return Err(SyscallError::Fault);
+            }
             Ok(4)
         }
         _ => Err(SyscallError::InvalidArgument),
@@ -292,6 +302,10 @@ pub fn sys_net_recv(buf_ptr: u64, buf_len: u64) -> Result<u64, SyscallError> {
         return Err(SyscallError::InvalidArgument);
     }
     let requested = requested.min(MAX_FRAME);
+
+    // Validate the receive buffer before pulling a frame out of the device:
+    // a bad user pointer must not consume and drop a packet.
+    let user = UserSliceWrite::new(buf_ptr, requested)?;
 
     let mut kbuf = [0u8; MAX_FRAME];
     let n = {
@@ -339,8 +353,9 @@ pub fn sys_net_recv(buf_ptr: u64, buf_len: u64) -> Result<u64, SyscallError> {
     if n == 0 || n > requested {
         return Err(SyscallError::IoError);
     }
-    let user = UserSliceWrite::new(buf_ptr, n)?;
-    user.copy_from(&kbuf[..n]);
+    if user.copy_from(&kbuf[..n]) != n {
+        return Err(SyscallError::Fault);
+    }
     Ok(n as u64)
 }
 
@@ -415,6 +430,7 @@ pub fn sys_net_queue_map(dev: u64, qid: u64, out_ptr: u64) -> Result<u64, Syscal
     };
 
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    let user = UserSliceWrite::new(out_ptr, core::mem::size_of::<NetQueueMap>())?;
     let ring = queue.region();
     if !queue.try_map(task.id.as_u64()) {
         return Err(SyscallError::AlreadyExists);
@@ -455,14 +471,16 @@ pub fn sys_net_queue_map(dev: u64, qid: u64, out_ptr: u64) -> Result<u64, Syscal
             slots: NET_RING_SLOTS as u16,
             flags: 0,
         };
-        let user = UserSliceWrite::new(out_ptr, core::mem::size_of::<NetQueueMap>())?;
         let bytes = unsafe {
             core::slice::from_raw_parts(
                 &map as *const NetQueueMap as *const u8,
                 core::mem::size_of::<NetQueueMap>(),
             )
         };
-        user.copy_from(bytes);
+        if user.copy_from(bytes) != bytes.len() {
+            let _ = addr_space.unmap_range(base, size);
+            return Err(SyscallError::Fault);
+        }
         queue.set_mapped_base(base);
         Ok(size)
     })();
@@ -584,7 +602,9 @@ pub fn sys_net_link(dev: u64, out_ptr: u64) -> Result<u64, SyscallError> {
             core::mem::size_of::<NetLinkInfo>(),
         )
     };
-    user.copy_from(bytes);
+    if user.copy_from(bytes) != bytes.len() {
+        return Err(SyscallError::Fault);
+    }
     Ok(core::mem::size_of::<NetLinkInfo>() as u64)
 }
 
@@ -604,7 +624,10 @@ pub fn sys_net_rx_batch(dev: u64, frames_ptr: u64, count: u64) -> Result<u64, Sy
             revoke: false,
         },
     )?;
-    let count = (count as usize).min(MAX_BATCH);
+    let count = core::cmp::min(
+        usize::try_from(count).unwrap_or(usize::MAX),
+        MAX_BATCH,
+    );
     if count == 0 {
         return Ok(0);
     }
@@ -613,20 +636,25 @@ pub fn sys_net_rx_batch(dev: u64, frames_ptr: u64, count: u64) -> Result<u64, Sy
         .ok_or(SyscallError::InvalidArgument)?;
     let user = UserSliceRead::new(frames_ptr, bytes)?;
     let mut raw = alloc::vec![0u8; bytes];
-    user.copy_to(&mut raw);
+    if user.copy_to(&mut raw) != bytes {
+        return Err(SyscallError::Fault);
+    }
 
     let mut done = 0usize;
     for index in 0..count {
         let offset = index * core::mem::size_of::<NetFrame>();
         let frame = unsafe { core::ptr::read_unaligned(raw[offset..].as_ptr() as *const NetFrame) };
-        if frame.len as usize > MAX_FRAME {
+        let frame_len = frame.len as usize;
+        if frame_len == 0 || frame_len > MAX_FRAME {
             return Err(SyscallError::MessageSize);
         }
+        // Validate the destination buffer before popping a received frame.
+        let out = UserSliceWrite::new(frame.addr, frame_len)?;
         let mut kbuf = [0u8; MAX_FRAME];
         let n = {
             let guard = nic::data_plane().lock();
             match guard.as_ref() {
-                Some(dp) => match dp.pop_rx(0, &mut kbuf[..frame.len as usize]) {
+                Some(dp) => match dp.pop_rx(0, &mut kbuf[..frame_len]) {
                     Ok(Some(n)) => n,
                     Ok(None) => break,
                     Err(_) => break,
@@ -634,8 +662,9 @@ pub fn sys_net_rx_batch(dev: u64, frames_ptr: u64, count: u64) -> Result<u64, Sy
                 None => break,
             }
         };
-        let out = UserSliceWrite::new(frame.addr, n)?;
-        out.copy_from(&kbuf[..n]);
+        if n > frame_len || out.copy_from(&kbuf[..n]) != n {
+            return Err(SyscallError::Fault);
+        }
         done += 1;
     }
     Ok(done as u64)
@@ -644,7 +673,10 @@ pub fn sys_net_rx_batch(dev: u64, frames_ptr: u64, count: u64) -> Result<u64, Sy
 /// `SYS_NET_TX_BATCH`: transmit up to `count` frames, then kick once.
 pub fn sys_net_tx_batch(dev: u64, frames_ptr: u64, count: u64) -> Result<u64, SyscallError> {
     let _resource = nic_capability(dev, CapPermissions::read_write())?;
-    let count = (count as usize).min(MAX_BATCH);
+    let count = core::cmp::min(
+        usize::try_from(count).unwrap_or(usize::MAX),
+        MAX_BATCH,
+    );
     if count == 0 {
         return Ok(0);
     }
@@ -653,7 +685,9 @@ pub fn sys_net_tx_batch(dev: u64, frames_ptr: u64, count: u64) -> Result<u64, Sy
         .ok_or(SyscallError::InvalidArgument)?;
     let user = UserSliceRead::new(frames_ptr, bytes)?;
     let mut raw = alloc::vec![0u8; bytes];
-    user.copy_to(&mut raw);
+    if user.copy_to(&mut raw) != bytes {
+        return Err(SyscallError::Fault);
+    }
 
     let mut done = 0usize;
     for index in 0..count {
@@ -719,7 +753,9 @@ pub fn sys_net_queue_info(dev: u64, qid: u64, out_ptr: u64) -> Result<u64, Sysca
             core::mem::size_of::<NetQueueInfo>(),
         )
     };
-    user.copy_from(bytes);
+    if user.copy_from(bytes) != bytes.len() {
+        return Err(SyscallError::Fault);
+    }
     Ok(core::mem::size_of::<NetQueueInfo>() as u64)
 }
 
@@ -797,7 +833,9 @@ pub fn sys_net_device_event(out_ptr: u64) -> Result<u64, SyscallError> {
             core::mem::size_of::<NetEvent>(),
         )
     };
-    user.copy_from(bytes);
+    if user.copy_from(bytes) != bytes.len() {
+        return Err(SyscallError::Fault);
+    }
     Ok(0)
 }
 

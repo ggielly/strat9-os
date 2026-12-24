@@ -138,7 +138,7 @@ impl WaitSpec {
 /// `call` is bounded as a whole (send + wait for the reply), as §6.2 states.
 /// Resolution is one scheduler tick.
 fn parse_common(flags: u64, timeout_ns: u64) -> Result<WaitSpec, SyscallError> {
-    let flags = flags as u32;
+    let flags = u32::try_from(flags).map_err(|_| SyscallError::InvalidArgument)?;
     if flags & !IPC_NONBLOCK != 0 {
         return Err(SyscallError::InvalidArgument);
     }
@@ -375,15 +375,16 @@ fn commit_moves(process: &Process, built: &[BuiltCap]) {
 
 /// SYS_EP_CREATE (270).
 pub fn sys_ep_create(process: &Process, depth: u64, flags: u64) -> Result<u64, SyscallError> {
-    let flags = flags as u32;
+    let flags = u32::try_from(flags).map_err(|_| SyscallError::InvalidArgument)?;
     if flags & !(EP_FLAG_SENDER_SILO | EP_FLAG_FASTPATH) != 0 {
         return Err(SyscallError::InvalidArgument);
     }
+    let depth = u32::try_from(depth).map_err(|_| SyscallError::InvalidArgument)?;
     let owner_silo = current_task_clone()
         .and_then(|task| try_silo_id_for_task(&task))
         .unwrap_or(0);
     let charge = quota::charge_object(process, IpcResource::Endpoints)?;
-    let ep = Endpoint::create(depth as u32, flags as u16, owner_silo, charge)?;
+    let ep = Endpoint::create(depth, flags as u16, owner_silo, charge)?;
     let handle = process.ipc_v2.lock().insert(
         EP_RECV | EP_MINT | RIGHT_WAIT | RIGHT_INSPECT,
         ObjRef::Endpoint(ep.clone()),
@@ -405,7 +406,7 @@ pub fn sys_ipc_mint(
     badge: u64,
     rights: u64,
 ) -> Result<u64, SyscallError> {
-    let rights = rights as u32;
+    let rights = u32::try_from(rights).map_err(|_| SyscallError::InvalidArgument)?;
     let mut table = process.ipc_v2.lock();
     let entry = table.resolve(Handle::from_raw(raw), 0)?;
     let (obj, new_rights) = match &entry.obj {
@@ -678,7 +679,10 @@ pub(crate) fn call_finish(
     out_header.ncaps = installed.len() as u16;
     write_header(resp.hdr, &out_header)?;
     if !payload.data.is_empty() {
-        UserSliceWrite::new(resp.data, payload.data.len())?.copy_from(&payload.data);
+        let bytes = &payload.data;
+        if UserSliceWrite::new(resp.data, bytes.len())?.copy_from(bytes) != bytes.len() {
+            return Err(SyscallError::Fault);
+        }
     }
     write_caps(resp.caps, &installed)?;
     Ok(0)
@@ -821,7 +825,9 @@ pub fn sys_ep_recv(
     header.reply = reply_raw;
     header_slice.write_val(&header)?;
     if !data.is_empty() {
-        UserSliceWrite::new(buf.data, data.len())?.copy_from(&data);
+        if UserSliceWrite::new(buf.data, data.len())?.copy_from(&data) != data.len() {
+            return Err(SyscallError::Fault);
+        }
     }
     write_caps(buf.caps, &installed)?;
     Ok(header.kind as u64)
@@ -890,6 +896,12 @@ pub fn sys_ep_reply_recv(
     flags: u64,
     timeout_ns: u64,
 ) -> Result<u64, SyscallError> {
+    // Validate all arguments for the receive half before consuming the
+    // single-use reply handle; an invalid recv request must leave the reply
+    // deliverable.
+    let _ = parse_common(flags, timeout_ns)?;
+    let _ = endpoint_handle(process, recv_h, EP_RECV)?;
+    let _ = read_msg_buf(recv_buf)?;
     sys_ep_reply(process, reply_h, reply_buf)?;
     sys_ep_recv(process, recv_h, recv_buf, flags, timeout_ns)
 }
@@ -908,7 +920,7 @@ pub fn sys_ep_bind_notif(
 
 /// SYS_NOTIF_CREATE (278).
 pub fn sys_notif_create(process: &Process, flags: u64) -> Result<u64, SyscallError> {
-    let flags = flags as u32;
+    let flags = u32::try_from(flags).map_err(|_| SyscallError::InvalidArgument)?;
     if flags & !IPC_NONBLOCK != 0 {
         return Err(SyscallError::InvalidArgument);
     }
@@ -943,8 +955,11 @@ pub fn sys_notif_wait(
 ) -> Result<u64, SyscallError> {
     let wait = parse_common(flags, timeout_ns)?;
     let (_, notif) = notification_handle(process, notif_h, NOTIF_WAIT)?;
+    // Validate the output buffer before waiting: otherwise an EFAULT would
+    // consume the notification bits and discard them.
+    let out = UserSliceReadWrite::new(out_ptr, size_of::<u64>())?;
     let bits = notif.wait(wait.nonblock, wait.deadline_ns)?;
-    UserSliceReadWrite::new(out_ptr, size_of::<u64>())?.write_val(&bits)?;
+    out.write_val(&bits).map_err(|_| SyscallError::Fault)?;
     Ok(0)
 }
 
@@ -959,7 +974,7 @@ pub fn sys_ns_bind(
     path_len: u64,
     flags: u64,
 ) -> Result<u64, SyscallError> {
-    let flags = flags as u32;
+    let flags = u32::try_from(flags).map_err(|_| SyscallError::InvalidArgument)?;
     if flags & !NS_BIND_REPLACE != 0 {
         return Err(SyscallError::InvalidArgument);
     }
@@ -993,7 +1008,7 @@ pub fn sys_ns_lookup(
     enforce_registry_lookup_for_current_task()?;
     enforce_path_for_current_task(&path, false, false, false)?;
     let ep = ns_v2::lookup_ep(&path).ok_or(SyscallError::NotFound)?;
-    let rights = rights as u32;
+    let rights = u32::try_from(rights).map_err(|_| SyscallError::InvalidArgument)?;
     let rights =
         EP_SEND | (rights & (EP_SEND | EP_XFER | RIGHT_TRANSFER | RIGHT_DUPLICATE | RIGHT_WAIT));
     let handle = process

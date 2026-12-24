@@ -109,20 +109,36 @@ pub fn sys_execve(
     }
 
     let mut path_buf = [0u8; 4096];
-    let path_slice = UserSliceRead::new(path_ptr, 4096).map_err(|_| SyscallError::Fault)?;
+    let mut len = 0usize;
 
-    let mut len = 0;
-
+    // Read the NUL-terminated path incrementally, never past the mapped page
+    // or the 4096-byte kernel buffer. Requiring all 4096 bytes to be mapped
+    // rejects valid paths placed near the end of a user page.
     loop {
-        if len >= 4096 {
+        if len >= path_buf.len() {
             return Err(SyscallError::ArgumentListTooLong);
-        } // Reused error code
-        let b = path_slice.read_u8(len).map_err(|_| SyscallError::Fault)?;
-        if b == 0 {
+        }
+        let remaining = path_buf.len() - len;
+        let addr = path_ptr
+            .checked_add(len as u64)
+            .ok_or(SyscallError::Fault)?;
+        let page_remaining = 4096 - (addr & 0xfff) as usize;
+        let chunk = core::cmp::min(remaining, page_remaining);
+        let path_slice = UserSliceRead::new(addr, chunk).map_err(|_| SyscallError::Fault)?;
+        let mut tmp = [0u8; 4096];
+        if path_slice.copy_to(&mut tmp[..chunk]) != chunk {
+            return Err(SyscallError::Fault);
+        }
+        if let Some(pos) = tmp[..chunk].iter().position(|&b| b == 0) {
+            path_buf[len..len + pos].copy_from_slice(&tmp[..pos]);
+            len += pos;
             break;
         }
-        path_buf[len] = b;
-        len += 1;
+        path_buf[len..len + chunk].copy_from_slice(&tmp[..chunk]);
+        len += chunk;
+        if len >= path_buf.len() {
+            return Err(SyscallError::ArgumentListTooLong);
+        }
     }
     let path_str =
         core::str::from_utf8(&path_buf[..len]).map_err(|_| SyscallError::InvalidArgument)?;
@@ -196,12 +212,6 @@ pub fn sys_execve(
     crate::entropy::fill_random(&mut canary_bytes);
     let stack_canary = u64::from_le_bytes(canary_bytes) | 1; // never 0
     write_bytes_to_as(&new_as_arc, stack_top - 8, &stack_canary.to_le_bytes())?;
-    current
-        .stack_canary
-        .store(stack_canary, core::sync::atomic::Ordering::Relaxed);
-    current
-        .stack_canary_addr
-        .store(stack_top - 8, core::sync::atomic::Ordering::Relaxed);
 
     let sp = setup_user_stack(
         &new_as_arc,
@@ -212,6 +222,15 @@ pub fn sys_execve(
         stack_base,
         stack_top - 8, // data must stay below the canary slot
     )?;
+
+    // Commit the new image's canary only after every fallible setup step
+    // succeeded: an exec failure must leave the old image intact.
+    current
+        .stack_canary
+        .store(stack_canary, core::sync::atomic::Ordering::Relaxed);
+    current
+        .stack_canary_addr
+        .store(stack_top - 8, core::sync::atomic::Ordering::Relaxed);
 
     // TLS setup (Variant II) if the ELF has a PT_TLS segment.
     let mut new_fs_base = 0u64;
@@ -404,14 +423,22 @@ fn setup_user_stack(
     let mut execfn_ptr = 0u64;
     if !exec_path.is_empty() {
         let len = (exec_path.len() + 1) as u64;
-        sp -= len;
+        sp = sp
+            .checked_sub(len)
+            .ok_or(SyscallError::ArgumentListTooLong)?;
+        if sp < stack_base {
+            return Err(SyscallError::ArgumentListTooLong);
+        }
         write_bytes_to_as(new_as, sp, exec_path)?;
         write_bytes_to_as(new_as, sp + exec_path.len() as u64, &[0])?;
         execfn_ptr = sp;
     }
 
     // Push 16 bytes of random seed for AT_RANDOM (deterministic fallback source).
-    sp -= 16;
+    sp = sp.checked_sub(16).ok_or(SyscallError::ArgumentListTooLong)?;
+    if sp < stack_base {
+        return Err(SyscallError::ArgumentListTooLong);
+    }
     let rand_ptr = sp;
     let seed = generate_aux_random_seed();
     write_bytes_to_as(new_as, rand_ptr, &seed)?;
@@ -446,18 +473,32 @@ fn setup_user_stack(
         + (env_ptrs.len() as u64 + 1)
         + ((auxv.len() as u64 + 1) * 2);
     let align_pad = (0u64.wrapping_sub(stack_words * size_ptr)) & 0xF;
-    sp -= align_pad;
+    sp = sp
+        .checked_sub(align_pad)
+        .ok_or(SyscallError::ArgumentListTooLong)?;
+    if sp < stack_base {
+        return Err(SyscallError::ArgumentListTooLong);
+    }
+
+    // Every word push below must stay inside the mapped stack; otherwise a
+    // large argv/envp would write into the guard page (or wrap) instead of
+    // returning E2BIG.
+    let push_word = |sp: &mut u64, value: u64| -> Result<(), SyscallError> {
+        *sp = sp
+            .checked_sub(size_ptr)
+            .ok_or(SyscallError::ArgumentListTooLong)?;
+        if *sp < stack_base {
+            return Err(SyscallError::ArgumentListTooLong);
+        }
+        write_u64_to_as(new_as, *sp, value)
+    };
 
     // AT_NULL terminator.
-    sp -= size_ptr;
-    write_u64_to_as(new_as, sp, 0)?;
-    sp -= size_ptr;
-    write_u64_to_as(new_as, sp, AT_NULL)?;
+    push_word(&mut sp, 0)?;
+    push_word(&mut sp, AT_NULL)?;
     for &(key, val) in auxv.iter().rev() {
-        sp -= size_ptr;
-        write_u64_to_as(new_as, sp, val)?;
-        sp -= size_ptr;
-        write_u64_to_as(new_as, sp, key)?;
+        push_word(&mut sp, val)?;
+        push_word(&mut sp, key)?;
     }
 
     // Push ENVP array
@@ -465,12 +506,10 @@ fn setup_user_stack(
     // [envp[n]]
     // ...
     // [envp[0]]
-    sp -= size_ptr;
-    write_u64_to_as(new_as, sp, 0)?; // NULL terminator
+    push_word(&mut sp, 0)?; // NULL terminator
 
     for &ptr in env_ptrs.iter().rev() {
-        sp -= size_ptr;
-        write_u64_to_as(new_as, sp, ptr)?;
+        push_word(&mut sp, ptr)?;
     }
     // Note: sp now points to envp[0]
 
@@ -479,18 +518,15 @@ fn setup_user_stack(
     // [argv[n]]
     // ...
     // [argv[0]]
-    sp -= size_ptr;
-    write_u64_to_as(new_as, sp, 0)?; // NULL terminator
+    push_word(&mut sp, 0)?; // NULL terminator
 
     for &ptr in str_ptrs.iter().rev() {
-        sp -= size_ptr;
-        write_u64_to_as(new_as, sp, ptr)?;
+        push_word(&mut sp, ptr)?;
     }
     // Note: sp now points to argv[0]
 
     // Push ARGC
-    sp -= size_ptr;
-    write_u64_to_as(new_as, sp, args.len() as u64)?;
+    push_word(&mut sp, args.len() as u64)?;
 
     debug_assert_eq!(sp & 0xF, 0);
 
@@ -504,10 +540,11 @@ fn read_string_array(ptr: u64) -> Result<Vec<Vec<u8>>, SyscallError> {
         return Ok(res);
     }
 
-    let mut arr_off = 0;
+    let mut arr_off = 0u64;
     loop {
         // Read string pointer from user memory (current AS)
-        let str_ptr = match UserSliceRead::new(ptr + arr_off, 8) {
+        let ptr_addr = ptr.checked_add(arr_off).ok_or(SyscallError::Fault)?;
+        let str_ptr = match UserSliceRead::new(ptr_addr, 8) {
             Ok(slice) => match slice.read_u64(0) {
                 Ok(p) => p,
                 Err(_) => return Err(SyscallError::Fault),
@@ -523,12 +560,13 @@ fn read_string_array(ptr: u64) -> Result<Vec<Vec<u8>>, SyscallError> {
         }
 
         let mut s = Vec::new();
-        let mut i = 0;
+        let mut i = 0u64;
         loop {
             if i > 4096 {
                 return Err(SyscallError::ArgumentListTooLong);
             }
-            let b = match UserSliceRead::new(str_ptr + i, 1) {
+            let addr = str_ptr.checked_add(i).ok_or(SyscallError::Fault)?;
+            let b = match UserSliceRead::new(addr, 1) {
                 Ok(slice) => match slice.read_u8(0) {
                     Ok(byte) => byte,
                     Err(_) => return Err(SyscallError::Fault),
@@ -538,11 +576,14 @@ fn read_string_array(ptr: u64) -> Result<Vec<Vec<u8>>, SyscallError> {
             if b == 0 {
                 break;
             }
+            if s.len() >= 4096 {
+                return Err(SyscallError::ArgumentListTooLong);
+            }
             s.push(b);
             i += 1;
         }
         res.push(s);
-        arr_off += 8;
+        arr_off = arr_off.checked_add(8).ok_or(SyscallError::Fault)?;
     }
     Ok(res)
 }

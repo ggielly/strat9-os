@@ -63,6 +63,11 @@ pub fn sys_thread_create(
     flags: u64,
     tls_base: u64,
 ) -> Result<u64, SyscallError> {
+    // The child's TLS base is installed into FS_BASE on context switch;
+    // reject a non-canonical address before it can #GP in ring 0.
+    if !super::canonical_user_addr(tls_base) {
+        return Err(SyscallError::InvalidArgument);
+    }
     let child = thread_ops::create_user_thread(
         thread_ops::UserEntryContext::from_frame(frame),
         entry,
@@ -81,18 +86,30 @@ pub fn sys_thread_join(tid: u64, status_ptr: u64, flags: u64) -> Result<u64, Sys
     }
 
     let wait_tid = u32::try_from(tid).map_err(|_| SyscallError::InvalidArgument)?;
+    // Validate the status destination before reaping: a bad pointer must not
+    // consume the join result and lose the child's status.
+    if status_ptr != 0 {
+        crate::memory::UserSliceWrite::new(status_ptr, 4)
+            .map_err(|_| SyscallError::Fault)?;
+    }
     let (joined_tid, status) = thread_ops::join_task(wait_tid)?;
     if status_ptr != 0 {
+        let bytes = (status as i32).to_ne_bytes();
         let out =
             crate::memory::UserSliceWrite::new(status_ptr, 4).map_err(|_| SyscallError::Fault)?;
-        out.copy_from(&(status as i32).to_ne_bytes());
+        if out.copy_from(&bytes) != bytes.len() {
+            return Err(SyscallError::Fault);
+        }
     }
     Ok(joined_tid as u64)
 }
 
 /// SYS_THREAD_EXIT (343): exit only the current thread.
 pub fn sys_thread_exit(exit_code: u64) -> Result<u64, SyscallError> {
-    let code = i32::try_from(exit_code).map_err(|_| SyscallError::InvalidArgument)?;
+    // Linux exit/exit_group codes are 32-bit integers; passing -1 via a
+    // sign-extended register must not turn into EINVAL and leave the thread
+    // stuck in its retry loop.
+    let code = exit_code as u32 as i32;
     thread_ops::exit_current_thread(code)
 }
 
@@ -112,7 +129,8 @@ pub fn sys_getpgid(pid: i64) -> Result<u64, SyscallError> {
             .map(|pgid| pgid as u64)
             .ok_or(SyscallError::Fault);
     }
-    get_pgid_by_pid(pid as u32)
+    let pid = u32::try_from(pid).map_err(|_| SyscallError::InvalidArgument)?;
+    get_pgid_by_pid(pid)
         .map(|pgid| pgid as u64)
         .ok_or(SyscallError::NotFound)
 }
@@ -134,7 +152,8 @@ pub fn sys_getsid(pid: i64) -> Result<u64, SyscallError> {
             .map(|sid| sid as u64)
             .ok_or(SyscallError::Fault);
     }
-    get_sid_by_pid(pid as u32)
+    let pid = u32::try_from(pid).map_err(|_| SyscallError::InvalidArgument)?;
+    get_sid_by_pid(pid)
         .map(|sid| sid as u64)
         .ok_or(SyscallError::NotFound)
 }
@@ -145,8 +164,16 @@ pub fn sys_setpgid(pid: i64, pgid: i64) -> Result<u64, SyscallError> {
         return Err(SyscallError::InvalidArgument);
     }
     let caller = current_task_id().ok_or(SyscallError::Fault)?;
-    let target_pid = if pid == 0 { None } else { Some(pid as u32) };
-    let new_pgid = if pgid == 0 { None } else { Some(pgid as u32) };
+    let target_pid = if pid == 0 {
+        None
+    } else {
+        Some(u32::try_from(pid).map_err(|_| SyscallError::InvalidArgument)?)
+    };
+    let new_pgid = if pgid == 0 {
+        None
+    } else {
+        Some(u32::try_from(pgid).map_err(|_| SyscallError::InvalidArgument)?)
+    };
     let final_pgid = set_process_group(caller, target_pid, new_pgid)?;
     Ok(final_pgid as u64)
 }
@@ -250,20 +277,28 @@ const ARCH_SET_FS: u64 = 0x1002;
 const ARCH_GET_FS: u64 = 0x1003;
 const ARCH_GET_GS: u64 = 0x1004;
 
-/// MSR addresses for FS/GS base.
+/// MSR addresses for FS base.
 const MSR_FS_BASE: u32 = 0xC000_0100;
-const MSR_GS_BASE: u32 = 0xC000_0101;
 
 /// SYS_ARCH_PRCTL (350): Architecture-specific process settings.
 ///
 /// Supported operations:
 /// - `ARCH_SET_FS` (0x1002): Set user-space FS.base (Thread Local Storage).
 /// - `ARCH_GET_FS` (0x1003): Read current FS.base into *arg.
+///
+/// `ARCH_SET_GS`/`ARCH_GET_GS` are rejected: the kernel does not carry a
+/// per-task user GS base across context switches, and the GS_BASE MSR holds
+/// the kernel per-CPU base while in ring 0 (writing it from a syscall would
+/// corrupt SWAPGS and leak the kernel GS base).
 #[cfg(target_arch = "x86_64")]
 pub fn sys_arch_prctl(code: u64, addr: u64) -> Result<u64, SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::Fault)?;
     match code {
         ARCH_SET_FS => {
+            // A non-canonical FS base raises #GP on WRMSR in ring 0.
+            if !super::canonical_user_addr(addr) {
+                return Err(SyscallError::InvalidArgument);
+            }
             // Store in task struct (so it survives context switches).
             task.user_fs_base.store(addr, Ordering::Relaxed);
             // Write to MSR immediately : we are the current task.
@@ -275,21 +310,13 @@ pub fn sys_arch_prctl(code: u64, addr: u64) -> Result<u64, SyscallError> {
             // Write the 8-byte value back to the provided user pointer.
             use crate::memory::UserSliceWrite;
             let out = UserSliceWrite::new(addr, 8).map_err(|_| SyscallError::Fault)?;
-            out.copy_from(&base.to_ne_bytes());
+            let bytes = base.to_ne_bytes();
+            if out.copy_from(&bytes) != bytes.len() {
+                return Err(SyscallError::Fault);
+            }
             Ok(0)
         }
-        ARCH_SET_GS => {
-            // GS slot not separately stored for now.
-            unsafe { wrmsr(MSR_GS_BASE, addr) };
-            Ok(0)
-        }
-        ARCH_GET_GS => {
-            let base = unsafe { rdmsr(MSR_GS_BASE) };
-            use crate::memory::UserSliceWrite;
-            let out = UserSliceWrite::new(addr, 8).map_err(|_| SyscallError::Fault)?;
-            out.copy_from(&base.to_ne_bytes());
-            Ok(0)
-        }
+        ARCH_SET_GS | ARCH_GET_GS => Err(SyscallError::NotSupported),
         _ => Err(SyscallError::InvalidArgument),
     }
 }
@@ -326,6 +353,7 @@ unsafe fn wrmsr(msr: u32, value: u64) {
 /// Must only be called with valid MSR addresses.
 #[inline]
 #[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
 unsafe fn rdmsr(msr: u32) -> u64 {
     let lo: u32;
     let hi: u32;
@@ -348,26 +376,34 @@ unsafe fn rdmsr(msr: u32) -> u64 {
 /// In the current single-threaded model, tgid and tid both map to a single
 /// task (pid == tid == tgid). We verify both match before delivering.
 pub fn sys_tgkill(tgid: u64, tid: u64, signum: u64) -> Result<u64, SyscallError> {
-    use crate::process::{get_task_by_pid, send_signal, Signal};
+    use crate::process::{get_task_by_id, get_task_id_by_tid, send_signal, Signal};
 
-    // Sanity check.
-    if signum as u32 >= 64 {
+    // Narrow each argument explicitly so high bits cannot alias another
+    // process/thread or bypass the signal range check.
+    let tgid = u32::try_from(tgid).map_err(|_| SyscallError::InvalidArgument)?;
+    let tid = u32::try_from(tid).map_err(|_| SyscallError::InvalidArgument)?;
+    let signum = u32::try_from(signum).map_err(|_| SyscallError::InvalidArgument)?;
+    if signum >= 64 {
         return Err(SyscallError::InvalidArgument);
     }
 
-    // Resolve tgid => task.
-    let task = get_task_by_pid(tgid as u32).ok_or(SyscallError::NotFound)?;
-
-    // Verify the tid matches (single-threaded: task.tid == task.pid).
-    if task.tid as u64 != tid && task.pid as u64 != tid {
+    let sender = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    let target_id = get_task_id_by_tid(tid).ok_or(SyscallError::NotFound)?;
+    let task = get_task_by_id(target_id).ok_or(SyscallError::NotFound)?;
+    if task.tgid != tgid {
         return Err(SyscallError::NotFound);
+    }
+    // Same permission rule as kill(2): otherwise any process could signal
+    // another user's thread through tgkill/tkill.
+    if !super::signal::has_kill_permission(&sender, target_id)? {
+        return Err(SyscallError::PermissionDenied);
     }
 
     if signum == 0 {
         return Ok(0); // existence check only
     }
 
-    let sig = Signal::from_u32(signum as u32).ok_or(SyscallError::InvalidArgument)?;
-    send_signal(task.id, sig)?;
+    let sig = Signal::from_u32(signum).ok_or(SyscallError::InvalidArgument)?;
+    send_signal(target_id, sig)?;
     Ok(0)
 }
