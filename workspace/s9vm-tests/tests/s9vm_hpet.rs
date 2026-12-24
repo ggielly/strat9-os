@@ -302,20 +302,22 @@ fn acpi_table_is_well_formed() {
     assert_eq!(table[8], hpet::TABLE_REVISION);
     let sum = table.iter().fold(0u8, |acc, byte| acc.wrapping_add(*byte));
     assert_eq!(sum, 0, "ACPI checksum must make the byte sum zero");
+    // Event Timer Block ID at offset 36.
+    let block_id = u32::from_le_bytes([table[36], table[37], table[38], table[39]]);
+    assert_eq!(block_id, hpet::TABLE_EVENT_TIMER_BLOCK_ID);
     // Generic address structure: system memory, 64-bit registers, base page.
-    assert_eq!(table[36], hpet::GAS_ADDRESS_SPACE_ID);
-    assert_eq!(table[37], hpet::GAS_REGISTER_BIT_WIDTH);
-    assert_eq!(table[38], hpet::GAS_REGISTER_BIT_OFFSET);
-    assert_eq!(table[39], hpet::GAS_ACCESS_SIZE);
+    assert_eq!(table[40], hpet::GAS_ADDRESS_SPACE_ID);
+    assert_eq!(table[41], hpet::GAS_REGISTER_BIT_WIDTH);
+    assert_eq!(table[42], hpet::GAS_REGISTER_BIT_OFFSET);
+    assert_eq!(table[43], hpet::GAS_ACCESS_SIZE);
     let base = u64::from_le_bytes([
-        table[40], table[41], table[42], table[43], table[44], table[45], table[46], table[47],
+        table[44], table[45], table[46], table[47], table[48], table[49], table[50], table[51],
     ]);
     assert_eq!(base, BASE_GPA);
-    let hpet_number = u16::from_le_bytes([table[48], table[49]]);
-    assert_eq!(hpet_number, hpet::TABLE_HPET_NUMBER);
-    let min_tick = u16::from_le_bytes([table[50], table[51]]);
+    assert_eq!(table[52], hpet::TABLE_HPET_NUMBER);
+    let min_tick = u16::from_le_bytes([table[53], table[54]]);
     assert_eq!(min_tick, hpet::TABLE_MINIMUM_TICK);
-    assert_eq!(table[52], hpet::TABLE_PAGE_PROTECTION);
+    assert_eq!(table[55], hpet::TABLE_PAGE_PROTECTION);
 }
 
 #[test]
