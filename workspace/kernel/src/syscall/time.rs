@@ -137,18 +137,23 @@ pub fn set_realtime_ns(unix_ns: u64) {
 ///
 /// # POSIX compatibility
 /// This follows the POSIX signature: `int clock_gettime(clockid_t clock_id, struct timespec *tp)`
+/// Read the current time in nanoseconds for a supported clock id.
+pub fn clock_gettime_ns(clock_id: u32) -> Result<u64, SyscallError> {
+    // CLOCK_MONOTONIC counts from boot; CLOCK_REALTIME is the RTC-backed
+    // wall clock (Unix epoch).
+    match clock_id {
+        CLOCK_MONOTONIC => Ok(current_time_ns()),
+        CLOCK_REALTIME => Ok(realtime_ns()),
+        _ => Err(SyscallError::InvalidArgument),
+    }
+}
+
 pub fn sys_clock_gettime(clock_id: u32, tp_ptr: u64) -> Result<u64, SyscallError> {
     if tp_ptr == 0 {
         return Err(SyscallError::Fault);
     }
 
-    // CLOCK_MONOTONIC counts from boot; CLOCK_REALTIME is the RTC-backed
-    // wall clock (Unix epoch).
-    let now_ns = match clock_id {
-        CLOCK_MONOTONIC => current_time_ns(),
-        CLOCK_REALTIME => realtime_ns(),
-        _ => return Err(SyscallError::InvalidArgument),
-    };
+    let now_ns = clock_gettime_ns(clock_id)?;
     let ts = TimeSpec::from_nanos(now_ns);
 
     let user = UserSliceReadWrite::new(tp_ptr, core::mem::size_of::<TimeSpec>())?;

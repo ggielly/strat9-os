@@ -3797,12 +3797,19 @@ fn stop_or_kill_silo_by_id(
 fn request_silo_task_termination(tasks: &HVec<TaskId, 64>, force_kill: bool) {
     for tid in tasks {
         if let Some(task) = crate::process::get_task_by_id(*tid) {
-            if force_kill || task.is_kernel() {
+            if task.is_kernel() {
                 crate::process::kill_task(*tid);
             } else {
-                // Allow user handlers to release their resources. A blocked or
-                // ignored SIGTERM keeps the silo Stopping until a force kill.
-                let _ = crate::process::send_signal(*tid, crate::process::Signal::SIGTERM);
+                // User tasks exit cleanly through signal delivery (normal
+                // syscall-return path) so their fds, IPC ports, bindings and
+                // deferred silo cleanup are released. A force stop sends
+                // SIGKILL instead of tearing the task down under its feet.
+                let signal = if force_kill {
+                    crate::process::Signal::SIGKILL
+                } else {
+                    crate::process::Signal::SIGTERM
+                };
+                let _ = crate::process::send_signal(*tid, signal);
             }
         }
     }

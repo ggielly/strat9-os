@@ -30,7 +30,7 @@ use crate::{
     sync::{waitqueue::WaitQueue, SpinLock},
     syscall::error::SyscallError,
 };
-use alloc::sync::Arc;
+use alloc::{boxed::Box, sync::Arc};
 
 pub const PIPE_BUF_SIZE: usize = 64 * 1024;
 
@@ -40,7 +40,9 @@ pub const MAX_ACTIVE_PIPES: usize = 256;
 
 /// Shared state for one pipe instance.
 struct PipeInner {
-    buf: [u8; PIPE_BUF_SIZE],
+    /// Heap-allocated ring: constructing a 64 KiB array inline builds it on
+    /// the kernel stack, which overflows small task stacks.
+    buf: Box<[u8]>,
     read_pos: usize,
     write_pos: usize,
     /// Number of bytes currently buffered.
@@ -58,7 +60,7 @@ impl PipeInner {
     /// Creates a new instance.
     fn new() -> Self {
         PipeInner {
-            buf: [0u8; PIPE_BUF_SIZE],
+            buf: alloc::vec![0u8; PIPE_BUF_SIZE].into_boxed_slice(),
             read_pos: 0,
             write_pos: 0,
             len: 0,

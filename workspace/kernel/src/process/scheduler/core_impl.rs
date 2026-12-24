@@ -841,6 +841,12 @@ pub(super) fn pick_next_task_local(cpu: &mut SchedulerCpu, cpu_index: usize) -> 
 
     next.set_state(TaskState::Running);
     next.last_cpu.store(cpu_index, Ordering::Relaxed);
+    let has_pending = next.pending_signals.unblocked(&next.blocked_signals) != 0;
+    crate::arch::percpu::arm_signal_hint_for_scheduled(
+        cpu_index,
+        next.id.as_u64(),
+        has_pending,
+    );
     let class = cpu.class_table.class_for_task(&next);
     cpu.current_task = Some(next.clone());
     super::publish_current_task(cpu_index, &next, class);

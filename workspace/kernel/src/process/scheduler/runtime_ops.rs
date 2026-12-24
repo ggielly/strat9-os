@@ -409,8 +409,10 @@ pub fn finish_switch() {
     // are consistent (no task in two places, no orphaned zombies, etc.).
     super::validate_scheduler_invariants();
 
+    let (drop_task, stale_requeue) = task_to_drop;
+    super::task_ops::defer_or_drop_dead_task(drop_task);
+    super::task_ops::defer_or_drop_dead_task(stale_requeue);
     super::task_ops::flush_deferred_silo_cleanups();
-    drop(task_to_drop);
 }
 
 /// Finalize a preemption-driven switch once the raw timer stub has already
@@ -514,8 +516,11 @@ pub fn finish_interrupt_switch() {
     super::deferred_work::process_deferred_work();
 
     // No scheduler lock held here: safe to drop the old task's `Arc` (its
-    // kernel stack is freed by `KernelStack::drop`).
-    drop(task_to_drop);
+    // kernel stack is freed by `KernelStack::drop`). Killed-while-running
+    // tasks are deferred to the normal cleanup drain.
+    let (drop_task, stale_requeue) = task_to_drop;
+    super::task_ops::defer_or_drop_dead_task(drop_task);
+    super::task_ops::defer_or_drop_dead_task(stale_requeue);
 }
 
 /// Yield the current task to allow other tasks to run (cooperative).
@@ -957,6 +962,7 @@ pub fn maybe_preempt_from_interrupt(
     if decision.is_some() && cpu_is_valid(cpu_index) {
         CPU_PREEMPT_COUNT[cpu_index].fetch_add(1, Ordering::Relaxed);
     }
+    super::task_ops::defer_or_drop_dead_task(_task_to_drop.take());
 
     decision
 }
