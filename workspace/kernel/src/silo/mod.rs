@@ -846,6 +846,34 @@ mod abi_layout_tests {
         assert_eq!(core::mem::offset_of!(ModuleInfo, data_size), 32);
         assert_eq!(core::mem::offset_of!(ModuleInfo, total_size), 56);
     }
+
+    #[test]
+    fn spawn_invariants_block_user_hardware_and_control() {
+        let user = SiloId::new(1000);
+        assert!(kernel_check_spawn_invariants(&user, &OctalMode::from_octal(0o010)).is_err());
+        assert!(kernel_check_spawn_invariants(&user, &OctalMode::from_octal(0o100)).is_err());
+        assert!(kernel_check_spawn_invariants(&user, &OctalMode::from_octal(0o004)).is_ok());
+        let critical = SiloId::new(1);
+        assert!(kernel_check_spawn_invariants(&critical, &OctalMode::from_octal(0o777)).is_ok());
+    }
+
+    #[test]
+    fn unsigned_cmod_is_rejected_and_header_overlap_blocked() {
+        let mut data = [0u8; 256];
+        data[..4].copy_from_slice(b"CMOD");
+        let hdr = unsafe { &mut *(data.as_mut_ptr() as *mut Strat9ModuleHeader) };
+        hdr.version = 1;
+        hdr.cpu_arch = 0;
+        hdr.flags = 0;
+        assert!(parse_module_header(&data).is_err());
+        // Signed flag alone must still fail closed without a trusted key.
+        hdr.flags = MODULE_FLAG_SIGNED;
+        assert!(parse_module_header(&data).is_err());
+        // Code offset inside the unsigned header is rejected structurally.
+        hdr.code_offset = 0;
+        hdr.code_size = 4096;
+        assert!(parse_module_header(&data).is_err());
+    }
 }
 
 // data0 encoding for Crashed:
@@ -1018,16 +1046,6 @@ impl Silo {
         self.grants.clear();
     }
 
-    /// Add a grant, merging write access into an existing matching entry.
-    fn add_grant(&mut self, entry: GrantEntry) -> Result<(), SyscallError> {
-        for existing in self.grants.iter_mut() {
-            if existing.same_subject(&entry) {
-                existing.merge_from(&entry);
-                return Ok(());
-            }
-        }
-        self.grants.push(entry).map_err(|_| SyscallError::NoSpace)
-    }
 }
 
 impl SiloManager {
@@ -1066,6 +1084,11 @@ impl SiloManager {
         name.push_str(&id.sid.to_string());
 
         let family = decode_family(config.family)?;
+        if config.flags & SILO_FLAG_ADMIN != 0
+            && (family != StrateFamily::SYS || id.tier == SiloTier::User)
+        {
+            return Err(SyscallError::PermissionDenied);
+        }
 
         let silo = Silo {
             id,
@@ -1332,13 +1355,37 @@ fn parse_module_header(data: &[u8]) -> Result<Option<Strat9ModuleHeader>, Syscal
         return Err(SyscallError::InvalidArgument);
     }
 
+    let header_size = core::mem::size_of::<Strat9ModuleHeader>() as u64;
+    // Code/data must live in the signed payload (after the header), so the
+    // unsigned header bytes can never be mapped as executable code or data.
+    if (header.code_size != 0 && header.code_offset < header_size)
+        || (header.data_size != 0 && header.data_offset < header_size)
+    {
+        return Err(SyscallError::InvalidArgument);
+    }
+    for table_offset in [
+        header.export_table_offset,
+        header.import_table_offset,
+        header.relocation_table_offset,
+    ] {
+        if table_offset != 0 && table_offset < header_size {
+            return Err(SyscallError::InvalidArgument);
+        }
+    }
+
     // Flags/signature checks (Ed25519 cryptographic verification).
     //
     // Security: the signed payload is code+data ONLY (after the header).
     // The header (containing key_id and signature) is NOT signed. This
     // prevents an attacker from embedding a known key_id to trick the
     // kernel into looking up a legitimate key while verifying a bad sig.
-    if header.flags & MODULE_FLAG_SIGNED != 0 {
+    // Unsigned CMOD blobs are rejected outright so clearing the flag in the
+    // unsigned header cannot bypass verification.
+    if header.flags & MODULE_FLAG_SIGNED == 0 {
+        log::warn!("[cmod] unsigned CMOD rejected");
+        return Err(SyscallError::PermissionDenied);
+    }
+    {
         // Compute offsets from the packed struct layout : never hardcode.
         let key_id_offset = core::mem::offset_of!(Strat9ModuleHeader, key_id);
         let sig_offset = core::mem::offset_of!(Strat9ModuleHeader, signature);
@@ -1381,21 +1428,27 @@ fn parse_module_header(data: &[u8]) -> Result<Option<Strat9ModuleHeader>, Syscal
 
 /// Reads u32 le.
 fn read_u32_le(data: &[u8], offset: usize) -> Result<u32, SyscallError> {
-    if offset + 4 > data.len() {
+    let end = offset
+        .checked_add(4)
+        .ok_or(SyscallError::InvalidArgument)?;
+    if end > data.len() {
         return Err(SyscallError::InvalidArgument);
     }
     let mut buf = [0u8; 4];
-    buf.copy_from_slice(&data[offset..offset + 4]);
+    buf.copy_from_slice(&data[offset..end]);
     Ok(u32::from_le_bytes(buf))
 }
 
 /// Reads u64 le.
 fn read_u64_le(data: &[u8], offset: usize) -> Result<u64, SyscallError> {
-    if offset + 8 > data.len() {
+    let end = offset
+        .checked_add(8)
+        .ok_or(SyscallError::InvalidArgument)?;
+    if end > data.len() {
         return Err(SyscallError::InvalidArgument);
     }
     let mut buf = [0u8; 8];
-    buf.copy_from_slice(&data[offset..offset + 8]);
+    buf.copy_from_slice(&data[offset..end]);
     Ok(u64::from_le_bytes(buf))
 }
 
@@ -1411,8 +1464,16 @@ fn resolve_export_offset(module: &ModuleImage, ordinal: u64) -> Result<u64, Sysc
         return Err(SyscallError::InvalidArgument);
     }
     // Layout: u32 count + u32 reserved, then u64 entries.
-    let entries_off = table_off + 8;
-    let entry_off = entries_off + (ordinal as usize * 8);
+    let entries_off = table_off
+        .checked_add(8)
+        .ok_or(SyscallError::InvalidArgument)?;
+    let ordinal_off = usize::try_from(ordinal)
+        .ok()
+        .and_then(|n| n.checked_mul(8))
+        .ok_or(SyscallError::InvalidArgument)?;
+    let entry_off = entries_off
+        .checked_add(ordinal_off)
+        .ok_or(SyscallError::InvalidArgument)?;
     let rva = read_u64_le(module.data.as_slice(), entry_off)?;
     Ok(rva)
 }
@@ -1617,6 +1678,9 @@ pub fn set_current_silo_label_from_path(path: &str) -> Result<(), SyscallError> 
     let Some(label) = extract_strate_label(path) else {
         return Ok(());
     };
+    if !is_valid_label(&label) {
+        return Ok(());
+    }
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     let mut mgr = SILO_MANAGER.lock();
     let Some(silo_id) = mgr.silo_for_task(task.id) else {
@@ -2547,22 +2611,22 @@ pub fn sys_silo_config(handle: u64, res_ptr: u64) -> Result<u64, SyscallError> {
     if config.sid != 0 && config.sid != silo.id.sid {
         return Err(SyscallError::InvalidArgument);
     }
+    if config.flags & SILO_FLAG_ADMIN != 0
+        && (family != StrateFamily::SYS || silo.id.tier == SiloTier::User)
+    {
+        return Err(SyscallError::PermissionDenied);
+    }
     let requested_mode = OctalMode::from_octal(config.mode);
     kernel_check_spawn_invariants(&silo.id, &requested_mode)?;
     // Identity/mode/capability changes are only allowed while the silo has no
     // live tasks. Memory caps have their own live path (`kernel_limit_silo`).
+    // Reject the whole call while live: checking only a subset of fields let
+    // callers mutate unchecked limits on a running silo.
     let editable = matches!(
         silo.state,
         SiloState::Created | SiloState::Ready | SiloState::Stopped | SiloState::Crashed
     );
-    if !editable
-        && (config.family != silo.config.family
-            || config.flags != silo.config.flags
-            || requested_mode != silo.mode
-            || config.mem_max != silo.config.mem_max
-            || granted_caps != silo.granted_caps
-            || granted_resources != silo.granted_resources)
-    {
+    if !editable {
         return Err(SyscallError::InvalidArgument);
     }
     if silo.sandboxed && !requested_mode.is_subset_of(&silo.mode) {
@@ -2662,9 +2726,17 @@ pub fn sys_silo_grant(silo_handle: u64, desc_ptr: u64, count: u64) -> Result<u64
         }
     }
 
+    // Apply all entries atomically: a capacity failure must not leave a
+    // partially updated grant set.
+    let mut staged = silo.grants.clone();
     for entry in entries {
-        silo.add_grant(entry)?;
+        if let Some(existing) = staged.iter_mut().find(|e| e.same_subject(&entry)) {
+            existing.merge_from(&entry);
+        } else if staged.push(entry).is_err() {
+            return Err(SyscallError::NoSpace);
+        }
     }
+    silo.grants = staged;
     Ok(0)
 }
 
