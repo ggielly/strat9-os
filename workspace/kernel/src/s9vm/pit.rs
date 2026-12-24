@@ -301,6 +301,99 @@ impl Pit {
         }
     }
 
+    /// Serialises all three channels and the IRQ level.
+    pub fn snapshot_state(&self) -> alloc::vec::Vec<u8> {
+        let mut out = alloc::vec::Vec::with_capacity(61);
+        for channel in &self.channels {
+            out.push(match channel.access {
+                Access::Latch => 0,
+                Access::LoByte => 1,
+                Access::HiByte => 2,
+                Access::LoHi => 3,
+            });
+            out.push(match channel.mode {
+                Mode::Zero => 0,
+                Mode::One => 1,
+                Mode::Two => 2,
+                Mode::Three => 3,
+                Mode::Four => 4,
+                Mode::Five => 5,
+            });
+            out.push(u8::from(channel.bcd));
+            out.push(u8::from(channel.programmed));
+            out.extend_from_slice(&channel.reload.to_le_bytes());
+            out.extend_from_slice(&channel.count.to_le_bytes());
+            out.push(u8::from(channel.running));
+            out.push(channel.write_low);
+            out.push(u8::from(channel.write_high));
+            out.push(u8::from(channel.read_high));
+            match channel.latched {
+                Some(value) => {
+                    out.push(1);
+                    out.extend_from_slice(&value.to_le_bytes());
+                }
+                None => {
+                    out.push(0);
+                    out.extend_from_slice(&0u16.to_le_bytes());
+                }
+            }
+            out.push(u8::from(channel.latch_high));
+        }
+        out.push(u8::from(self.irq));
+        out
+    }
+
+    /// Restores the state produced by [`Self::snapshot_state`].
+    pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
+        if bytes.len() != 61 {
+            return false;
+        }
+        let mut cursor = 0usize;
+        let mut channels = [Channel::new(); CHANNELS];
+        for channel in &mut channels {
+            channel.access = match bytes[cursor] {
+                0 => Access::Latch,
+                1 => Access::LoByte,
+                2 => Access::HiByte,
+                3 => Access::LoHi,
+                _ => return false,
+            };
+            cursor += 1;
+            channel.mode = match bytes[cursor] {
+                0 => Mode::Zero,
+                1 => Mode::One,
+                2 => Mode::Two,
+                3 => Mode::Three,
+                4 => Mode::Four,
+                5 => Mode::Five,
+                _ => return false,
+            };
+            cursor += 1;
+            channel.bcd = bytes[cursor] != 0;
+            channel.programmed = bytes[cursor + 1] != 0;
+            cursor += 2;
+            channel.reload = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4]));
+            cursor += 4;
+            channel.count = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4]));
+            cursor += 4;
+            channel.running = bytes[cursor] != 0;
+            channel.write_low = bytes[cursor + 1];
+            channel.write_high = bytes[cursor + 2] != 0;
+            channel.read_high = bytes[cursor + 3] != 0;
+            cursor += 4;
+            let present = bytes[cursor] != 0;
+            cursor += 1;
+            let latched = u16::from_le_bytes(bytes[cursor..cursor + 2].try_into().unwrap_or([0; 2]));
+            cursor += 2;
+            channel.latched = present.then_some(latched);
+            channel.latch_high = bytes[cursor] != 0;
+            cursor += 1;
+        }
+        self.channels = channels;
+        self.irq = bytes[cursor] != 0;
+        true
+    }
+
     /// Reads one PIT register. `offset` is `port - BASE_PORT`.
     ///
     /// Offsets 0..2 read a channel data port (latched count when a latch

@@ -97,6 +97,8 @@ pub const fn handles_port(port: u16) -> bool {
     port == DATA_PORT || port == STATUS_PORT
 }
 
+use alloc::vec::Vec;
+
 /// Minimal 8042 state with a small controller-to-host output queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyboardController {
@@ -142,6 +144,56 @@ impl KeyboardController {
             output_port_write: false,
             controller_data: false,
         }
+    }
+
+    /// Serialises the controller queues, counters and state flags.
+    pub fn snapshot_state(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64);
+        out.extend_from_slice(&self.output);
+        out.push(self.output_len);
+        out.extend_from_slice(&self.input);
+        out.push(self.input_len);
+        out.push(self.last_command);
+        out.extend_from_slice(&self.data_reads.to_le_bytes());
+        out.extend_from_slice(&self.reply_reads.to_le_bytes());
+        out.extend_from_slice(&self.scancode_reads.to_le_bytes());
+        out.push(u8::from(self.output_port_write));
+        out.push(u8::from(self.controller_data));
+        out
+    }
+
+    /// Restores the state produced by [`Self::snapshot_state`].
+    pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
+        let expected = OUTPUT_CAPACITY + 1 + INPUT_CAPACITY + 1 + 1 + 12 + 2;
+        if bytes.len() != expected {
+            return false;
+        }
+        let mut cursor = 0usize;
+        self.output.copy_from_slice(&bytes[cursor..cursor + OUTPUT_CAPACITY]);
+        cursor += OUTPUT_CAPACITY;
+        self.output_len = bytes[cursor];
+        cursor += 1;
+        self.input.copy_from_slice(&bytes[cursor..cursor + INPUT_CAPACITY]);
+        cursor += INPUT_CAPACITY;
+        self.input_len = bytes[cursor];
+        cursor += 1;
+        if usize::from(self.output_len) > OUTPUT_CAPACITY
+            || usize::from(self.input_len) > INPUT_CAPACITY
+        {
+            return false;
+        }
+        self.last_command = bytes[cursor];
+        cursor += 1;
+        self.data_reads = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4]));
+        cursor += 4;
+        self.reply_reads = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4]));
+        cursor += 4;
+        self.scancode_reads =
+            u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4]));
+        cursor += 4;
+        self.output_port_write = bytes[cursor] != 0;
+        self.controller_data = bytes[cursor + 1] != 0;
+        true
     }
 
     /// Queues one set-1 scancode as if the PS/2 keyboard sent it.

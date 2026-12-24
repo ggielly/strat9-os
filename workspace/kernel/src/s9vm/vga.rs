@@ -56,6 +56,8 @@ pub fn handles_port(port: u16) -> bool {
     (MONO_BASE..=0x3BF).contains(&port) || (COLOUR_BASE..=COLOUR_END).contains(&port)
 }
 
+use alloc::vec::Vec;
+
 /// Minimal VGA register state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Vga {
@@ -93,6 +95,52 @@ impl Vga {
             dac_read_active: false,
             status_flip: false,
         }
+    }
+
+    /// Serialises the VGA register files and indices.
+    pub fn snapshot_state(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(32 + 8 + 16 + 32 + 12);
+        out.extend_from_slice(&self.attribute);
+        out.extend_from_slice(&self.sequencer);
+        out.extend_from_slice(&self.graphics);
+        out.extend_from_slice(&self.crtc);
+        out.extend_from_slice(&[
+            self.attribute_index,
+            self.sequencer_index,
+            self.graphics_index,
+            self.crtc_index,
+            self.dac_read_index,
+            self.dac_write_index,
+            u8::from(self.dac_read_active),
+            u8::from(self.status_flip),
+        ]);
+        out
+    }
+
+    /// Restores the state produced by [`Self::snapshot_state`].
+    pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
+        let len = 32 + 8 + 16 + 32 + 8;
+        if bytes.len() != len {
+            return false;
+        }
+        let mut cursor = 0usize;
+        self.attribute.copy_from_slice(&bytes[cursor..cursor + 32]);
+        cursor += 32;
+        self.sequencer.copy_from_slice(&bytes[cursor..cursor + 8]);
+        cursor += 8;
+        self.graphics.copy_from_slice(&bytes[cursor..cursor + 16]);
+        cursor += 16;
+        self.crtc.copy_from_slice(&bytes[cursor..cursor + 32]);
+        cursor += 32;
+        self.attribute_index = bytes[cursor];
+        self.sequencer_index = bytes[cursor + 1];
+        self.graphics_index = bytes[cursor + 2];
+        self.crtc_index = bytes[cursor + 3];
+        self.dac_read_index = bytes[cursor + 4];
+        self.dac_write_index = bytes[cursor + 5];
+        self.dac_read_active = bytes[cursor + 6] != 0;
+        self.status_flip = bytes[cursor + 7] != 0;
+        true
     }
 
     /// Reads one port. `None` means "not a modelled register".

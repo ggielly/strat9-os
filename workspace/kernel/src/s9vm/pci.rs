@@ -2308,6 +2308,314 @@ impl PciHostBridge {
         Ok(address)
     }
 
+    /// Serialises the whole PCI bridge state: configuration address, routing,
+    /// every function (configuration space, BARs, virtio transport, MSI-X
+    /// table/PBA/queue state/messages).
+    pub fn snapshot_state(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&self.config_address.to_le_bytes());
+        out.extend_from_slice(&(self.routing.routes.len() as u32).to_le_bytes());
+        for route in &self.routing.routes {
+            out.extend_from_slice(&[route.device, route.pin, route.gsi]);
+        }
+        out.extend_from_slice(&(self.functions.len() as u32).to_le_bytes());
+        for function in &self.functions {
+            out.extend_from_slice(&[
+                function.address.bus,
+                function.address.device,
+                function.address.function,
+            ]);
+            out.extend_from_slice(function.config.bytes());
+            for bar in &function.bars {
+                match bar {
+                    None => out.push(0),
+                    Some(bar) => {
+                        out.push(1);
+                        out.push(bar.index);
+                        out.push(match bar.kind {
+                            BarKind::Memory32 => 0,
+                            BarKind::Memory64 => 1,
+                            BarKind::Io => 2,
+                        });
+                        out.extend_from_slice(&bar.size.to_le_bytes());
+                        out.extend_from_slice(&bar.address.to_le_bytes());
+                        out.push(u8::from(bar.prefetchable));
+                        out.push(u8::from(bar.probe_low));
+                        out.push(u8::from(bar.probe_high));
+                    }
+                }
+            }
+            match &function.kind {
+                FunctionKind::HostBridge => out.push(0),
+                FunctionKind::Virtio(device) => {
+                    out.push(1);
+                    out.push(device.device_type);
+                    out.extend_from_slice(&device.common.device_features.to_le_bytes());
+                    out.extend_from_slice(&device.common.driver_features.to_le_bytes());
+                    out.extend_from_slice(&device.common.msix_config.to_le_bytes());
+                    out.extend_from_slice(&device.common.num_queues.to_le_bytes());
+                    out.push(device.common.device_status);
+                    out.push(device.common.config_generation);
+                    out.extend_from_slice(&device.common.queue_select.to_le_bytes());
+                    out.extend_from_slice(&(device.common.queues.len() as u32).to_le_bytes());
+                    for queue in &device.common.queues {
+                        out.extend_from_slice(&queue.size.to_le_bytes());
+                        out.extend_from_slice(&queue.msix_vector.to_le_bytes());
+                        out.push(u8::from(queue.enabled));
+                        out.extend_from_slice(&queue.desc.to_le_bytes());
+                        out.extend_from_slice(&queue.avail.to_le_bytes());
+                        out.extend_from_slice(&queue.used.to_le_bytes());
+                    }
+                    out.push(device.isr);
+                    out.extend_from_slice(&(device.notifications.len() as u32).to_le_bytes());
+                    for queue in &device.notifications {
+                        out.extend_from_slice(&queue.to_le_bytes());
+                    }
+                    out.extend_from_slice(&device.msix_control.to_le_bytes());
+                    out.extend_from_slice(&(device.msix_entries.len() as u32).to_le_bytes());
+                    for entry in &device.msix_entries {
+                        out.extend_from_slice(&entry.address.to_le_bytes());
+                        out.extend_from_slice(&entry.data.to_le_bytes());
+                        out.push(u8::from(entry.masked));
+                    }
+                    out.extend_from_slice(&(device.msix_pending.len() as u32).to_le_bytes());
+                    for pending in &device.msix_pending {
+                        out.push(u8::from(*pending));
+                    }
+                    out.extend_from_slice(&(device.msix_messages.len() as u32).to_le_bytes());
+                    for (address, data) in &device.msix_messages {
+                        out.extend_from_slice(&address.to_le_bytes());
+                        out.extend_from_slice(&data.to_le_bytes());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Restores the state produced by [`Self::snapshot_state`].
+    pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
+        let mut cursor = 0usize;
+        fn take<'a>(bytes: &'a [u8], cursor: &mut usize, len: usize) -> Option<&'a [u8]> {
+            let end = cursor.checked_add(len)?;
+            if end > bytes.len() {
+                return None;
+            }
+            let slice = &bytes[*cursor..end];
+            *cursor = end;
+            Some(slice)
+        }
+        macro_rules! u8v {
+            () => {{
+                let Some(v) = take(bytes, &mut cursor, 1) else {
+                    return false;
+                };
+                v[0]
+            }};
+        }
+        macro_rules! u16v {
+            () => {{
+                let Some(v) = take(bytes, &mut cursor, 2) else {
+                    return false;
+                };
+                u16::from_le_bytes(v.try_into().unwrap())
+            }};
+        }
+        macro_rules! u32v {
+            () => {{
+                let Some(v) = take(bytes, &mut cursor, 4) else {
+                    return false;
+                };
+                u32::from_le_bytes(v.try_into().unwrap())
+            }};
+        }
+        macro_rules! u64v {
+            () => {{
+                let Some(v) = take(bytes, &mut cursor, 8) else {
+                    return false;
+                };
+                u64::from_le_bytes(v.try_into().unwrap())
+            }};
+        }
+        let config_address = u32v!();
+        let route_count = u32v!() as usize;
+        if route_count > 1024 {
+            return false;
+        }
+        let mut routes = Vec::with_capacity(route_count);
+        for _ in 0..route_count {
+            let Some(raw) = take(bytes, &mut cursor, 3) else {
+                return false;
+            };
+            routes.push(Route {
+                device: raw[0],
+                pin: raw[1],
+                gsi: raw[2],
+            });
+        }
+        let function_count = u32v!() as usize;
+        if function_count > 256 {
+            return false;
+        }
+        let mut functions = Vec::with_capacity(function_count);
+        for _ in 0..function_count {
+            let Some(raw) = take(bytes, &mut cursor, 3) else {
+                return false;
+            };
+            let Ok(address) = PciAddress::new(raw[0], raw[1], raw[2]) else {
+                return false;
+            };
+            let Some(config_bytes) = take(bytes, &mut cursor, CONFIG_SPACE_SIZE) else {
+                return false;
+            };
+            let mut bars: [Option<Bar>; 6] = [None; 6];
+            for slot in &mut bars {
+                let present = u8v!();
+                if present != 0 {
+                    let index = u8v!();
+                    let kind = match u8v!() {
+                        0 => BarKind::Memory32,
+                        1 => BarKind::Memory64,
+                        2 => BarKind::Io,
+                        _ => return false,
+                    };
+                    let size = u64v!();
+                    let bar_address = u64v!();
+                    let prefetchable = u8v!() != 0;
+                    let probe_low = u8v!() != 0;
+                    let probe_high = u8v!() != 0;
+                    if usize::from(index) >= 6 {
+                        return false;
+                    }
+                    *slot = Some(Bar {
+                        index,
+                        kind,
+                        size,
+                        address: bar_address,
+                        prefetchable,
+                        probe_low,
+                        probe_high,
+                    });
+                }
+            }
+            let kind_tag = u8v!();
+            let kind = match kind_tag {
+                0 => FunctionKind::HostBridge,
+                1 => {
+                    let device_type = u8v!();
+                    let device_features = u64v!();
+                    let driver_features = u64v!();
+                    let msix_config = u16v!();
+                    let num_queues = u16v!();
+                    let device_status = u8v!();
+                    let config_generation = u8v!();
+                    let queue_select = u16v!();
+                    let queue_count = u32v!() as usize;
+                    if queue_count > 256 {
+                        return false;
+                    }
+                    let mut queues = Vec::with_capacity(queue_count);
+                    for _ in 0..queue_count {
+                        queues.push(QueueState {
+                            size: u16v!(),
+                            msix_vector: u16v!(),
+                            enabled: u8v!() != 0,
+                            desc: u64v!(),
+                            avail: u64v!(),
+                            used: u64v!(),
+                        });
+                    }
+                    let isr = u8v!();
+                    let notification_count = u32v!() as usize;
+                    if notification_count > MAX_PENDING_NOTIFICATIONS {
+                        return false;
+                    }
+                    let mut notifications = Vec::with_capacity(notification_count);
+                    for _ in 0..notification_count {
+                        notifications.push(u16v!());
+                    }
+                    let msix_control = u16v!();
+                    let entry_count = u32v!() as usize;
+                    if entry_count > 256 {
+                        return false;
+                    }
+                    let mut msix_entries = Vec::with_capacity(entry_count);
+                    for _ in 0..entry_count {
+                        msix_entries.push(MsixEntry {
+                            address: u64v!(),
+                            data: u32v!(),
+                            masked: u8v!() != 0,
+                        });
+                    }
+                    let pending_count = u32v!() as usize;
+                    if pending_count > 256 {
+                        return false;
+                    }
+                    let mut msix_pending = Vec::with_capacity(pending_count);
+                    for _ in 0..pending_count {
+                        msix_pending.push(u8v!() != 0);
+                    }
+                    let message_count = u32v!() as usize;
+                    if message_count > 64 {
+                        return false;
+                    }
+                    let mut msix_messages = Vec::with_capacity(message_count);
+                    for _ in 0..message_count {
+                        msix_messages.push((u64v!(), u32v!()));
+                    }
+                    let Ok(mut device) = VirtioPciDevice::new(device_type) else {
+                        return false;
+                    };
+                    device.common.device_features = device_features;
+                    device.common.driver_features = driver_features;
+                    device.common.msix_config = msix_config;
+                    device.common.num_queues = num_queues;
+                    device.common.device_status = device_status;
+                    device.common.config_generation = config_generation;
+                    device.common.queue_select = queue_select;
+                    device.common.queues = queues;
+                    device.isr = isr;
+                    device.notifications = notifications;
+                    device.msix_control = msix_control;
+                    device.msix_entries = msix_entries;
+                    device.msix_pending = msix_pending;
+                    device.msix_messages = msix_messages;
+                    FunctionKind::Virtio(device)
+                }
+                _ => return false,
+            };
+            let mut function = match kind {
+                FunctionKind::Virtio(ref device) => {
+                    let Ok(mut f) = PciFunction::new_virtio(address, device.device_type) else {
+                        return false;
+                    };
+                    f.kind = kind;
+                    f
+                }
+                FunctionKind::HostBridge => {
+                    let mut f = PciFunction::new_host_bridge(address);
+                    f.kind = kind;
+                    f
+                }
+            };
+            function.config.bytes.copy_from_slice(config_bytes);
+            function.bars = bars;
+            functions.push(function);
+        }
+        if cursor != bytes.len() {
+            return false;
+        }
+        self.config_address = config_address;
+        self.routing = Routing { routes };
+        self.functions = functions;
+        self.functions.sort_by_key(PciFunction::address);
+        for device in 0..DEVICES_PER_BUS {
+            self.update_multifunction(device);
+        }
+        self.refresh_memory_map();
+        true
+    }
+
     /// Completes `queue` on the virtio function at `address`, raising its
     /// MSI-X vector (or legacy ISR bit). Returns `false` for a missing
     /// function, unknown queue or disabled queue.
