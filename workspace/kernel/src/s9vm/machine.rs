@@ -192,10 +192,21 @@ impl Machine {
         let mut seed = [0u8; 8];
         crate::entropy::fill_random(&mut seed);
         devices.rng.mix_seed(u64::from_le_bytes(seed));
+        let mut cpuid = CpuidPolicy::new();
+        let host = crate::arch::x86_64::cpuid::host();
+        use crate::arch::x86_64::cpuid::CpuFeatures;
+        if host
+            .features
+            .contains(CpuFeatures::XSAVE | CpuFeatures::OSXSAVE | CpuFeatures::AVX)
+            && host.supported_xcr0 & 0x7 == 0x7
+        {
+            let size = crate::arch::x86_64::cpuid::xsave_size_for_xcr0(0x7) as u32;
+            cpuid.enable_xsave_avx(size, host.features.contains(CpuFeatures::AVX2));
+        }
         Self {
             devices,
             memory: HhdmMemory,
-            cpuid: CpuidPolicy::new(),
+            cpuid,
         }
     }
 
