@@ -1,5 +1,7 @@
 //! L2: guest 8259A PIC and I/O APIC models (real kernel modules, not executed).
 
+extern crate alloc;
+
 #[path = "../../kernel/src/s9vm/apic.rs"]
 mod apic;
 #[path = "../../kernel/src/s9vm/ioapic.rs"]

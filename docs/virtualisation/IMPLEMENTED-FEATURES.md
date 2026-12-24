@@ -137,7 +137,16 @@
   capturent/restaurent le disque bloc, le générateur RNG, l'ensemble de pages
   du balloon, les entrées/sorties du console, l'état/cadres du réseau, les
   paquets vsock, le HPET (compteur, config, ISR, comparateurs) et le CMOS RTC
-  (horloge, statuts, accumulateurs, RAM). L'IOMMU expose
+  (horloge, statuts, accumulateurs, RAM), ainsi que tous les dispositifs
+  legacy : PIC 8259 (deux chips, IRR/ISR/IMR/ICW/OCW), PIT (3 canaux, modes,
+  compteurs, latchs), UART 16550 (registres, files entrée/sortie), VGA
+  (registres indexés + indices DAC), clavier 8042 (files, compteurs, flags),
+  contrôleur FDC (image, commande/résultats, transfert en attente), fw_cfg
+  (sélecteurs, curseur, fichiers nommés, entrées legacy), IOAPIC (ID,
+  redirections 24 pins, niveaux de lignes, remote-IRR) et pont PCI complet
+  (adresse CAM, routage, espaces de configuration 256 o, BARs avec état de
+  probe, fonctions host bridge et virtio-PCI avec configuration commune,
+  files, ISR, notifications, table/PBA/MSI-X, messages MSI en attente). L'IOMMU expose
   `IommuModel::snapshot`/`from_snapshot` : domaines, feuilles 4K/2M avec
   permissions, table de contextes, dispositifs passthrough, compteurs et
   allocation d'identifiants, avec validation complète (chevauchements,
@@ -151,7 +160,8 @@
   déterminisme, corruption magie/checksum/version, troncature/octets
   résiduels, limites), `s9vm_iommu` (round-trip domaines/mappings/devices/
   passthrough et rejet de snapshots malformés) et round-trip complet des
-  dispositifs dans `s9vm_emulate`.
+  dispositifs (`S9DEVS3`, y compris legacy et pont PCI/virtio-PCI/MSI-X) dans
+  `s9vm_emulate`.
 - **Ordonnancement autonome des APs** : nouveau module pur
   `s9vm/ap_sched.rs` (`AutoSched`, états `Disabled`/`Runnable`/`Halted`/
   `WaitingPolicy`) et intégration dans `vm.rs`. Un STARTUP active le mode

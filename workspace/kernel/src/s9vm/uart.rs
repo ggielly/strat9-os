@@ -210,6 +210,81 @@ impl Uart {
         }
     }
 
+    /// Serialises UART registers and queued input/output bytes.
+    pub fn snapshot_state(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(20 + self.output.len() + self.input.len());
+        for byte in [
+            self.ier,
+            self.lcr,
+            self.mcr,
+            self.msr,
+            self.fcr,
+            self.scr,
+            self.dll,
+            self.dlm,
+            u8::from(self.thre_pending),
+        ] {
+            out.push(byte);
+        }
+        out.extend_from_slice(&(self.output.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.output);
+        out.extend_from_slice(&(self.input.len() as u32).to_le_bytes());
+        let (first, second) = self.input.as_slices();
+        out.extend_from_slice(first);
+        out.extend_from_slice(second);
+        out
+    }
+
+    /// Restores the state produced by [`Self::snapshot_state`].
+    pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
+        if bytes.len() < 9 + 4 {
+            return false;
+        }
+        let ier = bytes[0];
+        let lcr = bytes[1];
+        let mcr = bytes[2];
+        let msr = bytes[3];
+        let fcr = bytes[4];
+        let scr = bytes[5];
+        let dll = bytes[6];
+        let dlm = bytes[7];
+        let thre_pending = bytes[8] != 0;
+        let mut cursor = 9usize;
+        let out_len =
+            u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
+        cursor += 4;
+        let Some(out_end) = cursor.checked_add(out_len) else {
+            return false;
+        };
+        if out_end + 4 > bytes.len() {
+            return false;
+        }
+        let output = bytes[cursor..out_end].to_vec();
+        cursor = out_end;
+        let in_len =
+            u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
+        cursor += 4;
+        let Some(in_end) = cursor.checked_add(in_len) else {
+            return false;
+        };
+        if in_len > INPUT_CAPACITY || in_end != bytes.len() {
+            return false;
+        }
+        self.ier = ier;
+        self.lcr = lcr;
+        self.mcr = mcr;
+        self.msr = msr;
+        self.fcr = fcr;
+        self.scr = scr;
+        self.dll = dll;
+        self.dlm = dlm;
+        self.thre_pending = thre_pending;
+        self.output = output;
+        self.input.clear();
+        self.input.extend(bytes[cursor..in_end].iter().copied());
+        true
+    }
+
     /// True when `LCR.DLAB` selects the divisor latch at offsets 0 and 1.
     const fn dlab(&self) -> bool {
         self.lcr & 0x80 != 0

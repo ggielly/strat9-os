@@ -23,6 +23,8 @@
 //! entry's polarity has been applied); the polarity bit is decoded and exposed
 //! for diagnostics and for callers that model the electrical line themselves.
 
+use alloc::vec::Vec;
+
 use super::apic::LocalApic;
 
 /// MMIO offset of the indirect register selector.
@@ -107,6 +109,49 @@ pub struct IoApic {
 }
 
 impl IoApic {
+    /// Serialises identifier, selected register, redirection entries and pin
+    /// line/remote-IRR state.
+    pub fn snapshot_state(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5 + PIN_COUNT * 10);
+        out.push(self.id);
+        out.extend_from_slice(&self.select.to_le_bytes());
+        for entry in &self.redirection {
+            out.extend_from_slice(&entry.raw().to_le_bytes());
+        }
+        for level in &self.line_level {
+            out.push(u8::from(*level));
+        }
+        for irr in &self.remote_irr {
+            out.push(u8::from(*irr));
+        }
+        out
+    }
+
+    /// Restores the state produced by [`Self::snapshot_state`].
+    pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
+        if bytes.len() != 5 + PIN_COUNT * 10 {
+            return false;
+        }
+        self.id = bytes[0];
+        self.select = u32::from_le_bytes(bytes[1..5].try_into().unwrap_or([0; 4]));
+        let mut cursor = 5usize;
+        for entry in &mut self.redirection {
+            *entry = RedirectionEntry::from_raw(u64::from_le_bytes(
+                bytes[cursor..cursor + 8].try_into().unwrap_or([0; 8]),
+            ));
+            cursor += 8;
+        }
+        for level in &mut self.line_level {
+            *level = bytes[cursor] != 0;
+            cursor += 1;
+        }
+        for irr in &mut self.remote_irr {
+            *irr = bytes[cursor] != 0;
+            cursor += 1;
+        }
+        true
+    }
+
     /// Creates an I/O APIC with every pin masked (reset state).
     pub const fn new(apic_id: u8) -> Self {
         Self {

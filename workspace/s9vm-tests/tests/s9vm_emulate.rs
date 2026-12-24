@@ -2813,10 +2813,57 @@ fn device_state_snapshot_roundtrips() {
     ));
     devices.hpet.advance_ticks(123);
     devices.rtc.set_unix_time(1_700_000_000);
+    devices.pic.raise(1);
+    devices.pit.write(0, 0x34);
+    devices.pit.write(0, 0x05);
+    devices.uart.push_input(b"uart-in");
+    devices.uart.write(3, 0x83);
+    devices.vga.write(0x3D4, 0x0C);
+    devices.keyboard.push_scancode(0x1E);
+    devices.fdc.load_image(&vec![0x5A; 512 * 9]);
+    let _ = devices.fw_cfg.add_file("etc/roundtrip", b"fw-cfg-data");
+    devices.ioapic.set_pin(2, 0x55, false);
+    let virtio_address = devices
+        .pci
+        .add_virtio(emulate::PCI_CONSOLE_SLOT, pci::virtio_device_type::CONSOLE)
+        .unwrap();
+    assert!(devices.pci.config_write(
+        virtio_address,
+        pci::config::BAR0,
+        4,
+        0xFE00_0000
+    ));
+    assert!(devices.pci.config_write(virtio_address, pci::config::BAR1, 4, 0));
+    assert!(devices
+        .pci
+        .mmio_write(0xFE00_0000 + u64::from(pci::virtio_window::MSIX_TABLE) + 16, 4, 0xFEE0_0000));
+    assert!(devices
+        .pci
+        .mmio_write(0xFE00_0000 + u64::from(pci::virtio_window::MSIX_TABLE) + 24, 4, 0x33));
+    let msix_cap = devices
+        .pci
+        .function(virtio_address)
+        .unwrap()
+        .msix_capability()
+        .unwrap()
+        .config_offset as u16;
+    assert!(devices.pci.config_write(
+        virtio_address,
+        msix_cap + 2,
+        2,
+        u32::from(pci::msix_control::ENABLE)
+    ));
     let snapshot = devices.snapshot_state();
     let mut restored = Devices::new();
     assert!(restored.restore_state(&snapshot));
     assert_eq!(restored.snapshot_state(), snapshot);
+    assert_eq!(restored.pci.enumerate().len(), 2);
+    assert!(restored.pci.function(virtio_address).is_some());
+    assert_eq!(
+        restored.pci.memory_map().find(0xFE00_0000).map(|w| w.size),
+        Some(pci::VIRTIO_BAR_SIZE)
+    );
+    assert!(restored.keyboard.has_scancode());
     assert_eq!(&restored.blk.disk()[..8], b"SNAP-DEV");
     assert_eq!(restored.console.pending_input(), 10);
     assert_eq!(restored.net.pending_frames(), 1);

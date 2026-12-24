@@ -179,6 +179,93 @@ impl FloppyController {
         }
     }
 
+    /// Serialises the loaded image, controller registers and pending state.
+    pub fn snapshot_state(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(60 + self.image.len());
+        out.extend_from_slice(&(self.image.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.image);
+        out.extend_from_slice(&[self.dor, self.cylinder, self.command]);
+        out.extend_from_slice(&self.params);
+        out.extend_from_slice(&[self.needed, self.received]);
+        out.extend_from_slice(&self.result);
+        out.extend_from_slice(&[self.result_len, self.result_pos, u8::from(self.irq), self.data_rate]);
+        match self.last_transfer {
+            Some(transfer) => {
+                out.push(1);
+                out.push(u8::from(transfer.write));
+                out.extend_from_slice(&transfer.lba.to_le_bytes());
+                out.extend_from_slice(&transfer.sectors.to_le_bytes());
+            }
+            None => {
+                out.push(0);
+                out.push(0);
+                out.extend_from_slice(&0u64.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    /// Restores the state produced by [`Self::snapshot_state`].
+    pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
+        if bytes.len() < 4 + 3 + 8 + 2 + 8 + 4 + 1 + 1 + 8 + 2 {
+            return false;
+        }
+        let image_len =
+            u32::from_le_bytes(bytes[0..4].try_into().unwrap_or([0; 4])) as usize;
+        let mut cursor = 4usize;
+        let Some(image_end) = cursor.checked_add(image_len) else {
+            return false;
+        };
+        if image_end + 37 != bytes.len() {
+            return false;
+        }
+        let image = bytes[cursor..image_end].to_vec();
+        cursor = image_end;
+        let dor = bytes[cursor];
+        let cylinder = bytes[cursor + 1];
+        let command = bytes[cursor + 2];
+        cursor += 3;
+        let mut params = [0u8; 8];
+        params.copy_from_slice(&bytes[cursor..cursor + 8]);
+        cursor += 8;
+        let needed = bytes[cursor];
+        let received = bytes[cursor + 1];
+        cursor += 2;
+        let mut result = [0u8; 8];
+        result.copy_from_slice(&bytes[cursor..cursor + 8]);
+        cursor += 8;
+        let result_len = bytes[cursor];
+        let result_pos = bytes[cursor + 1];
+        let irq = bytes[cursor + 2] != 0;
+        let data_rate = bytes[cursor + 3];
+        cursor += 4;
+        let present = bytes[cursor] != 0;
+        let write = bytes[cursor + 1] != 0;
+        cursor += 2;
+        let lba = u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().unwrap_or([0; 8]));
+        cursor += 8;
+        let sectors = u16::from_le_bytes(bytes[cursor..cursor + 2].try_into().unwrap_or([0; 2]));
+        self.image = image;
+        self.dor = dor;
+        self.cylinder = cylinder;
+        self.command = command;
+        self.params = params;
+        self.needed = needed;
+        self.received = received;
+        self.result = result;
+        self.result_len = result_len;
+        self.result_pos = result_pos;
+        self.irq = irq;
+        self.data_rate = data_rate;
+        self.last_transfer = present.then_some(FdcTransfer {
+            write,
+            lba,
+            sectors,
+        });
+        true
+    }
+
     /// Installs the floppy image. The image is copied: the controller owns it.
     pub fn load_image(&mut self, image: &[u8]) {
         self.image = image.to_vec();

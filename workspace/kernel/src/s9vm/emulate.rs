@@ -816,13 +816,22 @@ impl Devices {
             self.vsock.snapshot_state(),
             self.hpet.snapshot_state(),
             self.rtc.snapshot_state(),
+            self.pic.snapshot_state(),
+            self.pit.snapshot_state(),
+            self.uart.snapshot_state(),
+            self.vga.snapshot_state(),
+            self.keyboard.snapshot_state(),
+            self.fdc.snapshot_state(),
+            self.fw_cfg.snapshot_state(),
+            self.ioapic.snapshot_state(),
+            self.pci.snapshot_state(),
         ];
         let mut capacity = 28 + disk.len() + pfns.len() * 4 + 4;
         for extra in &extras {
             capacity += 4 + extra.len();
         }
         let mut out = Vec::with_capacity(capacity);
-        out.extend_from_slice(b"S9DEVS2\0");
+        out.extend_from_slice(b"S9DEVS3\0");
         out.push(u8::from(self.blk.read_only()));
         out.extend_from_slice(&(disk.len() as u32).to_le_bytes());
         out.extend_from_slice(disk);
@@ -843,7 +852,7 @@ impl Devices {
 
     /// Restores a blob produced by [`Self::snapshot_state`].
     pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
-        if bytes.len() < 8 + 1 + 4 || &bytes[..8] != b"S9DEVS2\0" {
+        if bytes.len() < 8 + 1 + 4 || &bytes[..8] != b"S9DEVS3\0" {
             return false;
         }
         let read_only = bytes[8] != 0;
@@ -887,10 +896,10 @@ impl Devices {
         let extra_count =
             u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
         cursor += 4;
-        if extra_count != 5 {
+        if extra_count != 14 {
             return false;
         }
-        let mut slices: [&[u8]; 5] = [&[]; 5];
+        let mut slices: [&[u8]; 14] = [&[]; 14];
         for slot in &mut slices {
             if cursor + 4 > bytes.len() {
                 return false;
@@ -915,6 +924,15 @@ impl Devices {
             || !self.vsock.restore_state(slices[2])
             || !self.hpet.restore_state(slices[3])
             || !self.rtc.restore_state(slices[4])
+            || !self.pic.restore_state(slices[5])
+            || !self.pit.restore_state(slices[6])
+            || !self.uart.restore_state(slices[7])
+            || !self.vga.restore_state(slices[8])
+            || !self.keyboard.restore_state(slices[9])
+            || !self.fdc.restore_state(slices[10])
+            || !self.fw_cfg.restore_state(slices[11])
+            || !self.ioapic.restore_state(slices[12])
+            || !self.pci.restore_state(slices[13])
         {
             return false;
         }
