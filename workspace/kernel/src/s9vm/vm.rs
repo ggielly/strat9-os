@@ -770,6 +770,19 @@ type WorldMap = BTreeMap<u64, Box<World>>;
 static WORLDS: SpinLock<WorldMap> = SpinLock::new(BTreeMap::new());
 /// Next identifier (1 = first world; 0 is reserved for the global summary).
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+/// Whether per-exit latency histograms are recorded (boot option
+/// `s9vm.timing=0` disables them).
+static TIMING_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Enables or disables per-exit latency histograms.
+pub fn set_timing_enabled(enabled: bool) {
+    TIMING_ENABLED.store(enabled, Ordering::Release);
+}
+
+/// True when per-exit latency histograms are recorded.
+pub fn timing_enabled() -> bool {
+    TIMING_ENABLED.load(Ordering::Acquire)
+}
 
 /// Creates a world. Returns `None` if the registry is full or if the name is
 /// empty.
@@ -1868,8 +1881,11 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
         pending_nmi,
     };
 
+    let timing_on = timing_enabled();
     let mut timing = WorldTiming::default();
-    timing.advance_window();
+    if timing_on {
+        timing.advance_window();
+    }
     let mut stats = WorldStats::default();
     let mut handler_timing = ExitLatencyHistogram::default();
     let mut resumed = false;
@@ -2115,7 +2131,8 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
                             | ExitClass::ExtendedState
                             | ExitClass::ControlRegister
                     ) {
-                        let handler_tsc = crate::arch::x86_64::rdtsc();
+                        let handler_tsc =
+                            timing_on.then(|| crate::arch::x86_64::rdtsc());
                         let handled = if class == ExitClass::ControlRegister {
                             match decode_cr8_access(exit.qualification) {
                                 Some(Cr8Access::Write { register }) => {
@@ -2178,12 +2195,15 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
                                     .handle(&mut hardware, &mut apic, &exit)
                             }
                         };
-                        let handler_cycles =
-                            crate::arch::x86_64::rdtsc().saturating_sub(handler_tsc);
+                        let handler_cycles = handler_tsc
+                            .map(|start| crate::arch::x86_64::rdtsc().saturating_sub(start))
+                            .unwrap_or(0);
                         match handled {
                             Ok(true) => {
-                                timing.record(class, exit_cycles);
-                                handler_timing.record(handler_cycles);
+                                if timing_on {
+                                    timing.record(class, exit_cycles);
+                                    handler_timing.record(handler_cycles);
+                                }
                                 if class == ExitClass::Msr {
                                     // SAFETY: hardware current, guest inactive.
                                     if let Err(error) = unsafe { hardware.sync_msr_state() } {
@@ -2252,7 +2272,9 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
                         }
                     }
 
-                    timing.record_exit(exit.reason, exit_cycles);
+                    if timing_on {
+                        timing.record_exit(exit.reason, exit_cycles);
+                    }
                     if is_resumable(class) {
                         if resumed_exits >= MAX_RESUMED_EXITS {
                             log::warn!(
