@@ -38,15 +38,25 @@ struct PerCpu {
     trap_stack_top: AtomicU64,
     tlb_ready: AtomicU64,
     signal_pending: AtomicU64,
+    /// Scratch slots used by the U-mode trap entry prologue before it can
+    /// switch to the kernel stack. Interrupts are disabled on entry and the
+    /// values are copied into the TrapFrame before any Rust code runs.
+    trap_scratch0: AtomicU64,
+    trap_scratch1: AtomicU64,
 }
 
-/// Byte offsets used by `boot/trap64.S` to reach the per-CPU stack pointers
-/// from the `sscratch` pointer. Kept in sync with the `PerCpu` layout by the
-/// assertions below (the assembly loads with 12-bit signed offsets).
+/// Byte offsets used by the trap entry stubs to reach the per-CPU stack
+/// pointers from the `sscratch` pointer. Kept in sync with the `PerCpu`
+/// layout by the assertions below (the assembly loads with 12-bit signed
+/// offsets).
 pub const KERNEL_RSP_OFFSET: usize = core::mem::offset_of!(PerCpu, kernel_rsp);
 pub const TRAP_STACK_TOP_OFFSET: usize = core::mem::offset_of!(PerCpu, trap_stack_top);
+pub const TRAP_SCRATCH0_OFFSET: usize = core::mem::offset_of!(PerCpu, trap_scratch0);
+pub const TRAP_SCRATCH1_OFFSET: usize = core::mem::offset_of!(PerCpu, trap_scratch1);
 const _: () = assert!(KERNEL_RSP_OFFSET % 8 == 0 && KERNEL_RSP_OFFSET < 2048);
 const _: () = assert!(TRAP_STACK_TOP_OFFSET % 8 == 0 && TRAP_STACK_TOP_OFFSET < 2048);
+const _: () = assert!(TRAP_SCRATCH0_OFFSET % 8 == 0 && TRAP_SCRATCH0_OFFSET < 2048);
+const _: () = assert!(TRAP_SCRATCH1_OFFSET % 8 == 0 && TRAP_SCRATCH1_OFFSET < 2048);
 
 impl PerCpu {
     const fn new() -> Self {
@@ -56,6 +66,8 @@ impl PerCpu {
             trap_stack_top: AtomicU64::new(0),
             tlb_ready: AtomicU64::new(0),
             signal_pending: AtomicU64::new(0),
+            trap_scratch0: AtomicU64::new(0),
+            trap_scratch1: AtomicU64::new(0),
         }
     }
 }

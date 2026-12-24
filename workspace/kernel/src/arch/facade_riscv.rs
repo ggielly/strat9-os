@@ -58,53 +58,11 @@ pub mod vga {
 }
 
 // ---------------------------------------------------------------------------
-// Transitional per-cpu stub. Real implementation via sscratch: jalon R2.5.
+// Per-CPU state: real RISC-V implementation via sscratch/PerCpu.
 // ---------------------------------------------------------------------------
 pub mod percpu {
-    pub use super::MAX_CPUS;
+    pub use crate::arch::riscv64::percpu::*;
 
-    pub fn current_cpu_index() -> usize {
-        0
-    }
-    pub fn current_cpu_index_fast() -> usize {
-        0
-    }
-    pub fn cpu_count() -> usize {
-        1
-    }
-    pub fn get_cpu_count() -> usize {
-        1
-    }
-    pub fn init_boot_cpu(_hartid: u32) -> usize {
-        0
-    }
-    pub fn init_gs_base(_idx: usize) {}
-    pub fn set_kernel_rsp_current(_rsp: u64) {}
-    pub fn mark_tlb_ready_current() {}
-    pub fn tlb_ready(_index: usize) -> bool {
-        true
-    }
-    pub fn set_signal_pending_current_for_task(_task_id: u64) {}
-    pub fn set_signal_pending_for_cpu(_cpu: usize, _task_id: u64) {}
-    pub fn take_signal_hint_current() -> Option<u64> {
-        None
-    }
-    pub fn restore_signal_hint_current(_task_id: u64) {}
-    pub fn clear_signal_hint_for_task(_task_id: u64) {}
-    pub fn is_online(index: usize) -> bool {
-        index == 0
-    }
-    pub fn online_count() -> usize {
-        1
-    }
-    pub fn online_cpu_indices(out: &mut [usize]) -> usize {
-        if out.is_empty() {
-            0
-        } else {
-            out[0] = 0;
-            1
-        }
-    }
     pub fn apic_id_by_cpu_index(index: usize) -> Option<u32> {
         if index == 0 {
             Some(0)
@@ -125,7 +83,7 @@ pub mod percpu {
         true
     }
     pub fn cpu_index_from_gs() -> usize {
-        0
+        crate::arch::riscv64::percpu::current_cpu_index()
     }
 }
 
@@ -200,10 +158,15 @@ pub mod gdt_selectors {
 
 pub mod tss {
     pub fn init() {}
-    pub fn set_kernel_stack(_top: crate::arch::xshim::VirtAddr) {}
-    pub fn set_kernel_stack_for(_cpu: usize, _top: crate::arch::xshim::VirtAddr) {}
-    pub fn kernel_stack_for(_cpu: usize) -> Option<crate::ostd::mm::VirtAddr> {
-        None
+    pub fn set_kernel_stack(top: crate::arch::xshim::VirtAddr) {
+        crate::arch::riscv64::percpu::set_kernel_rsp_current(top.as_u64());
+    }
+    pub fn set_kernel_stack_for(cpu: usize, top: crate::arch::xshim::VirtAddr) {
+        crate::arch::riscv64::percpu::set_kernel_rsp_for_cpu(cpu, top.as_u64());
+    }
+    pub fn kernel_stack_for(cpu: usize) -> Option<crate::ostd::mm::VirtAddr> {
+        crate::arch::riscv64::percpu::kernel_rsp_for_cpu(cpu)
+            .map(crate::ostd::mm::VirtAddr::new)
     }
 }
 
@@ -280,7 +243,9 @@ pub mod mouse {
 
 pub mod syscall {
     pub fn init() {}
-    pub fn set_kernel_rsp(_rsp: u64) {}
+    pub fn set_kernel_rsp(rsp: u64) {
+        crate::arch::riscv64::percpu::set_kernel_rsp_current(rsp);
+    }
 }
 
 pub mod keyboard_layout {
