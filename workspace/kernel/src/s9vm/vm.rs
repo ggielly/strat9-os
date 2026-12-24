@@ -612,6 +612,8 @@ struct WorldRuntime {
     pending_frames: Vec<Vec<u8>>,
     network_output: Vec<Vec<u8>>,
     network_output_bytes: usize,
+    /// Waiters blocked in `SYS_VMM_IRQ_WAIT` on this world's exit queue.
+    exit_wait: Arc<WaitQueue>,
 }
 
 impl WorldRuntime {
@@ -628,6 +630,7 @@ impl WorldRuntime {
             pending_frames: Vec::new(),
             network_output: Vec::new(),
             network_output_bytes: 0,
+            exit_wait: Arc::new(WaitQueue::new()),
         }
     }
 }
@@ -757,6 +760,8 @@ pub struct VcpuSlot {
     run_wait: Arc<WaitQueue>,
     /// Wake-up of callers blocked on the end of a `RUN` or on a shutdown.
     done_wait: Arc<WaitQueue>,
+    /// Soft CPU affinity mask applied to the vCPU kernel task (0 = any).
+    affinity_mask: u64,
 }
 
 /// Global world registry.
@@ -768,6 +773,19 @@ type WorldMap = BTreeMap<u64, Box<World>>;
 static WORLDS: SpinLock<WorldMap> = SpinLock::new(BTreeMap::new());
 /// Next identifier (1 = first world; 0 is reserved for the global summary).
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+/// Whether per-exit latency histograms are recorded (boot option
+/// `s9vm.timing=0` disables them).
+static TIMING_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Enables or disables per-exit latency histograms.
+pub fn set_timing_enabled(enabled: bool) {
+    TIMING_ENABLED.store(enabled, Ordering::Release);
+}
+
+/// True when per-exit latency histograms are recorded.
+pub fn timing_enabled() -> bool {
+    TIMING_ENABLED.load(Ordering::Acquire)
+}
 
 /// Creates a world. Returns `None` if the registry is full or if the name is
 /// empty.
@@ -856,6 +874,7 @@ fn destroy_inner(id: u64, timeout_ns: Option<u64>) -> Option<WorldRecord> {
         let world = worlds.get_mut(&id)?;
         world.closing = true;
         world.control.fetch_or(WORLD_CLOSING, Ordering::Release);
+        wakers.push(Arc::clone(&world.runtime.lock().exit_wait));
         for slot in world.vcpus.iter_mut() {
             slot.shutdown = true;
             slot.stop.store(true, Ordering::Release);
@@ -1034,7 +1053,33 @@ fn new_vcpu_slot(id: u64, apic_id: u32) -> VcpuSlot {
         exited: false,
         run_wait: Arc::new(WaitQueue::new()),
         done_wait: Arc::new(WaitQueue::new()),
+        affinity_mask: 0,
     }
+}
+
+/// Sets the soft CPU affinity mask of a vCPU task.
+///
+/// `mask == 0` removes the preference. Bits above the maximum CPU index are
+/// ignored by the scheduler. The mask is remembered on the vCPU slot so a
+/// later task (re)creation would inherit it.
+pub fn set_vcpu_affinity(vcpu_id: u64, mask: u64) -> Result<(), VcpuRegistryError> {
+    let task_id = {
+        let mut worlds = WORLDS.lock();
+        let Some((world, index)) = locate_slot(&mut worlds, vcpu_id) else {
+            return Err(VcpuRegistryError::Unknown);
+        };
+        if world.closing || world.vcpus[index].shutdown {
+            return Err(VcpuRegistryError::Unknown);
+        }
+        world.vcpus[index].affinity_mask = mask;
+        world.vcpus[index].task
+    };
+    if let Some(task_id) = task_id {
+        let task =
+            crate::process::get_task_by_id(task_id).ok_or(VcpuRegistryError::Unknown)?;
+        task.affinity_mask.store(mask, Ordering::Relaxed);
+    }
+    Ok(())
 }
 
 /// Returns a record.
@@ -1453,6 +1498,14 @@ pub fn load_module(world_id: u64, caps: &HwCaps, gpa: u64, bytes: &[u8]) -> Resu
     world.memory = Some(memory);
     world.record.mapped_pages = pages;
     world.memory_generation = world.memory_generation.saturating_add(1);
+    // The mappings of the world changed: every vCPU that already has a
+    // hardware context must drop its cached translations before its next
+    // entry.
+    for slot in world.vcpus.iter_mut() {
+        if let Some(hardware) = slot.hardware.as_mut() {
+            hardware.flush_second_level();
+        }
+    }
     world.modules.push(GuestModule { base: gpa, len });
     let module_count = world.modules.len();
     drop(worlds);
@@ -1831,6 +1884,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
         pending_nmi,
     };
 
+    let timing_on = timing_enabled();
     let mut timing = WorldTiming::default();
     let mut stats = WorldStats::default();
     let mut handler_timing = ExitLatencyHistogram::default();
@@ -1878,7 +1932,12 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
         // and no other task can enter it while `run_in_flight` is set.
         unsafe {
             if caps.invept {
-                crate::s9vm::control::invalidate_second_level(hardware.second_level_pointer());
+                let pending = hardware.take_second_level_flush();
+                if pending || !hardware.tags_translations() {
+                    crate::s9vm::control::invalidate_second_level(
+                        hardware.second_level_pointer(),
+                    );
+                }
             }
             if let Err(error) = hardware.clear() {
                 result = Err(RunError::Hardware(error));
@@ -2072,7 +2131,8 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
                             | ExitClass::ExtendedState
                             | ExitClass::ControlRegister
                     ) {
-                        let handler_tsc = crate::arch::x86_64::rdtsc();
+                        let handler_tsc =
+                            timing_on.then(|| crate::arch::x86_64::rdtsc());
                         let handled = if class == ExitClass::ControlRegister {
                             match decode_cr8_access(exit.qualification) {
                                 Some(Cr8Access::Write { register }) => {
@@ -2151,12 +2211,15 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
                                     .handle(&mut hardware, &mut apic, &exit)
                             }
                         };
-                        let handler_cycles =
-                            crate::arch::x86_64::rdtsc().saturating_sub(handler_tsc);
+                        let handler_cycles = handler_tsc
+                            .map(|start| crate::arch::x86_64::rdtsc().saturating_sub(start))
+                            .unwrap_or(0);
                         match handled {
                             Ok(true) => {
-                                timing.record(class, exit_cycles);
-                                handler_timing.record(handler_cycles);
+                                if timing_on {
+                                    timing.record(class, exit_cycles);
+                                    handler_timing.record(handler_cycles);
+                                }
                                 if class == ExitClass::Msr {
                                     // SAFETY: hardware current, guest inactive.
                                     if let Err(error) = unsafe { hardware.sync_msr_state() } {
@@ -2235,7 +2298,9 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
                         }
                     }
 
-                    timing.record_exit(exit.reason, exit_cycles);
+                    if timing_on {
+                        timing.record_exit(exit.reason, exit_cycles);
+                    }
                     if is_resumable(class) {
                         if resumed_exits >= MAX_RESUMED_EXITS {
                             log::warn!(
@@ -2299,7 +2364,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
         }
     }
 
-    if caps.invept {
+    if caps.invept && !hardware.tags_translations() {
         unsafe {
             crate::s9vm::control::invalidate_second_level(hardware.second_level_pointer());
         }
@@ -2331,7 +2396,12 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
     // be published without racing the run's own state commit.
     drop(registry);
     if let Some(event) = policy_event {
-        if let Err(error) = runtime.lock().exits.push(event) {
+        let pushed = {
+            let mut runtime_guard = runtime.lock();
+            let pushed = runtime_guard.exits.push(event);
+            (pushed, Arc::clone(&runtime_guard.exit_wait))
+        };
+        if let Err(error) = pushed.0 {
             log::warn!(
                 "[s9vm] vcpu {}: exit queue full ({:?}); event kind={}",
                 vcpu_id,
@@ -2340,6 +2410,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
             );
             result = Err(RunError::Busy);
         }
+        pushed.1.wake_all();
     }
     result
 }
@@ -2398,18 +2469,34 @@ fn prepare_run_devices<V: VcpuOps>(
         runtime_guard.machine.push_network_frame(frame);
     }
 
-    // `service_devices` takes a contiguous slice. Keep all APIC locks held from
-    // snapshot through write-back so an external injection cannot be lost.
-    let mut guards = lock_apics(apics);
-    let mut copies: Vec<LocalApic> = guards.iter().map(|guard| **guard).collect();
-    // SAFETY: control block loaded, guest inactive, all APICs locked.
+    // Service the device queues first: pending input/frames may raise a new
+    // device interrupt line.
+    // SAFETY: control block loaded, guest inactive.
     unsafe {
+        runtime_guard.machine.service_device_queues(hardware);
+    }
+    if runtime_guard
+        .machine
+        .devices()
+        .any_interrupt_line_asserted()
+    {
+        // Take every APIC, in stable order, from snapshot through write-back
+        // so an external injection cannot be lost.
+        let mut guards = lock_apics(apics);
+        let mut copies: Vec<LocalApic> = guards.iter().map(|guard| **guard).collect();
         runtime_guard
             .machine
-            .service_devices(hardware, &mut copies, current_apic);
-    }
-    for (guard, copy) in guards.iter_mut().zip(copies) {
-        **guard = copy;
+            .sync_device_interrupts(&mut copies, current_apic);
+        for (guard, copy) in guards.iter_mut().zip(copies) {
+            **guard = copy;
+        }
+    } else {
+        // No line is asserted: lowering the lines cannot inject anything, so
+        // the APICs need not be locked or copied at all.
+        let mut empty: [LocalApic; 0] = [];
+        runtime_guard
+            .machine
+            .sync_device_interrupts(&mut empty, current_apic);
     }
 }
 
@@ -3043,7 +3130,14 @@ pub fn push_exit(world_id: u64, event: VmmExitEvent) -> Result<(), ()> {
         let worlds = WORLDS.lock();
         Arc::clone(&worlds.get(&world_id).ok_or(())?.runtime)
     };
-    let result = runtime.lock().exits.push(event).map_err(|_| ());
+    let (result, waiters) = {
+        let mut runtime = runtime.lock();
+        let result = runtime.exits.push(event).map_err(|_| ());
+        (result, Arc::clone(&runtime.exit_wait))
+    };
+    if result.is_ok() {
+        waiters.wake_all();
+    }
     result
 }
 
@@ -4050,7 +4144,7 @@ pub fn destroy_vcpu_timeout(vcpu_id: u64, timeout_ns: u64) -> Result<(), VcpuReg
 }
 
 fn destroy_vcpu_inner(vcpu_id: u64, deadline: Option<u64>) -> Result<(), VcpuRegistryError> {
-    let (run_wait, done_wait, has_task) = {
+    let (run_wait, done_wait, exit_wait, has_task) = {
         let mut worlds = WORLDS.lock();
         let Some((world, index)) = locate_slot(&mut worlds, vcpu_id) else {
             return Err(VcpuRegistryError::Unknown);
@@ -4061,14 +4155,17 @@ fn destroy_vcpu_inner(vcpu_id: u64, deadline: Option<u64>) -> Result<(), VcpuReg
         }
         slot.shutdown = true;
         slot.stop.store(true, Ordering::Release);
+        let exit_wait = Arc::clone(&world.runtime.lock().exit_wait);
         (
             Arc::clone(&slot.run_wait),
             Arc::clone(&slot.done_wait),
+            exit_wait,
             slot.task.is_some(),
         )
     };
     run_wait.wake_all();
     done_wait.wake_all();
+    exit_wait.wake_all();
     if has_task {
         let exited = match deadline {
             Some(deadline) => wait_vcpu_exited_until(vcpu_id, deadline),
@@ -4412,7 +4509,7 @@ fn request_run_inner(vcpu_id: u64, timeout_ns: Option<u64>) -> Result<(), RunErr
 /// `timeout_ns = 0` tests immediately (no wait). Returns `true` if an event is
 /// pending, `false` on timeout.
 pub fn wait_exit(vcpu_id: u64, timeout_ns: u64) -> Result<bool, VcpuRegistryError> {
-    let world_id = {
+    let (world_id, exit_wait) = {
         let mut worlds = WORLDS.lock();
         let Some((world, index)) = locate_slot(&mut worlds, vcpu_id) else {
             return Err(VcpuRegistryError::Unknown);
@@ -4420,7 +4517,8 @@ pub fn wait_exit(vcpu_id: u64, timeout_ns: u64) -> Result<bool, VcpuRegistryErro
         if world.closing || world.vcpus[index].shutdown {
             return Err(VcpuRegistryError::Unknown);
         }
-        world.record.id
+        let exit_wait = Arc::clone(&world.runtime.lock().exit_wait);
+        (world.record.id, exit_wait)
     };
     if exit_count(world_id).unwrap_or(0) > 0 {
         return Ok(true);
@@ -4428,17 +4526,29 @@ pub fn wait_exit(vcpu_id: u64, timeout_ns: u64) -> Result<bool, VcpuRegistryErro
     if timeout_ns == 0 {
         return Ok(false);
     }
-    let budget_ticks = (timeout_ns / crate::arch::timer::NS_PER_TICK).max(1);
-    let deadline = ticks().saturating_add(budget_ticks);
-    loop {
-        if exit_count(world_id).unwrap_or(0) > 0 {
-            return Ok(true);
+    let deadline = crate::process::scheduler::now_ns().saturating_add(timeout_ns);
+    let outcome = exit_wait.wait_until_deadline(Some(deadline), || {
+        let worlds = WORLDS.lock();
+        let Some(world) = worlds.get(&world_id) else {
+            return Some(Err(VcpuRegistryError::Unknown));
+        };
+        if world.closing
+            || world
+                .vcpus
+                .iter()
+                .any(|slot| slot.id == vcpu_id && slot.shutdown)
+        {
+            return Some(Err(VcpuRegistryError::Unknown));
         }
-        if ticks() >= deadline {
-            return Ok(false);
+        let runtime = Arc::clone(&world.runtime);
+        drop(worlds);
+        if runtime.lock().exits.len() > 0 {
+            Some(Ok(true))
+        } else {
+            None
         }
-        sleep_current_task_ticks(1);
-    }
+    });
+    outcome.unwrap_or(Ok(false))
 }
 
 /// Completes an exit that the policy emulated: writes the result value to

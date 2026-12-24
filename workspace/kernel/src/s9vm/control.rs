@@ -36,6 +36,7 @@
 
 use core::{
     arch::asm,
+    cell::Cell,
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
@@ -305,6 +306,93 @@ impl RunPolicy {
     }
 }
 
+/// Number of slots of the per-control-block field write cache.
+const CACHE_SLOTS: usize = 64;
+
+/// One cached `vmwrite` value. `field == u32::MAX` marks an empty slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CacheEntry {
+    field: u32,
+    value: u64,
+}
+
+impl CacheEntry {
+    const EMPTY: Self = Self {
+        field: u32::MAX,
+        value: 0,
+    };
+}
+
+/// Hash index of a VMCS field in the write cache.
+pub const fn cache_index(field: u32) -> usize {
+    let mixed = field ^ (field >> 6) ^ (field >> 12);
+    (mixed as usize) & (CACHE_SLOTS - 1)
+}
+
+/// True for the fields whose value is written by the host and never updated by
+/// guest execution or by VM exits, so re-writing an identical value can be
+/// skipped.
+///
+/// Guest-state fields are deliberately excluded: the processor writes them
+/// back into the control block at every VM exit, so a host-side copy would go
+/// stale. The same holds for the interrupt-information and exit fields.
+pub const fn cacheable_field(encoding: u32) -> bool {
+    use field as f;
+    matches!(
+        encoding,
+        f::VIRTUAL_PROCESSOR_ID
+            | f::IO_BITMAP_A
+            | f::IO_BITMAP_B
+            | f::MSR_BITMAP
+            | f::EXIT_MSR_STORE_ADDRESS
+            | f::EXIT_MSR_LOAD_ADDRESS
+            | f::ENTRY_MSR_LOAD_ADDRESS
+            | f::TSC_OFFSET
+            | f::EPT_POINTER
+            | f::PIN_BASED_CONTROLS
+            | f::PRIMARY_PROC_BASED_CONTROLS
+            | f::EXCEPTION_BITMAP
+            | f::PAGE_FAULT_ERROR_CODE_MASK
+            | f::PAGE_FAULT_ERROR_CODE_MATCH
+            | f::CR3_TARGET_COUNT
+            | f::CR0_GUEST_HOST_MASK
+            | f::CR4_GUEST_HOST_MASK
+            | f::CR0_READ_SHADOW
+            | f::CR4_READ_SHADOW
+            | f::EXIT_CONTROLS
+            | f::EXIT_MSR_STORE_COUNT
+            | f::EXIT_MSR_LOAD_COUNT
+            | f::ENTRY_CONTROLS
+            | f::ENTRY_MSR_LOAD_COUNT
+            | f::TPR_THRESHOLD
+            | f::SECONDARY_PROC_BASED_CONTROLS
+            | f::PLE_GAP
+            | f::PLE_WINDOW
+            | f::HOST_ES_SELECTOR
+            | f::HOST_CS_SELECTOR
+            | f::HOST_SS_SELECTOR
+            | f::HOST_DS_SELECTOR
+            | f::HOST_FS_SELECTOR
+            | f::HOST_GS_SELECTOR
+            | f::HOST_TR_SELECTOR
+            | f::HOST_PAT
+            | f::HOST_EFER
+            | f::HOST_CR0
+            | f::HOST_CR3
+            | f::HOST_CR4
+            | f::HOST_FS_BASE
+            | f::HOST_GS_BASE
+            | f::HOST_TR_BASE
+            | f::HOST_GDTR_BASE
+            | f::HOST_IDTR_BASE
+            | f::HOST_SYSENTER_CS
+            | f::HOST_SYSENTER_ESP
+            | f::HOST_SYSENTER_EIP
+            | f::HOST_RSP
+            | f::HOST_RIP
+    )
+}
+
 /// Scope of a control block: a physical region aligned on 4 KiB.
 #[derive(Debug)]
 pub struct ControlBlock {
@@ -316,6 +404,8 @@ pub struct ControlBlock {
     loaded: bool,
     /// Set after any VMCS instruction failure; never cleared.
     poisoned: AtomicBool,
+    /// Last value written for the cacheable fields.
+    cache: [Cell<CacheEntry>; CACHE_SLOTS],
 }
 
 impl ControlBlock {
@@ -331,6 +421,7 @@ impl ControlBlock {
             revision,
             loaded: false,
             poisoned: AtomicBool::new(false),
+            cache: [const { Cell::new(CacheEntry::EMPTY) }; CACHE_SLOTS],
         }
     }
 
@@ -389,6 +480,9 @@ impl ControlBlock {
         unsafe {
             core::ptr::write_bytes(region_virt, 0, 4096);
             core::ptr::write_volatile(region_virt as *mut u32, self.revision);
+        }
+        for slot in &self.cache {
+            slot.set(CacheEntry::EMPTY);
         }
     }
 
@@ -610,6 +704,13 @@ impl ControlBlock {
 
     unsafe fn write_raw(&self, field: u32, value: u64) -> Result<(), ControlError> {
         self.check_loaded()?;
+        let track = cacheable_field(field);
+        if track {
+            let entry = self.cache[cache_index(field)].get();
+            if entry.field == field && entry.value == value {
+                return Ok(());
+            }
+        }
         let fail: u8;
         // SAFETY: the block is loaded (checked).
         unsafe {
@@ -638,6 +739,9 @@ impl ControlBlock {
                 );
                 TRACE_ERROR.store(error, Ordering::Release);
             }
+        }
+        if track {
+            self.cache[cache_index(field)].set(CacheEntry { field, value });
         }
         Ok(())
     }

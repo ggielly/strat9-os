@@ -500,8 +500,26 @@ impl HwVcpu {
 
     /// Invalidates the guest TLB after a second-level mapping change.
     pub fn flush_second_level(&mut self) {
-        if let Self::Svm(s) = self {
-            s.vcpu.request_tlb_flush();
+        match self {
+            Self::Vmx(v) => v.flush_second_level(),
+            Self::Svm(s) => s.vcpu.request_tlb_flush(),
+        }
+    }
+
+    /// True when the backend tags guest translations with a per-vCPU tag,
+    /// allowing invalidation to be deferred to mapping changes.
+    pub fn tags_translations(&self) -> bool {
+        match self {
+            Self::Vmx(v) => v.vpid_enabled(),
+            Self::Svm(_) => true,
+        }
+    }
+
+    /// Returns and clears the pending second-level invalidation request.
+    pub fn take_second_level_flush(&mut self) -> bool {
+        match self {
+            Self::Vmx(v) => v.take_second_level_flush(),
+            Self::Svm(_) => false,
         }
     }
 }

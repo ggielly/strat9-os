@@ -191,6 +191,45 @@ pub const MANDATORY_INTERCEPT4: u32 = intercept4::VMRUN
     | intercept4::CLGI
     | intercept4::SKINIT;
 
+/// VMCB clean-bit groups (APM vol. 2, 15.15.3).
+///
+/// A set bit tells the processor that the corresponding state in the VMCB
+/// has not changed since the last successful `VMRUN`, so it may keep its
+/// cached copy instead of reloading it from memory.
+pub mod clean {
+    /// Intercept vectors, TSC offset and pause-filter count.
+    pub const INTERCEPTS: u32 = 1 << 0;
+    /// I/O and MSR permission-map base addresses.
+    pub const PERM_MAP: u32 = 1 << 1;
+    /// Address-space identifier.
+    pub const ASID: u32 = 1 << 2;
+    /// Virtual interrupt control (`V_INTR`, `V_TPR`).
+    pub const INTR: u32 = 1 << 3;
+    /// Nested page tables (`nNPT`, `nCR3`, `gPAT`).
+    pub const NPT: u32 = 1 << 4;
+    /// `CR0`, `CR3`, `CR4`, `EFER`.
+    pub const CR: u32 = 1 << 5;
+    /// `DR6`, `DR7`.
+    pub const DR: u32 = 1 << 6;
+    /// `GDTR`, `IDTR`.
+    pub const DT: u32 = 1 << 7;
+    /// `CS`, `DS`, `SS`, `ES` and `CPL`.
+    pub const SEG: u32 = 1 << 8;
+    /// `CR2`.
+    pub const CR2: u32 = 1 << 9;
+    /// Last-branch-record state.
+    pub const LBR: u32 = 1 << 10;
+    /// AVIC state.
+    pub const AVIC: u32 = 1 << 11;
+}
+
+/// Clean groups whose VMCB state is written only at vCPU creation and never
+/// modified afterwards: the permission-map bases and the ASID.
+///
+/// The intercept group is deliberately excluded: the interrupt-window path
+/// updates the `VINTR` intercept between entries.
+pub const CLEAN_STABLE: u32 = clean::PERM_MAP | clean::ASID;
+
 /// `TLB_CONTROL` values.
 pub mod tlb {
     pub const DO_NOTHING: u8 = 0;
