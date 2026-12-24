@@ -1685,6 +1685,14 @@ pub const SYS_TRACE_CTL: usize = 602;
 /// the ring buffer.
 pub const SYS_TRACE_READ: usize = 603;
 
+/// Set the guest TSC offset added by hardware (`VMCS.TSC_OFFSET` or
+/// `VMCB.TSC_OFFSET`) for one vCPU, applied at the next `RUN`.
+///
+/// `arg1` = VCPU capability handle (write capability required),
+/// `arg2` = 64-bit two's-complement offset added to the guest timestamp
+/// counter. Returns 0.
+pub const SYS_VMM_SET_VCPU_TSC_OFFSET: usize = 604;
+
 /// `SYS_TRACE_CTL` command: set the trace mask to `arg`, return the old mask.
 pub const TRACE_CTL_SET_MASK: u32 = 0;
 /// `SYS_TRACE_CTL` command: read the current trace mask.

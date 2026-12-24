@@ -255,6 +255,8 @@ pub struct SvmVcpu {
     msr: MsrModel,
     /// Root of the nested page table (`nCR3`).
     ncr3: u64,
+    /// Guest TSC offset programmed in the VMCB.
+    tsc_offset: u64,
     asid: u32,
     flush_by_asid: bool,
     /// True when the processor supports VMCB clean bits.
@@ -312,6 +314,7 @@ impl SvmVcpu {
             seen_gen: ASID_GEN[asid_slot(asid)].load(Ordering::SeqCst),
             msr: MsrModel::new(),
             ncr3,
+            tsc_offset: 0,
             asid,
             flush_by_asid: caps.has(feature::FLUSH_BY_ASID),
             vmcb_clean: caps.has(feature::VMCB_CLEAN),
@@ -349,6 +352,11 @@ impl SvmVcpu {
 
     /// Loads a complete guest state: segments, control registers, `rip`, and
     /// the general registers.
+    /// Sets the guest TSC offset programmed in the VMCB.
+    pub fn set_tsc_offset(&mut self, offset: u64) {
+        self.tsc_offset = offset;
+    }
+
     pub fn configure(&mut self, guest: &GuestState) {
         svm_state::load_guest_state(self.vmcb_mut(), guest);
         self.regs = GuestGprs {
@@ -386,7 +394,10 @@ impl SvmVcpu {
             guest.sysenter_eip,
         );
         let clean = self.clean_bits();
-        self.vmcb_mut().write32(ctl::CLEAN, clean);
+        let tsc_offset = self.tsc_offset;
+        let vmcb = self.vmcb_mut();
+        vmcb.write64(ctl::TSC_OFFSET, tsc_offset);
+        vmcb.write32(ctl::CLEAN, clean);
     }
 
     /// Clean bits usable for the next entry.

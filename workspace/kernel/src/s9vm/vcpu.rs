@@ -568,6 +568,8 @@ pub struct Vcpu {
     run_policy: RunPolicy,
     /// Virtual-processor identifier (`0` when VPID is unavailable).
     vpid: u16,
+    /// Guest TSC offset added by hardware (`VMCS.TSC_OFFSET`).
+    tsc_offset: u64,
     /// Set when the second-level translations must be invalidated before the
     /// next entry (mapping change or first entry).
     needs_second_level_flush: bool,
@@ -656,6 +658,7 @@ impl Vcpu {
             entry_exception_error: 0,
             run_policy: RunPolicy::default(),
             vpid: if caps.vpid { allocate_vpid() } else { 0 },
+            tsc_offset: 0,
             needs_second_level_flush: true,
             msr_switch_guest: [0; SWITCHED_MSR_COUNT],
             msr_switch_host: [0; SWITCHED_MSR_COUNT],
@@ -704,6 +707,12 @@ impl Vcpu {
     /// True when entries are tagged with a VPID.
     pub fn vpid_enabled(&self) -> bool {
         self.vpid != 0
+    }
+
+    /// Sets the guest TSC offset programmed into the VMCS on the next
+    /// configuration.
+    pub fn set_tsc_offset(&mut self, offset: u64) {
+        self.tsc_offset = offset;
     }
 
     /// Requests one second-level invalidation before the next entry.
@@ -1207,7 +1216,7 @@ impl Vcpu {
                 self.control.write_u32(field::PLE_GAP, 0x50)?;
                 self.control.write_u32(field::PLE_WINDOW, 60_000)?;
             }
-            self.control.write_u64(field::TSC_OFFSET, 0)?;
+            self.control.write_u64(field::TSC_OFFSET, self.tsc_offset)?;
             self.control
                 .write_u64(field::MSR_BITMAP, self.msr_bitmap_phys())?;
             if let Some(plan) = self.apicv_plan(caps) {
