@@ -249,13 +249,24 @@ fn resolve_target<'a>(
     };
     let path =
         core::str::from_utf8(&path_buf[..path_len]).map_err(|_| ResolveError::ResolveFailed)?;
-    let n = scheme_open(path)
-        .and_then(|fd| {
-            let r = scheme_read_fd(fd, resolved_buf);
-            scheme_close(fd);
-            r
-        })
-        .map_err(|_| ResolveError::ResolveFailed)?;
+    let fd = scheme_open(path).map_err(|_| ResolveError::ResolveFailed)?;
+    // `/net/resolve/<name>` is asynchronous: the first reads return EAGAIN
+    // while the DNS query is in flight (deadline ~12 s in the silo).
+    let mut tries = 0u32;
+    let n = loop {
+        match call::read(fd, resolved_buf) {
+            Ok(k) => break k.min(resolved_buf.len()),
+            Err(e) if e.to_errno() == 11 && tries < 260 => {
+                tries += 1;
+                sleep_ms(50);
+            }
+            Err(_) => {
+                scheme_close(fd);
+                return Err(ResolveError::ResolveFailed);
+            }
+        }
+    };
+    scheme_close(fd);
     if n == 0 {
         return Err(ResolveError::ResolveFailed);
     }

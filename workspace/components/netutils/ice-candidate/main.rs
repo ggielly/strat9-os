@@ -94,7 +94,22 @@ fn resolve_target<'a>(target: &'a str, resolved_buf: &'a mut [u8; 64]) -> Option
         return Some(target);
     }
     let path = format!("/net/resolve/{}", target);
-    let n = scheme_read(&path, resolved_buf).ok()?;
+    let fd = scheme_open(&path, O_RDONLY).ok()?;
+    let mut tries = 0u32;
+    let n = loop {
+        match call::read(fd, resolved_buf) {
+            Ok(k) => break k.min(resolved_buf.len()),
+            Err(e) if e.to_errno() == 11 && tries < 260 => {
+                tries += 1;
+                sleep_ms(50);
+            }
+            Err(_) => {
+                let _ = call::close(fd);
+                return None;
+            }
+        }
+    };
+    let _ = call::close(fd);
     if n == 0 {
         return None;
     }
