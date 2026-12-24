@@ -331,6 +331,10 @@ pub fn record(
     }
 
     let cpu = current_cpu();
+    if cpu >= percpu::MAX_CPUS {
+        TRACE_DROPPED_TOTAL.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     let seq = TRACE_SEQ.fetch_add(1, Ordering::Relaxed);
     let event = TraceEvent {
         seq,
