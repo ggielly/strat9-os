@@ -174,20 +174,20 @@ impl Session {
             }
             hci::Event::LeMeta(hci::LeEvent::ConnectionComplete { status, handle, .. }) => {
                 if status == 0 {
-                    self.connected = true;
-                    self.handle = handle;
                     self.reset_link_state();
                     self.connected = true;
                     self.handle = handle;
                 }
             }
-            hci::Event::DisconnectionComplete { .. } => {
-                self.connected = false;
-                self.handle = 0;
-                self.reset_link_state();
-                // The controller stops advertising on connect; restart it so a
-                // viewer can reconnect after a link drop.
-                self.rearm_advertising = true;
+            hci::Event::DisconnectionComplete { status, handle, .. } => {
+                if status == 0 && self.connected && handle == self.handle {
+                    self.connected = false;
+                    self.handle = 0;
+                    self.reset_link_state();
+                    // The controller stops advertising on connect; restart it
+                    // so a viewer can reconnect after a link drop.
+                    self.rearm_advertising = true;
+                }
             }
             hci::Event::HardwareError { .. } => {
                 self.connected = false;
@@ -211,15 +211,18 @@ impl Session {
             hci::H4_EVT => {
                 self.on_event(packet)?;
                 if self.rearm_advertising {
-                    self.rearm_advertising = false;
                     let n = hci::le_set_advertising_enable(out, true)
                         .ok_or(SessionError::BufferTooSmall)?;
+                    self.rearm_advertising = false;
                     return Ok(n);
                 }
                 Ok(0)
             }
             hci::H4_ACL => {
                 let (header, payload) = hci::parse_acl(packet)?;
+                if !self.connected || header.handle != self.handle {
+                    return Ok(0);
+                }
                 let complete = self.reasm.push(header, payload)?;
                 match complete {
                     Some(len) => {
@@ -563,4 +566,46 @@ mod tests {
         assert_eq!(s.on_hci_packet(&[], &mut out).unwrap(), 0);
         assert_eq!(s.on_hci_packet(&[0x99, 0x00], &mut out).unwrap(), 0);
     }
+    #[test]
+    fn rearm_advertising_is_retried_after_short_output() {
+        let mut s = Session::new();
+        let mut out = [0u8; 128];
+        s.on_hci_packet(&conn_complete(0x0040), &mut out).unwrap();
+        let disc = [
+            hci::H4_EVT,
+            hci::EVT_DISCONNECTION_COMPLETE,
+            0x04,
+            0x00,
+            0x40,
+            0x00,
+            0x13,
+        ];
+        let mut tiny = [0u8; 2];
+        assert_eq!(
+            s.on_hci_packet(&disc, &mut tiny),
+            Err(SessionError::BufferTooSmall)
+        );
+        let n = s.on_hci_packet(&disc, &mut out).unwrap();
+        assert_eq!(out[0], hci::H4_CMD);
+        assert_eq!(n, 5);
+        assert_eq!(
+            u16::from_le_bytes([out[1], out[2]]),
+            hci::OP_LE_SET_ADVERTISING_ENABLE
+        );
+    }
+
+    #[test]
+    fn acl_for_unknown_connection_is_ignored() {
+        let mut s = Session::new();
+        let mut out = [0u8; 128];
+        s.on_hci_packet(&conn_complete(0x0040), &mut out).unwrap();
+        let mut l2 = [0u8; 16];
+        let l2n = l2cap::build_att(&[0x02, 0xF7, 0x00], &mut l2).unwrap();
+        let mut acl_buf = [0u8; 64];
+        let acl_n = acl::fragment(0x0041, &l2[..l2n], 20, false, &mut acl_buf).unwrap();
+        let mut resp = [0u8; 128];
+        assert_eq!(s.on_hci_packet(&acl_buf[..acl_n], &mut resp).unwrap(), 0);
+        assert_eq!(s.gatt().mtu(), 23);
+    }
+
 }

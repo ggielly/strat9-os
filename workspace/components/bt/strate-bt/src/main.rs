@@ -231,7 +231,12 @@ fn hci_cmd_sync(
                 // Command Status: 04 0F 04 status ncmd opcode(2).  Remember it
                 // but keep waiting for the Command Complete so a stale status
                 // cannot be mistaken for the next fragment's completion.
-                if n >= 7 && buf[0] == 0x04 && buf[1] == 0x0F {
+                if n >= 7
+                    && buf[0] == 0x04
+                    && buf[1] == 0x0F
+                    && buf[2] == 4
+                    && n >= 3 + buf[2] as usize
+                {
                     let ev_op = u16::from_le_bytes([buf[5], buf[6]]);
                     if ev_op == opcode {
                         status_seen = Some(buf[3]);

@@ -99,7 +99,7 @@ impl HidKeyboard {
             endpoint,
             max_packet,
             interval,
-            event_queue: Vec::new(),
+            event_queue: Vec::with_capacity(64),
             last_report: [0; KBD_REPORT_SIZE],
             report_buf: core::ptr::null_mut(),
         }
@@ -126,7 +126,7 @@ impl HidKeyboard {
                 continue;
             };
             let (was, is) = (old_modifiers & mask != 0, modifiers & mask != 0);
-            if was != is {
+            if was != is && self.event_queue.len() < 64 {
                 self.event_queue.push(KeyEvent {
                     keycode,
                     extended,
@@ -142,12 +142,14 @@ impl HidKeyboard {
                 continue;
             }
             if let Some((extended, keycode)) = strat9_keymap::hid::usage_to_set1(usage) {
-                self.event_queue.push(KeyEvent {
-                    keycode,
-                    extended,
-                    pressed: true,
-                    modifiers,
-                });
+                if self.event_queue.len() < 64 {
+                    self.event_queue.push(KeyEvent {
+                        keycode,
+                        extended,
+                        pressed: true,
+                        modifiers,
+                    });
+                }
             }
         }
 
@@ -157,12 +159,14 @@ impl HidKeyboard {
                 continue;
             }
             if let Some((extended, keycode)) = strat9_keymap::hid::usage_to_set1(usage) {
-                self.event_queue.push(KeyEvent {
-                    keycode,
-                    extended,
-                    pressed: false,
-                    modifiers,
-                });
+                if self.event_queue.len() < 64 {
+                    self.event_queue.push(KeyEvent {
+                        keycode,
+                        extended,
+                        pressed: false,
+                        modifiers,
+                    });
+                }
             }
         }
 
@@ -216,7 +220,7 @@ impl HidMouse {
             endpoint,
             max_packet,
             interval,
-            event_queue: Vec::new(),
+            event_queue: Vec::with_capacity(64),
             last_buttons: 0,
             report_buf: core::ptr::null_mut(),
         }
@@ -245,7 +249,7 @@ impl HidMouse {
             let was_pressed = self.last_buttons & mask != 0;
             let is_pressed = buttons & mask != 0;
 
-            if was_pressed != is_pressed {
+            if was_pressed != is_pressed && self.event_queue.len() < 64 {
                 self.event_queue.push(MouseEvent {
                     dx: 0,
                     dy: 0,
@@ -255,7 +259,7 @@ impl HidMouse {
             }
         }
 
-        if dx != 0 || dy != 0 || dz != 0 {
+        if (dx != 0 || dy != 0 || dz != 0) && self.event_queue.len() < 64 {
             self.event_queue.push(MouseEvent {
                 dx,
                 dy,
@@ -335,32 +339,44 @@ pub fn enumerate_device(port: usize, slot_id: u8, dev_desc: &[u8; 18]) {
             protocol
         );
 
-        if let Some(controller_arc) = crate::hardware::usb::xhci::get_controller(0) {
+        let Some(controller_arc) = crate::hardware::usb::xhci::get_controller(0) else {
+            // xHCI enumeration runs before the controller is published; defer
+            // setup until hid::init drains the pending list.
+            queue_device(port, slot_id, dev_desc);
+            return;
+        };
+        {
             let mut controller = controller_arc.lock();
 
             if protocol == 1 {
-                controller.set_protocol(port as u8, 0, 0).ok();
+                controller.set_protocol(slot_id, 0, 0).ok();
             } else if protocol == 2 {
-                controller.set_protocol(port as u8, 0, 1).ok();
+                controller.set_protocol(slot_id, 0, 1).ok();
             }
 
             let mut config_desc = [0u8; 256];
-            if controller
+            if let Ok(mut n) = controller
                 .get_configuration_descriptor(slot_id, 0, &mut config_desc, 9)
-                .is_ok()
             {
-                let total_len = u16::from_le_bytes([config_desc[2], config_desc[3]]) as usize;
-                if total_len > 9 && total_len <= 256 {
-                    controller
-                        .get_configuration_descriptor(slot_id, 0, &mut config_desc, total_len)
-                        .ok();
+                if n < 9 || config_desc[0] < 9 || config_desc[1] != 2 {
+                    n = 0;
                 }
+                let total_len =
+                    if n >= 9 { u16::from_le_bytes([config_desc[2], config_desc[3]]) as usize } else { 0 };
+                if total_len > 9 && total_len <= 256 {
+                    if let Ok(got) = controller
+                        .get_configuration_descriptor(slot_id, 0, &mut config_desc, total_len)
+                    {
+                        n = core::cmp::min(got, total_len);
+                    }
+                }
+                let parse_len = core::cmp::min(total_len, core::cmp::min(n, config_desc.len()));
 
                 let mut offset = 9;
-                while offset + 9 <= total_len {
+                while offset + 9 <= parse_len {
                     let b_length = config_desc[offset];
                     let b_descriptor_type = config_desc[offset + 1];
-                    if b_length < 9 || offset + b_length as usize > total_len {
+                    if b_length < 9 || offset + b_length as usize > parse_len {
                         break;
                     }
                     if b_descriptor_type == 4 {
@@ -379,11 +395,17 @@ pub fn enumerate_device(port: usize, slot_id: u8, dev_desc: &[u8; 18]) {
                                 let ep_max_packet = u16::from_le_bytes([
                                     config_desc[ep_offset + 4],
                                     config_desc[ep_offset + 5],
-                                ]);
+                                ]) & 0x7FF;
                                 let ep_interval = config_desc[ep_offset + 6];
 
-                                if (ep_addr & 0x80) != 0 {
+                                if (ep_addr & 0x80) != 0
+                                    && (ep_addr & 0x0F) != 0
+                                    && ep_max_packet != 0
+                                    && ep_max_packet <= 1024
+                                {
                                     let ep_num = ep_addr & 0x0F;
+                                    // xHCI indexes endpoints by DCI, not number.
+                                    let dci = (ep_num << 1) | 1;
                                     let ep_type = 7;
                                     crate::e9_mark!(b'K');
                                     crate::e9_mark!(b'b');
@@ -393,7 +415,7 @@ pub fn enumerate_device(port: usize, slot_id: u8, dev_desc: &[u8; 18]) {
                                     let setup_ok = controller
                                         .setup_endpoint(
                                             slot_id,
-                                            ep_num,
+                                            dci,
                                             ep_max_packet as u32,
                                             ep_type,
                                             ep_interval as u32,
@@ -406,7 +428,7 @@ pub fn enumerate_device(port: usize, slot_id: u8, dev_desc: &[u8; 18]) {
 
                                     let buf_size = ep_max_packet as usize;
                                     let alloc_res = controller
-                                        .alloc_interrupt_buffer(slot_id, ep_num, buf_size);
+                                        .alloc_interrupt_buffer(slot_id, dci, buf_size);
                                     crate::e9_mark!(b'K');
                                     crate::e9_mark!(if alloc_res.is_ok() { b'a' } else { b'A' });
                                     crate::e9_mark!(b'\n');
@@ -436,7 +458,7 @@ pub fn enumerate_device(port: usize, slot_id: u8, dev_desc: &[u8; 18]) {
                                             crate::e9_mark!(b'!');
 
                                             controller
-                                                .submit_interrupt_transfer(slot_id, ep_num)
+                                                .submit_interrupt_transfer(slot_id, dci)
                                                 .ok();
                                         } else if b_interface_protocol == 2 {
                                             let mut mouse_dev = HidMouse::new(
@@ -461,7 +483,7 @@ pub fn enumerate_device(port: usize, slot_id: u8, dev_desc: &[u8; 18]) {
                                             crate::e9_mark!(b'!');
 
                                             controller
-                                                .submit_interrupt_transfer(slot_id, ep_num)
+                                                .submit_interrupt_transfer(slot_id, dci)
                                                 .ok();
                                         }
                                     }
@@ -505,7 +527,8 @@ pub unsafe fn receive_interrupt_report(slot_id: u8, ep_id: u8, buf: *const u8, l
         let Some(mut k) = kbd.try_lock() else {
             continue;
         };
-        if k.slot_id == slot_id && (k.endpoint & 0x0F) == ep_id {
+        let k_dci = ((k.endpoint & 0x0F) << 1) | ((k.endpoint >> 7) & 0x01);
+        if k.slot_id == slot_id && k_dci == ep_id {
             k.process_report(report);
             k.drain_into_unified();
             return;
@@ -520,7 +543,8 @@ pub unsafe fn receive_interrupt_report(slot_id: u8, ep_id: u8, buf: *const u8, l
         let Some(mut dev) = m.try_lock() else {
             continue;
         };
-        if dev.slot_id == slot_id && (dev.endpoint & 0x0F) == ep_id {
+        let m_dci = ((dev.endpoint & 0x0F) << 1) | ((dev.endpoint >> 7) & 0x01);
+        if dev.slot_id == slot_id && m_dci == ep_id {
             dev.process_report(report);
             dev.drain_into_unified();
             return;

@@ -199,7 +199,14 @@ impl NicDataPlane {
         let Some(desc) = queue.pop_rx() else {
             return Ok(None);
         };
+        let Some(src) = queue.rx_slot_ptr(desc.slot) else {
+            return Err(RxError::InvalidSlot);
+        };
         let len = desc.len as usize;
+        if len > NET_FRAME_SIZE {
+            queue.release_rx(desc.slot);
+            return Err(RxError::InvalidSlot);
+        }
         if len > buf.len() {
             // Preserve the descriptor for the next read instead of consuming
             // it: the RX ring is SPSC, so pushing it back would violate the
@@ -207,10 +214,6 @@ impl NicDataPlane {
             queue.putback_rx(desc);
             return Err(RxError::BufferTooSmall);
         }
-        let Some(src) = queue.rx_slot_ptr(desc.slot) else {
-            queue.release_rx(desc.slot);
-            return Err(RxError::InvalidSlot);
-        };
         // SAFETY: the slot is owned by the consumer until `release_rx`, and
         // `src` points to `NET_FRAME_SIZE` bytes.
         unsafe {
@@ -268,15 +271,18 @@ impl NicDataPlane {
         let Some(desc) = queue.pop_tx() else {
             return Ok(None);
         };
+        let Some(src) = queue.tx_slot_ptr(desc.slot) else {
+            return Err(TxError::InvalidSlot);
+        };
         let len = desc.len as usize;
+        if len > NET_FRAME_SIZE {
+            queue.release_tx(desc.slot);
+            return Err(TxError::InvalidSlot);
+        }
         if len > buf.len() {
             queue.release_tx(desc.slot);
             return Err(TxError::BufferTooSmall);
         }
-        let Some(src) = queue.tx_slot_ptr(desc.slot) else {
-            queue.release_tx(desc.slot);
-            return Err(TxError::InvalidSlot);
-        };
         // SAFETY: the slot is owned by the consumer until `release_tx`.
         unsafe {
             core::ptr::copy_nonoverlapping(src, buf.as_mut_ptr(), len);

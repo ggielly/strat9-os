@@ -67,6 +67,7 @@ struct Virtqueue {
     buffer_virt: *mut u8,
     free: Vec<u16>,
     last_used_idx: u16,
+    poisoned: bool,
 }
 
 unsafe impl Send for Virtqueue {}
@@ -168,15 +169,19 @@ impl VirtioConsole {
 
             let mut spins = 0u32;
             loop {
-                if port.tx_queue.poll_used() {
-                    // Recycle the descriptor : without this, the queue
-                    // shrinks by one on every write and stops after
-                    // VIRTIO_RING_SIZE chunks.
-                    port.tx_queue.release(desc_idx);
-                    break;
+                if let Some(used_idx) = port.tx_queue.poll_used() {
+                    if used_idx == desc_idx {
+                        // Recycle the descriptor : without this, the queue
+                        // shrinks by one on every write and stops after
+                        // VIRTIO_RING_SIZE chunks.
+                        port.tx_queue.release(desc_idx);
+                        break;
+                    }
+                    continue;
                 }
                 spins += 1;
                 if spins >= 10_000_000 {
+                    port.tx_queue.poisoned = true;
                     return Err("VirtIO console write timeout");
                 }
                 core::hint::spin_loop();
@@ -298,6 +303,7 @@ impl Virtqueue {
                 buffer_virt,
                 free,
                 last_used_idx: 0,
+                poisoned: false,
             })
         }
     }
@@ -305,6 +311,9 @@ impl Virtqueue {
     /// Performs the write operation. Returns the descriptor index used.
     fn write(&mut self, data: &[u8]) -> Result<u16, &'static str> {
         unsafe {
+            if self.poisoned {
+                return Err("VirtIO console queue poisoned");
+            }
             if self.free.is_empty() {
                 return Err("No free descriptors");
             }
@@ -312,15 +321,20 @@ impl Virtqueue {
 
             let desc = &mut *self.desc.add(desc_idx as usize);
             core::ptr::copy_nonoverlapping(data.as_ptr(), self.buffer_virt, data.len());
-            desc.addr = Le::<u64>::from_ne(self.buffer_phys);
-            desc.len = Le::<u32>::from_ne(data.len() as u32);
-            desc.flags = Le::<u16>::from_ne(2u16);
-            desc.next = Le::<u16>::from_ne(0u16);
+            core::ptr::write_volatile(&mut desc.addr, Le::<u64>::from_ne(self.buffer_phys));
+            core::ptr::write_volatile(&mut desc.len, Le::<u32>::from_ne(data.len() as u32));
+            // TX buffer is device-readable: no VIRTQ_DESC_F_WRITE flag.
+            core::ptr::write_volatile(&mut desc.flags, Le::<u16>::from_ne(0u16));
+            core::ptr::write_volatile(&mut desc.next, Le::<u16>::from_ne(0u16));
 
             let avail = &mut *self.avail;
-            let idx = avail.idx.to_ne() as usize % VIRTIO_RING_SIZE;
-            avail.ring[idx] = Le::<u16>::from_ne(desc_idx);
-            avail.idx = Le::<u16>::from_ne(avail.idx.to_ne().wrapping_add(1));
+            let idx = core::ptr::read_volatile(&avail.idx).to_ne() as usize % VIRTIO_RING_SIZE;
+            core::ptr::write_volatile(&mut avail.ring[idx], Le::<u16>::from_ne(desc_idx));
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            core::ptr::write_volatile(
+                &mut avail.idx,
+                Le::<u16>::from_ne(core::ptr::read_volatile(&avail.idx).to_ne().wrapping_add(1)),
+            );
 
             Ok(desc_idx)
         }
@@ -349,9 +363,18 @@ impl Virtqueue {
         }
     }
 
-    /// Performs the poll used operation.
-    fn poll_used(&mut self) -> bool {
-        unsafe { self.last_used_idx != (*self.used).idx.to_ne() }
+    /// Performs the poll used operation: returns the completed head token.
+    fn poll_used(&mut self) -> Option<u16> {
+        unsafe {
+            let used_idx = core::ptr::read_volatile(&(*self.used).idx).to_ne();
+            if self.last_used_idx == used_idx {
+                return None;
+            }
+            let idx = self.last_used_idx as usize % VIRTIO_RING_SIZE;
+            let elem = core::ptr::read_volatile(&(*self.used).ring[idx]);
+            self.last_used_idx = self.last_used_idx.wrapping_add(1);
+            Some(elem.id.to_ne() as u16)
+        }
     }
 }
 

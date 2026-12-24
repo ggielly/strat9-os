@@ -42,36 +42,67 @@ pub struct Slit {
 impl Slit {
     /// Finds the SLIT and returns a reference to it.
     pub fn get() -> Option<&'static Slit> {
-        unsafe { super::find_table(SLIT_SIGNATURE).map(|ptr| &*(ptr as *const Slit)) }
+        let slit = super::get_table::<Slit>(SLIT_SIGNATURE)?;
+        if slit.valid_layout() { Some(slit) } else { None }
+    }
+
+    /// Validate that the locality matrix fits in the declared table length.
+    pub fn valid_layout(&self) -> bool {
+        let count = self.locality_count;
+        if count == 0 || count > 256 {
+            return false;
+        }
+        let header_len = self.header.length as usize;
+        if header_len < core::mem::size_of::<Slit>() || header_len > super::MAX_ACPI_TABLE_LEN {
+            return false;
+        }
+        let needed = match (count as usize).checked_mul(count as usize) {
+            Some(n) => n,
+            None => return false,
+        };
+        match core::mem::size_of::<Slit>().checked_add(needed) {
+            Some(total) => total <= header_len,
+            None => false,
+        }
     }
 
     /// Get number of system localities (NUMA nodes)
     pub fn num_localities(&self) -> u64 {
-        self.locality_count
+        if self.valid_layout() { self.locality_count } else { 0 }
     }
 
     /// Get distance between two localities
     /// Returns 255 if indices are out of bounds
     pub fn distance(&self, from: u64, to: u64) -> u8 {
-        if from >= self.locality_count || to >= self.locality_count {
+        if !self.valid_layout() || from >= self.locality_count || to >= self.locality_count {
             return 255;
         }
 
         let offset = core::mem::size_of::<Slit>();
-        let index = (from * self.locality_count + to) as usize;
-        let ptr = unsafe { (self as *const Slit as *const u8).add(offset + index) };
+        let index = match (from as usize)
+            .checked_mul(self.locality_count as usize)
+            .and_then(|v| v.checked_add(to as usize))
+        {
+            Some(v) => v,
+            None => return 255,
+        };
+        let Some(pos) = offset.checked_add(index) else {
+            return 255;
+        };
+        let ptr = unsafe { (self as *const Slit as *const u8).add(pos) };
 
         unsafe { core::ptr::read_volatile(ptr) }
     }
 
     /// Get all distances for a locality
     pub fn locality_distances(&self, from: u64) -> Option<&[u8]> {
-        if from >= self.locality_count {
+        if !self.valid_layout() || from >= self.locality_count {
             return None;
         }
 
         let offset = core::mem::size_of::<Slit>();
-        let start = offset + (from * self.locality_count) as usize;
+        let start = offset
+            .checked_add((from as usize).checked_mul(self.locality_count as usize)?)?;
         let len = self.locality_count as usize;
 
         let ptr = unsafe { (self as *const Slit as *const u8).add(start) };

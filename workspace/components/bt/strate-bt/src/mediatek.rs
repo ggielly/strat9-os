@@ -83,8 +83,8 @@ pub fn section_header(fw: &[u8], index: usize, out: &mut [u8; NEED_SEND_SIZE + 1
     if index >= count {
         return None;
     }
-    let map = SECTION_MAPS_OFF + index * SECTION_MAP_SIZE;
-    let spec = fw.get(map + 12..map + 64)?;
+    let map = SECTION_MAPS_OFF.checked_add(index.checked_mul(SECTION_MAP_SIZE)?)?;
+    let spec = fw.get(map.checked_add(12)?..map.checked_add(64)?)?;
     out[0] = LEGACY_DL_MODE;
     out[1..].copy_from_slice(spec);
     Some(())
@@ -97,13 +97,19 @@ pub fn fragment_count(size: usize) -> usize {
 
 /// Fragment `i` of a section and its WMT flag (1 first, 2 middle, 3 last).
 pub fn fragment(fw: &[u8], s: Section, i: usize) -> Option<(u8, &[u8])> {
+    if s.size == 0 {
+        return None;
+    }
     let total = fragment_count(s.size);
     if i >= total {
         return None;
     }
-    let start = i * FRAG_LEN;
-    let len = core::cmp::min(FRAG_LEN, s.size - start);
-    let data = fw.get(s.offset + start..s.offset + start + len)?;
+    let start = i.checked_mul(FRAG_LEN)?;
+    let remaining = s.size.checked_sub(start)?;
+    let len = core::cmp::min(FRAG_LEN, remaining);
+    let begin = s.offset.checked_add(start)?;
+    let end = begin.checked_add(len)?;
+    let data = fw.get(begin..end)?;
     let flag = if total == 1 || i + 1 == total {
         3
     } else if i == 0 {
@@ -179,4 +185,17 @@ mod tests {
         assert_eq!(flag, 2);
         assert_eq!(data.len(), 250);
     }
+    #[test]
+    fn invalid_section_extent_never_overflows() {
+        let fw = vec![0u8; 64];
+        let s = Section {
+            index: 0,
+            offset: usize::MAX - 4,
+            size: 8,
+        };
+        assert!(fragment(&fw, s, 0).is_none());
+        assert!(section_header(&fw, 0, &mut [0u8; 53]).is_none());
+        assert!(section_header(&fw, usize::MAX, &mut [0u8; 53]).is_none());
+    }
+
 }

@@ -245,9 +245,12 @@ struct EndpointContext {
 
 #[repr(C, packed)]
 struct InputControlContext {
+    /// Drop Context flags.
     d0: u32,
+    /// Add Context flags (bit0 slot, bit N = DCI N).
     d1: u32,
-    d2: [u32; 30],
+    /// Reserved (24 bytes) -> fixed 32-byte input control context.
+    d2: [u32; 6],
 }
 
 #[repr(C, packed)]
@@ -269,6 +272,8 @@ struct DeviceSlot {
     usb_address: u8,
     input_ctx: *mut InputContext,
     input_ctx_phys: u64,
+    output_ctx: *mut u8,
+    output_ctx_phys: u64,
     ep_transfer_rings: [*mut Trb; MAX_ENDPOINTS],
     ep_transfer_ring_phys: [u64; MAX_ENDPOINTS],
     ep_dequeue: [usize; MAX_ENDPOINTS],
@@ -290,6 +295,8 @@ impl DeviceSlot {
             usb_address: 0,
             input_ctx: core::ptr::null_mut(),
             input_ctx_phys: 0,
+            output_ctx: core::ptr::null_mut(),
+            output_ctx_phys: 0,
             ep_transfer_rings: [core::ptr::null_mut(); MAX_ENDPOINTS],
             ep_transfer_ring_phys: [0; MAX_ENDPOINTS],
             ep_dequeue: [0; MAX_ENDPOINTS],
@@ -362,6 +369,9 @@ impl XhciController {
         }
         let _ = bdf;
         crate::e9_mark!(b'\n');
+        if bar == 0 || bar & 0xFFF != 0 || bar.checked_add(XHCI_MMIO_SIZE as u64).is_none() {
+            return Err("Invalid xHCI BAR0");
+        }
         paging::ensure_identity_map_range(bar, XHCI_MMIO_SIZE as u64);
         if !paging::is_hhdm_range_mapped_now(bar, XHCI_MMIO_SIZE as u64) {
             // BAR above RAM / mapping failed: do not touch the MMIO window,
@@ -377,16 +387,42 @@ impl XhciController {
         let mmio_base = phys_to_virt(bar) as usize;
         let cap_regs = mmio_base as *const CapRegisters;
         let caplength = (*cap_regs).caplength;
-        let op_regs = (mmio_base + caplength as usize) as *mut OpRegisters;
-
-        let dboff = (*cap_regs).dboff;
-        let db_regs = (mmio_base + dboff as usize) as *mut u32;
-
-        let rtsoff = (*cap_regs).rtsoff;
-        let rt_regs = (mmio_base + rtsoff as usize) as *mut RuntimeRegisters;
-
-        let max_ports = (((*cap_regs).hcsparams1 >> 24) & 0xFF) as usize;
+        let caplength_usize = caplength as usize;
         let hcsparams1 = (*cap_regs).hcsparams1;
+        let max_ports = ((hcsparams1 >> 24) & 0xFF) as usize;
+        let max_slots_hw = (hcsparams1 & 0xFF) as usize;
+        // Firmware/device registers are untrusted: validate every derived
+        // offset before forming pointers or touching the MMIO window.
+        if caplength_usize < 0x40
+            || caplength_usize
+                .checked_add(core::mem::size_of::<OpRegisters>())
+                .map_or(true, |end| end > XHCI_MMIO_SIZE)
+        {
+            return Err("xHCI invalid caplength");
+        }
+        let op_regs = (mmio_base + caplength_usize) as *mut OpRegisters;
+
+        let dboff = (*cap_regs).dboff as usize;
+        if dboff & 3 != 0
+            || dboff < caplength_usize
+            || dboff
+                .checked_add((max_slots_hw + 1).saturating_mul(4))
+                .map_or(true, |end| end > XHCI_MMIO_SIZE)
+        {
+            return Err("xHCI invalid doorbell offset");
+        }
+        let db_regs = (mmio_base + dboff) as *mut u32;
+
+        let rtsoff = (*cap_regs).rtsoff as usize;
+        if rtsoff & 3 != 0
+            || rtsoff < caplength_usize
+            || rtsoff
+                .checked_add(core::mem::size_of::<RuntimeRegisters>())
+                .map_or(true, |end| end > XHCI_MMIO_SIZE)
+        {
+            return Err("xHCI invalid runtime register offset");
+        }
+        let rt_regs = (mmio_base + rtsoff) as *mut RuntimeRegisters;
         log::info!(
             "[xHCI] BAR0={:#x} caplength={} hcsparams1={:#x} ports={}",
             bar,
@@ -646,7 +682,10 @@ impl XhciController {
                     );
                 }
                 let ir = &mut (*self.rt_regs).ir[0];
-                ir.erdp = (self.event_ring_phys + (new_deq as u64) * 16) | (1 << 3);
+                core::ptr::write_volatile(
+                    core::ptr::addr_of_mut!(ir.erdp),
+                    (self.event_ring_phys + (new_deq as u64) * 16) | (1 << 3),
+                );
                 return Ok(trb);
             }
             core::hint::spin_loop();
@@ -655,14 +694,23 @@ impl XhciController {
     }
 
     unsafe fn ring_doorbell(&self, slot_id: u8, endpoint: u8) {
-        let db_index = (slot_id as usize) * 32 + (endpoint as usize);
-        core::ptr::write_volatile(self.db_regs.add(db_index), 0);
+        // Doorbell array: one 32-bit register per slot; the written value is
+        // the target endpoint DCI (0 = host controller command doorbell).
+        let max_slots = self.max_device_slots() as usize;
+        if slot_id == 0 || endpoint == 0 || slot_id as usize > max_slots {
+            return;
+        }
+        core::ptr::write_volatile(self.db_regs.add(slot_id as usize), endpoint as u32);
     }
 
     unsafe fn alloc_input_context(&mut self, slot_id: u8) -> Result<(), &'static str> {
         let frame = allocate_zeroed_frame().ok_or("Failed to allocate input context")?;
         let phys = frame.start_address.as_u64();
         let virt = phys_to_virt(phys) as *mut InputContext;
+        let out_frame = allocate_zeroed_frame().ok_or("Failed to allocate device context")?;
+        let out_phys = out_frame.start_address.as_u64();
+        let out_virt = phys_to_virt(out_phys) as *mut u8;
+        core::ptr::write_bytes(out_virt, 0, 4096);
 
         let idx = slot_id as usize;
         if idx >= self.device_slots.len() {
@@ -671,9 +719,15 @@ impl XhciController {
         let dev = self.device_slots[idx].as_mut().unwrap();
         dev.input_ctx = virt;
         dev.input_ctx_phys = phys;
+        dev.output_ctx = out_virt;
+        dev.output_ctx_phys = out_phys;
 
+        // DCBAA entry points to the output device context, never the input
+        // context (the controller writes contexts there).
         let dcbaa = self.device_ctx as *mut u64;
-        dcbaa.add(idx as usize).write_volatile(phys);
+        if idx < 256 {
+            dcbaa.add(idx).write_volatile(out_phys);
+        }
 
         Ok(())
     }
@@ -690,16 +744,17 @@ impl XhciController {
         core::ptr::write_bytes(virt as *mut u8, 0, 4096);
         core::ptr::write(virt.add(XHCI_RING_TRBS - 1), Trb::link(phys, true));
 
+        let ep = endpoint as usize;
+        if ep == 0 || ep >= MAX_ENDPOINTS {
+            return Err("Invalid endpoint index");
+        }
         let idx = slot_id as usize;
         if idx < self.device_slots.len() {
             if let Some(ref mut dev) = self.device_slots[idx] {
-                let ep = endpoint as usize;
-                if ep < MAX_ENDPOINTS {
-                    dev.ep_transfer_rings[ep] = virt;
-                    dev.ep_transfer_ring_phys[ep] = phys;
-                    dev.ep_dequeue[ep] = 0;
-                    dev.ep_cycle[ep] = true;
-                }
+                dev.ep_transfer_rings[ep] = virt;
+                dev.ep_transfer_ring_phys[ep] = phys;
+                dev.ep_dequeue[ep] = 0;
+                dev.ep_cycle[ep] = true;
             }
         }
         Ok(())
@@ -714,17 +769,22 @@ impl XhciController {
         ep_type: u32,
         interval: u32,
     ) {
-        let dcbaa = self.device_ctx as *mut u64;
-        let ctx_addr = dcbaa.add(slot_id as usize).read_volatile() as *mut u8;
-        if ctx_addr.is_null() {
+        if endpoint == 0 || endpoint as usize >= MAX_ENDPOINTS || slot_id == 0 {
             return;
         }
+        let idx = slot_id as usize;
+        let Some(Some(dev)) = self.device_slots.get(idx) else {
+            return;
+        };
+        let ctx = dev.input_ctx;
+        if ctx.is_null() {
+            return;
+        }
+        // Input context EP contexts: DCI 1..31 at eps[DCI-1].
+        let ep_ctx = &mut (*ctx).eps[endpoint as usize - 1];
 
-        let ep_offset = 32 * ((endpoint - 1) as usize) + 32;
-        let ep_ctx = ctx_addr.add(ep_offset) as *mut EndpointContext;
-
-        let d0 = (ep_type & 0x7) << 3 | 0;
-        let d1 = (max_packet & 0x7FF) | (0 << 16);
+        let d0 = (ep_type & 0x7) << 3;
+        let d1 = max_packet & 0x7FF;
         let d2 = (tr_phys & 0xFFFFFFFF) as u32;
         let d3 = ((tr_phys >> 32) & 0xFFFFFFFF) as u32;
         let d4 = interval & 0xFF;
@@ -800,8 +860,13 @@ impl XhciController {
             self.alloc_input_context(slot_id)?;
             self.alloc_transfer_ring(slot_id, 1)?;
 
-            let slot_ctx = &mut (*self.device_slots[idx].as_ref().unwrap().input_ctx).slot;
-            slot_ctx.d0 = (1 << 27) | (slot_id as u32);
+            let input = &mut *self.device_slots[idx].as_ref().unwrap().input_ctx;
+            input.ctrl.d0 = 0;
+            // Slot Context (bit0) + EP0 (DCI 1, bit1).
+            input.ctrl.d1 = (1 << 0) | (1 << 1);
+            let slot_ctx = &mut input.slot;
+            // Root-hub device: route string 0, Context Entries = 1 (EP0).
+            slot_ctx.d0 = 1 << 27;
             slot_ctx.d1 = 0;
             slot_ctx.d2 = 0;
 
@@ -831,8 +896,11 @@ impl XhciController {
 
             let input_ctx_phys = self.device_slots[idx].as_ref().unwrap().input_ctx_phys;
 
-            let slot_ctx = &mut (*self.device_slots[idx].as_ref().unwrap().input_ctx).slot;
-            slot_ctx.d0 = (1 << 27) | (address as u32);
+            let input = &mut *self.device_slots[idx].as_ref().unwrap().input_ctx;
+            input.ctrl.d0 = 0;
+            input.ctrl.d1 = (1 << 0) | (1 << 1);
+            let slot_ctx = &mut input.slot;
+            slot_ctx.d0 = 1 << 27;
             slot_ctx.d1 = 0;
             slot_ctx.d2 = 0;
 
@@ -878,6 +946,9 @@ impl XhciController {
             if idx >= self.device_slots.len() || self.device_slots[idx].is_none() {
                 return Err("Invalid slot for Setup Endpoint");
             }
+            if endpoint == 0 || endpoint as usize >= MAX_ENDPOINTS {
+                return Err("Invalid endpoint for Setup Endpoint");
+            }
 
             self.alloc_transfer_ring(slot_id, endpoint)?;
 
@@ -894,6 +965,16 @@ impl XhciController {
             );
 
             let input_ctx_phys = self.device_slots[idx].as_ref().unwrap().input_ctx_phys;
+            {
+                let input = &mut *self.device_slots[idx].as_ref().unwrap().input_ctx;
+                input.ctrl.d0 = 0;
+                // Add Slot Context plus the new endpoint's DCI context.
+                input.ctrl.d1 = (1 << 0) | (1u32 << endpoint);
+                let entries = (input.slot.d0 >> 27) & 0x1F;
+                if (endpoint as u32) > entries {
+                    input.slot.d0 = (input.slot.d0 & 0x07FF_FFFF) | ((endpoint as u32) << 27);
+                }
+            }
 
             self.cmd_ring_enqueue(Trb {
                 d0: (input_ctx_phys & 0xFFFFFFFF) as u32,
@@ -996,10 +1077,16 @@ impl XhciController {
                             k += 1;
                         }
                         crate::e9_mark!(b'\n');
-                        let vid = u16::from_le_bytes([dev_desc[2], dev_desc[3]]);
-                        let pid = u16::from_le_bytes([dev_desc[4], dev_desc[5]]);
+                        // USB device descriptor: bDeviceClass[4], bMaxPacketSize0[7],
+                        // idVendor[8..10], idProduct[10..12].
+                        if dev_desc[0] < 18 || dev_desc[1] != 1 {
+                            log::warn!("[xHCI] Port {} invalid device descriptor", port);
+                            continue;
+                        }
+                        let vid = u16::from_le_bytes([dev_desc[8], dev_desc[9]]);
+                        let pid = u16::from_le_bytes([dev_desc[10], dev_desc[11]]);
                         let dev_class = dev_desc[4];
-                        let max_packet0 = u16::from_le_bytes([dev_desc[7], dev_desc[8]]);
+                        let max_packet0 = dev_desc[7] as u16;
                         log::info!(
                             "[xHCI] Device: VID={:04x} PID={:04x} class={:02x} max_pkt0={}",
                             vid,
@@ -1056,20 +1143,25 @@ impl XhciController {
         endpoint: u8,
         len: usize,
     ) -> Result<(*mut u8, u64), &'static str> {
+        let ep = endpoint as usize;
+        if ep == 0
+            || ep >= MAX_ENDPOINTS
+            || len == 0
+            || len > 4096
+            || slot_id as usize >= self.device_slots.len()
+            || self.device_slots[slot_id as usize].is_none()
+        {
+            return Err("Invalid endpoint buffer request");
+        }
         let frame = allocate_zeroed_frame().ok_or("Failed to allocate interrupt buffer")?;
         let phys = frame.start_address.as_u64();
         let virt = phys_to_virt(phys) as *mut u8;
 
         let idx = slot_id as usize;
-        if idx < self.device_slots.len() {
-            if let Some(ref mut dev) = self.device_slots[idx] {
-                let ep = endpoint as usize;
-                if ep < MAX_ENDPOINTS {
-                    dev.ep_buf[ep] = virt;
-                    dev.ep_buf_phys[ep] = phys;
-                    dev.ep_buf_len[ep] = len;
-                }
-            }
+        if let Some(ref mut dev) = self.device_slots[idx] {
+            dev.ep_buf[ep] = virt;
+            dev.ep_buf_phys[ep] = phys;
+            dev.ep_buf_len[ep] = len;
         }
         Ok((virt, phys))
     }
@@ -1100,9 +1192,18 @@ impl XhciController {
 
         let deq = dev.ep_dequeue[ep];
         let cycle = dev.ep_cycle[ep];
+        let tr_phys = dev.ep_transfer_ring_phys[ep];
+        if deq >= XHCI_RING_TRBS - 1 {
+            return Err("Invalid transfer ring dequeue index");
+        }
 
         let trb = Trb::normal(buf_phys, buf_len as u32, cycle, true);
         unsafe {
+            if deq == 0 {
+                let mut link = Trb::link(tr_phys, true);
+                link.d3 = (link.d3 & !TRB_CYCLE) | if cycle { TRB_CYCLE } else { 0 };
+                core::ptr::write_volatile(tr_ring.add(XHCI_RING_TRBS - 1), link);
+            }
             core::ptr::write_volatile(tr_ring.add(deq), trb);
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             self.ring_doorbell(slot_id, endpoint);
@@ -1188,7 +1289,6 @@ impl XhciController {
         data_buf: Option<&mut [u8]>,
         data_len: usize,
     ) -> Result<usize, &'static str> {
-        // TEMP DEBUG: distinct marker (was 'V', collided with boot_alloc).
         crate::e9_mark!(b'U');
         let idx = slot_id as usize;
         if idx >= self.device_slots.len() || self.device_slots[idx].is_none() {
@@ -1196,7 +1296,14 @@ impl XhciController {
             crate::e9_mark!(b'\n');
             return Err("Invalid slot for control transfer");
         }
-
+        if data_len > 4088 {
+            return Err("Control transfer too large");
+        }
+        if let Some(buf) = &data_buf {
+            if buf.len() < data_len {
+                return Err("Control transfer buffer too small");
+            }
+        }
         let dev = self.device_slots[idx].as_ref().unwrap();
         let tr_ring = dev.ep_transfer_rings[1];
         let tr_phys = dev.ep_transfer_ring_phys[1];
@@ -1206,39 +1313,28 @@ impl XhciController {
             return Err("No transfer ring for EP0");
         }
 
-        let mut deq;
-        // The controller toggles its expected cycle bit every time it wraps
-        // through the LINK TRB. Reusing TRB slots 0..2 with the same cycle
-        // bit as the previous transfer makes the controller ignore them
-        // (cycle mismatch -> "Event timeout"). Toggle the saved cycle bit
-        // instead of resetting it to `true` every time.
-        let cycle = !dev.ep_cycle[1];
-        let deq_start = dev.ep_dequeue[1] as usize;
+        let mut deq = dev.ep_dequeue[1];
+        let mut cycle = dev.ep_cycle[1];
 
-        // Zero exactly the TRBs this transfer will use, starting from the
-        // controller's current dequeue position, and refresh the LINK TRB
-        // with the toggled cycle so the controller wraps correctly.
-        for i in 0..3 {
-            core::ptr::write_volatile(
-                tr_ring.add((deq_start + i) % XHCI_RING_TRBS),
-                Trb {
-                    d0: 0,
-                    d1: 0,
-                    d2: 0,
-                    d3: 0,
-                },
-            );
-        }
-        core::ptr::write_volatile(tr_ring.add(XHCI_RING_TRBS - 1), Trb::link(tr_phys, cycle));
-        deq = deq_start;
+        // Never let the producer index step past the 64-entry ring frame:
+        // wrap through the LINK TRB at slot 63 and toggle the producer cycle.
+        let push_trb = |deq: &mut usize, cycle: &mut bool, mut trb: Trb| {
+            if *deq >= XHCI_RING_TRBS - 1 {
+                let mut link = Trb::link(tr_phys, true);
+                link.d3 = (link.d3 & !TRB_CYCLE) | if *cycle { TRB_CYCLE } else { 0 };
+                core::ptr::write_volatile(tr_ring.add(XHCI_RING_TRBS - 1), link);
+                *deq = 0;
+                *cycle = !*cycle;
+            }
+            trb.d3 = (trb.d3 & !TRB_CYCLE) | if *cycle { TRB_CYCLE } else { 0 };
+            core::ptr::write_volatile(tr_ring.add(*deq), trb);
+            *deq += 1;
+        };
 
         let setup_phys = self.ctrl_transfer_buf_phys;
         let setup_virt = self.ctrl_transfer_buf;
         core::ptr::copy_nonoverlapping(setup_data.as_ptr(), setup_virt, 8);
-
-        let setup_trb = Trb::setup_stage(setup_phys, cycle);
-        core::ptr::write_volatile(tr_ring.add(deq), setup_trb);
-        deq += 1;
+        push_trb(&mut deq, &mut cycle, Trb::setup_stage(setup_phys, true));
 
         let has_data = data_buf.is_some();
         let dir_in = if has_data {
@@ -1250,25 +1346,20 @@ impl XhciController {
         if let Some(buf) = &data_buf {
             let data_phys = self.ctrl_transfer_buf_phys + 8;
             let data_virt = self.ctrl_transfer_buf.add(8);
-
             if dir_in && data_len > 0 {
                 core::ptr::write_bytes(data_virt, 0, data_len);
             } else if !dir_in && data_len > 0 {
                 core::ptr::copy_nonoverlapping(buf.as_ptr(), data_virt, data_len);
             }
-
-            let data_trb = Trb::data_stage(data_phys, data_len as u32, dir_in, cycle, false);
-            core::ptr::write_volatile(tr_ring.add(deq), data_trb);
-            deq += 1;
-
-            let status_trb = Trb::status_stage(cycle, !dir_in);
-            core::ptr::write_volatile(tr_ring.add(deq), status_trb);
-            deq += 1;
+            push_trb(&mut deq, &mut cycle, Trb::data_stage(data_phys, data_len as u32, dir_in, true, false));
+            push_trb(&mut deq, &mut cycle, Trb::status_stage(true, !dir_in));
         } else {
-            let status_trb = Trb::status_stage(cycle, true);
-            core::ptr::write_volatile(tr_ring.add(deq), status_trb);
-            deq += 1;
+            push_trb(&mut deq, &mut cycle, Trb::status_stage(true, true));
         }
+
+        // Producer state advances even if the transfer later times out.
+        self.device_slots[idx].as_mut().unwrap().ep_dequeue[1] = deq;
+        self.device_slots[idx].as_mut().unwrap().ep_cycle[1] = cycle;
 
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         self.ring_doorbell(slot_id, 1);
@@ -1288,15 +1379,11 @@ impl XhciController {
             };
             let event_slot = ((event.d3 >> 24) & 0xFF) as u8;
             let event_ep = ((event.d2 >> 16) & 0x1F) as u8;
-
-            // Skip events not for our control endpoint
             if event_slot != slot_id || event_ep != 1 {
                 continue;
             }
-
             let trb_type = trb_get_type(event.d3);
             let completion = (event.d2 >> 24) & 0xFF;
-
             if completion != 1 {
                 crate::e9_mark!(b'E');
                 crate::e9_mark!(b'0' + (completion & 0xF) as u8);
@@ -1308,7 +1395,6 @@ impl XhciController {
                 );
                 return Err("Control transfer event error");
             }
-
             if trb_type == TRB_TYPE_STATUS_STAGE {
                 if has_data && data_len > 0 && dir_in {
                     let data_virt = self.ctrl_transfer_buf.add(8);
@@ -1324,10 +1410,6 @@ impl XhciController {
         if !seen_status {
             return Err("Control transfer: status event not received");
         }
-
-        self.device_slots[idx].as_mut().unwrap().ep_dequeue[1] = deq;
-        self.device_slots[idx].as_mut().unwrap().ep_cycle[1] = cycle;
-
         Ok(transferred)
     }
 }
@@ -1406,7 +1488,7 @@ pub fn handle_interrupt() {
         let mut controller = controller_arc.lock();
         unsafe {
             let ir = &mut (*controller.rt_regs).ir[0];
-            if (ir.iman & 1) != 0 {
+            if (core::ptr::read_volatile(core::ptr::addr_of!(ir.iman)) & 1) != 0 {
                 let mut processed = 0;
                 while processed < 16 {
                     let idx = controller.event_ring_deq.load(Ordering::Acquire);
@@ -1517,13 +1599,17 @@ pub fn handle_interrupt() {
                     }
 
                     let new_erdp = controller.event_ring_phys + (new_deq as u64) * 16;
-                    ir.erdp = new_erdp | (1 << 3);
+                    core::ptr::write_volatile(
+                        core::ptr::addr_of_mut!(ir.erdp),
+                        new_erdp | (1 << 3),
+                    );
 
                     processed += 1;
                 }
             }
 
             let db_regs = controller.db_regs;
+            let max_slots = controller.max_device_slots() as usize;
             for slot_idx in 0..controller.device_slots.len() {
                 if let Some(ref mut dev) = controller.device_slots[slot_idx] {
                     for ep in 1..MAX_ENDPOINTS {
@@ -1554,14 +1640,28 @@ pub fn handle_interrupt() {
                         let buf_phys = dev.ep_buf_phys[ep];
                         let buf_len = dev.ep_buf_len[ep];
                         let tr_ring = dev.ep_transfer_rings[ep];
+                        let tr_phys = dev.ep_transfer_ring_phys[ep];
                         let slot = dev.slot_id;
-
+                        if tr_ring.is_null() || deq >= XHCI_RING_TRBS - 1 || slot == 0 {
+                            continue;
+                        }
+                        if deq == 0 {
+                            // Refresh the LINK TRB cycle bit for this ring pass.
+                            let mut link = Trb::link(tr_phys, true);
+                            link.d3 = (link.d3 & !TRB_CYCLE)
+                                | if cycle { TRB_CYCLE } else { 0 };
+                            core::ptr::write_volatile(tr_ring.add(XHCI_RING_TRBS - 1), link);
+                        }
                         let trb = Trb::normal(buf_phys, buf_len as u32, cycle, true);
                         core::ptr::write_volatile(tr_ring.add(deq), trb);
 
                         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-                        let db_index = (slot as usize) * 32 + ep;
-                        core::ptr::write_volatile(db_regs.add(db_index), 0);
+                        if slot as usize <= max_slots {
+                            core::ptr::write_volatile(
+                                db_regs.add(slot as usize),
+                                ep as u32,
+                            );
+                        }
                         dev.ep_active[ep] = true;
                     }
                 }
@@ -1636,6 +1736,9 @@ impl XhciController {
             None => return Ok(()),
         };
 
+        if deq >= XHCI_RING_TRBS - 1 {
+            return Err("Invalid bulk OUT ring dequeue index");
+        }
         let trb = Trb::normal(buf_phys, len as u32, cycle, true);
         unsafe {
             core::ptr::write_volatile(tr_ring.add(deq), trb);

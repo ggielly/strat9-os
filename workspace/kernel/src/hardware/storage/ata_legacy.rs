@@ -63,12 +63,14 @@ const ATA_DEVICE_LBA: u8 = 0x40;
 /// wall-clock time rather than the iteration count.
 const POLL_TIMEOUT_TSC: u64 = 2_000_000;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct AtaChannel {
     io_base: u16,
     #[allow(dead_code)]
     control_base: u16,
     bus: u8,
+    /// Serialises PIO register sequences shared by master/slave on one bus.
+    io_lock: Arc<crate::sync::BlockingMutex>,
 }
 
 impl AtaChannel {
@@ -78,6 +80,7 @@ impl AtaChannel {
             io_base,
             control_base: io_base + 0x206,
             bus,
+            io_lock: Arc::new(crate::sync::BlockingMutex::new()),
         }
     }
 
@@ -150,8 +153,9 @@ impl AtaChannel {
     }
 
     /// Performs the select device operation.
-    fn select_device(&self, _device: u8, lba: u64) {
-        let device_reg = ATA_DEVICE_MASTER | ATA_DEVICE_LBA | ((lba >> 24) & 0x0F) as u8;
+    fn select_device(&self, device: u8, lba: u64) {
+        // Bit 4 selects master (0) / slave (1); low nibble is LBA[27:24].
+        let device_reg = (device & 0xF0) | ATA_DEVICE_LBA | ((lba >> 24) & 0x0F) as u8;
         self.write8(ATA_REG_DEVICE, device_reg);
         self.read8(ATA_REG_STATUS);
         for _ in 0..4 {
@@ -161,6 +165,7 @@ impl AtaChannel {
 
     /// Performs the identify operation.
     fn identify(&self, device: u8) -> Option<AtaDriveInfo> {
+        let _guard = self.io_lock.lock();
         self.select_device(device, 0);
         self.write8(ATA_REG_SECCOUNT, 0);
         self.write8(ATA_REG_LBA_LOW, 0);
@@ -189,6 +194,8 @@ impl AtaChannel {
         let serial = Self::decode_identify_string(&buffer, 10, 20);
         let model = Self::decode_identify_string(&buffer, 27, 54);
         let capacity = (buffer[60] as u64) | ((buffer[61] as u64) << 16);
+        // LBA28 commands address at most 2^28 sectors.
+        let capacity = capacity.min(1u64 << 28);
 
         Some(AtaDriveInfo {
             model,
@@ -222,6 +229,10 @@ impl AtaChannel {
         if buffer.len() < SECTOR_SIZE {
             return Err("Buffer too small");
         }
+        if lba > 0x0FFF_FFFF {
+            return Err("LBA out of LBA28 range");
+        }
+        let _guard = self.io_lock.lock();
 
         self.wait_ready()?;
         self.select_device(device, lba);
@@ -231,17 +242,22 @@ impl AtaChannel {
         self.write8(ATA_REG_LBA_MID, ((lba >> 8) & 0xFF) as u8);
         self.write8(ATA_REG_LBA_HIGH, ((lba >> 16) & 0xFF) as u8);
 
-        self.write8(ATA_REG_COMMAND, 0x24);
+        // 0x20 = READ SECTORS (LBA28 PIO).
+        self.write8(ATA_REG_COMMAND, 0x20);
         self.wait_drq()?;
 
         let buf_ptr = buffer.as_mut_ptr() as *mut u16;
         for i in 0..256 {
             unsafe {
-                core::ptr::write_volatile(buf_ptr.add(i), self.read16());
+                let word = self.read16();
+                core::ptr::write_unaligned(buf_ptr.add(i), word);
             }
         }
 
         self.wait_ready()?;
+        if self.read8(ATA_REG_STATUS) & ATA_SR_ERR != 0 {
+            return Err("ATA read error");
+        }
         Ok(())
     }
 
@@ -250,6 +266,10 @@ impl AtaChannel {
         if buffer.len() < SECTOR_SIZE {
             return Err("Buffer too small");
         }
+        if lba > 0x0FFF_FFFF {
+            return Err("LBA out of LBA28 range");
+        }
+        let _guard = self.io_lock.lock();
 
         self.wait_ready()?;
         self.select_device(device, lba);
@@ -259,17 +279,22 @@ impl AtaChannel {
         self.write8(ATA_REG_LBA_MID, ((lba >> 8) & 0xFF) as u8);
         self.write8(ATA_REG_LBA_HIGH, ((lba >> 16) & 0xFF) as u8);
 
-        self.write8(ATA_REG_COMMAND, 0x34);
+        // 0x30 = WRITE SECTORS (LBA28 PIO).
+        self.write8(ATA_REG_COMMAND, 0x30);
         self.wait_drq()?;
 
         let buf_ptr = buffer.as_ptr() as *const u16;
         for i in 0..256 {
             unsafe {
-                self.write16(core::ptr::read_volatile(buf_ptr.add(i)));
+                let word = core::ptr::read_unaligned(buf_ptr.add(i));
+                self.write16(word);
             }
         }
 
         self.wait_ready()?;
+        if self.read8(ATA_REG_STATUS) & ATA_SR_ERR != 0 {
+            return Err("ATA write error");
+        }
         Ok(())
     }
 
@@ -278,6 +303,7 @@ impl AtaChannel {
     /// Commands are only accepted when the drive is not busy, and completion
     /// is not reported until the status register clears BSY without ERR.
     fn flush_cache(&self, device: u8) -> Result<(), &'static str> {
+        let _guard = self.io_lock.lock();
         self.wait_ready()?;
         self.select_device(device, 0);
         self.write8(ATA_REG_COMMAND, ATA_CMD_FLUSH_CACHE);
@@ -337,6 +363,9 @@ impl AtaDrive {
 impl BlockDevice for AtaDrive {
     /// Reads sector.
     fn read_sector(&self, sector: u64, buf: &mut [u8]) -> Result<(), BlockError> {
+        if sector >= self.info.capacity {
+            return Err(BlockError::InvalidSector);
+        }
         self.channel
             .read_sector_pio(self.device, sector, buf)
             .map_err(|_| BlockError::IoError)
@@ -344,6 +373,9 @@ impl BlockDevice for AtaDrive {
 
     /// Writes sector.
     fn write_sector(&self, sector: u64, buf: &[u8]) -> Result<(), BlockError> {
+        if sector >= self.info.capacity {
+            return Err(BlockError::InvalidSector);
+        }
         self.channel
             .write_sector_pio(self.device, sector, buf)
             .map_err(|_| BlockError::IoError)
