@@ -41,9 +41,16 @@ pub(crate) fn parse_psf(font: &[u8]) -> Option<FontInfo> {
     // PSF1
     if font.len() >= 4 && font[0] == 0x36 && font[1] == 0x04 {
         let mode = font[2];
-        let glyph_count = if (mode & 0x01) != 0 { 512 } else { 256 };
+        let glyph_count: usize = if (mode & 0x01) != 0 { 512 } else { 256 };
         let glyph_h = font[3] as usize;
         let bytes_per_glyph = glyph_h;
+        let data_bytes = glyph_count.checked_mul(bytes_per_glyph)?;
+        if glyph_h == 0
+            || glyph_h > 128
+            || 4usize.checked_add(data_bytes)? > font.len()
+        {
+            return None;
+        }
         return Some(FontInfo {
             glyph_count,
             bytes_per_glyph,
@@ -66,9 +73,24 @@ pub(crate) fn parse_psf(font: &[u8]) -> Option<FontInfo> {
         let bytes_per_glyph = rd_u32(20) as usize;
         let glyph_h = rd_u32(24) as usize;
         let glyph_w = rd_u32(28) as usize;
-        let glyph_bytes = glyph_count.saturating_mul(bytes_per_glyph);
+        if headersize < 32
+            || headersize > font.len()
+            || glyph_h == 0
+            || glyph_w == 0
+            || glyph_h > 128
+            || glyph_w > 64
+            || glyph_count == 0
+            || glyph_count > 8192
+        {
+            return None;
+        }
+        let glyph_bytes = glyph_count.checked_mul(bytes_per_glyph)?;
+        let data_end = headersize.checked_add(glyph_bytes)?;
+        if data_end > font.len() {
+            return None;
+        }
         let unicode_table_offset = if (flags & 1) != 0 {
-            Some(headersize.saturating_add(glyph_bytes))
+            Some(data_end)
         } else {
             None
         };

@@ -253,6 +253,34 @@ pub fn init(
         log::info!("Framebuffer console unavailable (unsupported bpp={})", bpp);
         return;
     }
+    let bytes_pp = (bpp / 8) as u64;
+    let min_pitch = (fb_width as u64).checked_mul(bytes_pp);
+    let total_pixels = (fb_width as u64).checked_mul(fb_height as u64);
+    let fb_bytes = (pitch as u64).checked_mul(fb_height as u64);
+    let color_ok = (red_size > 0 && red_size <= 32 && red_shift < 32 && red_shift as u16 + red_size as u16 <= 32)
+        && (green_size > 0 && green_size <= 32 && green_shift < 32 && green_shift as u16 + green_size as u16 <= 32)
+        && (blue_size > 0 && blue_size <= 32 && blue_shift < 32 && blue_shift as u16 + blue_size as u16 <= 32);
+    if min_pitch.is_none_or(|min| (pitch as u64) < min)
+        || total_pixels.is_none_or(|p| p > 64_000_000)
+        || fb_bytes.is_none()
+        || !color_ok
+    {
+        VGA_AVAILABLE.store(false, Ordering::Relaxed);
+        log::info!(
+            "[vga] rejecting malformed framebuffer {}x{} pitch={} bpp={} rgb={}/{}/{} shifts={}/{}/{}",
+            fb_width,
+            fb_height,
+            pitch,
+            bpp,
+            red_size,
+            green_size,
+            blue_size,
+            red_shift,
+            green_shift,
+            blue_shift
+        );
+        return;
+    }
 
     let fmt = PixelFormat {
         bpp,
