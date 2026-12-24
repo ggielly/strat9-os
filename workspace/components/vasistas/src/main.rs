@@ -65,8 +65,8 @@
 //!
 //! Fixed capacities, no global allocator, no panic on wire input.
 
-#![no_std]
-#![no_main]
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), no_main)]
 
 use core::{fmt::Write as _, panic::PanicInfo, slice};
 
@@ -2211,6 +2211,7 @@ fn log(args: &core::fmt::Arguments<'_>) {
     let _ = call::write(2, b"\n");
 }
 
+#[cfg(not(test))]
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     log_text(b"vasistas: vasistas v0.1.0");
@@ -2234,6 +2235,7 @@ pub extern "C" fn _start() -> ! {
     main_loop(server_port, screen)
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     call::handle_panic("vasistas", info)

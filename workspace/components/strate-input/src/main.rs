@@ -43,8 +43,8 @@
 //! `IpcMessage` would be guessable. A closed client is detected by the send
 //! failure and removed then.
 
-#![no_std]
-#![no_main]
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), no_main)]
 
 use core::panic::PanicInfo;
 use input_protocol::{
@@ -81,6 +81,7 @@ struct Subscriber {
     focus_epoch: u32,
 }
 
+#[cfg(not(test))]
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let kbd_fd = open_device("/dev/input/kbd");
@@ -475,6 +476,7 @@ fn log(text: &[u8]) {
     let _ = call::write(2, text);
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     strat9_syscall::call::handle_panic("strate-input", info)
