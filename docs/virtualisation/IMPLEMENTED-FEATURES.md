@@ -78,6 +78,18 @@
   APIC 20, mélange d'entropie hôte par monde, pilote invité `virtio_rng::fill`
   et marqueurs `Q`/`q` dans le noyau invité. Test de contrat hôte et
   compilation noyau/invité vérifiés.
+- **SMP invité réel (IPI, INIT/SIPI)** : chaque vCPU possède son APIC local,
+  les écritures ICR (xAPIC MMIO et x2APIC MSR) sont désormais queued dans
+  l'APIC émetteur (`take_pending_ipi`) puis décodées par le contrôleur SMP du
+  monde (`smp_ipi::decode_icr`). Les vecteurs fixed/lowest sont injectés dans
+  les APIC locaux cibles, NMI pose `pending_nmi` sur la vCPU cible, INIT
+  réinitialise l'APIC (en conservant son identifiant) et marque la vCPU pour
+  un état réel à `0xFFFF0`, STARTUP place la vCPU cible en mode réel à
+  `vector << 12`, met à jour l'état SMP et réveille sa tâche noyau pour
+  l'exécuter. La table SMP est tenue à jour à la création/suppression des
+  vCPUs. Tests L2 `s9vm_smp_ipi` : file ICR self/externe/x2APIC, IPI fixe
+  ciblée et diffusion, NMI, rejet d'un SIPI sans INIT, séquence INIT puis
+  STARTUP avec remise à zéro de l'APIC, INIT vers soi ignoré.
 - **MSI-X des fonctions virtio-PCI** : la table MSI-X (16 o par vecteur,
   adresse 64 bits, donnée, bit de masquage) et le PBA sont désormais
   adressables dans la fenêtre BAR ; le registre de contrôle de la capacité

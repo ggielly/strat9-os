@@ -57,6 +57,8 @@ use crate::{
         machine::Machine,
         memmap::{contiguous_2m_aligned, perms_from_abi, GuestMap, MapError, MAX_GPA},
         mmu::{EptMemType, Perms as MmuPerms, PAGE_SIZE},
+        smp::{SmpController, DEFAULT_TSC_HZ},
+        smp_ipi::{self, IpiAction},
         system::{cr8_to_tpr, decode_cr8_access, tpr_to_cr8, Cr8Access},
         timing::{ExitLatencyHistogram, WorldTiming, EXIT_LATENCY_BUCKETS},
         vcpu::{ExitInfo, SecondLevelMemory, VcpuError},
@@ -698,6 +700,8 @@ struct World {
     /// One isolated software domain per PCI function.
     iommu_devices: BTreeMap<u32, DeviceIommuState>,
     iommu_generation: u64,
+    /// Guest SMP bring-up state (LAPIC ids, INIT/SIPI sequencing).
+    smp: SmpController,
 }
 
 impl World {
@@ -706,6 +710,7 @@ impl World {
         self.record.vcpu_count = (self.vcpus.len() + 1) as u32;
         Arc::make_mut(&mut self.apics).push(apic);
         self.vcpus.push(slot);
+        self.refresh_smp();
     }
 
     fn remove_vcpu_at(&mut self, index: usize) {
@@ -718,6 +723,16 @@ impl World {
             Arc::make_mut(&mut self.apics).remove(apic_index);
         }
         self.record.vcpu_count = self.vcpus.len() as u32;
+        self.refresh_smp();
+    }
+
+    /// Rebuilds the SMP controller LAPIC-id table from the current vCPUs.
+    fn refresh_smp(&mut self) {
+        let ids: Vec<u8> = self.vcpus.iter().map(|slot| slot.apic_id as u8).collect();
+        let hz = crate::s9vm::tsc::get()
+            .map(|frequency| frequency.hz())
+            .unwrap_or(DEFAULT_TSC_HZ);
+        self.smp = SmpController::with_lapic_ids(hz, &ids);
     }
 }
 
@@ -753,6 +768,10 @@ pub struct VcpuSlot {
     apic: Arc<SpinLock<LocalApic>>,
     /// NMI pending injection at the next `RUN`.
     pending_nmi: bool,
+    /// An INIT IPI is pending for this vCPU (applied at the next safe point).
+    smp_init_pending: bool,
+    /// A STARTUP IPI vector is pending for this vCPU.
+    smp_startup_pending: Option<u8>,
     /// Lock-free per-vCPU shutdown observation by the RUN loop.
     stop: Arc<AtomicBool>,
     /// Kernel task driving this vCPU (created with the vCPU).
@@ -844,6 +863,7 @@ pub fn create(name: &[u8], silo_id: u32) -> Option<WorldRecord> {
             iommu: IommuModel::new(),
             iommu_devices: BTreeMap::new(),
             iommu_generation: 0,
+            smp: SmpController::new(DEFAULT_TSC_HZ),
         }),
     );
     Some(record)
@@ -1059,6 +1079,8 @@ fn new_vcpu_slot(id: u64, apic_id: u32) -> VcpuSlot {
         hardware: None,
         apic: Arc::new(SpinLock::new(LocalApic::new(apic_id))),
         pending_nmi: false,
+        smp_init_pending: false,
+        smp_startup_pending: None,
         stop: Arc::new(AtomicBool::new(false)),
         task: None,
         creating: false,
@@ -1920,6 +1942,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
             return Err(RunError::UnknownVcpu);
         }
         let slot = &mut world.vcpus[current_apic];
+        apply_pending_smp(slot);
         world.active_runs = world.active_runs.saturating_add(1);
         slot.in_guest = true;
         (
@@ -2351,6 +2374,17 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
                                     );
                                     push_console_output(&mut runtime_guard.console_output, &serial);
                                 }
+                                // Deliver any ICR write issued by the guest
+                                // (MMIO APIC page or x2APIC MSR) across the
+                                // world's vCPUs. Drop the current APIC and
+                                // runtime locks first: delivery locks other
+                                // APICs and the world registry.
+                                let pending_ipi = apic.take_pending_ipi();
+                                drop(apic);
+                                drop(runtime_guard);
+                                if let Some((icr_low, icr_high)) = pending_ipi {
+                                    deliver_guest_ipi(world_id, vcpu_id, icr_low, icr_high);
+                                }
                                 continue;
                             }
                             Ok(false) | Err(_) => {}
@@ -2505,6 +2539,137 @@ impl Drop for RunRegistryGuard {
 /// Locks every APIC in stable world order for device-line replication.
 fn lock_apics(apics: &[Arc<SpinLock<LocalApic>>]) -> Vec<SpinLockGuard<'_, LocalApic>> {
     apics.iter().map(|apic| apic.lock()).collect()
+}
+
+/// Builds the real-mode register block of an AP after INIT or STARTUP.
+///
+/// `rip` is the physical entry (`vector << 12` for a STARTUP IPI); the flat
+/// real-mode CS base is zero in this model. `CR0.NE` and `CR4.VMXE` satisfy
+/// the VM-entry fixed bits on unrestricted-guest CPUs.
+fn real_mode_regs(rip: u64) -> VmmRegs {
+    VmmRegs {
+        abi_version: strat9_abi::vmm::VMM_ABI_VERSION,
+        rip,
+        rsp: 0,
+        rflags: 0x2,
+        cr0: 0x20,
+        cr3: 0,
+        cr4: 0x2000,
+        efer: 0,
+        ..Default::default()
+    }
+}
+
+/// Applies any pending INIT/STARTUP to a vCPU slot before it enters a guest.
+fn apply_pending_smp(slot: &mut VcpuSlot) {
+    if slot.smp_init_pending {
+        slot.regs = real_mode_regs(0xFFFF0);
+        slot.smp_init_pending = false;
+        slot.pending_nmi = false;
+    }
+    if let Some(vector) = slot.smp_startup_pending.take() {
+        slot.regs = real_mode_regs(u64::from(vector) << 12);
+        slot.pending_nmi = false;
+    }
+}
+
+/// Delivers one ICR write issued by `source_vcpu` across the world's vCPUs.
+///
+/// Fixed/lowest-priority vectors are injected into the target local APICs;
+/// NMI, INIT and STARTUP update the target vCPU slots. An accepted STARTUP
+/// wakes the target vCPU task once so a policy or guest OS can run the AP.
+fn deliver_guest_ipi(world_id: u64, source_vcpu: u64, icr_low: u32, icr_high: u32) {
+    let now = crate::arch::x86_64::rdtsc();
+    let (actions, apics) = {
+        let mut worlds = WORLDS.lock();
+        let Some(world) = worlds.get_mut(&world_id) else {
+            return;
+        };
+        let Some(source_slot) = world.vcpus.iter().find(|slot| slot.id == source_vcpu) else {
+            return;
+        };
+        let source = source_slot.apic_id as u8;
+        let actions = smp_ipi::decode_icr(&mut world.smp, source, icr_low, icr_high, now);
+        let apics = Arc::clone(&world.apics);
+        (actions, apics)
+    };
+    if actions.is_empty() {
+        return;
+    }
+    // Local-APIC side: inject vectors and reset APICs on asserted INIT.
+    {
+        let mut guards = lock_apics(&apics);
+        let mut copies: Vec<LocalApic> = guards.iter().map(|guard| **guard).collect();
+        for action in actions.iter() {
+            smp_ipi::apply_apic_action(action, &mut copies);
+        }
+        for (guard, copy) in guards.iter_mut().zip(copies) {
+            **guard = copy;
+        }
+    }
+    let mut wakes: Vec<Arc<WaitQueue>> = Vec::new();
+    {
+        let mut worlds = WORLDS.lock();
+        let Some(world) = worlds.get_mut(&world_id) else {
+            return;
+        };
+        for action in actions.iter() {
+            match action {
+                IpiAction::Nmi { target } => {
+                    if let Some(slot) = world
+                        .vcpus
+                        .iter_mut()
+                        .find(|slot| slot.apic_id as u8 == target)
+                    {
+                        slot.pending_nmi = true;
+                    }
+                }
+                IpiAction::Init {
+                    target,
+                    level_assert: true,
+                } => {
+                    if let Some(slot) = world
+                        .vcpus
+                        .iter_mut()
+                        .find(|slot| slot.apic_id as u8 == target)
+                    {
+                        slot.smp_init_pending = true;
+                        slot.smp_startup_pending = None;
+                        if !slot.in_guest && !slot.run_in_flight {
+                            apply_pending_smp(slot);
+                        }
+                    }
+                }
+                IpiAction::Startup { target, vector } => {
+                    if let Some(slot) = world
+                        .vcpus
+                        .iter_mut()
+                        .find(|slot| slot.apic_id as u8 == target)
+                    {
+                        slot.smp_startup_pending = Some(vector);
+                        if !slot.in_guest && !slot.run_in_flight {
+                            apply_pending_smp(slot);
+                            if slot.task.is_some()
+                                && run_request_available(
+                                    slot.run_in_flight,
+                                    slot.run_requested,
+                                    slot.run_done,
+                                )
+                            {
+                                slot.run_in_flight = true;
+                                slot.run_requested = true;
+                                wakes.push(Arc::clone(&slot.run_wait));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for wake in wakes {
+        wake.wake_all();
+    }
 }
 
 /// Moves queued input to the device model and routes lines to every vCPU.
