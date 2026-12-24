@@ -42,6 +42,28 @@ pub const HELP16: &[u8; 1024] = include_bytes!("../assets/win95/icons/help16.rgb
 pub const GENERIC16: &[u8; 1024] = include_bytes!("../assets/win95/icons/generic16.rgba");
 /// Start-button logo (generic four-pane window, not the Microsoft flag).
 pub const START16: &[u8; 1024] = include_bytes!("../assets/win95/icons/start16.rgba");
+pub const NOTEPAD16: &[u8; 1024] = include_bytes!("../assets/win95/icons/notepad16.rgba");
+pub const CALCULATOR16: &[u8; 1024] = include_bytes!("../assets/win95/icons/calculator16.rgba");
+pub const SEARCH16: &[u8; 1024] = include_bytes!("../assets/win95/icons/search16.rgba");
+pub const TASK_MANAGER16: &[u8; 1024] = include_bytes!("../assets/win95/icons/task-manager16.rgba");
+pub const IMAGE_VIEWER16: &[u8; 1024] = include_bytes!("../assets/win95/icons/image-viewer16.rgba");
+pub const MEDIA_PLAYER16: &[u8; 1024] = include_bytes!("../assets/win95/icons/media-player16.rgba");
+pub const DISK_MAP16: &[u8; 1024] = include_bytes!("../assets/win95/icons/disk-map16.rgba");
+pub const SHORTCUTS16: &[u8; 1024] = include_bytes!("../assets/win95/icons/shortcuts16.rgba");
+pub const NOTIFICATIONS16: &[u8; 1024] =
+    include_bytes!("../assets/win95/icons/notifications16.rgba");
+pub const DEVICE_MANAGER16: &[u8; 1024] =
+    include_bytes!("../assets/win95/icons/device-manager16.rgba");
+pub const EVENT_VIEWER16: &[u8; 1024] = include_bytes!("../assets/win95/icons/event-viewer16.rgba");
+pub const DISK_MANAGEMENT16: &[u8; 1024] =
+    include_bytes!("../assets/win95/icons/disk-management16.rgba");
+pub const CONFIG_EDITOR16: &[u8; 1024] =
+    include_bytes!("../assets/win95/icons/config-editor16.rgba");
+pub const MAINTENANCE16: &[u8; 1024] = include_bytes!("../assets/win95/icons/maintenance16.rgba");
+pub const FOLDER16: &[u8; 1024] = include_bytes!("../assets/win95/icons/folder16.rgba");
+pub const TEXT_FILE16: &[u8; 1024] = include_bytes!("../assets/win95/icons/text-file16.rgba");
+pub const IMAGE_FILE16: &[u8; 1024] = include_bytes!("../assets/win95/icons/image-file16.rgba");
+pub const DRIVE16: &[u8; 1024] = include_bytes!("../assets/win95/icons/drive16.rgba");
 
 // ---------------------------------------------------------------------------
 // 32x32 desktop icons
@@ -53,6 +75,28 @@ pub const RECYCLE_BIN32: &[u8; 4096] = include_bytes!("../assets/win95/icons/rec
 pub const SETTINGS32: &[u8; 4096] = include_bytes!("../assets/win95/icons/settings32.rgba");
 pub const HELP32: &[u8; 4096] = include_bytes!("../assets/win95/icons/help32.rgba");
 pub const GENERIC32: &[u8; 4096] = include_bytes!("../assets/win95/icons/generic32.rgba");
+pub const NOTEPAD32: &[u8; 4096] = include_bytes!("../assets/win95/icons/notepad32.rgba");
+pub const CALCULATOR32: &[u8; 4096] = include_bytes!("../assets/win95/icons/calculator32.rgba");
+pub const SEARCH32: &[u8; 4096] = include_bytes!("../assets/win95/icons/search32.rgba");
+pub const TASK_MANAGER32: &[u8; 4096] = include_bytes!("../assets/win95/icons/task-manager32.rgba");
+pub const IMAGE_VIEWER32: &[u8; 4096] = include_bytes!("../assets/win95/icons/image-viewer32.rgba");
+pub const MEDIA_PLAYER32: &[u8; 4096] = include_bytes!("../assets/win95/icons/media-player32.rgba");
+pub const DISK_MAP32: &[u8; 4096] = include_bytes!("../assets/win95/icons/disk-map32.rgba");
+pub const SHORTCUTS32: &[u8; 4096] = include_bytes!("../assets/win95/icons/shortcuts32.rgba");
+pub const NOTIFICATIONS32: &[u8; 4096] =
+    include_bytes!("../assets/win95/icons/notifications32.rgba");
+pub const DEVICE_MANAGER32: &[u8; 4096] =
+    include_bytes!("../assets/win95/icons/device-manager32.rgba");
+pub const EVENT_VIEWER32: &[u8; 4096] = include_bytes!("../assets/win95/icons/event-viewer32.rgba");
+pub const DISK_MANAGEMENT32: &[u8; 4096] =
+    include_bytes!("../assets/win95/icons/disk-management32.rgba");
+pub const CONFIG_EDITOR32: &[u8; 4096] =
+    include_bytes!("../assets/win95/icons/config-editor32.rgba");
+pub const MAINTENANCE32: &[u8; 4096] = include_bytes!("../assets/win95/icons/maintenance32.rgba");
+pub const FOLDER32: &[u8; 4096] = include_bytes!("../assets/win95/icons/folder32.rgba");
+pub const TEXT_FILE32: &[u8; 4096] = include_bytes!("../assets/win95/icons/text-file32.rgba");
+pub const IMAGE_FILE32: &[u8; 4096] = include_bytes!("../assets/win95/icons/image-file32.rgba");
+pub const DRIVE32: &[u8; 4096] = include_bytes!("../assets/win95/icons/drive32.rgba");
 
 // ---------------------------------------------------------------------------
 // Wallpaper: two-teal 2px checker, 4x4 tile

@@ -14,6 +14,24 @@ of the Windows 95 look, not copies of shipped artwork.
 | `icons/help{16,32}.rgba` | RGBA8888, yellow circle with a `?` |
 | `icons/generic{16,32}.rgba` | RGBA8888, blank document |
 | `icons/start{16,32}.rgba` | RGBA8888, generic four-pane window logo (not the Microsoft flag) |
+| `icons/notepad{16,32}.rgba` | RGBA8888, notepad with blue header and ruled lines |
+| `icons/calculator{16,32}.rgba` | RGBA8888, calculator display and keypad |
+| `icons/search{16,32}.rgba` | RGBA8888, magnifying glass |
+| `icons/task-manager{16,32}.rgba` | RGBA8888, window with green activity bars |
+| `icons/image-viewer{16,32}.rgba` | RGBA8888, framed landscape with sun and hills |
+| `icons/media-player{16,32}.rgba` | RGBA8888, navy screen with white play triangle |
+| `icons/disk-map{16,32}.rgba` | RGBA8888, coloured treemap blocks |
+| `icons/shortcuts{16,32}.rgba` | RGBA8888, blue tile with white arrow |
+| `icons/notifications{16,32}.rgba` | RGBA8888, yellow bell with red badge |
+| `icons/device-manager{16,32}.rgba` | RGBA8888, green circuit board with grey chip |
+| `icons/event-viewer{16,32}.rgba` | RGBA8888, page with coloured event dots and lines |
+| `icons/disk-management{16,32}.rgba` | RGBA8888, two stacked drive bays |
+| `icons/config-editor{16,32}.rgba` | RGBA8888, window with coloured key/value rows |
+| `icons/maintenance{16,32}.rgba` | RGBA8888, diagonal wrench |
+| `icons/folder{16,32}.rgba` | RGBA8888, yellow folder with paper inset |
+| `icons/text-file{16,32}.rgba` | RGBA8888, lined text document |
+| `icons/image-file{16,32}.rgba` | RGBA8888, document with a landscape preview |
+| `icons/drive{16,32}.rgba` | RGBA8888, hard drive with status LED |
 | `wallpaper/checker.rgba` | RGBA8888, 4x4 tile: two-teal 2px checker (`0x008080` / `0x007878`) — legacy, the desktop is now a gradient |
 | `fonts/` | DejaVu Sans UI font: 8-bit alpha atlases + vendored `.ttf` + `LICENSE.txt` (see `fonts/README.md`) |
 
