@@ -1432,7 +1432,7 @@ fn linux_gettimeofday(tv_ptr: u64, tz_ptr: u64) -> Result<u64, SyscallError> {
 }
 
 fn linux_clock_getres(clock_id: u32, res_ptr: u64) -> Result<u64, SyscallError> {
-    if clock_id > 1 {
+    if !matches!(clock_id, 0 | 1 | 7) {
         return Err(SyscallError::InvalidArgument);
     }
     if res_ptr != 0 {
