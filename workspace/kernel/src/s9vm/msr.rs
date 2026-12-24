@@ -159,7 +159,7 @@ const APIC_BASE_BSP: u64 = 1 << 8;
 /// the read-only BSP flag.
 const APIC_BASE_WRITABLE: u64 = 0x000F_FFFF_FFFF_FC00;
 /// Bits 7:3 of every `IA32_PAT` byte are reserved and must be zero.
-const PAT_RESERVED: u64 = 0x0808_0808_0808_0808;
+const PAT_RESERVED: u64 = 0xF8F8_F8F8_F8F8_F8F8;
 
 /// MSRs that are modelled and intercepted on reads and writes.
 const INTERCEPT_LIST: &[u32] = &[
