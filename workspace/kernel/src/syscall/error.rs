@@ -94,6 +94,12 @@ pub enum SyscallError {
     TimedOut = -110,
     #[error("Operation canceled")]
     Canceled = -125,
+    #[error("Too many open files")]
+    TooManyFiles = -24,
+    #[error("Socket operation on non-socket")]
+    NotASocket = -88,
+    #[error("Transport endpoint is not connected")]
+    NotConnected = -107,
 }
 
 impl SyscallError {
@@ -148,6 +154,9 @@ impl SyscallError {
             SyscallError::QueueFull => "ENOBUFS",
             SyscallError::TimedOut => "ETIMEDOUT",
             SyscallError::Canceled => "ECANCELED",
+            SyscallError::TooManyFiles => "EMFILE",
+            SyscallError::NotASocket => "ENOTSOCK",
+            SyscallError::NotConnected => "ENOTCONN",
         }
     }
 }

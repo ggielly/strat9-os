@@ -81,11 +81,14 @@ pub fn dispatch(frame: &mut SyscallFrame) -> Result<u64, SyscallError> {
 
     match nr {
         // ── File I/O ─────────────────────────────────────────────────────
-        nr::READ => vfs::sys_read(a1 as u32, a2, a3),
-        nr::WRITE => vfs::sys_write(a1 as u32, a2, a3),
+        nr::READ => linux_read_one(a1 as u32, a2, a3),
+        nr::WRITE => linux_write_one(a1 as u32, a2, a3),
         nr::OPEN => linux_open(a1, a2),
         nr::OPENAT => linux_openat(a1, a2, a3),
-        nr::CLOSE => vfs::sys_close(a1 as u32),
+        nr::CLOSE => match super::linux_socket::close_if_socket(a1 as u32) {
+            Some(result) => result,
+            None => vfs::sys_close(a1 as u32),
+        },
         nr::LSEEK => vfs::sys_lseek(a1 as u32, a2 as i64, a3 as u32),
         nr::PREAD64 => vfs::sys_pread(a1 as u32, a2, a3, a4),
         nr::PWRITE64 => vfs::sys_pwrite(a1 as u32, a2, a3, a4),
@@ -94,7 +97,7 @@ pub fn dispatch(frame: &mut SyscallFrame) -> Result<u64, SyscallError> {
         nr::STAT | nr::LSTAT => linux_stat_path(a1, a2),
         nr::FSTAT => linux_fstat(a1 as u32, a2),
         nr::NEWFSTATAT => linux_fstatat(a1, a2, a3),
-        nr::POLL | nr::PPOLL => super::poll::sys_poll(a1, a2, a3),
+        nr::POLL | nr::PPOLL => super::linux_socket::sys_poll(a1, a2, a3),
         nr::FCNTL => linux_fcntl(a1, a2, a3),
         nr::FLOCK => Ok(0),
         nr::FSYNC => vfs::sys_fsync(a1 as u32),
@@ -139,15 +142,49 @@ pub fn dispatch(frame: &mut SyscallFrame) -> Result<u64, SyscallError> {
             let path = read_path(a2)?;
             vfs::sys_utimensat(a2, path.len() as u64, a3, a4)
         }
-        nr::DUP => vfs::sys_dup(a1 as u32),
-        nr::DUP2 => vfs::sys_dup2(a1 as u32, a2 as u32),
+        nr::DUP => match super::linux_socket::dup_if_socket(a1, None) {
+            Some(result) => result,
+            None => vfs::sys_dup(a1 as u32),
+        },
+        nr::DUP2 => match super::linux_socket::dup_if_socket(a1, Some(a2)) {
+            Some(result) => result,
+            None => vfs::sys_dup2(a1 as u32, a2 as u32),
+        },
         nr::DUP3 => {
             if a1 == a2 {
                 return Err(SyscallError::InvalidArgument);
             }
-            vfs::sys_dup2(a1 as u32, a2 as u32)
+            let result = match super::linux_socket::dup_if_socket(a1, Some(a2)) {
+                Some(result) => result?,
+                None => vfs::sys_dup2(a1 as u32, a2 as u32)?,
+            };
+            if a3 & 0o2000000 != 0 {
+                let _ = super::linux_socket::set_cloexec(result as u32);
+            }
+            Ok(result)
         }
         nr::PIPE | nr::PIPE2 => vfs::sys_pipe(a1),
+        // ── Sockets over /net ────────────────────────────────────────────
+        nr::SOCKET => super::linux_socket::sys_socket(a1, a2, a3),
+        nr::CONNECT => super::linux_socket::sys_connect(a1, a2, a3 as u32),
+        nr::BIND => super::linux_socket::sys_bind(a1, a2, a3 as u32),
+        nr::LISTEN => super::linux_socket::sys_listen(a1, a2),
+        nr::ACCEPT | nr::ACCEPT4 => {
+            super::linux_socket::sys_accept(a1, a2, a3, if nr == nr::ACCEPT4 { a4 } else { 0 })
+        }
+        nr::SENDTO => {
+            super::linux_socket::sys_sendto(a1, a2, a3, a4, a5, a6 as u32)
+        }
+        nr::RECVFROM => {
+            super::linux_socket::sys_recvfrom(a1, a2, a3, a4, a5, a6)
+        }
+        nr::GETSOCKNAME => super::linux_socket::sys_getsockname(a1, a2, a3),
+        nr::GETPEERNAME => super::linux_socket::sys_getpeername(a1, a2, a3),
+        nr::SETSOCKOPT => {
+            super::linux_socket::sys_setsockopt(a1, a2, a3, a4, a5 as u32)
+        }
+        nr::GETSOCKOPT => super::linux_socket::sys_getsockopt(a1, a2, a3, a4, a5),
+        nr::SHUTDOWN => super::linux_socket::sys_shutdown(a1, a2),
         nr::GETTIMEOFDAY => linux_gettimeofday(a1, a2),
 
         // ── Memory ───────────────────────────────────────────────────────
@@ -344,6 +381,12 @@ fn linux_stat_path(path_ptr: u64, stat_ptr: u64) -> Result<u64, SyscallError> {
 }
 
 fn linux_fstat(fd: u32, stat_ptr: u64) -> Result<u64, SyscallError> {
+    if super::linux_socket::is_socket(fd) {
+        let mut st = crate::vfs::FileStat::zeroed();
+        st.st_mode = 0o140000 | 0o777;
+        st.st_nlink = 1;
+        return write_linux_stat(stat_ptr, &st);
+    }
     let st = vfs::fstat(fd)?;
     write_linux_stat(stat_ptr, &st)
 }
@@ -408,13 +451,27 @@ fn read_iovecs(iov_ptr: u64, iovcnt: u64) -> Result<Vec<(u64, u64)>, SyscallErro
     Ok(out)
 }
 
+fn linux_read_one(fd: u32, buf_ptr: u64, len: u64) -> Result<u64, SyscallError> {
+    match super::linux_socket::read_if_socket(fd, buf_ptr, len) {
+        Some(result) => result,
+        None => vfs::sys_read(fd, buf_ptr, len),
+    }
+}
+
+fn linux_write_one(fd: u32, buf_ptr: u64, len: u64) -> Result<u64, SyscallError> {
+    match super::linux_socket::write_if_socket(fd, buf_ptr, len) {
+        Some(result) => result,
+        None => vfs::sys_write(fd, buf_ptr, len),
+    }
+}
+
 fn linux_writev(fd: u32, iov_ptr: u64, iovcnt: u64) -> Result<u64, SyscallError> {
     let mut total = 0u64;
     for (base, len) in read_iovecs(iov_ptr, iovcnt)? {
         if len == 0 {
             continue;
         }
-        let n = vfs::sys_write(fd, base, len)?;
+        let n = linux_write_one(fd, base, len)?;
         total += n;
         if n < len {
             break;
@@ -429,7 +486,7 @@ fn linux_readv(fd: u32, iov_ptr: u64, iovcnt: u64) -> Result<u64, SyscallError> 
         if len == 0 {
             continue;
         }
-        let n = vfs::sys_read(fd, base, len)?;
+        let n = linux_read_one(fd, base, len)?;
         total += n;
         if n < len {
             break;
@@ -441,7 +498,25 @@ fn linux_readv(fd: u32, iov_ptr: u64, iovcnt: u64) -> Result<u64, SyscallError> 
 // ── Process helpers ──────────────────────────────────────────────────────────
 
 fn linux_uname(uts_ptr: u64) -> Result<u64, SyscallError> {
-    let uts = LinuxUtsName::strat9_default(b"localhost");
+    let (hostname, domainname) = crate::silo::uts_for_current_task().unwrap_or_default();
+    let host: &[u8] = if hostname.is_empty() {
+        b"localhost"
+    } else {
+        hostname.as_bytes()
+    };
+    let domain: &[u8] = if domainname.is_empty() {
+        b"localdomain"
+    } else {
+        domainname.as_bytes()
+    };
+    let uts = LinuxUtsName::new(
+        b"Linux",
+        host,
+        b"0.1.0",
+        b"Strat9-OS",
+        b"x86_64",
+        domain,
+    );
     UserSliceWrite::new(uts_ptr, strat9_abi::linux::LINUX_UTSNAME_SIZE)?
         .copy_from(uts.wire_bytes());
     Ok(0)
@@ -528,6 +603,9 @@ fn linux_getrlimit(_resource: u32, rlim_ptr: u64) -> Result<u64, SyscallError> {
 }
 
 fn linux_fcntl(fd: u64, cmd: u64, arg: u64) -> Result<u64, SyscallError> {
+    if let Some(result) = super::linux_socket::fcntl_if_socket(fd, cmd, arg) {
+        return result;
+    }
     const F_GETFL: u64 = 3;
     const F_SETFL: u64 = 4;
     const F_DUPFD_CLOEXEC: u64 = 1030;

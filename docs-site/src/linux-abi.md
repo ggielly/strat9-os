@@ -39,9 +39,22 @@ File and metadata: `read`, `write`, `open`, `openat`, `close`, `lseek`,
 `pread64`, `pwrite64`, `readv`, `writev`, `stat`, `lstat`, `fstat`,
 `newfstatat`, `getdents64`, `getcwd`, `chdir`, `fchdir`, `rename`, `mkdir`,
 `rmdir`, `link`, `unlink`, `symlink`, `readlink`, `chmod`, `fchmod`, `umask`,
-`access`, `faccessat`, `utimensat`, `truncate`, `ftruncate`, `fcntl`, `fsync`,
-`fdatasync`, `dup`, `dup2`, `dup3`, `pipe`, `pipe2`, `poll`, `ppoll`,
-`ioctl` (returns `ENOTTY`), `flock`.
+`access`, `faccessat`, `faccessat2`, `utimensat`, `truncate`, `ftruncate`,
+`fcntl`, `fsync`, `fdatasync`, `dup`, `dup2`, `dup3`, `pipe`, `pipe2`, `poll`,
+`ppoll`, `ioctl` (returns `ENOTTY`), `flock`.
+
+Sockets (AF_INET, over the `/net` VFS scheme): `socket`, `bind`, `connect`,
+`listen`, `accept`, `accept4`, `sendto`, `recvfrom`, `getsockname`,
+`getpeername`, `setsockopt`, `getsockopt`, `shutdown`. A Linux socket fd is a
+normal process fd reserved with a `/dev/null` placeholder plus a slot in the
+per-process `LinuxSocketTable`; read/write/close/dup/fcntl/poll inspect that
+table first. TCP connect opens `/net/tcp/connect/<ip>/<port>[/<local_port>]`;
+TCP listen opens `/net/tcp/accept/<port>`, accept reads the 8-byte fid and
+opens `/net/tcp/adopt/<fid>`; UDP uses `/net/udp/bind/<port>`,
+`/net/udp/connect/<ip>/<port>` and ephemeral `/net/udp/send/<ip>/<port>`.
+Paths are checked with the same silo unveil policy as `/net` access.
+Not covered: `socketpair`/`AF_UNIX`, `sendmsg`/`recvmsg`, `epoll`, and
+non-blocking accept pools beyond immediate `EAGAIN`/yield retry.
 
 Memory: `mmap` (anonymous and file-backed `MAP_PRIVATE`), `munmap`,
 `mprotect`, `brk`, `mremap`, `madvise` (no-op).
@@ -60,20 +73,20 @@ Process and signals: `fork`, `vfork`, `clone` (without `CLONE_VM`), `execve`,
 
 ### Not covered yet
 
-- **BSD sockets** (`socket`, `bind`, `connect`, `listen`, `accept`, ...)
-  return `ENOSYS`. IPv4/TCP/UDP sockets are served by `strate-net` over the
-  `/net` VFS scheme and translated in userspace by
-  `workspace/components/musl-compat/src/socket.rs` for programs built against
-  the shim. Moving that layer behind the Linux personality is the next step.
+- **Socket subset** above (no `socketpair`/`AF_UNIX`, `sendmsg`/`recvmsg`,
+  `epoll`); `poll` reports socket readiness optimistically.
 - **Threads via `clone(CLONE_VM)`** return `ENOSYS`; `clone3` is refused so
   libc falls back to `clone` where applicable. Single-threaded programs work.
-- **Container namespaces, mount tables, cgroups and seccomp** are not
-  enforced by the ABI layer. Credentials are the silo's stored IDs.
-- **Dynamic linking**: the ELF loader supports `PT_INTERP` from the Strat9
-  VFS, but the interpreter path is not yet resolved inside a per-container
-  rootfs. Static Linux binaries run; glibc/musl dynamic binaries from a
-  bundle need that rootfs mapping first.
-- `io_uring`, `rseq`, `statx`, `clone3`, `openat2`, `waitid`, `prlimit64` and
+- **Container isolation** is a per-silo **rootfs prefix** only: absolute
+  paths are translated under the silo rootfs before the silo unveil policy is
+  checked, and `PT_INTERP` is resolved inside that rootfs. Per-silo UTS
+  nodename/domainname and the spec's `uid`/`gid` are applied to the launched
+  task (`uname` reports them), but mount tables, full namespaces, cgroups and
+  seccomp are not enforced yet; `mounts` and `namespaces` are carried in
+  `SiloSpec` without being applied.
+- **Dynamic linking** works when the interpreter is present under the silo
+  rootfs (`/lib/...`); static Linux binaries run without one.
+- `io_uring`, `rseq`, `statx`, `clone3`, `openat2`, `waitid`, `getcpu` and
   the rest of the table return `ENOSYS`.
 
 ## Running an OCI bundle
@@ -111,12 +124,14 @@ with `SYS_SILO_SET_LAUNCH` and starts the resolved entrypoint as the silo's
 `oci-container` strate. Unreadable or invalid bundles refuse the silo launch
 with a diagnostic.
 
-`SYS_SILO_SET_LAUNCH` (815) takes a `SiloLaunch` ABI structure pointing to
-NUL-separated `argv` and `env` buffers and an optional `cwd`. The kernel
-copies them into the silo record and the ELF loader builds the initial stack
-(`argc`/`argv`/`envp`/auxv) from them. The `mounts`, `hostname`, `uid/gid` and
-`namespaces` fields are carried in the plan but not yet applied by the
-launcher.
+`SYS_SILO_SET_LAUNCH` (815) takes a `SiloLaunch` ABI structure (112 bytes)
+pointing to NUL-separated `argv`/`env` buffers, optional `cwd`, `rootfs`,
+`hostname` and `domainname`, plus `uid`/`gid`. The kernel copies them into the
+silo record: the ELF loader builds the initial stack (`argc`/`argv`/`envp`/
+auxv), `PT_INTERP` is resolved inside `rootfs`, the VFS prefix-maps every
+absolute path of the silo's tasks under `rootfs` (with `..`/dirfd escapes
+refused), `uname` reports the silo UTS names, and the launched task gets the
+spec credentials. `mounts` and full `namespaces` are still carried only.
 
 The pure `linux_abi` / `oci_bundle` keys are validated by `init-config`
 (absolute bundle path, no `..`) and covered by its host tests.
@@ -143,6 +158,7 @@ binary = "/bin/hello-linux"
 - `init-config` / `strate-init` flag and bundle-path tests:
   `cargo test -p init-config -p strate-init --target x86_64-unknown-linux-gnu`
 - Kernel selftest (`linux-abi-test`): a Ring-3 task with
-  `ProcessAbi::Linux` runs a Linux-numbered program (`getpid`, `brk`, `uname`
-  checking the `Linux` utsname bytes, `getuid`, `exit_group`). It runs in the
-  selftest ISO after `fork-test` and logs `[linux-abi-test] summary: PASS`.
+  `ProcessAbi::Linux` runs a Linux-numbered program (`getpid`, `socket` +
+  `close` over the `/dev/null` placeholder slot, `brk`, `uname` checking the
+  `Linux` utsname bytes, `getuid`, `exit_group`). It runs in the selftest ISO
+  after `fork-test` and logs `[linux-abi-test] summary: PASS`.

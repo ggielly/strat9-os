@@ -118,6 +118,23 @@ pub struct SiloLaunch {
     pub cwd_ptr: u64,
     /// Byte length of the working directory (including NUL).
     pub cwd_len: u64,
+    /// Optional pointer to a NUL-terminated container rootfs host path.
+    /// When set, the silo's tasks see this directory as `/`.
+    pub root_ptr: u64,
+    /// Byte length of the rootfs path (including NUL).
+    pub root_len: u64,
+    /// Optional pointer to a NUL-terminated UTS nodename.
+    pub hostname_ptr: u64,
+    /// Byte length of the hostname (including NUL).
+    pub hostname_len: u64,
+    /// Optional pointer to a NUL-terminated UTS domainname.
+    pub domainname_ptr: u64,
+    /// Byte length of the domainname (including NUL).
+    pub domainname_len: u64,
+    /// User id applied to the launched task.
+    pub uid: u64,
+    /// Group id applied to the launched task.
+    pub gid: u64,
 }
 
 impl SiloLaunch {

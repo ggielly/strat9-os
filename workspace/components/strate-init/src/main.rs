@@ -678,6 +678,15 @@ fn apply_launch(handle: usize, plan: &oci_bundle::SiloSpec) -> Result<(), u32> {
     let mut cwd_buf: Vec<u8> = Vec::new();
     cwd_buf.extend_from_slice(plan.cwd.as_bytes());
     cwd_buf.push(0);
+    let mut root_buf: Vec<u8> = Vec::new();
+    root_buf.extend_from_slice(plan.rootfs.as_bytes());
+    root_buf.push(0);
+    let mut host_buf: Vec<u8> = Vec::new();
+    host_buf.extend_from_slice(plan.hostname.as_bytes());
+    host_buf.push(0);
+    let mut domain_buf: Vec<u8> = Vec::new();
+    domain_buf.extend_from_slice(plan.domainname.as_bytes());
+    domain_buf.push(0);
     let launch = SiloLaunch {
         argv_ptr: argv_buf.as_ptr() as u64,
         argv_len: argv_buf.len() as u64,
@@ -685,6 +694,14 @@ fn apply_launch(handle: usize, plan: &oci_bundle::SiloSpec) -> Result<(), u32> {
         env_len: env_buf.len() as u64,
         cwd_ptr: cwd_buf.as_ptr() as u64,
         cwd_len: cwd_buf.len() as u64,
+        root_ptr: root_buf.as_ptr() as u64,
+        root_len: root_buf.len() as u64,
+        hostname_ptr: host_buf.as_ptr() as u64,
+        hostname_len: host_buf.len() as u64,
+        domainname_ptr: domain_buf.as_ptr() as u64,
+        domainname_len: domain_buf.len() as u64,
+        uid: plan.uid as u64,
+        gid: plan.gid as u64,
     };
     call::silo_set_launch(handle, &launch)
         .map(|_| ())

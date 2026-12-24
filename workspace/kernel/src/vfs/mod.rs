@@ -149,6 +149,74 @@ pub fn open(path: &str, flags: OpenFlags) -> Result<u32, SyscallError> {
     }
 }
 
+/// Container rootfs prefix configured for the calling task's silo, if any.
+fn current_rootfs() -> Option<alloc::string::String> {
+    crate::silo::rootfs_for_current_task()
+}
+
+/// True when `path` is `root` or a descendant of it.
+fn is_within_root(path: &str, root: &str) -> bool {
+    if root.is_empty() || root == "/" {
+        return path.starts_with('/');
+    }
+    let root = root.trim_end_matches('/');
+    path == root
+        || (path.starts_with(root) && path.as_bytes().get(root.len()) == Some(&b'/'))
+}
+
+/// Translate a container-visible absolute path to its host path.
+fn host_path_for_visible(visible: &str, root: &str) -> alloc::string::String {
+    let root = root.trim_end_matches('/');
+    if root.is_empty() || root == "/" {
+        return alloc::string::String::from(visible);
+    }
+    if visible == "/" {
+        return alloc::string::String::from(root);
+    }
+    alloc::format!("{}{}", root, visible)
+}
+
+/// Strip the container root prefix from a host path (for `fchdir`).
+fn visible_path_from_host(host: &str, root: &str) -> alloc::string::String {
+    let root = root.trim_end_matches('/');
+    if root.is_empty() || root == "/" {
+        return alloc::string::String::from(host);
+    }
+    if host == root {
+        return alloc::string::String::from("/");
+    }
+    match host.strip_prefix(root) {
+        Some(rest) if rest.starts_with('/') => alloc::string::String::from(rest),
+        _ => alloc::string::String::from(host),
+    }
+}
+
+/// Resolve `raw` against the calling task's cwd, returning both the
+/// container-visible absolute path and the host path VFS operations use.
+fn resolve_visible_and_host(
+    raw: &str,
+    cwd: &str,
+) -> Result<(alloc::string::String, alloc::string::String), SyscallError> {
+    let visible = resolve_path(raw, cwd);
+    let host = match current_rootfs() {
+        Some(root) => normalize_path(&host_path_for_visible(&visible, &root)),
+        None => visible.clone(),
+    };
+    Ok((visible, host))
+}
+
+/// Resolve `raw` relative to an open directory FD host path, refusing to
+/// leave the calling task's container root.
+fn resolve_from_dirfd(dir_file: &OpenFile, raw: &str) -> Result<alloc::string::String, SyscallError> {
+    let host = resolve_path(raw, dir_file.path());
+    if let Some(root) = current_rootfs() {
+        if !is_within_root(&host, &root) {
+            return Err(SyscallError::AccessDenied);
+        }
+    }
+    Ok(host)
+}
+
 /// Resolve `path` against the current task CWD and enforce silo path policy.
 pub fn resolve_and_check_path_for_current_task(
     path: &str,
@@ -158,9 +226,9 @@ pub fn resolve_and_check_path_for_current_task(
 ) -> Result<String, SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     let cwd = task.process.cwd.lock().clone();
-    let abs = resolve_path(path, &cwd);
-    crate::silo::enforce_path_for_current_task(&abs, want_read, want_write, want_execute)?;
-    Ok(abs)
+    let (_, host) = resolve_visible_and_host(path, &cwd)?;
+    crate::silo::enforce_path_for_current_task(&host, want_read, want_write, want_execute)?;
+    Ok(host)
 }
 
 /// Current working directory of the calling task.
@@ -180,9 +248,9 @@ pub fn current_dir() -> Result<String, SyscallError> {
 pub fn set_current_dir(path: &str) -> Result<(), SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     let cwd = task.process.cwd.lock().clone();
-    let abs = resolve_path(path, &cwd);
+    let (visible, host) = resolve_visible_and_host(path, &cwd)?;
 
-    let (scheme, rel) = mount::resolve(&abs)?;
+    let (scheme, rel) = mount::resolve(&host)?;
     let res = scheme.open(&rel, OpenFlags::READ | OpenFlags::DIRECTORY)?;
     if !res.flags.contains(FileFlags::DIRECTORY) {
         let _ = scheme.close(res.file_id);
@@ -190,7 +258,7 @@ pub fn set_current_dir(path: &str) -> Result<(), SyscallError> {
     }
     let _ = scheme.close(res.file_id);
 
-    *task.process.cwd.lock() = abs;
+    *task.process.cwd.lock() = visible;
     Ok(())
 }
 
@@ -224,14 +292,14 @@ pub fn open_at(dir_fd: u64, path: &str, flags: OpenFlags) -> Result<u32, Syscall
         // Fall back to process CWD : original open() behavior.
         let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
         let cwd = task.process.cwd.lock().clone();
-        let abs = resolve_path(path, &cwd);
+        let (_, host) = resolve_visible_and_host(path, &cwd)?;
         crate::silo::enforce_path_for_current_task(
-            &abs,
+            &host,
             flags.contains(OpenFlags::READ) || flags.contains(OpenFlags::DIRECTORY),
             flags.contains(OpenFlags::WRITE) || flags.contains(OpenFlags::CREATE),
             false,
         )?;
-        open(&abs, flags)
+        open(&host, flags)
     } else {
         // Resolve relative to the directory FD.
         let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
@@ -239,15 +307,14 @@ pub fn open_at(dir_fd: u64, path: &str, flags: OpenFlags) -> Result<u32, Syscall
         if !dir_file.flags().contains(FileFlags::DIRECTORY) {
             return Err(SyscallError::NotADirectory);
         }
-        let dir_path = dir_file.path();
-        let abs = resolve_path(path, dir_path);
+        let host = resolve_from_dirfd(&dir_file, path)?;
         crate::silo::enforce_path_for_current_task(
-            &abs,
+            &host,
             flags.contains(OpenFlags::READ) || flags.contains(OpenFlags::DIRECTORY),
             flags.contains(OpenFlags::WRITE) || flags.contains(OpenFlags::CREATE),
             false,
         )?;
-        open(&abs, flags)
+        open(&host, flags)
     }
 }
 
@@ -258,19 +325,18 @@ pub fn fstat_at(dir_fd: u64, path: &str) -> Result<FileStat, SyscallError> {
     if dir_fd == AT_FDCWD as u64 {
         let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
         let cwd = task.process.cwd.lock().clone();
-        let abs = resolve_path(path, &cwd);
-        crate::silo::enforce_path_for_current_task(&abs, true, false, false)?;
-        stat_path(&abs)
+        let (_, host) = resolve_visible_and_host(path, &cwd)?;
+        crate::silo::enforce_path_for_current_task(&host, true, false, false)?;
+        stat_path(&host)
     } else {
         let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
         let dir_file = task.process.fd_table.lock().get(dir_fd as u32)?;
         if !dir_file.flags().contains(FileFlags::DIRECTORY) {
             return Err(SyscallError::NotADirectory);
         }
-        let dir_path = dir_file.path();
-        let abs = resolve_path(path, dir_path);
-        crate::silo::enforce_path_for_current_task(&abs, true, false, false)?;
-        stat_path(&abs)
+        let host = resolve_from_dirfd(&dir_file, path)?;
+        crate::silo::enforce_path_for_current_task(&host, true, false, false)?;
+        stat_path(&host)
     }
 }
 
@@ -692,15 +758,14 @@ pub fn sys_faccessat(
     let abs = if dir_fd == AT_FDCWD as u64 {
         let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
         let cwd = task.process.cwd.lock().clone();
-        resolve_path(&raw, &cwd)
+        resolve_visible_and_host(&raw, &cwd)?.1
     } else {
         let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
         let dir_file = task.process.fd_table.lock().get(dir_fd as u32)?;
         if !dir_file.flags().contains(FileFlags::DIRECTORY) {
             return Err(SyscallError::NotADirectory);
         }
-        let dir_path = dir_file.path();
-        resolve_path(&raw, dir_path)
+        resolve_from_dirfd(&dir_file, &raw)?
     };
 
     crate::silo::enforce_path_for_current_task(&abs, true, false, false)?;
@@ -1067,9 +1132,9 @@ fn resolve_for_syscall(
     let raw = read_user_path(path_ptr, path_len)?;
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     let cwd = task.process.cwd.lock().clone();
-    let abs = resolve_path(&raw, &cwd);
-    crate::silo::enforce_path_for_current_task(&abs, want_read, want_write, want_execute)?;
-    Ok(abs)
+    let (_, host) = resolve_visible_and_host(&raw, &cwd)?;
+    crate::silo::enforce_path_for_current_task(&host, want_read, want_write, want_execute)?;
+    Ok(host)
 }
 
 /// Resolve `path` relative to the current working directory when it is not
@@ -1113,9 +1178,13 @@ fn normalize_path(path: &str) -> alloc::string::String {
 
 /// SYS_CHDIR (440): Change current working directory.
 pub fn sys_chdir(path_ptr: u64, path_len: u64) -> Result<u64, SyscallError> {
-    let abs = resolve_for_syscall(path_ptr, path_len, true, false, false)?;
+    let raw = read_user_path(path_ptr, path_len)?;
+    let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
+    let cwd = task.process.cwd.lock().clone();
+    let (visible, host) = resolve_visible_and_host(&raw, &cwd)?;
+    crate::silo::enforce_path_for_current_task(&host, true, false, false)?;
 
-    let (scheme, rel) = mount::resolve(&abs)?;
+    let (scheme, rel) = mount::resolve(&host)?;
     let res = scheme.open(&rel, OpenFlags::READ | OpenFlags::DIRECTORY)?;
     if !res.flags.contains(FileFlags::DIRECTORY) {
         let _ = scheme.close(res.file_id);
@@ -1123,8 +1192,7 @@ pub fn sys_chdir(path_ptr: u64, path_len: u64) -> Result<u64, SyscallError> {
     }
     let _ = scheme.close(res.file_id);
 
-    let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
-    *task.process.cwd.lock() = abs;
+    *task.process.cwd.lock() = visible;
     Ok(0)
 }
 
@@ -1141,7 +1209,11 @@ pub fn sys_fchdir(fd: u32) -> Result<u64, SyscallError> {
     if !is_dir {
         return Err(SyscallError::NotADirectory);
     }
-    *task.process.cwd.lock() = path;
+    let visible = match current_rootfs() {
+        Some(root) => visible_path_from_host(&path, &root),
+        None => path,
+    };
+    *task.process.cwd.lock() = visible;
     Ok(0)
 }
 
