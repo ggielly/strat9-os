@@ -46,6 +46,6 @@ pub struct HpetAcpiTable {
 impl HpetAcpiTable {
     /// Finds the HPET in the given `AcpiTables` and returns a reference to it.
     pub fn get() -> Option<&'static HpetAcpiTable> {
-        unsafe { super::find_table(HPET_SIGNATURE).map(|ptr| &*(ptr as *const HpetAcpiTable)) }
+        super::get_table::<HpetAcpiTable>(HPET_SIGNATURE)
     }
 }

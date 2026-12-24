@@ -22,43 +22,14 @@
 
 //! IVRS (I/O Virtualization Reporting Structure) : AMD IOMMU ACPI table.
 //!
-//! Defines the structures and parser for the ACPI IVRS table (signature `IVRS`),
-//! which describes AMD IOMMU hardware units, their capabilities, and which PCI
-//! devices they serve.
-//!
-//! Reference: AMD I/O Virtualization Technology (IOMMU) Specification,
-//!   revisions 3.00+ (sections 3.1–3.4).
-//!   https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/specifications/48882_IOMMU.pdf
-//!
-//! ## Table layout
-//!
-//! ```text
-//! ┌──────────────────────────────┐
-//! │  SDT header ("IVRS")         │ 48 B (standard ACPI)
-//! ├──────────────────────────────┤
-//! │  IVInfo (u16)                │
-//! │  Reserved (u8)               │
-//! │  Flags (u8)                  │
-//! │  Total length (u16)          │
-//! │  Device entry count (u16)    │
-//! │  Entry offset (u16)          │
-//! ├──────────────────────────────┤
-//! │  IVHD block (Type 0x10/11)   │ variable
-//! │  ├── header                  │
-//! │  ├── device entries ...      │
-//! │  └── padding                 │
-//! ├──────────────────────────────┤
-//! │  IVMD block (Type 0x20/22)   │ variable
-//! └──────────────────────────────┘
-//! ```
+//! Firmware tables are untrusted input. Every block and device entry walk is
+//! bounded by the declared table length before any field is read.
 
 use super::sdt::Sdt;
 use zerocopy::FromBytes;
 
 /// ACPI signature for the IVRS table.
 pub const IVRS_SIGNATURE: &[u8; 4] = b"IVRS";
-
-//  IVRS table header (fixed portion after SDT)
 
 /// Fixed header of the IVRS ACPI table (AMD IOMMU).
 #[derive(Clone, Copy, Debug, FromBytes)]
@@ -79,9 +50,9 @@ pub struct IvrsHeader {
 }
 
 impl IvrsHeader {
-    /// Locate and return the IVRS table from ACPI.
+    /// Locate and return the IVRS table from ACPI (length-checked).
     pub fn get() -> Option<&'static Self> {
-        unsafe { super::find_table(IVRS_SIGNATURE).map(|ptr| &*(ptr as *const Self)) }
+        super::get_table::<IvrsHeader>(IVRS_SIGNATURE)
     }
 
     /// Check whether the Draint flag is set (all devices behind IOMMU).
@@ -102,10 +73,25 @@ impl IvrsHeader {
 
     /// Iterate over all IVHD/IVMD blocks and device entries within IVHD blocks.
     pub fn entries(&self) -> IvrsEntryIter<'_> {
+        let total_len = self.header.length as usize;
+        let header_len = core::mem::size_of::<Self>();
+        let offset = self.entry_offset as usize;
+        if total_len < header_len
+            || total_len > super::MAX_ACPI_TABLE_LEN
+            || offset < header_len
+            || offset > total_len
+        {
+            return IvrsEntryIter {
+                base: core::ptr::null(),
+                offset: 0,
+                total_len: 0,
+                _phantom: core::marker::PhantomData,
+            };
+        }
         IvrsEntryIter {
             base: self as *const Self as *const u8,
-            offset: self.entry_offset as usize,
-            total_len: self.header.length as usize,
+            offset,
+            total_len,
             _phantom: core::marker::PhantomData,
         }
     }
@@ -125,20 +111,21 @@ pub enum IvhdType {
 pub struct IvhdFlags(u8);
 
 impl IvhdFlags {
+    /// IOTLB support flag.
     pub fn iotlb_support(&self) -> bool {
         self.0 & 0x01 != 0
     }
+    /// Prefetch support flag.
     pub fn prefetch_support(&self) -> bool {
         self.0 & 0x02 != 0
     }
+    /// PPR support flag.
     pub fn ppr_support(&self) -> bool {
         self.0 & 0x04 != 0
     }
 }
 
 /// Parsed IVHD (I/O Virtualization Hardware Definition) block.
-///
-/// Describes one AMD IOMMU hardware unit and the devices behind it.
 #[derive(Clone, Debug)]
 pub struct IvhdBlock {
     /// IVHD type (0x10 = legacy, 0x11 = extended).
@@ -151,7 +138,7 @@ pub struct IvhdBlock {
     pub device_id: u16,
     /// Offset into PCI capability space for the IOMMU capabilities.
     pub capability_offset: u16,
-    /// I/O APIC ID associated with this IOMMU.
+    /// I/O APIC ID associated with this IOMMU (legacy field, 0 when absent).
     pub ioapic_id: u8,
     /// Physical base address of the IOMMU registers.
     pub iommu_base: u64,
@@ -159,39 +146,13 @@ pub struct IvhdBlock {
     pub pci_segment: u16,
     /// MMIO base address (only for extended type 0x11).
     pub mmio_base: Option<u64>,
-    /// Raw pointer to the first device entry in this block.
+    /// Raw address of the first device entry in this block.
     device_entries_off: u64,
     /// Length available for device entries.
     device_entries_len: usize,
 }
 
-/// Common prefix of all IVHD headers (20 bytes, shared by type 0x10 and 0x11).
-#[derive(Clone, Copy, Debug, FromBytes)]
-#[repr(C, packed)]
-struct RawIvhdCommon {
-    typ: u8,
-    flags: u8,
-    length: u16,
-    device_id: u16,
-    capability_offset: u16,
-    ioapic_id: u8,
-    _reserved: u8,
-    iommu_base: u64,
-    pci_segment: u16,
-}
-
-/// Raw IVHD type 0x11 (extended) appends an MMIO base after the common prefix.
-#[derive(Clone, Copy, Debug, FromBytes)]
-#[repr(C, packed)]
-struct RawIvhdTail11 {
-    mmio_base: u64,
-}
-
 /// IVMD (I/O Virtualisation Memory Definition) block.
-///
-/// Describes a region of physical memory that the IOMMU must treat
-/// specially (e.g., reserved for interrupt remapping, or excluded from
-/// translation).
 #[derive(Clone, Copy, Debug)]
 pub struct IvmdBlock {
     /// IVMD type (0x20 = reserved, 0x22 = non-translated).
@@ -212,24 +173,7 @@ pub struct IvmdBlock {
     pub length_bytes: u64,
 }
 
-/// Raw IVMD block header : 24 bytes.
-#[derive(Clone, Copy, Debug, FromBytes)]
-#[repr(C, packed)]
-struct RawIvmd {
-    typ: u8,
-    flags: u8,
-    length: u16,
-    device_id: u16,
-    pci_segment: u16,
-    iommu_base: u64,
-    start_addr: u64,
-    length_bytes: u64,
-}
-
 /// A device entry inside an IVHD block.
-///
-/// Each entry describes a PCI device (or range of devices) that belongs
-/// to this IOMMU.
 #[derive(Clone, Copy, Debug)]
 pub struct IvhdDeviceEntry {
     /// Raw entry type byte (see AMD IOMMU spec §3.4).
@@ -246,14 +190,6 @@ pub struct IvhdDeviceEntry {
     pub range_count: u8,
 }
 
-/// Raw header common to all device entry types.
-#[derive(Clone, Copy, Debug, FromBytes)]
-#[repr(C, packed)]
-struct RawDevEntryHdr {
-    raw_type: u8,
-    device_id: u16,
-}
-
 /// Iterator over IVHD/IVMD blocks and device entries therein.
 pub struct IvrsEntryIter<'a> {
     base: *const u8,
@@ -263,90 +199,110 @@ pub struct IvrsEntryIter<'a> {
 }
 
 impl<'a> IvrsEntryIter<'a> {
-    /// Return the next block (IVHD or IVMD).
-    pub fn next_block(&mut self) -> Option<IvrsBlock> {
-        if self.offset >= self.total_len {
+    fn read_u16(&self, off: usize) -> Option<u16> {
+        if off.checked_add(2)? > self.total_len {
             return None;
         }
-        let ptr = unsafe { self.base.add(self.offset) };
-        let typ = unsafe { *ptr };
+        let p = unsafe { self.base.add(off) } as *const u8;
+        Some(u16::from_le_bytes(unsafe { [core::ptr::read_unaligned(p), core::ptr::read_unaligned(p.add(1))] }))
+    }
 
+    fn read_u64(&self, off: usize) -> Option<u64> {
+        if off.checked_add(8)? > self.total_len {
+            return None;
+        }
+        let mut raw = [0u8; 8];
+        for (i, b) in raw.iter_mut().enumerate() {
+            *b = unsafe { *self.base.add(off + i) };
+        }
+        Some(u64::from_le_bytes(raw))
+    }
+
+    /// Return the next block (IVHD or IVMD).
+    pub fn next_block(&mut self) -> Option<IvrsBlock> {
+        if self.base.is_null() || self.offset >= self.total_len {
+            return None;
+        }
+        let remaining = self.total_len - self.offset;
+        if remaining < 4 {
+            return None;
+        }
+        let typ = unsafe { *self.base.add(self.offset) };
         match typ {
             0x10 | 0x11 => {
-                // Use the common prefix to read shared fields, then cast for
-                // the extended tail if needed.
-                let common = unsafe { &*(ptr as *const RawIvhdCommon) };
-                let block_len = common.length as usize;
-
-                // Header sizes per AMD IOMMU spec §3.2.1:
-                //   Type 0x10 (legacy): 24 bytes
-                //   Type 0x11 (extended): 24 B + 8 B (MMIO base addr) = 32 bytes
-                const IVHD10_HEADER_SIZE: usize = 24;
-                const IVHD11_HEADER_SIZE: usize = 32;
-                let actual_hdr_len = if typ == 0x10 {
-                    IVHD10_HEADER_SIZE
-                } else {
-                    IVHD11_HEADER_SIZE
-                };
-
-                let entry_off = self.offset + actual_hdr_len;
-                let entry_len = block_len.saturating_sub(actual_hdr_len);
-
+                let header_len = if typ == 0x10 { 24usize } else { 32usize };
+                if remaining < header_len {
+                    return None;
+                }
+                let flags = unsafe { *self.base.add(self.offset + 1) };
+                let block_len = self.read_u16(self.offset + 2)? as usize;
+                if block_len < header_len || block_len > remaining {
+                    return None;
+                }
+                let device_id = self.read_u16(self.offset + 4)?;
+                let capability_offset = self.read_u16(self.offset + 6)?;
+                let iommu_base = self.read_u64(self.offset + 8)?;
+                let pci_segment = self.read_u16(self.offset + 16)?;
                 let mmio = if typ == 0x11 {
-                    // MMIO base is at offset 24 in the extended header.
-                    let tail = unsafe { &*(ptr.add(IVHD10_HEADER_SIZE) as *const RawIvhdTail11) };
-                    Some(tail.mmio_base)
+                    Some(self.read_u64(self.offset + 24)?)
                 } else {
                     None
                 };
-
-                let block = IvrsBlock::Ivhd(IvhdBlock {
+                let entry_off = self.offset.checked_add(header_len)?;
+                let entry_len = block_len - header_len;
+                let base_addr = unsafe { self.base.add(entry_off) } as u64;
+                self.offset = self.offset.checked_add(block_len)?;
+                Some(IvrsBlock::Ivhd(IvhdBlock {
                     typ: if typ == 0x10 {
                         IvhdType::LegacyV10
                     } else {
                         IvhdType::ExtendedV11
                     },
-                    flags: IvhdFlags(common.flags),
-                    length: common.length,
-                    device_id: common.device_id,
-                    capability_offset: common.capability_offset,
-                    ioapic_id: common.ioapic_id,
-                    iommu_base: common.iommu_base,
-                    pci_segment: common.pci_segment,
+                    flags: IvhdFlags(flags),
+                    length: block_len as u16,
+                    device_id,
+                    capability_offset,
+                    ioapic_id: 0,
+                    iommu_base,
+                    pci_segment,
                     mmio_base: mmio,
-                    device_entries_off: entry_off as u64,
+                    device_entries_off: base_addr,
                     device_entries_len: entry_len,
-                });
-
-                self.offset += block_len;
-                Some(block)
+                }))
             }
             0x20 | 0x22 => {
-                let raw = unsafe { &*(ptr as *const RawIvmd) };
-                let block = IvrsBlock::Ivmd(IvmdBlock {
-                    typ: raw.typ,
-                    flags: raw.flags,
-                    length: raw.length,
-                    device_id: raw.device_id,
-                    pci_segment: raw.pci_segment,
-                    iommu_base: raw.iommu_base,
-                    start_addr: raw.start_addr,
-                    length_bytes: raw.length_bytes,
-                });
-                self.offset += raw.length as usize;
-                Some(block)
+                const IVMD_HEADER_LEN: usize = 32;
+                if remaining < IVMD_HEADER_LEN {
+                    return None;
+                }
+                let flags = unsafe { *self.base.add(self.offset + 1) };
+                let block_len = self.read_u16(self.offset + 2)? as usize;
+                if block_len < IVMD_HEADER_LEN || block_len > remaining {
+                    return None;
+                }
+                let device_id = self.read_u16(self.offset + 4)?;
+                let pci_segment = self.read_u16(self.offset + 6)?;
+                let iommu_base = self.read_u64(self.offset + 8)?;
+                let start_addr = self.read_u64(self.offset + 16)?;
+                let length_bytes = self.read_u64(self.offset + 24)?;
+                self.offset = self.offset.checked_add(block_len)?;
+                Some(IvrsBlock::Ivmd(IvmdBlock {
+                    typ,
+                    flags,
+                    length: block_len as u16,
+                    device_id,
+                    pci_segment,
+                    iommu_base,
+                    start_addr,
+                    length_bytes,
+                }))
             }
-            _ => {
-                // Unknown type : skip 4 bytes and continue.
-                self.offset += 4;
-                self.next_block()
-            }
+            _ => None,
         }
     }
 }
 
-/// A block inside the IVRS table: either an IVHD (IOMMU definition) or
-/// an IVMD (reserved memory definition).
+/// A block inside the IVRS table: either an IVHD or an IVMD.
 #[derive(Clone, Debug)]
 pub enum IvrsBlock {
     /// I/O Virtualization Hardware Definition : one IOMMU unit.
@@ -395,33 +351,65 @@ pub struct IvhdDevEntryIter<'a> {
 }
 
 impl<'a> IvhdDevEntryIter<'a> {
+    fn read_u8(&self, off: usize) -> Option<u8> {
+        if off >= self.remaining {
+            return None;
+        }
+        Some(unsafe { *self.base.add(off) })
+    }
+
+    fn read_u16(&self, off: usize) -> Option<u16> {
+        if off.checked_add(2)? > self.remaining {
+            return None;
+        }
+        let p = unsafe { self.base.add(off) };
+        Some(u16::from_le_bytes(unsafe {
+            [core::ptr::read_unaligned(p), core::ptr::read_unaligned(p.add(1))]
+        }))
+    }
+
     /// Advance to the next device entry.
     pub fn next_entry(&mut self) -> Option<IvhdDeviceEntry> {
-        if self.remaining < 1 {
+        if self.base.is_null() || self.remaining < 4 {
             return None;
         }
-
-        let ptr = self.base;
-        let raw_type = unsafe { *ptr };
-        let hdr = unsafe { &*(ptr as *const RawDevEntryHdr) };
-
-        // Determine entry size based on type (AMD IOMMU spec §3.4).
-        let (entry_size, is_range, range_count, ext_data) =
-            decode_dev_entry_type(raw_type, hdr, ptr);
-        if entry_size == 0 || entry_size > self.remaining {
+        let raw_type = self.read_u8(0)?;
+        let entry_size = match raw_type {
+            0x00 | 0x01 | 0x02 | 0x03 => 4,
+            0x04..=0x07
+            | 0x20..=0x23
+            | 0x40..=0x43
+            | 0x50..=0x53
+            | 0x60..=0x63
+            | 0xF0 => 8,
+            0x70..=0x73 => 16,
+            _ => return None,
+        };
+        if entry_size > self.remaining {
             return None;
         }
-
-        let data = [
-            unsafe { *ptr.add(4) },
-            unsafe { *ptr.add(5) },
-            unsafe { *ptr.add(6) },
-            unsafe { *ptr.add(7) },
-        ];
+        let device_id = self.read_u16(1)?;
+        let mut data = [0u8; 4];
+        if entry_size >= 8 {
+            for (i, b) in data.iter_mut().enumerate() {
+                *b = self.read_u8(4 + i)?;
+            }
+        }
+        let (is_range, range_count, ext_data) = match raw_type {
+            0x04..=0x07 => (true, self.read_u8(4)?, None),
+            0x40..=0x43 | 0x60..=0x63 => (false, 0, Some(self.read_u16(4)?)),
+            0x70..=0x73 => (
+                true,
+                self.read_u8(6)?,
+                Some(self.read_u16(4)?),
+            ),
+            0xF0 => (false, 0, Some(self.read_u16(4)?)),
+            _ => (false, 0, None),
+        };
 
         let entry = IvhdDeviceEntry {
             raw_type,
-            device_id: hdr.device_id,
+            device_id,
             data,
             ext_data,
             is_range,
@@ -443,62 +431,30 @@ impl<'a> IvhdDevEntryIter<'a> {
     }
 }
 
-/// Decode a device entry type to determine size, range-ness, and ext data.
-///
-/// Returns `(entry_size, is_range, range_count, ext_data)`.
-/// Returns `(0, ...)` if the type is unknown.
-fn decode_dev_entry_type(
-    raw_type: u8,
-    _hdr: &RawDevEntryHdr,
-    ptr: *const u8,
-) -> (usize, bool, u8, Option<u16>) {
-    match raw_type {
-        // 4-byte entries: special, select, range (no ext data).
-        0x00 | 0x01 => (4, false, 0, None),
-        0x02 | 0x03 => (4, false, 0, None),
-        // Range entries (type & 0x03 == 0, size = 8).
-        0x04 | 0x05 | 0x06 | 0x07 => {
-            let count = unsafe { *ptr.add(4) }; // range count at byte 4
-            (8, true, count, None)
-        }
-        // 8-byte entries: select (type = 0x20..0x23).
-        0x20 | 0x21 | 0x22 | 0x23 => (8, false, 0, None),
-        // 8-byte entries: alias (type = 0x40..0x43).
-        0x40 | 0x41 | 0x42 | 0x43 => {
-            let alias = unsafe { core::ptr::read_unaligned(ptr.add(4) as *const u16) };
-            (8, false, 0, Some(alias))
-        }
-        // 8-byte entries: HID (type = 0x50..0x53).
-        0x50 | 0x51 | 0x52 | 0x53 => (8, false, 0, None),
-        // 8-byte entries: extended (type = 0x60..0x63).
-        0x60 | 0x61 | 0x62 | 0x63 => {
-            let ext = unsafe { core::ptr::read_unaligned(ptr.add(4) as *const u16) };
-            (8, false, 0, Some(ext))
-        }
-        // 16-byte entries: extended range (type = 0x70..0x73).
-        0x70 | 0x71 | 0x72 | 0x73 => {
-            let ext = unsafe { core::ptr::read_unaligned(ptr.add(4) as *const u16) };
-            let count = unsafe { *ptr.add(6) };
-            (16, true, count, Some(ext))
-        }
-        // 8-byte entries: special (type = 0xF0).
-        0xF0 => {
-            let handle = unsafe { core::ptr::read_unaligned(ptr.add(4) as *const u16) };
-            (8, false, 0, Some(handle))
-        }
-        _ => (0, false, 0, None), // unknown
-    }
-}
-
 /// Top-level IVRS table wrapper.
 pub struct Ivrs {
     header: &'static IvrsHeader,
 }
 
 impl Ivrs {
-    /// Locate and parse the IVRS ACPI table.
+    /// Locate and validate the IVRS ACPI table.
     pub fn get() -> Option<Self> {
-        IvrsHeader::get().map(|header| Ivrs { header })
+        let header = IvrsHeader::get()?;
+        let len = header.header.length as usize;
+        if len < core::mem::size_of::<IvrsHeader>()
+            || len > super::MAX_ACPI_TABLE_LEN
+            || header.entry_offset as usize > len
+        {
+            return None;
+        }
+        let mut sum = 0u8;
+        for i in 0..len {
+            sum = sum.wrapping_add(unsafe { *(header as *const IvrsHeader as *const u8).add(i) });
+        }
+        if sum != 0 {
+            return None;
+        }
+        Some(Ivrs { header })
     }
 
     /// Return a reference to the parsed header.
@@ -585,6 +541,7 @@ impl Ivrs {
                     ivhd_idx += 1;
                 }
                 IvrsBlock::Ivmd(md) => {
+                    let end = md.start_addr.saturating_add(md.length_bytes);
                     log::info!(
                         "  IVMD: type={:#04x} flags={:#04x} dev_id={:#06x} iommu_base={:#018x} region={:#018x}-{:#018x}",
                         md.typ,
@@ -592,7 +549,7 @@ impl Ivrs {
                         md.device_id,
                         md.iommu_base,
                         md.start_addr,
-                        md.start_addr + md.length_bytes,
+                        end,
                     );
                 }
             }
