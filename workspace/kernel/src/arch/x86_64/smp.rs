@@ -86,6 +86,10 @@ static AP_REACHED_RUST: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// online bit after this becomes `true` revokes it and halts instead of joining
 /// the scheduler too late (after `init_scheduler` has already run on the BSP).
 static BOOT_WINDOW_CLOSED: AtomicBool = AtomicBool::new(false);
+/// Number of APs currently inside the publish-online critical section.
+/// The BSP drains this before snapshotting the online mask so an AP that
+/// passed the window check is never counted as online and then revoked.
+static BOOT_PUBLISHERS: AtomicUsize = AtomicUsize::new(0);
 /// Set by the BSP once the trampoline page lost its execute permission. APs
 /// wait for it before flushing their own (stale, executable) translation.
 static TRAMPOLINE_RETIRED: AtomicBool = AtomicBool::new(false);
@@ -706,6 +710,7 @@ pub fn init() -> Result<usize, &'static str> {
     SYNC_BARRIER.store(0, Ordering::Release);
     BARRIER_TARGET.store(0, Ordering::Release);
     BOOT_WINDOW_CLOSED.store(false, Ordering::SeqCst);
+    BOOT_PUBLISHERS.store(0, Ordering::SeqCst);
     TRAMPOLINE_RETIRED.store(false, Ordering::SeqCst);
     // APs must not enter the scheduler before the BSP has initialized it.
     AP_SCHED_GATE_OPEN.store(false, Ordering::Release);
@@ -956,10 +961,14 @@ pub fn init() -> Result<usize, &'static str> {
         core::hint::spin_loop();
     }
 
-    // Close the boot window. Any AP that publishes its online bit after this
-    // point revokes it and halts (see smp_main), so the count below is
-    // authoritative: it cannot grow once we read it back.
+    // Close the boot window and wait for any AP already inside the
+    // publication critical section. An AP that passes its check before this
+    // close is guaranteed to be counted in the snapshot below; an AP that
+    // checks after the close halts without publishing.
     BOOT_WINDOW_CLOSED.store(true, Ordering::SeqCst);
+    while BOOT_PUBLISHERS.load(Ordering::Acquire) != 0 {
+        core::hint::spin_loop();
+    }
     let online = percpu::online_count();
     crate::serial_println!(
         "[smp] init: AP wait done: online={} expected={} booted_cores={}",
@@ -1106,20 +1115,17 @@ pub extern "C" fn smp_main() -> ! {
     apic::init_ap();
 
     // ── Phase 3: signal online ──
-    // Boot-window handshake. Check before publishing: if the BSP already
-    // closed the window, do not publish at all. Publishing then clearing would
-    // let the BSP count a CPU that immediately disappears, which could make the
-    // rendezvous barrier wait forever.
+    // Boot-window handshake: enter the publisher critical section before
+    // checking the window. If the window is already closed we halt without
+    // publishing; otherwise the BSP's close drains BOOT_PUBLISHERS before
+    // reading the online mask, so this CPU is guaranteed to be included.
+    BOOT_PUBLISHERS.fetch_add(1, Ordering::SeqCst);
     if BOOT_WINDOW_CLOSED.load(Ordering::SeqCst) {
+        BOOT_PUBLISHERS.fetch_sub(1, Ordering::Release);
         halt_forever();
     }
-    // Publish with a SeqCst OR (inside mark_online_by_apic) so it is ordered
-    // against the BSP's SeqCst close + online_count() read.
     let _ = percpu::mark_online_by_apic(apic_id);
-    // If the window closed concurrently, the BSP may or may not have counted
-    // us. Either way, participate in the rendezvous (an extra arrival is
-    // harmless) and halt *after* it without joining the scheduler too late.
-    let late = BOOT_WINDOW_CLOSED.load(Ordering::SeqCst);
+    BOOT_PUBLISHERS.fetch_sub(1, Ordering::Release);
     BOOTED_CORES.fetch_add(1, Ordering::Release);
 
     crate::serial_force_println!(
@@ -1133,12 +1139,10 @@ pub extern "C" fn smp_main() -> ! {
     }
     rendezvous_barrier();
 
-    // The BSP may have revoked our online bit while closing the window, or we
-    // may have lost the publication race. Retire this AP now that the barrier
-    // is satisfied: clearing online after the rendezvous is safe and keeps the
-    // scheduler's online view accurate.
-    if late || !percpu::is_online(cpu_index) {
-        percpu::clear_online(cpu_index);
+    // A CPU that published successfully was counted by the BSP before its
+    // snapshot (see BOOT_PUBLISHERS), so it must stay online and join the
+    // scheduler together with the others.
+    if !percpu::is_online(cpu_index) {
         halt_forever();
     }
 

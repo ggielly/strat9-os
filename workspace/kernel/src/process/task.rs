@@ -326,6 +326,9 @@ pub struct Task {
     /// Suppress repeated IRQ-return delivery attempts until a normal delivery
     /// path runs again.
     pub irq_signal_delivery_blocked: AtomicBool,
+    /// Set when the task was killed while still running and its resource
+    /// teardown must run after the target CPU has switched away from it.
+    pub cleanup_on_drop: AtomicBool,
     /// Signal actions (handlers) for this task
     /// Signal alternate stack for this task
     pub signal_stack: SyncUnsafeCell<Option<super::signal::SigStack>>,
@@ -1193,6 +1196,7 @@ impl Task {
             pending_signals: super::signal::SignalSet::new(),
             blocked_signals: super::signal::SignalSet::new(),
             irq_signal_delivery_blocked: AtomicBool::new(false),
+            cleanup_on_drop: AtomicBool::new(false),
             signal_stack: SyncUnsafeCell::new(None),
             itimers: super::timer::ITimers::new(),
             wake_pending: AtomicBool::new(false),
@@ -1280,6 +1284,7 @@ impl Task {
             pending_signals: super::signal::SignalSet::new(),
             blocked_signals: super::signal::SignalSet::new(),
             irq_signal_delivery_blocked: AtomicBool::new(false),
+            cleanup_on_drop: AtomicBool::new(false),
             signal_stack: SyncUnsafeCell::new(None),
             itimers: super::timer::ITimers::new(),
             wake_pending: AtomicBool::new(false),

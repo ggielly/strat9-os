@@ -194,29 +194,8 @@ fn run_process_id_suite() -> bool {
     }
     record("getgid / getegid", s, &mut passed, &mut total);
 
-    //  8. setuid + getuid round-trip ==================================================================================================================================
-    log_section("8. SETUID + GETUID ROUND-TRIP");
-    let mut s = true;
-    let orig_uid = proc_sys::sys_getuid().unwrap_or(0);
-    match proc_sys::sys_setuid(1000) {
-        Ok(_) => {
-            let new_uid = proc_sys::sys_getuid().unwrap_or(0);
-            crate::serial_println!("[proc-id-test][STEP] setuid(1000): uid now = {}", new_uid);
-            if new_uid != 1000 {
-                crate::serial_println!("[proc-id-test][ASSERT] FAIL: uid != 1000 after setuid");
-                s = false;
-            }
-            let _ = proc_sys::sys_setuid(orig_uid);
-        }
-        Err(e) => {
-            crate::serial_println!("[proc-id-test][STEP] setuid(1000) => {:?}", e);
-            s = false;
-        }
-    }
-    record("setuid + getuid round-trip", s, &mut passed, &mut total);
-
-    //  9. setgid + getgid round-trip ==================================================================================================================================
-    log_section("9. SETGID + GETGID ROUND-TRIP");
+    //  8. setgid + getgid round-trip ==================================================================================================================================
+    log_section("8. SETGID + GETGID ROUND-TRIP");
     let mut s = true;
     let orig_gid = proc_sys::sys_getgid().unwrap_or(0);
     match proc_sys::sys_setgid(500) {
@@ -235,6 +214,28 @@ fn run_process_id_suite() -> bool {
         }
     }
     record("setgid + getgid round-trip", s, &mut passed, &mut total);
+
+    //  9. setuid + getuid round-trip ==================================================================================================================================
+    log_section("9. SETUID + GETUID ROUND-TRIP");
+    let mut s = true;
+    let orig_uid = proc_sys::sys_getuid().unwrap_or(0);
+    match proc_sys::sys_setuid(1000) {
+        Ok(_) => {
+            let new_uid = proc_sys::sys_getuid().unwrap_or(0);
+            crate::serial_println!("[proc-id-test][STEP] setuid(1000): uid now = {}", new_uid);
+            if new_uid != 1000 {
+                crate::serial_println!("[proc-id-test][ASSERT] FAIL: uid != 1000 after setuid");
+                s = false;
+            }
+            // Dropping root is irreversible without saved-setuid support.
+            let _ = proc_sys::sys_setuid(orig_uid);
+        }
+        Err(e) => {
+            crate::serial_println!("[proc-id-test][STEP] setuid(1000) => {:?}", e);
+            s = false;
+        }
+    }
+    record("setuid + getuid round-trip", s, &mut passed, &mut total);
 
     //  10. getpgid(0) returns current pgid ==============================================================================================================
     log_section("10. GETPGID(0)");
@@ -304,9 +305,10 @@ fn run_process_id_suite() -> bool {
     //  14. setpgid(0, 0) sets pgid to own pid ==========================================================================================
     log_section("14. SETPGID(0, 0)");
     let mut s = true;
+    let my_pid = proc_sys::sys_getpid().unwrap_or(0);
+    let my_sid = proc_sys::sys_getsid(0).unwrap_or(0);
     match proc_sys::sys_setpgid(0, 0) {
         Ok(_) => {
-            let my_pid = proc_sys::sys_getpid().unwrap_or(0);
             let my_pgid = proc_sys::sys_getpgid(0).unwrap_or(0);
             crate::serial_println!(
                 "[proc-id-test][STEP] setpgid(0,0): pid={} pgid={}",
@@ -317,6 +319,20 @@ fn run_process_id_suite() -> bool {
                 crate::serial_println!(
                     "[proc-id-test][ASSERT] FAIL: pgid != pid after setpgid(0,0)"
                 );
+                s = false;
+            }
+        }
+        Err(crate::syscall::error::SyscallError::PermissionDenied) if my_pid == my_sid => {
+            // POSIX: a session leader (kernel test tasks start as one) gets
+            // EPERM from setpgid; its pgid is already its own pid.
+            let my_pgid = proc_sys::sys_getpgid(0).unwrap_or(0);
+            crate::serial_println!(
+                "[proc-id-test][STEP] setpgid(0,0): session leader pid={} sid={} pgid={} => EPERM",
+                my_pid,
+                my_sid,
+                my_pgid
+            );
+            if my_pgid != my_pid {
                 s = false;
             }
         }

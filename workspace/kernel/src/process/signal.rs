@@ -659,8 +659,10 @@ fn deliver_pending_signal_inner(
                     task.pid,
                     signal.as_u32()
                 );
-                crate::process::kill_task(task.id);
-                return true;
+                // Default term/core is a normal task exit: go through the full
+                // exit path so fds, IPC ports, namespace bindings and deferred
+                // silo cleanup are released before the dead task is switched out.
+                crate::process::scheduler::exit_current_task(128 + signal.as_u32() as i32);
             }
         }
     }
@@ -894,16 +896,20 @@ pub fn send_signal(
         crate::arch::percpu::set_signal_pending_current_for_task(target_id);
     } else {
         let last = task.last_cpu.load(core::sync::atomic::Ordering::Relaxed);
-        if last != usize::MAX && last != crate::arch::percpu::current_cpu_index() {
-            if crate::arch::percpu::is_online(last) {
-                crate::arch::percpu::set_signal_pending_for_cpu(last, target_id);
-                if crate::arch::apic::is_initialized() {
-                    if let Some(apic_id) = crate::arch::percpu::apic_id_by_cpu_index(last) {
-                        crate::arch::apic::send_resched_ipi(apic_id);
-                    }
+        let current_cpu = crate::arch::percpu::current_cpu_index();
+        if last != usize::MAX && last != current_cpu && crate::arch::percpu::is_online(last) {
+            // The target may be running or runnable on that other CPU. Arm
+            // its hint without clobbering one already armed for another task;
+            // the scheduler re-arms the target whenever it is picked.
+            crate::arch::percpu::arm_signal_pending_for_cpu(last, target_id);
+            if crate::arch::apic::is_initialized() {
+                if let Some(apic_id) = crate::arch::percpu::apic_id_by_cpu_index(last) {
+                    crate::arch::apic::send_resched_ipi(apic_id);
                 }
             }
         }
+        // Same-CPU (non-current) and never-scheduled targets are armed by
+        // the scheduler when picked; see arm_signal_hint_for_scheduled.
     }
 
     // Wake the task unconditionally when the signal is deliverable. State

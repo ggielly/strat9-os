@@ -28,7 +28,7 @@
 
 use crate::{
     process::{add_task, scheduler::ticks, Task, TaskPriority},
-    syscall::time::{current_time_ns, sys_clock_gettime, CLOCK_MONOTONIC},
+    syscall::time::{clock_gettime_ns, current_time_ns, CLOCK_MONOTONIC},
 };
 
 fn log_section(title: &str) {
@@ -60,15 +60,14 @@ fn run_time_suite() -> bool {
     //  1. clock_gettime returns non-zero ==============================================================================================================
     log_section("1. CLOCK_GETTIME NON-ZERO");
     let mut s = true;
-    let mut ts = TimeSpec::from_nanos(0);
-    let ts_ptr = &mut ts as *mut TimeSpec as u64;
-    match sys_clock_gettime(CLOCK_MONOTONIC, ts_ptr) {
-        Ok(ret) => {
-            let ns = ts.to_nanos();
+    match clock_gettime_ns(CLOCK_MONOTONIC) {
+        Ok(ns) => {
+            let ts = TimeSpec::from_nanos(ns);
             crate::serial_println!(
-                "[time-test][STEP] clock_gettime() => {} ns (ret={})",
-                ns,
-                ret
+                "[time-test][STEP] clock_gettime() => {} ns (sec={}, nsec={})",
+                ts.to_nanos(),
+                ts.tv_sec,
+                ts.tv_nsec
             );
             if ns == 0 {
                 crate::serial_println!("[time-test][ASSERT] FAIL: clock_gettime returned 0");
@@ -215,14 +214,7 @@ fn run_time_suite() -> bool {
     log_section("8. SYSCALL vs INTERNAL API");
     let mut s = true;
     let internal = current_time_ns();
-    let mut ts = TimeSpec::from_nanos(0);
-    let ts_ptr = &mut ts as *mut TimeSpec as u64;
-    let syscall_ret = sys_clock_gettime(CLOCK_MONOTONIC, ts_ptr);
-    let syscall_val = if syscall_ret.is_ok() {
-        ts.to_nanos()
-    } else {
-        0
-    };
+    let syscall_val = clock_gettime_ns(CLOCK_MONOTONIC).unwrap_or(0);
     crate::serial_println!(
         "[time-test][STEP] internal={} syscall={} delta={}",
         internal,

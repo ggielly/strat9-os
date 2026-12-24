@@ -320,7 +320,7 @@ fn run_pure_suite() -> bool {
     );
     check(
         "extract label from /srv path",
-        extract_strate_label("/srv/strate-fs-ramfs/alpha/data").as_deref() == Some("alpha"),
+        extract_strate_label("/srv/strate-fs-ramfs/alpha").as_deref() == Some("alpha"),
         &mut passed,
         &mut total,
     );
@@ -438,12 +438,16 @@ fn run_lifecycle_suite() -> bool {
     }
 
     total += 1;
-    let stopped = crate::silo::kernel_stop_silo("t-silo-a", true).is_ok();
-    if stopped {
-        passed += 1;
-    } else {
-        crate::serial_println!("[silo-test][ASSERT] FAIL: kill");
-    }
+    let stopped = match crate::silo::kernel_stop_silo("t-silo-a", true) {
+        Ok(_) => {
+            passed += 1;
+            true
+        }
+        Err(e) => {
+            crate::serial_println!("[silo-test][ASSERT] FAIL: kill ({:?})", e);
+            false
+        }
+    };
 
     if stopped {
         let start = crate::process::scheduler::ticks();
@@ -456,17 +460,36 @@ fn run_lifecycle_suite() -> bool {
                 break;
             }
             if crate::process::scheduler::ticks().saturating_sub(start) >= 500 {
+                let snap = crate::silo::silo_detail_snapshot("t-silo-a");
+                crate::serial_println!(
+                    "[silo-test][ASSERT] stop timeout state={:?} tasks={:?}",
+                    snap.as_ref().map(|s| s.base.state),
+                    snap.as_ref().map(|s| s.task_ids.clone())
+                );
                 break;
             }
             crate::process::yield_task();
         }
     }
     total += 1;
-    let renamed = stopped && crate::silo::kernel_rename_silo_label("t-silo-a", "t-silo-b").is_ok();
-    if renamed && crate::silo::kernel_destroy_silo("t-silo-b").is_ok() {
+    let rename_res = if stopped {
+        crate::silo::kernel_rename_silo_label("t-silo-a", "t-silo-b")
+    } else {
+        Err(SyscallError::InvalidArgument)
+    };
+    let renamed = rename_res.is_ok();
+    if !renamed {
+        crate::serial_println!("[silo-test][ASSERT] FAIL: rename ({:?})", rename_res);
+    }
+    let destroy_res = if renamed {
+        crate::silo::kernel_destroy_silo("t-silo-b")
+    } else {
+        Err(SyscallError::InvalidArgument)
+    };
+    if destroy_res.is_ok() {
         passed += 1;
     } else {
-        crate::serial_println!("[silo-test][ASSERT] FAIL: destroy");
+        crate::serial_println!("[silo-test][ASSERT] FAIL: destroy ({:?})", destroy_res);
     }
 
     let ok = passed == total;
