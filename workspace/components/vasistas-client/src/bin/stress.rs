@@ -30,8 +30,8 @@
 //! refunded. Not part of the default image: include it the same way the
 //! test binaries are (`STRAT9_INCLUDE_TESTS`-style manifest entry).
 
-#![no_std]
-#![no_main]
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), no_main)]
 
 use core::panic::PanicInfo;
 
@@ -46,6 +46,7 @@ const WIDTH: u32 = 320;
 const HEIGHT: u32 = 200;
 const CONNECT_TIMEOUT_NS: u64 = 100_000_000;
 
+#[cfg(not(test))]
 #[no_mangle]
 /// Userspace entry point.
 pub extern "C" fn _start() -> ! {
@@ -103,7 +104,8 @@ fn churn(client: &mut Client, serial: &mut u64, commit_id: &mut u64) -> Option<(
 /// Fill the buffer with a cheap deterministic pattern; content is irrelevant.
 fn paint(buffer: &mut vasistas_client::Buffer) {
     let (width, height, stride) = (buffer.width, buffer.height, buffer.stride as usize);
-    let pixels = buffer.pixels_mut();
+    // SAFETY: `buffer` is a live mapping owned by the running client.
+    let pixels = unsafe { buffer.pixels_mut() };
     for y in 0..height as usize {
         for x in 0..width as usize {
             let offset = y * stride + x * 4;
@@ -200,6 +202,7 @@ fn log_pid(pid: u32) {
     log(b"\n");
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     call::handle_panic("vasistas-stress", info)
