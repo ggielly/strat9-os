@@ -43,8 +43,8 @@ pub use model::{
 };
 pub use parse::{parse_config, ParsedConfig};
 pub use plan::{
-    build_plan, build_plan_with_policy, build_plan_with_reserved, ensure_required_silos,
-    merge_overlay, BootPlan, PlannedKind, PlannedSilo, PlannedStrate,
+    build_plan, build_plan_with_policy, build_plan_with_reserved, build_plan_with_reserved_live,
+    ensure_required_silos, merge_overlay, BootPlan, PlannedKind, PlannedSilo, PlannedStrate,
 };
 pub use policy::{classify, Backoff, ExitKind, RestartBudget, RestartPolicy};
 pub use sha256::{hex as sha256_hex, sha256};
