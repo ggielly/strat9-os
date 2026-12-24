@@ -94,14 +94,22 @@ pub fn dispatch(frame: &mut SyscallFrame) -> Result<u64, SyscallError> {
         nr::OPEN => linux_open(a1, a2),
         nr::OPENAT => linux_openat(a1, a2, a3),
         nr::OPENAT2 => linux_openat2(a1, a2, a3, a4),
-        nr::CLOSE => match super::linux_io_uring::close_if_uring(a1 as u32) {
-            Some(result) => result,
-            None => match super::linux_socket::close_if_socket(a1 as u32) {
-                Some(result) => result,
-                None => vfs::sys_close(a1 as u32),
-            },
-        },
+        nr::CLOSE => {
+            let fd = a1 as u32;
+            if let Some(result) = crate::process::seccomp_notify::close_listener_fd(fd) {
+                result
+            } else {
+                match super::linux_io_uring::close_if_uring(fd) {
+                    Some(result) => result,
+                    None => match super::linux_socket::close_if_socket(fd) {
+                        Some(result) => result,
+                        None => vfs::sys_close(fd),
+                    },
+                }
+            }
+        }
         nr::LSEEK => vfs::sys_lseek(a1 as u32, a2 as i64, a3 as u32),
+        nr::IOCTL => linux_ioctl(a1, a2, a3),
         nr::PREAD64 => vfs::sys_pread(a1 as u32, a2, a3, a4),
         nr::PWRITE64 => vfs::sys_pwrite(a1 as u32, a2, a3, a4),
         nr::READV => linux_readv(a1 as u32, a2, a3),
@@ -306,8 +314,13 @@ pub fn dispatch(frame: &mut SyscallFrame) -> Result<u64, SyscallError> {
 // ── Seccomp ──────────────────────────────────────────────────────────────────
 
 /// Loads and validates one classic BPF seccomp program from userspace.
-fn install_seccomp_filter(prog_ptr: u64, flags: u64) -> Result<(), SyscallError> {
-    if flags & !(labi::SECCOMP_FILTER_FLAG_TSYNC | labi::SECCOMP_FILTER_FLAG_LOG) != 0 {
+fn install_seccomp_filter(prog_ptr: u64, flags: u64) -> Result<Option<u32>, SyscallError> {
+    if flags
+        & !(labi::SECCOMP_FILTER_FLAG_TSYNC
+            | labi::SECCOMP_FILTER_FLAG_LOG
+            | labi::SECCOMP_FILTER_FLAG_NEW_LISTENER)
+        != 0
+    {
         return Err(SyscallError::InvalidArgument);
     }
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
@@ -348,15 +361,96 @@ fn install_seccomp_filter(prog_ptr: u64, flags: u64) -> Result<(), SyscallError>
     if filter.len() != byte_len || !labi::validate_seccomp_filter(&filter) {
         return Err(SyscallError::InvalidArgument);
     }
+    let want_listener = flags & labi::SECCOMP_FILTER_FLAG_NEW_LISTENER != 0;
+    let listener_fd = if want_listener {
+        if task.process.seccomp_listener.lock().is_some() {
+            return Err(SyscallError::Busy);
+        }
+        Some(vfs::open("/dev/null", OpenFlags::READ | OpenFlags::WRITE)?)
+    } else {
+        None
+    };
     let mut filters = task.process.seccomp_filters.lock();
     if filters.len() >= 32 {
+        if let Some(fd) = listener_fd {
+            let _ = vfs::sys_close(fd);
+        }
         return Err(SyscallError::InvalidArgument);
     }
-    filters
-        .try_reserve(1)
-        .map_err(|_| SyscallError::OutOfMemory)?;
+    if filters.try_reserve(1).is_err() {
+        if let Some(fd) = listener_fd {
+            let _ = vfs::sys_close(fd);
+        }
+        return Err(SyscallError::OutOfMemory);
+    }
     filters.push(filter);
-    Ok(())
+    drop(filters);
+    if let Some(fd) = listener_fd {
+        let listener = crate::process::seccomp_notify::SeccompListener::new();
+        *task.process.seccomp_listener.lock() = Some(listener.clone());
+        task.process
+            .seccomp_listener_fds
+            .lock()
+            .push((fd, listener));
+        let _ = set_cloexec(fd);
+        Ok(Some(fd))
+    } else {
+        Ok(None)
+    }
+}
+
+fn linux_ioctl(fd: u64, request: u64, arg: u64) -> Result<u64, SyscallError> {
+    let fd = u32::try_from(fd).map_err(|_| SyscallError::BadHandle)?;
+    let listener =
+        crate::process::seccomp_notify::listener_for_fd(fd).ok_or(SyscallError::NotImplemented)?;
+    match request {
+        labi::SECCOMP_IOCTL_NOTIF_RECV => {
+            if arg == 0 {
+                return Err(SyscallError::Fault);
+            }
+            let notif = listener.recv()?;
+            let wire = labi::SeccompNotif {
+                id: notif.id,
+                pid: notif.pid,
+                flags: 0,
+                data: notif.data,
+            };
+            let bytes = wire.to_bytes();
+            if UserSliceWrite::new(arg, bytes.len())?.copy_from(&bytes) != bytes.len() {
+                return Err(SyscallError::Fault);
+            }
+            Ok(0)
+        }
+        labi::SECCOMP_IOCTL_NOTIF_SEND => {
+            if arg == 0 {
+                return Err(SyscallError::Fault);
+            }
+            let raw = UserSliceRead::new(arg, labi::SECCOMP_NOTIF_RESP_SIZE)?.read_to_vec()?;
+            if raw.len() != labi::SECCOMP_NOTIF_RESP_SIZE {
+                return Err(SyscallError::Fault);
+            }
+            let resp =
+                labi::SeccompNotifResp::from_bytes(&raw).ok_or(SyscallError::InvalidArgument)?;
+            listener.send_response(resp)?;
+            Ok(0)
+        }
+        labi::SECCOMP_IOCTL_NOTIF_ID_VALID => {
+            if arg == 0 {
+                return Err(SyscallError::Fault);
+            }
+            let raw = UserSliceRead::new(arg, 8)?.read_to_vec()?;
+            if raw.len() != 8 {
+                return Err(SyscallError::Fault);
+            }
+            let id = u64::from_le_bytes(raw[..8].try_into().unwrap());
+            if listener.id_valid(id) {
+                Ok(0)
+            } else {
+                Err(SyscallError::NotFound)
+            }
+        }
+        _ => Err(SyscallError::InvalidArgument),
+    }
 }
 
 fn set_seccomp_strict() -> Result<(), SyscallError> {
@@ -394,7 +488,7 @@ fn linux_prctl(
         }
         labi::PR_SET_SECCOMP => match arg2 {
             labi::SECCOMP_MODE_FILTER => {
-                install_seccomp_filter(arg3, 0)?;
+                let _ = install_seccomp_filter(arg3, 0)?;
                 Ok(0)
             }
             labi::SECCOMP_MODE_STRICT => {
@@ -421,8 +515,8 @@ fn linux_prctl(
 fn linux_seccomp(operation: u64, flags: u64, args: u64) -> Result<u64, SyscallError> {
     match operation {
         labi::SECCOMP_SET_MODE_FILTER => {
-            install_seccomp_filter(args, flags)?;
-            Ok(0)
+            let fd = install_seccomp_filter(args, flags)?;
+            Ok(fd.map(|fd| fd as u64).unwrap_or(0))
         }
         labi::SECCOMP_SET_MODE_STRICT => {
             if flags != 0 {
@@ -452,7 +546,16 @@ fn linux_seccomp(operation: u64, flags: u64, args: u64) -> Result<u64, SyscallEr
                 _ => Err(SyscallError::NotSupported),
             }
         }
-        labi::SECCOMP_GET_NOTIF_SIZES => Err(SyscallError::NotSupported),
+        labi::SECCOMP_GET_NOTIF_SIZES => {
+            if flags != 0 || args == 0 {
+                return Err(SyscallError::InvalidArgument);
+            }
+            let bytes = labi::seccomp_notif_sizes_bytes();
+            if UserSliceWrite::new(args, bytes.len())?.copy_from(&bytes) != bytes.len() {
+                return Err(SyscallError::Fault);
+            }
+            Ok(0)
+        }
         _ => Err(SyscallError::InvalidArgument),
     }
 }

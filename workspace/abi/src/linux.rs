@@ -1568,6 +1568,7 @@ pub const SECCOMP_GET_NOTIF_SIZES: u64 = 3;
 /// `SECCOMP_SET_MODE_FILTER` flags.
 pub const SECCOMP_FILTER_FLAG_TSYNC: u64 = 1;
 pub const SECCOMP_FILTER_FLAG_LOG: u64 = 2;
+pub const SECCOMP_FILTER_FLAG_NEW_LISTENER: u64 = 8;
 /// Maximum number of classic BPF instructions in one filter.
 pub const SECCOMP_FILTER_MAX_INSNS: usize = 4096;
 /// Size of one `struct sock_filter` instruction on x86_64.
@@ -1591,6 +1592,17 @@ pub const SECCOMP_RET_LOG: u32 = 0x7FFC_0000;
 pub const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
 pub const SECCOMP_RET_ACTION_FULL: u32 = 0xFFFF_0000;
 pub const SECCOMP_RET_DATA: u32 = 0x0000_FFFF;
+
+/// `ioctl(2)` requests used on a seccomp user-notification listener fd.
+pub const SECCOMP_IOCTL_NOTIF_RECV: u64 = 0xC050_2100;
+pub const SECCOMP_IOCTL_NOTIF_SEND: u64 = 0xC018_2101;
+pub const SECCOMP_IOCTL_NOTIF_ID_VALID: u64 = 0x4008_2102;
+/// `seccomp_notif_resp.flags`: continue the syscall instead of returning a value.
+pub const SECCOMP_USER_NOTIF_FLAG_CONTINUE: u32 = 1;
+/// Wire sizes of the seccomp user-notification structures.
+pub const SECCOMP_NOTIF_SIZE: usize = 80;
+pub const SECCOMP_NOTIF_RESP_SIZE: usize = 24;
+pub const SECCOMP_NOTIF_SIZES_SIZE: usize = 6;
 
 /// One decoded classic BPF instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1623,6 +1635,103 @@ impl SeccompData {
         }
         out
     }
+
+    /// Decodes a little-endian wire `seccomp_data`.
+    pub fn from_bytes(raw: &[u8]) -> Option<Self> {
+        if raw.len() < SECCOMP_DATA_SIZE {
+            return None;
+        }
+        let mut args = [0u64; 6];
+        for i in 0..6 {
+            let off = 16 + i * 8;
+            args[i] = u64::from_le_bytes(raw[off..off + 8].try_into().ok()?);
+        }
+        Some(Self {
+            nr: i32::from_le_bytes(raw[0..4].try_into().ok()?),
+            arch: u32::from_le_bytes(raw[4..8].try_into().ok()?),
+            instruction_pointer: u64::from_le_bytes(raw[8..16].try_into().ok()?),
+            args,
+        })
+    }
+}
+
+/// Linux `struct seccomp_notif` (80 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeccompNotif {
+    pub id: u64,
+    pub pid: u32,
+    pub flags: u32,
+    pub data: SeccompData,
+}
+
+impl SeccompNotif {
+    pub const SIZE: usize = SECCOMP_NOTIF_SIZE;
+
+    pub fn to_bytes(&self) -> [u8; SECCOMP_NOTIF_SIZE] {
+        let mut out = [0u8; SECCOMP_NOTIF_SIZE];
+        out[0..8].copy_from_slice(&self.id.to_le_bytes());
+        out[8..12].copy_from_slice(&self.pid.to_le_bytes());
+        out[12..16].copy_from_slice(&self.flags.to_le_bytes());
+        out[16..80].copy_from_slice(&self.data.to_bytes());
+        out
+    }
+
+    pub fn from_bytes(raw: &[u8]) -> Option<Self> {
+        if raw.len() < SECCOMP_NOTIF_SIZE {
+            return None;
+        }
+        let data = SeccompData::from_bytes(&raw[16..80])?;
+        Some(Self {
+            id: u64::from_le_bytes(raw[0..8].try_into().ok()?),
+            pid: u32::from_le_bytes(raw[8..12].try_into().ok()?),
+            flags: u32::from_le_bytes(raw[12..16].try_into().ok()?),
+            data,
+        })
+    }
+}
+
+/// Linux `struct seccomp_notif_resp` (24 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeccompNotifResp {
+    pub id: u64,
+    pub val: i64,
+    pub error: i32,
+    pub flags: u32,
+}
+
+impl SeccompNotifResp {
+    pub const SIZE: usize = SECCOMP_NOTIF_RESP_SIZE;
+
+    pub fn to_bytes(&self) -> [u8; SECCOMP_NOTIF_RESP_SIZE] {
+        let mut out = [0u8; SECCOMP_NOTIF_RESP_SIZE];
+        out[0..8].copy_from_slice(&self.id.to_le_bytes());
+        out[8..16].copy_from_slice(&self.val.to_le_bytes());
+        out[16..20].copy_from_slice(&self.error.to_le_bytes());
+        out[20..24].copy_from_slice(&self.flags.to_le_bytes());
+        out
+    }
+
+    pub fn from_bytes(raw: &[u8]) -> Option<Self> {
+        if raw.len() < SECCOMP_NOTIF_RESP_SIZE {
+            return None;
+        }
+        Some(Self {
+            id: u64::from_le_bytes(raw[0..8].try_into().ok()?),
+            val: i64::from_le_bytes(raw[8..16].try_into().ok()?),
+            error: i32::from_le_bytes(raw[16..20].try_into().ok()?),
+            flags: u32::from_le_bytes(raw[20..24].try_into().ok()?),
+        })
+    }
+}
+
+/// Wire bytes for `seccomp(SECCOMP_GET_NOTIF_SIZES, ...)`:
+/// `{ u16 seccomp_notif, seccomp_notif_resp, seccomp_data }`.
+pub fn seccomp_notif_sizes_bytes() -> [u8; SECCOMP_NOTIF_SIZES_SIZE] {
+    let mut out = [0u8; SECCOMP_NOTIF_SIZES_SIZE];
+    out[0..2].copy_from_slice(&(SECCOMP_NOTIF_SIZE as u16).to_le_bytes());
+    out[2..4].copy_from_slice(&(SECCOMP_NOTIF_RESP_SIZE as u16).to_le_bytes());
+    out[4..6].copy_from_slice(&(SECCOMP_DATA_SIZE as u16).to_le_bytes());
+    out
 }
 
 /// Outcome of evaluating seccomp filters.
@@ -2238,6 +2347,42 @@ mod tests {
             data.nr = 39;
             assert_eq!(eval_seccomp_filter(&buf[..len], &data), Some(expected));
         }
+    }
+
+    #[test]
+    fn seccomp_notif_wire_layout_and_ioctls() {
+        assert_eq!(SECCOMP_FILTER_FLAG_NEW_LISTENER, 8);
+        assert_eq!(SECCOMP_IOCTL_NOTIF_RECV, 0xC050_2100);
+        assert_eq!(SECCOMP_IOCTL_NOTIF_SEND, 0xC018_2101);
+        assert_eq!(SECCOMP_IOCTL_NOTIF_ID_VALID, 0x4008_2102);
+        assert_eq!(SECCOMP_USER_NOTIF_FLAG_CONTINUE, 1);
+        assert_eq!(seccomp_notif_sizes_bytes(), [80, 0, 24, 0, 64, 0]);
+
+        let data = SeccompData {
+            nr: 39,
+            arch: AUDIT_ARCH_X86_64,
+            instruction_pointer: 0x1234_5678_9abc,
+            args: [1, 2, 3, 4, 5, 6],
+        };
+        let notif = SeccompNotif {
+            id: 0x1122_3344_5566_7788,
+            pid: 42,
+            flags: 0,
+            data,
+        };
+        let raw = notif.to_bytes();
+        assert_eq!(raw.len(), SECCOMP_NOTIF_SIZE);
+        assert_eq!(SeccompNotif::from_bytes(&raw), Some(notif));
+
+        let resp = SeccompNotifResp {
+            id: notif.id,
+            val: -13,
+            error: -1,
+            flags: 1,
+        };
+        let raw = resp.to_bytes();
+        assert_eq!(raw.len(), 24);
+        assert_eq!(SeccompNotifResp::from_bytes(&raw), Some(resp));
     }
 
     #[test]

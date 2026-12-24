@@ -1376,6 +1376,21 @@ pub fn poll_fd_events(fd: u32, events: i16) -> i16 {
     let Some(task) = current_task_clone() else {
         return 0;
     };
+    let listener_events = {
+        let fds = task.process.seccomp_listener_fds.lock();
+        fds.iter()
+            .find(|(candidate, _)| *candidate == fd)
+            .map(|(_, listener)| {
+                let mut r = 0i16;
+                if events & POLLIN != 0 && listener.has_pending_notification() {
+                    r |= POLLIN;
+                }
+                r & events
+            })
+    };
+    if let Some(r) = listener_events {
+        return r;
+    }
     let socket_events = task
         .process
         .linux_sockets
@@ -2747,6 +2762,20 @@ pub fn sys_epoll_ctl(epfd: u64, op: u64, fd: u64, event_ptr: u64) -> Result<u64,
 
 fn ready_events_for_fd(task: &crate::process::Task, fd: u32, mask: u32) -> u32 {
     let mut rev = 0u32;
+    {
+        let listener = {
+            let fds = task.process.seccomp_listener_fds.lock();
+            fds.iter()
+                .find(|(candidate, _)| *candidate == fd)
+                .map(|(_, listener)| listener.clone())
+        };
+        if let Some(listener) = listener {
+            if mask & EPOLLIN != 0 && listener.has_pending_notification() {
+                rev |= EPOLLIN;
+            }
+            return rev & (mask | EPOLLERR | EPOLLHUP);
+        }
+    }
     {
         let table = task.process.linux_sockets.lock();
         if let Some(slot) = table.get(fd) {

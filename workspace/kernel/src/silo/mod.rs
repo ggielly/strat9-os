@@ -2232,8 +2232,28 @@ pub fn enforce_seccomp_current(
     }
     match decision {
         SeccompDecision::Allow => Ok(None),
-        SeccompDecision::Trace | SeccompDecision::UserNotif => {
-            Ok(Some(SyscallError::NotImplemented.to_raw()))
+        SeccompDecision::Trace => Ok(Some(SyscallError::NotImplemented.to_raw())),
+        SeccompDecision::UserNotif => {
+            let listener = task.process.seccomp_listener.lock().clone();
+            let Some(listener) = listener else {
+                return Ok(Some(SyscallError::NotImplemented.to_raw()));
+            };
+            let data = strat9_abi::linux::SeccompData {
+                nr: frame.rax as i32,
+                arch: strat9_abi::linux::AUDIT_ARCH_X86_64,
+                instruction_pointer: frame.rcx,
+                args: [
+                    frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
+                ],
+            };
+            let pid = crate::silo::local_pid_for_current_task().unwrap_or(task.pid) as u32;
+            match listener.submit_and_wait(pid, data) {
+                None => Ok(Some(SyscallError::NotImplemented.to_raw())),
+                Some(crate::process::seccomp_notify::SeccompNotifResult::Continue) => Ok(None),
+                Some(crate::process::seccomp_notify::SeccompNotifResult::Return(value)) => {
+                    Ok(Some(value as u64))
+                }
+            }
         }
         SeccompDecision::Errno(errno) => {
             if errno == 0 {
