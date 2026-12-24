@@ -893,7 +893,24 @@ pub fn pack_fault(reason: SiloFaultReason, subcode: u64) -> u64 {
 // Internal kernel structs
 // ============================================================================
 
-#[derive(Debug)]
+/// One bind mount configured for a silo (`SYS_SILO_SET_LAUNCH`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SiloMount {
+    /// Container-visible mount point (normalised absolute path).
+    pub destination: String,
+    /// Host path backing the mount point (normalised absolute path).
+    pub source: String,
+    /// Writes under this mount are refused.
+    pub read_only: bool,
+}
+
+/// Path namespace of a silo: optional rootfs prefix and bind mounts.
+#[derive(Clone, Debug, Default)]
+pub struct SiloNamespace {
+    pub rootfs: Option<String>,
+    pub mounts: Vec<SiloMount>,
+}
+
 struct Silo {
     id: SiloId,
     name: Arc<str>,
@@ -916,6 +933,8 @@ struct Silo {
     /// Container rootfs configured by `SYS_SILO_SET_LAUNCH`; when set the
     /// silo's tasks resolve absolute paths under this host directory.
     rootfs: Option<String>,
+    /// Bind mounts applied inside the silo rootfs namespace.
+    mounts: Vec<SiloMount>,
     /// Per-silo UTS nodename/domainname (partial UTS namespace).
     hostname: Option<String>,
     domainname: Option<String>,
@@ -1121,6 +1140,7 @@ impl SiloManager {
             launch_env: Vec::new(),
             launch_cwd: None,
             rootfs: None,
+            mounts: Vec::new(),
             hostname: None,
             domainname: None,
             launch_uid: 0,
@@ -1875,6 +1895,24 @@ pub fn try_silo_id_for_task(task: &Task) -> Option<u32> {
     }
 }
 
+/// Full path namespace (rootfs + bind mounts) of the current task's silo.
+pub fn namespace_for_current_task() -> SiloNamespace {
+    let Some(task) = current_task_clone() else {
+        return SiloNamespace::default();
+    };
+    let mgr = SILO_MANAGER.lock();
+    let Some(silo_id) = mgr.silo_for_task(task.id) else {
+        return SiloNamespace::default();
+    };
+    let Ok(silo) = mgr.get(silo_id) else {
+        return SiloNamespace::default();
+    };
+    SiloNamespace {
+        rootfs: silo.rootfs.clone(),
+        mounts: silo.mounts.clone(),
+    }
+}
+
 /// Container rootfs prefix configured for the current task's silo.
 pub fn rootfs_for_current_task() -> Option<String> {
     let task = current_task_clone()?;
@@ -2019,6 +2057,7 @@ pub fn kernel_spawn_strate(
             launch_env: Vec::new(),
             launch_cwd: None,
             rootfs: None,
+            mounts: Vec::new(),
             hostname: None,
             domainname: None,
             launch_uid: 0,
@@ -2295,6 +2334,7 @@ pub fn register_boot_strate_task(task_id: TaskId, label: &str) -> Result<u32, Sy
             launch_env: Vec::new(),
             launch_cwd: None,
             rootfs: None,
+            mounts: Vec::new(),
             hostname: None,
             domainname: None,
             launch_uid: 0,
@@ -2920,6 +2960,84 @@ fn read_launch_name(ptr: u64, len: u64) -> Result<Option<String>, SyscallError> 
     Ok(Some(String::from(text)))
 }
 
+/// Normalises an absolute mount path, refusing `..` components.
+fn normalize_mount_path(path: &str) -> Option<String> {
+    if !path.starts_with('/') {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => return None,
+            other => parts.push(other),
+        }
+    }
+    let mut out = String::new();
+    for part in parts {
+        out.push('/');
+        out.push_str(part);
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    Some(out)
+}
+
+fn read_launch_mounts(ptr: u64, count: u64) -> Result<Vec<SiloMount>, SyscallError> {
+    const MAX_MOUNTS: u64 = 32;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    if ptr == 0 || count > MAX_MOUNTS {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let byte_len = (count as usize)
+        .checked_mul(strat9_abi::data::SiloMountDesc::SIZE)
+        .ok_or(SyscallError::InvalidArgument)?;
+    let raw = UserSliceRead::new(ptr, byte_len)?.read_to_vec()?;
+    if raw.len() != byte_len {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let mut mounts = Vec::new();
+    mounts
+        .try_reserve(count as usize)
+        .map_err(|_| SyscallError::OutOfMemory)?;
+    for index in 0..count as usize {
+        let base = index * strat9_abi::data::SiloMountDesc::SIZE;
+        let field = |offset: usize| -> u64 {
+            let start = base + offset;
+            u64::from_le_bytes([
+                raw[start],
+                raw[start + 1],
+                raw[start + 2],
+                raw[start + 3],
+                raw[start + 4],
+                raw[start + 5],
+                raw[start + 6],
+                raw[start + 7],
+            ])
+        };
+        let dest_raw = read_launch_path(field(0), field(8))?
+            .ok_or(SyscallError::InvalidArgument)?;
+        let src_raw = read_launch_path(field(16), field(24))?
+            .ok_or(SyscallError::InvalidArgument)?;
+        let flags = field(32);
+        if flags & !strat9_abi::data::SiloMountDesc::FLAG_READ_ONLY != 0 {
+            return Err(SyscallError::InvalidArgument);
+        }
+        let destination =
+            normalize_mount_path(&dest_raw).ok_or(SyscallError::InvalidArgument)?;
+        let source = normalize_mount_path(&src_raw).ok_or(SyscallError::InvalidArgument)?;
+        mounts.push(SiloMount {
+            destination,
+            source,
+            read_only: flags & strat9_abi::data::SiloMountDesc::FLAG_READ_ONLY != 0,
+        });
+    }
+    Ok(mounts)
+}
+
 /// SYS_SILO_SET_LAUNCH (815): configure argv/env/cwd for the next start.
 ///
 /// The caller must hold the silo-admin capability and a write capability on
@@ -2959,6 +3077,7 @@ pub fn sys_silo_set_launch(handle: u64, launch_ptr: u64) -> Result<u64, SyscallE
         u32::try_from(field(12)).map_err(|_| SyscallError::InvalidArgument)?;
     let launch_gid =
         u32::try_from(field(13)).map_err(|_| SyscallError::InvalidArgument)?;
+    let mounts = read_launch_mounts(field(14), field(15))?;
 
     let mut mgr = SILO_MANAGER.lock();
     let silo = mgr.get_mut(sid)?;
@@ -2980,6 +3099,7 @@ pub fn sys_silo_set_launch(handle: u64, launch_ptr: u64) -> Result<u64, SyscallE
     silo.domainname = domainname;
     silo.launch_uid = launch_uid;
     silo.launch_gid = launch_gid;
+    silo.mounts = mounts;
     mgr.push_event(SiloEvent {
         silo_id: sid as u64,
         kind: SiloEventKind::Updated,

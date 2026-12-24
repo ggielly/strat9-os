@@ -43,8 +43,8 @@ use init_config::{
 use strat9_syscall::{
     call,
     data::{
-        SiloConfig, SiloGrantDesc, SiloLaunch, SILO_GRANT_ACCESS_WRITE, SILO_GRANT_DMA,
-        SILO_GRANT_IRQ, SILO_GRANT_PATH, SILO_GRANT_PCI,
+        SiloConfig, SiloGrantDesc, SiloLaunch, SiloMountDesc, SILO_GRANT_ACCESS_WRITE,
+        SILO_GRANT_DMA, SILO_GRANT_IRQ, SILO_GRANT_PATH, SILO_GRANT_PCI,
     },
 };
 mod control;
@@ -687,6 +687,37 @@ fn apply_launch(handle: usize, plan: &oci_bundle::SiloSpec) -> Result<(), u32> {
     let mut domain_buf: Vec<u8> = Vec::new();
     domain_buf.extend_from_slice(plan.domainname.as_bytes());
     domain_buf.push(0);
+    let mut mount_descs: Vec<SiloMountDesc> = Vec::new();
+    let mut mount_bufs: Vec<Vec<u8>> = Vec::new();
+    for mount in &plan.mounts {
+        let Some(source) = mount.source.as_deref() else {
+            continue;
+        };
+        if !source.starts_with('/') || !mount.destination.starts_with('/') {
+            continue;
+        }
+        let mut dest_buf = mount.destination.as_bytes().to_vec();
+        dest_buf.push(0);
+        let mut src_buf = source.as_bytes().to_vec();
+        src_buf.push(0);
+        let dest_ptr = dest_buf.as_ptr() as u64;
+        let dest_len = dest_buf.len() as u64;
+        let src_ptr = src_buf.as_ptr() as u64;
+        let src_len = src_buf.len() as u64;
+        mount_bufs.push(dest_buf);
+        mount_bufs.push(src_buf);
+        mount_descs.push(SiloMountDesc {
+            dest_ptr,
+            dest_len,
+            src_ptr,
+            src_len,
+            flags: if mount.read_only {
+                SiloMountDesc::FLAG_READ_ONLY
+            } else {
+                0
+            },
+        });
+    }
     let launch = SiloLaunch {
         argv_ptr: argv_buf.as_ptr() as u64,
         argv_len: argv_buf.len() as u64,
@@ -702,6 +733,8 @@ fn apply_launch(handle: usize, plan: &oci_bundle::SiloSpec) -> Result<(), u32> {
         domainname_len: domain_buf.len() as u64,
         uid: plan.uid as u64,
         gid: plan.gid as u64,
+        mounts_ptr: mount_descs.as_ptr() as u64,
+        mounts_count: mount_descs.len() as u64,
     };
     call::silo_set_launch(handle, &launch)
         .map(|_| ())
