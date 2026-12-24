@@ -20,14 +20,13 @@
  * Copyright (C) 2023-26 Guillaume Gielly
  */
 
-#![no_std]
-#![no_main]
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), no_main)]
 #![allow(dead_code)]
 
-use core::{
-    panic::PanicInfo,
-    sync::atomic::{AtomicU32, Ordering},
-};
+#[cfg(not(test))]
+use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicU32, Ordering};
 use input_client::{Client, Poll};
 use input_protocol::{INPUT_EVENT_TEXT, INPUT_TEXT_LEN, MAX_INPUT_RECORDS};
 use strat9_syscall::{call, data::TimeSpec, number};
@@ -703,11 +702,13 @@ fn prompt() {
     write_str("admin> ");
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     call::handle_panic("console-admin", info);
 }
 
+#[cfg(not(test))]
 #[no_mangle]
 /// Implements start.
 pub extern "C" fn _start() -> ! {
@@ -731,5 +732,48 @@ pub extern "C" fn _start() -> ! {
             continue;
         }
         dispatch(line.as_str());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_usize_rejects_negative_garbage_and_overflow() {
+        assert_eq!(parse_usize("0"), Some(0));
+        assert_eq!(parse_usize("4294967295"), Some(4294967295));
+        assert_eq!(parse_usize(""), None);
+        assert_eq!(parse_usize("-1"), None);
+        assert_eq!(parse_usize("12x"), None);
+        assert_eq!(parse_usize("99999999999999999999999999999999999999"), None);
+    }
+
+    #[test]
+    fn trim_and_split_first_word_are_boundary_safe() {
+        assert_eq!(trim("  silo-start   12  "), "silo-start   12");
+        assert_eq!(split_first_word("mod-load /initfs/x"), ("mod-load", "/initfs/x"));
+        assert_eq!(split_first_word("help"), ("help", ""));
+        assert_eq!(trim(""), "");
+    }
+
+    #[test]
+    fn line_buffer_tracks_overflow_and_pops_utf8_chars() {
+        let mut line = LineBuf::new();
+        for _ in 0..LINE_BUF_SIZE {
+            assert!(line.push(b'a'));
+        }
+        assert!(!line.push(b'b'));
+        assert!(line.overflow);
+        line.clear();
+        assert!(!line.overflow);
+        assert_eq!(line.len, 0);
+        for byte in "é".as_bytes() {
+            assert!(line.push(*byte));
+        }
+        assert_eq!(line.len, 2);
+        assert!(line.pop_char());
+        assert_eq!(line.len, 0);
+        assert!(!line.pop_char());
     }
 }
