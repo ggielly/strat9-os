@@ -106,11 +106,17 @@ impl !Sync for UserAccessGuard {}
 
 /// Exclusive upper bound of the user virtual range.
 ///
-/// Strat9 userspace is statically linked in the higher-half window. Each
-/// process gets a private PML4[511] PDP with the kernel-image slot removed, so
-/// user mappings can span the full canonical range; isolation comes from U/S
-/// page bits and the private window, not from an address split.
-pub const USER_SPACE_END: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+/// User mappings live in the canonical low half so they never share or mutate
+/// the kernel half of a PML4/satp root. `new_user()` clones the kernel half
+/// verbatim; allowing user page tables to place mappings above this bound
+/// would walk shared kernel page tables and could alias kernel memory.
+#[cfg(target_arch = "x86_64")]
+pub const USER_SPACE_END: u64 = 0x0000_8000_0000_0000;
+/// Exclusive upper bound of the canonical Sv39 low half.
+#[cfg(target_arch = "riscv64")]
+pub const USER_SPACE_END: u64 = 0x0000_0040_0000_0000;
+#[cfg(not(any(target_arch = "x86_64", target_arch = "riscv64")))]
+pub const USER_SPACE_END: u64 = 0x0000_8000_0000_0000;
 
 /// Maximum length allowed for a single `UserSlice` (16 MiB).
 ///
@@ -209,13 +215,20 @@ fn check_pages_mapped(
     end: u64,
     required_flags: PageTableFlags,
 ) -> Result<(), UserSliceError> {
-    use crate::x86_crate_shim::{
-        registers::control::Cr3,
-        structures::paging::{OffsetPageTable, PageTable},
-    };
+    #[cfg(target_arch = "x86_64")]
+    use crate::x86_crate_shim::registers::control::Cr3;
+    use crate::x86_crate_shim::structures::paging::{OffsetPageTable, PageTable};
 
     let hhdm = crate::memory::hhdm_offset();
+    #[cfg(target_arch = "x86_64")]
     let l4_phys = Cr3::read().0.start_address().as_u64();
+    #[cfg(target_arch = "riscv64")]
+    let l4_phys = crate::arch::riscv64::paging::root_physical_address();
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "riscv64")))]
+    let l4_phys = 0u64;
+    if l4_phys == 0 {
+        return Err(UserSliceError::NotMapped);
+    }
     let l4_virt = VirtAddr::new(l4_phys.checked_add(hhdm).ok_or(UserSliceError::Overflow)?);
     // SAFETY: the HHDM maps the active page-table frame. The caller holds the
     // lock shared by every in-scope page-table mutation.
@@ -327,6 +340,15 @@ impl UserSliceRead {
     pub fn read_to_vec(&self) -> Result<Vec<u8>, UserSliceError> {
         if self.len == 0 {
             return Ok(Vec::new());
+        }
+        // Validate before allocating up to MAX_USER_SLICE_LEN bytes so an
+        // invalid/unmapped pointer cannot force repeated large kernel heap
+        // allocations just to fail the copy.
+        {
+            let _lock = user_copy_lock().lock();
+            if validate_user_region_locked(self.ptr, self.len, Access::Read).is_err() {
+                return Err(UserSliceError::NotMapped);
+            }
         }
         let mut buf = alloc::vec![0u8; self.len];
         if self.copy_to(&mut buf) != self.len {
@@ -562,6 +584,10 @@ mod tests {
         );
         assert_eq!(
             validate_user_range(USER_SPACE_END, 1),
+            Err(UserSliceError::KernelAddress)
+        );
+        assert_eq!(
+            validate_user_range(0xFFFF_8000_0000_0000, 1),
             Err(UserSliceError::KernelAddress)
         );
     }

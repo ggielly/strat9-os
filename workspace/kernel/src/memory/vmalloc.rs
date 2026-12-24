@@ -861,6 +861,8 @@ pub(crate) fn vmalloc(size: usize, token: &IrqDisabledToken) -> Result<*mut u8, 
 
         let virt_base = VMALLOC_VIRT_START + ((*alloc_node).start_page as u64 * 4096);
 
+        let mut mapped_pages = 0usize;
+        let mut map_failed = false;
         for i in 0..pages {
             let frame = frames.get(i);
             let page_virt = virt_base + (i as u64 * 4096);
@@ -877,14 +879,34 @@ pub(crate) fn vmalloc(size: usize, token: &IrqDisabledToken) -> Result<*mut u8, 
                     let pg = Page::containing_address(VirtAddr::new(pv));
                     let _ = unmap_page_kernel(pg);
                 }
-                (*alloc_node).frames = None;
-                vm.insert_free_node_merge(alloc_node);
-                for j in 0..pages {
-                    crate::memory::free_frame(token, frames.get(j));
-                }
-                frames.free_storage(token);
-                return Err(vm.record_failure(size, pages, VmallocError::KernelMapFailed));
+                map_failed = true;
+                break;
             }
+            mapped_pages = i + 1;
+        }
+        if map_failed {
+            (*alloc_node).frames = None;
+            let error = vm.record_failure(size, pages, VmallocError::KernelMapFailed);
+            // Do not return the VA range to the free list or recycle physical
+            // frames until every CPU has dropped translations for the partial
+            // mapping. Returning the range earlier lets a concurrent vmalloc
+            // reuse the same VA while remote TLB entries still point at the
+            // old (soon freed) frames.
+            drop(guard);
+            if mapped_pages != 0 {
+                shootdown_range(virt_base, virt_base + (mapped_pages as u64 * 4096));
+            }
+            {
+                let mut guard = VMALLOC.lock();
+                // SAFETY: `alloc_node` was reserved above and never published
+                // and remains exclusively owned across the shootdown.
+                (&mut *guard).insert_free_node_merge(alloc_node);
+            }
+            for j in 0..pages {
+                crate::memory::free_frame(token, frames.get(j));
+            }
+            frames.free_storage(token);
+            return Err(error);
         }
 
         (*alloc_node).frames = Some(frames);

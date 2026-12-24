@@ -1171,23 +1171,7 @@ impl BuddyAllocator {
 
     /// Performs the protected overlap end operation.
     fn protected_overlap_end(start: u64, end: u64) -> Option<u64> {
-        for (base, size) in Self::protected_module_ranges().into_iter().flatten() {
-            if size == 0 {
-                continue;
-            }
-            let pstart = Self::align_down(base, PAGE_SIZE);
-            let pend = Self::align_up(base.saturating_add(size), PAGE_SIZE);
-            if end <= pstart || start >= pend {
-                continue;
-            }
-            return Some(pend);
-        }
-        None
-    }
-
-    /// Performs the protected module ranges operation.
-    fn protected_module_ranges() -> [Option<(u64, u64)>; boot_alloc::MAX_PROTECTED_RANGES] {
-        boot_alloc::protected_ranges_snapshot()
+        boot_alloc::protected_overlap_end(start, end)
     }
 
     /// Upper bound on physical pairs overlapped by a segment at this order.
@@ -1264,7 +1248,7 @@ impl BuddyAllocator {
     #[inline]
     fn align_up(value: u64, align: u64) -> u64 {
         debug_assert!(align.is_power_of_two());
-        (value + align - 1) & !(align - 1)
+        value.saturating_add(align - 1) & !(align - 1)
     }
 
     /// Performs the align down operation.
@@ -2473,6 +2457,39 @@ fn free_order0_cached(frame: PhysFrame, migratetype: Migratetype) {
     }
 }
 
+#[inline]
+fn validate_free_request(frame: PhysFrame, order: u8) {
+    if order > MAX_ORDER as u8 {
+        panic!(
+            "buddy: invalid free order {} (max {}) frame {:#x}",
+            order,
+            MAX_ORDER,
+            frame.start_address.as_u64()
+        );
+    }
+    let block_size = PAGE_SIZE << order;
+    if !frame.start_address.is_aligned(block_size) {
+        panic!(
+            "buddy: misaligned free frame {:#x} for order {} (align {:#x})",
+            frame.start_address.as_u64(),
+            order,
+            block_size
+        );
+    }
+    if frame
+        .start_address
+        .as_u64()
+        .checked_add(block_size)
+        .is_none()
+    {
+        panic!(
+            "buddy: free frame range overflows {:#x} order {}",
+            frame.start_address.as_u64(),
+            order
+        );
+    }
+}
+
 /// Allocate frames with per-CPU caching on order-0 requests.
 ///
 /// `_token` is a compile-time proof that interrupts are disabled on the calling CPU,
@@ -2544,6 +2561,7 @@ pub fn alloc_migratetype(
 ///
 /// `_token` is a compile-time proof that interrupts are disabled on the calling CPU.
 pub fn free(_token: &IrqDisabledToken, frame: PhysFrame, order: u8) {
+    validate_free_request(frame, order);
     let migratetype = BuddyAllocator::block_migratetype(frame.start_address.as_u64());
 
     // Public free-entry guard only: internal drain/spill paths
@@ -2584,6 +2602,7 @@ impl FrameAllocator for BuddyAllocator {
 
     /// Performs the free operation.
     fn free(&mut self, frame: PhysFrame, order: u8, token: &IrqDisabledToken) {
+        validate_free_request(frame, order);
         let cpu_idx = crate::arch::percpu::current_cpu_index();
         if ALLOC_IN_PROGRESS[cpu_idx].swap(true, core::sync::atomic::Ordering::Acquire) {
             panic!("Recursive deallocation detected on CPU {}!", cpu_idx);
@@ -3003,5 +3022,34 @@ fn read_frame_pointer() -> u64 {
     #[cfg(not(target_arch = "x86_64"))]
     {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame_at(addr: u64) -> PhysFrame {
+        PhysFrame {
+            start_address: PhysAddr::new(addr),
+        }
+    }
+
+    #[test]
+    fn validate_free_request_accepts_aligned_block() {
+        validate_free_request(frame_at(0x20_0000), 9);
+        validate_free_request(frame_at(0x1000), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid free order")]
+    fn validate_free_request_rejects_order_above_max() {
+        validate_free_request(frame_at(0x1000), (MAX_ORDER + 1) as u8);
+    }
+
+    #[test]
+    #[should_panic(expected = "misaligned free frame")]
+    fn validate_free_request_rejects_misaligned_order1_frame() {
+        validate_free_request(frame_at(0x1000), 1);
     }
 }

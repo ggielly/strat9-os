@@ -115,6 +115,16 @@ impl MemoryRegionRegistry {
         }
     }
 
+    fn rollback_registered_identities(handles: &[BlockHandle], handle_cap: CapId) {
+        for handle in handles.iter().copied() {
+            // `retain_handle` does not add a shared mark per handle cap; only
+            // drop the mapping identity reference acquired above.
+            if let Some(block) = unregister_mapping_identity(handle, handle_cap) {
+                release_owned_block(block);
+            }
+        }
+    }
+
     /// Exports the tracked region starting at `start` into a public capability resource.
     pub fn export_region(
         &self,
@@ -122,6 +132,9 @@ impl MemoryRegionRegistry {
         start: u64,
         handle_cap: CapId,
     ) -> Result<u64, RegionCapError> {
+        // Serialize page lookup/ownership registration with concurrent unmap
+        // mutations, which take the same lock.
+        let _lock = crate::memory::userslice::user_copy_lock().lock();
         let region = address_space
             .region_by_start(start)
             .ok_or(RegionCapError::InvalidRegion)?;
@@ -163,9 +176,11 @@ impl MemoryRegionRegistry {
                     mapping.handle.order,
                     error
                 );
-                // `handles[index]` was pushed but NOT marked (the call above
-                // failed), so its mark must not be rolled back: clear the
-                // marks of the successfully marked prefix only.
+                // The current handle was registered above but not marked;
+                // drop its identity while clearing the marked prefix.
+                if let Some(block) = unregister_mapping_identity(mapping.handle, handle_cap) {
+                    release_owned_block(block);
+                }
                 let marked = &handles[..handles.len() - 1];
                 Self::rollback_registered_handles(marked, handle_cap);
                 return Err(RegionCapError::InconsistentState);
@@ -216,7 +231,7 @@ impl MemoryRegionRegistry {
                             handle.order,
                             error
                         );
-                        Self::rollback_registered_handles(&newly_registered, handle_cap);
+                        Self::rollback_registered_identities(&newly_registered, handle_cap);
                         return Err(RegionCapError::InconsistentState);
                     }
                 }
@@ -246,39 +261,40 @@ impl MemoryRegionRegistry {
         addr_hint: u64,
         requested_flags: VmaFlags,
     ) -> Result<(u64, u64), RegionCapError> {
-        let entry = {
-            let entries = self.entries.lock();
-            let entry = entries.get(&resource_id).ok_or(RegionCapError::NotFound)?;
-            let mut pinned = 0usize;
-            for handle in &entry.handles {
-                match ownership_table().pin(*handle) {
-                    Ok(_) => {
-                        pinned += 1;
+        // Hold the registry lock across pinning + mapping so a concurrent
+        // release_handle cannot remove the export and revoke mappings before the
+        // new mapping is published (which would let the mapping outlive the
+        // capability's lifetime accounting).
+        let entries = self.entries.lock();
+        let entry = entries.get(&resource_id).ok_or(RegionCapError::NotFound)?;
+        let mut pinned = 0usize;
+        for handle in &entry.handles {
+            match ownership_table().pin(*handle) {
+                Ok(_) => {
+                    pinned += 1;
+                }
+                Err(error) => {
+                    log::warn!(
+                        "memory: failed to pin exported handle resource={} block={:#x}/{}: {:?}",
+                        resource_id,
+                        handle.base.as_u64(),
+                        handle.order,
+                        error
+                    );
+                    for pinned_handle in entry.handles.iter().take(pinned) {
+                        cow::handle_dec_ref(*pinned_handle);
                     }
-                    Err(error) => {
-                        log::warn!(
-                            "memory: failed to pin exported handle resource={} block={:#x}/{}: {:?}",
-                            resource_id,
-                            handle.base.as_u64(),
-                            handle.order,
-                            error
-                        );
-                        for pinned_handle in entry.handles.iter().take(pinned) {
-                            cow::handle_dec_ref(*pinned_handle);
-                        }
-                        return Err(RegionCapError::OutOfMemory);
-                    }
+                    return Err(RegionCapError::OutOfMemory);
                 }
             }
-            entry.clone()
-        };
+        }
 
         let map_result = (|| {
             let effective_flags = VmaFlags {
                 readable: entry.flags.readable && requested_flags.readable,
                 writable: entry.flags.writable && requested_flags.writable,
                 executable: entry.flags.executable && requested_flags.executable,
-                user_accessible: true,
+                user_accessible: entry.flags.user_accessible && requested_flags.user_accessible,
             };
             let page_count = entry.handles.len();
             let page_bytes = entry.page_size.bytes();

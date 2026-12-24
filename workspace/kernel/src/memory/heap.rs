@@ -88,8 +88,12 @@ pub struct SlabDiagSnapshot {
 
 #[inline]
 pub(crate) fn classify_kernel_heap_backend(layout: Layout) -> KernelHeapBackend {
-    let effective = layout.size().max(layout.align());
-    if effective <= MAX_SLAB_SIZE {
+    // A small payload with an alignment above the selected class's guaranteed
+    // alignment (e.g. size=1024, align=1024) cannot be served by the slab:
+    // class_index_for_layout returns None and the old size-only check forced
+    // an expect() panic on a perfectly valid Layout. Route every layout the
+    // slab cannot represent to the 4 KiB-aligned vmalloc backend instead.
+    if layout.size() <= MAX_SLAB_SIZE && KernelSlab::class_index_for_layout(layout).is_some() {
         KernelHeapBackend::Slab
     } else {
         KernelHeapBackend::Vmalloc
@@ -209,6 +213,9 @@ unsafe impl GlobalAlloc for LockedHeap {
 
     /// Performs the dealloc operation.
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if ptr.is_null() {
+            return;
+        }
         match classify_kernel_heap_backend(layout) {
             KernelHeapBackend::Slab => {
                 // --- slab path: return block to free list ---
@@ -378,7 +385,7 @@ pub unsafe fn try_alloc_kernel_heap(layout: Layout) -> Result<*mut u8, KernelHea
         ));
     }
     // Large heap path uses vmalloc, which only aligns to 4 KiB pages.
-    if effective > MAX_SLAB_SIZE && layout.align() > 4096 {
+    if classify_kernel_heap_backend(layout) == KernelHeapBackend::Vmalloc && layout.align() > 4096 {
         return Err(record_heap_failure(
             layout,
             effective,
