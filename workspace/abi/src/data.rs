@@ -224,11 +224,11 @@ impl SiloLaunch {
     pub const NS_FLAG_IPC: u64 = 1 << 3;
     /// `namespace_flags` bit: per-silo network namespace (`/net` backend).
     pub const NS_FLAG_NET: u64 = 1 << 4;
-    /// `namespace_flags` bit: reserved user namespace marker.
+    /// `namespace_flags` bit: per-silo user namespace (uid/gid maps).
     pub const NS_FLAG_USER: u64 = 1 << 5;
-    /// `namespace_flags` bit: reserved cgroup namespace marker.
+    /// `namespace_flags` bit: per-silo cgroup namespace view (`/sys/fs/cgroup`).
     pub const NS_FLAG_CGROUP: u64 = 1 << 6;
-    /// `namespace_flags` bit: reserved time namespace marker.
+    /// `namespace_flags` bit: per-silo time namespace clock offsets.
     pub const NS_FLAG_TIME: u64 = 1 << 7;
     /// All known `namespace_flags` bits.
     pub const NS_FLAG_ALL: u64 = Self::NS_FLAG_PID

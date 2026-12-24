@@ -2103,6 +2103,108 @@ pub fn current_cgroup_namespace_key() -> u32 {
     current_namespace_key(strat9_abi::data::SiloLaunch::NS_FLAG_CGROUP)
 }
 
+/// Snapshot of the calling task's cgroup namespace view for `/sys/fs/cgroup`.
+#[derive(Clone)]
+pub struct CgroupViewSnapshot {
+    pub silo_id: u32,
+    pub key: u32,
+    pub root_path: String,
+    pub task_node_path: String,
+    pub tree: cgroup::CgroupTree,
+    pub task_pids: Vec<u32>,
+    pub memory_current: u64,
+    pub namespace_root: bool,
+}
+
+/// Build the cgroup namespace view for the current task.
+///
+/// Tasks in a silo with `NS_FLAG_CGROUP` see their cgroup leaf as `/`; tasks
+/// in a silo without the flag see the whole per-silo tree rooted at `/`.
+/// Host tasks get a synthetic default root view.
+pub fn cgroup_view_for_current_task() -> CgroupViewSnapshot {
+    let current = current_task_clone();
+    let current_tid = current.as_ref().map(|task| task.id);
+    let current_pid = current.as_ref().map(|task| task.pid).unwrap_or(0);
+    let snapshot = {
+        let mgr = SILO_MANAGER.lock();
+        current_tid.and_then(|tid| {
+            let silo_id = mgr.silo_for_task(tid)?;
+            let silo = mgr.get(silo_id).ok()?;
+            let task_node_path = silo
+                .cgroup_path
+                .clone()
+                .unwrap_or_else(|| String::from("/"));
+            let flagged = silo.namespace_flags & strat9_abi::data::SiloLaunch::NS_FLAG_CGROUP != 0;
+            let task_ids: Vec<TaskId> = silo.tasks.iter().copied().collect();
+            Some((
+                silo_id,
+                flagged,
+                silo.cgroup_tree.clone(),
+                task_node_path,
+                silo.memory_account.used(),
+                task_ids,
+            ))
+        })
+    };
+    if let Some((silo_id, flagged, tree, task_node_path, memory_current, task_ids)) = snapshot {
+        let mut task_pids = Vec::new();
+        for tid in task_ids {
+            if let Some(task) = crate::process::get_task_by_id(tid) {
+                task_pids.push(task.pid);
+            }
+        }
+        if task_pids.is_empty() && current_pid != 0 {
+            task_pids.push(current_pid);
+        }
+        let root_path = if flagged {
+            task_node_path.clone()
+        } else {
+            String::from("/")
+        };
+        return CgroupViewSnapshot {
+            silo_id,
+            key: if flagged { silo_id } else { 0 },
+            root_path,
+            task_node_path,
+            tree,
+            task_pids,
+            memory_current,
+            namespace_root: flagged,
+        };
+    }
+    CgroupViewSnapshot {
+        silo_id: 0,
+        key: 0,
+        root_path: String::from("/"),
+        task_node_path: String::from("/"),
+        tree: cgroup::CgroupTree::new(),
+        task_pids: if current_pid != 0 {
+            alloc::vec![current_pid]
+        } else {
+            Vec::new()
+        },
+        memory_current: 0,
+        namespace_root: false,
+    }
+}
+
+/// `/proc/<pid>/cgroup` path relative to the task's cgroup namespace root.
+pub fn cgroup_path_for_task(task_id: TaskId) -> String {
+    let mgr = SILO_MANAGER.lock();
+    let Some(silo_id) = mgr.silo_for_task(task_id) else {
+        return String::from("/");
+    };
+    let Ok(silo) = mgr.get(silo_id) else {
+        return String::from("/");
+    };
+    if silo.namespace_flags & strat9_abi::data::SiloLaunch::NS_FLAG_CGROUP != 0 {
+        return String::from("/");
+    }
+    silo.cgroup_path
+        .clone()
+        .unwrap_or_else(|| String::from("/"))
+}
+
 /// Stable LSM-style security context label for `SCM_SECURITY`/`SO_PASSSEC`.
 pub fn security_context_for_current_task() -> String {
     let Some(task) = current_task_clone() else {
@@ -4448,8 +4550,9 @@ pub fn test_attach_task_time_namespace(
     let id = mgr.create_silo(&cfg)?;
     let silo = mgr.get_mut(id.sid)?;
     silo.state = SiloState::Running;
-    let mut namespace_flags =
-        strat9_abi::data::SiloLaunch::NS_FLAG_TIME | strat9_abi::data::SiloLaunch::NS_FLAG_NET;
+    let mut namespace_flags = strat9_abi::data::SiloLaunch::NS_FLAG_TIME
+        | strat9_abi::data::SiloLaunch::NS_FLAG_NET
+        | strat9_abi::data::SiloLaunch::NS_FLAG_CGROUP;
     if !uid_map.is_empty() || !gid_map.is_empty() {
         namespace_flags |= strat9_abi::data::SiloLaunch::NS_FLAG_USER;
     }
@@ -4458,6 +4561,20 @@ pub fn test_attach_task_time_namespace(
     silo.time_boottime_offset_ns = boottime_offset_ns;
     silo.uid_map = uid_map.to_vec();
     silo.gid_map = gid_map.to_vec();
+    let mut cgroup_tree = cgroup::CgroupTree::new();
+    cgroup_tree.ensure_path("/parent/child")?;
+    cgroup_tree.set_limits(
+        "/parent/child",
+        cgroup::CgroupLimits {
+            mem_max: 64 * 1024 * 1024,
+            cpu_shares: 256,
+            cpu_quota_us: 50_000,
+            cpu_period_us: 100_000,
+            max_tasks: 16,
+        },
+    )?;
+    silo.cgroup_tree = cgroup_tree;
+    silo.cgroup_path = Some(String::from("/parent/child"));
     silo.tasks
         .push(task.id)
         .map_err(|_| SyscallError::QueueFull)?;

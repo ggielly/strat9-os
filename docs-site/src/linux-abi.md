@@ -174,7 +174,13 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket/raw), `b
   memory, CPU shares/quota/period and pids, and effective limits compose along
   the path (minimum non-zero memory/pids, most restrictive CPU quota/period
   ratio, nearest-ancestor shares). Silo leaf limits sync with `SiloConfig`
-  and `kernel_limit_silo`. `network` routes the silo's `/net` prefix to an
+  and `kernel_limit_silo`. `cgroup` exposes a read-only per-silo cgroup
+  namespace at `/sys/fs/cgroup`: a silo with `NS_FLAG_CGROUP` sees its cgroup
+  leaf (`cgroupsPath`) as `/`, ancestors and sibling paths return `ENOENT`,
+  and `/proc/<pid>/cgroup` reports `0::/`; silos without the flag see their
+  per-silo tree rooted at `/`. The view exposes controllers, limits, current
+  usage/task counts and child nodes via `cgroup.*`, `memory.*`, `cpu.*` and
+  `pids.*` files, and silo trees are isolated from each other. `network` routes the silo's `/net` prefix to an
   in-kernel per-namespace backend keyed by the silo id: each namespace owns
   separate TCP listeners/connections/fids and UDP port/datagram tables, with
   loopback-only delivery inside the namespace (no host `/net` userspace strate
@@ -230,8 +236,9 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket/raw), `b
   I/O). SQPOLL uses the task's kernel context rather than a dedicated polling
   kthread, and `IORING_SETUP_SQ_AFF`/fixed-file/buffer opcode variants and
   `IOSQE_IO_DRAIN` remain unsupported.
-- **Known remaining gaps**: cgroup namespace view/filesystem interface,
-  external network routing/interface configuration inside network namespaces,
+- **Known remaining gaps**: writable cgroupfs controls (limit files are
+  read-only in the namespace view), external network routing/interface
+  configuration inside network namespaces,
   `SECCOMP_IOCTL_NOTIF_ADDFD`/multiple independent listener filters, and the
   remaining io_uring advanced opcodes/fixed-buffer semantics listed above.
 
@@ -317,9 +324,10 @@ normal `[[silos.strates]]` binary.
   with POLL_ADD/SENDMSG/RECVMSG/TIMEOUT/OPENAT/ACCEPT/CONNECT, `IOSQE_ASYNC`,
   linked `LINK_TIMEOUT` (expiry and early-cancel paths), SQPOLL auto-submit and
   wakeup, IOPOLL `GETEVENTS` reaping, network-namespace TCP/UDP loopback
-  (`bind`/`listen`/`connect`/`accept`/adopt and UDP datagrams) plus
-  scheme-level cross-namespace isolation checks in `silo-test`, `getcpu`,
-  `waitid`, `socketpair` I/O,
+  (`bind`/`listen`/`connect`/`accept`/adopt and UDP datagrams),
+  cgroup-namespace `/sys/fs/cgroup` reads and path-isolation checks plus
+  `/proc/self/cgroup`; scheme-level cgroup/network namespace isolation checks
+  in `silo-test`, `getcpu`, `waitid`, `socketpair` I/O,
   pathname `AF_UNIX` `bind`/`listen`/`connect`/`accept`, `SCM_RIGHTS` over
   `sendmsg`/`recvmsg`, `AF_UNIX` `SOCK_DGRAM`/`SOCK_SEQPACKET` and
   `SCM_CREDENTIALS`, blocking `poll`/`epoll_wait`/`recvmmsg` timeout expiry and

@@ -263,6 +263,12 @@ fn run_pure_suite() -> bool {
         &mut passed,
         &mut total,
     );
+    check(
+        "cgroup namespace view isolates paths and exposes limits",
+        crate::vfs::cgroupfs::selftest_cgroup_view_isolation().is_ok(),
+        &mut passed,
+        &mut total,
+    );
 
     let mut unsupported = SiloConfig::default();
     unsupported.io_bw_read = 4096;

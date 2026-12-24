@@ -117,6 +117,10 @@ impl ProcScheme {
         match subpath {
             "" | "/" => Ok(ProcEntry::Directory),
             "status" => Ok(ProcEntry::File(self.get_process_status(task))),
+            "cgroup" => Ok(ProcEntry::File(format!(
+                "0::{}\n",
+                silo::cgroup_path_for_task(task.id)
+            ))),
             "cmdline" => Ok(ProcEntry::File(format!(
                 "{}\n",
                 crate::arch::serial::get_cmdline()
@@ -298,6 +302,7 @@ enum ProcEntry {
 const KIND_PROC_DIR: u64 = 1; // /proc/<pid>  directory
 const KIND_PROC_STATUS: u64 = 2; // /proc/<pid>/status
 const KIND_PROC_CMDLINE: u64 = 3; // /proc/<pid>/cmdline
+const KIND_PROC_CGROUP: u64 = 4; // /proc/<pid>/cgroup
 
 impl ProcScheme {
     /// Encode a (kind, pid) pair into a file_id.
@@ -334,6 +339,10 @@ impl Scheme for ProcScheme {
                         KIND_PROC_CMDLINE,
                         current_pid().map(|p| p as u64).unwrap_or(0),
                     ),
+                    "self/cgroup" => Self::encode_id(
+                        KIND_PROC_CGROUP,
+                        current_pid().map(|p| p as u64).unwrap_or(0),
+                    ),
                     _ if path.starts_with("self") => 1,
                     _ => {
                         if let Some(slash_idx) = path.find('/') {
@@ -343,6 +352,7 @@ impl Scheme for ProcScheme {
                                 match sub {
                                     "status" => Self::encode_id(KIND_PROC_STATUS, pid),
                                     "cmdline" => Self::encode_id(KIND_PROC_CMDLINE, pid),
+                                    "cgroup" => Self::encode_id(KIND_PROC_CGROUP, pid),
                                     _ => 0xFFFF,
                                 }
                             } else {
@@ -394,7 +404,7 @@ impl Scheme for ProcScheme {
             list
         } else if file_id == 1 || kind == KIND_PROC_DIR {
             // Process directory listing (self dir or /proc/<pid>)
-            String::from("status\ncmdline\n")
+            String::from("status\ncmdline\ncgroup\n")
         } else {
             // File content : distinguish by kind (high 32 bits) for process files,
             // or by the literal file_id for well-known fixed files.
@@ -418,6 +428,14 @@ impl Scheme for ProcScheme {
                         .find(|t| t.pid as u64 == pid)
                         .ok_or(SyscallError::NotFound)?;
                     format!("{}\n", task.name)
+                }
+                (KIND_PROC_CGROUP, _) => {
+                    let tasks = get_all_tasks().ok_or(SyscallError::NotFound)?;
+                    let task = tasks
+                        .iter()
+                        .find(|t| t.pid as u64 == pid)
+                        .ok_or(SyscallError::NotFound)?;
+                    format!("0::{}\n", silo::cgroup_path_for_task(task.id))
                 }
                 _ => return Err(SyscallError::IoError),
             }
@@ -474,8 +492,10 @@ impl Scheme for ProcScheme {
         };
 
         let (kind, pid) = Self::decode_id(file_id);
-        let per_process_node =
-            kind == KIND_PROC_DIR || kind == KIND_PROC_STATUS || kind == KIND_PROC_CMDLINE;
+        let per_process_node = kind == KIND_PROC_DIR
+            || kind == KIND_PROC_STATUS
+            || kind == KIND_PROC_CMDLINE
+            || kind == KIND_PROC_CGROUP;
         if per_process_node && pid != 0 {
             if let Some(tasks) = get_all_tasks() {
                 if let Some(task) = tasks.iter().find(|t| t.pid as u64 == pid) {
@@ -543,6 +563,11 @@ impl Scheme for ProcScheme {
                     ino: Self::encode_id(KIND_PROC_CMDLINE, effective_pid),
                     file_type: DT_REG,
                     name: String::from("cmdline"),
+                },
+                DirEntry {
+                    ino: Self::encode_id(KIND_PROC_CGROUP, effective_pid),
+                    file_type: DT_REG,
+                    name: String::from("cgroup"),
                 },
             ])
         } else {

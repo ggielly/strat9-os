@@ -48,6 +48,7 @@
 
 pub mod blkdev_scheme;
 pub mod bt_scheme;
+pub mod cgroupfs;
 pub mod bulk;
 pub mod console_scheme;
 pub mod fd;
@@ -253,6 +254,11 @@ fn resolve_visible_and_host(
     {
         return Ok((visible.clone(), visible));
     }
+    if (visible == "/sys/fs/cgroup" || visible.starts_with("/sys/fs/cgroup/"))
+        && crate::silo::current_cgroup_namespace_key() != 0
+    {
+        return Ok((visible.clone(), visible));
+    }
     let namespace = current_namespace();
     if let Some(mount) = mount_for_visible(&namespace, &visible) {
         if want_write && mount.read_only {
@@ -294,7 +300,9 @@ fn resolve_from_dirfd(
     let under_mount = best_mount.is_some();
     let under_netns = (host == "/net" || host.starts_with("/net/"))
         && crate::silo::current_net_namespace_key() != 0;
-    let allowed = !restricted || under_root || under_mount || under_netns;
+    let under_cgroupns = (host == "/sys/fs/cgroup" || host.starts_with("/sys/fs/cgroup/"))
+        && crate::silo::current_cgroup_namespace_key() != 0;
+    let allowed = !restricted || under_root || under_mount || under_netns || under_cgroupns;
     if !allowed {
         return Err(SyscallError::AccessDenied);
     }
