@@ -185,8 +185,6 @@ impl BootInfo {
     /// and [`BootInfo::add_device`] already keep them in range, and the fields
     /// are public, so a hand-built value must not make encoding panic.
     pub fn encode(&self, out: &mut [u8; SIZE]) {
-        debug_assert!(usize::from(self.memory_count) <= MAX_MEMORY_ENTRIES);
-        debug_assert!(usize::from(self.device_count) <= MAX_DEVICE_ENTRIES);
         let memory_count = usize::from(self.memory_count).min(MAX_MEMORY_ENTRIES);
         let device_count = usize::from(self.device_count).min(MAX_DEVICE_ENTRIES);
         out.fill(0);
