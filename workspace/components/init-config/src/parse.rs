@@ -149,10 +149,15 @@ pub fn parse_config(data: &str) -> ParsedConfig {
                     section = Section::Strate;
                 }
                 None => {
-                    push_diag(&mut out, Diagnostic::new(
-                        line_no,
-                        String::from("config: [[silos.strates]] before any [[silos]], ignored\n"),
-                    ));
+                    push_diag(
+                        &mut out,
+                        Diagnostic::new(
+                            line_no,
+                            String::from(
+                                "config: [[silos.strates]] before any [[silos]], ignored\n",
+                            ),
+                        ),
+                    );
                     section = Section::Ignored;
                 }
             }
@@ -165,13 +170,16 @@ pub fn parse_config(data: &str) -> ParsedConfig {
         }
 
         if line.starts_with('[') {
-            push_diag(&mut out, Diagnostic::new(
-                line_no,
-                format!(
-                    "config: unsupported section '{}', its keys are ignored\n",
-                    line
+            push_diag(
+                &mut out,
+                Diagnostic::new(
+                    line_no,
+                    format!(
+                        "config: unsupported section '{}', its keys are ignored\n",
+                        line
+                    ),
                 ),
-            ));
+            );
             section = Section::Ignored;
             continue;
         }
@@ -181,10 +189,13 @@ pub fn parse_config(data: &str) -> ParsedConfig {
         };
         let key = line[..idx].trim();
         let Some(val) = parse_value(&line[idx + 1..]) else {
-            push_diag(&mut out, Diagnostic::new(
-                line_no,
-                format!("config: unterminated string for key '{}', ignored\n", key),
-            ));
+            push_diag(
+                &mut out,
+                Diagnostic::new(
+                    line_no,
+                    format!("config: unterminated string for key '{}', ignored\n", key),
+                ),
+            );
             continue;
         };
 
@@ -196,10 +207,13 @@ pub fn parse_config(data: &str) -> ParsedConfig {
                 }
                 "target" => match Profile::from_name(val) {
                     Some(profile) => out.policy.selection.profile = profile,
-                    None => push_diag(&mut out, Diagnostic::new(
-                        line_no,
-                        format!("config: unknown policy target '{}', ignored\n", val),
-                    )),
+                    None => push_diag(
+                        &mut out,
+                        Diagnostic::new(
+                            line_no,
+                            format!("config: unknown policy target '{}', ignored\n", val),
+                        ),
+                    ),
                 },
                 "disable" => {
                     for name in split_list(val) {
@@ -208,19 +222,25 @@ pub fn parse_config(data: &str) -> ParsedConfig {
                         }
                     }
                 }
-                other => push_diag(&mut out, Diagnostic::new(
-                    line_no,
-                    format!("config: unknown policy key '{}', ignored\n", other),
-                )),
+                other => push_diag(
+                    &mut out,
+                    Diagnostic::new(
+                        line_no,
+                        format!("config: unknown policy key '{}', ignored\n", other),
+                    ),
+                ),
             }
             continue;
         }
 
         let Some(silo) = current_silo.as_mut() else {
-            push_diag(&mut out, Diagnostic::new(
-                line_no,
-                format!("config: key '{}' outside any [[silos]], ignored\n", key),
-            ));
+            push_diag(
+                &mut out,
+                Diagnostic::new(
+                    line_no,
+                    format!("config: key '{}' outside any [[silos]], ignored\n", key),
+                ),
+            );
             continue;
         };
 
@@ -253,10 +273,13 @@ pub fn parse_config(data: &str) -> ParsedConfig {
                 "dma_fault_policy" => silo.dma.fault_policy = FaultPolicy::from_name_or_num(val),
                 "restart" => match RestartPolicy::from_name(val) {
                     Some(policy) => silo.restart = policy,
-                    None => push_diag(&mut out, Diagnostic::new(
-                        line_no,
-                        format!("config: unknown restart policy '{}', using 'always'\n", val),
-                    )),
+                    None => push_diag(
+                        &mut out,
+                        Diagnostic::new(
+                            line_no,
+                            format!("config: unknown restart policy '{}', using 'always'\n", val),
+                        ),
+                    ),
                 },
                 "critical" => silo.critical = parse_toml_bool(val),
                 "max_restarts" => silo.max_restarts = val.parse().unwrap_or(3),
@@ -268,13 +291,16 @@ pub fn parse_config(data: &str) -> ParsedConfig {
                 }
                 "sha256" => match Sha256Digest::parse(val) {
                     Some(digest) => silo.sha256 = Some(digest),
-                    None => push_diag(&mut out, Diagnostic::new(
-                        line_no,
-                        format!(
-                            "config: invalid sha256 '{}' for silo {}, ignored\n",
-                            val, silo.name
+                    None => push_diag(
+                        &mut out,
+                        Diagnostic::new(
+                            line_no,
+                            format!(
+                                "config: invalid sha256 '{}' for silo {}, ignored\n",
+                                val, silo.name
+                            ),
                         ),
-                    )),
+                    ),
                 },
                 "grants" => silo.grants = grant_list(val, line_no, &mut out.diagnostics),
                 _ => {}
@@ -302,13 +328,16 @@ pub fn parse_config(data: &str) -> ParsedConfig {
                         }
                         "sha256" => match Sha256Digest::parse(val) {
                             Some(digest) => strate.sha256 = Some(digest),
-                            None => push_diag(&mut out, Diagnostic::new(
-                                line_no,
-                                format!(
-                                    "config: invalid sha256 '{}' for strate {}, ignored\n",
-                                    val, strate.name
+                            None => push_diag(
+                                &mut out,
+                                Diagnostic::new(
+                                    line_no,
+                                    format!(
+                                        "config: invalid sha256 '{}' for strate {}, ignored\n",
+                                        val, strate.name
+                                    ),
                                 ),
-                            )),
+                            ),
                         },
                         "grants" => strate.grants = grant_list(val, line_no, &mut out.diagnostics),
                         _ => {}

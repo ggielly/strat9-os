@@ -223,10 +223,8 @@ pub fn handle(
             // Every runtime reserves its SID even when it has no live child,
             // so a new silo cannot be allocated a SID still in use. The name
             // lets an existing fixed SID keep its own reservation.
-            let live: Vec<(u32, &str)> = runtimes
-                .iter()
-                .map(|r| (r.sid, r.name.as_str()))
-                .collect();
+            let live: Vec<(u32, &str)> =
+                runtimes.iter().map(|r| (r.sid, r.name.as_str())).collect();
             let plan = crate::rebuild_plan(&live);
 
             // Pass 1: classify each runtime as removed or changed. Removals are

@@ -752,7 +752,10 @@ mod tests {
     #[test]
     fn trim_and_split_first_word_are_boundary_safe() {
         assert_eq!(trim("  silo-start   12  "), "silo-start   12");
-        assert_eq!(split_first_word("mod-load /initfs/x"), ("mod-load", "/initfs/x"));
+        assert_eq!(
+            split_first_word("mod-load /initfs/x"),
+            ("mod-load", "/initfs/x")
+        );
         assert_eq!(split_first_word("help"), ("help", ""));
         assert_eq!(trim(""), "");
     }
