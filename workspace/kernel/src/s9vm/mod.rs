@@ -95,6 +95,7 @@ pub mod pic;
 pub mod pit;
 pub mod rtc;
 pub mod selftest;
+pub mod snapshot;
 pub mod smp;
 pub mod smp_ipi;
 pub mod svm;

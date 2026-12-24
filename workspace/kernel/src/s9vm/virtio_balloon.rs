@@ -160,6 +160,20 @@ impl VirtioBalloon {
         self.ballooned.len() as u32
     }
 
+    /// Ballooned page frame numbers in ascending order (snapshot/migration).
+    pub fn ballooned_pfns(&self) -> alloc::vec::Vec<u32> {
+        self.ballooned.iter().copied().collect()
+    }
+
+    /// Replaces the ballooned page set from a snapshot.
+    pub fn restore_ballooned(&mut self, pfns: &[u32]) {
+        self.ballooned.clear();
+        for pfn in pfns.iter().take(MAX_BALLOONED_PFNS) {
+            self.ballooned.insert(*pfn);
+        }
+        self.config_generation = self.config_generation.wrapping_add(1);
+    }
+
     /// True if `pfn` is currently held by the balloon.
     pub fn is_ballooned(&self, pfn: u32) -> bool {
         self.ballooned.contains(&pfn)
