@@ -22,8 +22,8 @@
 
 //! Per-silo cgroup namespace view mounted at `/sys/fs/cgroup`.
 //!
-//! [`crate::vfs::mount::resolve`] routes `/sys/fs/cgroup` to this read-only
-//! pseudo filesystem. A task in a silo with `NS_FLAG_CGROUP` sees its own
+//! [`crate::vfs::mount::resolve`] routes `/sys/fs/cgroup` to this pseudo
+//! filesystem. A task in a silo with `NS_FLAG_CGROUP` sees its own
 //! cgroup leaf node as `/`; the per-silo [`CgroupTree`] ancestors and sibling
 //! branches are unreachable through this view. A silo without the flag sees
 //! its per-silo tree rooted at `/`. Different silos always get separate trees,
@@ -38,6 +38,11 @@
 //! memory.max, memory.current, cpu.max, cpu.weight, cpu.shares,
 //! pids.max, pids.current
 //! ```
+//!
+//! `memory.max`, `cpu.max`, `cpu.shares` and `pids.max` are writable on the
+//! silo's own leaf node. Writes are clamped against ancestor limits and
+//! applied to the silo's `SiloConfig`/memory account; all other files are
+//! read-only.
 
 use alloc::{
     collections::BTreeMap,
@@ -82,6 +87,8 @@ const CONTROL_FILES: &[&str] = &[
     "pids.current",
 ];
 
+const WRITABLE_FILES: &[&str] = &["memory.max", "cpu.max", "cpu.shares", "pids.max"];
+
 static NEXT_FILE_ID: AtomicU64 = AtomicU64::new(1);
 static SCHEME: Lazy<DynScheme> = Lazy::new(|| Arc::new(CgroupScheme) as DynScheme);
 
@@ -94,9 +101,21 @@ struct CgroupOpenFile {
     kind: CgroupOpenKind,
 }
 
+#[derive(Clone)]
+struct WriteTarget {
+    silo_id: u32,
+    node_path: String,
+    control: String,
+}
+
 enum CgroupOpenKind {
-    File { content: String },
-    Dir { entries: Vec<DirEntry> },
+    File {
+        content: String,
+        write_target: Option<WriteTarget>,
+    },
+    Dir {
+        entries: Vec<DirEntry>,
+    },
 }
 
 struct Registry {
@@ -113,7 +132,7 @@ impl Registry {
 
 static FILES: SpinLock<Registry> = SpinLock::new(Registry::new());
 
-/// Read-only per-silo cgroup view scheme.
+/// Per-silo cgroup view scheme.
 pub struct CgroupScheme;
 
 impl CgroupScheme {
@@ -137,6 +156,13 @@ impl CgroupScheme {
             alloc::format!("{}/{}", root, relative)
         };
         CgroupTree::normalize_path(&combined)
+    }
+
+    fn write_requested(flags: OpenFlags) -> bool {
+        flags.contains(OpenFlags::WRITE)
+            || flags.contains(OpenFlags::CREATE)
+            || flags.contains(OpenFlags::TRUNCATE)
+            || flags.contains(OpenFlags::APPEND)
     }
 
     /// Resolve a cgroup-relative path to `(node_path, control_file)`.
@@ -286,17 +312,35 @@ impl CgroupScheme {
         &self,
         view: &CgroupViewSnapshot,
         path: &str,
-        _flags: OpenFlags,
+        flags: OpenFlags,
     ) -> Result<OpenResult, SyscallError> {
         let (node_path, file) = Self::resolve_in_view(view, path)?;
         let file_id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
+        let write_requested = Self::write_requested(flags);
         if let Some(name) = file {
+            let mut write_target = None;
+            if write_requested {
+                if !WRITABLE_FILES.contains(&name.as_str())
+                    || view.silo_id == 0
+                    || node_path != view.task_node_path
+                {
+                    return Err(SyscallError::PermissionDenied);
+                }
+                write_target = Some(WriteTarget {
+                    silo_id: view.silo_id,
+                    node_path: node_path.clone(),
+                    control: name.clone(),
+                });
+            }
             let content = Self::file_content(view, &node_path, &name)?;
             let size = content.len() as u64;
             FILES.lock().files.insert(
                 file_id,
                 CgroupOpenFile {
-                    kind: CgroupOpenKind::File { content },
+                    kind: CgroupOpenKind::File {
+                        content,
+                        write_target,
+                    },
                 },
             );
             return Ok(OpenResult {
@@ -304,6 +348,9 @@ impl CgroupScheme {
                 size: Some(size),
                 flags: FileFlags::empty(),
             });
+        }
+        if write_requested {
+            return Err(SyscallError::PermissionDenied);
         }
         let mut entries = Vec::new();
         let mut ino = 1u64;
@@ -348,7 +395,7 @@ impl Scheme for CgroupScheme {
         let entry = files.files.get(&file_id).ok_or(SyscallError::BadHandle)?;
         match &entry.kind {
             CgroupOpenKind::Dir { .. } => Err(SyscallError::IsADirectory),
-            CgroupOpenKind::File { content } => {
+            CgroupOpenKind::File { content, .. } => {
                 if offset >= content.len() as u64 || buf.is_empty() {
                     return Ok(0);
                 }
@@ -360,8 +407,39 @@ impl Scheme for CgroupScheme {
         }
     }
 
-    fn write(&self, _file_id: u64, _offset: u64, _buf: &[u8]) -> Result<usize, SyscallError> {
-        Err(SyscallError::PermissionDenied)
+    fn write(&self, file_id: u64, _offset: u64, buf: &[u8]) -> Result<usize, SyscallError> {
+        let target = {
+            let files = FILES.lock();
+            let entry = files.files.get(&file_id).ok_or(SyscallError::BadHandle)?;
+            match &entry.kind {
+                CgroupOpenKind::File {
+                    write_target: Some(target),
+                    ..
+                } => target.clone(),
+                CgroupOpenKind::File { .. } => return Err(SyscallError::PermissionDenied),
+                CgroupOpenKind::Dir { .. } => return Err(SyscallError::IsADirectory),
+            }
+        };
+        if crate::silo::current_silo_id() != Some(target.silo_id) {
+            return Err(SyscallError::PermissionDenied);
+        }
+        let text = core::str::from_utf8(buf).map_err(|_| SyscallError::InvalidArgument)?;
+        crate::silo::cgroupfs_apply_control(
+            target.silo_id,
+            &target.node_path,
+            &target.control,
+            text,
+        )?;
+        let view = crate::silo::cgroup_view_for_current_task();
+        if let Ok(content) = Self::file_content(&view, &target.node_path, &target.control) {
+            let mut files = FILES.lock();
+            if let Some(entry) = files.files.get_mut(&file_id) {
+                if let CgroupOpenKind::File { content: slot, .. } = &mut entry.kind {
+                    *slot = content;
+                }
+            }
+        }
+        Ok(buf.len())
     }
 
     fn close(&self, file_id: u64) -> Result<(), SyscallError> {
@@ -373,7 +451,7 @@ impl Scheme for CgroupScheme {
         let files = FILES.lock();
         let entry = files.files.get(&file_id).ok_or(SyscallError::BadHandle)?;
         match &entry.kind {
-            CgroupOpenKind::File { content } => Ok(content.len() as u64),
+            CgroupOpenKind::File { content, .. } => Ok(content.len() as u64),
             CgroupOpenKind::Dir { .. } => Ok(0),
         }
     }
@@ -391,7 +469,7 @@ impl Scheme for CgroupScheme {
                 st_blocks: 0,
                 ..FileStat::zeroed()
             },
-            CgroupOpenKind::File { content } => FileStat {
+            CgroupOpenKind::File { content, .. } => FileStat {
                 st_ino: file_id,
                 st_mode: 0o100444,
                 st_nlink: 1,

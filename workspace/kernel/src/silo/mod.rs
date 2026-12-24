@@ -2188,6 +2188,183 @@ pub fn cgroup_view_for_current_task() -> CgroupViewSnapshot {
     }
 }
 
+/// Silo id of the calling task, if it belongs to a silo.
+pub fn current_silo_id() -> Option<u32> {
+    let task = current_task_clone()?;
+    let mgr = SILO_MANAGER.lock();
+    mgr.silo_for_task(task.id)
+}
+
+/// Apply a cgroupfs control write to a silo's own cgroup node.
+///
+/// Only the silo's configured `cgroupsPath` leaf is writable. Requested
+/// values are clamped against the effective limits of ancestor nodes so a
+/// task can never widen a limit beyond its parent bounds; `set_limits` and
+/// the silo memory account are kept in sync with the resulting effective
+/// limits.
+pub fn cgroupfs_apply_control(
+    silo_id: u32,
+    node_path: &str,
+    control: &str,
+    value: &str,
+) -> Result<(), SyscallError> {
+    let node_path = cgroup::CgroupTree::normalize_path(node_path)?;
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let mut mgr = SILO_MANAGER.lock();
+    let silo = mgr.get_mut(silo_id)?;
+    let expected_path = silo
+        .cgroup_path
+        .clone()
+        .unwrap_or_else(|| String::from("/"));
+    if node_path != expected_path {
+        return Err(SyscallError::PermissionDenied);
+    }
+    let mut candidate = silo.cgroup_tree.node_limits(&node_path)?;
+    match control {
+        "memory.max" => {
+            let new_max = if trimmed == "max" {
+                0
+            } else {
+                trimmed
+                    .parse::<u64>()
+                    .map_err(|_| SyscallError::InvalidArgument)?
+            };
+            candidate.mem_max = new_max;
+        }
+        "pids.max" => {
+            let new_max = if trimmed == "max" {
+                0
+            } else {
+                let parsed = trimmed
+                    .parse::<u64>()
+                    .map_err(|_| SyscallError::InvalidArgument)?;
+                u32::try_from(parsed).map_err(|_| SyscallError::InvalidArgument)?
+            };
+            candidate.max_tasks = new_max;
+        }
+        "cpu.shares" => {
+            let shares = trimmed
+                .parse::<u32>()
+                .map_err(|_| SyscallError::InvalidArgument)?;
+            if shares == 0
+                || !(crate::process::scheduler::silo_cpu::MIN_SHARES
+                    ..=crate::process::scheduler::silo_cpu::MAX_SHARES)
+                    .contains(&shares)
+            {
+                return Err(SyscallError::InvalidArgument);
+            }
+            candidate.cpu_shares = shares;
+        }
+        "cpu.max" => {
+            let mut tokens = trimmed.split_whitespace();
+            let first = tokens.next().ok_or(SyscallError::InvalidArgument)?;
+            let second = tokens.next();
+            if tokens.next().is_some() {
+                return Err(SyscallError::InvalidArgument);
+            }
+            let quota = if first == "max" {
+                0
+            } else {
+                let parsed = first
+                    .parse::<u64>()
+                    .map_err(|_| SyscallError::InvalidArgument)?;
+                if parsed == 0 {
+                    return Err(SyscallError::InvalidArgument);
+                }
+                parsed
+            };
+            let period = match second {
+                Some(text) => text
+                    .parse::<u64>()
+                    .map_err(|_| SyscallError::InvalidArgument)?,
+                None => {
+                    if quota != 0 {
+                        return Err(SyscallError::InvalidArgument);
+                    }
+                    if candidate.cpu_period_us == 0 {
+                        100_000
+                    } else {
+                        candidate.cpu_period_us
+                    }
+                }
+            };
+            candidate.cpu_quota_us = quota;
+            candidate.cpu_period_us = period;
+        }
+        _ => return Err(SyscallError::InvalidArgument),
+    }
+    candidate.validate()?;
+    let parent = silo.cgroup_tree.effective_parent_limits(&node_path)?;
+    match control {
+        "memory.max" => {
+            if parent.mem_max != 0
+                && (candidate.mem_max == 0 || candidate.mem_max > parent.mem_max)
+            {
+                candidate.mem_max = parent.mem_max;
+            }
+        }
+        "pids.max" => {
+            if parent.max_tasks != 0
+                && (candidate.max_tasks == 0 || candidate.max_tasks > parent.max_tasks)
+            {
+                candidate.max_tasks = parent.max_tasks;
+            }
+        }
+        "cpu.shares" => {
+            if parent.cpu_shares != 0 && candidate.cpu_shares > parent.cpu_shares {
+                candidate.cpu_shares = parent.cpu_shares;
+            }
+        }
+        "cpu.max" => {
+            if parent.cpu_quota_us != 0 && parent.cpu_period_us != 0 {
+                let too_wide = candidate.cpu_quota_us == 0
+                    || (candidate.cpu_quota_us as u128) * (parent.cpu_period_us as u128)
+                        > (parent.cpu_quota_us as u128) * (candidate.cpu_period_us as u128);
+                if too_wide {
+                    candidate.cpu_quota_us = parent.cpu_quota_us;
+                    candidate.cpu_period_us = parent.cpu_period_us;
+                }
+            }
+        }
+        _ => {}
+    }
+    candidate.validate()?;
+    if candidate.mem_max != 0 && silo.config.mem_min > candidate.mem_max {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let controllers = silo.cgroup_tree.controllers(&node_path)?;
+    if candidate.controllers_used() & !controllers != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let previous = silo.cgroup_tree.node_limits(&node_path)?;
+    silo.cgroup_tree.set_limits(&node_path, candidate)?;
+    if let Err(err) = silo.memory_account.set_max(candidate.mem_max) {
+        let _ = silo.cgroup_tree.set_limits(&node_path, previous);
+        return Err(err);
+    }
+    let effective = silo.cgroup_tree.effective_limits(&node_path)?;
+    if effective.mem_max != 0 && silo.config.mem_min > effective.mem_max {
+        let _ = silo.cgroup_tree.set_limits(&node_path, previous);
+        let _ = silo.memory_account.set_max(silo.config.mem_max);
+        return Err(SyscallError::InvalidArgument);
+    }
+    silo.config.mem_max = effective.mem_max;
+    silo.config.max_tasks = effective.max_tasks;
+    silo.config.cpu_shares = effective.cpu_shares;
+    silo.config.cpu_quota_us = effective.cpu_quota_us;
+    silo.config.cpu_period_us = effective.cpu_period_us;
+    crate::audit::log(
+        crate::audit::AuditCategory::Security,
+        0,
+        silo_id,
+        alloc::format!("cgroupfs {}={}", control, trimmed),
+    );
+    Ok(())
+}
+
 /// `/proc/<pid>/cgroup` path relative to the task's cgroup namespace root.
 pub fn cgroup_path_for_task(task_id: TaskId) -> String {
     let mgr = SILO_MANAGER.lock();
@@ -4563,6 +4740,16 @@ pub fn test_attach_task_time_namespace(
     silo.gid_map = gid_map.to_vec();
     let mut cgroup_tree = cgroup::CgroupTree::new();
     cgroup_tree.ensure_path("/parent/child")?;
+    cgroup_tree.set_limits(
+        "/parent",
+        cgroup::CgroupLimits {
+            mem_max: 128 * 1024 * 1024,
+            cpu_shares: 512,
+            cpu_quota_us: 80_000,
+            cpu_period_us: 100_000,
+            max_tasks: 32,
+        },
+    )?;
     cgroup_tree.set_limits(
         "/parent/child",
         cgroup::CgroupLimits {
