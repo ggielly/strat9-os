@@ -1,37 +1,31 @@
 # Linux ABI & OCI Bundles
 
-Strat9-OS can run unmodified Linux x86_64 ELF binaries through an opt-in
-**Linux syscall personality** and boot OCI bundles as silos.
+Strat9-OS runs unmodified Linux x86_64 ELF binaries through an opt-in
+**Linux syscall personality** and launches OCI bundles as silos.
 
 ## Kernel personality
 
-The process structure carries a [`ProcessAbi`](../workspace/kernel/src/process/process.rs)
-value:
+`Process` carries a `ProcessAbi` value:
 
 | ABI | Syscall numbers | Wire formats |
 |-----|-----------------|--------------|
 | `Native` (default) | Strat9 blocks 0–999 | Strat9 `FileStat`, `DirentHeader`, ... |
-| `Linux` | Linux x86_64 `__NR_*` | Linux `struct stat`, `utsname`, `dirent64`, ... |
+| `Linux` | Linux x86_64 `__NR_*` | Linux `struct stat`, `utsname`, `dirent64`, `sockaddr_in`, ... |
 
-Switching is explicit and one-way:
+Selection is explicit and one-way:
 
-- `SYS_PROC_SET_ABI` (313) with `PROC_ABI_LINUX` (1) selects the Linux ABI for
-  a single-threaded native process. `PROC_ABI_NATIVE` (0) is only accepted
-  when the process is already native.
-- `SILO_FLAG_LINUX_ABI` (`1 << 5`) in `SiloConfig::flags` makes every task
-  started in that silo Linux-ABI. `strate-init` sets it from
-  `linux_abi = true` on a `[[silos]]` entry; the OCI path sets it
-  automatically.
-- The personality is inherited by `fork(2)` and preserved by `execve(2)`.
+- `SYS_PROC_SET_ABI` (313) with `PROC_ABI_LINUX` (1) switches a single-threaded
+  native process; `PROC_ABI_NATIVE` (0) is only accepted when already native.
+- `SILO_FLAG_LINUX_ABI` (`1 << 5`) makes every task started in a silo
+  Linux-ABI. `strate-init` sets it from `linux_abi = true` or from an OCI
+  bundle.
+- The personality is inherited by `fork` and preserved by `execve`.
 
-`__strat9_syscall_dispatch` checks the current process before matching
-numbers and routes Linux processes to `kernel/src/syscall/linux.rs`. There is
-no fallback between number spaces: Linux `read(2)` is 0, which is
-`SYS_NULL` on Strat9, and the reverse would be worse than `ENOSYS`.
-
-Handlers translate onto the existing Strat9 primitives, so silo path policy
-(`enforce_path_for_current_task`), capability checks, memory accounting and
-the VFS scheme stack keep applying.
+`__strat9_syscall_dispatch` checks the current process before matching numbers
+and routes Linux processes to `kernel/src/syscall/linux.rs`. There is no
+fallback between number spaces (`read(2)` is 0, `SYS_NULL` on Strat9).
+Handlers translate onto existing Strat9 primitives, so silo path policy,
+capabilities, memory accounting and VFS schemes keep applying.
 
 ### Implemented syscalls
 
@@ -42,19 +36,6 @@ File and metadata: `read`, `write`, `open`, `openat`, `close`, `lseek`,
 `access`, `faccessat`, `faccessat2`, `utimensat`, `truncate`, `ftruncate`,
 `fcntl`, `fsync`, `fdatasync`, `dup`, `dup2`, `dup3`, `pipe`, `pipe2`, `poll`,
 `ppoll`, `ioctl` (returns `ENOTTY`), `flock`.
-
-Sockets (AF_INET, over the `/net` VFS scheme): `socket`, `bind`, `connect`,
-`listen`, `accept`, `accept4`, `sendto`, `recvfrom`, `getsockname`,
-`getpeername`, `setsockopt`, `getsockopt`, `shutdown`. A Linux socket fd is a
-normal process fd reserved with a `/dev/null` placeholder plus a slot in the
-per-process `LinuxSocketTable`; read/write/close/dup/fcntl/poll inspect that
-table first. TCP connect opens `/net/tcp/connect/<ip>/<port>[/<local_port>]`;
-TCP listen opens `/net/tcp/accept/<port>`, accept reads the 8-byte fid and
-opens `/net/tcp/adopt/<fid>`; UDP uses `/net/udp/bind/<port>`,
-`/net/udp/connect/<ip>/<port>` and ephemeral `/net/udp/send/<ip>/<port>`.
-Paths are checked with the same silo unveil policy as `/net` access.
-Not covered: `socketpair`/`AF_UNIX`, `sendmsg`/`recvmsg`, `epoll`, and
-non-blocking accept pools beyond immediate `EAGAIN`/yield retry.
 
 Memory: `mmap` (anonymous and file-backed `MAP_PRIVATE`), `munmap`,
 `mprotect`, `brk`, `mremap`, `madvise` (no-op).
@@ -69,48 +50,90 @@ Process and signals: `fork`, `vfork`, `clone` (without `CLONE_VM`), `execve`,
 `get_robust_list`, `futex` (wait/wake), `sched_yield`, `nanosleep`,
 `clock_gettime`, `clock_getres`, `clock_nanosleep`, `gettimeofday`,
 `getrandom`, `prctl` (no-op), `personality` (no-op), `getrlimit`,
-`setrlimit`.
+`setrlimit`, `prlimit64` (read-only), `time`, `sched_getaffinity`,
+`sched_setaffinity`.
+
+Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream), `bind`, `connect`,
+`listen`, `accept`, `accept4`, `sendto`, `recvfrom`, `socketpair` (AF_UNIX
+stream, pipe-backed), `sendmsg`, `recvmsg`, `getsockname`, `getpeername`,
+`setsockopt`, `getsockopt`, `shutdown`, `epoll_create`, `epoll_create1`,
+`epoll_ctl`, `epoll_wait`, `epoll_pwait`, `epoll_pwait2`.
+
+- Each socket fd is a normal process fd reserved by a `/dev/null` placeholder
+  plus a slot in the per-process `LinuxSocketTable`.
+  `read`/`write`/`readv`/`writev`/`close`/`dup`/`dup2`/`dup3`/`fcntl`/`poll`/
+  `epoll`/`fstat` check that table first.
+- TCP connect opens `/net/tcp/connect/<ip>/<port>[/<local_port>]`; TCP listen
+  opens `/net/tcp/accept/<port>`; accept reads the 8-byte fid and opens
+  `/net/tcp/adopt/<fid>`. UDP uses `/net/udp/bind/<port>`,
+  `/net/udp/connect/<ip>/<port>` and ephemeral `/net/udp/send/<ip>/<port>`
+  (read on a bound UDP handle strips the 19-byte datagram header).
+- `sendmsg`/`recvmsg` coalesce/scatter iovecs and honour `msg_name`; control
+  data (SCM_RIGHTS) is ignored.
+- `socketpair(AF_UNIX, SOCK_STREAM)` uses two in-memory directional buffers
+  stored in the two slots (no VFS fds beyond the fd placeholders).
+- `/net` paths go through the silo unveil policy. `poll` and epoll report
+  socket readiness optimistically; `epoll_wait` returns immediately (0 when
+  nothing is ready) and ignores timeouts.
 
 ### Not covered yet
 
-- **Socket subset** above (no `socketpair`/`AF_UNIX`, `sendmsg`/`recvmsg`,
-  `epoll`); `poll` reports socket readiness optimistically.
-- **Threads via `clone(CLONE_VM)`** return `ENOSYS`; `clone3` is refused so
-  libc falls back to `clone` where applicable. Single-threaded programs work.
-- **Container isolation** is a per-silo **rootfs prefix** only: absolute
-  paths are translated under the silo rootfs before the silo unveil policy is
-  checked, and `PT_INTERP` is resolved inside that rootfs. Per-silo UTS
-  nodename/domainname and the spec's `uid`/`gid` are applied to the launched
-  task (`uname` reports them). Bind mounts whose source is an absolute path
-  are applied as per-silo prefix redirections with read-only enforcement;
-  `tmpfs`/`proc` style mounts without a host source are skipped, and full
-  namespaces, cgroups and seccomp are not enforced yet. The `namespaces`
-  list is carried in `SiloSpec` without being applied.
-- **Dynamic linking** works when the interpreter is present under the silo
-  rootfs (`/lib/...`); static Linux binaries run without one.
-- `io_uring`, `rseq`, `statx`, `clone3`, `openat2`, `waitid`, `getcpu` and
-  the rest of the table return `ENOSYS`.
+- **Sockets**: `sendmmsg`/`recvmmsg`, SCM_RIGHTS, `AF_UNIX` pathname
+  bind/connect and blocking `epoll_wait` timeouts. `connect` waits up to 5s
+  for ESTABLISHED via `/net/tcp/connections` when that info file is available
+  (and returns `ECONNREFUSED` on CLOSED); without it it returns after the
+  connect handle opens. `accept` fills the peer address from the same listing
+  when available.
+- **Threads**: `clone(CLONE_VM)` returns `ENOSYS`; `clone3` is refused so libc
+  falls back to `clone` where applicable. Single-threaded programs work.
+- **Namespaces**: `linux.namespaces` entry `pid` enables per-silo local PIDs
+  from 1; `getpid`/`gettid`/`getppid`/`fork`/`wait4`/`kill`/`tkill`/`tgkill`
+  and process-group calls translate between local and global IDs. Group and
+  broadcast signals are refused inside a PID namespace. Network, IPC, user and
+  cgroup namespaces, cgroups and seccomp are not enforced; other namespace
+  names are carried without further effect.
+- **`io_uring`, `rseq`, `statx`, `openat2`, `waitid`, `getcpu`** and the rest
+  of the table return `ENOSYS`.
+
+## Container namespace (per silo)
+
+`SiloLaunch` (144 bytes, `SYS_SILO_SET_LAUNCH` = 815) configures:
+
+| Field | Effect |
+|---|---|
+| `argv_ptr`/`argv_len`, `env_ptr`/`env_len` | initial `argc/argv/envp` stack (NUL-separated buffers) |
+| `cwd_ptr`/`cwd_len` | initial container-visible working directory |
+| `root_ptr`/`root_len` | per-silo rootfs prefix |
+| `root_flags` | bit 0 = rootfs read-only (writes under the rootfs are refused) |
+| `hostname_ptr`/`hostname_len`, `domainname_ptr`/`domainname_len` | per-silo UTS names (`uname`) |
+| `uid`, `gid` | task credentials applied at start |
+| `namespace_flags` | bit 0 = PID namespace (`SiloLaunch::NS_FLAG_PID`) |
+| `mounts_ptr`/`mounts_count` | up to 32 `SiloMountDesc { dest_ptr, dest_len, src_ptr, src_len, flags }` (40 bytes each) |
+
+Mount flags: bit 0 `FLAG_READ_ONLY`, bit 1 `FLAG_TMPFS`.
+Longest-prefix destination matching applies bind mounts over the rootfs; a
+read-only mount refuses writes; `..` and dirfd-relative resolves cannot escape
+the rootfs or mount sources. `FLAG_TMPFS` creates a private `RamfsScheme`
+mount backed by a hidden host prefix (`/.silo-mounts/<sid>-<seq>`) unmounted
+on reconfiguration/destroy. `proc`/`sysfs` mounts map to the host `/proc` and
+`/sys` schemes.
+
+`PT_INTERP` is resolved inside the silo rootfs for silo starts and `execve`.
 
 ## Running an OCI bundle
 
-`workspace/components/oci-bundle` is a dependency-free `no_std` + `alloc`
-crate that parses the OCI runtime `config.json` subset and compiles it into a
-validated `SiloSpec`:
+`workspace/components/oci-bundle` parses the OCI `config.json` subset and
+compiles a validated `SiloSpec`:
 
-- JSON subset parser with the full string escape/surrogate set and a nesting
-  cap (`json.rs`).
-- OCI spec extraction: `process.args/env/cwd/user`, `root.path/readonly`,
-  `hostname`, `domainname`, `mounts`, `linux.namespaces`, `annotations`
-  (`spec.rs`).
-- Compiler: normalises the bundle/rootfs/entrypoint/cwd/mount destinations,
-  rejects any path escaping the bundle or rootfs, validates the container
-  name and builds `SiloSpec` with `SILO_FLAG_LINUX_ABI`.
+- dependency-free JSON parser with escapes/surrogates and a depth cap;
+- `process.args/env/cwd/user`, `root.path/readonly`, `hostname`, `domainname`,
+  `mounts`, `linux.namespaces`, `annotations`;
+- path validation: bundle/rootfs/entrypoint/cwd/mount destinations normalised,
+  escapes rejected, container name validated, `SILO_FLAG_LINUX_ABI` set.
 
 Host tests: `cargo test -p oci-bundle --target x86_64-unknown-linux-gnu`.
 
 ### Boot-time bundles
-
-Add to the boot configuration (`silo.toml`):
 
 ```toml
 [[silos]]
@@ -120,49 +143,27 @@ mode = "004"
 oci_bundle = "/bundles/demo"
 ```
 
-`strate-init` reads `/bundles/demo/config.json`, compiles it with
-`oci-bundle`, forces `linux_abi = true`, pushes the plan's `argv`/`env`/`cwd`
-with `SYS_SILO_SET_LAUNCH` and starts the resolved entrypoint as the silo's
-`oci-container` strate. Unreadable or invalid bundles refuse the silo launch
-with a diagnostic.
+`strate-init` reads `/bundles/demo/config.json`, compiles it, forces
+`linux_abi = true`, pushes `argv`/`env`/`cwd`/rootfs/UTS/`uid`/`gid`/mounts/PID
+namespace flags through `SYS_SILO_SET_LAUNCH`, and starts the entrypoint as
+the silo's `oci-container` strate. Unreadable or invalid bundles refuse the
+silo launch with a diagnostic. `mounts` handling:
 
-`SYS_SILO_SET_LAUNCH` (815) takes a `SiloLaunch` ABI structure (128 bytes)
-pointing to NUL-separated `argv`/`env` buffers, optional `cwd`, `rootfs`,
-`hostname` and `domainname`, `uid`/`gid`, and an optional array of
-`SiloMountDesc { dest_ptr, dest_len, src_ptr, src_len, flags }` (40 bytes each,
-`FLAG_READ_ONLY` = bit 0). The kernel copies them into the silo record: the ELF
-loader builds the initial stack (`argc`/`argv`/`envp`/auxv), `PT_INTERP` is
-resolved inside `rootfs`, the VFS prefix-maps every absolute path of the
-silo's tasks under `rootfs` with longest-prefix bind mounts on top (and
-`..`/dirfd escapes or writes to read-only mounts refused), `uname` reports the
-silo UTS names, and the launched task gets the spec credentials.
+- absolute `source` → bind mount;
+- `type = "tmpfs"` → `FLAG_TMPFS` private ramfs;
+- `type = "proc"` / `"sysfs"` without absolute source → host `/proc` / `/sys`.
 
-The pure `linux_abi` / `oci_bundle` keys are validated by `init-config`
-(absolute bundle path, no `..`) and covered by its host tests.
-
-A plain Linux ELF can also be launched without an OCI bundle:
-
-```toml
-[[silos]]
-name = "linux-bin"
-family = "USR"
-mode = "004"
-linux_abi = true
-
-[[silos.strates]]
-name = "linux-bin"
-binary = "/bin/hello-linux"
-```
+A plain Linux ELF can also be launched with `linux_abi = true` on a silo and a
+normal `[[silos.strates]]` binary.
 
 ## Testing
 
-- Host wire-format tests (`struct stat`, `utsname`, `dirent64`, open/mmap
-  flag round-trips): `cargo test -p strat9-abi --target x86_64-unknown-linux-gnu --lib`
+- ABI wire tests (`stat`, `utsname`, `dirent64`, open/mmap flags, sockaddr_in,
+  `/net` path formatting, `SiloLaunch`/`SiloMountDesc` layouts):
+  `cargo test -p strat9-abi --target x86_64-unknown-linux-gnu`
 - OCI parser/compiler tests: `cargo test -p oci-bundle --target x86_64-unknown-linux-gnu`
-- `init-config` / `strate-init` flag and bundle-path tests:
-  `cargo test -p init-config -p strate-init --target x86_64-unknown-linux-gnu`
-- Kernel selftest (`linux-abi-test`): a Ring-3 task with
-  `ProcessAbi::Linux` runs a Linux-numbered program (`getpid`, `socket` +
-  `close` over the `/dev/null` placeholder slot, `brk`, `uname` checking the
-  `Linux` utsname bytes, `getuid`, `exit_group`). It runs in the selftest ISO
-  after `fork-test` and logs `[linux-abi-test] summary: PASS`.
+- init tests: `cargo test -p init-config -p strate-init --target x86_64-unknown-linux-gnu`
+- Kernel selftest (`linux-abi-test`): a Ring-3 task with `ProcessAbi::Linux`
+  runs `getpid`, `socket`+`close`, `brk`, `uname` (checking the `Linux`
+  utsname bytes), `getuid`, `exit_group`. It runs in the selftest ISO after
+  `fork-test` and logs `[linux-abi-test] summary: PASS`.

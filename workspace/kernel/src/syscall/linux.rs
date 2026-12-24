@@ -172,19 +172,22 @@ pub fn dispatch(frame: &mut SyscallFrame) -> Result<u64, SyscallError> {
         nr::ACCEPT | nr::ACCEPT4 => {
             super::linux_socket::sys_accept(a1, a2, a3, if nr == nr::ACCEPT4 { a4 } else { 0 })
         }
-        nr::SENDTO => {
-            super::linux_socket::sys_sendto(a1, a2, a3, a4, a5, a6 as u32)
-        }
-        nr::RECVFROM => {
-            super::linux_socket::sys_recvfrom(a1, a2, a3, a4, a5, a6)
-        }
+        nr::SENDTO => super::linux_socket::sys_sendto(a1, a2, a3, a4, a5, a6 as u32),
+        nr::RECVFROM => super::linux_socket::sys_recvfrom(a1, a2, a3, a4, a5, a6),
         nr::GETSOCKNAME => super::linux_socket::sys_getsockname(a1, a2, a3),
         nr::GETPEERNAME => super::linux_socket::sys_getpeername(a1, a2, a3),
-        nr::SETSOCKOPT => {
-            super::linux_socket::sys_setsockopt(a1, a2, a3, a4, a5 as u32)
-        }
+        nr::SETSOCKOPT => super::linux_socket::sys_setsockopt(a1, a2, a3, a4, a5 as u32),
         nr::GETSOCKOPT => super::linux_socket::sys_getsockopt(a1, a2, a3, a4, a5),
         nr::SHUTDOWN => super::linux_socket::sys_shutdown(a1, a2),
+        nr::SOCKETPAIR => super::linux_socket::sys_socketpair(a1, a2, a3, a4),
+        nr::SENDMSG => super::linux_socket::sys_sendmsg(a1, a2, a3),
+        nr::RECVMSG => super::linux_socket::sys_recvmsg(a1, a2, a3),
+        nr::EPOLL_CREATE => super::linux_socket::sys_epoll_create(a1),
+        nr::EPOLL_CREATE1 => super::linux_socket::sys_epoll_create1(a1),
+        nr::EPOLL_CTL => super::linux_socket::sys_epoll_ctl(a1, a2, a3, a4),
+        nr::EPOLL_WAIT => super::linux_socket::sys_epoll_wait(a1, a2, a3, a4),
+        nr::EPOLL_PWAIT => super::linux_socket::sys_epoll_pwait(a1, a2, a3, a4, a5, a6),
+        nr::EPOLL_PWAIT2 => super::linux_socket::sys_epoll_pwait2(a1, a2, a3, a4, a5, a6),
         nr::GETTIMEOFDAY => linux_gettimeofday(a1, a2),
 
         // ── Memory ───────────────────────────────────────────────────────
@@ -204,14 +207,14 @@ pub fn dispatch(frame: &mut SyscallFrame) -> Result<u64, SyscallError> {
         nr::MADVISE => Ok(0),
 
         // ── Process and threads ─────────────────────────────────────────
-        nr::GETPID => super::process::sys_getpid(),
-        nr::GETTID => super::process::sys_gettid(),
-        nr::GETPPID => super::process::sys_getppid(),
-        nr::GETPGRP => super::process::sys_getpgrp(),
-        nr::GETPGID => super::process::sys_getpgid(a1 as i64),
-        nr::SETPGID => super::process::sys_setpgid(a1 as i64, a2 as i64),
-        nr::SETSID => super::process::sys_setsid(),
-        nr::GETSID => super::process::sys_getsid(a1 as i64),
+        nr::GETPID => linux_getpid(),
+        nr::GETTID => linux_gettid(),
+        nr::GETPPID => linux_getppid(),
+        nr::GETPGRP => super::process::sys_getpgrp().map(localize_global_pid),
+        nr::GETPGID => linux_getpgid(a1 as i64),
+        nr::SETPGID => linux_setpgid(a1 as i64, a2 as i64),
+        nr::SETSID => super::process::sys_setsid().map(localize_global_pid),
+        nr::GETSID => linux_getsid(a1 as i64),
         nr::GETUID => super::process::sys_getuid(),
         nr::GETEUID => super::process::sys_geteuid(),
         nr::GETGID => super::process::sys_getgid(),
@@ -223,17 +226,15 @@ pub fn dispatch(frame: &mut SyscallFrame) -> Result<u64, SyscallError> {
         nr::SET_TID_ADDRESS => super::process::sys_set_tid_address(a1),
         nr::SET_ROBUST_LIST => super::robust_list::sys_set_robust_list(a1, a2 as usize),
         nr::GET_ROBUST_LIST => super::robust_list::sys_get_robust_list(a1 as i64, a2, a3),
-        nr::FORK | nr::VFORK => {
-            super::fork::sys_fork(&*frame).map(|result| result.child_pid as u64)
-        }
+        nr::FORK | nr::VFORK => linux_fork(frame),
         nr::CLONE => linux_clone(frame, a1, a2, a3, a4, a5),
         nr::CLONE3 => Err(SyscallError::NotImplemented),
         nr::EXECVE => super::exec::sys_execve(frame, a1, a2, a3),
         nr::EXIT | nr::EXIT_GROUP => crate::process::scheduler::exit_current_task(a1 as i32),
         nr::WAIT4 => linux_wait4(a1 as i64, a2, a3, a4),
-        nr::KILL => super::signal::sys_kill(a1 as i64, a2 as u32),
-        nr::TKILL => super::process::sys_tgkill(a1, a1, a2),
-        nr::TGKILL => super::process::sys_tgkill(a1, a2, a3),
+        nr::KILL => linux_kill(a1 as i64, a2 as u32),
+        nr::TKILL => linux_tkill(a1, a2),
+        nr::TGKILL => linux_tgkill(a1, a2, a3),
 
         // ── Signals ──────────────────────────────────────────────────────
         nr::RT_SIGACTION => {
@@ -497,6 +498,118 @@ fn linux_readv(fd: u32, iov_ptr: u64, iovcnt: u64) -> Result<u64, SyscallError> 
 
 // ── Process helpers ──────────────────────────────────────────────────────────
 
+/// True when the calling task belongs to a silo with a PID namespace.
+fn in_pid_namespace() -> bool {
+    crate::silo::local_pid_for_current_task().is_some()
+}
+
+/// Translate a container-local PID to the kernel-global PID (identity when
+/// the current silo has no PID namespace).
+fn translate_local_pid(pid: u64) -> Result<u64, SyscallError> {
+    if pid == 0 {
+        return Ok(0);
+    }
+    let local = u32::try_from(pid).map_err(|_| SyscallError::InvalidArgument)?;
+    crate::silo::global_pid_for_local_pid(local)
+        .map(|global| global as u64)
+        .ok_or(SyscallError::NoSuchProcess)
+}
+
+/// Translate a kernel-global PID back to the current silo's local PID.
+fn localize_global_pid(global: u64) -> u64 {
+    let Ok(pid) = u32::try_from(global) else {
+        return global;
+    };
+    crate::silo::local_pid_for_global_pid(pid)
+        .map(|local| local as u64)
+        .unwrap_or(global)
+}
+
+fn linux_getpid() -> Result<u64, SyscallError> {
+    if let Some(local) = crate::silo::local_pid_for_current_task() {
+        Ok(local as u64)
+    } else {
+        super::process::sys_getpid()
+    }
+}
+
+fn linux_gettid() -> Result<u64, SyscallError> {
+    if let Some(local) = crate::silo::local_pid_for_current_task() {
+        Ok(local as u64)
+    } else {
+        super::process::sys_gettid()
+    }
+}
+
+fn linux_getppid() -> Result<u64, SyscallError> {
+    if crate::silo::local_pid_for_current_task().is_some() {
+        Ok(crate::silo::local_ppid_for_current_task().unwrap_or(0) as u64)
+    } else {
+        super::process::sys_getppid()
+    }
+}
+
+fn linux_getpgid(pid: i64) -> Result<u64, SyscallError> {
+    let pid = if pid > 0 {
+        translate_local_pid(pid as u64)? as i64
+    } else {
+        pid
+    };
+    super::process::sys_getpgid(pid).map(localize_global_pid)
+}
+
+fn linux_setpgid(pid: i64, pgid: i64) -> Result<u64, SyscallError> {
+    let pid = if pid > 0 {
+        translate_local_pid(pid as u64)? as i64
+    } else {
+        pid
+    };
+    let pgid = if pgid > 0 {
+        translate_local_pid(pgid as u64)? as i64
+    } else {
+        pgid
+    };
+    super::process::sys_setpgid(pid, pgid)
+}
+
+fn linux_getsid(pid: i64) -> Result<u64, SyscallError> {
+    let pid = if pid > 0 {
+        translate_local_pid(pid as u64)? as i64
+    } else {
+        pid
+    };
+    super::process::sys_getsid(pid).map(localize_global_pid)
+}
+
+fn linux_fork(frame: &SyscallFrame) -> Result<u64, SyscallError> {
+    let result = super::fork::sys_fork(frame)?;
+    Ok(localize_global_pid(result.child_pid as u64))
+}
+
+fn linux_kill(pid: i64, signal: u32) -> Result<u64, SyscallError> {
+    if pid > 0 {
+        let global =
+            translate_local_pid(pid as u64).map_err(|_| SyscallError::NoSuchProcess)? as i64;
+        super::signal::sys_kill(global, signal)
+    } else if in_pid_namespace() {
+        // Group/broadcast signals are not translated across PID namespaces.
+        Err(SyscallError::PermissionDenied)
+    } else {
+        super::signal::sys_kill(pid, signal)
+    }
+}
+
+fn linux_tkill(tid: u64, signal: u64) -> Result<u64, SyscallError> {
+    let global = translate_local_pid(tid).map_err(|_| SyscallError::NoSuchProcess)?;
+    super::process::sys_tgkill(global, global, signal)
+}
+
+fn linux_tgkill(tgid: u64, tid: u64, signal: u64) -> Result<u64, SyscallError> {
+    let global_tgid = translate_local_pid(tgid).map_err(|_| SyscallError::NoSuchProcess)?;
+    let global_tid = translate_local_pid(tid).map_err(|_| SyscallError::NoSuchProcess)?;
+    super::process::sys_tgkill(global_tgid, global_tid, signal)
+}
+
 fn linux_uname(uts_ptr: u64) -> Result<u64, SyscallError> {
     let (hostname, domainname) = crate::silo::uts_for_current_task().unwrap_or_default();
     let host: &[u8] = if hostname.is_empty() {
@@ -509,14 +622,7 @@ fn linux_uname(uts_ptr: u64) -> Result<u64, SyscallError> {
     } else {
         domainname.as_bytes()
     };
-    let uts = LinuxUtsName::new(
-        b"Linux",
-        host,
-        b"0.1.0",
-        b"Strat9-OS",
-        b"x86_64",
-        domain,
-    );
+    let uts = LinuxUtsName::new(b"Linux", host, b"0.1.0", b"Strat9-OS", b"x86_64", domain);
     UserSliceWrite::new(uts_ptr, strat9_abi::linux::LINUX_UTSNAME_SIZE)?
         .copy_from(uts.wire_bytes());
     Ok(0)
@@ -537,7 +643,7 @@ fn linux_clone(
     if flags & CLONE_VM != 0 {
         return Err(SyscallError::NotImplemented);
     }
-    super::fork::sys_fork(&*frame).map(|result| result.child_pid as u64)
+    linux_fork(frame)
 }
 
 fn linux_wait4(
@@ -546,7 +652,13 @@ fn linux_wait4(
     options: u64,
     rusage_ptr: u64,
 ) -> Result<u64, SyscallError> {
-    let result = super::wait::sys_waitpid(pid, status_ptr, options as u32)?;
+    let wait_pid = if pid > 0 {
+        translate_local_pid(pid as u64).map_err(|_| SyscallError::NoChildren)? as i64
+    } else {
+        pid
+    };
+    let result = super::wait::sys_waitpid(wait_pid, status_ptr, options as u32)?;
+    let result = localize_global_pid(result);
     if rusage_ptr != 0 {
         // Linux `struct rusage` is 144 bytes on x86_64; no fields are tracked
         // yet, so report an empty usage record rather than failing the wait.

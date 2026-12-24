@@ -139,6 +139,10 @@ pub struct SiloLaunch {
     pub mounts_ptr: u64,
     /// Number of mount descriptors in the array.
     pub mounts_count: u64,
+    /// Rootfs flags; bit 0 marks the silo rootfs read-only.
+    pub root_flags: u64,
+    /// Namespace flags; bit 0 enables a per-silo PID namespace.
+    pub namespace_flags: u64,
 }
 
 /// One bind mount requested for a silo through `SYS_SILO_SET_LAUNCH`.
@@ -155,11 +159,18 @@ pub struct SiloMountDesc {
     pub flags: u64,
 }
 
+impl SiloLaunch {
+    /// `namespace_flags` bit: allocate per-silo local PIDs starting at 1.
+    pub const NS_FLAG_PID: u64 = 1;
+}
+
 impl SiloMountDesc {
     /// Size of one mount descriptor.
     pub const SIZE: usize = core::mem::size_of::<Self>();
     /// `flags` bit: writes under this mount are refused.
     pub const FLAG_READ_ONLY: u64 = 1;
+    /// `flags` bit: create a private memory-backed tmpfs for the mount.
+    pub const FLAG_TMPFS: u64 = 1 << 1;
 }
 
 impl SiloLaunch {

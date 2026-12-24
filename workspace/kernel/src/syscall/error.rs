@@ -100,6 +100,8 @@ pub enum SyscallError {
     NotASocket = -88,
     #[error("Transport endpoint is not connected")]
     NotConnected = -107,
+    #[error("Connection refused")]
+    ConnectionRefused = -111,
 }
 
 impl SyscallError {
@@ -157,6 +159,7 @@ impl SyscallError {
             SyscallError::TooManyFiles => "EMFILE",
             SyscallError::NotASocket => "ENOTSOCK",
             SyscallError::NotConnected => "ENOTCONN",
+            SyscallError::ConnectionRefused => "ECONNREFUSED",
         }
     }
 }

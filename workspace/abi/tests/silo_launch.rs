@@ -8,7 +8,7 @@ use strat9_abi::{
 
 #[test]
 fn silo_launch_wire_layout_is_stable() {
-    assert_eq!(core::mem::size_of::<SiloLaunch>(), 128);
+    assert_eq!(core::mem::size_of::<SiloLaunch>(), 144);
     assert_eq!(core::mem::offset_of!(SiloLaunch, argv_ptr), 0);
     assert_eq!(core::mem::offset_of!(SiloLaunch, argv_len), 8);
     assert_eq!(core::mem::offset_of!(SiloLaunch, env_ptr), 16);
@@ -25,6 +25,8 @@ fn silo_launch_wire_layout_is_stable() {
     assert_eq!(core::mem::offset_of!(SiloLaunch, gid), 104);
     assert_eq!(core::mem::offset_of!(SiloLaunch, mounts_ptr), 112);
     assert_eq!(core::mem::offset_of!(SiloLaunch, mounts_count), 120);
+    assert_eq!(core::mem::offset_of!(SiloLaunch, root_flags), 128);
+    assert_eq!(core::mem::offset_of!(SiloLaunch, namespace_flags), 136);
 }
 
 #[test]

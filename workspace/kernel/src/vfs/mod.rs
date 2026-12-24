@@ -260,6 +260,9 @@ fn resolve_visible_and_host(
         let host = host_path_for_mount(&visible, mount);
         return Ok((visible, host));
     }
+    if want_write && namespace.root_readonly && namespace.rootfs.is_some() {
+        return Err(SyscallError::AccessDenied);
+    }
     let host = match namespace.rootfs.as_deref() {
         Some(root) => normalize_path(&host_path_for_visible(&visible, root)),
         None => visible.clone(),
@@ -277,26 +280,29 @@ fn resolve_from_dirfd(
     let host = resolve_path(raw, dir_file.path());
     let namespace = current_namespace();
     let restricted = namespace.rootfs.is_some() || !namespace.mounts.is_empty();
-    let mut allowed = !restricted;
-    let mut read_only = false;
-    if let Some(root) = namespace.rootfs.as_deref() {
-        if is_within_root(&host, root) {
-            allowed = true;
-        }
-    }
-    for mount in &namespace.mounts {
-        if is_within_root(&host, &mount.source) {
-            allowed = true;
-            if mount.read_only {
-                read_only = true;
-            }
-        }
-    }
+    let under_root = namespace
+        .rootfs
+        .as_deref()
+        .map(|root| is_within_root(&host, root))
+        .unwrap_or(false);
+    let best_mount = namespace
+        .mounts
+        .iter()
+        .filter(|mount| is_within_root(&host, &mount.source))
+        .max_by_key(|mount| mount.source.len());
+    let under_mount = best_mount.is_some();
+    let allowed = !restricted || under_root || under_mount;
     if !allowed {
         return Err(SyscallError::AccessDenied);
     }
-    if want_write && read_only {
-        return Err(SyscallError::AccessDenied);
+    if want_write {
+        if let Some(mount) = best_mount {
+            if mount.read_only {
+                return Err(SyscallError::AccessDenied);
+            }
+        } else if under_root && namespace.root_readonly {
+            return Err(SyscallError::AccessDenied);
+        }
     }
     Ok(host)
 }

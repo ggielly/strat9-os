@@ -908,6 +908,7 @@ pub struct SiloMount {
 #[derive(Clone, Debug, Default)]
 pub struct SiloNamespace {
     pub rootfs: Option<String>,
+    pub root_readonly: bool,
     pub mounts: Vec<SiloMount>,
 }
 
@@ -935,6 +936,13 @@ struct Silo {
     rootfs: Option<String>,
     /// Bind mounts applied inside the silo rootfs namespace.
     mounts: Vec<SiloMount>,
+    /// Hidden host VFS mounts that back per-silo tmpfs mounts.
+    tmpfs_mounts: Vec<String>,
+    /// True when writes under the rootfs prefix are refused.
+    root_readonly: bool,
+    /// Per-silo PID namespace (local PIDs start at 1).
+    pid_namespace: bool,
+    ns_pids: Vec<(u32, TaskId)>,
     /// Per-silo UTS nodename/domainname (partial UTS namespace).
     hostname: Option<String>,
     domainname: Option<String>,
@@ -1081,6 +1089,23 @@ impl Silo {
     fn clear_grants(&mut self) {
         self.grants.clear();
     }
+
+    /// Allocate the lowest free local PID for `task` when the silo has a
+    /// PID namespace; returns `None` otherwise.
+    fn assign_ns_pid(&mut self, task: TaskId) -> Option<u32> {
+        if !self.pid_namespace {
+            return None;
+        }
+        let mut candidate = 1u32;
+        while self.ns_pids.iter().any(|(pid, _)| *pid == candidate) {
+            candidate = candidate.saturating_add(1);
+            if candidate == 0 {
+                return None;
+            }
+        }
+        self.ns_pids.push((candidate, task));
+        Some(candidate)
+    }
 }
 
 impl SiloManager {
@@ -1141,6 +1166,10 @@ impl SiloManager {
             launch_cwd: None,
             rootfs: None,
             mounts: Vec::new(),
+            tmpfs_mounts: Vec::new(),
+            root_readonly: false,
+            pid_namespace: false,
+            ns_pids: Vec::new(),
             hostname: None,
             domainname: None,
             launch_uid: 0,
@@ -1895,6 +1924,76 @@ pub fn try_silo_id_for_task(task: &Task) -> Option<u32> {
     }
 }
 
+/// Local PID of `task` when its silo has a PID namespace.
+pub fn local_pid_for_task(task_id: TaskId) -> Option<u32> {
+    let mgr = SILO_MANAGER.lock();
+    let silo_id = mgr.silo_for_task(task_id)?;
+    let silo = mgr.get(silo_id).ok()?;
+    if !silo.pid_namespace {
+        return None;
+    }
+    silo.ns_pids
+        .iter()
+        .find(|(_, tid)| *tid == task_id)
+        .map(|(pid, _)| *pid)
+}
+
+/// Local PID of the current task when its silo has a PID namespace.
+pub fn local_pid_for_current_task() -> Option<u32> {
+    let task = current_task_clone()?;
+    local_pid_for_task(task.id)
+}
+
+/// Local PID for a global PID in the current task's PID namespace.
+pub fn local_pid_for_global_pid(global_pid: crate::process::Pid) -> Option<u32> {
+    let task_id = crate::process::get_task_id_by_pid(global_pid)?;
+    local_pid_for_task(task_id)
+}
+
+/// Translate a local PID in the current task's silo back to its global PID.
+pub fn global_pid_for_local_pid(local_pid: crate::process::Pid) -> Option<crate::process::Pid> {
+    let Some(task) = current_task_clone() else {
+        return Some(local_pid);
+    };
+    let mgr = SILO_MANAGER.lock();
+    let Some(silo_id) = mgr.silo_for_task(task.id) else {
+        return Some(local_pid);
+    };
+    let Ok(silo) = mgr.get(silo_id) else {
+        return Some(local_pid);
+    };
+    if !silo.pid_namespace {
+        return Some(local_pid);
+    }
+    let task_id = silo
+        .ns_pids
+        .iter()
+        .find(|(pid, _)| *pid == local_pid)
+        .map(|(_, tid)| *tid)?;
+    crate::process::get_task_by_id(task_id).map(|task| task.pid)
+}
+
+/// Local parent PID of the current task in its PID namespace (0 when the
+/// parent is outside the silo, e.g. for container PID 1).
+pub fn local_ppid_for_current_task() -> Option<u32> {
+    let task = current_task_clone()?;
+    let local = local_pid_for_task(task.id)?;
+    if local == 0 {
+        return None;
+    }
+    let parent_id = crate::process::get_parent_id(task.id)?;
+    let mgr = SILO_MANAGER.lock();
+    let silo_id = mgr.silo_for_task(task.id)?;
+    let silo = mgr.get(silo_id).ok()?;
+    Some(
+        silo.ns_pids
+            .iter()
+            .find(|(_, tid)| *tid == parent_id)
+            .map(|(pid, _)| *pid)
+            .unwrap_or(0),
+    )
+}
+
 /// Full path namespace (rootfs + bind mounts) of the current task's silo.
 pub fn namespace_for_current_task() -> SiloNamespace {
     let Some(task) = current_task_clone() else {
@@ -1909,6 +2008,7 @@ pub fn namespace_for_current_task() -> SiloNamespace {
     };
     SiloNamespace {
         rootfs: silo.rootfs.clone(),
+        root_readonly: silo.root_readonly,
         mounts: silo.mounts.clone(),
     }
 }
@@ -2058,6 +2158,10 @@ pub fn kernel_spawn_strate(
             launch_cwd: None,
             rootfs: None,
             mounts: Vec::new(),
+            tmpfs_mounts: Vec::new(),
+            root_readonly: false,
+            pid_namespace: false,
+            ns_pids: Vec::new(),
             hostname: None,
             domainname: None,
             launch_uid: 0,
@@ -2147,6 +2251,7 @@ pub fn kernel_spawn_strate(
         silo.tasks
             .push(task_id)
             .map_err(|_| SyscallError::QueueFull)?;
+        silo.assign_ns_pid(task_id);
         silo.state = SiloState::Running;
         let fpu_xcr0 = unsafe { (*task.fpu_state.get()).xcr0_mask };
         let effective_xcr0 = (silo.config.xcr0_mask & fpu_xcr0) | 0x3;
@@ -2232,7 +2337,7 @@ pub fn kernel_destroy_silo(selector: &str) -> Result<u32, SyscallError> {
 /// between a selector/handle lookup and this call can only make it fail with
 /// `NotFound` or `InvalidArgument`, never destroy a running silo.
 fn destroy_quiescent_silo(silo_id: u32) -> Result<u32, SyscallError> {
-    let module_id = {
+    let (module_id, tmpfs_mounts) = {
         let mut mgr = SILO_MANAGER.lock();
         let module_id = {
             let silo = mgr.get(silo_id)?;
@@ -2246,12 +2351,19 @@ fn destroy_quiescent_silo(silo_id: u32) -> Result<u32, SyscallError> {
             }
             silo.module_id
         };
+        let tmpfs_mounts = mgr
+            .get(silo_id)
+            .map(|silo| silo.tmpfs_mounts.clone())
+            .unwrap_or_default();
         let _ = mgr.silos.remove(&silo_id);
         // SIDs are never reused: retiring the SID here (under the same lock)
         // ensures a stale raw-sid capability cannot alias a future silo.
         mgr.retired_sids.insert(silo_id);
-        module_id
+        (module_id, tmpfs_mounts)
     };
+    for prefix in tmpfs_mounts {
+        let _ = crate::vfs::unmount(&prefix);
+    }
     if let Some(module_id) = module_id {
         let mut registry = MODULE_REGISTRY.lock();
         let _ = registry.remove(module_id);
@@ -2335,6 +2447,10 @@ pub fn register_boot_strate_task(task_id: TaskId, label: &str) -> Result<u32, Sy
             launch_cwd: None,
             rootfs: None,
             mounts: Vec::new(),
+            tmpfs_mounts: Vec::new(),
+            root_readonly: false,
+            pid_namespace: false,
+            ns_pids: Vec::new(),
             hostname: None,
             domainname: None,
             launch_uid: 0,
@@ -2984,10 +3100,16 @@ fn normalize_mount_path(path: &str) -> Option<String> {
     Some(out)
 }
 
-fn read_launch_mounts(ptr: u64, count: u64) -> Result<Vec<SiloMount>, SyscallError> {
+static TMPFS_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn read_launch_mounts(
+    silo_id: u32,
+    ptr: u64,
+    count: u64,
+) -> Result<(Vec<SiloMount>, Vec<String>), SyscallError> {
     const MAX_MOUNTS: u64 = 32;
     if count == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     if ptr == 0 || count > MAX_MOUNTS {
         return Err(SyscallError::InvalidArgument);
@@ -2999,7 +3121,13 @@ fn read_launch_mounts(ptr: u64, count: u64) -> Result<Vec<SiloMount>, SyscallErr
     if raw.len() != byte_len {
         return Err(SyscallError::InvalidArgument);
     }
-    let mut mounts = Vec::new();
+    let mut mounts: Vec<SiloMount> = Vec::new();
+    let mut mounted_tmpfs: Vec<String> = Vec::new();
+    let cleanup = |mounted: &Vec<String>| {
+        for prefix in mounted {
+            let _ = crate::vfs::unmount(prefix);
+        }
+    };
     mounts
         .try_reserve(count as usize)
         .map_err(|_| SyscallError::OutOfMemory)?;
@@ -3018,24 +3146,76 @@ fn read_launch_mounts(ptr: u64, count: u64) -> Result<Vec<SiloMount>, SyscallErr
                 raw[start + 7],
             ])
         };
-        let dest_raw = read_launch_path(field(0), field(8))?
-            .ok_or(SyscallError::InvalidArgument)?;
-        let src_raw = read_launch_path(field(16), field(24))?
-            .ok_or(SyscallError::InvalidArgument)?;
         let flags = field(32);
-        if flags & !strat9_abi::data::SiloMountDesc::FLAG_READ_ONLY != 0 {
+        if flags
+            & !(strat9_abi::data::SiloMountDesc::FLAG_READ_ONLY
+                | strat9_abi::data::SiloMountDesc::FLAG_TMPFS)
+            != 0
+        {
+            cleanup(&mounted_tmpfs);
             return Err(SyscallError::InvalidArgument);
         }
-        let destination =
-            normalize_mount_path(&dest_raw).ok_or(SyscallError::InvalidArgument)?;
-        let source = normalize_mount_path(&src_raw).ok_or(SyscallError::InvalidArgument)?;
+        let dest_raw = match read_launch_path(field(0), field(8)) {
+            Ok(Some(path)) => path,
+            Ok(None) => {
+                cleanup(&mounted_tmpfs);
+                return Err(SyscallError::InvalidArgument);
+            }
+            Err(err) => {
+                cleanup(&mounted_tmpfs);
+                return Err(err);
+            }
+        };
+        let destination = match normalize_mount_path(&dest_raw) {
+            Some(path) => path,
+            None => {
+                cleanup(&mounted_tmpfs);
+                return Err(SyscallError::InvalidArgument);
+            }
+        };
+        let read_only = flags & strat9_abi::data::SiloMountDesc::FLAG_READ_ONLY != 0;
+        if flags & strat9_abi::data::SiloMountDesc::FLAG_TMPFS != 0 {
+            let seq = TMPFS_SEQ.fetch_add(1, Ordering::Relaxed);
+            let prefix = alloc::format!("/.silo-mounts/{}-{}", silo_id, seq);
+            let scheme: crate::vfs::DynScheme =
+                alloc::sync::Arc::new(crate::vfs::RamfsScheme::new());
+            if let Err(err) = crate::vfs::mount(&prefix, scheme, None) {
+                cleanup(&mounted_tmpfs);
+                return Err(err);
+            }
+            mounted_tmpfs.push(prefix.clone());
+            mounts.push(SiloMount {
+                destination,
+                source: prefix,
+                read_only,
+            });
+            continue;
+        }
+        let src_raw = match read_launch_path(field(16), field(24)) {
+            Ok(Some(path)) => path,
+            Ok(None) => {
+                cleanup(&mounted_tmpfs);
+                return Err(SyscallError::InvalidArgument);
+            }
+            Err(err) => {
+                cleanup(&mounted_tmpfs);
+                return Err(err);
+            }
+        };
+        let source = match normalize_mount_path(&src_raw) {
+            Some(path) => path,
+            None => {
+                cleanup(&mounted_tmpfs);
+                return Err(SyscallError::InvalidArgument);
+            }
+        };
         mounts.push(SiloMount {
             destination,
             source,
-            read_only: flags & strat9_abi::data::SiloMountDesc::FLAG_READ_ONLY != 0,
+            read_only,
         });
     }
-    Ok(mounts)
+    Ok((mounts, mounted_tmpfs))
 }
 
 /// SYS_SILO_SET_LAUNCH (815): configure argv/env/cwd for the next start.
@@ -3077,37 +3257,87 @@ pub fn sys_silo_set_launch(handle: u64, launch_ptr: u64) -> Result<u64, SyscallE
         u32::try_from(field(12)).map_err(|_| SyscallError::InvalidArgument)?;
     let launch_gid =
         u32::try_from(field(13)).map_err(|_| SyscallError::InvalidArgument)?;
-    let mounts = read_launch_mounts(field(14), field(15))?;
-
-    let mut mgr = SILO_MANAGER.lock();
-    let silo = mgr.get_mut(sid)?;
-    let editable = matches!(
-        silo.state,
-        SiloState::Created | SiloState::Ready | SiloState::Stopped | SiloState::Crashed
-    );
-    if !editable {
+    let root_flags = field(16);
+    if root_flags & !1 != 0 {
         return Err(SyscallError::InvalidArgument);
     }
-    if silo.sandboxed {
-        return Err(SyscallError::PermissionDenied);
+    let root_readonly = root_flags & 1 != 0;
+    let namespace_flags = field(17);
+    if namespace_flags & !strat9_abi::data::SiloLaunch::NS_FLAG_PID != 0 {
+        return Err(SyscallError::InvalidArgument);
     }
-    silo.launch_argv = argv;
-    silo.launch_env = env;
-    silo.launch_cwd = cwd;
-    silo.rootfs = rootfs;
-    silo.hostname = hostname;
-    silo.domainname = domainname;
-    silo.launch_uid = launch_uid;
-    silo.launch_gid = launch_gid;
-    silo.mounts = mounts;
-    mgr.push_event(SiloEvent {
-        silo_id: sid as u64,
-        kind: SiloEventKind::Updated,
-        _pad: 0,
-        data0: 0,
-        data1: 0,
-        tick: crate::process::scheduler::ticks(),
-    });
+    let pid_namespace = namespace_flags & strat9_abi::data::SiloLaunch::NS_FLAG_PID != 0;
+
+    // Validate the target before creating any tmpfs mounts.
+    {
+        let mgr = SILO_MANAGER.lock();
+        let silo = mgr.get(sid)?;
+        let editable = matches!(
+            silo.state,
+            SiloState::Created | SiloState::Ready | SiloState::Stopped | SiloState::Crashed
+        );
+        if !editable {
+            return Err(SyscallError::InvalidArgument);
+        }
+        if silo.sandboxed {
+            return Err(SyscallError::PermissionDenied);
+        }
+    }
+
+    let (mounts, tmpfs_mounts) = read_launch_mounts(sid, field(14), field(15))?;
+    let old_tmpfs = {
+        let mut mgr = SILO_MANAGER.lock();
+        let silo = match mgr.get_mut(sid) {
+            Ok(silo) => silo,
+            Err(err) => {
+                for prefix in &tmpfs_mounts {
+                    let _ = crate::vfs::unmount(prefix);
+                }
+                return Err(err);
+            }
+        };
+        let editable = matches!(
+            silo.state,
+            SiloState::Created | SiloState::Ready | SiloState::Stopped | SiloState::Crashed
+        );
+        if !editable || silo.sandboxed {
+            for prefix in &tmpfs_mounts {
+                let _ = crate::vfs::unmount(prefix);
+            }
+            return Err(if editable {
+                SyscallError::PermissionDenied
+            } else {
+                SyscallError::InvalidArgument
+            });
+        }
+        silo.launch_argv = argv;
+        silo.launch_env = env;
+        silo.launch_cwd = cwd;
+        silo.rootfs = rootfs;
+        silo.root_readonly = root_readonly;
+        silo.hostname = hostname;
+        silo.domainname = domainname;
+        silo.launch_uid = launch_uid;
+        silo.launch_gid = launch_gid;
+        silo.mounts = mounts;
+        silo.pid_namespace = pid_namespace;
+        silo.ns_pids.clear();
+        core::mem::replace(&mut silo.tmpfs_mounts, tmpfs_mounts)
+    };
+    {
+        let mut mgr = SILO_MANAGER.lock();
+        mgr.push_event(SiloEvent {
+            silo_id: sid as u64,
+            kind: SiloEventKind::Updated,
+            _pad: 0,
+            data0: 0,
+            data1: 0,
+            tick: crate::process::scheduler::ticks(),
+        });
+    }
+    for prefix in old_tmpfs {
+        let _ = crate::vfs::unmount(&prefix);
+    }
     Ok(0)
 }
 
@@ -3493,6 +3723,7 @@ pub fn on_task_terminated(task_id: TaskId) {
         if let Some(pos) = silo.tasks.iter().position(|tid| *tid == task_id) {
             silo.tasks.swap_remove(pos);
         }
+        silo.ns_pids.retain(|(_, tid)| *tid != task_id);
         if silo.tasks.is_empty() {
             match silo.state {
                 SiloState::Running
@@ -3603,6 +3834,7 @@ pub(crate) fn add_child_task_to_silo(parent: TaskId, child: Arc<Task>) -> Result
         silo.tasks
             .push(child.id)
             .map_err(|_| SyscallError::QueueFull)?;
+        silo.assign_ns_pid(child.id);
         mgr.map_task(child.id, sid);
         child.silo_id.store(sid, Ordering::Relaxed);
     }
