@@ -1201,62 +1201,38 @@ fn validate_task_context(task: &Arc<Task>) -> Result<(), &'static str> {
 #[allow(dead_code)]
 pub(crate) fn validate_scheduler_invariants() {
     let n = active_cpu_count();
-    let mut seen_current: alloc::collections::BTreeSet<TaskId> =
-        alloc::collections::BTreeSet::new();
-
-    // 1. Each CPU has at most one current_task; no task is current on two CPUs.
-    for cpu_idx in 0..crate::arch::percpu::MAX_CPUS {
-        if !cpu_is_online(cpu_idx) {
-            continue;
-        }
-        let guard = match LOCAL_SCHEDULERS[cpu_idx].try_lock() {
-            Some(g) => g,
-            None => return, // Lock contended, skip validation.
-        };
-        if let Some(ref cpu) = *guard {
-            if let Some(ref current) = cpu.current_task {
-                let tid = current.id;
-                if !Arc::ptr_eq(current, &cpu.idle_task) {
+    // Cross-CPU snapshots taken under independent `try_lock` acquisitions race
+    // with a running task exiting or being requeued/migrated between reads:
+    // a transient "zombie still current" or "task on two CPUs" is legal during
+    // a context switch. Validate only facts serialized by GLOBAL_SCHED_STATE.
+    let sched_guard = match GLOBAL_SCHED_STATE.try_lock() {
+        Some(g) => g,
+        None => return,
+    };
+    if let Some(ref sched) = *sched_guard {
+        // 1. task_cpu entries must reference a live runnable task on an online CPU.
+        for (tid, &cpu_idx) in sched.task_cpu.iter() {
+            let state = sched.all_tasks.get(tid).map(|t| t.get_state());
+            match state {
+                Some(TaskState::Ready) | Some(TaskState::Running) => {
                     assert!(
-                        seen_current.insert(tid),
-                        "scheduler invariant: task {} is current on multiple CPUs (cpu={})",
+                        cpu_is_online(cpu_idx),
+                        "scheduler invariant: task_cpu[{}] = {} but that CPU is not online (online_count = {})",
                         tid.as_u64(),
-                        cpu_idx
+                        cpu_idx,
+                        n
                     );
                 }
+                _ => {}
             }
         }
-    }
-
-    // 2. task_cpu consistency + zombie isolation.
-    {
-        let sched_guard = match GLOBAL_SCHED_STATE.try_lock() {
-            Some(g) => g,
-            None => return,
-        };
-        if let Some(ref sched) = *sched_guard {
-            for (tid, &cpu_idx) in sched.task_cpu.iter() {
-                let state = sched.all_tasks.get(tid).map(|t| t.get_state());
-                match state {
-                    Some(TaskState::Ready) | Some(TaskState::Running) => {
-                        assert!(
-                            cpu_is_online(cpu_idx),
-                            "scheduler invariant: task_cpu[{}] = {} but that CPU is not online (online_count = {})",
-                            tid.as_u64(),
-                            cpu_idx,
-                            n
-                        );
-                    }
-                    _ => {}
-                }
-            }
-            for (tid, _) in sched.zombies.iter() {
-                assert!(
-                    !seen_current.contains(tid),
-                    "scheduler invariant: zombie task {} is current on a CPU",
-                    tid.as_u64()
-                );
-            }
+        // 2. A zombie must no longer be associated with a running CPU slot.
+        for (tid, _) in sched.zombies.iter() {
+            assert!(
+                !sched.task_cpu.contains_key(tid),
+                "scheduler invariant: zombie task {} still has a task_cpu entry",
+                tid.as_u64()
+            );
         }
     }
 }
