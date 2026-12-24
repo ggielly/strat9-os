@@ -660,6 +660,9 @@ pub struct SiloDef {
     pub admin: bool,
     /// Run tasks of this silo with the Linux x86_64 syscall ABI.
     pub linux_abi: bool,
+    /// Optional path to an OCI bundle whose `config.json` supplies the
+    /// launched entrypoint (see `oci-bundle`).
+    pub oci_bundle: Option<String>,
     pub graphics: Graphics,
     pub dma: Dma,
     /// Restart policy applied to every strate of this silo.
@@ -690,6 +693,7 @@ impl Default for SiloDef {
             mode: Ok(Mode(0o000)),
             admin: false,
             linux_abi: false,
+            oci_bundle: None,
             graphics: Graphics::default(),
             dma: Dma::default(),
             restart: RestartPolicy::Always,

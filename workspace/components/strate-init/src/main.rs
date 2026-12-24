@@ -37,14 +37,14 @@ use alloc::{string::String, vec::Vec};
 #[cfg(not(test))]
 use core::{alloc::Layout, panic::PanicInfo};
 use init_config::{
-    BootPlan, Diagnostic, PlannedKind, PlannedSilo, Policy, Profile, Selection, SiloDef,
-    build_plan_with_policy, build_plan_with_reserved_live, merge_overlay, parse_config,
+    build_plan_with_policy, build_plan_with_reserved_live, merge_overlay, parse_config, BootPlan,
+    Diagnostic, PlannedKind, PlannedSilo, PlannedStrate, Policy, Profile, Selection, SiloDef,
 };
 use strat9_syscall::{
     call,
     data::{
-        SILO_GRANT_ACCESS_WRITE, SILO_GRANT_DMA, SILO_GRANT_IRQ, SILO_GRANT_PATH, SILO_GRANT_PCI,
-        SiloConfig, SiloGrantDesc,
+        SiloConfig, SiloGrantDesc, SILO_GRANT_ACCESS_WRITE, SILO_GRANT_DMA, SILO_GRANT_IRQ,
+        SILO_GRANT_PATH, SILO_GRANT_PCI,
     },
 };
 mod control;
@@ -601,6 +601,64 @@ fn start_strates(
     active_strates
 }
 
+/// Loads `config.json` from an OCI bundle and rewrites `s_def` so the
+/// regular silo launcher starts the bundle entrypoint with the Linux ABI.
+///
+/// The compiled plan comes from the pure `oci-bundle` crate; this function
+/// only performs the VFS read. Returns false (and logs) when the bundle is
+/// unreadable or its config is invalid.
+fn apply_oci_bundle(s_def: &mut PlannedSilo) -> bool {
+    let Some(bundle) = s_def.oci_bundle.clone() else {
+        return true;
+    };
+    let dir = if bundle == "/" {
+        "/"
+    } else {
+        bundle.trim_end_matches('/')
+    };
+    let config_path = if dir == "/" {
+        String::from("/config.json")
+    } else {
+        alloc::format!("{}/config.json", dir)
+    };
+    let bytes = match read_file(&config_path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            log("[init] OCI bundle config read failed: ");
+            log(err);
+            log("\n");
+            return false;
+        }
+    };
+    match oci_bundle::parse_and_compile(&bytes, &s_def.name, dir) {
+        Ok(plan) => {
+            log("[init] OCI bundle: ");
+            log(&plan.entrypoint);
+            log("\n");
+            s_def.linux_abi = true;
+            s_def.strates.clear();
+            s_def.strates.push(PlannedStrate {
+                name: String::from("oci-container"),
+                binary: plan.entrypoint,
+                kind: PlannedKind::Elf,
+                restart: s_def.restart,
+                critical: false,
+                max_restarts: s_def.max_restarts,
+                provides: Vec::new(),
+                requires: Vec::new(),
+                sha256: None,
+                grants: Vec::new(),
+            });
+            true
+        }
+        Err(err) => {
+            log("[init] OCI bundle invalid: ");
+            log(&alloc::format!("{}\n", err));
+            false
+        }
+    }
+}
+
 /// Creates and starts every strate of one planned silo.
 ///
 /// A silo whose `requires` service is not reachable within the readiness budget
@@ -608,10 +666,13 @@ fn start_strates(
 /// Returns the silo handle when at least one strate became active, and records
 /// the binding in `runtimes` so a later `reload` can reconfigure it in place.
 pub(crate) fn boot_silo(
-    s_def: PlannedSilo,
+    mut s_def: PlannedSilo,
     supervised: &mut Vec<supervisor::SupervisedChild>,
     runtimes: &mut Vec<SiloRuntime>,
 ) -> Option<usize> {
+    if !apply_oci_bundle(&mut s_def) {
+        return None;
+    }
     for path in &s_def.requires {
         if !wait_for_service(path.as_str()) {
             log("[init] DEGRADED: silo ");
@@ -706,6 +767,11 @@ pub(crate) fn reconfigure_silo(
     s_def: &PlannedSilo,
     supervised: &mut Vec<supervisor::SupervisedChild>,
 ) -> Result<u32, &'static str> {
+    let mut s_def = s_def.clone();
+    if !apply_oci_bundle(&mut s_def) {
+        return Err("oci bundle failed");
+    }
+    let s_def = &s_def;
     let config = build_silo_config(s_def);
     call::silo_config(handle, (&config as *const SiloConfig) as usize).map_err(|e| e.name())?;
     call::silo_grant_reset(handle).map_err(|e| e.name())?;
@@ -782,6 +848,7 @@ mod tests {
             mode: Mode(0o700),
             admin: true,
             linux_abi: false,
+            oci_bundle: None,
             graphics: Graphics::default(),
             dma: Dma::default(),
             restart: RestartPolicy::Always,
@@ -810,7 +877,10 @@ mod tests {
         let cfg = build_silo_config(&silo);
         assert_eq!(cfg.flags, SILO_FLAG_ADMIN);
         silo.linux_abi = true;
-        assert_eq!(build_silo_config(&silo).flags, SILO_FLAG_ADMIN | SILO_FLAG_LINUX_ABI);
+        assert_eq!(
+            build_silo_config(&silo).flags,
+            SILO_FLAG_ADMIN | SILO_FLAG_LINUX_ABI
+        );
         silo.linux_abi = false;
         assert_eq!(cfg.graphics_max_sessions, 0);
         assert_eq!(cfg.graphics_session_ttl_sec, 0);
