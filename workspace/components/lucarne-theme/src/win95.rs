@@ -204,6 +204,39 @@ fn clamp_span<T: Target + ?Sized>(
     }
 }
 
+/// Fill a clipped horizontal span of one row.
+///
+/// The single place that calls [`Target::fill_span`], so whole-row fills use
+/// the target's fast path instead of one `put` per pixel.
+fn fill_span_clipped<T: Target + ?Sized>(
+    t: &mut T,
+    clip: Rect,
+    x0: i64,
+    x1: i64,
+    y: i64,
+    color: u32,
+) {
+    if y < 0 || y > u32::MAX as i64 {
+        return;
+    }
+    if y < clip.y as i64 || y >= clip.y as i64 + clip.h as i64 {
+        return;
+    }
+    let y = y as u32;
+    if y >= t.height() {
+        return;
+    }
+    let lo = clip.x as i64;
+    let hi = clip.x as i64 + clip.w as i64;
+    let limit = t.width() as i64;
+    let start = x0.max(lo).max(0);
+    let end = x1.min(hi - 1).min(limit - 1);
+    if start > end {
+        return;
+    }
+    t.fill_span(start as u32, y, (end - start + 1) as u32, color);
+}
+
 fn fill_rect<T: Target + ?Sized>(t: &mut T, clip: Rect, r: Rect, color: u32) {
     if r.w == 0 || r.h == 0 {
         return;
@@ -216,25 +249,16 @@ fn fill_rect<T: Target + ?Sized>(t: &mut T, clip: Rect, r: Rect, color: u32) {
     let Some((y0, y1)) = clamp_span(t, clip, y0, y0 + r.h as i64 - 1, false) else {
         return;
     };
+    let len = (x1 - x0 + 1) as u32;
     let mut y = y0;
     while y <= y1 {
-        let mut x = x0;
-        while x <= x1 {
-            put_clipped(t, clip, x, y, color);
-            x += 1;
-        }
+        t.fill_span(x0 as u32, y as u32, len, color);
         y += 1;
     }
 }
 
 fn hline<T: Target + ?Sized>(t: &mut T, clip: Rect, x0: i64, x1: i64, y: i64, color: u32) {
-    if let Some((x0, x1)) = clamp_span(t, clip, x0, x1, true) {
-        let mut x = x0;
-        while x <= x1 {
-            put_clipped(t, clip, x, y, color);
-            x += 1;
-        }
-    }
+    fill_span_clipped(t, clip, x0, x1, y, color);
 }
 
 fn vline<T: Target + ?Sized>(t: &mut T, clip: Rect, x: i64, y0: i64, y1: i64, color: u32) {
@@ -1587,6 +1611,7 @@ pub fn paint_panel<T: Target + ?Sized>(
     screen: Rect,
     entries: &[crate::PanelEntry<'_>],
     clock: Option<&str>,
+    active_desktop: usize,
 ) {
     let Some(band) = panel_band(screen) else {
         return;
@@ -1618,7 +1643,7 @@ pub fn paint_panel<T: Target + ?Sized>(
         band,
         band.x as i64 + START_INSET as i64 + START_W as i64 + 1,
     );
-    paint_desktops(t, screen, 0);
+    paint_desktops(t, screen, active_desktop);
     paint_separator(t, band, entries_left(band) - 3);
 
     for (i, entry) in entries.iter().enumerate() {
@@ -2169,7 +2194,7 @@ mod tests {
             active: true,
             minimized: false,
         }];
-        paint_panel(&mut t, screen, &entries, Some("12:34"));
+        paint_panel(&mut t, screen, &entries, Some("12:34"), 1);
 
         // Every pixel of the band is painted (no sentinel left).
         let band_y = (1200 - TASKBAR_H as i32) as u32;
@@ -2459,5 +2484,71 @@ mod tests {
         let lx = (DESKTOP_ICON_X + 36) as u32;
         let ly = (DESKTOP_ICON_Y + 8) as u32;
         assert_eq!(t.get(lx, ly), SELECTION);
+    }
+
+    #[test]
+    fn panel_marks_the_active_desktop_button_sunken() {
+        let screen = Rect {
+            x: 0,
+            y: 0,
+            w: 1600,
+            h: 1200,
+        };
+        for active in 0..DESKTOPS {
+            let mut t = Buf::new(1600, 1200);
+            paint_panel(&mut t, screen, &[], Some("12:34"), active);
+            for i in 0..DESKTOPS {
+                let r = desktop_button_rect(screen, i).expect("desktop button");
+                let top_left = t.get(r.x as u32, r.y as u32);
+                if i == active {
+                    assert_eq!(top_left, DARK_SHADOW, "desktop {i} should be sunken");
+                } else {
+                    assert_eq!(top_left, LIGHT, "desktop {i} should be raised");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn opaque_fills_use_row_spans_not_per_pixel_puts() {
+        struct SpanCounter {
+            spans: usize,
+            pixels: usize,
+            w: u32,
+            h: u32,
+        }
+        impl Target for SpanCounter {
+            fn width(&self) -> u32 {
+                self.w
+            }
+            fn height(&self) -> u32 {
+                self.h
+            }
+            fn put(&mut self, _x: u32, _y: u32, _color: u32) {
+                self.pixels += 1;
+            }
+            fn fill_span(&mut self, _x: u32, _y: u32, len: u32, _color: u32) {
+                self.spans += 1;
+                self.pixels += len as usize;
+            }
+        }
+        // A 64x16 backdrop: one span per row, never a per-pixel put.
+        let mut t = SpanCounter {
+            spans: 0,
+            pixels: 0,
+            w: 64,
+            h: 16,
+        };
+        paint_desktop(
+            &mut t,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 64,
+                h: 16,
+            },
+        );
+        assert_eq!(t.spans, 16, "one fill_span per gradient row");
+        assert_eq!(t.pixels, 64 * 16);
     }
 }

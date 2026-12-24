@@ -92,13 +92,15 @@ pub trait Theme {
     ) -> Option<serenity::Rect>;
 
     /// Paint the whole panel: background, launcher, entries, and (Serenity)
-    /// the window titles, truncated to the entry width.
+    /// the window titles, truncated to the entry width. `active_desktop` is
+    /// the active virtual desktop (themes without desktops ignore it).
     fn paint_panel<T: serenity::Target>(
         &self,
         t: &mut T,
         screen: serenity::Rect,
         entries: &[PanelEntry<'_>],
         clock: Option<&str>,
+        active_desktop: usize,
     );
 
     /// Height of the menu row under the title bar; 0 for themes without one.
@@ -205,6 +207,7 @@ impl Theme for Serenity {
         screen: serenity::Rect,
         entries: &[PanelEntry<'_>],
         clock: Option<&str>,
+        _active_desktop: usize,
     ) {
         serenity::paint_panel(t, screen, entries, clock);
     }
@@ -361,6 +364,7 @@ impl Theme for Cde {
         _screen: serenity::Rect,
         _entries: &[PanelEntry<'_>],
         _clock: Option<&str>,
+        _active_desktop: usize,
     ) {
         cde::draw_front_panel(t);
     }
@@ -470,8 +474,9 @@ impl Theme for Win95 {
         screen: serenity::Rect,
         entries: &[PanelEntry<'_>],
         clock: Option<&str>,
+        active_desktop: usize,
     ) {
-        win95::paint_panel(t, screen, entries, clock);
+        win95::paint_panel(t, screen, entries, clock, active_desktop);
     }
 
     fn menubar_height(&self) -> u32 {
@@ -598,7 +603,7 @@ mod tests {
             active: true,
             minimized: false,
         }];
-        Serenity.paint_panel(&mut t, s, &entries, None);
+        Serenity.paint_panel(&mut t, s, &entries, None, 0);
 
         for y in (1200 - serenity::TASKBAR_H)..1200 {
             for x in 0..1600 {

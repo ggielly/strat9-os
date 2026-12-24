@@ -61,6 +61,23 @@ pub trait Target {
     fn get(&self, _x: u32, _y: u32) -> Option<u32> {
         None
     }
+
+    /// Fill `len` consecutive pixels of row `y` from `x` with `color`.
+    ///
+    /// A row-at-a-time primitive: the default loops [`Target::put`], and a
+    /// target backed by a contiguous buffer overrides it to fill the whole
+    /// span at once. Full-backdrop washes and taskbar bands are row fills,
+    /// so this is the hot path of every repaint.
+    fn fill_span(&mut self, x: u32, y: u32, len: u32, color: u32) {
+        let mut i = 0u32;
+        while i < len {
+            match x.checked_add(i) {
+                Some(px) => self.put(px, y, color),
+                None => break,
+            }
+            i += 1;
+        }
+    }
 }
 
 /// Source-over alpha blend of one RGBA pixel into `t`.
