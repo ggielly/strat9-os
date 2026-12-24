@@ -767,17 +767,16 @@ pub fn enumerate_device(
     );
 
     let mut config_desc = [0u8; MAX_CONFIG_DESC];
-    if controller
-        .get_configuration_descriptor(slot_id, 0, &mut config_desc, 9)
-        .is_err()
-    {
-        log::warn!(
-            "[USB-BT] Cannot read configuration descriptor header: slot={}",
-            slot_id
-        );
-        return;
-    }
-
+    let n = match controller.get_configuration_descriptor(slot_id, 0, &mut config_desc, 9) {
+        Ok(n) if n >= 9 && config_desc[0] >= 9 && config_desc[1] == 2 => n,
+        _ => {
+            log::warn!(
+                "[USB-BT] Cannot read configuration descriptor header: slot={}",
+                slot_id
+            );
+            return;
+        }
+    };
     let total_len = u16::from_le_bytes([config_desc[2], config_desc[3]]) as usize;
     if total_len < 9 || total_len > MAX_CONFIG_DESC {
         log::warn!(
@@ -787,13 +786,14 @@ pub fn enumerate_device(
         );
         return;
     }
-    if total_len > 9
-        && controller
-            .get_configuration_descriptor(slot_id, 0, &mut config_desc, total_len)
-            .is_err()
-    {
-        log::warn!("[USB-BT] Cannot read full configuration: slot={}", slot_id);
-        return;
+    if total_len > n {
+        match controller.get_configuration_descriptor(slot_id, 0, &mut config_desc, total_len) {
+            Ok(got) if got >= total_len => {}
+            _ => {
+                log::warn!("[USB-BT] Cannot read full configuration: slot={}", slot_id);
+                return;
+            }
+        }
     }
 
     let Some(hci) = parse_hci_config(&config_desc, total_len) else {

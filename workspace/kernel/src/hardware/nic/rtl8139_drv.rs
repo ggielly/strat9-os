@@ -28,7 +28,7 @@ use crate::{
         nic::NetworkDevice,
         pci_client::{self as pci, Bar, ProbeCriteria},
     },
-    memory::{allocate_zeroed_frame, phys_to_virt},
+    memory::{allocate_zeroed_frame, phys_to_virt, PhysFrame},
     sync::SpinLock,
 };
 use alloc::{format, string::String, sync::Arc, vec::Vec};
@@ -63,6 +63,38 @@ const ISR_TOK: u16 = 1 << 2;
 #[allow(dead_code)]
 const TOK: u32 = 1 << 15;
 const OWN: u32 = 1 << 13;
+
+/// Allocate a zeroed frame below the 32-bit DMA limit.
+fn alloc_frame_low() -> Option<PhysFrame> {
+    for _ in 0..8 {
+        let frame = allocate_zeroed_frame()?;
+        if frame.start_address.as_u64() <= u32::MAX as u64 {
+            return Some(frame);
+        }
+        crate::sync::with_irqs_disabled(|token| {
+            crate::memory::free_frame(token, frame);
+        });
+    }
+    None
+}
+
+/// Allocate a physically contiguous block whose end fits below 4 GiB.
+fn alloc_contiguous_low(order: u8, len: usize) -> Option<PhysFrame> {
+    for _ in 0..8 {
+        let frame = crate::sync::with_irqs_disabled(|token| {
+            crate::memory::allocate_phys_contiguous(token, order)
+        })
+        .ok()?;
+        let base = frame.start_address.as_u64();
+        if base.checked_add(len as u64).map_or(false, |end| end <= 1u64 << 32) {
+            return Some(frame);
+        }
+        crate::sync::with_irqs_disabled(|token| {
+            crate::memory::free_phys_contiguous(token, frame, order);
+        });
+    }
+    None
+}
 
 struct Ports {
     io_base: u16,
@@ -155,7 +187,7 @@ impl Rtl8139Device {
     /// Creates a new instance.
     pub unsafe fn new(pci_dev: pci::PciDevice) -> Result<Self, &'static str> {
         let io_base = match pci_dev.read_bar(0) {
-            Some(Bar::Io { port }) => port as u16,
+            Some(Bar::Io { port }) if port != 0 && (port & 3) == 0 => port,
             _ => return Err("Invalid BAR"),
         };
 
@@ -164,12 +196,10 @@ impl Rtl8139Device {
         let name = format!("rtl8139_{:02x}{:02x}{:02x}", mac[3], mac[4], mac[5]);
 
         let rx_total = RX_BUFFER_SIZE + RX_BUFFER_PAD + MTU;
-        let rx_pages = (rx_total + 4095) / 4096;
+        let rx_pages = rx_total.div_ceil(4096);
         let rx_order = rx_pages.next_power_of_two().trailing_zeros() as u8;
-        let rx_frame = crate::sync::with_irqs_disabled(|token| {
-            crate::memory::allocate_phys_contiguous(token, rx_order)
-        })
-        .map_err(|_| "Failed to allocate RX buffer")?;
+        let rx_frame = alloc_contiguous_low(rx_order, rx_total)
+            .ok_or("Failed to allocate RX buffer")?;
         let rx_phys = rx_frame.start_address.as_u64();
         let rx_buffer = phys_to_virt(rx_phys) as *mut u8;
         // The RTL8139 RX ring needs RX_BUFFER_SIZE + 16 (wrap padding) + MTU
@@ -180,8 +210,11 @@ impl Rtl8139Device {
         let mut tx_buffers = [core::ptr::null_mut(); TX_BUFFERS_COUNT];
         let mut tx_phys = [0u64; TX_BUFFERS_COUNT];
         for i in 0..TX_BUFFERS_COUNT {
-            let frame = allocate_zeroed_frame().ok_or("Failed to allocate TX buffer")?;
+            let frame = alloc_frame_low().ok_or("Failed to allocate TX buffer")?;
             tx_phys[i] = frame.start_address.as_u64();
+            if tx_phys[i].checked_add(TX_BUFFER_SIZE as u64).map_or(true, |end| end > 1u64 << 32) {
+                return Err("TX buffer above 32-bit DMA range");
+            }
             tx_buffers[i] = phys_to_virt(tx_phys[i]) as *mut u8;
             core::ptr::write_bytes(tx_buffers[i], 0, TX_BUFFER_SIZE);
         }
@@ -198,22 +231,27 @@ impl Rtl8139Device {
             name,
         };
 
-        device.init();
+        device.init()?;
         Ok(device)
     }
 
     /// Performs the init operation.
-    fn init(&mut self) {
+    fn init(&mut self) -> Result<(), &'static str> {
         let mut ports = self.ports.lock();
 
         ports.write8(0x37, CR_RST);
         core::hint::spin_loop();
 
+        let mut reset_ok = false;
         for _ in 0..1000 {
             if (ports.read8(0x37) & CR_RST) == 0 {
+                reset_ok = true;
                 break;
             }
             core::hint::spin_loop();
+        }
+        if !reset_ok {
+            return Err("RTL8139 reset timed out");
         }
 
         ports.write32(
@@ -239,59 +277,63 @@ impl Rtl8139Device {
             self.mac[4],
             self.mac[5]
         );
+        Ok(())
     }
 
-    /// Performs the receive packet operation.
-    #[allow(dead_code)]
-    fn receive_packet(&self) -> Option<Vec<u8>> {
-        self.receive_inner()
-    }
-
-    /// Performs the transmit packet operation.
-    #[allow(dead_code)]
-    fn transmit_packet(&self, data: &[u8]) -> Result<(), NetError> {
-        self.transmit_inner(data)
-    }
-
-    /// Performs the receive inner operation.
-    fn receive_inner(&self) -> Option<Vec<u8>> {
+    /// Performs the receive inner operation into `buf` without allocation.
+    fn receive_inner(&self, buf: &mut [u8]) -> Result<usize, NetError> {
         let mut ports = self.ports.lock();
         let rx_offset = self.rx_offset.load(Ordering::Relaxed);
+        if rx_offset >= RX_BUFFER_SIZE || rx_offset + 4 > self.rx_total() {
+            return Err(NetError::NotReady);
+        }
 
         let status = unsafe { (self.rx_buffer.add(rx_offset) as *const u32).read_volatile() };
 
         if (status & OWN) != 0 {
-            return None;
+            return Err(NetError::NoPacket);
         }
 
-        if (status & 0x0001) != 0 {
-            let raw_len = ((status >> 16) & 0x1FFF) as usize;
-            if raw_len < 4 {
-                return None;
-            }
-            let length = raw_len - 4;
-            if length <= MTU {
-                let packet_start = unsafe { self.rx_buffer.add(rx_offset + 4) };
-                let mut buf = Vec::with_capacity(length);
-                unsafe {
-                    core::ptr::copy_nonoverlapping(packet_start, buf.as_mut_ptr(), length);
-                    buf.set_len(length);
-                }
+        let raw_len = ((status >> 16) & 0x1FFF) as usize;
+        let advance = |ports: &mut Ports, raw_len: usize| {
+            let step = raw_len.max(4);
+            let new_offset = ((rx_offset + step + RX_BUFFER_PAD) & !(RX_BUFFER_PAD - 1))
+                % RX_BUFFER_SIZE;
+            self.rx_offset.store(new_offset, Ordering::Relaxed);
+            ports.write16(0x38, new_offset.wrapping_sub(RX_BUFFER_PAD) as u16);
+        };
 
-                let new_offset = ((rx_offset + length + 4 + RX_BUFFER_PAD) & !(RX_BUFFER_PAD - 1))
-                    % RX_BUFFER_SIZE;
-                self.rx_offset.store(new_offset, Ordering::Relaxed);
-                // CAPR is the ring write pointer minus the 16-byte pad; it can
-                // legitimately wrap to 0, so use wrapping arithmetic.
-                ports.write16(0x38, (new_offset.wrapping_sub(RX_BUFFER_PAD)) as u16);
-
-                return Some(buf);
-            }
+        if (status & 0x0001) == 0 {
+            // Error/empty packet: advance past it instead of re-reading it
+            // forever (or resetting the whole receiver on the same entry).
+            let step = if raw_len >= 4 && raw_len <= RX_BUFFER_SIZE {
+                raw_len
+            } else {
+                RX_BUFFER_PAD
+            };
+            advance(&mut ports, step);
+            return Err(NetError::NoPacket);
         }
 
-        ports.write8(0x37, CR_RE | CR_TE);
-        self.rx_offset.store(0, Ordering::Relaxed);
-        None
+        if raw_len < 4 || raw_len > MTU + 4 || rx_offset + raw_len > self.rx_total() {
+            advance(&mut ports, RX_BUFFER_PAD);
+            return Err(NetError::NoPacket);
+        }
+        let length = raw_len - 4;
+        if length > buf.len() {
+            // Leave the ring offset untouched so the caller can retry larger.
+            return Err(NetError::BufferTooSmall);
+        }
+        let packet_start = unsafe { self.rx_buffer.add(rx_offset + 4) };
+        unsafe {
+            core::ptr::copy_nonoverlapping(packet_start, buf.as_mut_ptr(), length);
+        }
+        advance(&mut ports, raw_len);
+        Ok(length)
+    }
+
+    fn rx_total(&self) -> usize {
+        RX_BUFFER_SIZE + RX_BUFFER_PAD + MTU
     }
 
     /// Performs the transmit inner operation.
@@ -319,6 +361,7 @@ impl Rtl8139Device {
             core::ptr::copy_nonoverlapping(data.as_ptr(), self.tx_buffers[id], data.len());
         }
 
+        core::sync::atomic::fence(Ordering::Release);
         ports.write32(0x10 + (id as u16) * 4, data.len() as u32);
 
         Ok(())
@@ -344,13 +387,7 @@ impl NetworkDevice for Rtl8139Device {
 
     /// Performs the receive operation.
     fn receive(&self, buf: &mut [u8]) -> Result<usize, NetError> {
-        if let Some(packet) = self.receive_inner() {
-            let len = core::cmp::min(packet.len(), buf.len());
-            buf[..len].copy_from_slice(&packet[..len]);
-            Ok(len)
-        } else {
-            Err(NetError::NoPacket)
-        }
+        self.receive_inner(buf)
     }
 
     /// Performs the transmit operation.
@@ -386,6 +423,7 @@ pub fn init() {
         );
 
         pci_dev.enable_bus_master();
+        pci_dev.enable_io_space();
 
         match unsafe { Rtl8139Device::new(pci_dev) } {
             Ok(device) => {

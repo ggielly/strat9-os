@@ -33,11 +33,26 @@
 
 use crate::{
     hardware::pci_client::{self as pci, Bar, ProbeCriteria},
-    memory::{allocate_zeroed_frame, paging, phys_to_virt},
+    memory::{paging, phys_to_virt, PhysFrame},
 };
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
+
+/// Allocate a zeroed frame whose entire 4 KiB fits in 32-bit DMA space.
+fn alloc_low_frame() -> Option<PhysFrame> {
+    for _ in 0..8 {
+        let frame = crate::memory::allocate_zeroed_frame()?;
+        let end = frame.start_address.as_u64().checked_add(4096)?;
+        if end <= 1u64 << 32 {
+            return Some(frame);
+        }
+        crate::sync::with_irqs_disabled(|token| {
+            crate::memory::free_frame(token, frame);
+        });
+    }
+    None
+}
 
 const EHCI_MMIO_SIZE: usize = 0x1000;
 
@@ -127,8 +142,14 @@ impl EhciController {
             Some(Bar::Memory32 { addr, .. }) => addr as u64,
             _ => return Err("Invalid BAR"),
         };
+        if bar == 0 || bar & 0xFFF != 0 || bar.checked_add(EHCI_MMIO_SIZE as u64).is_none() {
+            return Err("Invalid BAR");
+        }
 
         paging::ensure_identity_map_range(bar, EHCI_MMIO_SIZE as u64);
+        if !paging::is_hhdm_range_mapped_now(bar, EHCI_MMIO_SIZE as u64) {
+            return Err("EHCI BAR not mapped");
+        }
 
         let mmio_base = phys_to_virt(bar) as usize;
         let cap_regs = mmio_base as *const EhciCapRegisters;
@@ -137,6 +158,9 @@ impl EhciController {
         let port_regs = (mmio_base + caplength as usize + 0x44) as *mut EhciPortRegisters;
 
         let max_ports = ((*cap_regs).hcsparams1 as usize) & 0xF;
+        if caplength as usize + 0x44 + max_ports * 4 > EHCI_MMIO_SIZE {
+            return Err("EHCI register window too small");
+        }
 
         let mut controller = Self {
             mmio_base,
@@ -216,13 +240,13 @@ impl EhciController {
     /// Initializes schedules.
     unsafe fn init_schedules(&mut self) -> Result<(), &'static str> {
         // Allocate periodic list (4KB aligned, 1024 entries)
-        let periodic_frame = allocate_zeroed_frame().ok_or("Failed to allocate periodic list")?;
+        let periodic_frame = alloc_low_frame().ok_or("Failed to allocate periodic list")?;
         self.periodic_list_phys = periodic_frame.start_address.as_u64();
         self.periodic_list = phys_to_virt(self.periodic_list_phys) as *mut u32;
         core::ptr::write_bytes(self.periodic_list as *mut u8, 0, 4096);
 
         // Allocate async list (32-byte aligned)
-        let async_frame = allocate_zeroed_frame().ok_or("Failed to allocate async list")?;
+        let async_frame = alloc_low_frame().ok_or("Failed to allocate async list")?;
         self.async_list_phys = async_frame.start_address.as_u64();
         self.async_list = phys_to_virt(self.async_list_phys) as *mut u32;
         core::ptr::write_bytes(self.async_list as *mut u8, 0, 4096);
@@ -317,15 +341,23 @@ impl EhciController {
         device_addr: u8,
         max_packet: u32,
     ) -> Result<usize, &'static str> {
-        let qh_frame = allocate_zeroed_frame().ok_or("EHCI: QH alloc failed")?;
+        if data_len > 4096 {
+            return Err("EHCI: control transfer too large");
+        }
+        if let Some(buf) = &data_buf {
+            if buf.len() < data_len {
+                return Err("EHCI: control buffer too small");
+            }
+        }
+        let qh_frame = alloc_low_frame().ok_or("EHCI: QH alloc failed")?;
         let qh_phys = qh_frame.start_address.as_u64();
         let qh_virt = phys_to_virt(qh_phys) as *mut u32;
 
-        let td_frame = allocate_zeroed_frame().ok_or("EHCI: TD alloc failed")?;
+        let td_frame = alloc_low_frame().ok_or("EHCI: TD alloc failed")?;
         let td_phys = td_frame.start_address.as_u64();
         let td_virt = phys_to_virt(td_phys) as *mut u32;
 
-        let setup_frame = allocate_zeroed_frame().ok_or("EHCI: setup buf alloc failed")?;
+        let setup_frame = alloc_low_frame().ok_or("EHCI: setup buf alloc failed")?;
         let setup_buf_phys = setup_frame.start_address.as_u64();
         let setup_buf_virt = phys_to_virt(setup_buf_phys) as *mut u8;
         core::ptr::copy_nonoverlapping(setup_data.as_ptr(), setup_buf_virt, 8);
@@ -380,7 +412,7 @@ impl EhciController {
         td_virt.add(3).write_volatile(setup_buf_phys as u32);
 
         if has_data && data_len > 0 {
-            let data_frame = allocate_zeroed_frame().ok_or("EHCI: data buf alloc failed")?;
+            let data_frame = alloc_low_frame().ok_or("EHCI: data buf alloc failed")?;
             let data_buf_phys = data_frame.start_address.as_u64();
             let data_buf_virt = phys_to_virt(data_buf_phys) as *mut u8;
 
@@ -459,9 +491,13 @@ impl EhciController {
         };
 
         let mut transferred = 0;
+        let mut completed = false;
         for _ in 0..1_000_000u32 {
             let token = core::ptr::read_volatile(status_td_virt.add(2));
             if token & (1u32 << 31) == 0 {
+                if token & 0x7C != 0 {
+                    return Err("EHCI: control transfer failed");
+                }
                 if dir_in && has_data && data_len > 0 {
                     if let Some(buf) = data_buf {
                         let data_td = (td_virt as *mut u8).add(0x20) as *const u32;
@@ -471,9 +507,13 @@ impl EhciController {
                         transferred = data_len;
                     }
                 }
+                completed = true;
                 break;
             }
             core::hint::spin_loop();
+        }
+        if !completed {
+            return Err("EHCI: control transfer timeout");
         }
 
         // Disable async schedule and restore head
@@ -591,6 +631,7 @@ pub fn init() {
         );
 
         pci_dev.enable_bus_master();
+        pci_dev.enable_memory_space();
 
         match unsafe { EhciController::new(pci_dev) } {
             Ok(controller) => {

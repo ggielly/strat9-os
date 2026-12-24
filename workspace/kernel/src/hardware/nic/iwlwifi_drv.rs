@@ -77,10 +77,16 @@ struct PciBus {
 
 impl Bus for PciBus {
     fn read32(&self, offset: u32) -> u32 {
+        if (offset as u64) > MMIO_WINDOW - 4 {
+            return 0;
+        }
         unsafe { ptr::read_volatile((self.mmio + offset as u64) as *const u32) }
     }
 
     fn write32(&self, offset: u32, value: u32) {
+        if (offset as u64) > MMIO_WINDOW - 4 {
+            return;
+        }
         unsafe { ptr::write_volatile((self.mmio + offset as u64) as *mut u32, value) }
     }
 
@@ -245,7 +251,18 @@ pub fn init() -> bool {
             );
             continue;
         };
+        if mmio_phys == 0
+            || mmio_phys & 0xFFF != 0
+            || mmio_phys.checked_add(MMIO_WINDOW).is_none()
+        {
+            log::error!("[iwlwifi] invalid MMIO BAR phys={:#x}", mmio_phys);
+            continue;
+        }
         memory::paging::ensure_identity_map_range(mmio_phys, MMIO_WINDOW);
+        if !memory::paging::is_hhdm_range_mapped_now(mmio_phys, MMIO_WINDOW) {
+            log::error!("[iwlwifi] MMIO range not mapped phys={:#x}", mmio_phys);
+            continue;
+        }
         let mmio_virt = memory::phys_to_virt(mmio_phys);
         let mapped = memory::paging::translate(VirtAddr::new(mmio_virt))
             .map(|p| p.as_u64())
