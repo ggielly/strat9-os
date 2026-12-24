@@ -23,25 +23,180 @@
 use smoltcp::{
     iface::SocketHandle,
     socket::{tcp, udp},
-    wire::IpAddress,
+    wire::{IpAddress, IpEndpoint, Ipv4Address},
 };
-use strate_net::IpcMessage;
+use strate_net::{
+    datagram,
+    ipc::{encode_fid, reply_read, reply_read_count, reply_write, write_data},
+    IpcMessage,
+};
 
-use crate::{
-    ipc::{reply_read, reply_write, write_data},
-    state::{NetworkStrate, TcpConnState, UdpConnState},
+use crate::state::{
+    NetworkStrate, OpenedFile, TcpConnState, UdpConnState, MAX_OPEN_HANDLES,
+    MAX_TCP_CONNECTIONS, TCP_BUFFER_SIZE, TCP_KEEP_ALIVE, TCP_TIMEOUT,
 };
+
+/// Create a TCP socket with explicit hygiene options.
+///
+/// smoltcp defaults to `timeout = None` and `keep_alive = None`: a peer
+/// that opens a connection and goes silent holds the socket forever.
+/// With keep-alive probes and a timeout, dead peers are detected and the
+/// socket is aborted, freeing the port.
+pub(crate) fn new_tcp_socket() -> tcp::Socket<'static> {
+    let rx_buf = tcp::SocketBuffer::new(alloc::vec![0u8; TCP_BUFFER_SIZE]);
+    let tx_buf = tcp::SocketBuffer::new(alloc::vec![0u8; TCP_BUFFER_SIZE]);
+    let mut socket = tcp::Socket::new(rx_buf, tx_buf);
+    socket.set_timeout(Some(TCP_TIMEOUT));
+    socket.set_keep_alive(Some(TCP_KEEP_ALIVE));
+    // Small control writes (accept fids, headers) should not wait for ACKs.
+    socket.set_nagle_enabled(false);
+    socket
+}
 
 impl NetworkStrate {
+    /// Add a listening TCP socket on `port` to the socket set.
+    pub(crate) fn add_tcp_listener_socket(
+        &mut self,
+        port: u16,
+    ) -> core::result::Result<SocketHandle, ()> {
+        let mut socket = new_tcp_socket();
+        socket.listen(port).map_err(|_| ())?;
+        Ok(self.sockets.add(socket))
+    }
+
+    /// Read from a `/net/tcp/accept/<port>` handle: dequeue one established
+    /// connection from the listener pool and hand out a new fid for it.
+    ///
+    /// The reply payload is the 8-byte little-endian fid of the accepted
+    /// connection. The fd the VFS gave the caller cannot be replaced behind
+    /// its back, so the client then opens `/net/tcp/adopt/<fid>` to obtain a
+    /// normal handle; unadopted connections are closed with the acceptor.
+    pub(crate) fn handle_tcp_accept_read(
+        &mut self,
+        sender: u64,
+        file_id: u64,
+        requested: usize,
+    ) -> IpcMessage {
+        if requested == 0 {
+            return reply_read(sender, &[]);
+        }
+        let Some(acceptor) = self.tcp_acceptors.get(&file_id) else {
+            return IpcMessage::error_reply(sender, -9);
+        };
+        let port = acceptor.port;
+        let pooled = acceptor.sockets.clone();
+
+        let mut accepted: Option<SocketHandle> = None;
+        let mut closed: alloc::vec::Vec<SocketHandle> = alloc::vec::Vec::new();
+        for &handle in pooled.iter() {
+            let state = self.sockets.get::<tcp::Socket>(handle).state();
+            match state {
+                // Still handshaking (or still free for a new SYN).
+                tcp::State::Listen | tcp::State::SynReceived | tcp::State::SynSent => {}
+                // Handshake died (RST, timeout): recycle the slot.
+                tcp::State::Closed => closed.push(handle),
+                // A real connection is waiting, whatever its later state:
+                // data may already be buffered together with the FIN.
+                _ => {
+                    accepted = Some(handle);
+                    break;
+                }
+            }
+        }
+
+        // Recycle dead pool sockets so the backlog does not shrink.
+        for handle in closed {
+            // Create the replacement first: if it fails, the closed handle
+            // must stay in the pool (a removed handle would panic on the
+            // next read) and is retried next time.
+            match self.add_tcp_listener_socket(port) {
+                Ok(new_handle) => {
+                    self.sockets.get_mut::<tcp::Socket>(handle).abort();
+                    self.sockets.remove(handle);
+                    if let Some(acceptor) = self.tcp_acceptors.get_mut(&file_id) {
+                        if let Some(slot) =
+                            acceptor.sockets.iter_mut().find(|slot| **slot == handle)
+                        {
+                            *slot = new_handle;
+                        }
+                    }
+                    self.counters.accept_recycled += 1;
+                }
+                // Out of memory: keep the closed handle, retry on next read.
+                Err(()) => {}
+            }
+        }
+
+        if let Some(handle) = accepted {
+            if self.tcp_connections.len() >= MAX_TCP_CONNECTIONS {
+                self.counters.tcp_rejected += 1;
+                return IpcMessage::error_reply(sender, -105); // ENOBUFS
+            }
+            if let Some(acceptor) = self.tcp_acceptors.get_mut(&file_id) {
+                acceptor.sockets.retain(|slot| *slot != handle);
+            }
+            // Replenish the pool so the backlog stays constant.
+            if let Ok(new_handle) = self.add_tcp_listener_socket(port) {
+                if let Some(acceptor) = self.tcp_acceptors.get_mut(&file_id) {
+                    acceptor.sockets.push(new_handle);
+                }
+            }
+
+            let (local_port, remote) = {
+                let socket = self.sockets.get::<tcp::Socket>(handle);
+                (
+                    socket.local_endpoint().map(|ep| ep.port).unwrap_or(port),
+                    socket.remote_endpoint().unwrap_or(IpEndpoint::new(
+                        IpAddress::Ipv4(Ipv4Address::UNSPECIFIED),
+                        0,
+                    )),
+                )
+            };
+            if self.open_handles.len() >= MAX_OPEN_HANDLES {
+                self.counters.tcp_rejected += 1;
+                return IpcMessage::error_reply(sender, -105);
+            }
+            let fid = self.new_fid(sender);
+            self.open_handles.insert(
+                fid,
+                OpenedFile::new(&alloc::format!("tcp/accept/{}", port)),
+            );
+            self.tcp_connections.insert(
+                fid,
+                TcpConnState {
+                    socket: handle,
+                    local_port,
+                    remote,
+                    origin: Some(file_id),
+                },
+            );
+            self.counters.tcp_accepted += 1;
+            let bytes = encode_fid(fid);
+            // Accept handles are stream handles, so the kernel attaches a
+            // bulk ring and uses the bulk read path when `requested` exceeds
+            // the inline capacity. Deliver the fid through the ring in that
+            // case to keep the reply framing consistent with the kernel.
+            if requested > IpcMessage::READ_INLINE_CAPACITY {
+                if let Some((base, len)) = self.bulk_region(file_id) {
+                    if bytes.len() <= len {
+                        // SAFETY: `bulk_region` returns the validated ring
+                        // mapped into this address space by the kernel.
+                        let dst = unsafe { core::slice::from_raw_parts_mut(base as *mut u8, len) };
+                        dst[..bytes.len()].copy_from_slice(&bytes);
+                        return reply_read_count(sender, bytes.len());
+                    }
+                }
+            }
+            return reply_read(sender, &bytes);
+        }
+
+        // No connection ready yet: the client retries.
+        IpcMessage::error_reply(sender, -11)
+    }
+
     /// Create a fresh listening socket bound to `port`.
     fn make_listener_socket(&mut self, port: u16) -> Option<SocketHandle> {
-        let rx_buf = tcp::SocketBuffer::new(alloc::vec![0u8; 16384]);
-        let tx_buf = tcp::SocketBuffer::new(alloc::vec![0u8; 16384]);
-        let mut socket = tcp::Socket::new(rx_buf, tx_buf);
-        if socket.listen(port).is_err() {
-            return None;
-        }
-        Some(self.sockets.add(socket))
+        self.add_tcp_listener_socket(port).ok()
     }
 
     /// Keep the listening socket listening and maintain the accept queue.
@@ -86,7 +241,8 @@ impl NetworkStrate {
                 if let Some(handle) = overflow {
                     let socket = self.sockets.get_mut::<tcp::Socket>(handle);
                     socket.abort();
-                    self.lingering_sockets.push(handle);
+                    self.lingering_sockets
+                        .push((handle, crate::monotonic_ns()));
                 }
                 continue;
             }
@@ -113,7 +269,8 @@ impl NetworkStrate {
                 };
                 let _ = state_now;
                 if finished {
-                    self.lingering_sockets.push(session);
+                    self.lingering_sockets
+                        .push((session, crate::monotonic_ns()));
                     if let Some(state_mut) = self.tcp_listeners.get_mut(&file_id) {
                         state_mut.session = None;
                         state_mut.eof = true;
@@ -266,6 +423,11 @@ impl NetworkStrate {
                 Ok(n) => reply_read(sender, &data[..n]),
                 Err(_) => IpcMessage::error_reply(sender, -5),
             }
+        } else if !socket.may_recv() {
+            // The peer closed its side: a zero-length read is EOF. Returning
+            // EAGAIN forever would leave the client unable to tell "nothing
+            // yet" from "nothing ever".
+            reply_read(sender, &[])
         } else {
             IpcMessage::error_reply(sender, -11)
         }
@@ -305,8 +467,11 @@ impl NetworkStrate {
         if requested == 0 {
             return reply_read(sender, &[]);
         }
-        if let Some(reply) = self.drain_spilled_read(sender, file_id, requested) {
-            return reply;
+        // The 19-byte header is indivisible: a shorter count would consume
+        // the datagram and hand back a truncated header that can never be
+        // completed (the payload is already gone).
+        if requested < datagram::HEADER_LEN {
+            return IpcMessage::error_reply(sender, -22); // EINVAL
         }
         let socket_handle = match self.udp_bound.get(&file_id) {
             Some(state) => state.socket,
@@ -315,31 +480,26 @@ impl NetworkStrate {
 
         let (peer, out) = {
             let socket = self.sockets.get_mut::<udp::Socket>(socket_handle);
-            let Ok((data, meta)) = socket.recv() else {
+            // Peek first so the header is built from the real datagram length
+            // before the datagram is consumed.
+            let Ok((data, meta)) = socket.peek() else {
                 return IpcMessage::error_reply(sender, -11);
             };
 
-            let mut out = alloc::vec![0u8; 19 + data.len()];
-            match meta.endpoint.addr {
-                IpAddress::Ipv4(src_ip) => {
-                    out[0] = 4;
-                    out[1..5].copy_from_slice(&src_ip.octets());
-                }
-                IpAddress::Ipv6(src_ip) => {
-                    out[0] = 6;
-                    out[1..17].copy_from_slice(&src_ip.octets());
-                }
-            }
-            out[17..19].copy_from_slice(&meta.endpoint.port.to_be_bytes());
-            out[19..].copy_from_slice(data);
-            (meta.endpoint, out)
+            let endpoint = meta.endpoint;
+            let out = datagram::encode(endpoint.addr, endpoint.port, data);
+            let _ = socket.recv();
+            (endpoint, out)
         };
 
         if let Some(state) = self.udp_bound.get_mut(&file_id) {
             state.last_peer = Some(peer);
         }
 
-        self.reply_read_spilling(sender, file_id, requested, out)
+        // One datagram per read. Splitting it across replies would deliver a
+        // headerless continuation as if it were a new datagram, so truncate.
+        let n = requested.min(out.len());
+        reply_read(sender, &out[..n])
     }
 
     pub(crate) fn handle_udp_bound_write(
@@ -371,34 +531,37 @@ impl NetworkStrate {
     pub(crate) fn handle_udp_conn_read(
         &mut self,
         sender: u64,
-        file_id: u64,
+        _file_id: u64,
         conn: UdpConnState,
         requested: usize,
     ) -> IpcMessage {
         if requested == 0 {
             return reply_read(sender, &[]);
         }
-        if let Some(reply) = self.drain_spilled_read(sender, file_id, requested) {
-            return reply;
-        }
 
         let packet = {
             let socket = self.sockets.get_mut::<udp::Socket>(conn.socket);
             let mut packet = None;
-            while socket.can_recv() {
-                let Ok((data, meta)) = socket.recv() else {
+            loop {
+                let Ok((data, meta)) = socket.peek() else {
                     break;
                 };
-                if meta.endpoint.addr == conn.remote.addr && meta.endpoint.port == conn.remote.port
-                {
-                    packet = Some(data.to_vec());
+                let endpoint = meta.endpoint;
+                let matches =
+                    endpoint.addr == conn.remote.addr && endpoint.port == conn.remote.port;
+                // Own the payload before consuming the datagram.
+                let payload = if matches { Some(data.to_vec()) } else { None };
+                let _ = socket.recv();
+                if matches {
+                    packet = payload;
                     break;
                 }
             }
             packet
         };
         if let Some(packet) = packet {
-            return self.reply_read_spilling(sender, file_id, requested, packet);
+            let n = requested.min(packet.len());
+            return reply_read(sender, &packet[..n]);
         }
         IpcMessage::error_reply(sender, -11)
     }

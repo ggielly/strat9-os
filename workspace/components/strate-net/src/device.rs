@@ -41,18 +41,39 @@ use smoltcp::{
     phy::{self, Checksum, Device, DeviceCapabilities, Medium},
     time::Instant,
 };
-use strat9_abi::net::{NetFrameDesc, NetQueueHeader, NET_FRAME_SIZE};
-use strate_net::syscalls::{call, net_recv, net_send, proc_yield, Error};
+use strat9_abi::net::{NetFrameDesc, NetQueueHeader, NET_FRAME_SIZE, NET_POOL_SLOTS};
+use strate_net::{
+    limits::{self, MAX_FRAME_SIZE},
+    syscalls::{call, net_recv, net_send, proc_yield, Error},
+};
 
 use crate::{log, log_errno, sleep_micros};
 
-pub(crate) const MAX_FRAME_SIZE: usize = 1514;
 const NET_SEND_RETRY_LIMIT: usize = 8;
 
 static RX_ERR_LOG_BUDGET: AtomicUsize = AtomicUsize::new(16);
 static TX_ERR_LOG_BUDGET: AtomicUsize = AtomicUsize::new(16);
+static RX_FRAME_COUNT: AtomicUsize = AtomicUsize::new(0);
+static RX_ERR_COUNT: AtomicUsize = AtomicUsize::new(0);
 static TX_SUCCESS_COUNT: AtomicUsize = AtomicUsize::new(0);
 static TX_DROP_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Snapshot of the device-level counters, exposed through `/net/stats`.
+pub(crate) struct DeviceStats {
+    pub(crate) rx_frames: usize,
+    pub(crate) rx_errors: usize,
+    pub(crate) tx_frames: usize,
+    pub(crate) tx_drops: usize,
+}
+
+pub(crate) fn device_stats() -> DeviceStats {
+    DeviceStats {
+        rx_frames: RX_FRAME_COUNT.load(Ordering::Relaxed),
+        rx_errors: RX_ERR_COUNT.load(Ordering::Relaxed),
+        tx_frames: TX_SUCCESS_COUNT.load(Ordering::Relaxed),
+        tx_drops: TX_DROP_COUNT.load(Ordering::Relaxed),
+    }
+}
 
 /// Backend selected at startup.
 pub(crate) enum NetDevice {
@@ -188,13 +209,21 @@ impl SharedNetDevice {
             let Some(desc) = (unsafe { (*header).rx_pop() }) else {
                 continue;
             };
+            let len = desc.len as usize;
+            // The descriptor comes from shared memory: validate the slot and
+            // length before forming a slice over the frame pool.
+            if !limits::shared_rx_frame_ok(desc.slot, len, NET_POOL_SLOTS) {
+                RX_ERR_COUNT.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             let ptr = unsafe { (*header).rx_slot(desc.slot) };
+            RX_FRAME_COUNT.fetch_add(1, Ordering::Relaxed);
             self.rr_rx = (index + 1) % count;
             let token = NetRxToken::Shared(SharedRxToken {
                 header,
                 slot: desc.slot,
                 ptr,
-                len: desc.len as usize,
+                len,
                 released: false,
             });
             return Some((token, tx));
@@ -253,12 +282,14 @@ fn legacy_receive() -> Option<(NetRxToken, NetTxToken)> {
     match net_recv(&mut buf) {
         Ok(n) if n > 0 => {
             let len = core::cmp::min(n, MAX_FRAME_SIZE);
+            RX_FRAME_COUNT.fetch_add(1, Ordering::Relaxed);
             Some((
                 NetRxToken::Legacy(LegacyRxToken { buf, len }),
                 NetTxToken::Legacy(LegacyTxToken),
             ))
         }
         Err(e) => {
+            RX_ERR_COUNT.fetch_add(1, Ordering::Relaxed);
             if e.to_errno() != 11 && RX_ERR_LOG_BUDGET.load(Ordering::Relaxed) > 0 {
                 RX_ERR_LOG_BUDGET.fetch_sub(1, Ordering::Relaxed);
                 log_errno("[strate-net] net_recv errno=", e);
@@ -374,6 +405,7 @@ impl SharedTxToken {
         // SAFETY: single TX producer (this thread).
         if unsafe { (*self.header).tx_push(desc) } {
             self.pending.store(true, Ordering::Release);
+            TX_SUCCESS_COUNT.fetch_add(1, Ordering::Relaxed);
         } else {
             unsafe { (*self.header).free_tx_slot(self.slot) };
             TX_DROP_COUNT.fetch_add(1, Ordering::Relaxed);

@@ -25,11 +25,12 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use picoserve::{
     extract::FromRequestParts,
     request::RequestParts,
-    response::Response,
+    response::{Response, StatusCode},
     routing::{get, parse_path_segment, post},
 };
 
 use crate::{net, sysinfo};
+use strate_web_admin::ct_eq;
 const ADMIN_TOKEN_PATH: &str = "/initfs/web-admin.token";
 /// Shared budget for every mutating endpoint (kill, graphics open/close).
 const MUTATION_RATE_LIMIT_WINDOW_NS: u64 = 10_000_000_000;
@@ -95,18 +96,6 @@ fn admin_token() -> String {
     String::from(trimmed)
 }
 
-/// Constant-time byte comparison (length is not secret).
-fn ct_eq(provided: &[u8], expected: &[u8]) -> bool {
-    if provided.len() != expected.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for i in 0..provided.len() {
-        diff |= provided[i] ^ expected[i];
-    }
-    diff == 0
-}
-
 /// Shared rate limit for mutating endpoints.
 fn allow_mutation_now() -> bool {
     let now = net::clock_gettime_ns();
@@ -122,7 +111,7 @@ fn allow_mutation_now() -> bool {
 struct AdminAuth;
 
 impl<'r, State> FromRequestParts<'r, State> for AdminAuth {
-    type Rejection = String;
+    type Rejection = (StatusCode, JsonContent);
 
     /// Builds a value from request parts.
     async fn from_request_parts(
@@ -131,8 +120,11 @@ impl<'r, State> FromRequestParts<'r, State> for AdminAuth {
     ) -> Result<Self, Self::Rejection> {
         let expected = admin_token();
         if expected.is_empty() {
-            return Err(String::from(
-                r#"{"killed":false,"error":"admin token not configured"}"#,
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                JsonContent(String::from(
+                    r#"{"killed":false,"error":"admin token not configured"}"#,
+                )),
             ));
         }
         let provided = request_parts
@@ -141,11 +133,15 @@ impl<'r, State> FromRequestParts<'r, State> for AdminAuth {
             .and_then(|v| v.as_str().ok())
             .unwrap_or("");
         let candidate = provided.strip_prefix("Bearer ").unwrap_or(provided);
-        let ok = ct_eq(candidate.as_bytes(), expected.as_bytes());
-        if ok {
+        if ct_eq(candidate.as_bytes(), expected.as_bytes()) {
             Ok(Self)
         } else {
-            Err(String::from(r#"{"killed":false,"error":"unauthorized"}"#))
+            Err((
+                StatusCode::UNAUTHORIZED,
+                JsonContent(String::from(
+                    r#"{"killed":false,"error":"unauthorized"}"#,
+                )),
+            ))
         }
     }
 }

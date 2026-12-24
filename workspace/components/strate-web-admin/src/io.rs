@@ -27,6 +27,27 @@ use core::{
 };
 use strat9_syscall::call;
 
+/// One-shot yield used to cooperatively return `Poll::Pending` from blocking
+/// EAGAIN loops so picoserve's timeout selectors can run.
+struct YieldOnce(bool);
+
+impl Future for YieldOnce {
+    type Output = ();
+
+    fn poll(mut self: core::pin::Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        if self.0 {
+            Poll::Ready(())
+        } else {
+            self.0 = true;
+            Poll::Pending
+        }
+    }
+}
+
+async fn yield_now() {
+    YieldOnce(false).await;
+}
+
 const EAGAIN: usize = 11;
 
 pub struct Strat9Runtime;
@@ -89,17 +110,11 @@ impl embedded_io_async::ErrorType for TcpWriteHalf {
 impl embedded_io_async::Read for TcpReadHalf {
     /// Implements read.
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
-        let mut eagain_spins = 0usize;
         loop {
             match call::read(self.fd, buf) {
                 Ok(n) => return Ok(n),
                 Err(e) if e.to_errno() == EAGAIN => {
-                    eagain_spins = eagain_spins.saturating_add(1);
-                    if eagain_spins % 32 == 0 {
-                        crate::net::sleep_ms(1);
-                    }
-                    let _ = call::sched_yield();
-                    continue;
+                    yield_now().await;
                 }
                 Err(e) => return Err(IoError(e.to_errno())),
             }
@@ -110,17 +125,11 @@ impl embedded_io_async::Read for TcpReadHalf {
 impl embedded_io_async::Write for TcpWriteHalf {
     /// Implements write.
     async fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
-        let mut eagain_spins = 0usize;
         loop {
             match call::write(self.fd, buf) {
                 Ok(n) => return Ok(n),
                 Err(e) if e.to_errno() == EAGAIN => {
-                    eagain_spins = eagain_spins.saturating_add(1);
-                    if eagain_spins % 32 == 0 {
-                        crate::net::sleep_ms(1);
-                    }
-                    let _ = call::sched_yield();
-                    continue;
+                    yield_now().await;
                 }
                 Err(e) => return Err(IoError(e.to_errno())),
             }
@@ -184,9 +193,21 @@ impl picoserve::io::Socket<Strat9Runtime> for TcpSocket {
 pub struct Strat9Timer;
 
 impl picoserve::time::Timer<Strat9Runtime> for Strat9Timer {
-    /// Implements delay.
+    /// Implements delay cooperatively: yields to the other `select` branch
+    /// instead of blocking inside poll (which would starve request reads).
     async fn delay(&self, duration: picoserve::time::Duration) {
-        crate::net::sleep_ms(duration.as_millis());
+        let timeout_ns = duration.as_millis().saturating_mul(1_000_000);
+        let start = crate::net::clock_gettime_ns();
+        let deadline = start.saturating_add(timeout_ns);
+        let max_spins = duration
+            .as_millis()
+            .saturating_mul(64)
+            .saturating_add(1_024);
+        let mut spins = 0u64;
+        while crate::net::clock_gettime_ns() < deadline && spins < max_spins {
+            spins = spins.saturating_add(1);
+            yield_now().await;
+        }
     }
 
     async fn run_with_timeout<F: Future>(
@@ -197,20 +218,30 @@ impl picoserve::time::Timer<Strat9Runtime> for Strat9Timer {
         let timeout_ns = duration.as_millis().saturating_mul(1_000_000);
         let start = crate::net::clock_gettime_ns();
         let deadline = start.saturating_add(timeout_ns);
+        let max_polls = duration
+            .as_millis()
+            .saturating_mul(64)
+            .saturating_add(1_024);
         let mut fut = pin!(future);
 
         // SAFETY: no-op raw waker is valid for manual cooperative polling.
         let waker = unsafe { Waker::from_raw(noop_raw_waker()) };
         let mut cx = Context::from_waker(&waker);
+        let mut polls = 0u64;
 
         loop {
             match fut.as_mut().poll(&mut cx) {
                 Poll::Ready(v) => return Ok(v),
                 Poll::Pending => {
-                    if crate::net::clock_gettime_ns() >= deadline {
+                    polls = polls.saturating_add(1);
+                    if crate::net::clock_gettime_ns() >= deadline || polls >= max_polls {
                         return Err(picoserve::time::TimeoutError);
                     }
-                    let _ = call::sched_yield();
+                    if polls % 32 == 0 {
+                        crate::net::sleep_ms(1);
+                    } else {
+                        let _ = call::sched_yield();
+                    }
                 }
             }
         }

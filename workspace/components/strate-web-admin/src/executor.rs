@@ -42,12 +42,18 @@ pub fn block_on<F: Future>(mut f: F) -> F::Output {
     // SAFETY: we never move `f` after pinning; single-threaded context.
     let waker = unsafe { Waker::from_raw(noop_raw_waker()) };
     let mut cx = Context::from_waker(&waker);
+    let mut pending = 0u32;
     loop {
         let pinned = unsafe { Pin::new_unchecked(&mut f) };
         match pinned.poll(&mut cx) {
             Poll::Ready(val) => return val,
             Poll::Pending => {
-                let _ = strat9_syscall::call::sched_yield();
+                pending = pending.wrapping_add(1);
+                if pending % 32 == 0 {
+                    crate::net::sleep_ms(1);
+                } else {
+                    let _ = strat9_syscall::call::sched_yield();
+                }
             }
         }
     }
