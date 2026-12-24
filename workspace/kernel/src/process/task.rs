@@ -321,6 +321,8 @@ pub struct Task {
     /// File descriptor table for this task
     /// Pending signals for this task
     pub pending_signals: super::signal::SignalSet,
+    /// Per-signal siginfo payload captured by send_signal_with_info.
+    pub pending_siginfo: crate::sync::SpinLock<[Option<super::signal::SignalInfo>; 64]>,
     /// Blocked signals mask for this task
     pub blocked_signals: super::signal::SignalSet,
     /// Suppress repeated IRQ-return delivery attempts until a normal delivery
@@ -1199,6 +1201,7 @@ impl Task {
             name: alloc::string::String::from(name),
             process,
             pending_signals: super::signal::SignalSet::new(),
+            pending_siginfo: crate::sync::SpinLock::new([None; 64]),
             blocked_signals: super::signal::SignalSet::new(),
             irq_signal_delivery_blocked: AtomicBool::new(false),
             cleanup_on_drop: AtomicBool::new(false),
@@ -1289,6 +1292,7 @@ impl Task {
             name: alloc::string::String::from(name),
             process: Arc::new(crate::process::process::Process::new(pid, address_space)),
             pending_signals: super::signal::SignalSet::new(),
+            pending_siginfo: crate::sync::SpinLock::new([None; 64]),
             blocked_signals: super::signal::SignalSet::new(),
             irq_signal_delivery_blocked: AtomicBool::new(false),
             cleanup_on_drop: AtomicBool::new(false),

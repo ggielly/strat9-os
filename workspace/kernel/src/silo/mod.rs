@@ -2715,7 +2715,19 @@ pub fn enforce_seccomp_current(
                 Ok(Some((-(errno as i64)) as u64))
             }
         }
-        SeccompDecision::Trap | SeccompDecision::Kill => {
+        SeccompDecision::Trap => {
+            let info = crate::process::signal::SignalInfo::seccomp_sigsys(
+                frame.rax as i32,
+                frame.rcx,
+            );
+            let _ = crate::process::signal::send_signal_with_info(
+                task.id,
+                crate::process::Signal::SIGSYS,
+                info,
+            );
+            Err(SyscallError::PermissionDenied)
+        }
+        SeccompDecision::Kill => {
             let _ = crate::process::send_signal(task.id, crate::process::Signal::SIGSYS);
             Err(SyscallError::PermissionDenied)
         }

@@ -169,6 +169,7 @@ pub fn create_user_test_task() {
         name: alloc::string::String::from("test-user-ring3"),
         process: alloc::sync::Arc::new(crate::process::process::Process::new(pid, user_as)),
         pending_signals: super::signal::SignalSet::new(),
+        pending_siginfo: crate::sync::SpinLock::new([None; 64]),
 
         blocked_signals: super::signal::SignalSet::new(),
         irq_signal_delivery_blocked: core::sync::atomic::AtomicBool::new(false),

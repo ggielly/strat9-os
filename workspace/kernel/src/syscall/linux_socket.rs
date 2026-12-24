@@ -83,6 +83,7 @@ const O_NONBLOCK_LINUX: u64 = 0o4000;
 
 const POLLIN: i16 = 0x001;
 const POLLOUT: i16 = 0x004;
+const POLLHUP: i16 = 0x010;
 const POLLNVAL: i16 = 0x020;
 const POLLFD_SIZE: usize = 8;
 const MAX_POLL_FDS: u64 = 1024;
@@ -1559,17 +1560,42 @@ pub fn poll_fd_events(fd: u32, events: i16) -> i16 {
     match socket_events {
         Some(r) => r & events,
         None => {
-            if task.process.fd_table.lock().contains(fd) {
-                let mut r = 0i16;
-                if events & POLLIN != 0 {
-                    r |= POLLIN;
+            use strat9_abi::data::{
+                WAIT_EVENT_HANGUP, WAIT_EVENT_READABLE, WAIT_EVENT_WRITABLE,
+            };
+            let table = task.process.fd_table.lock();
+            match table.get(fd) {
+                Ok(file) => {
+                    let wait_mask =
+                        WAIT_EVENT_READABLE | WAIT_EVENT_WRITABLE | WAIT_EVENT_HANGUP;
+                    match file.poll(wait_mask) {
+                        Ok(mask) => {
+                            let mut r = 0i16;
+                            if mask & (WAIT_EVENT_READABLE as u64) != 0 && events & POLLIN != 0 {
+                                r |= POLLIN;
+                            }
+                            if mask & (WAIT_EVENT_WRITABLE as u64) != 0 && events & POLLOUT != 0 {
+                                r |= POLLOUT;
+                            }
+                            if mask & (WAIT_EVENT_HANGUP as u64) != 0 {
+                                r |= POLLHUP;
+                            }
+                            r
+                        }
+                        Err(SyscallError::NotImplemented) => {
+                            let mut r = 0i16;
+                            if events & POLLIN != 0 {
+                                r |= POLLIN;
+                            }
+                            if events & POLLOUT != 0 {
+                                r |= POLLOUT;
+                            }
+                            r
+                        }
+                        Err(_) => 0,
+                    }
                 }
-                if events & POLLOUT != 0 {
-                    r |= POLLOUT;
-                }
-                r
-            } else {
-                POLLNVAL
+                Err(_) => POLLNVAL,
             }
         }
     }

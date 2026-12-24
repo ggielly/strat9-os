@@ -113,15 +113,18 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket/raw), `b
 - `/net` paths go through the silo unveil policy. `poll`/`ppoll`,
   `epoll_wait`/`epoll_pwait`/`epoll_pwait2` and `recvmmsg` honour signed/
   timespec timeouts (0 immediate, negative/NULL infinite) and block on a
-  shared wait queue woken by `AF_UNIX` send/accept/close events and timer
-  deadlines; timeout returns 0 for poll/epoll and `EAGAIN` for `recvmmsg` when
-  no message arrived, while signals return `EINTR`.
+  shared wait queue woken by `AF_UNIX` send/accept/close events, seccomp
+  listener notifications, VFS pipe data/space/close transitions (pipe fds
+  report real `POLLIN`/`POLLOUT`/`POLLHUP` readiness instead of always-ready)
+  and timer deadlines; timeout returns 0 for poll/epoll and `EAGAIN` for
+  `recvmmsg` when no message arrived, while signals return `EINTR`.
 
 ### Not covered yet
 
-- **Sockets**: per-message `MSG_WAITFORONE` semantics beyond switching
-  subsequent iterations to nonblocking. `sendmmsg`/`recvmmsg` iterate the existing
-  `sendmsg`/`recvmsg` paths and fill `msg_len`.
+- **Sockets**: `sendmmsg`/`recvmmsg` iterate the existing `sendmsg`/`recvmsg`
+  paths and fill `msg_len`; `MSG_WAITFORONE` switches subsequent `recvmmsg`
+  iterations to nonblocking and returns once the currently available messages
+  are drained without waiting for another.
   `connect` waits up to 5s for ESTABLISHED via `/net/tcp/connections` when that
   info file is available (and returns `ECONNREFUSED` on CLOSED); without it it
   returns after the connect handle opens. `accept` fills the peer address from
@@ -218,7 +221,11 @@ Sockets: `socket` (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket/raw), `b
   `SECCOMP_RET_ALLOW`/`LOG` (allow), `SECCOMP_RET_ERRNO` (custom errno),
   `SECCOMP_RET_TRAP` (`SIGSYS`), `SECCOMP_RET_KILL_PROCESS`/`KILL_THREAD`
   (`SIGSYS`), `SECCOMP_RET_TRACE` (`-ENOSYS`, no tracer attached) and
-  `SECCOMP_RET_USER_NOTIF`. Filters stack across loaded programs
+  `SECCOMP_RET_USER_NOTIF`. `SECCOMP_RET_TRAP` delivers `SIGSYS`; with an
+  `SA_SIGINFO` handler the kernel builds a 128-byte Linux `siginfo_t`
+  (`si_signo=31`, `si_code=SYS_SECCOMP`, `si_syscall`, `si_arch`,
+  `si_call_addr`) plus a zeroed 968-byte `ucontext_t` on the user stack and
+  passes them in `rsi`/`rdx` alongside the signal number in `rdi`. Filters stack across loaded programs
   (kill > trap > errno > user-notif > trace > allow), are inherited across
   `fork`, and combine with silo seccomp rules. Linux `clone(CLONE_THREAD)`
   threads share the owning `Process`, so `SECCOMP_FILTER_FLAG_TSYNC` filters
@@ -390,7 +397,9 @@ normal `[[silos.strates]]` binary.
   `SPLICE_F_NONBLOCK`/pending retry, `TEE`, Linux `splice`/`tee`/`fallocate`
   syscalls, `IOSQE_IO_DRAIN` with linked failure/continuation and
   cross-batch timeout ordering, `TSYNC` propagation to a pre-existing thread,
-  ADDFD to a `fork`ed process and to a Linux socket fd, network-namespace TCP/UDP loopback
+  ADDFD to a `fork`ed process and to a Linux socket fd, `SA_SIGINFO`
+  `SECCOMP_RET_TRAP` siginfo capture, pipe poll readiness/wakeup and
+  `MSG_WAITFORONE`, network-namespace TCP/UDP loopback
   (`bind`/`listen`/`connect`/`accept`/adopt and UDP datagrams),
   cgroup-namespace `/sys/fs/cgroup` reads, path-isolation checks and writable
   limit controls with parent-limit clamping plus `/proc/self/cgroup`,
