@@ -1,0 +1,487 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+//! In-process application framework and shell-wide state types.
+//!
+//! Every application is an `App` trait object owned by its window in
+//! `desktop.rs`; the desktop forwards input in window-content-local
+//! coordinates and dispatches the actions returned by apps. Application
+//! modules are deliberately isolated: each stub file can be replaced by its
+//! full implementation without touching shared shell files.
+//!
+//! Input coordinate convention: `local_x`/`local_y` are relative to the
+//! window content rectangle's top-left corner. `paint` receives `content` in
+//! surface coordinates and draws through the clipped `Canvas`.
+//!
+//! `text()` receives UTF-8 `TEXT` records, including `\n`, `\t`, 0x08
+//! backspace and `Ctrl`-letter control bytes. `key()` receives every `KEY`
+//! press/release scancode (set 1; E0-extended keys carry the 0x100 bit:
+//! arrows 0x14B/0x14D/0x148/0x150, Delete 0x153, Home 0x147, End 0x14F,
+//! PgUp 0x149, PgDn 0x151, Enter 0x1C, Backspace 0x0E, Tab 0x0F, Escape
+//! 0x01) plus the modifier state. Applications must not handle Enter or
+//! Backspace twice when they already handle them in `text()`.
+
+use alloc::{boxed::Box, string::String, vec::Vec};
+use lucarne_theme::{serenity::Rect as ThemeRect, win95};
+
+use crate::desktop::Canvas;
+
+mod calculator;
+mod configedit;
+mod devices;
+mod diskmap;
+mod disks;
+mod events;
+mod files;
+mod help;
+mod imageviewer;
+mod maintenance;
+mod notepad;
+mod notifications;
+mod player;
+mod recycle;
+mod search;
+mod settings;
+mod shortcuts;
+mod taskmgr;
+
+/// Window kinds managed by the desktop.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WinKind {
+    Terminal,
+    Widgets,
+    Files,
+    RecycleBin,
+    Notepad,
+    Calculator,
+    Search,
+    TaskManager,
+    Settings,
+    ImageViewer,
+    MediaPlayer,
+    DiskMap,
+    Shortcuts,
+    Notifications,
+    DeviceManager,
+    EventViewer,
+    DiskManagement,
+    ConfigEditor,
+    Maintenance,
+    Help,
+}
+
+/// Static metadata of one application window.
+#[derive(Clone, Copy, Debug)]
+pub struct AppMeta {
+    pub title: &'static str,
+    pub icon: win95::WindowIcon,
+    /// Content size when the window first opens.
+    pub open_content: (u32, u32),
+    /// Minimum content size when the window is resized.
+    pub min_content: (u32, u32),
+    /// Menu-bar labels drawn under the title bar.
+    pub menus: &'static [&'static str],
+}
+
+const MENUS_DEFAULT: &[&str] = &["File", "View", "Help"];
+const MENUS_EDIT: &[&str] = &["File", "Edit", "View", "Help"];
+const MENUS_NOTE: &[&str] = &["File", "Edit", "Format", "Help"];
+const MENUS_TASK: &[&str] = &["File", "Options", "View", "Help"];
+const MENUS_PLAY: &[&str] = &["File", "View", "Play", "Help"];
+
+/// Metadata (title, icon, sizes, menus) for `kind`.
+pub fn meta(kind: WinKind) -> AppMeta {
+    match kind {
+        WinKind::Terminal => AppMeta {
+            title: "Terminal",
+            icon: win95::WindowIcon::Terminal,
+            open_content: (crate::desktop::CONTENT_W, crate::desktop::CONTENT_H),
+            min_content: (crate::desktop::CONTENT_W, crate::desktop::CONTENT_H),
+            menus: MENUS_EDIT,
+        },
+        WinKind::Widgets => AppMeta {
+            title: "Widgets",
+            icon: win95::WindowIcon::Generic,
+            open_content: (360, 240),
+            min_content: (320, 200),
+            menus: MENUS_EDIT,
+        },
+        WinKind::Files => AppMeta {
+            title: "Files",
+            icon: win95::WindowIcon::FileManager,
+            open_content: (640, 420),
+            min_content: (360, 220),
+            menus: MENUS_EDIT,
+        },
+        WinKind::RecycleBin => AppMeta {
+            title: "Recycle Bin",
+            icon: win95::WindowIcon::RecycleBin,
+            open_content: (480, 360),
+            min_content: (280, 180),
+            menus: MENUS_DEFAULT,
+        },
+        WinKind::Notepad => AppMeta {
+            title: "Notepad",
+            icon: win95::WindowIcon::Notepad,
+            open_content: (520, 380),
+            min_content: (300, 200),
+            menus: MENUS_NOTE,
+        },
+        WinKind::Calculator => AppMeta {
+            title: "Calculator",
+            icon: win95::WindowIcon::Calculator,
+            open_content: (320, 360),
+            min_content: (280, 260),
+            menus: MENUS_DEFAULT,
+        },
+        WinKind::Search => AppMeta {
+            title: "Search",
+            icon: win95::WindowIcon::Search,
+            open_content: (480, 360),
+            min_content: (320, 200),
+            menus: MENUS_EDIT,
+        },
+        WinKind::TaskManager => AppMeta {
+            title: "Task Manager",
+            icon: win95::WindowIcon::TaskManager,
+            open_content: (560, 380),
+            min_content: (360, 220),
+            menus: MENUS_TASK,
+        },
+        WinKind::Settings => AppMeta {
+            title: "Settings",
+            icon: win95::WindowIcon::Settings,
+            open_content: (640, 420),
+            min_content: (360, 220),
+            menus: MENUS_DEFAULT,
+        },
+        WinKind::ImageViewer => AppMeta {
+            title: "Image Viewer",
+            icon: win95::WindowIcon::ImageViewer,
+            open_content: (480, 340),
+            min_content: (320, 200),
+            menus: MENUS_DEFAULT,
+        },
+        WinKind::MediaPlayer => AppMeta {
+            title: "Media Player",
+            icon: win95::WindowIcon::MediaPlayer,
+            open_content: (520, 340),
+            min_content: (320, 200),
+            menus: MENUS_PLAY,
+        },
+        WinKind::DiskMap => AppMeta {
+            title: "Disk Map",
+            icon: win95::WindowIcon::DiskMap,
+            open_content: (600, 400),
+            min_content: (360, 240),
+            menus: MENUS_DEFAULT,
+        },
+        WinKind::Shortcuts => AppMeta {
+            title: "Shortcuts",
+            icon: win95::WindowIcon::Shortcuts,
+            open_content: (480, 360),
+            min_content: (280, 180),
+            menus: MENUS_EDIT,
+        },
+        WinKind::Notifications => AppMeta {
+            title: "Notifications",
+            icon: win95::WindowIcon::Notifications,
+            open_content: (480, 360),
+            min_content: (280, 180),
+            menus: MENUS_DEFAULT,
+        },
+        WinKind::DeviceManager => AppMeta {
+            title: "Device Manager",
+            icon: win95::WindowIcon::DeviceManager,
+            open_content: (480, 360),
+            min_content: (280, 180),
+            menus: MENUS_DEFAULT,
+        },
+        WinKind::EventViewer => AppMeta {
+            title: "Event Viewer",
+            icon: win95::WindowIcon::EventViewer,
+            open_content: (480, 360),
+            min_content: (280, 180),
+            menus: MENUS_DEFAULT,
+        },
+        WinKind::DiskManagement => AppMeta {
+            title: "Disk Management",
+            icon: win95::WindowIcon::DiskManagement,
+            open_content: (480, 360),
+            min_content: (280, 180),
+            menus: MENUS_DEFAULT,
+        },
+        WinKind::ConfigEditor => AppMeta {
+            title: "Config Editor",
+            icon: win95::WindowIcon::ConfigEditor,
+            open_content: (480, 360),
+            min_content: (280, 180),
+            menus: MENUS_EDIT,
+        },
+        WinKind::Maintenance => AppMeta {
+            title: "Maintenance",
+            icon: win95::WindowIcon::Maintenance,
+            open_content: (480, 360),
+            min_content: (280, 180),
+            menus: MENUS_DEFAULT,
+        },
+        WinKind::Help => AppMeta {
+            title: "Help",
+            icon: win95::WindowIcon::Help,
+            open_content: (480, 360),
+            min_content: (280, 180),
+            menus: MENUS_DEFAULT,
+        },
+    }
+}
+
+/// One decoded key press or release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyEvent {
+    pub code: u16,
+    pub pressed: bool,
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+}
+
+/// Shell-global options shared with apps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShellConfig {
+    pub show_desktop_icons: bool,
+    pub clock_24h: bool,
+    pub toasts: bool,
+}
+
+impl Default for ShellConfig {
+    fn default() -> Self {
+        Self {
+            show_desktop_icons: true,
+            clock_24h: true,
+            toasts: true,
+        }
+    }
+}
+
+/// One notification entry kept by the shell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notification {
+    pub title: String,
+    pub body: String,
+    pub time_sec: i64,
+}
+
+/// One shell event recorded for the Event Viewer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventRecord {
+    pub time_sec: i64,
+    pub source: &'static str,
+    pub message: String,
+}
+
+/// One logical recycle-bin entry backed by a physical `/ram` move.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrashItem {
+    pub name: String,
+    pub orig_path: String,
+    pub trash_path: String,
+    pub size: u64,
+}
+
+/// Per-paint and per-input environment handed to an app.
+#[allow(dead_code)] // Shell fields consumed by app implementations in M2+.
+pub struct AppEnv<'a> {
+    pub now_ns: u64,
+    pub content: ThemeRect,
+    pub output_w: u32,
+    pub output_h: u32,
+    pub config: &'a ShellConfig,
+    pub notifications: &'a [Notification],
+    pub events: &'a [EventRecord],
+    pub trash: &'a [TrashItem],
+}
+
+/// Shell-level configuration mutations requested by an app.
+#[allow(dead_code)] // Requested by app implementations in M2+.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigChange {
+    ToggleDesktopIcons,
+    ToggleClock24h,
+    ToggleToasts,
+}
+
+/// Shell actions an app may request from the desktop.
+#[allow(dead_code)] // Shell surface consumed by app implementations in M2+.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppAction {
+    OpenApp(WinKind),
+    OpenFile(String),
+    Close,
+    Notify { title: String, body: String },
+    SetConfig(ConfigChange),
+    TrashPath(String),
+    RestoreTrash(usize),
+    EmptyTrash,
+}
+
+/// One in-process application window's state and input handlers.
+pub trait App {
+    /// Paint the app inside `content` (surface coordinates, already filled
+    /// with the theme content background by the desktop).
+    fn paint(&self, canvas: &mut Canvas, content: ThemeRect, env: &AppEnv);
+
+    /// Pointer button press inside the app content. Return true when the app
+    /// state changed and its content must be repainted.
+    fn pointer_press(
+        &mut self,
+        _local_x: i32,
+        _local_y: i32,
+        _button: u8,
+        _env: &AppEnv,
+        _out: &mut Vec<AppAction>,
+    ) -> bool {
+        false
+    }
+
+    /// Pointer button release for a previously delivered press.
+    fn pointer_release(
+        &mut self,
+        _local_x: i32,
+        _local_y: i32,
+        _button: u8,
+        _env: &AppEnv,
+        _out: &mut Vec<AppAction>,
+    ) -> bool {
+        false
+    }
+
+    /// Pointer motion over the app content (hover, drag).
+    fn pointer_motion(
+        &mut self,
+        _local_x: i32,
+        _local_y: i32,
+        _env: &AppEnv,
+        _out: &mut Vec<AppAction>,
+    ) -> bool {
+        false
+    }
+
+    /// Mouse-wheel axis event over the app content.
+    fn pointer_axis(
+        &mut self,
+        _local_x: i32,
+        _local_y: i32,
+        _delta: i32,
+        _env: &AppEnv,
+        _out: &mut Vec<AppAction>,
+    ) -> bool {
+        false
+    }
+
+    /// Raw key press/release (see the module docs for scancode conventions).
+    fn key(&mut self, _key: KeyEvent, _env: &AppEnv, _out: &mut Vec<AppAction>) -> bool {
+        false
+    }
+
+    /// Decoded UTF-8 text and control bytes.
+    fn text(&mut self, _text: &str, _env: &AppEnv, _out: &mut Vec<AppAction>) -> bool {
+        false
+    }
+
+    /// Periodic tick (at most one per recv timeout).
+    fn tick(&mut self, _env: &AppEnv, _out: &mut Vec<AppAction>) -> bool {
+        false
+    }
+
+    /// Open a path or perform the app-specific open action.
+    fn open_path(&mut self, _path: &str, _env: &AppEnv, _out: &mut Vec<AppAction>) -> bool {
+        false
+    }
+}
+
+/// Default stub body: shows the app title and the M1 limits note.
+pub struct Placeholder {
+    kind: WinKind,
+}
+
+impl Placeholder {
+    /// Create a placeholder for `kind`.
+    pub fn new(kind: WinKind) -> Self {
+        Self { kind }
+    }
+}
+
+impl App for Placeholder {
+    fn paint(&self, canvas: &mut Canvas, content: ThemeRect, env: &AppEnv) {
+        let _ = env;
+        let m = meta(self.kind);
+        win95::draw_text_aa_bold(
+            canvas,
+            content.x + 12,
+            content.y + 12,
+            m.title,
+            win95::WINDOW_TEXT,
+            content,
+        );
+        win95::draw_text_aa(
+            canvas,
+            content.x + 12,
+            content.y + 34,
+            "Module ready",
+            win95::WINDOW_TEXT,
+            content,
+        );
+        win95::draw_text_aa(
+            canvas,
+            content.x + 12,
+            content.y + 54,
+            "Limits: M1 stub; no VFS or system data is loaded yet.",
+            win95::DISABLED,
+            content,
+        );
+    }
+}
+
+/// Create the owned state for `kind`, or `None` for terminal/widget windows
+/// that the desktop special-cases.
+pub fn create(kind: WinKind) -> Option<Box<dyn App>> {
+    Some(match kind {
+        WinKind::Terminal | WinKind::Widgets => return None,
+        WinKind::Files => files::new(),
+        WinKind::RecycleBin => recycle::new(),
+        WinKind::Notepad => notepad::new(),
+        WinKind::Calculator => calculator::new(),
+        WinKind::Search => search::new(),
+        WinKind::TaskManager => taskmgr::new(),
+        WinKind::Settings => settings::new(),
+        WinKind::ImageViewer => imageviewer::new(),
+        WinKind::MediaPlayer => player::new(),
+        WinKind::DiskMap => diskmap::new(),
+        WinKind::Shortcuts => shortcuts::new(),
+        WinKind::Notifications => notifications::new(),
+        WinKind::DeviceManager => devices::new(),
+        WinKind::EventViewer => events::new(),
+        WinKind::DiskManagement => disks::new(),
+        WinKind::ConfigEditor => configedit::new(),
+        WinKind::Maintenance => maintenance::new(),
+        WinKind::Help => help::new(),
+    })
+}
