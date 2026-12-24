@@ -169,7 +169,9 @@ impl BootAllocator {
             }
 
             let alloc_start = align_up(region.start, align);
-            let alloc_end = alloc_start.checked_add(size)?;
+            let Some(alloc_end) = alloc_start.checked_add(size) else {
+                continue;
+            };
             if alloc_end > region.end {
                 continue;
             }
@@ -208,7 +210,9 @@ impl BootAllocator {
             }
 
             let alloc_start = align_up(region.start, align);
-            let alloc_end = alloc_start.checked_add(size)?;
+            let Some(alloc_end) = alloc_start.checked_add(size) else {
+                continue;
+            };
             if alloc_end > region.end {
                 continue;
             }
@@ -565,15 +569,27 @@ static PROTECTED_RANGES_CACHE_SIZE: [core::sync::atomic::AtomicU64; MAX_PROTECTE
     [const { core::sync::atomic::AtomicU64::new(0) }; MAX_PROTECTED_RANGES];
 static PROTECTED_RANGES_CACHE_GEN: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
+/// Non-zero when the lock-free mirror contains at least one active range.
+///
+/// Lets the buddy alloc/free fast path avoid the seqlock loop and 32-entry
+/// scan when no protected ranges are configured (the normal boot case).
+static PROTECTED_RANGES_CACHE_ANY: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
 
+/// Publish the lock-free mirror. Caller must hold `PROTECTED_RANGES`.
 fn publish_protected_ranges_cache(ranges: &[Option<(u64, u64)>]) {
     use core::sync::atomic::Ordering;
     PROTECTED_RANGES_CACHE_GEN.fetch_add(1, Ordering::AcqRel);
+    let mut any = 0u64;
     for idx in 0..MAX_PROTECTED_RANGES {
         let (base, size) = ranges.get(idx).copied().flatten().unwrap_or((0, 0));
         PROTECTED_RANGES_CACHE_BASE[idx].store(base, Ordering::Relaxed);
         PROTECTED_RANGES_CACHE_SIZE[idx].store(size, Ordering::Relaxed);
+        if base != 0 || size != 0 {
+            any = 1;
+        }
     }
+    PROTECTED_RANGES_CACHE_ANY.store(any, Ordering::Relaxed);
     PROTECTED_RANGES_CACHE_GEN.fetch_add(1, Ordering::Release);
 }
 
@@ -630,48 +646,57 @@ pub fn alloc_stack(size: usize) -> Option<u64> {
 }
 
 pub fn set_protected_ranges(ranges: &[Option<(u64, u64)>]) {
-    {
-        let mut protected = PROTECTED_RANGES.lock();
-        *protected = [None; MAX_PROTECTED_RANGES];
-        for (dst, src) in protected.iter_mut().zip(ranges.iter().copied()) {
-            *dst = src;
-        }
+    let mut protected = PROTECTED_RANGES.lock();
+    *protected = [None; MAX_PROTECTED_RANGES];
+    for (dst, src) in protected.iter_mut().zip(ranges.iter().copied()) {
+        *dst = src;
     }
-    // Refresh the lock-free mirror so buddy alloc/free sees the new table
-    // without ordering assumptions relative to init.
-    publish_protected_ranges_cache(ranges);
+    // Keep the lock across publication so two writers cannot interleave
+    // inside the seqlock update window (which could expose a torn table).
+    publish_protected_ranges_cache(&protected[..]);
 }
 
 pub fn reset_protected_ranges() {
-    *PROTECTED_RANGES.lock() = [None; MAX_PROTECTED_RANGES];
-    publish_protected_ranges_cache(&[]);
+    let mut protected = PROTECTED_RANGES.lock();
+    *protected = [None; MAX_PROTECTED_RANGES];
+    publish_protected_ranges_cache(&protected[..]);
 }
 
-pub(crate) fn protected_ranges_snapshot() -> [Option<(u64, u64)>; MAX_PROTECTED_RANGES] {
+/// Return the end of the first protected range overlapping `[start, end)`, if any.
+///
+/// Lock-free seqlock read of the cached mirror: never takes the
+/// `PROTECTED_RANGES` spinlock on the alloc/free hot path, and returns
+/// immediately when no protected range is configured.
+pub(crate) fn protected_overlap_end(start: u64, end: u64) -> Option<u64> {
     use core::sync::atomic::Ordering;
-    // Lock-free seqlock read of the cached mirror: never takes the
-    // PROTECTED_RANGES spinlock on the alloc/free hot path.
-    let mut result = [None; MAX_PROTECTED_RANGES];
     loop {
         let gen_start = PROTECTED_RANGES_CACHE_GEN.load(Ordering::Acquire);
         if gen_start & 1 != 0 {
+            core::hint::spin_loop();
             continue;
         }
-        for idx in 0..MAX_PROTECTED_RANGES {
-            let base = PROTECTED_RANGES_CACHE_BASE[idx].load(Ordering::Relaxed);
-            let size = PROTECTED_RANGES_CACHE_SIZE[idx].load(Ordering::Relaxed);
-            result[idx] = if base == 0 && size == 0 {
-                None
-            } else {
-                Some((base, size))
-            };
+        let mut overlap = None;
+        if PROTECTED_RANGES_CACHE_ANY.load(Ordering::Acquire) != 0 {
+            for idx in 0..MAX_PROTECTED_RANGES {
+                let base = PROTECTED_RANGES_CACHE_BASE[idx].load(Ordering::Relaxed);
+                let size = PROTECTED_RANGES_CACHE_SIZE[idx].load(Ordering::Relaxed);
+                if size == 0 {
+                    continue;
+                }
+                let pstart = align_down(base, PAGE_SIZE);
+                let pend = align_up(base.saturating_add(size), PAGE_SIZE);
+                if end <= pstart || start >= pend {
+                    continue;
+                }
+                overlap = Some(pend);
+                break;
+            }
         }
         let gen_end = PROTECTED_RANGES_CACHE_GEN.load(Ordering::Acquire);
         if gen_start == gen_end {
-            break;
+            return overlap;
         }
     }
-    result
 }
 
 #[inline]
@@ -691,10 +716,44 @@ const fn normalize_align(align: usize) -> usize {
 
 #[inline]
 const fn align_up(value: u64, align: u64) -> u64 {
-    (value + align - 1) & !(align - 1)
+    value.saturating_add(align - 1) & !(align - 1)
 }
 
 #[inline]
 const fn align_down(value: u64, align: u64) -> u64 {
     value & !(align - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn align_up_saturates_instead_of_wrapping() {
+        assert_eq!(align_up(u64::MAX - 10, PAGE_SIZE), 0xFFFF_FFFF_FFFF_F000);
+        assert_eq!(align_up(0x1000, PAGE_SIZE), 0x1000);
+    }
+
+    #[test]
+    fn boot_allocator_hands_out_disjoint_aligned_pages() {
+        let mut allocator = BootAllocator::new();
+        allocator.push_region(BootRegion {
+            start: 0x1000,
+            end: 0x5000,
+        });
+        let a = allocator.try_alloc(4096, 4096).unwrap().as_u64();
+        let b = allocator.try_alloc(4096, 4096).unwrap().as_u64();
+        assert_eq!(a, 0x1000);
+        assert_eq!(b, 0x2000);
+        assert!(allocator.try_alloc(0x4000, 4096).is_none());
+    }
+
+    #[test]
+    fn protected_cache_reports_overlap_and_clears() {
+        set_protected_ranges(&[Some((0x2000, 0x1000))]);
+        assert_eq!(protected_overlap_end(0x1FFF, 0x2001), Some(0x3000));
+        assert_eq!(protected_overlap_end(0x3000, 0x4000), None);
+        reset_protected_ranges();
+        assert_eq!(protected_overlap_end(0x2000, 0x3000), None);
+    }
 }

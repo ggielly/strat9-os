@@ -541,7 +541,7 @@ impl MetaSlot {
     #[inline]
     pub fn mark_poisoned(&self) {
         self.fetch_or_guard(meta_guard::POISONED);
-        self.set_flags(self.get_flags() | frame_flags::POISONED);
+        self.or_flags(frame_flags::POISONED);
     }
 
     /// `(generation, guard_bits, vtable_bits)` for serial / shell diagnostics.
@@ -635,7 +635,21 @@ impl MetaSlot {
 
     #[inline]
     pub fn dec_ref(&self) -> u32 {
-        self.refcount.fetch_sub(1, Ordering::Release)
+        let mut current = self.refcount.load(Ordering::Acquire);
+        loop {
+            if current == 0 {
+                return 0;
+            }
+            match self.refcount.compare_exchange_weak(
+                current,
+                current - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return current,
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     #[inline]
@@ -878,10 +892,16 @@ pub fn block_phys_has_poison_guard(frame_phys: u64, order: u8) -> bool {
     if METADATA_BASE_VIRT.load(Ordering::Acquire) == 0 {
         return false; // metadata not yet initialized : no poison possible
     }
+    if order > crate::memory::zone::MAX_ORDER as u8 {
+        return true; // invalid order must never be treated as poison-free
+    }
     let n = 1u64 << order;
     for i in 0..n {
-        let p = PhysAddr::new(frame_phys + i * PAGE_SIZE);
-        if get_meta_slot(p).is_guard_poisoned() {
+        let Some(addr) = frame_phys.checked_add(i.checked_mul(PAGE_SIZE).unwrap_or(u64::MAX))
+        else {
+            return true;
+        };
+        if get_meta_slot(PhysAddr::new(addr)).is_guard_poisoned() {
             return true;
         }
     }
@@ -973,7 +993,11 @@ impl PhysFrame {
 
     /// Create an inclusive range of frames
     pub fn range_inclusive(start: PhysFrame, end: PhysFrame) -> FrameRangeInclusive {
-        FrameRangeInclusive { start, end }
+        FrameRangeInclusive {
+            start,
+            end,
+            finished: false,
+        }
     }
 }
 
@@ -981,6 +1005,7 @@ impl PhysFrame {
 pub struct FrameRangeInclusive {
     pub start: PhysFrame,
     pub end: PhysFrame,
+    finished: bool,
 }
 
 /// Performs the iterator operation for FrameRangeInclusive.
@@ -989,13 +1014,18 @@ impl Iterator for FrameRangeInclusive {
 
     /// Performs the next operation.
     fn next(&mut self) -> Option<Self::Item> {
-        if self.start <= self.end {
-            let frame = self.start;
-            self.start.start_address += 4096u64;
-            Some(frame)
-        } else {
-            None
+        if self.finished || self.start > self.end {
+            return None;
         }
+        let frame = self.start;
+        if self.start >= self.end {
+            self.finished = true;
+        } else if let Some(next) = self.start.start_address.as_u64().checked_add(4096u64) {
+            self.start.start_address = PhysAddr::new(next);
+        } else {
+            self.finished = true;
+        }
+        Some(frame)
     }
 }
 
@@ -1024,5 +1054,31 @@ pub trait FrameAllocator {
     /// Allocate a single frame (convenience method)
     fn alloc_frame(&mut self, token: &IrqDisabledToken) -> Result<PhysFrame, AllocError> {
         self.alloc(0, token)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_range_inclusive_visits_end_and_terminates() {
+        let start = PhysFrame::from_start_address(PhysAddr::new(0x1000)).unwrap();
+        let end = PhysFrame::from_start_address(PhysAddr::new(0x3000)).unwrap();
+        let visited: alloc::vec::Vec<u64> = PhysFrame::range_inclusive(start, end)
+            .map(|frame| frame.start_address.as_u64())
+            .collect();
+        assert_eq!(visited, alloc::vec![0x1000, 0x2000, 0x3000]);
+    }
+
+    #[test]
+    fn frame_range_inclusive_stops_after_top_frame() {
+        let top = PhysFrame::from_start_address(PhysAddr::new(0x000F_FFFF_FFFF_F000)).unwrap();
+        let mut range = PhysFrame::range_inclusive(top, top);
+        assert_eq!(
+            range.next().map(|f| f.start_address.as_u64()),
+            Some(0x000F_FFFF_FFFF_F000)
+        );
+        assert!(range.next().is_none());
     }
 }

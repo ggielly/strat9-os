@@ -254,22 +254,17 @@ struct PendingRegionMap<'a> {
 
 impl Drop for PendingRegionMap<'_> {
     fn drop(&mut self) {
-        if self.committed {
+        if self.committed || self.page_count == 0 {
             return;
         }
-        for i in 0..self.page_count {
-            let addr = self.start + i as u64 * self.page_bytes;
-            if let Some(mapping) = self.space.effective_mapping_by_start(addr) {
-                self.space
-                    .teardown_effective_mapping_for_drop_unlocked(mapping);
-            }
-        }
-        if self.page_count != 0 {
-            crate::arch::tlb::shootdown_range(
-                VirtAddr::new(self.start),
-                VirtAddr::new(self.start + self.page_count as u64 * self.page_bytes),
-            );
-        }
+        let page_size = if self.page_bytes == VmaPageSize::Huge.bytes() {
+            VmaPageSize::Huge
+        } else {
+            VmaPageSize::Small
+        };
+        let _ =
+            self.space
+                .rollback_partially_mapped_unlocked(self.start, self.page_count, page_size);
     }
 }
 
@@ -346,39 +341,39 @@ impl AddressSpace {
     /// from the kernel PML4. This shares the kernel's L3/L2/L1 subtrees so
     /// kernel mapping changes propagate automatically.
     pub fn new_user() -> Result<Self, &'static str> {
-    #[cfg(target_arch = "riscv64")]
-    {
-        // Sv39 per-process root: high-half kernel entries are shared,
-        // low-half kernel entries are deep-copied so user mappings can
-        // never modify the kernel's tables.
-        let new_root = crate::arch::riscv64::paging::alloc_root()
-            .map_err(|_| "Failed to allocate Sv39 root frame")?;
-        if crate::arch::riscv64::paging::clone_kernel_mappings(new_root).is_err() {
-            crate::sync::with_irqs_disabled(|token| {
-                crate::memory::free_frame(
-                    token,
-                    crate::memory::PhysFrame {
-                        start_address: PhysAddr::new(new_root),
-                    },
-                );
-            });
-            return Err("Failed to clone kernel mappings into Sv39 root");
-        }
-        let new_l4_virt = VirtAddr::new(crate::memory::phys_to_virt(new_root));
-        log::debug!("User address space created: Sv39 root={:#x}", new_root);
-        return Ok(AddressSpace {
-            cr3_phys: PhysAddr::new(new_root),
-            l4_table_virt: new_l4_virt,
-            is_kernel: false,
-            active_cpu_mask: AtomicU32::new(0),
-            regions: SpinLock::new(BTreeMap::new()),
-            effective_mappings: SpinLock::new(BTreeMap::new()),
-            owner_pid: AtomicU32::new(0),
-            silo_memory_account: SpinLock::new(None),
-            locked_mappings: SpinLock::new(BTreeMap::new()),
-        });
-    }
         let _lock = user_copy_lock().lock();
+        #[cfg(target_arch = "riscv64")]
+        {
+            // Sv39 per-process root: high-half kernel entries are shared,
+            // low-half kernel entries are deep-copied so user mappings can
+            // never modify the kernel's tables.
+            let new_root = crate::arch::riscv64::paging::alloc_root()
+                .map_err(|_| "Failed to allocate Sv39 root frame")?;
+            if crate::arch::riscv64::paging::clone_kernel_mappings(new_root).is_err() {
+                crate::sync::with_irqs_disabled(|token| {
+                    crate::memory::free_frame(
+                        token,
+                        crate::memory::PhysFrame {
+                            start_address: PhysAddr::new(new_root),
+                        },
+                    );
+                });
+                return Err("Failed to clone kernel mappings into Sv39 root");
+            }
+            let new_l4_virt = VirtAddr::new(crate::memory::phys_to_virt(new_root));
+            log::debug!("User address space created: Sv39 root={:#x}", new_root);
+            return Ok(AddressSpace {
+                cr3_phys: PhysAddr::new(new_root),
+                l4_table_virt: new_l4_virt,
+                is_kernel: false,
+                active_cpu_mask: AtomicU32::new(0),
+                regions: SpinLock::new(BTreeMap::new()),
+                effective_mappings: SpinLock::new(BTreeMap::new()),
+                owner_pid: AtomicU32::new(0),
+                silo_memory_account: SpinLock::new(None),
+                locked_mappings: SpinLock::new(BTreeMap::new()),
+            });
+        }
         // Allocate a frame for the new PML4 table.
         let new_l4_phys =
             crate::sync::with_irqs_disabled(|token| crate::memory::allocate_frame(token))
@@ -443,7 +438,8 @@ impl AddressSpace {
                     let mut buddy = crate::memory::paging::BuddyFrameAllocator;
                     let mmio_flags = PageTableFlags::PRESENT
                         | PageTableFlags::WRITABLE
-                        | PageTableFlags::NO_CACHE;
+                        | PageTableFlags::NO_CACHE
+                        | PageTableFlags::NO_EXECUTE;
                     let lapic_page =
                         Page::<Size4KiB>::containing_address(VirtAddr::new(lapic_virt));
                     let lapic_frame =
@@ -666,6 +662,9 @@ impl AddressSpace {
     /// by `fork` and are released automatically by unmap/teardown.
     pub fn mlock_range(&self, start: u64, len: u64) -> Result<usize, &'static str> {
         let end = validate_lock_range(start, len)?;
+        // Serialize with map/unmap/fork permission mutations so a snapshot
+        // handle cannot be pinned after its mapping was torn down.
+        let _lock = user_copy_lock().lock();
 
         let candidates: Vec<(u64, BlockHandle, u64)> = {
             let mappings = self.effective_mappings.lock();
@@ -720,6 +719,7 @@ impl AddressSpace {
     /// so unlocking is deliberately conservative rather than leaking a pin.
     pub fn munlock_range(&self, start: u64, len: u64) -> Result<usize, &'static str> {
         let end = validate_lock_range(start, len)?;
+        let _lock = user_copy_lock().lock();
         let mut removed: Vec<BlockHandle> = Vec::new();
         {
             let mut locked = self.locked_mappings.lock();
@@ -785,6 +785,7 @@ impl AddressSpace {
 
     /// Binds this address space to the given process identifier.
     pub fn set_owner_pid(&self, pid: Pid) {
+        let _lock = user_copy_lock().lock();
         let previous = self.owner_pid.swap(pid, Ordering::Relaxed);
         let mappings: Vec<EffectiveMapping> = {
             let guard = self.effective_mappings.lock();
@@ -850,7 +851,7 @@ impl AddressSpace {
     ) -> Result<(), &'static str> {
         let _lock = user_copy_lock().lock();
         let page_bytes = page_size.bytes();
-        if page_count == 0 || start % page_bytes != 0 {
+        if page_count == 0 || start == 0 || start % page_bytes != 0 {
             return Err("Invalid region arguments");
         }
         let len = (page_count as u64)
@@ -1066,28 +1067,49 @@ impl AddressSpace {
             })
             .is_err()
         {
-            unsafe {
+            let unmapped = unsafe {
                 let mut mapper = self.mapper();
                 match vma.page_size {
                     VmaPageSize::Small => {
-                        let page =
-                            Page::<Size4KiB>::from_start_address(VirtAddr::new(page_addr)).unwrap();
-                        if let Ok((_, flush)) = mapper.unmap(page) {
-                            flush.flush();
+                        match Page::<Size4KiB>::from_start_address(VirtAddr::new(page_addr)) {
+                            Ok(page) => match mapper.unmap(page) {
+                                Ok((_, flush)) => {
+                                    flush.flush();
+                                    true
+                                }
+                                Err(_) => false,
+                            },
+                            Err(_) => false,
                         }
                     }
                     VmaPageSize::Huge => {
-                        let page =
-                            Page::<Size2MiB>::from_start_address(VirtAddr::new(page_addr)).unwrap();
-                        if let Ok((_, flush)) = mapper.unmap(page) {
-                            flush.flush();
+                        match Page::<Size2MiB>::from_start_address(VirtAddr::new(page_addr)) {
+                            Ok(page) => match mapper.unmap(page) {
+                                Ok((_, flush)) => {
+                                    flush.flush();
+                                    true
+                                }
+                                Err(_) => false,
+                            },
+                            Err(_) => false,
                         }
                     }
                 }
+            };
+            if unmapped {
+                crate::arch::tlb::shootdown_range(
+                    VirtAddr::new(page_addr),
+                    VirtAddr::new(page_addr + page_bytes),
+                );
+                crate::sync::with_irqs_disabled(|token| {
+                    crate::memory::free_phys_contiguous(token, frame, order);
+                });
+            } else {
+                log::error!(
+                "handle_fault: failed to unmap vaddr={:#x} after tracking failure; leaking frame",
+                page_addr
+            );
             }
-            crate::sync::with_irqs_disabled(|token| {
-                crate::memory::free_phys_contiguous(token, frame, order);
-            });
             return Err("Failed to track demand page mapping");
         }
 
@@ -1122,7 +1144,7 @@ impl AddressSpace {
     ) -> Result<(), &'static str> {
         let _lock = user_copy_lock().lock();
         let page_bytes = page_size.bytes();
-        if page_count == 0 || start % page_bytes != 0 {
+        if page_count == 0 || start == 0 || start % page_bytes != 0 {
             return Err("Invalid region arguments");
         }
         let len = (page_count as u64)
@@ -1234,38 +1256,12 @@ impl AddressSpace {
                     page_addr,
                     page_size
                 );
-                // Free frame for this page that failed to map.
+                // Free frame for this page that failed to map. Previously
+                // mapped pages are rolled back by PendingRegionMap::drop after
+                // its TLB shootdown, so their frames are not recycled early.
                 crate::sync::with_irqs_disabled(|token| {
                     crate::memory::free_phys_contiguous(token, frame, order);
                 });
-
-                // Roll back already mapped pages to keep state consistent.
-                for j in (0..mapped_pages).rev() {
-                    let rb_addr = start + (j as u64) * page_bytes;
-                    match page_size {
-                        VmaPageSize::Small => {
-                            use crate::arch::xshim::Size4KiB;
-                            let rb_page =
-                                Page::<Size4KiB>::from_start_address(VirtAddr::new(rb_addr))
-                                    .map_err(|_| "Rollback: invalid 4K page address")?;
-                            if let Ok((_, rb_flush)) = mapper.unmap(rb_page) {
-                                rb_flush.flush();
-                                let _ = self.unregister_effective_mapping_unlocked(rb_addr);
-                            }
-                        }
-                        VmaPageSize::Huge => {
-                            use crate::arch::xshim::Size2MiB;
-                            let rb_page =
-                                Page::<Size2MiB>::from_start_address(VirtAddr::new(rb_addr))
-                                    .map_err(|_| "Rollback: invalid 2M page address")?;
-                            if let Ok((_, rb_flush)) = mapper.unmap(rb_page) {
-                                rb_flush.flush();
-                                let _ = self.unregister_effective_mapping_unlocked(rb_addr);
-                            }
-                        }
-                    }
-                }
-
                 return Err("Failed to map page");
             }
 
@@ -1284,51 +1280,47 @@ impl AddressSpace {
                 })
                 .is_err()
             {
-                match page_size {
+                let current_unmapped = match page_size {
                     VmaPageSize::Small => {
                         use crate::arch::xshim::Size4KiB;
-                        let page = Page::<Size4KiB>::from_start_address(VirtAddr::new(page_addr))
-                            .map_err(|_| "Rollback: invalid 4K page address")?;
-                        if let Ok((_, flush)) = mapper.unmap(page) {
-                            flush.flush();
+                        match Page::<Size4KiB>::from_start_address(VirtAddr::new(page_addr)) {
+                            Ok(page) => match mapper.unmap(page) {
+                                Ok((_, flush)) => {
+                                    flush.flush();
+                                    true
+                                }
+                                Err(_) => false,
+                            },
+                            Err(_) => false,
                         }
                     }
                     VmaPageSize::Huge => {
                         use crate::arch::xshim::Size2MiB;
-                        let page = Page::<Size2MiB>::from_start_address(VirtAddr::new(page_addr))
-                            .map_err(|_| "Rollback: invalid 2M page address")?;
-                        if let Ok((_, flush)) = mapper.unmap(page) {
-                            flush.flush();
+                        match Page::<Size2MiB>::from_start_address(VirtAddr::new(page_addr)) {
+                            Ok(page) => match mapper.unmap(page) {
+                                Ok((_, flush)) => {
+                                    flush.flush();
+                                    true
+                                }
+                                Err(_) => false,
+                            },
+                            Err(_) => false,
                         }
                     }
-                }
-                crate::sync::with_irqs_disabled(|token| {
-                    crate::memory::free_phys_contiguous(token, frame, order);
-                });
-                for j in (0..mapped_pages).rev() {
-                    let rb_addr = start + (j as u64) * page_bytes;
-                    match page_size {
-                        VmaPageSize::Small => {
-                            use crate::arch::xshim::Size4KiB;
-                            let rb_page =
-                                Page::<Size4KiB>::from_start_address(VirtAddr::new(rb_addr))
-                                    .map_err(|_| "Rollback: invalid 4K page address")?;
-                            if let Ok((_, rb_flush)) = mapper.unmap(rb_page) {
-                                rb_flush.flush();
-                                let _ = self.unregister_effective_mapping_unlocked(rb_addr);
-                            }
-                        }
-                        VmaPageSize::Huge => {
-                            use crate::arch::xshim::Size2MiB;
-                            let rb_page =
-                                Page::<Size2MiB>::from_start_address(VirtAddr::new(rb_addr))
-                                    .map_err(|_| "Rollback: invalid 2M page address")?;
-                            if let Ok((_, rb_flush)) = mapper.unmap(rb_page) {
-                                rb_flush.flush();
-                                let _ = self.unregister_effective_mapping_unlocked(rb_addr);
-                            }
-                        }
-                    }
+                };
+                if current_unmapped {
+                    crate::arch::tlb::shootdown_range(
+                        VirtAddr::new(page_addr),
+                        VirtAddr::new(page_addr + page_bytes),
+                    );
+                    crate::sync::with_irqs_disabled(|token| {
+                        crate::memory::free_phys_contiguous(token, frame, order);
+                    });
+                } else {
+                    log::error!(
+                        "map_region: failed to unmap vaddr={:#x} after tracking failure; leaking frame",
+                        page_addr
+                    );
                 }
                 return Err("Failed to track mapped region page");
             }
@@ -1424,7 +1416,7 @@ impl AddressSpace {
         let _lock = user_copy_lock().lock();
         let page_count = handles.len();
         let page_bytes = page_size.bytes();
-        if page_count == 0 || start % page_bytes != 0 {
+        if page_count == 0 || start == 0 || start % page_bytes != 0 {
             return Err("Invalid shared region arguments");
         }
         if mapping_cap_ids.is_some_and(|cap_ids| cap_ids.len() != page_count) {
@@ -1437,6 +1429,14 @@ impl AddressSpace {
         const USER_SPACE_END: u64 = crate::memory::userslice::USER_SPACE_END;
         if end > USER_SPACE_END {
             return Err("Shared region out of user-space range");
+        }
+        for handle in handles.iter().copied() {
+            if !handle.is_valid()
+                || handle.size_bytes() < page_bytes
+                || !handle.base.is_aligned(page_bytes)
+            {
+                return Err("Shared mapping handle is not aligned or large enough");
+            }
         }
 
         {
@@ -1496,31 +1496,8 @@ impl AddressSpace {
             };
 
             if !map_ok {
-                for rollback in (0..mapped_pages).rev() {
-                    let rb_addr = start + (rollback as u64) * page_bytes;
-                    match page_size {
-                        VmaPageSize::Small => {
-                            if let Ok(rb_page) =
-                                Page::<Size4KiB>::from_start_address(VirtAddr::new(rb_addr))
-                            {
-                                if let Ok((_, rb_flush)) = mapper.unmap(rb_page) {
-                                    rb_flush.flush();
-                                    let _ = self.unregister_effective_mapping_unlocked(rb_addr);
-                                }
-                            }
-                        }
-                        VmaPageSize::Huge => {
-                            if let Ok(rb_page) =
-                                Page::<Size2MiB>::from_start_address(VirtAddr::new(rb_addr))
-                            {
-                                if let Ok((_, rb_flush)) = mapper.unmap(rb_page) {
-                                    rb_flush.flush();
-                                    let _ = self.unregister_effective_mapping_unlocked(rb_addr);
-                                }
-                            }
-                        }
-                    }
-                }
+                drop(mapper);
+                let _ = self.rollback_partially_mapped_unlocked(start, mapped_pages, page_size);
                 return Err("Failed to map shared page");
             }
 
@@ -1536,51 +1513,8 @@ impl AddressSpace {
                 })
                 .is_err()
             {
-                match page_size {
-                    VmaPageSize::Small => {
-                        if let Ok(page) =
-                            Page::<Size4KiB>::from_start_address(VirtAddr::new(page_addr))
-                        {
-                            if let Ok((_, flush)) = mapper.unmap(page) {
-                                flush.flush();
-                            }
-                        }
-                    }
-                    VmaPageSize::Huge => {
-                        if let Ok(page) =
-                            Page::<Size2MiB>::from_start_address(VirtAddr::new(page_addr))
-                        {
-                            if let Ok((_, flush)) = mapper.unmap(page) {
-                                flush.flush();
-                            }
-                        }
-                    }
-                }
-                for rollback in (0..mapped_pages).rev() {
-                    let rb_addr = start + (rollback as u64) * page_bytes;
-                    match page_size {
-                        VmaPageSize::Small => {
-                            if let Ok(rb_page) =
-                                Page::<Size4KiB>::from_start_address(VirtAddr::new(rb_addr))
-                            {
-                                if let Ok((_, rb_flush)) = mapper.unmap(rb_page) {
-                                    rb_flush.flush();
-                                    let _ = self.unregister_effective_mapping_unlocked(rb_addr);
-                                }
-                            }
-                        }
-                        VmaPageSize::Huge => {
-                            if let Ok(rb_page) =
-                                Page::<Size2MiB>::from_start_address(VirtAddr::new(rb_addr))
-                            {
-                                if let Ok((_, rb_flush)) = mapper.unmap(rb_page) {
-                                    rb_flush.flush();
-                                    let _ = self.unregister_effective_mapping_unlocked(rb_addr);
-                                }
-                            }
-                        }
-                    }
-                }
+                drop(mapper);
+                let _ = self.rollback_partially_mapped_unlocked(start, mapped_pages + 1, page_size);
                 return Err("Failed to track shared mapping");
             }
             mapped_pages += 1;
@@ -1635,45 +1569,19 @@ impl AddressSpace {
     ) -> Result<(), &'static str> {
         let _lock = user_copy_lock().lock();
         let page_bytes = page_size.bytes();
-        // SAFETY: We have logical ownership of this address space.
-        let mut mapper = unsafe { self.mapper() };
-
-        for i in 0..page_count {
-            let page_addr = start + (i as u64) * page_bytes;
-
-            let _frame_addr = match page_size {
-                VmaPageSize::Small => {
-                    use crate::arch::xshim::Size4KiB;
-                    let page = Page::<Size4KiB>::from_start_address(VirtAddr::new(page_addr))
-                        .map_err(|_| "Failed to unmap: invalid 4K page address")?;
-                    let (frame, flush) =
-                        mapper.unmap(page).map_err(|_| "Failed to unmap 4K page")?;
-                    flush.flush();
-                    frame.start_address()
-                }
-                VmaPageSize::Huge => {
-                    use crate::arch::xshim::Size2MiB;
-                    let page = Page::<Size2MiB>::from_start_address(VirtAddr::new(page_addr))
-                        .map_err(|_| "Failed to unmap: invalid 2M page address")?;
-                    let (frame, flush) =
-                        mapper.unmap(page).map_err(|_| "Failed to unmap 2M page")?;
-                    flush.flush();
-                    frame.start_address()
-                }
-            };
-
-            // COW-aware refcount decrement: free only when last mapping disappears.
-            let _ = self.unregister_effective_mapping_unlocked(page_addr);
+        if page_count == 0 || start % page_bytes != 0 {
+            return Err("Invalid unmap region arguments");
         }
-
-        // Remove from VMA tracking.
-        self.regions.lock().remove(&start);
-
-        let end = start + (page_count as u64) * page_bytes;
-
-        // P0 fix: inter-CPU TLB shootdown after unmapping.
-        crate::arch::tlb::shootdown_range(VirtAddr::new(start), VirtAddr::new(end));
-
+        let len = (page_count as u64)
+            .checked_mul(page_bytes)
+            .ok_or("Failed to unmap: length overflow")?;
+        let end = start
+            .checked_add(len)
+            .ok_or("Failed to unmap: address overflow")?;
+        const USER_SPACE_END: u64 = crate::memory::userslice::USER_SPACE_END;
+        if end > USER_SPACE_END {
+            return Err("Failed to unmap: region out of user-space range");
+        }
         log::trace!(
             "Unmapped region: {:#x}..{:#x} ({} pages, size={:?})",
             start,
@@ -1681,27 +1589,7 @@ impl AddressSpace {
             page_count,
             page_size
         );
-
-        crate::trace_mem!(
-            crate::trace::category::MEM_UNMAP,
-            crate::trace::TraceKind::MemUnmap,
-            page_size.bytes(),
-            crate::trace::TraceTaskCtx {
-                task_id: 0,
-                pid: 0,
-                tid: 0,
-                cr3: self.cr3_phys.as_u64(),
-            },
-            0,
-            start,
-            end,
-            page_count as u64
-        );
-
-        let released = (page_count as u64).saturating_mul(page_bytes);
-        self.release_silo_memory(released);
-
-        Ok(())
+        self.unmap_range_unlocked(start, len)
     }
 
     /// Find a free virtual address range of `n_pages` pages of `page_size` starting at or after `hint`.
@@ -1798,155 +1686,174 @@ impl AddressSpace {
         if len == 0 {
             return Ok(());
         }
+        if addr & 0xFFF != 0 {
+            return Err("protect_range: unaligned address");
+        }
         let _lock = user_copy_lock().lock();
         let end = addr
             .checked_add(len)
             .ok_or("protect_range: address overflow")?;
         let mut cursor = addr;
+        let mut touched = false;
+        const COW_BIT: PageTableFlags = PageTableFlags::BIT_9;
 
-        {
-            let regions = self.regions.lock();
-            for (&vma_start, vma) in regions.iter() {
-                let vma_end = vma_start + vma.page_count as u64 * vma.page_size.bytes();
-                if vma_start >= end || vma_end <= addr {
-                    continue;
+        let result: Result<(), &'static str> = (|| {
+            {
+                let regions = self.regions.lock();
+                for (&vma_start, vma) in regions.iter() {
+                    let vma_end = vma_start + vma.page_count as u64 * vma.page_size.bytes();
+                    if vma_start >= end || vma_end <= addr {
+                        continue;
+                    }
+                    if vma.page_size == VmaPageSize::Huge {
+                        let range_start = core::cmp::max(vma_start, addr);
+                        let range_end = core::cmp::min(vma_end, end);
+                        if range_start % vma.page_size.bytes() != 0
+                            || range_end % vma.page_size.bytes() != 0
+                        {
+                            return Err(
+                                "protect_range: partial mprotect of 2MiB pages is not supported",
+                            );
+                        }
+                    }
                 }
-                if vma.page_size == VmaPageSize::Huge {
-                    let range_start = core::cmp::max(vma_start, addr);
-                    let range_end = core::cmp::min(vma_end, end);
-                    if range_start % vma.page_size.bytes() != 0
-                        || range_end % vma.page_size.bytes() != 0
-                    {
-                        return Err(
-                            "protect_range: partial mprotect of 2MiB pages is not supported",
+            }
+
+            while cursor < end {
+                let region_info = {
+                    let regions = self.regions.lock();
+                    regions
+                        .iter()
+                        .find(|(&vma_start, vma)| {
+                            let vma_end = vma_start + vma.page_count as u64 * vma.page_size.bytes();
+                            vma_start < end && vma_end > cursor
+                        })
+                        .map(|(&k, v)| (k, v.clone()))
+                };
+
+                let Some((vma_start, vma)) = region_info else {
+                    break;
+                };
+                touched = true;
+
+                let vma_end = vma_start + vma.page_count as u64 * vma.page_size.bytes();
+                let range_start = core::cmp::max(vma_start, cursor);
+                let range_end = core::cmp::min(vma_end, end);
+                let page_bytes = vma.page_size.bytes();
+                let new_pt_flags = flags.to_page_flags();
+
+                let mut mapper = unsafe { self.mapper() };
+                let mut page_addr = range_start;
+                while page_addr < range_end {
+                    if mapper.translate_addr(VirtAddr::new(page_addr)).is_none() {
+                        page_addr += page_bytes;
+                        continue;
+                    }
+                    let mut page_flags = new_pt_flags;
+                    if flags.writable {
+                        if let Some(mapping) = self.effective_mapping_by_start(page_addr) {
+                            let shared_export = ownership_table().is_shared(mapping.handle);
+                            let refcount = crate::memory::cow::handle_get_refcount(mapping.handle);
+                            if !shared_export && refcount > 1 {
+                                // Shared private page: install it read-only with
+                                // the COW marker so the next write faults and
+                                // copies instead of corrupting the other owner.
+                                page_flags.remove(PageTableFlags::WRITABLE);
+                                page_flags.insert(COW_BIT);
+                            }
+                        }
+                    }
+                    if vma.page_size == VmaPageSize::Huge {
+                        page_flags |= PageTableFlags::HUGE_PAGE;
+                    }
+                    unsafe {
+                        match vma.page_size {
+                            VmaPageSize::Small => {
+                                let page =
+                                    Page::<Size4KiB>::from_start_address(VirtAddr::new(page_addr))
+                                        .map_err(|_| "protect_range: invalid 4K page address")?;
+                                mapper
+                                    .update_flags(page, page_flags)
+                                    .map(|f| f.ignore())
+                                    .map_err(|_| "protect_range: update 4K flags failed")?;
+                            }
+                            VmaPageSize::Huge => {
+                                let page =
+                                    Page::<Size2MiB>::from_start_address(VirtAddr::new(page_addr))
+                                        .map_err(|_| "protect_range: invalid 2M page address")?;
+                                mapper
+                                    .update_flags(page, page_flags)
+                                    .map(|f| f.ignore())
+                                    .map_err(|_| "protect_range: update 2M flags failed")?;
+                            }
+                        }
+                    }
+                    let _ = self.update_effective_mapping_flags_unlocked(page_addr, page_flags);
+                    page_addr += page_bytes;
+                }
+
+                {
+                    let mut regions = self.regions.lock();
+                    regions.remove(&vma_start);
+
+                    if range_start > vma_start {
+                        let leading_pages = ((range_start - vma_start) / page_bytes) as usize;
+                        regions.insert(
+                            vma_start,
+                            VirtualMemoryRegion {
+                                start: vma_start,
+                                page_count: leading_pages,
+                                flags: vma.flags,
+                                vma_type: vma.vma_type,
+                                page_size: vma.page_size,
+                            },
+                        );
+                    }
+
+                    let middle_pages = ((range_end - range_start) / page_bytes) as usize;
+                    if middle_pages > 0 {
+                        regions.insert(
+                            range_start,
+                            VirtualMemoryRegion {
+                                start: range_start,
+                                page_count: middle_pages,
+                                flags,
+                                vma_type: vma.vma_type,
+                                page_size: vma.page_size,
+                            },
+                        );
+                    }
+
+                    if range_end < vma_end {
+                        let trailing_pages = ((vma_end - range_end) / page_bytes) as usize;
+                        regions.insert(
+                            range_end,
+                            VirtualMemoryRegion {
+                                start: range_end,
+                                page_count: trailing_pages,
+                                flags: vma.flags,
+                                vma_type: vma.vma_type,
+                                page_size: vma.page_size,
+                            },
                         );
                     }
                 }
-            }
-        }
 
-        let mut touched = false;
-        while cursor < end {
-            let region_info = {
-                let regions = self.regions.lock();
-                regions
-                    .iter()
-                    .find(|(&vma_start, vma)| {
-                        let vma_end = vma_start + vma.page_count as u64 * vma.page_size.bytes();
-                        vma_start < end && vma_end > cursor
-                    })
-                    .map(|(&k, v)| (k, v.clone()))
-            };
-
-            let Some((vma_start, vma)) = region_info else {
-                break;
-            };
-            touched = true;
-
-            let vma_end = vma_start + vma.page_count as u64 * vma.page_size.bytes();
-            let range_start = core::cmp::max(vma_start, cursor);
-            let range_end = core::cmp::min(vma_end, end);
-            let page_bytes = vma.page_size.bytes();
-            let new_pt_flags = flags.to_page_flags();
-
-            let mut mapper = unsafe { self.mapper() };
-            let mut page_addr = range_start;
-            while page_addr < range_end {
-                if mapper.translate_addr(VirtAddr::new(page_addr)).is_none() {
-                    page_addr += page_bytes;
-                    continue;
-                }
-                unsafe {
-                    match vma.page_size {
-                        VmaPageSize::Small => {
-                            let page =
-                                Page::<Size4KiB>::from_start_address(VirtAddr::new(page_addr))
-                                    .map_err(|_| "protect_range: invalid 4K page address")?;
-                            mapper
-                                .update_flags(page, new_pt_flags)
-                                .map(|f| f.ignore())
-                                .map_err(|_| "protect_range: update 4K flags failed")?;
-                            let _ = self
-                                .update_effective_mapping_flags_unlocked(page_addr, new_pt_flags);
-                        }
-                        VmaPageSize::Huge => {
-                            let mut huge_flags = new_pt_flags;
-                            huge_flags |= PageTableFlags::HUGE_PAGE;
-                            let page =
-                                Page::<Size2MiB>::from_start_address(VirtAddr::new(page_addr))
-                                    .map_err(|_| "protect_range: invalid 2M page address")?;
-                            mapper
-                                .update_flags(page, huge_flags)
-                                .map(|f| f.ignore())
-                                .map_err(|_| "protect_range: update 2M flags failed")?;
-                            let _ =
-                                self.update_effective_mapping_flags_unlocked(page_addr, huge_flags);
-                        }
-                    }
-                }
-                page_addr += page_bytes;
+                cursor = range_end;
             }
 
-            {
-                let mut regions = self.regions.lock();
-                regions.remove(&vma_start);
-
-                if range_start > vma_start {
-                    let leading_pages = ((range_start - vma_start) / page_bytes) as usize;
-                    regions.insert(
-                        vma_start,
-                        VirtualMemoryRegion {
-                            start: vma_start,
-                            page_count: leading_pages,
-                            flags: vma.flags,
-                            vma_type: vma.vma_type,
-                            page_size: vma.page_size,
-                        },
-                    );
-                }
-
-                let middle_pages = ((range_end - range_start) / page_bytes) as usize;
-                if middle_pages > 0 {
-                    regions.insert(
-                        range_start,
-                        VirtualMemoryRegion {
-                            start: range_start,
-                            page_count: middle_pages,
-                            flags,
-                            vma_type: vma.vma_type,
-                            page_size: vma.page_size,
-                        },
-                    );
-                }
-
-                if range_end < vma_end {
-                    let trailing_pages = ((vma_end - range_end) / page_bytes) as usize;
-                    regions.insert(
-                        range_end,
-                        VirtualMemoryRegion {
-                            start: range_end,
-                            page_count: trailing_pages,
-                            flags: vma.flags,
-                            vma_type: vma.vma_type,
-                            page_size: vma.page_size,
-                        },
-                    );
-                }
+            if !touched {
+                return Err("protect_range: no mapped region in range");
             }
+            Ok(())
+        })();
 
-            cursor = range_end;
-        }
-
-        // P0 fix: inter-CPU TLB shootdown after all PTE flag changes.
-        // Other CPUs may still hold stale RW translations in their TLB.
+        // Flush all CPUs after flag changes (including partial failure paths:
+        // some pages may already have been rewritten before an error).
         if touched {
             crate::arch::tlb::shootdown_range(VirtAddr::new(addr), VirtAddr::new(end));
         }
-
-        if !touched {
-            return Err("protect_range: no mapped region in range");
-        }
-        Ok(())
+        result
     }
 
     /// Unmaps range.
@@ -1959,6 +1866,9 @@ impl AddressSpace {
     fn unmap_range_unlocked(&self, addr: u64, len: u64) -> Result<(), &'static str> {
         if len == 0 {
             return Ok(());
+        }
+        if addr & 0xFFF != 0 || len & 0xFFF != 0 {
+            return Err("unmap_range: unaligned range");
         }
         let end = addr
             .checked_add(len)
@@ -1987,6 +1897,7 @@ impl AddressSpace {
 
         // Process regions one by one to avoid heap allocation (Vec)
         let mut released_bytes = 0u64;
+        let mut any_unmapped = false;
         loop {
             // Find the first overlapping region
             let region_info = {
@@ -2009,7 +1920,8 @@ impl AddressSpace {
             let range_end = core::cmp::min(vma_end, end);
             released_bytes = released_bytes.saturating_add(range_end.saturating_sub(range_start));
 
-            // 1. Hardware unmap
+            // Phase A: unmap PTEs only. Do not release ownership/frames until
+            // every CPU has executed the TLB shootdown below.
             // SAFETY: Logical ownership of address space.
             let mut mapper = unsafe { self.mapper() };
             let mut page_addr = range_start;
@@ -2022,34 +1934,44 @@ impl AddressSpace {
                     continue;
                 }
 
-                let _frame_addr = match vma.page_size {
+                let unmapped = match vma.page_size {
                     VmaPageSize::Small => {
                         use crate::arch::xshim::Size4KiB;
                         let page = Page::<Size4KiB>::from_start_address(VirtAddr::new(page_addr))
                             .map_err(|_| "unmap_range: invalid 4K page address")?;
-                        let (frame, flush) = mapper
-                            .unmap(page)
-                            .map_err(|_| "unmap_range: unmap 4K failed")?;
-                        flush.flush();
-                        frame.start_address()
+                        match mapper.unmap(page) {
+                            Ok((_, flush)) => {
+                                flush.ignore();
+                                true
+                            }
+                            Err(_) => false,
+                        }
                     }
                     VmaPageSize::Huge => {
                         use crate::arch::xshim::Size2MiB;
                         let page = Page::<Size2MiB>::from_start_address(VirtAddr::new(page_addr))
                             .map_err(|_| "unmap_range: invalid 2M page address")?;
-                        let (frame, flush) = mapper
-                            .unmap(page)
-                            .map_err(|_| "unmap_range: unmap 2M failed")?;
-                        flush.flush();
-                        frame.start_address()
+                        match mapper.unmap(page) {
+                            Ok((_, flush)) => {
+                                flush.ignore();
+                                true
+                            }
+                            Err(_) => false,
+                        }
                     }
                 };
-
-                let _ = self.unregister_effective_mapping_unlocked(page_addr);
+                if !unmapped {
+                    // Flush any earlier unmaps in this call before returning;
+                    // ownership tracking stays intact so frames are not freed
+                    // while a stale translation could still exist.
+                    crate::arch::tlb::shootdown_range(VirtAddr::new(addr), VirtAddr::new(end));
+                    return Err("unmap_range: hardware unmap failed");
+                }
+                any_unmapped = true;
                 page_addr += page_bytes;
             }
 
-            // 2. Update tracking: remove and re-insert fragments
+            // Phase B: update VMA tracking (remove and re-insert fragments)
             {
                 let mut regions = self.regions.lock();
                 regions.remove(&vma_start);
@@ -2085,9 +2007,37 @@ impl AddressSpace {
             }
         }
 
-        // P0 fix: inter-CPU TLB shootdown after unmapping.
-        // Other CPUs may still have stale translations for the unmapped pages.
-        crate::arch::tlb::shootdown_range(VirtAddr::new(addr), VirtAddr::new(end));
+        // Unmap any still-present PTEs of tracked mappings without a VMA
+        // (orphans). Do this before the shootdown/release phases below.
+        match self.unmap_tracked_mapping_ptes_in_range_unlocked(addr, end) {
+            Ok(true) => any_unmapped = true,
+            Ok(false) => {}
+            Err(error) => {
+                if any_unmapped {
+                    crate::arch::tlb::shootdown_range(VirtAddr::new(addr), VirtAddr::new(end));
+                }
+                return Err(error);
+            }
+        }
+
+        // Phase C: TLB shootdown on all CPUs BEFORE releasing ownership
+        // references (which may free the backing frames back to buddy).
+        if any_unmapped {
+            crate::arch::tlb::shootdown_range(VirtAddr::new(addr), VirtAddr::new(end));
+        }
+
+        // Phase D: detach effective mappings now that no CPU can still
+        // translate the unmapped PTEs.
+        loop {
+            let next = {
+                let mappings = self.effective_mappings.lock();
+                mappings.range(addr..end).next().map(|(&start, _)| start)
+            };
+            let Some(start) = next else {
+                break;
+            };
+            let _ = self.unregister_effective_mapping_unlocked(start);
+        }
 
         self.release_silo_memory(released_bytes);
         Ok(())
@@ -2244,54 +2194,256 @@ impl AddressSpace {
         regions.values().any(|vma| vma.vma_type != VmaType::Kernel)
     }
 
-    fn teardown_effective_mapping_for_drop_unlocked(&self, mapping: EffectiveMapping) {
-        self.release_mapping_lock(mapping.start);
-        // SAFETY: the address space is being torn down; any remaining user mapping
-        // must be detached from ownership tracking before page-table reclamation.
+    /// Unmap a tracked mapping's PTE if it is still present.
+    ///
+    /// Returns `Ok(true)` when a PTE was removed, `Ok(false)` when it was
+    /// already absent, and `Err` if hardware unmap failed.
+    fn unmap_mapping_pte_present_unlocked(
+        &self,
+        mapping: EffectiveMapping,
+    ) -> Result<bool, &'static str> {
+        // SAFETY: caller holds USER_COPY_LOCK / logical page-table ownership.
         unsafe {
             let mut mapper = self.mapper();
             if mapper
                 .translate_addr(VirtAddr::new(mapping.start))
-                .is_some()
+                .is_none()
             {
-                match mapping.page_size {
-                    VmaPageSize::Small => {
-                        let page =
-                            Page::<Size4KiB>::from_start_address(VirtAddr::new(mapping.start))
-                                .unwrap();
-                        if let Err(error) = mapper.unmap(page) {
+                return Ok(false);
+            }
+            match mapping.page_size {
+                VmaPageSize::Small => {
+                    let page = Page::<Size4KiB>::from_start_address(VirtAddr::new(mapping.start))
+                        .map_err(|_| "unmap_range: invalid 4K page address")?;
+                    let (_, flush) = mapper
+                        .unmap(page)
+                        .map_err(|_| "unmap_range: unmap 4K failed")?;
+                    flush.ignore();
+                    Ok(true)
+                }
+                VmaPageSize::Huge => {
+                    let page = Page::<Size2MiB>::from_start_address(VirtAddr::new(mapping.start))
+                        .map_err(|_| "unmap_range: invalid 2M page address")?;
+                    let (_, flush) = mapper
+                        .unmap(page)
+                        .map_err(|_| "unmap_range: unmap 2M failed")?;
+                    flush.ignore();
+                    Ok(true)
+                }
+            }
+        }
+    }
+
+    /// Unmap any still-present PTEs for tracked mappings whose start lies in
+    /// `[start, end)`. Needed for mappings that have no VMA (e.g. orphaned
+    /// tracked mappings), which the VMA-driven unmap loop would miss.
+    fn unmap_tracked_mapping_ptes_in_range_unlocked(
+        &self,
+        start: u64,
+        end: u64,
+    ) -> Result<bool, &'static str> {
+        let mut cursor = start;
+        let mut unmapped_any = false;
+        loop {
+            let mapping = {
+                let guard = self.effective_mappings.lock();
+                guard.range(cursor..end).next().map(|(_, mapping)| *mapping)
+            };
+            let Some(mapping) = mapping else {
+                break;
+            };
+            if mapping.start >= end {
+                break;
+            }
+            if self.unmap_mapping_pte_present_unlocked(mapping)? {
+                unmapped_any = true;
+            }
+            cursor = match mapping.start.checked_add(1) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+        Ok(unmapped_any)
+    }
+
+    /// Unmap just the hardware PTE for `mapping`; leaves ownership tracking
+    /// intact so the caller can shoot down TLBs before releasing frames.
+    fn unmap_mapping_pte_for_drop_unlocked(&self, mapping: EffectiveMapping) -> bool {
+        // SAFETY: the address space is being torn down / rollback runs under
+        // USER_COPY_LOCK, so the page table has logical exclusive access.
+        unsafe {
+            let mut mapper = self.mapper();
+            if mapper
+                .translate_addr(VirtAddr::new(mapping.start))
+                .is_none()
+            {
+                return true;
+            }
+            match mapping.page_size {
+                VmaPageSize::Small => {
+                    let Ok(page) =
+                        Page::<Size4KiB>::from_start_address(VirtAddr::new(mapping.start))
+                    else {
+                        return true;
+                    };
+                    match mapper.unmap(page) {
+                        Ok((_, flush)) => {
+                            flush.flush();
+                            true
+                        }
+                        Err(error) => {
                             log::warn!(
                                 "memory: drop cleanup failed to unmap 4K page at {:#x}: {:?}",
                                 mapping.start,
                                 error
                             );
+                            false
                         }
                     }
-                    VmaPageSize::Huge => {
-                        let page =
-                            Page::<Size2MiB>::from_start_address(VirtAddr::new(mapping.start))
-                                .unwrap();
-                        if let Err(error) = mapper.unmap(page) {
+                }
+                VmaPageSize::Huge => {
+                    let Ok(page) =
+                        Page::<Size2MiB>::from_start_address(VirtAddr::new(mapping.start))
+                    else {
+                        return true;
+                    };
+                    match mapper.unmap(page) {
+                        Ok((_, flush)) => {
+                            flush.flush();
+                            true
+                        }
+                        Err(error) => {
                             log::warn!(
                                 "memory: drop cleanup failed to unmap 2M page at {:#x}: {:?}",
                                 mapping.start,
                                 error
                             );
+                            false
                         }
                     }
                 }
             }
         }
+    }
 
+    /// Roll back `page_count` eagerly mapped pages starting at `start`.
+    ///
+    /// Unmaps PTEs first, issues the TLB shootdown, and only then detaches
+    /// ownership mappings (which may recycle frames). On any unmap failure the
+    /// ownership mappings are kept pinned (leak-safe) rather than freeing
+    /// frames that may still be reachable through a stale translation.
+    fn rollback_partially_mapped_unlocked(
+        &self,
+        start: u64,
+        page_count: usize,
+        page_size: VmaPageSize,
+    ) -> bool {
+        if page_count == 0 {
+            return true;
+        }
+        let page_bytes = page_size.bytes();
+        let end = start.saturating_add((page_count as u64).saturating_mul(page_bytes));
+        let mut all_unmapped = true;
+        // SAFETY: caller holds USER_COPY_LOCK for the address space.
+        unsafe {
+            let mut mapper = self.mapper();
+            for index in 0..page_count {
+                let addr = start + (index as u64) * page_bytes;
+                if mapper.translate_addr(VirtAddr::new(addr)).is_none() {
+                    continue;
+                }
+                match page_size {
+                    VmaPageSize::Small => {
+                        match Page::<Size4KiB>::from_start_address(VirtAddr::new(addr)) {
+                            Ok(page) => match mapper.unmap(page) {
+                                Ok((_, flush)) => flush.ignore(),
+                                Err(error) => {
+                                    log::warn!(
+                                        "memory: rollback failed to unmap 4K page at {:#x}: {:?}",
+                                        addr,
+                                        error
+                                    );
+                                    all_unmapped = false;
+                                }
+                            },
+                            Err(_) => all_unmapped = false,
+                        }
+                    }
+                    VmaPageSize::Huge => {
+                        match Page::<Size2MiB>::from_start_address(VirtAddr::new(addr)) {
+                            Ok(page) => match mapper.unmap(page) {
+                                Ok((_, flush)) => flush.ignore(),
+                                Err(error) => {
+                                    log::warn!(
+                                        "memory: rollback failed to unmap 2M page at {:#x}: {:?}",
+                                        addr,
+                                        error
+                                    );
+                                    all_unmapped = false;
+                                }
+                            },
+                            Err(_) => all_unmapped = false,
+                        }
+                    }
+                }
+            }
+        }
+        crate::arch::tlb::shootdown_range(VirtAddr::new(start), VirtAddr::new(end));
+        if !all_unmapped {
+            log::warn!(
+                "memory: rollback left mappings because PTE unmap failed at {:#x}..{:#x}",
+                start,
+                end
+            );
+            return false;
+        }
+        loop {
+            let next = self
+                .effective_mappings
+                .lock()
+                .range(start..end)
+                .next()
+                .map(|(&mapping_start, _)| mapping_start);
+            let Some(mapping_start) = next else {
+                break;
+            };
+            let _ = self.unregister_effective_mapping_unlocked(mapping_start);
+        }
+        true
+    }
+
+    fn teardown_effective_mapping_for_drop_unlocked(&self, mapping: EffectiveMapping) {
+        self.release_mapping_lock(mapping.start);
+        if !self.unmap_mapping_pte_for_drop_unlocked(mapping) {
+            log::warn!(
+                "memory: drop cleanup leaking ownership for unmapped-failed page at {:#x}",
+                mapping.start
+            );
+            return;
+        }
         let _ = self.unregister_effective_mapping_unlocked(mapping.start);
     }
 
     fn teardown_region_for_drop_unlocked(&self, start: u64, region: &VirtualMemoryRegion) {
         let len = (region.page_count as u64).saturating_mul(region.page_size.bytes());
-        let mut page_addr = start;
+        let end = start.saturating_add(len);
         let page_bytes = region.page_size.bytes();
+        let mut any = false;
 
-        while page_addr < start.saturating_add(len) {
+        let mut page_addr = start;
+        while page_addr < end {
+            if let Some(mapping) = self.effective_mapping_by_start(page_addr) {
+                let _ = self.unmap_mapping_pte_for_drop_unlocked(mapping);
+                any = true;
+            }
+            page_addr += page_bytes;
+        }
+        if any && start < end {
+            crate::arch::tlb::shootdown_range(VirtAddr::new(start), VirtAddr::new(end));
+        }
+
+        let mut page_addr = start;
+        while page_addr < end {
             if let Some(mapping) = self.effective_mapping_by_start(page_addr) {
                 self.teardown_effective_mapping_for_drop_unlocked(mapping);
             }
@@ -2344,13 +2496,28 @@ impl AddressSpace {
             let guard = self.effective_mappings.lock();
             guard.values().copied().collect()
         };
-        for mapping in residual_mappings {
-            log::warn!(
-                "memory: drop cleanup removing orphan effective mapping at {:#x} cap={}",
-                mapping.start,
-                mapping.cap_id.as_u64()
-            );
-            self.teardown_effective_mapping_for_drop_unlocked(mapping);
+        if !residual_mappings.is_empty() {
+            let mut range_start = u64::MAX;
+            let mut range_end = 0u64;
+            for mapping in residual_mappings.iter().copied() {
+                log::warn!(
+                    "memory: drop cleanup removing orphan effective mapping at {:#x} cap={}",
+                    mapping.start,
+                    mapping.cap_id.as_u64()
+                );
+                let _ = self.unmap_mapping_pte_for_drop_unlocked(mapping);
+                range_start = range_start.min(mapping.start);
+                range_end = range_end.max(mapping.start.saturating_add(mapping.page_size.bytes()));
+            }
+            if range_start < range_end {
+                crate::arch::tlb::shootdown_range(
+                    VirtAddr::new(range_start),
+                    VirtAddr::new(range_end),
+                );
+            }
+            for mapping in residual_mappings {
+                self.teardown_effective_mapping_for_drop_unlocked(mapping);
+            }
         }
     }
 

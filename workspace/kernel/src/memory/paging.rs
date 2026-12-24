@@ -308,7 +308,9 @@ pub fn unmap_page(page: Page<Size4KiB>) -> Result<X86PhysFrame<Size4KiB>, &'stat
     {
         let phys = crate::arch::riscv64::paging::unmap_4k(page.start_address().as_u64())
             .map_err(|_| "Failed to unmap page")?;
-        return Ok(X86PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(phys)));
+        return Ok(X86PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(
+            phys,
+        )));
     }
     if !is_initialized() {
         return Err("Paging not initialized");
@@ -335,7 +337,9 @@ pub fn unmap_page_kernel(page: Page<Size4KiB>) -> Result<X86PhysFrame<Size4KiB>,
         let _guard = KERNEL_PT_LOCK.lock();
         let phys = crate::arch::riscv64::paging::unmap_4k(page.start_address().as_u64())
             .map_err(|_| "Failed to unmap page (kernel)")?;
-        return Ok(X86PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(phys)));
+        return Ok(X86PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(
+            phys,
+        )));
     }
     if !is_initialized() {
         return Err("Paging not initialized");
@@ -513,10 +517,8 @@ pub fn ensure_identity_map(phys_addr: u64) {
             phys_addr,
             virt_addr
         );
-        let flags = uncached_hhdm_flags();
-        if let Err(e) = map_page(page, frame, flags) {
-            log::error!("Failed to identity map {:#x}: {}", phys_addr, e);
-        }
+        let _ = (page, frame);
+        ensure_hhdm_range(phys_addr, 1, uncached_hhdm_flags());
     }
 }
 
@@ -619,8 +621,7 @@ pub fn ensure_framebuffer_range_wc(phys_base: u64, size: u64) {
         let _guard = KERNEL_PT_LOCK.lock();
         let flags = wc_hhdm_flags();
         let phys_offset = VirtAddr::new(crate::memory::hhdm_offset());
-        let (level_4_frame, _) = Cr3::read();
-        let level_4_virt = phys_offset + level_4_frame.start_address().as_u64();
+        let level_4_virt = phys_offset + kernel_l4_phys().as_u64();
 
         // SAFETY: level_4_virt points to the active CR3 PML4 via HHDM.
         let l4_table = unsafe { &mut *level_4_virt.as_mut_ptr::<PageTable>() };
@@ -716,7 +717,7 @@ pub fn ensure_framebuffer_range_wc(phys_base: u64, size: u64) {
         if mapped_count + updated_count > 0 {
             let virt_start = VirtAddr::new(crate::memory::phys_to_virt(start));
             let virt_end = VirtAddr::new(crate::memory::phys_to_virt(end));
-            crate::arch::x86_64::tlb::shootdown_range(virt_start, virt_end);
+            crate::arch::tlb::shootdown_range(virt_start, virt_end);
             log::debug!(
                 "Framebuffer WC: {} mapped, {} retyped, phys {:#x}..{:#x}",
                 mapped_count,
@@ -750,6 +751,8 @@ fn ensure_hhdm_range(phys_base: u64, size: u64, flags: PageTableFlags) {
         return;
     }
 
+    let _guard = KERNEL_PT_LOCK.lock();
+
     // On riscv64 the HHDM is the identity mapping maintained in the Sv39
     // root. Map any missing page identity-wise through the same mapper.
     #[cfg(target_arch = "riscv64")]
@@ -773,10 +776,11 @@ fn ensure_hhdm_range(phys_base: u64, size: u64, flags: PageTableFlags) {
     }
 
     let phys_offset = VirtAddr::new(crate::memory::hhdm_offset());
-    let (level_4_frame, _) = Cr3::read();
-    let level_4_virt = phys_offset + level_4_frame.start_address().as_u64();
+    // Map into the canonical kernel L4, not whichever CR3 happens to be
+    // active when a late driver calls ensure_identity_map_range().
+    let level_4_virt = phys_offset + kernel_l4_phys().as_u64();
 
-    // SAFETY: level_4_virt points to the active CR3 PML4 via HHDM.
+    // SAFETY: level_4_virt points to the kernel PML4 via HHDM.
     let l4_table = unsafe { &mut *level_4_virt.as_mut_ptr::<PageTable>() };
     let mut mapper = unsafe { OffsetPageTable::new(l4_table, phys_offset) };
     let mut allocator = BuddyFrameAllocator;
@@ -810,6 +814,9 @@ fn ensure_hhdm_range(phys_base: u64, size: u64, flags: PageTableFlags) {
             start,
             end,
         );
+        let virt_start = VirtAddr::new(crate::memory::phys_to_virt(start));
+        let virt_end = VirtAddr::new(crate::memory::phys_to_virt(end));
+        crate::arch::tlb::shootdown_range(virt_start, virt_end);
     }
 }
 
@@ -888,7 +895,7 @@ pub fn set_trampoline_execution(physical: u64, executable: bool) -> Result<(), &
                 let updated = if executable {
                     entry & !((1 << 63) | 2)
                 } else {
-                    entry | (1 << 63)
+                    (entry & !2) | (1 << 63)
                 }; // Retired trampoline stays read-only.
                 slot.write_volatile(updated);
                 core::arch::asm!("invlpg [{}]", in(reg) physical, options(nostack, preserves_flags));

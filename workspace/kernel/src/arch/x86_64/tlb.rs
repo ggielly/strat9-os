@@ -127,6 +127,14 @@ fn promote(queued: &[TlbOp], incoming: TlbOp) -> TlbOp {
     }
 
     if matches!(kind, TlbShootdownKind::SinglePage | TlbShootdownKind::Range) {
+        // Multiple collapsed single-page invalidations span more than one
+        // address; a SinglePage op only services vaddr_start, so promote the
+        // collapsed group to a Range covering the union.
+        let kind = if matches!(kind, TlbShootdownKind::SinglePage) {
+            TlbShootdownKind::Range
+        } else {
+            kind
+        };
         TlbOp {
             kind,
             vaddr_start: start,
@@ -250,12 +258,27 @@ pub fn init() {
     );
 }
 
+/// Number of 4 KiB pages touched by the exclusive range `[start, end)`.
+///
+/// Uses the aligned first/last page boundaries: counting `ceil((end-start)/4K)`
+/// undercounts by one when `start` is not page aligned and `end` crosses a
+/// page boundary.
+#[inline]
+fn pages_in_range(start: u64, end: u64) -> u64 {
+    if end <= start {
+        return 0;
+    }
+    let first = start & !0xFFF;
+    let last = (end - 1) & !0xFFF;
+    ((last - first) >> 12) + 1
+}
+
 /// Invalidate a single page on all CPUs.
 pub fn shootdown_page(vaddr: VirtAddr) {
     let op = TlbOp {
         kind: TlbShootdownKind::SinglePage,
         vaddr_start: vaddr.as_u64(),
-        vaddr_end: vaddr.as_u64() + 4096,
+        vaddr_end: vaddr.as_u64().saturating_add(4096),
     };
 
     // Flush local TLB.
@@ -277,17 +300,16 @@ pub fn local_range(start: VirtAddr, end: VirtAddr) {
         return;
     }
 
-    // Round up: `end` is exclusive and may fall in the middle of a page, and
-    // every page touched by [start, end) must be invalidated.
-    let page_count = (end.as_u64() - start.as_u64()).div_ceil(4096);
+    // Every page touched by [start, end) must be invalidated.
+    let page_count = pages_in_range(start.as_u64(), end.as_u64());
     if page_count > TLB_RANGE_THRESHOLD_PAGES as u64 {
         unsafe { flush_tlb_all() };
         return;
     }
 
+    let first = start.as_u64() & !0xFFF;
     for i in 0..page_count {
-        let addr = start + (i * 4096);
-        unsafe { invlpg(addr) };
+        unsafe { invlpg(VirtAddr::new(first + i * 4096)) };
     }
 }
 
@@ -318,8 +340,8 @@ pub fn shootdown_range(start: VirtAddr, end: VirtAddr) {
         return;
     }
 
-    // Round up: see `local_range` (end is exclusive and may be unaligned).
-    let page_count = (end.as_u64() - start.as_u64()).div_ceil(4096);
+    // See `local_range` (end is exclusive and may be unaligned).
+    let page_count = pages_in_range(start.as_u64(), end.as_u64());
     if page_count > TLB_RANGE_THRESHOLD_PAGES as u64 {
         shootdown_all();
         return;
@@ -332,9 +354,9 @@ pub fn shootdown_range(start: VirtAddr, end: VirtAddr) {
     };
 
     // Flush local TLB.
+    let first = start.as_u64() & !0xFFF;
     for i in 0..page_count {
-        let addr = start + (i * 4096);
-        unsafe { invlpg(addr) };
+        unsafe { invlpg(VirtAddr::new(first + i * 4096)) };
     }
 
     dispatch_op(op);
@@ -503,13 +525,13 @@ fn drain_local_queue() -> bool {
                     // the sender already guarantees this, but a stale or malformed
                     // op must not spend thousands of invlpg cycles on the receiver.
                     if end > start {
-                        // Round up: `end` is exclusive and may be unaligned.
-                        let page_count = (end - start).div_ceil(4096);
+                        let page_count = pages_in_range(start, end);
                         if page_count > TLB_RANGE_THRESHOLD_PAGES as u64 {
                             unsafe { flush_tlb_all() };
                         } else {
+                            let first = start & !0xFFF;
                             for j in 0..page_count {
-                                let addr = VirtAddr::new(start + j * 4096);
+                                let addr = VirtAddr::new(first + j * 4096);
                                 unsafe { invlpg(addr) };
                             }
                         }

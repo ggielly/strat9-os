@@ -196,12 +196,14 @@ impl DmaBuffer {
     ///
     /// The physical frames stay pinned until the buffer itself is dropped.
     pub fn unmap(&mut self) -> Result<(), DmaError> {
-        let (Some(domain), Some(iova)) = (self.domain.take(), self.iova.take()) else {
+        let (Some(domain), Some(iova)) = (self.domain.as_ref(), self.iova) else {
             return Err(DmaError::NotMapped);
         };
         domain
             .unmap(iova, self.len_bytes() as u64)
             .map_err(DmaError::Iommu)?;
+        self.domain = None;
+        self.iova = None;
         Ok(())
     }
 
@@ -244,8 +246,17 @@ impl DmaBuffer {
 }
 
 fn allocate_frames(bytes: usize) -> Result<(PhysFrame, u8, u64), DmaError> {
-    let nframes = (bytes + 4095) / 4096;
-    let order = nframes.next_power_of_two().trailing_zeros() as u8;
+    let nframes = bytes.checked_add(4095).ok_or(DmaError::Alloc)? / 4096;
+    let nframes = nframes.max(1);
+    let order = nframes
+        .checked_next_power_of_two()
+        .ok_or(DmaError::Alloc)?
+        .trailing_zeros();
+    if order > crate::memory::zone::MAX_ORDER as u32 {
+        return Err(DmaError::Alloc);
+    }
+    let order = order as u8;
+    let frames = 1usize.checked_shl(order as u32).ok_or(DmaError::Alloc)?;
 
     let frame =
         crate::sync::with_irqs_disabled(|token| memory::allocate_phys_contiguous(token, order))
@@ -255,7 +266,7 @@ fn allocate_frames(bytes: usize) -> Result<(PhysFrame, u8, u64), DmaError> {
 
     // Mark every frame in the range as DMA-pinned so the buddy
     // allocator will not reuse them until we unpin.
-    for i in 0..(1usize << order) {
+    for i in 0..frames {
         let meta = get_meta(PhysAddr::new(phys + (i as u64) * 4096));
         meta.or_flags(memory::frame::frame_flags::DMA);
     }
@@ -267,7 +278,23 @@ impl Drop for DmaBuffer {
     fn drop(&mut self) {
         // Drop the IOMMU mapping first: a device must never keep a stale
         // translation pointing at frames the buddy is about to reuse.
-        let _ = self.unmap();
+        if let Err(error) = self.unmap() {
+            if !matches!(
+                error,
+                DmaError::Iommu(crate::hardware::iommu::IommuError::NotMapped)
+            ) {
+                // Fail safe: leaking the pinned frames is preferable to
+                // recycling memory a device may still reach through a stale
+                // IOMMU translation.
+                log::error!(
+                    "dma: failed to unmap buffer phys={:#x} len={} on drop: {:?}; leaking frames",
+                    self.phys,
+                    self.len_bytes(),
+                    error
+                );
+                return;
+            }
+        }
 
         // Clear the DMA flag so the buddy can reuse these frames.
         for i in 0..self.nframes {
