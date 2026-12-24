@@ -66,9 +66,22 @@ pub fn validate_modules(entries: &[ModuleEntry], hhdm: u64) -> Result<(), &'stat
     }
     for (index, entry) in entries.iter().enumerate() {
         let view = InitfsModule::from_physical(entry, hhdm)?;
+        let entry_end = entry
+            .base
+            .checked_add(entry.size)
+            .ok_or("module physical range overflow")?;
         for previous in &entries[..index] {
             if previous.checked_name()?.eq_ignore_ascii_case(view.name) {
                 return Err("duplicate initfs module name");
+            }
+            if entry.size != 0 && previous.size != 0 {
+                let previous_end = previous
+                    .base
+                    .checked_add(previous.size)
+                    .ok_or("module physical range overflow")?;
+                if entry.base < previous_end && previous.base < entry_end {
+                    return Err("overlapping initfs module payloads");
+                }
             }
         }
     }

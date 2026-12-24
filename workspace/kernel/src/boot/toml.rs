@@ -178,11 +178,20 @@ pub fn parse_toml<'a>(data: &'a [u8]) -> Result<TomlConfig<'a>, &'static str> {
 /// Strip a trailing `#` comment, ignoring `#` inside quoted strings.
 fn strip_comment(line: &str) -> &str {
     let mut in_str = false;
+    let mut escaped = false;
     for (i, c) in line.char_indices() {
-        match c {
-            '"' => in_str = !in_str,
-            '#' if !in_str => return &line[..i],
-            _ => {}
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+        } else if c == '"' {
+            in_str = true;
+        } else if c == '#' {
+            return &line[..i];
         }
     }
     line
@@ -341,6 +350,14 @@ ratio = 0.5
             parse_toml(toml).err(),
             Some("unsupported value type (expected bool, int, hex, or quoted string)")
         );
+    }
+
+    #[test]
+    fn test_escaped_quote_does_not_hide_comment() {
+        let toml = b"[s]\npath = \"a\\\"#b\" # tail\nnext = 2\n";
+        let config = parse_toml(toml).unwrap();
+        assert_eq!(config.get_str("s", "path"), Some("a\"#b"));
+        assert_eq!(config.get_int("s", "next"), Some(2));
     }
 
     #[test]

@@ -399,12 +399,16 @@ impl Header {
         if index >= self.e_shnum as usize {
             return Err(ElfError::BadSectionHeaders);
         }
-        let offset = usize::try_from(self.e_shoff)
-            .ok()
-            .and_then(|base| base.checked_add(index * SECTION_HEADER_SIZE))
+        let base = usize::try_from(self.e_shoff).map_err(|_| ElfError::BadSectionHeaders)?;
+        let offset = index
+            .checked_mul(SECTION_HEADER_SIZE)
+            .and_then(|relative| base.checked_add(relative))
             .ok_or(ElfError::BadSectionHeaders)?;
+        let end = offset
+            .checked_add(SECTION_HEADER_SIZE)
+            .ok_or(ElfError::TruncatedSectionHeaders)?;
         let raw = file
-            .get(offset..offset + SECTION_HEADER_SIZE)
+            .get(offset..end)
             .ok_or(ElfError::TruncatedSectionHeaders)?;
         SectionHeader::decode(raw)
     }

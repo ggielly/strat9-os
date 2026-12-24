@@ -14,6 +14,9 @@ pub mod boot_plan;
 #[path = "../../bootloader/src/module_name.rs"]
 pub mod module_name;
 
+#[path = "../../bootloader/src/env.rs"]
+pub mod env;
+
 #[path = "../../bootloader/src/elf.rs"]
 pub mod elf;
 

@@ -43,6 +43,10 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 /// Whether KASLR has been initialized.
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 
+/// Distinguishes successive per-process jitter draws even when the entropy
+/// extractor returns the same block for consecutive calls.
+static JITTER_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
 /// Randomized mmap base offset (added to MMAP_BASE).
 static MMAP_BASE_OFFSET: AtomicU64 = AtomicU64::new(0);
 
@@ -60,35 +64,48 @@ pub fn init() {
         return;
     }
 
-    // Use the architecture's monotonic counter for KASLR seeding.
-    let seed = crate::arch::rdtsc();
-    let r0 = seed.wrapping_mul(6364136223846793005);
-    let r1 = (seed >> 32) as u8;
-    let r2 = (seed >> 40) as u8;
+    let mut seed = [0u8; 16];
+    crate::entropy::fill_random(&mut seed);
+    let (mmap_off, stack_off, pie_off) = derive_offsets(&seed);
 
     // Mmap base offset: 0 .. 256 MiB, aligned to 4 KiB.
-    // Use bitmask instead of modulo to avoid modulo bias.
-    let mmap_off = (r0 & 0x0FFF_FFFF) & !0xFFF;
     MMAP_BASE_OFFSET.store(mmap_off, Ordering::Relaxed);
 
     // Stack base offset: 0 .. 255 pages = 0 ~ 1 MiB.
-    // r1 is a byte (0..255); multiply by page size for byte offset.
-    let stack_off = (r1 as u64) * 4096;
     STACK_BASE_OFFSET.store(stack_off, Ordering::Relaxed);
 
     // PIE base offset: 0 .. 15 * 2 MiB = 0 ~ 30 MiB, aligned to 2 MiB.
-    // Mask to 4 bits (0..15) then shift left by 21 bits (2 MiB).
-    let pie_off = ((r2 as u64) & 0x0F) << 21;
     PIE_BASE_OFFSET.store(pie_off, Ordering::Relaxed);
 
     INITIALIZED.store(true, Ordering::Release);
 
-    crate::serial_println!(
-        "[KASLR] mmap_base_off={:#x} stack_off={:#x} pie_off={:#x}",
-        mmap_off,
-        stack_off,
-        pie_off
-    );
+    // Never log the drawn offsets: serial output is readable on the console.
+    crate::serial_println!("[KASLR] offsets initialized");
+}
+
+/// Derive page- and 2 MiB-aligned offsets from 16 entropy bytes.
+fn derive_offsets(seed: &[u8; 16]) -> (u64, u64, u64) {
+    let mmap_raw = u32::from_le_bytes([seed[0], seed[1], seed[2], seed[3]]);
+    let mmap_off = (u64::from(mmap_raw) & 0x0FFF_FFFF) & !0xFFF;
+    let stack_off = u64::from(seed[4]) << 12;
+    let pie_off = (u64::from(seed[5]) & 0x0F) << 21;
+    (mmap_off, stack_off, pie_off)
+}
+
+/// Mix entropy with the monotonic counter so consecutive per-process draws do
+/// not collapse to one value when the pool extractor repeats its block.
+fn next_jitter_byte() -> u8 {
+    let mut buf = [0u8; 1];
+    crate::entropy::fill_random(&mut buf);
+    let sequence = JITTER_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let mut x = u64::from(buf[0])
+        ^ crate::arch::rdtsc().rotate_left(17)
+        ^ sequence.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    (x ^ (x >> 31)) as u8
 }
 
 /// Get the randomized mmap base address.
@@ -126,9 +143,7 @@ pub fn stack_base() -> u64 {
 /// per boot; this adds per-process entropy on top so two processes do not
 /// share identical stack addresses (issue #62).
 pub fn draw_stack_jitter() -> u64 {
-    let mut buf = [0u8; 1];
-    crate::entropy::fill_random(&mut buf);
-    (buf[0] as u64) << 12
+    (u64::from(next_jitter_byte())) << 12
 }
 
 /// Stack base for a specific process, adding its own jitter on top of the
@@ -148,9 +163,7 @@ pub fn stack_base_with_jitter(jitter: u64) -> u64 {
 /// without this every PIE process loaded in a fresh address space would get
 /// the exact same load base. Use with [`pie_base_with_jitter`].
 pub fn draw_pie_jitter() -> u64 {
-    let mut buf = [0u8; 1];
-    crate::entropy::fill_random(&mut buf);
-    ((buf[0] as u64) & 0x1F) << 21
+    (u64::from(next_jitter_byte()) & 0x1F) << 21
 }
 
 /// PIE base for a specific process, adding its own jitter on top of the
