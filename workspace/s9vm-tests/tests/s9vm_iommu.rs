@@ -33,8 +33,8 @@ mod iommu;
 mod mmu;
 
 use iommu::{
-    DeviceId, DomainId, IommuEntry, IommuError, IommuModel, LeafSize, LARGE_PAGE_SIZE, MAX_ADDRESS,
-    MAX_DOMAINS, MAX_ENTRIES_PER_DOMAIN, MAX_HPA, PAGE_SIZE,
+    Access, DeviceId, DomainId, IommuEntry, IommuError, IommuModel, LeafSize, LARGE_PAGE_SIZE,
+    MAX_ADDRESS, MAX_DOMAINS, MAX_ENTRIES_PER_DOMAIN, MAX_HPA, PAGE_SIZE,
 };
 use mmu::Perms;
 
@@ -564,4 +564,65 @@ fn per_device_translation_and_snapshot_follow_the_binding() {
     iommu.destroy_domain(b);
     assert_eq!(iommu.entries_for_device(device), None);
     assert_eq!(iommu.translate_device_entry(device, 0x1000), None);
+}
+
+#[test]
+fn passthrough_device_identity_translates_with_permissions() {
+    let mut iommu = model();
+    let device = DeviceId(0x42);
+    let read_only = Perms {
+        read: true,
+        write: false,
+        execute: false,
+    };
+    assert_eq!(iommu.enable_passthrough(device, read_only), Ok(()));
+    assert!(iommu.is_passthrough(device));
+    assert_eq!(iommu.passthrough_count(), 1);
+    assert_eq!(iommu.device_count(), 1);
+    assert_eq!(iommu.passthrough_perms(device), Some(read_only));
+    assert_eq!(iommu.domain_for_device(device), None);
+    assert_eq!(iommu.entries_for_device(device), Some(Vec::new()));
+    // Identity translation inside the 48-bit device-visible range.
+    assert_eq!(iommu.translate_device(device, 0x1234_5000), Some(0x1234_5000));
+    assert_eq!(iommu.translate_device(device, 0), Some(0));
+    assert_eq!(iommu.translate_device(device, MAX_ADDRESS), None);
+    assert_eq!(iommu.translate_device_access(device, 0x2000, Access::Read), Some(0x2000));
+    assert_eq!(iommu.translate_device_access(device, 0x2000, Access::Write), None);
+    let entry = iommu
+        .translate_device_entry(device, 0x3000)
+        .expect("passthrough entry");
+    assert_eq!(entry.hpa, 0x3000);
+    assert_eq!(entry.size, LeafSize::Page4K);
+    assert_eq!(entry.perms, read_only);
+    // Disabling restores the "unbound device" fault behavior.
+    assert!(iommu.disable_passthrough(device));
+    assert!(!iommu.disable_passthrough(device));
+    assert_eq!(iommu.device_count(), 0);
+    assert_eq!(iommu.translate_device(device, 0x2000), None);
+}
+
+#[test]
+fn passthrough_and_domain_binding_are_mutually_exclusive() {
+    let mut iommu = model();
+    let device = DeviceId(7);
+    let domain = domain_of(&mut iommu);
+    assert_eq!(iommu.bind_device(domain, device), Ok(()));
+    assert_eq!(
+        iommu.enable_passthrough(device, perms()),
+        Err(IommuError::AlreadyBound)
+    );
+    assert!(!iommu.is_passthrough(device));
+    assert!(iommu.unbind_device(device));
+    assert_eq!(iommu.enable_passthrough(device, perms()), Ok(()));
+    assert_eq!(iommu.enable_passthrough(device, perms()), Err(IommuError::AlreadyBound));
+    assert_eq!(iommu.bind_device(domain, device), Err(IommuError::AlreadyBound));
+    // Destroying a domain does not affect passthrough devices.
+    iommu.destroy_domain(domain);
+    assert!(iommu.is_passthrough(device));
+    // clear() leaves passthrough mode intact; destroy() clears everything.
+    iommu.clear();
+    assert!(iommu.is_passthrough(device));
+    iommu.destroy();
+    assert!(!iommu.is_passthrough(device));
+    assert_eq!(iommu.device_count(), 0);
 }

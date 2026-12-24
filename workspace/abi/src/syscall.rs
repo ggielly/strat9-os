@@ -2283,6 +2283,19 @@ pub const SYS_VMM_POST_INTERRUPT: usize = 596;
 /// counts). Returns 0.
 pub const SYS_VMM_APICV_INFO: usize = 597;
 
+/// Enable or disable identity IOMMU passthrough for one device of a world.
+///
+/// `arg1` = VMM capability handle (write capability required),
+/// `arg2` = pointer to a [`strat9_abi::vmm::VmmIommuPassthrough`].
+///
+/// With `ENABLE` set, the device is detached from domain translation and its
+/// device-visible addresses are identity-translated within the 48-bit range,
+/// subject to `perms` (1..=7). With `ENABLE` clear the device leaves
+/// passthrough mode. A device already bound to a domain cannot enter
+/// passthrough (`EEXIST`); disabling a device that is not in passthrough
+/// returns `ENOENT`. The world must be stopped. Returns 0.
+pub const SYS_VMM_IOMMU_PASSTHROUGH: usize = 598;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2297,5 +2310,6 @@ mod tests {
         assert_eq!(SYS_VMM_SNAPSHOT_IMPORT, 595);
         assert_eq!(SYS_VMM_POST_INTERRUPT, 596);
         assert_eq!(SYS_VMM_APICV_INFO, 597);
+        assert_eq!(SYS_VMM_IOMMU_PASSTHROUGH, 598);
     }
 }
