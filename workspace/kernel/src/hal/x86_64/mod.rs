@@ -55,9 +55,7 @@ impl Hal for X86_64Hal {
     }
 
     fn current_cpu_id() -> u32 {
-        // For now, return 0 (BSP)
-        // TODO: Use CPUID or APIC ID for SMP
-        0
+        crate::arch::percpu::current_cpu_index() as u32
     }
 
     fn kernel_text_start() -> u64 {
