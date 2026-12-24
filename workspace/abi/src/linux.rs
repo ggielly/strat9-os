@@ -189,6 +189,64 @@ pub mod nr {
     pub const IO_URING_REGISTER: u64 = 427;
 }
 
+/// Linux x86_64 `io_uring` ABI constants (opcodes, SQE flags, setup and enter
+/// flags). Mirrors `include/uapi/linux/io_uring.h`.
+pub mod io_uring {
+    pub const IORING_SETUP_IOPOLL: u32 = 1 << 0;
+    pub const IORING_SETUP_SQPOLL: u32 = 1 << 1;
+    pub const IORING_SETUP_SQ_AFF: u32 = 1 << 2;
+    pub const IORING_SETUP_CQSIZE: u32 = 1 << 3;
+    pub const IORING_SETUP_CLAMP: u32 = 1 << 4;
+    pub const IORING_SETUP_ATTACH_WQ: u32 = 1 << 5;
+    pub const IORING_SETUP_R_DISABLED: u32 = 1 << 6;
+
+    pub const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
+    pub const IORING_ENTER_SQ_WAKEUP: u32 = 1 << 1;
+    pub const IORING_ENTER_SQ_WAIT: u32 = 1 << 2;
+    pub const IORING_ENTER_EXT_ARG: u32 = 1 << 3;
+    pub const IORING_ENTER_REGISTERED_RING: u32 = 1 << 4;
+
+    pub const IORING_SQ_NEED_WAKEUP: u32 = 1 << 0;
+    pub const IORING_SQ_CQ_OVERFLOW: u32 = 1 << 1;
+    pub const IORING_SQ_TASKRUN: u32 = 1 << 2;
+
+    pub const IORING_CQ_EVENTFD_DISABLED: u32 = 1 << 0;
+
+    pub const IOSQE_FIXED_FILE: u8 = 1 << 0;
+    pub const IOSQE_IO_DRAIN: u8 = 1 << 1;
+    pub const IOSQE_IO_LINK: u8 = 1 << 2;
+    pub const IOSQE_IO_HARDLINK: u8 = 1 << 3;
+    pub const IOSQE_ASYNC: u8 = 1 << 4;
+    pub const IOSQE_BUFFER_SELECT: u8 = 1 << 5;
+    pub const IOSQE_CQE_SKIP_SUCCESS: u8 = 1 << 6;
+
+    pub const IORING_CQE_F_BUFFER: u32 = 1 << 0;
+    pub const IORING_CQE_F_MORE: u32 = 1 << 1;
+
+    pub const IORING_OP_NOP: u8 = 0;
+    pub const IORING_OP_READV: u8 = 1;
+    pub const IORING_OP_WRITEV: u8 = 2;
+    pub const IORING_OP_FSYNC: u8 = 3;
+    pub const IORING_OP_POLL_ADD: u8 = 6;
+    pub const IORING_OP_POLL_REMOVE: u8 = 7;
+    pub const IORING_OP_SENDMSG: u8 = 9;
+    pub const IORING_OP_RECVMSG: u8 = 10;
+    pub const IORING_OP_TIMEOUT: u8 = 11;
+    pub const IORING_OP_TIMEOUT_REMOVE: u8 = 12;
+    pub const IORING_OP_ACCEPT: u8 = 13;
+    pub const IORING_OP_ASYNC_CANCEL: u8 = 14;
+    pub const IORING_OP_LINK_TIMEOUT: u8 = 15;
+    pub const IORING_OP_CONNECT: u8 = 16;
+    pub const IORING_OP_OPENAT: u8 = 18;
+    pub const IORING_OP_CLOSE: u8 = 19;
+    pub const IORING_OP_STATX: u8 = 21;
+    pub const IORING_OP_READ: u8 = 22;
+    pub const IORING_OP_WRITE: u8 = 23;
+    pub const IORING_OP_SEND: u8 = 26;
+    pub const IORING_OP_RECV: u8 = 27;
+    pub const IORING_OP_OPENAT2: u8 = 28;
+}
+
 /// Map a Linux x86_64 syscall name (as used in OCI seccomp profiles) to its
 /// syscall number.
 pub fn syscall_number_by_name(name: &str) -> Option<u64> {

@@ -38,9 +38,9 @@
 //! `brk`, ...), process lifecycle (`fork`, `clone`/`clone3` threads, `execve`,
 //! `wait4`, groups, credentials), signals, futexes, timers, TLS, `rseq`, and
 //! BSD sockets over `/net` with `sendmsg`/`recvmsg`/`sendmmsg`/`recvmmsg` and
-//! epoll, `io_uring`, `SCM_RIGHTS`, `AF_UNIX` pathname binding and classic BPF
-//! seccomp filters (`prctl`/`seccomp`). Not covered: async `io_uring` workers
-//! and advanced sockets (`AF_UNIX` datagram/seqpacket).
+//! epoll, `io_uring` (async queue, linked timeouts, SQPOLL/IOPOLL,
+//! ACCEPT/CONNECT/OPENAT), `SCM_RIGHTS`, `AF_UNIX` pathname binding and classic
+//! BPF seccomp filters (`prctl`/`seccomp`).
 
 use super::{error::SyscallError, SyscallFrame};
 use crate::{
@@ -77,6 +77,12 @@ const LINUX_MAP_ANONYMOUS: u32 = labi::MAP_ANONYMOUS;
 /// (negative values are `-errno`).
 pub fn dispatch(frame: &mut SyscallFrame) -> Result<u64, SyscallError> {
     let nr = frame.rax;
+    if nr != nr::IO_URING_ENTER
+        && nr != nr::IO_URING_SETUP
+        && super::linux_io_uring::has_sqpoll_rings()
+    {
+        super::linux_io_uring::drive_sqpoll_for_current_task();
+    }
     if let Some(blocked) = crate::silo::enforce_seccomp_current(frame)? {
         return Ok(blocked);
     }
@@ -589,7 +595,7 @@ fn linux_open(path_ptr: u64, linux_flags: u64) -> Result<u64, SyscallError> {
     Ok(fd as u64)
 }
 
-fn linux_openat(dir_fd: u64, path_ptr: u64, linux_flags: u64) -> Result<u64, SyscallError> {
+pub(crate) fn linux_openat(dir_fd: u64, path_ptr: u64, linux_flags: u64) -> Result<u64, SyscallError> {
     let path = read_path(path_ptr)?;
     let flags = posix_oflags_to_strat9(linux_flags as u32);
     let fd = vfs::open_at(linux_dirfd(dir_fd), &path, flags)?;
@@ -612,7 +618,7 @@ fn le_u64(raw: &[u8], off: usize) -> Option<u64> {
         .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
 }
 
-fn linux_openat2(dir_fd: u64, path_ptr: u64, how_ptr: u64, size: u64) -> Result<u64, SyscallError> {
+pub(crate) fn linux_openat2(dir_fd: u64, path_ptr: u64, how_ptr: u64, size: u64) -> Result<u64, SyscallError> {
     let size_usize = usize::try_from(size).map_err(|_| SyscallError::InvalidArgument)?;
     if size_usize < LINUX_OPEN_HOW_SIZE || size_usize > 4096 || how_ptr == 0 {
         return Err(SyscallError::InvalidArgument);
@@ -686,7 +692,7 @@ fn linux_openat2(dir_fd: u64, path_ptr: u64, how_ptr: u64, size: u64) -> Result<
     Ok(fd as u64)
 }
 
-fn linux_statx(
+pub(crate) fn linux_statx(
     dir_fd: u64,
     path_ptr: u64,
     flags: u64,
@@ -864,21 +870,21 @@ fn read_iovecs(iov_ptr: u64, iovcnt: u64) -> Result<Vec<(u64, u64)>, SyscallErro
     Ok(out)
 }
 
-fn linux_read_one(fd: u32, buf_ptr: u64, len: u64) -> Result<u64, SyscallError> {
+pub(crate) fn linux_read_one(fd: u32, buf_ptr: u64, len: u64) -> Result<u64, SyscallError> {
     match super::linux_socket::read_if_socket(fd, buf_ptr, len) {
         Some(result) => result,
         None => vfs::sys_read(fd, buf_ptr, len),
     }
 }
 
-fn linux_write_one(fd: u32, buf_ptr: u64, len: u64) -> Result<u64, SyscallError> {
+pub(crate) fn linux_write_one(fd: u32, buf_ptr: u64, len: u64) -> Result<u64, SyscallError> {
     match super::linux_socket::write_if_socket(fd, buf_ptr, len) {
         Some(result) => result,
         None => vfs::sys_write(fd, buf_ptr, len),
     }
 }
 
-fn linux_writev(fd: u32, iov_ptr: u64, iovcnt: u64) -> Result<u64, SyscallError> {
+pub(crate) fn linux_writev(fd: u32, iov_ptr: u64, iovcnt: u64) -> Result<u64, SyscallError> {
     let mut total = 0u64;
     for (base, len) in read_iovecs(iov_ptr, iovcnt)? {
         if len == 0 {
@@ -893,7 +899,7 @@ fn linux_writev(fd: u32, iov_ptr: u64, iovcnt: u64) -> Result<u64, SyscallError>
     Ok(total)
 }
 
-fn linux_readv(fd: u32, iov_ptr: u64, iovcnt: u64) -> Result<u64, SyscallError> {
+pub(crate) fn linux_readv(fd: u32, iov_ptr: u64, iovcnt: u64) -> Result<u64, SyscallError> {
     let mut total = 0u64;
     for (base, len) in read_iovecs(iov_ptr, iovcnt)? {
         if len == 0 {
