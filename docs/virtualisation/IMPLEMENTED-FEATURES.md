@@ -125,6 +125,19 @@
   Tests L2 : `s9vm_snapshot` (aller-retour vide/complet, déterminisme,
   corruption magie/checksum/version, troncature/octets résiduels, limites)
   et test de round-trip de l'état des dispositifs dans `s9vm_emulate`.
+- **Ordonnancement autonome des APs** : nouveau module pur
+  `s9vm/ap_sched.rs` (`AutoSched`, états `Disabled`/`Runnable`/`Halted`/
+  `WaitingPolicy`) et intégration dans `vm.rs`. Un STARTUP active le mode
+  autonome de la vCPU cible : sa tâche noyau réclame et boucle ses runs sans
+  requête policy (`vcpu_wait_next_run`/`poll_vcpu_run`). Un `HLT` de l'AP est
+  absorbé par le noyau (état `Halted`, aucun événement poussé dans la file
+  d'exits) et un IPI, NMI ou post d'interruption le réveille ; tout autre
+  exit policy passe l'AP en `WaitingPolicy` jusqu'à `complete_exit`, évitant
+  l'inondation de la file d'exits. Un INIT repasse l'AP en `Disabled`, une
+  erreur de run aussi. Compteurs diagnostiques (`auto_runs`,
+  `suppressed_halts`, `wakeups`, `policy_waits`). Tests L2 `s9vm_ap_sched` :
+  boucle autonome, absorption HLT et réveil, parking policy/complete,
+  INIT pendant HLT, désactivation sur erreur.
 - **SMP invité réel (IPI, INIT/SIPI)** : chaque vCPU possède son APIC local,
   les écritures ICR (xAPIC MMIO et x2APIC MSR) sont désormais queued dans
   l'APIC émetteur (`take_pending_ipi`) puis décodées par le contrôleur SMP du
