@@ -170,6 +170,32 @@ pub fn tss_for(cpu_index: usize) -> &'static TaskStateSegment {
     unsafe { TSS[cpu_index].get() }
 }
 
+/// Load TSS.RSP0 without assuming 8-byte alignment.
+///
+/// `TaskStateSegment` is `repr(C, packed(4))` (the architectural TSS puts
+/// RSP0 at offset 4), so a plain `read_volatile` on a `u64` pointer violates
+/// its alignment precondition. Use a single unaligned `mov`.
+#[inline]
+unsafe fn load_rsp0_slot(slot: *const u64) -> u64 {
+    let value: u64;
+    core::arch::asm!(
+        "mov {value}, qword ptr [{slot}]",
+        value = out(reg) value,
+        slot = in(reg) slot,
+        options(nostack, preserves_flags, readonly),
+    );
+    value
+}
+/// Store TSS.RSP0 without assuming 8-byte alignment.
+#[inline]
+unsafe fn store_rsp0_slot(slot: *mut u64, value: u64) {
+    core::arch::asm!(
+        "mov qword ptr [{slot}], {value}",
+        slot = in(reg) slot,
+        value = in(reg) value,
+        options(nostack, preserves_flags),
+    );
+}
 /// Return TSS.rsp0 for a specific CPU, if its TSS is initialized.
 pub fn kernel_stack_for(cpu_index: usize) -> Option<VirtAddr> {
     if cpu_index >= crate::arch::x86_64::percpu::MAX_CPUS {
@@ -178,12 +204,12 @@ pub fn kernel_stack_for(cpu_index: usize) -> Option<VirtAddr> {
     if !TSS_INIT[cpu_index].load(Ordering::Acquire) {
         return None;
     }
-    // Read the single aligned u64 through a raw pointer instead of creating
+    // Read the single 64-bit slot through raw pointers instead of creating
     // a shared reference while the owning CPU may write it.
     let slot = unsafe {
         &raw const (*TSS[cpu_index].0.get()).privilege_stack_table[0]
     };
-    let rsp0 = unsafe { core::ptr::read_volatile(slot as *const u64) };
+    let rsp0 = unsafe { load_rsp0_slot(slot as *const u64) };
     Some(VirtAddr::new(rsp0))
 }
 
@@ -274,8 +300,8 @@ pub fn set_kernel_stack_for(cpu_index: usize, stack_top: VirtAddr) {
         &raw mut (*TSS[cpu_index].0.get()).privilege_stack_table[0]
     };
     unsafe {
-        let old_stack_top = core::ptr::read_volatile(slot as *const u64);
-        core::ptr::write_volatile(slot as *mut u64, stack_top.as_u64());
+        let old_stack_top = load_rsp0_slot(slot as *const u64);
+        store_rsp0_slot(slot as *mut u64, stack_top.as_u64());
         if crate::debug_cfg::E9_TRACE_TSS {
             crate::e9_println!(
                 "[tss-set] cpu={} old={:#x} new={:#x} caller={}:{}",
