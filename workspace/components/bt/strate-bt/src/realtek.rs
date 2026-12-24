@@ -116,10 +116,16 @@ pub fn build_patch(
 
     let patch_len = le16(fw, lens + 2 * i) as usize;
     let patch_off = le32(fw, offs + 4 * i) as usize;
-    if patch_len < 4 || patch_off + patch_len > fw.len() {
+    if patch_len < 4
+        || patch_off
+            .checked_add(patch_len)
+            .map_or(true, |end| end > fw.len())
+    {
         return Err(RtlError::PatchOutOfRange);
     }
-    let total_len = patch_len + config.len();
+    let total_len = patch_len
+        .checked_add(config.len())
+        .ok_or(RtlError::PatchOutOfRange)?;
     if out.len() < total_len {
         return Err(RtlError::BufferTooSmall);
     }
@@ -161,13 +167,14 @@ pub fn fragment(fw: &[u8], i: usize, out: &mut [u8]) -> Option<usize> {
         return None;
     }
     let last = i + 1 == count;
-    let off = i * RTL_FRAG_LEN;
+    let off = i.checked_mul(RTL_FRAG_LEN)?;
     let n = if last {
         fw.len() % RTL_FRAG_LEN
     } else {
         RTL_FRAG_LEN
     };
-    if off + n > fw.len() || out.len() < 1 + n {
+    let end = off.checked_add(n)?;
+    if end > fw.len() || out.len() < 1 + n {
         return None;
     }
     let mut index = fragment_index(i);
@@ -296,4 +303,16 @@ mod tests {
         assert_eq!(n, 1 + 30210 % RTL_FRAG_LEN);
         assert_eq!(frag[0], 119 | 0x80);
     }
+    #[test]
+    fn overflowing_patch_offset_is_rejected() {
+        let (mut fw, cfg) = synthetic();
+        // Patch table starts at HDR + 4*num = 22; overwrite first offset.
+        fw[26..30].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut out = [0u8; 32];
+        assert_eq!(
+            build_patch(&fw, 1, &cfg, &mut out),
+            Err(RtlError::PatchOutOfRange)
+        );
+    }
+
 }

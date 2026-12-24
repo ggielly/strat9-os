@@ -39,12 +39,13 @@ pub const OP_SEMAPHORE: u8 = 0x17;
 /// Builds the WMT command parameters (without the H4/HCI header).
 pub fn build(op: u8, flag: u8, data: &[u8], out: &mut [u8]) -> Option<usize> {
     let n = 5usize.checked_add(data.len())?;
-    if out.len() < n || data.len() + 1 > u16::MAX as usize {
+    let dlen = data.len().checked_add(1)?;
+    if out.len() < n || dlen > u16::MAX as usize {
         return None;
     }
     out[0] = 1; // direction: host -> controller
     out[1] = op;
-    out[2..4].copy_from_slice(&((data.len() + 1) as u16).to_le_bytes());
+    out[2..4].copy_from_slice(&(dlen as u16).to_le_bytes());
     out[4] = flag;
     out[5..n].copy_from_slice(data);
     Some(n)
