@@ -757,6 +757,8 @@ pub struct VcpuSlot {
     run_wait: Arc<WaitQueue>,
     /// Wake-up of callers blocked on the end of a `RUN` or on a shutdown.
     done_wait: Arc<WaitQueue>,
+    /// Soft CPU affinity mask applied to the vCPU kernel task (0 = any).
+    affinity_mask: u64,
 }
 
 /// Global world registry.
@@ -1035,7 +1037,33 @@ fn new_vcpu_slot(id: u64, apic_id: u32) -> VcpuSlot {
         exited: false,
         run_wait: Arc::new(WaitQueue::new()),
         done_wait: Arc::new(WaitQueue::new()),
+        affinity_mask: 0,
     }
+}
+
+/// Sets the soft CPU affinity mask of a vCPU task.
+///
+/// `mask == 0` removes the preference. Bits above the maximum CPU index are
+/// ignored by the scheduler. The mask is remembered on the vCPU slot so a
+/// later task (re)creation would inherit it.
+pub fn set_vcpu_affinity(vcpu_id: u64, mask: u64) -> Result<(), VcpuRegistryError> {
+    let task_id = {
+        let mut worlds = WORLDS.lock();
+        let Some((world, index)) = locate_slot(&mut worlds, vcpu_id) else {
+            return Err(VcpuRegistryError::Unknown);
+        };
+        if world.closing || world.vcpus[index].shutdown {
+            return Err(VcpuRegistryError::Unknown);
+        }
+        world.vcpus[index].affinity_mask = mask;
+        world.vcpus[index].task
+    };
+    if let Some(task_id) = task_id {
+        let task =
+            crate::process::get_task_by_id(task_id).ok_or(VcpuRegistryError::Unknown)?;
+        task.affinity_mask.store(mask, Ordering::Relaxed);
+    }
+    Ok(())
 }
 
 /// Returns a record.

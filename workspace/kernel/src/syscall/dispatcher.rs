@@ -439,6 +439,8 @@ pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
         #[cfg(target_arch = "x86_64")]
         SYS_VMM_RESUME => vmm::sys_vmm_resume(arg1),
         #[cfg(target_arch = "x86_64")]
+        SYS_VMM_SET_AFFINITY => vmm::sys_vmm_set_affinity(arg1, arg2),
+        #[cfg(target_arch = "x86_64")]
         SYS_VMM_INJECT_NMI => vmm::sys_vmm_inject_nmi(arg1),
         #[cfg(target_arch = "x86_64")]
         SYS_VMM_DEBUG_DUMP => vmm::sys_vmm_debug_dump(arg1),
