@@ -36,7 +36,7 @@ use core::{alloc::Layout, panic::PanicInfo};
 use linked_list_allocator::LockedHeap;
 use strat9_syscall::{
     error::{EBADF, EINVAL, ENOSYS},
-    *,
+    OpenFlags, *,
 };
 use strate_fs_abstraction::{FsError, RenameFlags, VfsFileSystem, VfsFileType, VfsTimestamp};
 use strate_fs_ramfs::{split_path, RamFileSystem};
@@ -75,9 +75,6 @@ const MAX_CREATE_PATH: usize = IpcMessage::OPEN_INLINE_CAPACITY;
 const MAX_UNLINK_PATH: usize = IpcMessage::UNLINK_INLINE_CAPACITY;
 const MAX_READ_DATA: usize = IpcMessage::READ_INLINE_CAPACITY;
 const MAX_WRITE_DATA: usize = IpcMessage::WRITE_INLINE_CAPACITY;
-const OPEN_CREATE: u32 = 1 << 2;
-const OPEN_TRUNCATE: u32 = 1 << 3;
-const OPEN_DIRECTORY: u32 = 1 << 5;
 
 use strat9_syscall::data::{
     parse_fchmod, parse_path_pair, parse_stat_request, parse_utimens, CreateRequest, IpcMessage,
@@ -255,19 +252,25 @@ impl StrateRamServer {
 
     /// Implements handle open.
     fn handle_open(&mut self, sender: u64, payload: &[u8]) -> IpcMessage {
-        let flags = match Self::read_u32(payload, 0) {
+        let raw_flags = match Self::read_u32(payload, 0) {
             Ok(v) => v,
             Err(code) => return Self::err_reply(sender, code),
         };
+        let open_flags = OpenFlags::from_bits_truncate(raw_flags);
         let path = match Self::parse_path(payload, 4, 6, MAX_OPEN_PATH) {
             Ok(path) => path,
             Err(code) => return Self::err_reply(sender, code),
         };
 
         let ino = match self.fs.resolve_path_internal(path) {
-            Ok(ino) => ino,
-            Err(FsError::NotFound) if (flags & OPEN_CREATE) != 0 => {
-                if (flags & OPEN_DIRECTORY) != 0 {
+            Ok(ino) => {
+                if open_flags.contains(OpenFlags::CREATE) && open_flags.contains(OpenFlags::EXCL) {
+                    return Self::err_reply(sender, EEXIST as u32);
+                }
+                ino
+            }
+            Err(FsError::NotFound) if open_flags.contains(OpenFlags::CREATE) => {
+                if open_flags.contains(OpenFlags::DIRECTORY) {
                     return Self::err_reply(sender, EINVAL as u32);
                 }
                 let (parent_path, name) = match Self::split_nonempty_leaf(path) {
@@ -291,11 +294,21 @@ impl StrateRamServer {
             Err(err) => return Self::err_reply(sender, Self::fs_status(err)),
         };
 
-        if (flags & OPEN_DIRECTORY) != 0 && !info.is_dir() {
+        if open_flags.contains(OpenFlags::DIRECTORY) && !info.is_dir() {
             return Self::err_reply(sender, Self::fs_status(FsError::NotADirectory));
         }
+        if info.is_dir()
+            && (open_flags.contains(OpenFlags::WRITE)
+                || open_flags.contains(OpenFlags::TRUNCATE)
+                || open_flags.contains(OpenFlags::APPEND))
+        {
+            return Self::err_reply(sender, Self::fs_status(FsError::IsADirectory));
+        }
 
-        if (flags & OPEN_TRUNCATE) != 0 && !info.is_dir() {
+        if open_flags.contains(OpenFlags::TRUNCATE) && !info.is_dir() {
+            if !open_flags.contains(OpenFlags::WRITE) {
+                return Self::err_reply(sender, Self::fs_status(FsError::PermissionDenied));
+            }
             if let Err(err) = self.fs.set_size(info.ino, 0) {
                 return Self::err_reply(sender, Self::fs_status(err));
             }
@@ -311,7 +324,12 @@ impl StrateRamServer {
 
         // Record the (sender, ino) session so only this sender may operate
         // on the returned id.
-        *self.open_sessions.entry((sender, info.ino)).or_insert(0) += 1;
+        let session = self.open_sessions.entry((sender, info.ino)).or_insert(0);
+        if *session == u32::MAX {
+            let _ = self.fs.unregister_open(info.ino);
+            return Self::err_reply(sender, EINVAL as u32);
+        }
+        *session += 1;
 
         let mut reply = Self::ok_reply(sender);
         reply.payload[4..12].copy_from_slice(&info.ino.to_le_bytes());
@@ -662,7 +680,10 @@ impl StrateRamServer {
             }
 
             let needed = 8 + 1 + 1 + name_bytes.len();
-            if write_pos + needed > reply.payload.len() {
+            if count == u8::MAX
+                || needed > reply.payload.len().saturating_sub(write_pos)
+                || write_pos.saturating_add(needed) > 8 + u8::MAX as usize
+            {
                 break;
             }
 

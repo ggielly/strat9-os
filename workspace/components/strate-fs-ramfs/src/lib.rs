@@ -59,6 +59,12 @@ pub const MAX_FILE_SIZE: usize = 1024 * 1024; // 1 MiB per file
 /// metadata, inodes and the session table.
 pub const MAX_TOTAL_DATA: u64 = 1536 * 1024; // 1.5 MiB total
 
+/// Maximum number of inodes (files, directories, ...) in one RamFS.
+///
+/// Keeps metadata (`BTreeMap` nodes, inode structs, open sessions) bounded in
+/// the small Silo heap even if a client creates only empty files.
+pub const MAX_INODES: usize = 4096;
+
 /// Maximum number of nodes visited by a single tree walk
 /// (`directory_contains_inode`, `collect_detached_subtree`). Bounds the work
 /// performed per call and makes the walks cycle-proof.
@@ -174,13 +180,57 @@ impl RamFileSystem {
         (self.clock)()
     }
 
+    /// Reserve `bytes` of the global data budget atomically, so concurrent
+    /// writes to different files cannot jointly exceed `MAX_TOTAL_DATA`.
+    fn try_charge_data(&self, bytes: u64) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let mut used = self.total_data_bytes.load(Ordering::Acquire);
+        loop {
+            let next = match used.checked_add(bytes) {
+                Some(next) if next <= MAX_TOTAL_DATA => next,
+                _ => return false,
+            };
+            match self.total_data_bytes.compare_exchange_weak(
+                used,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => used = actual,
+            }
+        }
+    }
+
+    /// Return `bytes` to the global data budget.
+    fn release_data(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let mut used = self.total_data_bytes.load(Ordering::Acquire);
+        loop {
+            let next = used.saturating_sub(bytes);
+            match self.total_data_bytes.compare_exchange_weak(
+                used,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => used = actual,
+            }
+        }
+    }
+
     /// Validates a directory entry name.
     ///
     /// Rejects empty names, `.` and `..` (which must stay virtual), and any
     /// name containing a path separator or NUL so that no entry can shadow
     /// POSIX path semantics.
     fn validate_name(name: &str) -> FsResult<()> {
-        if name.is_empty() || name == "." || name == ".." {
+        if name.is_empty() || name == "." || name == ".." || name.len() > 255 {
             return Err(FsError::InvalidArgument);
         }
         if name.bytes().any(|b| b == b'/' || b == b'\0') {
@@ -204,7 +254,7 @@ impl RamFileSystem {
     /// id that is still present in the map, even if `next_inode` ever wraps.
     /// The loop is bounded in practice: with a 2 MiB heap the map can never
     /// hold 2^64 entries.
-    fn allocate_inode(&self, node: RamNode) -> u64 {
+    fn allocate_inode(&self, node: RamNode) -> FsResult<u64> {
         let inode = Arc::new(RamInode::new(node, self.now()));
         loop {
             let id = self.next_inode.fetch_add(1, Ordering::SeqCst);
@@ -212,11 +262,14 @@ impl RamFileSystem {
                 continue;
             }
             let mut map = self.inodes.write();
+            if map.len() >= MAX_INODES {
+                return Err(FsError::NoSpace);
+            }
             if map.contains_key(&id) {
                 continue;
             }
             map.insert(id, inode);
-            return id;
+            return Ok(id);
         }
     }
 
@@ -428,7 +481,7 @@ impl RamFileSystem {
         }
 
         if freed > 0 {
-            self.total_data_bytes.fetch_sub(freed, Ordering::AcqRel);
+            self.release_data(freed);
         }
         Ok(())
     }
@@ -541,18 +594,17 @@ impl VfsFileSystem for RamFileSystem {
                 }
                 if end > file_data.len() {
                     let growth = end - file_data.len();
-                    let used = self.total_data_bytes.load(Ordering::Acquire);
-                    if used.saturating_add(growth as u64) > MAX_TOTAL_DATA {
+                    let growth_bytes = growth as u64;
+                    if !self.try_charge_data(growth_bytes) {
                         return Err(FsError::NoSpace);
                     }
                     // `try_reserve` turns allocator failure into a logical
                     // error instead of hitting the OOM handler (exit).
                     if file_data.try_reserve(growth).is_err() {
+                        self.release_data(growth_bytes);
                         return Err(FsError::NoSpace);
                     }
                     file_data.resize(end, 0);
-                    self.total_data_bytes
-                        .fetch_add(growth as u64, Ordering::AcqRel);
                 }
                 file_data[start..end].copy_from_slice(data);
                 node.touch(self.now(), false, true, true);
@@ -615,7 +667,7 @@ impl VfsFileSystem for RamFileSystem {
         let new_ino = self.allocate_inode(RamNode::File {
             data: Vec::new(),
             mode: Self::to_file_mode(mode),
-        });
+        })?;
 
         let mut guard = parent.node.lock();
         match &mut *guard {
@@ -655,7 +707,7 @@ impl VfsFileSystem for RamFileSystem {
         let new_ino = self.allocate_inode(RamNode::Directory {
             entries: BTreeMap::new(),
             mode: Self::to_dir_mode(mode),
-        });
+        })?;
 
         let mut guard = parent.node.lock();
         match &mut *guard {
@@ -758,14 +810,13 @@ impl VfsFileSystem for RamFileSystem {
             }
         };
 
-        {
+        let moved_is_dir = {
             let moved_node = self.get_node(moved_ino)?;
             let moved_guard = moved_node.node.lock();
-            if let RamNode::Directory { .. } = &*moved_guard {
-                if self.directory_contains_inode(moved_ino, new_parent)? {
-                    return Err(FsError::InvalidArgument);
-                }
-            }
+            matches!(&*moved_guard, RamNode::Directory { .. })
+        };
+        if moved_is_dir && self.directory_contains_inode(moved_ino, new_parent)? {
+            return Err(FsError::InvalidArgument);
         }
 
         let new_parent_node = self.get_node(new_parent)?;
@@ -791,6 +842,14 @@ impl VfsFileSystem for RamFileSystem {
         if let Some(existing_ino) = replaced_ino {
             let existing_node = self.get_node(existing_ino)?;
             let existing_guard = existing_node.node.lock();
+            let dst_is_dir = matches!(&*existing_guard, RamNode::Directory { .. });
+            if moved_is_dir != dst_is_dir {
+                return Err(if dst_is_dir {
+                    FsError::IsADirectory
+                } else {
+                    FsError::NotADirectory
+                });
+            }
             if let RamNode::Directory {
                 entries: child_entries,
                 ..
@@ -800,6 +859,14 @@ impl VfsFileSystem for RamFileSystem {
                     return Err(FsError::NotEmpty);
                 }
             }
+        }
+
+        // Re-check the anti-cycle condition immediately before mutating the
+        // old entry so a failed check cannot remove the source first. The
+        // moved node lock is dropped before directory_contains_inode (which
+        // locks nodes itself) to avoid self-deadlocking on a directory.
+        if moved_is_dir && self.directory_contains_inode(moved_ino, new_parent)? {
+            return Err(FsError::InvalidArgument);
         }
 
         {
@@ -813,20 +880,6 @@ impl VfsFileSystem for RamFileSystem {
                     entries.remove(old_name);
                 }
                 _ => return Err(FsError::NotADirectory),
-            }
-        }
-
-        // Re-check the anti-cycle condition immediately before the final
-        // insertion. The traversal is cycle-safe (visited set + budget), so a
-        // residual cycle cannot hang here; this closes the check/act gap that
-        // the earlier check above would otherwise leave open.
-        {
-            let moved_node = self.get_node(moved_ino)?;
-            let moved_guard = moved_node.node.lock();
-            if let RamNode::Directory { .. } = &*moved_guard {
-                if self.directory_contains_inode(moved_ino, new_parent)? {
-                    return Err(FsError::InvalidArgument);
-                }
             }
         }
 
@@ -868,23 +921,20 @@ impl VfsFileSystem for RamFileSystem {
                 let old_len = data.len();
                 if new_size > old_len {
                     let growth = new_size - old_len;
-                    let used = self.total_data_bytes.load(Ordering::Acquire);
-                    if used.saturating_add(growth as u64) > MAX_TOTAL_DATA {
+                    let growth_bytes = growth as u64;
+                    if !self.try_charge_data(growth_bytes) {
                         return Err(FsError::NoSpace);
                     }
                     if data.try_reserve(growth).is_err() {
+                        self.release_data(growth_bytes);
                         return Err(FsError::NoSpace);
                     }
                     data.resize(new_size, 0);
-                    self.total_data_bytes
-                        .fetch_add(growth as u64, Ordering::AcqRel);
                 } else {
                     // Shrinking returns bytes to the shared budget.
                     data.resize(new_size, 0);
                     let freed = (old_len - new_size) as u64;
-                    if freed > 0 {
-                        self.total_data_bytes.fetch_sub(freed, Ordering::AcqRel);
-                    }
+                    self.release_data(freed);
                 }
                 node.touch(self.now(), false, true, true);
                 Ok(())
@@ -1123,5 +1173,103 @@ mod tests {
         let fs = RamFileSystem::new();
         let st = fs.stat(fs.root_inode()).unwrap();
         assert_eq!(st.mtime.secs, 0);
+    }
+
+    #[test]
+    fn rename_directory_succeeds_and_rejects_cycles() {
+        let fs = RamFileSystem::new();
+        let root = fs.root_inode();
+        let a = fs.create_directory(root, "a", 0o755).unwrap().ino;
+        let b = fs.create_directory(a, "b", 0o755).unwrap().ino;
+        fs.rename(
+            root,
+            "a",
+            root,
+            "a2",
+            RenameFlags {
+                replace_if_exists: true,
+                ..RenameFlags::default()
+            },
+        )
+        .expect("renaming a directory must not self-deadlock");
+        assert!(fs.lookup(root, "a").is_err());
+        assert_eq!(fs.lookup(root, "a2").unwrap().ino, a);
+        assert_eq!(
+            fs.rename(
+                root,
+                "a2",
+                b,
+                "inside",
+                RenameFlags {
+                    replace_if_exists: true,
+                    ..RenameFlags::default()
+                }
+            ),
+            Err(FsError::InvalidArgument)
+        );
+        assert_eq!(fs.lookup(root, "a2").unwrap().ino, a);
+    }
+
+    #[test]
+    fn rename_rejects_type_mismatches_without_losing_source() {
+        let fs = RamFileSystem::new();
+        let root = fs.root_inode();
+        let dir = fs.create_directory(root, "d", 0o755).unwrap().ino;
+        let file = fs.create_file(root, "f", 0o644).unwrap().ino;
+        assert_eq!(
+            fs.rename(
+                root,
+                "f",
+                root,
+                "d",
+                RenameFlags {
+                    replace_if_exists: true,
+                    ..RenameFlags::default()
+                }
+            ),
+            Err(FsError::IsADirectory)
+        );
+        assert_eq!(
+            fs.rename(
+                root,
+                "d",
+                root,
+                "f",
+                RenameFlags {
+                    replace_if_exists: true,
+                    ..RenameFlags::default()
+                }
+            ),
+            Err(FsError::NotADirectory)
+        );
+        assert_eq!(fs.lookup(root, "f").unwrap().ino, file);
+        assert_eq!(fs.lookup(root, "d").unwrap().ino, dir);
+    }
+
+    #[test]
+    fn total_data_budget_is_enforced_and_released() {
+        let fs = RamFileSystem::new();
+        let root = fs.root_inode();
+        let f1 = fs.create_file(root, "f1", 0o644).unwrap().ino;
+        let f2 = fs.create_file(root, "f2", 0o644).unwrap().ino;
+        fs.set_size(f1, MAX_FILE_SIZE as u64).unwrap();
+        assert_eq!(
+            fs.set_size(f2, MAX_FILE_SIZE as u64),
+            Err(FsError::NoSpace)
+        );
+        fs.set_size(f1, 0).unwrap();
+        fs.set_size(f2, MAX_FILE_SIZE as u64).unwrap();
+    }
+
+    #[test]
+    fn names_are_length_bounded() {
+        let fs = RamFileSystem::new();
+        let root = fs.root_inode();
+        let long = "a".repeat(256);
+        assert!(matches!(
+            fs.create_file(root, &long, 0o644),
+            Err(FsError::InvalidArgument)
+        ));
+        assert!(fs.create_file(root, &"a".repeat(255), 0o644).is_ok());
     }
 }
