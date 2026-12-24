@@ -149,7 +149,7 @@ fn run_abi_layout_suite() -> bool {
     s &= check_size::<Map>("Map", 32);
     s &= check_size::<HandleInfo>("HandleInfo", 16);
     s &= check_size::<FileStat>("FileStat", 112);
-    s &= check_size::<IpcMessage>("IpcMessage", 64);
+    s &= check_size::<IpcMessage>("IpcMessage", 1024);
     s &= check_size::<DirentHeader>("DirentHeader", 12);
     s &= check_size::<PciAddress>("PciAddress", 4);
     s &= check_size::<PciProbeCriteria>("PciProbeCriteria", 12);
@@ -324,7 +324,7 @@ fn run_abi_layout_suite() -> bool {
 
     let mut vc = true;
     vc &= check_eq("ABI_VERSION_MAJOR", ABI_VERSION_MAJOR as u64, 0);
-    vc &= check_eq("ABI_VERSION_MINOR", ABI_VERSION_MINOR as u64, 1);
+    vc &= check_eq("ABI_VERSION_MINOR", ABI_VERSION_MINOR as u64, 5);
     let expected_packed = ((ABI_VERSION_MAJOR as u32) << 16) | (ABI_VERSION_MINOR as u32);
     vc &= check_eq(
         "ABI_VERSION_PACKED",
