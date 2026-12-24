@@ -6,8 +6,12 @@
 
 extern crate alloc;
 
+#[path = "../../kernel/src/s9vm/ap_sched.rs"]
+mod ap_sched;
 #[path = "../../kernel/src/s9vm/apic.rs"]
 mod apic;
+#[path = "../../kernel/src/s9vm/apicv.rs"]
+mod apicv;
 #[path = "../../kernel/src/s9vm/iommu.rs"]
 mod iommu;
 #[path = "../../kernel/src/s9vm/mmu.rs"]
@@ -15,7 +19,9 @@ mod mmu;
 #[path = "../../kernel/src/s9vm/snapshot.rs"]
 mod snapshot;
 
+use ap_sched::{AutoApState, AutoSched};
 use apic::{reg, LocalApic};
+use apicv::{apic_reg, Apicv};
 use iommu::{
     DeviceId, DomainId, IommuDomainSnapshot, IommuEntry, IommuSnapshot, IommuStats, LeafSize,
 };
@@ -33,6 +39,18 @@ fn sample_snapshot() -> WorldSnapshot {
     let mut apic1 = LocalApic::new(1);
     apic1.mmio_write(reg::ICR_HIGH, 0);
     apic1.mmio_write(reg::ICR_LOW, 0x41);
+    let mut auto1 = AutoSched::disabled();
+    auto1.start();
+    auto1.begin_run();
+    assert!(auto1.on_halt());
+    let mut apicv0 = Apicv::new(0);
+    apicv0.set_eoi_exit(0x40, true);
+    assert_eq!(
+        apicv0.post_interrupt(0x41),
+        apicv::PostOutcome::Posted
+    );
+    assert_eq!(apicv0.handle_notification(0xFE), 1);
+    apicv0.virtual_apic.write(apic_reg::TPR, 4, 0x30);
     WorldSnapshot {
         name: b"snap-world".to_vec(),
         silo_id: 7,
@@ -59,6 +77,9 @@ fn sample_snapshot() -> WorldSnapshot {
                 smp_init_pending: false,
                 smp_startup_pending: Some(0x08),
                 apic: apic0.snapshot(),
+                auto_sched: AutoSched::disabled().snapshot(),
+                apicv: apicv0.snapshot(),
+                apicv_hw: true,
             },
             VcpuSnapshot {
                 id: 12,
@@ -75,6 +96,9 @@ fn sample_snapshot() -> WorldSnapshot {
                 smp_init_pending: true,
                 smp_startup_pending: None,
                 apic: apic1.snapshot(),
+                auto_sched: auto1.snapshot(),
+                apicv: Apicv::new(1).snapshot(),
+                apicv_hw: false,
             },
         ],
         memory: vec![
@@ -167,6 +191,26 @@ fn full_snapshot_roundtrips_all_state() {
     // The restored APIC carries the queued outbound ICR write.
     let mut restored = apic1;
     assert_eq!(restored.take_pending_ipi(), Some((0x41, 0)));
+    // Autonomous AP scheduler and APICv state survive the round-trip.
+    assert_eq!(decoded.vcpus[1].auto_sched.state, AutoApState::Halted);
+    assert_eq!(decoded.vcpus[1].auto_sched.auto_runs, 1);
+    assert_eq!(decoded.vcpus[1].auto_sched.suppressed_halts, 1);
+    assert!(decoded.vcpus[0].apicv_hw);
+    assert!(!decoded.vcpus[1].apicv_hw);
+    assert_eq!(decoded.vcpus[0].apicv, snapshot.vcpus[0].apicv);
+    assert_eq!(decoded.vcpus[0].apicv.virtual_apic.tpr(), 0x30);
+    assert_ne!(
+        decoded.vcpus[0].apicv.eoi_exit_bitmap[0x40 / 32] & (1 << (0x40 % 32)),
+        0
+    );
+    assert_eq!(
+        decoded.vcpus[0].apicv.virtual_apic.pending_vector(),
+        Some(0x41)
+    );
+    let restored_apicv = Apicv::from_snapshot(&decoded.vcpus[0].apicv);
+    assert_eq!(restored_apicv, Apicv::from_snapshot(&snapshot.vcpus[0].apicv));
+    let restored_auto = AutoSched::from_snapshot(&decoded.vcpus[1].auto_sched);
+    assert_eq!(restored_auto.state(), AutoApState::Halted);
 }
 
 #[test]

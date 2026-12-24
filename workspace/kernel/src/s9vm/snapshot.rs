@@ -36,7 +36,12 @@ use alloc::vec::Vec;
 
 use strat9_abi::vmm::VmmRegs;
 
+use super::ap_sched::{AutoApState, AutoSchedSnapshot};
 use super::apic::{ApicSnapshot, LocalApic};
+use super::apicv::{
+    ApicvSnapshot, PostedInterruptDescriptor, VirtualApic, EOI_EXIT_WORDS,
+    POSTED_DESCRIPTOR_SIZE, VIRTUAL_APIC_SIZE,
+};
 use super::iommu::{
     DeviceId, DomainId, IommuDomainSnapshot, IommuEntry, IommuModel, IommuSnapshot, LeafSize,
     MAX_DOMAINS, MAX_DEVICES as IOMMU_MAX_DEVICES, MAX_ENTRIES_PER_DOMAIN,
@@ -45,8 +50,8 @@ use super::mmu::Perms;
 
 /// Stream magic (8 bytes).
 pub const MAGIC: [u8; 8] = *b"S9VMSNAP";
-/// Stream format version (2 adds the complete IOMMU state).
-pub const VERSION: u32 = 2;
+/// Stream format version (3 adds autonomous AP and APICv vCPU state).
+pub const VERSION: u32 = 3;
 /// Maximum vCPUs in one snapshot.
 pub const MAX_VCPUS: usize = 64;
 /// Maximum guest memory regions.
@@ -91,6 +96,9 @@ pub struct VcpuSnapshot {
     pub smp_init_pending: bool,
     pub smp_startup_pending: Option<u8>,
     pub apic: ApicSnapshot,
+    pub auto_sched: AutoSchedSnapshot,
+    pub apicv: ApicvSnapshot,
+    pub apicv_hw: bool,
 }
 
 impl VcpuSnapshot {
@@ -504,6 +512,23 @@ fn encode_vcpu(out: &mut Vec<u8>, vcpu: &VcpuSnapshot) {
             push_u32(out, 0);
         }
     }
+    out.push(u8::from(vcpu.apicv_hw));
+    out.push(match vcpu.auto_sched.state {
+        AutoApState::Disabled => 0,
+        AutoApState::Runnable => 1,
+        AutoApState::Halted => 2,
+        AutoApState::WaitingPolicy => 3,
+    });
+    push_u32(out, vcpu.auto_sched.auto_runs);
+    push_u32(out, vcpu.auto_sched.suppressed_halts);
+    push_u32(out, vcpu.auto_sched.wakeups);
+    push_u32(out, vcpu.auto_sched.policy_waits);
+    out.extend_from_slice(vcpu.apicv.virtual_apic.page());
+    out.extend_from_slice(&vcpu.apicv.posted.encode());
+    for word in vcpu.apicv.eoi_exit_bitmap {
+        push_u32(out, word);
+    }
+    push_u32(out, vcpu.apicv.delivered_vectors);
 }
 
 fn decode_vcpu(cursor: &mut Cursor<'_>) -> Result<VcpuSnapshot, SnapshotError> {
@@ -577,6 +602,31 @@ fn decode_vcpu(cursor: &mut Cursor<'_>) -> Result<VcpuSnapshot, SnapshotError> {
     let low = cursor.u32()?;
     let high = cursor.u32()?;
     let pending_ipi = if present != 0 { Some((low, high)) } else { None };
+    let apicv_hw = cursor.u8()? != 0;
+    let auto_state = match cursor.u8()? {
+        0 => AutoApState::Disabled,
+        1 => AutoApState::Runnable,
+        2 => AutoApState::Halted,
+        3 => AutoApState::WaitingPolicy,
+        _ => return Err(SnapshotError::InvalidValue),
+    };
+    let auto_sched = AutoSchedSnapshot {
+        state: auto_state,
+        auto_runs: cursor.u32()?,
+        suppressed_halts: cursor.u32()?,
+        wakeups: cursor.u32()?,
+        policy_waits: cursor.u32()?,
+    };
+    let mut page = [0u8; VIRTUAL_APIC_SIZE];
+    page.copy_from_slice(cursor.bytes(VIRTUAL_APIC_SIZE)?);
+    let posted_bytes = cursor.bytes(POSTED_DESCRIPTOR_SIZE)?;
+    let posted =
+        PostedInterruptDescriptor::decode(posted_bytes).ok_or(SnapshotError::InvalidValue)?;
+    let mut eoi_exit_bitmap = [0u32; EOI_EXIT_WORDS];
+    for word in &mut eoi_exit_bitmap {
+        *word = cursor.u32()?;
+    }
+    let delivered_vectors = cursor.u32()?;
     Ok(VcpuSnapshot {
         id,
         apic_id,
@@ -588,6 +638,14 @@ fn decode_vcpu(cursor: &mut Cursor<'_>) -> Result<VcpuSnapshot, SnapshotError> {
         } else {
             None
         },
+        auto_sched,
+        apicv: ApicvSnapshot {
+            virtual_apic: VirtualApic::from_page(page),
+            posted,
+            eoi_exit_bitmap,
+            delivered_vectors,
+        },
+        apicv_hw,
         apic: ApicSnapshot {
             id: apic_id_field,
             tpr,
