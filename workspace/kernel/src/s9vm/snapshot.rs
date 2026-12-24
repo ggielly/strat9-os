@@ -1,0 +1,538 @@
+/*
+ * This file is part of strat9-os.
+ *
+ * strat9-os is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * strat9-os is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with strat9-os. If not, see <https://www.gnu.org/licenses/>.
+ *
+ * Website: https://www.strat9-os.org
+ * Repository: https://github.com/strat9-os/strat9-os
+ *
+ * Copyright (C) 2023-26 Guillaume Gielly
+ */
+
+//! Pure snapshot / migration model for an s9vm world.
+//!
+//! A [`WorldSnapshot`] carries the complete logical state needed to move or
+//! checkpoint a world: vCPU register blocks and local APIC states, guest
+//! memory regions, and opaque per-device state blobs. [`WorldSnapshot::encode`]
+//! produces a deterministic little-endian byte stream protected by a trailing
+//! FNV-1a checksum; [`WorldSnapshot::decode`] validates magic, version,
+//! bounds, checksum and exact length before rebuilding the snapshot.
+//!
+//! The format is versioned and self-describing enough to reject corrupted or
+//! truncated migration streams without panicking.
+
+use alloc::vec::Vec;
+
+use strat9_abi::vmm::VmmRegs;
+
+use super::apic::{ApicSnapshot, LocalApic};
+
+/// Stream magic (8 bytes).
+pub const MAGIC: [u8; 8] = *b"S9VMSNAP";
+/// Stream format version.
+pub const VERSION: u32 = 1;
+/// Maximum vCPUs in one snapshot.
+pub const MAX_VCPUS: usize = 64;
+/// Maximum guest memory regions.
+pub const MAX_MEMORY_REGIONS: usize = 64;
+/// Maximum device state blobs.
+pub const MAX_DEVICES: usize = 32;
+/// Maximum world name length.
+pub const MAX_NAME: usize = 64;
+/// Maximum command-line length.
+pub const MAX_CMDLINE: usize = 256;
+/// Maximum bytes in one memory region.
+pub const MAX_REGION_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum encoded snapshot size.
+pub const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Snapshot encoding/decoding error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotError {
+    /// Stream shorter than header/trailer or a field is truncated.
+    Truncated,
+    /// Magic does not match [`MAGIC`].
+    BadMagic,
+    /// Version is not [`VERSION`].
+    UnsupportedVersion,
+    /// Trailing checksum does not match the payload.
+    BadChecksum,
+    /// Count or length field exceeds its fixed bound.
+    LimitExceeded,
+    /// Bytes remain after the last record.
+    TrailingBytes,
+}
+
+/// One captured vCPU.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VcpuSnapshot {
+    pub id: u64,
+    pub apic_id: u32,
+    pub regs: VmmRegs,
+    pub pending_nmi: bool,
+    pub smp_init_pending: bool,
+    pub smp_startup_pending: Option<u8>,
+    pub apic: ApicSnapshot,
+}
+
+impl VcpuSnapshot {
+    /// Rebuilds the local APIC state captured in this snapshot.
+    pub fn restore_apic(&self) -> LocalApic {
+        LocalApic::from_snapshot(&self.apic)
+    }
+}
+
+/// One guest memory region.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryRegion {
+    pub gpa: u64,
+    pub data: Vec<u8>,
+}
+
+/// One opaque device state blob.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceState {
+    pub id: u32,
+    pub data: Vec<u8>,
+}
+
+/// Complete world snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorldSnapshot {
+    pub name: Vec<u8>,
+    pub silo_id: u32,
+    pub cmdline: Vec<u8>,
+    pub vcpus: Vec<VcpuSnapshot>,
+    pub memory: Vec<MemoryRegion>,
+    pub devices: Vec<DeviceState>,
+}
+
+impl Default for WorldSnapshot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WorldSnapshot {
+    /// Empty snapshot (no vCPU, memory or device).
+    pub const fn new() -> Self {
+        Self {
+            name: Vec::new(),
+            silo_id: 0,
+            cmdline: Vec::new(),
+            vcpus: Vec::new(),
+            memory: Vec::new(),
+            devices: Vec::new(),
+        }
+    }
+
+    /// Encodes the snapshot into its canonical byte representation.
+    pub fn encode(&self) -> Result<Vec<u8>, SnapshotError> {
+        if self.name.len() > MAX_NAME
+            || self.cmdline.len() > MAX_CMDLINE
+            || self.vcpus.len() > MAX_VCPUS
+            || self.memory.len() > MAX_MEMORY_REGIONS
+            || self.devices.len() > MAX_DEVICES
+        {
+            return Err(SnapshotError::LimitExceeded);
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(&MAGIC);
+        push_u32(&mut out, VERSION);
+        push_u32(&mut out, 0);
+        push_u16(&mut out, self.name.len() as u16);
+        push_u32(&mut out, self.silo_id);
+        push_u16(&mut out, self.cmdline.len() as u16);
+        out.extend_from_slice(&self.name);
+        out.extend_from_slice(&self.cmdline);
+        push_u32(&mut out, self.vcpus.len() as u32);
+        for vcpu in &self.vcpus {
+            encode_vcpu(&mut out, vcpu);
+        }
+        push_u32(&mut out, self.memory.len() as u32);
+        for region in &self.memory {
+            if region.data.len() > MAX_REGION_BYTES {
+                return Err(SnapshotError::LimitExceeded);
+            }
+            push_u64(&mut out, region.gpa);
+            push_u32(&mut out, region.data.len() as u32);
+            out.extend_from_slice(&region.data);
+            if out.len() > MAX_SNAPSHOT_BYTES {
+                return Err(SnapshotError::LimitExceeded);
+            }
+        }
+        push_u32(&mut out, self.devices.len() as u32);
+        for device in &self.devices {
+            push_u32(&mut out, device.id);
+            push_u32(&mut out, device.data.len() as u32);
+            out.extend_from_slice(&device.data);
+            if out.len() > MAX_SNAPSHOT_BYTES {
+                return Err(SnapshotError::LimitExceeded);
+            }
+        }
+        if out.len() > MAX_SNAPSHOT_BYTES {
+            return Err(SnapshotError::LimitExceeded);
+        }
+        let checksum = fnv1a(&out);
+        push_u32(&mut out, checksum);
+        Ok(out)
+    }
+
+    /// Decodes and validates a snapshot stream.
+    pub fn decode(bytes: &[u8]) -> Result<Self, SnapshotError> {
+        if bytes.len() > MAX_SNAPSHOT_BYTES + 4 {
+            return Err(SnapshotError::LimitExceeded);
+        }
+        if bytes.len() < MAGIC.len() + 4 + 4 + 2 + 4 + 2 + 4 {
+            return Err(SnapshotError::Truncated);
+        }
+        if bytes[..MAGIC.len()] != MAGIC {
+            return Err(SnapshotError::BadMagic);
+        }
+        let payload = &bytes[..bytes.len() - 4];
+        let stored = u32::from_le_bytes(
+            bytes[bytes.len() - 4..]
+                .try_into()
+                .map_err(|_| SnapshotError::Truncated)?,
+        );
+        if fnv1a(payload) != stored {
+            return Err(SnapshotError::BadChecksum);
+        }
+        let mut cursor = Cursor::new(&payload[MAGIC.len()..]);
+        let version = cursor.u32()?;
+        if version != VERSION {
+            return Err(SnapshotError::UnsupportedVersion);
+        }
+        let _flags = cursor.u32()?;
+        let name_len = usize::from(cursor.u16()?);
+        if name_len > MAX_NAME {
+            return Err(SnapshotError::LimitExceeded);
+        }
+        let silo_id = cursor.u32()?;
+        let cmdline_len = usize::from(cursor.u16()?);
+        if cmdline_len > MAX_CMDLINE {
+            return Err(SnapshotError::LimitExceeded);
+        }
+        let name = cursor.bytes(name_len)?.to_vec();
+        let cmdline = cursor.bytes(cmdline_len)?.to_vec();
+        let vcpu_count = cursor.u32()? as usize;
+        if vcpu_count > MAX_VCPUS {
+            return Err(SnapshotError::LimitExceeded);
+        }
+        let mut vcpus = Vec::with_capacity(vcpu_count);
+        for _ in 0..vcpu_count {
+            vcpus.push(decode_vcpu(&mut cursor)?);
+        }
+        let memory_count = cursor.u32()? as usize;
+        if memory_count > MAX_MEMORY_REGIONS {
+            return Err(SnapshotError::LimitExceeded);
+        }
+        let mut memory = Vec::with_capacity(memory_count);
+        for _ in 0..memory_count {
+            let gpa = cursor.u64()?;
+            let len = cursor.u32()? as usize;
+            if len > MAX_REGION_BYTES {
+                return Err(SnapshotError::LimitExceeded);
+            }
+            let data = cursor.bytes(len)?.to_vec();
+            memory.push(MemoryRegion { gpa, data });
+        }
+        let device_count = cursor.u32()? as usize;
+        if device_count > MAX_DEVICES {
+            return Err(SnapshotError::LimitExceeded);
+        }
+        let mut devices = Vec::with_capacity(device_count);
+        for _ in 0..device_count {
+            let id = cursor.u32()?;
+            let len = cursor.u32()? as usize;
+            if len > MAX_SNAPSHOT_BYTES {
+                return Err(SnapshotError::LimitExceeded);
+            }
+            let data = cursor.bytes(len)?.to_vec();
+            devices.push(DeviceState { id, data });
+        }
+        if cursor.remaining() != 0 {
+            return Err(SnapshotError::TrailingBytes);
+        }
+        Ok(Self {
+            name,
+            silo_id,
+            cmdline,
+            vcpus,
+            memory,
+            devices,
+        })
+    }
+}
+
+fn encode_vcpu(out: &mut Vec<u8>, vcpu: &VcpuSnapshot) {
+    push_u64(out, vcpu.id);
+    push_u32(out, vcpu.apic_id);
+    let mut flags = 0u8;
+    if vcpu.pending_nmi {
+        flags |= 1;
+    }
+    if vcpu.smp_init_pending {
+        flags |= 2;
+    }
+    if vcpu.smp_startup_pending.is_some() {
+        flags |= 4;
+    }
+    out.push(flags);
+    out.push(vcpu.smp_startup_pending.unwrap_or(0));
+    let regs = &vcpu.regs;
+    push_u32(out, regs.abi_version);
+    push_u32(out, regs.flags);
+    for value in [
+        regs.rax,
+        regs.rbx,
+        regs.rcx,
+        regs.rdx,
+        regs.rsi,
+        regs.rdi,
+        regs.rbp,
+        regs.rsp,
+        regs.r8,
+        regs.r9,
+        regs.r10,
+        regs.r11,
+        regs.r12,
+        regs.r13,
+        regs.r14,
+        regs.r15,
+        regs.rip,
+        regs.rflags,
+        regs.cr0,
+        regs.cr3,
+        regs.cr4,
+        regs.efer,
+    ] {
+        push_u64(out, value);
+    }
+    let apic = &vcpu.apic;
+    push_u32(out, apic.id);
+    out.push(apic.tpr);
+    push_u32(out, apic.svr);
+    push_u32(out, apic.ldr);
+    push_u32(out, apic.dfr);
+    push_u32(out, apic.esr);
+    for word in apic.isr {
+        push_u32(out, word);
+    }
+    for word in apic.irr {
+        push_u32(out, word);
+    }
+    for word in apic.lvt {
+        push_u32(out, word);
+    }
+    push_u32(out, apic.icr_low);
+    push_u32(out, apic.icr_high);
+    push_u32(out, apic.initial_count);
+    push_u32(out, apic.current_count);
+    push_u32(out, apic.divide_config);
+    out.push(u8::from(apic.timer_armed));
+    push_u64(out, apic.timer_fraction);
+    push_u64(out, apic.apic_bus_hz);
+    push_u64(out, apic.tsc_fraction);
+    push_u64(out, apic.tsc);
+    push_u64(out, apic.tsc_deadline);
+    out.push(u8::from(apic.tsc_deadline_armed));
+    match apic.pending_ipi {
+        Some((low, high)) => {
+            out.push(1);
+            push_u32(out, low);
+            push_u32(out, high);
+        }
+        None => {
+            out.push(0);
+            push_u32(out, 0);
+            push_u32(out, 0);
+        }
+    }
+}
+
+fn decode_vcpu(cursor: &mut Cursor<'_>) -> Result<VcpuSnapshot, SnapshotError> {
+    let id = cursor.u64()?;
+    let apic_id = cursor.u32()?;
+    let flags = cursor.u8()?;
+    let startup_vector = cursor.u8()?;
+    let abi_version = cursor.u32()?;
+    let regs_flags = cursor.u32()?;
+    let mut values = [0u64; 22];
+    for value in &mut values {
+        *value = cursor.u64()?;
+    }
+    let regs = VmmRegs {
+        abi_version,
+        flags: regs_flags,
+        rax: values[0],
+        rbx: values[1],
+        rcx: values[2],
+        rdx: values[3],
+        rsi: values[4],
+        rdi: values[5],
+        rbp: values[6],
+        rsp: values[7],
+        r8: values[8],
+        r9: values[9],
+        r10: values[10],
+        r11: values[11],
+        r12: values[12],
+        r13: values[13],
+        r14: values[14],
+        r15: values[15],
+        rip: values[16],
+        rflags: values[17],
+        cr0: values[18],
+        cr3: values[19],
+        cr4: values[20],
+        efer: values[21],
+    };
+    let apic_id_field = cursor.u32()?;
+    let tpr = cursor.u8()?;
+    let svr = cursor.u32()?;
+    let ldr = cursor.u32()?;
+    let dfr = cursor.u32()?;
+    let esr = cursor.u32()?;
+    let mut isr = [0u32; 8];
+    for word in &mut isr {
+        *word = cursor.u32()?;
+    }
+    let mut irr = [0u32; 8];
+    for word in &mut irr {
+        *word = cursor.u32()?;
+    }
+    let mut lvt = [0u32; 6];
+    for word in &mut lvt {
+        *word = cursor.u32()?;
+    }
+    let icr_low = cursor.u32()?;
+    let icr_high = cursor.u32()?;
+    let initial_count = cursor.u32()?;
+    let current_count = cursor.u32()?;
+    let divide_config = cursor.u32()?;
+    let timer_armed = cursor.u8()? != 0;
+    let timer_fraction = cursor.u64()?;
+    let apic_bus_hz = cursor.u64()?;
+    let tsc_fraction = cursor.u64()?;
+    let tsc = cursor.u64()?;
+    let tsc_deadline = cursor.u64()?;
+    let tsc_deadline_armed = cursor.u8()? != 0;
+    let present = cursor.u8()?;
+    let low = cursor.u32()?;
+    let high = cursor.u32()?;
+    let pending_ipi = if present != 0 { Some((low, high)) } else { None };
+    Ok(VcpuSnapshot {
+        id,
+        apic_id,
+        regs,
+        pending_nmi: flags & 1 != 0,
+        smp_init_pending: flags & 2 != 0,
+        smp_startup_pending: if flags & 4 != 0 {
+            Some(startup_vector)
+        } else {
+            None
+        },
+        apic: ApicSnapshot {
+            id: apic_id_field,
+            tpr,
+            svr,
+            ldr,
+            dfr,
+            esr,
+            isr,
+            irr,
+            lvt,
+            icr_low,
+            icr_high,
+            initial_count,
+            current_count,
+            divide_config,
+            timer_armed,
+            timer_fraction,
+            apic_bus_hz,
+            tsc_fraction,
+            tsc,
+            tsc_deadline,
+            tsc_deadline_armed,
+            pending_ipi,
+        },
+    })
+}
+
+struct Cursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    const fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
+    fn bytes(&mut self, len: usize) -> Result<&'a [u8], SnapshotError> {
+        let end = self.pos.checked_add(len).ok_or(SnapshotError::Truncated)?;
+        if end > self.data.len() {
+            return Err(SnapshotError::Truncated);
+        }
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn u8(&mut self) -> Result<u8, SnapshotError> {
+        Ok(self.bytes(1)?[0])
+    }
+
+    fn u16(&mut self) -> Result<u16, SnapshotError> {
+        let bytes: [u8; 2] = self.bytes(2)?.try_into().unwrap_or([0; 2]);
+        Ok(u16::from_le_bytes(bytes))
+    }
+
+    fn u32(&mut self) -> Result<u32, SnapshotError> {
+        let bytes: [u8; 4] = self.bytes(4)?.try_into().unwrap_or([0; 4]);
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn u64(&mut self) -> Result<u64, SnapshotError> {
+        let bytes: [u8; 8] = self.bytes(8)?.try_into().unwrap_or([0; 8]);
+        Ok(u64::from_le_bytes(bytes))
+    }
+}
+
+fn push_u16(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+/// FNV-1a 32-bit checksum.
+pub fn fnv1a(bytes: &[u8]) -> u32 {
+    let mut hash = 0x811c_9dc5u32;
+    for byte in bytes {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}

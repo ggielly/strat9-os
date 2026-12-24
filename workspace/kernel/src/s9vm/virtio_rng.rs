@@ -139,6 +139,18 @@ impl VirtioRng {
         }
     }
 
+    /// Captures `(generator state, completed requests, bytes generated)`.
+    pub const fn snapshot_state(&self) -> (u64, u32, u64) {
+        (self.state, self.completed, self.bytes_generated)
+    }
+
+    /// Restores the generator and counters captured by [`Self::snapshot_state`].
+    pub fn restore_state(&mut self, state: u64, completed: u32, bytes_generated: u64) {
+        self.state = if state == 0 { 0x9E37_79B9_7F4A_7C15 } else { state };
+        self.completed = completed;
+        self.bytes_generated = bytes_generated;
+    }
+
     /// Device status register.
     pub const fn status(&self) -> u32 {
         self.status

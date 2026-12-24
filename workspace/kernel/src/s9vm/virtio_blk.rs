@@ -224,6 +224,20 @@ impl VirtioBlk {
         &mut self.disk
     }
 
+    /// Read-only view of the backing disk bytes (snapshot/migration).
+    pub fn disk(&self) -> &[u8] {
+        &self.disk
+    }
+
+    /// Replaces the backing disk bytes (same length or shorter, zero-padded).
+    pub fn restore_disk(&mut self, bytes: &[u8]) {
+        let len = self.disk.len();
+        self.disk[..len.min(bytes.len())].copy_from_slice(&bytes[..len.min(bytes.len())]);
+        if bytes.len() < len {
+            self.disk[bytes.len()..].fill(0);
+        }
+    }
+
     /// Writes `data` at `sector`, zero-padding the last partial sector.
     pub fn write_sector(&mut self, sector: u64, data: &[u8]) -> bool {
         let Some(start) = sector.checked_mul(SECTOR_SIZE as u64) else {

@@ -103,6 +103,8 @@ const EPT_READ: u64 = 1 << 0;
 /// Write permission bit of an EPT/NPT second-level entry (EPT bit 1).
 const EPT_WRITE: u64 = 1 << 1;
 
+/// Device-state blob identifier used in world snapshots.
+pub const DEVICE_STATE_ID: u32 = 1;
 /// Base of the local APIC page in the conventional guest memory map.
 pub const APIC_BASE: u64 = 0xFEE0_0000;
 /// Base of the I/O APIC page in the conventional guest memory map.
@@ -800,6 +802,78 @@ impl Devices {
             legacy_pic: false,
             legacy_irq_grace: 0,
         }
+    }
+
+    /// Serialises the mutable device state (block disk, RNG generator, balloon
+    /// page set) into one opaque blob for snapshot/migration.
+    pub fn snapshot_state(&self) -> Vec<u8> {
+        let disk = self.blk.disk();
+        let (rng_state, rng_completed, rng_bytes) = self.rng.snapshot_state();
+        let pfns = self.balloon.ballooned_pfns();
+        let mut out = Vec::with_capacity(24 + disk.len() + pfns.len() * 4);
+        out.extend_from_slice(b"S9DEVS1\0");
+        out.push(u8::from(self.blk.read_only()));
+        out.extend_from_slice(&(disk.len() as u32).to_le_bytes());
+        out.extend_from_slice(disk);
+        out.extend_from_slice(&rng_state.to_le_bytes());
+        out.extend_from_slice(&rng_completed.to_le_bytes());
+        out.extend_from_slice(&rng_bytes.to_le_bytes());
+        out.extend_from_slice(&(pfns.len() as u32).to_le_bytes());
+        for pfn in pfns {
+            out.extend_from_slice(&pfn.to_le_bytes());
+        }
+        out
+    }
+
+    /// Restores a blob produced by [`Self::snapshot_state`].
+    pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
+        if bytes.len() < 8 + 1 + 4 || &bytes[..8] != b"S9DEVS1\0" {
+            return false;
+        }
+        let read_only = bytes[8] != 0;
+        let disk_len = u32::from_le_bytes(bytes[9..13].try_into().unwrap_or([0; 4])) as usize;
+        let mut cursor = 13usize;
+        let Some(disk_end) = cursor.checked_add(disk_len) else {
+            return false;
+        };
+        if disk_end > bytes.len() || disk_len != self.blk.disk().len() {
+            return false;
+        }
+        let disk = &bytes[cursor..disk_end];
+        cursor = disk_end;
+        if bytes.len() < cursor + 8 + 4 + 8 + 4 {
+            return false;
+        }
+        let rng_state = u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().unwrap_or([0; 8]));
+        cursor += 8;
+        let rng_completed =
+            u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4]));
+        cursor += 4;
+        let rng_bytes = u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().unwrap_or([0; 8]));
+        cursor += 8;
+        let pfn_count = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4]))
+            as usize;
+        cursor += 4;
+        let Some(pfn_end) = cursor.checked_add(pfn_count.saturating_mul(4)) else {
+            return false;
+        };
+        if pfn_end != bytes.len()
+            || pfn_count > super::virtio_balloon::MAX_BALLOONED_PFNS
+        {
+            return false;
+        }
+        let mut pfns = Vec::with_capacity(pfn_count);
+        for index in 0..pfn_count {
+            let start = cursor + index * 4;
+            pfns.push(u32::from_le_bytes(
+                bytes[start..start + 4].try_into().unwrap_or([0; 4]),
+            ));
+        }
+        self.blk.set_read_only(read_only);
+        self.blk.restore_disk(disk);
+        self.rng.restore_state(rng_state, rng_completed, rng_bytes);
+        self.balloon.restore_ballooned(&pfns);
+        true
     }
 
     /// Loads the floppy image the controller serves.

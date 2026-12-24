@@ -78,6 +78,23 @@
   APIC 20, mélange d'entropie hôte par monde, pilote invité `virtio_rng::fill`
   et marqueurs `Q`/`q` dans le noyau invité. Test de contrat hôte et
   compilation noyau/invité vérifiés.
+- **Snapshots et migration de mondes** : module noyau pur `s9vm/snapshot.rs`
+  définissant `WorldSnapshot` (nom du monde, silo, ligne de commande, vCPUs
+  avec bloc de registres ABI, état d'APIC local complet et drapeaux
+  SMP/NMI, régions mémoire invité, blobs d'état de dispositifs). Encodage
+  canonique little-endian versionné (magic `S9VMSNAP`, version 1, compteurs
+  bornés, longueurs vérifiées, checksum FNV-1a final) et décodage validant
+  l'intégralité du flux sans panique (erreurs typées : magie, version,
+  checksum, troncature, limites, octets résiduels). `apic.rs` expose
+  `snapshot`/`from_snapshot`; les dispositifs capturent/restaurent le disque
+  bloc, le générateur RNG et l'ensemble de pages du balloon. `vm.rs` fournit
+  `export_snapshot` (monde arrêté uniquement) et `restore_snapshot` (valide
+  vCPUs, régions mémoire et état dispositifs avant application atomique).
+  Surface ABI/syscall : `SYS_VMM_SNAPSHOT_EXPORT` (594) et
+  `SYS_VMM_SNAPSHOT_IMPORT` (595), `VmmSnapshotInfo` et constantes de format.
+  Tests L2 : `s9vm_snapshot` (aller-retour vide/complet, déterminisme,
+  corruption magie/checksum/version, troncature/octets résiduels, limites)
+  et test de round-trip de l'état des dispositifs dans `s9vm_emulate`.
 - **SMP invité réel (IPI, INIT/SIPI)** : chaque vCPU possède son APIC local,
   les écritures ICR (xAPIC MMIO et x2APIC MSR) sont désormais queued dans
   l'APIC émetteur (`take_pending_ipi`) puis décodées par le contrôleur SMP du
