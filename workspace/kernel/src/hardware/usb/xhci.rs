@@ -312,6 +312,33 @@ impl DeviceSlot {
     }
 }
 
+/// High-half window used when the BAR cannot live in the HHDM (phys_to_virt wrap).
+const XHCI_MMIO_VA_BASE: u64 = 0xffff_c100_0000_0000;
+
+unsafe fn map_mmio_high(phys_base: u64, index: usize) -> Result<usize, &'static str> {
+    use crate::arch::xshim::{
+        PageTableFlags, PhysAddr, PhysFrame as X86PhysFrame, Size4KiB, VirtAddr,
+    };
+    use crate::memory::paging::map_page_kernel;
+    use crate::x86_crate_shim::structures::paging::Page;
+
+    let base_va = XHCI_MMIO_VA_BASE + (index as u64) * 0x10_0000;
+    let flags = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::NO_EXECUTE
+        | PageTableFlags::NO_CACHE
+        | PageTableFlags::WRITE_THROUGH;
+    let mut off = 0u64;
+    while off < XHCI_MMIO_SIZE as u64 {
+        let page = Page::containing_address(VirtAddr::new(base_va + off));
+        let frame = X86PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(phys_base + off));
+        map_page_kernel(page, frame, flags)
+            .map_err(|_| "xHCI MMIO high-half map failed")?;
+        off += 4096;
+    }
+    Ok(base_va as usize)
+}
+
 pub struct XhciController {
     mmio_base: usize,
     cap_regs: *const CapRegisters,
@@ -374,19 +401,27 @@ impl XhciController {
         if bar == 0 || bar & 0xFFF != 0 || bar.checked_add(XHCI_MMIO_SIZE as u64).is_none() {
             return Err("Invalid xHCI BAR0");
         }
-        paging::ensure_identity_map_range(bar, XHCI_MMIO_SIZE as u64);
-        if !paging::is_hhdm_range_mapped_now(bar, XHCI_MMIO_SIZE as u64) {
-            // BAR above RAM / mapping failed: do not touch the MMIO window,
-            // otherwise a page fault takes the whole boot down before any
-            // diagnostic is visible.
-            log::error!(
-                "[xHCI] BAR0 {:#x} is not mapped in the HHDM; skipping controller",
-                bar
-            );
-            return Err("xHCI BAR0 not mapped");
-        }
-
-        let mmio_base = phys_to_virt(bar) as usize;
+        let hhdm_va = phys_to_virt(bar);
+        let mmio_base = if hhdm_va >= 0xffff_8000_0000_0000 {
+            paging::ensure_identity_map_range(bar, XHCI_MMIO_SIZE as u64);
+            if !paging::is_hhdm_range_mapped_now(bar, XHCI_MMIO_SIZE as u64) {
+                // BAR above RAM / mapping failed: do not touch the MMIO window,
+                // otherwise a page fault takes the whole boot down before any
+                // diagnostic is visible.
+                log::error!(
+                    "[xHCI] BAR0 {:#x} is not mapped in the HHDM; skipping controller",
+                    bar
+                );
+                return Err("xHCI BAR0 not mapped");
+            }
+            hhdm_va as usize
+        } else {
+            // HHDM + BAR overflows 64 bits and wraps into the low half, which
+            // task address spaces do not share (the IRQ handler runs in task
+            // context and faulted there). Map the window explicitly in the
+            // kernel half instead.
+            unsafe { map_mmio_high(bar, 0)? }
+        };
         let cap_regs = mmio_base as *const CapRegisters;
         let caplength = (*cap_regs).caplength;
         let caplength_usize = caplength as usize;
@@ -947,7 +982,7 @@ unsafe fn ring_doorbell(&self, slot_id: u8, endpoint: u8) {
 
             let event = self.wait_command_event(Some(slot_id))?;
             let completion = (event.d2 >> 24) & 0xFF;
-            if completion != 1 {
+            if completion != 1 && completion != 13 {
                 crate::e9_mark!(b'z');
                 crate::e9_mark!(b'3');
                 crate::e9_mark!(b'0' + (completion & 0xF) as u8);
@@ -1531,11 +1566,30 @@ pub fn is_available() -> bool {
 
 pub fn handle_interrupt() {
     crate::e9_mark!(b'i');
+    {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        if n < 4 { log::info!("[xHCI] irq fired (#{})", n); }
+    }
     if let Some(controller_arc) = get_controller(0) {
         let mut controller = controller_arc.lock();
         unsafe {
             let ir = &mut (*controller.rt_regs).ir[0];
-            if (core::ptr::read_volatile(core::ptr::addr_of!(ir.iman)) & 1) != 0 {
+            {
+                use core::sync::atomic::{AtomicU32, Ordering};
+                static D: AtomicU32 = AtomicU32::new(0);
+                let d = D.fetch_add(1, Ordering::Relaxed);
+                if d < 6 {
+                    log::info!(
+                        "[xHCI] irq diag iman={:#x} deq={} cycle={}",
+                        core::ptr::read_volatile(core::ptr::addr_of!(ir.iman)),
+                        controller.event_ring_deq.load(Ordering::Relaxed),
+                        controller.event_ring_cycle.load(Ordering::Relaxed)
+                    );
+                }
+            }
+            { // MSI clears IP right after firing: always scan the event ring.
                 let mut processed = 0;
                 while processed < 16 {
                     let idx = controller.event_ring_deq.load(Ordering::Acquire);
@@ -1551,25 +1605,34 @@ pub fn handle_interrupt() {
                     }
 
                     let trb_type = trb_get_type(trb.d3);
+                    {
+                        use core::sync::atomic::{AtomicU32, Ordering};
+                        static E2: AtomicU32 = AtomicU32::new(0);
+                        let e = E2.fetch_add(1, Ordering::Relaxed);
+                        if e < 12 { log::info!("[xHCI] irq event type={} d2={:08x} d3={:08x}", trb_type, trb.d2, trb.d3); }
+                    }
                     match trb_type {
                         TRB_TYPE_TRANSFER_EVENT => {
                             let slot_id = ((trb.d3 >> 24) & 0xFF) as u8;
-                            let ep_id = ((trb.d2 >> 16) & 0x1F) as u8;
+                            {
+                                use core::sync::atomic::{AtomicU32, Ordering};
+                                static M: AtomicU32 = AtomicU32::new(0);
+                                let m = M.fetch_add(1, Ordering::Relaxed);
+                                if m < 8 { log::info!("[xHCI] xfer event slot={} ep={} code={} d2={:08x}", slot_id, (trb.d3 >> 16) & 0x1F, (trb.d2 >> 24) & 0xFF, trb.d2); }
+                            }
+                            let ep_id = ((trb.d3 >> 16) & 0x1F) as u8;
                             let completion = (trb.d2 >> 24) & 0xFF;
-                            let transferred = (trb.d2 & 0xFFFF) as usize;
+                            let transferred = (trb.d2 & 0xFF_FFFF) as usize;
 
-                            if completion == 1 && ep_id >= 1 && (ep_id as usize) < MAX_ENDPOINTS {
+                            if (completion == 1 || completion == 13) && ep_id >= 1 && (ep_id as usize) < MAX_ENDPOINTS {
                                 let idx = slot_id as usize;
                                 if idx < controller.device_slots.len() {
                                     if let Some(ref mut dev) = controller.device_slots[idx] {
                                         let ep = ep_id as usize;
                                         let buf = dev.ep_buf[ep];
                                         let buf_len = dev.ep_buf_len[ep];
-                                        let actual_len = if transferred < buf_len {
-                                            transferred
-                                        } else {
-                                            buf_len
-                                        };
+                                        // Transfer Event length = bytes NOT transferred (remaining).
+                                        let actual_len = buf_len.saturating_sub(transferred).min(buf_len);
 
                                         if !buf.is_null() && actual_len > 0 {
                                             if crate::hardware::usb::btusb::owns_endpoint(
@@ -1595,6 +1658,12 @@ pub fn handle_interrupt() {
                                             } else {
                                                 // SAFETY: buf/actual_len describe the
                                                 // transfer buffer filled by the ring.
+                                                {
+                                                    use core::sync::atomic::{AtomicU32, Ordering};
+                                                    static N: AtomicU32 = AtomicU32::new(0);
+                                                    let n = N.fetch_add(1, Ordering::Relaxed);
+                                                    if n < 6 { log::info!("[xHCI] hid irq slot={} ep={} len={}", slot_id, ep_id, actual_len); }
+                                                }
                                                 crate::hardware::usb::hid::receive_interrupt_report(
                                                     slot_id, ep_id, buf, actual_len,
                                                 );
@@ -1713,6 +1782,10 @@ pub fn handle_interrupt() {
                     }
                 }
             }
+        // Acknowledge: IP in IMAN is write-1-to-clear, and QEMU keeps the
+        // interrupt line asserted until it is cleared.
+        let ir = &mut (*controller.rt_regs).ir[0];
+        core::ptr::write_volatile(core::ptr::addr_of_mut!(ir.iman), 3);
         }
     }
 }
