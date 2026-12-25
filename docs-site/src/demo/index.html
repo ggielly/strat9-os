@@ -119,6 +119,36 @@ async function endSession(reason) {
 // absolute RFB position into relative PS/2 deltas that are clipped at +-127 per
 // packet. A single big jump (fast mouse move) is therefore lost and the cursor
 // sticks. Split every move into small steps paced at the PS/2 report rate.
+// The guest polls HID at its own pace (a redraw under nested KVM can stall
+// it for hundreds of ms) while QEMU's HID queue only holds 16 pointer events.
+// Coalesce browser mouse moves to at most one event per interval and always
+// deliver the final position, otherwise a burst overflows the queue and the
+// cursor stays at a stale place.
+function installPointerThrottle(rfb, interval = 50) {
+  const orig = rfb._sendMouse.bind(rfb);
+  let last = 0, timer = null, pending = null;
+  rfb._sendMouse = function (x, y, mask) {
+    const now = Date.now();
+    if (timer === null && now - last >= interval) {
+      last = now;
+      orig(x, y, mask);
+      return;
+    }
+    pending = { x, y, mask };
+    if (timer === null) {
+      timer = setTimeout(() => {
+        timer = null;
+        if (pending) {
+          const p = pending;
+          pending = null;
+          last = Date.now();
+          orig(p.x, p.y, p.mask);
+        }
+      }, Math.max(0, interval - (now - last)));
+    }
+  };
+}
+
 async function startSession() {
   startBtn.disabled = true;
   stopBtn.disabled = true;
@@ -145,6 +175,7 @@ async function startSession() {
   const url = `wss://demo.strat9-os.org${session.ws}`;
   setStatus("connecting…");
   rfb = new RFB(screenEl, url);
+  installPointerThrottle(rfb);
   rfb.scaleViewport = true;
   rfb.resizeSession = true;
   rfb.compressionLevel = 2;

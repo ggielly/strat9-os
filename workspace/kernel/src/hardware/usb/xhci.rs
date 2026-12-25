@@ -712,18 +712,11 @@ impl XhciController {
             if (trb.d3 & TRB_CYCLE) == expected_c {
                 let new_deq = (idx + 1) % 64;
                 self.event_ring_deq.store(new_deq, Ordering::Release);
-                if new_deq == 0 {
-                    self.event_ring_cycle.store(
-                        !self.event_ring_cycle.load(Ordering::Acquire),
-                        Ordering::Release,
-                    );
-                }
                 let ir = &mut (*self.rt_regs).ir[0];
                 core::ptr::write_volatile(
                     core::ptr::addr_of_mut!(ir.erdp),
                     (self.event_ring_phys + (new_deq as u64) * 16) | (1 << 3),
                 );
-                log::info!("[xHCI] event type={} d2={:08x} d3={:08x}", trb_get_type(trb.d3), trb.d2, trb.d3);
  return Ok(trb);
             }
             core::hint::spin_loop();
@@ -760,7 +753,6 @@ unsafe fn ring_doorbell(&self, slot_id: u8, endpoint: u8) {
         if slot_id == 0 || endpoint == 0 || slot_id as usize > max_slots {
             return;
         }
-        log::info!("[xHCI] doorbell slot={} ep={}", slot_id, endpoint);
  core::ptr::write_volatile(self.db_regs.add(slot_id as usize), endpoint as u32);
     }
 
@@ -1432,10 +1424,6 @@ unsafe fn ring_doorbell(&self, slot_id: u8, endpoint: u8) {
         self.device_slots[idx].as_mut().unwrap().ep_cycle[1] = cycle;
 
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        log::info!("[xHCI] trb0 d3={:08x} trb1 d3={:08x} trb2 d3={:08x} ring_phys={:x} deq={}",
-            core::ptr::read_volatile(&(*tr_ring.add(0)).d3),
-            core::ptr::read_volatile(&(*tr_ring.add(1)).d3),
-            core::ptr::read_volatile(&(*tr_ring.add(2)).d3), tr_phys, deq);
  self.ring_doorbell(slot_id, 1);
         crate::e9_mark!(b'C');
 
@@ -1454,15 +1442,8 @@ unsafe fn ring_doorbell(&self, slot_id: u8, endpoint: u8) {
             };
             let event_slot = ((event.d3 >> 24) & 0xFF) as u8;
             let event_ep = ((event.d3 >> 16) & 0x1F) as u8;
-            if event_slot != slot_id || event_ep != 1 {
-                continue;
-            }
             let trb_type = trb_get_type(event.d3);
             let completion = (event.d2 >> 24) & 0xFF;
-            log::info!(
-                "[xHCI] ctrl event slot={} ep={} type={} completion={}",
-                event_slot, event_ep, trb_type, completion
-            );
             if completion != 1 {
                 crate::e9_mark!(b'E');
                 crate::e9_mark!(b'0' + (completion & 0xF) as u8);
@@ -1566,12 +1547,6 @@ pub fn is_available() -> bool {
 
 pub fn handle_interrupt() {
     crate::e9_mark!(b'i');
-    {
-        use core::sync::atomic::{AtomicU32, Ordering};
-        static N: AtomicU32 = AtomicU32::new(0);
-        let n = N.fetch_add(1, Ordering::Relaxed);
-        if n < 4 { log::info!("[xHCI] irq fired (#{})", n); }
-    }
     if let Some(controller_arc) = get_controller(0) {
         let mut controller = controller_arc.lock();
         unsafe {
@@ -1580,14 +1555,6 @@ pub fn handle_interrupt() {
                 use core::sync::atomic::{AtomicU32, Ordering};
                 static D: AtomicU32 = AtomicU32::new(0);
                 let d = D.fetch_add(1, Ordering::Relaxed);
-                if d < 6 {
-                    log::info!(
-                        "[xHCI] irq diag iman={:#x} deq={} cycle={}",
-                        core::ptr::read_volatile(core::ptr::addr_of!(ir.iman)),
-                        controller.event_ring_deq.load(Ordering::Relaxed),
-                        controller.event_ring_cycle.load(Ordering::Relaxed)
-                    );
-                }
             }
             { // MSI clears IP right after firing: always scan the event ring.
                 let mut processed = 0;
@@ -1605,21 +1572,9 @@ pub fn handle_interrupt() {
                     }
 
                     let trb_type = trb_get_type(trb.d3);
-                    {
-                        use core::sync::atomic::{AtomicU32, Ordering};
-                        static E2: AtomicU32 = AtomicU32::new(0);
-                        let e = E2.fetch_add(1, Ordering::Relaxed);
-                        if e < 12 { log::info!("[xHCI] irq event type={} d2={:08x} d3={:08x}", trb_type, trb.d2, trb.d3); }
-                    }
                     match trb_type {
                         TRB_TYPE_TRANSFER_EVENT => {
                             let slot_id = ((trb.d3 >> 24) & 0xFF) as u8;
-                            {
-                                use core::sync::atomic::{AtomicU32, Ordering};
-                                static M: AtomicU32 = AtomicU32::new(0);
-                                let m = M.fetch_add(1, Ordering::Relaxed);
-                                if m < 8 { log::info!("[xHCI] xfer event slot={} ep={} code={} d2={:08x}", slot_id, (trb.d3 >> 16) & 0x1F, (trb.d2 >> 24) & 0xFF, trb.d2); }
-                            }
                             let ep_id = ((trb.d3 >> 16) & 0x1F) as u8;
                             let completion = (trb.d2 >> 24) & 0xFF;
                             let transferred = (trb.d2 & 0xFF_FFFF) as usize;
@@ -1658,12 +1613,6 @@ pub fn handle_interrupt() {
                                             } else {
                                                 // SAFETY: buf/actual_len describe the
                                                 // transfer buffer filled by the ring.
-                                                {
-                                                    use core::sync::atomic::{AtomicU32, Ordering};
-                                                    static N: AtomicU32 = AtomicU32::new(0);
-                                                    let n = N.fetch_add(1, Ordering::Relaxed);
-                                                    if n < 6 { log::info!("[xHCI] hid irq slot={} ep={} len={}", slot_id, ep_id, actual_len); }
-                                                }
                                                 crate::hardware::usb::hid::receive_interrupt_report(
                                                     slot_id, ep_id, buf, actual_len,
                                                 );
