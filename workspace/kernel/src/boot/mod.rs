@@ -51,6 +51,9 @@ pub mod dtb_boot;
 /// Device Tree (FDT) parsing
 pub mod fdt;
 
+/// Safe, bounds-checked Flattened Device Tree parser and board discovery API (#77)
+pub mod dtb;
+
 /// Block device abstraction
 pub mod block_device;
 
