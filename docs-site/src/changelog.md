@@ -4,12 +4,14 @@
 
 ## Project stats
 
-- **Total commits:** `1564`
+- **Total commits:** `1566`
 - **Latest tag:** `0.1.0`
 - **Repository:** [git.strat9-os.org](https://git.strat9-os.org/strat9-os/strat9-os)
 
 ## Recent commits (auto-generated)
 
+- 2026-12-25 [`c1a4d2c6`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/c1a4d2c6fa22d59c42485499a7c9ff57b63fd75b) docs(readme): refresh screenshots and concise feature overview
+- 2026-12-25 [`be3b5c91`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/be3b5c914091f73e6fb315f24ccf7221f8ddec14) docs: update published documentation
 - 2026-12-25 [`109c5091`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/109c5091959df718e79b4acf1283e416ab9a2464) Merge branch 'feat/cursor-columns-complete': complete column management and cursor shapes
 - 2026-12-25 [`be4b9099`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/be4b909903132d5c3ffa2447e653de10a4d32fdb) docs(gui): record QEMU verification of columns and cursor shapes
 - 2026-12-25 [`743b83a5`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/743b83a5f572c366d7ddc67bc61b938310a0b8f4) feat(gui): complete column scrolling autofit persistence and cursor usage
@@ -58,7 +60,5 @@
 - 2026-12-24 [`b649d91c`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/b649d91c4deb03fa5017631766a2b1ba071608d2) feat(cgroupns): per-silo /sys/fs/cgroup namespace view
 - 2026-12-24 [`d3783520`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/d37835209c5ca6dbc3c8762f54d427e9b319c8ac) feat(netns): per-silo network namespace /net backend
 - 2026-12-24 [`99b0f172`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/99b0f172853d7f2a0a537f3bbc02c683faf4ea1e) feat(linux): io_uring async queue, SQPOLL/IOPOLL and advanced opcodes
-- 2026-12-24 [`0c4dfdd9`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/0c4dfdd91060046aee6824de2a81aec8497d92c9) feat(linux): per-silo hierarchical cgroup tree with inherited controllers
-- 2026-12-24 [`c077bcb1`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/c077bcb1f943baa77cf84938c962c2e155193b2b) feat(linux): user namespace backend with OCI uid/gid mappings
 
 <!-- AUTO-CHANGELOG:END -->
