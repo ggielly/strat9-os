@@ -5,6 +5,7 @@
 - [Architecture Overview](architecture.md)
 - [Silo System](silo.md)
 - [Memory Management](memory-model.md)
+- [Research: Zero-copy page patterns](research-zero-copy-pages.md)
 - [Boot Sequence](boot-sequence.md)
 - [IPC Mechanisms](ipc-mechanisms.md)
 - [IPC Transport Architecture](architecture-ipc-access-levels.md)
