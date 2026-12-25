@@ -30,7 +30,7 @@ use crate::{
 };
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use intrusive_collections::LinkedListLink;
+use intrusive_collections::{LinkedListLink, RBTreeLink};
 
 /// POSIX process ID.
 pub type Pid = u32;
@@ -414,6 +414,12 @@ pub struct Task {
     ///
     /// Only touched while holding the per-CPU scheduler spinlock.
     pub rt_link: LinkedListLink,
+    /// Intrusive RB-tree links for the FAIR run queue (vruntime index and
+    /// task-id reverse index). Touched only under the per-CPU scheduler lock.
+    pub fair_link: RBTreeLink,
+    pub fair_id_link: RBTreeLink,
+    /// Intrusive RB-tree link for the IDLE run queue (keyed by TaskId).
+    pub idle_link: RBTreeLink,
 
     // ── RT budget per period ──────────────────────────────────────────────
     /// Remaining ticks in the current RT budget period.
@@ -437,6 +443,9 @@ pub struct Task {
     /// `FAIR_STARVATION_THRESHOLD_TICKS`, the task is boosted to the front
     /// of its priority class.
     pub fair_wait_ticks: AtomicU64,
+    /// Weight recorded at FAIR enqueue time, used to keep `total_weight`
+    /// consistent when the task is later removed.
+    pub fair_rq_weight: AtomicU64,
 }
 
 // SAFETY: `LinkedListLink` uses `UnsafeCell` internally and is therefore
@@ -1236,11 +1245,15 @@ impl Task {
             fpu_state: SyncUnsafeCell::new(fpu_state),
             xcr0_mask: AtomicU64::new(xcr0_mask),
             rt_link: LinkedListLink::new(),
+            fair_link: RBTreeLink::new(),
+            fair_id_link: RBTreeLink::new(),
+            idle_link: RBTreeLink::new(),
             rt_budget_remaining: AtomicU64::new(0),
             rt_budget_period_start: AtomicU64::new(0),
             rt_degraded: AtomicBool::new(false),
             rt_overruns: AtomicU64::new(0),
             fair_wait_ticks: AtomicU64::new(0),
+            fair_rq_weight: AtomicU64::new(0),
         });
         task.seed_kernel_interrupt_frame_from_context();
         Ok(task)
@@ -1328,11 +1341,15 @@ impl Task {
             fpu_state: SyncUnsafeCell::new(fpu_state),
             xcr0_mask: AtomicU64::new(xcr0_mask),
             rt_link: LinkedListLink::new(),
+            fair_link: RBTreeLink::new(),
+            fair_id_link: RBTreeLink::new(),
+            idle_link: RBTreeLink::new(),
             rt_budget_remaining: AtomicU64::new(0),
             rt_budget_period_start: AtomicU64::new(0),
             rt_degraded: AtomicBool::new(false),
             rt_overruns: AtomicU64::new(0),
             fair_wait_ticks: AtomicU64::new(0),
+            fair_rq_weight: AtomicU64::new(0),
         }))
     }
 

@@ -2470,11 +2470,15 @@ fn build_ring3_task(params: Ring3TaskParams<'_>) -> Result<Arc<Task>, &'static s
         fpu_state: crate::process::task::SyncUnsafeCell::new(fpu_state),
         xcr0_mask: core::sync::atomic::AtomicU64::new(xcr0_mask),
         rt_link: intrusive_collections::LinkedListLink::new(),
+        fair_link: intrusive_collections::RBTreeLink::new(),
+        fair_id_link: intrusive_collections::RBTreeLink::new(),
+        idle_link: intrusive_collections::RBTreeLink::new(),
         rt_budget_remaining: core::sync::atomic::AtomicU64::new(0),
         rt_budget_period_start: core::sync::atomic::AtomicU64::new(0),
         rt_degraded: core::sync::atomic::AtomicBool::new(false),
         rt_overruns: core::sync::atomic::AtomicU64::new(0),
         fair_wait_ticks: core::sync::atomic::AtomicU64::new(0),
+        fair_rq_weight: core::sync::atomic::AtomicU64::new(0),
     });
 
     log::trace!(

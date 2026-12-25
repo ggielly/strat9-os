@@ -56,13 +56,19 @@ use core::arch::asm;
 
 /// Initialize FPU, SSE, and optionally XSAVE for the current CPU.
 pub fn init_cpu_extensions() {
+    // Detect this CPU's own capabilities: the cached `host_*` helpers describe
+    // the BSP, and programming CR4/XCR0 bits an AP does not support can #GP.
+    let local = cpuid::detect_local();
+    let features = local.features;
+    let uses_xsave = features.contains(cpuid::CpuFeatures::XSAVE);
+
     unsafe {
         let mut cr4: u64;
         asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
         // OSFXSR (9) + OSXMMEXCPT (10)
         cr4 |= (1 << 9) | (1 << 10);
 
-        if cpuid::host_uses_xsave() {
+        if uses_xsave {
             // OSXSAVE (18) : required before xsetbv/xgetbv
             cr4 |= 1 << 18;
         }
@@ -70,7 +76,6 @@ pub fn init_cpu_extensions() {
         // SMEP (20): Supervisor Mode Execution Prevention
         // Prevents the kernel from executing code mapped in user-space pages.
         // Requires CPUID leaf 7, EBX bit 7.
-        let features = cpuid::features_fast();
         if features.contains(cpuid::CpuFeatures::SMEP) {
             cr4 |= 1 << 20;
             log::info!("[init] SMEP enabled (CR4 bit 20)");
@@ -95,11 +100,9 @@ pub fn init_cpu_extensions() {
 
         asm!("fninit", options(nomem, nostack));
 
-        if cpuid::host_uses_xsave() {
-            let xcr0 = cpuid::host_default_xcr0();
-            // Validate: requested XCR0 must be a subset of hardware support.
-            // On APs, HOST_CPU contains the BSP's feature set; mask to be safe.
-            let supported = cpuid::host().supported_xcr0;
+        if uses_xsave {
+            let xcr0 = cpuid::default_xcr0_for(&local);
+            let supported = local.supported_xcr0;
             debug_assert_eq!(
                 xcr0 & !supported,
                 0,

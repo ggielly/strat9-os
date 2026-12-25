@@ -491,6 +491,9 @@ fn build_user_thread_task(
         fpu_state: SyncUnsafeCell::new(child_fpu),
         xcr0_mask: core::sync::atomic::AtomicU64::new(parent.xcr0_mask.load(Ordering::Relaxed)),
         rt_link: intrusive_collections::LinkedListLink::new(),
+        fair_link: intrusive_collections::RBTreeLink::new(),
+        fair_id_link: intrusive_collections::RBTreeLink::new(),
+        idle_link: intrusive_collections::RBTreeLink::new(),
         rt_budget_remaining: core::sync::atomic::AtomicU64::new(
             parent.rt_budget_remaining.load(Ordering::Relaxed),
         ),
@@ -502,6 +505,7 @@ fn build_user_thread_task(
         ),
         rt_overruns: core::sync::atomic::AtomicU64::new(0),
         fair_wait_ticks: core::sync::atomic::AtomicU64::new(0),
+        fair_rq_weight: core::sync::atomic::AtomicU64::new(0),
     });
 
     // CpuContext initial stack layout: r15, r14, r13(arg), r12(entry), rbp, rbx, ret
