@@ -88,9 +88,12 @@ const DT_NULL: i64 = 0;
 const DT_RELA: i64 = 7;
 const DT_RELASZ: i64 = 8;
 const DT_RELAENT: i64 = 9;
+const DT_HASH: i64 = 4;
 const DT_STRTAB: i64 = 5;
 const DT_SYMTAB: i64 = 6;
+const DT_STRSZ: i64 = 10;
 const DT_SYMENT: i64 = 11;
+const DT_GNU_HASH: i64 = 0x6fff_fef5;
 const DT_JMPREL: i64 = 23;
 const DT_PLTRELSZ: i64 = 2;
 const DT_PLTREL: i64 = 20;
@@ -904,6 +907,338 @@ fn apply_relr_relocations(
     Ok(applied)
 }
 
+/// Upper bound on dynamic symbol table entries accepted by the loader.
+const MAX_DYNAMIC_SYMBOLS: usize = 1 << 20;
+/// Upper bound on a single dynamic symbol name (without its NUL byte).
+const MAX_SYMBOL_NAME_BYTES: usize = 4096;
+
+fn read_user_u32(user_as: &AddressSpace, addr: u64) -> Result<u32, &'static str> {
+    let mut raw = [0u8; 4];
+    read_user_mapped_bytes(user_as, addr, &mut raw)?;
+    Ok(u32::from_le_bytes(raw))
+}
+
+/// Read a NUL-terminated string from mapped user memory, at most `max_len` bytes.
+fn read_user_cstring(
+    user_as: &AddressSpace,
+    addr: u64,
+    max_len: usize,
+) -> Result<alloc::vec::Vec<u8>, &'static str> {
+    if max_len == 0 {
+        return Ok(alloc::vec::Vec::new());
+    }
+    let mut out = alloc::vec::Vec::new();
+    let mut buf = [0u8; 64];
+    let mut off = 0u64;
+    while (off as usize) < max_len {
+        let chunk = core::cmp::min(buf.len(), max_len - off as usize);
+        let cur = addr.checked_add(off).ok_or("String address overflow")?;
+        read_user_mapped_bytes(user_as, cur, &mut buf[..chunk])?;
+        if let Some(nul) = buf[..chunk].iter().position(|&b| b == 0) {
+            out.extend_from_slice(&buf[..nul]);
+            return Ok(out);
+        }
+        out.extend_from_slice(&buf[..chunk]);
+        off += chunk as u64;
+    }
+    Err("Unterminated dynamic symbol name")
+}
+
+/// Validated dynamic symbol table (DT_SYMTAB / DT_STRTAB) mapped in `user_as`.
+///
+/// The kernel resolves PLT/GOT entries eagerly by symbol index; this table
+/// adds symbol-by-name lookup (`st_name` -> DT_STRTAB string) so future lazy
+/// PLT binding (issue #66) can resolve a stub's name to its relocated address.
+struct DynamicSymbolTable {
+    symtab: u64,
+    strtab: u64,
+    /// DT_STRSZ when present; bounds name reads.
+    strsz: Option<usize>,
+    sym_ent: usize,
+    count: usize,
+    load_bias: u64,
+}
+
+impl DynamicSymbolTable {
+    /// Parses PT_DYNAMIC of a mapped ELF and builds the symbol table view.
+    fn from_mapped(
+        user_as: &AddressSpace,
+        phdrs: &[Elf64Phdr],
+        load_bias: u64,
+    ) -> Result<Option<Self>, &'static str> {
+        let Some(dynamic_ph) = phdrs.iter().find(|ph| ph.p_type == PT_DYNAMIC) else {
+            return Ok(None);
+        };
+        if dynamic_ph.p_filesz == 0 {
+            return Ok(None);
+        }
+        if dynamic_ph.p_filesz > MAX_DYNAMIC_SECTION_BYTES as u64 {
+            return Err("PT_DYNAMIC section too large");
+        }
+        let dyn_addr = dynamic_ph
+            .p_vaddr
+            .checked_add(load_bias)
+            .ok_or("PT_DYNAMIC relocated address overflow")?;
+        let dyn_file_size = dynamic_ph.p_filesz as usize;
+        let dyn_count = dyn_file_size / core::mem::size_of::<Elf64Dyn>();
+        let mut dyn_buf = alloc::vec![0u8; dyn_file_size];
+        read_user_mapped_bytes(user_as, dyn_addr, &mut dyn_buf)?;
+        let dyn_slice: &[Elf64Dyn] =
+            unsafe { core::slice::from_raw_parts(dyn_buf.as_ptr() as *const Elf64Dyn, dyn_count) };
+
+        let mut symtab_addr: Option<u64> = None;
+        let mut strtab_addr: Option<u64> = None;
+        let mut strsz: Option<usize> = None;
+        let mut sym_ent: usize = core::mem::size_of::<Elf64Sym>();
+        let mut hash_addr: Option<u64> = None;
+        let mut gnu_hash_addr: Option<u64> = None;
+        for i in 0..dyn_count {
+            let entry = &dyn_slice[i];
+            match entry.d_tag {
+                DT_NULL => break,
+                DT_SYMTAB => {
+                    symtab_addr = Some(
+                        entry
+                            .d_val
+                            .checked_add(load_bias)
+                            .ok_or("DT_SYMTAB relocated address overflow")?,
+                    )
+                }
+                DT_SYMENT => sym_ent = entry.d_val as usize,
+                DT_STRTAB => {
+                    strtab_addr = Some(
+                        entry
+                            .d_val
+                            .checked_add(load_bias)
+                            .ok_or("DT_STRTAB relocated address overflow")?,
+                    )
+                }
+                DT_STRSZ => strsz = Some(entry.d_val as usize),
+                DT_HASH => {
+                    hash_addr = Some(
+                        entry
+                            .d_val
+                            .checked_add(load_bias)
+                            .ok_or("DT_HASH relocated address overflow")?,
+                    )
+                }
+                DT_GNU_HASH => {
+                    gnu_hash_addr = Some(
+                        entry
+                            .d_val
+                            .checked_add(load_bias)
+                            .ok_or("DT_GNU_HASH relocated address overflow")?,
+                    )
+                }
+                _ => {}
+            }
+        }
+        let (Some(symtab), Some(strtab)) = (symtab_addr, strtab_addr) else {
+            return Ok(None);
+        };
+        if sym_ent != core::mem::size_of::<Elf64Sym>() {
+            return Err("Unsupported DT_SYMENT size");
+        }
+        if let Some(sz) = strsz {
+            if sz > MAX_DYNAMIC_SECTION_BYTES {
+                return Err("DT_STRSZ too large");
+            }
+        }
+        let count = Self::symbol_count(user_as, hash_addr, gnu_hash_addr, symtab, strtab, sym_ent)?;
+        Ok(Some(Self {
+            symtab,
+            strtab,
+            strsz,
+            sym_ent,
+            count,
+            load_bias,
+        }))
+    }
+
+    /// Derives the number of entries in DT_SYMTAB from DT_HASH/DT_GNU_HASH,
+    /// falling back to the gap between DT_SYMTAB and DT_STRTAB.
+    fn symbol_count(
+        user_as: &AddressSpace,
+        hash_addr: Option<u64>,
+        gnu_hash_addr: Option<u64>,
+        symtab: u64,
+        strtab: u64,
+        sym_ent: usize,
+    ) -> Result<usize, &'static str> {
+        if let Some(hash) = hash_addr {
+            // SysV hash header: u32 nbucket, u32 nchain (= symbol count).
+            let nchain = read_user_u32(user_as, hash.checked_add(4).ok_or("DT_HASH overflow")?)?;
+            let count = nchain as usize;
+            if count > MAX_DYNAMIC_SYMBOLS {
+                return Err("DT_HASH symbol count too large");
+            }
+            return Ok(count);
+        }
+        if let Some(gnu_hash) = gnu_hash_addr {
+            // GNU hash header: nbuckets, symoffset, bloom_size, bloom_shift.
+            let nbuckets = read_user_u32(user_as, gnu_hash)? as usize;
+            let symoffset = read_user_u32(
+                user_as,
+                gnu_hash.checked_add(4).ok_or("DT_GNU_HASH overflow")?,
+            )? as usize;
+            let bloom_size = read_user_u32(
+                user_as,
+                gnu_hash.checked_add(8).ok_or("DT_GNU_HASH overflow")?,
+            )? as usize;
+            if nbuckets > MAX_DYNAMIC_SYMBOLS || symoffset > MAX_DYNAMIC_SYMBOLS {
+                return Err("DT_GNU_HASH header too large");
+            }
+            let buckets_off = 16u64
+                .checked_add(
+                    (bloom_size as u64)
+                        .checked_mul(8)
+                        .ok_or("DT_GNU_HASH overflow")?,
+                )
+                .ok_or("DT_GNU_HASH overflow")?;
+            let buckets = gnu_hash
+                .checked_add(buckets_off)
+                .ok_or("DT_GNU_HASH overflow")?;
+            let chains = buckets
+                .checked_add(
+                    (nbuckets as u64)
+                        .checked_mul(4)
+                        .ok_or("DT_GNU_HASH overflow")?,
+                )
+                .ok_or("DT_GNU_HASH overflow")?;
+            let mut max_index = symoffset;
+            let mut chain_budget = MAX_DYNAMIC_SYMBOLS;
+            for b in 0..nbuckets {
+                let bucket = read_user_u32(
+                    user_as,
+                    buckets
+                        .checked_add((b as u64) * 4)
+                        .ok_or("DT_GNU_HASH overflow")?,
+                )? as usize;
+                if bucket < symoffset {
+                    continue;
+                }
+                let mut idx = bucket;
+                loop {
+                    if idx >= MAX_DYNAMIC_SYMBOLS || chain_budget == 0 {
+                        return Err("DT_GNU_HASH chain too long");
+                    }
+                    chain_budget -= 1;
+                    let chain_word = read_user_u32(
+                        user_as,
+                        chains
+                            .checked_add(((idx - symoffset) as u64) * 4)
+                            .ok_or("DT_GNU_HASH overflow")?,
+                    )?;
+                    idx += 1;
+                    if chain_word & 1 != 0 {
+                        break;
+                    }
+                }
+                if idx > max_index {
+                    max_index = idx;
+                }
+            }
+            return Ok(max_index);
+        }
+        if strtab > symtab && sym_ent > 0 {
+            let count = ((strtab - symtab) / sym_ent as u64) as usize;
+            if count > MAX_DYNAMIC_SYMBOLS {
+                return Err("Dynamic symbol table too large");
+            }
+            return Ok(count);
+        }
+        Err("Cannot determine dynamic symbol count")
+    }
+
+    fn sym_addr(&self, sym_idx: usize) -> Result<u64, &'static str> {
+        self.symtab
+            .checked_add((sym_idx as u64) * (self.sym_ent as u64))
+            .ok_or("Symbol table address overflow")
+    }
+
+    fn read_symbol(
+        &self,
+        user_as: &AddressSpace,
+        sym_idx: usize,
+    ) -> Result<Elf64Sym, &'static str> {
+        let addr = self.sym_addr(sym_idx)?;
+        let mut raw = [0u8; core::mem::size_of::<Elf64Sym>()];
+        read_user_mapped_bytes(user_as, addr, &mut raw)?;
+        Ok(unsafe { core::ptr::read_unaligned(raw.as_ptr() as *const Elf64Sym) })
+    }
+
+    fn read_symbol_name(
+        &self,
+        user_as: &AddressSpace,
+        sym: &Elf64Sym,
+    ) -> Result<alloc::vec::Vec<u8>, &'static str> {
+        let st_name = sym.st_name as usize;
+        if st_name == 0 {
+            return Ok(alloc::vec::Vec::new());
+        }
+        let remaining = match self.strsz {
+            Some(sz) => {
+                if st_name >= sz {
+                    return Err("Symbol name offset outside DT_STRTAB");
+                }
+                core::cmp::min(sz - st_name, MAX_SYMBOL_NAME_BYTES)
+            }
+            None => MAX_SYMBOL_NAME_BYTES,
+        };
+        let addr = self
+            .strtab
+            .checked_add(st_name as u64)
+            .ok_or("String table address overflow")?;
+        read_user_cstring(user_as, addr, remaining)
+    }
+
+    /// Resolves a symbol name to its relocated address (`st_value + load_bias`).
+    /// Only defined symbols (`st_shndx != SHN_UNDEF`) match.
+    fn lookup_by_name(
+        &self,
+        user_as: &AddressSpace,
+        name: &str,
+    ) -> Result<Option<u64>, &'static str> {
+        for idx in 1..self.count {
+            let sym = self.read_symbol(user_as, idx)?;
+            if sym.st_shndx == 0 || sym.st_name == 0 {
+                continue;
+            }
+            let sym_name = self.read_symbol_name(user_as, &sym)?;
+            if sym_name == name.as_bytes() {
+                return sym
+                    .st_value
+                    .checked_add(self.load_bias)
+                    .map(Some)
+                    .ok_or("Symbol value relocation overflow");
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Resolve a dynamic symbol by name in a mapped ELF image (issue #66).
+///
+/// Returns the relocated address (`st_value + load_bias`) of the first defined
+/// global/weak symbol matching `name`, or `Ok(None)` if the image has no
+/// dynamic symbol table or no such symbol. Entry point for future lazy PLT/GOT
+/// binding; DT_STRTAB + DT_SYMTAB are read from the mapped address space.
+pub fn resolve_dynamic_symbol_by_name(
+    user_as: &AddressSpace,
+    phdrs: &[Elf64Phdr],
+    elf_type: u16,
+    load_bias: u64,
+    name: &str,
+) -> Result<Option<u64>, &'static str> {
+    if elf_type != ET_DYN || name.is_empty() {
+        return Ok(None);
+    }
+    let Some(table) = DynamicSymbolTable::from_mapped(user_as, phdrs, load_bias)? else {
+        return Ok(None);
+    };
+    table.lookup_by_name(user_as, name)
+}
+
 /// Performs the apply dynamic relocations operation.
 fn apply_dynamic_relocations(
     user_as: &AddressSpace,
@@ -946,10 +1281,9 @@ fn apply_dynamic_relocations(
     let mut pltrel_kind: Option<u64> = None;
     let mut symtab_addr: Option<u64> = None;
     let mut sym_ent: usize = core::mem::size_of::<Elf64Sym>();
-    // Relocated DT_STRTAB: stored now so future symbol-by-name PLT/GOT
-    // lazy-binding resolution can map Elf64Sym::st_name offsets to strings
-    // (issue #66). Not consumed yet beyond tracing.
+    // Relocated DT_STRTAB + DT_STRSZ: bound symbol-name reads (issue #66).
     let mut strtab_addr: Option<u64> = None;
+    let mut strsz: Option<usize> = None;
     let mut rela_count_hint: Option<usize> = None;
     let mut relr_addr: Option<u64> = None;
     let mut relr_size: usize = 0;
@@ -998,6 +1332,12 @@ fn apply_dynamic_relocations(
                         .ok_or("DT_STRTAB relocated address overflow")?,
                 );
             }
+            DT_STRSZ => {
+                if dyn_entry.d_val > MAX_DYNAMIC_SECTION_BYTES as u64 {
+                    return Err("DT_STRSZ too large");
+                }
+                strsz = Some(dyn_entry.d_val as usize);
+            }
             DT_RELR => {
                 relr_addr = Some(
                     dyn_entry
@@ -1028,12 +1368,11 @@ fn apply_dynamic_relocations(
         return Err("Only DT_PLTREL=DT_RELA is supported");
     }
 
-    // Keep the validated DT_STRTAB address available for future symbol lookup.
-    let _ = strtab_addr;
     elf_trace!(
-        "[elf] dynamic: symtab={:?} strtab={:?}",
+        "[elf] dynamic: symtab={:?} strtab={:?} strsz={:?}",
         symtab_addr,
-        strtab_addr
+        strtab_addr,
+        strsz
     );
 
     let read_sym_entry = |sym_idx: u32| -> Result<Elf64Sym, &'static str> {
@@ -1046,6 +1385,30 @@ fn apply_dynamic_relocations(
         Ok(unsafe { core::ptr::read_unaligned(raw.as_ptr() as *const Elf64Sym) })
     };
 
+    // Reads `sym.st_name` from DT_STRTAB (issue #66), bounded by DT_STRSZ.
+    let symbol_name = |sym: &Elf64Sym| -> Result<alloc::vec::Vec<u8>, &'static str> {
+        let Some(strtab) = strtab_addr else {
+            return Ok(alloc::vec::Vec::new());
+        };
+        let st_name = sym.st_name as usize;
+        if st_name == 0 {
+            return Ok(alloc::vec::Vec::new());
+        }
+        let max_len = match strsz {
+            Some(sz) => {
+                if st_name >= sz {
+                    return Err("Symbol name offset outside DT_STRTAB");
+                }
+                core::cmp::min(sz - st_name, MAX_SYMBOL_NAME_BYTES)
+            }
+            None => MAX_SYMBOL_NAME_BYTES,
+        };
+        let addr = strtab
+            .checked_add(st_name as u64)
+            .ok_or("String table address overflow")?;
+        read_user_cstring(user_as, addr, max_len)
+    };
+
     let resolve_sym =
         |sym_idx: u32, with_bias: bool, check_def: bool| -> Result<u64, &'static str> {
             if sym_idx == 0 {
@@ -1053,6 +1416,19 @@ fn apply_dynamic_relocations(
             }
             let sym = read_sym_entry(sym_idx)?;
             if check_def && sym.st_shndx == 0 {
+                // Undefined by index: try symbol-by-name resolution in the same
+                // image (e.g. weak alias) and log the name for diagnosability.
+                let name = symbol_name(&sym)?;
+                if let Ok(name_str) = core::str::from_utf8(&name) {
+                    if !name_str.is_empty() {
+                        if let Some(addr) = resolve_dynamic_symbol_by_name(
+                            user_as, phdrs, elf_type, load_bias, name_str,
+                        )? {
+                            return Ok(addr);
+                        }
+                        log::warn!("[elf] Undefined symbol relocation for '{}'", name_str);
+                    }
+                }
                 return Err("Undefined symbol relocation not supported");
             }
             if with_bias {
@@ -1155,7 +1531,25 @@ fn apply_dynamic_relocations(
                         return Err("R_X86_64_COPY size too large");
                     }
                     if sym_sz == 0 {
-                        log::warn!("[elf] R_X86_64_COPY with zero st_size for symbol {}", r_sym);
+                        if let Ok(sym) = read_sym_entry(r_sym) {
+                            if let Ok(name) = symbol_name(&sym) {
+                                log::warn!(
+                                    "[elf] R_X86_64_COPY with zero st_size for symbol {} ('{}')",
+                                    r_sym,
+                                    core::str::from_utf8(&name).unwrap_or("?")
+                                );
+                            } else {
+                                log::warn!(
+                                    "[elf] R_X86_64_COPY with zero st_size for symbol {}",
+                                    r_sym
+                                );
+                            }
+                        } else {
+                            log::warn!(
+                                "[elf] R_X86_64_COPY with zero st_size for symbol {}",
+                                r_sym
+                            );
+                        }
                     }
                     if sym_sz > 0 && sym_val < USER_ADDR_MAX {
                         let mut tmp = [0u8; 256];
