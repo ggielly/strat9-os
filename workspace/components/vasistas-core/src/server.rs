@@ -587,7 +587,7 @@ impl<B: Backend> Server<B> {
                 if object != 0 {
                     return send_error(transport, object, request_id, ERROR_BAD_OBJECT);
                 }
-                // The protocol decoder already restricts `shape` to 0..=6.
+                // The protocol decoder already restricts `shape` to the valid range.
                 self.core.backend_mut().set_cursor_shape(shape);
                 ack(transport, object, request_id)
             }
@@ -1944,24 +1944,39 @@ mod tests {
         assert_eq!(header.opcode, Opcode::ACK.value());
         assert_eq!(body, Body::Ack { status: 0 });
 
+        // The highest valid shape reaches the backend unchanged too.
+        transport.messages.clear();
+        let message = frame(
+            Opcode::SET_CURSOR_SHAPE,
+            0,
+            7,
+            &Body::SetCursorShape {
+                shape: CURSOR_SHAPE_MAX,
+            },
+        );
+        server
+            .handle(peer, &message, &mut transport)
+            .expect("max cursor");
+        assert_eq!(server.core().backend().cursor_shape, Some(CURSOR_SHAPE_MAX));
+        let (header, body) = parse(&transport.messages[0]);
+        assert_eq!(header.opcode, Opcode::ACK.value());
+        assert_eq!(body, Body::Ack { status: 0 });
+
         // An out-of-range shape is rejected by the protocol, never forwarded.
         transport.messages.clear();
         let mut bad = frame(
             Opcode::SET_CURSOR_SHAPE,
             0,
-            7,
+            8,
             &Body::SetCursorShape {
-                shape: CURSOR_SHAPE_RESIZE_H,
+                shape: CURSOR_SHAPE_MAX,
             },
         );
         bad[HEADER_LEN] = (CURSOR_SHAPE_MAX + 1) as u8;
         server
             .handle(peer, &bad, &mut transport)
             .expect("bad cursor");
-        assert_eq!(
-            server.core().backend().cursor_shape,
-            Some(CURSOR_SHAPE_RESIZE_H)
-        );
+        assert_eq!(server.core().backend().cursor_shape, Some(CURSOR_SHAPE_MAX));
         assert_eq!(error_code_of(&transport.messages[0]), ERROR_BAD_LENGTH);
     }
 
