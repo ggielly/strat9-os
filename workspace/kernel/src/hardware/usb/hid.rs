@@ -66,6 +66,8 @@ pub struct MouseEvent {
     pub dy: i8,
     pub dz: i8,
     pub buttons: u8,
+    /// Absolute (x, y) for tablets, in HID logical units (0..=0x7fff).
+    pub abs: Option<(u16, u16)>,
 }
 
 pub struct HidKeyboard {
@@ -199,6 +201,7 @@ pub struct HidMouse {
     event_queue: Vec<MouseEvent>,
     last_buttons: u8,
     report_buf: *mut u8,
+    tablet: bool,
 }
 
 unsafe impl Send for HidMouse {}
@@ -212,6 +215,7 @@ impl HidMouse {
         endpoint: u8,
         max_packet: u16,
         interval: u8,
+        tablet: bool,
     ) -> Self {
         Self {
             port,
@@ -223,6 +227,7 @@ impl HidMouse {
             event_queue: Vec::with_capacity(64),
             last_buttons: 0,
             report_buf: core::ptr::null_mut(),
+            tablet,
         }
     }
 
@@ -235,6 +240,30 @@ impl HidMouse {
     }
 
     pub fn process_report(&mut self, report: &[u8]) {
+        if self.tablet {
+            if report.len() < 6 {
+                return;
+            }
+            let buttons = report[0];
+            let x = u16::from_le_bytes([report[1], report[2]]);
+            let y = u16::from_le_bytes([report[3], report[4]]);
+            if x != 0x7fff || y != 0x7fff || buttons == self.last_buttons {
+                // QEMU returns the last position when idle; keep only changes.
+            }
+            self.event_queue.push(MouseEvent {
+                dx: 0,
+                dy: 0,
+                dz: report[5] as i8,
+                buttons,
+                abs: Some((x, y)),
+            });
+            self.last_buttons = buttons;
+            if self.event_queue.len() > 32 {
+                let drop = self.event_queue.len() - 32;
+                self.event_queue.drain(0..drop);
+            }
+            return;
+        }
         if report.len() < 3 {
             return;
         }
@@ -255,6 +284,7 @@ impl HidMouse {
                     dy: 0,
                     dz: 0,
                     buttons: if is_pressed { mask } else { 0 },
+                    abs: None,
                 });
             }
         }
@@ -265,6 +295,7 @@ impl HidMouse {
                 dy,
                 dz,
                 buttons,
+                abs: None,
             });
         }
 
@@ -280,6 +311,13 @@ impl HidMouse {
             let left = ev.buttons & 0x01 != 0;
             let right = ev.buttons & 0x02 != 0;
             let middle = ev.buttons & 0x04 != 0;
+            if let Some((x, y)) = ev.abs {
+                #[cfg(target_arch = "x86_64")]
+                mouse::push_absolute_from_hid(x, y, left, right, middle);
+                #[cfg(not(target_arch = "x86_64"))]
+                let _ = (x, y, left, right, middle);
+                continue;
+            }
             #[cfg(target_arch = "x86_64")]
             mouse::push_event_from_hid(ev.dx as i16, ev.dy as i16, ev.dz, left, right, middle);
             #[cfg(not(target_arch = "x86_64"))]
@@ -323,188 +361,178 @@ pub fn queue_device(port: usize, slot_id: u8, dev_desc: &[u8; 18]) {
     PENDING_DEVICES.lock().push((port, slot_id, *dev_desc));
 }
 
+struct HidIface {
+    iface_num: u8,
+    protocol: u8,
+    ep_addr: u8,
+    ep_max_packet: u16,
+    ep_interval: u8,
+}
+
 pub fn enumerate_device(port: usize, slot_id: u8, dev_desc: &[u8; 18]) {
-    let dev_class = dev_desc[4];
-    crate::e9_mark!(b'h');
-    crate::e9_mark!(dev_class);
-    crate::e9_mark!(dev_desc[6]);
-    crate::e9_mark!(b'\n');
+    let Some(controller_arc) = crate::hardware::usb::xhci::get_controller(0) else {
+        // xHCI enumeration runs before the controller is published; defer
+        // setup until hid::init drains the pending list.
+        queue_device(port, slot_id, dev_desc);
+        return;
+    };
 
-    if dev_class == 0x03 {
-        let protocol = dev_desc[6];
-        log::info!(
-            "[USB-HID] HID device: port={} slot={} class=03 protocol={:02x}",
-            port,
-            slot_id,
-            protocol
-        );
+    let mut config_desc = [0u8; 256];
+    let mut ifaces: Vec<HidIface> = Vec::new();
 
-        let Some(controller_arc) = crate::hardware::usb::xhci::get_controller(0) else {
-            // xHCI enumeration runs before the controller is published; defer
-            // setup until hid::init drains the pending list.
-            queue_device(port, slot_id, dev_desc);
-            return;
-        };
-        {
-            let mut controller = controller_arc.lock();
+    {
+        let mut controller = controller_arc.lock();
 
-            if protocol == 1 {
-                controller.set_protocol(slot_id, 0, 0).ok();
-            } else if protocol == 2 {
-                controller.set_protocol(slot_id, 0, 1).ok();
+        // Full configuration descriptor (header first to learn wTotalLength).
+        let mut parse_len = 0usize;
+        if let Ok(n) = controller.get_configuration_descriptor(slot_id, 0, &mut config_desc, 9) {
+            if n >= 9 && config_desc[0] >= 9 && config_desc[1] == 2 {
+                let total = u16::from_le_bytes([config_desc[2], config_desc[3]]) as usize;
+                parse_len = total.min(config_desc.len());
+                if total > 9 && total <= config_desc.len() {
+                    let _ = controller
+                        .get_configuration_descriptor(slot_id, 0, &mut config_desc, total);
+                } else {
+                    parse_len = 9;
+                }
             }
+        }
 
-            let mut config_desc = [0u8; 256];
-            if let Ok(mut n) = controller
-                .get_configuration_descriptor(slot_id, 0, &mut config_desc, 9)
-            {
-                if n < 9 || config_desc[0] < 9 || config_desc[1] != 2 {
-                    n = 0;
-                }
-                let total_len =
-                    if n >= 9 { u16::from_le_bytes([config_desc[2], config_desc[3]]) as usize } else { 0 };
-                if total_len > 9 && total_len <= 256 {
-                    if let Ok(got) = controller
-                        .get_configuration_descriptor(slot_id, 0, &mut config_desc, total_len)
-                    {
-                        n = core::cmp::min(got, total_len);
-                    }
-                }
-                let parse_len = core::cmp::min(total_len, core::cmp::min(n, config_desc.len()));
-
-                let mut offset = 9;
-                while offset + 9 <= parse_len {
-                    let b_length = config_desc[offset];
-                    let b_descriptor_type = config_desc[offset + 1];
-                    if b_length < 9 || offset + b_length as usize > parse_len {
-                        break;
-                    }
-                    if b_descriptor_type == 4 {
-                        let b_interface_class = config_desc[offset + 5];
-                        let b_interface_protocol = config_desc[offset + 7];
-
-                        if b_interface_class == 0x03 {
-                            let mut ep_offset = offset + 9;
-                            while ep_offset + 7 <= offset + b_length as usize {
-                                let ep_b_length = config_desc[ep_offset];
-                                let ep_b_descriptor_type = config_desc[ep_offset + 1];
-                                if ep_b_length < 7 || ep_b_descriptor_type != 5 {
-                                    break;
-                                }
-                                let ep_addr = config_desc[ep_offset + 2];
-                                let ep_max_packet = u16::from_le_bytes([
-                                    config_desc[ep_offset + 4],
-                                    config_desc[ep_offset + 5],
-                                ]) & 0x7FF;
-                                let ep_interval = config_desc[ep_offset + 6];
-
-                                if (ep_addr & 0x80) != 0
-                                    && (ep_addr & 0x0F) != 0
-                                    && ep_max_packet != 0
-                                    && ep_max_packet <= 1024
-                                {
-                                    let ep_num = ep_addr & 0x0F;
-                                    // xHCI indexes endpoints by DCI, not number.
-                                    let dci = (ep_num << 1) | 1;
-                                    let ep_type = 7;
-                                    crate::e9_mark!(b'K');
-                                    crate::e9_mark!(b'b');
-                                    crate::e9_mark!(b'0' + b_interface_protocol);
-                                    crate::e9_mark!(b'\n');
-
-                                    let setup_ok = controller
-                                        .setup_endpoint(
-                                            slot_id,
-                                            dci,
-                                            ep_max_packet as u32,
-                                            ep_type,
-                                            ep_interval as u32,
-                                            0,
-                                        )
-                                        .is_ok();
-                                    crate::e9_mark!(b'K');
-                                    crate::e9_mark!(if setup_ok { b's' } else { b'S' });
-                                    crate::e9_mark!(b'\n');
-
-                                    let buf_size = ep_max_packet as usize;
-                                    let alloc_res = controller
-                                        .alloc_interrupt_buffer(slot_id, dci, buf_size);
-                                    crate::e9_mark!(b'K');
-                                    crate::e9_mark!(if alloc_res.is_ok() { b'a' } else { b'A' });
-                                    crate::e9_mark!(b'\n');
-                                    if let Ok((_buf_virt, _buf_phys)) = alloc_res {
-                                        if b_interface_protocol == 1 {
-                                            let mut keyboard = HidKeyboard::new(
-                                                port,
-                                                slot_id,
-                                                config_desc[offset + 2],
-                                                ep_addr,
-                                                ep_max_packet,
-                                                ep_interval,
-                                            );
-                                            keyboard.report_buf = _buf_virt;
-                                            log::info!(
-                                                "[USB-HID] Keyboard: port={} slot={} ep={:02x} max_pkt={} interval={}",
-                                                port,
-                                                slot_id,
-                                                ep_addr,
-                                                ep_max_packet,
-                                                ep_interval
-                                            );
-                                            KEYBOARDS
-                                                .lock()
-                                                .push(Arc::new(SpinLock::new(keyboard)));
-                                            crate::e9_mark!(b'B');
-                                            crate::e9_mark!(b'!');
-
-                                            controller
-                                                .submit_interrupt_transfer(slot_id, dci)
-                                                .ok();
-                                        } else if b_interface_protocol == 2 {
-                                            let mut mouse_dev = HidMouse::new(
-                                                port,
-                                                slot_id,
-                                                config_desc[offset + 2],
-                                                ep_addr,
-                                                ep_max_packet,
-                                                ep_interval,
-                                            );
-                                            mouse_dev.report_buf = _buf_virt;
-                                            log::info!(
-                                                "[USB-HID] Mouse: port={} slot={} ep={:02x} max_pkt={} interval={}",
-                                                port,
-                                                slot_id,
-                                                ep_addr,
-                                                ep_max_packet,
-                                                ep_interval
-                                            );
-                                            MICE.lock().push(Arc::new(SpinLock::new(mouse_dev)));
-                                            crate::e9_mark!(b'M');
-                                            crate::e9_mark!(b'!');
-
-                                            controller
-                                                .submit_interrupt_transfer(slot_id, dci)
-                                                .ok();
-                                        }
-                                    }
-                                }
-                                ep_offset += ep_b_length as usize;
+        // Walk descriptors: interface (4) -> interrupt IN endpoint (5, type 3).
+        let mut offset = 9usize;
+        while offset + 2 <= parse_len {
+            let b_length = config_desc[offset] as usize;
+            let b_type = config_desc[offset + 1];
+            if b_length < 2 || offset + b_length > parse_len {
+                break;
+            }
+            if b_type == 4 && b_length >= 9 {
+                let iface_num = config_desc[offset + 2];
+                let if_class = config_desc[offset + 5];
+                let if_protocol = config_desc[offset + 7];
+                if if_class == 0x03 {
+                    let mut ep_offset = offset + b_length;
+                    while ep_offset + 2 <= parse_len {
+                        let l = config_desc[ep_offset] as usize;
+                        let t = config_desc[ep_offset + 1];
+                        if l < 2 || ep_offset + l > parse_len || t == 4 {
+                            break;
+                        }
+                        if t == 5 && l >= 7 {
+                            let addr = config_desc[ep_offset + 2];
+                            let attr = config_desc[ep_offset + 3] & 0x03;
+                            let max_packet = u16::from_le_bytes([
+                                config_desc[ep_offset + 4],
+                                config_desc[ep_offset + 5],
+                            ]) & 0x7FF;
+                            if attr == 3 && (addr & 0x80) != 0 && max_packet != 0 {
+                                ifaces.push(HidIface {
+                                    iface_num,
+                                    protocol: if_protocol,
+                                    ep_addr: addr,
+                                    ep_max_packet: max_packet,
+                                    ep_interval: config_desc[ep_offset + 6],
+                                });
+                                break;
                             }
                         }
+                        ep_offset += l;
                     }
-                    offset += b_length as usize;
                 }
             }
-
-            controller.set_configuration(slot_id, 1).ok();
+            offset += b_length;
         }
-    } else {
-        log::info!(
-            "[USB-HID] Non-HID device: port={} slot={} class={:02x}",
-            port,
-            slot_id,
-            dev_class
-        );
+
+        if ifaces.is_empty() {
+            log::info!(
+                "[USB-HID] Non-HID device: port={} slot={} class={:02x}",
+                port,
+                slot_id,
+                dev_desc[4]
+            );
+            return;
+        }
+
+        controller.set_configuration(slot_id, 1).ok();
+
+        for iface in ifaces {
+            // Boot protocol only exists for keyboards (1) and mice (2); the
+            // QEMU tablet (0) reports absolute coordinates in report protocol.
+            let is_tablet = iface.protocol != 1 && iface.protocol != 2;
+            if !is_tablet {
+                controller.set_protocol(slot_id, iface.iface_num, 0).ok();
+            }
+
+            let ep_num = iface.ep_addr & 0x0F;
+            let dci = (ep_num << 1) | 1;
+            if controller
+                .setup_endpoint(
+                    slot_id,
+                    dci,
+                    iface.ep_max_packet as u32,
+                    7,
+                    iface.ep_interval as u32,
+                    0,
+                )
+                .is_err()
+            {
+                log::warn!(
+                    "[USB-HID] setup_endpoint failed: slot={} dci={}",
+                    slot_id,
+                    dci
+                );
+                continue;
+            }
+            let Ok((buf_virt, _buf_phys)) =
+                controller.alloc_interrupt_buffer(slot_id, dci, iface.ep_max_packet as usize)
+            else {
+                log::warn!("[USB-HID] buffer alloc failed: slot={} dci={}", slot_id, dci);
+                continue;
+            };
+
+            if iface.protocol == 1 {
+                let mut keyboard = HidKeyboard::new(
+                    port,
+                    slot_id,
+                    iface.iface_num,
+                    iface.ep_addr,
+                    iface.ep_max_packet,
+                    iface.ep_interval,
+                );
+                keyboard.report_buf = buf_virt;
+                log::info!(
+                    "[USB-HID] Keyboard: port={} slot={} ep={:02x} max_pkt={} interval={}",
+                    port,
+                    slot_id,
+                    iface.ep_addr,
+                    iface.ep_max_packet,
+                    iface.ep_interval
+                );
+                KEYBOARDS.lock().push(Arc::new(SpinLock::new(keyboard)));
+            } else {
+                let mut mouse_dev = HidMouse::new(
+                    port,
+                    slot_id,
+                    iface.iface_num,
+                    iface.ep_addr,
+                    iface.ep_max_packet,
+                    iface.ep_interval,
+                    is_tablet,
+                );
+                mouse_dev.report_buf = buf_virt;
+                log::info!(
+                    "[USB-HID] {}: port={} slot={} ep={:02x} max_pkt={} interval={}",
+                    if is_tablet { "Tablet" } else { "Mouse" },
+                    port,
+                    slot_id,
+                    iface.ep_addr,
+                    iface.ep_max_packet,
+                    iface.ep_interval
+                );
+                MICE.lock().push(Arc::new(SpinLock::new(mouse_dev)));
+            }
+            controller.submit_interrupt_transfer(slot_id, dci).ok();
+        }
     }
 }
 

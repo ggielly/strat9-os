@@ -62,14 +62,16 @@ pub fn enumerate_device(
         slot_id
     );
 
-    match dev_desc[4] {
-        0x03 => hid::enumerate_device(port, slot_id, dev_desc),
-        // 0xE0 = wireless; 0xEF = miscellaneous with an Interface Association
-        // (MediaTek MT7921 reports 0xEF at device level, HCI on the interface);
-        // 0x00 = composite. Other classes are not Bluetooth.
-        0xE0 | 0xEF | 0x00 if crate::debug_cfg::BT_ENABLED => {
-            btusb::enumerate_device(controller, port, slot_id, dev_desc)
-        }
-        _ => {}
+    // HID is usually declared on the interface (bDeviceClass = 0, composite);
+    // only a few devices repeat class 0x03 at the device level. Both go to the
+    // HID driver, which inspects the configuration descriptor itself.
+    if dev_desc[4] == 0x03 || dev_desc[4] == 0x00 {
+        hid::enumerate_device(port, slot_id, dev_desc);
+    }
+    // 0xE0 = wireless; 0xEF = miscellaneous with an Interface Association
+    // (MediaTek MT7921 reports 0xEF at device level, HCI on the interface);
+    // 0x00 = composite. Other classes are not Bluetooth.
+    if matches!(dev_desc[4], 0xE0 | 0xEF | 0x00) && crate::debug_cfg::BT_ENABLED {
+        btusb::enumerate_device(controller, port, slot_id, dev_desc);
     }
 }

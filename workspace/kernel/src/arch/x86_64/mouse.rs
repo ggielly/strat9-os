@@ -417,6 +417,42 @@ pub fn mouse_pos() -> (i32, i32) {
     )
 }
 
+
+/// Push an absolute pointer position from a USB HID tablet.
+///
+/// `x`/`y` are the HID logical values (0..=0x7fff for the QEMU tablet) and are
+/// scaled to the current framebuffer. Consumers still receive deltas, computed
+/// against the kernel's own last absolute position, so the tablet and the PS/2
+/// mouse share one cursor.
+pub fn push_absolute_from_hid(x: u16, y: u16, left: bool, right: bool, middle: bool) {
+    let saved = super::save_flags_and_cli();
+    {
+        let scr_w = SCREEN_W.load(Ordering::Relaxed);
+        let scr_h = SCREEN_H.load(Ordering::Relaxed);
+        let max_x = if scr_w > 0 { scr_w - 1 } else { 1279 };
+        let max_y = if scr_h > 0 { scr_h - 1 } else { 799 };
+        let new_x = ((x as i32) * max_x / 0x7fff).clamp(0, max_x);
+        let new_y = ((y as i32) * max_y / 0x7fff).clamp(0, max_y);
+        let prev_x = MOUSE_ABS_X.load(Ordering::Relaxed);
+        let prev_y = MOUSE_ABS_Y.load(Ordering::Relaxed);
+        let dx = (new_x - prev_x).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        let dy = (new_y - prev_y).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        MOUSE_ABS_X.store(new_x, Ordering::Relaxed);
+        MOUSE_ABS_Y.store(new_y, Ordering::Relaxed);
+
+        let event = MouseEvent { dx, dy, dz: 0, left, right, middle };
+        if let Some(mut q) = EVENT_BUF.try_lock() {
+            let tail = q.tail;
+            let next_tail = (tail + 1) % EVENT_BUF_SIZE;
+            if next_tail != q.head {
+                q.buf[tail] = event;
+                q.tail = next_tail;
+            }
+        }
+    }
+    super::restore_flags(saved);
+}
+
 /// Push a mouse event from USB HID or other non-PS/2 source.
 ///
 /// Must be called from task context only. Updates absolute position and
