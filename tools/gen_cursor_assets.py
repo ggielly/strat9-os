@@ -14,9 +14,9 @@ Outputs:
       protocol cursor tables (`CURSOR_COUNT`, `CURSOR_HOTSPOTS`,
       `CURSOR_SHAPES`) for the compositor.
   workspace/components/lucarne-theme/src/cursor_assets.rs
-      named theme cursor tables (including the extra `WAIT` hourglass).
+      named theme cursor tables for all fourteen shapes.
   workspace/components/lucarne-theme/assets/win95/cursors/<name>.rgba
-      raw RGBA8888 16x16 files for all eight cursor names.
+      raw RGBA8888 16x16 files for all fourteen cursor names.
 
 Usage:  python3 tools/gen_cursor_assets.py
 """
@@ -100,7 +100,7 @@ HAND = [
     "0000000000000000",
 ]
 
-# Extra theme shape: hourglass "wait" cursor.
+# 7: wait/busy hourglass (existing theme art, hotspot (7, 7)).
 WAIT = [
     "1111111111111111",
     "0222222222222220",
@@ -165,6 +165,126 @@ RESIZE_NWSE = [
 
 # 6: diagonal resize NE-SW (top-right / bottom-left double arrow).
 RESIZE_NESW = [row[::-1] for row in RESIZE_NWSE]
+
+# 8: move (four-way arrow / X11 fleur), hotspot (7, 7).
+MOVE = [
+    ".......11.......",
+    "......1221......",
+    ".....122221.....",
+    "....12222221....",
+    "...1...22...1...",
+    "..11...22...11..",
+    ".12211122111221.",
+    "1222222222222221",
+    ".12211122111221.",
+    "..11...22...11..",
+    "...1...22...1...",
+    "....12222221....",
+    ".....122221.....",
+    "......1221......",
+    ".......11.......",
+    "................",
+]
+
+# 9: crosshair (precision), hotspot (7, 7).
+CROSSHAIR = [
+    "......1221......",
+    "......1221......",
+    "......1221......",
+    "......1221......",
+    "......1221......",
+    "......1221......",
+    "......1221......",
+    "1111112222111111",
+    "1111112222111111",
+    "......1221......",
+    "......1221......",
+    "......1221......",
+    "......1221......",
+    "......1221......",
+    "......1221......",
+    "......1221......",
+]
+
+# 10: not-allowed (circle with slash), hotspot (7, 7).
+NOT_ALLOWED = [
+    ".....111111.....",
+    "...1111111111...",
+    "..111222222111..",
+    ".11122222222111.",
+    ".11212222222211.",
+    "1122212222222211",
+    "1122221222222211",
+    "1122222122222211",
+    "1122222212222211",
+    "1122222221222211",
+    "1122222222122211",
+    ".11222222221211.",
+    ".11122222222111.",
+    "..111222222111..",
+    "...1111111111...",
+    ".....111111.....",
+]
+
+# 11: help (arrow with question mark), hotspot like the arrow (1, 1).
+HELP = [
+    "2200000000011110",
+    "2120000000122221",
+    "2112000000122221",
+    "2111200000111221",
+    "2111120000001221",
+    "2111112000012210",
+    "2111111200012210",
+    "2111111120001100",
+    "2111111112012210",
+    "2111112222012210",
+    "2112112000000000",
+    "2120211200000000",
+    "2200211200000000",
+    "0000021120000000",
+    "0000021120000000",
+    "0000002200000000",
+]
+
+# 12: grab / open hand, hotspot open palm centre (7, 7).
+GRAB = [
+    "................",
+    "...121.121.121..",
+    "...121.121.121..",
+    "...121.121.121..",
+    "...121.121.121..",
+    "...121.121.121..",
+    "..1121112111211.",
+    ".12222222222221.",
+    "1222222222222221",
+    "1222222222222221",
+    "1222222222222221",
+    "1222222222222221",
+    ".12222222222221.",
+    "..1222222222221.",
+    "...12222222221..",
+    "....111111111...",
+]
+
+# 13: grabbing / closed hand, hotspot closed palm centre (7, 7).
+GRABBING = [
+    "................",
+    "................",
+    "....11111111....",
+    "...1222222221...",
+    "..112222222211..",
+    ".12122222222121.",
+    ".12222222222221.",
+    "1122222222222221",
+    "1222222222222221",
+    "1222222222222221",
+    ".12222222222221.",
+    ".12222222222221.",
+    "..122222222221..",
+    "...1222222221...",
+    "....11111111....",
+    "................",
+]
 
 
 def to_bytes(art):
@@ -234,6 +354,13 @@ def gen_vasistas(shapes, hotspots):
         "resize vertical",
         "resize NW-SE",
         "resize NE-SW",
+        "wait/busy",
+        "move",
+        "crosshair",
+        "not-allowed",
+        "help",
+        "grab/open hand",
+        "grabbing/closed hand",
     ]
     out = [GPL_HEADER]
     out.append("//! Software cursor shapes for the Vasistas compositor.")
@@ -245,13 +372,15 @@ def gen_vasistas(shapes, hotspots):
     out.append("pub const CURSOR_COUNT: usize = %d;" % len(shapes))
     out.append("")
     out.append("/// Click point of each shape in its 16x16 pixel grid.")
-    out.append("pub const CURSOR_HOTSPOTS: [(i32, i32); CURSOR_COUNT] =")
-    pairs = ", ".join("(%d, %d)" % hotspot for hotspot in hotspots)
-    out.append("    [%s];" % pairs)
+    out.append("pub const CURSOR_HOTSPOTS: [(i32, i32); CURSOR_COUNT] = [")
+    for x, y in hotspots:
+        out.append("    (%d, %d)," % (x, y))
+    out.append("];")
     out.append("")
     out.append("/// One 16x16 table per shape: 0 default arrow, 1 text ibeam,")
     out.append("/// 2 pointer hand, 3 resize horizontal, 4 resize vertical,")
-    out.append("/// 5 resize NW-SE, 6 resize NE-SW.")
+    out.append("/// 5 resize NW-SE, 6 resize NE-SW, 7 wait/busy, 8 move,")
+    out.append("/// 9 crosshair, 10 not-allowed, 11 help, 12 grab, 13 grabbing.")
     out.append("pub const CURSOR_SHAPES: [[[u8; 16]; 16]; CURSOR_COUNT] = [")
     for index, (name, table) in enumerate(zip(names, shapes)):
         out.append("    // %d: %s." % (index, name))
@@ -295,9 +424,45 @@ def main():
     resize_v = to_bytes(RESIZE_V)
     resize_nwse = to_bytes(RESIZE_NWSE)
     resize_nesw = to_bytes(RESIZE_NESW)
+    move = to_bytes(MOVE)
+    crosshair = to_bytes(CROSSHAIR)
+    not_allowed = to_bytes(NOT_ALLOWED)
+    help_cursor = to_bytes(HELP)
+    grab = to_bytes(GRAB)
+    grabbing = to_bytes(GRABBING)
 
-    vasistas_shapes = [arrow, ibeam, hand, resize_h, resize_v, resize_nwse, resize_nesw]
-    vasistas_hotspots = [(1, 1), (7, 1), (6, 0), (7, 7), (7, 7), (7, 7), (7, 7)]
+    vasistas_shapes = [
+        arrow,
+        ibeam,
+        hand,
+        resize_h,
+        resize_v,
+        resize_nwse,
+        resize_nesw,
+        wait,
+        move,
+        crosshair,
+        not_allowed,
+        help_cursor,
+        grab,
+        grabbing,
+    ]
+    vasistas_hotspots = [
+        (1, 1),
+        (7, 1),
+        (6, 0),
+        (7, 7),
+        (7, 7),
+        (7, 7),
+        (7, 7),
+        (7, 7),
+        (7, 7),
+        (7, 7),
+        (7, 7),
+        (1, 1),
+        (7, 7),
+        (7, 7),
+    ]
     gen_vasistas(vasistas_shapes, vasistas_hotspots)
 
     theme_tables = [
@@ -309,7 +474,14 @@ def main():
         ("CURSOR_RESIZE_V", resize_v),
         ("CURSOR_RESIZE_NWSE", resize_nwse),
         ("CURSOR_RESIZE_NESW", resize_nesw),
+        ("CURSOR_MOVE", move),
+        ("CURSOR_CROSSHAIR", crosshair),
+        ("CURSOR_NOT_ALLOWED", not_allowed),
+        ("CURSOR_HELP", help_cursor),
+        ("CURSOR_GRAB", grab),
+        ("CURSOR_GRABBING", grabbing),
     ]
+
     theme_hotspots = [
         (1, 1),
         (7, 1),
@@ -317,6 +489,12 @@ def main():
         (6, 0),
         (7, 7),
         (7, 7),
+        (7, 7),
+        (7, 7),
+        (7, 7),
+        (7, 7),
+        (7, 7),
+        (1, 1),
         (7, 7),
         (7, 7),
     ]
@@ -331,6 +509,12 @@ def main():
         "resize-v": resize_v,
         "resize-nwse": resize_nwse,
         "resize-nesw": resize_nesw,
+        "move": move,
+        "crosshair": crosshair,
+        "not-allowed": not_allowed,
+        "help": help_cursor,
+        "grab": grab,
+        "grabbing": grabbing,
     }
     for name, table in files.items():
         path = os.path.join(CURSOR_DIR, "%s.rgba" % name)

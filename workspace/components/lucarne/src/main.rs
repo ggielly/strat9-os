@@ -56,6 +56,7 @@ use vasistas_protocol::{
 mod apps;
 mod desktop;
 mod login;
+mod prefs;
 mod renderer;
 // VFS wrappers and the local shell are shared with lucarne-core.
 use lucarne_core::shell::Shell;

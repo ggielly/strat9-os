@@ -845,8 +845,8 @@ impl Backend for DisplayBackend {
     }
 
     fn set_cursor_shape(&mut self, shape: u32) {
-        // The protocol decoder only accepts 0..=6; clamp anyway so a future
-        // caller can never index `CURSOR_SHAPES` out of bounds.
+        // The protocol decoder only accepts the defined shapes; clamp anyway
+        // so a future caller can never index `CURSOR_SHAPES` out of bounds.
         let shape = shape.min(CURSOR_COUNT as u32 - 1);
         if shape == self.cursor_shape {
             return;
