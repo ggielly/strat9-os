@@ -105,7 +105,7 @@ async function endSession(reason) {
   if (session) {
     const id = session.id;
     session = null;
-    fetch(`${API}/api/session/${id}`, { method: "DELETE", mode: "cors" }).catch(() => {});
+    fetch(`${API}/api/session/${id}/end`, { method: "POST", mode: "cors" }).catch(() => {});
   }
   screenEl.replaceChildren();
   el("placeholder").hidden = false;

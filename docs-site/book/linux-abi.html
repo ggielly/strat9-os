@@ -1,0 +1,643 @@
+<!DOCTYPE HTML>
+<html lang="en" class="coal sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Linux ABI &amp; OCI Bundles - Strat9 OS documentation</title>
+
+
+        <!-- Custom HTML head -->
+        
+        <meta name="description" content="Architecture guide, ABI reference, and syscall documentation for Strat9 OS.">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="favicon.svg">
+        <link rel="shortcut icon" href="favicon.png">
+        <link rel="stylesheet" href="css/variables.css">
+        <link rel="stylesheet" href="css/general.css">
+        <link rel="stylesheet" href="css/chrome.css">
+        <link rel="stylesheet" href="css/print.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="FontAwesome/css/font-awesome.css">
+        <link rel="stylesheet" href="fonts/fonts.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="highlight-css" href="highlight.css">
+        <link rel="stylesheet" id="tomorrow-night-css" href="tomorrow-night.css">
+        <link rel="stylesheet" id="ayu-highlight-css" href="ayu-highlight.css">
+
+        <!-- Custom theme stylesheets -->
+        <link rel="stylesheet" href="src/theme/custom.css">
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "";
+            const default_light_theme = "coal";
+            const default_dark_theme = "coal";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="toc.js"></script>
+    </head>
+    <body>
+    <div id="body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('coal')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+            }
+            sidebar_toggle.checked = sidebar === 'visible';
+            html.classList.remove('sidebar-visible');
+            html.classList.add("sidebar-" + sidebar);
+        </script>
+
+        <nav id="sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="toc.html"></iframe>
+            </noscript>
+            <div id="sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                                <div id="menu-bar-hover-placeholder"></div>
+                <div id="menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="sidebar-toggle" class="icon-button" for="sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="sidebar">
+                            <i class="fa fa-bars"></i>
+                        </label>
+                        <button id="theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="theme-list">
+                            <i class="fa fa-paint-brush"></i>
+                        </button>
+                        <ul id="theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="ayu">Ayu</button></li>
+                        </ul>
+                        <button id="search-toggle" class="icon-button" type="button" title="Search. (Shortkey: s)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="S" aria-controls="searchbar">
+                            <i class="fa fa-search"></i>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Strat9 OS documentation</h1>
+
+                    <div class="right-buttons">
+                        <a href="print.html" title="Print this book" aria-label="Print this book">
+                            <i id="print-button" class="fa fa-print"></i>
+                        </a>
+                        <a href="https://git.strat9-os.org/strat9-os/" title="Git repository" aria-label="Git repository">
+                            <i id="git-repository-button" class="fa fa-github"></i>
+                        </a>
+                        <a href="https://git.strat9-os.org/strat9-os/edit/main/docs-site/src/linux-abi.md" title="Suggest an edit" aria-label="Suggest an edit">
+                            <i id="git-edit-button" class="fa fa-edit"></i>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="search-wrapper" class="hidden">
+                    <form id="searchbar-outer" class="searchbar-outer">
+                        <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
+                    </form>
+                    <div id="searchresults-outer" class="searchresults-outer hidden">
+                        <div id="searchresults-header" class="searchresults-header"></div>
+                        <ul id="searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="content" class="content">
+                    <main>
+                        <h1 id="linux-abi--oci-bundles"><a class="header" href="#linux-abi--oci-bundles">Linux ABI &amp; OCI Bundles</a></h1>
+<p>Strat9-OS runs unmodified Linux x86_64 ELF binaries through an opt-in
+<strong>Linux syscall personality</strong> and launches OCI bundles as silos.</p>
+<h2 id="kernel-personality"><a class="header" href="#kernel-personality">Kernel personality</a></h2>
+<p><code>Process</code> carries a <code>ProcessAbi</code> value:</p>
+<div class="table-wrapper"><table><thead><tr><th>ABI</th><th>Syscall numbers</th><th>Wire formats</th></tr></thead><tbody>
+<tr><td><code>Native</code> (default)</td><td>Strat9 blocks 0–999</td><td>Strat9 <code>FileStat</code>, <code>DirentHeader</code>, ...</td></tr>
+<tr><td><code>Linux</code></td><td>Linux x86_64 <code>__NR_*</code></td><td>Linux <code>struct stat</code>, <code>utsname</code>, <code>dirent64</code>, <code>sockaddr_in</code>, ...</td></tr>
+</tbody></table>
+</div>
+<p>Selection is explicit and one-way:</p>
+<ul>
+<li><code>SYS_PROC_SET_ABI</code> (313) with <code>PROC_ABI_LINUX</code> (1) switches a single-threaded
+native process; <code>PROC_ABI_NATIVE</code> (0) is only accepted when already native.</li>
+<li><code>SILO_FLAG_LINUX_ABI</code> (<code>1 &lt;&lt; 5</code>) makes every task started in a silo
+Linux-ABI. <code>strate-init</code> sets it from <code>linux_abi = true</code> or from an OCI
+bundle.</li>
+<li>The personality is inherited by <code>fork</code> and preserved by <code>execve</code>.</li>
+</ul>
+<p><code>__strat9_syscall_dispatch</code> checks the current process before matching numbers
+and routes Linux processes to <code>kernel/src/syscall/linux.rs</code>. There is no
+fallback between number spaces (<code>read(2)</code> is 0, <code>SYS_NULL</code> on Strat9).
+Handlers translate onto existing Strat9 primitives, so silo path policy,
+capabilities, memory accounting and VFS schemes keep applying.</p>
+<h3 id="implemented-syscalls"><a class="header" href="#implemented-syscalls">Implemented syscalls</a></h3>
+<p>File and metadata: <code>read</code>, <code>write</code>, <code>open</code>, <code>openat</code>, <code>openat2</code>, <code>close</code>, <code>lseek</code>,
+<code>pread64</code>, <code>pwrite64</code>, <code>readv</code>, <code>writev</code>, <code>stat</code>, <code>lstat</code>, <code>fstat</code>,
+<code>newfstatat</code>, <code>statx</code>, <code>getdents64</code>, <code>getcwd</code>, <code>chdir</code>, <code>fchdir</code>, <code>rename</code>, <code>mkdir</code>,
+<code>rmdir</code>, <code>link</code>, <code>unlink</code>, <code>symlink</code>, <code>readlink</code>, <code>chmod</code>, <code>fchmod</code>, <code>umask</code>,
+<code>access</code>, <code>faccessat</code>, <code>faccessat2</code>, <code>utimensat</code>, <code>truncate</code>, <code>ftruncate</code>,
+<code>fcntl</code>, <code>fsync</code>, <code>fdatasync</code>, <code>dup</code>, <code>dup2</code>, <code>dup3</code>, <code>pipe</code>, <code>pipe2</code>, <code>poll</code>,
+<code>ppoll</code>, <code>ioctl</code> (returns <code>ENOTTY</code>), <code>flock</code>.</p>
+<p>Memory: <code>mmap</code> (anonymous and file-backed <code>MAP_PRIVATE</code>), <code>munmap</code>,
+<code>mprotect</code>, <code>brk</code>, <code>mremap</code>, <code>madvise</code> (no-op).</p>
+<p>Process and signals: <code>fork</code>, <code>vfork</code>, <code>clone</code> (fork-like and
+<code>CLONE_VM|CLONE_THREAD</code> pthreads), <code>clone3</code> (thread creation up to 88-byte
+args), <code>execve</code>, <code>exit</code>, <code>exit_group</code>, <code>wait4</code> (zeroed rusage), <code>waitid</code> (siginfo_t), <code>getpid</code>,
+<code>gettid</code>, <code>getppid</code>,
+<code>getuid</code>, <code>geteuid</code>, <code>getgid</code>, <code>getegid</code>, <code>setuid</code>, <code>setgid</code>, <code>getpgrp</code>,
+<code>getpgid</code>, <code>setpgid</code>, <code>setsid</code>, <code>getsid</code>, <code>kill</code>, <code>tkill</code>, <code>tgkill</code>,
+<code>rt_sigaction</code>, <code>rt_sigprocmask</code>, <code>rt_sigreturn</code>, <code>rt_sigpending</code>,
+<code>rt_sigsuspend</code>, <code>rt_sigtimedwait</code>, <code>sigaltstack</code>, <code>getitimer</code>, <code>setitimer</code>,
+<code>uname</code>, <code>arch_prctl</code>, <code>set_tid_address</code>, <code>set_robust_list</code>,
+<code>get_robust_list</code>, <code>futex</code> (wait/wake), <code>sched_yield</code>, <code>nanosleep</code>,
+<code>clock_gettime</code>, <code>clock_getres</code>, <code>clock_nanosleep</code>, <code>gettimeofday</code>,
+<code>getrandom</code>, <code>rseq</code> (register/unregister, initial CPU ids), <code>prctl</code> (with
+<code>PR_SET_NO_NEW_PRIVS</code>/<code>PR_GET_NO_NEW_PRIVS</code>, <code>PR_SET_SECCOMP</code>/<code>PR_GET_SECCOMP</code>,
+other options no-op), <code>seccomp</code> (<code>SECCOMP_SET_MODE_FILTER</code>,
+<code>SECCOMP_SET_MODE_STRICT</code>, <code>SECCOMP_GET_ACTION_AVAIL</code>,
+<code>SECCOMP_GET_NOTIF_SIZES</code>), <code>personality</code> (no-op),
+<code>getrlimit</code>, <code>setrlimit</code>, <code>prlimit64</code> (read-only), <code>time</code>, <code>getcpu</code>,
+<code>sched_getaffinity</code>, <code>sched_setaffinity</code>.</p>
+<p>Async I/O: <code>io_uring_setup</code> (425), <code>io_uring_enter</code> (426) and
+<code>io_uring_register</code> (427) with Linux x86_64 ring layouts, READ/WRITE/READV/
+WRITEV/FSYNC/CLOSE/POLL_ADD/SENDMSG/RECVMSG/SEND/RECV completions, queued
+TIMEOUT/LINK_TIMEOUT and ACCEPT/CONNECT/OPENAT/OPENAT2/STATX/ASYNC_CANCEL
+opcodes, linked SQE chains, an async retry queue (<code>IOSQE_ASYNC</code> and blocked
+ops), dedicated-kthread SQPOLL (with <code>SQ_AFF</code> affinity and idle/wakeup), hardware
+IOPOLL on AHCI <code>/dev/sda</code> with <code>O_DIRECT</code> (completions polled only on
+<code>GETEVENTS</code>), and software IOPOLL hold/fail-closed for other devices and NOP.
+Sockets: <code>socket</code> (AF_INET stream/dgram, AF_UNIX stream/dgram/seqpacket/raw), <code>bind</code>,
+<code>connect</code>, <code>listen</code>, <code>accept</code>, <code>accept4</code>, <code>sendto</code>, <code>recvfrom</code>, <code>socketpair</code>
+(AF_UNIX stream/dgram/seqpacket, in-memory queues), <code>sendmsg</code>, <code>recvmsg</code>,
+<code>sendmmsg</code>, <code>recvmmsg</code>,
+<code>getsockname</code>, <code>getpeername</code>, <code>poll</code>, <code>ppoll</code>,
+<code>setsockopt</code>, <code>getsockopt</code>, <code>shutdown</code>, <code>epoll_create</code>, <code>epoll_create1</code>,
+<code>epoll_ctl</code>, <code>epoll_wait</code>, <code>epoll_pwait</code>, <code>epoll_pwait2</code>.</p>
+<ul>
+<li>Each socket fd is a normal process fd reserved by a <code>/dev/null</code> placeholder
+plus a slot in the per-process <code>LinuxSocketTable</code>.
+<code>read</code>/<code>write</code>/<code>readv</code>/<code>writev</code>/<code>close</code>/<code>dup</code>/<code>dup2</code>/<code>dup3</code>/<code>fcntl</code>/<code>poll</code>/
+<code>epoll</code>/<code>fstat</code> check that table first.</li>
+<li>TCP connect opens <code>/net/tcp/connect/&lt;ip&gt;/&lt;port&gt;[/&lt;local_port&gt;]</code>; TCP listen
+opens <code>/net/tcp/accept/&lt;port&gt;</code>; accept reads the 8-byte fid and opens
+<code>/net/tcp/adopt/&lt;fid&gt;</code>. UDP uses <code>/net/udp/bind/&lt;port&gt;</code>,
+<code>/net/udp/connect/&lt;ip&gt;/&lt;port&gt;</code> and ephemeral <code>/net/udp/send/&lt;ip&gt;/&lt;port&gt;</code>
+(read on a bound UDP handle strips the 19-byte datagram header).</li>
+<li><code>sendmsg</code>/<code>recvmsg</code> coalesce/scatter iovecs, honour <code>msg_name</code>, and decode/
+encode <code>SCM_RIGHTS</code> (<code>SOL_SOCKET</code>/<code>SCM_RIGHTS</code>, transferring VFS open files
+or <code>AF_UNIX</code> sockets with <code>MSG_CMSG_CLOEXEC</code>/<code>MSG_CTRUNC</code>),
+<code>SCM_CREDENTIALS</code> (<code>struct ucred</code> pid/uid/gid) and <code>SCM_SECURITY</code>
+(NUL-terminated security context string) in one combined control buffer.</li>
+<li><code>SO_PASSCRED</code> and <code>SO_PASSSEC</code> (<code>setsockopt</code>/<code>getsockopt</code>) enable automatic
+sender credential and security-context delivery; explicit
+<code>SCM_CREDENTIALS</code>/<code>SCM_SECURITY</code> are accepted from <code>sendmsg</code>.</li>
+<li><code>SO_PEERCRED</code> (<code>getsockopt</code>) returns the peer pid/uid/gid captured at
+<code>socketpair</code>, <code>connect</code>, <code>listen</code>/<code>accept</code> or datagram <code>connect</code> time.
+<code>SO_PEERSEC</code> returns the peer's NUL-terminated security context (updating
+<code>optlen</code>, returning <code>ERANGE</code> with the required length when the buffer is too
+small). <code>SCM_SECURITY</code> labels are derived from the task's silo
+(<code>strat9:silo:&lt;id&gt;</code> or <code>strat9:host</code>).</li>
+<li><code>AF_UNIX</code> <code>SOCK_STREAM</code>/<code>SOCK_SEQPACKET</code> support pathname and abstract
+(leading-NUL) addresses for <code>bind</code>/<code>listen</code>/<code>connect</code>/<code>accept</code>: bindings are
+validated through the silo unveil path policy, scoped by IPC namespace, and
+removed on close.</li>
+<li><code>AF_UNIX</code> <code>SOCK_DGRAM</code> supports pathname/abstract <code>bind</code>, <code>sendto</code>/<code>sendmsg</code>
+destinations, <code>connect</code> + <code>write</code>/<code>send</code>, and <code>recvfrom</code>/<code>recvmsg</code> source
+paths; <code>SOCK_SEQPACKET</code> preserves message boundaries across connected pairs.</li>
+<li><code>AF_UNIX</code> <code>SOCK_RAW</code> provides datagram-like pathname/abstract <code>bind</code>,
+<code>connect</code>, <code>sendto</code>/<code>sendmsg</code>, connected <code>read</code>/<code>write</code> and <code>socketpair</code>
+support without returning sender addresses (<code>recvfrom</code> sets <code>addrlen=0</code>,
+<code>recvmsg</code> sets <code>msg_namelen=0</code>).</li>
+<li><code>socketpair(AF_UNIX, ...)</code> supports stream, datagram and seqpacket modes over
+in-memory directional queues stored in the two slots (no VFS fds beyond the
+fd placeholders).</li>
+<li><code>/net</code> paths go through the silo unveil policy. <code>poll</code>/<code>ppoll</code>,
+<code>epoll_wait</code>/<code>epoll_pwait</code>/<code>epoll_pwait2</code> and <code>recvmmsg</code> honour signed/
+timespec timeouts (0 immediate, negative/NULL infinite) and block on a
+shared wait queue woken by <code>AF_UNIX</code> send/accept/close events, seccomp
+listener notifications, VFS pipe data/space/close transitions (pipe fds
+report real <code>POLLIN</code>/<code>POLLOUT</code>/<code>POLLHUP</code> readiness instead of always-ready)
+and timer deadlines; timeout returns 0 for poll/epoll and <code>EAGAIN</code> for
+<code>recvmmsg</code> when no message arrived, while signals return <code>EINTR</code>.</li>
+</ul>
+<h3 id="not-covered-yet"><a class="header" href="#not-covered-yet">Not covered yet</a></h3>
+<ul>
+<li><strong>Sockets</strong>: <code>sendmmsg</code>/<code>recvmmsg</code> iterate the existing <code>sendmsg</code>/<code>recvmsg</code>
+paths and fill <code>msg_len</code>; <code>MSG_WAITFORONE</code> switches subsequent <code>recvmmsg</code>
+iterations to nonblocking and returns once the currently available messages
+are drained without waiting for another.
+<code>connect</code> waits up to 5s for ESTABLISHED via <code>/net/tcp/connections</code> when that
+info file is available (and returns <code>ECONNREFUSED</code> on CLOSED); without it it
+returns after the connect handle opens. <code>accept</code> fills the peer address from
+the same listing when available.</li>
+<li><strong>Threads</strong>: <code>clone(CLONE_VM|CLONE_THREAD)</code> and <code>clone3</code> create pthread-style
+threads sharing the process address space, fd table, signal actions and
+credentials; the child resumes at the parent's syscall return RIP with
+<code>RAX=0</code>, the supplied stack, optional TLS (<code>CLONE_SETTLS</code>) and
+<code>parent_tid</code>/<code>child_tid</code>/<code>CLONE_CHILD_CLEARTID</code> handling. <code>clone3</code> accepts
+64..88-byte <code>clone_args</code>, <code>set_tid*</code>/<code>cgroup</code>/<code>CLONE_PIDFD</code> return errors and
+namespace clone flags return <code>ENOSYS</code>. <code>clone(CLONE_VM)</code> without
+<code>CLONE_THREAD</code> is rejected with <code>EINVAL</code>. Threads are reaped by normal
+process wait rather than detached async reaping.</li>
+<li><strong><code>statx</code>/<code>rseq</code>/<code>openat2</code></strong>: <code>statx</code> fills the basic 256-byte record
+(<code>STATX_BASIC_STATS</code>). <code>rseq</code> validates the 32-byte aligned registration,
+fills <code>cpu_id_start</code>/<code>cpu_id</code> at registration, enforces single registration
+(<code>EBUSY</code>) and refreshes the CPU ids at context-switch safe points when the
+task migrates. <code>openat2</code> validates <code>open_how</code> size/flags/mode and common
+<code>RESOLVE_*</code> bits, rejects <code>RESOLVE_BENEATH|RESOLVE_IN_ROOT</code> together, and
+enforces <code>RESOLVE_BENEATH</code> (EXDEV on absolute/escaping paths),
+<code>RESOLVE_IN_ROOT</code> (component clamping at the dirfd/cwd base),
+<code>RESOLVE_NO_XDEV</code> (mount-scheme comparison) and a best-effort
+<code>RESOLVE_NO_SYMLINKS</code> walk (ELOOP). <code>RESOLVE_NO_MAGICLINKS</code> and
+<code>RESOLVE_CACHED</code> are accepted as no-ops.</li>
+<li><strong>Namespaces</strong>: <code>linux.namespaces</code> maps every OCI type (<code>pid</code>, <code>uts</code>,
+<code>mount</code>, <code>ipc</code>, <code>network</code>, <code>user</code>, <code>cgroup</code>, <code>time</code>) to a validated
+<code>SiloLaunch::namespace_flags</code> bit. <code>pid</code> enables per-silo local PIDs from 1;
+<code>getpid</code>/<code>gettid</code>/<code>getppid</code>/<code>fork</code>/<code>wait4</code>/<code>kill</code>/<code>tkill</code>/<code>tgkill</code> and
+process-group calls translate between local and global IDs, with
+group/broadcast signals refused inside a PID namespace. <code>uts</code> and <code>mount</code>
+match the per-silo hostname/domainname and rootfs/bind-mount views. <code>ipc</code>
+scopes the v1 and v2 namespace binding tables by silo id (a silo with
+<code>NS_FLAG_IPC</code> no longer resolves endpoints bound by the host or another
+silo); the global VFS mount table is still shared by IPC port mount paths.
+<code>time</code> applies per-silo nanosecond offsets to <code>CLOCK_MONOTONIC</code> and
+<code>CLOCK_BOOTTIME</code> (via <code>SiloLaunch::time_monotonic_offset_ns</code> /
+<code>time_boottime_offset_ns</code>, populated from the
+<code>org.strat9.time.monotonic_offset_ns</code> / <code>org.strat9.time.boottime_offset_ns</code>
+annotations) for <code>clock_gettime</code>, <code>clock_getres</code> and absolute
+<code>clock_nanosleep</code>; <code>CLOCK_REALTIME</code> and relative sleeps are unaffected.
+<code>user</code> applies OCI <code>linux.uidMappings</code>/<code>linux.gidMappings</code> (loaded through
+<code>SiloLaunch::uid_map_*</code>/<code>gid_map_*</code> <code>SiloIdMap</code> arrays): task credentials are
+stored as host ids after launch mapping, and Linux
+<code>getuid</code>/<code>geteuid</code>/<code>getgid</code>/<code>getegid</code>/<code>setuid</code>/<code>setgid</code> translate
+container &lt;-&gt; host ids, reject unmapped ids with <code>EINVAL</code>, and treat a host
+euid mapping to container uid 0 as namespace root. <code>cgroup</code> maintains a
+per-silo hierarchical tree rooted at <code>/</code> built from OCI <code>linux.cgroupsPath</code>
+(<code>SiloLaunch::cgroups_path_*</code>): controllers (<code>memory</code>/<code>cpu</code>/<code>pids</code>) are
+inherited and can only be narrowed in children, per-node limits exist for
+memory, CPU shares/quota/period and pids, and effective limits compose along
+the path (minimum non-zero memory/pids, most restrictive CPU quota/period
+ratio, nearest-ancestor shares). Silo leaf limits sync with <code>SiloConfig</code>
+and <code>kernel_limit_silo</code>. <code>cgroup</code> exposes a read-only per-silo cgroup
+namespace at <code>/sys/fs/cgroup</code>: a silo with <code>NS_FLAG_CGROUP</code> sees its cgroup
+leaf (<code>cgroupsPath</code>) as <code>/</code>, ancestors and sibling paths return <code>ENOENT</code>,
+and <code>/proc/&lt;pid&gt;/cgroup</code> reports <code>0::/</code>; silos without the flag see their
+per-silo tree rooted at <code>/</code>. The view exposes controllers, limits, current
+usage/task counts and child nodes via <code>cgroup.*</code>, <code>memory.*</code>, <code>cpu.*</code> and
+<code>pids.*</code> files, and silo trees are isolated from each other. The silo leaf
+controls <code>memory.max</code>, <code>cpu.max</code>, <code>cpu.shares</code> and <code>pids.max</code> are writable;
+writes are applied to the silo config/memory account and clamped to ancestor
+limits (<code>max</code> cannot widen past a parent ceiling), while other files stay
+read-only. <code>network</code> routes the silo's <code>/net</code> prefix to an
+in-kernel per-namespace backend keyed by the silo id: each namespace owns
+separate TCP listeners/connections/fids and UDP port/datagram tables (no
+host <code>/net</code> userspace strate and no cross-namespace endpoint/fid leakage);
+tasks without <code>NS_FLAG_NET</code> keep using the host <code>/net</code> mount. Each namespace
+has a loopback interface <code>lo</code> (<code>127.0.0.1/8</code>, up) plus configurable external
+interfaces and a default route exposed through the <code>/net</code> control paths:
+<code>/net/ifaces</code> lists interfaces, <code>/net/ifaces/&lt;name&gt;/addr</code> reads or writes
+<code>a.b.c.d/prefix</code> (or <code>none</code> to remove a non-loopback interface),
+<code>/net/ifaces/&lt;name&gt;/up</code> reads/writes <code>1</code>/<code>0</code>, <code>/net/routes/default</code> reads or
+writes <code>via &lt;gateway&gt;</code> (or <code>none</code>), and <code>/net/routes/table</code> snapshots all
+interfaces, connected subnet routes and the default route. External
+interface addresses must be unique across network namespaces; connected and
+default-gateway routes forward TCP and UDP between namespaces through the
+shared virtual external segment (gateway namespaces forward toward a
+connected destination, bounded to 8 hops) while unconfigured namespaces stay
+loopback-only and isolated. UDP datagrams carry the resolved interface
+source address in the 19-byte header.</li>
+<li><strong>Silo cgroup controllers and seccomp</strong>: OCI <code>linux.resources</code> maps
+<code>memory.limit</code>/<code>reservation</code>, <code>cpu.shares</code>/<code>quota</code>/<code>period</code> and
+<code>pids.limit</code> onto <code>SiloConfig</code> limits (kernel memory account, scheduler
+bandwidth and max task checks). OCI <code>linux.seccomp</code> parses <code>defaultAction</code>,
+architectures and syscall rules; <code>strate-init</code> converts syscall names to
+Linux x86_64 numbers and passes <code>seccomp_default</code>/<code>SiloSeccompRule</code> to
+<code>SILO_SET_LAUNCH</code>. The Linux dispatcher enforces allow (<code>0</code>), errno (<code>EPERM</code>,
+<code>1</code>) and kill (<code>SIGSYS</code>, <code>2</code>) actions.</li>
+<li><strong>Classic BPF seccomp</strong>: <code>prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ...)</code> and
+<code>seccomp(SECCOMP_SET_MODE_FILTER, ...)</code> require <code>PR_SET_NO_NEW_PRIVS</code> and load
+validated <code>sock_filter</code> programs (up to 4096 instructions, max 32 filters).
+The interpreter evaluates <code>struct seccomp_data</code> (<code>nr</code>, <code>arch</code>, instruction
+pointer, six args) with classic BPF load/store/ALU/jump instructions and maps
+<code>SECCOMP_RET_ALLOW</code>/<code>LOG</code> (allow), <code>SECCOMP_RET_ERRNO</code> (custom errno),
+<code>SECCOMP_RET_TRAP</code> (<code>SIGSYS</code>), <code>SECCOMP_RET_KILL_PROCESS</code>/<code>KILL_THREAD</code>
+(<code>SIGSYS</code>), <code>SECCOMP_RET_TRACE</code> (<code>-ENOSYS</code>, no tracer attached) and
+<code>SECCOMP_RET_USER_NOTIF</code>. <code>SECCOMP_RET_TRAP</code> delivers <code>SIGSYS</code>; with an
+<code>SA_SIGINFO</code> handler the kernel builds a 128-byte Linux <code>siginfo_t</code>
+(<code>si_signo=31</code>, <code>si_code=SYS_SECCOMP</code>, <code>si_syscall</code>, <code>si_arch</code>,
+<code>si_call_addr</code>) plus a zeroed 968-byte <code>ucontext_t</code> on the user stack and
+passes them in <code>rsi</code>/<code>rdx</code> alongside the signal number in <code>rdi</code>. Filters stack across loaded programs
+(kill &gt; trap &gt; errno &gt; user-notif &gt; trace &gt; allow), are inherited across
+<code>fork</code>, and combine with silo seccomp rules. Linux <code>clone(CLONE_THREAD)</code>
+threads share the owning <code>Process</code>, so <code>SECCOMP_FILTER_FLAG_TSYNC</code> filters
+apply immediately to all existing threads in the thread group (verified by a
+thread spawned before the <code>TSYNC</code> install).</li>
+<li><strong>Seccomp user notifications</strong>: each <code>SECCOMP_SET_MODE_FILTER</code> with
+<code>SECCOMP_FILTER_FLAG_NEW_LISTENER</code> returns an independent listener fd and
+attaches it to that filter; filter stacks are evaluated newest-first so the
+most recently installed matching <code>USER_NOTIF</code> filter (and listener) wins.
+Target tasks block until replied. Listener <code>ioctl</code>s:
+<code>SECCOMP_IOCTL_NOTIF_RECV</code> (80-byte <code>seccomp_notif</code>), <code>NOTIF_SEND</code> (24-byte
+<code>seccomp_notif_resp</code>, <code>SECCOMP_USER_NOTIF_FLAG_CONTINUE</code> resumes syscall,
+otherwise <code>error</code>/<code>val</code> is returned), <code>NOTIF_ID_VALID</code>, and <code>NOTIF_ADDFD</code>
+(24-byte <code>seccomp_notif_addfd</code>, 0x40182103) which installs a duplicate of
+the listener's <code>srcfd</code> into the notified target task (auto fd or
+<code>SECCOMP_ADDFD_FLAG_SETFD</code>/<code>newfd</code>, <code>O_CLOEXEC</code> via <code>newfd_flags</code>, optional
+atomic <code>SECCOMP_ADDFD_FLAG_SEND</code> reply with the new fd as return value),
+including cross-process targets created by <code>fork</code> and Linux socket fds.
+Listener fds are pollable; closing one listener cancels only that filter's
+notifications with <code>ENOSYS</code> while other listeners keep working, and
+<code>SECCOMP_GET_NOTIF_SIZES</code> reports <code>{notif:80, resp:24, data:64}</code>.</li>
+<li><strong>Legacy seccomp strict mode</strong>: <code>prctl(PR_SET_SECCOMP, SECCOMP_MODE_STRICT)</code>
+or <code>seccomp(SECCOMP_SET_MODE_STRICT)</code> permits only <code>read</code>, <code>write</code>,
+<code>rt_sigreturn</code> and <code>exit</code>; any other syscall terminates the task with
+<code>SIGKILL</code>. Strict mode and BPF filters are mutually exclusive, <code>fork</code>
+inherits the mode, and <code>PR_GET_SECCOMP</code> reports 1 (strict) or 2 (filter).</li>
+<li><strong><code>io_uring</code></strong> uses Linux x86_64 SQ/CQ/SQE mappings via <code>IORING_OFF_*</code> and
+supports NOP/READ/WRITE/READV/WRITEV/FSYNC/CLOSE/POLL_ADD/SENDMSG/RECVMSG/
+SEND/RECV plus advanced opcodes ACCEPT, CONNECT, OPENAT, OPENAT2, STATX and
+ASYNC_CANCEL, buffer/file registration, <code>IOSQE_ASYNC</code>, <code>IOSQE_IO_LINK</code>/
+<code>IOSQE_IO_HARDLINK</code>, <code>IOSQE_CQE_SKIP_SUCCESS</code>, and linked chains with
+<code>IORING_OP_LINK_TIMEOUT</code> (expiry cancels the target with <code>-ECANCELED</code> and
+delivers <code>-ETIME</code> on the timeout; early completion cancels the timeout with
+<code>-ECANCELED</code>). Requests that would block are parked in a per-ring async queue
+and retried by <code>io_uring_enter</code> waits and the post-switch deferred worker.
+<code>IORING_SETUP_SQPOLL</code> spawns a dedicated kernel polling thread that borrows
+the owner's address space/fd table, consumes posted SQEs and retries pending
+async requests without requiring <code>enter</code>. <code>IORING_SETUP_SQ_AFF</code> requires
+SQPOLL and an online <code>sq_thread_cpu</code> (echoed in params) and pins the thread
+through the scheduler affinity mask/home CPU; after <code>sq_thread_idle</code> ms
+without SQ or pending work the thread sets <code>IORING_SQ_NEED_WAKEUP</code> and
+blocks on its wake queue until <code>IORING_ENTER_SQ_WAKEUP</code> kicks it or the ring
+is closed. <code>IORING_SETUP_IOPOLL</code> READ/WRITE on an <code>O_DIRECT</code> <code>/dev/sda</code>
+handle uses a real hardware-polled AHCI path: <code>BlkDevScheme::polled_read</code>/
+<code>polled_write</code> validate sector alignment and range, submit the command with
+PRDT interrupt-on-completion cleared and the port IRQ disabled, and return
+the AHCI port token. Submission parks the request; non-<code>GETEVENTS</code> enters
+and the deferred worker never poll or complete it. Only
+<code>io_uring_enter(..., IORING_ENTER_GETEVENTS, ...)</code> polls PxCI/PxIS, copies
+read data from the DMA buffer, frees it, releases the port lock, and emits
+the CQE. Missing <code>O_DIRECT</code> returns <code>-EINVAL</code>; unsupported schemes/devices
+(e.g. <code>/dev/vda</code> virtio-blk, <code>/dev/nvme0n1</code>) default to <code>-EOPNOTSUPP</code>
+rather than silently using software. Other opcodes (e.g. NOP) keep the
+software hold in <code>LinuxIoUring.deferred_cqes</code> until <code>GETEVENTS</code>. The QEMU
+selftest command line attaches a per-run 1 MiB raw disk on the q35 AHCI
+controller and the Ring-3 test verifies write/read round-trip and the
+non-<code>O_DIRECT</code> rejection.
+Registered buffers support <code>IORING_OP_READ_FIXED</code>/<code>WRITE_FIXED</code> with bounds
+checks against the registered iovec; registered files support
+<code>IOSQE_FIXED_FILE</code>, sparse <code>-1</code> slots and <code>IORING_REGISTER_FILES_UPDATE</code>
+(offset/reserved/fds struct, <code>-2</code> skip entries); <code>IORING_OP_FILES_UPDATE</code>
+applies the same update from an SQE (<code>fd</code>=offset, <code>addr</code>=fds array, <code>len</code>=count).
+<code>IOSQE_IO_DRAIN</code> inserts an ordering barrier behind all earlier pending
+requests and blocks later ones until the drain request completes.
+Additional advanced opcodes: <code>IORING_OP_FALLOCATE</code> uses the Linux SQE layout
+(<code>len</code> = mode, <code>addr</code> = length, <code>off</code> = offset) and supports mode <code>0</code>
+(extent growth), <code>FALLOC_FL_KEEP_SIZE</code>, <code>FALLOC_FL_PUNCH_HOLE|KEEP_SIZE</code>,
+<code>FALLOC_FL_ZERO_RANGE</code> with/without <code>KEEP_SIZE</code>, <code>FALLOC_FL_COLLAPSE_RANGE</code>,
+<code>FALLOC_FL_INSERT_RANGE</code>, and <code>FALLOC_FL_UNSHARE_RANGE</code> with/without
+<code>KEEP_SIZE</code>; unsupported combinations return <code>-EOPNOTSUPP</code> and invalid
+ranges/lengths return <code>-EINVAL</code>. <code>IORING_OP_FADVISE</code> validates the fd (advice
+is a no-op), <code>IORING_OP_MADVISE</code> is a no-op, <code>IORING_OP_SYNC_FILE_RANGE</code>
+uses fsync semantics, and <code>IORING_OP_SHUTDOWN</code> takes <code>how</code> in <code>len</code>.
+<code>IORING_OP_SPLICE</code> uses the Linux fields (<code>fd</code>=out, <code>off</code>=off_out,
+<code>addr</code>=<code>splice_off_in</code> with <code>-1</code> for current offset, <code>len</code> bytes,
+<code>splice_fd_in</code>=input fd with <code>SPLICE_F_FD_IN_FIXED</code>, <code>op_flags</code>=splice
+flags): it requires one endpoint to be a pipe, rejects pipe-to-pipe with
+<code>-EINVAL</code>, supports <code>SPLICE_F_NONBLOCK</code> (returning <code>-EAGAIN</code> immediately
+instead of parking/retrying), accepts <code>SPLICE_F_MOVE</code>/<code>MORE</code>/<code>GIFT</code> as
+Linux splice hints, updates offsets only when explicit pointers/fields are
+used, and retains a stream-copy fallback for legacy non-pipe file pairs.
+<code>IORING_OP_TEE</code> validates splice flags, duplicates pipe-to-pipe data without
+consuming the source, rejects non-pipe handles with <code>-EINVAL</code>, and honors
+<code>SPLICE_F_NONBLOCK</code> for empty open pipes (otherwise park/retry). Linux
+syscalls <code>splice(275)</code>, <code>tee(276)</code> and <code>fallocate(285)</code> share the same VFS
+helpers, including user offset-pointer readback for <code>splice</code>. <code>IOSQE_IO_DRAIN</code>
+barriers were verified with linked requests (success continuation and
+soft-link failure cancellation) and across submission batches where the
+drain waits on a timeout parked by an earlier <code>io_uring_enter</code>;
+<code>SPLICE_F_FD_IN_FIXED</code> is covered by the selftest.</li>
+<li><strong>Scope limitation — hardware IOPOLL</strong>: <code>IORING_SETUP_IOPOLL</code> hardware
+polling is implemented for AHCI <code>/dev/sda</code> only, requires <code>O_DIRECT</code>, and
+supports READ/WRITE (and READ_FIXED/WRITE_FIXED) sector-aligned transfers;
+completions are polled only on <code>GETEVENTS</code> and verified by the Ring-3
+selftest. Software IOPOLL hold remains for NOP and other non-block opcodes.
+virtio-blk (<code>/dev/vda</code>) and NVMe (<code>/dev/nvme0n1</code>) do not expose a polled
+completion API and fail closed with <code>-EOPNOTSUPP</code> instead of falling back to
+software emulation. The native <code>async_io</code> ring still uses the IRQ-driven
+AHCI path.</li>
+<li><strong>Other scope notes</strong>: SPLICE page-level zero-copy is not applicable to the
+in-memory byte-array VFS; <code>SPLICE_F_MOVE</code> follows Linux's post-2.6.21 hint
+semantics.</li>
+</ul>
+<h2 id="container-namespace-per-silo"><a class="header" href="#container-namespace-per-silo">Container namespace (per silo)</a></h2>
+<p><code>SiloLaunch</code> (232 bytes, <code>SYS_SILO_SET_LAUNCH</code> = 815) configures:</p>
+<div class="table-wrapper"><table><thead><tr><th>Field</th><th>Effect</th></tr></thead><tbody>
+<tr><td><code>argv_ptr</code>/<code>argv_len</code>, <code>env_ptr</code>/<code>env_len</code></td><td>initial <code>argc/argv/envp</code> stack (NUL-separated buffers)</td></tr>
+<tr><td><code>cwd_ptr</code>/<code>cwd_len</code></td><td>initial container-visible working directory</td></tr>
+<tr><td><code>root_ptr</code>/<code>root_len</code></td><td>per-silo rootfs prefix</td></tr>
+<tr><td><code>root_flags</code></td><td>bit 0 = rootfs read-only (writes under the rootfs are refused)</td></tr>
+<tr><td><code>hostname_ptr</code>/<code>hostname_len</code>, <code>domainname_ptr</code>/<code>domainname_len</code></td><td>per-silo UTS names (<code>uname</code>)</td></tr>
+<tr><td><code>uid</code>, <code>gid</code></td><td>task credentials applied at start</td></tr>
+<tr><td><code>namespace_flags</code></td><td><code>NS_FLAG_*</code>: bit 0 PID, bit 1 UTS, bit 2 mount, bit 3 IPC, bit 4 network, bit 5 user, bit 6 cgroup, bit 7 time</td></tr>
+<tr><td><code>seccomp_default</code></td><td>default seccomp action (<code>0</code> allow, <code>1</code> EPERM, <code>2</code> SIGSYS/kill)</td></tr>
+<tr><td><code>seccomp_rules_ptr</code>/<code>seccomp_rules_count</code></td><td>array of <code>SiloSeccompRule { nr: u32, action: u32 }</code> (8 bytes each, max 512)</td></tr>
+<tr><td><code>time_monotonic_offset_ns</code></td><td>time namespace <code>CLOCK_MONOTONIC</code> offset (two's-complement <code>i64</code>, applies with <code>NS_FLAG_TIME</code>)</td></tr>
+<tr><td><code>time_boottime_offset_ns</code></td><td>time namespace <code>CLOCK_BOOTTIME</code> offset (two's-complement <code>i64</code>, applies with <code>NS_FLAG_TIME</code>)</td></tr>
+<tr><td><code>uid_map_ptr</code>/<code>uid_map_count</code>, <code>gid_map_ptr</code>/<code>gid_map_count</code></td><td>arrays of <code>SiloIdMap { container_id: u32, host_id: u32, size: u32, _reserved: u32 }</code> (16 bytes each, max 32) for <code>NS_FLAG_USER</code></td></tr>
+<tr><td><code>cgroups_path_ptr</code>/<code>cgroups_path_len</code></td><td>NUL-terminated OCI <code>linux.cgroupsPath</code> normalized per-silo cgroup tree path</td></tr>
+<tr><td><code>mounts_ptr</code>/<code>mounts_count</code></td><td>up to 32 <code>SiloMountDesc { dest_ptr, dest_len, src_ptr, src_len, flags }</code> (40 bytes each)</td></tr>
+</tbody></table>
+</div>
+<p>Mount flags: bit 0 <code>FLAG_READ_ONLY</code>, bit 1 <code>FLAG_TMPFS</code>.
+Longest-prefix destination matching applies bind mounts over the rootfs; a
+read-only mount refuses writes; <code>..</code> and dirfd-relative resolves cannot escape
+the rootfs or mount sources. <code>FLAG_TMPFS</code> creates a private <code>RamfsScheme</code>
+mount backed by a hidden host prefix (<code>/.silo-mounts/&lt;sid&gt;-&lt;seq&gt;</code>) unmounted
+on reconfiguration/destroy. <code>proc</code>/<code>sysfs</code> mounts map to the host <code>/proc</code> and
+<code>/sys</code> schemes.</p>
+<p><code>PT_INTERP</code> is resolved inside the silo rootfs for silo starts and <code>execve</code>.</p>
+<h2 id="running-an-oci-bundle"><a class="header" href="#running-an-oci-bundle">Running an OCI bundle</a></h2>
+<p><code>workspace/components/oci-bundle</code> parses the OCI <code>config.json</code> subset and
+compiles a validated <code>SiloSpec</code>:</p>
+<ul>
+<li>dependency-free JSON parser with escapes/surrogates and a depth cap;</li>
+<li><code>process.args/env/cwd/user</code>, <code>root.path/readonly</code>, <code>hostname</code>, <code>domainname</code>,
+<code>mounts</code>, <code>linux.namespaces</code>, <code>linux.resources</code> (memory/cpu/pids limits),
+<code>linux.seccomp</code> (default action + syscall rules), <code>annotations</code>;</li>
+<li>path validation: bundle/rootfs/entrypoint/cwd/mount destinations normalised,
+escapes rejected, container name validated, <code>SILO_FLAG_LINUX_ABI</code> set.</li>
+</ul>
+<p>Host tests: <code>cargo test -p oci-bundle --target x86_64-unknown-linux-gnu</code>.</p>
+<h3 id="boot-time-bundles"><a class="header" href="#boot-time-bundles">Boot-time bundles</a></h3>
+<pre><code class="language-toml">[[silos]]
+name = "demo"
+family = "USR"
+mode = "004"
+oci_bundle = "/bundles/demo"
+</code></pre>
+<p><code>strate-init</code> reads <code>/bundles/demo/config.json</code>, compiles it, forces
+<code>linux_abi = true</code>, pushes <code>argv</code>/<code>env</code>/<code>cwd</code>/rootfs/UTS/<code>uid</code>/<code>gid</code>/mounts/PID
+namespace flags through <code>SYS_SILO_SET_LAUNCH</code>, and starts the entrypoint as
+the silo's <code>oci-container</code> strate. Unreadable or invalid bundles refuse the
+silo launch with a diagnostic. <code>mounts</code> handling:</p>
+<ul>
+<li>absolute <code>source</code> → bind mount;</li>
+<li><code>type = "tmpfs"</code> → <code>FLAG_TMPFS</code> private ramfs;</li>
+<li><code>type = "proc"</code> / <code>"sysfs"</code> without absolute source → host <code>/proc</code> / <code>/sys</code>.</li>
+</ul>
+<p>A plain Linux ELF can also be launched with <code>linux_abi = true</code> on a silo and a
+normal <code>[[silos.strates]]</code> binary.</p>
+<h2 id="testing"><a class="header" href="#testing">Testing</a></h2>
+<ul>
+<li>ABI wire tests (<code>stat</code>, <code>utsname</code>, <code>dirent64</code>, open/mmap flags, sockaddr_in,
+<code>/net</code> path formatting, <code>SiloLaunch</code>/<code>SiloMountDesc</code> layouts):
+<code>cargo test -p strat9-abi --target x86_64-unknown-linux-gnu</code></li>
+<li>OCI parser/compiler tests: <code>cargo test -p oci-bundle --target x86_64-unknown-linux-gnu</code></li>
+<li>init tests: <code>cargo test -p init-config -p strate-init --target x86_64-unknown-linux-gnu</code></li>
+<li>Kernel selftest (<code>linux-abi-test</code>): a Ring-3 task with <code>ProcessAbi::Linux</code>
+runs <code>getpid</code>, <code>socket</code>+<code>close</code>, <code>brk</code>, <code>uname</code> (checking the <code>Linux</code>
+utsname bytes), <code>getuid</code>, <code>rseq</code> register/busy/unregister, <code>statx</code>,
+<code>openat2</code> (including <code>RESOLVE_BENEATH</code>), <code>io_uring</code> setup/enter/register
+with POLL_ADD/SENDMSG/RECVMSG/TIMEOUT/OPENAT/ACCEPT/CONNECT, <code>IOSQE_ASYNC</code>,
+linked <code>LINK_TIMEOUT</code> (expiry and early-cancel paths), dedicated SQPOLL
+kthread auto-submit, idle <code>NEED_WAKEUP</code> and <code>SQ_WAKEUP</code> wakeup, software
+IOPOLL NOP completion hold until <code>GETEVENTS</code>, hardware IOPOLL AHCI <code>/dev/sda</code>
+<code>O_DIRECT</code> write/read round-trip with CQ hidden until <code>GETEVENTS</code> plus
+non-<code>O_DIRECT</code> <code>-EINVAL</code>, fixed buffer/file ops with
+<code>IOSQE_FIXED_FILE</code> + <code>REGISTER_FILES_UPDATE</code>, <code>IOSQE_IO_DRAIN</code> barrier and
+interface/route control files (<code>/net/ifaces/eth0/addr|up</code>,
+<code>/net/routes/default|table</code>) with local routed TCP/UDP, <code>SQ_AFF</code> validation,
+<code>FILES_UPDATE</code> SQE op, <code>FALLOCATE</code> modes (keep-size, punch-hole, zero,
+collapse, insert, unshare), <code>FADVISE</code>/<code>MADVISE</code>, <code>SYNC_FILE_RANGE</code>,
+<code>SHUTDOWN</code>, <code>SPLICE</code> flags/pipe paths including fixed input fd and
+<code>SPLICE_F_NONBLOCK</code>/pending retry, <code>TEE</code>, Linux <code>splice</code>/<code>tee</code>/<code>fallocate</code>
+syscalls, <code>IOSQE_IO_DRAIN</code> with linked failure/continuation and
+cross-batch timeout ordering, <code>TSYNC</code> propagation to a pre-existing thread,
+ADDFD to a <code>fork</code>ed process and to a Linux socket fd, <code>SA_SIGINFO</code>
+<code>SECCOMP_RET_TRAP</code> siginfo capture, pipe poll readiness/wakeup and
+<code>MSG_WAITFORONE</code>, network-namespace TCP/UDP loopback
+(<code>bind</code>/<code>listen</code>/<code>connect</code>/<code>accept</code>/adopt and UDP datagrams),
+cgroup-namespace <code>/sys/fs/cgroup</code> reads, path-isolation checks and writable
+limit controls with parent-limit clamping plus <code>/proc/self/cgroup</code>,
+independent USER_NOTIF listeners and <code>NOTIF_ADDFD</code> auto/SETFD/CLOEXEC/SEND
+injection; scheme-level cgroup/network namespace isolation and cross-namespace
+gateway routing checks in <code>silo-test</code>,
+<code>getcpu</code>, <code>waitid</code>, <code>socketpair</code> I/O,
+pathname <code>AF_UNIX</code> <code>bind</code>/<code>listen</code>/<code>connect</code>/<code>accept</code>, <code>SCM_RIGHTS</code> over
+<code>sendmsg</code>/<code>recvmsg</code>, <code>AF_UNIX</code> <code>SOCK_DGRAM</code>/<code>SOCK_SEQPACKET</code> and
+<code>SCM_CREDENTIALS</code>, blocking <code>poll</code>/<code>epoll_wait</code>/<code>recvmmsg</code> timeout expiry and
+cross-thread wakeups, <code>epoll</code> wait, <code>sendmmsg</code>/<code>recvmmsg</code>,
+<code>clone(CLONE_VM|CLONE_THREAD)</code> and <code>clone3</code> thread creation, and
+<code>exit_group</code>. It runs in the selftest ISO after <code>fork-test</code> and logs
+<code>[linux-abi-test] summary: PASS</code>.</li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="abi-matrix.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <i class="fa fa-angle-left"></i>
+                            </a>
+
+                            <a rel="next prefetch" href="syscalls.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <i class="fa fa-angle-right"></i>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="abi-matrix.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <i class="fa fa-angle-left"></i>
+                    </a>
+
+                    <a rel="next prefetch" href="syscalls.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <i class="fa fa-angle-right"></i>
+                    </a>
+            </nav>
+
+        </div>
+
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="elasticlunr.min.js"></script>
+        <script src="mark.min.js"></script>
+        <script src="searcher.js"></script>
+
+        <script src="clipboard.min.js"></script>
+        <script src="highlight.js"></script>
+        <script src="book.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="src/theme/mermaid-init.js"></script>
+
+
+    </div>
+    </body>
+</html>

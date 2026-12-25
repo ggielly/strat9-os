@@ -416,6 +416,7 @@
 <tr><td>310</td><td><code>SYS_PROC_WAITPID</code></td><td><code>pid: i64, status_ptr: u64, options: u32</code></td><td>child PID</td><td>OK</td><td>Wait for a child. Only <code>WNOHANG</code> is accepted</td></tr>
 <tr><td>311</td><td><code>SYS_GETPID</code></td><td>:</td><td>process ID</td><td>OK</td><td>Alias for <code>SYS_PROC_GETPID</code></td></tr>
 <tr><td>312</td><td><code>SYS_GETTID</code></td><td>:</td><td>thread ID</td><td>OK</td><td>Current TID</td></tr>
+<tr><td>313</td><td><code>SYS_PROC_SET_ABI</code></td><td><code>abi: u64</code> (<code>0</code> native, <code>1</code> Linux)</td><td><code>0</code></td><td>OK</td><td>Select the syscall ABI personality (one-way, single-threaded). See <a href="linux-abi.html">Linux ABI</a></td></tr>
 <tr><td>314</td><td><code>SYS_PROC_WAIT</code></td><td>:</td><td>child PID</td><td>OK</td><td>Wait for any child</td></tr>
 <tr><td>315</td><td><code>SYS_PROC_EXECVE</code></td><td><code>path_ptr, argv_ptr, envp_ptr</code></td><td>: (replaces image)</td><td>OK</td><td>Execute a new program. Path is NUL-terminated; <strong>no length argument</strong>. Returns <code>ENOTSUP</code> for a multithreaded process</td></tr>
 <tr><td>316</td><td><code>SYS_FCNTL</code></td><td><code>fd: u64, cmd: u64, arg: u64</code></td><td>depends on cmd</td><td>OK</td><td>File control operations</td></tr>
@@ -619,6 +620,7 @@
 <tr><td>811</td><td><code>SYS_SILO_ENTER_SANDBOX</code></td><td>:</td><td><code>0</code></td><td>OK</td><td>Enter sandbox mode (irreversible)</td></tr>
 <tr><td>812</td><td><code>SYS_SILO_RENAME</code></td><td><code>handle: u64, label_ptr, label_len</code></td><td><code>0</code></td><td>OK</td><td>Rename a silo</td></tr>
 <tr><td>814</td><td><code>SYS_SILO_DESTROY</code></td><td><code>handle: u64</code></td><td>silo id</td><td>OK</td><td>Destroy a quiescent silo and free its module. Requires the silo admin capability</td></tr>
+<tr><td>815</td><td><code>SYS_SILO_SET_LAUNCH</code></td><td><code>handle: u64, launch_ptr: u64</code></td><td><code>0</code></td><td>OK</td><td>Configures <code>SiloLaunch</code> (168 bytes: argv/env buffers, <code>cwd</code>, container <code>rootfs</code>, <code>root_flags</code> read-only bit, UTS hostname/domainname, <code>uid</code>/<code>gid</code>, <code>namespace_flags</code> PID/UTS/mount/IPC/network/user/cgroup/time bits, <code>seccomp_default</code> and up to 512 <code>SiloSeccompRule { nr, action }</code>, up to 32 <code>SiloMountDesc</code> with <code>FLAG_READ_ONLY</code>/<code>FLAG_TMPFS</code>) for the next start. Editable/sandboxed checks like <code>SYS_SILO_CONFIG</code>; requires the silo admin capability</td></tr>
 </tbody></table>
 </div>
 <p><code>SYS_SILO_UNVEIL</code> limits: path ≤ 1024 bytes, at most 128 unveil rules (<code>ENOBUFS</code> beyond that). Re-unveiling an existing path only ever <strong>narrows</strong> the rights.</p>
@@ -742,7 +744,7 @@
 
                     <nav class="nav-wrapper" aria-label="Page navigation">
                         <!-- Mobile navigation buttons -->
-                            <a rel="prev" href="abi-matrix.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                            <a rel="prev" href="linux-abi.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
                                 <i class="fa fa-angle-left"></i>
                             </a>
 
@@ -756,7 +758,7 @@
             </div>
 
             <nav class="nav-wide-wrapper" aria-label="Page navigation">
-                    <a rel="prev" href="abi-matrix.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                    <a rel="prev" href="linux-abi.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
                         <i class="fa fa-angle-left"></i>
                     </a>
 

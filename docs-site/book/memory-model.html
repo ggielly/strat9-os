@@ -369,7 +369,7 @@
 <div class="table-wrapper"><table><thead><tr><th>Region</th><th>Location</th><th>PML4 slot</th></tr></thead><tbody>
 <tr><td>User space</td><td>low half</td><td><code>0..256</code></td></tr>
 <tr><td>Kernel image</td><td><code>0xFFFF_FFFF_8000_0000</code></td><td><code>511</code></td></tr>
-<tr><td>HHDM</td><td><code>0xFFFF_FF00_0000_0000</code></td><td><code>510</code></td></tr>
+<tr><td>HHDM</td><td><code>0xFFFF_FA00_0000_0000</code></td><td><code>500..=510</code></td></tr>
 <tr><td>vmalloc arena</td><td><code>0xffff_c000_0000_0000</code></td><td><code>384</code></td></tr>
 <tr><td>Framebuffer window</td><td><code>0xFFFF_DEAD_0000_0000</code></td><td>kernel half</td></tr>
 <tr><td>Environment block</td><td><code>0xFFFF_BEEF_0000_0000</code></td><td>kernel half</td></tr>
@@ -382,7 +382,7 @@
 <h3 id="userspace-bounds"><a class="header" href="#userspace-bounds">Userspace bounds</a></h3>
 <p><code>USER_SPACE_END = 0xFFFF_FFFF_FFFF_FFFF</code> (<code>memory/userslice.rs:109</code>), re-exported as <code>USER_ADDR_MAX</code> and <code>USER_TOP_EXCLUSIVE</code>. <code>MAX_USER_SLICE_LEN = 16 MiB</code> caps a single user-pointer copy.</p>
 <h3 id="hhdm"><a class="header" href="#hhdm">HHDM</a></h3>
-<p><code>static HHDM_OFFSET: AtomicU64</code> with <code>set_hhdm_offset</code>, <code>hhdm_offset</code>, <code>phys_to_virt</code> and <code>virt_to_phys</code>. The value is <strong><code>0xFFFF_FF00_0000_0000</code></strong>, not the more common <code>0xFFFF_8000_0000_0000</code>. The bootloader maps 8 GiB initially with a 512 GiB ceiling; the kernel extends the map lazily itself via <code>paging::map_all_ram</code>, using write-back for RAM and uncacheable + write-through + no-execute for MMIO.</p>
+<p><code>static HHDM_OFFSET: AtomicU64</code> with <code>set_hhdm_offset</code>, <code>hhdm_offset</code>, <code>phys_to_virt</code> and <code>virt_to_phys</code>. The value is <strong><code>0xFFFF_FA00_0000_0000</code></strong> (PML4[500]), not the more common <code>0xFFFF_8000_0000_0000</code>. The bootloader maps 8 GiB initially with a 5.5 TiB ceiling (11 PML4 slots below the kernel slot); the kernel extends the map lazily itself via <code>paging::map_all_ram</code>, using write-back for RAM and uncacheable + write-through + no-execute for MMIO.</p>
 <p><code>retire_uefi_identity_code()</code> drops the UEFI identity mapping to read-only when <code>loader.paging=wx-uc-v1</code>, and <code>set_trampoline_execution</code> controls execute permission on the AP trampoline page at physical <code>0x8000</code>.</p>
 <h3 id="kaslr"><a class="header" href="#kaslr">KASLR</a></h3>
 <p><code>BRK_BASE = 0x20_0000_0000</code> (512 MiB) and <code>MMAP_BASE = 0x60_0000_0000</code> (1.5 GiB) are the nominal constants, but both are randomised at runtime through <code>kaslr::mmap_base()</code>, and the stack base sits at <code>0x0000_7FFF_F000_0000</code>. The VMA maps in <code>address_space.rs</code> are built from the randomised values.</p>
