@@ -587,6 +587,7 @@ pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_VMM_IOMMU_PASSTHROUGH => vmm::sys_vmm_iommu_passthrough(arg1, arg2),
         #[cfg(target_arch = "x86_64")]
         SYS_VMM_SET_APICV_HW => vmm::sys_vmm_set_apicv_hw(arg1, arg2),
+        #[cfg(target_arch = "x86_64")]
         SYS_VMM_SET_VCPU_TSC_OFFSET => vmm::sys_vmm_set_vcpu_tsc_offset(arg1, arg2),
 
         // Storage syscalls (600-699) ========================================
