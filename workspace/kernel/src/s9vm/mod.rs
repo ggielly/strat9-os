@@ -24,7 +24,7 @@
 //!
 //! # Principle
 //!
-//! **Bedrock provides the mechanism** (per-CPU VT-x activation, hardware
+//! **Le_Socle provides the mechanism** (per-CPU VT-x activation, hardware
 //! control block, second-level translation, exit reception, event
 //! injection), **the policy silo** (to come) will decide the life cycle
 //! of machines, device model, and interrupt routing.

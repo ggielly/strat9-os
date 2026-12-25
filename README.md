@@ -1,6 +1,6 @@
 # Strat9-OS
 
-Strat9-OS is a modular microkernel operating system written in Rust, built around a strict separation between a small privileged kernel and isolated userspace services. The Ring 0 kernel, **Bedrock**, owns only the mechanisms that must be trusted: virtual memory and copy-on-write frame management, per-CPU scheduling, interrupt and exception routing, capability enforcement, IPC transport selection and the ELF loader.
+Strat9-OS is a modular microkernel operating system written in Rust, built around a strict separation between a small privileged kernel and isolated userspace services. The Ring 0 kernel, **Le_Socle**, owns only the mechanisms that must be trusted: virtual memory and copy-on-write frame management, per-CPU scheduling, interrupt and exception routing, capability enforcement, IPC transport selection and the ELF loader.
 
 Everything else runs in Ring 3 inside **Silos**: address-space-isolated processes whose access to resources is gated by capabilities. A Silo hosts one or more **Strates** — composable system services such as filesystems, the network stack, device drivers, the Vasistas window server and the Lucarne desktop shell. Silos communicate through a layered IPC stack (typed synchronous ports, lock-free shared rings and MMU-shared channels) and expose resources through Plan 9–style schemes mounted into a unified VFS tree (`/`, `/proc`, `/sys`, `/srv`, `/dev`, `/net`, `/ram`, …). Applications can run natively (ELF, WASM) or through compatibility layers such as the Linux ABI shim and the `s9vm` DOS/virtualization subsystem.
 
@@ -25,7 +25,7 @@ The system boots through UEFI: the bootloader loads the kernel and an initfs of 
 
 ## Features
 
-- **Kernel (Bedrock)** — `#![no_std]` Ring 0; SMP per-CPU scheduler (RT/FAIR/IDLE); buddy + slab/vmalloc allocators with copy-on-write; 4-level paging; APIC timers; UEFI boot; ACPI; IDT/exceptions/backtraces; capability manager; VFS scheme router; ELF loader; POSIX signals and timers; optional Linux ABI shim.
+- **Kernel (Le_Socle)** — `#![no_std]` Ring 0; SMP per-CPU scheduler (RT/FAIR/IDLE); buddy + slab/vmalloc allocators with copy-on-write; 4-level paging; APIC timers; UEFI boot; ACPI; IDT/exceptions/backtraces; capability manager; VFS scheme router; ELF loader; POSIX signals and timers; optional Linux ABI shim.
 - **IPC** — transport manager with three paths (TypeSafe, lock-free rings, MMU migration); synchronous ports, channels, semaphores, shared rings; capability-gated resources.
 - **Silos & Strates** — isolated Ring 3 processes communicating by IPC; Plan 9–style schemes; VFS (`/proc`, `/sys`, RamFS, EXT4); userspace drivers and services.
 - **Drivers** — PCI, VirtIO (GPU, block, net), PS/2, USB UHCI, e1000/e1000e NICs, serial/VGA; RISC-V port (PLIC, SBI, VirtIO MMIO, Sv39).
@@ -37,7 +37,7 @@ The system boots through UEFI: the bootloader loads the kernel and an initfs of 
 
 ## Architecture
 
-- **Bedrock** — minimal Ring 0 microkernel.
+- **Le_Socle** — minimal Ring 0 microkernel.
 - **Silos** — isolated Ring 3 execution units communicating through IPC.
 - **Strates** — network stack, filesystems, drivers, GUI, etc. hosted in Silos.
 - **Schemes & capabilities** — Plan 9–style resource model gated by capabilities.
@@ -75,7 +75,7 @@ Tested booting on QEMU, VMware Workstation and a Lenovo ThinkPad X13. See [`HARD
 
 ## Repository layout
 
-- `workspace/kernel/` — Bedrock kernel
+- `workspace/kernel/` — Le_Socle kernel
 - `workspace/components/` — Silo applications and services (Lucarne, Chevron, strates)
 - `workspace/drivers/` — bus and NIC driver crates
 - `workspace/bootloader/` — UEFI bootloader (primary)

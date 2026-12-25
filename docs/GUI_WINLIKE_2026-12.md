@@ -232,7 +232,7 @@ Légende « App kind prévu » : `shell` = politique dans `desktop.rs` + primiti
 - **`/proc`** (procfs lecture seule, 552 l.) :
   - `/proc/cpuinfo` : sur x86_64, un bloc par CPU en ligne (processor, vendor_id, family, model, model name, stepping, flags via CPUID) ; `cpu MHz`, tailles de cache, sibling/core/bogomips sont des valeurs fixes codées ; sur riscv64, architecture seulement.
   - `/proc/meminfo` : généré depuis `buddy::meminfo_bytes()` (format `meminfo.rs`), repli 256 Mio/128 Mio si l'allocateur n'est pas initialisé ; pas de compteurs détaillés par région.
-  - `/proc/version` : chaîne fixe « Strat9-OS version 0.1.0 (Bedrock) #1 SMP x86_64 Strat9 ».
+  - `/proc/version` : chaîne fixe « Strat9-OS version 0.1.0 (Le_Socle) #1 SMP x86_64 Strat9 ».
   - `/proc/silos` : table TSV `id, state, tasks, mem_used, mem_min, mem_max, gfx_flags, gfx_sessions, gfx_ttl, label, name, strates`.
   - `/proc/<pid>/status` : `Name, State (R (running) fixe), Tgid, Pid, PPid, Pgid, Sid, Uid, Gid, Threads (1 fixe)`, et si applicable `SiloId, SiloLabel, SiloMemUsed, SiloMemMin, SiloMemMax`.
   - `/proc/<pid>/cmdline` : ligne de commande ; `/proc/self` lien symbolique ; le commentaire cite `fd/` mais `readdir` n'expose que `status` et `cmdline`.

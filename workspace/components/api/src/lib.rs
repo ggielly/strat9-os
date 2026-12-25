@@ -24,7 +24,7 @@
 //!
 //! Defines the common traits, types, and IPC message structures that all
 //! userspace component servers use to communicate with each other and with
-//! the Bedrock kernel.
+//! the Le_Socle kernel.
 //!
 //! This crate is `no_std` + `alloc`-compatible for use in freestanding
 //! component binaries.

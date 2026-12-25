@@ -166,14 +166,14 @@ dependencies = [
 # =============================================================================
 
 [tasks.build-kernel]
-description = "Build bedrock kernel (release)"
+description = "Build Le_Socle kernel (release)"
 dependencies = ["verify-workspace", "build-musl"]
 cwd = "workspace/kernel"
 command = "cargo"
 args = ["build", "--release", "--target", "${KERNEL_TARGET}"]
 
 [tasks.build-kernel-debug]
-description = "Build bedrock kernel (debug)"
+description = "Build Le_Socle kernel (debug)"
 dependencies = ["verify-workspace"]
 cwd = "workspace/kernel"
 command = "cargo"

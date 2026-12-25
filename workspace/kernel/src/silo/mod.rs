@@ -5045,7 +5045,7 @@ fn enforce_mode_for_current_task(required: OctalMode) -> Result<(), SyscallError
     }
 }
 
-/// Require Hardware-digit bits (bedrock access) for the current task.
+/// Require Hardware-digit bits (Le_Socle access) for the current task.
 pub fn enforce_hardware_for_current_task(required: HardwareMode) -> Result<(), SyscallError> {
     enforce_mode_for_current_task(OctalMode {
         control: ControlMode::empty(),

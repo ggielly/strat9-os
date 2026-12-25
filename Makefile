@@ -14,7 +14,7 @@ all: kernel
 
 # Build kernel
 kernel:
-	@echo "Building Bedrock kernel..."
+	@echo "Building Le_Socle kernel..."
 	cd $(KERNEL_DIR) && $(CARGO) build --release \
 		-Z build-std=core,alloc,compiler_builtins \
 		-Z build-std-features=compiler-builtins-mem \

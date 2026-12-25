@@ -20,7 +20,7 @@
  * Copyright (C) 2023-26 Guillaume Gielly
  */
 
-//! L2 host-test harness for the Bedrock kernel.
+//! L2 host-test harness for the Le_Socle kernel.
 //!
 //! This crate compiles **verbatim copies** of the kernel's pure modules via
 //! `#[path]` includes, resolving their `crate::` dependencies against
