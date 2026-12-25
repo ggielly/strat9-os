@@ -1,6 +1,10 @@
 # Strat9-OS
 
-Strat9-OS is a modular microkernel operating system written in Rust. A minimal Ring 0 kernel (**Bedrock**) provides scheduling, memory, IPC and interrupt routing; everything else — drivers, filesystems, networking, GUI and applications — runs in isolated Ring 3 components called **Silos**, organized as functional layers called **Strates**.
+Strat9-OS is a modular microkernel operating system written in Rust, built around a strict separation between a small privileged kernel and isolated userspace services. The Ring 0 kernel, **Bedrock**, owns only the mechanisms that must be trusted: virtual memory and copy-on-write frame management, per-CPU scheduling, interrupt and exception routing, capability enforcement, IPC transport selection and the ELF loader.
+
+Everything else runs in Ring 3 inside **Silos**: address-space-isolated processes whose access to resources is gated by capabilities. A Silo hosts one or more **Strates** — composable system services such as filesystems, the network stack, device drivers, the Vasistas window server and the Lucarne desktop shell. Silos communicate through a layered IPC stack (typed synchronous ports, lock-free shared rings and MMU-shared channels) and expose resources through Plan 9–style schemes mounted into a unified VFS tree (`/`, `/proc`, `/sys`, `/srv`, `/dev`, `/net`, `/ram`, …). Applications can run natively (ELF, WASM) or through compatibility layers such as the Linux ABI shim and the `s9vm` DOS/virtualization subsystem.
+
+The system boots through UEFI: the bootloader loads the kernel and an initfs of Strate binaries, then `strate-init` starts the system Silos and launches the Lucarne desktop. A Chevron kernel/admin shell, the `top` system monitor and the `silo` management commands remain available for diagnostics and live Silo control. x86_64 is the primary target, with an experimental RISC-V port under way.
 
 > Active development — not production-ready; the ABI is not yet stable.
 
@@ -14,7 +18,10 @@ Strat9-OS is a modular microkernel operating system written in Rust. A minimal R
 | Start menu | Files manager |
 | ![Terminal shell](doc/screenshot-terminal.png) | ![Settings](doc/screenshot-settings.png) |
 | Built-in terminal shell | Settings |
-| ![Task Manager](doc/screenshot-task-manager.png) | Task Manager — processes, PIDs and memory |
+| ![Task Manager](doc/screenshot-task-manager.png) | ![Chevron console](doc/screenshot-console.png) |
+| Task Manager — processes, PIDs and memory | Chevron console (`ls`, `uptime`, `ps`) |
+| ![System monitor](doc/screenshot-top.png) | ![Silo list](doc/screenshot-silo.png) |
+| `top` system monitor — CPU, memory, scheduler and tasks | `silo list` — states, memory and Strates |
 
 ## Features
 
@@ -24,6 +31,7 @@ Strat9-OS is a modular microkernel operating system written in Rust. A minimal R
 - **Drivers** — PCI, VirtIO (GPU, block, net), PS/2, USB UHCI, e1000/e1000e NICs, serial/VGA; RISC-V port (PLIC, SBI, VirtIO MMIO, Sv39).
 - **Networking** — IPv4 TCP/UDP/ICMP stack, DHCP, DNS, telnet, sockets, e1000/virtio NIC support.
 - **Desktop (Lucarne)** — Win95/Serenity/CDE themes, login screen, taskbar, Start menu, virtual desktops, window resizing, notifications, terminal with built-in shell, and ~20 apps (Files, Notepad, Calculator, Search, Task Manager, Settings, Image Viewer, Media Player, Disk Map, Device Manager, Event Viewer, Disk Management, Config Editor, Maintenance, Shortcuts, Recycle Bin, Widgets, Help).
+- **Console & diagnostics** — Chevron shell and `console-admin` over the framebuffer/serial console; `top` live system monitor (CPU, memory, scheduler, tasks); `silo list/info/top/logs` management; `mem`, `lspci`, `dmesg`, `health`.
 - **DOS / virtualization** — `s9vm` executes 16-bit DOS/FreeDOS guests (`.COM`/`.EXE`) with BIOS emulation; VMX/SVM support.
 - **Testing & tooling** — host L1/L2 tests, QEMU selftests, MIRI CI job, ELF fuzzing, mdBook documentation.
 
