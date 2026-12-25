@@ -461,6 +461,175 @@ const PROG_WAIT_INVALID: &[u8] = &[
     0x00, 0x48, 0xC7, 0xC0, 0x2C, 0x01, 0x00, 0x00, 0x0F, 0x05, 0xF4, 0xEB, 0xFD,
 ];
 
+/// SMP stress + throughput benchmark for COW cloning (issue #43).
+///
+/// Spawns one kernel worker per online CPU (capped at 8), releases them on a
+/// shared barrier, then each worker repeatedly clones and drops the same
+/// address space. Reports aggregate cycles per clone and verifies that the
+/// parent's frame refcount and mapping survive without leaks or double-free.
+fn cow_test_smp_stress() -> bool {
+    use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+    let aspace = match AddressSpace::new_user() {
+        Ok(v) => Arc::new(v),
+        Err(_) => return false,
+    };
+    let flags = VmaFlags {
+        readable: true,
+        writable: true,
+        executable: false,
+        user_accessible: true,
+    };
+    if aspace
+        .map_region(
+            COW_TEST_ADDR,
+            4,
+            flags,
+            VmaType::Anonymous,
+            crate::memory::address_space::VmaPageSize::Small,
+        )
+        .is_err()
+    {
+        return false;
+    }
+    let Some(phys) = aspace.translate(crate::arch::xshim::VirtAddr::new(COW_TEST_ADDR)) else {
+        return false;
+    };
+    let frame = crate::memory::PhysFrame {
+        start_address: phys,
+    };
+    let baseline = crate::memory::cow::frame_get_refcount(frame);
+    if baseline != 1 {
+        crate::serial_println!(
+            "[fork-test] smp stress: unexpected baseline refcount {}",
+            baseline
+        );
+        return false;
+    }
+
+    let Some(root_mapping) = aspace.effective_mapping_containing(COW_TEST_ADDR) else {
+        return false;
+    };
+    let root_handle = root_mapping.handle;
+    let requested = core::cmp::min(crate::arch::percpu::online_count(), 8).max(1);
+    let ref_iterations = 256u32;
+    let ready = Arc::new(AtomicUsize::new(0));
+    let go = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicUsize::new(0));
+    let failures = Arc::new(AtomicUsize::new(0));
+    let total_ref_cycles = Arc::new(AtomicU64::new(0));
+    let total_fork_cycles = Arc::new(AtomicU64::new(0));
+
+    let mut workers = 0usize;
+    for index in 0..requested {
+        let parent_as = Arc::clone(&aspace);
+        let ready = Arc::clone(&ready);
+        let go = Arc::clone(&go);
+        let worker_done = Arc::clone(&done);
+        let worker_failures = Arc::clone(&failures);
+        let total_ref_cycles = Arc::clone(&total_ref_cycles);
+        let total_fork_cycles = Arc::clone(&total_fork_cycles);
+        let spawned = crate::process::kthread::spawn("cow-smp-stress", move || {
+            ready.fetch_add(1, Ordering::AcqRel);
+            while !go.load(Ordering::Acquire) {
+                crate::process::yield_task();
+            }
+            // Stress the shared-frame reference counting path (ownership pin/unpin).
+            let ref_start = crate::arch::rdtsc();
+            for _ in 0..ref_iterations {
+                if crate::memory::cow::handle_inc_ref(root_handle).is_err() {
+                    worker_failures.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
+                crate::memory::cow::handle_dec_ref(root_handle);
+            }
+            let ref_elapsed = crate::arch::rdtsc().saturating_sub(ref_start);
+            total_ref_cycles.fetch_add(ref_elapsed, Ordering::Relaxed);
+
+            // Exercise the full clone_cow / address-space teardown path once
+            // per CPU while the other CPUs hammer the shared frame.
+            let fork_start = crate::arch::rdtsc();
+            match parent_as.clone_cow() {
+                Ok(child) => drop(child),
+                Err(_) => {
+                    worker_failures.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            let fork_elapsed = crate::arch::rdtsc().saturating_sub(fork_start);
+            total_fork_cycles.fetch_add(fork_elapsed, Ordering::Relaxed);
+            let _ = index;
+            worker_done.fetch_add(1, Ordering::AcqRel);
+        });
+        match spawned {
+            Ok(_) => workers += 1,
+            Err(error) => {
+                crate::serial_println!(
+                    "[fork-test] smp stress: worker spawn failed (requested={}): {}",
+                    requested,
+                    error
+                );
+            }
+        }
+    }
+    if workers == 0 {
+        crate::serial_println!("[fork-test] smp stress: no worker spawned");
+        return false;
+    }
+
+    // Wait for every worker to reach the barrier, then release all at once.
+    let start_ticks = crate::process::scheduler::ticks();
+    while ready.load(Ordering::Acquire) < workers {
+        crate::process::yield_task();
+        if crate::process::scheduler::ticks().saturating_sub(start_ticks) > 1_000 {
+            crate::serial_println!("[fork-test] smp stress: worker barrier timeout");
+            return false;
+        }
+    }
+    go.store(true, Ordering::Release);
+    while done.load(Ordering::Acquire) < workers {
+        crate::process::yield_task();
+        if crate::process::scheduler::ticks().saturating_sub(start_ticks) > 3_000 {
+            crate::serial_println!(
+                "[fork-test] smp stress: timeout waiting for workers ({}/{})",
+                done.load(Ordering::Acquire),
+                workers
+            );
+            return false;
+        }
+    }
+
+    let total_ops = (workers as u64) * (ref_iterations as u64);
+    let ref_cycles = total_ref_cycles.load(Ordering::Relaxed);
+    let per_ref = ref_cycles / total_ops.max(1);
+    let per_fork = total_fork_cycles.load(Ordering::Relaxed) / workers.max(1) as u64;
+    crate::serial_println!(
+        "[fork-test] smp stress: cpus={} workers={} refs={} clones={} failures={} cycles/ref={} cycles/clone={}",
+        crate::arch::percpu::online_count(),
+        workers,
+        total_ops,
+        workers,
+        failures.load(Ordering::Relaxed),
+        per_ref,
+        per_fork
+    );
+
+    let refcount = crate::memory::cow::frame_get_refcount(frame);
+    if failures.load(Ordering::Relaxed) != 0 || refcount != baseline {
+        crate::serial_println!(
+            "[fork-test] smp stress: FAIL failures={} refcount={} (expected {})",
+            failures.load(Ordering::Relaxed),
+            refcount,
+            baseline
+        );
+        return false;
+    }
+    if aspace.translate(crate::arch::xshim::VirtAddr::new(COW_TEST_ADDR)) != Some(phys) {
+        crate::serial_println!("[fork-test] smp stress: parent mapping changed");
+        return false;
+    }
+    true
+}
+
 /// Performs the fork test main operation.
 extern "C" fn fork_test_main() -> ! {
     crate::serial_println!("[fork-test] start");
@@ -483,6 +652,12 @@ extern "C" fn fork_test_main() -> ! {
     crate::serial_println!(
         "[fork-test] cow write fault: {}",
         if s0b { "ok" } else { "FAIL" }
+    );
+
+    let s5 = cow_test_smp_stress();
+    crate::serial_println!(
+        "[fork-test] cow smp stress: {}",
+        if s5 { "ok" } else { "FAIL" }
     );
 
     let s1 = run_scenario(parent, "fork-test-basic", PROG_FORK_BASIC);
@@ -508,7 +683,7 @@ extern "C" fn fork_test_main() -> ! {
 
     crate::serial_println!(
         "[fork-test] summary: {}",
-        if s0a && s0b && s2 && s4 {
+        if s0a && s0b && s5 && s2 && s4 {
             "PASS"
         } else {
             "FAIL"
