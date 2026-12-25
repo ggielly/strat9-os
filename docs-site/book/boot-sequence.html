@@ -223,11 +223,11 @@
 <div class="table-wrapper"><table><thead><tr><th>Symbol</th><th>Value</th><th>Purpose</th></tr></thead><tbody>
 <tr><td><code>KERNEL_VIRT_BASE</code></td><td><code>0xFFFF_FFFF_8000_0000</code></td><td>Higher-half kernel</td></tr>
 <tr><td><code>KERNEL_PHYS_BASE</code></td><td><code>0x10_0000</code> (1 MiB)</td><td>Load address, <code>MAX_KERNEL_IMAGE_SIZE = 1 GiB</code></td></tr>
-<tr><td><code>HHDM_OFFSET</code></td><td><code>0xFFFF_FF00_0000_0000</code></td><td>Higher-half direct map — <strong>not</strong> the more common <code>0xFFFF_8000_0000_0000</code></td></tr>
+<tr><td><code>HHDM_OFFSET</code></td><td><code>0xFFFF_FA00_0000_0000</code></td><td>Higher-half direct map (PML4[500..=510]) — <strong>not</strong> the more common <code>0xFFFF_8000_0000_0000</code></td></tr>
 <tr><td><code>FRAMEBUFFER_BASE</code></td><td><code>0xFFFF_DEAD_0000_0000</code></td><td>Framebuffer window (UC, writable)</td></tr>
 <tr><td><code>ENVIRONMENT_BASE</code></td><td><code>0xFFFF_BEEF_0000_0000</code></td><td>Environment string</td></tr>
 <tr><td><code>INITIAL_ALLOCATION_LIMIT</code></td><td>8 GiB</td><td></td></tr>
-<tr><td><code>MAX_DIRECT_MAP</code></td><td>512 GiB</td><td></td></tr>
+<tr><td><code>MAX_DIRECT_MAP</code></td><td>5.5 TiB</td><td></td></tr>
 </tbody></table>
 </div>
 <p>Paging is 4-level; PML4 slot 0 is the identity map and slot 1 is the HHDM.</p>

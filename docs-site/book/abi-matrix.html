@@ -163,6 +163,9 @@
                 <div id="content" class="content">
                     <main>
                         <h1 id="abi-support-matrix"><a class="header" href="#abi-support-matrix">ABI Support Matrix</a></h1>
+<blockquote>
+<p><strong>Linux binaries:</strong> Strat9 also ships an opt-in Linux x86_64 syscall personality for unmodified ELF binaries. See <a href="./linux-abi.html">Linux ABI &amp; OCI Bundles</a> for the kernel table, OCI bundle compiler and current gaps (notably sockets).</p>
+</blockquote>
 <p>Status of POSIX platform APIs on the Strat9 OS x86_64 target, as implemented by the <code>musl-compat</code> shim (<code>workspace/components/musl-compat/src/lib.rs</code>) and the kernel dispatcher it targets.</p>
 <p>Legend: <strong>OK</strong> = mapped to a working syscall · <strong>Broken</strong> = mapped to a syscall whose kernel handler is missing or stubbed, so the call returns <code>ENOSYS</code> at runtime · <strong>Stub</strong> = the shim itself returns <code>ENOSYS</code> · <strong>Partial</strong> = reachable but semantically degraded.</p>
 <blockquote>
@@ -318,7 +321,7 @@
                                 <i class="fa fa-angle-left"></i>
                             </a>
 
-                            <a rel="next prefetch" href="syscalls.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                            <a rel="next prefetch" href="linux-abi.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                                 <i class="fa fa-angle-right"></i>
                             </a>
 
@@ -332,7 +335,7 @@
                         <i class="fa fa-angle-left"></i>
                     </a>
 
-                    <a rel="next prefetch" href="syscalls.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                    <a rel="next prefetch" href="linux-abi.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                         <i class="fa fa-angle-right"></i>
                     </a>
             </nav>

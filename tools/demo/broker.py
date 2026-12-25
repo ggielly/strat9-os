@@ -385,6 +385,21 @@ class ApiHandler(BaseHTTPRequestHandler):
         self._json(404, {"error": "not found"})
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib hook
+        # The edge proxy rejects DELETE, so clients may also end a session
+        # with POST /session/<id>/end.
+        if self.path.startswith("/session/") and self.path.endswith("/end"):
+            sid = self.path[len("/session/"):-len("/end")]
+            with _lock:
+                known = sid in _sessions
+            if not known:
+                self._json(404, {"error": "unknown session"})
+                return
+            _destroy(sid)
+            self.send_response(204)
+            self._cors()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if self.path != "/session":
             self._json(404, {"error": "not found"})
             return
