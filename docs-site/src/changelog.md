@@ -4,12 +4,23 @@
 
 ## Project stats
 
-- **Total commits:** `1566`
+- **Total commits:** `1577`
 - **Latest tag:** `0.1.0`
 - **Repository:** [git.strat9-os.org](https://git.strat9-os.org/strat9-os/strat9-os)
 
 ## Recent commits (auto-generated)
 
+- 2026-12-25 [`3e9a83f5`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/3e9a83f5ab4885d39fe534dfc0b35d7596710d90) docs: rename Bedrock kernel to Le_Socle
+- 2026-12-25 [`fdc010c2`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/fdc010c22cd8b62e5d64220a79ba8fe800ce0b8b) docs(readme): expand OS concept and add console, top and silo screenshots
+- 2026-12-25 [`d808f144`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/d808f144b060364d9c742348867309af9f71194d) docs(demo): regenerate published demo page with pointer throttle
+- 2026-12-25 [`9774809a`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/9774809ab47b5fbfbbcdcfe76d88e63c3d72536b) usb(xhci): clear MSI IP before scanning the event ring (no lost completions)
+- 2026-12-25 [`a0dbb978`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/a0dbb978f99dbefd1d41c349a585562e38a6cf16) demo(pointer): throttle browser pointer events to the HID queue; drop usb debug logs
+- 2026-12-25 [`00ccd24f`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/00ccd24f49b992c88293145b6f01d7b605da88df) input: absolute tablet pointer flag through scheme and input server
+- 2026-12-25 [`9e79eea2`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/9e79eea26d5d6a94907f4a08864afa43effff5d1) usb(xhci): high-half MMIO map, MSI event handling, short-packet reports, absolute tablet input
+- 2026-12-25 [`0ec1d407`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/0ec1d407ac698b8965810499303539ce4e62452e) demo: attach usb-tablet/usb-kbd to guest, drop pointer smoothing (absolute pointer)
+- 2026-12-25 [`e5f10095`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/e5f10095565e7e2afed0f5250676c51354e005df) usb(hid): enumerate composite HID, boot keyboard/mouse, absolute USB tablet
+- 2026-12-25 [`a7bdf08a`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/a7bdf08a5a653b2d16114422b51e95e199c8b83c) usb(xhci): fix endpoint context, setup TRB, command slot id and event parsing; devices enumerate
+- 2026-12-25 [`9f6a8678`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/9f6a867839f633711fa3eddca0a4f5291b158dfc) docs: update published documentation
 - 2026-12-25 [`c1a4d2c6`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/c1a4d2c6fa22d59c42485499a7c9ff57b63fd75b) docs(readme): refresh screenshots and concise feature overview
 - 2026-12-25 [`be3b5c91`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/be3b5c914091f73e6fb315f24ccf7221f8ddec14) docs: update published documentation
 - 2026-12-25 [`109c5091`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/109c5091959df718e79b4acf1283e416ab9a2464) Merge branch 'feat/cursor-columns-complete': complete column management and cursor shapes
@@ -49,16 +60,5 @@
 - 2026-12-24 [`c413d6d5`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/c413d6d543b6f6974fa20693d92cadd6d62c5620) feat(vfs): fallocate modes and splice/tee flag semantics plus syscalls
 - 2026-12-24 [`0c42c979`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/0c42c979639617a5894c57cbe7f62e53f3d9b887) feat(netns): external interfaces, routes and cross-namespace forwarding
 - 2026-12-24 [`cdedda87`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/cdedda8763bda9d74fa1d25edf2bc01352cdf2db) test(seccomp,io_uring): TSYNC thread propagation, ADDFD cross-process/socket and advanced io_uring paths
-- 2026-12-24 [`3757dfe3`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/3757dfe3263b6756a04ebe91094235545ae96f8f) merge: s9vm virtio-PCI RNG/balloon/vsock
-- 2026-12-24 [`51d6312c`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/51d6312ce4c3c7f1e1a27f4e3794a9e065aa0791) s9vm: expose virtio-PCI RNG, balloon and vsock functions with queue bridge
-- 2026-12-24 [`c1f2f0a5`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/c1f2f0a5634ceca9e6dadd89bf4ba1715dbc416d) feat(io_uring): FILES_UPDATE SQE, fallocate, splice/tee, shutdown and misc opcodes
-- 2026-12-24 [`79d97ec0`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/79d97ec0a765430ae385bddeb548ddb97bcf5851) feat(io_uring): fixed buffers/files, FILES_UPDATE, IO_DRAIN and SQ_AFF
-- 2026-12-24 [`e7b59afd`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/e7b59afdd3991ad2c0fd93d70cefb3021d6e4d56) feat(seccomp): NOTIF_ADDFD and independent USER_NOTIF listeners
-- 2026-12-24 [`95dc4108`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/95dc41089d40de25b8d06430163dcbcdfa3138d6) merge: s9vm IOMMU MSI remapping and fault queue
-- 2026-12-24 [`60e8b88e`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/60e8b88ea7e46183fc75afcf13bfe285f71a5d58) s9vm: add IOMMU MSI remapping and fault queue with snapshot v5
-- 2026-12-24 [`82ad78c4`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/82ad78c46b59e29271df15c05759682fbe326ecc) feat(cgroupns): writable /sys/fs/cgroup limit controls with parent clamping
-- 2026-12-24 [`b649d91c`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/b649d91c4deb03fa5017631766a2b1ba071608d2) feat(cgroupns): per-silo /sys/fs/cgroup namespace view
-- 2026-12-24 [`d3783520`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/d37835209c5ca6dbc3c8762f54d427e9b319c8ac) feat(netns): per-silo network namespace /net backend
-- 2026-12-24 [`99b0f172`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/99b0f172853d7f2a0a537f3bbc02c683faf4ea1e) feat(linux): io_uring async queue, SQPOLL/IOPOLL and advanced opcodes
 
 <!-- AUTO-CHANGELOG:END -->
