@@ -415,6 +415,7 @@ impl UhciController {
             // Status TD: toggle=0, 0 bytes, IOC=1, PID opposite direction
             let status_pid: u32 = if dir_in { 0xE1 } else { 0x69 };
             let status_token = TD_TOKEN_IOC
+                | TD_TOKEN_TOGGLE
                 | (0u32 << TD_TOKEN_MAXPKT_SHIFT)
                 | ((device_addr as u32 & 0x7F) << TD_TOKEN_DEVADDR_SHIFT)
                 | (0u32 << TD_TOKEN_ENDPT_SHIFT)
@@ -444,8 +445,9 @@ impl UhciController {
         }
 
         // Set up QH
-        (*qh_virt).head_link = 0x0000_0002; // terminate
-        (*qh_virt).element_link = td_setup_phys as u32;
+        // UHCI link word: bit0 = terminate, bit1 = QH, bit2 = depth-first.
+        (*qh_virt).head_link = 0x0000_0001; // terminate
+        (*qh_virt).element_link = (td_setup_phys as u32) | 0x4; // depth-first TD chain
 
         // Compute status TD physical address for completion polling
         // The TDs live in separately allocated frames : never derive their
