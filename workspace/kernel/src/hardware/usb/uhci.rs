@@ -90,14 +90,21 @@ const TD_TOKEN_IOC: u32 = 1 << 24;
 const TD_TOKEN_LS: u32 = 1 << 26;
 const TD_TOKEN_ERRCNT_SHIFT: u32 = 27;
 const TD_TOKEN_TOGGLE: u32 = 1 << 19;
-const TD_TOKEN_MAXPKT_SHIFT: u32 = 16;
-const TD_TOKEN_MAXPKT_MASK: u32 = 0x7FF << 16;
-const TD_TOKEN_DEVADDR_SHIFT: u32 = 9;
-const TD_TOKEN_ENDPT_SHIFT: u32 = 6;
+const TD_TOKEN_MAXPKT_SHIFT: u32 = 21;
+const TD_TOKEN_MAXPKT_MASK: u32 = 0x7FF << 21;
+const TD_TOKEN_DEVADDR_SHIFT: u32 = 8;
+const TD_TOKEN_ENDPT_SHIFT: u32 = 15;
 
 const TD_LINK_PTR_MASK: u32 = 0xFFFFFFF0;
 const TD_LINK_VF: u32 = 1 << 0;
 const TD_LINK_QH: u32 = 1 << 1;
+
+
+/// UHCI encodes the transfer length as `len - 1` in 11 bits, so a zero-byte
+/// TD is 0x7ff (0x7ff + 1 wraps to 0).
+fn uhci_len_field(len: usize) -> u32 {
+    (((len.wrapping_sub(1)) & 0x7FF) as u32) << TD_TOKEN_MAXPKT_SHIFT
+}
 
 #[repr(C)]
 struct UhciTD {
@@ -368,11 +375,11 @@ impl UhciController {
 
         // token field: IOC + Data Toggle + Bytes + DevAddr + EndPt + PID
         // Setup TD: PID=0x2D (SETUP), 8 bytes, DATA0 (toggle=0)
-        let setup_token = (8u32 << TD_TOKEN_MAXPKT_SHIFT)
+        let setup_token = uhci_len_field(8)
             | ((device_addr as u32 & 0x7F) << TD_TOKEN_DEVADDR_SHIFT)
             | (0u32 << TD_TOKEN_ENDPT_SHIFT)
             | 0x2Du32; // PID = SETUP
-        (*td_setup_virt).link_ptr = 0;
+        (*td_setup_virt).link_ptr = TD_LINK_VF; // terminate (fixed below when chained)
         (*td_setup_virt).ctrl_status = ctrl_base;
         (*td_setup_virt).token = setup_token;
         (*td_setup_virt).buffer = setup_buf_phys as u32;
@@ -403,11 +410,11 @@ impl UhciController {
 
             let data_pid: u32 = if dir_in { 0x69 } else { 0xE1 };
             let data_token = TD_TOKEN_TOGGLE
-                | (((data_len as u32) & 0x7FF) << TD_TOKEN_MAXPKT_SHIFT)
+                | uhci_len_field(data_len)
                 | ((device_addr as u32 & 0x7F) << TD_TOKEN_DEVADDR_SHIFT)
                 | (0u32 << TD_TOKEN_ENDPT_SHIFT)
                 | data_pid;
-            (*td_data_virt).link_ptr = 0;
+            (*td_data_virt).link_ptr = TD_LINK_VF;
             (*td_data_virt).ctrl_status = ctrl_base;
             (*td_data_virt).token = data_token;
             (*td_data_virt).buffer = data_buf_phys_addr as u32;
@@ -416,32 +423,32 @@ impl UhciController {
             let status_pid: u32 = if dir_in { 0xE1 } else { 0x69 };
             let status_token = TD_TOKEN_IOC
                 | TD_TOKEN_TOGGLE
-                | (0u32 << TD_TOKEN_MAXPKT_SHIFT)
+                | uhci_len_field(0)
                 | ((device_addr as u32 & 0x7F) << TD_TOKEN_DEVADDR_SHIFT)
                 | (0u32 << TD_TOKEN_ENDPT_SHIFT)
                 | status_pid;
-            (*td_status_virt).link_ptr = 0;
+            (*td_status_virt).link_ptr = TD_LINK_VF; // end of chain
             (*td_status_virt).ctrl_status = ctrl_base;
             (*td_status_virt).token = status_token;
             (*td_status_virt).buffer = 0;
 
             // Chain TDs
-            (*td_setup_virt).link_ptr = (td_data_phys as u32) | TD_LINK_VF;
-            (*td_data_virt).link_ptr = (td_status_phys as u32) | TD_LINK_VF;
+            (*td_setup_virt).link_ptr = td_data_phys as u32;
+            (*td_data_virt).link_ptr = td_status_phys as u32;
         } else {
             // Status-only TD: toggle=1, 0 bytes, IOC=1
             let status_token = TD_TOKEN_IOC
                 | TD_TOKEN_TOGGLE
-                | (0u32 << TD_TOKEN_MAXPKT_SHIFT)
+                | uhci_len_field(0)
                 | ((device_addr as u32 & 0x7F) << TD_TOKEN_DEVADDR_SHIFT)
                 | (0u32 << TD_TOKEN_ENDPT_SHIFT)
                 | 0x69u32; // PID = IN
-            (*td_status_virt).link_ptr = 0;
+            (*td_status_virt).link_ptr = TD_LINK_VF; // end of chain
             (*td_status_virt).ctrl_status = ctrl_base;
             (*td_status_virt).token = status_token;
             (*td_status_virt).buffer = 0;
 
-            (*td_setup_virt).link_ptr = (td_status_phys as u32) | TD_LINK_VF;
+            (*td_setup_virt).link_ptr = td_status_phys as u32;
         }
 
         // Set up QH
@@ -454,28 +461,32 @@ impl UhciController {
         // address from td_setup_phys + offset.
         let status_td_phys = td_status_phys;
 
-        // Point current frame to QH
-        let frame_idx = unsafe { inw(self.io_base + UHCI_FRNUM) } as usize % 1024;
-        let old_frame = core::ptr::read_volatile(self.frame_list.add(frame_idx));
-        core::ptr::write_volatile(
-            self.frame_list.add(frame_idx),
-            (qh_phys as u32 & 0xFFFFFFFE) | TD_LINK_QH,
-        );
-
-        // Wait for completion: poll the status TD
+        // Point *every* frame at the QH: writing only the current frame index
+        // races with the controller (it may already have passed it, leaving a
+        // full 1 s loop before the transfer runs).
+        for i in 0..1024 {
+            core::ptr::write_volatile(
+                self.frame_list.add(i),
+                (qh_phys as u32 & 0xFFFFFFF0) | TD_LINK_QH,
+            );
+        }
+        // Wait for completion: poll the status TD (it carries IOC and is ran
+        // after the data stage). 2 MiB of frame list must not be touched again
+        // until the controller leaves this QH.
         let status_td_virt = phys_to_virt(status_td_phys) as *const UhciTD;
         let mut transferred = 0;
         let mut completed = false;
-        for _ in 0..1_000_000u32 {
-            let token = core::ptr::read_volatile(core::ptr::addr_of!((*status_td_virt).token));
-            if token & TD_TOKEN_ACTIVE == 0 {
+        for _ in 0..50_000_000u32 {
+            // ACTIVE lives in the control/status word, not in the token.
+            let ctrl = core::ptr::read_volatile(core::ptr::addr_of!((*status_td_virt).ctrl_status));
+            if ctrl & TD_TOKEN_ACTIVE == 0 {
+                let actual = ((ctrl & 0x7FF) as usize) + 1;
                 if dir_in && has_data && data_len > 0 {
                     if let Some(buf) = data_buf {
-                        // Data lives in the data TD's own DMA buffer, whose
-                        // physical address was recorded at submission.
+                        let n = actual.min(data_len);
                         let data_buf_ptr = phys_to_virt(data_dma_phys) as *const u8;
-                        core::ptr::copy_nonoverlapping(data_buf_ptr, buf.as_mut_ptr(), data_len);
-                        transferred = data_len;
+                        core::ptr::copy_nonoverlapping(data_buf_ptr, buf.as_mut_ptr(), n);
+                        transferred = n;
                     }
                 }
                 completed = true;
@@ -483,13 +494,20 @@ impl UhciController {
             }
             core::hint::spin_loop();
         }
+        // Terminate every frame again (the frame list is only used for
+        // synchronous control transfers).
+        for i in 0..1024 {
+            core::ptr::write_volatile(self.frame_list.add(i), 0x0000_0001);
+        }
         if !completed {
+            let sc = core::ptr::read_volatile(core::ptr::addr_of!((*td_setup_virt).ctrl_status));
+            let stc = core::ptr::read_volatile(core::ptr::addr_of!((*status_td_virt).ctrl_status));
+            log::warn!(
+                "[UHCI] ctrl timeout req={:02x}/{:02x} setup_ctrl={:08x} status_ctrl={:08x}",
+                setup_data[0], setup_data[1], sc, stc
+            );
             return Err("UHCI: control transfer timeout");
         }
-
-        // Restore frame list
-        core::ptr::write_volatile(self.frame_list.add(frame_idx), old_frame);
-
         Ok(transferred)
     }
 
@@ -553,6 +571,10 @@ impl UhciController {
                 continue;
             }
 
+            log::info!(
+                "[UHCI] desc8 = {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x}",
+                desc8[0], desc8[1], desc8[2], desc8[3], desc8[4], desc8[5], desc8[6], desc8[7]
+            );
             let vid = u16::from_le_bytes([desc8[2], desc8[3]]);
             let pid = u16::from_le_bytes([desc8[4], desc8[5]]);
             let max_pkt0 = desc8[7] as u16;
