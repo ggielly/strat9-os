@@ -181,6 +181,18 @@ if [[ "${NO_VHOST_UPLOAD}" -eq 0 ]]; then
   rm -f "${SSH_ERR}"
   trap - EXIT
   "${SSH_BASE[@]}" -- "${VHOST_SSH_ALIAS}" "mkdir -p -- '${VHOST_REMOTE_PATH}'"
+  # Preflight: avoid half-broken rsync when the remote fs is too small (e.g. ramdisk).
+  LOCAL_KB="$(du -sk build/docs-site | awk '{print $1}')"
+  REMOTE_AVAIL_KB="$("${SSH_BASE[@]}" -- "${VHOST_SSH_ALIAS}" "df -Pk -- '${VHOST_REMOTE_PATH}' | awk 'NR==2{print \$4}'" 2>/dev/null || echo 0)"
+  if [[ "${REMOTE_AVAIL_KB}" =~ ^[0-9]+$ ]] && [[ "${LOCAL_KB}" =~ ^[0-9]+$ ]] && (( REMOTE_AVAIL_KB > 0 )); then
+    # Need headroom for rsync temp files; require build size + 10% (min 20MB).
+    NEED_KB=$(( LOCAL_KB + LOCAL_KB / 10 + 20480 ))
+    if (( REMOTE_AVAIL_KB < NEED_KB )); then
+      echo "Error: not enough space on ${VHOST_SSH_ALIAS}:${VHOST_REMOTE_PATH} (avail=${REMOTE_AVAIL_KB}KB need~=${NEED_KB}KB local=${LOCAL_KB}KB)." >&2
+      echo "Hint: target may be on a small tmpfs; move it to disk and symlink the path, or increase the tmpfs." >&2
+      exit 1
+    fi
+  fi
   rsync -az --delete --checksum \
     -e "${RSYNC_SSH}" \
     "build/docs-site/" \
