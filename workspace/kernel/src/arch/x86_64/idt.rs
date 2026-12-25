@@ -2290,49 +2290,6 @@ extern "x86-interrupt" fn legacy_timer_handler(stack_frame: InterruptStackFrame)
     }
 }
 
-/// Local APIC timer handler (dedicated vector, e.g. 0xD2).
-#[allow(dead_code)] // Retained dedicated LAPIC timer vector handler.
-extern "x86-interrupt" fn lapic_timer_handler(stack_frame: InterruptStackFrame) {
-    // Restore kernel GS if the timer fired while Ring 3 was running.
-    let cs = stack_frame.code_segment.0;
-    let _gs = SwapGsGuard::new((cs & 3) == 3);
-    let cpu = crate::arch::x86_64::percpu::current_cpu_index();
-    // Trace first 10 ticks per CPU unconditionally to confirm timer fires
-    // after Ring-3 entry, then one-per-100 heartbeat to avoid flooding.
-    if crate::debug_cfg::E9_TRACE {
-        unsafe {
-            // Raw pulse only : formatted prints hang the IRQ handler.
-            core::arch::asm!("out 0xe9, al", in("al") b'T', options(nomem, nostack));
-        }
-    }
-
-    // serial_force_println holds FORCE_LOCK (IRQ-disabled spinlock) while writing
-    // to the UART. At 115200 baud each byte takes ~87 µs; a 60-char message is
-    // ~5 ms of IRQs-off time : long enough to miss ticks and corrupt scheduling.
-    // Keep serial output out of the hot IRQ path; use e9 port (µs-range) instead.
-    crate::process::scheduler::timer_tick();
-    if crate::debug_cfg::E9_TRACE {
-        unsafe { core::arch::asm!("mov al, '1'; out 0xe9, al", out("al") _) }
-    };
-    super::apic::eoi();
-    // IMPORTANT:
-    // Do not run `maybe_preempt()` directly from a Ring-3-origin timer IRQ.
-    //
-    // Current scheduler switch path (`do_switch_context` + `ret`) is built for
-    // task context frames, while this function is an `extern "x86-interrupt"`
-    // frame that the compiler expects to unwind with iretq.
-    //
-    // On first user-mode preemption (CPU1), switching away from this frame can
-    // corrupt the interrupt return state and trigger #DF/#TF. Instead, mark a
-    // lock-free resched hint and return through the normal interrupt epilogue.
-    // The scheduler will consume the hint on a safe path.
-    if (cs & 3) == 3 {
-        crate::process::scheduler::request_force_resched_hint(cpu);
-    } else {
-        crate::process::scheduler::maybe_preempt();
-    }
-}
-
 /// PS/2 Mouse IRQ12 handler.
 extern "x86-interrupt" fn mouse_handler(stack_frame: InterruptStackFrame) {
     let _gs = SwapGsGuard::new((stack_frame.code_segment.0 & 3) == 3);

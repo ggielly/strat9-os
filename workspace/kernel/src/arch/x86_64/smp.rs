@@ -524,41 +524,11 @@ fn copy_trampoline(cr3_phys: u64, stack_top_virt: u64) -> Result<(), &'static st
     Ok(())
 }
 
-/// Wait for ICR delivery to complete.
-///
-/// In x2APIC mode, the ICR MSR write is synchronous : the CPU blocks until
-/// the IPI is dispatched, so there is nothing to wait for.  In xAPIC mode,
-/// we poll the delivery-pending bit (ICR_LOW bit 12) until it clears.
-fn wait_delivery() -> bool {
-    // x2APIC: MSR write is synchronous, no pending bit to poll.
-    if apic::is_x2apic_enabled() {
-        return true;
-    }
-
-    const DELIVERY_PENDING: u32 = 1 << 12;
-    for i in 0..1_000_000 {
-        let val = unsafe { apic::read_reg(apic::REG_ICR_LOW) };
-        if val & DELIVERY_PENDING == 0 {
-            return true;
-        }
-        if i > 0 && i % 200_000 == 0 {
-            crate::serial_println!(
-                "[smp] wait_delivery: still pending (iter={}, icr={:#x})",
-                i,
-                val,
-            );
-        }
-        core::hint::spin_loop();
-    }
-    let final_val = unsafe { apic::read_reg(apic::REG_ICR_LOW) };
-    crate::serial_println!("[smp] wait_delivery: TIMEOUT, final icr={:#x}", final_val,);
-    log::warn!("SMP: IPI delivery timeout");
-    false
-}
-
-/// Send an IPI and wait for delivery. Returns `false` if it was not accepted.
+/// Send an IPI; `send_ipi_raw` already waits for the ICR to become idle
+/// (xAPIC) or checks the ESR synchronously (x2APIC). Returns `false` if the
+/// LAPIC did not accept the command.
 fn send_ipi(apic_id: u32, value: u32) -> bool {
-    apic::send_ipi_raw(apic_id, value) && wait_delivery()
+    apic::send_ipi_raw(apic_id, value)
 }
 
 /// Send INIT + SIPI×2 to an AP per Intel SDM Volume 3, Section 10.6.7.1.
@@ -626,13 +596,11 @@ pub fn broadcast_panic_halt() {
     // NMI delivery mode (0b100 << 8), all-excluding-self shorthand (0b11 << 18).
     // Level bit = 0 (reserved for NMI mode per Intel SDM Vol. 3A Table 10-1).
     let icr_low = (0b11 << 18) | (0b100 << 8);
+    // `send_ipi_raw` already waits for ICR idle in xAPIC mode and is
+    // synchronous (with ESR check) in x2APIC mode.
     if !apic::send_ipi_raw(0, icr_low) {
         log::warn!("SMP: panic-halt NMI rejected (ICR busy)");
-        return;
     }
-    // xAPIC: poll the delivery-pending bit so the NMI is actually dispatched.
-    // x2APIC: the MSR write is synchronous and wait_delivery() is a no-op.
-    wait_delivery();
 }
 
 /// Wait at a synchronization barrier until all expected CPUs arrive.
@@ -732,7 +700,11 @@ pub fn init() -> Result<usize, &'static str> {
 
     let mut max_apic_id: usize = 0;
     for i in 0..madt_info.local_apic_count {
-        if let Some(ref entry) = madt_info.local_apics.get(i).and_then(|entry| entry.as_ref()) {
+        if let Some(ref entry) = madt_info
+            .local_apics
+            .get(i)
+            .and_then(|entry| entry.as_ref())
+        {
             let apic_id = entry.apic_id as usize;
             if apic_id >= MAX_APIC_IDS {
                 log::warn!(
@@ -764,7 +736,11 @@ pub fn init() -> Result<usize, &'static str> {
     let mut expected: usize = 1;
 
     for i in 0..madt_info.local_apic_count {
-        let Some(ref entry) = madt_info.local_apics.get(i).and_then(|entry| entry.as_ref()) else {
+        let Some(ref entry) = madt_info
+            .local_apics
+            .get(i)
+            .and_then(|entry| entry.as_ref())
+        else {
             continue;
         };
 
@@ -1089,9 +1065,14 @@ pub extern "C" fn smp_main() -> ! {
     crate::arch::x86_64::syscall::init();
     crate::arch::x86_64::init_cpu_extensions();
 
-    // Verify XCR0 was programmed correctly on this AP.
-    if crate::arch::x86_64::cpuid::host_uses_xsave() {
-        let expected = crate::arch::x86_64::cpuid::host_default_xcr0_fast();
+    // Verify XCR0 was programmed correctly on this AP using this CPU's own
+    // capabilities (the cached `host_*` helpers describe the BSP).
+    let local = crate::arch::x86_64::cpuid::detect_local();
+    if local
+        .features
+        .contains(crate::arch::x86_64::cpuid::CpuFeatures::XSAVE)
+    {
+        let expected = crate::arch::x86_64::cpuid::default_xcr0_for(&local);
         let actual = crate::arch::x86_64::xgetbv(0);
         if actual != expected {
             crate::serial_force_println!(

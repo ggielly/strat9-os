@@ -24,20 +24,35 @@
 
 use super::{CurrentRuntime, SchedClassRq};
 use crate::process::task::Task;
-use alloc::{collections::BTreeMap, sync::Arc};
+use alloc::sync::Arc;
+use intrusive_collections::{intrusive_adapter, KeyAdapter, RBTree, RBTreeLink};
+
+intrusive_adapter!(IdleTaskAdapter = Arc<Task>: Task { idle_link: RBTreeLink });
+
+impl<'a> KeyAdapter<'a> for IdleTaskAdapter {
+    type Key = u64;
+
+    fn get_key(&self, task: &'a Task) -> Self::Key {
+        task.id.as_u64()
+    }
+}
 
 pub struct IdleClassRq {
-    /// Idle tasks keyed by `TaskId` (ascending).  A CPU can hold more than one
-    /// idle task (e.g. re-created during scheduler reinit); an `Option` would
-    /// silently drop the previous one from the accounting.
-    idle_tasks: BTreeMap<u64, Arc<Task>>,
+    /// Idle tasks keyed by `TaskId` (ascending) via an intrusive RB-tree.
+    /// A CPU can hold more than one idle task (e.g. re-created during
+    /// scheduler reinit); an `Option` would silently drop the previous one
+    /// from the accounting. Intrusive storage avoids heap allocation while
+    /// the scheduler lock is held.
+    idle_tasks: RBTree<IdleTaskAdapter>,
+    runnable_count: usize,
 }
 
 impl IdleClassRq {
     /// Creates a new instance.
     pub fn new() -> Self {
         Self {
-            idle_tasks: BTreeMap::new(),
+            idle_tasks: RBTree::new(IdleTaskAdapter::new()),
+            runnable_count: 0,
         }
     }
 }
@@ -46,13 +61,18 @@ impl SchedClassRq for IdleClassRq {
     /// Performs the enqueue operation.
     fn enqueue(&mut self, task: Arc<Task>) {
         if let super::SchedPolicy::Idle = task.sched_policy() {
-            self.idle_tasks.insert(task.id.as_u64(), task);
+            let id = task.id.as_u64();
+            if self.idle_tasks.find(&id).get().is_some() {
+                return;
+            }
+            let _ = self.idle_tasks.insert(task);
+            self.runnable_count += 1;
         }
     }
 
     /// Performs the len operation.
     fn len(&self) -> usize {
-        self.idle_tasks.len()
+        self.runnable_count
     }
 
     /// Performs the pick next operation.
@@ -61,7 +81,11 @@ impl SchedClassRq for IdleClassRq {
         // Remove the entry: a task returned by pick_next is owned by the
         // caller (`current_task`) until it is re-enqueued. Leaving it here
         // would break the "exactly one container owns a task" invariant.
-        self.idle_tasks.pop_first().map(|(_, task)| task)
+        let task = self.idle_tasks.front_mut().remove();
+        if task.is_some() {
+            self.runnable_count = self.runnable_count.saturating_sub(1);
+        }
+        task
     }
 
     /// Updates current.
@@ -71,6 +95,14 @@ impl SchedClassRq for IdleClassRq {
 
     /// Performs the remove operation.
     fn remove(&mut self, task_id: crate::process::TaskId) -> bool {
-        self.idle_tasks.remove(&task_id.as_u64()).is_some()
+        let removed = self
+            .idle_tasks
+            .find_mut(&task_id.as_u64())
+            .remove()
+            .is_some();
+        if removed {
+            self.runnable_count = self.runnable_count.saturating_sub(1);
+        }
+        removed
     }
 }

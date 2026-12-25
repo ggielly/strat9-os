@@ -23,10 +23,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use super::{CurrentRuntime, SchedClassRq};
-use crate::arch::timer::NS_PER_TICK;
-use crate::process::task::Task;
-use alloc::{collections::BTreeMap, sync::Arc};
+use crate::{arch::timer::NS_PER_TICK, process::task::Task};
+use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
+use intrusive_collections::{intrusive_adapter, KeyAdapter, RBTree, RBTreeLink};
 
 const WEIGHT_0: u64 = 1024;
 
@@ -91,48 +91,55 @@ fn effective_weight(task: &Task, nice: super::nice::Nice) -> u64 {
 
 /// Per-CPU run queue for the Completely Fair Scheduler.
 ///
-/// Uses two `BTreeMap`s for O(log n) operations without allocation on the
-/// fast paths (`pick_next`, `remove`):
+/// Uses two intrusive RB-trees (zero heap allocation while the scheduler lock
+/// is held) for O(log n) operations:
 ///
-/// - `entities`: primary map keyed by `(vruntime, task_id)` : the minimum
+/// - `entities`: primary tree keyed by `(vruntime, task_id)` : the minimum
 ///   entry is always the next task to schedule.
-/// - `by_id`: reverse index mapping `task_id => primary key` : enables O(log n)
-///   removal by task ID in `remove()` without scanning `entities`.
+/// - `by_id`: reverse index keyed by `task_id` : enables O(log n) removal by
+///   task ID in `remove()` without scanning `entities`.
 ///
-/// This replaces the previous `BinaryHeap`-based design which used *lazy
-/// deletion* (O(n) `remove()` scan, phantom entries, generation counters).
-/// The `BTreeMap` approach gives:
-///
-/// | Operation   | Complexity | Allocates?                              |
-/// |-------------|------------|-----------------------------------------|
-/// | `enqueue`   | O(log n)   | yes : 2 BTreeMap nodes (wakeup path)    |
-/// | `pick_next` | O(log n)   | no  : removes 2 nodes                   |
-/// | `remove`    | O(log n)   | no  : removes 2 nodes                   |
-///
-/// No phantom entries means no generation counter, no `prune_stale_head()`,
-/// and no per-entry liveness checks.  The BTreeMap pair is the authoritative
-/// record of which tasks are currently on the run queue.
+/// The tree links live in the `Task` control block (`fair_link`,
+/// `fair_id_link`), mirroring the intrusive RT run queue. Insert and removal
+/// never touch the heap allocator, satisfying the scheduler locking contract.
 pub struct FairClassRq {
-    /// Primary index: `(vruntime, task_id)` => `(Arc<Task>, weight)`.
-    /// Ordered so `pop_first()` yields the task with the smallest vruntime.
-    /// `task_id` is part of the key to ensure uniqueness when two tasks share
-    /// the same vruntime.
-    entities: BTreeMap<(u64, u64), (Arc<Task>, u64)>,
-    /// Reverse index: `task_id` => primary key.
-    /// Allows `remove(task_id)` to locate and delete the `entities` entry in
-    /// O(log n) without scanning the primary map.
-    by_id: BTreeMap<u64, (u64, u64)>,
+    /// Primary index: ordered by `(vruntime, task_id)` so `front()` yields the
+    /// task with the smallest vruntime. `task_id` makes keys unique when two
+    /// tasks share the same vruntime.
+    entities: RBTree<FairEntityAdapter>,
+    /// Reverse index keyed by `task_id` for O(log n) removal by ID.
+    by_id: RBTree<FairIdAdapter>,
     min_vruntime: u64,
     total_weight: u64,
     runnable_count: usize,
+}
+
+intrusive_adapter!(FairEntityAdapter = Arc<Task>: Task { fair_link: RBTreeLink });
+
+impl<'a> KeyAdapter<'a> for FairEntityAdapter {
+    type Key = (u64, u64);
+
+    fn get_key(&self, task: &'a Task) -> Self::Key {
+        (task.vruntime(), task.id.as_u64())
+    }
+}
+
+intrusive_adapter!(FairIdAdapter = Arc<Task>: Task { fair_id_link: RBTreeLink });
+
+impl<'a> KeyAdapter<'a> for FairIdAdapter {
+    type Key = u64;
+
+    fn get_key(&self, task: &'a Task) -> Self::Key {
+        task.id.as_u64()
+    }
 }
 
 impl FairClassRq {
     /// Creates a new instance.
     pub fn new() -> Self {
         Self {
-            entities: BTreeMap::new(),
-            by_id: BTreeMap::new(),
+            entities: RBTree::new(FairEntityAdapter::new()),
+            by_id: RBTree::new(FairIdAdapter::new()),
             min_vruntime: 0,
             total_weight: 0,
             runnable_count: 0,
@@ -168,8 +175,8 @@ impl SchedClassRq for FairClassRq {
     /// Enqueues a task onto the run queue.
     ///
     /// Clamps `vruntime` to `min_vruntime` so waking tasks do not receive an
-    /// unfair head start over tasks that have been waiting.  O(log n);
-    /// allocates two BTreeMap nodes.
+    /// unfair head start over tasks that have been waiting.  O(log n) and
+    /// allocation-free.
     fn enqueue(&mut self, task: Arc<Task>) {
         // The class table may deliberately route a Fair-policy task into the
         // Fair class under a custom policy map. Fall back to nice 0 instead of
@@ -180,7 +187,7 @@ impl SchedClassRq for FairClassRq {
         };
         let task_id = task.id.as_u64();
 
-        if self.by_id.contains_key(&task_id) {
+        if self.by_id.find(&task_id).get().is_some() {
             return;
         }
 
@@ -193,10 +200,10 @@ impl SchedClassRq for FairClassRq {
         task.fair_prepare_enqueue();
         // Reset starvation counter: task just arrived, hasn't waited yet.
         task.fair_wait_ticks.store(0, Ordering::Relaxed);
+        task.fair_rq_weight.store(weight, Ordering::Relaxed);
 
-        let key = (vruntime, task_id);
-        self.entities.insert(key, (task, weight));
-        self.by_id.insert(task_id, key);
+        let _ = self.entities.insert(task.clone());
+        let _ = self.by_id.insert(task);
         self.total_weight += weight;
         self.runnable_count += 1;
     }
@@ -220,10 +227,11 @@ impl SchedClassRq for FairClassRq {
         let mut starved_key: Option<(u64, u64)> = None;
         let mut starved_wait: u64 = 0;
         let mut first_allowed: Option<(u64, u64)> = None;
-        for (&key, (task, _)) in self.entities.iter() {
+        for task in self.entities.iter() {
             if crate::process::scheduler::silo_cpu::task_throttled(task) {
                 continue;
             }
+            let key = (task.vruntime(), task.id.as_u64());
             if first_allowed.is_none() {
                 first_allowed = Some(key);
             }
@@ -241,8 +249,9 @@ impl SchedClassRq for FairClassRq {
             first_allowed?
         };
 
-        let (task, weight) = self.entities.remove(&key)?;
-        self.by_id.remove(&key.1);
+        let task = self.entities.find_mut(&key).remove()?;
+        let _ = self.by_id.find_mut(&key.1).remove();
+        let weight = task.fair_rq_weight.load(Ordering::Relaxed);
         task.fair_mark_dequeued();
         task.fair_wait_ticks.store(0, Ordering::Relaxed);
         self.total_weight = self.total_weight.saturating_sub(weight);
@@ -269,8 +278,8 @@ impl SchedClassRq for FairClassRq {
             let vruntime = task.vruntime().saturating_add(delta_vruntime);
             task.set_vruntime(vruntime);
 
-            // The leftmost entry is O(log n) to peek on a BTreeMap.
-            let leftmost_vruntime = self.entities.keys().next().map(|&(v, _)| v);
+            // The leftmost entry is the tree front.
+            let leftmost_vruntime = self.entities.front().get().map(|t| t.vruntime());
             self.min_vruntime = match leftmost_vruntime {
                 Some(lv) => vruntime.min(lv),
                 None => vruntime,
@@ -301,11 +310,14 @@ impl SchedClassRq for FairClassRq {
     /// Uses the `by_id` reverse index for O(log n) lookup, then removes both
     /// entries.  Allocation-free.  Returns `true` if the task was present.
     fn remove(&mut self, task_id: crate::process::TaskId) -> bool {
-        let Some(key) = self.by_id.remove(&task_id.as_u64()) else {
+        let id = task_id.as_u64();
+        let Some(key) = self.by_id.find(&id).get().map(|task| (task.vruntime(), id)) else {
             return false;
         };
-        if let Some((task, weight)) = self.entities.remove(&key) {
+        if let Some(task) = self.entities.find_mut(&key).remove() {
+            let _ = self.by_id.find_mut(&id).remove();
             task.fair_invalidate_rq_entry();
+            let weight = task.fair_rq_weight.load(Ordering::Relaxed);
             self.total_weight = self.total_weight.saturating_sub(weight);
             self.runnable_count = self.runnable_count.saturating_sub(1);
             true
@@ -322,8 +334,7 @@ impl SchedClassRq for FairClassRq {
     /// Increment `fair_wait_ticks` for every queued task.  Called once per
     /// timer tick from the LOCAL lock handler.
     fn tick_update_wait(&mut self) {
-        for ((_, task_id), (task, _)) in self.entities.iter() {
-            let _ = task_id; // suppress unused warning
+        for task in self.entities.iter() {
             task.fair_wait_ticks.fetch_add(1, Ordering::Relaxed);
         }
     }

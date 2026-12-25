@@ -278,18 +278,21 @@ impl UhciController {
             return false;
         }
 
-        // Port reset
+        // Port reset: UHCI lets software drive PR; QEMU (and real HCs) require
+        // PE to be set by software for a full-speed device. Waiting for the
+        // hardware to raise PE never succeeds.
         self.write_portsc(port, portsc | PORTSC_PR);
-        for _ in 0..10_000u32 {
+        for _ in 0..100_000u32 {
             core::hint::spin_loop();
         }
-        self.write_portsc(port, self.read_portsc(port) & !PORTSC_PR);
-        for _ in 0..10_000u32 {
+        let after = self.read_portsc(port) & !PORTSC_PR;
+        self.write_portsc(port, after | PORTSC_PE);
+        for _ in 0..100_000u32 {
             core::hint::spin_loop();
         }
 
         // Wait for port enable
-        for _ in 0..100_000u32 {
+        for _ in 0..20_000_000u32 {
             portsc = self.read_portsc(port);
             if portsc & PORTSC_PE != 0 {
                 return true;

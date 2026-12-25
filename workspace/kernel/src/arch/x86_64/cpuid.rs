@@ -270,6 +270,14 @@ pub fn host_uses_xsave() -> bool {
     INITIALIZED.load(Ordering::Acquire) && USES_XSAVE.load(Ordering::Acquire)
 }
 
+/// Detect the current CPU's full info, bypassing the BSP-only cache.
+///
+/// Used by per-CPU extension setup (`init_cpu_extensions`) so an AP is
+/// initialised with its own CPUID capabilities rather than the BSP's.
+pub(crate) fn detect_local() -> CpuInfo {
+    detect()
+}
+
 /// Detect CPU features by interrogating CPUID leaves.
 fn detect() -> CpuInfo {
     let cpuid = super::cpuid;
@@ -533,7 +541,7 @@ fn detect() -> CpuInfo {
 /// (x87 + SSE always, plus AVX / AVX-512 states when the CPU announces
 /// them AND the hardware supports the required XCR0 bits).
 /// Shared by `init()` (pre-lock computation) and `host()`.
-fn default_xcr0_for(info: &CpuInfo) -> u64 {
+pub(crate) fn default_xcr0_for(info: &CpuInfo) -> u64 {
     const SSE_BASE: u64 = XCR0_X87 | XCR0_SSE;
     const AVX_STATE: u64 = SSE_BASE | XCR0_AVX;
     const AVX512_STATE: u64 = AVX_STATE | XCR0_OPMASK | XCR0_ZMM_HI256 | XCR0_HI16_ZMM;

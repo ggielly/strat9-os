@@ -102,34 +102,7 @@ use spin::RwLock as SpinRwLock;
 ///
 /// `alltasks` may retain a reference for all states except Reaped, but must
 /// **never** be used to determine schedulability.  The source of truth is the
-/// `SchedState` and its owning container.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SchedState {
-    /// Task constructed but not yet visible to the scheduler.
-    New,
-    /// Enqueued on `cpu`'s local run queue, awaiting selection.
-    Runnable { cpu: usize },
-    /// Currently executing on `cpu`.
-    Running { cpu: usize },
-    /// Waiting for an event; entry must exist in `BLOCKED_TASKS`.
-    Blocked,
-    /// Exited; waiting to be reaped by parent's `waitpid`.
-    Zombie,
-    /// Fully removed from all scheduler and identity structures.
-    Reaped,
-}
-
-impl SchedState {
-    /// Returns `true` if the task is in a scheduling-eligible state.
-    #[inline]
-    pub fn is_runnable_like(self) -> bool {
-        matches!(
-            self,
-            SchedState::Runnable { .. } | SchedState::Running { .. }
-        )
-    }
-}
-
+/// task state (`TaskState`) and its owning container.
 // ---------------------------------------------------------------------------
 // Lockdep debug instrumentation
 // ---------------------------------------------------------------------------
@@ -1064,7 +1037,7 @@ pub(crate) static LOCAL_SCHEDULERS: [SpinLock<Option<SchedulerCpu>>;
 /// `SCHED_IDENTITY` (write), and **before** `LOCAL_SCHEDULERS[cpu]`.
 /// It is **never** acquired from a path that already holds a LOCAL lock.
 ///
-/// A task appears here if and only if its `SchedState` is `Blocked`.
+/// A task appears here if and only if its task state is `Blocked`.
 pub(crate) static BLOCKED_TASKS: SpinLock<BTreeMap<TaskId, Arc<Task>>> =
     SpinLock::new(BTreeMap::new());
 
