@@ -34,6 +34,7 @@ use lucarne_theme::{
 
 use super::{App, AppAction, AppEnv, KeyEvent, WinKind};
 use crate::{desktop::Canvas, vfs};
+use vasistas_protocol::{CURSOR_SHAPE_GRAB, CURSOR_SHAPE_GRABBING};
 
 /// Maximum image file size read from the VFS (4 MiB).
 const MAX_IMAGE_FILE: usize = 4 * 1024 * 1024;
@@ -751,6 +752,19 @@ impl App for ImageViewer {
         }
         self.paint_viewport(canvas, content, lay);
         self.paint_status(canvas, content, lay);
+    }
+
+    fn cursor_at(&self, local_x: i32, local_y: i32, env: &AppEnv) -> Option<u32> {
+        if self.drag.is_some() {
+            return Some(CURSOR_SHAPE_GRABBING);
+        }
+        if self.image.is_some() {
+            let lay = layout(env.content.w, env.content.h);
+            if contains(lay.inner, local_x, local_y) {
+                return Some(CURSOR_SHAPE_GRAB);
+            }
+        }
+        None
     }
 
     fn pointer_press(

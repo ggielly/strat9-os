@@ -23,6 +23,8 @@
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
 
+use super::{App, AppAction, AppEnv, ColumnPress, ColumnState, KeyEvent, WinKind};
+use crate::{desktop::Canvas, vfs};
 use lucarne_core::{
     columns, path,
     procfs::format_bytes,
@@ -33,9 +35,6 @@ use lucarne_theme::{
     win95,
 };
 use vasistas_protocol::CURSOR_SHAPE_RESIZE_H;
-
-use super::{App, AppAction, AppEnv, ColumnState, KeyEvent, WinKind};
-use crate::{desktop::Canvas, vfs};
 
 const MOUNTS: [&str; 7] = ["/", "/ram", "/initfs", "/proc", "/dev", "/net", "/srv"];
 const ROW_H: u32 = 18;
@@ -50,7 +49,7 @@ pub fn new() -> Box<dyn App> {
         rows: load_rows(),
         selected: Some(0),
         scroll: 0,
-        cols: ColumnState::new(),
+        cols: ColumnState::with_key("disks"),
     })
 }
 
@@ -84,6 +83,21 @@ fn hit(r: Rect, x: i32, y: i32) -> bool {
 
 fn make_rect(x: i32, y: i32, w: u32, h: u32) -> Rect {
     Rect { x, y, w, h }
+}
+fn intersect(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.max(b.x) as i64;
+    let y0 = a.y.max(b.y) as i64;
+    let x1 = (a.x as i64 + a.w as i64).min(b.x as i64 + b.w as i64);
+    let y1 = (a.y as i64 + a.h as i64).min(b.y as i64 + b.h as i64);
+    if x1 <= x0 || y1 <= y0 {
+        return make_rect(0, 0, 0, 0);
+    }
+    Rect {
+        x: x0 as i32,
+        y: y0 as i32,
+        w: (x1 - x0) as u32,
+        h: (y1 - y0) as u32,
+    }
 }
 
 fn layout(content: Rect) -> Layout {
@@ -146,8 +160,7 @@ fn visible_rows(table: Rect) -> usize {
     ((rows_rect(table).h / ROW_H) as usize).max(1)
 }
 
-fn scrollbar_rect(table: Rect, count: usize, visible: usize) -> Option<Rect> {
-    let rows = rows_rect(table);
+fn bar_rect(rows: Rect, count: usize, visible: usize) -> Option<Rect> {
     if count <= visible || rows.h < 32 {
         return None;
     }
@@ -159,19 +172,53 @@ fn scrollbar_rect(table: Rect, count: usize, visible: usize) -> Option<Rect> {
     ))
 }
 
-fn table_column_widths(
-    table: Rect,
-    count: usize,
+struct TableView {
+    col_w: u32,
+    widths: [u32; 4],
+    rows: Rect,
+    bar: Option<Rect>,
+    hscroll: Option<Rect>,
     visible: usize,
-    cols: &ColumnState,
-) -> (u32, [u32; 4]) {
-    let bar = scrollbar_rect(table, count, visible);
-    let col_w = table
+}
+
+fn table_view(table: Rect, count: usize, cols: &ColumnState) -> TableView {
+    let full_rows = rows_rect(table);
+    let mut rows = full_rows;
+    let mut visible = ((rows.h / ROW_H) as usize).max(1);
+    let mut bar = bar_rect(rows, count, visible);
+    let mut col_w = table
         .w
         .saturating_sub(4 + if bar.is_some() { SCROLL_W } else { 0 });
     let mut widths = [0u32; 4];
     cols.fitted_into(col_w, &COLUMN_WEIGHTS, columns::MIN_COLUMN_W, &mut widths);
-    (col_w, widths)
+    let mut content_w = columns::content_width(&widths);
+    let mut hscroll = None;
+    if content_w > col_w && full_rows.h > ROW_H {
+        rows = make_rect(full_rows.x, full_rows.y, full_rows.w, full_rows.h - ROW_H);
+        visible = ((rows.h / ROW_H) as usize).max(1);
+        bar = bar_rect(rows, count, visible);
+        col_w = table
+            .w
+            .saturating_sub(4 + if bar.is_some() { SCROLL_W } else { 0 });
+        cols.fitted_into(col_w, &COLUMN_WEIGHTS, columns::MIN_COLUMN_W, &mut widths);
+        content_w = columns::content_width(&widths);
+        if content_w > col_w {
+            hscroll = Some(make_rect(
+                table.x + 2,
+                table.y + table.h as i32 - ROW_H as i32,
+                col_w,
+                ROW_H,
+            ));
+        }
+    }
+    TableView {
+        col_w,
+        widths,
+        rows,
+        bar,
+        hscroll,
+        visible,
+    }
 }
 
 fn table_header(table: Rect, col_w: u32) -> Rect {
@@ -333,6 +380,34 @@ fn effective_selection(selected: Option<usize>, count: usize) -> Option<usize> {
 }
 
 impl DisksApp {
+    fn autofit_width(&self, divider: usize) -> u32 {
+        let labels = ["Mount", "Status", "Entries", "Bytes"];
+        let mut max_px = win95::text_width(labels.get(divider).copied().unwrap_or(""));
+        for v in self.rows.iter().take(1024) {
+            let px = match divider {
+                0 => 4u32.saturating_add(win95::text_width(v.mount)),
+                1 => 4u32.saturating_add(win95::text_width(&v.status)),
+                2 => {
+                    let ent = v
+                        .entries
+                        .map(|n| format!("{}", n))
+                        .unwrap_or_else(|| String::from("-"));
+                    4u32.saturating_add(win95::text_width(&ent))
+                }
+                3 => {
+                    let bytes = v
+                        .bytes
+                        .map(format_bytes)
+                        .unwrap_or_else(|| String::from("n/a"));
+                    4u32.saturating_add(win95::text_width(&bytes))
+                }
+                _ => 0,
+            };
+            max_px = max_px.max(px);
+        }
+        columns::auto_fit_width(max_px, 12, columns::MIN_COLUMN_W, columns::MAX_COLUMN_W)
+    }
+
     fn clamp_state(&mut self, content: Rect) {
         let count = self.rows.len();
         let lay = layout(content);
@@ -363,60 +438,71 @@ impl App for DisksApp {
         win95::paint_list_row(canvas, lay.table, false, false, true);
         win95::paint_frame(canvas, lay.table, pal, FrameStyle::SunkenBox);
         let count = self.rows.len();
-        let visible = visible_rows(lay.table);
+        let view = table_view(lay.table, count, &self.cols);
+        let visible = view.visible;
         let sel = effective_selection(self.selected, count);
         let scroll = clamp_scroll(self.scroll, sel, visible, count);
-        let bar = scrollbar_rect(lay.table, count, visible);
-        let rows = rows_rect(lay.table);
-        let (col_w, widths) = table_column_widths(lay.table, count, visible, &self.cols);
+        let bar = view.bar;
+        let rows = view.rows;
+        let col_w = view.col_w;
+        let widths = view.widths;
+        let content_w = columns::content_width(&widths);
+        let scroll_x = self
+            .cols
+            .scroll_x()
+            .min(columns::max_scroll_content(content_w, col_w)) as i32;
         let mount_w = widths[0];
         let status_w = widths[1];
         let entries_w = widths[2];
         let bytes_w = widths[3];
-        let hx = lay.table.x + 2;
-        let hy = lay.table.y + 2;
-        win95::paint_header_cell(
+        let header = table_header(lay.table, col_w);
+        let hx = header.x;
+        let hy = header.y;
+        win95::paint_header_cell_clipped(
             canvas,
-            make_rect(hx, hy, mount_w, HEADER_H - 2),
+            make_rect(hx - scroll_x, hy, mount_w, HEADER_H - 2),
+            header,
             "Mount",
             false,
         );
-        win95::paint_header_cell(
+        win95::paint_header_cell_clipped(
             canvas,
-            make_rect(hx + mount_w as i32, hy, status_w, HEADER_H - 2),
+            make_rect(hx + mount_w as i32 - scroll_x, hy, status_w, HEADER_H - 2),
+            header,
             "Status",
             false,
         );
-        win95::paint_header_cell(
+        win95::paint_header_cell_clipped(
             canvas,
             make_rect(
-                hx + (mount_w + status_w) as i32,
+                hx + (mount_w + status_w) as i32 - scroll_x,
                 hy,
                 entries_w,
                 HEADER_H - 2,
             ),
+            header,
             "Entries",
             true,
         );
-        win95::paint_header_cell(
+        win95::paint_header_cell_clipped(
             canvas,
             make_rect(
-                hx + (mount_w + status_w + entries_w) as i32,
+                hx + (mount_w + status_w + entries_w) as i32 - scroll_x,
                 hy,
                 bytes_w,
                 HEADER_H - 2,
             ),
+            header,
             "Bytes",
             true,
         );
-        let header = table_header(lay.table, col_w);
         let mut div_x = hx as i64;
         for (i, &w) in widths.iter().enumerate().take(3) {
             div_x += w as i64;
             win95::paint_header_divider(
                 canvas,
                 header,
-                div_x as i32,
+                div_x as i32 - scroll_x,
                 self.cols.highlighted() == Some(i),
             );
         }
@@ -431,6 +517,7 @@ impl App for DisksApp {
                 rows,
             );
         } else {
+            let row_clip = make_rect(rows.x + 2, rows.y, col_w, rows.h);
             for row in 0..visible {
                 let idx = scroll + row;
                 let Some(v) = self.rows.get(idx) else {
@@ -448,12 +535,24 @@ impl App for DisksApp {
                 } else {
                     win95::WINDOW_TEXT
                 };
-                let c_mount = make_rect(row_rect.x + 4, ry, mount_w.saturating_sub(4), ROW_H);
-                win95::draw_text_aa(canvas, c_mount.x, ry + 1, v.mount, color, c_mount);
-                let c_status = make_rect(row_rect.x + mount_w as i32, ry, status_w, ROW_H);
-                win95::draw_text_aa(canvas, c_status.x + 4, ry + 1, &v.status, color, c_status);
+                let c_mount = make_rect(
+                    row_rect.x + 4 - scroll_x,
+                    ry,
+                    mount_w.saturating_sub(4),
+                    ROW_H,
+                );
+                let clip = intersect(c_mount, row_clip);
+                if clip.w > 0 {
+                    win95::draw_text_aa(canvas, c_mount.x, ry + 1, v.mount, color, clip);
+                }
+                let c_status =
+                    make_rect(row_rect.x + mount_w as i32 - scroll_x, ry, status_w, ROW_H);
+                let clip = intersect(c_status, row_clip);
+                if clip.w > 0 {
+                    win95::draw_text_aa(canvas, c_status.x + 4, ry + 1, &v.status, color, clip);
+                }
                 let c_ent = make_rect(
-                    row_rect.x + (mount_w + status_w) as i32,
+                    row_rect.x + (mount_w + status_w) as i32 - scroll_x,
                     ry,
                     entries_w,
                     ROW_H,
@@ -462,17 +561,20 @@ impl App for DisksApp {
                     .entries
                     .map(|n| format!("{}", n))
                     .unwrap_or_else(|| String::from("-"));
-                let ent_w = win95::text_width(&ent) as i32;
-                win95::draw_text_aa(
-                    canvas,
-                    c_ent.x + c_ent.w as i32 - ent_w - 4,
-                    ry + 1,
-                    &ent,
-                    color,
-                    c_ent,
-                );
+                let clip = intersect(c_ent, row_clip);
+                if clip.w > 0 {
+                    let ent_w = win95::text_width(&ent) as i32;
+                    win95::draw_text_aa(
+                        canvas,
+                        c_ent.x + c_ent.w as i32 - ent_w - 4,
+                        ry + 1,
+                        &ent,
+                        color,
+                        clip,
+                    );
+                }
                 let c_bytes = make_rect(
-                    row_rect.x + (mount_w + status_w + entries_w) as i32,
+                    row_rect.x + (mount_w + status_w + entries_w) as i32 - scroll_x,
                     ry,
                     bytes_w,
                     ROW_H,
@@ -481,15 +583,18 @@ impl App for DisksApp {
                     .bytes
                     .map(format_bytes)
                     .unwrap_or_else(|| String::from("n/a"));
-                let b_w = win95::text_width(&bytes) as i32;
-                win95::draw_text_aa(
-                    canvas,
-                    c_bytes.x + c_bytes.w as i32 - b_w - 4,
-                    ry + 1,
-                    &bytes,
-                    color,
-                    c_bytes,
-                );
+                let clip = intersect(c_bytes, row_clip);
+                if clip.w > 0 {
+                    let b_w = win95::text_width(&bytes) as i32;
+                    win95::draw_text_aa(
+                        canvas,
+                        c_bytes.x + c_bytes.w as i32 - b_w - 4,
+                        ry + 1,
+                        &bytes,
+                        color,
+                        clip,
+                    );
+                }
             }
             if let Some(track) = bar {
                 win95::paint_scrollbar(
@@ -502,6 +607,25 @@ impl App for DisksApp {
                     visible as i32,
                 );
             }
+        }
+        if let Some(i) = self.cols.highlighted() {
+            let mut edge = hx as i64;
+            for w in widths.iter().take(i + 1) {
+                edge += *w as i64;
+            }
+            let guide_clip = make_rect(rows.x + 2, rows.y, col_w, rows.h);
+            win95::paint_column_guide(canvas, guide_clip, edge as i32 - scroll_x, win95::SELECTION);
+        }
+        if let Some(hs) = view.hscroll {
+            win95::paint_scrollbar_h(
+                canvas,
+                hs,
+                pal,
+                scroll_x,
+                0,
+                content_w.min(i32::MAX as u32) as i32,
+                col_w.min(i32::MAX as u32) as i32,
+            );
         }
 
         win95::paint_list_row(canvas, lay.details, false, false, true);
@@ -603,20 +727,41 @@ impl App for DisksApp {
             return true;
         }
         let count = self.rows.len();
-        let visible = visible_rows(lay.table);
+        let view = table_view(lay.table, count, &self.cols);
+        let visible = view.visible;
         let sel = effective_selection(self.selected, count);
-        {
-            let (col_w, _) = table_column_widths(lay.table, count, visible, &self.cols);
-            let header = table_header(lay.table, col_w);
-            if hit(header, x, y)
-                && self
-                    .cols
-                    .press(col_w, &COLUMN_WEIGHTS, columns::MIN_COLUMN_W, header.x, x)
-            {
-                return true;
+        let col_w0 = view.col_w;
+        let header0 = table_header(lay.table, col_w0);
+        let content_w0 = columns::content_width(&view.widths);
+        let scroll_x0 = self
+            .cols
+            .scroll_x()
+            .min(columns::max_scroll_content(content_w0, col_w0)) as i32;
+        if hit(header0, x, y) || hit(view.rows, x, y) {
+            match self.cols.press(
+                col_w0,
+                &COLUMN_WEIGHTS,
+                columns::MIN_COLUMN_W,
+                header0.x - scroll_x0,
+                x,
+                env.now_ns,
+            ) {
+                ColumnPress::None => {}
+                ColumnPress::Drag(_) => return true,
+                ColumnPress::AutoFit(i) => {
+                    let w = self.autofit_width(i);
+                    self.cols
+                        .set_width(i, w, col_w0, &COLUMN_WEIGHTS, columns::MIN_COLUMN_W);
+                    return true;
+                }
             }
         }
-        if let Some(track) = scrollbar_rect(lay.table, count, visible) {
+        if let Some(track) = view.hscroll {
+            if hit(track, x, y) {
+                return self.cols.hbar_press(track, x, content_w0, col_w0);
+            }
+        }
+        if let Some(track) = view.bar {
             if hit(track, x, y) {
                 let next = click_scrollbar(
                     track,
@@ -632,7 +777,7 @@ impl App for DisksApp {
                 return false;
             }
         }
-        let rows = rows_rect(lay.table);
+        let rows = view.rows;
         if hit(rows, x, y) && count > 0 {
             let ry = y - rows.y;
             if ry >= 0 {
@@ -659,21 +804,33 @@ impl App for DisksApp {
         let y = env.content.y + local_y;
         let lay = layout(env.content);
         let count = self.rows.len();
-        let visible = visible_rows(lay.table);
-        let (col_w, _) = table_column_widths(lay.table, count, visible, &self.cols);
+        let view = table_view(lay.table, count, &self.cols);
+        let col_w = view.col_w;
         let header = table_header(lay.table, col_w);
         if self.cols.dragging() {
             return self
                 .cols
                 .motion(col_w, &COLUMN_WEIGHTS, columns::MIN_COLUMN_W, x);
         }
+        if self.cols.hbar_dragging() {
+            if let Some(track) = view.hscroll {
+                let content_w = columns::content_width(&view.widths);
+                return self.cols.hbar_motion(track, x, content_w, col_w);
+            }
+            return false;
+        }
+        let content_w = columns::content_width(&view.widths);
+        let scroll_x = self
+            .cols
+            .scroll_x()
+            .min(columns::max_scroll_content(content_w, col_w)) as i32;
         self.cols.hover_update(
             col_w,
             &COLUMN_WEIGHTS,
             columns::MIN_COLUMN_W,
-            header.x,
+            header.x - scroll_x,
             x,
-            hit(header, x, y),
+            hit(header, x, y) || hit(view.rows, x, y),
         )
     }
 
@@ -685,25 +842,39 @@ impl App for DisksApp {
         _env: &AppEnv,
         _out: &mut Vec<AppAction>,
     ) -> bool {
-        self.cols.release()
+        let ended = self.cols.release();
+        if ended {
+            self.cols.save_widths();
+        }
+        ended
     }
 
     fn cursor_at(&self, local_x: i32, local_y: i32, env: &AppEnv) -> Option<u32> {
-        if self.cols.dragging() {
+        if self.cols.dragging() || self.cols.hbar_dragging() {
             return Some(CURSOR_SHAPE_RESIZE_H);
         }
         let x = env.content.x + local_x;
         let y = env.content.y + local_y;
         let lay = layout(env.content);
         let count = self.rows.len();
-        let visible = visible_rows(lay.table);
-        let (col_w, widths) = table_column_widths(lay.table, count, visible, &self.cols);
+        let view = table_view(lay.table, count, &self.cols);
+        let col_w = view.col_w;
         let header = table_header(lay.table, col_w);
-        if !hit(header, x, y) {
+        if !(hit(header, x, y) || hit(view.rows, x, y)) {
             return None;
         }
-        columns::hit_divider(&widths, header.x, x, columns::COLUMN_GRIP_TOLERANCE)
-            .map(|_| CURSOR_SHAPE_RESIZE_H)
+        let content_w = columns::content_width(&view.widths);
+        let scroll_x = self
+            .cols
+            .scroll_x()
+            .min(columns::max_scroll_content(content_w, col_w)) as i32;
+        columns::hit_divider(
+            &view.widths,
+            header.x - scroll_x,
+            x,
+            columns::COLUMN_GRIP_TOLERANCE,
+        )
+        .map(|_| CURSOR_SHAPE_RESIZE_H)
     }
 
     fn pointer_axis(
@@ -719,7 +890,13 @@ impl App for DisksApp {
         }
         let lay = layout(env.content);
         let count = self.rows.len();
-        let visible = visible_rows(lay.table);
+        let view = table_view(lay.table, count, &self.cols);
+        if env.shift {
+            let content_w = columns::content_width(&view.widths);
+            let dx = if delta > 0 { -32 } else { 32 };
+            return self.cols.scroll_by(dx, content_w, view.col_w);
+        }
+        let visible = view.visible;
         let sel = effective_selection(self.selected, count);
         let cur = clamp_scroll(self.scroll, sel, visible, count);
         let next = if delta > 0 {
@@ -745,7 +922,8 @@ impl App for DisksApp {
             return false;
         }
         let lay = layout(env.content);
-        let visible = visible_rows(lay.table);
+        let view = table_view(lay.table, count, &self.cols);
+        let visible = view.visible;
         let sel = effective_selection(self.selected, count);
         let next = match key.code {
             0x150 => move_selection(sel, count, 1),

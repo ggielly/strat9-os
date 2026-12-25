@@ -27,15 +27,14 @@
 
 use alloc::{boxed::Box, format, vec::Vec};
 
+use super::{App, AppAction, AppEnv, ColumnPress, ColumnState, KeyEvent, TrashItem, WinKind};
+use crate::desktop::Canvas;
 use lucarne_core::{columns, path, procfs, selection};
 use lucarne_theme::{
     serenity::{FrameStyle, Rect as ThemeRect},
     win95::{self, WindowIcon},
 };
 use vasistas_protocol::CURSOR_SHAPE_RESIZE_H;
-
-use super::{App, AppAction, AppEnv, ColumnState, KeyEvent, TrashItem, WinKind};
-use crate::desktop::Canvas;
 
 const DOUBLE_CLICK_NS: u64 = 500_000_000;
 const WHEEL_ROWS: usize = 3;
@@ -46,6 +45,7 @@ const ROW_H: i32 = 20;
 const DETAILS_H: i32 = 42;
 const STATUS_H: i32 = 22;
 const SCROLLBAR_W: i32 = 16;
+const HSCROLL_H: i32 = 16;
 const GAP: i32 = 4;
 
 const TOOLBAR_BUTTONS: usize = 3;
@@ -76,6 +76,21 @@ fn offset_rect(origin: ThemeRect, r: ThemeRect) -> ThemeRect {
     }
 }
 
+fn intersect(a: ThemeRect, b: ThemeRect) -> ThemeRect {
+    let x0 = a.x.max(b.x) as i64;
+    let y0 = a.y.max(b.y) as i64;
+    let x1 = (a.x as i64 + a.w as i64).min(b.x as i64 + b.w as i64);
+    let y1 = (a.y as i64 + a.h as i64).min(b.y as i64 + b.h as i64);
+    if x1 <= x0 || y1 <= y0 {
+        return make_rect(0, 0, 0, 0);
+    }
+    ThemeRect {
+        x: x0 as i32,
+        y: y0 as i32,
+        w: (x1 - x0) as u32,
+        h: (y1 - y0) as u32,
+    }
+}
 fn inset(r: ThemeRect, dx: u32, dy: u32) -> ThemeRect {
     ThemeRect {
         x: r.x.saturating_add(dx as i32),
@@ -101,6 +116,7 @@ struct Layout {
     header: ThemeRect,
     list: ThemeRect,
     scrollbar: ThemeRect,
+    hscroll: Option<ThemeRect>,
     columns: [ThemeRect; 3],
     details: ThemeRect,
     status: ThemeRect,
@@ -124,12 +140,8 @@ impl Layout {
         let list_y = TOOLBAR_H + HEADER_H;
         let status_y = h - STATUS_H;
         let details_y = status_y - DETAILS_H;
-        let list_h = (details_y - list_y).max(0);
+        let full_list_h = (details_y - list_y).max(0);
         let list_w = (w - 2 * GAP - SCROLLBAR_W).max(0);
-        let list = make_rect(GAP, list_y, list_w, list_h);
-        let scrollbar = make_rect(GAP + list_w, list_y, SCROLLBAR_W, list_h);
-        let header = make_rect(GAP, TOOLBAR_H, (w - 2 * GAP).max(0), HEADER_H);
-
         let mut widths = [0u32; 3];
         cols.fitted_into(
             list_w as u32,
@@ -137,6 +149,18 @@ impl Layout {
             columns::MIN_COLUMN_W,
             &mut widths,
         );
+        let content_w = columns::content_width(&widths);
+        let hscroll_on = content_w > list_w as u32 && list_w > 0 && full_list_h > HSCROLL_H;
+        let list_h = full_list_h - if hscroll_on { HSCROLL_H } else { 0 };
+        let list = make_rect(GAP, list_y, list_w, list_h);
+        let scrollbar = make_rect(GAP + list_w, list_y, SCROLLBAR_W, list_h);
+        let hscroll = if hscroll_on {
+            Some(make_rect(GAP, list_y + list_h, list_w, HSCROLL_H))
+        } else {
+            None
+        };
+        let header = make_rect(GAP, TOOLBAR_H, (w - 2 * GAP).max(0), HEADER_H);
+
         let name_w = widths[0] as i32;
         let path_w = widths[1] as i32;
         let size_w = widths[2] as i32;
@@ -158,6 +182,7 @@ impl Layout {
             header,
             list,
             scrollbar,
+            hscroll,
             columns,
             details,
             status,
@@ -240,8 +265,40 @@ pub fn new() -> Box<dyn App> {
         confirm_empty: false,
         last_click_index: None,
         last_click_ns: 0,
-        cols: ColumnState::new(),
+        cols: ColumnState::with_key("recycle"),
     })
+}
+
+impl RecycleApp {
+    fn layout_widths(layout: &Layout) -> [u32; 3] {
+        [
+            layout.columns[0].w,
+            layout.columns[1].w,
+            layout.columns[2].w,
+        ]
+    }
+
+    fn effective_scroll(&self, layout: &Layout) -> i32 {
+        let widths = Self::layout_widths(layout);
+        let content_w = columns::content_width(&widths);
+        let max = columns::max_scroll_content(content_w, layout.list.w as u32);
+        self.cols.scroll_x().min(max) as i32
+    }
+
+    fn autofit_width(&self, divider: usize, env: &AppEnv) -> u32 {
+        let labels = ["Name", "Original Path", "Size"];
+        let mut max_px = win95::text_width(labels.get(divider).copied().unwrap_or(""));
+        for item in env.trash.iter().take(1024) {
+            let px = match divider {
+                0 => 24u32.saturating_add(win95::text_width(&item.name)),
+                1 => 4u32.saturating_add(win95::text_width(&item.orig_path)),
+                2 => 4u32.saturating_add(win95::text_width(&procfs::format_bytes(item.size))),
+                _ => 0,
+            };
+            max_px = max_px.max(px);
+        }
+        columns::auto_fit_width(max_px, 12, columns::MIN_COLUMN_W, columns::MAX_COLUMN_W)
+    }
 }
 
 impl RecycleApp {
@@ -349,6 +406,7 @@ impl RecycleApp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn paint_row(
         &self,
         canvas: &mut Canvas,
@@ -358,16 +416,21 @@ impl RecycleApp {
         item: &TrashItem,
         index: usize,
         selected: Option<usize>,
+        scroll_x: i32,
     ) {
         let row = offset_rect(content, row_local);
         let is_selected = selected == Some(index);
         win95::paint_list_row(canvas, row, is_selected, is_selected, true);
-        win95::paint_icon16(
-            canvas,
-            row.x + 4,
-            row.y + (row.h as i32 - 16) / 2,
-            row_icon(item),
-        );
+        let viewport = offset_rect(content, layout.list);
+        let icon_x = row.x + 4 - scroll_x;
+        if icon_x >= viewport.x && icon_x + 16 <= viewport.x + viewport.w as i32 {
+            win95::paint_icon16(
+                canvas,
+                icon_x,
+                row.y + (row.h as i32 - 16) / 2,
+                row_icon(item),
+            );
+        }
         let color = if is_selected {
             win95::SELECTION_TEXT
         } else {
@@ -377,23 +440,51 @@ impl RecycleApp {
 
         let name_col = layout.columns[0];
         if name_col.w > 24 {
-            let clip_local = make_rect(name_col.x + 24, row_local.y, name_col.w as i32 - 24, ROW_H);
-            let clip = offset_rect(content, clip_local);
-            win95::draw_text_aa(canvas, clip.x, ty, &item.name, color, clip);
+            let cell_surf = offset_rect(
+                content,
+                make_rect(
+                    name_col.x + 24 - scroll_x,
+                    row_local.y,
+                    name_col.w as i32 - 24,
+                    ROW_H,
+                ),
+            );
+            let clip = intersect(cell_surf, viewport);
+            if clip.w > 0 {
+                win95::draw_text_aa(canvas, cell_surf.x, ty, &item.name, color, clip);
+            }
         }
 
         let path_col = layout.columns[1];
         if path_col.w > 4 {
-            let clip_local = make_rect(path_col.x + 4, row_local.y, path_col.w as i32 - 4, ROW_H);
-            let clip = offset_rect(content, clip_local);
-            win95::draw_text_aa(canvas, clip.x, ty, &item.orig_path, color, clip);
+            let cell_surf = offset_rect(
+                content,
+                make_rect(
+                    path_col.x + 4 - scroll_x,
+                    row_local.y,
+                    path_col.w as i32 - 4,
+                    ROW_H,
+                ),
+            );
+            let clip = intersect(cell_surf, viewport);
+            if clip.w > 0 {
+                win95::draw_text_aa(canvas, cell_surf.x, ty, &item.orig_path, color, clip);
+            }
         }
 
         let size_col = layout.columns[2];
         if size_col.w > 8 {
             let text = procfs::format_bytes(item.size);
-            let clip_local = make_rect(size_col.x + 2, row_local.y, size_col.w as i32 - 4, ROW_H);
-            let clip = offset_rect(content, clip_local);
+            let cell_surf = offset_rect(
+                content,
+                make_rect(
+                    size_col.x + 2 - scroll_x,
+                    row_local.y,
+                    size_col.w as i32 - 4,
+                    ROW_H,
+                ),
+            );
+            let clip = intersect(cell_surf, viewport);
             if clip.w > 0 {
                 let tw = win95::text_width(&text) as i64;
                 let x = (clip.x as i64 + clip.w as i64 - 2 - tw).max(clip.x as i64);
@@ -493,34 +584,50 @@ impl App for RecycleApp {
             win95::paint_button_labeled(canvas, r, pal, label, pressed, false, enabled, false);
         }
 
+        let scroll_x = self.effective_scroll(&layout);
+        let widths = Self::layout_widths(&layout);
+        let content_w = columns::content_width(&widths);
+        let viewport_w = layout.list.w;
         let header = offset_rect(content, layout.header);
-        if header.w > 0 && header.h > 0 {
+        let header_clip = offset_rect(
+            content,
+            make_rect(
+                layout.header.x,
+                layout.header.y,
+                viewport_w as i32,
+                layout.header.h as i32,
+            ),
+        );
+        if header_clip.w > 0 && header_clip.h > 0 {
             let labels = ["Name", "Original Path", "Size"];
             for (i, label) in labels.iter().enumerate() {
                 let col = layout.columns[i];
-                let cell_local =
-                    make_rect(col.x, layout.header.y, col.w as i32, layout.header.h as i32);
-                let cell = offset_rect(content, cell_local);
-                win95::paint_header_cell(canvas, cell, label, i == 2);
-            }
-            let columns_w: u32 = layout.columns.iter().map(|c| c.w).sum();
-            if layout.header.w > columns_w {
-                let extra_local = make_rect(
-                    layout.header.x + columns_w as i32,
+                let cell_local = make_rect(
+                    col.x - scroll_x,
                     layout.header.y,
-                    layout.header.w as i32 - columns_w as i32,
+                    col.w as i32,
+                    layout.header.h as i32,
+                );
+                let cell = offset_rect(content, cell_local);
+                win95::paint_header_cell_clipped(canvas, cell, header_clip, label, i == 2);
+            }
+            if layout.header.w > content_w {
+                let extra_local = make_rect(
+                    layout.header.x + content_w as i32 - scroll_x,
+                    layout.header.y,
+                    layout.header.w as i32 - content_w as i32,
                     layout.header.h as i32,
                 );
                 let extra = offset_rect(content, extra_local);
-                win95::paint_header_cell(canvas, extra, "", false);
+                win95::paint_header_cell_clipped(canvas, extra, header_clip, "", false);
             }
             let mut div_x = header.x as i64;
             for i in 0..layout.columns.len() - 1 {
                 div_x += layout.columns[i].w as i64;
                 win95::paint_header_divider(
                     canvas,
-                    header,
-                    div_x as i32,
+                    header_clip,
+                    div_x as i32 - scroll_x,
                     self.cols.highlighted() == Some(i),
                 );
             }
@@ -542,10 +649,37 @@ impl App for RecycleApp {
                             layout.list.w as i32,
                             ROW_H,
                         );
-                        self.paint_row(canvas, content, &layout, row_local, item, index, selected);
+                        self.paint_row(
+                            canvas, content, &layout, row_local, item, index, selected, scroll_x,
+                        );
                     }
                 }
             }
+            if let Some(i) = self.cols.highlighted() {
+                let mut edge = header.x as i64;
+                for w in layout.columns.iter().take(i + 1) {
+                    edge += w.w as i64;
+                }
+                win95::paint_column_guide(
+                    canvas,
+                    list,
+                    clamp_i32(edge) - scroll_x,
+                    win95::SELECTION,
+                );
+            }
+        }
+
+        if let Some(hs) = layout.hscroll {
+            let track = offset_rect(content, hs);
+            win95::paint_scrollbar_h(
+                canvas,
+                track,
+                pal,
+                scroll_x,
+                0,
+                clamp_i32(content_w as i64),
+                clamp_i32(viewport_w as i64),
+            );
         }
 
         let sb = offset_rect(content, layout.scrollbar);
@@ -594,17 +728,35 @@ impl App for RecycleApp {
         }
         let layout = Layout::compute(env.content.w, env.content.h, &self.cols);
         let count = env.trash.len();
+        let widths = Self::layout_widths(&layout);
+        let content_w = columns::content_width(&widths);
+        let scroll_x = self.effective_scroll(&layout);
 
-        if hit(layout.header, local_x, local_y)
-            && self.cols.press(
-                layout.list.w,
+        if hit(layout.header, local_x, local_y) || hit(layout.list, local_x, local_y) {
+            match self.cols.press(
+                layout.list.w as u32,
                 &COLUMN_WEIGHTS,
                 columns::MIN_COLUMN_W,
-                layout.header.x,
+                layout.header.x - scroll_x,
                 local_x,
-            )
-        {
-            return true;
+                env.now_ns,
+            ) {
+                ColumnPress::None => {}
+                ColumnPress::Drag(_) => return true,
+                ColumnPress::AutoFit(i) => {
+                    if i < 3 {
+                        let w = self.autofit_width(i, env);
+                        self.cols.set_width(
+                            i,
+                            w,
+                            layout.list.w as u32,
+                            &COLUMN_WEIGHTS,
+                            columns::MIN_COLUMN_W,
+                        );
+                    }
+                    return true;
+                }
+            }
         }
         for (i, button_rect) in layout.buttons.iter().enumerate() {
             if hit(*button_rect, local_x, local_y) {
@@ -618,6 +770,14 @@ impl App for RecycleApp {
             changed = true;
         }
 
+        if let Some(hs) = layout.hscroll {
+            if hit(hs, local_x, local_y) {
+                return changed
+                    || self
+                        .cols
+                        .hbar_press(hs, local_x, content_w, layout.list.w as u32);
+            }
+        }
         if hit(layout.list, local_x, local_y) {
             let visible = layout.visible_rows;
             let scroll = selection::clamp_scroll(self.scroll, None, visible, count);
@@ -668,20 +828,31 @@ impl App for RecycleApp {
         let layout = Layout::compute(env.content.w, env.content.h, &self.cols);
         if self.cols.dragging() {
             return self.cols.motion(
-                layout.list.w,
+                layout.list.w as u32,
                 &COLUMN_WEIGHTS,
                 columns::MIN_COLUMN_W,
                 local_x,
             );
         }
-        let in_header = hit(layout.header, local_x, local_y);
+        let widths = Self::layout_widths(&layout);
+        let content_w = columns::content_width(&widths);
+        if self.cols.hbar_dragging() {
+            if let Some(hs) = layout.hscroll {
+                return self
+                    .cols
+                    .hbar_motion(hs, local_x, content_w, layout.list.w as u32);
+            }
+            return false;
+        }
+        let scroll_x = self.effective_scroll(&layout);
+        let over_table = hit(layout.header, local_x, local_y) || hit(layout.list, local_x, local_y);
         self.cols.hover_update(
-            layout.list.w,
+            layout.list.w as u32,
             &COLUMN_WEIGHTS,
             columns::MIN_COLUMN_W,
-            layout.header.x,
+            layout.header.x - scroll_x,
             local_x,
-            in_header,
+            over_table,
         )
     }
 
@@ -693,25 +864,26 @@ impl App for RecycleApp {
         _env: &AppEnv,
         _out: &mut Vec<AppAction>,
     ) -> bool {
-        self.cols.release()
+        let ended = self.cols.release();
+        if ended {
+            self.cols.save_widths();
+        }
+        ended
     }
 
     fn cursor_at(&self, local_x: i32, local_y: i32, env: &AppEnv) -> Option<u32> {
-        if self.cols.dragging() {
+        if self.cols.dragging() || self.cols.hbar_dragging() {
             return Some(CURSOR_SHAPE_RESIZE_H);
         }
         let layout = Layout::compute(env.content.w, env.content.h, &self.cols);
-        if !hit(layout.header, local_x, local_y) {
+        if !(hit(layout.header, local_x, local_y) || hit(layout.list, local_x, local_y)) {
             return None;
         }
-        let widths = [
-            layout.columns[0].w,
-            layout.columns[1].w,
-            layout.columns[2].w,
-        ];
+        let widths = Self::layout_widths(&layout);
+        let scroll_x = self.effective_scroll(&layout);
         columns::hit_divider(
             &widths,
-            layout.header.x,
+            layout.header.x - scroll_x,
             local_x,
             columns::COLUMN_GRIP_TOLERANCE,
         )
@@ -730,6 +902,12 @@ impl App for RecycleApp {
             return false;
         }
         let layout = Layout::compute(env.content.w, env.content.h, &self.cols);
+        if env.shift {
+            let widths = Self::layout_widths(&layout);
+            let content_w = columns::content_width(&widths);
+            let dx = if delta > 0 { -32 } else { 32 };
+            return self.cols.scroll_by(dx, content_w, layout.list.w as u32);
+        }
         let count = env.trash.len();
         let visible = layout.visible_rows;
         if count == 0 || visible == 0 {
@@ -809,6 +987,11 @@ impl App for RecycleApp {
             selection::clamp_scroll(self.scroll, self.selected, layout.visible_rows, count);
         if clamped != self.scroll {
             self.scroll = clamped;
+            changed = true;
+        }
+        let widths = Self::layout_widths(&layout);
+        let content_w = columns::content_width(&widths);
+        if self.cols.clamp_scroll(content_w, layout.list.w as u32) {
             changed = true;
         }
         changed
