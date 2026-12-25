@@ -27,7 +27,7 @@ validate_vhost_settings() {
   [[ "${VHOST_SSH_PORT}" =~ ^[0-9]{1,5}$ ]] || die "invalid VHOST_SSH_PORT: ${VHOST_SSH_PORT}"
   (( 10#${VHOST_SSH_PORT} >= 1 && 10#${VHOST_SSH_PORT} <= 65535 )) ||
     die "VHOST_SSH_PORT out of range: ${VHOST_SSH_PORT}"
-  [[ "${VHOST_SSH_ALIAS}" =~ ^[A-Za-z0-9_.@:%\[\]-]+$ && "${VHOST_SSH_ALIAS}" != -* ]] ||
+  [[ "${VHOST_SSH_ALIAS}" =~ ^[A-Za-z0-9_.@:%-]+$ && "${VHOST_SSH_ALIAS}" != -* ]] ||
     die "invalid VHOST_SSH_ALIAS: ${VHOST_SSH_ALIAS}"
   [[ "${VHOST_REMOTE_PATH}" =~ ^/[A-Za-z0-9._/+:@-]+$ ]] ||
     die "invalid VHOST_REMOTE_PATH (absolute path without spaces/quotes expected): ${VHOST_REMOTE_PATH}"
