@@ -72,6 +72,8 @@ const TRB_TYPE_ENABLE_SLOT: u32 = 9;
 const TRB_TYPE_ADDRESS_DEVICE: u32 = 11;
 const TRB_TYPE_CONFIGURE_ENDPOINT: u32 = 12;
 const TRB_TYPE_TRANSFER_EVENT: u32 = 32;
+const TRB_TYPE_COMMAND_COMPLETION: u32 = 33;
+const TRB_TYPE_PORT_STATUS_CHANGE: u32 = 34;
 const TRB_TYPE_LINK: u32 = 6;
 
 const TRB_CYCLE: u32 = 1 << 0;
@@ -91,7 +93,7 @@ const EP_TYPE_BULK_OUT: u32 = 2;
 const EP_TYPE_BULK_IN: u32 = 6;
 
 const fn trb_get_type(d3: u32) -> u32 {
-    (d3 >> TRB_TYPE_SHIFT) & 0xFF
+    (d3 >> TRB_TYPE_SHIFT) & 0x3F
 }
 
 #[repr(C)]
@@ -172,16 +174,16 @@ impl Trb {
         }
     }
 
-    fn setup_stage(addr: u64, cycle: bool) -> Self {
-        let mut d3 =
-            (TRB_TYPE_SETUP_STAGE << TRB_TYPE_SHIFT) as u32 | if cycle { TRB_CYCLE } else { 0 };
-        d3 |= TRB_IDT;
-        Self {
-            d0: (addr & 0xFFFFFFFF) as u32,
-            d1: ((addr >> 32) & 0xFFFFFFFF) as u32,
-            d2: 8,
-            d3,
-        }
+    fn setup_stage(setup: &[u8; 8], cycle: bool) -> Self {
+        // Setup Stage TRB always carries the packet inline (IDT): d0/d1 are
+        // the 8 setup bytes, not a buffer address. QEMU rejects a setup TRB
+        // without IDT.
+        let d0 = u32::from_le_bytes([setup[0], setup[1], setup[2], setup[3]]);
+        let d1 = u32::from_le_bytes([setup[4], setup[5], setup[6], setup[7]]);
+        let d3 = (TRB_TYPE_SETUP_STAGE << TRB_TYPE_SHIFT) as u32
+            | if cycle { TRB_CYCLE } else { 0 }
+            | TRB_IDT;
+        Self { d0, d1, d2: 8, d3 }
     }
 
     fn data_stage(addr: u64, len: u32, dir_in: bool, cycle: bool, ioc: bool) -> Self {
@@ -686,21 +688,45 @@ impl XhciController {
                     core::ptr::addr_of_mut!(ir.erdp),
                     (self.event_ring_phys + (new_deq as u64) * 16) | (1 << 3),
                 );
-                return Ok(trb);
+                log::info!("[xHCI] event type={} d2={:08x} d3={:08x}", trb_get_type(trb.d3), trb.d2, trb.d3);
+ return Ok(trb);
             }
             core::hint::spin_loop();
         }
         Err("Event timeout")
     }
 
-    unsafe fn ring_doorbell(&self, slot_id: u8, endpoint: u8) {
+    /// Wait for a Command Completion Event. Port Status Change events are
+/// interleaved in the same ring (and arrive on plug in) and used to be taken
+/// for command completions. `slot` filters on the completion's slot id; None
+/// accepts any (Enable Slot returns the allocated slot in that field).
+unsafe fn wait_command_event(&mut self, slot: Option<u8>) -> Result<Trb, &'static str> {
+    for _ in 0..64 {
+        let event = self.wait_for_event()?;
+        let kind = trb_get_type(event.d3);
+        if kind != TRB_TYPE_COMMAND_COMPLETION {
+            continue;
+        }
+        let ev_slot = ((event.d3 >> 24) & 0xFF) as u8;
+        if let Some(want) = slot {
+            if ev_slot != want {
+                continue;
+            }
+        }
+        return Ok(event);
+    }
+    Err("No command completion event")
+}
+
+unsafe fn ring_doorbell(&self, slot_id: u8, endpoint: u8) {
         // Doorbell array: one 32-bit register per slot; the written value is
         // the target endpoint DCI (0 = host controller command doorbell).
         let max_slots = self.max_device_slots() as usize;
         if slot_id == 0 || endpoint == 0 || slot_id as usize > max_slots {
             return;
         }
-        core::ptr::write_volatile(self.db_regs.add(slot_id as usize), endpoint as u32);
+        log::info!("[xHCI] doorbell slot={} ep={}", slot_id, endpoint);
+ core::ptr::write_volatile(self.db_regs.add(slot_id as usize), endpoint as u32);
     }
 
     unsafe fn alloc_input_context(&mut self, slot_id: u8) -> Result<(), &'static str> {
@@ -783,11 +809,18 @@ impl XhciController {
         // Input context EP contexts: DCI 1..31 at eps[DCI-1].
         let ep_ctx = &mut (*ctx).eps[endpoint as usize - 1];
 
-        let d0 = (ep_type & 0x7) << 3;
-        let d1 = max_packet & 0x7FF;
-        let d2 = (tr_phys & 0xFFFFFFFF) as u32;
-        let d3 = ((tr_phys >> 32) & 0xFFFFFFFF) as u32;
-        let d4 = interval & 0xFF;
+        // Endpoint Context (xHCI 6.2.2):
+        //   d0: EP State[2:0], Mult[9:8], MaxPStreams[14:10], Interval[23:16]
+        //   d1: CErr[2:1], EP Type[5:3], HID[7], Max Burst[15:8], Max Packet[31:16]
+        //   d2: TR Dequeue Pointer Lo[31:4], DCS[0]
+        //   d3: TR Dequeue Pointer Hi
+        //   d4: Average TRB Length[15:0]
+        let d0 = (interval & 0xFF) << 16;
+        let d1 = (3u32 << 1) | ((ep_type & 0x7) << 3) | ((max_packet & 0x7FF) << 16);
+        // A fresh ring starts with the dequeue cycle state set (DCS=1).
+        let d2 = ((tr_phys as u32) & 0xFFFF_FFF0) | 1;
+        let d3 = (tr_phys >> 32) as u32;
+        let d4 = if ep_type == EP_TYPE_CONTROL { 8 } else { 0 };
 
         (*ep_ctx).d0 = d0;
         (*ep_ctx).d1 = d1;
@@ -830,7 +863,7 @@ impl XhciController {
         self.read_portsc(port) & PORTSC_PED != 0
     }
 
-    fn enable_slot(&mut self) -> Result<u8, &'static str> {
+    fn enable_slot(&mut self, port: usize, speed: u8) -> Result<u8, &'static str> {
         unsafe {
             self.cmd_ring_enqueue(Trb {
                 d0: 0,
@@ -839,7 +872,7 @@ impl XhciController {
                 d3: (TRB_TYPE_ENABLE_SLOT << TRB_TYPE_SHIFT) as u32,
             });
 
-            let event = self.wait_for_event()?;
+            let event = self.wait_command_event(None)?;
             let completion_code = (event.d2 >> 24) & 0xFF;
             if completion_code != 1 {
                 log::warn!("[xHCI] Enable Slot failed: completion={}", completion_code);
@@ -865,9 +898,10 @@ impl XhciController {
             // Slot Context (bit0) + EP0 (DCI 1, bit1).
             input.ctrl.d1 = (1 << 0) | (1 << 1);
             let slot_ctx = &mut input.slot;
-            // Root-hub device: route string 0, Context Entries = 1 (EP0).
-            slot_ctx.d0 = 1 << 27;
-            slot_ctx.d1 = 0;
+            // Route String 0, Speed, Context Entries = 1 (EP0), Root Hub
+            // Port Number (1-based).
+            slot_ctx.d0 = ((speed as u32 & 0xF) << 20) | (1 << 27);
+            slot_ctx.d1 = ((port as u32 + 1) & 0xFF) << 16;
             slot_ctx.d2 = 0;
 
             self.write_endpoint_context(
@@ -900,18 +934,18 @@ impl XhciController {
             input.ctrl.d0 = 0;
             input.ctrl.d1 = (1 << 0) | (1 << 1);
             let slot_ctx = &mut input.slot;
-            slot_ctx.d0 = 1 << 27;
-            slot_ctx.d1 = 0;
-            slot_ctx.d2 = 0;
+            // Keep Route String/Speed/Port from Enable Slot; enforce
+            // Context Entries = 1 (EP0).
+            slot_ctx.d0 = (slot_ctx.d0 & !(0x1F << 27)) | (1 << 27);
 
             self.cmd_ring_enqueue(Trb {
                 d0: (input_ctx_phys & 0xFFFFFFFF) as u32,
                 d1: ((input_ctx_phys >> 32) & 0xFFFFFFFF) as u32,
-                d2: (slot_id as u32) << 24,
-                d3: (TRB_TYPE_ADDRESS_DEVICE << TRB_TYPE_SHIFT) as u32,
+                d2: 0,
+                d3: ((TRB_TYPE_ADDRESS_DEVICE << TRB_TYPE_SHIFT) as u32) | ((slot_id as u32) << 24),
             });
 
-            let event = self.wait_for_event()?;
+            let event = self.wait_command_event(Some(slot_id))?;
             let completion = (event.d2 >> 24) & 0xFF;
             if completion != 1 {
                 crate::e9_mark!(b'z');
@@ -979,11 +1013,11 @@ impl XhciController {
             self.cmd_ring_enqueue(Trb {
                 d0: (input_ctx_phys & 0xFFFFFFFF) as u32,
                 d1: ((input_ctx_phys >> 32) & 0xFFFFFFFF) as u32,
-                d2: (slot_id as u32) << 24,
-                d3: (TRB_TYPE_CONFIGURE_ENDPOINT << TRB_TYPE_SHIFT) as u32,
+                d2: 0,
+                d3: ((TRB_TYPE_CONFIGURE_ENDPOINT << TRB_TYPE_SHIFT) as u32) | ((slot_id as u32) << 24),
             });
 
-            let event = self.wait_for_event()?;
+            let event = self.wait_command_event(Some(slot_id))?;
             let completion = (event.d2 >> 24) & 0xFF;
             if completion != 1 {
                 log::warn!(
@@ -1053,7 +1087,7 @@ impl XhciController {
             let speed = unsafe { ((self.read_portsc(port) >> PORTSC_SPEED_SHIFT) & 0xF) as u8 };
             log::info!("[xHCI] Port {} speed={}", port, speed);
 
-            match self.enable_slot() {
+            match self.enable_slot(port, speed) {
                 Ok(slot_id) => {
                     crate::e9_mark!(b'S');
                     if self.set_address(slot_id, usb_address).is_err() {
@@ -1290,6 +1324,7 @@ impl XhciController {
         data_len: usize,
     ) -> Result<usize, &'static str> {
         crate::e9_mark!(b'U');
+        log::info!("[xHCI] ctrl_transfer slot={} req={:02x}/{:02x}", slot_id, setup_data[0], setup_data[1]);
         let idx = slot_id as usize;
         if idx >= self.device_slots.len() || self.device_slots[idx].is_none() {
             crate::e9_mark!(b'1');
@@ -1334,7 +1369,7 @@ impl XhciController {
         let setup_phys = self.ctrl_transfer_buf_phys;
         let setup_virt = self.ctrl_transfer_buf;
         core::ptr::copy_nonoverlapping(setup_data.as_ptr(), setup_virt, 8);
-        push_trb(&mut deq, &mut cycle, Trb::setup_stage(setup_phys, true));
+        push_trb(&mut deq, &mut cycle, Trb::setup_stage(setup_data, true));
 
         let has_data = data_buf.is_some();
         let dir_in = if has_data {
@@ -1362,7 +1397,11 @@ impl XhciController {
         self.device_slots[idx].as_mut().unwrap().ep_cycle[1] = cycle;
 
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        self.ring_doorbell(slot_id, 1);
+        log::info!("[xHCI] trb0 d3={:08x} trb1 d3={:08x} trb2 d3={:08x} ring_phys={:x} deq={}",
+            core::ptr::read_volatile(&(*tr_ring.add(0)).d3),
+            core::ptr::read_volatile(&(*tr_ring.add(1)).d3),
+            core::ptr::read_volatile(&(*tr_ring.add(2)).d3), tr_phys, deq);
+ self.ring_doorbell(slot_id, 1);
         crate::e9_mark!(b'C');
 
         let mut transferred = 0;
@@ -1374,16 +1413,21 @@ impl XhciController {
                     crate::e9_mark!(b'X');
                     crate::e9_mark!(e.as_bytes()[0]);
                     crate::e9_mark!(b'\n');
+                    log::warn!("[xHCI] ctrl_transfer wait_for_event: {}", e);
                     return Err(e);
                 }
             };
             let event_slot = ((event.d3 >> 24) & 0xFF) as u8;
-            let event_ep = ((event.d2 >> 16) & 0x1F) as u8;
+            let event_ep = ((event.d3 >> 16) & 0x1F) as u8;
             if event_slot != slot_id || event_ep != 1 {
                 continue;
             }
             let trb_type = trb_get_type(event.d3);
             let completion = (event.d2 >> 24) & 0xFF;
+            log::info!(
+                "[xHCI] ctrl event slot={} ep={} type={} completion={}",
+                event_slot, event_ep, trb_type, completion
+            );
             if completion != 1 {
                 crate::e9_mark!(b'E');
                 crate::e9_mark!(b'0' + (completion & 0xF) as u8);
@@ -1395,7 +1439,9 @@ impl XhciController {
                 );
                 return Err("Control transfer event error");
             }
-            if trb_type == TRB_TYPE_STATUS_STAGE {
+            // Only the status stage carries IOC, so the single Transfer Event
+            // for this endpoint means the whole control transfer completed.
+            if trb_type == TRB_TYPE_TRANSFER_EVENT {
                 if has_data && data_len > 0 && dir_in {
                     let data_virt = self.ctrl_transfer_buf.add(8);
                     if let Some(buf) = data_buf {
@@ -1408,6 +1454,7 @@ impl XhciController {
             }
         }
         if !seen_status {
+            log::warn!("[xHCI] ctrl_transfer: no status event (slot={})", slot_id);
             return Err("Control transfer: status event not received");
         }
         Ok(transferred)
