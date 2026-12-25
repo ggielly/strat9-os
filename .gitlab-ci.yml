@@ -93,6 +93,20 @@ test-host:
         # QEMU runtime coverage remains in the separate L3/L4 jobs.
         - cargo make test-max
 
+check-miri:
+    stage: test
+    timeout: 15 minutes
+    allow_failure: true
+    before_script:
+        - source "$HOME/.cargo/env" 2>/dev/null || true
+        - rustup show active-toolchain || rustup toolchain install nightly-2026-07-20 --component rust-src llvm-tools
+        - rustup component add miri --toolchain nightly-2026-07-20 || true
+    script:
+        - cargo +nightly-2026-07-20 miri test -p strat9-abi
+        - cargo +nightly-2026-07-20 miri test -p strat9-syscall
+        - cargo +nightly-2026-07-20 miri test -p strate-fs-abstraction
+        - cargo +nightly-2026-07-20 miri test -p strat9-components-api
+
 build-docs:
     stage: build
     before_script:
