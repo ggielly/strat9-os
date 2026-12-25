@@ -37,7 +37,7 @@ static CPU_LOCAL_TICKS: [AtomicU64; crate::arch::percpu::MAX_CPUS] =
 // Force a reschedule at least every N ticks per CPU, regardless of GLOBAL_SCHED_STATE
 // lock availability. This guarantees kernel tasks (shell, idle) get CPU time
 // even if timer_tick consistently loses the scheduler lock race with the other CPU.
-const PERIODIC_RESCHED_TICKS: u64 = 5;
+const PERIODIC_RESCHED_TICKS: u64 = crate::arch::timer::TIMER_HZ / 20;
 
 /// Timer interrupt handler - called from interrupt context.
 ///
@@ -126,18 +126,18 @@ pub fn timer_tick() {
     // What remains in hardirq (lock-free only):
     //   - Counter increments (lock-free atomics)
     //   - FORCE_RESCHED_HINT (lock-free)
-    //   - Force-resched hint every 5 ticks
+    //   - Force-resched hint every PERIODIC_RESCHED_TICKS (50 ms)
     if cpu_idx == 0 {
         let tick = TICK_COUNT.load(Ordering::Relaxed);
         // Heavy EC accesses must not run in the timer interrupt : defer
         // them to a safe point.  The NIC watchdog also runs there so it
         // cannot contend with the NIC IRQ handler.
-        if tick % 200 == 0 {
+        if tick % (crate::arch::timer::TIMER_HZ * 2) == 0 {
             super::deferred_work::raise_deferred_work(
                 super::deferred_work::DeferredWork::ThermalPoll,
             );
         }
-        if tick % 100 == 0 {
+        if tick % crate::arch::timer::TIMER_HZ == 0 {
             super::deferred_work::raise_deferred_work(
                 super::deferred_work::DeferredWork::NicPoll,
             );

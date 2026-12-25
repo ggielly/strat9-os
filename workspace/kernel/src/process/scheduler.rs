@@ -436,7 +436,7 @@ pub(crate) static FIRST_PREEMPT_LOGGED: [AtomicBool; crate::arch::percpu::MAX_CP
     [const { AtomicBool::new(false) }; crate::arch::percpu::MAX_CPUS];
 
 const STEAL_IMBALANCE_MIN: usize = 2;
-const STEAL_COOLDOWN_TICKS: u64 = 2;
+const STEAL_COOLDOWN_TICKS: u64 = crate::arch::timer::TIMER_HZ / 50;
 
 /// Number of CPUs that are currently online.
 ///

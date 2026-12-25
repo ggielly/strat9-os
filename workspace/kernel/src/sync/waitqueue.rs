@@ -203,78 +203,11 @@ impl WaitQueue {
     /// # Panics
     ///
     /// Panics if called outside of a task context (no current task).
-    pub fn wait_until_deadline<F, T>(&self, deadline_ns: Option<u64>, mut condition: F) -> Option<T>
+    pub fn wait_until_deadline<F, T>(&self, deadline_ns: Option<u64>, condition: F) -> Option<T>
     where
         F: FnMut() -> Option<T>,
     {
-        let id = current_task_id().expect("WaitQueue::wait_until called with no current task");
-        // Only needed to arm the deadline; looked up once.
-        let task = match deadline_ns {
-            Some(_) => crate::process::current_task_clone(),
-            None => None,
-        };
-
-        let outcome = loop {
-            // Fast path: condition already satisfied. Evaluated without the
-            // waiters lock so a condition is free to wake waiters (e.g. flush
-            // deferred completions) without re-entering this lock.
-            if let Some(value) = condition() {
-                self.remove(id);
-                break Some(value);
-            }
-
-            if let Some(deadline) = deadline_ns {
-                if scheduler_clock_ns() >= deadline {
-                    // Final condition evaluation after expiry: an event that
-                    // raced with the deadline still wins.
-                    if let Some(value) = condition() {
-                        self.remove(id);
-                        break Some(value);
-                    }
-                    self.remove(id);
-                    break None;
-                }
-            }
-
-            // Register before re-checking the condition: a waker that runs
-            // between the first check and the registration either observes
-            // the registration, or its state change is visible to the
-            // post-registration check below.
-            {
-                let mut waiters = self.waiters.lock();
-                if !waiters.contains(&id) {
-                    waiters.push_back(id);
-                }
-            }
-
-            // Re-check after registration; if already satisfied, unregister
-            // and return without sleeping.
-            if let Some(value) = condition() {
-                self.remove(id);
-                break Some(value);
-            }
-
-            // Arm the timer wake before sleeping. A wake_task racing with
-            // this store sets wake_pending / wakes via BLOCKED_TASKS and is
-            // never lost; the timer tick wakes expired deadlines.
-            if let (Some(deadline), Some(task)) = (deadline_ns, task.as_ref()) {
-                task.wake_deadline_ns
-                    .store(deadline, core::sync::atomic::Ordering::Relaxed);
-            }
-
-            block_current_task();
-
-            // Remove ourselves in case we were woken externally rather than
-            // popped by wake_one/wake_all, then re-evaluate.
-            self.remove(id);
-        };
-
-        // Never leave a stale deadline armed for an unrelated later block.
-        if let Some(task) = task.as_ref() {
-            task.wake_deadline_ns
-                .store(0, core::sync::atomic::Ordering::Relaxed);
-        }
-        outcome
+        wait_until_deadline_any(&[self], deadline_ns, condition)
     }
 
     /// Like [`wake_one`](Self::wake_one), but enqueue the woken task on the
@@ -338,6 +271,32 @@ impl WaitQueue {
         count
     }
 
+    /// Best-effort IRQ-safe wake all: never blocks or allocates.
+    ///
+    /// The waiters list is taken with `try_lock`; if it is contended, the
+    /// waiter's post-registration re-probe and fallback timeout cover the
+    /// missed notification. Safe for the wait-queue lock in IRQ context;
+    /// `wake_task` is the existing wake primitive used by device IRQ handlers.
+    pub fn wake_all_try(&self) -> usize {
+        let mut count = 0;
+        loop {
+            let id = {
+                let mut waiters = match self.waiters.try_lock() {
+                    Some(guard) => guard,
+                    None => break,
+                };
+                match waiters.pop_front() {
+                    Some(id) => id,
+                    None => break,
+                }
+            };
+            if wake_task(id) {
+                count += 1;
+            }
+        }
+        count
+    }
+
     /// Remove `id` from the waiter list if present.
     ///
     /// Used for external cancellation (signal, timeout, direct wake) so a
@@ -351,6 +310,100 @@ impl WaitQueue {
     pub fn waiter_count(&self) -> usize {
         self.waiters.lock().len()
     }
+}
+
+/// Block the calling task until `condition()` returns `Some(T)` on any of
+/// `queues`, or until `deadline_ns` (absolute, scheduler clock) passes.
+///
+/// Same protocol as [`WaitQueue::wait_until_deadline`], extended to multiple
+/// wait queues: the task registers in every queue (one lock at a time, never
+/// nested), re-checks the condition, arms the deadline, blocks, then removes
+/// itself from all queues. Returns `Some(value)` as soon as the condition
+/// yields a value, or `None` when the deadline expires with the condition
+/// still false (with a final condition evaluation after expiry).
+///
+/// # Panics
+///
+/// Panics if called outside of a task context (no current task).
+pub fn wait_until_deadline_any<F, T>(
+    queues: &[&WaitQueue],
+    deadline_ns: Option<u64>,
+    mut condition: F,
+) -> Option<T>
+where
+    F: FnMut() -> Option<T>,
+{
+    let id = current_task_id().expect("WaitQueue::wait_until called with no current task");
+    // Only needed to arm the deadline; looked up once.
+    let task = match deadline_ns {
+        Some(_) => crate::process::current_task_clone(),
+        None => None,
+    };
+    let remove_all = |id: TaskId| {
+        for queue in queues {
+            queue.remove(id);
+        }
+    };
+    let outcome = loop {
+        // Fast path: condition already satisfied. Evaluated without the
+        // waiters lock so a condition is free to wake waiters (e.g. flush
+        // deferred completions) without re-entering this lock.
+        if let Some(value) = condition() {
+            remove_all(id);
+            break Some(value);
+        }
+
+        if let Some(deadline) = deadline_ns {
+            if scheduler_clock_ns() >= deadline {
+                // Final condition evaluation after expiry: an event that
+                // raced with the deadline still wins.
+                if let Some(value) = condition() {
+                    remove_all(id);
+                    break Some(value);
+                }
+                remove_all(id);
+                break None;
+            }
+        }
+
+        // Register before re-checking the condition: a waker that runs
+        // between the first check and the registration either observes
+        // the registration, or its state change is visible to the
+        // post-registration check below. One queue lock at a time.
+        for queue in queues {
+            let mut waiters = queue.waiters.lock();
+            if !waiters.contains(&id) {
+                waiters.push_back(id);
+            }
+        }
+
+        // Re-check after registration; if already satisfied, unregister
+        // and return without sleeping.
+        if let Some(value) = condition() {
+            remove_all(id);
+            break Some(value);
+        }
+
+        // Arm the timer wake before sleeping. A wake_task racing with
+        // this store sets wake_pending / wakes via BLOCKED_TASKS and is
+        // never lost; the timer tick wakes expired deadlines.
+        if let (Some(deadline), Some(task)) = (deadline_ns, task.as_ref()) {
+            task.wake_deadline_ns
+                .store(deadline, core::sync::atomic::Ordering::Relaxed);
+        }
+
+        block_current_task();
+
+        // Remove ourselves in case we were woken externally rather than
+        // popped by wake_one/wake_all, then re-evaluate.
+        remove_all(id);
+    };
+    // Never leave a stale deadline armed for an unrelated later block.
+    if let Some(task) = task.as_ref() {
+        task.wake_deadline_ns
+            .store(0, core::sync::atomic::Ordering::Relaxed);
+    }
+    outcome
 }
 
 //  WaitCondition ====================

@@ -56,6 +56,6 @@ pub fn lock_mutex<T: ?Sized>(mutex: &spin::Mutex<T>) -> spin::MutexGuard<'_, T> 
         if let Some(guard) = mutex.try_lock() {
             return guard;
         }
-        crate::process::sleep_current_task_ticks(1);
+        crate::process::sleep_current_task_ticks(crate::arch::timer::TIMER_HZ / 100);
     }
 }

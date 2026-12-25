@@ -46,10 +46,10 @@ const RING_MASK: usize = INPUT_RING_CAPACITY - 1;
 /// trailing [`InputCommand::EndTurn`] marker.
 pub const MAX_TURN_COMMANDS: usize = 8;
 
-/// Minimum ticks between scrollbar-drag applies (was in `mouse.rs`).
-const SCROLLBAR_DRAG_MIN_TICKS: u64 = 1;
-/// Minimum ticks between mouse visual renders (was in `mouse.rs`).
-const MOUSE_RENDER_MIN_TICKS: u64 = 1;
+/// Minimum ticks between scrollbar-drag applies (10 ms, was in `mouse.rs`).
+const SCROLLBAR_DRAG_MIN_TICKS: u64 = crate::arch::timer::TIMER_HZ / 100;
+/// Minimum ticks between mouse visual renders (10 ms, was in `mouse.rs`).
+const MOUSE_RENDER_MIN_TICKS: u64 = crate::arch::timer::TIMER_HZ / 100;
 /// Text lines moved per mouse-wheel notch. The wheel is eased: the console
 /// tick applies one line per frame, so a notch settles over three frames.
 const LINES_PER_NOTCH: isize = 3;

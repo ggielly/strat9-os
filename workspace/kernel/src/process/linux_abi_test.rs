@@ -109,7 +109,7 @@ const USER_CODE_ADDR: u64 = 0x0040_0000;
 const USER_CODE_PAGES: usize = 16;
 const USER_STACK_ADDR: u64 = 0x0080_0000;
 const USER_STACK_TOP: u64 = USER_STACK_ADDR + 0x1000;
-const WAIT_TIMEOUT_TICKS: u64 = 500;
+const WAIT_TIMEOUT_TICKS: u64 = crate::arch::timer::TIMER_HZ * 5;
 
 /// Linux-numbered x86_64 payload (see module docs).
 ///

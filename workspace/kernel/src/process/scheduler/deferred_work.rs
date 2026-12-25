@@ -81,7 +81,7 @@ pub enum DeferredWork {
 /// spinlocks (`refill_rx_queue` locks two), which on a 4-CPU box is enough
 /// lock traffic to starve the shell. The watchdog only covers a stalled
 /// device, so once per second is plenty.
-const NIC_POLL_INTERVAL_TICKS: u64 = 100;
+const NIC_POLL_INTERVAL_TICKS: u64 = crate::arch::timer::TIMER_HZ;
 
 static NEXT_NIC_POLL_TICK: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(u64::MAX);

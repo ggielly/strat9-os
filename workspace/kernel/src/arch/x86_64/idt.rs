@@ -482,7 +482,7 @@ extern "C" fn lapic_timer_inner(
     let from_ring3 = (frame.iret_cs & 3) == 3;
     #[cfg(feature = "profile-sampling")]
     crate::profiling::record_from_interrupt(frame);
-    if from_ring3 && (ticks < 5 || ticks % 100 == 0) {
+    if from_ring3 && (ticks < 5 || ticks % crate::arch::timer::TIMER_HZ == 0) {
         if crate::debug_cfg::E9_TRACE {
             unsafe { core::arch::asm!("mov al, 0x48; out 0xe9, al", out("al") _) }
         } // 'H'

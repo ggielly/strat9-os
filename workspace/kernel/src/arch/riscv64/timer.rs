@@ -24,7 +24,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::sbi;
 
-pub const TIMER_HZ: u64 = 100;
+pub const TIMER_HZ: u64 = 1000;
 pub const NS_PER_TICK: u64 = 1_000_000_000 / TIMER_HZ;
 
 static USE_SSTC: AtomicU64 = AtomicU64::new(0);

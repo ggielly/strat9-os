@@ -23,7 +23,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use super::{CurrentRuntime, SchedClassRq};
-use crate::{arch::timer::NS_PER_TICK, process::task::Task};
+use crate::{
+    arch::timer::{NS_PER_TICK, TIMER_HZ},
+    process::task::Task,
+};
 use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 use intrusive_collections::{intrusive_adapter, KeyAdapter, RBTree, RBTreeLink};
@@ -32,19 +35,16 @@ const WEIGHT_0: u64 = 1024;
 
 /// Base time slice per task in ticks for the CFS fair scheduler.
 ///
-/// At TIMER_HZ=100 (10 ms/tick):
-///   BASE_SLICE_TICKS = 1 -> 1 tick = 10 ms per task (matches `quantum_ms: 10`)
-const BASE_SLICE_TICKS: u64 = 1;
+/// 10 ms per task (matches `quantum_ms: 10`).
+const BASE_SLICE_TICKS: u64 = TIMER_HZ / 100;
 
 /// Fair starvation threshold in ticks.
 ///
 /// A Fair task that has waited this many ticks without being selected is
-/// boosted ahead of the vruntime order.  At TIMER_HZ=100 this bounds wakeup
-/// latency: with the old value of 100, a task woken by a 10 ms timer only ran
-/// after ~1 second, which made every telnetd read/write round-trip take a
-/// second.  2 ticks (20 ms) keeps the scheduler responsive while still
-/// preferring the vruntime order whenever it is usable.
-const FAIR_STARVATION_THRESHOLD_TICKS: u64 = 2;
+/// boosted ahead of the vruntime order. This bounds wakeup latency to 20 ms:
+/// a task woken by a timer runs promptly instead of waiting for the full
+/// vruntime order, while still preferring vruntime whenever it is usable.
+const FAIR_STARVATION_THRESHOLD_TICKS: u64 = TIMER_HZ / 50;
 
 /// Performs the nice to weight operation.
 pub const fn nice_to_weight(nice: super::nice::Nice) -> u64 {

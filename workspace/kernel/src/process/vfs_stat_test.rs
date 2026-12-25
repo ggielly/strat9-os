@@ -71,7 +71,7 @@ fn record_scenario(name: &str, ok: bool, passed: &mut usize, total: &mut usize) 
 /// Performs the wait clock advance operation.
 fn wait_clock_advance(prev_ns: u64, label: &str) -> bool {
     let start_tick = ticks();
-    const TIMEOUT_TICKS: u64 = 200; // ~2s at 100Hz
+    const TIMEOUT_TICKS: u64 = crate::arch::timer::TIMER_HZ * 2; // ~2s
     loop {
         let now = current_time_ns();
         if now > prev_ns {

@@ -64,8 +64,10 @@ static SHARED_EP: SpinLock<Option<Arc<Endpoint>>> = SpinLock::new(None);
 /// Helper sender outcome: 0 = pending, 1 = pushed, 2 = error.
 static SENDER_RESULT: AtomicU64 = AtomicU64::new(0);
 
-/// 30 ms: three ticks at 100 Hz, long enough to observe a real block.
+/// 30 ms: three 10 ms slices, long enough to observe a real block.
 const SHORT_TIMEOUT_NS: u64 = 30_000_000;
+/// 10 ms slice in timer ticks.
+const TICKS_10MS: u64 = crate::arch::timer::TIMER_HZ / 100;
 
 fn check(cond: bool, what: &str) {
     if cond {
@@ -232,16 +234,16 @@ fn test_sender_wakeup() {
     };
     add_task(sender);
     // Let the helper reach the full queue and block.
-    sleep_current_task_ticks(3);
+    sleep_current_task_ticks(3 * TICKS_10MS);
 
     check(
         matches!(ep.pop(64, 4, true, 0, None), Ok(PopOutcome::Item(_))),
         "receiver dequeues from the full queue",
     );
-    // 20 ticks (200 ms) is far below the helper's 2 s deadline.
+    // 20 slices (200 ms) is far below the helper's 2 s deadline.
     let mut waited = 0;
     while SENDER_RESULT.load(Ordering::Acquire) == 0 && waited < 20 {
-        sleep_current_task_ticks(1);
+        sleep_current_task_ticks(TICKS_10MS);
         waited += 1;
     }
     check(

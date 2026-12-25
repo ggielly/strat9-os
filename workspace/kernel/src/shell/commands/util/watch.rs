@@ -95,7 +95,7 @@ pub fn cmd_watch(args: &[String]) -> Result<(), ShellError> {
                     return Ok(());
                 }
             }
-            crate::process::sleep_current_task_ticks(1);
+            crate::process::sleep_current_task_ticks(crate::arch::timer::TIMER_HZ / 100);
         }
     }
     Ok(())

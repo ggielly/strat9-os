@@ -92,10 +92,10 @@ pub fn init_scheduler() {
 
     // Only initialize legacy PIT if APIC timer is not active
     if !timer::is_apic_timer_active() {
-        timer::init_pit(100); // 100Hz = 10ms interval for quantum
-        log::info!("Scheduler: using legacy PIT timer (100Hz)");
+        timer::init_pit(timer::TIMER_HZ as u32);
+        log::info!("Scheduler: using legacy PIT timer ({}Hz)", timer::TIMER_HZ);
     } else {
-        log::info!("Scheduler: using APIC timer (100Hz)");
+        log::info!("Scheduler: using APIC timer ({}Hz)", timer::TIMER_HZ);
     }
     crate::serial_println!("[trace][sched] init_scheduler exit");
 }

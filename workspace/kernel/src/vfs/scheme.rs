@@ -345,6 +345,14 @@ pub trait Scheme: Send + Sync {
     fn poll(&self, _file_id: u64, _events: u32) -> Result<u64, SyscallError> {
         Err(SyscallError::NotImplemented)
     }
+
+    /// Wait queue woken when this open file's readiness may have changed.
+    ///
+    /// Schemes without event-driven readiness return `None`; poll waiters
+    /// then fall back to periodic re-probing.
+    fn poll_waitq(&self, _file_id: u64) -> Option<&'static crate::sync::WaitQueue> {
+        None
+    }
 }
 
 /// Type-erased Scheme reference.

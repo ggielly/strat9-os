@@ -159,7 +159,7 @@ fn spawn_user_program_task(
 /// Performs the wait child exit operation.
 fn wait_child_exit(parent: TaskId, child: TaskId) -> Result<i32, &'static str> {
     let start = crate::process::scheduler::ticks();
-    const TIMEOUT_TICKS: u64 = 500; // ~5s at 100Hz
+    const TIMEOUT_TICKS: u64 = crate::arch::timer::TIMER_HZ * 5; // ~5s
     loop {
         match try_wait_child(parent, Some(child)) {
             WaitChildResult::Reaped { status, .. } => return Ok(status),
@@ -580,7 +580,9 @@ fn cow_test_smp_stress() -> bool {
     let start_ticks = crate::process::scheduler::ticks();
     while ready.load(Ordering::Acquire) < workers {
         crate::process::yield_task();
-        if crate::process::scheduler::ticks().saturating_sub(start_ticks) > 1_000 {
+        if crate::process::scheduler::ticks().saturating_sub(start_ticks)
+            > crate::arch::timer::TIMER_HZ * 10
+        {
             crate::serial_println!("[fork-test] smp stress: worker barrier timeout");
             return false;
         }
@@ -588,7 +590,9 @@ fn cow_test_smp_stress() -> bool {
     go.store(true, Ordering::Release);
     while done.load(Ordering::Acquire) < workers {
         crate::process::yield_task();
-        if crate::process::scheduler::ticks().saturating_sub(start_ticks) > 3_000 {
+        if crate::process::scheduler::ticks().saturating_sub(start_ticks)
+            > crate::arch::timer::TIMER_HZ * 30
+        {
             crate::serial_println!(
                 "[fork-test] smp stress: timeout waiting for workers ({}/{})",
                 done.load(Ordering::Acquire),

@@ -64,14 +64,9 @@ static CONSOLE_MODE: AtomicU8 = AtomicU8::new(0);
 /// Frame budget in scheduler ticks (0 = not configured).
 static PRESENT_INTERVAL_TICKS: AtomicU32 = AtomicU32::new(0);
 
-/// Timer tick rate, matching `PRESENT_MIN_TICKS` in the framebuffer layer.
-const TIMER_HZ: u32 = 100;
-
 /// Default console refresh rate.
 ///
-/// `TIMER_HZ / 50 = 2 ticks`, so a present is due every 2 scheduler ticks.
-/// Anything above 50 FPS needs a faster timer: 60+ would compute an interval
-/// of 1 tick and run at the 100 Hz timer rate instead.
+/// `TIMER_HZ / 50 = 20 ticks` at 1000 Hz, so a present is due every 20 ms.
 const DEFAULT_FPS: u32 = 50;
 
 impl ConsoleMode {
@@ -134,7 +129,8 @@ pub fn select(args: &KernelArgs) -> ConsoleMode {
         .and_then(|v| v.trim().parse::<u32>().ok())
         .filter(|fps| (1..=60).contains(fps))
         .unwrap_or(DEFAULT_FPS);
-    let interval = (TIMER_HZ / fps).max(1);
+    let timer_hz = crate::arch::timer::TIMER_HZ as u32;
+    let interval = (timer_hz / fps).max(1);
     PRESENT_INTERVAL_TICKS.store(interval, Ordering::Release);
 
     CONSOLE_MODE.store(mode as u8, Ordering::Release);
@@ -146,7 +142,7 @@ pub fn present_min_ticks() -> u64 {
     let configured = PRESENT_INTERVAL_TICKS.load(Ordering::Relaxed);
     if configured == 0 {
         // Not selected yet: use the compile-time default cadence.
-        (TIMER_HZ / DEFAULT_FPS) as u64
+        ((crate::arch::timer::TIMER_HZ as u32) / DEFAULT_FPS) as u64
     } else {
         configured as u64
     }

@@ -91,6 +91,8 @@ pub struct Port {
     send_waitq: WaitQueue,
     /// Tasks blocked because the queue is empty (waiting to receive).
     recv_waitq: WaitQueue,
+    /// Tasks polling the port through `SYS_HANDLE_WAIT(_MANY)`.
+    poll_waitq: WaitQueue,
 }
 
 impl Port {
@@ -103,6 +105,7 @@ impl Port {
             destroyed: AtomicBool::new(false),
             send_waitq: WaitQueue::new(),
             recv_waitq: WaitQueue::new(),
+            poll_waitq: WaitQueue::new(),
         }
     }
 
@@ -138,6 +141,7 @@ impl Port {
         let result = result.unwrap_or(Err(IpcError::TimedOut));
         if result.is_ok() {
             self.recv_waitq.wake_one();
+            self.poll_waitq.wake_all();
         }
         result
     }
@@ -174,6 +178,7 @@ impl Port {
         let result = result.unwrap_or(Err(IpcError::TimedOut));
         if result.is_ok() {
             self.send_waitq.wake_one();
+            self.poll_waitq.wake_all();
         }
         result
     }
@@ -189,6 +194,7 @@ impl Port {
         match self.queue.push(msg) {
             Ok(()) => {
                 self.recv_waitq.wake_one();
+                self.poll_waitq.wake_all();
                 Ok(())
             }
             Err(_) => Err(IpcError::WouldBlock),
@@ -202,6 +208,7 @@ impl Port {
     pub fn try_recv(&self) -> Result<Option<IpcMessage>, IpcError> {
         if let Some(msg) = self.queue.pop() {
             self.send_waitq.wake_one();
+            self.poll_waitq.wake_all();
             return Ok(Some(msg));
         }
         if self.destroyed.load(Ordering::Acquire) {
@@ -215,6 +222,12 @@ impl Port {
         self.destroyed.store(true, Ordering::Release);
         self.send_waitq.wake_all();
         self.recv_waitq.wake_all();
+        self.poll_waitq.wake_all();
+    }
+
+    /// Wait queue woken when the port's readiness state changes.
+    pub fn poll_waitq(&self) -> &WaitQueue {
+        &self.poll_waitq
     }
 
     /// Returns whether messages is available.
