@@ -119,54 +119,34 @@ async function endSession(reason) {
 // absolute RFB position into relative PS/2 deltas that are clipped at +-127 per
 // packet. A single big jump (fast mouse move) is therefore lost and the cursor
 // sticks. Split every move into small steps paced at the PS/2 report rate.
-function installPointerSmoothing(rfb, maxStep = 90, interval = 16) {
+// The guest polls HID at its own pace (a redraw under nested KVM can stall
+// it for hundreds of ms) while QEMU's HID queue only holds 16 pointer events.
+// Coalesce browser mouse moves to at most one event per interval and always
+// deliver the final position, otherwise a burst overflows the queue and the
+// cursor stays at a stale place.
+function installPointerThrottle(rfb, interval = 50) {
   const orig = rfb._sendMouse.bind(rfb);
-  let cx = 0, cy = 0, tx = null, ty = null, mask = 0, timer = null;
-  let synced = false, pending = null;
-
-  function pump() {
-    timer = setTimeout(() => {
-      if (tx === null) { timer = null; return; }
-      const dx = tx - cx, dy = ty - cy;
-      const d = Math.max(Math.abs(dx), Math.abs(dy));
-      if (d <= maxStep) {
-        cx = tx; cy = ty;
-        const done = tx === pending?.x && ty === pending?.y;
-        orig(cx, cy, mask);
-        tx = null; ty = null; timer = null;
-        return;
-      }
-      cx += Math.round(dx / d * maxStep);
-      cy += Math.round(dy / d * maxStep);
-      orig(cx, cy, mask);
-      pump();
-    }, interval);
-  }
-
-  // The guest has no absolute pointer (PS/2 only). QEMU turns our absolute
-  // position into relative deltas clipped at +-127 per packet, so a fast move
-  // is lost and the cursor never lands. Drag the guest cursor into the (0,0)
-  // corner first (it clamps there), which gives a known origin, then step
-  // toward the pointer in <=maxStep increments.
-  function home() {
-    cx = 1600; cy = 1200; tx = 0; ty = 0;
-    timer = setTimeout(function stepBack() {
-      cx -= Math.min(maxStep, cx);
-      cy -= Math.min(maxStep, cy);
-      orig(cx, cy, mask);
-      if (cx > 0 || cy > 0) timer = setTimeout(stepBack, interval);
-      else { synced = true; timer = null; if (pending) sendTo(pending.x, pending.y, pending.mask); }
-    }, interval);
-  }
-
-  function sendTo(x, y, m) {
-    mask = m;
-    if (!synced) { pending = { x, y, mask: m }; if (timer === null) home(); return; }
-    tx = x; ty = y;
-    if (timer === null) pump();
-  }
-
-  rfb._sendMouse = function (x, y, m) { sendTo(x, y, m); };
+  let last = 0, timer = null, pending = null;
+  rfb._sendMouse = function (x, y, mask) {
+    const now = Date.now();
+    if (timer === null && now - last >= interval) {
+      last = now;
+      orig(x, y, mask);
+      return;
+    }
+    pending = { x, y, mask };
+    if (timer === null) {
+      timer = setTimeout(() => {
+        timer = null;
+        if (pending) {
+          const p = pending;
+          pending = null;
+          last = Date.now();
+          orig(p.x, p.y, p.mask);
+        }
+      }, Math.max(0, interval - (now - last)));
+    }
+  };
 }
 
 async function startSession() {
@@ -195,7 +175,7 @@ async function startSession() {
   const url = `wss://demo.strat9-os.org${session.ws}`;
   setStatus("connecting…");
   rfb = new RFB(screenEl, url);
-  installPointerSmoothing(rfb);
+  installPointerThrottle(rfb);
   rfb.scaleViewport = true;
   rfb.resizeSession = true;
   rfb.compressionLevel = 2;
