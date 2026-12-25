@@ -190,6 +190,11 @@ def _spawn(assigned: bool) -> str | None:
                 "-drive", f"file={qemu_path(IMAGE)},format=raw,cache=unsafe",
                 "-snapshot",
                 "-device", "VGA",
+                # Absolute pointer + keyboard: QEMU then drives its VNC server
+                # in absolute mode, so the browser pointer maps 1:1.
+                "-device", "qemu-xhci",
+                "-device", "usb-kbd",
+                "-device", "usb-tablet",
                 "-vnc", f"127.0.0.1:{slot},websocket={ws_port}",
                 "-display", "none",
                 "-no-reboot",
