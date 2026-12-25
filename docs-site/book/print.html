@@ -932,6 +932,79 @@ the restarted strates.</p>
 <li><code>doc/2026-04-buddy-allocator-evolution.md</code> — historical design note (repository <code>doc/</code> directory)</li>
 <li><code>workspace/kernel-l2-tests/</code> — host-side tests that compile the real <code>buddy.rs</code>, <code>zone.rs</code>, <code>frame.rs</code> and <code>boot_alloc.rs</code> verbatim</li>
 </ul>
+<div style="break-before: page; page-break-before: always;"></div><h1 id="research-zero-copy-page-access-patterns-issue-61"><a class="header" href="#research-zero-copy-page-access-patterns-issue-61">Research: Zero-copy page access patterns (issue #61)</a></h1>
+<p>Source: <a href="https://redixhumayun.github.io/databases/2026/04/14/zero-copy-pages-in-rust.html">Zero-Copy Pages in Rust: Or How I Learned To Stop Worrying And Love Lifetimes</a>
+by Zaid Humayun (2026-04-14), companion repo <code>redixhumayun/simpledb</code>.</p>
+<h2 id="1-pattern-summary"><a class="header" href="#1-pattern-summary">1. Pattern summary</a></h2>
+<p>The article removes the copy between a buffer pool and its callers by returning <strong>borrowed
+views</strong> over pinned page bytes instead of owned <code>Vec&lt;u8&gt;</code>:</p>
+<pre><code class="language-text">BufferFrame { page: RwLock&lt;PageBytes&gt; }
+  -&gt; PageReadGuard&lt;'a&gt;  { page: RwLockReadGuard&lt;'a, PageBytes&gt; }
+  -&gt; HeapPage&lt;'a&gt;       { header, line_pointers, record_space: &amp;'a [u8] }
+</code></pre>
+<p>Two rules make it sound:</p>
+<ol>
+<li><strong>Pinning = holding a guard.</strong> The frame cannot be evicted or rewritten while the
+<code>RwLockReadGuard</code> is alive; the lifetime parameter ties every sub-slice to the guard,
+so the borrow checker forbids use-after-unpin.</li>
+<li><strong>Aliasing XOR mutability.</strong> The write path takes a single <code>RwLockWriteGuard</code> and
+re-parses a single <code>&amp;mut [u8]</code> body instead of keeping overlapping field slices.</li>
+</ol>
+<p>The benefit is O(1) reads with zero allocation; the cost is a lock held for the duration
+of the caller's access and the inability to hold a guard across an async/blocking point.</p>
+<h2 id="2-applicability-to-strat9-os"><a class="header" href="#2-applicability-to-strat9-os">2. Applicability to strat9-os</a></h2>
+<div class="table-wrapper"><table><thead><tr><th>Area</th><th>Current state</th><th>Verdict</th></tr></thead><tbody>
+<tr><td>COW / <code>fork()</code></td><td>Pages are shared, never copied until write fault (<code>memory/cow.rs</code>, <code>memory/ownership.rs</code>)</td><td>Already zero-copy; no change</td></tr>
+<tr><td>VFS <code>Scheme::read/write</code></td><td>Scheme writes directly into the caller's buffer (<code>vfs/scheme.rs:112,115</code>)</td><td>Already zero-copy at the boundary; the copy is inside each scheme, not at the VFS layer</td></tr>
+<tr><td>IPC</td><td>Shared rings via mmap</td><td>Already zero-copy</td></tr>
+<tr><td>Frame metadata</td><td><code>MetaSlot</code> is a fixed 64-byte cache-line slot (<code>memory/frame.rs:436</code>)</td><td>Not a slotted page; pattern not applicable</td></tr>
+<tr><td>Future page cache / block cache</td><td>Does not exist yet</td><td><strong>This is where the pattern applies</strong></td></tr>
+</tbody></table>
+</div>
+<h3 id="concrete-design-sketch-for-a-future-page-cache"><a class="header" href="#concrete-design-sketch-for-a-future-page-cache">Concrete design sketch (for a future page cache)</a></h3>
+<p>If strat9-os grows a kernel page cache (e.g. for a real filesystem or an executable
+mmap file backing), the article's shape maps cleanly onto the existing ownership layer:</p>
+<pre><code class="language-rust">/// One cached physical page, pinned while a guard is alive.
+pub struct CachedPage {
+    frame: PhysFrame,                 // pin held by the cache, not by the guard
+    bytes: RwLock&lt;PageBytes&gt;,         // PageBytes: [u8; PAGE_SIZE] wrapper
+}
+
+/// Read-side zero-copy view. Eviction cannot run until this drops.
+pub struct PageReadGuard&lt;'a&gt; {
+    page: RwLockReadGuard&lt;'a, PageBytes&gt;,
+}
+
+impl CachedPage {
+    pub fn read(&amp;self) -&gt; PageReadGuard&lt;'_&gt; {
+        PageReadGuard { page: self.bytes.read() }
+    }
+}
+
+pub struct PageWriteGuard&lt;'a&gt; {
+    page: RwLockWriteGuard&lt;'a, PageBytes&gt;,
+}</code></pre>
+<p>Rules to keep the kernel invariants intact:</p>
+<ul>
+<li>The cache's own pin on <code>PhysFrame</code> must be released <strong>before</strong> deciding to evict, and
+eviction must re-check the <code>RwLock</code> (same double-check as the article's
+<code>BufferFrame</code>), so <code>COW_LOCK</code>/ownership rules are never bypassed.</li>
+<li>Guards must never be held across a blocking VM operation or an IRQ-enabled section;
+they are strictly short-lived, caller-borrowed views.</li>
+<li>DMA-mapped frames are excluded from the cache (<code>frame_flags::DMA</code>), since a borrowed
+view does not imply cache maintenance.</li>
+</ul>
+<h2 id="3-recommendation"><a class="header" href="#3-recommendation">3. Recommendation</a></h2>
+<ul>
+<li><strong>Adopt</strong> the <code>PageReadGuard</code> / <code>PageWriteGuard</code> borrowing pattern for any future
+kernel page cache or buffer pool.</li>
+<li><strong>Do not</strong> retrofit it onto the current <code>MetaSlot</code> metadata array (fixed-size struct,
+not a slotted page) or the VFS <code>Scheme</code> trait (already takes caller-owned slices).</li>
+<li>Revisit when a page-cache consumer lands; at that point add the guard types next to
+that cache, not in <code>memory/</code>.</li>
+</ul>
+<h2 id="4-status"><a class="header" href="#4-status">4. Status</a></h2>
+<p>Research complete; no code change required in the current tree.</p>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="boot-sequence"><a class="header" href="#boot-sequence">Boot Sequence</a></h1>
 <p>Strat9 OS boots on <strong>x86_64 only</strong>, through a homemade Rust UEFI application. There is no BIOS bootloader, no 16-bit real-mode stage, and no Limine: firmware enters the bootloader already in long mode, the bootloader builds page tables, calls <code>ExitBootServices</code>, and switches CR3 straight into the kernel.</p>
 <blockquote>
