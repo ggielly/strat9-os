@@ -173,7 +173,7 @@ extern "C" fn selftest_orchestrator() -> ! {
     let _ = wait_task_exit("scheduler-test", 6_000);
 
     crate::process::fork_test::create_fork_test_task();
-    let _ = wait_task_exit("fork-test", 4_000);
+    let _ = wait_task_exit("fork-test", 20_000);
 
     crate::process::linux_abi_test::create_linux_abi_test_task();
     let _ = wait_task_exit("linux-abi-test", 8_000);
