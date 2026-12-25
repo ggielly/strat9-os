@@ -20,7 +20,7 @@
  * Copyright (C) 2023-26 Guillaume Gielly
  */
 
-//! Strat9-OS Kernel (Bedrock)
+//! Strat9-OS Kernel (Le_Socle)
 //!
 //! A minimal microkernel handling:
 //! - Scheduling
@@ -563,7 +563,7 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
 
     serial_println!("");
     serial_println!("=======================================================================================================");
-    serial_println!("  strat9-OS kernel v0.1.0 (Bedrock)");
+    serial_println!("  strat9-OS kernel v0.1.0 (Le_Socle)");
     serial_println!("  Copyright (c) 2024-26 Guillaume Gielly - GPLv3 License");
     serial_println!("");
     serial_println!("  This software is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY, without");

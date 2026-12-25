@@ -4,7 +4,7 @@ publish = false
 edition = "2021"
 license = "GPL-3.0-or-later"
 
-# L2 host-test harness: compiles PURE modules of the Bedrock kernel verbatim
+# L2 host-test harness: compiles PURE modules of the Le_Socle kernel verbatim
 # (via #[path] includes) against functional stand-ins for hardware-bound
 # dependencies (IRQ tokens, frame allocator). Zero modification of kernel
 # sources -> no merge friction with active development branches.

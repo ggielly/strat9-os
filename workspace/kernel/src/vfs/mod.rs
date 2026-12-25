@@ -2246,7 +2246,7 @@ pub fn init() {
     let kernel_scheme = KernelScheme::new();
 
     // Register some basic kernel files
-    static VERSION: &[u8] = b"Strat9-OS v0.1.0 (Bedrock)\n";
+    static VERSION: &[u8] = b"Strat9-OS v0.1.0 (Le_Socle)\n";
     kernel_scheme.register("version", VERSION.as_ptr(), VERSION.len());
 
     static CMDLINE: &[u8] = b"quiet loglevel=debug\n";

@@ -921,7 +921,7 @@ pub(super) fn cmd_silos_impl(_args: &[String]) -> Result<(), ShellError> {
 
 /// Display kernel version
 pub(super) fn cmd_version_impl(_args: &[String]) -> Result<(), ShellError> {
-    shell_println!("Strat9-OS v0.1.0 (Bedrock)");
+    shell_println!("Strat9-OS v0.1.0 (Le_Socle)");
     shell_println!("Build: x86_64-unknown-none");
     shell_println!("Features: SMP, APIC, VirtIO, IPC, Schemes");
     Ok(())

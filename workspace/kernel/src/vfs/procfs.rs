@@ -202,7 +202,7 @@ impl ProcScheme {
 
     /// Generate /proc/version content
     fn get_version(&self) -> String {
-        format!("Strat9-OS version 0.1.0 (Bedrock) #1 SMP x86_64 Strat9\n")
+        format!("Strat9-OS version 0.1.0 (Le_Socle) #1 SMP x86_64 Strat9\n")
     }
 
     /// Generate /proc/silos content
