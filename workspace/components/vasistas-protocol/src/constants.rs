@@ -46,8 +46,22 @@ pub const CURSOR_SHAPE_RESIZE_V: u32 = 4;
 pub const CURSOR_SHAPE_RESIZE_NWSE: u32 = 5;
 /// `SET_CURSOR_SHAPE` shape: diagonal resize (NE-SW double arrow).
 pub const CURSOR_SHAPE_RESIZE_NESW: u32 = 6;
+/// `SET_CURSOR_SHAPE` shape: wait/busy hourglass.
+pub const CURSOR_SHAPE_WAIT: u32 = 7;
+/// `SET_CURSOR_SHAPE` shape: move (four-way arrow).
+pub const CURSOR_SHAPE_MOVE: u32 = 8;
+/// `SET_CURSOR_SHAPE` shape: crosshair (precision).
+pub const CURSOR_SHAPE_CROSSHAIR: u32 = 9;
+/// `SET_CURSOR_SHAPE` shape: not-allowed (circle with slash).
+pub const CURSOR_SHAPE_NOT_ALLOWED: u32 = 10;
+/// `SET_CURSOR_SHAPE` shape: help (arrow with question mark).
+pub const CURSOR_SHAPE_HELP: u32 = 11;
+/// `SET_CURSOR_SHAPE` shape: grab (open hand).
+pub const CURSOR_SHAPE_GRAB: u32 = 12;
+/// `SET_CURSOR_SHAPE` shape: grabbing (closed hand).
+pub const CURSOR_SHAPE_GRABBING: u32 = 13;
 /// Highest valid `SET_CURSOR_SHAPE` shape.
-pub const CURSOR_SHAPE_MAX: u32 = CURSOR_SHAPE_RESIZE_NESW;
+pub const CURSOR_SHAPE_MAX: u32 = CURSOR_SHAPE_GRABBING;
 
 /// `IMPORT_RESULT` status: the buffer was imported.
 pub const IMPORT_OK: u32 = 0;

@@ -1451,7 +1451,7 @@ mod tests {
 
     #[test]
     fn cursor_assets_have_pixels_and_valid_hotspots() {
-        let tables: [&[[u8; 16]; 16]; 8] = [
+        let tables: [&[[u8; 16]; 16]; 14] = [
             &cursor_assets::CURSOR_ARROW,
             &cursor_assets::CURSOR_IBEAM,
             &cursor_assets::CURSOR_WAIT,
@@ -1460,6 +1460,12 @@ mod tests {
             &cursor_assets::CURSOR_RESIZE_V,
             &cursor_assets::CURSOR_RESIZE_NWSE,
             &cursor_assets::CURSOR_RESIZE_NESW,
+            &cursor_assets::CURSOR_MOVE,
+            &cursor_assets::CURSOR_CROSSHAIR,
+            &cursor_assets::CURSOR_NOT_ALLOWED,
+            &cursor_assets::CURSOR_HELP,
+            &cursor_assets::CURSOR_GRAB,
+            &cursor_assets::CURSOR_GRABBING,
         ];
         for table in tables {
             assert!(table.iter().flatten().any(|&style| style != 0));

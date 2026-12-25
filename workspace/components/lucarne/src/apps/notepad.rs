@@ -31,6 +31,7 @@ use lucarne_theme::{
 
 use super::{App, AppAction, AppEnv, KeyEvent};
 use crate::{desktop::Canvas, vfs};
+use vasistas_protocol::CURSOR_SHAPE_TEXT;
 
 const MAX_TEXT: usize = 65_536;
 const MAX_PATH: usize = 128;
@@ -519,6 +520,17 @@ impl App for Notepad {
             let ty =
                 info_rect.y + ((info_rect.h as i32 - win95::font_line_height() as i32).max(0)) / 2;
             win95::draw_text_aa(canvas, clip.x, ty, &info, win95::WINDOW_TEXT, clip);
+        }
+    }
+
+    fn cursor_at(&self, local_x: i32, local_y: i32, env: &AppEnv) -> Option<u32> {
+        let l = layout(env.content);
+        let x = env.content.x + local_x;
+        let y = env.content.y + local_y;
+        if point_in(l.editor, x, y) || point_in(l.path_field, x, y) {
+            Some(CURSOR_SHAPE_TEXT)
+        } else {
+            None
         }
     }
 

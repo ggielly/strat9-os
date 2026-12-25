@@ -23,15 +23,14 @@
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
 
+use super::{meta, App, AppAction, AppEnv, ColumnPress, ColumnState, KeyEvent, WinKind};
+use crate::{desktop::Canvas, vfs};
 use lucarne_core::{calc, columns, editor::TextEdit, path, selection};
 use lucarne_theme::{
     serenity::{Rect, Target as _},
     win95,
 };
-use vasistas_protocol::CURSOR_SHAPE_RESIZE_H;
-
-use super::{meta, App, AppAction, AppEnv, ColumnState, KeyEvent, WinKind};
-use crate::{desktop::Canvas, vfs};
+use vasistas_protocol::{CURSOR_SHAPE_RESIZE_H, CURSOR_SHAPE_TEXT};
 
 const MAX_QUERY: usize = 128;
 const MAX_RESULTS: usize = 128;
@@ -99,6 +98,7 @@ struct Layout {
     header_path: Rect,
     list: Rect,
     scrollbar: Rect,
+    hscroll: Option<Rect>,
     status: Rect,
     visible_rows: usize,
 }
@@ -174,8 +174,11 @@ fn layout(content: Rect, quick_rows: usize, cols: &ColumnState) -> Layout {
         h: STATUS_H,
     };
     let header_y = y;
+    let scroll_w = SCROLLBAR_W.min(inner_w);
+    let list_w = inner_w.saturating_sub(scroll_w + 2);
     let mut col_w = [0u32; 2];
-    cols.fitted_into(inner_w, &COLUMN_WEIGHTS, columns::MIN_COLUMN_W, &mut col_w);
+    cols.fitted_into(list_w, &COLUMN_WEIGHTS, columns::MIN_COLUMN_W, &mut col_w);
+    let content_w = columns::content_width(&col_w);
     let name_w = col_w[0];
     let header_name = Rect {
         x: left,
@@ -191,8 +194,19 @@ fn layout(content: Rect, quick_rows: usize, cols: &ColumnState) -> Layout {
     };
     let list_y = header_y + HEADER_H as i32 + 2;
     let list_bottom = status.y - GAP;
-    let list_h = (list_bottom - list_y).max(0) as u32;
-    let scroll_w = SCROLLBAR_W.min(inner_w);
+    let full_list_h = (list_bottom - list_y).max(0) as u32;
+    let hscroll_on = content_w > list_w && list_w > 0 && full_list_h > LIST_ROW_H;
+    let list_h = full_list_h - if hscroll_on { LIST_ROW_H } else { 0 };
+    let hscroll = if hscroll_on {
+        Some(Rect {
+            x: left,
+            y: list_y + list_h as i32,
+            w: list_w,
+            h: LIST_ROW_H,
+        })
+    } else {
+        None
+    };
     let scrollbar = Rect {
         x: right - scroll_w as i32,
         y: list_y,
@@ -202,7 +216,7 @@ fn layout(content: Rect, quick_rows: usize, cols: &ColumnState) -> Layout {
     let list = Rect {
         x: left,
         y: list_y,
-        w: inner_w.saturating_sub(scroll_w + 2),
+        w: list_w,
         h: list_h,
     };
     let visible_rows = (list_h / LIST_ROW_H) as usize;
@@ -216,6 +230,7 @@ fn layout(content: Rect, quick_rows: usize, cols: &ColumnState) -> Layout {
         header_path,
         list,
         scrollbar,
+        hscroll,
         status,
         visible_rows,
     }
@@ -434,8 +449,22 @@ impl SearchApp {
             searched: false,
             query_dirty: false,
             last_click: None,
-            cols: ColumnState::new(),
+            cols: ColumnState::with_key("search"),
         }
+    }
+
+    fn autofit_width(&self, divider: usize) -> u32 {
+        let labels = ["Name", "Path"];
+        let mut max_px = win95::text_width(labels.get(divider).copied().unwrap_or(""));
+        for hit in self.results.iter().take(1024) {
+            let px = match divider {
+                0 => 22u32.saturating_add(win95::text_width(&hit.name)),
+                1 => 4u32.saturating_add(win95::text_width(&hit.path)),
+                _ => 0,
+            };
+            max_px = max_px.max(px);
+        }
+        columns::auto_fit_width(max_px, 12, columns::MIN_COLUMN_W, columns::MAX_COLUMN_W)
     }
 
     fn clear_all(&mut self) {
@@ -675,26 +704,53 @@ impl App for SearchApp {
             }
         }
 
-        win95::paint_header_cell(canvas, l.header_name, "Name", false);
-        win95::paint_header_cell(canvas, l.header_path, "Path", false);
+        let content_w = l.header_name.w.saturating_add(l.header_path.w);
+        let scroll_x = self
+            .cols
+            .scroll_x()
+            .min(columns::max_scroll_content(content_w, l.list.w)) as i32;
         let header = Rect {
             x: l.header_name.x,
             y: l.header_name.y,
-            w: l.header_name.w.saturating_add(l.header_path.w),
+            w: l.list.w.min(content_w),
             h: l.header_name.h,
         };
-        let div_x = l.header_name.x + l.header_name.w as i32;
+        let header_clip = Rect {
+            x: l.header_name.x,
+            y: l.header_name.y,
+            w: l.list.w,
+            h: l.header_name.h,
+        };
+        win95::paint_header_cell_clipped(
+            canvas,
+            Rect {
+                x: l.header_name.x - scroll_x,
+                y: l.header_name.y,
+                w: l.header_name.w,
+                h: l.header_name.h,
+            },
+            header_clip,
+            "Name",
+            false,
+        );
+        win95::paint_header_cell_clipped(
+            canvas,
+            Rect {
+                x: l.header_path.x - scroll_x,
+                y: l.header_path.y,
+                w: l.header_path.w,
+                h: l.header_path.h,
+            },
+            header_clip,
+            "Path",
+            false,
+        );
+        let div_x = l.header_name.x + l.header_name.w as i32 - scroll_x;
         win95::paint_header_divider(canvas, header, div_x, self.cols.highlighted() == Some(0));
 
         let visible = l.visible_rows;
         let scroll = self.paint_scroll(visible);
         if visible > 0 && !self.results.is_empty() {
-            let path_w = (l.list.x + l.list.w as i32 - l.header_path.x).max(0) as u32;
-            let name_w = l
-                .header_name
-                .w
-                .saturating_sub(22)
-                .min(l.list.w.saturating_sub(22));
             for slot in 0..visible {
                 let ri = scroll + slot;
                 let Some(hit) = self.results.get(ri) else {
@@ -716,23 +772,46 @@ impl App for SearchApp {
                         _ => win95::WindowIcon::TextFile,
                     }
                 };
-                win95::paint_icon16(canvas, row.x + 2, row.y + 1, icon);
+                let icon_x = row.x + 2 - scroll_x;
+                if icon_x >= l.list.x && icon_x + 16 <= l.list.x + l.list.w as i32 {
+                    win95::paint_icon16(canvas, icon_x, row.y + 1, icon);
+                }
                 let ty = row.y + ((row.h as i32 - win95::font_line_height() as i32).max(0)) / 2;
-                let name_clip = Rect {
-                    x: l.header_name.x + 22,
+                let name_cell = Rect {
+                    x: l.header_name.x + 22 - scroll_x,
                     y: row.y,
-                    w: name_w,
+                    w: l.header_name.w.saturating_sub(22),
                     h: row.h,
                 };
-                win95::draw_text_aa(canvas, name_clip.x, ty, &hit.name, fg, name_clip);
-                let path_clip = Rect {
-                    x: l.header_path.x,
+                let name_clip = intersect(name_cell, l.list);
+                if name_clip.w > 0 {
+                    win95::draw_text_aa(canvas, name_cell.x, ty, &hit.name, fg, name_clip);
+                }
+                let path_cell = Rect {
+                    x: l.header_path.x - scroll_x,
                     y: row.y,
-                    w: path_w,
+                    w: l.header_path.w,
                     h: row.h,
                 };
-                win95::draw_text_aa(canvas, path_clip.x, ty, &hit.path, fg, path_clip);
+                let path_clip = intersect(path_cell, l.list);
+                if path_clip.w > 0 {
+                    win95::draw_text_aa(canvas, path_cell.x, ty, &hit.path, fg, path_clip);
+                }
             }
+        }
+        if self.cols.highlighted() == Some(0) {
+            win95::paint_column_guide(canvas, l.list, div_x, win95::SELECTION);
+        }
+        if let Some(hs) = l.hscroll {
+            win95::paint_scrollbar_h(
+                canvas,
+                hs,
+                pal,
+                scroll_x,
+                0,
+                content_w.min(i32::MAX as u32) as i32,
+                l.list.w.min(i32::MAX as u32) as i32,
+            );
         }
 
         win95::paint_scrollbar(
@@ -777,22 +856,40 @@ impl App for SearchApp {
             self.clear_all();
             return true;
         }
+        let content_w = l.header_name.w.saturating_add(l.header_path.w);
+        let scroll_x = self
+            .cols
+            .scroll_x()
+            .min(columns::max_scroll_content(content_w, l.list.w)) as i32;
         let header = Rect {
             x: l.header_name.x,
             y: l.header_name.y,
-            w: l.header_name.w.saturating_add(l.header_path.w),
+            w: l.list.w,
             h: l.header_name.h,
         };
-        if point_in(header, x, y)
-            && self.cols.press(
-                header.w,
+        if point_in(header, x, y) || point_in(l.list, x, y) {
+            match self.cols.press(
+                l.list.w,
                 &COLUMN_WEIGHTS,
                 columns::MIN_COLUMN_W,
-                header.x,
+                l.header_name.x - scroll_x,
                 x,
-            )
-        {
-            return true;
+                env.now_ns,
+            ) {
+                ColumnPress::None => {}
+                ColumnPress::Drag(_) => return true,
+                ColumnPress::AutoFit(i) => {
+                    let w = self.autofit_width(i);
+                    self.cols
+                        .set_width(i, w, l.list.w, &COLUMN_WEIGHTS, columns::MIN_COLUMN_W);
+                    return true;
+                }
+            }
+        }
+        if let Some(hs) = l.hscroll {
+            if point_in(hs, x, y) {
+                return self.cols.hbar_press(hs, x, content_w, l.list.w);
+            }
         }
         if point_in(l.quick, x, y) {
             for i in 0..self.quick.len() {
@@ -854,31 +951,37 @@ impl App for SearchApp {
         _out: &mut Vec<AppAction>,
     ) -> bool {
         let l = layout(env.content, self.quick.len(), &self.cols);
-        if self.cols.dragging() {
-            let x = env.content.x + local_x;
-            return self.cols.motion(
-                l.header_name.w.saturating_add(l.header_path.w),
-                &COLUMN_WEIGHTS,
-                columns::MIN_COLUMN_W,
-                x,
-            );
-        }
         let x = env.content.x + local_x;
         let y = env.content.y + local_y;
+        let content_w = l.header_name.w.saturating_add(l.header_path.w);
+        if self.cols.dragging() {
+            return self
+                .cols
+                .motion(l.list.w, &COLUMN_WEIGHTS, columns::MIN_COLUMN_W, x);
+        }
+        if self.cols.hbar_dragging() {
+            if let Some(hs) = l.hscroll {
+                return self.cols.hbar_motion(hs, x, content_w, l.list.w);
+            }
+            return false;
+        }
+        let scroll_x = self
+            .cols
+            .scroll_x()
+            .min(columns::max_scroll_content(content_w, l.list.w)) as i32;
         let header = Rect {
             x: l.header_name.x,
             y: l.header_name.y,
-            w: l.header_name.w.saturating_add(l.header_path.w),
+            w: l.list.w,
             h: l.header_name.h,
         };
-        let in_header = point_in(header, x, y);
         self.cols.hover_update(
-            header.w,
+            l.list.w,
             &COLUMN_WEIGHTS,
             columns::MIN_COLUMN_W,
-            header.x,
+            l.header_name.x - scroll_x,
             x,
-            in_header,
+            point_in(header, x, y) || point_in(l.list, x, y),
         )
     }
 
@@ -890,28 +993,45 @@ impl App for SearchApp {
         _env: &AppEnv,
         _out: &mut Vec<AppAction>,
     ) -> bool {
-        self.cols.release()
+        let ended = self.cols.release();
+        if ended {
+            self.cols.save_widths();
+        }
+        ended
     }
 
     fn cursor_at(&self, local_x: i32, local_y: i32, env: &AppEnv) -> Option<u32> {
-        if self.cols.dragging() {
+        if self.cols.dragging() || self.cols.hbar_dragging() {
             return Some(CURSOR_SHAPE_RESIZE_H);
         }
         let l = layout(env.content, self.quick.len(), &self.cols);
         let x = env.content.x + local_x;
         let y = env.content.y + local_y;
+        if point_in(l.query, x, y) {
+            return Some(CURSOR_SHAPE_TEXT);
+        }
+        let content_w = l.header_name.w.saturating_add(l.header_path.w);
+        let scroll_x = self
+            .cols
+            .scroll_x()
+            .min(columns::max_scroll_content(content_w, l.list.w)) as i32;
         let header = Rect {
             x: l.header_name.x,
             y: l.header_name.y,
-            w: l.header_name.w.saturating_add(l.header_path.w),
+            w: l.list.w,
             h: l.header_name.h,
         };
-        if !point_in(header, x, y) {
+        if !(point_in(header, x, y) || point_in(l.list, x, y)) {
             return None;
         }
         let widths = [l.header_name.w, l.header_path.w];
-        columns::hit_divider(&widths, header.x, x, columns::COLUMN_GRIP_TOLERANCE)
-            .map(|_| CURSOR_SHAPE_RESIZE_H)
+        columns::hit_divider(
+            &widths,
+            l.header_name.x - scroll_x,
+            x,
+            columns::COLUMN_GRIP_TOLERANCE,
+        )
+        .map(|_| CURSOR_SHAPE_RESIZE_H)
     }
 
     fn pointer_axis(
@@ -922,11 +1042,16 @@ impl App for SearchApp {
         env: &AppEnv,
         _out: &mut Vec<AppAction>,
     ) -> bool {
-        if delta == 0 || self.results.is_empty() {
+        if delta == 0 {
             return false;
         }
         let l = layout(env.content, self.quick.len(), &self.cols);
-        if l.visible_rows == 0 {
+        if env.shift {
+            let content_w = l.header_name.w.saturating_add(l.header_path.w);
+            let dx = if delta > 0 { -32 } else { 32 };
+            return self.cols.scroll_by(dx, content_w, l.list.w);
+        }
+        if self.results.is_empty() || l.visible_rows == 0 {
             return false;
         }
         let current = self.paint_scroll(l.visible_rows);

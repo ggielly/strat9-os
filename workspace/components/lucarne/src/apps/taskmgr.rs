@@ -21,6 +21,8 @@
  */
 //! Task manager application: processes, memory performance and silos.
 
+use super::{App, AppAction, AppEnv, ColumnPress, ColumnState, KeyEvent};
+use crate::{desktop::Canvas, vfs};
 use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
 use lucarne_core::{
     columns,
@@ -32,9 +34,6 @@ use lucarne_theme::{
     win95,
 };
 use vasistas_protocol::CURSOR_SHAPE_RESIZE_H;
-
-use super::{App, AppAction, AppEnv, ColumnState, KeyEvent};
-use crate::{desktop::Canvas, vfs};
 
 const MAX_PROCS: usize = 128;
 const MAX_SILO_ROWS: usize = 64;
@@ -137,8 +136,8 @@ pub fn new() -> Box<dyn App> {
         },
         selected_silo: None,
         scroll_silo: 0,
-        proc_cols: ColumnState::new(),
-        silo_cols: ColumnState::new(),
+        proc_cols: ColumnState::with_key("taskmgr.proc"),
+        silo_cols: ColumnState::with_key("taskmgr.silos"),
         last_refresh_ns: 0,
     };
     app.refresh();
@@ -267,6 +266,41 @@ fn silo_mem_text(raw: &str) -> String {
 }
 
 impl TaskManager {
+    fn proc_autofit_width(&self, divider: usize) -> u32 {
+        let mut max_px = win95::text_width(PROC_COLS.get(divider).copied().unwrap_or(""));
+        for row in self.procs.iter().take(1024) {
+            let text = match divider {
+                0 => format!("{}", row.pid),
+                1 => row.name.clone(),
+                2 => row.state.clone(),
+                3 => format!("{}", row.ppid),
+                4 => match row.mem_kb {
+                    Some(kb) => procfs::format_bytes(kb.saturating_mul(1024)),
+                    None => String::from("n/a"),
+                },
+                _ => String::new(),
+            };
+            max_px = max_px.max(3u32.saturating_add(win95::text_width(&text)));
+        }
+        columns::auto_fit_width(max_px, 12, columns::MIN_COLUMN_W, columns::MAX_COLUMN_W)
+    }
+
+    fn silo_autofit_width(&self, divider: usize) -> u32 {
+        let labels = self.services_labels();
+        let label = labels.get(divider).copied().unwrap_or("");
+        let mut max_px = win95::text_width(label);
+        for row in self.silos.rows.iter().take(1024) {
+            let raw = silo_cell(row, divider);
+            let text = if label.to_ascii_lowercase().contains("mem") {
+                silo_mem_text(raw)
+            } else {
+                String::from(raw)
+            };
+            max_px = max_px.max(3u32.saturating_add(win95::text_width(&text)));
+        }
+        columns::auto_fit_width(max_px, 12, columns::MIN_COLUMN_W, columns::MAX_COLUMN_W)
+    }
+
     fn refresh(&mut self) {
         self.refresh_processes();
         self.refresh_memory();
@@ -478,14 +512,22 @@ impl TaskManager {
             content,
         );
 
-        let (area, track, visible) = rows_area(width, height);
-        let mut cols = [0u32; 5];
-        self.proc_cols
-            .fitted_into(area.w, &PROC_WEIGHTS, columns::MIN_COLUMN_W, &mut cols);
+        let view = table_geom(width, height, &self.proc_cols, &PROC_WEIGHTS);
+        let area = view.area;
+        let track = view.track;
+        let visible = view.visible;
+        let cols = view.widths;
+        let content_w = columns::content_width(&cols);
+        let scroll_x = self
+            .proc_cols
+            .scroll_x()
+            .min(columns::max_scroll_content(content_w, area.w)) as i32;
         self.paint_table_header(
             canvas,
             content,
             area.x,
+            area.w,
+            scroll_x,
             &cols,
             &PROC_COLS,
             self.proc_cols.highlighted(),
@@ -507,6 +549,7 @@ impl TaskManager {
                 visible as i32,
             );
         }
+        let viewport = on(content, area);
         for vi in 0..visible {
             let idx = scroll + vi;
             if idx >= count {
@@ -545,6 +588,32 @@ impl TaskManager {
                     mem.as_str(),
                 ],
                 color,
+                scroll_x,
+                viewport,
+            );
+        }
+        if let Some(i) = self.proc_cols.highlighted() {
+            let mut edge = area.x as i64;
+            for w in cols.iter().take(i + 1) {
+                edge += *w as i64;
+            }
+            win95::paint_column_guide(
+                canvas,
+                viewport,
+                content.x + edge as i32 - scroll_x,
+                win95::SELECTION,
+            );
+        }
+        if let Some(hs) = view.hscroll {
+            let track = on(content, hs);
+            win95::paint_scrollbar_h(
+                canvas,
+                track,
+                palette,
+                scroll_x,
+                0,
+                content_w.min(i32::MAX as u32) as i32,
+                area.w.min(i32::MAX as u32) as i32,
             );
         }
 
@@ -792,16 +861,24 @@ impl TaskManager {
             content,
         );
 
-        let (area, track, visible) = rows_area(width, height);
         let labels = self.services_labels();
         let weights = self.services_weights();
-        let mut cols = vec![0u32; labels.len()];
-        self.silo_cols
-            .fitted_into(area.w, &weights, columns::MIN_COLUMN_W, &mut cols);
+        let view = table_geom(width, height, &self.silo_cols, &weights);
+        let area = view.area;
+        let track = view.track;
+        let visible = view.visible;
+        let cols = view.widths;
+        let content_w = columns::content_width(&cols);
+        let scroll_x = self
+            .silo_cols
+            .scroll_x()
+            .min(columns::max_scroll_content(content_w, area.w)) as i32;
         self.paint_table_header(
             canvas,
             content,
             area.x,
+            area.w,
+            scroll_x,
             &cols,
             &labels,
             self.silo_cols.highlighted(),
@@ -823,6 +900,7 @@ impl TaskManager {
                 visible as i32,
             );
         }
+        let viewport = on(content, area);
         for vi in 0..visible {
             let idx = scroll + vi;
             let Some(row) = self.silos.rows.get(idx) else {
@@ -855,7 +933,31 @@ impl TaskManager {
                 })
                 .collect();
             let cells: Vec<&str> = cells_owned.iter().map(String::as_str).collect();
-            paint_cells(canvas, surf, &cols, &cells, color);
+            paint_cells(canvas, surf, &cols, &cells, color, scroll_x, viewport);
+        }
+        if let Some(i) = self.silo_cols.highlighted() {
+            let mut edge = area.x as i64;
+            for w in cols.iter().take(i + 1) {
+                edge += *w as i64;
+            }
+            win95::paint_column_guide(
+                canvas,
+                viewport,
+                content.x + edge as i32 - scroll_x,
+                win95::SELECTION,
+            );
+        }
+        if let Some(hs) = view.hscroll {
+            let track = on(content, hs);
+            win95::paint_scrollbar_h(
+                canvas,
+                track,
+                palette,
+                scroll_x,
+                0,
+                content_w.min(i32::MAX as u32) as i32,
+                area.w.min(i32::MAX as u32) as i32,
+            );
         }
 
         let details = details_rect(width, height);
@@ -911,44 +1013,54 @@ impl TaskManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn paint_table_header(
         &self,
         canvas: &mut Canvas,
         content: Rect,
         x: i32,
+        viewport_w: u32,
+        scroll_x: i32,
         cols: &[u32],
         labels: &[&str],
         highlighted: Option<usize>,
     ) {
+        let clip = on(
+            content,
+            Rect {
+                x,
+                y: HEADER_Y,
+                w: viewport_w,
+                h: HEADER_H,
+            },
+        );
         let mut cx = x;
         for (i, &width) in cols.iter().enumerate() {
             let cell_local = Rect {
-                x: cx,
+                x: cx - scroll_x,
                 y: HEADER_Y,
                 w: width,
                 h: HEADER_H,
             };
             let surf = on(content, cell_local);
-            win95::paint_header_cell(canvas, surf, labels.get(i).copied().unwrap_or(""), false);
+            win95::paint_header_cell_clipped(
+                canvas,
+                surf,
+                clip,
+                labels.get(i).copied().unwrap_or(""),
+                false,
+            );
             cx += width as i32;
         }
-        let total_w: u32 = cols
-            .iter()
-            .fold(0u64, |acc, &w| acc + w as u64)
-            .min(u32::MAX as u64) as u32;
-        let header = on(
-            content,
-            Rect {
-                x,
-                y: HEADER_Y,
-                w: total_w,
-                h: HEADER_H,
-            },
-        );
-        let mut div_x = header.x as i64;
+        let mut div_x = clip.x as i64;
         for (i, &width) in cols.iter().enumerate().take(cols.len().saturating_sub(1)) {
             div_x += width as i64;
-            win95::paint_header_divider(canvas, header, div_x as i32, highlighted == Some(i));
+            win95::paint_header_divider(
+                canvas,
+                clip,
+                div_x as i32 - scroll_x,
+                highlighted == Some(i),
+            );
         }
     }
 }
@@ -1010,24 +1122,73 @@ impl App for TaskManager {
         if self.tab != 0 && self.tab != 2 {
             return false;
         }
-        let (area, _, visible) = rows_area(width, height);
+        let view = if self.tab == 0 {
+            table_geom(width, height, &self.proc_cols, &PROC_WEIGHTS)
+        } else {
+            let weights = self.services_weights();
+            table_geom(width, height, &self.silo_cols, &weights)
+        };
+        let area = view.area;
+        let visible = view.visible;
         let header = table_header_rect(width, height);
-        if in_rect(header, local_x, local_y) {
-            let started = if self.tab == 0 {
+        let content_w = columns::content_width(&view.widths);
+        let scroll_x = if self.tab == 0 {
+            self.proc_cols.scroll_x()
+        } else {
+            self.silo_cols.scroll_x()
+        }
+        .min(columns::max_scroll_content(content_w, area.w)) as i32;
+        if in_rect(header, local_x, local_y) || in_rect(area, local_x, local_y) {
+            let pressed = if self.tab == 0 {
                 self.proc_cols.press(
                     area.w,
                     &PROC_WEIGHTS,
                     columns::MIN_COLUMN_W,
-                    header.x,
+                    header.x - scroll_x,
                     local_x,
+                    env.now_ns,
                 )
             } else {
                 let weights = self.services_weights();
-                self.silo_cols
-                    .press(area.w, &weights, columns::MIN_COLUMN_W, header.x, local_x)
+                self.silo_cols.press(
+                    area.w,
+                    &weights,
+                    columns::MIN_COLUMN_W,
+                    header.x - scroll_x,
+                    local_x,
+                    env.now_ns,
+                )
             };
-            if started {
-                return true;
+            match pressed {
+                ColumnPress::None => {}
+                ColumnPress::Drag(_) => return true,
+                ColumnPress::AutoFit(i) => {
+                    if self.tab == 0 {
+                        let w = self.proc_autofit_width(i);
+                        self.proc_cols.set_width(
+                            i,
+                            w,
+                            area.w,
+                            &PROC_WEIGHTS,
+                            columns::MIN_COLUMN_W,
+                        );
+                    } else {
+                        let weights = self.services_weights();
+                        let w = self.silo_autofit_width(i);
+                        self.silo_cols
+                            .set_width(i, w, area.w, &weights, columns::MIN_COLUMN_W);
+                    }
+                    return true;
+                }
+            }
+        }
+        if let Some(hs) = view.hscroll {
+            if in_rect(hs, local_x, local_y) {
+                return if self.tab == 0 {
+                    self.proc_cols.hbar_press(hs, local_x, content_w, area.w)
+                } else {
+                    self.silo_cols.hbar_press(hs, local_x, content_w, area.w)
+                };
             }
         }
         if visible == 0 || !in_rect(area, local_x, local_y) {
@@ -1063,9 +1224,16 @@ impl App for TaskManager {
         }
         let width = env.content.w;
         let height = env.content.h;
-        let (area, _, _) = rows_area(width, height);
+        let view = if self.tab == 0 {
+            table_geom(width, height, &self.proc_cols, &PROC_WEIGHTS)
+        } else {
+            let weights = self.services_weights();
+            table_geom(width, height, &self.silo_cols, &weights)
+        };
+        let area = view.area;
         let header = table_header_rect(width, height);
-        let in_header = in_rect(header, local_x, local_y);
+        let content_w = columns::content_width(&view.widths);
+        let in_table = in_rect(header, local_x, local_y) || in_rect(area, local_x, local_y);
         if self.tab == 0 {
             if self.proc_cols.dragging() {
                 return self.proc_cols.motion(
@@ -1075,13 +1243,23 @@ impl App for TaskManager {
                     local_x,
                 );
             }
+            if self.proc_cols.hbar_dragging() {
+                if let Some(hs) = view.hscroll {
+                    return self.proc_cols.hbar_motion(hs, local_x, content_w, area.w);
+                }
+                return false;
+            }
+            let scroll_x =
+                self.proc_cols
+                    .scroll_x()
+                    .min(columns::max_scroll_content(content_w, area.w)) as i32;
             self.proc_cols.hover_update(
                 area.w,
                 &PROC_WEIGHTS,
                 columns::MIN_COLUMN_W,
-                header.x,
+                header.x - scroll_x,
                 local_x,
-                in_header,
+                in_table,
             )
         } else {
             let weights = self.services_weights();
@@ -1090,13 +1268,23 @@ impl App for TaskManager {
                     .silo_cols
                     .motion(area.w, &weights, columns::MIN_COLUMN_W, local_x);
             }
+            if self.silo_cols.hbar_dragging() {
+                if let Some(hs) = view.hscroll {
+                    return self.silo_cols.hbar_motion(hs, local_x, content_w, area.w);
+                }
+                return false;
+            }
+            let scroll_x =
+                self.silo_cols
+                    .scroll_x()
+                    .min(columns::max_scroll_content(content_w, area.w)) as i32;
             self.silo_cols.hover_update(
                 area.w,
                 &weights,
                 columns::MIN_COLUMN_W,
-                header.x,
+                header.x - scroll_x,
                 local_x,
-                in_header,
+                in_table,
             )
         }
     }
@@ -1111,14 +1299,18 @@ impl App for TaskManager {
     ) -> bool {
         let proc_changed = self.proc_cols.release();
         let silo_changed = self.silo_cols.release();
+        if proc_changed || silo_changed {
+            self.proc_cols.save_widths();
+            self.silo_cols.save_widths();
+        }
         proc_changed || silo_changed
     }
 
     fn cursor_at(&self, local_x: i32, local_y: i32, env: &AppEnv) -> Option<u32> {
-        if self.tab == 0 && self.proc_cols.dragging() {
+        if self.tab == 0 && (self.proc_cols.dragging() || self.proc_cols.hbar_dragging()) {
             return Some(CURSOR_SHAPE_RESIZE_H);
         }
-        if self.tab == 2 && self.silo_cols.dragging() {
+        if self.tab == 2 && (self.silo_cols.dragging() || self.silo_cols.hbar_dragging()) {
             return Some(CURSOR_SHAPE_RESIZE_H);
         }
         if self.tab != 0 && self.tab != 2 {
@@ -1126,25 +1318,31 @@ impl App for TaskManager {
         }
         let width = env.content.w;
         let height = env.content.h;
-        let (area, _, _) = rows_area(width, height);
-        let header = table_header_rect(width, height);
-        if !in_rect(header, local_x, local_y) {
-            return None;
-        }
-        if self.tab == 0 {
-            let mut cols = [0u32; 5];
-            self.proc_cols
-                .fitted_into(area.w, &PROC_WEIGHTS, columns::MIN_COLUMN_W, &mut cols);
-            columns::hit_divider(&cols, header.x, local_x, columns::COLUMN_GRIP_TOLERANCE)
-                .map(|_| CURSOR_SHAPE_RESIZE_H)
+        let view = if self.tab == 0 {
+            table_geom(width, height, &self.proc_cols, &PROC_WEIGHTS)
         } else {
             let weights = self.services_weights();
-            let mut cols = vec![0u32; weights.len()];
-            self.silo_cols
-                .fitted_into(area.w, &weights, columns::MIN_COLUMN_W, &mut cols);
-            columns::hit_divider(&cols, header.x, local_x, columns::COLUMN_GRIP_TOLERANCE)
-                .map(|_| CURSOR_SHAPE_RESIZE_H)
+            table_geom(width, height, &self.silo_cols, &weights)
+        };
+        let area = view.area;
+        let header = table_header_rect(width, height);
+        if !(in_rect(header, local_x, local_y) || in_rect(area, local_x, local_y)) {
+            return None;
         }
+        let content_w = columns::content_width(&view.widths);
+        let scroll_x = if self.tab == 0 {
+            self.proc_cols.scroll_x()
+        } else {
+            self.silo_cols.scroll_x()
+        }
+        .min(columns::max_scroll_content(content_w, area.w)) as i32;
+        columns::hit_divider(
+            &view.widths,
+            header.x - scroll_x,
+            local_x,
+            columns::COLUMN_GRIP_TOLERANCE,
+        )
+        .map(|_| CURSOR_SHAPE_RESIZE_H)
     }
 
     fn pointer_axis(
@@ -1158,7 +1356,25 @@ impl App for TaskManager {
         if delta == 0 || (self.tab != 0 && self.tab != 2) {
             return false;
         }
-        let (area, _, visible) = rows_area(env.content.w, env.content.h);
+        let width = env.content.w;
+        let height = env.content.h;
+        let view = if self.tab == 0 {
+            table_geom(width, height, &self.proc_cols, &PROC_WEIGHTS)
+        } else {
+            let weights = self.services_weights();
+            table_geom(width, height, &self.silo_cols, &weights)
+        };
+        let area = view.area;
+        let visible = view.visible;
+        if env.shift {
+            let content_w = columns::content_width(&view.widths);
+            let dx = if delta > 0 { -32 } else { 32 };
+            return if self.tab == 0 {
+                self.proc_cols.scroll_by(dx, content_w, area.w)
+            } else {
+                self.silo_cols.scroll_by(dx, content_w, area.w)
+            };
+        }
         if visible == 0 || !in_rect(area, local_x, local_y) {
             return false;
         }
@@ -1224,7 +1440,13 @@ impl App for TaskManager {
         if count == 0 {
             return false;
         }
-        let (_, _, visible) = rows_area(env.content.w, env.content.h);
+        let view = if self.tab == 0 {
+            table_geom(env.content.w, env.content.h, &self.proc_cols, &PROC_WEIGHTS)
+        } else {
+            let weights = self.services_weights();
+            table_geom(env.content.w, env.content.h, &self.silo_cols, &weights)
+        };
+        let visible = view.visible;
         if visible == 0 {
             return false;
         }
@@ -1267,7 +1489,25 @@ impl App for TaskManager {
             self.refresh();
             return true;
         }
-        false
+        let mut changed = false;
+        let width = env.content.w;
+        let height = env.content.h;
+        let proc_view = table_geom(width, height, &self.proc_cols, &PROC_WEIGHTS);
+        if self
+            .proc_cols
+            .clamp_scroll(columns::content_width(&proc_view.widths), proc_view.area.w)
+        {
+            changed = true;
+        }
+        let weights = self.services_weights();
+        let silo_view = table_geom(width, height, &self.silo_cols, &weights);
+        if self
+            .silo_cols
+            .clamp_scroll(columns::content_width(&silo_view.widths), silo_view.area.w)
+        {
+            changed = true;
+        }
+        changed
     }
 }
 
@@ -1306,6 +1546,56 @@ fn details_rect(width: u32, height: u32) -> Rect {
     }
 }
 
+struct TableGeom {
+    area: Rect,
+    track: Rect,
+    visible: usize,
+    hscroll: Option<Rect>,
+    widths: Vec<u32>,
+}
+
+fn table_geom(width: u32, height: u32, cols: &ColumnState, weights: &[u32]) -> TableGeom {
+    let (base_area, base_track, _) = rows_area(width, height);
+    let mut widths = vec![0u32; weights.len()];
+    cols.fitted_into(base_area.w, weights, columns::MIN_COLUMN_W, &mut widths);
+    let content_w = columns::content_width(&widths);
+    let hscroll_on = content_w > base_area.w && base_area.w > 0 && base_area.h > ROW_H as u32;
+    let area = if hscroll_on {
+        Rect {
+            h: base_area.h - ROW_H as u32,
+            ..base_area
+        }
+    } else {
+        base_area
+    };
+    let visible = if area.h >= ROW_H as u32 {
+        (area.h as i32 / ROW_H) as usize
+    } else {
+        0
+    };
+    let track = Rect {
+        h: area.h,
+        ..base_track
+    };
+    let hscroll = if hscroll_on {
+        Some(Rect {
+            x: area.x,
+            y: area.y + area.h as i32,
+            w: area.w,
+            h: ROW_H as u32,
+        })
+    } else {
+        None
+    };
+    TableGeom {
+        area,
+        track,
+        visible,
+        hscroll,
+        widths,
+    }
+}
+
 fn rows_area(width: u32, height: u32) -> (Rect, Rect, usize) {
     let details = details_rect(width, height);
     let bottom = details.y - MARGIN;
@@ -1341,10 +1631,18 @@ fn table_header_rect(width: u32, height: u32) -> Rect {
     }
 }
 
-fn paint_cells(canvas: &mut Canvas, row: Rect, cols: &[u32], cells: &[&str], color: u32) {
+fn paint_cells(
+    canvas: &mut Canvas,
+    row: Rect,
+    cols: &[u32],
+    cells: &[&str],
+    color: u32,
+    scroll_x: i32,
+    viewport: Rect,
+) {
     let line_h = win95::font_line_height() as i32;
     let ty = row.y + ((row.h as i32 - line_h) / 2).max(0);
-    let mut cx = row.x;
+    let mut cx = row.x - scroll_x;
     for (i, &width) in cols.iter().enumerate() {
         if width >= 6 {
             let cell = Rect {
@@ -1353,11 +1651,35 @@ fn paint_cells(canvas: &mut Canvas, row: Rect, cols: &[u32], cells: &[&str], col
                 w: width,
                 h: row.h,
             };
-            if let Some(text) = cells.get(i) {
-                win95::draw_text_aa(canvas, cell.x + 3, ty, text, color, cell);
+            let clip = intersect_rect(cell, viewport);
+            if clip.w > 0 {
+                if let Some(text) = cells.get(i) {
+                    win95::draw_text_aa(canvas, cell.x + 3, ty, text, color, clip);
+                }
             }
         }
         cx += width as i32;
+    }
+}
+
+fn intersect_rect(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.max(b.x) as i64;
+    let y0 = a.y.max(b.y) as i64;
+    let x1 = (a.x as i64 + a.w as i64).min(b.x as i64 + b.w as i64);
+    let y1 = (a.y as i64 + a.h as i64).min(b.y as i64 + b.h as i64);
+    if x1 <= x0 || y1 <= y0 {
+        return Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        };
+    }
+    Rect {
+        x: x0 as i32,
+        y: y0 as i32,
+        w: (x1 - x0) as u32,
+        h: (y1 - y0) as u32,
     }
 }
 
