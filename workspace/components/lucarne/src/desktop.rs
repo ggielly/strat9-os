@@ -42,7 +42,7 @@ use lucarne_theme::{
 };
 use strat9_syscall::{call, data::TimeSpec, CLOCK_MONOTONIC, CLOCK_REALTIME};
 use terminal_core::TerminalCore;
-use vasistas_protocol::{Rect, CURSOR_SHAPE_DEFAULT};
+use vasistas_protocol::{Rect, CURSOR_SHAPE_DEFAULT, CURSOR_SHAPE_MOVE};
 
 use crate::{
     apps::{
@@ -1676,7 +1676,20 @@ impl Desktop {
         self.record_event("desktop", format!("close {}", title));
     }
 
+    /// Release any app pointer capture (column/scrollbar drag) so a window
+    /// state change cannot leave a stale drag behind.
+    fn cancel_app_capture(&mut self, dmg: &mut Damage) {
+        if let Some(button) = self.app_pointer_button.take() {
+            let px = self.pointer_x;
+            let py = self.pointer_y;
+            self.deliver_to_focused(dmg, |app, env, out| {
+                app.pointer_release(px - env.content.x, py - env.content.y, button, env, out)
+            });
+        }
+    }
+
     fn minimize(&mut self, index: usize, dmg: &mut Damage) {
+        self.cancel_app_capture(dmg);
         let ws = self.active_workspace;
         if let Some(win) = self.workspaces[ws].wins.get_mut(index) {
             win.minimized = true;
@@ -1693,6 +1706,7 @@ impl Desktop {
     }
 
     fn maximize(&mut self, index: usize, dmg: &mut Damage) {
+        self.cancel_app_capture(dmg);
         let ws = self.active_workspace;
         if index >= self.workspaces[ws].wins.len() {
             return;
@@ -1757,11 +1771,11 @@ impl Desktop {
     /// and popups always report the default shape.
     pub fn cursor_shape(&self, px: i32, py: i32) -> u32 {
         if let Some(drag) = self.drag {
-            if drag.kind == DragKind::Resize {
-                return resize::cursor_for_edges(drag.edges)
-                    .map_or(CURSOR_SHAPE_DEFAULT, |c| c.shape_id() as u32);
-            }
-            return CURSOR_SHAPE_DEFAULT;
+            return match drag.kind {
+                DragKind::Resize => resize::cursor_for_edges(drag.edges)
+                    .map_or(CURSOR_SHAPE_DEFAULT, |c| c.shape_id() as u32),
+                DragKind::Move => CURSOR_SHAPE_MOVE,
+            };
         }
         if self.popup_open() {
             return CURSOR_SHAPE_DEFAULT;
@@ -1837,6 +1851,9 @@ impl Desktop {
             notifications: &self.notifications,
             events: &self.events,
             trash: &self.trash,
+            shift: self.shift,
+            ctrl: self.ctrl,
+            alt: self.alt,
         };
         app.cursor_at(px - content.x, py - content.y, &env)
     }
@@ -2855,6 +2872,9 @@ impl Desktop {
                 notifications: &self.notifications,
                 events: &self.events,
                 trash: &self.trash,
+                shift: self.shift,
+                ctrl: self.ctrl,
+                alt: self.alt,
             };
             f(app.as_mut(), &env, &mut actions)
         };
@@ -3324,6 +3344,9 @@ fn paint_window(
             notifications: &desktop.notifications,
             events: &desktop.events,
             trash: &desktop.trash,
+            shift: desktop.shift,
+            ctrl: desktop.ctrl,
+            alt: desktop.alt,
         };
         app.paint(canvas, content, &env);
     }

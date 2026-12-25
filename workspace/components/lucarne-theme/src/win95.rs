@@ -1569,6 +1569,66 @@ pub fn paint_scrollbar<T: Target + ?Sized>(
     paint_bevel(t, thumb, true);
 }
 
+/// Thumb rect of a horizontal scrollbar inside `track` (between the arrows).
+pub fn scrollbar_h_thumb_rect(track: Rect, value: i32, min: i32, max: i32, page: i32) -> Rect {
+    const ARROW: u32 = 16;
+    let inner_w = track.w.saturating_sub(2 * ARROW);
+    let total = (max as i64 - min as i64).max(1);
+    let max_thumb = inner_w as i64;
+    let thumb_w =
+        ((page as i64 * inner_w as i64) / total).clamp(max_thumb.min(8), max_thumb) as u32;
+    let span = (max as i64 - min as i64 - page as i64).max(0);
+    let denom = (inner_w as i64 - thumb_w as i64).max(0);
+    let pos = if span == 0 || denom == 0 {
+        0
+    } else {
+        (value as i64 - min as i64).clamp(0, span) * denom / span
+    };
+    Rect {
+        x: clamp_i32(track.x as i64 + ARROW as i64 + pos),
+        y: clamp_i32(track.y as i64 + 2),
+        w: thumb_w,
+        h: track.h.saturating_sub(4),
+    }
+}
+
+/// Horizontal scrollbar: sunken track, left/right arrow buttons, raised thumb.
+pub fn paint_scrollbar_h<T: Target + ?Sized>(
+    t: &mut T,
+    track: Rect,
+    palette: &Palette,
+    value: i32,
+    min: i32,
+    max: i32,
+    page: i32,
+) {
+    if track.w < 2 || track.h < 2 {
+        return;
+    }
+    fill_rect(t, track, track, palette.window);
+    paint_bevel(t, track, false);
+    const ARROW: u32 = 16;
+    let left = Rect {
+        x: track.x + 1,
+        y: track.y + 1,
+        w: ARROW - 1,
+        h: track.h.saturating_sub(2),
+    };
+    let right = Rect {
+        x: track.x + track.w as i32 - ARROW as i32,
+        y: track.y + 1,
+        w: ARROW - 1,
+        h: track.h.saturating_sub(2),
+    };
+    fill_rect(t, track, left, palette.button);
+    paint_bevel(t, left, true);
+    fill_rect(t, track, right, palette.button);
+    paint_bevel(t, right, true);
+    let thumb = scrollbar_h_thumb_rect(track, value, min, max, page);
+    fill_rect(t, track, thumb, palette.button);
+    paint_bevel(t, thumb, true);
+}
+
 /// Tooltip: yellow field, black border, black text.
 pub fn paint_tooltip<T: Target + ?Sized>(t: &mut T, rect: Rect, text: &str) {
     if rect.w == 0 || rect.h == 0 {
@@ -1921,6 +1981,71 @@ pub fn paint_header_divider<T: Target + ?Sized>(t: &mut T, header: Rect, x: i32,
             put_clipped(t, header, x - 1, y, SHADOW);
             put_clipped(t, header, x, y, LIGHT);
         }
+        y += 1;
+    }
+}
+
+/// Header cell clipped to a table viewport, used while columns are scrolled
+/// horizontally. The cell may start left of `clip`; its face and label are
+/// clipped to `clip`, and its bevel is painted only when fully visible.
+pub fn paint_header_cell_clipped<T: Target + ?Sized>(
+    t: &mut T,
+    cell: Rect,
+    clip: Rect,
+    label: &str,
+    right_align: bool,
+) {
+    if cell.w == 0 || cell.h == 0 || clip.w == 0 || clip.h == 0 {
+        return;
+    }
+    let x0 = cell.x.max(clip.x) as i64;
+    let x1 = (cell.x as i64 + cell.w as i64).min(clip.x as i64 + clip.w as i64);
+    if x1 <= x0 {
+        return;
+    }
+    fill_rect(t, clip, cell, FACE);
+    let fully_visible =
+        cell.x >= clip.x && cell.x as i64 + cell.w as i64 <= clip.x as i64 + clip.w as i64;
+    if fully_visible {
+        paint_bevel(t, cell, true);
+    }
+    if label.is_empty() {
+        return;
+    }
+    let inner = shrink(cell, 4, 2);
+    if inner.w == 0 || inner.h == 0 {
+        return;
+    }
+    let prefix = longest_prefix_fit(label, inner.w as i64, false);
+    if prefix.is_empty() {
+        return;
+    }
+    let tw = text_width(prefix) as i64;
+    let x = if right_align {
+        inner.x as i64 + inner.w as i64 - tw
+    } else {
+        inner.x as i64
+    };
+    let ty = inner.y as i64 + (inner.h as i64 - font_line_height() as i64) / 2;
+    draw_text_aa(t, clamp_i32(x), clamp_i32(ty), prefix, WINDOW_TEXT, clip);
+}
+
+/// Vertical resize guide drawn through a table body while a column divider
+/// is hovered or dragged. Clipped to `clip`; a non-positive height paints
+/// nothing.
+pub fn paint_column_guide<T: Target + ?Sized>(t: &mut T, clip: Rect, x: i32, color: u32) {
+    if clip.w == 0 || clip.h == 0 {
+        return;
+    }
+    let x = x as i64;
+    if x < clip.x as i64 || x >= clip.x as i64 + clip.w as i64 {
+        return;
+    }
+    let y0 = clip.y as i64;
+    let y1 = y0 + clip.h as i64;
+    let mut y = y0;
+    while y < y1 {
+        put_clipped(t, clip, x, y, color);
         y += 1;
     }
 }
@@ -3988,5 +4113,118 @@ mod tests {
         };
         paint_header_divider(&mut t, empty, 4, true);
         assert_eq!(t.count(SENTINEL), 32 * 16);
+    }
+
+    #[test]
+    fn horizontal_scrollbar_thumb_and_paint() {
+        let track = Rect {
+            x: 0,
+            y: 0,
+            w: 132,
+            h: 16,
+        };
+        let thumb = scrollbar_h_thumb_rect(track, 0, 0, 200, 100);
+        assert_eq!((thumb.x, thumb.w), (16, 50));
+        let mid = scrollbar_h_thumb_rect(track, 50, 0, 200, 100);
+        assert_eq!((mid.x, mid.w), (41, 50));
+        let end = scrollbar_h_thumb_rect(track, 100, 0, 200, 100);
+        assert_eq!((end.x, end.w), (66, 50));
+        let full = scrollbar_h_thumb_rect(track, 0, 0, 100, 100);
+        assert_eq!((full.x, full.w), (16, 100));
+
+        let mut t = Buf::new(132, 16);
+        paint_scrollbar_h(&mut t, track, &WIN95_PALETTE, 50, 0, 200, 100);
+        assert_eq!(t.get(1, 1), LIGHT);
+        assert_eq!(t.get(130, 14), DARK_SHADOW);
+        assert_eq!(t.get(60, 8), WIN95_PALETTE.button);
+        let mut tiny = Buf::new(2, 2);
+        let small = Rect {
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
+        };
+        paint_scrollbar_h(&mut tiny, small, &WIN95_PALETTE, 0, 0, 10, 5);
+        assert_eq!(tiny.count(SENTINEL), 4);
+    }
+
+    #[test]
+    fn column_guide_paints_clipped_line() {
+        let clip = Rect {
+            x: 10,
+            y: 5,
+            w: 20,
+            h: 8,
+        };
+        let mut t = Buf::new(32, 16);
+        paint_column_guide(&mut t, clip, 15, SELECTION);
+        for y in 5..13u32 {
+            assert_eq!(t.get(15, y), SELECTION);
+        }
+        assert_eq!(t.get(15, 4), SENTINEL);
+        assert_eq!(t.get(15, 13), SENTINEL);
+        assert_eq!(t.get(14, 5), SENTINEL);
+        assert_eq!(t.get(16, 5), SENTINEL);
+        let mut t = Buf::new(32, 16);
+        paint_column_guide(&mut t, clip, 9, SELECTION);
+        paint_column_guide(&mut t, clip, 30, SELECTION);
+        paint_column_guide(
+            &mut t,
+            Rect {
+                x: 10,
+                y: 5,
+                w: 0,
+                h: 8,
+            },
+            15,
+            SELECTION,
+        );
+        assert_eq!(t.count(SENTINEL), 32 * 16);
+    }
+
+    #[test]
+    fn clipped_header_cell_stays_inside_viewport() {
+        let cell = Rect {
+            x: -20,
+            y: 0,
+            w: 60,
+            h: 18,
+        };
+        let clip = Rect {
+            x: 0,
+            y: 0,
+            w: 30,
+            h: 18,
+        };
+        let mut t = Buf::new(40, 20);
+        paint_header_cell_clipped(&mut t, cell, clip, "Very long header label", false);
+        assert_eq!(t.get(39, 0), SENTINEL);
+        assert_eq!(t.get(31, 5), SENTINEL);
+        assert_eq!(t.get(30, 5), SENTINEL);
+        assert_eq!(t.get(0, 5), FACE);
+        let mut inside_clip = 0;
+        for y in 0..18u32 {
+            for x in 0..30u32 {
+                if t.get(x, y) != FACE && t.get(x, y) != SENTINEL {
+                    inside_clip += 1;
+                }
+            }
+        }
+        assert!(inside_clip > 0);
+        let mut t = Buf::new(40, 20);
+        let off = Rect {
+            x: 30,
+            y: 0,
+            w: 10,
+            h: 18,
+        };
+        let clip = Rect {
+            x: 0,
+            y: 0,
+            w: 20,
+            h: 18,
+        };
+        paint_header_cell_clipped(&mut t, off, clip, "X", false);
+        assert_eq!(t.count(SENTINEL), 40 * 20);
     }
 }

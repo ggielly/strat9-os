@@ -30,6 +30,7 @@ use lucarne_theme::{
 
 use super::{App, AppAction, AppEnv};
 use crate::{desktop::Canvas, vfs};
+use vasistas_protocol::CURSOR_SHAPE_CROSSHAIR;
 
 const MAX_VISITED: usize = 2048;
 const MAX_DEPTH: u8 = 6;
@@ -491,6 +492,15 @@ impl App for DiskMap {
                 win95::DISABLED,
                 clip,
             );
+        }
+    }
+
+    fn cursor_at(&self, local_x: i32, local_y: i32, env: &AppEnv) -> Option<u32> {
+        let (area, _) = tile_areas(env.content.w, env.content.h);
+        if in_rect(area, local_x, local_y) {
+            Some(CURSOR_SHAPE_CROSSHAIR)
+        } else {
+            None
         }
     }
 

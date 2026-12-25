@@ -601,6 +601,18 @@ pub struct AppEnv<'a> {
     pub notifications: &'a [Notification],
     pub events: &'a [EventRecord],
     pub trash: &'a [TrashItem],
+    /// Current keyboard modifiers (Shift + wheel scrolls tables horizontally).
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+}
+
+/// Outcome of pressing the pointer on a table header/body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ColumnPress {
+    None,
+    Drag(usize),
+    AutoFit(usize),
 }
 
 /// Resizable column store shared by the table applications.
@@ -618,11 +630,23 @@ pub(crate) struct ColumnState {
     drag: Option<usize>,
     drag_last_x: i32,
     hover: Option<usize>,
+    scroll_x: u32,
+    h_drag: Option<i32>,
+    last_divider_click: Option<(usize, u64)>,
+    key: Option<&'static str>,
+    loaded: bool,
 }
 
+const DIVIDER_DOUBLE_CLICK_NS: u64 = 500_000_000;
+
 impl ColumnState {
-    pub fn new() -> Self {
-        Self::default()
+    /// Create a column state persisted under `key` (loaded on first layout
+    /// or input, saved after drag release/auto-fit/reset).
+    pub fn with_key(key: &'static str) -> Self {
+        Self {
+            key: Some(key),
+            ..Self::default()
+        }
     }
 
     fn ready(&self, n: usize) -> bool {
@@ -632,22 +656,66 @@ impl ColumnState {
     /// Initialize or re-fit the stored widths for `weights.len()` columns.
     fn ensure(&mut self, total_w: u32, weights: &[u32], min_w: u32) {
         let n = weights.len();
+        if !self.loaded {
+            self.loaded = true;
+            if let Some(key) = self.key {
+                if let Some(loaded) = crate::prefs::load_columns(key) {
+                    if !loaded.is_empty() && loaded.iter().any(|&w| w != 0) {
+                        self.widths = loaded;
+                    }
+                }
+            }
+        }
         if n == 0 {
             self.widths.clear();
             self.drag = None;
             self.hover = None;
+            self.h_drag = None;
             return;
         }
         if self.widths.len() != n {
             self.widths = vec![0u32; n];
             self.drag = None;
             self.hover = None;
+            self.h_drag = None;
+            self.last_divider_click = None;
         }
         if self.widths.iter().all(|&w| w == 0) {
             columns::default_widths(&mut self.widths, total_w, weights, min_w);
         } else {
             columns::fit_columns(&mut self.widths, total_w, min_w);
         }
+    }
+
+    /// Persist the current widths, if this table has a preference key.
+    pub fn save_widths(&self) {
+        if let Some(key) = self.key {
+            if !self.widths.is_empty() && self.widths.iter().any(|&w| w != 0) {
+                crate::prefs::save_columns(key, &self.widths);
+            }
+        }
+    }
+
+    /// Replace a column width (auto-fit), re-fit the table and persist.
+    pub fn set_width(
+        &mut self,
+        index: usize,
+        width: u32,
+        total_w: u32,
+        weights: &[u32],
+        min_w: u32,
+    ) -> bool {
+        self.ensure(total_w, weights, min_w);
+        if index >= self.widths.len() {
+            return false;
+        }
+        let value = width.clamp(min_w.min(columns::MAX_COLUMN_W), columns::MAX_COLUMN_W);
+        let changed = self.widths[index] != value;
+        self.widths[index] = value;
+        columns::fit_columns(&mut self.widths, total_w, min_w);
+        self.drag = None;
+        self.save_widths();
+        changed
     }
 
     /// Write the fitted widths for `total_w` into `out` without mutating the
@@ -670,18 +738,36 @@ impl ColumnState {
         }
     }
 
-    /// Try to start a divider drag at `px` (in the coordinate space whose
-    /// first column starts at `x0`). Returns true when a divider was hit.
-    pub fn press(&mut self, total_w: u32, weights: &[u32], min_w: u32, x0: i32, px: i32) -> bool {
+    /// Press on a divider at `px` (first column starts at `x0`). A second
+    /// press on the same divider within 500 ms requests an auto-fit instead
+    /// of starting a drag.
+    pub fn press(
+        &mut self,
+        total_w: u32,
+        weights: &[u32],
+        min_w: u32,
+        x0: i32,
+        px: i32,
+        now_ns: u64,
+    ) -> ColumnPress {
         self.ensure(total_w, weights, min_w);
-        if let Some(i) = columns::hit_divider(&self.widths, x0, px, COLUMN_GRIP_TOLERANCE) {
-            self.drag = Some(i);
-            self.drag_last_x = px;
+        let Some(i) = columns::hit_divider(&self.widths, x0, px, COLUMN_GRIP_TOLERANCE) else {
+            return ColumnPress::None;
+        };
+        let is_double = self.last_divider_click.is_some_and(|(last, at)| {
+            last == i && now_ns.saturating_sub(at) <= DIVIDER_DOUBLE_CLICK_NS
+        });
+        if is_double {
+            self.last_divider_click = None;
+            self.drag = None;
             self.hover = Some(i);
-            true
-        } else {
-            false
+            return ColumnPress::AutoFit(i);
         }
+        self.last_divider_click = Some((i, now_ns));
+        self.drag = Some(i);
+        self.drag_last_x = px;
+        self.hover = Some(i);
+        ColumnPress::Drag(i)
     }
 
     /// Continue an active divider drag to `px`. Returns true when a width
@@ -699,11 +785,16 @@ impl ColumnState {
         if delta == 0 {
             return false;
         }
-        columns::drag_divider(&mut self.widths, i, delta, total_w, min_w)
+        let changed = columns::drag_divider(&mut self.widths, i, delta, total_w, min_w);
+        if changed {
+            self.last_divider_click = None;
+        }
+        changed
     }
 
     /// Update the hovered divider while no drag is active; returns true when
-    /// the highlighted divider changed (for a hover repaint).
+    /// the highlighted divider changed (for a hover repaint). `over_table`
+    /// is true over the header or table body (full-height dividers).
     pub fn hover_update(
         &mut self,
         total_w: u32,
@@ -711,13 +802,13 @@ impl ColumnState {
         min_w: u32,
         x0: i32,
         px: i32,
-        in_header: bool,
+        over_table: bool,
     ) -> bool {
-        if self.drag.is_some() {
+        if self.drag.is_some() || self.h_drag.is_some() {
             return false;
         }
         self.ensure(total_w, weights, min_w);
-        let next = if in_header {
+        let next = if over_table {
             columns::hit_divider(&self.widths, x0, px, COLUMN_GRIP_TOLERANCE)
         } else {
             None
@@ -731,11 +822,17 @@ impl ColumnState {
     }
 
     pub fn release(&mut self) -> bool {
-        self.drag.take().is_some()
+        let drag = self.drag.take().is_some();
+        let h_drag = self.h_drag.take().is_some();
+        drag || h_drag
     }
 
     pub fn dragging(&self) -> bool {
         self.drag.is_some()
+    }
+
+    pub fn hbar_dragging(&self) -> bool {
+        self.h_drag.is_some()
     }
 
     /// Divider to highlight in the header: active drag wins over hover.
@@ -747,6 +844,124 @@ impl ColumnState {
     pub fn reset_interaction(&mut self) {
         self.drag = None;
         self.hover = None;
+        self.h_drag = None;
+        self.last_divider_click = None;
+    }
+
+    pub fn scroll_x(&self) -> u32 {
+        self.scroll_x
+    }
+
+    /// Clamp the stored horizontal scroll offset to `content_w`/`viewport_w`
+    /// (e.g. after a window resize). Returns true when it changed.
+    pub fn clamp_scroll(&mut self, content_w: u32, viewport_w: u32) -> bool {
+        let max = columns::max_scroll_content(content_w, viewport_w);
+        let next = self.scroll_x.min(max);
+        if next != self.scroll_x {
+            self.scroll_x = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Scroll horizontally by `dx` pixels (positive scrolls right).
+    pub fn scroll_by(&mut self, dx: i32, content_w: u32, viewport_w: u32) -> bool {
+        let max = columns::max_scroll_content(content_w, viewport_w);
+        let cur = self.scroll_x.min(max);
+        let next = if dx < 0 {
+            cur.saturating_sub(dx.unsigned_abs())
+        } else {
+            cur.saturating_add(dx as u32)
+        }
+        .min(max);
+        if next != self.scroll_x {
+            self.scroll_x = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Handle a press on the horizontal scrollbar track: arrows step 32 px,
+    /// track pages half a viewport, thumb starts a drag. Returns true when
+    /// the event was consumed (including starting a thumb drag).
+    pub fn hbar_press(
+        &mut self,
+        track: ThemeRect,
+        px: i32,
+        content_w: u32,
+        viewport_w: u32,
+    ) -> bool {
+        if content_w <= viewport_w || track.w < 32 || track.h == 0 {
+            return false;
+        }
+        self.clamp_scroll(content_w, viewport_w);
+        let inner_x = track.x + 16;
+        let right_x = track.x + track.w as i32 - 16;
+        if px < inner_x {
+            let _ = self.scroll_by(-32, content_w, viewport_w);
+            return true;
+        }
+        if px >= right_x {
+            let _ = self.scroll_by(32, content_w, viewport_w);
+            return true;
+        }
+        let (offset, thumb_w) =
+            columns::scrollbar_h_thumb(track.w, content_w, viewport_w, self.scroll_x);
+        let thumb_x = inner_x + offset;
+        if px >= thumb_x && px < thumb_x + thumb_w as i32 {
+            self.h_drag = Some(px - thumb_x);
+            return true;
+        }
+        let page = ((viewport_w / 2).max(32)) as i32;
+        if px < thumb_x {
+            let _ = self.scroll_by(-page, content_w, viewport_w);
+        } else {
+            let _ = self.scroll_by(page, content_w, viewport_w);
+        }
+        true
+    }
+
+    /// Drag the horizontal scrollbar thumb to `px`. Returns true when the
+    /// scroll offset changed.
+    pub fn hbar_motion(
+        &mut self,
+        track: ThemeRect,
+        px: i32,
+        content_w: u32,
+        viewport_w: u32,
+    ) -> bool {
+        let Some(offset_in_thumb) = self.h_drag else {
+            return false;
+        };
+        let inner_w = track.w.saturating_sub(32);
+        if inner_w == 0 {
+            return false;
+        }
+        let max_scroll = columns::max_scroll_content(content_w, viewport_w);
+        if max_scroll == 0 {
+            let changed = self.scroll_x != 0;
+            self.scroll_x = 0;
+            return changed;
+        }
+        let (_, thumb_w) =
+            columns::scrollbar_h_thumb(track.w, content_w, viewport_w, self.scroll_x);
+        let inner_x = track.x + 16;
+        let desired = (px - offset_in_thumb - inner_x) as i64;
+        let denom = inner_w as i64 - thumb_w as i64;
+        let scroll = if denom <= 0 {
+            0
+        } else {
+            desired.clamp(0, denom) * max_scroll as i64 / denom
+        };
+        let next = scroll.clamp(0, max_scroll as i64) as u32;
+        if next != self.scroll_x {
+            self.scroll_x = next;
+            true
+        } else {
+            false
+        }
     }
 }
 
