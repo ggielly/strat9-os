@@ -352,6 +352,10 @@ pub mod syscall;
 #[path = "../../kernel/src/boot/toml.rs"]
 pub mod boot_toml;
 
+/// Flattened Device Tree (FDT/DTB) parser, verbatim from the kernel (#77).
+#[path = "../../kernel/src/boot/dtb.rs"]
+pub mod dtb;
+
 #[path = "mirror/ipc.rs"]
 pub mod ipc;
 
