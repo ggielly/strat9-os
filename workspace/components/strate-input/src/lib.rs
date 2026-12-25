@@ -32,8 +32,8 @@ extern crate std;
 
 use input_protocol::{
     InputRecord, NormalizedEvent, INPUT_EVENT_KEY, INPUT_EVENT_POINTER_AXIS,
-    INPUT_EVENT_POINTER_BUTTON, INPUT_EVENT_POINTER_MOTION, INPUT_EVENT_TEXT, INPUT_TEXT_LEN,
-    MAX_INPUT_RECORDS,
+    INPUT_EVENT_POINTER_BUTTON, INPUT_EVENT_POINTER_MOTION, INPUT_EVENT_TEXT, INPUT_FLAG_ABSOLUTE,
+    INPUT_TEXT_LEN, MAX_INPUT_RECORDS,
 };
 use strat9_keymap::{Decoder, Layout};
 
@@ -239,8 +239,10 @@ impl Default for KbdNormalizer {
 pub fn mouse_packet(packet: &[u8; 7], prev_buttons: &mut u8, seq: &mut u64, out: &mut EventSink) {
     let dx = i16::from_le_bytes([packet[0], packet[1]]);
     let dy = i16::from_le_bytes([packet[2], packet[3]]);
+    let dz = packet[4] as i8;
     let buttons = packet[5];
-    let dz = packet[6] as i8;
+    // bit0 of the last byte: dx/dy carry an absolute position (USB tablet)
+    let absolute = packet[6] & 1 != 0;
 
     *seq += 1;
     out.push(NormalizedEvent {
@@ -250,7 +252,7 @@ pub fn mouse_packet(packet: &[u8; 7], prev_buttons: &mut u8, seq: &mut u64, out:
         event_type: INPUT_EVENT_POINTER_MOTION,
         code: dy as u16,
         value: i32::from(dx),
-        flags: 0,
+        flags: if absolute { INPUT_FLAG_ABSOLUTE } else { 0 },
     });
 
     let changed = buttons ^ *prev_buttons;
@@ -480,7 +482,7 @@ mod tests {
         out.clear(5);
 
         // dx = 2, dy = -2, left pressed, wheel +1.
-        let packet = [0x02, 0x00, 0xFE, 0xFF, 0x00, 0x01, 0x01];
+        let packet = [0x02, 0x00, 0xFE, 0xFF, 0x01, 0x01, 0x00];
         mouse_packet(&packet, &mut prev, &mut seq, &mut out);
 
         let motion = &out.as_slice()[0];
@@ -516,5 +518,28 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(count(&out, INPUT_EVENT_POINTER_BUTTON), 0);
         assert_eq!(count(&out, INPUT_EVENT_POINTER_AXIS), 0);
+    }
+}
+
+#[cfg(test)]
+mod absolute_pointer_tests {
+    use super::*;
+
+    #[test]
+    fn absolute_pointer_packet_sets_flag() {
+        let mut prev = 0u8;
+        let mut seq = 0u64;
+        let mut out = EventBuffer::new();
+        out.clear(1);
+        // x = 400, y = 300, left pressed, absolute flag
+        let x = 400i16.to_le_bytes();
+        let y = 300i16.to_le_bytes();
+        let packet = [x[0], x[1], y[0], y[1], 0x00, 0x01, 0x01];
+        mouse_packet(&packet, &mut prev, &mut seq, &mut out);
+        let motion = &out.as_slice()[0];
+        assert_eq!(motion.event.event_type, INPUT_EVENT_POINTER_MOTION);
+        assert_eq!(motion.event.flags, INPUT_FLAG_ABSOLUTE);
+        assert_eq!(motion.event.value, 400);
+        assert_eq!(motion.event.code, 300);
     }
 }

@@ -69,6 +69,7 @@ static EVENT_BUF: Mutex<EventBuffer> = Mutex::new(EventBuffer {
         left: false,
         right: false,
         middle: false,
+        absolute: false,
     }; EVENT_BUF_SIZE],
     head: 0,
     tail: 0,
@@ -94,10 +95,12 @@ static PACKET_BUF: Mutex<[u8; 4]> = Mutex::new([0u8; 4]);
 /// A decoded mouse event.
 #[derive(Clone, Copy)]
 pub struct MouseEvent {
-    /// Horizontal delta (positive = right)
+    /// Horizontal delta (positive = right), or the absolute X for `absolute` events
     pub dx: i16,
-    /// Vertical delta (positive = down, matching screen coordinates)
+    /// Vertical delta (positive = down, matching screen coordinates), or absolute Y
     pub dy: i16,
+    /// `dx`/`dy` carry an absolute position in framebuffer pixels (USB tablet)
+    pub absolute: bool,
     /// Scroll wheel delta (negative = scroll down / forward)
     pub dz: i8,
     pub left: bool,
@@ -363,6 +366,7 @@ fn decode_packet() {
         left,
         right,
         middle,
+        absolute: false,
     };
 
     // Push to event ring buffer (non-blocking, drop on overflow)
@@ -433,14 +437,20 @@ pub fn push_absolute_from_hid(x: u16, y: u16, left: bool, right: bool, middle: b
         let max_y = if scr_h > 0 { scr_h - 1 } else { 799 };
         let new_x = ((x as i32) * max_x / 0x7fff).clamp(0, max_x);
         let new_y = ((y as i32) * max_y / 0x7fff).clamp(0, max_y);
-        let prev_x = MOUSE_ABS_X.load(Ordering::Relaxed);
-        let prev_y = MOUSE_ABS_Y.load(Ordering::Relaxed);
-        let dx = (new_x - prev_x).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-        let dy = (new_y - prev_y).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
         MOUSE_ABS_X.store(new_x, Ordering::Relaxed);
         MOUSE_ABS_Y.store(new_y, Ordering::Relaxed);
 
-        let event = MouseEvent { dx, dy, dz: 0, left, right, middle };
+        // Absolute position travels in dx/dy; the input scheme flags it so
+        // userspace does not accumulate it as a delta.
+        let event = MouseEvent {
+            dx: new_x as i16,
+            dy: new_y as i16,
+            dz: 0,
+            left,
+            right,
+            middle,
+            absolute: true,
+        };
         if let Some(mut q) = EVENT_BUF.try_lock() {
             let tail = q.tail;
             let next_tail = (tail + 1) % EVENT_BUF_SIZE;
@@ -479,6 +489,7 @@ pub fn push_event_from_hid(dx: i16, dy: i16, dz: i8, left: bool, right: bool, mi
             left,
             right,
             middle,
+            absolute: false,
         };
         if let Some(mut q) = EVENT_BUF.try_lock() {
             let tail = q.tail;
