@@ -55,7 +55,10 @@ use input_protocol::{
 };
 use strat9_syscall::{
     call,
-    data::{IpcMessage, TimeSpec},
+    data::{
+        IpcMessage, TimeSpec, WaitSource, WAIT_EVENT_READABLE, WAIT_SOURCE_FD,
+        WAIT_SOURCE_HANDLE,
+    },
     error::Error,
     flag,
 };
@@ -69,8 +72,8 @@ const KBD_BUF_LEN: usize = 64;
 const MOUSE_BUF_LEN: usize = 56;
 /// Accepted client path prefix.
 const CLIENT_PREFIX: &[u8] = b"/srv/input/c/";
-/// Idle sleep between empty loops.
-const IDLE_NS: i64 = 2_000_000;
+/// Fallback timeout when no input or port wakeup arrives.
+const IDLE_NS: i64 = 100_000_000;
 
 /// One subscribed client.
 #[derive(Clone, Copy)]
@@ -191,15 +194,34 @@ pub extern "C" fn _start() -> ! {
         if had_events {
             let _ = call::sched_yield();
         } else {
-            let req = TimeSpec {
-                tv_sec: 0,
-                tv_nsec: IDLE_NS,
+            let mut sources = [WaitSource::default(); 3];
+            let mut count = 0usize;
+            sources[count] = WaitSource {
+                kind: WAIT_SOURCE_HANDLE,
+                events: WAIT_EVENT_READABLE,
+                id: port as u64,
+                revents: 0,
             };
-            let mut rem = TimeSpec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            };
-            let _ = call::nanosleep(&req, &mut rem);
+            count += 1;
+            if let Some(fd) = kbd_fd {
+                sources[count] = WaitSource {
+                    kind: WAIT_SOURCE_FD,
+                    events: WAIT_EVENT_READABLE,
+                    id: fd as u64,
+                    revents: 0,
+                };
+                count += 1;
+            }
+            if let Some(fd) = mouse_fd {
+                sources[count] = WaitSource {
+                    kind: WAIT_SOURCE_FD,
+                    events: WAIT_EVENT_READABLE,
+                    id: fd as u64,
+                    revents: 0,
+                };
+                count += 1;
+            }
+            let _ = call::handle_wait_many(&mut sources[..count], IDLE_NS as u64);
         }
     }
 }

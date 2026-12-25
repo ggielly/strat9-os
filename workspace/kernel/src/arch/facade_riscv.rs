@@ -585,8 +585,6 @@ pub mod ioapic {
 
 pub mod timer {
     pub use crate::arch::riscv64::timer::*;
-    pub const TIMER_HZ: u64 = 100;
-    pub const NS_PER_TICK: u64 = 1_000_000_000 / TIMER_HZ;
     pub use crate::arch::riscv64::timer_extra::*;
     pub fn is_apic_timer_active() -> bool {
         false

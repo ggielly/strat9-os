@@ -30,6 +30,9 @@ use crate::{
 };
 use alloc::vec::Vec;
 
+/// Scale historical 100 Hz tick-count timeouts to the current `TIMER_HZ`.
+const TICK_SCALE: u64 = crate::arch::timer::TIMER_HZ / 100;
+
 /// Performs the wait task exit operation.
 fn wait_task_exit(name: &'static str, timeout_ticks: u64) -> bool {
     let start = ticks();
@@ -94,7 +97,7 @@ fn run_strate_lifecycle_e2e() -> bool {
     };
     crate::serial_println!("[selftest][strate] spawn ok: silo_id={}", sid);
 
-    let mounted = wait_until(3_000, || {
+    let mounted = wait_until(3_000 * TICK_SCALE, || {
         vfs::list_mounts()
             .iter()
             .any(|m| m == "/srv/strate-fs-ramfs/e2e-ram-a")
@@ -135,7 +138,7 @@ fn run_strate_lifecycle_e2e() -> bool {
         let _ = silo::kernel_destroy_silo("e2e-ram-a");
         return false;
     }
-    if !wait_until(500, || {
+    if !wait_until(500 * TICK_SCALE, || {
         crate::process::scheduler::flush_deferred_silo_cleanups();
         silo::silo_detail_snapshot("e2e-ram-a")
             .map(|s| s.base.state == silo::SiloState::Stopped)
@@ -167,60 +170,60 @@ extern "C" fn selftest_orchestrator() -> ! {
     crate::serial_println!("[selftest] orchestrator start");
 
     crate::process::demand_paging_test::create_demand_paging_test_task();
-    let _ = wait_task_exit("demand-paging-test", 2_000);
+    let _ = wait_task_exit("demand-paging-test", 2_000 * TICK_SCALE);
 
     crate::process::scheduler_test::create_scheduler_test_task();
-    let _ = wait_task_exit("scheduler-test", 6_000);
+    let _ = wait_task_exit("scheduler-test", 6_000 * TICK_SCALE);
 
     crate::process::fork_test::create_fork_test_task();
-    let _ = wait_task_exit("fork-test", 20_000);
+    let _ = wait_task_exit("fork-test", 20_000 * TICK_SCALE);
 
     crate::process::linux_abi_test::create_linux_abi_test_task();
-    let _ = wait_task_exit("linux-abi-test", 8_000);
+    let _ = wait_task_exit("linux-abi-test", 8_000 * TICK_SCALE);
 
     crate::process::posix_signal_test::create_posix_signal_test_task();
-    let _ = wait_task_exit("posix-signal-test", 2_000);
+    let _ = wait_task_exit("posix-signal-test", 2_000 * TICK_SCALE);
 
     crate::ipc::test::create_ipc_test_tasks();
-    let _ = wait_task_exit("ipc-sender", 2_000);
-    let _ = wait_task_exit("ipc-recv", 2_000);
+    let _ = wait_task_exit("ipc-sender", 2_000 * TICK_SCALE);
+    let _ = wait_task_exit("ipc-recv", 2_000 * TICK_SCALE);
 
     crate::ipc::test::create_channel_test_tasks();
-    let _ = wait_task_exit("chan-prod-1", 2_000);
-    let _ = wait_task_exit("chan-prod-2", 2_000);
-    let _ = wait_task_exit("chan-consumer", 3_000);
+    let _ = wait_task_exit("chan-prod-1", 2_000 * TICK_SCALE);
+    let _ = wait_task_exit("chan-prod-2", 2_000 * TICK_SCALE);
+    let _ = wait_task_exit("chan-consumer", 3_000 * TICK_SCALE);
 
     crate::ipc::test::create_ipc_04_05_test_task();
-    let _ = wait_task_exit("ipc-sem-poster", 2_000);
-    let _ = wait_task_exit("ipc-04-05-test", 3_000);
+    let _ = wait_task_exit("ipc-sem-poster", 2_000 * TICK_SCALE);
+    let _ = wait_task_exit("ipc-04-05-test", 3_000 * TICK_SCALE);
 
     crate::ipc::v2::selftest::create_ipc_v2_test_task();
-    let _ = wait_task_exit("ipc-v2-sender", 3_000);
-    let _ = wait_task_exit("ipc-v2-test", 3_000);
+    let _ = wait_task_exit("ipc-v2-sender", 3_000 * TICK_SCALE);
+    let _ = wait_task_exit("ipc-v2-test", 3_000 * TICK_SCALE);
 
     crate::process::vfs_stat_test::create_vfs_stat_test_task();
-    let _ = wait_task_exit("vfs-stat-test", 3_000);
+    let _ = wait_task_exit("vfs-stat-test", 3_000 * TICK_SCALE);
 
     crate::process::abi_layout_test::create_abi_layout_test_task();
-    let _ = wait_task_exit("abi-layout-test", 2_000);
+    let _ = wait_task_exit("abi-layout-test", 2_000 * TICK_SCALE);
 
     crate::process::vfs_ops_test::create_vfs_ops_test_task();
-    let _ = wait_task_exit("vfs-ops-test", 5_000);
+    let _ = wait_task_exit("vfs-ops-test", 5_000 * TICK_SCALE);
 
     crate::process::process_id_test::create_process_id_test_task();
-    let _ = wait_task_exit("proc-id-test", 2_000);
+    let _ = wait_task_exit("proc-id-test", 2_000 * TICK_SCALE);
 
     crate::process::time_test::create_time_test_task();
-    let _ = wait_task_exit("time-test", 15_000);
+    let _ = wait_task_exit("time-test", 15_000 * TICK_SCALE);
 
     crate::silo::silo_test::create_silo_test_task();
-    let _ = wait_task_exit("silo-test", 8_000);
+    let _ = wait_task_exit("silo-test", 8_000 * TICK_SCALE);
 
     crate::process::pipe_test::create_pipe_test_task();
-    let _ = wait_task_exit("pipe-test", 3_000);
+    let _ = wait_task_exit("pipe-test", 3_000 * TICK_SCALE);
 
     crate::process::errno_test::create_errno_test_task();
-    let _ = wait_task_exit("errno-test", 3_000);
+    let _ = wait_task_exit("errno-test", 3_000 * TICK_SCALE);
 
     //  Pure logic behind the shell tool and utility commands: the argument
     //  parsers, the grep line splitter, the NTP reply validator, the

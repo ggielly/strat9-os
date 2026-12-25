@@ -44,7 +44,7 @@ pub(crate) static VGA_AVAILABLE: AtomicBool = AtomicBool::new(false);
 pub(crate) static FPS_LAST_TICK: AtomicU64 = AtomicU64::new(0);
 pub(crate) static FPS_LAST_FRAME_COUNT: AtomicU64 = AtomicU64::new(0);
 static FPS_ESTIMATE: AtomicU64 = AtomicU64::new(0);
-const FPS_REFRESH_PERIOD_TICKS: u64 = 100; // 100Hz timer => 1s
+const FPS_REFRESH_PERIOD_TICKS: u64 = crate::arch::timer::TIMER_HZ; // 1s
 pub(crate) static UI_SCALE: AtomicU8 = AtomicU8::new(1);
 
 pub static VGA_WRITER: Mutex<VgaWriter> = Mutex::new(VgaWriter::new());
@@ -183,7 +183,7 @@ pub(crate) fn current_fps(tick: u64) -> u64 {
         let fps = if dt == 0 {
             0
         } else {
-            df.saturating_mul(100) / dt
+            df.saturating_mul(crate::arch::timer::TIMER_HZ) / dt
         };
         FPS_ESTIMATE.store(fps, Ordering::Relaxed);
     }

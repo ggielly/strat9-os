@@ -130,11 +130,13 @@ fn push_text(ch: u8) {
     if KEYBOARD_BUFFER.push(ch) {
         LOST_KEY_COUNT.fetch_add(1, Ordering::Relaxed);
     }
+    crate::vfs::input_scheme::notify_keyboard_event();
 }
 
 /// Record a raw scancode byte (called from IRQ context, or with IRQs off).
 pub fn add_raw(scancode: u8) {
     RAW_BUFFER.push(scancode);
+    crate::vfs::input_scheme::notify_keyboard_event();
 }
 
 /// Drop every pending raw scancode (task context only).
@@ -158,6 +160,11 @@ pub fn read_char() -> Option<u8> {
 /// Check if keyboard buffer has data (task context only).
 pub fn has_input() -> bool {
     KEYBOARD_BUFFER.has_data()
+}
+
+/// Check if the raw scancode buffer has data (task context only).
+pub fn has_raw_input() -> bool {
+    RAW_BUFFER.has_data()
 }
 
 /// Return the total number of characters lost due to buffer overflow since boot.

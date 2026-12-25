@@ -31,10 +31,9 @@ use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 use intrusive_collections::{intrusive_adapter, LinkedList, LinkedListLink};
 
-/// RT Round-Robin quantum in ticks.
+/// RT Round-Robin quantum in ticks (100 ms).
 ///
 /// POSIX specifies a minimum of 100ms for SCHED_RR (Linux default: 100ms).
-/// At TIMER_HZ=100: 10 ticks x 10 ms/tick = 100 ms.
 const RT_RR_QUANTUM_TICKS: u64 = TIMER_HZ / 10;
 
 /// RT budget per period in ticks.
@@ -43,14 +42,12 @@ const RT_RR_QUANTUM_TICKS: u64 = TIMER_HZ / 10;
 /// is temporarily degraded to Fair class until the period expires.  This
 /// prevents a single RT task from permanently starving Fair tasks.
 ///
-/// At TIMER_HZ=100: 100 ticks = 1 second of wall-clock time.
-const RT_BUDGET_TICKS: u64 = 100;
+const RT_BUDGET_TICKS: u64 = TIMER_HZ;
 
 /// RT budget period in ticks.
 ///
 /// After this many ticks the budget resets.  Must be >= RT_BUDGET_TICKS.
-/// At TIMER_HZ=100: 500 ticks = 5 seconds.
-const RT_BUDGET_PERIOD_TICKS: u64 = 500;
+const RT_BUDGET_PERIOD_TICKS: u64 = TIMER_HZ * 5;
 
 /// Real-time priority (0-99). Higher value means higher priority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

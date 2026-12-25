@@ -33,6 +33,7 @@
 //! Layout translation and modifier state are handled in userspace
 //! by the Input Server.
 
+use crate::sync::WaitQueue;
 use crate::syscall::error::SyscallError;
 use alloc::{string::String, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -54,6 +55,23 @@ const TEXT_FILE_ID: u64 = 3;
 /// share one claim; `mouse` has its own.
 static KBD_CLAIMED: AtomicBool = AtomicBool::new(false);
 static MOUSE_CLAIMED: AtomicBool = AtomicBool::new(false);
+
+/// Readiness wait queues, one per exclusive input stream. At most one waiter
+/// is registered on each (exclusive claim), so `wake_all_try` loses nothing
+/// when its `try_lock` is contended: the waiter re-probes after registering
+/// and keeps the fallback timeout.
+static KBD_WAITQ: WaitQueue = WaitQueue::new();
+static MOUSE_WAITQ: WaitQueue = WaitQueue::new();
+
+/// Wake a waiter blocked on keyboard input readiness (IRQ-safe, no allocation).
+pub fn notify_keyboard_event() {
+    KBD_WAITQ.wake_all_try();
+}
+
+/// Wake a waiter blocked on mouse input readiness (IRQ-safe, no allocation).
+pub fn notify_mouse_event() {
+    MOUSE_WAITQ.wake_all_try();
+}
 
 fn claim(flag: &AtomicBool) -> Result<(), SyscallError> {
     flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -156,6 +174,29 @@ impl Scheme for InputScheme {
 
     fn write(&self, _file_id: u64, _offset: u64, _buf: &[u8]) -> Result<usize, SyscallError> {
         Err(SyscallError::PermissionDenied) // Input is read-only
+    }
+
+    /// Report read readiness without consuming any buffered event.
+    fn poll(&self, file_id: u64, events: u32) -> Result<u64, SyscallError> {
+        const WAIT_EVENT_READABLE: u32 = 1 << 0;
+        if events & WAIT_EVENT_READABLE == 0 {
+            return Ok(0);
+        }
+        let ready = match file_id {
+            KBD_FILE_ID => crate::arch::keyboard::has_raw_input(),
+            TEXT_FILE_ID => crate::arch::keyboard::has_input(),
+            MOUSE_FILE_ID => crate::arch::mouse::has_event(),
+            _ => false,
+        };
+        Ok(if ready { WAIT_EVENT_READABLE as u64 } else { 0 })
+    }
+
+    fn poll_waitq(&self, file_id: u64) -> Option<&'static WaitQueue> {
+        match file_id {
+            KBD_FILE_ID | TEXT_FILE_ID => Some(&KBD_WAITQ),
+            MOUSE_FILE_ID => Some(&MOUSE_WAITQ),
+            _ => None,
+        }
     }
 
     fn close(&self, file_id: u64) -> Result<(), SyscallError> {

@@ -27,6 +27,7 @@
 //! Runs only under `feature = "selftest"`.
 
 use crate::{
+    arch::timer::NS_PER_TICK,
     process::{add_task, scheduler::ticks, Task, TaskPriority},
     syscall::{
         error::SyscallError,
@@ -93,12 +94,12 @@ fn run_time_suite() -> bool {
         &mut total,
     );
 
-    //  2. current_time_ns matches ticks * 10_000_000 ======================================================================
+    //  2. current_time_ns matches ticks * NS_PER_TICK ======================================================================
     log_section("2. CURRENT_TIME_NS FORMULA");
     let mut s = true;
     let t = ticks();
     let ns = current_time_ns();
-    let expected = t * 10_000_000;
+    let expected = t * NS_PER_TICK;
     crate::serial_println!(
         "[time-test][STEP] ticks={} current_time_ns={} expected={}",
         t,
@@ -107,12 +108,12 @@ fn run_time_suite() -> bool {
     );
     if ns < expected {
         crate::serial_println!(
-            "[time-test][ASSERT] FAIL: ns < ticks*10M (tick advanced between calls is OK but ns should be >= expected-10M)"
+            "[time-test][ASSERT] FAIL: ns < ticks*NS_PER_TICK (tick advanced between calls is OK but ns should be >= expected-NS_PER_TICK)"
         );
     }
-    if ns > expected + 10_000_000 {
+    if ns > expected + NS_PER_TICK {
         crate::serial_println!(
-            "[time-test][STEP] note: ns > expected+10M : tick advanced between calls"
+            "[time-test][STEP] note: ns > expected+NS_PER_TICK : tick advanced between calls"
         );
     }
     record("current_time_ns formula", s, &mut passed, &mut total);
@@ -159,7 +160,7 @@ fn run_time_suite() -> bool {
     let start_ticks = ticks();
     loop {
         crate::process::yield_task();
-        if ticks().saturating_sub(start_ticks) > 50 {
+        if ticks().saturating_sub(start_ticks) > 50 * crate::arch::timer::TIMER_HZ / 100 {
             break;
         }
     }
@@ -171,7 +172,7 @@ fn run_time_suite() -> bool {
         t1.saturating_sub(t0)
     );
     if t1 <= t0 {
-        crate::serial_println!("[time-test][ASSERT] FAIL: time did not advance after ~50 ticks");
+        crate::serial_println!("[time-test][ASSERT] FAIL: time did not advance after ~500 ms");
         s = false;
     }
     record("time advances after yield", s, &mut passed, &mut total);
@@ -252,22 +253,22 @@ fn run_time_suite() -> bool {
     let mut s = true;
     let before = current_time_ns();
     let start = ticks();
-    while ticks().saturating_sub(start) < 100 {
+    while ticks().saturating_sub(start) < crate::arch::timer::TIMER_HZ {
         crate::process::yield_task();
     }
     let after = current_time_ns();
     let elapsed_ns = after.saturating_sub(before);
     let elapsed_ms = elapsed_ns / 1_000_000;
     crate::serial_println!(
-        "[time-test][STEP] 100-tick wait: elapsed={}ms (expected ~1000ms)",
+        "[time-test][STEP] 1s wait: elapsed={}ms (expected ~1000ms)",
         elapsed_ms
     );
     if elapsed_ms < 500 {
-        crate::serial_println!("[time-test][ASSERT] FAIL: elapsed < 500ms for 100 ticks");
+        crate::serial_println!("[time-test][ASSERT] FAIL: elapsed < 500ms for 1 s wait");
         s = false;
     }
     if elapsed_ms > 30_000 {
-        crate::serial_println!("[time-test][ASSERT] FAIL: elapsed > 30000ms for 100 ticks");
+        crate::serial_println!("[time-test][ASSERT] FAIL: elapsed > 30000ms for 1 s wait");
         s = false;
     }
     record("timing busy wait ~1s", s, &mut passed, &mut total);

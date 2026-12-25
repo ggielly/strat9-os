@@ -380,8 +380,9 @@ pub extern "C" fn shell_main() -> ! {
         // Handle cursor blinking (graphics only)
         let ticks = crate::process::scheduler::ticks();
 
-        if ticks / 50 != last_blink_tick {
-            last_blink_tick = ticks / 50;
+        let blink_ticks = crate::arch::timer::TIMER_HZ / 2; // 500 ms
+        if ticks / blink_ticks != last_blink_tick {
+            last_blink_tick = ticks / blink_ticks;
             cursor_visible = !cursor_visible;
 
             if crate::arch::vga::is_available() {
@@ -625,7 +626,7 @@ pub extern "C" fn shell_main() -> ! {
                 }
             }
             // Reset blink state on input
-            last_blink_tick = ticks / 50;
+            last_blink_tick = ticks / (crate::arch::timer::TIMER_HZ / 2);
             cursor_visible = true;
         }
         crate::process::yield_task();

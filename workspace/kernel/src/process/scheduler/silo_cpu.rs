@@ -15,9 +15,9 @@
 //! # Granularity
 //!
 //! Charges happen once per timer tick, so microseconds are converted to
-//! ticks rounding up: at `TIMER_HZ = 100` (10 ms/tick) any quota or period
-//! below 10 ms collapses to a single tick.  Configure values that are
-//! meaningful at tick granularity (e.g. period 100 ms, quota 20 ms).
+//! ticks rounding up: any quota or period below one tick collapses to a
+//! single tick. Configure values that are meaningful at tick granularity
+//! (e.g. period 100 ms, quota 20 ms).
 //!
 //! # Locking
 //!
@@ -168,9 +168,8 @@ fn lookup_or_insert(silo_id: u32) -> Option<&'static SiloCpuSlot> {
 // ---------------------------------------------------------------------------
 
 /// Convert microseconds to scheduler ticks, rounding up so a non-zero
-/// request never collapses to zero.  At `TIMER_HZ = 100` one tick is
-/// 10 ms, so sub-tick quotas are rounded up to a single tick (documented
-/// granularity limit).
+/// request never collapses to zero. Sub-tick quotas are rounded up to a
+/// single tick (documented granularity limit).
 pub fn us_to_ticks(us: u64) -> u64 {
     let hz = crate::arch::timer::TIMER_HZ as u64;
     us.saturating_mul(hz).div_ceil(1_000_000)
@@ -423,26 +422,28 @@ pub fn selftest() -> bool {
 
     // 2048 shares = 2x the default weight.
     let shares_ok = scale_weight(1024, slot.shares.load(Ordering::Relaxed)) == 2048;
-    // 20 ms -> 2 ticks, 100 ms -> 10 ticks at TIMER_HZ=100.
-    let quota_ok = slot.quota_ticks.load(Ordering::Relaxed) == us_to_ticks(20_000);
-    let period_ok = slot.period_ticks.load(Ordering::Relaxed) == us_to_ticks(100_000);
+    let quota = us_to_ticks(20_000);
+    let period = us_to_ticks(100_000);
+    let quota_ok = slot.quota_ticks.load(Ordering::Relaxed) == quota;
+    let period_ok = slot.period_ticks.load(Ordering::Relaxed) == period;
 
-    // Consume the whole quota: two ticks.
-    charge(slot, now);
-    charge(slot, now);
+    // Consume the whole quota.
+    for _ in 0..quota {
+        charge(slot, now);
+    }
     let throttled_ok = slot.throttled.load(Ordering::Relaxed);
 
     // Still inside the period: stays throttled.
-    refresh(slot, now + 5);
+    refresh(slot, now + period / 2);
     let stays_ok = slot.throttled.load(Ordering::Relaxed);
 
     // Period elapsed: replenished and unthrottled.
-    refresh(slot, now + 10);
+    refresh(slot, now + period);
     let replenish_ok =
         !slot.throttled.load(Ordering::Relaxed) && slot.period_used.load(Ordering::Relaxed) == 0;
 
-    // Usage counter kept the two charged ticks across the replenish.
-    let usage_ok = slot.total_ticks.load(Ordering::Relaxed) == base_usage + 2;
+    // Usage counter kept the charged ticks across the replenish.
+    let usage_ok = slot.total_ticks.load(Ordering::Relaxed) == base_usage + quota;
 
     shares_ok && quota_ok && period_ok && throttled_ok && stays_ok && replenish_ok && usage_ok
 }

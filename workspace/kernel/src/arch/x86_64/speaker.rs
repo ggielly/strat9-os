@@ -341,7 +341,7 @@ pub fn music_playing() -> bool {
     MUSIC_PLAYING.load(Ordering::SeqCst)
 }
 
-/// Call this from the PIT timer interrupt (~10ms tick) to advance music playback.
+/// Call this from the timer interrupt (`TIMER_HZ` tick) to advance music playback.
 ///
 /// The caller (timer ISR) must hold no locks that `speaker_tick` could contend.
 pub fn speaker_tick() {
@@ -369,12 +369,13 @@ pub fn speaker_tick() {
 
     NOTE_INDEX.store(idx + 1, Ordering::Relaxed);
 
-    // Calculate duration in ticks (10ms per tick)
+    // Calculate duration in timer ticks.
     // base_ms = (quarter_ms * 4) / dur_code
     let tempo = TEMPO.load(Ordering::Relaxed) as u32;
     let quarter_ms = tempo * 100;
     let base_ms = (quarter_ms * 4) / dur_code.max(1);
-    let ticks = (base_ms / 10).max(1);
+    let ticks = ((base_ms as u64).saturating_mul(crate::arch::timer::TIMER_HZ) / 1_000)
+        .clamp(1, u32::MAX as u64) as u32;
 
     NOTE_TICKS_LEFT.store(ticks, Ordering::Relaxed);
     NOTE_FREQ.store(freq, Ordering::Relaxed);

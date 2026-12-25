@@ -2353,7 +2353,7 @@ pub(super) fn cmd_wasm_run_impl(args: &[String]) -> Result<(), ShellError> {
         if crate::process::scheduler::ticks().saturating_sub(wait_start) >= wait_timeout {
             break;
         }
-        crate::process::sleep_current_task_ticks(10);
+        crate::process::sleep_current_task_ticks(crate::arch::timer::TIMER_HZ / 10);
     }
 
     let Some(service_path) = selected_service_path else {

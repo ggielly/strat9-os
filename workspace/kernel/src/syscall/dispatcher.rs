@@ -51,7 +51,6 @@ use crate::{
     process::current_task_clone,
     silo,
 };
-use core::sync::atomic::Ordering;
 /// One-shot diagnostic flag to confirm syscalls reach the dispatcher.
 static SYSCALL_DIAG_DONE: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
@@ -929,13 +928,16 @@ fn poll_handle_events(handle: u64) -> Result<u64, SyscallError> {
     }
 }
 
-/// Polls `probe` until it returns `Ok`, re-polling every 10 ms while blocked.
+/// Polls `probe` until it returns `Ok`, waking on `wait_queues` readiness or
+/// re-polling every 10 ms while blocked.
 ///
 /// `timeout_ns` is 0 for a single non-blocking probe, `u64::MAX` to wait
 /// forever. No lock is held across the block: `probe` re-acquires what it
-/// needs on each attempt.
+/// needs on each attempt. The 10 ms deadline stays as the fallback for
+/// sources without a wait queue and for timer resolution.
 fn wait_for_ready<T>(
     timeout_ns: u64,
+    wait_queues: &[&crate::sync::WaitQueue],
     probe: impl Fn() -> Result<T, SyscallError>,
 ) -> Result<T, SyscallError> {
     if timeout_ns == 0 {
@@ -971,12 +973,22 @@ fn wait_for_ready<T>(
             now.saturating_add(10_000_000)
         };
 
-        if let Some(task) = current_task_clone() {
-            task.wake_deadline_ns.store(wake_ns, Ordering::Relaxed);
-        }
-        crate::process::block_current_task();
-        if let Some(task) = current_task_clone() {
-            task.wake_deadline_ns.store(0, Ordering::Relaxed);
+        let mut check = || {
+            if crate::process::has_pending_signals() {
+                return Some(Err(SyscallError::Interrupted));
+            }
+            match probe() {
+                Ok(ready) => Some(Ok(ready)),
+                Err(SyscallError::Again) => None,
+                Err(error) => Some(Err(error)),
+            }
+        };
+        if let Some(result) = crate::sync::waitqueue::wait_until_deadline_any(
+            wait_queues,
+            Some(wake_ns),
+            &mut check,
+        ) {
+            return result;
         }
     }
 }
@@ -985,7 +997,23 @@ fn wait_for_ready<T>(
 fn sys_handle_wait(handle: u64, timeout_ns: u64) -> Result<u64, SyscallError> {
     crate::silo::enforce_cap_for_current_task(handle)?;
 
-    wait_for_ready(timeout_ns, || {
+    // Keep the resolved Arc<Port> alive while its wait queue is borrowed.
+    let mut port_hold: alloc::vec::Vec<alloc::sync::Arc<port::Port>> = alloc::vec::Vec::new();
+    if let Some(task) = current_task_clone() {
+        // SAFETY: syscall context; this task's capability table is live.
+        let caps = unsafe { &*task.process.capabilities.get() };
+        if let Some(cap) = caps.get(CapId::from_raw(handle)) {
+            if cap.resource_type == ResourceType::IpcPort {
+                if let Some(port) = port::get_port(PortId::from_u64(cap.resource as u64)) {
+                    port_hold.push(port);
+                }
+            }
+        }
+    }
+    let wait_queues: alloc::vec::Vec<&crate::sync::WaitQueue> =
+        port_hold.iter().map(|port| port.poll_waitq()).collect();
+
+    wait_for_ready(timeout_ns, &wait_queues, || {
         let events = poll_handle_events(handle)?;
         if events != 0 {
             Ok(events)
@@ -1033,6 +1061,47 @@ fn sys_handle_wait_many(list_ptr: u64, count: u64, timeout_ns: u64) -> Result<u6
     let mut sources = alloc::vec::Vec::with_capacity(count as usize);
     for entry in raw.chunks_exact(WAIT_SOURCE_SIZE) {
         sources.push(wait_source_from_bytes(entry));
+    }
+
+    // Pre-resolve the wait queues once for this wait call, keeping the
+    // resolved Arc<Port>s alive while the slices borrow their queues.
+    let mut port_hold: alloc::vec::Vec<alloc::sync::Arc<port::Port>> = alloc::vec::Vec::new();
+    let mut wait_queues: alloc::vec::Vec<&crate::sync::WaitQueue> = alloc::vec::Vec::new();
+    let wait_task = current_task_clone();
+    for source in &sources {
+        match source.kind {
+            WAIT_SOURCE_HANDLE => {
+                if let Some(task) = wait_task.as_ref() {
+                    // SAFETY: syscall context; this task's capability table is live.
+                    let caps = unsafe { &*task.process.capabilities.get() };
+                    if let Some(cap) = caps.get(CapId::from_raw(source.id)) {
+                        if cap.resource_type == ResourceType::IpcPort {
+                            if let Some(port) =
+                                port::get_port(PortId::from_u64(cap.resource as u64))
+                            {
+                                port_hold.push(port);
+                            }
+                        }
+                    }
+                }
+            }
+            WAIT_SOURCE_FD => {
+                if let Some(task) = wait_task.as_ref() {
+                    if let Ok(fd) = u32::try_from(source.id) {
+                        let file = task.process.fd_table.lock().get(fd);
+                        if let Ok(file) = file {
+                            if let Some(queue) = file.poll_waitq() {
+                                wait_queues.push(queue);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for port in &port_hold {
+        wait_queues.push(port.poll_waitq());
     }
 
     let check_ready = || -> Result<usize, SyscallError> {
@@ -1086,7 +1155,7 @@ fn sys_handle_wait_many(list_ptr: u64, count: u64, timeout_ns: u64) -> Result<u6
         Err(SyscallError::Again)
     };
 
-    wait_for_ready(timeout_ns, check_ready).map(|index| index as u64)
+    wait_for_ready(timeout_ns, &wait_queues, check_ready).map(|index| index as u64)
 }
 
 /// Performs the sys handle grant operation.

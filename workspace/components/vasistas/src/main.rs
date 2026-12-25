@@ -1424,6 +1424,11 @@ fn main_loop(server_port: usize, display: Screen) -> ! {
             server.free_retired(region);
         }
 
+        // Consecutive POINTER_MOTION records in this iteration are coalesced
+        // into one pending group so a burst costs a single move_cursor/DMG2.
+        // Declared per iteration; flushed before non-motion records and at
+        // the end of the input phase.
+        let mut pending_motion: Option<PendingMotion> = None;
         // Input (A.5): at most `RECV_BUDGET` pending batches per turn.
         let mut input_events = 0usize;
         if let Some(client) = input.as_mut() {
@@ -1431,6 +1436,14 @@ fn main_loop(server_port: usize, display: Screen) -> ! {
                 match client.poll() {
                     Poll::Empty => break,
                     Poll::Error => {
+                        flush_motion(
+                            server,
+                            peers,
+                            &mut focused,
+                            &mut capture,
+                            focus_epoch,
+                            &mut pending_motion,
+                        );
                         input_events += 1;
                         // Malformed payload or failed port: the adapter drops
                         // the input client (the port is lost), so report
@@ -1455,6 +1468,14 @@ fn main_loop(server_port: usize, display: Screen) -> ! {
                         focus_epoch: epoch,
                         reason,
                     } => {
+                        flush_motion(
+                            server,
+                            peers,
+                            &mut focused,
+                            &mut capture,
+                            focus_epoch,
+                            &mut pending_motion,
+                        );
                         input_events += 1;
                         // Keep focus, adopt the new epoch the input server
                         // expects and forward the reset reason.
@@ -1470,19 +1491,27 @@ fn main_loop(server_port: usize, display: Screen) -> ! {
                     Poll::Batch(batch) => {
                         input_events += 1;
                         for record in batch.records() {
-                            handle_input(
+                            queue_input(
                                 server,
                                 peers,
                                 &mut focused,
                                 &mut capture,
                                 focus_epoch,
-                                &record.event,
-                                record.text,
+                                &mut pending_motion,
+                                record,
                             );
                         }
                     }
                 }
             }
+            flush_motion(
+                server,
+                peers,
+                &mut focused,
+                &mut capture,
+                focus_epoch,
+                &mut pending_motion,
+            );
         }
         if input_failed {
             log_text(b"vasistas: input port error, display only");
@@ -1755,6 +1784,123 @@ fn send_focus(
     let mut record = InputRecord::default();
     record.event_type = event_type;
     send_input(server, peers, target.0, target.1, record, focus_epoch);
+}
+
+/// Coalesced pointer-motion run pending within one main-loop iteration.
+/// Relative deltas accumulate in `dx`/`dy`; absolute motion keeps the last
+/// record (last position wins).
+struct PendingMotion {
+    event: NormalizedEvent,
+    text: [u8; input_protocol::INPUT_TEXT_LEN],
+    absolute: bool,
+    dx: i32,
+    dy: i32,
+}
+
+/// Emit the pending motion group as a single `handle_input` call (one
+/// `move_cursor`/DMG2). Relative deltas are clamped to the i16 wire range,
+/// `code` carrying dy as a signed i16.
+fn flush_motion(
+    server: &mut Server<DisplayBackend>,
+    peers: &mut [Option<(PeerId, PeerTransport)>; MAX_PEERS],
+    focused: &mut Option<(SessionId, SurfaceId)>,
+    capture: &mut Option<(SessionId, SurfaceId)>,
+    focus_epoch: u32,
+    pending: &mut Option<PendingMotion>,
+) {
+    let Some(mut motion) = pending.take() else {
+        return;
+    };
+    if !motion.absolute {
+        let dx = motion.dx.clamp(i16::MIN as i32, i16::MAX as i32);
+        let dy = motion.dy.clamp(i16::MIN as i32, i16::MAX as i32);
+        motion.event.value = dx;
+        motion.event.code = dy as i16 as u16;
+    }
+    handle_input(
+        server,
+        peers,
+        focused,
+        capture,
+        focus_epoch,
+        &motion.event,
+        motion.text,
+    );
+}
+
+/// Route one input record: same-kind consecutive motion coalesces; mixed
+/// absolute/relative motion flushes the pending group first to preserve
+/// exact ordering; any non-motion event flushes pending motion first.
+fn queue_input(
+    server: &mut Server<DisplayBackend>,
+    peers: &mut [Option<(PeerId, PeerTransport)>; MAX_PEERS],
+    focused: &mut Option<(SessionId, SurfaceId)>,
+    capture: &mut Option<(SessionId, SurfaceId)>,
+    focus_epoch: u32,
+    pending: &mut Option<PendingMotion>,
+    record: &input_protocol::InputRecord,
+) {
+    if record.event.event_type == INPUT_EVENT_POINTER_MOTION {
+        let absolute = record.event.flags & INPUT_FLAG_ABSOLUTE != 0;
+        let mixed = match pending.as_ref() {
+            Some(current) => current.absolute != absolute,
+            None => false,
+        };
+        if mixed {
+            flush_motion(
+                server,
+                peers,
+                focused,
+                capture,
+                focus_epoch,
+                pending,
+            );
+        }
+        if absolute {
+            // Last absolute position wins; keep its metadata.
+            *pending = Some(PendingMotion {
+                event: record.event,
+                text: record.text,
+                absolute: true,
+                dx: 0,
+                dy: 0,
+            });
+        } else if let Some(motion) = pending.as_mut() {
+            motion.dx = motion.dx.saturating_add(record.event.value);
+            motion.dy = motion
+                .dy
+                .saturating_add(i32::from(record.event.code as i16));
+            // Latest metadata wins; the delta lives in dx/dy until flush.
+            motion.event = record.event;
+            motion.text = record.text;
+        } else {
+            *pending = Some(PendingMotion {
+                event: record.event,
+                text: record.text,
+                absolute: false,
+                dx: record.event.value,
+                dy: i32::from(record.event.code as i16),
+            });
+        }
+        return;
+    }
+    flush_motion(
+        server,
+        peers,
+        focused,
+        capture,
+        focus_epoch,
+        pending,
+    );
+    handle_input(
+        server,
+        peers,
+        focused,
+        capture,
+        focus_epoch,
+        &record.event,
+        record.text,
+    );
 }
 
 /// One input record: cursor, focus and forwarding.

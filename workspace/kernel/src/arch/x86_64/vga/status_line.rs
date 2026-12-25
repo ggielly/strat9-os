@@ -29,9 +29,9 @@ use super::{
 };
 
 static STATUS_LAST_REFRESH_TICK: AtomicU64 = AtomicU64::new(0);
-const STATUS_REFRESH_PERIOD_TICKS: u64 = 100; // 100Hz timer => 1s
+const STATUS_REFRESH_PERIOD_TICKS: u64 = crate::arch::timer::TIMER_HZ; // 1s
 static STATUS_LAST_IP_REFRESH_TICK: AtomicU64 = AtomicU64::new(0);
-const STATUS_IP_REFRESH_PERIOD_TICKS: u64 = 3_000; // 100Hz timer => 30s
+const STATUS_IP_REFRESH_PERIOD_TICKS: u64 = crate::arch::timer::TIMER_HZ * 30; // 30s
 
 #[derive(Debug, Clone)]
 struct StatusLineInfo {
@@ -135,7 +135,7 @@ impl StatusLineRender {
     fn new(hostname: &str, ip: &str, tick: u64) -> Self {
         use core::fmt::Write;
 
-        let total_secs = tick / 100;
+        let total_secs = tick / crate::arch::timer::TIMER_HZ;
         let h = total_secs / 3600;
         let m = (total_secs % 3600) / 60;
         let s = total_secs % 60;
@@ -493,10 +493,12 @@ pub extern "C" fn status_line_task_main() -> ! {
             }
             maybe_refresh_system_status_line(UiTheme::OCEAN_STATUS);
         }
-        // Heartbeat at most once per 3000 ticks (~30 s at 100 Hz). The old
+        // Heartbeat at most once per 30 s. The old
         // `diag_counter % 5000` fired every few milliseconds and flooded the
         // serial line for no new evidence.
-        if !crate::debug_cfg::is_quiet() && tick.saturating_sub(last_beat_tick) >= 3000 {
+        if !crate::debug_cfg::is_quiet()
+            && tick.saturating_sub(last_beat_tick) >= crate::arch::timer::TIMER_HZ * 30
+        {
             last_beat_tick = tick;
             crate::serial_println!(
                 "[status-line] heartbeat tick={} vga={}",
@@ -504,6 +506,6 @@ pub extern "C" fn status_line_task_main() -> ! {
                 is_available()
             );
         }
-        crate::process::sleep_current_task_ticks(1);
+        crate::process::sleep_current_task_ticks(crate::arch::timer::TIMER_HZ / 100);
     }
 }

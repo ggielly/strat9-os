@@ -27,7 +27,7 @@
 
 use kernel_l2_tests::{
     namespace,
-    sync::{FixedQueue, SpinLock},
+    sync::{waitqueue::wait_until_deadline_any, FixedQueue, SpinLock, WaitQueue},
 };
 
 // ===========================================================================
@@ -114,6 +114,36 @@ fn spinlock_guard_writes_are_visible_after_release() {
         drop(g);
     }
     assert_eq!(lock.lock().len(), 16);
+}
+
+// ===========================================================================
+// WaitQueue multi-queue helper
+// ===========================================================================
+
+#[test]
+fn wait_until_deadline_any_fast_path_returns_immediately() {
+    let a = WaitQueue::new();
+    let b = WaitQueue::new();
+    let value = wait_until_deadline_any(&[&a, &b], None, || Some(42u32));
+    assert_eq!(value, Some(42));
+    assert_eq!(a.waiter_count(), 0);
+    assert_eq!(b.waiter_count(), 0);
+}
+
+#[test]
+fn wait_until_deadline_any_expired_deadline_returns_none() {
+    let a = WaitQueue::new();
+    let b = WaitQueue::new();
+    let value = wait_until_deadline_any(&[&a, &b], Some(0), || None::<u32>);
+    assert_eq!(value, None);
+    assert_eq!(a.waiter_count(), 0);
+    assert_eq!(b.waiter_count(), 0);
+}
+
+#[test]
+fn wake_all_try_on_empty_queue_returns_zero() {
+    let queue = WaitQueue::new();
+    assert_eq!(queue.wake_all_try(), 0);
 }
 
 // ===========================================================================

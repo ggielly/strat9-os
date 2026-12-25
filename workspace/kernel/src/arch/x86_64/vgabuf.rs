@@ -149,7 +149,7 @@ pub extern "C" fn console_task_main() -> ! {
         // A display server owns the framebuffer: render nothing (no clear, no
         // panel, no cursor) until kernel_fb_allowed() returns, then resume.
         if !crate::vasistas_state::kernel_fb_allowed() {
-            crate::process::sleep_current_task_ticks(1);
+            crate::process::sleep_current_task_ticks(crate::arch::timer::TIMER_HZ / 100);
             continue;
         }
         let tick = crate::process::scheduler::ticks();
@@ -157,9 +157,9 @@ pub extern "C" fn console_task_main() -> ! {
             last_tick = tick;
             console_render_tick(&mut input_state);
         }
-        // Rendering is tick-paced; sleep so this worker does not spin between
+        // Rendering is paced at 10 ms; sleep so this worker does not spin between
         // frames and compete with interactive tasks.
-        crate::process::sleep_current_task_ticks(1);
+        crate::process::sleep_current_task_ticks(crate::arch::timer::TIMER_HZ / 100);
     }
 }
 

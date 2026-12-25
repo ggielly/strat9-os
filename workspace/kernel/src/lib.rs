@@ -1784,7 +1784,7 @@ fn init_apic_subsystem(rsdp_vaddr: u64) -> bool {
 
     if ticks_per_10ms == 0 {
         log::error!("APIC: timer calibration FAILED");
-        log::warn!("Falling back to legacy PIT timer at 100Hz");
+        log::warn!("Falling back to legacy PIT timer at {}Hz", TIMER_HZ);
 
         // Re-enable PIC since APIC timer failed
         // (Note: I/O APIC routing is still active for keyboard/timer via PIC vectors)

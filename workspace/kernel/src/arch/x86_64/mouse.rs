@@ -370,13 +370,18 @@ fn decode_packet() {
     };
 
     // Push to event ring buffer (non-blocking, drop on overflow)
+    let mut pushed = false;
     if let Some(mut q) = EVENT_BUF.try_lock() {
         let tail = q.tail;
         let next_tail = (tail + 1) % EVENT_BUF_SIZE;
         if next_tail != q.head {
             q.buf[tail] = event;
             q.tail = next_tail;
+            pushed = true;
         }
+    }
+    if pushed {
+        crate::vfs::input_scheme::notify_mouse_event();
     }
 }
 
@@ -430,6 +435,7 @@ pub fn mouse_pos() -> (i32, i32) {
 /// mouse share one cursor.
 pub fn push_absolute_from_hid(x: u16, y: u16, left: bool, right: bool, middle: bool) {
     let saved = super::save_flags_and_cli();
+    let mut pushed = false;
     {
         let scr_w = SCREEN_W.load(Ordering::Relaxed);
         let scr_h = SCREEN_H.load(Ordering::Relaxed);
@@ -457,10 +463,14 @@ pub fn push_absolute_from_hid(x: u16, y: u16, left: bool, right: bool, middle: b
             if next_tail != q.head {
                 q.buf[tail] = event;
                 q.tail = next_tail;
+                pushed = true;
             }
         }
     }
     super::restore_flags(saved);
+    if pushed {
+        crate::vfs::input_scheme::notify_mouse_event();
+    }
 }
 
 /// Push a mouse event from USB HID or other non-PS/2 source.
@@ -470,6 +480,7 @@ pub fn push_absolute_from_hid(x: u16, y: u16, left: bool, right: bool, middle: b
 /// Used by hid::poll_all() when USB HID mouse reports arrive.
 pub fn push_event_from_hid(dx: i16, dy: i16, dz: i8, left: bool, right: bool, middle: bool) {
     let saved = super::save_flags_and_cli();
+    let mut pushed = false;
     {
         let scr_w = SCREEN_W.load(Ordering::Relaxed);
         let scr_h = SCREEN_H.load(Ordering::Relaxed);
@@ -497,8 +508,12 @@ pub fn push_event_from_hid(dx: i16, dy: i16, dz: i8, left: bool, right: bool, mi
             if next_tail != q.head {
                 q.buf[tail] = event;
                 q.tail = next_tail;
+                pushed = true;
             }
         }
     }
     super::restore_flags(saved);
+    if pushed {
+        crate::vfs::input_scheme::notify_mouse_event();
+    }
 }

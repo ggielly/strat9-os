@@ -40,7 +40,7 @@ pub extern "C" fn mouse_task_main() -> ! {
         // Dormant while a display server owns the screen: it owns the pointer
         // too, so do not drain the kernel mouse queue or publish vga_input.
         if !crate::vasistas_state::kernel_fb_allowed() {
-            crate::process::sleep_current_task_ticks(1);
+            crate::process::sleep_current_task_ticks(crate::arch::timer::TIMER_HZ / 100);
             continue;
         }
         if crate::hardware::usb::hid::is_available() {
@@ -117,8 +117,8 @@ pub extern "C" fn mouse_task_main() -> ! {
                 }
             }
         }
-        // USB HID and mouse input are polled at the 100 Hz scheduler cadence.
+        // USB HID and mouse input are polled at 100 Hz (TIMER_HZ/100 ticks).
         // Block between polls instead of remaining continuously runnable.
-        crate::process::sleep_current_task_ticks(1);
+        crate::process::sleep_current_task_ticks(crate::arch::timer::TIMER_HZ / 100);
     }
 }

@@ -48,8 +48,8 @@ pub fn monotonic_ns() -> u64 {
 /// Kernel timer frequency in Hz.
 ///
 /// All tick-to-time conversions must use this constant.
-/// 100 Hz => 10 ms per tick, good balance between latency and overhead.
-pub const TIMER_HZ: u64 = 100;
+/// 1000 Hz => 1 ms per tick, good balance between latency and overhead.
+pub const TIMER_HZ: u64 = 1000;
 
 /// Nanoseconds per timer tick (derived from TIMER_HZ).
 pub const NS_PER_TICK: u64 = 1_000_000_000 / TIMER_HZ;
@@ -394,7 +394,7 @@ pub fn calibrate_apic_timer() -> u32 {
     log::info!("========================================");
     log::info!("APIC TIMER CALIBRATION COMPLETE");
     log::info!("  Ticks per 10ms: {}", elapsed);
-    log::info!("  Expected frequency: ~100Hz");
+    log::info!("  Expected frequency: ~{}Hz", TIMER_HZ);
     log::info!("  Estimated CPU: {} MHz", estimated_cpu_freq_mhz);
     log::info!("========================================");
 
@@ -405,7 +405,7 @@ pub fn calibrate_apic_timer() -> u32 {
 /// Start the APIC timer in periodic mode.
 ///
 /// `ticks_per_10ms` is the calibrated tick count from `calibrate_apic_timer()`.
-/// The timer fires at vector 0x20 (same as PIT timer), 100Hz.
+/// The timer fires at vector 0x20 (same as PIT timer) at `TIMER_HZ`.
 pub fn start_apic_timer(ticks_per_10ms: u32) {
     use super::apic;
 
@@ -419,7 +419,12 @@ pub fn start_apic_timer(ticks_per_10ms: u32) {
     }
 
     log::info!("Ticks per 10ms: {}", ticks_per_10ms);
-    log::info!("Target frequency: 100Hz (10ms interval)");
+    let initial_count = ((ticks_per_10ms as u64) * 100 / TIMER_HZ) as u32;
+    log::info!(
+        "Target frequency: {}Hz ({} tick period)",
+        TIMER_HZ,
+        initial_count
+    );
 
     // Ensure the LAPIC timer vector is routed in the IDT before unmasking it.
     super::idt::register_lapic_timer_vector(apic::LVT_TIMER_VECTOR);
@@ -453,13 +458,13 @@ pub fn start_apic_timer(ticks_per_10ms: u32) {
 
         stop_pit();
 
-        // Set initial count (fires every ~10ms = 100Hz)
+        // Set initial count (10 ms calibration scaled to one TIMER_HZ tick).
         log::info!(
             "Setting timer initial count to: {} (0x{:08X})",
-            ticks_per_10ms,
-            ticks_per_10ms
+            initial_count,
+            initial_count
         );
-        apic::write_reg(apic::REG_TIMER_INIT, ticks_per_10ms);
+        apic::write_reg(apic::REG_TIMER_INIT, initial_count);
 
         let init_verify = apic::read_reg(apic::REG_TIMER_INIT);
         log::info!(
@@ -474,7 +479,7 @@ pub fn start_apic_timer(ticks_per_10ms: u32) {
     log::info!(
         "APIC timer: started periodic mode, vector={:#x}, count={} ({}Hz)",
         apic::LVT_TIMER_VECTOR,
-        ticks_per_10ms,
+        initial_count,
         TIMER_HZ,
     );
     log::info!("========================================");

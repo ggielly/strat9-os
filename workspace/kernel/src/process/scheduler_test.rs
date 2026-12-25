@@ -43,6 +43,9 @@ fn sched_test_log(msg: core::fmt::Arguments<'_>) {
     crate::serial_println!("[sched][test] {}", msg);
 }
 
+/// Scale historical 100 Hz tick-count budgets to the current `TIMER_HZ`.
+const TICK_SCALE: u64 = crate::arch::timer::TIMER_HZ / 100;
+
 /// Performs the wait exit operation.
 fn wait_exit(id: TaskId, timeout_ticks: u64) -> bool {
     let start = ticks();
@@ -74,7 +77,7 @@ fn wait_exit(id: TaskId, timeout_ticks: u64) -> bool {
 /// Performs the rt probe main operation.
 extern "C" fn rt_probe_main() -> ! {
     let start = ticks();
-    while ticks().saturating_sub(start) < 40 {
+    while ticks().saturating_sub(start) < 40 * TICK_SCALE {
         RT_HITS.fetch_add(1, Ordering::Relaxed);
     }
     crate::process::scheduler::exit_current_task(0);
@@ -83,7 +86,7 @@ extern "C" fn rt_probe_main() -> ! {
 /// Performs the fair probe main operation.
 extern "C" fn fair_probe_main() -> ! {
     let start = ticks();
-    while ticks().saturating_sub(start) < 40 {
+    while ticks().saturating_sub(start) < 40 * TICK_SCALE {
         FAIR_HITS.fetch_add(1, Ordering::Relaxed);
         crate::process::yield_task();
     }
@@ -127,8 +130,8 @@ fn test_rt_preempts_fair() -> bool {
     log_scheduler_state("rt-preempt-start");
     crate::process::yield_task(); // laisser le scheduler démarrer les probes
 
-    let fair_ok = wait_exit(fair_id, 1500);
-    let rt_ok = wait_exit(rt_id, 1500);
+    let fair_ok = wait_exit(fair_id, 1500 * TICK_SCALE);
+    let rt_ok = wait_exit(rt_id, 1500 * TICK_SCALE);
     let rt_hits = RT_HITS.load(Ordering::Relaxed);
     let fair_hits = FAIR_HITS.load(Ordering::Relaxed);
 
@@ -172,11 +175,13 @@ fn test_dynamic_policy_switch() -> bool {
     );
 
     let start = ticks();
-    while SWITCH_WORKER_HITS.load(Ordering::Relaxed) < 200 && ticks().saturating_sub(start) < 800 {
+    while SWITCH_WORKER_HITS.load(Ordering::Relaxed) < 200
+        && ticks().saturating_sub(start) < 800 * TICK_SCALE
+    {
         crate::process::yield_task();
     }
     SWITCH_WORKER_DONE.store(true, Ordering::Relaxed);
-    let done = wait_exit(id, 800);
+    let done = wait_exit(id, 800 * TICK_SCALE);
 
     let _ = (p1, p2, p3);
     done && SWITCH_WORKER_HITS.load(Ordering::Relaxed) > 0
@@ -268,7 +273,7 @@ fn test_ready_task_migration_on_policy_map_update() -> bool {
     );
     let applied = configure_class_table(table);
     crate::process::yield_task();
-    let finished = wait_exit(id, 500);
+    let finished = wait_exit(id, 500 * TICK_SCALE);
 
     let mut restore = scheduler_class_table();
     let _ = restore.set_policy_class(

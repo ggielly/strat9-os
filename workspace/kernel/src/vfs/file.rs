@@ -236,6 +236,11 @@ impl OpenFile {
     pub fn poll(&self, events: u32) -> Result<u64, SyscallError> {
         self.scheme.poll(self.file_id, events)
     }
+
+    /// Wait queue woken on readiness changes for this file, if any.
+    pub fn poll_waitq(&self) -> Option<&'static crate::sync::WaitQueue> {
+        self.scheme.poll_waitq(self.file_id)
+    }
 }
 
 impl Drop for OpenFile {

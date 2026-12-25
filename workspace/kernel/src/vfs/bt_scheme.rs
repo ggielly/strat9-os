@@ -232,7 +232,7 @@ impl Scheme for BtScheme {
         if consumed > 0 {
             btusb::kick_tx();
             if needs_tx_wait {
-                let _ = btusb::wait_tx_idle(100);
+                let _ = btusb::wait_tx_idle(crate::arch::timer::TIMER_HZ as u32);
             }
         }
         Ok(consumed)
