@@ -247,6 +247,14 @@ impl HidMouse {
             let buttons = report[0];
             let x = u16::from_le_bytes([report[1], report[2]]);
             let y = u16::from_le_bytes([report[3], report[4]]);
+            {
+                use core::sync::atomic::{AtomicU32, Ordering};
+                static P: AtomicU32 = AtomicU32::new(0);
+                let p = P.fetch_add(1, Ordering::Relaxed);
+                if p < 12 {
+                    log::info!("[USB-HID] tablet report x={} y={} buttons={:#x}", x, y, buttons);
+                }
+            }
             if x != 0x7fff || y != 0x7fff || buttons == self.last_buttons {
                 // QEMU returns the last position when idle; keep only changes.
             }

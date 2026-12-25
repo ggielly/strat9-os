@@ -141,7 +141,8 @@ impl Scheme for InputScheme {
                             buf[count + 5] = (ev.left as u8)
                                 | ((ev.right as u8) << 1)
                                 | ((ev.middle as u8) << 2);
-                            buf[count + 6] = 0; // reserved
+                            // bit0: dx/dy carry an absolute position (USB tablet)
+                            buf[count + 6] = if ev.absolute { 1 } else { 0 };
                             count += 7;
                         }
                         None => break,
