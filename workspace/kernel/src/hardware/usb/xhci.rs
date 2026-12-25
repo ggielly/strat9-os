@@ -1551,6 +1551,11 @@ pub fn handle_interrupt() {
         let mut controller = controller_arc.lock();
         unsafe {
             let ir = &mut (*controller.rt_regs).ir[0];
+            // Clear any pending IP before scanning: IP in IMAN is
+            // write-1-to-clear (keeps IE=1). An MSI that arrives while the
+            // ring is scanned or re-armed stays pending and is re-delivered
+            // by the APIC after this handler returns.
+            core::ptr::write_volatile(core::ptr::addr_of_mut!(ir.iman), 3);
             {
                 use core::sync::atomic::{AtomicU32, Ordering};
                 static D: AtomicU32 = AtomicU32::new(0);
@@ -1731,10 +1736,6 @@ pub fn handle_interrupt() {
                     }
                 }
             }
-        // Acknowledge: IP in IMAN is write-1-to-clear, and QEMU keeps the
-        // interrupt line asserted until it is cleared.
-        let ir = &mut (*controller.rt_regs).ir[0];
-        core::ptr::write_volatile(core::ptr::addr_of_mut!(ir.iman), 3);
         }
     }
 }
