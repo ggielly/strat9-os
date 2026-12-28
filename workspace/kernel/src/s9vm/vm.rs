@@ -1785,9 +1785,14 @@ impl From<VcpuError> for RunError {
     }
 }
 
-/// Maximum number of "resumable" exits handled internally before handing
-/// control back to policy (protection against an interrupt storm).
-const MAX_RESUMED_EXITS: u32 = 64;
+/// Number of exits resumed or replayed by the kernel in one time slice. A
+/// spent slice is not an error: the vCPU task yields with interrupts enabled
+/// and re-enters the guest.
+const RUN_SLICE_EXITS: u32 = 64;
+
+/// Consecutive replays that leave both RIP and RCX unchanged before the guest
+/// is declared stuck. Below [`RUN_SLICE_EXITS`] so one slice can detect it.
+const MAX_STALLED_REPLAYS: u32 = 32;
 
 /// True if an exit can be resumed immediately by the kernel.
 const fn is_resumable(class: ExitClass) -> bool {
@@ -1925,7 +1930,10 @@ fn event_from_exit(exit: &ExitInfo, vcpu_id: u64, guest_rax: u64) -> VmmExitEven
 ///
 /// The sliding window of the rate meters is advanced once per call: one call is
 /// one time slice.
-pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
+///
+/// Returns `Ok(true)` when the slice was spent without a policy exit: the caller
+/// calls again with `resume` set, so a busy world is waited out, not reported.
+pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps, resume: bool) -> Result<bool, RunError> {
     if crate::s9vm::active_cpu_count() == 0 {
         return Err(RunError::HardwareNotReady);
     }
@@ -1949,7 +1957,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
         let world = vcpu_world_mut(&mut worlds, vcpu_id).ok_or(RunError::UnknownVcpu)?;
         let machine_busy = world.runtime.lock().machine_checked_out;
         if world.memory_busy || world.iommu_busy || machine_busy {
-            return Err(RunError::Busy);
+            return if resume { Ok(true) } else { Err(RunError::Busy) };
         }
         let memory = world.memory.as_ref().ok_or(RunError::NoMemory)?;
         let pointer = memory.second_level_pointer(caps);
@@ -1997,6 +2005,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
     let mut handler_timing = ExitLatencyHistogram::default();
     let mut resumed = false;
     let mut suppress_halt = false;
+    let mut slice_expired = false;
     let mut hardware = match registry.hardware.take() {
         Some(existing) => {
             resumed = existing.entered();
@@ -2092,6 +2101,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
         }
 
         let mut resumed_exits = 0u32;
+        let mut stalled_replays = 0u32;
         let mut window_armed = false;
         while result.is_ok() {
             let world_control = control.load(Ordering::Acquire);
@@ -2101,6 +2111,12 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
             }
             if world_control & WORLD_PAUSED != 0 {
                 result = Err(RunError::Paused);
+                break;
+            }
+            // An event still waiting for injection would be lost by the next
+            // `configure`, so the slice only ends once it has been delivered.
+            if resumed_exits >= RUN_SLICE_EXITS && !hardware.event_pending() {
+                slice_expired = true;
                 break;
             }
 
@@ -2241,6 +2257,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
                             | ExitClass::ExtendedState
                             | ExitClass::ControlRegister
                     ) {
+                        let before = (hardware.guest().rip, hardware.guest().rcx);
                         let handler_tsc =
                             timing_on.then(|| crate::arch::x86_64::rdtsc());
                         let handled = if class == ExitClass::ControlRegister {
@@ -2337,20 +2354,24 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
                                         break;
                                     }
                                 }
-                                if resumed_exits >= MAX_RESUMED_EXITS {
+                                // REP string I/O keeps RIP but moves RCX.
+                                if before == (hardware.guest().rip, hardware.guest().rcx) {
+                                    stalled_replays += 1;
+                                } else {
+                                    stalled_replays = 0;
+                                }
+                                if stalled_replays >= MAX_STALLED_REPLAYS {
                                     log::warn!(
-                                        "[s9vm] vcpu {}: exit storm after {} replayed exits \
-                                         (class {:?}, rip {:#x}, pending_irq {:?})",
+                                        "[s9vm] vcpu {}: exit storm, no progress \
+                                         (class {:?}, rip {:#x})",
                                         vcpu_id,
-                                        resumed_exits,
                                         class,
-                                        hardware.guest().rip,
-                                        apic.pending_vector()
+                                        before.0
                                     );
                                     result = Err(RunError::ExitStorm);
                                     break;
                                 }
-                                resumed_exits += 1;
+                                resumed_exits = resumed_exits.saturating_add(1);
                                 stats.emulated_exits += 1;
                                 match class {
                                     ExitClass::IoPort => stats.emulated_io += 1,
@@ -2423,20 +2444,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
                         timing.record_exit(exit.reason, exit_cycles);
                     }
                     if is_resumable(class) {
-                        if resumed_exits >= MAX_RESUMED_EXITS {
-                            log::warn!(
-                                "[s9vm] vcpu {}: exit storm after {} resumable exits \
-                                 (class {:?}, rip {:#x}, pending_irq {:?})",
-                                vcpu_id,
-                                resumed_exits,
-                                class,
-                                hardware.guest().rip,
-                                apic.pending_vector()
-                            );
-                            result = Err(RunError::ExitStorm);
-                            break;
-                        }
-                        resumed_exits += 1;
+                        resumed_exits = resumed_exits.saturating_add(1);
                         if class == ExitClass::PreemptionTimer {
                             stats.timer_exits += 1;
                         }
@@ -2528,7 +2536,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
             let slot = &mut world.vcpus[index];
             slot.auto_sched.on_halt();
         }
-        return result;
+        return result.map(|()| false);
     }
     if let Some(event) = policy_event {
         if auto_engine {
@@ -2554,7 +2562,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps) -> Result<(), RunError> {
         }
         pushed.1.wake_all();
     }
-    result
+    result.map(|()| slice_expired)
 }
 
 /// Puts hardware/register state back and releases RUN admission on every path.
@@ -4639,8 +4647,18 @@ fn vcpu_task_main(world_id: u64, vcpu_id: u64) {
     cleanup_vcpu(vcpu_id);
 }
 
-/// Executes a `RUN` until one policy exit or a bounded internal-exit budget.
+/// Executes a `RUN` until one policy exit, one time slice at a time.
 fn execute_one_run(vcpu_id: u64) -> Result<(), RunError> {
+    let mut resume = false;
+    while execute_one_slice(vcpu_id, resume)? {
+        resume = true;
+        // Unpinned, interrupts on: other tasks and TLB shootdowns get the CPU.
+        crate::process::scheduler::yield_task();
+    }
+    Ok(())
+}
+
+fn execute_one_slice(vcpu_id: u64, resume: bool) -> Result<bool, RunError> {
     if crate::s9vm::active_cpu_count() == 0 {
         return Err(RunError::HardwareNotReady);
     }
@@ -4675,7 +4693,7 @@ fn execute_one_run(vcpu_id: u64) -> Result<(), RunError> {
     // Host interrupts stay disabled during the guest entry: guest time is
     // bounded by the next exit (P0). VMX preemption (timer) will come with the
     // full preemption model.
-    crate::sync::with_irqs_disabled(|_| run_vcpu(vcpu_id, &caps))
+    crate::sync::with_irqs_disabled(|_| run_vcpu(vcpu_id, &caps, resume))
 }
 
 /// Unloads the hardware context and signals the vCPU task's exit.

@@ -63,15 +63,6 @@ use strat9_abi::vmm::{
 /// Maximum size of a structure read from user space.
 const MAX_STRUCT: usize = 192;
 
-/// Timeout applied to one `SYS_VMM_RUN` (10 s).
-///
-/// A guest that never reaches a policy exit (stuck vCPU task, pathological
-/// exit loop) must not block the caller forever: `RUN` returns
-/// [`SyscallError::TimedOut`] after this budget. The vCPU may still be busy at
-/// that point, so the caller must destroy the world rather than retry; the
-/// kernel logs the vCPU task state to help diagnose the defect.
-pub(crate) const RUN_TIMEOUT_NS: u64 = 10_000_000_000;
-
 /// Maximum size of a guest image accepted by `SYS_VMM_LOAD_IMAGE`.
 ///
 /// The bytes are copied into a temporary kernel buffer before the loader parses
@@ -505,10 +496,9 @@ pub fn sys_vmm_destroy_vcpu(vcpu_handle: u64) -> Result<u64, SyscallError> {
 /// SYS_VMM_RUN (565): runs a vCPU until the next "policy" exit and pushes
 /// the event onto the world's queue.
 ///
-/// The call is blocked until the exit event is queued **or** until
-/// [`RUN_TIMEOUT_NS`] expires. On timeout the vCPU task may still be busy, so
-/// the caller must destroy the world (the kernel log carries the vCPU task
-/// diagnostic); retrying `RUN` would just hit the same stuck task.
+/// The call blocks, without a time limit, until a policy exit, a pause
+/// (`EAGAIN`) or the destruction of the vCPU. A caller that wants to stop a
+/// long-running guest does so from another thread.
 pub fn sys_vmm_run(vcpu_handle: u64) -> Result<u64, SyscallError> {
     let required = CapPermissions {
         execute: true,
@@ -516,7 +506,9 @@ pub fn sys_vmm_run(vcpu_handle: u64) -> Result<u64, SyscallError> {
         ..CapPermissions::none()
     };
     let vcpu = vcpu_target(vcpu_handle, required)?;
-    vm::request_run_timeout(vcpu, RUN_TIMEOUT_NS).map_err(map_run_error)?;
+    // shortcut: a signal does not interrupt this wait (SIGKILL does); add an
+    // EINTR path when a daemon needs to cancel RUN by signal.
+    vm::request_run(vcpu).map_err(map_run_error)?;
     Ok(0)
 }
 

@@ -436,18 +436,14 @@ static GUESTOS_SELFTEST_REQUESTED: AtomicBool = AtomicBool::new(false);
 const LONGRUN_CODE_GPA: u64 = 0x1000;
 /// Guest memory permissions of the code page.
 const LONGRUN_GUEST_PERMS: u32 = 7;
+/// How long one `RUN` must last: the former `SYS_VMM_RUN` timeout.
+const LONGRUN_BUDGET_NS: u64 = 10_000_000_000;
 /// Margin added after the RUN budget before sampling the world.
 const LONGRUN_OBSERVE_MARGIN_NS: u64 = 1_000_000_000;
 /// Bounded wait for destroying the long-run world (2 s per attempt).
 const LONGRUN_DESTROY_TIMEOUT_NS: u64 = 2_000_000_000;
 /// Bounded wait for worker startup and completion (2 s).
 const LONGRUN_WAIT_NS: u64 = 2_000_000_000;
-/// Settle delay before driving the spinning guests (45 s).
-///
-/// The kthread stage runs while userspace init is still loading silos; a
-/// spinning guest holds its host CPU for the whole RUN budget, so an unrelated
-/// TLB shootdown from that boot work would block on it.
-const LONGRUN_SETTLE_NS: u64 = 45_000_000_000;
 /// `sti; jmp $` payload.
 const LONGRUN_STI_PAYLOAD: &[u8] = &[0xFB, 0xEB, 0xFE];
 /// `cli; jmp $` payload.
@@ -4184,8 +4180,6 @@ fn longrun_destroy(world_id: u64) -> bool {
 /// Body of the deferred long-run selftest task: runs both variants.
 fn run_longrun_task() {
     let caps = crate::s9vm::detect_vmx();
-    let settle_ticks = (LONGRUN_SETTLE_NS / crate::arch::timer::NS_PER_TICK).max(1);
-    crate::process::sleep_current_task_ticks(settle_ticks);
     let mut passed = 0u32;
     let mut failed = 0u32;
     for (variant, payload) in [("sti", LONGRUN_STI_PAYLOAD), ("cli", LONGRUN_CLI_PAYLOAD)] {
@@ -4271,7 +4265,6 @@ fn run_longrun_variant(caps: &HwCaps, variant: &str, payload: &[u8]) -> bool {
         LongrunWorkerState::default(),
     ));
     let worker_state = Arc::clone(&state);
-    let run_timeout_ns = crate::syscall::vmm::RUN_TIMEOUT_NS;
     if let Err(error) = crate::process::kthread::spawn("s9vm-longrun-worker", move || {
         {
             let mut guard = worker_state.lock();
@@ -4279,7 +4272,7 @@ fn run_longrun_variant(caps: &HwCaps, variant: &str, payload: &[u8]) -> bool {
             guard.started_ns = crate::process::scheduler::now_ns();
         }
         let start = crate::process::scheduler::now_ns();
-        let result = vm::request_run_timeout(vcpu, run_timeout_ns);
+        let result = vm::request_run(vcpu);
         let elapsed_ns = crate::process::scheduler::now_ns().saturating_sub(start);
         let mut guard = worker_state.lock();
         guard.result = Some(result);
@@ -4316,7 +4309,7 @@ fn run_longrun_variant(caps: &HwCaps, variant: &str, payload: &[u8]) -> bool {
     // Observation point: strictly more than the RUN budget after the worker
     // started its request.
     let observe_deadline = base_ns
-        .saturating_add(run_timeout_ns)
+        .saturating_add(LONGRUN_BUDGET_NS)
         .saturating_add(LONGRUN_OBSERVE_MARGIN_NS);
     while crate::process::scheduler::now_ns() < observe_deadline {
         crate::process::sleep_current_task_ticks(1);
@@ -4334,9 +4327,8 @@ fn run_longrun_variant(caps: &HwCaps, variant: &str, payload: &[u8]) -> bool {
         .unwrap_or(0);
 
     let pause_ok = vm::pause(world_id).is_ok() && vm::is_paused(world_id);
-    let destroy_ok = longrun_destroy(world_id);
 
-    // Destroy wakes any pending RUN waiter; wait bounded for its result.
+    // The pause alone must end the RUN: wait for it before destroying.
     let result_deadline = crate::process::scheduler::now_ns().saturating_add(LONGRUN_WAIT_NS);
     let (worker_returned, result, elapsed_ns) = loop {
         let guard = state.lock();
@@ -4349,15 +4341,13 @@ fn run_longrun_variant(caps: &HwCaps, variant: &str, payload: &[u8]) -> bool {
         }
         crate::process::sleep_current_task_ticks(1);
     };
+    let destroy_ok = longrun_destroy(world_id);
 
-    let result_clean = matches!(
-        result,
-        Some(Ok(())) | Some(Err(vm::RunError::Paused)) | Some(Err(vm::RunError::UnknownVcpu))
-    );
+    let result_clean = matches!(result, Some(Err(vm::RunError::Paused)));
     let passed = worker_started
         && alive_after_10s
         && result_clean
-        && elapsed_ns > run_timeout_ns
+        && elapsed_ns > LONGRUN_BUDGET_NS
         && pause_ok
         && destroy_ok
         && worker_returned;
