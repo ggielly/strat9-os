@@ -97,8 +97,6 @@ pub mod bits {
     pub const PRIMARY_CR8_STORE_EXITING: u32 = 1 << 20;
     /// Secondary control: allow `RDTSCP`/`RDPID` in VMX non-root operation.
     pub const SECONDARY_ENABLE_RDTSCP: u32 = 1 << 3;
-    /// Secondary control: use the MSR bitmaps (intercept `rdmsr`/`wrmsr`).
-    pub const SECONDARY_USE_MSR_BITMAPS: u32 = 1 << 28;
     /// Primary control: exit when the guest opens an interrupt window.
     pub const PRIMARY_INTERRUPT_WINDOW_EXITING: u32 = 1 << 2;
 }
@@ -500,6 +498,7 @@ pub struct DebugState {
 /// this helper so the invariant cannot be lost.
 fn primary_controls(caps: &HwCaps, window_exiting: bool) -> u32 {
     let mut primary = crate::s9vm::caps::control_bits::PROC_ACTIVATE_SECONDARY
+        | crate::s9vm::caps::control_bits::PROC_USE_MSR_BITMAPS
         | bits::PRIMARY_HLT_EXITING
         | bits::PRIMARY_UNCONDITIONAL_IO_EXITING
         | bits::PRIMARY_CR8_LOAD_EXITING
@@ -660,7 +659,9 @@ impl Vcpu {
             vpid: if caps.vpid { allocate_vpid() } else { 0 },
             tsc_offset: 0,
             needs_second_level_flush: true,
-            msr_switch_guest: [0; SWITCHED_MSR_COUNT],
+            // Sentinel so the first program_msr_switch() writes the lists even
+            // when the initial guest MSR values are all zero.
+            msr_switch_guest: [u64::MAX; SWITCHED_MSR_COUNT],
             msr_switch_host: [0; SWITCHED_MSR_COUNT],
             msr_switch_host_valid: false,
         })
@@ -1165,12 +1166,12 @@ impl Vcpu {
         };
         // The MSR bitmap is created once, on the first configuration: it
         // intercepts the modelled MSRs, the x2APIC window and every
-        // unmodelled WRMSR. Without SECONDARY_USE_MSR_BITMAPS the processor
-        // does not intercept MSR accesses at all, so a guest WRMSR would
-        // modify the host MSR file: refuse to run rather than fail open.
+        // unmodelled WRMSR. Without the primary MSR-bitmap control the
+        // processor does not intercept MSR accesses at all, so a guest WRMSR
+        // would modify the host MSR file: refuse to run rather than fail open.
         if !caps
-            .secondary_proc_allowed
-            .supports(bits::SECONDARY_USE_MSR_BITMAPS)
+            .primary_proc_allowed
+            .supports(crate::s9vm::caps::control_bits::PROC_USE_MSR_BITMAPS)
         {
             return Err(VcpuError::MissingRequiredControl("MSR bitmaps"));
         }
@@ -1446,9 +1447,6 @@ impl Vcpu {
         let mut secondary = bits::SECONDARY_ENABLE_EPT
             | bits::SECONDARY_UNRESTRICTED_GUEST
             | bits::SECONDARY_ENABLE_RDTSCP;
-        if self.msr_bitmap.is_some() {
-            secondary |= bits::SECONDARY_USE_MSR_BITMAPS;
-        }
         if self.vpid != 0 {
             secondary |= bits::SECONDARY_ENABLE_VPID;
         }
@@ -1496,18 +1494,22 @@ impl Vcpu {
         if !host_has_rdtscp() {
             return Err(VcpuError::MissingRequiredControl("RDTSCP"));
         }
-        let host = [
-            crate::arch::x86_64::rdmsr(SWITCHED_MSRS[0]),
-            crate::arch::x86_64::rdmsr(SWITCHED_MSRS[1]),
-            crate::arch::x86_64::rdmsr(SWITCHED_MSRS[2]),
-            crate::arch::x86_64::rdmsr(SWITCHED_MSRS[3]),
-            crate::arch::x86_64::rdmsr(SWITCHED_MSRS[4]),
-            crate::arch::x86_64::rdmsr(SWITCHED_MSRS[5]),
-        ];
+        let include_cstar = host_has_cstar();
+        let mut host = [0u64; SWITCHED_MSR_COUNT];
+        let mut active_count = 0u32;
+        for (index, msr) in SWITCHED_MSRS.iter().copied().enumerate() {
+            // IA32_CSTAR is AMD-only; loading it on Intel fails VM entry with
+            // MSR_LOAD_FAILURE, so leave it out of the VMCS lists there.
+            if msr == msr::IA32_CSTAR && !include_cstar {
+                continue;
+            }
+            host[index] = crate::arch::x86_64::rdmsr(msr);
+            active_count += 1;
+        }
         if !self.msr_switch_host_valid || host != self.msr_switch_host {
             // SAFETY: the frame is exclusively owned, HHDM-mapped and large
             // enough; the offset is 16-byte aligned.
-            unsafe { self.write_msr_list(EXIT_MSR_LOAD_OFFSET, &host) };
+            unsafe { self.write_msr_list(EXIT_MSR_LOAD_OFFSET, &host, include_cstar) };
             self.msr_switch_host = host;
             self.msr_switch_host_valid = true;
         }
@@ -1515,8 +1517,8 @@ impl Vcpu {
         if guest != self.msr_switch_guest {
             // SAFETY: same frame invariants as above.
             unsafe {
-                self.write_msr_list(ENTRY_MSR_LOAD_OFFSET, &guest);
-                self.write_msr_list(EXIT_MSR_STORE_OFFSET, &guest);
+                self.write_msr_list(ENTRY_MSR_LOAD_OFFSET, &guest, include_cstar);
+                self.write_msr_list(EXIT_MSR_STORE_OFFSET, &guest, include_cstar);
             }
             self.msr_switch_guest = guest;
         }
@@ -1537,37 +1539,56 @@ impl Vcpu {
                 base + EXIT_MSR_LOAD_OFFSET as u64,
             )?;
             self.control
-                .write_u32(field::ENTRY_MSR_LOAD_COUNT, SWITCHED_MSR_COUNT as u32)?;
+                .write_u32(field::ENTRY_MSR_LOAD_COUNT, active_count)?;
             self.control
-                .write_u32(field::EXIT_MSR_STORE_COUNT, SWITCHED_MSR_COUNT as u32)?;
+                .write_u32(field::EXIT_MSR_STORE_COUNT, active_count)?;
             self.control
-                .write_u32(field::EXIT_MSR_LOAD_COUNT, SWITCHED_MSR_COUNT as u32)?;
+                .write_u32(field::EXIT_MSR_LOAD_COUNT, active_count)?;
         }
         Ok(())
     }
 
-    unsafe fn write_msr_list(&self, offset: usize, values: &[u64; SWITCHED_MSR_COUNT]) {
+    unsafe fn write_msr_list(
+        &self,
+        offset: usize,
+        values: &[u64; SWITCHED_MSR_COUNT],
+        include_cstar: bool,
+    ) {
         let base = crate::memory::phys_to_virt(self.msr_switch.start_address.as_u64())
             as *mut MsrSwitchEntry;
-        for (index, value) in values.iter().copied().enumerate() {
+        let mut slot = 0usize;
+        for (index, msr) in SWITCHED_MSRS.iter().copied().enumerate() {
+            if msr == msr::IA32_CSTAR && !include_cstar {
+                continue;
+            }
             // SAFETY: caller guarantees the private frame and bounded offset.
             unsafe {
                 core::ptr::write_volatile(
-                    base.add(offset / 16 + index),
-                    MsrSwitchEntry::new(SWITCHED_MSRS[index], value),
+                    base.add(offset / 16 + slot),
+                    MsrSwitchEntry::new(msr, values[index]),
                 );
             }
+            slot += 1;
         }
     }
 
-    unsafe fn read_msr_list(&self, offset: usize) -> [u64; SWITCHED_MSR_COUNT] {
+    unsafe fn read_msr_list(
+        &self,
+        offset: usize,
+        include_cstar: bool,
+    ) -> [u64; SWITCHED_MSR_COUNT] {
         let base = crate::memory::phys_to_virt(self.msr_switch.start_address.as_u64())
             as *const MsrSwitchEntry;
         let mut values = [0; SWITCHED_MSR_COUNT];
-        for (index, value) in values.iter_mut().enumerate() {
+        let mut slot = 0usize;
+        for (index, msr) in SWITCHED_MSRS.iter().copied().enumerate() {
+            if msr == msr::IA32_CSTAR && !include_cstar {
+                continue;
+            }
             // SAFETY: caller guarantees the private frame and bounded offset.
-            let entry = unsafe { core::ptr::read_volatile(base.add(offset / 16 + index)) };
-            *value = entry.value;
+            let entry = unsafe { core::ptr::read_volatile(base.add(offset / 16 + slot)) };
+            values[index] = entry.value;
+            slot += 1;
         }
         values
     }
@@ -1674,7 +1695,11 @@ impl Vcpu {
             }
         }
         if restore_host_msrs {
+            let include_cstar = host_has_cstar();
             for (index, msr) in SWITCHED_MSRS.iter().copied().enumerate() {
+                if msr == msr::IA32_CSTAR && !include_cstar {
+                    continue;
+                }
                 crate::arch::x86_64::wrmsr(msr, self.msr_switch_host[index]);
             }
         }
@@ -1747,7 +1772,7 @@ impl Vcpu {
             self.entry_interrupt_info = self.control.read_u32(field::ENTRY_INTERRUPT_INFO)?;
             self.entry_exception_error =
                 self.control.read_u32(field::ENTRY_EXCEPTION_ERROR_CODE)?;
-            let switched = self.read_msr_list(EXIT_MSR_STORE_OFFSET);
+            let switched = self.read_msr_list(EXIT_MSR_STORE_OFFSET, host_has_cstar());
             self.msr.set_switched_msrs(switched);
 
             // Re-inject an event that was interrupted (e.g. by an EPT
@@ -2389,6 +2414,14 @@ fn shadow_gpr(guest: &mut GuestState, register: u8) -> Option<&mut u64> {
 // ---------------------------------------------------------------------------
 // CPU access used to build host state and switch debug registers.
 // ---------------------------------------------------------------------------
+
+/// True when the host CPU implements IA32_CSTAR (AMD only).
+fn host_has_cstar() -> bool {
+    matches!(
+        crate::arch::x86_64::cpuid::host().vendor,
+        crate::arch::x86_64::cpuid::CpuVendor::Amd
+    )
+}
 
 /// True when the current CPU implements RDTSCP and IA32_TSC_AUX.
 pub(crate) fn host_has_rdtscp() -> bool {
