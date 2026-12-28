@@ -268,6 +268,8 @@ def build_qemu_command(qemu, platform_name=None):
         accel,
         "-machine",
         "q35",
+        "-vga",
+        "none",
         "-cpu",
         cpu,
         "-smp",

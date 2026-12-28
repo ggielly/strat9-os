@@ -144,6 +144,7 @@ class RunGuiQemuTests(unittest.TestCase):
         self.assertEqual(command[0], str(qemu))
         self.assertEqual(command[command.index("-accel") + 1], "tcg")
         self.assertEqual(command[command.index("-cpu") + 1], "qemu64")
+        self.assertEqual(command[command.index("-vga") + 1], "none")
         debugcon = command[command.index("-debugcon") + 1]
         self.assertTrue(debugcon.startswith("file:"))
         self.assertNotIn(":", debugcon[len("file:") :])
