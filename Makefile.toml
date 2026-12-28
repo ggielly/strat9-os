@@ -108,8 +108,8 @@ script = ['''
 cd workspace/kernel
 cargo build --release --target x86_64-unknown-none --features profile-sampling
 cd ../..
-bash tools/scripts/create-uefi-image.sh
-bash tools/scripts/create-iso-uefi.sh
+python3 tools/scripts/create-uefi-image.py
+python3 tools/scripts/create-iso-uefi.py
 ''']
 
 [tasks.run-profile-iso]
@@ -344,14 +344,14 @@ dependencies = [
 ]
 env = { STRAT9_IMAGE_BASENAME = "strat9-os-selftest", STRAT9_PROFILE = "debug", STRAT9_MODULE_PROFILE = "release", STRAT9_INCLUDE_TESTS = "1" }
 script_runner = "@shell"
-script = ["bash tools/scripts/create-uefi-image.sh"]
+script = ["python3 tools/scripts/create-uefi-image.py"]
 
 [tasks.selftest-iso-uefi]
 description = "Build UEFI-bootable selftest ISO with own loader (no Limine)"
 dependencies = ["selftest-image"]
 env = { STRAT9_IMAGE_BASENAME = "strat9-os-selftest", STRAT9_PROFILE = "debug", STRAT9_INCLUDE_TESTS = "1" }
 script_runner = "@shell"
-script = ["bash tools/scripts/create-iso-uefi.sh"]
+script = ["python3 tools/scripts/create-iso-uefi.py"]
 
 [tasks.qemu-tests]
 description = "Full QEMU gate: build selftest UEFI ISO then run the harness"
@@ -848,7 +848,7 @@ dependencies = [
 env = { STRAT9_IMAGE_BASENAME = "strat9-os", STRAT9_PROFILE = "debug", STRAT9_MODULE_PROFILE = "release", STRAT9_INCLUDE_TESTS = "0" }
 script_runner = "@shell"
 script = ['''
-bash tools/scripts/create-uefi-image.sh
+python3 tools/scripts/create-uefi-image.py
 ''']
 
 [tasks.uefi-image-release]
@@ -883,7 +883,7 @@ dependencies = [
 env = { STRAT9_IMAGE_BASENAME = "strat9-os", STRAT9_PROFILE = "release", STRAT9_MODULE_PROFILE = "release", STRAT9_INCLUDE_TESTS = "0" }
 script_runner = "@shell"
 script = ['''
-bash tools/scripts/create-uefi-image.sh
+python3 tools/scripts/create-uefi-image.py
 ''']
 
 [tasks.iso-uefi]
@@ -892,7 +892,7 @@ dependencies = ["uefi-image"]
 env = { STRAT9_IMAGE_BASENAME = "strat9-os" }
 script_runner = "@shell"
 script = ['''
-bash tools/scripts/create-iso-uefi.sh
+python3 tools/scripts/create-iso-uefi.py
 ''']
 
 [tasks.iso-uefi-release]
@@ -901,7 +901,7 @@ dependencies = ["uefi-image-release"]
 env = { STRAT9_IMAGE_BASENAME = "strat9-os" }
 script_runner = "@shell"
 script = ['''
-bash tools/scripts/create-iso-uefi.sh
+python3 tools/scripts/create-iso-uefi.py
 ''']
 
 [tasks.s9vm-image]
@@ -910,7 +910,7 @@ dependencies = ["uefi-image-release"]
 env = { STRAT9_IMAGE_BASENAME = "s9vm-test", STRAT9_PROFILE = "release", STRAT9_MODULE_PROFILE = "release", STRAT9_INCLUDE_TESTS = "0", STRAT9_BOOT_CONFIG = "workspace/assets/boot/s9vm-selftest.cfg" }
 script_runner = "@shell"
 script = ['''
-bash tools/scripts/create-uefi-image.sh
+python3 tools/scripts/create-uefi-image.py
 ''']
 
 [tasks.s9vm-iso]
@@ -919,7 +919,7 @@ dependencies = ["s9vm-image"]
 env = { STRAT9_IMAGE_BASENAME = "s9vm-test" }
 script_runner = "@shell"
 script = ['''
-bash tools/scripts/create-iso-uefi.sh
+python3 tools/scripts/create-iso-uefi.py
 ''']
 
 [tasks.test-s9vm-kvm]
@@ -936,7 +936,7 @@ dependencies = ["uefi-image-release"]
 env = { STRAT9_IMAGE_BASENAME = "s9vm-gui", STRAT9_PROFILE = "release", STRAT9_MODULE_PROFILE = "release", STRAT9_INCLUDE_TESTS = "0", STRAT9_BOOT_CONFIG = "workspace/assets/boot/s9vm-graphical.cfg" }
 script_runner = "@shell"
 script = ['''
-bash tools/scripts/create-uefi-image.sh
+python3 tools/scripts/create-uefi-image.py
 ''']
 
 [tasks.s9vm-graphical-iso]
@@ -945,7 +945,7 @@ dependencies = ["s9vm-graphical-image"]
 env = { STRAT9_IMAGE_BASENAME = "s9vm-gui" }
 script_runner = "@shell"
 script = ['''
-bash tools/scripts/create-iso-uefi.sh
+python3 tools/scripts/create-iso-uefi.py
 ''']
 
 [tasks.run-s9vm-iso]
@@ -1632,7 +1632,7 @@ dependencies = ["uefi-image-release"]
 env = { STRAT9_IMAGE_BASENAME = "s9vm-dos-session", STRAT9_PROFILE = "release", STRAT9_MODULE_PROFILE = "release", STRAT9_INCLUDE_TESTS = "0", STRAT9_BOOT_CONFIG = "workspace/assets/boot/s9vm-dos-session.cfg" }
 script_runner = "@shell"
 script = ['''
-bash tools/scripts/create-uefi-image.sh
+python3 tools/scripts/create-uefi-image.py
 ''']
 
 [tasks.s9vm-dos-session-iso]
@@ -1641,7 +1641,7 @@ dependencies = ["s9vm-dos-session-image"]
 env = { STRAT9_IMAGE_BASENAME = "s9vm-dos-session" }
 script_runner = "@shell"
 script = ['''
-bash tools/scripts/create-iso-uefi.sh
+python3 tools/scripts/create-iso-uefi.py
 ''']
 
 [tasks.run-s9vm-dos-session-iso]

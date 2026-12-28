@@ -186,18 +186,31 @@ def dir_entries_for(name, cluster, size, used):
 
 
 class Fat32Image:
-    def __init__(self, total_bytes):
+    sectors_per_cluster = SECTORS_PER_CLUSTER
+
+    def __init__(
+        self,
+        total_bytes,
+        part_start_lba=PART_START_LBA,
+        hidden_sectors=None,
+        sectors_per_cluster=SECTORS_PER_CLUSTER,
+    ):
         if total_bytes < 0 or total_bytes % SECTOR != 0:
             raise ValueError("image size must be a non-negative multiple of 512 bytes")
-        self.part_sectors = (total_bytes // SECTOR) - PART_START_LBA
+        self.part_start_lba = part_start_lba
+        self.hidden_sectors = part_start_lba if hidden_sectors is None else hidden_sectors
+        self.sectors_per_cluster = sectors_per_cluster
+        self.cluster_size = SECTOR * sectors_per_cluster
+        self.part_sectors = (total_bytes // SECTOR) - self.part_start_lba
         self.fat_sectors, self.clusters = self._layout()
         self.data_start_sector = RESERVED_SECTORS + NUM_FATS * self.fat_sectors
-        self.image = bytearray((PART_START_LBA + self.part_sectors) * SECTOR)
+        self.image = bytearray((self.part_start_lba + self.part_sectors) * SECTOR)
         self.fat = [0] * (self.clusters + 2)
         self.next_cluster = 3
         self.root_cluster = 2
         self.fat[self.root_cluster] = EOC
-        self._format_mbr()
+        if self.part_start_lba:
+            self._format_mbr()
 
     def _layout(self):
         if self.part_sectors <= RESERVED_SECTORS + NUM_FATS:
@@ -205,7 +218,7 @@ class Fat32Image:
         fat_sectors = 1
         while True:
             data_sectors = self.part_sectors - RESERVED_SECTORS - NUM_FATS * fat_sectors
-            clusters = data_sectors // SECTORS_PER_CLUSTER
+            clusters = data_sectors // self.sectors_per_cluster
             needed = (clusters + 2 + FAT_ENTRIES_PER_SECTOR - 1) // FAT_ENTRIES_PER_SECTOR
             if needed <= fat_sectors:
                 break
@@ -225,13 +238,13 @@ class Fat32Image:
         entry[1:4] = b"\xfe\xff\xff"
         entry[4] = 0x0C
         entry[5:8] = b"\xfe\xff\xff"
-        struct.pack_into("<I", entry, 8, PART_START_LBA)
+        struct.pack_into("<I", entry, 8, self.part_start_lba)
         struct.pack_into("<I", entry, 12, self.part_sectors)
         self.image[446:462] = entry
         self.image[510:512] = b"\x55\xaa"
 
     def cluster_offset(self, cluster):
-        sector = PART_START_LBA + self.data_start_sector + (cluster - 2) * SECTORS_PER_CLUSTER
+        sector = self.part_start_lba + self.data_start_sector + (cluster - 2) * self.sectors_per_cluster
         return sector * SECTOR
 
     def alloc_cluster(self):
@@ -253,7 +266,7 @@ class Fat32Image:
                     first_allocated = cluster
                 if previous is not None:
                     self.fat[previous] = cluster
-                chunk = data[offset : offset + CLUSTER_SIZE]
+                chunk = data[offset : offset + self.cluster_size]
                 start = self.cluster_offset(cluster)
                 self.image[start : start + len(chunk)] = chunk
                 previous = cluster
@@ -303,17 +316,28 @@ class Fat32Image:
         raw = bytearray()
         for entry in entries:
             raw.extend(b"".join(dir_entries_for(entry.name, entry.cluster, entry.size if entry.attr == 0x20 else None, used)))
-        if len(raw) > CLUSTER_SIZE:
-            raise RuntimeError("too many directory entries (one cluster max)")
-        offset = self.cluster_offset(cluster)
-        self.image[offset : offset + len(raw)] = raw
+        remaining = bytes(raw)
+        previous = cluster
+        first = True
+        while remaining or first:
+            if not first:
+                next_cluster = self.alloc_cluster()
+                self.fat[previous] = next_cluster
+                self.fat[next_cluster] = EOC
+                previous = next_cluster
+            target = cluster if first else previous
+            chunk = remaining[: self.cluster_size]
+            remaining = remaining[self.cluster_size :]
+            offset = self.cluster_offset(target)
+            self.image[offset : offset + len(chunk)] = chunk
+            first = False
 
     def _write_fat(self):
         primary_len = self.fat_sectors * SECTOR
         primary = bytearray(primary_len)
         for index, value in enumerate(self.fat):
             struct.pack_into("<I", primary, index * 4, value & 0x0FFFFFFF)
-        start = (PART_START_LBA + RESERVED_SECTORS) * SECTOR
+        start = (self.part_start_lba + RESERVED_SECTORS) * SECTOR
         self.image[start : start + primary_len] = primary
         self.image[start + primary_len : start + 2 * primary_len] = primary
 
@@ -322,7 +346,7 @@ class Fat32Image:
         boot[0:3] = b"\xeb\x58\x90"
         boot[3:11] = b"S9VMESP "
         struct.pack_into("<H", boot, 11, SECTOR)
-        boot[13] = SECTORS_PER_CLUSTER
+        boot[13] = self.sectors_per_cluster
         struct.pack_into("<H", boot, 14, RESERVED_SECTORS)
         boot[16] = NUM_FATS
         struct.pack_into("<H", boot, 17, 0)
@@ -331,7 +355,7 @@ class Fat32Image:
         struct.pack_into("<H", boot, 22, 0)
         struct.pack_into("<H", boot, 24, 63)
         struct.pack_into("<H", boot, 26, 255)
-        struct.pack_into("<I", boot, 28, PART_START_LBA)
+        struct.pack_into("<I", boot, 28, self.hidden_sectors)
         struct.pack_into("<I", boot, 32, self.part_sectors)
         struct.pack_into("<I", boot, 36, self.fat_sectors)
         struct.pack_into("<H", boot, 40, 0)
@@ -346,7 +370,7 @@ class Fat32Image:
         boot[71:82] = b"S9VMESP    "
         boot[82:90] = b"FAT32   "
         boot[510:512] = b"\x55\xaa"
-        start = PART_START_LBA * SECTOR
+        start = self.part_start_lba * SECTOR
         self.image[start : start + SECTOR] = boot
         self.image[start + 6 * SECTOR : start + 7 * SECTOR] = boot
         fsinfo = bytearray(SECTOR)
