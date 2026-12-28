@@ -119,9 +119,16 @@ def prompt_download(url, version, destination, input_fn=input):
 
 
 def install_qemu_windows(installer, install_dir):
-    install_dir = Path(install_dir)
+    installer = Path(installer).resolve()
+    install_dir = Path(install_dir).resolve()
     install_dir.mkdir(parents=True, exist_ok=True)
-    subprocess.run([str(installer), "/S", f"/D={install_dir}"], check=True)
+    env = os.environ.copy()
+    # The NSIS QEMU installer requests elevation even in silent mode. Run it
+    # as the invoking user so it can install into the project temp directory.
+    env["__COMPAT_LAYER"] = "RunAsInvoker"
+    subprocess.run(
+        [str(installer), "/S", f"/D={install_dir}"], env=env, check=True
+    )
     return install_dir
 
 
@@ -160,11 +167,11 @@ def ensure_qemu(
     return found
 
 
-def find_firmware(qemu_path, env=None, repo_root=REPO_ROOT):
+def find_firmware(qemu_path, env=None, repo_root=None):
     env = os.environ if env is None else env
-    repo_root = Path(repo_root)
+    repo_root = Path(REPO_ROOT if repo_root is None else repo_root)
     qemu_dir = Path(qemu_path).resolve().parent
-    search_roots = [repo_root / "build", qemu_dir, qemu_dir / "share", qemu_dir.parent / "share"]
+    search_roots = [qemu_dir / "share", qemu_dir, repo_root / "build"]
     code_patterns = (
         "OVMF_CODE_4M.fd",
         "OVMF_CODE.fd",

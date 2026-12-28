@@ -95,6 +95,17 @@ class RunGuiQemuTests(unittest.TestCase):
         self.assertEqual(downloaded[0][1], cache / "qemu-w64-setup-20261218.exe")
         self.assertEqual(installed[0][1], cache / "qemu-20261218")
 
+    def test_windows_silent_install_avoids_elevation(self):
+        installer = self.root / "setup.exe"
+        install_dir = self.root / "qemu-20261218"
+        with mock.patch.object(RUN.subprocess, "run") as run:
+            RUN.install_qemu_windows(installer, install_dir)
+        command = run.call_args.args[0]
+        self.assertEqual(command, [str(installer), "/S", f"/D={install_dir}"])
+        self.assertEqual(run.call_args.kwargs["env"]["__COMPAT_LAYER"], "RunAsInvoker")
+        self.assertTrue(run.call_args.kwargs["check"])
+        self.assertTrue(install_dir.is_dir())
+
     def test_windows_prompt_can_decline_download(self):
         with self.assertRaisesRegex(ValueError, "declined"):
             RUN.ensure_qemu(
