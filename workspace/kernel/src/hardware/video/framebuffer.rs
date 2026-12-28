@@ -57,6 +57,44 @@ pub const MAX_WIDTH: u32 = 3840;
 pub const MAX_HEIGHT: u32 = 2160;
 /// Upper bound on one scanout surface (matches HeapScreen's limit).
 pub const MAX_MODE_BYTES: usize = 64 * 1024 * 1024;
+/// Largest physically contiguous scanout the buddy allocator can provide.
+pub const MAX_CONTIGUOUS_MODE_BYTES: usize =
+    (1usize << crate::memory::zone::MAX_ORDER) * 4096;
+
+/// Scale a host-requested mode down proportionally when its backing would
+/// exceed the largest contiguous allocation order.
+pub fn clamp_mode_to_contiguous(width: u32, height: u32) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (width, height);
+    }
+    let fits = |w: u32, h: u32| {
+        (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .is_some_and(|bytes| bytes <= MAX_CONTIGUOUS_MODE_BYTES)
+    };
+    if fits(width, height) {
+        return (width, height);
+    }
+    let scaled = |permille: u32| {
+        (
+            ((width as u64 * permille as u64) / 1000).max(1) as u32,
+            ((height as u64 * permille as u64) / 1000).max(1) as u32,
+        )
+    };
+    let mut low = 1u32;
+    let mut high = 999u32;
+    while low < high {
+        let mid = (low + high + 1) / 2;
+        let (w, h) = scaled(mid);
+        if fits(w, h) {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    scaled(low)
+}
 /// Modes offered in the `modes` file and shell help.
 pub const SUPPORTED_MODES: [(u32, u32); 5] = [
     (640, 480),

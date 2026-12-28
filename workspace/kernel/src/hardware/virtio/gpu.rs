@@ -1705,6 +1705,10 @@ pub extern "C" fn display_poll_task_main() -> ! {
         let now = crate::process::scheduler::ticks();
         match gpu.query_display_info() {
             Ok(Some((width, height))) => {
+                let (width, height) =
+                    crate::hardware::video::framebuffer::clamp_mode_to_contiguous(
+                        width, height,
+                    );
                 let current = crate::hardware::video::Framebuffer::info()
                     .map(|info| (info.width, info.height));
                 if current == Some((width, height)) {
