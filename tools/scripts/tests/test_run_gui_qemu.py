@@ -144,6 +144,9 @@ class RunGuiQemuTests(unittest.TestCase):
         self.assertEqual(command[0], str(qemu))
         self.assertEqual(command[command.index("-accel") + 1], "tcg")
         self.assertEqual(command[command.index("-cpu") + 1], "qemu64")
+        debugcon = command[command.index("-debugcon") + 1]
+        self.assertTrue(debugcon.startswith("file:"))
+        self.assertNotIn(":", debugcon[len("file:") :])
         self.assertIn(f"file={code}", " ".join(command))
         self.assertTrue((fake_build / "OVMF_VARS.fd").is_file())
 

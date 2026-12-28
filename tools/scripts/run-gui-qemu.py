@@ -254,7 +254,9 @@ def build_qemu_command(qemu, platform_name=None):
     ovmf_vars = BUILD_DIR / "OVMF_VARS.fd"
     if not ovmf_vars.is_file():
         shutil.copyfile(vars_template, ovmf_vars)
-    debug_log = BUILD_DIR / "qemu-debugcon.log"
+    # QEMU on Windows crashes when the debugcon chardev uses an absolute
+    # `file:C:\...` path; launch from REPO_ROOT with a relative path.
+    debug_log = Path(os.path.relpath(BUILD_DIR / "qemu-debugcon.log", REPO_ROOT))
     net_mode = os.environ.get("STRAT9_NET_MODE", "auto")
     if net_mode != "user":
         print(
@@ -273,7 +275,7 @@ def build_qemu_command(qemu, platform_name=None):
         "-m",
         "2G",
         "-debugcon",
-        f"file:{debug_log}",
+        "file:" + str(debug_log).replace(os.sep, "/"),
         "-global",
         "isa-debugcon.iobase=0xe9",
         "-drive",
@@ -311,7 +313,7 @@ def main():
         qemu = ensure_qemu()
         print(f"Using QEMU: {qemu}")
         command = build_qemu_command(qemu)
-        return subprocess.run(command, check=False).returncode
+        return subprocess.run(command, cwd=REPO_ROOT, check=False).returncode
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(error, file=sys.stderr)
         return 1
