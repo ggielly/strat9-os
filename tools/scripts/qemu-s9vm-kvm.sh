@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Blocking s9vm QEMU gate: KVM + nested VT-x only, never software emulation.
 # Usage: qemu-s9vm-kvm.sh [--iso PATH] [--timeout SECONDS]
+#        [--pass-marker REGEX]... [--done-marker REGEX]
 # Exit codes: 0 = all markers + controlled QEMU exit 0, 1 = failed/incomplete
 # run, 2 = missing prerequisite. Logs are always kept under build/.
 set -uo pipefail
@@ -33,6 +34,8 @@ PASS_MARKERS=(
 FAIL_MARKER='\[s9vm\].* FAIL([[:space:]:]|$)'
 VMM_NON_PASS_MARKER='\[s9vm-vmm\] RESULT: (FAIL|BLOCKED|SKIP)([[:space:](]|$)'
 NO_VTX_MARKER='\[s9vm\] (VT-x absent|platform unusable|activation failed|ready on AMD-V)'
+DONE_MARKER=""
+PASS_MARKERS_CUSTOMIZED=0
 
 usage_error() { echo "ERROR: $*" >&2; exit 2; }
 environment_error() {
@@ -43,9 +46,20 @@ environment_error() {
 
 while (( $# )); do
     case "$1" in
-        --iso|--timeout)
+        --iso|--timeout|--pass-marker|--done-marker)
             (( $# >= 2 )) && [[ -n "$2" ]] || usage_error "$1 requires a value"
-            if [[ "$1" == --iso ]]; then ISO="$2"; else TIMEOUT="$2"; fi
+            case "$1" in
+                --iso) ISO="$2" ;;
+                --timeout) TIMEOUT="$2" ;;
+                --pass-marker)
+                    if (( PASS_MARKERS_CUSTOMIZED == 0 )); then
+                        PASS_MARKERS=()
+                        PASS_MARKERS_CUSTOMIZED=1
+                    fi
+                    PASS_MARKERS+=("$2")
+                    ;;
+                --done-marker) DONE_MARKER="$2" ;;
+            esac
             shift 2
             ;;
         -h|--help) sed -n '2,5p' "$0"; exit 0 ;;
@@ -189,8 +203,15 @@ deadline=$((SECONDS + TIMEOUT))
 while kill -0 "$QEMU_PID" 2>/dev/null; do
     refresh_log || { reason="LOG-ERROR"; break; }
     if [[ "$LOG_CHANGED" == 1 ]]; then
-        if failure_seen; then reason="failure marker observed"; break; fi
-        if all_markers_seen; then
+        if [[ -n "$DONE_MARKER" ]]; then
+            if grep -qE "$DONE_MARKER" "$CLEAN_LOG"; then
+                if failure_seen; then reason="failure marker observed"; break; fi
+                if printf 'quit\n' >&"$MONITOR_FD"; then controlled=1; else reason="MONITOR-ERROR"; fi
+                break
+            fi
+        elif failure_seen; then
+            reason="failure marker observed"; break
+        elif all_markers_seen; then
             if printf 'quit\n' >&"$MONITOR_FD"; then controlled=1; else reason="MONITOR-ERROR"; fi
             break
         fi

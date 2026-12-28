@@ -70,7 +70,7 @@ const MAX_STRUCT: usize = 192;
 /// [`SyscallError::TimedOut`] after this budget. The vCPU may still be busy at
 /// that point, so the caller must destroy the world rather than retry; the
 /// kernel logs the vCPU task state to help diagnose the defect.
-const RUN_TIMEOUT_NS: u64 = 10_000_000_000;
+pub(crate) const RUN_TIMEOUT_NS: u64 = 10_000_000_000;
 
 /// Maximum size of a guest image accepted by `SYS_VMM_LOAD_IMAGE`.
 ///

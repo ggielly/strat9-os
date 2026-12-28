@@ -930,6 +930,32 @@ script = ['''
 bash tools/scripts/qemu-s9vm-kvm.sh --iso build/s9vm-test-uefi.iso --timeout 180
 ''']
 
+[tasks.s9vm-longrun-image]
+description = "Build UEFI image whose boot config runs only the s9vm long-run selftest"
+dependencies = ["uefi-image-release"]
+env = { STRAT9_IMAGE_BASENAME = "s9vm-longrun", STRAT9_PROFILE = "release", STRAT9_MODULE_PROFILE = "release", STRAT9_INCLUDE_TESTS = "0", STRAT9_BOOT_CONFIG = "workspace/assets/boot/s9vm-longrun.cfg" }
+script_runner = "@shell"
+script = ['''
+bash tools/scripts/create-uefi-image.sh
+''']
+
+[tasks.s9vm-longrun-iso]
+description = "Build the s9vm long-run validation ISO (s9vm.selftest=longrun)"
+dependencies = ["s9vm-longrun-image"]
+env = { STRAT9_IMAGE_BASENAME = "s9vm-longrun" }
+script_runner = "@shell"
+script = ['''
+bash tools/scripts/create-iso-uefi.sh
+''']
+
+[tasks.test-s9vm-longrun]
+description = "Blocking KVM-only s9vm long-run gate: both sti and cli spinning guests must stay alive past the RUN budget"
+dependencies = ["s9vm-longrun-iso"]
+script_runner = "@shell"
+script = ['''
+S9VM_REQUIRE_NESTED=1 bash tools/scripts/qemu-s9vm-kvm.sh --iso build/s9vm-longrun-uefi.iso --timeout 120 --pass-marker '\[s9vm\] longruntest PASS: variant=sti' --pass-marker '\[s9vm\] longruntest PASS: variant=cli' --done-marker '\[s9vm\] longruntest done:'
+''']
+
 [tasks.s9vm-graphical-image]
 description = "Build the s9vm UEFI image with the graphical console (console.mode=full)"
 dependencies = ["uefi-image-release"]
