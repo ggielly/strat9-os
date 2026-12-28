@@ -94,8 +94,7 @@ use vasistas_core::{
 };
 use vasistas_protocol::{
     is_valid_event_path, Body, Header, InputBatch, InputRecord, Opcode, Rect, ERROR_BAD_FLAGS,
-    ERROR_BAD_FORMAT, ERROR_BAD_LENGTH, ERROR_BAD_OBJECT, ERROR_BAD_STATE, ERROR_QUOTA,
-    ERROR_UNSUPPORTED, HEADER_LEN, INPUT_EVENT_FOCUS_GAINED, INPUT_EVENT_FOCUS_LOST,
+    ERROR_BAD_FORMAT, ERROR_BAD_LENGTH, ERROR_BAD_OBJECT, ERROR_BAD_STATE, ERROR_UNSUPPORTED, HEADER_LEN, INPUT_EVENT_FOCUS_GAINED, INPUT_EVENT_FOCUS_LOST,
     INPUT_FLAG_ABSOLUTE, MAX_MESSAGE_BYTES, MAX_RECTS,
 };
 
@@ -1034,10 +1033,10 @@ impl Backend for DisplayBackend {
 
 /// True when a wire `ERROR` is a countable protocol fault (P0-1).
 ///
-/// Decode failures, bounded-core rejections and quota/limit pressure are
-/// faults; `ERROR_NO_CREDIT` (a normal flow-control retry) and
-/// `ERROR_INTERNAL` (a server bug) are not. A single `ERROR_QUOTA` stays below
-/// the disconnect threshold, so a legitimate quota answer is harmless.
+/// Decode failures and invalid-state rejections are faults;
+/// `ERROR_NO_CREDIT` (flow control), `ERROR_QUOTA` (bounded quota pressure,
+/// e.g. while rebuilding a surface after a mode switch) and `ERROR_INTERNAL`
+/// (a server bug) are not disconnect-worthy.
 fn is_protocol_fault(code: u32) -> bool {
     matches!(
         code,
@@ -1046,7 +1045,6 @@ fn is_protocol_fault(code: u32) -> bool {
             | ERROR_BAD_OBJECT
             | ERROR_BAD_STATE
             | ERROR_BAD_FORMAT
-            | ERROR_QUOTA
             | ERROR_UNSUPPORTED
     )
 }
@@ -1644,16 +1642,27 @@ fn main_loop(server_port: usize, display: Screen) -> ! {
         // A focused surface hidden by MINIMIZE can no longer take input:
         // report FOCUS_LOST once and forget the focus.
         if let Some((session, surface)) = focused {
-            if matches!(server.core().surface(session, surface), Ok(record) if record.hidden) {
-                send_focus(
-                    server,
-                    peers,
-                    (session, surface),
-                    INPUT_EVENT_FOCUS_LOST,
-                    focus_epoch,
-                );
-                focused = None;
-                log(&format_args!("vasistas: focus lost: surface hidden"));
+            match server.core().surface(session, surface) {
+                Ok(record) if record.hidden => {
+                    send_focus(
+                        server,
+                        peers,
+                        (session, surface),
+                        INPUT_EVENT_FOCUS_LOST,
+                        focus_epoch,
+                    );
+                    focused = None;
+                    log(&format_args!("vasistas: focus lost: surface hidden"));
+                }
+                Ok(record) if record.destroyed => {
+                    focused = None;
+                    log(&format_args!("vasistas: focus cleared: surface destroyed"));
+                }
+                Err(_) => {
+                    focused = None;
+                    log(&format_args!("vasistas: focus cleared: surface removed"));
+                }
+                Ok(_) => {}
             }
         }
 

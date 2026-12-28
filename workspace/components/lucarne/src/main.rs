@@ -1065,7 +1065,7 @@ fn alloc_pair(client: &mut Client, surface: u64, w: u32, h: u32) -> Option<(Buff
 }
 
 fn create_surface(client: &mut Client, width: u32, height: u32) -> Option<u64> {
-    for _ in 0..100 {
+    for _ in 0..3 {
         if let Some(surface) = client.create_surface(width, height, TITLE.as_bytes()) {
             return Some(surface);
         }
@@ -1081,7 +1081,7 @@ fn alloc_buffer(
     height: u32,
     stride: u32,
 ) -> Option<Buffer> {
-    for _ in 0..100 {
+    for _ in 0..3 {
         if let Some(buffer) = client.alloc_buffer(surface, width, height, stride) {
             return Some(buffer);
         }

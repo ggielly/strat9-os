@@ -314,6 +314,8 @@ def main():
         print(f"Using QEMU: {qemu}")
         command = build_qemu_command(qemu)
         return subprocess.run(command, cwd=REPO_ROOT, check=False).returncode
+    except KeyboardInterrupt:
+        return 0
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(error, file=sys.stderr)
         return 1
