@@ -393,7 +393,7 @@ pub fn open_at(dir_fd: u64, path: &str, flags: OpenFlags) -> Result<u32, Syscall
         || flags.contains(OpenFlags::CREATE)
         || flags.contains(OpenFlags::TRUNCATE)
         || flags.contains(OpenFlags::APPEND);
-    if dir_fd == AT_FDCWD as u64 {
+    if dir_fd == AT_FDCWD as u64 || path.starts_with('/') {
         // Fall back to process CWD : original open() behavior.
         let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
         let cwd = task.process.cwd.lock().clone();
@@ -542,7 +542,7 @@ pub fn open_at2(
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     let base_host;
     let host;
-    if dir_fd == AT_FDCWD as u64 {
+    if dir_fd == AT_FDCWD as u64 || (path.starts_with('/') && resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT) == 0) {
         let cwd = task.process.cwd.lock().clone();
         base_host = resolve_visible_and_host(&cwd, &cwd, false)?.1;
         if resolve & RESOLVE_BENEATH != 0 && path.starts_with('/') {
@@ -607,7 +607,7 @@ pub fn open_at2(
 ///
 /// Same resolution semantics as `open_at`.
 pub fn fstat_at(dir_fd: u64, path: &str) -> Result<FileStat, SyscallError> {
-    if dir_fd == AT_FDCWD as u64 {
+    if dir_fd == AT_FDCWD as u64 || path.starts_with('/') {
         let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
         let cwd = task.process.cwd.lock().clone();
         let (_, host) = resolve_visible_and_host(path, &cwd, false)?;
@@ -1404,7 +1404,7 @@ pub fn sys_faccessat(
 ) -> Result<u64, SyscallError> {
     let raw = read_user_path(path_ptr, path_len)?;
 
-    let abs = if dir_fd == AT_FDCWD as u64 {
+    let abs = if dir_fd == AT_FDCWD as u64 || raw.starts_with('/') {
         let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
         let cwd = task.process.cwd.lock().clone();
         resolve_visible_and_host(&raw, &cwd, false)?.1

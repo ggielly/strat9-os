@@ -288,6 +288,10 @@ impl NicDataPlane {
             core::ptr::copy_nonoverlapping(src, buf.as_mut_ptr(), len);
         }
         queue.release_tx(desc.slot);
+        queue
+            .header()
+            .tx_packets
+            .fetch_add(1, Ordering::Relaxed);
         Ok(Some(len))
     }
 

@@ -44,81 +44,13 @@ pub fn sleep_ms(ms: u64) {
 
 /// Opens listener.
 pub fn open_listener(port: u16) -> usize {
-    let path = alloc::format!("/net/tcp/listen/{}", port);
+    let path = alloc::format!("/net/tcp/accept/{}", port);
     loop {
         match call::openat(0, &path, flag::OpenFlags::RDWR.bits() as usize, 0) {
             Ok(fd) => return fd as usize,
             Err(_) => sleep_ms(200),
         }
     }
-}
-
-/// Writes all.
-#[allow(dead_code)] // Retained low-level I/O helper.
-pub fn write_all(fd: usize, data: &[u8]) -> bool {
-    let mut off = 0usize;
-    let mut retries = 0u32;
-    while off < data.len() {
-        match call::write(fd, &data[off..]) {
-            Ok(0) => return false,
-            Ok(n) => {
-                if n > data.len() - off {
-                    return false;
-                }
-                off += n;
-                retries = 0;
-            }
-            Err(e) if e.to_errno() == EAGAIN => {
-                retries += 1;
-                if retries > 500 {
-                    return false;
-                }
-                sleep_ms(1);
-                continue;
-            }
-            Err(_) => return false,
-        }
-    }
-    true
-}
-
-/// Reads file buf.
-#[allow(dead_code)] // Retained bounded file-reading helper.
-pub fn read_file_buf(path: &str, buf: &mut [u8]) -> usize {
-    let fd = match call::openat(0, path, flag::OpenFlags::RDONLY.bits() as usize, 0) {
-        Ok(fd) => fd as usize,
-        Err(_) => return 0,
-    };
-    let mut total = 0;
-    let mut retries = 0;
-    loop {
-        if total >= buf.len() {
-            break;
-        }
-        match call::read(fd, &mut buf[total..]) {
-            Ok(0) => break,
-            Ok(n) => {
-                let remain = buf.len() - total;
-                if n > remain {
-                    total = buf.len();
-                    break;
-                }
-                total += n;
-                retries = 0;
-            }
-            Err(e) if e.to_errno() == EAGAIN => {
-                retries += 1;
-                if retries > MAX_EAGAIN_RETRIES {
-                    break;
-                }
-                let _ = call::sched_yield();
-                continue;
-            }
-            Err(_) => break,
-        }
-    }
-    let _ = call::close(fd);
-    total
 }
 
 /// Reads file string.

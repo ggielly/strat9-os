@@ -246,7 +246,14 @@ impl ProcScheme {
         let mut output = String::new();
 
         let _ = writeln!(output, "Name:\t{}", task.name);
-        let _ = writeln!(output, "State:\tR (running)");
+        let state = match task.get_state() {
+            crate::process::task::TaskState::Ready | crate::process::task::TaskState::Running => {
+                "R (running)"
+            }
+            crate::process::task::TaskState::Blocked => "S (sleeping)",
+            crate::process::task::TaskState::Dead => "Z (zombie)",
+        };
+        let _ = writeln!(output, "State:\t{}", state);
         let _ = writeln!(output, "Tgid:\t{}", task.tgid);
         let _ = writeln!(output, "Pid:\t{}", task.pid);
         let _ = writeln!(

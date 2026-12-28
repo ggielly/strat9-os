@@ -64,15 +64,11 @@ pub(crate) struct DeviceStats {
     pub(crate) rx_errors: usize,
     pub(crate) tx_frames: usize,
     pub(crate) tx_drops: usize,
-}
-
-pub(crate) fn device_stats() -> DeviceStats {
-    DeviceStats {
-        rx_frames: RX_FRAME_COUNT.load(Ordering::Relaxed),
-        rx_errors: RX_ERR_COUNT.load(Ordering::Relaxed),
-        tx_frames: TX_SUCCESS_COUNT.load(Ordering::Relaxed),
-        tx_drops: TX_DROP_COUNT.load(Ordering::Relaxed),
-    }
+    pub(crate) nic_rx_frames: u64,
+    pub(crate) nic_tx_frames: u64,
+    pub(crate) nic_irqs: u64,
+    pub(crate) nic_rx_dropped: u64,
+    pub(crate) nic_tx_dropped: u64,
 }
 
 /// Backend selected at startup.
@@ -119,6 +115,34 @@ impl NetDevice {
             NetDevice::Shared(device) => device.mac,
             NetDevice::Legacy(_) => [0; 6],
         }
+    }
+
+    /// Snapshot of stack counters plus kernel-shared queue counters.
+    pub(crate) fn stats(&self) -> DeviceStats {
+        let mut stats = DeviceStats {
+            rx_frames: RX_FRAME_COUNT.load(Ordering::Relaxed),
+            rx_errors: RX_ERR_COUNT.load(Ordering::Relaxed),
+            tx_frames: TX_SUCCESS_COUNT.load(Ordering::Relaxed),
+            tx_drops: TX_DROP_COUNT.load(Ordering::Relaxed),
+            nic_rx_frames: 0,
+            nic_tx_frames: 0,
+            nic_irqs: 0,
+            nic_rx_dropped: 0,
+            nic_tx_dropped: 0,
+        };
+        if let NetDevice::Shared(device) = self {
+            for queue in device.queues.iter() {
+                // SAFETY: the header is a valid mapped region for the
+                // lifetime of the shared device.
+                let header = unsafe { &*queue.header };
+                stats.nic_rx_frames += header.rx_packets.load(Ordering::Relaxed);
+                stats.nic_tx_frames += header.tx_packets.load(Ordering::Relaxed);
+                stats.nic_irqs += header.irq_count.load(Ordering::Relaxed);
+                stats.nic_rx_dropped += header.rx_dropped.load(Ordering::Relaxed);
+                stats.nic_tx_dropped += header.tx_dropped.load(Ordering::Relaxed);
+            }
+        }
+        stats
     }
 }
 

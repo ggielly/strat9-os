@@ -197,10 +197,10 @@ pub fn route_irq(gsi: u32, lapic_id: u32, vector: u8, trigger: u8, polarity: u8)
     // [63:56] destination LAPIC ID
     let mut entry: u64 = vector as u64;
 
-    if polarity == 0x03 || polarity == 1 {
+    if polarity == 0x03 {
         entry |= REDIR_ACTIVE_LOW;
     }
-    if trigger == 0x03 || trigger == 1 {
+    if trigger == 0x03 {
         entry |= REDIR_LEVEL_TRIGGER;
     }
 

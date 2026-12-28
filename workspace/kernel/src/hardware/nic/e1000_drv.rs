@@ -137,11 +137,12 @@ pub fn init() {
                     irq,
                     vector
                 );
+                crate::arch::idt::register_nic_irq(irq);
             } else {
                 log::info!("[E1000] {}: MSI active on vector {:#x}", iface, vector);
+                crate::arch::idt::register_nic_irq_vector(vector);
             }
 
-            crate::arch::idt::register_nic_irq(irq);
             set_nic_device(dev, irq);
         }
     }

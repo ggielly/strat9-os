@@ -369,6 +369,7 @@ impl NetQueue {
         };
         // SAFETY: single RX producer (IRQ/poll path serialised by the caller).
         if unsafe { self.header().rx_push(desc) } {
+            self.header().rx_packets.fetch_add(1, Ordering::Relaxed);
             true
         } else {
             self.header().free_rx_slot(slot);

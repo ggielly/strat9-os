@@ -225,13 +225,19 @@ pub fn handle_interrupt() {
 
     hotplug::update_link(device_resource_id(&dev) as u64, dev.link_up(), dev.epoch());
     let resource = NIC_RESOURCE.load(core::sync::atomic::Ordering::Acquire) as u64;
-    let queue_count = {
+    let (queue_count, queue0) = {
         let guard = NIC_DATA_PLANE.lock();
-        guard
-            .as_ref()
-            .map(|dp| dp.queue_count_for(resource))
-            .unwrap_or(0)
+        match guard.as_ref() {
+            Some(dp) => (dp.queue_count_for(resource), dp.queue_for(resource, 0)),
+            None => (0, None),
+        }
     };
+    if let Some(queue) = queue0 {
+        queue
+            .header()
+            .irq_count
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
     if queue_count == 0 {
         return;
     }

@@ -139,6 +139,14 @@ impl VirtioNetDevice {
         // Create VirtIO device
         let device = VirtioDevice::new(pci_dev)?;
 
+        // This driver is polled: keep the device from asserting INTx so it
+        // cannot hold a shared legacy IRQ line asserted forever.
+        let mut cmd = device.pci_dev.read_config_u16(pci::config::COMMAND);
+        cmd |= pci::command::INTERRUPT_DISABLE;
+        device
+            .pci_dev
+            .write_config_u16(pci::config::COMMAND, cmd);
+
         // Reset device
         device.reset();
 

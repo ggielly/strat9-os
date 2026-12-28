@@ -63,7 +63,7 @@ pub(crate) const MAX_UDP_SOCKETS: usize = 16;
 /// Hard cap on open handles (fids) to bound per-process/global bookkeeping.
 pub(crate) const MAX_OPEN_HANDLES: usize = 512;
 /// Listening sockets behind one `/net/tcp/accept/<port>` handle.
-pub(crate) const TCP_ACCEPT_BACKLOG: usize = 2;
+pub(crate) const TCP_ACCEPT_BACKLOG: usize = 8;
 /// Bound on accept handles (backlog sockets are the expensive part).
 pub(crate) const MAX_TCP_ACCEPTORS: usize = 4;
 /// Buffer sizes for TCP sockets.
@@ -286,7 +286,7 @@ impl NetworkStrate {
             alloc::vec![0u8; 4096],
         );
         let mut icmp_socket = icmp::Socket::new(icmp_rx_buf, icmp_tx_buf);
-        icmp_socket.bind(icmp::Endpoint::Unspecified).ok();
+        icmp_socket.bind(icmp::Endpoint::Ident(ping_ident)).ok();
         let icmp_handle = sockets.add(icmp_socket);
 
         Self {

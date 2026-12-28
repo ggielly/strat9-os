@@ -264,7 +264,9 @@ pub struct NetQueueHeader {
     pub speed_mbps: AtomicU32,
     /// Maximum transmission unit (IP payload).
     pub mtu: AtomicU32,
-    pub reserved: [u8; 64],
+    pub rx_packets: AtomicU64,
+    pub tx_packets: AtomicU64,
+    pub reserved: [u8; 48],
 }
 
 const _: () = assert!(core::mem::size_of::<NetQueueHeader>() <= NET_QUEUE_HDR_SIZE);
@@ -309,7 +311,9 @@ impl NetQueueHeader {
                 link: AtomicU32::new(0),
                 speed_mbps: AtomicU32::new(0),
                 mtu: AtomicU32::new(mtu),
-                reserved: [0u8; 64],
+                rx_packets: AtomicU64::new(0),
+                tx_packets: AtomicU64::new(0),
+                reserved: [0u8; 48],
             },
         );
     }

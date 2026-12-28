@@ -16,7 +16,8 @@ build/
 
 CLAUDE.md
 .cursor
-.qwen
+.qwen/
+.pytest_cache/
 .github/
 .agents/
 .rtk/

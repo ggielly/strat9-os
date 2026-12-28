@@ -44,6 +44,7 @@ use core::{
 use smoltcp::{iface::PollResult, socket::tcp, time::Instant};
 use state::{NetworkStrate, LINGER_TIMEOUT_NS};
 use strat9_abi::net::{NetEvent, NetQueueHeader, NetQueueMap};
+use strat9_syscall::data::{WaitSource, WAIT_EVENT_READABLE, WAIT_SOURCE_HANDLE};
 use strate_net::{
     syscalls::*, IpcMessage, OPCODE_BULK_SETUP, OPCODE_BULK_TEARDOWN, OPCODE_CLOSE, OPCODE_OPEN,
     OPCODE_READ, OPCODE_READDIR, OPCODE_STAT, OPCODE_WRITE,
@@ -256,15 +257,21 @@ impl NetworkStrate {
 
             if !got_ipc && poll_result == PollResult::None {
                 const MAX_SLEEP_US: u64 = 10_000;
-                if let Some(delay) = self.interface.poll_delay(now, &self.sockets) {
-                    let micros = delay.total_micros().min(MAX_SLEEP_US);
-                    if micros > 0 {
-                        sleep_micros(micros);
-                    } else {
-                        let _ = proc_yield();
-                    }
+                let micros = self
+                    .interface
+                    .poll_delay(now, &self.sockets)
+                    .map(|delay| delay.total_micros().min(MAX_SLEEP_US))
+                    .unwrap_or(MAX_SLEEP_US);
+                if micros > 0 {
+                    let mut sources = [WaitSource {
+                        kind: WAIT_SOURCE_HANDLE,
+                        events: WAIT_EVENT_READABLE,
+                        id: port,
+                        revents: 0,
+                    }];
+                    let _ = call::handle_wait_many(&mut sources, micros * NANOS_PER_MICRO);
                 } else {
-                    sleep_micros(MAX_SLEEP_US);
+                    let _ = proc_yield();
                 }
             }
         }

@@ -297,7 +297,7 @@ pub fn destroy_ring(id: RingId) -> Result<(), RingError> {
         );
         return Err(RingError::NotFound);
     }
-    crate::serial_println!("[ipc] destroy_ring(id={}) map.len={}", id.as_u64(), len);
+    log::trace!("[ipc] destroy_ring(id={}) map.len={}", id.as_u64(), len);
 
     let ring = map.remove(&id).ok_or(RingError::NotFound)?;
     drop(reg);

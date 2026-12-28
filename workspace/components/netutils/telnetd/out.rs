@@ -56,6 +56,9 @@ pub enum Style {
     Head,
 }
 
+/// Upper bound on captured output.
+pub const CAPTURE_MAX: usize = 64 * 1024;
+
 pub struct Out {
     pub fd: usize,
     buf: Vec<u8>,
@@ -70,6 +73,9 @@ pub struct Out {
     pub interrupted: bool,
     pub peer_closed: bool,
     poll_tick: u32,
+    /// When set, non-redirected output is collected here instead of written
+    /// to `fd` (web-admin has no terminal socket).
+    pub capture: Option<Vec<u8>>,
 }
 
 impl Out {
@@ -84,6 +90,7 @@ impl Out {
             interrupted: false,
             peer_closed: false,
             poll_tick: 0,
+            capture: None,
         }
     }
 
@@ -100,6 +107,9 @@ impl Out {
     pub fn stop(&mut self) -> bool {
         if self.failed || self.peer_closed {
             return true;
+        }
+        if let Some(c) = &self.capture {
+            return c.len() >= CAPTURE_MAX;
         }
         self.poll_input();
         self.interrupted
@@ -137,6 +147,13 @@ impl Out {
             return;
         }
         let redirected = self.redirect.is_some();
+        if let (false, Some(c)) = (redirected, self.capture.as_mut()) {
+            let room = CAPTURE_MAX.saturating_sub(c.len());
+            c.extend_from_slice(&self.buf[..self.buf.len().min(room)]);
+            self.failed = self.buf.len() >= room;
+            self.buf.clear();
+            return;
+        }
         let ok = match self.redirect {
             Some(fd) => sys::write_all(fd, &self.buf),
             None => sys::write_all(self.fd, &self.buf),

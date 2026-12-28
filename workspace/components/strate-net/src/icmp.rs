@@ -63,8 +63,6 @@ impl NetworkStrate {
             }
 
             match data[0] {
-                8 => self.handle_echo_request_v4(&data, addr),
-                128 => self.handle_echo_request_v6(&data, addr),
                 0 => self.handle_echo_reply_v4(&data, addr, now_ns),
                 129 => self.handle_echo_reply_v6(&data, addr, now_ns),
                 _ => {}
@@ -86,58 +84,6 @@ impl NetworkStrate {
     fn push_pending_ping(&mut self, ping: PendingPing) {
         push_bounded(&mut self.pending_pings, ping, MAX_PENDING_PINGS);
         self.counters.pings_sent += 1;
-    }
-
-    fn handle_echo_request_v4(&mut self, data: &[u8], addr: IpAddress) {
-        let IpAddress::Ipv4(src) = addr else {
-            return;
-        };
-
-        let socket = self.sockets.get_mut::<icmp::Socket>(self.icmp_handle);
-        if !socket.can_send() {
-            let _ = call::debug_log(b"[ping] echo request v4: can_send false\n");
-            return;
-        }
-
-        // Build echo reply: swap type 8->0, keep ident+seq, recompute checksum.
-        let payload_len = data.len();
-        let Ok(buf) = socket.send(payload_len, IpAddress::Ipv4(src)) else {
-            let _ = call::debug_log(b"[ping] echo request v4: send failed\n");
-            return;
-        };
-        buf.copy_from_slice(data);
-        buf[0] = 0;
-        buf[1] = 0;
-        let checksum = icmp_checksum(buf);
-        buf[2..4].copy_from_slice(&checksum.to_be_bytes());
-    }
-
-    fn handle_echo_request_v6(&mut self, data: &[u8], addr: IpAddress) {
-        let IpAddress::Ipv6(src) = addr else {
-            return;
-        };
-        // Resolve the reply source before borrowing the socket: the checksum
-        // covers the source address actually used by the interface.
-        let reply_src = self.ipv6_reply_source(src);
-
-        let socket = self.sockets.get_mut::<icmp::Socket>(self.icmp_handle);
-        if !socket.can_send() {
-            let _ = call::debug_log(b"[ping] echo request v6: can_send false\n");
-            return;
-        }
-
-        // Build echo reply: swap type 128->129, keep ident+seq, recompute checksum.
-        let payload_len = data.len();
-        let Ok(buf) = socket.send(payload_len, IpAddress::Ipv6(src)) else {
-            let _ = call::debug_log(b"[ping] echo request v6: send failed\n");
-            return;
-        };
-        buf.copy_from_slice(data);
-        buf[0] = 129;
-        buf[1] = 0;
-
-        let checksum = icmpv6_checksum(&reply_src.octets(), &src.octets(), buf);
-        buf[2..4].copy_from_slice(&checksum.to_be_bytes());
     }
 
     fn handle_echo_reply_v4(&mut self, data: &[u8], addr: IpAddress, now_ns: u64) {

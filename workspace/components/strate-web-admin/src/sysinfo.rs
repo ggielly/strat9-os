@@ -81,69 +81,6 @@ fn parse_proc_status(raw: &str) -> ProcInfo {
     info
 }
 
-// ---------------------------------------------------------------------------
-// /proc readers
-// ---------------------------------------------------------------------------
-
-/// Implements kernel version.
-pub fn kernel_version() -> String {
-    net::read_file_text("/proc/version")
-}
-
-/// Implements cpu info.
-pub fn cpu_info() -> String {
-    net::read_file_text("/proc/cpuinfo")
-}
-
-/// Implements mem info.
-pub fn mem_info() -> String {
-    net::read_file_text("/proc/meminfo")
-}
-
-/// Implements silo info.
-pub fn silo_info() -> String {
-    net::read_file_text("/proc/silos")
-}
-
-/// Implements net routes.
-pub fn net_routes() -> String {
-    net::read_file_text("/net/routes")
-}
-
-// ---------------------------------------------------------------------------
-// /net scheme readers
-// ---------------------------------------------------------------------------
-
-/// Implements net address.
-pub fn net_address() -> String {
-    net::read_file_text("/net/address").trim().into()
-}
-
-/// Implements net gateway.
-pub fn net_gateway() -> String {
-    net::read_file_text("/net/gateway").trim().into()
-}
-
-/// Implements net dns.
-pub fn net_dns() -> String {
-    net::read_file_text("/net/dns").trim().into()
-}
-
-/// Implements net ip.
-pub fn net_ip() -> String {
-    net::read_file_text("/net/ip").trim().into()
-}
-
-/// Implements net netmask.
-pub fn net_netmask() -> String {
-    net::read_file_text("/net/netmask").trim().into()
-}
-
-// ---------------------------------------------------------------------------
-// Process list via /proc + getdents (loops until all entries read)
-// ---------------------------------------------------------------------------
-
-/// Implements process list.
 pub fn process_list() -> Vec<ProcInfo> {
     const MAX_PROCS: usize = 1024;
     let fd = match call::openat(
@@ -185,101 +122,39 @@ pub fn process_list() -> Vec<ProcInfo> {
     result
 }
 
-/// Implements uptime secs.
-pub fn uptime_secs() -> u64 {
-    net::clock_gettime_ns() / 1_000_000_000
-}
+/// (JSON key, VFS path) of the text files forwarded verbatim; the dashboard
+/// does the parsing.
+const STATUS_FILES: &[(&str, &str)] = &[
+    ("version", "/proc/version"),
+    ("cpuinfo", "/proc/cpuinfo"),
+    ("meminfo", "/proc/meminfo"),
+    ("silos", "/proc/silos"),
+    ("ip", "/net/ip"),
+    ("gateway", "/net/gateway"),
+    ("dns", "/net/dns"),
+    ("routes", "/net/routes"),
+    ("listeners", "/net/tcp/listeners"),
+    ("connections", "/net/tcp/connections"),
+    ("tcpstats", "/net/tcp/stats"),
+];
 
-// ---------------------------------------------------------------------------
-// Kill a process by PID
-// ---------------------------------------------------------------------------
-
-/// Implements kill process.
-pub fn kill_process(pid: u32) -> bool {
-    if pid <= 2 {
-        return false;
+pub fn json_status() -> String {
+    let mut out = String::with_capacity(8192);
+    let _ = write!(
+        out,
+        r#"{{"uptime":{}"#,
+        net::clock_gettime_ns() / 1_000_000_000
+    );
+    for (key, path) in STATUS_FILES {
+        let text = net::read_file_text(path);
+        let _ = write!(out, r#","{}":"{}""#, key, json_escape(&text));
     }
-    call::kill(pid as isize, 9).is_ok()
-}
-
-// ---------------------------------------------------------------------------
-// JSON builders
-// ---------------------------------------------------------------------------
-
-/// Implements json health.
-pub fn json_health() -> String {
-    let pid = call::getpid().unwrap_or(0);
-    let up = uptime_secs();
-    format!(r#"{{"status":"ok","pid":{},"uptime_secs":{}}}"#, pid, up)
-}
-
-/// Implements json uptime.
-pub fn json_uptime() -> String {
-    let ns = net::clock_gettime_ns();
-    let secs = ns / 1_000_000_000;
-    let mins = secs / 60;
-    let hours = mins / 60;
-    let days = hours / 24;
-    format!(
-        r#"{{"uptime_ns":{},"secs":{},"human":"{}d {}h {}m {}s"}}"#,
-        ns,
-        secs,
-        days,
-        hours % 24,
-        mins % 60,
-        secs % 60
-    )
-}
-
-/// Implements json version.
-pub fn json_version() -> String {
-    format!(r#"{{"version":"{}"}}"#, json_escape(&kernel_version()))
-}
-
-/// Implements json cpuinfo.
-pub fn json_cpuinfo() -> String {
-    format!(r#"{{"cpuinfo":"{}"}}"#, json_escape(&cpu_info()))
-}
-
-/// Implements json meminfo.
-pub fn json_meminfo() -> String {
-    format!(r#"{{"meminfo":"{}"}}"#, json_escape(&mem_info()))
-}
-
-/// Implements json silos.
-pub fn json_silos() -> String {
-    format!(r#"{{"silos":"{}"}}"#, json_escape(&silo_info()))
-}
-
-/// Implements json network.
-pub fn json_network() -> String {
-    format!(
-        r#"{{"address":"{}","gateway":"{}","dns":"{}","ip":"{}","netmask":"{}"}}"#,
-        json_escape(&net_address()),
-        json_escape(&net_gateway()),
-        json_escape(&net_dns()),
-        json_escape(&net_ip()),
-        json_escape(&net_netmask()),
-    )
-}
-
-/// Implements json routes.
-pub fn json_routes() -> String {
-    format!(r#"{{"routes":"{}"}}"#, json_escape(&net_routes()))
-}
-
-/// Implements json processes.
-pub fn json_processes() -> String {
-    let procs = process_list();
-    let mut out = String::with_capacity(procs.len() * 120 + 32);
-    let _ = write!(out, r#"{{"count":{},"processes":["#, procs.len());
-    for (i, p) in procs.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
+    out.push_str(r#","processes":["#);
+    for (i, p) in process_list().iter().enumerate() {
         let _ = write!(
             out,
-            r#"{{"pid":{},"ppid":{},"name":"{}","state":"{}","silo":"{}","mem":"{}"}}"#,
+            r#"{}{{"pid":{},"ppid":{},"name":"{}","state":"{}","silo":"{}","mem":"{}"}}"#,
+            if i == 0 { "" } else { "," },
             p.pid,
             p.ppid,
             json_escape(&p.name),
@@ -292,40 +167,14 @@ pub fn json_processes() -> String {
     out
 }
 
-/// Implements json kill result.
-pub fn json_kill_result(pid: u32) -> String {
-    let ok = kill_process(pid);
-    format!(
-        r#"{{"pid":{},"killed":{},"error":{}}}"#,
-        pid,
-        ok,
-        if ok { "null" } else { "\"EPERM or ESRCH\"" }
-    )
-}
-
-/// Implements json all.
-pub fn json_all() -> String {
-    let mut out = String::with_capacity(4096);
-    out.push_str(r#"{"health":"#);
-    out.push_str(&json_health());
-    out.push_str(r#","uptime":"#);
-    out.push_str(&json_uptime());
-    out.push_str(r#","version":"#);
-    out.push_str(&json_version());
-    out.push_str(r#","cpuinfo":"#);
-    out.push_str(&json_cpuinfo());
-    out.push_str(r#","meminfo":"#);
-    out.push_str(&json_meminfo());
-    out.push_str(r#","silos":"#);
-    out.push_str(&json_silos());
-    out.push_str(r#","network":"#);
-    out.push_str(&json_network());
-    out.push_str(r#","routes":"#);
-    out.push_str(&json_routes());
-    out.push_str(r#","processes":"#);
-    out.push_str(&json_processes());
-    out.push('}');
-    out
+/// PID 1 and 2 are refused (init and kernel tasks).
+pub fn kill_process(pid: u32, signal: u32) -> Result<(), usize> {
+    if pid <= 2 {
+        return Err(1);
+    }
+    call::kill(pid as isize, signal)
+        .map(|_| ())
+        .map_err(|e| e.to_errno())
 }
 
 pub fn json_graphics_open(sid: u32) -> String {

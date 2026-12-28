@@ -28,30 +28,43 @@
 //! strate-web-admin : plaintext HTTP administration server (port 8080).
 //!
 //! Transport security: this server speaks plain HTTP and the tree ships no
-//! TLS stack.  The admin bearer token and every JSON response travel in
-//! clear text, so the service must only be reachable on a trusted management
-//! network, or behind a TLS-terminating proxy.  Known gap, documented rather
-//! than hidden.
+//! TLS stack, so the admin token travels in clear text: only expose it on a
+//! trusted management network or behind a TLS-terminating proxy.
 //!
-//! Authorization: read-only data endpoints are unauthenticated (they expose
-//! no secrets beyond host telemetry) and no longer emit a wildcard CORS
-//! header, so browsers on other origins cannot read them.  Mutating
-//! endpoints require the admin token, compare it in constant time and share
-//! a rate limit.
+//! The token grants full access (files, shell, kill). It is read from
+//! `/initfs/web-admin.token`, or generated at boot and printed on the console.
 
 extern crate alloc;
 
+// telnetd's shell and VFS helpers, shared with the web terminal.
+#[allow(dead_code)]
+#[path = "../../netutils/telnetd/out.rs"]
+mod out;
+#[allow(dead_code)]
+#[path = "../../netutils/telnetd/shell.rs"]
+mod shell;
+#[allow(dead_code)]
+#[path = "../../netutils/telnetd/sys.rs"]
+mod sys;
+#[allow(dead_code)]
+#[path = "../../netutils/telnetd/telnet.rs"]
+mod telnet;
+
 mod executor;
+mod files;
 mod io;
 mod net;
 mod routes;
 mod sysinfo;
 
+use alloc::string::String;
 use core::{alloc::Layout, fmt::Write, panic::PanicInfo};
-use strat9_syscall::call;
+use strat9_syscall::{call, flag::OpenFlags};
 
 const LISTEN_PORT: u16 = 8080;
-const HTTP_BUF_SIZE: usize = 8192;
+/// Holds the request head plus one 32 KiB upload chunk.
+const HTTP_BUF_SIZE: usize = 48 * 1024;
+const TOKEN_PATH: &str = "/initfs/web-admin.token";
 
 alloc_freelist::define_freelist_brk_allocator!(
     pub struct WebAdminAllocator;
@@ -118,40 +131,65 @@ pub fn log(msg: &str) {
     let _ = call::debug_log(msg.as_bytes());
 }
 
-static CONFIG: picoserve::Config =
-    picoserve::Config::const_default().close_connection_after_response();
+static CONFIG: picoserve::Config = picoserve::Config::new(picoserve::Timeouts {
+    // Browsers open spare connections that never send anything; do not let
+    // one hold the single server for long.
+    start_read_request: picoserve::time::Duration::from_secs(2),
+    ..picoserve::Timeouts::const_default()
+})
+.close_connection_after_response();
+
+/// Configured token, else a random one printed on the console.
+fn admin_token() -> String {
+    let configured = net::read_file_text(TOKEN_PATH);
+    if !configured.trim().is_empty() {
+        return String::from(configured.trim());
+    }
+    let mut raw = [0u8; 16];
+    if !matches!(call::getrandom(&mut raw, 0), Ok(16)) {
+        log("[web-admin] no entropy: logins disabled\n");
+        return String::new();
+    }
+    let mut token = String::new();
+    for b in raw {
+        let _ = write!(token, "{:02x}", b);
+    }
+    log(&alloc::format!("[web-admin] access token: {}\n", token));
+    token
+}
+
+/// Block until a client connects and return its descriptor.
+fn accept(listener: usize) -> usize {
+    loop {
+        let mut fid = [0u8; 8];
+        if matches!(call::read(listener, &mut fid), Ok(8)) {
+            let path = alloc::format!("/net/tcp/adopt/{}", u64::from_le_bytes(fid));
+            if let Ok(fd) = sys::open(&path, OpenFlags::READ | OpenFlags::WRITE) {
+                return fd;
+            }
+        }
+        net::sleep_ms(10);
+    }
+}
 
 #[unsafe(no_mangle)]
 /// Implements start.
 pub extern "C" fn _start() -> ! {
     log("[web-admin] Strat9 Web Admin starting on port 8080\n");
 
-    let app = routes::build_router();
-    let mut conn_count: u64 = 0;
+    // An accept handle keeps listening while a request is served, so the
+    // browser's next connection is queued instead of refused.
+    let listener = net::open_listener(LISTEN_PORT);
+    let app = routes::build_router(admin_token());
+    let mut http_buf = alloc::vec![0u8; HTTP_BUF_SIZE];
 
     loop {
-        let fd = net::open_listener(LISTEN_PORT);
-        conn_count += 1;
-
+        let fd = accept(listener);
         executor::block_on(async {
             let socket = io::TcpSocket::new(fd);
-            let timer = io::Strat9Timer;
-            let mut http_buf = [0u8; HTTP_BUF_SIZE];
-
-            let server = picoserve::Server::custom(&app, timer, &CONFIG, &mut http_buf);
-
-            match server.serve(socket).await {
-                Ok(info) => {
-                    let msg = alloc::format!(
-                        "[web-admin] conn #{}: {} reqs\n",
-                        conn_count,
-                        info.handled_requests_count
-                    );
-                    log(&msg);
-                }
-                Err(_) => {
-                    log("[web-admin] connection error\n");
-                }
+            let server = picoserve::Server::custom(&app, io::Strat9Timer, &CONFIG, &mut http_buf);
+            if server.serve(socket).await.is_err() {
+                log("[web-admin] connection error\n");
             }
         });
     }

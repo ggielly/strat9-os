@@ -205,28 +205,20 @@ impl NetworkStrate {
     }
 
     pub(crate) fn process_ipv6_slaac(&mut self) {
-        let mut global_addr: Option<Ipv6Cidr> = None;
-        self.interface.update_ip_addrs(|addrs| {
-            for addr in addrs.iter() {
-                if let IpCidr::Ipv6(cidr) = addr {
-                    if !cidr.address().is_unicast_link_local() && global_addr.is_none() {
-                        global_addr = Some(*cidr);
-                    }
-                }
-            }
+        // Read-only queries: `update_ip_addrs` flushes the neighbour cache
+        // unconditionally, and this runs on every poll.
+        let global_addr = self.interface.ip_addrs().iter().find_map(|addr| match addr {
+            IpCidr::Ipv6(cidr) if !cidr.address().is_unicast_link_local() => Some(*cidr),
+            _ => None,
         });
-
-        let mut gateway: Option<Ipv6Address> = None;
-        self.interface.routes_mut().update(|table| {
-            for route in table.iter() {
-                if let (IpCidr::Ipv6(cidr), IpAddress::Ipv6(via)) = (route.cidr, route.via_router) {
-                    if cidr.prefix_len() == 0 {
-                        gateway = Some(via);
-                        break;
-                    }
-                }
-            }
-        });
+        let gateway = self
+            .interface
+            .routes()
+            .get_default_ipv6_route()
+            .and_then(|route| match route.via_router {
+                IpAddress::Ipv6(addr) => Some(addr),
+                _ => None,
+            });
 
         match (global_addr, &mut self.ipv6_config) {
             (Some(addr), Some(cfg)) => {

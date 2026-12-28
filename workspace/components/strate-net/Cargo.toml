@@ -26,6 +26,7 @@ smoltcp = { git = "https://github.com/smoltcp-rs/smoltcp.git", default-features 
     "socket-tcp-reno",          # congestion control: smoltcp has none without it
     "socket-udp",
     "socket-icmp",
+    "auto-icmp-echo-reply",      # smoltcp answers incoming EchoRequest; manual replies duplicate
     "socket-dhcpv4",
     "socket-dns",
 ] }

@@ -251,7 +251,7 @@ impl NetworkStrate {
                 .into_bytes())
             }
             "stats" => {
-                let dev = crate::device::device_stats();
+                let dev = self.device.stats();
                 let mut established = 0usize;
                 let mut connecting = 0usize;
                 let mut closing = 0usize;
@@ -275,6 +275,11 @@ impl NetworkStrate {
                 let _ = writeln!(out, "rx_errors={}", dev.rx_errors);
                 let _ = writeln!(out, "tx_frames={}", dev.tx_frames);
                 let _ = writeln!(out, "tx_drops={}", dev.tx_drops);
+                let _ = writeln!(out, "nic_rx_frames={}", dev.nic_rx_frames);
+                let _ = writeln!(out, "nic_tx_frames={}", dev.nic_tx_frames);
+                let _ = writeln!(out, "nic_irqs={}", dev.nic_irqs);
+                let _ = writeln!(out, "nic_rx_dropped={}", dev.nic_rx_dropped);
+                let _ = writeln!(out, "nic_tx_dropped={}", dev.nic_tx_dropped);
                 let _ = writeln!(out, "tcp_listeners={}", self.tcp_listeners.len());
                 let _ = writeln!(out, "tcp_acceptors={}", self.tcp_acceptors.len());
                 let _ = writeln!(out, "tcp_connections={}", self.tcp_connections.len());

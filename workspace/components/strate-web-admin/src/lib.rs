@@ -59,6 +59,30 @@ pub fn json_escape(s: &str) -> String {
     out
 }
 
+/// Percent-decoded value of `key` in a URL query string. `None` when the key
+/// is absent or its value is not valid percent-encoded UTF-8.
+pub fn query_param(query: &str, key: &str) -> Option<String> {
+    let raw = query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(k, _)| *k == key)?
+        .1
+        .as_bytes();
+    let mut out = alloc::vec::Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' {
+            let hex = core::str::from_utf8(raw.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(raw[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -78,5 +102,15 @@ mod tests {
         assert_eq!(json_escape("a\nb\rc\td"), "a\\nb\\rc\\td");
         assert_eq!(json_escape("\u{0001}\u{007f}"), "\\u0001\\u007f");
         assert_eq!(json_escape("héllo"), "héllo");
+    }
+
+    #[test]
+    fn query_param_decodes_paths() {
+        let q = "path=%2Ftmp%2Fa%20%C3%A9&offset=4";
+        assert_eq!(query_param(q, "path").as_deref(), Some("/tmp/a é"));
+        assert_eq!(query_param(q, "offset").as_deref(), Some("4"));
+        assert_eq!(query_param(q, "pat"), None);
+        assert_eq!(query_param("path=%2", "path"), None);
+        assert_eq!(query_param("path=%ff", "path"), None);
     }
 }

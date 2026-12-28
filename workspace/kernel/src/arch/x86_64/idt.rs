@@ -884,6 +884,22 @@ pub fn register_nic_irq(irq: u8) {
     log::info!("NIC IRQ {} registered on vector {:#x}", irq, vector);
 }
 
+/// Register the NIC IRQ handler for a specific vector.
+///
+/// Used when MSI/MSI-X is active : the vector comes directly from
+/// `msi::probe_and_enable()` instead of being derived from the IRQ line.
+pub fn register_nic_irq_vector(vector: u8) {
+    lock_idt_storage();
+    unsafe {
+        let idt = &raw mut IDT_STORAGE.idt;
+        (&mut *idt)[vector]
+            .set_handler_fn(nic_handler)
+            .set_code_selector(KERNEL_CODE_SELECTOR);
+    }
+    unlock_idt_storage();
+    log::info!("NIC IRQ vector {:#x} registered", vector);
+}
+
 // =============================================
 // CPU Exception Handlers
 // =============================================
