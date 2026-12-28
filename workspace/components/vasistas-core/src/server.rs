@@ -85,14 +85,14 @@ use vasistas_protocol::{
     constants::{
         ERROR_BAD_FLAGS, ERROR_BAD_FORMAT, ERROR_BAD_LENGTH, ERROR_BAD_OBJECT, ERROR_BAD_STATE,
         ERROR_INTERNAL, ERROR_NO_CREDIT, ERROR_QUOTA, ERROR_UNSUPPORTED,
-        FRAME_DONE_PRESENT_SUBMITTED, MAX_MESSAGE_BYTES,
+        FRAME_DONE_PRESENT_SUBMITTED, LUCARNE_CLIENT_NAME, MAX_MESSAGE_BYTES,
     },
     Body, DecodeError, Header, Opcode, FEATURE_PRESENT_FEEDBACK, HEADER_LEN, IMPORT_OK,
     VERSION_MAJOR, VERSION_MINOR,
 };
 
 use crate::{
-    backend::Backend,
+    backend::{Backend, OutputModeError},
     core::{CommitOutcome, CoreError, DisplayCore},
     types::{BufferId, SessionId, SurfaceId},
     MAX_BUFFERS_PER_SESSION, MAX_BUFFERS_PER_SURFACE, MAX_SESSIONS, MAX_SURFACES_PER_SESSION,
@@ -158,6 +158,8 @@ struct PeerSlot {
     peer: PeerId,
     session: SessionId,
     pid: u32,
+/// True when the client-declared `HELLO` name matched the desktop shell.
+desktop: bool,
 }
 
 /// Dispatch layer over one [`DisplayCore`] and a fixed peer table.
@@ -268,6 +270,16 @@ impl<B: Backend> Server<B> {
             .map(|slot| slot.pid)
     }
 
+    /// True when `session` declared the desktop shell name in `HELLO`.
+    ///
+    /// `HELLO.name` is client-reported and unauthenticated: this is a protocol
+    /// scope check, not a security identity.
+    pub fn session_is_desktop(&self, session: SessionId) -> bool {
+        self.peer_slot_of_session(session)
+            .and_then(|slot| self.peers[slot])
+            .is_some_and(|slot| slot.desktop)
+    }
+
     /// Close the session of `peer` and clear its slot.
     ///
     /// Used by the adapter when a peer's transport is dead (client vanished or
@@ -340,6 +352,7 @@ impl<B: Backend> Server<B> {
                 major,
                 features,
                 pid,
+                name,
                 ..
             } => {
                 if header.object_id != 0 {
@@ -348,7 +361,7 @@ impl<B: Backend> Server<B> {
                 if major != VERSION_MAJOR {
                     return send_error(transport, 0, header.request_id, ERROR_UNSUPPORTED);
                 }
-                self.hello(peer, features, pid, &header, transport)
+                self.hello(peer, features, pid, name, &header, transport)
             }
             Body::Ping { cookie } => {
                 if header.object_id != 0 {
@@ -380,6 +393,7 @@ impl<B: Backend> Server<B> {
         peer: PeerId,
         features: u32,
         pid: u32,
+        name: &[u8],
         header: &Header,
         transport: &mut dyn Transport,
     ) -> Result<(), ServerError> {
@@ -397,7 +411,14 @@ impl<B: Backend> Server<B> {
             }
         };
         let negotiated = features & SUPPORTED_FEATURES;
-        self.peers[slot] = Some(PeerSlot { peer, session, pid });
+        // The HELLO name is client-reported and untrusted: it only gates the
+        // desktop-only output-mode request; it is not an authenticated identity.
+        self.peers[slot] = Some(PeerSlot {
+            peer,
+            session,
+            pid,
+            desktop: name == LUCARNE_CLIENT_NAME,
+        });
         self.peer_features[slot] = negotiated;
 
         send(
@@ -657,6 +678,26 @@ impl<B: Backend> Server<B> {
                     Err(error) => send_error(transport, object, request_id, core_code(error)),
                 }
             }
+            Body::SetOutputMode { width, height } => {
+                if object != 0 {
+                    return send_error(transport, 0, request_id, ERROR_BAD_OBJECT);
+                }
+                if !self.session_is_desktop(session) {
+                    return send_error(transport, 0, request_id, ERROR_BAD_STATE);
+                }
+                match self.core.backend_mut().set_output_mode(width, height) {
+                    Ok(()) => ack(transport, 0, request_id),
+                    Err(OutputModeError::Unsupported) => {
+                        send_error(transport, 0, request_id, ERROR_UNSUPPORTED)
+                    }
+                    Err(OutputModeError::Invalid) => {
+                        send_error(transport, 0, request_id, ERROR_BAD_LENGTH)
+                    }
+                    Err(OutputModeError::Internal) => {
+                        send_error(transport, 0, request_id, ERROR_INTERNAL)
+                    }
+                }
+            }
             Body::RequestWindowAction { action } => {
                 let surface = SurfaceId::from_raw(object);
                 match self.core.window_action(session, surface, action) {
@@ -885,6 +926,9 @@ mod tests {
         fail_present: bool,
         /// Last shape passed to `set_cursor_shape`, if any.
         cursor_shape: Option<u32>,
+        /// Result returned by `set_output_mode`; records the last request.
+        output_mode_result: Result<(), OutputModeError>,
+        output_mode: Option<(u32, u32)>,
     }
 
     impl FakeBackend {
@@ -896,6 +940,8 @@ mod tests {
                 frees: 0,
                 fail_present: false,
                 cursor_shape: None,
+                output_mode_result: Ok(()),
+                output_mode: None,
             }
         }
     }
@@ -937,6 +983,11 @@ mod tests {
 
         fn set_cursor_shape(&mut self, shape: u32) {
             self.cursor_shape = Some(shape);
+        }
+
+        fn set_output_mode(&mut self, width: u32, height: u32) -> Result<(), OutputModeError> {
+            self.output_mode = Some((width, height));
+            self.output_mode_result
         }
     }
 
@@ -1011,6 +1062,15 @@ mod tests {
     const HELLO_PID: u32 = 0x2A;
 
     fn hello(server: &mut Server<FakeBackend>, transport: &mut FakeTransport, peer: PeerId) {
+        hello_named(server, transport, peer, b"client");
+    }
+
+    fn hello_named(
+        server: &mut Server<FakeBackend>,
+        transport: &mut FakeTransport,
+        peer: PeerId,
+        name: &[u8],
+    ) {
         let message = frame(
             Opcode::HELLO,
             0,
@@ -1020,7 +1080,7 @@ mod tests {
                 minor: 0,
                 features: FEATURES_KNOWN,
                 pid: HELLO_PID,
-                name: b"client",
+                name,
                 path: b"/srv/vasistas",
             },
         );
@@ -2328,5 +2388,85 @@ mod tests {
             .handle(peer, &message, &mut transport)
             .expect("foreign");
         assert_eq!(error_code_of(&transport.messages[0]), ERROR_BAD_OBJECT);
+    }
+    #[test]
+    fn set_output_mode_is_desktop_only_and_maps_backend_errors() {
+        let mut server = Server::new(FakeBackend::new());
+        let mut transport = FakeTransport::default();
+        let peer = PeerId::new(20);
+        hello(&mut server, &mut transport, peer);
+
+        let request = |width, height| {
+            frame(
+                Opcode::SET_OUTPUT_MODE,
+                0,
+                7,
+                &Body::SetOutputMode { width, height },
+            )
+        };
+        server
+            .handle(peer, &request(1024, 768), &mut transport)
+            .expect("non-desktop request");
+        assert_eq!(
+            error_code_of(&transport.messages.pop().expect("error")),
+            ERROR_BAD_STATE
+        );
+        assert_eq!(server.backend().output_mode, None);
+
+        let mut desktop_transport = FakeTransport::default();
+        let desktop = PeerId::new(21);
+        hello_named(
+            &mut server,
+            &mut desktop_transport,
+            desktop,
+            LUCARNE_CLIENT_NAME,
+        );
+        let session = server.session_of(desktop).expect("desktop session");
+        assert!(server.session_is_desktop(session));
+
+        // Wrong object id is refused before reaching the backend.
+        let bad_object = frame(
+            Opcode::SET_OUTPUT_MODE,
+            9,
+            8,
+            &Body::SetOutputMode {
+                width: 1024,
+                height: 768,
+            },
+        );
+        server
+            .handle(desktop, &bad_object, &mut desktop_transport)
+            .expect("bad object");
+        assert_eq!(
+            error_code_of(&desktop_transport.messages.pop().expect("error")),
+            ERROR_BAD_OBJECT
+        );
+        assert_eq!(server.backend().output_mode, None);
+
+        server
+            .handle(desktop, &request(1024, 768), &mut desktop_transport)
+            .expect("desktop request");
+        let ack_message = desktop_transport.messages.pop().expect("ack");
+        let (header, body) = parse(&ack_message);
+        assert_eq!(header.opcode, Opcode::ACK.value());
+        assert_eq!(header.request_id, 7);
+        assert_eq!(body, Body::Ack { status: 0 });
+        assert_eq!(server.backend().output_mode, Some((1024, 768)));
+
+        for (backend_error, wire_code) in [
+            (OutputModeError::Unsupported, ERROR_UNSUPPORTED),
+            (OutputModeError::Invalid, ERROR_BAD_LENGTH),
+            (OutputModeError::Internal, ERROR_INTERNAL),
+        ] {
+            server.backend_mut().output_mode_result = Err(backend_error);
+            server
+                .handle(desktop, &request(800, 600), &mut desktop_transport)
+                .expect("error mapping");
+            assert_eq!(
+                error_code_of(&desktop_transport.messages.pop().expect("error")),
+                wire_code
+            );
+            assert_eq!(server.backend().output_mode, Some((800, 600)));
+        }
     }
 }

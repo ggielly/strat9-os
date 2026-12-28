@@ -138,7 +138,7 @@ const SNAPSHOT_MAX: usize = 4096;
 /// Size of one console-output chunk.
 const IO_CHUNK: usize = 512;
 /// Idle sleep between two polling rounds, in milliseconds.
-const IDLE_SLEEP_MS: u64 = 5;
+const IDLE_SLEEP_MS: u64 = 10;
 /// Bound on consecutive retryable errors before a read/write gives up.
 const MAX_RETRIES: u32 = 4096;
 

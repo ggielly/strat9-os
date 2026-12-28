@@ -468,41 +468,28 @@ impl DisplayScreen for HeapScreen {
     }
 }
 
-/// Adapter backed by a single physical framebuffer (UEFI bootloader or VirtIO).
+/// Adapter backed by the global framebuffer (UEFI bootloader or VirtIO).
 pub struct SimpleDisplayAdapter {
-    /// Physical framebuffer info.
-    fb_virt: usize,
-    fb_width: u32,
-    fb_height: u32,
-    fb_stride: u32,
-    fb_bpp: u8,
     /// Number of displays (1 for simple adapter).
     display_count: usize,
 }
 
 impl SimpleDisplayAdapter {
     /// Create from an existing framebuffer.
-    pub fn new(virt: usize, width: u32, height: u32, stride: u32, bpp: u8) -> Self {
-        Self {
-            fb_virt: virt,
-            fb_width: width,
-            fb_height: height,
-            fb_stride: stride,
-            fb_bpp: bpp,
-            display_count: 1,
-        }
+    pub fn new(
+        _virt: usize,
+        _width: u32,
+        _height: u32,
+        _stride: u32,
+        _bpp: u8,
+    ) -> Self {
+        Self { display_count: 1 }
     }
 
     /// Create from the global Framebuffer if available.
     pub fn from_framebuffer() -> Option<Self> {
-        let info = super::framebuffer::Framebuffer::info()?;
-        Some(Self::new(
-            info.base_virt,
-            info.width,
-            info.height,
-            info.stride,
-            info.format.bits_per_pixel,
-        ))
+        super::framebuffer::Framebuffer::info()?;
+        Some(Self { display_count: 1 })
     }
 }
 
@@ -515,7 +502,9 @@ impl GraphicsAdapter for SimpleDisplayAdapter {
 
     fn display_size(&self, display_id: usize) -> (u32, u32) {
         if display_id < self.display_count {
-            (self.fb_width, self.fb_height)
+            super::framebuffer::Framebuffer::info()
+                .map(|i| (i.width, i.height))
+                .unwrap_or((0, 0))
         } else {
             (0, 0)
         }
@@ -525,18 +514,26 @@ impl GraphicsAdapter for SimpleDisplayAdapter {
         let format = super::framebuffer::Framebuffer::info()
             .map(|i| i.format)
             .unwrap_or_default();
-        HeapScreen::new_with_format(width, height, self.fb_bpp, format)
+        HeapScreen::new_with_format(width, height, format.bits_per_pixel, format)
     }
 
     fn update_plane(&self, display_id: usize, screen: &HeapScreen, damage: Damage) {
         if display_id >= self.display_count {
             return;
         }
-        if self.fb_virt == 0 {
+        let Some(fb) = super::framebuffer::Framebuffer::info() else {
+            return;
+        };
+        let fb_virt = fb.base_virt;
+        let fb_width = fb.width;
+        let fb_height = fb.height;
+        let fb_stride = fb.stride;
+        let fb_bpp = fb.format.bits_per_pixel;
+        if fb_virt == 0 {
             return;
         }
 
-        let bpp_bytes = self.fb_bpp as usize / 8;
+        let bpp_bytes = fb_bpp as usize / 8;
         if bpp_bytes != 3 && bpp_bytes != 4 {
             return;
         }
@@ -554,9 +551,9 @@ impl GraphicsAdapter for SimpleDisplayAdapter {
                     .unwrap_or(false);
                 crate::serial_println!(
                     "[plane] fb={:#x} bpp={} stride={} dmg=({},{},{},{}) src={:?} gpu={} ext={}",
-                    self.fb_virt,
-                    self.fb_bpp,
-                    self.fb_stride,
+                    fb_virt,
+                    fb_bpp,
+                    fb_stride,
                     damage.x,
                     damage.y,
                     damage.width,
@@ -573,18 +570,18 @@ impl GraphicsAdapter for SimpleDisplayAdapter {
         // past the framebuffer stride/height.
         let d = damage
             .clip(screen.width(), screen.height())
-            .clip(self.fb_width, self.fb_height);
+            .clip(fb_width, fb_height);
         if !d.is_valid() {
             return;
         }
-        if (self.fb_stride as usize) < (self.fb_width as usize).saturating_mul(bpp_bytes) {
+        if (fb_stride as usize) < (fb_width as usize).saturating_mul(bpp_bytes) {
             return;
         }
 
         // Frame-backed surface: copy only the damaged rows, page-aware.
         screen.copy_rows_to(
-            self.fb_virt as *mut u8,
-            self.fb_stride as usize,
+            fb_virt as *mut u8,
+            fb_stride as usize,
             d,
             bpp_bytes,
         );
@@ -603,8 +600,8 @@ impl GraphicsAdapter for SimpleDisplayAdapter {
                         // the framebuffer bounds above.
                         let _ = unsafe {
                             gpu.present_from_linear(
-                                self.fb_virt as *const u8,
-                                self.fb_stride,
+                                fb_virt as *const u8,
+                                fb_stride,
                                 d.x,
                                 d.y,
                                 d.width,

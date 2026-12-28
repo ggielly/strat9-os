@@ -38,6 +38,7 @@ pub mod columns;
 pub mod editor;
 pub mod geom;
 pub mod image;
+pub mod modes;
 pub mod path;
 pub mod procfs;
 pub mod resize;

@@ -34,6 +34,7 @@ impl Opcode {
     pub const SET_CURSOR_SHAPE: Opcode = Opcode(0x0014);
     pub const REQUEST_RESIZE: Opcode = Opcode(0x0015);
     pub const SET_GEOMETRY: Opcode = Opcode(0x0016);
+    pub const SET_OUTPUT_MODE: Opcode = Opcode(0x0017);
     pub const ALLOC_BUFFER: Opcode = Opcode(0x0020);
     pub const IMPORT_RESULT: Opcode = Opcode(0x0021);
     pub const DESTROY_BUFFER: Opcode = Opcode(0x0022);

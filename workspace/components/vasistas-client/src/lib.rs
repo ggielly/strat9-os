@@ -368,6 +368,16 @@ impl Client {
     /// Returns `None` on any failure or when `timeout_ns` expires; the caller
     /// is expected to retry. Every partially created port is closed first.
     pub fn connect(server_path: &[u8], timeout_ns: u64) -> Option<Self> {
+        Self::connect_named(server_path, b"vasistas-demo", timeout_ns)
+    }
+
+    /// Connect like [`Client::connect`] with an explicit client-reported
+    /// `HELLO` name. The name is unauthenticated metadata; the compositor uses
+    /// it to scope the desktop-only output-mode request.
+    pub fn connect_named(server_path: &[u8], name: &[u8], timeout_ns: u64) -> Option<Self> {
+        if name.len() > vasistas_protocol::MAX_NAME {
+            return None;
+        }
         let event = match call::ipc_create_port(0) {
             Ok(event) => event,
             Err(error) => {
@@ -420,7 +430,7 @@ impl Client {
                 minor: vasistas_protocol::VERSION_MINOR,
                 features: FEATURE_PRESENT_FEEDBACK,
                 pid,
-                name: b"vasistas-demo",
+                name: name,
                 path: bound_path,
             },
         );
@@ -801,6 +811,52 @@ impl Client {
         }
         Self::debug(b"vasistas-client: set_geometry no geometry");
         None
+    }
+
+    /// Ask the compositor to switch the output to `width` x `height`.
+    ///
+    /// Only the desktop shell session is accepted. Returns `Ok(())` on `ACK`,
+    /// or `Err(code)` with the server wire `ERROR` code (for example
+    /// `ERROR_UNSUPPORTED` when the display adapter cannot change modes).
+    pub fn set_output_mode(&mut self, width: u32, height: u32) -> Result<(), u32> {
+        let Some(request) = self.request(
+            Opcode::SET_OUTPUT_MODE,
+            0,
+            &Body::SetOutputMode { width, height },
+        ) else {
+            Self::debug(b"vasistas-client: set_output_mode send failed");
+            return Err(vasistas_protocol::ERROR_INTERNAL);
+        };
+        let deadline = now_ns().saturating_add(REQUEST_TIMEOUT_NS);
+        for _ in 0..MATCH_TRIES {
+            let now = now_ns();
+            if now >= deadline {
+                Self::debug(b"vasistas-client: set_output_mode timeout");
+                return Err(vasistas_protocol::ERROR_INTERNAL);
+            }
+            let Some((header, event)) = self.frame(deadline - now) else {
+                return Err(vasistas_protocol::ERROR_INTERNAL);
+            };
+            match event {
+                Event::Ack {
+                    status,
+                    request_id,
+                } if request_id == request => {
+                    if status == 0 {
+                        return Ok(());
+                    }
+                    Self::debug(b"vasistas-client: set_output_mode rejected");
+                    return Err(vasistas_protocol::ERROR_INTERNAL);
+                }
+                Event::Error { code, .. } if header.request_id == request => {
+                    Self::debug(b"vasistas-client: set_output_mode rejected");
+                    return Err(code);
+                }
+                _ => {}
+            }
+        }
+        Self::debug(b"vasistas-client: set_output_mode no ack");
+        Err(vasistas_protocol::ERROR_INTERNAL)
     }
 
     /// Send `REQUEST_WINDOW_ACTION` for `surface` and wait for its `ACK`.
@@ -1500,6 +1556,29 @@ mod tests {
         assert_eq!(
             Body::decode(header.opcode, header.object_id, body).unwrap(),
             Body::ImportResult { status: IMPORT_OK }
+        );
+    }
+    #[test]
+    fn set_output_mode_frame_roundtrips() {
+        let message = frame(
+            Opcode::SET_OUTPUT_MODE,
+            0,
+            5,
+            &Body::SetOutputMode {
+                width: 1280,
+                height: 720,
+            },
+        );
+        let (header, body) = Header::decode_message(&message).unwrap();
+        assert_eq!(header.opcode, Opcode::SET_OUTPUT_MODE.value());
+        assert_eq!(header.object_id, 0);
+        assert_eq!(header.request_id, 5);
+        assert_eq!(
+            Body::decode(header.opcode, header.object_id, body).unwrap(),
+            Body::SetOutputMode {
+                width: 1280,
+                height: 720,
+            }
         );
     }
 

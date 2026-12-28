@@ -45,7 +45,7 @@ pub mod core;
 pub mod server;
 pub mod types;
 
-pub use backend::{Backend, Layer, RegionHandle};
+pub use backend::{Backend, Layer, OutputModeError, RegionHandle};
 pub use core::{CommitOutcome, CoreError, CoreStats, DisplayCore};
 pub use server::{PeerId, Server, ServerError, Transport};
 pub use types::{

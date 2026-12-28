@@ -45,6 +45,7 @@
 
 use crate::{
     hardware::video::{
+        framebuffer::{validate_mode, FramebufferSource, SUPPORTED_MODES},
         graphics_adapter::{
             get_adapter_for_display, total_display_count, Damage, DisplayScreen, HeapScreen,
             SimpleDisplayAdapter,
@@ -62,6 +63,11 @@ use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_HANDLES: usize = 64;
+
+/// Registered display scheme, so the kernel poll task can swap its screen.
+static DISPLAY_SCHEME: RwLock<Option<Arc<DisplayScheme>>> = RwLock::new(None);
+/// Serializes runtime mode changes.
+static DISPLAY_MODE_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 
 /// Maximum rectangles a single damage message may carry.
 const DMG_MAX_RECTS: usize = 1024;
@@ -122,17 +128,21 @@ fn fb_ops() -> crate::framebuffer::FramebufferOps {
 enum Handle {
     Root,
     Info,
-    /// Per-display screen: (global_display_id, offscreen buffer, writable).
+    /// Per-display screen: (global_display_id, writable).
     ///
-    /// `writable` records whether this handle participates in display
-    /// ownership: a writable handle hands the framebuffer from the kernel to
-    /// the display strate, and the matching close hands it back.
-    Screen(u32, Arc<RwLock<HeapScreen>>, bool),
+    /// The screen is always resolved from the scheme registry so an existing
+    /// display fd follows a runtime mode change. `writable` records whether
+    /// this handle participates in display ownership: a writable handle hands
+    /// the framebuffer from the kernel to the display strate, and the matching
+    /// close hands it back.
+    Screen(u32, bool),
     /// Stable screenshot copy of a display's surface (raw native pixels),
     /// captured once at open time.
     Snapshot(Option<Arc<Vec<u8>>>),
     Damage,
     Clear,
+    Modes,
+    Mode,
 }
 
 pub struct DisplayScheme {
@@ -242,6 +252,13 @@ impl Scheme for DisplayScheme {
             Handle::Damage
         } else if path == "clear" {
             Handle::Clear
+        } else if path == "modes" {
+            Handle::Modes
+        } else if path == "mode" {
+            if !Self::caller_owns_display() {
+                return Err(SyscallError::PermissionDenied);
+            }
+            Handle::Mode
         } else if path == "snapshot" {
             if !Self::caller_owns_display() {
                 return Err(SyscallError::PermissionDenied);
@@ -262,10 +279,10 @@ impl Scheme for DisplayScheme {
                 .ok_or(SyscallError::NotFound)?;
             Handle::Snapshot(Some(Self::snapshot_screen(&screen)))
         } else if let Some(display_id) = Self::parse_display_path(path) {
-            let screen = self
-                .get_or_create_screen(display_id)
-                .ok_or(SyscallError::NotFound)?;
-            Handle::Screen(display_id, screen, flags.contains(OpenFlags::WRITE))
+            if self.get_or_create_screen(display_id).is_none() {
+                return Err(SyscallError::NotFound);
+            }
+            Handle::Screen(display_id, flags.contains(OpenFlags::WRITE))
         } else {
             return Err(SyscallError::NotFound);
         };
@@ -274,7 +291,7 @@ impl Scheme for DisplayScheme {
         // kernel boot console to the userspace display strate. Only one such
         // handle may exist at a time: refuse the open (and keep the handle out
         // of the table) while an owner is already present.
-        if let Handle::Screen(_, _, true) = &handle {
+        if let Handle::Screen(_, true) = &handle {
             let pid = crate::process::current_task_clone()
                 .map(|t| t.pid)
                 .unwrap_or(0);
@@ -286,7 +303,7 @@ impl Scheme for DisplayScheme {
         {
             let mut handles = self.handles.write();
             if handles.len() >= MAX_HANDLES {
-                if let Handle::Screen(_, _, true) = &handle {
+                if let Handle::Screen(_, true) = &handle {
                     crate::vasistas_state::release_vasistas();
                 }
                 return Err(SyscallError::OutOfMemory);
@@ -300,6 +317,8 @@ impl Scheme for DisplayScheme {
             Handle::Screen(..) => FileFlags::DEVICE | FileFlags::CHUNK_WRITE,
             Handle::Snapshot(..) => FileFlags::DEVICE | FileFlags::CHUNK_READ,
             Handle::Damage | Handle::Clear => FileFlags::DEVICE | FileFlags::CHUNK_WRITE,
+            Handle::Modes => FileFlags::DEVICE | FileFlags::CHUNK_READ,
+            Handle::Mode => FileFlags::DEVICE | FileFlags::CHUNK_WRITE,
         };
 
         Ok(OpenResult {
@@ -325,6 +344,8 @@ impl Scheme for DisplayScheme {
                 }
                 out.push_str("damage\n");
                 out.push_str("clear\n");
+                out.push_str("modes\n");
+                out.push_str("mode\n");
                 let b = out.as_bytes();
                 let start = offset as usize;
                 if start >= b.len() {
@@ -375,7 +396,7 @@ impl Scheme for DisplayScheme {
                 buf[..n].copy_from_slice(&b[start..start + n]);
                 Ok(n)
             }
-            Handle::Screen(_display_id, screen, writable) => {
+            Handle::Screen(display_id, writable) => {
                 // A display surface is a pixel device, not a byte stream.
                 // `cat /dev/vasistas/0.0` would otherwise dump megabytes of
                 // binary (including XOFF/escape bytes) into the console and
@@ -384,6 +405,12 @@ impl Scheme for DisplayScheme {
                 if !*writable {
                     return Err(SyscallError::PermissionDenied);
                 }
+                let screen = self
+                    .screens
+                    .read()
+                    .get(display_id)
+                    .cloned()
+                    .ok_or(SyscallError::NotFound)?;
                 let scr = screen.read();
                 Ok(scr.read_into(offset as usize, buf))
             }
@@ -397,7 +424,24 @@ impl Scheme for DisplayScheme {
                 buf[..n].copy_from_slice(&data[start..start + n]);
                 Ok(n)
             }
-            Handle::Damage | Handle::Clear => Err(SyscallError::PermissionDenied),
+            Handle::Modes => {
+                let (w, h) = Framebuffer::info()
+                    .map(|i| (i.width, i.height))
+                    .unwrap_or((0, 0));
+                let mut out = format!("current={}x{}\n", w, h);
+                for (mw, mh) in SUPPORTED_MODES {
+                    out.push_str(&format!("{}x{}\n", mw, mh));
+                }
+                let b = out.as_bytes();
+                let start = offset as usize;
+                if start >= b.len() {
+                    return Ok(0);
+                }
+                let n = core::cmp::min(b.len() - start, buf.len());
+                buf[..n].copy_from_slice(&b[start..start + n]);
+                Ok(n)
+            }
+            Handle::Damage | Handle::Clear | Handle::Mode => Err(SyscallError::PermissionDenied),
         }
     }
 
@@ -406,13 +450,39 @@ impl Scheme for DisplayScheme {
         let handle = h.get(&fid).ok_or(SyscallError::BadHandle)?;
 
         match handle {
-            Handle::Root | Handle::Info | Handle::Snapshot(..) => {
+            Handle::Root | Handle::Info | Handle::Snapshot(..) | Handle::Modes => {
                 Err(SyscallError::PermissionDenied)
             }
-            Handle::Screen(_display_id, screen, writable) => {
+            Handle::Mode => {
+                if !Self::caller_owns_display() {
+                    return Err(SyscallError::PermissionDenied);
+                }
+                let Ok(text) = core::str::from_utf8(buf) else {
+                    return Err(SyscallError::InvalidArgument);
+                };
+                let Some((width, height)) = parse_mode_request(text) else {
+                    return Err(SyscallError::InvalidArgument);
+                };
+                if validate_mode(width, height).is_err() {
+                    return Err(SyscallError::InvalidArgument);
+                }
+                match set_display_mode(width, height) {
+                    Ok(()) => Ok(buf.len()),
+                    Err("unsupported") => Err(SyscallError::NotSupported),
+                    Err("out of memory") => Err(SyscallError::OutOfMemory),
+                    Err(_) => Err(SyscallError::InvalidArgument),
+                }
+            }
+            Handle::Screen(display_id, writable) => {
                 if !*writable {
                     return Err(SyscallError::PermissionDenied);
                 }
+                let screen = self
+                    .screens
+                    .read()
+                    .get(display_id)
+                    .cloned()
+                    .ok_or(SyscallError::NotFound)?;
                 // Write pixel data to offscreen buffer.
                 //
                 // Wire format v2:
@@ -705,7 +775,7 @@ impl Scheme for DisplayScheme {
         // gone, drop its cached surface too: the next owner allocates a fresh,
         // zeroed `HeapScreen`, so stale mappings of the old frames cannot write
         // into the live screen.
-        if let Some(Handle::Screen(display_id, _, true)) = removed {
+        if let Some(Handle::Screen(display_id, true)) = removed {
             crate::vasistas_state::release_vasistas();
             if !crate::vasistas_state::vasistas_owned() {
                 self.screens.write().remove(&display_id);
@@ -721,12 +791,15 @@ impl Scheme for DisplayScheme {
     /// never torn down while the system runs).
     fn mmap_frames(&self, fid: u64) -> Option<MmapFrames> {
         let handles = self.handles.read();
-        let Handle::Screen(_, screen, writable) = handles.get(&fid)? else {
+        let Handle::Screen(display_id, writable) = handles.get(&fid)? else {
             return None;
         };
         if !*writable {
             return None;
         }
+        let display_id = *display_id;
+        drop(handles);
+        let screen = self.screens.read().get(&display_id).cloned()?;
         let scr = screen.read();
         Some(MmapFrames {
             frames: scr.frames(),
@@ -761,7 +834,7 @@ impl Scheme for DisplayScheme {
                 DEV_CHAR_FS,
                 1,
             ),
-            Handle::Screen(did, _, _) => finalize_pseudo_stat(
+            Handle::Screen(did, _) => finalize_pseudo_stat(
                 FileStat {
                     st_ino: 2 + *did as u64,
                     st_mode: 0o0100666,
@@ -808,6 +881,28 @@ impl Scheme for DisplayScheme {
                 DEV_CHAR_FS,
                 0x101,
             ),
+            Handle::Modes => finalize_pseudo_stat(
+                FileStat {
+                    st_ino: 0x103,
+                    st_mode: 0o0100444,
+                    st_nlink: 1,
+                    st_size: 0,
+                    ..FileStat::zeroed()
+                },
+                DEV_CHAR_FS,
+                0x103,
+            ),
+            Handle::Mode => finalize_pseudo_stat(
+                FileStat {
+                    st_ino: 0x104,
+                    st_mode: 0o0100222,
+                    st_nlink: 1,
+                    st_size: 0,
+                    ..FileStat::zeroed()
+                },
+                DEV_CHAR_FS,
+                0x104,
+            ),
         })
     }
 
@@ -849,9 +944,97 @@ impl Scheme for DisplayScheme {
             file_type: DT_CHR,
             name: String::from("clear"),
         });
+        entries.push(DirEntry {
+            ino: 0x103,
+            file_type: DT_CHR,
+            name: String::from("modes"),
+        });
+        entries.push(DirEntry {
+            ino: 0x104,
+            file_type: DT_CHR,
+            name: String::from("mode"),
+        });
 
         Ok(entries)
     }
+}
+
+/// Parse an ASCII `WxH` / `WXH` mode request (syntax only).
+pub fn parse_mode_request(text: &str) -> Option<(u32, u32)> {
+    let s = text.trim_matches(|c: char| c.is_ascii_whitespace());
+    let bytes = s.as_bytes();
+    let mut sep = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'x' || b == b'X' {
+            if sep.is_some() {
+                return None;
+            }
+            sep = Some(i);
+        } else if !b.is_ascii_digit() {
+            return None;
+        }
+    }
+    let sep = sep?;
+    if sep == 0 || sep + 1 >= bytes.len() {
+        return None;
+    }
+    let parse_digits = |digits: &[u8]| -> Option<u32> {
+        let mut value = 0u32;
+        for &b in digits {
+            value = value.checked_mul(10)?.checked_add((b - b'0') as u32)?;
+        }
+        Some(value)
+    };
+    let width = parse_digits(&bytes[..sep])?;
+    let height = parse_digits(&bytes[sep + 1..])?;
+    Some((width, height))
+}
+
+/// Apply a runtime display mode change to the framebuffer and display scheme.
+pub fn set_display_mode(width: u32, height: u32) -> Result<(), &'static str> {
+    let _guard = crate::sync::lock_mutex(&DISPLAY_MODE_LOCK);
+    let info = Framebuffer::info().ok_or("framebuffer unavailable")?;
+    validate_mode(width, height)?;
+    if info.source != FramebufferSource::VirtioGpu {
+        return Err("unsupported");
+    }
+    if info.width == width && info.height == height {
+        return Ok(());
+    }
+
+    let new_screen = {
+        let scheme = DISPLAY_SCHEME.read().clone();
+        match scheme {
+            Some(scheme) => {
+                let format = info.format;
+                let bpx = format.bits_per_pixel as usize / 8;
+                if bpx == 0 {
+                    return Err("unsupported");
+                }
+                let expected = (width as usize)
+                    .checked_mul(bpx)
+                    .and_then(|size| size.checked_mul(height as usize))
+                    .ok_or("invalid mode")?;
+                let screen = Arc::new(RwLock::new(HeapScreen::new_with_format(
+                    width,
+                    height,
+                    format.bits_per_pixel,
+                    format,
+                )));
+                if screen.read().size() != expected {
+                    return Err("out of memory");
+                }
+                Some((scheme, screen))
+            }
+            None => None,
+        }
+    };
+
+    Framebuffer::set_mode(width, height)?;
+    if let Some((scheme, screen)) = new_screen {
+        scheme.screens.write().insert(0, screen);
+    }
+    Ok(())
 }
 
 /// Register the display scheme at `/dev/vasistas/`.
@@ -882,8 +1065,9 @@ pub fn register_vasistas_scheme() -> Result<(), SyscallError> {
     }
 
     let scheme = Arc::new(DisplayScheme::new());
-    crate::vfs::scheme_router::register_scheme("vasistas", scheme)?;
+    crate::vfs::scheme_router::register_scheme("vasistas", scheme.clone())?;
     crate::vfs::scheme_router::mount_scheme("vasistas", "/dev/vasistas")?;
+    *DISPLAY_SCHEME.write() = Some(scheme);
     log::info!(
         "[vasistas] Scheme at /dev/vasistas/ ({} display(s))",
         total_display_count()
@@ -895,7 +1079,7 @@ use super::graphics_adapter;
 
 #[cfg(test)]
 mod tests {
-    use super::damage_header;
+    use super::{damage_header, parse_mode_request};
     use crate::syscall::error::SyscallError;
 
     fn v3(flags: u16, count: u16, rects: usize) -> alloc::vec::Vec<u8> {
@@ -955,5 +1139,23 @@ mod tests {
             damage_header(b"DMG1____"),
             Err(SyscallError::InvalidArgument)
         );
+    }
+
+    #[test]
+    fn mode_request_parses_ascii_pairs() {
+        assert_eq!(parse_mode_request("1024x768"), Some((1024, 768)));
+        assert_eq!(parse_mode_request(" 640X480\n"), Some((640, 480)));
+    }
+
+    #[test]
+    fn mode_request_rejects_malformed_and_overflow() {
+        assert_eq!(parse_mode_request(""), None);
+        assert_eq!(parse_mode_request("1024"), None);
+        assert_eq!(parse_mode_request("x768"), None);
+        assert_eq!(parse_mode_request("1024x"), None);
+        assert_eq!(parse_mode_request("1024x768x1"), None);
+        assert_eq!(parse_mode_request("+1024x768"), None);
+        assert_eq!(parse_mode_request("1024 x 768"), None);
+        assert_eq!(parse_mode_request("99999999999999999999x1"), None);
     }
 }

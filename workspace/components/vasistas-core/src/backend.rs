@@ -59,6 +59,17 @@ pub struct Layer {
     pub y: u32,
 }
 
+/// Failure of a backend output-mode request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputModeError {
+    /// The mode is not one of the modes the display can switch to.
+    Unsupported,
+    /// The requested dimensions are invalid for the output.
+    Invalid,
+    /// The backend failed for another reason.
+    Internal,
+}
+
 /// Allocation and presentation operations the core delegates to.
 ///
 /// Implementations may fail allocation; the error is surfaced as
@@ -102,4 +113,12 @@ pub trait Backend {
     /// cursor may ignore it. The default keeps existing backends source- and
     /// behavior-compatible.
     fn set_cursor_shape(&mut self, _shape: u32) {}
+
+    /// Switch the output to `width` x `height`.
+    ///
+    /// The default rejects the request: only a backend that owns the display
+    /// and can validate the mode list implements it.
+    fn set_output_mode(&mut self, _width: u32, _height: u32) -> Result<(), OutputModeError> {
+        Err(OutputModeError::Unsupported)
+    }
 }

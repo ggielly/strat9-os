@@ -134,9 +134,9 @@ pub extern "C" fn serial_task_main() -> ! {
         if did_work {
             crate::process::yield_task();
         } else {
-            // No queued bytes: sleep until the next tick instead of polling
+            // No queued bytes: sleep 10 ms instead of polling
             // the TX queue continuously.
-            crate::process::sleep_current_task_ticks(1);
+            crate::process::sleep_current_task_ticks(crate::arch::timer::TIMER_HZ / 100);
         }
     }
 }

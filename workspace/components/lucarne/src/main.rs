@@ -50,6 +50,7 @@ use terminal_core::TerminalCore;
 use vasistas_client::{Buffer, Client, Event};
 use vasistas_protocol::{
     Rect, CURSOR_SHAPE_DEFAULT, INPUT_EVENT_KEY, INPUT_EVENT_POINTER_AXIS,
+    LUCARNE_CLIENT_NAME,
     INPUT_EVENT_POINTER_BUTTON, INPUT_EVENT_POINTER_MOTION, INPUT_FLAG_ABSOLUTE,
 };
 
@@ -359,12 +360,164 @@ fn cursor_rect(term: &TerminalCore, origin: (u32, u32)) -> Rect {
     }
 }
 
+struct SurfacePair {
+    surface: u64,
+    width: u32,
+    height: u32,
+    front: Buffer,
+    back: Buffer,
+}
+
+fn build_surface_pair(client: &mut Client, out_w: u32, out_h: u32) -> Option<SurfacePair> {
+    let (mut width, mut height) = surface_size(out_w, out_h);
+    let mut surface = create_surface(client, width, height)?;
+    logf(format_args!("[lucarne] surface id {} created\n", surface));
+    let mut pair = alloc_pair(client, surface, width, height);
+    if pair.is_none() {
+        logf(format_args!(
+            "[lucarne] alloc_buffer failed at {}x{}, retrying at half output\n",
+            width, height
+        ));
+        let half_w = (out_w / 2).clamp(MIN_W, MAX_SURFACE_DIM);
+        let half_h = (out_h / 2).clamp(MIN_H, MAX_SURFACE_DIM);
+        if half_w < width && half_h < height {
+            client.destroy_surface(surface);
+            surface = create_surface(client, half_w, half_h)?;
+            logf(format_args!(
+                "[lucarne] surface id {} recreated at {}x{}\n",
+                surface, half_w, half_h
+            ));
+            width = half_w;
+            height = half_h;
+            pair = alloc_pair(client, surface, width, height);
+        }
+    }
+    let (front, back) = pair?;
+    Some(SurfacePair {
+        surface,
+        width,
+        height,
+        front,
+        back,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_output_geometry(
+    client: &mut Client,
+    surface: &mut u64,
+    stage: &mut Stage,
+    surf_w: &mut u32,
+    surf_h: &mut u32,
+    applied_output: &mut (u32, u32),
+    screen: &mut Screen,
+    term: &TerminalCore,
+    clock: Option<&str>,
+    cursor_on: bool,
+    pointer: &mut (i32, i32),
+) -> bool {
+    let Some(output) = client.output() else {
+        return false;
+    };
+    if output.width == 0 || output.height == 0 {
+        return false;
+    }
+    let output_size = (output.width, output.height);
+    if output_size == *applied_output {
+        return false;
+    }
+    let (new_w, new_h) = surface_size(output.width, output.height);
+    if new_w == *surf_w && new_h == *surf_h {
+        *applied_output = output_size;
+        return false;
+    }
+    logf(format_args!(
+        "[lucarne] output changed to {}x{}, rebuilding surface\n",
+        output.width, output.height
+    ));
+    let old_surface = *surface;
+    let mut destroyed = false;
+    for _ in 0..100 {
+        if client.destroy_surface(old_surface) {
+            destroyed = true;
+            break;
+        }
+        sleep_ms(10);
+    }
+    if !destroyed {
+        log(b"[lucarne] old surface destroy failed on output change\n");
+        return false;
+    }
+    let Some(built) = build_surface_pair(client, output.width, output.height) else {
+        fatal(b"[lucarne] rebuild surface pair failed, giving up\n");
+    };
+    let SurfacePair {
+        surface: new_surface,
+        width,
+        height,
+        front,
+        back,
+    } = built;
+    *surface = new_surface;
+    *surf_w = width;
+    *surf_h = height;
+    match screen {
+        Screen::Login(login) => login.resize(width, height),
+        Screen::Desktop(desktop) => {
+            let _ = desktop.resize(width, height);
+        }
+    }
+    pointer.0 = pointer.0.clamp(0, width.saturating_sub(1) as i32);
+    pointer.1 = pointer.1.clamp(0, height.saturating_sub(1) as i32);
+    let mut serial = 0u64;
+    if let Some((geometry_serial, _, _, _, _)) = client.set_geometry(new_surface, 0, 0, width, height) {
+        serial = geometry_serial;
+    } else {
+        log(b"[lucarne] set_geometry failed after output change\n");
+    }
+    let (mut front, mut back) = (front, back);
+    paint_both(&mut front, &mut back, screen, term, cursor_on, clock);
+    let mut commit_id = 1u64;
+    match client.commit(new_surface, front.id, &[], true, serial, commit_id) {
+        Some(result) => {
+            if let Some(frame) = result.frame {
+                serial = frame.serial;
+            }
+        }
+        None => {
+            log(b"[lucarne] first commit after output change rejected\n");
+            commit_id = 2;
+            match client.commit(new_surface, front.id, &[], true, serial, commit_id) {
+                Some(result) => {
+                    if let Some(frame) = result.frame {
+                        serial = frame.serial;
+                    }
+                }
+                None => log(b"[lucarne] second commit after output change rejected\n"),
+            }
+        }
+    }
+    *stage = Stage {
+        front,
+        back,
+        serial,
+        commit_id,
+        stale: false,
+    };
+    *applied_output = output_size;
+    logf(format_args!(
+        "[lucarne] surface rebuilt at {}x{}\n",
+        width, height
+    ));
+    true
+}
+
 #[cfg(not(test))]
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     log(b"[lucarne] waiting for /srv/vasistas\n");
     let mut client = loop {
-        match Client::connect(b"/srv/vasistas", CONNECT_TIMEOUT_NS) {
+        match Client::connect_named(b"/srv/vasistas", LUCARNE_CLIENT_NAME, CONNECT_TIMEOUT_NS) {
             Some(client) => break client,
             None => sleep_ms(CONNECT_RETRY_MS),
         }
@@ -397,59 +550,24 @@ pub extern "C" fn _start() -> ! {
     }
     let out_w = output.width;
     let out_h = output.height;
-
-    let (mut surf_w, mut surf_h) = surface_size(out_w, out_h);
     logf(format_args!(
         "[lucarne] output {}x{} stride {}\n",
         out_w,
         out_h,
         out_w * 4
     ));
-    if surf_w == out_w && surf_h == out_h {
-        logf(format_args!(
-            "[lucarne] surface {}x{} (full output {}x{})\n",
-            surf_w, surf_h, out_w, out_h
-        ));
-    } else {
-        logf(format_args!(
-            "[lucarne] surface {}x{} (clamped to {}x{})\n",
-            surf_w, surf_h, surf_w, surf_h
-        ));
-    }
-
-    let mut surface = match create_surface(&mut client, surf_w, surf_h) {
-        Some(surface) => surface,
-        None => fatal(b"[lucarne] create_surface failed\n"),
-    };
-    logf(format_args!("[lucarne] surface id {} created\n", surface));
-
-    let mut pair = alloc_pair(&mut client, surface, surf_w, surf_h);
-    if pair.is_none() {
-        logf(format_args!(
-            "[lucarne] alloc_buffer failed at {}x{}, retrying at half output\n",
-            surf_w, surf_h
-        ));
-        let half_w = (out_w / 2).clamp(MIN_W, MAX_SURFACE_DIM);
-        let half_h = (out_h / 2).clamp(MIN_H, MAX_SURFACE_DIM);
-        if half_w < surf_w && half_h < surf_h {
-            client.destroy_surface(surface);
-            surface = match create_surface(&mut client, half_w, half_h) {
-                Some(surface) => surface,
-                None => fatal(b"[lucarne] create_surface failed\n"),
-            };
-            logf(format_args!(
-                "[lucarne] surface id {} recreated at {}x{}\n",
-                surface, half_w, half_h
-            ));
-            surf_w = half_w;
-            surf_h = half_h;
-            pair = alloc_pair(&mut client, surface, surf_w, surf_h);
-        }
-    }
-    let Some((mut front, mut back)) = pair else {
+    let Some(built) = build_surface_pair(&mut client, out_w, out_h) else {
         log(b"[lucarne] no buffer at any size, giving up\n");
         call::exit(1);
     };
+    let mut surface = built.surface;
+    let mut surf_w = built.width;
+    let mut surf_h = built.height;
+    let (mut front, mut back) = (built.front, built.back);
+    logf(format_args!(
+        "[lucarne] surface {}x{} (output {}x{})\n",
+        surf_w, surf_h, out_w, out_h
+    ));
     logf(format_args!(
         "[lucarne] buffer {} {} bytes\n",
         front.id,
@@ -535,6 +653,7 @@ pub extern "C" fn _start() -> ! {
         commit_id,
         stale: false,
     };
+    let mut applied_output = (out_w, out_h);
     let mut surface_focused = true;
     let mut cursor_visible = true;
     let mut cursor_shape = CURSOR_SHAPE_DEFAULT;
@@ -557,6 +676,59 @@ pub extern "C" fn _start() -> ! {
         let clock_changed = prev_clock_ok != clock_ok
             || (clock_ok && (clock_buf != prev_clock || clock_len != prev_clock_len));
         let clock = clock_str(clock_ok, &clock_buf, clock_len);
+        let pending_request = match &mut screen {
+            Screen::Desktop(desktop) => desktop.take_output_request(),
+            Screen::Login(_) => None,
+        };
+        if let Some((width, height)) = pending_request {
+            let result = client.set_output_mode(width, height);
+            let applied = result.is_ok();
+            if let Screen::Desktop(desktop) = &mut screen {
+                let _ = desktop.output_mode_result(width, height, result);
+            }
+            let cursor_on = cursor_visible && surface_focused && desktop_terminal_focused(&screen);
+            let resized = sync_output_geometry(
+                &mut client,
+                &mut surface,
+                &mut stage,
+                &mut surf_w,
+                &mut surf_h,
+                &mut applied_output,
+                &mut screen,
+                term,
+                clock,
+                cursor_on,
+                &mut pointer,
+            );
+            if !resized {
+                repaint(&mut stage, &screen, term, cursor_on, clock);
+                stage.present(&mut client, surface, &[], true);
+            }
+            sync_cursor(&mut client, &screen, pointer, &mut cursor_shape);
+            if applied {
+                logf(format_args!("[lucarne] resolution {}x{} applied\n", width, height));
+            } else {
+                logf(format_args!("[lucarne] resolution {}x{} failed\n", width, height));
+            }
+            continue;
+        }
+        let cursor_on = cursor_visible && surface_focused && desktop_terminal_focused(&screen);
+        if sync_output_geometry(
+            &mut client,
+            &mut surface,
+            &mut stage,
+            &mut surf_w,
+            &mut surf_h,
+            &mut applied_output,
+            &mut screen,
+            term,
+            clock,
+            cursor_on,
+            &mut pointer,
+        ) {
+            sync_cursor(&mut client, &screen, pointer, &mut cursor_shape);
+            continue;
+        }
         match client.recv(BLINK_TICK_NS) {
             Some(event) => match event {
                 Event::InputBatch { batch, .. } => {
@@ -781,6 +953,25 @@ pub extern "C" fn _start() -> ! {
                     log(b"[lucarne] close requested\n");
                     client.close();
                     call::exit(0);
+                }
+                Event::OutputInfo { .. } => {
+                    let cursor_on =
+                        cursor_visible && surface_focused && desktop_terminal_focused(&screen);
+                    if sync_output_geometry(
+                        &mut client,
+                        &mut surface,
+                        &mut stage,
+                        &mut surf_w,
+                        &mut surf_h,
+                        &mut applied_output,
+                        &mut screen,
+                        term,
+                        clock,
+                        cursor_on,
+                        &mut pointer,
+                    ) {
+                        sync_cursor(&mut client, &screen, pointer, &mut cursor_shape);
+                    }
                 }
                 Event::Error { .. } => {
                     log(b"[lucarne] server error event\n");

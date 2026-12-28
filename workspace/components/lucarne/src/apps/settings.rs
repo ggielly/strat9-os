@@ -146,7 +146,7 @@ const CATEGORIES: [Category; 13] = [
     },
 ];
 
-const ALL_APPS: [WinKind; 20] = [
+const ALL_APPS: [WinKind; 21] = [
     WinKind::Terminal,
     WinKind::Widgets,
     WinKind::Files,
@@ -167,6 +167,7 @@ const ALL_APPS: [WinKind; 20] = [
     WinKind::ConfigEditor,
     WinKind::Maintenance,
     WinKind::Help,
+    WinKind::Resolution,
 ];
 
 struct RamStats {

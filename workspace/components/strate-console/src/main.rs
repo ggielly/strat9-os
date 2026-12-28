@@ -43,7 +43,7 @@ const DEFAULT_BG: u32 = 0x12161E;
 /// Cursor blink period. Blinking is the only periodic redraw source.
 const CURSOR_BLINK_MS: u64 = 500;
 /// Idle sleep when no input is pending (5 ms).
-const IDLE_SLEEP_NS: i64 = 5_000_000;
+const IDLE_SLEEP_NS: i64 = 10_000_000;
 
 alloc_freelist::define_freelist_brk_allocator!(
     pub struct BumpAllocator;

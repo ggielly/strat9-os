@@ -90,7 +90,14 @@ args = ["build", "--release", "--target", "${KERNEL_TARGET}"]
 description = "Build the Strat9 kernel with the sampling profiler (release, frame pointers)"
 cwd = "workspace/kernel"
 command = "cargo"
-args = ["build", "--target", "${KERNEL_TARGET}", "--release", "--features", "profile-sampling"]
+args = [
+    "build",
+    "--target",
+    "${KERNEL_TARGET}",
+    "--release",
+    "--features",
+    "profile-sampling",
+]
 
 [tasks.profile-iso]
 description = "Build a serial-console ISO with the profile-sampling kernel"
@@ -109,7 +116,8 @@ bash tools/scripts/create-iso-uefi.sh
 description = "Boot the profiling ISO: type profile commands in the QEMU window; shell serial output goes to build/profile-serial.log"
 dependencies = ["profile-iso"]
 script_runner = "@shell"
-script = ['''
+script = [
+    '''
 qemu_accel=tcg
 qemu_cpu=qemu64
 if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
@@ -136,7 +144,8 @@ ${QEMU} \
     -serial file:build/profile-serial.log \
     -monitor none \
     -no-reboot
-''']
+''',
+]
 
 [tasks.kernel-dev-opt]
 description = "Build the Strat9 kernel (dev-opt profile)"
@@ -244,7 +253,13 @@ args = [
 description = "L2: real kernel modules on host, including exhaustive buddy, percpu-registry, framebuffer and trace-ring suites"
 cwd = "workspace/kernel-l2-tests"
 command = "cargo"
-args = ["test", "--target", "x86_64-unknown-linux-gnu", "--all-targets", "--all-features"]
+args = [
+    "test",
+    "--target",
+    "x86_64-unknown-linux-gnu",
+    "--all-targets",
+    "--all-features",
+]
 
 [tasks.test-s9vm]
 description = "L2 s9vm: exhaustive SMP host tests for the virtualization core (caps, control block, second-level tables, exits)"
@@ -548,8 +563,8 @@ ${QEMU} \
     -drive file=build/strat9-os-uefi.img,format=raw \
     -drive file=qemu-stuff/disk.img,if=none,id=drv0,format=raw \
     -device virtio-blk-pci,drive=drv0 \
-    -device virtio-gpu-gl,xres=1280,yres=720 \
-    -display gtk,gl=on \
+ -device virtio-gpu-pci,xres=1280,yres=720 \
+    -display gtk,gl=off \
     -device virtio-net-pci,netdev=net0 \
     -netdev user,id=net0,hostfwd=tcp::2222-:22 \
     $net1_args \

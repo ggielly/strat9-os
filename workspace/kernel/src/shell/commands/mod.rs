@@ -63,6 +63,7 @@ impl CommandRegistry {
         #[cfg(target_arch = "x86_64")]
         registry.register("s9vm", sys::cmd_s9vm);
         registry.register("clear", sys::cmd_clear);
+        registry.register("resolution", sys::cmd_resolution);
         registry.register("reboot", sys::cmd_reboot);
         registry.register("shutdown", sys::cmd_shutdown);
         registry.register("uptime", util::cmd_uptime);

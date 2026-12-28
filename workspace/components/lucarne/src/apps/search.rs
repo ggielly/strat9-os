@@ -74,6 +74,7 @@ const APPS: &[WinKind] = &[
     WinKind::Maintenance,
     WinKind::Help,
     WinKind::Widgets,
+    WinKind::Resolution,
 ];
 
 #[derive(Clone)]

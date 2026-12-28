@@ -244,6 +244,17 @@ impl Login {
         }
     }
 
+    /// Fit the login panel to a new screen size.
+    pub fn resize(&mut self, screen_w: u32, screen_h: u32) {
+        self.screen_w = screen_w.max(1);
+        self.screen_h = screen_h.max(1);
+        self.hover = None;
+        self.hover_login = false;
+        self.last_click_row = None;
+        self.last_click_ns = 0;
+        self.ensure_visible();
+    }
+
     pub fn take_launch(&mut self) -> Option<LoginTarget> {
         self.launch.take()
     }

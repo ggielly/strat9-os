@@ -312,33 +312,6 @@ impl DeviceSlot {
     }
 }
 
-/// High-half window used when the BAR cannot live in the HHDM (phys_to_virt wrap).
-const XHCI_MMIO_VA_BASE: u64 = 0xffff_c100_0000_0000;
-
-unsafe fn map_mmio_high(phys_base: u64, index: usize) -> Result<usize, &'static str> {
-    use crate::arch::xshim::{
-        PageTableFlags, PhysAddr, PhysFrame as X86PhysFrame, Size4KiB, VirtAddr,
-    };
-    use crate::memory::paging::map_page_kernel;
-    use crate::x86_crate_shim::structures::paging::Page;
-
-    let base_va = XHCI_MMIO_VA_BASE + (index as u64) * 0x10_0000;
-    let flags = PageTableFlags::PRESENT
-        | PageTableFlags::WRITABLE
-        | PageTableFlags::NO_EXECUTE
-        | PageTableFlags::NO_CACHE
-        | PageTableFlags::WRITE_THROUGH;
-    let mut off = 0u64;
-    while off < XHCI_MMIO_SIZE as u64 {
-        let page = Page::containing_address(VirtAddr::new(base_va + off));
-        let frame = X86PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(phys_base + off));
-        map_page_kernel(page, frame, flags)
-            .map_err(|_| "xHCI MMIO high-half map failed")?;
-        off += 4096;
-    }
-    Ok(base_va as usize)
-}
-
 pub struct XhciController {
     mmio_base: usize,
     cap_regs: *const CapRegisters,
@@ -420,7 +393,9 @@ impl XhciController {
             // task address spaces do not share (the IRQ handler runs in task
             // context and faulted there). Map the window explicitly in the
             // kernel half instead.
-            unsafe { map_mmio_high(bar, 0)? }
+            // SAFETY: BAR0 was validated as aligned/non-zero above; slot 0 is
+            // reserved for xHCI and the BAR range is the device's own MMIO.
+            unsafe { paging::map_mmio_high(bar, XHCI_MMIO_SIZE, 0)? }
         };
         let cap_regs = mmio_base as *const CapRegisters;
         let caplength = (*cap_regs).caplength;

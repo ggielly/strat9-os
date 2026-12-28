@@ -231,6 +231,13 @@ pub enum Body<'a> {
         height: u32,
         format: u32,
     },
+    /// Ask the compositor to switch the output to `width` x `height`.
+    /// Connection-scoped: `object_id` must be 0 and only the desktop shell
+    /// session is accepted.
+    SetOutputMode {
+        width: u32,
+        height: u32,
+    },
     AllocBuffer {
         width: u32,
         height: u32,
@@ -407,6 +414,11 @@ impl core::fmt::Debug for Body<'_> {
                 .field("width", width)
                 .field("height", height)
                 .field("format", format)
+                .finish(),
+            Body::SetOutputMode { width, height } => f
+                .debug_struct("SetOutputMode")
+                .field("width", width)
+                .field("height", height)
                 .finish(),
             Body::AllocBuffer {
                 width,
@@ -823,6 +835,18 @@ impl<'a> Body<'a> {
                     height,
                     format: FORMAT_XRGB8888,
                 })
+            }
+            Opcode::SET_OUTPUT_MODE => {
+                exact(body, 12)?;
+                check_reserved32(body, 8)?;
+                let width = rd32(body, 0);
+                let height = rd32(body, 4);
+                if !(1..=MAX_SURFACE_DIM).contains(&width)
+                    || !(1..=MAX_SURFACE_DIM).contains(&height)
+                {
+                    return Err(DecodeError::BadValue);
+                }
+                Ok(Body::SetOutputMode { width, height })
             }
             Opcode::ALLOC_BUFFER => {
                 require_object(object_id)?;
@@ -1255,6 +1279,18 @@ impl<'a> Body<'a> {
                 wr32(out, 20, 0);
                 Ok(24)
             }
+            Body::SetOutputMode { width, height } => {
+                if !(1..=MAX_SURFACE_DIM).contains(width)
+                    || !(1..=MAX_SURFACE_DIM).contains(height)
+                {
+                    return Err(DecodeError::BadValue);
+                }
+                ensure(out, 12)?;
+                wr32(out, 0, *width);
+                wr32(out, 4, *height);
+                wr32(out, 8, 0);
+                Ok(12)
+            }
             Body::AllocBuffer {
                 width,
                 height,
@@ -1572,7 +1608,7 @@ mod tests {
     use crate::commit::{FLAG_FULL_DAMAGE, MAX_RECTS};
     use std::{vec, vec::Vec};
 
-    const ALL_OPCODES: [Opcode; 33] = [
+    const ALL_OPCODES: [Opcode; 34] = [
         Opcode::HELLO,
         Opcode::PING,
         Opcode::GOODBYE,
@@ -1583,6 +1619,7 @@ mod tests {
         Opcode::SET_CURSOR_SHAPE,
         Opcode::REQUEST_RESIZE,
         Opcode::SET_GEOMETRY,
+        Opcode::SET_OUTPUT_MODE,
         Opcode::ALLOC_BUFFER,
         Opcode::IMPORT_RESULT,
         Opcode::DESTROY_BUFFER,
@@ -1620,6 +1657,7 @@ mod tests {
             Body::SetCursorShape { .. } => Opcode::SET_CURSOR_SHAPE.value(),
             Body::RequestResize { .. } => Opcode::REQUEST_RESIZE.value(),
             Body::SetGeometry { .. } => Opcode::SET_GEOMETRY.value(),
+            Body::SetOutputMode { .. } => Opcode::SET_OUTPUT_MODE.value(),
             Body::AllocBuffer { .. } => Opcode::ALLOC_BUFFER.value(),
             Body::ImportResult { .. } => Opcode::IMPORT_RESULT.value(),
             Body::DestroyBuffer => Opcode::DESTROY_BUFFER.value(),
@@ -1654,6 +1692,7 @@ mod tests {
             | Opcode::GOODBYE
             | Opcode::CREATE_SURFACE
             | Opcode::SET_CURSOR_SHAPE
+            | Opcode::SET_OUTPUT_MODE
             | Opcode::WELCOME
             | Opcode::PONG => 0,
             _ => 7,
@@ -1668,6 +1707,7 @@ mod tests {
                 | Opcode::GOODBYE
                 | Opcode::CREATE_SURFACE
                 | Opcode::SET_CURSOR_SHAPE
+                | Opcode::SET_OUTPUT_MODE
                 | Opcode::ERROR
                 | Opcode::ACK
                 | Opcode::WELCOME
@@ -1832,6 +1872,14 @@ mod tests {
                 width: MAX_SURFACE_DIM,
                 height: MAX_SURFACE_DIM,
                 format: FORMAT_XRGB8888,
+            },
+            Body::SetOutputMode {
+                width: 1,
+                height: 1,
+            },
+            Body::SetOutputMode {
+                width: 1280,
+                height: 720,
             },
             Body::AllocBuffer {
                 width: 1,
@@ -2840,6 +2888,53 @@ mod tests {
             },
         ] {
             assert_eq!(invalid.encode(&mut [0u8; 24]), Err(DecodeError::BadValue));
+        }
+    }
+
+    #[test]
+    fn set_output_mode_body_is_exact_and_validated() {
+        let body = Body::SetOutputMode {
+            width: 1024,
+            height: 768,
+        };
+        let mut out = [0u8; 12];
+        assert_eq!(body.encode(&mut out), Ok(12));
+        assert_eq!(
+            Body::decode(Opcode::SET_OUTPUT_MODE.value(), 0, &out),
+            Ok(body)
+        );
+        assert_eq!(
+            Body::decode(Opcode::SET_OUTPUT_MODE.value(), 7, &out),
+            Ok(body)
+        );
+        assert_eq!(
+            Body::decode(Opcode::SET_OUTPUT_MODE.value(), 0, &out[..11]),
+            Err(DecodeError::Truncated)
+        );
+        let mut long = [0u8; 13];
+        long[..12].copy_from_slice(&out);
+        assert_eq!(
+            Body::decode(Opcode::SET_OUTPUT_MODE.value(), 0, &long),
+            Err(DecodeError::SizeMismatch)
+        );
+        let mut reserved = out;
+        reserved[8] = 1;
+        assert_eq!(
+            Body::decode(Opcode::SET_OUTPUT_MODE.value(), 0, &reserved),
+            Err(DecodeError::ReservedNonZero)
+        );
+        for (width, height) in [(0, 1), (1, MAX_SURFACE_DIM + 1)] {
+            assert_eq!(
+                Body::SetOutputMode { width, height }.encode(&mut [0u8; 12]),
+                Err(DecodeError::BadValue)
+            );
+            let mut wire = [0u8; 12];
+            wire[0..4].copy_from_slice(&width.to_le_bytes());
+            wire[4..8].copy_from_slice(&height.to_le_bytes());
+            assert_eq!(
+                Body::decode(Opcode::SET_OUTPUT_MODE.value(), 0, &wire),
+                Err(DecodeError::BadValue)
+            );
         }
     }
 

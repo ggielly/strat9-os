@@ -90,7 +90,7 @@ use strat9_syscall::{
 };
 use vasistas_backend::{encode, DamageSet, Region as OcclusionRegion};
 use vasistas_core::{
-    Backend, Layer, PeerId, RegionHandle, Server, SessionId, SurfaceId, Transport,
+    Backend, Layer, OutputModeError, PeerId, RegionHandle, Server, SessionId, SurfaceId, Transport,
 };
 use vasistas_protocol::{
     is_valid_event_path, Body, Header, InputBatch, InputRecord, Opcode, Rect, ERROR_BAD_FLAGS,
@@ -182,6 +182,7 @@ struct Screen {
     height: u32,
     stride: u32,
     damage_fd: usize,
+    display_fd: usize,
 }
 
 /// `vasistas_core::Backend` over `/dev/vasistas` and `DMG2`.
@@ -431,7 +432,7 @@ impl DisplayBackend {
         self.send_damage_set(&damage);
         let count = self.motion_count.wrapping_add(1);
         self.motion_count = count;
-        if count <= 3 || count % 200 == 0 {
+        if count <= 3 {
             log(&format_args!("vasistas: motion #{} ({},{})", count, x, y));
         }
         if count == 1 {
@@ -543,6 +544,79 @@ impl DisplayBackend {
             "vasistas: cursor at ({},{}) shape {} saved={} drawn={}",
             self.cursor_x, self.cursor_y, self.cursor_shape, self.cursor_saved, self.cursor_drawn
         ));
+    }
+
+    /// Remap the display framebuffer after a kernel mode change.
+    ///
+    /// The new surface is mapped through the existing display fd before the old
+    /// mapping is dropped, so a failed mmap leaves the current screen usable.
+    fn remap_screen(&mut self, width: u32, height: u32, stride: u32) -> bool {
+        if width == self.screen.width
+            && height == self.screen.height
+            && stride == self.screen.stride
+        {
+            return false;
+        }
+        if width == 0
+            || height == 0
+            || width > u16::MAX as u32
+            || height > u16::MAX as u32
+            || stride % 4 != 0
+            || (stride as u64) < (width as u64) * 4
+        {
+            log(&format_args!(
+                "vasistas: remap rejected invalid geometry {}x{} stride={}",
+                width, height, stride
+            ));
+            return false;
+        }
+        let Some(new_size) = (stride as usize)
+            .checked_mul(height as usize)
+            .filter(|size| *size != 0)
+        else {
+            log_text(b"vasistas: remap rejected invalid size");
+            return false;
+        };
+        // SAFETY: `display_fd` is the open `/dev/vasistas/0.0` handle owned by
+        // this process; the kernel maps the current screen frames for `new_size`.
+        let new_fb = match unsafe {
+            syscall6(
+                number::SYS_MMAP,
+                0,
+                new_size,
+                PROT_READ_WRITE,
+                MAP_SHARED,
+                self.screen.display_fd,
+                0,
+            )
+        } {
+            Ok(addr) if addr != 0 => addr,
+            _ => {
+                log(&format_args!(
+                    "vasistas: remap mmap failed ({} bytes), keeping old screen",
+                    new_size
+                ));
+                return false;
+            }
+        };
+        let old_size = (self.screen.stride as usize).saturating_mul(self.screen.height as usize);
+        // SAFETY: the old framebuffer mapping was created by `open_screen` with
+        // `MAP_SHARED` at `self.screen.fb`; its length is old stride * height.
+        let _ = unsafe { call::funmap(self.screen.fb, old_size) };
+        self.screen.fb = new_fb;
+        self.screen.width = width;
+        self.screen.height = height;
+        self.screen.stride = stride;
+        self.cursor_x = self.cursor_x.min(width - 1);
+        self.cursor_y = self.cursor_y.min(height - 1);
+        self.cursor_saved = false;
+        self.cursor_drawn = false;
+        self.clear_screen();
+        log(&format_args!(
+            "vasistas: remapped screen {}x{} stride={}",
+            width, height, stride
+        ));
+        true
     }
 
     /// Fill one validated screen rect with [`BACKGROUND_COLOR`].
@@ -879,6 +953,83 @@ impl Backend for DisplayBackend {
         count += 1;
         self.send_damage(&rects[..count]);
     }
+    fn set_output_mode(&mut self, width: u32, height: u32) -> Result<(), OutputModeError> {
+        let modes_fd = match call::open("/dev/vasistas/modes", 0) {
+            Ok(fd) => fd,
+            Err(error) => {
+                log(&format_args!(
+                    "vasistas: open modes failed: {}",
+                    error.name()
+                ));
+                return Err(OutputModeError::Internal);
+            }
+        };
+        let mut modes = [0u8; 256];
+        let count = match call::read(modes_fd, &mut modes) {
+            Ok(count) => count,
+            Err(error) => {
+                let _ = call::close(modes_fd);
+                log(&format_args!(
+                    "vasistas: read modes failed: {}",
+                    error.name()
+                ));
+                return Err(OutputModeError::Internal);
+            }
+        };
+        let _ = call::close(modes_fd);
+        if !supported_modes_contains(&modes[..count.min(modes.len())], width, height) {
+            log(&format_args!(
+                "vasistas: output mode {}x{} not in supported list",
+                width, height
+            ));
+            return Err(OutputModeError::Unsupported);
+        }
+        let mut line = Line {
+            buffer: [0; 192],
+            len: 0,
+        };
+        let _ = line.write_fmt(format_args!("{}x{}", width, height));
+        let mode_fd = match call::open("/dev/vasistas/mode", 2) {
+            Ok(fd) => fd,
+            Err(error) => {
+                log(&format_args!(
+                    "vasistas: open mode failed: {}",
+                    error.name()
+                ));
+                return Err(OutputModeError::Internal);
+            }
+        };
+        let result = call::write(mode_fd, &line.buffer[..line.len]);
+        let _ = call::close(mode_fd);
+        match result {
+            Ok(count) if count == line.len => {
+                log(&format_args!(
+                    "vasistas: output mode set to {}x{}",
+                    width, height
+                ));
+                Ok(())
+            }
+            Ok(_) => {
+                log_text(b"vasistas: output mode short write");
+                Err(OutputModeError::Invalid)
+            }
+            Err(Error::NotSupported) => {
+                log_text(b"vasistas: output mode unsupported by adapter");
+                Err(OutputModeError::Unsupported)
+            }
+            Err(Error::InvalidArgument) => {
+                log_text(b"vasistas: output mode rejected as invalid");
+                Err(OutputModeError::Invalid)
+            }
+            Err(error) => {
+                log(&format_args!(
+                    "vasistas: output mode write failed: {}",
+                    error.name()
+                ));
+                Err(OutputModeError::Internal)
+            }
+        }
+    }
 }
 
 /// True when a wire `ERROR` is a countable protocol fault (P0-1).
@@ -1118,10 +1269,54 @@ static SERVER: StaticCell<core::mem::MaybeUninit<Server<DisplayBackend>>> =
 static PEERS: StaticCell<[Option<(PeerId, PeerTransport)>; MAX_PEERS]> =
     StaticCell::new([const { None }; MAX_PEERS]);
 
+fn trim_ascii(mut line: &[u8]) -> &[u8] {
+    while let [first, rest @ ..] = line {
+        if first.is_ascii_whitespace() {
+            line = rest;
+        } else {
+            break;
+        }
+    }
+    while let [rest @ .., last] = line {
+        if last.is_ascii_whitespace() {
+            line = rest;
+        } else {
+            break;
+        }
+    }
+    line
+}
+
+fn parse_mode_dimensions(line: &[u8]) -> Option<(u32, u32)> {
+    let text = core::str::from_utf8(line).ok()?;
+    let (width, height) = text.split_once('x').or_else(|| text.split_once('X'))?;
+    if width.is_empty()
+        || height.is_empty()
+        || !width.bytes().all(|byte| byte.is_ascii_digit())
+        || !height.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((width.parse().ok()?, height.parse().ok()?))
+}
+
+fn supported_modes_contains(data: &[u8], width: u32, height: u32) -> bool {
+    for line in data.split(|&byte| byte == b'\n') {
+        let line = trim_ascii(line);
+        if line.starts_with(b"current=") {
+            continue;
+        }
+        if parse_mode_dimensions(line) == Some((width, height)) {
+            return true;
+        }
+    }
+    false
+}
+
 fn main_loop(server_port: usize, display: Screen) -> ! {
-    let output_width = display.width;
-    let output_height = display.height;
-    let output_stride = display.stride;
+    let mut output_width = display.width;
+    let mut output_height = display.height;
+    let mut output_stride = display.stride;
     let backend = DisplayBackend::new(display);
     // SAFETY: single-threaded process, initialised once before the loop and
     // never aliased: `server` below is the only reference. `init_at` fills the
@@ -1148,6 +1343,8 @@ fn main_loop(server_port: usize, display: Screen) -> ! {
     // once, cursor included, so frame 0 is already clean.
     server.core_mut().backend_mut().clear_screen();
     let mut iterations: u64 = 0;
+    // Set after a SET_OUTPUT_MODE request so the pending kernel mode change is remapped immediately.
+    let mut output_change_pending = false;
     let mut focused: Option<(SessionId, SurfaceId)> = None;
     // P1-7: implicit server-side pointer capture: the surface that took the
     // primary press keeps receiving motion and the release until the button
@@ -1358,6 +1555,10 @@ fn main_loop(server_port: usize, display: Screen) -> ! {
                     }
                 }
             }
+            if opcode == Opcode::SET_OUTPUT_MODE.value() {
+                output_change_pending = true;
+                break;
+            }
         }
 
         // Jalon 5: drain every peer's reply queue once per turn, including
@@ -1373,6 +1574,58 @@ fn main_loop(server_port: usize, display: Screen) -> ! {
                 continue;
             }
             drop_peer(server, peers, &mut focused, &mut capture, index, true);
+        }
+
+        // Poll the kernel for a mode change every ~16 turns. The kernel's
+        // display poll task already switched the scanout; remap our view and
+        // tell every peer the new output geometry.
+        if output_change_pending || iterations % 16 == 0 {
+            output_change_pending = false;
+            if let Some((width, height, bpp, stride, red, green, blue, _, _)) =
+                read_screen_info()
+            {
+                if (width != output_width || height != output_height || stride != output_stride)
+                    && bpp == 32
+                    && (red, green, blue) == (16, 8, 0)
+                {
+                    if server
+                        .core_mut()
+                        .backend_mut()
+                        .remap_screen(width, height, stride)
+                    {
+                        output_width = width;
+                        output_height = height;
+                        output_stride = stride;
+                        server.core_mut().resize_output(width, height);
+                        let pixels = (stride as usize).saturating_mul(height as usize);
+                        server.core_mut().set_pixel_quota(pixels.saturating_mul(2));
+                        for entry in peers.iter_mut() {
+                            let Some((_, transport)) = entry else {
+                                continue;
+                            };
+                            if transport.dead {
+                                continue;
+                            }
+                            let _ = send_event(
+                                transport,
+                                Opcode::OUTPUT_INFO,
+                                DISPLAY_OUTPUT_ID,
+                                &Body::OutputInfo {
+                                    width,
+                                    height,
+                                    stride,
+                                    format: vasistas_protocol::FORMAT_XRGB8888,
+                                    scale: 1,
+                                },
+                            );
+                        }
+                        log(&format_args!(
+                            "vasistas: output resized to {}x{} stride={}",
+                            width, height, stride
+                        ));
+                    }
+                }
+            }
         }
 
         // Geometry changes (move/minimize/restore/maximize/raise/lower) mark
@@ -2063,7 +2316,13 @@ fn connect_event_port(body: &[u8]) -> Option<usize> {
 fn read_screen_info() -> Option<(u32, u32, u8, u32, u8, u8, u8, bool, bool)> {
     let fd = call::open("/dev/vasistas/info", 0).ok()?;
     let mut buffer = [0u8; 256];
-    let count = call::read(fd, &mut buffer).ok()?;
+    let count = match call::read(fd, &mut buffer) {
+        Ok(count) => count,
+        Err(_) => {
+            let _ = call::close(fd);
+            return None;
+        }
+    };
     let _ = call::close(fd);
     let text = core::str::from_utf8(&buffer[..count]).ok()?;
     let mut width = 800u32;
@@ -2256,6 +2515,7 @@ fn open_screen() -> Screen {
         height,
         stride,
         damage_fd,
+        display_fd,
     }
 }
 

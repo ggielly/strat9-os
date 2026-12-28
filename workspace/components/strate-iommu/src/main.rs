@@ -344,7 +344,7 @@ pub extern "C" fn _start() -> ! {
     loop {
         match call::ipc_try_recv(port as usize, &mut message) {
             Ok(_) => handle(&message),
-            Err(_) => sleep_micros(2_000),
+            Err(_) => sleep_micros(10_000),
         }
     }
 }

@@ -59,6 +59,7 @@ mod notepad;
 mod notifications;
 mod player;
 mod recycle;
+mod resolution;
 mod search;
 mod settings;
 mod shortcuts;
@@ -87,11 +88,12 @@ pub enum WinKind {
     ConfigEditor,
     Maintenance,
     Help,
+    Resolution,
 }
 
 impl WinKind {
     /// Exhaustive, fixed list of every application interface.
-    pub const ALL: [WinKind; 20] = [
+    pub const ALL: [WinKind; 21] = [
         WinKind::Terminal,
         WinKind::Widgets,
         WinKind::Files,
@@ -112,6 +114,7 @@ impl WinKind {
         WinKind::ConfigEditor,
         WinKind::Maintenance,
         WinKind::Help,
+        WinKind::Resolution,
     ];
 }
 
@@ -268,6 +271,13 @@ pub fn meta(kind: WinKind) -> AppMeta {
             icon: win95::WindowIcon::Maintenance,
             open_content: (480, 360),
             min_content: (280, 180),
+            menus: MENUS_DEFAULT,
+        },
+        WinKind::Resolution => AppMeta {
+            title: "Screen Resolution",
+            icon: win95::WindowIcon::Settings,
+            open_content: (480, 320),
+            min_content: (360, 260),
             menus: MENUS_DEFAULT,
         },
         WinKind::Help => AppMeta {
@@ -987,6 +997,7 @@ pub enum AppAction {
     TrashPath(String),
     RestoreTrash(usize),
     EmptyTrash,
+    SetOutputMode { width: u32, height: u32 },
 }
 
 /// One in-process application window's state and input handlers.
@@ -1075,6 +1086,11 @@ pub trait App {
     /// Optional application-specific menu command. Return true when the app
     /// handled the item itself; the desktop otherwise applies generic shell
     /// actions. Defaults to false so existing apps are unaffected.
+    /// Result of an output-mode request emitted by this app.
+    fn output_mode_result(&mut self, _width: u32, _height: u32, _result: Result<(), u32>) -> bool {
+        false
+    }
+
     fn menu_command(
         &mut self,
         _menu: &'static str,
@@ -1108,6 +1124,7 @@ pub fn create(kind: WinKind) -> Option<Box<dyn App>> {
         WinKind::DiskManagement => disks::new(),
         WinKind::ConfigEditor => configedit::new(),
         WinKind::Maintenance => maintenance::new(),
+        WinKind::Resolution => resolution::new(),
         WinKind::Help => help::new(),
     })
 }

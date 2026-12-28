@@ -169,3 +169,9 @@ pub const MAX_SURFACE_DIM: u32 = 4096;
 
 /// Size of the `INPUT_BATCH` record text area.
 pub const INPUT_TEXT_LEN: usize = 16;
+
+/// Client-reported `HELLO` name used by the Lucarne desktop shell.
+///
+/// This is self-declared, not an authenticated identity; the server only uses
+/// it to gate the output-mode request to the desktop shell session.
+pub const LUCARNE_CLIENT_NAME: &[u8] = b"lucarne";

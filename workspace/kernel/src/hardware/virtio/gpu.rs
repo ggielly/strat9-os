@@ -28,16 +28,22 @@ use crate::{
     memory::{self, allocate_zeroed_frame, paging, phys_to_virt, PhysFrame},
 };
 use alloc::{sync::Arc, vec, vec::Vec};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use endian_num::Le;
-use spin::{Mutex, Once};
+use spin::{Mutex, Once, RwLock};
 
 const VIRTIO_RING_SIZE: usize = 64;
 const PAGE_SIZE: usize = 4096;
 const VIRTQ_PAYLOAD_ORDER: u8 = 6;
 const FLUSH_OPS_THRESHOLD: u32 = 64;
 
-const VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING: u32 = 0x0105;
+const VIRTIO_GPU_CMD_RESOURCE_UNREF: u32 = 0x0102;
+const VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING: u32 = 0x0107;
+const VIRTIO_GPU_EVENT_DISPLAY: u32 = 1;
+const MAX_DISPLAY_WIDTH: u32 = 3840;
+const MAX_DISPLAY_HEIGHT: u32 = 2160;
+const MAX_SCANOUT_BYTES: usize = 64 * 1024 * 1024;
+const VIRTIO_GPU_MAX_SCANOUTS: usize = 16;
 
 /// Backing-store state for the scanout resource.
 ///
@@ -56,17 +62,25 @@ struct BackingState {
 }
 
 pub struct VirtioGpu {
+    /// Serializes compound GPU operations (presenters vs. mode switch) so
+    /// their state and command sequences cannot interleave.
+    op_lock: Mutex<()>,
     ctrl_queue: Mutex<Virtqueue>,
     _cursor_queue: Mutex<Option<Virtqueue>>,
-    info: GpuInfo,
+    info: RwLock<GpuInfo>,
+    resource_id: AtomicU32,
+    /// Mapped device-specific config window (events_read/events_clear).
+    dev_cfg: Option<usize>,
     _framebuffer_pages: Vec<PhysFrame>,
     backing: Mutex<BackingState>,
     dirty: Mutex<DirtyRect>,
 }
 
 struct VirtioDevice {
-    mmio: usize,
-    /// `notify_off_multiplier` from the device-specific config.
+    common: usize,
+    notify: usize,
+    notify_len: usize,
+    /// `notify_off_multiplier` from the notify capability.
     notify_mult: usize,
 }
 
@@ -235,17 +249,21 @@ struct CtrlHeader {
 #[derive(Clone, Copy)]
 struct CmdGetDisplayInfo {
     hdr: CtrlHeader,
-    scanout_id: u32,
-    _padding: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DisplayOne {
+    rect: GpuRect,
+    enabled: u32,
+    flags: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct RespDisplayInfo {
     hdr: CtrlHeader,
-    rect: GpuRect,
-    enabled: u32,
-    _padding: [u32; 3],
+    pmodes: [DisplayOne; VIRTIO_GPU_MAX_SCANOUTS],
 }
 
 #[repr(C)]
@@ -271,6 +289,14 @@ struct CmdResourceAttachBacking {
 struct CmdResourceDetachBacking {
     hdr: CtrlHeader,
     resource_id: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CmdResourceUnref {
+    hdr: CtrlHeader,
+    resource_id: u32,
+    _padding: u32,
 }
 
 #[repr(C)]
@@ -337,10 +363,69 @@ const VIRTIO_PCI_QUEUE_NOTIFY_OFF: usize = 0x1E;
 const VIRTIO_PCI_QUEUE_DESC: usize = 0x20;
 const VIRTIO_PCI_QUEUE_AVAIL: usize = 0x28;
 const VIRTIO_PCI_QUEUE_USED: usize = 0x30;
-const VIRTIO_PCI_DEV_CONFIG: usize = 0x38;
-const VIRTIO_PCI_NOTIFY_BASE: usize = 0x50;
 /// Bounded spin while waiting for the device to acknowledge a reset.
 const RESET_POLL_LIMIT: usize = 100_000;
+
+    /// Finds a virtio vendor capability with the given `cfg_type`, returning
+    /// (bar, offset, length, notify_off_multiplier).
+    fn find_virtio_cap(pci_dev: &pci::PciDevice, cfg_type: u8) -> Option<(u8, u32, u32, u32)> {
+    if pci_dev.read_config_u16(pci::config::STATUS) & (1 << 4) == 0 {
+    return None;
+    }
+    let mut ptr = pci_dev.read_config_u8(pci::config::CAPABILITIES_PTR) & 0xFC;
+    for _ in 0..48 {
+    if ptr < 0x40 || ptr > 0xEC || (ptr & 3) != 0 {
+    return None;
+    }
+    let id = pci_dev.read_config_u8(ptr);
+    let next = pci_dev.read_config_u8(ptr + 1) & 0xFC;
+    if id == 0x09 && pci_dev.read_config_u8(ptr + 3) == cfg_type {
+    let bar = pci_dev.read_config_u8(ptr + 4);
+    let offset = pci_dev.read_config_u32(ptr + 8);
+    let length = pci_dev.read_config_u32(ptr + 12);
+    let mult = pci_dev.read_config_u32(ptr + 16);
+    return Some((bar, offset, length, mult));
+    }
+    ptr = next;
+    }
+    None
+    }
+
+    /// Maps a capability window from the device's BAR and returns its base VA.
+    fn map_cap_window(
+    pci_dev: &pci::PciDevice,
+    bar_idx: u8,
+    offset: u32,
+    len: u32,
+    slot: usize,
+    ) -> Result<usize, &'static str> {
+    let base = match pci_dev.read_bar(bar_idx) {
+    Some(Bar::Memory64 { addr, .. }) => addr,
+    Some(Bar::Memory32 { addr, .. }) => addr as u64,
+    _ => return Err("virtio-gpu capability BAR is not memory"),
+    };
+    let phys = base
+    .checked_add(offset as u64)
+    .ok_or("invalid virtio-gpu BAR address")?;
+    let len = len as usize;
+    if phys == 0 || len == 0 || phys.checked_add(len as u64).is_none() {
+    return Err("invalid virtio-gpu BAR address");
+    }
+    let hhdm_va = phys_to_virt(phys);
+    if hhdm_va >= 0xffff_8000_0000_0000 {
+    paging::ensure_identity_map_range(phys, len as u64);
+    if !paging::is_hhdm_range_mapped_now(phys, len as u64) {
+    return Err("virtio-gpu BAR not mapped");
+    }
+    Ok(hhdm_va as usize)
+    } else {
+    // HHDM + BAR wraps into the low half; map into the shared high-half
+    // MMIO slot instead.
+    // SAFETY: phys/len were validated above and slots 1/2/3 are reserved
+    // for the virtio-gpu common/notify/device-config windows.
+    unsafe { paging::map_mmio_high(phys, len, slot) }
+    }
+    }
 
 fn clamp_rect(width: u32, height: u32, x: u32, y: u32, w: u32, h: u32) -> Option<(u32, u32, u32, u32)> {
     if x >= width || y >= height || w == 0 || h == 0 {
@@ -354,39 +439,41 @@ fn clamp_rect(width: u32, height: u32, x: u32, y: u32, w: u32, h: u32) -> Option
 impl VirtioGpu {
     /// Creates a new instance.
     pub unsafe fn new(pci_dev: pci::PciDevice) -> Result<Self, &'static str> {
-        // q35 exposes virtio-gpu-pci as a transitional device: BAR0 may hold
-        // the legacy I/O window while the modern MMIO registers sit on
-        // another BAR. Accept whichever BAR is in memory space.
-        let bar = [0u8, 1, 2, 3, 4, 5]
-            .iter()
-            .find_map(|i| match pci_dev.read_bar(*i) {
-                Some(Bar::Memory64 { addr, .. }) => Some(addr),
-                Some(Bar::Memory32 { addr, .. }) => Some(addr as u64),
-                _ => None,
-            })
-            .ok_or("no memory BAR for virtio-gpu")?;
-
-        if bar == 0 || bar.checked_add(0x4000).is_none() {
-            return Err("invalid virtio-gpu BAR address");
-        }
-        // Queue registers plus the notify window are mapped in the same BAR.
-        paging::ensure_identity_map_range(bar, 0x4000);
-        if !paging::is_hhdm_range_mapped_now(bar, 0x4000) {
-            return Err("virtio-gpu BAR not mapped");
-        }
-        let mmio = phys_to_virt(bar) as usize;
+        // Modern virtio-pci locates the common/notify windows through
+        // vendor-specific capabilities (cap id 0x09, cfg_type 1 = common,
+        // 2 = notify). QEMU q35 virtio-gpu-pci puts them on separate BARs.
+        let (c_bar, c_off, c_len, _) =
+            find_virtio_cap(&pci_dev, 1).ok_or("missing virtio common capability")?;
+        let (n_bar, n_off, n_len, n_mult) =
+            find_virtio_cap(&pci_dev, 2).ok_or("missing virtio notify capability")?;
+        let common = map_cap_window(&pci_dev, c_bar, c_off, c_len, 1)?;
+        let notify = map_cap_window(&pci_dev, n_bar, n_off, n_len, 2)?;
+        let notify_mult = if n_mult == 0 { 4 } else { n_mult as usize };
+        // Device-specific config carries the display-change event bits.
+        // Missing/unmappable capability only disables event polling.
+        let dev_cfg = match find_virtio_cap(&pci_dev, 4) {
+            Some((d_bar, d_off, d_len, _)) if d_len >= 8 => {
+                match map_cap_window(&pci_dev, d_bar, d_off, d_len, 3) {
+                    Ok(base) => Some(base),
+                    Err(e) => {
+                        log::warn!("VirtIO-GPU: device config map failed: {}", e);
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
 
         let mut device = VirtioDevice {
-            mmio,
-            notify_mult: 4,
+            common,
+            notify,
+            notify_len: n_len as usize,
+            notify_mult,
         };
 
         device.reset();
         device.add_status(VIRTIO_STATUS_ACKNOWLEDGE);
         device.add_status(VIRTIO_STATUS_DRIVER);
-
-        // Reset re-initialises the device config, so read it afterwards.
-        device.read_notify_mult();
 
         // The driver feature set must be a subset of what the device offers,
         // otherwise the device clears FEATURES_OK. A device that does not
@@ -421,15 +508,18 @@ impl VirtioGpu {
         }
 
         let mut gpu = Self {
+            op_lock: Mutex::new(()),
             ctrl_queue: Mutex::new(ctrl_queue),
             _cursor_queue: Mutex::new(None),
-            info: GpuInfo {
+            info: RwLock::new(GpuInfo {
                 width: 1024,
                 height: 768,
                 stride: 1024 * 4,
                 framebuffer_phys: 0,
                 framebuffer_virt: core::ptr::null_mut(),
-            },
+            }),
+            resource_id: AtomicU32::new(1),
+            dev_cfg,
             _framebuffer_pages: Vec::new(),
             backing: Mutex::new(BackingState {
                 segments: Vec::new(),
@@ -446,14 +536,18 @@ impl VirtioGpu {
     /// Initializes display.
     fn init_display(&mut self) -> Result<(), &'static str> {
         self.get_display_info()?;
+        let (width, height, stride) = {
+            let info = self.info.read();
+            (info.width, info.height, info.stride)
+        };
 
-        let framebuffer_size = (self.info.stride as usize)
-            .checked_mul(self.info.height as usize)
+        let framebuffer_size = (stride as usize)
+            .checked_mul(height as usize)
             .ok_or("Framebuffer size overflow")?;
         if framebuffer_size == 0 {
             return Err("Display reports zero-sized framebuffer");
         }
-        if self.info.stride < self.info.width.saturating_mul(4) {
+        if stride < width.saturating_mul(4) {
             return Err("Display stride smaller than width");
         }
         let page_count = (framebuffer_size + PAGE_SIZE - 1) / PAGE_SIZE;
@@ -489,11 +583,16 @@ impl VirtioGpu {
             }
         }
 
-        self.info.framebuffer_phys = entries.first().map(|e| e.addr.to_ne()).unwrap_or(0);
-        self.info.framebuffer_virt = segments
+        let framebuffer_phys = entries.first().map(|e| e.addr.to_ne()).unwrap_or(0);
+        let framebuffer_virt = segments
             .first()
             .map(|s| s.virt)
             .unwrap_or(core::ptr::null_mut());
+        {
+            let mut info = self.info.write();
+            info.framebuffer_phys = framebuffer_phys;
+            info.framebuffer_virt = framebuffer_virt;
+        }
         // Keep the page guards alive for as long as this backing is used.
         self._framebuffer_pages = pages;
         *self.backing.lock() = BackingState {
@@ -503,16 +602,26 @@ impl VirtioGpu {
         };
 
         let resource_id = 1;
-        self.resource_create_2d(resource_id, self.info.width, self.info.height)?;
+        self.resource_create_2d(resource_id, width, height)?;
         self.resource_attach_backing(resource_id, &entries)?;
-        self.set_scanout(0, resource_id)?;
-        self.transfer_to_host_2d(resource_id, 0, 0, self.info.width, self.info.height)?;
-        self.resource_flush(resource_id, 0, 0, self.info.width, self.info.height)?;
+        self.set_scanout_rect(
+            0,
+            resource_id,
+            GpuRect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+        )?;
+        self.transfer_to_host_2d(resource_id, 0, 0, width, height)?;
+        self.resource_flush(resource_id, 0, 0, width, height)?;
+        self.resource_id.store(resource_id, Ordering::SeqCst);
 
         log::info!(
             "VirtIO GPU: {}x{} @ {} bpp, framebuffer {} pages",
-            self.info.width,
-            self.info.height,
+            width,
+            height,
             32,
             page_count
         );
@@ -522,6 +631,18 @@ impl VirtioGpu {
 
     /// Returns display info.
     fn get_display_info(&mut self) -> Result<(), &'static str> {
+        if let Some((w, h)) = self.query_display_info()? {
+            let mut info = self.info.write();
+            info.width = w;
+            info.height = h;
+            info.stride = w * 4;
+        }
+        Ok(())
+    }
+
+    /// Query the current mode of scanout 0 without mutating driver state.
+    pub fn query_display_info(&self) -> Result<Option<(u32, u32)>, &'static str> {
+        let _op = self.op_lock.lock();
         let cmd = CmdGetDisplayInfo {
             hdr: CtrlHeader {
                 cmd_and_flags: VIRTIO_GPU_CMD_GET_DISPLAY_INFO,
@@ -529,8 +650,6 @@ impl VirtioGpu {
                 ctx_id: 0,
                 _padding: 0,
             },
-            scanout_id: 0,
-            _padding: [0; 3],
         };
 
         let resp: RespDisplayInfo = self.send_command(&cmd)?;
@@ -538,23 +657,18 @@ impl VirtioGpu {
             return Err("GET_DISPLAY_INFO failed");
         }
 
-        if resp.enabled != 0 {
-            // Clamp to sane limits to prevent buddy exhaustion if the GPU
-            // returns garbage dimensions.  Also keep the framebuffer small
-            // enough that the text console is readable on a typical monitor.
-            const MAX_WIDTH: u32 = 1280;
-            const MAX_HEIGHT: u32 = 720;
-            let w = resp.rect.width.min(MAX_WIDTH);
-            let h = resp.rect.height.min(MAX_HEIGHT);
-            if w == 0 || h == 0 {
-                return Err("GET_DISPLAY_INFO: zero dimensions");
-            }
-            self.info.width = w;
-            self.info.height = h;
-            self.info.stride = w * 4;
+        let mode = resp.pmodes[0];
+        if mode.enabled == 0 {
+            return Ok(None);
         }
-
-        Ok(())
+        let (w, h) = (mode.rect.width, mode.rect.height);
+        if w == 0 || h == 0 {
+            return Err("GET_DISPLAY_INFO: zero dimensions");
+        }
+        if w > MAX_DISPLAY_WIDTH || h > MAX_DISPLAY_HEIGHT {
+            return Err("GET_DISPLAY_INFO: dimensions too large");
+        }
+        Ok(Some((w, h)))
     }
 
     /// Performs the resource create 2d operation.
@@ -617,8 +731,13 @@ impl VirtioGpu {
         Ok(())
     }
 
-    /// Sets scanout.
-    fn set_scanout(&self, scanout_id: u32, resource_id: u32) -> Result<(), &'static str> {
+    /// Sets scanout with an explicit rectangle.
+    fn set_scanout_rect(
+        &self,
+        scanout_id: u32,
+        resource_id: u32,
+        rect: GpuRect,
+    ) -> Result<(), &'static str> {
         let cmd = CmdSetScanout {
             hdr: CtrlHeader {
                 cmd_and_flags: VIRTIO_GPU_CMD_SET_SCANOUT,
@@ -626,12 +745,7 @@ impl VirtioGpu {
                 ctx_id: 0,
                 _padding: 0,
             },
-            rect: GpuRect {
-                x: 0,
-                y: 0,
-                width: self.info.width,
-                height: self.info.height,
-            },
+            rect,
             scanout_id,
             resource_id,
         };
@@ -643,6 +757,150 @@ impl VirtioGpu {
         Ok(())
     }
 
+    /// Validate geometry and backing parameters for a scanout resource.
+    fn validate_scanout_resource(
+        width: u32,
+        height: u32,
+        stride: u32,
+        phys: u64,
+        len: usize,
+    ) -> Result<(), &'static str> {
+        if width == 0 || height == 0 {
+            return Err("Invalid scanout dimensions");
+        }
+        if width > MAX_DISPLAY_WIDTH || height > MAX_DISPLAY_HEIGHT {
+            return Err("Scanout dimensions too large");
+        }
+        let expected_stride = width.checked_mul(4).ok_or("Scanout stride overflow")?;
+        if stride != expected_stride {
+            return Err("Invalid scanout stride");
+        }
+        let size = (stride as usize)
+            .checked_mul(height as usize)
+            .ok_or("Scanout size overflow")?;
+        if size == 0 || size > MAX_SCANOUT_BYTES {
+            return Err("Scanout size too large");
+        }
+        if len < size {
+            return Err("Scanout backing too small");
+        }
+        if len > u32::MAX as usize {
+            return Err("Scanout backing too large");
+        }
+        if phys == 0 || phys % PAGE_SIZE as u64 != 0 || phys.checked_add(len as u64).is_none() {
+            return Err("Invalid scanout backing");
+        }
+        Ok(())
+    }
+
+    /// Create and attach a new scanout resource without touching the current one.
+    pub fn create_scanout_resource(
+        &self,
+        resource_id: u32,
+        width: u32,
+        height: u32,
+        phys: u64,
+        len: usize,
+    ) -> Result<(), &'static str> {
+        let _op = self.op_lock.lock();
+        if width == 0 || height == 0 {
+            return Err("Invalid scanout dimensions");
+        }
+        if width > MAX_DISPLAY_WIDTH || height > MAX_DISPLAY_HEIGHT {
+            return Err("Scanout dimensions too large");
+        }
+        let stride = width.checked_mul(4).ok_or("Scanout stride overflow")?;
+        Self::validate_scanout_resource(width, height, stride, phys, len)?;
+        self.resource_create_2d(resource_id, width, height)?;
+        let entry = MemEntry {
+            addr: Le::<u64>::from_ne(phys),
+            length: Le::<u32>::from_ne(len as u32),
+            _padding: 0,
+        };
+        if let Err(e) = self.resource_attach_backing(resource_id, &[entry]) {
+            let _ = self.unref_resource_locked(resource_id);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Switch scanout 0 to a prepared resource and adopt its backing metadata.
+    ///
+    /// On success returns the previous resource id. Any failure leaves the
+    /// current resource, backing and geometry untouched.
+    pub fn commit_scanout_resource(
+        &self,
+        resource_id: u32,
+        width: u32,
+        height: u32,
+        stride: u32,
+        phys: u64,
+        virt: *mut u8,
+        len: usize,
+    ) -> Result<u32, &'static str> {
+        let _op = self.op_lock.lock();
+        Self::validate_scanout_resource(width, height, stride, phys, len)?;
+        if virt.is_null() {
+            return Err("Invalid scanout framebuffer pointer");
+        }
+        self.set_scanout_rect(
+            0,
+            resource_id,
+            GpuRect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+        )?;
+        let old = self.resource_id.swap(resource_id, Ordering::SeqCst);
+        {
+            let mut info = self.info.write();
+            *info = GpuInfo {
+                width,
+                height,
+                stride,
+                framebuffer_phys: phys,
+                framebuffer_virt: virt,
+            };
+        }
+        {
+            let mut st = self.backing.lock();
+            *st = BackingState {
+                segments: vec![FramebufferSegment { virt, len }],
+                size: len,
+                external: true,
+            };
+        }
+        *self.dirty.lock() = DirtyRect::empty();
+        Ok(old)
+    }
+
+    /// Release a GPU resource. Caller must hold `op_lock`.
+    fn unref_resource_locked(&self, resource_id: u32) -> Result<(), &'static str> {
+        let cmd = CmdResourceUnref {
+            hdr: CtrlHeader {
+                cmd_and_flags: VIRTIO_GPU_CMD_RESOURCE_UNREF,
+                fence_id: 0,
+                ctx_id: 0,
+                _padding: 0,
+            },
+            resource_id,
+            _padding: 0,
+        };
+        let resp: CtrlHeader = self.send_command(&cmd)?;
+        if resp.cmd_and_flags != VIRTIO_GPU_RESP_OK_NODATA {
+            return Err("RESOURCE_UNREF failed");
+        }
+        Ok(())
+    }
+
+    /// Release a GPU resource.
+    pub fn unref_resource(&self, resource_id: u32) -> Result<(), &'static str> {
+        let _op = self.op_lock.lock();
+        self.unref_resource_locked(resource_id)
+    }
+
     /// Performs the transfer to host 2d operation.
     fn transfer_to_host_2d(
         &self,
@@ -652,6 +910,7 @@ impl VirtioGpu {
         width: u32,
         height: u32,
     ) -> Result<(), &'static str> {
+        let stride = self.info.read().stride;
         let cmd = CmdTransferToHost2d {
             hdr: CtrlHeader {
                 cmd_and_flags: VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D,
@@ -665,7 +924,7 @@ impl VirtioGpu {
                 width,
                 height,
             },
-            offset: 0,
+            offset: (y as u64) * (stride as u64) + (x as u64) * 4,
             resource_id,
             _padding: 0,
         };
@@ -841,11 +1100,8 @@ impl VirtioGpu {
                 ctrl_queue.poisoned = true;
                 return Err("VirtIO GPU command timeout");
             }
-            if (spins & 0x3ff) == 0 {
-                crate::process::yield_task();
-            } else {
-                core::hint::spin_loop();
-            }
+            // ctrl_queue is a spin::Mutex; never reschedule while it is held.
+            core::hint::spin_loop();
         }
 
         if short_response {
@@ -916,6 +1172,7 @@ impl VirtioGpu {
     /// [`Self::present_scanout_rect`] becomes zero-copy. The caller keeps
     /// ownership of the memory (it must outlive the device or re-attach).
     pub fn attach_external_backing(&self, phys: u64, len: usize) -> Result<(), &'static str> {
+        let _op = self.op_lock.lock();
         if phys == 0
             || len == 0
             || phys % PAGE_SIZE as u64 != 0
@@ -924,12 +1181,14 @@ impl VirtioGpu {
         {
             return Err("Invalid external backing parameters");
         }
-        let required = (self.info.stride as usize)
-            .checked_mul(self.info.height as usize)
+        let info = self.info();
+        let required = (info.stride as usize)
+            .checked_mul(info.height as usize)
             .ok_or("Backing size overflow")?;
         if len < required {
             return Err("External backing smaller than framebuffer");
         }
+        let resource_id = self.current_resource_id();
 
         // Best-effort detach of the current backing; ignore failures (the
         // resource may not have one attached yet in some implementations).
@@ -940,7 +1199,7 @@ impl VirtioGpu {
                 ctx_id: 0,
                 _padding: 0,
             },
-            resource_id: 1,
+            resource_id,
         };
         let _: Result<CtrlHeader, &'static str> =
             self.send_command::<CmdResourceDetachBacking, CtrlHeader>(&det);
@@ -950,7 +1209,7 @@ impl VirtioGpu {
             length: Le::<u32>::from_ne(len as u32),
             _padding: 0,
         };
-        self.resource_attach_backing(1, &[entry])?;
+        self.resource_attach_backing(resource_id, &[entry])?;
 
         let mut st = self.backing.lock();
         *st = BackingState {
@@ -961,6 +1220,8 @@ impl VirtioGpu {
             size: len,
             external: true,
         };
+        drop(st);
+        drop(_op);
 
         log::info!(
             "VirtIO GPU: external backing attached at {:#x} ({} bytes), zero-copy present enabled",
@@ -972,6 +1233,7 @@ impl VirtioGpu {
 
     /// Detach the external backing before its owner frees the memory.
     pub fn detach_external_backing(&self) {
+        let _op = self.op_lock.lock();
         let det = CmdResourceDetachBacking {
             hdr: CtrlHeader {
                 cmd_and_flags: VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING,
@@ -979,7 +1241,7 @@ impl VirtioGpu {
                 ctx_id: 0,
                 _padding: 0,
             },
-            resource_id: 1,
+            resource_id: self.current_resource_id(),
         };
         let _ = self.send_command::<CmdResourceDetachBacking, CtrlHeader>(&det);
         let mut st = self.backing.lock();
@@ -1002,19 +1264,22 @@ impl VirtioGpu {
         width: u32,
         height: u32,
     ) -> Result<(), &'static str> {
+        let _op = self.op_lock.lock();
         if !self.using_external_backing() {
             return Err("No external backing attached");
         }
         if width == 0 || height == 0 {
             return Ok(());
         }
-        if x >= self.info.width || y >= self.info.height {
+        let info = self.info();
+        if x >= info.width || y >= info.height {
             return Ok(());
         }
-        let width = width.min(self.info.width - x);
-        let height = height.min(self.info.height - y);
-        self.transfer_to_host_2d(1, x, y, width, height)?;
-        self.resource_flush(1, x, y, width, height)
+        let width = width.min(info.width - x);
+        let height = height.min(info.height - y);
+        let resource_id = self.current_resource_id();
+        self.transfer_to_host_2d(resource_id, x, y, width, height)?;
+        self.resource_flush(resource_id, x, y, width, height)
     }
 
     /// Performs the present from linear operation.
@@ -1027,20 +1292,22 @@ impl VirtioGpu {
         width: u32,
         height: u32,
     ) -> Result<(), &'static str> {
+        let _op = self.op_lock.lock();
         if src.is_null() {
             return Err("Invalid source pointer");
         }
         if width == 0 || height == 0 {
             return Ok(());
         }
-        if x >= self.info.width || y >= self.info.height {
+        let info = self.info();
+        if x >= info.width || y >= info.height {
             return Ok(());
         }
 
-        let width = width.min(self.info.width - x);
-        let height = height.min(self.info.height - y);
+        let width = width.min(info.width - x);
+        let height = height.min(info.height - y);
         let src_stride = src_stride as usize;
-        let dst_stride = self.info.stride as usize;
+        let dst_stride = info.stride as usize;
         let row_bytes = (width as usize).checked_mul(4).ok_or("Row overflow")?;
         if (src_stride as usize) < row_bytes {
             return Err("Source stride smaller than row");
@@ -1059,14 +1326,37 @@ impl VirtioGpu {
             self.copy_to_backing(src_row, dst_off, row_bytes)?;
         }
 
-        self.transfer_to_host_2d(1, x, y, width, height)?;
-        self.resource_flush(1, x, y, width, height)?;
+        let resource_id = self.current_resource_id();
+        self.transfer_to_host_2d(resource_id, x, y, width, height)?;
+        self.resource_flush(resource_id, x, y, width, height)?;
         Ok(())
+    }
+
+    /// Current scanout resource id.
+    pub fn current_resource_id(&self) -> u32 {
+        self.resource_id.load(Ordering::SeqCst)
+    }
+
+    /// Read and acknowledge the device display-change event bit, if any.
+    pub fn take_display_event(&self) -> bool {
+        let Some(cfg) = self.dev_cfg else {
+            return false;
+        };
+        // SAFETY: `cfg` is the mapped virtio-gpu device-config window (at
+        // least 8 bytes); events_read is a little-endian u32 at offset 0.
+        let events_read = unsafe { (cfg as *const u32).read_volatile() };
+        if events_read & VIRTIO_GPU_EVENT_DISPLAY == 0 {
+            return false;
+        }
+        // SAFETY: events_clear is a write-only u32 at offset 4 of the same
+        // mapped device-config window; writing the bit acknowledges it.
+        unsafe { ((cfg + 4) as *mut u32).write_volatile(VIRTIO_GPU_EVENT_DISPLAY) };
+        true
     }
 
     /// Performs the info operation.
     pub fn info(&self) -> GpuInfo {
-        self.info
+        *self.info.read()
     }
 
     /// Performs the flush operation.
@@ -1079,20 +1369,31 @@ impl VirtioGpu {
         if dirty.pending_ops < FLUSH_OPS_THRESHOLD {
             return;
         }
+        // try_lock: the console reaches this from `log!`, possibly while this
+        // CPU already holds `op_lock`. The dirty rect is kept for later.
+        let Some(_op) = self.op_lock.try_lock() else {
+            return;
+        };
         let x0 = dirty.x0;
         let y0 = dirty.y0;
         let w = dirty.x1.saturating_sub(dirty.x0);
         let h = dirty.y1.saturating_sub(dirty.y0);
         *dirty = DirtyRect::empty();
         drop(dirty);
-        if let Some((cx, cy, cw, ch)) = clamp_rect(self.info.width, self.info.height, x0, y0, w, h) {
-            let _ = self.transfer_to_host_2d(1, cx, cy, cw, ch);
-            let _ = self.resource_flush(1, cx, cy, cw, ch);
+        let info = self.info();
+        if let Some((cx, cy, cw, ch)) = clamp_rect(info.width, info.height, x0, y0, w, h) {
+            let resource_id = self.current_resource_id();
+            let _ = self.transfer_to_host_2d(resource_id, cx, cy, cw, ch);
+            let _ = self.resource_flush(resource_id, cx, cy, cw, ch);
         }
     }
 
     /// Performs the flush now operation.
     pub fn flush_now(&self) {
+        // try_lock: see `flush`.
+        let Some(_op) = self.op_lock.try_lock() else {
+            return;
+        };
         let (x0, y0, w, h) = {
             let mut dirty = self.dirty.lock();
             if !dirty.valid {
@@ -1105,36 +1406,38 @@ impl VirtioGpu {
             *dirty = DirtyRect::empty();
             (x0, y0, w, h)
         };
-        if let Some((cx, cy, cw, ch)) = clamp_rect(self.info.width, self.info.height, x0, y0, w, h) {
-            let _ = self.transfer_to_host_2d(1, cx, cy, cw, ch);
-            let _ = self.resource_flush(1, cx, cy, cw, ch);
+        let info = self.info();
+        if let Some((cx, cy, cw, ch)) = clamp_rect(info.width, info.height, x0, y0, w, h) {
+            let resource_id = self.current_resource_id();
+            let _ = self.transfer_to_host_2d(resource_id, cx, cy, cw, ch);
+            let _ = self.resource_flush(resource_id, cx, cy, cw, ch);
         }
     }
 }
 
 impl VirtioDevice {
     fn read_u8(&self, off: usize) -> u8 {
-        unsafe { ((self.mmio + off) as *const u8).read_volatile() }
+        unsafe { ((self.common + off) as *const u8).read_volatile() }
     }
 
     fn write_u8(&self, off: usize, value: u8) {
-        unsafe { ((self.mmio + off) as *mut u8).write_volatile(value) }
+        unsafe { ((self.common + off) as *mut u8).write_volatile(value) }
     }
 
     fn read_u16(&self, off: usize) -> u16 {
-        unsafe { ((self.mmio + off) as *const u16).read_volatile() }
+        unsafe { ((self.common + off) as *const u16).read_volatile() }
     }
 
     fn write_u16(&self, off: usize, value: u16) {
-        unsafe { ((self.mmio + off) as *mut u16).write_volatile(value) }
+        unsafe { ((self.common + off) as *mut u16).write_volatile(value) }
     }
 
     fn read_u32(&self, off: usize) -> u32 {
-        unsafe { ((self.mmio + off) as *const u32).read_volatile() }
+        unsafe { ((self.common + off) as *const u32).read_volatile() }
     }
 
     fn write_u32(&self, off: usize, value: u32) {
-        unsafe { ((self.mmio + off) as *mut u32).write_volatile(value) }
+        unsafe { ((self.common + off) as *mut u32).write_volatile(value) }
     }
 
     #[allow(dead_code)] // Retained VirtIO 64-bit MMIO accessor.
@@ -1149,25 +1452,15 @@ impl VirtioDevice {
         self.write_u32(off + 4, (value >> 32) as u32);
     }
 
-    /// Read `notify_off_multiplier` from the device-specific config.
-    ///
-    /// Transitional devices answer with 0 here while still in legacy mode,
-    /// and the spec fixes the multiplier to 4 in that case.
-    fn read_notify_mult(&mut self) {
-        let mult = self.read_u16(VIRTIO_PCI_DEV_CONFIG) as usize;
-        self.notify_mult = if mult == 0 { 4 } else { mult };
-    }
-
     /// Notify address for the selected queue.
     fn queue_notify(&self, queue_idx: u16) -> Option<usize> {
         self.write_u16(VIRTIO_PCI_QUEUE_SEL, queue_idx);
         let off = self.read_u16(VIRTIO_PCI_QUEUE_NOTIFY_OFF) as usize;
-        let delta = VIRTIO_PCI_NOTIFY_BASE
-            .checked_add(off.checked_mul(self.notify_mult)?)?;
-        if delta.checked_add(4)? > 0x4000 {
+        let delta = off.checked_mul(self.notify_mult)?;
+        if delta.checked_add(4)? > self.notify_len {
             return None;
         }
-        self.mmio.checked_add(delta)
+        self.notify.checked_add(delta)
     }
 
     /// Performs the reset operation.
@@ -1354,6 +1647,7 @@ pub fn init() {
         );
 
         pci_dev.enable_bus_master();
+        pci_dev.enable_memory_space();
 
         match unsafe { VirtioGpu::new(pci_dev) } {
             Ok(gpu) => {
@@ -1391,4 +1685,62 @@ pub fn is_available() -> bool {
 /// Returns framebuffer info.
 pub fn get_framebuffer_info() -> Option<GpuInfo> {
     GPU_INSTANCE.get().map(|gpu| gpu.info())
+}
+
+/// Kernel task that polls the VirtIO GPU display-change event.
+pub extern "C" fn display_poll_task_main() -> ! {
+    // Debounce host resize: the mode switches only after the queried size has
+    // stayed identical for ~500 ms, so a drag-resize does not thrash the GPU.
+    let mut pending: Option<(u32, u32, u64)> = None;
+    loop {
+        crate::process::sleep_current_task_ticks(crate::arch::timer::TIMER_HZ / 4);
+        let Some(gpu) = get_gpu() else {
+            pending = None;
+            continue;
+        };
+        let event = gpu.take_display_event();
+        if !event && pending.is_none() {
+            continue;
+        }
+        let now = crate::process::scheduler::ticks();
+        match gpu.query_display_info() {
+            Ok(Some((width, height))) => {
+                let current = crate::hardware::video::Framebuffer::info()
+                    .map(|info| (info.width, info.height));
+                if current == Some((width, height)) {
+                    pending = None;
+                    continue;
+                }
+                if event {
+                    pending = Some((width, height, now));
+                    continue;
+                }
+                match pending {
+                    Some((pw, ph, since)) if pw == width && ph == height => {
+                        if now.saturating_sub(since) >= crate::arch::timer::TIMER_HZ / 2 {
+                            match crate::hardware::video::vasistas_scheme::set_display_mode(
+                                width, height,
+                            ) {
+                                Ok(()) => log::info!(
+                                    "VirtIO-GPU: display mode changed to {}x{}",
+                                    width,
+                                    height
+                                ),
+                                Err(e) => log::warn!(
+                                    "VirtIO-GPU: display mode change to {}x{} failed: {}",
+                                    width,
+                                    height,
+                                    e
+                                ),
+                            }
+                            pending = None;
+                        }
+                    }
+                    _ => pending = Some((width, height, now)),
+                }
+            }
+            Ok(None) => pending = None,
+            Err(e) => log::warn!("VirtIO-GPU: display info query failed: {}", e),
+        }
+    }
 }

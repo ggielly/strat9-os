@@ -255,7 +255,7 @@ impl NetworkStrate {
             }
 
             if !got_ipc && poll_result == PollResult::None {
-                const MAX_SLEEP_US: u64 = 1_000;
+                const MAX_SLEEP_US: u64 = 10_000;
                 if let Some(delay) = self.interface.poll_delay(now, &self.sockets) {
                     let micros = delay.total_micros().min(MAX_SLEEP_US);
                     if micros > 0 {

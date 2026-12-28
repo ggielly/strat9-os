@@ -45,6 +45,7 @@ use crate::{
     hardware::virtio::gpu,
     memory::{self, phys_to_virt, PhysFrame},
 };
+use alloc::vec::Vec;
 use core::{
     cell::UnsafeCell,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -52,8 +53,45 @@ use core::{
 use spin::Mutex;
 
 /// Maximum supported resolution
-const MAX_WIDTH: u32 = 3840;
-const MAX_HEIGHT: u32 = 2160;
+pub const MAX_WIDTH: u32 = 3840;
+pub const MAX_HEIGHT: u32 = 2160;
+/// Upper bound on one scanout surface (matches HeapScreen's limit).
+pub const MAX_MODE_BYTES: usize = 64 * 1024 * 1024;
+/// Modes offered in the `modes` file and shell help.
+pub const SUPPORTED_MODES: [(u32, u32); 5] = [
+    (640, 480),
+    (800, 600),
+    (1024, 768),
+    (1280, 720),
+    (1280, 1024),
+];
+
+/// True when `(width, height)` is one of the listed modes.
+pub fn is_supported_mode(width: u32, height: u32) -> bool {
+    SUPPORTED_MODES.contains(&(width, height))
+}
+
+/// Validate a runtime display mode.
+pub fn validate_mode(width: u32, height: u32) -> Result<(), &'static str> {
+    if width == 0 || height == 0 {
+        return Err("invalid mode");
+    }
+    if width > MAX_WIDTH
+        || height > MAX_HEIGHT
+        || width > u16::MAX as u32
+        || height > u16::MAX as u32
+    {
+        return Err("mode too large");
+    }
+    let stride = width.checked_mul(4).ok_or("mode stride overflow")?;
+    let size = (stride as usize)
+        .checked_mul(height as usize)
+        .ok_or("mode size overflow")?;
+    if size == 0 || size > MAX_MODE_BYTES {
+        return Err("mode too large");
+    }
+    Ok(())
+}
 
 /// Framebuffer source
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -197,6 +235,9 @@ pub struct Framebuffer {
     /// Scanout buffer owned by the framebuffer (VirtIO GPU only). `None` means
     /// the hardware framebuffer belongs to firmware or another driver.
     double_buffer: Option<OwnedBuffer>,
+    /// Bounded pool of previously used scanout buffers (at most one per order),
+    /// kept forever so lockless readers cannot touch freed scanout memory.
+    retired_buffers: Vec<OwnedBuffer>,
     /// Whether draws target `double_buffer`.
     use_double_buffer: bool,
     /// True when the VirtIO backing IS our double buffer (zero-copy present)
@@ -492,6 +533,7 @@ impl Framebuffer {
             info,
             canvas,
             double_buffer: None,
+            retired_buffers: Vec::new(),
             use_double_buffer,
             zero_copy_backing: false,
         };
@@ -610,6 +652,7 @@ impl Framebuffer {
                 frame: db_frame,
                 order: db_order,
             }),
+            retired_buffers: Vec::new(),
             use_double_buffer: true,
             zero_copy_backing: zero_copy,
         };
@@ -683,6 +726,7 @@ impl Framebuffer {
             info,
             canvas,
             double_buffer: None,
+            retired_buffers: Vec::new(),
             use_double_buffer: false,
             zero_copy_backing: false,
         };
@@ -697,6 +741,157 @@ impl Framebuffer {
             info.stride
         );
 
+        Ok(())
+    }
+
+    /// Switch the VirtIO GPU scanout to a new mode at runtime.
+    ///
+    /// The new backing is created and committed before the old resource is
+    /// released; any failure leaves the old mode working.
+    pub fn set_mode(width: u32, height: u32) -> Result<(), &'static str> {
+        validate_mode(width, height)?;
+        let mut guard = FRAMEBUFFER.lock();
+        let Some(fb) = guard.as_mut() else {
+            return Err("framebuffer unavailable");
+        };
+        if fb.info.source != FramebufferSource::VirtioGpu {
+            return Err("unsupported");
+        }
+        if fb.info.width == width && fb.info.height == height {
+            return Ok(());
+        }
+        let gpu = gpu::get_gpu().ok_or("VirtIO GPU not initialized")?;
+        let stride = width.checked_mul(4).ok_or("mode stride overflow")?;
+        let db_size = (stride as usize)
+            .checked_mul(height as usize)
+            .ok_or("mode size overflow")?;
+
+        let db_pages = db_size.div_ceil(4096);
+        let db_order = db_pages.next_power_of_two().trailing_zeros() as u8;
+        // Reuse a retired buffer of the same order when available; otherwise
+        // allocate a fresh one. Retired buffers are never freed.
+        let (db_frame, db_virt, reused) =
+            if let Some(pos) = fb.retired_buffers.iter().position(|b| b.order == db_order) {
+                let buf = fb.retired_buffers.swap_remove(pos);
+                (buf.frame, buf.virt, true)
+            } else {
+                let frame = crate::sync::with_irqs_disabled(|token| {
+                    memory::allocate_phys_contiguous(token, db_order)
+                })
+                .map_err(|_| "out of memory")?;
+                let virt = phys_to_virt(frame.start_address.as_u64()) as *mut u8;
+                (frame, virt, false)
+            };
+        let db_phys = db_frame.start_address.as_u64();
+        // SAFETY: `db_virt` is a contiguous buffer of at least `db_size` bytes
+        // (freshly allocated or retired with the same order, hence same size).
+        unsafe {
+            core::ptr::write_bytes(db_virt, 0, db_size);
+        }
+
+        let old_resource_id = gpu.current_resource_id();
+        let new_resource_id = if old_resource_id == 1 { 2 } else { 1 };
+        if let Err(e) =
+            gpu.create_scanout_resource(new_resource_id, width, height, db_phys, db_size)
+        {
+            // A reused buffer may still be referenced by a GPU resource, so
+            // only a fresh allocation can be safely returned to the allocator.
+            if !reused {
+                crate::sync::with_irqs_disabled(|token| {
+                    memory::free_phys_contiguous(token, db_frame, db_order);
+                });
+            }
+            return Err(e);
+        }
+        if let Err(e) = gpu.commit_scanout_resource(
+            new_resource_id,
+            width,
+            height,
+            stride,
+            db_phys,
+            db_virt,
+            db_size,
+        ) {
+            let _ = gpu.unref_resource(new_resource_id);
+            if !reused {
+                crate::sync::with_irqs_disabled(|token| {
+                    memory::free_phys_contiguous(token, db_frame, db_order);
+                });
+            }
+            return Err(e);
+        }
+
+        let format = fb.info.format;
+        let new_info = FramebufferInfo {
+            base: db_phys,
+            base_virt: db_virt as usize,
+            width,
+            height,
+            stride,
+            format,
+            source: FramebufferSource::VirtioGpu,
+        };
+        // Old scanout buffers are never returned to the allocator: lockless
+        // SimpleDisplayAdapter::update_plane may still copy to an old
+        // base_virt from a Framebuffer::info() snapshot, and taking the
+        // FRAMEBUFFER lock there would hold a spinlock across GPU present or
+        // sleep. Instead they stay in scanout memory in a bounded pool (at
+        // most one per order) and are reused by a later mode switch.
+        let old_buffer = fb.double_buffer.replace(OwnedBuffer {
+            virt: db_virt,
+            frame: db_frame,
+            order: db_order,
+        });
+        fb.info = new_info;
+        fb.canvas = CanvasBuffer {
+            addr: db_virt,
+            width: width as usize,
+            height: height as usize,
+            pitch: stride as usize,
+            bpp: format.bits_per_pixel as u16,
+            back_buffer: None,
+            draw_to_back: false,
+            dirty: DirtyRectSet::empty(),
+            track_dirty: true,
+            present_pending: false,
+            last_present_tick: 0,
+            ops: FramebufferOps::detect(),
+            wc: false,
+            present_row_buf: None,
+        };
+        fb.use_double_buffer = true;
+        fb.zero_copy_backing = true;
+        publish_info(new_info);
+        if let Err(e) = gpu.present_scanout_rect(0, 0, width, height) {
+            log::warn!("[FB] mode present failed: {}", e);
+        }
+        match gpu.unref_resource(old_resource_id) {
+            Ok(()) => {
+                if let Some(old) = old_buffer {
+                    if fb.retired_buffers.iter().any(|b| b.order == old.order) {
+                        log::warn!(
+                            "[FB] retired buffer pool already holds order {}; leaking old buffer",
+                            old.order
+                        );
+                    } else {
+                        fb.retired_buffers.push(old);
+                    }
+                }
+            }
+            Err(e) => log::warn!(
+                "[FB] old scanout resource {} unref failed ({}); old buffer leaked",
+                old_resource_id,
+                e
+            ),
+        }
+        drop(guard);
+        log::info!(
+            "[FB] VirtIO GPU mode set: {}x{} @ {}bpp, stride={}",
+            new_info.width,
+            new_info.height,
+            new_info.format.bits_per_pixel,
+            new_info.stride
+        );
         Ok(())
     }
 

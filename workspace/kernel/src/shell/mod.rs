@@ -371,9 +371,9 @@ pub extern "C" fn shell_main() -> ! {
         // the `/dev/input/kbd` ring while present. Stay dormant but alive: keep
         // the partly typed line, poll nothing, so keystrokes reach the desktop.
         if !crate::vasistas_state::kernel_fb_allowed() {
-            // One tick is enough to notice the display server exiting without
+            // A 10 ms sleep is enough to notice the display server exiting without
             // spinning: `yield_task` would re-run this loop at full speed.
-            crate::process::sleep_current_task_ticks(1);
+            crate::process::sleep_current_task_ticks(crate::arch::timer::TIMER_HZ / 100);
             continue;
         }
 

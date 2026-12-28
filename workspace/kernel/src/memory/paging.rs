@@ -302,6 +302,71 @@ pub fn map_page_kernel(
     Ok(())
 }
 
+/// Base virtual address for kernel-global high-half MMIO mappings whose
+/// physical BAR cannot live in the HHDM (`phys_to_virt` would wrap into the
+/// low half).
+///
+/// Starts at the end of the 1 GiB vmalloc arena (0xffff_c000_4000_0000), inside
+/// the same PML4[384] subtree that `vmalloc::init()` anchors before any user
+/// address space exists. User address spaces clone that PML4 entry (sharing
+/// the PDPT table), so mappings added here later are visible from user CR3s
+/// too.
+///
+/// Slot stride is 1 MiB. Slots must not collide:
+/// - 0: xHCI
+/// - 1: virtio-gpu common
+/// - 2: virtio-gpu notify
+/// - 3: virtio-gpu device config
+pub const MMIO_HIGH_VA_BASE: u64 = 0xffff_c000_4000_0000;
+const MMIO_HIGH_SLOT_STRIDE: u64 = 0x10_0000;
+
+/// Map `[phys_base, phys_base + len)` into the shared high-half MMIO slot and
+/// return the virtual address corresponding to `phys_base` (exact window
+/// start, accounting for an unaligned `phys_base`).
+///
+/// # Safety
+/// The physical range must be valid MMIO; the caller must not hand the same
+/// slot to two devices and must not access the returned address beyond `len`.
+pub unsafe fn map_mmio_high(
+    phys_base: u64,
+    len: usize,
+    slot: usize,
+) -> Result<usize, &'static str> {
+    if len == 0 {
+        return Err("MMIO high-half map: zero length");
+    }
+    let phys_end = phys_base
+        .checked_add(len as u64)
+        .ok_or("MMIO high-half map: physical range overflow")?;
+    let slot_off = (slot as u64)
+        .checked_mul(MMIO_HIGH_SLOT_STRIDE)
+        .ok_or("MMIO high-half map: slot overflow")?;
+    let base_va = MMIO_HIGH_VA_BASE
+        .checked_add(slot_off)
+        .ok_or("MMIO high-half map: VA overflow")?;
+    let phys_aligned = phys_base & !0xFFF;
+    let mapped_end = phys_end
+        .checked_add(0xFFF)
+        .ok_or("MMIO high-half map: length overflow")?
+        & !0xFFF;
+    if mapped_end - phys_aligned > MMIO_HIGH_SLOT_STRIDE {
+        return Err("MMIO high-half map: window exceeds slot");
+    }
+    let flags = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::NO_EXECUTE
+        | PageTableFlags::NO_CACHE
+        | PageTableFlags::WRITE_THROUGH;
+    let mut off = 0u64;
+    while phys_aligned + off < mapped_end {
+        let page = Page::containing_address(VirtAddr::new(base_va + off));
+        let frame = X86PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(phys_aligned + off));
+        map_page_kernel(page, frame, flags)?;
+        off += 4096;
+    }
+    Ok((base_va + (phys_base & 0xFFF)) as usize)
+}
+
 /// Unmap a page from the active CR3, returning the physical frame.
 pub fn unmap_page(page: Page<Size4KiB>) -> Result<X86PhysFrame<Size4KiB>, &'static str> {
     #[cfg(target_arch = "riscv64")]

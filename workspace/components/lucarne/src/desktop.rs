@@ -484,7 +484,7 @@ struct ContextMenu {
     y: i32,
 }
 
-const DESKTOP_MENU: [MenuItem; 11] = [
+const DESKTOP_MENU: [MenuItem; 12] = [
     MenuItem {
         label: "Open Files",
         shortcut: "",
@@ -494,6 +494,13 @@ const DESKTOP_MENU: [MenuItem; 11] = [
     },
     MenuItem {
         label: "Open Settings",
+        shortcut: "",
+        enabled: true,
+        separator: false,
+        checked: false,
+    },
+    MenuItem {
+        label: "Screen Resolution",
         shortcut: "",
         enabled: true,
         separator: false,
@@ -807,6 +814,8 @@ pub struct Desktop {
     theme: ThemeKind,
     /// Set by any logout entry point; `main` swaps back to the login screen.
     logout_requested: bool,
+    /// Pending screen-resolution request from the Resolution app.
+    output_request: Option<(u32, u32)>,
 }
 
 pub use lucarne_core::geom::{panel_entry_count, point_in, Damage, PANEL_MAX_ENTRIES};
@@ -888,6 +897,7 @@ impl Desktop {
             screen_h,
             theme,
             logout_requested: false,
+            output_request: None,
         }
     }
 
@@ -2302,6 +2312,10 @@ impl Desktop {
                     let opened = self.open(WinKind::Settings);
                     dmg.merge(opened);
                 }
+                "Screen Resolution" => {
+                    let opened = self.open(WinKind::Resolution);
+                    dmg.merge(opened);
+                }
                 "Open Terminal" => {
                     let opened = self.open(WinKind::Terminal);
                     dmg.merge(opened);
@@ -2777,6 +2791,89 @@ impl Desktop {
     }
 
     /// Periodic tick: expire the toast and tick the focused app.
+    /// Take an output-mode request emitted by an app, if any.
+    pub fn take_output_request(&mut self) -> Option<(u32, u32)> {
+        self.output_request.take()
+    }
+
+    /// Feed the result of an output-mode request back to the Resolution app.
+    pub fn output_mode_result(&mut self, width: u32, height: u32, result: Result<(), u32>) -> Damage {
+        let mut dmg = self.damage();
+        let ws = self.active_workspace;
+        if let Some(index) = self.workspaces[ws]
+            .wins
+            .iter()
+            .position(|win| win.kind == WinKind::Resolution)
+        {
+            self.deliver_to_app(index, &mut dmg, |app, _env, _out| {
+                app.output_mode_result(width, height, result)
+            });
+        }
+        dmg.set_full();
+        dmg
+    }
+
+    /// Fit the desktop, windows and work area to a new screen size.
+    pub fn resize(&mut self, screen_w: u32, screen_h: u32) -> Damage {
+        let mut scratch = self.damage();
+        self.cancel_app_capture(&mut scratch);
+        self.screen_w = screen_w.max(1);
+        self.screen_h = screen_h.max(1);
+        self.drag = None;
+        self.overlay = None;
+        self.overlay_alt = false;
+        self.start_menu = false;
+        self.menu_hover = None;
+        self.start_menu_scroll = 0;
+        self.context_menu = None;
+        self.dropdown = None;
+        self.last_title_click = None;
+        self.app_pointer_button = None;
+        self.pointer_x = self.pointer_x.clamp(0, (self.screen_w - 1) as i32);
+        self.pointer_y = self.pointer_y.clamp(0, (self.screen_h - 1) as i32);
+        if let Some(index) = self.selected_icon {
+            if !win95::desktop_icon_visible(index, self.screen_h) {
+                self.selected_icon = None;
+            }
+        }
+        let work_w = self.screen_w;
+        let work_h = self.screen_h.saturating_sub(panel_h(self.theme)).max(1);
+        let theme = self.theme;
+        for workspace in self.workspaces.iter_mut() {
+            for win in workspace.wins.iter_mut() {
+                let (min_w, min_h) = min_frame(theme, win.kind);
+                let fit = |x: i32, y: i32, w: u32, h: u32| {
+                    let w = w.min(work_w).max(min_w.min(work_w)).max(1);
+                    let h = h.min(work_h).max(min_h.min(work_h)).max(1);
+                    let x = x.clamp(0, work_w.saturating_sub(w) as i32);
+                    let y = y.clamp(0, work_h.saturating_sub(h) as i32);
+                    (x, y, w, h)
+                };
+                if win.maximized {
+                    win.x = 0;
+                    win.y = 0;
+                    win.w = work_w;
+                    win.h = work_h;
+                    if let Some(restore) = win.restore {
+                        win.restore = Some(fit(restore.0, restore.1, restore.2, restore.3));
+                    }
+                } else {
+                    let (x, y, w, h) = fit(win.x, win.y, win.w, win.h);
+                    win.x = x;
+                    win.y = y;
+                    win.w = w;
+                    win.h = h;
+                    if let Some(restore) = win.restore {
+                        win.restore = Some(fit(restore.0, restore.1, restore.2, restore.3));
+                    }
+                }
+            }
+        }
+        let mut dmg = self.damage();
+        dmg.set_full();
+        dmg
+    }
+
     pub fn tick(&mut self, now_ns: u64) -> Damage {
         self.now_ns = now_ns;
         let mut dmg = self.damage();
@@ -2973,6 +3070,9 @@ impl Desktop {
                         }
                     }
                     dmg.set_full();
+                }
+                AppAction::SetOutputMode { width, height } => {
+                    self.output_request = Some((width, height));
                 }
                 AppAction::TrashPath(path) => self.trash_path(path, dmg),
                 AppAction::RestoreTrash(index) => self.restore_trash(index, dmg),

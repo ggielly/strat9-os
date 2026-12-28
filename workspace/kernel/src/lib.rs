@@ -1583,6 +1583,21 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
                 Ok(task) => process::add_task(task),
                 Err(err) => serial_println!("[WARN] Serial task unavailable: {}", err),
             }
+            if hardware::video::Framebuffer::source()
+                == hardware::video::FramebufferSource::VirtioGpu
+            {
+                match process::Task::new_kernel_task_with_stack(
+                    hardware::virtio::gpu::display_poll_task_main,
+                    "virtio-gpu-display-poll",
+                    process::TaskPriority::Normal,
+                    64 * 1024,
+                ) {
+                    Ok(task) => process::add_task(task),
+                    Err(err) => {
+                        serial_println!("[WARN] VirtIO GPU display poll task unavailable: {}", err)
+                    }
+                }
+            }
         }
         crate::e9_mark!(b'Y');
         let spawn_status_line = !arch::vga::is_lite();

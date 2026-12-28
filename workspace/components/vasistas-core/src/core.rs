@@ -636,6 +636,31 @@ impl<B: Backend> DisplayCore<B> {
         self.output_height = height.max(1);
     }
 
+    /// Resize the output and clamp every live surface into the new bounds.
+    ///
+    /// Queues a full-screen repaint so the backend redraws the new output.
+    pub fn resize_output(&mut self, width: u32, height: u32) {
+        self.output_width = width.max(1);
+        self.output_height = height.max(1);
+        let x_max = (self.output_width - 1).min(i32::MAX as u32) as u32;
+        let y_max = (self.output_height - 1).min(i32::MAX as u32) as u32;
+        for session in self.sessions.iter_mut().flatten() {
+            for surface in session.surfaces.iter_mut().flatten() {
+                if surface.destroyed {
+                    continue;
+                }
+                surface.x = surface.x.min(x_max);
+                surface.y = surface.y.min(y_max);
+            }
+        }
+        self.push_screen_dirty(Rect {
+            x: 0,
+            y: 0,
+            w: self.output_width,
+            h: self.output_height,
+        });
+    }
+
     /// Move `surface` to `(x, y)` with a new size, bumping its configure
     /// serial (`SET_GEOMETRY`).
     ///
@@ -3368,6 +3393,44 @@ mod tests {
                 FORMAT_XRGB8888
             ),
             Err(CoreError::BadObject)
+        );
+    }
+
+    #[test]
+    fn resize_output_clamps_surfaces_and_marks_full_dirty() {
+        let (mut core, session) = new_core();
+        let surface = add_surface(&mut core, session);
+        core.set_geometry(session, surface, 400, 300, 16, 16, FORMAT_XRGB8888)
+            .unwrap();
+        let _ = core.take_screen_dirty();
+        core.resize_output(100, 50);
+        let record = core.surface(session, surface).unwrap();
+        assert_eq!((record.x, record.y), (99, 49));
+        let (rects, count) = core.take_screen_dirty();
+        assert_eq!(count, 1);
+        assert_eq!(
+            rects[0],
+            Rect {
+                x: 0,
+                y: 0,
+                w: 100,
+                h: 50
+            }
+        );
+
+        core.resize_output(0, 0);
+        let record = core.surface(session, surface).unwrap();
+        assert_eq!((record.x, record.y), (0, 0));
+        let (rects, count) = core.take_screen_dirty();
+        assert_eq!(count, 1);
+        assert_eq!(
+            rects[0],
+            Rect {
+                x: 0,
+                y: 0,
+                w: 1,
+                h: 1
+            }
         );
     }
 
