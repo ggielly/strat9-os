@@ -20,7 +20,35 @@
  * Copyright (C) 2023-26 Guillaume Gielly
  */
 
-use std::env;
+use std::{
+    env,
+    path::{Path, PathBuf},
+};
+
+/// Locate NASM when it is not on PATH, as with the default Windows installer.
+fn find_nasm() -> Option<PathBuf> {
+    let exe = if cfg!(windows) { "nasm.exe" } else { "nasm" };
+    if let Some(path) = env::var_os("PATH") {
+        if let Some(found) = env::split_paths(&path)
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map(|dir| dir.join(exe))
+            .find(|candidate| candidate.is_file())
+        {
+            return Some(found);
+        }
+    }
+    if cfg!(windows) {
+        for var in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+            if let Some(base) = env::var_os(var) {
+                let candidate = Path::new(&base).join("NASM").join(exe);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
 
 /// Entry point for this component.
 fn main() {
@@ -40,7 +68,11 @@ fn main() {
     println!("cargo:rerun-if-changed=linker.ld");
 
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    if target_arch == "x86_64" {
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    // The AVX2 assembly entry points are not referenced by current host builds
+    // (AVX2 variants are disabled); Windows hosts also lack NASM/MSVC `lib.exe`
+    // outside a developer prompt, so skip writing that unused archive there.
+    if target_arch == "x86_64" && target_os != "windows" {
         let asm_dir = format!("{manifest_dir}/src/framebuffer/x86/asm");
 
         println!("cargo:rerun-if-changed=src/framebuffer/x86/asm/fill_avx2.asm");
@@ -48,16 +80,15 @@ fn main() {
         println!("cargo:rerun-if-changed=src/framebuffer/x86/asm/x86inc.asm");
 
         // Use nasm-rs to assemble the x86inc.asm-based NASM files (dav1d style)
-        // Output format: elf64 for ELF (kernel), win64 for PE (host checks).
-        // NASM's win64 backend does not accept `-F dwarf`; host checks on
-        // Windows therefore build the objects without debug info.
-        let is_windows = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default() == "windows";
-        let out_format = if is_windows { "win64" } else { "elf64" };
-
         let mut assembly = nasm_rs::Build::new();
-        // Honor an explicit NASM path (useful on Windows where `nasm` is not
-        // always in PATH and nasm-rs probes `nasm` without the `.exe` suffix).
-        if let Ok(nasm) = env::var("NASM") {
+        // Honor an explicit NASM path, then probe PATH and standard Windows
+        // install directories (nasm-rs does not append `.exe` on Windows).
+        println!("cargo:rerun-if-env-changed=NASM");
+        if let Some(nasm) = env::var_os("NASM")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(find_nasm)
+        {
             assembly.nasm(nasm);
         }
         // nasm-rs otherwise selects MSVC's lib.exe from the HOST platform,
@@ -70,15 +101,11 @@ fn main() {
             assembly.file(file);
         }
         assembly.flag(&format!("-I{asm_dir}/"));
-        assembly.flag(&format!("-f{out_format}"));
+        assembly.flag("-felf64");
         assembly.flag("-DARCH_X86_64=1");
-        if !is_windows {
-            // The win64 backend of NASM does not accept DWARF debug output;
-            // host checks on Windows build the objects without debug info.
-            assembly.flag("-g");
-            assembly.flag("-F");
-            assembly.flag("dwarf");
-        }
+        assembly.flag("-g");
+        assembly.flag("-F");
+        assembly.flag("dwarf");
         assembly
             .compile("libframebuffer_asm.a")
             .expect("NASM assembly of framebuffer routines failed");
