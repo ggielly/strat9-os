@@ -44,7 +44,7 @@ use strate_web_admin::{json_escape, net, AuthFailure, RateLimiter};
 
 const DAEMON_PATH: &str = "/srv/s9vm/vmm";
 const DAEMON_MSG_TYPE: u32 = 0;
-static AUTH: RateLimiter = RateLimiter::new();
+pub(crate) static AUTH: RateLimiter = RateLimiter::new();
 
 pub struct Reply {
     status: StatusCode,
@@ -108,7 +108,7 @@ fn authorize(token: &str, provided: &str) -> Result<(), Reply> {
     }
 }
 
-fn daemon_request(request: ControlRequest<'_>) -> Result<ControlResponse, ApiError> {
+pub(crate) fn daemon_request(request: ControlRequest<'_>) -> Result<ControlResponse, ApiError> {
     let mut buf = [0u8; MAX_PAYLOAD];
     let len = request
         .encode(&mut buf)
@@ -247,7 +247,7 @@ fn dispatch(method: &str, path: &str, query: &str, body: &[u8]) -> Reply {
 }
 
 struct Api {
-    token: String,
+    token: &'static str,
 }
 
 impl PathRouterService for Api {
@@ -301,6 +301,6 @@ impl PathRouterService for Api {
 }
 
 /// Builds the HTTP router with the given access token.
-pub fn build_router(token: String) -> picoserve::Router<impl picoserve::routing::PathRouter> {
+pub fn build_router(token: &'static str) -> picoserve::Router<impl picoserve::routing::PathRouter> {
     picoserve::Router::from_service(Api { token })
 }

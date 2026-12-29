@@ -22,9 +22,10 @@
 
 //! Host-testable routing and request parsing for `s9vm-webadmin`.
 //!
-//! The binary serves plain HTTP on TCP port 8081 from a NET-family silo and
-//! speaks the `s9vm-control` wire protocol to the daemon at `/srv/s9vm/vmm`.
-//! The silo's only grant is the read-only `/srv/s9vm/vmm` path.
+//! The binary serves plain HTTP and WebSocket console upgrades on TCP port
+//! 8081 from a NET-family silo and speaks the `s9vm-control` wire protocol to
+//! the daemon at `/srv/s9vm/vmm`. The silo's only grant is the read-only
+//! `/srv/s9vm/vmm` path.
 //!
 //! # HTTP API
 //!
@@ -40,6 +41,7 @@
 //! | `DELETE` | `/api/vms/<id>` | destroy, `200 {"ok":true}` |
 //! | `GET` | `/api/vms/<id>/console` | drained console output, `200 application/octet-stream` (may be empty) |
 //! | `POST` | `/api/vms/<id>/console` | request body is console input, `200 {"written":N}` |
+//! | `GET` | `/api/vms/<id>/console/ws` | WebSocket upgrade for the interactive console |
 //!
 //! Every endpoint except `GET /api/health` requires
 //! `Authorization: Bearer <token>`. The token is read from
@@ -66,9 +68,20 @@
 //! through `CONSOLE_WRITE` and replies `200 {"written":N}` with the accepted
 //! byte count. The body is still capped at [`MAX_REQUEST_BODY`] bytes, replies
 //! carry `Cache-Control: no-store`, and the same bearer authentication, rate
-//! limiter and read-only `/srv/s9vm/vmm` grant apply. The console is REST-only;
-//! the silo still talks only to the daemon and needs no new grant or
-//! capability.
+//! limiter and read-only `/srv/s9vm/vmm` grant apply.
+//!
+//! `GET /api/vms/<id>/console/ws` upgrades to a WebSocket console. The first
+//! client data frame must be a single masked text or binary frame carrying the
+//! raw access token (never taken from the URL query); it must arrive within
+//! 2 s of the `101` response and is checked through the same rate limiter.
+//! Only one socket may be open per VM at a time (policy close `1008`
+//! otherwise), and the server serves at most four client connections
+//! concurrently on its cooperative loop. Afterwards, data frames (including
+//! fragmented messages) are forwarded as console input and console output is
+//! polled every 20 ms and sent as binary frames. Invalid frames close with
+//! `1002`/`1009`, invalid text with `1007`, an unknown VM with `1000`, and
+//! daemon failures or short-write exhaustion with `1011`; the server still
+//! talks only to the daemon and needs no new grant or capability.
 
 #![no_std]
 
@@ -84,6 +97,8 @@ use s9vm_control::{
     STATUS_LIMIT, STATUS_NOT_FOUND,
 };
 use strate_web_admin::query_param;
+
+pub mod ws;
 
 /// Maximum accepted HTTP request body size in bytes.
 pub const MAX_REQUEST_BODY: usize = 256;
