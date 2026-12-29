@@ -213,7 +213,8 @@ use strat9_abi::vmm::{
 };
 use s9vm_control::{
     DecodeError, Header, Request, Response, VmEntry, VmList, HEADER_LEN, IMAGE_NAME_MAX,
-    MAX_LIST_ENTRIES, MAX_PAYLOAD, STATUS_ALREADY_EXISTS, STATUS_BAD_STATE, STATUS_INTERNAL,
+    MAX_CONSOLE_READ, MAX_CONSOLE_WRITE, MAX_LIST_ENTRIES, MAX_PAYLOAD,
+    STATUS_ALREADY_EXISTS, STATUS_BAD_STATE, STATUS_INTERNAL,
     STATUS_INVALID_IMAGE, STATUS_INVALID_NAME, STATUS_LIMIT, STATUS_NOT_FOUND, VMM_NAME_MAX,
     valid_image_name,
 };
@@ -645,6 +646,38 @@ fn vmm_exit_complete(vcpu: u64, value: u64, advance: u64) -> Result<(), Error> {
         )
     }
     .map(|_| ())
+}
+
+/// `SYS_VMM_CONSOLE_INPUT`: queue bytes for the guest console (non-blocking,
+/// may accept fewer bytes than offered).
+fn vmm_console_input(world: u64, bytes: &[u8]) -> Result<u64, Error> {
+    // SAFETY: `bytes` is a live userspace buffer; the kernel copies it before
+    // returning.
+    unsafe {
+        strat9_syscall::syscall3(
+            number::SYS_VMM_CONSOLE_INPUT,
+            world as usize,
+            bytes.as_ptr() as usize,
+            bytes.len(),
+        )
+    }
+    .map(|value| value as u64)
+}
+
+/// `SYS_VMM_CONSOLE_OUTPUT`: drain guest console output into `buf`
+/// (non-blocking; returns the number of bytes written, possibly zero).
+fn vmm_console_output(world: u64, buf: &mut [u8]) -> Result<u64, Error> {
+    // SAFETY: `buf` is a live userspace buffer; the kernel writes at most
+    // `buf.len()` bytes into it.
+    unsafe {
+        strat9_syscall::syscall3(
+            number::SYS_VMM_CONSOLE_OUTPUT,
+            world as usize,
+            buf.as_mut_ptr() as usize,
+            buf.len(),
+        )
+    }
+    .map(|value| value as u64)
 }
 
 // ---------------------------------------------------------------------------
@@ -2566,6 +2599,67 @@ fn daemon_destroy(id: u64) -> Response {
     }
 }
 
+/// Drains pending console output for a live world (non-blocking).
+fn daemon_console_read(id: u64) -> Response {
+    let handle = {
+        let state = DAEMON.lock();
+        let Some(slot) = state.slots.iter().find(|slot| slot.live && slot.id == id) else {
+            return Response::Error {
+                code: STATUS_NOT_FOUND,
+            };
+        };
+        slot.handle
+    };
+    let mut buf = [0u8; MAX_CONSOLE_READ];
+    match vmm_console_output(handle, &mut buf) {
+        Ok(count) if count as usize <= MAX_CONSOLE_READ => Response::ConsoleData {
+            len: count as u16,
+            bytes: buf,
+        },
+        Ok(_) => Response::Error {
+            code: STATUS_INTERNAL,
+        },
+        Err(Error::NotFound) => Response::Error {
+            code: STATUS_NOT_FOUND,
+        },
+        Err(_) => Response::Error {
+            code: STATUS_INTERNAL,
+        },
+    }
+}
+
+/// Queues console input for a live world (non-blocking, may accept short).
+fn daemon_console_write(id: u64, bytes: &[u8]) -> Response {
+    let handle = {
+        let state = DAEMON.lock();
+        let Some(slot) = state.slots.iter().find(|slot| slot.live && slot.id == id) else {
+            return Response::Error {
+                code: STATUS_NOT_FOUND,
+            };
+        };
+        slot.handle
+    };
+    if bytes.is_empty() {
+        return Response::ConsoleWritten { accepted: 0 };
+    }
+    if bytes.len() > MAX_CONSOLE_WRITE {
+        return Response::Error {
+            code: STATUS_INTERNAL,
+        };
+    }
+    match vmm_console_input(handle, bytes) {
+        Ok(accepted) => Response::ConsoleWritten {
+            accepted: accepted.min(u16::MAX as u64) as u16,
+        },
+        Err(Error::NotFound) => Response::Error {
+            code: STATUS_NOT_FOUND,
+        },
+        Err(_) => Response::Error {
+            code: STATUS_INTERNAL,
+        },
+    }
+}
+
 /// Decodes one IPC payload and dispatches the request.
 fn daemon_handle_request(payload: &[u8]) -> Response {
     if payload.len() < HEADER_LEN {
@@ -2607,6 +2701,8 @@ fn daemon_handle_request(payload: &[u8]) -> Response {
         Request::Start { id, image } => daemon_start(id, false, image),
         Request::Pause { id } => daemon_pause(id),
         Request::Resume { id } => daemon_resume(id),
+        Request::ConsoleRead { id } => daemon_console_read(id),
+        Request::ConsoleWrite { id, bytes } => daemon_console_write(id, bytes),
     }
 }
 
@@ -2648,6 +2744,59 @@ fn daemon_backoff(attempt: usize) {
     }
 }
 
+/// Selftest console image name and expected banner/probe bytes.
+const SELFTEST_CONSOLE_NAME: &[u8] = b"console";
+const SELFTEST_CONSOLE_IMAGE: &[u8] = b"console";
+const SELFTEST_BANNER: &[u8] = b"s9vm-console-image: ready\n";
+const SELFTEST_PROBE: &[u8] = b"s9vm-echo-probe";
+/// Bounded polling for console output: wall-clock and iteration cap.
+const SELFTEST_CONSOLE_TIMEOUT_MS: u64 = 5000;
+const SELFTEST_CONSOLE_MAX_POLLS: usize = 100_000;
+const SELFTEST_CONSOLE_SEEN_MAX: usize = 256;
+
+fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|window| window == needle)
+}
+
+/// Drains console output until `needle` appears or the bounded poll expires.
+fn selftest_console_wait_for(id: u64, needle: &[u8]) -> bool {
+    let mut seen = [0u8; SELFTEST_CONSOLE_SEEN_MAX];
+    let mut seen_len = 0usize;
+    let started = monotonic_ms();
+    for _ in 0..SELFTEST_CONSOLE_MAX_POLLS {
+        match daemon_console_read(id) {
+            Response::ConsoleData { len, bytes } => {
+                let n = len as usize;
+                if n > MAX_CONSOLE_READ {
+                    return false;
+                }
+                if n > 0 {
+                    if seen_len + n > seen.len() {
+                        let drop = (seen_len + n - seen.len()).min(seen_len);
+                        seen.copy_within(drop..seen_len, 0);
+                        seen_len -= drop;
+                    }
+                    let keep = n.min(seen.len());
+                    seen[seen_len..seen_len + keep]
+                        .copy_from_slice(&bytes[n - keep..n]);
+                    seen_len += keep;
+                    if bytes_contain(&seen[..seen_len], needle) {
+                        return true;
+                    }
+                }
+            }
+            _ => return false,
+        }
+        if started != 0
+            && monotonic_ms().saturating_sub(started) > SELFTEST_CONSOLE_TIMEOUT_MS
+        {
+            return false;
+        }
+        let _ = call::sched_yield();
+    }
+    false
+}
+
 /// Drives one world through the whole lifecycle before serving clients. A
 /// PAUSE that does not stop the RUN hangs RESUME on the join, failing the gate.
 fn daemon_selftest() -> bool {
@@ -2661,19 +2810,51 @@ fn daemon_selftest() -> bool {
         }
     };
     let ok = |response: Response| matches!(response, Response::Ok);
-    let Response::Created { id } = send(Request::Create { name: b"selftest" }) else {
-        return false;
+    let spin_ok = match send(Request::Create { name: b"selftest" }) {
+        Response::Created { id } => {
+            let mut passed = ok(daemon_start(id, true, b""));
+            for _ in 0..2 {
+                daemon_backoff(8);
+                passed = passed && ok(send(Request::Pause { id }));
+                passed = passed && ok(send(Request::Resume { id }));
+            }
+            daemon_backoff(8);
+            // Destroy a running world, whatever happened above, to leave no slot behind.
+            let destroyed = ok(send(Request::Destroy { id }));
+            passed && destroyed && !ok(send(Request::Destroy { id }))
+        }
+        _ => false,
     };
-    let mut passed = ok(daemon_start(id, true, b""));
-    for _ in 0..2 {
-        daemon_backoff(8);
-        passed = passed && ok(send(Request::Pause { id }));
-        passed = passed && ok(send(Request::Resume { id }));
-    }
-    daemon_backoff(8);
-    // Destroy a running world, whatever happened above, to leave no slot behind.
-    let destroyed = ok(send(Request::Destroy { id }));
-    passed && destroyed && !ok(send(Request::Destroy { id }))
+    let console_ok = match send(Request::Create {
+        name: SELFTEST_CONSOLE_NAME,
+    }) {
+        Response::Created { id } => {
+            let mut passed = false;
+            if ok(send(Request::Start {
+                id,
+                image: SELFTEST_CONSOLE_IMAGE,
+            })) {
+                let banner = selftest_console_wait_for(id, SELFTEST_BANNER);
+                let wrote = matches!(
+                    send(Request::ConsoleWrite {
+                        id,
+                        bytes: SELFTEST_PROBE,
+                    }),
+                    Response::ConsoleWritten { accepted } if accepted as usize == SELFTEST_PROBE.len()
+                );
+                let echo = wrote && selftest_console_wait_for(id, SELFTEST_PROBE);
+                passed = banner && wrote && echo;
+            }
+            let destroyed = ok(send(Request::Destroy { id }));
+            passed && destroyed && !ok(send(Request::Destroy { id }))
+        }
+        _ => false,
+    };
+    log!(
+        "[s9vm-vmm] daemon selftest console {}",
+        if console_ok { "PASS" } else { "FAIL" }
+    );
+    spin_ok && console_ok
 }
 
 /// Serves `/srv/s9vm/vmm` forever. Returns only when the port cannot be bound.

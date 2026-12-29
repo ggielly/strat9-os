@@ -38,6 +38,8 @@
 //! | `POST` | `/api/vms/<id>/resume` | `200 {"ok":true}` |
 //! | `POST` | `/api/vms/<id>/destroy` | `200 {"ok":true}` |
 //! | `DELETE` | `/api/vms/<id>` | destroy, `200 {"ok":true}` |
+//! | `GET` | `/api/vms/<id>/console` | drained console output, `200 application/octet-stream` (may be empty) |
+//! | `POST` | `/api/vms/<id>/console` | request body is console input, `200 {"written":N}` |
 //!
 //! Every endpoint except `GET /api/health` requires
 //! `Authorization: Bearer <token>`. The token is read from
@@ -55,15 +57,18 @@
 //! return `400`. Daemon status codes map to HTTP statuses through
 //! [`status_error`].
 //!
-//! # Console exclusion
+//! # Console relay
 //!
-//! Guest console relay (`/dev/vmm/<id>/console`) is intentionally not exposed.
-//! Opening that file requires the caller task's live `ResourceType::Vmm`
-//! capability for the world, and `/dev/vmm/info` / `worlds` additionally
-//! require silo admin rights. This NET-family silo never calls
-//! `SYS_VMM_CREATE` and holds no Vmm capability; its only grant is read-only
-//! `/srv/s9vm/vmm`. Exposing the console would require widening privileges or
-//! a capability/protocol change, so it stays out of this component.
+//! `GET /api/vms/<id>/console` drains pending guest console output through the
+//! daemon's `CONSOLE_READ` request and replies `200` with
+//! `application/octet-stream` (the body may be empty).
+//! `POST /api/vms/<id>/console` forwards the request body as console input
+//! through `CONSOLE_WRITE` and replies `200 {"written":N}` with the accepted
+//! byte count. The body is still capped at [`MAX_REQUEST_BODY`] bytes, replies
+//! carry `Cache-Control: no-store`, and the same bearer authentication, rate
+//! limiter and read-only `/srv/s9vm/vmm` grant apply. The console is REST-only;
+//! the silo still talks only to the daemon and needs no new grant or
+//! capability.
 
 #![no_std]
 
@@ -95,6 +100,8 @@ pub enum Action {
     Pause(u64),
     Resume(u64),
     Destroy(u64),
+    ConsoleRead(u64),
+    ConsoleWrite(u64),
 }
 
 /// Why an HTTP method/path pair did not select an action.
@@ -192,6 +199,13 @@ pub fn route(method: &str, path: &str) -> Result<Action, RouteError> {
             Some(action) => {
                 if segments.next().is_some() {
                     return Err(RouteError::NotFound);
+                }
+                if action == "console" {
+                    return match method {
+                        "GET" => Ok(Action::ConsoleRead(id)),
+                        "POST" => Ok(Action::ConsoleWrite(id)),
+                        _ => Err(RouteError::MethodNotAllowed),
+                    };
                 }
                 let action = match action {
                     "start" => Action::Start(id),
@@ -452,7 +466,61 @@ mod tests {
             assert_eq!(route("GET", path), Err(RouteError::MethodNotAllowed), "{path}");
             assert_eq!(route("DELETE", path), Err(RouteError::MethodNotAllowed), "{path}");
         }
+        assert_eq!(
+            route("GET", "/api/vms/42/console"),
+            Ok(Action::ConsoleRead(42))
+        );
+        assert_eq!(
+            route("POST", "/api/vms/42/console"),
+            Ok(Action::ConsoleWrite(42))
+        );
+        for method in ["PUT", "DELETE", "PATCH", "HEAD"] {
+            assert_eq!(
+                route(method, "/api/vms/42/console"),
+                Err(RouteError::MethodNotAllowed),
+                "{method}"
+            );
+        }
         assert_eq!(route("POST", "/api/vms/42/explode"), Err(RouteError::NotFound));
+    }
+
+    #[test]
+    fn console_routes_keep_strict_ids_and_segment_handling() {
+        assert_eq!(
+            route("GET", "/api/vms/18446744073709551615/console"),
+            Ok(Action::ConsoleRead(u64::MAX))
+        );
+        assert_eq!(
+            route("POST", "/api/vms/007/console"),
+            Ok(Action::ConsoleWrite(7))
+        );
+        for bad in [
+            "/api/vms//console",
+            "/api/vms/abc/console",
+            "/api/vms/+1/console",
+            "/api/vms/-1/console",
+            "/api/vms/1.0/console",
+            "/api/vms/%31/console",
+            "/api/vms/18446744073709551616/console",
+        ] {
+            for method in ["GET", "POST"] {
+                assert_eq!(route(method, bad), Err(RouteError::BadId), "{method} {bad}");
+            }
+        }
+        for not_found in [
+            "/api/vms/1/console/",
+            "/api/vms/1/console/extra",
+            "/api/vms/1/console%20",
+            "/api/vms/1/Console",
+        ] {
+            for method in ["GET", "POST"] {
+                assert_eq!(
+                    route(method, not_found),
+                    Err(RouteError::NotFound),
+                    "{method} {not_found}"
+                );
+            }
+        }
     }
 
     #[test]

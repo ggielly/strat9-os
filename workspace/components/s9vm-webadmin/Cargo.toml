@@ -13,6 +13,7 @@ path = "src/lib.rs"
 [[bin]]
 name = "s9vm-webadmin"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 strat9-syscall = { path = "../syscall", features = ["userspace"] }

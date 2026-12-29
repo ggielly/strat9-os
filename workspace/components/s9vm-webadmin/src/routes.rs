@@ -224,6 +224,25 @@ fn dispatch(method: &str, path: &str, query: &str, body: &[u8]) -> Reply {
         Action::Pause(id) => control_reply(control_vm(ControlRequest::Pause { id })),
         Action::Resume(id) => control_reply(control_vm(ControlRequest::Resume { id })),
         Action::Destroy(id) => control_reply(control_vm(ControlRequest::Destroy { id })),
+        Action::ConsoleRead(id) => match daemon_request(ControlRequest::ConsoleRead { id }) {
+            Ok(ControlResponse::ConsoleData { len, bytes }) => Reply::new(
+                StatusCode::OK,
+                "application/octet-stream",
+                bytes[..len as usize].to_vec(),
+            ),
+            Ok(_) => Reply::api_error(ApiError::BadGateway),
+            Err(error) => Reply::api_error(error),
+        },
+        Action::ConsoleWrite(id) => match daemon_request(ControlRequest::ConsoleWrite {
+            id,
+            bytes: body,
+        }) {
+            Ok(ControlResponse::ConsoleWritten { accepted }) => {
+                Reply::json(format!(r#"{{"written":{}}}"#, accepted))
+            }
+            Ok(_) => Reply::api_error(ApiError::BadGateway),
+            Err(error) => Reply::api_error(error),
+        },
     }
 }
 

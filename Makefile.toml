@@ -326,6 +326,7 @@ dependencies = [
     "s9vm-webadmin-release",
     "s9vm-guest-release",
     "s9vm-image-longrun-release",
+    "s9vm-image-console-release",
     "vasistas-release",
     "vasistas-client-release",
     "lucarne-release",
@@ -391,6 +392,7 @@ dependencies = [
     "s9vm-webadmin-release",
     "s9vm-guest-release",
     "s9vm-image-longrun-release",
+    "s9vm-image-console-release",
     "vasistas-release",
     "vasistas-client-release",
     "lucarne-release",
@@ -429,6 +431,7 @@ dependencies = [
     "s9vm-webadmin-release",
     "s9vm-guest-release",
     "s9vm-image-longrun-release",
+    "s9vm-image-console-release",
     "vasistas-release",
     "vasistas-client-release",
     "lucarne-release",
@@ -837,6 +840,7 @@ dependencies = [
     "s9vm-webadmin-release",
     "s9vm-guest-release",
     "s9vm-image-longrun-release",
+    "s9vm-image-console-release",
     "vasistas-release",
     "vasistas-client-release",
     "lucarne-release",
@@ -874,6 +878,7 @@ dependencies = [
     "s9vm-webadmin-release",
     "s9vm-guest-release",
     "s9vm-image-longrun-release",
+    "s9vm-image-console-release",
     "vasistas-release",
     "vasistas-client-release",
     "lucarne-release",
@@ -1346,6 +1351,18 @@ args = [
 [tasks.s9vm-image-longrun-release]
 description = "Build the s9vm long-running guest image (release)"
 cwd = "workspace/guest/s9vm-longrun-image"
+command = "cargo"
+args = [
+    "build",
+    "--target",
+    "x86_64-unknown-none",
+    "--release",
+    "--target-dir",
+    "../../../target",
+]
+[tasks.s9vm-image-console-release]
+description = "Build the s9vm console echo guest image (release)"
+cwd = "workspace/guest/s9vm-console-image"
 command = "cargo"
 args = [
     "build",

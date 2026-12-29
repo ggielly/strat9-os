@@ -104,6 +104,7 @@ $Components = @(
     # Bare-metal guest kernel image: standalone crate, its .cargo/config.toml carries the linker flags.
     @{ Name = "s9vm-guest"; Cwd = "workspace\guest\s9vm-guest"; TargetDir = (Join-Path $RootDir "target") }
     @{ Name = "s9vm-image-longrun"; Cwd = "workspace\guest\s9vm-longrun-image"; TargetDir = (Join-Path $RootDir "target") }
+    @{ Name = "s9vm-image-console"; Cwd = "workspace\guest\s9vm-console-image"; TargetDir = (Join-Path $RootDir "target") }
     @{ Name = "strate-net"; Cwd = "workspace\components\strate-net" }
     @{ Name = "strate-bus"; Cwd = "workspace\components\strate-bus" }
     @{ Name = "strate-wasm"; Cwd = "workspace\components\strate-wasm" }
@@ -195,6 +196,7 @@ $Modules = @(
     @{ Src = "target\$Target\$ProfileDir\s9vm-webadmin"; Dst = "initfs/s9vm-webadmin" }
     @{ Src = "target\$Target\$ProfileDir\s9vm-guest"; Dst = "initfs/s9vm-guest" }
     @{ Src = "target\$Target\$ProfileDir\s9vm-image-longrun"; Dst = "initfs/s9vm-image-longrun" }
+    @{ Src = "target\$Target\$ProfileDir\s9vm-image-console"; Dst = "initfs/s9vm-image-console" }
     @{ Src = "target\$Target\$ProfileDir\strate-net-silo"; Dst = "initfs/strate-net-silo" }
     @{ Src = "target\$Target\$ProfileDir\strate-net-silo"; Dst = "initfs/strate-net" }
     @{ Src = "target\$Target\$ProfileDir\strate-bus"; Dst = "initfs/strate-bus" }

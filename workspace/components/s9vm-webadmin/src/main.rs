@@ -27,8 +27,8 @@
 
 //! s9vm-webadmin: plaintext HTTP REST front-end for the s9vm daemon (port 8081).
 //!
-//! The API, authentication, request limits and the reason the guest console
-//! is not exposed are documented on the `s9vm_webadmin` crate root.
+//! The API, authentication, request limits and the REST guest console relay
+//! are documented on the `s9vm_webadmin` crate root.
 //!
 //! Transport security: this server speaks plain HTTP and the tree ships no
 //! TLS stack, so the access token travels in clear text: only expose it on a
@@ -156,10 +156,13 @@ fn accept(listener: usize) -> usize {
 pub extern "C" fn _start() -> ! {
     log("[s9vm-webadmin] Strat9 s9vm Web Admin starting on port 8081\n");
 
+    // Before the listener: opening it blocks until the network is up, and the
+    // token must be on the console regardless.
+    let app = routes::build_router(access_token());
+
     // An accept handle keeps listening while a request is served, so the
     // browser's next connection is queued instead of refused.
     let listener = net::open_listener(LISTEN_PORT);
-    let app = routes::build_router(access_token());
     let mut http_buf = alloc::vec![0u8; HTTP_BUF_SIZE];
 
     loop {

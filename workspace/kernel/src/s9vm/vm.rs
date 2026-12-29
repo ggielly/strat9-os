@@ -634,6 +634,7 @@ struct WorldRuntime {
     handler_timing: ExitLatencyHistogram,
     exits: ExitQueue,
     pending_console_input: Vec<u8>,
+    pending_serial_input: Vec<u8>,
     console_output: Vec<u8>,
     pending_frames: Vec<Vec<u8>>,
     network_output: Vec<Vec<u8>>,
@@ -652,6 +653,7 @@ impl WorldRuntime {
             handler_timing: ExitLatencyHistogram::default(),
             exits: ExitQueue::default(),
             pending_console_input: Vec::new(),
+            pending_serial_input: Vec::new(),
             console_output: Vec::new(),
             pending_frames: Vec::new(),
             network_output: Vec::new(),
@@ -2748,13 +2750,24 @@ fn prepare_run_devices<V: VcpuOps>(
     hardware: &mut V,
 ) {
     let mut runtime_guard = runtime.lock();
-    let input = core::mem::take(&mut runtime_guard.pending_console_input);
+    let WorldRuntime {
+        machine,
+        pending_console_input,
+        pending_serial_input,
+        ..
+    } = &mut *runtime_guard;
+    let input = core::mem::take(pending_console_input);
     if !input.is_empty() {
-        runtime_guard
-            .machine
-            .devices_mut()
-            .console
-            .push_input(&input);
+        machine.devices_mut().console.push_input(&input);
+    }
+    while !pending_serial_input.is_empty() {
+        // The UART receive FIFO accepts a bounded prefix; the remainder
+        // waits for the next RUN slice.
+        let accepted = machine.push_serial_input(pending_serial_input);
+        if accepted == 0 {
+            break;
+        }
+        pending_serial_input.drain(..accepted);
     }
     let frames = core::mem::take(&mut runtime_guard.pending_frames);
     for frame in &frames {
@@ -2816,6 +2829,17 @@ pub fn push_console_input(world_id: u64, bytes: &[u8]) -> Result<usize, ()> {
     runtime
         .pending_console_input
         .extend_from_slice(&bytes[..count]);
+    runtime
+        .pending_serial_input
+        .extend_from_slice(&bytes[..count]);
+    // shortcut: a guest that never reads COM1 must not stall virtio input, so
+    // the serial backlog drops its oldest bytes; track the guest's active
+    // console if COM1 ever needs backpressure.
+    let excess = runtime
+        .pending_serial_input
+        .len()
+        .saturating_sub(MAX_CONSOLE_PENDING);
+    runtime.pending_serial_input.drain(..excess);
     Ok(count)
 }
 
@@ -2832,8 +2856,9 @@ pub fn take_console_input(world_id: u64) -> Vec<u8> {
             None => return Vec::new(),
         }
     };
-    let input = core::mem::take(&mut runtime.lock().pending_console_input);
-    input
+    let mut runtime = runtime.lock();
+    runtime.pending_serial_input.clear();
+    core::mem::take(&mut runtime.pending_console_input)
 }
 
 /// Replaces the console-output snapshot of a world.
