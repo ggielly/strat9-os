@@ -26,7 +26,7 @@
 use alloc::{string::String, vec::Vec};
 use core::fmt::Write;
 use picoserve::response::StatusCode;
-use strat9_syscall::{call, error::Error, flag::OpenFlags};
+use strat9_syscall::{call, error::Error, flag::OpenFlags, number};
 
 use crate::{
     out::{ColorMode, Out},
@@ -134,6 +134,33 @@ pub fn write(path: &str, offset: u64, data: &[u8]) -> Reply {
     }
 }
 
+fn is_symlink(path: &str) -> bool {
+    let mut buf = [0u8; 1];
+    // SAFETY: both pointer/length pairs describe live buffers for the call.
+    unsafe {
+        strat9_syscall::syscall4(
+            number::SYS_READLINK,
+            path.as_ptr() as usize,
+            path.len(),
+            buf.as_mut_ptr() as usize,
+            buf.len(),
+        )
+    }
+    .is_ok()
+}
+
+/// Swaps the staged upload `from` in place of `to`, keeping the mode of `to`.
+/// Refuses a symlink, which the rename would turn into a regular file.
+fn replace(from: &str, to: &str) -> Result<(), Error> {
+    if is_symlink(to) {
+        return Err(Error::InvalidArgument);
+    }
+    if let Ok(st) = sys::stat(to) {
+        sys::chmod(from, (st.st_mode & 0o7777) as usize)?;
+    }
+    sys::rename(from, to)
+}
+
 pub fn operate(op: &str, path: &str, to: &str) -> Reply {
     let path = sys::normalize(path);
     if path == "/" {
@@ -144,6 +171,7 @@ pub fn operate(op: &str, path: &str, to: &str) -> Reply {
         "delete" if sys::is_dir(&path) => sys::rmdir(&path),
         "delete" => sys::unlink(&path),
         "rename" if !to.is_empty() => sys::rename(&path, &sys::normalize(to)),
+        "replace" if !to.is_empty() => replace(&path, &sys::normalize(to)),
         _ => return Reply::error(StatusCode::BAD_REQUEST, "unknown operation"),
     };
     match result {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for scripts/release.py: validation, assets, and dry-run plan."""
+"""Tests for scripts/release.py: validation, assets, packaging, and dry-run."""
 import contextlib
 import importlib.util
 import io
@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+import zipfile
 
 REPO = Path(__file__).resolve().parents[3]
 SCRIPT = REPO / "scripts/release.py"
@@ -56,6 +57,62 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(RELEASE.ReleaseError, "not found"):
                 RELEASE.resolve_assets(root, RELEASE.DEFAULT_ASSETS)
 
+    def test_workspace_version_and_derived_tag(self):
+        with tempfile.TemporaryDirectory(prefix="release-version-") as directory:
+            root = Path(directory)
+            (root / "Cargo.toml").write_text(
+                '[workspace.package]\nversion = "1.2.3"\n', encoding="utf-8"
+            )
+            version = RELEASE.workspace_version(root)
+            self.assertEqual(version, "1.2.3")
+            self.assertEqual(RELEASE.derive_tag(root, version, 42), "1.2.3-42")
+
+    def test_auto_packaging_names_content_and_cleanup(self):
+        with tempfile.TemporaryDirectory(prefix="release-package-") as directory:
+            root = Path(directory)
+            build = root / "build"
+            build.mkdir()
+            iso = (build / "strat9-os-uefi.iso").resolve()
+            img = (build / "strat9-os-uefi.img").resolve()
+            iso.write_bytes(b"iso-bytes")
+            img.write_bytes(b"img-bytes")
+            existing_zip = (build / "custom.zip").resolve()
+            existing_zip.write_bytes(b"zip")
+
+            packaged, created, raw = RELEASE.package_assets(
+                root, [iso, img, existing_zip], "0.1.0", 1559
+            )
+            self.assertEqual(
+                packaged,
+                [
+                    (build / "strat9-os-0.1.0-1559-iso.zip").resolve(),
+                    (build / "strat9-os-0.1.0-1559-img.zip").resolve(),
+                    existing_zip,
+                ],
+            )
+            self.assertEqual(
+                created,
+                [
+                    (build / "strat9-os-0.1.0-1559-iso.zip").resolve(),
+                    (build / "strat9-os-0.1.0-1559-img.zip").resolve(),
+                ],
+            )
+            self.assertEqual(raw, [iso, img])
+            with zipfile.ZipFile(packaged[0]) as archive:
+                self.assertEqual(
+                    archive.namelist(), ["strat9-os-0.1.0-1559.iso"]
+                )
+                self.assertEqual(
+                    archive.read("strat9-os-0.1.0-1559.iso"), b"iso-bytes"
+                )
+
+            RELEASE.cleanup_assets(root, created, raw)
+            self.assertFalse(packaged[0].exists())
+            self.assertFalse(packaged[1].exists())
+            self.assertFalse(iso.exists())
+            self.assertFalse(img.exists())
+            self.assertTrue(existing_zip.exists())
+
     def test_dry_run_plan_in_temporary_git_repo(self):
         with tempfile.TemporaryDirectory(prefix="release-repo-") as directory:
             root = Path(directory)
@@ -63,6 +120,9 @@ class ReleaseTests(unittest.TestCase):
             self._git(root, "checkout", "-b", "main")
             self._git(root, "config", "user.email", "test@example.test")
             self._git(root, "config", "user.name", "Test")
+            (root / "Cargo.toml").write_text(
+                '[workspace.package]\nversion = "0.1.0"\n', encoding="utf-8"
+            )
             build = root / "build"
             build.mkdir()
             (build / "strat9-os-uefi.iso").write_bytes(b"iso")
@@ -82,14 +142,47 @@ class ReleaseTests(unittest.TestCase):
             self.assertIn("git tag -a v0.1.0", output)
             self.assertIn("git push origin refs/tags/v0.1.0", output)
             self.assertIn("https://github.com/ggielly/strat9-os.git", output)
-            self.assertIn("glab release create v0.1.0", output)
             self.assertIn("gh release create v0.1.0", output)
             self.assertIn("--notes-file", output)
+            self.assertIn("glab api", output)
+            self.assertIn("projects/:id/releases", output)
+            self.assertIn("https://github.com/ggielly/strat9-os/releases/download/v0.1.0/strat9-os-0.1.0-1-iso.zip", output)
             self.assertIn("build/strat9-os-uefi.iso", output)
             self.assertIn("build/strat9-os-uefi.img", output)
+            # Dry-run must not create zips.
+            self.assertFalse((build / "strat9-os-0.1.0-1-iso.zip").exists())
 
             tags = self._git(root, "tag").stdout.strip()
             self.assertEqual(tags, "")
+
+    def test_dry_run_derives_tag_and_title(self):
+        with tempfile.TemporaryDirectory(prefix="release-repo-") as directory:
+            root = Path(directory)
+            self._git(root, "init")
+            self._git(root, "checkout", "-b", "main")
+            self._git(root, "config", "user.email", "test@example.test")
+            self._git(root, "config", "user.name", "Test")
+            (root / "Cargo.toml").write_text(
+                '[workspace.package]\nversion = "0.1.0"\n', encoding="utf-8"
+            )
+            build = root / "build"
+            build.mkdir()
+            (build / "strat9-os-uefi.iso").write_bytes(b"iso")
+            (build / "strat9-os-uefi.img").write_bytes(b"img")
+            self._git(root, "add", ".")
+            self._git(root, "commit", "-m", "initial")
+
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = RELEASE.main(
+                    ["--dry-run", "--allow-dirty"], root=root
+                )
+
+            self.assertEqual(code, 0, stderr.getvalue())
+            output = stdout.getvalue()
+            self.assertIn("git tag -a 0.1.0-1", output)
+            self.assertIn("Strat9-OS 0.1.0 (build 1)", output)
 
     def _git(self, root, *args):
         return subprocess.run(
