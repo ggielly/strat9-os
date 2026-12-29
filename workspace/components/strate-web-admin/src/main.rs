@@ -175,10 +175,13 @@ fn accept(listener: usize) -> usize {
 pub extern "C" fn _start() -> ! {
     log("[web-admin] Strat9 Web Admin starting on port 8080\n");
 
+    // Before the listener: opening it blocks until the network is up, and the
+    // token must be on the console regardless.
+    let app = routes::build_router(admin_token());
+
     // An accept handle keeps listening while a request is served, so the
     // browser's next connection is queued instead of refused.
     let listener = net::open_listener(LISTEN_PORT);
-    let app = routes::build_router(admin_token());
     let mut http_buf = alloc::vec![0u8; HTTP_BUF_SIZE];
 
     loop {
