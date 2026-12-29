@@ -1299,6 +1299,10 @@ impl emulate::GuestContext for VcpuGuest<'_> {
         self.vcpu.guest().cs.base
     }
 
+    fn default_16bit(&self) -> bool {
+        self.vcpu.guest().cs_default_16bit()
+    }
+
     fn msr_model(&mut self) -> Option<&mut crate::s9vm::msr::MsrModel> {
         // SeaBIOS executes `RDMSR`/`WRMSR` during POST; the model keeps those
         // guest-local instead of touching a host MSR.

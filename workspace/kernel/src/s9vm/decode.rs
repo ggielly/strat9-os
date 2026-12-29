@@ -289,15 +289,20 @@ fn parse_prefixes(bytes: &[u8]) -> Result<Prefixes, DecodeError> {
 }
 
 /// Operand width in bytes for a general instruction.
-const fn operand_size(byte_sized: bool, rex: u8, operand_size_override: bool) -> u8 {
+const fn operand_size(
+    byte_sized: bool,
+    rex: u8,
+    operand_size_override: bool,
+    default_16bit: bool,
+) -> u8 {
     if byte_sized {
         1
     } else if rex & 0x08 != 0 {
         8
-    } else if operand_size_override {
-        2
-    } else {
+    } else if default_16bit == operand_size_override {
         4
+    } else {
+        2
     }
 }
 
@@ -317,6 +322,32 @@ pub fn decode<F>(bytes: &[u8], rip: u64, register: F) -> Result<Decoded, DecodeE
 where
     F: Fn(u8) -> u64,
 {
+    decode_inner(bytes, rip, register, false)
+}
+
+/// Decodes one instruction whose default operand size is 16 bits (real mode
+/// or a 16-bit protection segment). `0x66` then selects 32-bit operands.
+pub fn decode_with_default_16bit<F>(
+    bytes: &[u8],
+    rip: u64,
+    register: F,
+    default_16bit: bool,
+) -> Result<Decoded, DecodeError>
+where
+    F: Fn(u8) -> u64,
+{
+    decode_inner(bytes, rip, register, default_16bit)
+}
+
+fn decode_inner<F>(
+    bytes: &[u8],
+    rip: u64,
+    register: F,
+    default_16bit: bool,
+) -> Result<Decoded, DecodeError>
+where
+    F: Fn(u8) -> u64,
+{
     let prefixes = parse_prefixes(bytes)?;
     let rex = prefixes.rex;
     let mut index = prefixes.opcode_index;
@@ -327,7 +358,12 @@ where
     match opcode {
         // mov r, r/m  (0x8A byte, 0x8B word/dword/qword)
         0x8A | 0x8B => {
-            let size = operand_size(opcode == 0x8A, rex, prefixes.operand_size_override);
+            let size = operand_size(
+                opcode == 0x8A,
+                rex,
+                prefixes.operand_size_override,
+                default_16bit,
+            );
             let (operand, next) = decode_modrm(
                 bytes,
                 index,
@@ -353,7 +389,12 @@ where
         }
         // mov r/m, r  (0x88 byte, 0x89 word/dword/qword)
         0x88 | 0x89 => {
-            let size = operand_size(opcode == 0x88, rex, prefixes.operand_size_override);
+            let size = operand_size(
+                opcode == 0x88,
+                rex,
+                prefixes.operand_size_override,
+                default_16bit,
+            );
             let (operand, next) = decode_modrm(
                 bytes,
                 index,
@@ -384,7 +425,7 @@ where
         }
         // mov r16/r32/r64, imm16/32/64
         0xB8..=0xBF => {
-            let size = operand_size(false, rex, prefixes.operand_size_override);
+            let size = operand_size(false, rex, prefixes.operand_size_override, default_16bit);
             let value = read_immediate(bytes, &mut index, size)?;
             Ok(register_move(opcode & 0x7, rex, size, value, rip, index))
         }
@@ -393,7 +434,7 @@ where
             let size = if opcode == 0xA0 {
                 1
             } else {
-                operand_size(false, rex, prefixes.operand_size_override)
+                operand_size(false, rex, prefixes.operand_size_override, default_16bit)
             };
             let address = read_moffs(bytes, &mut index, prefixes.address_size_override)?;
             Ok(Decoded::Memory(MemoryAccess {
@@ -412,7 +453,7 @@ where
             let size = if opcode == 0xA2 {
                 1
             } else {
-                operand_size(false, rex, prefixes.operand_size_override)
+                operand_size(false, rex, prefixes.operand_size_override, default_16bit)
             };
             let address = read_moffs(bytes, &mut index, prefixes.address_size_override)?;
             Ok(Decoded::Memory(MemoryAccess {
@@ -445,7 +486,7 @@ where
         }
         // mov r/m16/r32/r64, imm16/32/64 (imm32 sign-extended under REX.W)
         0xC7 => {
-            let size = operand_size(false, rex, prefixes.operand_size_override);
+            let size = operand_size(false, rex, prefixes.operand_size_override, default_16bit);
             let immediate_size = if size == 8 { 4 } else { size };
             let (operand, after_modrm) = decode_modrm(
                 bytes,
@@ -467,7 +508,12 @@ where
         }
         // test r/m8, r8 / test r/m, r (0x84/0x85): read-only memory probe
         0x84 | 0x85 => {
-            let size = operand_size(opcode == 0x84, rex, prefixes.operand_size_override);
+            let size = operand_size(
+                opcode == 0x84,
+                rex,
+                prefixes.operand_size_override,
+                default_16bit,
+            );
             let (operand, next) = decode_modrm(
                 bytes,
                 index,
@@ -481,7 +527,12 @@ where
         }
         // cmp r/m8, r8 / cmp r/m, r (0x38/0x39): read-only memory probe
         0x38 | 0x39 => {
-            let size = operand_size(opcode == 0x38, rex, prefixes.operand_size_override);
+            let size = operand_size(
+                opcode == 0x38,
+                rex,
+                prefixes.operand_size_override,
+                default_16bit,
+            );
             let (operand, next) = decode_modrm(
                 bytes,
                 index,
@@ -496,7 +547,12 @@ where
         // cmp r8, r/m8 / cmp r, r/m (0x3A/0x3B): the memory operand is the
         // source, so the access is a read-only probe as well.
         0x3A | 0x3B => {
-            let size = operand_size(opcode == 0x3A, rex, prefixes.operand_size_override);
+            let size = operand_size(
+                opcode == 0x3A,
+                rex,
+                prefixes.operand_size_override,
+                default_16bit,
+            );
             let (operand, next) = decode_modrm(
                 bytes,
                 index,
@@ -510,7 +566,12 @@ where
         }
         // test r/m, imm (0xF6 /0 byte, 0xF7 /0 word/dword/qword): read-only
         0xF6 | 0xF7 => {
-            let size = operand_size(opcode == 0xF6, rex, prefixes.operand_size_override);
+            let size = operand_size(
+                opcode == 0xF6,
+                rex,
+                prefixes.operand_size_override,
+                default_16bit,
+            );
             let immediate_size = if size == 8 { 4 } else { size };
             let (operand, mut after_modrm) = decode_modrm(
                 bytes,
@@ -534,7 +595,12 @@ where
         // cmp r/m, imm: 0x80 (/7, imm8), 0x81 (/7, imm16/32) and 0x83 (/7,
         // imm8 sign-extended). Only the read-only CMP form is modeled.
         0x80 | 0x81 | 0x83 => {
-            let size = operand_size(opcode == 0x80, rex, prefixes.operand_size_override);
+            let size = operand_size(
+                opcode == 0x80,
+                rex,
+                prefixes.operand_size_override,
+                default_16bit,
+            );
             let immediate_size = if opcode == 0x83 {
                 1
             } else if opcode == 0x80 {
@@ -669,7 +735,8 @@ where
                         return Err(DecodeError::Unsupported);
                     };
                     let source_size = if matches!(second, 0xB6 | 0xBE) { 1 } else { 2 };
-                    let destination_size = operand_size(false, rex, prefixes.operand_size_override);
+                    let destination_size =
+                        operand_size(false, rex, prefixes.operand_size_override, default_16bit);
                     let extension = if matches!(second, 0xB6 | 0xB7) {
                         Extension::Zero
                     } else {

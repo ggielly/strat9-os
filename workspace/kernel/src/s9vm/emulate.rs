@@ -72,7 +72,7 @@ use super::{
     virtio_console::VirtioConsole,
     virtio_net::VirtioNet,
     virtio_rng::VirtioRng,
-virtio_vsock::VirtioVsock,
+    virtio_vsock::VirtioVsock,
 };
 
 /// Page size of the second-level and guest page tables.
@@ -414,6 +414,11 @@ pub trait GuestContext {
         0
     }
 
+    /// True when the code segment defaults to 16-bit operands/addresses.
+    fn default_16bit(&self) -> bool {
+        false
+    }
+
     /// Per-vCPU MSR shadow model, when the caller provides one.
     ///
     /// The default is `None`, which makes replayed `RDMSR`/`WRMSR` exits
@@ -498,8 +503,7 @@ impl<'a> MemoryView<'a> {
     /// second-level permissions.
     fn translate_access(&mut self, linear: u64, required: u64) -> Option<u64> {
         let gpa = self.translate_gpa(linear)?;
-        let (hpa, _) =
-            walk_second_level_with_access(self.memory, self.ept_root, gpa, required)?;
+        let (hpa, _) = walk_second_level_with_access(self.memory, self.ept_root, gpa, required)?;
         Some(hpa)
     }
 
@@ -610,8 +614,13 @@ impl<'a> MemoryView<'a> {
             return Err(EmuError::Unmapped);
         }
         // The decoder's `next_rip` is an IP offset, not a linear address.
-        decode::decode(&bytes, ip, |register| guest.gpr(register))
-            .map_err(|_| EmuError::BadInstruction)
+        decode::decode_with_default_16bit(
+            &bytes,
+            ip,
+            |register| guest.gpr(register),
+            guest.default_16bit(),
+        )
+        .map_err(|_| EmuError::BadInstruction)
     }
 }
 
@@ -889,8 +898,8 @@ impl Devices {
         cursor += 4;
         let rng_bytes = u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().unwrap_or([0; 8]));
         cursor += 8;
-        let pfn_count = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4]))
-            as usize;
+        let pfn_count =
+            u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
         cursor += 4;
         let Some(pfn_end) = cursor.checked_add(pfn_count.saturating_mul(4)) else {
             return false;
@@ -1045,7 +1054,9 @@ impl Devices {
     /// The run loop uses this to skip locking every local APIC of the world
     /// when no interrupt can be routed by the device sync.
     pub fn any_interrupt_line_asserted(&self) -> bool {
-        self.interrupt_line_states().iter().any(|(_, raised)| *raised)
+        self.interrupt_line_states()
+            .iter()
+            .any(|(_, raised)| *raised)
     }
 
     pub(crate) fn sync_interrupt_lines(&mut self, apics: &mut [LocalApic], current_apic: usize) {

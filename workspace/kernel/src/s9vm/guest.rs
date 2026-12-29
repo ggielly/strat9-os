@@ -390,6 +390,13 @@ impl GuestState {
         (self.cr0 & CR0_PG) != 0 && (self.efer & EFER_LME) != 0
     }
 
+    /// True if the code segment defaults to 16-bit operands and addresses
+    /// (real mode or a 16-bit protection segment: L = 0, D = 0).
+    pub const fn cs_default_16bit(&self) -> bool {
+        self.cs.access_rights & AR_CODE_DATA != 0
+            && self.cs.access_rights & (AR_LONG_MODE | AR_DEFAULT_BIG) == 0
+    }
+
     /// Entry state required by the 64-bit boot protocol.
     ///
     /// The protocol enters the kernel in 64-bit mode with paging enabled, an
