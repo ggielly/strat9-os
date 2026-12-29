@@ -28,6 +28,28 @@ Useful flags: `--no-commit`, `--no-push`, `--no-vhost-upload`, `--all-changes` (
 
 OVMF firmware images are never uploaded: the script copies `OVMF_VARS.fd` to a scratch path so the packaged file stays pristine.
 
+## Release
+Publish a release to GitLab (`origin`) and GitHub (`ggielly/strat9-os`) with:
+
+```sh
+python3 scripts/release.py --tag v0.1.0
+```
+
+The script is cross-platform (Linux and Windows, Python 3 standard library only). It requires a clean `main` branch and refuses an existing local or remote tag. It creates an annotated tag at `HEAD`, pushes it to both remotes, then creates releases with `glab` and `gh` (both must be installed and authenticated).
+
+Defaults: title is the tag, notes are `Release <tag>`, and assets are `build/strat9-os-uefi.iso` and `build/strat9-os-uefi.img`.
+
+| Flag | Effect |
+| --- | --- |
+| `--build` | Run `cargo make iso-uefi-release` before releasing |
+| `--title`, `--notes`, `--notes-file` | Override release title or notes |
+| `--assets PATH` | Replace default assets (repeatable) |
+| `--dry-run` | Validate locally and print commands without running them |
+| `--allow-dirty` | Allow a dirty working tree |
+| `--allow-non-main` | Allow releasing from a branch other than `main` |
+| `--gitlab-only`, `--github-only` | Publish to only one host |
+| `--github-repo`, `--gitlab-remote` | Override GitHub repo or GitLab remote name |
+
 ## What the builder does
 
 `tools/scripts/build-docs-site.sh` (invoked by `cargo make docs-site`, and the `docs-serve` task serves the result on port 8000):
