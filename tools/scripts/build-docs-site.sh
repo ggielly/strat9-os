@@ -125,6 +125,9 @@ if n != 1:
 md_path.write_text(new_text, encoding="utf-8")
 PY
 
+echo "==> Refreshing root CHANGELOG.md"
+python3 "${ROOT_DIR}/tools/scripts/update_changelog.py"
+
 echo "==> Building rustdoc (workspace, resilient mode)"
 METADATA_JSON="$(mktemp "${TMP_DIR}/metadata.XXXXXX")"
 METADATA_ERR="$(mktemp "${TMP_DIR}/metadata-err.XXXXXX")"
