@@ -2045,7 +2045,7 @@ fn handle_mmio_exit(
     view: &mut MemoryView<'_>,
     guest: &mut dyn GuestContext,
     qualification: u64,
-    _address: u64,
+    address: u64,
 ) -> Result<bool, EmuError> {
     // Bit 2 of the qualification is the instruction access (SDM table 28-7:
     // bit 0 read, bit 1 write, bit 2 instruction; bit 3 is the "readable"
@@ -2064,6 +2064,12 @@ fn handle_mmio_exit(
     let Some(gpa) = view.translate_gpa(access.address) else {
         return Err(EmuError::Unmapped);
     };
+    // The exit physical address is authoritative: a violation raised while
+    // delivering an exception or interrupt pushes to the stack must not be
+    // replayed as the memory operand of the instruction at RIP.
+    if gpa != address {
+        return Ok(false);
+    }
     gpa.checked_add(u64::from(access.size))
         .ok_or(EmuError::Unmapped)?;
     let Some(page) = device_page(gpa) else {

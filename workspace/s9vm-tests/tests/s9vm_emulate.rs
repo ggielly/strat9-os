@@ -492,6 +492,32 @@ fn apic_page_write_is_emulated() {
 }
 
 #[test]
+fn ept_violation_at_a_different_gpa_is_left_to_policy() {
+    let mut memory = machine();
+    // mov [rax], ecx
+    let rip = load_code(&mut memory, &[0x89, 0x08]);
+    let mut guest = TestGuest::new(rip);
+    guest.regs[0] = APIC_TPR;
+    guest.regs[1] = 0x30;
+    let mut devices = Devices::new();
+    let mut apic = apic::LocalApic::new(0);
+    let mut view = view(&mut memory, &guest);
+    let handled = handle_exit(
+        &mut devices,
+        &mut apic,
+        &mut view,
+        &mut guest,
+        ExitClass::EptViolation,
+        0b010,
+        0x17fe,
+    )
+    .expect("no error");
+    assert!(!handled);
+    assert_eq!(apic.tpr(), 0);
+    assert_eq!(guest.rip, rip);
+}
+
+#[test]
 fn apic_page_read_returns_the_register_value() {
     let mut memory = machine();
     // mov ecx, [rax]

@@ -517,7 +517,33 @@ impl GuestState {
         let mut state = if long_mode {
             Self::long_mode_64(regs.rip, regs.rsp, regs.cr3)
         } else {
-            Self::real_mode(regs.rip, regs.rsp)
+            let mut state = Self::real_mode(regs.rip, regs.rsp);
+            // The ABI register block carries no segment descriptors: real-mode
+            // callers address 32-bit flat offsets (APIC MMIO, SIPI entry
+            // vector << 12) and use RSP as a flat stack pointer.
+            let flat_data =
+                data_access_rights(0) | AR_GRANULARITY | AR_DEFAULT_BIG;
+            for segment in [
+                &mut state.es,
+                &mut state.cs,
+                &mut state.ss,
+                &mut state.ds,
+                &mut state.fs,
+                &mut state.gs,
+            ] {
+                segment.limit = 0xFFFF_FFFF;
+            }
+            for segment in [
+                &mut state.es,
+                &mut state.ss,
+                &mut state.ds,
+                &mut state.fs,
+                &mut state.gs,
+            ] {
+                segment.access_rights = flat_data;
+            }
+            state.cs.access_rights |= AR_GRANULARITY;
+            state
         };
         state.rax = regs.rax;
         state.rbx = regs.rbx;

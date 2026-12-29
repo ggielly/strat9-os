@@ -1836,9 +1836,9 @@ fn regs_from_guest(guest: &GuestState, base: &VmmRegs) -> VmmRegs {
 
 /// Names the access type encoded in an EPT-violation qualification.
 ///
-/// Bits 2:0 are read/write/execute; bit 8 tells whether the fault came from a
-/// guest-page-table walk (the GPA is then a page-table entry address, not the
-/// faulting linear address).
+/// Bits 2:0 are read/write/execute; bit 8 SET means the final translation of
+/// the guest linear address (the GPA is the faulting address), CLEAR means a
+/// guest-page-table walk (the GPA is a paging-structure address).
 pub(crate) fn ept_access_name(qualification: u64) -> &'static str {
     let access = match qualification & 0x7 {
         0b001 => "read",
@@ -1847,9 +1847,9 @@ pub(crate) fn ept_access_name(qualification: u64) -> &'static str {
         _ => "read/write",
     };
     if qualification & (1 << 8) != 0 {
-        "page-table walk"
-    } else {
         access
+    } else {
+        "page-table walk"
     }
 }
 
@@ -2619,13 +2619,16 @@ fn real_mode_regs(rip: u64) -> VmmRegs {
 
 /// Applies any pending INIT/STARTUP to a vCPU slot before it enters a guest.
 fn apply_pending_smp(slot: &mut VcpuSlot) {
+    let rsp = slot.regs.rsp;
     if slot.smp_init_pending {
         slot.regs = real_mode_regs(0xFFFF0);
+        slot.regs.rsp = rsp;
         slot.smp_init_pending = false;
         slot.pending_nmi = false;
     }
     if let Some(vector) = slot.smp_startup_pending.take() {
         slot.regs = real_mode_regs(u64::from(vector) << 12);
+        slot.regs.rsp = rsp;
         slot.pending_nmi = false;
     }
 }
