@@ -50,16 +50,14 @@ mod sys;
 #[path = "../../netutils/telnetd/telnet.rs"]
 mod telnet;
 
-mod executor;
 mod files;
-mod io;
-mod net;
 mod routes;
 mod sysinfo;
 
 use alloc::string::String;
 use core::{alloc::Layout, fmt::Write, panic::PanicInfo};
 use strat9_syscall::{call, flag::OpenFlags};
+use strate_web_admin::{executor, io, net};
 
 const LISTEN_PORT: u16 = 8080;
 /// Holds the request head plus one 32 KiB upload chunk.

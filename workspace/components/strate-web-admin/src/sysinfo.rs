@@ -27,8 +27,8 @@ use core::{
 };
 use strat9_syscall::{call, dirent::DirentIter, flag};
 
-use crate::net;
 use strate_web_admin::json_escape;
+use strate_web_admin::net;
 const WEBRTC_PATH: &str = "/srv/strate-webrtc/default";
 const WEBRTC_OP_SESSION_OPEN: u32 = 0x300;
 const WEBRTC_OP_SESSION_CLOSE: u32 = 0x301;

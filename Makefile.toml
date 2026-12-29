@@ -323,6 +323,7 @@ dependencies = [
     "strate-input-release",
     "s9vm-console-release",
     "s9vm-vmm-release",
+    "s9vm-webadmin-release",
     "s9vm-guest-release",
     "vasistas-release",
     "vasistas-client-release",
@@ -386,6 +387,7 @@ dependencies = [
     "strate-input-release",
     "s9vm-console-release",
     "s9vm-vmm-release",
+    "s9vm-webadmin-release",
     "s9vm-guest-release",
     "vasistas-release",
     "vasistas-client-release",
@@ -422,6 +424,7 @@ dependencies = [
     "strate-input-release",
     "s9vm-console-release",
     "s9vm-vmm-release",
+    "s9vm-webadmin-release",
     "s9vm-guest-release",
     "vasistas-release",
     "vasistas-client-release",
@@ -828,6 +831,7 @@ dependencies = [
     "strate-input-release",
     "s9vm-console-release",
     "s9vm-vmm-release",
+    "s9vm-webadmin-release",
     "s9vm-guest-release",
     "vasistas-release",
     "vasistas-client-release",
@@ -863,6 +867,7 @@ dependencies = [
     "strate-input-release",
     "s9vm-console-release",
     "s9vm-vmm-release",
+    "s9vm-webadmin-release",
     "s9vm-guest-release",
     "vasistas-release",
     "vasistas-client-release",
@@ -1292,6 +1297,20 @@ args = [
     "build-std-features=compiler-builtins-mem",
 ]
 
+[tasks.s9vm-webadmin-release]
+description = "Build s9vm REST web admin (release)"
+cwd = "workspace/components/s9vm-webadmin"
+command = "cargo"
+args = [
+    "build",
+    "--target",
+    "x86_64-unknown-none",
+    "--release",
+    "-Z",
+    "build-std=core,alloc",
+    "-Z",
+    "build-std-features=compiler-builtins-mem",
+]
 [tasks.s9vm-vmm-release]
 description = "Build s9vm userspace VMM policy demo (release)"
 cwd = "workspace/components/s9vm-vmm"

@@ -44,6 +44,8 @@ pub fn block_on<F: Future>(mut f: F) -> F::Output {
     let mut cx = Context::from_waker(&waker);
     let mut pending = 0u32;
     loop {
+        // SAFETY: `f` stays on this stack frame for the whole loop and is never
+        // moved after pinning.
         let pinned = unsafe { Pin::new_unchecked(&mut f) };
         match pinned.poll(&mut cx) {
             Poll::Ready(val) => return val,

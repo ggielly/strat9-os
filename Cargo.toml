@@ -57,6 +57,7 @@ members = [
     "workspace/components/s9vm-console",
     "workspace/components/s9vm-vmm",
     "workspace/components/s9vm-control",
+    "workspace/components/s9vm-webadmin",
     "workspace/components/strate-iommu",
     "workspace/components/bt/strate-bt",
     "workspace/components/vasistas-protocol",

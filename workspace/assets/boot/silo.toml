@@ -104,6 +104,18 @@ binary = "/initfs/s9vm-vmm"
 type = "elf"
 
 [[silos]]
+name = "s9vm-webadmin"
+family = "NET"
+mode = "076"
+sid = 42
+requires = ["/net", "/srv/s9vm/vmm"]
+grants = ["/srv/s9vm/vmm"]
+[[silos.strates]]
+name = "s9vm-webadmin"
+binary = "/initfs/s9vm-webadmin"
+type = "elf"
+
+[[silos]]
 name = "bus"
 family = "DRV"
 mode = "076"

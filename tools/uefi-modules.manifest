@@ -5,6 +5,7 @@ base console-admin strate-console-admin-release
 base input-server strate-input-release
 base s9vm-console s9vm-console-release
 base s9vm-vmm s9vm-vmm-release
+base s9vm-webadmin s9vm-webadmin-release
 base strate-net-silo strate-net-release
 base strate-bus strate-bus-release
 base strate-bt strate-bt-release
