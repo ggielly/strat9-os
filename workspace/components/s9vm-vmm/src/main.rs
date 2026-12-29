@@ -145,6 +145,30 @@
 //! reports `RESULT: SKIP`; without the SILO_ADMIN capability it reports
 //! `RESULT: BLOCKED`.
 //!
+//! # Daemon START guest images (`/initfs/s9vm-image-<name>`)
+//!
+//! The `/srv/s9vm/vmm` daemon's START request carries an optional image name
+//! (`[A-Za-z0-9._-]`, at most [`IMAGE_NAME_MAX`] bytes, no leading `.`, no
+//! `..`). The daemon never accepts a path: it builds the fixed read-only path
+//! `/initfs/s9vm-image-<name>` in a stack buffer. An empty name keeps the
+//! built-in demo/spin guest. The file is read through the bounded `/initfs`
+//! helper (≤ 1 MiB, short-read retry, oversized rejected).
+//!
+//! File images must be ELF64 little-endian x86-64 `ET_EXEC` or `ET_DYN` with
+//! `PT_LOAD` segments and an executable entry point. `ET_EXEC` is loaded at
+//! its linked page-aligned minimum `PT_LOAD` virtual address; `ET_DYN` is
+//! loaded at guest-physical `0x100000`. The guest is entered in long mode
+//! (`CR3 = 0`, `RIP = entry`, `RSP = 0`, `RDI = 0`). Identity page tables
+//! covering GPA 0..4 MiB are loaded at GPA 0 unless the image spans
+//! `0..0x3000` itself (self-contained page tables). Linux `bzImage` is
+//! rejected because the kernel loader is ELF-only.
+//!
+//! Failures leave no mappings and release the vCPU, returning the slot to
+//! `CREATED` so the same world id can be started again. Missing files return
+//! `STATUS_NOT_FOUND`; malformed, oversized, overlapping or loader-rejected
+//! images return `STATUS_INVALID_IMAGE`; allocation/quota failures return
+//! `STATUS_LIMIT`; other failures return `STATUS_INTERNAL`.
+//!
 //! # Expected serial output
 //!
 //! ```text
@@ -188,12 +212,13 @@ use strat9_abi::vmm::{
     VmmWorldStats, VMM_ABI_VERSION, VMM_DISK_SECTOR_SIZE,
 };
 use s9vm_control::{
-    Header, Request, Response, VmEntry, VmList, HEADER_LEN, MAX_LIST_ENTRIES, MAX_PAYLOAD,
-    STATUS_ALREADY_EXISTS, STATUS_BAD_STATE, STATUS_INTERNAL, STATUS_LIMIT, STATUS_NOT_FOUND,
-    VMM_NAME_MAX,
+    DecodeError, Header, Request, Response, VmEntry, VmList, HEADER_LEN, IMAGE_NAME_MAX,
+    MAX_LIST_ENTRIES, MAX_PAYLOAD, STATUS_ALREADY_EXISTS, STATUS_BAD_STATE, STATUS_INTERNAL,
+    STATUS_INVALID_IMAGE, STATUS_INVALID_NAME, STATUS_LIMIT, STATUS_NOT_FOUND, VMM_NAME_MAX,
+    valid_image_name,
 };
 use spin::Mutex;
-use strat9_elf_core::{build::ImageWriter, ET_EXEC, PF_R, PF_W, PF_X};
+use strat9_elf_core::{build::ImageWriter, Header as ElfHeader, ET_EXEC, PF_R, PF_W, PF_X};
 use strat9_syscall::{
     call,
     data::{IpcMessage, TimeSpec},
@@ -223,6 +248,14 @@ const PATH_GUEST_IMAGE: &str = "/initfs/s9vm-guest";
 const PATH_INITRD: &str = "/initfs/s9vm-initrd";
 /// Optional boot disk image staged by the image builder (`S9VMDISK` label).
 const PATH_DISK_IMAGE: &str = "/initfs/s9vm-disk";
+/// Fixed prefix of daemon-selected guest images under `/initfs`.
+const IMAGE_PATH_PREFIX: &[u8] = b"/initfs/s9vm-image-";
+/// Longest fixed image path (prefix plus [`IMAGE_NAME_MAX`] bytes).
+const IMAGE_PATH_MAX: usize = IMAGE_PATH_PREFIX.len() + IMAGE_NAME_MAX;
+/// Load base for `ET_DYN` guest images.
+const DYN_IMAGE_GPA: u64 = 0x10_0000;
+/// Base page size used to align ELF load spans.
+const ELF_PAGE_SIZE: u64 = 0x1000;
 /// Hard cap on the guest image size (1 MiB).
 const GUEST_IMAGE_MAX: usize = 1024 * 1024;
 /// Hard cap on the initrd archive size (64 KiB).
@@ -1023,6 +1056,78 @@ fn read_initfs_file(path: &str, buffer: &mut [u8]) -> Result<Option<usize>, Gues
     };
     let _ = call::close(fd);
     result
+}
+
+/// Builds the fixed `/initfs/s9vm-image-<name>` path in `buffer`.
+fn build_image_path<'a>(name: &[u8], buffer: &'a mut [u8; IMAGE_PATH_MAX]) -> Option<&'a str> {
+    if name.is_empty() || !valid_image_name(name) {
+        return None;
+    }
+    let total = IMAGE_PATH_PREFIX.len() + name.len();
+    buffer[..IMAGE_PATH_PREFIX.len()].copy_from_slice(IMAGE_PATH_PREFIX);
+    buffer[IMAGE_PATH_PREFIX.len()..total].copy_from_slice(name);
+    core::str::from_utf8(&buffer[..total]).ok()
+}
+
+/// Validates the ELF header/segments and computes `(load_base, self_contained)`.
+///
+/// `self_contained` is true when the image itself spans GPA `0..0x3000` and
+/// therefore provides its own page tables. A partial overlap with that range
+/// is rejected before any mapping is installed.
+fn image_layout(bytes: &[u8]) -> Result<(u64, bool), u8> {
+    let header = ElfHeader::parse(bytes).map_err(|_| STATUS_INVALID_IMAGE)?;
+    let mut base_vaddr: Option<u64> = None;
+    let mut span_end: u64 = 0;
+    for phdr in header.program_headers(bytes) {
+        if !phdr.is_load() {
+            continue;
+        }
+        let segment = phdr
+            .load_segment(bytes.len())
+            .map_err(|_| STATUS_INVALID_IMAGE)?
+            .ok_or(STATUS_INVALID_IMAGE)?;
+        let page_start = segment.vaddr & !(ELF_PAGE_SIZE - 1);
+        let page_end = segment
+            .vaddr
+            .checked_add(segment.memsz)
+            .and_then(|end| end.checked_add(ELF_PAGE_SIZE - 1))
+            .map(|end| end & !(ELF_PAGE_SIZE - 1))
+            .ok_or(STATUS_INVALID_IMAGE)?;
+        base_vaddr = Some(match base_vaddr {
+            Some(base) => base.min(page_start),
+            None => page_start,
+        });
+        span_end = span_end.max(page_end);
+    }
+    let base_vaddr = base_vaddr.ok_or(STATUS_INVALID_IMAGE)?;
+    let load_base = if header.is_exec() {
+        base_vaddr
+    } else {
+        DYN_IMAGE_GPA
+    };
+    let span = span_end.checked_sub(base_vaddr).ok_or(STATUS_INVALID_IMAGE)?;
+    let span_min = load_base;
+    let span_max = load_base.checked_add(span).ok_or(STATUS_INVALID_IMAGE)?;
+    let blob_end = PAGE_TABLE_BLOB_GPA + PAGE_TABLE_BLOB_LEN as u64;
+    let overlaps = span_min < blob_end && span_max > PAGE_TABLE_BLOB_GPA;
+    let self_contained = if overlaps {
+        if span_min != PAGE_TABLE_BLOB_GPA || span_max < blob_end {
+            return Err(STATUS_INVALID_IMAGE);
+        }
+        true
+    } else {
+        false
+    };
+    Ok((load_base, self_contained))
+}
+
+/// Maps a `SYS_VMM_LOAD_IMAGE`/`LOAD_MODULE` failure onto a protocol status.
+fn map_image_error(error: Error) -> u8 {
+    match error {
+        Error::InvalidArgument | Error::ExecFormatError => STATUS_INVALID_IMAGE,
+        Error::OutOfMemory | Error::NoSpace => STATUS_LIMIT,
+        _ => STATUS_INTERNAL,
+    }
 }
 
 /// Reads `/initfs/s9vm-guest` into the static buffer (bounded to 1 MiB).
@@ -2178,8 +2283,41 @@ extern "C" fn vmm_worker_entry(arg0: usize) -> ! {
     call::thread_exit(0)
 }
 
+/// Releases a failed START's vCPU and returns the slot to `CREATED`.
+fn daemon_abort_start(index: usize, id: u64, vcpu: u64) {
+    let _ = vmm_destroy_vcpu(vcpu);
+    let mut state = DAEMON.lock();
+    if let Some(slot) = state.slots.get_mut(index) {
+        if slot.live && slot.id == id {
+            slot.vcpu = 0;
+            slot.tid = 0;
+            slot.state = strat9_abi::vmm::state::CREATED;
+        }
+    }
+}
+
+/// Marks a loaded slot `RUNNING` and spawns its worker.
+fn daemon_activate_start(index: usize, id: u64, handle: u64, vcpu: u64) -> Response {
+    {
+        let mut state = DAEMON.lock();
+        if let Some(slot) = state.slots.get_mut(index) {
+            slot.vcpu = vcpu;
+            slot.tid = 0;
+            slot.state = strat9_abi::vmm::state::RUNNING;
+        }
+    }
+    if daemon_spawn_worker(index, handle).is_err() {
+        daemon_abort_start(index, id, vcpu);
+        return Response::Error {
+            code: STATUS_INTERNAL,
+        };
+    }
+    log!("[s9vm-vmm] daemon START id={} vcpu={}", id, vcpu);
+    Response::Ok
+}
+
 /// Starts a created world: configures the vCPU and spawns a worker.
-fn daemon_start(id: u64, spin: bool) -> Response {
+fn daemon_start(id: u64, spin: bool, image_name: &[u8]) -> Response {
     let (index, handle) = {
         let state = DAEMON.lock();
         let Some(index) = state
@@ -2203,6 +2341,69 @@ fn daemon_start(id: u64, spin: bool) -> Response {
         (index, slot.handle)
     };
 
+    if image_name.is_empty() {
+        let vcpu = match vmm_create_vcpu(handle, 0) {
+            Ok(vcpu) => vcpu,
+            Err(_) => {
+                return Response::Error {
+                    code: STATUS_INTERNAL,
+                };
+            }
+        };
+        let mut info = VmmImageInfo::default();
+        let image = if spin {
+            build_spin_image()
+        } else {
+            build_guest_image()
+        };
+        if vmm_load_image(handle, 0, image, &mut info).is_err()
+            || vmm_set_regs(vcpu, &guest_registers()).is_err()
+        {
+            daemon_abort_start(index, id, vcpu);
+            return Response::Error {
+                code: STATUS_INTERNAL,
+            };
+        }
+        return daemon_activate_start(index, id, handle, vcpu);
+    }
+
+    if !valid_image_name(image_name) {
+        return Response::Error {
+            code: STATUS_INVALID_NAME,
+        };
+    }
+    let mut path_buf = [0u8; IMAGE_PATH_MAX];
+    let Some(path) = build_image_path(image_name, &mut path_buf) else {
+        return Response::Error {
+            code: STATUS_INVALID_NAME,
+        };
+    };
+    let buffer = guest_elf_buffer();
+    let len = match read_initfs_file(path, &mut buffer[..]) {
+        Ok(Some(len)) => len,
+        Ok(None) => {
+            return Response::Error {
+                code: STATUS_NOT_FOUND,
+            };
+        }
+        Err(GuestLoadError::TooLarge) => {
+            return Response::Error {
+                code: STATUS_INVALID_IMAGE,
+            };
+        }
+        Err(_) => {
+            return Response::Error {
+                code: STATUS_INTERNAL,
+            };
+        }
+    };
+    let image = &buffer[..len];
+    let (load_base, self_contained) = match image_layout(image) {
+        Ok(layout) => layout,
+        Err(code) => {
+            return Response::Error { code };
+        }
+    };
     let vcpu = match vmm_create_vcpu(handle, 0) {
         Ok(vcpu) => vcpu,
         Err(_) => {
@@ -2212,41 +2413,33 @@ fn daemon_start(id: u64, spin: bool) -> Response {
         }
     };
     let mut info = VmmImageInfo::default();
-    let image = if spin {
-        build_spin_image()
-    } else {
-        build_guest_image()
-    };
-    if vmm_load_image(handle, 0, image, &mut info).is_err()
-        || vmm_set_regs(vcpu, &guest_registers()).is_err()
-    {
-        let _ = vmm_destroy_vcpu(vcpu);
+    if let Err(error) = vmm_load_image(handle, load_base, image, &mut info) {
+        daemon_abort_start(index, id, vcpu);
+        return Response::Error {
+            code: map_image_error(error),
+        };
+    }
+    if !self_contained {
+        let blob = build_page_table_blob();
+        if let Err(error) = vmm_load_module(handle, PAGE_TABLE_BLOB_GPA, blob) {
+            daemon_abort_start(index, id, vcpu);
+            return Response::Error {
+                code: map_image_error(error),
+            };
+        }
+    }
+    let mut regs = guest_registers();
+    regs.rip = info.entry;
+    regs.rsp = 0;
+    regs.rdi = 0;
+    regs.cr3 = 0;
+    if vmm_set_regs(vcpu, &regs).is_err() {
+        daemon_abort_start(index, id, vcpu);
         return Response::Error {
             code: STATUS_INTERNAL,
         };
     }
-    {
-        let mut state = DAEMON.lock();
-        if let Some(slot) = state.slots.get_mut(index) {
-            slot.vcpu = vcpu;
-            slot.tid = 0;
-            slot.state = strat9_abi::vmm::state::RUNNING;
-        }
-    }
-    if daemon_spawn_worker(index, handle).is_err() {
-        let _ = vmm_destroy_vcpu(vcpu);
-        let mut state = DAEMON.lock();
-        if let Some(slot) = state.slots.get_mut(index) {
-            slot.vcpu = 0;
-            slot.tid = 0;
-            slot.state = strat9_abi::vmm::state::CREATED;
-        }
-        return Response::Error {
-            code: STATUS_INTERNAL,
-        };
-    }
-    log!("[s9vm-vmm] daemon START id={} vcpu={}", id, vcpu);
-    Response::Ok
+    daemon_activate_start(index, id, handle, vcpu)
 }
 
 /// Pauses a running world from the main thread (does not wait for the worker).
@@ -2396,6 +2589,11 @@ fn daemon_handle_request(payload: &[u8]) -> Response {
     }
     let request = match Request::decode(&payload[..total]) {
         Ok(request) => request,
+        Err(DecodeError::InvalidName) => {
+            return Response::Error {
+                code: STATUS_INVALID_NAME,
+            };
+        }
         Err(_) => {
             return Response::Error {
                 code: STATUS_INTERNAL,
@@ -2406,7 +2604,7 @@ fn daemon_handle_request(payload: &[u8]) -> Response {
         Request::List => daemon_list(),
         Request::Create { name } => daemon_create(name),
         Request::Destroy { id } => daemon_destroy(id),
-        Request::Start { id } => daemon_start(id, false),
+        Request::Start { id, image } => daemon_start(id, false, image),
         Request::Pause { id } => daemon_pause(id),
         Request::Resume { id } => daemon_resume(id),
     }
@@ -2466,7 +2664,7 @@ fn daemon_selftest() -> bool {
     let Response::Created { id } = send(Request::Create { name: b"selftest" }) else {
         return false;
     };
-    let mut passed = ok(daemon_start(id, true));
+    let mut passed = ok(daemon_start(id, true, b""));
     for _ in 0..2 {
         daemon_backoff(8);
         passed = passed && ok(send(Request::Pause { id }));

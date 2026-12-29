@@ -32,6 +32,12 @@
 //! Request opcodes: LIST 0x01, CREATE 0x02, DESTROY 0x03, START 0x04,
 //! PAUSE 0x05, RESUME 0x06. Request status must be 0.
 //!
+//! START payload: `id: u64` followed by an optional guest image name
+//! (`0..=[`IMAGE_NAME_MAX`]` bytes). An empty image name keeps the built-in
+//! demo guest, so the old 8-byte START payload stays valid. A non-empty image
+//! name is ASCII `[A-Za-z0-9._-]`, at most [`IMAGE_NAME_MAX`] bytes, must not
+//! start with `.`, and must not contain `..`.
+//!
 //! Response opcodes: LIST 0x81, CREATED 0x82, OK 0x83, ERROR 0x84.
 //! - LIST payload: `count: u8` (0..=8) followed by `count` entries of
 //!   [`ENTRY_LEN`] bytes: id u64, state u32, vcpu_count u32, mapped_pages u64,
@@ -39,7 +45,8 @@
 //! - CREATED payload: id u64.
 //! - OK payload: empty, status 0.
 //! - ERROR payload: empty, header status carries the error code
-//!   (`1..=STATUS_MAX`).
+//!   (`1..=STATUS_MAX`). [`STATUS_INVALID_IMAGE`] reports a rejected or
+//!   malformed guest image.
 //!
 //! Create name: non-empty UTF-8, at most [`VMM_NAME_MAX`] bytes.
 //!
@@ -61,6 +68,8 @@ pub const MAX_PAYLOAD: usize = 1008;
 /// Maximum body length after the header.
 pub const MAX_BODY_LEN: usize = MAX_PAYLOAD - HEADER_LEN;
 pub const VMM_NAME_MAX: usize = 32;
+/// Maximum length of a guest image name (empty means the built-in demo).
+pub const IMAGE_NAME_MAX: usize = 32;
 pub const MAX_LIST_ENTRIES: usize = 8;
 
 pub const STATUS_OK: u8 = 0;
@@ -70,7 +79,8 @@ pub const STATUS_INVALID_NAME: u8 = 3;
 pub const STATUS_BAD_STATE: u8 = 4;
 pub const STATUS_LIMIT: u8 = 5;
 pub const STATUS_INTERNAL: u8 = 6;
-pub const STATUS_MAX: u8 = STATUS_INTERNAL;
+pub const STATUS_INVALID_IMAGE: u8 = 7;
+pub const STATUS_MAX: u8 = STATUS_INVALID_IMAGE;
 
 pub const OP_LIST: u8 = 0x01;
 pub const OP_CREATE: u8 = 0x02;
@@ -105,6 +115,7 @@ pub enum DecodeError {
 
 const _: () = assert!(HEADER_LEN + 8 <= MAX_BODY_LEN);
 const _: () = assert!(1 + LIST_MAX_BODY <= MAX_PAYLOAD);
+const _: () = assert!(IMAGE_NAME_MAX <= VMM_NAME_MAX);
 
 fn read_u16(bytes: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([bytes[at], bytes[at + 1]])
@@ -141,6 +152,27 @@ fn write_u64(out: &mut [u8], at: usize, v: u64) {
 
 fn valid_name(name: &[u8]) -> bool {
     !name.is_empty() && name.len() <= VMM_NAME_MAX && core::str::from_utf8(name).is_ok()
+}
+
+/// Validates an optional guest image name.
+///
+/// The empty name selects the built-in demo. A non-empty name is at most
+/// [`IMAGE_NAME_MAX`] bytes, uses only ASCII `[A-Za-z0-9._-]`, does not start
+/// with `.`, and contains no `..`.
+pub fn valid_image_name(name: &[u8]) -> bool {
+    if name.is_empty() {
+        return true;
+    }
+    if name.len() > IMAGE_NAME_MAX || name[0] == b'.' {
+        return false;
+    }
+    if !name
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return false;
+    }
+    !name.windows(2).any(|window| window == b"..")
 }
 
 /// Explicit request/response header.
@@ -195,7 +227,7 @@ pub enum Request<'a> {
     List,
     Create { name: &'a [u8] },
     Destroy { id: u64 },
-    Start { id: u64 },
+    Start { id: u64, image: &'a [u8] },
     Pause { id: u64 },
     Resume { id: u64 },
 }
@@ -211,7 +243,12 @@ impl<'a> Request<'a> {
                 (OP_CREATE, name.len())
             }
             Request::Destroy { .. } => (OP_DESTROY, 8),
-            Request::Start { .. } => (OP_START, 8),
+            Request::Start { image, .. } => {
+                if !valid_image_name(image) {
+                    return Err(DecodeError::InvalidName);
+                }
+                (OP_START, 8 + image.len())
+            }
             Request::Pause { .. } => (OP_PAUSE, 8),
             Request::Resume { .. } => (OP_RESUME, 8),
         };
@@ -231,9 +268,12 @@ impl<'a> Request<'a> {
             Request::List => {}
             Request::Create { name } => out[HEADER_LEN..total].copy_from_slice(name),
             Request::Destroy { id }
-            | Request::Start { id }
             | Request::Pause { id }
             | Request::Resume { id } => write_u64(out, HEADER_LEN, *id),
+            Request::Start { id, image } => {
+                write_u64(out, HEADER_LEN, *id);
+                out[HEADER_LEN + 8..total].copy_from_slice(image);
+            }
         }
         Ok(total)
     }
@@ -261,14 +301,24 @@ impl<'a> Request<'a> {
                 }
                 Ok(Request::Create { name: body })
             }
-            OP_DESTROY | OP_START | OP_PAUSE | OP_RESUME => {
+            OP_START => {
+                if body.len() < 8 {
+                    return Err(DecodeError::SizeMismatch);
+                }
+                let id = read_u64(body, 0);
+                let image = &body[8..];
+                if !valid_image_name(image) {
+                    return Err(DecodeError::InvalidName);
+                }
+                Ok(Request::Start { id, image })
+            }
+            OP_DESTROY | OP_PAUSE | OP_RESUME => {
                 if body.len() != 8 {
                     return Err(DecodeError::SizeMismatch);
                 }
                 let id = read_u64(body, 0);
                 Ok(match header.opcode {
                     OP_DESTROY => Request::Destroy { id },
-                    OP_START => Request::Start { id },
                     OP_PAUSE => Request::Pause { id },
                     _ => Request::Resume { id },
                 })
@@ -578,7 +628,7 @@ mod tests {
 
         for (opcode, req) in [
             (OP_DESTROY, Request::Destroy { id: 0x0102_0304_0506_0708 }),
-            (OP_START, Request::Start { id: 42 }),
+            (OP_START, Request::Start { id: 42, image: b"" }),
             (OP_PAUSE, Request::Pause { id: 7 }),
             (OP_RESUME, Request::Resume { id: u64::MAX }),
         ] {
@@ -794,13 +844,34 @@ mod tests {
         buf[len] = 0;
         assert_eq!(Request::decode(&buf[..len + 1]), Err(DecodeError::SizeMismatch));
 
-        // Id request with wrong payload lengths (0 and 7 and 9).
-        for body_len in [0usize, 7, 9] {
-            let mut msg = [0u8; HEADER_LEN + 9];
-            msg[..HEADER_LEN].copy_from_slice(&golden_list_with(OP_START, 0, body_len as u16));
-            let slice = &msg[..HEADER_LEN + body_len];
-            assert_eq!(Request::decode(slice), Err(DecodeError::SizeMismatch));
+        // Id request with wrong payload lengths (0 and 7).
+        for body_len in [0usize, 7] {
+            for op in [OP_START, OP_DESTROY, OP_PAUSE, OP_RESUME] {
+                let mut msg = [0u8; HEADER_LEN + 9];
+                msg[..HEADER_LEN].copy_from_slice(&golden_list_with(op, 0, body_len as u16));
+                let slice = &msg[..HEADER_LEN + body_len];
+                assert_eq!(Request::decode(slice), Err(DecodeError::SizeMismatch));
+            }
         }
+        // Non-START id requests reject a 9-byte payload; START accepts one
+        // optional image-name byte.
+        for op in [OP_DESTROY, OP_PAUSE, OP_RESUME] {
+            let mut msg = [0u8; HEADER_LEN + 9];
+            msg[..HEADER_LEN].copy_from_slice(&golden_list_with(op, 0, 9));
+            assert_eq!(Request::decode(&msg), Err(DecodeError::SizeMismatch));
+        }
+        let mut msg = [0u8; HEADER_LEN + 9];
+        msg[..HEADER_LEN].copy_from_slice(&golden_list_with(OP_START, 0, 9));
+        msg[HEADER_LEN + 8] = b'x';
+        assert_eq!(
+            Request::decode(&msg),
+            Ok(Request::Start {
+                id: 0,
+                image: b"x"
+            })
+        );
+        msg[HEADER_LEN + 8] = 0;
+        assert_eq!(Request::decode(&msg), Err(DecodeError::InvalidName));
 
         // List request cannot carry a body.
         let mut msg = [0u8; HEADER_LEN + 1];
@@ -972,7 +1043,8 @@ mod tests {
             Request::List,
             Request::Create { name: b"abc" },
             Request::Destroy { id: 1 },
-            Request::Start { id: 1 },
+            Request::Start { id: 1, image: b"" },
+            Request::Start { id: 1, image: b"longrun" },
             Request::Pause { id: 1 },
             Request::Resume { id: 1 },
         ] {
@@ -1015,6 +1087,89 @@ mod tests {
         let (_, len) = encode_req(Request::Create { name: &name });
         assert_eq!(len, HEADER_LEN + VMM_NAME_MAX);
         assert!(len <= MAX_PAYLOAD);
+    }
+
+    #[test]
+    fn image_names_reject_hostile_inputs_and_accept_safe_ones() {
+        for bad in [
+            &b"../x"[..],
+            b"/etc/passwd",
+            b"a/b",
+            b".hidden",
+            b"..",
+            b"a..b",
+            b"a\\b",
+            b"a b",
+            b"a\0b",
+            b"%2e%2e",
+            b"\xff",
+            b"a\nb",
+        ] {
+            assert!(!valid_image_name(bad), "{bad:?}");
+        }
+        let too_long = [b'a'; IMAGE_NAME_MAX + 1];
+        assert!(!valid_image_name(&too_long));
+        assert!(valid_image_name(b""));
+        assert!(valid_image_name(b"longrun"));
+        assert!(valid_image_name(b"A-z_0.9"));
+        let max = [b'a'; IMAGE_NAME_MAX];
+        assert!(valid_image_name(&max));
+    }
+
+    #[test]
+    fn start_payload_keeps_old_client_compatibility_and_encodes_image() {
+        let mut buf = [0u8; MAX_PAYLOAD];
+        let old = Request::Start {
+            id: 0x0102_0304_0506_0708,
+            image: b"",
+        };
+        let len = old.encode(&mut buf).unwrap();
+        assert_eq!(len, HEADER_LEN + 8);
+        assert_eq!(&buf[..HEADER_LEN], &golden_list_with(OP_START, 0, 8)[..]);
+        assert_eq!(
+            &buf[HEADER_LEN..len],
+            &[0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01]
+        );
+        assert_eq!(Request::decode(&buf[..len]), Ok(old));
+
+        let req = Request::Start {
+            id: 7,
+            image: b"longrun",
+        };
+        let len = req.encode(&mut buf).unwrap();
+        assert_eq!(len, HEADER_LEN + 8 + 7);
+        assert_eq!(&buf[..HEADER_LEN], &golden_list_with(OP_START, 0, 15)[..]);
+        assert_eq!(&buf[HEADER_LEN..HEADER_LEN + 8], &7u64.to_le_bytes());
+        assert_eq!(&buf[HEADER_LEN + 8..len], b"longrun");
+        assert_eq!(Request::decode(&buf[..len]), Ok(req));
+
+        assert_eq!(
+            Request::Start {
+                id: 1,
+                image: b"../x"
+            }
+            .encode(&mut buf),
+            Err(DecodeError::InvalidName)
+        );
+        let long = [b'a'; IMAGE_NAME_MAX + 1];
+        assert_eq!(
+            Request::Start {
+                id: 1,
+                image: &long
+            }
+            .encode(&mut buf),
+            Err(DecodeError::InvalidName)
+        );
+
+        let mut msg = [0u8; HEADER_LEN + 8 + IMAGE_NAME_MAX + 1];
+        msg[..HEADER_LEN].copy_from_slice(&golden_list_with(
+            OP_START,
+            0,
+            (8 + IMAGE_NAME_MAX + 1) as u16,
+        ));
+        msg[HEADER_LEN..HEADER_LEN + 8].copy_from_slice(&1u64.to_le_bytes());
+        msg[HEADER_LEN + 8..].copy_from_slice(&long);
+        assert_eq!(Request::decode(&msg), Err(DecodeError::InvalidName));
     }
 
     #[test]

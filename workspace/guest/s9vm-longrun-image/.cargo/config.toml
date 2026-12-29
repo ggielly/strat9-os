@@ -1,0 +1,16 @@
+# Guest image build configuration.
+#
+# The image is a standalone fixed-address ET_EXEC binary loaded at guest
+# physical 0x0010_0000 by the s9vm daemon. The linker flags live in this crate
+# config so a task-level RUSTFLAGS does not leak into sibling builds.
+[target.x86_64-unknown-none]
+rustflags = [
+    "-C",
+    "relocation-model=static",
+    "-C",
+    "link-arg=-no-pie",
+    "-C",
+    "link-arg=-Ts9vm-longrun-image.ld",
+    "-C",
+    "link-arg=--build-id=none",
+]

@@ -33,7 +33,7 @@
 //! | `GET` | `/api/health` | `200 {"status":"ok"}`, no authentication |
 //! | `GET` | `/api/vms` | `200 {"vms":[{"id":N,"name":"...","state":N,"vcpus":N,"pages":N},...]}` |
 //! | `POST` | `/api/vms` | create from query `?name=...` or body `{"name":"..."}`, `201 {"id":N}` |
-//! | `POST` | `/api/vms/<id>/start` | `200 {"ok":true}` |
+//! | `POST` | `/api/vms/<id>/start` | optional query `?image=<name>`, `200 {"ok":true}` |
 //! | `POST` | `/api/vms/<id>/pause` | `200 {"ok":true}` |
 //! | `POST` | `/api/vms/<id>/resume` | `200 {"ok":true}` |
 //! | `POST` | `/api/vms/<id>/destroy` | `200 {"ok":true}` |
@@ -47,7 +47,12 @@
 //!
 //! Request bodies are capped at [`MAX_REQUEST_BODY`] bytes (`413`) before they
 //! are read, and VM names are non-empty, control-free UTF-8 of at most
-//! [`VMM_NAME_MAX`] bytes. Daemon status codes map to HTTP statuses through
+//! [`VMM_NAME_MAX`] bytes. START accepts an optional percent-encoded `image`
+//! query parameter: empty or absent selects the built-in demo, otherwise the
+//! name must pass [`s9vm_control::valid_image_name`] (`[A-Za-z0-9._-]`, at most
+//! [`s9vm_control::IMAGE_NAME_MAX`] bytes, no leading `.`, no `..`). Invalid
+//! image names return `400`, unknown images return `404`, and rejected images
+//! return `400`. Daemon status codes map to HTTP statuses through
 //! [`status_error`].
 //!
 //! # Console exclusion
@@ -70,13 +75,15 @@ extern crate std;
 use alloc::string::String;
 use alloc::vec::Vec;
 use s9vm_control::{
-    VMM_NAME_MAX, STATUS_ALREADY_EXISTS, STATUS_BAD_STATE, STATUS_INVALID_NAME, STATUS_LIMIT,
-    STATUS_NOT_FOUND,
+    VMM_NAME_MAX, STATUS_ALREADY_EXISTS, STATUS_BAD_STATE, STATUS_INVALID_IMAGE, STATUS_INVALID_NAME,
+    STATUS_LIMIT, STATUS_NOT_FOUND,
 };
 use strate_web_admin::query_param;
 
 /// Maximum accepted HTTP request body size in bytes.
 pub const MAX_REQUEST_BODY: usize = 256;
+/// Maximum accepted query string length for START.
+const MAX_START_QUERY: usize = 256;
 
 /// Route-level action selected from the HTTP method and path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,7 +153,7 @@ pub const fn status_error(code: u8) -> ApiError {
     match code {
         STATUS_NOT_FOUND => ApiError::NotFound,
         STATUS_ALREADY_EXISTS | STATUS_BAD_STATE => ApiError::Conflict,
-        STATUS_INVALID_NAME => ApiError::BadRequest,
+        STATUS_INVALID_NAME | STATUS_INVALID_IMAGE => ApiError::BadRequest,
         STATUS_LIMIT => ApiError::Limit,
         _ => ApiError::BadGateway,
     }
@@ -239,6 +246,45 @@ fn validate_name(name: &str) -> Result<String, NameError> {
         return Err(NameError::Invalid);
     }
     Ok(String::from(name))
+}
+
+/// Extracts and validates the optional START `image` query parameter.
+///
+/// A missing or empty `image` parameter selects the built-in demo. Otherwise
+/// the value is percent-decoded with [`query_param`] and checked with
+/// [`s9vm_control::valid_image_name`]; malformed, duplicate or invalid values
+/// are rejected.
+pub fn parse_start_image(query: &str) -> Result<String, NameError> {
+    if query.len() > MAX_START_QUERY {
+        return Err(NameError::Invalid);
+    }
+    let mut found = false;
+    for pair in query.split('&') {
+        let Some((key, _)) = pair.split_once('=') else {
+            if pair == "image" {
+                return Err(NameError::Invalid);
+            }
+            continue;
+        };
+        if key != "image" {
+            continue;
+        }
+        if found {
+            return Err(NameError::Invalid);
+        }
+        found = true;
+    }
+    if !found {
+        return Ok(String::new());
+    }
+    let image = query_param(query, "image").ok_or(NameError::Invalid)?;
+    if image.is_empty() {
+        return Ok(String::new());
+    }
+    if !s9vm_control::valid_image_name(image.as_bytes()) {
+        return Err(NameError::Invalid);
+    }
+    Ok(image)
 }
 
 struct JsonParser<'a> {
@@ -661,6 +707,7 @@ mod tests {
             (STATUS_NOT_FOUND, ApiError::NotFound, 404),
             (STATUS_ALREADY_EXISTS, ApiError::Conflict, 409),
             (STATUS_INVALID_NAME, ApiError::BadRequest, 400),
+            (STATUS_INVALID_IMAGE, ApiError::BadRequest, 400),
             (STATUS_BAD_STATE, ApiError::Conflict, 409),
             (STATUS_LIMIT, ApiError::Limit, 507),
             (s9vm_control::STATUS_INTERNAL, ApiError::BadGateway, 502),
@@ -671,6 +718,56 @@ mod tests {
             assert_eq!(status_error(code), expected, "code {code}");
             assert_eq!(expected.status(), status, "code {code}");
         }
+    }
+
+    #[test]
+    fn start_image_query_decodes_and_validates() {
+        assert_eq!(parse_start_image(""), Ok(String::new()));
+        assert_eq!(parse_start_image("other=x"), Ok(String::new()));
+        assert_eq!(parse_start_image("image="), Ok(String::new()));
+        assert_eq!(parse_start_image("image=longrun"), Ok(String::from("longrun")));
+        assert_eq!(
+            parse_start_image("other=x&image=longrun&z=1"),
+            Ok(String::from("longrun"))
+        );
+        assert_eq!(
+            parse_start_image("image=long%72un"),
+            Ok(String::from("longrun"))
+        );
+        let max = "a".repeat(s9vm_control::IMAGE_NAME_MAX);
+        assert_eq!(parse_start_image(&format!("image={max}")), Ok(max));
+        let too_long = "a".repeat(s9vm_control::IMAGE_NAME_MAX + 1);
+        assert_eq!(
+            parse_start_image(&format!("image={too_long}")),
+            Err(NameError::Invalid)
+        );
+        for bad in [
+            "image",
+            "image=../x",
+            "image=%2e%2e%2fx",
+            "image=/etc/passwd",
+            "image=a%2Fb",
+            "image=.hidden",
+            "image=..",
+            "image=a..b",
+            "image=a%5Cb",
+            "image=a%20b",
+            "image=a%00b",
+            "image=%ff",
+            "image=%2",
+            "image=%zz",
+            "image=longrun&image=other",
+            "image=&image=longrun",
+            "image=longrun&image",
+        ] {
+            assert_eq!(
+                parse_start_image(bad),
+                Err(NameError::Invalid),
+                "{bad}"
+            );
+        }
+        let long_query = format!("image=longrun&{}", "x=1&".repeat(100));
+        assert_eq!(parse_start_image(&long_query), Err(NameError::Invalid));
     }
 
     #[test]
@@ -741,6 +838,7 @@ mod tests {
     #[test]
     fn max_name_constant_matches_wire_protocol() {
         assert_eq!(VMM_NAME_MAX, 32);
+        assert_eq!(s9vm_control::IMAGE_NAME_MAX, 32);
         assert_eq!(MAX_REQUEST_BODY, 256);
     }
 }

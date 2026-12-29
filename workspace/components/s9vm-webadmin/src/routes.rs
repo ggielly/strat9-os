@@ -37,8 +37,8 @@ use picoserve::{
 };
 use s9vm_control::{Header, Request as ControlRequest, Response as ControlResponse, VmList, HEADER_LEN, MAX_PAYLOAD};
 use s9vm_webadmin::{
-    parse_create_name, route, status_error, Action, ApiError, NameError, RouteError,
-    MAX_REQUEST_BODY,
+    parse_create_name, parse_start_image, route, status_error, Action, ApiError, NameError,
+    RouteError, MAX_REQUEST_BODY,
 };
 use strate_web_admin::{json_escape, net, AuthFailure, RateLimiter};
 
@@ -209,7 +209,18 @@ fn dispatch(method: &str, path: &str, query: &str, body: &[u8]) -> Reply {
                 Err(error) => Reply::api_error(error),
             }
         }
-        Action::Start(id) => control_reply(control_vm(ControlRequest::Start { id })),
+        Action::Start(id) => {
+            let image = match parse_start_image(query) {
+                Ok(image) => image,
+                Err(NameError::TooLarge) | Err(NameError::Invalid) => {
+                    return Reply::error(StatusCode::BAD_REQUEST, "invalid image")
+                }
+            };
+            control_reply(control_vm(ControlRequest::Start {
+                id,
+                image: image.as_bytes(),
+            }))
+        }
         Action::Pause(id) => control_reply(control_vm(ControlRequest::Pause { id })),
         Action::Resume(id) => control_reply(control_vm(ControlRequest::Resume { id })),
         Action::Destroy(id) => control_reply(control_vm(ControlRequest::Destroy { id })),
