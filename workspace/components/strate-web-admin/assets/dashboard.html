@@ -445,6 +445,7 @@ const post = (url, body) => api(url, {method: 'POST', body});
 
 /* ── session ─────────────────────────────────────────────────────────── */
 function signOut(message) {
+  closeMenu(false);
   if ($('editor').open) {
     if (dirty()) editorDraft = {path: $('e-path').textContent, text: $('e-text').value, original};
     $('editor').close();
@@ -597,21 +598,37 @@ async function readFile(path, limit) {
     if (part.length < CHUNK) return new Blob(parts);
   }
 }
+async function writeChunks(path, blob, offset = 0) {
+  do {
+    await post(fsUrl(path, offset), blob.slice(offset, offset + CHUNK));
+    offset += CHUNK;
+  } while (offset < blob.size);
+}
+// Stage in a sibling file and swap it in. Where that is not possible (no rename
+// on ext4/XFS, symlink target, read-only directory) write in place instead.
 async function writeFile(path, blob) {
   const slash = path.lastIndexOf('/');
   const dir = slash < 0 ? '/' : path.slice(0, slash + 1);
   const base = path.slice(slash + 1);
   const tmp = join(dir, `.webadmin-tmp-${base}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
-  let offset = 0;
+  const discard = () => post(`/api/fsop?op=delete&path=${enc(tmp)}`).catch(() => {});
   try {
-    do {
-      await post(fsUrl(tmp, offset), blob.slice(offset, offset + CHUNK));
-      offset += CHUNK;
-    } while (offset < blob.size);
-    await post(`/api/fsop?op=rename&path=${enc(tmp)}&to=${enc(path)}`);
+    await post(fsUrl(tmp, 0), blob.slice(0, CHUNK));
+  } catch {
+    await discard();
+    return writeChunks(path, blob);
+  }
+  try {
+    if (blob.size > CHUNK) await writeChunks(tmp, blob, CHUNK);
   } catch (e) {
-    try { await post(`/api/fsop?op=delete&path=${enc(tmp)}`); } catch {}
+    await discard();
     throw e;
+  }
+  try {
+    await post(`/api/fsop?op=replace&path=${enc(tmp)}&to=${enc(path)}`);
+  } catch {
+    await discard();
+    await writeChunks(path, blob);
   }
 }
 function save(blob, name) {
