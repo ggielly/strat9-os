@@ -217,6 +217,7 @@ class ShellToolTests(unittest.TestCase):
         (repo / "docs-site/book").mkdir(parents=True)
         (repo / "docs-site/book/index.html").write_text("<html></html>", encoding="utf-8")
         shutil.copy(SCRIPTS / "build-docs-site.sh", repo / "tools/scripts/build-docs-site.sh")
+        shutil.copy(SCRIPTS / "update_changelog.py", repo / "tools/scripts/update_changelog.py")
         (repo / "workspace/abi/src/lib.rs").write_text(
             "pub const ABI_VERSION_MAJOR: u16 = 1;\npub const ABI_VERSION_MINOR: u16 = 2;\n",
             encoding="utf-8",
