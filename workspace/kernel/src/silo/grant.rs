@@ -331,6 +331,16 @@ pub fn check_current_task_path(path: &str, need_write: bool) -> Result<(), Sysca
     }
 }
 
+/// VFS access to the protected prefix needs a writable grant or admin rights:
+/// clients use `connect`, so only the daemon's side reaches it through a path.
+pub fn check_protected_vfs_path(path: &str) -> Result<(), SyscallError> {
+    if is_protected_path(path) {
+        check_current_task_path(path, true)
+    } else {
+        Ok(())
+    }
+}
+
 /// Enforce PCI grants for the current task.
 pub fn check_current_task_pci(bus: u8, device: u8, function: u8) -> Result<(), SyscallError> {
     let Some(task) = current_task_clone() else {

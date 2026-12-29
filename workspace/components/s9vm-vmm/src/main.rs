@@ -771,6 +771,14 @@ fn build_guest_image() -> &'static [u8] {
     &guest_image_buffer()[..IMAGE_LEN]
 }
 
+/// The demo image with `jmp $` as first instruction: it never exits on its own.
+fn build_spin_image() -> &'static [u8] {
+    let _ = build_guest_image();
+    let image = guest_image_buffer();
+    image[0x4000..0x4002].copy_from_slice(&[0xEB, 0xFE]);
+    &guest_image_buffer()[..IMAGE_LEN]
+}
+
 /// Builds the canonical initial register block of the guest.
 fn guest_registers() -> VmmRegs {
     VmmRegs {
@@ -2171,7 +2179,7 @@ extern "C" fn vmm_worker_entry(arg0: usize) -> ! {
 }
 
 /// Starts a created world: configures the vCPU and spawns a worker.
-fn daemon_start(id: u64) -> Response {
+fn daemon_start(id: u64, spin: bool) -> Response {
     let (index, handle) = {
         let state = DAEMON.lock();
         let Some(index) = state
@@ -2204,7 +2212,12 @@ fn daemon_start(id: u64) -> Response {
         }
     };
     let mut info = VmmImageInfo::default();
-    if vmm_load_image(handle, 0, build_guest_image(), &mut info).is_err()
+    let image = if spin {
+        build_spin_image()
+    } else {
+        build_guest_image()
+    };
+    if vmm_load_image(handle, 0, image, &mut info).is_err()
         || vmm_set_regs(vcpu, &guest_registers()).is_err()
     {
         let _ = vmm_destroy_vcpu(vcpu);
@@ -2393,7 +2406,7 @@ fn daemon_handle_request(payload: &[u8]) -> Response {
         Request::List => daemon_list(),
         Request::Create { name } => daemon_create(name),
         Request::Destroy { id } => daemon_destroy(id),
-        Request::Start { id } => daemon_start(id),
+        Request::Start { id } => daemon_start(id, false),
         Request::Pause { id } => daemon_pause(id),
         Request::Resume { id } => daemon_resume(id),
     }
@@ -2437,12 +2450,42 @@ fn daemon_backoff(attempt: usize) {
     }
 }
 
+/// Drives one world through the whole lifecycle before serving clients. A
+/// PAUSE that does not stop the RUN hangs RESUME on the join, failing the gate.
+fn daemon_selftest() -> bool {
+    let send = |request: Request| {
+        let mut payload = [0u8; MAX_PAYLOAD];
+        match request.encode(&mut payload) {
+            Ok(len) => daemon_handle_request(&payload[..len]),
+            Err(_) => Response::Error {
+                code: STATUS_INTERNAL,
+            },
+        }
+    };
+    let ok = |response: Response| matches!(response, Response::Ok);
+    let Response::Created { id } = send(Request::Create { name: b"selftest" }) else {
+        return false;
+    };
+    let mut passed = ok(daemon_start(id, true));
+    for _ in 0..2 {
+        daemon_backoff(8);
+        passed = passed && ok(send(Request::Pause { id }));
+        passed = passed && ok(send(Request::Resume { id }));
+    }
+    daemon_backoff(8);
+    // Destroy a running world, whatever happened above, to leave no slot behind.
+    let destroyed = ok(send(Request::Destroy { id }));
+    passed && destroyed && !ok(send(Request::Destroy { id }))
+}
+
 /// Serves `/srv/s9vm/vmm` forever. Returns only when the port cannot be bound.
 fn run_daemon() {
     let Some(port) = daemon_bind() else {
         log!("[s9vm-vmm] daemon: cannot bind {}", "/srv/s9vm/vmm");
         return;
     };
+    let verdict = if daemon_selftest() { "PASS" } else { "FAIL" };
+    log!("[s9vm-vmm] daemon selftest {}", verdict);
     log!("[s9vm-vmm] daemon listening on /srv/s9vm/vmm");
     let mut msg = IpcMessage::new(0);
     loop {

@@ -247,6 +247,14 @@ pub fn unmount_owned_by(owner: Pid) {
 /// Tasks in a silo with `NS_FLAG_NET` are routed to the in-kernel
 /// per-network-namespace `/net` scheme instead of the host `/net` mount.
 pub fn resolve(path: &str) -> Result<(DynScheme, String), SyscallError> {
+    // The protected s9vm port is also mounted in the VFS: `open` and the other
+    // path operations must obey the same policy as connect and bind. The
+    // substring test only spares every other path a second normalisation.
+    if path.contains("s9vm") {
+        if let Some(normalized) = normalize_abs(path) {
+            crate::silo::grant::check_protected_vfs_path(&normalized)?;
+        }
+    }
     if path.starts_with("/net") && crate::silo::current_net_namespace_key() != 0 {
         if let Some(relative) = netns_relative(path) {
             return Ok((crate::vfs::netns_scheme::scheme(), relative));

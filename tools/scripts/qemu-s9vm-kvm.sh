@@ -30,6 +30,7 @@ PASS_MARKERS=(
     '\[s9vm\] guestostest PASS:'
     '\[s9vm\] smptest PASS:'
     '\[s9vm-vmm\] RESULT: PASS'
+    '\[s9vm-vmm\] daemon selftest PASS'
 )
 FAIL_MARKER='\[s9vm\].* FAIL([[:space:]:]|$)'
 VMM_NON_PASS_MARKER='\[s9vm-vmm\] RESULT: (FAIL|BLOCKED|SKIP)([[:space:](]|$)'
