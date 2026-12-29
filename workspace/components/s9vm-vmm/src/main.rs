@@ -187,8 +187,19 @@ use strat9_abi::vmm::{
     exit_kind, VmmExitEvent, VmmImageInfo, VmmInfo, VmmRegs, VmmVcpuInfo, VmmWorldEntry,
     VmmWorldStats, VMM_ABI_VERSION, VMM_DISK_SECTOR_SIZE,
 };
+use s9vm_control::{
+    Header, Request, Response, VmEntry, VmList, HEADER_LEN, MAX_LIST_ENTRIES, MAX_PAYLOAD,
+    STATUS_ALREADY_EXISTS, STATUS_BAD_STATE, STATUS_INTERNAL, STATUS_LIMIT, STATUS_NOT_FOUND,
+    VMM_NAME_MAX,
+};
+use spin::Mutex;
 use strat9_elf_core::{build::ImageWriter, ET_EXEC, PF_R, PF_W, PF_X};
-use strat9_syscall::{call, data::TimeSpec, error::Error, flag, number, CLOCK_MONOTONIC};
+use strat9_syscall::{
+    call,
+    data::{IpcMessage, TimeSpec},
+    error::Error,
+    flag, number, CLOCK_MONOTONIC,
+};
 
 /// Clean PASS: the full policy cycle ran.
 const EXIT_PASS: usize = 0;
@@ -1894,6 +1905,560 @@ fn run_world_cycle(world: u64) -> Result<(), Error> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// /srv/s9vm/vmm control daemon
+// ---------------------------------------------------------------------------
+
+/// IPC path served by the daemon.
+const DAEMON_PATH: &[u8] = b"/srv/s9vm/vmm";
+/// Maximum number of worlds tracked by the daemon.
+const MAX_WORLDS: usize = MAX_LIST_ENTRIES;
+
+/// One live world in the fixed daemon table.
+#[derive(Clone, Copy)]
+struct VmSlot {
+    live: bool,
+    id: u64,
+    handle: u64,
+    vcpu: u64,
+    tid: u64,
+    name: [u8; VMM_NAME_MAX],
+    name_len: u8,
+    state: u32,
+}
+
+impl VmSlot {
+    const EMPTY: Self = Self {
+        live: false,
+        id: 0,
+        handle: 0,
+        vcpu: 0,
+        tid: 0,
+        name: [0u8; VMM_NAME_MAX],
+        name_len: 0,
+        state: 0,
+    };
+}
+
+/// Worker stack size (32 KiB) and fixed storage for one worker per slot.
+const WORKER_STACK_SIZE: usize = 32 * 1024;
+static mut WORKER_STACKS: [[u8; WORKER_STACK_SIZE]; MAX_WORLDS] =
+    [[0u8; WORKER_STACK_SIZE]; MAX_WORLDS];
+
+/// Fixed-size daemon state, protected for future background run threads.
+struct DaemonState {
+    slots: [VmSlot; MAX_WORLDS],
+}
+
+impl DaemonState {
+    const fn new() -> Self {
+        Self {
+            slots: [VmSlot::EMPTY; MAX_WORLDS],
+        }
+    }
+}
+
+static DAEMON: Mutex<DaemonState> = Mutex::new(DaemonState::new());
+
+/// Maps a kernel create failure onto a protocol status.
+fn map_create_error(error: Error) -> u8 {
+    match error {
+        Error::OutOfMemory | Error::NoSpace => STATUS_LIMIT,
+        _ => STATUS_INTERNAL,
+    }
+}
+
+/// Builds the LIST response from the live slots.
+fn daemon_list() -> Response {
+    let state = DAEMON.lock();
+    let placeholder = match VmEntry::new(0, 0, 0, 0, b"x") {
+        Some(entry) => entry,
+        None => return Response::Error {
+            code: STATUS_INTERNAL,
+        },
+    };
+    let mut entries = [placeholder; MAX_LIST_ENTRIES];
+    let mut count = 0usize;
+    for slot in state.slots.iter() {
+        if !slot.live || count == MAX_LIST_ENTRIES {
+            continue;
+        }
+        let name = &slot.name[..slot.name_len as usize];
+        let vcpu_count = if slot.vcpu != 0 { 1 } else { 0 };
+        if let Some(entry) = VmEntry::new(slot.id, slot.state, vcpu_count, 0, name) {
+            entries[count] = entry;
+            count += 1;
+        }
+    }
+    match VmList::new(&entries[..count]) {
+        Some(list) => Response::List(list),
+        None => Response::Error {
+            code: STATUS_LIMIT,
+        },
+    }
+}
+
+/// Creates a world and records it in the first free slot.
+fn daemon_create(name: &[u8]) -> Response {
+    let mut state = DAEMON.lock();
+    let len = name.len();
+    for slot in state.slots.iter() {
+        if slot.live
+            && slot.name_len as usize == len
+            && &slot.name[..len] == name
+        {
+            return Response::Error {
+                code: STATUS_ALREADY_EXISTS,
+            };
+        }
+    }
+    let Some(index) = state.slots.iter().position(|slot| !slot.live) else {
+        return Response::Error {
+            code: STATUS_LIMIT,
+        };
+    };
+    match vmm_create(name, 0) {
+        Ok(handle) => {
+            let mut info = VmmInfo::default();
+            if vmm_info(handle, &mut info).is_err() || info.vmm_id == 0 {
+                let _ = vmm_destroy(handle);
+                return Response::Error {
+                    code: STATUS_INTERNAL,
+                };
+            }
+            let id = info.vmm_id;
+            if state.slots.iter().any(|slot| slot.live && slot.id == id) {
+                let _ = vmm_destroy(handle);
+                return Response::Error {
+                    code: STATUS_INTERNAL,
+                };
+            }
+            let mut padded = [0u8; VMM_NAME_MAX];
+            padded[..len].copy_from_slice(name);
+            state.slots[index] = VmSlot {
+                live: true,
+                id,
+                handle,
+                vcpu: 0,
+                tid: 0,
+                name: padded,
+                name_len: len as u8,
+                state: strat9_abi::vmm::state::CREATED,
+            };
+            Response::Created { id }
+        }
+        Err(error) => Response::Error {
+            code: map_create_error(error),
+        },
+    }
+}
+
+/// Returns the 16-byte aligned top of the worker stack for `index`.
+fn worker_stack_top(index: usize) -> usize {
+    let index = if index < MAX_WORLDS { index } else { 0 };
+    // SAFETY: `addr_of_mut!` avoids creating a `static mut` reference and each
+    // slot index owns one stack; only one worker per slot is spawned at a time.
+    unsafe {
+        let base = core::ptr::addr_of_mut!(WORKER_STACKS) as *mut u8;
+        let slot = base.add(index * WORKER_STACK_SIZE);
+        (slot as usize + WORKER_STACK_SIZE) & !0xFusize
+    }
+}
+
+/// Spawns the background worker for a slot already marked RUNNING.
+fn daemon_spawn_worker(index: usize, handle: u64) -> Result<(), Error> {
+    let entry = vmm_worker_entry as *const () as usize;
+    let stack_top = worker_stack_top(index);
+    let tid = call::thread_create(entry, stack_top, index, 0)?;
+    let mut reap = false;
+    {
+        let mut state = DAEMON.lock();
+        if let Some(slot) = state.slots.get_mut(index) {
+            if slot.live
+                && slot.handle == handle
+                && slot.state == strat9_abi::vmm::state::RUNNING
+                && slot.tid == 0
+            {
+                slot.tid = tid as u64;
+            } else {
+                slot.tid = 0;
+                reap = true;
+            }
+        } else {
+            reap = true;
+        }
+    }
+    if reap {
+        let _ = call::thread_join(tid, None);
+    }
+    Ok(())
+}
+
+/// Background thread: runs the vCPU and completes its policy exits.
+extern "C" fn vmm_worker_entry(arg0: usize) -> ! {
+    let index = arg0;
+    loop {
+        let (handle, vcpu) = {
+            let state = DAEMON.lock();
+            match state.slots.get(index) {
+                Some(slot) if slot.live => (slot.handle, slot.vcpu),
+                _ => (0, 0),
+            }
+        };
+        if handle == 0 || vcpu == 0 {
+            break;
+        }
+        match vmm_run(vcpu) {
+            Ok(()) => {
+                let mut events = 0u32;
+                let mut saw_halt = false;
+                loop {
+                    let mut event = VmmExitEvent::default();
+                    match vmm_exit_handler(handle, &mut event) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            events += 1;
+                            if event.kind == exit_kind::HALT {
+                                saw_halt = true;
+                            }
+                            if complete_policy_exit(vcpu, &event).is_err() {
+                                break;
+                            }
+                            if saw_halt {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if saw_halt {
+                    let mut state = DAEMON.lock();
+                    if let Some(slot) = state.slots.get_mut(index) {
+                        if slot.live && slot.handle == handle {
+                            slot.state = strat9_abi::vmm::state::STOPPED;
+                        }
+                    }
+                    log!(
+                        "[s9vm-vmm] daemon worker slot={} halted events={}",
+                        index,
+                        events
+                    );
+                    break;
+                }
+            }
+            Err(Error::Again) => {
+                let mut state = DAEMON.lock();
+                if let Some(slot) = state.slots.get_mut(index) {
+                    if slot.live && slot.handle == handle {
+                        slot.state = strat9_abi::vmm::state::PAUSED;
+                    }
+                }
+                break;
+            }
+            Err(_) => {
+                let mut state = DAEMON.lock();
+                if let Some(slot) = state.slots.get_mut(index) {
+                    if slot.live && slot.handle == handle {
+                        slot.state = strat9_abi::vmm::state::STOPPED;
+                    }
+                }
+                log!("[s9vm-vmm] daemon worker slot={} run failed", index);
+                break;
+            }
+        }
+    }
+    call::thread_exit(0)
+}
+
+/// Starts a created world: configures the vCPU and spawns a worker.
+fn daemon_start(id: u64) -> Response {
+    let (index, handle) = {
+        let state = DAEMON.lock();
+        let Some(index) = state
+            .slots
+            .iter()
+            .position(|slot| slot.live && slot.id == id)
+        else {
+            return Response::Error {
+                code: STATUS_NOT_FOUND,
+            };
+        };
+        let slot = state.slots[index];
+        if slot.state == strat9_abi::vmm::state::RUNNING
+            || slot.state == strat9_abi::vmm::state::PAUSED
+            || slot.vcpu != 0
+        {
+            return Response::Error {
+                code: STATUS_BAD_STATE,
+            };
+        }
+        (index, slot.handle)
+    };
+
+    let vcpu = match vmm_create_vcpu(handle, 0) {
+        Ok(vcpu) => vcpu,
+        Err(_) => {
+            return Response::Error {
+                code: STATUS_INTERNAL,
+            };
+        }
+    };
+    let mut info = VmmImageInfo::default();
+    if vmm_load_image(handle, 0, build_guest_image(), &mut info).is_err()
+        || vmm_set_regs(vcpu, &guest_registers()).is_err()
+    {
+        let _ = vmm_destroy_vcpu(vcpu);
+        return Response::Error {
+            code: STATUS_INTERNAL,
+        };
+    }
+    {
+        let mut state = DAEMON.lock();
+        if let Some(slot) = state.slots.get_mut(index) {
+            slot.vcpu = vcpu;
+            slot.tid = 0;
+            slot.state = strat9_abi::vmm::state::RUNNING;
+        }
+    }
+    if daemon_spawn_worker(index, handle).is_err() {
+        let _ = vmm_destroy_vcpu(vcpu);
+        let mut state = DAEMON.lock();
+        if let Some(slot) = state.slots.get_mut(index) {
+            slot.vcpu = 0;
+            slot.tid = 0;
+            slot.state = strat9_abi::vmm::state::CREATED;
+        }
+        return Response::Error {
+            code: STATUS_INTERNAL,
+        };
+    }
+    log!("[s9vm-vmm] daemon START id={} vcpu={}", id, vcpu);
+    Response::Ok
+}
+
+/// Pauses a running world from the main thread (does not wait for the worker).
+fn daemon_pause(id: u64) -> Response {
+    let handle = {
+        let state = DAEMON.lock();
+        let Some(slot) = state.slots.iter().find(|slot| slot.live && slot.id == id) else {
+            return Response::Error {
+                code: STATUS_NOT_FOUND,
+            };
+        };
+        if slot.state != strat9_abi::vmm::state::RUNNING {
+            return Response::Error {
+                code: STATUS_BAD_STATE,
+            };
+        }
+        slot.handle
+    };
+    match vmm_pause(handle) {
+        Ok(()) => {
+            let mut state = DAEMON.lock();
+            if let Some(slot) = state.slots.iter_mut().find(|slot| slot.live && slot.id == id) {
+                slot.state = strat9_abi::vmm::state::PAUSED;
+            }
+            log!("[s9vm-vmm] daemon PAUSE id={}", id);
+            Response::Ok
+        }
+        Err(_) => Response::Error {
+            code: STATUS_INTERNAL,
+        },
+    }
+}
+
+/// Resumes a paused world and spawns a fresh worker for its vCPU.
+fn daemon_resume(id: u64) -> Response {
+    let (index, handle, vcpu, tid) = {
+        let state = DAEMON.lock();
+        let Some(index) = state
+            .slots
+            .iter()
+            .position(|slot| slot.live && slot.id == id)
+        else {
+            return Response::Error {
+                code: STATUS_NOT_FOUND,
+            };
+        };
+        let slot = state.slots[index];
+        if slot.state != strat9_abi::vmm::state::PAUSED || slot.vcpu == 0 {
+            return Response::Error {
+                code: STATUS_BAD_STATE,
+            };
+        }
+        (index, slot.handle, slot.vcpu, slot.tid)
+    };
+    let _ = vcpu;
+    if tid != 0 {
+        let _ = call::thread_join(tid as usize, None);
+    }
+    if vmm_resume(handle).is_err() {
+        return Response::Error {
+            code: STATUS_INTERNAL,
+        };
+    }
+    {
+        let mut state = DAEMON.lock();
+        if let Some(slot) = state.slots.get_mut(index) {
+            slot.state = strat9_abi::vmm::state::RUNNING;
+            slot.tid = 0;
+        }
+    }
+    if daemon_spawn_worker(index, handle).is_err() {
+        let _ = vmm_pause(handle);
+        let mut state = DAEMON.lock();
+        if let Some(slot) = state.slots.get_mut(index) {
+            slot.state = strat9_abi::vmm::state::PAUSED;
+        }
+        return Response::Error {
+            code: STATUS_INTERNAL,
+        };
+    }
+    log!("[s9vm-vmm] daemon RESUME id={}", id);
+    Response::Ok
+}
+
+/// Stops a running worker, tears down the vCPU/world and frees the slot.
+fn daemon_destroy(id: u64) -> Response {
+    let (index, handle, vcpu, tid, state) = {
+        let state = DAEMON.lock();
+        let Some(index) = state
+            .slots
+            .iter()
+            .position(|slot| slot.live && slot.id == id)
+        else {
+            return Response::Error {
+                code: STATUS_NOT_FOUND,
+            };
+        };
+        let slot = state.slots[index];
+        (index, slot.handle, slot.vcpu, slot.tid, slot.state)
+    };
+    if vcpu != 0 {
+        if state == strat9_abi::vmm::state::RUNNING {
+            let _ = vmm_pause(handle);
+        }
+        if tid != 0 {
+            let _ = call::thread_join(tid as usize, None);
+        }
+        let _ = vmm_destroy_vcpu(vcpu);
+    }
+    let destroyed = vmm_destroy(handle).is_ok();
+    if destroyed {
+        let mut state = DAEMON.lock();
+        if let Some(slot) = state.slots.get_mut(index) {
+            if slot.live && slot.id == id {
+                *slot = VmSlot::EMPTY;
+            }
+        }
+        log!("[s9vm-vmm] daemon DESTROY id={}", id);
+        Response::Ok
+    } else {
+        Response::Error {
+            code: STATUS_INTERNAL,
+        }
+    }
+}
+
+/// Decodes one IPC payload and dispatches the request.
+fn daemon_handle_request(payload: &[u8]) -> Response {
+    if payload.len() < HEADER_LEN {
+        return Response::Error {
+            code: STATUS_INTERNAL,
+        };
+    }
+    let header = match Header::decode(&payload[..HEADER_LEN]) {
+        Ok(header) => header,
+        Err(_) => {
+            return Response::Error {
+                code: STATUS_INTERNAL,
+            };
+        }
+    };
+    let total = HEADER_LEN + header.payload_len as usize;
+    if total > payload.len() || total > MAX_PAYLOAD {
+        return Response::Error {
+            code: STATUS_INTERNAL,
+        };
+    }
+    let request = match Request::decode(&payload[..total]) {
+        Ok(request) => request,
+        Err(_) => {
+            return Response::Error {
+                code: STATUS_INTERNAL,
+            };
+        }
+    };
+    match request {
+        Request::List => daemon_list(),
+        Request::Create { name } => daemon_create(name),
+        Request::Destroy { id } => daemon_destroy(id),
+        Request::Start { id } => daemon_start(id),
+        Request::Pause { id } => daemon_pause(id),
+        Request::Resume { id } => daemon_resume(id),
+    }
+}
+
+/// Encodes and sends the response to the last received message.
+fn daemon_reply(msg: &IpcMessage, response: Response) {
+    let mut reply = IpcMessage::new(IpcMessage::REPLY_MSG_TYPE);
+    reply.sender = msg.sender;
+    if response.encode(&mut reply.payload).is_ok() {
+        let _ = call::ipc_reply(&reply);
+    }
+}
+
+/// Creates the IPC port and binds `/srv/s9vm/vmm` with bounded retries.
+fn daemon_bind() -> Option<usize> {
+    const RETRIES: usize = 20;
+    let mut port = None;
+    for attempt in 0..RETRIES {
+        match call::ipc_create_port(0) {
+            Ok(handle) => {
+                port = Some(handle);
+                break;
+            }
+            Err(_) => daemon_backoff(attempt),
+        }
+    }
+    let port = port?;
+    for attempt in 0..RETRIES {
+        if call::ipc_bind_port(port, DAEMON_PATH).is_ok() {
+            return Some(port);
+        }
+        daemon_backoff(attempt);
+    }
+    None
+}
+
+fn daemon_backoff(attempt: usize) {
+    for _ in 0..(64 * (attempt + 1)) {
+        let _ = call::sched_yield();
+    }
+}
+
+/// Serves `/srv/s9vm/vmm` forever. Returns only when the port cannot be bound.
+fn run_daemon() {
+    let Some(port) = daemon_bind() else {
+        log!("[s9vm-vmm] daemon: cannot bind {}", "/srv/s9vm/vmm");
+        return;
+    };
+    log!("[s9vm-vmm] daemon listening on /srv/s9vm/vmm");
+    let mut msg = IpcMessage::new(0);
+    loop {
+        match call::ipc_recv(port, &mut msg) {
+            Ok(_) => {
+                let response = daemon_handle_request(&msg.payload);
+                daemon_reply(&msg, response);
+            }
+            Err(Error::Interrupted) => continue,
+            Err(_) => {
+                let _ = call::sched_yield();
+            }
+        }
+    }
+}
+
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     call::handle_panic("s9vm-vmm", info);
@@ -1901,5 +2466,9 @@ fn panic(info: &PanicInfo) -> ! {
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    call::exit(run());
+    let code = run();
+    if code == EXIT_PASS || code == EXIT_SKIP {
+        run_daemon();
+    }
+    call::exit(code);
 }

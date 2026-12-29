@@ -28,6 +28,11 @@
 //!
 //! Enforcement is deny-by-default once a silo declares a grant of a kind.
 //! A silo with no grant of a kind keeps the previous unrestricted behavior.
+//!
+//! `/srv/s9vm/vmm` (and its subtree) is deny-by-default regardless of grant
+//! declarations: a task may connect/bind it only with an explicit covering
+//! PATH grant (write bit required for bind) or the SILO_ADMIN capability
+//! (grant right on `ResourceType::Silo` resource 0).
 
 use alloc::{string::String, sync::Arc, vec::Vec};
 use strat9_abi::data::{
@@ -201,30 +206,49 @@ pub fn parse_desc(
     }
 }
 
+/// Prefix that is always deny-by-default, even without declared PATH grants.
+const PROTECTED_PATH_PREFIX: &str = "/srv/s9vm/vmm";
+
+fn path_matches(grant_path: &str, path: &str) -> bool {
+    path == grant_path
+        || (path.len() > grant_path.len()
+            && path.starts_with(grant_path)
+            && path.as_bytes()[grant_path.len()] == b'/')
+}
+
+fn is_protected_path(path: &str) -> bool {
+    path_matches(PROTECTED_PATH_PREFIX, path)
+}
+
+/// Whether an explicit PATH grant covers `path`.
+fn path_explicitly_allows(grants: &[GrantEntry], path: &str, need_write: bool) -> bool {
+    grants.iter().any(|grant| {
+        grant.kind == GrantKind::Path
+            && grant
+                .path()
+                .is_some_and(|grant_path| path_matches(grant_path, path))
+            && (!need_write || grant.write)
+    })
+}
+
 /// Whether `path` is permitted by the PATH grants.
 ///
 /// No PATH grant means unrestricted. Otherwise an exact match or a subtree
 /// match (`grant_path + "/"`) is required, and write access needs a writable
 /// grant.
 pub fn path_allows(grants: &[GrantEntry], path: &str, need_write: bool) -> bool {
-    let mut any = false;
-    for grant in grants {
-        if grant.kind != GrantKind::Path {
-            continue;
-        }
-        any = true;
-        let Some(grant_path) = grant.path() else {
-            continue;
-        };
-        let matches = path == grant_path
-            || (path.len() > grant_path.len()
-                && path.starts_with(grant_path)
-                && path.as_bytes()[grant_path.len()] == b'/');
-        if matches && (!need_write || grant.write) {
-            return true;
-        }
+    let any = grants.iter().any(|grant| grant.kind == GrantKind::Path);
+    !any || path_explicitly_allows(grants, path, need_write)
+}
+
+/// Effective path policy: the protected prefix is deny-by-default, all other
+/// paths keep the legacy [`path_allows`] semantics.
+fn policy_allows_path(grants: &[GrantEntry], path: &str, need_write: bool) -> bool {
+    if is_protected_path(path) {
+        path_explicitly_allows(grants, path, need_write)
+    } else {
+        path_allows(grants, path, need_write)
     }
-    !any
 }
 
 /// Whether `addr = (bus, device, function)` is permitted by the PCI grants.
@@ -300,7 +324,7 @@ pub fn check_current_task_path(path: &str, need_write: bool) -> Result<(), Sysca
     if !need_write && !silo.mode.registry.contains(super::RegistryMode::LOOKUP) {
         return Err(SyscallError::PermissionDenied);
     }
-    if path_allows(silo.grants.as_slice(), path, need_write) {
+    if policy_allows_path(silo.grants.as_slice(), path, need_write) {
         Ok(())
     } else {
         Err(SyscallError::PermissionDenied)
@@ -398,6 +422,39 @@ mod tests {
 
         let rw = [path_grant("/srv/data", true)];
         assert!(path_allows(&rw, "/srv/data/x", true));
+    }
+
+    #[test]
+    fn protected_path_is_deny_by_default() {
+        assert!(!policy_allows_path(&[], "/srv/s9vm/vmm", false));
+        assert!(!policy_allows_path(&[], "/srv/s9vm/vmm/anything", false));
+        assert!(!policy_allows_path(
+            &[id_grant(GrantKind::Irq, 3)],
+            "/srv/s9vm/vmm",
+            false
+        ));
+    }
+
+    #[test]
+    fn protected_path_requires_explicit_covering_grant() {
+        let ro = [path_grant("/srv/s9vm/vmm", false)];
+        assert!(policy_allows_path(&ro, "/srv/s9vm/vmm", false));
+        assert!(policy_allows_path(&ro, "/srv/s9vm/vmm/anything", false));
+        assert!(!policy_allows_path(&ro, "/srv/s9vm/vmm", true));
+        assert!(!policy_allows_path(&ro, "/srv/s9vm/vmm/anything", true));
+        assert!(!policy_allows_path(&ro, "/srv/s9vm/vmmother", false));
+
+        let rw = [path_grant("/srv/s9vm/vmm", true)];
+        assert!(policy_allows_path(&rw, "/srv/s9vm/vmm/anything", true));
+        assert!(!policy_allows_path(&rw, "/srv/s9vm/mm", false));
+    }
+
+    #[test]
+    fn non_protected_path_keeps_legacy_unrestricted() {
+        assert!(policy_allows_path(&[], "/srv/other", true));
+        let grants = [path_grant("/srv/data", false)];
+        assert!(policy_allows_path(&grants, "/srv/other", false));
+        assert!(!policy_allows_path(&grants, "/srv/data", true));
     }
 
     #[test]

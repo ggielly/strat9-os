@@ -836,13 +836,20 @@ version = "0.1.0"
 dependencies = [
  "input-client",
  "input-protocol",
+ "s9vm-control",
  "strat9-syscall",
 ]
+
+[[package]]
+name = "s9vm-control"
+version = "0.1.0"
 
 [[package]]
 name = "s9vm-vmm"
 version = "0.1.0"
 dependencies = [
+ "s9vm-control",
+ "spin 0.10.1",
  "strat9-abi",
  "strat9-elf-core",
  "strat9-syscall",

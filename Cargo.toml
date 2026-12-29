@@ -56,6 +56,7 @@ members = [
     "workspace/components/lucarne",
     "workspace/components/s9vm-console",
     "workspace/components/s9vm-vmm",
+    "workspace/components/s9vm-control",
     "workspace/components/strate-iommu",
     "workspace/components/bt/strate-bt",
     "workspace/components/vasistas-protocol",
