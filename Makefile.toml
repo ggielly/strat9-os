@@ -555,7 +555,7 @@ fi
 if [ "$use_tap" = 1 ]; then
     net1_args="-device e1000,netdev=net1,mac=52:54:00:12:34:56 -netdev tap,id=net1,ifname=$tap_iface,script=no,downscript=no"
 else
-    net1_args="-device e1000,netdev=net1 -netdev user,id=net1,hostfwd=tcp::2323-:23"
+    net1_args="-device e1000,netdev=net1 -netdev user,id=net1,hostfwd=tcp::2323-:23,hostfwd=tcp:127.0.0.1:8080-:8080,hostfwd=tcp:127.0.0.1:8081-:8081"
 fi
 # OVMF writes to its NVRAM store; boot from a scratch copy so the packaged file stays pristine.
 [ -f build/OVMF_VARS.fd ] || cp /usr/share/OVMF/OVMF_VARS_4M.fd build/OVMF_VARS.fd
@@ -627,7 +627,7 @@ ${QEMU} \
     -device usb-tablet \
     -device qemu-xhci \
     -device virtio-net-pci,netdev=net0 \
-    -netdev user,id=net0,hostfwd=tcp::2222-:22 \
+    -netdev user,id=net0,hostfwd=tcp::2222-:22,hostfwd=tcp:127.0.0.1:8080-:8080,hostfwd=tcp:127.0.0.1:8081-:8081 \
     -serial mon:stdio \
     -no-reboot
 ''',
@@ -733,7 +733,7 @@ ${QEMU} \
     -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
     -drive file=build/strat9-os-uefi.img,format=raw \
     -device e1000,netdev=net0 \
-    -netdev user,id=net0,hostfwd=tcp::2222-:22 \
+    -netdev user,id=net0,hostfwd=tcp::2222-:22,hostfwd=tcp:127.0.0.1:8080-:8080,hostfwd=tcp:127.0.0.1:8081-:8081 \
     -nographic \
     -no-reboot
 ''',
@@ -756,7 +756,7 @@ ${QEMU} \
     -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
     -drive file=build/strat9-os-uefi.img,format=raw \
     -device e1000,netdev=net0 \
-    -netdev user,id=net0,hostfwd=tcp::2222-:22 \
+    -netdev user,id=net0,hostfwd=tcp::2222-:22,hostfwd=tcp:127.0.0.1:8080-:8080,hostfwd=tcp:127.0.0.1:8081-:8081 \
     -display none \
     -serial stdio \
     -no-reboot
@@ -1086,7 +1086,7 @@ ${QEMU} \
     -device usb-tablet \
     -device qemu-xhci \
     -device virtio-net-pci,netdev=net0 \
-    -netdev user,id=net0,hostfwd=tcp::2222-:22 \
+    -netdev user,id=net0,hostfwd=tcp::2222-:22,hostfwd=tcp:127.0.0.1:8080-:8080,hostfwd=tcp:127.0.0.1:8081-:8081 \
     -serial mon:stdio \
     -no-reboot
 ''',
