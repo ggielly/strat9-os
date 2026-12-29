@@ -534,8 +534,18 @@ pub fn _print(args: fmt::Arguments) {
         return;
     }
 
-    // Early boot: no worker exists yet. Never block acquiring the port lock.
-    if let Some(mut port) = SERIAL1.try_lock() {
+    // Early boot: no worker exists yet. Wait for another CPU's line rather than
+    // drop ours, but stay bounded: a fault raised while this CPU already holds
+    // the port must not self-deadlock.
+    let mut port = None;
+    for _ in 0..EARLY_PRINT_SPINS {
+        port = SERIAL1.try_lock();
+        if port.is_some() {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    if let Some(mut port) = port {
         let mut tee = crate::log_ring::TeeWriter::new(&mut *port);
         {
             let mut prefix_writer = BootPrefixWriter::new(&mut tee);
@@ -547,6 +557,9 @@ pub fn _print(args: fmt::Arguments) {
         let _ = crate::log_ring::try_push(tee.captured());
     }
 }
+
+/// Bound on waiting for the port in early boot (far longer than one line).
+const EARLY_PRINT_SPINS: u32 = 10_000_000;
 
 /// Print to serial port bypassing the shared mutex.
 ///
