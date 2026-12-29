@@ -803,17 +803,25 @@ pub unsafe fn invalidate_second_level(eptp: u64) {
 /// Invalidates all second-level translations (`invept` type 2).
 ///
 /// # Safety
-/// See [`invalidate_second_level`].
+/// `caps.invept` must be set and no active guest may still use the translations.
 pub unsafe fn invalidate_second_level_all() {
-    let descriptor = [0u64, 0u64];
-    // SAFETY: `invept` type 2 ignores the descriptor, but the memory operand
-    // must be valid (16 bytes read).
-    unsafe {
-        asm!(
-            "invept {kind}, [{descriptor}]",
-            kind = in(reg) 2u64,
-            descriptor = in(reg) &descriptor,
-            options(nostack)
-        );
-    }
+    // World setup runs on any CPU: INVEPT raises #UD outside VMX operation, and
+    // such a CPU holds no translation to drop. IRQs off so we cannot migrate.
+    crate::sync::with_irqs_disabled(|_| {
+        let cpu = crate::arch::x86_64::percpu::current_cpu_index();
+        if crate::s9vm::activation_region(cpu).is_none() {
+            return;
+        }
+        let descriptor = [0u64, 0u64];
+        // SAFETY: this CPU is in VMX root mode (checked above); `invept` type 2
+        // ignores the descriptor but the memory operand must be valid.
+        unsafe {
+            asm!(
+                "invept {kind}, [{descriptor}]",
+                kind = in(reg) 2u64,
+                descriptor = in(reg) &descriptor,
+                options(nostack)
+            );
+        }
+    });
 }

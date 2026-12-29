@@ -25,8 +25,62 @@
 
 extern crate alloc;
 
+pub mod executor;
+pub mod io;
+pub mod net;
+
 use alloc::string::String;
-use core::fmt::Write;
+use core::{
+    fmt::Write,
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+};
+
+/// Failed logins allowed per window before every attempt is refused.
+const AUTH_WINDOW_NS: u64 = 10_000_000_000;
+const AUTH_MAX_FAILURES: u32 = 8;
+
+/// Why an authentication attempt was rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthFailure {
+    Unauthorized,
+    TooManyRequests,
+}
+
+/// Fixed-window authentication throttle shared by the admin servers.
+pub struct RateLimiter {
+    window_start: AtomicU64,
+    failures: AtomicU32,
+}
+
+impl RateLimiter {
+    /// Creates a throttle with no recorded failures.
+    pub const fn new() -> Self {
+        Self {
+            window_start: AtomicU64::new(0),
+            failures: AtomicU32::new(0),
+        }
+    }
+
+    /// Checks `Authorization: Bearer <token>` against `token` and enforces the
+    /// 8-failures-per-10-seconds lockout. Every attempt after 8 failures in the
+    /// window is refused until the window expires, including valid tokens.
+    pub fn authorize(&self, token: &str, provided: &str, now_ns: u64) -> Result<(), AuthFailure> {
+        let window_start = self.window_start.load(Ordering::Relaxed);
+        if now_ns.saturating_sub(window_start) > AUTH_WINDOW_NS {
+            self.window_start.store(now_ns, Ordering::Relaxed);
+            self.failures.store(0, Ordering::Relaxed);
+        }
+        if self.failures.load(Ordering::Relaxed) >= AUTH_MAX_FAILURES {
+            return Err(AuthFailure::TooManyRequests);
+        }
+        let candidate = provided.strip_prefix("Bearer ").unwrap_or("");
+        if !token.is_empty() && ct_eq(candidate.as_bytes(), token.as_bytes()) {
+            return Ok(());
+        }
+        self.failures.fetch_add(1, Ordering::Relaxed);
+        Err(AuthFailure::Unauthorized)
+    }
+}
 
 /// Constant-time byte comparison (length is not secret).
 pub fn ct_eq(provided: &[u8], expected: &[u8]) -> bool {

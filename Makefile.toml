@@ -323,7 +323,10 @@ dependencies = [
     "strate-input-release",
     "s9vm-console-release",
     "s9vm-vmm-release",
+    "s9vm-webadmin-release",
     "s9vm-guest-release",
+    "s9vm-image-longrun-release",
+    "s9vm-image-console-release",
     "vasistas-release",
     "vasistas-client-release",
     "lucarne-release",
@@ -386,7 +389,10 @@ dependencies = [
     "strate-input-release",
     "s9vm-console-release",
     "s9vm-vmm-release",
+    "s9vm-webadmin-release",
     "s9vm-guest-release",
+    "s9vm-image-longrun-release",
+    "s9vm-image-console-release",
     "vasistas-release",
     "vasistas-client-release",
     "lucarne-release",
@@ -422,7 +428,10 @@ dependencies = [
     "strate-input-release",
     "s9vm-console-release",
     "s9vm-vmm-release",
+    "s9vm-webadmin-release",
     "s9vm-guest-release",
+    "s9vm-image-longrun-release",
+    "s9vm-image-console-release",
     "vasistas-release",
     "vasistas-client-release",
     "lucarne-release",
@@ -537,7 +546,7 @@ ${QEMU} \
     -device usb-tablet \
     -device qemu-xhci \
     -device virtio-net-pci,netdev=net0 \
-    -netdev user,id=net0,hostfwd=tcp::2222-:22 \
+    -netdev user,id=net0,hostfwd=tcp::2222-:22,hostfwd=tcp:127.0.0.1:8080-:8080,hostfwd=tcp:127.0.0.1:8081-:8081 \
     -serial mon:stdio \
     -no-reboot
 ''',
@@ -643,7 +652,7 @@ ${QEMU} \
     -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
     -drive file=build/strat9-os-uefi.img,format=raw \
     -device e1000,netdev=net0 \
-    -netdev user,id=net0,hostfwd=tcp::2222-:22 \
+    -netdev user,id=net0,hostfwd=tcp::2222-:22,hostfwd=tcp:127.0.0.1:8080-:8080,hostfwd=tcp:127.0.0.1:8081-:8081 \
     -nographic \
     -no-reboot
 ''',
@@ -666,7 +675,7 @@ ${QEMU} \
     -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
     -drive file=build/strat9-os-uefi.img,format=raw \
     -device e1000,netdev=net0 \
-    -netdev user,id=net0,hostfwd=tcp::2222-:22 \
+    -netdev user,id=net0,hostfwd=tcp::2222-:22,hostfwd=tcp:127.0.0.1:8080-:8080,hostfwd=tcp:127.0.0.1:8081-:8081 \
     -display none \
     -serial stdio \
     -no-reboot
@@ -747,7 +756,10 @@ dependencies = [
     "strate-input-release",
     "s9vm-console-release",
     "s9vm-vmm-release",
+    "s9vm-webadmin-release",
     "s9vm-guest-release",
+    "s9vm-image-longrun-release",
+    "s9vm-image-console-release",
     "vasistas-release",
     "vasistas-client-release",
     "lucarne-release",
@@ -782,7 +794,10 @@ dependencies = [
     "strate-input-release",
     "s9vm-console-release",
     "s9vm-vmm-release",
+    "s9vm-webadmin-release",
     "s9vm-guest-release",
+    "s9vm-image-longrun-release",
+    "s9vm-image-console-release",
     "vasistas-release",
     "vasistas-client-release",
     "lucarne-release",
@@ -847,6 +862,32 @@ dependencies = ["s9vm-iso"]
 script_runner = "@shell"
 script = ['''
 bash tools/scripts/qemu-s9vm-kvm.sh --iso build/s9vm-test-uefi.iso --timeout 180
+''']
+
+[tasks.s9vm-longrun-image]
+description = "Build UEFI image whose boot config runs only the s9vm long-run selftest"
+dependencies = ["uefi-image-release"]
+env = { STRAT9_IMAGE_BASENAME = "s9vm-longrun", STRAT9_PROFILE = "release", STRAT9_MODULE_PROFILE = "release", STRAT9_INCLUDE_TESTS = "0", STRAT9_BOOT_CONFIG = "workspace/assets/boot/s9vm-longrun.cfg" }
+script_runner = "@shell"
+script = ['''
+bash tools/scripts/create-uefi-image.sh
+''']
+
+[tasks.s9vm-longrun-iso]
+description = "Build the s9vm long-run validation ISO (s9vm.selftest=longrun)"
+dependencies = ["s9vm-longrun-image"]
+env = { STRAT9_IMAGE_BASENAME = "s9vm-longrun" }
+script_runner = "@shell"
+script = ['''
+bash tools/scripts/create-iso-uefi.sh
+''']
+
+[tasks.test-s9vm-longrun]
+description = "Blocking KVM-only s9vm long-run gate: both sti and cli spinning guests must stay alive past the RUN budget"
+dependencies = ["s9vm-longrun-iso"]
+script_runner = "@shell"
+script = ['''
+S9VM_REQUIRE_NESTED=1 bash tools/scripts/qemu-s9vm-kvm.sh --iso build/s9vm-longrun-uefi.iso --timeout 120 --pass-marker '\[s9vm\] longruntest PASS: variant=sti' --pass-marker '\[s9vm\] longruntest PASS: variant=cli' --done-marker '\[s9vm\] longruntest done:'
 ''']
 
 [tasks.s9vm-graphical-image]
@@ -964,7 +1005,7 @@ ${QEMU} \
     -device usb-tablet \
     -device qemu-xhci \
     -device virtio-net-pci,netdev=net0 \
-    -netdev user,id=net0,hostfwd=tcp::2222-:22 \
+    -netdev user,id=net0,hostfwd=tcp::2222-:22,hostfwd=tcp:127.0.0.1:8080-:8080,hostfwd=tcp:127.0.0.1:8081-:8081 \
     -serial mon:stdio \
     -no-reboot
 ''',
@@ -1185,6 +1226,20 @@ args = [
     "build-std-features=compiler-builtins-mem",
 ]
 
+[tasks.s9vm-webadmin-release]
+description = "Build s9vm REST web admin (release)"
+cwd = "workspace/components/s9vm-webadmin"
+command = "cargo"
+args = [
+    "build",
+    "--target",
+    "x86_64-unknown-none",
+    "--release",
+    "-Z",
+    "build-std=core,alloc",
+    "-Z",
+    "build-std-features=compiler-builtins-mem",
+]
 [tasks.s9vm-vmm-release]
 description = "Build s9vm userspace VMM policy demo (release)"
 cwd = "workspace/components/s9vm-vmm"
@@ -1203,6 +1258,30 @@ args = [
 [tasks.s9vm-guest-release]
 description = "Build the s9vm bare-metal guest kernel image (release)"
 cwd = "workspace/guest/s9vm-guest"
+command = "cargo"
+args = [
+    "build",
+    "--target",
+    "x86_64-unknown-none",
+    "--release",
+    "--target-dir",
+    "../../../target",
+]
+[tasks.s9vm-image-longrun-release]
+description = "Build the s9vm long-running guest image (release)"
+cwd = "workspace/guest/s9vm-longrun-image"
+command = "cargo"
+args = [
+    "build",
+    "--target",
+    "x86_64-unknown-none",
+    "--release",
+    "--target-dir",
+    "../../../target",
+]
+[tasks.s9vm-image-console-release]
+description = "Build the s9vm console echo guest image (release)"
+cwd = "workspace/guest/s9vm-console-image"
 command = "cargo"
 args = [
     "build",

@@ -5,6 +5,7 @@ base console-admin strate-console-admin-release
 base input-server strate-input-release
 base s9vm-console s9vm-console-release
 base s9vm-vmm s9vm-vmm-release
+base s9vm-webadmin s9vm-webadmin-release
 base strate-net-silo strate-net-release
 base strate-bus strate-bus-release
 base strate-bt strate-bt-release
@@ -33,3 +34,5 @@ test test_gui_mem strate-mem-test-release
 test test_gui_authority strate-mem-test-release
 test test_gui_display strate-mem-test-release
 base s9vm-guest s9vm-guest-release
+base s9vm-image-longrun s9vm-image-longrun-release
+base s9vm-image-console s9vm-image-console-release

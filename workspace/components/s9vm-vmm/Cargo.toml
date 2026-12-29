@@ -14,3 +14,5 @@ path = "src/main.rs"
 strat9-syscall = { path = "../syscall", features = ["userspace"] }
 strat9-abi = { path = "../../abi" }
 strat9-elf-core = { workspace = true }
+s9vm-control = { path = "../s9vm-control" }
+spin = { workspace = true }

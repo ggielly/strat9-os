@@ -24,7 +24,6 @@
 //! admin token: the API reads and writes the whole VFS.
 
 use alloc::{string::String, vec::Vec};
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use picoserve::{
     io::Read,
     request::{Path, Request},
@@ -33,16 +32,12 @@ use picoserve::{
     ResponseSent,
 };
 
-use crate::{files, net, sysinfo};
-use strate_web_admin::{ct_eq, query_param};
+use crate::{files, sysinfo};
+use strate_web_admin::{net, query_param, AuthFailure, RateLimiter};
 
 const DASHBOARD_HTML: &str = include_str!("../assets/dashboard.html");
 
-/// Failed logins allowed per window before every attempt is refused.
-const AUTH_WINDOW_NS: u64 = 10_000_000_000;
-const AUTH_MAX_FAILURES: u32 = 8;
-static AUTH_WINDOW_START: AtomicU64 = AtomicU64::new(0);
-static AUTH_FAILURES: AtomicU32 = AtomicU32::new(0);
+static AUTH: RateLimiter = RateLimiter::new();
 
 pub struct Reply {
     status: StatusCode,
@@ -85,23 +80,16 @@ impl Content for Body {
 }
 
 fn authorize(token: &str, provided: &str) -> Result<(), Reply> {
-    let now = net::clock_gettime_ns();
-    if now.saturating_sub(AUTH_WINDOW_START.load(Ordering::Relaxed)) > AUTH_WINDOW_NS {
-        AUTH_WINDOW_START.store(now, Ordering::Relaxed);
-        AUTH_FAILURES.store(0, Ordering::Relaxed);
-    }
-    if AUTH_FAILURES.load(Ordering::Relaxed) >= AUTH_MAX_FAILURES {
-        return Err(Reply::error(
+    match AUTH.authorize(token, provided, net::clock_gettime_ns()) {
+        Ok(()) => Ok(()),
+        Err(AuthFailure::TooManyRequests) => Err(Reply::error(
             StatusCode::TOO_MANY_REQUESTS,
             "too many failed logins, retry in 10 s",
-        ));
+        )),
+        Err(AuthFailure::Unauthorized) => {
+            Err(Reply::error(StatusCode::UNAUTHORIZED, "unauthorized"))
+        }
     }
-    let candidate = provided.strip_prefix("Bearer ").unwrap_or("");
-    if !token.is_empty() && ct_eq(candidate.as_bytes(), token.as_bytes()) {
-        return Ok(());
-    }
-    AUTH_FAILURES.fetch_add(1, Ordering::Relaxed);
-    Err(Reply::error(StatusCode::UNAUTHORIZED, "unauthorized"))
 }
 
 /// Route an authenticated request.

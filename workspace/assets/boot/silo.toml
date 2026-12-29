@@ -84,7 +84,8 @@ name = "s9vm-console"
 family = "SYS"
 mode = "706"
 sid = 42
-requires = ["/srv/input"]
+requires = ["/srv/s9vm/vmm", "/srv/input"]
+grants = ["/srv/s9vm/vmm", "/srv/input"]
 [[silos.strates]]
 name = "s9vm-console"
 binary = "/initfs/s9vm-console"
@@ -96,9 +97,22 @@ family = "SYS"
 mode = "700"
 sid = 42
 admin = true
+provides = ["/srv/s9vm/vmm"]
 [[silos.strates]]
 name = "s9vm-vmm"
 binary = "/initfs/s9vm-vmm"
+type = "elf"
+
+[[silos]]
+name = "s9vm-webadmin"
+family = "NET"
+mode = "076"
+sid = 42
+requires = ["/net", "/srv/s9vm/vmm"]
+grants = ["/srv/s9vm/vmm"]
+[[silos.strates]]
+name = "s9vm-webadmin"
+binary = "/initfs/s9vm-webadmin"
 type = "elf"
 
 [[silos]]

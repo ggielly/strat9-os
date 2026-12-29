@@ -28,6 +28,33 @@ Useful flags: `--no-commit`, `--no-push`, `--no-vhost-upload`, `--all-changes` (
 
 OVMF firmware images are never uploaded: the script copies `OVMF_VARS.fd` to a scratch path so the packaged file stays pristine.
 
+## Release
+Publish a full dual GitHub + GitLab release with one command (after committing):
+
+```sh
+python3 scripts/release.py --build
+```
+Windows:
+```powershell
+py -3 scripts\release.py --build
+```
+The script is cross-platform (Linux and Windows, Python 3 standard library only). It requires a clean `main` branch and refuses an existing local or remote tag. Without `--tag`, the tag is derived automatically as `<version>-<build>` from the root `Cargo.toml` `[workspace.package] version` and `git rev-list --count HEAD` (e.g. `0.1.0-1559`); the default title is `Strat9-OS <version> (build <build>)`. Notes default to `Release <tag>`.
+
+Assets default to `build/strat9-os-uefi.iso` and `build/strat9-os-uefi.img`. The script builds them with `--build`, packages each into `build/strat9-os-<version>-<build>-<iso|img>.zip` containing a versioned file name, creates and pushes the annotated tag to both remotes, publishes the GitHub release and uploads the zips there first, then creates the GitLab release via `glab api` with asset links pointing at the GitHub download URLs (no direct file upload, avoiding the GitLab nginx `/uploads`, `PUT`/`/packages` size and method limits). After a successful upload it deletes the temporary versioned zips and generated raw `build/` images (`--keep-assets` keeps them). Both `gh` and `glab` must be installed and authenticated.
+
+| Flag | Effect |
+| --- | --- |
+| `--tag TAG` | Explicit tag instead of derived `<version>-<build>` |
+| `--build` | Run `cargo make iso-uefi-release` before packaging |
+| `--title`, `--notes`, `--notes-file` | Override release title or notes |
+| `--assets PATH` | Replace default assets (repeatable; `.zip` used as-is) |
+| `--keep-assets` | Keep generated zips and raw images after upload |
+| `--dry-run` | Validate locally and print planned commands without mutating anything |
+| `--allow-dirty` | Allow a dirty working tree |
+| `--allow-non-main` | Allow releasing from a branch other than `main` |
+| `--gitlab-only`, `--github-only` | Publish to only one host |
+| `--github-repo`, `--gitlab-remote` | Override GitHub repo or GitLab remote name |
+
 ## What the builder does
 
 `tools/scripts/build-docs-site.sh` (invoked by `cargo make docs-site`, and the `docs-serve` task serves the result on port 8000):

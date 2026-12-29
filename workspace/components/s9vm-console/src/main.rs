@@ -22,11 +22,12 @@
 
 //! s9vm-console: userspace front-end of the s9vm virtualization subsystem.
 //!
-//! The component reads the `/dev/vmm` diagnostic scheme, mirrors the guest
-//! console and exposes one management action:
+//! The component lists worlds and controls them through the `/srv/s9vm/vmm`
+//! daemon, reads the `/dev/vmm` diagnostic scheme, mirrors the guest console
+//! and exposes one management action:
 //!
-//! 1. read `/dev/vmm/info` and `/dev/vmm/worlds` (engine summary and world
-//!    list);
+//! 1. connect to the `/srv/s9vm/vmm` daemon and send a `LIST` request (the
+//!    daemon is the authoritative source for world listing and control);
 //! 2. print the snapshot of the first world found: `/dev/vmm/<id>/info`,
 //!    `/dev/vmm/<id>/stats`, `/dev/vmm/<id>/timing` (exit counters and
 //!    latencies in TSC cycles), `/dev/vmm/<id>/vcpus` (per-vCPU state) and
@@ -40,30 +41,28 @@
 //!    keyboard input to the console file. The console descriptor is opened
 //!    with `O_NONBLOCK`: `EAGAIN` means "nothing to do right now", so the loop
 //!    yields and retries instead of blocking;
-//! 4. on demand, send a `pause` then `resume` command to
-//!    `/dev/vmm/<id>/control` (see "Key bindings" below).
+//! 4. on demand, send `PAUSE` then `RESUME` requests to the daemon (see
+//!    "Key bindings" below).
 //!
 //! # Key bindings
 //!
 //! While the console is attached, the keyboard byte `p` (0x70) or Ctrl-P
-//! (0x10) is **not** forwarded to the guest: it writes `pause` immediately
-//! followed by `resume` to `<id>/control`. This short management pulse lets an
-//! operator observe the world suspended and running again without stopping the
-//! relay. The mapping is deliberately a single byte so it works on the decoded
-//! `inputd` text stream. If the control file is missing (older kernel) or
-//! the engine refuses the command, the failure is reported on stdout and the
-//! relay continues: it is never fatal and never changes the exit code.
+//! (0x10) is **not** forwarded to the guest: it sends a `PAUSE` request
+//! immediately followed by a `RESUME` request to the daemon. This short
+//! management pulse lets an operator observe the world suspended and running
+//! again without stopping the relay. The mapping is deliberately a single
+//! byte so it works on the decoded `inputd` text stream. If the daemon is
+//! unavailable or refuses the command, the failure is reported on stdout and
+//! the relay continues: it is never fatal and never changes the exit code.
 //!
 //! Every other byte is forwarded unchanged to the guest console. Ctrl-D in the
 //! decoded text stream detaches and exits with code 0.
 //!
 //! # Control protocol
 //!
-//! `<id>/control` is write-only and accepts the exact text commands `pause`
-//! and `resume`, trailing whitespace ignored; the kernel returns the number of
-//! bytes consumed, `InvalidArgument` for any other text and `NotFound` once
-//! the world is gone. This component only uses that file for the pulse above;
-//! lifecycle operations stay with the `SYS_VMM_*` syscalls.
+//! Requests and responses use the `s9vm-control` wire protocol over IPC:
+//! a 12-byte header followed by the payload. The console only uses `LIST`,
+//! `PAUSE` and `RESUME`; lifecycle operations stay with the daemon API.
 //!
 //! # Input
 //!
@@ -84,8 +83,8 @@
 //! | Code | Meaning                                                      |
 //! |------|--------------------------------------------------------------|
 //! | 0    | clean shutdown: Ctrl-D detached from the console               |
-//! | 1    | `/dev/vmm/info` or `/dev/vmm/worlds` unavailable              |
-//! | 2    | no world listed by `/dev/vmm/worlds`                          |
+//! | 1    | `/srv/s9vm/vmm` daemon unavailable or listing failed           |
+//! | 2    | no world listed by the daemon                                  |
 //! | 3    | console attachment failed, or the world disappeared           |
 //! | 4    | fatal console I/O error                                       |
 //!
@@ -101,17 +100,16 @@ use core::{
 };
 use input_client::{Client, Poll};
 use input_protocol::{INPUT_EVENT_TEXT, INPUT_TEXT_LEN};
-use strat9_syscall::{call, data::TimeSpec, error::Error, flag};
+use s9vm_control::{Header, Request, Response, HEADER_LEN, MAX_PAYLOAD};
+use strat9_syscall::{
+    call,
+    data::{IpcMessage, TimeSpec},
+    error::Error,
+    flag,
+};
 
-/// Snapshot of the engine state (kernel-generated text).
-const PATH_INFO: &str = "/dev/vmm/info";
-/// One line per existing world.
-const PATH_WORLDS: &str = "/dev/vmm/worlds";
-
-/// Command sent to `<id>/control` to suspend the world.
-const CONTROL_PAUSE: &[u8] = b"pause";
-/// Command sent to `<id>/control` to resume the world.
-const CONTROL_RESUME: &[u8] = b"resume";
+/// IPC path served by the s9vm control daemon.
+const DAEMON_PATH: &[u8] = b"/srv/s9vm/vmm";
 /// Keyboard byte that triggers the pause/resume management pulse.
 const KEY_CONTROL_PULSE: u8 = b'p';
 /// Ctrl-P alternative for the management pulse.
@@ -141,6 +139,8 @@ const IO_CHUNK: usize = 512;
 const IDLE_SLEEP_MS: u64 = 10;
 /// Bound on consecutive retryable errors before a read/write gives up.
 const MAX_RETRIES: u32 = 4096;
+/// Bound on connection attempts while the daemon finishes its self-test.
+const DAEMON_CONNECT_RETRIES: u32 = 512;
 
 // ---------------------------------------------------------------------------
 // Small formatting helpers (no allocation)
@@ -305,29 +305,96 @@ fn dump_snapshot(title: &str, path: &str) -> bool {
     }
 }
 
-/// Extracts the first world identifier from the `/dev/vmm/worlds` text.
-///
-/// The scheme formats one `world <id> name=...` line per world. Only the
-/// identifier is needed: the console attaches to the first world listed.
-fn first_world_id(worlds: &str) -> Option<u64> {
-    for line in worlds.lines() {
-        let line = line.trim();
-        let rest = match line.strip_prefix("world ") {
-            Some(rest) => rest,
-            None => continue,
-        };
-        let digits = rest
-            .split(|c: char| !c.is_ascii_digit())
-            .next()
-            .unwrap_or("");
-        if digits.is_empty() {
-            continue;
-        }
-        if let Ok(id) = digits.parse::<u64>() {
-            return Some(id);
+/// Failure while talking to the s9vm control daemon.
+enum DaemonError {
+    /// Transport or syscall error.
+    Ipc(Error),
+    /// The daemon answered with an explicit protocol error.
+    Status,
+    /// Malformed request or response.
+    Protocol,
+}
+
+impl DaemonError {
+    /// Short reason used in logs.
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Ipc(error) => error.name(),
+            Self::Status => "daemon error",
+            Self::Protocol => "protocol error",
         }
     }
-    None
+}
+
+/// Connects to the s9vm control daemon, retrying while it finishes its self-test.
+///
+/// The daemon binds `/srv/s9vm/vmm` only after its self-test, so `NotFound`
+/// (and a vanishing port) are retried for a bounded time with a yield. Other
+/// errors, or an exhausted budget, are reported to the caller.
+fn open_daemon() -> Result<usize, DaemonError> {
+    let mut logged = false;
+    let mut retries = 0u32;
+    loop {
+        match call::ipc_connect(DAEMON_PATH) {
+            Ok(port) => return Ok(port),
+            Err(error)
+                if matches!(
+                    error,
+                    Error::NotFound | Error::BadHandle | Error::Interrupted | Error::Again
+                ) =>
+            {
+                if retries >= DAEMON_CONNECT_RETRIES {
+                    return Err(DaemonError::Ipc(error));
+                }
+                if !logged {
+                    let _ = writeln!(
+                        out(),
+                        "[s9vm-console] waiting for s9vm daemon (/srv/s9vm/vmm)..."
+                    );
+                    logged = true;
+                }
+                retries += 1;
+                sleep_ms(IDLE_SLEEP_MS);
+            }
+            Err(error) => return Err(DaemonError::Ipc(error)),
+        }
+    }
+}
+
+/// Sends one protocol request to the daemon and decodes its response.
+fn daemon_request(port: usize, request: Request<'_>) -> Result<Response, DaemonError> {
+    let mut msg = IpcMessage::new(0);
+    request
+        .encode(&mut msg.payload)
+        .map_err(|_| DaemonError::Protocol)?;
+    call::ipc_call(port, &mut msg).map_err(DaemonError::Ipc)?;
+    if msg.msg_type != IpcMessage::REPLY_MSG_TYPE {
+        return Err(DaemonError::Protocol);
+    }
+    let header = Header::decode(&msg.payload[..HEADER_LEN]).map_err(|_| DaemonError::Protocol)?;
+    let total = HEADER_LEN + header.payload_len as usize;
+    if total > MAX_PAYLOAD || total > msg.payload.len() {
+        return Err(DaemonError::Protocol);
+    }
+    Response::decode(&msg.payload[..total]).map_err(|_| DaemonError::Protocol)
+}
+
+/// Requests the world list from the daemon.
+fn daemon_list(port: usize) -> Result<s9vm_control::VmList, DaemonError> {
+    match daemon_request(port, Request::List)? {
+        Response::List(list) => Ok(list),
+        Response::Error { .. } => Err(DaemonError::Status),
+        _ => Err(DaemonError::Protocol),
+    }
+}
+
+/// Sends one control request expected to return `Response::Ok`.
+fn daemon_control(port: usize, request: Request<'_>) -> Result<(), DaemonError> {
+    match daemon_request(port, request)? {
+        Response::Ok => Ok(()),
+        Response::Error { .. } => Err(DaemonError::Status),
+        _ => Err(DaemonError::Protocol),
+    }
 }
 
 /// Builds `/dev/vmm/<id>/console` into `buffer`.
@@ -346,52 +413,26 @@ fn dump_world_file(world_id: u64, leaf: &str, title: &str) {
     }
 }
 
-/// Sends one `pause` + `resume` pulse to `/dev/vmm/<id>/control`.
+/// Sends one `PAUSE` + `RESUME` pulse to the control daemon.
 ///
-/// The action is best-effort: a missing control file (older kernel) or an
-/// engine refusal is reported on stdout and never aborts the console relay.
-fn control_pulse(world_id: u64) {
+/// The action is best-effort: a daemon refusal or transport failure is
+/// reported on stdout and never aborts the console relay.
+fn control_pulse(port: usize, world_id: u64) {
     let mut output = out();
-    let mut path = TextBuf::new();
-    if write!(&mut path, "/dev/vmm/{world_id}/control").is_err() {
-        let _ = writeln!(output, "[s9vm-console] control: path too long");
+    let paused = daemon_control(port, Request::Pause { id: world_id });
+    if let Err(error) = paused {
+        let _ = writeln!(
+            output,
+            "[s9vm-console] control: pause failed ({})",
+            error.name()
+        );
         return;
     }
-    let control_path = path.as_str();
-    let fd = match call::open(control_path, flag::O_WRONLY) {
-        Ok(fd) => fd,
-        Err(Error::NotFound) => {
-            let _ = writeln!(
-                output,
-                "[s9vm-console] control: {control_path} not available"
-            );
-            return;
-        }
-        Err(error) => {
-            let _ = writeln!(
-                output,
-                "[s9vm-console] control: cannot open {control_path} ({})",
-                error.name()
-            );
-            return;
-        }
-    };
-    // Two separate writes: the kernel consumes one command per write.
-    let paused = write_all(fd, CONTROL_PAUSE);
-    let resumed = write_all(fd, CONTROL_RESUME);
-    let _ = call::close(fd);
-    match (paused, resumed) {
-        (Ok(()), Ok(())) => {
+    match daemon_control(port, Request::Resume { id: world_id }) {
+        Ok(()) => {
             let _ = writeln!(output, "[s9vm-console] control: pause/resume pulse sent");
         }
-        (Err(error), _) => {
-            let _ = writeln!(
-                output,
-                "[s9vm-console] control: pause failed ({})",
-                error.name()
-            );
-        }
-        (_, Err(error)) => {
+        Err(error) => {
             let _ = writeln!(
                 output,
                 "[s9vm-console] control: resume failed ({})",
@@ -434,7 +475,7 @@ fn print_banner() {
     let _ = writeln!(output, "[s9vm-console] strat9-os: s9vm world console");
     let _ = writeln!(
         output,
-        "[s9vm-console] keys: 'p' or Ctrl-P = pause/resume pulse (<id>/control); \
+        "[s9vm-console] keys: 'p' or Ctrl-P = pause/resume pulse (daemon); \
          Ctrl-D = detach"
     );
     let _ = writeln!(
@@ -443,7 +484,7 @@ fn print_banner() {
     );
     let _ = writeln!(
         output,
-        "[s9vm-console] exit codes: 0=stdin EOF, 1=/dev/vmm unavailable, \
+        "[s9vm-console] exit codes: 0=stdin EOF, 1=daemon unavailable, \
          2=no world, 3=console unavailable, 4=console I/O error"
     );
     let _ = writeln!(
@@ -457,64 +498,43 @@ fn run() -> usize {
     print_banner();
 
     let mut output = out();
-    let mut info_buf = [0u8; SNAPSHOT_MAX];
-    let mut worlds_buf = [0u8; SNAPSHOT_MAX];
 
-    // 1. Engine summary. A missing scheme is fatal: nothing else can work.
-    let info = match read_snapshot(PATH_INFO, &mut info_buf) {
-        Ok(count) => Some(count),
-        Err(Error::NotFound) => None,
+    // 1. Connect to the daemon and list worlds. The daemon is the source of
+    //    truth for the world list.
+    let port = match open_daemon() {
+        Ok(port) => port,
         Err(error) => {
             let _ = writeln!(
                 output,
-                "[s9vm-console] /dev/vmm unavailable ({})",
+                "[s9vm-console] /srv/s9vm/vmm unavailable ({})",
                 error.name()
             );
             return EXIT_VMM_UNAVAILABLE;
         }
     };
-    let info_count = match info {
-        Some(count) => count,
-        None => {
-            let _ = writeln!(
-                output,
-                "[s9vm-console] /dev/vmm unavailable: {PATH_INFO} not found"
-            );
-            return EXIT_VMM_UNAVAILABLE;
-        }
-    };
-    let _ = writeln!(output, "--- engine: {PATH_INFO} ---");
-    let _ = output.write_str(core::str::from_utf8(&info_buf[..info_count]).unwrap_or("<non-utf8>"));
-    let _ = output.write_str("\n");
-
-    // 2. World list. Missing list means a kernel without the worlds file.
-    let worlds_count = match read_snapshot(PATH_WORLDS, &mut worlds_buf) {
-        Ok(count) => count,
-        Err(Error::NotFound) => {
-            let _ = writeln!(
-                output,
-                "[s9vm-console] {PATH_WORLDS} not available: cannot list worlds"
-            );
-            return EXIT_VMM_UNAVAILABLE;
-        }
+    let worlds = match daemon_list(port) {
+        Ok(list) => list,
         Err(error) => {
             let _ = writeln!(
                 output,
-                "[s9vm-console] cannot read {PATH_WORLDS} ({})",
+                "[s9vm-console] cannot list worlds ({})",
                 error.name()
             );
             return EXIT_VMM_UNAVAILABLE;
         }
     };
-    let worlds = core::str::from_utf8(&worlds_buf[..worlds_count]).unwrap_or("<non-utf8>");
-    let _ = writeln!(output, "--- worlds: {PATH_WORLDS} ---");
-    let _ = output.write_str(worlds);
-    if worlds_count == 0 || !worlds.ends_with('\n') {
-        let _ = output.write_str("\n");
+    let _ = writeln!(output, "--- worlds: /srv/s9vm/vmm ---");
+    for entry in worlds.entries() {
+        let name = core::str::from_utf8(entry.name()).unwrap_or("<non-utf8>");
+        let _ = writeln!(
+            output,
+            "world {} name={} state={} vcpus={} pages={}",
+            entry.id, name, entry.state, entry.vcpu_count, entry.mapped_pages
+        );
     }
 
-    let world_id = match first_world_id(worlds) {
-        Some(id) => id,
+    let world_id = match worlds.entries().first() {
+        Some(entry) => entry.id,
         None => {
             let _ = writeln!(output, "[s9vm-console] no world available");
             return EXIT_NO_WORLD;
@@ -620,7 +640,7 @@ fn run() -> usize {
                         let mut forwarded_len = 0usize;
                         for &byte in &record.text[..len] {
                             if byte == KEY_CONTROL_PULSE || byte == KEY_CONTROL_PULSE_CTRL {
-                                control_pulse(world_id);
+                                control_pulse(port, world_id);
                             } else if byte == KEY_DETACH {
                                 let _ = writeln!(output, "[s9vm-console] Ctrl-D; detaching");
                                 return EXIT_OK;

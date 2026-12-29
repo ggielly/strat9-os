@@ -1025,27 +1025,6 @@ extern "x86-interrupt" fn page_fault_handler(
     } else {
         true
     };
-    if do_pf_trace {
-        let thr: u16 = 0x3F8;
-        let lsr: u16 = 0x3F8 + 5;
-        for &b in b"[PF]" {
-            let mut s: u8 = 0;
-            let mut i = 0u32;
-            loop {
-                unsafe {
-                    core::arch::asm!("in al, dx", out("al") s, in("dx") lsr, options(nomem, nostack, preserves_flags));
-                }
-                if s & 0x20 != 0 || i > 500000 {
-                    break;
-                }
-                i += 1;
-            }
-            unsafe {
-                core::arch::asm!("out dx, al", in("dx") thr, in("al") b, options(nomem, nostack, preserves_flags));
-            }
-        }
-    }
-
     // Detect the swapgs=>iretq window: CS=Ring0 but GS was user (0).
     if swapgs_needed && !is_user {
         let fault_addr = x86_64::registers::control::Cr2::read()
@@ -1160,9 +1139,9 @@ extern "x86-interrupt" fn page_fault_handler(
             let address_space = task.process.address_space_arc();
             if let Ok(vaddr) = fault_addr {
                 if do_pf_trace {
-                    // FORCE OUTPUT for the first user faults only; lazy demand paging can
-                    // legitimately fault thousands of times during boot and flood serial.
-                    crate::serial_force_println!(
+                    // First user faults only: lazy demand paging faults thousands of times.
+                    // Queued, not forced: a direct UART write splits other CPUs' lines.
+                    crate::serial_println!(
                         "\x1b[33m[pagefault] USER fault\x1b[0m: tid={} rip={:#x} addr={:#x} err={:#x}",
                         task.tid,
                         rip,
@@ -1191,7 +1170,7 @@ extern "x86-interrupt" fn page_fault_handler(
                 match resolution {
                     Ok(()) => {
                         if do_pf_trace {
-                            crate::serial_force_println!(
+                            crate::serial_println!(
                                 "\x1b[32m[pagefault] USER fault resolved\x1b[0m: tid={} addr={:#x}",
                                 task.tid,
                                 vaddr.as_u64()

@@ -68,6 +68,11 @@
 //!   boots the same floppy with the real SeaBIOS/SeaVGABIOS images
 //!   (`assets/firmware/`, FDC + DMA + PIC driven by the guest) and
 //!   `freedos_seabios_dry` verifies their placement without VT-x;
+//! - `longrun`: opt-in long-run check of a guest spinning with interrupts
+//!   enabled (`sti; jmp $`) and disabled (`cli; jmp $`); it must stay alive past
+//!   the 10 s `RUN` budget instead of ending in an exit storm or timeout. It is
+//!   never part of `2`/`all` and runs from a kernel thread at the `kthread`
+//!   stage;
 //! - `2`/`all`: the six bootstrap phases; `acpi`, `smp` and `guestos` are added
 //!   by `s9vm.selftest.deferred=1`.
 //!
@@ -81,7 +86,7 @@
 //! not expect is logged with its decoded reason so a failure is diagnosable on
 //! the target machine without rebuilding.
 
-use alloc::{vec, vec::Vec};
+use alloc::{sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 use strat9_abi::vmm::{exit_kind, VmmRegs, VMM_ABI_VERSION};
 use strat9_elf_core::{build::ImageWriter, ET_EXEC, PF_R, PF_X};
@@ -107,6 +112,7 @@ use crate::{
         vcpu::{SecondLevelMemory, Vcpu, VcpuError},
         virtio, virtio_blk, virtio_net, vm, zeropage,
     },
+    sync::SpinLock,
 };
 
 /// Size of the test guest area: 6 pages (tables + code + stack).
@@ -418,6 +424,42 @@ const GUESTOS_DEBUG_BYTES: usize = 8;
 /// Deferred request flag for the guest-OS phase (see
 /// [`s9vm_guestos_selftest`]).
 static GUESTOS_SELFTEST_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+// Long-run guest phase.
+//
+// A minimal real-mode guest loops forever (`jmp $`) with interrupts enabled or
+// disabled. The kernel must preempt and resume it past the whole RUN budget
+// instead of exhausting the internal resumed-exit limit (exit storm) or
+// stranding the caller in a timeout.
+/// Guest-physical page holding the long-run payload (below the 64 KiB real-mode
+/// CS limit).
+const LONGRUN_CODE_GPA: u64 = 0x1000;
+/// Guest memory permissions of the code page.
+const LONGRUN_GUEST_PERMS: u32 = 7;
+/// How long one `RUN` must last: the former `SYS_VMM_RUN` timeout.
+const LONGRUN_BUDGET_NS: u64 = 10_000_000_000;
+/// Margin added after the RUN budget before sampling the world.
+const LONGRUN_OBSERVE_MARGIN_NS: u64 = 1_000_000_000;
+/// Bounded wait for destroying the long-run world (2 s per attempt).
+const LONGRUN_DESTROY_TIMEOUT_NS: u64 = 2_000_000_000;
+/// Bounded wait for worker startup and completion (2 s).
+const LONGRUN_WAIT_NS: u64 = 2_000_000_000;
+/// `sti; jmp $` payload.
+const LONGRUN_STI_PAYLOAD: &[u8] = &[0xFB, 0xEB, 0xFE];
+/// `cli; jmp $` payload.
+const LONGRUN_CLI_PAYLOAD: &[u8] = &[0xFA, 0xEB, 0xFE];
+/// Deferred request flag for the long-run phase (see [`s9vm_longrun_selftest`]).
+static LONGRUN_SELFTEST_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Shared state between the long-run control task and its vCPU RUN worker.
+#[derive(Default)]
+struct LongrunWorkerState {
+    started: bool,
+    started_ns: u64,
+    finished: bool,
+    result: Option<Result<(), vm::RunError>>,
+    elapsed_ns: u64,
+}
 
 // SMP (multi-vCPU) phase.
 //
@@ -1858,9 +1900,7 @@ fn write_world_u64(
     value: u64,
 ) -> Result<(), SelftestError> {
     let end = offset.checked_add(8);
-    if offset % 8 != 0
-        || end.map_or(true, |end| end > crate::s9vm::mmu::PAGE_SIZE as usize)
-    {
+    if offset % 8 != 0 || end.map_or(true, |end| end > crate::s9vm::mmu::PAGE_SIZE as usize) {
         return Err(SelftestError::BadExit("write crosses a page boundary"));
     }
     let page = world_page(world_id, gpa)?;
@@ -3728,28 +3768,25 @@ const SMP_AUTO_MARKER_WAKE: u64 = SMP_SHARED_GPA + 4;
 /// BSP real-mode program: INIT AP1, SIPI vector 0x20, report `out 0xE9,'1'`,
 /// then resume and send fixed IPI vector 0x42 to AP1, report `'2'`, halt.
 const SMP_AUTO_BSP_PAYLOAD: &[u8] = &[
-    0x67, 0x66, 0xC7, 0x05, 0x10, 0x03, 0x00, 0xFE, 0x00, 0x00, 0x00, 0x01,
-    0x67, 0x66, 0xC7, 0x05, 0x00, 0x03, 0x00, 0xFE, 0x00, 0x14, 0x00, 0x00,
-    0x67, 0x66, 0xC7, 0x05, 0x00, 0x03, 0x00, 0xFE, 0x20, 0x06, 0x00, 0x00,
-    0xB0, b'1', 0xE6, 0xE9, // out 0xE9, al (exit 1, length 2)
-    0x67, 0x66, 0xC7, 0x05, 0x10, 0x03, 0x00, 0xFE, 0x00, 0x00, 0x00, 0x01,
-    0x67, 0x66, 0xC7, 0x05, 0x00, 0x03, 0x00, 0xFE, 0x42, 0x00, 0x00, 0x00,
-    0xB0, b'2', 0xE6, 0xE9, // out 0xE9, al (exit 2, length 2)
+    0x67, 0x66, 0xC7, 0x05, 0x10, 0x03, 0xE0, 0xFE, 0x00, 0x00, 0x00, 0x01, 0x67, 0x66, 0xC7, 0x05,
+    0x00, 0x03, 0xE0, 0xFE, 0x00, 0x45, 0x00, 0x00, 0x67, 0x66, 0xC7, 0x05, 0x00, 0x03, 0xE0, 0xFE,
+    0x20, 0x06, 0x00, 0x00, 0xB0, b'1', 0xE6, 0xE9, // out 0xE9, al (exit 1, length 2)
+    0x67, 0x66, 0xC7, 0x05, 0x10, 0x03, 0xE0, 0xFE, 0x00, 0x00, 0x00, 0x01, 0x67, 0x66, 0xC7, 0x05,
+    0x00, 0x03, 0xE0, 0xFE, 0x42, 0x00, 0x00, 0x00, 0xB0, b'2', 0xE6,
+    0xE9, // out 0xE9, al (exit 2, length 2)
     0xF4,
 ];
 
 /// AP real-mode program at vector 0x20<<12: store 'A' at the shared page,
 /// enable interrupts, then halt (autonomous HLT, absorbed by the kernel).
 const SMP_AUTO_AP_PAYLOAD: &[u8] = &[
-    0x67, 0x66, 0xC7, 0x05, 0x00, 0x40, 0x01, 0x00, 0x41, 0x00, 0x00, 0x00,
-    0xFB, // sti
+    0x67, 0x66, 0xC7, 0x05, 0x00, 0x40, 0x01, 0x00, 0x41, 0x00, 0x00, 0x00, 0xFB, // sti
     0xF4, // hlt
 ];
 
 /// Real-mode IPI handler for vector 0x42 at 0x21000: store 'W' then halt.
 const SMP_AUTO_AP_HANDLER_PAYLOAD: &[u8] = &[
-    0x67, 0x66, 0xC7, 0x05, 0x04, 0x40, 0x01, 0x00, 0x57, 0x00, 0x00, 0x00,
-    0xF4, // hlt
+    0x67, 0x66, 0xC7, 0x05, 0x04, 0x40, 0x01, 0x00, 0x57, 0x00, 0x00, 0x00, 0xF4, // hlt
 ];
 
 /// IVT entry for vector 0x42 pointing at `0x2000:0x1000` (linear 0x21000).
@@ -3842,11 +3879,7 @@ fn run_smp_autonomous_in_world(caps: &HwCaps, world_id: u64) -> Result<(), Selft
     }
     write_world_bytes(world_id, SMP_AUTO_BSP_CODE, SMP_AUTO_BSP_PAYLOAD)?;
     write_world_bytes(world_id, SMP_AUTO_AP_CODE, SMP_AUTO_AP_PAYLOAD)?;
-    write_world_bytes(
-        world_id,
-        SMP_AUTO_AP_HANDLER,
-        SMP_AUTO_AP_HANDLER_PAYLOAD,
-    )?;
+    write_world_bytes(world_id, SMP_AUTO_AP_HANDLER, SMP_AUTO_AP_HANDLER_PAYLOAD)?;
     write_world_bytes(world_id, 0x108, &SMP_AUTO_IVT_ENTRY)?;
     let bsp_regs = smp_real_mode_regs(SMP_AUTO_BSP_CODE, SMP_AUTO_BSP_STACK + 0x800);
     let ap_regs = smp_real_mode_regs(0, SMP_AUTO_AP_STACK + 0x800);
@@ -3966,8 +3999,7 @@ fn run_apicv_in_world(caps: &HwCaps, world_id: u64) -> Result<ApicvReport, Selft
     // mov al,'A'; out 0xE9, al; hlt.
     write_world_bytes(world_id, code_gpa, &[0xB0, b'A', 0xE6, 0xE9, 0xF4])?;
     let regs = smp_real_mode_regs(code_gpa, 0x0001_1800);
-    vm::set_vcpu_regs(vcpu, &regs)
-        .map_err(|_| SelftestError::BadExit("apicv regs rejected"))?;
+    vm::set_vcpu_regs(vcpu, &regs).map_err(|_| SelftestError::BadExit("apicv regs rejected"))?;
     if vm::set_apicv_hw(vcpu, true) != Some(true) {
         return Err(SelftestError::BadExit("apicv enable rejected"));
     }
@@ -4101,6 +4133,253 @@ fn run_guestos_task() {
         ),
         Err(error) => log::warn!("[s9vm] guestostest FAIL: {:?}", error),
     }
+}
+
+/// Kthread-stage hook: runs the deferred long-run guest phase.
+///
+/// Like the SMP phase, the long-run check drives a registered vCPU through its
+/// kernel task and therefore needs the scheduler; the early bootstrap only
+/// requests it and a dedicated kernel thread executes it.
+#[cfg(target_arch = "x86_64")]
+#[component::init_component(kthread, priority = 53)]
+fn s9vm_longrun_selftest() -> Result<(), component::ComponentInitError> {
+    if !LONGRUN_SELFTEST_REQUESTED.swap(false, Ordering::AcqRel) {
+        return Ok(());
+    }
+    let spawned = if let Some(task) = crate::process::current_task_clone() {
+        crate::process::kthread::spawn_with_process(
+            "s9vm-longrun-selftest",
+            task.process.clone(),
+            crate::process::TaskPriority::Idle,
+            Some(0),
+            run_longrun_task,
+        )
+    } else {
+        crate::process::kthread::spawn("s9vm-longrun-selftest", run_longrun_task)
+    };
+    match spawned {
+        Ok(_) => {}
+        Err(error) => log::warn!(
+            "[s9vm] longruntest FAIL: cannot spawn the control task ({})",
+            error
+        ),
+    }
+    Ok(())
+}
+
+/// Bounded world destruction for the long-run phase (retries once).
+fn longrun_destroy(world_id: u64) -> bool {
+    for _ in 0..2 {
+        if vm::destroy_timeout(world_id, LONGRUN_DESTROY_TIMEOUT_NS).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Body of the deferred long-run selftest task: runs both variants.
+fn run_longrun_task() {
+    let caps = crate::s9vm::detect_vmx();
+    let mut passed = 0u32;
+    let mut failed = 0u32;
+    for (variant, payload) in [("sti", LONGRUN_STI_PAYLOAD), ("cli", LONGRUN_CLI_PAYLOAD)] {
+        let ok = match caps.as_ref() {
+            Some(caps) => run_longrun_variant(caps, variant, payload),
+            None => {
+                log::warn!(
+                    "[s9vm] longruntest FAIL: variant={} detail=platform capabilities unavailable",
+                    variant
+                );
+                false
+            }
+        };
+        if ok {
+            passed += 1;
+        } else {
+            failed += 1;
+        }
+    }
+    log::info!(
+        "[s9vm] longruntest done: passed={} failed={}",
+        passed,
+        failed
+    );
+}
+
+/// Runs one long-run variant in a fresh world and reports exactly one verdict.
+///
+/// The world is destroyed on every path, including setup and spawn failures.
+fn run_longrun_variant(caps: &HwCaps, variant: &str, payload: &[u8]) -> bool {
+    let Some(record) = vm::create(b"s9vm-longrun", 0) else {
+        log::warn!(
+            "[s9vm] longruntest FAIL: variant={} detail=cannot create the world",
+            variant
+        );
+        return false;
+    };
+    let world_id = record.id;
+
+    let mut setup_error: Option<&'static str> = None;
+    let mut vcpu = 0u64;
+    match vm::create_vcpu(world_id, 0) {
+        Ok(id) => vcpu = id,
+        Err(_) => setup_error = Some("create_vcpu failed"),
+    }
+    if setup_error.is_none()
+        && vm::map_memory(
+            world_id,
+            caps,
+            LONGRUN_CODE_GPA,
+            crate::s9vm::mmu::PAGE_SIZE,
+            LONGRUN_GUEST_PERMS,
+            0,
+        )
+        .is_err()
+    {
+        setup_error = Some("map_memory failed");
+    }
+    if setup_error.is_none() {
+        if let Err(error) = write_world_bytes(world_id, LONGRUN_CODE_GPA, payload) {
+            log::warn!("[s9vm] longruntest setup write failed: {:?}", error);
+            setup_error = Some("write payload failed");
+        }
+    }
+    if setup_error.is_none() {
+        let regs = smp_real_mode_regs(LONGRUN_CODE_GPA, LONGRUN_CODE_GPA + 0x800);
+        if vm::set_vcpu_regs(vcpu, &regs).is_err() {
+            setup_error = Some("set_vcpu_regs failed");
+        }
+    }
+    if let Some(detail) = setup_error {
+        let destroy_ok = longrun_destroy(world_id);
+        log::warn!(
+            "[s9vm] longruntest FAIL: variant={} detail={} destroy_ok={}",
+            variant,
+            detail,
+            destroy_ok
+        );
+        return false;
+    }
+
+    let state = Arc::new(SpinLock::<LongrunWorkerState>::new(
+        LongrunWorkerState::default(),
+    ));
+    let worker_state = Arc::clone(&state);
+    if let Err(error) = crate::process::kthread::spawn("s9vm-longrun-worker", move || {
+        {
+            let mut guard = worker_state.lock();
+            guard.started = true;
+            guard.started_ns = crate::process::scheduler::now_ns();
+        }
+        let start = crate::process::scheduler::now_ns();
+        let result = vm::request_run(vcpu);
+        let elapsed_ns = crate::process::scheduler::now_ns().saturating_sub(start);
+        let mut guard = worker_state.lock();
+        guard.result = Some(result);
+        guard.elapsed_ns = elapsed_ns;
+        guard.finished = true;
+    }) {
+        let destroy_ok = longrun_destroy(world_id);
+        log::warn!(
+            "[s9vm] longruntest FAIL: variant={} detail=cannot spawn worker ({}) destroy_ok={}",
+            variant,
+            error,
+            destroy_ok
+        );
+        return false;
+    }
+
+    // Bounded wait for the worker to enter its RUN request.
+    let start_deadline = crate::process::scheduler::now_ns().saturating_add(LONGRUN_WAIT_NS);
+    let worker_started = loop {
+        if state.lock().started {
+            break true;
+        }
+        if crate::process::scheduler::now_ns() >= start_deadline {
+            break false;
+        }
+        crate::process::sleep_current_task_ticks(1);
+    };
+    let base_ns = if worker_started {
+        state.lock().started_ns
+    } else {
+        crate::process::scheduler::now_ns()
+    };
+
+    // Observation point: strictly more than the RUN budget after the worker
+    // started its request.
+    let observe_deadline = base_ns
+        .saturating_add(LONGRUN_BUDGET_NS)
+        .saturating_add(LONGRUN_OBSERVE_MARGIN_NS);
+    while crate::process::scheduler::now_ns() < observe_deadline {
+        crate::process::sleep_current_task_ticks(1);
+    }
+
+    let alive_after_10s = vm::vcpu_snapshots(world_id)
+        .map(|vcpus| {
+            vcpus
+                .iter()
+                .any(|snapshot| snapshot.id == vcpu && (snapshot.in_guest || snapshot.executing))
+        })
+        .unwrap_or(false);
+    let timer_exits = vm::stats(world_id)
+        .map(|stats| stats.timer_exits)
+        .unwrap_or(0);
+
+    let pause_ok = vm::pause(world_id).is_ok() && vm::is_paused(world_id);
+
+    // The pause alone must end the RUN: wait for it before destroying.
+    let result_deadline = crate::process::scheduler::now_ns().saturating_add(LONGRUN_WAIT_NS);
+    let (worker_returned, result, elapsed_ns) = loop {
+        let guard = state.lock();
+        if guard.finished {
+            break (true, guard.result, guard.elapsed_ns);
+        }
+        drop(guard);
+        if crate::process::scheduler::now_ns() >= result_deadline {
+            break (false, None, 0);
+        }
+        crate::process::sleep_current_task_ticks(1);
+    };
+    let destroy_ok = longrun_destroy(world_id);
+
+    let result_clean = matches!(result, Some(Err(vm::RunError::Paused)));
+    let passed = worker_started
+        && alive_after_10s
+        && result_clean
+        && elapsed_ns > LONGRUN_BUDGET_NS
+        && pause_ok
+        && destroy_ok
+        && worker_returned;
+    if passed {
+        log::info!(
+            "[s9vm] longruntest PASS: variant={} run_result={:?} elapsed_ns={} timer_exits={} \
+alive_after_10s={} pause_ok={} destroy_ok={} worker_returned={}",
+            variant,
+            result,
+            elapsed_ns,
+            timer_exits,
+            alive_after_10s,
+            pause_ok,
+            destroy_ok,
+            worker_returned
+        );
+    } else {
+        log::warn!(
+            "[s9vm] longruntest FAIL: variant={} run_result={:?} elapsed_ns={} timer_exits={} \
+alive_after_10s={} pause_ok={} destroy_ok={} worker_returned={} worker_started={}",
+            variant,
+            result,
+            elapsed_ns,
+            timer_exits,
+            alive_after_10s,
+            pause_ok,
+            destroy_ok,
+            worker_returned,
+            worker_started
+        );
+    }
+    passed
 }
 
 /// Runs a VT-x-free dry run when the boot configuration asks for it.
@@ -4314,6 +4593,8 @@ pub fn maybe_run_from_boot_env(caps: &HwCaps) {
     // directly (no scheduler), but it is deferred with the other
     // firmware-hand-off phases so the default boot keeps its six phases.
     let guestos_phase = mode == "guestos" || (all_phases && deferred_enabled);
+    // The long-run phase is strictly opt-in: never part of `2`/`all`.
+    let longrun_phase = mode == "longrun";
     if all_phases && !deferred_enabled {
         log::info!(
             "[s9vm] deferred phases (acpi, smp, guestos) not requested; set \
@@ -4335,6 +4616,10 @@ pub fn maybe_run_from_boot_env(caps: &HwCaps) {
     if guestos_phase {
         GUESTOS_SELFTEST_REQUESTED.store(true, Ordering::Release);
         log::info!("[s9vm] guest-OS bootstrap test requested (kthread stage)");
+    }
+    if longrun_phase {
+        LONGRUN_SELFTEST_REQUESTED.store(true, Ordering::Release);
+        log::info!("[s9vm] long-run (STI/CLI) test requested (kthread stage)");
     }
 
     if device_phase {

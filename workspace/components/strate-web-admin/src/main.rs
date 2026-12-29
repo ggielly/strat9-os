@@ -50,16 +50,14 @@ mod sys;
 #[path = "../../netutils/telnetd/telnet.rs"]
 mod telnet;
 
-mod executor;
 mod files;
-mod io;
-mod net;
 mod routes;
 mod sysinfo;
 
 use alloc::string::String;
 use core::{alloc::Layout, fmt::Write, panic::PanicInfo};
 use strat9_syscall::{call, flag::OpenFlags};
+use strate_web_admin::{executor, io, net};
 
 const LISTEN_PORT: u16 = 8080;
 /// Holds the request head plus one 32 KiB upload chunk.
@@ -177,10 +175,13 @@ fn accept(listener: usize) -> usize {
 pub extern "C" fn _start() -> ! {
     log("[web-admin] Strat9 Web Admin starting on port 8080\n");
 
+    // Before the listener: opening it blocks until the network is up, and the
+    // token must be on the console regardless.
+    let app = routes::build_router(admin_token());
+
     // An accept handle keeps listening while a request is served, so the
     // browser's next connection is queued instead of refused.
     let listener = net::open_listener(LISTEN_PORT);
-    let app = routes::build_router(admin_token());
     let mut http_buf = alloc::vec![0u8; HTTP_BUF_SIZE];
 
     loop {

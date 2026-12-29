@@ -22,6 +22,27 @@
 
 //! L2: encoding of the s9vm control block (real kernel code, not executed).
 
+// Host stand-ins for the kernel paths `control.rs` reaches for INVEPT.
+mod sync {
+    pub fn with_irqs_disabled<R>(f: impl FnOnce(()) -> R) -> R {
+        f(())
+    }
+}
+mod arch {
+    pub mod x86_64 {
+        pub mod percpu {
+            pub fn current_cpu_index() -> usize {
+                0
+            }
+        }
+    }
+}
+mod s9vm {
+    pub fn activation_region(_cpu: usize) -> Option<u64> {
+        None
+    }
+}
+
 #[path = "../../kernel/src/s9vm/control.rs"]
 mod control;
 

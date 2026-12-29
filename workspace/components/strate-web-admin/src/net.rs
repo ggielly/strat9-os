@@ -37,6 +37,8 @@ pub fn sleep_ms(ms: u64) {
         tv_sec: (ms / 1000) as i64,
         tv_nsec: ((ms % 1000) * 1_000_000) as i64,
     };
+    // SAFETY: `req` is a valid stack pointer to a `TimeSpec`; syscall2 reads it
+    // only and writes no user memory.
     let _ = unsafe {
         strat9_syscall::syscall2(number::SYS_NANOSLEEP, &req as *const TimeSpec as usize, 0)
     };

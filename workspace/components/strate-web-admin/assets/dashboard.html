@@ -19,6 +19,12 @@ nav{background:var(--panel);border-right:1px solid var(--line);padding:14px 8px;
 nav h1{font-size:15px;color:var(--accent);padding:0 8px 12px}
 nav a{color:var(--muted);text-decoration:none;padding:7px 10px;border-radius:6px}
 nav a:hover{color:var(--text)}nav a[aria-current]{background:var(--bg);color:var(--accent);font-weight:600}
+nav .nav-group{display:flex;flex-direction:column;gap:2px}
+nav .nav-group-head{display:flex;align-items:center;justify-content:space-between;gap:6px;width:100%;border:0;background:none;color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.06em;padding:6px 10px 4px;border-radius:6px;text-align:left}
+nav .nav-group-head:hover{color:var(--text)}
+nav .nav-group-head .chev{transition:transform .15s}
+nav .nav-group-head[aria-expanded="false"] .chev{transform:rotate(-90deg)}
+nav .nav-group-items{display:flex;flex-direction:column;gap:2px}
 nav .foot{margin-top:auto;font-size:12px;color:var(--muted);padding:8px;display:grid;gap:8px}
 main{padding:18px 22px;min-width:0}
 h2{font-size:18px;margin-bottom:12px}h3{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin-bottom:8px}
@@ -34,7 +40,8 @@ pre{white-space:pre-wrap;word-break:break-word}
 table{width:100%;border-collapse:collapse;font-size:13px}
 th,td{text-align:left;padding:5px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
 th{position:sticky;top:0;background:var(--panel);color:var(--muted);font-weight:600}
-th[data-sort]{cursor:pointer}td.act{text-align:right}td.act button{padding:1px 8px;margin-left:4px;font-size:12px}
+th[data-sort] button{background:none;border:0;padding:0;color:inherit;font-weight:inherit;cursor:pointer;text-align:left}
+td.act{text-align:right}td.act button{padding:1px 8px;margin-left:4px;font-size:12px}
 .name{color:var(--accent);cursor:pointer;background:none;border:0;padding:0}
 progress{width:100%;height:10px;accent-color:var(--accent)}
 svg{width:100%;height:56px}polyline{fill:none;stroke:var(--accent);stroke-width:1.5;vector-effect:non-scaling-stroke}
@@ -48,7 +55,17 @@ dialog::backdrop{background:#0009}
 #toast{position:fixed;right:16px;bottom:16px;max-width:420px;background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--ok);border-radius:6px;padding:10px 14px}
 #toast.bad{border-left-color:var(--bad)}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--bad);margin-right:6px}.dot.on{background:var(--ok)}
-@media(max-width:700px){#app{grid-template-columns:1fr}nav{flex-direction:row;flex-wrap:wrap;border-right:0;border-bottom:1px solid var(--line)}nav h1{width:100%;padding-bottom:4px}nav .foot{margin:0;display:flex;align-items:center}main{padding:12px}}
+.menu{position:fixed;z-index:1000;min-width:160px;max-width:calc(100vw - 8px);background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:4px;box-shadow:0 8px 24px #0006;display:flex;flex-direction:column;gap:1px}
+.menu-item{display:flex;align-items:center;gap:8px;width:100%;text-align:left;border:0;background:none;padding:6px 10px;border-radius:5px;white-space:nowrap;color:var(--text);cursor:pointer}
+.menu-item:hover,.menu-item:focus-visible{background:var(--bg);outline:none}
+.menu-item:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+.menu-item[aria-disabled="true"]{color:var(--muted);opacity:.55;cursor:not-allowed}
+.menu-item[aria-disabled="true"]:hover{background:none}
+.menu-item.danger{color:var(--bad)}
+.menu-item .chev{margin-left:auto;color:var(--muted)}
+.menu-item .ico{width:16px;text-align:center;flex:none}
+.menu-sep{height:1px;background:var(--line);margin:4px 2px}
+@media(max-width:700px){#app{grid-template-columns:1fr}nav{flex-direction:row;flex-wrap:wrap;border-right:0;border-bottom:1px solid var(--line)}nav h1{width:100%;padding-bottom:4px}nav .nav-group{flex:1 1 140px}nav .foot{margin:0;display:flex;align-items:center}main{padding:12px}}
 </style>
 </head>
 <body>
@@ -63,15 +80,30 @@ dialog::backdrop{background:#0009}
 </form>
 
 <div id="app" hidden>
-<nav>
+<nav aria-label="Main">
   <h1>Strat9</h1>
-  <a href="#dashboard">Dashboard</a>
-  <a href="#processes">Processes</a>
-  <a href="#silos">Silos</a>
-  <a href="#files">Files</a>
-  <a href="#terminal">Terminal</a>
-  <a href="#logs">Kernel log</a>
-  <a href="#network">Network</a>
+  <div class="nav-group" data-group="monitor">
+    <button type="button" class="nav-group-head" aria-expanded="true" aria-controls="nav-monitor">Monitor <span class="chev" aria-hidden="true">▾</span></button>
+    <div class="nav-group-items" id="nav-monitor">
+      <a href="#dashboard">Dashboard</a>
+      <a href="#processes">Processes</a>
+      <a href="#silos">Silos</a>
+    </div>
+  </div>
+  <div class="nav-group" data-group="storage">
+    <button type="button" class="nav-group-head" aria-expanded="true" aria-controls="nav-storage">Storage <span class="chev" aria-hidden="true">▾</span></button>
+    <div class="nav-group-items" id="nav-storage">
+      <a href="#files">Files</a>
+    </div>
+  </div>
+  <div class="nav-group" data-group="system">
+    <button type="button" class="nav-group-head" aria-expanded="true" aria-controls="nav-system">System <span class="chev" aria-hidden="true">▾</span></button>
+    <div class="nav-group-items" id="nav-system">
+      <a href="#terminal">Terminal</a>
+      <a href="#logs">Kernel log</a>
+      <a href="#network">Network</a>
+    </div>
+  </div>
   <div class="foot">
     <span><span class="dot" id="dot"></span><span id="conn">connecting</span></span>
     <button id="logout">Sign out</button>
@@ -96,7 +128,7 @@ dialog::backdrop{background:#0009}
 <section id="processes">
   <h2>Processes</h2>
   <div class="bar"><input id="p-filter" class="grow" type="search" placeholder="Filter by name, PID or silo" aria-label="Filter processes"></div>
-  <div class="card scroll"><table><thead><tr><th data-sort="pid">PID</th><th data-sort="ppid">Parent</th><th data-sort="name">Name</th><th data-sort="state">State</th><th data-sort="silo">Silo</th><th data-sort="mem">Silo memory</th><th></th></tr></thead><tbody id="p-body"></tbody></table></div>
+  <div class="card scroll"><table><thead><tr><th data-sort="pid"><button type="button">PID</button></th><th data-sort="ppid"><button type="button">Parent</button></th><th data-sort="name"><button type="button">Name</button></th><th data-sort="state"><button type="button">State</button></th><th data-sort="silo"><button type="button">Silo</button></th><th data-sort="mem"><button type="button">Silo memory</button></th><th></th></tr></thead><tbody id="p-body"></tbody></table></div>
 </section>
 
 <section id="silos">
@@ -111,9 +143,7 @@ dialog::backdrop{background:#0009}
     <button type="button" id="f-up" title="Parent directory">↑</button>
     <input id="f-path" class="grow mono" aria-label="Path" value="/">
     <button>Go</button>
-    <button type="button" id="f-newfile">New file</button>
-    <button type="button" id="f-mkdir">New folder</button>
-    <button type="button" id="f-upload">Upload</button>
+    <button type="button" id="f-new" aria-haspopup="menu" aria-expanded="false">New / Add ▾</button>
     <input type="file" id="f-input" multiple hidden>
   </form>
   <div class="card scroll"><table><thead><tr><th>Name</th><th>Size</th><th>Mode</th><th></th></tr></thead><tbody id="f-body"></tbody></table></div>
@@ -179,11 +209,211 @@ function row(cells) {
   return tr;
 }
 const wrap = node => { const td = el('td'); td.append(node); return td; };
-function actions(...buttons) {
+/* ── data-driven menus ───────────────────────────────────────────────── */
+let menuSeq = 0, menuState = null;
+function renderer(items, layer) {
+  const panel = el('div', null, {className: 'menu', tabIndex: -1});
+  panel.id = 'menu-' + ++menuSeq;
+  panel.setAttribute('role', 'menu');
+  for (const item of items) {
+    if (!item) continue;
+    if (item.type === 'separator') {
+      const sep = el('div', null, {className: 'menu-sep'});
+      sep.setAttribute('role', 'separator');
+      panel.append(sep);
+      continue;
+    }
+    const enabled = typeof item.enabled === 'function' ? item.enabled() : item.enabled !== false;
+    const btn = el('button', null, {type: 'button', className: 'menu-item' + (item.danger ? ' danger' : '')});
+    btn.setAttribute('role', 'menuitem');
+    if (!enabled) btn.setAttribute('aria-disabled', 'true');
+    if (item.icon) {
+      const ico = el('span', item.icon, {className: 'ico'});
+      ico.setAttribute('aria-hidden', 'true');
+      btn.append(ico);
+    }
+    btn.append(el('span', item.label ?? ''));
+    const submenu = item.type === 'menu';
+    if (submenu) {
+      btn.setAttribute('aria-haspopup', 'menu');
+      btn.setAttribute('aria-expanded', 'false');
+      const chev = el('span', '▸', {className: 'chev'});
+      chev.setAttribute('aria-hidden', 'true');
+      btn.append(chev);
+    }
+    btn.onclick = e => {
+      e.stopPropagation();
+      if (!enabled) return;
+      if (submenu) openSub(layer, btn, item);
+      else {
+        closeMenu(true);
+        if (item.action) guard(() => item.action());
+      }
+    };
+    panel.append(btn);
+  }
+  return panel;
+}
+function makeLayer(items, parent, parentItem) {
+  const layer = {items, parent, parentItem, child: null, el: null};
+  layer.el = renderer(items, layer);
+  return layer;
+}
+function placeMenu(panel, x, y, trigger) {
+  const r = panel.getBoundingClientRect(), vw = innerWidth, vh = innerHeight, m = 4;
+  if (trigger) {
+    const t = trigger.getBoundingClientRect();
+    if (x + r.width > vw - m) x = t.right - r.width;
+    if (y + r.height > vh - m) y = t.top - r.height - 2;
+  } else {
+    if (x + r.width > vw - m) x -= r.width;
+    if (y + r.height > vh - m) y -= r.height;
+  }
+  panel.style.left = Math.max(m, Math.min(x, Math.max(m, vw - r.width - m))) + 'px';
+  panel.style.top = Math.max(m, Math.min(y, Math.max(m, vh - r.height - m))) + 'px';
+}
+const focusFirst = panel => {
+  const first = panel.querySelector('.menu-item:not([aria-disabled="true"])');
+  (first || panel).focus();
+};
+function closeAfter(layer) {
+  while (menuState && menuState.layers.length && menuState.layers[menuState.layers.length - 1] !== layer) {
+    const l = menuState.layers.pop();
+    l.el.remove();
+    if (l.parentItem) l.parentItem.setAttribute('aria-expanded', 'false');
+    if (l.parent) l.parent.child = null;
+  }
+}
+function closeTopLayer() {
+  if (!menuState || menuState.layers.length < 2) return;
+  const layer = menuState.layers.pop();
+  layer.el.remove();
+  if (layer.parent) layer.parent.child = null;
+  if (layer.parentItem) {
+    layer.parentItem.setAttribute('aria-expanded', 'false');
+    layer.parentItem.focus();
+  }
+}
+function openSub(parent, btn, item) {
+  const same = parent.child && parent.child.parentItem === btn;
+  closeAfter(parent);
+  if (same) return;
+  const child = makeLayer(item.items || [], parent, btn);
+  parent.child = child;
+  document.body.append(child.el);
+  child.el.style.visibility = 'hidden';
+  const r = btn.getBoundingClientRect(), cr = child.el.getBoundingClientRect();
+  let x = r.right + 1;
+  if (x + cr.width > innerWidth - 4) x = r.left - cr.width - 1;
+  let y = r.top;
+  if (y + cr.height > innerHeight - 4) y = Math.max(4, innerHeight - cr.height - 4);
+  child.el.style.left = Math.max(4, Math.min(x, Math.max(4, innerWidth - cr.width - 4))) + 'px';
+  child.el.style.top = Math.max(4, y) + 'px';
+  child.el.style.visibility = '';
+  btn.setAttribute('aria-expanded', 'true');
+  btn.setAttribute('aria-controls', child.el.id);
+  if (menuState) menuState.layers.push(child);
+  focusFirst(child.el);
+}
+function closeMenu(refocus) {
+  if (!menuState) return;
+  const st = menuState;
+  menuState = null;
+  for (const l of st.layers) l.el.remove();
+  document.removeEventListener('pointerdown', st.onDown, true);
+  document.removeEventListener('keydown', st.onKey, true);
+  if (st.trigger) {
+    st.trigger.setAttribute('aria-expanded', 'false');
+    st.trigger.removeAttribute('aria-controls');
+  }
+  if (!refocus) return;
+  const target = st.trigger || st.prevFocus;
+  if (target && target.isConnected && typeof target.focus === 'function') target.focus();
+}
+function openMenu(items, opts = {}) {
+  const trigger = opts.trigger || null;
+  if (menuState && trigger && menuState.trigger === trigger) { closeMenu(true); return; }
+  const prevFocus = document.activeElement;
+  if (menuState) closeMenu(false);
+  const root = makeLayer(items, null, null);
+  document.body.append(root.el);
+  root.el.style.visibility = 'hidden';
+  if (opts.x != null) placeMenu(root.el, opts.x, opts.y, null);
+  else {
+    const r = trigger.getBoundingClientRect();
+    placeMenu(root.el, r.left, r.bottom + 2, trigger);
+  }
+  root.el.style.visibility = '';
+  if (trigger) {
+    trigger.setAttribute('aria-expanded', 'true');
+    trigger.setAttribute('aria-controls', root.el.id);
+  }
+  const onDown = e => {
+    if (e.target.closest && e.target.closest('.menu')) return;
+    if (menuState && menuState.trigger && menuState.trigger.contains(e.target)) return;
+    closeMenu(false);
+  };
+  const onKey = e => {
+    if (!menuState) return;
+    const layers = menuState.layers;
+    const layer = layers[layers.length - 1];
+    const active = document.activeElement;
+    const enabledNodes = [...layer.el.querySelectorAll('.menu-item')]
+      .filter(n => n.getAttribute('aria-disabled') !== 'true');
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      if (layers.length > 1) closeTopLayer(); else closeMenu(true);
+      return;
+    }
+    if (e.key === 'Tab') { e.preventDefault(); closeMenu(true); return; }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (!enabledNodes.length) return;
+      let i = enabledNodes.indexOf(active);
+      i = i < 0 ? (e.key === 'ArrowDown' ? 0 : enabledNodes.length - 1)
+        : (i + (e.key === 'ArrowDown' ? 1 : -1) + enabledNodes.length) % enabledNodes.length;
+      enabledNodes[i].focus();
+      return;
+    }
+    if (e.key === 'Home' || e.key === 'End') {
+      e.preventDefault();
+      if (enabledNodes.length) enabledNodes[e.key === 'Home' ? 0 : enabledNodes.length - 1].focus();
+      return;
+    }
+    if (e.key === 'ArrowRight') {
+      if (active && active.getAttribute('aria-haspopup') === 'menu' && active.getAttribute('aria-disabled') !== 'true') {
+        e.preventDefault();
+        active.click();
+      }
+      return;
+    }
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      if (layers.length > 1) closeTopLayer(); else closeMenu(true);
+    }
+  };
+  menuState = {layers: [root], trigger, prevFocus, onDown, onKey};
+  document.addEventListener('pointerdown', onDown, true);
+  document.addEventListener('keydown', onKey, true);
+  focusFirst(root.el);
+}
+function menuButton(btn, items) {
+  btn.setAttribute('aria-haspopup', 'menu');
+  btn.setAttribute('aria-expanded', 'false');
+  btn.onclick = () => openMenu(typeof items === 'function' ? items() : items, {trigger: btn});
+  return btn;
+}
+function menuCell(label, items) {
   const td = el('td', null, {className: 'act'});
-  for (const [label, fn, cls] of buttons)
-    td.append(el('button', label, {type: 'button', className: cls || '', onclick: () => guard(fn)}));
+  td.append(menuButton(el('button', label, {type: 'button'}), items));
   return td;
+}
+function bindContext(tr, items) {
+  tr.oncontextmenu = e => {
+    e.preventDefault();
+    openMenu(typeof items === 'function' ? items() : items, {x: e.clientX, y: e.clientY});
+  };
+  return tr;
 }
 function toast(message, bad) {
   const t = $('toast');
@@ -215,6 +445,11 @@ const post = (url, body) => api(url, {method: 'POST', body});
 
 /* ── session ─────────────────────────────────────────────────────────── */
 function signOut(message) {
+  closeMenu(false);
+  if ($('editor').open) {
+    if (dirty()) editorDraft = {path: $('e-path').textContent, text: $('e-text').value, original};
+    $('editor').close();
+  } else if (!$('app').hidden) editorDraft = null;
   token = '';
   sessionStorage.removeItem('token');
   $('app').hidden = true;
@@ -228,6 +463,14 @@ async function signIn() {
   $('app').hidden = false;
   render();
   route();
+  if (editorDraft) {
+    const d = editorDraft;
+    editorDraft = null;
+    $('e-path').textContent = d.path;
+    $('e-text').value = d.text;
+    original = d.original;
+    if (!$('editor').open) $('editor').showModal();
+  }
 }
 $('login').onsubmit = async e => {
   e.preventDefault();
@@ -283,18 +526,32 @@ function renderProcesses() {
     toast(`${name} sent to ${p.pid}`);
     await refresh();
   };
-  $('p-body').replaceChildren(...list.map(p => row([
+  const items = p => {
+    const can = p.pid > 2 && !p.state.startsWith('Z');
+    return [
+      {type: 'action', label: 'Stop', enabled: can, action: kill(p, 15, 'SIGTERM')},
+      {type: 'action', label: 'Kill', enabled: can, action: kill(p, 9, 'SIGKILL'), danger: true}
+    ];
+  };
+  $('p-body').replaceChildren(...list.map(p => bindContext(row([
     p.pid, p.ppid, p.name, p.state, p.silo || '-', p.mem ? size(Number(p.mem)) : '-',
-    p.pid > 2 && !p.state.startsWith('Z') ? actions(['Stop', kill(p, 15, 'SIGTERM')], ['Kill', kill(p, 9, 'SIGKILL'), 'danger']) : ''
-  ])));
+    menuCell('Actions ▾', () => items(p))
+  ]), () => items(p))));
 }
 $('p-filter').oninput = renderProcesses;
-for (const th of document.querySelectorAll('th[data-sort]'))
-  th.onclick = () => {
+function updateSortAria() {
+  for (const th of document.querySelectorAll('th[data-sort]'))
+    th.setAttribute('aria-sort', th.dataset.sort === sortKey ? (sortDir > 0 ? 'ascending' : 'descending') : 'none');
+}
+updateSortAria();
+for (const th of document.querySelectorAll('th[data-sort]')) {
+  th.querySelector('button').onclick = () => {
     sortDir = sortKey === th.dataset.sort ? -sortDir : 1;
     sortKey = th.dataset.sort;
+    updateSortAria();
     renderProcesses();
   };
+}
 
 async function refresh() {
   status = await api('/api/status');
@@ -319,9 +576,12 @@ async function openDir(path) {
     const full = join(cwd, f.name);
     const name = el('button', f.dir ? f.name + '/' : f.name,
       {type: 'button', className: 'name', onclick: () => guard(() => f.dir ? openDir(full) : editFile(full))});
-    const buttons = f.dir ? [] : [['Download', () => download(full, f.name)]];
-    buttons.push(['Rename', () => rename(full)], ['Delete', () => remove(full, f.dir), 'danger']);
-    return row([name, f.dir ? '-' : size(f.size), f.mode, actions(...buttons)]);
+    const items = () => [
+      ...(f.dir ? [] : [{type: 'action', label: 'Download', action: () => download(full, f.name)}]),
+      {type: 'action', label: 'Rename', action: () => rename(full)},
+      {type: 'action', label: 'Delete', action: () => remove(full, f.dir), danger: true}
+    ];
+    return bindContext(row([name, f.dir ? '-' : size(f.size), f.mode, menuCell('Actions ▾', items)]), items);
   }));
   if (!entries.length) $('f-body').append(row(['Empty directory', '', '', '']));
 }
@@ -338,12 +598,38 @@ async function readFile(path, limit) {
     if (part.length < CHUNK) return new Blob(parts);
   }
 }
-async function writeFile(path, blob) {
-  let offset = 0;
+async function writeChunks(path, blob, offset = 0) {
   do {
     await post(fsUrl(path, offset), blob.slice(offset, offset + CHUNK));
     offset += CHUNK;
   } while (offset < blob.size);
+}
+// Stage in a sibling file and swap it in. Where that is not possible (no rename
+// on ext4/XFS, symlink target, read-only directory) write in place instead.
+async function writeFile(path, blob) {
+  const slash = path.lastIndexOf('/');
+  const dir = slash < 0 ? '/' : path.slice(0, slash + 1);
+  const base = path.slice(slash + 1);
+  const tmp = join(dir, `.webadmin-tmp-${base}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+  const discard = () => post(`/api/fsop?op=delete&path=${enc(tmp)}`).catch(() => {});
+  try {
+    await post(fsUrl(tmp, 0), blob.slice(0, CHUNK));
+  } catch {
+    await discard();
+    return writeChunks(path, blob);
+  }
+  try {
+    if (blob.size > CHUNK) await writeChunks(tmp, blob, CHUNK);
+  } catch (e) {
+    await discard();
+    throw e;
+  }
+  try {
+    await post(`/api/fsop?op=replace&path=${enc(tmp)}&to=${enc(path)}`);
+  } catch {
+    await discard();
+    await writeChunks(path, blob);
+  }
 }
 function save(blob, name) {
   const a = el('a', null, {href: URL.createObjectURL(blob), download: name});
@@ -352,7 +638,7 @@ function save(blob, name) {
 }
 const download = async (path, name) => save(await readFile(path, MAX_DOWNLOAD), name);
 
-let original = '';
+let original = '', editorDraft = null;
 function showEditor(path, text) {
   $('e-path').textContent = path;
   $('e-text').value = text;
@@ -370,8 +656,9 @@ async function editFile(path) {
 }
 const dirty = () => $('e-text').value !== original;
 $('e-save').onclick = () => guard(async () => {
-  await writeFile($('e-path').textContent, new Blob([$('e-text').value]));
-  original = $('e-text').value;
+  const text = $('e-text').value;
+  await writeFile($('e-path').textContent, new Blob([text]));
+  original = text;
   toast('Saved');
   await openDir(cwd);
 });
@@ -393,32 +680,37 @@ const exists = name => [...$('f-body').querySelectorAll('.name')].some(b => b.te
 
 $('f-nav').onsubmit = e => { e.preventDefault(); guard(() => openDir($('f-path').value || '/')); };
 $('f-up').onclick = () => guard(() => openDir(cwd.replace(/\/[^/]*\/?$/, '') || '/'));
-$('f-mkdir').onclick = () => guard(async () => {
-  const name = prompt('Folder name');
-  if (name) await fsop('mkdir', join(cwd, name));
-});
-$('f-newfile').onclick = () => guard(async () => {
-  const name = prompt('File name');
-  if (!name) return;
-  if (exists(name)) throw new Error(name + ' already exists');
-  showEditor(join(cwd, name), '');
-  original = null; // lets "Save" create an empty file and warns on close
-});
-$('f-upload').onclick = () => $('f-input').click();
+menuButton($('f-new'), [
+  {type: 'action', label: 'New file', action: async () => {
+    const name = prompt('File name');
+    if (!name) return;
+    if (exists(name)) throw new Error(name + ' already exists');
+    showEditor(join(cwd, name), '');
+    original = null; // lets "Save" create an empty file and warns on close
+  }},
+  {type: 'action', label: 'New folder', action: async () => {
+    const name = prompt('Folder name');
+    if (name) await fsop('mkdir', join(cwd, name));
+  }},
+  {type: 'action', label: 'Upload', action: () => $('f-input').click()}
+]);
 $('f-input').onchange = () => guard(async () => {
   const dir = cwd;
-  for (const file of $('f-input').files) {
-    if (exists(file.name) && !confirm(`Overwrite ${file.name}?`)) continue;
-    toast(`Uploading ${file.name}…`);
-    await writeFile(join(dir, file.name), file);
-    toast(`${file.name} uploaded`);
+  try {
+    for (const file of $('f-input').files) {
+      if (exists(file.name) && !confirm(`Overwrite ${file.name}?`)) continue;
+      toast(`Uploading ${file.name}…`);
+      await writeFile(join(dir, file.name), file);
+      toast(`${file.name} uploaded`);
+    }
+  } finally {
+    $('f-input').value = '';
+    await openDir(dir);
   }
-  $('f-input').value = '';
-  await openDir(dir);
 });
 
 /* ── terminal ────────────────────────────────────────────────────────── */
-let shellCwd = '/', history = [], historyAt = 0;
+let shellCwd = '/', history = [], historyAt = 0, termBusy = false;
 function print(text) {
   const out = $('term-out');
   out.append(text);
@@ -426,6 +718,7 @@ function print(text) {
 }
 $('term-form').onsubmit = e => {
   e.preventDefault();
+  if (termBusy) return;
   const line = $('term-in').value.trim();
   $('term-in').value = '';
   if (!line) return;
@@ -433,11 +726,22 @@ $('term-form').onsubmit = e => {
   historyAt = history.length;
   if (line === 'clear') { $('term-out').textContent = ''; return; }
   print(`${shellCwd} $ ${line}\n`);
+  const run = $('term-form').querySelector('button');
+  termBusy = true;
+  $('term-in').disabled = true;
+  if (run) run.disabled = true;
   guard(async () => {
-    const r = await post(`/api/shell?cwd=${enc(shellCwd)}`, line);
-    shellCwd = r.cwd;
-    $('term-cwd').textContent = shellCwd + ' $';
-    print(r.out.replace(/\r|\x1b\[[0-9;?]*[A-Za-z]/g, ''));
+    try {
+      const r = await post(`/api/shell?cwd=${enc(shellCwd)}`, line);
+      shellCwd = r.cwd;
+      $('term-cwd').textContent = shellCwd + ' $';
+      print(r.out.replace(/\r|\x1b\[[0-9;?]*[A-Za-z]/g, ''));
+    } finally {
+      termBusy = false;
+      $('term-in').disabled = false;
+      if (run) run.disabled = false;
+      $('term-in').focus();
+    }
   });
 };
 $('term-in').onkeydown = e => {
@@ -463,11 +767,36 @@ $('l-refresh').onclick = () => guard(loadLog);
 $('l-save').onclick = () => save(new Blob([logText]), 'strat9-kernel.log');
 
 /* ── navigation and polling ──────────────────────────────────────────── */
+const NAV_STORAGE = 'nav-collapsed';
+let collapsedGroups = new Set();
+try { collapsedGroups = new Set(JSON.parse(sessionStorage.getItem(NAV_STORAGE) || '[]')); } catch {}
+function saveNav() { try { sessionStorage.setItem(NAV_STORAGE, JSON.stringify([...collapsedGroups])); } catch {} }
+function setGroup(name, collapsed) {
+  if (collapsed) collapsedGroups.add(name); else collapsedGroups.delete(name);
+  const g = document.querySelector(`.nav-group[data-group="${name}"]`);
+  if (g) {
+    g.querySelector('.nav-group-head').setAttribute('aria-expanded', String(!collapsed));
+    g.querySelector('.nav-group-items').hidden = collapsed;
+  }
+  saveNav();
+}
+for (const g of document.querySelectorAll('.nav-group')) {
+  const name = g.dataset.group;
+  setGroup(name, collapsedGroups.has(name));
+  g.querySelector('.nav-group-head').onclick = () => setGroup(name, !collapsedGroups.has(name));
+}
 const view = () => ($(location.hash.slice(1))?.tagName === 'SECTION' ? location.hash.slice(1) : 'dashboard');
 function route() {
   const name = view();
   for (const s of document.querySelectorAll('section')) s.hidden = s.id !== name;
-  for (const a of document.querySelectorAll('nav a')) a.toggleAttribute('aria-current', a.hash === '#' + name);
+  for (const a of document.querySelectorAll('nav a')) {
+    const active = a.hash === '#' + name;
+    if (active) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+    if (active) {
+      const group = a.closest('.nav-group');
+      if (group && collapsedGroups.has(group.dataset.group)) setGroup(group.dataset.group, false);
+    }
+  }
   if (!token) return;
   if (name === 'files') guard(() => openDir(cwd));
   if (name === 'logs') guard(loadLog);
@@ -483,9 +812,12 @@ async function poll() {
       if (view() === 'logs' && $('l-follow').checked) await loadLog();
       $('dot').className = 'dot on';
       $('conn').textContent = 'online';
-    } catch {
+      $('dot').title = '';
+    } catch (e) {
+      console.error(e);
       $('dot').className = 'dot';
       $('conn').textContent = 'offline';
+      $('dot').title = 'offline: ' + (e && e.message ? e.message : String(e));
     }
   }
   setTimeout(poll, 5000);

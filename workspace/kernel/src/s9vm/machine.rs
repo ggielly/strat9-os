@@ -136,6 +136,10 @@ impl<V: VcpuOps> GuestContext for VcpuGuest<'_, V> {
         self.vcpu.guest().cs.base
     }
 
+    fn default_16bit(&self) -> bool {
+        self.vcpu.guest().cs_default_16bit()
+    }
+
     fn msr_model(&mut self) -> Option<&mut crate::s9vm::msr::MsrModel> {
         Some(self.vcpu.msr_mut())
     }
