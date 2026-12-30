@@ -99,6 +99,8 @@ pub enum ResourceType {
     Vmm,
     /// A virtual CPU belonging to a virtual world.
     Vcpu,
+    /// One migration session bound to a world and direction (SYS_VMM_MIG_*).
+    VmmMigration,
 }
 
 /// Permissions associated with a capability
@@ -816,6 +818,57 @@ mod tests {
         assert!(table.remove(parent_id).is_some());
         assert_eq!(
             manager.resource_capability_count(ResourceType::Device, resource),
+            0
+        );
+    }
+
+    #[test]
+    fn migration_capability_is_distinct_counted_and_delegable() {
+        let manager = get_capability_manager();
+        let resource = usize::MAX - 7;
+        assert_ne!(ResourceType::VmmMigration, ResourceType::Vmm);
+        assert_ne!(ResourceType::VmmMigration, ResourceType::Vcpu);
+        let perms = CapPermissions {
+            read: true,
+            write: true,
+            grant: true,
+            ..CapPermissions::none()
+        };
+        assert!(CapPermissions::all().is_subset_of(&perms) == false);
+        assert!(perms.is_subset_of(&CapPermissions::all()));
+        let cap = manager.create_unregistered_capability(
+            ResourceType::VmmMigration,
+            resource,
+            perms,
+        );
+        assert_eq!(
+            manager.resource_capability_count(ResourceType::VmmMigration, resource),
+            0
+        );
+        manager.register_capability(cap.clone());
+        assert_eq!(
+            manager.resource_capability_count(ResourceType::VmmMigration, resource),
+            1
+        );
+        // Delegation keeps the same resource/session and increments the count.
+        let delegated = manager.create_unregistered_capability(
+            ResourceType::VmmMigration,
+            resource,
+            CapPermissions {
+                read: true,
+                write: false,
+                ..CapPermissions::none()
+            },
+        );
+        manager.register_capability(delegated.clone());
+        assert_eq!(
+            manager.resource_capability_count(ResourceType::VmmMigration, resource),
+            2
+        );
+        let _ = manager.revoke_capability(delegated.id);
+        let _ = manager.revoke_capability(cap.id);
+        assert_eq!(
+            manager.resource_capability_count(ResourceType::VmmMigration, resource),
             0
         );
     }

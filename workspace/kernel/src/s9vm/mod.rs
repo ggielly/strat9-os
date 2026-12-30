@@ -91,6 +91,7 @@ pub mod launch;
 pub mod linuxboot;
 pub mod machine;
 pub mod memmap;
+pub mod migrate;
 pub mod mmu;
 pub mod msr;
 pub mod pci;

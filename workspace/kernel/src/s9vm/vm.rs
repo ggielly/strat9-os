@@ -58,6 +58,9 @@ use crate::{
         iommu::{DeviceId, DomainId, IommuError, IommuModel, MAX_ENTRIES_PER_DOMAIN},
         machine::Machine,
         memmap::{contiguous_2m_aligned, perms_from_abi, GuestMap, MapError, MAX_GPA},
+        migrate::{
+            self, MemoryPins, MigrationPhase, SourcePhase, TargetPhase,
+        },
         mmu::{EptMemType, Perms as MmuPerms, PAGE_SIZE},
         smp::{SmpController, DEFAULT_TSC_HZ},
         smp_ipi::{self, IpiAction},
@@ -73,8 +76,10 @@ use crate::{
     sync::{SpinLock, SpinLockGuard, WaitQueue},
 };
 use strat9_abi::vmm::{
-    exit_kind, VmmExitEvent, VmmRegs, VMM_DISK_DEFAULT_BYTES, VMM_DISK_MAX_BYTES,
-    VMM_DISK_SECTOR_SIZE, VMM_IOMMU_MAX_MAP_BYTES,
+    exit_kind, migration_ctl, migration_direction, migration_phase, VmmExitEvent,
+    VmmMigrationCtl, VmmMigrationStatus, VmmRegs, VMM_DISK_DEFAULT_BYTES,
+    VMM_DISK_MAX_BYTES, VMM_DISK_SECTOR_SIZE, VMM_IOMMU_MAX_MAP_BYTES,
+    VMM_MIGRATION_MAX_CHUNK, VMM_MIGRATION_VERSION, VMM_SNAPSHOT_MAX_BYTES,
 };
 
 /// Maximum number of simultaneous worlds (safety bound).
@@ -118,6 +123,8 @@ pub const MAX_NETWORK_OUTPUT_BYTES: usize = 256 * 1024;
 const WORLD_PAUSED: u8 = 1 << 0;
 /// Atomic world-control bit: teardown has started.
 const WORLD_CLOSING: u8 = 1 << 1;
+/// Atomic world-control bit: a migration session owns the world.
+const WORLD_MIGRATING: u8 = 1 << 2;
 
 /// Public record of a world.
 #[derive(Debug, Clone, Copy)]
@@ -710,6 +717,18 @@ struct World {
     iommu_generation: u64,
     /// Guest SMP bring-up state (LAPIC ids, INIT/SIPI sequencing).
     smp: SmpController,
+    /// Active cold migration phase (blocks admissions/operations).
+    migration: MigrationPhase,
+    /// Migration session id bound to the `VmmMigration` capability.
+    migration_session: u64,
+    /// Source stream or target reassembly buffer.
+    migration_buffer: Vec<u8>,
+    /// Guest ranges pinned for out-of-lock migration copies.
+    migration_pins: MemoryPins,
+    /// Bytes transferred through the migration stream.
+    migration_transferred: u64,
+    /// Source stream checksum.
+    migration_checksum: u32,
 }
 
 impl World {
@@ -829,6 +848,8 @@ type WorldMap = BTreeMap<u64, Box<World>>;
 static WORLDS: SpinLock<WorldMap> = SpinLock::new(BTreeMap::new());
 /// Next identifier (1 = first world; 0 is reserved for the global summary).
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+/// Next migration session identifier.
+static NEXT_MIGRATION_SESSION: AtomicU64 = AtomicU64::new(1);
 /// Whether per-exit latency histograms are recorded (boot option
 /// `s9vm.timing=0` disables them).
 static TIMING_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -882,6 +903,12 @@ pub fn create(name: &[u8], silo_id: u32) -> Option<WorldRecord> {
             iommu_devices: BTreeMap::new(),
             iommu_generation: 0,
             smp: SmpController::new(DEFAULT_TSC_HZ),
+            migration: MigrationPhase::None,
+            migration_session: 0,
+            migration_buffer: Vec::new(),
+            migration_pins: MemoryPins::new(),
+            migration_transferred: 0,
+            migration_checksum: 0,
         }),
     );
     Some(record)
@@ -929,6 +956,9 @@ fn destroy_inner(id: u64, timeout_ns: Option<u64>) -> Option<WorldRecord> {
     {
         let mut worlds = WORLDS.lock();
         let world = worlds.get_mut(&id)?;
+        if world.migration.blocks_lifecycle() {
+            return None;
+        }
         world.closing = true;
         world.control.fetch_or(WORLD_CLOSING, Ordering::Release);
         wakers.push(Arc::clone(&world.runtime.lock().exit_wait));
@@ -1237,6 +1267,31 @@ pub fn set_vcpu_count(id: u64, count: u32) -> bool {
 /// Frame allocation and copying happen outside `WORLDS`. RUN admission checks
 /// `memory_busy`/`active_runs`, so a mutation can never race a guest or lose a
 /// concurrent mapper's `WorldMemory` through a take/put race.
+/// Refuses mutation while closing, migrating, or while a RUN/memory op owns the world.
+fn ensure_mutable(world: &World) -> Result<(), VmError> {
+    if world.closing {
+        return Err(VmError::Unknown);
+    }
+    if world.migration.blocks_operations() || world.memory_busy || world.active_runs != 0 {
+        return Err(VmError::Busy);
+    }
+    Ok(())
+}
+
+fn vcpu_run_waiters(world: &World) -> Vec<Arc<WaitQueue>> {
+    world
+        .vcpus
+        .iter()
+        .map(|slot| Arc::clone(&slot.run_wait))
+        .collect()
+}
+
+fn wake_waiters(waiters: Vec<Arc<WaitQueue>>) {
+    for waiter in waiters {
+        waiter.wake_all();
+    }
+}
+
 fn with_world_memory<R>(
     id: u64,
     caps: &HwCaps,
@@ -1245,12 +1300,7 @@ fn with_world_memory<R>(
     let existing = {
         let mut worlds = WORLDS.lock();
         let world = worlds.get_mut(&id).ok_or(VmError::Unknown)?;
-        if world.closing {
-            return Err(VmError::Unknown);
-        }
-        if world.memory_busy || world.active_runs != 0 {
-            return Err(VmError::Busy);
-        }
+        ensure_mutable(world)?;
         world.memory_busy = true;
         world.memory.take()
     };
@@ -1267,6 +1317,7 @@ fn with_world_memory<R>(
     let result = mutate(&mut memory);
     let success = result.is_ok();
     let pages = memory.pages();
+    let mut wakes = Vec::new();
     let invalidate = {
         let mut worlds = WORLDS.lock();
         match worlds.get_mut(&id) {
@@ -1274,6 +1325,7 @@ fn with_world_memory<R>(
                 world.memory_busy = false;
                 world.record.mapped_pages = pages;
                 world.memory = Some(memory);
+                wakes = vcpu_run_waiters(world);
                 if success {
                     world.memory_generation = world.memory_generation.saturating_add(1);
                     // The mappings of the world changed: every vCPU of the
@@ -1291,7 +1343,9 @@ fn with_world_memory<R>(
             }
             Some(world) => {
                 world.memory_busy = false;
+                wakes = vcpu_run_waiters(world);
                 drop(worlds);
+                wake_waiters(wakes);
                 memory.destroy();
                 return Err(VmError::Unknown);
             }
@@ -1302,6 +1356,7 @@ fn with_world_memory<R>(
             }
         }
     };
+    wake_waiters(wakes);
     if invalidate && caps.invept && crate::s9vm::active_cpu_count() > 0 {
         // INVEPT is local to the issuing CPU; other CPUs observe the new
         // world epoch and invalidate before their next entry.
@@ -1314,9 +1369,15 @@ fn with_world_memory<R>(
 
 fn clear_memory_busy(id: u64) {
     let mut worlds = WORLDS.lock();
-    if let Some(world) = worlds.get_mut(&id) {
-        world.memory_busy = false;
-    }
+    let wakes = match worlds.get_mut(&id) {
+        Some(world) => {
+            world.memory_busy = false;
+            vcpu_run_waiters(world)
+        }
+        None => Vec::new(),
+    };
+    drop(worlds);
+    wake_waiters(wakes);
 }
 
 /// Maps guest memory into a world.
@@ -1526,9 +1587,7 @@ pub fn load_module(world_id: u64, caps: &HwCaps, gpa: u64, bytes: &[u8]) -> Resu
         if world.closing || world.modules.len() >= MAX_MODULES_PER_WORLD {
             return Err(VmError::Map(MapError::InvalidRange));
         }
-        if world.memory_busy || world.active_runs != 0 {
-            return Err(VmError::Busy);
-        }
+        ensure_mutable(world)?;
         world.memory_busy = true;
         world.memory.take()
     };
@@ -1547,10 +1606,14 @@ pub fn load_module(world_id: u64, caps: &HwCaps, gpa: u64, bytes: &[u8]) -> Resu
         let mut worlds = WORLDS.lock();
         if let Some(world) = worlds.get_mut(&world_id) {
             world.memory_busy = false;
+            let wakes = vcpu_run_waiters(world);
             if !world.closing {
                 world.memory = Some(memory);
+                drop(worlds);
+                wake_waiters(wakes);
             } else {
                 drop(worlds);
+                wake_waiters(wakes);
                 memory.destroy();
                 return Err(VmError::Unknown);
             }
@@ -1565,10 +1628,14 @@ pub fn load_module(world_id: u64, caps: &HwCaps, gpa: u64, bytes: &[u8]) -> Resu
         let mut worlds = WORLDS.lock();
         if let Some(world) = worlds.get_mut(&world_id) {
             world.memory_busy = false;
+            let wakes = vcpu_run_waiters(world);
             if !world.closing {
                 world.memory = Some(memory);
+                drop(worlds);
+                wake_waiters(wakes);
             } else {
                 drop(worlds);
+                wake_waiters(wakes);
                 memory.destroy();
                 return Err(VmError::Unknown);
             }
@@ -1587,8 +1654,10 @@ pub fn load_module(world_id: u64, caps: &HwCaps, gpa: u64, bytes: &[u8]) -> Resu
         return Err(VmError::Unknown);
     };
     world.memory_busy = false;
+    let wakes = vcpu_run_waiters(world);
     if world.closing {
         drop(worlds);
+        wake_waiters(wakes);
         memory.destroy();
         return Err(VmError::Unknown);
     }
@@ -1597,6 +1666,8 @@ pub fn load_module(world_id: u64, caps: &HwCaps, gpa: u64, bytes: &[u8]) -> Resu
         let pages = memory.pages();
         world.memory = Some(memory);
         world.record.mapped_pages = pages;
+        drop(worlds);
+        wake_waiters(wakes);
         return Err(VmError::Map(MapError::InvalidRange));
     }
     world.memory = Some(memory);
@@ -1613,6 +1684,7 @@ pub fn load_module(world_id: u64, caps: &HwCaps, gpa: u64, bytes: &[u8]) -> Resu
     world.modules.push(GuestModule { base: gpa, len });
     let module_count = world.modules.len();
     drop(worlds);
+    wake_waiters(wakes);
     if caps.invept && crate::s9vm::active_cpu_count() > 0 {
         unsafe {
             crate::s9vm::control::invalidate_second_level_all();
@@ -1662,6 +1734,9 @@ pub fn set_cmdline(world_id: u64, bytes: &[u8]) -> Result<usize, VmError> {
     let world = worlds.get_mut(&world_id).ok_or(VmError::Unknown)?;
     if world.closing {
         return Err(VmError::Unknown);
+    }
+    if world.migration.blocks_operations() || world.memory_busy || world.active_runs != 0 {
+        return Err(VmError::Busy);
     }
     world.cmdline = [0u8; CMDLINE_MAX];
     world.cmdline[..bytes.len()].copy_from_slice(bytes);
@@ -1964,7 +2039,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps, resume: bool) -> Result<bool, RunEr
         let mut worlds = WORLDS.lock();
         let world = vcpu_world_mut(&mut worlds, vcpu_id).ok_or(RunError::UnknownVcpu)?;
         let machine_busy = world.runtime.lock().machine_checked_out;
-        if world.memory_busy || world.iommu_busy || machine_busy {
+        if world.memory_busy || world.iommu_busy || machine_busy || world.migration.blocks_run() {
             return if resume { Ok(true) } else { Err(RunError::Busy) };
         }
         let memory = world.memory.as_ref().ok_or(RunError::NoMemory)?;
@@ -2903,7 +2978,11 @@ pub fn take_machine(world_id: u64) -> Option<Machine> {
     let worlds = WORLDS.lock();
     let world = worlds.get(&world_id)?;
     let mut runtime = world.runtime.lock();
-    if world.closing || world.active_runs != 0 || runtime.machine_checked_out {
+    if world.closing
+        || world.active_runs != 0
+        || runtime.machine_checked_out
+        || world.migration.blocks_operations()
+    {
         return None;
     }
     runtime.machine_checked_out = true;
@@ -2956,7 +3035,7 @@ pub fn write_boot_info(world_id: u64, gpa: u64) -> Result<(), VmError> {
     if world.closing {
         return Err(VmError::Unknown);
     }
-    if world.memory_busy || world.active_runs != 0 {
+    if world.migration.blocks_operations() || world.memory_busy || world.active_runs != 0 {
         return Err(VmError::Busy);
     }
     let memory = world
@@ -3235,7 +3314,7 @@ pub fn load_disk(world_id: u64, bytes: &[u8]) -> Result<u64, DiskError> {
     let runtime = {
         let worlds = WORLDS.lock();
         let world = worlds.get(&world_id).ok_or(DiskError::Unknown)?;
-        if world.closing {
+        if world.closing || world.migration.blocks_operations() {
             return Err(DiskError::Unknown);
         }
         Arc::clone(&world.runtime)
@@ -3348,7 +3427,7 @@ pub fn write_boot_params(world_id: u64, gpa: u64) -> Result<(), VmError> {
     if world.closing {
         return Err(VmError::Unknown);
     }
-    if world.memory_busy || world.active_runs != 0 {
+    if world.migration.blocks_operations() || world.memory_busy || world.active_runs != 0 {
         return Err(VmError::Busy);
     }
     let memory = world
@@ -3814,10 +3893,15 @@ impl Drop for IommuBusyGuard {
             release_host_iommu_domain_entry(self.world_id, device, &domain);
         }
         let mut worlds = WORLDS.lock();
-        if let Some(world) = worlds.get_mut(&self.world_id) {
+        let wakes = if let Some(world) = worlds.get_mut(&self.world_id) {
             world.iommu_busy = false;
             world.memory_busy = false;
-        }
+            vcpu_run_waiters(world)
+        } else {
+            Vec::new()
+        };
+        drop(worlds);
+        wake_waiters(wakes);
     }
 }
 
@@ -3976,7 +4060,12 @@ pub fn iommu_set_passthrough(
     let _ops = crate::sync::lock_mutex(&IOMMU_OP_LOCK);
     let mut worlds = WORLDS.lock();
     let world = worlds.get_mut(&world_id).ok_or(IommuError::UnknownDomain)?;
-    if world.closing || world.memory_busy || world.iommu_busy || world.active_runs != 0 {
+    if world.closing
+        || world.memory_busy
+        || world.iommu_busy
+        || world.active_runs != 0
+        || world.migration.blocks_operations()
+    {
         return Err(IommuError::NotMapped);
     }
     if enable {
@@ -4576,6 +4665,9 @@ fn poll_vcpu_run(vcpu_id: u64) -> PollClaim {
     if world.paused {
         return PollClaim::NotReady { poll: false };
     }
+    if world.memory_busy || world.iommu_busy || world.migration.blocks_run() {
+        return PollClaim::NotReady { poll: false };
+    }
     if slot.auto_sched.should_auto_run() {
         slot.run_requested = false;
         slot.auto_sched.begin_run();
@@ -4699,6 +4791,41 @@ fn vcpu_task_main(world_id: u64, vcpu_id: u64) {
     cleanup_vcpu(vcpu_id);
 }
 
+/// Parks a vCPU task while a memory/IOMMU/migration operation owns the world.
+fn wait_vcpu_not_busy(vcpu_id: u64) {
+    loop {
+        let (busy, run_wait) = {
+            let mut worlds = WORLDS.lock();
+            let Some((world, index)) = locate_slot(&mut worlds, vcpu_id) else {
+                return;
+            };
+            let busy = world.memory_busy
+                || world.iommu_busy
+                || world.migration.blocks_run()
+                || world.runtime.lock().machine_checked_out;
+            (busy, Arc::clone(&world.vcpus[index].run_wait))
+        };
+        if !busy {
+            return;
+        }
+        run_wait.wait_until(|| {
+            let mut worlds = WORLDS.lock();
+            let Some((world, _)) = locate_slot(&mut worlds, vcpu_id) else {
+                return Some(());
+            };
+            let busy = world.memory_busy
+                || world.iommu_busy
+                || world.migration.blocks_run()
+                || world.runtime.lock().machine_checked_out;
+            if busy {
+                None
+            } else {
+                Some(())
+            }
+        });
+    }
+}
+
 /// Executes a `RUN` until one policy exit, one time slice at a time.
 fn execute_one_run(vcpu_id: u64) -> Result<(), RunError> {
     let mut resume = false;
@@ -4706,6 +4833,7 @@ fn execute_one_run(vcpu_id: u64) -> Result<(), RunError> {
         resume = true;
         // Unpinned, interrupts on: other tasks and TLB shootdowns get the CPU.
         crate::process::scheduler::yield_task();
+        wait_vcpu_not_busy(vcpu_id);
     }
     Ok(())
 }
@@ -4807,6 +4935,9 @@ pub fn request_run_async(vcpu_id: u64) -> Result<(), RunError> {
         if world.paused {
             return Err(RunError::Paused);
         }
+        if world.migration.blocks_run() {
+            return Err(RunError::Busy);
+        }
         let slot = &mut world.vcpus[index];
         if slot.shutdown || slot.task.is_none() {
             return Err(RunError::UnknownVcpu);
@@ -4901,6 +5032,9 @@ fn request_run_inner(vcpu_id: u64, timeout_ns: Option<u64>) -> Result<(), RunErr
         }
         if world.paused {
             return Err(RunError::Paused);
+        }
+        if world.migration.blocks_run() {
+            return Err(RunError::Busy);
         }
         let slot = &mut world.vcpus[index];
         if slot.shutdown || slot.task.is_none() {
@@ -5244,6 +5378,9 @@ pub fn resume(world_id: u64) -> Result<(), VmError> {
         if world.closing {
             return Err(VmError::Unknown);
         }
+        if world.migration.blocks_lifecycle() || world.migration.is_in_doubt() {
+            return Err(VmError::Busy);
+        }
         world.paused = false;
         world.control.fetch_and(!WORLD_PAUSED, Ordering::Release);
         world.record.state = strat9_abi::vmm::state::RUNNING;
@@ -5399,9 +5536,15 @@ pub fn export_snapshot(world_id: u64) -> Option<Vec<u8>> {
         || world.active_runs != 0
         || world.memory_busy
         || world.iommu_busy
+        || world.migration.blocks_operations()
     {
         return None;
     }
+    encode_world_snapshot(world)
+}
+
+/// Encodes a quiescent world without checking the migration phase.
+fn encode_world_snapshot(world: &World) -> Option<Vec<u8>> {
     let mut snapshot = WorldSnapshot::new();
     snapshot.name = world.record.name_slice().to_vec();
     snapshot.silo_id = world.record.silo_id;
@@ -5484,6 +5627,16 @@ pub fn restore_snapshot(world_id: u64, bytes: &[u8]) -> Result<u32, SnapshotRest
     let world = worlds
         .get_mut(&world_id)
         .ok_or(SnapshotRestoreError::UnknownWorld)?;
+    if world.migration.blocks_operations() {
+        return Err(SnapshotRestoreError::NotStopped);
+    }
+    restore_world_snapshot(world, &snapshot)
+}
+
+fn restore_world_snapshot(
+    world: &mut World,
+    snapshot: &WorldSnapshot,
+) -> Result<u32, SnapshotRestoreError> {
     if world.closing
         || world.active_runs != 0
         || world.memory_busy
@@ -5595,6 +5748,456 @@ pub fn restore_snapshot(world_id: u64, bytes: &[u8]) -> Result<u32, SnapshotRest
     world.cmdline_len = cmdline_len;
     world.refresh_smp();
     Ok(snapshot.vcpus.len() as u32)
+}
+
+const _: () = assert!(VMM_MIGRATION_MAX_CHUNK == migrate::MAX_CHUNK as u64);
+
+/// Cold migration control error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MigrationControlError {
+    Unknown,
+    Busy,
+    InvalidArgument,
+    InvalidState,
+    Unsupported,
+    Timeout,
+    Restore,
+}
+
+fn find_migration_world(worlds: &mut WorldMap, session: u64) -> Option<&mut World> {
+    if session == 0 {
+        return None;
+    }
+    worlds
+        .values_mut()
+        .map(Box::as_mut)
+        .find(|world| world.migration_session == session)
+}
+
+fn phase_code(phase: MigrationPhase) -> u32 {
+    match phase {
+        MigrationPhase::None => 0,
+        MigrationPhase::Source(SourcePhase::Idle) => migration_phase::SOURCE_IDLE,
+        MigrationPhase::Source(SourcePhase::Tracking) => migration_phase::SOURCE_TRACKING,
+        MigrationPhase::Source(SourcePhase::Round) => migration_phase::SOURCE_ROUND,
+        MigrationPhase::Source(SourcePhase::Frozen) => migration_phase::SOURCE_FROZEN,
+        MigrationPhase::Source(SourcePhase::Sent) => migration_phase::SOURCE_SENT,
+        MigrationPhase::Source(SourcePhase::InDoubt) => migration_phase::SOURCE_IN_DOUBT,
+        MigrationPhase::Source(SourcePhase::Released) => migration_phase::SOURCE_RELEASED,
+        MigrationPhase::Target(TargetPhase::Reserved) => migration_phase::TARGET_RESERVED,
+        MigrationPhase::Target(TargetPhase::Receiving) => migration_phase::TARGET_RECEIVING,
+        MigrationPhase::Target(TargetPhase::Validated) => migration_phase::TARGET_VALIDATED,
+        MigrationPhase::Target(TargetPhase::Committed) => migration_phase::TARGET_COMMITTED,
+        MigrationPhase::Target(TargetPhase::Runnable) => migration_phase::TARGET_RUNNABLE,
+        MigrationPhase::Target(TargetPhase::Aborted) => migration_phase::TARGET_ABORTED,
+    }
+}
+
+fn reset_source_session(world: &mut World) -> Vec<Arc<WaitQueue>> {
+    world.migration = MigrationPhase::None;
+    world.migration_session = 0;
+    world.migration_buffer = Vec::new();
+    world.migration_pins.clear();
+    world.migration_transferred = 0;
+    world.migration_checksum = 0;
+    if world.paused {
+        world.paused = false;
+        world.record.state = strat9_abi::vmm::state::RUNNING;
+    }
+    world
+        .control
+        .fetch_and(!(WORLD_PAUSED | WORLD_MIGRATING), Ordering::Release);
+    vcpu_run_waiters(world)
+}
+
+/// Opens a cold local migration session and returns its identifier.
+pub fn migration_open(world_id: u64, direction: u32) -> Result<u64, MigrationControlError> {
+    if direction != migration_direction::SOURCE && direction != migration_direction::TARGET {
+        return Err(MigrationControlError::InvalidArgument);
+    }
+    let mut worlds = WORLDS.lock();
+    let world = worlds.get_mut(&world_id).ok_or(MigrationControlError::Unknown)?;
+    if world.closing {
+        return Err(MigrationControlError::Unknown);
+    }
+    if world.iommu.passthrough_count() > 0
+        || world.iommu.device_count() > 0
+        || !world.iommu_devices.is_empty()
+    {
+        return Err(MigrationControlError::Unsupported);
+    }
+    match world.migration {
+        MigrationPhase::None | MigrationPhase::Target(TargetPhase::Aborted) => {}
+        _ => return Err(MigrationControlError::Busy),
+    }
+    if direction == migration_direction::TARGET {
+        if world.memory_busy
+            || world.iommu_busy
+            || world.active_runs != 0
+            || world.runtime.lock().machine_checked_out
+        {
+            return Err(MigrationControlError::Busy);
+        }
+    }
+    let session = NEXT_MIGRATION_SESSION.fetch_add(1, Ordering::AcqRel).max(1);
+    world.migration_session = session;
+    world.migration = if direction == migration_direction::SOURCE {
+        MigrationPhase::Source(
+            SourcePhase::Idle
+                .transition(SourcePhase::Tracking)
+                .map_err(|_| MigrationControlError::InvalidState)?,
+        )
+    } else {
+        MigrationPhase::Target(TargetPhase::Reserved)
+    };
+    world.migration_buffer.clear();
+    world.migration_pins.clear();
+    world.migration_transferred = 0;
+    world.migration_checksum = 0;
+    world.control.fetch_or(WORLD_MIGRATING, Ordering::Release);
+    let wakes = vcpu_run_waiters(world);
+    drop(worlds);
+    wake_waiters(wakes);
+    Ok(session)
+}
+
+fn source_finish_abort(world: &mut World) -> Vec<Arc<WaitQueue>> {
+    reset_source_session(world)
+}
+
+/// Executes a migration control command.
+pub fn migration_ctl(
+    session: u64,
+    request: &VmmMigrationCtl,
+) -> Result<(), MigrationControlError> {
+    if request.abi_version != VMM_MIGRATION_VERSION
+        || request.command == 0
+        || request.command > 6
+    {
+        return Err(MigrationControlError::InvalidArgument);
+    }
+    match request.command {
+        migration_ctl::FREEZE => migration_freeze(session),
+        migration_ctl::VALIDATE => migration_validate(session),
+        migration_ctl::COMMIT => migration_commit(session),
+        migration_ctl::ACTIVATE => migration_activate(session),
+        migration_ctl::ABORT => migration_abort(session),
+        migration_ctl::RELEASE => migration_release(session),
+        _ => Err(MigrationControlError::InvalidArgument),
+    }
+}
+
+fn migration_freeze(session: u64) -> Result<(), MigrationControlError> {
+    let (wakes, budget) = {
+        let mut worlds = WORLDS.lock();
+        let world = find_migration_world(&mut worlds, session)
+            .ok_or(MigrationControlError::Unknown)?;
+        if world.closing {
+            return Err(MigrationControlError::Unknown);
+        }
+        let next = match world.migration {
+            MigrationPhase::Source(phase) => phase
+                .transition(SourcePhase::Frozen)
+                .map_err(|_| MigrationControlError::InvalidState)?,
+            _ => return Err(MigrationControlError::InvalidState),
+        };
+        world.migration = MigrationPhase::Source(next);
+        world.paused = true;
+        world.control.fetch_or(WORLD_PAUSED | WORLD_MIGRATING, Ordering::Release);
+        world.record.state = strat9_abi::vmm::state::PAUSED;
+        (vcpu_run_waiters(world), ticks())
+    };
+    wake_waiters(wakes);
+    let deadline = budget.saturating_add(1_000_000_000 / crate::arch::timer::NS_PER_TICK);
+    loop {
+        let quiescent = {
+            let worlds = WORLDS.lock();
+            let Some(world) = worlds.values().find(|w| w.migration_session == session) else {
+                return Err(MigrationControlError::Unknown);
+            };
+            !world.memory_busy
+                && !world.iommu_busy
+                && world.active_runs == 0
+                && !world.runtime.lock().machine_checked_out
+        };
+        if quiescent {
+            break;
+        }
+        if ticks() >= deadline {
+            let mut worlds = WORLDS.lock();
+            if let Some(world) = find_migration_world(&mut worlds, session) {
+                let wakes = source_finish_abort(world);
+                drop(worlds);
+                wake_waiters(wakes);
+            }
+            return Err(MigrationControlError::Timeout);
+        }
+        sleep_current_task_ticks(1);
+    }
+    let mut worlds = WORLDS.lock();
+    let world = find_migration_world(&mut worlds, session)
+        .ok_or(MigrationControlError::Unknown)?;
+    if world.migration != MigrationPhase::Source(SourcePhase::Frozen) {
+        return Err(MigrationControlError::InvalidState);
+    }
+    world.migration_pins.clear();
+    if let Some(memory) = world.memory.as_ref() {
+        let regions: Vec<(u64, u64)> = memory
+            .map
+            .regions()
+            .map(|region| (region.gpa, region.len))
+            .collect();
+        for (gpa, len) in regions {
+            world
+                .migration_pins
+                .pin(gpa, len)
+                .map_err(|_| MigrationControlError::InvalidState)?;
+        }
+    }
+    let bytes = encode_world_snapshot(world).ok_or(MigrationControlError::InvalidState)?;
+    if bytes.len() as u64 > VMM_SNAPSHOT_MAX_BYTES {
+        let wakes = source_finish_abort(world);
+        drop(worlds);
+        wake_waiters(wakes);
+        return Err(MigrationControlError::InvalidArgument);
+    }
+    world.migration_checksum = crate::s9vm::snapshot::fnv1a(&bytes);
+    world.migration_transferred = 0;
+    world.migration_buffer = bytes;
+    Ok(())
+}
+
+fn migration_validate(session: u64) -> Result<(), MigrationControlError> {
+    let mut worlds = WORLDS.lock();
+    let world = find_migration_world(&mut worlds, session)
+        .ok_or(MigrationControlError::Unknown)?;
+    let next = match world.migration {
+        MigrationPhase::Target(TargetPhase::Receiving) => TargetPhase::Receiving
+            .transition(TargetPhase::Validated)
+            .map_err(|_| MigrationControlError::InvalidState)?,
+        _ => return Err(MigrationControlError::InvalidState),
+    };
+    if world.migration_buffer.is_empty()
+        || world.migration_buffer.len() as u64 > VMM_SNAPSHOT_MAX_BYTES
+        || WorldSnapshot::decode(&world.migration_buffer).is_err()
+    {
+        world.migration = MigrationPhase::Target(
+            TargetPhase::Receiving
+                .abort()
+                .map_err(|_| MigrationControlError::InvalidState)?,
+        );
+        world.migration_buffer.clear();
+        world.migration_pins.clear();
+        world.control.fetch_and(!WORLD_MIGRATING, Ordering::Release);
+        return Err(MigrationControlError::InvalidArgument);
+    }
+    world.migration = MigrationPhase::Target(next);
+    Ok(())
+}
+
+fn migration_commit(session: u64) -> Result<(), MigrationControlError> {
+    let mut wakes = Vec::new();
+    {
+        let mut worlds = WORLDS.lock();
+        let world = find_migration_world(&mut worlds, session)
+            .ok_or(MigrationControlError::Unknown)?;
+        if matches!(world.migration, MigrationPhase::Source(SourcePhase::Sent)) {
+            let next = SourcePhase::Sent
+                .transition(SourcePhase::InDoubt)
+                .map_err(|_| MigrationControlError::InvalidState)?;
+            world.migration = MigrationPhase::Source(next);
+            world.migration_buffer.clear();
+            world.migration_pins.clear();
+            world.paused = true;
+            world.control.fetch_or(WORLD_PAUSED | WORLD_MIGRATING, Ordering::Release);
+            world.record.state = strat9_abi::vmm::state::PAUSED;
+            return Ok(());
+        }
+        if world.migration != MigrationPhase::Target(TargetPhase::Validated) {
+            return Err(MigrationControlError::InvalidState);
+        }
+        let snapshot =
+            WorldSnapshot::decode(&world.migration_buffer).map_err(|_| MigrationControlError::Restore)?;
+        let committed = TargetPhase::Validated
+            .transition(TargetPhase::Committed)
+            .map_err(|_| MigrationControlError::InvalidState)?;
+        world.migration = MigrationPhase::Target(committed);
+        if restore_world_snapshot(world, &snapshot).is_err() {
+            let aborted = TargetPhase::Committed
+                .abort()
+                .unwrap_or(TargetPhase::Aborted);
+            world.migration = MigrationPhase::Target(aborted);
+            world.migration_buffer.clear();
+            world.migration_pins.clear();
+            world.control.fetch_and(!WORLD_MIGRATING, Ordering::Release);
+            return Err(MigrationControlError::Restore);
+        }
+        world.migration_buffer.clear();
+        world.migration_pins.clear();
+        wakes = vcpu_run_waiters(world);
+    }
+    wake_waiters(wakes);
+    Ok(())
+}
+
+fn migration_activate(session: u64) -> Result<(), MigrationControlError> {
+    let mut worlds = WORLDS.lock();
+    let world = find_migration_world(&mut worlds, session)
+        .ok_or(MigrationControlError::Unknown)?;
+    let next = match world.migration {
+        MigrationPhase::Target(TargetPhase::Committed) => TargetPhase::Committed
+            .transition(TargetPhase::Runnable)
+            .map_err(|_| MigrationControlError::InvalidState)?,
+        _ => return Err(MigrationControlError::InvalidState),
+    };
+    world.migration = MigrationPhase::Target(next);
+    world.migration_buffer.clear();
+    world.migration_pins.clear();
+    world.control.fetch_and(!WORLD_MIGRATING, Ordering::Release);
+    let wakes = vcpu_run_waiters(world);
+    drop(worlds);
+    wake_waiters(wakes);
+    Ok(())
+}
+
+fn migration_abort(session: u64) -> Result<(), MigrationControlError> {
+    let wakes;
+    {
+        let mut worlds = WORLDS.lock();
+        let world = find_migration_world(&mut worlds, session)
+            .ok_or(MigrationControlError::Unknown)?;
+        match world.migration {
+            MigrationPhase::Source(phase) => {
+                phase
+                    .abort()
+                    .map_err(|_| MigrationControlError::InvalidState)?;
+                wakes = source_finish_abort(world);
+            }
+            MigrationPhase::Target(phase) => {
+                let aborted = phase
+                    .abort()
+                    .map_err(|_| MigrationControlError::InvalidState)?;
+                world.migration = MigrationPhase::Target(aborted);
+                world.migration_buffer.clear();
+                world.migration_pins.clear();
+                world.control.fetch_and(!WORLD_MIGRATING, Ordering::Release);
+                wakes = vcpu_run_waiters(world);
+            }
+            MigrationPhase::None => return Err(MigrationControlError::InvalidState),
+        }
+    }
+    wake_waiters(wakes);
+    Ok(())
+}
+
+fn migration_release(session: u64) -> Result<(), MigrationControlError> {
+    let wakes;
+    {
+        let mut worlds = WORLDS.lock();
+        let world = find_migration_world(&mut worlds, session)
+            .ok_or(MigrationControlError::Unknown)?;
+        match world.migration {
+            MigrationPhase::Source(SourcePhase::Sent) => {
+                SourcePhase::Sent
+                    .transition(SourcePhase::Released)
+                    .map_err(|_| MigrationControlError::InvalidState)?;
+                wakes = source_finish_abort(world);
+            }
+            _ => return Err(MigrationControlError::InvalidState),
+        }
+    }
+    wake_waiters(wakes);
+    Ok(())
+}
+
+/// Reads the next chunk of the source migration stream.
+pub fn migration_read(session: u64, out: &mut [u8]) -> Result<usize, MigrationControlError> {
+    migrate::validate_chunk(out.len()).map_err(|_| MigrationControlError::InvalidArgument)?;
+    let mut worlds = WORLDS.lock();
+    let world = find_migration_world(&mut worlds, session)
+        .ok_or(MigrationControlError::Unknown)?;
+    let phase = match world.migration {
+        MigrationPhase::Source(phase) => phase,
+        _ => return Err(MigrationControlError::InvalidState),
+    };
+    if !matches!(phase, SourcePhase::Frozen | SourcePhase::Sent) {
+        return Err(MigrationControlError::InvalidState);
+    }
+    let total = world.migration_buffer.len() as u64;
+    let done = world.migration_transferred.min(total);
+    if done >= total {
+        return Ok(0);
+    }
+    let count = core::cmp::min(out.len() as u64, total - done) as usize;
+    let start = done as usize;
+    out[..count].copy_from_slice(&world.migration_buffer[start..start + count]);
+    world.migration_transferred += count as u64;
+    if world.migration_transferred >= total && phase == SourcePhase::Frozen {
+        world.migration = MigrationPhase::Source(
+            SourcePhase::Frozen
+                .transition(SourcePhase::Sent)
+                .map_err(|_| MigrationControlError::InvalidState)?,
+        );
+    }
+    Ok(count)
+}
+
+/// Appends a chunk to the target migration stream.
+pub fn migration_write(session: u64, data: &[u8]) -> Result<(), MigrationControlError> {
+    migrate::validate_chunk(data.len()).map_err(|_| MigrationControlError::InvalidArgument)?;
+    let mut worlds = WORLDS.lock();
+    let world = find_migration_world(&mut worlds, session)
+        .ok_or(MigrationControlError::Unknown)?;
+    let phase = match world.migration {
+        MigrationPhase::Target(phase) => phase,
+        _ => return Err(MigrationControlError::InvalidState),
+    };
+    if !matches!(phase, TargetPhase::Reserved | TargetPhase::Receiving) {
+        return Err(MigrationControlError::InvalidState);
+    }
+    let new_len = world
+        .migration_buffer
+        .len()
+        .checked_add(data.len())
+        .ok_or(MigrationControlError::InvalidArgument)?;
+    if new_len as u64 > VMM_SNAPSHOT_MAX_BYTES {
+        return Err(MigrationControlError::InvalidArgument);
+    }
+    if phase == TargetPhase::Reserved {
+        world.migration = MigrationPhase::Target(
+            TargetPhase::Reserved
+                .transition(TargetPhase::Receiving)
+                .map_err(|_| MigrationControlError::InvalidState)?,
+        );
+    }
+    world.migration_buffer.extend_from_slice(data);
+    world.migration_transferred += data.len() as u64;
+    Ok(())
+}
+
+/// Returns the status of a migration session.
+pub fn migration_status(session: u64) -> Result<VmmMigrationStatus, MigrationControlError> {
+    let worlds = WORLDS.lock();
+    let world = worlds
+        .values()
+        .find(|world| world.migration_session == session)
+        .ok_or(MigrationControlError::Unknown)?;
+    let direction = match world.migration {
+        MigrationPhase::Source(_) => migration_direction::SOURCE,
+        MigrationPhase::Target(_) => migration_direction::TARGET,
+        MigrationPhase::None => return Err(MigrationControlError::InvalidState),
+    };
+    Ok(VmmMigrationStatus {
+        abi_version: VMM_MIGRATION_VERSION,
+        direction,
+        phase: phase_code(world.migration),
+        flags: 0,
+        session_id: session,
+        total_bytes: world.migration_buffer.len() as u64,
+        transferred_bytes: world.migration_transferred,
+        checksum: world.migration_checksum,
+        reserved: 0,
+    })
 }
 
 /// Frees all entries (tests and kernel shutdown).

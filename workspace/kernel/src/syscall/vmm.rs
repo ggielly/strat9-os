@@ -53,12 +53,12 @@ use crate::{
 };
 use alloc::{vec, vec::Vec};
 use strat9_abi::vmm::{
-    iommu_flags, iommu_passthrough_flags, state, vcpu_flags, VmmApicvInfo, VmmCpuidPolicy,
-    VmmImageInfo, VmmInfo, VmmIommuMap, VmmIommuPassthrough, VmmRegs,
-    VmmVcpuInfo, VmmWorldEntry, VmmWorldStats, VMM_ABI_VERSION, VMM_CMDLINE_MAX,
-    VMM_DISK_MAX_BYTES, VMM_DISK_SECTOR_SIZE, VMM_IOMMU_MAX_MAP_BYTES, VMM_LIST_MAX,
-    VMM_MODULE_MAX_BYTES, VMM_NAME_MAX, VMM_SNAPSHOT_FORMAT_VERSION, VMM_SNAPSHOT_MAX_BYTES,
-    VMM_VCPU_LIST_MAX,
+    iommu_flags, iommu_passthrough_flags, migration_ctl, state, vcpu_flags, VmmApicvInfo,
+    VmmCpuidPolicy, VmmImageInfo, VmmInfo, VmmIommuMap, VmmIommuPassthrough,
+    VmmMigrationCtl, VmmRegs, VmmVcpuInfo, VmmWorldEntry, VmmWorldStats, VMM_ABI_VERSION,
+    VMM_CMDLINE_MAX, VMM_DISK_MAX_BYTES, VMM_DISK_SECTOR_SIZE, VMM_IOMMU_MAX_MAP_BYTES,
+    VMM_LIST_MAX, VMM_MIGRATION_MAX_CHUNK, VMM_MODULE_MAX_BYTES, VMM_NAME_MAX,
+    VMM_SNAPSHOT_FORMAT_VERSION, VMM_SNAPSHOT_MAX_BYTES, VMM_VCPU_LIST_MAX,
 };
 
 /// Maximum size of a structure read from user space.
@@ -1533,6 +1533,124 @@ pub fn sys_vmm_apicv_info(vcpu_handle: u64, out_ptr: u64) -> Result<u64, Syscall
     let out = UserSliceWrite::new(out_ptr, core::mem::size_of::<VmmApicvInfo>())?;
     write_struct_to(&out, 0, &info)?;
     Ok(0)
+}
+
+/// Rights of a migration session capability: delegated read/write.
+const MIGRATION_OWNER: CapPermissions = CapPermissions {
+read: true,
+write: true,
+execute: false,
+grant: true,
+revoke: true,
+};
+
+fn migration_session(handle: u64, required: CapPermissions) -> Result<u64, SyscallError> {
+drain_pending_destruction();
+resolve_handle(handle, ResourceType::VmmMigration, required)
+}
+
+fn map_migration_error(error: vm::MigrationControlError) -> SyscallError {
+match error {
+vm::MigrationControlError::Unknown => SyscallError::NotFound,
+vm::MigrationControlError::Busy => SyscallError::Busy,
+vm::MigrationControlError::InvalidArgument => SyscallError::InvalidArgument,
+vm::MigrationControlError::InvalidState => SyscallError::Again,
+vm::MigrationControlError::Unsupported => SyscallError::NotSupported,
+vm::MigrationControlError::Timeout => SyscallError::TimedOut,
+vm::MigrationControlError::Restore => SyscallError::IoError,
+}
+}
+
+/// SYS_VMM_MIG_OPEN (605): opens a cold local migration session.
+pub fn sys_vmm_mig_open(vmm_handle: u64, direction: u64) -> Result<u64, SyscallError> {
+let required = CapPermissions {
+write: true,
+..CapPermissions::none()
+};
+let world = vmm_world(vmm_handle, required)?;
+let direction = u32::try_from(direction).map_err(|_| SyscallError::InvalidArgument)?;
+let session = vm::migration_open(world, direction).map_err(map_migration_error)?;
+match install_handle(ResourceType::VmmMigration, session, MIGRATION_OWNER) {
+Ok(handle) => Ok(handle),
+Err(error) => {
+let abort = VmmMigrationCtl {
+abi_version: strat9_abi::vmm::VMM_MIGRATION_VERSION,
+command: migration_ctl::ABORT,
+arg: 0,
+};
+let _ = vm::migration_ctl(session, &abort);
+Err(error)
+}
+}
+}
+
+/// SYS_VMM_MIG_CTL (606): advances or aborts a migration session.
+pub fn sys_vmm_mig_ctl(mig_handle: u64, req_ptr: u64) -> Result<u64, SyscallError> {
+let required = CapPermissions {
+write: true,
+..CapPermissions::none()
+};
+let session = migration_session(mig_handle, required)?;
+let request: VmmMigrationCtl = read_struct(req_ptr)?;
+vm::migration_ctl(session, &request).map_err(map_migration_error)?;
+Ok(0)
+}
+
+/// SYS_VMM_MIG_READ (607): reads the next source stream chunk.
+pub fn sys_vmm_mig_read(mig_handle: u64, buf_ptr: u64, len: u64) -> Result<u64, SyscallError> {
+let required = CapPermissions {
+read: true,
+..CapPermissions::none()
+};
+let session = migration_session(mig_handle, required)?;
+if buf_ptr == 0 || len == 0 || len > VMM_MIGRATION_MAX_CHUNK {
+return Err(SyscallError::InvalidArgument);
+}
+let mut buffer = alloc::vec![0u8; len as usize];
+let count = vm::migration_read(session, &mut buffer).map_err(map_migration_error)?;
+if count == 0 {
+return Ok(0);
+}
+let out = UserSliceWrite::new(buf_ptr, count)?;
+if out.copy_from(&buffer[..count]) != count {
+return Err(SyscallError::Fault);
+}
+Ok(count as u64)
+}
+
+/// SYS_VMM_MIG_WRITE (608): appends a chunk to the target stream.
+pub fn sys_vmm_mig_write(mig_handle: u64, buf_ptr: u64, len: u64) -> Result<u64, SyscallError> {
+let required = CapPermissions {
+write: true,
+..CapPermissions::none()
+};
+let session = migration_session(mig_handle, required)?;
+if buf_ptr == 0 || len == 0 || len > VMM_MIGRATION_MAX_CHUNK {
+return Err(SyscallError::InvalidArgument);
+}
+let mut buffer = alloc::vec![0u8; len as usize];
+let input = UserSliceRead::new(buf_ptr, len as usize)?;
+if input.copy_to(&mut buffer) != len as usize {
+return Err(SyscallError::Fault);
+}
+vm::migration_write(session, &buffer).map_err(map_migration_error)?;
+Ok(0)
+}
+
+/// SYS_VMM_MIG_STATUS (609): reads the status of a migration session.
+pub fn sys_vmm_mig_status(mig_handle: u64, out_ptr: u64) -> Result<u64, SyscallError> {
+let required = CapPermissions {
+read: true,
+..CapPermissions::none()
+};
+let session = migration_session(mig_handle, required)?;
+let status = vm::migration_status(session).map_err(map_migration_error)?;
+if out_ptr == 0 {
+return Err(SyscallError::Fault);
+}
+let out = UserSliceWrite::new(out_ptr, core::mem::size_of::<strat9_abi::vmm::VmmMigrationStatus>())?;
+write_struct_to(&out, 0, &status)?;
+Ok(0)
 }
 
 fn map_vm_error(error: VmError) -> SyscallError {
