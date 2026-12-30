@@ -44,6 +44,10 @@ const SLP_TYP_S5: u16 = 5 << 10;
 /// `SYS_REBOOT` handler.
 pub fn sys_reboot(how: u64) -> Result<u64, SyscallError> {
     require_silo_admin()?;
+    // Release persistent display buffers and their module quotas before
+    // tearing the platform down.
+    crate::hardware::video::framebuffer::shutdown();
+    crate::hardware::virtio::gpu::shutdown();
     match how {
         REBOOT_CMD_REBOOT => reboot(),
         REBOOT_CMD_POWEROFF => poweroff(),

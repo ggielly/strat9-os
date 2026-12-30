@@ -264,6 +264,21 @@ struct OwnedBuffer {
     order: u8,
 }
 
+impl OwnedBuffer {
+    fn quota_bytes(&self) -> usize {
+        1usize << (self.order as usize + 12)
+    }
+}
+
+impl Drop for OwnedBuffer {
+    fn drop(&mut self) {
+        crate::sync::with_irqs_disabled(|token| {
+            memory::free_phys_contiguous(token, self.frame, self.order);
+        });
+        crate::hardware::module::release_dma("framebuffer", self.quota_bytes());
+    }
+}
+
 /// Main framebuffer structure
 pub struct Framebuffer {
     info: FramebufferInfo,
@@ -365,7 +380,7 @@ fn install(fb: Framebuffer, info: FramebufferInfo) {
     // Drop the lock before returning buffers to the allocator: the old
     // framebuffer is already unreachable, and rendering holds the lock for
     // the whole present, so no in-flight I/O can still reference it.
-    if let Some(previous) = previous {
+    if let Some(mut previous) = previous {
         previous.release_owned_buffers();
     }
 }
@@ -503,18 +518,17 @@ impl Framebuffer {
         }
     }
 
-    /// Returns the buffers owned by this instance to the allocator.
-    fn release_owned_buffers(&self) {
-        if let Some(db) = self.double_buffer.as_ref() {
-            if self.zero_copy_backing {
-                if let Some(gpu) = gpu::get_gpu() {
-                    gpu.detach_external_backing();
-                }
+    /// Returns the buffers owned by this instance to the allocator and
+    /// releases their module quota.
+    fn release_owned_buffers(&mut self) {
+        if self.zero_copy_backing && self.double_buffer.is_some() {
+            if let Some(gpu) = gpu::get_gpu() {
+                gpu.detach_external_backing();
             }
-            crate::sync::with_irqs_disabled(|token| {
-                memory::free_phys_contiguous(token, db.frame, db.order);
-            });
         }
+        self.double_buffer = None;
+        self.retired_buffers.clear();
+        self.zero_copy_backing = false;
     }
 
     /// Initialize framebuffer with the bootloader-provided buffer.
@@ -628,7 +642,7 @@ impl Framebuffer {
             memory::allocate_phys_contiguous(token, db_order)
         })
         .map_err(|_| "Failed to allocate double buffer")?;
-        if !crate::hardware::module::charge_dma("framebuffer", db_size) {
+        if !crate::hardware::module::charge_dma("framebuffer", 1usize << (db_order as usize + 12)) {
             crate::sync::with_irqs_disabled(|token| {
                 memory::free_phys_contiguous(token, db_frame, db_order);
             });
@@ -823,7 +837,7 @@ impl Framebuffer {
                     memory::allocate_phys_contiguous(token, db_order)
                 })
                 .map_err(|_| "out of memory")?;
-            if !crate::hardware::module::charge_dma("framebuffer", db_size) {
+            if !crate::hardware::module::charge_dma("framebuffer", 1usize << (db_order as usize + 12)) {
                 crate::sync::with_irqs_disabled(|token| {
                     memory::free_phys_contiguous(token, frame, db_order);
                 });
@@ -849,7 +863,7 @@ impl Framebuffer {
             if !reused {
                 crate::sync::with_irqs_disabled(|token| {
                     memory::free_phys_contiguous(token, db_frame, db_order);
-                    crate::hardware::module::release_dma("framebuffer", db_size);
+                    crate::hardware::module::release_dma("framebuffer", 1usize << (db_order as usize + 12));
                 });
             }
             return Err(e);
@@ -867,7 +881,7 @@ impl Framebuffer {
             if !reused {
                 crate::sync::with_irqs_disabled(|token| {
                     memory::free_phys_contiguous(token, db_frame, db_order);
-                    crate::hardware::module::release_dma("framebuffer", db_size);
+                    crate::hardware::module::release_dma("framebuffer", 1usize << (db_order as usize + 12));
                 });
             }
             return Err(e);
@@ -920,21 +934,21 @@ impl Framebuffer {
         match gpu.unref_resource(old_resource_id) {
             Ok(()) => {
                 if let Some(old) = old_buffer {
-                    if fb.retired_buffers.iter().any(|b| b.order == old.order) {
-                        log::warn!(
-                            "[FB] retired buffer pool already holds order {}; leaking old buffer",
-                            old.order
-                        );
-                    } else {
-                        fb.retired_buffers.push(old);
-                    }
+                    fb.retired_buffers.push(old);
                 }
             }
-            Err(e) => log::warn!(
-                "[FB] old scanout resource {} unref failed ({}); old buffer leaked",
-                old_resource_id,
-                e
-            ),
+            Err(e) => {
+                log::warn!(
+                    "[FB] old scanout resource {} unref failed ({}); old buffer leaked",
+                    old_resource_id,
+                    e
+                );
+                // The device may still DMA into this buffer: keep it allocated
+                // (and its module quota charged) instead of letting Drop free it.
+                if let Some(old) = old_buffer {
+                    core::mem::forget(old);
+                }
+            }
         }
         drop(guard);
         log::info!(
@@ -1207,6 +1221,20 @@ impl Framebuffer {
 }
 
 pub use crate::framebuffer::RgbColor;
+
+/// Release all framebuffer-owned buffers and their module quota (teardown).
+pub fn shutdown() {
+    let previous = {
+        let mut guard = FRAMEBUFFER.lock();
+        let previous = guard.take();
+        publish_info(FramebufferInfo::zero());
+        FRAMEBUFFER_INITIALIZED.store(false, Ordering::Release);
+        previous
+    };
+    if let Some(mut previous) = previous {
+        previous.release_owned_buffers();
+    }
+}
 
 /// Initialize framebuffer subsystem
 ///

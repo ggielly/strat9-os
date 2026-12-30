@@ -30,7 +30,7 @@ use crate::{
 use alloc::{sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use endian_num::Le;
-use spin::{Mutex, Once, RwLock};
+use spin::{Mutex, RwLock};
 
 const VIRTIO_RING_SIZE: usize = 64;
 const PAGE_SIZE: usize = 4096;
@@ -85,6 +85,12 @@ struct VirtioDevice {
 }
 
 struct Virtqueue {
+    desc_frame: PhysFrame,
+    avail_frame: PhysFrame,
+    used_frame: PhysFrame,
+    cmd_frame: PhysFrame,
+    payload_frame: PhysFrame,
+    resp_frame: PhysFrame,
     desc: *mut VirtqDesc,
     avail: *mut VirtqAvail,
     used: *mut VirtqUsed,
@@ -103,6 +109,22 @@ struct Virtqueue {
     resp_virt: *mut u8,
     /// Set when a command times out; the queue is never reused afterwards.
     poisoned: bool,
+}
+impl Drop for Virtqueue {
+    fn drop(&mut self) {
+        crate::sync::with_irqs_disabled(|token| {
+            memory::free_frame(token, self.desc_frame);
+            memory::free_frame(token, self.avail_frame);
+            memory::free_frame(token, self.used_frame);
+            memory::free_frame(token, self.cmd_frame);
+            memory::free_frame(token, self.resp_frame);
+            memory::free_phys_contiguous(token, self.payload_frame, VIRTQ_PAYLOAD_ORDER);
+        });
+        crate::hardware::module::release_dma(
+            "virtio_gpu",
+            1usize << (VIRTQ_PAYLOAD_ORDER as usize + 12),
+        );
+    }
 }
 
 unsafe impl Send for Virtqueue {}
@@ -1581,9 +1603,19 @@ impl Virtqueue {
             device.write_u64(VIRTIO_PCI_QUEUE_USED, used_phys);
             device.write_u16(VIRTIO_PCI_QUEUE_ENABLE, 1);
 
-            let notify_addr = device
-                .queue_notify(queue_idx)
-                .ok_or("notify offset outside MMIO window")?;
+            let notify_addr = match device.queue_notify(queue_idx) {
+                Some(addr) => addr,
+                None => {
+                    crate::sync::with_irqs_disabled(|token| {
+                        memory::free_phys_contiguous(token, payload_frame, VIRTQ_PAYLOAD_ORDER);
+                    });
+                    crate::hardware::module::release_dma(
+                        "virtio_gpu",
+                        1usize << (VIRTQ_PAYLOAD_ORDER as usize + 12),
+                    );
+                    return Err("notify offset outside MMIO window");
+                }
+            };
 
             let mut free_stack = [0u16; VIRTIO_RING_SIZE];
             for i in 0..(queue_size as usize) {
@@ -1591,6 +1623,12 @@ impl Virtqueue {
             }
 
             Ok(Self {
+                desc_frame,
+                avail_frame,
+                used_frame,
+                cmd_frame,
+                payload_frame,
+                resp_frame,
                 desc: desc_virt,
                 avail: avail_virt,
                 used: used_virt,
@@ -1632,7 +1670,7 @@ impl Virtqueue {
     }
 }
 
-static GPU_INSTANCE: Once<Arc<VirtioGpu>> = Once::new();
+static GPU_INSTANCE: Mutex<Option<Arc<VirtioGpu>>> = Mutex::new(None);
 static GPU_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 /// Performs the init operation.
@@ -1661,7 +1699,12 @@ pub fn init() {
         match unsafe { VirtioGpu::new(pci_dev) } {
             Ok(gpu) => {
                 let arc = Arc::new(gpu);
-                GPU_INSTANCE.call_once(|| arc.clone());
+                {
+                    let mut slot = GPU_INSTANCE.lock();
+                    if slot.is_none() {
+                        *slot = Some(arc.clone());
+                    }
+                }
                 GPU_INITIALIZED.store(true, Ordering::SeqCst);
 
                 let info = arc.info();
@@ -1683,7 +1726,7 @@ pub fn init() {
 
 /// Returns gpu.
 pub fn get_gpu() -> Option<Arc<VirtioGpu>> {
-    GPU_INSTANCE.get().cloned()
+    GPU_INSTANCE.lock().clone()
 }
 
 /// Returns whether available.
@@ -1691,9 +1734,17 @@ pub fn is_available() -> bool {
     GPU_INITIALIZED.load(Ordering::Relaxed)
 }
 
+/// Tear down the GPU instance: its virtqueue frames are freed and the
+/// `virtio_gpu` module quota is released.
+pub fn shutdown() {
+    let old = GPU_INSTANCE.lock().take();
+    GPU_INITIALIZED.store(false, Ordering::SeqCst);
+    drop(old);
+}
+
 /// Returns framebuffer info.
 pub fn get_framebuffer_info() -> Option<GpuInfo> {
-    GPU_INSTANCE.get().map(|gpu| gpu.info())
+    get_gpu().map(|gpu| gpu.info())
 }
 
 /// Kernel task that polls the VirtIO GPU display-change event.
