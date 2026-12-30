@@ -3,6 +3,8 @@
 Statut : actif sur `feat/s9vm-vmotion`.
 Références : relecture critique du commit 46b2d534, comparaison ESXi 9.1 (`reverse-esxi9`), QEMU VMState.
 
+État d'avancement : M0 livré (`9329064c` + `97f6d637`), M1 livré (`17ba0f5c`, `267a3391`, `d0c48031`, `5c887db8`, `0d922e25`, `7b2c3296`, `f568c23a`). Tests hôte complets et `cargo check` kernel verts. M2–M5 non commencés.
+
 ## Contraintes
 
 - Bare-metal `no_std`, pas de dépendance externe non auditée.
