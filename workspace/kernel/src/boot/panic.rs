@@ -444,6 +444,8 @@ pub fn panic_handler(info: &PanicInfo) -> ! {
             let _ = writeln!(writer, "Message: {}", info.message());
             let _ = writeln!(writer, "");
             let _ = writeln!(writer, "See serial output for full backtrace.");
+            // The console task no longer runs: present now or the text stays in the back buffer.
+            writer.request_present_input();
         } else {
             // VGA_WRITER locked : draw directly to the framebuffer.
             let title = "=== GURU MEDiTATiON :: KERNEL PANiK ===";
