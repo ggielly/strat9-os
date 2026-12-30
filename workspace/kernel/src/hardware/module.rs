@@ -29,7 +29,7 @@
 //! every driver descriptor registered at boot becomes a module with
 //! `unloadable = false`.
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::{format, string::{String, ToString}, vec::Vec};
 use spin::Mutex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +139,8 @@ pub struct ModuleRecord {
     pub hooks: Vec<fn()>,
     pub namespaces: Vec<(&'static str, u16)>,
     pub deps: Vec<&'static str>,
+    pub mem_used: u64,
+    pub mem_limit: u64,
 }
 
 static MODULES: Mutex<Vec<ModuleRecord>> = Mutex::new(Vec::new());
@@ -172,6 +174,8 @@ pub fn register_builtin(name: &'static str) -> Option<u16> {
         hooks: Vec::new(),
         namespaces: Vec::new(),
         deps: Vec::new(),
+        mem_used: 0,
+        mem_limit: 0,
     });
     Some(id)
 }
@@ -199,8 +203,37 @@ pub fn register_loadable(name: &'static str, image: &[u8]) -> Result<u16, Module
         hooks: Vec::new(),
         namespaces: Vec::new(),
         deps: Vec::new(),
+        mem_used: 0,
+        mem_limit: 0,
     });
     Ok(id)
+}
+
+/// Per-driver memory accounting (P2.2 isolation precursor). A zero limit
+/// means unlimited; `charge_memory` refuses allocations beyond the limit.
+pub fn set_memory_limit(name: &str, limit: u64) -> bool {
+    with_record(name, |m| m.mem_limit = limit).is_some()
+}
+
+pub fn charge_memory(name: &str, bytes: u64) -> bool {
+    with_record(name, |m| {
+        let next = m.mem_used.saturating_add(bytes);
+        if m.mem_limit != 0 && next > m.mem_limit {
+            false
+        } else {
+            m.mem_used = next;
+            true
+        }
+    })
+    .unwrap_or(false)
+}
+
+pub fn release_memory(name: &str, bytes: u64) -> bool {
+    with_record(name, |m| {
+        m.mem_used = m.mem_used.saturating_sub(bytes);
+        true
+    })
+    .unwrap_or(false)
 }
 
 pub fn add_namespace(name: &str, namespace: &'static str, version: u16) -> bool {
@@ -315,15 +348,21 @@ pub fn unload(name: &str) -> Result<(), ModuleError> {
 pub fn format_list() -> String {
     let modules = MODULES.lock();
     let mut out = String::new();
-    out.push_str("id\tname\tstate\trefs\tconsumed\tunloadable\n");
+    out.push_str("id\tname\tstate\trefs\tconsumed\tmem_used\tmem_limit\tunloadable\n");
     for m in modules.iter() {
         out.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             m.id,
             m.name,
             m.state.name(),
             m.refcount,
             m.consumed,
+            m.mem_used,
+            if m.mem_limit == 0 {
+                String::from("unlimited")
+            } else {
+                m.mem_limit.to_string()
+            },
             if m.unloadable { "yes" } else { "no" }
         ));
     }

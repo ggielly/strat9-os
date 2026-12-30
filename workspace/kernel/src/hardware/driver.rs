@@ -33,8 +33,8 @@
 //! `bind_all()` claims a device before invoking the driver callback.
 
 use crate::hardware::pci_client::{self, PciDevice, ProbeCriteria};
-use alloc::{string::String, vec::Vec};
-use core::sync::atomic::{AtomicU32, Ordering};
+use alloc::{string::String, sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -239,42 +239,69 @@ fn ordered(class: Option<DriverClass>) -> Vec<&'static DriverDescriptor> {
     out
 }
 
-/// Run all registered drivers of `class` in deterministic order.
-pub fn run_class(class: DriverClass) -> usize {
-    let entries = ordered(Some(class));
-    let mut count = 0;
+fn run_one(desc: &'static DriverDescriptor) {
+    PROBE_RUNS.fetch_add(1, Ordering::Relaxed);
+    if let Err(err) = (desc.probe)() {
+        PROBE_ERRORS.fetch_add(1, Ordering::Relaxed);
+        log::warn!("[driver] probe {} ({}) failed: {}", desc.name, desc.path, err);
+    }
+}
+
+fn run_entries_parallel(entries: Vec<&'static DriverDescriptor>) -> usize {
+    let count = entries.len();
+    let pending = Arc::new(AtomicUsize::new(count));
     for desc in entries {
         crate::hardware::module::register_builtin(desc.name);
-        PROBE_RUNS.fetch_add(1, Ordering::Relaxed);
-        count += 1;
-        match (desc.probe)() {
-            Ok(()) => {}
-            Err(err) => {
-                PROBE_ERRORS.fetch_add(1, Ordering::Relaxed);
-                log::warn!("[driver] probe {} ({}) failed: {}", desc.name, desc.path, err);
-            }
+        let pending_clone = pending.clone();
+        let spawned = crate::process::kthread::spawn(desc.name, move || {
+            run_one(desc);
+            pending_clone.fetch_sub(1, Ordering::AcqRel);
+        });
+        if spawned.is_err() {
+            // kthread pool unavailable: run this descriptor inline.
+            run_one(desc);
+            pending.fetch_sub(1, Ordering::AcqRel);
         }
     }
+    while pending.load(Ordering::Acquire) > 0 {
+        crate::process::kthread::yield_now();
+    }
     count
+}
+
+fn run_entries(entries: Vec<&'static DriverDescriptor>) -> usize {
+    let count = entries.len();
+    for desc in entries {
+        crate::hardware::module::register_builtin(desc.name);
+        run_one(desc);
+    }
+    count
+}
+
+/// Run all registered drivers of `class` in deterministic order. When the
+/// scheduler is live on an SMP system, independent descriptors are probed in
+/// parallel on kernel threads; otherwise the same descriptors run inline.
+pub fn run_class(class: DriverClass) -> usize {
+    let entries = ordered(Some(class));
+    if entries.len() > 1
+        && crate::arch::percpu::get_cpu_count() > 1
+        && crate::process::kthread::current_task().is_some()
+    {
+        return run_entries_parallel(entries);
+    }
+    run_entries(entries)
 }
 
 /// Run every registered driver, ordered by class then priority.
 pub fn run_all() -> usize {
     let entries = ordered(None);
-    let mut count = 0;
-    for desc in entries {
-        crate::hardware::module::register_builtin(desc.name);
-        PROBE_RUNS.fetch_add(1, Ordering::Relaxed);
-        count += 1;
-        match (desc.probe)() {
-            Ok(()) => {}
-            Err(err) => {
-                PROBE_ERRORS.fetch_add(1, Ordering::Relaxed);
-                log::warn!("[driver] probe {} ({}) failed: {}", desc.name, desc.path, err);
-            }
-        }
+    if entries.len() > 1
+        && crate::arch::percpu::get_cpu_count() > 1
+        && crate::process::kthread::current_task().is_some()
+    {
+        return run_entries_parallel(entries);
     }
-    count
+    run_entries(entries)
 }
 
 /// Central PCI bind helper: match `criteria`, claim each unclaimed device,

@@ -36,7 +36,7 @@ use alloc::{
     vec::Vec,
 };
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
 /// Maximum number of devices tracked by the kernel (matches ESXi's 4096).
@@ -357,11 +357,48 @@ impl Device {
     }
 
     /// Tear down the subtree rooted at this device: children first, then
-    /// quiesce -> detach -> remove for the parent. This is the safe DFS order
-    /// used by hotplug removal.
+    /// quiesce -> detach -> remove for the parent. When several children exist
+    /// and the scheduler is live, child subtrees are torn down in parallel on
+    /// kernel threads (ESXi `Device_IsParallelTeardown` equivalent).
     pub fn teardown(&self) -> Result<(), DeviceError> {
-        for child in self.children() {
-            child.teardown()?;
+        let children = self.children();
+        if children.len() > 1 && crate::process::kthread::current_task().is_some() {
+            let pending = Arc::new(AtomicUsize::new(children.len()));
+            let first_error = Arc::new(Mutex::new(None));
+            for child in children {
+                let pending_child = pending.clone();
+                let first_child = first_error.clone();
+                let child_task = child.clone();
+                let spawned = crate::process::kthread::spawn("dev-teardown", move || {
+                    if let Err(err) = child_task.teardown() {
+                        let mut slot = first_child.lock();
+                        if slot.is_none() {
+                            *slot = Some(err);
+                        }
+                    }
+                    pending_child.fetch_sub(1, Ordering::AcqRel);
+                });
+                if spawned.is_err() {
+                    if let Err(err) = child.teardown() {
+                        let mut slot = first_error.lock();
+                        if slot.is_none() {
+                            *slot = Some(err);
+                        }
+                    }
+                    pending.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            while pending.load(Ordering::Acquire) > 0 {
+                crate::process::kthread::yield_now();
+            }
+            let err = *first_error.lock();
+            if let Some(err) = err {
+                return Err(err);
+            }
+        } else {
+            for child in children {
+                child.teardown()?;
+            }
         }
         match self.state() {
             DeviceState::Removed | DeviceState::Failed | DeviceState::Created => return Ok(()),
