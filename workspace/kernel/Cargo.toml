@@ -52,11 +52,10 @@ max-tests = [
 ]
 
 [dependencies]
-lru = { version = "0.12", default-features = false, features = ["hashbrown"] }
 crossbeam-queue = { version = "0.3.12", default-features = false, features = [
     "alloc",
 ] }
-smallvec = { version = "1.13", default-features = false }
+smallvec = { version = "1.16.7", default-features = false }
 
 heapless = { version = "0.9", default-features = false, features = [
     "mpmc_large",
@@ -75,8 +74,7 @@ static_assertions = "1.1"
 xmas-elf = { version = "0.10", default-features = false }
 x86_64 = "0.15"
 raw-cpuid = "11.0.1"
-uart_16550 = "0.4"
-fdt = "0.1"
+uart_16550 = "0.10.0"
 strat9-abi = { workspace = true }
 strat9-elf-core = { workspace = true }
 fbsurface = { workspace = true }
@@ -88,18 +86,14 @@ component = { path = "libs/component" }
 strat9-keymap = { path = "../components/keymap" }
 net-core = { path = "../drivers/nic/net-core" }
 nic-buffers = { path = "../drivers/nic/nic-buffers" }
-nic-queues = { path = "../drivers/nic/nic-queues" }
-intel-ethernet = { path = "../drivers/nic/intel-ethernet" }
 e1000 = { path = "../drivers/nic/e1000" }
 iwlwifi-ax201 = { path = "../drivers/net/iwlwifi" }
-driver-net-proto = { path = "../drivers/nic/driver-net-proto" }
 ratatui = { version = "0.30.0", default-features = false }
 
 # Cryptography: Ed25519 signature verification for CMOD modules
 ed25519-dalek = { version = "2", default-features = false, features = [
     "alloc",
 ] }
-sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
 #
 
 

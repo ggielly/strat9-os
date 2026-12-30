@@ -7,8 +7,6 @@ authors = ["Guillaume Gielly <guillaume@gielly.fr>"]
 
 [dependencies]
 strat9-syscall = { path = "../../components/syscall", features = ["userspace"] }
-alloc-freelist = { path = "../../components/alloc-freelist" }
-spin = { workspace = true }
 bitflags = { workspace = true }
 
 [features]

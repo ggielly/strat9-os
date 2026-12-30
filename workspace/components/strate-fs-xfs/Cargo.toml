@@ -18,8 +18,6 @@ description = "XFS filesystem support for strat9-os. Based on the crisscrofs pro
 strat9-components-api = { path = "../api" }
 strate-fs-abstraction = { path = "../strate-fs-abstraction", features = ["alloc"] }
 xfs-rs = { path = "xfs-rs" }
-spin = "0.10.0"
-log = "0.4"
 
 [features]
 default = []
