@@ -3476,7 +3476,7 @@ fn read_text_source(world: &World) -> DisplaySyncSource {
 /// the model OFF.
 ///
 /// Scope: v1 targets x86 16/32-bit BIOS guests (text, VBE, mode 13h and
-/// recognised planar 16-color modes 640x480/320x200/640x200);
+/// planar 16-color modes within the 1024x768 framebuffer bounds);
 /// Windows/UEFI/OVMF are out of scope. Lock order is WORLDS -> runtime; the
 /// runtime lock is held only to copy the VGA snapshot/palette and released
 /// before hashing. No full XRGB framebuffer is kept in the kernel.

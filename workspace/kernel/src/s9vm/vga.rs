@@ -39,8 +39,10 @@
 //! Planar 16-color modes are modelled as four 64 KiB planes (VRAM) plus the
 //! standard VGA write pipeline (rotate, set/reset, ALU, bit mask, map mask,
 //! write modes 0..3) and read modes 0/1 with four latches, following QEMU's
-//! `vga_mem_readb`/`vga_mem_writeb` semantics. Chain4 (mode 13h) is the
-//! linear mapping `plane = offset & 3`, `plane_offset = offset >> 2`.
+//! `vga_mem_readb`/`vga_mem_writeb` semantics, including odd/even mode,
+//! GR6 memory map modes, and the CRTC doubleword/word address shifts.
+//! Chain4 (mode 13h) is the linear mapping `plane = offset & 3`,
+//! `plane_offset = offset >> 2`.
 //!
 //! The DAC palette, mask, component counter, latches and VRAM are serialised
 //! in the `S9DEVS4` device snapshot; the legacy 96-byte `S9DEVS3` slice and
@@ -308,11 +310,11 @@ impl Vga {
                 if value & 0x20 != 0 {
                     self.attribute_index = value & 0x1F;
                 } else {
-                    self.attribute[(self.attribute_index as usize) % ATTRIBUTE_REGS] = value;
+                    self.write_attribute_data(value);
                     self.attribute_index = (self.attribute_index.wrapping_add(1)) & 0x1F;
                 }
             }
-            0x3C1 => self.attribute[(self.attribute_index as usize) % ATTRIBUTE_REGS] = value,
+            0x3C1 => self.write_attribute_data(value),
             // Sequencer.
             0x3C4 => self.sequencer_index = value,
             0x3C5 => self.sequencer[(self.sequencer_index as usize) % SEQUENCER_REGS] = value,
@@ -337,6 +339,23 @@ impl Vga {
             0x3C2 | 0x3CC => {}
             _ => {}
         }
+    }
+
+    /// Writes the attribute data register with the bit masks QEMU applies
+    /// (`ar[index]` cases in `vga_ioport_write`): palette entries keep six
+    /// bits, mode control clears bit 4, plane enable clears bits 6-7, PEL and
+    /// color page clear bits 4-7; other indices ignore writes.
+    fn write_attribute_data(&mut self, value: u8) {
+        let index = (self.attribute_index as usize) % ATTRIBUTE_REGS;
+        let masked = match index {
+            0x00..=0x0F => value & 0x3F,
+            0x10 => value & !0x10,
+            0x11 => value,
+            0x12 => value & !0xC0,
+            0x13 | 0x14 => value & !0xF0,
+            _ => return,
+        };
+        self.attribute[index] = masked;
     }
 
     /// Reads the next DAC component from the read index and advances to the
@@ -467,32 +486,81 @@ impl Vga {
         self.latches
     }
 
-    /// Reads one byte of VGA display memory at `offset` (masked to `0xFFFF`).
+    /// Maps a VGA aperture offset through the GR6 memory map mode
+    /// (`(graphics[6] >> 2) & 3`), masked to the 128 KiB A0000-BFFFF window.
+    ///
+    /// Mode 0 keeps the full 128 KiB window. Mode 1 keeps only the first
+    /// 64 KiB (A0000-AFFFF); `bank_offset` is not modelled and stays zero.
+    /// Modes 2/3 live at B0000-B7FFF / B8000-BFFFF, outside the trapped
+    /// A0000-AFFFF aperture of this model, so every access returns `None`
+    /// (read `0xFF` / write ignored) instead of leaking into A0000.
+    fn aperture_offset(&self, offset: u32) -> Option<u32> {
+        let addr = offset & 0x1FFFF;
+        match (self.graphics[6] >> 2) & 0x03 {
+            0 => Some(addr),
+            1 => {
+                if addr < 0x10000 {
+                    Some(addr)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Reads one byte of VGA display memory at `offset` (relative to
+    /// `0xA0000`, masked to `0x1FFFF`).
+    ///
+    /// Follows QEMU `vga_mem_readb`: GR6 memory map mode, then the plane
+    /// selection (chain4, host odd/even, read map select), then GR6 chain
+    /// odd/even and CRTC doubleword/word address shifts, then the 64 KiB
+    /// per-plane VRAM bound (`0xFF` outside).
     ///
     /// Chain4 (`sequencer[4] & 0x08`): direct linear read, no latch update.
-    /// Planar: loads all four latches from plane offset `offset`, then
-    /// read mode 0 returns `latch[graphics[4] & 3]`; read mode 1
+    /// Planar: loads all four latches from the effective plane offset, then
+    /// read mode 0 returns `latch[plane]`; read mode 1
     /// (`graphics[5] & 0x08`) returns, for each bit, 1 when every plane
     /// selected by `graphics[7]` (color compare mask, 1 = compare) equals the
     /// matching bit of `graphics[2]` (color compare value), QEMU's formula
     /// `~((latch ^ mask16[gr2]) & mask16[gr7])`. The attribute color plane
     /// enable does not affect read mode 1 (as in QEMU).
-    ///
-    /// Limitations: odd/even mode, memory map modes and the CRTC
-    /// doubleword/word address shifts are not modelled; offset is always
-    /// taken modulo the 64 KiB window.
     pub fn mem_read(&mut self, offset: u32) -> u8 {
-        let offset = (offset & 0xFFFF) as usize;
-        if self.sequencer[4] & 0x08 != 0 {
-            return self.linear_byte(offset as u32);
+        let Some(mut addr) = self.aperture_offset(offset) else {
+            return 0xFF;
+        };
+        let chain4 = self.sequencer[4] & 0x08 != 0;
+        let plane = if chain4 {
+            let plane = (addr & 3) as usize;
+            addr &= !3;
+            plane
+        } else if self.graphics[5] & 0x20 != 0 {
+            ((self.graphics[4] & 0x02) | ((addr & 1) as u8)) as usize
+        } else {
+            (self.graphics[4] & 0x03) as usize
+        };
+        if self.graphics[6] & 0x02 != 0 {
+            addr &= !1;
+        }
+        if self.crtc[0x14] & 0x40 != 0 {
+            addr >>= 2;
+        } else if self.graphics[5] & 0x20 != 0 && self.crtc[0x17] & 0x08 == 0 {
+            addr >>= 1;
+        }
+        if addr >= VRAM_PLANE_SIZE as u32 {
+            return 0xFF;
+        }
+        let plane_offset = addr as usize;
+        if chain4 {
+            return self.vram[plane * VRAM_PLANE_SIZE + plane_offset];
         }
         let mut latches = [0u8; VRAM_PLANES];
         for (plane, latch) in latches.iter_mut().enumerate() {
-            *latch = self.vram[plane * VRAM_PLANE_SIZE + offset];
+            *latch = self.vram[plane * VRAM_PLANE_SIZE + plane_offset];
         }
         self.latches = latches;
         if self.graphics[5] & 0x08 == 0 {
-            latches[(self.graphics[4] & 0x03) as usize]
+            latches[plane]
         } else {
             let compare = self.graphics[2] & 0x0F;
             let care = self.graphics[7] & 0x0F;
@@ -514,13 +582,19 @@ impl Vga {
         }
     }
 
-    /// Writes one byte of VGA display memory at `offset` (masked to `0xFFFF`).
+    /// Writes one byte of VGA display memory at `offset` (relative to
+    /// `0xA0000`, masked to `0x1FFFF`).
+    ///
+    /// Follows QEMU `vga_mem_writeb`: GR6 memory map mode, odd/even map-mask
+    /// gating and chain odd/even, CRTC doubleword/word address shifts, then
+    /// the 64 KiB per-plane VRAM bound (accesses outside are ignored).
     ///
     /// Chain4: direct linear write, latches untouched. Planar: standard VGA
     /// pipeline, byte per plane, latches never modified by CPU writes:
     ///
     /// - `map_mask = sequencer[2] & 0x0F`: only planes with a set bit are
-    ///   written.
+    ///   written. When odd/even is active (`sequencer[4] & 0x04 == 0`), even
+    ///   offsets keep planes `0x05` and odd offsets keep planes `0x0A`.
     /// - `rotate = graphics[3] & 7`: CPU byte rotated right by `rotate`.
     /// - `alu = (graphics[3] >> 3) & 3`: 0 pass, 1 AND latch, 2 OR latch,
     ///   3 XOR latch.
@@ -536,16 +610,40 @@ impl Vga {
     /// - Write mode 3: `bit_mask` becomes `graphics[8] & rotated`; data per
     ///   plane comes from set/reset (`graphics[0]`) replicated, then ALU and
     ///   bit mask (QEMU semantics; ALU/set/reset are not bypassed).
-    ///
-    /// Limitations: odd/even gating of the map mask and the memory map
-    /// modes/address shifts are not modelled.
     pub fn mem_write(&mut self, offset: u32, value: u8) {
-        let offset = (offset & 0xFFFF) as usize;
-        if self.sequencer[4] & 0x08 != 0 {
-            self.write_linear_byte(offset as u32, value);
+        let Some(mut addr) = self.aperture_offset(offset) else {
+            return;
+        };
+        let chain4 = self.sequencer[4] & 0x08 != 0;
+        let mut map_mask = self.sequencer[2] & 0x0F;
+        let mut chain_plane = 0usize;
+        if chain4 {
+            chain_plane = (addr & 3) as usize;
+            map_mask &= 1 << chain_plane;
+            addr &= !3;
+        } else {
+            if self.sequencer[4] & 0x04 == 0 {
+                map_mask &= if addr & 1 != 0 { 0x0A } else { 0x05 };
+            }
+            if self.graphics[6] & 0x02 != 0 {
+                addr &= !1;
+            }
+        }
+        if self.crtc[0x14] & 0x40 != 0 {
+            addr >>= 2;
+        } else if self.sequencer[4] & 0x04 == 0 && self.crtc[0x17] & 0x08 == 0 {
+            addr >>= 1;
+        }
+        if addr >= VRAM_PLANE_SIZE as u32 {
             return;
         }
-        let map_mask = self.sequencer[2] & 0x0F;
+        let offset = addr as usize;
+        if chain4 {
+            // Mode 13h: direct linear write (the BIOS programs map mask 0x0F;
+            // the model keeps the historical direct access).
+            self.vram[chain_plane * VRAM_PLANE_SIZE + offset] = value;
+            return;
+        }
         let write_mode = self.graphics[5] & 0x03;
         let rotate = self.graphics[3] & 0x07;
         let alu = (self.graphics[3] >> 3) & 0x03;
@@ -618,11 +716,21 @@ impl Vga {
         }
     }
 
-    /// Attribute controller palette entry for 4-bit `color`: 6-bit DAC index
-    /// (`attribute[0..16] & 0x3F`, identity by default). The color page bits
-    /// from attribute registers `0x10`/`0x14` are not applied.
+    /// Attribute controller palette entry for 4-bit `color`: 8-bit DAC index
+    /// following QEMU `update_palette16`.
+    ///
+    /// With attribute mode control `0x10` bit 7 set, the palette entry keeps
+    /// four bits and the color page `0x14` low nibble supplies bits 4-7;
+    /// otherwise the entry keeps six bits and color page bits 2-3 supply
+    /// bits 4-5. With `0x14 = 0` this is the identity map for the default
+    /// palette `attribute[i] = i`.
     pub fn attribute_color(&self, color: u8) -> u8 {
-        self.attribute[(color & 0x0F) as usize] & 0x3F
+        let entry = self.attribute[(color & 0x0F) as usize];
+        if self.attribute[0x10] & 0x80 != 0 {
+            ((self.attribute[0x14] & 0x0F) << 4) | (entry & 0x0F)
+        } else {
+            ((self.attribute[0x14] & 0x0C) << 4) | (entry & 0x3F)
+        }
     }
 
     /// Attribute controller color plane enable (`0x12`, low nibble).
@@ -630,14 +738,14 @@ impl Vga {
         self.attribute[0x12] & 0x0F
     }
 
-    /// Geometry of the recognised standard planar 16-color modes, from the
-    /// CRTC registers: horizontal display end (`crtc[1] + 1` characters of 8
-    /// pixels) and vertical display end (`crtc[0x12]` plus overflow bits 1
-    /// and 6 of `crtc[7]`, plus 1).
+    /// Geometry of a planar 16-color mode, from the CRTC registers:
+    /// horizontal display end (`crtc[1] + 1` characters of 8 pixels) and
+    /// vertical display end (`crtc[0x12]` plus overflow bits 1 and 6 of
+    /// `crtc[7]`, plus 1).
     ///
-    /// Recognises mode 12h (640x480), mode 0Dh (320x200) and mode 0Eh
-    /// (640x200); returns `None` outside a planar mode or for other CRTC
-    /// geometries.
+    /// Accepts any geometry within the shared S9DISP1 framebuffer bounds
+    /// (1024x768): width a positive multiple of 8 up to 1024, height 1..=768.
+    /// Returns `None` outside a planar mode or outside those bounds.
     pub fn planar_geometry(&self) -> Option<(u16, u16)> {
         if !self.is_planar() {
             return None;
@@ -647,10 +755,10 @@ impl Vga {
             | ((u16::from(self.crtc[7]) & 0x02) << 7)
             | ((u16::from(self.crtc[7]) & 0x40) << 3);
         let height = height + 1;
-        match (width, height) {
-            (640, 480) | (320, 200) | (640, 200) => Some((width, height)),
-            _ => None,
+        if width == 0 || width % 8 != 0 || width > 1024 || height == 0 || height > 768 {
+            return None;
         }
+        Some((width, height))
     }
 
     /// True for a 16-color planar mode (graphics mode with 256-color and

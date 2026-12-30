@@ -398,6 +398,15 @@ fn planar_geometry_bit_and_palette_conversion() {
         planar_pixel_xrgb(plane_bytes, bit, 0x0F, &attribute_palette, &palette),
         0x0011_2233
     );
+    // The attribute palette holds the full 8-bit DAC index (color-page bits).
+    attribute_palette[5] = 0x85;
+    palette[0x85 * 3] = 0x44;
+    palette[0x85 * 3 + 1] = 0x55;
+    palette[0x85 * 3 + 2] = 0x66;
+    assert_eq!(
+        planar_pixel_xrgb(plane_bytes, bit, 0x0F, &attribute_palette, &palette),
+        0x0044_5566
+    );
     // Disabled color planes force index 0.
     assert_eq!(
         planar_pixel_xrgb(plane_bytes, bit, 0x00, &attribute_palette, &palette),

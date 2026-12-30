@@ -60,7 +60,8 @@ use super::{
 ///
 /// A non-relocatable or large kernel whose `init_size` window does not fit is
 /// rejected cleanly by the layout planner instead of over-committing host
-/// memory. The loader later maps only the identity ranges the layout needs.
+/// memory. The loader maps the identity ranges the layout needs plus the
+/// remaining guest RAM (see [`linuxboot::ram_fill_ranges`]).
 pub const LINUX_RAM_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Boot hand-off state of a loaded Linux kernel.
@@ -180,6 +181,19 @@ pub fn load_linux_into_world(
         mapped.push(range.start);
     }
 
+    // The kernel builds its own page tables and allocates across the whole
+    // E820 RAM (128 MiB), so back every remaining RAM page in the
+    // second-level table; the VGA hole stays unmapped as a trap.
+    const ABI_RWX: u32 = 1 | 2 | 4;
+    let ram_fill = linuxboot::ram_fill_ranges(&layout.identity, LINUX_RAM_BYTES);
+    for &(start, len) in &ram_fill {
+        if let Err(error) = memory.map(caps, start, len, ABI_RWX, 0) {
+            rollback(memory, &mapped);
+            return Err(error);
+        }
+        mapped.push(start);
+    }
+
     // 4. Populate the mapped memory. Any write failure rolls everything back.
     let result = (|| -> Result<u64, VmError> {
         write_guest(memory, layout.gdt_gpa, &guest::boot_gdt_bytes())?;
@@ -208,8 +222,10 @@ pub fn load_linux_into_world(
     let (span_min, span_max) = layout
         .identity
         .iter()
-        .fold((u64::MAX, 0u64), |(min, max), range| {
-            (min.min(range.start), max.max(range.end()))
+        .map(|range| (range.start, range.end()))
+        .chain(ram_fill.iter().map(|&(start, len)| (start, start + len)))
+        .fold((u64::MAX, 0u64), |(min, max), (start, end)| {
+            (min.min(start), max.max(end))
         });
     Ok(LinuxLoadInfo {
         entry: layout.entry_gpa(),

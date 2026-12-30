@@ -634,8 +634,9 @@ pub fn planar_color_index(plane_bytes: [u8; 4], bit: u8, color_plane_enable: u8)
     index
 }
 
-/// Converts a planar 16-color pixel through the attribute palette and 6-bit
-/// DAC palette to `0x00RRGGBB` XRGB8888.
+/// Converts a planar 16-color pixel through the attribute palette (full 8-bit
+/// DAC index, including color-page bits) and DAC palette to `0x00RRGGBB`
+/// XRGB8888.
 pub fn planar_pixel_xrgb(
     plane_bytes: [u8; 4],
     bit: u8,
@@ -644,7 +645,7 @@ pub fn planar_pixel_xrgb(
     palette: &[u8; 768],
 ) -> u32 {
     let index = planar_color_index(plane_bytes, bit, color_plane_enable);
-    let dac_index = attribute_palette[usize::from(index & 0x0F)] & 0x3F;
+    let dac_index = attribute_palette[usize::from(index & 0x0F)];
     decode_indexed_pixel(dac_index, palette)
 }
 

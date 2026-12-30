@@ -253,6 +253,7 @@ use strat9_abi::vmm::{
     exit_kind, regs_flags, VmmExitEvent, VmmImageInfo, VmmInfo, VmmLinuxInfo, VmmLinuxRequest,
     VmmRegs, VmmVcpuInfo, VmmWorldEntry, VmmWorldStats, VMM_ABI_VERSION,
     VMM_DISK_MAX_CHUNKED_BYTES, VMM_DISK_SECTOR_SIZE, VMM_LINUX_ABI_VERSION, VMM_LINUX_IMAGE_MAX,
+    VMM_LINUX_INITRD_MAX,
 };
 use strat9_elf_core::{build::ImageWriter, Header as ElfHeader, ET_EXEC, PF_R, PF_W, PF_X};
 use strat9_syscall::{
@@ -303,8 +304,9 @@ const LINUX_CMDLINE: &[u8] = b"console=ttyS0 root=/dev/vda rw s9vm.guest=1";
 const BZIMAGE_HEADER_OFFSET: usize = 0x202;
 /// Boot flag `0xAA55` at offset `0x1FE`.
 const BZIMAGE_BOOT_FLAG_OFFSET: usize = 0x1FE;
-/// Hard cap on the initrd archive size (64 KiB).
-const INITRD_MAX_BYTES: usize = 64 * 1024;
+/// Hard cap on the initrd archive size (16 MiB), matching the ABI.
+const INITRD_MAX_BYTES: usize = 16 * 1024 * 1024;
+const _: () = assert!(INITRD_MAX_BYTES == VMM_LINUX_INITRD_MAX);
 /// Guest-physical address the initrd module is loaded at (inside the identity
 /// window, above the kernel image: `0x100000..0x103000`).
 const INITRD_GPA: u64 = 0x0020_0000;

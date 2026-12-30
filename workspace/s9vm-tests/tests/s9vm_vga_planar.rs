@@ -108,11 +108,13 @@ fn chain4_linear_mapping_and_mode_13h_detection() {
     // Chain4 accesses never touch the latches.
     assert_eq!(model.latches(), [0; 4]);
 
-    // Out-of-window offsets wrap on 16 bits, never panic.
+    // Mode 13h programs GR6 memory map mode 1: the upper 64 KiB is rejected
+    // (0xFF on read, writes ignored) instead of wrapping to A0000.
     model.mem_write(0x1_0000, 0x77);
-    assert_eq!(model.mem_read(0), 0x77);
+    assert_eq!(model.mem_read(0x1_0000), 0xFF);
+    assert_eq!(model.mem_read(0), 0x00);
     model.mem_write(0xFFFF, 0x66);
-    assert_eq!(model.mem_read(0x1_FFFF), 0x66);
+    assert_eq!(model.mem_read(0xFFFF), 0x66);
 }
 
 #[test]
@@ -318,13 +320,20 @@ fn read_mode_1_compares_latches_through_compare_and_mask_registers() {
 fn planar_offsets_are_bounded_and_never_panic() {
     let mut model = Vga::new();
     program_planar(&mut model);
+    // Mode 0 keeps 128 KiB, but a plain planar access at the upper 64 KiB is
+    // outside the 64 KiB plane and ignored (0xFF on read).
     model.mem_write(0x1_0000, 0x42);
-    assert_eq!(model.mem_read(0), 0x42);
+    assert_eq!(model.mem_read(0x1_0000), 0xFF);
+    assert_eq!(model.mem_read(0), 0x00);
     model.mem_write(0xFFFF, 0x99);
     assert_eq!(model.plane_byte(0, 0xFFFF), 0x99);
-    assert_eq!(model.mem_read(0x1_FFFF), 0x99);
-    model.mem_write(0xFFFF_FFFF, 0x12);
+    assert_eq!(model.mem_read(0xFFFF), 0x99);
+    assert_eq!(model.mem_read(0x1_FFFF), 0xFF);
+    // Offsets are masked to 17 bits before the plane bound.
+    model.mem_write(0x2_FFFF, 0x12);
     assert_eq!(model.plane_byte(0, 0xFFFF), 0x12);
+    model.mem_write(0xFFFF_FFFF, 0x34);
+    assert_eq!(model.plane_byte(0, 0xFFFF), 0x34);
 }
 
 #[test]
@@ -355,17 +364,211 @@ fn planar_geometry_detects_standard_16_color_modes() {
     set_reg(&mut mode0e, 0x3D4, 0x3D5, 0x07, 0x00);
     assert_eq!(mode0e.planar_geometry(), Some((640, 200)));
 
-    // Non-standard CRTC geometry is not guessed.
-    let mut odd = Vga::new();
-    program_planar(&mut odd);
-    set_reg(&mut odd, 0x3D4, 0x3D5, 0x01, 0x10);
-    set_reg(&mut odd, 0x3D4, 0x3D5, 0x12, 0x10);
-    assert_eq!(odd.planar_geometry(), None);
+    // Generic planar geometry: 800x600 (100 chars, VDE 599).
+    let mut mode800 = Vga::new();
+    program_planar(&mut mode800);
+    set_reg(&mut mode800, 0x3D4, 0x3D5, 0x01, 0x63); // 100 chars = 800 px
+    set_reg(&mut mode800, 0x3D4, 0x3D5, 0x12, 0x57); // VDE low = 0x57
+    set_reg(&mut mode800, 0x3D4, 0x3D5, 0x07, 0x40); // VDE bit 9
+    assert_eq!(mode800.planar_geometry(), Some((800, 600)));
+
+    // Any CRTC geometry inside the 1024x768 framebuffer bounds is accepted.
+    let mut generic = Vga::new();
+    program_planar(&mut generic);
+    set_reg(&mut generic, 0x3D4, 0x3D5, 0x01, 0x10); // 17 chars = 136 px
+    set_reg(&mut generic, 0x3D4, 0x3D5, 0x12, 0x10); // VDE 0x10
+    assert_eq!(generic.planar_geometry(), Some((136, 17)));
+
+    // Out of bounds: width > 1024 (2048 px) and height > 768 (1024 lines).
+    set_reg(&mut generic, 0x3D4, 0x3D5, 0x01, 0xFF);
+    assert_eq!(generic.planar_geometry(), None);
+    set_reg(&mut generic, 0x3D4, 0x3D5, 0x01, 0x4F);
+    set_reg(&mut generic, 0x3D4, 0x3D5, 0x12, 0xFF);
+    set_reg(&mut generic, 0x3D4, 0x3D5, 0x07, 0x42);
+    assert_eq!(generic.planar_geometry(), None);
 
     // Mode 13h is not planar and has no planar geometry.
     let mut mode13 = Vga::new();
     program_mode_13h(&mut mode13);
     assert!(mode13.planar_geometry().is_none());
+}
+
+#[test]
+fn odd_even_reads_and_map_mask_gating_follow_sequencer_and_graphics_bits() {
+    let mut model = Vga::new();
+    program_planar(&mut model);
+    // Odd/even active (sequencer[4] bit 2 clear), host odd/even on read.
+    set_reg(&mut model, 0x3C4, 0x3C5, 4, 0x02);
+    set_reg(&mut model, 0x3CE, 0x3CF, 5, 0x20);
+    set_reg(&mut model, 0x3D4, 0x3D5, 0x17, 0x08); // word mode off on read
+    model.mem_write(0x10, 0xAA); // even offset writes planes 0 and 2
+    model.mem_write(0x11, 0xBB); // odd offset writes planes 1 and 3
+    for plane in 0..4 {
+        let even = if plane % 2 == 0 { 0xAA } else { 0x00 };
+        let odd = if plane % 2 == 1 { 0xBB } else { 0x00 };
+        assert_eq!(model.plane_byte(plane, 0x10), even);
+        assert_eq!(model.plane_byte(plane, 0x11), odd);
+    }
+    // Read plane = (graphics[4] & 2) | (offset & 1), latches load all planes.
+    set_reg(&mut model, 0x3CE, 0x3CF, 4, 0x00);
+    assert_eq!(model.mem_read(0x10), 0xAA);
+    assert_eq!(model.latches(), [0xAA, 0x00, 0xAA, 0x00]);
+    assert_eq!(model.mem_read(0x11), 0xBB);
+    assert_eq!(model.latches(), [0x00, 0xBB, 0x00, 0xBB]);
+    set_reg(&mut model, 0x3CE, 0x3CF, 4, 0x02);
+    assert_eq!(model.mem_read(0x10), 0xAA);
+    assert_eq!(model.mem_read(0x11), 0xBB);
+
+    // Map mask is gated to even/odd planes before writing.
+    set_reg(&mut model, 0x3C4, 0x3C5, 2, 0x01);
+    model.mem_write(0x12, 0x55);
+    assert_eq!(model.plane_byte(0, 0x12), 0x55);
+    assert_eq!(model.plane_byte(2, 0x12), 0x00);
+    model.mem_write(0x13, 0x66);
+    for plane in 0..4 {
+        assert_eq!(model.plane_byte(plane, 0x13), 0x00);
+    }
+}
+
+#[test]
+fn chain_odd_even_masks_the_low_address_bit() {
+    let mut model = Vga::new();
+    program_planar(&mut model);
+    set_reg(&mut model, 0x3CE, 0x3CF, 6, 0x02); // chain odd/even, map mode 0
+    model.mem_write(0x20, 0x12);
+    model.mem_write(0x21, 0x34); // addr &= !1 -> overwrites 0x20
+    for plane in 0..4 {
+        assert_eq!(model.plane_byte(plane, 0x20), 0x34);
+        assert_eq!(model.plane_byte(plane, 0x21), 0x00);
+    }
+    assert_eq!(model.mem_read(0x20), 0x34);
+    assert_eq!(model.mem_read(0x21), 0x34);
+}
+
+#[test]
+fn gr6_memory_map_modes_gate_the_aperture() {
+    let mut model = Vga::new();
+    program_planar(&mut model);
+    // Mode 0: A0000-BFFFF, unchanged offsets.
+    model.mem_write(0x0123, 0x5A);
+    assert_eq!(model.mem_read(0x0123), 0x5A);
+
+    // Mode 1 (graphics[6] = 0x04): only the first 64 KiB is valid.
+    set_reg(&mut model, 0x3CE, 0x3CF, 6, 0x04);
+    model.mem_write(0x0246, 0x3C);
+    assert_eq!(model.mem_read(0x0246), 0x3C);
+    model.mem_write(0x1_0000, 0x77);
+    assert_eq!(model.mem_read(0x1_0000), 0xFF);
+
+    // Mode 2 (B0000-B7FFF) and mode 3 (B8000-BFFFF) are outside the trapped
+    // A0000-AFFFF aperture: reads 0xFF, writes ignored, no leak to A0000.
+    for mode in [0x08u8, 0x0C] {
+        set_reg(&mut model, 0x3CE, 0x3CF, 6, mode);
+        assert_eq!(model.mem_read(0x0000), 0xFF);
+        assert_eq!(model.mem_read(0x0123), 0xFF);
+        assert_eq!(model.mem_read(0x1_8000), 0xFF);
+        model.mem_write(0x0123, 0x11);
+        model.mem_write(0x1_8000, 0x22);
+        set_reg(&mut model, 0x3CE, 0x3CF, 6, 0x00);
+        assert_eq!(model.mem_read(0x0123), 0x5A);
+    }
+
+    // Mode 0's full 128 KiB window is reachable with chain4 + doubleword
+    // addressing: offset 0x18000 maps plane 0 at plane offset 0x6000.
+    let mut chain = Vga::new();
+    program_mode_13h(&mut chain);
+    set_reg(&mut chain, 0x3CE, 0x3CF, 6, 0x00);
+    chain.mem_write(0x1_8000, 0xA5);
+    assert_eq!(chain.plane_byte(0, 0x6000), 0xA5);
+    assert_eq!(chain.mem_read(0x1_8000), 0xA5);
+}
+
+#[test]
+fn crtc_doubleword_and_word_address_shifts_match_qemu() {
+    // Doubleword mode (CR14 bit 6): plane offset is offset >> 2.
+    let mut model = Vga::new();
+    program_planar(&mut model);
+    set_reg(&mut model, 0x3D4, 0x3D5, 0x14, 0x40);
+    model.mem_write(0x10, 0x6B);
+    assert_eq!(model.plane_byte(0, 0x04), 0x6B);
+    assert_eq!(model.plane_byte(0, 0x10), 0x00);
+    assert_eq!(model.mem_read(0x10), 0x6B);
+
+    // Word mode read: host odd/even + CR17 bit 3 clear shifts addr >> 1.
+    let mut read = Vga::new();
+    program_planar(&mut read);
+    write_four_planes(&mut read, 0x10, [0x11, 0x22, 0x33, 0x44]);
+    set_reg(&mut read, 0x3CE, 0x3CF, 5, 0x20);
+    set_reg(&mut read, 0x3CE, 0x3CF, 4, 0x00);
+    set_reg(&mut read, 0x3D4, 0x3D5, 0x17, 0x00);
+    assert_eq!(read.mem_read(0x20), 0x11);
+    assert_eq!(read.mem_read(0x21), 0x22);
+    set_reg(&mut read, 0x3D4, 0x3D5, 0x17, 0x08); // word mode off
+    assert_eq!(read.mem_read(0x10), 0x11);
+    assert_eq!(read.mem_read(0x11), 0x00);
+
+    // Word mode write: odd/even sequencing + CR17 bit 3 clear shifts >> 1.
+    let mut write = Vga::new();
+    program_planar(&mut write);
+    set_reg(&mut write, 0x3C4, 0x3C5, 4, 0x02);
+    set_reg(&mut write, 0x3D4, 0x3D5, 0x17, 0x00);
+    write.mem_write(0x20, 0x77);
+    assert_eq!(write.plane_byte(0, 0x10), 0x77);
+    assert_eq!(write.plane_byte(2, 0x10), 0x77);
+    assert_eq!(write.plane_byte(1, 0x10), 0x00);
+    assert_eq!(write.plane_byte(3, 0x10), 0x00);
+    assert_eq!(write.plane_byte(0, 0x20), 0x00);
+    set_reg(&mut write, 0x3D4, 0x3D5, 0x17, 0x08);
+    write.mem_write(0x20, 0x88);
+    assert_eq!(write.plane_byte(0, 0x20), 0x88);
+    assert_eq!(write.plane_byte(2, 0x20), 0x88);
+    assert_eq!(write.plane_byte(0, 0x10), 0x77);
+    set_reg(&mut write, 0x3D4, 0x3D5, 0x17, 0x00);
+    write.mem_write(0x41, 0x99);
+    assert_eq!(write.plane_byte(1, 0x20), 0x99);
+    assert_eq!(write.plane_byte(3, 0x20), 0x99);
+}
+
+#[test]
+fn attribute_register_masks_and_color_page_palette() {
+    let mut model = Vga::new();
+    model.write(0x3C0, 0x20 | 0x00);
+    model.write(0x3C1, 0x7F);
+    assert_eq!(model.attribute_reg(0), 0x3F);
+    model.write(0x3C0, 0x20 | 0x10);
+    model.write(0x3C1, 0xFF);
+    assert_eq!(model.attribute_reg(0x10), 0xEF); // bit 4 cleared
+    model.write(0x3C0, 0x20 | 0x11);
+    model.write(0x3C1, 0xFF);
+    assert_eq!(model.attribute_reg(0x11), 0xFF); // overscan unmasked
+    model.write(0x3C0, 0x20 | 0x12);
+    model.write(0x3C1, 0xFF);
+    assert_eq!(model.attribute_reg(0x12), 0x3F);
+    model.write(0x3C0, 0x20 | 0x13);
+    model.write(0x3C1, 0xFF);
+    assert_eq!(model.attribute_reg(0x13), 0x0F);
+    model.write(0x3C0, 0x20 | 0x14);
+    model.write(0x3C1, 0xFF);
+    assert_eq!(model.attribute_reg(0x14), 0x0F);
+
+    // Color page bits when attribute mode bit 7 is clear.
+    model.write(0x3C0, 0x20 | 0x01);
+    model.write(0x3C1, 0x05);
+    model.write(0x3C0, 0x20 | 0x10);
+    model.write(0x3C1, 0x01);
+    model.write(0x3C0, 0x20 | 0x14);
+    model.write(0x3C1, 0x0F);
+    assert_eq!(model.attribute_color(1), 0xC5);
+
+    // Bit 7 set: color page low nibble forms bits 4-7, entry keeps 4 bits.
+    model.write(0x3C0, 0x20 | 0x10);
+    model.write(0x3C1, 0x81);
+    model.write(0x3C0, 0x20 | 0x14);
+    model.write(0x3C1, 0x0B);
+    model.write(0x3C0, 0x20 | 0x02);
+    model.write(0x3C1, 0x35);
+    assert_eq!(model.attribute_reg(2), 0x35);
+    assert_eq!(model.attribute_color(2), 0xB5);
 }
 
 #[test]

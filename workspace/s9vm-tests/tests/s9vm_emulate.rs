@@ -3622,6 +3622,12 @@ fn ept_vga_rep_movsb_copies_both_directions() {
     device_write_guest(&mut memory, DATA_PAGE + 0x10, &[0x50, 0x51, 0x52, 0x53]);
     guest.rip = rip;
     guest.regs[1] = 4;
+    guest.regA3]
+    );
+
+    device_write_guest(&mut memory, DATA_PAGE + 0x10, &[0x50, 0x51, 0x52, 0x53]);
+    guest.rip = rip;
+    guest.regs[1] = 4;
     guest.regs[6] = DATA_PAGE + 0x10;
     guest.regs[7] = base + 0x500;
     {
