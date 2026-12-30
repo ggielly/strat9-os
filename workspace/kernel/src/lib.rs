@@ -1665,9 +1665,9 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
         #[cfg(target_arch = "x86_64")]
         {
             let n = arch::percpu::online_count().max(1) as u64;
-            if n > 1 {
-                arch::x86_64::boot_timestamp::tsc_sync_participate(n);
-            }
+            // Single-CPU boots still need TSC_SYNCED so a host without the
+            // invariant-TSC CPUID bit does not fall back to a frozen clock.
+            arch::x86_64::boot_timestamp::tsc_sync_participate(n);
         }
         arch::smp::open_ap_scheduler_gate();
     }

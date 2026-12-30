@@ -170,9 +170,14 @@ pub fn timer_irq_handler() -> bool {
     }
     let mut ticked = false;
     let now = now_ns();
-    let idle = crate::arch::timer::clock_is_fine()
-        && super::CPU_IDLE_ACTIVE[cpu].load(Ordering::Acquire);
-    if idle {
+    let fine = crate::arch::timer::clock_is_fine();
+    let idle = fine && super::CPU_IDLE_ACTIVE[cpu].load(Ordering::Acquire);
+    if !fine {
+        // Without a usable TSC, monotonic_ns() is COARSE_TICKS which only
+        // advances in timer_tick(); run it so the fallback clock ticks.
+        timer_tick();
+        ticked = true;
+    } else if idle {
         NEXT_TICK_NS[cpu].store(
             now.saturating_add(crate::arch::timer::NS_PER_TICK),
             Ordering::Release,
