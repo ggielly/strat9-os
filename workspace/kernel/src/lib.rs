@@ -1322,6 +1322,7 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
     crate::e9_println!("BA pre-hardware");
     serial_println!("[init] Components (hardware)...");
     vga_println!("[..] Initializing hardware components...");
+    component::set_parallel_runner(crate::components::run_components_parallel);
     if let Err(e) = component::init_all(component::InitStage::Hardware) {
         serial_println!("[WARN] Some hardware components failed: {:?}", e);
     }

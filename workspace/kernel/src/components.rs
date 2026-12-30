@@ -267,3 +267,144 @@ fn filesystem_init() -> Result<(), ComponentInitError> {
     log::info!("[component] Filesystem servers initialized");
     Ok(())
 }
+
+struct ParallelWave {
+    entries: alloc::vec::Vec<&'static component::ComponentEntry>,
+    results: alloc::vec::Vec<Option<Result<(), ComponentInitError>>>,
+    next: usize,
+    done: usize,
+}
+
+static PARALLEL_WAVE: spin::Mutex<Option<ParallelWave>> = spin::Mutex::new(None);
+static PARALLEL_ACTIVE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+fn claim_parallel_job() -> Option<(&'static component::ComponentEntry, usize)> {
+    let mut guard = PARALLEL_WAVE.lock();
+    let wave = guard.as_mut()?;
+    if wave.next >= wave.entries.len() {
+        return None;
+    }
+    let idx = wave.next;
+    wave.next += 1;
+    Some((wave.entries[idx], idx))
+}
+
+fn complete_parallel_job(idx: usize, result: Result<(), ComponentInitError>) {
+    let mut guard = PARALLEL_WAVE.lock();
+    if let Some(wave) = guard.as_mut() {
+        if wave.results[idx].is_none() {
+            wave.results[idx] = Some(result);
+            wave.done += 1;
+        }
+    }
+}
+
+/// Secondary CPUs spin here while waiting for the scheduler gate: they help
+/// execute independent component initializers published by the boot CPU.
+pub fn ap_help_parallel_components() {
+    if !PARALLEL_ACTIVE.load(core::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    if let Some((entry, idx)) = claim_parallel_job() {
+        let result = (entry.init_fn)();
+        complete_parallel_job(idx, result);
+    }
+}
+
+/// Execute one wave on the boot CPU plus any waiting secondary CPUs.
+#[cfg(target_arch = "x86_64")]
+fn run_wave_ap(
+    entries: &[&'static component::ComponentEntry],
+) -> alloc::vec::Vec<Result<(), ComponentInitError>> {
+    let n = entries.len();
+    {
+        let mut guard = PARALLEL_WAVE.lock();
+        *guard = Some(ParallelWave {
+            entries: entries.to_vec(),
+            results: (0..n).map(|_| None).collect(),
+            next: 0,
+            done: 0,
+        });
+    }
+    PARALLEL_ACTIVE.store(true, core::sync::atomic::Ordering::Release);
+    loop {
+        let Some((entry, idx)) = claim_parallel_job() else {
+            break;
+        };
+        let result = (entry.init_fn)();
+        complete_parallel_job(idx, result);
+    }
+    let results = loop {
+        let mut guard = PARALLEL_WAVE.lock();
+        if let Some(wave) = guard.as_mut() {
+            if wave.done == n {
+                let results = wave
+                    .results
+                    .drain(..)
+                    .map(|r| r.unwrap_or(Err(ComponentInitError::Unknown)))
+                    .collect();
+                *guard = None;
+                break results;
+            }
+        }
+        drop(guard);
+        core::hint::spin_loop();
+    };
+    PARALLEL_ACTIVE.store(false, core::sync::atomic::Ordering::Release);
+    results
+}
+
+/// Kernel parallel executor for independent component waves. During early
+/// boot (before the scheduler runs) the boot CPU and waiting secondary CPUs
+/// share the wave; later, when called from a task context on SMP, kthreads
+/// are used instead. Falls back to inline execution when neither is possible.
+pub fn run_components_parallel(
+    entries: &[&'static component::ComponentEntry],
+) -> alloc::vec::Vec<Result<(), ComponentInitError>> {
+    use alloc::vec::Vec;
+    let n = entries.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 || crate::arch::percpu::get_cpu_count() <= 1 {
+        return entries.iter().map(|e| (e.init_fn)()).collect();
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        return run_wave_ap(entries);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        if crate::process::kthread::current_task().is_none() {
+            return entries.iter().map(|e| (e.init_fn)()).collect();
+        }
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        let slots: Arc<spin::Mutex<Vec<Option<Result<(), ComponentInitError>>>>> =
+            Arc::new(spin::Mutex::new((0..n).map(|_| None).collect()));
+        let pending = Arc::new(AtomicUsize::new(n));
+        for (idx, entry) in entries.iter().enumerate() {
+            let entry = *entry;
+            let slots_worker = slots.clone();
+            let pending_worker = pending.clone();
+            let spawned = crate::process::kthread::spawn(entry.name, move || {
+                let result = (entry.init_fn)();
+                slots_worker.lock()[idx] = Some(result);
+                pending_worker.fetch_sub(1, Ordering::AcqRel);
+            });
+            if spawned.is_err() {
+                slots.lock()[idx] = Some((entry.init_fn)());
+                pending.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        while pending.load(Ordering::Acquire) > 0 {
+            crate::process::kthread::yield_now();
+        }
+        let mut slots = slots.lock();
+        slots
+            .drain(..)
+            .map(|r| r.unwrap_or(Err(ComponentInitError::Unknown)))
+            .collect()
+    }
+}
