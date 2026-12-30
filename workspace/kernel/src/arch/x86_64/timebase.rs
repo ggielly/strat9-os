@@ -20,11 +20,26 @@
  * Copyright (C) 2023-26 Guillaume Gielly
  */
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
+static COARSE_TICKS: AtomicU64 = AtomicU64::new(0);
+
+pub fn coarse_tick() {
+    COARSE_TICKS.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn clock_is_fine() -> bool {
+    super::boot_timestamp::tsc_is_usable()
+}
+
 #[inline]
 pub fn monotonic_ns() -> u64 {
     if super::boot_timestamp::tsc_is_usable() {
         super::boot_timestamp::elapsed_ns()
     } else {
-        crate::process::scheduler::ticks().saturating_mul(super::timer::NS_PER_TICK)
+        COARSE_TICKS
+            .load(Ordering::Relaxed)
+            .saturating_mul(super::timer::NS_PER_TICK)
     }
 }

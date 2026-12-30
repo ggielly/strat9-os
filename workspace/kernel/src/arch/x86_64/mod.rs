@@ -48,6 +48,7 @@ pub mod syscall;
 pub mod time_math;
 pub mod timebase;
 pub mod timer;
+pub mod timer_hw;
 pub mod tlb;
 pub mod tss;
 pub mod vga;

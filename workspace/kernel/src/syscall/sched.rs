@@ -204,6 +204,10 @@ pub fn sys_sched_setaffinity(mask: u64) -> Result<u64, SyscallError> {
 
     task.affinity_mask
         .store(effective, core::sync::atomic::Ordering::Release);
+    if effective != 0 {
+        let cpu = effective.trailing_zeros() as usize;
+        crate::process::timeout::migrate_task_timeout(&task, cpu);
+    }
     Ok(0)
 }
 
@@ -221,8 +225,10 @@ pub fn sys_sched_info(out_ptr: u64) -> Result<u64, SyscallError> {
     let out = UserSliceWrite::new(out_ptr, core::mem::size_of::<SchedInfo>())?;
 
     let (policy, priority) = encode_policy(task.sched_policy());
-    let ticks = task.ticks.load(core::sync::atomic::Ordering::Relaxed);
-    let run_time_ns = ticks.saturating_mul(crate::arch::timer::NS_PER_TICK);
+    let run_time_ns = task
+        .run_time_ns
+        .load(core::sync::atomic::Ordering::Relaxed);
+    let ticks = run_time_ns / crate::arch::timer::NS_PER_TICK;
     let blocked_time_ns = task
         .blocked_ns_total
         .load(core::sync::atomic::Ordering::Relaxed);

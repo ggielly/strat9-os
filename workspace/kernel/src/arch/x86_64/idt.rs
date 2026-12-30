@@ -603,6 +603,7 @@ extern "C" fn resched_ipi_inner(
         );
     }
     super::apic::eoi();
+    crate::process::scheduler::clear_resched_ipi_pending(cpu);
     crate::process::scheduler::rearm_current_cpu();
     crate::process::scheduler::request_force_resched_hint(cpu);
     InterruptReturnDecision::default()

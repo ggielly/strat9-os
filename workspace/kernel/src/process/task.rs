@@ -373,6 +373,8 @@ pub struct Task {
     pub trampoline_arg0: AtomicU64,
     /// Total CPU ticks consumed by this task
     pub ticks: AtomicU64,
+    /// Total CPU nanoseconds consumed by this task.
+    pub run_time_ns: AtomicU64,
     /// Scheduling policy (Fair, RealTime, Idle), packed as a single atomic
     /// word (`SchedPolicy::to_raw`/`from_raw`). Atomic because the shell or
     /// another CPU can read it while the task changes it.
@@ -1237,6 +1239,7 @@ wake_timer: AtomicU64::new(0),
             trampoline_stack_top: AtomicU64::new(0),
             trampoline_arg0: AtomicU64::new(0),
             ticks: AtomicU64::new(0),
+        run_time_ns: AtomicU64::new(0),
             sched_policy: AtomicU32::new(Self::default_sched_policy(priority).to_raw()),
             home_cpu: AtomicUsize::new(usize::MAX),
             last_cpu: AtomicUsize::new(usize::MAX),
@@ -1335,6 +1338,7 @@ wake_timer: AtomicU64::new(0),
             trampoline_stack_top: AtomicU64::new(0),
             trampoline_arg0: AtomicU64::new(0),
             ticks: AtomicU64::new(0),
+        run_time_ns: AtomicU64::new(0),
             sched_policy: AtomicU32::new(Self::default_sched_policy(priority).to_raw()),
             home_cpu: AtomicUsize::new(usize::MAX),
             last_cpu: AtomicUsize::new(usize::MAX),

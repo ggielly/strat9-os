@@ -143,14 +143,28 @@ pub fn mark_tsc_unusable() {
 /// True when the CPU advertises an invariant TSC and it was not rejected.
 #[inline]
 pub fn tsc_is_usable() -> bool {
-    tsc_is_invariant() && !TSC_UNUSABLE.load(Ordering::Acquire)
+    !TSC_UNUSABLE.load(Ordering::Acquire)
+        && (tsc_is_invariant() || TSC_SYNCED.load(Ordering::Acquire))
 }
 
 static SYNC_ARRIVED: AtomicU64 = AtomicU64::new(0);
 static SYNC_GO: AtomicU64 = AtomicU64::new(0);
 static SYNC_DONE: AtomicU64 = AtomicU64::new(0);
+static SYNC_TARGET: AtomicU64 = AtomicU64::new(0);
 static SYNC_MIN: AtomicU64 = AtomicU64::new(u64::MAX);
 static SYNC_MAX: AtomicU64 = AtomicU64::new(0);
+static TSC_SYNCED: AtomicBool = AtomicBool::new(false);
+static TSC_ADJUST: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+fn have_tsc_adjust() -> bool {
+    let state = TSC_ADJUST.load(Ordering::Relaxed);
+    if state != 0 {
+        return state == 2;
+    }
+    let yes = core::arch::x86_64::__cpuid_count(7, 0).ebx & (1 << 1) != 0;
+    TSC_ADJUST.store(if yes { 2 } else { 1 }, Ordering::Relaxed);
+    yes
+}
 
 fn atomic_min(slot: &AtomicU64, value: u64) {
     let mut cur = slot.load(Ordering::Relaxed);
@@ -175,6 +189,7 @@ fn atomic_max(slot: &AtomicU64, value: u64) {
 /// One-shot boot rendezvous comparing TSC readings across all online CPUs.
 pub fn tsc_sync_participate(total: u64) {
     if total <= 1 {
+        TSC_SYNCED.store(true, Ordering::Release);
         return;
     }
     if SYNC_ARRIVED.fetch_add(1, Ordering::AcqRel) + 1 == total {
@@ -185,13 +200,28 @@ pub fn tsc_sync_participate(total: u64) {
         }
     }
     let sample = super::rdtsc();
+    let is_bsp = crate::arch::percpu::current_cpu_index() == 0;
+    if is_bsp {
+        SYNC_TARGET.store(sample, Ordering::Release);
+    } else if have_tsc_adjust() {
+        while SYNC_TARGET.load(Ordering::Acquire) == 0 {
+            core::hint::spin_loop();
+        }
+        let target = SYNC_TARGET.load(Ordering::Acquire);
+        let now = super::rdtsc();
+        let delta = target.wrapping_sub(now);
+        let cur = super::rdmsr(0x3B);
+        super::wrmsr(0x3B, cur.wrapping_add(delta));
+    }
     atomic_min(&SYNC_MIN, sample);
     atomic_max(&SYNC_MAX, sample);
     if SYNC_DONE.fetch_add(1, Ordering::AcqRel) + 1 == total {
         let spread = SYNC_MAX.load(Ordering::Acquire).saturating_sub(SYNC_MIN.load(Ordering::Acquire));
         let tolerance = tsc_khz().saturating_mul(100);
-        if spread > tolerance {
+        if spread > tolerance && !have_tsc_adjust() {
             mark_tsc_unusable();
+        } else {
+            TSC_SYNCED.store(true, Ordering::Release);
         }
     }
 }

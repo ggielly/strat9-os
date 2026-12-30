@@ -183,6 +183,7 @@ pub fn create_user_test_task() {
         wake_pending: core::sync::atomic::AtomicBool::new(false),
         wake_deadline_ns: core::sync::atomic::AtomicU64::new(0),
 wake_timer: core::sync::atomic::AtomicU64::new(0),
+        run_time_ns: core::sync::atomic::AtomicU64::new(0),
         created_ns: crate::sync::scheduler_clock_ns(),
         blocked_ns_total: core::sync::atomic::AtomicU64::new(0),
         block_started_ns: core::sync::atomic::AtomicU64::new(0),

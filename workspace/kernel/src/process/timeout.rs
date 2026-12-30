@@ -51,6 +51,14 @@ fn itimer_real_cb(arg: usize, deadline: u64) {
     arm_itimer_real(&task);
 }
 
+pub fn migrate_task_timeout(task: &Arc<Task>, new_cpu: usize) -> bool {
+    let deadline = task.wake_deadline_ns.load(Ordering::Acquire);
+    if deadline == 0 {
+        return false;
+    }
+    arm_on_cpu(task, new_cpu, deadline)
+}
+
 pub fn disarm_itimer_real(task: &Arc<Task>) {
     let raw = task.itimer_real_timer.swap(0, Ordering::AcqRel);
     if raw != 0 {

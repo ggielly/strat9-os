@@ -203,6 +203,12 @@ pub mod mouse_ready_marker {}
 
 pub mod keyboard {
     pub fn inject_hid_scancode(_sc: u8) {}
+    pub fn has_raw_input() -> bool {
+        false
+    }
+    pub fn has_input() -> bool {
+        false
+    }
     pub use strat9_keymap::{KEY_DOWN, KEY_END, KEY_HOME, KEY_LEFT, KEY_RIGHT, KEY_UP};
     pub fn read_raw() -> Option<u8> {
         None
@@ -229,6 +235,10 @@ pub mod mouse {
         pub left: bool,
         pub right: bool,
         pub middle: bool,
+        pub absolute: bool,
+    }
+    pub fn has_event() -> bool {
+        false
     }
     pub fn read_event() -> Option<MouseEvent> {
         None

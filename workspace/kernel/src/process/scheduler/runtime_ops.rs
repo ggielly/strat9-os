@@ -1222,6 +1222,8 @@ pub(super) extern "C" fn idle_task_main() -> ! {
         // so the ret-based path can launch them.
         yield_task();
 
+        crate::arch::cli();
+        super::timer_ops::enter_idle_cpu(cpu);
         // Be explicit on SMP: never rely on inherited IF state.
         // If IF=0, HLT can deadlock that CPU forever.
         crate::arch::sti();

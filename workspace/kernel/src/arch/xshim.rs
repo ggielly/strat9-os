@@ -62,6 +62,7 @@ mod neutral {
             const NO_EXECUTE = 1 << 3;
             const NO_CACHE = 1 << 4;
             const HUGE_PAGE = 1 << 5;
+            const WRITE_THROUGH = 1 << 6;
             const BIT_9 = 1 << 9; // used as COW marker on x86_64
         }
     }
