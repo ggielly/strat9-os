@@ -53,8 +53,8 @@ use super::mmu::Perms;
 pub const MAGIC: [u8; 8] = *b"S9VMSNAP";
 /// Stream format version (5 adds IOMMU MSI remapping and fault queue).
 pub const VERSION: u32 = 5;
-/// Maximum vCPUs in one snapshot.
-pub const MAX_VCPUS: usize = 64;
+/// Maximum vCPUs in one snapshot (mirrors `MAX_VCPUS_PER_WORLD`).
+pub const MAX_VCPUS: usize = 32;
 /// Maximum guest memory regions.
 pub const MAX_MEMORY_REGIONS: usize = 64;
 /// Maximum device state blobs.

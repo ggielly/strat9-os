@@ -552,6 +552,23 @@ fn advance_tsc_keeps_tsc_deadline_in_tsc_units() {
 }
 
 #[test]
+fn tsc_offset_aligned_epoch_arms_tsc_deadline() {
+    // The caller seeds the model TSC with exit_tsc + TSC offset.
+    let mut apic = LocalApic::new(0);
+    apic.mmio_write(reg::LVT_TIMER, (2 << apic::LVT_MODE_SHIFT) | 0x77);
+    let exit_tsc = 10_000u64;
+    let offset = 5_000u64;
+    apic.set_tsc(exit_tsc.wrapping_add(offset));
+    assert_eq!(apic.tsc(), 15_000);
+    apic.set_tsc_deadline(15_100);
+    assert!(apic.timer_armed());
+    apic.advance_tsc(99, 3_000_000_000);
+    assert_eq!(apic.pending_vector(), None);
+    apic.advance_tsc(1, 3_000_000_000);
+    assert_eq!(apic.pending_vector(), Some(0x77));
+}
+
+#[test]
 fn tsc_deadline_survives_counter_wrap() {
     let mut apic = LocalApic::new(0);
     apic.mmio_write(reg::LVT_TIMER, (2 << apic::LVT_MODE_SHIFT) | 0x76);

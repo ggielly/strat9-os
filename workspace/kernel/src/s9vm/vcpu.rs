@@ -42,7 +42,7 @@ use crate::{
     s9vm::{
         apicv, apicv_vmx,
         caps::HwCaps,
-        control::{field, ControlBlock, ControlError, RunPolicy},
+        control::{field, ControlBlock, ControlError, RunPolicy, SecondLevelFlush},
         exit::{ExitClass, ExitReason},
         fpu::FpuSwitch,
         guest::GuestState,
@@ -569,9 +569,8 @@ pub struct Vcpu {
     vpid: u16,
     /// Guest TSC offset added by hardware (`VMCS.TSC_OFFSET`).
     tsc_offset: u64,
-    /// Set when the second-level translations must be invalidated before the
-    /// next entry (mapping change or first entry).
-    needs_second_level_flush: bool,
+    /// Second-level invalidation state (mapping epoch and last entry CPU).
+    second_level_flush: SecondLevelFlush,
     /// Guest MSR values currently programmed in the entry/store lists.
     msr_switch_guest: [u64; SWITCHED_MSR_COUNT],
     /// Host MSR values programmed in the exit-load list (for failure restore).
@@ -658,7 +657,7 @@ impl Vcpu {
             run_policy: RunPolicy::default(),
             vpid: if caps.vpid { allocate_vpid() } else { 0 },
             tsc_offset: 0,
-            needs_second_level_flush: true,
+            second_level_flush: SecondLevelFlush::new(),
             // Sentinel so the first program_msr_switch() writes the lists even
             // when the initial guest MSR values are all zero.
             msr_switch_guest: [u64::MAX; SWITCHED_MSR_COUNT],
@@ -718,12 +717,13 @@ impl Vcpu {
 
     /// Requests one second-level invalidation before the next entry.
     pub fn flush_second_level(&mut self) {
-        self.needs_second_level_flush = true;
+        self.second_level_flush.request();
     }
 
-    /// Returns and clears the pending second-level invalidation request.
-    pub fn take_second_level_flush(&mut self) -> bool {
-        core::mem::replace(&mut self.needs_second_level_flush, false)
+    /// True when the next entry on `cpu` at world mapping `epoch` needs an
+    /// INVEPT (pending request, CPU migration or changed epoch).
+    pub fn needs_second_level_flush(&mut self, cpu: usize, epoch: u64) -> bool {
+        self.second_level_flush.needs_flush(cpu, epoch)
     }
 
     /// Effective RUN bounding policy.

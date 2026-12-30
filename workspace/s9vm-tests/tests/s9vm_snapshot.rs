@@ -28,7 +28,7 @@ use iommu::{
 use mmu::Perms;
 use snapshot::{
     fnv1a, DeviceState, MemoryRegion, SnapshotError, VcpuSnapshot, WorldSnapshot, MAGIC,
-    MAX_NAME, VERSION,
+    MAX_NAME, MAX_VCPUS, VERSION,
 };
 use strat9_abi::vmm::VmmRegs;
 
@@ -304,6 +304,17 @@ fn truncated_and_trailing_streams_are_rejected() {
         WorldSnapshot::decode(&trailing),
         Err(SnapshotError::TrailingBytes)
     );
+}
+
+#[test]
+fn vcpu_bound_matches_the_per_world_limit() {
+    assert_eq!(MAX_VCPUS, 32);
+    let mut snapshot = sample_snapshot();
+    let template = snapshot.vcpus[0].clone();
+    snapshot.vcpus = core::iter::repeat(template)
+        .take(MAX_VCPUS + 1)
+        .collect();
+    assert_eq!(snapshot.encode(), Err(SnapshotError::LimitExceeded));
 }
 
 #[test]

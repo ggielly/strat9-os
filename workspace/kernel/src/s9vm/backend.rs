@@ -532,10 +532,11 @@ pub fn set_tsc_offset(&mut self, offset: u64) {
         }
     }
 
-    /// Returns and clears the pending second-level invalidation request.
-    pub fn take_second_level_flush(&mut self) -> bool {
+    /// True when the next entry on `cpu` at world mapping `epoch` needs a
+    /// second-level invalidation (SVM tracks its own ASID generation).
+    pub fn needs_second_level_flush(&mut self, cpu: usize, epoch: u64) -> bool {
         match self {
-            Self::Vmx(v) => v.take_second_level_flush(),
+            Self::Vmx(v) => v.needs_second_level_flush(cpu, epoch),
             Self::Svm(_) => false,
         }
     }

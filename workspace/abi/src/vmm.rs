@@ -481,9 +481,9 @@ static_assertions::assert_eq_size!(VmmIommuPassthrough, [u8; 24]);
 static_assertions::const_assert_eq!(core::mem::align_of::<VmmIommuPassthrough>(), 8);
 
 /// Maximum encoded snapshot size exchanged by the snapshot syscalls.
-pub const VMM_SNAPSHOT_MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub const VMM_SNAPSHOT_MAX_BYTES: u64 = 16 * 1024 * 1024;
 /// Snapshot format version carried in the stream header.
-pub const VMM_SNAPSHOT_FORMAT_VERSION: u32 = 1;
+pub const VMM_SNAPSHOT_FORMAT_VERSION: u32 = 5;
 
 /// Summary of a snapshot stream (introspection ABI).
 #[repr(C)]
@@ -564,5 +564,7 @@ mod tests {
     fn boot_handoff_version_and_module_bound_are_stable() {
         assert_eq!(VMM_ABI_VERSION, 7);
         assert_eq!(VMM_MODULE_MAX_BYTES, 16 * 1024 * 1024);
+        assert_eq!(VMM_SNAPSHOT_MAX_BYTES, 16 * 1024 * 1024);
+        assert_eq!(VMM_SNAPSHOT_FORMAT_VERSION, 5);
     }
 }

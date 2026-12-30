@@ -1275,8 +1275,8 @@ fn with_world_memory<R>(
                     // The mappings of the world changed: every vCPU of the
                     // world must drop its cached translations before its next
                     // entry. On AMD-V this bumps the flush generation of the
-                    // ASID (the TLB is tagged by ASID); Intel vCPUs also
-                    // invalidate their EPT context at every RUN.
+                    // ASID (the TLB is tagged by ASID); VT-x vCPUs compare the
+                    // world epoch and their last CPU and issue INVEPT on change.
                     for slot in world.vcpus.iter_mut() {
                         if let Some(hardware) = slot.hardware.as_mut() {
                             hardware.flush_second_level();
@@ -1299,8 +1299,8 @@ fn with_world_memory<R>(
         }
     };
     if invalidate && caps.invept && crate::s9vm::active_cpu_count() > 0 {
-        // INVEPT is local to the issuing CPU. RUN still performs its defensive
-        // invalidation because other CPUs may retain cached translations.
+        // INVEPT is local to the issuing CPU; other CPUs observe the new
+        // world epoch and invalidate before their next entry.
         unsafe {
             crate::s9vm::control::invalidate_second_level_all();
         }
@@ -1954,6 +1954,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps, resume: bool) -> Result<bool, RunEr
         apicv_hw,
         guest_apic_id,
         tsc_offset,
+        memory_generation,
     ) = {
         let mut worlds = WORLDS.lock();
         let world = vcpu_world_mut(&mut worlds, vcpu_id).ok_or(RunError::UnknownVcpu)?;
@@ -1963,6 +1964,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps, resume: bool) -> Result<bool, RunEr
         }
         let memory = world.memory.as_ref().ok_or(RunError::NoMemory)?;
         let pointer = memory.second_level_pointer(caps);
+        let memory_generation = world.memory_generation;
         let current_apic = world
             .vcpus
             .iter()
@@ -1991,6 +1993,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps, resume: bool) -> Result<bool, RunEr
             slot.apicv_hw,
             slot.apic_id as u8,
             slot.tsc_offset,
+            memory_generation,
         )
     };
     let mut registry = RunRegistryGuard {
@@ -2051,8 +2054,10 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps, resume: bool) -> Result<bool, RunEr
         // and no other task can enter it while `run_in_flight` is set.
         unsafe {
             if caps.invept {
-                let pending = hardware.take_second_level_flush();
-                if pending || !hardware.tags_translations() {
+                let cpu = crate::arch::x86_64::percpu::current_cpu_index();
+                let epoch_flush =
+                    hardware.needs_second_level_flush(cpu, memory_generation);
+                if !hardware.tags_translations() || epoch_flush {
                     crate::s9vm::control::invalidate_second_level(
                         hardware.second_level_pointer(),
                     );
@@ -2221,7 +2226,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps, resume: bool) -> Result<bool, RunEr
                 .map(|frequency| frequency.hz())
                 .unwrap_or(0);
             apic.advance_tsc(exit_cycles, tsc_hz);
-            apic.set_tsc(exit_tsc);
+            apic.set_tsc(exit_tsc.wrapping_add(tsc_offset));
             runtime_guard
                 .machine
                 .advance_time(&mut apic, exit_cycles, tsc_hz);
@@ -4554,6 +4559,9 @@ fn poll_vcpu_run(vcpu_id: u64) -> PollClaim {
     if slot.shutdown {
         return PollClaim::Exit;
     }
+    if world.paused {
+        return PollClaim::NotReady { poll: false };
+    }
     if slot.auto_sched.should_auto_run() {
         slot.run_requested = false;
         slot.auto_sched.begin_run();
@@ -4667,7 +4675,9 @@ fn vcpu_task_main(world_id: u64, vcpu_id: u64) {
                 slot.in_guest = false;
                 slot.runs = slot.runs.saturating_add(1);
                 if result.is_err() {
-                    slot.auto_sched.on_error();
+                    let fatal =
+                        !matches!(&result, Err(RunError::Paused) | Err(RunError::Busy));
+                    slot.auto_sched.on_run_error(fatal);
                 }
             }
         }
@@ -5210,14 +5220,24 @@ pub fn pause(world_id: u64) -> Result<(), VmError> {
 
 /// Resumes a paused world.
 pub fn resume(world_id: u64) -> Result<(), VmError> {
-    let mut worlds = WORLDS.lock();
-    let world = worlds.get_mut(&world_id).ok_or(VmError::Unknown)?;
-    if world.closing {
-        return Err(VmError::Unknown);
+    let wakes: Vec<Arc<WaitQueue>> = {
+        let mut worlds = WORLDS.lock();
+        let world = worlds.get_mut(&world_id).ok_or(VmError::Unknown)?;
+        if world.closing {
+            return Err(VmError::Unknown);
+        }
+        world.paused = false;
+        world.control.fetch_and(!WORLD_PAUSED, Ordering::Release);
+        world.record.state = strat9_abi::vmm::state::RUNNING;
+        world
+            .vcpus
+            .iter()
+            .map(|slot| Arc::clone(&slot.run_wait))
+            .collect()
+    };
+    for wake in wakes {
+        wake.wake_all();
     }
-    world.paused = false;
-    world.control.fetch_and(!WORLD_PAUSED, Ordering::Release);
-    world.record.state = strat9_abi::vmm::state::RUNNING;
     Ok(())
 }
 

@@ -865,3 +865,74 @@ fn block_read_only_feature_matches_the_selected_mode() {
         0
     );
 }
+
+#[test]
+fn pci_state_round_trips_and_rejects_forged_msix_lengths() {
+    let (bridge, _) = virtio_bridge(virtio_device_type::BLOCK);
+    let bytes = bridge.snapshot_state();
+    let mut restored = PciHostBridge::new();
+    assert!(restored.restore_state(&bytes));
+    assert_eq!(restored.snapshot_state(), bytes);
+
+    // Block device: 2 MSI-X vectors (queues + 1), empty message queue.
+    let len = bytes.len();
+    let pending_count_at = len - 4 - 2 - 4;
+    let entries_count_at = pending_count_at - 2 * 13 - 4;
+    let read_u32 = |bytes: &[u8], at: usize| {
+        u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+    };
+    assert_eq!(read_u32(&bytes, pending_count_at), 2);
+    assert_eq!(read_u32(&bytes, entries_count_at), 2);
+
+    for (at, count) in [
+        (pending_count_at, 1u32),
+        (pending_count_at, 256),
+        (entries_count_at, 1),
+        (entries_count_at, 256),
+    ] {
+        let mut forged = bytes.clone();
+        forged[at..at + 4].copy_from_slice(&count.to_le_bytes());
+        let mut target = PciHostBridge::new();
+        assert!(!target.restore_state(&forged), "forged count {count} at {at}");
+    }
+
+    for cut in 0..bytes.len() {
+        let mut target = PciHostBridge::new();
+        assert!(!target.restore_state(&bytes[..cut]), "truncated at {cut}");
+    }
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    let mut target = PciHostBridge::new();
+    assert!(!target.restore_state(&trailing));
+}
+
+#[test]
+fn pci_restore_forged_or_truncated_state_never_panics() {
+    let (bridge, _) = virtio_bridge(virtio_device_type::BLOCK);
+    let bytes = bridge.snapshot_state();
+    let address = PciAddress::bus0(3, 0).unwrap();
+    for index in 0..bytes.len() {
+        for value in [0x00u8, 0x01, 0x80, 0xFF] {
+            let mut mutated = bytes.clone();
+            mutated[index] = value;
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || {
+                    let mut target = PciHostBridge::new();
+                    if !target.restore_state(&mutated) {
+                        return;
+                    }
+                    if let Some(device) = target.function_mut(address).and_then(|f| f.virtio_mut())
+                    {
+                        device.raise_msix(0);
+                        device.raise_msix(1);
+                        device.raise_msix(2);
+                        device.msix_table_write(pci::MSIX_TABLE_OFFSET, 4, 0xFFFF_FFFF);
+                        device.notify_config_change();
+                        let _ = device.take_msi_messages();
+                    }
+                },
+            ));
+            assert!(outcome.is_ok(), "panic at byte {index} value {value:#x}");
+        }
+    }
+}

@@ -57,7 +57,8 @@ use strat9_abi::vmm::{
     VmmImageInfo, VmmInfo, VmmIommuMap, VmmIommuPassthrough, VmmRegs,
     VmmVcpuInfo, VmmWorldEntry, VmmWorldStats, VMM_ABI_VERSION, VMM_CMDLINE_MAX,
     VMM_DISK_MAX_BYTES, VMM_DISK_SECTOR_SIZE, VMM_IOMMU_MAX_MAP_BYTES, VMM_LIST_MAX,
-    VMM_MODULE_MAX_BYTES, VMM_NAME_MAX, VMM_VCPU_LIST_MAX,
+    VMM_MODULE_MAX_BYTES, VMM_NAME_MAX, VMM_SNAPSHOT_FORMAT_VERSION, VMM_SNAPSHOT_MAX_BYTES,
+    VMM_VCPU_LIST_MAX,
 };
 
 /// Maximum size of a structure read from user space.
@@ -74,6 +75,14 @@ const MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
 pub const DESTROY_TIMEOUT_NS: u64 = 1_000_000_000;
 
 const _: () = assert!(VMM_MODULE_MAX_BYTES <= crate::memory::userslice::MAX_USER_SLICE_LEN);
+const _: () =
+    assert!(VMM_SNAPSHOT_MAX_BYTES <= crate::memory::userslice::MAX_USER_SLICE_LEN as u64);
+const _: () = assert!(
+    VMM_SNAPSHOT_FORMAT_VERSION == crate::s9vm::snapshot::VERSION
+);
+const _: () = assert!(
+    crate::s9vm::snapshot::MAX_VCPUS == vm::MAX_VCPUS_PER_WORLD
+);
 
 /// Serializes capability publication with world/vCPU destruction.
 ///
@@ -1422,7 +1431,7 @@ pub fn sys_vmm_snapshot_export(
     if buf_ptr == 0 || len == 0 {
         return Ok(needed);
     }
-    if len > crate::s9vm::snapshot::MAX_SNAPSHOT_BYTES as u64 {
+    if len > VMM_SNAPSHOT_MAX_BYTES {
         return Err(SyscallError::InvalidArgument);
     }
     if len < needed {
@@ -1446,10 +1455,7 @@ pub fn sys_vmm_snapshot_import(
         ..CapPermissions::none()
     };
     let world = vmm_world(vmm_handle, required)?;
-    if buf_ptr == 0
-        || len < 32
-        || len > crate::s9vm::snapshot::MAX_SNAPSHOT_BYTES as u64
-    {
+    if buf_ptr == 0 || len < 32 || len > VMM_SNAPSHOT_MAX_BYTES {
         return Err(SyscallError::InvalidArgument);
     }
     let mut bytes = alloc::vec![0u8; len as usize];

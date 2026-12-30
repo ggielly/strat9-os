@@ -2512,15 +2512,23 @@ impl PciHostBridge {
                 0 => FunctionKind::HostBridge,
                 1 => {
                     let device_type = u8v!();
+                    let Ok(mut device) = VirtioPciDevice::new(device_type) else {
+                        return false;
+                    };
+                    let expected_queues = device.common.num_queues();
+                    let expected_vectors = usize::from(device.msix_vector_count());
                     let device_features = u64v!();
                     let driver_features = u64v!();
                     let msix_config = u16v!();
                     let num_queues = u16v!();
+                    if num_queues != expected_queues {
+                        return false;
+                    }
                     let device_status = u8v!();
                     let config_generation = u8v!();
                     let queue_select = u16v!();
                     let queue_count = u32v!() as usize;
-                    if queue_count > 256 {
+                    if queue_count != usize::from(expected_queues) {
                         return false;
                     }
                     let mut queues = Vec::with_capacity(queue_count);
@@ -2541,11 +2549,15 @@ impl PciHostBridge {
                     }
                     let mut notifications = Vec::with_capacity(notification_count);
                     for _ in 0..notification_count {
-                        notifications.push(u16v!());
+                        let queue = u16v!();
+                        if queue >= expected_queues {
+                            return false;
+                        }
+                        notifications.push(queue);
                     }
                     let msix_control = u16v!();
                     let entry_count = u32v!() as usize;
-                    if entry_count > 256 {
+                    if entry_count != expected_vectors {
                         return false;
                     }
                     let mut msix_entries = Vec::with_capacity(entry_count);
@@ -2557,7 +2569,7 @@ impl PciHostBridge {
                         });
                     }
                     let pending_count = u32v!() as usize;
-                    if pending_count > 256 {
+                    if pending_count != entry_count {
                         return false;
                     }
                     let mut msix_pending = Vec::with_capacity(pending_count);
@@ -2572,13 +2584,9 @@ impl PciHostBridge {
                     for _ in 0..message_count {
                         msix_messages.push((u64v!(), u32v!()));
                     }
-                    let Ok(mut device) = VirtioPciDevice::new(device_type) else {
-                        return false;
-                    };
                     device.common.device_features = device_features;
                     device.common.driver_features = driver_features;
                     device.common.msix_config = msix_config;
-                    device.common.num_queues = num_queues;
                     device.common.device_status = device_status;
                     device.common.config_generation = config_generation;
                     device.common.queue_select = queue_select;
