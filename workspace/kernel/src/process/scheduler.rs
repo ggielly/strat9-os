@@ -1123,6 +1123,9 @@ pub struct GlobalSchedState {
 
 /// Performs the validate task context operation.
 fn validate_task_context(task: &Arc<Task>) -> Result<(), &'static str> {
+    if !task.kernel_stack.guard_ok() {
+        return Err("kernel stack underflow guard corrupted");
+    }
     let saved_rsp = unsafe { (*task.context.get()).saved_rsp };
     let stack_base = task.kernel_stack.virt_base.as_u64();
     let stack_top = stack_base.saturating_add(task.kernel_stack.size as u64);

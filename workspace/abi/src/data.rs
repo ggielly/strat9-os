@@ -1011,6 +1011,26 @@ pub struct TraceStats {
     pub dropped: u64,
 }
 
+/// A 256-bit privilege mask passed to privilege syscalls.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrivilegeMask {
+    /// One bit per privilege, in numeric order.
+    pub bits: [u64; 4],
+}
+/// Privilege state of a task, returned by `SYS_PRIV_QUERY`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrivilegeStateData {
+    /// Currently effective privileges.
+    pub effective: [u64; 4],
+    /// Privileges that may be raised into effective.
+    pub permitted: [u64; 4],
+    /// Privileges preserved across `exec`.
+    pub inheritable: [u64; 4],
+    /// Upper bound of every other set.
+    pub limit: [u64; 4],
+}
 macro_rules! assert_abi_struct {
     ($t:ty, $size:expr, $align:expr) => {
         static_assertions::assert_eq_size!($t, [u8; $size]);
@@ -1035,3 +1055,5 @@ assert_abi_struct!(PciDeviceInfo, 16, 4);
 assert_abi_struct!(SchedInfo, 96, 8);
 assert_abi_struct!(TraceRecord, 96, 8);
 assert_abi_struct!(TraceStats, 16, 8);
+assert_abi_struct!(PrivilegeMask, 32, 8);
+assert_abi_struct!(PrivilegeStateData, 128, 8);

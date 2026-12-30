@@ -47,6 +47,7 @@ pub mod audit;
 pub mod boot;
 pub mod capability;
 pub mod components;
+pub mod config_store;
 pub mod crypto;
 pub mod debug;
 pub mod debug_cfg;
@@ -61,13 +62,19 @@ pub mod hal;
 pub mod hardware;
 pub mod ipc;
 pub mod kaslr;
+pub mod kstat;
+pub mod live_update;
 pub mod log_ring;
 pub mod memory;
 pub mod namespace;
+pub mod nvlist;
+pub mod package;
 pub mod power;
 pub mod privilege;
+pub mod rbac;
 pub mod process;
 pub mod profiling;
+pub mod service;
 pub mod rtc_math;
 pub mod shell;
 pub mod silo;
@@ -312,6 +319,24 @@ fn register_initfs_module(module: &strat9_abi::boot::ModuleEntry) {
         panic!("Failed to register /initfs/{}: {:?}", path, e);
     } else {
         serial_println!("[init] Registered /initfs/{} ({} bytes)", path, len);
+    }
+
+    // Kernel driver modules are signed KMOD envelopes delivered as boot
+    // modules named `*.kmod`. They stay hidden from /initfs and are validated
+    // before any relocation; their init runs in the hardware stage.
+    if path.ends_with(".kmod") {
+        let data = unsafe { core::slice::from_raw_parts(base_virt, len) };
+        let owned: &'static str = alloc::boxed::Box::leak(
+            alloc::string::String::from(path).into_boxed_str(),
+        );
+        match crate::hardware::module_loader::load_signed_module(owned, data) {
+            Ok(base) => serial_println!(
+                "[kmod] loaded {} at {:#x}",
+                path,
+                base
+            ),
+            Err(err) => serial_println!("[kmod] rejected {}: {}", path, err),
+        }
     }
 }
 
@@ -1304,6 +1329,7 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
     crate::e9_println!("BA pre-hardware");
     serial_println!("[init] Components (hardware)...");
     vga_println!("[..] Initializing hardware components...");
+    component::set_parallel_runner(crate::components::run_components_parallel);
     if let Err(e) = component::init_all(component::InitStage::Hardware) {
         serial_println!("[WARN] Some hardware components failed: {:?}", e);
     }

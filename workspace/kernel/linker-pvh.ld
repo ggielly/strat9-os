@@ -40,6 +40,11 @@ SECTIONS
         __start_component_entries = .;
         KEEP(*(.component_entries))
         __stop_component_entries = .;
+        /* Driver registry entries */
+        . = ALIGN(8);
+        __start_driver_entries = .;
+        KEEP(*(.driver_entries))
+        __stop_driver_entries = .;
     } :data
 
     /* Uninitialized data (zero-filled) */

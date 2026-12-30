@@ -19,12 +19,6 @@ nav{background:var(--panel);border-right:1px solid var(--line);padding:14px 8px;
 nav h1{font-size:15px;color:var(--accent);padding:0 8px 12px}
 nav a{color:var(--muted);text-decoration:none;padding:7px 10px;border-radius:6px}
 nav a:hover{color:var(--text)}nav a[aria-current]{background:var(--bg);color:var(--accent);font-weight:600}
-nav .nav-group{display:flex;flex-direction:column;gap:2px}
-nav .nav-group-head{display:flex;align-items:center;justify-content:space-between;gap:6px;width:100%;border:0;background:none;color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.06em;padding:6px 10px 4px;border-radius:6px;text-align:left}
-nav .nav-group-head:hover{color:var(--text)}
-nav .nav-group-head .chev{transition:transform .15s}
-nav .nav-group-head[aria-expanded="false"] .chev{transform:rotate(-90deg)}
-nav .nav-group-items{display:flex;flex-direction:column;gap:2px}
 nav .foot{margin-top:auto;font-size:12px;color:var(--muted);padding:8px;display:grid;gap:8px}
 main{padding:18px 22px;min-width:0}
 h2{font-size:18px;margin-bottom:12px}h3{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin-bottom:8px}
@@ -55,17 +49,7 @@ dialog::backdrop{background:#0009}
 #toast{position:fixed;right:16px;bottom:16px;max-width:420px;background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--ok);border-radius:6px;padding:10px 14px}
 #toast.bad{border-left-color:var(--bad)}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--bad);margin-right:6px}.dot.on{background:var(--ok)}
-.menu{position:fixed;z-index:1000;min-width:160px;max-width:calc(100vw - 8px);background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:4px;box-shadow:0 8px 24px #0006;display:flex;flex-direction:column;gap:1px}
-.menu-item{display:flex;align-items:center;gap:8px;width:100%;text-align:left;border:0;background:none;padding:6px 10px;border-radius:5px;white-space:nowrap;color:var(--text);cursor:pointer}
-.menu-item:hover,.menu-item:focus-visible{background:var(--bg);outline:none}
-.menu-item:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
-.menu-item[aria-disabled="true"]{color:var(--muted);opacity:.55;cursor:not-allowed}
-.menu-item[aria-disabled="true"]:hover{background:none}
-.menu-item.danger{color:var(--bad)}
-.menu-item .chev{margin-left:auto;color:var(--muted)}
-.menu-item .ico{width:16px;text-align:center;flex:none}
-.menu-sep{height:1px;background:var(--line);margin:4px 2px}
-@media(max-width:700px){#app{grid-template-columns:1fr}nav{flex-direction:row;flex-wrap:wrap;border-right:0;border-bottom:1px solid var(--line)}nav h1{width:100%;padding-bottom:4px}nav .nav-group{flex:1 1 140px}nav .foot{margin:0;display:flex;align-items:center}main{padding:12px}}
+@media(max-width:700px){#app{grid-template-columns:1fr}nav{flex-direction:row;flex-wrap:wrap;border-right:0;border-bottom:1px solid var(--line)}nav h1{width:100%;padding-bottom:4px}nav .foot{margin:0;display:flex;align-items:center}main{padding:12px}}
 </style>
 </head>
 <body>
@@ -82,31 +66,16 @@ dialog::backdrop{background:#0009}
 <div id="app" hidden>
 <nav aria-label="Main">
   <h1>Strat9</h1>
-  <div class="nav-group" data-group="monitor">
-    <button type="button" class="nav-group-head" aria-expanded="true" aria-controls="nav-monitor">Monitor <span class="chev" aria-hidden="true">▾</span></button>
-    <div class="nav-group-items" id="nav-monitor">
-      <a href="#dashboard">Dashboard</a>
-      <a href="#processes">Processes</a>
-      <a href="#silos">Silos</a>
-    </div>
-  </div>
-  <div class="nav-group" data-group="storage">
-    <button type="button" class="nav-group-head" aria-expanded="true" aria-controls="nav-storage">Storage <span class="chev" aria-hidden="true">▾</span></button>
-    <div class="nav-group-items" id="nav-storage">
-      <a href="#files">Files</a>
-    </div>
-  </div>
-  <div class="nav-group" data-group="system">
-    <button type="button" class="nav-group-head" aria-expanded="true" aria-controls="nav-system">System <span class="chev" aria-hidden="true">▾</span></button>
-    <div class="nav-group-items" id="nav-system">
-      <a href="#terminal">Terminal</a>
-      <a href="#logs">Kernel log</a>
-      <a href="#network">Network</a>
-    </div>
-  </div>
+  <a href="#dashboard">Dashboard</a>
+  <a href="#processes">Processes</a>
+  <a href="#silos">Silos</a>
+  <a href="#files">Files</a>
+  <a href="#terminal">Terminal</a>
+  <a href="#logs">Kernel log</a>
+  <a href="#network">Network</a>
   <div class="foot">
     <span><span class="dot" id="dot"></span><span id="conn">connecting</span></span>
-    <button id="logout">Sign out</button>
+    <button type="button" id="logout">Sign out</button>
   </div>
 </nav>
 <main>
@@ -143,7 +112,9 @@ dialog::backdrop{background:#0009}
     <button type="button" id="f-up" title="Parent directory">↑</button>
     <input id="f-path" class="grow mono" aria-label="Path" value="/">
     <button>Go</button>
-    <button type="button" id="f-new" aria-haspopup="menu" aria-expanded="false">New / Add ▾</button>
+    <button type="button" id="f-newfile">New file</button>
+    <button type="button" id="f-mkdir">New folder</button>
+    <button type="button" id="f-upload">Upload</button>
     <input type="file" id="f-input" multiple hidden>
   </form>
   <div class="card scroll"><table><thead><tr><th>Name</th><th>Size</th><th>Mode</th><th></th></tr></thead><tbody id="f-body"></tbody></table></div>
@@ -209,212 +180,6 @@ function row(cells) {
   return tr;
 }
 const wrap = node => { const td = el('td'); td.append(node); return td; };
-/* ── data-driven menus ───────────────────────────────────────────────── */
-let menuSeq = 0, menuState = null;
-function renderer(items, layer) {
-  const panel = el('div', null, {className: 'menu', tabIndex: -1});
-  panel.id = 'menu-' + ++menuSeq;
-  panel.setAttribute('role', 'menu');
-  for (const item of items) {
-    if (!item) continue;
-    if (item.type === 'separator') {
-      const sep = el('div', null, {className: 'menu-sep'});
-      sep.setAttribute('role', 'separator');
-      panel.append(sep);
-      continue;
-    }
-    const enabled = typeof item.enabled === 'function' ? item.enabled() : item.enabled !== false;
-    const btn = el('button', null, {type: 'button', className: 'menu-item' + (item.danger ? ' danger' : '')});
-    btn.setAttribute('role', 'menuitem');
-    if (!enabled) btn.setAttribute('aria-disabled', 'true');
-    if (item.icon) {
-      const ico = el('span', item.icon, {className: 'ico'});
-      ico.setAttribute('aria-hidden', 'true');
-      btn.append(ico);
-    }
-    btn.append(el('span', item.label ?? ''));
-    const submenu = item.type === 'menu';
-    if (submenu) {
-      btn.setAttribute('aria-haspopup', 'menu');
-      btn.setAttribute('aria-expanded', 'false');
-      const chev = el('span', '▸', {className: 'chev'});
-      chev.setAttribute('aria-hidden', 'true');
-      btn.append(chev);
-    }
-    btn.onclick = e => {
-      e.stopPropagation();
-      if (!enabled) return;
-      if (submenu) openSub(layer, btn, item);
-      else {
-        closeMenu(true);
-        if (item.action) guard(() => item.action());
-      }
-    };
-    panel.append(btn);
-  }
-  return panel;
-}
-function makeLayer(items, parent, parentItem) {
-  const layer = {items, parent, parentItem, child: null, el: null};
-  layer.el = renderer(items, layer);
-  return layer;
-}
-function placeMenu(panel, x, y, trigger) {
-  const r = panel.getBoundingClientRect(), vw = innerWidth, vh = innerHeight, m = 4;
-  if (trigger) {
-    const t = trigger.getBoundingClientRect();
-    if (x + r.width > vw - m) x = t.right - r.width;
-    if (y + r.height > vh - m) y = t.top - r.height - 2;
-  } else {
-    if (x + r.width > vw - m) x -= r.width;
-    if (y + r.height > vh - m) y -= r.height;
-  }
-  panel.style.left = Math.max(m, Math.min(x, Math.max(m, vw - r.width - m))) + 'px';
-  panel.style.top = Math.max(m, Math.min(y, Math.max(m, vh - r.height - m))) + 'px';
-}
-const focusFirst = panel => {
-  const first = panel.querySelector('.menu-item:not([aria-disabled="true"])');
-  (first || panel).focus();
-};
-function closeAfter(layer) {
-  while (menuState && menuState.layers.length && menuState.layers[menuState.layers.length - 1] !== layer) {
-    const l = menuState.layers.pop();
-    l.el.remove();
-    if (l.parentItem) l.parentItem.setAttribute('aria-expanded', 'false');
-    if (l.parent) l.parent.child = null;
-  }
-}
-function closeTopLayer() {
-  if (!menuState || menuState.layers.length < 2) return;
-  const layer = menuState.layers.pop();
-  layer.el.remove();
-  if (layer.parent) layer.parent.child = null;
-  if (layer.parentItem) {
-    layer.parentItem.setAttribute('aria-expanded', 'false');
-    layer.parentItem.focus();
-  }
-}
-function openSub(parent, btn, item) {
-  const same = parent.child && parent.child.parentItem === btn;
-  closeAfter(parent);
-  if (same) return;
-  const child = makeLayer(item.items || [], parent, btn);
-  parent.child = child;
-  document.body.append(child.el);
-  child.el.style.visibility = 'hidden';
-  const r = btn.getBoundingClientRect(), cr = child.el.getBoundingClientRect();
-  let x = r.right + 1;
-  if (x + cr.width > innerWidth - 4) x = r.left - cr.width - 1;
-  let y = r.top;
-  if (y + cr.height > innerHeight - 4) y = Math.max(4, innerHeight - cr.height - 4);
-  child.el.style.left = Math.max(4, Math.min(x, Math.max(4, innerWidth - cr.width - 4))) + 'px';
-  child.el.style.top = Math.max(4, y) + 'px';
-  child.el.style.visibility = '';
-  btn.setAttribute('aria-expanded', 'true');
-  btn.setAttribute('aria-controls', child.el.id);
-  if (menuState) menuState.layers.push(child);
-  focusFirst(child.el);
-}
-function closeMenu(refocus) {
-  if (!menuState) return;
-  const st = menuState;
-  menuState = null;
-  for (const l of st.layers) l.el.remove();
-  document.removeEventListener('pointerdown', st.onDown, true);
-  document.removeEventListener('keydown', st.onKey, true);
-  if (st.trigger) {
-    st.trigger.setAttribute('aria-expanded', 'false');
-    st.trigger.removeAttribute('aria-controls');
-  }
-  if (!refocus) return;
-  const target = st.trigger || st.prevFocus;
-  if (target && target.isConnected && typeof target.focus === 'function') target.focus();
-}
-function openMenu(items, opts = {}) {
-  const trigger = opts.trigger || null;
-  if (menuState && trigger && menuState.trigger === trigger) { closeMenu(true); return; }
-  const prevFocus = document.activeElement;
-  if (menuState) closeMenu(false);
-  const root = makeLayer(items, null, null);
-  document.body.append(root.el);
-  root.el.style.visibility = 'hidden';
-  if (opts.x != null) placeMenu(root.el, opts.x, opts.y, null);
-  else {
-    const r = trigger.getBoundingClientRect();
-    placeMenu(root.el, r.left, r.bottom + 2, trigger);
-  }
-  root.el.style.visibility = '';
-  if (trigger) {
-    trigger.setAttribute('aria-expanded', 'true');
-    trigger.setAttribute('aria-controls', root.el.id);
-  }
-  const onDown = e => {
-    if (e.target.closest && e.target.closest('.menu')) return;
-    if (menuState && menuState.trigger && menuState.trigger.contains(e.target)) return;
-    closeMenu(false);
-  };
-  const onKey = e => {
-    if (!menuState) return;
-    const layers = menuState.layers;
-    const layer = layers[layers.length - 1];
-    const active = document.activeElement;
-    const enabledNodes = [...layer.el.querySelectorAll('.menu-item')]
-      .filter(n => n.getAttribute('aria-disabled') !== 'true');
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      if (layers.length > 1) closeTopLayer(); else closeMenu(true);
-      return;
-    }
-    if (e.key === 'Tab') { e.preventDefault(); closeMenu(true); return; }
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      e.preventDefault();
-      if (!enabledNodes.length) return;
-      let i = enabledNodes.indexOf(active);
-      i = i < 0 ? (e.key === 'ArrowDown' ? 0 : enabledNodes.length - 1)
-        : (i + (e.key === 'ArrowDown' ? 1 : -1) + enabledNodes.length) % enabledNodes.length;
-      enabledNodes[i].focus();
-      return;
-    }
-    if (e.key === 'Home' || e.key === 'End') {
-      e.preventDefault();
-      if (enabledNodes.length) enabledNodes[e.key === 'Home' ? 0 : enabledNodes.length - 1].focus();
-      return;
-    }
-    if (e.key === 'ArrowRight') {
-      if (active && active.getAttribute('aria-haspopup') === 'menu' && active.getAttribute('aria-disabled') !== 'true') {
-        e.preventDefault();
-        active.click();
-      }
-      return;
-    }
-    if (e.key === 'ArrowLeft') {
-      e.preventDefault();
-      if (layers.length > 1) closeTopLayer(); else closeMenu(true);
-    }
-  };
-  menuState = {layers: [root], trigger, prevFocus, onDown, onKey};
-  document.addEventListener('pointerdown', onDown, true);
-  document.addEventListener('keydown', onKey, true);
-  focusFirst(root.el);
-}
-function menuButton(btn, items) {
-  btn.setAttribute('aria-haspopup', 'menu');
-  btn.setAttribute('aria-expanded', 'false');
-  btn.onclick = () => openMenu(typeof items === 'function' ? items() : items, {trigger: btn});
-  return btn;
-}
-function menuCell(label, items) {
-  const td = el('td', null, {className: 'act'});
-  td.append(menuButton(el('button', label, {type: 'button'}), items));
-  return td;
-}
-function bindContext(tr, items) {
-  tr.oncontextmenu = e => {
-    e.preventDefault();
-    openMenu(typeof items === 'function' ? items() : items, {x: e.clientX, y: e.clientY});
-  };
-  return tr;
-}
 function toast(message, bad) {
   const t = $('toast');
   t.textContent = message;
@@ -445,7 +210,6 @@ const post = (url, body) => api(url, {method: 'POST', body});
 
 /* ── session ─────────────────────────────────────────────────────────── */
 function signOut(message) {
-  closeMenu(false);
   if ($('editor').open) {
     if (dirty()) editorDraft = {path: $('e-path').textContent, text: $('e-text').value, original};
     $('editor').close();
@@ -520,23 +284,26 @@ function renderProcesses() {
   const list = status.processes
     .filter(p => `${p.pid} ${p.name} ${p.silo}`.toLowerCase().includes(q))
     .sort((a, b) => sortDir * String(a[sortKey]).localeCompare(String(b[sortKey]), undefined, {numeric: true}));
-  const kill = (p, sig, name) => async () => {
-    if (!confirm(`Send ${name} to ${p.name} (PID ${p.pid})?`)) return;
-    await post(`/api/kill?pid=${p.pid}&sig=${sig}`);
-    toast(`${name} sent to ${p.pid}`);
-    await refresh();
-  };
-  const items = p => {
+  $('p-body').replaceChildren(...list.map(p => {
     const can = p.pid > 2 && !p.state.startsWith('Z');
-    return [
-      {type: 'action', label: 'Stop', enabled: can, action: kill(p, 15, 'SIGTERM')},
-      {type: 'action', label: 'Kill', enabled: can, action: kill(p, 9, 'SIGKILL'), danger: true}
-    ];
-  };
-  $('p-body').replaceChildren(...list.map(p => bindContext(row([
-    p.pid, p.ppid, p.name, p.state, p.silo || '-', p.mem ? size(Number(p.mem)) : '-',
-    menuCell('Actions ▾', () => items(p))
-  ]), () => items(p))));
+    const action = (label, sig, name, danger) => {
+      const btn = el('button', label, {
+        type: 'button',
+        className: danger ? 'danger' : '',
+        onclick: () => guard(async () => {
+          if (!confirm(`Send ${name} to ${p.name} (PID ${p.pid})?`)) return;
+          await post(`/api/kill?pid=${p.pid}&sig=${sig}`);
+          toast(`${name} sent to ${p.pid}`);
+          await refresh();
+        })
+      });
+      if (!can) btn.disabled = true;
+      return btn;
+    };
+    const actions = el('td', null, {className: 'act'});
+    actions.append(action('Stop', 15, 'SIGTERM', false), action('Kill', 9, 'SIGKILL', true));
+    return row([p.pid, p.ppid, p.name, p.state, p.silo || '-', p.mem ? size(Number(p.mem)) : '-', actions]);
+  }));
 }
 $('p-filter').oninput = renderProcesses;
 function updateSortAria() {
@@ -576,12 +343,11 @@ async function openDir(path) {
     const full = join(cwd, f.name);
     const name = el('button', f.dir ? f.name + '/' : f.name,
       {type: 'button', className: 'name', onclick: () => guard(() => f.dir ? openDir(full) : editFile(full))});
-    const items = () => [
-      ...(f.dir ? [] : [{type: 'action', label: 'Download', action: () => download(full, f.name)}]),
-      {type: 'action', label: 'Rename', action: () => rename(full)},
-      {type: 'action', label: 'Delete', action: () => remove(full, f.dir), danger: true}
-    ];
-    return bindContext(row([name, f.dir ? '-' : size(f.size), f.mode, menuCell('Actions ▾', items)]), items);
+    const actions = el('td', null, {className: 'act'});
+    if (!f.dir) actions.append(el('button', 'Download', {type: 'button', onclick: () => guard(() => download(full, f.name))}));
+    actions.append(el('button', 'Rename', {type: 'button', onclick: () => guard(() => rename(full))}));
+    actions.append(el('button', 'Delete', {type: 'button', className: 'danger', onclick: () => guard(() => remove(full, f.dir))}));
+    return row([name, f.dir ? '-' : size(f.size), f.mode, actions]);
   }));
   if (!entries.length) $('f-body').append(row(['Empty directory', '', '', '']));
 }
@@ -680,20 +446,18 @@ const exists = name => [...$('f-body').querySelectorAll('.name')].some(b => b.te
 
 $('f-nav').onsubmit = e => { e.preventDefault(); guard(() => openDir($('f-path').value || '/')); };
 $('f-up').onclick = () => guard(() => openDir(cwd.replace(/\/[^/]*\/?$/, '') || '/'));
-menuButton($('f-new'), [
-  {type: 'action', label: 'New file', action: async () => {
-    const name = prompt('File name');
-    if (!name) return;
-    if (exists(name)) throw new Error(name + ' already exists');
-    showEditor(join(cwd, name), '');
-    original = null; // lets "Save" create an empty file and warns on close
-  }},
-  {type: 'action', label: 'New folder', action: async () => {
-    const name = prompt('Folder name');
-    if (name) await fsop('mkdir', join(cwd, name));
-  }},
-  {type: 'action', label: 'Upload', action: () => $('f-input').click()}
-]);
+$('f-newfile').onclick = () => guard(async () => {
+  const name = prompt('File name');
+  if (!name) return;
+  if (exists(name)) throw new Error(name + ' already exists');
+  showEditor(join(cwd, name), '');
+  original = null; // lets "Save" create an empty file and warns on close
+});
+$('f-mkdir').onclick = () => guard(async () => {
+  const name = prompt('Folder name');
+  if (name) await fsop('mkdir', join(cwd, name));
+});
+$('f-upload').onclick = () => $('f-input').click();
 $('f-input').onchange = () => guard(async () => {
   const dir = cwd;
   try {
@@ -767,24 +531,6 @@ $('l-refresh').onclick = () => guard(loadLog);
 $('l-save').onclick = () => save(new Blob([logText]), 'strat9-kernel.log');
 
 /* ── navigation and polling ──────────────────────────────────────────── */
-const NAV_STORAGE = 'nav-collapsed';
-let collapsedGroups = new Set();
-try { collapsedGroups = new Set(JSON.parse(sessionStorage.getItem(NAV_STORAGE) || '[]')); } catch {}
-function saveNav() { try { sessionStorage.setItem(NAV_STORAGE, JSON.stringify([...collapsedGroups])); } catch {} }
-function setGroup(name, collapsed) {
-  if (collapsed) collapsedGroups.add(name); else collapsedGroups.delete(name);
-  const g = document.querySelector(`.nav-group[data-group="${name}"]`);
-  if (g) {
-    g.querySelector('.nav-group-head').setAttribute('aria-expanded', String(!collapsed));
-    g.querySelector('.nav-group-items').hidden = collapsed;
-  }
-  saveNav();
-}
-for (const g of document.querySelectorAll('.nav-group')) {
-  const name = g.dataset.group;
-  setGroup(name, collapsedGroups.has(name));
-  g.querySelector('.nav-group-head').onclick = () => setGroup(name, !collapsedGroups.has(name));
-}
 const view = () => ($(location.hash.slice(1))?.tagName === 'SECTION' ? location.hash.slice(1) : 'dashboard');
 function route() {
   const name = view();
@@ -792,10 +538,6 @@ function route() {
   for (const a of document.querySelectorAll('nav a')) {
     const active = a.hash === '#' + name;
     if (active) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
-    if (active) {
-      const group = a.closest('.nav-group');
-      if (group && collapsedGroups.has(group.dataset.group)) setGroup(group.dataset.group, false);
-    }
   }
   if (!token) return;
   if (name === 'files') guard(() => openDir(cwd));

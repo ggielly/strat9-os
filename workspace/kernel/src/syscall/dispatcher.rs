@@ -39,8 +39,8 @@ use crate::ipc::{channel, port, semaphore, shared_ring, ChanId, PortId, RingId, 
 
 use super::{
     chan, debug, error::SyscallError, exec::sys_execve, fork::sys_fork, iommu, ipc_port, ipc_ring,
-    ipc_v2, net, numbers::*, pci, process as proc_sys, sched, semaphore as sem_handler, trace,
-    transport, volume, SyscallFrame,
+    ipc_v2, net, numbers::*, pci, privilege as priv_sys, process as proc_sys, sched,
+    semaphore as sem_handler, trace, transport, volume, SyscallFrame,
 };
 #[cfg(target_arch = "x86_64")]
 use super::vmm;
@@ -356,8 +356,14 @@ pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_CHAN_RECV_TIMEOUT => chan::sys_chan_recv_timeout(arg1, arg2, arg3),
         SYS_CHAN_TRY_RECV => chan::sys_chan_try_recv(arg1, arg2),
         SYS_CHAN_CLOSE => chan::sys_chan_close(arg1),
-        SYS_MODULE_LOAD => silo::sys_module_load(arg1, arg2),
-        SYS_MODULE_UNLOAD => silo::sys_module_unload(arg1),
+        SYS_MODULE_LOAD => {
+            priv_sys::require_privilege(crate::privilege::Privilege::ModuleLoad, "module_load")?;
+            silo::sys_module_load(arg1, arg2)
+        }
+        SYS_MODULE_UNLOAD => {
+            priv_sys::require_privilege(crate::privilege::Privilege::ModuleLoad, "module_unload")?;
+            silo::sys_module_unload(arg1)
+        }
         SYS_MODULE_GET_SYMBOL => silo::sys_module_get_symbol(arg1, arg2),
         SYS_MODULE_QUERY => silo::sys_module_query(arg1, arg2),
         SYS_OPEN => sys_open(arg1, arg2, arg3),
@@ -603,7 +609,10 @@ pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
             let flags = i32::try_from(arg2).map_err(|_| SyscallError::InvalidArgument)?;
             super::time::sys_clock_nanosleep(clock_id, flags, arg3, arg4)
         }
-        SYS_DEBUG_LOG => debug::sys_debug_log(arg1, arg2),
+        SYS_DEBUG_LOG => {
+            priv_sys::require_privilege(crate::privilege::Privilege::Debug, "debug_log")?;
+            debug::sys_debug_log(arg1, arg2)
+        }
         SYS_GETRANDOM => {
             let flags = u32::try_from(arg3).map_err(|_| SyscallError::InvalidArgument)?;
             super::random::sys_getrandom(arg1, arg2 as usize, flags)
@@ -612,6 +621,11 @@ pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_TRACE_READ => trace::sys_trace_read(arg1, arg2, arg3),
         SYS_SET_ROBUST_LIST => super::robust_list::sys_set_robust_list(arg1, arg2 as usize),
         SYS_GET_ROBUST_LIST => super::robust_list::sys_get_robust_list(arg1 as i64, arg2, arg3),
+        //  Action privileges (612-615) ==========================================
+        SYS_PRIV_QUERY => priv_sys::sys_priv_query(arg1),
+        SYS_PRIV_RAISE => priv_sys::sys_priv_raise(arg1),
+        SYS_PRIV_LOWER => priv_sys::sys_priv_lower(arg1),
+        SYS_PRIV_DROP => priv_sys::sys_priv_drop(arg1),
 
         // Silo management (700-799) ========================================
         SYS_SILO_CREATE => silo::sys_silo_create(arg1),
@@ -639,7 +653,10 @@ pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
                 | (strat9_abi::ABI_VERSION_MINOR as u64))
         }
         SYS_GETCMDLINE => crate::boot::cmdline::sys_getcmdline(arg1, arg2),
-        SYS_REBOOT => crate::power::sys_reboot(arg1),
+        SYS_REBOOT => {
+            priv_sys::require_privilege(crate::privilege::Privilege::Reboot, "reboot")?;
+            crate::power::sys_reboot(arg1)
+        }
         _ => {
             log::warn!("Unknown syscall: {} (0x{:x})", syscall_num, syscall_num);
             Err(SyscallError::NotImplemented)

@@ -437,6 +437,12 @@ impl VirtioBlockDevice {
                 memory::allocate_phys_contiguous(token, buf_order)
             })
             .map_err(|_| BlockError::NotReady)?;
+            if !crate::hardware::module::charge_dma("virtio_block", buf_size) {
+                crate::sync::with_irqs_disabled(|token| {
+                    memory::free_phys_contiguous(token, buf_frame, buf_order);
+                });
+                return Err(BlockError::NotReady);
+            }
             let buf_phys = buf_frame.start_address.as_u64();
             let buf_virt = crate::memory::phys_to_virt(buf_phys);
             let buf_device = self.dma.translate(buf_phys, buf_size, DmaProt::READ_WRITE);
@@ -461,6 +467,7 @@ impl VirtioBlockDevice {
             crate::sync::with_irqs_disabled(|token| {
                 memory::free_phys_contiguous(token, frame, order);
             });
+            crate::hardware::module::release_dma("virtio_block", len);
         }
     }
 
@@ -753,6 +760,11 @@ pub fn init() {
         }
     };
 
+    let handle = match pci_dev.claim("virtio_block") {
+        Ok(handle) => handle,
+        Err(_) => return,
+    };
+
     // Read interrupt line from PCI config
     let irq_line = pci_dev.read_config_u8(pci::config::INTERRUPT_LINE);
 
@@ -769,9 +781,11 @@ pub fn init() {
             crate::arch::idt::register_virtio_block_irq(irq_line);
 
             log::info!("VirtIO-blk: Device initialized on IRQ {}", irq_line);
+            let _ = handle.start();
         }
         Err(e) => {
             log::error!("VirtIO-blk: Failed to initialize device: {}", e);
+            handle.fail();
         }
     }
 }

@@ -106,6 +106,8 @@ impl CommandRegistry {
         registry.register("cpuinfo", sys::cmd_cpuinfo);
         registry.register("dmesg", util::cmd_dmesg);
         registry.register("audit", util::cmd_audit);
+        registry.register("errlog", util::cmd_errlog);
+        registry.register("kstat", util::cmd_kstat);
         registry.register("env", util::cmd_env);
         registry.register("setenv", util::cmd_setenv);
         registry.register("unsetenv", util::cmd_unsetenv);

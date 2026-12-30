@@ -27,6 +27,7 @@
 
 mod memory_account;
 pub(crate) use memory_account::{IpcResource, SiloMemoryAccount};
+pub mod checkpoint;
 pub mod grant;
 use grant::GrantEntry;
 

@@ -232,20 +232,27 @@ fn section_entries() -> &'static [ComponentEntry] {
 
 // ========== init_all ========================================
 
-/// Orders the components of `stage` and validates metadata.
-///
-/// Pure over the entry slice so ordering, duplicate-name and cross-stage
-/// dependency cases can be tested without the linker section.
-fn plan_stage<'a>(
+/// Validated dependency graph for one stage.
+struct StageGraph<'a> {
+    components: Vec<&'a ComponentEntry>,
+    adj: Vec<Vec<usize>>,
+    in_degree: Vec<usize>,
+}
+
+fn build_stage_graph<'a>(
     entries: &'a [ComponentEntry],
     stage: InitStage,
-) -> Result<Vec<&'a ComponentEntry>, ComponentInitError> {
+) -> Result<StageGraph<'a>, ComponentInitError> {
     let components: Vec<&ComponentEntry> = entries
         .iter()
         .filter(|entry| entry.stage == stage)
         .collect();
     if components.is_empty() {
-        return Ok(Vec::new());
+        return Ok(StageGraph {
+            components,
+            adj: Vec::new(),
+            in_degree: Vec::new(),
+        });
     }
 
     let n = components.len();
@@ -314,6 +321,31 @@ fn plan_stage<'a>(
         }
     }
 
+    Ok(StageGraph {
+        components,
+        adj,
+        in_degree,
+    })
+}
+
+/// Orders the components of `stage` sequentially, validating metadata.
+///
+/// Pure over the entry slice so ordering, duplicate-name and cross-stage
+/// dependency cases can be tested without the linker section.
+fn plan_stage<'a>(
+    entries: &'a [ComponentEntry],
+    stage: InitStage,
+) -> Result<Vec<&'a ComponentEntry>, ComponentInitError> {
+    let StageGraph {
+        components,
+        adj,
+        mut in_degree,
+    } = build_stage_graph(entries, stage)?;
+    if components.is_empty() {
+        return Ok(Vec::new());
+    }
+    let n = components.len();
+
     // Kahn's topological sort with priority as the tiebreaker.
     let mut ready: Vec<usize> = (0..n).filter(|&i| in_degree[i] == 0).collect();
     ready.sort_by_key(|&i| components[i].priority);
@@ -351,6 +383,72 @@ fn plan_stage<'a>(
     Ok(ordered.into_iter().map(|idx| components[idx]).collect())
 }
 
+/// Plans the stage in dependency waves: every entry in a wave is mutually
+/// independent and may run concurrently. Entries within a wave are sorted by
+/// priority, and waves are ordered so all dependencies finish before their
+/// dependents start.
+fn plan_stage_waves<'a>(
+    entries: &'a [ComponentEntry],
+    stage: InitStage,
+) -> Result<Vec<Vec<&'a ComponentEntry>>, ComponentInitError> {
+    let StageGraph {
+        components,
+        adj,
+        mut in_degree,
+    } = build_stage_graph(entries, stage)?;
+    if components.is_empty() {
+        return Ok(Vec::new());
+    }
+    let n = components.len();
+    let mut ready: Vec<usize> = (0..n).filter(|&i| in_degree[i] == 0).collect();
+    let mut done = vec![false; n];
+    let mut waves: Vec<Vec<&ComponentEntry>> = Vec::new();
+    let mut planned = 0usize;
+
+    while !ready.is_empty() {
+        ready.sort_by_key(|&i| components[i].priority);
+        let mut next = Vec::new();
+        for &idx in &ready {
+            done[idx] = true;
+            for &succ in &adj[idx] {
+                in_degree[succ] -= 1;
+                if in_degree[succ] == 0 {
+                    next.push(succ);
+                }
+            }
+        }
+        planned += ready.len();
+        waves.push(ready.iter().map(|&idx| components[idx]).collect());
+        ready = next;
+    }
+
+    if planned != n {
+        log::error!(
+            "[component] Dependency cycle in {:?} stage : cyclic components will run last",
+            stage
+        );
+        let mut remaining: Vec<usize> = (0..n).filter(|&i| !done[i]).collect();
+        remaining.sort_by_key(|&i| components[i].priority);
+        waves.push(remaining.iter().map(|&idx| components[idx]).collect());
+    }
+
+    Ok(waves)
+}
+
+/// Optional host-provided executor for independent components of a wave.
+/// Returns results in the same order as `entries`.
+pub type ParallelRunner =
+    fn(&[&'static ComponentEntry]) -> Vec<Result<(), ComponentInitError>>;
+
+static PARALLEL_RUNNER: spin::Mutex<Option<ParallelRunner>> = spin::Mutex::new(None);
+
+/// Install (or replace) the parallel executor used by [`init_all`] when a
+/// stage has independent components. Must be called after the scheduler is
+/// live; pre-scheduler stages keep the sequential path.
+pub fn set_parallel_runner(runner: ParallelRunner) {
+    *PARALLEL_RUNNER.lock() = Some(runner);
+}
+
 /// Initialize all components registered for `stage` in dependency order.
 ///
 /// ## Algorithm (Kahn's topological sort)
@@ -373,7 +471,25 @@ fn plan_stage<'a>(
 /// skipped); the first failure is returned to the caller.
 pub fn init_all(stage: InitStage) -> Result<(), ComponentInitError> {
     let entries = section_entries();
-    let ordered = plan_stage(entries, stage)?;
+    let runner = *PARALLEL_RUNNER.lock();
+    let waves = match runner {
+        Some(_) => Some(plan_stage_waves(entries, stage)?),
+        None => None,
+    };
+    let parallel = waves
+        .as_ref()
+        .map_or(false, |w| w.iter().any(|wave| wave.len() > 1));
+    let ordered: Vec<&'static ComponentEntry> = if parallel {
+        waves
+            .as_ref()
+            .expect("waves planned")
+            .iter()
+            .flatten()
+            .copied()
+            .collect()
+    } else {
+        plan_stage(entries, stage)?
+    };
 
     if ordered.is_empty() {
         log::info!("[component] No components registered for {:?} stage", stage);
@@ -385,6 +501,9 @@ pub fn init_all(stage: InitStage) -> Result<(), ComponentInitError> {
         stage,
         ordered.len()
     );
+    if parallel {
+        log::info!("[component] {:?} stage : parallel execution enabled", stage);
+    }
 
     for e in &ordered {
         log::info!(
@@ -401,16 +520,32 @@ pub fn init_all(stage: InitStage) -> Result<(), ComponentInitError> {
 
     let mut failed = 0usize;
     let mut first_failed: Option<&'static str> = None;
-    for entry in ordered {
-        match (entry.init_fn)() {
-            Ok(()) => log::info!("[component]   OK  {}", entry.name),
-            Err(e) => {
-                log::error!("[component]   ERR {}: {}", entry.name, e);
-                failed += 1;
-                if first_failed.is_none() {
-                    first_failed = Some(entry.name);
-                }
+    let mut record = |entry: &ComponentEntry, result: Result<(), ComponentInitError>| match result {
+        Ok(()) => log::info!("[component]   OK  {}", entry.name),
+        Err(e) => {
+            log::error!("[component]   ERR {}: {}", entry.name, e);
+            failed += 1;
+            if first_failed.is_none() {
+                first_failed = Some(entry.name);
             }
+        }
+    };
+    if parallel {
+        let runner = runner.expect("parallel runner present");
+        let waves = waves.as_ref().expect("waves planned");
+        for wave in waves {
+            let results = if wave.len() > 1 {
+                runner(wave)
+            } else {
+                vec![(wave[0].init_fn)()]
+            };
+            for (entry, result) in wave.iter().zip(results) {
+                record(entry, result);
+            }
+        }
+    } else {
+        for entry in ordered {
+            record(entry, (entry.init_fn)());
         }
     }
 
@@ -523,6 +658,30 @@ mod tests {
         let ordered = plan_stage(&EARLIER, InitStage::Kthread).unwrap();
         assert_eq!(ordered.len(), 1);
         assert_eq!(ordered[0].name, "second");
+    }
+
+    #[test]
+    fn plan_waves_groups_independent_components() {
+        static WAVE_ENTRIES: [ComponentEntry; 5] = [
+            ComponentEntry::new("root", InitStage::Hardware, ok_init, "test", 0, &[]),
+            ComponentEntry::new("a", InitStage::Hardware, ok_init, "test", 2, &["root"]),
+            ComponentEntry::new("b", InitStage::Hardware, ok_init, "test", 1, &["root"]),
+            ComponentEntry::new(
+                "join",
+                InitStage::Hardware,
+                ok_init,
+                "test",
+                0,
+                &["a", "b"],
+            ),
+            ComponentEntry::new("c", InitStage::Hardware, ok_init, "test", 3, &["root"]),
+        ];
+        let waves = plan_stage_waves(&WAVE_ENTRIES, InitStage::Hardware).unwrap();
+        let names: Vec<Vec<&str>> = waves
+            .iter()
+            .map(|w| w.iter().map(|e| e.name).collect())
+            .collect();
+        assert_eq!(names, vec![vec!["root"], vec!["b", "a", "c"], vec!["join"]]);
     }
 
     #[test]

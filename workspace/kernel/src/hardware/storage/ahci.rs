@@ -1282,6 +1282,23 @@ impl AhciController {
         })
         .ok_or(AhciError::NoController)?;
 
+        let handle = match pci_dev.claim("ahci") {
+            Ok(handle) => handle,
+            Err(_) => return Err(AhciError::NoController),
+        };
+        match Self::init_with_device(pci_dev) {
+            Ok(controller) => {
+                let _ = handle.start();
+                Ok(controller)
+            }
+            Err(error) => {
+                handle.fail();
+                Err(error)
+            }
+        }
+    }
+
+    unsafe fn init_with_device(pci_dev: pci::PciDevice) -> Result<Self, AhciError> {
         log::info!("AHCI: found controller at {:?}", pci_dev.address);
 
         // Enable bus-mastering and memory-space access (required for DMA)
@@ -1365,6 +1382,10 @@ impl AhciController {
             // Allocate one 4 KB frame for CLB + FIS + CTAB
             let frame = crate::sync::with_irqs_disabled(|token| memory::allocate_frame(token))
                 .map_err(|_| AhciError::Alloc)?;
+            if !crate::hardware::module::charge_dma("ahci", 4096) {
+                crate::sync::with_irqs_disabled(|token| memory::free_frame(token, frame));
+                return Err(AhciError::Alloc);
+            }
 
             let mem_phys = frame.start_address.as_u64();
             let mem_virt = phys_to_virt(mem_phys);
@@ -1405,6 +1426,7 @@ impl AhciController {
                     wr32(pvirt, PORT_FBU, 0);
                 }
                 crate::sync::with_irqs_disabled(|token| memory::free_frame(token, frame));
+                crate::hardware::module::release_dma("ahci", 4096);
                 continue;
             }
 

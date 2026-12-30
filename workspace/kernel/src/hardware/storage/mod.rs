@@ -29,11 +29,53 @@ pub mod nvme;
 pub mod virtio_block;
 pub mod volmgr;
 
+use crate::hardware::pci_client;
+
+fn probe_ahci() -> Result<(), &'static str> {
+    ahci::init();
+    Ok(())
+}
+fn probe_nvme() -> Result<(), &'static str> {
+    nvme::init();
+    Ok(())
+}
+fn probe_virtio_block() -> Result<(), &'static str> {
+    virtio_block::init();
+    Ok(())
+}
+
+const STORAGE_CRIT: [pci_client::ProbeCriteria; 1] = [pci_client::ProbeCriteria {
+    vendor_id: None,
+    device_id: None,
+    class_code: Some(pci_client::class::MASS_STORAGE),
+    subclass: None,
+    prog_if: None,
+}];
+
+crate::driver_descriptor!(DRIVER_AHCI, "ahci", crate::hardware::driver::DriverClass::Storage, 10, &STORAGE_CRIT, probe_ahci);
+crate::driver_descriptor!(DRIVER_NVME, "nvme", crate::hardware::driver::DriverClass::Storage, 20, &STORAGE_CRIT, probe_nvme);
+crate::driver_descriptor!(DRIVER_VIRTIO_BLOCK, "virtio_block", crate::hardware::driver::DriverClass::Storage, 40, &STORAGE_CRIT, probe_virtio_block);
+
+#[cfg(target_arch = "x86_64")]
+mod legacy_storage {
+    use super::ata_legacy;
+    use crate::hardware::pci_client;
+
+    fn probe_ata() -> Result<(), &'static str> {
+        ata_legacy::init();
+        Ok(())
+    }
+    const ATA_CRIT: [pci_client::ProbeCriteria; 1] = [pci_client::ProbeCriteria {
+        vendor_id: None,
+        device_id: None,
+        class_code: None,
+        subclass: None,
+        prog_if: None,
+    }];
+    crate::driver_descriptor!(DRIVER_ATA_LEGACY, "ata_legacy", crate::hardware::driver::DriverClass::Storage, 30, &ATA_CRIT, probe_ata);
+}
+
 /// Performs the init operation.
 pub fn init() {
-    ahci::init();
-    nvme::init();
-    #[cfg(target_arch = "x86_64")]
-    ata_legacy::init();
-    virtio_block::init();
+    crate::hardware::driver::run_class(crate::hardware::driver::DriverClass::Storage);
 }

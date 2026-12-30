@@ -1768,6 +1768,32 @@ pub const SYS_SET_ROBUST_LIST: usize = 610;
 /// - `len_ptr`: pointer to receive the list length
 pub const SYS_GET_ROBUST_LIST: usize = 611;
 
+/// Query the calling task's action privileges.
+///
+/// - `out_ptr`: pointer to a `PrivilegeStateData` structure (128 bytes)
+///
+/// Returns `0` on success.
+pub const SYS_PRIV_QUERY: usize = 612;
+/// Raise privileges from the permitted set into the effective set.
+///
+/// - `mask_ptr`: pointer to a `PrivilegeMask` structure (32 bytes)
+///
+/// Returns `0` on success, `-EPERM` when a requested privilege is not permitted.
+pub const SYS_PRIV_RAISE: usize = 613;
+/// Lower privileges: remove them from the effective set only.
+///
+/// - `mask_ptr`: pointer to a `PrivilegeMask` structure (32 bytes)
+///
+/// Returns `0` on success, or `-EFAULT` on an invalid pointer.
+pub const SYS_PRIV_LOWER: usize = 614;
+/// Permanently revoke privileges from every set (effective, permitted,
+/// inheritable and limit).
+///
+/// - `mask_ptr`: pointer to a `PrivilegeMask` structure (32 bytes)
+///
+/// Returns `0` on success, or `-EFAULT` on an invalid pointer.
+pub const SYS_PRIV_DROP: usize = 615;
+
 // ── Block 700-799: Module Management (.cmod) ────────────────────────────────
 
 /// Load a kernel module from a CMOD binary.

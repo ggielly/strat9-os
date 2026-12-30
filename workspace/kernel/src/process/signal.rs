@@ -639,75 +639,79 @@ fn deliver_pending_signal_inner(
     // signal-consumption path executing on behalf of the same task. Signal
     // senders may still add new bits concurrently, so try_consume remains the
     // authority for actually claiming the signal selected by the peek.
-    let signal = match task
-        .pending_signals
-        .peek_one_unblocked(&task.blocked_signals)
-    {
-        Some(s) => s,
-        None => return false,
-    };
+    // Consume ignored/default-ignored/stopped signals in a loop so a
+    // catchable signal queued behind them (e.g. SIGSYS after SIGCHLD) is
+    // delivered on this return-to-user instead of being deferred forever by
+    // callers that only invoke delivery once per syscall.
+    let (signal, action) = loop {
+        let signal = match task
+            .pending_signals
+            .peek_one_unblocked(&task.blocked_signals)
+        {
+            Some(s) => s,
+            None => return false,
+        };
 
-    let action = unsafe {
-        let actions = &*task.process.signal_actions.get();
-        actions[signal.as_u32() as usize]
-    };
+        let action = unsafe {
+            let actions = &*task.process.signal_actions.get();
+            actions[signal.as_u32() as usize]
+        };
 
-    if action.is_ignore() {
-        debug_assert!(
-            task.pending_signals.try_consume(signal),
-            "signal vanished between peek and consume (ignore path)"
-        );
-        return true;
-    }
-
-    if action.is_default() {
-        match signal.default_action() {
-            DefaultAction::Ign | DefaultAction::Cont => {
-                debug_assert!(
-                    task.pending_signals.try_consume(signal),
-                    "signal vanished between peek and consume (ign/cont path)"
-                );
-                return true;
+        if action.is_ignore() {
+            if !task.pending_signals.try_consume(signal) {
+                return false;
             }
-            DefaultAction::Stop => {
-                if mode == SignalDeliveryMode::InterruptReturn {
-                    // Stop requires task suspension : not safe from IRQ context.
-                    // Leave the signal pending; the syscall-return path will deliver it.
-                    task.irq_signal_delivery_blocked
-                        .store(true, Ordering::Release);
-                    SIGNAL_IRQ_DEFERRED_COUNT.fetch_add(1, Ordering::Relaxed);
-                    return false;
+            continue;
+        }
+
+        if action.is_default() {
+            match signal.default_action() {
+                DefaultAction::Ign | DefaultAction::Cont => {
+                    if !task.pending_signals.try_consume(signal) {
+                        return false;
+                    }
+                    continue;
                 }
-                debug_assert!(
-                    task.pending_signals.try_consume(signal),
-                    "signal vanished between peek and consume (stop path)"
-                );
-                return true;
-            }
-            DefaultAction::Term | DefaultAction::Core => {
-                if mode == SignalDeliveryMode::InterruptReturn {
-                    // kill_task requires a scheduler operation : not safe from IRQ context.
-                    // Leave the signal pending; the syscall-return path will deliver it.
-                    task.irq_signal_delivery_blocked
-                        .store(true, Ordering::Release);
-                    SIGNAL_IRQ_DEFERRED_COUNT.fetch_add(1, Ordering::Relaxed);
-                    return false;
+                DefaultAction::Stop => {
+                    if mode == SignalDeliveryMode::InterruptReturn {
+                        // Stop requires task suspension : not safe from IRQ context.
+                        // Leave the signal pending; the syscall-return path will deliver it.
+                        task.irq_signal_delivery_blocked
+                            .store(true, Ordering::Release);
+                        SIGNAL_IRQ_DEFERRED_COUNT.fetch_add(1, Ordering::Relaxed);
+                        return false;
+                    }
+                    if !task.pending_signals.try_consume(signal) {
+                        return false;
+                    }
+                    continue;
                 }
-                if !task.pending_signals.try_consume(signal) {
-                    return false;
+                DefaultAction::Term | DefaultAction::Core => {
+                    if mode == SignalDeliveryMode::InterruptReturn {
+                        // kill_task requires a scheduler operation : not safe from IRQ context.
+                        // Leave the signal pending; the syscall-return path will deliver it.
+                        task.irq_signal_delivery_blocked
+                            .store(true, Ordering::Release);
+                        SIGNAL_IRQ_DEFERRED_COUNT.fetch_add(1, Ordering::Relaxed);
+                        return false;
+                    }
+                    if !task.pending_signals.try_consume(signal) {
+                        return false;
+                    }
+                    log::info!(
+                        "[signal] killing pid {} on SIG{}",
+                        task.pid,
+                        signal.as_u32()
+                    );
+                    // Default term/core is a normal task exit: go through the full
+                    // exit path so fds, IPC ports, namespace bindings and deferred
+                    // silo cleanup are released before the dead task is switched out.
+                    crate::process::scheduler::exit_current_task(128 + signal.as_u32() as i32);
                 }
-                log::info!(
-                    "[signal] killing pid {} on SIG{}",
-                    task.pid,
-                    signal.as_u32()
-                );
-                // Default term/core is a normal task exit: go through the full
-                // exit path so fds, IPC ports, namespace bindings and deferred
-                // silo cleanup are released before the dead task is switched out.
-                crate::process::scheduler::exit_current_task(128 + signal.as_u32() as i32);
             }
         }
-    }
+        break (signal, action);
+    };
 
     let handler = action.handler;
     let restorer = action.restorer;

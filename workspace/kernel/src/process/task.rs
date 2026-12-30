@@ -373,6 +373,8 @@ pub struct Task {
     /// word (`SchedPolicy::to_raw`/`from_raw`). Atomic because the shell or
     /// another CPU can read it while the task changes it.
     pub sched_policy: AtomicU32,
+    /// Action privileges of this task (orthogonal to capabilities).
+    pub privileges: crate::sync::SpinLock<crate::privilege::PrivilegeState>,
     /// Home CPU index for this task. Set when the task is first scheduled
     /// or explicitly assigned. Used by `wake_task()` to route to the correct
     /// per-CPU runqueue without acquiring `GLOBAL_SCHED_STATE`.
@@ -539,6 +541,14 @@ impl Task {
         }
     }
 
+    /// Privilege state for a new task: inherit from the creating task when
+    /// there is one, otherwise start unconfined (early boot threads).
+    pub fn initial_privileges() -> crate::privilege::PrivilegeState {
+        crate::process::current_task_clone()
+            .map(|task| task.privilege_state())
+            .unwrap_or_else(crate::privilege::PrivilegeState::unconfined)
+    }
+
     /// Get the current scheduling policy of the task
     pub fn sched_policy(&self) -> crate::process::sched::SchedPolicy {
         crate::process::sched::SchedPolicy::from_raw(self.sched_policy.load(Ordering::Relaxed))
@@ -547,6 +557,27 @@ impl Task {
     /// Set the scheduling policy of the task
     pub fn set_sched_policy(&self, policy: crate::process::sched::SchedPolicy) {
         self.sched_policy.store(policy.to_raw(), Ordering::Relaxed);
+    }
+
+    /// Snapshot of this task's action privileges.
+    pub fn privilege_state(&self) -> crate::privilege::PrivilegeState {
+        *self.privileges.lock()
+    }
+    /// Replaces this task's action privileges.
+    pub fn set_privilege_state(&self, state: crate::privilege::PrivilegeState) {
+        *self.privileges.lock() = state;
+    }
+    /// Runs `f` on this task's privilege state under its lock.
+    pub fn with_privileges<R>(
+        &self,
+        f: impl FnOnce(&mut crate::privilege::PrivilegeState) -> R,
+    ) -> R {
+        let mut guard = self.privileges.lock();
+        f(&mut guard)
+    }
+    /// Returns `true` when the task currently holds `privilege`.
+    pub fn has_privilege(&self, privilege: crate::privilege::Privilege) -> bool {
+        self.privileges.lock().has(privilege)
     }
 
     /// Mark the start of a blocked interval (no-op if already marked).
@@ -611,8 +642,8 @@ impl Task {
 
             // Place underflow canary below the frame (at lower address)
             // This detects if interrupt handler overflows downward past expected range
-            let canary_addr = stack_base + Self::STACK_UNDERFLOW_CANARY_OFFSET as u64;
-            *(canary_addr as *mut u64) = 0xBAD57ACBAD57AC;
+            let canary_addr = stack_base + KernelStack::GUARD_OFFSET as u64;
+            *(canary_addr as *mut u64) = KernelStack::GUARD_VALUE;
         }
         self.set_interrupt_rsp(frame_addr);
     }
@@ -1028,63 +1059,51 @@ pub struct KernelStack {
 }
 
 impl KernelStack {
-    /// Allocate a new kernel stack using the buddy allocator
+    /// Software stack guard: a canary word placed 256 bytes above the stack
+    /// bottom. A downward overflow below the reserved margin overwrites it and
+    /// is detected by `guard_ok()` during context validation.
+    pub const GUARD_OFFSET: usize = 0x100;
+    pub const GUARD_VALUE: u64 = 0x5AFE_6A2D_C0DE_57AC;
+
+    /// Allocate a kernel stack with a real unmapped guard page: the stack
+    /// lives in the vmalloc arena (RW, NX) and the 4 KiB page immediately
+    /// below `virt_base` is left unmapped, so a downward overflow faults.
     pub fn allocate(size: usize) -> Result<Self, &'static str> {
         if !(64..=1024 * 1024).contains(&size) {
             return Err("Unsupported kernel stack size");
         }
-        // Calculate number of pages needed (round up)
         let pages = (size + 4095) / 4096;
-        let order = pages.next_power_of_two().trailing_zeros() as u8;
+        let total = pages
+            .checked_mul(4096)
+            .and_then(|v| v.checked_add(4096))
+            .ok_or("Kernel stack size overflow")?;
 
-        crate::serial_println!("[trace][task] kstack allocate begin size={}", size);
-        crate::serial_println!(
-            "[trace][task] kstack allocate pages={} order={}",
-            pages,
-            order
-        );
+        let raw =
+            crate::sync::with_irqs_disabled(|token| crate::memory::vmalloc::vmalloc(total, token))
+                .map_err(|_| "Failed to allocate kernel stack")?;
+        let guard_virt = raw as u64;
 
-        crate::serial_println!(
-            "[trace][task] kstack allocate calling allocate_frames order={}",
-            order
+        // Unmap the guard page at the bottom of the allocation.
+        let guard_page = crate::x86_crate_shim::structures::paging::Page::containing_address(
+            VirtAddr::new(guard_virt),
         );
-        let frame = crate::sync::with_irqs_disabled(|token| {
-            crate::memory::allocate_kernel_stack_frames(token, order)
-        })
-        .map_err(|_| "Failed to allocate kernel stack")?;
-        crate::serial_println!(
-            "[trace][task] kstack allocate frame phys={:#x}",
-            frame.start_address.as_u64()
-        );
+        crate::memory::paging::unmap_page_kernel(guard_page)
+            .map_err(|_| "Failed to unmap kernel stack guard page")?;
+        crate::memory::shootdown_range(guard_virt, guard_virt + 4096);
 
-        let phys_base = frame.start_address;
-        let virt_base = VirtAddr::new(crate::memory::phys_to_virt(phys_base.as_u64()));
-        crate::serial_println!(
-            "[trace][task] kstack allocate virt_base={:#x}",
-            virt_base.as_u64()
-        );
+        let virt_base = VirtAddr::new(guard_virt + 4096);
+        let phys_base = crate::memory::paging::translate(virt_base)
+            .map(|p| PhysAddr::new(p.as_u64()))
+            .unwrap_or(PhysAddr::new(0));
 
-        // Zero out the stack for safety
+        // Zero out the stack for safety.
         unsafe {
             core::ptr::write_bytes(virt_base.as_mut_ptr::<u8>(), 0, size);
         }
-        crate::serial_println!("[trace][task] kstack allocate memset done");
 
-        // Debug: verify zeroing worked
+        // Arm the software underflow canary at the bottom margin.
         unsafe {
-            let first_word = *(virt_base.as_ptr::<u64>());
-            let mid_offset = size / 2;
-            let mid_word = *((virt_base.as_u64() + mid_offset as u64) as *const u64);
-            let last_offset = size - 8;
-            let last_word = *((virt_base.as_u64() + last_offset as u64) as *const u64);
-            if first_word != 0 || mid_word != 0 || last_word != 0 {
-                crate::serial_force_println!(
-                    "[WARN] kstack zeroing failed! first={:#x} mid={:#x} last={:#x}",
-                    first_word,
-                    mid_word,
-                    last_word
-                );
-            }
+            *((virt_base.as_u64() + Self::GUARD_OFFSET as u64) as *mut u64) = Self::GUARD_VALUE;
         }
 
         Ok(KernelStack {
@@ -1092,6 +1111,14 @@ impl KernelStack {
             virt_base,
             size,
         })
+    }
+
+    /// True when the stack-bottom canary is intact.
+    pub fn guard_ok(&self) -> bool {
+        // SAFETY: GUARD_OFFSET is inside the allocated stack.
+        let value =
+            unsafe { *((self.virt_base.as_u64() + Self::GUARD_OFFSET as u64) as *const u64) };
+        value == Self::GUARD_VALUE
     }
 
     /// Debug: check if this stack overlaps with another range
@@ -1105,16 +1132,9 @@ impl KernelStack {
 impl Drop for KernelStack {
     /// Performs the drop operation.
     fn drop(&mut self) {
-        use crate::memory::frame::PhysFrame;
-
-        let pages = (self.size + 4095) / 4096;
-        let order = pages.next_power_of_two().trailing_zeros() as u8;
-        let frame = PhysFrame {
-            start_address: self.base,
-        };
-
+        let raw = (self.virt_base.as_u64() - 4096) as *mut u8;
         crate::sync::with_irqs_disabled(|token| {
-            crate::memory::free_kernel_stack_frames(token, frame, order);
+            let _ = crate::memory::vmalloc::vfree(raw, token);
         });
     }
 }
@@ -1232,6 +1252,7 @@ impl Task {
             trampoline_arg0: AtomicU64::new(0),
             ticks: AtomicU64::new(0),
             sched_policy: AtomicU32::new(Self::default_sched_policy(priority).to_raw()),
+            privileges: crate::sync::SpinLock::new(Self::initial_privileges()),
             home_cpu: AtomicUsize::new(usize::MAX),
             last_cpu: AtomicUsize::new(usize::MAX),
             affinity_mask: AtomicU64::new(0),
@@ -1328,6 +1349,7 @@ impl Task {
             trampoline_arg0: AtomicU64::new(0),
             ticks: AtomicU64::new(0),
             sched_policy: AtomicU32::new(Self::default_sched_policy(priority).to_raw()),
+            privileges: crate::sync::SpinLock::new(Self::initial_privileges()),
             home_cpu: AtomicUsize::new(usize::MAX),
             last_cpu: AtomicUsize::new(usize::MAX),
             affinity_mask: AtomicU64::new(0),

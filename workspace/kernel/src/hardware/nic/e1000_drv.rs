@@ -39,9 +39,12 @@ use e1000::E1000Nic;
 const LEGACY_E1000_IDS: &[u16] = &[pci::intel_eth::E1000_82540EM, pci::intel_eth::E1000_82545EM];
 
 pub fn init() {
+    while init_one() {}
+}
+
+fn init_one() -> bool {
     let Some(probe) = probe_e1000_pci(LEGACY_E1000_IDS) else {
-        serial_println!("[E1000] no compatible device found");
-        return;
+        return false;
     };
 
     log::info!(
@@ -51,6 +54,28 @@ pub fn init() {
         probe.pci_dev.address
     );
 
+    let handle = match probe.pci_dev.claim("e1000") {
+        Ok(handle) => handle,
+        Err(_) => return true,
+    };
+
+    if let Some(bar) = probe.pci_dev.read_bar(0).or_else(|| probe.pci_dev.read_bar(1)) {
+        let (base, kind) = match bar {
+            pci::Bar::Io { port } => (port as u64, crate::hardware::device::BarKind::Io),
+            pci::Bar::Memory32 { addr, .. } => {
+                (addr as u64, crate::hardware::device::BarKind::Memory32)
+            }
+            pci::Bar::Memory64 { addr, .. } => {
+                (addr, crate::hardware::device::BarKind::Memory64)
+            }
+        };
+        if handle.claim_bar(0, base, 0x2_0000, kind).is_err() {
+            log::error!("E1000: BAR resource conflict");
+            handle.fail();
+            return true;
+        }
+    }
+
     let sbdf = Sbdf::new(
         0,
         probe.pci_dev.address.bus,
@@ -58,6 +83,9 @@ pub fn init() {
         probe.pci_dev.address.function,
     );
     let dma = KernelDma::for_sbdf(sbdf);
+    if let Some(domain) = crate::hardware::iommu::find_domain(sbdf) {
+        handle.claim_iommu_domain(domain.id().0 as u32);
+    }
 
     let mut init_ok = None;
     for attempt in 0..2 {
@@ -103,9 +131,6 @@ pub fn init() {
         let dev = KernelE1000Adapter::new(nic, "e1000", sbdf);
         let iface = register_device(dev.clone());
 
-        // --- Wire up NIC interrupt: MSI => MSI-X => INTx fallback ---
-        // Legacy E1000 (82540EM/82545EM) only support MSI, not MSI-X.
-        // probe_and_enable tries MSI, falls back to INTx.
         #[cfg(target_arch = "x86_64")]
         let (irq, vector) = msi::probe_and_enable(&probe.pci_dev, false);
         #[cfg(target_arch = "riscv64")]
@@ -123,13 +148,14 @@ pub fn init() {
                 iface
             );
         } else if cfg!(target_arch = "x86_64") {
-            // If MSI was enabled, INTx is disabled : skip IOAPIC routing.
-            // Check whether MSI is active by reading the PCI command register.
             let cmd = probe.pci_dev.read_config_u16(pci::config::COMMAND);
             let msi_active = (cmd & pci::command::INTERRUPT_DISABLE) != 0;
+            handle.claim_irq(irq);
+            if msi_active {
+                handle.claim_msix(1);
+            }
 
             if !msi_active {
-                // Fallback: route through I/O APIC (INTx).
                 ioapic::route_nic_irq(irq, vector);
                 log::info!(
                     "[E1000] {}: INTx IRQ {} => vector {:#x}",
@@ -145,5 +171,10 @@ pub fn init() {
 
             set_nic_device(dev, irq);
         }
+        let _ = handle.start();
+    } else {
+        log::warn!("E1000: no initialized device");
+        handle.fail();
     }
+    true
 }

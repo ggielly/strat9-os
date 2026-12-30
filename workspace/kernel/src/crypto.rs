@@ -40,9 +40,7 @@
 //! 3. Verify signature over: module_data[HEADER_SIZE..]
 //!    (code + data, excluding the header)
 
-/* TODO: re-enable once LLVM backend crash is fixed
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-*/
 use spin::Mutex;
 
 /// Size of an Ed25519 public key in bytes.
@@ -173,8 +171,7 @@ pub fn verify_signature(
         None => return VerifyResult::KeyNotFound,
     };
 
-    /* TODO: re-enable ed25519-dalek verification once LLVM backend crash is fixed.
-    let verifying_key = match VerifyingKey::from_bytes(&key.public_key) {
+        let verifying_key = match VerifyingKey::from_bytes(&key.public_key) {
         Ok(vk) => vk,
         Err(_) => {
             log::error!("[crypto] corrupt public key for id {:02x?}", key_id);
@@ -196,18 +193,6 @@ pub fn verify_signature(
         log::warn!("[crypto] signature FAILED for key id {:02x?}", key_id);
         VerifyResult::InvalidSignature
     }
-    */
-
-    // Ed25519 verification is temporarily unavailable (LLVM backend bug).
-    // Fail closed: a trusted key id plus an arbitrary non-zero signature
-    // must never authenticate a module.
-    let _ = data;
-    log::warn!(
-        "[crypto] ed25519 verification unavailable (LLVM backend bug): rejecting key {} (id={:02x?})",
-        key.label,
-        key_id
-    );
-    VerifyResult::InvalidSignature
 }
 
 /// Verify a CMOD module's signature.

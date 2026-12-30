@@ -67,6 +67,7 @@ pub mod ramfs_scheme;
 pub mod scheme;
 pub mod scheme_router;
 pub mod threads_scheme;
+pub mod tombstone;
 #[cfg(target_arch = "x86_64")]
 pub mod vmm_net_scheme;
 #[cfg(target_arch = "x86_64")]

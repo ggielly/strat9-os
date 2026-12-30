@@ -28,6 +28,10 @@ SECTIONS
     {
         *(.data .data.*)
         *(.sdata .sdata.*)
+        . = ALIGN(8);
+        __start_driver_entries = .;
+        KEEP(*(.driver_entries))
+        __stop_driver_entries = .;
     }
 
     .bss (NOLOAD) : ALIGN(16)

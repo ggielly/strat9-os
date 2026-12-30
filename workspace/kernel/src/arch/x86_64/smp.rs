@@ -1134,8 +1134,10 @@ pub extern "C" fn smp_main() -> ! {
 
     crate::serial_println!("[trace][ap] cpu_index={} entering scheduler", cpu_index);
 
-    // Wait until BSP has finished scheduler initialization.
+    // Wait until BSP has finished scheduler initialization. While waiting,
+    // help the boot CPU with independent component initializers.
     while !AP_SCHED_GATE_OPEN.load(Ordering::Acquire) {
+        crate::components::ap_help_parallel_components();
         core::hint::spin_loop();
     }
 

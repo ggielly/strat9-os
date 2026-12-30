@@ -70,6 +70,7 @@ pub mod thread_ops;
 #[cfg(feature = "selftest")]
 pub mod time_test;
 pub mod timer;
+pub mod topology;
 pub mod usertest;
 #[cfg(feature = "selftest")]
 pub mod vfs_ops_test;

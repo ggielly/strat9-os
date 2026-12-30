@@ -37,8 +37,8 @@ use picoserve::{
 };
 use s9vm_control::{Header, Request as ControlRequest, Response as ControlResponse, VmList, HEADER_LEN, MAX_PAYLOAD};
 use s9vm_webadmin::{
-    parse_create_name, parse_start_image, route, status_error, Action, ApiError, NameError,
-    RouteError, MAX_REQUEST_BODY,
+    parse_create_name, parse_start_image, route, status_error, Action, ApiError, DASHBOARD_HTML,
+    NameError, RouteError, MAX_REQUEST_BODY,
 };
 use strate_web_admin::{json_escape, net, AuthFailure, RateLimiter};
 
@@ -263,7 +263,13 @@ impl PathRouterService for Api {
         let path = path.encoded();
         let query = request.parts.query().map_or("", |q| q.0);
 
-        let reply = if method == "GET" && path == "/api/health" {
+        let reply = if method == "GET" && path == "/" {
+            Reply::new(
+                StatusCode::OK,
+                "text/html; charset=utf-8",
+                DASHBOARD_HTML.as_bytes().to_vec(),
+            )
+        } else if method == "GET" && path == "/api/health" {
             Reply::json(String::from(r#"{"status":"ok"}"#))
         } else {
             let provided = request
