@@ -4,12 +4,15 @@
 
 ## Project stats
 
-- **Total commits:** `1658`
-- **Latest tag:** `0.1.0-1559`
+- **Total commits:** `1661`
+- **Latest tag:** `0.1.0-1660`
 - **Repository:** [git.strat9-os.org](https://git.strat9-os.org/strat9-os/strat9-os)
 
 ## Recent commits (auto-generated)
 
+- 2026-12-30 [`4cc04e25`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/4cc04e25d2a539b87d628d0308dc560cf8eb35ff) fix(timer,console): restore 1000 Hz scheduler tick and defer framebuffer presents to console task
+- 2026-12-30 [`3df65425`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/3df65425ac5db7790a243656e72eb08c1d19331c) fix(serial): improve UART handling by introducing waiting state for byte transmission
+- 2026-12-30 [`d2c5aed9`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/d2c5aed96c92570b5b98b89b8a823ecf16359130) docs: update published documentation
 - 2026-12-30 [`9ca94d5b`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/9ca94d5b88aa7dc71db55db2d471be9352c75337) clean up unused dependencies across multiple Cargo.toml files and crates update
 - 2026-12-30 [`09f57cfc`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/09f57cfc0b3c3bdc1376f9701f31838f7f562b30) fix(kernel): adapt serial code to uart_16550 0.10 API
 - 2026-12-30 [`b407f528`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/b407f52840362e48fc8e8eefc4c31f70909e7c3c) fix(timer): restore single-CPU TSC synced flag and coarse tick fallback
@@ -57,8 +60,5 @@
 - 2026-12-30 [`92994e43`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/92994e43973ba9c77c1ab9fbaf6811488b7f0562) feat(s9vm): advertise absolute pointer and send tablet events from canvas
 - 2026-12-30 [`18044065`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/18044065ed409c6de06dc05f205e01344424cfa3) fix(review): keep reused framebuffer buffer and use kthreads after boot
 - 2026-12-30 [`c3b112b7`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/c3b112b7e214d50243aaa54f0981c88e9011081b) feat(s9vm): ship Bochs DISPI/VBE SeaVGABIOS ROM
-- 2026-12-30 [`e4ae33ca`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/e4ae33ca0a68e5c66898da8b4926bc424164d871) feat(s9vm): VGA DAC palette, mode 13h and 8bpp indexed display
-- 2026-12-30 [`4d9972f5`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/4d9972f5b078b9f87de38f67999a6bbba74c03dd) feat(quota): release persistent framebuffer/GPU buffers on teardown
-- 2026-12-30 [`e21a0da6`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/e21a0da62a09d2dfc703decd2b4ea62710696f1e) chore(iso): record Alpine virt 3.25.1 test image provenance
 
 <!-- AUTO-CHANGELOG:END -->
