@@ -1,6 +1,6 @@
 # s9vm, phase 0 : démarrer un OS invité en BIOS ou en UEFI — plan v2
 
-Document de travail autonome pour un LLM de codage. Base : branche `feat/s9vm-websocket`, commit `46b2d534`, 2026-12-30.
+Document de travail autonome pour un LLM de codage. Base : branche `feat/s9vm-websocket`, commit `46b2d534`, 2026-12-30 ; relu sur `main` `52f48951` (identique pour `s9vm`). Plusieurs points marqués bloquants sont **partiellement implémentés** : relire le code avant de coder, ne pas refaire l'existant.
 
 ## 0. Mode d'emploi
 
@@ -52,20 +52,22 @@ Récapitulatif de ce qui est repris d'ESX : cache de VMCS et VPID/INVVPID (§L1.
 
 VT-x et AMD-V derrière `HwVcpu` (`backend.rs:124-542`) et `run_vcpu` (`vm.rs:1938`, `:4679`) ; unrestricted guest (`vcpu.rs:1448`) ; `wait_until_deadline` (`vm.rs:4596`) ; modèles PIC, IOAPIC, LAPIC, PIT, RTC, HPET, UART, 8042, FDC, DMA ; `fw_cfg` avec fichiers (`fwcfg.rs:254`) ; SeaBIOS+SeaVGABIOS embarqués (`firmware.rs:104-111`), déjà démarrés dans la boucle `dosboot.rs` ; PCI mécanisme #1, BAR, MSI-X, virtio-pci, pont `0x1237` (`pci.rs:1738-1757`) ; virtio-blk/net/console/rng/balloon/vsock ; alias mémoire (`vm.rs:458`) ; tables ACPI de base (`acpi.rs`), DSDT vide ; `OpenFile::pread/pwrite/size/sync` (`vfs/file.rs:128-184`). Des modèles APICv existent déjà (`apicv.rs`, `apicv_vmx.rs`, `vcpu.rs::apicv_plan`) mais ne sont pas un prérequis de phase 0.
 
+Déjà présents, à ne pas refaire : VPID activé (`vcpu.rs:512-521,1450-1451`), `INVEPT` conditionnel (`vm.rs:2053-2058`), `tsc_offset` par vCPU et syscall 604 (`vm.rs:5120-5128`), PLE activé si la capacité existe (`vcpu.rs:1453-1454`), `IA32_APIC_BASE` émulé (`msr.rs`), réinjection d'événements et `ensure_event_slot` (`vcpu.rs:893-907,1781-1793`), NMI de base (`pending_nmi`, `inject_nmi`, livraison avant entrée). Les lots ci-dessous couvrent seulement ce qui manque et les tests correspondants.
+
 ### 1.2 Bloquants et bugs
 
 | # | Constat | Preuve | Lot |
 |---|---|---|---|
-| B1 | Le daemon ne charge que des ELF ≤ 1 Mio, sans disque, ACPI ni RAM en plus | `s9vm-vmm/src/main.rs:2353-2476` | L3 |
+| B1 | Le daemon ne charge que des ELF ≤ 1 Mio, tables d'identité fixes de 4 Mio ; ACPI, disque et boot params existent par syscalls séparés, mais aucun chemin firmware/disque au reset ni RAM > 1 Gio | `s9vm-vmm/src/main.rs:261,281-283,1559-1598` | L3 |
 | B2 | `HLT` termine la VM (`STOPPED`) | `main.rs:2267-2292` | L1 |
 | B3 | Deux boucles vCPU : `run_vcpu` et celle de `dosboot.rs`, VT-x seule | `dosboot.rs:783`, `:2998` | L4 |
 | B4 | `CR0/CR4_GUEST_HOST_MASK` et shadows à 0 ; `MOV CR4` invité sans VMXE lève #GP sur Intel | `vcpu.rs:1206-1209` | L0 |
 | B5 | `validate()` refuse `LME=1` avec `PG=0` et tourne à chaque tranche | `guest.rs:649-652`, `vm.rs:2031` | L0 |
 | B6 | `validate()` impose base 0/limite 4 Gio à DS/ES/SS en mode long | `guest.rs:667-677` | L0 |
 | B7 | CPUID n'annonce ni PSE ni PGE | `cpuid.rs:292-305` | L0 |
-| B8 | OSXSAVE annoncé en permanence | `cpuid.rs:430` | L0 |
+| B8 | OSXSAVE publié dès que l'hôte et XCR0 le permettent (`enable_xsave_avx`), pas selon `CR4.OSXSAVE` invité | `cpuid.rs:429-431`, `machine.rs:196-209` | L0 |
 | B9 | `pending_vector` choisit le vecteur le plus bas | `apic.rs:449-453` | L0 |
-| B10 | Cycles→ticks PIT/RTC/HPET sans report du reste | `machine.rs:271-313` | L0 |
+| B10 | Conversion cycles→ticks tronquée à chaque appel dans `machine.rs` (PIT/HPET/timer) ; le RTC a déjà son reste interne | `machine.rs:271-313`, `rtc.rs:296-298,394-414` | L0 |
 | B11 | Temps compté seulement dans l'invité, chaque vCPU avance les horloges communes | `vm.rs:2213-2227` | L0 |
 | B12 | `complete_exit` écrit RAX entier, même pour `OUT` | `vm.rs:5007` | L0 |
 | B13 | Accès 16/32 bits à un périphérique 8 bits refusé | `emulate.rs:1651`, `:1748-1769` | L0 |
@@ -83,13 +85,13 @@ VT-x et AMD-V derrière `HwVcpu` (`backend.rs:124-542`) et `run_vcpu` (`vm.rs:19
 | B25 | Décodeur limité (`mov`, `movzx/sx`, `cmp/test`) ; `REP`/`LOCK` refusés | `decode.rs:252-289` | L2 |
 | B26 | Premier `RUN` sans segments : mode réel plat, base CS 0 | `guest.rs:515-547` | L3 |
 | B27 | PM/PCI, `INVD`, `VMCALL`, commutation de tâche non traités | `vm.rs:2253-2261`, `:1800-1808` | L0/L8 |
-| **B28** | La réinjection par `IDT_VECTORING_INFO` existe (`vcpu.rs:1766-1790`) mais n'est ni exigée ni testée ; aucune règle n'interdit une injection neuve pendant la livraison d'un événement | `vcpu.rs` | L0 |
-| **B29** | `IA32_APIC_BASE` (0x1B) non émulé, alors que « ExtINT accepté » dépend de son bit 11 | `control.rs` | L0 |
-| **B30** | Aucun traitement NMI : injection, blocage, réveil d'un HLT à IF=0 | s9vm | L1 |
-| **B31** | Chaque `RUN` : `VMCLEAR`+`VMPTRLD`, tous les champs réécrits, deux `INVEPT`, pas de VPID | `vm.rs`, `vcpu.rs` | L1 |
-| **B32** | TSC invariant et feuilles `0x15/0x16` annoncés en permanence, `TSC_OFFSET=0` | `cpuid.rs:49,158` | L0 |
-| **B33** | PLE écrit mais non activé | `vcpu.rs:1114-1117` | L1 |
-| **B34** | Pas de contrat « CPUID annoncé → handler » ; x2APIC et TSC-deadline annoncés par défaut | `cpuid.rs::DEFAULT_LEAF1_ECX` | L0 |
+| **B28** | Réinjection `IDT_VECTORING_INFO` et garde `ensure_event_slot` déjà écrites (`vcpu.rs:893-907,1781-1793`), mais la réinjection n'a pas de test et l'ordre événement réinjecté > NMI > PIC > LAPIC n'est pas formalisé ni testé | `vcpu.rs` | L0 |
+| **B29** | `IA32_APIC_BASE` (0x1B) est déjà émulé (`msr.rs:74-75,153-160,380-398,533-541`), mais son bit enable n'est pas consulté par la livraison PIC/ExtINT et il n'a pas de test de bout en bout | `msr.rs`, `emulate.rs:2411-2465` | L0/L1 |
+| **B30** | NMI partiellement câblé (`pending_nmi`, `inject_nmi`, `NMI_EXITING`, livraison avant entrée), mais pas de blocage NMI jusqu'à IRET ni de NMI window / `virtual NMIs`, et pas de test de réveil HLT à IF=0 | `vm.rs:776-777,2133-2139`, `vcpu.rs:825-840,1423` | L1 |
+| **B31** | VPID activé et `INVEPT` conditionnel, mais chaque `RUN` fait encore `VMCLEAR`+`VMPTRLD` et réécrit tous les champs VMCS | `vcpu.rs:512-521,1248,1450-1451`, `vm.rs:2053-2064,2509` | L1 |
+| **B32** | TSC invariant et feuilles `0x15/0x16` publiés en permanence ; `tsc_offset` par vCPU existe (syscall 604) mais aucun test n'impose la cohérence hôte/offset ni la condition d'invariance | `cpuid.rs:165,691-693`, `vm.rs:5120-5128` | L0 |
+| **B33** | PLE activé si la capacité existe, mais `PLE_WINDOW` reste fixe à `0xEA60`, non recalibré sur le TSC, et aucune boucle `pause` n'est testée | `vcpu.rs:1216-1218,1453-1454` | L1 |
+| **B34** | x2APIC et TSC-deadline sont annoncés par défaut et interceptés, mais le contrat « annoncé → handler » n'est écrit nulle part et aucune matrice de test ne le vérifie | `cpuid.rs:281-289`, `emulate.rs:1971-2019` | L0 |
 
 ## 2. Architecture cible
 
@@ -156,8 +158,8 @@ En profil `Pc`, aucun exit de politique en fonctionnement normal. Tout exit non 
 - **L0.1 CR0/CR4** (B4, Intel) : `CR4_GUEST_HOST_MASK=VMXE`, shadows = valeurs vues par l'invité. `CR0_GUEST_HOST_MASK=NE`. Gérer `MOV CR0/CR4`, `CLTS`, `LMSW` : écrire `GUEST_CR0 = nouveau | NE` et le shadow ; si `PG && LME` poser `EFER.LMA` et « IA-32e mode guest », sinon retirer ; PAE sans mode long : recharger `GUEST_PDPTE0..3` depuis CR3 ; avancer RIP. Séparer partout valeur matérielle et valeur invitée ; `SYS_VMM_GET_REGS` rend la seconde. AMD : rien à forcer.
 - **L0.2 Validation** (B5, B6) : `validate()` seulement pour `BootState::Registers`. En reprise, importer l'état matériel puis ne vérifier que les bits fixes CR0/CR4 ; l'entrée matérielle valide le reste. Tester « LME posé, PG absent, fin de tranche » et une modification DS/ES/SS légale en mode long.
 - **L0.3 CPUID** (B7, B8, B32, B34) : contexte `{apic_id, cr4}`. Ajouter DE, PSE, MCE, MTRR, PGE, MCA, PSE36 à `leaf1_edx`, VME seulement si l'hôte l'a ; intersection avec l'hôte. OSXSAVE calculé depuis le CR4 invité. ID APIC du vCPU courant dans les feuilles 1, `0xB`, `0x1F`. Vendeur : hôte en `Pc`. Hyperviseur : soit bit 31 à 0 (état actuel), soit bit 31 + feuille `0x40000000` de signature `S9VM` et zéro feature, jamais l'un sans l'autre. TSC invariant et `0x15/0x16` seulement après V14. Écrire le **contrat annoncé → handler** : x2APIC, TSC-deadline, RDTSCP, PSE/PGE/MTRR/MC sont annoncés donc émulés ; restent non annoncés tant que non traités : MONITOR/MWAIT, RDTSC/RDPMC interceptés, PAUSE, XSETBV/XSAVE, AVX, PCID/INVPCID, VMX/SVM, SGX/TDX, 5 niveaux, CET.
-- **L0.4 Injection d'événements** (B28) : ordre unique : événement réinjecté depuis `vectoring_info` → NMI → PIC/ExtINT → LAPIC. Conserver et tester la réinjection existante ; si l'entrée échoue, réessayer sans consommer l'acquittement PIC. Tests : événement pendant exit EPT, exit MSR, HLT.
-- **L0.5 MSR** (B14, B15, B29) : lectures interceptées sauf `FS_BASE`, `GS_BASE`, `KERNEL_GS_BASE` si le profilage le demande ; `IA32_APIC_BASE` par vCPU ; `MTRRcap` `0xFE`, `0x200-0x20F`, `0x250`, `0x258-0x259`, `0x268-0x26F`, `0x2FF` en stockage simple ; fixes `IA32_BIOS_SIGN_ID` `0x8B`, `IA32_PLATFORM_ID` `0x17`, `IA32_FEATURE_CONTROL` `0x3A`=1, `MCG_CAP` `0x179`=0, `MCG_STATUS` `0x17A`=0 ; `IA32_TSC`/`TSC_ADJUST` via l'offset ; `IA32_TSC_AUX` par vCPU. Tout autre MSR ou valeur invalide : #GP(0), journal limité une fois par MSR et par monde. Jamais d'exit de politique.
+- **L0.4 Injection d'événements** (B28) : ordre unique : événement réinjecté depuis `vectoring_info` → NMI → PIC/ExtINT → LAPIC. La réinjection et `ensure_event_slot` existent : les conserver et ajouter les tests manquants ; si l'entrée échoue, réessayer sans consommer l'acquittement PIC. Tests : événement pendant exit EPT, exit MSR, HLT.
+- **L0.5 MSR** (B14, B15, B29) : lectures interceptées sauf `FS_BASE`, `GS_BASE`, `KERNEL_GS_BASE` si le profilage le demande ; `IA32_APIC_BASE` déjà émulé : le tester (enable bit 11, x2APIC bit 10, base) et le relier à la règle ExtINT de L1.2 ; `MTRRcap` `0xFE`, `0x200-0x20F`, `0x250`, `0x258-0x259`, `0x268-0x26F`, `0x2FF` en stockage simple ; fixes `IA32_BIOS_SIGN_ID` `0x8B`, `IA32_PLATFORM_ID` `0x17`, `IA32_FEATURE_CONTROL` `0x3A`=1, `MCG_CAP` `0x179`=0, `MCG_STATUS` `0x17A`=0 ; `IA32_TSC`/`TSC_ADJUST` via l'offset ; `IA32_TSC_AUX` par vCPU. Tout autre MSR ou valeur invalide : #GP(0), journal limité une fois par MSR et par monde. Jamais d'exit de politique.
 - **L0.6 Temps** (B10, B11) : `Machine::last_tsc` et temps mural en ns ; delta positif seulement ; le HLT et le temps hôte comptent. Chaque LAPIC a son `last_tsc`. Sur pause, recaler sans rattrapage. PIT : compter les ticks manqués, plafonner à 20, les rendre un par EOI. PIT/RTC/HPET/timer PM via `TickScaler`.
 - **L0.7 Ports et exits par défaut** (B12, B13, B27) : découper tout accès large à un port 8 bits en tête de `serve_port` (sauf fw_cfg sélecteur 16 bits, PCI, données IDE). Port I/O : décoder depuis `EXIT_QUALIFICATION` et `INSTRUCTION_INFO`, jamais en relisant l'instruction invitée ; `REP INS/OUTS` : un élément par exit, borne 4096, mise à jour RCX/RSI/RDI sans avancer RIP. Profil `Pc` : lecture inconnue = tout à 1 sur la largeur, écriture ignorée, MMIO idem, journal limité. `complete_exit` ne touche à RAX que pour `IN`, fusion selon 8/16/32 bits. `INVD` sans effet, RIP avancé ; `VMCALL/VMMCALL` #UD ; `MWAIT`/`MONITOR` comme HLT si annoncés, sinon #UD.
 - **L0.8 Reset et fin de tranche** : conserver l'état par vCPU ; un `Reset` pendant un exit ne perd ni événement ni `io_inflight`.
@@ -166,11 +168,11 @@ En profil `Pc`, aucun exit de politique en fonctionnement normal. Tout exit non 
 
 ### L1. HLT, interruptions, latence
 
-- **L1.0 Hygiène du chemin d'exit** (B31, inspiré ESX) : VMCS gardé chargé par CPU, `VMPTRLD` seulement si le VMCS courant change, champs comparés à une ombre avant `VMPTRST`/écriture ; `VMLAUNCH` une fois puis `VMRESUME`, et `VMCLEAR+VMPTRLD+VMLAUNCH` seulement sur échec de `VMRESUME` ; VPID par vCPU, `INVVPID` type 0/2 aux changements de traduction, `INVEPT` type 1 seulement au changement d'EPT ; `ACK_INTERRUPT_ON_EXIT` seulement si aucun événement ne peut être perdu. Critère : compteurs `vmwrite/run`, `vmclear/run`, `invept/run` ; `Direct` inchangé fonctionnellement.
+- **L1.0 Hygiène du chemin d'exit** (B31, inspiré ESX) : VMCS gardé chargé par CPU, `VMPTRLD` seulement si le VMCS courant change, champs comparés à une ombre avant `VMPTRST`/écriture ; `VMLAUNCH` une fois puis `VMRESUME`, et `VMCLEAR+VMPTRLD+VMLAUNCH` seulement sur échec de `VMRESUME` ; VPID et `INVEPT` conditionnel déjà en place : les conserver et couvrir `INVVPID` type 0/2 aux changements de traduction ; `ACK_INTERRUPT_ON_EXIT` seulement si aucun événement ne peut être perdu. Critère : compteurs `vmwrite/run`, `vmclear/run`, `invept/run` ; `Direct` inchangé fonctionnellement.
 - **L1.1 HLT bloquant** (B2) : sur `ExitClass::Halt`, avancer RIP (efface l'ombre STI). Profil `Direct` : `Policy`. Profil `Pc` : si IF=0 sans NMI ni INIT en attente → `Halted { deadline: None }`, journal « guest halted with IF=0 » ; sinon si interruption livrable → continuer ; sinon `Halted { deadline }`. Réveils : interruption, NMI, INIT, SIPI, reset, debug, complétion disque, trame, console, pause, destruction ; `kick_world(id)` hors verrou. Échéance = min des `ticks_to_interrupt` des horloges et du LAPIC, plafond 1 s. Attente sur `run_wait` avec `wait_until_deadline` et condition complète relue dans la fermeture (course à éviter). IRQ et préemption relâchées dans `execute_one_slice`.
 - **L1.2 PIC en ExtINT** (B16) : toute ligne GSI alimente le PIC (si ISA) et l'IOAPIC. Injection : d'abord événement réinjecté, puis NMI, puis PIC si ExtINT accepté, puis LAPIC. ExtINT accepté = bit 11 de `IA32_APIC_BASE` à 0, ou LVT0 non masqué en mode ExtINT. Acquittement PIC seulement après entrée réussie. Reset `Pc` : SVR `0xFF`, LVT0 `0x700`, IOAPIC masqué (état `Direct` inchangé). `legacy_irq_grace` conservé. ELCR `0x4D0/0x4D1`. Fenêtre d'interruption : `pending = lapic || pic`.
-- **L1.3 Latence et PLE** (B33) : `AtomicBool work_pending` par monde testé en tête de boucle, `prepare_run_devices` sans attendre la fin des 64 exits. PLE : bit secondaire, `PLE_GAP=0x50`, `PLE_WINDOW=0xEA60` recalibré sur la fréquence TSC, `PAUSE` replanifié ; AMD : `PAUSE_FILTER`. Compteurs atomiques par raison d'exit (HLT, PAUSE, APIC/EOI, EPT, MSR, TSC) sans `rdtsc` dans le chemin de production.
-- **L1.4 NMI** (B30) : injection type 2, blocage NMI jusqu'à IRET, NMI window si NMI pendant le blocage, NMI en attente réveille HLT à IF=0, `virtual NMIs` si VT-x l'accorde sinon modèle logiciel.
+- **L1.3 Latence et PLE** (B33) : `AtomicBool work_pending` par monde testé en tête de boucle, `prepare_run_devices` sans attendre la fin des 64 exits. PLE : bit secondaire, `PLE_GAP=0x50`, `PLE_WINDOW=0xEA60` déjà posés et activés : recalibrer la fenêtre sur la fréquence TSC, replanifier `PAUSE`, tester une boucle `pause` ; AMD : `PAUSE_FILTER`. Compteurs atomiques par raison d'exit (HLT, PAUSE, APIC/EOI, EPT, MSR, TSC) sans `rdtsc` dans le chemin de production.
+- **L1.4 NMI** (B30) : injection type 2 déjà présente : compléter le blocage NMI jusqu'à IRET, la NMI window si un NMI arrive pendant le blocage, le réveil d'un HLT à IF=0, `virtual NMIs` si VT-x l'accorde sinon modèle logiciel, et les tests de ces cas.
 - **L1.5 APICv (optionnel, non bloquant)** : seulement si les mesures de L1.3 dépassent 1 ms ; sinon reporté.
 
 **Barrière L1** : PIT à 100 Hz, `sti; hlt`, 500 ticks = 5 s ± 2 %, CPU hôte < 5 % ; idem LAPIC, HPET, RTC ; passage PIC → IOAPIC en cours d'exécution ; entrée série pendant HLT ; NMI réveille HLT IF=0 ; aucun événement perdu sous 10^6 exits EPT ; `vmclear/run` et `invept/run` nuls hors changement.
