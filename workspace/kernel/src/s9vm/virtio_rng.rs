@@ -34,7 +34,8 @@ use alloc::vec::Vec;
 
 use super::state::{read_section, write_section, StateError, StateIo};
 use super::virtio::{
-    apply_status, read_queue_state, read_split_queue, validate_interrupt_status, validate_select,
+    apply_status, read_queue_state, read_split_queue, validate_interrupt_status, validate_queue_state,
+    validate_select,
     validate_status, write_queue_state, write_split_queue, DeviceFeatures, QueueBudget,
     QueueMemory, QueueNotify, QueueState, SplitQueue, MAX_HEADS_PER_NOTIFY,
 };
@@ -185,6 +186,7 @@ impl VirtioRng {
             let config_generation = io.read_u32()?;
             let queue = read_queue_state(&mut io, QUEUE_NUM_MAX)?;
             let queue_view = read_split_queue(&mut io, QUEUE_NUM_MAX)?;
+            validate_queue_state(&queue, &queue_view)?;
             let state = io.read_u64()?;
             if state == 0 {
                 return Err(StateError::InvalidValue);

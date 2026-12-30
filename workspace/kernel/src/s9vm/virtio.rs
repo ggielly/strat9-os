@@ -251,10 +251,7 @@ impl DeviceFeatures {
         driver: u64,
         negotiated: u64,
     ) -> Result<Self, StateError> {
-        if negotiated & !(driver & device) != 0 {
-            return Err(StateError::InvalidValue);
-        }
-        if negotiated != 0 && negotiated & VERSION_1_MASK == 0 {
+        if negotiated != 0 && (negotiated != driver & device || negotiated & VERSION_1_MASK == 0) {
             return Err(StateError::InvalidValue);
         }
         Ok(Self {
@@ -377,6 +374,22 @@ pub fn read_split_queue(
     SplitQueue::from_state(size, desc, avail, used, last_avail, last_used)
         .map(Some)
         .map_err(|_| StateError::InvalidValue)
+}
+
+/// Rejects a queue view that disagrees with its programmed registers.
+pub fn validate_queue_state(
+    queue: &QueueState,
+    view: &Option<SplitQueue>,
+) -> Result<(), StateError> {
+    if queue.ready != view.is_some() {
+        return Err(StateError::InvalidValue);
+    }
+    if let Some(view) = view {
+        if !view.matches_state(queue) {
+            return Err(StateError::InvalidValue);
+        }
+    }
+    Ok(())
 }
 
 /// One 32-bit half of a 64-bit feature mask.
@@ -637,6 +650,14 @@ impl SplitQueue {
     /// Last used-ring index published by the device.
     pub const fn last_used(self) -> u16 {
         self.last_used
+    }
+
+    /// True if this queue view matches the programmed queue registers.
+    pub const fn matches_state(self, queue: &QueueState) -> bool {
+        self.size == queue.num
+            && self.desc == queue.desc
+            && self.avail == queue.avail
+            && self.used == queue.used
     }
 
     /// Guest-physical address of descriptor `index`.

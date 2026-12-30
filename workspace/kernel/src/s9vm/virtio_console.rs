@@ -38,7 +38,8 @@ use alloc::{collections::VecDeque, vec::Vec};
 
 use super::state::{read_section, write_section, StateError, StateIo};
 use super::virtio::{
-    apply_status, read_queue_state, read_split_queue, validate_interrupt_status, validate_select,
+    apply_status, read_queue_state, read_split_queue, validate_interrupt_status, validate_queue_state,
+    validate_select,
     validate_status, write_queue_state, write_split_queue, DeviceFeatures, QueueBudget,
     QueueMemory, QueueNotify, QueueState, SplitQueue,
 };
@@ -291,6 +292,8 @@ impl VirtioConsole {
             let tx = read_queue_state(&mut io, QUEUE_NUM_MAX)?;
             let rx_queue = read_split_queue(&mut io, QUEUE_NUM_MAX)?;
             let tx_queue = read_split_queue(&mut io, QUEUE_NUM_MAX)?;
+            validate_queue_state(&rx, &rx_queue)?;
+            validate_queue_state(&tx, &tx_queue)?;
             let output = io.read_blob(OUTPUT_CAPACITY)?.to_vec();
             let total = io.read_u32()? as usize;
             let first = io.read_blob(INPUT_CAPACITY)?;

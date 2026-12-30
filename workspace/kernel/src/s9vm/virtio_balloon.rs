@@ -35,7 +35,8 @@ use alloc::vec::Vec;
 
 use super::state::{read_section, write_section, StateError, StateIo};
 use super::virtio::{
-    apply_status, read_queue_state, read_split_queue, validate_interrupt_status, validate_select,
+    apply_status, read_queue_state, read_split_queue, validate_interrupt_status, validate_queue_state,
+    validate_select,
     validate_status, write_queue_state, write_split_queue, DeviceFeatures, QueueBudget,
     QueueMemory, QueueNotify, QueueState, SplitQueue, MAX_HEADS_PER_NOTIFY,
 };
@@ -219,6 +220,8 @@ impl VirtioBalloon {
             let deflate = read_queue_state(&mut io, QUEUE_NUM_MAX)?;
             let inflate_view = read_split_queue(&mut io, QUEUE_NUM_MAX)?;
             let deflate_view = read_split_queue(&mut io, QUEUE_NUM_MAX)?;
+            validate_queue_state(&inflate, &inflate_view)?;
+            validate_queue_state(&deflate, &deflate_view)?;
             let completed = io.read_u32()?;
             let count = io.read_u32()? as usize;
             if count > MAX_BALLOONED_PFNS {

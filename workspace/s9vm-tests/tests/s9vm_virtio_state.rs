@@ -639,8 +639,17 @@ fn blk_restore_preserves_features_ok_driver_ok_and_access_mode() {
     assert_ne!(source.negotiated_features() & u64::from(virtio_blk::feature_lo::RO), 0);
     let bytes = source.snapshot_state();
 
-    let mut target = VirtioBlk::new(16 * SECTOR_SIZE);
-    assert!(!target.read_only());
+    // Access mode is host policy: a read-only snapshot is refused by a
+    // writable device and leaves it untouched.
+    let mut writable = VirtioBlk::new(16 * SECTOR_SIZE);
+    let before = writable.snapshot_state();
+    assert!(!writable.read_only());
+    assert!(!writable.restore_state(&bytes));
+    assert!(!writable.read_only());
+    assert_eq!(writable.snapshot_state(), before);
+
+    let mut target = VirtioBlk::new_read_only(16 * SECTOR_SIZE);
+    assert!(target.read_only());
     assert!(target.restore_state(&bytes));
     assert!(target.read_only());
     assert!(target.features_ok());
@@ -650,12 +659,6 @@ fn blk_restore_preserves_features_ok_driver_ok_and_access_mode() {
     assert_eq!(target.negotiated_features(), source.negotiated_features());
     assert!(target.queue_ready());
     assert_eq!(target.snapshot_state(), bytes);
-
-    let mut switched = VirtioBlk::new(16 * SECTOR_SIZE);
-    switched.set_read_only(true);
-    assert!(switched.restore_state(&bytes));
-    assert!(switched.features_ok());
-    assert!(switched.ready());
 }
 
 trait Restorable {
@@ -768,4 +771,124 @@ fn parsing_forged_fields_never_panics() {
     let _ = target.restore_state(&[0xFF; 256]);
     let mut target = VirtioVsock::new();
     let _ = target.restore_state(&[0xFF; 256]);
+}
+
+fn rejects_queue_mismatch<T: Restorable>(
+    name: &str,
+    bytes: &[u8],
+    offsets: &[usize],
+    mut fresh: impl FnMut() -> T,
+) {
+    for &offset in offsets {
+        let mut bad = bytes.to_vec();
+        bad[offset] ^= 0xFF;
+        let mut target = fresh();
+        assert!(
+            !target.restore(&bad),
+            "{name}: queue mismatch at byte {offset} accepted"
+        );
+    }
+}
+
+#[test]
+fn queue_registers_and_views_must_agree_on_restore() {
+    let (_, blk) = blk_source();
+    rejects_queue_mismatch("blk", &blk, &[83, 84, 94], || {
+        VirtioBlk::new(16 * SECTOR_SIZE)
+    });
+    let (_, rng) = rng_source();
+    rejects_queue_mismatch("rng", &rng, &[82, 83, 93], VirtioRng::new);
+    let (_, balloon) = balloon_source();
+    rejects_queue_mismatch("balloon", &balloon, &[82, 109, 110, 120, 141, 151], VirtioBalloon::new);
+    let (_, console) = console_source();
+    rejects_queue_mismatch("console", &console, &[82, 109, 110, 120, 141, 151], VirtioConsole::new);
+    let (_, net) = net_source();
+    rejects_queue_mismatch("net", &net, &[82, 109, 110, 120, 141, 151], VirtioNet::new);
+    let (_, vsock) = vsock_source();
+    rejects_queue_mismatch("vsock", &vsock, &[82, 109, 110, 120, 141, 151], VirtioVsock::new);
+}
+
+#[test]
+fn restored_console_and_net_continue_servicing_queues() {
+    let (_, console_bytes) = console_source();
+    let mut console = VirtioConsole::new();
+    assert!(console.restore_state(&console_bytes));
+    assert_eq!(console.pending_input(), 4);
+    let mut memory = Memory::new();
+    put_descriptor(
+        &mut memory,
+        Q0_DESC,
+        1,
+        Descriptor {
+            addr: BUF0,
+            len: 16,
+            flags: DESC_F_WRITE,
+            next: 0,
+        },
+    );
+    publish(&mut memory, Q0_AVAIL, 2, 1);
+    console.write(0x050, 0, &mut memory);
+    assert_eq!(memory.bytes_at(BUF0, 4), b"tail");
+    assert_eq!(console.pending_input(), 0);
+    assert_eq!(memory.read_u16(Q0_USED + 2), 2);
+    assert_eq!(memory.read_u32(Q0_USED + 12), 1);
+    memory.write(BUF1, b"RE");
+    put_descriptor(
+        &mut memory,
+        Q1_DESC,
+        1,
+        Descriptor {
+            addr: BUF1,
+            len: 2,
+            flags: 0,
+            next: 0,
+        },
+    );
+    publish(&mut memory, Q1_AVAIL, 2, 1);
+    console.write(0x050, 1, &mut memory);
+    assert_eq!(console.drain_output(), b"OUTRE");
+
+    let (_, net_bytes) = net_source();
+    let mut net = VirtioNet::new();
+    assert!(net.restore_state(&net_bytes));
+    assert_eq!(net.frames_received(), 1);
+    assert_eq!(net.frames_sent(), 1);
+    assert_eq!(net.output(), b"tx-payload");
+    assert!(!net.link_up());
+    net.set_link_up(true);
+    let mut memory = Memory::new();
+    net.push_frame(b"second");
+    put_descriptor(
+        &mut memory,
+        Q0_DESC,
+        1,
+        Descriptor {
+            addr: BUF0,
+            len: 64,
+            flags: DESC_F_WRITE,
+            next: 0,
+        },
+    );
+    publish(&mut memory, Q0_AVAIL, 2, 1);
+    net.write(0x050, 0, &mut memory);
+    assert_eq!(memory.bytes_at(BUF0 + 10, 6), b"second");
+    assert_eq!(net.frames_received(), 2);
+    let mut packet = [0u8; 14];
+    packet[10..].copy_from_slice(b"next");
+    memory.write(BUF1, &packet);
+    put_descriptor(
+        &mut memory,
+        Q1_DESC,
+        1,
+        Descriptor {
+            addr: BUF1,
+            len: 14,
+            flags: 0,
+            next: 0,
+        },
+    );
+    publish(&mut memory, Q1_AVAIL, 2, 1);
+    net.write(0x050, 1, &mut memory);
+    assert_eq!(net.frames_sent(), 2);
+    assert!(net.output().ends_with(b"next"));
 }

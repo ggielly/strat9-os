@@ -3293,3 +3293,40 @@ fn pci_virtio_msix_notification_reaches_local_apic() {
         "the MSI-X message must be injected into the local APIC"
     );
 }
+
+fn last_slice_layout(snapshot: &[u8]) -> (usize, usize) {
+    let disk_len = u32::from_le_bytes(snapshot[8..12].try_into().unwrap()) as usize;
+    let mut cursor = 12 + disk_len;
+    let count = u32::from_le_bytes(snapshot[cursor..cursor + 4].try_into().unwrap()) as usize;
+    assert_eq!(count, 17);
+    cursor += 4;
+    for _ in 0..count - 1 {
+        let len = u32::from_le_bytes(snapshot[cursor..cursor + 4].try_into().unwrap()) as usize;
+        cursor += 4 + len;
+    }
+    let len = u32::from_le_bytes(snapshot[cursor..cursor + 4].try_into().unwrap()) as usize;
+    (cursor, cursor + 4 + len)
+}
+
+#[test]
+fn devices_restore_is_atomic_when_the_last_slice_is_corrupted() {
+    let mut source = Devices::new();
+    source.console.push_input(b"migrated-state");
+    let snapshot = source.snapshot_state();
+
+    let mut target = Devices::new();
+    let mut memory = TestMemory::new();
+    enable_blk(&mut target.blk, &mut memory);
+    target.console.push_input(b"local-state");
+    let before = target.snapshot_state();
+    assert_ne!(before, snapshot);
+
+    let (len_pos, end) = last_slice_layout(&snapshot);
+    assert_eq!(end, snapshot.len());
+    let mut corrupted = snapshot.clone();
+    let last_len = u32::from_le_bytes(corrupted[len_pos..len_pos + 4].try_into().unwrap());
+    corrupted[len_pos..len_pos + 4].copy_from_slice(&(last_len - 1).to_le_bytes());
+    corrupted.pop();
+    assert!(!target.restore_state(&corrupted));
+    assert_eq!(target.snapshot_state(), before);
+}

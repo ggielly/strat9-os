@@ -38,9 +38,9 @@ use alloc::{vec, vec::Vec};
 
 use super::state::{read_section, write_section, StateError, StateIo};
 use super::virtio::{
-    apply_status, read_queue_state, read_split_queue, validate_interrupt_status, validate_select,
-    validate_status, write_queue_state, write_split_queue, DeviceFeatures, QueueBudget,
-    QueueMemory, QueueNotify, QueueState, SplitQueue, MAX_HEADS_PER_NOTIFY,
+    apply_status, read_queue_state, read_split_queue, validate_interrupt_status, validate_queue_state,
+    validate_select, validate_status, write_queue_state, write_split_queue, DeviceFeatures,
+    QueueBudget, QueueMemory, QueueNotify, QueueState, SplitQueue, MAX_HEADS_PER_NOTIFY,
 };
 
 // ---------------------------------------------------------------------------
@@ -272,9 +272,12 @@ impl VirtioBlk {
             let status = io.read_u32()?;
             validate_status(status)?;
             let read_only = io.read_bool()?;
+            if read_only != self.read_only {
+                return Err(StateError::InvalidValue);
+            }
             let mut expected =
                 (u64::from(feature_hi::VERSION_1) << 32) | u64::from(feature_lo::FLUSH);
-            if read_only {
+            if self.read_only {
                 expected |= u64::from(feature_lo::RO);
             }
             let features = DeviceFeatures::read_state(&mut io, expected)?;
@@ -287,6 +290,7 @@ impl VirtioBlk {
             let config_generation = io.read_u32()?;
             let queue = read_queue_state(&mut io, QUEUE_NUM_MAX)?;
             let queue_view = read_split_queue(&mut io, QUEUE_NUM_MAX)?;
+            validate_queue_state(&queue, &queue_view)?;
             let completed = io.read_u32()?;
             let last_status = io.read_u8()?;
             if last_status > request_status::UNSUPPORTED {
@@ -324,7 +328,6 @@ impl VirtioBlk {
             return false;
         };
         self.status = status;
-        self.read_only = read_only;
         self.features = features;
         self.feature_select = feature_select;
         self.queue_select = queue_select;

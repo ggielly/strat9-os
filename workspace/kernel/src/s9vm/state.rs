@@ -211,7 +211,7 @@ impl<'a> StateIo<'a> {
         if min_version == 0 || min_version > version || flags != 0 {
             return Err(StateError::InvalidValue);
         }
-        if reader_version < min_version || reader_version < version {
+        if reader_version < min_version {
             return Err(StateError::UnsupportedVersion);
         }
         Ok(StateHeader {

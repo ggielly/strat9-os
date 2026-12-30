@@ -108,6 +108,20 @@ fn section_header_is_versioned_and_validated() {
         Err(StateError::UnsupportedVersion)
     );
 
+    // A newer payload format that stays readable by older readers
+    // (min_version <= reader_version) is accepted.
+    let mut compatible = bytes.clone();
+    compatible[4..6].copy_from_slice(&(VERSION + 1).to_le_bytes());
+    let header = state::StateIo::reader(&compatible)
+        .read_header(0x1234, VERSION)
+        .expect("compatible newer version accepted");
+    assert_eq!(header.version, VERSION + 1);
+    assert_eq!(header.min_version, VERSION);
+    assert_eq!(
+        state::StateIo::reader(&compatible).read_header(0x1234, VERSION - 1),
+        Err(StateError::UnsupportedVersion)
+    );
+
     let mut too_new_min = bytes.clone();
     too_new_min[6..8].copy_from_slice(&(VERSION + 1).to_le_bytes());
     assert_eq!(

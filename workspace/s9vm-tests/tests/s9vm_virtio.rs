@@ -588,7 +588,10 @@ fn device_features_state_checks_negotiated_invariants() {
         Err(state::StateError::InvalidValue)
     );
     assert!(DeviceFeatures::from_parts(v1 | 3, v1 | 7, v1 | 3).is_ok());
-    assert!(DeviceFeatures::from_parts(v1 | 3, v1 | 3, v1 | 2).is_ok());
+    assert_eq!(
+        DeviceFeatures::from_parts(v1 | 3, v1 | 3, v1 | 2),
+        Err(state::StateError::InvalidValue)
+    );
     assert_eq!(
         DeviceFeatures::from_parts(v1 | 3, v1 | 3, 3),
         Err(state::StateError::InvalidValue)
@@ -597,15 +600,15 @@ fn device_features_state_checks_negotiated_invariants() {
         DeviceFeatures::from_parts(v1 | 3, 3, 3),
         Err(state::StateError::InvalidValue)
     );
-    assert!(DeviceFeatures::from_parts(
-        1u64 << 32 | 1,
-        1u64 << 32 | 1,
-        1u64 << 32
-    )
-    .is_ok());
+    assert_eq!(
+        DeviceFeatures::from_parts(1u64 << 32 | 1, 1u64 << 32 | 1, 1u64 << 32),
+        Err(state::StateError::InvalidValue)
+    );
+    assert!(DeviceFeatures::from_parts(1u64 << 32 | 1, 1u64 << 32 | 1, 1u64 << 32 | 1).is_ok());
     let mut io = state::StateIo::writer(24);
-    let features = DeviceFeatures::from_parts(1u64 << 32 | 0x20, 1u64 << 32 | 0x20, 1u64 << 32)
-        .expect("valid");
+    let features =
+        DeviceFeatures::from_parts(1u64 << 32 | 0x20, 1u64 << 32 | 0x20, 1u64 << 32 | 0x20)
+            .expect("valid");
     features.write_state(&mut io).unwrap();
     let bytes = io.finish();
     let mut reader = state::StateIo::reader(&bytes);
