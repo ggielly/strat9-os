@@ -184,6 +184,28 @@
 </tbody></table>
 </div>
 <p>OVMF firmware images are never uploaded: the script copies <code>OVMF_VARS.fd</code> to a scratch path so the packaged file stays pristine.</p>
+<h2 id="release"><a class="header" href="#release">Release</a></h2>
+<p>Publish a full dual GitHub + GitLab release with one command (after committing):</p>
+<pre><code class="language-sh">python3 scripts/release.py --build
+</code></pre>
+<p>Windows:</p>
+<pre><code class="language-powershell">py -3 scripts\release.py --build
+</code></pre>
+<p>The script is cross-platform (Linux and Windows, Python 3 standard library only). It requires a clean <code>main</code> branch and refuses an existing local or remote tag. Without <code>--tag</code>, the tag is derived automatically as <code>&lt;version&gt;-&lt;build&gt;</code> from the root <code>Cargo.toml</code> <code>[workspace.package] version</code> and <code>git rev-list --count HEAD</code> (e.g. <code>0.1.0-1559</code>); the default title is <code>Strat9-OS &lt;version&gt; (build &lt;build&gt;)</code>. Notes default to <code>Release &lt;tag&gt;</code>.</p>
+<p>Assets default to <code>build/strat9-os-uefi.iso</code> and <code>build/strat9-os-uefi.img</code>. The script builds them with <code>--build</code>, packages each into <code>build/strat9-os-&lt;version&gt;-&lt;build&gt;-&lt;iso|img&gt;.zip</code> containing a versioned file name, creates and pushes the annotated tag to both remotes, publishes the GitHub release and uploads the zips there first, then creates the GitLab release via <code>glab api</code> with asset links pointing at the GitHub download URLs (no direct file upload, avoiding the GitLab nginx <code>/uploads</code>, <code>PUT</code>/<code>/packages</code> size and method limits). After a successful upload it deletes the temporary versioned zips and generated raw <code>build/</code> images (<code>--keep-assets</code> keeps them). Both <code>gh</code> and <code>glab</code> must be installed and authenticated.</p>
+<div class="table-wrapper"><table><thead><tr><th>Flag</th><th>Effect</th></tr></thead><tbody>
+<tr><td><code>--tag TAG</code></td><td>Explicit tag instead of derived <code>&lt;version&gt;-&lt;build&gt;</code></td></tr>
+<tr><td><code>--build</code></td><td>Run <code>cargo make iso-uefi-release</code> before packaging</td></tr>
+<tr><td><code>--title</code>, <code>--notes</code>, <code>--notes-file</code></td><td>Override release title or notes</td></tr>
+<tr><td><code>--assets PATH</code></td><td>Replace default assets (repeatable; <code>.zip</code> used as-is)</td></tr>
+<tr><td><code>--keep-assets</code></td><td>Keep generated zips and raw images after upload</td></tr>
+<tr><td><code>--dry-run</code></td><td>Validate locally and print planned commands without mutating anything</td></tr>
+<tr><td><code>--allow-dirty</code></td><td>Allow a dirty working tree</td></tr>
+<tr><td><code>--allow-non-main</code></td><td>Allow releasing from a branch other than <code>main</code></td></tr>
+<tr><td><code>--gitlab-only</code>, <code>--github-only</code></td><td>Publish to only one host</td></tr>
+<tr><td><code>--github-repo</code>, <code>--gitlab-remote</code></td><td>Override GitHub repo or GitLab remote name</td></tr>
+</tbody></table>
+</div>
 <h2 id="what-the-builder-does"><a class="header" href="#what-the-builder-does">What the builder does</a></h2>
 <p><code>tools/scripts/build-docs-site.sh</code> (invoked by <code>cargo make docs-site</code>, and the <code>docs-serve</code> task serves the result on port 8000):</p>
 <ol>
@@ -244,7 +266,7 @@ ssh strat9demo 'sudo systemctl restart strat9-demo-qemu'
                                 <i class="fa fa-angle-left"></i>
                             </a>
 
-                            <a rel="next prefetch" href="testing-architecture.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                            <a rel="next prefetch" href="kernel-subsystems.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                                 <i class="fa fa-angle-right"></i>
                             </a>
 
@@ -258,7 +280,7 @@ ssh strat9demo 'sudo systemctl restart strat9-demo-qemu'
                         <i class="fa fa-angle-left"></i>
                     </a>
 
-                    <a rel="next prefetch" href="testing-architecture.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                    <a rel="next prefetch" href="kernel-subsystems.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                         <i class="fa fa-angle-right"></i>
                     </a>
             </nav>

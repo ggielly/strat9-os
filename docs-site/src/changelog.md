@@ -4,61 +4,61 @@
 
 ## Project stats
 
-- **Total commits:** `1577`
-- **Latest tag:** `0.1.0`
+- **Total commits:** `1658`
+- **Latest tag:** `0.1.0-1559`
 - **Repository:** [git.strat9-os.org](https://git.strat9-os.org/strat9-os/strat9-os)
 
 ## Recent commits (auto-generated)
 
-- 2026-12-25 [`3e9a83f5`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/3e9a83f5ab4885d39fe534dfc0b35d7596710d90) docs: rename Bedrock kernel to Le_Socle
-- 2026-12-25 [`fdc010c2`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/fdc010c22cd8b62e5d64220a79ba8fe800ce0b8b) docs(readme): expand OS concept and add console, top and silo screenshots
-- 2026-12-25 [`d808f144`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/d808f144b060364d9c742348867309af9f71194d) docs(demo): regenerate published demo page with pointer throttle
-- 2026-12-25 [`9774809a`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/9774809ab47b5fbfbbcdcfe76d88e63c3d72536b) usb(xhci): clear MSI IP before scanning the event ring (no lost completions)
-- 2026-12-25 [`a0dbb978`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/a0dbb978f99dbefd1d41c349a585562e38a6cf16) demo(pointer): throttle browser pointer events to the HID queue; drop usb debug logs
-- 2026-12-25 [`00ccd24f`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/00ccd24f49b992c88293145b6f01d7b605da88df) input: absolute tablet pointer flag through scheme and input server
-- 2026-12-25 [`9e79eea2`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/9e79eea26d5d6a94907f4a08864afa43effff5d1) usb(xhci): high-half MMIO map, MSI event handling, short-packet reports, absolute tablet input
-- 2026-12-25 [`0ec1d407`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/0ec1d407ac698b8965810499303539ce4e62452e) demo: attach usb-tablet/usb-kbd to guest, drop pointer smoothing (absolute pointer)
-- 2026-12-25 [`e5f10095`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/e5f10095565e7e2afed0f5250676c51354e005df) usb(hid): enumerate composite HID, boot keyboard/mouse, absolute USB tablet
-- 2026-12-25 [`a7bdf08a`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/a7bdf08a5a653b2d16114422b51e95e199c8b83c) usb(xhci): fix endpoint context, setup TRB, command slot id and event parsing; devices enumerate
-- 2026-12-25 [`9f6a8678`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/9f6a867839f633711fa3eddca0a4f5291b158dfc) docs: update published documentation
-- 2026-12-25 [`c1a4d2c6`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/c1a4d2c6fa22d59c42485499a7c9ff57b63fd75b) docs(readme): refresh screenshots and concise feature overview
-- 2026-12-25 [`be3b5c91`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/be3b5c914091f73e6fb315f24ccf7221f8ddec14) docs: update published documentation
-- 2026-12-25 [`109c5091`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/109c5091959df718e79b4acf1283e416ab9a2464) Merge branch 'feat/cursor-columns-complete': complete column management and cursor shapes
-- 2026-12-25 [`be4b9099`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/be4b909903132d5c3ffa2447e653de10a4d32fdb) docs(gui): record QEMU verification of columns and cursor shapes
-- 2026-12-25 [`743b83a5`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/743b83a5f572c366d7ddc67bc61b938310a0b8f4) feat(gui): complete column scrolling autofit persistence and cursor usage
-- 2026-12-25 [`885badca`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/885badcac0530eba914b7c68e2194f5b16cb30f6) test(fork): add SMP COW refcount stress and fork benchmark (#43)
-- 2026-12-25 [`890eda17`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/890eda17776b41e8815422e465b289b05e3b9353) feat(gui): extend cursor shape assets to full set
-- 2026-12-25 [`3270504c`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/3270504c80353d1ff781304d41d4e03611fb0dec) feat(boot): safe FDT parser with node/property/reg lookup and platform device enumeration (#77)
-- 2026-12-25 [`f7a6a8ae`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/f7a6a8ae93759b6e0f8a4f706e14bc14e06d1c2e) ci(memory): add optional MIRI job for userspace crates (#69)
-- 2026-12-25 [`4e736ac2`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/4e736ac2267ae4238f8aba6c490253d36efb2d19) fix(riscv64): restore non-x86 kernel check (signal hints, TSC offset syscall gate)
-- 2026-12-25 [`e2787d67`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/e2787d672884b4371a776630f45a7e26a5886654) usb(uhci): software port enable and valid QH/TD links; demo: step pointer moves (PS/2 relative path)
-- 2026-12-25 [`ff167a98`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/ff167a982880f200f5291abe756441a26ff9b9a6) feat(elf): resolve dynamic symbols by name via DT_SYMTAB/DT_STRTAB (#66)
-- 2026-12-25 [`db12e370`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/db12e3700a728ef924b7dd7157a5be36e84a3247) docs(memory): research note on zero-copy page guard patterns (#61)
-- 2026-12-25 [`e0d0a7c2`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/e0d0a7c21ac95dab746796e39880d2169997f552) wip(kernel): preserve in-progress scheduler and AP CPUID fixes
-- 2026-12-25 [`fbf01cf2`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/fbf01cf26fa8455be885dc378f71fef5e63f9833) demo: end sessions via POST (edge rejects DELETE)
-- 2026-12-25 [`13cf9a6a`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/13cf9a6aa237ba88f82c0a53f849f03b7f30955a) fix(publish): drop bracket escapes in VHOST_SSH_ALIAS regex (bash ERE)
-- 2026-12-24 [`62d80a28`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/62d80a28f8553108892252519983efc1974a94de) merge: add built-in shell to Lucarne terminal
-- 2026-12-24 [`9e4ce6f9`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/9e4ce6f9af083470739f1b9890237a7ee565d2b1) fix(lucarne): add built-in local shell to Terminal
-- 2026-12-24 [`38968984`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/38968984213f4a9ba828cf443bb882cb5a026ecd) fix(linker): align component entries to 8 bytes in linker scripts
-- 2026-12-24 [`a3942a14`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/a3942a14555c630b5eb89e0ae3490334a19adb0f) merge: fix Linux ABI selftest stack overflow and L2 mirrors
-- 2026-12-24 [`bdba0b74`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/bdba0b748e53b6c779a98e5869df506c78a2c331) test(kernel-l2): add Linux ABI mirror shims for namespaces and sockets
-- 2026-12-24 [`33af0408`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/33af04086b7a2b86bd627473df5b70f33fe12d1e) fix(kernel): raise kernel stacks to 128 KiB to prevent nested-frame overflow
-- 2026-12-24 [`4b542246`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/4b542246d8280e7f4e72718469dc51d12088dadb) Merge remote-tracking branch 'origin/main' into feat/column-resize-cursors
-- 2026-12-24 [`a799ac66`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/a799ac66d9a3840266dc3716739c2197a69d17c5) docs(gui): record column resize and cursor shape QEMU verification
-- 2026-12-24 [`b009bd50`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/b009bd509985456f480db2145e6e096fce4d1682) Merge branch 'feat/linux-abi' into main
-- 2026-12-24 [`5caf2b40`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/5caf2b40f2f2cb56fb3acd21d13f47086c48566d) feat(gui): resizable window columns and resize cursor wiring
-- 2026-12-24 [`5ea14e51`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/5ea14e5140c32881254e4d23db687074ccc4acf4) feat(gui): add resize cursor assets and protocol shapes
-- 2026-12-24 [`21b7fe3d`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/21b7fe3d4ba5609ab2d17f753c6de01717e3ec83) docs(gui): record resize and dropdown menu QEMU verification
-- 2026-12-24 [`1cb9ee8d`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/1cb9ee8d8b139c53ebfaf880e228792a1846d514) feat(gui): add 8-way window resize API and dropdown menus
-- 2026-12-24 [`adb5cf32`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/adb5cf32f3a13c8ef4adde01bdd145e740f2b8d9) feat(io_uring): add hardware-polled AHCI IOPOLL path with O_DIRECT
-- 2026-12-24 [`050b9919`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/050b991931d10781b4bf02b1fd27d79d2cc3beda) docs(io_uring): qualify software IOPOLL and hardware polling blockers
-- 2026-12-24 [`51ac90ed`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/51ac90edd32f48db4a40065b374ba2ee06a8afcc) fix(sqpoll): arm idle window after spawn and remove debug traces
-- 2026-12-24 [`cc526809`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/cc526809ae5668e983a2bd700802a1f6053d070c) docs(gui): record clock, taskbar and theme-switch QEMU verification
-- 2026-12-24 [`9069ceef`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/9069ceef826aaf20b2a87616adb2a7a275135d47) feat(gui): complete clock, taskbar, start menu and theme rendering APIs
-- 2026-12-24 [`9452d008`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/9452d00869931c8d589544e884487253ada53079) feat(io_uring): run SQPOLL polling on a dedicated kthread with wakeup control
-- 2026-12-24 [`9420ba49`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/9420ba499077c5a5dbbfeedb6e8879b3a34f3a11) feat(signal,vfs): seccomp TRAP siginfo, VFS pipe poll wakeups and MSG_WAITFORONE
-- 2026-12-24 [`c413d6d5`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/c413d6d543b6f6974fa20693d92cadd6d62c5620) feat(vfs): fallocate modes and splice/tee flag semantics plus syscalls
-- 2026-12-24 [`0c42c979`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/0c42c979639617a5894c57cbe7f62e53f3d9b887) feat(netns): external interfaces, routes and cross-namespace forwarding
-- 2026-12-24 [`cdedda87`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/cdedda8763bda9d74fa1d25edf2bc01352cdf2db) test(seccomp,io_uring): TSYNC thread propagation, ADDFD cross-process/socket and advanced io_uring paths
+- 2026-12-30 [`9ca94d5b`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/9ca94d5b88aa7dc71db55db2d471be9352c75337) clean up unused dependencies across multiple Cargo.toml files and crates update
+- 2026-12-30 [`09f57cfc`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/09f57cfc0b3c3bdc1376f9701f31838f7f562b30) fix(kernel): adapt serial code to uart_16550 0.10 API
+- 2026-12-30 [`b407f528`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/b407f52840362e48fc8e8eefc4c31f70909e7c3c) fix(timer): restore single-CPU TSC synced flag and coarse tick fallback
+- 2026-12-30 [`bdfe1e1f`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/bdfe1e1f01c1b2e26e1980e7e61291eb4abd1cb1) Merge remote-tracking branch 'origin/main'
+- 2026-12-30 [`4ac176f5`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/4ac176f57e91726600821525ff86983a6efb2ad6) Merge branch 'feat/s9vm-vmotion'
+- 2026-12-30 [`7f21a2d9`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/7f21a2d9d145ef0c072f7586e88f93008ce8ae6c) Merge branch 'feat/s9vm-display-console' into 'main'
+- 2026-12-30 [`80395563`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/80395563848b1e7b6227148df244bad58c6a8aad) Merge branch 'timer-refactor'
+- 2026-12-30 [`4712e963`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/4712e9639aad13af5d676cbe76b75cefd031b93a) fix(s9vm): repair planar VGA test fixes, document limits and 128 MiB EPT RAM risk
+- 2026-12-30 [`56a7e577`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/56a7e577f0518acedfe461c6e473864dcae92d2e) Implement minimal kernel workqueue primitive
+- 2026-12-30 [`fbbf06b7`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/fbbf06b7e3ecdb98d2f81fc00473a7d946f44453) refactor(logging): replace direct write calls with debug_log for better logging in lucarne and vasistas components refactor(s9vm-vmm): reduce GUEST_WATCHDOG_MS to improve responsiveness during guest boot attempts
+- 2026-12-30 [`5b68bf89`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/5b68bf89e4e5b1ddc28e9c4828c7d193c2672da1) timer: avoid tickless halt when runnable work is pending
+- 2026-12-30 [`563f42b3`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/563f42b3a3db959723b2abede49828869cea53f1) timer: tickless idle, ns accounting, itimer cpu time and hw split
+- 2026-12-30 [`603a5ea4`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/603a5ea4861ab2dedb3b93cbc1a96ec1397c5cac) Merge remote-tracking branch 'origin/main' into feat/s9vm-l0-engine
+- 2026-12-30 [`82c028e3`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/82c028e3fc01b97ecc292736887cb854cd04f07b) test(s9vm): share vectoring re-injection predicate and cover EPT/MSR/HLT exits
+- 2026-12-30 [`e83c87b7`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/e83c87b7a406a47ccbb53351559b89e0465fec1a) feat(kstat): expose kernel statistics via /proc/kstat, shell and privilege counters
+- 2026-12-30 [`baa00b1c`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/baa00b1c087f0d6af64e12bbdc4981cbb6d36451) fix(s9vm): reload PDPTEs from CR3 in the CR transition selftest
+- 2026-12-30 [`2166609e`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/2166609e1b64bc7b9c4bd75380a2ba7b819df271) feat(kernel): add subsystem foundations for storage, IPC, scheduler, packaging and observability
+- 2026-12-30 [`bbc6cc4b`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/bbc6cc4b407aa3a13727d45a662c995fdc91bad6) fix(s9vm): narrow remaining L0 gaps for Pc profile and port defaults
+- 2026-12-30 [`2ab1aaf0`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/2ab1aaf0cf8c53a3acb09bc26d4a44c2cc00e003) feat(s9vm): planar VGA 16-color trap, REP execution and rendering
+- 2026-12-30 [`2ad86f89`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/2ad86f89fb6e561dd4f5e8a6de9fa8169574e2f6) Merge branch 'fix/kmod-load-cleanup': free partially mapped KMOD pages
+- 2026-12-30 [`b904a0f2`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/b904a0f2288e312baaa7628d97a8ce29ddb4f2d9) fix(kmod): free partially mapped module pages on load failure
+- 2026-12-30 [`bfde35df`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/bfde35df19da7cdc5566d71b935ec5432bb21247) feat(s9vm): finish L0 fixes for CR transitions, events, MSRs, clocks and Pc defaults
+- 2026-12-30 [`d3ef2856`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/d3ef28568ee7c3b7efba76d6fa6f03df91c6baef) docs(s9vm): record M0/M1 vMotion progress
+- 2026-12-30 [`4ad47126`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/4ad47126b6aa28f99060904ca6ed4119fc45f18b) fix(s9vm): close migration/snapshot review gaps
+- 2026-12-30 [`1f4c7570`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/1f4c75701f1f04c79eba1fdcb0e73d6e04ec678e) feat(errlog): expose /proc/errlog and shell command, record privilege denials
+- 2026-12-30 [`2386116e`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/2386116e300006e0a90d843e98838ad037241eee) feat(privilege): wire action privileges into tasks, syscalls and audit
+- 2026-12-30 [`82ecfc4a`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/82ecfc4a992378a609c4a87c968a8115899062c4) Merge branch 'feat/esxi-driver-model': ESXi-style driver model
+- 2026-12-30 [`068fe636`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/068fe6368e454565748ae35ad05fbc95359c57c7) feat(s9vm): wire Linux bzImage 64-bit boot protocol through daemon
+- 2026-12-30 [`2f9a0eed`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/2f9a0eed446236e9e799d610cd25af1f0b15549f) fix(s9vm): snapshot complete CPU state and export guest truth (M1-B review)
+- 2026-12-30 [`b0b516ef`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/b0b516ef64e391849212974b5095e0cde4c24505) fix(s9vm): harden migration state machine and world gating (M1-C review)
+- 2026-12-30 [`63caff3f`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/63caff3f169d474b55a6a0d2c924138330892388) fix(signal): drain ignored pending signals before delivering SIGSYS
+- 2026-12-30 [`ad4dc956`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/ad4dc956a88e2e61668b47e9656af256e84fbe52) fix(s9vm): bound PCI restore state and align snapshot max with ABI
+- 2026-12-30 [`61462bcf`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/61462bcf4cf7f546e1426f8a27574e2df17eb6fb) timer: per-cpu one-shot deadline queue and ns timebase
+- 2026-12-30 [`8911cda0`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/8911cda04f5ee420124219d9c70009925509ef4b) feat(s9vm): cold local migration session foundation (M1-C)
+- 2026-12-30 [`bc8a8e47`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/bc8a8e4728e0e307b530546a82f496d374903034) fix(s9vm): harden device state restore (M1-A review)
+- 2026-12-30 [`5e6da886`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/5e6da88640e73834ec79b2d7cb5d7975bb5431dd) feat(s9vm): queue missed PIT ticks and redeliver one per EOI
+- 2026-12-30 [`01a80d32`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/01a80d321189884b3321595739c28ba84d22ca30) fix(tools): cap TCG buffer and allow a smaller guest RAM in s9vm gate
+- 2026-12-30 [`517436b7`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/517436b7c76b8c2326da97828ef6e3f02c4395ad) feat(s9vm): complete virtio transport and queue snapshot state
+- 2026-12-30 [`a865af85`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/a865af8578dc0e3e1343bbd9d36ca2688410c599) feat(s9vm): save complete versioned virtio device state (M1-A)
+- 2026-12-30 [`553da120`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/553da120c59ae05046626d5c85faa1242b09d446) feat(s9vm): persist complete CPU state in snapshots (M1-B)
+- 2026-12-30 [`05a07fbc`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/05a07fbcdf44d6275a1f26767b38a53e864f0273) feat(s9vm): S9DEVS4 device snapshot with display devices and VGA palette
+- 2026-12-30 [`03dc8a34`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/03dc8a340e39c906d3e78a914ba140f2f52d2aea) docs(s9vm): add vMotion implementation plan and agent rules
+- 2026-12-30 [`ee448d75`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/ee448d752fb2ad2bf0c0f968887591912d473054) feat(s9vm): apply L0 engine fixes for CR0/CR4, CPUID, MSR, time and ports
+- 2026-12-30 [`fe49878a`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/fe49878ab97ac3b5c744a7ef076298d1a1c90df3) fix(s9vm): repair vMotion foundation (M0)
+- 2026-12-30 [`92994e43`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/92994e43973ba9c77c1ab9fbaf6811488b7f0562) feat(s9vm): advertise absolute pointer and send tablet events from canvas
+- 2026-12-30 [`18044065`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/18044065ed409c6de06dc05f205e01344424cfa3) fix(review): keep reused framebuffer buffer and use kthreads after boot
+- 2026-12-30 [`c3b112b7`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/c3b112b7e214d50243aaa54f0981c88e9011081b) feat(s9vm): ship Bochs DISPI/VBE SeaVGABIOS ROM
+- 2026-12-30 [`e4ae33ca`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/e4ae33ca0a68e5c66898da8b4926bc424164d871) feat(s9vm): VGA DAC palette, mode 13h and 8bpp indexed display
+- 2026-12-30 [`4d9972f5`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/4d9972f5b078b9f87de38f67999a6bbba74c03dd) feat(quota): release persistent framebuffer/GPU buffers on teardown
+- 2026-12-30 [`e21a0da6`](https://git.strat9-os.org/strat9-os/strat9-os/-/commit/e21a0da62a09d2dfc703decd2b4ea62710696f1e) chore(iso): record Alpine virt 3.25.1 test image provenance
 
 <!-- AUTO-CHANGELOG:END -->

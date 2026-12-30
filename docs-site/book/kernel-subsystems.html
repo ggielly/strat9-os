@@ -1,0 +1,373 @@
+<!DOCTYPE HTML>
+<html lang="en" class="coal sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Kernel Subsystems - Strat9 OS documentation</title>
+
+
+        <!-- Custom HTML head -->
+        
+        <meta name="description" content="Architecture guide, ABI reference, and syscall documentation for Strat9 OS.">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="favicon.svg">
+        <link rel="shortcut icon" href="favicon.png">
+        <link rel="stylesheet" href="css/variables.css">
+        <link rel="stylesheet" href="css/general.css">
+        <link rel="stylesheet" href="css/chrome.css">
+        <link rel="stylesheet" href="css/print.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="FontAwesome/css/font-awesome.css">
+        <link rel="stylesheet" href="fonts/fonts.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="highlight-css" href="highlight.css">
+        <link rel="stylesheet" id="tomorrow-night-css" href="tomorrow-night.css">
+        <link rel="stylesheet" id="ayu-highlight-css" href="ayu-highlight.css">
+
+        <!-- Custom theme stylesheets -->
+        <link rel="stylesheet" href="src/theme/custom.css">
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "";
+            const default_light_theme = "coal";
+            const default_dark_theme = "coal";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="toc.js"></script>
+    </head>
+    <body>
+    <div id="body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('coal')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+            }
+            sidebar_toggle.checked = sidebar === 'visible';
+            html.classList.remove('sidebar-visible');
+            html.classList.add("sidebar-" + sidebar);
+        </script>
+
+        <nav id="sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="toc.html"></iframe>
+            </noscript>
+            <div id="sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                                <div id="menu-bar-hover-placeholder"></div>
+                <div id="menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="sidebar-toggle" class="icon-button" for="sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="sidebar">
+                            <i class="fa fa-bars"></i>
+                        </label>
+                        <button id="theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="theme-list">
+                            <i class="fa fa-paint-brush"></i>
+                        </button>
+                        <ul id="theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="ayu">Ayu</button></li>
+                        </ul>
+                        <button id="search-toggle" class="icon-button" type="button" title="Search. (Shortkey: s)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="S" aria-controls="searchbar">
+                            <i class="fa fa-search"></i>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Strat9 OS documentation</h1>
+
+                    <div class="right-buttons">
+                        <a href="print.html" title="Print this book" aria-label="Print this book">
+                            <i id="print-button" class="fa fa-print"></i>
+                        </a>
+                        <a href="https://git.strat9-os.org/strat9-os/" title="Git repository" aria-label="Git repository">
+                            <i id="git-repository-button" class="fa fa-github"></i>
+                        </a>
+                        <a href="https://git.strat9-os.org/strat9-os/edit/main/docs-site/src/kernel-subsystems.md" title="Suggest an edit" aria-label="Suggest an edit">
+                            <i id="git-edit-button" class="fa fa-edit"></i>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="search-wrapper" class="hidden">
+                    <form id="searchbar-outer" class="searchbar-outer">
+                        <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
+                    </form>
+                    <div id="searchresults-outer" class="searchresults-outer hidden">
+                        <div id="searchresults-header" class="searchresults-header"></div>
+                        <ul id="searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="content" class="content">
+                    <main>
+                        <h1 id="kernel-subsystems-added-to-strat9-os"><a class="header" href="#kernel-subsystems-added-to-strat9-os">Kernel subsystems added to Strat9-OS</a></h1>
+<p>This document describes the kernel-level building blocks added for security,
+storage, diagnostics, scheduling, packaging and developer-facing services.
+Every module lives in <code>workspace/kernel/src</code> and is covered by host tests in
+<code>workspace/kernel-l2-tests</code>.</p>
+<h2 id="summary"><a class="header" href="#summary">Summary</a></h2>
+<div class="table-wrapper"><table><thead><tr><th>Module</th><th>Purpose</th><th>Host tests</th></tr></thead><tbody>
+<tr><td><code>privilege.rs</code> + <code>syscall/privilege.rs</code></td><td>Action privileges independent of object capabilities</td><td><code>kernel_privilege</code></td></tr>
+<tr><td><code>errlog.rs</code></td><td>Structured error log with static templates</td><td><code>kernel_errlog</code></td></tr>
+<tr><td><code>hardware/storage/volmgr.rs</code></td><td>Logical volume manager: PV/VG/LV, mirroring, snapshots, migration</td><td><code>kernel_volmgr</code></td></tr>
+<tr><td><code>ipc/semset.rs</code></td><td>Semaphore sets with atomic multi-sem ops and undo journal</td><td><code>kernel_new_subsystems</code></td></tr>
+<tr><td><code>ipc/cred.rs</code></td><td>Kernel-stamped call credentials</td><td><code>kernel_new_subsystems</code></td></tr>
+<tr><td><code>vfs/tombstone.rs</code></td><td>Dead-mount scheme that rejects I/O but allows close</td><td><code>kernel_new_subsystems</code></td></tr>
+<tr><td><code>process/topology.rs</code></td><td>CPU topology, placement and work-stealing donor choice</td><td><code>kernel_new_subsystems</code></td></tr>
+<tr><td><code>process/sched_classes/fifo_mode.rs</code></td><td>Real-time FIFO enqueue variants</td><td><code>kernel_new_subsystems</code></td></tr>
+<tr><td><code>package.rs</code></td><td>Fileset apply/commit/reject and boot environments</td><td><code>kernel_new_subsystems</code></td></tr>
+<tr><td><code>config_store.rs</code></td><td>Versioned configuration classes with migrations</td><td><code>kernel_new_subsystems</code></td></tr>
+<tr><td><code>silo/checkpoint.rs</code></td><td>Checksummed silo checkpoint format and ABI compatibility</td><td><code>kernel_new_subsystems</code></td></tr>
+<tr><td><code>rbac.rs</code></td><td>Roles and domains over action privileges</td><td><code>kernel_new_subsystems</code></td></tr>
+<tr><td><code>nvlist.rs</code></td><td>Self-describing TLV name/value lists</td><td><code>kernel_new_subsystems</code></td></tr>
+<tr><td><code>kstat.rs</code></td><td>Hierarchical statistics registry</td><td><code>kernel_new_subsystems</code></td></tr>
+<tr><td><code>memory/vmem.rs</code></td><td>Address-space arenas with alignment, windows and child arenas</td><td><code>kernel_new_subsystems</code></td></tr>
+<tr><td><code>service.rs</code></td><td>Service manifests, dependency order and failure explanation</td><td><code>kernel_new_subsystems</code></td></tr>
+<tr><td><code>trace/probes.rs</code></td><td>Published trace header format and probe registry</td><td><code>kernel_new_subsystems</code></td></tr>
+<tr><td><code>live_update.rs</code></td><td>Live kernel update staging / activation / rollback state</td><td><code>kernel_new_subsystems</code></td></tr>
+</tbody></table>
+</div>
+<h2 id="action-privileges"><a class="header" href="#action-privileges">Action privileges</a></h2>
+<p><code>privilege.rs</code> defines <code>Privilege</code> (29 privileges in 7 domains), <code>PrivilegeSet</code>
+(256-bit set with hierarchy closure), <code>PrivilegeState</code> (effective, permitted,
+inheritable, limit) and <code>FilePrivileges</code>.</p>
+<p>Invariants: <code>effective ⊆ permitted ⊆ limit</code>, <code>inheritable ⊆ limit</code>, with the
+hierarchy closure taken into account. <code>restrict_limit</code> can only shrink the
+limit. <code>exec</code> combines inheritable sets and file privileges and can never widen
+the limit.</p>
+<p>Integration:</p>
+<ul>
+<li>every <code>Task</code> carries <code>privileges: SpinLock&lt;PrivilegeState&gt;</code>; new tasks
+inherit the creator's state (or start unconfined for early boot threads);</li>
+<li>syscalls 612-615: <code>SYS_PRIV_QUERY</code>, <code>SYS_PRIV_RAISE</code>, <code>SYS_PRIV_LOWER</code>,
+<code>SYS_PRIV_DROP</code> (ABI types <code>PrivilegeStateData</code>, <code>PrivilegeMask</code> in
+<code>workspace/abi</code>);</li>
+<li>enforcement points: <code>SYS_REBOOT</code> (<code>Reboot</code>), <code>SYS_MODULE_LOAD</code> /
+<code>SYS_MODULE_UNLOAD</code> (<code>ModuleLoad</code>), <code>SYS_DEBUG_LOG</code> (<code>Debug</code>), priority
+escalation above the creation ceiling (<code>ProcessPriority</code> or silo admin);</li>
+<li>denials are written both to <code>audit</code> and to the structured error log
+(<code>events::ACCESS_DENIED</code>).</li>
+</ul>
+<h2 id="structured-error-log"><a class="header" href="#structured-error-log">Structured error log</a></h2>
+<p><code>errlog.rs</code> provides <code>ErrorRecord</code> (fixed-size: id, timestamp, resource,
+task, 32-byte detail), static <code>ErrorTemplate</code> descriptors, <code>ErrorLog&lt;N&gt;</code> ring
+and <code>KERNEL_ERRORS</code>. Built-in events: <code>PAGE_FAULT</code>, <code>DEVICE_TIMEOUT</code>,
+<code>OUT_OF_MEMORY</code>, <code>FILESYSTEM_IO</code>, <code>ACCESS_DENIED</code>.</p>
+<ul>
+<li><code>/proc/errlog</code> prints retained records through the template decoder;</li>
+<li>shell command <code>errlog [count]</code> shows the latest records;</li>
+<li>privilege denials are recorded as <code>ACCESS_DENIED</code> events.</li>
+</ul>
+<h2 id="logical-volume-manager"><a class="header" href="#logical-volume-manager">Logical volume manager</a></h2>
+<p><code>volmgr.rs</code> implements a pure volume group:</p>
+<ul>
+<li>physical volumes tracked as coalescing free-run maps;</li>
+<li><code>create_lv</code>, <code>extend_lv</code>, <code>delete_lv</code>, <code>snapshot_lv</code>, <code>break_sharing</code>
+(copy-on-write on shared extents), <code>migrate_pv</code>, <code>remove_pv</code>;</li>
+<li>mirroring from 1 to 3 copies with distinct physical volumes per extent;</li>
+<li><code>map_block(lv, block, copy)</code> translates a logical block to
+<code>(PhysicalExtent, offset)</code>: the block-device integration point.</li>
+</ul>
+<p>Operations are all-or-nothing: failed allocations and migrations roll back
+their partial changes.</p>
+<h2 id="semaphore-sets-and-undo"><a class="header" href="#semaphore-sets-and-undo">Semaphore sets and undo</a></h2>
+<p><code>ipc/semset.rs</code>:</p>
+<ul>
+<li><code>SemaphoreSet</code> holds non-negative values, applies a list of <code>SemOp</code>
+atomically, supports <code>IPC_NOWAIT</code>-style zero waits and range checks up to
+<code>SEMVMX</code>;</li>
+<li><code>UndoLog</code> coalesces per-<code>(set, semaphore)</code> inverse adjustments; <code>SEM_UNDO</code>
+operations record them and <code>apply_undo</code> reverses them with clamping at exit.</li>
+</ul>
+<p><code>ipc/cred.rs</code> adds <code>CallCred</code>, a kernel-stamped identity/privilege snapshot for
+synchronous IPC calls; <code>CallCred::from_task</code> and <code>CallCred::current</code> capture it.</p>
+<h2 id="vfs-tombstone"><a class="header" href="#vfs-tombstone">VFS tombstone</a></h2>
+<p><code>vfs/tombstone.rs</code> provides <code>TombstoneScheme</code>. After a forced detach, existing
+handles can still be closed (<code>close</code> succeeds) while <code>open</code>, <code>read</code>, <code>write</code>
+and <code>sync</code> fail with <code>NotFound</code>.</p>
+<h2 id="scheduling"><a class="header" href="#scheduling">Scheduling</a></h2>
+<ul>
+<li><code>process/topology.rs</code>: topology tree (nodes, cores, SMT siblings), least
+loaded CPU placement honoring affinity masks, same-node first and fallback
+donor selection for work stealing based on <code>stealable</code> work.</li>
+<li><code>process/sched_classes/fifo_mode.rs</code>: <code>FifoMode</code> (<code>HeadAfterSleep</code>,
+<code>AlwaysHead</code>, <code>WeakPreempt</code>) with enqueue-at-head and preemption rules.</li>
+</ul>
+<h2 id="packaging-and-boot-environments"><a class="header" href="#packaging-and-boot-environments">Packaging and boot environments</a></h2>
+<p><code>package.rs</code>:</p>
+<ul>
+<li><code>Version</code> (four-part, ordered, parseable), <code>FileSet</code> with prerequisites and
+digests;</li>
+<li><code>PackageStore</code>: <code>apply</code> keeps the previous version, <code>reject</code> restores it,
+<code>commit</code> discards rollback data; missing/outdated prerequisites are rejected;</li>
+<li><code>BootEnvironments</code>: create environments with kernel/manifest digests,
+activate with history, <code>rollback</code>, digest verification.</li>
+</ul>
+<h2 id="configuration-store"><a class="header" href="#configuration-store">Configuration store</a></h2>
+<p><code>config_store.rs</code> stores values per <code>(class, key)</code> with one schema version per
+class. <code>migrate</code> transforms every value of a class before bumping its version;
+a single failure leaves the store unchanged, and downgrades are rejected.</p>
+<h2 id="silo-checkpoints"><a class="header" href="#silo-checkpoints">Silo checkpoints</a></h2>
+<p><code>silo/checkpoint.rs</code>: deterministic binary <code>SiloCheckpoint</code> with magic, format
+version, silo ABI version, named entries and FNV-1a checksum. Decoding rejects
+truncation, corruption and excessive nesting; <code>AbiVersion::compatible_with</code>
+checks major/minor compatibility for restoring on a host.</p>
+<h2 id="rbac"><a class="header" href="#rbac">RBAC</a></h2>
+<p><code>rbac.rs</code> defines <code>Role</code> (privilege bundle) and <code>RbacPolicy</code>: roles are
+assigned to users inside a domain; domain <code>0</code> is global and inherited by every
+domain; <code>can(user, domain, privilege)</code> evaluates the union through the
+privilege hierarchy.</p>
+<h2 id="shared-formats-and-observability"><a class="header" href="#shared-formats-and-observability">Shared formats and observability</a></h2>
+<ul>
+<li><code>nvlist.rs</code>: self-describing TLV lists with typed values, nested lists,
+unknown names/types skipped for forward compatibility, depth and size
+limits;</li>
+<li><code>kstat.rs</code>: <code>KstatRegistry</code> keyed by <code>module:instance:name</code> with typed
+values, counters, signed gauges, strings and formatted output; the shared
+<code>KERNEL_KSTATS</code> registry is exposed as <code>/proc/kstat</code> and through the shell
+<code>kstat [module]</code> command, and privilege syscalls record raise/lower/drop/denied
+counters;</li>
+<li><code>trace/probes.rs</code>: 32-byte versioned <code>TraceHeader</code> with magic and
+validation, plus <code>ProbeRegistry</code> for <code>provider:module:function:name</code> probes;</li>
+<li><code>service.rs</code>: service manifests with <code>requires</code> (hard) and <code>after</code>
+(ordering), deterministic dependency order, cycle/missing dependency errors,
+and recursive <code>why_down</code> explanations;</li>
+<li><code>memory/vmem.rs</code>: <code>VmemArena</code> with quantum, alignment phase, address window,
+no-crossing constraints and child arenas;</li>
+<li><code>live_update.rs</code>: <code>LiveUpdate</code> stages an image, verifies its digest, keeps
+the running image for rollback and consumes the rollback on use.</li>
+</ul>
+<h2 id="verification"><a class="header" href="#verification">Verification</a></h2>
+<pre><code class="language-sh"># Kernel target
+cargo check -p strat9-kernel --target x86_64-unknown-none
+
+# Host tests (run from workspace/kernel-l2-tests)
+cargo test --test kernel_privilege --test kernel_volmgr --test kernel_errlog
+cargo test --test kernel_new_subsystems
+</code></pre>
+<h2 id="known-limits"><a class="header" href="#known-limits">Known limits</a></h2>
+<ul>
+<li>The storage, IPC, VFS, scheduler and service modules expose mechanisms and
+tests; wiring them into syscall dispatch, mount tables and the boot path is
+incremental work tracked separately.</li>
+<li><code>PackageStore</code> and <code>BootEnvironments</code> model state transitions and digests;
+filesystem serialization and bootloader hand-off live outside the module.</li>
+<li><code>LiveUpdate</code> tracks state and digest verification only; the architecture
+hand-off (quiesce, page-table switch, CPU trampoline) is not implemented
+here.</li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="publishing.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <i class="fa fa-angle-left"></i>
+                            </a>
+
+                            <a rel="next prefetch" href="testing-architecture.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <i class="fa fa-angle-right"></i>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="publishing.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <i class="fa fa-angle-left"></i>
+                    </a>
+
+                    <a rel="next prefetch" href="testing-architecture.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <i class="fa fa-angle-right"></i>
+                    </a>
+            </nav>
+
+        </div>
+
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="elasticlunr.min.js"></script>
+        <script src="mark.min.js"></script>
+        <script src="searcher.js"></script>
+
+        <script src="clipboard.min.js"></script>
+        <script src="highlight.js"></script>
+        <script src="book.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="src/theme/mermaid-init.js"></script>
+
+
+    </div>
+    </body>
+</html>
