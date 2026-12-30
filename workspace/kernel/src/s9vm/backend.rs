@@ -85,6 +85,15 @@ pub trait VcpuOps {
     unsafe fn set_guest_rip(&mut self, rip: u64);
     /// Per-vCPU MSR shadow model.
     fn msr_mut(&mut self) -> &mut MsrModel;
+    /// Local APIC id of this vCPU.
+    fn guest_apic_id(&self) -> u8 {
+        0
+    }
+    /// Queues `#GP(0)` for the next entry.
+    ///
+    /// # Safety
+    /// The guest must not be running and the control block must be loaded.
+    unsafe fn inject_general_protection(&mut self) -> bool;
 }
 
 impl VcpuOps for Vcpu {
@@ -110,6 +119,13 @@ impl VcpuOps for Vcpu {
     }
     fn msr_mut(&mut self) -> &mut MsrModel {
         Vcpu::msr_mut(self)
+    }
+    fn guest_apic_id(&self) -> u8 {
+        Vcpu::guest_apic_id(self)
+    }
+    unsafe fn inject_general_protection(&mut self) -> bool {
+        // SAFETY: caller contract.
+        unsafe { Vcpu::inject_general_protection(self).is_ok() }
     }
 }
 
@@ -422,6 +438,47 @@ impl HwVcpu {
         }
     }
 
+    /// Handles a control-register exit on CR0/CR4 (VT-x only).
+    ///
+    /// # Safety
+    /// VT-x: the control block must be loaded and the guest inactive.
+    pub unsafe fn handle_cr_exit(
+        &mut self,
+        qualification: u64,
+        instruction_length: u32,
+    ) -> Result<bool, VcpuError> {
+        match self {
+            // SAFETY: caller contract.
+            Self::Vmx(v) => unsafe { v.handle_cr_exit(qualification, instruction_length) },
+            Self::Svm(_) => Ok(false),
+        }
+    }
+
+    pub fn pdpte_reload_pending(&self) -> bool {
+        match self {
+            Self::Vmx(v) => v.pdpte_reload_pending(),
+            Self::Svm(_) => false,
+        }
+    }
+
+    pub fn set_pdptes(&mut self, pdptes: [u64; 4]) {
+        if let Self::Vmx(v) = self {
+            v.set_pdptes(pdptes);
+        }
+    }
+
+    /// Queues `#UD` for the next entry without changing guest RIP.
+    ///
+    /// # Safety
+    /// VT-x: the control block must be loaded and the guest inactive.
+    pub unsafe fn inject_invalid_opcode(&mut self) -> Result<(), VcpuError> {
+        match self {
+            // SAFETY: caller contract.
+            Self::Vmx(v) => unsafe { v.inject_invalid_opcode() },
+            Self::Svm(s) => s.vcpu.inject_exception(6, None).map_err(VcpuError::from),
+        }
+    }
+
     /// Queues `#GP(0)` for the next entry without changing guest RIP.
     ///
     /// # Safety
@@ -592,6 +649,19 @@ impl VcpuOps for HwVcpu {
         match self {
             Self::Vmx(v) => v.msr_mut(),
             Self::Svm(s) => s.vcpu.msr_mut(),
+        }
+    }
+    fn guest_apic_id(&self) -> u8 {
+        match self {
+            Self::Vmx(v) => v.guest_apic_id(),
+            Self::Svm(_) => 0,
+        }
+    }
+    unsafe fn inject_general_protection(&mut self) -> bool {
+        match self {
+            // SAFETY: caller contract.
+            Self::Vmx(v) => unsafe { Vcpu::inject_general_protection(v).is_ok() },
+            Self::Svm(s) => s.vcpu.inject_exception(13, Some(0)).is_ok(),
         }
     }
 }

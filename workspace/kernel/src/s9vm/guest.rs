@@ -611,10 +611,11 @@ impl GuestState {
     /// `cr0_fixed0`/`cr0_fixed1` and `cr4_fixed0`/`cr4_fixed1` are the fixed-mask
     /// MSRs read at boot. `unrestricted_guest` indicates whether real
     /// mode without VM86 is available.
-    pub fn validate(&self, caps: &FixedBits, unrestricted_guest: bool) -> Result<(), GuestError> {
-        // Real mode (PE = 0) needs the "unrestricted guest" control: without
-        // it the processor only accepts protected-mode guests. Paging is also
-        // impossible without protection, so `CR0.PG` must stay clear.
+    pub fn validate_fixed_cr(
+        &self,
+        caps: &FixedBits,
+        unrestricted_guest: bool,
+    ) -> Result<(), GuestError> {
         if self.is_real_mode() {
             if !unrestricted_guest {
                 return Err(GuestError::RealModeRestricted);
@@ -623,27 +624,31 @@ impl GuestState {
                 return Err(GuestError::Cr0FixedBit);
             }
         }
-        // CR0: the fixed bits are imposed by the architecture. With the
-        // unrestricted-guest control the processor permits PE = 0 and PG = 0
-        // in real mode, so the corresponding fixed-0 bits are not enforced
-        // there (they are on every other path).
+        // Hardware supplies NE and VMXE through the guest/host masks.
+        let cr0 = self.cr0 | CR0_NE;
+        let cr4 = self.cr4 | CR4_VMXE;
         let cr0_fixed0 = if self.is_real_mode() && unrestricted_guest {
             caps.cr0_fixed0 & !(CR0_PE | CR0_PG)
         } else {
             caps.cr0_fixed0
         };
-        if self.cr0 & !caps.cr0_fixed1 != 0 {
+        if cr0 & !caps.cr0_fixed1 != 0 {
             return Err(GuestError::Cr0FixedBit);
         }
-        if self.cr0 & cr0_fixed0 != cr0_fixed0 {
+        if cr0 & cr0_fixed0 != cr0_fixed0 {
             return Err(GuestError::Cr0RequiredBit);
         }
-        if self.cr4 & !caps.cr4_fixed1 != 0 {
+        if cr4 & !caps.cr4_fixed1 != 0 {
             return Err(GuestError::Cr4FixedBit);
         }
-        if self.cr4 & caps.cr4_fixed0 != caps.cr4_fixed0 {
+        if cr4 & caps.cr4_fixed0 != caps.cr4_fixed0 {
             return Err(GuestError::Cr4RequiredBit);
         }
+        Ok(())
+    }
+
+    pub fn validate(&self, caps: &FixedBits, unrestricted_guest: bool) -> Result<(), GuestError> {
+        self.validate_fixed_cr(caps, unrestricted_guest)?;
 
         // Long mode: EFER.LME requests paging, and CS must be in long mode.
         if self.efer & EFER_LME != 0 {

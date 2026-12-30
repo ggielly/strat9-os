@@ -28,12 +28,14 @@ extern crate alloc;
 mod msr;
 
 use msr::{
-    msr_intercept_list, MsrError, MsrModel, MsrSwitchEntry, MsrWrite, SyscallTargets, EFER_LMA,
-    EFER_LME, EFER_NXE, EFER_SCE, ENTRY_MSR_LOAD_OFFSET, EXIT_MSR_LOAD_OFFSET,
-    EXIT_MSR_STORE_OFFSET, IA32_APIC_BASE, IA32_CSTAR, IA32_EFER, IA32_FS_BASE, IA32_GS_BASE,
-    IA32_KERNEL_GS_BASE, IA32_LSTAR, IA32_MISC_ENABLE, IA32_PAT, IA32_SFMASK, IA32_STAR,
-    IA32_SYSENTER_CS, IA32_SYSENTER_EIP, IA32_SYSENTER_ESP, IA32_TSC_AUX, MSR_SWITCH_BYTES,
-    SWITCHED_MSRS, SWITCHED_MSR_COUNT,
+    msr_intercept_list, MsrError, MsrModel, MsrSwitchEntry, MsrWrite, SyscallTargets,
+    EFER_LMA, EFER_LME, EFER_NXE, EFER_SCE, ENTRY_MSR_LOAD_OFFSET, EXIT_MSR_LOAD_OFFSET,
+    EXIT_MSR_STORE_OFFSET, IA32_APIC_BASE, IA32_BIOS_SIGN_ID, IA32_CSTAR, IA32_EFER,
+    IA32_FEATURE_CONTROL, IA32_FS_BASE, IA32_GS_BASE, IA32_KERNEL_GS_BASE, IA32_LSTAR,
+    IA32_MCG_CAP, IA32_MCG_STATUS, IA32_MISC_ENABLE, IA32_MTRR_CAP, IA32_MTRR_DEF_TYPE,
+    IA32_PAT, IA32_PLATFORM_ID, IA32_SFMASK, IA32_STAR, IA32_SYSENTER_CS, IA32_SYSENTER_EIP,
+    IA32_SYSENTER_ESP, IA32_TSC, IA32_TSC_ADJUST, IA32_TSC_AUX, MSR_SWITCH_BYTES, SWITCHED_MSRS,
+    SWITCHED_MSR_COUNT,
 };
 
 const PAT_RESET: u64 = 0x0007_0406_0007_0406;
@@ -288,11 +290,96 @@ fn apic_base_is_validated_and_shadowed() {
 }
 
 #[test]
-fn unsupported_msr_is_rejected() {
+fn unknown_msr_is_rejected() {
     let mut model = MsrModel::new();
-    assert_eq!(model.read(0x10), Err(MsrError::Unsupported));
-    assert_eq!(model.write(0x10, 0), Err(MsrError::Unsupported));
-    assert_eq!(model.read(0xDEAD), Err(MsrError::Unsupported));
+    for msr in [0x0, 0x11, 0x18, 0x3C, 0x40, 0x100, 0x1FF, 0x210, 0x257, 0x25A, 0x267, 0x270, 0x300, 0xDEAD, 0xC000_0085] {
+        assert_eq!(model.read(msr), Err(MsrError::Unknown), "read {msr:#x}");
+        assert_eq!(model.write(msr, 0), Err(MsrError::Unknown), "write {msr:#x}");
+    }
+}
+
+#[test]
+fn mtrr_storage_round_trips_with_bounds() {
+    let mut model = MsrModel::new();
+    assert_eq!(model.read(IA32_MTRR_CAP), Ok(0x508));
+    assert_eq!(model.read(IA32_MTRR_DEF_TYPE), Ok(0));
+    for msr in (0x200..=0x20F).chain([0x250, 0x258, 0x259]).chain(0x268..=0x26F) {
+        assert_eq!(model.read(msr), Ok(0), "reset {msr:#x}");
+    }
+    let mut expected = alloc::vec::Vec::new();
+    for (index, msr) in (0x200..=0x20F)
+        .chain([0x250, 0x258, 0x259])
+        .chain(0x268..=0x26F)
+        .enumerate()
+    {
+        let value = 0x8000_0000_0000_0000 | ((index as u64) << 8) | 0x06;
+        assert_eq!(model.write(msr, value), Ok(MsrWrite::State), "write {msr:#x}");
+        expected.push((msr, value));
+    }
+    for (msr, value) in expected {
+        assert_eq!(model.read(msr), Ok(value), "read {msr:#x}");
+    }
+    assert_eq!(model.write(IA32_MTRR_CAP, u64::MAX), Ok(MsrWrite::State));
+    assert_eq!(model.read(IA32_MTRR_CAP), Ok(u64::MAX));
+    assert_eq!(model.write(IA32_MTRR_DEF_TYPE, 0xFFFF_FFFF_FFFF_F806), Ok(MsrWrite::State));
+    assert_eq!(model.read(IA32_MTRR_DEF_TYPE), Ok(0xFFFF_FFFF_FFFF_F806));
+    // Neighbouring MSRs are not aliased.
+    for msr in [0x210, 0x257, 0x25A, 0x267, 0x270] {
+        assert_eq!(model.read(msr), Err(MsrError::Unknown));
+    }
+}
+
+#[test]
+fn fixed_msrs_read_constants_and_reject_writes() {
+    let mut model = MsrModel::new();
+    assert_eq!(model.read(IA32_PLATFORM_ID), Ok(0));
+    assert_eq!(model.read(IA32_FEATURE_CONTROL), Ok(1));
+    assert_eq!(model.read(IA32_BIOS_SIGN_ID), Ok(0));
+    assert_eq!(model.read(IA32_MCG_CAP), Ok(0));
+    assert_eq!(model.read(IA32_MCG_STATUS), Ok(0));
+    for msr in [
+        IA32_PLATFORM_ID,
+        IA32_FEATURE_CONTROL,
+        IA32_BIOS_SIGN_ID,
+        IA32_MCG_CAP,
+        IA32_MCG_STATUS,
+    ] {
+        let before = model.read(msr);
+        assert_eq!(
+            model.write(msr, u64::MAX),
+            Err(MsrError::GeneralProtection),
+            "write {msr:#x}"
+        );
+        assert_eq!(model.read(msr), before);
+    }
+}
+
+#[test]
+fn tsc_offset_and_tsc_adjust_behaviour() {
+    let mut model = MsrModel::new();
+    assert_eq!(model.tsc_offset(), 0);
+    assert_eq!(model.read(IA32_TSC), Ok(0));
+    assert_eq!(model.read(IA32_TSC_ADJUST), Ok(0));
+    model.set_tsc_offset(0x1234_5678);
+    assert_eq!(model.tsc_offset(), 0x1234_5678);
+    assert_eq!(model.read(IA32_TSC), Ok(0x1234_5678));
+    assert_eq!(model.read(IA32_TSC_ADJUST), Ok(0));
+    assert_eq!(
+        model.write(IA32_TSC_ADJUST, 0xFFFF_FFFF_FFFF_FF00),
+        Ok(MsrWrite::State)
+    );
+    assert_eq!(model.read(IA32_TSC_ADJUST), Ok(0xFFFF_FFFF_FFFF_FF00));
+    assert_eq!(model.read(IA32_TSC), Ok(0xFFFF_FFFF_FFFF_FF00));
+    assert_eq!(model.tsc_offset(), 0xFFFF_FFFF_FFFF_FF00);
+    model.set_tsc_offset(42);
+    assert_eq!(model.read(IA32_TSC), Ok(42));
+    assert_eq!(model.read(IA32_TSC_ADJUST), Ok(0xFFFF_FFFF_FFFF_FF00));
+    assert_eq!(model.write(IA32_TSC_ADJUST, 0), Ok(MsrWrite::State));
+    assert_eq!(model.read(IA32_TSC_ADJUST), Ok(0));
+    assert_eq!(model.read(IA32_TSC), Ok(0));
+    // Absolute TSC writes are left to the vCPU layer with the host TSC.
+    assert_eq!(model.write(IA32_TSC, 123), Err(MsrError::GeneralProtection));
+    assert_eq!(model.read(IA32_TSC), Ok(0));
 }
 
 #[test]
@@ -314,11 +401,25 @@ fn intercept_list_covers_security_critical_msrs() {
         IA32_SYSENTER_ESP,
         IA32_SYSENTER_EIP,
         IA32_APIC_BASE,
+        IA32_TSC,
+        IA32_TSC_ADJUST,
+        IA32_PLATFORM_ID,
+        IA32_FEATURE_CONTROL,
+        IA32_BIOS_SIGN_ID,
+        IA32_MCG_CAP,
+        IA32_MCG_STATUS,
+        IA32_MTRR_CAP,
+        IA32_MTRR_DEF_TYPE,
+        0x250,
+        0x258,
+        0x259,
     ] {
         assert!(list.contains(&msr), "missing MSR {msr:#x}");
     }
-    // Harmless read-only MSRs are not part of the model.
-    assert!(!list.contains(&0x10)); // IA32_TSC
+    for msr in (0x200..=0x20F).chain(0x268..=0x26F) {
+        assert!(list.contains(&msr), "missing MSR {msr:#x}");
+    }
+    // Unmodelled MSRs are not part of the model.
     assert!(!list.contains(&0x79));
     // No duplicate entries.
     for (index, msr) in list.iter().enumerate() {

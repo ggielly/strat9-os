@@ -213,6 +213,12 @@ pub mod leaf1_ecx {
 
 /// Bits of `CPUID.1:EDX` defined by this model.
 pub mod leaf1_edx {
+    /// Virtual-8086 extensions.
+    pub const VME: u32 = 1 << 1;
+    /// Debugging extensions.
+    pub const DE: u32 = 1 << 2;
+    /// Page-size extensions.
+    pub const PSE: u32 = 1 << 3;
     /// x87 floating-point unit.
     pub const FPU: u32 = 1 << 0;
     /// Time-stamp counter.
@@ -221,12 +227,22 @@ pub mod leaf1_edx {
     pub const MSR: u32 = 1 << 5;
     /// Physical address extension.
     pub const PAE: u32 = 1 << 6;
+    /// Machine-check exception.
+    pub const MCE: u32 = 1 << 7;
     /// `CMPXCHG8B`.
     pub const CX8: u32 = 1 << 8;
     /// On-chip local APIC.
     pub const APIC: u32 = 1 << 9;
     /// `SYSENTER`/`SYSEXIT`.
     pub const SEP: u32 = 1 << 11;
+    /// Machine-check architecture.
+    pub const MCA: u32 = 1 << 14;
+    /// Memory type range registers.
+    pub const MTRR: u32 = 1 << 12;
+    /// Page global enable.
+    pub const PGE: u32 = 1 << 13;
+    /// Page-size extensions, 36-bit.
+    pub const PSE36: u32 = 1 << 17;
     /// Conditional move instructions.
     pub const CMOV: u32 = 1 << 15;
     /// Page attribute table.
@@ -302,7 +318,14 @@ pub const DEFAULT_LEAF1_EDX: u32 = leaf1_edx::FPU
     | leaf1_edx::MMX
     | leaf1_edx::FXSR
     | leaf1_edx::SSE
-    | leaf1_edx::SSE2;
+    | leaf1_edx::SSE2
+    | leaf1_edx::DE
+    | leaf1_edx::PSE
+    | leaf1_edx::MCE
+    | leaf1_edx::MTRR
+    | leaf1_edx::PGE
+    | leaf1_edx::MCA
+    | leaf1_edx::PSE36;
 
 /// Default `CPUID.0x8000_0001:ECX`.
 pub const DEFAULT_EXTENDED1_ECX: u32 = 0;
@@ -340,6 +363,24 @@ pub enum Feature {
     Extended1Ecx(u8),
     /// Bit of `CPUID.0x8000_0001:EDX`.
     Extended1Edx(u8),
+}
+
+/// Per-vCPU state that CPUID leaves depend on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuidContext {
+    /// Local APIC id of the vCPU executing CPUID.
+    pub apic_id: u8,
+    /// Guest `CR4` (bit 18 gates OSXSAVE).
+    pub cr4: u64,
+}
+
+impl Default for CpuidContext {
+    fn default() -> Self {
+        Self {
+            apic_id: 0,
+            cr4: u64::MAX,
+        }
+    }
 }
 
 /// Guest-visible CPU description.
@@ -393,6 +434,8 @@ pub struct CpuidPolicy {
     /// Maximum XSAVE area size advertised in `CPUID.0xD` (`0` = XSAVE not
     /// advertised).
     pub xstate_size: u32,
+    /// Publish the invariant-TSC bit and leaves `0x15`/`0x16`.
+    pub invariant_tsc: bool,
 }
 
 impl CpuidPolicy {
@@ -419,6 +462,7 @@ impl CpuidPolicy {
             base_mhz: 0,
             leaf7_ebx: 0,
             xstate_size: 0,
+            invariant_tsc: true,
         }
     }
 
@@ -536,6 +580,16 @@ impl CpuidPolicy {
     /// this model does not implement (notably the `0x4000_0000` hypervisor
     /// range, because the hypervisor-present bit is never set).
     pub fn leaf(&self, leaf: u32, subleaf: u32) -> [u32; 4] {
+        self.leaf_with_context(leaf, subleaf, &CpuidContext::default())
+    }
+
+    /// Returns the leaf words for the given vCPU APIC id and guest `CR4`.
+    pub fn leaf_with_context(
+        &self,
+        leaf: u32,
+        subleaf: u32,
+        context: &CpuidContext,
+    ) -> [u32; 4] {
         // Leaf 0 is always available: it advertises the range itself.
         if leaf == LEAF_VENDOR {
             return self.vendor_leaf();
@@ -550,7 +604,7 @@ impl CpuidPolicy {
                 return [0; 4];
             }
             return match leaf {
-                LEAF_FEATURES => self.feature_leaf(),
+                LEAF_FEATURES => self.feature_leaf(context),
                 LEAF_CACHE => [0; 4],
                 LEAF_STRUCTURED_FEATURES => {
                     if subleaf == 0 {
@@ -559,7 +613,9 @@ impl CpuidPolicy {
                         [0; 4]
                     }
                 }
-                LEAF_TOPOLOGY | LEAF_TOPOLOGY_V2 => self.topology_leaf(subleaf),
+                LEAF_TOPOLOGY | LEAF_TOPOLOGY_V2 => {
+                    self.topology_leaf(subleaf, context.apic_id)
+                }
                 LEAF_XSAVE => self.xsave_leaf(subleaf),
                 LEAF_TSC_RATIO => self.tsc_ratio_leaf(),
                 LEAF_BASE_FREQUENCY => self.base_frequency_leaf(),
@@ -619,16 +675,15 @@ impl CpuidPolicy {
     }
 
     /// `CPUID.1`: signature, topology count and feature masks.
-    fn feature_leaf(&self) -> [u32; 4] {
-        // Brand index 0, 64-byte cache line (8 dwords), logical processors per
-        // package, initial APIC id 0.
-        let ebx = (8 << 8) | ((self.logical_processors() & 0xFF) << 16);
-        [
-            self.signature(),
-            ebx,
-            self.effective_leaf1_ecx(),
-            self.leaf1_edx,
-        ]
+    fn feature_leaf(&self, context: &CpuidContext) -> [u32; 4] {
+        let ebx = (8 << 8)
+            | ((self.logical_processors() & 0xFF) << 16)
+            | (u32::from(context.apic_id) << 24);
+        let mut ecx = self.effective_leaf1_ecx();
+        if context.cr4 & (1 << 18) == 0 {
+            ecx &= !leaf1_ecx::OSXSAVE;
+        }
+        [self.signature(), ebx, ecx, self.leaf1_edx]
     }
 
     /// `CPUID.0x8000_0001`: extended feature masks.
@@ -646,6 +701,9 @@ impl CpuidPolicy {
     /// leaf reads as zero and the guest falls back to leaf `0x16` or to
     /// calibration.
     fn tsc_ratio_leaf(&self) -> [u32; 4] {
+        if !self.invariant_tsc {
+            return [0; 4];
+        }
         if self.tsc_ratio_denominator != 0 && self.tsc_ratio_numerator != 0 && self.crystal_hz != 0
         {
             return [
@@ -674,6 +732,9 @@ impl CpuidPolicy {
     /// The policy field wins; otherwise the host frequency cache is truncated
     /// to megahertz. Zero means "not published".
     fn base_frequency_leaf(&self) -> [u32; 4] {
+        if !self.invariant_tsc {
+            return [0; 4];
+        }
         if self.base_mhz != 0 {
             return [self.base_mhz, 0, 0, 0];
         }
@@ -689,7 +750,8 @@ impl CpuidPolicy {
     /// scales it, so the invariant-TSC guarantee is published unconditionally.
     /// Advanced power-management bits are not advertised.
     fn extended_frequency_leaf(&self) -> [u32; 4] {
-        [0, 0, 0, INVARIANT_TSC_BIT]
+        let edx = if self.invariant_tsc { INVARIANT_TSC_BIT } else { 0 };
+        [0, 0, 0, edx]
     }
 
     /// `CPUID.0x8000_0002..=0x8000_0004`: one quarter of the brand string.
@@ -723,11 +785,12 @@ impl CpuidPolicy {
     /// 2 = core) and terminate with an invalid type. `0x1F` additionally
     /// carries the x2APIC identifier in `EDX[31:16]`; with a single package
     /// identifier 0 both variants return the same words.
-    fn topology_leaf(&self, subleaf: u32) -> [u32; 4] {
+    fn topology_leaf(&self, subleaf: u32, apic_id: u8) -> [u32; 4] {
+        let id = u32::from(apic_id);
         match subleaf {
             // SMT level: `threads` logical processors sharing this core.
             // `EBX[15:0]` is the count; the upper bits are reserved.
-            0 => [0, self.threads.max(1).min(0xFFFF), 1 << 8, 0],
+            0 => [0, self.threads.max(1).min(0xFFFF), 1 << 8, id],
             // Core level: `cores * threads` logical processors in the package.
             1 => [
                 1,
@@ -736,7 +799,7 @@ impl CpuidPolicy {
                     .saturating_mul(self.threads.max(1))
                     .min(0xFFFF),
                 2 << 8,
-                0,
+                id,
             ],
             // Invalid level type terminates the enumeration.
             _ => [0; 4],

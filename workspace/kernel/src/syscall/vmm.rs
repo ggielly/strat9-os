@@ -1394,6 +1394,7 @@ fn cpuid_policy_from_abi(request: &VmmCpuidPolicy) -> Result<CpuidPolicy, Syscal
         base_mhz: defaults.base_mhz,
         leaf7_ebx: defaults.leaf7_ebx,
         xstate_size: defaults.xstate_size,
+        invariant_tsc: defaults.invariant_tsc,
     })
 }
 

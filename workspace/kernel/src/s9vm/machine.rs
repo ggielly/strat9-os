@@ -36,6 +36,7 @@
 use super::{
     apic::LocalApic,
     backend::VcpuOps,
+    clock::TickScaler,
     cpuid::CpuidPolicy,
     emulate::{
         self, isa_gsi, pulse_device_line, Devices, EmuError, GuestContext, MemoryView, PhysMemory,
@@ -143,6 +144,15 @@ impl<V: VcpuOps> GuestContext for VcpuGuest<'_, V> {
     fn msr_model(&mut self) -> Option<&mut crate::s9vm::msr::MsrModel> {
         Some(self.vcpu.msr_mut())
     }
+
+    fn inject_general_protection(&mut self) -> bool {
+        // SAFETY: exit handler contract.
+        unsafe { self.vcpu.inject_general_protection() }
+    }
+
+    fn host_tsc(&self) -> u64 {
+        crate::arch::x86_64::rdtsc()
+    }
 }
 
 /// Host wall-clock time, when the host RTC driver can provide it.
@@ -169,6 +179,23 @@ pub struct Machine {
     devices: Devices,
     memory: HhdmMemory,
     cpuid: CpuidPolicy,
+    pit_scaler: TickScaler,
+    hpet_scaler: TickScaler,
+    rtc_scaler: TickScaler,
+    last_tsc: u64,
+}
+
+fn host_invariant_tsc() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: CPUID is available on every x86_64 CPU.
+        let leaf = unsafe { core::arch::x86_64::__cpuid(0x8000_0007) };
+        leaf.edx & crate::s9vm::cpuid::INVARIANT_TSC_BIT != 0
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
 }
 
 impl Machine {
@@ -207,10 +234,15 @@ impl Machine {
             let size = crate::arch::x86_64::cpuid::xsave_size_for_xcr0(0x7) as u32;
             cpuid.enable_xsave_avx(size, host.features.contains(CpuFeatures::AVX2));
         }
+        cpuid.invariant_tsc = host_invariant_tsc();
         Self {
             devices,
             memory: HhdmMemory,
             cpuid,
+            pit_scaler: TickScaler::default(),
+            hpet_scaler: TickScaler::default(),
+            rtc_scaler: TickScaler::default(),
+            last_tsc: 0,
         }
     }
 
@@ -268,13 +300,28 @@ impl Machine {
     /// ended or alarm) occurs and the corresponding status-B enable bit is
     /// set. `tsc_hz == 0` means the host frequency is unknown: the raw cycle
     /// count is used, the documented degradation of the timer model.
+    /// Advances the wall clock to `now_tsc`, including host time spent
+    /// outside the guest.
+    pub fn advance_wall(&mut self, now_tsc: u64, apic: &mut LocalApic, tsc_hz: u64) -> u64 {
+        let delta = if self.last_tsc == 0 {
+            0
+        } else {
+            now_tsc.wrapping_sub(self.last_tsc)
+        };
+        self.last_tsc = now_tsc;
+        if delta != 0 {
+            self.advance_time(apic, delta, tsc_hz);
+        }
+        delta
+    }
+
+    /// Caller-supplied elapsed cycles (tests and legacy callers).
     pub fn advance_time(&mut self, apic: &mut LocalApic, cycles: u64, tsc_hz: u64) {
         let pit_ticks = if tsc_hz == 0 {
             cycles
         } else {
-            let numerator = u128::from(cycles) * u128::from(pit::FREQUENCY_HZ);
-            let ticks = numerator / u128::from(tsc_hz);
-            u64::try_from(ticks).unwrap_or(u64::MAX)
+            self.pit_scaler
+                .ticks(cycles, u64::from(pit::FREQUENCY_HZ), tsc_hz)
         };
         if pit_ticks > 0 && self.devices.pit.advance(pit_ticks) {
             pulse_device_line(&mut self.devices, apic, isa_gsi(pit::IRQ_LINE));
@@ -286,9 +333,12 @@ impl Machine {
         } else {
             let seconds = cycles / tsc_hz;
             let remainder = cycles % tsc_hz;
-            let ticks = u128::from(remainder) * u128::from(crate::s9vm::rtc::REFERENCE_HZ)
-                / u128::from(tsc_hz);
-            (seconds, u64::try_from(ticks).unwrap_or(0))
+            let ticks = self.rtc_scaler.ticks(
+                remainder,
+                u64::from(crate::s9vm::rtc::REFERENCE_HZ),
+                tsc_hz,
+            );
+            (seconds, ticks)
         };
         if seconds > 0 || sub_second_ticks > 0 {
             let events = self.devices.rtc.advance_events(seconds, sub_second_ticks);
@@ -303,8 +353,11 @@ impl Machine {
         let hpet_ticks = if tsc_hz == 0 {
             cycles
         } else {
-            let numerator = u128::from(cycles) * u128::from(crate::s9vm::hpet::FREQUENCY_HZ);
-            u64::try_from(numerator / u128::from(tsc_hz)).unwrap_or(u64::MAX)
+            self.hpet_scaler.ticks(
+                cycles,
+                crate::s9vm::hpet::FREQUENCY_HZ,
+                tsc_hz,
+            )
         };
         if hpet_ticks > 0 {
             let _ = self.devices.hpet.advance_ticks(hpet_ticks);
@@ -342,6 +395,7 @@ impl Machine {
             devices,
             memory,
             cpuid: _,
+            ..
         } = self;
         let mut view = MemoryView::new(
             memory,
@@ -407,6 +461,7 @@ impl Machine {
             devices,
             memory,
             cpuid: _,
+            ..
         } = self;
         let mut view = MemoryView::new(
             memory,
@@ -440,10 +495,14 @@ impl Machine {
     /// Same contract as [`Machine::handle`]: the control block is loaded and
     /// the guest is not running.
     unsafe fn replay_cpuid<V: VcpuOps>(&self, vcpu: &mut V) {
+        let context = crate::s9vm::cpuid::CpuidContext {
+            apic_id: vcpu.guest_apic_id(),
+            cr4: vcpu.guest().cr4,
+        };
         let mut guest = VcpuGuest { vcpu };
         let leaf = guest.gpr(0) as u32;
         let subleaf = guest.gpr(1) as u32;
-        let result = self.cpuid.leaf(leaf, subleaf);
+        let result = self.cpuid.leaf_with_context(leaf, subleaf, &context);
         guest.set_gpr(0, u64::from(result[0]));
         guest.set_gpr(3, u64::from(result[1]));
         guest.set_gpr(1, u64::from(result[2]));

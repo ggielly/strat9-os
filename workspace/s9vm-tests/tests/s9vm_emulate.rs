@@ -158,6 +158,10 @@ struct TestGuest {
     rip: u64,
     cr3: u64,
     paging: bool,
+    msr: Option<msr::MsrModel>,
+    inject_supported: bool,
+    injected_gp: bool,
+    host_tsc: u64,
 }
 
 impl TestGuest {
@@ -167,6 +171,10 @@ impl TestGuest {
             rip,
             cr3: GUEST_PML4,
             paging: true,
+            msr: None,
+            inject_supported: false,
+            injected_gp: false,
+            host_tsc: 0,
         }
     }
 }
@@ -194,6 +202,22 @@ impl GuestContext for TestGuest {
 
     fn paging(&self) -> bool {
         self.paging
+    }
+
+    fn msr_model(&mut self) -> Option<&mut msr::MsrModel> {
+        self.msr.as_mut()
+    }
+
+    fn inject_general_protection(&mut self) -> bool {
+        if !self.inject_supported {
+            return false;
+        }
+        self.injected_gp = true;
+        true
+    }
+
+    fn host_tsc(&self) -> u64 {
+        self.host_tsc
     }
 }
 
@@ -3203,4 +3227,82 @@ fn pci_virtio_msix_notification_reaches_local_apic() {
         Some(0x33),
         "the MSI-X message must be injected into the local APIC"
     );
+}
+
+#[test]
+fn unknown_msr_injects_general_protection_and_does_not_advance_rip() {
+    let mut memory = machine();
+    let rip = load_code(&mut memory, &[0x0F, 0x32]);
+    let mut guest = TestGuest::new(rip);
+    guest.msr = Some(msr::MsrModel::new());
+    guest.inject_supported = true;
+    guest.regs[1] = 0x1234;
+    let mut devices = Devices::new();
+    let mut apic = apic::LocalApic::new(0);
+    let mut view = view(&mut memory, &guest);
+    assert!(handle_exit(
+        &mut devices,
+        &mut apic,
+        &mut view,
+        &mut guest,
+        ExitClass::Msr,
+        0,
+        0,
+    )
+    .expect("msr replay"));
+    assert!(guest.injected_gp);
+    assert_eq!(guest.rip, rip);
+}
+
+#[test]
+fn rdmsr_tsc_adds_host_tsc_to_the_model_offset() {
+    let mut memory = machine();
+    let rip = load_code(&mut memory, &[0x0F, 0x32]);
+    let mut guest = TestGuest::new(rip);
+    let mut model = msr::MsrModel::new();
+    model.set_tsc_offset(0x1000);
+    guest.msr = Some(model);
+    guest.host_tsc = 0x1_0000_0000;
+    guest.regs[1] = 0x10;
+    let mut devices = Devices::new();
+    let mut apic = apic::LocalApic::new(0);
+    let mut view = view(&mut memory, &guest);
+    assert!(handle_exit(
+        &mut devices,
+        &mut apic,
+        &mut view,
+        &mut guest,
+        ExitClass::Msr,
+        0,
+        0,
+    )
+    .expect("msr replay"));
+    assert_eq!(guest.regs[0], 0x1000);
+    assert_eq!(guest.regs[2], 1);
+    assert_eq!(guest.rip, rip + 2);
+}
+
+#[test]
+fn wide_out_to_vga_crtc_is_split_into_byte_ports() {
+    let mut memory = machine();
+    let rip = load_code(&mut memory, &[0x66, 0xEF]);
+    let mut guest = TestGuest::new(rip);
+    guest.regs[0] = 0x1234;
+    let mut devices = Devices::new();
+    let mut apic = apic::LocalApic::new(0);
+    let qualification = (0x3D4u64 << 16) | 0x1;
+    let mut view = view(&mut memory, &guest);
+    assert!(handle_exit_with_length(
+        &mut devices,
+        &mut apic,
+        &mut view,
+        &mut guest,
+        ExitClass::IoPort,
+        qualification,
+        0,
+        2,
+    )
+    .expect("wide VGA out"));
+    assert_eq!(guest.regs[0], 0x1234);
+    assert_eq!(guest.rip, rip + 2);
 }

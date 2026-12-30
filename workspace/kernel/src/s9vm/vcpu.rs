@@ -415,11 +415,9 @@ fn set_msr_intercept(base: *mut u8, msr: u32, intercept_read: bool, intercept_wr
 
 /// Allocates the MSR bitmap of a vCPU.
 ///
-/// The modelled MSRs and the x2APIC window are intercepted on reads and
-/// writes. Every other MSR in both bitmap windows is intercepted on **writes**
-/// as well: an unmodelled `WRMSR` then exits to the kernel and is reported to
-/// policy, instead of modifying the host MSR file. Reads of unmodelled MSRs are
-/// left native (no host state corruption, only read-only information).
+/// Every MSR in both bitmap windows is intercepted on reads and writes: an
+/// unmodelled access exits to the kernel and is injected as `#GP(0)` instead
+/// of reading host state.
 ///
 /// The frame is deliberately leaked with the other vCPU resources (control
 /// block, host stack): a vCPU currently lives as long as its world.
@@ -442,9 +440,9 @@ fn alloc_msr_bitmap() -> Option<PhysFrame> {
         }
         // The TSC-deadline timer register is outside the x2APIC window.
         set_msr_intercept(base, msr_bitmap::TSC_DEADLINE, true, true);
-        // Default-deny writes in both windows: an unmodelled WRMSR must not
-        // reach the host MSR file. Only the write bitmaps are filled; the
-        // modelled/x2APIC/TSC-deadline read bits set above stay intact.
+        // Default-deny in both windows: unmodelled reads and writes must exit.
+        core::ptr::write_bytes(base.add(msr_bitmap::READ_LOW), 0xFF, 1024);
+        core::ptr::write_bytes(base.add(msr_bitmap::READ_HIGH), 0xFF, 1024);
         core::ptr::write_bytes(base.add(msr_bitmap::WRITE_LOW), 0xFF, 1024);
         core::ptr::write_bytes(base.add(msr_bitmap::WRITE_HIGH), 0xFF, 1024);
     }
@@ -569,6 +567,10 @@ pub struct Vcpu {
     vpid: u16,
     /// Guest TSC offset added by hardware (`VMCS.TSC_OFFSET`).
     tsc_offset: u64,
+    /// PAE PDPTEs cached for the next entry after a CR0/CR4 write.
+    pdptes: [u64; 4],
+    /// The next entry must reload PDPTEs from the guest CR3.
+    pdpte_reload: bool,
     /// Set when the second-level translations must be invalidated before the
     /// next entry (mapping change or first entry).
     needs_second_level_flush: bool,
@@ -658,6 +660,8 @@ impl Vcpu {
             run_policy: RunPolicy::default(),
             vpid: if caps.vpid { allocate_vpid() } else { 0 },
             tsc_offset: 0,
+            pdptes: [0; 4],
+            pdpte_reload: false,
             needs_second_level_flush: true,
             // Sentinel so the first program_msr_switch() writes the lists even
             // when the initial guest MSR values are all zero.
@@ -714,6 +718,86 @@ impl Vcpu {
     /// configuration.
     pub fn set_tsc_offset(&mut self, offset: u64) {
         self.tsc_offset = offset;
+        self.msr.set_tsc_offset(offset);
+    }
+
+    /// True when the next entry must reload PAE PDPTEs from the guest CR3.
+    pub fn pdpte_reload_pending(&self) -> bool {
+        self.pdpte_reload
+    }
+
+    /// Stores the four PAE PDPTEs and clears the reload request.
+    pub fn set_pdptes(&mut self, pdptes: [u64; 4]) {
+        self.pdptes = pdptes;
+        self.pdpte_reload = false;
+    }
+
+    /// Handles a VT-x control-register exit for CR0/CR4 writes.
+    ///
+    /// # Safety
+    /// The control block must be loaded and the guest inactive.
+    pub unsafe fn handle_cr_exit(
+        &mut self,
+        qualification: u64,
+        instruction_length: u32,
+    ) -> Result<bool, VcpuError> {
+        use crate::s9vm::guest::{
+            CR0_NE, CR0_PG, CR4_PAE, CR4_VMXE, EFER_LMA, EFER_LME,
+        };
+        let reg = ((qualification >> 8) & 0xF) as u8;
+        let access = ((qualification >> 4) & 0x3) as u8;
+        let cr = (qualification & 0xF) as u8;
+        if access != 0 || !matches!(cr, 0 | 4) {
+            return Ok(false);
+        }
+        let value = self.guest_gpr(reg) & 0xFFFF_FFFF;
+        if cr == 4 {
+            if value & CR4_VMXE != 0 {
+                // SAFETY: loaded block, guest inactive.
+                unsafe { self.inject_general_protection()? };
+                return Ok(true);
+            }
+            self.guest.cr4 = value;
+            let hardware = value | CR4_VMXE;
+            // SAFETY: loaded block.
+            unsafe {
+                self.control.write_natural(field::GUEST_CR4, hardware)?;
+                self.control
+                    .write_u32(field::CR4_READ_SHADOW, value as u32)?;
+                self.advance_rip(u64::from(instruction_length))?;
+            }
+            if value & CR4_PAE != 0 && self.guest.cr0 & CR0_PG != 0 {
+                self.pdpte_reload = true;
+            }
+            return Ok(true);
+        }
+        let lme = self.guest.efer & EFER_LME != 0;
+        let pg = value & CR0_PG != 0;
+        let efer = if lme && pg {
+            self.guest.efer | EFER_LMA
+        } else {
+            self.guest.efer & !EFER_LMA
+        };
+        self.guest.cr0 = value;
+        self.guest.efer = efer;
+        // SAFETY: loaded block.
+        unsafe {
+            self.control.write_natural(field::GUEST_CR0, value | CR0_NE)?;
+            self.control.write_u32(field::CR0_READ_SHADOW, value as u32)?;
+            self.control.write_u64(field::GUEST_EFER, efer)?;
+            let mut entry = self.control.read_u32(field::ENTRY_CONTROLS)?;
+            if lme && pg {
+                entry |= bits::ENTRY_IA32E_MODE;
+            } else {
+                entry &= !bits::ENTRY_IA32E_MODE;
+            }
+            self.control.write_u32(field::ENTRY_CONTROLS, entry)?;
+            self.advance_rip(u64::from(instruction_length))?;
+        }
+        if pg && self.guest.cr4 & CR4_PAE != 0 {
+            self.pdpte_reload = true;
+        }
+        Ok(true)
     }
 
     /// Requests one second-level invalidation before the next entry.
@@ -881,6 +965,26 @@ impl Vcpu {
             self.control.write_u32(field::ENTRY_INTERRUPT_INFO, info)?;
             self.control
                 .write_u32(field::ENTRY_EXCEPTION_ERROR_CODE, 0)?;
+            self.control
+                .write_u32(field::ENTRY_INSTRUCTION_LENGTH, instruction_length)?;
+        }
+        self.entry_interrupt_info = info;
+        self.entry_exception_error = 0;
+        Ok(())
+    }
+
+    /// Queues `#UD` for the next VM entry without changing guest RIP.
+    ///
+    /// # Safety
+    /// The control block must be loaded and the guest inactive.
+    pub unsafe fn inject_invalid_opcode(&mut self) -> Result<(), VcpuError> {
+        self.ensure_event_slot()?;
+        let info = crate::s9vm::exit::ENTRY_INTERRUPT_VALID | (3 << 8) | 6;
+        let instruction_length = self.exit.map(|exit| exit.instruction_length).unwrap_or(0);
+        // SAFETY: caller guarantees the block is loaded.
+        unsafe {
+            self.control.write_u32(field::ENTRY_INTERRUPT_INFO, info)?;
+            self.control.write_u32(field::ENTRY_EXCEPTION_ERROR_CODE, 0)?;
             self.control
                 .write_u32(field::ENTRY_INSTRUCTION_LENGTH, instruction_length)?;
         }
@@ -1203,10 +1307,20 @@ impl Vcpu {
             // exactly the state loaded at entry. These fields must be
             // explicit even though the region is zeroed, because the host
             // hypervisor uses them when it merges the guest controls.
-            self.control.write_u32(field::CR0_GUEST_HOST_MASK, 0)?;
-            self.control.write_u32(field::CR4_GUEST_HOST_MASK, 0)?;
-            self.control.write_u32(field::CR0_READ_SHADOW, 0)?;
-            self.control.write_u32(field::CR4_READ_SHADOW, 0)?;
+            self.control.write_u32(
+                field::CR0_GUEST_HOST_MASK,
+                crate::s9vm::guest::CR0_NE as u32,
+            )?;
+            self.control.write_u32(
+                field::CR4_GUEST_HOST_MASK,
+                crate::s9vm::guest::CR4_VMXE as u32,
+            )?;
+            self.control
+                .write_u32(field::CR0_READ_SHADOW, guest.cr0 as u32)?;
+            self.control.write_u32(
+                field::CR4_READ_SHADOW,
+                (guest.cr4 & !crate::s9vm::guest::CR4_VMXE) as u32,
+            )?;
             self.control.write_u32(field::TPR_THRESHOLD, 0)?;
             // PLE_GAP/PLE_WINDOW only exist when the PAUSE-loop-exiting
             // capability is available. Writing them unconditionally makes
@@ -1285,9 +1399,15 @@ impl Vcpu {
             };
 
             // Control and state registers.
-            self.control.write_natural(field::GUEST_CR0, guest.cr0)?;
+            self.control.write_natural(
+                field::GUEST_CR0,
+                guest.cr0 | crate::s9vm::guest::CR0_NE,
+            )?;
             self.control.write_natural(field::GUEST_CR3, guest.cr3)?;
-            self.control.write_natural(field::GUEST_CR4, guest.cr4)?;
+            self.control.write_natural(
+                field::GUEST_CR4,
+                guest.cr4 | crate::s9vm::guest::CR4_VMXE,
+            )?;
             self.control.write_u64(field::GUEST_EFER, guest.efer)?;
             self.control.write_u64(field::GUEST_PAT, guest.pat)?;
             self.control.write_natural(field::GUEST_RSP, guest.rsp)?;
@@ -1313,6 +1433,16 @@ impl Vcpu {
                 self.control.write_u64(field::GUEST_PDPTE1, 0)?;
                 self.control.write_u64(field::GUEST_PDPTE2, 0)?;
                 self.control.write_u64(field::GUEST_PDPTE3, 0)?;
+            } else {
+                for (index, value) in self.pdptes.iter().copied().enumerate() {
+                    let field_id = [
+                        field::GUEST_PDPTE0,
+                        field::GUEST_PDPTE1,
+                        field::GUEST_PDPTE2,
+                        field::GUEST_PDPTE3,
+                    ][index];
+                    self.control.write_u64(field_id, value)?;
+                }
             }
             self.control.write_u64(
                 field::GUEST_PENDING_DEBUG_EXCEPTIONS,
@@ -1730,9 +1860,15 @@ impl Vcpu {
             self.guest.rip = self.control.read_natural(field::GUEST_RIP)?;
             self.guest.rsp = self.control.read_natural(field::GUEST_RSP)?;
             self.guest.rflags = self.control.read_natural(field::GUEST_RFLAGS)?;
-            self.guest.cr0 = self.control.read_natural(field::GUEST_CR0)?;
+            let raw_cr0 = self.control.read_natural(field::GUEST_CR0)?;
+            let raw_cr4 = self.control.read_natural(field::GUEST_CR4)?;
+            let cr0_shadow = u64::from(self.control.read_u32(field::CR0_READ_SHADOW)?);
+            let cr4_shadow = u64::from(self.control.read_u32(field::CR4_READ_SHADOW)?);
+            self.guest.cr0 = (raw_cr0 & !crate::s9vm::guest::CR0_NE)
+                | (cr0_shadow & crate::s9vm::guest::CR0_NE);
             self.guest.cr3 = self.control.read_natural(field::GUEST_CR3)?;
-            self.guest.cr4 = self.control.read_natural(field::GUEST_CR4)?;
+            self.guest.cr4 = (raw_cr4 & !crate::s9vm::guest::CR4_VMXE)
+                | (cr4_shadow & crate::s9vm::guest::CR4_VMXE);
             self.guest.efer = self.control.read_u64(field::GUEST_EFER)?;
             // Recompute the IA-32e entry control from the actual guest state:
             // a guest that enabled long mode itself must be entered in 64-bit
@@ -2158,6 +2294,11 @@ impl Vcpu {
     pub fn set_apicv_hw(&mut self, enabled: bool, apic_id: u8) {
         self.apicv_requested = enabled;
         self.apicv_apic_id = apic_id;
+    }
+
+    /// Local APIC id of this vCPU (used by CPUID leaves).
+    pub fn guest_apic_id(&self) -> u8 {
+        self.apicv_apic_id
     }
 
     /// True when hardware APICv controls are effectively planned for `caps`

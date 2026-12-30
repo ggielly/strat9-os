@@ -429,6 +429,14 @@ pub trait GuestContext {
     fn msr_model(&mut self) -> Option<&mut MsrModel> {
         None
     }
+    /// Queues `#GP(0)` for the next entry; false when unsupported.
+    fn inject_general_protection(&mut self) -> bool {
+        false
+    }
+    /// Host TSC used to virtualise `IA32_TSC`.
+    fn host_tsc(&self) -> u64 {
+        0
+    }
 }
 
 /// A window on guest memory.
@@ -1631,6 +1639,79 @@ fn restore_string_state(
 /// Byte-wide legacy devices (8259, 8254, CMOS RTC, 16550) are served here;
 /// device interrupt lines are re-evaluated after the access so a guest that
 /// unmasks an interrupt sees it without another exit.
+fn is_byte_port(kind: PortKind) -> bool {
+    matches!(
+        kind,
+        PortKind::Pic
+            | PortKind::Pit
+            | PortKind::Rtc
+            | PortKind::Uart
+            | PortKind::Keyboard
+            | PortKind::Vga
+            | PortKind::Dma
+            | PortKind::Fdc
+            | PortKind::System
+            | PortKind::Debug
+    )
+}
+
+fn serve_wide_bytes(
+    devices: &mut Devices,
+    apic: &mut LocalApic,
+    view: &mut MemoryView<'_>,
+    guest: &mut dyn GuestContext,
+    access: &PortAccess,
+) -> bool {
+    let count = access.size as u16;
+    for offset in 0..count {
+        let Some(kind) = port_kind(access.port.wrapping_add(offset)) else {
+            return false;
+        };
+        if !is_byte_port(kind) {
+            return false;
+        }
+    }
+    let original = guest.gpr(access.register);
+    if access.write {
+        let mut ok = true;
+        for offset in 0..count {
+            guest.set_gpr(access.register, original >> (8 * u32::from(offset)));
+            let byte = PortAccess {
+                port: access.port.wrapping_add(offset),
+                size: 1,
+                write: true,
+                register: access.register,
+                next_rip: access.next_rip,
+            };
+            if !serve_port(devices, apic, view, guest, &byte) {
+                ok = false;
+                break;
+            }
+        }
+        guest.set_gpr(access.register, original);
+        ok
+    } else {
+        let mut value = 0u64;
+        for offset in 0..count {
+            guest.set_gpr(access.register, 0);
+            let byte = PortAccess {
+                port: access.port.wrapping_add(offset),
+                size: 1,
+                write: false,
+                register: access.register,
+                next_rip: access.next_rip,
+            };
+            if !serve_port(devices, apic, view, guest, &byte) {
+                guest.set_gpr(access.register, original);
+                return false;
+            }
+            value |= (guest.gpr(access.register) & 0xFF) << (8 * u32::from(offset));
+        }
+        write_register(guest, access.register, access.size, value);
+        true
+    }
+}
+
 fn serve_port(
     devices: &mut Devices,
     apic: &mut LocalApic,
@@ -1646,6 +1727,9 @@ fn serve_port(
         Some(kind) => kind,
         None => return false,
     };
+    if access.size > 1 && is_byte_port(kind) {
+        return serve_wide_bytes(devices, apic, view, guest, access);
+    }
     if kind == PortKind::Pic {
         // The 8259A pair is byte-wide; a wider access is not PC-compatible.
         if access.size != 1 {
@@ -1950,11 +2034,8 @@ fn perform_floppy_dma(
 /// window, because it is the programming interface of the TSC-deadline mode.
 /// All other intercepted MSRs are replayed against the per-vCPU [`MsrModel`].
 ///
-/// If the caller provides no model, or if the model rejects the access, the
-/// exit is **not** consumed: `Ok(false)` reports it to policy. This path never
-/// writes a host MSR, so an unmapped model fails closed. A modelled invalid
-/// value (for example a reserved `IA32_EFER` bit) is also reported to policy
-/// rather than injected as #GP here; the policy layer owns that decision.
+/// An unmodelled MSR or an invalid value injects `#GP(0)` and consumes the
+/// exit. Only a missing model reports the exit to policy (`Ok(false)`).
 ///
 /// `ECX` holds the MSR number, `EDX:EAX` the value (`rdmsr` writes them).
 fn handle_msr_exit(
@@ -1978,7 +2059,10 @@ fn handle_msr_exit(
                 return Ok(false);
             };
             if model.write(msr, value).is_err() {
-                return Ok(false);
+                if !guest.inject_general_protection() {
+                    return Ok(false);
+                }
+                return Ok(true);
             }
             // The caller refreshes the guest state/control block for the
             // returned effect (`MsrWrite`) before the next entry.
@@ -1988,8 +2072,16 @@ fn handle_msr_exit(
                     return Ok(false);
                 };
                 match model.read(msr) {
+                    Ok(value) if msr == super::msr::IA32_TSC => {
+                        guest.host_tsc().wrapping_add(value)
+                    }
                     Ok(value) => value,
-                    Err(_) => return Ok(false),
+                    Err(_) => {
+                        if !guest.inject_general_protection() {
+                            return Ok(false);
+                        }
+                        return Ok(true);
+                    }
                 }
             };
             write_register(guest, 0, 4, value & 0xFFFF_FFFF);

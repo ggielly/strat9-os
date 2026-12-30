@@ -31,8 +31,8 @@ mod cpuid;
 mod tsc;
 
 use cpuid::{
-    extended1_ecx, extended1_edx, leaf1_ecx, leaf1_edx, CpuidPolicy, Feature, BRAND, BRAND_LEN,
-    DEFAULT_LEAF1_EDX, INVARIANT_TSC_BIT, LEAF_BASE_FREQUENCY, LEAF_EXTENDED_FEATURES,
+    extended1_ecx, extended1_edx, leaf1_ecx, leaf1_edx, CpuidContext, CpuidPolicy, Feature, BRAND,
+    BRAND_LEN, DEFAULT_LEAF1_EDX, INVARIANT_TSC_BIT, LEAF_BASE_FREQUENCY, LEAF_EXTENDED_FEATURES,
     LEAF_EXTENDED_FREQUENCY, LEAF_EXTENDED_MAX, LEAF_TSC_RATIO, MAX_BASIC_LEAF, MAX_EXTENDED_LEAF,
     VENDOR, VENDOR_LEN,
 };
@@ -526,4 +526,75 @@ fn partial_tsc_policy_falls_back() {
     policy.tsc_ratio_numerator = 12;
     policy.crystal_hz = 0;
     assert_eq!(policy.leaf(LEAF_TSC_RATIO, 0), [0; 4]);
+}
+
+#[test]
+fn leaf_one_advertises_pse_pge_mtrr_and_mca() {
+    let edx = CpuidPolicy::default().leaf(1, 0)[3];
+    for bit in [
+        leaf1_edx::DE,
+        leaf1_edx::PSE,
+        leaf1_edx::MCE,
+        leaf1_edx::MTRR,
+        leaf1_edx::PGE,
+        leaf1_edx::MCA,
+        leaf1_edx::PSE36,
+    ] {
+        assert_ne!(edx & bit, 0, "missing leaf 1 EDX bit {:#x}", bit);
+    }
+}
+
+#[test]
+fn osxsave_follows_guest_cr4() {
+    let mut policy = CpuidPolicy::new();
+    policy.enable_xsave_avx(832, false);
+    let enabled = CpuidContext {
+        apic_id: 0,
+        cr4: 1 << 18,
+    };
+    let disabled = CpuidContext {
+        apic_id: 0,
+        cr4: 0,
+    };
+    assert_ne!(
+        policy.leaf_with_context(1, 0, &enabled)[2] & leaf1_ecx::OSXSAVE,
+        0
+    );
+    assert_eq!(
+        policy.leaf_with_context(1, 0, &disabled)[2] & leaf1_ecx::OSXSAVE,
+        0
+    );
+}
+
+#[test]
+fn apic_id_is_per_vcpu_in_leaf_one_and_topology() {
+    let policy = CpuidPolicy::default();
+    let context = CpuidContext {
+        apic_id: 7,
+        cr4: u64::MAX,
+    };
+    assert_eq!(policy.leaf_with_context(1, 0, &context)[1] >> 24, 7);
+    assert_eq!(policy.leaf_with_context(0x0B, 0, &context)[3], 7);
+    assert_eq!(policy.leaf_with_context(0x1F, 1, &context)[3], 7);
+    assert_eq!(policy.leaf(1, 0)[1] >> 24, 0);
+}
+
+#[test]
+fn invariant_tsc_and_frequency_leaves_need_the_invariant_flag() {
+    let mut policy = CpuidPolicy::new();
+    policy.tsc_ratio_denominator = 5;
+    policy.tsc_ratio_numerator = 12;
+    policy.crystal_hz = 1_000_000_000;
+    policy.base_mhz = 2400;
+    policy.invariant_tsc = false;
+    assert_eq!(policy.leaf(LEAF_EXTENDED_FREQUENCY, 0), [0; 4]);
+    assert_eq!(policy.leaf(LEAF_TSC_RATIO, 0), [0; 4]);
+    assert_eq!(policy.leaf(LEAF_BASE_FREQUENCY, 0), [0; 4]);
+    policy.invariant_tsc = true;
+    assert_eq!(
+        policy.leaf(LEAF_EXTENDED_FREQUENCY, 0),
+        [0, 0, 0, INVARIANT_TSC_BIT]
+    );
+    assert_eq!(policy.leaf(LEAF_TSC_RATIO, 0), [5, 12, 1_000_000_000, 0]);
+    assert_eq!(policy.leaf(LEAF_BASE_FREQUENCY, 0), [2400, 0, 0, 0]);
 }

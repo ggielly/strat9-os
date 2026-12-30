@@ -109,11 +109,19 @@ fn fixed_cr_bits_are_enforced() {
     // CR0: bit 5 (NE) mandatory, bit 31 (PG) forbidden. PE and PG are relaxed
     // in real mode with unrestricted guest (see the test below), so a bit that
     // is enforced on every path is used here.
-    let caps = FixedBits::new(1 << 5, !(1 << 31), 0, u64::MAX);
-    let mut state = GuestState::real_mode(0, 0x1000);
-    state.cr0 = 0;
+    // NE is supplied by the guest/host mask, so pick another required bit.
+    let caps = FixedBits::new(1 << 18, !(1 << 31), 0, u64::MAX);
+    let state = GuestState {
+        cr0: (1 << 5) | (1 << 18),
+        ..GuestState::real_mode(0, 0x1000)
+    };
+    state.validate_fixed_cr(&caps, true).unwrap();
+    let state = GuestState {
+        cr0: 0,
+        ..GuestState::real_mode(0, 0x1000)
+    };
     assert_eq!(
-        state.validate(&caps, true),
+        state.validate_fixed_cr(&caps, true),
         Err(GuestError::Cr0RequiredBit)
     );
     let mut state = GuestState::real_mode(0, 0x1000);
@@ -379,3 +387,29 @@ fn import_system_state_preserves_guest_loaded_tables() {
 }
 
 
+
+#[test]
+fn lme_without_paging_is_accepted_on_resume_fixed_check() {
+    let state = GuestState {
+        efer: EFER_LME,
+        cr0: 1 << 5,
+        ..GuestState::real_mode(0x1000, 0x2000)
+    };
+    assert_eq!(
+        state.validate(&permissive(), true),
+        Err(GuestError::LongModeWithoutPaging)
+    );
+    assert_eq!(state.validate_fixed_cr(&permissive(), true), Ok(()));
+}
+
+#[test]
+fn long_mode_segment_limits_are_skipped_on_resume_fixed_check() {
+    let mut state = GuestState::long_mode_64(0x1000, 0x2000, 0x3000);
+    state.ds.base = 0x1000;
+    state.ds.limit = 0x1000;
+    assert_eq!(
+        state.validate(&permissive(), true),
+        Err(GuestError::SegmentBaseNotZero)
+    );
+    assert_eq!(state.validate_fixed_cr(&permissive(), true), Ok(()));
+}

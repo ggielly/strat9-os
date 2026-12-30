@@ -48,8 +48,7 @@
 //! The vCPU bitmap additionally **default-denies writes** in both MSR bitmap
 //! windows (`0x0000..0x1FFF` and `0xC000_0000..0xC000_1FFF`): an unmodelled
 //! `WRMSR` still exits and is reported to policy instead of reaching the host.
-//! Reads of unmodelled MSRs are not intercepted (read-only information leak,
-//! not host state corruption); modelled reads return the shadow value.
+//! Modelled reads return the shadow value; all other MSRs are [`MsrError::Unknown`].
 //!
 //! # Invalid writes
 //!
@@ -61,6 +60,24 @@
 //! model total and lets the policy layer decide whether a malformed guest
 //! deserves a #GP, a diagnostic, or termination.
 
+/// `IA32_TSC`.
+pub const IA32_TSC: u32 = 0x10;
+/// `IA32_PLATFORM_ID`.
+pub const IA32_PLATFORM_ID: u32 = 0x17;
+/// `IA32_FEATURE_CONTROL`.
+pub const IA32_FEATURE_CONTROL: u32 = 0x3A;
+/// `IA32_TSC_ADJUST`.
+pub const IA32_TSC_ADJUST: u32 = 0x3B;
+/// `IA32_BIOS_SIGN_ID`.
+pub const IA32_BIOS_SIGN_ID: u32 = 0x8B;
+/// `IA32_MCG_CAP`.
+pub const IA32_MCG_CAP: u32 = 0x179;
+/// `IA32_MCG_STATUS`.
+pub const IA32_MCG_STATUS: u32 = 0x17A;
+/// `IA32_MTRRcap`.
+pub const IA32_MTRR_CAP: u32 = 0xFE;
+/// `IA32_MTRR_DEF_TYPE`.
+pub const IA32_MTRR_DEF_TYPE: u32 = 0x2FF;
 /// `IA32_PAT`.
 pub const IA32_PAT: u32 = 0x277;
 /// `IA32_MISC_ENABLE`.
@@ -160,9 +177,35 @@ const APIC_BASE_BSP: u64 = 1 << 8;
 const APIC_BASE_WRITABLE: u64 = 0x000F_FFFF_FFFF_FC00;
 /// Bits 7:3 of every `IA32_PAT` byte are reserved and must be zero.
 const PAT_RESERVED: u64 = 0xF8F8_F8F8_F8F8_F8F8;
+/// `IA32_MTRRcap`: 8 variable ranges (VCNT), WC (bit 8) and FIX (bit 10).
+const MTRR_CAP_RESET: u64 = 0x0000_0000_0000_0508;
+/// `IA32_FEATURE_CONTROL`: locked, VMX disabled.
+const FEATURE_CONTROL_RESET: u64 = 1;
+/// First/last variable MTRR (`PHYSBASE0`..`PHYSMASK7`).
+const MTRR_VAR_FIRST: u32 = 0x200;
+const MTRR_VAR_LAST: u32 = 0x20F;
+/// `IA32_MTRR_FIX64K_00000`, `IA32_MTRR_FIX16K_80000..A0000`, `IA32_MTRR_FIX4K_...`.
+const MTRR_FIX64K: u32 = 0x250;
+const MTRR_FIX16K_FIRST: u32 = 0x258;
+const MTRR_FIX16K_LAST: u32 = 0x259;
+const MTRR_FIX4K_FIRST: u32 = 0x268;
+const MTRR_FIX4K_LAST: u32 = 0x26F;
 
 /// MSRs that are modelled and intercepted on reads and writes.
 const INTERCEPT_LIST: &[u32] = &[
+    IA32_TSC,
+    IA32_TSC_ADJUST,
+    IA32_PLATFORM_ID,
+    IA32_FEATURE_CONTROL,
+    IA32_BIOS_SIGN_ID,
+    IA32_MCG_CAP,
+    IA32_MCG_STATUS,
+    IA32_MTRR_CAP,
+    IA32_MTRR_DEF_TYPE,
+    0x200, 0x201, 0x202, 0x203, 0x204, 0x205, 0x206, 0x207,
+    0x208, 0x209, 0x20A, 0x20B, 0x20C, 0x20D, 0x20E, 0x20F,
+    0x250, 0x258, 0x259,
+    0x268, 0x269, 0x26A, 0x26B, 0x26C, 0x26D, 0x26E, 0x26F,
     IA32_PAT,
     IA32_MISC_ENABLE,
     IA32_SYSENTER_CS,
@@ -189,7 +232,7 @@ pub const fn msr_intercept_list() -> &'static [u32] {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MsrError {
     /// The MSR is not modelled by the guest MSR model.
-    Unsupported,
+    Unknown,
     /// The value violates an architectural constraint; the caller decides
     /// whether to inject #GP or report the exit to policy.
     GeneralProtection,
@@ -250,6 +293,14 @@ pub struct MsrModel {
     sysenter_esp: u64,
     sysenter_eip: u64,
     apic_base: u64,
+    mtrr_cap: u64,
+    mtrr_def_type: u64,
+    mtrr_var: [u64; 16],
+    mtrr_fix64k: u64,
+    mtrr_fix16k: [u64; 2],
+    mtrr_fix4k: [u64; 8],
+    tsc_offset: u64,
+    tsc_adjust: u64,
 }
 
 impl MsrModel {
@@ -271,6 +322,14 @@ impl MsrModel {
             sysenter_esp: 0,
             sysenter_eip: 0,
             apic_base: APIC_BASE_RESET,
+            mtrr_cap: MTRR_CAP_RESET,
+            mtrr_def_type: 0,
+            mtrr_var: [0; 16],
+            mtrr_fix64k: 0,
+            mtrr_fix16k: [0; 2],
+            mtrr_fix4k: [0; 8],
+            tsc_offset: 0,
+            tsc_adjust: 0,
         }
     }
 
@@ -382,6 +441,17 @@ impl MsrModel {
         self.apic_base
     }
 
+    /// Current guest TSC offset; the engine adds the host TSC to obtain the
+    /// guest-visible `IA32_TSC` value.
+    pub const fn tsc_offset(&self) -> u64 {
+        self.tsc_offset
+    }
+
+    /// Sets the guest TSC offset (host TSC is added by the engine).
+    pub fn set_tsc_offset(&mut self, value: u64) {
+        self.tsc_offset = value;
+    }
+
     /// Current `SYSENTER_CS/ESP/EIP` shadows.
     pub const fn sysenter(&self) -> (u64, u64, u64) {
         (self.sysenter_cs, self.sysenter_esp, self.sysenter_eip)
@@ -405,7 +475,25 @@ impl MsrModel {
             IA32_GS_BASE => self.gs_base,
             IA32_KERNEL_GS_BASE => self.kernel_gs_base,
             IA32_TSC_AUX => self.tsc_aux,
-            _ => return Err(MsrError::Unsupported),
+            // Pure model: returns the offset only; the engine adds host TSC.
+            IA32_TSC => self.tsc_offset,
+            IA32_TSC_ADJUST => self.tsc_adjust,
+            IA32_PLATFORM_ID => 0,
+            IA32_FEATURE_CONTROL => FEATURE_CONTROL_RESET,
+            IA32_BIOS_SIGN_ID => 0,
+            IA32_MCG_CAP => 0,
+            IA32_MCG_STATUS => 0,
+            IA32_MTRR_CAP => self.mtrr_cap,
+            IA32_MTRR_DEF_TYPE => self.mtrr_def_type,
+            MTRR_VAR_FIRST..=MTRR_VAR_LAST => self.mtrr_var[(msr - MTRR_VAR_FIRST) as usize],
+            MTRR_FIX64K => self.mtrr_fix64k,
+            MTRR_FIX16K_FIRST..=MTRR_FIX16K_LAST => {
+                self.mtrr_fix16k[(msr - MTRR_FIX16K_FIRST) as usize]
+            }
+            MTRR_FIX4K_FIRST..=MTRR_FIX4K_LAST => {
+                self.mtrr_fix4k[(msr - MTRR_FIX4K_FIRST) as usize]
+            }
+            _ => return Err(MsrError::Unknown),
         };
         Ok(value)
     }
@@ -541,7 +629,44 @@ impl MsrModel {
                     (value & APIC_BASE_WRITABLE) | (self.apic_base & APIC_BASE_BSP);
                 Ok(MsrWrite::State)
             }
-            _ => Err(MsrError::Unsupported),
+            // Absolute TSC writes need the host TSC; the engine handles them
+            // in the vCPU layer. This model only exposes the offset.
+            IA32_TSC => Err(MsrError::GeneralProtection),
+            IA32_TSC_ADJUST => {
+                self.tsc_adjust = value;
+                self.tsc_offset = value;
+                Ok(MsrWrite::State)
+            }
+            IA32_PLATFORM_ID
+            | IA32_FEATURE_CONTROL
+            | IA32_BIOS_SIGN_ID
+            | IA32_MCG_CAP
+            | IA32_MCG_STATUS => Err(MsrError::GeneralProtection),
+            IA32_MTRR_CAP => {
+                self.mtrr_cap = value;
+                Ok(MsrWrite::State)
+            }
+            IA32_MTRR_DEF_TYPE => {
+                self.mtrr_def_type = value;
+                Ok(MsrWrite::State)
+            }
+            MTRR_VAR_FIRST..=MTRR_VAR_LAST => {
+                self.mtrr_var[(msr - MTRR_VAR_FIRST) as usize] = value;
+                Ok(MsrWrite::State)
+            }
+            MTRR_FIX64K => {
+                self.mtrr_fix64k = value;
+                Ok(MsrWrite::State)
+            }
+            MTRR_FIX16K_FIRST..=MTRR_FIX16K_LAST => {
+                self.mtrr_fix16k[(msr - MTRR_FIX16K_FIRST) as usize] = value;
+                Ok(MsrWrite::State)
+            }
+            MTRR_FIX4K_FIRST..=MTRR_FIX4K_LAST => {
+                self.mtrr_fix4k[(msr - MTRR_FIX4K_FIRST) as usize] = value;
+                Ok(MsrWrite::State)
+            }
+            _ => Err(MsrError::Unknown),
         }
     }
 }

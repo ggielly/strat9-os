@@ -104,10 +104,12 @@ fn eoi_clears_highest_in_service_first() {
     let mut apic = LocalApic::new(0);
     apic.inject(0x30);
     apic.inject(0x40);
-    assert_eq!(apic.service(), Some(0x30));
     assert_eq!(apic.service(), Some(0x40));
+    assert_eq!(apic.pending_vector(), None);
     assert_eq!(apic.ppr(), 0x40);
     apic.eoi();
+    assert_eq!(apic.pending_vector(), Some(0x30));
+    assert_eq!(apic.service(), Some(0x30));
     assert_eq!(apic.ppr(), 0x30);
     apic.eoi();
     assert!(!apic.in_service());
@@ -158,7 +160,7 @@ fn x2apic_round_trip_and_reserved() {
     assert_eq!(apic.pending_vector(), Some(0x60));
     // SELF-IPI x2APIC.
     assert!(apic.x2apic_write(x2apic::SELF_IPI, 0x70));
-    assert_eq!(apic.pending_vector(), Some(0x60));
+    assert_eq!(apic.pending_vector(), Some(0x70));
 }
 
 #[test]
@@ -564,4 +566,16 @@ fn tsc_deadline_survives_counter_wrap() {
     assert_eq!(apic.tsc(), 0);
     assert!(!apic.timer_armed());
     assert_eq!(apic.pending_vector(), Some(0x76));
+}
+
+#[test]
+fn highest_priority_pending_vector_wins() {
+    let mut apic = LocalApic::new(0);
+    apic.inject(0x31);
+    apic.inject(0xEF);
+    assert_eq!(apic.pending_vector(), Some(0xEF));
+    assert_eq!(apic.service(), Some(0xEF));
+    assert_eq!(apic.pending_vector(), None);
+    apic.eoi();
+    assert_eq!(apic.pending_vector(), Some(0x31));
 }

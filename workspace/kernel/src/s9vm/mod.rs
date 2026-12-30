@@ -65,6 +65,7 @@ pub mod bootinfo;
 pub mod bootparams;
 pub mod bzimage;
 pub mod caps;
+pub mod clock;
 pub mod control;
 pub mod cpuid;
 pub mod decode;

@@ -431,30 +431,7 @@ impl LocalApic {
             return None;
         }
         let ppr = self.ppr();
-        let ppr_class = priority_class(u32::from(ppr));
-        let mut best: Option<u8> = None;
-        for index in 0..8u8 {
-            let mut word = self.irr[index as usize];
-            while word != 0 {
-                let bit = word.trailing_zeros() as u8;
-                let vector = index * 32 + bit;
-                word &= word - 1;
-                if vector < 16 {
-                    continue;
-                }
-                let class = priority_class(u32::from(vector));
-                // Priority strictly greater than the PPR: the class must be
-                // greater (vectors of the same class are blocked,
-                // as required by the architecture).
-                if class > ppr_class {
-                    best = Some(match best {
-                        Some(current) => current.min(vector),
-                        None => vector,
-                    });
-                }
-            }
-        }
-        best
+        select_priority(&self.irr, Some(priority_class(u32::from(ppr))))
     }
 
     /// Moves the deliverable vector from the IRR to the ISR and returns it.
@@ -467,13 +444,8 @@ impl LocalApic {
 
     /// Records an EOI: removes the highest-priority vector from the ISR.
     pub fn eoi(&mut self) {
-        for index in (0..8).rev() {
-            let word = self.isr[index];
-            if word != 0 {
-                let bit = 31 - word.leading_zeros() as usize;
-                self.isr[index] &= !(1u32 << bit);
-                return;
-            }
+        if let Some(vector) = select_priority(&self.isr, None) {
+            self.isr[(vector as usize) >> 5] &= !(1u32 << (vector & 31));
         }
     }
 
@@ -906,6 +878,36 @@ fn isr_msr_index(msr: u32, base: u32) -> Option<usize> {
 }
 
 /// Priority class of a vector (bits 7:4).
+fn select_priority(words: &[u32; 8], above_class: Option<u8>) -> Option<u8> {
+    let mut best: Option<(u8, u8)> = None;
+    for (index, word) in words.iter().copied().enumerate() {
+        let mut word = word;
+        while word != 0 {
+            let bit = word.trailing_zeros() as u8;
+            word &= word - 1;
+            let vector = (index as u8) * 32 + bit;
+            if vector < 16 {
+                continue;
+            }
+            let class = priority_class(u32::from(vector));
+            if above_class.is_some_and(|limit| class <= limit) {
+                continue;
+            }
+            match best {
+                None => best = Some((class, vector)),
+                Some((best_class, best_vector))
+                    if class > best_class
+                        || (class == best_class && vector < best_vector) =>
+                {
+                    best = Some((class, vector));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    best.map(|(_, vector)| vector)
+}
+
 pub const fn priority_class(vector: u32) -> u8 {
     ((vector >> 4) & 0xF) as u8
 }
