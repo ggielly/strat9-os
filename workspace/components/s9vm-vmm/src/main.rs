@@ -287,7 +287,10 @@ const ACPI_WINDOW_GPA: u64 = 0x000E_0000;
 /// Policy loop bounds for the real guest.
 const MAX_GUEST_EXITS: u32 = 64;
 const MAX_EMPTY_POLLS: u32 = 32;
-const GUEST_WATCHDOG_MS: u64 = 30_000;
+// Keep the boot guest attempt short: when the guest stalls (e.g. VMware
+// nested VT-x) the daemon must still bind /srv/s9vm/vmm and hand the CPU back
+// to the desktop within the service-readiness budget.
+const GUEST_WATCHDOG_MS: u64 = 3_000;
 /// Debug-port protocol bytes the guest kernel must emit before halting.
 const GUEST_MARKERS: [u8; 3] = [b'G', b'M', b'A'];
 /// Bound on `EAGAIN` retries while reading a scheme file.
@@ -2889,8 +2892,8 @@ fn panic(info: &PanicInfo) -> ! {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let code = run();
-    if code == EXIT_PASS || code == EXIT_SKIP {
-        run_daemon();
-    }
+    // The daemon is the service: start it even when the boot guest attempt
+    // failed so dependents never time out on /srv/s9vm/vmm.
+    run_daemon();
     call::exit(code);
 }

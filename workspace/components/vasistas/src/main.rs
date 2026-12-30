@@ -796,9 +796,10 @@ impl Backend for DisplayBackend {
         let export = match call::mem_region_export(addr) {
             Ok(export) => export,
             Err(error) => {
-                let _ = call::write(2, b"vasistas: export failed: ");
-                let _ = call::write(2, error.name().as_bytes());
-                let _ = call::write(2, b"\n");
+                log(&format_args!(
+                    "vasistas: export failed for {} bytes at {:#x}: {}",
+                    len, addr, error.name()
+                ));
                 let _ = unsafe { call::funmap(addr, len) };
                 return Err(());
             }

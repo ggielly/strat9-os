@@ -68,7 +68,9 @@ pub const CLIENT_PATH_MAX: usize = 64;
 const MAX_MESSAGE: usize = MAX_MESSAGE_BYTES as usize;
 
 /// Timeout used by the synchronous request helpers, which take no timeout.
-const REQUEST_TIMEOUT_NS: u64 = 1_000_000_000;
+/// A full-screen COMMIT/SET_GEOMETRY waits for the backend composite, which
+/// can take seconds on an uncached 1600x1200 framebuffer.
+const REQUEST_TIMEOUT_NS: u64 = 10_000_000_000;
 
 /// Bound on retries when a port queue is momentarily full.
 const SEND_RETRIES: usize = 4;
@@ -692,7 +694,7 @@ impl Client {
             Self::debug(b"vasistas-client: resize send failed");
             return None;
         };
-        let deadline = now_ns().saturating_add(REQUEST_TIMEOUT_NS);
+        let mut deadline = now_ns().saturating_add(REQUEST_TIMEOUT_NS);
         let mut configure = None;
         let mut acknowledged = false;
         for _ in 0..MATCH_TRIES {
@@ -717,8 +719,11 @@ impl Client {
                         return None;
                     }
                     // The server emits CONFIGURE after the ACK; keep reading
-                    // until both halves of the answer have arrived.
+                    // until both halves of the answer have arrived. Rearm the
+                    // deadline: a slow backend repaint can delay the ACK past
+                    // it while CONFIGURE is already queued behind the ACK.
                     acknowledged = true;
+                    deadline = now_ns().saturating_add(REQUEST_TIMEOUT_NS);
                     if configure.is_some() {
                         return configure;
                     }
@@ -766,7 +771,7 @@ impl Client {
             Self::debug(b"vasistas-client: set_geometry send failed");
             return None;
         };
-        let deadline = now_ns().saturating_add(REQUEST_TIMEOUT_NS);
+        let mut deadline = now_ns().saturating_add(REQUEST_TIMEOUT_NS);
         let mut geometry = None;
         let mut acknowledged = false;
         for _ in 0..MATCH_TRIES {
@@ -793,8 +798,11 @@ impl Client {
                         return None;
                     }
                     // The server emits GEOMETRY after the ACK; keep reading
-                    // until both halves of the answer have arrived.
+                    // until both halves of the answer have arrived. Rearm the
+                    // deadline: a slow backend repaint can delay the ACK past
+                    // it while GEOMETRY is already queued behind the ACK.
                     acknowledged = true;
+                    deadline = now_ns().saturating_add(REQUEST_TIMEOUT_NS);
                     if geometry.is_some() {
                         return geometry;
                     }

@@ -1104,14 +1104,8 @@ fn fatal(message: &[u8]) -> ! {
     call::exit(1)
 }
 
-/// Lucarne log lines: xterm 108 #87AF87, dark pastel green-grey.
-const LOG_COLOR: &[u8] = b"\x1b[38;5;108m";
-const LOG_RESET: &[u8] = b"\x1b[0m";
-
 fn log(text: &[u8]) {
-    let _ = call::write(2, LOG_COLOR);
-    let _ = call::write(2, text);
-    let _ = call::write(2, LOG_RESET);
+    let _ = call::debug_log(text);
 }
 
 fn logf(args: core::fmt::Arguments) {
