@@ -29,6 +29,7 @@
 use super::error::SyscallError;
 use crate::{
     audit::{log, AuditCategory},
+    kstat::{KstatKey, KERNEL_KSTATS},
     memory::{UserSliceRead, UserSliceWrite},
     privilege::{Privilege, PrivilegeSet, PrivilegeState},
     process::current_task_clone,
@@ -39,6 +40,12 @@ use core::sync::atomic::Ordering;
 use strat9_abi::data::{PrivilegeMask, PrivilegeStateData};
 
 const MASK_BYTES: usize = core::mem::size_of::<PrivilegeMask>();
+
+fn bump(statistic: &str) {
+    let _ = KERNEL_KSTATS
+        .lock()
+        .add_u64(KstatKey::new("privilege", 0, "syscalls"), statistic, 1);
+}
 
 fn parse_mask(buf: &[u8; MASK_BYTES]) -> PrivilegeSet {
     let mut words = [0u64; 4];
@@ -83,6 +90,7 @@ pub fn audit_denied(task: &crate::process::Task, privilege: Privilege, syscall: 
             task.pid
         ),
     );
+    bump("denied");
     let mut detail = [0u8; 8];
     detail[0..4].copy_from_slice(&(privilege.index() as u32).to_le_bytes());
     crate::errlog::KERNEL_ERRORS.record(crate::errlog::ErrorRecord::with_detail(
@@ -135,7 +143,10 @@ pub fn sys_priv_raise(mask_ptr: u64) -> Result<u64, SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     let mask = read_mask(mask_ptr)?;
     match task.with_privileges(|state| state.raise(&mask)) {
-        Ok(()) => Ok(0),
+        Ok(()) => {
+            bump("raise");
+            Ok(0)
+        }
         Err(_) => {
             for privilege in mask.iter() {
                 audit_denied(&task, privilege, "priv_raise");
@@ -150,6 +161,7 @@ pub fn sys_priv_lower(mask_ptr: u64) -> Result<u64, SyscallError> {
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
     let mask = read_mask(mask_ptr)?;
     task.with_privileges(|state| state.lower(&mask));
+    bump("lower");
     Ok(0)
 }
 
@@ -160,6 +172,7 @@ pub fn sys_priv_drop(mask_ptr: u64) -> Result<u64, SyscallError> {
     let mask = read_mask(mask_ptr)?;
     let silo = task_silo(&task);
     task.with_privileges(|state| state.revoke(&mask));
+    bump("drop");
     let dropped = mask.closure();
     if !dropped.is_empty() {
         log(

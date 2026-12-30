@@ -106,6 +106,7 @@ impl ProcScheme {
             "devices" => Ok(ProcEntry::File(crate::hardware::device::format_list())),
             "modules" => Ok(ProcEntry::File(crate::hardware::module::format_list())),
             "errlog" => Ok(ProcEntry::File(self.get_errlog())),
+            "kstat" => Ok(ProcEntry::File(self.get_kstat())),
             _ => Err(SyscallError::NotFound),
         }
     }
@@ -210,6 +211,11 @@ impl ProcScheme {
         let mut out = String::new();
         let _ = crate::errlog::KERNEL_ERRORS.format_all(&mut out);
         out
+    }
+
+    /// Generate /proc/kstat content from the shared statistics registry.
+    fn get_kstat(&self) -> String {
+        crate::kstat::KERNEL_KSTATS.lock().format_all()
     }
 
     fn get_version(&self) -> String {
@@ -353,6 +359,7 @@ impl Scheme for ProcScheme {
                     "devices" => 15,
                     "modules" => 16,
                     "errlog" => 17,
+                    "kstat" => 18,
                     "self/status" => Self::encode_id(
                         KIND_PROC_STATUS,
                         current_pid().map(|p| p as u64).unwrap_or(0),
@@ -439,6 +446,7 @@ impl Scheme for ProcScheme {
                 (0, 15) => crate::hardware::device::format_list(),
                 (0, 16) => crate::hardware::module::format_list(),
             (0, 17) => self.get_errlog(),
+            (0, 18) => self.get_kstat(),
                 (KIND_PROC_STATUS, _) => {
                     let tasks = get_all_tasks().ok_or(SyscallError::NotFound)?;
                     let task = tasks
@@ -582,6 +590,11 @@ impl Scheme for ProcScheme {
                 ino: 17,
                 file_type: DT_REG,
                 name: String::from("errlog"),
+            });
+            entries.push(DirEntry {
+                ino: 18,
+                file_type: DT_REG,
+                name: String::from("kstat"),
             });
             if let Some(tasks) = get_all_tasks() {
                 for task in tasks {

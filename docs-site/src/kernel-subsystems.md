@@ -141,7 +141,10 @@ privilege hierarchy.
   unknown names/types skipped for forward compatibility, depth and size
   limits;
 - `kstat.rs`: `KstatRegistry` keyed by `module:instance:name` with typed
-  values, counters, signed gauges, strings and formatted output;
+  values, counters, signed gauges, strings and formatted output; the shared
+  `KERNEL_KSTATS` registry is exposed as `/proc/kstat` and through the shell
+  `kstat [module]` command, and privilege syscalls record raise/lower/drop/denied
+  counters;
 - `trace/probes.rs`: 32-byte versioned `TraceHeader` with magic and
   validation, plus `ProbeRegistry` for `provider:module:function:name` probes;
 - `service.rs`: service manifests with `requires` (hard) and `after`

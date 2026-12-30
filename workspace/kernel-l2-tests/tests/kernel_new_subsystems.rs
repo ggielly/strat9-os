@@ -26,6 +26,10 @@ extern crate alloc;
 #[path = "../../kernel/src/privilege.rs"]
 mod privilege;
 
+mod sync {
+    pub use kernel_l2_tests::sync::*;
+}
+
 mod syscall {
     pub mod error {
         pub use kernel_l2_tests::syscall::error::*;
@@ -153,6 +157,18 @@ fn semaphore_set_and_undo_journal_end_to_end() {
     assert_eq!(set.apply_undo(&mut log), 1);
     assert_eq!(set.values(), &[1, 1, 2]);
     assert!(log.is_empty());
+}
+
+#[test]
+fn kstat_format_all_lists_objects() {
+    let mut reg = kstat::KstatRegistry::new();
+    let cpu = kstat::KstatKey::new("priv", 0, "syscalls");
+    let vm = kstat::KstatKey::new("vm", 0, "pages");
+    reg.add_u64(cpu.clone(), "raise", 2).unwrap();
+    reg.set_str(vm.clone(), "state", "ok");
+    let out = reg.format_all();
+    assert!(out.contains("priv:0:syscalls:raise=2\n"));
+    assert!(out.contains("vm:0:pages:state=ok\n"));
 }
 
 #[test]

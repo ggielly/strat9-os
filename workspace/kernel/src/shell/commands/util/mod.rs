@@ -23,6 +23,7 @@
 //! Utility commands: uptime, dmesg, echo, env, whoami, grep, setenv, unsetenv
 mod audit;
 mod errlog;
+mod kstat;
 mod date;
 mod dmesg;
 mod echo;
@@ -41,6 +42,7 @@ use alloc::string::String;
 
 pub use audit::cmd_audit;
 pub use errlog::cmd_errlog;
+pub use kstat::cmd_kstat;
 pub use date::cmd_date;
 pub use dmesg::cmd_dmesg;
 pub use echo::cmd_echo;

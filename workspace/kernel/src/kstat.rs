@@ -26,6 +26,7 @@
 //! `sched:0:cpu:ticks`). Consumers (`procfs`, shell, userspace tools) read
 //! the same registry instead of each subsystem inventing its own format.
 
+use crate::sync::SpinLock;
 use alloc::{
     collections::BTreeMap,
     string::{String, ToString},
@@ -115,6 +116,9 @@ pub enum KstatError {
     TypeMismatch,
 }
 
+/// Shared kernel statistics registry.
+pub static KERNEL_KSTATS: SpinLock<KstatRegistry> = SpinLock::new(KstatRegistry::new());
+
 /// Map of statistics objects to their named values.
 #[derive(Debug, Default)]
 pub struct KstatRegistry {
@@ -123,8 +127,10 @@ pub struct KstatRegistry {
 
 impl KstatRegistry {
     /// Creates an empty registry.
-    pub fn new() -> Self {
-        Self::default()
+    pub const fn new() -> Self {
+        Self {
+            objects: BTreeMap::new(),
+        }
     }
 
     /// Creates a statistics object; existing values are kept.
@@ -229,6 +235,15 @@ impl KstatRegistry {
             .keys()
             .filter(|key| key.module == module)
             .collect()
+    }
+
+    /// Formats every object and statistic, one per line.
+    pub fn format_all(&self) -> String {
+        let mut out = String::new();
+        for key in self.objects.keys() {
+            out.push_str(&self.format_object(key));
+        }
+        out
     }
 
     /// Formats `module:instance:name:statistic=value` lines for one object.
