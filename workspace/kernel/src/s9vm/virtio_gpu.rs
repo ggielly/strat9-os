@@ -382,6 +382,87 @@ impl VirtioGpu {
         core::mem::take(&mut self.pending_flushes)
     }
 
+    /// Serialises transport state, scanout, resources/backings and pending
+    /// transfers/flushes.
+    ///
+    /// Layout (little-endian): `status`, `feature_select`, `queue_select`,
+    /// `interrupt_status`, `config_generation`, `events_read` (u32 each),
+    /// feature triple (device/driver/negotiated u64), control and cursor
+    /// `QueueState`s (`num` u16, `desc`/`avail`/`used` u64, `ready` u8),
+    /// scanout width/height (u32), scanout-resource flag + id, total resource
+    /// bytes (u64), resource count (u32) and resources (id/format/width/
+    /// height u32, byte_size u64, backing count u32, entries addr u64 + len
+    /// u32), pending transfer count + entries (resource_id, rect x/y/w/h,
+    /// offset u64), pending flush count + entries (resource_id, rect).
+    pub fn snapshot_state(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        snap_u32(&mut out, self.status);
+        snap_u32(&mut out, self.feature_select);
+        snap_u32(&mut out, self.queue_select);
+        snap_u32(&mut out, self.interrupt_status);
+        snap_u32(&mut out, self.config_generation);
+        snap_u32(&mut out, self.events_read);
+        encode_features(&mut out, &self.features);
+        encode_queue(&mut out, &self.control);
+        encode_queue(&mut out, &self.cursor);
+        snap_u32(&mut out, self.scanout_width);
+        snap_u32(&mut out, self.scanout_height);
+        match self.scanout_resource {
+            Some(id) => {
+                out.push(1);
+                snap_u32(&mut out, id);
+            }
+            None => {
+                out.push(0);
+                snap_u32(&mut out, 0);
+            }
+        }
+        snap_u64(&mut out, self.total_resource_bytes);
+        snap_u32(&mut out, self.resources.len() as u32);
+        for resource in &self.resources {
+            snap_u32(&mut out, resource.id);
+            snap_u32(&mut out, resource.format);
+            snap_u32(&mut out, resource.width);
+            snap_u32(&mut out, resource.height);
+            snap_u64(&mut out, resource.byte_size);
+            snap_u32(&mut out, resource.backings.len() as u32);
+            for backing in &resource.backings {
+                snap_u64(&mut out, backing.addr);
+                snap_u32(&mut out, backing.len);
+            }
+        }
+        snap_u32(&mut out, self.pending_transfers.len() as u32);
+        for transfer in &self.pending_transfers {
+            snap_u32(&mut out, transfer.resource_id);
+            snap_u32(&mut out, transfer.rect.x);
+            snap_u32(&mut out, transfer.rect.y);
+            snap_u32(&mut out, transfer.rect.w);
+            snap_u32(&mut out, transfer.rect.h);
+            snap_u64(&mut out, transfer.offset);
+        }
+        snap_u32(&mut out, self.pending_flushes.len() as u32);
+        for flush in &self.pending_flushes {
+            snap_u32(&mut out, flush.resource_id);
+            snap_u32(&mut out, flush.rect.x);
+            snap_u32(&mut out, flush.rect.y);
+            snap_u32(&mut out, flush.rect.w);
+            snap_u32(&mut out, flush.rect.h);
+        }
+        out
+    }
+
+    /// Restores the state produced by [`Self::snapshot_state`].
+    ///
+    /// Rejects malformed/truncated blobs and any count, geometry or backing
+    /// outside the module limits without mutating `self`.
+    pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
+        let Some(restored) = decode_gpu_snapshot(bytes) else {
+            return false;
+        };
+        *self = restored;
+        true
+    }
+
     /// Pending configuration events (read side of `events_read`).
     pub const fn events_read(&self) -> u32 {
         self.events_read
@@ -973,4 +1054,298 @@ fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
     if let Some(slice) = bytes.get_mut(offset..offset + 4) {
         slice.copy_from_slice(&value.to_le_bytes());
     }
+}
+
+struct SnapshotReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SnapshotReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(len)?;
+        let slice = self.bytes.get(self.pos..end)?;
+        self.pos = end;
+        Some(slice)
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+
+    fn bool(&mut self) -> Option<bool> {
+        match self.u8()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
+    fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+
+    fn done(&self) -> bool {
+        self.pos == self.bytes.len()
+    }
+}
+
+fn snap_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn snap_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn encode_features(out: &mut Vec<u8>, features: &DeviceFeatures) {
+    snap_u64(out, features.device());
+    snap_u64(out, features.driver());
+    snap_u64(out, features.negotiated());
+}
+
+fn parse_features(reader: &mut SnapshotReader<'_>) -> Option<DeviceFeatures> {
+    let device = reader.u64()?;
+    let driver = reader.u64()?;
+    let negotiated = reader.u64()?;
+    if device != u64::from(feature_hi::VERSION_1) << 32 {
+        return None;
+    }
+    if negotiated != 0 && negotiated != driver & device {
+        return None;
+    }
+    let mut features = DeviceFeatures::new(device);
+    features.write_driver_word(0, driver as u32);
+    features.write_driver_word(1, (driver >> 32) as u32);
+    if negotiated != 0 && features.negotiate().ok()? != negotiated {
+        return None;
+    }
+    Some(features)
+}
+
+fn encode_queue(out: &mut Vec<u8>, state: &QueueState) {
+    out.extend_from_slice(&state.num.to_le_bytes());
+    snap_u64(out, state.desc);
+    snap_u64(out, state.avail);
+    snap_u64(out, state.used);
+    out.push(u8::from(state.ready));
+}
+
+fn parse_queue(reader: &mut SnapshotReader<'_>) -> Option<QueueState> {
+    let num = reader.u16()?;
+    let desc = reader.u64()?;
+    let avail = reader.u64()?;
+    let used = reader.u64()?;
+    let ready = reader.bool()?;
+    if num != 0 {
+        let mut probe = QueueState::default();
+        probe.set_num(num).ok()?;
+    }
+    Some(QueueState {
+        num,
+        desc,
+        avail,
+        used,
+        ready,
+    })
+}
+
+fn decode_gpu_snapshot(bytes: &[u8]) -> Option<VirtioGpu> {
+    let mut reader = SnapshotReader::new(bytes);
+    let status = reader.u32()?;
+    let feature_select = reader.u32()?;
+    if feature_select > 1 {
+        return None;
+    }
+    let queue_select = reader.u32()?;
+    if queue_select > 1 {
+        return None;
+    }
+    let interrupt_status = reader.u32()?;
+    let config_generation = reader.u32()?;
+    let events_read = reader.u32()?;
+    let features = parse_features(&mut reader)?;
+    let control = parse_queue(&mut reader)?;
+    let cursor = parse_queue(&mut reader)?;
+    let scanout_width = reader.u32()?;
+    let scanout_height = reader.u32()?;
+    if scanout_width == 0
+        || scanout_width > MAX_WIDTH
+        || scanout_height == 0
+        || scanout_height > MAX_HEIGHT
+    {
+        return None;
+    }
+    let scanout_flag = reader.bool()?;
+    let scanout_id = reader.u32()?;
+    let stored_total = reader.u64()?;
+    let resource_count = reader.u32()? as usize;
+    if resource_count > MAX_RESOURCES {
+        return None;
+    }
+    let mut resources = Vec::new();
+    if resources.try_reserve(resource_count).is_err() {
+        return None;
+    }
+    let mut total = 0u64;
+    for _ in 0..resource_count {
+        let id = reader.u32()?;
+        let format = reader.u32()?;
+        let width = reader.u32()?;
+        let height = reader.u32()?;
+        let byte_size = reader.u64()?;
+        if format != FORMAT_B8G8R8A8_UNORM && format != FORMAT_B8G8R8X8_UNORM {
+            return None;
+        }
+        if width == 0 || width > MAX_WIDTH || height == 0 || height > MAX_HEIGHT {
+            return None;
+        }
+        if byte_size != u64::from(width) * u64::from(height) * 4 {
+            return None;
+        }
+        if resources.iter().any(|resource: &Resource| resource.id == id) {
+            return None;
+        }
+        let backing_count = reader.u32()? as usize;
+        if backing_count > MAX_BACKING_ENTRIES {
+            return None;
+        }
+        let mut backings = Vec::new();
+        if backings.try_reserve(backing_count).is_err() {
+            return None;
+        }
+        let mut backing_bytes = 0u64;
+        for _ in 0..backing_count {
+            let addr = reader.u64()?;
+            let len = reader.u32()?;
+            if len == 0 || addr.checked_add(u64::from(len)).is_none() {
+                return None;
+            }
+            backing_bytes = backing_bytes.checked_add(u64::from(len))?;
+            backings.push(Backing { addr, len });
+        }
+        if !backings.is_empty() && backing_bytes < byte_size {
+            return None;
+        }
+        total = total.checked_add(byte_size)?;
+        if total > MAX_TOTAL_RESOURCE_BYTES {
+            return None;
+        }
+        resources.push(Resource {
+            id,
+            format,
+            width,
+            height,
+            byte_size,
+            backings,
+        });
+    }
+    if total != stored_total {
+        return None;
+    }
+    let scanout_resource = if scanout_flag {
+        if !resources.iter().any(|resource| resource.id == scanout_id) {
+            return None;
+        }
+        Some(scanout_id)
+    } else {
+        if scanout_id != 0 {
+            return None;
+        }
+        None
+    };
+    let transfer_count = reader.u32()? as usize;
+    if transfer_count > MAX_PENDING_TRANSFERS {
+        return None;
+    }
+    let mut pending_transfers = Vec::new();
+    if pending_transfers.try_reserve(transfer_count).is_err() {
+        return None;
+    }
+    for _ in 0..transfer_count {
+        let resource_id = reader.u32()?;
+        let rect = Rect {
+            x: reader.u32()?,
+            y: reader.u32()?,
+            w: reader.u32()?,
+            h: reader.u32()?,
+        };
+        let offset = reader.u64()?;
+        let resource = resources
+            .iter()
+            .find(|resource| resource.id == resource_id)?;
+        if !rect_within(rect, resource.width, resource.height) {
+            return None;
+        }
+        let size = u64::from(rect.w) * u64::from(rect.h) * 4;
+        if offset.checked_add(size)? > resource.byte_size {
+            return None;
+        }
+        pending_transfers.push(Transfer {
+            resource_id,
+            rect,
+            offset,
+        });
+    }
+    let flush_count = reader.u32()? as usize;
+    if flush_count > MAX_PENDING_FLUSHES {
+        return None;
+    }
+    let mut pending_flushes = Vec::new();
+    if pending_flushes.try_reserve(flush_count).is_err() {
+        return None;
+    }
+    for _ in 0..flush_count {
+        let resource_id = reader.u32()?;
+        let rect = Rect {
+            x: reader.u32()?,
+            y: reader.u32()?,
+            w: reader.u32()?,
+            h: reader.u32()?,
+        };
+        let resource = resources
+            .iter()
+            .find(|resource| resource.id == resource_id)?;
+        if !rect_within(rect, resource.width, resource.height) {
+            return None;
+        }
+        pending_flushes.push(Flush { resource_id, rect });
+    }
+    if !reader.done() {
+        return None;
+    }
+    let control_queue = control.split().ok();
+    let cursor_queue = cursor.split().ok();
+    Some(VirtioGpu {
+        status,
+        features,
+        feature_select,
+        queue_select,
+        interrupt_status,
+        config_generation,
+        events_read,
+        control,
+        cursor,
+        control_queue,
+        cursor_queue,
+        scanout_width,
+        scanout_height,
+        scanout_resource,
+        resources,
+        total_resource_bytes: total,
+        pending_transfers,
+        pending_flushes,
+    })
 }

@@ -135,16 +135,59 @@ fn mode_13h_detection_accepts_standard_and_rejects_text_or_planar() {
 }
 
 #[test]
-fn snapshot_size_is_unchanged_and_palette_is_not_serialised() {
+fn snapshot_roundtrips_registers_and_dac_state() {
     let mut model = Vga::new();
+    program_mode_13h(&mut model);
+    model.write(0x3C6, 0x0F);
+    model.write(0x3C8, 1);
+    model.write(0x3C9, 0x3F);
+    model.write(0x3C9, 0x15);
+    model.write(0x3C9, 0x2A);
+    // Leave the write component sequence mid-entry and select a read index.
+    model.write(0x3C8, 2);
+    model.write(0x3C9, 0x07);
+    model.write(0x3C7, 1);
+    assert_eq!(model.read(0x3C9), Some(0x3F));
+    let snapshot = model.snapshot_state();
+    assert_eq!(
+        snapshot.len(),
+        32 + 8 + 16 + 32 + 8 + 2 + 256 * 3
+    );
+    let mut restored = Vga::new();
+    assert!(restored.restore_state(&snapshot));
+    assert_eq!(restored, model);
+    assert_eq!(restored.palette_entry(1), [0xFF, 0x55, 0xAA]);
+    assert_eq!(restored.read(0x3C6), Some(0x0F));
+    assert_eq!(restored.dac_index(), 1);
+}
+
+#[test]
+fn legacy_snapshot_restores_registers_with_zero_palette() {
+    let mut model = Vga::new();
+    program_mode_13h(&mut model);
     model.write(0x3C8, 0);
     model.write(0x3C9, 0x3F);
     model.write(0x3C9, 0);
     model.write(0x3C9, 0);
     let snapshot = model.snapshot_state();
-    assert_eq!(snapshot.len(), 32 + 8 + 16 + 32 + 8);
+    let legacy = &snapshot[..32 + 8 + 16 + 32 + 8];
     let mut restored = Vga::new();
-    assert!(restored.restore_state(&snapshot));
-    // DAC palette is a documented S9DEVS4 gap for now.
+    assert!(restored.restore_state(legacy));
+    assert_eq!(restored.crtc_reg(0x14), 0x40);
     assert_eq!(restored.palette_entry(0), [0, 0, 0]);
+    assert_eq!(restored.read(0x3C6), Some(0xFF));
+}
+
+#[test]
+fn snapshot_rejects_bad_lengths_and_forged_palette() {
+    let mut model = Vga::new();
+    let mut snapshot = model.snapshot_state();
+    assert!(!model.restore_state(&snapshot[..snapshot.len() - 1]));
+    assert!(!model.restore_state(&[]));
+    let palette_offset = 32 + 8 + 16 + 32 + 8 + 2;
+    snapshot[palette_offset] = 0x40;
+    assert!(!model.restore_state(&snapshot));
+    snapshot[palette_offset] = 0;
+    snapshot[32 + 8 + 16 + 32 + 8 + 1] = 3;
+    assert!(!model.restore_state(&snapshot));
 }

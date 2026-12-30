@@ -36,6 +36,8 @@
 //! This module is pure: it stores the register file, validates modes through
 //! [`Vbe::config`] and never touches physical memory itself.
 
+use alloc::vec::Vec;
+
 /// Index register port of the Bochs DISPI interface.
 pub const INDEX_PORT: u16 = 0x01CE;
 /// Data register port of the Bochs DISPI interface.
@@ -275,6 +277,58 @@ impl Vbe {
             index::Y_OFFSET => self.y_offset,
             _ => 0,
         }
+    }
+
+    /// Serialises the complete Bochs DISPI register file.
+    ///
+    /// Layout: nine little-endian `u16` fields in declaration order
+    /// (`index`, `xres`, `yres`, `bpp`, `virt_width`, `virt_height`,
+    /// `x_offset`, `y_offset`, `enable`), 18 bytes total.
+    pub fn snapshot_state(&self) -> Vec<u8> {
+        let fields = [
+            self.index,
+            self.xres,
+            self.yres,
+            self.bpp,
+            self.virt_width,
+            self.virt_height,
+            self.x_offset,
+            self.y_offset,
+            self.enable,
+        ];
+        let mut out = Vec::with_capacity(fields.len() * 2);
+        for field in fields {
+            out.extend_from_slice(&field.to_le_bytes());
+        }
+        out
+    }
+
+    /// Restores the state produced by [`Self::snapshot_state`].
+    ///
+    /// Rejects blobs whose length is not exactly 18 bytes or whose enable
+    /// register has bits outside [`enable::MASK`].
+    pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
+        if bytes.len() != 18 {
+            return false;
+        }
+        let mut fields = [0u16; 9];
+        for (index, field) in fields.iter_mut().enumerate() {
+            let offset = index * 2;
+            *field = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
+        }
+        if fields[8] & !enable::MASK != 0 {
+            return false;
+        }
+        self.index = fields[0];
+        self.xres = fields[1];
+        self.yres = fields[2];
+        self.bpp = fields[3];
+        self.virt_width = fields[4];
+        self.virt_height = fields[5];
+        self.x_offset = fields[6];
+        self.y_offset = fields[7];
+        self.enable = fields[8];
+        true
     }
 
     /// Validates the programmed mode and returns the LFB geometry.

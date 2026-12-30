@@ -36,8 +36,9 @@
 //! through `0x3C8`/`0x3C9` and read through `0x3C7`/`0x3C9`, so an indexed
 //! 8 bpp source (VBE 8 bpp or VGA mode 13h) can be decoded to XRGB8888.
 //! Planar 16-color modes, the write pipeline and REP operations are out of
-//! scope for v1. The DAC palette is not part of the `S9DEVS3` device snapshot
-//! (size kept unchanged); adding it requires a `S9DEVS4` format.
+//! scope for v1. The DAC palette, mask and component counter are serialised
+//! in the `S9DEVS4` device snapshot; the legacy 96-byte `S9DEVS3` slice is
+//! still accepted on restore with a zero palette.
 
 /// First port of the mono CRTC block (`0x3B0..=0x3BF`).
 pub const MONO_BASE: u16 = 0x3B0;
@@ -63,6 +64,10 @@ pub const DAC_ENTRIES: usize = 256;
 pub const DAC_COMPONENTS: usize = 3;
 /// Total byte count of the raw 6-bit RGB palette.
 pub const PALETTE_BYTES: usize = DAC_ENTRIES * DAC_COMPONENTS;
+/// Size of the legacy `S9DEVS3` VGA slice (registers, indices, flags only).
+pub const VGA_LEGACY_SNAPSHOT_LEN: usize = 32 + 8 + 16 + 32 + 8;
+/// Size of the `S9DEVS4` VGA slice (legacy prefix + mask, component, palette).
+pub const VGA_SNAPSHOT_LEN: usize = VGA_LEGACY_SNAPSHOT_LEN + 2 + PALETTE_BYTES;
 
 /// True if the port belongs to the VGA register file.
 pub fn handles_port(port: u16) -> bool {
@@ -124,13 +129,14 @@ impl Vga {
         }
     }
 
-    /// Serialises the VGA register files and indices.
+    /// Serialises the VGA register files, indices and DAC state.
     ///
-    /// The blob size is unchanged (96 bytes) so existing `S9DEVS3` snapshots
-    /// stay valid. The DAC palette, mask and component counter are not
-    /// serialised yet; that is a `S9DEVS4` change.
+    /// Layout: the legacy 96-byte prefix (`attribute[32]`, `sequencer[8]`,
+    /// `graphics[16]`, `crtc[32]`, eight index/flag bytes), then `dac_mask`,
+    /// `dac_component` and the raw 6-bit RGB `palette` (768 bytes), 866 bytes
+    /// total.
     pub fn snapshot_state(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(32 + 8 + 16 + 32 + 12);
+        let mut out = Vec::with_capacity(VGA_SNAPSHOT_LEN);
         out.extend_from_slice(&self.attribute);
         out.extend_from_slice(&self.sequencer);
         out.extend_from_slice(&self.graphics);
@@ -145,14 +151,37 @@ impl Vga {
             u8::from(self.dac_read_active),
             u8::from(self.status_flip),
         ]);
+        out.push(self.dac_mask);
+        out.push(self.dac_component);
+        out.extend_from_slice(&self.palette);
         out
     }
 
     /// Restores the state produced by [`Self::snapshot_state`].
+    ///
+    /// Accepts the legacy 96-byte `S9DEVS3` slice (palette reset to zero,
+    /// mask `0xFF`, component 0) and the 866-byte `S9DEVS4` slice.
     pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
-        let len = 32 + 8 + 16 + 32 + 8;
-        if bytes.len() != len {
+        if bytes.len() != VGA_LEGACY_SNAPSHOT_LEN && bytes.len() != VGA_SNAPSHOT_LEN {
             return false;
+        }
+        let extended = bytes.len() == VGA_SNAPSHOT_LEN;
+        if extended {
+            let mask = bytes[VGA_LEGACY_SNAPSHOT_LEN];
+            let component = bytes[VGA_LEGACY_SNAPSHOT_LEN + 1];
+            let palette = &bytes[VGA_LEGACY_SNAPSHOT_LEN + 2..];
+            if usize::from(component) >= DAC_COMPONENTS
+                || palette.iter().any(|&value| value > 0x3F)
+            {
+                return false;
+            }
+            self.dac_mask = mask;
+            self.dac_component = component;
+            self.palette.copy_from_slice(palette);
+        } else {
+            self.dac_mask = 0xFF;
+            self.dac_component = 0;
+            self.palette = [0; PALETTE_BYTES];
         }
         let mut cursor = 0usize;
         self.attribute.copy_from_slice(&bytes[cursor..cursor + 32]);

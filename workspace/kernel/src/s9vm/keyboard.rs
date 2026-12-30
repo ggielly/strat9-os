@@ -74,6 +74,8 @@ const KBD_RESET: u8 = 0xFF;
 const OUTPUT_CAPACITY: usize = 8;
 /// Capacity of the host-to-guest scancode queue.
 pub const INPUT_CAPACITY: usize = 32;
+/// Size of the keyboard-only prefix of a serialised controller state.
+const KEYBOARD_SNAPSHOT_LEN: usize = OUTPUT_CAPACITY + 1 + INPUT_CAPACITY + 1 + 1 + 12 + 2;
 
 /// PS/2 set-1 scancodes used by [`text_to_scancodes`].
 const SCANCODE_ESCAPE: u8 = 0x01;
@@ -159,12 +161,13 @@ impl KeyboardController {
         }
     }
 
-    /// Serialises the controller queues, counters and state flags.
+    /// Serialises the controller queues, counters and state flags, followed
+    /// by the embedded PS/2 mouse state (see [`Ps2Mouse::snapshot_state`]).
     ///
-    /// shortcut: the PS/2 mouse state is not serialized (it restarts empty on
-    /// restore); add a new S9DEVS4 field when mouse migration is required.
+    /// Layout: the 57-byte keyboard prefix, then the mouse snapshot. A legacy
+    /// 57-byte `S9DEVS3` slice (keyboard only) is also accepted on restore.
     pub fn snapshot_state(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(64);
+        let mut out = Vec::with_capacity(KEYBOARD_SNAPSHOT_LEN + 64);
         out.extend_from_slice(&self.output);
         out.push(self.output_len);
         out.extend_from_slice(&self.input);
@@ -175,29 +178,39 @@ impl KeyboardController {
         out.extend_from_slice(&self.scancode_reads.to_le_bytes());
         out.push(u8::from(self.output_port_write));
         out.push(u8::from(self.controller_data));
+        out.extend_from_slice(&self.mouse.snapshot_state());
         out
     }
 
     /// Restores the state produced by [`Self::snapshot_state`].
+    ///
+    /// A legacy keyboard-only blob resets the PS/2 mouse to its default state.
     pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
-        let expected = OUTPUT_CAPACITY + 1 + INPUT_CAPACITY + 1 + 1 + 12 + 2;
-        if bytes.len() != expected {
+        if bytes.len() < KEYBOARD_SNAPSHOT_LEN {
+            return false;
+        }
+        let output_len = bytes[OUTPUT_CAPACITY];
+        let input_len = bytes[OUTPUT_CAPACITY + 1 + INPUT_CAPACITY];
+        if usize::from(output_len) > OUTPUT_CAPACITY
+            || usize::from(input_len) > INPUT_CAPACITY
+        {
+            return false;
+        }
+        let mut mouse = Ps2Mouse::new();
+        if bytes.len() > KEYBOARD_SNAPSHOT_LEN
+            && !mouse.restore_state(&bytes[KEYBOARD_SNAPSHOT_LEN..])
+        {
             return false;
         }
         let mut cursor = 0usize;
         self.output.copy_from_slice(&bytes[cursor..cursor + OUTPUT_CAPACITY]);
         cursor += OUTPUT_CAPACITY;
-        self.output_len = bytes[cursor];
+        self.output_len = output_len;
         cursor += 1;
         self.input.copy_from_slice(&bytes[cursor..cursor + INPUT_CAPACITY]);
         cursor += INPUT_CAPACITY;
-        self.input_len = bytes[cursor];
+        self.input_len = input_len;
         cursor += 1;
-        if usize::from(self.output_len) > OUTPUT_CAPACITY
-            || usize::from(self.input_len) > INPUT_CAPACITY
-        {
-            return false;
-        }
         self.last_command = bytes[cursor];
         cursor += 1;
         self.data_reads = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4]));
@@ -209,6 +222,7 @@ impl KeyboardController {
         cursor += 4;
         self.output_port_write = bytes[cursor] != 0;
         self.controller_data = bytes[cursor + 1] != 0;
+        self.mouse = mouse;
         true
     }
 

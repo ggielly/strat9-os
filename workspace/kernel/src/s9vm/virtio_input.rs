@@ -895,6 +895,63 @@ impl VirtioInput {
         self.status_queue = Some(queue);
         completed
     }
+
+    /// Serialises the device configuration, transport/queue state and pending
+    /// events.
+    ///
+    /// Layout (little-endian): name and serial length-prefixed bytes, ids
+    /// (four u16), prop_bits, the three 128-byte event bitmaps, select and
+    /// subsel, status/feature_select/queue_select/interrupt_status (u32),
+    /// feature triple (u64), event/status `QueueState`s (`num` u16,
+    /// `desc`/`avail`/`used` u64, `ready` u8), event count (u32) with 8-byte
+    /// events, then dropped/delivered counters (u64 each).
+    pub fn snapshot_state(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let name = self.name.as_bytes();
+        let name_len = core::cmp::min(name.len(), 255);
+        out.push(name_len as u8);
+        out.extend_from_slice(&name[..name_len]);
+        let serial = self.serial.as_bytes();
+        let serial_len = core::cmp::min(serial.len(), 255);
+        out.push(serial_len as u8);
+        out.extend_from_slice(&serial[..serial_len]);
+        out.extend_from_slice(&self.ids.bustype.to_le_bytes());
+        out.extend_from_slice(&self.ids.vendor.to_le_bytes());
+        out.extend_from_slice(&self.ids.product.to_le_bytes());
+        out.extend_from_slice(&self.ids.version.to_le_bytes());
+        out.push(self.prop_bits);
+        out.extend_from_slice(&self.key_bits);
+        out.extend_from_slice(&self.rel_bits);
+        out.extend_from_slice(&self.abs_bits);
+        out.push(self.select);
+        out.push(self.subsel);
+        snap_u32(&mut out, self.status);
+        snap_u32(&mut out, self.feature_select);
+        snap_u32(&mut out, self.queue_select);
+        snap_u32(&mut out, self.interrupt_status);
+        encode_features(&mut out, &self.features);
+        encode_queue(&mut out, &self.eventq);
+        encode_queue(&mut out, &self.statusq);
+        snap_u32(&mut out, self.events.len() as u32);
+        for event in &self.events {
+            out.extend_from_slice(&event.encode());
+        }
+        snap_u64(&mut out, self.dropped_events);
+        snap_u64(&mut out, self.delivered_events);
+        out
+    }
+
+    /// Restores the state produced by [`Self::snapshot_state`].
+    ///
+    /// Rejects malformed/truncated blobs, another personality's name/serial,
+    /// and counts above [`EVENT_CAPACITY`] without mutating `self`.
+    pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
+        let Some(restored) = decode_input_snapshot(bytes, self.name, self.serial) else {
+            return false;
+        };
+        *self = restored;
+        true
+    }
 }
 
 impl Default for VirtioInput {
@@ -938,4 +995,192 @@ fn write_chain_flat<M: QueueMemory + ?Sized>(
         written += count;
     }
     written
+}
+
+struct SnapshotReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SnapshotReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(len)?;
+        let slice = self.bytes.get(self.pos..end)?;
+        self.pos = end;
+        Some(slice)
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+
+    fn bool(&mut self) -> Option<bool> {
+        match self.u8()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
+    fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+
+    fn done(&self) -> bool {
+        self.pos == self.bytes.len()
+    }
+}
+
+fn snap_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn snap_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn encode_features(out: &mut Vec<u8>, features: &DeviceFeatures) {
+    snap_u64(out, features.device());
+    snap_u64(out, features.driver());
+    snap_u64(out, features.negotiated());
+}
+
+fn parse_features(reader: &mut SnapshotReader<'_>) -> Option<DeviceFeatures> {
+    let device = reader.u64()?;
+    let driver = reader.u64()?;
+    let negotiated = reader.u64()?;
+    if device != u64::from(feature_hi::VERSION_1) << 32 {
+        return None;
+    }
+    if negotiated != 0 && negotiated != driver & device {
+        return None;
+    }
+    let mut features = DeviceFeatures::new(device);
+    features.write_driver_word(0, driver as u32);
+    features.write_driver_word(1, (driver >> 32) as u32);
+    if negotiated != 0 && features.negotiate().ok()? != negotiated {
+        return None;
+    }
+    Some(features)
+}
+
+fn encode_queue(out: &mut Vec<u8>, state: &QueueState) {
+    out.extend_from_slice(&state.num.to_le_bytes());
+    snap_u64(out, state.desc);
+    snap_u64(out, state.avail);
+    snap_u64(out, state.used);
+    out.push(u8::from(state.ready));
+}
+
+fn parse_queue(reader: &mut SnapshotReader<'_>) -> Option<QueueState> {
+    let num = reader.u16()?;
+    let desc = reader.u64()?;
+    let avail = reader.u64()?;
+    let used = reader.u64()?;
+    let ready = reader.bool()?;
+    if num != 0 {
+        let mut probe = QueueState::default();
+        probe.set_num(num).ok()?;
+    }
+    Some(QueueState {
+        num,
+        desc,
+        avail,
+        used,
+        ready,
+    })
+}
+
+fn decode_input_snapshot(
+    bytes: &[u8],
+    expected_name: &'static str,
+    expected_serial: &'static str,
+) -> Option<VirtioInput> {
+    let mut reader = SnapshotReader::new(bytes);
+    let name_len = usize::from(reader.u8()?);
+    let name = reader.take(name_len)?;
+    if name != expected_name.as_bytes() {
+        return None;
+    }
+    let serial_len = usize::from(reader.u8()?);
+    let serial = reader.take(serial_len)?;
+    if serial != expected_serial.as_bytes() {
+        return None;
+    }
+    let ids = InputId {
+        bustype: reader.u16()?,
+        vendor: reader.u16()?,
+        product: reader.u16()?,
+        version: reader.u16()?,
+    };
+    let prop_bits = reader.u8()?;
+    let key_bits: [u8; CONFIG_BITMAP_BYTES] = reader.take(CONFIG_BITMAP_BYTES)?.try_into().ok()?;
+    let rel_bits: [u8; CONFIG_BITMAP_BYTES] = reader.take(CONFIG_BITMAP_BYTES)?.try_into().ok()?;
+    let abs_bits: [u8; CONFIG_BITMAP_BYTES] = reader.take(CONFIG_BITMAP_BYTES)?.try_into().ok()?;
+    let select = reader.u8()?;
+    let subsel = reader.u8()?;
+    let status = reader.u32()?;
+    let feature_select = reader.u32()?;
+    if feature_select > 1 {
+        return None;
+    }
+    let queue_select = reader.u32()?;
+    if queue_select > 1 {
+        return None;
+    }
+    let interrupt_status = reader.u32()?;
+    let features = parse_features(&mut reader)?;
+    let eventq = parse_queue(&mut reader)?;
+    let statusq = parse_queue(&mut reader)?;
+    let event_count = reader.u32()? as usize;
+    if event_count > EVENT_CAPACITY {
+        return None;
+    }
+    let mut events = VecDeque::new();
+    for _ in 0..event_count {
+        let raw: [u8; 8] = reader.take(8)?.try_into().ok()?;
+        events.push_back(VirtioInputEvent::decode(raw));
+    }
+    let dropped_events = reader.u64()?;
+    let delivered_events = reader.u64()?;
+    if !reader.done() {
+        return None;
+    }
+    let event_queue = eventq.split().ok();
+    let status_queue = statusq.split().ok();
+    Some(VirtioInput {
+        name: expected_name,
+        serial: expected_serial,
+        ids,
+        prop_bits,
+        key_bits,
+        rel_bits,
+        abs_bits,
+        select,
+        subsel,
+        status,
+        features,
+        feature_select,
+        queue_select,
+        interrupt_status,
+        eventq,
+        statusq,
+        event_queue,
+        status_queue,
+        events,
+        dropped_events,
+        delivered_events,
+    })
 }

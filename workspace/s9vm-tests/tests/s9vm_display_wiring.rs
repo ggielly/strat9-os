@@ -209,6 +209,31 @@ fn keyboard_delegates_aux_mouse_and_reports_aux_status() {
 }
 
 #[test]
+fn keyboard_snapshot_roundtrips_mouse_and_accepts_legacy_prefix() {
+    let mut controller = KeyboardController::new();
+    controller.push_scancode(0x1E);
+    controller.write(keyboard::STATUS_PORT, 0xA8);
+    controller.write(keyboard::STATUS_PORT, 0xD4);
+    controller.write(keyboard::DATA_PORT, 0xF4);
+    let _ = controller.read(keyboard::DATA_PORT);
+    assert!(controller.push_mouse_state(5, -3, 0x01));
+    let snapshot = controller.snapshot_state();
+    let mut restored = KeyboardController::new();
+    assert!(restored.restore_state(&snapshot));
+    assert_eq!(restored.snapshot_state(), snapshot);
+    assert!(restored.has_scancode());
+    assert!(restored.mouse_irq_pending());
+    assert_eq!(restored.mouse().pending_bytes(), 3);
+
+    // Legacy 57-byte controller-only slice resets the mouse to default.
+    let legacy = &snapshot[..8 + 1 + 32 + 1 + 1 + 12 + 2];
+    let mut legacy_restored = KeyboardController::new();
+    assert!(legacy_restored.restore_state(legacy));
+    assert!(legacy_restored.has_scancode());
+    assert!(!legacy_restored.mouse().has_data());
+}
+
+#[test]
 fn pci_exposes_gpu_and_input_identities() {
     let mut devices = Devices::new();
     assert_eq!(devices.pci.enumerate().len(), 7);

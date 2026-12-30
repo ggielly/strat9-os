@@ -2844,7 +2844,24 @@ fn device_state_snapshot_roundtrips() {
     devices.uart.push_input(b"uart-in");
     devices.uart.write(3, 0x83);
     devices.vga.write(0x3D4, 0x0C);
+    devices.vga.write(0x3C8, 1);
+    devices.vga.write(0x3C9, 0x3F);
+    devices.vga.write(0x3C9, 0x15);
+    devices.vga.write(0x3C9, 0x2A);
     devices.keyboard.push_scancode(0x1E);
+    assert!(devices.keyboard.push_mouse_state(5, -3, 0x01));
+    devices.vbe.xres = 640;
+    devices.vbe.yres = 480;
+    devices.vbe.bpp = 32;
+    devices.vbe.enable = 0x41;
+    assert!(devices.virtio_gpu.set_scanout_size(640, 480));
+    devices.virtio_gpu.raise_config_event(0x1);
+    devices
+        .virtio_keyboard
+        .push_event(1, 30, 1);
+    devices
+        .virtio_tablet
+        .push_event(3, 0, 1234);
     devices.fdc.load_image(&vec![0x5A; 512 * 9]);
     let _ = devices.fw_cfg.add_file("etc/roundtrip", b"fw-cfg-data");
     devices.ioapic.set_pin(2, 0x55, false);
@@ -2877,9 +2894,17 @@ fn device_state_snapshot_roundtrips() {
         u32::from(pci::msix_control::ENABLE)
     ));
     let snapshot = devices.snapshot_state();
+    assert_eq!(&snapshot[..8], b"S9DEVS4\0");
     let mut restored = Devices::new();
     assert!(restored.restore_state(&snapshot));
     assert_eq!(restored.snapshot_state(), snapshot);
+    assert_eq!(restored.vbe.xres, 640);
+    assert_eq!(restored.vga.palette_entry(1), [0xFF, 0x55, 0xAA]);
+    assert_eq!(restored.keyboard.mouse().pending_bytes(), 3);
+    assert_eq!(restored.virtio_gpu.scanout_size(), (640, 480));
+    assert_eq!(restored.virtio_gpu.events_read(), 1);
+    assert_eq!(restored.virtio_keyboard.pending_events(), 1);
+    assert_eq!(restored.virtio_tablet.pending_events(), 1);
     assert_eq!(restored.pci.enumerate().len(), 7);
     assert!(restored.pci.function(virtio_address).is_some());
     assert_eq!(
@@ -2894,6 +2919,98 @@ fn device_state_snapshot_roundtrips() {
     assert!(restored.hpet.enabled());
     assert_eq!(restored.rtc.ram(0), devices.rtc.ram(0));
     assert!(!restored.restore_state(&snapshot[..snapshot.len() - 1]));
+}
+
+/// Rewrites an S9DEVS4 snapshot as a legacy S9DEVS3 blob: first 14 slices,
+/// with the VGA and keyboard slices truncated to their legacy lengths.
+fn legacy_s9devs3_from_s9devs4(snapshot: &[u8]) -> Vec<u8> {
+    assert_eq!(&snapshot[..8], b"S9DEVS4\0");
+    let disk_len = u32::from_le_bytes(snapshot[9..13].try_into().unwrap()) as usize;
+    let mut cursor = 13 + disk_len + 8 + 4 + 8;
+    let pfn_count = u32::from_le_bytes(snapshot[cursor..cursor + 4].try_into().unwrap()) as usize;
+    cursor += 4 + pfn_count * 4;
+    let mut out = Vec::new();
+    out.extend_from_slice(&snapshot[..cursor]);
+    out.extend_from_slice(&14u32.to_le_bytes());
+    let mut pos = cursor + 4;
+    for index in 0..14 {
+        let len = u32::from_le_bytes(snapshot[pos..pos + 4].try_into().unwrap()) as usize;
+        let slice = &snapshot[pos + 4..pos + 4 + len];
+        pos += 4 + len;
+        let slice = if index == 8 && slice.len() > 96 {
+            &slice[..96]
+        } else if index == 9 && slice.len() > 57 {
+            &slice[..57]
+        } else {
+            slice
+        };
+        out.extend_from_slice(&(slice.len() as u32).to_le_bytes());
+        out.extend_from_slice(slice);
+    }
+    out[..8].copy_from_slice(b"S9DEVS3\0");
+    out
+}
+
+#[test]
+fn device_state_snapshot_restores_legacy_s9devs3() {
+    let mut devices = Devices::new();
+    devices.console.push_input(b"legacy");
+    devices.vga.write(0x3C8, 0);
+    devices.vga.write(0x3C9, 0x3F);
+    devices.vga.write(0x3C9, 0);
+    devices.vga.write(0x3C9, 0);
+    devices.keyboard.push_scancode(0x1E);
+    assert!(devices.keyboard.push_mouse_state(5, -3, 0x01));
+    devices.vbe.xres = 640;
+    assert!(devices.virtio_gpu.set_scanout_size(640, 480));
+    devices.virtio_gpu.raise_config_event(0xF);
+    devices.virtio_tablet.push_event(3, 0, 1234);
+    let modern = devices.snapshot_state();
+    let legacy = legacy_s9devs3_from_s9devs4(&modern);
+
+    let mut restored = Devices::new();
+    restored.vbe.xres = 999;
+    restored.virtio_gpu.raise_config_event(0xF);
+    restored.virtio_keyboard.push_event(1, 30, 1);
+    restored.virtio_tablet.push_event(3, 0, 9);
+    assert!(restored.restore_state(&legacy));
+    assert_eq!(restored.console.pending_input(), 6);
+    assert!(restored.keyboard.has_scancode());
+    assert!(!restored.keyboard.mouse().has_data());
+    assert_eq!(restored.vga.palette_entry(0), [0, 0, 0]);
+    assert_eq!(restored.vbe.xres, 0);
+    assert_eq!(restored.virtio_gpu.events_read(), 0);
+    assert_eq!(restored.virtio_keyboard.pending_events(), 0);
+    assert_eq!(restored.virtio_tablet.pending_events(), 0);
+    assert_eq!(&restored.snapshot_state()[..8], b"S9DEVS4\0");
+}
+
+#[test]
+fn device_state_snapshot_rejects_forged_headers_without_panic() {
+    let mut devices = Devices::new();
+    let snapshot = devices.snapshot_state();
+    assert_eq!(&snapshot[..8], b"S9DEVS4\0");
+    assert!(!devices.restore_state(&[]));
+    assert!(!devices.restore_state(&snapshot[..snapshot.len() - 1]));
+    let mut bad_magic = snapshot.clone();
+    bad_magic[0] = b'X';
+    assert!(!devices.restore_state(&bad_magic));
+    let mut bad_disk_len = snapshot.clone();
+    bad_disk_len[9..13].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(!devices.restore_state(&bad_disk_len));
+
+    let disk_len = u32::from_le_bytes(snapshot[9..13].try_into().unwrap()) as usize;
+    let mut cursor = 13 + disk_len + 8 + 4 + 8;
+    let pfn_count = u32::from_le_bytes(snapshot[cursor..cursor + 4].try_into().unwrap()) as usize;
+    cursor += 4 + pfn_count * 4;
+    let mut bad_extra_count = snapshot.clone();
+    bad_extra_count[cursor..cursor + 4].copy_from_slice(&19u32.to_le_bytes());
+    assert!(!devices.restore_state(&bad_extra_count));
+    let first_slice_len = cursor + 4;
+    let mut bad_slice_len = snapshot.clone();
+    bad_slice_len[first_slice_len..first_slice_len + 4]
+        .copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(!devices.restore_state(&bad_slice_len));
 }
 
 /// Emulated guest MMIO write of 1, 2 or 4 bytes to a PCI BAR.

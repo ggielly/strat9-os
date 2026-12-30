@@ -99,6 +99,8 @@ const MOUSE_READ_DATA: u8 = 0xEB;
 
 /// Capacity of the host-visible output queue, in bytes.
 pub const OUTPUT_CAPACITY: usize = 64;
+/// Size of the fixed header of a serialised mouse state.
+const SNAPSHOT_HEADER_LEN: usize = 17;
 
 /// Decoded three-byte PS/2 mouse packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,6 +173,93 @@ impl Ps2Mouse {
     /// Number of movement packets dropped because the queue was full.
     pub const fn dropped_packets(&self) -> u64 {
         self.dropped_packets
+    }
+
+    /// Serialises the controller/mouse state and bounded output queue.
+    ///
+    /// Layout (17-byte header, then `output_len * 2` bytes): `config`,
+    /// `aux_enabled`, `reporting`, `awaiting_config`, `awaiting_aux`,
+    /// `aux_arg` presence + value, `output_len`, `aux_queued`,
+    /// `dropped_packets` (u64 LE), then one `(byte, aux)` pair per queued
+    /// byte.
+    pub fn snapshot_state(&self) -> alloc::vec::Vec<u8> {
+        let mut out = alloc::vec::Vec::with_capacity(SNAPSHOT_HEADER_LEN + self.output.len() * 2);
+        out.push(self.config);
+        out.push(u8::from(self.aux_enabled));
+        out.push(u8::from(self.reporting));
+        out.push(u8::from(self.awaiting_config));
+        out.push(u8::from(self.awaiting_aux));
+        out.push(u8::from(self.aux_arg.is_some()));
+        out.push(self.aux_arg.unwrap_or(0));
+        out.push(self.output.len() as u8);
+        out.push(self.aux_queued as u8);
+        out.extend_from_slice(&self.dropped_packets.to_le_bytes());
+        for entry in &self.output {
+            out.push(entry.byte);
+            out.push(u8::from(entry.aux));
+        }
+        out
+    }
+
+    /// Restores the state produced by [`Self::snapshot_state`].
+    ///
+    /// Rejects truncated blobs, forged lengths/booleans and queues above
+    /// [`OUTPUT_CAPACITY`] without mutating `self`.
+    pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
+        if bytes.len() < SNAPSHOT_HEADER_LEN {
+            return false;
+        }
+        let flags = &bytes[1..6];
+        if flags.iter().any(|&flag| flag > 1) {
+            return false;
+        }
+        let output_len = usize::from(bytes[7]);
+        let aux_queued = usize::from(bytes[8]);
+        if output_len > OUTPUT_CAPACITY || aux_queued > output_len {
+            return false;
+        }
+        if bytes.len() != SNAPSHOT_HEADER_LEN + output_len * 2 {
+            return false;
+        }
+        let mut entries = alloc::vec::Vec::with_capacity(output_len);
+        let mut aux_count = 0usize;
+        for index in 0..output_len {
+            let byte = bytes[SNAPSHOT_HEADER_LEN + index * 2];
+            let aux = bytes[SNAPSHOT_HEADER_LEN + index * 2 + 1];
+            if aux > 1 {
+                return false;
+            }
+            if aux == 1 {
+                aux_count += 1;
+            }
+            entries.push(OutputByte {
+                byte,
+                aux: aux == 1,
+            });
+        }
+        if aux_count != aux_queued {
+            return false;
+        }
+        let dropped_packets = u64::from_le_bytes(
+            bytes[9..17]
+                .try_into()
+                .unwrap_or([0; 8]),
+        );
+        self.config = bytes[0];
+        self.aux_enabled = bytes[1] != 0;
+        self.reporting = bytes[2] != 0;
+        self.awaiting_config = bytes[3] != 0;
+        self.awaiting_aux = bytes[4] != 0;
+        self.aux_arg = if bytes[5] != 0 {
+            Some(bytes[6])
+        } else {
+            None
+        };
+        self.output.clear();
+        self.output.extend(entries);
+        self.aux_queued = aux_queued;
+        self.dropped_packets = dropped_packets;
+        true
     }
 
     /// 8042 status register value.

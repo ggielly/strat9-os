@@ -272,11 +272,12 @@ en-tête partagé, JSON borné, statuts typés) ; parseurs testés sans panique.
 - ROM SeaVGABIOS **Bochs DISPI/VBE reconstruite et intégrée**
 (`seabios-vgabios-bochs-1.17.0.bin`, `CONFIG_VGA_BOCHS=y`, 39424 octets) ;
 le modèle VBE noyau cible `0x1CE/0x1CF`.
-- modes VGA planaires 16 couleurs / latches / piégeage `A0000` / `REP` non implémentés ; le VBE linéaire et le mode VGA 13h (linéaire 320×200×8 à `0xA0000`) sont câblés ; la palette DAC VGA est réelle (3C7/3C8/3C9/3C6) mais absente du snapshot S9DEVS3.
+- modes VGA planaires 16 couleurs / latches / piégeage `A0000` / `REP` non implémentés ; le VBE linéaire et le mode VGA 13h (linéaire 320×200×8 à `0xA0000`) sont câblés ; la palette DAC VGA est réelle (3C7/3C8/3C9/3C6) et sérialisée dans `S9DEVS4`.
 - bzImage / démarrage Linux direct non branché dans le daemon (modèles purs
 `bzimage`/`linuxboot` existants mais pas le chemin daemon).
-- snapshot `S9DEVS3` exclut VBE, souris PS/2, virtio-gpu et virtio-input
-(reset au restore ; `S9DEVS4` à définir).
+- snapshot `S9DEVS4` inclut VBE, souris PS/2, palette DAC VGA, virtio-gpu et
+virtio-input ; `S9DEVS3` reste lisible (sans ces champs, palette DAC remise à
+zéro et nouveaux modèles réinitialisés).
 - LFB suppose les offsets x/y nuls ; le 8 bpp indexé utilise la palette DAC VGA (pas de palette VBE dédiée) ;
 pas de test runtime QEMU/navigateur ; pointeur absolu navigateur activé
 seulement si le noyau/daemon annonce `ABSOLUTE` (tablette virtio prête après
@@ -300,12 +301,14 @@ overflow/plein écran → `FULL`, géométrie invalide, transition texte↔pixel
 pointeur, touches pressées.
 - `workspace/s9vm-tests/tests/s9vm_display_devices.rs` — 24 tests : VBE,
 souris PS/2, virtio-gpu, virtio-input.
-- `workspace/s9vm-tests/tests/s9vm_display_wiring.rs` — 3 tests : ports VBE
-routés via `handle_exit`, délégation souris AUX 8042, identités PCI GPU/INPUT.
+- `workspace/s9vm-tests/tests/s9vm_display_wiring.rs` — 4 tests : ports VBE
+routés via `handle_exit`, délégation souris AUX 8042, round-trip snapshot
+clavier/souris 8042, identités PCI GPU/INPUT.
 - `workspace/s9vm-tests/tests/s9vm_abi.rs` — 37 tests (dont version ABI 8,
 tailles structs display et constantes disque).
 - `workspace/s9vm-tests/tests/s9vm_virtio_blk.rs` — 28 tests (dont
-`resize_disk`/`write_disk_range`), `s9vm_emulate.rs` (round-trip S9DEVS3),
+`resize_disk`/`write_disk_range`), `s9vm_emulate.rs` (round-trip S9DEVS4,
+legacy S9DEVS3 et rejets),
 `s9vm_pci.rs` (50), `s9vm_keyfeed.rs` (8).
 - `workspace/components/s9vm-control/src/lib.rs` — 24 tests (display
 roundtrips/layouts/région).

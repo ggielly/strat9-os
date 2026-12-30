@@ -1107,6 +1107,179 @@ fn input_status_queue_is_completed_empty() {
     assert_eq!(harness.device.pending_events(), 0);
 }
 
+#[test]
+fn vbe_snapshot_roundtrips_and_rejects_bad_length_or_enable() {
+    let mut device = Vbe::default();
+    vbe_write(&mut device, index::XRES, 640);
+    vbe_write(&mut device, index::YRES, 480);
+    vbe_write(&mut device, index::BPP, 16);
+    vbe_write(&mut device, index::VIRT_WIDTH, 800);
+    vbe_write(&mut device, index::VIRT_HEIGHT, 600);
+    vbe_write(&mut device, index::X_OFFSET, 16);
+    vbe_write(&mut device, index::Y_OFFSET, 8);
+    vbe_write(&mut device, index::ENABLE, enable::ENABLED | enable::LFB);
+    let snapshot = device.snapshot_state();
+    assert_eq!(snapshot.len(), 18);
+    let mut restored = Vbe::default();
+    assert!(restored.restore_state(&snapshot));
+    assert_eq!(restored, device);
+    assert!(!restored.restore_state(&snapshot[..snapshot.len() - 1]));
+    let mut forged = snapshot.clone();
+    forged[16] = 0xFF;
+    assert!(!restored.restore_state(&forged));
+}
+
+#[test]
+fn ps2_mouse_snapshot_roundtrips_flags_and_output_queue() {
+    let mut mouse = Ps2Mouse::new();
+    mouse.write_command(0xA8);
+    mouse.write_command(0x60);
+    mouse.write_data(0x02);
+    mouse.write_command(0xD4);
+    mouse.write_data(0xF4);
+    assert!(mouse.push_state(5, -3, 0x01));
+    let snapshot = mouse.snapshot_state();
+    let mut restored = Ps2Mouse::new();
+    assert!(restored.restore_state(&snapshot));
+    assert_eq!(restored.snapshot_state(), snapshot);
+    assert_eq!(restored.config(), 0x02);
+    assert!(restored.aux_enabled());
+    assert!(restored.reporting());
+    assert_eq!(restored.pending_bytes(), mouse.pending_bytes());
+    assert_eq!(restored.irq_pending(), mouse.irq_pending());
+    assert!(restored.has_data());
+    assert!(!restored.restore_state(&snapshot[..snapshot.len() - 1]));
+    let mut forged_len = snapshot.clone();
+    forged_len[7] = 65;
+    assert!(!restored.restore_state(&forged_len));
+    let mut forged_aux = snapshot.clone();
+    let last = forged_aux.len() - 1;
+    forged_aux[last] = 2;
+    assert!(!restored.restore_state(&forged_aux));
+}
+
+#[test]
+fn gpu_snapshot_roundtrips_resources_pending_work_and_queues() {
+    let mut harness = GpuHarness::new();
+    assert!(harness.device.set_scanout_size(640, 480));
+    harness.device.raise_config_event(0x3);
+
+    let mut create = Vec::new();
+    push_u32(&mut create, 7);
+    push_u32(&mut create, virtio_gpu::FORMAT_B8G8R8A8_UNORM);
+    push_u32(&mut create, 64);
+    push_u32(&mut create, 48);
+    let (_, _, bytes) = harness.submit(
+        &gpu_command(cmd::RESOURCE_CREATE_2D, 0, 0, &create),
+        4096,
+    );
+    assert_eq!(response_type(&bytes), resp::OK_NODATA);
+
+    let mut attach = Vec::new();
+    push_u32(&mut attach, 7);
+    push_u32(&mut attach, 1);
+    push_u64(&mut attach, 0x1_0000);
+    push_u32(&mut attach, 64 * 48 * 4);
+    push_u32(&mut attach, 0);
+    let (_, _, bytes) = harness.submit(
+        &gpu_command(cmd::RESOURCE_ATTACH_BACKING, 0, 0, &attach),
+        4096,
+    );
+    assert_eq!(response_type(&bytes), resp::OK_NODATA);
+
+    let mut transfer = Vec::new();
+    gpu_rect(&mut transfer, 0, 0, 64, 48);
+    push_u64(&mut transfer, 0);
+    push_u32(&mut transfer, 7);
+    push_u32(&mut transfer, 0);
+    let (_, _, bytes) = harness.submit(
+        &gpu_command(cmd::TRANSFER_TO_HOST_2D, 0, 0, &transfer),
+        4096,
+    );
+    assert_eq!(response_type(&bytes), resp::OK_NODATA);
+
+    let mut flush = Vec::new();
+    push_u32(&mut flush, 7);
+    push_u32(&mut flush, 0);
+    gpu_rect(&mut flush, 1, 2, 10, 10);
+    let (_, _, bytes) = harness.submit(
+        &gpu_command(cmd::RESOURCE_FLUSH, 0, 0, &flush),
+        4096,
+    );
+    assert_eq!(response_type(&bytes), resp::OK_NODATA);
+
+    let mut set_scanout = Vec::new();
+    gpu_rect(&mut set_scanout, 0, 0, 64, 48);
+    push_u32(&mut set_scanout, 0);
+    push_u32(&mut set_scanout, 7);
+    let (_, _, bytes) = harness.submit(
+        &gpu_command(cmd::SET_SCANOUT, 0, 0, &set_scanout),
+        4096,
+    );
+    assert_eq!(response_type(&bytes), resp::OK_NODATA);
+
+    let snapshot = harness.device.snapshot_state();
+    let mut restored = VirtioGpu::new();
+    assert!(restored.restore_state(&snapshot));
+    assert_eq!(restored.snapshot_state(), snapshot);
+    assert_eq!(restored.scanout_size(), (640, 480));
+    assert_eq!(restored.scanout_resource(), Some(7));
+    assert_eq!(restored.resource_bytes(), 64 * 48 * 4);
+    assert_eq!(restored.resources().len(), 1);
+    assert_eq!(restored.resource(7).unwrap().backings.len(), 1);
+    assert_eq!(restored.pending_transfers().len(), 1);
+    assert_eq!(restored.pending_flushes().len(), 1);
+    assert!(restored.control_ready());
+    assert!(restored.cursor_ready());
+    assert_eq!(restored.events_read(), 0x3);
+
+    assert!(!restored.restore_state(&snapshot[..snapshot.len() - 1]));
+    assert!(!restored.restore_state(&[]));
+    let mut forged_count = snapshot.clone();
+    forged_count[123..127].copy_from_slice(&17u32.to_le_bytes());
+    assert!(!restored.restore_state(&forged_count));
+}
+
+#[test]
+fn input_snapshot_roundtrips_keyboard_and_tablet_events() {
+    let mut harness = InputHarness::new(VirtioInput::new_tablet());
+    harness
+        .device
+        .write(reg::CONFIG, u32::from(cfg::EV_BITS), &mut harness.memory);
+    harness
+        .device
+        .write(reg::CONFIG + 1, u32::from(virtio_input::EV_ABS), &mut harness.memory);
+    harness
+        .device
+        .push_event(virtio_input::EV_ABS, virtio_input::ABS_X, 1234);
+    harness
+        .device
+        .push_event(virtio_input::EV_KEY, virtio_input::BTN_LEFT, 1);
+    let snapshot = harness.device.snapshot_state();
+    let mut restored = VirtioInput::new_tablet();
+    assert!(restored.restore_state(&snapshot));
+    assert_eq!(restored.snapshot_state(), snapshot);
+    assert_eq!(restored.pending_events(), 2);
+    assert_eq!(restored.delivered_events(), harness.device.delivered_events());
+    assert_eq!(restored.status(), harness.device.status());
+    assert!(restored.event_queue_ready());
+    assert!(restored.status_queue_ready());
+    assert_eq!(restored.config_byte(0), cfg::EV_BITS);
+    assert!(!VirtioInput::new_keyboard().restore_state(&snapshot));
+    assert!(!restored.restore_state(&snapshot[..snapshot.len() - 1]));
+    assert!(!restored.restore_state(&[]));
+
+    let mut keyboard = InputHarness::new(VirtioInput::new_keyboard());
+    keyboard
+        .device
+        .push_event(virtio_input::EV_KEY, virtio_input::KEY_A, 1);
+    let snapshot = keyboard.device.snapshot_state();
+    let mut restored_keyboard = VirtioInput::new_keyboard();
+    assert!(restored_keyboard.restore_state(&snapshot));
+    assert_eq!(restored_keyboard.snapshot_state(), snapshot);
+    assert_eq!(restored_keyboard.pending_events(), 1);
+}
+
 // Keep unused import warning away for cfg/rect helper if trim changes.
 #[allow(dead_code)]
 fn _unused_marker() {}

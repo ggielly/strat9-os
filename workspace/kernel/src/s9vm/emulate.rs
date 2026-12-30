@@ -923,11 +923,16 @@ impl Devices {
     }
 
     /// Serialises the mutable device state (block disk, RNG generator, balloon
-    /// page set) into one opaque blob for snapshot/migration.
+    /// page set, legacy peripherals and display/input models) into one opaque
+    /// blob for snapshot/migration.
     ///
-    /// TODO(snapshot): the VBE registers, PS/2 mouse, virtio-gpu and both
-    /// virtio-input models are not in the S9DEVS3 blob; they restart empty on
-    /// restore. A S9DEVS4 format must add them before display/input migration.
+    /// `S9DEVS4` layout: magic `S9DEVS4\0` (8 bytes), block read-only byte,
+    /// disk length (u32 LE) + bytes, RNG state (u64/u32/u64), functioning
+    /// PFN count (u32) + PFNs (u32 each), extra slice count (u32, 18) then for
+    /// each slice a length-prefixed byte string: console, net, vsock, hpet,
+    /// rtc, pic, pit, uart, vga (866-byte extended state), keyboard (57-byte
+    /// prefix + mouse), fdc, fw_cfg, ioapic, pci, vbe, virtio-gpu,
+    /// virtio-keyboard, virtio-tablet.
     pub fn snapshot_state(&self) -> Vec<u8> {
         let disk = self.blk.disk();
         let (rng_state, rng_completed, rng_bytes) = self.rng.snapshot_state();
@@ -947,13 +952,17 @@ impl Devices {
             self.fw_cfg.snapshot_state(),
             self.ioapic.snapshot_state(),
             self.pci.snapshot_state(),
+            self.vbe.snapshot_state(),
+            self.virtio_gpu.snapshot_state(),
+            self.virtio_keyboard.snapshot_state(),
+            self.virtio_tablet.snapshot_state(),
         ];
-        let mut capacity = 28 + disk.len() + pfns.len() * 4 + 4;
+        let mut capacity = 8 + 1 + 4 + disk.len() + 8 + 4 + 8 + 4 + pfns.len() * 4 + 4;
         for extra in &extras {
             capacity += 4 + extra.len();
         }
         let mut out = Vec::with_capacity(capacity);
-        out.extend_from_slice(b"S9DEVS3\0");
+        out.extend_from_slice(b"S9DEVS4\0");
         out.push(u8::from(self.blk.read_only()));
         out.extend_from_slice(&(disk.len() as u32).to_le_bytes());
         out.extend_from_slice(disk);
@@ -973,10 +982,22 @@ impl Devices {
     }
 
     /// Restores a blob produced by [`Self::snapshot_state`].
+    ///
+    /// Accepts `S9DEVS4` (18 extra slices) and the legacy `S9DEVS3` format
+    /// (14 slices, no VBE/mouse/virtio-gpu/virtio-input and a zero DAC
+    /// palette): a legacy blob restores the legacy devices and resets the
+    /// newer display/input models to their defaults.
     pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
-        if bytes.len() < 8 + 1 + 4 || &bytes[..8] != b"S9DEVS3\0" {
+        if bytes.len() < 8 + 1 + 4 {
             return false;
         }
+        let (legacy, expected_extras) = if &bytes[..8] == b"S9DEVS4\0" {
+            (false, 18usize)
+        } else if &bytes[..8] == b"S9DEVS3\0" {
+            (true, 14usize)
+        } else {
+            return false;
+        };
         let read_only = bytes[8] != 0;
         let disk_len = u32::from_le_bytes(bytes[9..13].try_into().unwrap_or([0; 4])) as usize;
         let mut cursor = 13usize;
@@ -1018,11 +1039,11 @@ impl Devices {
         let extra_count =
             u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
         cursor += 4;
-        if extra_count != 14 {
+        if extra_count != expected_extras {
             return false;
         }
-        let mut slices: [&[u8]; 14] = [&[]; 14];
-        for slot in &mut slices {
+        let mut slices: [&[u8]; 18] = [&[]; 18];
+        for slot in slices.iter_mut().take(expected_extras) {
             if cursor + 4 > bytes.len() {
                 return false;
             }
@@ -1055,6 +1076,18 @@ impl Devices {
             || !self.fw_cfg.restore_state(slices[11])
             || !self.ioapic.restore_state(slices[12])
             || !self.pci.restore_state(slices[13])
+        {
+            return false;
+        }
+        if legacy {
+            self.vbe = Vbe::new();
+            self.virtio_gpu = VirtioGpu::new();
+            self.virtio_keyboard = VirtioInput::new_keyboard();
+            self.virtio_tablet = VirtioInput::new_tablet();
+        } else if !self.vbe.restore_state(slices[14])
+            || !self.virtio_gpu.restore_state(slices[15])
+            || !self.virtio_keyboard.restore_state(slices[16])
+            || !self.virtio_tablet.restore_state(slices[17])
         {
             return false;
         }
