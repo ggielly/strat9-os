@@ -3,6 +3,8 @@
 //! Keep this module file-backed: `#[path]` inside an inline `mod kernel {}`
 //! is resolved relative to `tests/kernel/`, not relative to this test crate.
 
+#[path = "../../../kernel/src/s9vm/state.rs"]
+pub mod state;
 #[path = "../../../kernel/src/s9vm/virtio.rs"]
 pub mod virtio;
 #[path = "../../../kernel/src/s9vm/virtio_balloon.rs"]

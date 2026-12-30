@@ -46,6 +46,8 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{fence, Ordering};
 
+use super::state::{StateError, StateIo};
+
 /// Size of one descriptor in the table.
 pub const DESCRIPTOR_SIZE: u64 = 16;
 /// Descriptor flag: the chain continues in `next`.
@@ -242,6 +244,139 @@ impl DeviceFeatures {
     pub const fn version_1(&self) -> bool {
         self.negotiated & VERSION_1_MASK != 0
     }
+
+    /// Rebuilds negotiation state after validating its invariants.
+    pub fn from_parts(
+        device: u64,
+        driver: u64,
+        negotiated: u64,
+    ) -> Result<Self, StateError> {
+        if negotiated & !(driver & device) != 0 {
+            return Err(StateError::InvalidValue);
+        }
+        if negotiated != 0 && negotiated & VERSION_1_MASK == 0 {
+            return Err(StateError::InvalidValue);
+        }
+        Ok(Self {
+            device,
+            driver,
+            negotiated,
+        })
+    }
+
+    pub fn write_state(&self, io: &mut StateIo<'_>) -> Result<(), StateError> {
+        io.write_u64(self.device)?;
+        io.write_u64(self.driver)?;
+        io.write_u64(self.negotiated)
+    }
+
+    pub fn read_state(io: &mut StateIo<'_>, expected_device: u64) -> Result<Self, StateError> {
+        let device = io.read_u64()?;
+        let driver = io.read_u64()?;
+        let negotiated = io.read_u64()?;
+        if device != expected_device {
+            return Err(StateError::InvalidValue);
+        }
+        Self::from_parts(device, driver, negotiated)
+    }
+}
+
+/// Validates a saved device-status word.
+pub fn validate_status(status: u32) -> Result<(), StateError> {
+    if status & !STATUS_KNOWN != 0 {
+        return Err(StateError::InvalidValue);
+    }
+    if status & status::DRIVER_OK != 0
+        && status & (status::FEATURES_OK | status::FAILED) == 0
+    {
+        return Err(StateError::InvalidValue);
+    }
+    Ok(())
+}
+
+/// Validates a saved interrupt-status word.
+pub fn validate_interrupt_status(status: u32) -> Result<(), StateError> {
+    if status & !3 != 0 {
+        return Err(StateError::InvalidValue);
+    }
+    Ok(())
+}
+
+/// Validates a saved feature/queue selector (0 or 1).
+pub fn validate_select(select: u32) -> Result<(), StateError> {
+    if select > 1 {
+        return Err(StateError::InvalidValue);
+    }
+    Ok(())
+}
+
+/// Serialises a saved queue configuration.
+pub fn write_queue_state(io: &mut StateIo<'_>, queue: &QueueState) -> Result<(), StateError> {
+    io.write_u16(queue.num)?;
+    io.write_u64(queue.desc)?;
+    io.write_u64(queue.avail)?;
+    io.write_u64(queue.used)?;
+    io.write_bool(queue.ready)
+}
+
+/// Decodes and validates a saved queue configuration.
+pub fn read_queue_state(io: &mut StateIo<'_>, max_num: u16) -> Result<QueueState, StateError> {
+    let queue = QueueState {
+        num: io.read_u16()?,
+        desc: io.read_u64()?,
+        avail: io.read_u64()?,
+        used: io.read_u64()?,
+        ready: io.read_bool()?,
+    };
+    if queue.num != 0
+        && (queue.num > max_num || queue.num > MAX_QUEUE_SIZE || !queue.num.is_power_of_two())
+    {
+        return Err(StateError::InvalidValue);
+    }
+    if queue.ready {
+        SplitQueue::new(queue.num, queue.desc, queue.avail, queue.used)
+            .map_err(|_| StateError::InvalidValue)?;
+    }
+    Ok(queue)
+}
+
+/// Serialises an optional split-queue view.
+pub fn write_split_queue(
+    io: &mut StateIo<'_>,
+    queue: &Option<SplitQueue>,
+) -> Result<(), StateError> {
+    io.write_bool(queue.is_some())?;
+    if let Some(queue) = queue {
+        io.write_u16(queue.size)?;
+        io.write_u64(queue.desc)?;
+        io.write_u64(queue.avail)?;
+        io.write_u64(queue.used)?;
+        io.write_u16(queue.last_avail)?;
+        io.write_u16(queue.last_used)?;
+    }
+    Ok(())
+}
+
+/// Decodes and validates an optional split-queue view.
+pub fn read_split_queue(
+    io: &mut StateIo<'_>,
+    max_num: u16,
+) -> Result<Option<SplitQueue>, StateError> {
+    if !io.read_bool()? {
+        return Ok(None);
+    }
+    let size = io.read_u16()?;
+    let desc = io.read_u64()?;
+    let avail = io.read_u64()?;
+    let used = io.read_u64()?;
+    let last_avail = io.read_u16()?;
+    let last_used = io.read_u16()?;
+    if size > max_num {
+        return Err(StateError::InvalidValue);
+    }
+    SplitQueue::from_state(size, desc, avail, used, last_avail, last_used)
+        .map(Some)
+        .map_err(|_| StateError::InvalidValue)
 }
 
 /// One 32-bit half of a 64-bit feature mask.
@@ -464,9 +599,44 @@ impl SplitQueue {
         })
     }
 
+    /// Rebuilds a saved queue and checks that the three rings do not overlap.
+    pub fn from_state(
+        size: u16,
+        desc: u64,
+        avail: u64,
+        used: u64,
+        last_avail: u16,
+        last_used: u16,
+    ) -> Result<Self, QueueError> {
+        let mut queue = Self::new(size, desc, avail, used)?;
+        let count = u64::from(size);
+        let desc_end = desc + count * DESCRIPTOR_SIZE;
+        let avail_end = avail + 4 + count * 2;
+        let used_end = used + 4 + count * 8;
+        if desc < avail_end && avail < desc_end
+            || desc < used_end && used < desc_end
+            || avail < used_end && used < avail_end
+        {
+            return Err(QueueError::BadAddress);
+        }
+        queue.last_avail = last_avail;
+        queue.last_used = last_used;
+        Ok(queue)
+    }
+
     /// Queue size (number of descriptors).
     pub const fn size(self) -> u16 {
         self.size
+    }
+
+    /// Last available-ring index consumed by the device.
+    pub const fn last_avail(self) -> u16 {
+        self.last_avail
+    }
+
+    /// Last used-ring index published by the device.
+    pub const fn last_used(self) -> u16 {
+        self.last_used
     }
 
     /// Guest-physical address of descriptor `index`.

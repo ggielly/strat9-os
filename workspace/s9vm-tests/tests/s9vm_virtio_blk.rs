@@ -2,6 +2,8 @@
 
 extern crate alloc;
 
+#[path = "../../kernel/src/s9vm/state.rs"]
+mod state;
 #[path = "../../kernel/src/s9vm/virtio.rs"]
 mod virtio;
 #[path = "../../kernel/src/s9vm/virtio_blk.rs"]

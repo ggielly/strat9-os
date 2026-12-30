@@ -2,6 +2,8 @@
 
 extern crate alloc;
 
+#[path = "../../kernel/src/s9vm/state.rs"]
+mod state;
 #[path = "../../kernel/src/s9vm/virtio.rs"]
 mod virtio;
 
@@ -574,6 +576,171 @@ fn push_used_validates_the_whole_used_entry_before_writing() {
     memory.write_u16(MEMORY_SIZE as u64 - 2, 0xAAAA);
     assert_eq!(queue.push_used(&mut memory, 0, 1), Err(QueueError::Memory));
     assert_eq!(memory.read_u16(MEMORY_SIZE as u64 - 2), Some(0xAAAA));
+}
+
+#[test]
+fn device_features_state_checks_negotiated_invariants() {
+    let v1 = 1u64 << 32;
+    assert!(DeviceFeatures::from_parts(v1 | 3, v1 | 3, v1 | 3).is_ok());
+    assert!(DeviceFeatures::from_parts(v1 | 3, v1 | 1, v1 | 1).is_ok());
+    assert_eq!(
+        DeviceFeatures::from_parts(v1 | 3, v1 | 1, v1 | 2),
+        Err(state::StateError::InvalidValue)
+    );
+    assert!(DeviceFeatures::from_parts(v1 | 3, v1 | 7, v1 | 3).is_ok());
+    assert!(DeviceFeatures::from_parts(v1 | 3, v1 | 3, v1 | 2).is_ok());
+    assert_eq!(
+        DeviceFeatures::from_parts(v1 | 3, v1 | 3, 3),
+        Err(state::StateError::InvalidValue)
+    );
+    assert_eq!(
+        DeviceFeatures::from_parts(v1 | 3, 3, 3),
+        Err(state::StateError::InvalidValue)
+    );
+    assert!(DeviceFeatures::from_parts(
+        1u64 << 32 | 1,
+        1u64 << 32 | 1,
+        1u64 << 32
+    )
+    .is_ok());
+    let mut io = state::StateIo::writer(24);
+    let features = DeviceFeatures::from_parts(1u64 << 32 | 0x20, 1u64 << 32 | 0x20, 1u64 << 32)
+        .expect("valid");
+    features.write_state(&mut io).unwrap();
+    let bytes = io.finish();
+    let mut reader = state::StateIo::reader(&bytes);
+    let decoded = DeviceFeatures::read_state(&mut reader, 1u64 << 32 | 0x20).unwrap();
+    assert_eq!(decoded, features);
+    assert_eq!(
+        DeviceFeatures::read_state(&mut state::StateIo::reader(&bytes), 0),
+        Err(state::StateError::InvalidValue)
+    );
+}
+
+fn encoded_queue(
+    num: u16,
+    desc: u64,
+    avail: u64,
+    used: u64,
+    ready: bool,
+) -> Vec<u8> {
+    let mut io = state::StateIo::writer(32);
+    io.write_u16(num).unwrap();
+    io.write_u64(desc).unwrap();
+    io.write_u64(avail).unwrap();
+    io.write_u64(used).unwrap();
+    io.write_bool(ready).unwrap();
+    io.finish()
+}
+
+#[test]
+fn queue_state_decoder_rejects_forged_configurations() {
+    let good = encoded_queue(8, 0x1000, 0x2000, 0x3000, true);
+    let mut io = state::StateIo::reader(&good);
+    let queue = virtio::read_queue_state(&mut io, 256).expect("valid queue");
+    assert_eq!(queue.num, 8);
+    assert!(queue.ready);
+
+    let bad_size = encoded_queue(3, 0x1000, 0x2000, 0x3000, false);
+    assert_eq!(
+        virtio::read_queue_state(&mut state::StateIo::reader(&bad_size), 256),
+        Err(state::StateError::InvalidValue)
+    );
+    let zero_ready = encoded_queue(0, 0, 0, 0, true);
+    assert_eq!(
+        virtio::read_queue_state(&mut state::StateIo::reader(&zero_ready), 256),
+        Err(state::StateError::InvalidValue)
+    );
+    let too_big = encoded_queue(512, 0x1000, 0x2000, 0x3000, false);
+    assert_eq!(
+        virtio::read_queue_state(&mut state::StateIo::reader(&too_big), 256),
+        Err(state::StateError::InvalidValue)
+    );
+    let unaligned = encoded_queue(8, 0x1001, 0x2000, 0x3000, true);
+    assert_eq!(
+        virtio::read_queue_state(&mut state::StateIo::reader(&unaligned), 256),
+        Err(state::StateError::InvalidValue)
+    );
+    let unconfigured = encoded_queue(0, 0, 0, 0, false);
+    assert!(
+        virtio::read_queue_state(&mut state::StateIo::reader(&unconfigured), 256).is_ok()
+    );
+}
+
+fn encoded_split(
+    present: bool,
+    size: u16,
+    desc: u64,
+    avail: u64,
+    used: u64,
+    last_avail: u16,
+    last_used: u16,
+) -> Vec<u8> {
+    let mut io = state::StateIo::writer(48);
+    io.write_bool(present).unwrap();
+    if present {
+        io.write_u16(size).unwrap();
+        io.write_u64(desc).unwrap();
+        io.write_u64(avail).unwrap();
+        io.write_u64(used).unwrap();
+        io.write_u16(last_avail).unwrap();
+        io.write_u16(last_used).unwrap();
+    }
+    io.finish()
+}
+
+#[test]
+fn split_queue_decoder_validates_geometry_and_roundtrips() {
+    let good = encoded_split(true, 8, 0x1000, 0x2000, 0x3000, 0x1234, 0xFFFF);
+    let queue = virtio::read_split_queue(&mut state::StateIo::reader(&good), 256)
+        .expect("valid split queue")
+        .expect("present");
+    assert_eq!(queue.size(), 8);
+    assert_eq!(queue.last_avail(), 0x1234);
+    assert_eq!(queue.last_used(), 0xFFFF);
+    let mut io = state::StateIo::writer(48);
+    virtio::write_split_queue(&mut io, &Some(queue)).unwrap();
+    assert_eq!(io.finish(), good);
+    let absent = encoded_split(false, 0, 0, 0, 0, 0, 0);
+    assert_eq!(
+        virtio::read_split_queue(&mut state::StateIo::reader(&absent), 256),
+        Ok(None)
+    );
+
+    let bad_size = encoded_split(true, 6, 0x1000, 0x2000, 0x3000, 0, 0);
+    assert_eq!(
+        virtio::read_split_queue(&mut state::StateIo::reader(&bad_size), 256),
+        Err(state::StateError::InvalidValue)
+    );
+    let too_big = encoded_split(true, 512, 0x1000, 0x2000, 0x3000, 0, 0);
+    assert_eq!(
+        virtio::read_split_queue(&mut state::StateIo::reader(&too_big), 256),
+        Err(state::StateError::InvalidValue)
+    );
+    let bad_align = encoded_split(true, 8, 0x1008, 0x2000, 0x3000, 0, 0);
+    assert_eq!(
+        virtio::read_split_queue(&mut state::StateIo::reader(&bad_align), 256),
+        Err(state::StateError::InvalidValue)
+    );
+    let overlap = encoded_split(true, 8, 0x1000, 0x2000, 0x2000, 0, 0);
+    assert_eq!(
+        virtio::read_split_queue(&mut state::StateIo::reader(&overlap), 256),
+        Err(state::StateError::InvalidValue)
+    );
+    let overlap_desc = encoded_split(true, 8, 0x1000, 0x1000, 0x3000, 0, 0);
+    assert_eq!(
+        virtio::read_split_queue(&mut state::StateIo::reader(&overlap_desc), 256),
+        Err(state::StateError::InvalidValue)
+    );
+    let overflow = encoded_split(true, 8, u64::MAX - 16, 0x2000, 0x3000, 0, 0);
+    assert_eq!(
+        virtio::read_split_queue(&mut state::StateIo::reader(&overflow), 256),
+        Err(state::StateError::InvalidValue)
+    );
+    assert_eq!(
+        SplitQueue::from_state(8, 0x1000, 0x2000, 0x2000, 0, 0),
+        Err(QueueError::BadAddress)
+    );
 }
 
 #[test]
