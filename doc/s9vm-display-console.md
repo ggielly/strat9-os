@@ -4,7 +4,10 @@
 > Date de relevé : 2026-12-30.
 > **Portée v1 : OS x86 16/32 bits démarrant en BIOS, texte VGA puis VBE.**
 > **Hors portée v1 : Windows, UEFI, OVMF.** Le pointeur absolu, virtio-input et
-> virtio-gpu visent Linux en phase 4.
+> virtio-gpu visent Linux en phase 4. Le pointeur absolu navigateur est activé
+> dès que la capacité `VMM_DISPLAY_FLAG_ABSOLUTE` est annoncée (tablette
+> virtio-input prête après initialisation du pilote invité) ; sinon la console
+> garde le pointeur relatif avec pointer lock (OS legacy DS/BIOS).
 > **Dépendance externe :** la phase 0 (démarrage piloté par le daemon, `HLT`
 > bloquant, corrections VGA) est développée sur une autre branche et n'est pas
 > incluse ici. **Sans elle, l'affichage runtime n'est pas encore exploitable de
@@ -34,7 +37,8 @@ s9vm-webadmin — route WS GET /api/vms/<id>/display/ws
 │ WebSocket : JSON de contrôle + frames binaires
 ▼
 dashboard.html — canvas ESX (texte CP437 8×16 / pixels XRGB8888),
-clavier PS/2 scancodes set 1, souris relative avec pointer lock
+clavier PS/2 scancodes set 1, souris relative pointer lock ou absolue selon
+la capacité `ABSOLUTE` annoncée
 ```
 
 La console série existante (`/api/vms/<id>/console/ws` et le panneau texte)
@@ -54,6 +58,7 @@ x: i32, y: i32, data: i32`.
 - Constantes : `VMM_DISPLAY_MODE_OFF/TEXT/PIXELS = 0/1/2`,
 `VMM_DISPLAY_FORMAT_TEXT_CELLS/XRGB8888 = 0/1`,
 `VMM_DISPLAY_FLAG_CURSOR = 1<<0`, `VMM_DISPLAY_FLAG_FULL = 1<<1`,
+`VMM_DISPLAY_FLAG_ABSOLUTE = 1<<2` (dynamique : tablette virtio prête),
 `VMM_DISPLAY_MAX_RECTS = 16`, `VMM_DISPLAY_MAX_READ = 64 Kio`,
 `VMM_DISPLAY_INPUT_KEY/POINTER/RELEASE_ALL = 0/1/2`.
 - Disque : `VMM_DISK_MAX_BYTES = 16 Mio` (limite `SYS_VMM_LOAD_DISK` 593),
@@ -114,7 +119,9 @@ dernier pointeur en attente, le reste est abandonné.
 - `map_display_lfb` mappe `LFB_BASE` sur `MAX_LFB_BYTES` en lecture/écriture
 (idempotent, refuse `Busy` pendant un run) ; le daemon mappe la même plage
 via `SYS_VMM_MAP_MEM` avant `START`.
-- `display_info` synchronise puis renvoie le snapshot et draine les dirty rects.
+- `display_info` synchronise puis renvoie le snapshot et draine les dirty rects ;
+ajoute `VMM_DISPLAY_FLAG_ABSOLUTE` si `virtio_tablet.ready()` (DRIVER_OK du
+pilote invité).
 - `display_read` exige `seq` courant (sinon `VmError::Busy` → `EAGAIN`) ;
 en texte copie les cellules ; en pixels décode la LFB guest (`stride`-aware,
 32/24/16/15 bpp) vers XRGB8888 ligne par ligne, `offset` en octets accepté au
@@ -190,13 +197,17 @@ limiteur d'échecs avec le REST/console). Un seul slot WS graphique global
 réservé sur les 4 clients simultanés.
 - `display_proto.rs` : codec local des messages ci-dessus, parsing borné du
 JSON client (`{"type":"key","code":N,"down":bool}`,
-`{"type":"pointer","dx":N,"dy":N,"buttons":N}`, `{"type":"release"}` ; champs
-inconnus refusés, ≤ 8 champs).
+`{"type":"pointer","dx":N,"dy":N,"buttons":N}`,
+`{"type":"pointer","abs":true,"x":N,"y":N,"buttons":N}` (x/y clampés
+0..=65535), `{"type":"release"}` ; champs inconnus refusés, ≤ 9 champs).
 - `display_session.rs` : boucle coopérative (~50 ms). En texte : `DISPLAY_INFO`
 puis `DISPLAY_READ` par rectangles (≤ 4000 o), vérifie que `seq` n'a pas
-changé avant d'émettre. En pixels : `DISPLAY_OPEN`, mappe la région en lecture
-seule, `DISPLAY_SYNC`, vérifie l'en-tête partagé (`seq`, géométrie), chunks de
-64 Kio, RLE PackBits seulement si strictement plus court sinon `raw`. Inputs :
+changé avant d'émettre ; le JSON `info` inclut `absolute` et est renvoyé quand
+la géométrie ou ce drapeau change. En pixels : `DISPLAY_OPEN`, mappe la région
+en lecture seule, `DISPLAY_SYNC`, relit l'en-tête partagé à chaque sync
+(`seq`, géométrie, `flags` dont `ABSOLUTE`), renvoie `info` si le drapeau
+change, chunks de 64 Kio, RLE PackBits seulement si strictement plus court
+sinon `raw`. Inputs :
 file d'attente ≤ 4×60 événements, lots de 60 max, `release_all` au drop,
 fermeture 1008 si backlog input dépassé.
 - `rle.rs` : PackBits (0..=127 littéral n+1 octets, 129..=255 répétition
@@ -206,10 +217,14 @@ fermeture 1008 si backlog input dépassé.
 JSON invalide ferme la WS (1007/1008).
 - `assets/dashboard.html` : onglet console graphique canvas, CP437 8×16 avec
 palette VGA et curseur clignotant (530 ms), pixels XRGB8888, `fit`/plein
-écran, reconnexion backoff. Clavier `KEY_SCANCODES` (set 1) ; souris pointer
-lock relative (`movementX/Y`, `e.buttons`), `Escape`/perte de focus →
-`release` ; pas de molette ni tablette absolue dans l'UI (le WS envoie du
-relatif). `node --check` OK.
+écran, reconnexion backoff. Clavier `KEY_SCANCODES` (set 1) inchangé. Souris :
+si `info.absolute` est faux, pointer lock relatif inchangé (`movementX/Y`,
+`e.buttons`) ; s'il est vrai, pas de pointer lock, `pointermove/down/up` dans
+le canvas convertis en coordonnées 0..65535 relatives à la zone image
+réellement dessinée (échelle/letterbox du canvas), envoi
+`{"type":"pointer","abs":true,"x":N,"y":N,"buttons":mask}` (masque 0..7),
+`pointerleave` renvoie `buttons=0` ; `Escape`/perte de focus → `release`.
+Pas de molette UI. `node --check` OK.
 
 ## 3. Entrées clavier / souris
 
@@ -217,8 +232,10 @@ relatif). `node --check` OK.
 - `KEY (0)` : `flags bit0 = 1` appui, `code` = scancode PS/2 set 1.
 - `POINTER (1)` : `flags bit0` absolu, `bit1` gauche, `bit2` droit,
 `bit3` milieu, `bit4` molette ; `x/y` coordonnées (absolu) ou deltas signés
-(relatif) ; `data` molette. Le webadmin envoie du **relatif** (`bit0=0`) avec
-gauche/droit/milieu depuis `e.buttons` et `data=0`.
+(relatif) ; `data` molette. Le webadmin envoie de l'**absolu** (`bit0=1`,
+`x/y` 0..=65535) quand le JSON `info` annonce `absolute:true` (tablette prête),
+sinon du **relatif** (`bit0=0`, `x/y` = `dx/dy`) avec gauche/droit/milieu
+depuis `e.buttons` et `data=0`.
 - `RELEASE_ALL (2)` : `flags=0`, libère tout.
 - Acheminement (au RUN suivant) : clavier → `virtio_keyboard` si prêt sinon
 PS/2 8042 ; pointeur absolu → `virtio_tablet` si prêt sinon mouvement ignoré
@@ -261,8 +278,10 @@ le modèle VBE noyau cible `0x1CE/0x1CF`.
 - snapshot `S9DEVS3` exclut VBE, souris PS/2, virtio-gpu et virtio-input
 (reset au restore ; `S9DEVS4` à définir).
 - LFB suppose les offsets x/y nuls ; le 8 bpp indexé utilise la palette DAC VGA (pas de palette VBE dédiée) ;
-pas de test runtime QEMU/navigateur ; pointeur absolu navigateur non activé
-(WS envoie du relatif pointer lock).
+pas de test runtime QEMU/navigateur ; pointeur absolu navigateur activé
+seulement si le noyau/daemon annonce `ABSOLUTE` (tablette virtio prête après
+initialisation du pilote invité Linux), sinon pointeur relatif pointer lock
+(OS legacy DS/BIOS).
 - pas d'audio, pas de glyphes hors CP437, pas de curseur matériel en pixels,
 pas de molette UI, bascule texte↔pixels non prouvée en runtime, phase 0
 externe indispensable.

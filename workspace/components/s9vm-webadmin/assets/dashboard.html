@@ -465,7 +465,7 @@ main{padding:16px}
 <canvas id="display-canvas" tabindex="0" aria-label="Virtual machine graphical display"></canvas>
 <div id="display-overlay" class="display-overlay" hidden>VM not running / no display</div>
 </div>
-<p class="display-note muted">v1 targets x86 16/32-bit BIOS guests (text mode then VBE pixels). Windows, UEFI/OVMF and virtio-input are out of scope for v1; absolute pointers arrive with the Linux guest in phase 4. Click the canvas for keyboard and relative mouse capture; press Escape to release the mouse.</p>
+<p class="display-note muted">v1 targets x86 16/32-bit BIOS guests (text mode then VBE pixels). Windows, UEFI/OVMF are out of scope. Absolute pointer is used when the guest announces the capability (virtio tablet ready, Linux phase 4); otherwise the mouse is relative with pointer lock. Click the canvas for keyboard; press Escape to release a relative mouse.</p>
 </div>
 
 <div id="console-serial-panel" hidden>
@@ -526,6 +526,7 @@ let displayPendingBin = null, displayTextBuf = null, displayTextCols = 0, displa
 let displayTextCanvas = null, displayPixelCanvas = null;
 let displayPixelChunks = new Map();
 let displayCursorCol = 0, displayCursorRow = 0, displayCursorVisible = false, displayCursorOn = true;
+let displayAbsolute = false, displayAbsLastX = 32768, displayAbsLastY = 32768;
 
 function el(tag, text, attrs) {
   const e = document.createElement(tag);
@@ -1232,6 +1233,7 @@ function disconnectDisplay(intentional) {
   displayPixelChunks.clear();
   displayMode = 'off';
   displayInfo = null;
+  displayAbsolute = false;
   setDisplayStatus('disconnected');
 }
 function scheduleDisplayReconnect() {
@@ -1314,6 +1316,10 @@ function handleDisplayTextMessage(data) {
     case 'info':
       displayInfo = msg;
       displayMode = msg.mode;
+      displayAbsolute = !!msg.absolute;
+      if (displayAbsolute && document.pointerLockElement && document.exitPointerLock) {
+        try { document.exitPointerLock(); } catch (e) {}
+      }
       setDisplayStatus(displayMode === 'off' ? 'no display' : 'connected');
       setDisplayResolution(`${msg.width}×${msg.height}${displayMode === 'text' ? ' text' : displayMode === 'pixels' ? ' px' : ''}`);
       displayPixelChunks.clear();
@@ -1529,11 +1535,54 @@ $('display-reconnect').onclick = () => {
 $('console-sub-graphical').onclick = () => switchConsoleView('graphical');
 $('console-sub-serial').onclick = () => switchConsoleView('serial');
 const displayCanvas = $('display-canvas');
+function displayAbsolutePoint(e) {
+  const canvas = $('display-canvas');
+  if (!canvas) return null;
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width < 1 || rect.height < 1 || canvas.width < 1 || canvas.height < 1) return null;
+  const src = displayMode === 'text' ? displayTextCanvas : displayMode === 'pixels' ? displayPixelCanvas : null;
+  const tw = src && src.width > 0 ? src.width : canvas.width;
+  const th = src && src.height > 0 ? src.height : canvas.height;
+  const scale = Math.min(canvas.width / tw, canvas.height / th);
+  if (!(scale > 0)) return null;
+  const dw = tw * scale, dh = th * scale;
+  const dx = (canvas.width - dw) / 2, dy = (canvas.height - dh) / 2;
+  const px = (e.clientX - rect.left) * (canvas.width / rect.width);
+  const py = (e.clientY - rect.top) * (canvas.height / rect.height);
+  const nx = Math.min(1, Math.max(0, (px - dx) / dw));
+  const ny = Math.min(1, Math.max(0, (py - dy) / dh));
+  return {x: Math.round(nx * 65535), y: Math.round(ny * 65535)};
+}
+function sendAbsolutePointer(e, buttons) {
+  const pt = displayAbsolutePoint(e);
+  if (!pt) return;
+  displayAbsLastX = pt.x; displayAbsLastY = pt.y;
+  sendDisplayJson({type: 'pointer', abs: true, x: pt.x, y: pt.y, buttons: (buttons | 0) & 7});
+}
 displayCanvas.onclick = () => {
   displayCanvas.focus();
-  if (graphicalConsoleActive() && displayWsOpen() && document.pointerLockElement !== displayCanvas && displayCanvas.requestPointerLock) {
+  if (!displayAbsolute && graphicalConsoleActive() && displayWsOpen() && document.pointerLockElement !== displayCanvas && displayCanvas.requestPointerLock) {
     try { displayCanvas.requestPointerLock(); } catch (e) {}
   }
+};
+displayCanvas.onpointerdown = e => {
+  if (!displayAbsolute || !graphicalConsoleActive() || !displayWsOpen()) return;
+  e.preventDefault();
+  displayCanvas.focus();
+  sendAbsolutePointer(e, e.buttons);
+};
+displayCanvas.onpointerup = e => {
+  if (!displayAbsolute || !graphicalConsoleActive() || !displayWsOpen()) return;
+  e.preventDefault();
+  sendAbsolutePointer(e, e.buttons);
+};
+displayCanvas.onpointermove = e => {
+  if (!displayAbsolute || !graphicalConsoleActive() || !displayWsOpen()) return;
+  sendAbsolutePointer(e, e.buttons);
+};
+displayCanvas.onpointerleave = () => {
+  if (!displayAbsolute || !displayWsOpen()) return;
+  sendDisplayJson({type: 'pointer', abs: true, x: displayAbsLastX, y: displayAbsLastY, buttons: 0});
 };
 displayCanvas.oncontextmenu = e => e.preventDefault();
 document.addEventListener('mousemove', e => {

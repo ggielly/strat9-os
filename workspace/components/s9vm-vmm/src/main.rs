@@ -237,7 +237,8 @@ use strat9_abi::vmm::{
 };
 use s9vm_control::{
     DisplayRect, DisplayRegionHeader, DecodeError, Header, Request, Response, VmEntry, VmList,
-    DISPLAY_EVENT_LEN, DISPLAY_FLAG_CURSOR, DISPLAY_FLAG_FULL, DISPLAY_MAX_HEIGHT,
+    DISPLAY_EVENT_LEN, DISPLAY_FLAG_ABSOLUTE, DISPLAY_FLAG_CURSOR, DISPLAY_FLAG_FULL,
+    DISPLAY_MAX_HEIGHT,
     DISPLAY_MAX_RECTS, DISPLAY_MAX_WIDTH, DISPLAY_MODE_OFF, DISPLAY_MODE_PIXELS, DISPLAY_MODE_TEXT,
     DISPLAY_REGION_HEADER, DISPLAY_REGION_MAX_LEN, HEADER_LEN, IMAGE_NAME_MAX, MAX_CONSOLE_READ,
     MAX_CONSOLE_WRITE, MAX_DISPLAY_EVENTS, MAX_DISPLAY_READ, MAX_LIST_ENTRIES, MAX_PAYLOAD,
@@ -2267,6 +2268,7 @@ struct DisplaySession {
     height: u32,
     stride: u32,
     full_pending: bool,
+    absolute: bool,
 }
 
 impl DisplaySession {
@@ -2285,6 +2287,7 @@ impl DisplaySession {
         height: 0,
         stride: 0,
         full_pending: false,
+        absolute: false,
     };
 }
 
@@ -3151,8 +3154,8 @@ fn daemon_display_open(id: u64, port_path: &str) -> Response {
         let mut header = DisplayRegionHeader::EMPTY;
         header.mode = mode;
         header.format = format;
-        header.flags =
-            DISPLAY_FLAG_FULL as u16 | ((info.flags as u8) & DISPLAY_FLAG_CURSOR) as u16;
+        header.flags = DISPLAY_FLAG_FULL as u16
+            | ((info.flags as u8) & (DISPLAY_FLAG_CURSOR | DISPLAY_FLAG_ABSOLUTE)) as u16;
         header.seq = info.seq;
         header.width = info.width;
         header.height = info.height;
@@ -3197,6 +3200,7 @@ fn daemon_display_open(id: u64, port_path: &str) -> Response {
             height: info.height,
             stride: info.stride,
             full_pending: true,
+            absolute: (info.flags as u8 & DISPLAY_FLAG_ABSOLUTE) != 0,
         };
         session
     };
@@ -3239,7 +3243,9 @@ fn daemon_display_sync(id: u64, session_id: u32) -> Response {
     }
     let mode = info.mode as u8;
     let format = info.format as u8;
-    let kflags = info.flags as u8 & (DISPLAY_FLAG_CURSOR | DISPLAY_FLAG_FULL);
+    let kflags = info.flags as u8
+        & (DISPLAY_FLAG_CURSOR | DISPLAY_FLAG_FULL | DISPLAY_FLAG_ABSOLUTE);
+    let absolute = (kflags & DISPLAY_FLAG_ABSOLUTE) != 0;
     let (mut rects, count) = display_rects_from(&info);
     let geometry_changed = mode != sess.mode
         || format != sess.format
@@ -3275,7 +3281,7 @@ fn daemon_display_sync(id: u64, session_id: u32) -> Response {
     } else {
         count
     };
-    let unchanged = !full && count == 0 && info.seq == sess.seq;
+    let unchanged = !full && count == 0 && info.seq == sess.seq && absolute == sess.absolute;
     if !unchanged {
         if sess.region == 0 || sess.region_len < DISPLAY_REGION_HEADER as usize {
             return Response::Error {
@@ -3372,6 +3378,7 @@ fn daemon_display_sync(id: u64, session_id: u32) -> Response {
             slot.height = info.height;
             slot.stride = info.stride;
             slot.full_pending = false;
+            slot.absolute = absolute;
         }
     }
     Response::DisplaySynced {

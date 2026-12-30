@@ -238,6 +238,7 @@ struct InfoKey {
     width: u32,
     height: u32,
     stride: u32,
+    absolute: bool,
 }
 
 struct SessionState {
@@ -283,7 +284,7 @@ fn mode_str(mode: u8) -> &'static str {
 
 fn json_info(mode: u8, info: &DisplayInfo) -> String {
     format!(
-        r#"{{"type":"info","mode":"{}","width":{},"height":{},"stride":{},"format":{},"seq":{},"cursorCol":{},"cursorRow":{},"cursorVisible":{}}}"#,
+        r#"{{"type":"info","mode":"{}","width":{},"height":{},"stride":{},"format":{},"seq":{},"cursorCol":{},"cursorRow":{},"cursorVisible":{},"absolute":{}}}"#,
         mode_str(mode),
         info.width,
         info.height,
@@ -292,7 +293,8 @@ fn json_info(mode: u8, info: &DisplayInfo) -> String {
         info.seq,
         info.cursor_x,
         info.cursor_y,
-        bool_str(info.flags & display_proto::FLAG_CURSOR_VISIBLE != 0)
+        bool_str(info.flags & display_proto::FLAG_CURSOR_VISIBLE != 0),
+        bool_str(info.flags & display_proto::FLAG_ABSOLUTE != 0)
     )
 }
 
@@ -362,16 +364,18 @@ async fn tick_text(
         width: info.width,
         height: info.height,
         stride: info.stride,
+        absolute: info.flags & display_proto::FLAG_ABSOLUTE != 0,
     };
-    let geometry_changed = state.last_info != Some(key);
-    if geometry_changed {
+    let info_changed = state.last_info != Some(key);
+    if info_changed {
+        send_json(fd, &json_info(MODE_TEXT, info)).await?;
         state.last_info = Some(key);
         state.last_text_seq = None;
     }
     if info.width == 0 || info.height == 0 {
         return Ok(());
     }
-    let need = geometry_changed
+    let need = info_changed
         || state.last_text_seq != Some(info.seq)
         || info.rect_count > 0;
     if !need {
@@ -487,19 +491,38 @@ async fn tick_pixels(
         Some(mapped) => (mapped.addr, mapped.len),
         None => return Err(TickError::Internal),
     };
+    if !valid_pixel_bounds(sync.width, sync.height, sync.stride)
+        && (sync.width != 0 || sync.height != 0)
+    {
+        return Err(TickError::Internal);
+    }
+    // Re-read the shared header on every SYNC: the absolute-pointer flag is
+    // dynamic and may flip without a new sequence number.
+    let header = read_shared_header(addr, len).ok_or(TickError::Internal)?;
+    if header.seq != sync.seq
+        || header.mode != sync.mode
+        || header.format != sync.format
+        || header.width != sync.width
+        || header.height != sync.height
+        || header.stride != sync.stride
+    {
+        return Ok(());
+    }
+    let flags = header.flags as u8;
     let key = InfoKey {
         mode: sync.mode,
         format: sync.format,
         width: sync.width,
         height: sync.height,
         stride: sync.stride,
+        absolute: flags & display_proto::FLAG_ABSOLUTE != 0,
     };
-    let geometry_changed = state.last_info != Some(key);
-    if geometry_changed {
+    let info_changed = state.last_info != Some(key);
+    if info_changed {
         let info = DisplayInfo {
             mode: MODE_PIXELS,
             format: sync.format,
-            flags: sync.flags,
+            flags,
             seq: sync.seq,
             width: sync.width,
             height: sync.height,
@@ -513,22 +536,7 @@ async fn tick_pixels(
         state.last_info = Some(key);
         state.last_pixel_seq = None;
     }
-    if !valid_pixel_bounds(sync.width, sync.height, sync.stride)
-        && (sync.width != 0 || sync.height != 0)
-    {
-        return Err(TickError::Internal);
-    }
-    let header = read_shared_header(addr, len).ok_or(TickError::Internal)?;
-    if header.seq != sync.seq
-        || header.mode != sync.mode
-        || header.format != sync.format
-        || header.width != sync.width
-        || header.height != sync.height
-        || header.stride != sync.stride
-    {
-        return Ok(());
-    }
-    if state.last_pixel_seq == Some(sync.seq) && !geometry_changed {
+    if state.last_pixel_seq == Some(sync.seq) && !info_changed {
         return Ok(());
     }
     if sync.width == 0 || sync.height == 0 {
@@ -664,6 +672,7 @@ async fn tick(fd: usize, state: &mut SessionState) -> Result<(), TickError> {
                 width: info.width,
                 height: info.height,
                 stride: info.stride,
+                absolute: info.flags & display_proto::FLAG_ABSOLUTE != 0,
             };
             if state.last_info != Some(key) {
                 send_json(fd, &json_info(0, &info)).await?;
@@ -910,6 +919,11 @@ pub(crate) async fn run(fd: usize, id: u64, token: &str, pre: &[u8]) {
                                 display_proto::ClientInput::Pointer { dx, dy, buttons } => {
                                     DisplayEvent::pointer(dx, dy, buttons)
                                 }
+                                display_proto::ClientInput::PointerAbsolute {
+                                    x,
+                                    y,
+                                    buttons,
+                                } => DisplayEvent::pointer_absolute(x, y, buttons),
                                 display_proto::ClientInput::Release => {
                                     DisplayEvent::release_all()
                                 }

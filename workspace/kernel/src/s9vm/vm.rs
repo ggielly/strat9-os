@@ -76,6 +76,7 @@ use crate::{
 };
 use strat9_abi::vmm::{
     exit_kind, VmmDisplayInfo, VmmDisplayInputEvent, VmmDisplayReadRequest, VmmExitEvent, VmmRegs,
+    VMM_DISPLAY_FLAG_ABSOLUTE,
     VMM_DISPLAY_ABI_VERSION, VMM_DISPLAY_INPUT_KEY, VMM_DISPLAY_INPUT_POINTER,
     VMM_DISPLAY_INPUT_RELEASE_ALL, VMM_DISPLAY_MAX_READ, VMM_DISPLAY_MODE_PIXELS,
     VMM_DISPLAY_MODE_TEXT, VMM_DISK_DEFAULT_BYTES, VMM_DISK_MAX_BYTES,
@@ -3394,7 +3395,13 @@ pub fn display_info(world_id: u64, out: &mut VmmDisplayInfo) -> Result<(), VmErr
     sync_display_text(world_id)?;
     let runtime = display_runtime(world_id)?;
     let mut runtime = runtime.lock();
-    *out = runtime.display.info();
+    let mut info = runtime.display.info();
+    // The absolute-pointer capability is dynamic: it appears once the guest
+    // driver has initialized the virtio tablet (DRIVER_OK).
+    if runtime.machine.devices().virtio_tablet.ready() {
+        info.flags |= VMM_DISPLAY_FLAG_ABSOLUTE;
+    }
+    *out = info;
     let _ = runtime.display.take_update();
     Ok(())
 }

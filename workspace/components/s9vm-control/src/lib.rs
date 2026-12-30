@@ -124,6 +124,8 @@ pub const DISPLAY_FORMAT_XRGB8888: u8 = 1;
 /// Display flags (`DisplayInfo.flags`).
 pub const DISPLAY_FLAG_CURSOR: u8 = 1 << 0;
 pub const DISPLAY_FLAG_FULL: u8 = 1 << 1;
+/// Absolute pointer (virtio tablet) ready (dynamic, mirrors the vmm ABI bit).
+pub const DISPLAY_FLAG_ABSOLUTE: u8 = 1 << 2;
 
 /// Shared display region layout constants (header page + pixel/cell surface).
 pub const DISPLAY_REGION_MAGIC: [u8; 8] = *b"S9DISP1\0";
@@ -2196,7 +2198,7 @@ mod tests {
         let rsp = Response::DisplayInfo {
             mode: DISPLAY_MODE_PIXELS,
             format: DISPLAY_FORMAT_XRGB8888,
-            flags: DISPLAY_FLAG_CURSOR,
+            flags: DISPLAY_FLAG_CURSOR | DISPLAY_FLAG_ABSOLUTE,
             reserved: 0,
             seq: 0x0A0B_0C0D,
             width: 800,
@@ -2212,7 +2214,10 @@ mod tests {
         assert_eq!(buf[6], RSP_DISPLAY_INFO);
         assert_eq!(buf[HEADER_LEN], DISPLAY_MODE_PIXELS);
         assert_eq!(buf[HEADER_LEN + 1], DISPLAY_FORMAT_XRGB8888);
-        assert_eq!(buf[HEADER_LEN + 2], DISPLAY_FLAG_CURSOR);
+        assert_eq!(
+            buf[HEADER_LEN + 2],
+            DISPLAY_FLAG_CURSOR | DISPLAY_FLAG_ABSOLUTE
+        );
         assert_eq!(buf[HEADER_LEN + 28], 2);
         assert_eq!(Response::decode(&buf[..len]), Ok(rsp));
 

@@ -522,6 +522,10 @@ pub const VMM_DISPLAY_FLAG_CURSOR: u32 = 1 << 0;
 /// The update covers the whole display; `rects` carries a single full-screen
 /// rectangle.
 pub const VMM_DISPLAY_FLAG_FULL: u32 = 1 << 1;
+/// An absolute pointer (virtio tablet) is ready: input events with the
+/// absolute bit are delivered to the guest. Dynamic; clear while the guest
+/// driver has not initialized the tablet.
+pub const VMM_DISPLAY_FLAG_ABSOLUTE: u32 = 1 << 2;
 /// Maximum number of dirty rectangles carried in [`VmmDisplayInfo::rects`].
 pub const VMM_DISPLAY_MAX_RECTS: usize = 16;
 /// Maximum number of bytes returned by one `SYS_VMM_DISPLAY_READ` call.
@@ -709,6 +713,14 @@ mod tests {
     fn boot_handoff_version_and_module_bound_are_stable() {
         assert_eq!(VMM_ABI_VERSION, 8);
         assert_eq!(VMM_MODULE_MAX_BYTES, 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn display_flags_stay_backward_compatible() {
+        assert_eq!(VMM_DISPLAY_ABI_VERSION, 1);
+        assert_eq!(VMM_DISPLAY_FLAG_CURSOR, 1 << 0);
+        assert_eq!(VMM_DISPLAY_FLAG_FULL, 1 << 1);
+        assert_eq!(VMM_DISPLAY_FLAG_ABSOLUTE, 1 << 2);
     }
 
     #[test]

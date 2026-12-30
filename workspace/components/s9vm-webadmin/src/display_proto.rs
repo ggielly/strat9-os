@@ -61,6 +61,8 @@ pub const FORMAT_XRGB8888: u8 = s9vm_control::DISPLAY_FORMAT_XRGB8888;
 
 pub const FLAG_CURSOR_VISIBLE: u8 = s9vm_control::DISPLAY_FLAG_CURSOR;
 pub const FLAG_FULL: u8 = s9vm_control::DISPLAY_FLAG_FULL;
+/// Absolute pointer (virtio tablet) ready; mirrors the vmm ABI bit 2.
+pub const FLAG_ABSOLUTE: u8 = s9vm_control::DISPLAY_FLAG_ABSOLUTE;
 
 pub const MAX_RECTS: usize = s9vm_control::DISPLAY_MAX_RECTS;
 pub const MAX_DISPLAY_WIDTH: u32 = s9vm_control::DISPLAY_MAX_WIDTH;
@@ -167,8 +169,8 @@ impl DisplayEvent {
         }
     }
 
-    pub fn pointer(dx: i32, dy: i32, buttons: u8) -> Self {
-        let mut flags = 0u8;
+    fn pointer_flags(buttons: u8, absolute: bool) -> u8 {
+        let mut flags = if absolute { 1 << 0 } else { 0 };
         if buttons & 1 != 0 {
             flags |= 1 << 1;
         }
@@ -178,12 +180,28 @@ impl DisplayEvent {
         if buttons & 4 != 0 {
             flags |= 1 << 3;
         }
+        flags
+    }
+
+    pub fn pointer(dx: i32, dy: i32, buttons: u8) -> Self {
         Self {
             kind: EVENT_POINTER,
-            flags,
+            flags: Self::pointer_flags(buttons, false),
             code: 0,
             x: dx,
             y: dy,
+            data: 0,
+        }
+    }
+
+    /// Absolute pointer event: `x`/`y` in the 0..=65535 guest convention.
+    pub fn pointer_absolute(x: i32, y: i32, buttons: u8) -> Self {
+        Self {
+            kind: EVENT_POINTER,
+            flags: Self::pointer_flags(buttons, true),
+            code: 0,
+            x: x.clamp(0, 65535),
+            y: y.clamp(0, 65535),
             data: 0,
         }
     }
@@ -214,6 +232,7 @@ impl DisplayEvent {
 pub enum ClientInput {
     Key { code: u16, down: bool },
     Pointer { dx: i32, dy: i32, buttons: u8 },
+    PointerAbsolute { x: i32, y: i32, buttons: u8 },
     Release,
 }
 
@@ -689,7 +708,9 @@ impl<'a> JsonScan<'a> {
 
 /// Parses one bounded client input JSON message:
 /// `{"type":"key","code":N,"down":bool}`,
-/// `{"type":"pointer","dx":N,"dy":N,"buttons":N}` or `{"type":"release"}`.
+/// `{"type":"pointer","dx":N,"dy":N,"buttons":N}`,
+/// `{"type":"pointer","abs":true,"x":N,"y":N,"buttons":N}` or
+/// `{"type":"release"}`.
 pub fn parse_client_input(text: &str) -> Option<ClientInput> {
     let mut s = JsonScan {
         bytes: text.as_bytes(),
@@ -703,6 +724,9 @@ pub fn parse_client_input(text: &str) -> Option<ClientInput> {
     let mut dx: Option<i32> = None;
     let mut dy: Option<i32> = None;
     let mut buttons: Option<i32> = None;
+    let mut abs: Option<bool> = None;
+    let mut x: Option<i32> = None;
+    let mut y: Option<i32> = None;
     let mut seen = 0u8;
     loop {
         s.skip_ws();
@@ -725,10 +749,13 @@ pub fn parse_client_input(text: &str) -> Option<ClientInput> {
             "dx" => dx = Some(s.integer()?),
             "dy" => dy = Some(s.integer()?),
             "buttons" => buttons = Some(s.integer()?),
+            "abs" => abs = Some(s.boolean()?),
+            "x" => x = Some(s.integer()?),
+            "y" => y = Some(s.integer()?),
             _ => return None,
         }
         seen = seen.saturating_add(1);
-        if seen > 8 {
+        if seen > 9 {
             return None;
         }
     }
@@ -738,6 +765,9 @@ pub fn parse_client_input(text: &str) -> Option<ClientInput> {
     }
     match kind? {
         "key" => {
+            if abs.is_some() || x.is_some() || y.is_some() {
+                return None;
+            }
             let code = code?;
             if !(0..=u16::MAX as i32).contains(&code) {
                 return None;
@@ -752,13 +782,29 @@ pub fn parse_client_input(text: &str) -> Option<ClientInput> {
             if !(0..=255).contains(&buttons) {
                 return None;
             }
-            Some(ClientInput::Pointer {
-                dx: dx?,
-                dy: dy?,
-                buttons: buttons as u8,
-            })
+            if abs == Some(true) {
+                Some(ClientInput::PointerAbsolute {
+                    x: x?.clamp(0, 65535),
+                    y: y?.clamp(0, 65535),
+                    buttons: buttons as u8,
+                })
+            } else {
+                if x.is_some() || y.is_some() {
+                    return None;
+                }
+                Some(ClientInput::Pointer {
+                    dx: dx?,
+                    dy: dy?,
+                    buttons: buttons as u8,
+                })
+            }
         }
-        "release" => Some(ClientInput::Release),
+        "release" => {
+            if abs.is_some() || x.is_some() || y.is_some() {
+                return None;
+            }
+            Some(ClientInput::Release)
+        }
         _ => None,
     }
 }
@@ -909,6 +955,11 @@ mod tests {
         assert_eq!(ptr.flags, (1 << 1) | (1 << 3));
         assert_eq!(ptr.x, -5);
         assert_eq!(ptr.y, 9);
+        let abs = DisplayEvent::pointer_absolute(-5, 70_000, 0b111);
+        assert_eq!(abs.kind, EVENT_POINTER);
+        assert_eq!(abs.flags, 1 | (1 << 1) | (1 << 2) | (1 << 3));
+        assert_eq!(abs.x, 0);
+        assert_eq!(abs.y, 65_535);
         let rel = DisplayEvent::release_all();
         assert_eq!(rel.kind, EVENT_RELEASE_ALL);
         let body = input_payload(3, &[key, up, ptr, rel]).unwrap();
@@ -941,6 +992,24 @@ mod tests {
             })
         );
         assert_eq!(
+            parse_client_input(
+                r#"{"type":"pointer","abs":true,"x":65535,"y":-3,"buttons":7}"#
+            ),
+            Some(ClientInput::PointerAbsolute {
+                x: 65535,
+                y: 0,
+                buttons: 7
+            })
+        );
+        assert_eq!(
+            parse_client_input(r#"{"type":"pointer","abs":false,"dx":1,"dy":2,"buttons":0}"#),
+            Some(ClientInput::Pointer {
+                dx: 1,
+                dy: 2,
+                buttons: 0
+            })
+        );
+        assert_eq!(
             parse_client_input(r#"{"type":"release"}"#),
             Some(ClientInput::Release)
         );
@@ -953,6 +1022,9 @@ mod tests {
             r#"{"type":"key","code":1,"down":1}"#,
             r#"{"type":"pointer","dx":1,"dy":2,"buttons":256}"#,
             r#"{"type":"pointer","dx":1,"dy":2}"#,
+            r#"{"type":"pointer","abs":true,"x":1,"buttons":0}"#,
+            r#"{"type":"pointer","abs":true,"x":1,"y":2}"#,
+            r#"{"type":"pointer","abs":true,"x":"1","y":2,"buttons":0}"#,
             r#"{"type":"release","x":1}"#,
             r#"{"type":"nope"}"#,
             r#"{"type":"key","code":1,"down":true} x"#,
