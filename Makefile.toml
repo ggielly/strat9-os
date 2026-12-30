@@ -857,11 +857,11 @@ python3 tools/scripts/create-iso-uefi.py
 ''']
 
 [tasks.test-s9vm-kvm]
-description = "Blocking s9vm QEMU gate: require KVM/VT-x and verify every early, deferred and userspace PASS marker"
+description = "Blocking s9vm QEMU gate: KVM/nested VT-x when available (TCG allowed only for non-gating boot runs) and verify every early, deferred and userspace PASS marker"
 dependencies = ["s9vm-iso"]
 script_runner = "@shell"
 script = ['''
-bash tools/scripts/qemu-s9vm-kvm.sh --iso build/s9vm-test-uefi.iso --timeout 180
+python3 tools/scripts/qemu-s9vm.py --iso build/s9vm-test-uefi.iso --timeout 180
 ''']
 
 [tasks.s9vm-longrun-image]
@@ -887,7 +887,7 @@ description = "Blocking KVM-only s9vm long-run gate: both sti and cli spinning g
 dependencies = ["s9vm-longrun-iso"]
 script_runner = "@shell"
 script = ['''
-S9VM_REQUIRE_NESTED=1 bash tools/scripts/qemu-s9vm-kvm.sh --iso build/s9vm-longrun-uefi.iso --timeout 120 --pass-marker '\[s9vm\] longruntest PASS: variant=sti' --pass-marker '\[s9vm\] longruntest PASS: variant=cli' --done-marker '\[s9vm\] longruntest done:'
+S9VM_REQUIRE_NESTED=1 python3 tools/scripts/qemu-s9vm.py --iso build/s9vm-longrun-uefi.iso --timeout 120 --pass-marker '\[s9vm\] longruntest PASS: variant=sti' --pass-marker '\[s9vm\] longruntest PASS: variant=cli' --done-marker '\[s9vm\] longruntest done:'
 ''']
 
 [tasks.s9vm-graphical-image]

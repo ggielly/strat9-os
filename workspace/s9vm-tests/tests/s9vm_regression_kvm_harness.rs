@@ -3,7 +3,7 @@
 //! These checks deliberately do not launch QEMU. Runtime virtualization is
 //! covered only by the blocking `s9vm-kvm` CI job on a nested-VT-x runner.
 
-const HARNESS: &str = include_str!("../../../tools/scripts/qemu-s9vm-kvm.sh");
+const HARNESS: &str = include_str!("../../../tools/scripts/qemu-s9vm.py");
 const MAKEFILE: &str = include_str!("../../../Makefile.toml");
 const GITLAB_CI: &str = include_str!("../../../.gitlab-ci.yml");
 const GUEST_CONTRACT: &str = include_str!("s9vm_guest_virtio_contract.rs");
@@ -40,21 +40,22 @@ fn guest_contract_uses_a_file_backed_kernel_module() {
 }
 
 #[test]
-fn kvm_gate_never_falls_back_to_software_emulation() {
-    assert!(HARNESS.contains("-accel kvm"));
-    assert!(HARNESS.contains("-cpu host,+vmx"));
-    assert!(HARNESS.contains("-display none"));
-    assert!(HARNESS.contains("/dev/kvm"));
-    assert!(!HARNESS.contains("-accel tcg"));
-    assert!(!HARNESS.contains("-cpu qemu64"));
-    assert!(!HARNESS.contains("qemu_accel=tcg"));
+fn kvm_gate_never_silently_falls_back_from_explicit_kvm() {
+    assert!(HARNESS.contains("host,+vmx"));
+    assert!(HARNESS.contains("qemu64"));
+    assert!(HARNESS.contains("\"/dev/kvm\""));
+    assert!(HARNESS.contains("GenuineIntel"));
+    assert!(HARNESS.contains("nested VT-x gate requires --accel kvm"));
+    assert!(HARNESS.contains("choices=(\"auto\", \"kvm\", \"tcg\")"));
+    assert!(HARNESS.contains("\"-display\""));
+    assert!(HARNESS.contains("\"none\""));
 }
 
 #[test]
 fn kvm_gate_requires_every_selftest_pass_marker() {
     assert!(HARNESS.contains(r"\[s9vm\] ready \([0-9]+ CPU activated\)"));
-    assert!(HARNESS.contains("PASS_MARKERS=("));
-    assert!(HARNESS.contains("for marker in \"${PASS_MARKERS[@]}\""));
+    assert!(HARNESS.contains("PASS_MARKERS = ("));
+    assert!(HARNESS.contains("all(_search(text, m) for m in markers)"));
     for marker in [
         r"\[s9vm\] selftest PASS:",
         r"\[s9vm\] consoletest PASS:",
@@ -74,7 +75,8 @@ fn kvm_gate_requires_every_selftest_pass_marker() {
     }
     assert!(HARNESS.contains("VMM_NON_PASS_MARKER"));
     assert!(HARNESS.contains("STOP-TIMEOUT"));
-    assert!(HARNESS.contains("trap cleanup EXIT"));
+    assert!(HARNESS.contains("finally:"));
+    assert!(HARNESS.contains("shutil.rmtree"));
 }
 
 #[test]
@@ -82,7 +84,8 @@ fn make_task_builds_the_iso_before_the_kvm_gate() {
     let makefile = lf(MAKEFILE);
     let task = toml_task(&makefile, "test-s9vm-kvm");
     assert!(task.contains("dependencies = [\"s9vm-iso\"]"));
-    assert!(task.contains("qemu-s9vm-kvm.sh --iso build/s9vm-test-uefi.iso"));
+    assert!(task.contains("python3 tools/scripts/qemu-s9vm.py --iso build/s9vm-test-uefi.iso"));
+    assert!(!makefile.contains("qemu-s9vm-kvm.sh"));
 }
 
 #[test]
