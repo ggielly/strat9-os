@@ -105,6 +105,7 @@ impl ProcScheme {
             "drivers" => Ok(ProcEntry::File(crate::hardware::driver::format_list())),
             "devices" => Ok(ProcEntry::File(crate::hardware::device::format_list())),
             "modules" => Ok(ProcEntry::File(crate::hardware::module::format_list())),
+            "errlog" => Ok(ProcEntry::File(self.get_errlog())),
             _ => Err(SyscallError::NotFound),
         }
     }
@@ -204,6 +205,13 @@ impl ProcScheme {
     }
 
     /// Generate /proc/version content
+    /// Generate /proc/errlog content from the kernel error ring.
+    fn get_errlog(&self) -> String {
+        let mut out = String::new();
+        let _ = crate::errlog::KERNEL_ERRORS.format_all(&mut out);
+        out
+    }
+
     fn get_version(&self) -> String {
         format!("Strat9-OS version 0.1.0 (Le_Socle) #1 SMP x86_64 Strat9\n")
     }
@@ -344,6 +352,7 @@ impl Scheme for ProcScheme {
                     "drivers" => 14,
                     "devices" => 15,
                     "modules" => 16,
+                    "errlog" => 17,
                     "self/status" => Self::encode_id(
                         KIND_PROC_STATUS,
                         current_pid().map(|p| p as u64).unwrap_or(0),
@@ -429,6 +438,7 @@ impl Scheme for ProcScheme {
                 (0, 14) => crate::hardware::driver::format_list(),
                 (0, 15) => crate::hardware::device::format_list(),
                 (0, 16) => crate::hardware::module::format_list(),
+            (0, 17) => self.get_errlog(),
                 (KIND_PROC_STATUS, _) => {
                     let tasks = get_all_tasks().ok_or(SyscallError::NotFound)?;
                     let task = tasks
@@ -567,6 +577,11 @@ impl Scheme for ProcScheme {
                 ino: 16,
                 file_type: DT_REG,
                 name: String::from("modules"),
+            });
+            entries.push(DirEntry {
+                ino: 17,
+                file_type: DT_REG,
+                name: String::from("errlog"),
             });
             if let Some(tasks) = get_all_tasks() {
                 for task in tasks {

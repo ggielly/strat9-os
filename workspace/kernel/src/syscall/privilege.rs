@@ -83,6 +83,15 @@ pub fn audit_denied(task: &crate::process::Task, privilege: Privilege, syscall: 
             task.pid
         ),
     );
+    let mut detail = [0u8; 8];
+    detail[0..4].copy_from_slice(&(privilege.index() as u32).to_le_bytes());
+    crate::errlog::KERNEL_ERRORS.record(crate::errlog::ErrorRecord::with_detail(
+        crate::errlog::events::ACCESS_DENIED,
+        crate::sync::scheduler_clock_ns(),
+        0,
+        task.id.as_u64(),
+        &detail,
+    ));
 }
 
 /// Checks that the calling task effectively holds `privilege`.
