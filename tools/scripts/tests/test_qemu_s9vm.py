@@ -5,6 +5,7 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[3]
 SCRIPT = REPO / "tools/scripts/qemu-s9vm.py"
@@ -164,6 +165,45 @@ class QemuS9vmTests(unittest.TestCase):
             self.assertEqual(GATE.find_qemu({"QEMU": str(qemu)}, "Windows"), qemu)
             with self.assertRaises(GATE.GateError):
                 GATE.find_qemu({"QEMU": str(Path(tmp) / "absent")}, "Windows")
+
+    def test_find_qemu_reuses_gui_runner_and_allows_windows_install(self):
+        fake = mock.Mock()
+        fake.find_qemu.return_value = None
+        with mock.patch.object(GATE, "_load_gui_runner", return_value=fake):
+            with self.assertRaises(GATE.GateError):
+                GATE.find_qemu({}, "Windows", allow_install=False)
+            fake.find_qemu.assert_called_once()
+        with tempfile.TemporaryDirectory() as tmp:
+            installed = Path(tmp) / "qemu-system-x86_64.exe"
+            installed.write_bytes(b"")
+            fake = mock.Mock()
+            fake.ensure_qemu.return_value = installed
+            with mock.patch.object(GATE, "_load_gui_runner", return_value=fake):
+                self.assertEqual(GATE.find_qemu({}, "Windows", allow_install=True), installed)
+            fake.ensure_qemu.assert_called_once_with(platform_name="Windows", env={})
+
+    def test_find_ovmf_accepts_gui_runner_vars_template_alias(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code = Path(tmp) / "code.fd"
+            vars_file = Path(tmp) / "vars.fd"
+            code.write_bytes(b"c")
+            vars_file.write_bytes(b"v")
+            self.assertEqual(
+                GATE.find_ovmf_pair(
+                    Path("qemu"),
+                    {
+                        "OVMF_CODE": str(code),
+                        "OVMF_VARS_TEMPLATE": str(vars_file),
+                    },
+                ),
+                (code, vars_file),
+            )
+
+    def test_shared_gui_runner_exposes_install_and_firmware(self):
+        runner = GATE._load_gui_runner()
+        self.assertTrue(callable(runner.ensure_qemu))
+        self.assertTrue(callable(runner.find_qemu))
+        self.assertTrue(callable(runner.find_firmware))
 
     def test_harness_has_no_bash_dependency(self):
         source = SCRIPT.read_text(encoding="utf-8")

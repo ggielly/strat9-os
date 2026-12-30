@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
 from pathlib import Path
 import platform
@@ -73,41 +74,34 @@ def positive_int(value: str) -> int:
     return int(value)
 
 
-def find_qemu(env: dict | None = None, platform_name: str | None = None) -> Path:
-    env = os.environ if env is None else env
-    windows = (platform_name or platform.system()) == "Windows"
-    explicit = env.get("QEMU")
-    if explicit:
-        path = Path(explicit)
-        if path.is_file():
-            return path
-        raise GateError(f"QEMU not found: {explicit}")
-    names = (
-        ("qemu-system-x86_64.exe", "qemu-system-x86_64")
-        if windows
-        else ("qemu-system-x86_64",)
+def _load_gui_runner():
+    path = Path(__file__).with_name("run-gui-qemu.py")
+    spec = importlib.util.spec_from_file_location("run_gui_qemu", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def find_qemu(
+    env: dict | None = None,
+    platform_name: str | None = None,
+    allow_install: bool = False,
+) -> Path:
+    runner = _load_gui_runner()
+    if allow_install:
+        try:
+            found = runner.ensure_qemu(platform_name=platform_name, env=env)
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            raise GateError(str(exc)) from exc
+        return Path(found)
+    found = runner.find_qemu(
+        env=env, cache_dir=BUILD / "tools" / "qemu", platform_name=platform_name
     )
-    for name in names:
-        found = shutil.which(name)
-        if found:
-            return Path(found)
-    cache = BUILD / "tools" / "qemu"
-    if cache.is_dir():
-        for name in names:
-            matches = sorted(cache.rglob(name))
-            if matches:
-                return matches[0]
-    if windows:
-        for base in (env.get("ProgramFiles"), env.get("ProgramFiles(x86)")):
-            if not base:
-                continue
-            for folder in ("qemu", "QEMU"):
-                candidate = Path(base) / folder / "qemu-system-x86_64.exe"
-                if candidate.is_file():
-                    return candidate
-    raise GateError(
-        "required tool 'qemu-system-x86_64' not found; install QEMU or set QEMU"
-    )
+    if not found:
+        raise GateError(
+            "required tool 'qemu-system-x86_64' not found; install QEMU or set QEMU"
+        )
+    return Path(found)
 
 
 def kvm_unavailable_reason(platform_name: str | None = None) -> str | None:
@@ -179,7 +173,7 @@ def find_ovmf_pair(
 ) -> tuple[Path, Path]:
     env = os.environ if env is None else env
     code = env.get("OVMF_CODE")
-    variables = env.get("OVMF_VARS")
+    variables = env.get("OVMF_VARS") or env.get("OVMF_VARS_TEMPLATE")
     if code or variables:
         if not (code and variables):
             raise GateError("provide both OVMF_CODE and OVMF_VARS")
@@ -187,17 +181,12 @@ def find_ovmf_pair(
         if not all(_readable(p) for p in pair):
             raise GateError("OVMF_CODE and OVMF_VARS must both be readable")
         return pair
-    qemu_dir = Path(qemu).resolve().parent
     if roots is None:
-        roots = [
-            Path("/usr/share/OVMF"),
-            Path("/usr/share/edk2/x64"),
-            Path("/usr/share/edk2-ovmf/x64"),
-            Path("/usr/share/edk2/ovmf"),
-            qemu_dir / "share",
-            qemu_dir,
-            BUILD,
-        ]
+        try:
+            found = _load_gui_runner().find_firmware(qemu, env=env, repo_root=REPO)
+        except ValueError as exc:
+            raise GateError(str(exc)) from exc
+        return Path(found[0]), Path(found[1])
     code_names = (
         "OVMF_CODE_4M.fd",
         "OVMF_CODE.fd",
@@ -474,7 +463,7 @@ def main(argv: list[str] | None = None) -> int:
     markers = args.pass_markers or list(PASS_MARKERS)
     iso = Path(args.iso)
     try:
-        qemu = find_qemu()
+        qemu = find_qemu(allow_install=True)
         if not iso.is_file() or iso.stat().st_size == 0:
             raise GateError(
                 f"ISO missing or empty: {iso} (run cargo make s9vm-iso)"
