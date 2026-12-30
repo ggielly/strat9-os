@@ -823,7 +823,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_capability_is_distinct_counted_and_delegable() {
+    fn migration_capability_is_distinct_counted_and_not_delegable() {
         let manager = get_capability_manager();
         let resource = usize::MAX - 7;
         assert_ne!(ResourceType::VmmMigration, ResourceType::Vmm);
@@ -831,10 +831,10 @@ mod tests {
         let perms = CapPermissions {
             read: true,
             write: true,
-            grant: true,
+            grant: false,
+            revoke: true,
             ..CapPermissions::none()
         };
-        assert!(CapPermissions::all().is_subset_of(&perms) == false);
         assert!(perms.is_subset_of(&CapPermissions::all()));
         let cap = manager.create_unregistered_capability(
             ResourceType::VmmMigration,
@@ -845,27 +845,15 @@ mod tests {
             manager.resource_capability_count(ResourceType::VmmMigration, resource),
             0
         );
-        manager.register_capability(cap.clone());
+        let table = CapabilityTable::new();
+        let id = table.insert(cap.clone());
         assert_eq!(
             manager.resource_capability_count(ResourceType::VmmMigration, resource),
             1
         );
-        // Delegation keeps the same resource/session and increments the count.
-        let delegated = manager.create_unregistered_capability(
-            ResourceType::VmmMigration,
-            resource,
-            CapPermissions {
-                read: true,
-                write: false,
-                ..CapPermissions::none()
-            },
-        );
-        manager.register_capability(delegated.clone());
-        assert_eq!(
-            manager.resource_capability_count(ResourceType::VmmMigration, resource),
-            2
-        );
-        let _ = manager.revoke_capability(delegated.id);
+        // No grant right: a session holder cannot delegate it.
+        assert!(table.duplicate(id).is_none());
+        assert!(table.duplicate_with_badge(id, 7).is_none());
         let _ = manager.revoke_capability(cap.id);
         assert_eq!(
             manager.resource_capability_count(ResourceType::VmmMigration, resource),

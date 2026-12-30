@@ -26,8 +26,8 @@
 //! state, all mapped guest memory, the `S9DEVS4` device blob (which carries
 //! the whole virtio-blk disk) and the IOMMU snapshot. There is no separate
 //! disk section; the target replays the same stream and validates it before
-//! COMMIT. IOMMU/passthrough worlds are refused by the kernel before a
-//! session opens.
+//! COMMIT. IOMMU/passthrough worlds are refused when a session opens and all
+//! IOMMU mutations are refused while any migration session is active.
 
 use alloc::vec::Vec;
 
@@ -89,7 +89,7 @@ impl SourcePhase {
                 | (Tracking, Round | Frozen | Idle)
                 | (Round, Round | Tracking | Frozen | Idle)
                 | (Frozen, Sent | Idle)
-                | (Sent, Released | InDoubt)
+                | (Sent, InDoubt)
         )
     }
 
@@ -101,12 +101,13 @@ impl SourcePhase {
         }
     }
 
-    /// Aborts before commit; `InDoubt` and `Released` are terminal.
+    /// Aborts before commit. A `Sent` source can no longer prove that the
+    /// target did not commit, so it becomes terminal `InDoubt`.
     pub fn abort(self) -> Result<Self, MigrationError> {
         use SourcePhase::*;
         match self {
             Tracking | Round | Frozen => Ok(Idle),
-            Sent => Ok(Released),
+            Sent => Ok(InDoubt),
             _ => Err(MigrationError::InvalidTransition),
         }
     }
@@ -129,6 +130,10 @@ impl SourcePhase {
 
     pub fn blocks_operations(self) -> bool {
         self.blocks_lifecycle()
+    }
+
+    pub fn blocks_mutations(self) -> bool {
+        self.blocks_operations()
     }
 
     /// `InDoubt` never resumes automatically.
@@ -166,6 +171,14 @@ impl TargetPhase {
         }
     }
 
+    /// A failed restore before commit enters the blocking `Aborted` terminal.
+    pub fn restore_failed(self) -> Result<Self, MigrationError> {
+        match self {
+            Self::Validated => Ok(Self::Aborted),
+            _ => Err(MigrationError::InvalidTransition),
+        }
+    }
+
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Runnable | Self::Aborted)
     }
@@ -189,6 +202,10 @@ impl TargetPhase {
 
     pub fn blocks_operations(self) -> bool {
         self.blocks_lifecycle()
+    }
+
+    pub fn blocks_mutations(self) -> bool {
+        self.blocks_operations() || !self.is_executable()
     }
 }
 
@@ -225,13 +242,15 @@ impl MigrationPhase {
         match self {
             Self::None => false,
             Self::Source(phase) => phase.blocks_operations(),
-            Self::Target(phase) => matches!(
-                phase,
-                TargetPhase::Reserved
-                    | TargetPhase::Receiving
-                    | TargetPhase::Validated
-                    | TargetPhase::Committed
-            ),
+            Self::Target(phase) => !phase.is_executable(),
+        }
+    }
+
+    pub fn blocks_mutations(self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Source(phase) => phase.blocks_mutations(),
+            Self::Target(phase) => phase.blocks_mutations(),
         }
     }
 }
@@ -244,6 +263,20 @@ impl Default for MigrationPhase {
 
 /// Maximum payload of one READ/WRITE chunk.
 pub const MAX_CHUNK: usize = 1024 * 1024;
+
+/// Returns the first non-zero unused session identifier at or after
+/// `candidate`, wrapping around `u64::MAX` to 1.
+pub fn next_session_id(mut candidate: u64, used: impl Fn(u64) -> bool) -> u64 {
+    loop {
+        if candidate == 0 {
+            candidate = 1;
+        }
+        if !used(candidate) {
+            return candidate;
+        }
+        candidate = candidate.checked_add(1).unwrap_or(1);
+    }
+}
 
 /// Validates one READ/WRITE chunk length (`1..=MAX_CHUNK`).
 pub fn validate_chunk(len: usize) -> Result<(), MigrationError> {

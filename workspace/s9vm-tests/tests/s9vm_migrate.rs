@@ -6,8 +6,8 @@ extern crate alloc;
 mod migrate;
 
 use migrate::{
-    validate_chunk, MemoryPins, MigrationError, MigrationPhase, SourcePhase, TargetPhase,
-    MAX_CHUNK, MAX_PINS,
+    next_session_id, validate_chunk, MemoryPins, MigrationError, MigrationPhase, SourcePhase,
+    TargetPhase, MAX_CHUNK, MAX_PINS,
 };
 
 const SOURCE_PHASES: [SourcePhase; 7] = [
@@ -40,7 +40,7 @@ fn source_transition_table_is_exhaustive_and_strict() {
                     | (Tracking, Round | Frozen | Idle)
                     | (Round, Round | Tracking | Frozen | Idle)
                     | (Frozen, Sent | Idle)
-                    | (Sent, Released | InDoubt)
+                    | (Sent, InDoubt)
             );
             assert_eq!(from.can_transition_to(to), expected, "{from:?}->{to:?}");
             let result = from.transition(to);
@@ -61,7 +61,20 @@ fn source_full_sequence_and_terminals() {
     let s = s.transition(SourcePhase::Frozen).unwrap();
     let s = s.transition(SourcePhase::Sent).unwrap();
     assert!(!s.is_terminal());
-    let released = s.transition(SourcePhase::Released).unwrap();
+    // Release from Sent is forbidden: it could resume a source after commit.
+    assert!(!s.can_transition_to(SourcePhase::Released));
+    assert_eq!(
+        s.transition(SourcePhase::Released),
+        Err(MigrationError::InvalidTransition)
+    );
+    let in_doubt = s.transition(SourcePhase::InDoubt).unwrap();
+    assert!(in_doubt.is_terminal());
+    for to in SOURCE_PHASES {
+        assert!(!in_doubt.can_transition_to(to));
+        assert!(in_doubt.transition(to).is_err());
+    }
+    assert!(in_doubt.abort().is_err());
+    let released = SourcePhase::Released;
     assert!(released.is_terminal());
     for to in SOURCE_PHASES {
         assert!(!released.can_transition_to(to));
@@ -96,7 +109,7 @@ fn source_abort_rules() {
     for p in [SourcePhase::Tracking, SourcePhase::Round, SourcePhase::Frozen] {
         assert_eq!(p.abort(), Ok(SourcePhase::Idle));
     }
-    assert_eq!(SourcePhase::Sent.abort(), Ok(SourcePhase::Released));
+    assert_eq!(SourcePhase::Sent.abort(), Ok(SourcePhase::InDoubt));
     assert!(SourcePhase::Idle.abort().is_err());
     assert!(SourcePhase::InDoubt.abort().is_err());
     assert!(SourcePhase::Released.abort().is_err());
@@ -149,7 +162,12 @@ fn target_is_not_executable_before_commit() {
         assert_eq!(phase.blocks_lifecycle(), blocked, "{p:?}");
         assert_eq!(
             phase.blocks_run(),
-            matches!(p, Reserved | Receiving | Validated | Committed),
+            matches!(p, Reserved | Receiving | Validated | Committed | Aborted),
+            "{p:?}"
+        );
+        assert_eq!(
+            phase.blocks_mutations(),
+            matches!(p, Reserved | Receiving | Validated | Committed | Aborted),
             "{p:?}"
         );
     }
@@ -178,6 +196,88 @@ fn target_abort_rules_and_terminal() {
         assert!(Runnable.transition(to).is_err());
     }
     assert!(!Aborted.is_executable());
+    assert!(MigrationPhase::Target(Aborted).blocks_run());
+    assert!(MigrationPhase::Target(Aborted).blocks_mutations());
+    // A failed restore leaves the target in Aborted: never executable again.
+    assert!(Aborted.transition(Runnable).is_err());
+    assert_eq!(Validated.restore_failed(), Ok(Aborted));
+    assert_eq!(
+        Aborted.restore_failed(),
+        Err(MigrationError::InvalidTransition)
+    );
+    assert_eq!(
+        Committed.restore_failed(),
+        Err(MigrationError::InvalidTransition)
+    );
+}
+
+#[test]
+fn only_safe_source_states_allow_resume_and_in_doubt_never_does() {
+    for p in SOURCE_PHASES {
+        let safe = matches!(p, SourcePhase::Idle);
+        assert_eq!(p.allows_resume(), safe, "{p:?}");
+        let phase = MigrationPhase::Source(p);
+        if matches!(
+            p,
+            SourcePhase::Tracking
+                | SourcePhase::Round
+                | SourcePhase::Frozen
+                | SourcePhase::Sent
+                | SourcePhase::InDoubt
+        ) {
+            assert!(phase.blocks_run(), "{p:?}");
+        }
+    }
+    // Released is terminal and is never reachable from Sent by RELEASE.
+    assert!(!SourcePhase::Released.allows_resume());
+    assert!(!SourcePhase::Released.can_transition_to(SourcePhase::Idle));
+    assert!(SourcePhase::InDoubt.is_terminal());
+    assert!(!SourcePhase::InDoubt.allows_resume());
+    assert!(MigrationPhase::Source(SourcePhase::InDoubt).blocks_run());
+    // Target Aborted is terminal and cannot run, but a new session may open.
+    assert!(SourcePhase::InDoubt.transition(SourcePhase::Idle).is_err());
+}
+
+#[test]
+fn session_ids_are_nonzero_and_skip_collisions_across_wrap() {
+    assert_eq!(next_session_id(0, |_| false), 1);
+    assert_eq!(next_session_id(1, |_| false), 1);
+    assert_eq!(next_session_id(1, |id| id == 1), 2);
+    assert_eq!(next_session_id(u64::MAX, |_| false), u64::MAX);
+    assert_eq!(next_session_id(u64::MAX, |id| id == u64::MAX), 1);
+    assert_eq!(next_session_id(5, |id| id == 5 || id == 6), 7);
+}
+
+#[test]
+fn migration_operations_are_blocked_for_every_non_executable_target() {
+    for p in TARGET_PHASES {
+        let phase = MigrationPhase::Target(p);
+        let executable = p.is_executable();
+        assert_eq!(phase.blocks_run(), !executable, "{p:?}");
+        assert_eq!(phase.blocks_mutations(), !executable, "{p:?}");
+    }
+    assert!(!MigrationPhase::None.blocks_mutations());
+    for p in [
+        SourcePhase::Tracking,
+        SourcePhase::Round,
+        SourcePhase::Frozen,
+        SourcePhase::Sent,
+        SourcePhase::InDoubt,
+    ] {
+        let phase = MigrationPhase::Source(p);
+        assert!(phase.blocks_operations(), "{p:?}");
+        assert!(phase.blocks_run(), "{p:?}");
+        assert!(phase.blocks_mutations(), "{p:?}");
+    }
+}
+
+#[test]
+fn host_test_limit_is_explicit() {
+    // The kernel handlers in vm.rs/syscall/vmm.rs depend on the bare-metal
+    // kernel crate and are not compiled by this host test binary. Their checks
+    // are covered by `cargo check -p strat9-kernel --target x86_64-unknown-none`.
+    // Everything testable without the kernel (transition tables, blocking
+    // helpers, session-id wrap, chunk/pin validation) is exercised above.
 }
 
 #[test]

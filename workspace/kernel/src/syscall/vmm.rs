@@ -1535,12 +1535,12 @@ pub fn sys_vmm_apicv_info(vcpu_handle: u64, out_ptr: u64) -> Result<u64, Syscall
     Ok(0)
 }
 
-/// Rights of a migration session capability: delegated read/write.
+/// Rights of a migration session capability: read/write, never delegable.
 const MIGRATION_OWNER: CapPermissions = CapPermissions {
 read: true,
 write: true,
 execute: false,
-grant: true,
+grant: false,
 revoke: true,
 };
 
@@ -1603,15 +1603,18 @@ read: true,
 ..CapPermissions::none()
 };
 let session = migration_session(mig_handle, required)?;
-if buf_ptr == 0 || len == 0 || len > VMM_MIGRATION_MAX_CHUNK {
+if buf_ptr == 0 {
+return Err(SyscallError::Fault);
+}
+if len == 0 || len > VMM_MIGRATION_MAX_CHUNK {
 return Err(SyscallError::InvalidArgument);
 }
+let out = UserSliceWrite::new(buf_ptr, len as usize)?;
 let mut buffer = alloc::vec![0u8; len as usize];
 let count = vm::migration_read(session, &mut buffer).map_err(map_migration_error)?;
 if count == 0 {
 return Ok(0);
 }
-let out = UserSliceWrite::new(buf_ptr, count)?;
 if out.copy_from(&buffer[..count]) != count {
 return Err(SyscallError::Fault);
 }
@@ -1625,11 +1628,14 @@ write: true,
 ..CapPermissions::none()
 };
 let session = migration_session(mig_handle, required)?;
-if buf_ptr == 0 || len == 0 || len > VMM_MIGRATION_MAX_CHUNK {
+if buf_ptr == 0 {
+return Err(SyscallError::Fault);
+}
+if len == 0 || len > VMM_MIGRATION_MAX_CHUNK {
 return Err(SyscallError::InvalidArgument);
 }
-let mut buffer = alloc::vec![0u8; len as usize];
 let input = UserSliceRead::new(buf_ptr, len as usize)?;
+let mut buffer = alloc::vec![0u8; len as usize];
 if input.copy_to(&mut buffer) != len as usize {
 return Err(SyscallError::Fault);
 }
@@ -1644,11 +1650,11 @@ read: true,
 ..CapPermissions::none()
 };
 let session = migration_session(mig_handle, required)?;
+let out = UserSliceWrite::new(
+out_ptr,
+core::mem::size_of::<strat9_abi::vmm::VmmMigrationStatus>(),
+)?;
 let status = vm::migration_status(session).map_err(map_migration_error)?;
-if out_ptr == 0 {
-return Err(SyscallError::Fault);
-}
-let out = UserSliceWrite::new(out_ptr, core::mem::size_of::<strat9_abi::vmm::VmmMigrationStatus>())?;
 write_struct_to(&out, 0, &status)?;
 Ok(0)
 }
@@ -1676,6 +1682,7 @@ fn map_vcpu_error(error: vm::VcpuRegistryError) -> SyscallError {
             SyscallError::InvalidArgument
         }
         vm::VcpuRegistryError::Thread => SyscallError::OutOfMemory,
+        vm::VcpuRegistryError::Busy => SyscallError::Busy,
     }
 }
 fn map_run_error(error: vm::RunError) -> SyscallError {
