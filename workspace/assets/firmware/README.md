@@ -8,7 +8,8 @@ building its own stub ROM.
 | File | Purpose | Size | SHA-256 |
 |---|---|---|---|
 | `seabios-1.17.0.bin` | official main BIOS (`bios.bin`) | 262144 | `fdf5d27097f3126c8708102482859f9b538e187126e79bb0da99e0b02a45cd15` |
-| `seabios-vgabios-stdvga-1.17.0.bin` | SeaVGABIOS standard-VGA option ROM | 35840 | `373675d9cbb08973cf4921a6e83ac191134d2836348c29d27a738189ff73ab48` |
+| `seabios-vgabios-bochs-1.17.0.bin` | SeaVGABIOS Bochs DISPI/VBE option ROM | 39424 | `46d8077f1adb447daee589f74eb44dff65d35caf37a34d6d8f39d8d892579b86` |
+| `seabios-vgabios-stdvga-1.17.0.bin` | SeaVGABIOS standard-VGA option ROM (legacy, unused) | 35840 | `373675d9cbb08973cf4921a6e83ac191134d2836348c29d27a738189ff73ab48` |
 
 ### Provenance
 
@@ -28,13 +29,13 @@ Both images come from the **official SeaBIOS release** at
 `seabios-1.17.0.bin` is the **unmodified** official `bios.bin`, decoded from
 the gzip archive above.
 
-`seabios-vgabios-stdvga-1.17.0.bin` is built from the official source archive
+`seabios-vgabios-bochs-1.17.0.bin` is built from the official source archive
 because seabios.org does not publish a prebuilt VGA ROM. Exact build inputs:
 
 ```sh
 # official source tree, with an i386-elf cross toolchain:
 CONFIG_QEMU=y
-CONFIG_VGA_STANDARD_VGA=y
+CONFIG_VGA_BOCHS=y
 CONFIG_VGA_STDVGA_PORTS=y
 CONFIG_BUILD_VGABIOS=y
 CONFIG_VGA_VBE=y
@@ -43,11 +44,12 @@ CONFIG_VGA_VID=0x1234
 CONFIG_VGA_DID=0x1111
 CONFIG_DEBUG_LEVEL=1
 
-make CROSS_PREFIX=i386-elf- PYTHON=python out/vgabios.bin
+make PYTHON=python3 out/vgabios.bin
 ```
 
-The resulting ROM has the `0x55AA` signature, size code `0x46` (35840 bytes)
-and a modulo-256 checksum of zero.
+The resulting ROM has the `0x55AA` signature, size code `0x4D` (39424 bytes)
+and a modulo-256 checksum of zero. It exposes the Bochs DISPI/VBE interface
+(`0x1CE`/`0x1CF`, ID `0xB0C5`) used by the s9vm VBE model.
 
 `tools/scripts/fetch-seabios.py` downloads and verifies the official BIOS and
 the source archive; it also verifies the committed VGA ROM against the hash
@@ -61,11 +63,11 @@ above.
   no `0x55AA` trailer, which is normal for a SeaBIOS build.
 * Its **zero-filled prefix** extends to `0xDE060`, where the ROM code starts.
   The VGA option ROM is installed there at `0xC0000`, and also registered in
-  `fw_cfg` as `vgaroms/vgabios-stdvga.bin`. SeaBIOS clears that window during
+  `fw_cfg` as `vgaroms/vgabios-stdvga.bin` (fw_cfg name kept stable; content is the Bochs ROM). SeaBIOS clears that window during
   POST and redeploys the ROM from `fw_cfg` (the QEMU-compatible path), so the
   final ROM location does not depend on the pre-install copy. The installer
   only allows the overlap when the replaced BIOS bytes are zero.
-* The VGA ROM is built with `CONFIG_VGA_VBE=y`: it exposes the standard VBE
+* The VGA ROM is built with `CONFIG_VGA_BOCHS=y` and `CONFIG_VGA_VBE=y`: it exposes the standard VBE
   INT 10h interface and the Bochs DISPI register pair (`0x01CE`/`0x01CF`,
   interface ID `0xB0C5`). The s9vm phase-2 VBE model
   (`workspace/kernel/src/s9vm/vbe.rs`) targets that interface with a fixed

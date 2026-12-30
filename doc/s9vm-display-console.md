@@ -233,7 +233,7 @@ des touches pressées borné à 64 ; le webadmin ferme la WS si backlog > 4 lots
 |---|---|---|
 | 0 | Boot via daemon, `HLT` bloquant, corrections VGA | **Absente de cette branche** (autre branche). Bloque l'usage de bout en bout. |
 | 1 | Texte VGA 80×25 : modèle noyau, ABI 605-607, broker, WS, canvas | **Codée et câblée** jusqu'au canvas. Tests hôtes/purs uniquement ; pas de test QEMU/navigateur réel. |
-| 2 | VBE Bochs DISPI + LFB fixe, pixels XRGB8888, région partagée, RLE, virtio-gpu | **Câblée** : `vbe`/`virtio_gpu` dans `Devices`/`Machine`, ports `0x1CE/0x1CF` et PCI slot 8/MMIO/IRQ câblés ; mode pixels noyau (tuiles 64×64, dirty rects, 32/24/16/15 bpp), daemon mappe la LFB et lit les pixels guest. Limite : ROM SeaVGABIOS actuelle stdvga non reconstruite en Bochs DISPI. |
+| 2 | VBE Bochs DISPI + LFB fixe, pixels XRGB8888, région partagée, RLE, virtio-gpu | **Câblée** : `vbe`/`virtio_gpu` dans `Devices`/`Machine`, ports `0x1CE/0x1CF` et PCI slot 8/MMIO/IRQ câblés ; mode pixels noyau (tuiles 64×64, dirty rects, 32/24/16/15 bpp), daemon mappe la LFB et lit les pixels guest. ROM SeaVGABIOS Bochs DISPI/VBE reconstruite et intégrée (`seabios-vgabios-bochs-1.17.0.bin`). |
 | 3 | Souris PS/2 et entrées | **Câblée** : `keyboard.mouse` (8042 AUX, IRQ12) et `virtio_keyboard`/`virtio_tablet` dans `Devices` ; injection `display_input` au RUN (clavier virtio/PS2, pointeur tablette/PS2). |
 | 4 | Linux : virtio-gpu, virtio-input clavier/souris/tablette absolue | **Câblée côté hôte** : modèles déclarés, PCI slots 8/9/10, MMIO/lignes/vecteurs, files servies dans `service_device_queues`, disque chunké 512 Mio. Pas de test Linux réel ; bzImage non branché dans le daemon. |
 
@@ -252,9 +252,9 @@ disque chunké ≤ 512 Mio (chunk `DISK_WRITE` ≤ 16 Mio), grant mémoire
 - Toute donnée invité/webadmin est validée (géométrie, `rect_fits`, `seq`,
 en-tête partagé, JSON borné, statuts typés) ; parseurs testés sans panique.
 - Limites réelles restantes :
-- ROM SeaVGABIOS actuelle stdvga **non reconstruite en Bochs DISPI** : le
-modèle VBE cible l'interface Bochs `0x1CE/0x1CF`, script/config firmware à
-faire.
+- ROM SeaVGABIOS **Bochs DISPI/VBE reconstruite et intégrée**
+(`seabios-vgabios-bochs-1.17.0.bin`, `CONFIG_VGA_BOCHS=y`, 39424 octets) ;
+le modèle VBE noyau cible `0x1CE/0x1CF`.
 - modes VGA planaires 16 couleurs / latches / piégeage `A0000` / `REP` non implémentés ; le VBE linéaire et le mode VGA 13h (linéaire 320×200×8 à `0xA0000`) sont câblés ; la palette DAC VGA est réelle (3C7/3C8/3C9/3C6) mais absente du snapshot S9DEVS3.
 - bzImage / démarrage Linux direct non branché dans le daemon (modèles purs
 `bzimage`/`linuxboot` existants mais pas le chemin daemon).

@@ -34,8 +34,8 @@ BIOS_SHA256 = "fdf5d27097f3126c8708102482859f9b538e187126e79bb0da99e0b02a45cd15"
 SOURCE_TAR = f"seabios-{VERSION}.tar.gz"
 SOURCE_TAR_SHA256 = "5159a35fac5c1579dd5d702001033c826ce45d30d3bd657ec1b2695455997712"
 
-VGA_NAME = f"seabios-vgabios-stdvga-{VERSION}.bin"
-VGA_SHA256 = "373675d9cbb08973cf4921a6e83ac191134d2836348c29d27a738189ff73ab48"
+VGA_NAME = f"seabios-vgabios-bochs-{VERSION}.bin"
+VGA_SHA256 = "46d8077f1adb447daee589f74eb44dff65d35caf37a34d6d8f39d8d892579b86"
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DESTINATION = os.path.join(ROOT, "workspace", "assets", "firmware")
