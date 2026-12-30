@@ -43,8 +43,12 @@ const E1000E_IDS: &[u16] = &[
 ];
 
 pub fn init() {
+    while init_one() {}
+}
+
+fn init_one() -> bool {
     let Some(probe) = probe_e1000_pci(E1000E_IDS) else {
-        return;
+        return false;
     };
 
     log::info!(
@@ -54,6 +58,28 @@ pub fn init() {
         probe.pci_dev.address
     );
 
+    let handle = match probe.pci_dev.claim("e1000e") {
+        Ok(handle) => handle,
+        Err(_) => return true,
+    };
+
+    if let Some(bar) = probe.pci_dev.read_bar(0).or_else(|| probe.pci_dev.read_bar(1)) {
+        let (base, kind) = match bar {
+            pci::Bar::Io { port } => (port as u64, crate::hardware::device::BarKind::Io),
+            pci::Bar::Memory32 { addr, .. } => {
+                (addr as u64, crate::hardware::device::BarKind::Memory32)
+            }
+            pci::Bar::Memory64 { addr, .. } => {
+                (addr, crate::hardware::device::BarKind::Memory64)
+            }
+        };
+        if handle.claim_bar(0, base, 0x2_0000, kind).is_err() {
+            log::error!("E1000e: BAR resource conflict");
+            handle.fail();
+            return true;
+        }
+    }
+
     let sbdf = Sbdf::new(
         0,
         probe.pci_dev.address.bus,
@@ -61,6 +87,9 @@ pub fn init() {
         probe.pci_dev.address.function,
     );
     let dma = KernelDma::for_sbdf(sbdf);
+    if let Some(domain) = crate::hardware::iommu::find_domain(sbdf) {
+        handle.claim_iommu_domain(domain.id().0 as u32);
+    }
 
     let mut init_ok = None;
     for attempt in 0..3 {
@@ -101,12 +130,18 @@ pub fn init() {
             let iface = register_device(dev.clone());
 
             // --- Wire up NIC interrupt: MSI-X => MSI => INTx fallback ---
-            // e1000e supports both MSI and MSI-X; prefer MSI-X for future
-            // multi-queue support.
             #[cfg(target_arch = "x86_64")]
             let (irq, vector) = msi::probe_and_enable(&probe.pci_dev, true);
             #[cfg(target_arch = "riscv64")]
             let (irq, vector) = (0, 0);
+            #[cfg(target_arch = "x86_64")]
+            if irq != 0 && irq != 0xFF {
+                handle.claim_irq(irq);
+                let cmd = probe.pci_dev.read_config_u16(pci::config::COMMAND);
+                if (cmd & pci::command::INTERRUPT_DISABLE) != 0 {
+                    handle.claim_msix(1);
+                }
+            }
 
             #[cfg(target_arch = "riscv64")]
             {
@@ -143,9 +178,12 @@ pub fn init() {
 
                 set_nic_device(dev, irq);
             }
+            let _ = handle.start();
         }
         None => {
             log::error!("E1000e: init failed");
+            handle.fail();
         }
     }
+    true
 }

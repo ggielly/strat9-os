@@ -42,6 +42,7 @@ pub mod switch;
 pub mod virtio_net;
 
 pub use net_core::{NetError, NetMedia, NetworkDevice, MTU};
+use crate::hardware::pci_client;
 
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 use spin::RwLock;
@@ -128,28 +129,49 @@ pub fn spurious_irq_count() -> u32 {
     NIC_SPURIOUS_IRQS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-/// Global reference to the first NIC device, used by `nic_handler` to call
-/// `handle_interrupt()`.  Set via `set_nic_device()` after PCI probe.
-///
-/// # TODO (multi-NIC)
-///
-/// This only supports a single NIC.  When multiple NICs are present the
-/// handler should iterate all registered devices or use per-IRQ dispatch.
-static NIC_DEVICE: crate::sync::SpinLock<Option<Arc<dyn NetworkDevice>>> =
-    crate::sync::SpinLock::new(None);
+struct NicIrqBinding {
+    irq: u8,
+    resource: usize,
+    device: Arc<dyn NetworkDevice>,
+}
+
+/// Per-device IRQ bindings. Multiple NICs may share the same vector (INTx)
+/// or use distinct MSI/MSI-X vectors; the IDT handler iterates all bindings
+/// and each device acknowledges its own interrupt source.
+static IRQ_BINDINGS: crate::sync::SpinLock<Vec<NicIrqBinding>> =
+    crate::sync::SpinLock::new(Vec::new());
 
 /// Store a NIC device reference and its IRQ line for the IDT handler.
 ///
 /// Called from NIC drivers (`e1000_drv`, `e1000e_drv`, `virtio_net`, …)
-/// after successful initialisation.
+/// after successful initialisation. Can be called for every NIC instance.
 pub fn set_nic_device(dev: Arc<dyn NetworkDevice>, irq: u8) {
-    NIC_IRQ_LINE.store(irq, core::sync::atomic::Ordering::Relaxed);
-    NIC_RESOURCE.store(
-        device_resource_id(&dev),
-        core::sync::atomic::Ordering::Release,
+    let resource = device_resource_id(&dev);
+    {
+        let mut bindings = IRQ_BINDINGS.lock();
+        bindings.retain(|b| b.resource != resource);
+        bindings.push(NicIrqBinding {
+            irq,
+            resource,
+            device: dev,
+        });
+        if NIC_IRQ_LINE.load(core::sync::atomic::Ordering::Relaxed) == 0xFF {
+            NIC_IRQ_LINE.store(irq, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    if NIC_RESOURCE.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        NIC_RESOURCE.store(resource, core::sync::atomic::Ordering::Release);
+    }
+    log::info!(
+        "NIC dispatch registered for IRQ {} (resource {:#x})",
+        irq,
+        resource
     );
-    *NIC_DEVICE.lock() = Some(dev);
-    log::info!("NIC dispatch set for IRQ {}", irq);
+}
+
+/// Number of IRQ-bound NIC devices.
+pub fn nic_irq_count() -> usize {
+    IRQ_BINDINGS.lock().len()
 }
 
 /// True when a NIC IRQ handler is registered (N2 rings will be drained).
@@ -157,7 +179,7 @@ pub fn set_nic_device(dev: Arc<dyn NetworkDevice>, irq: u8) {
 /// Syscall TX uses the N2 ring only in this case; otherwise it transmits
 /// directly so packets are not stuck in an undrained ring.
 pub fn nic_irq_ready() -> bool {
-    NIC_DEVICE.lock().is_some()
+    !IRQ_BINDINGS.lock().is_empty()
 }
 
 // ---------------------------------------------------------------------------
@@ -197,34 +219,42 @@ fn frame_hash(frame: &[u8]) -> u32 {
     hash
 }
 
-/// Called from `idt.rs:nic_handler`.  Dispatches to the registered NIC's
-/// `handle_interrupt()` (reads ICR, coalescing, TX reclaim).
-/// If the N2 data plane is active, drains received packets into the RX
-/// ring before waking strate-net.
+/// Called from `idt.rs:nic_handler`.  Dispatches to every IRQ-bound NIC:
+/// each device acknowledges its own interrupt source (ICR), updates link state
+/// and drains RX into the N2 data plane.
 ///
 /// This runs in interrupt context: it is deliberately bounded, performs no
-/// allocation, no logging and no TX work.  TX is drained by `flush_tx()`
-/// from the caller (or by the poll thread once P1 is enabled).
+/// allocation, no logging and no TX work.  TX is drained by `flush_tx()`.
 pub fn handle_interrupt() {
-    // Phase 1: acknowledge the device.  Clone the Arc so we do not hold the
-    // registry lock while touching the data plane.
-    let dev = {
-        let guard = NIC_DEVICE.lock();
-        guard.as_ref().map(|d| {
-            d.handle_interrupt();
-            d.clone()
-        })
-    };
-    let Some(dev) = dev else {
-        // Spurious: some other device shares this vector, or the NIC IRQ
-        // fired before a driver registered. Silent, otherwise a hot
-        // interrupt line floods the console and starves the shell.
-        NIC_SPURIOUS_IRQS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        return;
+    // Snapshot the bindings without holding the IRQ-safe lock while touching
+    // the data plane or the device. Bounded by the number of NICs (usually 1-4).
+    let bindings: Vec<(Arc<dyn NetworkDevice>, u64)> = {
+        let guard = IRQ_BINDINGS.lock();
+        if guard.is_empty() {
+            NIC_SPURIOUS_IRQS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        guard
+            .iter()
+            .map(|b| (b.device.clone(), b.resource as u64))
+            .collect()
     };
 
-    hotplug::update_link(device_resource_id(&dev) as u64, dev.link_up(), dev.epoch());
-    let resource = NIC_RESOURCE.load(core::sync::atomic::Ordering::Acquire) as u64;
+    for (dev, resource) in bindings {
+        handle_device_interrupt(&dev, resource);
+    }
+
+    let tid_u64 = STRATE_NET_TID.load(core::sync::atomic::Ordering::Relaxed);
+    if tid_u64 != 0 {
+        let _ = crate::process::scheduler::wake_task(crate::process::TaskId(tid_u64));
+    }
+}
+
+/// Phase 1/2 for one NIC: acknowledge, update link, drain RX ring.
+fn handle_device_interrupt(dev: &Arc<dyn NetworkDevice>, resource: u64) {
+    dev.handle_interrupt();
+
+    hotplug::update_link(resource, dev.link_up(), dev.epoch());
     let (queue_count, queue0) = {
         let guard = NIC_DATA_PLANE.lock();
         match guard.as_ref() {
@@ -244,7 +274,6 @@ pub fn handle_interrupt() {
 
     let mut buf = [0u8; 2048];
     let mut budget = 64usize;
-    let mut rx_count = 0usize;
     while budget > 0 {
         budget -= 1;
         match dev.receive(&mut buf) {
@@ -267,17 +296,9 @@ pub fn handle_interrupt() {
                     queue.set_link(dev.link_up(), 0);
                     queue.event.notify();
                 }
-                rx_count += 1;
             }
             _ => break,
         }
-    }
-
-    let _ = rx_count;
-
-    let tid_u64 = STRATE_NET_TID.load(core::sync::atomic::Ordering::Relaxed);
-    if tid_u64 != 0 {
-        let _ = crate::process::scheduler::wake_task(crate::process::TaskId(tid_u64));
     }
 }
 
@@ -410,10 +431,26 @@ pub fn unregister_device(resource: usize) -> bool {
         }
     };
     if let Some(entry) = removed {
-        if NIC_RESOURCE.load(core::sync::atomic::Ordering::Acquire) == resource {
-            *NIC_DEVICE.lock() = None;
-            NIC_RESOURCE.store(0, core::sync::atomic::Ordering::Release);
-            NIC_IRQ_LINE.store(0xFF, core::sync::atomic::Ordering::Relaxed);
+        let default_removed =
+            NIC_RESOURCE.load(core::sync::atomic::Ordering::Acquire) == resource;
+        let (next_irq, next_resource) = {
+            let mut bindings = IRQ_BINDINGS.lock();
+            bindings.retain(|b| b.resource != resource);
+            if default_removed {
+                match bindings.first() {
+                    Some(first) => (first.irq, first.resource),
+                    None => (0xFF, 0),
+                }
+            } else {
+                (
+                    NIC_IRQ_LINE.load(core::sync::atomic::Ordering::Relaxed),
+                    NIC_RESOURCE.load(core::sync::atomic::Ordering::Acquire),
+                )
+            }
+        };
+        if default_removed {
+            NIC_IRQ_LINE.store(next_irq, core::sync::atomic::Ordering::Relaxed);
+            NIC_RESOURCE.store(next_resource, core::sync::atomic::Ordering::Release);
         }
         hotplug::push(hotplug::DeviceEvent::new(
             strat9_abi::net::event::DEVICE_REMOVE,
@@ -563,27 +600,80 @@ pub fn try_register_strate_net() {
     }
 }
 
+fn probe_e1000e() -> Result<(), &'static str> {
+    e1000e_drv::init();
+    Ok(())
+}
+fn probe_igc() -> Result<(), &'static str> {
+    igc_drv::init();
+    Ok(())
+}
+fn probe_e1000() -> Result<(), &'static str> {
+    e1000_drv::init();
+    Ok(())
+}
+fn probe_virtio_net() -> Result<(), &'static str> {
+    virtio_net::init();
+    Ok(())
+}
+fn probe_iwlwifi() -> Result<(), &'static str> {
+    iwlwifi_drv::init();
+    Ok(())
+}
+
+const NET_INTEL_CRIT: [pci_client::ProbeCriteria; 1] = [pci_client::ProbeCriteria {
+    vendor_id: Some(pci_client::vendor::INTEL),
+    device_id: None,
+    class_code: Some(pci_client::class::NETWORK),
+    subclass: None,
+    prog_if: None,
+}];
+const NET_ANY_CRIT: [pci_client::ProbeCriteria; 1] = [pci_client::ProbeCriteria {
+    vendor_id: None,
+    device_id: None,
+    class_code: Some(pci_client::class::NETWORK),
+    subclass: None,
+    prog_if: None,
+}];
+
+crate::driver_descriptor!(DRIVER_E1000E, "e1000e", crate::hardware::driver::DriverClass::Net, 10, &NET_INTEL_CRIT, probe_e1000e);
+crate::driver_descriptor!(DRIVER_IGC, "igc", crate::hardware::driver::DriverClass::Net, 20, &NET_INTEL_CRIT, probe_igc);
+crate::driver_descriptor!(DRIVER_E1000, "e1000", crate::hardware::driver::DriverClass::Net, 30, &NET_INTEL_CRIT, probe_e1000);
+crate::driver_descriptor!(DRIVER_VIRTIO_NET, "virtio_net", crate::hardware::driver::DriverClass::Net, 40, &NET_ANY_CRIT, probe_virtio_net);
+crate::driver_descriptor!(DRIVER_IWLWIFI, "iwlwifi", crate::hardware::driver::DriverClass::Net, 70, &NET_INTEL_CRIT, probe_iwlwifi);
+
+#[cfg(target_arch = "x86_64")]
+mod legacy_drivers {
+    use super::{pcnet_drv, pci_client, rtl8139_drv};
+
+    fn probe_pcnet() -> Result<(), &'static str> {
+        pcnet_drv::init();
+        Ok(())
+    }
+    fn probe_rtl8139() -> Result<(), &'static str> {
+        rtl8139_drv::init();
+        Ok(())
+    }
+    const NET_ANY_CRIT: [pci_client::ProbeCriteria; 1] = [pci_client::ProbeCriteria {
+        vendor_id: None,
+        device_id: None,
+        class_code: Some(pci_client::class::NETWORK),
+        subclass: None,
+        prog_if: None,
+    }];
+    crate::driver_descriptor!(DRIVER_PCNET, "pcnet", crate::hardware::driver::DriverClass::Net, 50, &NET_ANY_CRIT, probe_pcnet);
+    crate::driver_descriptor!(DRIVER_RTL8139, "rtl8139", crate::hardware::driver::DriverClass::Net, 60, &NET_ANY_CRIT, probe_rtl8139);
+}
+
 /// Performs the init operation.
 pub fn init() {
     log::info!("[net] Scanning for network devices...");
-    // Probe modern Intel first, then legacy fallback.
-    e1000e_drv::init();
-    igc_drv::init();
-    e1000_drv::init();
-    #[cfg(target_arch = "x86_64")]
-    pcnet_drv::init();
-    #[cfg(target_arch = "x86_64")]
-    rtl8139_drv::init();
-    virtio_net::init();
-    // Wi-Fi is optional and only registered once the firmware is alive.
-    iwlwifi_drv::init();
+    crate::hardware::driver::run_class(crate::hardware::driver::DriverClass::Net);
     if let Err(e) = scheme::register_net_scheme() {
         log::warn!("[net] Failed to register net scheme: {:?}", e);
     }
     // Initialise the N2 data plane if any NIC was registered.
     init_data_plane();
-    // The hotplug watchdog is started later by `hardware::init()`, once the
-    // timer subsystem is available.
 }
 
 // ── N2 data-plane global instance ─────────────────────────────────────────

@@ -191,27 +191,24 @@ fn pci_init() -> Result<(), ComponentInitError> {
     Ok(())
 }
 
-/// Storage drivers (VirtIO block, AHCI, NVMe).
-///
-/// Probing already ran inside `pci_init` -> `hardware::init()` -> `storage::init()`,
-/// guarded by `STORAGE_ENABLED`. Re-running each driver here duplicated the
-/// PCI scan and logs; this stage only confirms the marker.
-#[component::init_component(hardware, priority = 2, depends_on = pci_init)]
+/// Storage drivers (VirtIO block, AHCI, NVMe), via the driver registry.
+#[component::init_component(hardware, priority = 3, depends_on = pci_init)]
 fn storage_init() -> Result<(), ComponentInitError> {
     if !crate::debug_cfg::STORAGE_ENABLED {
         log::warn!("[component] Storage init disabled (STORAGE_ENABLED=false)");
         return Ok(());
     }
-    log::info!("[component] Storage drivers initialized (probed by pci_init)");
+    crate::hardware::storage::init();
+    crate::arch::speaker::beep_phase(10); // Storage
+    log::info!("[component] Storage drivers initialized");
     Ok(())
 }
 
-/// Network drivers (VirtIO net, E1000).
-///
-/// Real probe already ran in `pci_init` -> `hardware::init()` -> `nic::init()`.
-/// This stage only confirms the registry state instead of probing a second time.
-#[component::init_component(hardware, priority = 1, depends_on = pci_init)]
+/// Network drivers (VirtIO net, E1000, …), via the driver registry.
+#[component::init_component(hardware, priority = 2, depends_on = pci_init)]
 fn nic_init() -> Result<(), ComponentInitError> {
+    crate::hardware::nic::init();
+    crate::arch::speaker::beep_phase(9); // NIC
     let interfaces = crate::hardware::nic::list_interfaces().len();
     if interfaces == 0 {
         log::warn!("[component] Network drivers initialized (no interface registered)");
@@ -225,11 +222,20 @@ fn nic_init() -> Result<(), ComponentInitError> {
 }
 
 /// Timer subsystem (HPET, RTC, APIC timer start).
-///
-/// `hardware::init()` already called `hardware::timer::init()`.
-#[component::init_component(hardware, priority = 2, depends_on = pci_init)]
+#[component::init_component(hardware, priority = 1, depends_on = pci_init)]
 fn timer_init() -> Result<(), ComponentInitError> {
-    log::info!("[component] Timer subsystem initialized (probed by pci_init)");
+    crate::hardware::timer::init();
+    crate::arch::speaker::beep_phase(11); // Timer
+    log::info!("[component] Timer subsystem initialized");
+    Ok(())
+}
+
+/// GPU / framebuffer drivers (VirtIO GPU, AMD GPU, framebuffer).
+#[component::init_component(hardware, priority = 4, depends_on = pci_init)]
+fn gpu_init() -> Result<(), ComponentInitError> {
+    crate::hardware::gpu_init();
+    crate::arch::speaker::beep_phase(15); // Framebuffer
+    log::info!("[component] GPU/framebuffer drivers initialized");
     Ok(())
 }
 

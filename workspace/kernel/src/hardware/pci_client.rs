@@ -26,8 +26,10 @@ pub use crate::arch::pci::{
     cap_id, class, command, config, device, intel_eth, msi_cap, msi_ctrl, msix_cap, msix_ctrl,
     net_subclass, sata_progif, storage_subclass, vendor, MSI_ADDR_BASE, MSI_ADDR_DEST_SHIFT,
 };
+use crate::hardware::device::{Device, DeviceError};
+use crate::hardware::device as device_registry;
 use crate::vfs::{self, OpenFlags};
-use alloc::{format, string::String, vec::Vec};
+use alloc::{format, string::String, sync::Arc, vec::Vec};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bar {
@@ -59,6 +61,8 @@ pub struct PciDevice {
     pub address: PciAddress,
     pub vendor_id: u16,
     pub device_id: u16,
+    pub subsystem_vendor_id: u16,
+    pub subsystem_device_id: u16,
     pub class_code: u8,
     pub subclass: u8,
     pub prog_if: u8,
@@ -186,10 +190,21 @@ fn parse_inventory_line(line: &str) -> Option<PciDevice> {
     let revision = parse_hex_u8(rev)?;
     let interrupt_line = irq.parse::<u8>().unwrap_or(0);
 
+    let mut subsystem_vendor_id = 0u16;
+    let mut subsystem_device_id = 0u16;
+    if let Some(subsys) = parts.next() {
+        if let Some((sv, sd)) = subsys.split_once(':') {
+            subsystem_vendor_id = parse_hex_u16(sv).unwrap_or(0);
+            subsystem_device_id = parse_hex_u16(sd).unwrap_or(0);
+        }
+    }
+
     Some(PciDevice {
         address: PciAddress::new(bus, device, function),
         vendor_id,
         device_id,
+        subsystem_vendor_id,
+        subsystem_device_id,
         class_code,
         subclass,
         prog_if,
@@ -493,6 +508,49 @@ impl PciDevice {
         cmd |= command::IO_SPACE;
         self.write_config_u16(config::COMMAND, cmd);
     }
+
+    /// Subsystem vendor/device IDs (PCI config 0x2C). Returns cached fields
+    /// when the inventory provided them, otherwise reads config space once.
+    pub fn subsystem_ids(&self) -> (u16, u16) {
+        if self.subsystem_vendor_id != 0 || self.subsystem_device_id != 0 {
+            return (self.subsystem_vendor_id, self.subsystem_device_id);
+        }
+        let raw = self.read_config_u32(0x2C);
+        ((raw & 0xFFFF) as u16, (raw >> 16) as u16)
+    }
+
+    /// Register this PCI function in the global device registry (idempotent).
+    pub fn register_device(&self, name: &str) -> Result<Arc<Device>, DeviceError> {
+        let (sv, sd) = self.subsystem_ids();
+        let dev_id = self.device_id;
+        device_registry::get_or_register_pci(
+            self.address.bus,
+            self.address.device,
+            self.address.function,
+            self.vendor_id,
+            dev_id,
+            sv,
+            sd,
+            self.class_code,
+            self.subclass,
+            self.prog_if,
+            self.revision,
+            name,
+        )
+    }
+
+    /// Claim this PCI function for `driver`. Fails with `AlreadyClaimed` when
+    /// another driver already owns (or failed on) the device.
+    pub fn claim(&self, driver: &'static str) -> Result<Arc<Device>, DeviceError> {
+        let handle = self.register_device(driver)?;
+        handle.claim(driver)?;
+        Ok(handle)
+    }
+
+    /// Mark a previously claimed/attempted device as failed (probe error).
+    pub fn fail_claim(&self) {
+        device_registry::fail_pci(self.address.bus, self.address.device, self.address.function);
+    }
 }
 
 /// Performs the all devices operation.
@@ -511,6 +569,8 @@ pub fn all_devices() -> Vec<PciDevice> {
                 address: PciAddress::new(d.address.bus, d.address.device, d.address.function),
                 vendor_id: d.vendor_id,
                 device_id: d.device_id,
+                subsystem_vendor_id: 0,
+                subsystem_device_id: 0,
                 class_code: d.class_code,
                 subclass: d.subclass,
                 prog_if: d.prog_if,
@@ -531,6 +591,8 @@ pub fn all_devices() -> Vec<PciDevice> {
                 address: PciAddress::new(d.bus, d.device, d.function),
                 vendor_id: d.vendor_id,
                 device_id: d.device_id,
+                subsystem_vendor_id: 0,
+                subsystem_device_id: 0,
                 class_code: d.class_code,
                 subclass: d.subclass,
                 prog_if: d.prog_if,
@@ -581,12 +643,20 @@ pub fn probe_all(criteria: ProbeCriteria) -> Vec<PciDevice> {
     all_devices()
         .into_iter()
         .filter(|d| criteria.matches(d))
+        .filter(|d| {
+            !device_registry::is_pci_claimed(d.address.bus, d.address.device, d.address.function)
+        })
         .collect()
 }
 
 /// Performs the probe first operation.
 pub fn probe_first(criteria: ProbeCriteria) -> Option<PciDevice> {
-    all_devices().into_iter().find(|d| criteria.matches(d))
+    all_devices()
+        .into_iter()
+        .filter(|d| criteria.matches(d))
+        .find(|d| {
+            !device_registry::is_pci_claimed(d.address.bus, d.address.device, d.address.function)
+        })
 }
 
 /// Performs the invalidate cache operation.
