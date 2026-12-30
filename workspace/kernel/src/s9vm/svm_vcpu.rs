@@ -48,7 +48,8 @@ use crate::{
         exit::ExitClass,
         fpu::FpuSwitch,
         guest::GuestState,
-        msr::{self, MsrModel},
+        msr::{self, MsrModel, MsrStateSnapshot},
+        snapshot::FpuStateSnapshot,
         svm::{self, GuestGprs},
         svm_caps::{self, feature},
         svm_state::{self, IOPM_BYTES, MSRPM_BYTES},
@@ -430,6 +431,32 @@ impl SvmVcpu {
     /// Per-vCPU MSR shadow state.
     pub fn msr_mut(&mut self) -> &mut MsrModel {
         &mut self.msr
+    }
+
+    /// Snapshot of every MSR shadow.
+    pub const fn msr_state(&self) -> MsrStateSnapshot {
+        self.msr.snapshot()
+    }
+
+    /// Snapshot of the guest FPU/XSAVE state.
+    pub fn fpu_state(&self) -> FpuStateSnapshot {
+        self.fpu.snapshot()
+    }
+
+    /// Restores the MSR shadows and guest FPU state from a snapshot.
+    pub fn restore_cpu_state(
+        &mut self,
+        msr: &MsrStateSnapshot,
+        fpu: &FpuStateSnapshot,
+    ) -> Result<(), crate::s9vm::vcpu::VcpuError> {
+        self.msr
+            .restore(msr)
+            .map_err(|_| crate::s9vm::vcpu::VcpuError::InvalidCpuState)?;
+        if !self.fpu.restore(fpu) {
+            return Err(crate::s9vm::vcpu::VcpuError::InvalidCpuState);
+        }
+        self.sync_msr_state();
+        Ok(())
     }
 
     /// Interrupt-shadow state in the VT-x interruptibility encoding (bit 0 =

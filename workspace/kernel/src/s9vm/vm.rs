@@ -64,8 +64,9 @@ use crate::{
         mmu::{EptMemType, Perms as MmuPerms, PAGE_SIZE},
         smp::{SmpController, DEFAULT_TSC_HZ},
         smp_ipi::{self, IpiAction},
+        msr::MsrStateSnapshot,
         snapshot::{
-            CpuStateSnapshot, DeviceState, MemoryRegion, SnapshotError,
+            CpuStateSnapshot, DeviceState, FpuStateSnapshot, MemoryRegion, SnapshotError,
             VcpuSnapshot as SnapshotVcpu, WorldSnapshot,
         },
         system::{cr8_to_tpr, decode_cr8_access, tpr_to_cr8, Cr8Access},
@@ -795,6 +796,8 @@ pub struct VcpuSlot {
     guest: Option<GuestState>,
     /// Hardware context (created on the first `RUN`).
     hardware: Option<HwVcpu>,
+    /// Snapshot MSR/FPU state waiting for the next hardware context.
+    pending_cpu: Option<(MsrStateSnapshot, FpuStateSnapshot)>,
     /// Guest local APIC (architectural state, MMIO page and x2APIC MSR).
     apic: Arc<SpinLock<LocalApic>>,
     /// NMI pending injection at the next `RUN`.
@@ -1130,6 +1133,7 @@ fn new_vcpu_slot(id: u64, apic_id: u32) -> VcpuSlot {
         regs,
         guest: None,
         hardware: None,
+        pending_cpu: None,
         apic: Arc::new(SpinLock::new(LocalApic::new(apic_id))),
         pending_nmi: false,
         smp_init_pending: false,
@@ -2035,6 +2039,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps, resume: bool) -> Result<bool, RunEr
         world_id,
         pointer,
         hardware,
+        pending_cpu,
         regs,
         guest,
         pending_nmi,
@@ -2075,6 +2080,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps, resume: bool) -> Result<bool, RunEr
             world.record.id,
             pointer,
             slot.hardware.take(),
+            slot.pending_cpu.take(),
             slot.regs,
             slot.guest.take(),
             core::mem::replace(&mut slot.pending_nmi, false),
@@ -2094,6 +2100,7 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps, resume: bool) -> Result<bool, RunEr
         world_id,
         vcpu_id,
         hardware,
+        pending_cpu,
         regs,
         guest,
         pending_nmi,
@@ -2181,6 +2188,15 @@ pub fn run_vcpu(vcpu_id: u64, caps: &HwCaps, resume: bool) -> Result<bool, RunEr
                         result = Err(RunError::Hardware(error));
                     } else {
                         guest_loaded = true;
+                        if let Some((msr, fpu)) = registry.pending_cpu.take() {
+                            match hardware.restore_cpu_state(&msr, &fpu) {
+                                Ok(()) => {}
+                                Err(error) => {
+                                    registry.pending_cpu = Some((msr, fpu));
+                                    result = Err(RunError::Hardware(error));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2675,6 +2691,7 @@ struct RunRegistryGuard {
     world_id: u64,
     vcpu_id: u64,
     hardware: Option<HwVcpu>,
+    pending_cpu: Option<(MsrStateSnapshot, FpuStateSnapshot)>,
     regs: VmmRegs,
     guest: Option<GuestState>,
     pending_nmi: bool,
@@ -2693,6 +2710,9 @@ impl Drop for RunRegistryGuard {
         slot.in_guest = false;
         slot.regs = self.regs;
         slot.guest = self.guest;
+        if self.pending_cpu.is_some() {
+            slot.pending_cpu = self.pending_cpu.take();
+        }
         slot.pending_nmi |= self.pending_nmi;
         if let Some(hardware) = self.hardware.take() {
             slot.hardware = Some(hardware);
@@ -2731,6 +2751,7 @@ fn apply_pending_smp(slot: &mut VcpuSlot) {
         slot.regs = real_mode_regs(0xFFFF0);
         slot.regs.rsp = rsp;
         slot.guest = None;
+        slot.pending_cpu = None;
         slot.smp_init_pending = false;
         slot.pending_nmi = false;
     }
@@ -2738,6 +2759,7 @@ fn apply_pending_smp(slot: &mut VcpuSlot) {
         slot.regs = real_mode_regs(u64::from(vector) << 12);
         slot.regs.rsp = rsp;
         slot.guest = None;
+        slot.pending_cpu = None;
         slot.pending_nmi = false;
     }
 }
@@ -4919,7 +4941,14 @@ fn cleanup_vcpu(vcpu_id: u64) {
     let hardware = {
         let mut worlds = WORLDS.lock();
         match locate_slot(&mut worlds, vcpu_id) {
-            Some((world, index)) => world.vcpus[index].hardware.take(),
+            Some((world, index)) => {
+                let hardware = world.vcpus[index].hardware.take();
+                if let Some(hardware) = hardware.as_ref() {
+                    world.vcpus[index].pending_cpu =
+                        Some((hardware.msr_state(), hardware.fpu_state()));
+                }
+                hardware
+            }
             None => None,
         }
     };
@@ -5501,6 +5530,7 @@ pub fn set_vcpu_regs(
     }
     slot.regs = *regs;
     slot.guest = None;
+    slot.pending_cpu = None;
     Ok(())
 }
 
@@ -5583,10 +5613,11 @@ pub enum SnapshotRestoreError {
 /// Exports a complete snapshot of a stopped world.
 ///
 /// The snapshot contains the world name, command line, every vCPU register
-/// block and local APIC state, every mapped guest memory region and one device
-/// state blob (block disk, RNG generator, balloon page set). Returns `None`
-/// when the world does not exist, is closing, has an active `RUN`, or memory /
-/// IOMMU work is in progress.
+/// block, complete guest CPU state (including MSR shadows and guest FPU/XSAVE
+/// state) and local APIC state, every mapped guest memory region, the device
+/// model state blob and the IOMMU model. Returns `None` when the world does
+/// not exist, is closing, has an active `RUN`, or memory / IOMMU work is in
+/// progress.
 pub fn export_snapshot(world_id: u64) -> Option<Vec<u8>> {
     let worlds = WORLDS.lock();
     let world = worlds.get(&world_id)?;
@@ -5609,14 +5640,15 @@ fn encode_world_snapshot(world: &World) -> Option<Vec<u8>> {
     snapshot.cmdline = world.cmdline[..world.cmdline_len].to_vec();
     for slot in &world.vcpus {
         let apic = slot.apic.lock().snapshot();
-        let cpu = match slot.hardware.as_ref() {
-            Some(hardware) => CpuStateSnapshot::from_guest(hardware.guest()),
-            None => CpuStateSnapshot::from_guest(
-                &slot
-                    .guest
-                    .unwrap_or_else(|| GuestState::from_abi_regs(&slot.regs)),
-            ),
-        };
+        let guest_state = slot
+            .guest
+            .unwrap_or_else(|| GuestState::from_abi_regs(&slot.regs));
+        let mut cpu = CpuStateSnapshot::from_guest(&guest_state);
+        if let Some(hardware) = slot.hardware.as_ref() {
+            cpu.set_extended(hardware.msr_state(), hardware.fpu_state());
+        } else if let Some((msr, fpu)) = slot.pending_cpu.as_ref() {
+            cpu.set_extended(*msr, fpu.clone());
+        }
         snapshot.vcpus.push(SnapshotVcpu {
             id: slot.id,
             apic_id: slot.apic_id,
@@ -5766,6 +5798,7 @@ fn restore_world_snapshot(
         slot.regs = snap_vcpu.regs;
         slot.guest = Some(snap_vcpu.cpu.to_guest());
         slot.hardware = None;
+        slot.pending_cpu = Some((snap_vcpu.cpu.msr, snap_vcpu.cpu.fpu.clone()));
         slot.pending_nmi = snap_vcpu.pending_nmi;
         slot.smp_init_pending = snap_vcpu.smp_init_pending;
         slot.smp_startup_pending = snap_vcpu.smp_startup_pending;

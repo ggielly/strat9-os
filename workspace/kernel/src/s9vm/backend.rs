@@ -47,7 +47,8 @@ use crate::s9vm::{
     caps::HwCaps,
     exit::{self, ExitReason},
     guest::GuestState,
-    msr::MsrModel,
+    msr::{MsrModel, MsrStateSnapshot},
+    snapshot::FpuStateSnapshot,
     svm, svm_exit,
     svm_vcpu::{SvmVcpu, SvmVcpuError},
     svm_vmcb::exit_code,
@@ -419,6 +420,41 @@ impl HwVcpu {
             // SAFETY: caller contract.
             Self::Vmx(v) => unsafe { v.emulate_xsetbv() },
             Self::Svm(s) => s.vcpu.emulate_xsetbv().map_err(VcpuError::from),
+        }
+    }
+
+    /// Snapshot of every MSR shadow.
+    pub fn msr_state(&self) -> MsrStateSnapshot {
+        match self {
+            Self::Vmx(v) => v.msr_state(),
+            Self::Svm(s) => s.vcpu.msr_state(),
+        }
+    }
+
+    /// Snapshot of the guest FPU/XSAVE state.
+    pub fn fpu_state(&self) -> FpuStateSnapshot {
+        match self {
+            Self::Vmx(v) => v.fpu_state(),
+            Self::Svm(s) => s.vcpu.fpu_state(),
+        }
+    }
+
+    /// Restores the MSR shadows and guest FPU state before guest entry.
+    ///
+    /// # Safety
+    /// VT-x: the control block must be loaded and the guest inactive.
+    pub unsafe fn restore_cpu_state(
+        &mut self,
+        msr: &MsrStateSnapshot,
+        fpu: &FpuStateSnapshot,
+    ) -> Result<(), VcpuError> {
+        match self {
+            Self::Vmx(v) => {
+                v.restore_cpu_state(msr, fpu)?;
+                // SAFETY: caller contract.
+                unsafe { v.sync_msr_state() }
+            }
+            Self::Svm(s) => s.vcpu.restore_cpu_state(msr, fpu),
         }
     }
 

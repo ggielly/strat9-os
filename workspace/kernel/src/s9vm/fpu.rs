@@ -34,6 +34,7 @@
 
 use alloc::vec::Vec;
 
+use super::snapshot::FpuStateSnapshot;
 use super::svm_state::validate_xcr0;
 
 /// FPU switching errors.
@@ -84,14 +85,22 @@ impl FpuArea {
             .map_err(|_| FpuError::OutOfMemory)?;
         chunks.resize(count, Chunk([0; 64]));
         let mut area = Self { chunks };
+        area.reset();
+        Ok(area)
+    }
+
+    /// Restores the architectural reset image.
+    fn reset(&mut self) {
+        for chunk in &mut self.chunks {
+            chunk.0 = [0; 64];
+        }
         // The legacy area is restored as-is by `fxrstor64`, so the x87 control
         // word and MXCSR must both carry their reset values: a zero control
         // word would unmask every x87 exception, and a zero MXCSR every SIMD
         // exception. (XRSTOR also honours these bytes when XSTATE_BV is clear.)
-        area.chunks[0].0[0..2].copy_from_slice(&X87_CONTROL_RESET.to_le_bytes());
+        self.chunks[0].0[0..2].copy_from_slice(&X87_CONTROL_RESET.to_le_bytes());
         // MXCSR lives at byte 24 of both the FXSAVE and XSAVE legacy areas.
-        area.chunks[0].0[24..28].copy_from_slice(&0x1F80u32.to_le_bytes());
-        Ok(area)
+        self.chunks[0].0[24..28].copy_from_slice(&0x1F80u32.to_le_bytes());
     }
 
     fn ptr(&mut self) -> *mut u8 {
@@ -206,6 +215,43 @@ impl FpuSwitch {
     /// XCR0 as seen by the guest (`None` while it follows the host's).
     pub fn guest_xcr0(&self) -> Option<u64> {
         (self.guest_xcr0 != 0).then_some(self.guest_xcr0)
+    }
+
+    /// Captures the guest XSAVE/FPU image and its XCR0.
+    pub fn snapshot(&self) -> FpuStateSnapshot {
+        let mut image = Vec::with_capacity(self.guest.chunks.len() * 64);
+        for chunk in &self.guest.chunks {
+            image.extend_from_slice(&chunk.0);
+        }
+        FpuStateSnapshot {
+            guest_xcr0: self.guest_xcr0,
+            image,
+        }
+    }
+
+    /// Restores the guest XSAVE/FPU image and XCR0. Returns `false`, changing
+    /// nothing, when the image is invalid or does not fit this host's area.
+    pub fn restore(&mut self, snapshot: &FpuStateSnapshot) -> bool {
+        if snapshot.validate().is_err() {
+            return false;
+        }
+        if snapshot.guest_xcr0 != 0
+            && !validate_xcr0(snapshot.guest_xcr0, self.supported_xcr0 & VALIDATED_XCR0)
+        {
+            return false;
+        }
+        if snapshot.image.is_empty() {
+            self.guest.reset();
+        } else if snapshot.image.len() == self.guest.chunks.len() * 64 {
+            for (chunk, bytes) in self.guest.chunks.iter_mut().zip(snapshot.image.chunks_exact(64))
+            {
+                chunk.0.copy_from_slice(bytes);
+            }
+        } else {
+            return false;
+        }
+        self.guest_xcr0 = snapshot.guest_xcr0;
+        true
     }
 
     /// Sets the guest XCR0 after an `xsetbv`. Returns `false`, changing

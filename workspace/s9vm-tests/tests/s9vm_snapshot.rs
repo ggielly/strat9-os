@@ -18,6 +18,8 @@ mod guest;
 mod iommu;
 #[path = "../../kernel/src/s9vm/mmu.rs"]
 mod mmu;
+#[path = "../../kernel/src/s9vm/msr.rs"]
+mod msr;
 #[path = "../../kernel/src/s9vm/snapshot.rs"]
 mod snapshot;
 
@@ -29,10 +31,11 @@ use iommu::{
     DeviceId, DomainId, IommuDomainSnapshot, IommuEntry, IommuSnapshot, IommuStats, LeafSize,
 };
 use mmu::Perms;
+use msr::MsrStateSnapshot;
 use snapshot::{
-    fnv1a, CpuStateSnapshot, DeviceState, MemoryRegion, SegmentSnapshot, SnapshotError,
-    VcpuSnapshot, WorldSnapshot, CPU_STATE_VERSION, MAGIC, MAX_NAME, MAX_SNAPSHOT_BYTES,
-    MAX_VCPUS, VERSION,
+    fnv1a, CpuStateSnapshot, DeviceState, FpuStateSnapshot, MemoryRegion, SegmentSnapshot,
+    SnapshotError, VcpuSnapshot, WorldSnapshot, CPU_STATE_VERSION, MAGIC, MAX_FPU_IMAGE_BYTES,
+    MAX_NAME, MAX_SNAPSHOT_BYTES, MAX_VCPUS, VERSION,
 };
 use strat9_abi::vmm::VmmRegs;
 
@@ -59,9 +62,15 @@ fn sample_cpu() -> CpuStateSnapshot {
     };
     state.fs = Segment {
         selector: 0x33,
-        base: 0x1234_5678_9ABC_DEF0,
+        base: 0x0000_7FFF_1234_DEF0,
         limit: 0x12345,
         access_rights: guest::data_access_rights(3) | guest::AR_GRANULARITY,
+    };
+    state.gs = Segment {
+        selector: 0x2B,
+        base: 0xFFFF_8000_0000_3000,
+        limit: 0xFFFF_FFFF,
+        access_rights: guest::data_access_rights(0) | guest::AR_GRANULARITY,
     };
     state.tr = Segment {
         selector: 0x28,
@@ -80,7 +89,41 @@ fn sample_cpu() -> CpuStateSnapshot {
     state.pending_debug_exceptions = 0x4000;
     state.interruptibility = 1;
     state.activity_state = 2;
-    CpuStateSnapshot::from_guest(&state)
+    let mut cpu = CpuStateSnapshot::from_guest(&state);
+    cpu.set_extended(sample_msr(&state), sample_fpu());
+    cpu
+}
+
+fn sample_msr(state: &GuestState) -> MsrStateSnapshot {
+    MsrStateSnapshot {
+        efer: state.efer,
+        pat: state.pat,
+        star: (0x1B << 48) | (0x08 << 32),
+        lstar: 0xFFFF_8000_0000_1000,
+        cstar: 0xFFFF_8000_0000_2000,
+        sfmask: 0x3F3F_D00,
+        fs_base: state.fs.base,
+        gs_base: state.gs.base,
+        kernel_gs_base: 0xFFFF_8000_0000_4000,
+        tsc_aux: 0x1234_5678,
+        misc_enable: 0x40,
+        sysenter_cs: u64::from(state.sysenter_cs),
+        sysenter_esp: state.sysenter_esp,
+        sysenter_eip: state.sysenter_eip,
+        apic_base: 0x0000_0000_FEE0_0900,
+    }
+}
+
+fn sample_fpu() -> FpuStateSnapshot {
+    let mut image = vec![0u8; 576];
+    for (index, byte) in image[..512].iter_mut().enumerate() {
+        *byte = (index as u8).wrapping_mul(3) ^ 0x5A;
+    }
+    image[512..520].copy_from_slice(&0x7u64.to_le_bytes());
+    FpuStateSnapshot {
+        guest_xcr0: 0x7,
+        image,
+    }
 }
 
 fn sample_snapshot() -> WorldSnapshot {
@@ -431,13 +474,27 @@ fn cpu_state_dto_roundtrips_every_field() {
     assert_eq!(u32::from_le_bytes(bytes[..4].try_into().unwrap()), CPU_STATE_VERSION);
     let decoded = CpuStateSnapshot::decode(&bytes).expect("decodes");
     assert_eq!(decoded, cpu);
+    let expected_msr = sample_msr(&decoded.to_guest());
+    assert_eq!(decoded.msr, expected_msr);
+    assert_eq!(decoded.msr.star, expected_msr.star);
+    assert_eq!(decoded.msr.lstar, expected_msr.lstar);
+    assert_eq!(decoded.msr.cstar, expected_msr.cstar);
+    assert_eq!(decoded.msr.sfmask, expected_msr.sfmask);
+    assert_eq!(decoded.msr.gs_base, expected_msr.gs_base);
+    assert_eq!(decoded.msr.kernel_gs_base, expected_msr.kernel_gs_base);
+    assert_eq!(decoded.msr.tsc_aux, expected_msr.tsc_aux);
+    assert_eq!(decoded.msr.misc_enable, expected_msr.misc_enable);
+    assert_eq!(decoded.msr.apic_base, expected_msr.apic_base);
+    assert_eq!(decoded.fpu, sample_fpu());
+    assert_eq!(decoded.fpu.guest_xcr0, 0x7);
+    assert_eq!(decoded.fpu.image[512..520], 0x7u64.to_le_bytes());
     let guest = decoded.to_guest();
     assert_eq!(guest.idtr_base, 0x2_0000);
     assert_eq!(guest.idtr_limit, 0x7FF);
     assert_eq!(guest.gdtr_base, 0x1_0000);
     assert_eq!(guest.gdtr_limit, 0xFF);
     assert_eq!(guest.cs.selector, 0x10);
-    assert_eq!(guest.fs.base, 0x1234_5678_9ABC_DEF0);
+    assert_eq!(guest.fs.base, 0x0000_7FFF_1234_DEF0);
     assert_eq!(guest.fs.limit, 0x12345);
     assert!(guest.ldtr.is_unusable());
     assert_eq!(guest.tr.selector, 0x28);
@@ -496,28 +553,135 @@ fn cpu_state_dto_rejects_invalid_mutations() {
         Err(SnapshotError::InvalidValue)
     );
     let base = sample_cpu();
-    let mut invalid = base;
+    let mut invalid = base.clone();
     invalid.rflags = 0x20;
     assert_eq!(invalid.encode(), Err(SnapshotError::InvalidValue));
-    let mut invalid = base;
+    let mut invalid = base.clone();
     invalid.rflags = 0x2 | (1 << 3);
     assert_eq!(invalid.encode(), Err(SnapshotError::InvalidValue));
-    let mut invalid = base;
+    let mut invalid = base.clone();
     invalid.interruptibility = 0x10;
     assert_eq!(invalid.encode(), Err(SnapshotError::InvalidValue));
-    let mut invalid = base;
+    let mut invalid = base.clone();
     invalid.interruptibility = 0x3;
     assert_eq!(invalid.encode(), Err(SnapshotError::InvalidValue));
-    let mut invalid = base;
+    let mut invalid = base.clone();
     invalid.interruptibility = 1;
     invalid.rflags = 0x2;
     assert_eq!(invalid.encode(), Err(SnapshotError::InvalidValue));
-    let mut invalid = base;
+    let mut invalid = base.clone();
     invalid.activity_state = 4;
     assert_eq!(invalid.encode(), Err(SnapshotError::InvalidValue));
-    let mut invalid = base;
+    let mut invalid = base.clone();
     invalid.tr.access_rights |= 1 << 20;
     assert_eq!(invalid.encode(), Err(SnapshotError::InvalidValue));
+}
+
+#[test]
+fn cpu_state_dto_validates_cross_invariants() {
+    let base = sample_cpu();
+    // Long mode without paging.
+    let mut invalid = base.clone();
+    invalid.cr0 &= !(1 << 31);
+    invalid.msr.efer = invalid.efer;
+    assert_eq!(invalid.encode(), Err(SnapshotError::InvalidValue));
+    // Long mode without PAE.
+    let mut invalid = base.clone();
+    invalid.cr4 &= !(1 << 5);
+    assert_eq!(invalid.encode(), Err(SnapshotError::InvalidValue));
+    // Long mode enable without LMA.
+    let mut invalid = base.clone();
+    invalid.efer &= !(1 << 10);
+    invalid.msr.efer = invalid.efer;
+    assert_eq!(invalid.encode(), Err(SnapshotError::InvalidValue));
+    // Paging without protection.
+    let mut invalid = base.clone();
+    invalid.efer = 0;
+    invalid.msr.efer = 0;
+    invalid.cr0 &= !1;
+    assert_eq!(invalid.encode(), Err(SnapshotError::InvalidValue));
+    // LMA without LME.
+    let mut invalid = base.clone();
+    invalid.efer = (1 << 10) | (1 << 0);
+    invalid.msr.efer = invalid.efer;
+    assert_eq!(invalid.encode(), Err(SnapshotError::InvalidValue));
+    // Reserved EFER bits.
+    let mut invalid = base.clone();
+    invalid.efer |= 1 << 12;
+    invalid.msr.efer = invalid.efer;
+    assert_eq!(invalid.encode(), Err(SnapshotError::InvalidValue));
+    // MSR shadow out of sync with the guest EFER.
+    let mut invalid = base;
+    invalid.msr.efer = 0;
+    assert_eq!(invalid.encode(), Err(SnapshotError::InvalidValue));
+}
+
+#[test]
+fn fpu_and_msr_snapshot_validation_rejects_bad_values() {
+    let base = sample_cpu();
+    let mut invalid = base.clone();
+    invalid.fpu.guest_xcr0 = 0x4; // AVX without SSE.
+    assert_eq!(invalid.encode(), Err(SnapshotError::InvalidValue));
+    let mut invalid = base.clone();
+    invalid.fpu.guest_xcr0 = 0x100; // unsupported component.
+    assert_eq!(invalid.encode(), Err(SnapshotError::InvalidValue));
+    let mut invalid = base.clone();
+    invalid.fpu.guest_xcr0 = 0; // follow host is allowed.
+    assert!(invalid.encode().is_ok());
+    let mut invalid = base.clone();
+    invalid.fpu.image.truncate(500);
+    assert_eq!(invalid.encode(), Err(SnapshotError::InvalidValue));
+    let mut invalid = base.clone();
+    invalid.fpu.image = vec![0; 513];
+    assert_eq!(invalid.encode(), Err(SnapshotError::InvalidValue));
+    let mut invalid = base.clone();
+    invalid.fpu.image = vec![0; MAX_FPU_IMAGE_BYTES + 64];
+    assert_eq!(invalid.encode(), Err(SnapshotError::InvalidValue));
+    let mut invalid = base.clone();
+    invalid.fpu.image[512..520].copy_from_slice(&0x100u64.to_le_bytes());
+    assert_eq!(invalid.encode(), Err(SnapshotError::InvalidValue));
+    let mut invalid = base.clone();
+    invalid.msr.star = 1; // reserved low half.
+    assert_eq!(invalid.encode(), Err(SnapshotError::InvalidValue));
+    let mut invalid = base.clone();
+    invalid.msr.lstar = 0x0000_8000_0000_0000; // non-canonical.
+    assert_eq!(invalid.encode(), Err(SnapshotError::InvalidValue));
+    let mut invalid = base.clone();
+    invalid.msr.apic_base |= 1 << 9; // reserved APIC base bit.
+    assert_eq!(invalid.encode(), Err(SnapshotError::InvalidValue));
+    let mut invalid = base.clone();
+    invalid.msr.kernel_gs_base = 0x0000_8000_0000_0000;
+    assert_eq!(invalid.encode(), Err(SnapshotError::InvalidValue));
+    let mut invalid = base;
+    invalid.msr.tsc_aux = 1 << 40;
+    assert_eq!(invalid.encode(), Err(SnapshotError::InvalidValue));
+
+    // Truncated CPU DTO with every shorter prefix fails without panicking.
+    let bytes = sample_cpu().encode().expect("encodes");
+    for len in 0..bytes.len() {
+        assert_eq!(
+            CpuStateSnapshot::decode(&bytes[..len]),
+            Err(SnapshotError::Truncated),
+            "length {len}"
+        );
+    }
+    // Corrupt FPU image length in the stream is rejected as a bound error.
+    let mut oversized = bytes.clone();
+    let mut cursor = 4 + 24 * 8 + 8 * (2 + 8 + 4 + 4) + 8 + 4 + 8 + 4 + 4 + 8 + 8;
+    cursor += 15 * 8;
+    cursor += 8; // guest_xcr0
+    oversized[cursor..cursor + 4].copy_from_slice(&((MAX_FPU_IMAGE_BYTES as u32) + 64).to_le_bytes());
+    assert_eq!(
+        CpuStateSnapshot::decode(&oversized),
+        Err(SnapshotError::LimitExceeded)
+    );
+    // Truncating the image bytes yields a clean truncation error.
+    let mut short = bytes.clone();
+    short[cursor..cursor + 4].copy_from_slice(&64u32.to_le_bytes());
+    assert_eq!(
+        CpuStateSnapshot::decode(&short),
+        Err(SnapshotError::InvalidValue)
+    );
 }
 
 #[test]
@@ -525,7 +689,7 @@ fn snapshot_carries_full_cpu_state_into_fresh_world() {
     let snapshot = sample_snapshot();
     let bytes = snapshot.encode().expect("encodes");
     let decoded = WorldSnapshot::decode(&bytes).expect("decodes");
-    let cpu = decoded.vcpus[0].cpu;
+    let cpu = &decoded.vcpus[0].cpu;
     let guest = cpu.to_guest();
     assert_eq!(guest.idtr_base, 0x2_0000);
     assert_eq!(guest.idtr_limit, 0x7FF);

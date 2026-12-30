@@ -49,9 +49,10 @@ use crate::{
         launch::{s9vm_enter_guest, s9vm_guest_exit, EnterFrame},
         mmu::{self, Perms, SecondLevel, TableMemory},
         msr::{
-            self, MsrModel, MsrSwitchEntry, ENTRY_MSR_LOAD_OFFSET, EXIT_MSR_LOAD_OFFSET,
-            EXIT_MSR_STORE_OFFSET, SWITCHED_MSRS, SWITCHED_MSR_COUNT,
+            self, MsrModel, MsrStateSnapshot, MsrSwitchEntry, ENTRY_MSR_LOAD_OFFSET,
+            EXIT_MSR_LOAD_OFFSET, EXIT_MSR_STORE_OFFSET, SWITCHED_MSRS, SWITCHED_MSR_COUNT,
         },
+        snapshot::FpuStateSnapshot,
     },
 };
 
@@ -131,6 +132,8 @@ pub enum VcpuError {
     MissingRequiredControl(&'static str),
     /// RUN has no hardware path that bounds guest execution.
     UnboundedRun,
+    /// A snapshot MSR/FPU state is invalid or does not fit this host.
+    InvalidCpuState,
 }
 
 impl From<ControlError> for VcpuError {
@@ -1955,6 +1958,31 @@ impl Vcpu {
     /// Mutable per-vCPU MSR shadow state, for the replay path.
     pub fn msr_mut(&mut self) -> &mut MsrModel {
         &mut self.msr
+    }
+
+    /// Snapshot of every MSR shadow.
+    pub const fn msr_state(&self) -> MsrStateSnapshot {
+        self.msr.snapshot()
+    }
+
+    /// Snapshot of the guest FPU/XSAVE state.
+    pub fn fpu_state(&self) -> FpuStateSnapshot {
+        self.fpu.snapshot()
+    }
+
+    /// Restores the MSR shadows and guest FPU state from a snapshot.
+    pub fn restore_cpu_state(
+        &mut self,
+        msr: &MsrStateSnapshot,
+        fpu: &FpuStateSnapshot,
+    ) -> Result<(), VcpuError> {
+        self.msr
+            .restore(msr)
+            .map_err(|_| VcpuError::InvalidCpuState)?;
+        if !self.fpu.restore(fpu) {
+            return Err(VcpuError::InvalidCpuState);
+        }
+        Ok(())
     }
 
     /// Refreshes only the segments the exit replay and the BIOS adapter read.

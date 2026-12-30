@@ -38,7 +38,10 @@ use strat9_abi::vmm::VmmRegs;
 
 use super::ap_sched::{AutoApState, AutoSchedSnapshot};
 use super::apic::{ApicSnapshot, LocalApic};
-use super::guest::{GuestState, Segment};
+use super::guest::{
+    GuestState, Segment, CR0_PE, CR0_PG, CR4_PAE, EFER_LMA, EFER_LME, EFER_NXE, EFER_SCE,
+};
+use super::msr::{MsrModel, MsrStateSnapshot};
 use super::apicv::{
     ApicvSnapshot, PostedInterruptDescriptor, VirtualApic, EOI_EXIT_WORDS,
     POSTED_DESCRIPTOR_SIZE, VIRTUAL_APIC_SIZE,
@@ -52,10 +55,16 @@ use super::mmu::Perms;
 
 /// Stream magic (8 bytes).
 pub const MAGIC: [u8; 8] = *b"S9VMSNAP";
-/// Stream format version (6 adds complete per-vCPU CPU state).
-pub const VERSION: u32 = 6;
+/// Stream format version (7 adds MSR shadows and guest FPU/XSAVE state).
+pub const VERSION: u32 = 7;
 /// Version of the CPU-state DTO record.
-pub const CPU_STATE_VERSION: u32 = 1;
+pub const CPU_STATE_VERSION: u32 = 2;
+/// Maximum size of a serialized guest XSAVE/FPU image.
+pub const MAX_FPU_IMAGE_BYTES: usize = 16 * 1024;
+/// XCR0 components the kernel's XCR0 validator models.
+const SUPPORTED_GUEST_XCR0: u64 = 0xFF;
+/// Valid architectural EFER bits (SCE, LME, LMA, NXE).
+const EFER_VALID: u64 = EFER_SCE | EFER_LME | EFER_LMA | EFER_NXE;
 /// Architectural bits allowed in a segment access-rights word (bits 0..16).
 const SEGMENT_AR_MASK: u32 = 0x0001_FFFF;
 /// Architectural bits allowed in the interruptibility state.
@@ -125,8 +134,57 @@ impl SegmentSnapshot {
     }
 }
 
-/// Versioned complete CPU state of one vCPU (all fields of [`GuestState`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Serialized guest FPU/XSAVE state and guest XCR0.
+///
+/// An empty `image` means the architectural reset image; otherwise it is the
+/// 64-byte-aligned save area captured by `FpuSwitch::snapshot`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FpuStateSnapshot {
+    pub guest_xcr0: u64,
+    pub image: Vec<u8>,
+}
+
+impl FpuStateSnapshot {
+    /// Rejects invalid XCR0 values, non-aligned/oversized images and
+    /// unsupported `XSTATE_BV` components.
+    pub fn validate(&self) -> Result<(), SnapshotError> {
+        let xcr0 = self.guest_xcr0;
+        if xcr0 != 0 {
+            if xcr0 & 1 == 0 || xcr0 & !SUPPORTED_GUEST_XCR0 != 0 {
+                return Err(SnapshotError::InvalidValue);
+            }
+            if xcr0 & 0b100 != 0 && xcr0 & 0b10 == 0 {
+                return Err(SnapshotError::InvalidValue);
+            }
+            let avx512 = xcr0 & 0b1110_0000;
+            if avx512 != 0 && (avx512 != 0b1110_0000 || xcr0 & 0b100 == 0) {
+                return Err(SnapshotError::InvalidValue);
+            }
+        }
+        if self.image.is_empty() {
+            return Ok(());
+        }
+        if self.image.len() < 512
+            || self.image.len() > MAX_FPU_IMAGE_BYTES
+            || self.image.len() % 64 != 0
+        {
+            return Err(SnapshotError::InvalidValue);
+        }
+        if self.image.len() >= 576 {
+            let xstate_bv = u64::from_le_bytes(
+                self.image[512..520].try_into().map_err(|_| SnapshotError::Truncated)?,
+            );
+            if xstate_bv & !SUPPORTED_GUEST_XCR0 != 0 {
+                return Err(SnapshotError::InvalidValue);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Versioned complete CPU state of one vCPU (all fields of [`GuestState`]
+/// plus the MSR shadows and the guest FPU/XSAVE state).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CpuStateSnapshot {
     pub rax: u64,
     pub rbx: u64,
@@ -170,11 +228,23 @@ pub struct CpuStateSnapshot {
     pub pending_debug_exceptions: u64,
     pub interruptibility: u32,
     pub activity_state: u32,
+    pub msr: MsrStateSnapshot,
+    pub fpu: FpuStateSnapshot,
 }
 
 impl CpuStateSnapshot {
-    /// Captures every field of a guest CPU state.
-    pub const fn from_guest(state: &GuestState) -> Self {
+    /// Captures every field of a guest CPU state with reset MSR/FPU extras
+    /// derived from the guest-visible MSRs.
+    pub fn from_guest(state: &GuestState) -> Self {
+        let mut msr = MsrModel::new();
+        msr.set_efer(state.efer);
+        msr.set_pat(state.pat);
+        msr.set_segment_bases(state.fs.base, state.gs.base, 0);
+        msr.set_sysenter(
+            u64::from(state.sysenter_cs),
+            state.sysenter_esp,
+            state.sysenter_eip,
+        );
         Self {
             rax: state.rax,
             rbx: state.rbx,
@@ -218,11 +288,27 @@ impl CpuStateSnapshot {
             pending_debug_exceptions: state.pending_debug_exceptions,
             interruptibility: state.interruptibility,
             activity_state: state.activity_state,
+            msr: msr.snapshot(),
+            fpu: FpuStateSnapshot::default(),
         }
     }
 
+    /// Attaches captured MSR shadows and FPU state, keeping the overlapping
+    /// MSR fields consistent with the guest state.
+    pub fn set_extended(&mut self, msr: MsrStateSnapshot, fpu: FpuStateSnapshot) {
+        self.msr = msr;
+        self.msr.efer = self.efer;
+        self.msr.pat = self.pat;
+        self.msr.fs_base = self.fs.base;
+        self.msr.gs_base = self.gs.base;
+        self.msr.sysenter_cs = u64::from(self.sysenter_cs);
+        self.msr.sysenter_esp = self.sysenter_esp;
+        self.msr.sysenter_eip = self.sysenter_eip;
+        self.fpu = fpu;
+    }
+
     /// Rebuilds the complete guest CPU state.
-    pub const fn to_guest(self) -> GuestState {
+    pub fn to_guest(&self) -> GuestState {
         GuestState {
             rax: self.rax,
             rbx: self.rbx,
@@ -295,6 +381,31 @@ impl CpuStateSnapshot {
         if self.activity_state > 3 {
             return Err(SnapshotError::InvalidValue);
         }
+        if self.efer & !EFER_VALID != 0
+            || (self.efer & EFER_LMA != 0 && self.efer & EFER_LME == 0)
+            || (self.cr0 & CR0_PG != 0 && self.cr0 & CR0_PE == 0)
+        {
+            return Err(SnapshotError::InvalidValue);
+        }
+        if self.efer & EFER_LME != 0
+            && (self.cr0 & CR0_PG == 0
+                || self.efer & EFER_LMA == 0
+                || self.cr4 & CR4_PAE == 0)
+        {
+            return Err(SnapshotError::InvalidValue);
+        }
+        self.msr.validate().map_err(|_| SnapshotError::InvalidValue)?;
+        if self.msr.efer != self.efer
+            || self.msr.pat != self.pat
+            || self.msr.fs_base != self.fs.base
+            || self.msr.gs_base != self.gs.base
+            || self.msr.sysenter_cs != u64::from(self.sysenter_cs)
+            || self.msr.sysenter_esp != self.sysenter_esp
+            || self.msr.sysenter_eip != self.sysenter_eip
+        {
+            return Err(SnapshotError::InvalidValue);
+        }
+        self.fpu.validate()?;
         Ok(())
     }
 
@@ -774,6 +885,29 @@ fn encode_cpu(out: &mut Vec<u8>, cpu: &CpuStateSnapshot) {
     push_u32(out, cpu.sysenter_cs);
     push_u64(out, cpu.sysenter_esp);
     push_u64(out, cpu.sysenter_eip);
+    let msr = &cpu.msr;
+    for value in [
+        msr.efer,
+        msr.pat,
+        msr.star,
+        msr.lstar,
+        msr.cstar,
+        msr.sfmask,
+        msr.fs_base,
+        msr.gs_base,
+        msr.kernel_gs_base,
+        msr.tsc_aux,
+        msr.misc_enable,
+        msr.sysenter_cs,
+        msr.sysenter_esp,
+        msr.sysenter_eip,
+        msr.apic_base,
+    ] {
+        push_u64(out, value);
+    }
+    push_u64(out, cpu.fpu.guest_xcr0);
+    push_u32(out, cpu.fpu.image.len() as u32);
+    out.extend_from_slice(&cpu.fpu.image);
     push_u64(out, cpu.pending_debug_exceptions);
     push_u32(out, cpu.interruptibility);
     push_u32(out, cpu.activity_state);
@@ -803,6 +937,34 @@ fn decode_cpu(cursor: &mut Cursor<'_>) -> Result<CpuStateSnapshot, SnapshotError
     let sysenter_cs = cursor.u32()?;
     let sysenter_esp = cursor.u64()?;
     let sysenter_eip = cursor.u64()?;
+    let mut msr_values = [0u64; 15];
+    for value in &mut msr_values {
+        *value = cursor.u64()?;
+    }
+    let msr = MsrStateSnapshot {
+        efer: msr_values[0],
+        pat: msr_values[1],
+        star: msr_values[2],
+        lstar: msr_values[3],
+        cstar: msr_values[4],
+        sfmask: msr_values[5],
+        fs_base: msr_values[6],
+        gs_base: msr_values[7],
+        kernel_gs_base: msr_values[8],
+        tsc_aux: msr_values[9],
+        misc_enable: msr_values[10],
+        sysenter_cs: msr_values[11],
+        sysenter_esp: msr_values[12],
+        sysenter_eip: msr_values[13],
+        apic_base: msr_values[14],
+    };
+    let guest_xcr0 = cursor.u64()?;
+    let image_len = cursor.u32()? as usize;
+    if image_len > MAX_FPU_IMAGE_BYTES {
+        return Err(SnapshotError::LimitExceeded);
+    }
+    let image = cursor.bytes(image_len)?.to_vec();
+    let fpu = FpuStateSnapshot { guest_xcr0, image };
     let pending_debug_exceptions = cursor.u64()?;
     let interruptibility = cursor.u32()?;
     let activity_state = cursor.u32()?;
@@ -849,6 +1011,8 @@ fn decode_cpu(cursor: &mut Cursor<'_>) -> Result<CpuStateSnapshot, SnapshotError
         pending_debug_exceptions,
         interruptibility,
         activity_state,
+        msr,
+        fpu,
     };
     state.validate()?;
     Ok(state)
