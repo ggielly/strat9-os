@@ -753,6 +753,11 @@ pub fn init() {
         }
     };
 
+    let handle = match pci_dev.claim("virtio_block") {
+        Ok(handle) => handle,
+        Err(_) => return,
+    };
+
     // Read interrupt line from PCI config
     let irq_line = pci_dev.read_config_u8(pci::config::INTERRUPT_LINE);
 
@@ -769,9 +774,11 @@ pub fn init() {
             crate::arch::idt::register_virtio_block_irq(irq_line);
 
             log::info!("VirtIO-blk: Device initialized on IRQ {}", irq_line);
+            let _ = handle.start();
         }
         Err(e) => {
             log::error!("VirtIO-blk: Failed to initialize device: {}", e);
+            handle.fail();
         }
     }
 }

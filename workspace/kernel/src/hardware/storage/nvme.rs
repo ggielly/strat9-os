@@ -1590,6 +1590,10 @@ pub fn init() {
             pci_dev.device_id
         );
 
+        let handle = match pci_dev.claim("nvme") {
+            Ok(handle) => handle,
+            Err(_) => continue,
+        };
         pci_dev.enable_bus_master();
         pci_dev.enable_memory_space();
 
@@ -1609,6 +1613,16 @@ pub fn init() {
         };
         if bar == 0 || bar & 0xFFF != 0 || bar.checked_add(0x10000).is_none() {
             log::warn!("NVMe: Invalid BAR0 address {:#x}", bar);
+            handle.fail();
+            continue;
+        }
+        let bar_kind = match pci_dev.read_bar(0) {
+            Some(Bar::Memory64 { .. }) => crate::hardware::device::BarKind::Memory64,
+            _ => crate::hardware::device::BarKind::Memory32,
+        };
+        if handle.claim_bar(0, bar, 0x10000, bar_kind).is_err() {
+            log::warn!("NVMe: BAR0 resource conflict");
+            handle.fail();
             continue;
         }
 
@@ -1646,9 +1660,11 @@ pub fn init() {
                     .push(Arc::new(SpinLock::new(controller)));
                 #[cfg(target_arch = "x86_64")]
                 crate::arch::x86_64::idt::register_nvme_irq_vector(vector);
+                let _ = handle.start();
             }
             Err(e) => {
                 log::warn!("NVMe: Failed to initialize controller: {:?}", e);
+                handle.fail();
             }
         }
     }

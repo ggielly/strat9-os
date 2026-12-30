@@ -22,9 +22,10 @@
 
 use super::{
     common::{probe_e1000_pci, KernelDma},
-    register_device,
+    register_device, set_nic_device,
 };
 use crate::{
+    arch::{ioapic, msi},
     hardware::{iommu::Sbdf, pci_client as pci},
     sync::SpinLock,
 };
@@ -73,8 +74,12 @@ impl NetworkDevice for KernelIgc {
 }
 
 pub fn init() {
+    while init_one() {}
+}
+
+fn init_one() -> bool {
     let Some(probe) = probe_e1000_pci(IGC_IDS) else {
-        return;
+        return false;
     };
 
     log::info!(
@@ -83,6 +88,26 @@ pub fn init() {
         probe.pci_dev.device_id,
         probe.pci_dev.address
     );
+
+    let handle = match probe.pci_dev.claim("igc") {
+        Ok(handle) => handle,
+        Err(_) => return true,
+    };
+    if let Some(bar) = probe.pci_dev.read_bar(0).or_else(|| probe.pci_dev.read_bar(1)) {
+        let (base, kind) = match bar {
+            pci::Bar::Io { port } => (port as u64, crate::hardware::device::BarKind::Io),
+            pci::Bar::Memory32 { addr, .. } => {
+                (addr as u64, crate::hardware::device::BarKind::Memory32)
+            }
+            pci::Bar::Memory64 { addr, .. } => {
+                (addr, crate::hardware::device::BarKind::Memory64)
+            }
+        };
+        if handle.claim_bar(0, base, 0x2_0000, kind).is_err() {
+            handle.fail();
+            return true;
+        }
+    }
 
     let sbdf = Sbdf::new(
         0,
@@ -124,10 +149,30 @@ pub fn init() {
                 sbdf,
                 dma: KernelDma::for_sbdf(sbdf),
             });
-            register_device(dev);
+            let dev: Arc<dyn NetworkDevice> = dev;
+            register_device(dev.clone());
+            #[cfg(target_arch = "x86_64")]
+            {
+                let (irq, vector) = msi::probe_and_enable(&probe.pci_dev, true);
+                if irq != 0 && irq != 0xFF {
+                    let cmd = probe.pci_dev.read_config_u16(pci::config::COMMAND);
+                    handle.claim_irq(irq);
+                    if (cmd & pci::command::INTERRUPT_DISABLE) != 0 {
+                        handle.claim_msix(1);
+                        crate::arch::idt::register_nic_irq_vector(vector);
+                    } else {
+                        ioapic::route_nic_irq(irq, vector);
+                        crate::arch::idt::register_nic_irq(irq);
+                    }
+                    set_nic_device(dev, irq);
+                }
+            }
+            let _ = handle.start();
         }
         None => {
             log::warn!("IGC: core init failed (likely requires dedicated igc register path)");
+            handle.fail();
         }
     }
+    true
 }
