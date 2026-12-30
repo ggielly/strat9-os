@@ -86,6 +86,12 @@ fn p0_block_does_not_collide_with_iommu_block() {
 fn abi_version_is_current() {
     // Version 6: append-only IOMMU mapping surface over version 5.
     assert_eq!(abi::VMM_ABI_VERSION, 7);
+    assert_eq!(abi::VMM_SNAPSHOT_FORMAT_VERSION, 8);
+    assert_eq!(abi::VMM_SNAPSHOT_MAX_BYTES, 16 * 1024 * 1024);
+    // A max-size disk plus snapshot metadata exceeds the snapshot bound, so
+    // export/migration must refuse explicitly rather than raise UserSlice limits.
+    assert!(abi::VMM_DISK_MAX_BYTES <= abi::VMM_SNAPSHOT_MAX_BYTES);
+    assert!(abi::VMM_DISK_MAX_BYTES + 4096 > abi::VMM_SNAPSHOT_MAX_BYTES);
 }
 
 #[test]
@@ -516,6 +522,80 @@ fn load_disk_syscall_number_is_stable() {
     assert_eq!(SYS_VMM_LOAD_DISK, 593);
     assert_eq!(SYS_VMM_LOAD_DISK, SYS_VMM_SET_CMDLINE + 1);
     assert!(SYS_VMM_LOAD_DISK < 600);
+}
+
+#[test]
+fn migration_syscall_numbers_and_abi_are_stable() {
+    assert_eq!(SYS_VMM_MIG_OPEN, 605);
+    assert_eq!(SYS_VMM_MIG_CTL, 606);
+    assert_eq!(SYS_VMM_MIG_READ, 607);
+    assert_eq!(SYS_VMM_MIG_WRITE, 608);
+    assert_eq!(SYS_VMM_MIG_STATUS, 609);
+    assert_eq!(SYS_VMM_MIG_STATUS, SYS_VMM_MIG_OPEN + 4);
+    assert_eq!(abi::VMM_ABI_VERSION, 7);
+    assert_eq!(abi::VMM_MIGRATION_VERSION, 1);
+    assert_eq!(abi::VMM_MIGRATION_MAX_CHUNK, 1024 * 1024);
+    assert_eq!(abi::migration_direction::SOURCE, 1);
+    assert_eq!(abi::migration_direction::TARGET, 2);
+    assert_eq!(
+        abi::migration_direction::ALL,
+        abi::migration_direction::SOURCE | abi::migration_direction::TARGET
+    );
+    for command in 1..=6u32 {
+        assert!(command <= abi::migration_ctl::ALL);
+    }
+    assert_eq!(abi::migration_ctl::FREEZE, 1);
+    assert_eq!(abi::migration_ctl::VALIDATE, 2);
+    assert_eq!(abi::migration_ctl::COMMIT, 3);
+    assert_eq!(abi::migration_ctl::ACTIVATE, 4);
+    assert_eq!(abi::migration_ctl::ABORT, 5);
+    assert_eq!(abi::migration_ctl::RELEASE, 6);
+    let phases = [
+        abi::migration_phase::SOURCE_IDLE,
+        abi::migration_phase::SOURCE_TRACKING,
+        abi::migration_phase::SOURCE_ROUND,
+        abi::migration_phase::SOURCE_FROZEN,
+        abi::migration_phase::SOURCE_SENT,
+        abi::migration_phase::SOURCE_IN_DOUBT,
+        abi::migration_phase::SOURCE_RELEASED,
+        abi::migration_phase::TARGET_RESERVED,
+        abi::migration_phase::TARGET_RECEIVING,
+        abi::migration_phase::TARGET_VALIDATED,
+        abi::migration_phase::TARGET_COMMITTED,
+        abi::migration_phase::TARGET_RUNNABLE,
+        abi::migration_phase::TARGET_ABORTED,
+    ];
+    let mut sorted = phases.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(sorted.len(), phases.len());
+}
+
+#[test]
+fn migration_structure_layouts() {
+    use core::mem::{align_of, offset_of, size_of};
+    use abi::{VmmMigrationCtl, VmmMigrationHeader, VmmMigrationStatus};
+    assert_eq!(size_of::<VmmMigrationCtl>(), 16);
+    assert_eq!(align_of::<VmmMigrationCtl>(), 8);
+    assert_eq!(size_of::<VmmMigrationHeader>(), 32);
+    assert_eq!(align_of::<VmmMigrationHeader>(), 8);
+    assert_eq!(size_of::<VmmMigrationStatus>(), 48);
+    assert_eq!(align_of::<VmmMigrationStatus>(), 8);
+    assert_eq!(offset_of!(VmmMigrationHeader, session_id), 8);
+    assert_eq!(offset_of!(VmmMigrationHeader, total_bytes), 16);
+    assert_eq!(offset_of!(VmmMigrationStatus, session_id), 16);
+    assert_eq!(offset_of!(VmmMigrationStatus, total_bytes), 24);
+    assert_eq!(offset_of!(VmmMigrationStatus, transferred_bytes), 32);
+    assert_eq!(offset_of!(VmmMigrationStatus, checksum), 40);
+    let ctl = VmmMigrationCtl::default();
+    assert_eq!(ctl.abi_version, 0);
+    assert_eq!(ctl.command, 0);
+    assert_eq!(ctl.arg, 0);
+    let header = VmmMigrationHeader::default();
+    assert_eq!(header.reserved, 0);
+    let status = VmmMigrationStatus::default();
+    assert_eq!(status.reserved, 0);
+    assert_eq!(status.flags, 0);
 }
 
 #[test]

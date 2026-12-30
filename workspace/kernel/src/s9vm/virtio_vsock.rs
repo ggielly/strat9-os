@@ -31,9 +31,12 @@
 //! queued on RX with source and destination swapped.
 use alloc::{collections::VecDeque, vec::Vec};
 
+use super::state::{read_section, write_section, StateError, StateIo};
 use super::virtio::{
-    apply_status, DeviceFeatures, QueueBudget, QueueMemory, QueueNotify, QueueState, SplitQueue,
-    MAX_HEADS_PER_NOTIFY,
+    apply_status, read_queue_state, read_split_queue, validate_interrupt_status, validate_queue_state,
+    validate_select,
+    validate_status, write_queue_state, write_split_queue, DeviceFeatures, QueueBudget,
+    QueueMemory, QueueNotify, QueueState, SplitQueue, MAX_HEADS_PER_NOTIFY,
 };
 
 /// Transport signature.
@@ -254,52 +257,119 @@ impl VirtioVsock {
         self.responses
     }
 
-    /// Serialises counters and pending RX packets.
+    /// Serialises the complete transport, counters and pending RX packets.
     pub fn snapshot_state(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(&self.requests.to_le_bytes());
-        out.extend_from_slice(&self.responses.to_le_bytes());
-        out.extend_from_slice(&(self.pending_rx.len() as u32).to_le_bytes());
+        let mut capacity = 192;
         for packet in &self.pending_rx {
-            out.extend_from_slice(&(packet.len() as u32).to_le_bytes());
-            out.extend_from_slice(packet);
+            capacity += packet.len();
         }
-        out
+        let mut io = StateIo::writer(capacity);
+        let encoded = (|| -> Result<(), StateError> {
+            write_section(&mut io, DEVICE_ID)?;
+            io.write_u32(self.status)?;
+            self.features.write_state(&mut io)?;
+            io.write_u32(self.feature_select)?;
+            io.write_u32(self.queue_select)?;
+            io.write_u32(self.interrupt_status)?;
+            io.write_u32(self.config_generation)?;
+            write_queue_state(&mut io, &self.rx)?;
+            write_queue_state(&mut io, &self.tx)?;
+            write_split_queue(&mut io, &self.rx_view)?;
+            write_split_queue(&mut io, &self.tx_view)?;
+            io.write_u32(self.requests)?;
+            io.write_u32(self.responses)?;
+            if self.pending_rx.len() > MAX_PENDING_RX {
+                return Err(StateError::LimitExceeded);
+            }
+            io.write_u32(self.pending_rx.len() as u32)?;
+            for packet in &self.pending_rx {
+                io.write_blob(packet, HEADER_SIZE + MAX_PAYLOAD)?;
+            }
+            Ok(())
+        })();
+        if encoded.is_err() {
+            return Vec::new();
+        }
+        io.finish()
     }
 
-    /// Restores the state produced by [`Self::snapshot_state`].
+    /// Restores the complete state produced by [`Self::snapshot_state`].
     pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
-        if bytes.len() < 12 {
-            return false;
-        }
-        let requests = u32::from_le_bytes(bytes[0..4].try_into().unwrap_or([0; 4]));
-        let responses = u32::from_le_bytes(bytes[4..8].try_into().unwrap_or([0; 4]));
-        let count =
-            u32::from_le_bytes(bytes[8..12].try_into().unwrap_or([0; 4])) as usize;
-        if count > MAX_PENDING_RX {
-            return false;
-        }
-        let mut cursor = 12usize;
-        let mut pending = VecDeque::new();
-        for _ in 0..count {
-            if cursor + 4 > bytes.len() {
-                return false;
+        let mut io = StateIo::reader(bytes);
+        let parsed = (|| -> Result<_, StateError> {
+            read_section(&mut io, DEVICE_ID)?;
+            let status = io.read_u32()?;
+            validate_status(status)?;
+            let expected = u64::from(feature_hi::VERSION_1) << 32;
+            let features = DeviceFeatures::read_state(&mut io, expected)?;
+            let feature_select = io.read_u32()?;
+            validate_select(feature_select)?;
+            let queue_select = io.read_u32()?;
+            validate_select(queue_select)?;
+            let interrupt_status = io.read_u32()?;
+            validate_interrupt_status(interrupt_status)?;
+            let config_generation = io.read_u32()?;
+            let rx = read_queue_state(&mut io, QUEUE_NUM_MAX)?;
+            let tx = read_queue_state(&mut io, QUEUE_NUM_MAX)?;
+            let rx_view = read_split_queue(&mut io, QUEUE_NUM_MAX)?;
+            let tx_view = read_split_queue(&mut io, QUEUE_NUM_MAX)?;
+            validate_queue_state(&rx, &rx_view)?;
+            validate_queue_state(&tx, &tx_view)?;
+            let requests = io.read_u32()?;
+            let responses = io.read_u32()?;
+            let count = io.read_u32()? as usize;
+            if count > MAX_PENDING_RX {
+                return Err(StateError::LimitExceeded);
             }
-            let len =
-                u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
-            cursor += 4;
-            let Some(end) = cursor.checked_add(len) else {
-                return false;
-            };
-            if len > HEADER_SIZE + MAX_PAYLOAD || end > bytes.len() {
-                return false;
+            let mut pending = VecDeque::new();
+            for _ in 0..count {
+                pending.push_back(io.read_blob(HEADER_SIZE + MAX_PAYLOAD)?.to_vec());
             }
-            pending.push_back(bytes[cursor..end].to_vec());
-            cursor = end;
-        }
-        if cursor != bytes.len() {
+            io.ensure_end()?;
+            Ok((
+                status,
+                features,
+                feature_select,
+                queue_select,
+                interrupt_status,
+                config_generation,
+                rx,
+                tx,
+                rx_view,
+                tx_view,
+                requests,
+                responses,
+                pending,
+            ))
+        })();
+        let Ok((
+            status,
+            features,
+            feature_select,
+            queue_select,
+            interrupt_status,
+            config_generation,
+            rx,
+            tx,
+            rx_view,
+            tx_view,
+            requests,
+            responses,
+            pending,
+        )) = parsed
+        else {
             return false;
-        }
+        };
+        self.status = status;
+        self.features = features;
+        self.feature_select = feature_select;
+        self.queue_select = queue_select;
+        self.interrupt_status = interrupt_status;
+        self.config_generation = config_generation;
+        self.rx = rx;
+        self.tx = tx;
+        self.rx_view = rx_view;
+        self.tx_view = tx_view;
         self.requests = requests;
         self.responses = responses;
         self.pending_rx = pending;

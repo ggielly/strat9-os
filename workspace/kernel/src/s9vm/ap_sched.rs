@@ -169,6 +169,14 @@ impl AutoSched {
         self.state = AutoApState::Disabled;
     }
 
+    /// Run error while autonomous: only fatal errors disable the AP;
+    /// `Paused`/`Busy` merely defer the next run.
+    pub fn on_run_error(&mut self, fatal: bool) {
+        if fatal {
+            self.on_error();
+        }
+    }
+
     /// Captures the full autonomous scheduling state.
     pub const fn snapshot(&self) -> AutoSchedSnapshot {
         AutoSchedSnapshot {

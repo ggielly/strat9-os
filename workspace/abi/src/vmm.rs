@@ -481,9 +481,9 @@ static_assertions::assert_eq_size!(VmmIommuPassthrough, [u8; 24]);
 static_assertions::const_assert_eq!(core::mem::align_of::<VmmIommuPassthrough>(), 8);
 
 /// Maximum encoded snapshot size exchanged by the snapshot syscalls.
-pub const VMM_SNAPSHOT_MAX_BYTES: u64 = 64 * 1024 * 1024;
-/// Snapshot format version carried in the stream header.
-pub const VMM_SNAPSHOT_FORMAT_VERSION: u32 = 1;
+pub const VMM_SNAPSHOT_MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// Snapshot format version carried in the stream header (8 omits HPA).
+pub const VMM_SNAPSHOT_FORMAT_VERSION: u32 = 8;
 
 /// Summary of a snapshot stream (introspection ABI).
 #[repr(C)]
@@ -529,6 +529,92 @@ pub struct VmmApicvInfo {
 static_assertions::assert_eq_size!(VmmApicvInfo, [u8; 24]);
 static_assertions::const_assert_eq!(core::mem::align_of::<VmmApicvInfo>(), 4);
 
+/// Version of the migration ABI (independent of [`VMM_ABI_VERSION`]).
+pub const VMM_MIGRATION_VERSION: u32 = 1;
+/// Maximum payload of one `READ` or `WRITE` call.
+pub const VMM_MIGRATION_MAX_CHUNK: u64 = 1024 * 1024;
+
+/// Direction bits passed to `SYS_VMM_MIG_OPEN`.
+pub mod migration_direction {
+    pub const SOURCE: u32 = 1 << 0;
+    pub const TARGET: u32 = 1 << 1;
+    pub const ALL: u32 = SOURCE | TARGET;
+}
+
+/// Control commands of `SYS_VMM_MIG_CTL`.
+pub mod migration_ctl {
+    pub const FREEZE: u32 = 1;
+    pub const VALIDATE: u32 = 2;
+    pub const COMMIT: u32 = 3;
+    pub const ACTIVATE: u32 = 4;
+    pub const ABORT: u32 = 5;
+    pub const RELEASE: u32 = 6;
+    pub const ALL: u32 = 0x3f;
+}
+
+/// Phase codes reported by [`VmmMigrationStatus`].
+pub mod migration_phase {
+    pub const SOURCE_IDLE: u32 = 1;
+    pub const SOURCE_TRACKING: u32 = 2;
+    pub const SOURCE_ROUND: u32 = 3;
+    pub const SOURCE_FROZEN: u32 = 4;
+    pub const SOURCE_SENT: u32 = 5;
+    pub const SOURCE_IN_DOUBT: u32 = 6;
+    pub const SOURCE_RELEASED: u32 = 7;
+    pub const TARGET_RESERVED: u32 = 16;
+    pub const TARGET_RECEIVING: u32 = 17;
+    pub const TARGET_VALIDATED: u32 = 18;
+    pub const TARGET_COMMITTED: u32 = 19;
+    pub const TARGET_RUNNABLE: u32 = 20;
+    pub const TARGET_ABORTED: u32 = 21;
+}
+
+/// Request of `SYS_VMM_MIG_CTL` (606).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmmMigrationCtl {
+    pub abi_version: u32,
+    pub command: u32,
+    pub arg: u64,
+}
+
+static_assertions::assert_eq_size!(VmmMigrationCtl, [u8; 16]);
+static_assertions::const_assert_eq!(core::mem::align_of::<VmmMigrationCtl>(), 8);
+
+/// Reserved migration stream header (v1 carries progress in
+/// [`VmmMigrationStatus`] and does not put this record on the wire).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmmMigrationHeader {
+    pub abi_version: u32,
+    pub direction: u32,
+    pub session_id: u64,
+    pub total_bytes: u64,
+    pub checksum: u32,
+    pub reserved: u32,
+}
+
+static_assertions::assert_eq_size!(VmmMigrationHeader, [u8; 32]);
+static_assertions::const_assert_eq!(core::mem::align_of::<VmmMigrationHeader>(), 8);
+
+/// Status of a migration session (`SYS_VMM_MIG_STATUS`, 609).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmmMigrationStatus {
+    pub abi_version: u32,
+    pub direction: u32,
+    pub phase: u32,
+    pub flags: u32,
+    pub session_id: u64,
+    pub total_bytes: u64,
+    pub transferred_bytes: u64,
+    pub checksum: u32,
+    pub reserved: u32,
+}
+
+static_assertions::assert_eq_size!(VmmMigrationStatus, [u8; 48]);
+static_assertions::const_assert_eq!(core::mem::align_of::<VmmMigrationStatus>(), 8);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -548,6 +634,9 @@ mod tests {
         assert_eq!(size_of::<VmmSnapshotInfo>(), 40);
         assert_eq!(size_of::<VmmApicvInfo>(), 24);
         assert_eq!(size_of::<VmmIommuPassthrough>(), 24);
+        assert_eq!(size_of::<VmmMigrationCtl>(), 16);
+        assert_eq!(size_of::<VmmMigrationHeader>(), 32);
+        assert_eq!(size_of::<VmmMigrationStatus>(), 48);
     }
 
     #[test]
@@ -564,5 +653,8 @@ mod tests {
     fn boot_handoff_version_and_module_bound_are_stable() {
         assert_eq!(VMM_ABI_VERSION, 7);
         assert_eq!(VMM_MODULE_MAX_BYTES, 16 * 1024 * 1024);
+        assert_eq!(VMM_SNAPSHOT_MAX_BYTES, 16 * 1024 * 1024);
+        assert_eq!(VMM_SNAPSHOT_FORMAT_VERSION, 8);
+        assert_eq!(VMM_MIGRATION_VERSION, 1);
     }
 }

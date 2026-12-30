@@ -47,7 +47,8 @@ use crate::s9vm::{
     caps::HwCaps,
     exit::{self, ExitReason},
     guest::GuestState,
-    msr::MsrModel,
+    msr::{MsrModel, MsrStateSnapshot},
+    snapshot::FpuStateSnapshot,
     svm, svm_exit,
     svm_vcpu::{SvmVcpu, SvmVcpuError},
     svm_vmcb::exit_code,
@@ -504,6 +505,41 @@ impl HwVcpu {
         }
     }
 
+    /// Snapshot of every MSR shadow.
+    pub fn msr_state(&self) -> MsrStateSnapshot {
+        match self {
+            Self::Vmx(v) => v.msr_state(),
+            Self::Svm(s) => s.vcpu.msr_state(),
+        }
+    }
+
+    /// Snapshot of the guest FPU/XSAVE state.
+    pub fn fpu_state(&self) -> FpuStateSnapshot {
+        match self {
+            Self::Vmx(v) => v.fpu_state(),
+            Self::Svm(s) => s.vcpu.fpu_state(),
+        }
+    }
+
+    /// Restores the MSR shadows and guest FPU state before guest entry.
+    ///
+    /// # Safety
+    /// VT-x: the control block must be loaded and the guest inactive.
+    pub unsafe fn restore_cpu_state(
+        &mut self,
+        msr: &MsrStateSnapshot,
+        fpu: &FpuStateSnapshot,
+    ) -> Result<(), VcpuError> {
+        match self {
+            Self::Vmx(v) => {
+                v.restore_cpu_state(msr, fpu)?;
+                // SAFETY: caller contract.
+                unsafe { v.sync_msr_state() }
+            }
+            Self::Svm(s) => s.vcpu.restore_cpu_state(msr, fpu),
+        }
+    }
+
     /// Queues `#GP(0)` for the next entry without changing guest RIP.
     ///
     /// # Safety
@@ -621,10 +657,11 @@ pub fn tsc_offset(&self) -> u64 {
         }
     }
 
-    /// Returns and clears the pending second-level invalidation request.
-    pub fn take_second_level_flush(&mut self) -> bool {
+    /// True when the next entry on `cpu` at world mapping `epoch` needs a
+    /// second-level invalidation (SVM tracks its own ASID generation).
+    pub fn needs_second_level_flush(&mut self, cpu: usize, epoch: u64) -> bool {
         match self {
-            Self::Vmx(v) => v.take_second_level_flush(),
+            Self::Vmx(v) => v.needs_second_level_flush(cpu, epoch),
             Self::Svm(_) => false,
         }
     }

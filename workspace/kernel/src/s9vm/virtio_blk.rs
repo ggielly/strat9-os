@@ -36,9 +36,11 @@
 
 use alloc::{vec, vec::Vec};
 
+use super::state::{read_section, write_section, StateError, StateIo};
 use super::virtio::{
-    apply_status, DeviceFeatures, QueueBudget, QueueMemory, QueueNotify, QueueState, SplitQueue,
-    MAX_HEADS_PER_NOTIFY,
+    apply_status, read_queue_state, read_split_queue, validate_interrupt_status, validate_queue_state,
+    validate_select, validate_status, write_queue_state, write_split_queue, DeviceFeatures,
+    QueueBudget, QueueMemory, QueueNotify, QueueState, SplitQueue, MAX_HEADS_PER_NOTIFY,
 };
 
 // ---------------------------------------------------------------------------
@@ -236,6 +238,106 @@ impl VirtioBlk {
         if bytes.len() < len {
             self.disk[bytes.len()..].fill(0);
         }
+    }
+
+    /// Serialises the complete transport and request state (disk excluded).
+    pub fn snapshot_state(&self) -> Vec<u8> {
+        let mut io = StateIo::writer(128);
+        let encoded = (|| -> Result<(), StateError> {
+            write_section(&mut io, DEVICE_ID)?;
+            io.write_u32(self.status)?;
+            io.write_bool(self.read_only)?;
+            self.features.write_state(&mut io)?;
+            io.write_u32(self.feature_select)?;
+            io.write_u32(self.queue_select)?;
+            io.write_u32(self.interrupt_status)?;
+            io.write_u32(self.config_generation)?;
+            write_queue_state(&mut io, &self.queue)?;
+            write_split_queue(&mut io, &self.queue_view)?;
+            io.write_u32(self.completed)?;
+            io.write_u8(self.last_status)?;
+            Ok(())
+        })();
+        if encoded.is_err() {
+            return Vec::new();
+        }
+        io.finish()
+    }
+
+    /// Restores the complete state produced by [`Self::snapshot_state`].
+    pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
+        let mut io = StateIo::reader(bytes);
+        let parsed = (|| -> Result<_, StateError> {
+            read_section(&mut io, DEVICE_ID)?;
+            let status = io.read_u32()?;
+            validate_status(status)?;
+            let read_only = io.read_bool()?;
+            if read_only != self.read_only {
+                return Err(StateError::InvalidValue);
+            }
+            let mut expected =
+                (u64::from(feature_hi::VERSION_1) << 32) | u64::from(feature_lo::FLUSH);
+            if self.read_only {
+                expected |= u64::from(feature_lo::RO);
+            }
+            let features = DeviceFeatures::read_state(&mut io, expected)?;
+            let feature_select = io.read_u32()?;
+            validate_select(feature_select)?;
+            let queue_select = io.read_u32()?;
+            validate_select(queue_select)?;
+            let interrupt_status = io.read_u32()?;
+            validate_interrupt_status(interrupt_status)?;
+            let config_generation = io.read_u32()?;
+            let queue = read_queue_state(&mut io, QUEUE_NUM_MAX)?;
+            let queue_view = read_split_queue(&mut io, QUEUE_NUM_MAX)?;
+            validate_queue_state(&queue, &queue_view)?;
+            let completed = io.read_u32()?;
+            let last_status = io.read_u8()?;
+            if last_status > request_status::UNSUPPORTED {
+                return Err(StateError::InvalidValue);
+            }
+            io.ensure_end()?;
+            Ok((
+                status,
+                read_only,
+                features,
+                feature_select,
+                queue_select,
+                interrupt_status,
+                config_generation,
+                queue,
+                queue_view,
+                completed,
+                last_status,
+            ))
+        })();
+        let Ok((
+            status,
+            read_only,
+            features,
+            feature_select,
+            queue_select,
+            interrupt_status,
+            config_generation,
+            queue,
+            queue_view,
+            completed,
+            last_status,
+        )) = parsed
+        else {
+            return false;
+        };
+        self.status = status;
+        self.features = features;
+        self.feature_select = feature_select;
+        self.queue_select = queue_select;
+        self.interrupt_status = interrupt_status;
+        self.config_generation = config_generation;
+        self.queue = queue;
+        self.queue_view = queue_view;
+        self.completed = completed;
+        self.last_status = last_status;
+        true
     }
 
     /// Writes `data` at `sector`, zero-padding the last partial sector.

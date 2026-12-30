@@ -44,6 +44,8 @@ mod pit;
 mod rtc;
 #[path = "../../kernel/src/rtc_math.rs"]
 mod rtc_math;
+#[path = "../../kernel/src/s9vm/state.rs"]
+mod state;
 #[path = "../../kernel/src/s9vm/system.rs"]
 mod system;
 #[path = "../../kernel/src/s9vm/uart.rs"]
@@ -2944,6 +2946,93 @@ fn device_state_snapshot_roundtrips() {
     assert!(!restored.restore_state(&snapshot[..snapshot.len() - 1]));
 }
 
+#[test]
+fn devices_snapshot_preserves_virtio_transport_and_blk_status() {
+    let mut devices = Devices::new();
+    let mut memory = TestMemory::new();
+    enable_blk(&mut devices.blk, &mut memory);
+    enable_net(&mut devices.net, &mut memory);
+    assert!(devices.blk.ready());
+    assert!(devices.blk.features_ok());
+    assert!(devices.blk.queue_ready());
+    assert!(devices.net.ready());
+    assert!(devices.net.rx_ready());
+    assert_eq!(devices.net.driver_features(), 1u64 << 32);
+
+    let snapshot = devices.snapshot_state();
+    let mut restored = Devices::new();
+    assert!(restored.restore_state(&snapshot));
+    assert_eq!(restored.snapshot_state(), snapshot);
+    assert_eq!(restored.blk.status(), devices.blk.status());
+    assert_eq!(restored.blk.driver_features(), devices.blk.driver_features());
+    assert_eq!(
+        restored.blk.negotiated_features(),
+        devices.blk.negotiated_features()
+    );
+    assert_eq!(
+        restored.blk.interrupt_status(),
+        devices.blk.interrupt_status()
+    );
+    assert!(restored.blk.features_ok());
+    assert!(restored.blk.ready());
+    assert!(restored.blk.queue_ready());
+    assert_eq!(restored.net.status(), devices.net.status());
+    assert_eq!(restored.net.driver_features(), devices.net.driver_features());
+    assert_eq!(
+        restored.net.interrupt_status(),
+        devices.net.interrupt_status()
+    );
+    assert!(restored.net.ready());
+    assert!(restored.net.rx_ready());
+    assert!(restored.net.tx_ready());
+
+    // A forged slice or corrupted transport state is rejected.
+    assert!(!Devices::new().restore_state(&snapshot[..snapshot.len() - 1]));
+    let mut forged = snapshot.clone();
+    forged[8] ^= 0xFF;
+    assert!(!Devices::new().restore_state(&forged));
+}
+
+fn enable_blk(device: &mut virtio_blk::VirtioBlk, memory: &mut TestMemory) {
+    device.write(virtio_blk::reg::DRIVER_FEATURES_SEL, 1, memory);
+    device.write(virtio_blk::reg::DRIVER_FEATURES, 1, memory);
+    device.write(virtio_blk::reg::QUEUE_SEL, 0, memory);
+    device.write(virtio_blk::reg::QUEUE_NUM, 8, memory);
+    device.write(virtio_blk::reg::QUEUE_DESC_LOW, 0x1000, memory);
+    device.write(virtio_blk::reg::QUEUE_AVAIL_LOW, 0x2000, memory);
+    device.write(virtio_blk::reg::QUEUE_USED_LOW, 0x3000, memory);
+    device.write(virtio_blk::reg::QUEUE_READY, 1, memory);
+    device.write(
+        virtio_blk::reg::STATUS,
+        virtio_blk::status::ACKNOWLEDGE
+            | virtio_blk::status::DRIVER
+            | virtio_blk::status::FEATURES_OK
+            | virtio_blk::status::DRIVER_OK,
+        memory,
+    );
+}
+
+fn enable_net(device: &mut virtio_net::VirtioNet, memory: &mut TestMemory) {
+    device.write(virtio_net::reg::DRIVER_FEATURES_SEL, 1, memory);
+    device.write(virtio_net::reg::DRIVER_FEATURES, 1, memory);
+    for (select, desc, avail, used) in [(0u32, 0x1000u32, 0x2000u32, 0x3000u32), (1, 0x5000, 0x6000, 0x7000)] {
+        device.write(virtio_net::reg::QUEUE_SEL, select, memory);
+        device.write(virtio_net::reg::QUEUE_NUM, 8, memory);
+        device.write(virtio_net::reg::QUEUE_DESC_LOW, desc, memory);
+        device.write(virtio_net::reg::QUEUE_AVAIL_LOW, avail, memory);
+        device.write(virtio_net::reg::QUEUE_USED_LOW, used, memory);
+        device.write(virtio_net::reg::QUEUE_READY, 1, memory);
+    }
+    device.write(
+        virtio_net::reg::STATUS,
+        virtio_net::status::ACKNOWLEDGE
+            | virtio_net::status::DRIVER
+            | virtio_net::status::FEATURES_OK
+            | virtio_net::status::DRIVER_OK,
+        memory,
+    );
+}
+
 /// Emulated guest MMIO write of 1, 2 or 4 bytes to a PCI BAR.
 fn pci_virtio_write(
     devices: &mut Devices,
@@ -3410,4 +3499,41 @@ fn pc_profile_unknown_mmio_reads_all_ones() {
     assert_eq!(guest.regs[0], 0xFFFF_FFFF);
     assert_eq!(guest.rip, rip + 7);
     assert_eq!(guest.default_mmios, 1);
+}
+
+fn last_slice_layout(snapshot: &[u8]) -> (usize, usize) {
+    let disk_len = u32::from_le_bytes(snapshot[8..12].try_into().unwrap()) as usize;
+    let mut cursor = 12 + disk_len;
+    let count = u32::from_le_bytes(snapshot[cursor..cursor + 4].try_into().unwrap()) as usize;
+    assert_eq!(count, 17);
+    cursor += 4;
+    for _ in 0..count - 1 {
+        let len = u32::from_le_bytes(snapshot[cursor..cursor + 4].try_into().unwrap()) as usize;
+        cursor += 4 + len;
+    }
+    let len = u32::from_le_bytes(snapshot[cursor..cursor + 4].try_into().unwrap()) as usize;
+    (cursor, cursor + 4 + len)
+}
+
+#[test]
+fn devices_restore_is_atomic_when_the_last_slice_is_corrupted() {
+    let mut source = Devices::new();
+    source.console.push_input(b"migrated-state");
+    let snapshot = source.snapshot_state();
+
+    let mut target = Devices::new();
+    let mut memory = TestMemory::new();
+    enable_blk(&mut target.blk, &mut memory);
+    target.console.push_input(b"local-state");
+    let before = target.snapshot_state();
+    assert_ne!(before, snapshot);
+
+    let (len_pos, end) = last_slice_layout(&snapshot);
+    assert_eq!(end, snapshot.len());
+    let mut corrupted = snapshot.clone();
+    let last_len = u32::from_le_bytes(corrupted[len_pos..len_pos + 4].try_into().unwrap());
+    corrupted[len_pos..len_pos + 4].copy_from_slice(&(last_len - 1).to_le_bytes());
+    corrupted.pop();
+    assert!(!target.restore_state(&corrupted));
+    assert_eq!(target.snapshot_state(), before);
 }

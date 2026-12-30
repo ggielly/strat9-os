@@ -48,8 +48,24 @@ mod control;
 
 use control::{
     cache_index, cacheable_field, field, make_eptp, region_size_from_basic, revision_from_basic,
-    ControlBlock, ControlError, FieldWidth, RunPolicy,
+    ControlBlock, ControlError, FieldWidth, RunPolicy, SecondLevelFlush,
 };
+
+#[test]
+fn second_level_flush_tracks_cpu_migration_and_world_epoch() {
+    // A -> B -> A: every CPU change must invalidate VPID-tagged EPT entries.
+    let mut flush = SecondLevelFlush::new();
+    assert!(flush.needs_flush(0, 0), "first entry always flushes");
+    assert!(!flush.needs_flush(0, 0), "same CPU, same epoch: no flush");
+    assert!(flush.needs_flush(1, 0), "CPU migration must flush");
+    assert!(flush.needs_flush(0, 0), "returning to CPU 0 must flush");
+    assert!(!flush.needs_flush(0, 0));
+    assert!(flush.needs_flush(0, 1), "new mapping epoch must flush");
+    assert!(!flush.needs_flush(0, 1));
+    flush.request();
+    assert!(flush.needs_flush(0, 1), "explicit mapping request flushes once");
+    assert!(!flush.needs_flush(0, 1));
+}
 
 #[test]
 fn field_widths_match_architecture_encoding() {

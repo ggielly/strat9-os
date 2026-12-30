@@ -397,6 +397,38 @@ pub const fn cacheable_field(encoding: u32) -> bool {
     )
 }
 
+/// Per-vCPU VT-x second-level invalidation tracker: one INVEPT is required
+/// after a mapping change (epoch) or a CPU change (VPID-tagged stale entries).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SecondLevelFlush {
+    pending: bool,
+    last_cpu: Option<usize>,
+    seen_epoch: u64,
+}
+
+impl SecondLevelFlush {
+    pub const fn new() -> Self {
+        Self {
+            pending: true,
+            last_cpu: None,
+            seen_epoch: 0,
+        }
+    }
+
+    pub fn request(&mut self) {
+        self.pending = true;
+    }
+
+    pub fn needs_flush(&mut self, cpu: usize, epoch: u64) -> bool {
+        let stale =
+            self.pending || self.last_cpu != Some(cpu) || self.seen_epoch != epoch;
+        self.pending = false;
+        self.last_cpu = Some(cpu);
+        self.seen_epoch = epoch;
+        stale
+    }
+}
+
 /// Scope of a control block: a physical region aligned on 4 KiB.
 #[derive(Debug)]
 pub struct ControlBlock {

@@ -28,14 +28,14 @@ extern crate alloc;
 mod msr;
 
 use msr::{
-    msr_intercept_list, MsrError, MsrModel, MsrSwitchEntry, MsrWrite, SyscallTargets,
-    EFER_LMA, EFER_LME, EFER_NXE, EFER_SCE, ENTRY_MSR_LOAD_OFFSET, EXIT_MSR_LOAD_OFFSET,
-    EXIT_MSR_STORE_OFFSET, IA32_APIC_BASE, IA32_BIOS_SIGN_ID, IA32_CSTAR, IA32_EFER,
-    IA32_FEATURE_CONTROL, IA32_FS_BASE, IA32_GS_BASE, IA32_KERNEL_GS_BASE, IA32_LSTAR,
-    IA32_MCG_CAP, IA32_MCG_STATUS, IA32_MISC_ENABLE, IA32_MTRR_CAP, IA32_MTRR_DEF_TYPE,
-    IA32_PAT, IA32_PLATFORM_ID, IA32_SFMASK, IA32_STAR, IA32_SYSENTER_CS, IA32_SYSENTER_EIP,
-    IA32_SYSENTER_ESP, IA32_TSC, IA32_TSC_ADJUST, IA32_TSC_AUX, MSR_SWITCH_BYTES, SWITCHED_MSRS,
-    SWITCHED_MSR_COUNT,
+    msr_intercept_list, MsrError, MsrModel, MsrStateSnapshot, MsrSwitchEntry, MsrWrite,
+    SyscallTargets, EFER_LMA, EFER_LME, EFER_NXE, EFER_SCE, ENTRY_MSR_LOAD_OFFSET,
+    EXIT_MSR_LOAD_OFFSET, EXIT_MSR_STORE_OFFSET, IA32_APIC_BASE, IA32_BIOS_SIGN_ID,
+    IA32_CSTAR, IA32_EFER, IA32_FEATURE_CONTROL, IA32_FS_BASE, IA32_GS_BASE,
+    IA32_KERNEL_GS_BASE, IA32_LSTAR, IA32_MCG_CAP, IA32_MCG_STATUS, IA32_MISC_ENABLE,
+    IA32_MTRR_CAP, IA32_MTRR_DEF_TYPE, IA32_PAT, IA32_PLATFORM_ID, IA32_SFMASK, IA32_STAR,
+    IA32_SYSENTER_CS, IA32_SYSENTER_EIP, IA32_SYSENTER_ESP, IA32_TSC, IA32_TSC_ADJUST,
+    IA32_TSC_AUX, MSR_SWITCH_BYTES, SWITCHED_MSRS, SWITCHED_MSR_COUNT,
 };
 
 const PAT_RESET: u64 = 0x0007_0406_0007_0406;
@@ -580,4 +580,75 @@ fn unknown_msr_log_is_limited_to_one_per_msr() {
     assert!(!msr::first_unknown_access(msr));
     assert!(msr::first_unknown_access(0xC000_1F00));
     assert!(!msr::first_unknown_access(0xC000_1F00));
+}
+
+fn snapshot_round_trips_every_msr_field() {
+    let snapshot = MsrStateSnapshot {
+        efer: EFER_SCE | EFER_LME | EFER_LMA | EFER_NXE,
+        pat: PAT_RESET,
+        star: KERNEL_STAR,
+        lstar: CANONICAL_HIGH + 0x1111,
+        cstar: CANONICAL_HIGH + 0x2222,
+        sfmask: 0x3F3F_D00,
+        fs_base: 0x0000_7FFF_ABCD_1000,
+        gs_base: CANONICAL_HIGH + 0x3333,
+        kernel_gs_base: CANONICAL_HIGH + 0x4444,
+        tsc_aux: 0x1234_5678,
+        misc_enable: 0x40,
+        sysenter_cs: 0x23,
+        sysenter_esp: 0x0000_7FFF_ABCD_2000,
+        sysenter_eip: CANONICAL_HIGH + 0x5555,
+        apic_base: 0x0000_0000_FEE0_0D00,
+    };
+    let mut model = MsrModel::new();
+    assert_eq!(model.restore(&snapshot), Ok(()));
+    assert_eq!(model.snapshot(), snapshot);
+    assert_eq!(model.read(IA32_EFER), Ok(snapshot.efer));
+    assert_eq!(model.read(IA32_PAT), Ok(snapshot.pat));
+    assert_eq!(model.read(IA32_STAR), Ok(snapshot.star));
+    assert_eq!(model.read(IA32_LSTAR), Ok(snapshot.lstar));
+    assert_eq!(model.read(IA32_CSTAR), Ok(snapshot.cstar));
+    assert_eq!(model.read(IA32_SFMASK), Ok(snapshot.sfmask));
+    assert_eq!(model.read(IA32_FS_BASE), Ok(snapshot.fs_base));
+    assert_eq!(model.read(IA32_GS_BASE), Ok(snapshot.gs_base));
+    assert_eq!(model.read(IA32_KERNEL_GS_BASE), Ok(snapshot.kernel_gs_base));
+    assert_eq!(model.read(IA32_TSC_AUX), Ok(snapshot.tsc_aux));
+    assert_eq!(model.read(IA32_MISC_ENABLE), Ok(snapshot.misc_enable));
+    assert_eq!(model.read(IA32_SYSENTER_CS), Ok(snapshot.sysenter_cs));
+    assert_eq!(model.read(IA32_SYSENTER_ESP), Ok(snapshot.sysenter_esp));
+    assert_eq!(model.read(IA32_SYSENTER_EIP), Ok(snapshot.sysenter_eip));
+    assert_eq!(model.read(IA32_APIC_BASE), Ok(snapshot.apic_base));
+
+    let rejected: [(u32, fn(&mut MsrStateSnapshot)); 16] = [
+        (0, |s: &mut MsrStateSnapshot| s.efer = 1 << 12),
+        (1, |s: &mut MsrStateSnapshot| s.efer = EFER_LMA),
+        (
+            2,
+            |s: &mut MsrStateSnapshot| s.pat = (PAT_RESET & !0xFF) | 0x2,
+        ),
+        (3, |s: &mut MsrStateSnapshot| s.star |= 1),
+        (4, |s: &mut MsrStateSnapshot| s.lstar = NON_CANONICAL),
+        (5, |s: &mut MsrStateSnapshot| s.cstar = NON_CANONICAL),
+        (6, |s: &mut MsrStateSnapshot| s.sfmask = 1 << 40),
+        (7, |s: &mut MsrStateSnapshot| s.fs_base = NON_CANONICAL),
+        (8, |s: &mut MsrStateSnapshot| s.gs_base = NON_CANONICAL),
+        (9, |s: &mut MsrStateSnapshot| s.kernel_gs_base = NON_CANONICAL),
+        (10, |s: &mut MsrStateSnapshot| s.tsc_aux = 1 << 40),
+        (11, |s: &mut MsrStateSnapshot| s.misc_enable = 1 << 40),
+        (12, |s: &mut MsrStateSnapshot| s.sysenter_cs = 1 << 40),
+        (13, |s: &mut MsrStateSnapshot| s.sysenter_esp = NON_CANONICAL),
+        (14, |s: &mut MsrStateSnapshot| s.sysenter_eip = NON_CANONICAL),
+        (15, |s: &mut MsrStateSnapshot| s.apic_base |= 1 << 9),
+    ];
+    for (index, mutate) in rejected {
+        let mut bad = snapshot;
+        mutate(&mut bad);
+        let before = model.snapshot();
+        assert_eq!(
+            model.restore(&bad),
+            Err(MsrError::GeneralProtection),
+            "case {index}"
+        );
+        assert_eq!(model.snapshot(), before);
+    }
 }

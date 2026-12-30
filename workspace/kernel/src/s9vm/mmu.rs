@@ -491,8 +491,9 @@ impl SecondLevel {
     /// Walks the EPT leaves, reporting every dirty GPA range in ascending
     /// order, and optionally clears the dirty bits.
     ///
-    /// Only Intel EPT with A/D enabled tracks dirty bits; the NPT format has
-    /// no equivalent and reports nothing. Each reported range is one leaf
+    /// Only Intel EPT with A/D enabled is walked here; NPT has a Dirty bit
+    /// (bit 6) but this walker decodes only the EPT A/D entry layout and
+    /// reports nothing for NPT. Each reported range is one leaf
     /// (4 KiB, 2 MiB or 1 GiB), aligned on its size. Clearing the bits also
     /// requires the caller to invalidate the second-level translations so the
     /// processor observes the cleared entries.

@@ -2365,7 +2365,13 @@ impl PciHostBridge {
                     out.extend_from_slice(&device.common.num_queues.to_le_bytes());
                     out.push(device.common.device_status);
                     out.push(device.common.config_generation);
-                    out.extend_from_slice(&device.common.queue_select.to_le_bytes());
+                    // An out-of-range selection is transient; restore rejects it.
+                    let queue_select = if device.common.queue_select < device.common.num_queues {
+                        device.common.queue_select
+                    } else {
+                        0
+                    };
+                    out.extend_from_slice(&queue_select.to_le_bytes());
                     out.extend_from_slice(&(device.common.queues.len() as u32).to_le_bytes());
                     for queue in &device.common.queues {
                         out.extend_from_slice(&queue.size.to_le_bytes());
@@ -2467,6 +2473,7 @@ impl PciHostBridge {
             return false;
         }
         let mut functions = Vec::with_capacity(function_count);
+        let mut seen_addresses = Vec::with_capacity(function_count);
         for _ in 0..function_count {
             let Some(raw) = take(bytes, &mut cursor, 3) else {
                 return false;
@@ -2474,11 +2481,15 @@ impl PciHostBridge {
             let Ok(address) = PciAddress::new(raw[0], raw[1], raw[2]) else {
                 return false;
             };
+            if seen_addresses.contains(&address) {
+                return false;
+            }
+            seen_addresses.push(address);
             let Some(config_bytes) = take(bytes, &mut cursor, CONFIG_SPACE_SIZE) else {
                 return false;
             };
             let mut bars: [Option<Bar>; 6] = [None; 6];
-            for slot in &mut bars {
+            for (slot_index, slot) in bars.iter_mut().enumerate() {
                 let present = u8v!();
                 if present != 0 {
                     let index = u8v!();
@@ -2493,7 +2504,10 @@ impl PciHostBridge {
                     let prefetchable = u8v!() != 0;
                     let probe_low = u8v!() != 0;
                     let probe_high = u8v!() != 0;
-                    if usize::from(index) >= 6 {
+                    if usize::from(index) != slot_index
+                        || Bar::new(index, kind, size, prefetchable).is_err()
+                        || (bar_address != 0 && bar_address % size != 0)
+                    {
                         return false;
                     }
                     *slot = Some(Bar {
@@ -2512,27 +2526,52 @@ impl PciHostBridge {
                 0 => FunctionKind::HostBridge,
                 1 => {
                     let device_type = u8v!();
+                    let Ok(mut device) = VirtioPciDevice::new(device_type) else {
+                        return false;
+                    };
+                    let expected_queues = device.common.num_queues();
+                    let expected_vectors = usize::from(device.msix_vector_count());
                     let device_features = u64v!();
                     let driver_features = u64v!();
                     let msix_config = u16v!();
                     let num_queues = u16v!();
+                    if num_queues != expected_queues {
+                        return false;
+                    }
                     let device_status = u8v!();
                     let config_generation = u8v!();
                     let queue_select = u16v!();
+                    if queue_select >= expected_queues {
+                        return false;
+                    }
                     let queue_count = u32v!() as usize;
-                    if queue_count > 256 {
+                    if queue_count != usize::from(expected_queues) {
                         return false;
                     }
                     let mut queues = Vec::with_capacity(queue_count);
                     for _ in 0..queue_count {
-                        queues.push(QueueState {
+                        let queue = QueueState {
                             size: u16v!(),
                             msix_vector: u16v!(),
                             enabled: u8v!() != 0,
                             desc: u64v!(),
                             avail: u64v!(),
                             used: u64v!(),
-                        });
+                        };
+                        if queue.size != 0
+                            && (queue.size > QUEUE_MAX_SIZE || !queue.size.is_power_of_two())
+                        {
+                            return false;
+                        }
+                        if queue.msix_vector != MSIX_VECTOR_NONE
+                            && usize::from(queue.msix_vector) >= expected_vectors
+                        {
+                            return false;
+                        }
+                        if queue.enabled && (queue.size == 0 || !queue.addresses_valid()) {
+                            return false;
+                        }
+                        queues.push(queue);
                     }
                     let isr = u8v!();
                     let notification_count = u32v!() as usize;
@@ -2541,11 +2580,23 @@ impl PciHostBridge {
                     }
                     let mut notifications = Vec::with_capacity(notification_count);
                     for _ in 0..notification_count {
-                        notifications.push(u16v!());
+                        let queue = u16v!();
+                        if queue >= expected_queues {
+                            return false;
+                        }
+                        notifications.push(queue);
                     }
                     let msix_control = u16v!();
+                    let table_bits = (expected_vectors as u16).wrapping_sub(1) & 0x07FF;
+                    let low_bits = msix_control & 0x07FF;
+                    if msix_control & !(msix_control::ENABLE | msix_control::FUNCTION_MASK | 0x07FF)
+                        != 0
+                        || (low_bits != 0 && low_bits != table_bits)
+                    {
+                        return false;
+                    }
                     let entry_count = u32v!() as usize;
-                    if entry_count > 256 {
+                    if entry_count != expected_vectors {
                         return false;
                     }
                     let mut msix_entries = Vec::with_capacity(entry_count);
@@ -2557,7 +2608,7 @@ impl PciHostBridge {
                         });
                     }
                     let pending_count = u32v!() as usize;
-                    if pending_count > 256 {
+                    if pending_count != entry_count {
                         return false;
                     }
                     let mut msix_pending = Vec::with_capacity(pending_count);
@@ -2572,13 +2623,31 @@ impl PciHostBridge {
                     for _ in 0..message_count {
                         msix_messages.push((u64v!(), u32v!()));
                     }
-                    let Ok(mut device) = VirtioPciDevice::new(device_type) else {
-                        return false;
+                    let model_features = device.common.device_features();
+                    let features_match = if device_type == virtio_device_type::BLOCK {
+                        (device_features ^ model_features) & !virtio_features::BLOCK_RO == 0
+                    } else {
+                        device_features == model_features
                     };
+                    if !features_match
+                        || driver_features & !device_features != 0
+                        || (msix_config != MSIX_VECTOR_NONE
+                            && usize::from(msix_config) >= expected_vectors)
+                    {
+                        return false;
+                    }
+                    const KNOWN_STATUS: u8 = virtio_status::ACKNOWLEDGE
+                        | virtio_status::DRIVER
+                        | virtio_status::DRIVER_OK
+                        | virtio_status::FEATURES_OK
+                        | virtio_status::NEEDS_RESET
+                        | virtio_status::FAILED;
+                    if device_status & !KNOWN_STATUS != 0 {
+                        return false;
+                    }
                     device.common.device_features = device_features;
                     device.common.driver_features = driver_features;
                     device.common.msix_config = msix_config;
-                    device.common.num_queues = num_queues;
                     device.common.device_status = device_status;
                     device.common.config_generation = config_generation;
                     device.common.queue_select = queue_select;

@@ -99,6 +99,8 @@ pub enum ResourceType {
     Vmm,
     /// A virtual CPU belonging to a virtual world.
     Vcpu,
+    /// One migration session bound to a world and direction (SYS_VMM_MIG_*).
+    VmmMigration,
 }
 
 /// Permissions associated with a capability
@@ -819,6 +821,45 @@ mod tests {
             0
         );
     }
+
+    #[test]
+    fn migration_capability_is_distinct_counted_and_not_delegable() {
+        let manager = get_capability_manager();
+        let resource = usize::MAX - 7;
+        assert_ne!(ResourceType::VmmMigration, ResourceType::Vmm);
+        assert_ne!(ResourceType::VmmMigration, ResourceType::Vcpu);
+        let perms = CapPermissions {
+            read: true,
+            write: true,
+            grant: false,
+            revoke: true,
+            ..CapPermissions::none()
+        };
+        assert!(perms.is_subset_of(&CapPermissions::all()));
+        let cap = manager.create_unregistered_capability(
+            ResourceType::VmmMigration,
+            resource,
+            perms,
+        );
+        assert_eq!(
+            manager.resource_capability_count(ResourceType::VmmMigration, resource),
+            0
+        );
+        let table = CapabilityTable::new();
+        let id = table.insert(cap.clone());
+        assert_eq!(
+            manager.resource_capability_count(ResourceType::VmmMigration, resource),
+            1
+        );
+        // No grant right: a session holder cannot delegate it.
+        assert!(table.duplicate(id).is_none());
+        assert!(table.duplicate_with_badge(id, 7).is_none());
+        let _ = manager.revoke_capability(cap.id);
+        assert_eq!(
+            manager.resource_capability_count(ResourceType::VmmMigration, resource),
+            0
+        );
+    }
 }
 
 /// Releases a capability and cleans up the underlying resource.
@@ -833,7 +874,7 @@ pub fn release_capability(cap: &Capability, owner_task: Option<TaskId>) {
     if remaining_caps == 0 {
         match cap.resource_type {
             #[cfg(target_arch = "x86_64")]
-            ResourceType::Vmm | ResourceType::Vcpu => {
+            ResourceType::Vmm | ResourceType::Vcpu | ResourceType::VmmMigration => {
                 crate::syscall::vmm::defer_resource_destroy(cap.resource_type, cap.resource as u64);
             }
             _ => {}

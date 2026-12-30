@@ -294,6 +294,52 @@ pub struct SyscallTargets {
     pub sfmask: u64,
 }
 
+/// Serialized shadow state of every modelled MSR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MsrStateSnapshot {
+    pub efer: u64,
+    pub pat: u64,
+    pub star: u64,
+    pub lstar: u64,
+    pub cstar: u64,
+    pub sfmask: u64,
+    pub fs_base: u64,
+    pub gs_base: u64,
+    pub kernel_gs_base: u64,
+    pub tsc_aux: u64,
+    pub misc_enable: u64,
+    pub sysenter_cs: u64,
+    pub sysenter_esp: u64,
+    pub sysenter_eip: u64,
+    pub apic_base: u64,
+}
+
+impl MsrStateSnapshot {
+    /// Rejects values the MSR model cannot hold.
+    pub fn validate(&self) -> Result<(), MsrError> {
+        if self.efer & !(EFER_WRITABLE | EFER_LMA) != 0
+            || (self.efer & EFER_LMA != 0 && self.efer & EFER_LME == 0)
+            || !valid_pat(self.pat)
+            || self.star & 0xFFFF_FFFF != 0
+            || !is_canonical(self.lstar)
+            || !is_canonical(self.cstar)
+            || self.sfmask >> 32 != 0
+            || !is_canonical(self.fs_base)
+            || !is_canonical(self.gs_base)
+            || !is_canonical(self.kernel_gs_base)
+            || self.tsc_aux >> 32 != 0
+            || self.misc_enable >> 32 != 0
+            || self.sysenter_cs >> 32 != 0
+            || !is_canonical(self.sysenter_esp)
+            || !is_canonical(self.sysenter_eip)
+            || self.apic_base & !(APIC_BASE_WRITABLE | APIC_BASE_BSP) != 0
+        {
+            return Err(MsrError::GeneralProtection);
+        }
+        Ok(())
+    }
+}
+
 /// Per-vCPU shadow state of the modelled MSRs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MsrModel {
@@ -687,6 +733,48 @@ impl MsrModel {
             }
             _ => Err(MsrError::Unknown),
         }
+    }
+
+    /// Captures every shadow field.
+    pub const fn snapshot(&self) -> MsrStateSnapshot {
+        MsrStateSnapshot {
+            efer: self.efer,
+            pat: self.pat,
+            star: self.star,
+            lstar: self.lstar,
+            cstar: self.cstar,
+            sfmask: self.sfmask,
+            fs_base: self.fs_base,
+            gs_base: self.gs_base,
+            kernel_gs_base: self.kernel_gs_base,
+            tsc_aux: self.tsc_aux,
+            misc_enable: self.misc_enable,
+            sysenter_cs: self.sysenter_cs,
+            sysenter_esp: self.sysenter_esp,
+            sysenter_eip: self.sysenter_eip,
+            apic_base: self.apic_base,
+        }
+    }
+
+    /// Replaces every shadow field after validation.
+    pub fn restore(&mut self, snapshot: &MsrStateSnapshot) -> Result<(), MsrError> {
+        snapshot.validate()?;
+        self.efer = snapshot.efer;
+        self.pat = snapshot.pat;
+        self.star = snapshot.star;
+        self.lstar = snapshot.lstar;
+        self.cstar = snapshot.cstar;
+        self.sfmask = snapshot.sfmask;
+        self.fs_base = snapshot.fs_base;
+        self.gs_base = snapshot.gs_base;
+        self.kernel_gs_base = snapshot.kernel_gs_base;
+        self.tsc_aux = snapshot.tsc_aux;
+        self.misc_enable = snapshot.misc_enable;
+        self.sysenter_cs = snapshot.sysenter_cs;
+        self.sysenter_esp = snapshot.sysenter_esp;
+        self.sysenter_eip = snapshot.sysenter_eip;
+        self.apic_base = snapshot.apic_base;
+        Ok(())
     }
 }
 

@@ -872,13 +872,14 @@ impl Devices {
         }
     }
 
-    /// Serialises the mutable device state (block disk, RNG generator, balloon
-    /// page set) into one opaque blob for snapshot/migration.
+    /// Serialises the mutable device state into one opaque blob for
+    /// snapshot/migration.
     pub fn snapshot_state(&self) -> Vec<u8> {
         let disk = self.blk.disk();
-        let (rng_state, rng_completed, rng_bytes) = self.rng.snapshot_state();
-        let pfns = self.balloon.ballooned_pfns();
         let extras = [
+            self.blk.snapshot_state(),
+            self.rng.snapshot_state(),
+            self.balloon.snapshot_state(),
             self.console.snapshot_state(),
             self.net.snapshot_state(),
             self.vsock.snapshot_state(),
@@ -894,22 +895,14 @@ impl Devices {
             self.ioapic.snapshot_state(),
             self.pci.snapshot_state(),
         ];
-        let mut capacity = 28 + disk.len() + pfns.len() * 4 + 4;
+        let mut capacity = 12 + disk.len() + 4;
         for extra in &extras {
             capacity += 4 + extra.len();
         }
         let mut out = Vec::with_capacity(capacity);
-        out.extend_from_slice(b"S9DEVS3\0");
-        out.push(u8::from(self.blk.read_only()));
+        out.extend_from_slice(b"S9DEVS4\0");
         out.extend_from_slice(&(disk.len() as u32).to_le_bytes());
         out.extend_from_slice(disk);
-        out.extend_from_slice(&rng_state.to_le_bytes());
-        out.extend_from_slice(&rng_completed.to_le_bytes());
-        out.extend_from_slice(&rng_bytes.to_le_bytes());
-        out.extend_from_slice(&(pfns.len() as u32).to_le_bytes());
-        for pfn in pfns {
-            out.extend_from_slice(&pfn.to_le_bytes());
-        }
         out.extend_from_slice(&(extras.len() as u32).to_le_bytes());
         for extra in &extras {
             out.extend_from_slice(&(extra.len() as u32).to_le_bytes());
@@ -918,100 +911,89 @@ impl Devices {
         out
     }
 
-    /// Restores a blob produced by [`Self::snapshot_state`].
-    pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
-        if bytes.len() < 8 + 1 + 4 || &bytes[..8] != b"S9DEVS3\0" {
-            return false;
-        }
-        let read_only = bytes[8] != 0;
-        let disk_len = u32::from_le_bytes(bytes[9..13].try_into().unwrap_or([0; 4])) as usize;
-        let mut cursor = 13usize;
-        let Some(disk_end) = cursor.checked_add(disk_len) else {
-            return false;
-        };
-        if disk_end > bytes.len() || disk_len != self.blk.disk().len() {
-            return false;
-        }
-        let disk = &bytes[cursor..disk_end];
-        cursor = disk_end;
-        if bytes.len() < cursor + 8 + 4 + 8 + 4 {
-            return false;
-        }
-        let rng_state = u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().unwrap_or([0; 8]));
-        cursor += 8;
-        let rng_completed =
-            u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4]));
-        cursor += 4;
-        let rng_bytes = u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().unwrap_or([0; 8]));
-        cursor += 8;
-        let pfn_count =
-            u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
-        cursor += 4;
-        let Some(pfn_end) = cursor.checked_add(pfn_count.saturating_mul(4)) else {
-            return false;
-        };
-        if pfn_end + 4 > bytes.len() || pfn_count > super::virtio_balloon::MAX_BALLOONED_PFNS {
-            return false;
-        }
-        let mut pfns = Vec::with_capacity(pfn_count);
-        for index in 0..pfn_count {
-            let start = cursor + index * 4;
-            pfns.push(u32::from_le_bytes(
-                bytes[start..start + 4].try_into().unwrap_or([0; 4]),
-            ));
-        }
-        cursor = pfn_end;
-        let extra_count =
-            u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
-        cursor += 4;
-        if extra_count != 14 {
-            return false;
-        }
-        let mut slices: [&[u8]; 14] = [&[]; 14];
-        for slot in &mut slices {
-            if cursor + 4 > bytes.len() {
-                return false;
-            }
-            let len =
-                u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
-            cursor += 4;
-            let Some(end) = cursor.checked_add(len) else {
-                return false;
-            };
-            if end > bytes.len() {
-                return false;
-            }
-            *slot = &bytes[cursor..end];
-            cursor = end;
-        }
-        if cursor != bytes.len() {
-            return false;
-        }
-        if !self.console.restore_state(slices[0])
-            || !self.net.restore_state(slices[1])
-            || !self.vsock.restore_state(slices[2])
-            || !self.hpet.restore_state(slices[3])
-            || !self.rtc.restore_state(slices[4])
-            || !self.pic.restore_state(slices[5])
-            || !self.pit.restore_state(slices[6])
-            || !self.uart.restore_state(slices[7])
-            || !self.vga.restore_state(slices[8])
-            || !self.keyboard.restore_state(slices[9])
-            || !self.fdc.restore_state(slices[10])
-            || !self.fw_cfg.restore_state(slices[11])
-            || !self.ioapic.restore_state(slices[12])
-            || !self.pci.restore_state(slices[13])
-        {
-            return false;
-        }
-        self.blk.set_read_only(read_only);
-        self.blk.restore_disk(disk);
-        self.rng.restore_state(rng_state, rng_completed, rng_bytes);
-        self.balloon.restore_ballooned(&pfns);
-        true
+    /// Splits a blob produced by [`Self::snapshot_state`] into its disk image and
+/// device slices without touching any device.
+fn parse_snapshot<'a>(bytes: &'a [u8], disk_len: usize) -> Option<(&'a [u8], [&'a [u8]; 17])> {
+    if bytes.len() < 8 + 4 || &bytes[..8] != b"S9DEVS4\0" {
+        return None;
     }
+    let encoded_disk_len = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
+    if encoded_disk_len != disk_len {
+        return None;
+    }
+    let mut cursor = 12usize;
+    let disk_end = cursor.checked_add(disk_len)?;
+    if disk_end + 4 > bytes.len() {
+        return None;
+    }
+    let disk = &bytes[cursor..disk_end];
+    cursor = disk_end;
+    let extra_count = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().ok()?) as usize;
+    cursor += 4;
+    if extra_count != 17 {
+        return None;
+    }
+    let mut slices: [&[u8]; 17] = [&[]; 17];
+    for slot in &mut slices {
+        if cursor + 4 > bytes.len() {
+            return None;
+        }
+        let len = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().ok()?) as usize;
+        cursor += 4;
+        let end = cursor.checked_add(len)?;
+        if end > bytes.len() {
+            return None;
+        }
+        *slot = &bytes[cursor..end];
+        cursor = end;
+    }
+    if cursor != bytes.len() {
+        return None;
+    }
+    Some((disk, slices))
+}
 
-    /// Loads the floppy image the controller serves.
+/// Applies already-framed device slices to every device model.
+fn apply_slices(&mut self, slices: &[&[u8]; 17]) -> bool {
+    self.blk.restore_state(slices[0])
+        && self.rng.restore_state(slices[1])
+        && self.balloon.restore_state(slices[2])
+        && self.console.restore_state(slices[3])
+        && self.net.restore_state(slices[4])
+        && self.vsock.restore_state(slices[5])
+        && self.hpet.restore_state(slices[6])
+        && self.rtc.restore_state(slices[7])
+        && self.pic.restore_state(slices[8])
+        && self.pit.restore_state(slices[9])
+        && self.uart.restore_state(slices[10])
+        && self.vga.restore_state(slices[11])
+        && self.keyboard.restore_state(slices[12])
+        && self.fdc.restore_state(slices[13])
+        && self.fw_cfg.restore_state(slices[14])
+        && self.ioapic.restore_state(slices[15])
+        && self.pci.restore_state(slices[16])
+}
+
+/// Restores a blob produced by [`Self::snapshot_state`].
+pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
+    let disk_len = self.blk.disk().len();
+    let Some((disk, slices)) = Self::parse_snapshot(bytes, disk_len) else {
+        return false;
+    };
+    let backup = self.snapshot_state();
+    let Some((_, original)) = Self::parse_snapshot(&backup, disk_len) else {
+        return false;
+    };
+    if !self.apply_slices(&slices) {
+        // Undo devices already written by the failed restore.
+        let _ = self.apply_slices(&original);
+        return false;
+    }
+    self.blk.restore_disk(disk);
+    true
+}
+
+/// Loads the floppy image the controller serves.
     pub fn load_floppy(&mut self, image: &[u8]) {
         self.fdc.load_image(image);
     }

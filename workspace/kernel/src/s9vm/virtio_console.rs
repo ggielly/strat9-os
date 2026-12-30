@@ -36,8 +36,12 @@
 
 use alloc::{collections::VecDeque, vec::Vec};
 
+use super::state::{read_section, write_section, StateError, StateIo};
 use super::virtio::{
-    apply_status, DeviceFeatures, QueueBudget, QueueMemory, QueueNotify, QueueState, SplitQueue,
+    apply_status, read_queue_state, read_split_queue, validate_interrupt_status, validate_queue_state,
+    validate_select,
+    validate_status, write_queue_state, write_split_queue, DeviceFeatures, QueueBudget,
+    QueueMemory, QueueNotify, QueueState, SplitQueue,
 };
 
 // ---------------------------------------------------------------------------
@@ -235,45 +239,117 @@ impl VirtioConsole {
         // only after a receive buffer is actually completed.
     }
 
-    /// Serialises buffered input/output bytes for snapshot/migration.
+    /// Serialises the complete transport and buffers for snapshot/migration.
     pub fn snapshot_state(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(8 + self.output.len() + self.input.len());
-        out.extend_from_slice(&(self.output.len() as u32).to_le_bytes());
-        out.extend_from_slice(&self.output);
-        out.extend_from_slice(&(self.input.len() as u32).to_le_bytes());
-        let (first, second) = self.input.as_slices();
-        out.extend_from_slice(first);
-        out.extend_from_slice(second);
-        out
+        let mut io = StateIo::writer(128 + self.output.len() + self.input.len());
+        let encoded = (|| -> Result<(), StateError> {
+            write_section(&mut io, DEVICE_ID)?;
+            io.write_u32(self.status)?;
+            self.features.write_state(&mut io)?;
+            io.write_u32(self.feature_select)?;
+            io.write_u32(self.queue_select)?;
+            io.write_u32(self.interrupt_status)?;
+            io.write_u32(self.config_generation)?;
+            write_queue_state(&mut io, &self.rx)?;
+            write_queue_state(&mut io, &self.tx)?;
+            write_split_queue(&mut io, &self.rx_queue)?;
+            write_split_queue(&mut io, &self.tx_queue)?;
+            io.write_blob(&self.output, OUTPUT_CAPACITY)?;
+            let (first, second) = self.input.as_slices();
+            let input_len = first.len() + second.len();
+            if input_len > INPUT_CAPACITY {
+                return Err(StateError::LimitExceeded);
+            }
+            io.write_u32(input_len as u32)?;
+            io.write_blob(first, INPUT_CAPACITY)?;
+            io.write_blob(second, INPUT_CAPACITY)?;
+            Ok(())
+        })();
+        if encoded.is_err() {
+            return Vec::new();
+        }
+        io.finish()
     }
 
-    /// Restores buffered input/output bytes from [`Self::snapshot_state`].
+    /// Restores the complete state produced by [`Self::snapshot_state`].
     pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
-        if bytes.len() < 4 {
-            return false;
-        }
-        let out_len = u32::from_le_bytes(bytes[0..4].try_into().unwrap_or([0; 4])) as usize;
-        let mut cursor = 4usize;
-        let Some(out_end) = cursor.checked_add(out_len) else {
+        let mut io = StateIo::reader(bytes);
+        let parsed = (|| -> Result<_, StateError> {
+            read_section(&mut io, DEVICE_ID)?;
+            let status = io.read_u32()?;
+            validate_status(status)?;
+            let expected = u64::from(feature_lo::CONSOLE_SIZE)
+                | (u64::from(feature_hi::VERSION_1) << 32);
+            let features = DeviceFeatures::read_state(&mut io, expected)?;
+            let feature_select = io.read_u32()?;
+            validate_select(feature_select)?;
+            let queue_select = io.read_u32()?;
+            validate_select(queue_select)?;
+            let interrupt_status = io.read_u32()?;
+            validate_interrupt_status(interrupt_status)?;
+            let config_generation = io.read_u32()?;
+            let rx = read_queue_state(&mut io, QUEUE_NUM_MAX)?;
+            let tx = read_queue_state(&mut io, QUEUE_NUM_MAX)?;
+            let rx_queue = read_split_queue(&mut io, QUEUE_NUM_MAX)?;
+            let tx_queue = read_split_queue(&mut io, QUEUE_NUM_MAX)?;
+            validate_queue_state(&rx, &rx_queue)?;
+            validate_queue_state(&tx, &tx_queue)?;
+            let output = io.read_blob(OUTPUT_CAPACITY)?.to_vec();
+            let total = io.read_u32()? as usize;
+            let first = io.read_blob(INPUT_CAPACITY)?;
+            let second = io.read_blob(INPUT_CAPACITY)?;
+            if first.len().checked_add(second.len()) != Some(total) || total > INPUT_CAPACITY {
+                return Err(StateError::InvalidValue);
+            }
+            io.ensure_end()?;
+            Ok((
+                status,
+                features,
+                feature_select,
+                queue_select,
+                interrupt_status,
+                config_generation,
+                rx,
+                tx,
+                rx_queue,
+                tx_queue,
+                output,
+                first,
+                second,
+            ))
+        })();
+        let Ok((
+            status,
+            features,
+            feature_select,
+            queue_select,
+            interrupt_status,
+            config_generation,
+            rx,
+            tx,
+            rx_queue,
+            tx_queue,
+            output,
+            first,
+            second,
+        )) = parsed
+        else {
             return false;
         };
-        if out_len > OUTPUT_CAPACITY || out_end + 4 > bytes.len() {
-            return false;
-        }
-        let output = bytes[cursor..out_end].to_vec();
-        cursor = out_end;
-        let in_len =
-            u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
-        cursor += 4;
-        let Some(in_end) = cursor.checked_add(in_len) else {
-            return false;
-        };
-        if in_len > INPUT_CAPACITY || in_end != bytes.len() {
-            return false;
-        }
+        self.status = status;
+        self.features = features;
+        self.feature_select = feature_select;
+        self.queue_select = queue_select;
+        self.interrupt_status = interrupt_status;
+        self.config_generation = config_generation;
+        self.rx = rx;
+        self.tx = tx;
+        self.rx_queue = rx_queue;
+        self.tx_queue = tx_queue;
         self.output = output;
         self.input.clear();
-        self.input.extend(bytes[cursor..in_end].iter().copied());
+        self.input.extend(first.iter().copied());
+        self.input.extend(second.iter().copied());
         true
     }
 

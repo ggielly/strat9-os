@@ -594,6 +594,16 @@ pub extern "C" fn __strat9_syscall_dispatch(frame: &mut SyscallFrame) -> u64 {
         SYS_VMM_SET_APICV_HW => vmm::sys_vmm_set_apicv_hw(arg1, arg2),
         #[cfg(target_arch = "x86_64")]
         SYS_VMM_SET_VCPU_TSC_OFFSET => vmm::sys_vmm_set_vcpu_tsc_offset(arg1, arg2),
+        #[cfg(target_arch = "x86_64")]
+        SYS_VMM_MIG_OPEN => vmm::sys_vmm_mig_open(arg1, arg2),
+        #[cfg(target_arch = "x86_64")]
+        SYS_VMM_MIG_CTL => vmm::sys_vmm_mig_ctl(arg1, arg2),
+        #[cfg(target_arch = "x86_64")]
+        SYS_VMM_MIG_READ => vmm::sys_vmm_mig_read(arg1, arg2, arg3),
+        #[cfg(target_arch = "x86_64")]
+        SYS_VMM_MIG_WRITE => vmm::sys_vmm_mig_write(arg1, arg2, arg3),
+        #[cfg(target_arch = "x86_64")]
+        SYS_VMM_MIG_STATUS => vmm::sys_vmm_mig_status(arg1, arg2),
 
         // Storage syscalls (600-699) ========================================
         SYS_VOLUME_READ => volume::sys_volume_read(arg1, arg2, arg3, arg4),
@@ -1310,6 +1320,7 @@ fn resource_type_code(rt: ResourceType) -> u32 {
         ResourceType::IrqCookie => 22,
         ResourceType::Vmm => 23,
         ResourceType::Vcpu => 24,
+        ResourceType::VmmMigration => 25,
     }
 }
 

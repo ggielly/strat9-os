@@ -38,6 +38,10 @@ use strat9_abi::vmm::VmmRegs;
 
 use super::ap_sched::{AutoApState, AutoSchedSnapshot};
 use super::apic::{ApicSnapshot, LocalApic};
+use super::guest::{
+    GuestState, Segment, CR0_PE, CR0_PG, CR4_PAE, EFER_LMA, EFER_LME, EFER_NXE, EFER_SCE,
+};
+use super::msr::{MsrModel, MsrStateSnapshot};
 use super::apicv::{
     ApicvSnapshot, PostedInterruptDescriptor, VirtualApic, EOI_EXIT_WORDS,
     POSTED_DESCRIPTOR_SIZE, VIRTUAL_APIC_SIZE,
@@ -51,10 +55,24 @@ use super::mmu::Perms;
 
 /// Stream magic (8 bytes).
 pub const MAGIC: [u8; 8] = *b"S9VMSNAP";
-/// Stream format version (5 adds IOMMU MSI remapping and fault queue).
-pub const VERSION: u32 = 5;
-/// Maximum vCPUs in one snapshot.
-pub const MAX_VCPUS: usize = 64;
+/// Stream format version (8 omits guest HPA from IOMMU mappings).
+pub const VERSION: u32 = 8;
+/// Version of the CPU-state DTO record.
+pub const CPU_STATE_VERSION: u32 = 2;
+/// Maximum size of a serialized guest XSAVE/FPU image.
+pub const MAX_FPU_IMAGE_BYTES: usize = 16 * 1024;
+/// XCR0 components the kernel's XCR0 validator models.
+const SUPPORTED_GUEST_XCR0: u64 = 0xFF;
+/// Valid architectural EFER bits (SCE, LME, LMA, NXE).
+const EFER_VALID: u64 = EFER_SCE | EFER_LME | EFER_LMA | EFER_NXE;
+/// Architectural bits allowed in a segment access-rights word (bits 0..16).
+const SEGMENT_AR_MASK: u32 = 0x0001_FFFF;
+/// Architectural bits allowed in the interruptibility state.
+const INTERRUPTIBILITY_MASK: u32 = 0xF;
+/// Reserved RFLAGS bits (bit 1 is mandatory, bits 3, 5, 15 and 63:22 reserved).
+const RFLAGS_RESERVED: u64 = (1 << 3) | (1 << 5) | (1 << 15) | !0x003F_FFFF;
+/// Maximum vCPUs in one snapshot (mirrors `MAX_VCPUS_PER_WORLD`).
+pub const MAX_VCPUS: usize = 32;
 /// Maximum guest memory regions.
 pub const MAX_MEMORY_REGIONS: usize = 64;
 /// Maximum device state blobs.
@@ -65,8 +83,8 @@ pub const MAX_NAME: usize = 64;
 pub const MAX_CMDLINE: usize = 256;
 /// Maximum bytes in one memory region.
 pub const MAX_REGION_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum encoded snapshot size.
-pub const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum encoded snapshot size, including the trailing checksum.
+pub const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Snapshot encoding/decoding error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,12 +105,336 @@ pub enum SnapshotError {
     TrailingBytes,
 }
 
+/// Serialized segment descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentSnapshot {
+    pub selector: u16,
+    pub base: u64,
+    pub limit: u32,
+    pub access_rights: u32,
+}
+
+impl SegmentSnapshot {
+    pub const fn from_segment(segment: &Segment) -> Self {
+        Self {
+            selector: segment.selector,
+            base: segment.base,
+            limit: segment.limit,
+            access_rights: segment.access_rights,
+        }
+    }
+
+    pub const fn to_segment(self) -> Segment {
+        Segment {
+            selector: self.selector,
+            base: self.base,
+            limit: self.limit,
+            access_rights: self.access_rights,
+        }
+    }
+}
+
+/// Serialized guest FPU/XSAVE state and guest XCR0.
+///
+/// An empty `image` means the architectural reset image; otherwise it is the
+/// 64-byte-aligned save area captured by `FpuSwitch::snapshot`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FpuStateSnapshot {
+    pub guest_xcr0: u64,
+    pub image: Vec<u8>,
+}
+
+impl FpuStateSnapshot {
+    /// Rejects invalid XCR0 values, non-aligned/oversized images and
+    /// unsupported `XSTATE_BV` components.
+    pub fn validate(&self) -> Result<(), SnapshotError> {
+        let xcr0 = self.guest_xcr0;
+        if xcr0 != 0 {
+            if xcr0 & 1 == 0 || xcr0 & !SUPPORTED_GUEST_XCR0 != 0 {
+                return Err(SnapshotError::InvalidValue);
+            }
+            if xcr0 & 0b100 != 0 && xcr0 & 0b10 == 0 {
+                return Err(SnapshotError::InvalidValue);
+            }
+            let avx512 = xcr0 & 0b1110_0000;
+            if avx512 != 0 && (avx512 != 0b1110_0000 || xcr0 & 0b100 == 0) {
+                return Err(SnapshotError::InvalidValue);
+            }
+        }
+        if self.image.is_empty() {
+            return Ok(());
+        }
+        if self.image.len() < 512
+            || self.image.len() > MAX_FPU_IMAGE_BYTES
+            || self.image.len() % 64 != 0
+        {
+            return Err(SnapshotError::InvalidValue);
+        }
+        if self.image.len() >= 576 {
+            let xstate_bv = u64::from_le_bytes(
+                self.image[512..520].try_into().map_err(|_| SnapshotError::Truncated)?,
+            );
+            if xstate_bv & !SUPPORTED_GUEST_XCR0 != 0 {
+                return Err(SnapshotError::InvalidValue);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Versioned complete CPU state of one vCPU (all fields of [`GuestState`]
+/// plus the MSR shadows and the guest FPU/XSAVE state).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CpuStateSnapshot {
+    pub rax: u64,
+    pub rbx: u64,
+    pub rcx: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub rbp: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    pub rip: u64,
+    pub rsp: u64,
+    pub rflags: u64,
+    pub cr0: u64,
+    pub cr3: u64,
+    pub cr4: u64,
+    pub efer: u64,
+    pub dr7: u64,
+    pub pat: u64,
+    pub es: SegmentSnapshot,
+    pub cs: SegmentSnapshot,
+    pub ss: SegmentSnapshot,
+    pub ds: SegmentSnapshot,
+    pub fs: SegmentSnapshot,
+    pub gs: SegmentSnapshot,
+    pub ldtr: SegmentSnapshot,
+    pub tr: SegmentSnapshot,
+    pub gdtr_base: u64,
+    pub gdtr_limit: u32,
+    pub idtr_base: u64,
+    pub idtr_limit: u32,
+    pub sysenter_cs: u32,
+    pub sysenter_esp: u64,
+    pub sysenter_eip: u64,
+    pub pending_debug_exceptions: u64,
+    pub interruptibility: u32,
+    pub activity_state: u32,
+    pub msr: MsrStateSnapshot,
+    pub fpu: FpuStateSnapshot,
+}
+
+impl CpuStateSnapshot {
+    /// Captures every field of a guest CPU state with reset MSR/FPU extras
+    /// derived from the guest-visible MSRs.
+    pub fn from_guest(state: &GuestState) -> Self {
+        let mut msr = MsrModel::new();
+        msr.set_efer(state.efer);
+        msr.set_pat(state.pat);
+        msr.set_segment_bases(state.fs.base, state.gs.base, 0);
+        msr.set_sysenter(
+            u64::from(state.sysenter_cs),
+            state.sysenter_esp,
+            state.sysenter_eip,
+        );
+        Self {
+            rax: state.rax,
+            rbx: state.rbx,
+            rcx: state.rcx,
+            rdx: state.rdx,
+            rsi: state.rsi,
+            rdi: state.rdi,
+            rbp: state.rbp,
+            r8: state.r8,
+            r9: state.r9,
+            r10: state.r10,
+            r11: state.r11,
+            r12: state.r12,
+            r13: state.r13,
+            r14: state.r14,
+            r15: state.r15,
+            rip: state.rip,
+            rsp: state.rsp,
+            rflags: state.rflags,
+            cr0: state.cr0,
+            cr3: state.cr3,
+            cr4: state.cr4,
+            efer: state.efer,
+            dr7: state.dr7,
+            pat: state.pat,
+            es: SegmentSnapshot::from_segment(&state.es),
+            cs: SegmentSnapshot::from_segment(&state.cs),
+            ss: SegmentSnapshot::from_segment(&state.ss),
+            ds: SegmentSnapshot::from_segment(&state.ds),
+            fs: SegmentSnapshot::from_segment(&state.fs),
+            gs: SegmentSnapshot::from_segment(&state.gs),
+            ldtr: SegmentSnapshot::from_segment(&state.ldtr),
+            tr: SegmentSnapshot::from_segment(&state.tr),
+            gdtr_base: state.gdtr_base,
+            gdtr_limit: state.gdtr_limit,
+            idtr_base: state.idtr_base,
+            idtr_limit: state.idtr_limit,
+            sysenter_cs: state.sysenter_cs,
+            sysenter_esp: state.sysenter_esp,
+            sysenter_eip: state.sysenter_eip,
+            pending_debug_exceptions: state.pending_debug_exceptions,
+            interruptibility: state.interruptibility,
+            activity_state: state.activity_state,
+            msr: msr.snapshot(),
+            fpu: FpuStateSnapshot::default(),
+        }
+    }
+
+    /// Attaches captured MSR shadows and FPU state, keeping the overlapping
+    /// MSR fields consistent with the guest state.
+    pub fn set_extended(&mut self, msr: MsrStateSnapshot, fpu: FpuStateSnapshot) {
+        self.msr = msr;
+        self.msr.efer = self.efer;
+        self.msr.pat = self.pat;
+        self.msr.fs_base = self.fs.base;
+        self.msr.gs_base = self.gs.base;
+        self.msr.sysenter_cs = u64::from(self.sysenter_cs);
+        self.msr.sysenter_esp = self.sysenter_esp;
+        self.msr.sysenter_eip = self.sysenter_eip;
+        self.fpu = fpu;
+    }
+
+    /// Rebuilds the complete guest CPU state.
+    pub fn to_guest(&self) -> GuestState {
+        GuestState {
+            rax: self.rax,
+            rbx: self.rbx,
+            rcx: self.rcx,
+            rdx: self.rdx,
+            rsi: self.rsi,
+            rdi: self.rdi,
+            rbp: self.rbp,
+            r8: self.r8,
+            r9: self.r9,
+            r10: self.r10,
+            r11: self.r11,
+            r12: self.r12,
+            r13: self.r13,
+            r14: self.r14,
+            r15: self.r15,
+            rip: self.rip,
+            rsp: self.rsp,
+            rflags: self.rflags,
+            cr0: self.cr0,
+            cr3: self.cr3,
+            cr4: self.cr4,
+            efer: self.efer,
+            dr7: self.dr7,
+            pat: self.pat,
+            es: self.es.to_segment(),
+            cs: self.cs.to_segment(),
+            ss: self.ss.to_segment(),
+            ds: self.ds.to_segment(),
+            fs: self.fs.to_segment(),
+            gs: self.gs.to_segment(),
+            ldtr: self.ldtr.to_segment(),
+            tr: self.tr.to_segment(),
+            gdtr_base: self.gdtr_base,
+            gdtr_limit: self.gdtr_limit,
+            idtr_base: self.idtr_base,
+            idtr_limit: self.idtr_limit,
+            sysenter_cs: self.sysenter_cs,
+            sysenter_esp: self.sysenter_esp,
+            sysenter_eip: self.sysenter_eip,
+            pending_debug_exceptions: self.pending_debug_exceptions,
+            interruptibility: self.interruptibility,
+            activity_state: self.activity_state,
+        }
+    }
+
+    /// Rejects values the architecture cannot represent.
+    pub fn validate(&self) -> Result<(), SnapshotError> {
+        for segment in [
+            self.es, self.cs, self.ss, self.ds, self.fs, self.gs, self.ldtr, self.tr,
+        ] {
+            if segment.access_rights & !SEGMENT_AR_MASK != 0 {
+                return Err(SnapshotError::InvalidValue);
+            }
+        }
+        if self.rflags & 0x2 == 0 || self.rflags & RFLAGS_RESERVED != 0 {
+            return Err(SnapshotError::InvalidValue);
+        }
+        if self.interruptibility & !INTERRUPTIBILITY_MASK != 0 {
+            return Err(SnapshotError::InvalidValue);
+        }
+        const STI_BLOCKING: u32 = 1 << 0;
+        const MOV_SS_BLOCKING: u32 = 1 << 1;
+        if self.interruptibility & STI_BLOCKING != 0
+            && (self.interruptibility & MOV_SS_BLOCKING != 0 || self.rflags & (1 << 9) == 0)
+        {
+            return Err(SnapshotError::InvalidValue);
+        }
+        // Architectural activity states: active, HLT, shutdown, wait-for-SIPI.
+        if self.activity_state > 3 {
+            return Err(SnapshotError::InvalidValue);
+        }
+        if self.efer & !EFER_VALID != 0
+            || (self.efer & EFER_LMA != 0
+                && (self.efer & EFER_LME == 0 || self.cr0 & CR0_PG == 0))
+            || (self.cr0 & CR0_PG != 0 && self.cr0 & CR0_PE == 0)
+        {
+            return Err(SnapshotError::InvalidValue);
+        }
+        if self.efer & EFER_LME != 0
+            && self.cr0 & CR0_PG != 0
+            && (self.efer & EFER_LMA == 0 || self.cr4 & CR4_PAE == 0)
+        {
+            return Err(SnapshotError::InvalidValue);
+        }
+        self.msr.validate().map_err(|_| SnapshotError::InvalidValue)?;
+        if self.msr.efer != self.efer
+            || self.msr.pat != self.pat
+            || self.msr.fs_base != self.fs.base
+            || self.msr.gs_base != self.gs.base
+            || self.msr.sysenter_cs != u64::from(self.sysenter_cs)
+            || self.msr.sysenter_esp != self.sysenter_esp
+            || self.msr.sysenter_eip != self.sysenter_eip
+        {
+            return Err(SnapshotError::InvalidValue);
+        }
+        self.fpu.validate()?;
+        Ok(())
+    }
+
+    /// Encodes the DTO into its versioned byte representation.
+    pub fn encode(&self) -> Result<Vec<u8>, SnapshotError> {
+        self.validate()?;
+        let mut out = Vec::new();
+        encode_cpu(&mut out, self);
+        Ok(out)
+    }
+
+    /// Decodes and validates a DTO byte representation.
+    pub fn decode(bytes: &[u8]) -> Result<Self, SnapshotError> {
+        let mut cursor = Cursor::new(bytes);
+        let state = decode_cpu(&mut cursor)?;
+        if cursor.remaining() != 0 {
+            return Err(SnapshotError::TrailingBytes);
+        }
+        Ok(state)
+    }
+}
+
 /// One captured vCPU.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VcpuSnapshot {
     pub id: u64,
     pub apic_id: u32,
     pub regs: VmmRegs,
+    pub cpu: CpuStateSnapshot,
     pub pending_nmi: bool,
     pub smp_init_pending: bool,
     pub smp_startup_pending: Option<u8>,
@@ -177,7 +519,7 @@ impl WorldSnapshot {
         out.extend_from_slice(&self.cmdline);
         push_u32(&mut out, self.vcpus.len() as u32);
         for vcpu in &self.vcpus {
-            encode_vcpu(&mut out, vcpu);
+            encode_vcpu(&mut out, vcpu)?;
         }
         push_u32(&mut out, self.memory.len() as u32);
         for region in &self.memory {
@@ -187,7 +529,7 @@ impl WorldSnapshot {
             push_u64(&mut out, region.gpa);
             push_u32(&mut out, region.data.len() as u32);
             out.extend_from_slice(&region.data);
-            if out.len() > MAX_SNAPSHOT_BYTES {
+            if out.len() > MAX_SNAPSHOT_BYTES - 4 {
                 return Err(SnapshotError::LimitExceeded);
             }
         }
@@ -196,12 +538,12 @@ impl WorldSnapshot {
             push_u32(&mut out, device.id);
             push_u32(&mut out, device.data.len() as u32);
             out.extend_from_slice(&device.data);
-            if out.len() > MAX_SNAPSHOT_BYTES {
+            if out.len() > MAX_SNAPSHOT_BYTES - 4 {
                 return Err(SnapshotError::LimitExceeded);
             }
         }
         encode_iommu(&mut out, &self.iommu)?;
-        if out.len() > MAX_SNAPSHOT_BYTES {
+        if out.len() > MAX_SNAPSHOT_BYTES - 4 {
             return Err(SnapshotError::LimitExceeded);
         }
         let checksum = fnv1a(&out);
@@ -211,7 +553,7 @@ impl WorldSnapshot {
 
     /// Decodes and validates a snapshot stream.
     pub fn decode(bytes: &[u8]) -> Result<Self, SnapshotError> {
-        if bytes.len() > MAX_SNAPSHOT_BYTES + 4 {
+        if bytes.len() > MAX_SNAPSHOT_BYTES {
             return Err(SnapshotError::LimitExceeded);
         }
         if bytes.len() < MAGIC.len() + 4 + 4 + 2 + 4 + 2 + 4 {
@@ -331,13 +673,12 @@ fn encode_iommu(out: &mut Vec<u8>, iommu: &IommuSnapshot) -> Result<(), Snapshot
         push_u32(out, domain.entries.len() as u32);
         for entry in &domain.entries {
             push_u64(out, entry.gpa);
-            push_u64(out, entry.hpa);
             out.push(match entry.size {
                 LeafSize::Page4K => 0,
                 LeafSize::Page2M => 1,
             });
             out.push(perms_to_bits(entry.perms));
-            if out.len() > MAX_SNAPSHOT_BYTES {
+            if out.len() > MAX_SNAPSHOT_BYTES - 4 {
                 return Err(SnapshotError::LimitExceeded);
             }
         }
@@ -404,7 +745,6 @@ fn decode_iommu(cursor: &mut Cursor<'_>) -> Result<IommuSnapshot, SnapshotError>
         let mut entries = Vec::with_capacity(entry_count);
         for _ in 0..entry_count {
             let gpa = cursor.u64()?;
-            let hpa = cursor.u64()?;
             let size = match cursor.u8()? {
                 0 => LeafSize::Page4K,
                 1 => LeafSize::Page2M,
@@ -413,7 +753,7 @@ fn decode_iommu(cursor: &mut Cursor<'_>) -> Result<IommuSnapshot, SnapshotError>
             let perms = perms_from_bits(cursor.u8()?)?;
             entries.push(IommuEntry {
                 gpa,
-                hpa,
+                hpa: 0,
                 size,
                 perms,
             });
@@ -506,7 +846,178 @@ fn decode_iommu(cursor: &mut Cursor<'_>) -> Result<IommuSnapshot, SnapshotError>
     Ok(snapshot)
 }
 
-fn encode_vcpu(out: &mut Vec<u8>, vcpu: &VcpuSnapshot) {
+fn encode_segment(out: &mut Vec<u8>, segment: &SegmentSnapshot) {
+    push_u16(out, segment.selector);
+    push_u64(out, segment.base);
+    push_u32(out, segment.limit);
+    push_u32(out, segment.access_rights);
+}
+
+fn decode_segment(cursor: &mut Cursor<'_>) -> Result<SegmentSnapshot, SnapshotError> {
+    Ok(SegmentSnapshot {
+        selector: cursor.u16()?,
+        base: cursor.u64()?,
+        limit: cursor.u32()?,
+        access_rights: cursor.u32()?,
+    })
+}
+
+fn encode_cpu(out: &mut Vec<u8>, cpu: &CpuStateSnapshot) {
+    push_u32(out, CPU_STATE_VERSION);
+    for value in [
+        cpu.rax, cpu.rbx, cpu.rcx, cpu.rdx, cpu.rsi, cpu.rdi, cpu.rbp, cpu.r8, cpu.r9, cpu.r10,
+        cpu.r11, cpu.r12, cpu.r13, cpu.r14, cpu.r15, cpu.rip, cpu.rsp, cpu.rflags, cpu.cr0,
+        cpu.cr3, cpu.cr4, cpu.efer, cpu.dr7, cpu.pat,
+    ] {
+        push_u64(out, value);
+    }
+    for segment in [
+        cpu.es, cpu.cs, cpu.ss, cpu.ds, cpu.fs, cpu.gs, cpu.ldtr, cpu.tr,
+    ] {
+        encode_segment(out, &segment);
+    }
+    push_u64(out, cpu.gdtr_base);
+    push_u32(out, cpu.gdtr_limit);
+    push_u64(out, cpu.idtr_base);
+    push_u32(out, cpu.idtr_limit);
+    push_u32(out, cpu.sysenter_cs);
+    push_u64(out, cpu.sysenter_esp);
+    push_u64(out, cpu.sysenter_eip);
+    let msr = &cpu.msr;
+    for value in [
+        msr.efer,
+        msr.pat,
+        msr.star,
+        msr.lstar,
+        msr.cstar,
+        msr.sfmask,
+        msr.fs_base,
+        msr.gs_base,
+        msr.kernel_gs_base,
+        msr.tsc_aux,
+        msr.misc_enable,
+        msr.sysenter_cs,
+        msr.sysenter_esp,
+        msr.sysenter_eip,
+        msr.apic_base,
+    ] {
+        push_u64(out, value);
+    }
+    push_u64(out, cpu.fpu.guest_xcr0);
+    push_u32(out, cpu.fpu.image.len() as u32);
+    out.extend_from_slice(&cpu.fpu.image);
+    push_u64(out, cpu.pending_debug_exceptions);
+    push_u32(out, cpu.interruptibility);
+    push_u32(out, cpu.activity_state);
+}
+
+fn decode_cpu(cursor: &mut Cursor<'_>) -> Result<CpuStateSnapshot, SnapshotError> {
+    let version = cursor.u32()?;
+    if version != CPU_STATE_VERSION {
+        return Err(SnapshotError::UnsupportedVersion);
+    }
+    let mut values = [0u64; 24];
+    for value in &mut values {
+        *value = cursor.u64()?;
+    }
+    let es = decode_segment(cursor)?;
+    let cs = decode_segment(cursor)?;
+    let ss = decode_segment(cursor)?;
+    let ds = decode_segment(cursor)?;
+    let fs = decode_segment(cursor)?;
+    let gs = decode_segment(cursor)?;
+    let ldtr = decode_segment(cursor)?;
+    let tr = decode_segment(cursor)?;
+    let gdtr_base = cursor.u64()?;
+    let gdtr_limit = cursor.u32()?;
+    let idtr_base = cursor.u64()?;
+    let idtr_limit = cursor.u32()?;
+    let sysenter_cs = cursor.u32()?;
+    let sysenter_esp = cursor.u64()?;
+    let sysenter_eip = cursor.u64()?;
+    let mut msr_values = [0u64; 15];
+    for value in &mut msr_values {
+        *value = cursor.u64()?;
+    }
+    let msr = MsrStateSnapshot {
+        efer: msr_values[0],
+        pat: msr_values[1],
+        star: msr_values[2],
+        lstar: msr_values[3],
+        cstar: msr_values[4],
+        sfmask: msr_values[5],
+        fs_base: msr_values[6],
+        gs_base: msr_values[7],
+        kernel_gs_base: msr_values[8],
+        tsc_aux: msr_values[9],
+        misc_enable: msr_values[10],
+        sysenter_cs: msr_values[11],
+        sysenter_esp: msr_values[12],
+        sysenter_eip: msr_values[13],
+        apic_base: msr_values[14],
+    };
+    let guest_xcr0 = cursor.u64()?;
+    let image_len = cursor.u32()? as usize;
+    if image_len > MAX_FPU_IMAGE_BYTES {
+        return Err(SnapshotError::LimitExceeded);
+    }
+    let image = cursor.bytes(image_len)?.to_vec();
+    let fpu = FpuStateSnapshot { guest_xcr0, image };
+    let pending_debug_exceptions = cursor.u64()?;
+    let interruptibility = cursor.u32()?;
+    let activity_state = cursor.u32()?;
+    let state = CpuStateSnapshot {
+        rax: values[0],
+        rbx: values[1],
+        rcx: values[2],
+        rdx: values[3],
+        rsi: values[4],
+        rdi: values[5],
+        rbp: values[6],
+        r8: values[7],
+        r9: values[8],
+        r10: values[9],
+        r11: values[10],
+        r12: values[11],
+        r13: values[12],
+        r14: values[13],
+        r15: values[14],
+        rip: values[15],
+        rsp: values[16],
+        rflags: values[17],
+        cr0: values[18],
+        cr3: values[19],
+        cr4: values[20],
+        efer: values[21],
+        dr7: values[22],
+        pat: values[23],
+        es,
+        cs,
+        ss,
+        ds,
+        fs,
+        gs,
+        ldtr,
+        tr,
+        gdtr_base,
+        gdtr_limit,
+        idtr_base,
+        idtr_limit,
+        sysenter_cs,
+        sysenter_esp,
+        sysenter_eip,
+        pending_debug_exceptions,
+        interruptibility,
+        activity_state,
+        msr,
+        fpu,
+    };
+    state.validate()?;
+    Ok(state)
+}
+
+fn encode_vcpu(out: &mut Vec<u8>, vcpu: &VcpuSnapshot) -> Result<(), SnapshotError> {
+    vcpu.cpu.validate()?;
     push_u64(out, vcpu.id);
     push_u32(out, vcpu.apic_id);
     let mut flags = 0u8;
@@ -608,6 +1119,8 @@ fn encode_vcpu(out: &mut Vec<u8>, vcpu: &VcpuSnapshot) {
     }
     push_u32(out, vcpu.apicv.delivered_vectors);
     push_u64(out, vcpu.tsc_offset);
+    encode_cpu(out, &vcpu.cpu);
+    Ok(())
 }
 
 fn decode_vcpu(cursor: &mut Cursor<'_>) -> Result<VcpuSnapshot, SnapshotError> {
@@ -707,10 +1220,12 @@ fn decode_vcpu(cursor: &mut Cursor<'_>) -> Result<VcpuSnapshot, SnapshotError> {
     }
     let delivered_vectors = cursor.u32()?;
     let tsc_offset = cursor.u64()?;
+    let cpu = decode_cpu(cursor)?;
     Ok(VcpuSnapshot {
         id,
         apic_id,
         regs,
+        cpu,
         pending_nmi: flags & 1 != 0,
         smp_init_pending: flags & 2 != 0,
         smp_startup_pending: if flags & 4 != 0 {

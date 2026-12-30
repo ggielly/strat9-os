@@ -30,9 +30,14 @@
 //! The model is pure and allocation-free while serving a request: it keeps a
 //! small xorshift state in the device. The kernel mixes host entropy into the
 //! state when it creates a world so every world starts from a different seed.
+use alloc::vec::Vec;
+
+use super::state::{read_section, write_section, StateError, StateIo};
 use super::virtio::{
-    apply_status, DeviceFeatures, QueueBudget, QueueMemory, QueueNotify, QueueState, SplitQueue,
-    MAX_HEADS_PER_NOTIFY,
+    apply_status, read_queue_state, read_split_queue, validate_interrupt_status, validate_queue_state,
+    validate_select,
+    validate_status, write_queue_state, write_split_queue, DeviceFeatures, QueueBudget,
+    QueueMemory, QueueNotify, QueueState, SplitQueue, MAX_HEADS_PER_NOTIFY,
 };
 
 /// Transport signature.
@@ -139,16 +144,98 @@ impl VirtioRng {
         }
     }
 
-    /// Captures `(generator state, completed requests, bytes generated)`.
-    pub const fn snapshot_state(&self) -> (u64, u32, u64) {
-        (self.state, self.completed, self.bytes_generated)
+    /// Serialises the complete transport and generator state.
+    pub fn snapshot_state(&self) -> Vec<u8> {
+        let mut io = StateIo::writer(128);
+        let encoded = (|| -> Result<(), StateError> {
+            write_section(&mut io, DEVICE_ID)?;
+            io.write_u32(self.status)?;
+            self.features.write_state(&mut io)?;
+            io.write_u32(self.feature_select)?;
+            io.write_u32(self.queue_select)?;
+            io.write_u32(self.interrupt_status)?;
+            io.write_u32(self.config_generation)?;
+            write_queue_state(&mut io, &self.queue)?;
+            write_split_queue(&mut io, &self.queue_view)?;
+            io.write_u64(self.state)?;
+            io.write_u32(self.completed)?;
+            io.write_u64(self.bytes_generated)?;
+            Ok(())
+        })();
+        if encoded.is_err() {
+            return Vec::new();
+        }
+        io.finish()
     }
 
-    /// Restores the generator and counters captured by [`Self::snapshot_state`].
-    pub fn restore_state(&mut self, state: u64, completed: u32, bytes_generated: u64) {
-        self.state = if state == 0 { 0x9E37_79B9_7F4A_7C15 } else { state };
+    /// Restores the complete state produced by [`Self::snapshot_state`].
+    pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
+        let mut io = StateIo::reader(bytes);
+        let parsed = (|| -> Result<_, StateError> {
+            read_section(&mut io, DEVICE_ID)?;
+            let status = io.read_u32()?;
+            validate_status(status)?;
+            let expected = u64::from(feature_hi::VERSION_1) << 32;
+            let features = DeviceFeatures::read_state(&mut io, expected)?;
+            let feature_select = io.read_u32()?;
+            validate_select(feature_select)?;
+            let queue_select = io.read_u32()?;
+            validate_select(queue_select)?;
+            let interrupt_status = io.read_u32()?;
+            validate_interrupt_status(interrupt_status)?;
+            let config_generation = io.read_u32()?;
+            let queue = read_queue_state(&mut io, QUEUE_NUM_MAX)?;
+            let queue_view = read_split_queue(&mut io, QUEUE_NUM_MAX)?;
+            validate_queue_state(&queue, &queue_view)?;
+            let state = io.read_u64()?;
+            if state == 0 {
+                return Err(StateError::InvalidValue);
+            }
+            let completed = io.read_u32()?;
+            let bytes_generated = io.read_u64()?;
+            io.ensure_end()?;
+            Ok((
+                status,
+                features,
+                feature_select,
+                queue_select,
+                interrupt_status,
+                config_generation,
+                queue,
+                queue_view,
+                state,
+                completed,
+                bytes_generated,
+            ))
+        })();
+        let Ok((
+            status,
+            features,
+            feature_select,
+            queue_select,
+            interrupt_status,
+            config_generation,
+            queue,
+            queue_view,
+            state,
+            completed,
+            bytes_generated,
+        )) = parsed
+        else {
+            return false;
+        };
+        self.status = status;
+        self.features = features;
+        self.feature_select = feature_select;
+        self.queue_select = queue_select;
+        self.interrupt_status = interrupt_status;
+        self.config_generation = config_generation;
+        self.queue = queue;
+        self.queue_view = queue_view;
+        self.state = state;
         self.completed = completed;
         self.bytes_generated = bytes_generated;
+        true
     }
 
     /// Device status register.

@@ -35,8 +35,12 @@
 
 use alloc::{collections::VecDeque, vec::Vec};
 
+use super::state::{read_section, write_section, StateError, StateIo};
 use super::virtio::{
-    apply_status, DeviceFeatures, QueueBudget, QueueMemory, QueueNotify, QueueState, SplitQueue,
+    apply_status, read_queue_state, read_split_queue, validate_interrupt_status, validate_queue_state,
+    validate_select,
+    validate_status, write_queue_state, write_split_queue, DeviceFeatures, QueueBudget,
+    QueueMemory, QueueNotify, QueueState, SplitQueue,
 };
 
 // ---------------------------------------------------------------------------
@@ -312,107 +316,157 @@ impl VirtioNet {
         // RX completion raises USED_RING when a driver buffer is serviced.
     }
 
-    /// Serialises link state, counters and buffered frames.
+    /// Serialises the complete transport, counters and buffered frames.
     pub fn snapshot_state(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.push(u8::from(self.link_up));
-        out.extend_from_slice(&self.frames_sent.to_le_bytes());
-        out.extend_from_slice(&self.frames_received.to_le_bytes());
-        out.extend_from_slice(&(self.output.len() as u32).to_le_bytes());
-        out.extend_from_slice(&self.output);
-        out.extend_from_slice(&(self.input.len() as u32).to_le_bytes());
-        for frame in &self.input {
-            out.extend_from_slice(&(frame.len() as u32).to_le_bytes());
-            out.extend_from_slice(frame);
-        }
-        out.extend_from_slice(&(self.output_frames.len() as u32).to_le_bytes());
+        let mut capacity = 256 + self.output.len() + self.input_bytes;
         for frame in &self.output_frames {
-            out.extend_from_slice(&(frame.len() as u32).to_le_bytes());
-            out.extend_from_slice(frame);
+            capacity += frame.len();
         }
-        out
+        let mut io = StateIo::writer(capacity);
+        let encoded = (|| -> Result<(), StateError> {
+            write_section(&mut io, DEVICE_ID)?;
+            io.write_u32(self.status)?;
+            self.features.write_state(&mut io)?;
+            io.write_u32(self.feature_select)?;
+            io.write_u32(self.queue_select)?;
+            io.write_u32(self.interrupt_status)?;
+            io.write_u32(self.config_generation)?;
+            write_queue_state(&mut io, &self.rx)?;
+            write_queue_state(&mut io, &self.tx)?;
+            write_split_queue(&mut io, &self.rx_queue)?;
+            write_split_queue(&mut io, &self.tx_queue)?;
+            io.write_bool(self.link_up)?;
+            io.write_u32(self.frames_sent)?;
+            io.write_u32(self.frames_received)?;
+            io.write_blob(&self.output, OUTPUT_CAPACITY)?;
+            if self.input.len() > INPUT_CAPACITY {
+                return Err(StateError::LimitExceeded);
+            }
+            io.write_u32(self.input.len() as u32)?;
+            for frame in &self.input {
+                io.write_blob(frame, MAX_FRAME_SIZE)?;
+            }
+            if self.output_frames.len() > MAX_OUTPUT_FRAMES {
+                return Err(StateError::LimitExceeded);
+            }
+            io.write_u32(self.output_frames.len() as u32)?;
+            for frame in &self.output_frames {
+                io.write_blob(frame, MAX_FRAME_SIZE)?;
+            }
+            Ok(())
+        })();
+        if encoded.is_err() {
+            return Vec::new();
+        }
+        io.finish()
     }
 
-    /// Restores the state produced by [`Self::snapshot_state`].
+    /// Restores the complete state produced by [`Self::snapshot_state`].
     pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
-        if bytes.len() < 1 + 4 + 4 + 4 {
-            return false;
-        }
-        let link_up = bytes[0] != 0;
-        let frames_sent = u32::from_le_bytes(bytes[1..5].try_into().unwrap_or([0; 4]));
-        let frames_received = u32::from_le_bytes(bytes[5..9].try_into().unwrap_or([0; 4]));
-        let mut cursor = 9usize;
-        let output_len =
-            u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
-        cursor += 4;
-        if output_len > INPUT_BYTE_CAPACITY {
-            return false;
-        }
-        let Some(output_end) = cursor.checked_add(output_len) else {
+        let mut io = StateIo::reader(bytes);
+        let parsed = (|| -> Result<_, StateError> {
+            read_section(&mut io, DEVICE_ID)?;
+            let status = io.read_u32()?;
+            validate_status(status)?;
+            let expected = u64::from(feature_lo::MAC)
+                | u64::from(feature_lo::STATUS)
+                | (u64::from(feature_hi::VERSION_1) << 32);
+            let features = DeviceFeatures::read_state(&mut io, expected)?;
+            let feature_select = io.read_u32()?;
+            validate_select(feature_select)?;
+            let queue_select = io.read_u32()?;
+            validate_select(queue_select)?;
+            let interrupt_status = io.read_u32()?;
+            validate_interrupt_status(interrupt_status)?;
+            let config_generation = io.read_u32()?;
+            let rx = read_queue_state(&mut io, QUEUE_NUM_MAX)?;
+            let tx = read_queue_state(&mut io, QUEUE_NUM_MAX)?;
+            let rx_queue = read_split_queue(&mut io, QUEUE_NUM_MAX)?;
+            let tx_queue = read_split_queue(&mut io, QUEUE_NUM_MAX)?;
+            validate_queue_state(&rx, &rx_queue)?;
+            validate_queue_state(&tx, &tx_queue)?;
+            let link_up = io.read_bool()?;
+            let frames_sent = io.read_u32()?;
+            let frames_received = io.read_u32()?;
+            let output = io.read_blob(OUTPUT_CAPACITY)?.to_vec();
+            let input_count = io.read_u32()? as usize;
+            if input_count > INPUT_CAPACITY {
+                return Err(StateError::LimitExceeded);
+            }
+            let mut input = VecDeque::new();
+            let mut input_bytes = 0usize;
+            for _ in 0..input_count {
+                let frame = io.read_blob(MAX_FRAME_SIZE)?;
+                input_bytes = input_bytes
+                    .checked_add(frame.len())
+                    .ok_or(StateError::LimitExceeded)?;
+                if input_bytes > INPUT_BYTE_CAPACITY {
+                    return Err(StateError::LimitExceeded);
+                }
+                input.push_back(frame.to_vec());
+            }
+            let output_count = io.read_u32()? as usize;
+            if output_count > MAX_OUTPUT_FRAMES {
+                return Err(StateError::LimitExceeded);
+            }
+            let mut output_frames = VecDeque::new();
+            for _ in 0..output_count {
+                let frame = io.read_blob(MAX_FRAME_SIZE)?;
+                output_frames.push_back(frame.to_vec());
+            }
+            io.ensure_end()?;
+            Ok((
+                status,
+                features,
+                feature_select,
+                queue_select,
+                interrupt_status,
+                config_generation,
+                rx,
+                tx,
+                rx_queue,
+                tx_queue,
+                link_up,
+                frames_sent,
+                frames_received,
+                output,
+                input,
+                input_bytes,
+                output_frames,
+            ))
+        })();
+        let Ok((
+            status,
+            features,
+            feature_select,
+            queue_select,
+            interrupt_status,
+            config_generation,
+            rx,
+            tx,
+            rx_queue,
+            tx_queue,
+            link_up,
+            frames_sent,
+            frames_received,
+            output,
+            input,
+            input_bytes,
+            output_frames,
+        )) = parsed
+        else {
             return false;
         };
-        if output_end + 4 > bytes.len() {
-            return false;
-        }
-        let output = bytes[cursor..output_end].to_vec();
-        cursor = output_end;
-        let input_count =
-            u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
-        cursor += 4;
-        if input_count > INPUT_CAPACITY {
-            return false;
-        }
-        let mut input = VecDeque::new();
-        let mut input_bytes = 0usize;
-        for _ in 0..input_count {
-            if cursor + 4 > bytes.len() {
-                return false;
-            }
-            let len =
-                u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
-            cursor += 4;
-            let Some(end) = cursor.checked_add(len) else {
-                return false;
-            };
-            if len > MAX_FRAME_SIZE || end > bytes.len() {
-                return false;
-            }
-            input_bytes = input_bytes.saturating_add(len);
-            if input_bytes > INPUT_BYTE_CAPACITY {
-                return false;
-            }
-            input.push_back(bytes[cursor..end].to_vec());
-            cursor = end;
-        }
-        if cursor + 4 > bytes.len() {
-            return false;
-        }
-        let output_count =
-            u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
-        cursor += 4;
-        if output_count > INPUT_CAPACITY {
-            return false;
-        }
-        let mut output_frames = VecDeque::new();
-        for _ in 0..output_count {
-            if cursor + 4 > bytes.len() {
-                return false;
-            }
-            let len =
-                u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
-            cursor += 4;
-            let Some(end) = cursor.checked_add(len) else {
-                return false;
-            };
-            if len > MAX_FRAME_SIZE || end > bytes.len() {
-                return false;
-            }
-            output_frames.push_back(bytes[cursor..end].to_vec());
-            cursor = end;
-        }
-        if cursor != bytes.len() {
-            return false;
-        }
+        self.status = status;
+        self.features = features;
+        self.feature_select = feature_select;
+        self.queue_select = queue_select;
+        self.interrupt_status = interrupt_status;
+        self.config_generation = config_generation;
+        self.rx = rx;
+        self.tx = tx;
+        self.rx_queue = rx_queue;
+        self.tx_queue = tx_queue;
         self.link_up = link_up;
         self.frames_sent = frames_sent;
         self.frames_received = frames_received;

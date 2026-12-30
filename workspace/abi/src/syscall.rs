@@ -1708,6 +1708,36 @@ pub const SYS_TRACE_READ: usize = 603;
 /// counter. Returns 0.
 pub const SYS_VMM_SET_VCPU_TSC_OFFSET: usize = 604;
 
+/// Open a cold local migration session on a world.
+///
+/// `arg1` = VMM capability handle, `arg2` = direction
+/// ([`crate::vmm::migration_direction`]). Returns a `VmmMigration` capability
+/// handle bound to this world, direction and session.
+pub const SYS_VMM_MIG_OPEN: usize = 605;
+
+/// Advance/abort a migration session ([`crate::vmm::VmmMigrationCtl`]).
+///
+/// `arg1` = migration capability handle, `arg2` = user pointer to
+/// [`crate::vmm::VmmMigrationCtl`]. Returns 0.
+pub const SYS_VMM_MIG_CTL: usize = 606;
+
+/// Read the next chunk (<= 1 MiB) of the source migration stream.
+///
+/// `arg1` = migration capability handle, `arg2` = output pointer,
+/// `arg3` = length. Returns bytes written (0 at end of stream).
+pub const SYS_VMM_MIG_READ: usize = 607;
+
+/// Append a chunk (<= 1 MiB) to the target migration stream.
+///
+/// `arg1` = migration capability handle, `arg2` = input pointer,
+/// `arg3` = length. Returns 0.
+pub const SYS_VMM_MIG_WRITE: usize = 608;
+
+/// Read [`crate::vmm::VmmMigrationStatus`] of a migration session.
+///
+/// `arg1` = migration capability handle, `arg2` = output pointer. Returns 0.
+pub const SYS_VMM_MIG_STATUS: usize = 609;
+
 /// `SYS_TRACE_CTL` command: set the trace mask to `arg`, return the old mask.
 pub const TRACE_CTL_SET_MASK: u32 = 0;
 /// `SYS_TRACE_CTL` command: read the current trace mask.
@@ -2390,5 +2420,14 @@ mod tests {
         assert_eq!(SYS_VMM_APICV_INFO, 597);
         assert_eq!(SYS_VMM_IOMMU_PASSTHROUGH, 598);
         assert_eq!(SYS_VMM_SET_APICV_HW, 599);
+    }
+
+    #[test]
+    fn vmm_migration_numbers_are_stable() {
+        assert_eq!(SYS_VMM_MIG_OPEN, 605);
+        assert_eq!(SYS_VMM_MIG_CTL, 606);
+        assert_eq!(SYS_VMM_MIG_READ, 607);
+        assert_eq!(SYS_VMM_MIG_WRITE, 608);
+        assert_eq!(SYS_VMM_MIG_STATUS, 609);
     }
 }

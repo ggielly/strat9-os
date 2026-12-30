@@ -53,11 +53,12 @@ use crate::{
 };
 use alloc::{vec, vec::Vec};
 use strat9_abi::vmm::{
-    iommu_flags, iommu_passthrough_flags, state, vcpu_flags, VmmApicvInfo, VmmCpuidPolicy,
-    VmmImageInfo, VmmInfo, VmmIommuMap, VmmIommuPassthrough, VmmRegs,
-    VmmVcpuInfo, VmmWorldEntry, VmmWorldStats, VMM_ABI_VERSION, VMM_CMDLINE_MAX,
-    VMM_DISK_MAX_BYTES, VMM_DISK_SECTOR_SIZE, VMM_IOMMU_MAX_MAP_BYTES, VMM_LIST_MAX,
-    VMM_MODULE_MAX_BYTES, VMM_NAME_MAX, VMM_VCPU_LIST_MAX,
+    iommu_flags, iommu_passthrough_flags, migration_ctl, state, vcpu_flags, VmmApicvInfo,
+    VmmCpuidPolicy, VmmImageInfo, VmmInfo, VmmIommuMap, VmmIommuPassthrough,
+    VmmMigrationCtl, VmmRegs, VmmVcpuInfo, VmmWorldEntry, VmmWorldStats, VMM_ABI_VERSION,
+    VMM_CMDLINE_MAX, VMM_DISK_MAX_BYTES, VMM_DISK_SECTOR_SIZE, VMM_IOMMU_MAX_MAP_BYTES,
+    VMM_LIST_MAX, VMM_MIGRATION_MAX_CHUNK, VMM_MODULE_MAX_BYTES, VMM_NAME_MAX,
+    VMM_SNAPSHOT_FORMAT_VERSION, VMM_SNAPSHOT_MAX_BYTES, VMM_VCPU_LIST_MAX,
 };
 
 /// Maximum size of a structure read from user space.
@@ -74,6 +75,14 @@ const MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
 pub const DESTROY_TIMEOUT_NS: u64 = 1_000_000_000;
 
 const _: () = assert!(VMM_MODULE_MAX_BYTES <= crate::memory::userslice::MAX_USER_SLICE_LEN);
+const _: () =
+    assert!(VMM_SNAPSHOT_MAX_BYTES <= crate::memory::userslice::MAX_USER_SLICE_LEN as u64);
+const _: () = assert!(
+    VMM_SNAPSHOT_FORMAT_VERSION == crate::s9vm::snapshot::VERSION
+);
+const _: () = assert!(
+    crate::s9vm::snapshot::MAX_VCPUS == vm::MAX_VCPUS_PER_WORLD
+);
 
 /// Serializes capability publication with world/vCPU destruction.
 ///
@@ -87,6 +96,7 @@ static VMM_LIFECYCLE: spin::Mutex<()> = spin::Mutex::new(());
 enum PendingDestroy {
     World(u64),
     Vcpu(u64),
+    Migration(u64),
 }
 
 // More than the maximum number of world + vCPU objects. The queue is fixed-size
@@ -143,6 +153,7 @@ pub(crate) fn defer_resource_destroy(resource_type: ResourceType, resource: u64)
     let pending = match resource_type {
         ResourceType::Vmm => PendingDestroy::World(resource),
         ResourceType::Vcpu => PendingDestroy::Vcpu(resource),
+        ResourceType::VmmMigration => PendingDestroy::Migration(resource),
         _ => return,
     };
     if PENDING_DESTROYS.lock().push_back(pending).is_err() {
@@ -218,6 +229,10 @@ pub fn drain_pending_destruction() {
                     None
                 }
             },
+            PendingDestroy::Migration(session) => {
+                vm::migration_handle_closed(session);
+                None
+            }
         };
         if let Some(pending) = retry {
             requeue_pending_destroy(pending);
@@ -226,8 +241,14 @@ pub fn drain_pending_destruction() {
 }
 
 fn destroy_world_bounded(world: u64) -> Result<(), SyscallError> {
+    let migration_session = vm::migration_session_of(world);
     match vm::destroy_timeout(world, DESTROY_TIMEOUT_NS) {
-        Some(_) => Ok(()),
+        Some(_) => {
+            if let Some(session) = migration_session {
+                revoke_resource_handles(ResourceType::VmmMigration, &[session]);
+            }
+            Ok(())
+        }
         None if vm::get(world).is_some() => Err(SyscallError::TimedOut),
         None => Err(SyscallError::NotFound),
     }
@@ -243,13 +264,20 @@ fn destroy_vcpu_bounded(vcpu: u64) -> Result<(), SyscallError> {
     }
 }
 
-fn revoke_vcpu_handles(vcpus: &[u64]) {
+fn revoke_resource_handles(resource_type: ResourceType, resources: &[u64]) {
+    if resources.is_empty() {
+        return;
+    }
     let Some(task) = current_task_clone() else {
         return;
     };
     // SAFETY: the capability table is internally synchronized.
     let capabilities = unsafe { &*task.process.capabilities.get() };
-    let _ = capabilities.remove_resources(ResourceType::Vcpu, vcpus);
+    let _ = capabilities.remove_resources(resource_type, resources);
+}
+
+fn revoke_vcpu_handles(vcpus: &[u64]) {
+    revoke_resource_handles(ResourceType::Vcpu, vcpus);
 }
 
 /// Installs a capability in the current task and returns its handle.
@@ -1419,12 +1447,17 @@ pub fn sys_vmm_snapshot_export(
         ..CapPermissions::none()
     };
     let world = vmm_world(vmm_handle, required)?;
-    let bytes = vm::export_snapshot(world).ok_or(SyscallError::Busy)?;
+    let bytes = vm::export_snapshot(world).map_err(|error| match error {
+        vm::SnapshotExportError::Unknown => SyscallError::NotFound,
+        vm::SnapshotExportError::NotStopped => SyscallError::Busy,
+        vm::SnapshotExportError::TooLarge => SyscallError::Range,
+        vm::SnapshotExportError::InvalidState => SyscallError::InvalidArgument,
+    })?;
     let needed = bytes.len() as u64;
     if buf_ptr == 0 || len == 0 {
         return Ok(needed);
     }
-    if len > crate::s9vm::snapshot::MAX_SNAPSHOT_BYTES as u64 {
+    if len > VMM_SNAPSHOT_MAX_BYTES {
         return Err(SyscallError::InvalidArgument);
     }
     if len < needed {
@@ -1448,10 +1481,7 @@ pub fn sys_vmm_snapshot_import(
         ..CapPermissions::none()
     };
     let world = vmm_world(vmm_handle, required)?;
-    if buf_ptr == 0
-        || len < 32
-        || len > crate::s9vm::snapshot::MAX_SNAPSHOT_BYTES as u64
-    {
+    if buf_ptr == 0 || len < 32 || len > VMM_SNAPSHOT_MAX_BYTES {
         return Err(SyscallError::InvalidArgument);
     }
     let mut bytes = alloc::vec![0u8; len as usize];
@@ -1531,6 +1561,131 @@ pub fn sys_vmm_apicv_info(vcpu_handle: u64, out_ptr: u64) -> Result<u64, Syscall
     Ok(0)
 }
 
+/// Rights of a migration session capability: read/write, never delegable.
+const MIGRATION_OWNER: CapPermissions = CapPermissions {
+read: true,
+write: true,
+execute: false,
+grant: false,
+revoke: true,
+};
+
+fn migration_session(handle: u64, required: CapPermissions) -> Result<u64, SyscallError> {
+drain_pending_destruction();
+resolve_handle(handle, ResourceType::VmmMigration, required)
+}
+
+fn map_migration_error(error: vm::MigrationControlError) -> SyscallError {
+match error {
+vm::MigrationControlError::Unknown => SyscallError::NotFound,
+vm::MigrationControlError::Busy => SyscallError::Busy,
+vm::MigrationControlError::InvalidArgument => SyscallError::InvalidArgument,
+vm::MigrationControlError::InvalidState => SyscallError::Again,
+vm::MigrationControlError::Unsupported => SyscallError::NotSupported,
+vm::MigrationControlError::Timeout => SyscallError::TimedOut,
+vm::MigrationControlError::Restore => SyscallError::IoError,
+}
+}
+
+/// SYS_VMM_MIG_OPEN (605): opens a cold local migration session.
+pub fn sys_vmm_mig_open(vmm_handle: u64, direction: u64) -> Result<u64, SyscallError> {
+let required = CapPermissions {
+write: true,
+..CapPermissions::none()
+};
+let world = vmm_world(vmm_handle, required)?;
+let direction = u32::try_from(direction).map_err(|_| SyscallError::InvalidArgument)?;
+let session = vm::migration_open(world, direction).map_err(map_migration_error)?;
+match install_handle(ResourceType::VmmMigration, session, MIGRATION_OWNER) {
+Ok(handle) => Ok(handle),
+Err(error) => {
+let abort = VmmMigrationCtl {
+abi_version: strat9_abi::vmm::VMM_MIGRATION_VERSION,
+command: migration_ctl::ABORT,
+arg: 0,
+};
+let _ = vm::migration_ctl(session, &abort);
+Err(error)
+}
+}
+}
+
+/// SYS_VMM_MIG_CTL (606): advances or aborts a migration session.
+pub fn sys_vmm_mig_ctl(mig_handle: u64, req_ptr: u64) -> Result<u64, SyscallError> {
+let required = CapPermissions {
+write: true,
+..CapPermissions::none()
+};
+let session = migration_session(mig_handle, required)?;
+let request: VmmMigrationCtl = read_struct(req_ptr)?;
+vm::migration_ctl(session, &request).map_err(map_migration_error)?;
+Ok(0)
+}
+
+/// SYS_VMM_MIG_READ (607): reads the next source stream chunk.
+pub fn sys_vmm_mig_read(mig_handle: u64, buf_ptr: u64, len: u64) -> Result<u64, SyscallError> {
+let required = CapPermissions {
+read: true,
+..CapPermissions::none()
+};
+let session = migration_session(mig_handle, required)?;
+if buf_ptr == 0 {
+return Err(SyscallError::Fault);
+}
+if len == 0 || len > VMM_MIGRATION_MAX_CHUNK {
+return Err(SyscallError::InvalidArgument);
+}
+let out = UserSliceWrite::new(buf_ptr, len as usize)?;
+let mut buffer = alloc::vec![0u8; len as usize];
+let count = vm::migration_read(session, &mut buffer).map_err(map_migration_error)?;
+if count == 0 {
+return Ok(0);
+}
+if out.copy_from(&buffer[..count]) != count {
+return Err(SyscallError::Fault);
+}
+vm::migration_read_commit(session, count).map_err(map_migration_error)?;
+Ok(count as u64)
+}
+
+/// SYS_VMM_MIG_WRITE (608): appends a chunk to the target stream.
+pub fn sys_vmm_mig_write(mig_handle: u64, buf_ptr: u64, len: u64) -> Result<u64, SyscallError> {
+let required = CapPermissions {
+write: true,
+..CapPermissions::none()
+};
+let session = migration_session(mig_handle, required)?;
+if buf_ptr == 0 {
+return Err(SyscallError::Fault);
+}
+if len == 0 || len > VMM_MIGRATION_MAX_CHUNK {
+return Err(SyscallError::InvalidArgument);
+}
+let input = UserSliceRead::new(buf_ptr, len as usize)?;
+let mut buffer = alloc::vec![0u8; len as usize];
+if input.copy_to(&mut buffer) != len as usize {
+return Err(SyscallError::Fault);
+}
+vm::migration_write(session, &buffer).map_err(map_migration_error)?;
+Ok(0)
+}
+
+/// SYS_VMM_MIG_STATUS (609): reads the status of a migration session.
+pub fn sys_vmm_mig_status(mig_handle: u64, out_ptr: u64) -> Result<u64, SyscallError> {
+let required = CapPermissions {
+read: true,
+..CapPermissions::none()
+};
+let session = migration_session(mig_handle, required)?;
+let out = UserSliceWrite::new(
+out_ptr,
+core::mem::size_of::<strat9_abi::vmm::VmmMigrationStatus>(),
+)?;
+let status = vm::migration_status(session).map_err(map_migration_error)?;
+write_struct_to(&out, 0, &status)?;
+Ok(0)
+}
+
 fn map_vm_error(error: VmError) -> SyscallError {
     match error {
         VmError::Unknown => SyscallError::NotFound,
@@ -1554,6 +1709,7 @@ fn map_vcpu_error(error: vm::VcpuRegistryError) -> SyscallError {
             SyscallError::InvalidArgument
         }
         vm::VcpuRegistryError::Thread => SyscallError::OutOfMemory,
+        vm::VcpuRegistryError::Busy => SyscallError::Busy,
     }
 }
 fn map_run_error(error: vm::RunError) -> SyscallError {

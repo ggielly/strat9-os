@@ -101,6 +101,19 @@ fn init_during_halt_clears_autonomous_mode() {
 }
 
 #[test]
+fn paused_or_busy_run_error_keeps_the_autonomous_ap_armed() {
+    let mut sched = AutoSched::disabled();
+    sched.start();
+    sched.begin_run();
+    sched.on_run_error(false);
+    assert_eq!(sched.state(), AutoApState::Runnable);
+    assert!(sched.should_auto_run());
+    assert!(sched.is_autonomous());
+    sched.on_run_error(true);
+    assert_eq!(sched.state(), AutoApState::Disabled);
+}
+
+#[test]
 fn run_error_disables_autonomous_scheduling() {
     let mut sched = AutoSched::disabled();
     sched.start();
