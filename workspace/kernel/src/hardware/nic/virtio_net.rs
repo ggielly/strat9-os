@@ -600,14 +600,20 @@ pub fn init() {
         }
     };
 
+    let handle = match pci_dev.claim("virtio_net") {
+        Ok(handle) => handle,
+        Err(_) => return,
+    };
     match unsafe { VirtioNetDevice::new(pci_dev) } {
         Ok(device) => {
             let arc = Arc::new(device);
             *VIRTIO_NET.write() = Some(arc.clone());
             net::register_device(arc);
+            let _ = handle.start();
         }
         Err(e) => {
             log::error!("VirtIO-net: Failed to initialize device: {}", e);
+            handle.fail();
         }
     }
 }

@@ -1282,6 +1282,23 @@ impl AhciController {
         })
         .ok_or(AhciError::NoController)?;
 
+        let handle = match pci_dev.claim("ahci") {
+            Ok(handle) => handle,
+            Err(_) => return Err(AhciError::NoController),
+        };
+        match Self::init_with_device(pci_dev) {
+            Ok(controller) => {
+                let _ = handle.start();
+                Ok(controller)
+            }
+            Err(error) => {
+                handle.fail();
+                Err(error)
+            }
+        }
+    }
+
+    unsafe fn init_with_device(pci_dev: pci::PciDevice) -> Result<Self, AhciError> {
         log::info!("AHCI: found controller at {:?}", pci_dev.address);
 
         // Enable bus-mastering and memory-space access (required for DMA)

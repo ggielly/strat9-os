@@ -422,6 +422,10 @@ pub fn init() {
             pci_dev.device_id
         );
 
+        let handle = match pci_dev.claim("rtl8139") {
+            Ok(handle) => handle,
+            Err(_) => continue,
+        };
         pci_dev.enable_bus_master();
         pci_dev.enable_io_space();
 
@@ -430,9 +434,11 @@ pub fn init() {
                 let arc = Arc::new(device);
                 RTL8139_DEVICES.lock().push(arc.clone());
                 let _iface = crate::hardware::nic::register_device(arc);
+                let _ = handle.start();
             }
             Err(e) => {
                 log::warn!("RTL8139: Failed to initialize device: {}", e);
+                handle.fail();
             }
         }
     }
