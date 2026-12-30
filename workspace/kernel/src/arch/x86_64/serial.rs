@@ -154,6 +154,7 @@ pub extern "C" fn serial_task_main() -> ! {
     ASYNC_OUTPUT.store(true, Ordering::Release);
     loop {
         let mut did_work = false;
+        let mut waiting_uart = false;
         if !PANIC_IN_PROGRESS.load(Ordering::Relaxed) {
             if let Some(mut port) = SERIAL1.try_lock() {
                 for _ in 0..TX_CHUNK_LEN {
@@ -168,6 +169,7 @@ pub extern "C" fn serial_task_main() -> ! {
                         }
                     }
                     if port.try_send_byte(chunk.bytes[offset]).is_err() {
+                        waiting_uart = true;
                         break;
                     }
                     offset += 1;
@@ -175,7 +177,7 @@ pub extern "C" fn serial_task_main() -> ! {
                 }
             }
         }
-        if did_work {
+        if did_work || waiting_uart {
             crate::process::yield_task();
         } else {
             // No queued bytes: sleep 10 ms instead of polling
