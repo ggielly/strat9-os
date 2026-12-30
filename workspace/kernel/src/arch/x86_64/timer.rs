@@ -24,8 +24,12 @@
 
 pub use super::timebase::{clock_is_fine, coarse_tick, monotonic_ns};
 
-/// Coarse scheduler tick frequency in Hz.
-pub const TIMER_HZ: u64 = 100;
+/// Scheduler tick frequency in Hz.
+///
+/// 1000 Hz keeps per-tick scheduling latency at 1 ms (interactive input and
+/// periodic workers stay responsive); tickless idle still stops the timer when
+/// the CPU has no work. Matches the RISC-V timer and console-mode constants.
+pub const TIMER_HZ: u64 = 1000;
 
 /// Nanoseconds per timer tick (derived from TIMER_HZ).
 pub const NS_PER_TICK: u64 = 1_000_000_000 / TIMER_HZ;

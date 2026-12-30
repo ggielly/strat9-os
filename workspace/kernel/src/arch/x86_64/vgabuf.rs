@@ -143,6 +143,9 @@ fn vgabuf_flush_all_direct() {
 /// input ring first, then a bounded batch of log lines, then presents once.
 pub extern "C" fn console_task_main() -> ! {
     CONSOLE_TASK_ACTIVE.store(true, Ordering::Release);
+    // The console task owns presentation (one flush per tick); keep
+    // synchronous writers from presenting the full framebuffer on every line.
+    crate::arch::x86_64::vga::set_console_defer_present(true);
     let mut input_state = crate::shell::vga_input::InputState::new();
     let mut last_tick = u64::MAX;
     loop {
