@@ -394,6 +394,15 @@ pub const fn nmi_info() -> u32 {
     ENTRY_INTERRUPT_VALID | ENTRY_INTERRUPT_TYPE_NMI | (NMI_VECTOR as u32)
 }
 
+/// True when a VM exit interrupted an event that must be re-injected.
+pub const fn reinject_vectoring(vectoring_info: u32, class: ExitClass) -> bool {
+    vectoring_info & (1 << 31) != 0
+        && !matches!(
+            class,
+            ExitClass::ExceptionOrNmi | ExitClass::TripleFault | ExitClass::EntryFailure
+        )
+}
+
 /// Source of the next pending event, in architectural priority order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InjectionClass {

@@ -142,3 +142,19 @@ fn injection_priority_is_nmi_then_extint_then_lapic() {
     assert_eq!(select_injection(false, true, true), Some(InjectionClass::ExtInt));
     assert_eq!(select_injection(false, false, true), Some(InjectionClass::Lapic));
 }
+#[test]
+fn vectoring_event_is_reinjected_after_ept_msr_and_hlt_exits() {
+    use exit::{reinject_vectoring, ExitClass};
+    let valid = 1u32 << 31 | 0x0E;
+    for class in [ExitClass::EptViolation, ExitClass::Msr, ExitClass::Halt] {
+        assert!(reinject_vectoring(valid, class));
+    }
+    for class in [
+        ExitClass::ExceptionOrNmi,
+        ExitClass::TripleFault,
+        ExitClass::EntryFailure,
+    ] {
+        assert!(!reinject_vectoring(valid, class));
+    }
+    assert!(!reinject_vectoring(0, ExitClass::EptViolation));
+}

@@ -1970,12 +1970,7 @@ impl Vcpu {
             // Re-inject an event that was interrupted (e.g. by an EPT
             // violation) and not consumed by the exit itself. Exceptions and
             // triple/entry failures are handled by the exit path.
-            if info.has_vectoring_event()
-                && !matches!(
-                    info.class(),
-                    ExitClass::ExceptionOrNmi | ExitClass::TripleFault | ExitClass::EntryFailure
-                )
-            {
+            if crate::s9vm::exit::reinject_vectoring(info.vectoring_info, info.class()) {
                 self.control
                     .write_u32(field::ENTRY_INTERRUPT_INFO, info.vectoring_info)?;
                 self.control
