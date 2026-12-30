@@ -521,6 +521,7 @@ impl PciDevice {
 
     /// Register this PCI function in the global device registry (idempotent).
     pub fn register_device(&self, name: &str) -> Result<Arc<Device>, DeviceError> {
+        crate::hardware::driver::apply_quirks(self);
         let (sv, sd) = self.subsystem_ids();
         let dev_id = self.device_id;
         device_registry::get_or_register_pci(
