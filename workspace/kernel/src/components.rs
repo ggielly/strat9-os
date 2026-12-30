@@ -370,15 +370,7 @@ pub fn run_components_parallel(
     if n == 1 || crate::arch::percpu::get_cpu_count() <= 1 {
         return entries.iter().map(|e| (e.init_fn)()).collect();
     }
-    #[cfg(target_arch = "x86_64")]
-    {
-        return run_wave_ap(entries);
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        if crate::process::kthread::current_task().is_none() {
-            return entries.iter().map(|e| (e.init_fn)()).collect();
-        }
+    if crate::process::kthread::current_task().is_some() {
         use alloc::sync::Arc;
         use core::sync::atomic::{AtomicUsize, Ordering};
         let slots: Arc<spin::Mutex<Vec<Option<Result<(), ComponentInitError>>>>> =
@@ -402,9 +394,17 @@ pub fn run_components_parallel(
             crate::process::kthread::yield_now();
         }
         let mut slots = slots.lock();
-        slots
+        return slots
             .drain(..)
             .map(|r| r.unwrap_or(Err(ComponentInitError::Unknown)))
-            .collect()
+            .collect();
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        return run_wave_ap(entries);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        entries.iter().map(|e| (e.init_fn)()).collect()
     }
 }

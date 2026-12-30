@@ -827,11 +827,16 @@ impl Framebuffer {
         let db_pages = db_size.div_ceil(4096);
         let db_order = db_pages.next_power_of_two().trailing_zeros() as u8;
         // Reuse a retired buffer of the same order when available; otherwise
-        // allocate a fresh one. Retired buffers are never freed.
+        // allocate a fresh one.
         let (db_frame, db_virt, reused) =
             if let Some(pos) = fb.retired_buffers.iter().position(|b| b.order == db_order) {
                 let buf = fb.retired_buffers.swap_remove(pos);
-                (buf.frame, buf.virt, true)
+                let frame = buf.frame;
+                let virt = buf.virt;
+                // Ownership moves to the new double buffer below; do not let
+                // OwnedBuffer::drop free the buffer we are reusing.
+                core::mem::forget(buf);
+                (frame, virt, true)
             } else {
                 let frame = crate::sync::with_irqs_disabled(|token| {
                     memory::allocate_phys_contiguous(token, db_order)
