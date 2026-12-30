@@ -487,10 +487,10 @@ extern "C" fn lapic_timer_inner(
             unsafe { core::arch::asm!("mov al, 0x48; out 0xe9, al", out("al") _) }
         } // 'H'
     }
-    crate::process::scheduler::timer_tick();
-    crate::arch::x86_64::speaker::speaker_tick();
-    // N3 watchdog: check for stalled migrations every tick.
-    crate::ipc::n3::n3_watchdog_tick();
+    if crate::process::scheduler::timer_irq_handler() {
+        crate::arch::x86_64::speaker::speaker_tick();
+        crate::ipc::n3::n3_watchdog_tick();
+    }
     super::apic::eoi();
 
     // Deliver pending POSIX signals before returning to Ring 3 via iretq.
@@ -603,6 +603,8 @@ extern "C" fn resched_ipi_inner(
         );
     }
     super::apic::eoi();
+    crate::process::scheduler::clear_resched_ipi_pending(cpu);
+    crate::process::scheduler::rearm_current_cpu();
     crate::process::scheduler::request_force_resched_hint(cpu);
     InterruptReturnDecision::default()
 }
@@ -2274,8 +2276,7 @@ extern "x86-interrupt" fn legacy_timer_handler(stack_frame: InterruptStackFrame)
         }
     }
 
-    // Increment tick counter
-    crate::process::scheduler::timer_tick();
+    crate::process::scheduler::timer_irq_handler();
     // NOTE: avoid complex rendering/allocation work in IRQ context.
     // Status bar refresh is currently done from non-IRQ paths.
 

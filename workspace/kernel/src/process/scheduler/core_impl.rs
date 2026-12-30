@@ -104,8 +104,6 @@ impl GlobalSchedState {
         GlobalSchedState {
             all_tasks: BTreeMap::new(),
             task_cpu: BTreeMap::new(),
-            wake_deadlines: BTreeMap::new(),
-            wake_deadline_of: BTreeMap::new(),
             zombies: BTreeMap::new(),
             class_table: crate::process::sched::SchedClassTable::default(),
         }
@@ -329,7 +327,7 @@ impl GlobalSchedState {
     /// Performs the clear task wake deadline locked operation.
     pub fn clear_task_wake_deadline_locked(&mut self, id: TaskId) -> bool {
         if let Some(task) = self.all_tasks.get(&id) {
-            task.wake_deadline_ns.store(0, Ordering::Relaxed);
+            crate::process::timeout::disarm(task);
             true
         } else {
             false
@@ -342,7 +340,7 @@ impl GlobalSchedState {
             return self.clear_task_wake_deadline_locked(id);
         }
         if let Some(task) = self.all_tasks.get(&id) {
-            task.wake_deadline_ns.store(deadline, Ordering::Relaxed);
+            crate::process::timeout::arm(task, deadline);
             true
         } else {
             false
@@ -703,7 +701,7 @@ impl GlobalSchedState {
 /// if a sibling or the global scheduler state is contended, we skip stealing
 /// rather than waiting.
 pub(super) fn steal_task_local(cpu: &mut SchedulerCpu, cpu_index: usize) -> Option<Arc<Task>> {
-    let now_tick = TICK_COUNT.load(Ordering::Relaxed);
+    let now_tick = super::ticks();
     if now_tick < LAST_STEAL_TICK[cpu_index].load(Ordering::Relaxed) + STEAL_COOLDOWN_TICKS {
         return None;
     }
@@ -800,6 +798,7 @@ fn steal_task_inner(
 /// Global map cleanup (`all_tasks`, `task_cpu`, etc.) must have been performed
 /// by the caller (e.g., `exit_current_task`) BEFORE reaching this point.
 pub(super) fn pick_next_task_local(cpu: &mut SchedulerCpu, cpu_index: usize) -> Arc<Task> {
+    super::charge_runtime(cpu, cpu_index);
     // Step 1: dispose of the current task.
     if let Some(task) = cpu.current_task.take() {
         match task.get_state() {

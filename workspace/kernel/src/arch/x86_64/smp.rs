@@ -1136,6 +1136,9 @@ pub extern "C" fn smp_main() -> ! {
 
     // Wait until BSP has finished scheduler initialization. While waiting,
     // help the boot CPU with independent component initializers.
+    crate::arch::x86_64::boot_timestamp::tsc_sync_participate(
+        percpu::online_count().max(1) as u64,
+    );
     while !AP_SCHED_GATE_OPEN.load(Ordering::Acquire) {
         crate::components::ap_help_parallel_components();
         core::hint::spin_loop();

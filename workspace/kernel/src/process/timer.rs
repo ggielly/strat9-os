@@ -145,6 +145,10 @@ impl ITimerState {
         }
     }
 
+    pub fn next_expiration_ns(&self) -> u64 {
+        self.next_expiration.load(Ordering::Acquire)
+    }
+
     /// Get current timer value (time until next expiration)
     pub fn get(&self, current_time_ns: u64) -> ITimerVal {
         let next = self.next_expiration.load(Ordering::Relaxed);
@@ -258,48 +262,4 @@ impl ITimers {
 
         expired
     }
-}
-
-/// Global timer tick function to be called from timer interrupt handler.
-/// Checks all tasks for expired interval timers and delivers signals.
-///
-/// Zero-allocation: iterates tasks directly under the scheduler try_lock
-/// and sets pending signals via atomic ops. This avoids Vec/heap allocation
-/// in interrupt context which would deadlock against the buddy allocator.
-pub fn tick_all_timers(current_time_ns: u64) {
-    use crate::process::{scheduler::GLOBAL_SCHED_STATE, signal::Signal};
-
-    // IRQ context contract: timer handlers run with IF=0 already.
-    // Use no-irqsave variant to avoid any extra RFLAGS save/restore in hot path.
-    let mut scheduler = match GLOBAL_SCHED_STATE.try_lock_no_irqsave() {
-        Some(guard) => guard,
-        None => {
-            return;
-        }
-    };
-    scheduler.with_mut_and_token(|slot, _token| {
-        let Some(sched) = slot.as_ref() else {
-            return;
-        };
-        let n_tasks = sched.all_tasks.len();
-        if n_tasks == 0 {
-            return;
-        }
-        let mut task_n: usize = 0;
-        for task in sched.all_tasks.values() {
-            for which in [ITimerWhich::Real, ITimerWhich::Virtual, ITimerWhich::Prof] {
-                if task.itimers.get(which).check_expired(current_time_ns) {
-                    if let Some(sig) = Signal::from_u32(which.signal()) {
-                        task.pending_signals.add(sig);
-                    }
-                }
-            }
-            task_n += 1;
-            // Safety-fence: if task_n somehow exceeds the known map length, the
-            // BTreeMap is corrupt. Bail out rather than spinning forever.
-            if task_n > n_tasks.saturating_add(1) {
-                break;
-            }
-        }
-    });
 }

@@ -33,7 +33,7 @@ static INTERVAL: AtomicU64 = AtomicU64::new(0);
 static NEXT_DEADLINE: AtomicU64 = AtomicU64::new(0);
 static TICKS: AtomicU64 = AtomicU64::new(0);
 
-fn program_deadline(deadline: u64) -> Result<(), &'static str> {
+fn program_deadline_ticks(deadline: u64) -> Result<(), &'static str> {
     if USE_SSTC.load(Ordering::Acquire) != 0 {
         unsafe {
             core::arch::asm!("csrw stimecmp, {0}", in(reg) deadline, options(nostack));
@@ -55,7 +55,7 @@ pub fn init(frequency: u64, sstc: bool) -> Result<u64, &'static str> {
     let now = super::rdtsc();
     let deadline = now.saturating_add(interval);
     USE_SSTC.store(u64::from(sstc), Ordering::Release);
-    if let Err(error) = program_deadline(deadline) {
+    if let Err(error) = program_deadline_ticks(deadline) {
         USE_SSTC.store(0, Ordering::Release);
         return Err(error);
     }
@@ -88,10 +88,20 @@ pub fn handle_interrupt() {
         scheduled
     };
     NEXT_DEADLINE.store(next, Ordering::Release);
-    let _ = program_deadline(next);
+    let _ = program_deadline_ticks(next);
     crate::process::scheduler::timer_tick();
     TICKS.fetch_add(1, Ordering::AcqRel);
 }
+
+pub fn coarse_tick() {}
+
+pub fn clock_is_fine() -> bool {
+    true
+}
+
+pub fn program_deadline(_deadline_ns: u64) {}
+
+pub fn stop_local_timer() {}
 
 pub fn ticks() -> u64 {
     TICKS.load(Ordering::Acquire)

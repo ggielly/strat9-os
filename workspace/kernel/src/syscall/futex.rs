@@ -452,9 +452,7 @@ pub fn sys_futex_wait(_addr: u64, _val: u32, _timeout_ns: u64) -> Result<u64, Sy
     let queue = get_queue(tgid, addr)?;
 
     let saved_deadline = if timeout_ns != 0 {
-        let deadline = crate::syscall::time::current_time_ns().saturating_add(timeout_ns);
-        task.wake_deadline_ns.store(deadline, Ordering::Relaxed);
-        deadline
+        crate::syscall::time::current_time_ns().saturating_add(timeout_ns)
     } else {
         0
     };
@@ -466,38 +464,32 @@ pub fn sys_futex_wait(_addr: u64, _val: u32, _timeout_ns: u64) -> Result<u64, Sy
             Ok(cur) => cur,
             Err(error) => {
                 drop(waiters);
-                if timeout_ns != 0 {
-                    task.wake_deadline_ns.store(0, Ordering::Relaxed);
-                }
                 try_gc_queue(tgid, addr, &queue);
                 return Err(error);
             }
         };
         if cur != val {
             drop(waiters);
-            if timeout_ns != 0 {
-                task.wake_deadline_ns.store(0, Ordering::Relaxed);
-            }
             try_gc_queue(tgid, addr, &queue);
             return Err(SyscallError::Again);
         }
         waiters.push_back(id).map_err(|_| SyscallError::QueueFull)
     };
     if enqueue.is_err() {
-        if timeout_ns != 0 {
-            task.wake_deadline_ns.store(0, Ordering::Relaxed);
-        }
         try_gc_queue(tgid, addr, &queue);
         return Err(SyscallError::QueueFull);
     }
 
+    if timeout_ns != 0 {
+        crate::process::timeout::arm(&task, saved_deadline);
+    }
     block_current_task();
 
     queue.remove_waiter(id);
     try_gc_queue(tgid, addr, &queue);
 
     if timeout_ns != 0 {
-        task.wake_deadline_ns.store(0, Ordering::Relaxed);
+        crate::process::timeout::disarm(&task);
     }
     if crate::process::has_pending_signals() {
         return Err(SyscallError::Interrupted);

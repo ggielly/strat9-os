@@ -455,7 +455,11 @@ pub fn sys_getitimer(which: u32, value_ptr: u64) -> Result<u64, SyscallError> {
     let which = ITimerWhich::from_u32(which).ok_or(SyscallError::InvalidArgument)?;
     let task = current_task_clone().ok_or(SyscallError::PermissionDenied)?;
 
-    let current_time_ns = crate::syscall::time::current_time_ns();
+    let current_time_ns = if which == ITimerWhich::Real {
+        crate::syscall::time::current_time_ns()
+    } else {
+        task.run_time_ns.load(core::sync::atomic::Ordering::Relaxed)
+    };
 
     let timer = task.itimers.get(which);
     let value = timer.get(current_time_ns);
@@ -518,7 +522,15 @@ pub fn sys_setitimer(
     }
 
     if let Some(new_value) = new_value {
-        timer.set(&new_value, current_time_ns);
+        let base_ns = if which == ITimerWhich::Real {
+            current_time_ns
+        } else {
+            task.run_time_ns.load(core::sync::atomic::Ordering::Relaxed)
+        };
+        timer.set(&new_value, base_ns);
+        if which == ITimerWhich::Real {
+            crate::process::timeout::arm_itimer_real(&task);
+        }
     }
 
     Ok(0)

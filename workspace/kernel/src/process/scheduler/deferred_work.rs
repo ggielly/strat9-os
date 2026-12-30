@@ -47,8 +47,7 @@
 //!
 //! # What moves to deferred
 //!
-//! - `tick_all_timers()` : interval timer processing
-//! - `check_wake_deadlines()` : deadline-based wakeups
+//! - timer queue expiry and CPU-time interval timers
 //! - Per-task Fair class accounting (runnable_len, tick_update_wait)
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -57,10 +56,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum DeferredWork {
-    /// Process interval timers (ITIMER_REAL, ITIMER_VIRTUAL, ITIMER_PROF).
-    IntervalTimers = 1 << 0,
-    /// Check wake deadlines and wake expired tasks.
-    WakeDeadlines = 1 << 1,
+    /// Drain expired per-CPU timers and rearm.
+    Timers = 1 << 1,
     /// Per-task Fair class accounting (runnable_len, tick_update_wait).
     PerTaskAccounting = 1 << 2,
     /// Poll NICs (link watchdog, TX reclaim). Never in hardirq: the
@@ -143,8 +140,7 @@ pub fn raise_deferred_work(work: DeferredWork) {
 /// Convenience function called from `timer_tick()` to defer all heavy
 /// processing that was previously done inline in hardirq.
 pub fn raise_tick_deferred_work() {
-    raise_deferred_work(DeferredWork::IntervalTimers);
-    raise_deferred_work(DeferredWork::WakeDeadlines);
+    raise_deferred_work(DeferredWork::Timers);
     raise_deferred_work(DeferredWork::PerTaskAccounting);
 }
 
@@ -229,14 +225,8 @@ pub fn process_deferred_work() -> bool {
     // `try_lock_no_irqsave` (which fails closed when IRQs are enabled), and
     // callers such as the idle loop may reach here with IF=1.
     crate::sync::with_irqs_disabled(|_| {
-        if pending & DeferredWork::IntervalTimers as u32 != 0 {
-            let current_time_ns = super::now_ns();
-            crate::process::timer::tick_all_timers(current_time_ns);
-        }
-
-        if pending & DeferredWork::WakeDeadlines as u32 != 0 {
-            let current_time_ns = super::now_ns();
-            super::timer_ops::check_wake_deadlines(current_time_ns);
+        if pending & DeferredWork::Timers as u32 != 0 {
+            super::timer_ops::timer_bh();
         }
 
         if pending & DeferredWork::PerTaskAccounting as u32 != 0 {
@@ -284,13 +274,8 @@ fn process_per_task_accounting() {
         if let Some(mut guard) = LOCAL_SCHEDULERS[cpu_idx].try_lock_no_irqsave() {
             let mut account: Option<(alloc::sync::Arc<crate::process::Task>, crate::process::sched::SchedClassId)> = None;
             if let Some(ref mut cpu) = *guard {
+                super::charge_runtime(cpu, cpu_idx);
                 let should_resched = if let Some(ref current_task) = cpu.current_task {
-                    // CPU-class runtime (idle/rt/fair) and per-task tick
-                    // accounting happen in the timer hardirq, NOT here: this
-                    // path is raised through a coalescing bitmask, so it runs at
-                    // most once per batch of ticks and used to starve both the
-                    // idle counter and `task.ticks`.
-                    cpu.current_runtime.update();
                     let class = cpu.class_table.class_for_task(current_task);
                     let resched = cpu.class_rqs.update_current(
                         &cpu.current_runtime,

@@ -43,7 +43,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use crate::{
     hardware::iommu::{DmaProt, Domain as HardwareIommuDomain, FaultPolicy, MappingKind, Sbdf},
     memory::frame::{FrameAllocOptions, FramePurpose, PhysFrame},
-    process::{kthread, scheduler::ticks, sleep_current_task_ticks, TaskId},
+    process::{kthread, scheduler::now_ns, sleep_current_task_ticks, TaskId},
     s9vm::{
         ap_sched::AutoSched,
         apic::LocalApic,
@@ -919,10 +919,7 @@ fn destroy_inner(id: u64, timeout_ns: Option<u64>) -> Option<WorldRecord> {
     // nested lifecycle order is VMM_LIFECYCLE -> IOMMU_OP_LOCK; never reverse it.
     // The registry lock is never held while waiting for guest tasks.
     let _iommu_ops = crate::sync::lock_mutex(&IOMMU_OP_LOCK);
-    let deadline = timeout_ns.map(|timeout_ns| {
-        let budget_ticks = (timeout_ns / crate::arch::timer::NS_PER_TICK).max(1);
-        ticks().saturating_add(budget_ticks)
-    });
+    let deadline = timeout_ns.map(|timeout_ns| now_ns().saturating_add(timeout_ns));
     // 1. Marks the world closed and wakes all vCPU tasks.
     let mut wakers: Vec<Arc<WaitQueue>> = Vec::new();
     {
@@ -1019,7 +1016,7 @@ fn wait_world_quiescent(world_id: u64, deadline: Option<u64>) -> bool {
                 return true;
             }
         }
-        if deadline.is_some_and(|deadline| ticks() >= deadline) {
+        if deadline.is_some_and(|deadline| now_ns() >= deadline) {
             return false;
         }
         sleep_current_task_ticks(1);
@@ -1039,7 +1036,7 @@ fn wait_vcpu_exited_until(vcpu_id: u64, deadline: u64) -> bool {
                 return true;
             }
         }
-        if ticks() >= deadline {
+        if now_ns() >= deadline {
             return false;
         }
         sleep_current_task_ticks(1);
@@ -4578,8 +4575,7 @@ pub fn destroy_vcpu(vcpu_id: u64) -> bool {
 /// `Ok(())` means the slot was removed. `Thread` means creation or task exit is
 /// still in progress; the caller may retry without forfeiting cleanup.
 pub fn destroy_vcpu_timeout(vcpu_id: u64, timeout_ns: u64) -> Result<(), VcpuRegistryError> {
-    let budget_ticks = (timeout_ns / crate::arch::timer::NS_PER_TICK).max(1);
-    destroy_vcpu_inner(vcpu_id, Some(ticks().saturating_add(budget_ticks)))
+    destroy_vcpu_inner(vcpu_id, Some(now_ns().saturating_add(timeout_ns)))
 }
 
 fn destroy_vcpu_inner(vcpu_id: u64, deadline: Option<u64>) -> Result<(), VcpuRegistryError> {
@@ -4902,8 +4898,7 @@ pub fn request_run_async(vcpu_id: u64) -> Result<(), RunError> {
 /// until it completes. Completion is single-consumer: after one waiter takes
 /// the result, a second wait with no request in flight returns `UnknownVcpu`.
 pub fn wait_run_complete(vcpu_id: u64, timeout_ns: u64) -> Result<(), RunError> {
-    let budget_ticks = (timeout_ns / crate::arch::timer::NS_PER_TICK).max(1);
-    let deadline = ticks().saturating_add(budget_ticks);
+    let deadline = now_ns().saturating_add(timeout_ns);
     loop {
         {
             let mut worlds = WORLDS.lock();
@@ -4921,7 +4916,7 @@ pub fn wait_run_complete(vcpu_id: u64, timeout_ns: u64) -> Result<(), RunError> 
                 None => return Err(RunError::UnknownVcpu),
             }
         }
-        if ticks() >= deadline {
+        if now_ns() >= deadline {
             return Err(RunError::Timeout);
         }
         sleep_current_task_ticks(1);
@@ -4988,8 +4983,7 @@ fn request_run_inner(vcpu_id: u64, timeout_ns: Option<u64>) -> Result<(), RunErr
     run_wait.wake_one();
 
     if let Some(timeout_ns) = timeout_ns {
-        let budget_ticks = (timeout_ns / crate::arch::timer::NS_PER_TICK).max(1);
-        let deadline = ticks().saturating_add(budget_ticks);
+        let deadline = now_ns().saturating_add(timeout_ns);
         loop {
             {
                 let mut worlds = WORLDS.lock();
@@ -5008,7 +5002,7 @@ fn request_run_inner(vcpu_id: u64, timeout_ns: Option<u64>) -> Result<(), RunErr
                     None => return Err(RunError::UnknownVcpu),
                 }
             }
-            if ticks() >= deadline {
+            if now_ns() >= deadline {
                 return Err(RunError::Timeout);
             }
             sleep_current_task_ticks(1);

@@ -69,6 +69,7 @@ pub mod test;
 pub mod thread_ops;
 #[cfg(feature = "selftest")]
 pub mod time_test;
+pub mod timeout;
 pub mod timer;
 pub mod topology;
 pub mod usertest;

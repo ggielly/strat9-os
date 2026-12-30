@@ -80,6 +80,7 @@ pub mod shell;
 pub mod silo;
 pub mod sync;
 pub mod syscall;
+pub mod timer_queue;
 pub mod trace;
 pub mod vfs;
 
@@ -1661,6 +1662,13 @@ pub unsafe fn kernel_main(args: *const boot::entry::KernelArgs) -> ! {
     // Boot complete : start preemptive multitasking
     // =============================================
     if apic_active {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let n = arch::percpu::online_count().max(1) as u64;
+            if n > 1 {
+                arch::x86_64::boot_timestamp::tsc_sync_participate(n);
+            }
+        }
         arch::smp::open_ap_scheduler_gate();
     }
     crate::e9_mark!(b'G');

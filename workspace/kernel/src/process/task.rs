@@ -342,6 +342,8 @@ pub struct Task {
     pub signal_stack: SyncUnsafeCell<Option<super::signal::SigStack>>,
     /// Interval timers (ITIMER_REAL, ITIMER_VIRTUAL, ITIMER_PROF)
     pub itimers: super::timer::ITimers,
+    /// Packed handle to the armed ITIMER_REAL entry (0 = none).
+    pub itimer_real_timer: AtomicU64,
     /// Pending wakeup flag: set by `wake_task()` when the task is not yet
     /// in `blocked_tasks` (it is still transitioning to Blocked state).
     /// Checked by `block_current_task()` : if set, the task skips blocking
@@ -350,6 +352,8 @@ pub struct Task {
     /// Sleep deadline in nanoseconds (monotonic). If non-zero, the task
     /// is sleeping until this time. Checked by the scheduler to auto-wake.
     pub wake_deadline_ns: AtomicU64,
+    /// Packed handle to the armed wake timeout in the timer queue (0 = none).
+    pub wake_timer: AtomicU64,
     /// Monotonic creation timestamp (scheduler clock, nanoseconds).
     /// Used to derive ready time for `SYS_SCHED_INFO`.
     pub created_ns: u64,
@@ -369,6 +373,8 @@ pub struct Task {
     pub trampoline_arg0: AtomicU64,
     /// Total CPU ticks consumed by this task
     pub ticks: AtomicU64,
+    /// Total CPU nanoseconds consumed by this task.
+    pub run_time_ns: AtomicU64,
     /// Scheduling policy (Fair, RealTime, Idle), packed as a single atomic
     /// word (`SchedPolicy::to_raw`/`from_raw`). Atomic because the shell or
     /// another CPU can read it while the task changes it.
@@ -1242,8 +1248,10 @@ impl Task {
             rseq_cpu: AtomicU32::new(u32::MAX),
             signal_stack: SyncUnsafeCell::new(None),
             itimers: super::timer::ITimers::new(),
+            itimer_real_timer: AtomicU64::new(0),
             wake_pending: AtomicBool::new(false),
             wake_deadline_ns: AtomicU64::new(0),
+wake_timer: AtomicU64::new(0),
             created_ns: crate::sync::scheduler_clock_ns(),
             blocked_ns_total: AtomicU64::new(0),
             block_started_ns: AtomicU64::new(0),
@@ -1251,6 +1259,7 @@ impl Task {
             trampoline_stack_top: AtomicU64::new(0),
             trampoline_arg0: AtomicU64::new(0),
             ticks: AtomicU64::new(0),
+        run_time_ns: AtomicU64::new(0),
             sched_policy: AtomicU32::new(Self::default_sched_policy(priority).to_raw()),
             privileges: crate::sync::SpinLock::new(Self::initial_privileges()),
             home_cpu: AtomicUsize::new(usize::MAX),
@@ -1339,8 +1348,10 @@ impl Task {
             rseq_cpu: AtomicU32::new(u32::MAX),
             signal_stack: SyncUnsafeCell::new(None),
             itimers: super::timer::ITimers::new(),
+            itimer_real_timer: AtomicU64::new(0),
             wake_pending: AtomicBool::new(false),
             wake_deadline_ns: AtomicU64::new(0),
+wake_timer: AtomicU64::new(0),
             created_ns: crate::sync::scheduler_clock_ns(),
             blocked_ns_total: AtomicU64::new(0),
             block_started_ns: AtomicU64::new(0),
@@ -1348,6 +1359,7 @@ impl Task {
             trampoline_stack_top: AtomicU64::new(0),
             trampoline_arg0: AtomicU64::new(0),
             ticks: AtomicU64::new(0),
+        run_time_ns: AtomicU64::new(0),
             sched_policy: AtomicU32::new(Self::default_sched_policy(priority).to_raw()),
             privileges: crate::sync::SpinLock::new(Self::initial_privileges()),
             home_cpu: AtomicUsize::new(usize::MAX),

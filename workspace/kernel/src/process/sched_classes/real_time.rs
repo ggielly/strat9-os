@@ -35,6 +35,7 @@ use intrusive_collections::{intrusive_adapter, LinkedList, LinkedListLink};
 ///
 /// POSIX specifies a minimum of 100ms for SCHED_RR (Linux default: 100ms).
 const RT_RR_QUANTUM_TICKS: u64 = TIMER_HZ / 10;
+const RT_RR_QUANTUM_NS: u64 = RT_RR_QUANTUM_TICKS.saturating_mul(NS_PER_TICK);
 
 /// RT budget per period in ticks.
 ///
@@ -286,7 +287,7 @@ impl SchedClassRq for RealTimeClassRq {
         match task.sched_policy() {
             super::SchedPolicy::RealTimeRR { .. } => {
                 // Round Robin: preempt after RT_RR_QUANTUM_TICKS.
-                rt.period_delta_ns >= RT_RR_QUANTUM_TICKS.saturating_mul(NS_PER_TICK)
+                rt.period_delta_ns >= RT_RR_QUANTUM_NS
             }
             super::SchedPolicy::RealTimeFifo { .. } => {
                 // FIFO: run until blocked, yielded, or budget exhausted.

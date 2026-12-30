@@ -344,13 +344,13 @@ pub(crate) fn lockdep_assert_held(_rank: LockRank) {}
 /// handful of ticks were ever attributed. `CPU_TOTAL_TICKS` kept counting all of
 /// them, `busy = total - idle` was therefore ~100% on a completely idle box,
 /// and `top`'s "CPU(avg)" was meaningless.
-static CPU_TOTAL_TICKS: [AtomicU64; crate::arch::percpu::MAX_CPUS] =
+static CPU_TOTAL_NS: [AtomicU64; crate::arch::percpu::MAX_CPUS] =
     [const { AtomicU64::new(0) }; crate::arch::percpu::MAX_CPUS];
-static CPU_IDLE_TICKS: [AtomicU64; crate::arch::percpu::MAX_CPUS] =
+static CPU_IDLE_NS: [AtomicU64; crate::arch::percpu::MAX_CPUS] =
     [const { AtomicU64::new(0) }; crate::arch::percpu::MAX_CPUS];
-static CPU_RT_RUNTIME_TICKS: [AtomicU64; crate::arch::percpu::MAX_CPUS] =
+static CPU_RT_RUNTIME_NS: [AtomicU64; crate::arch::percpu::MAX_CPUS] =
     [const { AtomicU64::new(0) }; crate::arch::percpu::MAX_CPUS];
-static CPU_FAIR_RUNTIME_TICKS: [AtomicU64; crate::arch::percpu::MAX_CPUS] =
+static CPU_FAIR_RUNTIME_NS: [AtomicU64; crate::arch::percpu::MAX_CPUS] =
     [const { AtomicU64::new(0) }; crate::arch::percpu::MAX_CPUS];
 
 /// Scheduling class currently running on each CPU, cached lock-free.
@@ -364,18 +364,10 @@ pub(crate) const CPU_CLASS_FAIR: u8 = 2;
 pub(crate) const CPU_CLASS_RT: u8 = 3;
 pub(crate) static CPU_CLASS: [core::sync::atomic::AtomicU8; crate::arch::percpu::MAX_CPUS] =
     [const { core::sync::atomic::AtomicU8::new(CPU_CLASS_UNKNOWN) }; crate::arch::percpu::MAX_CPUS];
+pub(crate) static CPU_IDLE_ACTIVE: [AtomicBool; crate::arch::percpu::MAX_CPUS] =
+    [const { AtomicBool::new(false) }; crate::arch::percpu::MAX_CPUS];
 
-/// Address of the current task's `ticks` counter on each CPU, cached lock-free.
-///
-/// Same rationale as [`CPU_CLASS`]: per-task CPU time must be accounted once per
-/// tick. It used to be incremented from the coalescing deferred-work bitmask, so
-/// a task that ran for 100 ticks without a context switch was credited 1 tick,
-/// which made `top`'s per-task column and its "biggest consumer" sort wrong.
-pub(crate) static CPU_CURRENT_TICKS: [core::sync::atomic::AtomicUsize;
-    crate::arch::percpu::MAX_CPUS] =
-    [const { core::sync::atomic::AtomicUsize::new(0) }; crate::arch::percpu::MAX_CPUS];
-
-/// Publish the task now running on `cpu_index` (class + tick counter address).
+/// Publish the task now running on `cpu_index` (class + trace context).
 ///
 /// Must be called every time `SchedulerCpu::current_task` changes, and again
 /// after a switch completes (before the previous task can be dropped), so the
@@ -394,8 +386,11 @@ pub(crate) fn publish_current_task(
         crate::process::sched::SchedClassId::RealTime => CPU_CLASS_RT,
     };
     CPU_CLASS[cpu_index].store(value, Ordering::Relaxed);
-    let ticks = core::ptr::addr_of!(task.ticks) as usize;
-    CPU_CURRENT_TICKS[cpu_index].store(ticks, Ordering::Release);
+    if class != crate::process::sched::SchedClassId::Idle
+        && CPU_IDLE_ACTIVE[cpu_index].swap(false, Ordering::AcqRel)
+    {
+        timer_ops::resume_cpu_from_idle(cpu_index);
+    }
 
     if crate::trace::enabled(crate::trace::category::SCHED_SWITCH) {
         crate::trace::record(
@@ -410,6 +405,49 @@ pub(crate) fn publish_current_task(
         );
     }
 }
+pub(crate) fn charge_runtime(cpu: &mut SchedulerCpu, cpu_index: usize) {
+    cpu.current_runtime.update();
+    let delta = cpu.current_runtime.delta_ns;
+    if delta == 0 {
+        return;
+    }
+    if let Some(task) = cpu.current_task.as_ref() {
+        let total = task.run_time_ns.fetch_add(delta, Ordering::Relaxed) + delta;
+        task.ticks
+            .store(total / crate::arch::timer::NS_PER_TICK, Ordering::Relaxed);
+        for which in [
+            crate::process::timer::ITimerWhich::Virtual,
+            crate::process::timer::ITimerWhich::Prof,
+        ] {
+            if task.itimers.get(which).check_expired(total) {
+                if let Some(sig) = crate::process::signal::Signal::from_u32(which.signal()) {
+                    task.pending_signals.add(sig);
+                }
+            }
+        }
+    }
+    if cpu_index >= crate::arch::percpu::MAX_CPUS {
+        return;
+    }
+    CPU_TOTAL_NS[cpu_index].fetch_add(delta, Ordering::Relaxed);
+    let class = cpu
+        .current_task
+        .as_ref()
+        .map(|task| cpu.class_table.class_for_task(task));
+    match class {
+        Some(crate::process::sched::SchedClassId::Idle) => {
+            CPU_IDLE_NS[cpu_index].fetch_add(delta, Ordering::Relaxed);
+        }
+        Some(crate::process::sched::SchedClassId::RealTime) => {
+            CPU_RT_RUNTIME_NS[cpu_index].fetch_add(delta, Ordering::Relaxed);
+        }
+        Some(crate::process::sched::SchedClassId::Fair) => {
+            CPU_FAIR_RUNTIME_NS[cpu_index].fetch_add(delta, Ordering::Relaxed);
+        }
+        None => {}
+    }
+}
+
 static CPU_SWITCH_COUNT: [AtomicU64; crate::arch::percpu::MAX_CPUS] =
     [const { AtomicU64::new(0) }; crate::arch::percpu::MAX_CPUS];
 static CPU_PREEMPT_COUNT: [AtomicU64; crate::arch::percpu::MAX_CPUS] =
@@ -629,8 +667,10 @@ pub fn cpu_usage_snapshot() -> CpuUsageSnapshot {
         if !cpu_is_online(i) {
             continue;
         }
-        total_ticks[i] = CPU_TOTAL_TICKS[i].load(Ordering::Relaxed);
-        idle_ticks[i] = CPU_IDLE_TICKS[i].load(Ordering::Relaxed);
+        total_ticks[i] =
+            CPU_TOTAL_NS[i].load(Ordering::Relaxed) / crate::arch::timer::NS_PER_TICK;
+        idle_ticks[i] =
+            CPU_IDLE_NS[i].load(Ordering::Relaxed) / crate::arch::timer::NS_PER_TICK;
     }
     CpuUsageSnapshot {
         cpu_count,
@@ -655,9 +695,12 @@ pub fn scheduler_metrics_snapshot() -> SchedulerMetricsSnapshot {
         if !cpu_is_online(i) {
             continue;
         }
-        rt_runtime_ticks[i] = CPU_RT_RUNTIME_TICKS[i].load(Ordering::Relaxed);
-        fair_runtime_ticks[i] = CPU_FAIR_RUNTIME_TICKS[i].load(Ordering::Relaxed);
-        idle_runtime_ticks[i] = CPU_IDLE_TICKS[i].load(Ordering::Relaxed);
+        rt_runtime_ticks[i] =
+            CPU_RT_RUNTIME_NS[i].load(Ordering::Relaxed) / crate::arch::timer::NS_PER_TICK;
+        fair_runtime_ticks[i] =
+            CPU_FAIR_RUNTIME_NS[i].load(Ordering::Relaxed) / crate::arch::timer::NS_PER_TICK;
+        idle_runtime_ticks[i] =
+            CPU_IDLE_NS[i].load(Ordering::Relaxed) / crate::arch::timer::NS_PER_TICK;
         switch_count[i] = CPU_SWITCH_COUNT[i].load(Ordering::Relaxed);
         preempt_count[i] = CPU_PREEMPT_COUNT[i].load(Ordering::Relaxed);
         steal_in_count[i] = CPU_STEAL_IN_COUNT[i].load(Ordering::Relaxed);
@@ -685,9 +728,10 @@ pub fn reset_scheduler_metrics() {
         if !cpu_is_online(i) {
             continue;
         }
-        CPU_RT_RUNTIME_TICKS[i].store(0, Ordering::Relaxed);
-        CPU_FAIR_RUNTIME_TICKS[i].store(0, Ordering::Relaxed);
-        CPU_IDLE_TICKS[i].store(0, Ordering::Relaxed);
+        CPU_RT_RUNTIME_NS[i].store(0, Ordering::Relaxed);
+        CPU_FAIR_RUNTIME_NS[i].store(0, Ordering::Relaxed);
+        CPU_TOTAL_NS[i].store(0, Ordering::Relaxed);
+        CPU_IDLE_NS[i].store(0, Ordering::Relaxed);
         CPU_SWITCH_COUNT[i].store(0, Ordering::Relaxed);
         CPU_PREEMPT_COUNT[i].store(0, Ordering::Relaxed);
         CPU_STEAL_IN_COUNT[i].store(0, Ordering::Relaxed);
@@ -712,6 +756,12 @@ pub fn note_try_lock_fail() {
 }
 
 // ========== Cross-CPU IPI helpers ===============================================
+
+pub(crate) fn clear_resched_ipi_pending(cpu_index: usize) {
+    if cpu_index < crate::arch::percpu::MAX_CPUS {
+        RESCHED_IPI_PENDING[cpu_index].store(false, Ordering::Release);
+    }
+}
 
 /// Send a reschedule IPI to `cpu_index`.
 /// No-op if APIC is not initialized, or if `cpu_index` is the current CPU
@@ -799,8 +849,6 @@ pub fn debug_scheduler_lock_addr() -> usize {
     &GLOBAL_SCHED_STATE as *const _ as usize
 }
 
-/// Global tick counter (safe to increment from interrupt context)
-static TICK_COUNT: AtomicU64 = AtomicU64::new(0);
 /// Verbose scheduler trace switch.
 static SCHED_VERBOSE: AtomicBool = AtomicBool::new(false);
 
@@ -1109,12 +1157,6 @@ pub struct GlobalSchedState {
     pub(crate) all_tasks: BTreeMap<TaskId, Arc<Task>>,
     /// Map TaskId -> CPU index (for wake/resume routing)
     task_cpu: BTreeMap<TaskId, usize>,
-    /// Deadline -> task ids map for sleeping tasks (ordered wakeups).
-    #[allow(dead_code)]
-    wake_deadlines: BTreeMap<u64, alloc::vec::Vec<TaskId>>,
-    /// Task -> deadline reverse index.
-    #[allow(dead_code)]
-    wake_deadline_of: BTreeMap<TaskId, u64>,
     /// Zombie exit statuses: child -> (exit_code, pid)
     zombies: BTreeMap<TaskId, (i32, Pid)>,
     /// Scheduler class table (pick order, steal order, class metadata)
