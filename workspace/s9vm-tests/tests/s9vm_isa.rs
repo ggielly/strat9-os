@@ -125,10 +125,10 @@ fn vga_crtc_and_sequencer_registers_round_trip() {
 fn vga_attribute_controller_selects_index_with_bit_five() {
     let mut model = Vga::new();
     model.write(0x3C0, 0x20 | 0x03); // index 3
-    model.write(0x3C0, 0x42); // data
+    model.write(0x3C0, 0x42); // data, palette registers keep 6 bits
     assert_eq!(model.attribute_index(), 0x04, "index auto-increments");
     model.write(0x3C0, 0x20 | 0x03);
-    assert_eq!(model.read(0x3C1), Some(0x42));
+    assert_eq!(model.read(0x3C1), Some(0x02));
 }
 
 #[test]
@@ -137,11 +137,17 @@ fn vga_dac_indices_are_independent_from_the_attribute_index() {
     model.write(0x3C0, 0x20 | 0x07);
     assert_eq!(model.attribute_index(), 7);
     model.write(0x3C8, 0x12);
-    model.write(0x3C9, 0xFF);
+    model.write(0x3C9, 0xFF); // R of entry 0x12
+    assert_eq!(model.dac_index(), 0x12, "index advances every 3 components");
+    model.write(0x3C9, 0x00);
+    model.write(0x3C9, 0x00);
     assert_eq!(model.dac_index(), 0x13);
     assert_eq!(model.attribute_index(), 7);
     model.write(0x3C7, 0x20);
-    assert_eq!(model.read(0x3C9), Some(0));
+    assert_eq!(model.read(0x3C9), Some(0)); // R of entry 0x20
+    assert_eq!(model.dac_index(), 0x20);
+    model.read(0x3C9);
+    model.read(0x3C9);
     assert_eq!(model.dac_index(), 0x21);
     assert_eq!(model.attribute_index(), 7);
 }

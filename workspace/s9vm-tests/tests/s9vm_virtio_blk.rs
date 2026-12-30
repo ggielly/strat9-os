@@ -588,6 +588,43 @@ fn sector_arithmetic_and_oversized_descriptors_are_checked() {
 }
 
 #[test]
+fn resize_disk_replaces_content_zeroed_and_preserves_mode() {
+    let mut device = VirtioBlk::new_read_only(64 * 1024);
+    device.disk_mut().fill(0xAA);
+    assert!(device.resize_disk(128 * 1024));
+    assert_eq!(device.sectors(), 256);
+    assert!(device.disk().iter().all(|byte| *byte == 0));
+    assert!(device.read_only());
+    assert_eq!(
+        device.read(reg::DEVICE_FEATURES) & virtio_blk::feature_lo::RO,
+        virtio_blk::feature_lo::RO
+    );
+    // Shrinking to a non-sector multiple rounds up to a whole sector.
+    assert!(device.resize_disk(1000));
+    assert_eq!(device.sectors(), 2);
+    assert_eq!(device.disk().len(), 2 * SECTOR_SIZE);
+}
+
+#[test]
+fn write_disk_range_copies_exact_span_and_rejects_out_of_bounds() {
+    let mut device = VirtioBlk::new(4 * SECTOR_SIZE);
+    assert!(device.write_disk_range(0, &[0x11; 3]));
+    assert!(device.write_disk_range(SECTOR_SIZE as u64, &[0x22; 5]));
+    assert_eq!(&device.disk()[..3], &[0x11; 3]);
+    assert!(device.disk()[3..SECTOR_SIZE].iter().all(|b| *b == 0));
+    assert_eq!(
+        &device.disk()[SECTOR_SIZE..SECTOR_SIZE + 5],
+        &[0x22; 5]
+    );
+    // Span beyond the end is refused without modifying the disk.
+    assert!(!device.write_disk_range(3 * SECTOR_SIZE as u64, &[0x33; SECTOR_SIZE + 1]));
+    assert!(device.disk()[3 * SECTOR_SIZE..].iter().all(|b| *b == 0));
+    // Offset overflow is refused.
+    assert!(!device.write_disk_range(u64::MAX, &[0x44; 1]));
+    assert!(device.write_disk_range(4 * SECTOR_SIZE as u64, &[]));
+}
+
+#[test]
 fn toggling_block_read_only_updates_the_offered_feature() {
     let mut memory = Memory::new();
     let mut device = VirtioBlk::new_read_only(1024);
@@ -606,4 +643,87 @@ fn toggling_block_read_only_updates_the_offered_feature() {
         0
     );
     let _ = &mut memory;
+}
+
+#[test]
+fn blk_snapshot_restores_transport_queues_cursors_and_disk() {
+    let mut memory = Memory::new();
+    let mut device = VirtioBlk::new_read_only(16 * SECTOR_SIZE);
+    device.disk_mut()[..4].copy_from_slice(b"DATA");
+    device.write(reg::QUEUE_SEL, 0, &mut memory);
+    device.write(reg::QUEUE_NUM, u32::from(QUEUE_SIZE), &mut memory);
+    device.write(reg::QUEUE_DESC_LOW, DESC as u32, &mut memory);
+    device.write(reg::QUEUE_AVAIL_LOW, AVAIL as u32, &mut memory);
+    device.write(reg::QUEUE_USED_LOW, USED as u32, &mut memory);
+    device.write(reg::QUEUE_READY, 1, &mut memory);
+    let low = device.read(reg::DEVICE_FEATURES);
+    device.write(reg::DEVICE_FEATURES_SEL, 1, &mut memory);
+    let high = device.read(reg::DEVICE_FEATURES);
+    device.write(reg::DRIVER_FEATURES_SEL, 0, &mut memory);
+    device.write(reg::DRIVER_FEATURES, low, &mut memory);
+    device.write(reg::DRIVER_FEATURES_SEL, 1, &mut memory);
+    device.write(reg::DRIVER_FEATURES, high, &mut memory);
+    device.write(
+        reg::STATUS,
+        status::ACKNOWLEDGE | status::DRIVER | status::FEATURES_OK | status::DRIVER_OK,
+        &mut memory,
+    );
+
+    build_request(&mut memory, request::IN, 0, 4, true);
+    device.write(reg::QUEUE_NOTIFY, 0, &mut memory);
+    assert_eq!(memory.slice(DATA, 4), b"DATA");
+    assert_eq!(device.completed(), 1);
+    assert_eq!(used_count(&memory), 1);
+
+    // Publish a second request without notifying: restore must keep it pending.
+    build_request(&mut memory, request::IN, 0, 4, true);
+    memory.write_u16(AVAIL + 6, 0);
+    publish(&mut memory, 2);
+
+    let snapshot = device.snapshot_state();
+    let mut restored = VirtioBlk::new_read_only(16 * SECTOR_SIZE);
+    assert!(restored.restore_state(&snapshot));
+    assert_eq!(restored.snapshot_state(), snapshot);
+    assert!(restored.read_only());
+    assert_eq!(restored.status(), device.status());
+    assert_eq!(restored.driver_features(), device.driver_features());
+    assert_eq!(restored.negotiated_features(), device.negotiated_features());
+    assert_eq!(restored.interrupt_status(), device.interrupt_status());
+    assert!(restored.queue_ready());
+    assert_eq!(restored.completed(), 1);
+    assert_eq!(restored.last_status(), request_status::OK);
+    assert_eq!(&restored.disk()[..4], b"DATA");
+
+    restored.write(reg::QUEUE_NOTIFY, 0, &mut memory);
+    assert_eq!(restored.completed(), 2);
+    assert_eq!(used_count(&memory), 2);
+    restored.write(reg::QUEUE_NOTIFY, 0, &mut memory);
+    assert_eq!(restored.completed(), 2);
+    assert_eq!(used_count(&memory), 2);
+}
+
+#[test]
+fn blk_snapshot_rejects_forged_blobs_without_mutating() {
+    let mut memory = Memory::new();
+    let mut device = ready_device(&mut memory);
+    device.disk_mut()[..4].copy_from_slice(b"KEEP");
+    let snapshot = device.snapshot_state();
+    let before = device.snapshot_state();
+    assert!(!device.restore_state(&[]));
+    assert!(!device.restore_state(&snapshot[..snapshot.len() - 1]));
+    let mut bad_magic = snapshot.clone();
+    bad_magic[0] = b'X';
+    assert!(!device.restore_state(&bad_magic));
+    let mut bad_num = snapshot.clone();
+    bad_num[51..53].copy_from_slice(&3u16.to_le_bytes());
+    assert!(!device.restore_state(&bad_num));
+    let mut bad_cursors = snapshot.clone();
+    bad_cursors[78..80].copy_from_slice(&0u16.to_le_bytes());
+    bad_cursors[80..82].copy_from_slice(&1u16.to_le_bytes());
+    assert!(!device.restore_state(&bad_cursors));
+    let mut bad_disk_len = snapshot.clone();
+    bad_disk_len[87..91].copy_from_slice(&3u32.to_le_bytes());
+    assert!(!device.restore_state(&bad_disk_len));
+    assert_eq!(device.snapshot_state(), before);
+    assert_eq!(&device.disk()[..4], b"KEEP");
 }

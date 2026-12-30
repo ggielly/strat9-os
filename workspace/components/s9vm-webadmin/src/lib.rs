@@ -43,6 +43,7 @@
 //! | `GET` | `/api/vms/<id>/console` | drained console output, `200 application/octet-stream` (may be empty) |
 //! | `POST` | `/api/vms/<id>/console` | request body is console input, `200 {"written":N}` |
 //! | `GET` | `/api/vms/<id>/console/ws` | WebSocket upgrade for the interactive console |
+//! | `GET` | `/api/vms/<id>/display/ws` | WebSocket upgrade for the graphical display console |
 //!
 //! Every endpoint except `GET /` and `GET /api/health` requires
 //! `Authorization: Bearer <token>`. The token is read from
@@ -83,6 +84,18 @@
 //! `1002`/`1009`, invalid text with `1007`, an unknown VM with `1000`, and
 //! daemon failures or short-write exhaustion with `1011`; the server still
 //! talks only to the daemon and needs no new grant or capability.
+//!
+//! # Display console relay
+//!
+//! `GET /api/vms/<id>/display/ws` upgrades to a WebSocket display session with
+//! the same first-frame token authentication, rate limiter and single-session
+//! policy (`1008` when another display is active for the VM). v1 targets x86
+//! 16/32-bit BIOS guests: text mode (cells via `DISPLAY_INFO`/`DISPLAY_READ`)
+//! then VBE pixels (`DISPLAY_OPEN` shared region + `DISPLAY_SYNC`); Windows,
+//! UEFI/OVMF and absolute/virtio-input pointers are out of scope for v1. One
+//! global display slot is reserved so three console slots remain available.
+//! JSON control messages use the first-frame token in the first data frame
+//! (never the URL), and client input is forwarded through `DISPLAY_INPUT`.
 
 #![no_std]
 
@@ -99,6 +112,8 @@ use s9vm_control::{
 };
 use strate_web_admin::query_param;
 
+pub mod display_proto;
+pub mod rle;
 pub mod ws;
 
 /// Public management dashboard served on `GET /`.
@@ -121,6 +136,7 @@ pub enum Action {
     Destroy(u64),
     ConsoleRead(u64),
     ConsoleWrite(u64),
+    DisplayWs(u64),
 }
 
 /// Why an HTTP method/path pair did not select an action.
@@ -216,6 +232,16 @@ pub fn route(method: &str, path: &str) -> Result<Action, RouteError> {
                 };
             }
             Some(action) => {
+                if action == "display" {
+                    if segments.next() != Some("ws") || segments.next().is_some() {
+                        return Err(RouteError::NotFound);
+                    }
+                    return if method == "GET" {
+                        Ok(Action::DisplayWs(id))
+                    } else {
+                        Err(RouteError::MethodNotAllowed)
+                    };
+                }
                 if segments.next().is_some() {
                     return Err(RouteError::NotFound);
                 }
@@ -501,6 +527,35 @@ mod tests {
             );
         }
         assert_eq!(route("POST", "/api/vms/42/explode"), Err(RouteError::NotFound));
+        assert_eq!(
+            route("GET", "/api/vms/42/display/ws"),
+            Ok(Action::DisplayWs(42))
+        );
+        for method in ["POST", "PUT", "DELETE", "HEAD"] {
+            assert_eq!(
+                route(method, "/api/vms/42/display/ws"),
+                Err(RouteError::MethodNotAllowed),
+                "{method}"
+            );
+        }
+        for bad in [
+            "/api/vms//display/ws",
+            "/api/vms/+1/display/ws",
+            "/api/vms/abc/display/ws",
+            "/api/vms/18446744073709551616/display/ws",
+        ] {
+            assert_eq!(route("GET", bad), Err(RouteError::BadId), "{bad}");
+        }
+        for missing in [
+            "/api/vms/1/display",
+            "/api/vms/1/display/",
+            "/api/vms/1/display/ws/",
+            "/api/vms/1/display/ws/extra",
+            "/api/vms/1/Display/ws",
+            "/api/vms/1/display/ws%20",
+        ] {
+            assert_eq!(route("GET", missing), Err(RouteError::NotFound), "{missing}");
+        }
     }
 
     #[test]

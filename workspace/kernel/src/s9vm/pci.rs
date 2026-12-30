@@ -150,6 +150,10 @@ pub mod virtio_device_type {
     pub const CONSOLE: u8 = 3;
     pub const RNG: u8 = 4;
     pub const BALLOON: u8 = 5;
+    /// virtio-gpu 2D (phase 4 Linux guests; v1 BIOS guests use VBE).
+    pub const GPU: u8 = 16;
+    /// virtio-input (phase 4 Linux guests; v1 BIOS guests use PS/2).
+    pub const INPUT: u8 = 18;
     pub const VSOCK: u8 = 19;
 }
 
@@ -851,6 +855,9 @@ impl VirtioCommonConfig {
             virtio_device_type::RNG => (1, virtio_features::VERSION_1),
             virtio_device_type::BALLOON => (2, virtio_features::VERSION_1),
             virtio_device_type::VSOCK => (2, virtio_features::VERSION_1),
+            virtio_device_type::GPU | virtio_device_type::INPUT => {
+                (2, virtio_features::VERSION_1)
+            }
             _ => return Err(PciError::InvalidValue),
         };
         Ok(Self {
@@ -1680,7 +1687,9 @@ impl VirtioPciDevice {
             virtio_device_type::NET => bytes[..6].copy_from_slice(&NET_MAC),
             virtio_device_type::RNG
             | virtio_device_type::BALLOON
-            | virtio_device_type::VSOCK => {}
+            | virtio_device_type::VSOCK
+            | virtio_device_type::GPU
+            | virtio_device_type::INPUT => {}
             _ => return None,
         }
         let start = offset as usize;

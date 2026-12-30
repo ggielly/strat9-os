@@ -36,7 +36,10 @@
 use alloc::{collections::VecDeque, vec::Vec};
 
 use super::virtio::{
-    apply_status, DeviceFeatures, QueueBudget, QueueMemory, QueueNotify, QueueState, SplitQueue,
+    apply_status, decode_queue_snapshot, decode_snapshot_header, decode_transport,
+    encode_queue_snapshot, encode_snapshot_header, encode_transport, has_snapshot_header, snap_u32,
+    DeviceFeatures, QueueBudget, QueueMemory, QueueNotify, QueueState, SnapshotReader, SplitQueue,
+    TransportState, SNAPSHOT_KIND_NET,
 };
 
 // ---------------------------------------------------------------------------
@@ -113,6 +116,10 @@ pub mod feature_hi {
     pub const VERSION_1: u32 = 1;
 }
 
+/// Feature offer advertised by this device.
+const FEATURE_OFFER: u64 = feature_lo::MAC as u64
+    | feature_lo::STATUS as u64
+    | ((feature_hi::VERSION_1 as u64) << 32);
 /// Receive queue index.
 pub const QUEUE_RX: u32 = 0;
 /// Transmit queue index.
@@ -312,114 +319,67 @@ impl VirtioNet {
         // RX completion raises USED_RING when a driver buffer is serviced.
     }
 
-    /// Serialises link state, counters and buffered frames.
+    /// Serialises transport/queue state, link state, counters and buffered frames.
+    ///
+    /// Layout (little-endian): `S9DV` header, transport/feature block, receive
+    /// and transmit `QueueState`s with split-queue cursors, link flag, sent and
+    /// received counters, output bytes, input frames and output frames.
     pub fn snapshot_state(&self) -> Vec<u8> {
         let mut out = Vec::new();
+        encode_snapshot_header(&mut out, SNAPSHOT_KIND_NET);
+        encode_transport(
+            &mut out,
+            &TransportState {
+                status: self.status,
+                features: self.features,
+                feature_select: self.feature_select,
+                queue_select: self.queue_select,
+                interrupt_status: self.interrupt_status,
+                config_generation: self.config_generation,
+            },
+        );
+        encode_queue_snapshot(&mut out, &self.rx, self.rx_queue.as_ref());
+        encode_queue_snapshot(&mut out, &self.tx, self.tx_queue.as_ref());
         out.push(u8::from(self.link_up));
-        out.extend_from_slice(&self.frames_sent.to_le_bytes());
-        out.extend_from_slice(&self.frames_received.to_le_bytes());
-        out.extend_from_slice(&(self.output.len() as u32).to_le_bytes());
+        snap_u32(&mut out, self.frames_sent);
+        snap_u32(&mut out, self.frames_received);
+        snap_u32(&mut out, self.output.len() as u32);
         out.extend_from_slice(&self.output);
-        out.extend_from_slice(&(self.input.len() as u32).to_le_bytes());
+        snap_u32(&mut out, self.input.len() as u32);
         for frame in &self.input {
-            out.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+            snap_u32(&mut out, frame.len() as u32);
             out.extend_from_slice(frame);
         }
-        out.extend_from_slice(&(self.output_frames.len() as u32).to_le_bytes());
+        snap_u32(&mut out, self.output_frames.len() as u32);
         for frame in &self.output_frames {
-            out.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+            snap_u32(&mut out, frame.len() as u32);
             out.extend_from_slice(frame);
         }
         out
     }
 
     /// Restores the state produced by [`Self::snapshot_state`].
+    ///
+    /// Also accepts the legacy untagged frame blob. Rejects malformed or
+    /// truncated blobs without mutating `self`.
     pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
-        if bytes.len() < 1 + 4 + 4 + 4 {
-            return false;
+        if has_snapshot_header(bytes) {
+            let Some(restored) = decode_net_snapshot(bytes) else {
+                return false;
+            };
+            *self = restored;
+            return true;
         }
-        let link_up = bytes[0] != 0;
-        let frames_sent = u32::from_le_bytes(bytes[1..5].try_into().unwrap_or([0; 4]));
-        let frames_received = u32::from_le_bytes(bytes[5..9].try_into().unwrap_or([0; 4]));
-        let mut cursor = 9usize;
-        let output_len =
-            u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
-        cursor += 4;
-        if output_len > INPUT_BYTE_CAPACITY {
-            return false;
-        }
-        let Some(output_end) = cursor.checked_add(output_len) else {
+        let Some(legacy) = restore_legacy_net(bytes) else {
             return false;
         };
-        if output_end + 4 > bytes.len() {
-            return false;
-        }
-        let output = bytes[cursor..output_end].to_vec();
-        cursor = output_end;
-        let input_count =
-            u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
-        cursor += 4;
-        if input_count > INPUT_CAPACITY {
-            return false;
-        }
-        let mut input = VecDeque::new();
-        let mut input_bytes = 0usize;
-        for _ in 0..input_count {
-            if cursor + 4 > bytes.len() {
-                return false;
-            }
-            let len =
-                u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
-            cursor += 4;
-            let Some(end) = cursor.checked_add(len) else {
-                return false;
-            };
-            if len > MAX_FRAME_SIZE || end > bytes.len() {
-                return false;
-            }
-            input_bytes = input_bytes.saturating_add(len);
-            if input_bytes > INPUT_BYTE_CAPACITY {
-                return false;
-            }
-            input.push_back(bytes[cursor..end].to_vec());
-            cursor = end;
-        }
-        if cursor + 4 > bytes.len() {
-            return false;
-        }
-        let output_count =
-            u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
-        cursor += 4;
-        if output_count > INPUT_CAPACITY {
-            return false;
-        }
-        let mut output_frames = VecDeque::new();
-        for _ in 0..output_count {
-            if cursor + 4 > bytes.len() {
-                return false;
-            }
-            let len =
-                u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
-            cursor += 4;
-            let Some(end) = cursor.checked_add(len) else {
-                return false;
-            };
-            if len > MAX_FRAME_SIZE || end > bytes.len() {
-                return false;
-            }
-            output_frames.push_back(bytes[cursor..end].to_vec());
-            cursor = end;
-        }
-        if cursor != bytes.len() {
-            return false;
-        }
-        self.link_up = link_up;
-        self.frames_sent = frames_sent;
-        self.frames_received = frames_received;
-        self.output = output;
-        self.input = input;
-        self.input_bytes = input_bytes;
-        self.output_frames = output_frames;
+        self.link_up = legacy.link_up;
+        self.frames_sent = legacy.frames_sent;
+        self.frames_received = legacy.frames_received;
+        self.output = legacy.output;
+        self.input = legacy.input;
+        self.input_bytes = legacy.input_bytes;
+        self.output_frames = legacy.output_frames;
         true
     }
 
@@ -857,6 +817,175 @@ fn read_descriptors<M: QueueMemory + ?Sized>(
         read = read.checked_add(count as u32)?;
     }
     (copied == out.len()).then_some(read)
+}
+
+fn decode_net_snapshot(bytes: &[u8]) -> Option<VirtioNet> {
+    let mut reader = SnapshotReader::new(bytes);
+    if !decode_snapshot_header(&mut reader, SNAPSHOT_KIND_NET) {
+        return None;
+    }
+    let transport = decode_transport(&mut reader, FEATURE_OFFER)?;
+    let (rx, rx_queue) = decode_queue_snapshot(&mut reader)?;
+    let (tx, tx_queue) = decode_queue_snapshot(&mut reader)?;
+    let link_up = reader.bool()?;
+    let frames_sent = reader.u32()?;
+    let frames_received = reader.u32()?;
+    let output_len = reader.u32()? as usize;
+    if output_len > OUTPUT_CAPACITY {
+        return None;
+    }
+    let output = reader.take(output_len)?.to_vec();
+    let input_count = reader.u32()? as usize;
+    if input_count > INPUT_CAPACITY {
+        return None;
+    }
+    let mut input = VecDeque::new();
+    let mut input_bytes = 0usize;
+    for _ in 0..input_count {
+        let len = reader.u32()? as usize;
+        if len > MAX_FRAME_SIZE {
+            return None;
+        }
+        let frame = reader.take(len)?;
+        input_bytes = input_bytes.checked_add(len)?;
+        if input_bytes > INPUT_BYTE_CAPACITY || input.try_reserve(1).is_err() {
+            return None;
+        }
+        input.push_back(frame.to_vec());
+    }
+    let output_count = reader.u32()? as usize;
+    if output_count > MAX_OUTPUT_FRAMES {
+        return None;
+    }
+    let mut output_frames = VecDeque::new();
+    let mut framed_bytes = 0usize;
+    for _ in 0..output_count {
+        let len = reader.u32()? as usize;
+        if len > MAX_FRAME_SIZE {
+            return None;
+        }
+        let frame = reader.take(len)?;
+        framed_bytes = framed_bytes.checked_add(len)?;
+        if framed_bytes > output.len() || output_frames.try_reserve(1).is_err() {
+            return None;
+        }
+        output_frames.push_back(frame.to_vec());
+    }
+    if !reader.done() {
+        return None;
+    }
+    Some(VirtioNet {
+        status: transport.status,
+        features: transport.features,
+        feature_select: transport.feature_select,
+        queue_select: transport.queue_select,
+        interrupt_status: transport.interrupt_status,
+        config_generation: transport.config_generation,
+        rx,
+        tx,
+        rx_queue,
+        tx_queue,
+        input,
+        input_bytes,
+        output,
+        output_frames,
+        frames_sent,
+        frames_received,
+        link_up,
+    })
+}
+
+struct LegacyNetState {
+    link_up: bool,
+    frames_sent: u32,
+    frames_received: u32,
+    output: Vec<u8>,
+    input: VecDeque<Vec<u8>>,
+    input_bytes: usize,
+    output_frames: VecDeque<Vec<u8>>,
+}
+
+fn restore_legacy_net(bytes: &[u8]) -> Option<LegacyNetState> {
+    if bytes.len() < 1 + 4 + 4 + 4 {
+        return None;
+    }
+    let link_up = match bytes[0] {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    let frames_sent = u32::from_le_bytes(bytes[1..5].try_into().ok()?);
+    let frames_received = u32::from_le_bytes(bytes[5..9].try_into().ok()?);
+    let mut cursor = 9usize;
+    let output_len = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().ok()?) as usize;
+    cursor += 4;
+    if output_len > INPUT_BYTE_CAPACITY {
+        return None;
+    }
+    let output_end = cursor.checked_add(output_len)?;
+    if output_end + 4 > bytes.len() {
+        return None;
+    }
+    let output = bytes[cursor..output_end].to_vec();
+    cursor = output_end;
+    let input_count = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().ok()?) as usize;
+    cursor += 4;
+    if input_count > INPUT_CAPACITY {
+        return None;
+    }
+    let mut input = VecDeque::new();
+    let mut input_bytes = 0usize;
+    for _ in 0..input_count {
+        if cursor + 4 > bytes.len() {
+            return None;
+        }
+        let len = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().ok()?) as usize;
+        cursor += 4;
+        let end = cursor.checked_add(len)?;
+        if len > MAX_FRAME_SIZE || end > bytes.len() {
+            return None;
+        }
+        input_bytes = input_bytes.saturating_add(len);
+        if input_bytes > INPUT_BYTE_CAPACITY {
+            return None;
+        }
+        input.push_back(bytes[cursor..end].to_vec());
+        cursor = end;
+    }
+    if cursor + 4 > bytes.len() {
+        return None;
+    }
+    let output_count = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().ok()?) as usize;
+    cursor += 4;
+    if output_count > INPUT_CAPACITY {
+        return None;
+    }
+    let mut output_frames = VecDeque::new();
+    for _ in 0..output_count {
+        if cursor + 4 > bytes.len() {
+            return None;
+        }
+        let len = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().ok()?) as usize;
+        cursor += 4;
+        let end = cursor.checked_add(len)?;
+        if len > MAX_FRAME_SIZE || end > bytes.len() {
+            return None;
+        }
+        output_frames.push_back(bytes[cursor..end].to_vec());
+        cursor = end;
+    }
+    if cursor != bytes.len() {
+        return None;
+    }
+    Some(LegacyNetState {
+        link_up,
+        frames_sent,
+        frames_received,
+        output,
+        input,
+        input_bytes,
+        output_frames,
+    })
 }
 
 impl Default for VirtioNet {

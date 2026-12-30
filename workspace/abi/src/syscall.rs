@@ -2374,6 +2374,98 @@ pub const SYS_VMM_IOMMU_PASSTHROUGH: usize = 598;
 /// permit APICv.
 pub const SYS_VMM_SET_APICV_HW: usize = 599;
 
+/// Fetch the guest display console state of a world.
+///
+/// `arg1` = VMM capability handle (read capability required),
+/// `arg2` = pointer to a [`strat9_abi::vmm::VmmDisplayInfo`] filled by the
+/// kernel (mode, format, flags, geometry, cursor, dirty rectangles).
+///
+/// Synchronizes the model from the guest VGA text buffer and BDA cursor
+/// before filling the structure; the rectangles describe changes since the
+/// previous `INFO`. v1 targets x86 16/32-bit BIOS guests (text mode first,
+/// VBE pixels later); Windows/UEFI/OVMF are out of scope for v1. When the
+/// guest framebuffer is not mapped the call succeeds with
+/// `VMM_DISPLAY_MODE_OFF` and no rectangles. Returns 0.
+pub const SYS_VMM_DISPLAY_INFO: usize = 605;
+
+/// Read a rectangle of the guest display.
+///
+/// `arg1` = VMM capability handle (read capability required),
+/// `arg2` = pointer to a [`strat9_abi::vmm::VmmDisplayReadRequest`],
+/// `arg3` = output buffer pointer,
+/// `arg4` = output buffer length in bytes (at most
+/// [`strat9_abi::vmm::VMM_DISPLAY_MAX_READ`]).
+///
+/// Returns the number of bytes copied (bounded by `arg4` and the remaining
+/// rectangle bytes). `request.seq` must match the latest `INFO` sequence,
+/// otherwise the call fails with `EAGAIN` (`Busy` in the kernel) and the
+/// caller refreshes `INFO`. `EINVAL` for an invalid ABI version, reserved
+/// non-zero, or out-of-bounds rectangle/offset; `ENOENT` for an unknown
+/// world.
+pub const SYS_VMM_DISPLAY_READ: usize = 606;
+
+/// Submit input events for a world's guest display.
+///
+/// `arg1` = VMM capability handle (write capability required),
+/// `arg2` = display ABI version (`VMM_DISPLAY_ABI_VERSION`),
+/// `arg3` = pointer to an array of [`strat9_abi::vmm::VmmDisplayInputEvent`],
+/// `arg4` = event count (1..=64).
+///
+/// Events are queued in a bounded per-world queue for the device model to
+/// consume (the guest-injection path is wired in a later phase). Pointer
+/// motion events are coalesced/dropped when the queue is full; `RELEASE_ALL`
+/// is accepted. Returns the number of events stored. `EINVAL` for a bad ABI
+/// version, unknown kind, invalid flags, or a bad buffer.
+pub const SYS_VMM_DISPLAY_INPUT: usize = 607;
+
+/// Begin (or reset) a chunked world disk provisioning transaction.
+///
+/// `arg1` = VMM capability handle (write capability required),
+/// `arg2` = total disk capacity in bytes: non-zero, a multiple of
+/// [`strat9_abi::vmm::VMM_DISK_SECTOR_SIZE`], at most
+/// [`strat9_abi::vmm::VMM_DISK_MAX_CHUNKED_BYTES`].
+///
+/// Resets the world block device to a zero-filled disk of exactly `arg2`
+/// bytes (capacity `arg2`, unlike the grow-only `SYS_VMM_LOAD_DISK`), ready to
+/// be filled by [`SYS_VMM_DISK_WRITE`]. The VM must be stopped; a running
+/// world fails with `EBUSY`. Allocation is fallible (`ENOMEM`) and the old
+/// disk is left intact when the call fails. Returns 0.
+pub const SYS_VMM_DISK_BEGIN: usize = 608;
+
+/// Write one bounded chunk into the world disk opened by `SYS_VMM_DISK_BEGIN`.
+///
+/// `arg1` = VMM capability handle (write capability required),
+/// `arg2` = byte offset into the disk (must be a multiple of
+/// [`strat9_abi::vmm::VMM_DISK_SECTOR_SIZE`]),
+/// `arg3` = user pointer to the chunk bytes,
+/// `arg4` = chunk length in bytes: non-zero, at most
+/// [`strat9_abi::vmm::VMM_DISK_MAX_BYTES`] (16 MiB, the single-`UserSlice`
+/// bound), and `offset + length` must fit inside the current disk capacity.
+///
+/// The VM must be stopped (`EBUSY` otherwise). Returns the number of bytes
+/// written (`arg4`). `EINVAL` for a misaligned offset, empty/oversized chunk
+/// or out-of-range span; `EFAULT` on an unreadable user buffer.
+pub const SYS_VMM_DISK_WRITE: usize = 609;
+
+/// Load a Linux `bzImage` (64-bit x86 boot protocol) into a world.
+///
+/// `arg1` = VMM capability handle (write capability required),
+/// `arg2` = pointer to a [`strat9_abi::vmm::VmmLinuxRequest`],
+/// `arg3` = pointer to a [`strat9_abi::vmm::VmmLinuxInfo`] filled by the
+/// kernel.
+///
+/// The kernel parses and validates the image, plans a 128 MiB guest RAM
+/// layout, maps the low boot objects, the `init_size` kernel window and the
+/// optional 2 MiB-aligned initrd, copies the protected-mode kernel, builds
+/// the zero page (`boot_params`) with its E820 map, the boot GDT, the command
+/// line and the guest identity page tables. Everything is transactional: a
+/// failure unmaps the ranges installed by the call and leaves the world
+/// intact. The world must be stopped (`EBUSY` otherwise). The image is limited
+/// to [`strat9_abi::vmm::VMM_LINUX_IMAGE_MAX`] (16 MiB), the command line to
+/// [`strat9_abi::vmm::VMM_LINUX_CMDLINE_MAX`] and the initrd to
+/// [`strat9_abi::vmm::VMM_LINUX_INITRD_MAX`] (16 MiB). Returns 0.
+pub const SYS_VMM_LOAD_LINUX: usize = 612;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2390,5 +2482,11 @@ mod tests {
         assert_eq!(SYS_VMM_APICV_INFO, 597);
         assert_eq!(SYS_VMM_IOMMU_PASSTHROUGH, 598);
         assert_eq!(SYS_VMM_SET_APICV_HW, 599);
+        assert_eq!(SYS_VMM_DISPLAY_INFO, 605);
+        assert_eq!(SYS_VMM_DISPLAY_READ, 606);
+        assert_eq!(SYS_VMM_DISPLAY_INPUT, 607);
+        assert_eq!(SYS_VMM_DISK_BEGIN, 608);
+        assert_eq!(SYS_VMM_DISK_WRITE, 609);
+        assert_eq!(SYS_VMM_LOAD_LINUX, 612);
     }
 }

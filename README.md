@@ -92,6 +92,7 @@ Tested booting on QEMU, VMware Workstation and a Lenovo ThinkPad X13. See [`HARD
 - [Syscall reference](docs-site/src/syscalls.md)
 - [ABI overview](docs-site/src/abi.md)
 - [Silo system](docs-site/src/silo.md)
+- [Console graphique s9vm (v1, état implémenté)](doc/s9vm-display-console.md)
 
 ## License
 

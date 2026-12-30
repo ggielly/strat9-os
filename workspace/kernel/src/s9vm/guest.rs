@@ -121,6 +121,8 @@ pub const fn unusable_access_rights() -> u32 {
 pub const BOOT_CS_SELECTOR: u16 = 0x10;
 /// Data selector the 64-bit boot protocol requires (`__BOOT_DS`).
 pub const BOOT_DS_SELECTOR: u16 = 0x18;
+/// Guest-physical address of the loader boot GDT (`linuxboot::BOOT_GDT_GPA`).
+pub const BOOT_GDT_GPA: u64 = 0x0000_6000;
 
 /// GDT the loader installs before entering a 64-bit boot-protocol kernel.
 ///
@@ -515,7 +517,18 @@ impl GuestState {
     pub fn from_abi_regs(regs: &strat9_abi::vmm::VmmRegs) -> Self {
         let long_mode = (regs.efer & EFER_LME) != 0 && (regs.cr0 & CR0_PG) != 0;
         let mut state = if long_mode {
-            Self::long_mode_64(regs.rip, regs.rsp, regs.cr3)
+            if regs.flags & strat9_abi::vmm::regs_flags::BOOT_PROTOCOL_64 != 0 {
+                Self::boot_protocol_64(
+                    regs.rip,
+                    regs.rsp,
+                    regs.cr3,
+                    regs.rsi,
+                    BOOT_GDT_GPA,
+                    BOOT_GDT_LIMIT,
+                )
+            } else {
+                Self::long_mode_64(regs.rip, regs.rsp, regs.cr3)
+            }
         } else {
             let mut state = Self::real_mode(regs.rip, regs.rsp);
             // The ABI register block carries no segment descriptors: real-mode

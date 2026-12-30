@@ -37,13 +37,17 @@
 //!   (`0xA0..0xA3`), with a 64-bit offset, or a 32-bit offset under `0x67`;
 //! - `movzx`/`movsx` register from memory (`0x0F 0xB6/0xB7/0xBE/0xBF`);
 //! - `in`/`out` with an immediate port (`0xE4..0xE7`) or `DX` (`0xEC..0xEF`);
-//! - `rdmsr`/`wrmsr` (`0x0F 0x30/0x32`).
+//! - `rdmsr`/`wrmsr` (`0x0F 0x30/0x32`);
+//! - string moves/stores `movs`/`stos` (`0xA4/0xA5/0xAA/0xAB`), with or
+//!   without a `REP`/`REPNE` prefix (`0xF2/0xF3`), returned as
+//!   [`Decoded::String`].
 //!
 //! Prefix handling: `0x66` selects a 16-bit operand, `0x67` selects 32-bit
 //! addressing (the effective address is zero-extended), segment prefixes are
-//! consumed and ignored, and `LOCK`/`REP`/`REPNE` are rejected with
-//! [`DecodeError::Unsupported`] because none of the supported forms uses them.
-//! `REX.W/R/X/B` is honoured where architectural.
+//! consumed and ignored, `LOCK` is rejected with [`DecodeError::Unsupported`],
+//! and `REP`/`REPNE` are accepted only on string instructions (any other
+//! supported opcode carrying a repeat prefix is still rejected as
+//! unsupported). `REX.W/R/X/B` is honoured where architectural.
 //!
 //! ModRM addressing supports `mod = 00/01/10`, SIB with scale/base/index,
 //! absolute `disp32` (SIB base 5 or `rm = 5` in 32-bit addressing),
@@ -159,6 +163,9 @@ pub struct Cr8Access {
 /// without that prefix targets CR0..CR7 and is reported as unsupported.
 pub fn decode_cr8(bytes: &[u8], rip: u64) -> Option<Cr8Access> {
     let prefixes = parse_prefixes(bytes).ok()?;
+    if prefixes.repeat.is_some() {
+        return None;
+    }
     let rex = prefixes.rex;
     let mut index = prefixes.opcode_index;
     if *bytes.get(index)? != 0x0F {
@@ -185,6 +192,34 @@ pub fn decode_cr8(bytes: &[u8], rip: u64) -> Option<Cr8Access> {
         register,
         next_rip: rip.wrapping_add(index as u64),
     })
+}
+
+/// String instruction kind (`movs`/`stos`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StringOp {
+    /// `MOVS` (`0xA4` byte, `0xA5` word/dword/qword): string move.
+    Movs,
+    /// `STOS` (`0xAA` byte, `0xAB` word/dword/qword): store string.
+    Stos,
+}
+
+/// A string memory instruction decoded from an instruction.
+///
+/// `movs` reads `[rSI]` and writes `[rDI]` (segment overrides ignored); `stos`
+/// writes `[rDI]`. `REP`/`REPNE` both set [`Self::repeat`]: for `movs`/`stos`
+/// hardware treats `F2` and `F3` identically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StringAccess {
+    /// `movs` or `stos`.
+    pub op: StringOp,
+    /// Element size in bytes: 1, 2, 4 or 8.
+    pub size: u8,
+    /// True when a `REP`/`REPNE` prefix (`0xF2`/`0xF3`) was present.
+    pub repeat: bool,
+    /// True when `0x67` selected 32-bit addressing.
+    pub address_size_override: bool,
+    /// Value of RIP after the instruction.
+    pub next_rip: u64,
 }
 
 /// A register-only move decoded from an instruction.
@@ -214,6 +249,7 @@ pub enum Decoded {
     Port(PortAccess),
     Msr(MsrAccess),
     Register(RegisterAccess),
+    String(StringAccess),
 }
 
 impl Decoded {
@@ -224,6 +260,7 @@ impl Decoded {
             Decoded::Port(access) => access.next_rip,
             Decoded::Msr(access) => access.next_rip,
             Decoded::Register(access) => access.next_rip,
+            Decoded::String(access) => access.next_rip,
         }
     }
 
@@ -239,6 +276,8 @@ struct Prefixes {
     operand_size_override: bool,
     /// `0x67`: 32-bit addressing in 64-bit mode.
     address_size_override: bool,
+    /// Last `REP`/`REPNE` prefix byte (`0xF2`/`0xF3`), if any.
+    repeat: Option<u8>,
     /// Last `REX` byte, or zero when absent.
     rex: u8,
     /// Index of the first opcode byte.
@@ -247,12 +286,14 @@ struct Prefixes {
 
 /// Parses legacy and `REX` prefixes.
 ///
-/// Segment prefixes are ignored (the emulation only needs the linear address),
-/// while `LOCK`/`REP`/`REPNE` are rejected: no supported form uses them.
+/// Segment prefixes are ignored (the emulation only needs the linear address).
+/// `LOCK` is rejected; `REP`/`REPNE` are recorded and the opcode decides
+/// whether they are legal (only string instructions accept them).
 fn parse_prefixes(bytes: &[u8]) -> Result<Prefixes, DecodeError> {
     let mut index = 0usize;
     let mut operand_size_override = false;
     let mut address_size_override = false;
+    let mut repeat = None;
     let mut rex = 0u8;
 
     loop {
@@ -269,11 +310,16 @@ fn parse_prefixes(bytes: &[u8]) -> Result<Prefixes, DecodeError> {
                 // Segment override: consumed and ignored.
                 index += 1;
             }
-            Some(0xF0 | 0xF2 | 0xF3) => return Err(DecodeError::Unsupported),
+            Some(repeat_byte @ (0xF2 | 0xF3)) => {
+                repeat = Some(repeat_byte);
+                index += 1;
+            }
+            Some(0xF0) => return Err(DecodeError::Unsupported),
             Some(0x40..=0x4F) => {
+                // Accept legacy prefixes after REX too (e.g. `48 F3 A5`), as
+                // QEMU's decoder does; the last REX wins.
                 rex = bytes[index];
                 index += 1;
-                break;
             }
             Some(_) => break,
             None => return Err(DecodeError::Truncated),
@@ -283,6 +329,7 @@ fn parse_prefixes(bytes: &[u8]) -> Result<Prefixes, DecodeError> {
     Ok(Prefixes {
         operand_size_override,
         address_size_override,
+        repeat,
         rex,
         opcode_index: index,
     })
@@ -355,7 +402,33 @@ where
     let opcode = *bytes.get(index).ok_or(DecodeError::Truncated)?;
     index += 1;
 
+    // A repeat prefix is only legal on the string instructions below.
+    if prefixes.repeat.is_some() && !matches!(opcode, 0xA4 | 0xA5 | 0xAA | 0xAB) {
+        return Err(DecodeError::Unsupported);
+    }
+
     match opcode {
+        // movs (A4 byte, A5 word/dword/qword) and stos (AA byte, AB
+        // word/dword/qword): no ModRM, no immediate.
+        0xA4 | 0xA5 | 0xAA | 0xAB => {
+            let op = if matches!(opcode, 0xA4 | 0xA5) {
+                StringOp::Movs
+            } else {
+                StringOp::Stos
+            };
+            let size = if matches!(opcode, 0xA4 | 0xAA) {
+                1
+            } else {
+                operand_size(false, rex, prefixes.operand_size_override, default_16bit)
+            };
+            Ok(Decoded::String(StringAccess {
+                op,
+                size,
+                repeat: prefixes.repeat.is_some(),
+                address_size_override: prefixes.address_size_override,
+                next_rip: rip.wrapping_add(index as u64),
+            }))
+        }
         // mov r, r/m  (0x8A byte, 0x8B word/dword/qword)
         0x8A | 0x8B => {
             let size = operand_size(
@@ -1060,6 +1133,13 @@ impl Decoded {
                 access.register,
                 access.size,
                 access.value,
+                access.next_rip
+            ),
+            Decoded::String(access) => alloc::format!(
+                "string {} size={} repeat={} next={:#x}",
+                if access.op == StringOp::Movs { "movs" } else { "stos" },
+                access.size,
+                access.repeat,
                 access.next_rip
             ),
         }

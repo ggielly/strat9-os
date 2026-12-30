@@ -516,3 +516,155 @@ fn transmit_rejects_an_oversized_descriptor_without_allocating_it() {
     assert_eq!(used_entry(&memory, 0), (0, 0));
     assert_eq!(memory.read_u16(USED + 2), Some(1));
 }
+
+const SNAP_RX_DESC: u64 = 0x1000;
+const SNAP_RX_AVAIL: u64 = 0x2000;
+const SNAP_RX_USED: u64 = 0x2400;
+const SNAP_RX_BUF: u64 = 0x4000;
+const SNAP_TX_DESC: u64 = 0x5000;
+const SNAP_TX_AVAIL: u64 = 0x5800;
+const SNAP_TX_USED: u64 = 0x5A00;
+const SNAP_TX_BUF: u64 = 0x6800;
+
+fn setup_at(
+    memory: &mut Memory,
+    device: &mut VirtioConsole,
+    queue: u32,
+    desc: u64,
+    avail: u64,
+    used: u64,
+) {
+    device.write(reg::QUEUE_SEL, queue, memory);
+    device.write(reg::QUEUE_NUM, u32::from(QUEUE_SIZE), memory);
+    device.write(reg::QUEUE_DESC_LOW, desc as u32, memory);
+    device.write(reg::QUEUE_DESC_HIGH, 0, memory);
+    device.write(reg::QUEUE_AVAIL_LOW, avail as u32, memory);
+    device.write(reg::QUEUE_AVAIL_HIGH, 0, memory);
+    device.write(reg::QUEUE_USED_LOW, used as u32, memory);
+    device.write(reg::QUEUE_USED_HIGH, 0, memory);
+    device.write(reg::QUEUE_READY, 1, memory);
+}
+
+#[test]
+fn console_snapshot_restores_transport_queues_and_cursors() {
+    let mut memory = Memory::new();
+    let mut device = VirtioConsole::new();
+    setup_at(
+        &mut memory,
+        &mut device,
+        virtio_console::QUEUE_RX,
+        SNAP_RX_DESC,
+        SNAP_RX_AVAIL,
+        SNAP_RX_USED,
+    );
+    setup_at(
+        &mut memory,
+        &mut device,
+        virtio_console::QUEUE_TX,
+        SNAP_TX_DESC,
+        SNAP_TX_AVAIL,
+        SNAP_TX_USED,
+    );
+    let low = device.read(reg::DEVICE_FEATURES);
+    device.write(reg::DEVICE_FEATURES_SEL, 1, &mut memory);
+    let high = device.read(reg::DEVICE_FEATURES);
+    device.write(reg::DRIVER_FEATURES_SEL, 0, &mut memory);
+    device.write(reg::DRIVER_FEATURES, low, &mut memory);
+    device.write(reg::DRIVER_FEATURES_SEL, 1, &mut memory);
+    device.write(reg::DRIVER_FEATURES, high, &mut memory);
+    device.write(
+        reg::STATUS,
+        status::ACKNOWLEDGE | status::DRIVER | status::FEATURES_OK | status::DRIVER_OK,
+        &mut memory,
+    );
+
+    // Consume one RX buffer so the receive queue cursors advance.
+    memory.write_bytes(
+        SNAP_RX_DESC,
+        &Descriptor {
+            addr: SNAP_RX_BUF,
+            len: 16,
+            flags: DESC_F_WRITE,
+            next: 0,
+        }
+        .encode(),
+    );
+    memory.write_u16(SNAP_RX_AVAIL + 4, 0);
+    memory.write_u16(SNAP_RX_AVAIL + 2, 1);
+    device.push_input(b"hello");
+    device.write(reg::QUEUE_NOTIFY, virtio_console::QUEUE_RX, &mut memory);
+    assert_eq!(device.pending_input(), 0);
+    assert_eq!(memory.read_bytes(SNAP_RX_BUF, 5), b"hello");
+    assert_eq!(memory.read_u16(SNAP_RX_USED + 2), Some(1));
+
+    // Publish a TX chain without notifying: it must survive the snapshot.
+    memory.write_bytes(SNAP_TX_BUF, b"tx");
+    memory.write_bytes(
+        SNAP_TX_DESC,
+        &Descriptor {
+            addr: SNAP_TX_BUF,
+            len: 2,
+            flags: 0,
+            next: 0,
+        }
+        .encode(),
+    );
+    memory.write_u16(SNAP_TX_AVAIL + 4, 0);
+    memory.write_u16(SNAP_TX_AVAIL + 2, 1);
+
+    let snapshot = device.snapshot_state();
+    let mut restored = VirtioConsole::new();
+    assert!(restored.restore_state(&snapshot));
+    assert_eq!(restored.snapshot_state(), snapshot);
+    assert_eq!(restored.status(), device.status());
+    assert_eq!(restored.driver_features(), device.driver_features());
+    assert_eq!(restored.negotiated_features(), device.negotiated_features());
+    assert_eq!(restored.interrupt_status(), device.interrupt_status());
+    assert!(restored.rx_ready());
+    assert!(restored.tx_ready());
+
+    // Completed RX entries must not replay, and new input stays pending.
+    restored.push_input(b"world");
+    restored.write(reg::QUEUE_NOTIFY, virtio_console::QUEUE_RX, &mut memory);
+    assert_eq!(restored.pending_input(), 5);
+    assert_eq!(memory.read_u16(SNAP_RX_USED + 2), Some(1));
+    assert_eq!(memory.read_bytes(SNAP_RX_BUF, 5), b"hello");
+
+    // The unconsumed TX chain is delivered exactly once.
+    restored.write(reg::QUEUE_NOTIFY, virtio_console::QUEUE_TX, &mut memory);
+    assert_eq!(restored.output(), b"tx");
+    let used_tx = memory.read_u16(SNAP_TX_USED + 2);
+    restored.write(reg::QUEUE_NOTIFY, virtio_console::QUEUE_TX, &mut memory);
+    assert_eq!(restored.output(), b"tx");
+    assert_eq!(memory.read_u16(SNAP_TX_USED + 2), used_tx);
+}
+
+#[test]
+fn console_snapshot_rejects_forged_blobs_without_mutating() {
+    let mut memory = Memory::new();
+    let mut device = ready_device(&mut memory);
+    let snapshot = device.snapshot_state();
+    assert!(snapshot.starts_with(b"S9DV"));
+    let before = device.snapshot_state();
+
+    let mut forged = snapshot.clone();
+    forged[0] = b'X';
+    assert!(!device.restore_state(&forged));
+    assert!(!device.restore_state(&snapshot[..snapshot.len() - 1]));
+    assert!(!device.restore_state(&[]));
+
+    // Invalid receive queue num (3 is not a power of two).
+    let mut bad_num = snapshot.clone();
+    let rx_num = 6 + 44;
+    bad_num[rx_num..rx_num + 2].copy_from_slice(&3u16.to_le_bytes());
+    assert!(!device.restore_state(&bad_num));
+
+    // Incoherent cursors: last_used ahead of last_avail by more than size.
+    let mut bad_cursors = snapshot.clone();
+    let rx_cursors = 6 + 44 + 2 + 8 + 8 + 8 + 1;
+    bad_cursors[rx_cursors..rx_cursors + 2].copy_from_slice(&0u16.to_le_bytes());
+    bad_cursors[rx_cursors + 2..rx_cursors + 4].copy_from_slice(&1u16.to_le_bytes());
+    assert!(!device.restore_state(&bad_cursors));
+
+    assert_eq!(device.snapshot_state(), before);
+}

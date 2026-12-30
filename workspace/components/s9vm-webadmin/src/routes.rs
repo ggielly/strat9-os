@@ -130,6 +130,16 @@ pub(crate) fn daemon_request(request: ControlRequest<'_>) -> Result<ControlRespo
     }
 }
 
+/// Sends a raw control frame to the daemon and returns its full reply payload.
+///
+/// Used by the display relay for the display opcodes not yet exposed by the
+/// `s9vm-control` crate. Bounded by the same 2 s IPC timeout as
+/// [`daemon_request`].
+pub(crate) fn daemon_call_raw(payload: &[u8]) -> Option<Vec<u8>> {
+    let reply = net::ipc_call_path(DAEMON_PATH, DAEMON_MSG_TYPE, payload)?;
+    Some(reply.payload.to_vec())
+}
+
 fn json_vms(list: &VmList) -> String {
     let mut out = String::from(r#"{"vms":["#);
     for (i, entry) in list.entries().iter().enumerate() {
@@ -233,6 +243,9 @@ fn dispatch(method: &str, path: &str, query: &str, body: &[u8]) -> Reply {
             Ok(_) => Reply::api_error(ApiError::BadGateway),
             Err(error) => Reply::api_error(error),
         },
+        Action::DisplayWs(_) => {
+            Reply::error(StatusCode::new(426), "websocket upgrade required")
+        }
         Action::ConsoleWrite(id) => match daemon_request(ControlRequest::ConsoleWrite {
             id,
             bytes: body,

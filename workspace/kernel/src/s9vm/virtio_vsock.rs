@@ -32,8 +32,10 @@
 use alloc::{collections::VecDeque, vec::Vec};
 
 use super::virtio::{
-    apply_status, DeviceFeatures, QueueBudget, QueueMemory, QueueNotify, QueueState, SplitQueue,
-    MAX_HEADS_PER_NOTIFY,
+    apply_status, decode_queue_snapshot, decode_snapshot_header, decode_transport,
+    encode_queue_snapshot, encode_snapshot_header, encode_transport, has_snapshot_header, snap_u32,
+    DeviceFeatures, QueueBudget, QueueMemory, QueueNotify, QueueState, SnapshotReader, SplitQueue,
+    TransportState, MAX_HEADS_PER_NOTIFY, SNAPSHOT_KIND_VSOCK,
 };
 
 /// Transport signature.
@@ -50,6 +52,8 @@ pub const QUEUE_NUM_MAX: u16 = 256;
 pub const QUEUE_RX: u32 = 0;
 /// TX queue index (guest to host).
 pub const QUEUE_TX: u32 = 1;
+/// Feature offer advertised by this device.
+const FEATURE_OFFER: u64 = (feature_hi::VERSION_1 as u64) << 32;
 /// Size of the `virtio_vsock_hdr` prefix.
 pub const HEADER_SIZE: usize = 44;
 /// Maximum payload accepted in one packet.
@@ -254,55 +258,55 @@ impl VirtioVsock {
         self.responses
     }
 
-    /// Serialises counters and pending RX packets.
+    /// Serialises transport/queue state, counters and pending RX packets.
+    ///
+    /// Layout (little-endian): `S9DV` header, transport/feature block, receive
+    /// and transmit `QueueState`s with split-queue cursors, request/response
+    /// counters, pending packet count and length-prefixed packets.
     pub fn snapshot_state(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(&self.requests.to_le_bytes());
-        out.extend_from_slice(&self.responses.to_le_bytes());
-        out.extend_from_slice(&(self.pending_rx.len() as u32).to_le_bytes());
+        encode_snapshot_header(&mut out, SNAPSHOT_KIND_VSOCK);
+        encode_transport(
+            &mut out,
+            &TransportState {
+                status: self.status,
+                features: self.features,
+                feature_select: self.feature_select,
+                queue_select: self.queue_select,
+                interrupt_status: self.interrupt_status,
+                config_generation: self.config_generation,
+            },
+        );
+        encode_queue_snapshot(&mut out, &self.rx, self.rx_view.as_ref());
+        encode_queue_snapshot(&mut out, &self.tx, self.tx_view.as_ref());
+        snap_u32(&mut out, self.requests);
+        snap_u32(&mut out, self.responses);
+        snap_u32(&mut out, self.pending_rx.len() as u32);
         for packet in &self.pending_rx {
-            out.extend_from_slice(&(packet.len() as u32).to_le_bytes());
+            snap_u32(&mut out, packet.len() as u32);
             out.extend_from_slice(packet);
         }
         out
     }
 
     /// Restores the state produced by [`Self::snapshot_state`].
+    ///
+    /// Also accepts the legacy untagged packet blob. Rejects malformed or
+    /// truncated blobs without mutating `self`.
     pub fn restore_state(&mut self, bytes: &[u8]) -> bool {
-        if bytes.len() < 12 {
-            return false;
-        }
-        let requests = u32::from_le_bytes(bytes[0..4].try_into().unwrap_or([0; 4]));
-        let responses = u32::from_le_bytes(bytes[4..8].try_into().unwrap_or([0; 4]));
-        let count =
-            u32::from_le_bytes(bytes[8..12].try_into().unwrap_or([0; 4])) as usize;
-        if count > MAX_PENDING_RX {
-            return false;
-        }
-        let mut cursor = 12usize;
-        let mut pending = VecDeque::new();
-        for _ in 0..count {
-            if cursor + 4 > bytes.len() {
-                return false;
-            }
-            let len =
-                u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap_or([0; 4])) as usize;
-            cursor += 4;
-            let Some(end) = cursor.checked_add(len) else {
+        if has_snapshot_header(bytes) {
+            let Some(restored) = decode_vsock_snapshot(bytes) else {
                 return false;
             };
-            if len > HEADER_SIZE + MAX_PAYLOAD || end > bytes.len() {
-                return false;
-            }
-            pending.push_back(bytes[cursor..end].to_vec());
-            cursor = end;
+            *self = restored;
+            return true;
         }
-        if cursor != bytes.len() {
+        let Some((requests, responses, pending_rx)) = restore_legacy_vsock(bytes) else {
             return false;
-        }
+        };
         self.requests = requests;
         self.responses = responses;
-        self.pending_rx = pending;
+        self.pending_rx = pending_rx;
         true
     }
 
@@ -574,6 +578,81 @@ impl VirtioVsock {
         self.rx_view = Some(queue);
         delivered
     }
+}
+
+fn decode_vsock_snapshot(bytes: &[u8]) -> Option<VirtioVsock> {
+    let mut reader = SnapshotReader::new(bytes);
+    if !decode_snapshot_header(&mut reader, SNAPSHOT_KIND_VSOCK) {
+        return None;
+    }
+    let transport = decode_transport(&mut reader, FEATURE_OFFER)?;
+    let (rx, rx_view) = decode_queue_snapshot(&mut reader)?;
+    let (tx, tx_view) = decode_queue_snapshot(&mut reader)?;
+    let requests = reader.u32()?;
+    let responses = reader.u32()?;
+    let count = reader.u32()? as usize;
+    if count > MAX_PENDING_RX {
+        return None;
+    }
+    let mut pending_rx = VecDeque::new();
+    for _ in 0..count {
+        let len = reader.u32()? as usize;
+        if !(HEADER_SIZE..=HEADER_SIZE + MAX_PAYLOAD).contains(&len)
+            || pending_rx.try_reserve(1).is_err()
+        {
+            return None;
+        }
+        pending_rx.push_back(reader.take(len)?.to_vec());
+    }
+    if !reader.done() {
+        return None;
+    }
+    Some(VirtioVsock {
+        status: transport.status,
+        features: transport.features,
+        feature_select: transport.feature_select,
+        queue_select: transport.queue_select,
+        interrupt_status: transport.interrupt_status,
+        config_generation: transport.config_generation,
+        rx,
+        tx,
+        rx_view,
+        tx_view,
+        pending_rx,
+        requests,
+        responses,
+    })
+}
+
+fn restore_legacy_vsock(bytes: &[u8]) -> Option<(u32, u32, VecDeque<alloc::vec::Vec<u8>>)> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    let requests = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
+    let responses = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    let count = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
+    if count > MAX_PENDING_RX {
+        return None;
+    }
+    let mut cursor = 12usize;
+    let mut pending = VecDeque::new();
+    for _ in 0..count {
+        if cursor + 4 > bytes.len() {
+            return None;
+        }
+        let len = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().ok()?) as usize;
+        cursor += 4;
+        let end = cursor.checked_add(len)?;
+        if len > HEADER_SIZE + MAX_PAYLOAD || end > bytes.len() {
+            return None;
+        }
+        pending.push_back(bytes[cursor..end].to_vec());
+        cursor = end;
+    }
+    if cursor != bytes.len() {
+        return None;
+    }
+    Some((requests, responses, pending))
 }
 
 impl Default for VirtioVsock {

@@ -50,6 +50,7 @@ use crate::{
         apicv::{Apicv, PostOutcome},
         backend::{HwVcpu, VcpuOps},
         caps::HwCaps,
+        display::{self, DisplayModel},
         emulate::{interrupt_action, interrupt_deliverable, InterruptAction},
         exit::{self, ExitClass},
         exitqueue::{run_request_available, take_run_result, ExitQueue},
@@ -66,14 +67,21 @@ use crate::{
         },
         system::{cr8_to_tpr, decode_cr8_access, tpr_to_cr8, Cr8Access},
         timing::{ExitLatencyHistogram, WorldTiming, EXIT_LATENCY_BUCKETS},
+        vbe::{LfbConfig, PixelFormat, LFB_BASE, MAX_LFB_BYTES},
         vcpu::{ExitInfo, SecondLevelMemory, VcpuError},
+        vga::Vga,
         virtio_blk::VirtioBlk,
+        virtio_input as vi,
     },
     sync::{SpinLock, SpinLockGuard, WaitQueue},
 };
 use strat9_abi::vmm::{
-    exit_kind, VmmExitEvent, VmmRegs, VMM_DISK_DEFAULT_BYTES, VMM_DISK_MAX_BYTES,
-    VMM_DISK_SECTOR_SIZE, VMM_IOMMU_MAX_MAP_BYTES,
+    exit_kind, VmmDisplayInfo, VmmDisplayInputEvent, VmmDisplayReadRequest, VmmExitEvent, VmmRegs,
+    VMM_DISPLAY_FLAG_ABSOLUTE,
+    VMM_DISPLAY_ABI_VERSION, VMM_DISPLAY_INPUT_KEY, VMM_DISPLAY_INPUT_POINTER,
+    VMM_DISPLAY_INPUT_RELEASE_ALL, VMM_DISPLAY_MAX_READ, VMM_DISPLAY_MODE_PIXELS,
+    VMM_DISPLAY_MODE_TEXT, VMM_DISK_DEFAULT_BYTES, VMM_DISK_MAX_BYTES,
+    VMM_DISK_MAX_CHUNKED_BYTES, VMM_DISK_SECTOR_SIZE, VMM_IOMMU_MAX_MAP_BYTES,
 };
 
 /// Maximum number of simultaneous worlds (safety bound).
@@ -102,6 +110,18 @@ const RFLAGS_IF: u64 = 1 << 9;
 pub const MAX_CONSOLE_PENDING: usize = 64 * 1024;
 /// Maximum bytes of console output kept for the user side.
 pub const MAX_CONSOLE_OUTPUT: usize = 64 * 1024;
+/// Maximum pending display input events per world.
+pub const MAX_DISPLAY_INPUT_QUEUE: usize = 64;
+/// VGA text framebuffer base (guest physical).
+const VGA_TEXT_GPA: u64 = 0xB8000;
+/// VGA text grid geometry synchronized in phase 1 (80×25 cells).
+const VGA_TEXT_COLS: u32 = 80;
+const VGA_TEXT_ROWS: u32 = 25;
+/// VGA mode 13h geometry (320×200, 8 bpp, linear).
+const VGA_MODE13H_WIDTH: u16 = 320;
+const VGA_MODE13H_HEIGHT: u16 = 200;
+/// BIOS data area cursor word (low byte = column, high byte = row).
+const BDA_CURSOR_GPA: u64 = 0x450;
 /// Maximum frames queued for the guest network device.
 pub const MAX_PENDING_FRAMES: usize = 64;
 /// Maximum size of one injected network frame.
@@ -639,6 +659,14 @@ struct WorldRuntime {
     pending_frames: Vec<Vec<u8>>,
     network_output: Vec<Vec<u8>>,
     network_output_bytes: usize,
+    /// Text-mode display shadow and dirty-rectangle model.
+    display: DisplayModel,
+    /// Bounded host input events waiting for the device model.
+    display_input: Vec<VmmDisplayInputEvent>,
+    /// Key codes currently pressed by the display console (for RELEASE_ALL).
+    display_pressed: Vec<u16>,
+    /// Pointer button mask last injected (bits 0/1/2 = left/right/middle).
+    display_buttons: u8,
     /// Waiters blocked in `SYS_VMM_IRQ_WAIT` on this world's exit queue.
     exit_wait: Arc<WaitQueue>,
 }
@@ -658,6 +686,10 @@ impl WorldRuntime {
             pending_frames: Vec::new(),
             network_output: Vec::new(),
             network_output_bytes: 0,
+            display: DisplayModel::new_text(VGA_TEXT_COLS, VGA_TEXT_ROWS),
+            display_input: Vec::new(),
+            display_pressed: Vec::new(),
+            display_buttons: 0,
             exit_wait: Arc::new(WaitQueue::new()),
         }
     }
@@ -1332,6 +1364,34 @@ pub fn map_memory(
     })
 }
 
+/// Maps the fixed VBE linear framebuffer window (`vbe::LFB_BASE`,
+/// `vbe::MAX_LFB_BYTES`) into a world's guest memory as read/write.
+///
+/// The mapping is idempotent: when `LFB_BASE` already translates, nothing is
+/// allocated and `Ok(())` is returned. It refuses with `VmError::Busy` while
+/// the world is running (`active_runs != 0`) or another mutation owns memory.
+///
+/// The boot/daemon path (phase 0) must call this before `START` so a BIOS/VBE
+/// guest can program and draw into the fixed LFB; this function does not
+/// change any ABI.
+pub fn map_display_lfb(world_id: u64) -> Result<(), VmError> {
+    let caps = crate::s9vm::detect().unwrap_or_default();
+    with_world_memory(world_id, &caps, |memory| {
+        if memory.translate(LFB_BASE as u64).is_some() {
+            return Ok(());
+        }
+        memory
+            .map(
+                &caps,
+                LFB_BASE as u64,
+                MAX_LFB_BYTES as u64,
+                0x3,
+                0,
+            )
+            .map(|_| ())
+    })
+}
+
 /// Maps a GPA range as an alias of an existing range in a world.
 ///
 /// Frames are shared with the source range: no allocation and no extra free.
@@ -1489,6 +1549,55 @@ pub fn load_image(
         entry
     );
     Ok(loaded)
+}
+
+/// Loads a Linux `bzImage` (64-bit boot protocol) into a world.
+///
+/// Parses and plans the image, maps the low boot objects, the `init_size`
+/// kernel window and the optional initrd, copies the protected-mode kernel
+/// and the boot objects, builds the `boot_params` zero page and the guest
+/// identity page tables. The whole operation runs under one exclusive memory
+/// transaction: any failure unmaps the ranges installed by this call and
+/// leaves the world intact.
+pub fn load_linux_boot(
+    world_id: u64,
+    caps: &HwCaps,
+    image_bytes: &[u8],
+    cmdline: &[u8],
+    initrd: Option<&[u8]>,
+) -> Result<crate::s9vm::linuxload::LinuxLoadInfo, VmError> {
+    let rsdp = {
+        let worlds = WORLDS.lock();
+        worlds
+            .get(&world_id)
+            .map(|world| world.acpi_base)
+            .unwrap_or(0)
+    };
+    let info = with_world_memory(world_id, caps, |memory| {
+        crate::s9vm::linuxload::load_linux_into_world(
+            memory,
+            caps,
+            image_bytes,
+            cmdline,
+            initrd,
+            rsdp,
+        )
+    })?;
+    log::info!(
+        "[s9vm] linux loaded: entry={:#x} base={:#x} end={:#x} boot_params={:#x} \
+         gdt={:#x} stack={:#x} cr3={:#x} initrd={:#x} span={:#x}..{:#x}",
+        info.entry,
+        info.kernel_base,
+        info.kernel_end,
+        info.boot_params_gpa,
+        info.gdt_gpa,
+        info.stack_top,
+        info.cr3,
+        info.initrd_gpa,
+        info.span_min,
+        info.span_max
+    );
+    Ok(info)
 }
 
 fn rollback_load_mappings(memory: &mut WorldMemory, mapped: &[(u64, u64)]) {
@@ -2838,6 +2947,150 @@ fn deliver_guest_ipi(world_id: u64, source_vcpu: u64, icr_low: u32, icr_high: u3
     }
 }
 
+fn clamp_i8(value: i32) -> i8 {
+    if value > i8::MAX as i32 {
+        i8::MAX
+    } else if value < i8::MIN as i32 {
+        i8::MIN
+    } else {
+        value as i8
+    }
+}
+
+/// Injects one key transition (set-1 scancode, `down` make/break) into the
+/// virtio keyboard when its driver is ready, else into the PS/2 controller.
+fn emit_display_key(machine: &mut Machine, raw: u16, down: bool) -> bool {
+    let devices = machine.devices_mut();
+    if devices.virtio_keyboard.ready() {
+        let Some(key) = display::scancode_to_linux_key(raw) else {
+            return false;
+        };
+        devices
+            .virtio_keyboard
+            .push_event(vi::EV_KEY, key, if down { 1 } else { 0 });
+        devices.virtio_keyboard.push_event(vi::EV_SYN, 0, 0);
+        return true;
+    }
+    let scan = (raw & 0xFF) as u8;
+    if scan == 0 {
+        return false;
+    }
+    // Webadmin sends un-prefixed arrow make codes (0x48/0x50/0x4B/0x4D);
+    // only emit an E0 prefix when the caller supplied one.
+    if ((raw >> 8) & 0xFF) == 0xE0 {
+        devices.keyboard.push_scancode(0xE0);
+    }
+    devices
+        .keyboard
+        .push_scancode(if down { scan } else { scan | 0x80 });
+    true
+}
+
+/// Applies one queued display input event to the guest device model.
+///
+/// Scope: v1 x86 BIOS guests use PS/2 (8042) relative mouse and, when a Linux
+/// guest binds virtio-input, the virtio keyboard/tablet. Absolute pointer
+/// motion without a ready virtio tablet is ignored (dx/dy = 0, documented)
+/// while its buttons still go to the PS/2 mouse. The wheel delta is ignored.
+/// VGA planar/mode 13h and Linux absolute-pointer phases are out of this
+/// batch (see display.rs).
+fn apply_display_event(
+    machine: &mut Machine,
+    pressed: &mut Vec<u16>,
+    buttons: &mut u8,
+    event: VmmDisplayInputEvent,
+) {
+    match event.kind {
+        VMM_DISPLAY_INPUT_KEY => {
+            let down = event.flags & 0x01 != 0;
+            let raw = event.code;
+            if down {
+                if emit_display_key(machine, raw, true) {
+                    let _ = display::pressed_insert(pressed, raw, 64);
+                }
+            } else {
+                let _ = emit_display_key(machine, raw, false);
+                display::pressed_remove(pressed, raw);
+            }
+        }
+        VMM_DISPLAY_INPUT_POINTER => {
+            let absolute = event.flags & 0x01 != 0;
+            let new_buttons = display::pointer_button_bits(event.flags);
+            if absolute && machine.devices().virtio_tablet.ready() {
+                let devices = machine.devices_mut();
+                let ax = display::pointer_to_absolute_axis(event.x) as i32;
+                let ay = display::pointer_to_absolute_axis(event.y) as i32;
+                devices.virtio_tablet.push_event(vi::EV_ABS, vi::ABS_X, ax);
+                devices.virtio_tablet.push_event(vi::EV_ABS, vi::ABS_Y, ay);
+                let changed = *buttons ^ new_buttons;
+                if changed & 0x01 != 0 {
+                    devices.virtio_tablet.push_event(
+                        vi::EV_KEY,
+                        vi::BTN_LEFT,
+                        if new_buttons & 0x01 != 0 { 1 } else { 0 },
+                    );
+                }
+                if changed & 0x02 != 0 {
+                    devices.virtio_tablet.push_event(
+                        vi::EV_KEY,
+                        vi::BTN_RIGHT,
+                        if new_buttons & 0x02 != 0 { 1 } else { 0 },
+                    );
+                }
+                if changed & 0x04 != 0 {
+                    devices.virtio_tablet.push_event(
+                        vi::EV_KEY,
+                        vi::BTN_MIDDLE,
+                        if new_buttons & 0x04 != 0 { 1 } else { 0 },
+                    );
+                }
+                devices.virtio_tablet.push_event(vi::EV_SYN, 0, 0);
+                *buttons = new_buttons;
+                return;
+            }
+            let (dx, dy) = if absolute {
+                (0, 0)
+            } else {
+                (clamp_i8(event.x), clamp_i8(event.y))
+            };
+            machine
+                .devices_mut()
+                .keyboard
+                .push_mouse_state(dx, dy, new_buttons);
+            *buttons = new_buttons;
+        }
+        VMM_DISPLAY_INPUT_RELEASE_ALL => {
+            let codes = display::pressed_release_all(pressed);
+            for raw in codes {
+                let _ = emit_display_key(machine, raw, false);
+            }
+            let old_buttons = *buttons;
+            if machine.devices().virtio_tablet.ready() {
+                if old_buttons != 0 {
+                    let devices = machine.devices_mut();
+                    if old_buttons & 0x01 != 0 {
+                        devices.virtio_tablet.push_event(vi::EV_KEY, vi::BTN_LEFT, 0);
+                    }
+                    if old_buttons & 0x02 != 0 {
+                        devices.virtio_tablet.push_event(vi::EV_KEY, vi::BTN_RIGHT, 0);
+                    }
+                    if old_buttons & 0x04 != 0 {
+                        devices.virtio_tablet.push_event(vi::EV_KEY, vi::BTN_MIDDLE, 0);
+                    }
+                    devices.virtio_tablet.push_event(vi::EV_SYN, 0, 0);
+                }
+            } else if old_buttons != 0 {
+                machine
+                    .devices_mut()
+                    .keyboard
+                    .push_mouse_state(0, 0, 0);
+            }
+            *buttons = 0;
+        }
+        _ => {}
+    }
+}
+
 /// Moves queued input to the device model and routes lines to every vCPU.
 fn prepare_run_devices<V: VcpuOps>(
     runtime: &SpinLock<WorldRuntime>,
@@ -2850,6 +3103,9 @@ fn prepare_run_devices<V: VcpuOps>(
         machine,
         pending_console_input,
         pending_serial_input,
+        display_input,
+        display_pressed,
+        display_buttons,
         ..
     } = &mut *runtime_guard;
     let input = core::mem::take(pending_console_input);
@@ -2864,6 +3120,10 @@ fn prepare_run_devices<V: VcpuOps>(
             break;
         }
         pending_serial_input.drain(..accepted);
+    }
+    let display_events = core::mem::take(display_input);
+    for event in &display_events {
+        apply_display_event(machine, display_pressed, display_buttons, *event);
     }
     let frames = core::mem::take(&mut runtime_guard.pending_frames);
     for frame in &frames {
@@ -3016,6 +3276,828 @@ pub fn read_console_output(world_id: u64, out: &mut [u8]) -> Result<usize, ()> {
     out[..count].copy_from_slice(&runtime.console_output[..count]);
     runtime.console_output.drain(..count);
     Ok(count)
+}
+
+/// Reads guest bytes at `gpa` without taking `world.memory` or requiring the
+/// world to be stopped (`active_runs == 0`).
+///
+/// Returns `None` when the world has no guest memory or any page of the range
+/// is unmapped. A read crossing a 4 KiB page boundary translates each page.
+fn read_guest_bytes(world: &World, gpa: u64, out: &mut [u8]) -> Option<()> {
+    let memory = world.memory.as_ref()?;
+    let mut offset = 0usize;
+    while offset < out.len() {
+        let address = gpa.checked_add(offset as u64)?;
+        let page_offset = (address & (PAGE_SIZE - 1)) as usize;
+        let chunk = core::cmp::min(out.len() - offset, (PAGE_SIZE as usize) - page_offset);
+        let hpa = memory.translate(address)?;
+        // SAFETY: `hpa` belongs to a frame reserved for this world and is
+        // mapped through the HHDM; `chunk` stays inside one page.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                crate::memory::phys_to_virt(hpa) as *const u8,
+                out[offset..].as_mut_ptr(),
+                chunk,
+            );
+        }
+        offset += chunk;
+    }
+    Some(())
+}
+
+/// Resolves the device-model runtime of a live world.
+fn display_runtime(world_id: u64) -> Result<Arc<SpinLock<WorldRuntime>>, VmError> {
+    let worlds = WORLDS.lock();
+    let world = worlds.get(&world_id).ok_or(VmError::Unknown)?;
+    if world.closing {
+        return Err(VmError::Unknown);
+    }
+    Ok(Arc::clone(&world.runtime))
+}
+
+/// Outcome of reading the current guest display source.
+enum DisplaySyncSource {
+    Pixels {
+        width: u32,
+        height: u32,
+        stride: u32,
+        tiles: Vec<u64>,
+    },
+    Text {
+        raw: Vec<u8>,
+        cursor_raw: [u8; 2],
+        cells_available: bool,
+        cursor_available: bool,
+    },
+    Off,
+}
+
+/// VGA pixel state copied from the device model before hashing.
+///
+/// The copy is taken while the runtime lock is held, then released so the
+/// 64x64 tile hashing and palette conversion run without that lock.
+enum VgaRenderSnapshot {
+    Off,
+    Mode13h {
+        pixels: Vec<u8>,
+        palette: [u8; 768],
+    },
+    Planar {
+        width: u16,
+        height: u16,
+        bytes_per_row: usize,
+        planes: Vec<u8>,
+        palette: [u8; 768],
+        attribute_palette: [u8; 16],
+        color_plane_enable: u8,
+    },
+}
+
+/// Copies the active VGA pixel window into a render snapshot.
+fn snapshot_vga_pixels(
+    devices: &super::emulate::Devices,
+    palette: [u8; 768],
+) -> VgaRenderSnapshot {
+    if let Some((width, height)) = devices.vga.planar_geometry() {
+        let bytes_per_row = (usize::from(width) + 7) / 8;
+        let plane_bytes = bytes_per_row * usize::from(height);
+        let mut planes = Vec::with_capacity(plane_bytes * 4);
+        for plane in 0..4usize {
+            for offset in 0..plane_bytes {
+                planes.push(devices.vga.plane_byte(plane, offset as u32));
+            }
+        }
+        let mut attribute_palette = [0u8; 16];
+        for (index, entry) in attribute_palette.iter_mut().enumerate() {
+            *entry = devices.vga.attribute_color(index as u8);
+        }
+        VgaRenderSnapshot::Planar {
+            width,
+            height,
+            bytes_per_row,
+            planes,
+            palette,
+            attribute_palette,
+            color_plane_enable: devices.vga.color_plane_enable(),
+        }
+    } else if devices.vga.mode_13h() {
+        let count = usize::from(VGA_MODE13H_WIDTH) * usize::from(VGA_MODE13H_HEIGHT);
+        let mut pixels = Vec::with_capacity(count);
+        for index in 0..count {
+            pixels.push(devices.vga.linear_byte(index as u32));
+        }
+        VgaRenderSnapshot::Mode13h { pixels, palette }
+    } else {
+        VgaRenderSnapshot::Off
+    }
+}
+
+/// Hashes XRGB8888 rows returned by `fill_row` into 64x64 tile hashes.
+fn hash_xrgb_rows<F>(width: u32, height: u32, mut fill_row: F) -> Option<Vec<u64>>
+where
+    F: FnMut(u32, &mut [u8]) -> Option<()>,
+{
+    if width == 0
+        || height == 0
+        || width > display::MAX_PIXEL_WIDTH
+        || height > display::MAX_PIXEL_HEIGHT
+    {
+        return None;
+    }
+    let tiles_x = (width + display::PIXEL_TILE - 1) / display::PIXEL_TILE;
+    let tiles_y = (height + display::PIXEL_TILE - 1) / display::PIXEL_TILE;
+    let count = (tiles_x as usize).checked_mul(tiles_y as usize)?;
+    if count == 0 || count > display::MAX_PIXEL_TILES {
+        return None;
+    }
+    let mut hashes = alloc::vec![display::HASH_OFFSET; count];
+    let row_len = (width as usize).checked_mul(4)?;
+    let mut row = alloc::vec![0u8; row_len];
+    for y in 0..height {
+        fill_row(y, &mut row)?;
+        let ty = y / display::PIXEL_TILE;
+        for tx in 0..tiles_x {
+            let px = tx * display::PIXEL_TILE;
+            let pixels_here = core::cmp::min(display::PIXEL_TILE, width - px) as usize;
+            let start = (px as usize) * 4;
+            let end = start + pixels_here * 4;
+            let index = (ty * tiles_x + tx) as usize;
+            hashes[index] = display::hash_bytes(hashes[index], &row[start..end]);
+        }
+    }
+    Some(hashes)
+}
+
+/// Hashes the VGA mode 13h 320x200 indexed framebuffer snapshot.
+fn hash_vga_mode13h(pixels: &[u8], palette: &[u8; 768]) -> Option<Vec<u64>> {
+    let width = u32::from(VGA_MODE13H_WIDTH);
+    let height = u32::from(VGA_MODE13H_HEIGHT);
+    if pixels.len() < (width as usize).checked_mul(height as usize)? {
+        return None;
+    }
+    hash_xrgb_rows(width, height, |y, row| {
+        let base = (y as usize) * (width as usize);
+        for x in 0..width as usize {
+            let bytes = display::decode_indexed_pixel(pixels[base + x], palette).to_le_bytes();
+            row[x * 4..x * 4 + 4].copy_from_slice(&bytes);
+        }
+        Some(())
+    })
+}
+
+/// Hashes a 16-color planar VGA snapshot using the attribute and DAC palettes.
+fn hash_vga_planar(
+    width: u16,
+    height: u16,
+    bytes_per_row: usize,
+    planes: &[u8],
+    palette: &[u8; 768],
+    attribute_palette: &[u8; 16],
+    color_plane_enable: u8,
+) -> Option<Vec<u64>> {
+    let plane_bytes = bytes_per_row.checked_mul(usize::from(height))?;
+    if planes.len() < plane_bytes.checked_mul(4)? {
+        return None;
+    }
+    let width_u32 = u32::from(width);
+    hash_xrgb_rows(width_u32, u32::from(height), |y, row| {
+        let row_base = (y as usize) * bytes_per_row;
+        for x in 0..width_u32 {
+            let byte_index = row_base + (x >> 3) as usize;
+            let plane_bytes_at = [
+                planes[byte_index],
+                planes[plane_bytes + byte_index],
+                planes[2 * plane_bytes + byte_index],
+                planes[3 * plane_bytes + byte_index],
+            ];
+            let pixel = display::planar_pixel_xrgb(
+                plane_bytes_at,
+                display::planar_bit(x),
+                color_plane_enable,
+                attribute_palette,
+                palette,
+            );
+            let offset = (x as usize) * 4;
+            row[offset..offset + 4].copy_from_slice(&pixel.to_le_bytes());
+        }
+        Some(())
+    })
+}
+
+/// Hashes the visible framebuffer into 64x64 tile hashes.
+///
+/// The fixed LFB window is read through `read_guest_bytes` without taking
+/// `world.memory`; an unmapped window returns `None`. Visible content is
+/// assumed to start at `cfg.base` (the VBE model validates offsets but
+/// `LfbConfig` does not expose `x_offset`/`y_offset`, always zero for the
+/// modes supported in v1). Indexed 8 bpp rows are expanded to XRGB8888 with
+/// `palette` before hashing so palette changes invalidate the tiles.
+fn hash_lfb(world: &World, cfg: &LfbConfig, palette: &[u8; 768]) -> Option<Vec<u64>> {
+    let indexed = cfg.format == PixelFormat::Indexed8;
+    let bpp_bytes = cfg.format.bytes_per_pixel() as usize;
+    let width = cfg.width as u32;
+    let height = cfg.height as u32;
+    if width == 0
+        || height == 0
+        || width > display::MAX_PIXEL_WIDTH
+        || height > display::MAX_PIXEL_HEIGHT
+    {
+        return None;
+    }
+    let tiles_x = (width + display::PIXEL_TILE - 1) / display::PIXEL_TILE;
+    let tiles_y = (height + display::PIXEL_TILE - 1) / display::PIXEL_TILE;
+    let count = (tiles_x as usize).checked_mul(tiles_y as usize)?;
+    if count == 0 || count > display::MAX_PIXEL_TILES {
+        return None;
+    }
+    let mut hashes = alloc::vec![display::HASH_OFFSET; count];
+    let row_len = (width as usize).checked_mul(bpp_bytes)?;
+    let mut row_buf = alloc::vec![0u8; row_len];
+    let mut row_xrgb = if indexed {
+        alloc::vec![0u8; (width as usize) * 4]
+    } else {
+        Vec::new()
+    };
+    let hash_bpp = if indexed { 4 } else { bpp_bytes };
+    for y in 0..height {
+        let gpa = (cfg.base as u64)
+            .checked_add((y as u64).checked_mul(cfg.stride as u64)?)?;
+        read_guest_bytes(world, gpa, &mut row_buf)?;
+        let row: &[u8] = if indexed {
+            for (pixel, index) in row_buf.iter().enumerate() {
+                let bytes = display::decode_indexed_pixel(*index, palette).to_le_bytes();
+                row_xrgb[pixel * 4..pixel * 4 + 4].copy_from_slice(&bytes);
+            }
+            &row_xrgb
+        } else {
+            &row_buf
+        };
+        let ty = y / display::PIXEL_TILE;
+        for tx in 0..tiles_x {
+            let px = tx * display::PIXEL_TILE;
+            let pixels_here = core::cmp::min(display::PIXEL_TILE, width - px) as usize;
+            let start = (px as usize) * hash_bpp;
+            let end = start + pixels_here * hash_bpp;
+            let index = (ty * tiles_x + tx) as usize;
+            hashes[index] = display::hash_bytes(hashes[index], &row[start..end]);
+        }
+    }
+    Some(hashes)
+}
+
+/// Reads the 80x25 text grid and BDA cursor into a display sync source.
+fn read_text_source(world: &World) -> DisplaySyncSource {
+    let mut raw =
+        alloc::vec![0u8; (VGA_TEXT_COLS as usize) * (VGA_TEXT_ROWS as usize) * 2];
+    let mut cursor_raw = [0u8; 2];
+    let cells_available = read_guest_bytes(world, VGA_TEXT_GPA, &mut raw).is_some();
+    let cursor_available = cells_available
+        && read_guest_bytes(world, BDA_CURSOR_GPA, &mut cursor_raw).is_some();
+    DisplaySyncSource::Text {
+        raw,
+        cursor_raw,
+        cells_available,
+        cursor_available,
+    }
+}
+
+/// Synchronizes the display model of a world from its guest memory.
+///
+/// Preference order: VBE (`vbe::config`), then a planar 16-color VGA mode
+/// (`vga.planar_geometry`), then VGA mode 13h (`vga.mode_13h`), then the
+/// 80x25 VGA text grid at GPA `0xB8000`. VBE hashes the fixed `LFB_BASE`
+/// window in 64x64 tiles; VGA modes read the device model (not `0xA0000`,
+/// now an unmapped aperture trap) and convert indexed/planar pixels through
+/// the attribute and DAC palettes. A VBE config whose LFB is unmapped puts
+/// the model OFF.
+///
+/// Scope: v1 targets x86 16/32-bit BIOS guests (text, VBE, mode 13h and
+/// planar 16-color modes within the 1024x768 framebuffer bounds);
+/// Windows/UEFI/OVMF are out of scope. Lock order is WORLDS -> runtime; the
+/// runtime lock is held only to copy the VGA snapshot/palette and released
+/// before hashing. No full XRGB framebuffer is kept in the kernel.
+pub fn sync_display_text(world_id: u64) -> Result<(), VmError> {
+    let (runtime, source) = {
+        let worlds = WORLDS.lock();
+        let world = worlds.get(&world_id).ok_or(VmError::Unknown)?;
+        if world.closing {
+            return Err(VmError::Unknown);
+        }
+        let runtime = Arc::clone(&world.runtime);
+        let (vbe_cfg, palette, vga_snapshot) = {
+            let rt = runtime.lock();
+            let devices = rt.machine.devices();
+            let cfg = devices.vbe.config();
+            let palette = devices.vga.palette_rgb();
+            let vga_snapshot = if cfg.is_none() {
+                snapshot_vga_pixels(devices, palette)
+            } else {
+                VgaRenderSnapshot::Off
+            };
+            (cfg, palette, vga_snapshot)
+        };
+        let source = if let Some(cfg) = vbe_cfg {
+            match hash_lfb(world, &cfg, &palette) {
+                Some(tiles) => DisplaySyncSource::Pixels {
+                    width: cfg.width as u32,
+                    height: cfg.height as u32,
+                    stride: (cfg.width as u32).saturating_mul(4),
+                    tiles,
+                },
+                None => DisplaySyncSource::Off,
+            }
+        } else {
+            match vga_snapshot {
+                VgaRenderSnapshot::Mode13h { pixels, palette } => {
+                    match hash_vga_mode13h(&pixels, &palette) {
+                        Some(tiles) => DisplaySyncSource::Pixels {
+                            width: u32::from(VGA_MODE13H_WIDTH),
+                            height: u32::from(VGA_MODE13H_HEIGHT),
+                            stride: u32::from(VGA_MODE13H_WIDTH).saturating_mul(4),
+                            tiles,
+                        },
+                        None => read_text_source(world),
+                    }
+                }
+                VgaRenderSnapshot::Planar {
+                    width,
+                    height,
+                    bytes_per_row,
+                    planes,
+                    palette,
+                    attribute_palette,
+                    color_plane_enable,
+                } => match hash_vga_planar(
+                    width,
+                    height,
+                    bytes_per_row,
+                    &planes,
+                    &palette,
+                    &attribute_palette,
+                    color_plane_enable,
+                ) {
+                    Some(tiles) => DisplaySyncSource::Pixels {
+                        width: u32::from(width),
+                        height: u32::from(height),
+                        stride: u32::from(width).saturating_mul(4),
+                        tiles,
+                    },
+                    None => read_text_source(world),
+                },
+                VgaRenderSnapshot::Off => read_text_source(world),
+            }
+        };
+        (runtime, source)
+    };
+    let mut runtime = runtime.lock();
+    match source {
+        DisplaySyncSource::Pixels {
+            width,
+            height,
+            stride,
+            tiles,
+        } => {
+            runtime
+                .display
+                .sync_pixels(width, height, stride, &tiles);
+        }
+        DisplaySyncSource::Text {
+            raw,
+            cursor_raw,
+            cells_available,
+            cursor_available,
+        } => {
+            let (cursor_x, cursor_y, cursor_visible) = if cursor_available {
+                let word = u16::from_le_bytes(cursor_raw);
+                let x = word & 0xFF;
+                let y = word >> 8;
+                let visible = (x as u32) < VGA_TEXT_COLS && (y as u32) < VGA_TEXT_ROWS;
+                (x, y, visible)
+            } else {
+                (0, 0, false)
+            };
+            let mut cells = Vec::with_capacity(raw.len() / 2);
+            if cells_available {
+                for pair in raw.chunks_exact(2) {
+                    cells.push(u16::from_le_bytes([pair[0], pair[1]]));
+                }
+            }
+            if cells_available {
+                runtime
+                    .display
+                    .sync_text(&cells, cursor_x, cursor_y, cursor_visible);
+            } else {
+                runtime.display.set_off();
+            }
+        }
+        DisplaySyncSource::Off => runtime.display.set_off(),
+    }
+    Ok(())
+}
+
+/// Fills the display snapshot of a world (`SYS_VMM_DISPLAY_INFO`).
+///
+/// Synchronizes from guest memory first; the pending dirty rectangles are
+/// reported once and then drained. An unmapped framebuffer yields mode `OFF`
+/// with no rectangles.
+pub fn display_info(world_id: u64, out: &mut VmmDisplayInfo) -> Result<(), VmError> {
+    sync_display_text(world_id)?;
+    let runtime = display_runtime(world_id)?;
+    let mut runtime = runtime.lock();
+    let mut info = runtime.display.info();
+    // The absolute-pointer capability is dynamic: it appears once the guest
+    // driver has initialized the virtio tablet (DRIVER_OK).
+    if runtime.machine.devices().virtio_tablet.ready() {
+        info.flags |= VMM_DISPLAY_FLAG_ABSOLUTE;
+    }
+    *out = info;
+    let _ = runtime.display.take_update();
+    Ok(())
+}
+
+/// Validated pixel rectangle window shared by the VBE and VGA readers.
+struct PixelRectWindow {
+    row_width: usize,
+    start_pixel: usize,
+    skip: usize,
+    count: usize,
+    end_pixel: usize,
+}
+
+/// Validates a display read rectangle and computes its pixel window.
+fn pixel_rect_window(
+    req: &VmmDisplayReadRequest,
+    model_width: u32,
+    model_height: u32,
+    limit: usize,
+) -> Option<PixelRectWindow> {
+    let width = req.width;
+    let height = req.height;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let right = req.x.checked_add(width)?;
+    let bottom = req.y.checked_add(height)?;
+    if right > model_width || bottom > model_height {
+        return None;
+    }
+    let total_pixels = (width as usize).checked_mul(height as usize)?;
+    let total_bytes = total_pixels.checked_mul(4)?;
+    let offset = req.offset as usize;
+    if offset >= total_bytes {
+        return None;
+    }
+    let count = core::cmp::min(limit, total_bytes - offset);
+    let start_pixel = offset / 4;
+    let skip = offset % 4;
+    let end_pixel = if count == 0 {
+        start_pixel
+    } else {
+        (offset + count + 3) / 4
+    };
+    Some(PixelRectWindow {
+        row_width: width as usize,
+        start_pixel,
+        skip,
+        count,
+        end_pixel,
+    })
+}
+
+/// Copies a bounded byte range of a pixel rectangle, converting from the
+/// guest LFB layout to XRGB8888 (`out` is byte-addressed and may start in
+/// the middle of a pixel).
+fn read_pixel_rect(
+    world: &World,
+    cfg: &LfbConfig,
+    palette: &[u8; 768],
+    req: &VmmDisplayReadRequest,
+    model_width: u32,
+    model_height: u32,
+    out: &mut [u8],
+    limit: usize,
+) -> Option<usize> {
+    if cfg.width as u32 != model_width || cfg.height as u32 != model_height {
+        return None;
+    }
+    let window = pixel_rect_window(req, model_width, model_height, limit)?;
+    if window.count == 0 {
+        return Some(0);
+    }
+    let src_bpp = cfg.format.bytes_per_pixel() as usize;
+    let mut pixels: Vec<u32> = Vec::with_capacity(window.end_pixel - window.start_pixel);
+    let row_bytes = window.row_width.checked_mul(src_bpp)?;
+    let mut src_row = alloc::vec![0u8; row_bytes];
+    let first_row = window.start_pixel / window.row_width;
+    let last_row = (window.end_pixel - 1) / window.row_width;
+    for row in first_row..=last_row {
+        let row_first = row * window.row_width;
+        let row_end = row_first + window.row_width;
+        let p0 = core::cmp::max(window.start_pixel, row_first) - row_first;
+        let p1 = core::cmp::min(window.end_pixel, row_end) - row_first;
+        if p1 <= p0 {
+            continue;
+        }
+        let gy = req.y as usize + row;
+        let gx = req.x as usize + p0;
+        let gpa = (cfg.base as u64)
+            .checked_add((gy as u64).checked_mul(cfg.stride as u64)?)?
+            .checked_add((gx as u64).checked_mul(src_bpp as u64)?)?;
+        let len = (p1 - p0) * src_bpp;
+        let slice = &mut src_row[..len];
+        read_guest_bytes(world, gpa, slice)?;
+        for chunk in slice.chunks_exact(src_bpp) {
+            pixels.push(display::decode_source_pixel_with_palette(
+                chunk,
+                cfg.format.bpp(),
+                palette,
+            )?);
+        }
+    }
+    display::copy_pixel_bytes(&pixels, window.skip, &mut out[..window.count])
+}
+
+/// Pixel source used by [`display_read`] for the VGA device model.
+enum VgaReadSource {
+    Mode13h {
+        palette: [u8; 768],
+    },
+    Planar {
+        width: u16,
+        height: u16,
+        attribute_palette: [u8; 16],
+        color_plane_enable: u8,
+        palette: [u8; 768],
+    },
+}
+
+/// Copies a bounded rectangle from the VGA device model, converting pixels
+/// through the attribute/DAC palettes. Used with the runtime lock held for a
+/// bounded (`VMM_DISPLAY_MAX_READ`, <= 64 KiB) rectangle; no full framebuffer
+/// copy is allocated.
+fn read_vga_pixel_rect(
+    vga: &Vga,
+    source: &VgaReadSource,
+    req: &VmmDisplayReadRequest,
+    model_width: u32,
+    model_height: u32,
+    out: &mut [u8],
+    limit: usize,
+) -> Option<usize> {
+    let (source_width, source_height, palette, planar) = match source {
+        VgaReadSource::Mode13h { palette } => (
+            u32::from(VGA_MODE13H_WIDTH),
+            u32::from(VGA_MODE13H_HEIGHT),
+            palette,
+            None,
+        ),
+        VgaReadSource::Planar {
+            width,
+            height,
+            attribute_palette,
+            color_plane_enable,
+            palette,
+        } => (
+            u32::from(*width),
+            u32::from(*height),
+            palette,
+            Some((attribute_palette, *color_plane_enable)),
+        ),
+    };
+    if source_width != model_width || source_height != model_height {
+        return None;
+    }
+    let window = pixel_rect_window(req, model_width, model_height, limit)?;
+    if window.count == 0 {
+        return Some(0);
+    }
+    let first_row = window.start_pixel / window.row_width;
+    let last_row = (window.end_pixel - 1) / window.row_width;
+    let mut pixels: Vec<u32> = Vec::with_capacity(window.end_pixel - window.start_pixel);
+    let bytes_per_row = (source_width as usize + 7) / 8;
+    for row in first_row..=last_row {
+        let row_first = row * window.row_width;
+        let row_end = row_first + window.row_width;
+        let p0 = core::cmp::max(window.start_pixel, row_first) - row_first;
+        let p1 = core::cmp::min(window.end_pixel, row_end) - row_first;
+        if p1 <= p0 {
+            continue;
+        }
+        let gy = req.y as usize + row;
+        let gx0 = req.x as usize + p0;
+        for gx in gx0..gx0 + (p1 - p0) {
+            let pixel = if let Some((attribute_palette, color_plane_enable)) = planar {
+                let byte_index = gy * bytes_per_row + (gx >> 3);
+                let plane_bytes = [
+                    vga.plane_byte(0, byte_index as u32),
+                    vga.plane_byte(1, byte_index as u32),
+                    vga.plane_byte(2, byte_index as u32),
+                    vga.plane_byte(3, byte_index as u32),
+                ];
+                display::planar_pixel_xrgb(
+                    plane_bytes,
+                    display::planar_bit(gx as u32),
+                    color_plane_enable,
+                    attribute_palette,
+                    palette,
+                )
+            } else {
+                let index = gy * usize::from(VGA_MODE13H_WIDTH) + gx;
+                display::decode_indexed_pixel(vga.linear_byte(index as u32), palette)
+            };
+            pixels.push(pixel);
+        }
+    }
+    display::copy_pixel_bytes(&pixels, window.skip, &mut out[..window.count])
+}
+
+/// Reads a rectangle of the display model (`SYS_VMM_DISPLAY_READ`).
+///
+/// Validates the display ABI version, requires `req.seq` to match the model's
+/// current sequence (returns [`VmError::Busy`] otherwise, mapped to `EAGAIN`
+/// by the syscall layer) and bounds the rectangle to the grid or framebuffer.
+/// In text mode bytes are copied from the row-major cell payload; in pixel
+/// mode XRGB8888 bytes are decoded from the guest LFB (`stride`-aware, 32/24/
+/// 16/15 bpp, and 8 bpp indexed through the VGA DAC palette), from the VGA
+/// device model (mode 13h or planar 16-color), rectangle row by row.
+/// `req.offset` is a byte offset into the rectangle payload and may fall in
+/// the middle of a cell or pixel, limited by `out.len()` and
+/// [`VMM_DISPLAY_MAX_READ`].
+pub fn display_read(
+    world_id: u64,
+    req: &VmmDisplayReadRequest,
+    out: &mut [u8],
+) -> Result<usize, VmError> {
+    if req.abi_version != VMM_DISPLAY_ABI_VERSION || req.reserved != 0 {
+        return Err(VmError::Map(MapError::InvalidRange));
+    }
+    let worlds = WORLDS.lock();
+    let world = worlds.get(&world_id).ok_or(VmError::Unknown)?;
+    if world.closing {
+        return Err(VmError::Unknown);
+    }
+    let runtime_arc = Arc::clone(&world.runtime);
+    let limit = core::cmp::min(out.len(), VMM_DISPLAY_MAX_READ as usize);
+    let runtime = runtime_arc.lock();
+    if req.seq != runtime.display.seq() {
+        return Err(VmError::Busy);
+    }
+    match runtime.display.mode() {
+        VMM_DISPLAY_MODE_TEXT => {
+            let cells = runtime
+                .display
+                .read_cells(req.x, req.y, req.width, req.height)
+                .ok_or(VmError::Map(MapError::InvalidRange))?;
+            return crate::s9vm::display::copy_cells_bytes(
+                &cells,
+                req.offset as usize,
+                &mut out[..limit],
+            )
+            .ok_or(VmError::Map(MapError::InvalidRange));
+        }
+        VMM_DISPLAY_MODE_PIXELS => {
+            let model_width = runtime.display.width();
+            let model_height = runtime.display.height();
+            let devices = runtime.machine.devices();
+            let palette = devices.vga.palette_rgb();
+            if let Some(cfg) = devices.vbe.config() {
+                drop(runtime);
+                return read_pixel_rect(
+                    world,
+                    &cfg,
+                    &palette,
+                    req,
+                    model_width,
+                    model_height,
+                    out,
+                    limit,
+                )
+                .ok_or(VmError::Map(MapError::InvalidRange));
+            }
+            if let Some((width, height)) = devices.vga.planar_geometry() {
+                let mut attribute_palette = [0u8; 16];
+                for (index, entry) in attribute_palette.iter_mut().enumerate() {
+                    *entry = devices.vga.attribute_color(index as u8);
+                }
+                let source = VgaReadSource::Planar {
+                    width,
+                    height,
+                    attribute_palette,
+                    color_plane_enable: devices.vga.color_plane_enable(),
+                    palette,
+                };
+                return read_vga_pixel_rect(
+                    &devices.vga,
+                    &source,
+                    req,
+                    model_width,
+                    model_height,
+                    out,
+                    limit,
+                )
+                .ok_or(VmError::Map(MapError::InvalidRange));
+            }
+            if devices.vga.mode_13h() {
+                let source = VgaReadSource::Mode13h { palette };
+                return read_vga_pixel_rect(
+                    &devices.vga,
+                    &source,
+                    req,
+                    model_width,
+                    model_height,
+                    out,
+                    limit,
+                )
+                .ok_or(VmError::Map(MapError::InvalidRange));
+            }
+            Err(VmError::Map(MapError::InvalidRange))
+        }
+        _ => Err(VmError::Map(MapError::InvalidRange)),
+    }
+}
+
+/// Validates one display input event against the ABI contract.
+fn validate_display_input(event: &VmmDisplayInputEvent) -> Result<(), VmError> {
+    let invalid = || Err(VmError::Map(MapError::InvalidRange));
+    match event.kind {
+        VMM_DISPLAY_INPUT_KEY => {
+            if event.flags & !0x01 != 0 {
+                return invalid();
+            }
+        }
+        VMM_DISPLAY_INPUT_POINTER => {
+            if event.flags & !0x1F != 0 {
+                return invalid();
+            }
+        }
+        VMM_DISPLAY_INPUT_RELEASE_ALL => {
+            if event.flags != 0 {
+                return invalid();
+            }
+        }
+        _ => return invalid(),
+    }
+    Ok(())
+}
+
+/// Queues display input events for a world (`SYS_VMM_DISPLAY_INPUT`).
+///
+/// The queue is bounded by [`MAX_DISPLAY_INPUT_QUEUE`]; when full, a new
+/// pointer event replaces the latest queued pointer event and other events
+/// are dropped. `RELEASE_ALL` is always accepted: it clears the queue and is
+/// kept as the sole pending event so a full queue can never swallow a
+/// key/button release. Returns the number of events stored (including
+/// coalesced pointer updates). The device model consumes the queue at the
+/// next `RUN` (`prepare_run_devices`).
+pub fn display_input(
+    world_id: u64,
+    events: &[VmmDisplayInputEvent],
+) -> Result<usize, VmError> {
+    for event in events {
+        validate_display_input(event)?;
+    }
+    let runtime = display_runtime(world_id)?;
+    let mut runtime = runtime.lock();
+    let mut stored = 0usize;
+    for event in events {
+        if event.kind == VMM_DISPLAY_INPUT_RELEASE_ALL {
+            // Reserve priority for release: drop older queued state and keep
+            // this event even when the bounded queue was full.
+            runtime.display_input.clear();
+            runtime.display_input.push(*event);
+            stored += 1;
+            continue;
+        }
+        if runtime.display_input.len() >= MAX_DISPLAY_INPUT_QUEUE {
+            if event.kind == VMM_DISPLAY_INPUT_POINTER {
+                if let Some(last) = runtime
+                    .display_input
+                    .iter_mut()
+                    .rev()
+                    .find(|queued| queued.kind == VMM_DISPLAY_INPUT_POINTER)
+                {
+                    *last = *event;
+                    stored += 1;
+                }
+            }
+            continue;
+        }
+        runtime.display_input.push(*event);
+        stored += 1;
+    }
+    Ok(stored)
+}
+
+/// Drains the queued display input events of a world.
+///
+/// Returns `None` for an unknown world.
+pub fn take_display_input(world_id: u64) -> Option<Vec<VmmDisplayInputEvent>> {
+    let runtime = {
+        let worlds = WORLDS.lock();
+        Arc::clone(&worlds.get(&world_id)?.runtime)
+    };
+    let mut runtime = runtime.lock();
+    Some(core::mem::take(&mut runtime.display_input))
 }
 
 /// Writes the guest boot-information page of a world at `gpa`.
@@ -3281,15 +4363,22 @@ pub fn write_disk(world_id: u64, sector: u64, data: &[u8]) -> Result<usize, ()> 
     Ok(count)
 }
 
-/// Errors of [`load_disk`].
+/// Errors of [`load_disk`] and the chunked disk calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiskError {
     /// The world does not exist (or is being destroyed).
     Unknown,
     /// Empty or non-sector-multiple image length.
     InvalidLength,
-    /// Image larger than [`VMM_DISK_MAX_BYTES`].
+    /// Image larger than [`VMM_DISK_MAX_BYTES`] /
+    /// [`VMM_DISK_MAX_CHUNKED_BYTES`].
     TooLarge,
+    /// A chunk span falls outside the current disk capacity.
+    OutOfBounds,
+    /// The world is running (or owns a pending memory mutation).
+    Busy,
+    /// The backing disk allocation failed.
+    OutOfMemory,
 }
 
 /// Replaces the contents of a world's block device with a disk image.
@@ -3340,6 +4429,83 @@ pub fn load_disk(world_id: u64, bytes: &[u8]) -> Result<u64, DiskError> {
         *blk = fresh;
     }
     Ok(target / VMM_DISK_SECTOR_SIZE)
+}
+
+/// Resolves the runtime of a world that must be stopped for disk provisioning.
+fn stopped_disk_runtime(world_id: u64) -> Result<Arc<SpinLock<WorldRuntime>>, DiskError> {
+    let runtime = {
+        let worlds = WORLDS.lock();
+        let world = worlds.get(&world_id).ok_or(DiskError::Unknown)?;
+        if world.closing {
+            return Err(DiskError::Unknown);
+        }
+        if world.active_runs != 0 || world.memory_busy {
+            return Err(DiskError::Busy);
+        }
+        Arc::clone(&world.runtime)
+    };
+    if runtime.lock().machine_checked_out {
+        return Err(DiskError::Busy);
+    }
+    Ok(runtime)
+}
+
+/// Resets a world's block device to an empty zeroed disk of `total_bytes`.
+///
+/// `total_bytes` must be non-zero, a multiple of [`VMM_DISK_SECTOR_SIZE`]
+/// and at most [`VMM_DISK_MAX_CHUNKED_BYTES`]. Used with
+/// [`write_disk_range`] to provision disks larger than the single-call
+/// [`load_disk`] bound (phase 4 graphical Linux). Refuses with
+/// [`DiskError::Busy`] while the world runs. The allocation is fallible; on
+/// any error the previous disk content is preserved. The read-only mode is
+/// preserved and the virtio transport state is reset.
+pub fn begin_disk(world_id: u64, total_bytes: u64) -> Result<(), DiskError> {
+    if total_bytes == 0 || total_bytes % VMM_DISK_SECTOR_SIZE != 0 {
+        return Err(DiskError::InvalidLength);
+    }
+    if total_bytes > VMM_DISK_MAX_CHUNKED_BYTES {
+        return Err(DiskError::TooLarge);
+    }
+    let len = usize::try_from(total_bytes).map_err(|_| DiskError::TooLarge)?;
+    let runtime = stopped_disk_runtime(world_id)?;
+    let mut runtime = runtime.lock();
+    if !runtime.machine.devices_mut().blk.resize_disk(len) {
+        return Err(DiskError::OutOfMemory);
+    }
+    Ok(())
+}
+
+/// Writes `bytes` at byte `offset` of a world disk previously sized by
+/// [`begin_disk`] (or [`load_disk`]).
+///
+/// `offset` must be sector-aligned and `offset + bytes.len()` must fit inside
+/// the current disk; `bytes.len()` is bounded by [`VMM_DISK_MAX_BYTES`]. The
+/// world must be stopped.
+pub fn write_disk_range(world_id: u64, offset: u64, bytes: &[u8]) -> Result<(), DiskError> {
+    if bytes.is_empty()
+        || bytes.len() as u64 > VMM_DISK_MAX_BYTES
+        || offset % VMM_DISK_SECTOR_SIZE != 0
+    {
+        return Err(DiskError::InvalidLength);
+    }
+    let end = offset
+        .checked_add(bytes.len() as u64)
+        .ok_or(DiskError::OutOfBounds)?;
+    let runtime = stopped_disk_runtime(world_id)?;
+    let mut runtime = runtime.lock();
+    let disk_len = runtime.machine.devices().blk.disk().len() as u64;
+    if end > disk_len {
+        return Err(DiskError::OutOfBounds);
+    }
+    if !runtime
+        .machine
+        .devices_mut()
+        .blk
+        .write_disk_range(offset, bytes)
+    {
+        return Err(DiskError::OutOfBounds);
+    }
+    Ok(())
 }
 
 /// Diagnostic snapshot of one logical vCPU.

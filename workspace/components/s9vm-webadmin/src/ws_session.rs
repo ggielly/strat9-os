@@ -39,7 +39,7 @@ const CONSOLE_POLL_NS: u64 = 20_000_000;
 static CONSOLE_SLOTS: ws::ConsoleSlots<{ crate::MAX_CONCURRENT_CLIENTS - 1 }> =
     ws::ConsoleSlots::new();
 
-enum PollFrame {
+pub(crate) enum PollFrame {
     Ready,
     WouldBlock,
     Closed,
@@ -52,13 +52,13 @@ enum ReadStep {
     Closed,
 }
 
-enum WriteOutcome {
+pub(crate) enum WriteOutcome {
     Ok,
     Gone,
     Error,
 }
 
-struct FrameReader {
+pub(crate) struct FrameReader {
     hdr: [u8; ws::MAX_WS_FRAME_HEADER],
     hdr_len: usize,
     header: Option<ws::FrameHeader>,
@@ -67,7 +67,7 @@ struct FrameReader {
 }
 
 impl FrameReader {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             hdr: [0u8; ws::MAX_WS_FRAME_HEADER],
             hdr_len: 0,
@@ -77,7 +77,7 @@ impl FrameReader {
         }
     }
 
-    fn poll(&mut self, fd: usize, pre: &[u8], pre_pos: &mut usize) -> PollFrame {
+    pub(crate) fn poll(&mut self, fd: usize, pre: &[u8], pre_pos: &mut usize) -> PollFrame {
         loop {
             if self.header.is_none() {
                 match ws::parse_client_frame_header(&self.hdr[..self.hdr_len], ws::MAX_WS_FRAME)
@@ -139,7 +139,7 @@ impl FrameReader {
         }
     }
 
-    fn header(&self) -> ws::FrameHeader {
+    pub(crate) fn header(&self) -> ws::FrameHeader {
         match self.header {
             Some(header) => header,
             None => ws::FrameHeader {
@@ -152,11 +152,11 @@ impl FrameReader {
         }
     }
 
-    fn payload(&self) -> &[u8] {
+    pub(crate) fn payload(&self) -> &[u8] {
         &self.payload[..self.header.map_or(0, |header| header.payload_len)]
     }
 
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.hdr_len = 0;
         self.header = None;
         self.payload_len = 0;
@@ -182,7 +182,7 @@ fn read_some(fd: usize, pre: &[u8], pre_pos: &mut usize, dst: &mut [u8]) -> Read
     }
 }
 
-fn protocol_code(error: ws::FrameError) -> u16 {
+pub(crate) fn protocol_code(error: ws::FrameError) -> u16 {
     match error {
         ws::FrameError::TooBig => ws::CLOSE_TOO_BIG,
         _ => ws::CLOSE_PROTOCOL,
@@ -193,7 +193,7 @@ fn valid_close_code(code: u16) -> bool {
     matches!(code, 1000..=1003 | 1007..=1014) || (3000..=4999).contains(&code)
 }
 
-async fn send_frame(fd: usize, opcode: u8, payload: &[u8]) -> bool {
+pub(crate) async fn send_frame(fd: usize, opcode: u8, payload: &[u8]) -> bool {
     let mut hdr = [0u8; 10];
     let hdr_len = ws::encode_server_frame_header(true, opcode, payload.len(), &mut hdr);
     if !crate::write_all(fd, &hdr[..hdr_len]).await {
@@ -206,7 +206,7 @@ async fn send_frame(fd: usize, opcode: u8, payload: &[u8]) -> bool {
     }
 }
 
-async fn send_close(fd: usize, code: u16, reason: &str) -> bool {
+pub(crate) async fn send_close(fd: usize, code: u16, reason: &str) -> bool {
     let mut payload = [0u8; ws::MAX_WS_CONTROL];
     let len = ws::encode_close_payload(code, reason, &mut payload);
     if len == 0 {
@@ -215,7 +215,7 @@ async fn send_close(fd: usize, code: u16, reason: &str) -> bool {
     send_frame(fd, 8, &payload[..len]).await
 }
 
-async fn handle_client_close(fd: usize, payload: &[u8]) {
+pub(crate) async fn handle_client_close(fd: usize, payload: &[u8]) {
     if payload.is_empty() {
         let _ = send_close(fd, ws::CLOSE_NORMAL, "").await;
     } else if payload.len() == 1 {
@@ -304,7 +304,7 @@ async fn console_poll(fd: usize, id: u64) -> Option<()> {
     }
 }
 
-fn copy_payload(src: &[u8], dst: &mut [u8; ws::MAX_WS_CONTROL]) -> usize {
+pub(crate) fn copy_payload(src: &[u8], dst: &mut [u8; ws::MAX_WS_CONTROL]) -> usize {
     let len = src.len().min(ws::MAX_WS_CONTROL);
     dst[..len].copy_from_slice(&src[..len]);
     len

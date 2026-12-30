@@ -72,6 +72,9 @@ pub mod time_test;
 pub mod timer;
 pub mod topology;
 pub mod usertest;
+pub mod workqueue;
+#[cfg(feature = "selftest")]
+pub mod workqueue_test;
 #[cfg(feature = "selftest")]
 pub mod vfs_ops_test;
 #[cfg(feature = "selftest")]
